@@ -1675,6 +1675,7 @@
   "template_saved": "Saved template @{name}.",
   "name_invalid_or_taken": "Invalid, or used by another template",
   "template_delete": "Delete this agent",
+  "template_icon_note": "Copies added to channels use the icon you choose. If you don't choose one, icons are picked automatically.",
   "template_instructions": "Instructions",
   "agents": "Agents",
   "agents_add": "Add an agent",

@@ -56,7 +56,7 @@ To try the app without touching your usual data, run `make try` after `make app`
 2. Create a channel for a product or team. Set its name, working folder and channel master, then add agents.
 3. Post one request in the channel with `@agent-name`. Write follow-up instructions and answers in that post's thread, and start a new post for a different request.
 
-Agents (instructions, connection, model, icon) are registered under Agents in the sidebar. Adding one to a channel puts a copy there, so you can have several agents with the same setup.
+Agents (instructions, connection, model, icon) are registered under Agents in the sidebar. Pick a built-in icon or import an image in the window where you add the agent. Adding one to a channel puts a copy there, so you can have several agents with the same setup.
 
 ## Connections
 

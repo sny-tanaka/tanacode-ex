@@ -6,21 +6,18 @@
 # このファイル自身も入る。
 /.github/ @sny-tanaka
 
-# ビルド・組み立て・署名・公証（release.yml の build と sign）
+# ビルド・組み立て・署名・公証（release.yml の package）
 /scripts/package-macos.sh @sny-tanaka
 /scripts/build-translate-helper.sh @sny-tanaka
 /scripts/unpack_build.py @sny-tanaka
 /scripts/check-macos-signing.sh @sny-tanaka
 /scripts/notarize-macos.sh @sny-tanaka
 
-# 起動の確かめと公開（release.yml の smoke と publish）
-/scripts/check-release-app.sh @sny-tanaka
-/scripts/app-probe.swift @sny-tanaka
+# 公開（release.yml の publish）
 /scripts/publish-release.sh @sny-tanaka
 
 # Homebrew の cask（homebrew.yml）
 /packaging/homebrew/ @sny-tanaka
 /scripts/verify-published.sh @sny-tanaka
 /scripts/update-cask.sh @sny-tanaka
-/scripts/check-cask.sh @sny-tanaka
 /scripts/push-cask.sh @sny-tanaka

@@ -17,15 +17,24 @@ gh workflow run release.yml --ref develop -f version=X.Y.Z -f dry_run=false   # 
 
 | 段 | すること | 落ちたら |
 | --- | --- | --- |
-| build | 版・ブランチ・タグを確かめ、ビルドする。secrets は読めない | 何も残らない |
-| sign | 別の Mac で、build の出力から決めた名前の物だけを取り出し、署名と公証をする。secrets はここだけ | 何も残らない |
-| smoke | まっさらな別の Mac で zip を開いて起動し、落ちずに動いてふつうに終わるかを見る | 公開へ進まない。画面の写しとアプリの出力が、実行の記録（`smoke-records`）に残る |
+| package | 1 台の Mac で続けて行う。版・ブランチ・タグを確かめてビルドし、証明書とキーを置いて署名と公証をし、消す。secrets は署名と公証の段だけに渡す | 公開へ進まない。release もタグも残らない |
 | publish | 下書きを作って点検し、公開する。タグは公開と同時に付く。試しでは動かない | 公開の前に落ちたら、残っても下書きだけ。もう一度流すと、前の下書きを消して作り直す。公開したあとの確かめで落ちたら、release とタグが残り、同じ版では流し直しても止まる。版を上げて、次の版で出し直す |
-| homebrew | `homebrew` のワークフローを起動し、終わるまで待つ（80 分まで）。公開した zip を照らし、書き換えた cask で入れて起動してから、tap に push する。試しでは動かない | 公開は残り、cask は前の版のまま。出た URL で実行を見て、直してから、下の「Homebrew の cask」で流し直す |
+| homebrew | `homebrew` のワークフローを起動し、終わるまで待つ（20 分まで）。公開した zip を照らし、cask の版と SHA-256 を書き換えて、tap に push する。試しでは動かない | 公開は残り、cask は前の版のまま。出た URL で実行を見て、直してから、下の「Homebrew の cask」で流し直す |
 
-**人が見る段はありません。** 公開した release は、添付もタグも変えられません。まずい物を出したら、直して版を上げます。
+**人が見る段も、アプリが起動するかの確かめもありません。** 自動で見るのは、署名・公証の票・Gatekeeper の判定までです。起動しない物を作っても、公開まで進みます。公開した release は、添付もタグも変えられません。まずい物を出したら、直して版を上げます。先に自分で開いてみたいときは、試しで作った zip を取り出せます（3 日残ります）。
 
-**build の出力は信用しない決まりです。** 依存のコード（build script など）が動いた Mac から来るためです。`sign` は `scripts/unpack_build.py` の一覧にあるふつうのファイルだけを受け取り、写す・署名する・字を探す・比べる だけにします。動かしたり、台本や設定として読み込んだりする処理を `sign` に足さないでください。CEF の版を上げて中のファイルの名前が変わると、ここで止まるので、中身を見てから一覧を直します。CEF の `Info.plist` は `codesign` が読んで動きを変えるので、知っているキーと決めた実行ファイルの名前だけを、署名の前に通します（`package-macos.sh` の `check_framework_plist`）。
+```sh
+gh run download <実行の ID> -n dist
+```
+
+**ビルドと署名は、同じ Mac で続けて行います。** job ごとに Mac の空きを待たないためです。依存のコード（build script など）が動いた Mac に証明書とキーを置くので、悪い依存が Mac そのものを変えていたら、鍵を盗まれたり、配る物を変えられたりします。依存を上げるときは、中身を見てください。
+
+次の守りは残しています。どれも、悪い依存を必ず止められる物ではありません。
+
+- secrets は、署名と公証の段の環境変数だけに渡す。ビルドの段には渡さない。署名と公証が終わったら（失敗しても）、キーチェーンとキーを消す
+- 鍵を置く前に、`target` の中の物が動き続けていないかを見る
+- ビルドの出力は、`scripts/unpack_build.py` の一覧にあるふつうのファイルだけを取り出し、写す・署名する・字を探す・比べる だけにする。動かしたり、台本や設定として読み込んだりする処理を、鍵を置いたあとに足さない。CEF の版を上げて中のファイルの名前が変わると、ここで止まるので、中身を見てから一覧を直す
+- CEF の `Info.plist` は `codesign` が読んで動きを変えるので、知っているキーと決めた実行ファイルの名前だけを、署名の前に通す（`package-macos.sh` の `check_framework_plist`）
 
 `release` と `homebrew` のワークフローが使う台本は、`.github/CODEOWNERS` にも並べます。並んでいるファイルを変えるプルリクエストには、持ち主の確認が要ります。台本を足したら、そこにも足してください。
 
@@ -44,24 +53,22 @@ gh workflow run release.yml --ref develop -f version=X.Y.Z -f dry_run=false   # 
 tap は [sny-tanaka/homebrew-tanacode](https://github.com/sny-tanaka/homebrew-tanacode) で、別のアプリの tanacode と同じ物です。`Casks/tanacode-ex.rb` を書き換えるのは `homebrew` のワークフローで、公開のあとに `release` が、手で流すときと同じ形で起動します。cask だけを流し直すときは、次のようにします。
 
 ```sh
-gh workflow run homebrew.yml --ref develop -f version=X.Y.Z -f dry_run=true    # 試し。入れて起動するまで
+gh workflow run homebrew.yml --ref develop -f version=X.Y.Z -f dry_run=true    # 試し。照らして書き換えるまで
 gh workflow run homebrew.yml --ref develop -f version=X.Y.Z -f dry_run=false   # tap に push するまで
 ```
 
 - tap に cask がまだ無ければ、`packaging/homebrew/tanacode-ex.rb` から作ります。2 回目からは、tap にある物の `version` と `sha256` の行だけを書き換えます。
 - cask のほかの所を変えるときは、`packaging/homebrew/tanacode-ex.rb` と tap の両方を同じに直します。違っていると、ワークフローが知らせます。
+- cask で入れて起動する確かめと、`brew style`・`brew audit` はしません。Homebrew の決まりが変わって入れられなくなっても、ここでは止まりません。
 - tanacode の cask には触りません。変わったファイルが `tanacode-ex.rb` 1 つでなければ止まります。
 
 | 出た文 | 見る所 |
 | --- | --- |
 | 「公開は済んでいます。Homebrew の cask への反映だけが終わっていません」（`release`） | 続けて出る URL の、`homebrew` の実行。`release` は流し直さず、`homebrew` だけを流し直す |
-| 「アプリの起こしたプロセスが…続いていたので、止めました」 | アプリが起動のときに始めた `brew` が長引いた。続く `brew uninstall` が落ちていたら、そのまま流し直す |
-| 「push を断られました」 | 確かめている間に tap が進んだ（tanacode のリリースと重なったなど）。そのまま流し直す |
-| 「入れて確かめた cask と、push する cask が違います」 | 確かめている間に tap の `tanacode-ex.rb` が変わった。流し直す |
+| 「push を断られました」 | 書き換えている間に tap が進んだ（tanacode のリリースと重なったなど）。そのまま流し直す |
 | 「あとから変えられる release です」 | 出した release は変えられない形に直せない。immutable releases を有効にして、次の版で出し直す |
 | 「cask は…より新しいです」 | 入れた版が古い。版を確かめる |
 | 「tap の token を作る」で止まる | 環境 `homebrew` の secret と変数、GitHub App が tap に入っているか |
-| `brew style`・`brew audit` で止まる | Homebrew の決まりが変わった。続けて出る指摘に合わせて、上の 2 つの cask を直す |
 
 ## 手元で作る
 

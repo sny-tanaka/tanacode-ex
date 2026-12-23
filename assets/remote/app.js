@@ -1,0 +1,3386 @@
+// 遠隔操作の、ログインしたあとのスマホの画面（エージェントの一覧・会話・依頼・確認と質問）。
+// - Mac とは WebSocket（/ws）でつなぐ。つなぐたびに券（1 回限り・30 秒）を取る: /api/ticket/begin の乱数に束縛の鍵で署名して /api/ticket に送る
+// - Cookie のセッションが切れていたら（401）、ログインの画面へ戻す。切れたら少しずつ間をあけてつなぎ直す
+// - 画面はすべて textContent で組む（会話の文を HTML として読まない）。例外はアイコンだけで、待ち受けがページに入れた決まった絵
+//   （`icons.rs` の線画）を innerHTML で入れる。会話やファイルの中身は、決して innerHTML に入れない
+// - どの会話を開いているかは URL のフラグメント（#a=<鍵>）に置く。ファイルの木は #a=<鍵>&d=<フォルダ>、ファイルは #a=<鍵>&f=<パス>
+//   （会話のツールの行から開いたときは &l=<行> を足し、その行に印を付けて送る）
+// - ファイルなどの中身は、開いたときに頼む（{type:'call', id, kind, …} に {type:'reply', id, ok, value|error} が返る）。
+//   本人確認を通ったスマホは本人と同じに扱う（tanacode と同じ）。ファイルは読むだけの状態で開き、「編集」で書ける
+// - 開いているファイルやフォルダは、待ち受けに見張ってもらう（{type:'watch', agent, path}。Mac やエージェントが変えたら
+//   {type:'changed', path} が届き、読み直す。tanacode の WatchOpenFiles に当たる）
+// - 変更（ソース管理）は Mac のソース管理と同じ物を出し、同じ操作ができる（tanacode と同じ）。出している間は Mac と同じ間隔で
+//   読み直し、変わったときだけ描き直す。つなぎ直したとき・裏から戻ったときも読み直す
+// - 欄（textarea）は改行を LF に直すので、読んだときの改行の形（eol。多い方の形）を書くときに送り、待ち受けがその形にそろえる
+// - 画面の中の移動は pushState で、履歴に何番目かを持たせる。書きかけを聞いて「やめる」なら、ブラウザの戻る・進むを同じ数だけ打ち消す
+(() => {
+  const M = JSON.parse(document.getElementById('messages').textContent);
+  const ICONS = JSON.parse(document.getElementById('icons').textContent);
+  // Mac と同じ決まった数（変更の一覧を読み直す間隔など）
+  const CONFIG = JSON.parse(document.getElementById('config').textContent);
+  const $ = (id) => document.getElementById(id);
+  const b64u = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const RETRY_MS = [500, 1000, 2000, 5000, 10000];
+  let socket = null;
+  let retries = 0;
+  let list = null;
+  let userIcon = '';
+  let conversation = null;
+  // 手元の会話の番号（待ち受けが会話を送るたびに進める、接続ごとの通し番号）と、全部を取り直している途中か
+  let conversationSeq = null;
+  let resyncing = false;
+  // 質問の答えかけ（印ごと）・書きかけの依頼（会話ごと）・開いているツールのまとまり（会話の中の位置）
+  const drafts = new Map();
+  const composing = new Map();
+  const openTools = new Set();
+  // 中身を開いているツールの行（呼び出しの ID ごとに、頼んだ中身か失敗の文と、頼んだときの行の様子。会話を移ると捨てる）
+  const toolDetails = new Map();
+  // 返事を待っている頼み（番号ごと）
+  const calls = new Map();
+  let nextCall = 1;
+  // ファイルの木（開いているフォルダ）とファイル（読んだ中身と、編集の様子）
+  let folder = null;
+  let file = null;
+
+  const el = (tag, className, text) => {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  };
+  const button = (className, text, onClick) => {
+    const node = el('button', className, text);
+    node.type = 'button';
+    node.addEventListener('click', onClick);
+    return node;
+  };
+  // Mac と同じ線画のアイコン（中身は待ち受けが渡す決まった絵で、会話の文ではない）
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  const icon = (name) => {
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    for (const [key, value] of Object.entries({ viewBox: '0 0 24 24', class: 'icon', fill: 'none', stroke: 'currentColor', 'stroke-width': ICONS.stroke, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' })) svg.setAttribute(key, value);
+    svg.innerHTML = ICONS.paths[name] || '';
+    return svg;
+  };
+  // アイコンと文字を並べたボタン
+  const iconButton = (className, name, text, onClick) => {
+    const node = button(className, undefined, onClick);
+    node.append(icon(name), el('span', '', text));
+    return node;
+  };
+
+  function bindingKey() {
+    return new Promise((resolve, reject) => {
+      const open = indexedDB.open('tanacode-ex-remote', 1);
+      open.onupgradeneeded = () => open.result.createObjectStore('keys');
+      open.onerror = () => reject(open.error);
+      open.onsuccess = () => {
+        const req = open.result.transaction('keys', 'readonly').objectStore('keys').get('binding');
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      };
+    });
+  }
+
+  async function post(path, body) {
+    const res = await fetch(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), credentials: 'same-origin' });
+    if (res.status === 401) throw new Error('signed-out');
+    if (!res.ok) throw new Error(String(res.status));
+    return res.json();
+  }
+
+  const signedOut = () => location.replace('/');
+
+  async function ticket() {
+    const key = await bindingKey();
+    if (!key) throw new Error('signed-out');
+    const begun = await post('/api/ticket/begin', {});
+    const signature = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key.privateKey, new TextEncoder().encode(begun.challenge));
+    const issued = await post('/api/ticket', { challenge: begun.challenge, bindingSignature: b64u(signature) });
+    return issued.ticket;
+  }
+
+  // つながりの様子の帯。出入りで会話が上下にずれるので、一番下を見ていたら付いたままにし、ずれた分を人の操作と数えない
+  function connection(text) {
+    if ($('connection').textContent === text) return;
+    noticeScroll();
+    const following = shell && seen.near && !parked && !holding;
+    $('connection').textContent = text;
+    if (following) toBottom();
+    else keepPlace();
+  }
+
+  let connecting = false;
+  async function connect() {
+    if (socket || connecting) return;
+    connecting = true;
+    connection(M.connecting);
+    let issued;
+    try {
+      issued = await ticket();
+    } catch (failure) {
+      connecting = false;
+      if (failure.message === 'signed-out') return signedOut();
+      return retry();
+    }
+    connecting = false;
+    const ws = new WebSocket(`wss://${location.host}/ws`);
+    socket = ws;
+    ws.onopen = () => {
+      // patch: 会話の差分（conversation_patch）を当てられる（示さない前の版の画面には、待ち受けは毎回全部を送る）
+      ws.send(JSON.stringify({ type: 'hello', ticket: issued, patch: true }));
+      sendVisible();
+      sendOpen();
+      // つなぎ直したら、見張りを頼み直し（見張りは接続ごと）、切れていた間の変更を読み直す
+      if (inFiles()) resync();
+      // 変更の一覧は、つなぎ直したら見張りを頼み直し（見張りは接続ごと）、読み直す（切れていた間の変更も出す）
+      if (inScm()) { scmWatching = false; watchScm(true); refreshScm(); }
+      // ターミナルは、見るのを頼み直す（見ているのは接続ごと。頼み直すと中身を全部送り直す）
+      if (inTerm()) enterTerm();
+      // ブラウザの映しは、映すのを頼み直す（映しているのは接続ごと）
+      if (inWeb()) enterWeb();
+      // プッシュ通知の購読を Mac に送り直す（画面を開いたあと、はじめてつながったとき）
+      syncPush();
+      // 切れている間にためた依頼と、送り終えていない添付を送る
+      resumeRequests();
+    };
+    ws.onmessage = (event) => {
+      retries = 0;
+      connection('');
+      let message;
+      try { message = JSON.parse(event.data); } catch { return; }
+      if (message.type === 'reply') return settle(message);
+      if (message.type === 'changed') { if (inFiles()) changed(message.path); return; }
+      if (message.type === 'scm_changed') { if (inScm()) refreshScm(); return; }
+      if (message.type === 'term_screen') return termScreen(message);
+      if (message.type === 'term_closed') return termClosed(message);
+      if (message.type === 'mirror_frame') return mirrorFrame(message);
+      if (message.type === 'mirror_stopped') return mirrorStopped();
+      if (message.type === 'mirror_busy') return mirrorBusy();
+      // 自分のアイコン（つないだときと変わったときだけ届く。一覧を描いた後に届いたら、一覧の画面だけ描き直す）
+      if (message.type === 'user_icon') {
+        userIcon = message.data;
+        if (list && !inPanel() && !opened()) render();
+        return;
+      }
+      // ファイルを見ている間は、一覧と会話が変わっても描き直さない（読んでいる所と書きかけを動かさない）
+      // 一覧は、一覧の画面と、会話がまだ無い（無い会話の知らせを出す）ときだけ描き直す（ほかのエージェントの様子が
+      // 変わっても、開いている会話を描き直さない）
+      if (message.type === 'list') { list = message.data; if (!inPanel() && (!opened() || !conversation)) render(); }
+      if (message.type === 'conversation' && message.agent === opened()) {
+        conversation = message.data;
+        conversationSeq = message.seq;
+        resyncing = false;
+        if (!inPanel()) render();
+      }
+      if (message.type === 'conversation_patch' && message.agent === opened() && !resyncing) {
+        const next = applyPatch(conversation, conversationSeq, message);
+        // 当てられない（番号が合わない・手元に無い件がある）なら、全部を取り直す（届くまでは次の差分も当てない）
+        if (!next) return askResync();
+        conversation = next;
+        conversationSeq = message.seq;
+        if (!inPanel()) render();
+      }
+    };
+    ws.onclose = () => {
+      if (socket === ws) socket = null;
+      // 番号は接続ごと。つなぎ直すと待ち受けが全部を送る
+      conversationSeq = null;
+      resyncing = false;
+      for (const pending of calls.values()) pending.reject(new Error('offline'));
+      calls.clear();
+      cutRequests();
+      connection(M.disconnected);
+      retry();
+    };
+  }
+
+  // 会話の差分を当てる（届いた差分の元の番号 base が、手元の会話の番号と同じときだけ）。件の位置は会話の中の位置
+  // （省いた数＋窓の中の位置）で、差分に無い件は手元の同じ位置の件を使う。伸びた文（append）は手元の文に足す。
+  // 当てられなければ null（全部を取り直す）
+  function applyPatch(current, seq, patch) {
+    if (!current || current.load_failed || seq === null || patch.base !== seq || current.key !== patch.agent) return null;
+    const changed = new Map(patch.items.map((entry) => [entry.at, entry]));
+    const items = [];
+    for (let at = patch.omitted; at < patch.omitted + patch.count; at += 1) {
+      const entry = changed.get(at);
+      const before = current.items[at - current.omitted];
+      if (entry && 'item' in entry) items.push(entry.item);
+      else if (entry && before && typeof before.text === 'string') items.push({ ...before, text: before.text + entry.append });
+      else if (!entry && before && at >= current.omitted) items.push(before);
+      else return null;
+    }
+    const head = patch.head || current;
+    return { ...head, items, omitted: patch.omitted };
+  }
+  // 全部を取り直す（1 回だけ頼み、届くかつなぎ直すまでは頼み直さない）
+  function askResync() {
+    if (resyncing) return;
+    resyncing = true;
+    send({ type: 'resync' });
+  }
+
+  function retry() {
+    if (document.visibilityState !== 'visible') return;
+    const wait = RETRY_MS[Math.min(retries, RETRY_MS.length - 1)];
+    retries += 1;
+    setTimeout(connect, wait);
+  }
+
+  const send = (message) => {
+    if (socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
+  };
+  const route = () => new URLSearchParams(location.hash.slice(1));
+  const opened = () => route().get('a');
+  const sendOpen = () => send({ type: 'open', agent: opened() });
+  // 画面が前に出ているかを知らせる（裏に回っても接続が残ることがあるため。前に出て見ている会話の知らせは、この端末へプッシュ通知を送らない）
+  const sendVisible = () => send({ type: 'visible', visible: document.visibilityState === 'visible' });
+  const inFiles = () => route().has('d') || route().has('f');
+  // 変更（ソース管理）の画面。#a=<鍵>&g= が一覧、&p=<パス>&s=<側>&b=<基点> を足すと差分
+  const inScm = () => route().has('g');
+  // ターミナルの画面。#a=<鍵>&t= がタブの一覧、&t=<ID> がそのターミナル
+  const inTerm = () => route().has('t');
+  // ファイル・変更・ターミナルの画面（一覧や会話が届いても描き直さない）
+  // ブラウザの画面。#a=<鍵>&w= がタブの一覧、&w=<持ち主>&x=<タブ> がそのタブの映し
+  const inWeb = () => route().has('w');
+  const inPanel = () => inFiles() || inScm() || inTerm() || inWeb();
+  // 画面の中の移動は pushState で行い、履歴に何番目かを持たせる（書きかけを聞いて「やめる」を選んだとき、
+  // ブラウザの戻る・進むを、履歴を崩さずに打ち消すため）
+  let place = history.state && Number.isInteger(history.state.i) ? history.state.i : 0;
+  if (!history.state || !Number.isInteger(history.state.i)) history.replaceState({ i: place }, '');
+  const go = (params) => {
+    const hash = new URLSearchParams(params).toString();
+    if (!leaving(hash)) return;
+    place += 1;
+    history.pushState({ i: place }, '', hash ? `#${hash}` : location.pathname);
+    routed();
+  };
+  const parentOf = (path) => (path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '');
+  const join = (dir, name) => (dir ? `${dir}/${name}` : name);
+
+  // 頼みを送り、返事を待つ。失敗は理由の id を持つ Error で返す
+  function call(kind, args) {
+    if (!socket || socket.readyState !== WebSocket.OPEN) return Promise.reject(new Error('offline'));
+    const id = nextCall++;
+    return new Promise((resolve, reject) => {
+      calls.set(id, { resolve, reject });
+      socket.send(JSON.stringify({ type: 'call', id, kind, agent: opened(), ...args }));
+    });
+  }
+  function settle(message) {
+    const pending = calls.get(message.id);
+    if (!pending) return;
+    calls.delete(message.id);
+    if (message.ok) return pending.resolve(message.value);
+    // git の失敗などは、Mac の画面と同じ文（detail）を添えて返ってくる
+    const error = new Error(message.error);
+    error.detail = message.detail;
+    pending.reject(error);
+  }
+  const failure = (error) => error.detail || M[`error_${error.message}`] || M.error_failed;
+
+  // ---- 一覧 ----
+  function renderList(view) {
+    $('bar-title').textContent = M.sessions;
+    if (!list) return;
+    if (list.me) {
+      // 自分の名前とアイコン（Mac のアプリで決めた物）
+      const me = el('div', 'me');
+      if (userIcon) {
+        const image = el('img', 'me-icon');
+        image.alt = '';
+        image.src = userIcon;
+        me.append(image);
+      }
+      me.append(el('span', 'me-name', `@${list.me.name}`));
+      view.append(me);
+    }
+    let count = 0;
+    for (const channel of list.channels) {
+      if (!channel.agents.length) continue;
+      view.append(el('h3', 'group', channel.name || M.other_channel));
+      const ul = el('ul', 'agents');
+      for (const agent of channel.agents) {
+        count += 1;
+        const li = el('li');
+        const a = el('a', 'agent');
+        a.href = `#a=${encodeURIComponent(agent.key)}`;
+        a.addEventListener('click', (event) => { event.preventDefault(); go({ a: agent.key }); });
+        const name = el('div', 'agent-name', agent.name);
+        if (agent.waiting) name.append(el('span', 'badge warn', M.waiting));
+        else if (agent.busy) name.append(el('span', 'badge busy', M.busy));
+        else if (agent.unread) name.append(el('span', 'badge', M.unread));
+        a.append(name);
+        if (agent.title) a.append(el('div', 'agent-title', agent.title));
+        li.append(a);
+        ul.append(li);
+      }
+      view.append(ul);
+    }
+    if (!count) view.append(el('p', 'lead', M.empty));
+  }
+
+  // ---- 会話 ----
+  function item(entry, index) {
+    switch (entry.kind) {
+      case 'user': {
+        const node = el('div', 'msg user');
+        if (entry.quote) node.append(quoteBox(entry.quote));
+        // 文を書かずにファイルだけを添えた依頼は、引用の箱だけを出す
+        if (entry.text) node.append(el('div', 'msg-text', entry.text));
+        if (entry.row) node.append(rowButton(entry));
+        return node;
+      }
+      case 'assistant': {
+        const node = el('div', 'msg assistant');
+        node.append(el('div', 'msg-label', entry.label), el('div', 'msg-text', entry.text));
+        if (entry.row) node.append(rowButton(entry));
+        return node;
+      }
+      case 'mention': {
+        const node = el('div', 'msg mention');
+        node.append(el('div', 'msg-label', entry.header), el('div', 'msg-text', entry.text));
+        return node;
+      }
+      case 'files': return filesCard(entry);
+      case 'notice': return el('div', entry.danger ? 'msg notice danger' : 'msg notice', entry.text);
+      case 'tools': {
+        const node = el('details', 'tools');
+        node.open = openTools.has(index);
+        node.addEventListener('toggle', () => { if (node.open) openTools.add(index); else openTools.delete(index); });
+        node.append(el('summary', '', `${M.tools} ${entry.count}`));
+        for (const row of entry.rows) node.append(toolRow(row));
+        return node;
+      }
+      default: return el('div');
+    }
+  }
+
+  // ツールの 1 行（tanacode のツールのカードと同じ）。読んだ・書いたファイルは、行を押すとそのファイルを開く
+  // （書いた物は最初に変わった行へ）。中身のある行は、右の山形で入力・差分・出力を開く（中身は開いたときに頼む）
+  function toolRow(row) {
+    const wrap = el('div', 'tool-row');
+    const head = row.file
+      ? button(`tool ${row.state} opens`, undefined, () => go(row.line ? { a: opened(), f: row.file, l: row.line } : { a: opened(), f: row.file }))
+      : el('div', `tool ${row.state}`);
+    head.append(el('span', 'tool-name', row.name), el('span', 'tool-summary', row.summary));
+    if (row.file) head.title = `${M.tool_open}: ${row.file}`;
+    wrap.append(head);
+    if (!row.detail) return wrap;
+    const shown = toolDetails.get(row.key);
+    const toggle = button(shown ? 'tool-detail-toggle open' : 'tool-detail-toggle', undefined, () => toggleToolDetail(row.key, row.state));
+    toggle.append(icon('chevron'));
+    toggle.title = M.tool_detail;
+    toggle.setAttribute('aria-label', M.tool_detail);
+    toggle.setAttribute('aria-expanded', String(Boolean(shown)));
+    wrap.append(toggle);
+    if (!shown) return wrap;
+    const body = el('div', 'tool-detail');
+    if (shown.error) body.append(el('p', 'file-note', shown.error));
+    else if (!shown.data) body.append(el('p', 'file-note', M.scm_loading));
+    else appendToolDetail(body, shown.data);
+    wrap.append(body);
+    return wrap;
+  }
+
+  // ツールの行の中身（tanacode の ToolDetail と同じ並び: 入力（子エージェントへの委譲は「プロンプト」）・差分・結果
+  // （失敗したら「エラー」で赤））。待ち受けが切った字は、tanacode と同じく改行のあとに「…（N 文字省略）」を足す
+  function appendToolDetail(body, data) {
+    const section = (label) => body.append(el('div', 'tool-section', label));
+    const shown = (text, omitted) => (omitted ? `${text}\n${M.chars_omitted.replace('{n}', omitted)}` : text);
+    if (data.input) {
+      section(data.prompt ? M.tool_prompt : M.tool_input);
+      body.append(el('pre', 'tool-pre', shown(data.input, data.input_omitted)));
+    }
+    if (data.diff && data.diff.lines.length) {
+      section(M.tool_diff);
+      appendDiff(body, data.diff);
+    }
+    if (data.output) {
+      section(data.failed ? M.tool_error_output : M.tool_output);
+      body.append(el('pre', data.failed ? 'tool-pre error' : 'tool-pre', shown(data.output, data.output_omitted)));
+    }
+  }
+
+  // ツールの行の中身を頼む（key は行ごとに重ならない印、state は頼んだときの行の様子）。待つ間に閉じた・ほかの会話へ移ったら描かない
+  async function loadToolDetail(key, state, shown) {
+    shown.state = state;
+    try {
+      shown.data = await call('tool_detail', { row: key });
+      shown.error = null;
+    } catch (error) {
+      shown.error = failure(error);
+    }
+    // 読み直した中身を描くよう、印を変える（会話の画面は、印の変わったまとまりだけを作り直す）
+    shown.rev = (shown.rev || 0) + 1;
+    if (toolDetails.get(key) === shown && !inPanel()) render();
+  }
+
+  // ツールの行の中身を開く・閉じる。開くときに頼み、開いている間は会話を描き直しても開いたまま。
+  // 呼び出しの ID が会話の中で重なっても、押した行の中身が出るよう、行の印（key）で引く。
+  // 頼みが失敗して理由を出しているときは、閉じずに 1 回押せば頼み直す
+  function toggleToolDetail(key, state) {
+    const current = toolDetails.get(key);
+    if (current && !current.error) {
+      toolDetails.delete(key);
+      return render();
+    }
+    const shown = { data: null, error: null, state };
+    toolDetails.set(key, shown);
+    render();
+    loadToolDetail(key, state, shown);
+  }
+
+  function permissionCard(c) {
+    const p = c.permission;
+    const card = el('section', 'card ask');
+    card.append(el('h2', '', p.title), el('div', 'ask-agent', p.agent));
+    if (p.description) card.append(el('p', 'lead', p.description));
+    card.append(el('pre', 'ask-body', p.body));
+    const reply = (value) => () => send({ type: 'permission', agent: c.key, id: p.id, reply: value });
+    const row = el('div', 'actions');
+    row.append(button('primary', M.allow, reply('allow')));
+    if (p.session) row.append(button('secondary', p.session, reply('session')));
+    row.append(button('secondary danger', M.deny, reply('deny')));
+    card.append(row);
+    return card;
+  }
+
+  // 質問の答えかけ（無ければ空で作る。カードも印も、この 1 つを見る）
+  function draftOf(q) {
+    if (!drafts.has(q.id)) drafts.set(q.id, q.questions.map(() => ({ picked: [], text: '' })));
+    return drafts.get(q.id);
+  }
+
+  // answers は今の答えかけ（draftOf）。答えた・取り消したら捨てるので、同じ質問がまた届くと新しい答えかけでカードを作り直す
+  function questionCard(c, answers) {
+    const q = c.question;
+    const card = el('section', 'card ask');
+    card.append(el('h2', '', M.question), el('div', 'ask-agent', q.agent));
+    const row = el('div', 'actions');
+    const submit = button('primary', M.question_send, () => {
+      send({ type: 'question', agent: c.key, id: q.id, answers });
+      drafts.delete(q.id);
+    });
+    const update = () => { submit.disabled = !answers.every((a) => a.picked.length || a.text.trim()); };
+    q.questions.forEach((question, index) => {
+      const answer = answers[index];
+      const block = el('div', 'question');
+      block.append(el('div', 'question-header', question.header), el('p', 'question-text', question.question));
+      for (const option of question.options) {
+        const chosen = answer.picked.includes(option.label);
+        const choice = button(chosen ? 'choice chosen' : 'choice', undefined, () => {
+          if (question.multi) answer.picked = chosen ? answer.picked.filter((label) => label !== option.label) : [...answer.picked, option.label];
+          else answer.picked = chosen ? [] : [option.label];
+          render();
+        });
+        choice.append(el('span', 'choice-label', option.label));
+        if (option.description) choice.append(el('span', 'choice-description', option.description));
+        block.append(choice);
+      }
+      const other = el('input', `other other-${index}`);
+      other.placeholder = M.question_other;
+      other.value = answer.text;
+      other.addEventListener('input', () => { answer.text = other.value; update(); });
+      block.append(other);
+      card.append(block);
+    });
+    update();
+    row.append(submit, button('secondary', M.question_cancel, () => {
+      send({ type: 'question', agent: c.key, id: q.id, answers: null });
+      drafts.delete(q.id);
+    }));
+    card.append(row);
+    return card;
+  }
+
+  // 会話の画面は、届くたびに作り直さず、変わった所だけを直す（返している間も、前の文を選んでコピーでき、
+  // 開いている中身・書きかけ・読んでいる位置が動かない）。shell は今の会話の画面の部品と、件ごとの印と要素
+  // （件の位置 → { sig: 中身の印, entry, node }）。会話の画面でないとき・別の会話・読めなかった会話では null
+  let shell = null;
+
+  // 見た目に出る中身。行の名前（row）と文を切ったか（cut）は、あるかどうかだけを見る（Mac を起動し直して名前が替わっても、要素を
+  // 作り直さず、選んでいる字が消えない）
+  const shownPart = ({ row, cut, ...rest }) => ({ ...rest, named: Boolean(row) });
+  // 会話の件の印（中身が同じなら要素を残す）。ツールのまとまりは、開いている行の中身の様子も入れる
+  function itemSig(entry) {
+    const text = JSON.stringify(shownPart(entry));
+    if (entry.kind !== 'tools') return text;
+    return `${text}|${entry.rows.map((row) => detailSig(row.key)).join(',')}`;
+  }
+  const detailSig = (key) => {
+    const shown = toolDetails.get(key);
+    return shown ? `${shown.state}:${shown.data ? 1 : 0}:${shown.error || ''}:${shown.rev || 0}` : '';
+  };
+
+  // 伸びただけの文（返している間の返事）は、伸びた分の字を足す（作り直さないので、選んでいる所が消えない）
+  const TEXT_KINDS = new Set(['user', 'assistant', 'notice', 'mention']);
+  function grow(prev, entry) {
+    if (prev.entry.kind !== entry.kind || !TEXT_KINDS.has(entry.kind)) return false;
+    const { text: before, ...restBefore } = shownPart(prev.entry);
+    const { text: after, ...restAfter } = shownPart(entry);
+    if (JSON.stringify(restBefore) !== JSON.stringify(restAfter) || !after.startsWith(before)) return false;
+    // 知らせのほかは、文の欄に足す
+    const holder = entry.kind === 'notice' ? prev.node : prev.node.querySelector('.msg-text');
+    if (!holder) return false;
+    const last = holder.lastChild;
+    const added = after.slice(before.length);
+    if (last && last.nodeType === Node.TEXT_NODE) last.appendData(added);
+    else holder.append(added);
+    // 行の操作のボタンの名前は、名前に使う長さに届くまで、伸びた文に合わせる
+    const menu = prev.node.querySelector('.row-button');
+    if (menu && before.trim().length < ROW_LABEL) menu.setAttribute('aria-label', rowLabel(after));
+    return true;
+  }
+
+  // 会話の画面の部品を作る（会話を開いたとき・ほかの画面から戻ったときだけ）
+  function buildShell(view, c) {
+    const items = el('div', 'items');
+    const omitted = el('p', 'omitted');
+    items.append(omitted);
+    const form = el('div', 'composer');
+    const input = el('textarea', 'request');
+    input.rows = 3;
+    input.value = composing.get(c.key) || '';
+    const submit = iconButton('primary', 'send', M.send, (event) => {
+      if (!sendable(conversation)) return;
+      markTap(event);
+      submitRequest(c.key, input.value.trim());
+    });
+    const stop = iconButton('stop-run', 'stop', M.stop, (event) => stopRun(event));
+    input.addEventListener('input', () => {
+      composing.set(c.key, input.value);
+      if (refusals.delete(c.key) || notices.delete(c.key)) drawComposer();
+      drawButtons();
+    });
+    // どんな種類のファイルも選べる（iPhone では、写真・撮る・ファイルから選ぶ一覧が出る）
+    const picker = el('input', 'attach-picker');
+    picker.type = 'file';
+    picker.multiple = true;
+    picker.hidden = true;
+    picker.addEventListener('change', () => {
+      const files = [...picker.files];
+      picker.value = '';
+      attachFiles(c.key, files);
+    });
+    const chips = el('div', 'attached');
+    // 引用の札と、「字を選ぶ」の間の知らせ
+    const quote = el('div', 'quote-strip');
+    quote.id = 'quote-strip';
+    quote.setAttribute('role', 'group');
+    const picking = el('div', 'composer-note picking');
+    picking.setAttribute('role', 'status');
+    const row = el('div', 'composer-row');
+    const attach = iconButton('tool-button', 'clip', M.attach, () => picker.click());
+    const left = el('div', 'composer-left');
+    left.append(attach, stop);
+    row.append(left, submit);
+    // 送る途中の様子か、送れなかったわけ
+    const note = el('div', 'composer-note');
+    note.setAttribute('role', 'status');
+    form.append(picking, quote, chips, input, picker, note, row);
+    view.append(items, form);
+    // asks: 確認・質問・MCP の頼み・「続ける」の帯・順番待ちのカード（{ sig, node }。中身が変わったときだけ作り直す）
+    shell = { key: c.key, items, omitted, form, input, submit, stop, attach, note, chips, quote, picking, entries: new Map(), asks: { permission: null, question: null, elicitation: null, offer: null, queue: null } };
+    drawComposer();
+  }
+
+  // 作業中は「止める」を出す。「送る」の場所と大きさは、作業中も、欄が空でも変えない（送って欄が空になったときや、作業が始まった
+  // ときに、続けて押した 2 回目が「止める」に当たらないように）。「止める」の場所は、添付をアイコンだけにして空ける
+  function drawButtons() {
+    const c = conversation;
+    if (!shell || !c || shell.key !== c.key) return;
+    shell.stop.hidden = !c.busy;
+    shell.attach.classList.toggle('compact', Boolean(c.busy));
+    shell.stop.disabled = Boolean(c.stopping) || stopped.get(c.key) === c.run;
+    // 待っている依頼があれば、止めると次が始まることを添える（Mac のツールチップと同じ文）
+    const label = c.next_waits ? M.cancel_then_next : M.stop;
+    shell.stop.title = label;
+    shell.stop.setAttribute('aria-label', label);
+    shell.submit.disabled = !sendable(c);
+  }
+
+  // ---- 順番待ち ----
+  // どの操作にも、押したときに見えていた物の ID（作業・依頼・止めている先頭の依頼）を付ける。Mac は今の物と違えば何もしないので、
+  // 二度押しや、並びが変わったあとに届いた物が、別の依頼や次の作業に効かない
+  // 止めた作業・「始める」を押した先頭の依頼・答えた帯（会話ごと。様子が変わるまで、もう一度押せないようにする）
+  const stopped = new Map();
+  // 最後に止めた作業と、そのあとに始まった作業（会話ごと。形は Queue.stopping）
+  const lastStops = new Map();
+  const startedQueues = new Map();
+  const answeredOffers = new Set();
+  // 取り消している依頼（依頼の ID ごと。形は Queue）と、入力欄に戻すのを待つ物（会話ごと）
+  const backs = new Map();
+  const restoring = new Map();
+  // 送ったが、まだ Mac の一覧に届いていない依頼の行（会話ごと）
+  const queuedLocals = new Map();
+  // 入力欄の下の知らせ（会話ごと。次に打つか送るまで出す）
+  const notices = new Map();
+
+  // 「送る」・×・「始める」・帯の答えを押した場所。画面が動いたあと、同じ場所を続けて押した 2 回目は、どのボタンにも届けない（決まりは
+  // queue.js の repeated）。キーボードで押した物（場所が無い）は数えない
+  let lastTap = null;
+  const tapOf = (event) => ({ x: event.clientX, y: event.clientY, at: event.timeStamp });
+  const markTap = (event) => { if (event.detail) lastTap = tapOf(event); };
+  document.addEventListener('click', (event) => {
+    if (!event.detail || !Queue.repeated(lastTap, tapOf(event))) return;
+    event.preventDefault();
+    event.stopPropagation();
+  }, true);
+
+  // 受け取ったが、まだ欄に戻していない取り消しを控える（ページが消えても、開き直したら続ける）。ログアウトしたら消す。控えられなくても
+  // 取り消しは続ける
+  const BACKS_KEY = 'tanacode-ex-backs';
+  function keepBacks() {
+    const list = [...[...backs.values()].filter((back) => back.phase === 'confirm'), ...[...restoring.values()].flat()];
+    try { Queue.write(localStorage, BACKS_KEY, list); } catch { /* 使えない・いっぱい */ }
+  }
+  function readBacks() {
+    try {
+      for (const back of Queue.read(localStorage, BACKS_KEY)) backs.set(back.id, back);
+    } catch { /* 使えない */ }
+  }
+  function forgetBacks() {
+    try { localStorage.removeItem(BACKS_KEY); } catch { /* 使えない */ }
+  }
+
+  // 押したことを覚えて頼む。届かなければ、また押せるように戻す
+  async function press(kind, args, undo) {
+    render();
+    try {
+      await call(kind, args);
+    } catch (error) {
+      undo();
+      notices.set(args.agent, failure(error));
+      drawComposer();
+      render();
+    }
+  }
+  function stopRun(event) {
+    const c = conversation;
+    if (!c || !c.run || stopped.get(c.key) === c.run) return;
+    if (Queue.justBegan(lastStops.get(c.key), c.run, event.timeStamp)) return;
+    // 作業が終わると、同じ場所に添付のボタンが広がって来る
+    markTap(event);
+    stopped.set(c.key, c.run);
+    lastStops.set(c.key, Queue.stopping(c.run));
+    drawButtons();
+    press('stop_run', { agent: c.key, run: c.run }, () => stopped.delete(c.key));
+  }
+  function startQueue(c) {
+    if (startedQueues.get(c.key) === c.queue.start) return;
+    startedQueues.set(c.key, c.queue.start);
+    press('queue_start', { agent: c.key, queued: c.queue.start }, () => startedQueues.delete(c.key));
+  }
+  function answerOffer(c, resume) {
+    if (answeredOffers.has(c.key)) return;
+    answeredOffers.add(c.key);
+    press('resume_offer', { agent: c.key, resume }, () => answeredOffers.delete(c.key));
+  }
+
+  // 依頼を取り消し、文と添付をこのスマホの入力欄に戻す
+  function takeBack(key, id) {
+    if (backs.has(id)) return;
+    backs.set(id, { key, ...Queue.create(id, crypto.randomUUID()) });
+    notices.delete(key);
+    advanceBack(backs.get(id));
+  }
+  async function advanceBack(back) {
+    const next = Queue.step(back, connected());
+    if (next !== 'wait') Queue.sent(back);
+    if (!inPanel()) render();
+    if (next === 'wait') return;
+    let value = null;
+    try {
+      value = await call(next === 'ask' ? 'queue_take' : 'queue_taken', { agent: back.key, queued: back.id, token: back.token });
+    } catch (error) {
+      // 切れたときは、つながったら同じ段から続ける（cutRequests・resumeRequests）
+      if (error.message === 'offline') return;
+    }
+    const done = Queue.answered(back, value);
+    if (!done) {
+      // 受け取ったと返す（Mac が外す）前に控える
+      keepBacks();
+      advanceBack(back);
+      return;
+    }
+    backs.delete(back.id);
+    if (done.restore) {
+      restoring.set(back.key, [...(restoring.get(back.key) || []), back]);
+      restoreBacks(back.key);
+      keepBacks();
+    } else {
+      keepBacks();
+      for (const entry of back.files) call('attach_drop', { file: entry.file }).catch(() => {});
+      notices.set(back.key, M[`queue_${done.note}`] || M.error_failed);
+    }
+    drawComposer();
+    if (!inPanel()) render();
+  }
+  // 戻した文と添付を、書きかけの後ろに足す。依頼を送っている間（終わると欄を空にする）と、日本語を変換している間は待つ
+  function restoreBacks(key) {
+    const waiting = restoring.get(key);
+    if (!waiting || outbox.has(key) || converting) return;
+    restoring.delete(key);
+    const showing = shell && shell.key === key;
+    let text = showing ? shell.input.value : composing.get(key) || '';
+    const lost = [];
+    for (const back of waiting) {
+      text = Queue.merge(text, back.text);
+      attached.set(key, [...attachedOf(key), ...back.files.map(({ name, file: stored }) => ({ name, blob: null, file: stored, dropped: false }))]);
+      lost.push(...back.lost);
+      // 欄に別の引用が付いていれば、そちらを残す（Mac と同じ）
+      if (back.quote && !quoted.has(key)) quoted.set(key, Queue.restored(back.quote));
+    }
+    composing.set(key, text);
+    keepBacks();
+    if (showing) shell.input.value = text;
+    if (lost.length) notices.set(key, M.attach_restore_lost.replace('{names}', lost.join(', ')));
+    drawComposer();
+    pinQuote(key);
+  }
+
+  // 「続ける」の帯（Mac の入力欄の上の帯と同じ）
+  function offerCard(c) {
+    const card = el('section', 'card ask offer');
+    const row = el('div', 'offer-actions');
+    const keep = iconButton('secondary', 'close', M.interrupted_offer_dismiss, (event) => { markTap(event); answerOffer(c, false); });
+    const resume = iconButton('secondary chosen', 'play', M.interrupted_offer_resume, (event) => { markTap(event); answerOffer(c, true); });
+    keep.disabled = resume.disabled = answeredOffers.has(c.key);
+    row.append(keep, resume);
+    card.append(el('div', 'offer-title', M.interrupted_offer), row);
+    return card;
+  }
+  // 順番待ちの依頼（Mac で積んだ物も）。locals は、送ったばかりで、まだ Mac の一覧に無い物
+  function queueCard(c, rows) {
+    const card = el('section', 'card queue');
+    const head = el('div', 'queue-head');
+    const queue = c.queue || {};
+    const text = el('div', 'queue-head-text');
+    text.append(el('span', 'queue-title', `${queue.title || M.queue_title} ${rows.length}`));
+    if (queue.note) text.append(el('span', 'queue-note', queue.note));
+    head.append(text);
+    if (queue.start) {
+      const start = iconButton('tool-button chosen', 'play', M.queue_start, (event) => { markTap(event); startQueue(c); });
+      start.disabled = startedQueues.get(c.key) === queue.start;
+      head.append(start);
+    }
+    card.append(head);
+    for (const entry of rows) {
+      const row = el('div', 'queue-row');
+      if (entry.quote) {
+        const mark = el('span', 'queue-quote');
+        mark.setAttribute('role', 'img');
+        mark.setAttribute('aria-label', entry.quote);
+        mark.title = entry.quote;
+        mark.append(icon('quote'));
+        // 一部だけの引用なら「一部」
+        if (entry.quote_tag) mark.append(el('span', 'quote-tag', entry.quote_tag));
+        row.append(mark);
+      }
+      if (entry.attached) row.append(icon('clip'));
+      row.append(el('span', 'queue-text', entry.text));
+      const back = backs.has(entry.id);
+      if (back || entry.leaving) row.append(el('span', 'queue-note', back ? M.queue_returning : M.queue_leaving));
+      const remove = button('queue-remove', undefined, (event) => { markTap(event); takeBack(c.key, entry.id); });
+      remove.append(icon('close'));
+      remove.title = M.update_queue_cancel;
+      remove.setAttribute('aria-label', `${M.update_queue_cancel}: ${entry.text}`);
+      remove.disabled = back;
+      row.append(remove);
+      card.append(row);
+    }
+    return card;
+  }
+  // 会話が届くたびに、押したことの覚えと、送ったばかりの行を片付け、帯と一覧を出す
+  function renderQueue(c) {
+    if (stopped.get(c.key) !== c.run) stopped.delete(c.key);
+    Queue.follow(lastStops.get(c.key), c.run, performance.now());
+    if (startedQueues.has(c.key) && (!c.queue || c.queue.start !== startedQueues.get(c.key))) startedQueues.delete(c.key);
+    if (!c.offer) answeredOffers.delete(c.key);
+    const locals = Queue.unseen(queuedLocals.get(c.key) || [], c.queue_seq || 0);
+    if (locals.length) queuedLocals.set(c.key, locals);
+    else queuedLocals.delete(c.key);
+    const rows = [...(c.queue ? c.queue.rows : []), ...locals];
+    setAsk('offer', c.offer ? String(answeredOffers.has(c.key)) : null, () => offerCard(c));
+    const sig = JSON.stringify([c.queue, rows, rows.map((entry) => backs.has(entry.id)), startedQueues.get(c.key) || null]);
+    setAsk('queue', rows.length ? sig : null, () => queueCard(c, rows));
+  }
+
+  // ---- 依頼を送る ----
+  // 送った依頼は、Mac が「始めた」「受け箱に積んだ」と返すまで、文と添付を入力欄に残す（送っている間は変えられない）。
+  // つながっていなければ、つながるまでためて送る。ためる・送る・聞く・やめるの順の決まりは outbox.js の Outbox にあり、ここは
+  // その答えどおりに動くだけ。依頼を送る道は advanceRequest の 1 つだけ
+  const connected = () => Boolean(socket && socket.readyState === WebSocket.OPEN);
+  // 送っている依頼（会話ごと。形は Outbox）
+  const outbox = new Map();
+  // 時間がたったら入力欄を戻す時計（会話ごとに 1 つ。1 回だけ鳴る）
+  const expiries = new Map();
+  // 送れなかったわけ（会話ごと。次に打つか送るまで出す）
+  const refusals = new Map();
+
+  function submitRequest(key, text) {
+    refusals.delete(key);
+    notices.delete(key);
+    noticeScroll();
+    // 送ると欄が打てなくなり、キーボードが閉じて位置がずれることがある
+    quietUntil = performance.now() + KEYBOARD_MS;
+    // moves: 送ったときの、人が動かした数（受け付けが届くまでに動かしたかを見る。送り直しても、始めに送ったときのまま）
+    outbox.set(key, { ...Outbox.create(crypto.randomUUID(), text, Date.now(), connected()), moves });
+    if (!socket) connect();
+    advanceRequest(key);
+  }
+
+  // 送れなかった・やめた。文と添付は入力欄に残っているので、また直して送れる
+  function releaseRequest(key, reason) {
+    clearTimeout(expiries.get(key));
+    expiries.delete(key);
+    outbox.delete(key);
+    if (reason) refusals.set(key, reason);
+    // 送っている間に取り消した依頼を戻す
+    restoreBacks(key);
+    drawComposer();
+  }
+
+  // 送りかけて切れた依頼を手放す。Mac が受け取っているかもしれないので、断ってから。手放した依頼は、つながっても送り直さない
+  function letGoRequest(key) {
+    const request = outbox.get(key);
+    if (!window.confirm(M.send_let_go_confirm)) return;
+    // 聞いている間につながって、もう済んでいるかもしれない
+    if (outbox.get(key) === request && Outbox.release(request) === 'let_go') releaseRequest(key, M.send_let_go_done);
+  }
+
+  // 依頼を次へ進める。押したとき・添付を送り終えたとき・つながったとき・切れたとき・時間がたったときに呼ぶ
+  function advanceRequest(key) {
+    const request = outbox.get(key);
+    if (!request) return;
+    // 引用も添付と同じく、Mac が行を確かめる（ID を保存する）まで待つ
+    const uploaded = attachedOf(key).every((entry) => entry.file) && (!quoted.has(key) || quoted.get(key).pinned);
+    const next = Outbox.step(request, { now: Date.now(), connected: connected(), uploaded });
+    if (next === 'expire') return releaseRequest(key, M.send_stale);
+    clearTimeout(expiries.get(key));
+    const left = Outbox.timeLeft(request, Date.now());
+    if (left !== null) expiries.set(key, setTimeout(advanceRequest, left, key));
+    if (next === 'wait') return drawComposer();
+    transmitRequest(key, request, next === 'ask');
+  }
+
+  // Mac に向けて送り、返事を待つ（advanceRequest だけが呼ぶ）。ask: 受け取っていたかだけを聞く
+  async function transmitRequest(key, request, ask) {
+    Outbox.transmitted(request);
+    drawComposer();
+    let value;
+    try {
+      value = await call('send', { agent: key, token: request.token, text: request.text, files: attachedOf(key).map((entry) => entry.file), quote: quoted.has(key) ? quoted.get(key).id : null, quote_part: (quoted.get(key) || {}).part || null, ask });
+    } catch (error) {
+      // 切れたときは onclose が進める。待つ間に手放した依頼の返事は見ない
+      if (error.message !== 'offline' && outbox.get(key) === request) releaseRequest(key, failure(error));
+      return;
+    }
+    if (outbox.get(key) !== request) return;
+    if (value.state === 'unknown') {
+      Outbox.unknown(request, crypto.randomUUID());
+      return advanceRequest(key);
+    }
+    if (value.state === 'refused') {
+      releaseRequest(key, value.reason);
+      // Mac の写しが消えていた添付は、手元の中身から送り直す（取り消して戻した物は手元に中身が無いので外す。名前はわけに出ている）
+      for (const entry of attachedOf(key)) {
+        if (!value.missing.includes(entry.file)) continue;
+        if (entry.blob) entry.file = null;
+        else forgetAttached(key, entry);
+      }
+      uploadAttached(key);
+      return;
+    }
+    if (value.state === 'queued' && value.id) {
+      // 欄を空にしても消えたように見えないよう、Mac の一覧に届くまで、行を自分で出す
+      const names = attachedOf(key);
+      const shown = request.text.split('\n')[0] || names.map((entry) => entry.name).join(', ');
+      const { text: quote = null, tag = null } = quoted.get(key) || {};
+      queuedLocals.set(key, [...(queuedLocals.get(key) || []), { id: value.id, seq: value.seq, text: shown, attached: names.length > 0, quote, quote_tag: tag, leaving: false }]);
+    }
+    // 人がいま始めた作業は、すぐ止められる
+    if (value.state === 'started') lastStops.delete(key);
+    composing.delete(key);
+    attached.delete(key);
+    quoted.delete(key);
+    if (shell && shell.key === key) shell.input.value = '';
+    releaseRequest(key);
+    if (!inPanel()) render();
+    // 受け付けられたら、どこを見ていても一番下へ動き、送った発言（か順番待ち）と、そのあとの返事を追う（Mac と同じ）。送ったあとに
+    // 人が動かしていたら（受け付けが遅れて届いた）、読んでいる所から引き戻さない
+    if (shell && shell.key === key && request.moves === moves) followLatest();
+  }
+
+  // つながったとき: ためていた依頼を進め、送り終えていない添付を送る
+  function resumeRequests() {
+    // 積んだ回数は Mac を起動し直すと数え直す。つないだら会話の全部が届くので、自分で出していた行はもう要らない
+    queuedLocals.clear();
+    for (const back of [...backs.values()]) advanceBack(back);
+    for (const key of [...quoted.keys()]) pinQuote(key);
+    for (const [key, request] of [...outbox]) {
+      Outbox.joined(request, Date.now());
+      advanceRequest(key);
+    }
+    for (const key of attached.keys()) uploadAttached(key);
+    drawComposer();
+  }
+
+  // 切れたとき: 返事を待っていた依頼は受け取られたか分からない形にし、時間がたったら入力欄を戻す時計を掛ける
+  function cutRequests() {
+    for (const back of backs.values()) Queue.cut(back);
+    for (const [key, request] of [...outbox]) {
+      Outbox.cut(request, Date.now());
+      advanceRequest(key);
+    }
+    drawComposer();
+  }
+
+  // ---- 添付 ----
+  // 送る前のファイル（会話ごと。{ name, blob, file }。file は Mac の置き場の名前で、送り終わるまでは null。blob は手元の
+  // 中身で、つながりが切れた・Mac の写しが消えたときに送り直す）
+  const attached = new Map();
+  const attachedOf = (key) => attached.get(key) || [];
+
+  // ---- 引用返信 ----
+  // 入力欄に付いている引用（会話ごとに 1 件だけ。Mac が渡す形 { id: 行の名前, text: 読み上げの 1 行, who, clock, head, code, gone,
+  // part・tag・cited: 一部だけの引用なら、その所（中は見ない）と「一部」と書き出し } に、pinned: Mac が行を確かめたか、flying: 確かめている
+  // 途中か、at: 「字を選ぶ」で選んだ所（Mac が当てるまで。Press.chosen の at）、を足した物）。文と同じく、画面を閉じるまで会話ごとに残す
+  const quoted = new Map();
+
+  // 会話の行を引用する。書いた文と添付は残し、引用だけを入れ替える。送っている間は替えない。pick: 「字を選ぶ」で選んだ所（Press.chosen）
+  function quoteRow(key, entry, pick = null) {
+    if (outbox.has(key)) return;
+    // Mac の返事が来るまでは、手元の文の頭を出しておく（選んだ所の字は写さず、出すときに行から読む。quoteHead）
+    const at = pick && pick.at;
+    const head = at ? '' : entry.text.trim().split('\n')[0].slice(0, 200);
+    quoted.set(key, { id: entry.row, text: head, who: '', clock: '', head, code: false, gone: false, part: null, at, pinned: false, flying: false });
+    notices.delete(key);
+    if (Press.widened(pick)) notices.set(key, M.quote_part_whole);
+    refusals.delete(key);
+    drawComposer();
+    if (shell && shell.key === key) shell.input.focus();
+    pinQuote(key);
+  }
+
+  // 引用した行を Mac に確かめてもらう（Mac は、行に ID が無ければここで保存する）。切れていたら、つながったときにまた頼む
+  async function pinQuote(key) {
+    const quote = quoted.get(key);
+    if (!quote || quote.pinned || quote.flying || !connected()) return;
+    quote.flying = true;
+    let value = null;
+    let reason = M.quote_lost;
+    try {
+      value = await call('quote_row', { agent: key, ...Queue.asking(quote) });
+    } catch (error) {
+      quote.flying = false;
+      if (error.message === 'offline') return;
+      reason = failure(error);
+    }
+    // 待つ間に、外したか別の行に替えた
+    if (quoted.get(key) !== quote) return;
+    if (value && value.state === 'quoted') {
+      if (Press.unmatched(quote.at, value)) notices.set(key, M.quote_part_whole);
+      Object.assign(quote, value.quote, { at: null, pinned: true, flying: false });
+      drawComposer();
+      advanceRequest(key);
+      return;
+    }
+    // 行がもう無い（Mac を起動し直した・会話が変わった）。文と添付は残し、待っていた依頼も送らずに戻す（黙って引用を減らさない）
+    dropQuote(key);
+    if (outbox.has(key)) releaseRequest(key, reason);
+    else refusals.set(key, reason);
+    drawComposer();
+  }
+
+  // 引用を外す。その引用についての知らせ（全体の引用になった）も、一緒に消す
+  function dropQuote(key) {
+    quoted.delete(key);
+    if (notices.get(key) === M.quote_part_whole) notices.delete(key);
+  }
+
+  // 引用の書き出し { tag: 一部だけの引用なら「一部」, text }。Mac が当てるまでは、選んだ所を今の行から読む（Mac に渡す前に行が変わって
+  // いたら、確かめている途中とだけ出す）
+  function quoteHead(quote) {
+    if (quote.tag) return { tag: quote.tag, text: quote.cited };
+    if (quote.at) {
+      const found = rowNamed(quote.id);
+      const same = found && Press.holds(found.entry.text, quote.at);
+      return { tag: M.quote_part, text: same ? found.entry.text.slice(quote.at.from, quote.at.to).trim().split('\n')[0].slice(0, 200) : M.quote_checking };
+    }
+    // 前の版の控えには、読み上げの 1 行だけがある
+    return { tag: null, text: quote.head || quote.text || M.quote_checking };
+  }
+
+  // 引用した人と時刻・書き出しの 2 段（箱と札で同じ）
+  function quoteLines(quote) {
+    const lines = el('span', 'quote-lines');
+    if (quote.who) {
+      const who = el('span', 'quote-who');
+      who.append(el('span', 'quote-name', quote.who));
+      if (quote.clock) who.append(el('span', 'quote-clock', quote.clock));
+      lines.append(who);
+    }
+    const head = el('span', 'quote-head');
+    if (quote.code) head.append(icon('code'));
+    const { tag, text } = quoteHead(quote);
+    if (tag) head.append(el('span', 'quote-tag', tag));
+    head.append(el('span', 'quote-text', text));
+    lines.append(head);
+    return lines;
+  }
+
+  // 入力欄の上の札（だれの・書き出し・×）
+  function drawQuote(key, locked) {
+    const quote = quoted.get(key);
+    shell.quote.hidden = !quote;
+    if (!quote) {
+      shell.input.removeAttribute('aria-describedby');
+      return shell.quote.replaceChildren();
+    }
+    const remove = button('quote-remove', undefined, (event) => {
+      markTap(event);
+      dropQuote(key);
+      drawComposer();
+      shell.input.focus();
+    });
+    remove.append(icon('close'));
+    remove.title = M.quote_remove;
+    remove.setAttribute('aria-label', M.quote_remove);
+    remove.disabled = locked;
+    const { tag, text } = quoteHead(quote);
+    const label = [quote.who, quote.clock, tag, text].filter(Boolean).join(' ');
+    shell.quote.setAttribute('aria-label', M.quote_strip.replace('{quote}', () => label));
+    shell.input.setAttribute('aria-describedby', shell.quote.id);
+    return shell.quote.replaceChildren(icon('quote'), quoteLines(quote), remove);
+  }
+
+  // 発言の中の引用の箱。押すと元の行へ飛ぶ。会話に残っていない物は、そのことだけを出す
+  function quoteBox(quote) {
+    if (quote.gone) {
+      const gone = el('div', 'quote-box gone');
+      gone.append(quoteLines(quote));
+      return gone;
+    }
+    const box = button('quote-box', undefined, (event) => { markTap(event); openQuoted(quote.id); });
+    box.setAttribute('aria-label', quote.text);
+    box.append(quoteLines(quote));
+    return box;
+  }
+
+  // 一番下（か、そのすぐ近く）を見ているか
+  const pageEnd = () => document.body.scrollHeight - window.innerHeight;
+  const nearBottom = () => Press.nearEnd({ y: window.scrollY, max: pageEnd() });
+  // 飛んだ先に留まっているか（一番下の近くへ飛んでも、返事が流れて動かない。人が一番下まで動かすか、送るまで）
+  let parked = false;
+  // 画面の位置の覚え。画面を描き直すたびとこちらが動かすたびに控え、それと違えば人が動かした物とみなす（指・ホイール・キー・
+  // 読み上げの、どの操作でも同じ。中身が伸び縮みして位置がずれた分は数えない）。画面の大きさ（shown: キーボードを除いた高さ。
+  // 拡大している分は数えない）と、一番下を見ていたか（near）も一緒に控える
+  const placeNow = () => {
+    const shown = window.visualViewport;
+    return { y: window.scrollY, max: pageEnd(), width: window.innerWidth, height: window.innerHeight, shown: shown ? Math.round(shown.height * shown.scale) : 0, near: nearBottom() };
+  };
+  let seen = placeNow();
+  const keepPlace = () => { seen = placeNow(); };
+  function toBottom() {
+    window.scrollTo(0, document.body.scrollHeight);
+    keepPlace();
+  }
+  // 人が画面を動かした数（送ったあとに動かしたかを見る）と、最後に動かした時刻・画面に触れている指の数
+  let moves = 0;
+  let movedAt = -Infinity;
+  let fingers = 0;
+  for (const name of ['touchstart', 'touchend', 'touchcancel']) document.addEventListener(name, (event) => { fingers = event.touches.length; }, { passive: true });
+  // キーボードの出入りで位置がずれうる間（この時刻まで）。人が動かし始めたら、すぐ終わりにする
+  const KEYBOARD_MS = 500;
+  let quietUntil = 0;
+  for (const name of ['focusin', 'focusout']) document.addEventListener(name, () => { quietUntil = performance.now() + KEYBOARD_MS; });
+  for (const name of ['touchmove', 'wheel', 'keydown']) document.addEventListener(name, () => { quietUntil = 0; }, { passive: true, capture: true });
+
+  // 位置と大きさが変わったことに気づく。スクロールと大きさの知らせのほか、描き直す前にも呼ぶ（知らせがまだ来ていない分も拾う）
+  function noticeScroll() {
+    const was = seen;
+    keepPlace();
+    const now = performance.now();
+    const turned = seen.width !== was.width;
+    const resized = seen.height !== was.height || seen.shown !== was.shown;
+    const moved = seen.y - was.y;
+    if ((turned || resized) && picking) {
+      // 途中で低い横向きに回して、入力欄が畳まれたら、そこから覚える
+      if (!holding.folded() && composerFolded()) holding.fold(was, seen.max);
+      else holding.resized(seen.max);
+      if (turned) holding.turned(unfoldedLeft());
+    }
+    if (Press.shifted({ turned, resized, quiet: now < quietUntil, touching: fingers > 0, since: now - movedAt })) {
+      // 人が動かしたのではない。大きさが変わり、一番下を見ていたなら、付いたままにする（上を読んでいたら動かさない）
+      if (!(turned || resized) || !was.near || parked || !shell || !shell.items.isConnected) return;
+      if (holding) holding.flowed(true);
+      else toBottom();
+      return;
+    }
+    if (Math.abs(moved) < 1) return;
+    // 人が動かした: 飛んだ先に留まるのも、一番下へ戻すのもやめる
+    moves += 1;
+    movedAt = now;
+    if (moved > 0 && seen.near) parked = false;
+    if (holding) holding.moved(was, seen);
+  }
+  window.addEventListener('scroll', noticeScroll, { passive: true });
+  window.addEventListener('resize', noticeScroll);
+  if (window.visualViewport) window.visualViewport.addEventListener('resize', noticeScroll);
+  // 一番下へ動き、これから届く分を追う
+  function followLatest() {
+    parked = false;
+    // メニューを開いている・字を選んでいる間は動かさず、終わってから動く
+    if (holding) holding.follow();
+    else toBottom();
+  }
+  // 上のバーと入力欄の間に見えている会話の範囲（横向きでは狭いので測る）
+  function openRoom() {
+    const top = document.querySelector('.bar').getBoundingClientRect().bottom;
+    return { top, height: shell.form.getBoundingClientRect().top - top };
+  }
+  // 行を、見えている範囲の真ん中に出す。入らない長い返事は、頭を出す
+  function centerRow(node) {
+    const room = openRoom();
+    const rect = node.getBoundingClientRect();
+    window.scrollBy(0, rect.top - room.top - Math.max(Press.EDGE, (room.height - rect.height) / 2));
+    keepPlace();
+  }
+  function openQuoted(id) {
+    const found = rowNamed(id);
+    if (!found) {
+      // スマホに出しているのは、会話の終わりの分だけ
+      notices.set(shell.key, M.quote_outside);
+      return drawComposer();
+    }
+    const { node } = found;
+    parked = true;
+    moves += 1;
+    const was = placeNow();
+    centerRow(node);
+    if (holding) holding.moved(was, seen);
+    node.classList.remove('flash');
+    // 続けて押しても、もう一度光らせる
+    void node.offsetWidth;
+    node.classList.add('flash');
+    node.addEventListener('animationend', () => node.classList.remove('flash'), { once: true });
+    // 読み上げも、飛んだ先から続ける
+    node.tabIndex = -1;
+    return node.focus({ preventScroll: true });
+  }
+
+  // ---- 会話の行の操作（長押しのメニュー） ----
+  // 人の発言と返事の行を長押しすると、「引用して返信・全文をコピー・字を選ぶ」を出す。行は Mac が付けた名前（row）で結ぶので、返事が
+  // 伸びても並びが動いても、別の行には効かない。長押しの決まりは press.js の Press
+  const rowNamed = (row) => (shell ? [...shell.entries.values()].find((entry) => entry.entry.row === row) : undefined);
+  // 押している途中の長押し { pointer: 指の番号, row, node, at, timer }・開いているメニュー { row, at, from: 開いたボタン }・「字を選ぶ」の間か
+  let pressing = null;
+  let rowMenu = null;
+  let picking = false;
+  // 長押しで開いてから、まだ指を離していないか（離したときに下の物を押さない）
+  let heldFinger = false;
+  // 長押し・メニュー・「字を選ぶ」の間は、返事が流れても一番下へ動かさない。その間の場所の覚え（Press.holding）
+  let holding = null;
+  function hold() { holding ||= Press.holding(); }
+  function unhold() {
+    if (!holding || pressing || rowMenu || picking) return;
+    const latest = holding.latest();
+    holding = null;
+    if (latest && !parked) toBottom();
+  }
+
+  // 指を置いた間だけ、その行の OS の字の選択とコールアウトを止める（いつも止めると、選んでコピーする・ページの中を探すことが減る）
+  function guardRow(node) {
+    clearTimeout(node.guard);
+    node.classList.add('pressing');
+  }
+  // tapped: 短く触って離しただけ。続けて触って単語を選べるよう、すぐ外す。長押しのあとは、OS が選び始めないよう少し残す
+  function endPress(tapped = false) {
+    if (!pressing) return;
+    const { node, timer, at } = pressing;
+    clearTimeout(timer);
+    if (tapped) node.classList.remove('pressing');
+    else node.guard = setTimeout(() => node.classList.remove('pressing'), Press.RELEASE_MS);
+    lastTouch = tapped ? { ...at, at: performance.now() } : null;
+    pressing = null;
+    unhold();
+  }
+  // 最後に短く触った所と時刻
+  let lastTouch = null;
+  function firePress() {
+    const { row, at } = pressing;
+    heldFinger = true;
+    openRowMenu(row, at, null);
+    endPress();
+  }
+  document.addEventListener('pointerdown', (event) => {
+    endPress();
+    const node = event.target.closest('.msg');
+    const found = node && shell && [...shell.entries.values()].find((entry) => entry.node === node);
+    if (!found || !found.entry.row || rowMenu) return;
+    // 入力欄の中の選択は数えない（会話の字を選んでいるときだけ、OS に任せる）
+    const chosen = window.getSelection();
+    const already = !chosen.isCollapsed && shell.items.contains(chosen.anchorNode);
+    const control = Boolean(event.target.closest('button, a, input, summary'));
+    const at = { x: event.clientX, y: event.clientY };
+    const again = Press.again(lastTouch, at, performance.now());
+    if (!Press.begins({ pointer: event.pointerType, primary: event.isPrimary, already, selecting: picking, control, again })) return;
+    guardRow(node);
+    hold();
+    pressing = { pointer: event.pointerId, row: found.entry.row, node, at, timer: setTimeout(firePress, Press.HOLD_MS) };
+  });
+  // 押している指の出来事か（iPad では、つないだマウスの動きも一緒に届く）
+  const ours = (event) => Boolean(pressing) && event.pointerId === pressing.pointer;
+  // 指が動いた: 長押しをやめ、見送った分も動かさない（人がスクロールしている）
+  const dragPress = () => {
+    if (pressing && holding) holding.moved(seen, seen);
+    endPress();
+  };
+  document.addEventListener('pointermove', (event) => {
+    if (ours(event) && Press.moved(pressing.at, { x: event.clientX, y: event.clientY })) dragPress();
+  });
+  document.addEventListener('pointerup', (event) => { if (ours(event)) endPress(true); });
+  // スクロールや端のスワイプを、ブラウザが始めた
+  document.addEventListener('pointercancel', (event) => { if (ours(event)) dragPress(); });
+  // 長押しで OS のメニューも出す機種では、こちらだけを出す（早く来たら、時計を待たずに出す）
+  document.addEventListener('contextmenu', (event) => {
+    if (!pressing && !heldFinger) return;
+    event.preventDefault();
+    if (pressing) firePress();
+  });
+  // 長押しのあとに指を離しても、下の物を押したことにしない
+  document.addEventListener('touchend', (event) => {
+    if (!heldFinger) return;
+    heldFinger = false;
+    if (event.cancelable) event.preventDefault();
+  }, { passive: false });
+  document.addEventListener('touchcancel', () => { heldFinger = false; });
+
+  // 長押しができない使い方（読み上げ・外付けのキーボード）の入口。ふだんは見えず、フォーカスが来ると行の右上に出る。Tab で止まるのは
+  // 1 つだけで、上下のキーで行を移る
+  const ROW_LABEL = 40;
+  const rowLabel = (text) => `${M.row_menu}: ${text.trim().slice(0, ROW_LABEL)}`;
+  function rowButton(entry) {
+    const node = button('row-button', undefined, () => {
+      const found = [...shell.entries.values()].find((other) => other.node === node.parentNode);
+      if (!found) return;
+      const rect = node.getBoundingClientRect();
+      openRowMenu(found.entry.row, { x: rect.left, y: rect.top + rect.height / 2 }, node);
+    });
+    node.append(icon('more'));
+    node.tabIndex = -1;
+    node.setAttribute('aria-haspopup', 'menu');
+    node.setAttribute('aria-label', rowLabel(entry.text));
+    node.addEventListener('keydown', (event) => {
+      const buttons = [...shell.items.querySelectorAll('.row-button')];
+      const to = Press.step(event.key, buttons.indexOf(node), buttons.length);
+      if (to === null) return;
+      event.preventDefault();
+      node.tabIndex = -1;
+      buttons[to].tabIndex = 0;
+      buttons[to].focus();
+      buttons[to].parentNode.scrollIntoView({ block: 'nearest' });
+    });
+    return node;
+  }
+  // Tab で止まるボタンを 1 つにそろえる（フォーカスのある物か、いちばん新しい行）
+  function roveRows() {
+    const buttons = [...shell.items.querySelectorAll('.row-button')];
+    const stop = buttons.find((node) => node === document.activeElement || (rowMenu && node === rowMenu.from)) || buttons[buttons.length - 1];
+    for (const node of buttons) node.tabIndex = node === stop ? 0 : -1;
+  }
+
+  function openRowMenu(row, at, from) {
+    closeRowMenu(false);
+    const found = rowNamed(row);
+    if (!found) return;
+    hold();
+    // inset: 行の頭から押した所まで（「字を選ぶ」で入力欄を畳むと行の場所が動くので、行からの差で持つ）
+    rowMenu = { row, at, from, inset: at.y - found.node.getBoundingClientRect().top };
+    const { key } = shell;
+    const line = (name, label, run) => {
+      const node = button('bar-menu-row', undefined, (event) => {
+        if (node.getAttribute('aria-disabled') === 'true') return;
+        // メニューが消えて下の物が出るので、続けて押した 2 回目を受けない
+        markTap(event);
+        // 開いている間に伸びた文も入れる
+        const now = rowNamed(row);
+        const { inset } = rowMenu;
+        closeRowMenu(true);
+        if (now) run(now, inset);
+      });
+      node.tabIndex = -1;
+      node.setAttribute('role', 'menuitem');
+      node.append(icon(name), el('span', 'bar-menu-name', label));
+      return node;
+    };
+    const quote = line('quote', M.quote_reply_entry, ({ entry }) => quoteRow(key, entry));
+    // 送っている途中の依頼の引用は替えられない
+    quote.setAttribute('aria-disabled', String(outbox.has(key)));
+    $('row-menu').replaceChildren(quote, line('copy', M.row_copy, ({ entry }) => copyRow(key, entry)), line('select', M.row_select, startPicking));
+    $('row-cover').hidden = $('row-menu').hidden = false;
+    markMenuRow();
+    placeRowMenu();
+    // 指で開いたときはフォーカスを移さない（打っている途中のキーボードを閉じない）
+    if (from) quote.focus();
+  }
+  function placeRowMenu() {
+    if (!rowMenu) return;
+    const menu = $('row-menu');
+    const shown = window.visualViewport;
+    const view = shown ? { left: shown.offsetLeft, top: shown.offsetTop, width: shown.width, height: shown.height } : { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
+    const { left, top } = Press.placed(rowMenu.at, { width: menu.offsetWidth, height: menu.offsetHeight }, view);
+    menu.style.left = `${left}px`;
+    menu.style.top = `${top}px`;
+  }
+  // どの行のメニューかを、行の地で示す
+  function markMenuRow() {
+    for (const { entry, node } of shell ? shell.entries.values() : []) node.classList.toggle('held', Boolean(rowMenu) && entry.row === rowMenu.row);
+  }
+  function closeRowMenu(back) {
+    if (!rowMenu) return;
+    const { from } = rowMenu;
+    rowMenu = null;
+    $('row-cover').hidden = $('row-menu').hidden = true;
+    markMenuRow();
+    if (back && from && from.isConnected) from.focus({ preventScroll: true });
+    unhold();
+  }
+  $('row-menu').setAttribute('aria-label', M.row_menu);
+  $('row-cover').addEventListener('click', (event) => { markTap(event); closeRowMenu(true); });
+  document.addEventListener('keydown', (event) => {
+    if (!rowMenu) return;
+    if (event.key === 'Escape') { event.preventDefault(); return closeRowMenu(true); }
+    if (event.key === 'Tab') return closeRowMenu(true);
+    const rows = [...$('row-menu').querySelectorAll('button')];
+    const to = Bar.step(event.key, rows.indexOf(document.activeElement), rows.length);
+    if (to === null) return undefined;
+    event.preventDefault();
+    return rows[to].focus();
+  });
+  window.addEventListener('resize', placeRowMenu);
+  if (window.visualViewport) window.visualViewport.addEventListener('resize', placeRowMenu);
+
+  // 全文をコピーする。画面の文は長いと切ってあるので（cut）、そのときだけ Mac から全文をもらう。iOS は押した流れの中でしか写せない
+  // ので、待つ文は約束のまま渡す
+  async function copyRow(key, entry) {
+    const whole = async () => {
+      const value = await call('row_text', { agent: key, row: entry.row });
+      if (value.state !== 'text') throw new Error('not_found');
+      return value.text;
+    };
+    let note = M.row_copied;
+    try {
+      if (!entry.cut) await navigator.clipboard.writeText(entry.text);
+      else {
+        const text = whole();
+        try {
+          await navigator.clipboard.write([new ClipboardItem({ 'text/plain': text.then((all) => new Blob([all], { type: 'text/plain' })) })]);
+        } catch {
+          // ClipboardItem が無い・約束を受けないブラウザでは、文が届いてから書く
+          await navigator.clipboard.writeText(await text);
+        }
+      }
+    } catch {
+      note = M.row_copy_failed;
+    }
+    notices.set(key, note);
+    drawComposer();
+  }
+
+  // 「字を選ぶ」: 押した行の文を選んだ形から始め、終わるまで長押しを OS に任せる（どの行でも、今までどおり選べる）
+  function startPicking({ entry, node }, inset) {
+    picking = true;
+    pickedFrom = entry.row;
+    const was = placeNow();
+    hold();
+    drawPicking();
+    // 低い横向きの画面では入力欄が畳まれて（app.css の .choosing）、行の場所が動く。長押しした所が見えなくなる分だけ動かし、終わったら
+    // 戻せるよう、始める前の場所を持つ。畳まない画面（縦向き）では何も動かさない
+    const folded = composerFolded();
+    const rect = node.getBoundingClientRect();
+    const shift = Press.reveal(folded, Math.min(rect.top + inset, rect.bottom), openRoom());
+    if (shift) window.scrollBy(0, shift);
+    if (folded) {
+      keepPlace();
+      holding.fold(was, seen.max);
+    }
+    const text = node.querySelector('.msg-text');
+    if (text) window.getSelection().selectAllChildren(text);
+    refreshChoice();
+  }
+  function endPicking() {
+    if (!picking) return;
+    picking = false;
+    pickedFrom = choice = null;
+    aim.drop();
+    window.getSelection().removeAllRanges();
+    drawPicking();
+    // 畳んでいたなら、始める前の場所へ戻す（どこへ戻すか・一番下へ動くかは Press.holding が決める。一番下へは unhold が動かす）
+    if (holding.folded()) {
+      const y = holding.unfold(window.innerWidth);
+      if (y !== null) window.scrollTo(0, y);
+      keepPlace();
+    }
+    unhold();
+  }
+  // 「字を選ぶ」の間の、入力欄が畳まれているか（低い横向きの画面。app.css の .choosing）
+  const composerFolded = () => shell.input.offsetHeight === 0;
+  // 今の場所から一番下までの、入力欄を畳まない画面での残り（畳むのを少しだけやめて測る。描く前に戻すので、画面には出ない）
+  function unfoldedLeft() {
+    shell.form.classList.remove('choosing');
+    const left = pageEnd() - window.scrollY;
+    shell.form.classList.add('choosing');
+    return left;
+  }
+  function drawPicking() {
+    // 出ている物を作り直さない（読み上げが、同じ知らせを繰り返さないように）
+    if (!shell) return;
+    shell.form.classList.toggle('choosing', picking);
+    if (!picking || !shell.picking.hasChildNodes()) {
+      shell.picking.hidden = !picking;
+      shell.picking.replaceChildren(...(picking ? [el('span', '', M.row_select_note), pickButton(), button('tool-button', M.row_select_done, (event) => { markTap(event); endPicking(); })] : []));
+    }
+    refreshChoice();
+  }
+
+  // 「選んだ所を引用」。選んでいる所 { row: 行の名前, node: 行の要素, at, all }（Press.chosen の形。選んでいなければ null）と、「字を選ぶ」を
+  // 始めた行の名前、ボタンを押す間の覚え（Press.aiming）
+  let choice = null;
+  let pickedFrom = null;
+  const aim = Press.aiming();
+  // 行の文 holder の中の、何字目か（文より前なら 0、後ろなら終わり）
+  function offsetIn(holder, node, offset) {
+    const range = document.createRange();
+    range.selectNodeContents(holder);
+    const side = range.comparePoint(node, offset);
+    if (side < 0) return 0;
+    if (side === 0) range.setEnd(node, offset);
+    return String(range).length;
+  }
+  function readChoice() {
+    const selection = window.getSelection();
+    if (!picking || !shell || !selection.rangeCount || selection.isCollapsed) return null;
+    const range = selection.getRangeAt(0);
+    const rows = [];
+    for (const { entry, node } of shell.entries.values()) {
+      const holder = entry.row && node.querySelector('.msg-text');
+      if (!holder || !range.intersectsNode(holder)) continue;
+      const from = offsetIn(holder, range.startContainer, range.startOffset);
+      const to = offsetIn(holder, range.endContainer, range.endOffset);
+      if (entry.text.slice(from, to).trim()) rows.push({ row: entry.row, node, text: entry.text, from, to });
+    }
+    if (!rows.length) return null;
+    // またがって選んだら、「字を選ぶ」を始めた行（そこを選んでいなければ、選び始めの行）の、全体の引用
+    const { row, node, text, from, to } = rows.find((one) => one.row === pickedFrom) || rows[0];
+    const count = (part) => part.replace(/\s/g, '').length;
+    const across = rows.length > 1 || count(String(range)) > count(text.slice(from, to));
+    const chosen = Press.chosen(text, from, to, across);
+    return chosen && { row, node, ...chosen };
+  }
+  function refreshChoice() {
+    if (!picking || !shell) return;
+    choice = readChoice();
+    aim.changed(choice);
+    if (aim.pressing()) return;
+    const node = shell.picking.querySelector('.pick-quote');
+    // 押せない間も場所は変えない。送っている途中の依頼の引用は替えられない
+    const off = String(!choice || outbox.has(shell.key));
+    if (node && node.getAttribute('aria-disabled') !== off) node.setAttribute('aria-disabled', off);
+  }
+  function pickButton() {
+    const node = button('tool-button pick-quote', M.quote_picked, (event) => {
+      const pick = aim.take(choice, performance.now());
+      if (!pick || outbox.has(shell.key)) return refreshChoice();
+      const { key } = shell;
+      // 押している間に発言が直されると、要素は作り直される。Mac を起動し直すと、要素はそのままで名前だけが替わる
+      const found = rowNamed(pick.row) || [...shell.entries.values()].find((entry) => entry.node === pick.node && entry.entry.row);
+      // 帯が消えて下の物が動くので、続けて押した 2 回目を受けない
+      markTap(event);
+      endPicking();
+      if (found) return quoteRow(key, found.entry, Press.settled(pick, found.entry.text));
+      // 前に付けた引用があれば、そのまま残す。前の誤り（断られたわけ）が出ていると知らせが隠れるので、消してから出す
+      refusals.delete(key);
+      notices.set(key, M.quote_missing);
+      return drawComposer();
+    });
+    node.addEventListener('pointerdown', (event) => {
+      refreshChoice();
+      aim.down(choice, event.pointerId);
+      aimRect = node.getBoundingClientRect();
+    });
+    // 押すとフォーカスが移って選択が消えるのを、止められるブラウザでは止める
+    node.addEventListener('mousedown', (event) => event.preventDefault());
+    return node;
+  }
+  // ボタンを押す間の覚えは、その 1 回の押しだけの物。どこかに次に触れた・取りやめた・キーを押したら捨てる（ボタンの pointerdown より先に
+  // 届くよう、窓から拾う）。離したら、ボタンの上だったときだけ、押した知らせが来るまで持つ
+  const forgetAim = () => { aim.drop(); refreshChoice(); };
+  for (const name of ['pointerdown', 'pointercancel', 'keydown']) window.addEventListener(name, forgetAim, true);
+  // 押し込んだときのボタンの場所。押している間に会話が縮むと、指の下でボタンが動くので、離した所はこれと比べる
+  let aimRect = null;
+  window.addEventListener('pointerup', (event) => {
+    if (!aim.pressing()) return;
+    aim.up(event.pointerId, Press.on(aimRect, { x: event.clientX, y: event.clientY }), performance.now());
+    refreshChoice();
+  }, true);
+  document.addEventListener('selectionchange', refreshChoice);
+  // 会話の画面を離れる・作り直すとき、行の操作を全部やめる
+  function leaveRows() {
+    endPress();
+    closeRowMenu(false);
+    picking = false;
+    pickedFrom = choice = null;
+    aim.drop();
+    parked = false;
+    holding = null;
+    // ほかの画面へ行って戻ったあとに受け付けが届いても、動かさない
+    moves += 1;
+  }
+  // 選んだ字を OS のメニューでコピーしたら、終わりにする
+  document.addEventListener('copy', () => { if (picking) setTimeout(endPicking, 0); });
+
+  // 送れるか（送っている途中の依頼が無い・文かファイルがある。作業中でもよい。添付を送り終えていなければ、終わるまでためる）
+  const sendable = (c) => Boolean(c && shell && shell.key === c.key && !outbox.has(c.key)
+    && (attachedOf(c.key).length || shell.input.value.trim()));
+
+  // 入力欄: ファイルの札（名前と ×。Mac へ送っている間はその様子）と、依頼を送っている様子
+  function drawComposer() {
+    if (!shell) return;
+    const { key } = shell;
+    noticeScroll();
+    // 一番下を見ているときに札や知らせで欄が高くなっても、一番下に付いたままにする
+    const following = shell.entries.size > 0 && nearBottom() && !parked && !holding;
+    const request = outbox.get(key);
+    const scrolled = shell.chips.scrollTop;
+    shell.chips.replaceChildren(...attachedOf(key).map((entry) => {
+      const chip = el('div', 'attached-chip');
+      const name = el('span', 'attached-name', entry.name);
+      const remove = button('attached-remove', undefined, () => dropAttached(key, entry));
+      remove.append(icon('close'));
+      remove.title = M.attach_remove;
+      remove.setAttribute('aria-label', `${M.attach_remove}: ${entry.name}`);
+      remove.disabled = Boolean(request);
+      chip.append(icon('file'), name);
+      if (!entry.file) chip.append(el('span', 'attached-note', connected() ? M.attach_sending : M.attach_waiting));
+      chip.append(remove);
+      return chip;
+    }));
+    shell.chips.hidden = !attachedOf(key).length;
+    shell.chips.scrollTop = scrolled;
+    drawQuote(key, Boolean(request));
+    drawPicking();
+    shell.input.readOnly = Boolean(request);
+    shell.attach.disabled = Boolean(request);
+    drawButtons();
+    const refusal = refusals.get(key);
+    shell.note.className = refusal ? 'composer-note danger' : 'composer-note';
+    shell.note.replaceChildren();
+    const notice = refusal || request ? null : notices.get(key);
+    if (refusal || notice) shell.note.append(el('span', '', refusal || notice));
+    if (request) {
+      const phases = { replying: M.send_replying, checking: M.send_checking, uploading: M.send_uploading, waiting: M.send_waiting };
+      shell.note.append(el('span', '', phases[Outbox.phase(request, connected())]));
+      const release = Outbox.release(request);
+      if (release === 'cancel') shell.note.append(button('tool-button', M.send_cancel, () => releaseRequest(key)));
+      if (release === 'let_go') shell.note.append(button('tool-button', M.send_let_go, () => letGoRequest(key)));
+    }
+    shell.note.hidden = !request && !refusal && !notice;
+    if (following) toBottom();
+    // 欄が低くなって、位置がずれることがある
+    keepPlace();
+  }
+
+  function forgetAttached(key, entry) {
+    attached.set(key, attachedOf(key).filter((other) => other !== entry));
+    drawComposer();
+  }
+
+  function dropAttached(key, entry) {
+    entry.dropped = true;
+    forgetAttached(key, entry);
+    // Mac の写しも消す（消せなくても、Mac を起動したときに片付く）
+    if (entry.file) call('attach_drop', { file: entry.file }).catch(() => {});
+  }
+
+  const base64Of = (blob) => new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result.slice(reader.result.indexOf(',') + 1));
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
+
+  const tooLarge = (name) => M.attach_too_large.replace('{name}', name).replace('{size}', Math.round(CONFIG.attachMaxBytes / 1024 / 1024));
+
+  // 選んだファイルを添える。大きさの上限は tanacode と同じ（超えると伝文の上限で接続が切れるため）。数では断らない（tanacode と同じ）
+  function attachFiles(key, files) {
+    const added = [];
+    for (const blob of files) {
+      if (blob.size > CONFIG.attachMaxBytes) window.alert(tooLarge(blob.name));
+      else added.push({ name: blob.name || 'file', blob, file: null, dropped: false });
+    }
+    attached.set(key, [...attachedOf(key), ...added]);
+    refusals.delete(key);
+    drawComposer();
+    uploadAttached(key);
+  }
+
+  // まだ Mac に送っていない添付を、1 つずつ送る（会話ごとに 1 列）。つながりが切れたら残しておき、つながったら続きから送る
+  const uploading = new Set();
+  async function uploadAttached(key) {
+    if (uploading.has(key)) return;
+    uploading.add(key);
+    for (let entry; connected() && (entry = attachedOf(key).find((other) => !other.file));) {
+      try {
+        const data = await base64Of(entry.blob);
+        if (entry.dropped) continue;
+        // size は、Mac が途中で切れていないかを確かめるのに使う
+        const value = await call('attach_file', { agent: key, name: entry.name, size: entry.blob.size, data });
+        entry.file = value.file;
+        if (entry.dropped) call('attach_drop', { file: entry.file }).catch(() => {});
+        drawComposer();
+      } catch (error) {
+        if (entry.dropped) continue;
+        if (error.message === 'offline') break;
+        // 送れない添付は外して知らせる。待っていた依頼も送らずに戻す（黙って減らさない）
+        forgetAttached(key, entry);
+        if (outbox.has(key)) releaseRequest(key, M.send_attach_failed);
+        window.alert(error.message === 'too_large' ? tooLarge(entry.name) : `${entry.name}: ${failure(error)}`);
+      }
+    }
+    uploading.delete(key);
+    // 切れて抜けたあと、もうつながっていれば続ける
+    if (connected() && attachedOf(key).some((entry) => !entry.file)) return uploadAttached(key);
+    drawComposer();
+    advanceRequest(key);
+  }
+
+  // ---- 受け取ったファイル ----
+  // Mac が返した、ファイルの元の名前（場所ごと）
+  const shownNames = new Map();
+  // 保存している途中のファイル（場所ごと）
+  const downloading = new Set();
+
+  // 分けて受け取り、全部をメモリに集めてから端末に保存する（保存できる大きさは、端末のメモリで決まる。iPhone では共有の
+  // 一覧から「ファイルに保存」や、ほかのアプリを選べる）。stamp は始めの回の印で、途中で元が変わったら Mac が断る
+  async function download(path, node) {
+    if (downloading.has(path)) return;
+    downloading.add(path);
+    const label = node.lastChild;
+    const agent = opened();
+    try {
+      const parts = [];
+      let name;
+      let stamp = null;
+      for (let offset = 0, done = false; !done;) {
+        const value = await call('download_file', { agent, path, offset, stamp });
+        parts.push(Uint8Array.from(atob(value.data), (char) => char.charCodeAt(0)));
+        ({ done, name, stamp } = value);
+        offset = value.next;
+        label.textContent = M.file_downloading.replace('{n}', value.size ? Math.floor(offset * 100 / value.size) : 100);
+      }
+      const saved = new File(parts, name, { type: 'application/octet-stream' });
+      const link = el('a');
+      link.href = URL.createObjectURL(saved);
+      link.download = name;
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+    } catch (error) {
+      window.alert(`${nameOf(path)}: ${failure(error)}`);
+    }
+    downloading.delete(path);
+    label.textContent = M.file_download;
+  }
+  const downloadButton = (path) => {
+    const node = iconButton('tool-button', 'download', M.file_download, () => download(path, node));
+    return node;
+  };
+
+  // 届いた・添えたファイルのカード。行を押すとファイルの画面で開く（文字と画像。ほかは保存できる）
+  function filesCard(entry) {
+    const node = el('div', 'msg files');
+    if (entry.title) node.append(el('div', 'msg-label', entry.title));
+    if (entry.caption) node.append(el('div', 'msg-text', entry.caption));
+    for (const shown of entry.files) {
+      shownNames.set(shown.path, shown.name);
+      const row = el('div', 'file-card');
+      const open = button('file-open', undefined, () => go({ a: opened(), f: shown.path }));
+      const text = el('span', 'file-card-text');
+      text.append(el('span', 'file-card-name', shown.name));
+      if (shown.note) text.append(el('span', 'file-card-note', shown.note));
+      open.append(icon('file'), text);
+      row.append(open, downloadButton(shown.path));
+      node.append(row);
+    }
+    return node;
+  }
+
+  // 確認・質問・MCP の頼み・「続ける」の帯・順番待ちのカードを、変わったときだけ作り直す（並びはこの順で、入力欄の上）。
+  // owner はカードが持つ物（質問の答えかけ）で、替わったら中身の印が同じでも作り直す（捨てた答えかけを持ち続けない）
+  const ASK_ORDER = ['permission', 'question', 'elicitation', 'offer', 'queue'];
+  function setAsk(name, sig, make, owner = null) {
+    const current = shell.asks[name];
+    if (current && current.sig === sig && current.owner === owner) return;
+    if (current) current.node.remove();
+    shell.asks[name] = null;
+    if (sig === null) return;
+    const node = make();
+    const after = ASK_ORDER.slice(ASK_ORDER.indexOf(name) + 1).map((next) => shell.asks[next]).find(Boolean);
+    shell.form.parentNode.insertBefore(node, after ? after.node : shell.form);
+    shell.asks[name] = { sig, node, owner };
+  }
+
+  // 会話の件を、変わった件だけ作り直して並べる（件の位置は会話の中の位置。同じ位置で同じ中身なら要素を残す）。名前（row）のある行は
+  // 名前で前の要素を探す（前の行が抜けて位置がずれても、選んでいる字と押している行が替わらない）
+  function patchItems(c) {
+    const next = new Map();
+    const named = new Map([...shell.entries.values()].filter(({ entry }) => entry.row).map((prev) => [prev.entry.row, prev]));
+    const kept = new Set(c.items.map((entry) => named.get(entry.row)).filter(Boolean));
+    const nodes = c.items.map((entry, index) => {
+      const at = c.omitted + index;
+      const sig = itemSig(entry);
+      const same = shell.entries.get(at);
+      const prev = named.get(entry.row) || (kept.has(same) ? undefined : same);
+      const node = prev && (prev.sig === sig || grow(prev, entry)) ? prev.node : item(entry, at);
+      next.set(at, { sig, entry, node });
+      return node;
+    });
+    shell.entries = next;
+    // 無くなった要素を先に外す（残る要素を動かさずに済み、選んでいる字が消えない）
+    const staying = new Set([shell.omitted, ...nodes]);
+    for (const node of [...shell.items.childNodes]) if (!staying.has(node)) node.remove();
+    let cursor = shell.omitted.nextSibling;
+    for (const node of nodes) {
+      if (node === cursor) cursor = cursor.nextSibling;
+      else shell.items.insertBefore(node, cursor);
+    }
+    roveRows();
+    // メニューの行が会話から無くなったら閉じる
+    if (rowMenu && !rowNamed(rowMenu.row)) closeRowMenu(true);
+    markMenuRow();
+    // 選んでいた行が会話から無くなっても、選択が変わった知らせは来ないことがある
+    refreshChoice();
+  }
+
+  function renderConversation(view) {
+    const c = conversation;
+    if (!c) {
+      $('bar-title').textContent = '';
+      if (list) view.append(el('p', 'lead', M.not_found));
+      return;
+    }
+    $('bar-title').textContent = c.title || c.name;
+    // Mac が会話を読み込めなかった（わけを添えて出す）
+    if (c.load_failed) {
+      view.append(el('p', 'lead', M.load_failed));
+      if (c.reason) view.append(el('p', 'notice', c.reason));
+      return;
+    }
+    // 開いたあとに動いていたツールが済んだ（様子が変わった）行は、中身を頼み直す（出力が増えているため）。
+    // 印を作る前に頼み、頼んだあとの様子で印を作る（次に届いたときに、もう 1 回作り直さない）
+    for (const entry of c.items) {
+      if (entry.kind !== 'tools') continue;
+      for (const row of entry.rows) {
+        const shown = toolDetails.get(row.key);
+        if (row.detail && shown && shown.data && shown.state !== row.state) loadToolDetail(row.key, row.state, shown);
+      }
+    }
+    if (!shell) buildShell(view, c);
+    shell.omitted.hidden = !c.omitted;
+    shell.omitted.textContent = c.omitted ? M.omitted.replace('{n}', c.omitted) : '';
+    patchItems(c);
+    setAsk('permission', c.permission ? JSON.stringify(c.permission) : null, () => permissionCard(c));
+    // 質問のカードは、カードと同じ答えかけを見て、選んだ選択肢が変わった・答えかけが替わったときも作り直す
+    // （書いた文は欄が持つので、打っている間は作り直さない）
+    const answers = c.question ? draftOf(c.question) : null;
+    setAsk('question', c.question ? JSON.stringify([c.question, answers.map((answer) => answer.picked)]) : null, () => questionCard(c, answers), answers);
+    setAsk('elicitation', c.elicitation ? '' : null, () => el('p', 'notice', M.elicitation));
+    renderQueue(c);
+    shell.input.placeholder = c.busy ? M.placeholder_busy : M.placeholder;
+    drawButtons();
+  }
+
+  // 今の画面の部品を、そのまま直せるか（同じ会話の画面を出していて、部品が画面にある）
+  const shellFits = () => Boolean(shell && conversation && !conversation.load_failed && shell.key === conversation.key && shell.items.isConnected);
+
+  // 読んでいる所の件（上の帯の下の端にかかる、いちばん上の件）と、その画面の中の位置
+  function readingAnchor() {
+    const bar = document.querySelector('.bar');
+    const edge = bar ? bar.getBoundingClientRect().bottom : 0;
+    for (const { node } of shell.entries.values()) {
+      const rect = node.getBoundingClientRect();
+      if (rect.bottom > edge) return { node, top: rect.top };
+    }
+    return null;
+  }
+
+  // ---- ファイル ----
+  // 今の URL のフォルダかファイルを読み、見張ってもらう（Mac やエージェントが変えたら 'changed' が届く）
+  async function load() {
+    const params = route();
+    const key = params.get('a');
+    if (params.has('f')) {
+      const path = params.get('f');
+      // stale: 編集中に変わった、ディスクの新しい中身（「やめる」で替える）
+      // line: 会話のツールの行から開いたときの行（印を付ける）。reveal: 読めたあと、その行まで送るか（1 度だけ）
+      const line = Number.parseInt(params.get('l'), 10) || 0;
+      file = { key, path, data: null, stale: null, error: null, editing: false, draft: '', saving: false, conflict: false, note: '', line, reveal: line > 0 };
+      folder = null;
+      send({ type: 'watch', agent: key, path });
+      render();
+      try {
+        const data = await call('read_file', { path });
+        if (file && file.key === key && file.path === path) file.data = data;
+      } catch (error) {
+        // つながっていないときは、つないだときに読み直す（つながりの様子は上の帯に出る）
+        if (file && file.key === key && file.path === path && error.message !== 'offline') file.error = failure(error);
+      }
+    } else {
+      const dir = params.get('d') || '';
+      folder = { key, dir, entries: null, error: null, note: '' };
+      file = null;
+      send({ type: 'watch', agent: key, path: dir });
+      render();
+      try {
+        const value = await call('list_dir', { path: dir });
+        if (folder && folder.key === key && folder.dir === dir) Object.assign(folder, { entries: value.entries, paths: value.paths });
+      } catch (error) {
+        if (folder && folder.key === key && folder.dir === dir && error.message !== 'offline') folder.error = failure(error);
+      }
+    }
+    if (inFiles()) render();
+  }
+
+  // つなぎ直したとき: 読めていなければ読み、読めていれば見張りを頼み直して、変わっていないかを確かめる
+  function resync() {
+    const current = folder ? folder.dir : file ? file.path : null;
+    const loaded = folder ? folder.entries : file ? file.data : null;
+    if (current === null || !loaded) return load();
+    send({ type: 'watch', agent: opened(), path: current });
+    changed(current);
+  }
+
+  // 見張っている物が変わった。フォルダは読み直す。ファイルは、編集していなければ読み直し（中身が同じなら描き直さない）、
+  // 編集中なら新しい中身を控えて知らせだけを出す（保存すると衝突として聞き、「やめる」なら控えた中身に替える）
+  async function changed(path) {
+    if (folder && folder.dir === path) {
+      const { key, dir } = folder;
+      try {
+        const value = await call('list_dir', { path: dir });
+        if (folder && folder.key === key && folder.dir === dir) Object.assign(folder, { entries: value.entries, paths: value.paths, error: null });
+      } catch (error) {
+        if (folder && folder.key === key && folder.dir === dir && error.message !== 'offline') folder.error = failure(error);
+      }
+      return render();
+    }
+    if (!file || file.path !== path) return;
+    const { key } = file;
+    try {
+      const data = await call('read_file', { path });
+      if (!file || file.key !== key || file.path !== path) return;
+      // 開いたときの版に戻っていれば、控えた中身と知らせを消す（「やめる」で途中の中身を出さない）
+      if (file.data && data.version && data.version === file.data.version) {
+        if (file.stale) {
+          Object.assign(file, { stale: null, note: '' });
+          render();
+        }
+        return;
+      }
+      if (file.editing) Object.assign(file, { stale: data, note: M.file_changed });
+      else Object.assign(file, { data, stale: null, error: null, note: '' });
+    } catch (error) {
+      if (!file || file.key !== key || file.path !== path || error.message === 'offline') return;
+      file.error = failure(error);
+    }
+    render();
+  }
+
+  // URL を置き換える（名前を変えた・ゴミ箱に入れたあと。戻るで、もう無いパスに戻らないように）
+  const replaceRoute = (params) => {
+    const hash = new URLSearchParams(params).toString();
+    history.replaceState({ i: place }, '', hash ? `#${hash}` : location.pathname);
+    routed();
+  };
+  // 画面に出す名前。添えたファイルの写しは、置き場の名前でなく、Mac が返した元の名前（カードと、読んだ返事の name）で出す
+  const nameOf = (path) => (file && file.path === path && file.data && file.data.name)
+    || shownNames.get(path) || path.slice(path.lastIndexOf('/') + 1);
+
+  async function createEntry(dir) {
+    const name = window.prompt(dir ? M.file_new_folder : M.file_new_file, '');
+    if (name === null || !name.trim()) return;
+    const { key } = folder;
+    try {
+      const value = await call('create_entry', { path: folder.dir, name, dir });
+      if (dir) await changed(folder.dir);
+      else go({ a: key, f: value.path });
+    } catch (error) {
+      if (folder) { folder.note = failure(error); render(); }
+    }
+  }
+
+  async function renameEntry(path, isDir) {
+    // 保存していない変更があれば、先に保存するか聞く（tanacode の beforeRename と同じ）
+    if (!isDir && unsaved()) {
+      if (!window.confirm(M.file_save_before_rename.replace('{name}', nameOf(path)))) return;
+      await save(false);
+      if (unsaved()) return window.alert(M.file_save_failed);
+    }
+    const name = window.prompt(M.file_rename, nameOf(path));
+    if (name === null || name === nameOf(path)) return;
+    const key = opened();
+    try {
+      const value = await call('rename_entry', { path, name });
+      replaceRoute(isDir ? { a: key, d: value.path } : { a: key, f: value.path });
+    } catch (error) {
+      const target = isDir ? folder : file;
+      if (target) { target.note = failure(error); render(); }
+    }
+  }
+
+  async function trashEntry(path, isDir) {
+    const text = (!isDir && unsaved() ? M.file_trash_unsaved : M.file_trash_confirm).replace('{name}', nameOf(path));
+    if (!window.confirm(text)) return;
+    const key = opened();
+    try {
+      await call('trash_entry', { path });
+      if (file) file.editing = false;
+      replaceRoute({ a: key, d: parentOf(path) });
+    } catch (error) {
+      const target = isDir ? folder : file;
+      if (target) { target.note = failure(error); render(); }
+    }
+  }
+
+  function renderFolder(view) {
+    $('bar-title').textContent = folder.dir ? nameOf(folder.dir) : M.files;
+    if (folder.error) return view.append(el('p', 'lead', folder.error));
+    if (!folder.entries) return;
+    if (folder.dir) view.append(el('div', 'file-path', folder.dir));
+    const tools = el('div', 'file-tools');
+    tools.append(
+      iconButton('tool-button', 'file', M.file_new_file, () => createEntry(false)),
+      iconButton('tool-button', 'folder', M.file_new_folder, () => createEntry(true)),
+    );
+    // 作業フォルダそのものは、名前を変えたりゴミ箱に入れたりしない（Mac のエクスプローラーと同じ）
+    if (folder.dir) {
+      tools.append(
+        iconButton('tool-button', 'rename', M.file_rename, () => renameEntry(folder.dir, true)),
+        iconButton('tool-button danger-tool', 'trash', M.file_trash, () => trashEntry(folder.dir, true)),
+      );
+    }
+    copyTools(tools, folder.paths);
+    if (folder.note) tools.append(el('span', 'file-note', folder.note));
+    view.append(tools);
+    if (!folder.entries.length) return view.append(el('p', 'lead', M.files_empty));
+    const ul = el('ul', 'entries');
+    for (const entry of folder.entries) {
+      const path = join(folder.dir, entry.name);
+      const row = button('entry', undefined, () => go(entry.dir ? { a: folder.key, d: path } : { a: folder.key, f: path }));
+      row.append(icon(entry.dir ? 'folder' : 'file'), el('span', 'entry-name', entry.name));
+      if (entry.dir) row.append(icon('chevron'));
+      const li = el('li');
+      li.append(row);
+      ul.append(li);
+    }
+    markLong(ul, folder.entries.length);
+    view.append(ul);
+  }
+
+  // ---- 長い一覧の画面の外の行の描画を省く ----
+  // 行の数が LONG_LIST 以上の一覧（フォルダの項目・変更の一覧・ファイルの行）は、全部の行を今までどおり DOM に置いたまま、
+  // CSS の `content-visibility: auto` で画面の外の行の描画とレイアウトを省く（app.css の `.long`）。行を DOM から外さないので、
+  // ページ内の検索・選んでコピー・行へ飛ぶ・押す・長押しは今までと同じに動き、スクロールで行を作り直さない（見回りも無い）。
+  // `content-visibility` を読めないブラウザ（古い iOS の Safari）では、省かないだけで今までと同じに全部描く。行の少ない
+  // 一覧には付けない（今までと同じ）
+  const LONG_LIST = 200;
+  // 長いファイルの行を、描画を省く単位にまとめる行の数（1 行ずつにすると要素が多くなるので、まとめて省く）
+  const LINES_PER_CHUNK = 100;
+
+  // 一覧（`.entries`）の行が長ければ、画面の外の行の描画を省く印を付ける
+  function markLong(ul, count) {
+    if (count >= LONG_LIST) ul.classList.add('long');
+  }
+
+  async function save(force) {
+    file.saving = true;
+    file.note = M.file_saving;
+    render();
+    try {
+      const value = await call('write_file', { path: file.path, text: file.draft, base: force ? null : file.data.version, eol: file.data.eol });
+      file.data = { ...file.data, text: file.draft, version: value.version };
+      Object.assign(file, { editing: false, conflict: false, stale: null, note: M.file_saved });
+    } catch (error) {
+      if (error.message === 'conflict') Object.assign(file, { conflict: true, note: '' });
+      else file.note = failure(error);
+    }
+    file.saving = false;
+    render();
+  }
+
+  // 名前を変える・ゴミ箱に入れる・パスをコピーするボタン
+  const entryTools = (tools) => {
+    tools.append(downloadButton(file.path));
+    // 添えたファイルの写し（読むだけ）は、名前もゴミ箱も変えられない
+    if (!(file.data && file.data.readonly)) {
+      tools.append(
+        iconButton('tool-button', 'rename', M.file_rename, () => renameEntry(file.path, false)),
+        iconButton('tool-button danger-tool', 'trash', M.file_trash, () => trashEntry(file.path, false)),
+      );
+    }
+    copyTools(tools, file.data && file.data.paths);
+  };
+
+  // パスをコピーするボタン（tanacode のエクスプローラーのメニューの「パスをコピー」「相対パスをコピー」と同じ写し方。
+  // paths は待ち受けが返す { abs, rel }。作業フォルダそのものと作業フォルダの外のファイルは、相対パスが無いので出さない）。
+  // tanacode と同じく、写せなかったときも知らせない
+  function copyTools(tools, paths) {
+    if (!paths) return;
+    const copy = (text) => () => { if (navigator.clipboard) navigator.clipboard.writeText(text).catch(() => {}); };
+    tools.append(iconButton('tool-button', 'copy', M.explorer_copy_path, copy(paths.abs)));
+    if (paths.rel) tools.append(iconButton('tool-button', 'copy', M.explorer_copy_relative_path, copy(paths.rel)));
+  }
+
+  function renderFile(view) {
+    $('bar-title').textContent = nameOf(file.path);
+    if (file.error) return view.append(el('p', 'lead', file.error));
+    const data = file.data;
+    if (!data) return;
+    view.append(el('div', 'file-path', file.path));
+    const tools = el('div', 'file-tools');
+    if (data.kind !== 'text') {
+      entryTools(tools);
+      if (file.note) tools.append(el('span', 'file-note', file.note));
+      view.append(tools);
+      if (data.kind === 'image') {
+        // 画像は data URL で見せる（MIME は待ち受けが拡張子の表から決めた物）
+        const image = el('img', 'image-view');
+        image.alt = nameOf(file.path);
+        image.src = `data:${data.mime};base64,${data.data}`;
+        return view.append(image);
+      }
+      const why = { binary: M.file_binary, too_large: M.file_too_large, image_too_large: M.file_image_too_large }[data.kind] || M.error_failed;
+      return view.append(el('p', 'lead', why));
+    }
+    if (file.editing) {
+      const saveButton = iconButton('tool-button primary-tool', 'check', M.file_save, () => save(false));
+      saveButton.disabled = file.saving;
+      tools.append(saveButton, iconButton('tool-button', 'close', M.file_cancel, () => {
+        // 編集中にディスクが変わっていたら、その中身に替える
+        if (file.stale) Object.assign(file, { data: file.stale, stale: null });
+        Object.assign(file, { editing: false, conflict: false, note: '' });
+        render();
+      }));
+    } else if (!data.readonly) {
+      tools.append(iconButton('tool-button', 'edit', M.file_edit, () => {
+        Object.assign(file, { editing: true, draft: data.text, note: '' });
+        render();
+      }));
+    }
+    // 名前を変える・ゴミ箱は、編集中にも出す（tanacode のスマホの画面ではエクスプローラーからいつでもできる）
+    entryTools(tools);
+    if (file.note) tools.append(el('span', 'file-note', file.note));
+    view.append(tools);
+    if (file.conflict) {
+      const card = el('section', 'card conflict');
+      card.append(el('p', 'lead', M.file_conflict));
+      const row = el('div', 'actions');
+      row.append(button('secondary', M.file_overwrite, () => save(true)), button('secondary', M.file_revert, () => {
+        file.editing = false;
+        load();
+      }));
+      card.append(row);
+      view.append(card);
+    }
+    if (file.editing) {
+      const editor = el('textarea', 'file-editor');
+      editor.value = file.draft;
+      editor.spellcheck = false;
+      editor.autocapitalize = 'off';
+      editor.setAttribute('autocorrect', 'off');
+      editor.addEventListener('input', () => { file.draft = editor.value; });
+      view.append(editor);
+      return;
+    }
+    const code = el('div', 'code');
+    const lines = data.text.split('\n');
+    if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
+    const gutter = el('pre', 'gutter');
+    const text = el('pre', 'code-text');
+    code.append(gutter, text);
+    // 会話から開いた行の印（選択状態の紫。行の高さは CSS の行の高さから決まる）
+    if (file.line > 0 && file.line <= lines.length) {
+      const mark = el('div', 'line-mark');
+      mark.style.setProperty('--line', String(file.line - 1));
+      code.append(mark);
+    }
+    view.append(code);
+    fillLines(code, gutter, text, lines, data.text);
+  }
+
+  // ファイルの中身の行（行の番号と字）を入れる。行の少ないファイルは今までどおり 1 つの字で入れる。長いファイル
+  // （LONG_LIST 行以上）も全部の行を入れたまま、LINES_PER_CHUNK（100）行ずつのまとまりに分け、画面の外のまとまりの描画
+  // だけを CSS の `content-visibility` で省く（ページ内の検索・選んでコピー・行へ飛ぶは今までと同じ）。描いていないまとまりは
+  // 幅を持たないので、横の幅はいちばん長い行の字の数と行の番号の桁の数を CSS の変数で渡して取っておく
+  function fillLines(code, gutter, text, lines, whole) {
+    if (lines.length < LONG_LIST) {
+      gutter.textContent = lines.map((_, index) => index + 1).join('\n');
+      text.textContent = whole;
+      return;
+    }
+    // 長いファイルは、行を LINES_PER_CHUNK 行ずつのまとまり（ブロックの span）に分けて全部入れ、画面の外のまとまりの描画を
+    // 省く（app.css の `.code.long`。まとまりの高さは行の数から CSS が決める）。まとまりの終わりの改行は行にならないので、
+    // まとまりの終わりが空の行にならないように延ばす。終わりのまとまりは、ファイルの終わりの字をそのまま入れる（今までと同じ）
+    code.classList.add('long');
+    const chunk = (body, count) => {
+      const node = el('span', 'line-chunk', body);
+      node.style.setProperty('--lines', String(count));
+      return node;
+    };
+    for (let start = 0; start < lines.length;) {
+      let end = Math.min(lines.length, start + LINES_PER_CHUNK);
+      while (end < lines.length && lines[end - 1] === '') end += 1;
+      const tail = end === lines.length && whole.endsWith('\n') ? '\n' : '';
+      const numbers = [];
+      for (let index = start; index < end; index += 1) numbers.push(index + 1);
+      gutter.append(chunk(numbers.join('\n'), end - start));
+      text.append(chunk(lines.slice(start, end).join('\n') + tail, end - start));
+      start = end;
+    }
+    // 横の幅は、いちばん長い行の字の数と、行の番号の桁の数で取っておく（描いていないまとまりは幅を持たないので、縦に送っても
+    // 横の幅と横の位置が変わらないように）。全角の字の幅（`--code-wide`）とタブの幅（`tab-size`）は CSS から引き、引けない
+    // ときは取っておかない（今までと同じく、描いた行の幅になるだけ）
+    const style = getComputedStyle(code);
+    const wide = Number.parseFloat(style.getPropertyValue('--code-wide'));
+    const tab = Number.parseFloat(getComputedStyle(text).tabSize);
+    if (wide > 0 && tab > 0) {
+      const columns = (line) => {
+        let count = 0;
+        // U+1100 からの字（ハングル・かな・漢字・全角の記号など）を全角とみなす
+        for (const char of line) count += char === '\t' ? tab : char.codePointAt(0) >= 0x1100 ? wide : 1;
+        return count;
+      };
+      code.style.setProperty('--code-cols', String(lines.reduce((most, line) => Math.max(most, columns(line)), 0)));
+    }
+    code.style.setProperty('--gutter-cols', String(String(lines.length).length));
+  }
+
+  // 会話から開いたファイルを、読めた最初の 1 度だけ、印の行が画面の中ほどに来るまで送る（tanacode のエディタの reveal と同じ）
+  function revealLine() {
+    file.reveal = false;
+    const mark = document.querySelector('.line-mark');
+    if (mark) mark.scrollIntoView({ block: 'center' });
+  }
+
+  // ---- ブラウザの映し（tanacode のスマホのミラーリングと同じ） ----
+  // web: 開いている会話のブラウザの画面の様子。list はタブの一覧とキーのボタン、owner・target は映しているタブ、
+  // frame は最後に届いた絵の大きさ、image は最後に届いた絵（描き直して img を作り直したときに入れ直す）
+  let web = null;
+  // なぞったスクロールをまとめて送る間隔（ms）
+  const SCROLL_SEND_MS = 100;
+
+  async function enterWeb() {
+    const key = opened();
+    const params = route();
+    if (!web || web.key !== key) web = { key, list: null, error: '', note: '', saver: false, url: '', text: '' };
+    const owner = params.get('w') || null;
+    const target = params.get('x') || null;
+    // 同じタブを映し直すときは、次の絵が届くまで前の絵を出しておく
+    const same = web.owner === owner && web.target === target;
+    Object.assign(web, { owner, target, stopped: false, frame: same ? web.frame : null, image: same ? web.image : null });
+    render();
+    if (web.target) startMirror();
+    else send({ type: 'mirror_stop' });
+    try {
+      const list = await call('browser_tabs', {});
+      if (web && web.key === key) Object.assign(web, { list, error: '' });
+    } catch (error) {
+      if (web && web.key === key && error.message !== 'offline') web.error = failure(error);
+    }
+    if (inWeb()) render();
+  }
+
+  // 映し始める（絵の大きさは、スマホの画面の幅と高さを画素で）
+  function startMirror() {
+    const scale = window.devicePixelRatio || 1;
+    send({
+      type: 'mirror_start', agent: web.key, owner: web.owner, target: web.target,
+      width: Math.round(window.innerWidth * scale), height: Math.round(window.innerHeight * scale), saver: web.saver,
+    });
+  }
+
+  // 絵が届いた。描き終えたら知らせる（知らせるまで、Mac は次の絵を受け取らない）
+  function mirrorFrame(message) {
+    if (!web || !web.target) return;
+    web.frame = { width: message.width, height: message.height };
+    web.image = `data:image/jpeg;base64,${message.data}`;
+    web.stopped = false;
+    clearBusy();
+    const image = document.querySelector('.mirror-image');
+    // 絵の置き場がまだ無ければ描き直す（描き直すときに最後の絵を入れる）
+    if (!image) return render();
+    image.src = web.image;
+  }
+
+  // 「重なっています」を消す（次の絵や操作が通ったら。描き直さず、その一言だけ外す）
+  function clearBusy() {
+    if (!web || web.note !== M.error_busy) return;
+    web.note = '';
+    const note = document.querySelector('.mirror-note');
+    if (note) note.remove();
+  }
+
+  // 操作が多すぎて Mac が捨てた（ターミナルに打つ頼みと同じく、重なっていると出す）
+  function mirrorBusy() {
+    if (!web || !web.target) return;
+    web.note = M.error_busy;
+    render();
+  }
+
+  function mirrorStopped() {
+    if (!web || !web.target) return;
+    web.stopped = true;
+    render();
+  }
+
+  // 戻る・進む・読み込み直し・URL への移動
+  async function navigateMirror(navigation, url) {
+    try {
+      await call('browser_navigate', { owner: web.owner, target: web.target, navigation, ...(url ? { url } : {}) });
+      web.note = '';
+    } catch (error) {
+      web.note = failure(error);
+      render();
+    }
+  }
+
+  const mirrorInput = (input) => {
+    clearBusy();
+    send({ type: 'mirror_input', input });
+  };
+
+  function renderWebList(view) {
+    $('bar-title').textContent = M.browser;
+    if (web.error) return view.append(el('p', 'lead', web.error));
+    if (!web.list) return;
+    let count = 0;
+    for (const group of web.list.owners) {
+      if (!group.tabs.length) continue;
+      view.append(el('h3', 'group', group.label));
+      const ul = el('ul', 'entries');
+      for (const tab of group.tabs) {
+        count += 1;
+        const li = el('li');
+        const row = button(tab.current ? 'entry current' : 'entry', undefined, () => go({ a: web.key, w: group.owner, x: tab.target }));
+        row.append(icon('globe'), el('span', 'entry-name', tab.title || tab.url), el('span', 'entry-dir', tab.url));
+        li.append(row);
+        ul.append(li);
+      }
+      view.append(ul);
+    }
+    if (!count) view.append(el('p', 'lead', M.browser_empty));
+  }
+
+  function renderMirror(view) {
+    const group = web.list && web.list.owners.find((item) => item.owner === web.owner);
+    const tab = group && group.tabs.find((item) => item.target === web.target);
+    $('bar-title').textContent = tab ? (tab.title || tab.url) : M.browser;
+    // 戻る・進む・読み込み直しと、節約の切り替え（選んでいる間は紫）
+    const tools = el('div', 'file-tools');
+    for (const [name, label, navigation] of [['back', M.browser_back, 'back'], ['forward', M.browser_forward, 'forward'], ['reload', M.browser_reload, 'reload']]) {
+      const action = button('row-action', undefined, () => navigateMirror(navigation));
+      action.append(icon(name));
+      action.setAttribute('aria-label', label);
+      action.title = label;
+      tools.append(action);
+    }
+    const saver = button(web.saver ? 'tool-button chosen' : 'tool-button', M.browser_saver, () => {
+      web.saver = !web.saver;
+      render();
+      startMirror();
+    });
+    saver.setAttribute('aria-pressed', String(web.saver));
+    tools.append(saver);
+    if (web.note) tools.append(el('span', 'file-note mirror-note', web.note));
+    view.append(tools);
+    // URL を打って開く
+    const row = el('div', 'term-line');
+    const url = el('input', 'mirror-url');
+    url.placeholder = M.browser_url;
+    url.value = web.url || (tab ? tab.url : '');
+    url.autocapitalize = 'off';
+    url.spellcheck = false;
+    url.setAttribute('autocorrect', 'off');
+    url.addEventListener('input', () => { web.url = url.value; });
+    const openUrl = () => { if (url.value.trim()) { navigateMirror('open', url.value.trim()); web.url = ''; } };
+    url.addEventListener('keydown', (event) => { if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); openUrl(); } });
+    row.append(url, iconButton('tool-button primary-tool', 'send', M.browser_open, openUrl));
+    view.append(row);
+    if (web.stopped) {
+      view.append(el('p', 'lead', M.browser_stopped));
+      view.append(iconButton('tool-button primary-tool', 'play', M.browser_restart, () => { web.stopped = false; render(); startMirror(); }));
+      return;
+    }
+    // 絵（押すとタップ、なぞるとスクロール）
+    const image = el('img', 'mirror-image');
+    image.alt = tab ? (tab.title || tab.url) : '';
+    image.addEventListener('load', () => send({ type: 'mirror_done' }));
+    // 描き直して作り直したときは、最後に届いた絵を入れ直す（白いままにしない）
+    if (web.image) image.src = web.image;
+    const at = (clientX, clientY) => {
+      const box = image.getBoundingClientRect();
+      const clamp = (n) => Math.min(1, Math.max(0, n));
+      return { x: clamp((clientX - box.left) / box.width), y: clamp((clientY - box.top) / box.height) };
+    };
+    let drag = null;
+    let moved = false;
+    let pending = { dx: 0, dy: 0 };
+    let timer = null;
+    const flushScroll = () => {
+      timer = null;
+      if (!drag || (!pending.dx && !pending.dy)) return;
+      mirrorInput({ type: 'scroll', ...drag.point, deltaX: pending.dx, deltaY: pending.dy });
+      pending = { dx: 0, dy: 0 };
+    };
+    image.addEventListener('pointerdown', (event) => {
+      drag = { x: event.clientX, y: event.clientY, point: at(event.clientX, event.clientY) };
+      moved = false;
+      image.setPointerCapture(event.pointerId);
+    });
+    image.addEventListener('pointermove', (event) => {
+      if (!drag) return;
+      const box = image.getBoundingClientRect();
+      const dx = (drag.x - event.clientX) / box.width;
+      const dy = (drag.y - event.clientY) / box.height;
+      if (Math.abs(dx) + Math.abs(dy) < 0.01 && !moved) return;
+      moved = true;
+      pending = { dx: pending.dx + dx, dy: pending.dy + dy };
+      drag.x = event.clientX;
+      drag.y = event.clientY;
+      if (!timer) timer = setTimeout(flushScroll, SCROLL_SEND_MS);
+    });
+    image.addEventListener('pointerup', (event) => {
+      if (drag && !moved) mirrorInput({ type: 'tap', ...at(event.clientX, event.clientY) });
+      flushScroll();
+      drag = null;
+    });
+    image.addEventListener('pointercancel', () => { drag = null; });
+    view.append(image);
+    // 文字と、決まったキー
+    const keys = el('div', 'term-keys');
+    for (const item of (web.list && web.list.keys) || []) {
+      keys.append(button('tool-button', item.label, () => mirrorInput({ type: 'key', key: item.key })));
+    }
+    view.append(keys);
+    const textRow = el('div', 'term-line');
+    const text = el('input', 'mirror-text');
+    text.placeholder = M.terminal_placeholder;
+    text.value = web.text;
+    text.addEventListener('input', () => { web.text = text.value; });
+    const sendText = () => {
+      if (!text.value) return;
+      mirrorInput({ type: 'text', text: text.value });
+      web.text = '';
+      text.value = '';
+    };
+    text.addEventListener('keydown', (event) => { if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); sendText(); } });
+    textRow.append(text, iconButton('tool-button primary-tool', 'send', M.terminal_send, sendText));
+    view.append(textRow);
+  }
+
+  // ---- ターミナル ----
+  // term: 開いている会話のターミナルの画面の様子。list はタブと開ける場所と補助キー、id は見ているターミナル、
+  // lines は届いた中身（色とカーソル付きの行。届くたびに drop・keep を当てて今の中身にする）
+  let term = null;
+
+  // URL のターミナルの画面に入る: 一覧なら読み、ターミナルなら見るのを頼む（つなぎ直したときも、ここから頼み直す）
+  async function enterTerm() {
+    const key = opened();
+    const id = route().get('t') || null;
+    if (!term || term.key !== key) term = { key, list: null, error: '', note: '', input: '', enter: true, ctrl: false };
+    Object.assign(term, { id, lines: [], exitCode: null, cols: 0, closed: false, loaded: false });
+    send({ type: 'term_watch', agent: key, terminal: id });
+    render();
+    try {
+      const list = await call('term_list', {});
+      if (term && term.key === key) Object.assign(term, { list, error: '' });
+    } catch (error) {
+      if (term && term.key === key && error.message !== 'offline') term.error = failure(error);
+    }
+    if (inTerm()) render();
+  }
+
+  // 中身の続きが届いた: 前の中身の先頭から drop 行を捨てて keep 行を残し、届いた行を足す
+  function termScreen(message) {
+    if (!term || term.id !== message.terminal) return;
+    term.lines = term.lines.slice(message.drop, message.drop + message.keep).concat(message.lines);
+    Object.assign(term, { exitCode: message.exit_code, cols: message.cols, loaded: true });
+    drawTermScreen();
+  }
+
+  function termClosed(message) {
+    if (!term || term.id !== message.terminal) return;
+    term.closed = true;
+    render();
+  }
+
+  // 中身だけを描き直す（欄や補助キーは作り直さない。打っている途中の字と変換を切らないため）。下にいたら下へついていく
+  function drawTermScreen() {
+    const screen = document.querySelector('.term-screen');
+    if (!screen) return render();
+    const follow = screen.scrollTop + screen.clientHeight >= screen.scrollHeight - 24;
+    fillTermScreen(screen);
+    if (follow) screen.scrollTop = screen.scrollHeight;
+    const state = document.querySelector('.term-state');
+    if (state) state.textContent = term.exitCode === null || term.exitCode === undefined ? '' : `${M.terminal_exited} (${term.exitCode})`;
+  }
+
+  // 中身の行を、色とカーソル付きで入れる（tanacode のスマホと同じく、色とカーソルを出す）。送る形（行は字だけか、
+  // ひと続きの並び。キー t f b bo d it u r c）は docs/architecture.md の remote_terminal.rs の所が正本。
+  // 色は待ち受けが Mac と同じ表で直した #rrggbb で、既定の色と反転の入れ替えはこの画面の既定の色（--term-fg・--term-bg）で
+  // 行う（Mac の terminal_view の cell_colors と同じ順: 入れ替えてから、薄い字は字の色だけを薄くする）。
+  // 薄い字とカーソルの濃さは、Mac と同じ値を待ち受けから受ける（terminal::DIM_ALPHA・CURSOR_ALPHA）。字は textContent でだけ入れる
+  const HEX = /^#[0-9a-f]{6}$/;
+  const percent = (alpha) => `${Math.round(alpha * 100)}%`;
+  // 薄い字の色。先に color-mix() を読めない古いブラウザ（iOS 16.2 より前など）でも読める形を置き（#rrggbb は rgba、
+  // 既定の色は字の色のままで全体を薄くする）、そのあと color-mix() を置く。読めたときだけ全体の薄さを外す
+  function dimColor(span, base) {
+    const alpha = CONFIG.termDimAlpha;
+    if (HEX.test(base)) {
+      const [r, g, b] = [1, 3, 5].map((at) => Number.parseInt(base.slice(at, at + 2), 16));
+      span.style.color = `rgba(${r}, ${g}, ${b}, ${alpha})`;
+    } else {
+      span.style.color = base;
+      span.style.opacity = String(alpha);
+    }
+    span.style.color = `color-mix(in srgb, ${base} ${percent(alpha)}, transparent)`;
+    if (span.style.color.startsWith('color-mix')) span.style.opacity = '';
+  }
+  function fillTermScreen(screen) {
+    screen.style.setProperty('--term-cursor-alpha', percent(CONFIG.termCursorAlpha));
+    screen.style.setProperty('--term-cursor-opacity', String(CONFIG.termCursorAlpha));
+    const out = document.createDocumentFragment();
+    term.lines.forEach((line, index) => {
+      if (index) out.append('\n');
+      if (typeof line === 'string') return out.append(line);
+      for (const run of line) {
+        if (typeof run === 'string') { out.append(run); continue; }
+        const span = el('span', run.c ? 'term-cursor' : '', run.t);
+        const fg = HEX.test(run.f) ? run.f : '';
+        const bg = HEX.test(run.b) ? run.b : '';
+        const color = run.r ? bg || 'var(--term-bg)' : fg;
+        const ground = run.r ? fg || 'var(--term-fg)' : bg;
+        // 薄い字は字の色だけを薄くする（地の色は薄くしない）
+        if (run.d) dimColor(span, color || 'var(--term-fg)');
+        else if (color) span.style.color = color;
+        if (ground) span.style.background = ground;
+        if (run.bo) span.style.fontWeight = '700';
+        if (run.it) span.style.fontStyle = 'italic';
+        if (run.u) span.style.textDecoration = 'underline';
+        out.append(span);
+      }
+    });
+    screen.replaceChildren(out);
+  }
+
+  async function termCall(kind, args) {
+    try {
+      const value = await call(kind, args);
+      term.note = '';
+      return value;
+    } catch (error) {
+      term.note = failure(error);
+      render();
+      return null;
+    }
+  }
+
+  // 開ける場所の番号と、そのフォルダを送る（一覧が古ければ待ち受けが断る）
+  async function openTerm(index) {
+    const made = await termCall('term_open', { place: index, cwd: term.list.places[index].cwd });
+    if (made) go({ a: term.key, t: made.id });
+    else enterTerm();
+  }
+
+  // Ctrl を押したまま打った字にする（a〜z と @ [ \ ] ^ _ だけ。ほかはそのまま。tanacode のスマホと同じ）
+  const withCtrl = (data) => {
+    if (data.length !== 1) return data;
+    const code = data.toUpperCase().charCodeAt(0);
+    return code >= 64 && code <= 95 ? String.fromCharCode(code - 64) : data;
+  };
+
+  // 字をそのまま打つ（Ctrl のトグルが入っていれば、その 1 字を Ctrl 付きにしてトグルを切る）
+  function typeData(data) {
+    if (!data) return;
+    let sent = data;
+    if (term.ctrl) {
+      sent = withCtrl(data);
+      term.ctrl = false;
+      const toggle = document.querySelector('.term-ctrl');
+      if (toggle) { toggle.classList.remove('chosen'); toggle.setAttribute('aria-pressed', 'false'); }
+    }
+    termCall('term_write', { terminal: term.id, data: sent });
+  }
+
+  // 画面に直に打つ: 画面を押すと隠れた欄に入り、打った字をそのつど送る（日本語の変換は、決まった字だけを送る）
+  const DIRECT_KEYS = { ArrowLeft: 'left', ArrowUp: 'up', ArrowDown: 'down', ArrowRight: 'right', Escape: 'escape', Tab: 'tab' };
+  // 直に打つ欄に置いておく目印（幅の無い字。ターミナルには送らない）
+  const DIRECT_MARK = '​';
+  function directInput() {
+    const direct = el('textarea', 'term-direct');
+    direct.autocapitalize = 'off';
+    direct.spellcheck = false;
+    direct.setAttribute('autocorrect', 'off');
+    direct.setAttribute('aria-label', M.terminal_direct);
+    // 欄には目印の 1 字を置いておく（欄が空だと、Backspace を押しても消す物が無く、input が来ない機種があるため）
+    const reset = () => {
+      direct.value = DIRECT_MARK;
+      direct.setSelectionRange(DIRECT_MARK.length, DIRECT_MARK.length);
+    };
+    reset();
+    // Enter と Backspace は、keydown で来ればそこで送って既定の動きを止める（そのときは input が来ないので二重にならない）。
+    // keydown の key が Enter・Backspace で来ない機種では、input（insertLineBreak・deleteContentBackward）で送る
+    direct.addEventListener('keydown', (event) => {
+      if (event.isComposing) return;
+      if (event.key === 'Enter') { event.preventDefault(); typeData('\r'); return; }
+      if (event.key === 'Backspace') { event.preventDefault(); typeData('\x7f'); return; }
+      const key = DIRECT_KEYS[event.key];
+      if (key) { event.preventDefault(); termCall('term_write', { terminal: term.id, key }); }
+    });
+    // 字は、欄に入った字（event.data ではなく、目印のあとの中身）を送り、送ったら目印だけに戻す。変換の確定のあとに、
+    // ブラウザによって compositionend と input（insertText など）の両方が来ても、先に来た方が送り、あとの方は
+    // 目印だけの欄を見て何も送らない（同じ字を 2 回送らない）
+    const flush = () => {
+      // 目印は頭にあるとは限らない（カーソルの位置によって字のあとに残る）ので、どこにあっても全部除く
+      const text = direct.value.split(DIRECT_MARK).join('');
+      if (text) typeData(text);
+      reset();
+    };
+    direct.addEventListener('input', (event) => {
+      if (event.isComposing) return;
+      if (event.inputType === 'deleteContentBackward') { typeData('\x7f'); reset(); return; }
+      if (event.inputType === 'insertLineBreak' || event.inputType === 'insertParagraph') { typeData('\r'); reset(); return; }
+      flush();
+    });
+    direct.addEventListener('compositionend', flush);
+    direct.addEventListener('focus', reset);
+    return direct;
+  }
+
+  async function closeTerm(id) {
+    if (await termCall('term_close', { terminal: id })) {
+      if (term.id === id) replaceRoute({ a: term.key, t: '' });
+      else enterTerm();
+    }
+  }
+
+  function renderTermList(view) {
+    $('bar-title').textContent = M.terminal;
+    if (term.error) return view.append(el('p', 'lead', term.error));
+    if (!term.list) return;
+    const tools = el('div', 'file-tools');
+    term.list.places.forEach((place, index) => tools.append(iconButton('tool-button', 'terminal', place.label, () => openTerm(index))));
+    if (term.note) tools.append(el('span', 'file-note', term.note));
+    view.append(tools);
+    if (!term.list.tabs.length) return view.append(el('p', 'lead', M.terminal_empty));
+    const ul = el('ul', 'entries');
+    for (const tab of term.list.tabs) {
+      const li = el('li', 'scm-row');
+      const open = button('entry', undefined, () => go({ a: term.key, t: tab.id }));
+      open.append(icon('terminal'), el('span', 'entry-name', tab.title));
+      if (tab.tag) open.append(el('span', 'entry-dir', tab.tag));
+      if (tab.exit_code !== null && tab.exit_code !== undefined) open.append(el('span', 'entry-dir', `${M.terminal_exited} (${tab.exit_code})`));
+      const close = button('row-action', undefined, () => closeTerm(tab.id));
+      close.append(icon('close'));
+      close.setAttribute('aria-label', M.close);
+      close.title = M.close;
+      li.append(open, close);
+      ul.append(li);
+    }
+    view.append(ul);
+  }
+
+  // 1 行の入力を送る（長さの上限も制御文字の取り除きも無い。tanacode のスマホと同じ）
+  async function typeLine() {
+    const data = term.input;
+    if (!data && !term.enter) return;
+    if (await termCall('term_write', { terminal: term.id, data, enter: term.enter })) {
+      term.input = '';
+      const input = document.querySelector('.term-input');
+      if (input) input.value = '';
+    }
+  }
+
+  function renderTerm(view) {
+    const tab = term.list && term.list.tabs.find((item) => item.id === term.id);
+    $('bar-title').textContent = tab ? tab.title : M.terminal;
+    if (term.closed) return view.append(el('p', 'lead', M.terminal_closed));
+    const tools = el('div', 'file-tools');
+    tools.append(el('span', 'term-state', ''));
+    const close = iconButton('tool-button danger-tool', 'close', M.close, () => closeTerm(term.id));
+    tools.append(close);
+    if (term.note) tools.append(el('span', 'file-note', term.note));
+    view.append(tools);
+    // 桁数は Mac のまま（はみ出す分は横に送る）。画面を押すと、隠れた欄に入って直に打てる
+    const screen = el('pre', 'term-screen');
+    const direct = directInput();
+    screen.addEventListener('click', () => direct.focus({ preventScroll: true }));
+    view.append(screen, direct);
+    // 補助キー（tanacode のスマホと同じ並び）と Ctrl のトグル、1 行の入力
+    const keys = el('div', 'term-keys');
+    const ctrl = button(term.ctrl ? 'tool-button term-ctrl chosen' : 'tool-button term-ctrl', M.terminal_ctrl, () => {
+      term.ctrl = !term.ctrl;
+      ctrl.classList.toggle('chosen', term.ctrl);
+      ctrl.setAttribute('aria-pressed', String(term.ctrl));
+    });
+    ctrl.setAttribute('aria-pressed', String(Boolean(term.ctrl)));
+    keys.append(ctrl);
+    for (const item of (term.list && term.list.keys) || []) {
+      keys.append(button('tool-button', item.label, () => (item.key ? termCall('term_write', { terminal: term.id, key: item.key }) : typeData(item.data))));
+    }
+    view.append(keys);
+    const row = el('div', 'term-line');
+    const input = el('input', 'term-input');
+    input.placeholder = M.terminal_placeholder;
+    input.value = term.input;
+    input.autocapitalize = 'off';
+    input.spellcheck = false;
+    input.setAttribute('autocorrect', 'off');
+    input.addEventListener('input', () => { term.input = input.value; });
+    input.addEventListener('keydown', (event) => { if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); typeLine(); } });
+    row.append(input, iconButton('tool-button primary-tool', 'send', M.terminal_send, typeLine));
+    view.append(row);
+    const enter = el('label', 'check-row');
+    const check = el('input', 'term-enter');
+    check.type = 'checkbox';
+    check.checked = term.enter;
+    check.addEventListener('change', () => { term.enter = check.checked; });
+    enter.append(check, el('span', '', M.terminal_enter));
+    view.append(enter);
+    requestAnimationFrame(() => {
+      fillTermScreen(screen);
+      screen.scrollTop = screen.scrollHeight;
+      drawTermScreen();
+    });
+  }
+
+  // ---- 変更（ソース管理） ----
+  // scm: 開いている会話の変更の画面の様子。同じ会話の中で一覧と差分を行き来しても、書きかけのコミットメッセージは残す
+  let scm = null;
+  // 待ち受けに変更の一覧を見張ってもらっているか（見張りは接続ごと。開いている間だけ頼む）
+  let scmWatching = false;
+  const SIDES = { staged: 'staged', changed: 'changed', branch: 'branch' };
+
+  function enterScm() {
+    const key = opened();
+    if (!scm || scm.key !== key) {
+      scm = { key, state: null, stateText: '', error: '', note: '', busy: false, message: '', amend: false, branches: null, picking: false, newBranch: '', diff: null, diffText: '' };
+    }
+    const params = route();
+    scm.diff = params.has('p') ? { path: params.get('p'), side: params.get('s'), base: params.get('b') || '', data: null, error: '' } : null;
+    scm.diffText = '';
+    render();
+    refreshScm();
+    watchScm(true);
+  }
+
+  // 変更の一覧を出している間は、待ち受けに作業フォルダの下を見張ってもらい、git の様子が変わりうるとき（`scm_changed`）に
+  // 読み直す（前の 5 秒ごとの読み直しの代わり。Mac のソース管理と同じく、変わったときだけ読み直す。待ち受けは、画面が裏に
+  // 回ったら見張りを外し、取りこぼしの備えに数分に 1 回も知らせる）。一覧を離れたら、見張りをやめてもらう
+  function watchScm(on) {
+    if (!on && !scmWatching) return;
+    scmWatching = on;
+    send({ type: 'scm_watch', agent: on ? opened() : null });
+  }
+
+  // 様子（と、開いていれば差分）を読み直し、変わったときだけ描き直す（打っている途中の欄を描き直さないため）
+  // 読み込み中と操作中は飛ばす（Mac のソース管理と同じ。操作のあとは操作の側が読み直す）。読み込み中に頼まれたら
+  // （差分を開いたなど）、終わってからもう一度読む
+  async function refreshScm() {
+    if (!inScm() || !scm) return;
+    // 操作中・読み込み中に頼まれたら（scm_changed が届いたなど）、捨てずに、終わってからもう一度読む（操作のあとは操作の側が
+    // 読み直し、その読み直しのあとで、もう一度読む）
+    if (scm.busy || scm.loading) { scm.again = true; return; }
+    const current = scm;
+    current.loading = true;
+    try {
+      await readScm();
+    } finally {
+      current.loading = false;
+    }
+    if (current.again && scm === current) {
+      current.again = false;
+      refreshScm();
+    }
+  }
+
+  async function readScm() {
+    const { key } = scm;
+    let dirty = false;
+    try {
+      const state = await call('git_state', {});
+      const text = JSON.stringify(state);
+      if (scm && scm.key === key && text !== scm.stateText) {
+        Object.assign(scm, { state, stateText: text, error: '' });
+        dirty = true;
+      }
+    } catch (error) {
+      if (scm && scm.key === key && error.message !== 'offline' && scm.error !== failure(error)) { scm.error = failure(error); dirty = true; }
+    }
+    // 差分を見ているファイルが一覧から消えたら（ステージした・破棄したなど）、一覧に戻る（Mac が選びをやめるのと同じ）
+    if (scm && scm.diff && scm.state && !stillListed(scm.state, scm.diff)) return replaceRoute({ a: scm.key, g: '' });
+    const diff = scm && scm.diff;
+    if (diff) {
+      try {
+        const data = await call('git_diff', { path: diff.path, side: diff.side, ...(diff.side === SIDES.branch ? { base: diff.base } : {}) });
+        const text = JSON.stringify(data);
+        if (scm && scm.diff === diff && text !== scm.diffText) { Object.assign(diff, { data, error: '' }); scm.diffText = text; dirty = true; }
+      } catch (error) {
+        if (scm && scm.diff === diff && error.message !== 'offline') { diff.error = failure(error); dirty = true; }
+      }
+    }
+    if (dirty && inScm()) render();
+  }
+
+  // 差分を見ているファイルが、今も一覧のその側にあるか（Mac の `scm_view` の `receive` と同じ見方）
+  function stillListed(state, diff) {
+    if (!state.repo) return false;
+    const has = (items) => items.some((item) => item.path === diff.path);
+    if (diff.side === SIDES.staged) return has(state.staged);
+    if (diff.side === SIDES.changed) return has(state.changed);
+    return Boolean(state.base && state.base.merge_base === diff.base && has(state.branch_files));
+  }
+
+  // 操作（ステージなど）。終わったら読み直す。失敗は Mac と同じ文を出す
+  async function runGit(action, args = {}) {
+    if (scm.busy) return false;
+    Object.assign(scm, { busy: true, note: '' });
+    render();
+    let ok = true;
+    try {
+      await call('git_run', { action, ...args });
+    } catch (error) {
+      ok = false;
+      scm.note = failure(error);
+    }
+    scm.busy = false;
+    render();
+    await refreshScm();
+    return ok;
+  }
+
+  // 破棄は、出している一覧のパスだけを送る（「すべて破棄」も。確かめている間に増えた、見ていない物は巻き込まない。Mac・tanacode と同じ）
+  const discard = (paths, all) => {
+    const text = all ? M.scm_discard_all_confirm : M.scm_discard_confirm.replace('{path}', paths[0]);
+    if (window.confirm(text)) runGit('discard', { paths });
+  };
+
+  async function commit() {
+    if (await runGit('commit', { message: scm.message, amend: scm.amend })) {
+      Object.assign(scm, { message: '', amend: false });
+      render();
+    }
+  }
+
+  async function pickBranch() {
+    scm.picking = !scm.picking;
+    render();
+    if (!scm.picking) return;
+    try {
+      scm.branches = await call('git_branches', {});
+    } catch (error) {
+      scm.note = failure(error);
+    }
+    render();
+  }
+
+  async function checkout(branch, mode) {
+    if (await runGit('checkout', { branch, mode })) {
+      Object.assign(scm, { picking: false, newBranch: '' });
+      render();
+    }
+  }
+
+  // 一覧の 1 行（記号は Mac と同じ字と色合い。押すと差分）
+  function scmRow(item, side, actions) {
+    const li = el('li', 'scm-row');
+    const open = button('entry', undefined, () => go({ a: scm.key, g: '', p: item.path, s: side, ...(side === SIDES.branch ? { b: scm.state.base.merge_base } : {}) }));
+    const name = el('span', 'entry-name', nameOf(item.path));
+    const dir = parentOf(item.path);
+    open.append(icon('file'), name);
+    if (dir) open.append(el('span', 'entry-dir', dir));
+    if (item.added !== undefined) open.append(el('span', 'entry-dir', item.binary ? M.scm_binary : `+${item.added} −${item.removed}`));
+    open.append(el('span', `scm-code tone-${item.tone}`, item.code));
+    if (item.code === 'D') name.classList.add('deleted');
+    li.append(open);
+    for (const [iconName, label, onClick] of actions) {
+      const action = button('row-action', undefined, onClick);
+      action.append(icon(iconName));
+      action.setAttribute('aria-label', label);
+      action.title = label;
+      action.disabled = scm.busy;
+      li.append(action);
+    }
+    return li;
+  }
+
+  function scmGroup(view, title, count, headerActions, rows) {
+    const head = el('div', 'scm-head');
+    head.append(el('h3', 'group', `${title} (${count})`));
+    for (const [name, label, onClick] of headerActions) {
+      const action = iconButton('tool-button', name, label, onClick);
+      action.disabled = scm.busy;
+      head.append(action);
+    }
+    view.append(head);
+    const ul = el('ul', 'entries');
+    rows.forEach((row) => ul.append(row));
+    markLong(ul, rows.length);
+    view.append(ul);
+  }
+
+  function renderBranchPicker(view) {
+    const box = el('section', 'card branch-picker');
+    if (!scm.branches) { view.append(box); return; }
+    const list = (title, names, mode) => {
+      if (!names.length) return;
+      box.append(el('div', 'question-header', title));
+      for (const name of names) {
+        const current = mode === 'local' && name === scm.state.branch;
+        const choice = button(current ? 'choice chosen' : 'choice', undefined, () => { if (!current) checkout(name, mode); });
+        choice.disabled = scm.busy;
+        choice.append(el('span', 'choice-label', name));
+        box.append(choice);
+      }
+    };
+    list(M.scm_local_branches, scm.branches.local, 'local');
+    list(M.scm_remote_branches, scm.branches.remote, 'remote');
+    const input = el('input', 'new-branch');
+    input.placeholder = M.scm_new_branch;
+    input.value = scm.newBranch;
+    input.autocapitalize = 'off';
+    input.setAttribute('autocorrect', 'off');
+    input.addEventListener('input', () => { scm.newBranch = input.value; create.disabled = scm.busy || !input.value.trim(); });
+    const create = iconButton('tool-button primary-tool', 'add', M.scm_create, () => checkout(scm.newBranch.trim(), 'create'));
+    create.disabled = scm.busy || !scm.newBranch.trim();
+    const row = el('div', 'file-tools');
+    row.append(input, create);
+    box.append(row);
+    view.append(box);
+  }
+
+  function renderScm(view) {
+    $('bar-title').textContent = M.changes;
+    if (scm.error) view.append(el('p', 'lead', scm.error));
+    const state = scm.state;
+    if (!state) return view.append(el('p', 'lead', M.scm_loading));
+    if (!state.repo) return view.append(el('p', 'lead', M.scm_not_repo));
+    // ブランチと同期
+    const bar = el('div', 'file-tools');
+    const branch = el('span', 'scm-branch');
+    branch.append(icon('branch'), el('span', '', state.branch || M.scm_detached));
+    if (state.ahead || state.behind) branch.append(el('span', 'entry-dir', `↑${state.ahead} ↓${state.behind}`));
+    bar.append(branch);
+    for (const [name, label, onClick] of [
+      ['branch', M.scm_switch_branch, pickBranch],
+      ['fetch', M.scm_fetch, () => runGit('fetch')],
+      ['pull', M.scm_pull, () => runGit('pull')],
+      ['push', M.scm_push, () => runGit('push')],
+      ['default_branch', M.scm_latest_default, () => runGit('switch_default')],
+    ]) {
+      const action = iconButton('tool-button', name, label, onClick);
+      action.disabled = scm.busy;
+      bar.append(action);
+    }
+    view.append(bar);
+    if (scm.picking) renderBranchPicker(view);
+    if (scm.note) view.append(el('p', 'notice danger-note', scm.note));
+    // コミット
+    const box = el('div', 'composer-inline');
+    const message = el('textarea', 'commit-message');
+    message.rows = 2;
+    message.placeholder = M.scm_message_placeholder;
+    message.value = scm.message;
+    message.addEventListener('input', () => { scm.message = message.value; });
+    const amend = el('label', 'check-row');
+    const check = el('input', 'amend');
+    check.type = 'checkbox';
+    check.checked = scm.amend;
+    check.addEventListener('change', async () => {
+      scm.amend = check.checked;
+      // 修正するときは、欄が空なら直前のメッセージを入れる（Mac と同じ）
+      if (scm.amend && !scm.message.trim()) {
+        try { scm.message = (await call('git_last_message', {})).message; } catch { /* 入れられなくても、そのまま書ける */ }
+      }
+      render();
+    });
+    amend.append(check, el('span', '', M.scm_amend));
+    const commitButton = iconButton('tool-button primary-tool', 'commit', M.scm_commit, commit);
+    commitButton.disabled = scm.busy;
+    box.append(message, amend, commitButton);
+    view.append(box);
+    // 変更の一覧（Mac と同じ並び: ステージ済み・変更・ブランチの変更）
+    if (!state.staged.length && !state.changed.length) view.append(el('p', 'lead', M.scm_clean));
+    if (state.staged.length) {
+      const all = state.staged.map((item) => item.path);
+      scmGroup(view, M.scm_staged, all.length, [['minus', M.scm_unstage_all, () => runGit('unstage', { paths: all })]],
+        state.staged.map((item) => scmRow(item, SIDES.staged, [['minus', M.scm_unstage, () => runGit('unstage', { paths: [item.path] })]])));
+    }
+    if (state.changed.length) {
+      const all = state.changed.map((item) => item.path);
+      scmGroup(view, M.scm_changes, all.length, [
+        ['undo', M.scm_discard_all, () => discard(all, true)],
+        ['add', M.scm_stage_all, () => runGit('stage', { paths: all })],
+      ], state.changed.map((item) => scmRow(item, SIDES.changed, [
+        ['undo', M.scm_discard, () => discard([item.path], false)],
+        ['add', M.scm_stage, () => runGit('stage', { paths: [item.path] })],
+      ])));
+    }
+    if (state.base && state.branch_files.length) {
+      const title = (state.base.from_branch ? M.scm_branch_changes : M.scm_unpushed_changes).replace('{base}', state.base.ref);
+      const added = state.branch_files.reduce((sum, item) => sum + item.added, 0);
+      const removed = state.branch_files.reduce((sum, item) => sum + item.removed, 0);
+      scmGroup(view, `${title}  +${added} −${removed}`, state.branch_files.length, [],
+        state.branch_files.map((item) => scmRow(item, SIDES.branch, [])));
+    }
+  }
+
+  function renderDiff(view) {
+    const diff = scm.diff;
+    $('bar-title').textContent = nameOf(diff.path);
+    view.append(el('div', 'file-path', diff.path));
+    // 差分の画面からも、そのファイルをステージ・取り消し・破棄できる（一覧と同じ操作）
+    const tools = el('div', 'file-tools');
+    const actions = diff.side === SIDES.staged
+      ? [['minus', M.scm_unstage, () => runGit('unstage', { paths: [diff.path] })]]
+      : diff.side === SIDES.changed
+        ? [['undo', M.scm_discard, () => discard([diff.path], false)], ['add', M.scm_stage, () => runGit('stage', { paths: [diff.path] })]]
+        : [];
+    for (const [name, label, onClick] of actions) {
+      const action = iconButton('tool-button', name, label, onClick);
+      action.disabled = scm.busy;
+      tools.append(action);
+    }
+    if (scm.note) tools.append(el('span', 'file-note', scm.note));
+    if (actions.length || scm.note) view.append(tools);
+    if (diff.error) return view.append(el('p', 'lead', diff.error));
+    if (!diff.data) return view.append(el('p', 'lead', M.scm_loading));
+    if (!diff.data.lines.length) return view.append(el('p', 'lead', M.scm_no_text_diff));
+    appendDiff(view, diff.data);
+  }
+
+  // 差分の行（変更の差分とツールの行の差分で同じ見た目）。行の種類は待ち受けが返す（Mac の差分の行と同じ見分け）
+  function appendDiff(view, data) {
+    const pre = el('pre', 'diff');
+    for (const line of data.lines) pre.append(el('span', `diff-line ${line.kind}`, `${line.text}\n`));
+    view.append(pre);
+    if (data.omitted) view.append(el('p', 'omitted', M.more_lines.replace('{n}', data.omitted)));
+  }
+
+  // 書きかけがあるか（欄は改行を LF に直すので、改行の形は比べない）
+  const lf = (text) => text.replace(/\r\n/g, '\n');
+  const unsaved = () => Boolean(file && file.editing && file.data && lf(file.draft) !== lf(file.data.text));
+
+  // 日本語の変換の途中は描き直さない（欄を作り直すと変換が切れる）。変換が終わったら描き直す
+  let converting = false;
+  let deferred = false;
+  document.addEventListener('compositionstart', () => { converting = true; });
+  const converted = () => {
+    converting = false;
+    if (deferred) { deferred = false; render(); }
+    for (const key of [...restoring.keys()]) restoreBacks(key);
+  };
+  document.addEventListener('compositionend', converted);
+  // 変換の終わりの知らせが来ないまま欄を離れても、描き直しが止まったままにならないようにする
+  document.addEventListener('focusout', () => { if (converting) converted(); });
+
+  function render() {
+    if (converting) { deferred = true; return; }
+    const view = $('view');
+    // 打っている文字の欄がある間は、描き直したあとも同じ欄の同じ位置にいる（チェックボックスなどは位置を持たない）
+    const focused = document.activeElement;
+    const typing = focused && (focused.tagName === 'TEXTAREA' || focused.tagName === 'INPUT') && typeof focused.selectionStart === 'number';
+    const keep = typing && view.contains(focused)
+      ? { name: focused.className.split(' ').pop(), start: focused.selectionStart, end: focused.selectionEnd, top: focused.scrollTop }
+      : null;
+    noticeScroll();
+    // 飛んだ先に留まっている間と、行を長押ししている・メニューを開いている・字を選んでいる間は、一番下へ動かさない
+    if (holding) holding.flowed(nearBottom());
+    const atBottom = nearBottom() && !parked && !holding;
+    const scrollY = window.scrollY;
+    const params = route();
+    // 会話の画面で、同じ会話の部品が出ていれば、作り直さずに変わった所だけ直す
+    const patching = opened() && !inPanel() && shellFits();
+    // 直す前に、読んでいる所の件（画面の上の端にかかる件）の位置を控える（上の件が減って高さが変わっても、読んでいる所を動かさない）
+    const anchor = patching && !atBottom ? readingAnchor() : null;
+    if (!patching) {
+      leaveRows();
+      view.replaceChildren();
+      shell = null;
+    }
+    $('files').hidden = !opened() || inPanel();
+    $('changes').hidden = !opened() || inPanel();
+    $('terminal').hidden = !opened() || inPanel();
+    $('web').hidden = !opened() || inPanel();
+    $('back').hidden = !opened();
+    if (opened() && params.has('w')) { if (web) (web.target ? renderMirror : renderWebList)(view); }
+    else if (opened() && params.has('t')) { if (term) (term.id ? renderTerm : renderTermList)(view); }
+    else if (opened() && params.has('g')) { if (scm) (scm.diff ? renderDiff : renderScm)(view); }
+    else if (opened() && params.has('f')) { if (file) renderFile(view); }
+    else if (opened() && params.has('d')) { if (folder) renderFolder(view); }
+    else if (opened()) renderConversation(view);
+    else renderList(view);
+    // バーは幅を測るので、中身を入れ終えてから（空のまま測ると、ページが縮んだとみなされてスクロールが先頭へ飛ぶ）
+    layoutBar();
+    // 打っていた欄が作り直されたときだけ、同じ欄の同じ位置に戻す（直しただけなら欄はそのまま）
+    if (keep && !focused.isConnected) {
+      const again = view.querySelector(`.${keep.name}`);
+      if (again) {
+        again.focus();
+        again.setSelectionRange(keep.start, keep.end);
+        again.scrollTop = keep.top;
+      }
+    }
+    if (inPanel()) window.scrollTo(0, scrollY);
+    else if (opened() && atBottom) window.scrollTo(0, document.body.scrollHeight);
+    else if (anchor && anchor.node.isConnected) {
+      const { top } = anchor.node.getBoundingClientRect();
+      // 会話の中での位置の差で見る（ブラウザが自分でスクロールの位置を直した分も入る）
+      if (holding) holding.slid(top + window.scrollY - anchor.top - scrollY);
+      window.scrollBy(0, top - anchor.top);
+    }
+    keepPlace();
+    if (opened() && params.has('f') && file && file.reveal && file.data) revealLine();
+  }
+
+  // ---- 上のバー ----
+  // 狭い画面では、ボタンをアイコンだけにし、入りきらない物とログアウトを「…」のメニューに入れて、題を必ず出す（割り当ては bar.js の
+  // Bar）。広い画面では、全部を字つきで並べる。どの物も元のボタンが正本で、メニューの行はその絵・名前・様子を写し、押したら元の
+  // ボタンを押す
+  const BAR_IDS = ['files', 'changes', 'terminal', 'web', 'push'];
+  function layoutBar() {
+    const bar = document.querySelector('.bar');
+    const narrow = Bar.narrow(window.innerWidth);
+    bar.classList.toggle('narrow', narrow);
+    const style = getComputedStyle(bar);
+    const inner = bar.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+    // 通知が使えない画面では、ベルは隠れていても、わけを読めるようにメニューには入れる
+    const shown = BAR_IDS.filter((id) => !$(id).hidden || (id === 'push' && Bar.pushBlocked(pushState)));
+    const { menu } = narrow ? Bar.split(inner, !$('back').hidden, shown, pushState) : { menu: [] };
+    for (const id of BAR_IDS) $(id).classList.toggle('over', menu.includes(id));
+    $('logout').classList.toggle('over', narrow);
+    $('more').hidden = !narrow;
+    // ファイル・変更・ターミナル・ブラウザの画面では、題の頭にその絵を出す（ボタンは出ないので、どの画面にいるかが分かるように）
+    const where = inFiles() ? 'files' : inScm() ? 'changes' : inTerm() ? 'terminal' : inWeb() ? 'web' : '';
+    const mark = $('bar-where');
+    mark.hidden = !narrow || !where;
+    if (mark.dataset.id !== where) {
+      mark.dataset.id = where;
+      mark.replaceChildren(...(where ? [$(where).querySelector('.icon').cloneNode(true)] : []));
+    }
+    const list = $('bar-menu');
+    if (!narrow) return closeBarMenu(false);
+    // 開いている間に様子が変わったら、変わった行だけでなく全部を作り直す（数が少ない）
+    const rows = Bar.rows(menu);
+    const sig = JSON.stringify(rows.map((id) => (id === Bar.LINE ? id : [id, $(id).getAttribute('aria-pressed'), $(id).disabled, $(id).getAttribute('aria-label'), $(id).title])));
+    if (list.dataset.sig === sig) return undefined;
+    const focused = list.contains(document.activeElement) ? document.activeElement.dataset.id : null;
+    list.dataset.sig = sig;
+    list.replaceChildren(...rows.map(barMenuRow));
+    if (focused) {
+      const to = Bar.focusAfter(rows, focused);
+      (list.querySelector(`[data-id="${to}"]`) || $('more')).focus();
+    }
+    return undefined;
+  }
+  function barMenuRow(id) {
+    if (id === Bar.LINE) {
+      const line = el('div', 'bar-menu-line');
+      line.setAttribute('role', 'separator');
+      return line;
+    }
+    const source = $(id);
+    const row = button('bar-menu-row', undefined, () => {
+      if (source.disabled) return;
+      closeBarMenu(true);
+      source.click();
+    });
+    const pressed = source.getAttribute('aria-pressed');
+    row.dataset.id = id;
+    row.tabIndex = -1;
+    // 押せない行にも、わけを読めるようにキーで止まれる（disabled にすると止まれない）
+    row.setAttribute('aria-disabled', String(source.disabled));
+    row.setAttribute('role', pressed === null ? 'menuitem' : 'menuitemcheckbox');
+    const label = source.getAttribute('aria-label') || source.textContent;
+    const name = el('span', 'bar-menu-name', label);
+    // 名前と別の説明（通知を許可していないときの案内）は、触る画面ではツールチップが出ないので、行の中に出す
+    if (source.title && source.title !== label) name.append(el('span', 'bar-menu-note', source.title));
+    row.append(source.querySelector('.icon').cloneNode(true), name);
+    // 入っている物は、色だけでなくチェックでも示す
+    if (pressed !== null) row.setAttribute('aria-checked', pressed);
+    if (pressed === 'true') row.append(icon('check'));
+    return row;
+  }
+  function openBarMenu() {
+    $('bar-menu').hidden = false;
+    $('bar-cover').hidden = false;
+    $('more').setAttribute('aria-expanded', 'true');
+    $('bar-menu').querySelector('button').focus();
+  }
+  function closeBarMenu(back) {
+    if ($('bar-menu').hidden) return;
+    $('bar-menu').hidden = true;
+    $('bar-cover').hidden = true;
+    $('more').setAttribute('aria-expanded', 'false');
+    if (back) $('more').focus();
+  }
+  $('more').append(icon('more'));
+  $('more').setAttribute('aria-label', M.more);
+  $('more').title = M.more;
+  $('more').addEventListener('click', () => ($('bar-menu').hidden ? openBarMenu() : closeBarMenu(true)));
+  // 開いている間にフォーカスの行が消えると、フォーカスはここへ戻る（Bar.focusAfter）。ここからも Esc で閉じられるようにする
+  $('more').addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape' || $('bar-menu').hidden) return;
+    event.preventDefault();
+    closeBarMenu(true);
+  });
+  $('bar-menu').setAttribute('aria-label', M.more);
+  $('bar-menu').addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') { event.preventDefault(); return closeBarMenu(true); }
+    if (event.key === 'Tab') return closeBarMenu(false);
+    const rows = [...$('bar-menu').querySelectorAll('button')];
+    const to = Bar.step(event.key, rows.indexOf(document.activeElement), rows.length);
+    if (to === null) return undefined;
+    event.preventDefault();
+    return rows[to].focus();
+  });
+  // メニューの外は、開いている間だけ見えない覆いが受ける（閉じるための一押しで、下のボタンまで押さない）
+  $('bar-cover').addEventListener('click', () => closeBarMenu(true));
+  window.addEventListener('resize', layoutBar);
+
+  // 書きかけのファイルを離れてよいか（同じファイルに留まるなら聞かない）
+  function leaving(hash) {
+    const next = new URLSearchParams(hash.replace(/^#/, ''));
+    const stays = file && next.get('a') === file.key && next.get('f') === file.path;
+    return stays || !unsaved() || window.confirm(M.file_unsaved);
+  }
+
+  // URL が変わったあとに、画面をそれに合わせる
+  let shownAgent = opened();
+  function routed() {
+    // 前の画面のメニューを開いたままにしない
+    closeBarMenu(true);
+    // 同じ会話の中で、会話とファイルを行き来するときは、会話を捨てない
+    if (opened() !== shownAgent) {
+      shownAgent = opened();
+      conversation = null;
+      conversationSeq = null;
+      resyncing = false;
+      openTools.clear();
+      toolDetails.clear();
+      sendOpen();
+    }
+    // 変更の一覧を離れたら、見張りをやめてもらう
+    if (!inScm()) watchScm(false);
+    // ターミナルの画面を離れたら、見るのをやめる（送り続けさせない）
+    if (!inTerm() && term && term.id) {
+      term.id = null;
+      send({ type: 'term_watch', terminal: null });
+    }
+    // ブラウザの映しの画面を離れたら、映すのをやめる
+    if (!inWeb() && web && web.target) {
+      web.target = null;
+      send({ type: 'mirror_stop' });
+    }
+    if (inFiles()) load();
+    else {
+      folder = null;
+      file = null;
+      send({ type: 'watch', path: null });
+      if (inScm()) enterScm();
+      else if (inTerm()) enterTerm();
+      else if (inWeb()) enterWeb();
+      else render();
+    }
+  }
+
+  // ブラウザの戻る・進む（と、手で URL を変えたとき）。書きかけを聞いて「やめる」なら、同じ数だけ逆に動いて履歴を保つ
+  let undoing = false;
+  window.addEventListener('popstate', (event) => {
+    if (undoing) { undoing = false; return; }
+    const to = event.state && Number.isInteger(event.state.i) ? event.state.i : null;
+    if (!leaving(location.hash)) {
+      undoing = true;
+      if (to === null) history.back();
+      else history.go(place - to);
+      return;
+    }
+    if (to === null) {
+      place += 1;
+      history.replaceState({ i: place }, '');
+    } else {
+      place = to;
+    }
+    routed();
+  });
+  document.addEventListener('visibilitychange', () => {
+    sendVisible();
+    if (document.visibilityState === 'visible' && !socket) { retries = 0; connect(); }
+    // 変更の一覧は、戻ったらすぐ読み直す（裏の間は待ち受けが見張りを外し、戻ったら付け直す）
+    if (document.visibilityState === 'visible' && inScm()) refreshScm();
+    // ターミナルは、裏に回ったら送るのを止めてもらい、戻ったら見るのを頼み直す（中身を全部送り直す）
+    if (document.visibilityState !== 'visible') { if (inTerm()) send({ type: 'term_watch', terminal: null }); }
+    else if (inTerm() && socket) enterTerm();
+    // ブラウザの映しは、裏に回ったら止め、戻ったら映し直す
+    if (document.visibilityState !== 'visible') { if (inWeb()) send({ type: 'mirror_stop' }); }
+    else if (inWeb() && socket) enterWeb();
+  });
+  // ---- プッシュ通知（画面を閉じている間の通知。tanacode の PushToggle と同じ） ----
+  // iPhone では、ホーム画面に置いた PWA でだけ使える（Safari のタブには PushManager が無い）。許可を聞くのは、ベルを押したときだけ。
+  // 状態: unsupported（ボタンを出さない。狭い画面では「…」のメニューにわけを出す）・off・on（紫）・denied（押せない。設定の案内をツールチップに出す）・busy（押せない）
+  const SW_PATH = '/app/sw.js';
+  const SW_SCOPE = '/app/';
+  const OPEN_AGENT = 'tanacode-ex:open-agent';
+  const pushSupported = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+  let pushState = pushSupported ? 'busy' : 'unsupported';
+  // 画面を開いたあと、購読を一度だけ Mac に送り直したか（つながってから行う）
+  let pushSynced = false;
+
+  function renderPush() {
+    const node = $('push');
+    node.hidden = pushState === 'unsupported';
+    const label = { on: M.push_on, denied: M.push_denied, unsupported: M.push_unsupported }[pushState] || M.push_off;
+    node.setAttribute('aria-label', label);
+    // 使えないときは押せないので、案内をツールチップに出す（tanacode と同じ）。狭い画面では、メニューの行がこの文を写して出す
+    node.title = { denied: M.push_denied_tip, unsupported: M.push_unsupported_tip }[pushState] || label;
+    node.setAttribute('aria-pressed', String(pushState === 'on'));
+    node.classList.toggle('on', pushState === 'on');
+    node.disabled = pushState === 'busy' || Bar.pushBlocked(pushState);
+    layoutBar();
+  }
+  function setPush(state) {
+    pushState = state;
+    renderPush();
+  }
+  // Service Worker の登録（無ければ null。ready は、登録が無いといつまでも返らないので使わない）
+  async function workerRegistration() {
+    return (await navigator.serviceWorker.getRegistration(SW_SCOPE)) || null;
+  }
+  // 送り主の公開鍵（base64url）を、バイト列にする（文字のまま渡すと受けないブラウザがある）
+  function keyBytes(key) {
+    const text = atob(key.replace(/-/g, '+').replace(/_/g, '/'));
+    return Uint8Array.from(text, (c) => c.charCodeAt(0));
+  }
+  function sameKey(buffer, bytes) {
+    if (!buffer || buffer.byteLength !== bytes.length) return false;
+    const view = new Uint8Array(buffer);
+    return view.every((byte, i) => byte === bytes[i]);
+  }
+  // 今の送り主の鍵で作った購読。今ある購読の鍵が違えば（Mac が鍵を作り直したなど）、外して作り直す
+  async function subscriptionFor(registration, key, existing) {
+    const bytes = keyBytes(key);
+    if (existing && sameKey(existing.options && existing.options.applicationServerKey, bytes)) return existing;
+    if (existing) await existing.unsubscribe();
+    return registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: bytes });
+  }
+  // 開いたときに、購読を Mac に送り直す（Mac が外した・送り主の鍵が新しくなったときに、「オン」のまま届かなくならないように）
+  async function syncPush() {
+    if (!pushSupported || pushSynced) return;
+    pushSynced = true;
+    try {
+      const registration = await workerRegistration();
+      const subscription = registration ? await registration.pushManager.getSubscription() : null;
+      if (Notification.permission === 'denied') return setPush('denied');
+      if (!subscription) return setPush('off');
+      // 鍵が取れない（Mac のキーチェーンが使えない）ときは「切」のまま出す（tanacode と同じ）
+      const key = await call('push_key');
+      if (!key) return setPush('off');
+      const current = await subscriptionFor(registration, key, subscription);
+      setPush((await call('push_subscribe', { subscription: current.toJSON() })) ? 'on' : 'off');
+    } catch {
+      // つながらなかったときは、次につないだときにもう一度送り直す
+      pushSynced = false;
+      setPush('off');
+    }
+  }
+  async function turnPushOn() {
+    setPush('busy');
+    try {
+      if ((await Notification.requestPermission()) !== 'granted') return setPush('denied');
+      const key = await call('push_key');
+      const registration = await workerRegistration();
+      if (!key || !registration) return setPush('off');
+      const subscription = await subscriptionFor(registration, key, await registration.pushManager.getSubscription());
+      setPush((await call('push_subscribe', { subscription: subscription.toJSON() })) ? 'on' : 'off');
+    } catch {
+      setPush('off');
+    }
+  }
+  async function turnPushOff() {
+    setPush('busy');
+    try {
+      await call('push_unsubscribe');
+      const registration = await workerRegistration();
+      const subscription = registration ? await registration.pushManager.getSubscription() : null;
+      if (subscription) await subscription.unsubscribe();
+    } catch {
+      /* Mac に届かなければ、この端末の購読は外さずに「切」と出す（tanacode と同じ）。次に開いたとき、残った購読を送り直して「入」に戻る */
+    } finally {
+      setPush('off');
+    }
+  }
+  $('push').append(icon('bell'));
+  $('push').addEventListener('click', () => {
+    if (pushState === 'on') turnPushOff();
+    else if (pushState === 'off') turnPushOn();
+  });
+  if (pushSupported) {
+    navigator.serviceWorker.register(SW_PATH, { scope: SW_SCOPE }).catch(() => {});
+    // 画面を開いている間に通知を押したら、Service Worker が知らせる。その会話を開く
+    navigator.serviceWorker.addEventListener('message', (event) => {
+      const data = event.data || {};
+      if (data.type !== OPEN_AGENT || typeof data.agent !== 'string') return;
+      if (opened() !== data.agent) go({ a: data.agent });
+    });
+  }
+
+  $('back').append(icon('back'));
+  $('back').setAttribute('aria-label', M.back);
+  $('back').addEventListener('click', () => {
+    const params = route();
+    const key = params.get('a');
+    if (params.has('w')) go(params.get('w') ? { a: key, w: '' } : { a: key });
+    else if (params.has('t')) go(params.get('t') ? { a: key, t: '' } : { a: key });
+    else if (params.has('g')) go(params.has('p') ? { a: key, g: '' } : { a: key });
+    else if (params.has('f')) go({ a: key, d: parentOf(params.get('f')) });
+    else if (params.has('d')) go(params.get('d') ? { a: key, d: parentOf(params.get('d')) } : { a: key });
+    else go({});
+  });
+  $('files').append(icon('folder'), el('span', '', M.files));
+  $('files').addEventListener('click', () => go({ a: opened(), d: '' }));
+  $('changes').append(icon('branch'), el('span', '', M.changes));
+  $('changes').addEventListener('click', () => go({ a: opened(), g: '' }));
+  $('terminal').append(icon('terminal'), el('span', '', M.terminal));
+  $('terminal').addEventListener('click', () => go({ a: opened(), t: '' }));
+  $('web').append(icon('globe'), el('span', '', M.browser));
+  $('web').addEventListener('click', () => go({ a: opened(), w: '' }));
+  $('logout').append(icon('logout'), el('span', '', M.logout));
+  $('logout').addEventListener('click', async () => {
+    forgetBacks();
+    try { await post('/api/logout', {}); } catch { /* もう切れていても、ログインの画面へ戻す */ }
+    signedOut();
+  });
+  // 絵と名前がそろってから、バーに割り当てる
+  renderPush();
+  if (inFiles()) load();
+  else if (inScm()) enterScm();
+  else if (inTerm()) enterTerm();
+  else if (inWeb()) enterWeb();
+  else render();
+  // 前のページが取り消しの途中で消えていれば、つながったら続ける
+  readBacks();
+  connect();
+})();

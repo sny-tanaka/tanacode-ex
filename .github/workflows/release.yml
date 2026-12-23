@@ -1,0 +1,267 @@
+# 配る zip を作って、GitHub の release に公開する。手動でだけ動かす（develop で、版を入れて起動する）。
+# build（ビルド）→ sign（署名と公証）→ smoke（まっさらな Mac で起動）→ publish（下書き・点検・公開）
+# → homebrew（tap の cask を新しい版に。homebrew.yml）
+# - 「試し」（dry_run。はじめから付いている）のときは、smoke までで終わり、release もタグも作らない。
+# - secrets を読めるのは sign だけ。依存のコード（build script など）が動く build とは、別の Mac に分ける。
+#   環境 release は、develop からの実行だけに絞っておく。
+# - 書き込みの権限は publish だけ。
+# - キャッシュは使わない（ほかの実行が書いた物を、配る物に混ぜない）。
+# - リポジトリが public のときだけ動く（理由は ci.yml）。
+# 手順は docs/release.md。
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 版（X.Y.Z）。Cargo.toml の version と同じにする
+        required: true
+        type: string
+      dry_run:
+        description: 試し（公証と起動の確かめまで。公開しない）
+        type: boolean
+        default: true
+      notes:
+        description: 説明の先頭に足す変更点（Markdown。空でもよい）
+        required: false
+        type: string
+        default: ''
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.event.repository.visibility == 'public'
+    runs-on: macos-26
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # 時間のかかるビルドの前に、起動のしかたの間違いで止める。
+      - name: 版とブランチを確かめる
+        env:
+          VERSION: ${{ inputs.version }}
+          TAGS_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          if [ "$GITHUB_REF" != refs/heads/develop ]; then
+            echo "::error::develop で起動してください（今は ${GITHUB_REF}）"
+            exit 1
+          fi
+          current="$(awk -F '"' '/^version = / { print $2; exit }' Cargo.toml)"
+          if [ "$VERSION" != "$current" ]; then
+            echo "::error::入れた版が Cargo.toml の version（${current}）と違います"
+            exit 1
+          fi
+          tags="$(git ls-remote --tags "$TAGS_URL" "refs/tags/v$VERSION")"
+          if [ -n "$tags" ]; then
+            echo "::error::v${VERSION} のタグがもうあります。版を上げてください"
+            exit 1
+          fi
+      - name: ビルドする
+        env:
+          CARGO_TERM_COLOR: always
+          CARGO_INCREMENTAL: 0
+        run: ./scripts/package-macos.sh --release --build-only
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-output
+          path: target/release/build-output.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  sign:
+    needs: build
+    if: github.event.repository.visibility == 'public'
+    runs-on: macos-26
+    # 公証の返事は、ふだん数分。60 分まで待つ。
+    timeout-minutes: 90
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: build-output
+          # 作業フォルダの外に置く。build では依存のコードが動いたので、渡された物は信用できない物として扱う。
+          path: ${{ runner.temp }}/build-output
+      # 決めた名前のふつうのファイルだけを、新しいフォルダに取り出す。余分な物が 1 つでもあれば止まる。
+      # 鍵を置く前に済ませる。このあとも、取り出した物は、写す・署名する・字を探す・比べる だけで、動かさない
+      # （台本・entitlements・アプリの Info.plist は、この job が自分で checkout した物を使う）。
+      # ただし CEF の Info.plist は受け取った物で、署名のときに codesign が読んで動きを変える。だから、署名の前に
+      # 中身を確かめ、知っているキーと決めた値でなければ止まる（package-macos.sh の check_framework_plist）。
+      - name: ビルドの出力を受け取る
+        run: |
+          mkdir -p target/release
+          python3 -I scripts/unpack_build.py "$RUNNER_TEMP/build-output/build-output.tar" target/release/build-output
+      # Developer ID Application の証明書を一時のキーチェーンに、公証の API キーを一時のファイルに置く。
+      # 秘密鍵を使ってよい道具は codesign だけにする。中間証明書（G2）は、ランナーに入っていないことがあるので入れる。
+      - name: 証明書と公証のキーを取り込む
+        env:
+          P12_BASE64: ${{ secrets.MACOS_SIGNING_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.MACOS_SIGNING_P12_PASSWORD }}
+          KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          missing=''
+          [ -n "$P12_BASE64" ] || missing="$missing MACOS_SIGNING_P12_BASE64"
+          [ -n "$P12_PASSWORD" ] || missing="$missing MACOS_SIGNING_P12_PASSWORD"
+          [ -n "$KEY_BASE64" ] || missing="$missing APPLE_API_KEY_BASE64"
+          [ -n "$KEY_ID" ] || missing="$missing APPLE_API_KEY_ID"
+          [ -n "$ISSUER" ] || missing="$missing APPLE_API_ISSUER"
+          if [ -n "$missing" ]; then
+            echo "::error::環境 release の secrets がありません:$missing"
+            exit 1
+          fi
+          umask 077
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          keychain_password="$(uuidgen)"
+          printf '%s' "$P12_BASE64" | base64 --decode > "$RUNNER_TEMP/signing.p12"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$RUNNER_TEMP/signing.p12" -k "$keychain" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/signing.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          curl -fsSL https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer -o "$RUNNER_TEMP/DeveloperIDG2CA.cer"
+          security import "$RUNNER_TEMP/DeveloperIDG2CA.cer" -k "$keychain" || true
+          printf '%s' "$KEY_BASE64" | base64 --decode > "$RUNNER_TEMP/notary.p8"
+      - name: 組み立てて署名する
+        run: ./scripts/package-macos.sh --release --assemble-only
+      - name: 公証して zip を作る
+        env:
+          APPLE_API_KEY: ${{ runner.temp }}/notary.p8
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: ./scripts/notarize-macos.sh
+      - name: 証明書とキーを消す
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
+          rm -f "$RUNNER_TEMP/signing.p12" "$RUNNER_TEMP/notary.p8"
+      - name: 配る物をまとめる
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          mkdir target/dist
+          mv "target/release/tanacode-ex-$VERSION-mac-arm64.zip" target/dist/
+          cd target/dist
+          shasum -a 256 -- *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: target/dist/
+          if-no-files-found: error
+          retention-days: 3
+
+  # 公証の済んだ zip を、アプリのデータも証明書も無い別の Mac で起動する。落ちたら公開へ進まない。
+  smoke:
+    needs: sign
+    if: github.event.repository.visibility == 'public'
+    runs-on: macos-26
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - name: 起動して落ちないか確かめる
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          (cd dist && shasum -a 256 -c SHA256SUMS.txt)
+          ./scripts/check-release-app.sh "dist/tanacode-ex-$VERSION-mac-arm64.zip" "$RUNNER_TEMP/records"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: smoke-records
+          path: ${{ runner.temp }}/records/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  publish:
+    needs: [sign, smoke]
+    if: github.event.repository.visibility == 'public' && !inputs.dry_run
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - name: 下書きを点検して公開する
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          NOTES: ${{ inputs.notes }}
+          IMMUTABLE_RELEASES: ${{ vars.IMMUTABLE_RELEASES }}
+        run: ./scripts/publish-release.sh "$VERSION" "$GITHUB_SHA" dist
+
+  # Homebrew の tap の cask を、公開した版にする。ここで失敗しても公開は残るので、直してから homebrew.yml を手で流す。
+  # homebrew.yml は、呼び出し（workflow_call）ではなく、手で流すときと同じ起動（workflow_dispatch）で動かす。呼び出しだと、
+  # 環境 homebrew の鍵を呼ぶ側からも渡す必要があり、渡し損ねるとエラーにならずに空になる。
+  # GITHUB_TOKEN からの起動が実行を起こすのは、workflow_dispatch と repository_dispatch だけ。
+  # ワークフローを起動できる権限（actions: write）はこの job だけに付け、リポジトリの台本も動かさない。
+  homebrew:
+    needs: publish
+    if: github.event.repository.visibility == 'public' && !inputs.dry_run
+    runs-on: ubuntu-latest
+    # 下の待ち（80 分）より長くして、待ちきれなかったときの文が出るようにする。
+    timeout-minutes: 100
+    permissions:
+      actions: write
+    steps:
+      - name: homebrew.yml を起動して、終わるまで待つ
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          stop() {
+            echo "::error::v$VERSION の公開は済んでいます。Homebrew の cask への反映だけが終わっていません: $1"
+            exit 1
+          }
+          again="直してから、homebrew.yml だけを流し直してください（gh workflow run homebrew.yml --ref develop -f version=$VERSION -f dry_run=false）"
+          # この版の API は、起こした実行の ID を必ず返す。一覧から探さないので、同時に動くほかの実行と取り違えない。
+          id="$(gh api -X POST -H 'X-GitHub-Api-Version: 2026-03-10' \
+            "repos/$GITHUB_REPOSITORY/actions/workflows/homebrew.yml/dispatches" \
+            -f ref=develop -f "inputs[version]=$VERSION" -f 'inputs[dry_run]=false' --jq .workflow_run_id)" \
+            || stop "homebrew.yml を起動できませんでした。Actions の一覧に homebrew の実行が無いのを見て、$again"
+          [[ "$id" =~ ^[0-9]+$ ]] \
+            || stop "起動の返事に実行の ID がありません。Actions の一覧で homebrew の実行の結果を見て、失敗か、実行が無ければ、$again"
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$id"
+          echo "起動しました: $url"
+          # 30 秒おきに 160 回（80 分）まで。聞けなかった回は、次の回に聞き直す。
+          for ((count = 0; count < 160; count++)); do
+            sleep 30
+            state="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id" --jq '"\(.status) \(.conclusion)"')" || continue
+            case "$state" in
+              'completed success')
+                echo "cask に反映しました: $url"
+                exit 0
+                ;;
+              'completed '*) stop "homebrew.yml の結果が ${state#completed } でした（$url）。$again" ;;
+            esac
+          done
+          stop "80 分待っても homebrew.yml が終わりません（$url）。止めてはいないので、結果を見て、失敗していたら、$again"

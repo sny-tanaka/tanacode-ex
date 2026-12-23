@@ -1,0 +1,42 @@
+<!-- @dsCard group="選択" height=320 subtitle="項目には必ずアイコン" -->
+<!doctype html>
+<html lang="ja">
+<head><meta charset="utf-8"><title>preview</title></head>
+<body>
+
+<div class="pv" style="flex-direction:row;align-items:flex-start;gap:32px">
+ <div class="pv-col" style="width:260px;gap:12px">
+  <div class="pv-h">閉じた形</div>
+  <div class="tx-select"><i data-i="lock" data-s="18"></i><span class="lead">標準</span><i data-i="chevron-down" data-s="14" class="chev"></i></div>
+  <div class="tx-select is-hover"><i data-i="lock" data-s="18"></i><span class="lead">標準</span><i data-i="chevron-down" data-s="14" class="chev"></i></div>
+  <div class="tx-select is-focus"><i data-i="lock" data-s="18"></i><span class="lead">標準</span><i data-i="chevron-down" data-s="14" class="chev"></i></div>
+  <div class="tx-select is-disabled"><i data-i="lock" data-s="18"></i><span class="lead">標準</span><i data-i="chevron-down" data-s="14" class="chev"></i></div>
+  <div class="tx-select"><span class="ph">チャンネルマスターを選ぶ</span><i data-i="chevron-down" data-s="14" class="chev"></i></div>
+  <div class="pv-spec">高さ 32 · 左右 8 · 項目のアイコン 18 · 山形 14（開くと 180° 回す）</div>
+ </div>
+ <div class="pv-col" style="width:300px;gap:8px">
+  <div class="pv-h">開いた形（言語）</div>
+  <div class="tx-select is-open"><i data-i="globe" data-s="18"></i><span class="lead">日本語</span><i data-i="chevron-down" data-s="14" class="chev"></i></div>
+  <div class="tx-float tx-menu" style="width:300px">
+   <div class="tx-mi tall is-hover"><i data-i="globe" data-s="18"></i><span class="two"><span>日本語</span><span class="d">画面を日本語で出します</span></span><span class="end ide"><i data-i="check" data-s="18"></i></span></div>
+   <div class="tx-mi tall"><i data-i="globe" data-s="18"></i><span class="two"><span>English</span><span class="d">画面を英語で出します</span></span></div>
+   <div class="tx-mi tall"><i data-i="monitor" data-s="18"></i><span class="two"><span>OS に合わせる</span><span class="d">Mac の言語の設定に合わせます</span></span></div>
+  </div>
+ </div>
+ <div class="pv-col" style="width:280px;gap:8px">
+  <div class="pv-h">多い一覧（絞り込み＋見出し）</div>
+  <div class="tx-float tx-menu" style="width:280px">
+   <div class="tx-field tx-msearch"><i data-i="search" data-s="18"></i><span class="ph">モデルを探す</span></div>
+   <div class="tx-mhead">おすすめ</div>
+   <div class="tx-mi is-hover"><i data-i="cli-agent" data-s="18"></i><span>claude-sonnet-5-5</span><span class="end ide"><i data-i="check" data-s="18"></i></span></div>
+   <div class="tx-mi"><i data-i="cli-agent" data-s="18"></i><span>claude-opus-5-5</span></div>
+   <div class="tx-msep"></div>
+   <div class="tx-mhead">ほか 10 件</div>
+   <div class="tx-mi"><i data-i="cli-agent" data-s="18"></i><span>claude-haiku-5-5</span></div>
+   <div class="tx-mi is-disabled"><i data-i="cli-agent" data-s="18"></i><span>claude-fable-5-2</span><span class="kb">使えません</span></div>
+  </div>
+ </div>
+</div>
+<script>window.TX && TX.hydrate();</script>
+</body>
+</html>

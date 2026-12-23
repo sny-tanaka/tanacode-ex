@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  アプリ本体（tanacode-ex.app）の entitlements。Hardened Runtime が止める物のうち、本体が使う物だけを許す。
+  署名するときは、この注を落としてから渡す（scripts/package-macos.sh）。
+  - disable-library-validation: 1Password の連携（src/onepassword.rs）が、1Password.app の中のライブラリ
+    （libop_sdk_ipc_client.dylib）を読み込むため。別の Team ID で署名された物なので、これが無いと読み込みを止められる。
+  - device.camera・device.audio-input: 内蔵ブラウザで開いたページが、カメラとマイクを使うため。
+    使う前の確認は macOS が出す（文は Info.plist の NSCameraUsageDescription・NSMicrophoneUsageDescription）。
+  - automation.apple-events: アプリの端末やエージェントが動かしたコマンド（osascript など）が、ほかのアプリを操作するため。
+    macOS は、コマンドを動かした元のアプリとして、この本体を見る。これが無いと、確認も出ずに断られる恐れがある。
+    使う前の確認は、操作する相手ごとに macOS が出す（文は NSAppleEventsUsageDescription）。
+  JIT（allow-jit）は付けない。JavaScript を JIT で動かすのは、CEF の子プロセスだけ（jit-helper.entitlements）。
+-->
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.automation.apple-events</key>
+  <true/>
+  <key>com.apple.security.cs.disable-library-validation</key>
+  <true/>
+  <key>com.apple.security.device.audio-input</key>
+  <true/>
+  <key>com.apple.security.device.camera</key>
+  <true/>
+</dict>
+</plist>

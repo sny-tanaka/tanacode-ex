@@ -1,0 +1,175 @@
+# Guide
+
+[日本語](guide.md) ・ [README](../README.en.md) ・ [Safety and privacy](privacy-and-safety.en.md)
+
+The basic idea is to **make channels for big things and use threads for individual requests**. Create a channel for each product or team, and post your requests there one at a time. Agents asked for something in a channel are told to reply in that post's thread, so conversations don't get mixed up.
+
+- [Installation](#installation)
+- [First setup](#first-setup)
+- [Connections](#connections)
+- [Web search](#web-search)
+- [Everyday use](#everyday-use)
+- [Using it from your phone](#using-it-from-your-phone)
+
+## Installation
+
+You need a Mac with Apple silicon and macOS 13 or later. Only translating replies into Japanese needs macOS 15 or later.
+
+### Homebrew
+
+```sh
+brew install --cask sny-tanaka/tanacode/tanacode-ex
+```
+
+The app checks for a new version every hour and downloads it in the background. The app is replaced when you quit it or click the button to restart and update. You can turn off replacing on quit in Settings.
+
+### Zip
+
+Open the zip from [Releases](https://github.com/sny-tanaka/tanacode-ex/releases) and move `tanacode-ex.app` to the Applications folder. Installed this way, the app does not tell you about new versions.
+
+### From source
+
+You need:
+
+- Rust 1.96 or later and Cargo
+- cmake and ninja (`brew install cmake ninja`), used for CEF (Chromium embedded in the app), which the built-in browser uses
+- Xcode Command Line Tools (`xcode-select --install`). The translation helper needs the macOS 15 SDK or later
+
+The first build downloads CEF (about 200 MB).
+
+```sh
+git clone https://github.com/sny-tanaka/tanacode-ex.git
+cd tanacode-ex
+make app
+open target/release/tanacode-ex.app
+```
+
+`cargo run` also starts the app, but the built-in browser works only when you launch the `.app`.
+
+`make app` signs the app with a certificate on this Mac, looking for Developer ID first and then Apple Development. If you have neither, it still builds the app with an ad-hoc signature. Signing with Developer ID needs a network connection. When you are offline, you can build with `SIGN_IDENTITY="Apple Development" make app` if you have an Apple Development certificate. Run `make check-signing` to check how the finished `.app` is signed.
+
+To try the app without touching your usual data, run `make try` after `make app`. Each run uses a new empty folder. To continue in the same state, pass the folder it prints: `make try TRY_DIR=…`. API keys you register under `make try` go into the same keychain as usual and stay there even if you throw the folder away. Delete the connection in the app when you no longer need it.
+
+## First setup
+
+1. On first launch, the app walks you through choosing your name and icon, registering a connection and creating your first channel. Your connected models also see your name.
+2. Create a channel for a product or team. Set its name, working folder and channel master, then add agents.
+3. Post one request in the channel with `@agent-name`. Write follow-up instructions and answers in that post's thread, and start a new post for a different request.
+
+Agents (instructions, connection, model, icon) are registered under Agents in the sidebar. Adding one to a channel puts a copy there, so you can have several agents with the same setup.
+
+## Connections
+
+| Connection | What you need |
+| --- | --- |
+| Claude Code | The [Claude Code](https://code.claude.com/docs) CLI, installed and logged in by you |
+| Codex | The Codex CLI, installed and logged in by you (the one bundled with the ChatGPT app is also found) |
+| OpenAI API | An OpenAI API key |
+| Google Gemini API | A Gemini API key |
+| Ollama | [Ollama](https://ollama.com/) running on this Mac |
+| OpenAI-compatible API | The URL to connect to (and an API key if it needs one) |
+
+Charges, usage limits and terms follow your own agreement with each company. Terms can change, so check and follow them yourself. The fact that something works in tanacode-ex does not mean the company permits that use. Running several agents side by side uses correspondingly more.
+
+### Claude Code and Codex
+
+- tanacode-ex runs **the CLI that you installed and logged in to yourself**. It does not bundle either one.
+- tanacode-ex does not read, store or relay the CLI's login credentials. "Log in" under Connections in Settings only runs the company's own CLI login command in a terminal.
+- When an agent stops at a usage limit, it resumes automatically after the limit resets (on by default; you can turn it off in Settings).
+
+The terms for Claude Code are in the official [Legal and compliance](https://code.claude.com/docs/en/legal-and-compliance) page. Among other things, it says:
+
+- Advertised usage limits for Pro, Max and Ultra plans assume ordinary, individual usage.
+- Third-party developers are not permitted to offer Claude.ai login in their own applications, or to route requests through plan credentials on behalf of their users.
+
+If the environment variable `ANTHROPIC_API_KEY` is set, Claude Code run from tanacode-ex uses that API key instead of your plan login ([official documentation](https://code.claude.com/docs/en/authentication)). **Usage is then billed as API usage, by the amount used, to the owner of the key, not counted against your plan** ([cost documentation](https://code.claude.com/docs/en/costs)). Unset the variable if you mean to use your plan.
+
+Each Claude Code connection can have its own settings folder, for example `~/.claude-work` (passed to the CLI as `CLAUDE_CONFIG_DIR`). Since Claude Code 2.1.347, `CLAUDE.md` and `rules` in `~/.claude` are not loaded when a folder is set. To keep using them, add `@~/.claude/CLAUDE.md` to that folder's `CLAUDE.md` and make its `rules` a symlink to `~/.claude/rules`.
+
+The terms for Codex are in [OpenAI's policies](https://openai.com/policies/). Codex's built-in shell, browser and similar tools are turned off, and file changes and commands go through tanacode-ex's tools. Conversations do not load your `~/.codex/config.toml`. When checking the model list and login status, the CLI is called as usual, so it may read that file.
+
+### Gemini API
+
+The [Gemini API Additional Terms of Service](https://ai.google.dev/gemini-api/terms) (the version effective March 23, 2026) include the following rules. Read the current version before you use it.
+
+- You must be 18 or older. The service is for developers building for professional or business purposes, not for consumer use.
+- You may use it only in the [available countries and regions](https://ai.google.dev/gemini-api/docs/available-regions).
+- Only the paid services may be used when making an app that uses the API available to users in the European Economic Area, Switzerland or the United Kingdom. In those regions, use a key on the paid services.
+- On the unpaid services, what you send and the responses are used to improve Google's products, and people may read them. Do not send confidential or personal information. On the paid services, they are not used to improve products.
+
+### Starting a local LLM server automatically
+
+Add a start command to an OpenAI-compatible connection and tanacode-ex starts your local LLM server when you send a request, then stops it when unused (10 minutes by default).
+
+- The server also starts when you refresh the model list.
+- The start command runs on this Mac with your permissions, exactly as you typed it, even when the connection's URL points to another machine.
+- You can change the time before stopping for each connection, or choose never to stop.
+- Only servers started by the app are stopped. They are also stopped when you quit the app.
+
+### Effort
+
+Effort (reasoning strength) is chosen in the order connection → model → effort. Set the default under "Default connection, model, and effort" in Connections in Settings, and change it per agent if you like. Available levels depend on the model.
+
+## Web search
+
+Claude Code, Codex, OpenAI and Gemini 3 or later models use their provider's web search.
+
+With Ollama, OpenAI-compatible APIs, models before Gemini 3, and OpenAI models that do not accept web search, when an agent searches, **tanacode-ex opens a Google Search page in a built-in browser that is not shown on screen, and reads the titles, URLs and snippets of the results**.
+
+- The search terms are sent to Google without asking you. The page opens in a profile that is separate from the regular built-in browser and is not saved to disk, so your logins there are not used.
+- If a CAPTCHA or consent page appears, the results cannot be read and the agent gets an error.
+- Google's [Terms of Service](https://policies.google.com/terms) have rules about automated access. If you do not want to use this, turn off web search in the agent's settings.
+
+## Everyday use
+
+### Reports and the work behind them
+
+A channel shows the posts agents write and the questions and permission requests for you. Threads also show cards that record how the channel master or the table of rules answered members' permission requests. Output from work in progress stays in each agent's own conversation. Click `@agent-name` to open it.
+
+Mentions of you and things waiting for your answer are collected in the Inbox in the sidebar. Threads lists the threads from every channel, most recent reply first. You can name a thread from its header or by right-clicking it.
+
+### Sending requests in a row
+
+You can send the next request while an agent is working. It waits above the input box under Queued, and queued requests start in the order you sent them once the current work finishes or you stop it. Until a request starts, you can cancel it with ×, which puts its text and attachments back in the input box. If the work fails, the remaining requests are held; click Start or send another request.
+
+### Quoting and replying
+
+Hover over a post and click the quote icon, or right-click it and choose Quote and reply. If you select text first, the same action quotes only that text. Click a quote to go to the original post.
+
+Quoting alone doesn't reach an agent, so write `@agent-name` in your text to ask for something. (If the channel's "Respond to posts without a mention" setting is on, posts without a mention go to the channel master.) In a one-on-one conversation, your message arrives with or without `@`.
+
+### Opening files
+
+Paths of files that exist, such as `src/app.rs:120`, turn purple; click one to open it in the editor on the right.
+
+### Skills and plugins
+
+tanacode-ex reads skills in the Claude Code format and parts of the plugins installed in Claude Code (skills, commands, agents, workflows and so on). See [Safety and privacy](privacy-and-safety.en.md#what-runs-without-these-checks) for how tools allowed by a skill are handled.
+
+## Using it from your phone
+
+### Remote access
+
+You can operate tanacode-ex on this Mac from your phone's browser. It is off by default; start it under Remote access in Settings.
+
+> **Add only your own devices.** Read [Ways in from outside](privacy-and-safety.en.md#ways-in-from-outside) before you start.
+
+1. tanacode-ex listens only inside this Mac (`127.0.0.1`), so set up a forwarder yourself to reach it from outside, such as Tailscale's `tailscale serve`.
+2. Enter the https URL your forwarder gives in Settings.
+3. On iPhone and iPad, open that URL in Safari, choose "Add to Home Screen", and open it again from the Home Screen. You can register and log in only there, because the key used to log in is kept in the Home Screen app.
+4. Click Add device and type the code shown on the Mac into your phone. Then type the number shown on the phone into the Mac to approve it.
+
+On the phone, touch and hold a message or a reply to quote it, copy it or select text.
+
+### Notifications
+
+A registered phone can receive the same notices as the Mac notifications even while the page is closed (Web Push). Notices go only through Apple's push service; nothing is sent to Android.
+
+1. On iPhone (iOS 16.4 or later), open tanacode-ex from the Home Screen (step 3 of Remote access above explains how to add it).
+2. Tap the bell in the top bar and allow notifications. Tap it again to stop.
+
+Nothing is sent while your status is "Busy" or while you are looking at that conversation. Notices are sent while you are "Away". The notification text also appears on the lock screen (you can hide it in the iPhone settings).
+
+### Claude's Remote Control
+
+If you turn it on in a Claude Code connection's settings (off by default), you can also ask for work from claude.ai and the Claude mobile app. It is a separate way in from remote access and is [protected differently](privacy-and-safety.en.md#claudes-remote-control).

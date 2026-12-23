@@ -1,0 +1,55 @@
+<!-- @dsCard height=292 -->
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>tanacode-ex</title>
+<style>
+  html, body { margin:0; height:100%; }
+  body { background:var(--BG_PANEL); color:var(--TEXT_HEADING); font-family:var(--font-sans); overflow:hidden; }
+  .cover { position:relative; width:960px; height:288px; overflow:hidden; }
+  .art { position:absolute; top:0; left:480px; width:480px; height:288px; overflow:hidden; }
+  .art svg { display:block; }
+  .agent { fill:var(--AGENT); } .ide { fill:var(--IDE); } .blue { fill:var(--BLUE); } .surf { fill:var(--BG_SURFACE); } .ground { fill:var(--BG_PANEL); }
+  .md { rx:var(--r-md); }
+  .words { position:absolute; left:var(--sp-24); bottom:var(--sp-24); max-width:440px; }
+  .name { margin:0; font-size:64px; line-height:.95; font-weight:600; letter-spacing:-.02em; color:var(--TEXT_HEADING); }
+  .tag { margin:var(--sp-12) 0 0 2px; font-size:15px; line-height:22px; color:var(--TEXT_SECONDARY); }
+</style>
+</head>
+<body>
+<div class="cover">
+<div class="art" aria-hidden="true">
+<svg viewBox="0 0 480 288" width="480" height="288">
+<!--
+  blocks      AGENT 104×274 bled off the top (the brand's working orange, largest) · IDE 152×128 bleeding off the right (selection purple) · BLUE 72×72 · BG_SURFACE 216×88 (the card/composer surface) — ≈30% of 960×288
+  arrangement one tall AGENT slab with satellites; bottoms on one line sp-24 above the edge; gutters sp-16
+  pattern     the agent mark (10px diamond, rx 2) from "エージェントの印（ひし形）": six cut out of the AGENT slab in the ground colour at a sp-24 pitch, five on the surface in flow order AGENT→IDE→BLUE→IDE→AGENT
+  scales      sides in sp-8 multiples; gutters sp-16; pitch sp-24; corners r-md
+-->
+<rect class="surf md" x="0" y="176" width="216" height="88" rx="8"/>
+<rect class="agent md" x="232" y="-10" width="104" height="274" rx="8"/>
+<rect class="ide md" x="352" y="48" width="152" height="128" rx="8"/>
+<rect class="blue md" x="352" y="192" width="72" height="72" rx="8"/>
+<g>
+<rect class="ground" x="279" y="35" width="10" height="10" rx="2" transform="rotate(45 284 40)"/>
+<rect class="ground" x="279" y="59" width="10" height="10" rx="2" transform="rotate(45 284 64)"/>
+<rect class="ground" x="279" y="83" width="10" height="10" rx="2" transform="rotate(45 284 88)"/>
+<rect class="ground" x="279" y="107" width="10" height="10" rx="2" transform="rotate(45 284 112)"/>
+<rect class="ground" x="279" y="131" width="10" height="10" rx="2" transform="rotate(45 284 136)"/>
+<rect class="ground" x="279" y="155" width="10" height="10" rx="2" transform="rotate(45 284 160)"/>
+<rect class="agent" x="27" y="215" width="10" height="10" rx="2" transform="rotate(45 32 220)"/>
+<rect class="ide" x="51" y="215" width="10" height="10" rx="2" transform="rotate(45 56 220)"/>
+<rect class="blue" x="75" y="215" width="10" height="10" rx="2" transform="rotate(45 80 220)"/>
+<rect class="ide" x="99" y="215" width="10" height="10" rx="2" transform="rotate(45 104 220)"/>
+<rect class="agent" x="123" y="215" width="10" height="10" rx="2" transform="rotate(45 128 220)"/>
+</g>
+</svg>
+</div>
+<div class="words">
+<h1 class="name">tanacode-ex</h1>
+<p class="tag">エージェントと人が、同じチャンネルで働く。</p>
+</div>
+</div>
+</body>
+</html>

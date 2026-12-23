@@ -1,0 +1,182 @@
+{
+  "repositories": {
+    "accesskit/accesskit": [
+      ["accesskit/LICENSE-MIT", "https://github.com/AccessKit/accesskit/blob/6d0a5fef47a2b4a4395b8689eb6db9d35874f7f8/LICENSE-MIT"],
+      ["accesskit/LICENSE-APACHE", "https://github.com/AccessKit/accesskit/blob/6d0a5fef47a2b4a4395b8689eb6db9d35874f7f8/LICENSE-APACHE"],
+      ["accesskit/LICENSE.chromium", "https://github.com/AccessKit/accesskit/blob/6d0a5fef47a2b4a4395b8689eb6db9d35874f7f8/LICENSE.chromium"]
+    ],
+    "tauri-apps/cef-rs": [
+      ["cef-rs/LICENSE-MIT", "https://github.com/tauri-apps/cef-rs/blob/6c4b3df07387a600a2dc77e0a8cf2f4c87cdcb46/LICENSE-MIT"],
+      ["cef-rs/LICENSE-APACHE", "https://github.com/tauri-apps/cef-rs/blob/6c4b3df07387a600a2dc77e0a8cf2f4c87cdcb46/LICENSE-APACHE"]
+    ],
+    "emilk/egui": [
+      ["egui/LICENSE-MIT", "https://github.com/emilk/egui/blob/21a8dcf42b84f2e8cbdcfd8b2b414488535d0d67/LICENSE-MIT"],
+      ["egui/LICENSE-APACHE", "https://github.com/emilk/egui/blob/21a8dcf42b84f2e8cbdcfd8b2b414488535d0d67/LICENSE-APACHE"]
+    ],
+    "h4llow3en/mac-notification-sys": [
+      ["mac-notification-sys/LICENSE-MIT", "https://github.com/h4llow3En/mac-notification-sys/blob/84e2028314b03e481a7f6890973a992b0c733301/LICENSE-MIT"],
+      ["mac-notification-sys/LICENSE-Apache", "https://github.com/h4llow3En/mac-notification-sys/blob/84e2028314b03e481a7f6890973a992b0c733301/LICENSE-Apache"]
+    ],
+    "madsmtm/objc2": [
+      ["objc2/LICENSE.md", "https://github.com/madsmtm/objc2/blob/d7d2fa23ceaa5e6096c923b081040e5d81b3b9df/LICENSE.md"],
+      ["objc2/LICENSE.txt", "https://github.com/madsmtm/objc2/blob/4fc083f1c6d6784577e38b0ee8dbd344481e2fd2/LICENSE.txt"],
+      ["spdx/Apache-2.0.txt", "https://github.com/spdx/license-list-data/blob/8ef412df51e71cd92dafdf837676973375627222/text/Apache-2.0.txt"]
+    ],
+    "aclysma/profiling": [
+      ["profiling/LICENSE-MIT", "https://github.com/aclysma/profiling/blob/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-MIT"],
+      ["profiling/LICENSE-APACHE", "https://github.com/aclysma/profiling/blob/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-APACHE"]
+    ],
+    "delskayn/rquickjs": [
+      ["rquickjs/LICENSE", "https://github.com/DelSkayn/rquickjs/blob/65683b3eb73a1818287357ddf2c3fddd23d281d4/LICENSE"]
+    ],
+    "servo/stylo": [
+      ["spdx/MPL-2.0.txt", "https://github.com/spdx/license-list-data/blob/8ef412df51e71cd92dafdf837676973375627222/text/MPL-2.0.txt"]
+    ]
+  },
+  "no_notice": {
+    "adobe-cmap-parser": "MIT",
+    "dispatch": "MIT",
+    "pdf-extract": "MIT",
+    "type1-encoding-parser": "MIT"
+  },
+  "no_notice_text": ["spdx/MIT.txt", "https://github.com/spdx/license-list-data/blob/8ef412df51e71cd92dafdf837676973375627222/text/MIT.txt"],
+  "extra_versions": {
+    "syntect": "5.3.0"
+  },
+  "extra": [
+    {
+      "name": "Rust standard library",
+      "license": "MIT OR Apache-2.0",
+      "source": "https://github.com/rust-lang/rust",
+      "texts": [
+        ["rust/COPYRIGHT", "https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/COPYRIGHT"],
+        ["rust/LICENSE-MIT", "https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/LICENSE-MIT"],
+        ["rust/LICENSE-APACHE", "https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/LICENSE-APACHE"]
+      ]
+    },
+    {
+      "name": "addr2line 0.27.1 (inside the Rust standard library)",
+      "license": "Apache-2.0 OR MIT",
+      "source": "https://github.com/gimli-rs/addr2line",
+      "texts": [
+        ["rust-std/addr2line-LICENSE-MIT", "https://github.com/gimli-rs/addr2line/blob/61b28a49f14eb4d14ba631ba5e8e4ab3cbedf932/LICENSE-MIT"],
+        ["rust-std/addr2line-LICENSE-APACHE", "https://github.com/gimli-rs/addr2line/blob/61b28a49f14eb4d14ba631ba5e8e4ab3cbedf932/LICENSE-APACHE"]
+      ]
+    },
+    {
+      "name": "gimli 0.34.0 (inside the Rust standard library)",
+      "license": "MIT OR Apache-2.0",
+      "source": "https://github.com/gimli-rs/gimli",
+      "texts": [
+        ["rust-std/gimli-LICENSE-MIT", "https://github.com/gimli-rs/gimli/blob/86df12a630d43bc97b37eea4d2c7b218fa3ea2e3/LICENSE-MIT"],
+        ["rust-std/gimli-LICENSE-APACHE", "https://github.com/gimli-rs/gimli/blob/86df12a630d43bc97b37eea4d2c7b218fa3ea2e3/LICENSE-APACHE"]
+      ]
+    },
+    {
+      "name": "object 0.39.1 (inside the Rust standard library)",
+      "license": "Apache-2.0 OR MIT",
+      "source": "https://github.com/gimli-rs/object",
+      "texts": [
+        ["rust-std/object-LICENSE-MIT", "https://github.com/gimli-rs/object/blob/e5ffee99b041b9fe12b9b203da587fccecdd72a1/LICENSE-MIT"],
+        ["rust-std/object-LICENSE-APACHE", "https://github.com/gimli-rs/object/blob/e5ffee99b041b9fe12b9b203da587fccecdd72a1/LICENSE-APACHE"]
+      ]
+    },
+    {
+      "name": "rustc-demangle 0.1.28 (inside the Rust standard library)",
+      "license": "MIT OR Apache-2.0",
+      "source": "https://github.com/rust-lang/rustc-demangle",
+      "texts": [
+        ["rust-std/rustc-demangle-LICENSE-MIT", "https://github.com/rust-lang/rustc-demangle/blob/1fd8a3e2a25e6cb5a75cf7806dc0c421cfd94465/LICENSE-MIT"],
+        ["rust-std/rustc-demangle-LICENSE-APACHE", "https://github.com/rust-lang/rustc-demangle/blob/1fd8a3e2a25e6cb5a75cf7806dc0c421cfd94465/LICENSE-APACHE"]
+      ]
+    },
+    {
+      "name": "compiler_builtins 0.1.160 (inside the Rust standard library)",
+      "license": "MIT AND Apache-2.0 WITH LLVM-exception AND (MIT OR Apache-2.0)",
+      "source": "https://github.com/rust-lang/rust/tree/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/compiler-builtins",
+      "texts": [
+        ["rust-std/compiler-builtins-LICENSE.txt", "https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/compiler-builtins/LICENSE.txt"],
+        ["rust-std/libm-LICENSE.txt", "https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/compiler-builtins/libm/LICENSE.txt"]
+      ]
+    },
+    {
+      "name": "Sublime Text default packages (syntax definitions inside syntect 5.3.0)",
+      "license": "See text",
+      "source": "https://github.com/sublimehq/Packages/tree/fa6b8629c95041bf262d4c1dab95c456a0530122",
+      "texts": [
+        ["sublime-packages/LICENSE", "https://github.com/sublimehq/Packages/blob/fa6b8629c95041bf262d4c1dab95c456a0530122/LICENSE"]
+      ]
+    },
+    {
+      "name": "C# syntax definition (inside syntect 5.3.0)",
+      "license": "MIT",
+      "source": "https://github.com/sublimehq/Packages/tree/fa6b8629c95041bf262d4c1dab95c456a0530122/C%23",
+      "texts": [
+        ["sublime-packages/CSharp-notice.txt", "https://github.com/sublimehq/Packages/blob/fa6b8629c95041bf262d4c1dab95c456a0530122/C%23/C%23.sublime-syntax#L4-L6"],
+        ["spdx/MIT.txt", "https://github.com/spdx/license-list-data/blob/8ef412df51e71cd92dafdf837676973375627222/text/MIT.txt"]
+      ]
+    },
+    {
+      "name": "YAML syntax definition (inside syntect 5.3.0)",
+      "license": "MIT",
+      "source": "https://github.com/sublimehq/Packages/tree/fa6b8629c95041bf262d4c1dab95c456a0530122/YAML",
+      "texts": [
+        ["sublime-packages/YAML-notice.txt", "https://github.com/sublimehq/Packages/blob/fa6b8629c95041bf262d4c1dab95c456a0530122/YAML/YAML.sublime-syntax#L2-L22"]
+      ]
+    },
+    {
+      "name": "Rust syntax definition (inside syntect 5.3.0)",
+      "license": "MIT",
+      "source": "https://github.com/sublimehq/Packages/tree/fa6b8629c95041bf262d4c1dab95c456a0530122/Rust",
+      "texts": [
+        ["sublime-packages/Rust-LICENSE.txt", "https://github.com/sublimehq/Packages/blob/fa6b8629c95041bf262d4c1dab95c456a0530122/Rust/LICENSE.txt"]
+      ]
+    },
+    {
+      "name": "InspiredGitHub color theme (inside syntect 5.3.0)",
+      "license": "MIT",
+      "source": "https://github.com/sethlopezme/InspiredGitHub.tmtheme",
+      "texts": [
+        ["syntect-themes/InspiredGitHub-LICENSE", "https://github.com/sethlopezme/InspiredGitHub.tmtheme/blob/18ddb271179e118cfc2dd83abf88b915b7328a25/LICENSE"]
+      ]
+    },
+    {
+      "name": "Solarized color themes (inside syntect 5.3.0)",
+      "license": "MIT",
+      "source": "https://github.com/braver/Solarized",
+      "texts": [
+        ["syntect-themes/Solarized-LICENSE", "https://github.com/braver/Solarized/blob/bcd6234b4f5f96d3fd27db079268b5757053072a/LICENSE"]
+      ]
+    },
+    {
+      "name": "spacegray base16 color themes (inside syntect 5.3.0)",
+      "license": "MIT",
+      "source": "https://github.com/kkga/spacegray",
+      "texts": [
+        ["syntect-themes/spacegray-LICENSE", "https://github.com/kkga/spacegray/blob/2703e93f559e212ef3895edd10d861a4383ce93d/LICENSE"]
+      ]
+    }
+  ],
+  "additions": {
+    "pdf-extract": {
+      "note": [
+        "The comment at the top of src/glyphnames.rs says that its table of glyph names was generated from the three files below.",
+        "glyphlist-extended.txt (https://github.com/michal-h21/htfgen/blob/bdc31a45e1b8dc412ab417fe6bb56d850479ec65/glyphlists/glyphlist-extended.txt), also included in the crate, describes itself as \"lcdf-typetools glyphlist.txt, Version 2.33\", containing the Adobe Glyph List followed by extensions for TeX fonts and encodings. The file contains no license statement.",
+        "texglyphlist.txt (https://github.com/kohler/lcdf-typetools/blob/91137fb4ceb4e0c08ba0b1c33b0d86c781090821/texglyphlist.txt) describes itself as extensions to the Adobe Glyph List for TeX fonts and encodings. The file contains no license statement.",
+        "additional.txt (https://github.com/apache/pdfbox/blob/58d977c5f95574d4cfc560fe3a82a9b3813b5428/pdfbox/src/main/resources/org/apache/pdfbox/resources/glyphlist/additional.txt) states in its header that it is licensed under the Apache License, Version 2.0.",
+        "The notice of the Adobe Glyph List is included below as published by Adobe at https://github.com/adobe-type-tools/agl-aglfn/blob/4036a9ca80a62f64f9de4f7321a9a045ad0ecfd6/glyphlist.txt (BSD-3-Clause)."
+      ],
+      "texts": [
+        ["adobe-agl/glyphlist-notice.txt", "https://github.com/adobe-type-tools/agl-aglfn/blob/4036a9ca80a62f64f9de4f7321a9a045ad0ecfd6/glyphlist.txt#L1-L34"]
+      ]
+    }
+  },
+  "notice_files": {
+    "epaint_default_fonts": ["fonts/Hack-Regular.txt"],
+    "half": [".reuse/dep5"],
+    "security-framework": ["THIRD_PARTY"]
+  },
+  "not_notices": {
+    "zerocopy": ["AGENTS.md", "POLICIES.md"]
+  }
+}

@@ -1,0 +1,138 @@
+{
+  "checked": "2026-12-19",
+  "note": "tanacode-ex の内蔵の MCP サーバーの一覧。URL とつなぎ方は、各社の公式の文書（source）で 2026-12-19 に確かめた。OAuth は動的クライアント登録（DCR）で使える物か、client ID を人が用意する物（client_id: required）だけを載せる。",
+  "servers": [
+    {
+      "id": "slack",
+      "title": "Slack",
+      "description": "Slack の公式のリモート MCP。メッセージ・チャンネル・検索。DCR が無いので、Slack アプリを作って client ID を渡す（client secret はログインのカードで入れる）。",
+      "keywords": ["slack", "chat", "message", "channel"],
+      "config": {"type": "http", "url": "https://mcp.slack.com/mcp", "oauth": {"callbackPort": 3118}},
+      "auth": "oauth",
+      "client_id": "required",
+      "setup": "Create a Slack app at https://api.slack.com/apps, add the redirect URL http://localhost:3118/callback, then pass its client ID as oauth_client_id. The user types the client secret on the sign-in card.",
+      "source": "https://docs.slack.dev/ai/mcp-server/"
+    },
+    {
+      "id": "notion",
+      "title": "Notion",
+      "description": "Notion の公式のリモート MCP。ページ・データベースの検索と編集。",
+      "keywords": ["notion", "docs", "wiki", "page", "database"],
+      "config": {"type": "http", "url": "https://mcp.notion.com/mcp"},
+      "auth": "oauth",
+      "source": "https://developers.notion.com/guides/mcp/get-started-with-mcp"
+    },
+    {
+      "id": "linear",
+      "title": "Linear",
+      "description": "Linear の公式のリモート MCP。issue・プロジェクト。",
+      "keywords": ["linear", "issue", "tracker", "project"],
+      "config": {"type": "http", "url": "https://mcp.linear.app/mcp"},
+      "auth": "oauth",
+      "source": "https://linear.app/docs/mcp"
+    },
+    {
+      "id": "atlassian",
+      "title": "Atlassian (Jira / Confluence)",
+      "description": "Atlassian の公式のリモート MCP（Rovo MCP server）。Jira の issue と Confluence のページ。",
+      "keywords": ["atlassian", "jira", "confluence", "issue", "wiki"],
+      "config": {"type": "http", "url": "https://mcp.atlassian.com/v2/mcp"},
+      "auth": "oauth",
+      "source": "https://support.atlassian.com/atlassian-rovo-mcp-server/docs/getting-started-with-the-atlassian-remote-mcp-server/"
+    },
+    {
+      "id": "sentry",
+      "title": "Sentry",
+      "description": "Sentry の公式のリモート MCP。エラーと issue。",
+      "keywords": ["sentry", "error", "monitoring", "issue"],
+      "config": {"type": "http", "url": "https://mcp.sentry.dev/mcp"},
+      "auth": "oauth",
+      "source": "https://mcp.sentry.dev/"
+    },
+    {
+      "id": "github",
+      "title": "GitHub",
+      "description": "GitHub の公式のリモート MCP。リポジトリ・issue・PR。個人のアクセストークン（PAT）をキーとして使う。",
+      "keywords": ["github", "git", "repository", "issue", "pull request"],
+      "config": {"type": "http", "url": "https://api.githubcopilot.com/mcp/", "headers": {"Authorization": "Bearer ${secret:github-pat}"}},
+      "auth": "secret",
+      "secrets": [{"name": "github-pat", "how_to": "https://github.com/settings/personal-access-tokens"}],
+      "source": "https://github.com/github/github-mcp-server/blob/main/docs/remote-server.md"
+    },
+    {
+      "id": "stripe",
+      "title": "Stripe",
+      "description": "Stripe の公式のリモート MCP。支払い・顧客・ドキュメント。",
+      "keywords": ["stripe", "payment", "billing"],
+      "config": {"type": "http", "url": "https://mcp.stripe.com"},
+      "auth": "oauth",
+      "source": "https://docs.stripe.com/mcp"
+    },
+    {
+      "id": "supabase",
+      "title": "Supabase",
+      "description": "Supabase の公式のリモート MCP。データベース・プロジェクト。",
+      "keywords": ["supabase", "database", "postgres", "sql"],
+      "config": {"type": "http", "url": "https://mcp.supabase.com/mcp"},
+      "auth": "oauth",
+      "source": "https://supabase.com/docs/guides/getting-started/mcp"
+    },
+    {
+      "id": "intercom",
+      "title": "Intercom",
+      "description": "Intercom の公式のリモート MCP（US のワークスペース）。会話・連絡先。",
+      "keywords": ["intercom", "support", "customer", "chat"],
+      "config": {"type": "http", "url": "https://mcp.intercom.com/mcp"},
+      "auth": "oauth",
+      "source": "https://developers.intercom.com/docs/guides/mcp"
+    },
+    {
+      "id": "webflow",
+      "title": "Webflow",
+      "description": "Webflow の公式のリモート MCP。サイトと CMS。",
+      "keywords": ["webflow", "website", "cms"],
+      "config": {"type": "http", "url": "https://mcp.webflow.com/mcp"},
+      "auth": "oauth",
+      "source": "https://developers.webflow.com/mcp/v1.0.0/reference/getting-started"
+    },
+    {
+      "id": "huggingface",
+      "title": "Hugging Face",
+      "description": "Hugging Face の公式のリモート MCP。モデル・データセット・Spaces の検索。",
+      "keywords": ["huggingface", "hugging face", "model", "dataset", "ml"],
+      "config": {"type": "http", "url": "https://huggingface.co/mcp"},
+      "auth": "oauth",
+      "source": "https://github.com/huggingface/hf-mcp-server"
+    },
+    {
+      "id": "cloudflare-docs",
+      "title": "Cloudflare Docs",
+      "description": "Cloudflare の公式のドキュメントを探す MCP。",
+      "keywords": ["cloudflare", "docs", "documentation"],
+      "config": {"type": "http", "url": "https://docs.mcp.cloudflare.com/mcp"},
+      "auth": "none",
+      "source": "https://developers.cloudflare.com/agents/model-context-protocol/mcp-servers-for-cloudflare/"
+    },
+    {
+      "id": "playwright",
+      "title": "Playwright",
+      "description": "Microsoft の Playwright MCP。手元でブラウザを動かす（Node.js が要る）。",
+      "keywords": ["playwright", "browser", "web", "automation", "test"],
+      "config": {"command": "npx", "args": ["@playwright/mcp@latest"]},
+      "auth": "none",
+      "needs": "node",
+      "source": "https://github.com/microsoft/playwright-mcp"
+    },
+    {
+      "id": "brave-search",
+      "title": "Brave Search",
+      "description": "Brave の公式の検索 MCP（手元で動かす。Node.js と Brave Search API のキーが要る）。",
+      "keywords": ["brave", "search", "web search"],
+      "config": {"command": "npx", "args": ["-y", "@brave/brave-search-mcp-server", "--transport", "stdio"], "env": {"BRAVE_API_KEY": "${secret:brave-api-key}"}},
+      "auth": "secret",
+      "secrets": [{"name": "brave-api-key", "how_to": "https://brave.com/search/api/"}],
+      "needs": "node",
+      "source": "https://github.com/brave/brave-search-mcp-server"
+    }
+  ]
+}

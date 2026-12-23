@@ -1,0 +1,62 @@
+# プルリクエストと develop への push で、make check と cargo test を流す。
+# - アプリは macOS 専用で、make check も macOS のコードを見るので、macOS のランナーだけで動かす。
+# - リポジトリが public のときだけ動く。public なら標準のランナーは無料で、非公開だと macOS は 1 分ごとに料金がかかるため。
+#   条件に合わない job はランナーに送られず、「飛ばした」になる（必須の確かめとしては成功の扱い）。
+# - fork からのプルリクエストでも動くので、secrets は使わず、権限は読むだけにする。pull_request_target は使わない
+#   （fork のコードを、書き込みの権限や secrets のある所で動かすことになるため）。
+# - 文書だけの変更でも飛ばさない。README・docs の中身と照らすテストがあるため。
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [develop]
+
+permissions:
+  contents: read
+
+# 同じプルリクエストに新しい push が来たら、前の分をやめる。develop では、動いている回はキャッシュを残すために最後まで
+# 流す。その間に続けて push が来ると、待っている回は新しい物に置き換わって取り消される（最後の push の分は必ず流れる）。
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # develop のルールセットが、この名前を必須の確かめに指す。変えるときは、ルールセットも変える。
+  check:
+    if: github.event.repository.visibility == 'public'
+    # macos-latest は中身が自動で変わるので、版で決めて手で上げる。Rust・cmake・ninja は、はじめから入っている。
+    runs-on: macos-26
+    # キャッシュが無いときで 25〜35 分の見込み。
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      # 作り直さないので、途中の控えは要らない。
+      CARGO_INCREMENTAL: 0
+      # ランナーの空き（14GB）に収まるよう、デバッグの情報は、落ちた行が分かるだけにする。
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 道具の版
+        run: |
+          rustc --version
+          cargo --version
+          cmake --version
+          ninja --version
+      # 依存のビルドと、ビルドの中で取ってくる CEF（約 200MB）。保存は develop の push のときだけにし、プルリクエストは
+      # 読むだけにする（プルリクエストで作った物は、ほかのプルリクエストから読めず、上限の 10GB を使うだけ）。
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' }}
+      # Cargo.toml と Cargo.lock のずれ。make check の中の cargo は、ずれていると Cargo.lock を黙って直すので、その前に見る。
+      - name: Cargo.lock が合っているか確かめる
+        run: cargo metadata --locked --format-version 1 > /dev/null
+      - name: make check
+        run: make check
+      - name: cargo test
+        run: cargo test --locked -- --test-threads=3
+      - name: 空きの確かめ
+        if: always()
+        run: df -h . && du -sh target

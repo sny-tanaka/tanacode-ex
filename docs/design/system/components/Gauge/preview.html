@@ -1,0 +1,54 @@
+<!-- @dsCard group="状態" height=526 subtitle="ゲージは棒と、利用枠の輪" -->
+<!doctype html>
+<html lang="ja">
+<head><meta charset="utf-8"><title>preview</title>
+<style>
+ .ug { width: 248px; box-sizing: border-box; padding: 8px; display: flex; flex-wrap: wrap; gap: 8px; border: 1px solid var(--BORDER_SUBTLE); background: var(--BG_PANEL); }
+ .ug .card { flex: auto; padding: 8px; border: 1px solid var(--BORDER_SUBTLE); border-radius: var(--r-md); background: var(--BG_HOVER); --from: #6be8e9; --mid: #55aaf3; --to: #b78df5; --text: #6be8e9; }
+ .ug .codex { --from: #8fa2ee; --mid: #b78df5; --to: #e56fcc; --text: #b78df5; }
+ .ug .head { display: flex; align-items: center; justify-content: center; gap: 8px; font-size: 13px; line-height: 18px; color: var(--TEXT_PRIMARY); margin-bottom: 8px; }
+ .ug .rings { display: flex; gap: 4px; }
+ .ug .cell { flex: 1; display: flex; flex-direction: column; align-items: center; font-size: 12px; line-height: 16px; color: var(--TEXT_SECONDARY); white-space: nowrap; }
+ .ug .ring { --c: conic-gradient(var(--from), var(--mid) calc(var(--p) / 2), var(--to) var(--p), var(--BORDER_STRONG) var(--p)); position: relative; width: 44px; height: 44px; border-radius: 50%; background: var(--c); display: flex; align-items: center; justify-content: center; margin-bottom: 4px; font-variant-numeric: tabular-nums; color: var(--text); }
+ .ug .ring::before { content: ""; position: absolute; inset: 4px; border-radius: 50%; background: var(--BG_HOVER); }
+ .ug .ring b { position: relative; font-weight: 600; }
+ .ug .near .ring { --c: conic-gradient(var(--WARN) var(--p), var(--BORDER_STRONG) var(--p)); color: var(--WARN); }
+ .ug .full .ring { --c: var(--DANGER); color: var(--DANGER); }
+ .ug .name { display: flex; align-items: center; gap: 2px; color: var(--TEXT_PRIMARY); }
+</style></head>
+<body>
+
+<div class="pv">
+ <table class="pv-table">
+  <tr><th></th><th>ふつう</th><th>手前（黄）</th><th>達した（赤）</th></tr>
+  <tr><td>コンテキスト 40×4</td><td><span class="tx-gauge"><span class="track"><span class="fill" style="width:38%"></span></span><span class="n">38%</span></span></td><td><span class="tx-gauge warn"><span class="track"><span class="fill" style="width:82%"></span></span><span class="n">82%</span></span></td><td><span class="tx-gauge danger"><span class="track"><span class="fill" style="width:96%"></span></span><span class="n">96%</span></span></td></tr>
+  <tr><td>CPU・メモリ 28×4</td><td><span class="tx-gauge"><span class="track" style="width:28px"><span class="fill" style="width:24%"></span></span><span class="n">24%</span></span></td><td><span class="tx-gauge warn"><span class="track" style="width:28px"><span class="fill" style="width:74%"></span></span><span class="n">74%</span></span></td><td><span class="tx-gauge danger"><span class="track" style="width:28px"><span class="fill" style="width:93%"></span></span><span class="n">93%</span></span></td></tr>
+ </table>
+ <div class="pv-h">利用枠のカード（接続ごとに 1 枚。届いた枠を全部、輪で並べる）</div>
+ <div class="ug">
+  <div class="card">
+   <div class="head">ClaudeCode</div>
+   <div class="rings">
+    <div class="cell"><span class="ring" style="--p:61%"><b>61%</b></span><span class="name">週</span>12/26 9:00</div>
+    <div class="cell full"><span class="ring" style="--p:100%"><b>100%</b></span><span class="name"><i data-i="error-circle" data-s="14" class="t-danger"></i>Fable</span>12/26 9:00</div>
+   </div>
+  </div>
+  <div class="card codex">
+   <div class="head">Codex</div>
+   <div class="rings">
+    <div class="cell"><span class="ring" style="--p:79%"><b>79%</b></span><span class="name">30日</span>1/11 12:00</div>
+   </div>
+  </div>
+  <div class="card codex">
+   <div class="head">Codex</div>
+   <div class="rings">
+    <div class="cell near"><span class="ring" style="--p:92%"><b>92%</b></span><span class="name"><i data-i="warning" data-s="14" class="t-warn"></i>30日</span>1/11 12:00</div>
+   </div>
+  </div>
+ </div>
+ <div class="pv-spec">棒 4px · r-full · 地 BORDER_STRONG · 満ちた所 GAUGE → 手前 WARN → 達した DANGER · 数は等幅 12（色は棒に合わせる）</div>
+ <div class="pv-spec">輪 44・太さ 4 · 満ちた所は接続の種類ごとのグラデーション（手前と達したときは単色と印） · 割合は 12/600 · 動かさない</div>
+</div>
+<script>window.TX && TX.hydrate();</script>
+</body>
+</html>

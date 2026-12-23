@@ -1,0 +1,20 @@
+/target/
+node_modules/
+out/
+dist/
+.DS_Store
+*.swp
+*.tsbuildinfo
+
+# 鍵と、手元だけの設定（署名・公証・tap の鍵を手元に置いたときに、間違って入れないため）
+.env
+.env.local
+*.p8
+*.p12
+*.pem
+/release-keys/
+.claude/settings.local.json
+.tanacode/worktrees/
+
+# デザインの依頼に添える画面の写真（cargo test screenshots -- --ignored で撮り直せる）
+/docs/design/screenshots/*.png

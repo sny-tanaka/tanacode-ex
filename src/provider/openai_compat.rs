@@ -1,0 +1,507 @@
+//! OpenAI 互換 API（Chat Completions）のアダプター。
+//!
+//! 接続先の URL を変えるだけで、この形式に対応した各社のサービス（OpenRouter・xAI・Mistral・
+//! DeepSeek・Groq など）や、手元のサーバー（LM Studio・llama.cpp・vLLM など）につなげます。
+
+use super::{ensure_success, sse::parse};
+use crate::runtime::UiSender;
+use crate::runtime::{Handover, Message, ToolCall, Turn, UiEvent};
+use anyhow::{Result, anyhow};
+use reqwest::Client;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use uuid::Uuid;
+
+fn request(
+    client: &Client,
+    method: reqwest::Method,
+    url: String,
+    key: Option<&str>,
+) -> reqwest::RequestBuilder {
+    let builder = client.request(method, url);
+    match key {
+        Some(key) => builder.bearer_auth(key),
+        None => builder,
+    }
+}
+
+pub(super) async fn list_models(base_url: &str, key: Option<&str>) -> Result<Vec<String>> {
+    let response = request(
+        &Client::new(),
+        reqwest::Method::GET,
+        format!("{base_url}/models"),
+        key,
+    )
+    .send()
+    .await?;
+    let body: Value = ensure_success(response).await?.json().await?;
+    let mut models: Vec<String> = body["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|model| model["id"].as_str().map(str::to_owned))
+        .collect();
+    models.sort();
+    Ok(models)
+}
+
+/// モデルのコンテキストの大きさ。`/models` の一覧のうち、そのモデルの項目にサーバーが書いていれば読みます
+/// （OpenRouter は `context_length`、vLLM は `max_model_len`、LM Studio などは `max_context_length`）。
+pub(super) async fn context_length(
+    base_url: &str,
+    key: Option<&str>,
+    model: &str,
+) -> Result<Option<usize>> {
+    let response = request(
+        &Client::new(),
+        reqwest::Method::GET,
+        format!("{base_url}/models"),
+        key,
+    )
+    .send()
+    .await?;
+    let body: Value = ensure_success(response).await?.json().await?;
+    Ok(context_length_of(&body, model))
+}
+
+fn context_length_of(models: &Value, model: &str) -> Option<usize> {
+    let entry = models["data"]
+        .as_array()?
+        .iter()
+        .find(|entry| entry["id"].as_str() == Some(model))?;
+    ["context_length", "max_model_len", "max_context_length"]
+        .iter()
+        .find_map(|field| entry[field].as_u64())
+        .and_then(|value| usize::try_from(value).ok())
+        .filter(|value| *value > 0)
+}
+
+/// 共通の会話を Chat Completions の messages に直します。
+fn messages(system: &str, history: &[Message]) -> Vec<Value> {
+    let mut result = vec![json!({"role":"system","content":system})];
+    // Chat Completions の接続が PDF を読めるかは決まっていないので、PDF はページの画像で受け取る。添えた物は、どのツールの
+    // 結果にも、毎回添える。
+    let accepts = super::tool_files(crate::ProviderKind::Compatible);
+    // Chat Completions のツールの結果は文しか持てないので、画像はツールの結果が並び終えたあとの user の発言で見せる。
+    let mut pending: Vec<Value> = Vec::new();
+    let flush = |result: &mut Vec<Value>, pending: &mut Vec<Value>| {
+        if !pending.is_empty() {
+            result.push(json!({"role":"user","content":std::mem::take(pending)}));
+        }
+    };
+    for message in history {
+        if !matches!(message, Message::Tool { .. }) {
+            flush(&mut result, &mut pending);
+        }
+        match message {
+            Message::User(text) | Message::Skill { prompt: text, .. } => {
+                result.push(json!({"role":"user","content":text}))
+            }
+            Message::Assistant { content, calls } => {
+                let mut assistant = json!({"role":"assistant","content":content});
+                if !calls.is_empty() {
+                    if content.is_empty() {
+                        assistant["content"] = Value::Null;
+                    }
+                    assistant["tool_calls"] = calls
+                        .iter()
+                        .map(|call| {
+                            json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments.to_string()}})
+                        })
+                        .collect();
+                }
+                result.push(assistant);
+            }
+            Message::Tool {
+                id,
+                name,
+                content,
+                attachments,
+                ..
+            } => {
+                result.push(json!({"role":"tool","tool_call_id":id,"content":content}));
+                let images: Vec<Value> = crate::attachment::files_for(attachments, accepts)
+                    .iter()
+                    .filter_map(|file| match file {
+                        crate::attachment::ToolFile::Image(image) => Some(
+                            json!({"type": "image_url", "image_url": {"url": image.data_url()}}),
+                        ),
+                        crate::attachment::ToolFile::Pdf(_) => None,
+                    })
+                    .collect();
+                if !images.is_empty() {
+                    pending
+                        .push(json!({"type": "text", "text": format!("（{name} の結果の画像）")}));
+                    pending.extend(images);
+                }
+            }
+        }
+    }
+    flush(&mut result, &mut pending);
+    result
+}
+
+#[derive(Default)]
+struct CallParts {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+/// ストリーミングで少しずつ届くツール呼び出しを、番号ごとに組み立てます。
+#[derive(Default)]
+struct Accumulator {
+    calls: BTreeMap<u64, CallParts>,
+}
+
+impl Accumulator {
+    /// イベントを 1 つ取り込み、文の続きがあれば返します。
+    fn push(&mut self, event: &Value) -> Result<Option<String>> {
+        let error = &event["error"];
+        if let Some(message) = error["message"].as_str().or_else(|| error.as_str()) {
+            return Err(anyhow!(message.to_owned()));
+        }
+        let delta = &event["choices"][0]["delta"];
+        if let Some(calls) = delta["tool_calls"].as_array() {
+            for (position, call) in calls.iter().enumerate() {
+                let index = call["index"].as_u64().unwrap_or(position as u64);
+                let parts = self.calls.entry(index).or_default();
+                if let Some(id) = call["id"].as_str().filter(|id| !id.is_empty()) {
+                    parts.id = id.to_owned();
+                }
+                let function = &call["function"];
+                if let Some(name) = function["name"].as_str() {
+                    parts.name.push_str(name);
+                }
+                if let Some(arguments) = function["arguments"].as_str() {
+                    parts.arguments.push_str(arguments);
+                }
+            }
+        }
+        Ok(delta["content"]
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned))
+    }
+
+    fn finish(self) -> Vec<ToolCall> {
+        self.calls
+            .into_values()
+            .filter(|parts| !parts.name.is_empty())
+            .map(|parts| ToolCall {
+                id: if parts.id.is_empty() {
+                    format!("call-{}", Uuid::new_v4())
+                } else {
+                    parts.id
+                },
+                name: parts.name,
+                // 引数が壊れているときは空にして、ツールの側のエラーとしてモデルに返す。
+                arguments: serde_json::from_str(&parts.arguments).unwrap_or_else(|_| json!({})),
+                metadata: None,
+            })
+            .collect()
+    }
+}
+
+pub(super) async fn stream(
+    (base_url, key): (&str, Option<&str>),
+    (model, effort): (&str, Option<&str>),
+    system: &str,
+    history: &[Message],
+    images: &[crate::attachment::Image],
+    tools: &[Value],
+    (tx, handover): (&UiSender, &Handover),
+) -> Result<Turn> {
+    let mut messages = messages(system, history);
+    crate::attachment::attach_chat(&mut messages, images);
+    let mut body = json!({"model":model,"messages":messages,"stream":true});
+    if !tools.is_empty() {
+        body["tools"] = json!(tools);
+    }
+    // Chat Completions のエフォート。受け付けない接続先はエラーで返す。
+    if let Some(effort) = effort {
+        body["reasoning_effort"] = json!(effort);
+    }
+    let response = request(
+        &Client::new(),
+        reqwest::Method::POST,
+        format!("{base_url}/chat/completions"),
+        key,
+    )
+    .json(&body)
+    .send()
+    .await?;
+    let response = ensure_success(response).await?;
+    handover.accepted(history);
+    let mut accumulator = Accumulator::default();
+    let mut turn = parse(response, |event| {
+        let mut piece = Turn {
+            text: String::new(),
+            calls: Vec::new(),
+            images: Vec::new(),
+        };
+        // 考える型のモデルの考え（`reasoning_content`・`reasoning`。接続先しだい）は画面にだけ出す。
+        if let Some(text) = reasoning_delta(&event) {
+            let _ = tx.send(UiEvent::Thinking(text.to_owned()));
+        }
+        if let Some(text) = accumulator.push(&event)? {
+            let _ = tx.send(UiEvent::Delta(text.clone()));
+            piece.text = text;
+        }
+        Ok(piece)
+    })
+    .await?;
+    turn.calls = accumulator.finish();
+    Ok(turn)
+}
+
+/// Chat Completions の 1 つの出来事に入っている考えの続き。接続先によって欄の名前が違います。
+fn reasoning_delta(event: &Value) -> Option<&str> {
+    let delta = &event["choices"][0]["delta"];
+    delta["reasoning_content"]
+        .as_str()
+        .or_else(|| delta["reasoning"].as_str())
+        .filter(|text| !text.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn モデルの大きさは一覧の項目から読む() {
+        let models = json!({"data":[
+            {"id":"a","context_length":131072},
+            {"id":"b","max_model_len":32768},
+            {"id":"c","max_context_length":8192},
+            {"id":"d"}
+        ]});
+        assert_eq!(context_length_of(&models, "a"), Some(131_072));
+        assert_eq!(context_length_of(&models, "b"), Some(32_768));
+        assert_eq!(context_length_of(&models, "c"), Some(8_192));
+        assert_eq!(context_length_of(&models, "d"), None);
+        assert_eq!(context_length_of(&models, "missing"), None);
+    }
+
+    #[test]
+    fn ツールの結果の画像は_結果が並び終えたあとの_user_の発言で見せる() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shot.png");
+        std::fs::write(&path, b"\x89PNG\r\n\x1a\nxx").unwrap();
+        let call = |id: &str| ToolCall {
+            id: id.to_owned(),
+            name: "browser_screenshot".to_owned(),
+            arguments: json!({}),
+            metadata: None,
+        };
+        let history = vec![
+            Message::User("撮って".to_owned()),
+            Message::Assistant {
+                content: String::new(),
+                calls: vec![call("1"), call("2")],
+            },
+            Message::Tool {
+                id: "1".to_owned(),
+                name: "browser_screenshot".to_owned(),
+                content: "撮りました".to_owned(),
+                is_error: false,
+                attachments: vec![crate::attachment::Attached::new(
+                    path,
+                    crate::attachment::Role::Image,
+                )],
+            },
+            Message::Tool {
+                id: "2".to_owned(),
+                name: "browser_get_text".to_owned(),
+                content: "本文".to_owned(),
+                is_error: false,
+                attachments: Vec::new(),
+            },
+        ];
+        let messages = messages("sys", &history);
+        let roles: Vec<_> = messages
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            roles,
+            ["system", "user", "assistant", "tool", "tool", "user"]
+        );
+        assert_eq!(messages[5]["content"][1]["type"], "image_url");
+        assert!(
+            messages[5]["content"][1]["image_url"]["url"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/png;base64,")
+        );
+    }
+
+    #[test]
+    fn 会話を_chat_completions_の形に直す() {
+        let history = vec![
+            Message::User("一覧を見て".to_owned()),
+            Message::Assistant {
+                content: String::new(),
+                calls: vec![ToolCall {
+                    id: "call_1".to_owned(),
+                    name: "list_workspace_files".to_owned(),
+                    arguments: json!({"path": ""}),
+                    metadata: None,
+                }],
+            },
+            Message::Tool {
+                id: "call_1".to_owned(),
+                name: "list_workspace_files".to_owned(),
+                content: "src/".to_owned(),
+                is_error: false,
+                attachments: Vec::new(),
+            },
+            Message::Assistant {
+                content: "src があります。".to_owned(),
+                calls: Vec::new(),
+            },
+        ];
+        let result = messages("system", &history);
+        assert_eq!(result.len(), 5);
+        assert_eq!(result[0], json!({"role":"system","content":"system"}));
+        assert_eq!(result[1], json!({"role":"user","content":"一覧を見て"}));
+        assert_eq!(result[2]["content"], Value::Null);
+        assert_eq!(result[2]["tool_calls"][0]["id"], "call_1");
+        assert_eq!(result[2]["tool_calls"][0]["type"], "function");
+        assert_eq!(
+            result[2]["tool_calls"][0]["function"]["arguments"],
+            r#"{"path":""}"#
+        );
+        assert_eq!(
+            result[3],
+            json!({"role":"tool","tool_call_id":"call_1","content":"src/"})
+        );
+        assert_eq!(
+            result[4],
+            json!({"role":"assistant","content":"src があります。"})
+        );
+    }
+
+    #[test]
+    fn 分かれて届くツール呼び出しを組み立てる() {
+        let mut accumulator = Accumulator::default();
+        let events = [
+            json!({"choices":[{"delta":{"role":"assistant","content":"見ます"}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"read_workspace_file","arguments":""}}]}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":"}}]}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a.rs\"}"}}]}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_b","function":{"name":"run_command","arguments":"{\"command\":\"ls\"}"}}]}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+            json!({"choices":[],"usage":{"total_tokens":10}}),
+        ];
+        let mut text = String::new();
+        for event in &events {
+            if let Some(delta) = accumulator.push(event).unwrap() {
+                text.push_str(&delta);
+            }
+        }
+        assert_eq!(text, "見ます");
+        let calls = accumulator.finish();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id, "call_a");
+        assert_eq!(calls[0].name, "read_workspace_file");
+        assert_eq!(calls[0].arguments, json!({"path": "a.rs"}));
+        assert_eq!(calls[1].id, "call_b");
+        assert_eq!(calls[1].arguments, json!({"command": "ls"}));
+    }
+
+    #[test]
+    fn 壊れた引数と無い識別子を補う() {
+        let mut accumulator = Accumulator::default();
+        accumulator
+            .push(&json!({"choices":[{"delta":{"tool_calls":[{"function":{"name":"run_command","arguments":"{\"command\":"}}]}}]}))
+            .unwrap();
+        let calls = accumulator.finish();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].id.starts_with("call-"));
+        assert_eq!(calls[0].arguments, json!({}));
+    }
+
+    #[test]
+    fn ストリームの途中のエラーを返す() {
+        let mut accumulator = Accumulator::default();
+        let error = accumulator
+            .push(&json!({"error":{"message":"rate limit exceeded"}}))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "rate limit exceeded");
+    }
+
+    #[test]
+    fn 考えの続きは接続先ごとの欄から読む() {
+        let chunk = |key: &str| json!({"choices":[{"delta":{key: "考え"}}]});
+        assert_eq!(reasoning_delta(&chunk("reasoning_content")), Some("考え"));
+        assert_eq!(reasoning_delta(&chunk("reasoning")), Some("考え"));
+        assert_eq!(reasoning_delta(&chunk("content")), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn 流れてきた考えは本文に混ぜず_画面にだけ出す() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            // 依頼の頭と本文を読み終えてから答える。
+            let mut buffer = Vec::new();
+            loop {
+                let mut chunk = [0_u8; 4096];
+                let read = socket.read(&mut chunk).await.unwrap();
+                buffer.extend_from_slice(&chunk[..read]);
+                let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&buffer[..end]).to_lowercase();
+                let length: usize = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .map(|value| value.trim().parse().unwrap())
+                    .unwrap_or(0);
+                if buffer.len() >= end + 4 + length {
+                    break;
+                }
+            }
+            let mut payload = String::new();
+            for event in [
+                json!({"choices":[{"delta":{"reasoning_content":"まず考える。"}}]}),
+                json!({"choices":[{"delta":{"reasoning":"続けて考える。"}}]}),
+                json!({"choices":[{"delta":{"content":"答え"}}]}),
+            ] {
+                payload.push_str(&format!("data: {event}\n\n"));
+            }
+            payload.push_str("data: [DONE]\n\n");
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            let _ = socket.shutdown().await;
+        });
+        let (tx, rx) = crate::wake::channel();
+        let turn = stream(
+            (&base_url, None),
+            ("model", None),
+            "system",
+            &[Message::User("こんにちは".to_owned())],
+            &[],
+            &[],
+            (&tx, &Handover::default()),
+        )
+        .await
+        .unwrap();
+        drop(tx);
+        assert_eq!(turn.text, "答え");
+        let thinking: String = rx
+            .into_iter()
+            .filter_map(|event| match event {
+                UiEvent::Thinking(text) => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(thinking, "まず考える。続けて考える。");
+    }
+}

@@ -1,0 +1,27 @@
+<!-- @dsCard group="会話" height=739 subtitle="人の発言・エージェントの返事・翻訳・作業中の行" -->
+<!doctype html>
+<html lang="ja">
+<head><meta charset="utf-8"><title>preview</title></head>
+<body>
+
+<div class="pv" style="max-width:660px;gap:12px">
+ <div class="tx-human">税率を設定から読むように直して。テストも足して。</div>
+ <div><div class="tx-agent-h"><span class="tx-mark is-idle" style="width:8px;height:8px"></span><span>@coder · Claude Code · claude-sonnet-5-5</span></div>
+ <div class="tx-md">今の税率の読み方を確かめます。<span class="tx-path"><i data-i="file" data-s="14"></i>src/tax.ts</span> は定数を直接使っています。</div></div>
+ <div><div class="tx-agent-h"><span class="tx-mark is-idle" style="width:8px;height:8px"></span><span>@reviewer · Codex · gpt-5.5-codex</span><span class="grow"></span><button class="tx-btn quiet" style="height:var(--ctl-sm);padding:0 var(--sp-8);gap:var(--sp-4);border-color:var(--IDE_A40)"><i data-i="translate" data-s="14"></i><span>日本語訳</span></button></div>
+ <div class="tx-md">I read the diff. Please decide how to handle rounding.</div>
+ <div class="tx-translate"><div class="tx-agent-h"><i data-i="translate" data-s="14"></i><span>日本語訳</span></div>差分を読みました。端数の扱いだけ決めてください。</div></div>
+ <div class="pv-col"><div class="pv-h">自動で訳すとき（本文の代わりに訳。訳している間はぐるぐる 14、訳せなかったら「訳し直す」）</div>
+ <div><div class="tx-agent-h"><span class="tx-mark is-idle" style="width:8px;height:8px"></span><span>@reviewer · Codex · gpt-5.5-codex</span><span class="grow"></span><button class="tx-btn quiet" style="height:var(--ctl-sm);padding:0 var(--sp-8);gap:var(--sp-4);border-color:var(--IDE_A40)" title="macOS の翻訳で自動で訳しました"><i data-i="translate" data-s="14"></i><span>原文を見る</span></button></div>
+ <div class="tx-md">差分を読みました。端数の扱いだけ決めてください。</div></div>
+ <div><div class="tx-agent-h"><span class="tx-mark is-idle" style="width:8px;height:8px"></span><span>@reviewer · Codex · gpt-5.5-codex</span><span class="grow"></span><span class="tx-spinner s14" title="訳しています…"></span></div>
+ <div class="tx-md">Tests pass now. I also added a case for zero.</div></div>
+ <div><div class="tx-agent-h"><span class="tx-mark is-idle" style="width:8px;height:8px"></span><span>@reviewer · Codex · gpt-5.5-codex</span><span class="grow"></span><button class="tx-btn quiet" style="height:var(--ctl-sm);padding:0 var(--sp-8);gap:var(--sp-4)" title="翻訳データ（英語・日本語）が入っていません。…"><i data-i="translate" data-s="14"></i><span>訳し直す</span></button></div>
+ <div class="tx-md">Rounding now follows the settings.</div></div></div>
+ <div class="tx-working"><span class="tx-spinner"></span><span class="tx-flowtext">作業中…</span><span class="meta">claude-sonnet-5-5 · 編集 · 12.3k トークン · 1:24</span><span class="hint"><span class="tx-kbd">Esc</span>で中断</span></div>
+ <div class="pv-col" style="margin-top:12px"><div class="pv-h">会話の始めの画面</div>
+  <div class="tx-empty" style="padding:24px"><div class="tx-logo-slot"><span class="icon" style="width:48px;height:48px;border-radius:12px"></span></div><div class="display t-heading" style="font-size:22px;line-height:30px;font-weight:600">何から始めますか？</div><div class="d" style="margin-top:-4px">@coder は invoice-app の worktree で作業します。<br>@ でファイル、/ でコマンドを呼べます。</div></div></div>
+</div>
+<script>window.TX && TX.hydrate();</script>
+</body>
+</html>

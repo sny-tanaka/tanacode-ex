@@ -1,0 +1,131 @@
+# Safety and privacy
+
+[日本語](privacy-and-safety.md) ・ [README](../README.en.md) ・ [Guide](guide.en.md)
+
+- [How agents' actions are decided](#how-agents-actions-are-decided)
+- [What runs without these checks](#what-runs-without-these-checks)
+- [Which files agents can read](#which-files-agents-can-read)
+- [Repositories you do not trust](#repositories-you-do-not-trust)
+- [Ways in from outside](#ways-in-from-outside)
+- [What is sent outside](#what-is-sent-outside)
+- [Where data is stored and how to delete it](#where-data-is-stored-and-how-to-delete-it)
+
+## How agents' actions are decided
+
+**Agents carry out many actions without asking you.** Actions are decided in this order:
+
+| Order | Decided by | Examples |
+| --- | --- | --- |
+| 1 | What was allowed earlier | Tools under "Tools that run without asking", commands you chose not to be asked about in this session, tools allowed by a skill in use (see below) |
+| 2 | A table of rules. Actions it considers safe run without asking | Changing files in the working folder and added folders, read-only commands, builds and tests in an agent's own worktree |
+| 3 | An AI judgment, which allows, denies or passes to you | Pushing, deleting, commands not in the table, writing outside the working folder, opening external sites |
+| 4 | You | When the judgment is unsure or fails, or after 3 denials in a row or 20 in total. Starting an MCP server that uses keychain keys, is sent environment variables in headers or runs a command to create its headers (`headersHelper`) comes straight to you (exceptions below) |
+
+- The judgment in step 3 is made by the channel master for channel members and their sub-agents, and by a model called once for that purpose for other agents. **It is made by an AI, so it can be wrong.** It can also be influenced by instructions written in files or web pages. The channel purpose, which the channel master uses in its judgment, can also be rewritten by member agents. The channel master is told not to follow permissions written there, but it may still be influenced. A dangerous action may go through without you being asked.
+- **An MCP server may start without you being asked, even one that is sent keys.** Starting a server whose settings have values written directly in `headers` or `env`, or one that is passed environment variables through `env` and the like, may go through on the judgment in step 3 alone. The same applies when an agent adds a server from the built-in list: if the key it needs is already in the keychain, the server starts with that key.
+- Only some secrets in the details of a permission request are hidden. When an MCP server is set up or started, values whose names look secret and passwords in URLs are hidden in the request to the model that judges it and in the saved request. When starting a server connected by URL, no header value written directly in the settings is saved. The card shown to you has the values, including header values, as written in the settings. However, `${…}` in `env` and headers is shown as written, without the contents of the key or environment variable (`${…}` in commands, arguments and URLs is replaced with its contents). After you reopen the app, a card cannot show the hidden values, so if you allow it you are asked again with the values shown. When a command or its arguments contain something that looks like a key (such as `--api-key value`), or a key in `env` contains characters other than letters, digits, `-`, `_`, `+`, `.`, `:` and a trailing `=` (such as `/` or `@`) or looks like a file name, the model does not judge the request and you are asked. **A server with a key of a common form such as `sk-…` or `github_pat_…` written in `env` goes to the judgment with the value hidden, and may start without you being asked.** Once you allow it, you are not asked again for the same settings in the same channel and working folder until you close the app, stop that server in the settings or deny another card for the same settings, even if the contents of the program they run change (denying does not stop a server that is already running). Values that cannot be recognized as secret by name or form (such as a key in the middle of a URL, or `-u user:password`) are not hidden and also go to the model that judges the request. Values in other requests, such as commands and MCP tool arguments, go as they are into the card, the request to the model and the saved data. Values an agent writes in the conversation also stay in the saved conversation. **Do not write MCP keys in a conversation or have an agent write them directly in the settings: enter them on the key card, or pass them in environment variables.**
+- When an agent reads a web page, addresses inside your company or home network (such as `10.x`, `192.168.x` and `169.254.x`) are not specially refused. They only go through step 3, like any external site. Addresses inside this Mac (such as `localhost`), sites you chose not to be asked about in this session and sites allowed by a skill in use are read without checks.
+- Writing to sensitive places such as `.git`, `.env`, CI definitions, shell settings and `~/.ssh` is not passed by step 2, even inside the working folder. It goes to step 3. However, if a skill in use allows `Edit` or `Write`, writing to `.env` and `.git` inside the working folder also goes through without checks.
+- **This is not a sandbox.** Allowed commands run with your permissions. Builds and tests run the repository's code.
+
+Keep important files backed up or under version control.
+
+## What runs without these checks
+
+The following go to neither step 3 (the AI judgment) nor step 4 (you).
+
+- **Tools allowed by a skill**: A skill with `allowed-tools` is checked before it is used, and the one that allows it may be an AI. Once it is allowed, commands and tools that match `allowed-tools` run without checks for the rest of that turn. This also applies to skills in the repository.
+  - **Once a broad permission such as `allowed-tools: Bash` is allowed, commands like `cp`, `rm` and `cat` run without checks, even when they write, delete or read outside the working folder.** Look at a skill's `allowed-tools` before you use it.
+  - Only these still go through the usual checks: commands that write to a file with `>` and the like, commands that read from outside the working folder and added folders with `<`, commands whose syntax cannot be parsed, and files outside those folders accessed with the file tools. `>` and `<` inside quotes and in the body of a here-document are not looked at, so if `Bash` is allowed, neither `bash -c '… > file'` nor a write inside `bash <<'EOF'` is checked.
+- **Reinstalling dependencies**: Creating an agent's own worktree may run `npm install`, `pnpm install`, `yarn install` or `bun install`. This happens when the original folder has its dependencies installed and the lock file differs or `node_modules` could not be copied. Install scripts are not blocked, so scripts in dependencies may run with your permissions.
+- **Actions inside the built-in browser**: Checks apply when opening an external site, running JavaScript on an external page, attaching a file, and leaving a page that asks for confirmation. **Clicks and typing after a page is open are not checked.** On a site where you are logged in, an agent may go as far as submitting or purchasing. Addresses inside this Mac, `*.local`, hosts you added in Settings and sites you saved a 1Password item for are not checked when opened either. **Sites you opened from the address bar (on the Mac or the phone) and sites that were allowed once can also be opened, read and operated by the agent in that tab without checks.** If you log in there, the agent can use the site while logged in.
+- **Language servers of plugins**: Except for plugins installed by a repository (those with project scope and those in the working folder's `.claude/skills`), the language servers of all plugins installed in Claude Code start without checks when an agent works with files they handle. Some language servers may run build code from the repository you opened, with your permissions. Language servers of plugins installed by a repository are checked when they first start and when what they run has changed.
+- **Starting some sub-agents**: Starting the sub-agent of a skill with `context: fork` is not checked. A workflow is checked once as a whole script before it runs, and the sub-agents it starts are not checked one by one. Each sub-agent uses your usage limits. Every action a sub-agent takes still goes through the usual checks (except tools allowed by a skill, as described above).
+- **Web search and image generation**: This covers search and image generation on the provider's side and also [the search that opens Google Search](guide.en.md#web-search). Search terms are sent without asking.
+- **Commands in Claude Code settings**: hooks and others (see [below](#repositories-you-do-not-trust)).
+
+You can turn off the built-in browser, web search and image generation in Settings.
+
+## Which files agents can read
+
+**What an agent reads is passed to the connected model.**
+
+- Files in the working folder and added folders are read without asking. **This includes `.env` and key files.** Keep anything you do not want to pass on out of the working folder.
+- Files outside the working folder are also read without asking. Only sensitive places outside it (`~/.ssh`, credentials, `.env`, shell settings, browser profiles and so on) and network locations are checked.
+- **Text on terminal screens is also read without checks.** This includes terminals you opened and the output of commands you typed, which any agent in the same channel can read. Secrets shown in a terminal may be passed to the model.
+- Conversations of other agents in the same channel and the diffs of their working folders, including uncommitted changes, are also read without checks.
+
+## Repositories you do not trust
+
+tanacode-ex does not show a screen asking whether you trust a folder. Before you choose one as a working folder, check the contents of `.claude/`, `.mcp.json`, `.tanacode/`, `CLAUDE.md` and `AGENTS.md`.
+
+- **With a Claude Code connection, hooks, environment variables (`env`) and helper commands such as `apiKeyHelper` written in the folder's `.claude/settings.json` and similar files are used without confirmation.** This is because tanacode-ex runs the CLI as `claude -p`, where the CLI does not show its trust dialog ([official documentation](https://code.claude.com/docs/en/permissions#what-runs-before-you-trust-a-folder)).
+- MCP servers in the repository's `.mcp.json` and `.tanacode/mcp.json` are checked (step 3 or 4) before they start.
+- Commands embedded in the text of a repository's skill are checked. A skill's `allowed-tools` works as described under "What runs without these checks".
+- Except for plugins installed by a repository, language servers of plugins start without checks even in a repository you do not trust (see "What runs without these checks").
+- **Instruction files in the working folder (`CLAUDE.md`, `AGENTS.md`, and the personas in `.claude/agents` and `.tanacode/agents` given to agents) are read as instructions to agents, including the channel master that answers permission requests.** Agents may also rewrite these files in the working folder without asking you. Rewritten instructions take effect from the next request and can lead to dangerous actions being allowed. Use only folders you trust, and check the diff for changes you do not recognize.
+
+## Ways in from outside
+
+Both are off by default. **They are protected differently, so treat them as separate ways in.**
+
+### Remote access (from your phone's browser)
+
+- **Add only your own devices.** A registered device can do the same things as someone sitting at this Mac, including running commands in a terminal and using the built-in browser with the sites you are logged in to. Adding another person's device also lets them use your AI accounts, which may violate the companies' terms.
+- tanacode-ex listens only inside this Mac (`127.0.0.1`). You set up any forwarder that reaches it from outside.
+- Connections marked as coming through Tailscale Funnel are refused. **Other public tunnels cannot be told apart.** Do not use a forwarder that exposes it to the public internet.
+- Registering needs a code shown on the Mac and approval on the Mac, and every login needs a passkey. [SECURITY.md](../SECURITY.md#遠隔操作) (in Japanese) describes the protection in detail.
+
+### Claude's Remote Control
+
+- If you turn on "Turn on Remote Control" in a Claude Code connection's settings, you can ask that connection's agents for work from claude.ai and the Claude mobile app.
+- This way in does **not** go through the passkey, device approval or Funnel refusal of remote access above. It relies on the login of your claude.ai account.
+- Agents still run on this Mac for requests that arrive this way, and their actions go through the same checks.
+- The conversation passes through Anthropic's service.
+
+## What is sent outside
+
+The author runs no server for the app, and nothing in it sends usage statistics or crash reports to the author.
+
+| Destination | When and what |
+| --- | --- |
+| The provider of the connected model (Anthropic, OpenAI, Google, the URL you specified and so on) | Conversations, instructions, files, command output, terminal screens and web pages that agents read, images, your name and requests to judge actions. With Claude Code and Codex, the CLI does the sending, and the CLI's own traffic follows the CLI's settings |
+| Ollama | Ollama on this Mac (`127.0.0.1:11434`). If you choose a [cloud model](https://docs.ollama.com/cloud), it runs on Ollama's servers and the content is sent there |
+| claude.ai | When you turn on Claude's Remote Control. The conversations of that connection's agents |
+| Google Search | When an agent on a connection without its own search searches the web. The search terms |
+| Websites | When you or an agent opens, reads or operates a page |
+| MCP servers and their authorization servers | When connecting, using tools, logging in with OAuth and renewing that login. When looking for a server, the search words are also sent to the official MCP Registry |
+| GitHub and other git hosts | Git operations, looking up the pull request for the current branch and posting a walkthrough to a pull request (the last two use `gh`) |
+| Sources of Claude Code plugins | When you click Install on a card recommending a language server (`claude plugin install` fetches it) |
+| Package registries | When dependencies are reinstalled in an agent's own worktree, and when an MCP server run with `npx` or a similar command starts (including Playwright and Brave Search in the built-in list) |
+| Apple's push service | When you turn on phone notifications. The content is encrypted end to end; Apple receives only the target device, the sender's public key, a contact URL (this repository), the time and the size |
+| Homebrew and GitHub | If installed with Homebrew. Checking for and downloading new versions |
+
+Commands that agents run, plugins and hooks can communicate with other destinations too. The built-in browser is Chromium, so Chromium's own traffic may occur in addition to the pages you open. Translating replies into Japanese uses the macOS translation feature and happens on the Mac.
+
+## Where data is stored and how to delete it
+
+| Data | Location |
+| --- | --- |
+| Conversations, settings, images, built-in browser profile | `~/Library/Application Support/tanacode-ex/` |
+| API keys and MCP keys entered in the app, MCP login tokens | `tanacode-ex` in the keychain |
+| Sender key for phone notifications | `tanacode-ex.remote-push` in the keychain |
+| Key that encrypts the built-in browser's cookies | `tanacode-ex Browser Safe Storage` in the keychain |
+| Agents' own worktrees | `.tanacode/worktrees/` in each repository (branch names start with `tanacode/`) |
+
+- Conversations are stored unencrypted in the database `tanacode.db`. Secrets written in a conversation stay there too.
+- Header and environment variable values written directly in the MCP settings stay in the `mcp.json` settings file, not in the keychain.
+- tanacode-ex does not read, store or relay the login credentials of Claude Code or Codex. The dedicated folder used to run Codex links to the CLI's login file, but tanacode-ex does not read its contents.
+- You can change the data location with the environment variable `TANACODE_EX_DATA_DIR`. The keychain items stay the same.
+
+To delete everything, quit the app and then:
+
+1. If you installed with Homebrew, run `brew uninstall --cask --zap tanacode-ex`. Otherwise, delete `tanacode-ex.app` and the data folder above.
+2. In Keychain Access, search for `tanacode-ex` and delete the items with the three names above. Homebrew does not remove them.
+3. If agents' worktrees remain, check that they hold no changes you need, then remove them with `git worktree remove`.
+4. Repositories where agents had their own worktrees still contain the following. If you do not need them, delete them in each repository. Another app, tanacode, uses the same names, so check the contents first.
+   - **Backups of uncommitted changes from removed worktrees** (`refs/tanacode/backup/…`). These may include secrets that were being written. Find them with `git for-each-ref refs/tanacode/backup` and delete them with `git update-ref -d <name>`. The data itself remains until git cleans it up later.
+   - Branches whose names start with `tanacode/`. Find them with `git branch --list 'tanacode/*'` and delete them with `git branch -D <name>`.
+   - The line `/.tanacode/worktrees/` in `.git/info/exclude`.
+
+Conversation logs and settings left by the Claude Code and Codex CLIs belong to those CLIs and remain.

@@ -1,0 +1,85 @@
+[package]
+name = "tanacode-ex"
+version = "0.1.0"
+edition = "2024"
+description = "複数の AI エージェントが協調する macOS デスクトップアプリ"
+license = "MIT"
+
+[dependencies]
+base64 = "0.22"
+ring = "0.17"
+fontique = { version = "0.13", default-features = false, features = ["system", "fontconfig-dlopen"] }
+anyhow = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "ws"] }
+# axum の WebSocket が読めなかった理由（伝文が大きすぎる）を見分けるため。axum が使う版にそろえる（違えば遠隔のテストが落ちる）。
+tungstenite = { version = "0.29", default-features = false }
+eframe = { version = "0.38", features = ["persistence"] }
+egui_extras = { version = "0.38", default-features = false, features = ["svg", "syntect"] }
+futures-util = "0.3"
+ignore = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
+keyring = { version = "3.6", features = ["apple-native", "windows-native", "async-secret-service", "async-io", "crypto-rust"] }
+regex = "1"
+rfd = "0.15"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+serde_json = "1"
+# スキルの前書き（SKILL.md の YAML）を読む（syntect も使っている物）。
+yaml-rust = "0.4"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+uuid = { version = "1", features = ["v4"] }
+sys-locale = "0.3"
+rusqlite = { version = "0.44", features = ["bundled"] }
+portable-pty = "0.9"
+vt100 = "0.16"
+trash = "5"
+
+# SVG のプレビューを絵にする（egui_extras の svg と同じ版。外のファイルを読まないよう、自分で描きます）。
+resvg = { version = "0.50", default-features = false }
+rquickjs = "0.15"
+sha2 = "0.11.3"
+htmd = "0.8.0"
+scraper = "0.29.0"
+encoding_rs = "0.8.44"
+pdf-extract = "0.12.1"
+serde = "1.0.230"
+notify = "9.0.1"
+# 名前を切る所を、見た目の 1 字（書記素）の境にする（egui も使っている物）。
+unicode-segmentation = "1.14"
+unicode-normalization = "0.1.26"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+mac-notification-sys = "0.6"
+# メニューバー（アプリのメニューの「設定…」）。
+muda = { version = "0.22", default-features = false }
+# 内蔵ブラウザ（アプリに組み込む Chromium、CEF）。初めてのビルドで CEF（約 200MB）を取ってきます。
+# ブラウザは右の枠にそのまま置き、CDP はアプリの中のパイプでつなぎます。
+cef = { version = "=158.1.1", default-features = false, features = ["sandbox"] }
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSResponder", "NSView", "NSApplication", "NSEvent", "NSWindow", "NSPasteboard", "NSPasteboardItem"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSGeometry", "NSArray", "NSString", "NSURL"] }
+raw-window-handle = "0.6"
+
+# CEF の子プロセス（GPU・描画など）。.app の Frameworks に「tanacode-ex Helper*.app」として置きます。
+[[bin]]
+name = "tanacode-ex-helper"
+path = "src/bin/cef_helper.rs"
+
+[dev-dependencies]
+# wgpu: 画面の写真を撮るテスト（`cargo test screenshots -- --ignored`）で、画面の外に描くため。
+egui_kittest = { version = "0.38", features = ["wgpu"] }
+tempfile = "3"
+# test-util: 時間で決まる所を、止めた時計（`tokio::time::pause`）で確かめるため（言語サーバーの待ちの試し）。
+tokio = { version = "1", features = ["test-util"] }
+tokio-tungstenite = "0.29"
+
+[profile.release]
+# true（fat）は、配る物を作る GitHub のランナー（メモリ 7GB）に収まらない恐れがある。Apple silicon の Mac で
+# `/usr/bin/time -l cargo build --release` の「maximum resident set size」（いちばん大きかったプロセス 1 つ分。
+# 同時に動くほかの rustc は含まない）を 1 回ずつ測ると、true は約 7.5GB、thin は約 5.1GB だった。
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -1,0 +1,195 @@
+use super::ensure_success;
+use crate::runtime::UiSender;
+use crate::runtime::{Handover, Message, ToolCall, Turn, UiEvent};
+use anyhow::{Result, anyhow};
+use futures_util::StreamExt;
+use reqwest::Client;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+pub(super) const OLLAMA_URL: &str = "http://127.0.0.1:11434";
+
+pub(super) async fn list_models() -> Result<Vec<String>> {
+    let response = Client::new()
+        .get(format!("{OLLAMA_URL}/api/tags"))
+        .send()
+        .await?;
+    let body: Value = ensure_success(response).await?.json().await?;
+    Ok(body["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["name"].as_str().map(str::to_owned))
+        .collect())
+}
+
+/// モデルのコンテキストの大きさ（`/api/show` の `model_info` の `<アーキテクチャ>.context_length`）。
+pub(super) async fn context_length(model: &str) -> Result<Option<usize>> {
+    let response = Client::new()
+        .post(format!("{OLLAMA_URL}/api/show"))
+        .json(&json!({"model": model}))
+        .send()
+        .await?;
+    let body: Value = ensure_success(response).await?.json().await?;
+    Ok(context_length_of(&body))
+}
+
+fn context_length_of(show: &Value) -> Option<usize> {
+    show["model_info"]
+        .as_object()?
+        .iter()
+        .find(|(key, _)| key.ends_with(".context_length"))
+        .and_then(|(_, value)| value.as_u64())
+        .and_then(|value| usize::try_from(value).ok())
+        .filter(|value| *value > 0)
+}
+
+/// エフォートを `think` の値にします。off は考えさせない（false）、ほかは段階の名前のまま。
+fn think(effort: &str) -> Value {
+    if effort == super::OLLAMA_THINK_OFF {
+        json!(false)
+    } else {
+        json!(effort)
+    }
+}
+
+/// `num_ctx` は使うコンテキストの大きさ。送らないと Ollama は小さい既定（数千トークン）で切ってしまいます。
+pub(super) async fn stream(
+    (model, effort, num_ctx): (&str, Option<&str>, Option<usize>),
+    system: &str,
+    history: &[Message],
+    images: &[crate::attachment::Image],
+    tools: &[Value],
+    (tx, handover): (&UiSender, &Handover),
+) -> Result<Turn> {
+    let client = Client::new();
+    let mut messages = vec![json!({"role":"system","content":system})];
+    // Ollama は PDF を読めないので、PDF はページの画像で受け取る。添えた物は、どのツールの結果にも、その場所で毎回添える。
+    let accepts = super::tool_files(crate::ProviderKind::Ollama);
+    for m in history {
+        match m {
+        Message::User(text) | Message::Skill { prompt: text, .. } => messages.push(json!({"role":"user","content":text})),
+        Message::Assistant { content, calls } => messages.push(json!({"role":"assistant","content":content,"tool_calls":calls.iter().map(|c|json!({"function":{"name":c.name,"arguments":c.arguments}})).collect::<Vec<_>>()})),
+        Message::Tool { name, content, attachments, .. } => {
+            let mut tool = json!({"role":"tool","tool_name":name,"content":content});
+            let images: Vec<Value> = crate::attachment::files_for(attachments, accepts)
+                .iter()
+                .filter_map(|file| match file {
+                    crate::attachment::ToolFile::Image(image) => Some(json!(image.base64())),
+                    crate::attachment::ToolFile::Pdf(_) => None,
+                })
+                .collect();
+            if !images.is_empty() {
+                tool["images"] = Value::Array(images);
+            }
+            messages.push(tool);
+        }
+    }
+    }
+    crate::attachment::attach_ollama(&mut messages, images);
+    let mut body = json!({"model":model,"messages":messages,"tools":tools,"stream":true});
+    if let Some(effort) = effort {
+        body["think"] = think(effort);
+    }
+    if let Some(num_ctx) = num_ctx {
+        body["options"] = json!({"num_ctx": num_ctx});
+    }
+    let response = client
+        .post(format!("{OLLAMA_URL}/api/chat"))
+        .json(&body)
+        .send()
+        .await?;
+    let mut stream = ensure_success(response).await?.bytes_stream();
+    handover.accepted(history);
+    let mut pending = Vec::<u8>::new();
+    let mut turn = Turn {
+        text: String::new(),
+        calls: Vec::new(),
+        images: Vec::new(),
+    };
+    while let Some(bytes) = stream.next().await {
+        pending.extend_from_slice(&bytes?);
+        while let Some(pos) = pending.iter().position(|byte| *byte == b'\n') {
+            let line = String::from_utf8(pending[..pos].to_vec())?;
+            pending.drain(..=pos);
+            parse_chunk(line.trim(), &mut turn, tx)?;
+        }
+    }
+    if !pending.is_empty() {
+        parse_chunk(String::from_utf8(pending)?.trim(), &mut turn, tx)?;
+    }
+    Ok(turn)
+}
+
+fn parse_chunk(line: &str, turn: &mut Turn, tx: &UiSender) -> Result<()> {
+    if line.is_empty() {
+        return Ok(());
+    }
+    let value: Value = serde_json::from_str(line)?;
+    if let Some(error) = value["error"].as_str() {
+        return Err(anyhow!(error.to_owned()));
+    }
+    let message = &value["message"];
+    // 考える型のモデルの考え（`message.thinking`）は画面にだけ出す（会話には残さない）。
+    if let Some(text) = message["thinking"].as_str().filter(|text| !text.is_empty()) {
+        let _ = tx.send(UiEvent::Thinking(text.to_owned()));
+    }
+    if let Some(text) = message["content"].as_str().filter(|text| !text.is_empty()) {
+        turn.text.push_str(text);
+        let _ = tx.send(UiEvent::Delta(text.to_owned()));
+    }
+    if let Some(calls) = message["tool_calls"].as_array() {
+        for call in calls {
+            let function = &call["function"];
+            if let Some(name) = function["name"].as_str() {
+                turn.calls.push(ToolCall {
+                    id: format!("ollama-{}", Uuid::new_v4()),
+                    name: name.to_owned(),
+                    arguments: function["arguments"].clone(),
+                    metadata: None,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn モデルの大きさは_model_info_の_context_length_から読む() {
+        let show = json!({"model_info":{"general.architecture":"qwen3","qwen3.context_length":40960,"qwen3.block_count":36}});
+        assert_eq!(context_length_of(&show), Some(40_960));
+        assert_eq!(context_length_of(&json!({"model_info":{}})), None);
+        assert_eq!(context_length_of(&json!({})), None);
+    }
+
+    #[test]
+    fn エフォートは_think_の値にする() {
+        assert_eq!(think("off"), json!(false));
+        assert_eq!(think("high"), json!("high"));
+    }
+
+    #[test]
+    fn 考える型のモデルの考えは画面にだけ出す() {
+        let (tx, rx) = crate::wake::channel();
+        let mut turn = Turn {
+            text: String::new(),
+            calls: Vec::new(),
+            images: Vec::new(),
+        };
+        parse_chunk(
+            r#"{"message":{"role":"assistant","content":"","thinking":"考え"}}"#,
+            &mut turn,
+            &tx,
+        )
+        .unwrap();
+        drop(tx);
+        assert!(turn.text.is_empty());
+        assert!(
+            matches!(&rx.into_iter().collect::<Vec<_>>()[..], [UiEvent::Thinking(text)] if text == "考え")
+        );
+    }
+}

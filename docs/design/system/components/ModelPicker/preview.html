@@ -1,0 +1,36 @@
+<!-- @dsCard group="選択" height=414 subtitle="接続 → モデル → エフォート" -->
+<!doctype html>
+<html lang="ja">
+<head><meta charset="utf-8"><title>preview</title></head>
+<body>
+
+<div class="pv" style="gap:12px">
+ <div class="pv-h">閉じた形（1 本の欄に 3 つを並べる。区切りは ChevronRight 14）</div>
+ <div class="tx-chain" style="width:440px"><span class="seg"><i data-i="cli-agent" data-s="18"></i><span class="ellipsis">Claude（仕事）</span></span><span class="div"><i data-i="chevron-right" data-s="14"></i></span><span class="seg grow"><span class="ellipsis">claude-sonnet-5-5</span></span><span class="div"><i data-i="chevron-right" data-s="14"></i></span><span class="seg"><span class="tx-effort"><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class=""></i></span><span>high</span><i data-i="chevron-down" data-s="14"></i></span></div>
+ <div class="tx-chain" style="width:440px"><span class="seg"><i data-i="cloud-api" data-s="18"></i><span class="ellipsis">Gemini</span></span><span class="div"><i data-i="chevron-right" data-s="14"></i></span><span class="seg grow is-empty"><span class="ellipsis">モデルを選ぶ</span></span><span class="div"><i data-i="chevron-right" data-s="14"></i></span><span class="seg is-empty" style="opacity:.4"><span class="tx-effort"><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i></span><span>—</span></span></div>
+ <div class="pv-h" style="margin-top:8px">開いた形（3 列のポップオーバー。左の列で選ぶと右の列が使えるようになる）</div>
+ <div class="tx-chain" style="width:440px"><span class="seg"><i data-i="cli-agent" data-s="18"></i><span class="ellipsis">Claude（仕事）</span></span><span class="div"><i data-i="chevron-right" data-s="14"></i></span><span class="seg grow is-open"><span class="ellipsis">claude-sonnet-5-5</span></span><span class="div"><i data-i="chevron-right" data-s="14"></i></span><span class="seg"><span class="tx-effort"><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class=""></i></span><span>high</span><i data-i="chevron-down" data-s="14"></i></span></div>
+ <div class="tx-float tx-cols" style="width:fit-content">
+  <div class="col"><div class="tx-mhead">接続</div>
+   <div class="tx-mi" style="background:var(--BG_SELECTED_IDE);color:var(--TEXT_HEADING)"><i data-i="cli-agent" data-s="18" class="t-ide"></i><span>Claude（仕事）</span><span class="end"><i data-i="chevron-right" data-s="14"></i></span></div>
+   <div class="tx-mi"><i data-i="cli-agent" data-s="18"></i><span>Codex</span><span class="end"><i data-i="chevron-right" data-s="14"></i></span></div>
+   <div class="tx-mi"><i data-i="cloud-api" data-s="18"></i><span>Gemini</span><span class="end"><i data-i="chevron-right" data-s="14"></i></span></div>
+   <div class="tx-mi"><i data-i="local-model" data-s="18"></i><span>Ollama</span><span class="end"><i data-i="chevron-right" data-s="14"></i></span></div>
+  </div>
+  <div class="col"><div class="tx-mhead">モデル<span class="r"><button class="tx-ib sm" title="一覧を更新" aria-label="一覧を更新"><i data-i="reload" data-s="14"></i></button></span></div>
+   <div class="tx-mi is-hover"><span>claude-sonnet-5-5</span><span class="end ide"><i data-i="check" data-s="18"></i></span></div>
+   <div class="tx-mi"><span>claude-opus-5-5</span></div>
+   <div class="tx-mi"><span>claude-haiku-5-5</span></div>
+  </div>
+  <div class="col"><div class="tx-mhead">エフォート</div>
+   <div class="tx-mi"><span class="tx-effort"><i class=""></i><i class=""></i><i class=""></i><i class=""></i><i class=""></i></span><span>モデルの既定</span></div>
+   <div class="tx-mi"><span class="tx-effort"><i class="on"></i><i class="on"></i><i class=""></i><i class=""></i><i class=""></i></span><span>low</span></div>
+   <div class="tx-mi"><span class="tx-effort"><i class="on"></i><i class="on"></i><i class="on"></i><i class=""></i><i class=""></i></span><span>medium</span></div>
+   <div class="tx-mi" style="background:var(--BG_SELECTED_IDE);color:var(--TEXT_HEADING)"><span class="tx-effort"><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class=""></i></span><span>high</span><span class="end ide"><i data-i="check" data-s="18"></i></span></div>
+   <div class="tx-mi"><span class="tx-effort"><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i></span><span>max</span></div>
+  </div>
+ </div>
+</div>
+<script>window.TX && TX.hydrate();</script>
+</body>
+</html>

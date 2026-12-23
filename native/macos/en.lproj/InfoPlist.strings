@@ -1,0 +1,4 @@
+/* macOS が許可を聞くときに出す説明文。ja.lproj と同じ名前をそろえる。ほかの言語の Mac でも、この英語を出す。 */
+"NSAppleEventsUsageDescription" = "Commands run in the terminal or by agents need to control other apps.";
+"NSCameraUsageDescription" = "Pages you open in the built-in browser need to use the camera.";
+"NSMicrophoneUsageDescription" = "Pages you open in the built-in browser need to use the microphone.";

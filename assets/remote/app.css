@@ -1,0 +1,289 @@
+/* スマホの画面（login.css の色と部品の上に重ねる） */
+body.app { padding: 0 0 max(16px, env(safe-area-inset-bottom)); }
+.bar { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 8px; min-height: 48px;
+  padding: max(8px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) 8px max(12px, env(safe-area-inset-left));
+  background: var(--bg-chrome); border-bottom: 1px solid var(--border-subtle); }
+.bar-title { flex: 1; min-width: 0; color: var(--text-heading); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bar-button { padding: 6px 10px; color: var(--text-secondary); background: none; border: 1px solid var(--border-strong); border-radius: 8px; font-size: 14px; }
+.bar:not(.narrow) #logout .icon { display: none; }
+/* 狭い画面のバー（app.js の layoutBar が付ける）。ボタンはアイコンだけ（名前は読み上げに残す）で、押せる大きさは --tap。
+   入りきらない物（.over）は「…」のメニューへ */
+.bar.narrow { --tap: 44px; gap: 0; min-height: 48px;
+  padding: max(2px, env(safe-area-inset-top)) max(4px, env(safe-area-inset-right)) 2px max(4px, env(safe-area-inset-left)); }
+.bar.narrow .bar-title { padding: 0 8px; }
+.bar.narrow .bar-button { position: relative; display: inline-flex; flex: none; align-items: center; justify-content: center; width: var(--tap); height: var(--tap); padding: 0; background: none; border: none; }
+.bar.narrow .bar-button.over { display: none; }
+.bar.narrow .bar-button span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.bar.narrow .icon { width: 20px; height: 20px; }
+/* 入っている物は、色だけでなく下の線でも示す */
+.bar.narrow .bar-button.on { box-shadow: inset 0 -2px 0 var(--send-fg); border-radius: 0; }
+.bar-where { display: inline-flex; flex: none; margin-left: 8px; color: var(--send-fg); }
+/* メニューの外を覆う見えない幕。バーのほかのボタンより上、「…」とメニューより下 */
+.bar-cover { position: fixed; inset: 0; z-index: 1; }
+.bar.narrow #more { z-index: 2; }
+.bar-menu { position: absolute; z-index: 2; top: 100%; right: max(8px, env(safe-area-inset-right)); min-width: 220px; max-width: calc(100vw - 16px); padding: 4px; background: var(--bg-surface); border: 1px solid var(--border-strong); border-radius: 12px; box-shadow: 0 8px 24px rgb(0 0 0 / 0.5); }
+.bar-menu-row { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 44px; padding: 8px 12px; color: var(--text-primary); background: none; border: none; border-radius: 8px; font-size: 15px; text-align: left; }
+.bar-menu-row[aria-disabled="true"] { color: var(--text-tertiary); cursor: default; }
+.bar-menu-line { height: 1px; margin: 8px 12px; background: var(--border-strong); }
+.bar-menu-row:focus-visible, .bar-menu-row:active { background: var(--bg-input); outline: none; }
+.bar-menu-name { flex: 1; min-width: 0; }
+.bar-menu-note { display: block; color: var(--text-secondary); font-size: 12px; }
+.connection { margin: 0; padding: 6px 14px; color: var(--text-secondary); background: var(--bg-panel); font-size: 13px; }
+.connection:empty { display: none; }
+body.app main { max-width: 720px; padding: 12px max(12px, env(safe-area-inset-right)) 0 max(12px, env(safe-area-inset-left)); }
+.me { display: flex; align-items: center; gap: 8px; margin: 4px 4px 0; }
+.me-icon { width: 32px; height: 32px; background: var(--bg-panel); border-radius: 50%; }
+.me-name { min-width: 0; color: var(--text-heading); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.group { margin: 18px 4px 8px; color: var(--text-secondary); font-size: 13px; font-weight: 600; }
+.agents { margin: 0; padding: 0; list-style: none; }
+.agent { display: block; margin-bottom: 8px; padding: 12px 14px; color: inherit; text-decoration: none; background: var(--bg-panel); border: 1px solid var(--border-subtle); border-radius: 12px; }
+.agent-name { display: flex; align-items: center; gap: 8px; color: var(--text-heading); font-weight: 600; }
+.agent-title { margin-top: 2px; color: var(--text-secondary); font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.badge { padding: 1px 8px; color: var(--text-secondary); background: var(--bg-surface); border-radius: 999px; font-size: 12px; font-weight: 500; }
+.badge.busy { color: var(--blue); }
+.badge.warn { color: var(--danger); background: var(--danger-tint); }
+.items { display: flex; flex-direction: column; gap: 10px; }
+.omitted { margin: 0; color: var(--text-tertiary); font-size: 13px; text-align: center; }
+.msg { position: relative; white-space: pre-wrap; overflow-wrap: anywhere; scroll-margin: 72px 0 240px; outline: none; }
+.msg.user { align-self: flex-end; max-width: 88%; padding: 10px 12px; color: var(--text-heading); background: var(--send-bg); border: 1px solid var(--send-border); border-radius: 12px; }
+.msg.assistant { padding: 2px; }
+.msg.mention { padding: 10px 12px; background: var(--bg-panel); border: 1px solid var(--border-subtle); border-radius: 12px; }
+/* 会話の行の操作。.pressing は指を置いた間だけ（app.js の guardRow）、.held はメニューを開いている行、.flash は箱から飛んで着いた行 */
+.msg.pressing { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+.msg.held, .msg.flash { border-radius: 8px; }
+.msg.held { background: var(--bg-surface); }
+.msg.user.held { border-color: var(--send-fg); background: var(--send-bg-hover); border-radius: 12px; }
+.msg.user.flash { border-radius: 12px; }
+.msg.flash { animation: row-flash 1s ease-in; }
+@keyframes row-flash { 0%, 50% { box-shadow: 0 0 0 4px rgb(144 131 207 / 0.35); background-color: rgb(144 131 207 / 0.35); } }
+/* 行の操作のボタン。ふだんは見えず（場所も取らない）、読み上げとキーのフォーカスで出る */
+.row-button { position: absolute; top: 0; right: 0; display: inline-flex; align-items: center; justify-content: center; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); color: var(--text-primary); background: var(--bg-surface); border: 1px solid var(--border-focus); border-radius: 10px; }
+.row-button:focus-visible { width: 44px; height: 44px; clip-path: none; outline: none; }
+.row-cover { position: fixed; inset: 0; z-index: 3; }
+.row-menu { position: fixed; z-index: 4; right: auto; min-width: 200px; -webkit-user-select: none; user-select: none; }
+.row-menu .icon { width: 18px; height: 18px; }
+/* 引用の箱（発言の中）と札（入力欄の上）。枠は付けず、左の灰色の線と面で見せる（Mac と同じ） */
+.quote-box { display: block; width: 100%; min-height: 44px; margin-bottom: 8px; padding: 4px 10px; color: var(--text-secondary); background: rgb(255 255 255 / 0.04); border: none; border-left: 2px solid var(--text-tertiary); border-radius: 4px; font-size: 13px; line-height: 1.45; text-align: left; white-space: normal; }
+/* 文を書かずにファイルだけを添えた依頼 */
+.quote-box:last-child { margin-bottom: 0; }
+.quote-box:focus-visible { outline: 2px solid var(--border-focus); }
+.quote-box.gone { display: flex; align-items: center; }
+.quote-lines { display: flex; flex: 1; flex-direction: column; justify-content: center; min-width: 0; }
+.quote-who { display: flex; gap: 8px; min-width: 0; }
+.quote-name { min-width: 0; overflow: hidden; color: var(--text-primary); text-overflow: ellipsis; white-space: nowrap; }
+.quote-clock { flex: none; font-size: 12px; }
+.quote-head { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.quote-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.quote-box.gone .quote-text { white-space: normal; }
+.quote-strip { display: flex; align-items: center; gap: 10px; min-height: 48px; padding-left: 10px; color: var(--text-secondary); background: var(--bg-surface); border-left: 2px solid var(--text-tertiary); border-radius: 4px; font-size: 13px; line-height: 1.45; }
+.quote-remove { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 44px; height: 44px; color: var(--text-secondary); background: none; border: none; }
+.quote-remove:disabled { color: var(--text-tertiary); }
+/* 一部だけの引用の「一部」（Mac と同じく、書き出しの前に明るい字で出す） */
+.quote-tag { flex: none; color: var(--text-primary); }
+.queue-quote { display: inline-flex; flex: none; align-items: center; gap: 4px; font-size: 13px; }
+.composer-note.picking .tool-button { min-height: 44px; }
+.composer-note.picking span { flex: 1; min-width: 0; }
+/* 何も選んでいない間。disabled にすると、押し込んだあとに OS が選択を消したとき、押したことにならない */
+.pick-quote { -webkit-user-select: none; user-select: none; }
+.tool-button[aria-disabled="true"] { color: var(--text-tertiary); cursor: default; }
+/* 横向きの低い画面では、「字を選ぶ」の間だけ、帯のほか（引用の札・添付・入力欄・送るの行）を畳み、会話を広く見せる。要素は残すので、
+   書きかけは失わない */
+@media (orientation: landscape) and (max-height: 480px) {
+  .composer.choosing { margin-top: 8px; padding-top: 6px; }
+  .composer.choosing > :not(.picking) { display: none; }
+}
+.msg-label { margin-bottom: 2px; color: var(--text-tertiary); font-size: 12px; }
+.msg.notice { color: var(--text-secondary); font-size: 14px; }
+.msg.notice.danger { color: var(--danger); }
+.tools { padding: 6px 10px; color: var(--text-secondary); background: var(--bg-panel); border: 1px solid var(--border-subtle); border-radius: 10px; font-size: 13px; }
+.tools summary { cursor: pointer; }
+.tool { display: flex; gap: 8px; padding: 2px 0; font-family: var(--font-mono); font-size: 12px; overflow: hidden; }
+.tool-name { flex: none; color: var(--text-primary); }
+.tool-summary { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tool.failed .tool-name { color: var(--danger); }
+.tool.running .tool-name { color: var(--blue); }
+/* ツールの 1 行。ファイルを開ける行はボタンで、中身のある行は右に山形（開くと右へ 90 度回し、下に入力・差分・出力） */
+.tool-row { display: flex; flex-wrap: wrap; align-items: center; }
+.tool-row .tool { flex: 1; min-width: 0; }
+.tool.opens { min-height: 32px; align-items: center; padding: 2px 0; color: inherit; background: none; border: none; text-align: left; cursor: pointer; }
+.tool.opens .tool-summary { color: var(--ide); text-decoration: underline; text-underline-offset: 2px; }
+.tool-detail-toggle { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 36px; height: 32px; color: var(--text-secondary); background: none; border: none; }
+.tool-detail-toggle .icon { transition: transform .15s; }
+.tool-detail-toggle.open { color: var(--send-fg); }
+.tool-detail-toggle.open .icon { transform: rotate(90deg); }
+/* 開いた中身。字の大きさと、入力と出力の欄の高さの上限は、ここの変数 1 か所で決める（差分の欄も同じ字の大きさ） */
+.tool-detail { --tool-font: 11px; --tool-pre-height: 40vh;
+  flex-basis: 100%; min-width: 0; margin: 4px 0 6px; }
+.tool-detail .diff { font-size: var(--tool-font); }
+/* 中身の見出し（入力・差分・結果）と、入力と出力の欄（横に送る。高さは決めて中で送る） */
+.tool-section { margin: 6px 0 4px; color: var(--text-tertiary); font-size: 12px; }
+.tool-pre { max-height: var(--tool-pre-height); margin: 0; padding: 8px 10px; overflow: auto; color: var(--text-primary); background: var(--bg-input);
+  border: 1px solid var(--border-strong); border-radius: 10px; font: var(--tool-font)/1.5 var(--font-mono); white-space: pre; }
+.tool-pre.error { color: var(--danger); }
+.card.ask { margin-top: 14px; }
+.ask-agent { margin-bottom: 8px; color: var(--text-tertiary); font-size: 12px; }
+.ask-body { max-height: 40vh; margin: 0 0 12px; padding: 10px; overflow: auto; color: var(--text-heading); background: var(--bg-input); border: 1px solid var(--border-strong); border-radius: 10px;
+  font: 12px/1.5 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.actions { display: flex; flex-direction: column; gap: 8px; }
+.secondary { min-height: 44px; padding: 10px 14px; color: var(--text-primary); background: var(--bg-surface); border: 1px solid var(--border-strong); border-radius: 12px; font-size: 15px; }
+.secondary.danger { color: var(--danger); }
+.question { margin-bottom: 14px; }
+.question-header { color: var(--text-tertiary); font-size: 12px; }
+.question-text { margin: 2px 0 8px; color: var(--text-heading); }
+.choice { display: block; width: 100%; margin-bottom: 6px; padding: 10px 12px; text-align: left; color: var(--text-primary); background: var(--bg-input); border: 1px solid var(--border-strong); border-radius: 10px; }
+.choice.chosen { border-color: var(--send-border); background: var(--send-bg); color: var(--send-fg); }
+.choice-label { display: block; font-weight: 600; }
+.choice-description { display: block; color: var(--text-secondary); font-size: 13px; }
+.composer { position: sticky; bottom: 0; display: flex; flex-direction: column; gap: 8px; margin-top: 16px; padding: 10px 0 max(8px, env(safe-area-inset-bottom)); background: var(--bg-chrome); }
+.request { width: 100%; padding: 10px 12px; font: inherit; color: var(--text-heading); background: var(--bg-input); border: 1px solid var(--border-strong); border-radius: 10px; outline: none; resize: vertical; }
+.request:focus { border-color: var(--border-focus); }
+/* 添付。入力欄の上の札（名前と ×）と、下の段（添付・送る） */
+.composer-row { display: flex; gap: 8px; }
+.composer-row .primary { display: inline-flex; flex: 1; align-items: center; justify-content: center; gap: 8px; margin-top: 0; }
+/* 「送る」の左の決まった幅の場所。ふだんは添付（アイコンと字）、作業中は添付と「止める」をアイコンだけで並べる（名前は読み上げに
+   残す）。「送る」の場所と大きさは、いつも同じ */
+.composer-left { display: flex; flex: none; gap: 8px; width: 104px; }
+.composer-left .tool-button { flex: 1; justify-content: center; padding: 0; }
+.composer-left .tool-button.compact span, .stop-run span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.stop-run { position: relative; display: inline-flex; flex: 1; align-items: center; justify-content: center; min-height: 48px; padding: 0; color: var(--danger); background: var(--bg-surface); border: 1px solid var(--danger); border-radius: 12px; }
+.stop-run:disabled { color: var(--text-tertiary); border-color: var(--border-strong); }
+/* 「続ける」の帯と、順番待ちの依頼（会話の下。Mac で積んだ物も） */
+.offer-title { margin-bottom: 8px; color: var(--text-heading); }
+.offer-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.offer-actions .secondary { display: inline-flex; flex: 1; align-items: center; justify-content: center; gap: 6px; white-space: nowrap; }
+.secondary.chosen { color: var(--send-fg); background: var(--send-bg); border-color: var(--send-border); }
+.secondary:disabled { color: var(--text-tertiary); }
+.card.queue { margin-top: 14px; padding: 0 0 0 12px; }
+/* 上の色の線は、答えを待つカードの印なので付けない */
+.card.queue::before { display: none; }
+.queue-head { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 6px 12px 6px 0; }
+.queue-head-text { display: flex; flex: 1; flex-wrap: wrap; column-gap: 10px; min-width: 0; }
+.queue-title { color: var(--text-secondary); font-size: 14px; }
+.queue-note { color: var(--text-tertiary); font-size: 13px; }
+.queue-head .tool-button { flex: none; min-height: 40px; }
+.queue-row { display: flex; align-items: center; gap: 8px; min-height: 44px; border-top: 1px solid var(--border-subtle); color: var(--text-secondary); }
+.queue-text { flex: 1; min-width: 0; overflow: hidden; color: var(--text-primary); font-size: 15px; text-overflow: ellipsis; white-space: nowrap; }
+.queue-row .queue-note { flex: none; }
+.queue-remove { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 44px; height: 44px; color: var(--text-secondary); background: none; border: none; }
+.queue-remove:disabled { color: var(--text-tertiary); }
+/* たくさん添えても、会話と入力欄が隠れないよう、札の並びは高さを決めて中で送る（横向きでは画面の高さに合わせて低くする） */
+.attached { display: flex; flex-wrap: wrap; gap: 8px; max-height: min(168px, 24vh); overflow-y: auto; overscroll-behavior: contain; }
+.attached[hidden] { display: none; }
+/* 依頼を送っている様子か、送れなかったわけ */
+.composer-note { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--text-secondary); font-size: 13px; }
+.composer-note[hidden] { display: none; }
+.composer-note .tool-button { flex: none; white-space: nowrap; }
+.composer-note.danger { color: var(--danger); }
+.request:read-only { color: var(--text-secondary); }
+.attached-chip { display: flex; align-items: center; gap: 6px; max-width: 100%; padding-left: 10px; color: var(--text-secondary); background: var(--bg-surface); border: 1px solid var(--border-strong); border-radius: 8px; font-size: 13px; }
+.attached-name { min-width: 0; overflow: hidden; color: var(--text-primary); text-overflow: ellipsis; white-space: nowrap; }
+.attached-note { flex: none; font-size: 12px; }
+.attached-remove { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 36px; height: 36px; color: var(--text-secondary); background: none; border: none; }
+/* 届いた・添えたファイルのカード（行を押すと開く。右に保存） */
+.file-card { display: flex; align-items: center; gap: 8px; margin-top: 6px; padding-right: 8px; background: var(--bg-surface); border: 1px solid var(--border-strong); border-radius: 8px; }
+.file-open { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0; min-height: 48px; padding: 6px 0 6px 12px; color: var(--text-secondary); background: none; border: none; text-align: left; }
+.file-card-text { display: flex; flex-direction: column; min-width: 0; }
+.file-card-name { overflow: hidden; color: var(--text-primary); font-size: 14px; text-overflow: ellipsis; white-space: nowrap; }
+.file-card-note { font-size: 12px; }
+/* アイコン（Mac と同じ線画。大きさは 16） */
+.icon { flex: none; width: 16px; height: 16px; }
+/* 塗る絵（止める・始める）も、字と同じ色にする */
+.icon [fill="#fff"] { fill: currentColor; }
+.icon-button, .tool-button { display: inline-flex; align-items: center; gap: 6px; }
+/* プッシュ通知のベル。受け取っている間は選択状態の紫（画面の決まりごと） */
+.bar-button.on { color: var(--send-fg); background: var(--send-bg); border-color: var(--send-border); }
+.bar-button:disabled { color: var(--text-tertiary); cursor: default; }
+#back { display: inline-flex; align-items: center; padding: 6px 8px; }
+#back[hidden], #files[hidden] { display: none; }
+/* ファイルの木 */
+/* 一覧。--entry-row は行の高さ（行を押しやすい高さ）で、長い一覧の、まだ描いていない行の高さの見積もりにも使う */
+.entries { --entry-row: 44px; margin: 0; padding: 0; list-style: none; background: var(--bg-panel); border: 1px solid var(--border-subtle); border-radius: 12px; overflow: hidden; }
+.entries li + li { border-top: 1px solid var(--border-subtle); }
+/* 長い一覧（app.js の LONG_LIST 以上。markLong）: 行は全部置いたまま、画面の外の行の描画とレイアウトを省く。まだ描いていない
+   行は、行の高さと行の間の線 1px とみなし、一度描いた行は描いたときの高さを覚える（auto）。読めないブラウザでは全部描く */
+.entries.long > li { content-visibility: auto; contain-intrinsic-block-size: auto calc(var(--entry-row) + 1px); }
+.entry { display: flex; align-items: center; gap: 10px; width: 100%; min-height: var(--entry-row); padding: 10px 14px; color: var(--text-primary); background: none; border: none; font: inherit; text-align: left; }
+.entry .icon { color: var(--text-secondary); }
+.entry-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* ファイル */
+.file-path { margin: 0 2px 8px; color: var(--text-tertiary); font: 12px/1.4 var(--font-mono); overflow-wrap: anywhere; }
+.file-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+.tool-button { min-height: 36px; padding: 6px 12px; color: var(--text-primary); background: var(--bg-surface); border: 1px solid var(--border-strong); border-radius: 10px; font-size: 14px; }
+.tool-button.primary-tool { color: var(--send-fg); background: var(--send-bg); border-color: var(--send-border); }
+.tool-button:disabled { color: var(--text-tertiary); }
+.file-note { color: var(--text-secondary); font-size: 13px; }
+.card.conflict { margin-bottom: 10px; }
+/* ファイルの中身の欄。字の大きさ・行の高さ（字の大きさの倍）・上下の余白・字の欄と行の番号の左右の余白・全角の字の幅（半角の
+   何字分か。長いファイルの横の幅を取っておくのに app.js が引く）は、ここの変数 1 か所で決め、行の印の位置もここから引く */
+.code { --code-font: 12px; --code-line: 1.55; --code-pad: 10px; --code-pad-x: 12px; --gutter-pad-left: 10px; --gutter-pad-right: 8px; --code-wide: 2;
+  position: relative; display: flex; overflow-x: auto; background: var(--bg-input); border: 1px solid var(--border-strong); border-radius: 10px; }
+.code pre { margin: 0; padding: var(--code-pad) 0; font: var(--code-font)/var(--code-line) var(--font-mono); }
+/* 会話から開いた行の印（選択状態の紫を薄く。--line は 0 からの行の番号） */
+.line-mark { position: absolute; left: 0; right: 0; top: calc(var(--code-pad) + var(--line) * var(--code-font) * var(--code-line));
+  height: calc(var(--code-font) * var(--code-line)); background: var(--send-bg); opacity: .45; pointer-events: none; }
+.gutter { flex: none; position: sticky; left: 0; padding: var(--code-pad) var(--gutter-pad-right) var(--code-pad) var(--gutter-pad-left) !important; color: var(--text-tertiary); background: var(--bg-input); border-right: 1px solid var(--border-subtle); text-align: right; user-select: none; -webkit-user-select: none; }
+.code-text { flex: 1; padding: var(--code-pad) var(--code-pad-x) !important; color: var(--text-heading); white-space: pre; }
+/* 長いファイル（app.js の fillLines）: 行を全部置いたまま、まとまり（.line-chunk）ごとに画面の外の描画を省く。まとまりの高さは
+   行の数（--lines）と行の高さから決まる（行は折り返さないので、描く前と描いたあとで同じ。行の印の位置も変わらない）。描いて
+   いないまとまりは幅を持たないので、横の幅はいちばん長い行の字の数（--code-cols）と行の番号の桁の数（--gutter-cols）で取っておく */
+.code.long .line-chunk { display: block; content-visibility: auto; contain-intrinsic-block-size: calc(var(--lines) * var(--code-font) * var(--code-line)); }
+.code.long .code-text { min-width: calc(var(--code-cols, 0) * 1ch + 2 * var(--code-pad-x)); }
+.code.long .gutter { min-width: calc(var(--gutter-cols) * 1ch + var(--gutter-pad-left) + var(--gutter-pad-right)); }
+.file-editor { width: 100%; min-height: 60vh; padding: 10px 12px; color: var(--text-heading); background: var(--bg-input); border: 1px solid var(--border-focus); border-radius: 10px; outline: none; font: 12px/1.55 var(--font-mono); white-space: pre; overflow-wrap: normal; overflow-x: auto; resize: vertical; tab-size: 4; }
+.tool-button.danger-tool { color: var(--danger); }
+/* 画像（幅に収まるように縮める。元より大きくはしない） */
+.image-view { display: block; max-width: 100%; height: auto; margin: 0 auto; background: var(--bg-input); border: 1px solid var(--border-subtle); border-radius: 10px; image-rendering: auto; }
+/* 変更（ソース管理） */
+.scm-branch { display: inline-flex; align-items: center; gap: 6px; margin-right: auto; color: var(--text-heading); font-weight: 600; }
+.scm-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 16px 0 8px; }
+.scm-head .group { flex: 1; margin: 0 4px; }
+.scm-row { display: flex; align-items: center; }
+.scm-row .entry { flex: 1; min-width: 0; }
+.entry-dir { flex: none; max-width: 40%; color: var(--text-tertiary); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.entry-name.deleted { text-decoration: line-through; }
+/* 変更の種類の字（M・A など）。ファイルの中身の `.code` と名前を分ける（同じ名前だと中身の欄が 1 字の幅になる） */
+.scm-code { flex: none; width: 1.2em; font: 600 12px/1 var(--font-mono); text-align: center; }
+.scm-code.tone-ok { color: var(--ok); }
+.scm-code.tone-danger { color: var(--danger); }
+.scm-code.tone-warn { color: var(--warn); }
+.row-action { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 44px; height: 44px; color: var(--text-secondary); background: none; border: none; }
+.row-action:disabled { color: var(--text-tertiary); }
+.composer-inline { display: flex; flex-direction: column; gap: 8px; margin: 8px 0 4px; }
+.commit-message { width: 100%; padding: 10px 12px; font: inherit; color: var(--text-heading); background: var(--bg-input); border: 1px solid var(--border-strong); border-radius: 10px; outline: none; resize: vertical; }
+.commit-message:focus { border-color: var(--border-focus); }
+.check-row { display: flex; align-items: center; gap: 8px; color: var(--text-secondary); font-size: 14px; }
+.check-row input { width: auto; }
+.danger-note { margin: 8px 2px; color: var(--danger); font-size: 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.branch-picker { margin-bottom: 10px; }
+.branch-picker .file-tools { margin: 8px 0 0; }
+.branch-picker .new-branch { flex: 1; min-width: 0; }
+.diff { margin: 0; padding: 10px 0; overflow-x: auto; background: var(--bg-input); border: 1px solid var(--border-strong); border-radius: 10px; font: 12px/1.55 var(--font-mono); }
+.diff-line { display: block; padding: 0 12px; white-space: pre; color: var(--text-primary); }
+.diff-line.add { color: var(--ok); background: var(--ok-tint); }
+.diff-line.remove { color: var(--danger); background: var(--danger-tint); }
+.diff-line.hunk { color: var(--blue); }
+/* ターミナル（桁数は Mac のまま。はみ出す分は横に送る） */
+.term-state { margin-right: auto; color: var(--text-secondary); font-size: 13px; }
+/* ターミナルの中身。既定の字と地の色は変数にし、反転のます目とカーソルもここから引く */
+.term-screen { --term-fg: var(--text-heading); --term-bg: var(--bg-input);
+  height: 55vh; margin: 0 0 10px; padding: 10px 12px; overflow: auto; color: var(--term-fg); background: var(--term-bg); border: 1px solid var(--border-strong); border-radius: 10px; font: 12px/1.45 var(--font-mono); white-space: pre; cursor: text; }
+.term-keys { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.term-keys .tool-button { min-width: 44px; justify-content: center; font-family: var(--font-mono); }
+.term-line { display: flex; gap: 8px; margin-bottom: 6px; }
+.term-input { flex: 1; min-width: 0; font-family: var(--font-mono); }
+/* 画面に直に打つための隠れた欄（字は 16px にして、押したときに iOS が拡大しないようにする） */
+.term-direct { position: absolute; left: -9999px; width: 1px; height: 1px; opacity: 0; font-size: 16px; }
+/* カーソル（Mac の画面と同じく、字の色で塗ったます目。ます目の色より前に出す）。濃さは Mac と同じ値
+   （terminal::CURSOR_ALPHA）を app.js が --term-cursor-opacity（数）と --term-cursor-alpha（%）で入れる。
+   color-mix() を読めない古いブラウザ（iOS 16.2 より前など）でも見えるよう、先に地を字の色で塗って全体を薄くする形を置き、
+   読めるときは、地の色だけを薄くする形に替える */
+.term-cursor { color: var(--term-bg) !important; background: var(--term-fg) !important; opacity: var(--term-cursor-opacity); }
+@supports (background: color-mix(in srgb, red 50%, transparent)) {
+  .term-cursor { background: color-mix(in srgb, var(--term-fg) var(--term-cursor-alpha), transparent) !important; opacity: 1; }
+}
+/* Ctrl のトグルが入っているとき（選択状態は紫） */
+.tool-button.chosen { color: var(--send-fg); background: var(--send-bg); border-color: var(--send-border); }
+/* ブラウザの映し（押すとタップ、なぞるとスクロール。ページのスクロールにしない） */
+.mirror-image { display: block; width: 100%; height: auto; margin: 0 0 10px; background: var(--bg-input); border: 1px solid var(--border-strong); border-radius: 10px; touch-action: none; user-select: none; -webkit-user-select: none; }
+.mirror-url, .mirror-text { flex: 1; min-width: 0; }
+.entry.current .entry-name { color: var(--send-fg); }

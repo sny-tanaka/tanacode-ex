@@ -1,0 +1,42 @@
+# 依存の更新の PR を、週 1 回まとめて作る（Dependabot のバージョン更新）。脆弱性の警告と、その修正の PR は、これとは別に届く。
+# - 出てから 7 日たったバージョンだけにする（公開の直後に乗っ取られたパッケージを掴まないため）
+# - 版をそろえないと動かないものは、それぞれ 1 本の PR にまとめる。ほかは 1 つずつの PR にして中身を見る
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: '09:00'
+      timezone: Asia/Tokyo
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 10
+    commit-message:
+      prefix: chore
+    groups:
+      # resvg は egui_extras の svg と同じ版にそろえる
+      egui:
+        patterns: ['eframe', 'egui*', 'resvg']
+      # tungstenite は axum が使う版にそろえる
+      websocket:
+        patterns: ['axum', 'tungstenite', 'tokio-tungstenite']
+      objc2:
+        patterns: ['objc2*', 'dispatch2']
+
+  # ワークフローの action。中身をすり替えられないようコミットの SHA で固定しているので、ここで上げる（後ろの注の版も一緒に変わる）
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: '09:00'
+      timezone: Asia/Tokyo
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: chore
+    groups:
+      actions:
+        patterns: ['*']

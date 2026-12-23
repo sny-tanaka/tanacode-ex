@@ -1,0 +1,27 @@
+<!-- @dsCard group="会話" height=542 subtitle="チャンネルでの出来事とシステムの知らせ" -->
+<!doctype html>
+<html lang="ja">
+<head><meta charset="utf-8"><title>preview</title></head>
+<body>
+
+<div class="pv" style="max-width:700px;padding:12px 0;gap:0">
+ <div class="tx-daysep">今日</div>
+ <div class="tx-event"><span class="ic"><span class="tx-av s20 agent"><span class="face f7"><span class="letter">D</span></span></span></span><span><b>@designer</b> が参加しました（<b>@tanaka</b> が追加）</span><span class="tm">16:02</span></div>
+ <div class="tx-event"><span class="ic"><span class="tx-spinner"></span></span><span><b>@coder</b> が作業を始めました · 税率を設定から読む</span><span class="tm">16:40</span></div>
+ <div class="tx-event"><span class="ic"><i data-i="flow" data-s="18" class="t-2"></i></span><span><b>@master</b> が子エージェントを 3 人動かしました</span><span class="tm">16:41</span><button class="tx-btn quiet"><i data-i="eye" data-s="18"></i><span>見る</span></button></div>
+ <div class="tx-event"><span class="ic t-ok"><i data-i="check-circle" data-s="18"></i></span><span><b>@coder</b> が作業を終えました · 4 分 12 秒</span><span class="tm">16:45</span></div>
+ <div class="tx-event"><span class="ic"><i data-i="chat" data-s="18" class="t-2"></i></span><span><b>@reviewer</b> は投稿せずに終えました</span><span class="tm">16:46</span></div>
+ <div class="tx-event warn"><span class="ic"><i data-i="warning" data-s="18"></i></span><span><b>Claude（仕事）</b> の 5 時間の利用枠の上限に来ました。17:00 に戻ります</span><span class="tm">16:50</span></div>
+ <div class="tx-event err"><span class="ic"><i data-i="error-circle" data-s="18"></i></span><span><b>@writer</b> の作業が止まりました: 接続できません</span><span class="tm">16:52</span><button class="tx-btn quiet"><i data-i="reload" data-s="18"></i><span>もう一度</span></button></div>
+ <div class="tx-event"><span class="ic"><i data-i="logout" data-s="18" class="t-2"></i></span><span><b>@designer</b> がチャンネルから外れました</span><span class="tm">17:30</span></div>
+ <div class="tx-event"><span class="ic"><i data-i="chat" data-s="18" class="t-2"></i></span><span>考え</span><i data-i="chevron-right" data-s="14" class="t-2"></i></div>
+ <div class="tx-event"><span class="ic"><i data-i="terminal" data-s="18" class="t-2"></i></span><span>hooks の結果: PostToolUse:Edit</span><i data-i="chevron-down" data-s="14" class="t-2"></i></div>
+ <div class="tx-code" style="margin:0 16px 4px 32px"><pre>stdout:
+prettier --write src/tax.ts</pre></div>
+ <div class="tx-event warn"><span class="ic"><i data-i="warning" data-s="18"></i></span><span>警告: コンテキストの残りが 20% を切りました</span></div>
+ <div class="tx-event"><span class="ic"><i data-i="info-circle" data-s="18" class="t-2"></i></span><span>知らない出来事: system/brand_new_subtype</span><i data-i="chevron-right" data-s="14" class="t-2"></i></div>
+ <div class="pv-spec" style="padding:8px 16px">行 28 · 左は本文の位置（64）にそろえ、印 20 を左に出す · 15 TEXT_SECONDARY（名前は TEXT_PRIMARY）· 時刻 12 · 操作は控えめのボタン。システムの知らせ（中断・圧縮・予約を逃した・前回は途中で閉じた）も同じ行。考えと補足の行は畳める形（文の後ろに山形 14、既定で畳む）。</div>
+</div>
+<script>window.TX && TX.hydrate();</script>
+</body>
+</html>

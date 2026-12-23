@@ -1,0 +1,87 @@
+name: 不具合の報告
+description: 期待どおりに動かないことの報告
+title: "[不具合] "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        脆弱性は Issue ではなく、[SECURITY.md](https://github.com/sny-tanaka/tanacode-ex/security/policy) の手順で報告してください。
+        You can write in English.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: 何が起きたか
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期待した動き
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 再現の手順
+      placeholder: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+  - type: input
+    id: tanacode-ex-version
+    attributes:
+      label: tanacode-ex のバージョン
+      description: アプリの上の帯に出る番号
+      placeholder: v0.1.0
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: 入れ方
+      options:
+        - Homebrew
+        - Releases の zip
+        - ソースからビルド
+    validations:
+      required: true
+  - type: input
+    id: macos-version
+    attributes:
+      label: macOS のバージョン
+      placeholder: "27.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: connection
+    attributes:
+      label: 関係する接続
+      multiple: true
+      options:
+        - Claude Code
+        - Codex
+        - OpenAI API
+        - Google Gemini API
+        - Ollama
+        - OpenAI 互換 API
+        - 接続には関係しない
+    validations:
+      required: true
+  - type: input
+    id: cli-version
+    attributes:
+      label: CLI のバージョン（Claude Code か Codex のとき）
+      description: "`claude --version` か `codex --version` の出力"
+    validations:
+      required: false
+  - type: textarea
+    id: attachments
+    attributes:
+      label: スクリーンショット・ログ（任意）
+      description: API キー・会話の中身・パスなど、公開したくない情報は消してから貼ってください
+    validations:
+      required: false

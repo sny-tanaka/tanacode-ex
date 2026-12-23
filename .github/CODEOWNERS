@@ -1,0 +1,26 @@
+# 変えるときに、リポジトリの持ち主の確認が要るファイル（ルールセットの「コードの持ち主の確認」が読む）。
+# GitHub Actions の設定と、配る物を作る・署名する・公開する・Homebrew の tap に載せる台本だけを並べる。
+# ほかには付けない（ふつうのプルリクエストまで、確認待ちになるため）。
+# release.yml か homebrew.yml が使う台本を足したら、ここにも足す。
+
+# このファイル自身も入る。
+/.github/ @sny-tanaka
+
+# ビルド・組み立て・署名・公証（release.yml の build と sign）
+/scripts/package-macos.sh @sny-tanaka
+/scripts/build-translate-helper.sh @sny-tanaka
+/scripts/unpack_build.py @sny-tanaka
+/scripts/check-macos-signing.sh @sny-tanaka
+/scripts/notarize-macos.sh @sny-tanaka
+
+# 起動の確かめと公開（release.yml の smoke と publish）
+/scripts/check-release-app.sh @sny-tanaka
+/scripts/app-probe.swift @sny-tanaka
+/scripts/publish-release.sh @sny-tanaka
+
+# Homebrew の cask（homebrew.yml）
+/packaging/homebrew/ @sny-tanaka
+/scripts/verify-published.sh @sny-tanaka
+/scripts/update-cask.sh @sny-tanaka
+/scripts/check-cask.sh @sny-tanaka
+/scripts/push-cask.sh @sny-tanaka

@@ -1,0 +1,17 @@
+<!-- @dsCard group="状態" height=478 subtitle="空・読み込み中・エラー（アイコン・1 文・次の操作）" -->
+<!doctype html>
+<html lang="ja">
+<head><meta charset="utf-8"><title>preview</title></head>
+<body>
+
+<div class="pv" style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px">
+ <div class="pv-surface" style="background:var(--BG_PANEL);padding:0"><div class="tx-empty"><div class="icon"><i data-i="chat" data-s="20"></i></div><div class="h">まだ投稿がありません</div><div class="d">メンションしなかった投稿は、だれにも届かないメモとして残ります。</div><div class="acts"><button class="tx-btn"><i data-i="user-add" data-s="18"></i><span>エージェントを追加</span></button></div></div></div>
+ <div class="pv-surface" style="background:var(--BG_PANEL);padding:0"><div class="tx-empty"><div class="icon"><i data-i="folder" data-s="20"></i></div><div class="h">作業フォルダがありません</div><div class="d">フォルダを選ぶと、ここにファイルが並びます。</div><div class="acts"><button class="tx-btn primary"><i data-i="folder" data-s="18"></i><span>フォルダを選ぶ…</span></button></div></div></div>
+ <div class="pv-surface" style="background:var(--BG_PANEL);padding:0"><div class="tx-empty"><div class="icon"><i data-i="terminal" data-s="20"></i></div><div class="h">まだターミナルを開いていません</div><div class="d">チャンネルかエージェントの作業フォルダで開きます。</div><div class="acts"><button class="tx-btn"><i data-i="add" data-s="18"></i><span>新しいターミナル</span></button></div></div></div>
+ <div class="pv-surface" style="background:var(--BG_PANEL);padding:0"><div class="tx-loading"><span class="tx-spinner"></span><span>変更を読み込んでいます…</span></div><div style="padding:4px 16px 16px;display:flex;flex-direction:column;gap:10px"><div class="tx-skel" style="width:70%"></div><div class="tx-skel" style="width:45%"></div><div class="tx-skel" style="width:60%"></div></div></div>
+ <div class="pv-surface" style="background:var(--BG_PANEL);padding:0"><div class="tx-empty"><div class="icon danger"><i data-i="error-circle" data-s="20"></i></div><div class="h">モデルの一覧を読めませんでした</div><div class="d mono" style="font-size:12px">401 Unauthorized · api.openai.com</div><div class="acts"><button class="tx-btn"><i data-i="plug" data-s="18"></i><span>接続を直す…</span></button><button class="tx-btn primary"><i data-i="reload" data-s="18"></i><span>もう一度</span></button></div></div></div>
+ <div class="pv-surface" style="background:var(--BG_PANEL);padding:0"><div class="tx-empty compact"><div class="icon"><i data-i="check-circle" data-s="20"></i></div><div class="h">変更はありません</div></div></div>
+</div>
+<script>window.TX && TX.hydrate();</script>
+</body>
+</html>

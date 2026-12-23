@@ -1,0 +1,34 @@
+<!-- @dsCard group="会話" height=1230 subtitle="人の答えを待つカード（WARN）" -->
+<!doctype html>
+<html lang="ja">
+<head><meta charset="utf-8"><title>preview</title></head>
+<body>
+
+<div class="pv" style="max-width:660px">
+ <div class="pv-col"><div class="pv-h">ファイルの編集（差分）</div><div class="tx-card is-await"><div class="tx-ch"><span class="st t-warn"><i data-i="edit" data-s="18"></i></span><span class="ttl">ファイルの編集を確認</span><span class="meta">@coder · claude-sonnet-5-5</span><span class="r"><span class="tx-dot pulse"></span><span class="t-warn">返事を待っています</span></span></div>
+ <div class="tx-cb"><span class="tx-path"><i data-i="file" data-s="14"></i>src/tax.ts</span><div class="tx-code"><div class="tx-diff"><div class="hunk">@@ -1,5 +1,5 @@</div>
+<div class="ln del"><span class="g">−</span>export const TAX_RATE = 0.08;</div>
+<div class="ln add"><span class="g">+</span>import { settings } from './settings';</div>
+<div class="ln"><span class="g"></span> </div>
+<div class="ln"><span class="g"></span>export function withTax(price: number): number {</div>
+<div class="ln del"><span class="g">−</span>  return Math.round(price * (1 + TAX_RATE));</div>
+<div class="ln add"><span class="g">+</span>  return Math.floor(price * (1 + settings.taxRate));</div>
+<div class="more"><i data-i="chevron-down" data-s="14"></i><span>ほか 4 行</span></div></div></div></div>
+ <div class="tx-cf"><div class="tx-field grow"><span class="ph">断る理由を伝える（任意）</span></div><button class="tx-btn quiet"><i data-i="close" data-s="18"></i><span>断る</span></button><button class="tx-btn primary"><i data-i="check" data-s="18"></i><span>許可する</span></button></div></div></div>
+ <div class="pv-col"><div class="pv-h">エージェントからの質問</div><div class="tx-card is-await"><div class="tx-ch"><span class="st t-warn"><i data-i="question" data-s="18"></i></span><span class="ttl">エージェントからの質問</span><span class="meta">@reviewer · Codex · gpt-5.5-codex</span><span class="r"><span class="tx-dot pulse"></span><span class="t-warn">返事を待っています</span></span></div>
+ <div class="tx-cb"><div style="display:flex;gap:8px;align-items:center"><span class="tx-tag">端数</span><span class="lead">税込みの金額の端数は、どう扱いますか？</span></div>
+  <div class="tx-option is-selected"><span class="tx-check radio is-on"></span><div><div class="t">切り捨て</div><div class="d">Math.floor。いちばん多い形</div></div></div>
+  <div class="tx-option"><span class="tx-check radio"></span><div><div class="t">四捨五入</div><div class="d">今の Math.round のまま</div></div></div>
+  <div class="tx-field"><span class="ph">ほかの答えや補足（選んだものと一緒に送ります）</span></div></div>
+ <div class="tx-cf"><span class="grow"></span><button class="tx-btn quiet"><i data-i="close" data-s="18"></i><span>取り下げる</span></button><button class="tx-btn primary"><i data-i="send" data-s="18"></i><span>答えを送る</span></button></div></div></div>
+ <div class="pv-col"><div class="pv-h">MCP サーバーからの質問・ブラウザの頼み（同じ骨格）</div>
+ <div class="tx-card is-await"><div class="tx-ch"><span class="st t-warn"><i data-i="mcp" data-s="18"></i></span><span class="ttl">MCP サーバーからの質問</span><span class="meta">github · @coder</span><span class="r"><span class="tx-dot pulse"></span><span class="t-warn">返事を待っています</span></span></div>
+  <div class="tx-cb"><div class="tx-item"><div class="tx-label">リポジトリ <span class="opt">（必須）</span></div><div class="tx-field is-error"><span class="ph">owner/name</span></div><div class="tx-err"><i data-i="alert-circle" data-s="14"></i><span>入れてください</span></div></div></div>
+  <div class="tx-cf"><span class="left"><button class="tx-btn quiet"><i data-i="close" data-s="18"></i><span>答えずに閉じる</span></button></span><span class="grow"></span><button class="tx-btn"><i data-i="close" data-s="18"></i><span>断る</span></button><button class="tx-btn primary"><i data-i="send" data-s="18"></i><span>送る</span></button></div></div>
+ <div class="tx-card is-await"><div class="tx-ch"><span class="st t-warn"><i data-i="globe" data-s="18"></i></span><span class="ttl">ブラウザでの頼み</span><span class="meta">@designer</span><span class="r"><span class="tx-dot pulse"></span><span class="t-warn">返事を待っています</span></span></div>
+  <div class="tx-cb"><div class="lead">Figma にログインしてから「終わった」を押してください。</div></div>
+  <div class="tx-cf"><div class="tx-field grow"><span class="ph">できない理由</span></div><button class="tx-btn"><i data-i="close" data-s="18"></i><span>できない</span></button><button class="tx-btn"><i data-i="globe" data-s="18"></i><span>ブラウザを開く</span></button><button class="tx-btn primary"><i data-i="check" data-s="18"></i><span>終わった</span></button></div></div></div>
+</div>
+<script>window.TX && TX.hydrate();</script>
+</body>
+</html>

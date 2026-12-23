@@ -1,0 +1,471 @@
+//! 重さの測り。ふだんのテストを重くしないよう `#[ignore]` に
+//! してあります。描き直しの間隔は `perf_bench_idle`（確認待ちは `PERF_WAITING` でエージェントの番号を選ぶ）と
+//! `perf_bench_idle_usage`（左下に利用枠の行があるとき）で測ります。
+//!
+//! 画面を出さずに（kittest）、大きなデータを置いて、1 フレームの時間と、何もしていないときに描く回数を測ります。
+//! `cargo test --release perf_bench -- --ignored --nocapture --test-threads=1` で流します。
+//! 本物のキーチェーン・利用者のシェル・ネットワーク・CLI・LLM には触れません
+//! （OpenAI 互換の、つながらない接続で作り、依頼は送りません）。
+
+use super::*;
+use egui_kittest::Harness;
+use std::time::Instant;
+
+fn workspace() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("README.md"), "# bench\n").unwrap();
+    dir
+}
+
+fn bench_app(dir: &std::path::Path) -> TanacodeApp {
+    let settings = Settings {
+        provider: Some("compatible".to_owned()),
+        connections: vec![ConnectionProfile {
+            id: "compatible".to_owned(),
+            name: "Example".to_owned(),
+            kind: ProviderKind::Compatible,
+            base_url: "https://example.invalid/v1".to_owned(),
+            claude_dir: String::new(),
+            color: crate::settings::ProfileColor::default(),
+            remote_control: false,
+            server: Default::default(),
+        }],
+        model: Some("example-model".to_owned()),
+        workspace: Some(dir.to_path_buf()),
+        ..Settings::default()
+    };
+    TanacodeApp::with_settings(&egui::Context::default(), settings, true)
+}
+
+const BODY: &str = "README の誤字を直しました。**変更点**は次のとおりです。\n\n\
+- `src/main.rs` の起動の順番を入れ替えた\n- 設定の読み込みを裏の糸に移した\n\n\
+```rust\nfn main() { println!(\"hello\"); }\n```\n\n確認をお願いします。";
+
+/// `channels` 個のチャンネル（それぞれマスター + 1 人 = エージェント 2 人）に、合わせて `posts` 件の投稿を置きます。
+/// 3 件に 1 件はスレッドの返信、10 件に 1 件は人へのメンションにします。どれも未読です。
+fn filled(dir: &std::path::Path, channels: usize, posts: usize) -> TanacodeApp {
+    let mut app = bench_app(dir);
+    for c in 0..channels {
+        let draft = ChannelDraft {
+            name: format!("ch-{c}"),
+            workspace: Some(dir.to_path_buf()),
+            ..ChannelDraft::default()
+        };
+        let index = app.create_channel_with(&draft).unwrap();
+        app.add_member(index, None, None);
+    }
+    let per = posts / channels.max(1);
+    for channel in app.channels.iter_mut() {
+        let master = channel.master.clone();
+        let mut root = String::new();
+        for n in 0..per {
+            let id = format!("{}-{n}", channel.id);
+            let parent = (n % 3 == 2 && !root.is_empty()).then(|| root.clone());
+            if parent.is_none() {
+                root = id.clone();
+            }
+            channel.posts.push(crate::channel::Post {
+                id,
+                author: if n % 2 == 0 {
+                    Member::User
+                } else {
+                    Member::Agent(master.clone())
+                },
+                text: format!("{n}: {BODY}"),
+                created_at: 1_700_000_000 + n as u64,
+                parent,
+                mentions: if n % 10 == 1 {
+                    vec![Member::User]
+                } else {
+                    Vec::new()
+                },
+                quiet: Vec::new(),
+                reactions: Vec::new(),
+                edited_at: None,
+                deleted_at: None,
+                images: Vec::new(),
+                card: None,
+                quote: None,
+            });
+        }
+    }
+    app
+}
+
+fn harness(app: TanacodeApp) -> Harness<'static, TanacodeApp> {
+    Harness::builder()
+        .with_size(egui::vec2(1440.0, 900.0))
+        .allow_missing_glyphs()
+        .with_accessibility_check(false)
+        .with_context_setup(theme::apply)
+        // 本物の窓と同じ 1 フレーム（届いた物の受け取り・描く・次に描く時刻の頼み）。
+        .build_ui_state(|ui, app: &mut TanacodeApp| app.frame(ui), app)
+}
+
+/// 最後のフレームが頼んだ、次に描くまでの時間（ミリ秒）。
+fn repaint_delay_ms(harness: &Harness<'static, TanacodeApp>) -> f64 {
+    harness.output().viewport_output[&egui::ViewportId::ROOT]
+        .repaint_delay
+        .as_secs_f64()
+        * 1000.0
+}
+
+/// 何フレームか回して、1 フレームの時間（ミリ秒）の中央値と最大を返します（最初の 3 フレームは慣らしとして除く）。
+fn frame_ms(harness: &mut Harness<'static, TanacodeApp>, frames: usize) -> (f64, f64) {
+    for _ in 0..3 {
+        harness.step();
+    }
+    let mut times: Vec<f64> = (0..frames)
+        .map(|_| {
+            let start = Instant::now();
+            harness.step();
+            start.elapsed().as_secs_f64() * 1000.0
+        })
+        .collect();
+    times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    (times[times.len() / 2], *times.last().unwrap())
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Screen {
+    Channel,
+    Inbox,
+    Agent,
+}
+
+/// スレッドの一覧（`threads_view`）。1 つのチャンネルに投稿 `PERF_POSTS` 件（既定 100000。3 件に 1 件は返信なので、
+/// スレッドはその 3 分の 1）を置き、開く最初のフレーム・何も変わらないフレーム・新しい返信が届いたフレーム・
+/// 遠くへ送ったフレームを測ります。全部を手元に持つ形と、窓を末尾の 400 件まで縮めた形（DB から引く）の両方です。
+#[test]
+#[ignore = "測り（cargo test --release perf_bench_threads -- --ignored --nocapture）"]
+fn perf_bench_threads() {
+    let posts: usize = std::env::var("PERF_POSTS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100_000);
+    for windowed in [false, true] {
+        let dir = workspace();
+        let data = tempfile::tempdir().unwrap();
+        let mut app = filled(dir.path(), 1, posts);
+        // `filled` は始めからあるチャンネルにも同じ数を置くので、1 つ目だけに残す。
+        for channel in app.channels.iter_mut().skip(1) {
+            channel.posts.clear();
+        }
+        if windowed {
+            let path = data.path().join("tanacode.db");
+            app.db = Some(Db::open(&path).unwrap());
+            app.save_channel(0);
+            app.channels[0].archive = channel::PostArchive::new(Db::open_reader(&path).unwrap());
+            let chunk = crate::channel_summary::SUMMARY_CHUNK;
+            let first = (posts - 400) / chunk * chunk;
+            let chunks = app.channels[0].posts[..first]
+                .chunks(chunk)
+                .enumerate()
+                .map(|(index, posts)| {
+                    crate::channel_summary::ChunkCounts::scan(index * chunk, posts)
+                })
+                .collect();
+            app.channels[0].shrink(first, chunks);
+        }
+        let step = |harness: &mut Harness<'static, TanacodeApp>| {
+            let start = Instant::now();
+            harness.step();
+            start.elapsed().as_secs_f64() * 1000.0
+        };
+        app.select_channel(0);
+        let mut harness = harness(app);
+        let (channel, _) = frame_ms(&mut harness, 10);
+        harness.state_mut().select_threads();
+        let open = step(&mut harness);
+        let (median, max) = frame_ms(&mut harness, 20);
+        let threads = harness.state().thread_list.rows().len();
+        let reply = {
+            let app = harness.state_mut();
+            let root = app.channels[0]
+                .posts
+                .iter()
+                .rev()
+                .find(|post| post.parent.is_none());
+            let root = root.unwrap().id.clone();
+            app.channels[0].post(
+                Member::User,
+                "新しい返信".to_owned(),
+                Some(root),
+                Vec::new(),
+            );
+            step(&mut harness)
+        };
+        // 窓の中の返信を 1 つ消したフレーム（数え直しも入る）と、そのうち並びの差し替えだけの時間。
+        let delete = |app: &mut TanacodeApp| {
+            let posts = &mut app.channels[0].posts;
+            let id = posts
+                .iter()
+                .rev()
+                .find(|post| post.parent.is_some() && !post.deleted())
+                .map(|post| post.id.clone());
+            posts.update(
+                |post| Some(&post.id) == id.as_ref(),
+                |post| {
+                    post.deleted_at = Some(1_800_000_000);
+                    true
+                },
+            );
+        };
+        delete(harness.state_mut());
+        let removed = step(&mut harness);
+        delete(harness.state_mut());
+        harness.state().channels[0].counts();
+        let start = Instant::now();
+        let app = harness.state_mut();
+        app.thread_list.refresh(&app.channels);
+        let splice = start.elapsed().as_secs_f64() * 1000.0;
+        // 既読のスタンプが 20 回続けて付いたフレーム（アプリの付け方と同じ道。窓の中と、窓より前）。並びは変わらない。
+        let agent = harness
+            .state()
+            .agent_index(&harness.state().channels[0].master);
+        let stamp = |harness: &mut Harness<'static, TanacodeApp>, from: usize| {
+            let mut frames = Vec::new();
+            for n in 0..20 {
+                let app = harness.state_mut();
+                let id = format!("{}-{}", app.channels[0].id, from + n * 6);
+                let read = runtime::PostsRead {
+                    channel: app.channels[0].id.clone(),
+                    posts: [id].into_iter().collect(),
+                };
+                app.mark_posts_read(agent.unwrap(), &read);
+                app.channels[0].counts();
+                let start = Instant::now();
+                app.thread_list.refresh(&app.channels);
+                frames.push(start.elapsed().as_secs_f64() * 1000.0);
+            }
+            frames.iter().copied().fold(0.0, f64::max)
+        };
+        let seen_near = stamp(&mut harness, (posts - 200) / 6 * 6);
+        let seen_far = stamp(&mut harness, 600);
+        // 一覧の上で大きく送る（送った先の行の投稿を、まとめて引く）。
+        harness.hover_at(egui::pos2(500.0, 500.0));
+        harness.step();
+        let mut jumps = Vec::new();
+        for _ in 0..10 {
+            harness.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -20_000.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+                source: egui::MouseWheelSource::Wheel,
+            });
+            jumps.push(step(&mut harness));
+        }
+        let jump = jumps.iter().copied().fold(0.0, f64::max);
+        println!(
+            "PERFTHREADS posts={posts} windowed={windowed} threads={threads} channel_frame={channel:.2}ms open={open:.2}ms frame_median={median:.2}ms frame_max={max:.2}ms new_reply={reply:.2}ms delete={removed:.2}ms splice={splice:.3}ms seen_near={seen_near:.3}ms seen_far={seen_far:.3}ms scroll_max={jump:.2}ms reads={}",
+            harness.state().channels[0].archive.reads()
+        );
+    }
+}
+
+fn measure(channels: usize, posts: usize, screen: Screen) {
+    let dir = workspace();
+    let start = Instant::now();
+    let mut app = filled(dir.path(), channels, posts);
+    let fill = start.elapsed().as_secs_f64() * 1000.0;
+    match screen {
+        Screen::Channel => app.select_channel(0),
+        Screen::Inbox => app.select_inbox(),
+        Screen::Agent => app.select_agent(0),
+    }
+    let mut harness = harness(app);
+    let (median, max) = frame_ms(&mut harness, 20);
+    // 何もしていないときに 1 秒あたり描く回数と、それに使う時間（1 コアのうちの割合）。
+    let delay = repaint_delay_ms(&harness);
+    let per_sec = 1000.0 / delay.max(1000.0 / 60.0);
+    println!(
+        "PERF screen={screen:?} channels={channels} agents={} posts={posts} fill={fill:.0}ms frame_median={median:.2}ms frame_max={max:.2}ms idle_delay={delay:.0}ms idle_frames_per_sec={per_sec:.1} idle_cpu={:.2}%",
+        harness.state().agents.len(),
+        median * per_sec / 10.0
+    );
+}
+
+#[test]
+#[ignore = "測り（cargo test --release perf_bench -- --ignored --nocapture）"]
+fn perf_bench_frames() {
+    for (channels, posts) in [(1, 0), (5, 1_000), (50, 1_000), (50, 10_000), (50, 30_000)] {
+        for screen in [Screen::Channel, Screen::Inbox, Screen::Agent] {
+            measure(channels, posts, screen);
+        }
+    }
+}
+
+/// この測りのプロセスの、いまの物理メモリ（MB。自分の pid を ps で読むだけ）。
+fn rss_mb() -> f64 {
+    let out = std::process::Command::new("/bin/ps")
+        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<f64>()
+        .unwrap_or(0.0)
+        / 1024.0
+}
+
+/// 何もしていないとき・人の確認を待っているときの、次に描くまでの時間。
+#[test]
+#[ignore = "測り（cargo test --release perf_bench_idle -- --ignored --nocapture）"]
+fn perf_bench_idle() {
+    let dir = workspace();
+    let mut app = filled(dir.path(), 5, 1_000);
+    app.select_agent(0);
+    let mut harness = harness(app);
+    for _ in 0..5 {
+        harness.step();
+    }
+    println!("PERFIDLE idle delay={:.0}ms", repaint_delay_ms(&harness));
+    // 1 人が許可を待っている（左の一覧と会話に脈打つ点が出る）。既定は選んでいる 0 番（印が画面に見えている人）。
+    // `PERF_WAITING` で別のエージェントにできる（一覧に出ていない人なら印が見えず、描き直しは増えない）。
+    let waiting: usize = std::env::var("PERF_WAITING")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    println!(
+        "PERFIDLE agents={} waiting_index={waiting} name={}",
+        harness.state().agents.len(),
+        harness.state().agents[waiting].name
+    );
+    harness.state_mut().agents[waiting].pending_permission = Some(PendingPermission {
+        agent: "x".to_owned(),
+        description: None,
+        detail: PermissionDetail::Command {
+            command: "ls".to_owned(),
+            timeout_secs: 60,
+            background: false,
+        },
+        origin: None,
+        card: None,
+        skill_call: None,
+    });
+    for _ in 0..5 {
+        harness.step();
+    }
+    let (median, _) = frame_ms(&mut harness, 20);
+    let delay = repaint_delay_ms(&harness);
+    println!(
+        "PERFIDLE waiting delay={delay:.0}ms frame_median={median:.2}ms frames_per_sec={:.0}",
+        1000.0 / delay.max(1000.0 / 60.0)
+    );
+    // 窓に焦点が無いとき。
+    harness
+        .input_mut()
+        .viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .focused = Some(false);
+    for _ in 0..5 {
+        harness.step();
+    }
+    let delay = repaint_delay_ms(&harness);
+    println!(
+        "PERFIDLE waiting_unfocused delay={delay:.0}ms frames_per_sec={:.0}",
+        1000.0 / delay.max(1000.0 / 60.0)
+    );
+    // 作業中（ぐるぐる）で、焦点がある・無い。
+    let root = harness
+        .input_mut()
+        .viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default();
+    root.focused = Some(true);
+    harness.state_mut().agents[waiting].pending_permission = None;
+    harness.state_mut().agents[waiting].busy = true;
+    for _ in 0..5 {
+        harness.step();
+    }
+    let focused = repaint_delay_ms(&harness);
+    harness
+        .input_mut()
+        .viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .focused = Some(false);
+    for _ in 0..5 {
+        harness.step();
+    }
+    println!(
+        "PERFIDLE working focused_delay={focused:.0}ms unfocused_delay={:.0}ms",
+        repaint_delay_ms(&harness)
+    );
+}
+
+/// 左下に利用枠の行（サブスクの接続）があるときの、何もしていないときの次に描くまでの時間。
+#[test]
+#[ignore = "測り（cargo test --release perf_bench_idle_usage -- --ignored --nocapture）"]
+fn perf_bench_idle_usage() {
+    use crate::usage_limit::{Limit, Report, Window};
+    let dir = workspace();
+    let mut app = filled(dir.path(), 5, 1_000);
+    let claude_dir = dir.path().join("claude-home");
+    std::fs::create_dir_all(&claude_dir).unwrap();
+    let profile = ConnectionProfile {
+        id: "subscription".to_owned(),
+        name: "Subscription".to_owned(),
+        kind: ProviderKind::Claude,
+        base_url: String::new(),
+        claude_dir: claude_dir.display().to_string(),
+        color: crate::settings::ProfileColor::default(),
+        remote_control: false,
+        server: Default::default(),
+    };
+    let key = crate::provider::usage_key(&profile).unwrap();
+    app.settings.connections.push(profile);
+    let now = store::now_secs();
+    crate::usage_limit::update(
+        &key,
+        Report {
+            limits: vec![
+                Limit {
+                    window: Window::FiveHour,
+                    percent: 40.0,
+                    resets_at: Some(now + 3 * 3600),
+                },
+                Limit {
+                    window: Window::Week,
+                    percent: 10.0,
+                    resets_at: Some(now + 3 * 24 * 3600),
+                },
+            ],
+            plan: None,
+            ..Report::default()
+        },
+        now,
+    );
+    app.select_agent(0);
+    let mut harness = harness(app);
+    for _ in 0..5 {
+        harness.step();
+    }
+    println!(
+        "PERFIDLE usage_row idle delay={:.0}ms",
+        repaint_delay_ms(&harness)
+    );
+}
+
+/// 投稿の数ごとのメモリ。1 回のプロセスで 1 つの大きさだけ測る（`PERF_POSTS` で渡す。既定 10000）。
+#[test]
+#[ignore = "測り（PERF_POSTS=100000 cargo test --release perf_bench_memory -- --ignored --nocapture）"]
+fn perf_bench_memory() {
+    let posts: usize = std::env::var("PERF_POSTS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(10_000);
+    let dir = workspace();
+    let before = rss_mb();
+    let mut app = filled(dir.path(), 50, posts);
+    let after_fill = rss_mb();
+    app.select_channel(0);
+    let mut harness = harness(app);
+    let (median, max) = frame_ms(&mut harness, 20);
+    let after_frames = rss_mb();
+    println!(
+        "PERFMEM posts={posts} rss_before={before:.0}MB after_fill={after_fill:.0}MB after_frames={after_frames:.0}MB channel_frame_median={median:.2}ms max={max:.2}ms"
+    );
+}

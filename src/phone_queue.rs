@@ -1,0 +1,264 @@
+//! 順番待ちの依頼の見出しと、スマホからの操作（取り消し・「始める」・「続ける」の帯の答え・中断）。
+//!
+//! - 見出し（[`QueueHead`]）は、Mac の入力欄の上の一覧とスマホの会話の下の一覧で同じ物を使います。
+//! - スマホからの操作は、返事を待つ頼み（`remote_app::QueueRequest`）です。どれも、押したときに見えていた物の ID（依頼・
+//!   止めている先頭の依頼・作業）を付けて届き、今の物と違えば何もしません（二度押しや、並びが変わったあとに届いた物が、
+//!   別の依頼や次の作業に効かない）。
+//! - 取り消しは 2 段です。`Take` で、依頼を受け箱に残したまま、始めない印（`Typed::leaving`）を付け、文と、添付の送る前の写しを
+//!   返します。スマホが受け取ったと返す `Taken` で、受け箱から外します。間でつながりが切れても、文は受け箱かスマホのどちらかに
+//!   必ずあります（スマホは同じ印で頼み直す。スマホが戻らなければ、Mac でもほかのスマホでも、もう一度取り消せる）。
+//!
+//! `app` の子のモジュールです。
+
+use super::*;
+use crate::remote_app::QueueAction;
+use serde_json::{Value, json};
+
+/// 受け箱から無くなった人の依頼を覚えておく数（あとから届いた取り消しに、どうなったかを答える）。
+const ENDS_KEPT: usize = 200;
+
+/// 順番待ちの一覧の見出し。
+pub(super) struct QueueHead {
+    pub icon: Icon,
+    pub title: String,
+    /// 何を待っているか。
+    pub note: Option<String>,
+    /// 前の作業が失敗して止めていて、「始める」を出すなら、先頭の依頼の ID。
+    pub start: Option<String>,
+}
+
+/// 人の依頼が受け箱から無くなったわけ。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum QueueEnd {
+    /// 始まった。
+    Started,
+    /// Mac の入力欄に戻した。
+    Cancelled,
+    /// 取り消したスマホ（頼みの印）が受け取った。
+    Taken(String),
+}
+
+impl TanacodeApp {
+    /// エージェントの順番待ちの見出し。予約の控えを見るので、呼ぶ側が先に `refresh_schedule_cache` を呼びます。
+    pub(super) fn queue_head(&self, index: usize) -> QueueHead {
+        let agent = &self.agents[index];
+        if self.update_holds() {
+            let after = self.hold_after();
+            return QueueHead {
+                icon: wait_icon(after),
+                title: self.l.t(after.texts().queue_title),
+                note: None,
+                start: None,
+            };
+        }
+        let held = agent
+            .inbox
+            .iter()
+            .filter_map(Delivery::typed)
+            .find(|typed| typed.held)
+            .map(|typed| typed.id.clone());
+        let mut start = None;
+        let note = if self.preparing_worktrees.contains(&agent.key) {
+            Some("queue_note_worktree")
+        } else if self.scheduled_ahead(index, &[By::UsageLimit]) {
+            Some("queue_note_usage")
+        } else if self.scheduled_ahead(index, &[By::Update, By::Resume]) {
+            Some("queue_note_resume")
+        } else if agent.resume_offer {
+            // 帯は、作業中は出ない。
+            Some(if agent.busy {
+                "queue_note_offer_later"
+            } else {
+                "queue_note_offer"
+            })
+        } else if held.is_some() {
+            start = held;
+            Some("queue_note_failed")
+        } else if (self.reaping)() {
+            Some("queue_note_reaping")
+        } else if self.stalled_inboxes.contains_key(&agent.key) {
+            Some("queue_note_stalled")
+        } else {
+            agent.busy.then_some("queue_note_busy")
+        };
+        QueueHead {
+            icon: Icon::ListView,
+            title: self.l.t("queue_title"),
+            note: note.map(|key| self.l.t(key)),
+            start,
+        }
+    }
+
+    /// 今の作業を止めると、続けて始まる依頼があるか（止めている人の依頼は始まらない。許しのあとに始め直す `/名前` は、止めると
+    /// 捨てる。`cancel_agent`）。`queue_head` と同じく、予約の控えを先に新しくしておきます。
+    pub(super) fn next_waits(&self, index: usize) -> bool {
+        let agent = &self.agents[index];
+        let held = agent.holds_typed();
+        !self.inbox_held_now(index)
+            && agent.inbox.iter().any(|delivery| match delivery.typed() {
+                Some(typed) => !held && typed.leaving.is_none(),
+                None => delivery.skill.is_none(),
+            })
+    }
+
+    /// 人の依頼 `id` が受け箱から無くなったわけを覚えます。
+    pub(super) fn note_queue_end(&mut self, id: String, end: QueueEnd) {
+        self.queue_ends.push_back((id, end));
+        if self.queue_ends.len() > ENDS_KEPT {
+            self.queue_ends.pop_front();
+        }
+    }
+
+    /// スマホの会話に出す、順番待ちまわりの欄（`head` に足す物）。
+    pub(super) fn queue_for_phone(&self, index: usize) -> Value {
+        let agent = &self.agents[index];
+        let rows: Vec<Value> = agent
+            .inbox
+            .iter()
+            .filter_map(|delivery| {
+                let typed = delivery.typed()?;
+                let quote = entry_quote::of_delivery(delivery)
+                    .map(|quote| self.entry_quote_view(index, &quote));
+                let label = |view: &quote::QuoteView| view.boxed_label(&self.l);
+                Some(json!({
+                    // 付いている引用の、読み上げの 1 行（無ければ null）と、一部だけの引用なら「一部」。
+                    "quote": quote.as_ref().map(|view| truncate_chars(&label(view), 200)),
+                    "quote_tag": quote.as_ref().and_then(|view| view.tag.as_ref()),
+                    "id": typed.id,
+                    "text": truncate_chars(first_line(&self.queued_text(delivery)), 200),
+                    "attached": !delivery.images.is_empty(),
+                    "leaving": typed.leaving.is_some(),
+                }))
+            })
+            .collect();
+        let queue = (!rows.is_empty()).then(|| {
+            let head = self.queue_head(index);
+            json!({
+                "title": head.title,
+                "note": head.note,
+                "start": head.start,
+                "rows": rows,
+            })
+        });
+        json!({
+            // 今の作業の印（中断が、押したときに見えていた作業だけに効くように）。
+            "run": agent.busy.then_some(&agent.run_id),
+            "stopping": agent.stopping(),
+            "next_waits": agent.busy && self.next_waits(index),
+            "offer": agent.resume_offer && !agent.busy,
+            "queue": queue,
+            "queue_seq": agent.queue_seq,
+        })
+    }
+
+    /// スマホからの、順番待ちの操作（と、会話の行の引用・全文のコピー。`entry_quote`）に応えます。
+    pub(super) fn answer_queue_request(&mut self, index: usize, action: &QueueAction) -> Value {
+        // 待っている依頼を始める・止まった受け箱を動かすのは、次のフレームの `handle_events`。
+        self.ctx.request_repaint();
+        match action {
+            QueueAction::Take { id, token } => return self.take_queued(index, id, token),
+            QueueAction::Taken { id, token } => return self.queued_taken(index, id, token),
+            QueueAction::QuoteRow { row, pick } => return self.quote_phone_row(index, row, *pick),
+            QueueAction::RowText { row } => return self.phone_row_text(index, row),
+            QueueAction::Start { id } => {
+                if self.queue_head(index).start.as_ref() == Some(id) {
+                    self.agents[index].to_latest = true;
+                    self.release_typed(index);
+                }
+            }
+            QueueAction::Offer { resume } => {
+                if self.agents[index].resume_offer && !self.agents[index].busy {
+                    if *resume {
+                        self.resume_interrupted(index);
+                    } else {
+                        self.release_typed(index);
+                    }
+                }
+            }
+            QueueAction::Stop { run } => {
+                if self.agents[index].busy && self.agents[index].run_id == *run {
+                    self.cancel_agent(index);
+                }
+            }
+        }
+        json!({})
+    }
+
+    fn queued_position(&self, index: usize, id: &str) -> Option<usize> {
+        self.agents[index]
+            .inbox
+            .iter()
+            .position(|delivery| delivery.typed().is_some_and(|typed| typed.id == id))
+    }
+
+    /// 取り消しの 1 段目。何度頼まれても、同じ依頼の文と添付を返します（あとから頼んだスマホの物になる）。
+    fn take_queued(&mut self, index: usize, id: &str, token: &str) -> Value {
+        let Some(position) = self.queued_position(index, id) else {
+            let started = self
+                .queue_ends
+                .iter()
+                .any(|(ended, end)| ended == id && *end == QueueEnd::Started);
+            return json!({ "state": if started { "started" } else { "gone" } });
+        };
+        let delivery = &mut self.agents[index].inbox[position];
+        let DeliveryReason::Typed(typed) = &mut delivery.reason else {
+            return json!({ "state": "gone" });
+        };
+        typed.leaving = Some(token.to_owned());
+        let mut originals = typed.image_names.iter();
+        let (mut files, mut lost) = (Vec::new(), Vec::new());
+        for stored in &delivery.images {
+            let name = if crate::post_file::is_file(stored) {
+                crate::post_file::display_name(stored)
+            } else {
+                originals.next().map_or(stored.as_str(), String::as_str)
+            };
+            let copy = self
+                .post_images_dir
+                .as_deref()
+                .and_then(|dir| crate::post_file::copy_as_draft(dir, stored, name).ok());
+            match copy {
+                Some(file) => files.push(json!({ "file": file, "name": name })),
+                None => lost.push(name.to_owned()),
+            }
+        }
+        let text = delivery.text.clone();
+        let quote = entry_quote::of_delivery(delivery);
+        self.save_agent(index);
+        let mut value = json!({ "state": "returning", "text": text, "files": files, "lost": lost });
+        // 引用は ID と、札に出す中身で渡し、送り直すときに ID が戻って来る。
+        if let Some(quote) = quote {
+            let view = self.entry_quote_view(index, &quote);
+            value["quote"] = entry_quote::for_phone(&self.l, (&quote.post, quote.part), &view);
+        }
+        value
+    }
+
+    /// 取り消しの 2 段目。スマホが文と添付を受け取ったので、受け箱から外します。`returned` なら、スマホは入力欄に戻してよく、
+    /// `gone` なら、ほかの画面が先に取り消したので捨てます。Mac を起動し直して覚えていないときは、失うより 2 か所に出る方を
+    /// 選び、`returned` と答えます。
+    fn queued_taken(&mut self, index: usize, id: &str, token: &str) -> Value {
+        let state = |mine: bool| json!({ "state": if mine { "returned" } else { "gone" } });
+        let Some(position) = self.queued_position(index, id) else {
+            let end = self.queue_ends.iter().rev().find(|(ended, _)| ended == id);
+            return state(
+                end.is_none_or(|(_, end)| matches!(end, QueueEnd::Taken(by) if by == token)),
+            );
+        };
+        let mine = self.agents[index].inbox[position]
+            .typed()
+            .is_some_and(|typed| typed.leaving.as_deref() == Some(token));
+        if !mine {
+            return state(false);
+        }
+        if let Some(delivery) = self.agents[index].inbox.remove(position) {
+            self.note_queue_end(id.to_owned(), QueueEnd::Taken(token.to_owned()));
+            self.save_agent(index);
+            // スマホには送る前の写しを別に渡してある。
+            if let Some(dir) = &self.post_images_dir {
+                crate::post_image::remove(dir, &delivery.images);
+            }
+        }
+        state(true)
+    }
+}

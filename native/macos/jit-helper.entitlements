@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  CEF の子プロセスのうち、描画（Renderer）と GPU の entitlements。ほかの子プロセスには何も付けない。
+  署名するときは、この注を落としてから渡す（scripts/package-macos.sh）。
+  - allow-jit: ページの JavaScript と WebAssembly（V8）などが、JIT でコードを作って動かすため。
+  分け方は Chrome と同じ（Chromium の chrome/installer/mac/signing/parts.py）。
+-->
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.cs.allow-jit</key>
+  <true/>
+</dict>
+</plist>

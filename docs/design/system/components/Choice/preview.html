@@ -1,0 +1,30 @@
+<!-- @dsCard group="選択" height=486 subtitle="チェック・ラジオ・選択肢の行" -->
+<!doctype html>
+<html lang="ja">
+<head><meta charset="utf-8"><title>preview</title></head>
+<body>
+
+<div class="pv" style="flex-direction:row;gap:40px;align-items:flex-start">
+ <div class="pv-col" style="gap:14px">
+  <table class="pv-table">
+   <tr><th></th><th>切</th><th>入</th><th>乗せた</th><th>フォーカス</th><th>無効</th></tr>
+   <tr><td>チェック</td><td><span class="tx-check"></span></td><td><span class="tx-check is-on"><i data-i="check" data-s="14"></i></span></td><td><span class="tx-check is-hover"></span></td><td><span class="tx-check is-focus"></span></td><td><span class="tx-check is-on is-disabled"><i data-i="check" data-s="14"></i></span></td></tr>
+   <tr><td>ラジオ</td><td><span class="tx-check radio"></span></td><td><span class="tx-check radio is-on"></span></td><td><span class="tx-check radio is-hover"></span></td><td><span class="tx-check radio is-focus"></span></td><td><span class="tx-check radio is-on is-disabled"></span></td></tr>
+  </table>
+  <label class="tx-checkrow"><span class="tx-check is-on"><i data-i="check" data-s="14"></i></span><span>ツールの結果を入れる<span class="sub">読んだファイルの中身やコマンドの出力も書き出します</span></span></label>
+  <label class="tx-checkrow"><span class="tx-check"></span><span>ホームを ~ に置き換える</span></label>
+  <div class="pv-k" style="max-width:300px">スイッチは作らない。入・切はすべてチェック（設定はすぐ効く）。</div>
+ </div>
+ <div class="pv-col" style="width:420px;gap:8px">
+  <div class="pv-h">質問の選択肢（1 つ選ぶ）</div>
+  <div class="tx-option is-selected"><span class="tx-check radio is-on"></span><div><div class="t">切り捨て</div><div class="d">Math.floor。いちばん多い形</div></div></div>
+  <div class="tx-option is-hover"><span class="tx-check radio"></span><div><div class="t">四捨五入</div><div class="d">今の Math.round のまま</div></div></div>
+  <div class="tx-option"><span class="tx-check radio"></span><div class="grow"><div class="t">切り上げ</div><div class="d">Math.ceil</div><pre class="tx-pre" style="padding:8px 12px;margin-top:8px;background:var(--BG_INPUT);border-radius:8px">Math.ceil(price * (1 + rate))</pre></div></div>
+  <div class="pv-h" style="margin-top:8px">いくつでも選べる</div>
+  <div class="tx-option is-selected"><span class="tx-check is-on"><i data-i="check" data-s="14"></i></span><div><div class="t">10%</div><div class="d">標準の税率</div></div></div>
+  <div class="tx-option"><span class="tx-check"></span><div><div class="t">8%</div><div class="d">軽減税率</div></div></div>
+ </div>
+</div>
+<script>window.TX && TX.hydrate();</script>
+</body>
+</html>

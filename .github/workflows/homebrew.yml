@@ -1,0 +1,133 @@
+# Homebrew の tap（sny-tanaka/homebrew-tanacode）の cask（Casks/tanacode-ex.rb）を、公開した版にする。
+# release.yml が公開のあとに起動して、終わるまで待つ。失敗したときのやり直しは、develop で手動で起動する（どちらも同じ道）。
+# verify（公開した zip を照らし、書き換えた cask で入れて起動する）→ push（同じ書き換えをして、tap に push する）
+# - 「試し」（dry_run。手動の起動では、はじめから付いている）のときは、verify までで終わる。
+# - 同じ tap に、別のアプリ（tanacode）の cask がある。そちらは tanacode のワークフローが書き換える。
+#   ここで触るのは tanacode-ex.rb だけで、上書きの push はしない（同時に進んでいたら断られるので、流し直す）。
+# - tap に書き込む鍵（GitHub App の秘密鍵）を読めるのは push だけ。アプリを動かす verify とは別の Mac に分ける。
+#   環境 homebrew は、develop からの実行だけに絞っておく。
+# - リポジトリが public のときだけ動く（理由は ci.yml）。
+name: homebrew
+run-name: homebrew ${{ inputs.version }}${{ inputs.dry_run && '（試し）' || '' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: cask に書き込む版（X.Y.Z）。公開済みのもの
+        required: true
+        type: string
+      dry_run:
+        description: 試し（入れて起動するまで。tap に push しない）
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: homebrew
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.event.repository.visibility == 'public'
+    runs-on: macos-26
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    outputs:
+      sha256: ${{ steps.release.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # 使う人と同じ URL から取り、GitHub が控えている SHA-256 と SHA256SUMS.txt の両方と照らす。
+      - name: 公開した zip を照らす
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: ./scripts/verify-published.sh "$VERSION" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: sny-tanaka/homebrew-tanacode
+          path: tap
+          persist-credentials: false
+      - name: cask を書き換える
+        env:
+          VERSION: ${{ inputs.version }}
+          SHA256: ${{ steps.release.outputs.sha256 }}
+        run: |
+          ./scripts/update-cask.sh "$VERSION" "$SHA256" tap
+          cat tap/Casks/tanacode-ex.rb
+          # tap はコミットした物を写すので、この Mac の中だけでコミットする
+          git -C tap add Casks/tanacode-ex.rb
+          git -C tap -c user.name=check -c user.email=check@example.com commit --quiet --allow-empty -m check
+      - name: cask で入れる
+        env:
+          VERSION: ${{ inputs.version }}
+        run: ./scripts/check-cask.sh install "$VERSION" tap
+      # GitHub の API に token 無しで聞くと、回数の上限に当たりやすい。読むだけの token を、この段だけに渡す
+      # （アプリを動かす前に終わる段なので、アプリからは見えない）。
+      - name: cask を brew audit で見る
+        env:
+          HOMEBREW_GITHUB_API_TOKEN: ${{ github.token }}
+        run: ./scripts/check-cask.sh audit
+      - name: 起動して、消す
+        env:
+          VERSION: ${{ inputs.version }}
+        run: ./scripts/check-cask.sh run "$VERSION" "$RUNNER_TEMP/records"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cask
+          path: tap/Casks/tanacode-ex.rb
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: cask-records
+          path: ${{ runner.temp }}/records/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  push:
+    needs: verify
+    if: github.event.repository.visibility == 'public' && !inputs.dry_run
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: homebrew
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cask
+          path: tested
+      # tap の Contents への書き込みだけができる token（1 時間で切れる）。
+      - name: tap の token を作る
+        id: app-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.HOMEBREW_TAP_APP_CLIENT_ID }}
+          private-key: ${{ secrets.HOMEBREW_TAP_APP_PRIVATE_KEY }}
+          owner: sny-tanaka
+          repositories: homebrew-tanacode
+          permission-contents: write
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: sny-tanaka/homebrew-tanacode
+          token: ${{ steps.app-token.outputs.token }}
+          path: tap
+      - name: cask を書き換えて push する
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          VERSION: ${{ inputs.version }}
+          SHA256: ${{ needs.verify.outputs.sha256 }}
+        run: |
+          ./scripts/update-cask.sh "$VERSION" "$SHA256" tap
+          ./scripts/push-cask.sh "$VERSION" tap tested/tanacode-ex.rb

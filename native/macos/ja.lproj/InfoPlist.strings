@@ -1,0 +1,4 @@
+/* macOS が許可を聞くときに出す説明文。en.lproj と同じ名前をそろえる。 */
+"NSAppleEventsUsageDescription" = "端末やエージェントが動かしたコマンドがほかのアプリを操作するため";
+"NSCameraUsageDescription" = "内蔵ブラウザで開いたページがカメラを使うため";
+"NSMicrophoneUsageDescription" = "内蔵ブラウザで開いたページがマイクを使うため";

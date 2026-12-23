@@ -1,0 +1,21 @@
+<!-- @dsCard group="状態" height=372 subtitle="点・数の印・タグ・ぐるぐる" -->
+<!doctype html>
+<html lang="ja">
+<head><meta charset="utf-8"><title>preview</title></head>
+<body>
+
+<div class="pv">
+ <table class="pv-table">
+  <tr><th>部品</th><th>見え方</th><th>意味と決まり</th></tr>
+  <tr><td>点 8</td><td><span class="pv-row" style="gap:10px"><span class="tx-dot"></span><span class="tx-dot ok"></span><span class="tx-dot pulse"></span><span class="tx-dot danger"></span><span class="tx-dot off"></span></span></td><td class="pv-k">未読（BLUE）· 待機・アクティブ（OK）· 確認待ち（WARN が脈打つ）· 失敗・取り込み中（DANGER）· 離席（白抜き）</td></tr>
+  <tr><td>点 6</td><td><span class="pv-row" style="gap:10px"><span class="tx-dot s6"></span><span class="tx-dot s6 write"></span></span></td><td class="pv-k">ファイルツリー: 読んだ（BLUE）· 書いた（AGENT）。乗せると誰が読んだ・書いたか</td></tr>
+  <tr><td>数の印 18</td><td><span class="pv-row" style="gap:10px"><span class="tx-badge warn">1</span><span class="tx-badge blue">12</span><span class="tx-badge neutral">3</span><span class="tx-badge blue">99+</span></span></td><td class="pv-k">あなたの対応待ち（WARN）· あなたへのメンション（BLUE）· ただの件数（枠だけ）。99 を超えたら 99+</td></tr>
+  <tr><td>タグ 18</td><td><span class="pv-row" style="gap:8px"><span class="tx-tag"><i data-i="cli-agent" data-s="14"></i></span><span class="tx-tag ide"><i data-i="crown" data-s="14"></i>マスター</span><span class="tx-tag">読むだけ</span><span class="tx-tag danger">壊しうる</span><span class="tx-tag ok">つながっている</span></span></td><td class="pv-k">名前や題の横の短い印。12px · r-xs 4 · 枠 1px</td></tr>
+  <tr><td>ぐるぐる</td><td><span class="pv-row" style="gap:10px"><span class="tx-spinner s14"></span><span class="tx-spinner"></span><span class="tx-spinner s20"></span></span></td><td class="pv-k">14 · 18 · 20。グラデーションの円弧 0.9 秒。egui の既定のぐるぐるは使わない</td></tr>
+  <tr><td>意味のアイコン 18</td><td><span class="pv-row" style="gap:10px"><i data-i="globe" data-s="18" style="color:var(--WARN)"></i><i data-i="terminal" data-s="18" style="color:var(--TEXT_SECONDARY)"></i></span></td><td class="pv-k">一覧の行の右の印: ブラウザでの操作待ち（Globe WARN）・裏の作業待ち（Terminal TEXT_SECONDARY）。順は 確認待ち ＞ ブラウザ待ち ＞ 作業中 ＞ 裏の作業待ち ＞ 未読の数 ＞ 未読の点 ＞ 再開待ちの時計</td></tr>
+  <tr><td>アバターの角</td><td><span class="pv-row" style="gap:14px"><span class="tx-av s24"><span class="face f1"><span class="letter">T</span></span><span class="corner ok"></span></span><span class="tx-av s24"><span class="face f1"><span class="letter">T</span></span><span class="corner danger"></span></span><span class="tx-av s24"><span class="face f1"><span class="letter">T</span></span><span class="corner away"></span></span><span class="tx-av s24 agent"><span class="face f2"><span class="letter">M</span></span><span class="corner master"><i data-i="crown" data-s="14"></i></span></span></span></td><td class="pv-k">人は在席（アクティブ・取り込み中・離席）、エージェントはマスターの王冠だけ。作業中・確認待ちは角に付けず行の右に出す</td></tr>
+ </table>
+</div>
+<script>window.TX && TX.hydrate();</script>
+</body>
+</html>

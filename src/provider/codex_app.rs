@@ -1,0 +1,1493 @@
+//! Codex CLI を立ち上げたままにする口（`codex app-server`）。チャンネルのメンバー・マスター・1 対 1 のエージェントで使い、
+//! 子エージェントとワークフローは今までどおり `codex exec --json` を 1 回ずつ起こします（`codex.rs`）。
+//!
+//! app-server は標準入出力の JSON-RPC 2.0（1 行 1 通。`"jsonrpc"` の欄は付けない）で話します。公開の文書と
+//! `codex-rs/app-server-protocol` の型（v2）に合わせ、使うのは次のものだけです。
+//! - 頼み: `initialize`（と知らせ `initialized`）・`thread/start`・`thread/resume`・`turn/start`・`turn/interrupt`
+//! - 知らせ: `item/started`・`item/completed`・`turn/started`・`turn/completed`・`error`
+//! - CLI からの頼み（確認・質問）: すべて断る。確認と実行は tanacode-ex の MCP サーバーを通る
+//!
+//! 設定の上書き（内蔵のツールを切る・MCP サーバー・読み取り専用のサンドボックス・確認しない）は、`thread/start`・
+//! `thread/resume` の `config`・`sandbox`・`approvalPolicy` で渡します。項目は `codex exec --json` の出来事と同じ形に直して、
+//! `codex.rs` の `StreamState` で読みます（会話と画面の出来事の作り方を 1 か所にする）。
+
+use super::{
+    Connection, ContextReport, LiveProcess, LoopEnd, OwnLoop, WarmTicket,
+    cli::{PrivateDir, base_command, compose, keep_tail},
+    codex::{
+        DEFAULT_MODEL, DISABLED_FEATURES, Done, Failure, StreamState, TOKEN_ENV, TOOL_TIMEOUT_SECS,
+        cause_of_info, developer_instructions, error_text, explain, finish, is_usage_limit,
+        limit_hit, opens_output, resolve, write_images,
+    },
+    mcp_server,
+};
+use crate::{
+    aside::{Aside, AsideKind, Seen},
+    runtime::{Handover, Message, UiEvent},
+    tools,
+};
+use anyhow::{Result, anyhow};
+use serde_json::{Value, json};
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+/// app-server に名乗るこのアプリの名前（`initialize` の `clientInfo` の `name` と `title`）。
+const CLIENT_NAME: &str = "tanacode-ex";
+/// CLI が終わってしまったときに添える、標準エラーの終わりの字数。
+const ERROR_TAIL_CHARS: usize = 1_000;
+/// JSON-RPC の「知らない頼み」の番号（CLI からの知らない頼みを断るとき）。
+const METHOD_NOT_FOUND: i64 = -32601;
+/// tanacode-ex 専用の `CODEX_HOME` のフォルダの名前（アプリのデータ領域の下）。
+const HOME_DIR: &str = "codex-home";
+/// 専用の `CODEX_HOME` から、利用者の `~/.codex` へシンボリックリンクでつなぐ物。ログイン（`auth.json`。CLI は
+/// リンクの先を書き換えるので、トークンの更新も共有される）と、会話の記録（`thread/resume` が探す所。`codex exec` で
+/// 作った会話を app-server で続けるため）。設定（`config.toml`）・決まり（`rules`）・指示（`AGENTS.md`）はつながない。
+const SHARED_FILES: [&str; 1] = ["auth.json"];
+const SHARED_DIRS: [&str; 2] = ["sessions", "archived_sessions"];
+/// 止めるときに、CLI が終わったかを見る間隔。
+const CLOSE_POLL: Duration = Duration::from_millis(50);
+/// 知っていて使わない知らせ（ほかは補足の行に 1 回だけ出す）。
+const KNOWN_NOTIFICATIONS: [&str; 6] = [
+    "thread/started",
+    "turn/started",
+    "item/agentMessage/delta",
+    "item/reasoning/textDelta",
+    "item/reasoning/summaryTextDelta",
+    "item/commandExecution/outputDelta",
+];
+
+/// 立ち上げたままの Codex CLI（app-server）。会話の間、手元の MCP サーバーと渡したファイルの置き場も持ち続けます。
+pub(crate) struct Live {
+    io: Io,
+    server: mcp_server::McpServer,
+    files: PrivateDir,
+    fingerprint: u64,
+    /// この CLI が今いる会話（thread）の ID。
+    thread_id: Option<String>,
+    /// 人が手でオンラインにして起こし、新しく始めた会話がまだ空（何も頼んでいない）。ID の無い依頼と、続けたかった会話に
+    /// 付けられなかった依頼で使い回してよいのは、この CLI だけ。最初の依頼に、これまでの記録を添える。
+    blank: bool,
+    /// 次の依頼の会話に出す補足の行（手でオンラインにして起こしたときの知らせ）。
+    note: Option<Aside>,
+}
+
+/// app-server を使えなかった CLI。起動のたびに 1 回だけ試し、使えなければアプリを閉じるまで `codex exec` の道で動かす
+/// （CLI ごとに覚える。替えた CLI はまた試す）。
+static UNAVAILABLE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+fn unavailable(cli: &Path) -> bool {
+    UNAVAILABLE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .any(|known| known == cli)
+}
+
+fn mark_unavailable(cli: &Path) {
+    let mut known = UNAVAILABLE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !known.iter().any(|path| path == cli) {
+        known.push(cli.to_path_buf());
+    }
+}
+
+/// app-server を使えなかったことを伝える、会話の補足の行（理由は詳しくの欄に）。
+fn fallback_aside(error: &anyhow::Error) -> Aside {
+    Aside::new(
+        AsideKind::Warning,
+        &crate::locale::text("codex_app_server_fallback"),
+        &format!("{error:#}"),
+    )
+}
+
+struct Io {
+    process: Option<Process>,
+    stdin: Option<tokio::process::ChildStdin>,
+    lines: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    stderr: Arc<Mutex<Vec<u8>>>,
+    /// 次の頼みの番号。
+    next_id: u64,
+    /// 専用の `CODEX_HOME` の一時フォルダ（テストのときだけ。CLI を手放すまで残す）。
+    _home: HomeGuard,
+}
+
+struct Process {
+    // 手放すと、CLI が起こしたプロセスごと止める（SIGTERM のあと SIGKILL）。
+    _group: tools::ProcessGroupGuard,
+    child: tokio::process::Child,
+}
+
+impl Live {
+    /// 同じ起動の中身で、同じ会話を続ける依頼で、CLI がまだ動いているか（`claude_code::Live::fits` と同じ決まり）。
+    fn fits(&mut self, fingerprint: u64, resume: Option<&str>) -> Result<(), super::CloseCause> {
+        let running = self
+            .io
+            .process
+            .as_mut()
+            .is_some_and(|process| matches!(process.child.try_wait(), Ok(None)));
+        if !(running && self.io.stdin.is_some()) {
+            return Err(super::CloseCause::Died);
+        }
+        // 会話の ID が同じときだけ使い回す。空の会話を始めて待っている CLI（手でオンラインにした）は、ID の無い依頼でも、
+        // 続けたかった会話に付けられなかった依頼でも、その空の会話で頼む。
+        if self.fingerprint != fingerprint || (!self.blank && self.thread_id.as_deref() != resume) {
+            return Err(super::CloseCause::Changed);
+        }
+        Ok(())
+    }
+
+    /// 止めて、終わるまで待ちます。標準入力を閉じると app-server は終わる。`LIVE_CLOSE_WAIT` のうちに終わらなければ、
+    /// 手放してプロセスグループに SIGTERM・SIGKILL を送る（tanacode と同じ止め方）。
+    pub(crate) fn shutdown(mut self) {
+        drop(self.io.stdin.take());
+        if let Some(mut process) = self.io.process.take() {
+            let until = std::time::Instant::now() + super::LIVE_CLOSE_WAIT;
+            while std::time::Instant::now() < until && matches!(process.child.try_wait(), Ok(None))
+            {
+                std::thread::sleep(CLOSE_POLL);
+            }
+        }
+    }
+}
+
+/// 起動の中身の指紋。CLI・モデル・エフォート・Web 検索・作業フォルダ・システムプロンプト・ツールの一覧のどれかが変わったら、
+/// 使い回さずに起こし直す（MCP の中身と会話の設定は、動いている CLI には渡し直せないため）。
+fn fingerprint(
+    cli: &Path,
+    model: &str,
+    workspace: &Path,
+    system: &str,
+    tools: &[Value],
+    connection: &Connection,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    cli.hash(&mut hasher);
+    model.hash(&mut hasher);
+    workspace.hash(&mut hasher);
+    system.hash(&mut hasher);
+    serde_json::to_string(tools)
+        .unwrap_or_default()
+        .hash(&mut hasher);
+    connection.effort.hash(&mut hasher);
+    connection.builtins.web_search.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// `thread/start`・`thread/resume` で渡す設定の上書き（`codex exec` の `-c`・`--disable` と同じ中身）。
+fn config_overrides(
+    server: &mcp_server::McpServer,
+    web_search: bool,
+    effort: Option<&str>,
+) -> Value {
+    let name = mcp_server::SERVER_NAME;
+    let mut config = serde_json::Map::new();
+    for feature in DISABLED_FEATURES {
+        config.insert(format!("features.{feature}"), json!(false));
+    }
+    config.insert(format!("mcp_servers.{name}.url"), json!(server.url));
+    config.insert(
+        format!("mcp_servers.{name}.bearer_token_env_var"),
+        json!(TOKEN_ENV),
+    );
+    config.insert(
+        format!("mcp_servers.{name}.default_tools_approval_mode"),
+        json!("approve"),
+    );
+    config.insert(
+        format!("mcp_servers.{name}.tool_timeout_sec"),
+        json!(TOOL_TIMEOUT_SECS),
+    );
+    config.insert(format!("mcp_servers.{name}.required"), json!(true));
+    if !web_search {
+        config.insert("web_search".to_owned(), json!("disabled"));
+    }
+    if let Some(effort) = effort {
+        config.insert("model_reasoning_effort".to_owned(), json!(effort));
+    }
+    Value::Object(config)
+}
+
+/// 会話を始める・続けるときの設定（`thread/start` と `thread/resume` で同じもの）。
+struct ThreadSettings<'a> {
+    workspace: &'a Path,
+    model: &'a str,
+    instructions: String,
+    config: Value,
+    /// 会話の記録を残すか（親の会話だけ）。
+    persist: bool,
+}
+
+impl ThreadSettings<'_> {
+    fn params(&self, resume: Option<&str>) -> Value {
+        let mut params = json!({
+            "cwd": self.workspace,
+            // 書き換えは tanacode-ex のツールと確認だけを通す。内蔵の apply_patch は読み取り専用で失敗させる。
+            "sandbox": "read-only",
+            // 確認は CLI では出さない（tanacode-ex のツールの確認は Permission Engine が行う）。
+            "approvalPolicy": "never",
+            "config": self.config,
+            "developerInstructions": self.instructions,
+        });
+        if self.model != DEFAULT_MODEL {
+            params["model"] = json!(self.model);
+        }
+        match resume {
+            Some(id) => params["threadId"] = json!(id),
+            None => params["ephemeral"] = json!(!self.persist),
+        }
+        params
+    }
+}
+
+/// tanacode-ex 専用の `CODEX_HOME` を用意して、その場所を返します。app-server には `codex exec` の
+/// `--ignore-user-config`・`--ignore-rules` にあたる物が無いので、利用者の設定と決まりを置かないフォルダで起こす。
+/// 作業フォルダの `.codex/config.toml` と決まりは、利用者の設定（`[projects]`）で信頼された作業フォルダでしか効かないので、
+/// 設定の無いこのフォルダでは効かない（exec の `--ignore-user-config` と同じ）。
+fn dedicated_home() -> Result<Home> {
+    // テストでは、利用者のデータ領域と `~/.codex` に触れない（起こすたびの一時フォルダに置き、何もつながない）。
+    #[cfg(test)]
+    let (path, guard, user) = {
+        let guard = tempfile::tempdir()?;
+        (guard.path().join(HOME_DIR), guard, None::<PathBuf>)
+    };
+    #[cfg(not(test))]
+    let (path, guard, user) = {
+        let data = crate::settings::data_dir()
+            .ok_or_else(|| anyhow!("アプリのデータ領域が分かりません。"))?;
+        (data.join(HOME_DIR), (), super::codex::codex_home())
+    };
+    let blocked = prepare_home(&path, user.as_deref())?;
+    Ok(Home {
+        path,
+        _guard: guard,
+        blocked,
+    })
+}
+
+/// 専用の `CODEX_HOME` を起こすたびに用意した結果。
+struct Home {
+    path: PathBuf,
+    /// テストのときだけ持つ一時フォルダ（手放すと消える）。いつもは何も持たない。
+    _guard: HomeGuard,
+    /// リンクにできなかった物（専用のフォルダに本物のファイル・フォルダが残っている）。補足の行で知らせる。
+    blocked: Vec<&'static str>,
+}
+
+#[cfg(test)]
+type HomeGuard = tempfile::TempDir;
+#[cfg(not(test))]
+type HomeGuard = ();
+
+/// リンクを張るときに、ほかの依頼と競り合って読み直す回数の上限（2 つが同時に同じ物を張っても、2 回目の読み直しで揃う）。
+const LINK_ATTEMPTS: usize = 3;
+
+/// 専用の `CODEX_HOME` のフォルダを作り、利用者の `~/.codex` の共有する物へリンクを張ります（`user` が無ければ張らない）。
+/// 利用者の側は読むだけで、会話の記録のフォルダが無いときだけ空のフォルダを作る（CLI も初めの会話で作るフォルダ。
+/// 無いままリンクを張ると、CLI がリンクの先に作れずに失敗する）。リンクにできなかった物の名前を返します。
+/// ほかの依頼が同時に同じフォルダを用意していてもよい（「もうある」「無い」は読み直して続ける）。
+fn prepare_home(home: &Path, user: Option<&Path>) -> Result<Vec<&'static str>> {
+    std::fs::create_dir_all(home)
+        .map_err(|error| anyhow!("Codex の置き場（{}）を作れません: {error}", home.display()))?;
+    let Some(user) = user.filter(|user| user.is_dir()) else {
+        return Ok(Vec::new());
+    };
+    for dir in SHARED_DIRS {
+        let target = user.join(dir);
+        // 壊れたリンクなどで作れなければ、この依頼の失敗として知らせる（`create_dir_all` は、もうあるフォルダなら通る）。
+        if !target.is_dir() {
+            std::fs::create_dir_all(&target).map_err(|error| {
+                anyhow!(
+                    "Codex の会話の記録の置き場（{}）を作れません: {error}",
+                    target.display()
+                )
+            })?;
+        }
+    }
+    let mut blocked = Vec::new();
+    for name in SHARED_FILES.iter().chain(SHARED_DIRS.iter()) {
+        let (target, at) = (user.join(name), home.join(name));
+        match link(&target, &at)
+            .map_err(|error| anyhow!("Codex の置き場に {name} のリンクを張れません: {error}"))?
+        {
+            Linked::Done => {}
+            Linked::Blocked => blocked.push(*name),
+        }
+    }
+    Ok(blocked)
+}
+
+/// リンクを張った結果。
+#[derive(Debug, PartialEq, Eq)]
+enum Linked {
+    /// 張った（もう同じ先へのリンクだった）。
+    Done,
+    /// リンクでない物が置いてあり、触らなかった。
+    Blocked,
+}
+
+/// `at` に `target` へのシンボリックリンクを張ります。もう同じ先へのリンクなら何もしない。前の先へのリンク
+/// （利用者の `CODEX_HOME` を変えたとき）は張り直す。リンクでない物（CLI が作ったファイルなど）は触らない。
+/// ほかの依頼が同時に張った・外したときは、読み直して続ける。
+fn link(target: &Path, at: &Path) -> std::io::Result<Linked> {
+    use std::io::ErrorKind;
+    for _ in 0..LINK_ATTEMPTS {
+        match std::fs::read_link(at) {
+            Ok(current) if current == target => return Ok(Linked::Done),
+            // 前の先へのリンク。外さずに、新しいリンクで置き換える（リンクの先には触れない）。
+            Ok(_) => match replace_link(target, at) {
+                Ok(()) => return Ok(Linked::Done),
+                // 置き換える間に、ほかの依頼が張り直した・別の物にした。読み直す。
+                Err(error) if error.kind() != ErrorKind::PermissionDenied => continue,
+                Err(error) => return Err(error),
+            },
+            Err(_) => match at.symlink_metadata() {
+                // 読んだあとに、ほかの依頼がリンクを張った。読み直す。
+                Ok(meta) if meta.file_type().is_symlink() => continue,
+                Ok(_) => return Ok(Linked::Blocked),
+                Err(_) => {}
+            },
+        }
+        match symlink(target, at) {
+            // ほかの依頼が先に張った。読み直す。
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            result => return result.map(|()| Linked::Done),
+        }
+    }
+    match std::fs::read_link(at) {
+        Ok(current) if current == target => Ok(Linked::Done),
+        _ => Err(std::io::Error::other(
+            "ほかの依頼と競り合い、リンクが揃いません",
+        )),
+    }
+}
+
+/// 前の先へのリンク `at` を、`target` へのリンクに置き換えます。外す前に、もう一度今の先を確かめ（ほかの依頼がもう
+/// 張り直していれば何もしない）、横に作った新しいリンクを名前の付け替えで重ねる（リンクが無くなる間を作らない）。
+fn replace_link(target: &Path, at: &Path) -> std::io::Result<()> {
+    if std::fs::read_link(at)? == target {
+        return Ok(());
+    }
+    let name = at
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let staged = at.with_file_name(format!(".{name}.{}.link", uuid::Uuid::new_v4()));
+    symlink(target, &staged)?;
+    // 置き換える先がリンクのままのときだけ重ねる（リンクでない物になっていたら触らない）。
+    let still_link = at
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_symlink());
+    let result = if still_link {
+        std::fs::rename(&staged, at)
+    } else {
+        Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists))
+    };
+    if result.is_err() {
+        let _ = std::fs::remove_file(&staged);
+    }
+    result
+}
+
+#[cfg(unix)]
+fn symlink(target: &Path, at: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, at)
+}
+
+#[cfg(not(unix))]
+fn symlink(_target: &Path, _at: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::other("シンボリックリンクを張れません"))
+}
+
+/// app-server を起こし、初めのあいさつ（`initialize`・`initialized`）を済ませます。
+async fn spawn(cli: &Path, home: Home, workspace: &Path, token: &str) -> Result<Io> {
+    let mut command = base_command(cli);
+    command
+        .arg("app-server")
+        .env("CODEX_HOME", &home.path)
+        .env(TOKEN_ENV, token)
+        .current_dir(workspace)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // unix では、手放したときにプロセスグループの見張りが止める（`claude_code::Job::command_with` と同じ）。
+        .kill_on_drop(cfg!(not(unix)));
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command
+        .spawn()
+        .map_err(|error| anyhow!("Codex CLI（app-server）を起動できません: {error}"))?;
+    let group = tools::ProcessGroupGuard::new(&child, cli.as_os_str());
+    let stderr = Arc::new(Mutex::new(Vec::new()));
+    if let Some(pipe) = child.stderr.take() {
+        tokio::spawn(keep_tail(pipe, stderr.clone()));
+    }
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("Codex CLI の出力を読めません。"))?;
+    let mut io = Io {
+        stdin: child.stdin.take(),
+        process: Some(Process {
+            _group: group,
+            child,
+        }),
+        lines: BufReader::new(stdout).lines(),
+        stderr,
+        next_id: 0,
+        _home: home._guard,
+    };
+    io.request(
+        "initialize",
+        json!({"clientInfo": {"name": CLIENT_NAME, "title": CLIENT_NAME, "version": env!("CARGO_PKG_VERSION")}}),
+    )
+    .await?;
+    io.send(&json!({"method": "initialized", "params": {}}))
+        .await?;
+    Ok(io)
+}
+
+impl Io {
+    async fn send(&mut self, message: &Value) -> Result<()> {
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| anyhow!("Codex CLI の入力が閉じています。"))?;
+        stdin.write_all(format!("{message}\n").as_bytes()).await?;
+        stdin.flush().await?;
+        Ok(())
+    }
+
+    /// 頼みを送り、その番号を返します（答えは呼んだ側が読む）。
+    async fn start_request(&mut self, method: &str, params: Value) -> Result<u64> {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(&json!({"id": id, "method": method, "params": params}))
+            .await?;
+        Ok(id)
+    }
+
+    /// 頼みを送り、その答えを待ちます（あいさつと会話の始まりだけ。待つ間の知らせは見送り、CLI からの頼みは断る）。
+    async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+        let id = self.start_request(method, params).await?;
+        loop {
+            let Some(message) = self.next_message().await? else {
+                return Err(self.ended(method));
+            };
+            if message.get("method").is_some() {
+                if message.get("id").is_some() {
+                    self.decline(&message).await?;
+                }
+                continue;
+            }
+            if message["id"] != json!(id) {
+                continue;
+            }
+            if let Some(error) = message.get("error") {
+                return Err(anyhow::Error::new(RpcFailure::Rejected {
+                    method: method.to_owned(),
+                    code: error["code"].as_i64(),
+                    message: error["message"].as_str().unwrap_or_default().to_owned(),
+                }));
+            }
+            return Ok(message["result"].clone());
+        }
+    }
+
+    async fn next_message(&mut self) -> Result<Option<Value>> {
+        loop {
+            let Some(line) = self.lines.next_line().await? else {
+                return Ok(None);
+            };
+            if let Ok(message) = serde_json::from_str::<Value>(&line) {
+                return Ok(Some(message));
+            }
+        }
+    }
+
+    /// CLI が終わってしまったときの失敗（標準エラーの終わりを添える）。
+    fn ended(&self, what: &str) -> anyhow::Error {
+        let detail = String::from_utf8_lossy(
+            &self
+                .stderr
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+        .trim()
+        .to_owned();
+        let mut message = format!("Codex CLI（app-server）が {what} の途中で終わりました。");
+        if !detail.is_empty() {
+            message.push('\n');
+            message.push_str(&tools::truncate_chars(&detail, ERROR_TAIL_CHARS));
+        }
+        anyhow!(explain(message))
+    }
+
+    /// CLI からの頼み（確認・質問・ツールの呼び出し）を断ります。確認と実行は tanacode-ex の MCP サーバーを通るので、
+    /// CLI の側では何も許さない。
+    async fn decline(&mut self, request: &Value) -> Result<()> {
+        self.send(&decline_reply(request)).await
+    }
+}
+
+/// CLI からの頼みに返す、断りの返事（確認は decline、質問は答え無し、MCP の問い合わせは decline、ほかは知らない頼み）。
+fn decline_reply(request: &Value) -> Value {
+    let id = request["id"].clone();
+    match request["method"].as_str().unwrap_or_default() {
+        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+            json!({"id": id, "result": {"decision": "decline"}})
+        }
+        "item/tool/requestUserInput" => json!({"id": id, "result": {"answers": {}}}),
+        "mcpServer/elicitation/request" => {
+            json!({"id": id, "result": {"action": "decline", "content": null}})
+        }
+        method => {
+            json!({"id": id, "error": {"code": METHOD_NOT_FOUND, "message": format!("{CLIENT_NAME} does not handle {method}")}})
+        }
+    }
+}
+
+/// app-server の項目（`ThreadItem`、camelCase）を、`codex exec --json` の項目（snake_case）の形に直します。
+/// 直した項目は `StreamState::item` が読む（会話と画面の出来事の作り方を 1 か所にする）。
+fn exec_item(item: &Value) -> Value {
+    let mut item = item.clone();
+    let kind = item["type"].as_str().unwrap_or_default().to_owned();
+    let exec = match kind.as_str() {
+        "agentMessage" => "agent_message",
+        "mcpToolCall" => "mcp_tool_call",
+        "webSearch" => "web_search",
+        "commandExecution" => "command_execution",
+        "fileChange" => "file_change",
+        "plan" => "todo_list",
+        "reasoning" => {
+            // 考えは、要約（summary）があればそれを、無ければ中身（content）を 1 つの文にする。
+            let join = |field: &str| {
+                item[field].as_array().map(|parts| {
+                    parts
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+            };
+            let text = join("summary")
+                .filter(|text| !text.trim().is_empty())
+                .or_else(|| join("content"))
+                .unwrap_or_default();
+            item["text"] = json!(text);
+            "reasoning"
+        }
+        // 自分の発言の写しと、会話の圧縮の知らせは使わない。
+        "userMessage" | "contextCompaction" => return Value::Null,
+        other => return json!({"type": format!("app/{other}"), "item": item}),
+    };
+    item["type"] = json!(exec);
+    item
+}
+
+/// 1 回の依頼の終わり方。
+enum TurnEnd {
+    Completed(Done),
+    /// 人が止めて、CLI がターンを終えた。
+    Interrupted(Option<String>),
+}
+
+/// 会話（thread）で依頼を 1 つ頼み、ターンの終わり（`turn/completed`）まで出来事を読みます。
+struct Turn<'a, 'b> {
+    io: &'b mut Io,
+    thread_id: &'b str,
+    label: &'a str,
+    /// 依頼するモデル（利用枠の上限で止まったとき、どの枠を待つかを決める）。
+    model: &'a str,
+    interrupts: Option<tokio::sync::watch::Receiver<u64>>,
+    handover: &'a Handover,
+}
+
+impl Turn<'_, '_> {
+    async fn run(
+        self,
+        input: Value,
+        effort: Option<&str>,
+        history: &mut Vec<Message>,
+        (tx, seen): (&crate::runtime::UiSender, &Seen),
+    ) -> Result<TurnEnd, Failure> {
+        let Self {
+            io,
+            thread_id,
+            label,
+            model,
+            mut interrupts,
+            handover,
+        } = self;
+        let fail = |error: anyhow::Error, started: bool| Failure { error, started };
+        let mut params = json!({"threadId": thread_id, "input": input});
+        if let Some(effort) = effort {
+            params["effort"] = json!(effort);
+        }
+        let start_id = io
+            .start_request("turn/start", params)
+            .await
+            .map_err(|error| fail(error, false))?;
+        let mut stream = StreamState::new(label);
+        stream.unknown = seen.clone();
+        stream.thread_id = Some(thread_id.to_owned());
+        let mut turn_id: Option<String> = None;
+        // 人が止めた。ターンの番号が分かったら（分かっていれば すぐ）CLI に止める頼みを送る。
+        let mut interrupted = false;
+        let mut interrupt_sent = false;
+        loop {
+            if interrupted
+                && !interrupt_sent
+                && let Some(turn) = turn_id.as_deref()
+            {
+                interrupt_sent = true;
+                let params = json!({"threadId": thread_id, "turnId": turn});
+                io.start_request("turn/interrupt", params)
+                    .await
+                    .map_err(|error| fail(error, stream.started))?;
+            }
+            let message = tokio::select! {
+                message = io.next_message() => message.map_err(|error| fail(error, stream.started))?,
+                changed = async {
+                    match interrupts.as_mut() {
+                        Some(receiver) => receiver.changed().await,
+                        None => std::future::pending().await,
+                    }
+                }, if !interrupted => {
+                    if changed.is_ok() {
+                        interrupted = true;
+                    } else {
+                        interrupts = None;
+                    }
+                    continue;
+                }
+            };
+            let Some(message) = message else {
+                return Err(fail(io.ended("依頼"), stream.started));
+            };
+            let method = message["method"].as_str();
+            match (method, message.get("id")) {
+                // CLI からの頼み。
+                (Some(_), Some(_)) => io
+                    .decline(&message)
+                    .await
+                    .map_err(|error| fail(error, stream.started))?,
+                // 頼みへの答え（`turn/start` の答えで、ターンの番号が分かる）。
+                (None, Some(id)) => {
+                    if *id == json!(start_id) {
+                        if let Some(error) = message.get("error") {
+                            let text = error["message"].as_str().unwrap_or_default();
+                            return Err(fail(
+                                anyhow!(explain(format!("Codex CLI が依頼を断りました: {text}"))),
+                                false,
+                            ));
+                        }
+                        // app-server が依頼を受け付けた。
+                        handover.taken();
+                        turn_id = message["result"]["turn"]["id"].as_str().map(str::to_owned);
+                    }
+                }
+                (Some(method), None) => {
+                    let params = &message["params"];
+                    match method {
+                        "turn/started" => {
+                            turn_id = turn_id
+                                .or_else(|| params["turn"]["id"].as_str().map(str::to_owned));
+                        }
+                        "item/started" | "item/completed" => {
+                            let item = exec_item(&params["item"]);
+                            if item.is_null() {
+                                continue;
+                            }
+                            if let Some(name) = item["type"]
+                                .as_str()
+                                .and_then(|kind| kind.strip_prefix("app/"))
+                            {
+                                stream.unknown(&format!("item/{name}"), &item["item"], tx);
+                                continue;
+                            }
+                            let done = method == "item/completed";
+                            if opens_output(&item, done) {
+                                handover.answering();
+                            }
+                            let before = history.len();
+                            stream.item(&item, done, history, tx);
+                            handover.recorded(history.get(before..).unwrap_or_default());
+                        }
+                        "turn/completed" => {
+                            let turn = &params["turn"];
+                            match turn["status"].as_str().unwrap_or_default() {
+                                "interrupted" => return Ok(TurnEnd::Interrupted(stream.thread_id)),
+                                "failed" => {
+                                    stream.usage_limited = is_usage_limit(&turn["error"]);
+                                    stream.cause = cause_of_info(&turn["error"]);
+                                    stream.fatal = Some(error_text(&turn["error"]["message"]));
+                                }
+                                // 止めたときにちょうど終わっていた（completed）なら、今までどおり答えとして足す。
+                                _ => {
+                                    handover.answering();
+                                    stream.completed = true;
+                                }
+                            }
+                            break;
+                        }
+                        "error" => {
+                            // 直して続ける失敗（willRetry）は補足の行に出すだけ。
+                            if params["willRetry"] == true {
+                                let text = params["error"]["message"].as_str().unwrap_or_default();
+                                let _ = tx.send(UiEvent::Aside(Aside::new(
+                                    AsideKind::Warning,
+                                    text,
+                                    "",
+                                )));
+                            } else {
+                                stream.usage_limited = is_usage_limit(&params["error"]);
+                                stream.cause = cause_of_info(&params["error"]);
+                                stream.fatal = Some(error_text(&params["error"]["message"]));
+                            }
+                        }
+                        method if KNOWN_NOTIFICATIONS.contains(&method) => {}
+                        method => stream.unknown(method, params, tx),
+                    }
+                }
+                (None, None) => {}
+            }
+        }
+        let started = stream.started;
+        if let Some(message) = stream.fatal.take() {
+            let error = if stream.usage_limited {
+                anyhow::Error::new(limit_hit(
+                    message,
+                    stream.thread_id.as_deref(),
+                    model,
+                    crate::store::now_secs(),
+                ))
+            } else {
+                super::refused(stream.cause, explain(message))
+            };
+            return Err(Failure { error, started });
+        }
+        let answer = stream.answer();
+        let ends_with_answer = matches!(
+            history.last(),
+            Some(Message::Assistant { calls, .. }) if calls.is_empty()
+        );
+        if !ends_with_answer {
+            history.push(Message::Assistant {
+                content: answer.clone(),
+                calls: Vec::new(),
+            });
+        }
+        let done = Done {
+            answer,
+            session_id: stream.thread_id,
+        };
+        Ok(if interrupted {
+            TurnEnd::Interrupted(done.session_id)
+        } else {
+            TurnEnd::Completed(done)
+        })
+    }
+}
+
+/// 依頼の文と添付の画像を、`turn/start` の入力にします。
+fn turn_input(prompt: &str, images: &[PathBuf]) -> Value {
+    let mut input = vec![json!({"type": "text", "text": prompt})];
+    input.extend(
+        images
+            .iter()
+            .map(|path| json!({"type": "localImage", "path": path})),
+    );
+    Value::Array(input)
+}
+
+/// 親の会話の依頼を、立ち上げたままの app-server で動かします（`OwnLoop::live` があるとき）。app-server を使えない
+/// CLI（起こせない・初めの頼みで形が合わない）なら、この依頼を `codex exec` の道でやり直します。
+pub(super) async fn run(connection: &Connection, model: &str, run: OwnLoop<'_>) -> Result<LoopEnd> {
+    let cli = resolve(connection).await?;
+    if unavailable(&cli) {
+        // 使えないと分かる前に、このエージェントで起こした app-server が残っていれば、標準入力を閉じて待つ形で閉じ、
+        // 止め終わってから exec を使う（同じ会話を app-server と exec の 2 つが書かないように）。
+        if let Some(slot) = run.live {
+            slot.settled().await;
+            if slot.is_open() {
+                super::close_live(slot, super::CloseCause::Changed);
+            }
+            slot.closed().await;
+        }
+        return exec(connection, model, run).await;
+    }
+    let OwnLoop {
+        workspace,
+        system,
+        label,
+        history,
+        images,
+        tools,
+        tx,
+        requests,
+        mut session,
+        context,
+        live,
+        handover,
+    } = run;
+    let Some(slot) = live else {
+        return Err(anyhow!("立ち上げたままの置き場がありません。"));
+    };
+    let Some(prompt) = history
+        .last()
+        .and_then(Message::user_text)
+        .map(str::to_owned)
+    else {
+        return Err(anyhow!("依頼がありません。"));
+    };
+    let earlier = history.len() - 1;
+    let seen = Seen::default();
+    let resume = session.as_deref().and_then(|id| id.clone());
+    let print = fingerprint(&cli, model, workspace, system, tools, connection);
+    let effort = connection.effort.as_deref();
+    // 起こしている途中・止めている途中なら、その終わりを待つ（`claude_code::run` と同じ）。
+    slot.settled().await;
+    let (held, epoch) = slot.take();
+    let held = match held {
+        Some(LiveProcess::Codex(mut process)) => match process.fits(print, resume.as_deref()) {
+            Ok(()) => Some(process),
+            Err(cause) => {
+                slot.note_closed(cause);
+                stop_and_wait(LiveProcess::Codex(process)).await;
+                None
+            }
+        },
+        Some(other) => {
+            slot.note_closed(super::CloseCause::Changed);
+            stop_and_wait(other).await;
+            None
+        }
+        None => None,
+    };
+    let interrupts = Some(slot.watch_interrupts());
+    if let Some(mut process) = held {
+        process.server.set_requests(requests.clone());
+        if let Some(aside) = process.note.take() {
+            let _ = tx.send(UiEvent::Aside(aside));
+        }
+        let image_paths = write_images(&process.files, images)?;
+        // 手でオンラインにして新しく始めた空の会話なら、これまでの記録を添える。
+        let first = compose(handover, &history[..earlier], &prompt, !process.blank);
+        let thread = process.thread_id.clone().unwrap_or_default();
+        let turn = Turn {
+            io: &mut process.io,
+            thread_id: &thread,
+            label,
+            model,
+            interrupts: interrupts.clone(),
+            handover,
+        };
+        match turn
+            .run(
+                turn_input(&first, &image_paths),
+                effort,
+                history,
+                (tx, &seen),
+            )
+            .await
+        {
+            Ok(end) => {
+                process.blank = false;
+                slot.put(LiveProcess::Codex(process), epoch);
+                return Ok(end_of(end, &mut session, context));
+            }
+            Err(failure) if !failure.started => {
+                slot.note_closed(super::CloseCause::Died);
+                stop_and_wait(LiveProcess::Codex(process)).await;
+            }
+            Err(failure) => {
+                forget(&mut session);
+                return Err(failure.error);
+            }
+        }
+    }
+    let server = mcp_server::start(
+        tools,
+        requests.clone(),
+        super::tool_files(crate::ProviderKind::Codex),
+    )
+    .await?;
+    let files = PrivateDir::create()?;
+    let image_paths = write_images(&files, images)?;
+    let settings = ThreadSettings {
+        workspace,
+        model,
+        instructions: developer_instructions(system),
+        config: config_overrides(&server, connection.builtins.web_search, effort),
+        persist: true,
+    };
+    // 起こして、続いている会話があれば付ける（付けられなければ新しく始める）。起こせない・初めの頼みで形が合わないなら、
+    // app-server を使えない CLI として覚え、この依頼を `codex exec` の道でやり直す（理由は補足の行に出す）。
+    // 専用の CODEX_HOME を用意できない・設定が原因で会話を始められないのは、この依頼だけの失敗にする。
+    // この置き場の app-server はもう取り出して止めてある（`take`）ので、ほかに閉じる物は無い。
+    let (mut io, opened, blocked) =
+        match start(&cli, workspace, &server.token, &settings, resume.as_deref()).await {
+            Ok(started) => started,
+            Err(StartError::Request(error)) => return Err(error),
+            Err(StartError::Server(error)) => {
+                mark_unavailable(&cli);
+                let _ = tx.send(UiEvent::Aside(fallback_aside(&error)));
+                drop(server);
+                // exec の依頼では止める見張りを持たない（持ったままだと、止めたときに Runtime が CLI の中で止まるのを待つ）。
+                drop(interrupts);
+                let run = OwnLoop {
+                    workspace,
+                    system,
+                    label,
+                    history,
+                    images,
+                    tools,
+                    tx,
+                    requests,
+                    session,
+                    context,
+                    live: None,
+                    handover,
+                };
+                return exec(connection, model, run).await;
+            }
+        };
+    if let Some(aside) = blocked_aside(&blocked) {
+        let _ = tx.send(UiEvent::Aside(aside));
+    }
+    let (mut thread, mut resumed) = match opened {
+        Opened::Resumed(thread) => (thread, true),
+        Opened::Fresh(thread) => (thread, false),
+    };
+    loop {
+        // 新しく始めた会話には、これまでの記録を添える（CLI 側の会話には、こちらの会話が無い）。
+        let input = compose(handover, &history[..earlier], &prompt, resumed);
+        if let Some(slot) = session.as_deref_mut() {
+            *slot = Some(thread.clone());
+        }
+        let turn = Turn {
+            io: &mut io,
+            thread_id: &thread,
+            label,
+            model,
+            interrupts: interrupts.clone(),
+            handover,
+        };
+        match turn
+            .run(
+                turn_input(&input, &image_paths),
+                effort,
+                history,
+                (tx, &seen),
+            )
+            .await
+        {
+            Ok(end) => {
+                slot.put(
+                    LiveProcess::Codex(Live {
+                        io,
+                        server,
+                        files,
+                        fingerprint: print,
+                        thread_id: Some(thread),
+                        blank: false,
+                        note: None,
+                    }),
+                    epoch,
+                );
+                return Ok(end_of(end, &mut session, context));
+            }
+            // 付けた会話で、何も出ないうちに失敗した（CLI 側の会話が壊れているなど）。新しく始めて記録を添える
+            // （`codex::run` の exec の道と同じ）。
+            Err(failure) if resumed && !failure.started => {
+                forget(&mut session);
+                history.truncate(earlier + 1);
+                thread = open_thread(&mut io, &settings, None).await?;
+                resumed = false;
+            }
+            Err(failure) => {
+                forget(&mut session);
+                return Err(failure.error);
+            }
+        }
+    }
+}
+
+/// 会話の開き方。
+enum Opened {
+    /// 続いている会話に付けた。
+    Resumed(String),
+    /// 新しく始めた（続ける会話が無い・付けられなかった）。
+    Fresh(String),
+}
+
+/// 起こして会話を開くまでに失敗したところ。
+enum StartError {
+    /// この依頼だけの失敗。専用の `CODEX_HOME` を用意できなかった（手元のファイルの失敗）・`thread/start` を設定が原因で
+    /// 断られた（モデルなど）。app-server は使えるかもしれない。
+    Request(anyhow::Error),
+    /// app-server が起きない・`initialize` に失敗した・`thread/start` で話し方が合わない（知らない頼み・解けない答え）。
+    /// この CLI は app-server を使えない。
+    Server(anyhow::Error),
+}
+
+/// app-server を起こし、会話を開きます（`resume` があれば付け、付けられなければ新しく始める）。リンクにできなかった物の
+/// 名前も返します。
+async fn start(
+    cli: &Path,
+    workspace: &Path,
+    token: &str,
+    settings: &ThreadSettings<'_>,
+    resume: Option<&str>,
+) -> Result<(Io, Opened, Vec<&'static str>), StartError> {
+    let home = dedicated_home().map_err(StartError::Request)?;
+    let blocked = home.blocked.clone();
+    let mut io = spawn(cli, home, workspace, token)
+        .await
+        .map_err(StartError::Server)?;
+    if let Some(id) = resume
+        && let Ok(thread) = open_thread(&mut io, settings, Some(id)).await
+    {
+        return Ok((io, Opened::Resumed(thread), blocked));
+    }
+    let thread = open_thread(&mut io, settings, None)
+        .await
+        .map_err(classify_open_failure)?;
+    Ok((io, Opened::Fresh(thread), blocked))
+}
+
+/// 専用の `CODEX_HOME` でリンクにできなかった物を伝える、会話の補足の行。
+fn blocked_aside(blocked: &[&str]) -> Option<Aside> {
+    (!blocked.is_empty()).then(|| {
+        Aside::new(
+            AsideKind::Warning,
+            &crate::locale::text("codex_home_not_linked"),
+            &blocked.join(", "),
+        )
+    })
+}
+
+/// この依頼を `codex exec` の道で動かします（app-server を使えない CLI のとき）。立ち上げたままにはしない。
+async fn exec(connection: &Connection, model: &str, run: OwnLoop<'_>) -> Result<LoopEnd> {
+    super::codex::run(connection, model, OwnLoop { live: None, ..run })
+        .await
+        .map(LoopEnd::Answered)
+}
+
+/// 会話を始める（`resume` があれば付ける）。会話の ID を返します。
+async fn open_thread(
+    io: &mut Io,
+    settings: &ThreadSettings<'_>,
+    resume: Option<&str>,
+) -> Result<String> {
+    let method = if resume.is_some() {
+        "thread/resume"
+    } else {
+        "thread/start"
+    };
+    let result = io.request(method, settings.params(resume)).await?;
+    result["thread"]["id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow::Error::new(RpcFailure::Malformed(method.to_owned())))
+}
+
+/// app-server の頼みの失敗のうち、答えが届いたもの（判定は型で行い、文は画面に出すだけ）。
+#[derive(Debug)]
+enum RpcFailure {
+    /// 頼みを断られた（JSON-RPC の `error`）。
+    Rejected {
+        method: String,
+        code: Option<i64>,
+        message: String,
+    },
+    /// 答えの形が解けない（会話の ID が無いなど）。
+    Malformed(String),
+}
+
+impl RpcFailure {
+    /// 話し方が合わない失敗か（知らない頼み・解けない答え）。設定が原因の断り（モデルなど）は違う。
+    fn is_protocol_mismatch(&self) -> bool {
+        match self {
+            Self::Rejected { code, .. } => *code == Some(METHOD_NOT_FOUND),
+            Self::Malformed(_) => true,
+        }
+    }
+}
+
+impl std::fmt::Display for RpcFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rejected {
+                method, message, ..
+            } => write!(f, "Codex CLI が {method} を断りました: {message}"),
+            Self::Malformed(method) => {
+                write!(f, "Codex CLI の {method} の答えを読めませんでした。")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RpcFailure {}
+
+/// 会話を始める頼み（`thread/start`）の失敗を分けます。話し方が合わないなら app-server を使えない CLI、
+/// ほかの断り（モデルなど設定が原因）や途中で終わったのは、この依頼だけの失敗。
+fn classify_open_failure(error: anyhow::Error) -> StartError {
+    let mismatch = error
+        .downcast_ref::<RpcFailure>()
+        .is_some_and(RpcFailure::is_protocol_mismatch);
+    if mismatch {
+        StartError::Server(error)
+    } else {
+        StartError::Request(error)
+    }
+}
+
+fn end_of(
+    end: TurnEnd,
+    session: &mut Option<&mut Option<String>>,
+    context: Option<&ContextReport>,
+) -> LoopEnd {
+    match end {
+        TurnEnd::Completed(done) => LoopEnd::Answered(finish(done, session, context)),
+        TurnEnd::Interrupted(thread) => {
+            if let (Some(slot), Some(thread)) = (session.as_deref_mut(), thread) {
+                *slot = Some(thread);
+            }
+            LoopEnd::Interrupted
+        }
+    }
+}
+
+fn forget(session: &mut Option<&mut Option<String>>) {
+    if let Some(slot) = session {
+        **slot = None;
+    }
+}
+
+/// 使えなくなった CLI を止め、終わるまで待ちます（同じ会話を 2 つの CLI が書かないように）。
+async fn stop_and_wait(process: LiveProcess) {
+    let _ = tokio::task::spawn_blocking(move || process.shutdown()).await;
+}
+
+/// 依頼を待たずに app-server を起こし、会話を始めて（続いている会話があれば付けて）置き場に置きます（手でオンラインにしたとき）。
+pub(super) async fn warm_up(
+    connection: &Connection,
+    model: &str,
+    warm: super::WarmUp<'_>,
+) -> Result<()> {
+    let super::WarmUp {
+        workspace,
+        system,
+        tools,
+        session,
+        ticket,
+        ..
+    } = warm;
+    finish_warm(
+        connection,
+        model,
+        (workspace, system, tools),
+        session,
+        ticket,
+    )
+    .await
+}
+
+async fn finish_warm(
+    connection: &Connection,
+    model: &str,
+    (workspace, system, tools): (&Path, &str, &[Value]),
+    session: Option<&str>,
+    ticket: WarmTicket,
+) -> Result<()> {
+    // 前の CLI を止めている途中なら、止め終わるのを待つ。
+    ticket.slot().closed().await;
+    let cli = resolve(connection).await?;
+    // app-server を使えない CLI は立ち上げたままにできない（依頼は exec の道で、そのたびに起こす）。
+    if unavailable(&cli) {
+        return Err(anyhow!(crate::locale::text("codex_app_server_unavailable")));
+    }
+    let print = fingerprint(&cli, model, workspace, system, tools, connection);
+    // ツールの受け口は、依頼のたびに差し替える（それまでの受け口は何も受けない）。
+    let (requests, _) = tokio::sync::mpsc::channel(1);
+    let server = mcp_server::start(
+        tools,
+        requests,
+        super::tool_files(crate::ProviderKind::Codex),
+    )
+    .await?;
+    let files = PrivateDir::create()?;
+    let settings = ThreadSettings {
+        workspace,
+        model,
+        instructions: developer_instructions(system),
+        config: config_overrides(
+            &server,
+            connection.builtins.web_search,
+            connection.effort.as_deref(),
+        ),
+        persist: true,
+    };
+    // 続いている会話があれば付ける。無い・付けられなければ新しい会話を始めて待たせる（最初の依頼に、これまでの記録を
+    // 添える）。起こせない・初めの頼みで形が合わないなら、app-server を使えない CLI として覚える（次の依頼は exec の道）。
+    let (io, opened, blocked) =
+        match start(&cli, workspace, &server.token, &settings, session).await {
+            Ok(started) => started,
+            Err(StartError::Request(error)) => return Err(error),
+            Err(StartError::Server(error)) => {
+                mark_unavailable(&cli);
+                return Err(anyhow!(
+                    "{}: {error:#}",
+                    crate::locale::text("codex_app_server_fallback")
+                ));
+            }
+        };
+    let (thread, blank) = match opened {
+        Opened::Resumed(thread) => (thread, false),
+        Opened::Fresh(thread) => (thread, true),
+    };
+    // 起こしている間に閉じられていたら、置かずに閉じる（札が見分ける）。
+    ticket.finish(LiveProcess::Codex(Live {
+        io,
+        server,
+        files,
+        fingerprint: print,
+        thread_id: Some(thread),
+        blank,
+        // 起こしたときには会話の行が無いので、最初の依頼で出す。
+        note: blocked_aside(&blocked),
+    }));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_server_の項目を_exec_の項目の形に直す() {
+        let message = exec_item(&json!({"type": "agentMessage", "id": "m1", "text": "はい"}));
+        assert_eq!(message["type"], "agent_message");
+        assert_eq!(message["text"], "はい");
+        let call = exec_item(
+            &json!({"type": "mcpToolCall", "id": "c1", "server": "tanacode",
+            "tool": "read_workspace_file", "status": "completed", "arguments": {"path": "a"},
+            "result": {"content": [{"type": "text", "text": "中身"}]}}),
+        );
+        assert_eq!(call["type"], "mcp_tool_call");
+        assert_eq!(call["result"]["content"][0]["text"], "中身");
+        // 考えは要約を、無ければ中身を 1 つの文にする。
+        let summary = exec_item(
+            &json!({"type": "reasoning", "id": "r1", "summary": ["a", "b"], "content": ["c"]}),
+        );
+        assert_eq!(summary["text"], "a\nb");
+        let content =
+            exec_item(&json!({"type": "reasoning", "id": "r2", "summary": [], "content": ["c"]}));
+        assert_eq!(content["text"], "c");
+        // 自分の発言の写しは使わず、知らない項目は補足の行に出せる形にする。
+        assert!(exec_item(&json!({"type": "userMessage", "id": "u1"})).is_null());
+        let unknown = exec_item(&json!({"type": "imageGeneration", "id": "g1"}));
+        assert_eq!(unknown["type"], "app/imageGeneration");
+    }
+
+    #[test]
+    fn cli_からの頼みはすべて断る() {
+        let approval =
+            decline_reply(&json!({"id": 3, "method": "item/commandExecution/requestApproval"}));
+        assert_eq!(
+            approval,
+            json!({"id": 3, "result": {"decision": "decline"}})
+        );
+        let file = decline_reply(&json!({"id": 4, "method": "item/fileChange/requestApproval"}));
+        assert_eq!(file["result"]["decision"], "decline");
+        let question = decline_reply(&json!({"id": 5, "method": "item/tool/requestUserInput"}));
+        assert_eq!(question["result"], json!({"answers": {}}));
+        let elicitation =
+            decline_reply(&json!({"id": 6, "method": "mcpServer/elicitation/request"}));
+        assert_eq!(elicitation["result"]["action"], "decline");
+        let other = decline_reply(&json!({"id": 7, "method": "item/tool/call"}));
+        assert_eq!(other["error"]["code"], METHOD_NOT_FOUND);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn 専用の_codex_home_はログインと会話の記録だけを利用者の置き場へつなぎ_設定はつながない() {
+        let user = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().join(HOME_DIR);
+        std::fs::write(user.path().join("auth.json"), "{}").unwrap();
+        std::fs::write(user.path().join("config.toml"), "[mcp_servers.x]").unwrap();
+        std::fs::create_dir(user.path().join("rules")).unwrap();
+        std::fs::create_dir(user.path().join("sessions")).unwrap();
+        prepare_home(&home, Some(user.path())).unwrap();
+        assert_eq!(
+            std::fs::read_link(home.join("auth.json")).unwrap(),
+            user.path().join("auth.json")
+        );
+        assert_eq!(
+            std::fs::read_link(home.join("sessions")).unwrap(),
+            user.path().join("sessions")
+        );
+        // 無かった会話の記録のフォルダは、利用者の側に空で作ってからつなぐ。
+        assert!(user.path().join("archived_sessions").is_dir());
+        assert!(home.join("archived_sessions").is_dir());
+        assert!(!home.join("config.toml").exists());
+        assert!(!home.join("rules").exists());
+        // 利用者の置き場は書き換えない。
+        assert_eq!(
+            std::fs::read_to_string(user.path().join("auth.json")).unwrap(),
+            "{}"
+        );
+        // 2 回目は何もしない。前の先へのリンクは張り直し、リンクでない物には触らない。
+        prepare_home(&home, Some(user.path())).unwrap();
+        let other = tempfile::tempdir().unwrap();
+        std::fs::create_dir(other.path().join("sessions")).unwrap();
+        std::fs::remove_file(home.join("archived_sessions")).unwrap();
+        std::fs::create_dir(home.join("archived_sessions")).unwrap();
+        // リンクにできなかった物は、名前を返す（補足の行で知らせる）。
+        assert_eq!(
+            prepare_home(&home, Some(other.path())).unwrap(),
+            ["archived_sessions"]
+        );
+        assert_eq!(
+            std::fs::read_link(home.join("sessions")).unwrap(),
+            other.path().join("sessions")
+        );
+        assert!(std::fs::read_link(home.join("archived_sessions")).is_err());
+        // 利用者の置き場が分からなければ、フォルダだけ作る。
+        let lone = tempfile::tempdir().unwrap();
+        prepare_home(&lone.path().join(HOME_DIR), None).unwrap();
+        assert_eq!(
+            std::fs::read_dir(lone.path().join(HOME_DIR))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn 専用の_codex_home_を同時に用意しても_どちらも通りリンクが揃う() {
+        /// 同時に用意する依頼の数と、それぞれが用意する回数。
+        const TASKS: usize = 4;
+        const ROUNDS: usize = 50;
+        let user = tempfile::tempdir().unwrap();
+        std::fs::write(user.path().join("auth.json"), "{}").unwrap();
+        for round in 0..ROUNDS {
+            let home = tempfile::tempdir().unwrap();
+            let home = home.path().join(format!("{HOME_DIR}-{round}"));
+            let barrier = std::sync::Barrier::new(TASKS);
+            std::thread::scope(|scope| {
+                let workers: Vec<_> = (0..TASKS)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            barrier.wait();
+                            prepare_home(&home, Some(user.path()))
+                        })
+                    })
+                    .collect();
+                for worker in workers {
+                    assert_eq!(worker.join().unwrap().unwrap(), Vec::<&str>::new());
+                }
+            });
+            for name in SHARED_FILES.iter().chain(SHARED_DIRS.iter()) {
+                assert_eq!(
+                    std::fs::read_link(home.join(name)).unwrap(),
+                    user.path().join(name)
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn 前の先へのリンクを同時に張り直しても_どちらも通り新しい先に揃い_仮のリンクを残さない() {
+        /// 同時に張り直す依頼の数と、それを繰り返す回数。
+        const TASKS: usize = 4;
+        const ROUNDS: usize = 50;
+        let old = tempfile::tempdir().unwrap();
+        let new = tempfile::tempdir().unwrap();
+        for round in 0..ROUNDS {
+            let home = tempfile::tempdir().unwrap();
+            let home = home.path().join(format!("{HOME_DIR}-{round}"));
+            prepare_home(&home, Some(old.path())).unwrap();
+            let barrier = std::sync::Barrier::new(TASKS);
+            std::thread::scope(|scope| {
+                let workers: Vec<_> = (0..TASKS)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            barrier.wait();
+                            prepare_home(&home, Some(new.path()))
+                        })
+                    })
+                    .collect();
+                for worker in workers {
+                    assert_eq!(worker.join().unwrap().unwrap(), Vec::<&str>::new());
+                }
+            });
+            for name in SHARED_FILES.iter().chain(SHARED_DIRS.iter()) {
+                assert_eq!(
+                    std::fs::read_link(home.join(name)).unwrap(),
+                    new.path().join(name)
+                );
+            }
+            // 置き換えに使った仮のリンクは残っていない。
+            let names: Vec<_> = std::fs::read_dir(&home)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(
+                names.len(),
+                SHARED_FILES.len() + SHARED_DIRS.len(),
+                "{names:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn 利用者の会話の記録が壊れたリンクなら_用意の失敗として返す() {
+        let user = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(user.path().join("missing"), user.path().join("sessions"))
+            .unwrap();
+        let error = prepare_home(&home.path().join(HOME_DIR), Some(user.path())).unwrap_err();
+        assert!(format!("{error:#}").contains("sessions"), "{error:#}");
+        // 利用者の壊れたリンクには触らない。
+        assert!(std::fs::read_link(user.path().join("sessions")).is_ok());
+    }
+
+    #[test]
+    fn 会話の設定は内蔵のツールを切り_読み取り専用で_確認せず_記録の残し方を選ぶ() {
+        let settings = ThreadSettings {
+            workspace: Path::new("/tmp/work"),
+            model: "gpt-5.5-codex",
+            instructions: "指示".to_owned(),
+            config: json!({"features.shell_tool": false}),
+            persist: false,
+        };
+        let start = settings.params(None);
+        assert_eq!(start["sandbox"], "read-only");
+        assert_eq!(start["approvalPolicy"], "never");
+        assert_eq!(start["model"], "gpt-5.5-codex");
+        assert_eq!(start["ephemeral"], true);
+        assert!(start.get("threadId").is_none());
+        let resume = settings.params(Some("thr-1"));
+        assert_eq!(resume["threadId"], "thr-1");
+        assert!(resume.get("ephemeral").is_none());
+        let default = ThreadSettings {
+            model: DEFAULT_MODEL,
+            ..settings
+        };
+        assert!(default.params(None).get("model").is_none());
+    }
+}

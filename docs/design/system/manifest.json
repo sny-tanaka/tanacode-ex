@@ -1,0 +1,311 @@
+{
+  "manifestVersion": 3,
+  "name": "tanacode-ex",
+  "namespace": "TX",
+  "files": [
+    "components/ActivityBar/README.md",
+    "components/AgentTurn/README.md",
+    "components/Avatar/README.md",
+    "components/AwaitCard/README.md",
+    "components/Banner/README.md",
+    "components/Button/README.md",
+    "components/Card/README.md",
+    "components/Choice/README.md",
+    "components/Composer/README.md",
+    "components/ComposerTray/README.md",
+    "components/Dialog/README.md",
+    "components/DialogAgentEdit/README.md",
+    "components/DialogChannelCreate/README.md",
+    "components/DialogConfirm/README.md",
+    "components/EmptyState/README.md",
+    "components/EventRow/README.md",
+    "components/Gauge/README.md",
+    "components/GridPicker/README.md",
+    "components/Header/README.md",
+    "components/IconButton/README.md",
+    "components/IconSet/README.md",
+    "components/Indicator/README.md",
+    "components/ListHeader/README.md",
+    "components/ListRow/README.md",
+    "components/Markdown/README.md",
+    "components/MasterLogCard/README.md",
+    "components/Menu/README.md",
+    "components/ModelPicker/README.md",
+    "components/NeonGradient/README.md",
+    "components/Notification/README.md",
+    "components/Popover/README.md",
+    "components/Post/README.md",
+    "components/ScreenAgent/README.md",
+    "components/ScreenChannel/README.md",
+    "components/ScreenThread/README.md",
+    "components/Segmented/README.md",
+    "components/Select/README.md",
+    "components/Skeleton/README.md",
+    "components/States/README.md",
+    "components/Stepper/README.md",
+    "components/Suggestions/README.md",
+    "components/Surfaces/README.md",
+    "components/Tabs/README.md",
+    "components/TextField/README.md",
+    "components/Toast/README.md",
+    "components/ToggleButton/README.md",
+    "components/ToolCard/README.md",
+    "components/Tooltip/README.md",
+    "components/WorkflowGraph/README.md",
+    "components/bundle.css",
+    "components/bundle.js",
+    "guide/1-replace.md",
+    "guide/2-icons.md",
+    "guide/3-answers.md",
+    "tokens.css"
+  ],
+  "libraries": [],
+  "components": [
+    {
+      "name": "Surfaces",
+      "group": "基礎",
+      "summary": "面は 0〜4 の 5 段で重ね、段ごとに地・枠・影を 1 つに決める。"
+    },
+    {
+      "name": "NeonGradient",
+      "group": "基礎",
+      "summary": "ネオンのグラデーション（橙 → 紫 → 青）は「エージェントが動いている」と「いまフォーカスしている」の 2 つの意味の場所だけに使う。"
+    },
+    {
+      "name": "IconSet",
+      "group": "基礎",
+      "summary": "アイコンは tanacode の自作の線画（24 の方眼・線の端と角は丸）をそのまま使い、大きさは 12・14・16・22 の 4 段だけにする。"
+    },
+    {
+      "name": "Button",
+      "group": "操作",
+      "summary": "アイコン＋文字のボタン。色合いは 主・ふつう・控えめ・危ない の 4 つ、大きさは 中 28・大 32 の 2 つ。文字だけのボタンは作らない。"
+    },
+    {
+      "name": "IconButton",
+      "group": "操作",
+      "summary": "アイコンだけのボタン。大きさは 小 20・中 28・大 32 の 3 つで、色合いは 控えめ・枠付き・主・中断・浮かぶ の 5 つ。"
+    },
+    {
+      "name": "ToggleButton",
+      "group": "操作",
+      "summary": "押すたびに入・切が替わるボタン。欄の中に置く 22 と、見出しの帯に置く 28 の 2 つ。"
+    },
+    {
+      "name": "TextField",
+      "group": "入力",
+      "summary": "1 行・複数行・検索・パス・URL・数値・その場の名前の 7 つの型を、同じ箱（高さ 28・BG_INPUT・BORDER_STRONG・r-sm）で作る。フォームの 1 項目は「ラベル＋欄＋補足＋エラー」。"
+    },
+    {
+      "name": "Composer",
+      "group": "入力",
+      "summary": "チャットの入力欄は 1 つの型にし、チャンネル・スレッド・エージェントで出す道具だけを出し入れする。"
+    },
+    {
+      "name": "ComposerTray",
+      "group": "入力",
+      "summary": "入力欄の上に積むもの（答えを待つカード・予約・行へのコメント・フォルダのチップ）の積み方。"
+    },
+    {
+      "name": "Select",
+      "group": "選択",
+      "summary": "ドロップダウン。閉じた形は入力欄と同じ箱で、選ぶ項目には必ずアイコンを付ける。"
+    },
+    {
+      "name": "ModelPicker",
+      "group": "選択",
+      "summary": "「接続 → モデル → エフォート」の階層を、1 本の欄と 3 列のポップオーバーで選ぶ。"
+    },
+    {
+      "name": "Choice",
+      "group": "選択",
+      "summary": "チェック（複数選択）とラジオ（1 つ選ぶ）。スイッチは作らず、入・切はすべてチェックにする。"
+    },
+    {
+      "name": "Segmented",
+      "group": "選択",
+      "summary": "2〜4 の中から 1 つをその場で切り替える。5 つ以上はセレクト。"
+    },
+    {
+      "name": "Stepper",
+      "group": "選択",
+      "summary": "人数などの小さな数を 1 ずつ増減する。"
+    },
+    {
+      "name": "GridPicker",
+      "group": "選択",
+      "summary": "格子から 1 つ選ぶ（スタンプ・アバター）。"
+    },
+    {
+      "name": "Menu",
+      "group": "浮く面",
+      "summary": "右クリックとボタンから開くメニュー。行は「アイコン 14・名前 13・右の印」で、文字だけの行は作らない。"
+    },
+    {
+      "name": "Popover",
+      "group": "浮く面",
+      "summary": "ボタンから開き、中に部品（ボタン・入力欄・格子）を置く浮いた面。"
+    },
+    {
+      "name": "Suggestions",
+      "group": "浮く面",
+      "summary": "入力欄の @（メンバー・ファイル）と /（コマンド）の補完の一覧。"
+    },
+    {
+      "name": "Tooltip",
+      "group": "浮く面",
+      "summary": "乗せたときの短い説明（1 行）と、くわしい表示（数行・表）の 2 種。"
+    },
+    {
+      "name": "Dialog",
+      "group": "ダイアログ",
+      "summary": "ダイアログは 5 つの型と 4 段の幅で作る。すべてモーダル（後ろを暗くする）にそろえる。"
+    },
+    {
+      "name": "ListRow",
+      "group": "一覧",
+      "summary": "一覧の行。左（アイコンかアバター）・中（題と副題）・右（印 → 乗せると操作）の 3 つの場所で組む。"
+    },
+    {
+      "name": "ListHeader",
+      "group": "一覧",
+      "summary": "一覧の見出し。大文字・字間の形をやめ、12 600 TEXT_SECONDARY にする。"
+    },
+    {
+      "name": "Tabs",
+      "group": "移動",
+      "summary": "エディタ・ターミナル・ブラウザのタブを 1 つの型にする。"
+    },
+    {
+      "name": "ActivityBar",
+      "group": "移動",
+      "summary": "右ペインの左端の縦のアイコンバー（幅 44）。持ち主ごとに 3 つのまとまりに分ける。"
+    },
+    {
+      "name": "Header",
+      "group": "移動",
+      "summary": "見出しは 列・パネル・区切り・項目のラベル の 4 段。"
+    },
+    {
+      "name": "Card",
+      "group": "会話",
+      "summary": "会話の中のカードは 1 つの骨格にし、種類の違いは「見出しのアイコンと色」と「枠の色」だけで出す。"
+    },
+    {
+      "name": "AwaitCard",
+      "group": "会話",
+      "summary": "人の答えを待つカード 5 種。骨格は Card、枠は WARN、右上に脈打つ点と「返事を待っています」。"
+    },
+    {
+      "name": "MasterLogCard",
+      "group": "会話",
+      "summary": "チャンネルマスターがメンバーの確認に答えた記録。メンバーの 1 ターンに 1 枚。骨格は Card（情報の枠 BORDER_STRONG）。行は 1 件 2 行（何に／どう答えたか＋理由）。"
+    },
+    {
+      "name": "ToolCard",
+      "group": "会話",
+      "summary": "ツールのカードは「エージェントの作業の記録」。地を BG_PANEL にして、人に宛てたカードより一段静かにする。"
+    },
+    {
+      "name": "Post",
+      "group": "会話",
+      "summary": "チャンネルとスレッドの投稿の行。型は ふつう・まとめた続き・編集中・削除済み の 4 つ（システムの出来事は EventRow）。画面の言語でない投稿には翻訳の操作を付ける。"
+    },
+    {
+      "name": "EventRow",
+      "group": "会話",
+      "summary": "チャンネルでの出来事とシステムの知らせを、カードではなく 1 行で出す。"
+    },
+    {
+      "name": "AgentTurn",
+      "group": "会話",
+      "summary": "エージェントとの 1 対 1 の会話の部品（人の発言・エージェントの返事・作業中の行・始めの画面）。画面の言語でない返事には翻訳の操作を付ける。"
+    },
+    {
+      "name": "Markdown",
+      "group": "会話",
+      "summary": "会話の本文の部品と余白。"
+    },
+    {
+      "name": "Indicator",
+      "group": "状態",
+      "summary": "点・数の印・タグ・ぐるぐる・アバターの角。色の意味は README の「状態の色」の表に従う。"
+    },
+    {
+      "name": "Gauge",
+      "group": "状態",
+      "summary": "ゲージは棒を基本にし、左下の利用枠だけ輪にする（枠の数がアカウントごとに違い、全部を並べるため）。"
+    },
+    {
+      "name": "Toast",
+      "group": "状態",
+      "summary": "成功・失敗を数秒だけ出す知らせ（新しく作る）。今ステータスバーの 1 行に流している知らせは、ほとんどこれにする。"
+    },
+    {
+      "name": "Notification",
+      "group": "状態",
+      "summary": "右下の知らせ。押すとその場所へ移る（メンション・スタンプ・確認待ち）。"
+    },
+    {
+      "name": "Banner",
+      "group": "状態",
+      "summary": "その場所で答えを待つ帯と、エージェントの動きを知らせる帯（答えを待たない・時間で消える）。場所ごとにばらばらだった形（ウォークスルー・ブラウザの頼み・HTTP の認証・1Password の提案・エディタの衝突・ブラウザの「操作中」）を 1 つにする。"
+    },
+    {
+      "name": "EmptyState",
+      "group": "状態",
+      "summary": "空・読み込み中・エラーは「アイコン・1 文・次にできる操作」の共通の型にする（灰色の文 1 行をやめる）。"
+    },
+    {
+      "name": "Avatar",
+      "group": "状態",
+      "summary": "アバターは 6 段。人は丸、エージェントは角丸の四角にして、形で見分ける。"
+    },
+    {
+      "name": "WorkflowGraph",
+      "group": "状態",
+      "summary": "ワークフローの図。段を左から右へ列に並べ、エージェントを箱にして縦に積み、列と列を線でつなぐ（タスクのパネルでワークフローのカードを開いたとき）。"
+    },
+    {
+      "name": "Skeleton",
+      "group": "画面",
+      "summary": "窓の骨組みと、窓が狭いときに閉じる順。"
+    },
+    {
+      "name": "ScreenChannel",
+      "group": "画面",
+      "summary": "チャンネルの画面。タイトルバー・左の列・チャンネル・アイコンバー・概要・エディタ・ステータスバーを、このシステムの部品だけで組んだモック。"
+    },
+    {
+      "name": "ScreenThread",
+      "group": "画面",
+      "summary": "スレッドを開いた画面。スレッドは会話の列の右に 360 で分かれて開き、場所が足りないので中央を閉じている。"
+    },
+    {
+      "name": "ScreenAgent",
+      "group": "画面",
+      "summary": "エージェントの会話。左の列でエージェントの行を選ぶと出る。"
+    },
+    {
+      "name": "DialogChannelCreate",
+      "group": "画面",
+      "summary": "チャンネルを作る（段のあるフォーム、幅 440）。1 段目と 2 段目を並べて見せている。"
+    },
+    {
+      "name": "DialogAgentEdit",
+      "group": "画面",
+      "summary": "エージェントを編集（フォーム、幅 440）。"
+    },
+    {
+      "name": "DialogConfirm",
+      "group": "画面",
+      "summary": "確認ダイアログ（幅 360）。戻せない操作だけに出す。"
+    },
+    {
+      "name": "States",
+      "group": "画面",
+      "summary": "空・読み込み中・エラー・確認待ち・作業中・止まったの見え方。"
+    }
+  ],
+  "assetGroups": []
+}

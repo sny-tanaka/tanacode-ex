@@ -1,0 +1,22 @@
+<!-- @dsCard group="基礎" height=300 width=1040 subtitle="面の重なり 0〜4" -->
+<!doctype html>
+<html lang="ja">
+<head><meta charset="utf-8"><title>preview</title></head>
+<body>
+
+<div class="pv" style="background:var(--BG_CHROME);gap:0;padding:0">
+ <div style="display:grid;grid-template-columns:160px 1fr;min-height:300px">
+  <div style="padding:16px;border-right:1px solid var(--BORDER_SUBTLE)"><div class="pv-k">0 · 帯と枠</div><div class="pv-spec">BG_CHROME<br>枠なし・線で分ける</div></div>
+  <div style="background:var(--BG_PANEL);padding:16px;position:relative">
+   <div class="pv-k">1 · 読む場所</div><div class="pv-spec">BG_PANEL</div>
+   <div class="tx-card" style="position:absolute;left:16px;top:64px;width:240px;padding:12px"><div class="pv-k">2 · カード</div><div class="pv-spec">BG_SURFACE · 枠 BORDER_STRONG · r-md 8 · 影なし</div></div>
+   <div class="tx-field" style="position:absolute;left:16px;top:150px;width:240px"><span class="ph">入力欄 BG_INPUT · r-sm 6</span></div>
+   <div class="tx-float" style="position:absolute;left:290px;top:40px;width:220px;padding:12px"><div class="pv-k">3 · 浮く面</div><div class="pv-spec">BG_SURFACE · BORDER_STRONG · r-md 8<br>shadow-float（y8 ぼかし24 黒40%）</div></div>
+   <div style="position:absolute;left:540px;top:16px;right:16px;bottom:16px;border-radius:8px;background:var(--SCRIM)"></div>
+   <div class="tx-dialog" style="position:absolute;left:572px;top:56px;width:240px;padding:12px;display:block"><div class="pv-k">4 · ダイアログ</div><div class="pv-spec">BG_SURFACE · BORDER_STRONG · r-md 8<br>shadow-dialog（y16 ぼかし48 黒50%）<br>後ろに SCRIM（黒50%）</div></div>
+  </div>
+ </div>
+</div>
+<script>window.TX && TX.hydrate();</script>
+</body>
+</html>

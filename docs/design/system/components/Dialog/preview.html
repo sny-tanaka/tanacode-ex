@@ -1,0 +1,25 @@
+<!-- @dsCard group="ダイアログ" height=632 subtitle="型 5 つ・幅 4 段" -->
+<!doctype html>
+<html lang="ja">
+<head><meta charset="utf-8"><title>preview</title></head>
+<body>
+
+<div class="pv" style="flex-direction:row;gap:24px;align-items:flex-start;flex-wrap:wrap">
+ <div class="pv-col"><div class="pv-h">1. 確認（小 360）</div>
+ <div class="tx-dialog sm"><div class="tx-dh"><i data-i="trash" data-s="18"></i><span class="ttl">メッセージを削除しますか？</span><span class="x"><button class="tx-ib" title="閉じる（Esc）" aria-label="閉じる（Esc）"><i data-i="close" data-s="18"></i></button></span></div>
+  <div class="tx-db"><p>削除すると元に戻せません。スレッドの返信は残ります。</p></div>
+  <div class="tx-df"><span class="grow"></span><button class="tx-btn danger"><i data-i="trash" data-s="18"></i><span>削除する</span></button></div></div></div>
+ <div class="pv-col"><div class="pv-h">2. フォーム（中 440）</div>
+ <div class="tx-dialog md"><div class="tx-dh"><i data-i="hash" data-s="18"></i><span class="ttl">チャンネルを編集</span><span class="x"><button class="tx-ib"><i data-i="close" data-s="18"></i></button></span></div>
+  <div class="tx-db"><div class="tx-item"><div class="tx-label">名前</div><div class="tx-field"><span class="pre">#</span><span class="val">invoice</span></div></div>
+  <div class="tx-item"><div class="tx-label">作業フォルダ</div><div style="display:flex;gap:8px"><div class="tx-field mono is-readonly grow"><i data-i="folder" data-s="18"></i><span class="val">~/src/invoice-app</span></div><button class="tx-btn"><i data-i="folder" data-s="18"></i><span>変える</span></button></div><div class="tx-help">変えても、エージェントの worktree は作り直しません。</div></div></div>
+  <div class="tx-df"><span class="grow"></span><button class="tx-btn primary"><i data-i="check" data-s="18"></i><span>保存</span></button></div></div></div>
+ <div class="pv-col"><div class="pv-h">3. 段のあるフォーム（見出しの右に段の印）</div>
+ <div class="tx-dialog md"><div class="tx-dh"><i data-i="hash" data-s="18"></i><span class="ttl">#invoice にエージェントを追加</span><span class="steps"><span class="bar"><i class="on"></i><i class="on"></i></span>2/2</span><span class="x"><button class="tx-ib"><i data-i="close" data-s="18"></i></button></span></div>
+  <div class="tx-db"><p class="t-2" style="font-size:13px">テンプレごとに人数を決めます。あとから足すこともできます。</p></div>
+  <div class="tx-df"><span class="left"><button class="tx-btn quiet"><i data-i="arrow-left" data-s="18"></i><span>戻る</span></button></span><button class="tx-btn"><i data-i="arrow-right" data-s="18"></i><span>今はスキップ</span></button><button class="tx-btn primary"><i data-i="check" data-s="18"></i><span>作成</span></button></div></div></div>
+ <div class="pv-spec" style="width:100%">見出し 48（アイコン 18＋15 太字・右上の × は 32）· 本文の内側 16・項目の間 20 · 下の帯 内側 12×16・ボタンの間 8 · 本文が長いときは本文だけスクロール（見出しと下の帯は止める）· 本文の最大の高さは窓の 80% · 下に隠れた中身があるときだけ本文の下端 32 を透明から BG_SURFACE へ薄める</div>
+</div>
+<script>window.TX && TX.hydrate();</script>
+</body>
+</html>

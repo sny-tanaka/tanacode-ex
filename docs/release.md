@@ -36,6 +36,8 @@ gh workflow run release.yml --ref develop -f version=X.Y.Z -f dry_run=false   # 
 - 環境 `release` の secrets: `MACOS_SIGNING_P12_BASE64`・`MACOS_SIGNING_P12_PASSWORD`（証明書「Developer ID Application」を秘密鍵ごと書き出した p12 と、そのパスワード）、`APPLE_API_KEY_BASE64`（`.p8`）・`APPLE_API_KEY_ID`・`APPLE_API_ISSUER`
 - 環境 `homebrew`。使えるブランチは `develop` だけにする
 - 環境 `homebrew` の secret `HOMEBREW_TAP_APP_PRIVATE_KEY` と変数 `HOMEBREW_TAP_APP_CLIENT_ID`（tap の Contents に書き込める GitHub App）
+- 使える action は、GitHub の公式（`actions/*`）と `Swatinem/rust-cache` だけにする。ワークフローにほかの action を足すときは、先にこの設定にも足す
+- GitHub の非公開の脆弱性の報告を有効にする（[SECURITY.md](../SECURITY.md) が案内している窓口）
 
 ### Homebrew の cask
 

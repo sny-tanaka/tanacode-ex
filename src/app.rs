@@ -39824,6 +39824,376 @@ mod tests {
         assert!(app.agents[0].busy);
     }
 
+    /// スマホからの、投稿への操作 1 つ。返事を返します。
+    fn phone_post_call(
+        app: &mut TanacodeApp,
+        kind: &str,
+        place: &str,
+        post: &str,
+        more: serde_json::Value,
+    ) -> serde_json::Value {
+        let mut message = more;
+        message["kind"] = kind.into();
+        message["agent"] = place.into();
+        message["post"] = post.into();
+        let (sender, mut answer) = oneshot::channel();
+        let mut request = crate::remote_app::parse_post_request(&message).unwrap();
+        request.answer = crate::remote_app::Answer::to(sender);
+        app.apply_remote_command(crate::remote_app::Command::Post(request), 10.0);
+        answer.try_recv().expect("返事がありません")
+    }
+
+    /// 起動の確認（コマンド）を 1 つ送る。
+    fn asks_command(app: &TanacodeApp, index: usize, command: &str) {
+        let (answer, _) = oneshot::channel();
+        app.agents[index]
+            .tx
+            .send(UiEvent::Permission(PermissionRequest {
+                master_note: None,
+                route: crate::delegation::Route::AskMaster(crate::delegation::Risk::NoWorktree),
+                agent: ProviderKind::Compatible.label().to_owned(),
+                description: None,
+                detail: PermissionDetail::Command {
+                    command: command.to_owned(),
+                    timeout_secs: 60,
+                    background: false,
+                },
+                skill_call: None,
+                answer,
+            }))
+            .unwrap();
+    }
+
+    #[test]
+    fn スマホの一覧にチャンネルと未読が出て_開くと投稿とスレッドが読める() {
+        let dir = workspace();
+        let mut app = empty_app(false, dir.path());
+        app.invite_new_agent(0, None, None);
+        let agent = Member::Agent(app.agents[1].key.clone());
+        let id = app.channels[0].id.clone();
+        let (root, _) = app.publish(0, Member::User, "**見て**ください".to_owned(), None, 0.0);
+        // Mac では別の画面を見ているので、返事は未読のまま
+        app.view = View::Agent(0);
+        let (reply, _) = app.publish(
+            0,
+            agent.clone(),
+            "@you 見ました".to_owned(),
+            Some(root.clone()),
+            1.0,
+        );
+        let top = format!("channel:{id}");
+        phone_opens(&app, &top);
+        app.sync_remote_app(1.0);
+        let list: serde_json::Value = serde_json::from_str(&published(&app).list).unwrap();
+        let row = &list["channels"][0];
+        assert_eq!(row["key"], top.as_str());
+        assert_eq!(row["name"], app.channels[0].name.as_str());
+        let mentions = app.channels[0].counts().summary().mentions;
+        assert_eq!(row["mentions"], mentions);
+
+        let channel = remote_conversation_json(&app, &top);
+        assert_eq!(channel["kind"], "channel");
+        assert_eq!(channel["more"], false);
+        let post = channel["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["row"] == root.as_str())
+            .unwrap();
+        assert_eq!(post["text"], "**見て**ください");
+        assert_eq!(post["from"]["key"], "user");
+        assert_eq!(post["replies"]["count"], 1);
+        // 返信はチャンネル直下には出さず、スレッドに出す
+        assert!(
+            !channel["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["row"] == reply.as_str())
+        );
+        // メンションの候補は Mac と同じ
+        assert!(
+            channel["members"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|member| member["name"] == app.agents[1].name.as_str())
+        );
+        let thread = format!("thread:{id}:{root}");
+        app.remote_app
+            .link()
+            .viewing
+            .update(1, |seen| seen.agent = Some(thread.clone()));
+        app.sync_remote_app(2.0);
+        let shown = remote_conversation_json(&app, &thread);
+        assert_eq!(shown["items"][0]["row"], root.as_str());
+        assert_eq!(shown["items"][1]["row"], reply.as_str());
+        assert_eq!(shown["last"], reply.as_str());
+        // 顔も届く
+        let faces: serde_json::Value = serde_json::from_str(&published(&app).faces).unwrap();
+        assert!(
+            faces["members"][&app.agents[1].key]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/")
+        );
+        assert!(!faces["stamps"].as_array().unwrap().is_empty());
+        // 最後の投稿まで読んだら既読になる。途中の投稿では進めない
+        app.channels[0].read = Default::default();
+        phone_post_call(&mut app, "post_read", &thread, &root, serde_json::json!({}));
+        assert!(
+            app.channels[0]
+                .unread_posts(channel::ReadPlace::Thread(&root))
+                .len()
+                > 0
+        );
+        phone_post_call(
+            &mut app,
+            "post_read",
+            &thread,
+            &reply,
+            serde_json::json!({}),
+        );
+        assert_eq!(
+            app.channels[0]
+                .unread_posts(channel::ReadPlace::Thread(&root))
+                .len(),
+            0
+        );
+        // 無い場所は、見たこと（`places`）だけが残る（待たせず、無いと出す）
+        app.remote_app
+            .link()
+            .viewing
+            .update(1, |seen| seen.agent = Some("channel:none".to_owned()));
+        app.sync_remote_app(3.0);
+        let snapshot = published(&app);
+        assert!(!snapshot.waits_for("channel:none"));
+        assert!(!snapshot.conversations.contains_key("channel:none"));
+        assert!(snapshot.waits_for(&top));
+    }
+
+    #[test]
+    fn スマホの集めた一覧に_スレッドと自分宛てと後で見るが出る() {
+        let dir = workspace();
+        let mut app = empty_app(false, dir.path());
+        app.invite_new_agent(0, None, None);
+        let agent = Member::Agent(app.agents[1].key.clone());
+        let id = app.channels[0].id.clone();
+        let (root, _) = app.publish(0, Member::User, "調べて".to_owned(), None, 0.0);
+        app.view = View::Agent(0);
+        let me = app.user_name().to_owned();
+        let (reply, _) = app.publish(
+            0,
+            agent,
+            format!("@{me} 調べました"),
+            Some(root.clone()),
+            1.0,
+        );
+        let thread = format!("thread:{id}:{root}");
+        let read = |app: &mut TanacodeApp, view: &str, now: f64| {
+            app.remote_app
+                .link()
+                .viewing
+                .update(1, |seen| seen.agent = Some(view.to_owned()));
+            app.sync_remote_app(now);
+            remote_conversation_json(app, view)
+        };
+        phone_opens(&app, "view:threads");
+        let threads = read(&mut app, "view:threads", 1.0);
+        assert_eq!(threads["items"][0]["open"], thread.as_str());
+        assert_eq!(threads["items"][0]["count"], 1);
+        let activity = read(&mut app, "view:activity", 2.0);
+        assert_eq!(activity["items"][0]["what"], "mention");
+        assert_eq!(activity["items"][0]["post"], reply.as_str());
+        assert_eq!(activity["items"][0]["open"], thread.as_str());
+        assert_eq!(
+            read(&mut app, "view:later", 3.0)["items"],
+            serde_json::json!([])
+        );
+        let on = serde_json::json!({ "on": true });
+        phone_post_call(&mut app, "post_save", &thread, &reply, on);
+        let later = read(&mut app, "view:later", 4.0);
+        assert_eq!(later["items"][0]["post"], reply.as_str());
+        let off = serde_json::json!({ "on": false });
+        phone_post_call(&mut app, "post_save", &thread, &reply, off);
+        assert_eq!(
+            read(&mut app, "view:later", 5.0)["items"],
+            serde_json::json!([])
+        );
+    }
+
+    #[test]
+    fn スマホからの投稿は_メンションした相手に届き_送り直しても_1_回だけ投稿する() {
+        let dir = workspace();
+        let mut app = empty_app(false, dir.path());
+        app.invite_new_agent(0, None, None);
+        let store = tempfile::tempdir().unwrap();
+        app.post_images_dir = Some(store.path().to_path_buf());
+        let id = app.channels[0].id.clone();
+        let name = app.agents[1].name.clone();
+        let top = format!("channel:{id}");
+        let send = |app: &mut TanacodeApp, place: &str, token: &str, text: &str, files: &[&str]| {
+            let message = serde_json::json!({
+                "agent": place, "text": text, "files": files, "token": token, "ask": false,
+            });
+            let (sender, mut outcome) = oneshot::channel();
+            let request = crate::remote_app::parse_request(&message)
+                .unwrap()
+                .open_files(Some(store.path()))
+                .answered_to(sender);
+            app.apply_remote_command(crate::remote_app::Command::Send(request), 0.0);
+            outcome.try_recv().expect("返事がありません")
+        };
+        let shot = crate::post_file::store_bytes(store.path(), "shot.png", b"\x89PNG\r\n\x1a\nxx")
+            .unwrap();
+        let before = app.channels[0].posts.len();
+        let text = format!("@{name} 調べて");
+        for _ in 0..2 {
+            let outcome = send(&mut app, &top, "t1", &text, &[&shot]);
+            assert_eq!(outcome, SendOutcome::Started);
+        }
+        let posted: Vec<Post> = app.channels[0].posts.iter().skip(before).cloned().collect();
+        let post = posted.iter().find(|post| post.text == text).unwrap();
+        assert_eq!(posted.iter().filter(|post| post.text == text).count(), 1);
+        assert_eq!(post.author, Member::User);
+        assert_eq!(post.images.len(), 1);
+        // Mac の入力欄と同じく、メンションした相手が始める
+        assert!(app.agents[1].busy);
+        // スレッドへの返信
+        let root = post.id.clone();
+        let thread = format!("thread:{id}:{root}");
+        assert_eq!(
+            send(&mut app, &thread, "t2", "続き", &[]),
+            SendOutcome::Started
+        );
+        assert!(
+            app.channels[0]
+                .replies(&root)
+                .any(|post| post.text == "続き")
+        );
+        // 無いチャンネル・無い投稿・返信の下には投稿しない
+        let count = app.channels[0].posts.len();
+        let reply = app.channels[0]
+            .replies(&root)
+            .find(|post| post.text == "続き")
+            .unwrap()
+            .id
+            .clone();
+        for (at, place) in [
+            "channel:none".to_owned(),
+            format!("thread:{id}:none"),
+            format!("thread:{id}:{reply}"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let outcome = send(&mut app, place, &format!("n{at}"), "x", &[]);
+            assert_eq!(
+                outcome,
+                SendOutcome::refused(app.l.t("remote_app_not_found"))
+            );
+        }
+        assert_eq!(app.channels[0].posts.len(), count);
+    }
+
+    #[test]
+    fn スマホから投稿にスタンプを付け_自分の投稿だけを直して消せる() {
+        let dir = workspace();
+        let mut app = empty_app(false, dir.path());
+        app.invite_new_agent(0, None, None);
+        let agent = Member::Agent(app.agents[1].key.clone());
+        let top = format!("channel:{}", app.channels[0].id);
+        let (mine, _) = app.publish(0, Member::User, "書いた".to_owned(), None, 0.0);
+        let (theirs, _) = app.publish(0, agent, "答えた".to_owned(), None, 1.0);
+        let stamp = app.stamps()[1].name.clone();
+        let stamped = |app: &TanacodeApp| {
+            app.channels[0]
+                .find(&theirs)
+                .unwrap()
+                .reactions
+                .iter()
+                .any(|reaction| reaction.stamp == stamp && reaction.by.contains(&Member::User))
+        };
+        for on in [true, false] {
+            let more = serde_json::json!({ "stamp": stamp, "on": on });
+            let answer = phone_post_call(&mut app, "post_react", &top, &theirs, more);
+            assert_eq!(answer["state"], "done", "{answer}");
+            assert_eq!(stamped(&app), on);
+        }
+        let edit = || serde_json::json!({ "text": "直した" });
+        let none = || serde_json::json!({});
+        // エージェントの投稿は、直せず消せない
+        for (kind, more) in [("post_edit", edit()), ("post_delete", none())] {
+            let answer = phone_post_call(&mut app, kind, &top, &theirs, more);
+            assert_eq!(answer["state"], "refused");
+        }
+        assert_eq!(app.channels[0].find(&theirs).unwrap().text, "答えた");
+        assert_eq!(
+            phone_post_call(&mut app, "post_edit", &top, &mine, edit())["state"],
+            "done"
+        );
+        assert_eq!(app.channels[0].find(&mine).unwrap().text, "直した");
+        assert_eq!(
+            phone_post_call(&mut app, "post_text", &top, &mine, none())["text"],
+            "直した"
+        );
+        assert_eq!(
+            phone_post_call(&mut app, "post_delete", &top, &mine, none())["state"],
+            "done"
+        );
+        // 消した投稿には、もう何もできない
+        for (kind, more) in [("post_edit", edit()), ("post_text", none())] {
+            assert_eq!(
+                phone_post_call(&mut app, kind, &top, &mine, more)["state"],
+                "gone"
+            );
+        }
+    }
+
+    #[test]
+    fn スマホから投稿のカードに答えられ_違うカードの印では答えない() {
+        let dir = workspace();
+        let mut app = empty_app(false, dir.path());
+        let root = channel_request(&mut app, "ビルドして");
+        let thread = format!("thread:{}:{root}", app.channels[0].id);
+        asks_command(&app, 1, "cargo build --release");
+        app.handle_events(1.0);
+        phone_opens(&app, &thread);
+        app.sync_remote_app(1.0);
+        let shown = remote_conversation_json(&app, &thread);
+        let item = shown["items"].as_array().unwrap().last().unwrap().clone();
+        let card = &item["card"];
+        assert_eq!(card["state"], "permission");
+        assert!(
+            card["body"]
+                .as_str()
+                .unwrap()
+                .contains("cargo build --release")
+        );
+        let post = item["row"].as_str().unwrap();
+        let waiting = |app: &TanacodeApp| {
+            let post = app.channels[0].find(post).unwrap();
+            post.card.as_ref().unwrap().waiting()
+        };
+        let allow = |id: &str| serde_json::json!({ "id": id, "reply": "allow" });
+        let answer = phone_post_call(&mut app, "post_permission", &thread, post, allow("old"));
+        assert_eq!(answer["state"], "gone");
+        assert!(waiting(&app));
+        let id = card["id"].as_str().unwrap();
+        let answer = phone_post_call(&mut app, "post_permission", &thread, post, allow(id));
+        assert_eq!(answer["state"], "done");
+        assert!(!waiting(&app));
+        app.sync_remote_app(12.0);
+        let shown = remote_conversation_json(&app, &thread);
+        let item = shown["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["row"] == post)
+            .unwrap();
+        assert_eq!(item["card"]["state"], "answered");
+    }
+
     #[test]
     fn 質問のカードで選んで補足を書くと答えが返る() {
         let dir = workspace();
@@ -50937,15 +51307,16 @@ mod tests {
         app.view = View::Agent(1);
         finish(&mut app, 5.0);
         assert_eq!(app.push_notices.len(), 2);
-        // チャンネルの知らせ（`push_notice` が渡す形）は、会話を空にして送り、押すとスマホの一覧を開く
+        // チャンネルの知らせ（`push_notice` が渡す形）は、押すとスマホでそのチャンネルを開く
         let channel = app.channels[0].id.clone();
+        let place = format!("channel:{channel}");
         app.notify_out(
             "#general".to_owned(),
             "you: 見て".to_owned(),
             NoticeTarget::Place(channel, None),
         );
         assert_eq!(app.push_notices.len(), 3);
-        assert_eq!(app.push_notices[2].agent, "");
+        assert_eq!(app.push_notices[2].agent, place);
         assert_eq!(app.push_notices[2].title, "#general");
         assert_eq!(app.push_notices[2].body, "you: 見て");
     }

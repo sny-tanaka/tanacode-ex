@@ -697,7 +697,7 @@
 
   // 開いているチャンネルの名前（本文のメンションの見分け）
   const whoNow = () => ({ names: ((conversation && conversation.members) || []).map((member) => member.name), me: list ? list.me.name : '' });
-  function post(entry) {
+  function postRow(entry) {
     const node = el('div', `msg post${entry.joined ? ' joined' : ''}`);
     const { from } = entry;
     const side = el('div', 'post-side');
@@ -864,7 +864,7 @@
   }
   function item(entry, index) {
     switch (entry.kind) {
-      case 'post': return post(entry);
+      case 'post': return postRow(entry);
       case 'day':
       case 'fresh':
       case 'split': return dividerRow(entry);
@@ -1098,8 +1098,7 @@
     const stop = iconButton('stop-run', 'stop', M.stop, (event) => stopRun(event));
     input.addEventListener('input', () => {
       if (!editing) composing.set(c.key, input.value);
-      fitInput();
-      drawSuggest();
+      stayLow(() => { fitInput(); drawSuggest(); });
       if (refusals.delete(c.key) || notices.delete(c.key)) drawComposer();
       drawButtons();
     });
@@ -1129,7 +1128,7 @@
     suggest.hidden = true;
     const at = iconButton('tool-button', 'at', M.mention_pick, () => typeAt());
     at.hidden = !isPosts(c.key);
-    for (const name of ['keyup', 'click', 'focus']) input.addEventListener(name, () => drawSuggest());
+    for (const name of ['keyup', 'click', 'focus']) input.addEventListener(name, () => stayLow(drawSuggest));
     // 直している投稿の帯
     const edit = el('div', 'composer-note edit-strip');
     edit.hidden = true;
@@ -1177,6 +1176,13 @@
     const { input } = shell;
     input.style.height = 'auto';
     input.style.height = `${input.scrollHeight + 2}px`;
+  }
+  // 入力欄や候補の高さが変わっても、一番下を見ていたら付いたままにする
+  function stayLow(change) {
+    const low = !holding && nearBottom();
+    const before = document.body.scrollHeight;
+    change();
+    if (low && document.body.scrollHeight !== before) toBottom();
   }
   // ---- メンションの候補 ----
   function drawSuggest() {
@@ -2541,7 +2547,7 @@
     patchItems({ ...c, items });
     if (c.kind && !items.length) shell.omitted.textContent = { 'view:threads': M.threads_empty, 'view:activity': M.inbox_empty, 'view:later': M.saved_empty }[c.key] || M.channel_empty;
     if (c.kind) shell.omitted.hidden = items.length > 0;
-    const working = (c.working || []).map((name) => M.event_started.replace('{name}', name)).join(' / ');
+    const working = (c.working || []).length ? M.event_started.replace('{name}', c.working.length > 1 ? `${c.working[0]} +${c.working.length - 1}` : c.working[0]) : '';
     if (shell.working.textContent !== working) shell.working.textContent = working;
     if (fresh) landing = c.key;
     setAsk('permission', c.permission ? JSON.stringify(c.permission) : null, () => permissionCard(c.permission, (reply) => send({ type: 'permission', agent: c.key, id: c.permission.id, reply })));

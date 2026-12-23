@@ -187,7 +187,8 @@ const Chat = (() => {
   function arrangeDirect(items) {
     let last = null;
     return items.map((entry) => {
-      const side = entry.kind === 'user' ? 'user' : 'agent';
+      // ほかの場所から届いた依頼（mention）は、誰の発言とも続けない
+      const side = entry.kind === 'user' ? 'user' : entry.kind === 'mention' ? null : 'agent';
       const joined = side === last && (entry.kind === 'user' || entry.kind === 'assistant');
       last = side;
       return joined ? { ...entry, joined } : entry;

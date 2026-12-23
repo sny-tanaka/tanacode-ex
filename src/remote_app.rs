@@ -1485,4 +1485,77 @@ mod tests {
         app.publish(snapshot);
         assert!(!receiver.has_changed().unwrap());
     }
+
+    #[test]
+    fn 場所の鍵は読んで元に戻り_形の違う鍵は断る() {
+        for key in [
+            "channel:c1",
+            "thread:c1:p1",
+            "view:threads",
+            "view:activity",
+            "view:later",
+        ] {
+            assert_eq!(PhonePlace::parse(key).unwrap().key(), key);
+        }
+        for key in [
+            "",
+            "a1",
+            "channel:",
+            "thread:c1",
+            "thread:c1:",
+            "view:other",
+            "channel:../x",
+        ] {
+            assert_eq!(PhonePlace::parse(key), None, "{key}");
+        }
+    }
+
+    #[test]
+    fn 投稿への操作は_場所と投稿と中身が揃った物だけを受ける() {
+        let parse = |kind: &str, more: Value| {
+            let mut message = more;
+            message["kind"] = json!(kind);
+            message["agent"] = json!("channel:c1");
+            message["post"] = json!("p1");
+            parse_post_request(&message).map(|request| request.deed)
+        };
+        assert_eq!(parse("post_delete", json!({})), Some(PostDeed::Delete));
+        assert_eq!(
+            parse("post_edit", json!({ "text": " 直した " })),
+            Some(PostDeed::Edit {
+                text: "直した".to_owned()
+            })
+        );
+        for (kind, more) in [
+            ("post_edit", json!({ "text": "  " })),
+            ("post_react", json!({ "stamp": "LGTM" })),
+            ("post_react", json!({ "on": true })),
+            ("post_permission", json!({ "id": "x", "reply": "always" })),
+            ("post_other", json!({})),
+        ] {
+            assert_eq!(parse(kind, more), None, "{kind}");
+        }
+        // 集めた一覧とエージェントの会話には、投稿が無い
+        for agent in ["view:threads", "a1"] {
+            let message = json!({ "kind": "post_delete", "agent": agent, "post": "p1" });
+            assert_eq!(parse_post_request(&message), None);
+        }
+    }
+
+    #[test]
+    fn 出す投稿の数は_開いている画面の頼みのうち多い方で_上限を超えない() {
+        let app = AppSide::default();
+        let viewing = app.link().viewing;
+        assert_eq!(app.depth("channel:c1"), FIRST_POSTS);
+        for (connection, depth) in [(1, 120), (2, 80)] {
+            viewing.update(connection, |seen| {
+                seen.agent = Some("channel:c1".to_owned());
+                seen.depth = depth;
+            });
+        }
+        assert_eq!(app.depth("channel:c1"), 120);
+        assert_eq!(app.depth("channel:c2"), FIRST_POSTS);
+        viewing.update(1, |seen| seen.depth = usize::MAX);
+        assert_eq!(app.depth("channel:c1"), MAX_POSTS);
+    }
 }

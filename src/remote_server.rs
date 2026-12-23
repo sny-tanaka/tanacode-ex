@@ -2815,6 +2815,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn チャンネルを開くと作られるまで待って届き_投稿への操作を_mac_へ渡す() {
+        use crate::remote_app::{Command, Conversation, PostDeed};
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message as Ws;
+        let auth = RemoteAuth::memory();
+        let app = crate::remote_app::AppSide::default();
+        let base = serve_with(auth.clone(), app.link()).await;
+        let rp = rp();
+        let mut phone = Phone::new();
+        phone.pair(&auth, &rp);
+        let token = phone.login(&auth, &rp).unwrap().token;
+        let cookie = format!("{SESSION_COOKIE}={token}");
+        let publish = |faces: &str, place: Option<Option<&str>>| {
+            let mut snapshot = Snapshot {
+                list: Arc::from(r#"{"n":1}"#),
+                faces: Arc::from(faces),
+                ..Default::default()
+            };
+            if let Some(shown) = place {
+                snapshot.places.insert("channel:c1".to_owned());
+                if let Some(shown) = shown {
+                    snapshot.conversations.insert(
+                        "channel:c1".to_owned(),
+                        Arc::new(Conversation::parse(shown)),
+                    );
+                }
+            }
+            app.publish(snapshot);
+        };
+        publish(r#"{"f":1}"#, None);
+        let challenge = auth.lock().challenge(Purpose::Ticket);
+        let ticket = auth
+            .lock()
+            .ticket(&token, &challenge, &phone.binding_sign(&challenge))
+            .unwrap();
+        let mut stream = ws_connect(&base, Some(&cookie), Some("https://mac.example.ts.net"))
+            .await
+            .unwrap();
+        for message in [
+            json!({ "type": "hello", "ticket": ticket }),
+            json!({ "type": "open", "agent": "channel:c1", "depth": 120 }),
+        ] {
+            stream.send(Ws::text(message.to_string())).await.unwrap();
+        }
+        let faces = |n: u64| Some(json!({ "type": "faces", "data": { "f": n } }));
+        assert_eq!(next_text(&mut stream).await, faces(1));
+        assert_eq!(next_text(&mut stream).await.unwrap()["type"], "list");
+        // まだ見ていない場所は、無いと出さずに待つ（次に届くのは、変わった顔）
+        publish(r#"{"f":2}"#, None);
+        assert_eq!(next_text(&mut stream).await, faces(2));
+        assert_eq!(app.depth("channel:c1"), 120);
+        publish(r#"{"f":2}"#, Some(Some(r#"{"key":"channel:c1"}"#)));
+        let shown = next_text(&mut stream).await.unwrap();
+        assert_eq!(shown["type"], "conversation");
+        assert_eq!(shown["data"]["key"], "channel:c1");
+        // 投稿への操作は Mac へ渡り、返事が返る
+        let call = json!({
+            "type": "call", "id": 7, "kind": "post_delete", "agent": "channel:c1", "post": "p1",
+        });
+        stream.send(Ws::text(call.to_string())).await.unwrap();
+        let request = loop {
+            if let Some(Command::Post(request)) = app.take_commands().pop() {
+                break request;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        };
+        assert_eq!(request.deed, PostDeed::Delete);
+        assert_eq!(
+            (request.channel.as_str(), request.post.as_str()),
+            ("c1", "p1")
+        );
+        request.answer.send(json!({ "state": "done" }));
+        let reply = next_text(&mut stream).await.unwrap();
+        assert_eq!(reply["id"], 7);
+        assert_eq!(reply["value"]["state"], "done");
+        // 無くなった場所は、無いと出す
+        publish(r#"{"f":2}"#, Some(None));
+        let gone = next_text(&mut stream).await.unwrap();
+        assert_eq!(gone["type"], "conversation");
+        assert_eq!(gone["data"], Value::Null);
+    }
+
+    #[tokio::test]
     async fn 券でつなぐと一覧と会話を受け_頼みを_mac_へ渡す() {
         use futures_util::SinkExt;
         use tokio_tungstenite::tungstenite::Message as Ws;
@@ -4440,6 +4523,132 @@ mod tests {
             })
         });
         serde_json::from_str(&result).unwrap()
+    }
+
+    /// `chat.js` の式を動かす。
+    fn run_chat(expression: &str) -> Value {
+        run_js(format!(
+            "{}\nJSON.stringify({expression})",
+            include_str!("../assets/remote/chat.js")
+        ))
+    }
+
+    #[test]
+    fn スマホの投稿の_markdown_は部品にして出し_http_でない_url_はリンクにしない() {
+        let inline = |text: &str| {
+            run_chat(&format!(
+                "Chat.inline({}, {{ names: ['確認', 'you'], me: 'you' }})",
+                json!(text)
+            ))
+        };
+        assert_eq!(
+            inline("**太字** と `a*b*`"),
+            json!([
+                { "t": "bold", "in": [{ "t": "text", "text": "太字" }] },
+                { "t": "text", "text": " と " },
+                { "t": "code", "text": "a*b*" },
+            ])
+        );
+        // 動く物・ページの中の飛び先になる URL は、字のまま出す
+        for text in [
+            "[押す](javascript:alert(1))",
+            "[押す](data:text/html,x)",
+            "[押す](//evil.example)",
+        ] {
+            let shown = inline(text).to_string();
+            assert!(!shown.contains("\"link\""), "{shown}");
+        }
+        let link = inline("詳しくは https://example.com/a_(b)。");
+        assert_eq!(link[1]["t"], "link");
+        assert_eq!(link[1]["href"], "https://example.com/a_(b)");
+        // HTML は字のまま
+        assert_eq!(
+            inline("<img src=x onerror=y>"),
+            json!([{ "t": "text", "text": "<img src=x onerror=y>" }])
+        );
+        // メンションは、いる人の名前だけ。自分宛ては印を付ける
+        let at = inline("@you と @確認 と @いない人");
+        let named: Vec<&Value> = at
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|part| part["t"] == "at")
+            .collect();
+        assert_eq!(named.len(), 2);
+        assert_eq!(named[0]["me"], true);
+        assert_ne!(named[1]["me"], true);
+        let blocks = run_chat(&format!(
+            "Chat.blocks({}, {{}}).map((block) => block.t)",
+            json!(
+                "# 題\n本文\n\n- 一\n- 二\n\n```rust\n**x**\n```\n> 引用\n\n|a|b|\n|--|--|\n|1|2|"
+            )
+        ));
+        assert_eq!(
+            blocks,
+            json!(["head", "p", "item", "item", "pre", "quote", "table"])
+        );
+    }
+
+    #[test]
+    fn スマホの投稿の並びは_日と未読の線を挟み_同じ人の続きをまとめる() {
+        let arrange = |items: Value, more: &str| {
+            run_chat(&format!(
+                "Chat.arrange({items}, {{ day: (at) => Math.floor(at / 86400), {more} }})\
+                 .map((entry) => entry.joined ? `${{entry.row}}+` : entry.row)"
+            ))
+        };
+        let post = |row: &str, from: &str, time: u64| json!({ "kind": "post", "row": row, "from": { "key": from }, "time": time });
+        let items = json!([
+            post("a", "x", 1000),
+            post("b", "x", 1200),
+            post("c", "x", 1600),
+            post("d", "y", 1610),
+            post("e", "y", 86_500),
+        ]);
+        assert_eq!(
+            arrange(items.clone(), "fresh: null"),
+            json!(["day:0", "a", "b+", "c", "d", "day:1", "e"])
+        );
+        assert_eq!(
+            arrange(items.clone(), "fresh: 'b'"),
+            json!(["day:0", "a", "fresh", "b", "c", "d", "day:1", "e"])
+        );
+        // スレッドは日の線を引かず、根と返信の間に線を引く
+        assert_eq!(
+            arrange(items, "thread: { count: 4, skipped: 0 }"),
+            json!(["a", "split", "b", "c", "d", "e"])
+        );
+        // エージェントとの会話では、ほかの場所から届いた依頼のあとの返事に、名前を出す
+        assert_eq!(
+            run_chat(
+                "Chat.arrangeDirect(['mention', 'assistant', 'assistant', 'user'].map((kind) => ({ kind })))\
+                 .map((entry) => Boolean(entry.joined))"
+            ),
+            json!([false, false, true, false])
+        );
+    }
+
+    #[test]
+    fn スマホのメンションの候補は_書きかけの名前に合う順に出し_選ぶと書き足す() {
+        let members = "[{ name: 'Checker' }, { name: 'check' }, { name: '確認' }]";
+        let names = |typed: &str| {
+            run_chat(&format!(
+                "Chat.matches({members}, '{typed}').map((member) => member.name)"
+            ))
+        };
+        assert_eq!(names("check"), json!(["check", "Checker"]));
+        assert_eq!(names("ck"), json!(["Checker", "check"]));
+        assert_eq!(names("確"), json!(["確認"]));
+        assert_eq!(
+            run_chat("Chat.partial('見て @確', 5)"),
+            json!({ "from": 3, "partial": "確" })
+        );
+        // メールの字の途中などでは出さない
+        assert_eq!(run_chat("Chat.partial('a@b', 3)"), Value::Null);
+        assert_eq!(
+            run_chat("Chat.mention('見て @確', 5, 3, '確認')")["text"],
+            "見て @確認 "
+        );
     }
 
     #[test]

@@ -30,7 +30,7 @@ uuid = { version = "1", features = ["v4"] }
 sys-locale = "0.3"
 rusqlite = { version = "0.44", features = ["bundled"] }
 portable-pty = "0.9"
-vt100 = "0.16"
+vt100 = "0.18"
 trash = "5"
 
 # SVG のプレビューを絵にする（egui_extras の svg と同じ版。外のファイルを読まないよう、自分で描きます）。

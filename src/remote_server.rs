@@ -437,6 +437,8 @@ struct Shared {
     app_html: String,
     app_csp: HeaderValue,
     icon: Vec<u8>,
+    /// ホーム画面のアイコン。
+    home_icon: Vec<u8>,
     link: Link,
     /// 承認を待つ頼みが届いたときなどに、Mac の画面を描き直す。
     repaint: Option<eframe::egui::Context>,
@@ -592,6 +594,7 @@ fn router_with(
         app_html: app_html(messages),
         app_csp,
         icon: icon_png(),
+        home_icon: home_icon_png(),
         mirrors: Arc::new(crate::remote_browser::Registry::new(link.mirrored.clone())),
         link,
         repaint,
@@ -610,6 +613,7 @@ fn router_with(
         .route("/login.css", get(page_css))
         .route("/manifest.webmanifest", get(page_manifest))
         .route("/icon.png", get(page_icon))
+        .route(HOME_ICON_PATH, get(page_home_icon))
         .route("/app", get(app_page))
         .route("/app/", get(app_page))
         .route("/app.js", get(app_js))
@@ -725,13 +729,17 @@ async fn page_manifest() -> Response {
         "display": "standalone",
         "background_color": "#111111",
         "theme_color": "#111111",
-        "icons": [{ "src": "/icon.png", "sizes": "180x180", "type": "image/png" }],
+        "icons": [{ "src": HOME_ICON_PATH, "sizes": "180x180", "type": "image/png" }],
     });
     file(manifest.to_string(), "application/manifest+json")
 }
 
 async fn page_icon(State(shared): State<Arc<Shared>>) -> Response {
     file(shared.icon.clone(), "image/png")
+}
+
+async fn page_home_icon(State(shared): State<Arc<Shared>>) -> Response {
+    file(shared.home_icon.clone(), "image/png")
 }
 
 /// ログインしたあとの画面。セッションが無ければ、ログインの画面へ戻す。
@@ -2162,7 +2170,7 @@ fn login_html(messages: &dyn Fn(&str) -> String) -> String {
 <meta name="theme-color" content="#111111">
 <meta name="referrer" content="no-referrer">
 <link rel="manifest" href="/manifest.webmanifest">
-<link rel="apple-touch-icon" href="/icon.png">
+<link rel="apple-touch-icon" href="/home-icon.png">
 <link rel="stylesheet" href="/login.css">
 <title>tanacode-ex</title>
 </head>
@@ -2240,7 +2248,7 @@ fn app_html(messages: &dyn Fn(&str) -> String) -> String {
 <meta name="theme-color" content="#111111">
 <meta name="referrer" content="no-referrer">
 <link rel="manifest" href="/manifest.webmanifest">
-<link rel="apple-touch-icon" href="/icon.png">
+<link rel="apple-touch-icon" href="/home-icon.png">
 <link rel="stylesheet" href="/login.css">
 <link rel="stylesheet" href="/app.css">
 <title>tanacode-ex</title>
@@ -2308,7 +2316,7 @@ fn app_icons() -> Value {
     json!({ "stroke": APP_ICON_SIZE.stroke(), "paths": paths })
 }
 
-/// ホーム画面のアイコン（アプリのアイコンを 180px に縮めたもの）。
+/// ログインの画面に出すロゴ（180px に縮めたもの。背景は透明）。
 fn icon_png() -> Vec<u8> {
     static ICON: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
     ICON.get_or_init(|| {
@@ -2318,6 +2326,43 @@ fn icon_png() -> Vec<u8> {
         let small = image.resize_exact(180, 180, image::imageops::FilterType::Lanczos3);
         let mut out = std::io::Cursor::new(Vec::new());
         let _ = small.write_to(&mut out, image::ImageFormat::Png);
+        out.into_inner()
+    })
+    .clone()
+}
+
+/// ホーム画面のアイコンの場所。画面の `<link rel="apple-touch-icon">` と manifest が指す。
+const HOME_ICON_PATH: &str = "/home-icon.png";
+
+/// ホーム画面のアイコン。ロゴを、Mac のアプリのアイコンと同じ暗い地（`scripts/app-icon.swift` の板の色）に載せる。
+/// 透明なままだと、スマホが白い地を敷くことがある。角はスマホが丸めるので、四隅まで塗る。
+fn home_icon_png() -> Vec<u8> {
+    const SIZE: u32 = 180;
+    const TOP: [f32; 3] = [34.0, 42.0, 66.0];
+    const BOTTOM: [f32; 3] = [10.0, 14.0, 28.0];
+    static ICON: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    ICON.get_or_init(|| {
+        let Ok(logo) = image::load_from_memory(include_bytes!("../assets/icon.png")) else {
+            return Vec::new();
+        };
+        let logo = logo
+            .resize_exact(SIZE, SIZE, image::imageops::FilterType::Lanczos3)
+            .into_rgba8();
+        let icon = image::RgbImage::from_fn(SIZE, SIZE, |x, y| {
+            let [r, g, b, alpha] = logo.get_pixel(x, y).0;
+            let alpha = f32::from(alpha) / 255.0;
+            // ロゴの背景に薄く残る濁りを消す（`app-icon.swift` と同じ）
+            let keep = ((alpha - 0.012) / (0.07 - 0.012)).clamp(0.0, 1.0);
+            let alpha = alpha * keep * keep * (3.0 - 2.0 * keep);
+            let down = y as f32 / (SIZE - 1) as f32;
+            let logo = [r, g, b];
+            image::Rgb(std::array::from_fn(|c| {
+                let ground = TOP[c] * (1.0 - down) + BOTTOM[c] * down;
+                (f32::from(logo[c]) * alpha + ground * (1.0 - alpha)).round() as u8
+            }))
+        });
+        let mut out = std::io::Cursor::new(Vec::new());
+        let _ = icon.write_to(&mut out, image::ImageFormat::Png);
         out.into_inner()
     })
     .clone()
@@ -2427,6 +2472,55 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(app.status(), StatusCode::FOUND);
+    }
+
+    #[tokio::test]
+    async fn ホーム画面のアイコンは_mac_と同じ暗い地で_透ける所が無い() {
+        let base = serve(RemoteAuth::memory()).await;
+        let client = client();
+        let get = |path: &str| {
+            client
+                .get(format!("{base}{path}"))
+                .header(header::HOST, "mac.example.ts.net")
+                .send()
+        };
+        // ログインの画面も manifest も、同じ絵を指す
+        let link = format!(r#"<link rel="apple-touch-icon" href="{HOME_ICON_PATH}">"#);
+        assert!(
+            get("/")
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap()
+                .contains(&link)
+        );
+        assert!(app_html(&|key| key.to_owned()).contains(&link));
+        let manifest: Value = get("/manifest.webmanifest")
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(manifest["icons"][0]["src"], HOME_ICON_PATH);
+
+        let icon = get(HOME_ICON_PATH).await.unwrap();
+        assert_eq!(icon.status(), StatusCode::OK);
+        assert_eq!(icon.headers()[header::CONTENT_TYPE], "image/png");
+        let icon = image::load_from_memory(&icon.bytes().await.unwrap()).unwrap();
+        // 透明を持たない絵で、四隅まで板の色
+        assert_eq!(icon.color(), image::ColorType::Rgb8);
+        let icon = icon.into_rgb8();
+        assert_eq!(icon.dimensions(), (180, 180));
+        for x in [0, 179] {
+            assert_eq!(icon.get_pixel(x, 0).0, [34, 42, 66]);
+            assert_eq!(icon.get_pixel(x, 179).0, [10, 14, 28]);
+        }
+        // ロゴも載っている
+        assert!(
+            icon.pixels()
+                .any(|pixel| pixel.0.iter().any(|value| *value > 200))
+        );
     }
 
     #[tokio::test]

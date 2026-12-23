@@ -93,6 +93,7 @@ mod post_search;
 mod post_window;
 mod pr_link;
 mod provider;
+mod qr;
 mod question;
 mod quick_switch;
 mod read_media;

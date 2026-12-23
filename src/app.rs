@@ -6648,15 +6648,25 @@ impl TanacodeApp {
         }
     }
 
-    /// 画像を選んでもらい、取り込んでメンバーのアイコンにします。
+    /// 選んでもらった画像を取り込んで、メンバーのアイコンにします。
     fn import_avatar(&mut self, member: &Member, source: &Path) {
+        if let Some(avatar) = self.import_avatar_image(source) {
+            self.set_avatar(member, Some(avatar));
+        }
+    }
+
+    /// 画像をデータ領域に取り込みます。取り込めなければ、理由を知らせて `None` を返します。
+    fn import_avatar_image(&mut self, source: &Path) -> Option<Avatar> {
         let Some(dir) = self.avatars_dir.clone() else {
             self.notify_error(self.l.t("avatar_failed"));
-            return;
+            return None;
         };
         match avatar::import(source, &dir) {
-            Ok(file) => self.set_avatar(member, Some(Avatar::Image(file))),
-            Err(error) => self.notify_failure("avatar_failed", error),
+            Ok(file) => Some(Avatar::Image(file)),
+            Err(error) => {
+                self.notify_failure("avatar_failed", error);
+                None
+            }
         }
     }
 
@@ -25708,12 +25718,13 @@ impl TanacodeApp {
         self.apply_remote();
     }
 
-    /// 端末の追加: 登録のコードと、スマホで開く URL。承認を待つ頼みに、スマホに出た数字を打って承認する。
+    /// 端末の追加: 登録のコードと、スマホで開く URL（QR コードと文字）。承認を待つ頼みに、スマホに出た数字を打って承認する。
     fn remote_pairing(&mut self, ui: &mut Ui) {
         ui.add_space(tokens::SP_8);
         widgets::form_help(ui, &self.l.t("remote_own_devices"));
         let view = self.remote_auth.lock().pairing_view();
         let Some(view) = view else {
+            self.remote_form.qr = None;
             if icon_text_button(ui, Icon::Add, &self.l.t("remote_add_device")).clicked() {
                 self.remote_auth.lock().start_pairing();
                 self.remote_form.numbers.clear();
@@ -25754,6 +25765,7 @@ impl TanacodeApp {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_secs(1));
         let link = format!("{}/#pair={}", self.settings.remote_url, view.code);
+        self.remote_qr(ui, &link);
         ui.add(egui::Label::new(RichText::new(&link).monospace().small()).selectable(true));
         ui.label(
             RichText::new(self.l.t("remote_pairing_hint"))
@@ -25806,6 +25818,34 @@ impl TanacodeApp {
         if icon_text_button(ui, Icon::Close, &self.l.t("remote_cancel_pairing")).clicked() {
             self.remote_auth.lock().cancel_pairing();
         }
+    }
+
+    /// `link` をスマホのカメラで開くための QR コード。URL が長すぎて作れなければ出さない（下の文字の URL で開ける）。
+    fn remote_qr(&mut self, ui: &mut Ui, link: &str) {
+        if self
+            .remote_form
+            .qr
+            .as_ref()
+            .is_none_or(|(made, _)| made != link)
+        {
+            self.remote_form.qr = crate::qr::image(link).map(|image| {
+                let options = egui::TextureOptions::NEAREST;
+                let texture = ui.ctx().load_texture("remote_qr", image, options);
+                (link.to_owned(), texture)
+            });
+        }
+        let Some((_, texture)) = &self.remote_form.qr else {
+            return;
+        };
+        let [modules, _] = texture.resolution();
+        let side = crate::qr::side(modules, REMOTE_QR_SIDE, ui.ctx().pixels_per_point());
+        ui.add_space(tokens::SP_4);
+        ui.add(
+            egui::Image::from_texture((texture.id(), Vec2::splat(side)))
+                .corner_radius(tokens::radius(tokens::R_SM))
+                .alt_text(self.l.t("remote_qr")),
+        );
+        ui.add_space(tokens::SP_4);
     }
 
     /// 登録した端末の一覧と、つながっているものを全部切るボタン。
@@ -27255,9 +27295,11 @@ impl TanacodeApp {
             .map(|channel| (channel.id.clone(), format!("# {}", channel.name)))
             .collect();
         let mut edited = current.clone();
+        let mut icon = current.icon.clone();
         let mut delete = false;
         let mut name_ok = true;
         let mut add = false;
+        let mut import_icon = false;
         let mut imported = None;
         let title = self.l.t(if drafting {
             "agents_add"
@@ -27322,7 +27364,9 @@ impl TanacodeApp {
                         }
                     }
                     ui.add_space(tokens::SP_8);
-                    // 作る前は、名前などを決めて作成を押すだけ。チャンネルへの追加は作ってから。
+                    // 作る前は、アイコンや名前などを決めて作成を押すだけ。チャンネルへの追加は作ってから。
+                    import_icon = self.template_icon_field(ui, &mut icon);
+                    ui.add_space(tokens::SP_8);
                     (edited, delete, name_ok) = self.template_editor(ui, &current, false, None);
                     return;
                 }
@@ -27369,6 +27413,8 @@ impl TanacodeApp {
                         }
                     });
                 ui.add_space(tokens::SP_8);
+                import_icon = self.template_icon_field(ui, &mut icon);
+                ui.add_space(tokens::SP_8);
                 (edited, delete, name_ok) = self.template_editor(ui, &current, true, None);
             });
             let (icon, label) = if drafting {
@@ -27384,6 +27430,16 @@ impl TanacodeApp {
         let confirmed = response.inner == Some(DialogChoice::Confirm) && name_ok;
         if response.close {
             return;
+        }
+        if import_icon
+            && let Some(path) = self.pick_avatar_file()
+            && let Some(avatar) = self.import_avatar_image(&path)
+        {
+            icon = Some(avatar.id());
+        }
+        if icon != current.icon {
+            edited.icon = icon;
+            edited.updated_at = store::now_secs();
         }
         if drafting {
             if confirmed {
@@ -32719,6 +32775,9 @@ enum NoticeTarget {
     Remote,
 }
 
+/// 遠隔操作の「端末を追加」で出す QR コードの一辺の上限（まわりの白い空きも入れて）。
+const REMOTE_QR_SIDE: f32 = 180.0;
+
 /// 遠隔操作の設定の欄。
 #[derive(Default)]
 struct RemoteForm {
@@ -32726,6 +32785,8 @@ struct RemoteForm {
     port: String,
     /// 承認を待つ登録の頼みごとの、打った確認の数字。
     numbers: HashMap<String, String>,
+    /// 登録の受付の間に出す、スマホで開く URL と、その QR コードの絵。
+    qr: Option<(String, egui::TextureHandle)>,
     error: Option<String>,
 }
 
@@ -59950,6 +60011,58 @@ mod tests {
     }
 
     #[test]
+    fn エージェントを作る窓でアイコンを選べ_選んだものがチャンネルの複製にも写る() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let mut app = open_store(dir.path(), data.path());
+        app.set_language("en".to_owned());
+        let mut harness = harness_sized(app, egui::vec2(1280.0, 1000.0));
+        harness.run_steps(3);
+        harness.get_by_label("Add an agent").click();
+        // 窓は中身の高さが決まるまで数フレームかけて真ん中に寄るので、落ち着くまで回してから押す。
+        harness.run_steps(12);
+        let icon = |harness: &Harness<'_, TanacodeApp>| {
+            let profile = harness.state().agent_profile.as_ref().unwrap();
+            profile.draft.as_ref().unwrap().icon.clone()
+        };
+        // 選ぶまでは決まっておらず、押すと書き換わり、既定に戻せる。
+        assert_eq!(icon(&harness), None);
+        harness.get_by_label("Icon 4").click();
+        harness.run_steps(3);
+        assert_eq!(icon(&harness).as_deref(), Some("template:3"));
+        harness.get_by_label("Reset to default").click();
+        harness.run_steps(3);
+        assert_eq!(icon(&harness), None);
+        harness.get_by_label("Icon 8").click();
+        harness.run_steps(3);
+        harness.get_by_label("Create").click();
+        harness.run_steps(3);
+        let saved = harness.state().db.as_ref().unwrap().load_templates();
+        assert_eq!(saved.unwrap()[0].icon.as_deref(), Some("template:7"));
+        // チャンネルに入れた複製も、選んだ顔になる。
+        let id = harness.state().templates[0].id.clone();
+        let app = harness.state_mut();
+        let copy = app.try_add_member(0, Some(&id), None).ok().unwrap().index;
+        assert_eq!(app.agents[copy].icon, Some(Avatar::Template(7)));
+        // 作ったあとも、一覧から開いた窓で選び直して保存できる。
+        app.open_agent_profile(&id);
+        harness.run_steps(12);
+        harness.get_by_label("Icon 2").click();
+        harness.run_steps(3);
+        assert_eq!(
+            harness.state().templates[0].icon.as_deref(),
+            Some("template:7")
+        );
+        harness.get_by_label("Save").click();
+        harness.run_steps(3);
+        assert!(harness.state().agent_profile.is_none());
+        assert_eq!(
+            harness.state().templates[0].icon.as_deref(),
+            Some("template:1")
+        );
+    }
+
+    #[test]
     fn 窓が低くても_トーストはダイアログのボタンを隠さず_押してもダイアログを閉じない() {
         let dir = workspace();
         let mut app = ollama_app(dir.path());
@@ -65991,6 +66104,36 @@ mod tests {
             (label.center().y - number.center().y).abs() < 1.0,
             "{label} {number}"
         );
+        // スマホで開く URL を、文字と QR コードの両方で、同じ左端から出す。
+        let link = format!("https://mac.example.ts.net/#pair={code}");
+        harness.get_by_label(&link);
+        let qr = harness
+            .get_by_label("QR code to scan with your phone")
+            .rect();
+        assert!((qr.left() - notice.left()).abs() < 1.0, "{qr} {notice}");
+        assert!((qr.width() - qr.height()).abs() < 0.1, "{qr}");
+        assert!(qr.width() > 120.0 && qr.width() <= REMOTE_QR_SIDE, "{qr}");
+        assert_eq!(harness.state().remote_form.qr.as_ref().unwrap().0, link);
+        // 受付をやめると QR コードも消え、始め直すと新しいコードの物になる。
+        harness
+            .get_by_label("Stop accepting registration")
+            .scroll_to_me();
+        harness.run_steps(3);
+        harness.get_by_label("Stop accepting registration").click();
+        harness.run_steps(3);
+        assert!(
+            harness
+                .query_by_label("QR code to scan with your phone")
+                .is_none()
+        );
+        assert!(harness.state().remote_form.qr.is_none());
+        harness.get_by_label("Add device").scroll_to_me();
+        harness.run_steps(3);
+        harness.get_by_label("Add device").click();
+        harness.run_steps(3);
+        let code = auth.lock().pairing_view().unwrap().code;
+        let link = format!("https://mac.example.ts.net/#pair={code}");
+        assert_eq!(harness.state().remote_form.qr.as_ref().unwrap().0, link);
         // スマホが登録を頼む
         let rp = crate::remote_auth::tests::rp();
         let phone = crate::remote_auth::tests::Phone::new();

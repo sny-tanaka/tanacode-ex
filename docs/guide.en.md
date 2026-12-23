@@ -56,7 +56,7 @@ To try the app without touching your usual data, run `make try` after `make app`
 2. Create a channel for a product or team. Set its name, working folder and channel master, then add agents.
 3. Post one request in the channel with `@agent-name`. Write follow-up instructions and answers in that post's thread, and start a new post for a different request.
 
-Agents (instructions, connection, model, icon) are registered under Agents in the sidebar. Adding one to a channel puts a copy there, so you can have several agents with the same setup.
+Agents (instructions, connection, model, icon) are registered under Agents in the sidebar. Pick a built-in icon or import an image in the window where you add the agent. Adding one to a channel puts a copy there, so you can have several agents with the same setup.
 
 ## Connections
 
@@ -156,8 +156,8 @@ You can operate tanacode-ex on this Mac from your phone's browser. It is off by 
 
 1. tanacode-ex listens only inside this Mac (`127.0.0.1`), so set up a forwarder yourself to reach it from outside, such as Tailscale's `tailscale serve`.
 2. Enter the https URL your forwarder gives in Settings.
-3. On iPhone and iPad, open that URL in Safari, choose "Add to Home Screen", and open it again from the Home Screen. You can register and log in only there, because the key used to log in is kept in the Home Screen app.
-4. Click Add device and type the code shown on the Mac into your phone. Then type the number shown on the phone into the Mac to approve it.
+3. Click Add device and scan the QR code shown on the Mac with your phone's camera to open the page (registration stays open for 10 minutes). On iPhone and iPad, open it in Safari, choose "Add to Home Screen", and open it again from the Home Screen. You can register and log in only there, because the key used to log in is kept in the Home Screen app.
+4. If the registration code field on the phone is empty, type the code shown on the Mac, then register. Type the number shown on the phone into the Mac to approve it.
 
 On the phone, touch and hold a message or a reply to quote it, copy it or select text.
 

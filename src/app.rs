@@ -11870,8 +11870,9 @@ impl TanacodeApp {
 
     /// チャンネル（`parent` があればそのスレッド）に投稿し、メンションした相手にだけ届けます。
     /// セッションには見出し付きで会話に書き込んで依頼を始め、人には未読の印と知らせを出します。
-    /// メンションの無い投稿は、だれにも届かないメモとして残ります。ただし「メンション以外にも反応する」チャンネルでは、
-    /// 人のメンションの無い投稿をチャンネルマスターに届けます（`unmentioned_listener`。エージェントの投稿は届けない）。
+    /// メンションの無い投稿は、だれにも届かないメモとして残ります。ただし人の投稿は、スレッドの中なら、そのスレッドで
+    /// 一度でもメンションされたエージェントに届け（`thread_followers`）、「メンション以外にも反応する」チャンネルなら
+    /// チャンネルマスターにも届けます（`unmentioned_listener`）。エージェントのメンションの無い投稿は、どちらにも届けません。
     /// 投稿の ID とメンションした相手を返します。
     /// 画像の無い投稿（テストで使う）。
     #[cfg(test)]
@@ -11898,7 +11899,7 @@ impl TanacodeApp {
 
     /// 画像を添えて投稿します。画像はデータ領域の置き場に写し、メンションした相手にはその依頼の間だけ見せます。
     /// 置き場に書けなかった画像は添えません。引用した投稿は、届ける相手（本文でメンションした相手と、メンションの無い
-    /// 投稿を聞くマスター）への文に添えます。引用しただけでは、だれにも届けません。別の場所の投稿の引用は付けません。
+    /// 投稿を聞くスレッドの参加者・マスター）への文に添えます。引用しただけでは、だれにも届けません。別の場所の投稿の引用は付けません。
     fn publish_with_images(
         &mut self,
         index: usize,
@@ -12021,7 +12022,17 @@ impl TanacodeApp {
             reason: DeliveryReason::Mention,
         };
         self.save_channel(index);
-        for member in &mentions {
+        let earlier_posts = earlier.as_deref().unwrap_or_default();
+        let followers = self.thread_followers(index, &author, &mentions, earlier_posts);
+        // メンションした相手と、メンションが無くてもメンションと同じに届けるスレッドの参加者。
+        let direct: Vec<Member> = match &followers {
+            Followers::Direct(agents) => agents
+                .iter()
+                .map(|&agent| Member::Agent(self.agents[agent].key.clone()))
+                .collect(),
+            Followers::Shared(_) => Vec::new(),
+        };
+        for member in mentions.iter().chain(&direct) {
             match member {
                 Member::Agent(key) => {
                     if let Some(target) = self.agent_index(key) {
@@ -12047,9 +12058,19 @@ impl TanacodeApp {
                 ),
             }
         }
-        // 「メンション以外にも反応する」チャンネルなら、人のメンションの無い投稿もマスターに届ける
-        // （マスターが作業中なら、ほかのメンションと同じく受け箱に積む）。
-        if let Some(master) = self.unmentioned_listener(index, &author, &mentions) {
+        // 何人もいるスレッドの参加者と、「メンション以外にも反応する」チャンネルのマスターには、メンションの無い投稿として
+        // 届ける（作業中なら、ほかのメンションと同じく受け箱に積む）。マスターがスレッドの参加者なら、届けるのは 1 回だけ。
+        let mut listeners: Vec<(usize, bool)> = match &followers {
+            Followers::Shared(agents) => agents.iter().map(|&agent| (agent, true)).collect(),
+            Followers::Direct(_) => Vec::new(),
+        };
+        if let Some(master) = self.unmentioned_listener(index, &author, &mentions)
+            && !followers.agents().contains(&master)
+        {
+            listeners.push((master, false));
+        }
+        let earlier: Vec<Post> = earlier.unwrap_or_default();
+        for (listener, in_thread) in listeners {
             let header = self
                 .l
                 .t("unmentioned_header")
@@ -12059,16 +12080,20 @@ impl TanacodeApp {
             // 受け箱に積むなら（`deliver_unless` と同じ条件）、受け箱の最後の束にもう入っている投稿（まとめた投稿と
             // 添えた履歴）はスレッドの履歴から省き、同じ履歴を束の中で 1 回だけにする。上限で次の束になったときも、
             // 省いた履歴はすぐ前の束にあり、その束から順に届くので抜けない。
-            let queues = self.queues_delivery(master);
-            let bundled: Vec<String> = match self.agents[master].inbox.back() {
+            let queues = self.queues_delivery(listener);
+            let bundled: Vec<String> = match self.agents[listener].inbox.back() {
                 Some(Delivery {
-                    reason: DeliveryReason::Unmentioned { included, .. },
+                    reason:
+                        DeliveryReason::Unmentioned {
+                            included, thread, ..
+                        },
                     channel,
                     ..
-                }) if queues && *channel == delivery.channel => included.clone(),
+                }) if queues && *channel == delivery.channel && *thread == in_thread => {
+                    included.clone()
+                }
                 _ => Vec::new(),
             };
-            let earlier: Vec<Post> = earlier.unwrap_or_default();
             let fresh: Vec<Post> = earlier
                 .iter()
                 .filter(|post| !bundled.contains(&post.id))
@@ -12077,24 +12102,66 @@ impl TanacodeApp {
             let (thread, shown) = if fresh.is_empty() {
                 (String::new(), Vec::new())
             } else {
-                self.read_conversation(master);
-                self.thread_for_agent(master, &self.channels[index], &fresh)
+                self.read_conversation(listener);
+                self.thread_for_agent(listener, &self.channels[index], &fresh)
             };
             let mut included: Vec<String> = earlier.iter().map(|post| post.id.clone()).collect();
             included.push(id.clone());
-            let mut delivery = delivery;
+            let mut delivery = delivery.clone();
             delivery.read_posts.extend(shown);
-            // 案内（`UNMENTIONED_NOTE`）は始めるときに 1 回だけ添える（受け箱でまとめても重ならない）。
+            // 案内（`unmentioned_note`）は始めるときに 1 回だけ添える（受け箱でまとめても重ならない）。
             delivery.prompt = format!("{head}{thread}{prompt}");
             delivery.quotes = quoted(head.len() + thread.len());
             delivery.header = header;
             delivery.reason = DeliveryReason::Unmentioned {
                 posts: vec![id.clone()],
                 included,
+                thread: in_thread,
             };
-            self.deliver(master, delivery, now);
+            self.deliver(listener, delivery, now);
         }
         (id, mentions)
+    }
+
+    /// スレッドの中の、人のメンションの無い投稿を届けるエージェント。`earlier` はそのスレッドのここまでの投稿で、だれかが
+    /// 一度でもメンションした相手のうち、今もチャンネルにいる（アーカイブしていない）エージェントです。
+    /// - だれかにメンションした投稿は、今どおりその相手にだけ届けます（何人もいるスレッドで、相手を絞れるように）。
+    /// - エージェントの投稿は届けません（エージェントどうしで反応し続けないため）。
+    /// - ツールを使えないモデルは、返事がいつも自動で投稿され、自分への投稿かを選べないので、ツールを使える参加者がいれば
+    ///   外します（メンションすれば届く）。
+    fn thread_followers(
+        &self,
+        channel: usize,
+        author: &Member,
+        mentions: &[Member],
+        earlier: &[Post],
+    ) -> Followers {
+        if *author != Member::User || !mentions.is_empty() {
+            return Followers::Direct(Vec::new());
+        }
+        let present = self.mention_candidates(channel);
+        let agents: Vec<usize> = channel::mentioned_agents(earlier)
+            .into_iter()
+            .filter(|key| {
+                let member = Member::Agent((*key).to_owned());
+                present.iter().any(|(_, candidate)| *candidate == member)
+            })
+            .filter_map(|key| self.agent_index(key))
+            .collect();
+        let able: Vec<usize> = agents
+            .iter()
+            .copied()
+            .filter(|&agent| {
+                self.agent_connection(agent).is_none_or(|(profile, model)| {
+                    crate::provider::accepts_tools(profile.kind, &model)
+                })
+            })
+            .collect();
+        if agents.len() == 1 || able.is_empty() {
+            Followers::Direct(agents)
+        } else {
+            Followers::Shared(able)
+        }
     }
 
     /// メンションの無い投稿を届けるチャンネルマスター（`agents` の位置）。チャンネルの「メンション以外にも反応する」が
@@ -12575,8 +12642,10 @@ impl TanacodeApp {
     /// 読めたら（読み直しの時刻が来たか、開くなどほかの道で読めた）続きから始めます。どちらも後ろの依頼を先に始めません。
     fn start_from_inbox(&mut self, index: usize, now: f64) {
         while let Some((position, delivery)) = self.next_delivery(index) {
-            if matches!(delivery.reason, DeliveryReason::Unmentioned { .. })
-                && !self.still_listens(index, &delivery.channel)
+            if matches!(
+                delivery.reason,
+                DeliveryReason::Unmentioned { thread: false, .. }
+            ) && !self.still_listens(index, &delivery.channel)
             {
                 self.save_agent(index);
                 continue;
@@ -12705,9 +12774,9 @@ impl TanacodeApp {
         let waiting = (delivery.channel.clone(), delivery.post.clone());
         let reason = delivery.reason.clone();
         let mut delivery = delivery;
-        if matches!(reason, DeliveryReason::Unmentioned { .. }) {
+        if let DeliveryReason::Unmentioned { thread, .. } = reason {
             // メンションの無い投稿は、返すまでもなければ何もしないよう、終わりに案内を添える（まとめた分にも 1 回だけ）。
-            delivery.prompt.push_str(UNMENTIONED_NOTE);
+            delivery.prompt.push_str(unmentioned_note(thread));
         }
         // 引用した投稿は、ここで今の中身を文に入れる（待つ間に直した・消した分も、今の形で渡る）。
         let quoted = entry_quote::of_delivery(&delivery);
@@ -12887,9 +12956,13 @@ impl TanacodeApp {
                 DeliveryReason::Unmentioned {
                     posts: new_posts,
                     included: new_included,
+                    ..
                 },
             ) => {
-                if let DeliveryReason::Unmentioned { posts, included } = &mut queued.reason {
+                if let DeliveryReason::Unmentioned {
+                    posts, included, ..
+                } = &mut queued.reason
+                {
                     // 束の本文は、投稿ごとに場所と書いた人の見出しを付けて並べる（1 つ目は、まとめた時に見出しを足す）。
                     if posts.len() == 1 {
                         queued.text = format!("{}\n{}", queued.header, queued.text);
@@ -33868,11 +33941,15 @@ const MAX_BUNDLED_POSTS: usize = 20;
 const MAX_BUNDLE_CHARS: usize = 40_000;
 
 /// 受け箱の `queued` に、メンションの無い投稿 `new` を足してまとめられるか。どちらもメンションの無い投稿で、
-/// 同じチャンネルで、まとめる数と字の長さが上限に収まるときだけ。
+/// 届くわけ（スレッドの参加者か、マスターか）とチャンネルが同じで、まとめる数と字の長さが上限に収まるときだけ。
 fn bundle_fits(queued: &Delivery, new: &Delivery) -> bool {
     let (
-        DeliveryReason::Unmentioned { posts, .. },
-        DeliveryReason::Unmentioned { posts: adding, .. },
+        DeliveryReason::Unmentioned { posts, thread, .. },
+        DeliveryReason::Unmentioned {
+            posts: adding,
+            thread: new_thread,
+            ..
+        },
     ) = (&queued.reason, &new.reason)
     else {
         return false;
@@ -33883,8 +33960,9 @@ fn bundle_fits(queued: &Delivery, new: &Delivery) -> bool {
         + queued.prompt.chars().count()
         + UNMENTIONED_SEPARATOR.chars().count()
         + new.prompt.chars().count()
-        + UNMENTIONED_NOTE.chars().count();
+        + unmentioned_note(*thread).chars().count();
     queued.channel == new.channel
+        && thread == new_thread
         && posts.len() + adding.len() <= MAX_BUNDLED_POSTS
         && length <= MAX_BUNDLE_CHARS
 }
@@ -33894,6 +33972,34 @@ const UNMENTIONED_SEPARATOR: &str = "\n\n---\n\n";
 
 /// メンションの無い投稿をマスターに届けるとき、依頼の終わりに添える案内（モデルに向けた文なので英語）。
 const UNMENTIONED_NOTE: &str = "\n\n[This post did not mention anyone. You receive it because this channel lets its master see every post from the user. Reply or act only when it is useful; otherwise do nothing.]";
+
+/// メンションの無い投稿を、ほかの参加者もいるスレッドの参加者に届けるとき、依頼の終わりに添える案内。
+const THREAD_UNMENTIONED_NOTE: &str = "\n\n[This post did not mention anyone. You and other agents receive it because each of you was mentioned earlier in this thread. If it is meant for you, reply or act. If it is meant for another agent, or you have nothing useful to add, do nothing.]";
+
+/// メンションの無い投稿に添える案内（`thread` は、スレッドの参加者として届いたか）。
+fn unmentioned_note(thread: bool) -> &'static str {
+    if thread {
+        THREAD_UNMENTIONED_NOTE
+    } else {
+        UNMENTIONED_NOTE
+    }
+}
+
+/// スレッドの中のメンションの無い投稿を届ける参加者（`agents` の位置）と、その届け方（`thread_followers`）。
+enum Followers {
+    /// メンションと同じに届ける（相手が 1 人に決まるか、返すかを選べないモデルだけ）。
+    Direct(Vec<usize>),
+    /// メンションの無い投稿として届ける（何人もいるので、自分への投稿でなければ返さなくてよい）。
+    Shared(Vec<usize>),
+}
+
+impl Followers {
+    fn agents(&self) -> &[usize] {
+        match self {
+            Self::Direct(agents) | Self::Shared(agents) => agents,
+        }
+    }
+}
 
 /// 前の版のプランモードで計画の承認を待っていたエージェントの、次の依頼の頭に 1 回だけ添える 1 行（モデルに見せる）。
 /// 「プランモードは無くなったので、計画の承認は待たずに進めてよい」。
@@ -61175,6 +61281,163 @@ mod tests {
     }
 
     #[test]
+    fn スレッドで一度メンションされたエージェントには人の返信がメンションなしで届く() {
+        let dir = workspace();
+        let mut app = ollama_app(dir.path());
+        app.invite_new_agent(0, None, None);
+        app.invite_new_agent(0, None, None);
+        for agent in &mut app.agents {
+            agent.busy = true;
+        }
+        let names: Vec<String> = app.agents.iter().map(|agent| agent.name.clone()).collect();
+        let second = Member::Agent(app.agents[1].key.clone());
+        let post = |app: &mut TanacodeApp, author: &Member, text: &str, root: Option<&String>| {
+            app.publish(0, author.clone(), text.to_owned(), root.cloned(), 0.0)
+        };
+        let user = Member::User;
+        let waiting = |app: &TanacodeApp| -> Vec<Vec<Option<usize>>> {
+            (0..3).map(|index| unmentioned_count(app, index)).collect()
+        };
+        // 根でメンションした 1 人には、返信もメンションと同じに届く。ほかのエージェント（マスターも）には届かない。
+        let (root, _) = post(&mut app, &user, &format!("@{} 調べて", names[1]), None);
+        let (reply, mentions) = post(&mut app, &user, "続きも", Some(&root));
+        assert_eq!(waiting(&app), [vec![], vec![None, None], vec![]]);
+        let delivered = &app.agents[1].inbox[1];
+        assert_eq!(delivered.post, reply);
+        assert!(delivered.prompt.contains("続きも"));
+        // 投稿そのものには、メンションしたことを残さない。
+        assert!(mentions.is_empty());
+        assert!(app.channels[0].find(&reply).unwrap().mentions.is_empty());
+        // チャンネル直下と、ほかのスレッドの投稿は、今どおりだれにも届かない。
+        let (other, _) = post(&mut app, &user, "メモ", None);
+        post(&mut app, &user, "メモの続き", Some(&other));
+        assert_eq!(waiting(&app), [vec![], vec![None, None], vec![]]);
+        // エージェントのメンションの無い投稿は届けない。エージェントがメンションした相手は、参加者になる。
+        post(&mut app, &second, "調べています", Some(&root));
+        assert_eq!(waiting(&app), [vec![], vec![None, None], vec![]]);
+        let (call, _) = post(
+            &mut app,
+            &second,
+            &format!("@{} 見て", names[2]),
+            Some(&root),
+        );
+        assert_eq!(waiting(&app), [vec![], vec![None, None], vec![None]]);
+        // 参加者が何人もいれば、メンションの無い投稿として全員に届き、作業中にたまった分は 1 つにまとまる。
+        post(&mut app, &user, "どう？", Some(&root));
+        post(&mut app, &user, "急ぎです", Some(&root));
+        let shared = [vec![], vec![None, None, Some(2)], vec![None, Some(2)]];
+        assert_eq!(waiting(&app), shared);
+        // だれかにメンションした返信は、その相手にだけ届く。
+        post(&mut app, &user, &format!("@{} だけ", names[2]), Some(&root));
+        assert_eq!(
+            waiting(&app),
+            [vec![], vec![None, None, Some(2)], vec![None, Some(2), None]]
+        );
+        // メンションした投稿を消すと、その相手は参加者から外れる（もう 1 人だけなので、メンションと同じに届く）。
+        let named = app.channels[0].posts.last().unwrap().id.clone();
+        app.channels[0].delete(&named, &user).unwrap();
+        app.channels[0].delete(&call, &second).unwrap();
+        post(&mut app, &user, "もう 1 つ", Some(&root));
+        assert_eq!(
+            waiting(&app),
+            [
+                vec![],
+                vec![None, None, Some(2), None],
+                vec![None, Some(2), None]
+            ]
+        );
+        // アーカイブしたエージェントには届かない。
+        app.agents[1].archived = true;
+        post(&mut app, &user, "いる？", Some(&root));
+        assert_eq!(app.agents[1].inbox.len(), 4);
+    }
+
+    #[test]
+    fn スレッドの参加者のマスターには1回だけ届き_設定を切っても参加者の分は始める() {
+        let dir = workspace();
+        let mut app = empty_app(false, dir.path());
+        app.invite_new_agent(0, None, None);
+        app.set_master_hears_all(0, true);
+        app.agents[0].busy = true;
+        app.agents[1].busy = true;
+        let (master, member) = (app.agents[0].name.clone(), app.agents[1].name.clone());
+        // 参加者でないマスターにも、設定どおり届く。
+        let (alone, _) = app.publish(0, Member::User, format!("@{member} 頼む"), None, 0.0);
+        app.publish(0, Member::User, "続き A".to_owned(), Some(alone), 0.0);
+        assert_eq!(unmentioned_count(&app, 0), vec![Some(1)]);
+        assert_eq!(unmentioned_count(&app, 1), vec![None, None]);
+        app.agents[0].inbox.clear();
+        app.agents[1].inbox.clear();
+        // マスターも参加者なら、参加者として 1 回だけ届く。マスターとして届いた分とは、束を分ける。
+        let (root, _) = app.publish(
+            0,
+            Member::User,
+            format!("@{master} @{member} 頼む"),
+            None,
+            0.0,
+        );
+        app.agents[0].inbox.clear();
+        app.agents[1].inbox.clear();
+        app.publish(0, Member::User, "全体へ".to_owned(), None, 0.0);
+        app.publish(0, Member::User, "続き B".to_owned(), Some(root), 0.0);
+        assert_eq!(unmentioned_count(&app, 0), vec![Some(1), Some(1)]);
+        assert_eq!(unmentioned_count(&app, 1), vec![Some(1)]);
+        // 設定を切ると、マスターとして届いた分は始めずに外し、参加者としての分は案内を添えて始める。
+        app.set_master_hears_all(0, false);
+        app.agents[0].tx.send(UiEvent::Finished).unwrap();
+        app.handle_events(1.0);
+        assert!(app.agents[0].busy && app.agents[0].inbox.is_empty());
+        let shown = |app: &TanacodeApp, body: &str| {
+            app.agents[0]
+                .items
+                .iter()
+                .any(|item| matches!(item, ChatItem::Mention { text, .. } if text == body))
+        };
+        assert!(shown(&app, "続き B") && !shown(&app, "全体へ"));
+        // 自分への投稿でなければ返さないのが普通なので、投稿せずに終えても印を付けない。
+        assert!(app.agents[0].waiting_post.is_none());
+    }
+
+    #[test]
+    fn ツールを使えない参加者には_ほかに参加者がいるスレッドではメンションなしで届けない() {
+        let dir = workspace();
+        let mut app = ollama_app(dir.path());
+        app.invite_new_agent(0, None, None);
+        let painter = ConnectionProfile {
+            id: "painter".to_owned(),
+            kind: ProviderKind::Gemini,
+            ..app.settings.connections[0].clone()
+        };
+        app.settings.connections.push(painter);
+        app.agents[1].connection =
+            Some(("painter".to_owned(), "gemini-2.5-flash-image".to_owned()));
+        app.agents[0].busy = true;
+        app.agents[1].busy = true;
+        let (master, painter) = (app.agents[0].name.clone(), app.agents[1].name.clone());
+        // 1 人だけなら、返事が自動で投稿されるよう、メンションと同じに届く。
+        let (root, _) = app.publish(0, Member::User, format!("@{painter} 猫"), None, 0.0);
+        app.publish(
+            0,
+            Member::User,
+            "明るく".to_owned(),
+            Some(root.clone()),
+            0.0,
+        );
+        assert_eq!(unmentioned_count(&app, 1), vec![None, None]);
+        // ツールを使える参加者が加わったら、メンションしたときだけ届く。
+        app.publish(
+            0,
+            Member::User,
+            format!("@{master} 使って"),
+            Some(root.clone()),
+            0.0,
+        );
+        app.publish(0, Member::User, "どう？".to_owned(), Some(root), 0.0);
+        assert_eq!(unmentioned_count(&app, 0), vec![None, Some(1)]);
+        assert_eq!(unmentioned_count(&app, 1), vec![None, None]);
+    }
+
+    #[test]
     fn 手の空いたマスターはメンションの無い投稿ですぐ動き_投稿せずに終えても印を付けない() {
         let dir = workspace();
         let mut app = empty_app(false, dir.path());
@@ -62149,6 +62412,7 @@ mod tests {
             reason: DeliveryReason::Unmentioned {
                 posts: vec!["p-1".to_owned(), "p-2".to_owned()],
                 included: vec!["root".to_owned(), "p-1".to_owned(), "p-2".to_owned()],
+                thread: true,
             },
         };
         let back = store::delivery_from_value(&store::delivery_to_value(&delivery)).unwrap();

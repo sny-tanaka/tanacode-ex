@@ -5,7 +5,7 @@
 //! どの投稿からでもスレッドを始められます。
 //!
 //! 投稿はメンションされた相手にだけ届けます（届ける仕組みは画面側）。メンションのない投稿は、だれにも届かない
-//! メモとして残ります。1 つのチャンネルを 1 つの JSON ファイルにして、アプリのデータ領域の `channels/` に置きます。
+//! メモとして残ります。例外は人の投稿で、スレッドの中なら、そのスレッドで一度でもメンションされたエージェントに届きます。1 つのチャンネルを 1 つの JSON ファイルにして、アプリのデータ領域の `channels/` に置きます。
 
 pub(crate) use crate::channel_counts::{ChannelCounts, CountsCache, Posts};
 use crate::part::Part;
@@ -1275,6 +1275,24 @@ fn fold_name(name: &str) -> String {
         .to_lowercase()
         .nfkc()
         .collect()
+}
+
+/// スレッドの投稿 `posts` で、一度でもメンションされたエージェントの保存用 ID（初めにメンションされた順）。消した投稿の
+/// メンションは数えません（間違えて呼んだ相手は、その投稿を消せば外れる）。
+pub(crate) fn mentioned_agents(posts: &[Post]) -> Vec<&str> {
+    let mut agents: Vec<&str> = Vec::new();
+    for member in posts
+        .iter()
+        .filter(|post| !post.deleted())
+        .flat_map(|post| &post.mentions)
+    {
+        if let Member::Agent(key) = member
+            && !agents.contains(&key.as_str())
+        {
+            agents.push(key);
+        }
+    }
+    agents
 }
 
 /// 本文の `@名前` を、`candidates`（名前と相手）から拾います。名前のすぐ後が名前の字なら別の名前とみなします。

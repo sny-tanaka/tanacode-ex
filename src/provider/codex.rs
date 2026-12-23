@@ -41,6 +41,10 @@ pub(super) const DEFAULT_MODEL: &str = "default";
 pub(super) const TOOL_TIMEOUT_SECS: u64 = 24 * 60 * 60;
 /// MCP サーバーの合言葉を CLI に渡す環境変数（設定には値を書かず、変数の名前だけを書く）。
 pub(super) const TOKEN_ENV: &str = "TANACODE_EX_MCP_TOKEN";
+/// Codex が自分で足す、サンドボックスと確認の説明（`<permissions instructions>`）を入れるかの設定。
+/// `developer_instructions` より後ろに「読むことだけを許す・確認はできない」とだけ入り、モデルが tanacode-ex のツールまで
+/// 使えないと読むので、切って [`developer_instructions`] で説明する。文を外すだけで、読み取り専用のサンドボックスは変わらない。
+pub(super) const PERMISSIONS_NOTE: &str = "include_permissions_instructions";
 /// 切る Codex の機能。どれも tanacode-ex の確認を通らずに、コマンドの実行・画面やブラウザの操作・外部とのやり取りをするもの。
 /// ツールを呼ぶための JavaScript の実行の場（`code_mode_host`）は、MCP のツールもそこから呼ばれるので切らない。
 pub(super) const DISABLED_FEATURES: [&str; 16] = [
@@ -500,16 +504,26 @@ pub(super) struct Failure {
 }
 
 /// Codex の既定の指示のあとに、developer の発言として足す文。tanacode-ex の指示と、ツールの見え方を伝えます。
+///
+/// 読み取り専用なのも、使ってはいけないのも、Codex 内蔵のツールだけだとはっきり書く。広く書くと、モデルが
+/// 「作業フォルダに書けない」「チャンネルにエージェントを足せない」と読み、渡してあるツールを使わずに自分でやめる。
 pub(super) fn developer_instructions(system: &str) -> String {
+    let server = mcp_server::SERVER_NAME;
     format!(
         "{system}\n\
-         You are running inside tanacode-ex through the Codex CLI. Codex's own shell, browser, computer-use, \
-         plugin and sub-agent tools are disabled here, and the sandbox is read-only, so `apply_patch` cannot write files. \
-         The tanacode-ex tools named above are provided by the MCP server `{}` (for example `mcp__{}__read_workspace_file`); \
-         use those for reading, searching, writing and editing files and for running commands. \
-         Do not spawn or message other agents.\n",
-        mcp_server::SERVER_NAME,
-        mcp_server::SERVER_NAME,
+         You are running inside tanacode-ex through the Codex CLI. The tools named above are tanacode-ex tools. \
+         They come from the MCP server `{server}`, so their full names look like `mcp__{server}__read_workspace_file`.\n\
+         - Codex's own shell, browser, computer-use and plugin tools are turned off here, and Codex's own sandbox is read-only on purpose. \
+         That limits only Codex's built-in tools: `apply_patch` always fails, so do not use it. \
+         It does not make the workspace read-only for you.\n\
+         - The tanacode-ex tools run outside that sandbox. You may change files and run commands with the ones you are given, \
+         such as `mcp__{server}__edit_workspace_file`, `mcp__{server}__write_workspace_file` and `mcp__{server}__run_command`.\n\
+         - tanacode-ex checks every call to its tools and asks the user when approval is needed. Codex's approval policy (`never`) is not about them. \
+         The instructions above still decide what you should and should not do, but do not give up on a step because the environment \
+         looks read-only or approval looks unavailable: call the tool and go by its result.\n\
+         - Do not use Codex's built-in sub-agent tools (such as `spawn_agent`, `send_message` and `followup_task`). \
+         This is only about Codex's built-in tools. When you are given tanacode-ex tools that create, message, mention or delegate to agents \
+         (such as `mcp__{server}__create_agent`, `mcp__{server}__post_message` and `mcp__{server}__delegate_task`), you may use them as their descriptions say.\n",
     )
 }
 
@@ -562,6 +576,8 @@ impl Job<'_> {
         let mut config = vec![
             // 書き換えは tanacode-ex のツールと確認だけを通す。内蔵の apply_patch は読み取り専用で失敗させる。
             ("sandbox_mode".to_owned(), toml_string("read-only")),
+            // Codex が自分で足す「読み取り専用」の説明は外す（理由は `PERMISSIONS_NOTE`）。サンドボックスはそのまま効く。
+            (PERMISSIONS_NOTE.to_owned(), "false".to_owned()),
             // 確認は CLI では出さない（出しても答える人がいない）。tanacode-ex のツールの確認は Permission Engine が行う。
             ("approval_policy".to_owned(), toml_string("never")),
             (
@@ -1417,6 +1433,24 @@ mod tests {
     }
 
     #[test]
+    fn 読み取り専用と使ってはいけないのは内蔵のツールだけだと伝える() {
+        let text = developer_instructions("SYSTEM");
+        assert!(text.starts_with("SYSTEM\n"));
+        // 書き換えとコマンドは、tanacode-ex のツールでしてよい。
+        for tool in ["edit_workspace_file", "write_workspace_file", "run_command"] {
+            assert!(text.contains(&format!("`mcp__tanacode__{tool}`")), "{tool}");
+        }
+        assert!(text.contains("limits only Codex's built-in tools"));
+        assert!(text.contains("does not make the workspace read-only"));
+        // 使ってはいけないのは内蔵の子エージェントのツールで、チャンネルのツールは使ってよい。
+        assert!(text.contains("Do not use Codex's built-in sub-agent tools"));
+        assert!(!text.contains("Do not spawn or message other agents"));
+        for tool in ["create_agent", "post_message", "delegate_task"] {
+            assert!(text.contains(&format!("`mcp__tanacode__{tool}`")), "{tool}");
+        }
+    }
+
+    #[test]
     fn 内蔵のツールを止め_tanacode_ex_のツールだけを渡す引数を作る() {
         let (requests, _) = tokio::sync::mpsc::channel(1);
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -1454,6 +1488,7 @@ mod tests {
         assert!(!joined.contains("--disable code_mode_host"));
         assert!(args.contains(&"sandbox_mode=\"read-only\"".to_owned()));
         assert!(args.contains(&"approval_policy=\"never\"".to_owned()));
+        assert!(args.contains(&"include_permissions_instructions=false".to_owned()));
         assert!(args.contains(&format!("mcp_servers.tanacode.url=\"{}\"", server.url)));
         assert!(args.contains(&"web_search=\"disabled\"".to_owned()));
         assert!(args.contains(&"model_reasoning_effort=\"high\"".to_owned()));

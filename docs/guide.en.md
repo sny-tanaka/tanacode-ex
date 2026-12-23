@@ -168,7 +168,14 @@ You can operate tanacode-ex on this Mac from your phone's browser. It is off by 
 3. Click Add device and scan the QR code shown on the Mac with your phone's camera to open the page (registration stays open for 10 minutes). On iPhone and iPad, open it in Safari, choose "Add to Home Screen", and open it again from the Home Screen. You can register and log in only there, because the key used to log in is kept in the Home Screen app.
 4. If the registration code field on the phone is empty, type the code shown on the Mac, then register. Type the number shown on the phone into the Mac to approve it.
 
-On the phone, touch and hold a message or a reply to quote it, copy it or select text.
+Switch screens with the tabs at the bottom of the phone.
+
+- **Home**: your channels. Unread channels are bold, and mentions of you show as a number. "Threads" at the top gathers posts with replies.
+- **DMs**: one-to-one conversations with agents.
+- **Activity**: confirmations waiting for you, mentions of you and stamps on your posts.
+- **Later**: posts you saved for later.
+
+In channels and threads you can post, reply, mention, attach images and files, and answer confirmation and question cards. Touch and hold a post to add a stamp, reply in a thread, copy it or save it for later; on your own posts you can also edit and delete. In a conversation with an agent, touch and hold a message or a reply to quote it, copy it or select text. Creating or deleting channels and adding agents is done on the Mac.
 
 ### Notifications
 

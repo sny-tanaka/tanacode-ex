@@ -691,6 +691,42 @@ impl TanacodeApp {
         self.with_files_note(&text, &files)
     }
 
+    /// スマホから届いたファイルを、送る物の形にします（送ったあとに捨てる写しも返す。小さな画像は中身を取り出すので、写しは
+    /// 要らなくなる）。1 つでも写しが消えていれば、送らずに断ります。
+    pub(super) fn phone_attachments(
+        &self,
+        files: &[PhoneFile],
+    ) -> Result<(Vec<Attachment>, Vec<Copying>), SendOutcome> {
+        // 1 つでも消えていれば送らない（黙って減らさない）。どれが消えたかを返し、スマホに中身を送り直してもらう。
+        let missing: Vec<String> = files
+            .iter()
+            .filter(|file| file.opened.is_none())
+            .map(|file| file.stored.clone())
+            .collect();
+        if !missing.is_empty() {
+            let names: Vec<&str> = missing
+                .iter()
+                .map(|name| post_file::display_name(name))
+                .collect();
+            let reason = self
+                .l
+                .t("phone_send_missing")
+                .replace("{names}", &names.join(", "));
+            return Err(SendOutcome::Refused { reason, missing });
+        }
+        let (mut items, mut shown_once) = (Vec::new(), Vec::new());
+        for file in files.iter().filter_map(|file| file.opened.clone()) {
+            match file.take_image() {
+                Some(image) => {
+                    items.push(Attachment::Image(image));
+                    shown_once.push(file);
+                }
+                None => items.push(Attachment::File(file)),
+            }
+        }
+        Ok((items, shown_once))
+    }
+
     /// スマホの画面からの依頼を送り、どうなったかを返します。小さな画像は、Mac の入力欄で添えたときと同じく中身を見せます。
     /// 作業中・アップデートや worktree の用意を待つ間・先に待っている依頼があるときは、Mac の入力欄と同じく受け箱に積みます
     /// （わけは `Hold`）。始められなければ、写しを送る前の
@@ -707,33 +743,10 @@ impl TanacodeApp {
         if let Some(key) = self.command_refusal(index, command.as_ref()) {
             return SendOutcome::refused(self.l.t(key));
         }
-        // 1 つでも消えていれば送らない（黙って減らさない）。どれが消えたかを返し、スマホに中身を送り直してもらう。
-        let missing: Vec<String> = files
-            .iter()
-            .filter(|file| file.opened.is_none())
-            .map(|file| file.stored.clone())
-            .collect();
-        if !missing.is_empty() {
-            let names: Vec<&str> = missing
-                .iter()
-                .map(|name| post_file::display_name(name))
-                .collect();
-            let reason = self
-                .l
-                .t("phone_send_missing")
-                .replace("{names}", &names.join(", "));
-            return SendOutcome::Refused { reason, missing };
-        }
-        let (mut items, mut shown_once) = (Vec::new(), Vec::new());
-        for file in files.iter().filter_map(|file| file.opened.clone()) {
-            match file.take_image() {
-                Some(image) => {
-                    items.push(Attachment::Image(image));
-                    shown_once.push(file);
-                }
-                None => items.push(Attachment::File(file)),
-            }
-        }
+        let (items, shown_once) = match self.phone_attachments(files) {
+            Ok(found) => found,
+            Err(refused) => return refused,
+        };
         let Some(mut out) = self.outgoing(text.to_owned(), text.to_owned(), items) else {
             return SendOutcome::refused(self.l.t("post_images_failed"));
         };

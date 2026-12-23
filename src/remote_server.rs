@@ -63,12 +63,13 @@ const ALIVE_CHECK: Duration = Duration::from_secs(10);
 const LOGIN_JS: &str = include_str!("../assets/remote/login.js");
 const LOGIN_CSS: &str = include_str!("../assets/remote/login.css");
 /// スマホの画面のスクリプト。頭に、画面に触らない部分（依頼を送る順・順番待ちから取り消す順の決まりと、上のバーの割り当て、長押しの
-/// 決まり。テストで動かして確かめる）をつなぐ。
+/// 決まり、投稿の見せ方の決まり。テストで動かして確かめる）をつなぐ。
 const APP_JS: &str = concat!(
     include_str!("../assets/remote/outbox.js"),
     include_str!("../assets/remote/queue.js"),
     include_str!("../assets/remote/bar.js"),
     include_str!("../assets/remote/press.js"),
+    include_str!("../assets/remote/chat.js"),
     include_str!("../assets/remote/app.js")
 );
 const APP_CSS: &str = include_str!("../assets/remote/app.css");
@@ -76,7 +77,7 @@ const APP_CSS: &str = include_str!("../assets/remote/app.css");
 const APP_SERVICE_WORKER: &str = include_str!("../assets/remote/sw.js");
 
 /// スマホの画面の文言の鍵（ロケールの `remote_app_` の後ろ）。画面のスクリプトでも同じ名前で引く。
-const APP_MESSAGE_KEYS: [&str; 128] = [
+const APP_MESSAGE_KEYS: [&str; 154] = [
     "row_menu",
     "row_copy",
     "row_copied",
@@ -114,7 +115,33 @@ const APP_MESSAGE_KEYS: [&str; 128] = [
     "send_attach_failed",
     "file_download",
     "file_downloading",
-    "sessions",
+    "lang",
+    "home",
+    "dm",
+    "dm_all",
+    "activity",
+    "later",
+    "find",
+    "find_none",
+    "channels_empty",
+    "channel_empty",
+    "you",
+    "workspace",
+    "today",
+    "yesterday",
+    "image_open",
+    "stamp_add",
+    "post_more",
+    "thread_reply",
+    "post_edit",
+    "post_delete",
+    "post_delete_confirm",
+    "editing",
+    "post_gone",
+    "mention_pick",
+    "to_latest",
+    "thread_placeholder",
+    "channel_placeholder",
     "empty",
     "back",
     "send",
@@ -208,7 +235,18 @@ const APP_MESSAGE_KEYS: [&str; 128] = [
 ];
 
 /// スマホの画面で使うアイコン（画面のスクリプトの中の名前と、Mac と同じ線画）。
-const APP_ICONS: [(&str, Icon); 34] = [
+const APP_ICONS: [(&str, Icon); 45] = [
+    ("search", Icon::Search),
+    ("hash", Icon::Hash),
+    ("thread", Icon::Thread),
+    ("chat", Icon::Chat),
+    ("at", Icon::At),
+    ("bookmark", Icon::Bookmark),
+    ("image", Icon::Image),
+    ("warning", Icon::Warning),
+    ("add_stamp", Icon::AddStamp),
+    ("crown", Icon::Crown),
+    ("down", Icon::ArrowDown),
     ("quote", Icon::Quote),
     ("select", Icon::Pointer),
     ("code", Icon::Code),
@@ -248,7 +286,31 @@ const APP_ICONS: [(&str, Icon); 34] = [
 const APP_ICON_SIZE: IconSize = IconSize::Medium;
 
 /// スマホの画面で、Mac の画面と同じ文をそのまま使う文言の鍵（ロケールの鍵のまま。画面のスクリプトでも同じ名前で引く）。
-const APP_SHARED_KEYS: [&str; 51] = [
+const APP_SHARED_KEYS: [&str; 74] = [
+    // チャンネル・スレッド・一覧（Mac の一覧と投稿と同じ文）
+    "threads",
+    "channels",
+    "members_others",
+    "member_master",
+    "members_count",
+    "saved_kind",
+    "saved_add",
+    "saved_remove",
+    "saved_empty",
+    "post_edited",
+    "post_deleted",
+    "unread_line",
+    "replies",
+    "replies_one",
+    "inbox_kind_await",
+    "inbox_kind_mention",
+    "inbox_kind_stamp",
+    "inbox_empty",
+    "threads_empty",
+    "copy_text",
+    "event_started",
+    "post_image_missing",
+    "tab_thread",
     // 引用の札とメニュー（Mac と同じ文）
     "quote_part",
     "quote_remove",
@@ -861,6 +923,8 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String)
     let mut sent_list: Option<Arc<str>> = None;
     // 送った自分のアイコン（画像なので、前に出たときにも送り直さず、変わったときだけ送る。画面は接続の間、持ち続ける）
     let mut sent_icon: Arc<str> = Arc::default();
+    // 送った顔とスタンプの絵（自分のアイコンと同じく、変わったときだけ送る）
+    let mut sent_faces: Arc<str> = Arc::default();
     // 前に送った会話（エージェントの鍵と中身。無い会話は中身が `None`）。`None` なら次は全部を送る
     let mut sent_conversation: Option<(String, Option<Arc<crate::remote_app::Conversation>>)> =
         None;
@@ -992,6 +1056,13 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String)
             }
             sent_icon = current.user_icon.clone();
         }
+        if visible && sent_faces != current.faces {
+            let message = format!("{{\"type\":\"faces\",\"data\":{}}}", current.faces);
+            if socket.send(Message::Text(message.into())).await.is_err() {
+                return;
+            }
+            sent_faces = current.faces.clone();
+        }
         if visible && sent_list.as_ref() != Some(&current.list) && !current.list.is_empty() {
             let message = format!("{{\"type\":\"list\",\"data\":{}}}", current.list);
             if socket.send(Message::Text(message.into())).await.is_err() {
@@ -1042,7 +1113,7 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String)
         // スマホが無い会話として閉じるため）
         if let Some(key) = opened
             .as_ref()
-            .filter(|key| visible && !current.pending.contains(*key))
+            .filter(|key| visible && !current.waits_for(key))
         {
             // ずれの備えの番号が進んだら、差分でなく全部を送り直す
             if current.resync != resync {
@@ -1479,10 +1550,18 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String)
                     continue;
                 }
                 if message["type"] == "open" {
+                    let before = opened.take();
                     opened = message["agent"].as_str().filter(|key| key.len() <= crate::remote_app::MAX_AGENT_KEY).map(str::to_owned);
-                    sent_conversation = None;
+                    // 同じ場所で出す投稿の数だけを増やしたとき（`depth`）は、前に送った物との差分のまま続ける
+                    if opened != before {
+                        sent_conversation = None;
+                    }
                     let agent = opened.clone();
-                    viewing.update(|seen| seen.agent = agent);
+                    let depth = message["depth"].as_u64().unwrap_or_default().min(crate::remote_app::MAX_POSTS as u64) as usize;
+                    viewing.update(|seen| {
+                        seen.agent = agent;
+                        seen.depth = depth;
+                    });
                     // Mac がまだ読んでいない会話なら、Mac の画面を起こして読ませる（定期の描き直しを待たない）
                     repaint(&shared);
                     continue;
@@ -1692,6 +1771,14 @@ async fn answer(
         };
         return (reply, None);
     }
+    // 投稿への操作（スタンプ・編集・削除・既読・カードの答え）。Mac の画面が返事をするまで待つ
+    if crate::remote_app::is_post_call(kind) {
+        let reply = match answer_post(shared, message).await {
+            Ok(value) => contents::reply_ok(id, &value),
+            Err(failure) => contents::reply_error(id, failure, None),
+        };
+        return (reply, None);
+    }
     // ファイルの添付（置き場への写し）と、受け取ったファイルの保存
     if let Some(kind) = crate::remote_files::FileCall::from_id(kind) {
         let workspace = message["agent"]
@@ -1812,6 +1899,25 @@ async fn answer_queue(
         .link
         .commands
         .send(Command::Queue(request))
+        .map_err(|_| Failure::Failed)?;
+    repaint(shared);
+    value.await.map_err(|_| Failure::Failed)
+}
+
+/// 投稿への操作を Mac の画面に渡し、返事を待ちます。
+async fn answer_post(
+    shared: &Shared,
+    message: &Value,
+) -> Result<Value, crate::remote_contents::Failure> {
+    use crate::remote_app::{Answer, parse_post_request};
+    use crate::remote_contents::Failure;
+    let mut request = parse_post_request(message).ok_or(Failure::BadRequest)?;
+    let (sender, value) = tokio::sync::oneshot::channel();
+    request.answer = Answer::to(sender);
+    shared
+        .link
+        .commands
+        .send(Command::Post(request))
         .map_err(|_| Failure::Failed)?;
     repaint(shared);
     value.await.map_err(|_| Failure::Failed)
@@ -2164,6 +2270,12 @@ fn app_html(messages: &dyn Fn(&str) -> String) -> String {
 </header>
 <p class="connection" id="connection" role="status"></p>
 <main id="view"></main>
+<nav class="tabs" id="tabs" hidden>
+  <button class="tab" id="tab-home"></button>
+  <button class="tab" id="tab-dm"></button>
+  <button class="tab" id="tab-activity"></button>
+  <button class="tab" id="tab-later"></button>
+</nav>
 <div class="row-cover" id="row-cover" aria-hidden="true" hidden></div>
 <div class="bar-menu row-menu" id="row-menu" role="menu" hidden></div>
 <script type="application/json" id="messages">{data}</script>
@@ -2700,6 +2812,89 @@ mod tests {
         assert_eq!(next_text(&mut stream).await, icon("data:b"));
         publish(r#"{"n":3}"#, "data:b");
         assert_eq!(next_text(&mut stream).await, list(3));
+    }
+
+    #[tokio::test]
+    async fn チャンネルを開くと作られるまで待って届き_投稿への操作を_mac_へ渡す() {
+        use crate::remote_app::{Command, Conversation, PostDeed};
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message as Ws;
+        let auth = RemoteAuth::memory();
+        let app = crate::remote_app::AppSide::default();
+        let base = serve_with(auth.clone(), app.link()).await;
+        let rp = rp();
+        let mut phone = Phone::new();
+        phone.pair(&auth, &rp);
+        let token = phone.login(&auth, &rp).unwrap().token;
+        let cookie = format!("{SESSION_COOKIE}={token}");
+        let publish = |faces: &str, place: Option<Option<&str>>| {
+            let mut snapshot = Snapshot {
+                list: Arc::from(r#"{"n":1}"#),
+                faces: Arc::from(faces),
+                ..Default::default()
+            };
+            if let Some(shown) = place {
+                snapshot.places.insert("channel:c1".to_owned());
+                if let Some(shown) = shown {
+                    snapshot.conversations.insert(
+                        "channel:c1".to_owned(),
+                        Arc::new(Conversation::parse(shown)),
+                    );
+                }
+            }
+            app.publish(snapshot);
+        };
+        publish(r#"{"f":1}"#, None);
+        let challenge = auth.lock().challenge(Purpose::Ticket);
+        let ticket = auth
+            .lock()
+            .ticket(&token, &challenge, &phone.binding_sign(&challenge))
+            .unwrap();
+        let mut stream = ws_connect(&base, Some(&cookie), Some("https://mac.example.ts.net"))
+            .await
+            .unwrap();
+        for message in [
+            json!({ "type": "hello", "ticket": ticket }),
+            json!({ "type": "open", "agent": "channel:c1", "depth": 120 }),
+        ] {
+            stream.send(Ws::text(message.to_string())).await.unwrap();
+        }
+        let faces = |n: u64| Some(json!({ "type": "faces", "data": { "f": n } }));
+        assert_eq!(next_text(&mut stream).await, faces(1));
+        assert_eq!(next_text(&mut stream).await.unwrap()["type"], "list");
+        // まだ見ていない場所は、無いと出さずに待つ（次に届くのは、変わった顔）
+        publish(r#"{"f":2}"#, None);
+        assert_eq!(next_text(&mut stream).await, faces(2));
+        assert_eq!(app.depth("channel:c1"), 120);
+        publish(r#"{"f":2}"#, Some(Some(r#"{"key":"channel:c1"}"#)));
+        let shown = next_text(&mut stream).await.unwrap();
+        assert_eq!(shown["type"], "conversation");
+        assert_eq!(shown["data"]["key"], "channel:c1");
+        // 投稿への操作は Mac へ渡り、返事が返る
+        let call = json!({
+            "type": "call", "id": 7, "kind": "post_delete", "agent": "channel:c1", "post": "p1",
+        });
+        stream.send(Ws::text(call.to_string())).await.unwrap();
+        let request = loop {
+            if let Some(Command::Post(request)) = app.take_commands().pop() {
+                break request;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        };
+        assert_eq!(request.deed, PostDeed::Delete);
+        assert_eq!(
+            (request.channel.as_str(), request.post.as_str()),
+            ("c1", "p1")
+        );
+        request.answer.send(json!({ "state": "done" }));
+        let reply = next_text(&mut stream).await.unwrap();
+        assert_eq!(reply["id"], 7);
+        assert_eq!(reply["value"]["state"], "done");
+        // 無くなった場所は、無いと出す
+        publish(r#"{"f":2}"#, Some(None));
+        let gone = next_text(&mut stream).await.unwrap();
+        assert_eq!(gone["type"], "conversation");
+        assert_eq!(gone["data"], Value::Null);
     }
 
     #[tokio::test]
@@ -4328,6 +4523,132 @@ mod tests {
             })
         });
         serde_json::from_str(&result).unwrap()
+    }
+
+    /// `chat.js` の式を動かす。
+    fn run_chat(expression: &str) -> Value {
+        run_js(format!(
+            "{}\nJSON.stringify({expression})",
+            include_str!("../assets/remote/chat.js")
+        ))
+    }
+
+    #[test]
+    fn スマホの投稿の_markdown_は部品にして出し_http_でない_url_はリンクにしない() {
+        let inline = |text: &str| {
+            run_chat(&format!(
+                "Chat.inline({}, {{ names: ['確認', 'you'], me: 'you' }})",
+                json!(text)
+            ))
+        };
+        assert_eq!(
+            inline("**太字** と `a*b*`"),
+            json!([
+                { "t": "bold", "in": [{ "t": "text", "text": "太字" }] },
+                { "t": "text", "text": " と " },
+                { "t": "code", "text": "a*b*" },
+            ])
+        );
+        // 動く物・ページの中の飛び先になる URL は、字のまま出す
+        for text in [
+            "[押す](javascript:alert(1))",
+            "[押す](data:text/html,x)",
+            "[押す](//evil.example)",
+        ] {
+            let shown = inline(text).to_string();
+            assert!(!shown.contains("\"link\""), "{shown}");
+        }
+        let link = inline("詳しくは https://example.com/a_(b)。");
+        assert_eq!(link[1]["t"], "link");
+        assert_eq!(link[1]["href"], "https://example.com/a_(b)");
+        // HTML は字のまま
+        assert_eq!(
+            inline("<img src=x onerror=y>"),
+            json!([{ "t": "text", "text": "<img src=x onerror=y>" }])
+        );
+        // メンションは、いる人の名前だけ。自分宛ては印を付ける
+        let at = inline("@you と @確認 と @いない人");
+        let named: Vec<&Value> = at
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|part| part["t"] == "at")
+            .collect();
+        assert_eq!(named.len(), 2);
+        assert_eq!(named[0]["me"], true);
+        assert_ne!(named[1]["me"], true);
+        let blocks = run_chat(&format!(
+            "Chat.blocks({}, {{}}).map((block) => block.t)",
+            json!(
+                "# 題\n本文\n\n- 一\n- 二\n\n```rust\n**x**\n```\n> 引用\n\n|a|b|\n|--|--|\n|1|2|"
+            )
+        ));
+        assert_eq!(
+            blocks,
+            json!(["head", "p", "item", "item", "pre", "quote", "table"])
+        );
+    }
+
+    #[test]
+    fn スマホの投稿の並びは_日と未読の線を挟み_同じ人の続きをまとめる() {
+        let arrange = |items: Value, more: &str| {
+            run_chat(&format!(
+                "Chat.arrange({items}, {{ day: (at) => Math.floor(at / 86400), {more} }})\
+                 .map((entry) => entry.joined ? `${{entry.row}}+` : entry.row)"
+            ))
+        };
+        let post = |row: &str, from: &str, time: u64| json!({ "kind": "post", "row": row, "from": { "key": from }, "time": time });
+        let items = json!([
+            post("a", "x", 1000),
+            post("b", "x", 1200),
+            post("c", "x", 1600),
+            post("d", "y", 1610),
+            post("e", "y", 86_500),
+        ]);
+        assert_eq!(
+            arrange(items.clone(), "fresh: null"),
+            json!(["day:0", "a", "b+", "c", "d", "day:1", "e"])
+        );
+        assert_eq!(
+            arrange(items.clone(), "fresh: 'b'"),
+            json!(["day:0", "a", "fresh", "b", "c", "d", "day:1", "e"])
+        );
+        // スレッドは日の線を引かず、根と返信の間に線を引く
+        assert_eq!(
+            arrange(items, "thread: { count: 4, skipped: 0 }"),
+            json!(["a", "split", "b", "c", "d", "e"])
+        );
+        // エージェントとの会話では、ほかの場所から届いた依頼のあとの返事に、名前を出す
+        assert_eq!(
+            run_chat(
+                "Chat.arrangeDirect(['mention', 'assistant', 'assistant', 'user'].map((kind) => ({ kind })))\
+                 .map((entry) => Boolean(entry.joined))"
+            ),
+            json!([false, false, true, false])
+        );
+    }
+
+    #[test]
+    fn スマホのメンションの候補は_書きかけの名前に合う順に出し_選ぶと書き足す() {
+        let members = "[{ name: 'Checker' }, { name: 'check' }, { name: '確認' }]";
+        let names = |typed: &str| {
+            run_chat(&format!(
+                "Chat.matches({members}, '{typed}').map((member) => member.name)"
+            ))
+        };
+        assert_eq!(names("check"), json!(["check", "Checker"]));
+        assert_eq!(names("ck"), json!(["Checker", "check"]));
+        assert_eq!(names("確"), json!(["確認"]));
+        assert_eq!(
+            run_chat("Chat.partial('見て @確', 5)"),
+            json!({ "from": 3, "partial": "確" })
+        );
+        // メールの字の途中などでは出さない
+        assert_eq!(run_chat("Chat.partial('a@b', 3)"), Value::Null);
+        assert_eq!(
+            run_chat("Chat.mention('見て @確', 5, 3, '確認')")["text"],
+            "見て @確認 "
+        );
     }
 
     #[test]

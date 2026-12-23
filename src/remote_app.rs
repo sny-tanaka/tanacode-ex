@@ -31,6 +31,78 @@ pub(crate) const MAX_AGENT_KEY: usize = 128;
 /// スマホから送れる依頼の長さの上限（字）。
 pub(crate) const MAX_REQUEST: usize = 20_000;
 
+/// チャンネルを開いたときに出す投稿の数（終わりから）。スマホが上へ送ると、`MAX_POSTS` まで増やして頼む。
+pub(crate) const FIRST_POSTS: usize = 50;
+/// 1 つの場所で出す投稿と一覧の行の数の上限。
+pub(crate) const MAX_POSTS: usize = 1000;
+
+/// スマホが会話と同じ仕組み（開く・差分で受ける・送る）で開く、エージェントの会話のほかの場所。会話の鍵の代わりに
+/// [`PhonePlace::key`] の字で指します（エージェントの鍵には `:` が入らないので、取り違えない）。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum PhonePlace {
+    /// すべてのチャンネルのスレッドの一覧。
+    Threads,
+    /// 自分に向いた物の一覧（Mac の受信箱）。
+    Activity,
+    /// 後で見る投稿の一覧。
+    Later,
+    /// チャンネル（ID）の直下。
+    Channel(String),
+    /// チャンネルの中の 1 つのスレッド（根の投稿の ID。返信がまだ無い投稿でもよい）。
+    Thread { channel: String, root: String },
+}
+
+impl PhonePlace {
+    pub(crate) fn parse(key: &str) -> Option<Self> {
+        let id = |id: &str| crate::store::valid_id(id).then(|| id.to_owned());
+        match key.split_once(':')? {
+            ("view", "threads") => Some(Self::Threads),
+            ("view", "activity") => Some(Self::Activity),
+            ("view", "later") => Some(Self::Later),
+            ("channel", channel) => Some(Self::Channel(id(channel)?)),
+            ("thread", rest) => {
+                let (channel, root) = rest.split_once(':')?;
+                Some(Self::Thread {
+                    channel: id(channel)?,
+                    root: id(root)?,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// 投稿のある場所（`root` が無ければチャンネル直下）。
+    pub(crate) fn of(channel: &str, root: Option<&str>) -> Self {
+        let channel = channel.to_owned();
+        match root {
+            Some(root) => Self::Thread {
+                channel,
+                root: root.to_owned(),
+            },
+            None => Self::Channel(channel),
+        }
+    }
+
+    pub(crate) fn key(&self) -> String {
+        match self {
+            Self::Threads => "view:threads".to_owned(),
+            Self::Activity => "view:activity".to_owned(),
+            Self::Later => "view:later".to_owned(),
+            Self::Channel(channel) => format!("channel:{channel}"),
+            Self::Thread { channel, root } => format!("thread:{channel}:{root}"),
+        }
+    }
+
+    /// 投稿を並べる場所なら、チャンネルの ID と、スレッドの根。
+    pub(crate) fn posts(&self) -> Option<(&str, Option<&str>)> {
+        match self {
+            Self::Channel(channel) => Some((channel, None)),
+            Self::Thread { channel, root } => Some((channel, Some(root))),
+            Self::Threads | Self::Activity | Self::Later => None,
+        }
+    }
+}
+
 /// Mac の画面が出す、いまの様子。`list` は一覧の JSON、`conversations` はエージェントの鍵ごとの会話の JSON、
 /// `workspaces` はエージェントの鍵ごとの作業フォルダ（スマホに頼まれた中身を作るときに使い、スマホへは出さない）。
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -39,7 +111,13 @@ pub(crate) struct Snapshot {
     /// 自分のアイコンの画像（data URL）。一覧はよく変わるので一覧には入れず、待ち受けは、つないだときと変わったときだけ
     /// 別の伝文（`user_icon`）で送る。
     pub user_icon: Arc<str>,
+    /// エージェントの顔とスタンプの絵（data URL の JSON）。`user_icon` と同じく、つないだときと変わったときだけ
+    /// 別の伝文（`faces`）で送る。
+    pub faces: Arc<str>,
+    /// エージェントの会話と、チャンネルなどの場所（`PhonePlace::key`）。
     pub conversations: HashMap<String, Arc<Conversation>>,
+    /// 今回見た場所（`PhonePlace::key`）。ここに無い場所は、まだ作っていない（無い場所とは決めずに待つ）。
+    pub places: std::collections::HashSet<String>,
     /// ずれの備えの番号。Mac が `REMOTE_RESYNC_EVERY` 秒ごと（画面の見直しの間隔 `SYNC_TICK` で起きたフレームに乗せる）に
     /// 1 つ進め、待ち受けは進んだら、開いている会話を差分でなく全部送り直す。
     pub resync: u64,
@@ -57,6 +135,14 @@ pub(crate) struct Snapshot {
     pub tools: HashMap<String, HashMap<String, ToolShown>>,
     /// 添えたファイルの写しの置き場（スマホから届いたファイルを置く。スマホへは出さない）。
     pub attached_files: Option<std::path::PathBuf>,
+}
+
+impl Snapshot {
+    /// 開いた会話か場所 `key` を、Mac がまだ作っていないか（待ち受けは、作られるまで何も出さずに待つ）。
+    pub(crate) fn waits_for(&self, key: &str) -> bool {
+        self.pending.contains(key)
+            || (PhonePlace::parse(key).is_some() && !self.places.contains(key))
+    }
 }
 
 /// スマホへ出す会話 1 つ。件（`items`）は 1 件ずつ JSON の字で持ち、待ち受けが前に送った物と件ごとに比べて、変わった件
@@ -425,11 +511,140 @@ pub(crate) fn parse_queue_request(message: &Value) -> Option<QueueRequest> {
     })
 }
 
+/// 投稿への、スマホからの操作。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum PostDeed {
+    /// スタンプを付ける・外す。
+    React { stamp: String, on: bool },
+    /// 自分の投稿の本文を直す。
+    Edit { text: String },
+    /// 自分の投稿を消す。
+    Delete,
+    /// この投稿まで読んだ（場所の最後の投稿のときだけ、既読を進める）。
+    Read,
+    /// 後で見るに入れる・外す。
+    Save { on: bool },
+    /// 切っていない全文をもらう。
+    Text,
+    /// カードの実行許可に答える（`id` は見えていたカードの印）。
+    Permission { id: String, reply: PermissionReply },
+    /// カードの質問に答える（`answers` が `None` なら、答えずに閉じる）。
+    Question {
+        id: String,
+        answers: Option<Vec<QuestionDraft>>,
+    },
+}
+
+/// 投稿への操作の頼み（`{type:call, kind:post_react など, agent: 場所の鍵, post, …}`）。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PostRequest {
+    pub channel: String,
+    pub post: String,
+    pub deed: PostDeed,
+    pub answer: Answer<Value>,
+}
+
+/// 投稿への操作の頼みの種類の頭。
+const POST_CALL: &str = "post_";
+
+/// 頼みが、投稿への操作の種類か。
+pub(crate) fn is_post_call(kind: &str) -> bool {
+    kind.starts_with(POST_CALL)
+}
+
+/// 投稿への操作の頼みを読む（形が違えば `None`）。
+pub(crate) fn parse_post_request(message: &Value) -> Option<PostRequest> {
+    let place = PhonePlace::parse(message["agent"].as_str()?)?;
+    let (channel, _) = place.posts()?;
+    let post = message["post"]
+        .as_str()
+        .filter(|id| crate::store::valid_id(id))?
+        .to_owned();
+    let short = |key: &str| {
+        message[key]
+            .as_str()
+            .filter(|value| !value.is_empty() && value.len() <= MAX_TOKEN)
+            .map(str::to_owned)
+    };
+    let deed = match message["kind"].as_str()?.strip_prefix(POST_CALL)? {
+        "react" => PostDeed::React {
+            stamp: short("stamp")?,
+            on: message["on"].as_bool()?,
+        },
+        "edit" => PostDeed::Edit {
+            text: message["text"]
+                .as_str()
+                .map(str::trim)
+                .filter(|text| !text.is_empty() && text.chars().count() <= MAX_REQUEST)?
+                .to_owned(),
+        },
+        "delete" => PostDeed::Delete,
+        "read" => PostDeed::Read,
+        "save" => PostDeed::Save {
+            on: message["on"].as_bool()?,
+        },
+        "text" => PostDeed::Text,
+        "permission" => PostDeed::Permission {
+            id: short("id")?,
+            reply: permission_reply(message)?,
+        },
+        "question" => PostDeed::Question {
+            id: short("id")?,
+            answers: question_answers(message)?,
+        },
+        _ => return None,
+    };
+    Some(PostRequest {
+        channel: channel.to_owned(),
+        post,
+        deed,
+        answer: Answer::default(),
+    })
+}
+
+/// 確認への答え（`reply`）を読む。
+fn permission_reply(message: &Value) -> Option<PermissionReply> {
+    match message["reply"].as_str()? {
+        "allow" => Some(PermissionReply::Allow),
+        "session" => Some(PermissionReply::AllowForSession),
+        "deny" => Some(PermissionReply::Deny),
+        _ => None,
+    }
+}
+
+/// 質問への答え（`answers`。null なら答えずに閉じる）を読む。
+fn question_answers(message: &Value) -> Option<Option<Vec<QuestionDraft>>> {
+    match &message["answers"] {
+        Value::Null => Some(None),
+        Value::Array(answers) if answers.len() <= 8 => Some(Some(
+            answers
+                .iter()
+                .map(|answer| {
+                    let picked = match &answer["picked"] {
+                        Value::Array(picked) if picked.len() <= 8 => picked
+                            .iter()
+                            .map(|label| label.as_str().map(str::to_owned))
+                            .collect::<Option<Vec<_>>>()?,
+                        _ => return None,
+                    };
+                    let text = answer["text"].as_str().unwrap_or_default();
+                    (text.chars().count() <= MAX_REQUEST).then(|| QuestionDraft {
+                        picked,
+                        text: text.to_owned(),
+                    })
+                })
+                .collect::<Option<Vec<_>>>()?,
+        )),
+        _ => None,
+    }
+}
+
 /// スマホからの頼み。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Command {
     Send(PhoneRequest),
     Queue(QueueRequest),
+    Post(PostRequest),
     Permission {
         agent: String,
         id: String,
@@ -481,8 +696,10 @@ pub(crate) struct Viewing(Arc<std::sync::Mutex<HashMap<u64, Seen>>>);
 pub(crate) struct Seen {
     /// 登録した端末の ID。
     pub device: String,
-    /// 開いている会話（エージェントの鍵）。一覧を見ていれば `None`。
+    /// 開いている会話（エージェントの鍵か、`PhonePlace::key`）。一覧を見ていれば `None`。
     pub agent: Option<String>,
+    /// 出す投稿の数（チャンネルなどの場所だけが使う。`FIRST_POSTS` より少なければ `FIRST_POSTS`）。
+    pub depth: usize,
     /// 画面が前に出ているか（裏に回っていれば、会話を開いていても見ていない）。
     pub visible: bool,
 }
@@ -511,6 +728,17 @@ impl Viewing {
             .filter(|seen| seen.visible && seen.agent.as_deref() == Some(agent))
             .map(|seen| seen.device.clone())
             .collect()
+    }
+
+    /// 場所 `key` に出す投稿の数（開いているスマホの頼みのうち、いちばん多い物）。
+    pub(crate) fn depth(&self, key: &str) -> usize {
+        self.lock()
+            .values()
+            .filter(|seen| seen.agent.as_deref() == Some(key))
+            .map(|seen| seen.depth)
+            .max()
+            .unwrap_or_default()
+            .clamp(FIRST_POSTS, MAX_POSTS)
     }
 
     /// どれかのスマホが開いている会話（エージェントの鍵。裏に回っている画面の物も入れる。前に出たらすぐ出せるように）。
@@ -568,6 +796,19 @@ impl AppSide {
     /// どれかのスマホが開いている会話（エージェントの鍵）。
     pub(crate) fn opened_agents(&self) -> std::collections::HashSet<String> {
         self.link.viewing.opened()
+    }
+
+    /// スマホが開いている、チャンネルなどの場所。
+    pub(crate) fn opened_places(&self) -> Vec<PhonePlace> {
+        self.opened_agents()
+            .iter()
+            .filter_map(|key| PhonePlace::parse(key))
+            .collect()
+    }
+
+    /// 場所 `key` に出す投稿の数。
+    pub(crate) fn depth(&self, key: &str) -> usize {
+        self.link.viewing.depth(key)
     }
 
     /// スマホがつながっているか（つながっている間だけ一覧と会話を作る）。
@@ -682,43 +923,13 @@ pub(crate) fn parse_command(message: &Value) -> Option<Command> {
         "permission" => Some(Command::Permission {
             agent,
             id: text("id")?,
-            reply: match message["reply"].as_str()? {
-                "allow" => PermissionReply::Allow,
-                "session" => PermissionReply::AllowForSession,
-                "deny" => PermissionReply::Deny,
-                _ => return None,
-            },
+            reply: permission_reply(message)?,
         }),
-        "question" => {
-            let answers = match &message["answers"] {
-                Value::Null => None,
-                Value::Array(answers) if answers.len() <= 8 => Some(
-                    answers
-                        .iter()
-                        .map(|answer| {
-                            let picked = match &answer["picked"] {
-                                Value::Array(picked) if picked.len() <= 8 => picked
-                                    .iter()
-                                    .map(|label| label.as_str().map(str::to_owned))
-                                    .collect::<Option<Vec<_>>>()?,
-                                _ => return None,
-                            };
-                            let text = answer["text"].as_str().unwrap_or_default();
-                            (text.chars().count() <= MAX_REQUEST).then(|| QuestionDraft {
-                                picked,
-                                text: text.to_owned(),
-                            })
-                        })
-                        .collect::<Option<Vec<_>>>()?,
-                ),
-                _ => return None,
-            };
-            Some(Command::Question {
-                agent,
-                id: text("id")?,
-                answers,
-            })
-        }
+        "question" => Some(Command::Question {
+            agent,
+            id: text("id")?,
+            answers: question_answers(message)?,
+        }),
         _ => None,
     }
 }
@@ -1273,5 +1484,78 @@ mod tests {
         receiver.mark_unchanged();
         app.publish(snapshot);
         assert!(!receiver.has_changed().unwrap());
+    }
+
+    #[test]
+    fn 場所の鍵は読んで元に戻り_形の違う鍵は断る() {
+        for key in [
+            "channel:c1",
+            "thread:c1:p1",
+            "view:threads",
+            "view:activity",
+            "view:later",
+        ] {
+            assert_eq!(PhonePlace::parse(key).unwrap().key(), key);
+        }
+        for key in [
+            "",
+            "a1",
+            "channel:",
+            "thread:c1",
+            "thread:c1:",
+            "view:other",
+            "channel:../x",
+        ] {
+            assert_eq!(PhonePlace::parse(key), None, "{key}");
+        }
+    }
+
+    #[test]
+    fn 投稿への操作は_場所と投稿と中身が揃った物だけを受ける() {
+        let parse = |kind: &str, more: Value| {
+            let mut message = more;
+            message["kind"] = json!(kind);
+            message["agent"] = json!("channel:c1");
+            message["post"] = json!("p1");
+            parse_post_request(&message).map(|request| request.deed)
+        };
+        assert_eq!(parse("post_delete", json!({})), Some(PostDeed::Delete));
+        assert_eq!(
+            parse("post_edit", json!({ "text": " 直した " })),
+            Some(PostDeed::Edit {
+                text: "直した".to_owned()
+            })
+        );
+        for (kind, more) in [
+            ("post_edit", json!({ "text": "  " })),
+            ("post_react", json!({ "stamp": "LGTM" })),
+            ("post_react", json!({ "on": true })),
+            ("post_permission", json!({ "id": "x", "reply": "always" })),
+            ("post_other", json!({})),
+        ] {
+            assert_eq!(parse(kind, more), None, "{kind}");
+        }
+        // 集めた一覧とエージェントの会話には、投稿が無い
+        for agent in ["view:threads", "a1"] {
+            let message = json!({ "kind": "post_delete", "agent": agent, "post": "p1" });
+            assert_eq!(parse_post_request(&message), None);
+        }
+    }
+
+    #[test]
+    fn 出す投稿の数は_開いている画面の頼みのうち多い方で_上限を超えない() {
+        let app = AppSide::default();
+        let viewing = app.link().viewing;
+        assert_eq!(app.depth("channel:c1"), FIRST_POSTS);
+        for (connection, depth) in [(1, 120), (2, 80)] {
+            viewing.update(connection, |seen| {
+                seen.agent = Some("channel:c1".to_owned());
+                seen.depth = depth;
+            });
+        }
+        assert_eq!(app.depth("channel:c1"), 120);
+        assert_eq!(app.depth("channel:c2"), FIRST_POSTS);
+        viewing.update(1, |seen| seen.depth = usize::MAX);
+        assert_eq!(app.depth("channel:c1"), MAX_POSTS);
     }
 }

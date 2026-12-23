@@ -54,7 +54,7 @@ eframe/egui UI
 | `src/list.rs` | 一覧と移動の部品（ListRow・ListHeader・Tabs・ActivityBar・見出しの 5 段・列の幅を止める `pinned_width`） |
 | `src/status_ui.rs` | 状態の部品（Indicator の点・ぐるぐる・数の印・タグ・アバターの角、Avatar の束、Gauge、Banner、EmptyState と読み込み中、右下の Notification） |
 | `src/widgets.rs` | 入力と選択の部品（TextField・Select・ModelPicker・Choice・Segmented・Stepper・GridPicker）とフォームの 1 項目（ラベル・補足・エラー） |
-| `src/user_profile.rs` | 自分の名前とアイコンを決める部品（`app` の子のモジュール）。初めての起動の案内の 1 番目のステップ・設定の「プロフィール」・左下のメニューのプロフィールの窓が、同じ欄（`profile_fields`）と同じ保存先（`user_profile`）を使う。OS の氏名は案内の欄のはじめの値に出すだけで、人が決めるまで保存せず、モデルにも渡さない。名前はどのチャンネルのエージェントとも重ねられず（空なら既定の `user`）、重なりは大文字と小文字・全角と半角をそろえて `channel::same_name` で比べる（前の版から似た名前を使っている人とエージェントは、そのまま動く）。変える前の名前は `past_user_names` の表に残し、エージェントが前の名前（既定の `user` も）で書いたメンションとメモの担当も自分に届ける（メンションは、コードの中と `@user/pkg` のような続きのある字では拾わない。`channel::mentions_past_name`）。その名前のエージェントが今チャンネルにいれば、そのエージェントを優先する |
+| `src/user_profile.rs` | 自分の名前とアイコンを決める部品（`app` の子のモジュール）。初めての起動の案内の 1 番目のステップ・設定の「プロフィール」・左下のメニューのプロフィールの窓が、同じ欄（`profile_fields`）と同じ保存先（`user_profile`）を使う。OS の氏名は案内の欄のはじめの値に出すだけで、人が決めるまで保存せず、モデルにも渡さない。アイコンの格子（`avatar_grid`）は、エージェントを追加する窓とテンプレのプロフィールの欄（`template_icon_field`）も使う。名前はどのチャンネルのエージェントとも重ねられず（空なら既定の `user`）、重なりは大文字と小文字・全角と半角をそろえて `channel::same_name` で比べる（前の版から似た名前を使っている人とエージェントは、そのまま動く）。変える前の名前は `past_user_names` の表に残し、エージェントが前の名前（既定の `user` も）で書いたメンションとメモの担当も自分に届ける（メンションは、コードの中と `@user/pkg` のような続きのある字では拾わない。`channel::mentions_past_name`）。その名前のエージェントが今チャンネルにいれば、そのエージェントを優先する |
 | `src/conversation.rs` | 会話の部品（Card・AwaitCard・ToolCard・Post・EventRow・AgentTurn）。`app` の子のモジュールで、会話の型をそのまま使う |
 | `src/fx.rs` | グラデーション（枠、文字、印）と動き（ぐるぐる、完了の印、流れる枠、ふわっと出す動き） |
 | `src/explorer.rs` | エクスプローラーのファイルツリー |

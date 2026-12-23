@@ -231,7 +231,6 @@ const REMOTE_SIZE: u32 = 64;
 
 /// スマホの画面へ出す、小さくしたアイコンの data URL。画像が読めないときは、テンプレート `fallback` にします。
 pub(crate) fn data_url(avatar: &Avatar, fallback: usize, dir: Option<&Path>) -> Option<String> {
-    use base64::Engine as _;
     let imported = match avatar {
         Avatar::Image(file) => dir.and_then(|dir| image::open(dir.join(file)).ok()),
         Avatar::Template(_) => None,
@@ -246,11 +245,13 @@ pub(crate) fn data_url(avatar: &Avatar, fallback: usize, dir: Option<&Path>) -> 
             image::load_from_memory(IMAGES[index % TEMPLATES].1).ok()?
         }
     };
-    let small = image.resize_exact(
-        REMOTE_SIZE,
-        REMOTE_SIZE,
-        image::imageops::FilterType::Lanczos3,
-    );
+    small_png(&image, REMOTE_SIZE)
+}
+
+/// 画像を `size` px 角に縮めた PNG の data URL。
+pub(crate) fn small_png(image: &image::DynamicImage, size: u32) -> Option<String> {
+    use base64::Engine as _;
+    let small = image.resize_exact(size, size, image::imageops::FilterType::Lanczos3);
     let mut png = std::io::Cursor::new(Vec::new());
     small.write_to(&mut png, image::ImageFormat::Png).ok()?;
     let data = base64::engine::general_purpose::STANDARD.encode(png.into_inner());

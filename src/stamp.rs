@@ -188,6 +188,18 @@ pub(crate) fn paint(ui: &Ui, rect: Rect, stamp: &Stamp, textures: &Textures, dir
     );
 }
 
+/// スマホの画面へ出すスタンプの大きさ（px）。
+const REMOTE_SIZE: u32 = 72;
+
+/// スマホの画面へ出す、小さくしたスタンプの data URL。画像が読めなければ `None`（スマホは名前の頭の字で出す）。
+pub(crate) fn data_url(stamp: &Stamp, dir: Option<&Path>) -> Option<String> {
+    let image = match &stamp.look {
+        Look::Image(file) => image::open(dir?.join(file)).ok()?,
+        Look::Builtin(index) => image::load_from_memory(IMAGES[index % BUILTIN.len()].1).ok()?,
+    };
+    crate::avatar::small_png(&image, REMOTE_SIZE)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

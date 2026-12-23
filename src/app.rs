@@ -3048,6 +3048,8 @@ pub(crate) struct TanacodeApp {
     remote_form: RemoteForm,
     /// スマホの画面との受け渡し（一覧と会話を出し、頼みを受ける）と、最後に出した時刻。
     remote_app: crate::remote_app::AppSide,
+    /// スマホに出すチャンネルと一覧の覚え。
+    phone: phone_channels::PhoneChannels,
     remote_published: f64,
     /// 前に写しを作ったときに、スマホが開いていた会話（変わったら、間引きを待たずにすぐ作る）。
     remote_opened: std::collections::HashSet<String>,
@@ -3734,6 +3736,7 @@ impl TanacodeApp {
             push_sender: None,
             remote_form: RemoteForm::default(),
             remote_app: crate::remote_app::AppSide::new(terminals.clone(), browsers.clone()),
+            phone: phone_channels::PhoneChannels::default(),
             remote_published: f64::NEG_INFINITY,
             remote_opened: std::collections::HashSet::new(),
             remote_resync: 0,
@@ -9900,7 +9903,8 @@ impl TanacodeApp {
             wait_until(*at);
         }
         for id in &self.widened {
-            if self.trim_retry.contains_key(id) {
+            // スマホが開いている間は捨てない（捨てると、また読み足すことになる）。
+            if self.trim_retry.contains_key(id) || self.phone_reads(id) {
                 continue;
             }
             if due || retried.contains(id) || viewed.as_ref() != Some(id) {
@@ -10459,7 +10463,10 @@ impl TanacodeApp {
         };
         // 読んでいる間に別の所へ移った（戻ってきた後も）: 外した待ちの答えは使わない（世代が違う）。見ていない
         // チャンネルも広げない。戻ったら、そのときの位置から頼み直す。
-        if job.generation != self.window_generation || self.view != View::Channel(index) {
+        // スマホが開いているチャンネルは、Mac で見ていなくても広げる。
+        if !self.phone_reads(channel)
+            && (job.generation != self.window_generation || self.view != View::Channel(index))
+        {
             return;
         }
         let held = &self.channels[index];
@@ -12119,8 +12126,10 @@ impl TanacodeApp {
         }
         let agent = match target {
             NoticeTarget::Agent(key) => key.clone(),
-            // チャンネルの知らせは、押したらスマホの一覧を開く
-            NoticeTarget::Place(..) => String::new(),
+            // チャンネルの知らせは、押したらスマホでその場所（チャンネルかスレッド）を開く
+            NoticeTarget::Place(channel, root) => {
+                crate::remote_app::PhonePlace::of(channel, root.as_deref()).key()
+            }
             NoticeTarget::Remote => return,
         };
         let notice = crate::remote_push::Notice {
@@ -12293,24 +12302,28 @@ impl TanacodeApp {
             places.push(Some(root));
         }
         for root in places {
-            let place = root
-                .as_deref()
-                .map_or(channel::ReadPlace::Top, channel::ReadPlace::Thread);
-            if !self.channels[index].mark_read(place) {
-                continue;
-            }
-            // 古いアーカイブとして消したチャンネルは書かない（`save_channel` と同じ）。
-            if self.deleted_channels.contains(&id) {
-                continue;
-            }
-            let Some(post) = self.channels[index].read.get(place).map(str::to_owned) else {
-                continue;
-            };
-            if let Some(db) = self.db.as_mut()
-                && let Err(error) = db.save_read_mark(&id, place, &post)
-            {
-                self.notify_failure("save_failed", error);
-            }
+            self.read_to_end(index, root.as_deref());
+        }
+    }
+
+    /// 場所（スレッドの根。チャンネル直下なら `None`）を最後の投稿まで読んだことにし、印が動いたら書きます。
+    fn read_to_end(&mut self, index: usize, root: Option<&str>) {
+        let place = channel::ReadPlace::of(root);
+        if !self.channels[index].mark_read(place) {
+            return;
+        }
+        let id = self.channels[index].id.clone();
+        // 古いアーカイブとして消したチャンネルは書かない（`save_channel` と同じ）。
+        if self.deleted_channels.contains(&id) {
+            return;
+        }
+        let Some(post) = self.channels[index].read.get(place).map(str::to_owned) else {
+            return;
+        };
+        if let Some(db) = self.db.as_mut()
+            && let Err(error) = db.save_read_mark(&id, place, &post)
+        {
+            self.notify_failure("save_failed", error);
         }
     }
 
@@ -25083,6 +25096,7 @@ impl TanacodeApp {
             self.remote_resynced_at = now;
         }
         self.refresh_schedule_cache();
+        self.prepare_phone_places(now);
         for key in &self.remote_opened {
             if let Some(agent) = self.agents.iter_mut().find(|agent| agent.key == *key) {
                 agent.offer_rows(crate::remote_app::MAX_ITEMS);
@@ -25101,7 +25115,7 @@ impl TanacodeApp {
         request: &crate::remote_app::PhoneRequest,
         now: f64,
     ) {
-        use crate::remote_app::SendOutcome;
+        use crate::remote_app::{PhonePlace, SendOutcome};
         let known = request.token.as_ref().and_then(|token| {
             let (_, outcome) = self.phone_sends.iter().find(|(known, _)| known == token)?;
             Some(outcome.clone())
@@ -25109,6 +25123,9 @@ impl TanacodeApp {
         let outcome = known.unwrap_or_else(|| {
             let outcome = match index {
                 _ if request.ask => SendOutcome::Unknown,
+                _ if let Some(place) = PhonePlace::parse(&request.agent) => {
+                    self.post_from_phone(&place, request, now)
+                }
                 Some(index) => self.send_from_phone(
                     index,
                     (&request.text, request.quote.clone()),
@@ -25139,7 +25156,7 @@ impl TanacodeApp {
     }
 
     fn apply_remote_command(&mut self, command: crate::remote_app::Command, now: f64) {
-        use crate::remote_app::{Command, PermissionReply};
+        use crate::remote_app::Command;
         let find = |agents: &[Agent], key: &str| {
             agents
                 .iter()
@@ -25163,6 +25180,7 @@ impl TanacodeApp {
                 };
                 request.answer.send(value);
             }
+            Command::Post(request) => self.answer_post_request(&request, now),
             Command::Permission { agent, id, reply } => {
                 let Some(index) = find(&self.agents, &agent) else {
                     return;
@@ -25174,14 +25192,8 @@ impl TanacodeApp {
                 if remote_permission_id(request) != id {
                     return;
                 }
-                let can_remember = permission_remember_key(&request.detail).is_some();
-                let answer = match reply {
-                    PermissionReply::Allow => PermissionAnswer::Allow,
-                    PermissionReply::AllowForSession if can_remember => {
-                        PermissionAnswer::AllowForSession
-                    }
-                    PermissionReply::AllowForSession => return,
-                    PermissionReply::Deny => PermissionAnswer::Deny(None),
+                let Some(answer) = phone_channels::phone_permission(&request.detail, reply) else {
+                    return;
                 };
                 target.answer_permission(answer);
             }
@@ -25199,26 +25211,10 @@ impl TanacodeApp {
                 let questions = &pending.request.questions;
                 let reply = match answers {
                     None => None,
-                    Some(answers) => {
-                        if answers.len() != questions.len() {
-                            return;
-                        }
-                        let mut built = Vec::new();
-                        for (question, answer) in questions.iter().zip(answers) {
-                            let mut draft = question::Draft::default();
-                            for label in &answer.picked {
-                                if question.options.iter().any(|option| &option.label == label) {
-                                    draft.pick(question, label);
-                                }
-                            }
-                            draft.text = answer.text;
-                            if !draft.answered() {
-                                return;
-                            }
-                            built.push(draft.answer(question));
-                        }
-                        Some(built)
-                    }
+                    Some(answers) => match phone_channels::phone_answers(questions, &answers) {
+                        Some(answers) => Some(answers),
+                        None => return,
+                    },
                 };
                 match reply {
                     Some(answers) => self.agents[index].answer_question(answers),
@@ -25295,9 +25291,14 @@ impl TanacodeApp {
             .iter()
             .filter(|channel| !channel.archived)
             .map(|channel| {
+                let unread = channel.counts().summary();
                 json!({
                     "id": channel.id,
+                    "key": ra::PhonePlace::Channel(channel.id.clone()).key(),
                     "name": channel.name,
+                    "mentions": unread.mentions,
+                    "unread": unread.mentions > 0 || unread.new_posts,
+                    "master": channel.master,
                     "agents": live
                         .iter()
                         .filter(|agent| agent.channel == channel.id)
@@ -25321,6 +25322,7 @@ impl TanacodeApp {
         }
         let list = json!({
             "me": { "name": self.user_name() },
+            "unread": self.phone_unread(),
             "channels": groups,
         })
         .to_string();
@@ -25361,6 +25363,19 @@ impl TanacodeApp {
             };
             conversations.insert(agent.key.clone(), std::sync::Arc::new(conversation));
         }
+        // チャンネルなどの場所も、スマホが開いている物だけ作る。無い場所は、見たこと（`places`）だけを残す。
+        let mut places = std::collections::HashSet::new();
+        let mut place_workspaces = Vec::new();
+        for place in self.remote_app.opened_places() {
+            let key = place.key();
+            if let Some(conversation) = self.phone_place(&place) {
+                conversations.insert(key.clone(), std::sync::Arc::new(conversation));
+            }
+            if let Some(workspace) = self.phone_workspace(&place) {
+                place_workspaces.push((key.clone(), workspace));
+            }
+            places.insert(key);
+        }
         let workspaces = live
             .iter()
             .filter_map(|agent| {
@@ -25370,6 +25385,7 @@ impl TanacodeApp {
                 };
                 Some((agent.key.clone(), workspace))
             })
+            .chain(place_workspaces)
             .collect();
         // ターミナルの持ち主と開ける場所は、Mac のターミナルのタブと同じ作り（エージェントのチャンネルのもの）
         let terminals = self
@@ -25413,6 +25429,8 @@ impl TanacodeApp {
             .collect();
         ra::Snapshot {
             user_icon: self.remote_user_icon(),
+            faces: self.phone_faces(&self.phone_authors()),
+            places,
             list: std::sync::Arc::from(list),
             conversations,
             resync: self.remote_resync,
@@ -25565,15 +25583,7 @@ impl TanacodeApp {
             json!({
                 "id": remote_question_id(&pending.request),
                 "agent": pending.request.agent,
-                "questions": pending.request.questions.iter().map(|question| json!({
-                    "question": question.question,
-                    "header": question.header,
-                    "multi": question.multi_select,
-                    "options": question.options.iter().map(|option| json!({
-                        "label": option.label,
-                        "description": option.description,
-                    })).collect::<Vec<_>>(),
-                })).collect::<Vec<_>>(),
+                "questions": phone_channels::phone_questions(&pending.request.questions),
             })
         });
         let mut head = json!({
@@ -66631,6 +66641,10 @@ mod attach;
 /// 順番待ちの見出しと、スマホからの操作。
 #[path = "phone_queue.rs"]
 mod phone_queue;
+
+/// スマホの画面のチャンネル・スレッド・一覧と、スマホからの投稿と投稿への操作。
+#[path = "phone_channels.rs"]
+mod phone_channels;
 
 /// チャンネルとスレッドの下書き（入力欄の場所 `ComposerKey` ごと）。
 #[path = "draft.rs"]

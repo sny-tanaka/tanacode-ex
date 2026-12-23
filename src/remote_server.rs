@@ -63,12 +63,13 @@ const ALIVE_CHECK: Duration = Duration::from_secs(10);
 const LOGIN_JS: &str = include_str!("../assets/remote/login.js");
 const LOGIN_CSS: &str = include_str!("../assets/remote/login.css");
 /// スマホの画面のスクリプト。頭に、画面に触らない部分（依頼を送る順・順番待ちから取り消す順の決まりと、上のバーの割り当て、長押しの
-/// 決まり。テストで動かして確かめる）をつなぐ。
+/// 決まり、投稿の見せ方の決まり。テストで動かして確かめる）をつなぐ。
 const APP_JS: &str = concat!(
     include_str!("../assets/remote/outbox.js"),
     include_str!("../assets/remote/queue.js"),
     include_str!("../assets/remote/bar.js"),
     include_str!("../assets/remote/press.js"),
+    include_str!("../assets/remote/chat.js"),
     include_str!("../assets/remote/app.js")
 );
 const APP_CSS: &str = include_str!("../assets/remote/app.css");
@@ -76,7 +77,7 @@ const APP_CSS: &str = include_str!("../assets/remote/app.css");
 const APP_SERVICE_WORKER: &str = include_str!("../assets/remote/sw.js");
 
 /// スマホの画面の文言の鍵（ロケールの `remote_app_` の後ろ）。画面のスクリプトでも同じ名前で引く。
-const APP_MESSAGE_KEYS: [&str; 128] = [
+const APP_MESSAGE_KEYS: [&str; 154] = [
     "row_menu",
     "row_copy",
     "row_copied",
@@ -114,7 +115,33 @@ const APP_MESSAGE_KEYS: [&str; 128] = [
     "send_attach_failed",
     "file_download",
     "file_downloading",
-    "sessions",
+    "lang",
+    "home",
+    "dm",
+    "dm_all",
+    "activity",
+    "later",
+    "find",
+    "find_none",
+    "channels_empty",
+    "channel_empty",
+    "you",
+    "workspace",
+    "today",
+    "yesterday",
+    "image_open",
+    "stamp_add",
+    "post_more",
+    "thread_reply",
+    "post_edit",
+    "post_delete",
+    "post_delete_confirm",
+    "editing",
+    "post_gone",
+    "mention_pick",
+    "to_latest",
+    "thread_placeholder",
+    "channel_placeholder",
     "empty",
     "back",
     "send",
@@ -208,7 +235,18 @@ const APP_MESSAGE_KEYS: [&str; 128] = [
 ];
 
 /// スマホの画面で使うアイコン（画面のスクリプトの中の名前と、Mac と同じ線画）。
-const APP_ICONS: [(&str, Icon); 34] = [
+const APP_ICONS: [(&str, Icon); 45] = [
+    ("search", Icon::Search),
+    ("hash", Icon::Hash),
+    ("thread", Icon::Thread),
+    ("chat", Icon::Chat),
+    ("at", Icon::At),
+    ("bookmark", Icon::Bookmark),
+    ("image", Icon::Image),
+    ("warning", Icon::Warning),
+    ("add_stamp", Icon::AddStamp),
+    ("crown", Icon::Crown),
+    ("down", Icon::ArrowDown),
     ("quote", Icon::Quote),
     ("select", Icon::Pointer),
     ("code", Icon::Code),
@@ -248,7 +286,31 @@ const APP_ICONS: [(&str, Icon); 34] = [
 const APP_ICON_SIZE: IconSize = IconSize::Medium;
 
 /// スマホの画面で、Mac の画面と同じ文をそのまま使う文言の鍵（ロケールの鍵のまま。画面のスクリプトでも同じ名前で引く）。
-const APP_SHARED_KEYS: [&str; 51] = [
+const APP_SHARED_KEYS: [&str; 74] = [
+    // チャンネル・スレッド・一覧（Mac の一覧と投稿と同じ文）
+    "threads",
+    "channels",
+    "members_others",
+    "member_master",
+    "members_count",
+    "saved_kind",
+    "saved_add",
+    "saved_remove",
+    "saved_empty",
+    "post_edited",
+    "post_deleted",
+    "unread_line",
+    "replies",
+    "replies_one",
+    "inbox_kind_await",
+    "inbox_kind_mention",
+    "inbox_kind_stamp",
+    "inbox_empty",
+    "threads_empty",
+    "copy_text",
+    "event_started",
+    "post_image_missing",
+    "tab_thread",
     // 引用の札とメニュー（Mac と同じ文）
     "quote_part",
     "quote_remove",
@@ -853,6 +915,8 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String)
     let mut sent_list: Option<Arc<str>> = None;
     // 送った自分のアイコン（画像なので、前に出たときにも送り直さず、変わったときだけ送る。画面は接続の間、持ち続ける）
     let mut sent_icon: Arc<str> = Arc::default();
+    // 送った顔とスタンプの絵（自分のアイコンと同じく、変わったときだけ送る）
+    let mut sent_faces: Arc<str> = Arc::default();
     // 前に送った会話（エージェントの鍵と中身。無い会話は中身が `None`）。`None` なら次は全部を送る
     let mut sent_conversation: Option<(String, Option<Arc<crate::remote_app::Conversation>>)> =
         None;
@@ -984,6 +1048,13 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String)
             }
             sent_icon = current.user_icon.clone();
         }
+        if visible && sent_faces != current.faces {
+            let message = format!("{{\"type\":\"faces\",\"data\":{}}}", current.faces);
+            if socket.send(Message::Text(message.into())).await.is_err() {
+                return;
+            }
+            sent_faces = current.faces.clone();
+        }
         if visible && sent_list.as_ref() != Some(&current.list) && !current.list.is_empty() {
             let message = format!("{{\"type\":\"list\",\"data\":{}}}", current.list);
             if socket.send(Message::Text(message.into())).await.is_err() {
@@ -1034,7 +1105,7 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String)
         // スマホが無い会話として閉じるため）
         if let Some(key) = opened
             .as_ref()
-            .filter(|key| visible && !current.pending.contains(*key))
+            .filter(|key| visible && !current.waits_for(key))
         {
             // ずれの備えの番号が進んだら、差分でなく全部を送り直す
             if current.resync != resync {
@@ -1471,10 +1542,18 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String)
                     continue;
                 }
                 if message["type"] == "open" {
+                    let before = opened.take();
                     opened = message["agent"].as_str().filter(|key| key.len() <= crate::remote_app::MAX_AGENT_KEY).map(str::to_owned);
-                    sent_conversation = None;
+                    // 同じ場所で出す投稿の数だけを増やしたとき（`depth`）は、前に送った物との差分のまま続ける
+                    if opened != before {
+                        sent_conversation = None;
+                    }
                     let agent = opened.clone();
-                    viewing.update(|seen| seen.agent = agent);
+                    let depth = message["depth"].as_u64().unwrap_or_default().min(crate::remote_app::MAX_POSTS as u64) as usize;
+                    viewing.update(|seen| {
+                        seen.agent = agent;
+                        seen.depth = depth;
+                    });
                     // Mac がまだ読んでいない会話なら、Mac の画面を起こして読ませる（定期の描き直しを待たない）
                     repaint(&shared);
                     continue;
@@ -1684,6 +1763,14 @@ async fn answer(
         };
         return (reply, None);
     }
+    // 投稿への操作（スタンプ・編集・削除・既読・カードの答え）。Mac の画面が返事をするまで待つ
+    if crate::remote_app::is_post_call(kind) {
+        let reply = match answer_post(shared, message).await {
+            Ok(value) => contents::reply_ok(id, &value),
+            Err(failure) => contents::reply_error(id, failure, None),
+        };
+        return (reply, None);
+    }
     // ファイルの添付（置き場への写し）と、受け取ったファイルの保存
     if let Some(kind) = crate::remote_files::FileCall::from_id(kind) {
         let workspace = message["agent"]
@@ -1804,6 +1891,25 @@ async fn answer_queue(
         .link
         .commands
         .send(Command::Queue(request))
+        .map_err(|_| Failure::Failed)?;
+    repaint(shared);
+    value.await.map_err(|_| Failure::Failed)
+}
+
+/// 投稿への操作を Mac の画面に渡し、返事を待ちます。
+async fn answer_post(
+    shared: &Shared,
+    message: &Value,
+) -> Result<Value, crate::remote_contents::Failure> {
+    use crate::remote_app::{Answer, parse_post_request};
+    use crate::remote_contents::Failure;
+    let mut request = parse_post_request(message).ok_or(Failure::BadRequest)?;
+    let (sender, value) = tokio::sync::oneshot::channel();
+    request.answer = Answer::to(sender);
+    shared
+        .link
+        .commands
+        .send(Command::Post(request))
         .map_err(|_| Failure::Failed)?;
     repaint(shared);
     value.await.map_err(|_| Failure::Failed)
@@ -2156,6 +2262,12 @@ fn app_html(messages: &dyn Fn(&str) -> String) -> String {
 </header>
 <p class="connection" id="connection" role="status"></p>
 <main id="view"></main>
+<nav class="tabs" id="tabs" hidden>
+  <button class="tab" id="tab-home"></button>
+  <button class="tab" id="tab-dm"></button>
+  <button class="tab" id="tab-activity"></button>
+  <button class="tab" id="tab-later"></button>
+</nav>
 <div class="row-cover" id="row-cover" aria-hidden="true" hidden></div>
 <div class="bar-menu row-menu" id="row-menu" role="menu" hidden></div>
 <script type="application/json" id="messages">{data}</script>

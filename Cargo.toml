@@ -40,6 +40,8 @@ sha2 = "0.11.3"
 htmd = "0.8.0"
 scraper = "0.29.0"
 encoding_rs = "0.8.44"
+# QR コードのマスの並びを作る（遠隔操作の「端末を追加」）。絵は egui で描くので、画像の機能は入れない。
+qrcode = { version = "0.15", default-features = false }
 pdf-extract = "0.12.1"
 serde = "1.0.230"
 notify = "9.0.1"

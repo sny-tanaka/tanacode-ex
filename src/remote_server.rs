@@ -61,7 +61,11 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const ALIVE_CHECK: Duration = Duration::from_secs(10);
 
 const LOGIN_JS: &str = include_str!("../assets/remote/login.js");
-const LOGIN_CSS: &str = include_str!("../assets/remote/login.css");
+/// 前半は日本語の書体の読み込みの決まり（`scripts/phone_fonts.py` が作る）。
+const LOGIN_CSS: &str = concat!(
+    include_str!("../assets/remote/noto.css"),
+    include_str!("../assets/remote/login.css"),
+);
 /// スマホの画面のスクリプト。頭に、画面に触らない部分（依頼を送る順・順番待ちから取り消す順の決まりと、上のバーの割り当て、長押しの
 /// 決まり、投稿の見せ方の決まり。テストで動かして確かめる）をつなぐ。
 const APP_JS: &str = concat!(
@@ -611,7 +615,12 @@ fn router_with(
         git_locks: crate::remote_git::GitLocks::default(),
         watchers,
     });
-    Router::new()
+    let fonts = JAPANESE_FONTS
+        .iter()
+        .fold(Router::new(), |router, (path, bytes)| {
+            router.route(path, get(move || async move { font(bytes, "font/woff2") }))
+        });
+    fonts
         .route("/", get(page_index))
         .route("/login.js", get(page_js))
         .route("/login.css", get(page_css))
@@ -745,20 +754,31 @@ async fn page_icon(State(shared): State<Arc<Shared>>) -> Response {
 }
 
 /// 画面の英数字の書体（Mac の画面と同じ Lato）。中身を替えるときは名前の番号も変える（スマホに長く覚えさせるため）。
-/// 日本語は、書体のファイルが大きい（約 10 MB）ので配らず、端末の書体で出す。
 const FONT_PATH: &str = "/lato-regular-1.ttf";
 const BOLD_FONT_PATH: &str = "/lato-bold-1.ttf";
 
+/// 画面の日本語の書体。Noto Sans JP を字で分けて圧縮した物で、スマホは出す字の入ったファイルだけを取りに来る
+/// （分け方と名前の番号は `scripts/phone_fonts.py`）。
+macro_rules! phone_fonts {
+    ($($number:literal)*) => {
+        &[$((
+            concat!("/noto-sans-jp-1-", $number, ".woff2"),
+            include_bytes!(concat!("../assets/fonts/phone/noto-sans-jp-1-", $number, ".woff2")),
+        )),*]
+    };
+}
+const JAPANESE_FONTS: &[(&str, &[u8])] = phone_fonts!(0 1 2 3 4 5 6 7 8);
+
 async fn page_font() -> Response {
-    font(crate::fonts::LATO)
+    font(crate::fonts::LATO, "font/ttf")
 }
 
 async fn page_bold_font() -> Response {
-    font(crate::fonts::LATO_BOLD)
+    font(crate::fonts::LATO_BOLD, "font/ttf")
 }
 
-fn font(bytes: &'static [u8]) -> Response {
-    let mut response = file(bytes, "font/ttf");
+fn font(bytes: &'static [u8], content_type: &'static str) -> Response {
+    let mut response = file(bytes, content_type);
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("public, max-age=31536000, immutable"),
@@ -2547,17 +2567,26 @@ mod tests {
             assert_eq!(icon.get_pixel(x, 179).0, [10, 14, 28]);
         }
         // 画面の書体は元のファイルのまま配り、スマホに長く覚えさせる。自分の待ち受けの物だけを読ませる
-        for (path, bytes) in [
-            (FONT_PATH, crate::fonts::LATO),
-            (BOLD_FONT_PATH, crate::fonts::LATO_BOLD),
-        ] {
-            assert!(LOGIN_CSS.contains(path));
+        let latin: [(&str, &[u8], &str); 2] = [
+            (FONT_PATH, crate::fonts::LATO, "font/ttf"),
+            (BOLD_FONT_PATH, crate::fonts::LATO_BOLD, "font/ttf"),
+        ];
+        let japanese = JAPANESE_FONTS
+            .iter()
+            .map(|(path, bytes)| (*path, *bytes, "font/woff2"));
+        for (path, bytes, kind) in latin.into_iter().chain(japanese) {
+            assert!(LOGIN_CSS.contains(&format!("url('{path}')")), "{path}");
             let font = get(path).await.unwrap();
-            assert_eq!(font.headers()[header::CONTENT_TYPE], "font/ttf");
+            assert_eq!(font.headers()[header::CONTENT_TYPE], kind);
             let cache = font.headers()[header::CACHE_CONTROL].to_str().unwrap();
             assert!(cache.contains("immutable"));
             assert!(font.bytes().await.unwrap() == bytes);
         }
+        // CSS が読ませる日本語のファイルは、どれも配っている（普通と太字で 2 回ずつ書く）
+        assert_eq!(
+            LOGIN_CSS.matches("url('/noto-sans-jp-").count(),
+            JAPANESE_FONTS.len() * 2
+        );
         assert!(LOGIN_CSP.contains("font-src 'self'"));
         // ロゴも載っている
         assert!(

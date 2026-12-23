@@ -43,9 +43,9 @@ mod tests {
     #[test]
     fn まわりを白く空けて_3_つの角に目印がある() {
         let image = image(LINK).unwrap();
-        let side = image.size[0];
-        assert_eq!(image.size[1], side);
-        let dark = |x: usize, y: usize| image.pixels[y * side + x] == Color32::BLACK;
+        let [side, height] = image.resolution();
+        assert_eq!(height, side);
+        let dark = |x: usize, y: usize| image.pixels()[y * side + x] == Color32::BLACK;
         for i in 0..side {
             for edge in 0..QUIET {
                 let far = side - 1 - edge;
@@ -67,7 +67,7 @@ mod tests {
     #[test]
     fn コードが違えば絵も違い_長すぎれば出さない() {
         let other = "https://mac.example.ts.net/#pair=48203918";
-        assert_ne!(image(LINK).unwrap().pixels, image(other).unwrap().pixels);
+        assert!(image(LINK).unwrap() != image(other).unwrap());
         assert!(image(&"a".repeat(5000)).is_none());
     }
 

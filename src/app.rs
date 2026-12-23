@@ -25817,7 +25817,7 @@ impl TanacodeApp {
         let Some((_, texture)) = &self.remote_form.qr else {
             return;
         };
-        let modules = texture.size()[0];
+        let [modules, _] = texture.resolution();
         let side = crate::qr::side(modules, REMOTE_QR_SIDE, ui.ctx().pixels_per_point());
         ui.add_space(tokens::SP_4);
         ui.add(

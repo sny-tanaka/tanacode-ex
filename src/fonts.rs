@@ -15,8 +15,8 @@ use eframe::egui::{
 use std::sync::Arc;
 
 const MONO: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
-const LATO: &[u8] = include_bytes!("../assets/fonts/Lato-Regular.ttf");
-const LATO_BOLD: &[u8] = include_bytes!("../assets/fonts/Lato-Bold.ttf");
+pub(crate) const LATO: &[u8] = include_bytes!("../assets/fonts/Lato-Regular.ttf");
+pub(crate) const LATO_BOLD: &[u8] = include_bytes!("../assets/fonts/Lato-Bold.ttf");
 /// 太さの軸（`wght` 100〜900）を持つ 1 つのファイル。普通と太字の両方をここから描きます。
 const NOTO_SANS_JP: &[u8] = include_bytes!("../assets/fonts/NotoSansJP-Variable.ttf");
 

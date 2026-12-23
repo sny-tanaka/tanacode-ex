@@ -27,6 +27,8 @@ pub(super) struct PhoneChannels {
     threads: crate::thread_list::ThreadList,
     /// 自分に向いた物の一覧（開いている間だけ、出す前に集める）。
     activity: Vec<crate::inbox::Item>,
+    /// 投稿を探した結果（開いている語ごと）。
+    pub(super) searches: HashMap<String, crate::post_search::PostSearch>,
     /// 窓を広げる読みを頼んだチャンネル（頼んだときの窓の頭と、時刻）。
     widening: HashMap<String, (usize, f64)>,
     faces: std::cell::RefCell<Faces>,
@@ -59,6 +61,7 @@ impl TanacodeApp {
         } else {
             Vec::new()
         };
+        self.search_for_phone(&places);
         for place in &places {
             let PhonePlace::Channel(id) = place else {
                 continue;
@@ -77,6 +80,47 @@ impl TanacodeApp {
             self.phone.widening.insert(id.clone(), (first, now));
             self.widen_for_spacer(index);
         }
+    }
+
+    /// スマホが開いている語で投稿を探す（語を開いたときに 1 回だけ。裏の糸で探し、届いたら次に出すときに受ける）。
+    /// 探すのは、Mac の「検索」のタブと同じく、アーカイブしていないチャンネル。
+    fn search_for_phone(&mut self, places: &[PhonePlace]) {
+        let queries: Vec<&String> = places
+            .iter()
+            .filter_map(|place| match place {
+                PhonePlace::Search(query) => Some(query),
+                _ => None,
+            })
+            .collect();
+        self.phone
+            .searches
+            .retain(|query, _| queries.contains(&query));
+        for query in queries {
+            if let Some(search) = self.phone.searches.get_mut(query) {
+                search.receive();
+                continue;
+            }
+            let channels = self
+                .channels
+                .iter()
+                .filter(|channel| !channel.archived)
+                .map(|channel| channel.id.clone())
+                .collect();
+            let mut search = crate::post_search::PostSearch::default();
+            self.start_post_search(&mut search, query.clone(), channels, None);
+            self.phone.searches.insert(query.clone(), search);
+        }
+    }
+
+    /// 場所の中身を、まだ用意しているところか（スマホには、無いと出さずに待たせる）。
+    pub(super) fn phone_preparing(&self, place: &PhonePlace) -> bool {
+        let PhonePlace::Search(query) = place else {
+            return false;
+        };
+        self.phone
+            .searches
+            .get(query)
+            .is_none_or(|search| search.searching)
     }
 
     /// スマホが、このチャンネル（ID）の投稿の列を開いているか（開いている間は、読み足した所を捨てない）。
@@ -123,6 +167,12 @@ impl TanacodeApp {
             "awaits": inbox.awaits,
             "mentions": inbox.mentions,
             "threads": { "mentions": threads.mentions, "new": threads.new_posts },
+            "later": self
+                .saved
+                .ordered()
+                .iter()
+                .filter(|item| item.done_at.is_none())
+                .count(),
         })
     }
 
@@ -133,6 +183,7 @@ impl TanacodeApp {
             PhonePlace::Threads => Some(self.phone_threads(depth)),
             PhonePlace::Activity => Some(self.phone_activity(depth)),
             PhonePlace::Later => Some(self.phone_later(depth)),
+            PhonePlace::Search(query) => Some(self.phone_search(query, depth)),
             PhonePlace::Channel(id) => Some(self.phone_top(self.phone_channel(id)?, depth)),
             PhonePlace::Thread { channel, root } => {
                 self.phone_thread(self.phone_channel(channel)?, root, depth)
@@ -541,6 +592,42 @@ impl TanacodeApp {
         self.phone_view(&PhonePlace::Later, open.len() > depth, &items)
     }
 
+    /// 投稿を探した結果（合う順は Mac の「検索」のタブと同じ）。
+    fn phone_search(&self, query: &str, depth: usize) -> Conversation {
+        let hits: Vec<&crate::db::Hit> = self
+            .phone
+            .searches
+            .get(query)
+            .and_then(|search| search.hits.as_ref())
+            .into_iter()
+            .flatten()
+            .filter(|hit| !self.search_hit_deleted(hit))
+            .collect();
+        let items: Vec<Value> = hits
+            .iter()
+            .take(depth)
+            .filter_map(|hit| {
+                let index = self.phone_channel(&hit.channel)?;
+                let post = &hit.post;
+                let root = post.parent.as_deref();
+                Some(json!({
+                    "kind": "activity",
+                    "row": post.id,
+                    "what": "search",
+                    "open": PhonePlace::of(&hit.channel, Some(root.unwrap_or(&post.id))).key(),
+                    "post": post.id,
+                    "where": self.place_of(index, root),
+                    "from": self.phone_member(&post.author),
+                    "text": self.phone_preview(post),
+                    "time": post.created_at,
+                    "unread": false,
+                }))
+            })
+            .collect();
+        let place = PhonePlace::Search(query.to_owned());
+        self.phone_view(&place, hits.len() > depth, &items)
+    }
+
     /// 一覧の場所の中身。
     fn phone_view(&self, place: &PhonePlace, more: bool, items: &[Value]) -> Conversation {
         let head = json!({ "key": place.key(), "kind": "view", "more": more });
@@ -568,12 +655,18 @@ impl TanacodeApp {
                         authors.extend(posts.map(|post| member_key(&post.author).to_owned()));
                     }
                 }
-                None => authors.extend(
-                    self.phone
-                        .activity
-                        .iter()
-                        .map(|item| member_key(&item.from).to_owned()),
-                ),
+                None => {
+                    let hits = self.phone.searches.values();
+                    let hits = hits.filter_map(|search| search.hits.as_ref()).flatten();
+                    authors.extend(
+                        self.phone
+                            .activity
+                            .iter()
+                            .map(|item| &item.from)
+                            .chain(hits.map(|hit| &hit.post.author))
+                            .map(|author| member_key(author).to_owned()),
+                    );
+                }
             }
         }
         authors

@@ -170,10 +170,10 @@ You can operate tanacode-ex on this Mac from your phone's browser. It is off by 
 
 Switch screens with the tabs at the bottom of the phone.
 
-- **Home**: your channels. Unread channels are bold, and mentions of you show as a number. "Threads" at the top gathers posts with replies.
+- **Home**: your channels. Unread channels are bold, and mentions of you show as a number. The cards at the top open posts with replies (threads), items waiting for you and posts saved for later.
 - **DMs**: one-to-one conversations with agents.
 - **Activity**: confirmations waiting for you, mentions of you and stamps on your posts.
-- **Later**: posts you saved for later.
+- **Search**: finds channels, agents and posts.
 
 In channels and threads you can post, reply, mention, attach images and files, and answer confirmation and question cards. Touch and hold a post to add a stamp, reply in a thread, copy it or save it for later; on your own posts you can also edit and delete. In a conversation with an agent, touch and hold a message or a reply to quote it, copy it or select text. Creating or deleting channels and adding agents is done on the Mac.
 

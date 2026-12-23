@@ -290,6 +290,7 @@ ChatGPT のアカウント（プラン）で OpenAI のモデルを動かすた�
 - Codex 内蔵のツールのうち、tanacode-ex の確認を通らずにコマンドの実行・画面やブラウザの操作・外部とのやり取りをするもの（シェル・ブラウザ・コンピューターの操作・アプリ・プラグイン・子エージェントなど）は `--disable` で止めます。ツールを呼ぶための JavaScript の実行の場（`code_mode_host`）は、MCP のツールもそこから呼ばれるので止めません。止められないファイルの書き換え（`apply_patch`）は、サンドボックスを読み取り専用（`sandbox_mode="read-only"`）にして失敗させます。Web 検索はエージェントの設定で切れます（`web_search="disabled"`）。
 - tanacode-ex の MCP サーバーは `-c mcp_servers.tanacode.…` でその依頼だけに足し、合言葉は環境変数で渡します（設定や引数には値を書きません）。CLI の側では確認を出さず（`approval_policy="never"`、`default_tools_approval_mode="approve"`）、確認は共通の Permission Engine が行います。確認待ちの間に打ち切られないよう、`tool_timeout_sec` を長くします。
 - 指示は `developer_instructions` で、Codex の既定の指示のあとに developer の発言として足します。依頼は標準入力から渡します。
+- 指示では、読み取り専用なのも使ってはいけないのも Codex 内蔵のツールだけで、tanacode-ex のツールでの書き換え・コマンド・エージェントの追加や連絡はしてよいと伝えます。Codex が自分で足すサンドボックスの説明（`<permissions instructions>`）は、指示より後ろに「読むことだけを許す」とだけ入ってこれと食い違うので、`include_permissions_instructions=false` で外します。外すのは文だけで、`apply_patch` は今までどおり失敗します。
 - 子エージェントとして動かすときは、CLI に会話を残しません（`--ephemeral`）。
 
 ### 親の会話は app-server、子とワークフローは exec

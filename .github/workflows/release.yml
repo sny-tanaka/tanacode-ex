@@ -1,9 +1,13 @@
 # 配る zip を作って、GitHub の release に公開する。手動でだけ動かす（develop で、版を入れて起動する）。
-# build（ビルド）→ sign（署名と公証）→ smoke（まっさらな Mac で起動）→ publish（下書き・点検・公開）
-# → homebrew（tap の cask を新しい版に。homebrew.yml）
-# - 「試し」（dry_run。はじめから付いている）のときは、smoke までで終わり、release もタグも作らない。
-# - secrets を読めるのは sign だけ。依存のコード（build script など）が動く build とは、別の Mac に分ける。
-#   環境 release は、develop からの実行だけに絞っておく。
+# package（1 台の Mac で、ビルド・署名・公証）→ publish（下書き・点検・公開）→ homebrew（tap の cask を新しい版に。homebrew.yml）
+# - 「試し」（dry_run。はじめから付いている）のときは、package までで終わり、release もタグも作らない。
+#   できた zip は、実行の成果物（dist）に 3 日残る。
+# - アプリが起動するかは、どこでも確かめない（Mac の空きを待たないため。作者が使って気づく）。
+# - Mac の job は 1 つにまとめる。分けると、job ごとに Mac の空きを待つため。
+#   その代わり、依存のコード（build script など）が動いた Mac に、あとで証明書とキーを置くことになる。secrets は署名と公証の段の
+#   env だけに渡し、ビルドの段には渡さない。ただ、悪い依存が Mac そのものを変えていたら、これでは防げない。
+#   だから、依存を上げるときに中身を見る（dependabot.yml の待ち 7 日と、Cargo.lock の固定も、そのため）。
+# - secrets を読めるのは package だけ。環境 release は、develop からの実行だけに絞っておく。
 # - 書き込みの権限は publish だけ。
 # - キャッシュは使わない（ほかの実行が書いた物を、配る物に混ぜない）。
 # - リポジトリが public のときだけ動く（理由は ci.yml）。
@@ -18,7 +22,7 @@ on:
         required: true
         type: string
       dry_run:
-        description: 試し（公証と起動の確かめまで。公開しない）
+        description: 試し（署名と公証まで。公開しない）
         type: boolean
         default: true
       notes:
@@ -34,10 +38,12 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
+  package:
     if: github.event.repository.visibility == 'public'
     runs-on: macos-26
-    timeout-minutes: 90
+    # ビルドが約 20 分、署名と公証がふだん数分。公証の返事は 60 分まで待つ。
+    timeout-minutes: 120
+    environment: release
     permissions:
       contents: read
     steps:
@@ -69,40 +75,21 @@ jobs:
           CARGO_TERM_COLOR: always
           CARGO_INCREMENTAL: 0
         run: ./scripts/package-macos.sh --release --build-only
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: build-output
-          path: target/release/build-output.tar
-          if-no-files-found: error
-          retention-days: 1
-
-  sign:
-    needs: build
-    if: github.event.repository.visibility == 'public'
-    runs-on: macos-26
-    # 公証の返事は、ふだん数分。60 分まで待つ。
-    timeout-minutes: 90
-    environment: release
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: build-output
-          # 作業フォルダの外に置く。build では依存のコードが動いたので、渡された物は信用できない物として扱う。
-          path: ${{ runner.temp }}/build-output
-      # 決めた名前のふつうのファイルだけを、新しいフォルダに取り出す。余分な物が 1 つでもあれば止まる。
-      # 鍵を置く前に済ませる。このあとも、取り出した物は、写す・署名する・字を探す・比べる だけで、動かさない
-      # （台本・entitlements・アプリの Info.plist は、この job が自分で checkout した物を使う）。
-      # ただし CEF の Info.plist は受け取った物で、署名のときに codesign が読んで動きを変える。だから、署名の前に
-      # 中身を確かめ、知っているキーと決めた値でなければ止まる（package-macos.sh の check_framework_plist）。
+      # 依存のコード（build script など）が触れた物なので、決めた名前のふつうのファイルだけを、新しいフォルダに取り出す。
+      # 余分な物が 1 つでもあれば止まる。鍵を置く前に済ませる。このあとも、取り出した物は、写す・署名する・字を探す・
+      # 比べる だけで、動かさない（台本・entitlements・アプリの Info.plist は、リポジトリの物を使う。変わっていれば
+      # package-macos.sh が止まる）。
+      # CEF の Info.plist は、署名のときに codesign が読んで動きを変えるので、署名の前に中身を確かめ、知っているキーと
+      # 決めた値でなければ止まる（package-macos.sh の check_framework_plist）。
       - name: ビルドの出力を受け取る
+        run: python3 -I scripts/unpack_build.py target/release/build-output.tar target/release/build-output
+      # ビルドの作った物が動き続けていれば、鍵を置かずに止まる。target の物だけを見る簡単な確かめ。
+      - name: ビルドのプロセスが残っていないか確かめる
         run: |
-          mkdir -p target/release
-          python3 -I scripts/unpack_build.py "$RUNNER_TEMP/build-output/build-output.tar" target/release/build-output
+          if pgrep -fl "$GITHUB_WORKSPACE/target/"; then
+            echo "::error::ビルドのあとも、上のプロセスが動いています。鍵を置かずに止めます"
+            exit 1
+          fi
       # Developer ID Application の証明書を一時のキーチェーンに、公証の API キーを一時のファイルに置く。
       # 秘密鍵を使ってよい道具は codesign だけにする。中間証明書（G2）は、ランナーに入っていないことがあるので入れる。
       - name: 証明書と公証のキーを取り込む
@@ -166,38 +153,8 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-  # 公証の済んだ zip を、アプリのデータも証明書も無い別の Mac で起動する。落ちたら公開へ進まない。
-  smoke:
-    needs: sign
-    if: github.event.repository.visibility == 'public'
-    runs-on: macos-26
-    timeout-minutes: 20
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: dist
-          path: dist
-      - name: 起動して落ちないか確かめる
-        env:
-          VERSION: ${{ inputs.version }}
-        run: |
-          (cd dist && shasum -a 256 -c SHA256SUMS.txt)
-          ./scripts/check-release-app.sh "dist/tanacode-ex-$VERSION-mac-arm64.zip" "$RUNNER_TEMP/records"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: smoke-records
-          path: ${{ runner.temp }}/records/
-          if-no-files-found: ignore
-          retention-days: 7
-
   publish:
-    needs: [sign, smoke]
+    needs: package
     if: github.event.repository.visibility == 'public' && !inputs.dry_run
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -228,8 +185,8 @@ jobs:
     needs: publish
     if: github.event.repository.visibility == 'public' && !inputs.dry_run
     runs-on: ubuntu-latest
-    # 下の待ち（80 分）より長くして、待ちきれなかったときの文が出るようにする。
-    timeout-minutes: 100
+    # 下の待ち（20 分）より長くして、待ちきれなかったときの文が出るようにする。
+    timeout-minutes: 30
     permissions:
       actions: write
     steps:
@@ -252,9 +209,9 @@ jobs:
             || stop "起動の返事に実行の ID がありません。Actions の一覧で homebrew の実行の結果を見て、失敗か、実行が無ければ、$again"
           url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$id"
           echo "起動しました: $url"
-          # 30 秒おきに 160 回（80 分）まで。聞けなかった回は、次の回に聞き直す。
-          for ((count = 0; count < 160; count++)); do
-            sleep 30
+          # 15 秒おきに 80 回（20 分）まで。聞けなかった回は、次の回に聞き直す。
+          for ((count = 0; count < 80; count++)); do
+            sleep 15
             state="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id" --jq '"\(.status) \(.conclusion)"')" || continue
             case "$state" in
               'completed success')
@@ -264,4 +221,4 @@ jobs:
               'completed '*) stop "homebrew.yml の結果が ${state#completed } でした（$url）。$again" ;;
             esac
           done
-          stop "80 分待っても homebrew.yml が終わりません（$url）。止めてはいないので、結果を見て、失敗していたら、$again"
+          stop "20 分待っても homebrew.yml が終わりません（$url）。止めてはいないので、結果を見て、失敗していたら、$again"

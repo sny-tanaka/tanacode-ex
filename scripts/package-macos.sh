@@ -6,7 +6,7 @@
 # --release を付けたら（配布する物）、Developer ID の証明書が無ければ、作らずに失敗します。
 # 付けなければ、この Mac にある証明書で署名し、無ければ名前の無い署名（ad-hoc）にします。
 #
-# GitHub Actions では、依存のコード（build script など）を動かすビルドと、証明書のある所での署名を、別の Mac に分けます。
+# GitHub Actions では、依存のコード（build script など）を動かすビルドを先に済ませ、証明書を置いてから組み立てて署名します。
 # --build-only: ビルドだけをして、組み立てに要る物を target/release/build-output.tar にまとめます。証明書は要りません。
 # --assemble-only: scripts/unpack_build.py で build-output.tar から取り出した物を組み立てて署名します。ビルドはしません。
 #   今のコミットから作った物だけを受けます。

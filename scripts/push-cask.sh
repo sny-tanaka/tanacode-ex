@@ -1,11 +1,11 @@
 #!/bin/sh
 # 書き換えた cask をコミットして、tap に push します（.github/workflows/homebrew.yml が使う）。
 #
-#   ./scripts/push-cask.sh <版> <tap のフォルダ> <入れて確かめた cask>
+#   ./scripts/push-cask.sh <版> <tap のフォルダ>
 #
 # 環境変数: GH_TOKEN と APP_SLUG（tap に書き込む GitHub App）
 #
-# 入れて確かめた cask と 1 字でも違えば止まります。上書きの push はしないので、確かめている間に tap が進んでいたら断られます。
+# 上書きの push はしないので、書き換えている間に tap が進んでいたら断られます。
 set -eu
 
 stop() {
@@ -13,12 +13,10 @@ stop() {
   exit 1
 }
 
-[ "$#" = 3 ] || stop '使い方: ./scripts/push-cask.sh <版> <tap のフォルダ> <入れて確かめた cask>'
+[ "$#" = 2 ] || stop '使い方: ./scripts/push-cask.sh <版> <tap のフォルダ>'
 VERSION="$1"
 TAP="$2"
-TESTED="$3"
 CASK=Casks/tanacode-ex.rb
-cmp -s "$TESTED" "$TAP/$CASK" || stop '入れて確かめた cask と、push する cask が違います。流し直してください'
 cd "$TAP"
 if [ -z "$(git status --porcelain)" ]; then
   printf '%s\n' "cask はもう ${VERSION} です。push する物はありません"

@@ -6,7 +6,7 @@ description = "複数の AI エージェントが協調する macOS デスクト
 license = "MIT"
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 ring = "0.17"
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "ws"] }

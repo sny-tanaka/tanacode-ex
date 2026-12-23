@@ -177,8 +177,6 @@ pub(crate) enum Icon {
     Bookmark,
     /// ログアウト: 開いた枠から右へ出る矢印
     Logout,
-    /// スマホの画面のホーム: 家
-    Home,
     /// ピン: 留めてある（チェックで消えない、決定事項のリストとカード）
     Pin,
     /// 錠: 閉じた錠（ロック中）と、開いた錠
@@ -254,7 +252,7 @@ pub(crate) enum Icon {
 impl Icon {
     /// すべてのアイコン（確かめるときに使います）。
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 108] = [
+    pub(crate) const ALL: [Self; 107] = [
         Self::Files,
         Self::Search,
         Self::Branch,
@@ -327,7 +325,6 @@ impl Icon {
         Self::Bell,
         Self::Bookmark,
         Self::Logout,
-        Self::Home,
         Self::Pin,
         Self::Lock,
         Self::Unlock,
@@ -553,9 +550,6 @@ impl Icon {
             }
             Self::Bell => {
                 r##"<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>"##
-            }
-            Self::Home => {
-                r##"<path d="M4 11.2 12 4l8 7.2V18a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/><path d="M9.8 20v-4.6a1 1 0 0 1 1-1h2.4a1 1 0 0 1 1 1V20"/>"##
             }
             Self::Logout => {
                 r##"<path d="M10 3.5H5.5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2H10"/><path d="M9.5 12h11"/><path d="M17.5 9l3 3-3 3"/>"##

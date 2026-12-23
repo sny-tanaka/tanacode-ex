@@ -25314,22 +25314,26 @@ impl TanacodeApp {
             }
             Command::FilesChanged { agent, change } => {
                 use crate::remote_contents::Change;
-                // エクスプローラーとエディタが見ているのが、変えたエージェントの作業フォルダのときだけ伝える
-                // （ほかの作業フォルダなら、切り替えたときに読み直される）。
-                let Some(index) = find(&self.agents, &agent) else {
-                    return;
+                // エクスプローラーとエディタが見ているのが、変えたエージェントの（チャンネルとスレッドで開いたファイルなら、
+                // チャンネルの）作業フォルダのときだけ伝える（ほかの作業フォルダなら、切り替えたときに読み直される）。
+                let folder = match crate::remote_app::PhonePlace::parse(&agent) {
+                    Some(place) => self.phone_workspace(&place).map(|found| found.root),
+                    None => match find(&self.agents, &agent) {
+                        Some(index) => self.agents[index].workspace.clone(),
+                        None => return,
+                    },
                 };
                 // 名前を変えたものは、Mac で見ている作業フォルダが違っても、タブを付け替える（作業フォルダを切り替えても
                 // 保存していない変更のあるタブは残るので、古いパスのままにしない）
                 if let Change::Renamed { from, to } = &change
-                    && let Some(root) = self.agents[index].workspace.clone()
+                    && let Some(root) = &folder
                 {
-                    self.editor.renamed(&root, from, to);
+                    self.editor.renamed(root, from, to);
                 }
                 self.post_files.get_mut().refresh();
                 // 作業台が見ているフォルダ（チャンネルを見ている間はチャンネルのフォルダ）と、正規化して比べる。
                 let shown = self.workbench_folder();
-                if !same_folder(self.agents[index].workspace.as_deref(), shown.as_deref()) {
+                if !same_folder(folder.as_deref(), shown.as_deref()) {
                     return;
                 }
                 // ゴミ箱に入れたものは、Mac のエクスプローラーで入れたときと同じくツリーから外す
@@ -25481,8 +25485,9 @@ impl TanacodeApp {
             })
             .chain(place_workspaces)
             .collect();
-        // ターミナルの持ち主と開ける場所は、Mac のターミナルのタブと同じ作り（エージェントのチャンネルのもの）
-        let terminals = self
+        // 作業台を出す相手（スマホで開いている鍵と、チャンネル・エージェントの位置）。エージェントのほかに、スマホが開いている
+        // チャンネルとスレッドも、Mac でそのチャンネルを出しているときと同じ物を引けるようにする。
+        let desks: Vec<(String, Option<usize>, usize)> = self
             .agents
             .iter()
             .enumerate()
@@ -25492,33 +25497,37 @@ impl TanacodeApp {
                     .channels
                     .iter()
                     .position(|channel| channel.id == agent.channel);
-                let (owner, places, _) = self.terminal_places_for(channel, index);
+                (agent.key.clone(), channel, index)
+            })
+            .chain(self.remote_app.opened_places().iter().filter_map(|place| {
+                let channel = self.phone_channel(place.posts()?.0)?;
+                Some((place.key(), Some(channel), self.current()))
+            }))
+            .collect();
+        // ターミナルの持ち主と開ける場所は、Mac のターミナルのタブと同じ作り（エージェントのチャンネルのもの）
+        let terminals = desks
+            .iter()
+            .map(|(key, channel, agent)| {
+                let (owner, places, _) = self.terminal_places_for(*channel, *agent);
                 (
-                    agent.key.clone(),
+                    key.clone(),
                     crate::remote_terminal::TerminalPlaces { owner, places },
                 )
             })
             .collect();
         // ブラウザのタブの持ち主は、Mac のブラウザのタブと同じ作り（エージェントのチャンネルのメンバーと人）
-        let browsers = self
-            .agents
+        let browsers = desks
             .iter()
-            .enumerate()
-            .filter(|(_, agent)| !agent.archived)
-            .map(|(index, agent)| {
-                let channel = self
-                    .channels
-                    .iter()
-                    .position(|channel| channel.id == agent.channel);
+            .map(|(key, channel, agent)| {
                 let owners = self
-                    .browser_owners_for(channel, index)
+                    .browser_owners_for(*channel, *agent)
                     .into_iter()
                     .map(|(key, member)| crate::remote_browser::Owner {
                         label: self.member_name(&member),
                         key,
                     })
                     .collect();
-                (agent.key.clone(), owners)
+                (key.clone(), owners)
             })
             .collect();
         ra::Snapshot {
@@ -40117,7 +40126,7 @@ mod tests {
         let threads = read(&mut app, "view:threads", 1.0);
         assert_eq!(threads["items"][0]["open"], thread.as_str());
         assert_eq!(threads["items"][0]["count"], 1);
-        let activity = read(&mut app, "view:activity", 2.0);
+        let activity = read(&mut app, "view:inbox", 2.0);
         assert_eq!(activity["items"][0]["what"], "mention");
         assert_eq!(activity["items"][0]["post"], reply.as_str());
         assert_eq!(activity["items"][0]["open"], thread.as_str());
@@ -40190,6 +40199,36 @@ mod tests {
             .update(1, |seen| seen.agent = None);
         app.sync_remote_app(now + 2.0);
         assert!(app.phone.searches.is_empty());
+    }
+
+    #[test]
+    fn スマホで開いたチャンネルとスレッドから_mac_と同じターミナルとブラウザとフォルダを引ける() {
+        let dir = workspace();
+        let mut app = empty_app(false, dir.path());
+        let id = app.channels[0].id.clone();
+        let (root, _) = app.publish(0, Member::User, "見て".to_owned(), None, 0.0);
+        let master = app.agents[0].key.clone();
+        for key in [format!("channel:{id}"), format!("thread:{id}:{root}")] {
+            phone_opens(&app, &key);
+            app.sync_remote_app(1.0);
+            let snapshot = published(&app);
+            let desk = &snapshot.terminals[&key];
+            assert_eq!(desk.owner, id);
+            assert_eq!(desk.places.len(), snapshot.terminals[&master].places.len());
+            assert_eq!(desk.places[0].cwd, dir.path());
+            assert_eq!(snapshot.browsers[&key], snapshot.browsers[&master]);
+            assert_eq!(snapshot.workspaces[&key].root, dir.path());
+        }
+        // 開いていないチャンネル・無いチャンネルの物は出さない
+        phone_opens(&app, "channel:none");
+        app.sync_remote_app(2.0);
+        let snapshot = published(&app);
+        assert!(
+            snapshot
+                .terminals
+                .keys()
+                .all(|key| !key.starts_with("channel:"))
+        );
     }
 
     #[test]

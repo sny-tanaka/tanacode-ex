@@ -437,7 +437,7 @@ body.app.tabbed.typing .tabs { display: none; }
 .card-done.declined .card-done-head { color: var(--danger); }
 .card-done-text { margin-top: 2px; color: var(--text-primary); overflow-wrap: anywhere; }
 .card-done-row { overflow: hidden; color: var(--text-secondary); font: 12px/1.6 var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
-/* 集めた一覧（スレッド・アクティビティ・後で） */
+/* 集めた一覧（スレッド・受信箱・後で見る・検索） */
 .news { display: flex; gap: 12px; margin: 0 -8px; padding: 12px 8px; color: var(--text-primary); border-bottom: 1px solid var(--border-subtle); text-decoration: none; }
 .news:active { background: var(--bg-surface); }
 .news-lead { position: relative; flex: none; width: 40px; }

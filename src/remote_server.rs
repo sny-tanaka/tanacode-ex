@@ -77,7 +77,7 @@ const APP_CSS: &str = include_str!("../assets/remote/app.css");
 const APP_SERVICE_WORKER: &str = include_str!("../assets/remote/sw.js");
 
 /// スマホの画面の文言の鍵（ロケールの `remote_app_` の後ろ）。画面のスクリプトでも同じ名前で引く。
-const APP_MESSAGE_KEYS: [&str; 159] = [
+const APP_MESSAGE_KEYS: [&str; 156] = [
     "row_menu",
     "row_copy",
     "row_copied",
@@ -116,10 +116,7 @@ const APP_MESSAGE_KEYS: [&str; 159] = [
     "file_download",
     "file_downloading",
     "lang",
-    "home",
-    "dm",
-    "dm_all",
-    "activity",
+    "agents_all",
     "search",
     "search_hint",
     "search_found",
@@ -240,8 +237,7 @@ const APP_MESSAGE_KEYS: [&str; 159] = [
 ];
 
 /// スマホの画面で使うアイコン（画面のスクリプトの中の名前と、Mac と同じ線画）。
-const APP_ICONS: [(&str, Icon); 46] = [
-    ("home", Icon::Home),
+const APP_ICONS: [(&str, Icon); 45] = [
     ("search", Icon::Search),
     ("hash", Icon::Hash),
     ("thread", Icon::Thread),
@@ -292,10 +288,12 @@ const APP_ICONS: [(&str, Icon); 46] = [
 const APP_ICON_SIZE: IconSize = IconSize::Medium;
 
 /// スマホの画面で、Mac の画面と同じ文をそのまま使う文言の鍵（ロケールの鍵のまま。画面のスクリプトでも同じ名前で引く）。
-const APP_SHARED_KEYS: [&str; 74] = [
+const APP_SHARED_KEYS: [&str; 76] = [
     // チャンネル・スレッド・一覧（Mac の一覧と投稿と同じ文）
     "threads",
     "channels",
+    "agents",
+    "inbox",
     "members_others",
     "member_master",
     "members_count",
@@ -2289,9 +2287,9 @@ fn app_html(messages: &dyn Fn(&str) -> String) -> String {
   <span class="bar-where" id="bar-where" aria-hidden="true" hidden></span>
   <div class="bar-title" id="bar-title">tanacode-ex</div>
   <div class="bar-tools">
+  <button class="bar-button icon-button" id="terminal" hidden></button>
   <button class="bar-button icon-button" id="files" hidden></button>
   <button class="bar-button icon-button" id="changes" hidden></button>
-  <button class="bar-button icon-button" id="terminal" hidden></button>
   <button class="bar-button icon-button" id="web" hidden></button>
   <button class="bar-button icon-button" id="push" hidden></button>
   <button class="bar-button" id="logout"></button>
@@ -2303,9 +2301,9 @@ fn app_html(messages: &dyn Fn(&str) -> String) -> String {
 <p class="connection" id="connection" role="status"></p>
 <main id="view"></main>
 <nav class="tabs" id="tabs" hidden>
-  <button class="tab" id="tab-home"></button>
-  <button class="tab" id="tab-dm"></button>
-  <button class="tab" id="tab-activity"></button>
+  <button class="tab" id="tab-channels"></button>
+  <button class="tab" id="tab-agents"></button>
+  <button class="tab" id="tab-inbox"></button>
   <button class="tab" id="tab-search"></button>
 </nav>
 <div class="row-cover" id="row-cover" aria-hidden="true" hidden></div>

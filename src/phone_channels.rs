@@ -26,7 +26,7 @@ pub(super) struct PhoneChannels {
     /// スレッドの一覧の並び（Mac の一覧の並びとは別に持つ。Mac の一覧は、並びが動いたかで見ている所を合わせるため）。
     threads: crate::thread_list::ThreadList,
     /// 自分に向いた物の一覧（開いている間だけ、出す前に集める）。
-    activity: Vec<crate::inbox::Item>,
+    inbox: Vec<crate::inbox::Item>,
     /// 投稿を探した結果（開いている語ごと）。
     pub(super) searches: HashMap<String, crate::post_search::PostSearch>,
     /// 窓を広げる読みを頼んだチャンネル（頼んだときの窓の頭と、時刻）。
@@ -50,7 +50,7 @@ impl TanacodeApp {
         if places.contains(&PhonePlace::Threads) {
             self.phone.threads.refresh(&self.channels);
         }
-        self.phone.activity = if places.contains(&PhonePlace::Activity) {
+        self.phone.inbox = if places.contains(&PhonePlace::Inbox) {
             let collected = crate::inbox::collect_all(
                 &self.channels,
                 &|key: &str| self.agent_live(key),
@@ -131,7 +131,7 @@ impl TanacodeApp {
     }
 
     /// 一覧にある（アーカイブしていない）チャンネルの位置。
-    fn phone_channel(&self, id: &str) -> Option<usize> {
+    pub(super) fn phone_channel(&self, id: &str) -> Option<usize> {
         self.channel_index(id)
             .filter(|&index| !self.channels[index].archived)
     }
@@ -181,7 +181,7 @@ impl TanacodeApp {
         let depth = self.remote_app.depth(&place.key());
         match place {
             PhonePlace::Threads => Some(self.phone_threads(depth)),
-            PhonePlace::Activity => Some(self.phone_activity(depth)),
+            PhonePlace::Inbox => Some(self.phone_inbox(depth)),
             PhonePlace::Later => Some(self.phone_later(depth)),
             PhonePlace::Search(query) => Some(self.phone_search(query, depth)),
             PhonePlace::Channel(id) => Some(self.phone_top(self.phone_channel(id)?, depth)),
@@ -499,9 +499,9 @@ impl TanacodeApp {
     }
 
     /// 自分に向いた物の一覧（Mac の受信箱の「すべて」と同じ並び）。
-    fn phone_activity(&self, depth: usize) -> Conversation {
+    fn phone_inbox(&self, depth: usize) -> Conversation {
         use crate::inbox::{Kind, Place};
-        let all = &self.phone.activity;
+        let all = &self.phone.inbox;
         let items: Vec<Value> = all
             .iter()
             .take(depth)
@@ -529,7 +529,7 @@ impl TanacodeApp {
                     (Place::Agent(_), _) => one_line(&item.text),
                 };
                 Some(json!({
-                    "kind": "activity",
+                    "kind": "news",
                     "row": format!("{kind}/{}/{}/{}", open, post.unwrap_or_default(), item.stamp.as_deref().unwrap_or_default()),
                     "what": kind,
                     "open": open,
@@ -543,7 +543,7 @@ impl TanacodeApp {
                 }))
             })
             .collect();
-        self.phone_view(&PhonePlace::Activity, all.len() > depth, &items)
+        self.phone_view(&PhonePlace::Inbox, all.len() > depth, &items)
     }
 
     /// 後で見る投稿の一覧（済みにした物は出さない）。
@@ -576,7 +576,7 @@ impl TanacodeApp {
                     .filter(|post| !post.deleted())?;
                 let root = post.parent.as_deref();
                 Some(json!({
-                    "kind": "activity",
+                    "kind": "news",
                     "row": item.post,
                     "what": "later",
                     "open": PhonePlace::of(&item.channel, Some(root.unwrap_or(&item.post))).key(),
@@ -611,7 +611,7 @@ impl TanacodeApp {
                 let post = &hit.post;
                 let root = post.parent.as_deref();
                 Some(json!({
-                    "kind": "activity",
+                    "kind": "news",
                     "row": post.id,
                     "what": "search",
                     "open": PhonePlace::of(&hit.channel, Some(root.unwrap_or(&post.id))).key(),
@@ -660,7 +660,7 @@ impl TanacodeApp {
                     let hits = hits.filter_map(|search| search.hits.as_ref()).flatten();
                     authors.extend(
                         self.phone
-                            .activity
+                            .inbox
                             .iter()
                             .map(|item| &item.from)
                             .chain(hits.map(|hit| &hit.post.author))

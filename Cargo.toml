@@ -33,7 +33,7 @@ vt100 = "0.16"
 trash = "5"
 
 # SVG のプレビューを絵にする（egui_extras の svg と同じ版。外のファイルを読まないよう、自分で描きます）。
-resvg = { version = "0.50", default-features = false }
+resvg = { version = "0.51", default-features = false }
 rquickjs = "0.15"
 sha2 = "0.11.3"
 htmd = "0.8.0"

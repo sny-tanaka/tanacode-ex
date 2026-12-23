@@ -580,10 +580,13 @@ UI の書体は Slack と同じ組み合わせで、英数字は Lato、日本�
 | `Lato-Regular.ttf`・`Lato-Bold.ttf`（2.015） | UI の英数字の普通（400）と太字（700） | [google/fonts](https://github.com/google/fonts/tree/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/lato) の `ofl/lato` |
 | `NotoSansJP-Variable.ttf`（2.004） | 日本語の普通と太字。1 つのファイルの太さの軸（`wght`）で 400 と 700 を描き分ける | [google/fonts](https://github.com/google/fonts/tree/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosansjp) の `ofl/notosansjp`（元の名前は `NotoSansJP[wght].ttf`） |
 | `JetBrainsMono-Regular.ttf` | コード・差分・ターミナル | |
+| `phone/noto-sans-jp-*.woff2` | スマホの画面の日本語 | 上の `NotoSansJP-Variable.ttf` から `scripts/phone_fonts.py` で作る |
 
 - どれも SIL Open Font License で、文は同じフォルダの `*-OFL.txt` です。Lato には予約された名前（Reserved Font Name）があり、字を減らすなど中身を変えた物は Lato の名前で配れないので、どのファイルも元のまま入れます。
 - Noto Sans JP にも英数字があるので、並びは必ず Lato を前に置きます。基準線は egui が先頭の書体にそろえるので、2 つを混ぜた行でも字は上下にずれません。
 - 等幅の並びでは、日本語を後ろの Noto Sans JP（400）が描きます。
+- スマホの画面も同じ組み合わせです。Noto Sans JP は約 10 MB あって初めて開くときに重いので、字で 9 つに分けて woff2 に圧縮し（合わせて約 2 MB）、ブラウザが `unicode-range`（`assets/remote/noto.css`）を見て、画面に出た字の入った物だけを取りに来ます。かな・記号・よく使う漢字の 1 つ（約 440 KB）でほとんどの文が足り、残りは JIS の第 1・第 2 水準の漢字です。それ以外の字は端末の書体が補います。
+- スマホへは、書体を 1 年覚えさせる印（`immutable`）を付けて配ります。2 回目からは取りに来ません。中身を変えるときは、`scripts/phone_fonts.py` の `VERSION` と `src/remote_server.rs` の名前の番号を上げます。読み込みが終わるまでは端末の書体で出します（`font-display: swap`）。
 - 同梱の書体に無い字（ハングル・簡体字・☐ など）は、eframe（`system_font_fallback`）が OS の書体から補います。
 
 ## 画面の決まりごと

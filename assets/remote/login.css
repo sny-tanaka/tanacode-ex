@@ -12,9 +12,9 @@
   --ide: #9083cf;
   --send-bg: #2c2830; --send-bg-hover: #342f3a; --send-fg: #c5b9e6; --send-border: #4c445e;
   --grad: linear-gradient(90deg, #d4835c, #9083cf 55%, #6d9ccf);
-  /* 英数字は Mac の画面と同じ Lato（待ち受けが配る）、日本語は端末の書体 */
-  --font-ui: Lato, -apple-system, BlinkMacSystemFont, 'Hiragino Sans', 'Hiragino Kaku Gothic ProN', sans-serif;
-  --font-mono: ui-monospace, Menlo, monospace;
+  /* Mac の画面と同じ Lato と Noto Sans JP（待ち受けが配る。日本語の読み込みの決まりは noto.css）。無い字は端末の書体 */
+  --font-ui: Lato, 'Noto Sans JP', -apple-system, BlinkMacSystemFont, 'Hiragino Sans', 'Hiragino Kaku Gothic ProN', sans-serif;
+  --font-mono: ui-monospace, Menlo, 'Noto Sans JP', monospace;
 }
 * { box-sizing: border-box; }
 html, body { background: var(--bg-chrome); }

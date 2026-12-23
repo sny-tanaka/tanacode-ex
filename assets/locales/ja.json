@@ -141,7 +141,7 @@
   "replies": "{n} 件の返信",
   "replies_one": "1 件の返信",
   "channel_composer": "#{channel} に投稿（@ でメンション。メンションしなければメモとして残ります）",
-  "thread_composer": "スレッドに返信（@ でメンション）",
+  "thread_composer": "スレッドに返信（@ で一度呼んだ相手には、次から @ なしで届きます）",
   "channel_empty": "メンションしなかった投稿は、だれにも届かないメモとして残ります。",
   "archive_master": "チャンネルマスターはアーカイブできません",
   "mention_header": "{place} で {from} から",

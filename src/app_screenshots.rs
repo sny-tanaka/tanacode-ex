@@ -46,8 +46,7 @@ fn shot_height() -> f32 {
 
 fn setup(ctx: &egui::Context) {
     theme::apply(ctx);
-    crate::fonts::install_system_blocking(ctx);
-    // 本物の窓では、☐ や ✓ などの記号は OS の書体の補い（eframe の `system_font_fallback`）が描く。
+    // 本物の窓では、☐ などの記号は OS の書体の補い（eframe の `system_font_fallback`）が描く。
     // kittest には補いが無いので、同じ記号を持つ Apple Symbols を後ろに足す。
     if let Ok(bytes) = std::fs::read("/System/Library/Fonts/Apple Symbols.ttf") {
         use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};

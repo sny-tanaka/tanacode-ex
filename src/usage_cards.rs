@@ -199,8 +199,7 @@ fn percent_color(level: status_ui::GaugeLevel, hue: fx::RingHue) -> Color32 {
     }
 }
 
-/// 割合を `center` の真ん中に太字で書く。UI の書体は数字ごとに幅が違うので、どの数字も同じ幅の枠に置く
-/// （値が変わっても字が左右に動かない）。
+/// 割合を `center` の真ん中に太字で書く。値が変わっても字が左右に動かないよう、どの数字も同じ幅の枠に置く。
 fn paint_percent(ui: &Ui, center: Pos2, percent: f32, color: Color32) {
     let font = TextRole::CaptionStrong.font();
     let (digit, sign) = ui.fonts_mut(|fonts| {

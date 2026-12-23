@@ -356,7 +356,7 @@ cp assets/licenses/index.html "$LICENSES/index.html"
 cp LICENSE "$LICENSES/LICENSE.txt"
 # Rust の crate（egui の既定のフォントも）。作り方は scripts/crate_licenses.py（make licenses）。
 cp assets/licenses/rust-crates.txt "$LICENSES/rust-crates.txt"
-cp assets/fonts/JetBrainsMono-OFL.txt "$LICENSES/fonts/JetBrainsMono-OFL.txt"
+cp assets/fonts/*-OFL.txt "$LICENSES/fonts/"
 # アプリに埋め込んだ mermaid（Markdown のプレビューの図）の許諾の文を添える。束ねられた elkjs は EPL-2.0 の側で
 # 使うので、配る物に許諾の文とソースの入手先を付ける（assets/vendor/mermaid/。作り方は scripts/mermaid_notices.py）。
 mkdir -p "$LICENSES/mermaid"

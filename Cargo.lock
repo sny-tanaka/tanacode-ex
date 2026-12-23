@@ -5573,7 +5573,6 @@ dependencies = [
  "egui_extras",
  "egui_kittest",
  "encoding_rs",
- "fontique",
  "futures-util",
  "htmd",
  "ignore",

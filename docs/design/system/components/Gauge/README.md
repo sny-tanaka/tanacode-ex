@@ -25,12 +25,12 @@
 | Codex | 青 `#8fa2ee` → 紫 `#b78df5` → 桃 `#e56fcc` | `#b78df5` |
 | そのほか | 青緑 `#6be8e9` → 青 `#55aaf3` → 青紫 `#8fa2ee` | `#55aaf3` |
 
-色はロゴ（`assets/logo-text.svg`・`assets/icon.svg`）にあるもの（`fx::RingHue`）。割合の字は 12/600 で、数字の幅をそろえ、手前は `WARN`、達したら `DANGER`。地との差は 4.5:1 以上。
+色はロゴ（`assets/logo-text.svg`・`assets/icon.svg`）にあるもの（`fx::RingHue`）。割合の字は 12/700 で、数字の幅をそろえ、手前は `WARN`、達したら `DANGER`。地との差は 4.5:1 以上。
 
 ```
 ┌ 枠 1px BORDER_SUBTLE · r-md · 地 BG_HOVER · 内側 8 ──┐
 │             [色の点 8] 接続の名前 13                  │
-│       (61%)          (12%)                          │  輪 44 · 使った割合 12/600
+│       (61%)          (12%)                          │  輪 44 · 使った割合 12/700
 │         週            Fable                          │  枠の短い名前 12 TEXT_PRIMARY
 │     12/26 9:00     12/26 9:00                       │  戻る日時 12 TEXT_SECONDARY
 └──────────────────────────────────────────────────────┘

@@ -169,7 +169,7 @@
     {
       "name": "ListHeader",
       "group": "一覧",
-      "summary": "一覧の見出し。大文字・字間の形をやめ、12 600 TEXT_SECONDARY にする。"
+      "summary": "一覧の見出し。大文字・字間の形をやめ、12 700 TEXT_SECONDARY にする。"
     },
     {
       "name": "Tabs",

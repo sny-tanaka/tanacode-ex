@@ -10,7 +10,7 @@
 | 行 | 高さ `row-sm` 28 · 内側 左右 `sp-8` · `r-sm` 6 · アイコンと名前の間 `sp-8` |
 | 右の印 | ショートカット（等幅 12 `TEXT_SECONDARY`）／ 入れ子 ChevronRight 14 ／ 選んでいる Check 18 `IDE` |
 | 区切り | 1px `BORDER_STRONG`、上下 `sp-4`、面の端まで |
-| 見出し | 高さ 24 · 12 600 `TEXT_SECONDARY` |
+| 見出し | 高さ 24 · 12 700 `TEXT_SECONDARY` |
 
 | 行の状態 | 見え方 |
 |---|---|

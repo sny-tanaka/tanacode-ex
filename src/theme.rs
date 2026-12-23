@@ -64,7 +64,7 @@ const EDITOR_SELECTION: Color32 = Color32::from_rgb(0x34, 0x32, 0x3d);
 pub(crate) fn apply(ctx: &egui::Context) {
     // アイコン（SVG）を描けるようにする。何度呼んでも 1 回だけ入ります。
     egui_extras::install_image_loaders(ctx);
-    crate::fonts::install_base(ctx);
+    crate::fonts::install(ctx);
     ctx.set_theme(egui::Theme::Dark);
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = BG_PANEL;

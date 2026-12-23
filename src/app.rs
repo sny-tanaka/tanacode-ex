@@ -181,7 +181,7 @@ struct TopRow {
 }
 
 /// 窓より前の空け場所の高さと、それを決めたときの一覧の幅・窓より前の直下の行の数。幅・行の数が変わった、行の高さの
-/// 覚えを捨てた（言語・書体・スタンプが変わった）ときは、高さを決め直します（そのフレームは見ている投稿に合わせ直す）。
+/// 覚えを捨てた（言語・スタンプが変わった）ときは、高さを決め直します（そのフレームは見ている投稿に合わせ直す）。
 #[derive(Clone, Copy, Debug)]
 struct Spacer {
     // 幅は `virtual_rows` が行を測り直すのと同じ差（`virtual_rows::WIDTH_SLACK`）で変わったと見る。
@@ -2754,7 +2754,7 @@ pub(crate) struct TanacodeApp {
     shown_place: ShownPlace,
     /// 長い一覧（チャンネル・スレッド・会話）の、行の高さの覚え（`virtual_rows`）。
     row_heights: virtual_rows::Registry,
-    /// 行の高さの覚えを作ったときの、どの行の見た目にも効く物（言語・書体・名前・スタンプ・倍率・訳の設定）。
+    /// 行の高さの覚えを作ったときの、どの行の見た目にも効く物（言語・名前・スタンプ・倍率・訳の設定）。
     /// 変わったら、覚えを全部捨てる（`forget_row_heights`）。
     row_heights_epoch: u64,
     /// モデルの一覧など、アプリ全体の出来事。
@@ -29289,7 +29289,7 @@ impl TanacodeApp {
 
     /// 行の高さの覚え（`virtual_rows`）の片付け。
     ///
-    /// - どの行の見た目にも効く物（言語・書体・倍率・名前とタグ・スタンプ・訳の設定）が変わったら、全部を捨てる
+    /// - どの行の見た目にも効く物（言語・倍率・名前とタグ・スタンプ・訳の設定）が変わったら、全部を捨てる
     ///   （行ごとの鍵に入れると、描くたびに全部の行で計算し直すため、ここで 1 回だけ見る）。
     /// - 閉じた・消した一覧（アーカイブしたチャンネル・閉じたスレッド・アーカイブしたエージェント）の覚えを外す。
     fn forget_row_heights(&mut self, ui: &Ui) {
@@ -29315,7 +29315,6 @@ impl TanacodeApp {
             (
                 // 画面の言語（この画面の文言で見分ける。言語の覚えはアプリ全体で 1 つなので使わない）。
                 self.l.t("inbox"),
-                crate::fonts::generation(ui.ctx()),
                 ui.ctx().pixels_per_point().to_bits(),
             ),
             (people, archived, self.user_name()),
@@ -30399,7 +30398,7 @@ impl TanacodeApp {
 ///
 /// 鍵には、項目の位置と、高さを変える物を全部入れます（本文・見出し・開いているか・ツールの行の中身と様子・
 /// 応答の訳の様子）。見えない所で変わっても鍵が変わり、測り直します（見えたときに直るずれを出さない）。
-/// どの項目にも効く物（言語・書体・倍率）は、変わったときに覚えごと捨てます（`forget_row_heights`）。
+/// どの項目にも効く物（言語・倍率）は、変わったときに覚えごと捨てます（`forget_row_heights`）。
 /// 動いている項目（実行中のツールがあるまとまり・書いている途中の最後の項目）は、高さが変わり続けるので
 /// いつも描きます。
 fn chat_item_key(
@@ -30478,7 +30477,7 @@ fn chat_item_key(
 /// 投稿の行の、高さの覚えの鍵（`virtual_rows`）。行の高さを変える物を全部入れます（本文・直した・消した・
 /// スタンプ・画像・カードの中身（マスターの記録の項目も）・黙って終えた人・区切りとまとめ・スレッドのまとめ・
 /// 本文の訳の様子）。見えない所で変わっても鍵が変わり、測り直します（見えたときに直るずれを出さない）。
-/// どの行にも効く物（言語・書体・倍率・名前とタグ・スタンプ・訳の設定）は、変わったときに覚えごと捨てます
+/// どの行にも効く物（言語・倍率・名前とタグ・スタンプ・訳の設定）は、変わったときに覚えごと捨てます
 /// （`forget_row_heights`）。直している最中の行は、打つたびに高さが変わるので、呼ぶ側がいつも描きます。
 /// 直している最中か（`editing`）も鍵に入れます。画面の外で直すのをやめた（Esc・本文を変えずに保存）ときに、
 /// 直す欄の高さを残さないためです。
@@ -35826,7 +35825,7 @@ mod tests {
     fn harness_sized(app: TanacodeApp, size: egui::Vec2) -> Harness<'static, TanacodeApp> {
         Harness::builder()
             .with_size(size)
-            // テストには日本語のフォントが無いので、欠けた字は許す。
+            // テストには OS の書体の補いが無いので、欠けた字は許す。
             .allow_missing_glyphs()
             // 選択欄と入力欄の読み上げ用の名前は、まだ付けていない。
             .with_accessibility_check(false)
@@ -43494,6 +43493,9 @@ mod tests {
         let mut harness = harness(app);
         harness.run_steps(2);
         harness.get_by_label("node_modules の用意が終わったら、順に始めます");
+        // 用意を知らせるトーストが、行の右端のボタンに重なる。
+        harness.state_mut().toasts = Toasts::default();
+        harness.run_steps(1);
         harness.get_by_label("取り消して入力欄に戻す").click();
         harness.run_steps(1);
         assert!(harness.state().agent().inbox.is_empty());
@@ -46396,7 +46398,7 @@ mod tests {
         ];
         let mut harness = Harness::builder()
             .with_size(egui::vec2(600.0, 200.0))
-            // テストには日本語のフォントが無いので、欠けた字は許す。
+            // テストには OS の書体の補いが無いので、欠けた字は許す。
             .allow_missing_glyphs()
             .with_context_setup(theme::apply)
             .build_ui(move |ui| {
@@ -54111,7 +54113,7 @@ mod tests {
             let mut harness = frame_harness(app);
             harness.input_mut().time = Some(10.0);
             harness.run_steps(3);
-            pick(&mut harness, row, 1.0, 50.0);
+            pick(&mut harness, row, 1.0, 72.0);
             if menu {
                 let at = shown_rect(&harness, row).left_center() + egui::vec2(20.0, 0.0);
                 right_click_at(&mut harness, at);
@@ -55004,7 +55006,7 @@ mod tests {
         let mut harness = egui_kittest::Harness::builder()
             .with_context_setup(crate::theme::apply)
             .build_ui(move |ui| {
-                // テストの書体には日本語が無いので、英語の文言で見る。
+                // 英語の文言で見る。
                 let l = L10n::load(false);
                 if folder_row(ui, &l, Some(&folder), "channel_folder_change", false) {
                     seen.set(true);
@@ -56315,7 +56317,7 @@ mod tests {
         assert!(narrow.height > wide.height * 1.2, "{wide:?} {narrow:?}");
         same(at(&harness), "幅");
         assert!(harness.state().pin.is_none());
-        // 2. 行の高さの覚えを全部捨てる（言語・書体が変わったとき）。
+        // 2. 行の高さの覚えを全部捨てる（言語が変わったとき）。
         harness.state().row_heights.clear();
         harness.run_steps(12);
         fits(&harness);

@@ -6,7 +6,7 @@
 |---|---|---|
 | 面 | `BG_SURFACE` · `BORDER_STRONG` · `r-sm` 6 · `shadow-float` | 同じ（`r-sm`）|
 | 内側 | 4×8 | 8×12 |
-| 文字 | `label` 13 `TEXT_PRIMARY`、ショートカットは等幅 12 `TEXT_SECONDARY` | 見出し 15 600＋行 13 |
+| 文字 | `label` 13 `TEXT_PRIMARY`、ショートカットは等幅 12 `TEXT_SECONDARY` | 見出し 15 700＋行 13 |
 | 幅 | 文字なり（最大 240、超えたら折り返す） | 260 |
 | 出る | 乗せて 500ms、`dur-fast` で出す | 乗せて 300ms |
 

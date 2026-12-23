@@ -67,7 +67,7 @@ impl Registry {
         self.lists.borrow_mut().retain(|list, _| keep(list));
     }
 
-    /// 全部の覚えを外します（言語・書体など、どの行の見た目も変わるとき）。
+    /// 全部の覚えを外します（言語など、どの行の見た目も変わるとき）。
     pub(crate) fn clear(&self) {
         self.lists.borrow_mut().clear();
     }
@@ -120,12 +120,15 @@ pub(crate) fn key(parts: impl Hash) -> u64 {
 const ROW_IDS: usize = 2;
 
 /// 1 行を、ID を決めた入れ物（`builder`）の中に描きます。何も置かなかった行は、間も空けません。
+/// 列からはみ出した行があっても一覧の幅は広げません（広げると、続く行が広い幅で折り返し、高さを低く測る）。
 fn framed<R>(ui: &mut Ui, builder: UiBuilder, add: impl FnOnce(&mut Ui) -> R) -> R {
     let mut child = ui.new_child(builder);
     let top = child.cursor().min.y;
     let result = add(&mut child);
     if child.cursor().min.y > top {
-        ui.advance_cursor_after_rect(child.min_rect());
+        let mut rect = child.min_rect();
+        rect.max.x = rect.max.x.min(ui.max_rect().max.x);
+        ui.advance_cursor_after_rect(rect);
     } else {
         ui.skip_ahead_auto_ids(1);
     }

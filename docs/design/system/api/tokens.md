@@ -74,7 +74,7 @@ Set text in one of the styles below: write its values from the Styles and Famili
 
 ```css
 /* any surface: a style’s values from the Styles and Families tables */
-font: 600 22px/30px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Noto Sans JP", system-ui, sans-serif;
+font: 700 22px/30px "Lato", "Noto Sans JP", sans-serif;
 /* a page that links or inlines tokens.css: prefer the variables, so that a change to tokens.css reaches the page */
 font: var(--text-display);
 font-family: var(--font-sans);   /* the family alone */
@@ -84,16 +84,16 @@ font-family: var(--font-sans);   /* the family alone */
 
 | style | CSS | size / line | weight | family | usage |
 | --- | --- | --- | --- | --- | --- |
-| `display` | `.display`, `--text-display` | 22px / 30px | 600 | `sans` | 空の状態・初めての起動・会話の始めの画面の見出しだけ。1 画面に 1 つ。 |
-| `heading` | `.heading`, `--text-heading` | 18px / 24px | 600 | `sans` | 列の見出しの題（# 名前・@名前）と、設定の窓のページの題。 |
-| `title` | `.title`, `--text-title` | 15px / 22px | 600 | `sans` | ダイアログの見出し・パネルの見出し・カードの見出し・区切りの見出し（設定の中）。 |
+| `display` | `.display`, `--text-display` | 22px / 30px | 700 | `sans` | 空の状態・初めての起動・会話の始めの画面の見出しだけ。1 画面に 1 つ。 |
+| `heading` | `.heading`, `--text-heading` | 18px / 24px | 700 | `sans` | 列の見出しの題（# 名前・@名前）と、設定の窓のページの題。 |
+| `title` | `.title`, `--text-title` | 15px / 22px | 700 | `sans` | ダイアログの見出し・パネルの見出し・カードの見出し・区切りの見出し（設定の中）。 |
 | `chat` | `.chat`, `--text-chat` | 15px / 22px | 400 | `sans` | 会話の本文（投稿・エージェントの返事・人の発言）と Markdown の段落。 |
-| `chat-strong` | `.chat-strong`, `--text-chat-strong` | 15px / 22px | 600 | `sans` | 投稿の名前・会話の中の太字。 |
+| `chat-strong` | `.chat-strong`, `--text-chat-strong` | 15px / 22px | 700 | `sans` | 投稿の名前・会話の中の太字。 |
 | `body` | `.body`, `--text-body` | 15px / 22px | 400 | `sans` | UI の本文。一覧の行の題・入力した文字・メニューの行・カードの本文・ダイアログの本文。 |
-| `body-strong` | `.body-strong`, `--text-body-strong` | 15px / 22px | 600 | `sans` | 未読のチャンネル名・選んでいる行の題には使わない（選択は色で示す）。カードの中の小見出し。 |
+| `body-strong` | `.body-strong`, `--text-body-strong` | 15px / 22px | 700 | `sans` | 未読のチャンネル名・選んでいる行の題には使わない（選択は色で示す）。カードの中の小見出し。 |
 | `label` | `.label`, `--text-label` | 13px / 18px | 400 | `sans` | ボタン・タブ・セグメント・チップ・入力欄のラベル・ツールチップ。 |
 | `caption` | `.caption`, `--text-caption` | 12px / 16px | 400 | `sans` | 時刻・行の 2 段目・補足・エラーの文・ショートカット。 |
-| `caption-strong` | `.caption-strong`, `--text-caption-strong` | 12px / 16px | 600 | `sans` | 一覧の見出し（大文字・字間はやめる）・数の印の数字・タグ。 |
+| `caption-strong` | `.caption-strong`, `--text-caption-strong` | 12px / 16px | 700 | `sans` | 一覧の見出し（大文字・字間はやめる）・数の印の数字・タグ。 |
 | `mono` | `.mono`, `--text-mono` | 13px / 20px | 400 | `mono` | コードブロック・差分・ターミナル・ツールのカードの要約・パス・URL の欄。 |
 | `mono-small` | `.mono-small`, `--text-mono-small` | 12px / 16px | 400 | `mono` | 版の番号・ゲージの数字・ステータスバーの数字・差分の「−n +n」。 |
 
@@ -101,7 +101,7 @@ font-family: var(--font-sans);   /* the family alone */
 
 | family | CSS variable | stack |
 | --- | --- | --- |
-| `sans` | `--font-sans` | `-apple-system, BlinkMacSystemFont, "SF Pro Text", "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Noto Sans JP", system-ui, sans-serif` |
+| `sans` | `--font-sans` | `"Lato", "Noto Sans JP", sans-serif` |
 | `mono` | `--font-mono` | `"JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace` |
 
 ## Spacing

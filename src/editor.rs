@@ -1601,7 +1601,7 @@ mod tests {
             .with_size(egui::vec2(COLUMN, 600.0))
             .with_context_setup(crate::theme::apply)
             .with_accessibility_check(false)
-            // テストでは日本語の書体を読み込まない（字の形ではなく、置いた場所を見る）。
+            // テストには OS の書体の補いが無いので、欠けた字は許す（字の形ではなく、置いた場所を見る）。
             .allow_missing_glyphs()
             .build_ui_state(
                 move |ui, editor: &mut Editor| {

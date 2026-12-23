@@ -288,10 +288,7 @@ mod tests {
             .with_size(Vec2::new(width + 16.0, 200.0))
             .with_accessibility_check(false)
             .allow_missing_glyphs()
-            .with_context_setup(|ctx| {
-                theme::apply(ctx);
-                crate::fonts::install_system_blocking(ctx);
-            })
+            .with_context_setup(theme::apply)
             .build_ui(move |ui| {
                 let quote = QuoteView {
                     author: Member::User,

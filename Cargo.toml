@@ -1,6 +1,6 @@
 [package]
 name = "tanacode-ex"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "複数の AI エージェントが協調する macOS デスクトップアプリ"
 license = "MIT"

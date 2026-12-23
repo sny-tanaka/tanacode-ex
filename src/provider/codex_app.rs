@@ -15,9 +15,9 @@ use super::{
     Connection, ContextReport, LiveProcess, LoopEnd, OwnLoop, WarmTicket,
     cli::{PrivateDir, base_command, compose, keep_tail},
     codex::{
-        DEFAULT_MODEL, DISABLED_FEATURES, Done, Failure, StreamState, TOKEN_ENV, TOOL_TIMEOUT_SECS,
-        cause_of_info, developer_instructions, error_text, explain, finish, is_usage_limit,
-        limit_hit, opens_output, resolve, write_images,
+        DEFAULT_MODEL, DISABLED_FEATURES, Done, Failure, PERMISSIONS_NOTE, StreamState, TOKEN_ENV,
+        TOOL_TIMEOUT_SECS, cause_of_info, developer_instructions, error_text, explain, finish,
+        is_usage_limit, limit_hit, opens_output, resolve, write_images,
     },
     mcp_server,
 };
@@ -191,6 +191,8 @@ fn config_overrides(
     for feature in DISABLED_FEATURES {
         config.insert(format!("features.{feature}"), json!(false));
     }
+    // Codex が自分で足す「読み取り専用」の説明だけを外す（サンドボックスはそのまま効く）。
+    config.insert(PERMISSIONS_NOTE.to_owned(), json!(false));
     config.insert(format!("mcp_servers.{name}.url"), json!(server.url));
     config.insert(
         format!("mcp_servers.{name}.bearer_token_env_var"),
@@ -1464,6 +1466,24 @@ mod tests {
         assert!(format!("{error:#}").contains("sessions"), "{error:#}");
         // 利用者の壊れたリンクには触らない。
         assert!(std::fs::read_link(user.path().join("sessions")).is_ok());
+    }
+
+    #[test]
+    fn 設定の上書きは内蔵のツールを切り_読み取り専用の説明だけを外す() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (requests, _) = tokio::sync::mpsc::channel(1);
+        let server = runtime
+            .block_on(mcp_server::start(
+                &[],
+                requests,
+                crate::attachment::Accepts::Images,
+            ))
+            .unwrap();
+        let config = config_overrides(&server, false, None);
+        assert_eq!(config["include_permissions_instructions"], false);
+        assert_eq!(config["features.shell_tool"], false);
+        assert_eq!(config["features.multi_agent"], false);
+        assert_eq!(config["mcp_servers.tanacode.url"], json!(server.url));
     }
 
     #[test]

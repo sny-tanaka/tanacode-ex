@@ -1676,6 +1676,7 @@
   "template_saved": "テンプレ @{name} を保存しました。",
   "name_invalid_or_taken": "使えないか、ほかのテンプレと重なる名前です",
   "template_delete": "このエージェントを削除",
+  "template_icon_note": "選んだアイコンは、チャンネルに追加した複製にも付きます。選ばなければ自動で決まります。",
   "template_instructions": "指示",
   "agents": "エージェント",
   "agents_add": "エージェントを追加",

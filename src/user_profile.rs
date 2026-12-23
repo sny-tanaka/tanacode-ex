@@ -206,27 +206,9 @@ impl TanacodeApp {
             });
         });
         ui.add_space(tokens::SP_8);
-        let avatar_label = self.l.t("avatar_template");
-        let grid = widgets::grid_picker(
-            ui,
-            "profile_avatars",
-            GridKind::Avatar,
-            avatar::TEMPLATES,
-            |template| Avatar::Template(template) == current,
-            |template| avatar_label.replace("{n}", &(template + 1).to_string()),
-            |ui, rect, template| {
-                avatar::paint(
-                    ui,
-                    rect,
-                    (&Avatar::Template(template), avatar::Shape::of(member)),
-                    template,
-                    &self.avatar_textures,
-                    None,
-                );
-            },
-        );
-        if let Some(template) = grid.clicked {
-            input.avatar = Some(Some(Avatar::Template(template)));
+        let shape = avatar::Shape::of(member);
+        if let Some(picked) = self.avatar_grid(ui, "profile_avatars", shape, Some(&current)) {
+            input.avatar = Some(Some(picked));
         }
         ui.add_space(tokens::SP_12);
         widgets::form_label(ui, &self.l.t("profile_name"), None);
@@ -263,6 +245,71 @@ impl TanacodeApp {
             self.profile_preview(ui, draft);
         }
         input
+    }
+
+    /// 同梱のアイコンの格子。`current` と同じものを選んだ形にし、押したものを返します。
+    fn avatar_grid(
+        &self,
+        ui: &mut Ui,
+        id_salt: &str,
+        shape: avatar::Shape,
+        current: Option<&Avatar>,
+    ) -> Option<Avatar> {
+        let label = self.l.t("avatar_template");
+        widgets::grid_picker(
+            ui,
+            id_salt,
+            GridKind::Avatar,
+            avatar::TEMPLATES,
+            |template| current == Some(&Avatar::Template(template)),
+            |template| label.replace("{n}", &(template + 1).to_string()),
+            |ui, rect, template| {
+                avatar::paint(
+                    ui,
+                    rect,
+                    (&Avatar::Template(template), shape),
+                    template,
+                    &self.avatar_textures,
+                    None,
+                );
+            },
+        )
+        .clicked
+        .map(Avatar::Template)
+    }
+
+    /// エージェント（テンプレ）を作る・直す窓の、アイコンを選ぶ欄。`icon`（`Avatar::id` の形）を書き換え、画像を取り込む
+    /// ボタンが押されたかを返します。選んでいない間は、どれも選んだ形にしません（チャンネルに入れた複製は、それぞれの ID から
+    /// 決まる別の顔になるので、窓の見本と同じ顔を選んだように見せないため）。
+    pub(super) fn template_icon_field(&self, ui: &mut Ui, icon: &mut Option<String>) -> bool {
+        let current = icon.as_deref().and_then(Avatar::from_id);
+        widgets::form_label(ui, &self.l.t("profile_icon"), None);
+        let shape = avatar::Shape::Square;
+        if let Some(picked) = self.avatar_grid(ui, "template_avatars", shape, current.as_ref()) {
+            *icon = Some(picked.id());
+        }
+        let mut import = false;
+        ui.horizontal(|ui| {
+            import = icon_text_button(ui, Icon::Folder, &self.l.t("avatar_import")).clicked();
+            // 選んでいなければ、戻す物が無い。
+            let reset = ui
+                .add_enabled_ui(current.is_some(), |ui| {
+                    icon_text_button(ui, Icon::Undo, &self.l.t("avatar_reset"))
+                })
+                .inner;
+            if reset.clicked() {
+                *icon = None;
+            }
+        });
+        widgets::form_help(ui, &self.l.t("template_icon_note"));
+        import
+    }
+
+    /// アイコンにする画像のファイルを選んでもらいます。
+    pub(super) fn pick_avatar_file(&self) -> Option<PathBuf> {
+        rfd::FileDialog::new()
+            .add_filter(self.l.t("avatar_images"), &avatar::EXTENSIONS)
+            .pick_file()
     }
 
     /// 自分の投稿の見え方の見本（投稿の行と同じ、アバター 36・名前・時刻・本文）。使えない名前の間は、今の名前で出します。
@@ -320,9 +367,7 @@ impl TanacodeApp {
             self.set_avatar(member, avatar);
         }
         if input.import
-            && let Some(path) = rfd::FileDialog::new()
-                .add_filter(self.l.t("avatar_images"), &avatar::EXTENSIONS)
-                .pick_file()
+            && let Some(path) = self.pick_avatar_file()
         {
             self.import_avatar(member, &path);
         }

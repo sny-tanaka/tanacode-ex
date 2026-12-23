@@ -249,7 +249,7 @@
   const depths = new Map();
   const sendOpen = () => send({ type: 'open', agent: opened(), depth: depths.get(opened()) || 0 });
   // 開いている物の種類。チャンネルなどの場所（投稿が並ぶ）と、集めた一覧（上から読む）
-  const isView = (key) => Boolean(key) && key.startsWith('view:');
+  const isView = (key) => Boolean(key) && /^(view|search):/.test(key);
   const isPosts = (key) => Boolean(key) && /^(channel|thread):/.test(key);
   // 画面が前に出ているかを知らせる（裏に回っても接続が残ることがあるため。前に出て見ている会話の知らせは、この端末へプッシュ通知を送らない）
   const sendVisible = () => send({ type: 'visible', visible: document.visibilityState === 'visible' });
@@ -272,15 +272,16 @@
   if (!history.state || !Number.isInteger(history.state.i)) history.replaceState({ i: place, trail: [] }, '');
   // 開いて来た道（戻るボタンで戻る先。会話・場所を移るごとに、前にいた所の URL を足す。同じ会話の中の画面の行き来では変えない）
   const trailNow = () => (history.state && Array.isArray(history.state.trail) ? history.state.trail : []);
-  const go = (params, trail = null) => {
+  // stay: 履歴を増やさずに、今の URL を替える
+  const go = (params, trail = null, stay = false) => {
     const hash = new URLSearchParams(params).toString();
     if (!leaving(hash)) return;
     const from = route();
     const moved = (params.a || null) !== from.get('a');
     const next = trail || (moved ? [...trailNow(), from.has('a') ? `a=${encodeURIComponent(from.get('a'))}` : from.toString()].slice(-20) : trailNow());
     scrolls.set(location.hash.slice(1), window.scrollY);
-    place += 1;
-    history.pushState({ i: place, trail: next }, '', hash ? `#${hash}` : location.pathname);
+    if (!stay) place += 1;
+    history[stay ? 'replaceState' : 'pushState']({ i: place, trail: next }, '', hash ? `#${hash}` : location.pathname);
     routed();
   };
   // 上から読む画面の、前に見ていた所（URL ごと）と、これから戻す所（中身が届いて描いたら戻す）
@@ -378,7 +379,7 @@
   // 畳んだ見出し（この端末に覚える）
   const FOLDED_KEY = 'tanacode-ex-folded';
   const foldedNow = () => { try { return JSON.parse(localStorage.getItem(FOLDED_KEY)) || []; } catch { return []; } };
-  function section(view, id, title, rows) {
+  function section(view, id, lead, title, rows) {
     const folded = foldedNow().includes(id);
     const head = button(`section-head${folded ? ' folded' : ''}`, undefined, () => {
       const next = foldedNow().filter((other) => other !== id);
@@ -386,7 +387,9 @@
       render();
     });
     head.setAttribute('aria-expanded', String(!folded));
-    head.append(icon('chevron'), el('span', '', title));
+    const mark = el('span', 'section-mark');
+    mark.append(icon('chevron'));
+    head.append(icon(lead), el('span', 'section-name', title), mark);
     view.append(head);
     // 畳んでいても、未読のある行は残す（Slack と同じ）
     const shown = folded ? rows.filter(({ node }) => node.classList.contains('strong')) : rows;
@@ -415,36 +418,43 @@
     const sig = JSON.stringify([text, sub, to]);
     if (node.dataset.sig === sig) return;
     node.dataset.sig = sig;
-    if (!sub && !to) return node.replaceChildren(document.createTextNode(text));
+    if (!sub && !to) return node.replaceChildren(el('span', 'title-main', text));
     const head = to ? button('title-button', undefined, () => go(to)) : el('div', 'title-lines');
     head.append(el('span', 'title-main', text));
     if (sub) head.append(el('span', 'title-sub', sub));
     node.replaceChildren(head);
   }
 
+  // ホームの上に横に並ぶ、集めた一覧への入口
+  function quick(name, title, note, strong, to) {
+    const node = el('a', `quick${strong ? ' strong' : ''}`);
+    node.href = `#${new URLSearchParams(to)}`;
+    node.addEventListener('click', (event) => { event.preventDefault(); go(to); });
+    node.append(icon(name), el('span', 'quick-name', title), el('span', 'quick-note', note));
+    return node;
+  }
   function renderHome(view) {
-    setTitle(M.home);
+    setTitle('tanacode-ex');
     if (!list) return;
-    finder(view);
     const agents = agentsOf();
-    if (wanted.trim()) {
-      const box = el('div', 'rows');
-      box.append(...channelsOf().filter((channel) => found(channel.name)).map(channelRow), ...agents.filter(({ agent }) => found(`${agent.name} ${agent.title}`)).map(agentRow));
-      view.append(box.childElementCount ? box : el('p', 'lead empty', M.find_none));
-      return;
-    }
-    const { threads } = list.unread;
-    const top = el('div', 'rows');
-    top.append(listRow({ lead: icon('thread'), name: M.threads, strong: threads.new || threads.mentions > 0, count: threads.mentions, to: { a: 'view:threads' }, className: 'channel-row' }));
-    view.append(top);
+    const { threads, awaits, later } = list.unread;
+    const some = (count) => M.quick_count.replace('{n}', count);
+    const fresh = threads.new || threads.mentions > 0;
+    const cards = el('div', 'quicks');
+    cards.append(
+      quick('thread', M.threads, fresh ? M.quick_new : M.quick_none, fresh, { a: 'view:threads' }),
+      quick('warning', M.inbox_kind_await, some(awaits), awaits > 0, { a: 'view:activity' }),
+      quick('bookmark', M.saved_kind, some(later), false, { a: 'view:later' }),
+    );
+    view.append(cards);
     const channels = channelsOf();
-    section(view, 'channels', M.channels, channels.map((channel) => ({ node: channelRow(channel) })));
+    section(view, 'channels', 'hash', M.channels, channels.map((channel) => ({ node: channelRow(channel) })));
     if (!channels.length) view.append(el('p', 'lead empty', M.channels_empty));
     // DM は、待っている・動いている・新着の物だけを出す（全部は DM のタブに並ぶ）
     const lively = livelyFirst(agents).filter((row) => liveliness(row));
     if (agents.length) {
       const all = listRow({ lead: icon('chat'), name: M.dm_all, to: { v: 'dm' }, className: 'channel-row quiet' });
-      section(view, 'dm', M.dm, [...lively.map((row) => ({ node: agentRow(row) })), { node: all }]);
+      section(view, 'dm', 'chat', M.dm, [...lively.map((row) => ({ node: agentRow(row) })), { node: all }]);
     }
   }
   function renderDirects(view) {
@@ -457,14 +467,76 @@
     view.append(rows.length ? box : el('p', 'lead empty', wanted.trim() ? M.find_none : M.empty));
   }
 
-  // 下のタブ。会話・チャンネル・スレッドを開いている間は出さない（入力欄を広く使う）
-  const TABS = [['home', {}], ['dm', { v: 'dm' }], ['activity', { a: 'view:activity' }], ['later', { a: 'view:later' }]];
-  const tabNow = () => (opened() ? opened().replace('view:', '') : route().get('v') === 'dm' ? 'dm' : 'home');
+  // 検索のタブ。欄は上のバーに置く（中身を作り直しても、打っている欄とキーボードがそのまま残る）。語はチャンネルと DM の名前を
+  // その場で絞り、投稿は、打つのが止まったら Mac に探してもらう（場所 `search:<語>` を開く）
+  const SEARCH_WAIT_MS = 350;
+  const SEARCH_MAX = 100;
+  let searchBox = null;
+  let searchTimer = 0;
+  const searchWord = () => (searchBox ? searchBox.value : '').trim().replace(/\s+/g, ' ').slice(0, SEARCH_MAX);
+  function lookUp() {
+    clearTimeout(searchTimer);
+    const word = searchWord();
+    const to = word ? { a: `search:${word}` } : { v: 'search' };
+    if (location.hash.slice(1) !== new URLSearchParams(to).toString()) go(to, trailNow(), true);
+  }
+  function searchTitle() {
+    const node = $('bar-title');
+    const word = opened() ? opened().slice('search:'.length) : '';
+    if (!searchBox) {
+      searchBox = el('input', 'finder-input');
+      searchBox.type = 'search';
+      searchBox.enterKeyHint = 'search';
+      searchBox.placeholder = M.search_hint;
+      searchBox.setAttribute('aria-label', M.search_hint);
+      searchBox.addEventListener('input', () => {
+        clearTimeout(searchTimer);
+        searchTimer = setTimeout(lookUp, SEARCH_WAIT_MS);
+        if (!converting) render();
+      });
+      searchBox.addEventListener('keydown', (event) => { if (event.key === 'Enter' && !event.isComposing) { searchBox.blur(); lookUp(); } });
+    }
+    if (node.dataset.sig === 'search' && node.contains(searchBox)) return;
+    node.dataset.sig = 'search';
+    searchBox.value = word;
+    const wrap = el('label', 'finder');
+    wrap.append(icon('search'), searchBox);
+    node.replaceChildren(wrap);
+  }
+  // 語に合うチャンネルと DM（語が無ければ、チャンネルを全部）
+  function searchNames() {
+    const word = searchWord().toLowerCase();
+    const has = (text) => text.toLowerCase().includes(word);
+    const box = el('div', 'rows');
+    if (!list) return box;
+    box.append(...channelsOf().filter((channel) => has(channel.name)).map(channelRow));
+    if (word) box.append(...agentsOf().filter(({ agent }) => has(`${agent.name} ${agent.title}`)).map(agentRow));
+    return box;
+  }
+  function renderSearch(view) {
+    searchTitle();
+    if (list) view.append(searchNames());
+  }
+
+  // 下のタブ。チャンネルやスレッドを開いている間も出し、作業フォルダなどの画面では出さない（字を打っている間は app.css が隠す）
+  const TABS = [['home', {}], ['dm', { v: 'dm' }], ['activity', { a: 'view:activity' }], ['search', { v: 'search' }]];
+  const tabOf = (params) => {
+    const key = params.get('a') || '';
+    if (key.startsWith('search:') || params.get('v') === 'search') return 'search';
+    if (key === 'view:activity') return 'activity';
+    return params.get('v') === 'dm' || (key && !isPosts(key) && !isView(key)) ? 'dm' : 'home';
+  };
+  // 開いて来た道の、はじめのタブ（道が無ければ、開いている物から決める）
+  const tabNow = () => { const [first] = trailNow(); return tabOf(first === undefined ? route() : new URLSearchParams(first)); };
+  // タブの一番上の画面か（戻るを出さない）
+  const atRoot = () => !opened() || opened() === 'view:activity' || opened().startsWith('search:');
   function drawTabs() {
-    const now = tabNow();
-    const shown = TABS.some(([id]) => id === now);
+    const now = atRoot() ? tabOf(route()) : tabNow();
+    const shown = !inPanel();
     $('tabs').hidden = !shown;
     document.body.classList.toggle('tabbed', shown);
+    document.body.classList.toggle('root', shown && atRoot());
+    document.body.classList.toggle('home', shown && now === 'home' && !opened());
     for (const [id] of TABS) {
       const node = $(`tab-${id}`);
       if (id === now) node.setAttribute('aria-current', 'page');
@@ -472,14 +544,14 @@
       if (!list) continue;
       const agents = agentsOf().filter(({ agent }) => agent.waiting || agent.unread).length;
       const { awaits, mentions, threads } = list.unread;
-      const mark = { home: channelsOf().some((channel) => channel.unread) || threads.new, dm: agents, activity: awaits + mentions, later: 0 }[id];
+      const mark = { home: channelsOf().some((channel) => channel.unread) || threads.new, dm: agents, activity: awaits + mentions, search: 0 }[id];
       const badge = node.querySelector('.tab-mark');
       badge.hidden = !mark;
       // ホームは点だけ、ほかは数
       badge.textContent = typeof mark === 'number' && mark ? String(Math.min(mark, 99)) : '';
       badge.classList.toggle('dot', mark === true);
       badge.classList.toggle('warn', id === 'activity' && awaits > 0);
-      const label = { home: M.home, dm: M.dm, activity: M.activity, later: M.later }[id];
+      const label = { home: M.home, dm: M.dm, activity: M.activity, search: M.search }[id];
       node.setAttribute('aria-label', mark ? `${label}（${mark === true ? M.unread : mark}）` : label);
     }
   }
@@ -529,6 +601,10 @@
     const old = new Date(secs * 1000).getFullYear() !== new Date().getFullYear();
     return new Date(secs * 1000).toLocaleDateString(LANG, old ? { year: 'numeric', month: 'numeric', day: 'numeric' } : { month: 'numeric', day: 'numeric' });
   }
+
+  // 日付の線が無い所の時刻（今日でなければ日付も添える）
+  const momentText = (secs) => (!secs || dayMark(secs) === dayMark(Date.now() / 1000) ? clockText(secs) : `${whenText(secs)} ${clockText(secs)}`);
+  const inThread = () => Boolean(conversation) && conversation.kind === 'thread';
 
   // Markdown の部品（chat.js の Chat.blocks）を要素にする。字はすべて textContent で入れる
   const MARKS = { bold: 'strong', italic: 'em', strike: 's' };
@@ -698,7 +774,8 @@
   // 開いているチャンネルの名前（本文のメンションの見分け）
   const whoNow = () => ({ names: ((conversation && conversation.members) || []).map((member) => member.name), me: list ? list.me.name : '' });
   function postRow(entry) {
-    const node = el('div', `msg post${entry.joined ? ' joined' : ''}`);
+    // スレッドの根の投稿は、本文を幅いっぱいに出す
+    const node = el('div', `msg post${entry.joined ? ' joined' : ''}${entry.root ? ' first' : ''}`);
     const { from } = entry;
     const side = el('div', 'post-side');
     if (entry.joined) side.append(el('span', 'post-hour', clockText(entry.time)));
@@ -713,7 +790,7 @@
     const main = el('div', 'post-main');
     if (!entry.joined && !entry.deleted) {
       const head = el('div', 'post-head');
-      head.append(el('span', 'post-name', from.name), el('span', 'post-time', clockText(entry.time)));
+      head.append(el('span', 'post-name', from.name), el('span', 'post-time', inThread() ? momentText(entry.time) : clockText(entry.time)));
       main.append(head);
     }
     if (entry.deleted) main.append(el('div', 'post-deleted', M.post_deleted));
@@ -755,7 +832,7 @@
     }
     if (entry.replies) {
       const thread = button(`replies${entry.replies.unread ? ' unread' : ''}`, undefined, () => openThread(entry.row));
-      thread.append(...entry.replies.faces.map((key) => face(key, '', 'face tiny')), el('span', 'replies-count', repliesText(entry.replies.count)), el('span', 'replies-time', whenText(entry.replies.last)));
+      thread.append(...entry.replies.faces.map((key) => face(key, '', 'face tiny')), el('span', 'replies-count', repliesText(entry.replies.count)), el('span', 'replies-time', momentText(entry.replies.last)));
       if (entry.replies.unread) thread.append(el('span', 'sr-only', M.unread));
       main.append(thread);
     }
@@ -779,7 +856,7 @@
   // 集めた一覧の 1 行（スレッド・自分に向いた物・後で見る）
   function viewRow(entry) {
     const { from } = entry;
-    const kinds = { await: ['warning', M.inbox_kind_await], mention: ['at', M.inbox_kind_mention], stamp: ['add_stamp', M.inbox_kind_stamp], later: ['bookmark', M.saved_kind] };
+    const kinds = { await: ['warning', M.inbox_kind_await], mention: ['at', M.inbox_kind_mention], stamp: ['add_stamp', M.inbox_kind_stamp], later: ['bookmark', M.saved_kind], search: [null, ''] };
     const to = entry.post ? { a: entry.open, m: entry.post } : { a: entry.open };
     const node = el('a', `news${entry.unread ? ' strong' : ''}`);
     node.href = `#${new URLSearchParams(to)}`;
@@ -787,13 +864,16 @@
     const lead = el('div', 'news-lead');
     if (entry.kind === 'activity') {
       const [name] = kinds[entry.what];
-      const mark = el('span', `news-kind ${entry.what}`);
-      mark.append(entry.stamp ? stampMark(entry.stamp) : icon(name));
-      lead.append(from ? face(from.key, from.name) : el('span', 'face'), mark);
+      lead.append(from ? face(from.key, from.name) : el('span', 'face'));
+      if (name) {
+        const mark = el('span', `news-kind ${entry.what}`);
+        mark.append(entry.stamp ? stampMark(entry.stamp) : icon(name));
+        lead.append(mark);
+      }
     } else lead.append(from ? face(from.key, from.name) : el('span', 'face'));
     const text = el('div', 'news-text');
     const head = el('div', 'news-head');
-    const place = entry.kind === 'activity' ? `${kinds[entry.what][1]} · ${entry.where}` : entry.where;
+    const place = entry.kind === 'activity' ? [kinds[entry.what][1], entry.where].filter(Boolean).join(' · ') : entry.where;
     head.append(el('span', 'news-where', place), el('span', 'news-time', whenText(entry.time)));
     text.append(head);
     if (entry.kind === 'thread') {
@@ -823,6 +903,7 @@
     if (!freshLine || freshLine.key !== c.key) freshLine = { key: c.key, id: c.unread };
     const items = c.items.map((entry) => (wholes.has(entry.row) ? { ...entry, text: wholes.get(entry.row), cut: false } : entry));
     const thread = c.kind === 'thread' ? { count: c.replies, skipped: c.skipped } : null;
+    if (thread && items.length) items[0] = { ...items[0], root: true };
     return Chat.arrange(items, { day: dayMark, fresh: freshLine.id, thread });
   }
   // 一番下まで見えていて、画面が前に出ていれば、最後の投稿まで読んだと知らせる（Mac の画面と同じ決まり）
@@ -1101,6 +1182,7 @@
       stayLow(() => { fitInput(); drawSuggest(); });
       if (refusals.delete(c.key) || notices.delete(c.key)) drawComposer();
       drawButtons();
+      slimComposer();
     });
     // どんな種類のファイルも選べる（iPhone では、写真・撮る・ファイルから選ぶ一覧が出る）
     const picker = el('input', 'attach-picker');
@@ -1126,7 +1208,7 @@
     suggest.setAttribute('role', 'listbox');
     suggest.setAttribute('aria-label', M.mention_pick);
     suggest.hidden = true;
-    const at = iconButton('tool-button', 'at', M.mention_pick, () => typeAt());
+    const at = iconButton('tool-button at', 'at', M.mention_pick, () => typeAt());
     at.hidden = !isPosts(c.key);
     for (const name of ['keyup', 'click', 'focus']) input.addEventListener(name, () => stayLow(drawSuggest));
     // 直している投稿の帯
@@ -1143,6 +1225,10 @@
     const note = el('div', 'composer-note');
     note.setAttribute('role', 'status');
     box.append(edit, quote, chips, input, picker, row);
+    // ボタンを押しても、入力欄のフォーカス（キーボード）を保つ。離れたら、少し待ってから 1 行に畳む（押した物が逃げないように）
+    box.addEventListener('mousedown', (event) => { if (event.target.closest('button')) event.preventDefault(); });
+    input.addEventListener('focus', () => stayLow(slimComposer));
+    input.addEventListener('blur', () => { setTimeout(() => stayLow(slimComposer), SLIM_WAIT_MS); });
     form.append(working, picking, suggest, note, box);
     form.hidden = c.kind === 'view';
     const latest = button('latest', undefined, () => followLatest());
@@ -1150,10 +1236,26 @@
     latest.setAttribute('aria-label', M.to_latest);
     latest.hidden = true;
     form.prepend(latest);
-    view.append(items, form);
+    // 検索では、語に合うチャンネルと DM を、投稿の上に出す
+    const names = el('div', 'search-names');
+    names.hidden = true;
+    view.append(names, items, form);
     // asks: 確認・質問・MCP の頼み・「続ける」の帯・順番待ちのカード（{ sig, node }。中身が変わったときだけ作り直す）
-    shell = { key: c.key, items, omitted, form, input, submit, stop, attach, note, chips, quote, picking, suggest, edit, working, latest, entries: new Map(), asks: { permission: null, question: null, elicitation: null, offer: null, queue: null } };
+    shell = { key: c.key, items, omitted, form, input, submit, stop, attach, note, chips, quote, picking, suggest, edit, box, working, latest, names, entries: new Map(), asks: { permission: null, question: null, elicitation: null, offer: null, queue: null } };
     drawComposer();
+  }
+
+  // 書きかけも添えた物も無く、打っていない間は、入力欄を 1 行の丸い欄に畳む
+  const SLIM_WAIT_MS = 160;
+  function slimComposer() {
+    if (!shell || !shell.box.isConnected) return;
+    const { box, input, edit, quote, chips } = shell;
+    const slim = !input.value && document.activeElement !== input && edit.hidden && quote.hidden && chips.hidden;
+    // 打っている間は、下のタブをしまう
+    document.body.classList.toggle('typing', document.activeElement === input);
+    if (box.classList.contains('slim') === slim) return;
+    box.classList.toggle('slim', slim);
+    fitInput();
   }
 
   // 作業中は「止める」を出す。「送る」の場所と大きさは、作業中も、欄が空でも変えない（送って欄が空になったときや、作業が始まった
@@ -2319,6 +2421,7 @@
       if (release === 'let_go') shell.note.append(button('tool-button', M.send_let_go, () => letGoRequest(key)));
     }
     shell.note.hidden = !request && !refusal && !notice;
+    slimComposer();
     if (following && !readsDown()) toBottom();
     // 欄が低くなって、位置がずれることがある
     keepPlace();
@@ -2500,7 +2603,8 @@
 
   // 上のバーの題（チャンネルは押すとメンバー、スレッドは押すとそのチャンネル）
   function titleFor(key, c) {
-    const views = { 'view:threads': M.threads, 'view:activity': M.activity, 'view:later': M.later };
+    const views = { 'view:threads': M.threads, 'view:activity': M.activity, 'view:later': M.saved_kind };
+    if (key.startsWith('search:')) return searchTitle();
     if (views[key]) return setTitle(views[key]);
     if (!isPosts(key)) {
       const row = list && agentsOf().find(({ agent }) => agent.key === key);
@@ -2520,7 +2624,8 @@
     if (!c) {
       // 場所は、開いてから届くまでの間がある（無い物は null が届く）
       titleFor(opened(), null);
-      if (list && (!isPosts(opened()) || missing)) view.append(el('p', 'lead', M.not_found));
+      if (opened().startsWith('search:')) view.append(searchNames());
+      if (list && ((!isPosts(opened()) && !isView(opened())) || missing)) view.append(el('p', 'lead', M.not_found));
       return;
     }
     titleFor(c.key, c);
@@ -2545,7 +2650,11 @@
     shell.omitted.textContent = c.omitted ? M.omitted.replace('{n}', c.omitted) : '';
     const items = arranged(c);
     patchItems({ ...c, items });
-    if (c.kind && !items.length) shell.omitted.textContent = { 'view:threads': M.threads_empty, 'view:activity': M.inbox_empty, 'view:later': M.saved_empty }[c.key] || M.channel_empty;
+    if (c.key.startsWith('search:')) {
+      shell.names.replaceChildren(searchNames(), el('h3', 'section-title', M.search_found));
+      shell.names.hidden = false;
+    }
+    if (c.kind && !items.length) shell.omitted.textContent = c.key.startsWith('search:') ? M.find_none : { 'view:threads': M.threads_empty, 'view:activity': M.inbox_empty, 'view:later': M.saved_empty }[c.key] || M.channel_empty;
     if (c.kind) shell.omitted.hidden = items.length > 0;
     const working = (c.working || []).length ? M.event_started.replace('{name}', c.working.length > 1 ? `${c.working[0]} +${c.working.length - 1}` : c.working[0]) : '';
     if (shell.working.textContent !== working) shell.working.textContent = working;
@@ -3792,6 +3901,7 @@
     // 直す前に、読んでいる所の件（画面の上の端にかかる件）の位置を控える（上の件が減って高さが変わっても、読んでいる所を動かさない）
     const anchor = patching && !atBottom ? readingAnchor() : null;
     if (!patching) {
+      document.body.classList.remove('typing');
       leaveRows();
       view.replaceChildren();
       shell = null;
@@ -3800,7 +3910,7 @@
     const direct = opened() && !isPosts(opened()) && !isView(opened());
     for (const id of ['files', 'changes', 'terminal', 'web']) $(id).hidden = !direct || inPanel();
     drawTabs();
-    $('back').hidden = !$('tabs').hidden;
+    $('back').hidden = !inPanel() && atRoot();
     if (opened() && params.has('w')) { if (web) (web.target ? renderMirror : renderWebList)(view); }
     else if (opened() && params.has('t')) { if (term) (term.id ? renderTerm : renderTermList)(view); }
     else if (opened() && params.has('g')) { if (scm) (scm.diff ? renderDiff : renderScm)(view); }
@@ -3809,6 +3919,7 @@
     else if (opened() && params.has('i')) renderInfo(view);
     else if (opened()) renderConversation(view);
     else if (params.get('v') === 'dm') renderDirects(view);
+    else if (params.get('v') === 'search') renderSearch(view);
     else renderHome(view);
     // バーは幅を測るので、中身を入れ終えてから（空のまま測ると、ページが縮んだとみなされてスクロールが先頭へ飛ぶ）
     layoutBar();
@@ -3924,7 +4035,8 @@
     $('more').setAttribute('aria-expanded', 'false');
     if (back) $('more').focus();
   }
-  $('more').append(icon('more'));
+  // タブの一番上の画面では、「…」の代わりに自分の顔を出す（どちらを出すかは app.css）
+  $('more').append(icon('more'), face('user', '', 'face small'));
   $('more').setAttribute('aria-label', M.more);
   $('more').title = M.more;
   $('more').addEventListener('click', () => ($('bar-menu').hidden ? openBarMenu() : closeBarMenu(true)));
@@ -4166,9 +4278,14 @@
     const node = $(`tab-${id}`);
     const mark = el('span', 'tab-mark');
     mark.hidden = true;
-    node.append(icon({ home: 'hash', dm: 'chat', activity: 'at', later: 'bookmark' }[id]), el('span', 'tab-name', { home: M.home, dm: M.dm, activity: M.activity, later: M.later }[id]), mark);
+    node.append(icon({ home: 'home', dm: 'chat', activity: 'bell', search: 'search' }[id]), el('span', 'tab-name', { home: M.home, dm: M.dm, activity: M.activity, search: M.search }[id]), mark);
     // 今のタブをもう一度押したら、一番上へ
-    node.addEventListener('click', () => (tabNow() === id ? window.scrollTo(0, 0) : go(to, [])));
+    node.addEventListener('click', () => {
+      if (!atRoot() || tabOf(route()) !== id) return go(to, []);
+      window.scrollTo(0, 0);
+      if (id === 'search') searchBox.focus();
+      return undefined;
+    });
   }
   $('files').append(icon('folder'), el('span', '', M.files));
   $('files').addEventListener('click', () => go({ a: opened(), d: '' }));

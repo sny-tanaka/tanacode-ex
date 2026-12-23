@@ -35,6 +35,8 @@ pub(crate) const MAX_REQUEST: usize = 20_000;
 pub(crate) const FIRST_POSTS: usize = 50;
 /// 1 つの場所で出す投稿と一覧の行の数の上限。
 pub(crate) const MAX_POSTS: usize = 1000;
+/// 投稿を探す語の長さの上限（字）。
+const MAX_QUERY: usize = 100;
 
 /// スマホが会話と同じ仕組み（開く・差分で受ける・送る）で開く、エージェントの会話のほかの場所。会話の鍵の代わりに
 /// [`PhonePlace::key`] の字で指します（エージェントの鍵には `:` が入らないので、取り違えない）。
@@ -46,6 +48,8 @@ pub(crate) enum PhonePlace {
     Activity,
     /// 後で見る投稿の一覧。
     Later,
+    /// 投稿を探した結果（探す語）。
+    Search(String),
     /// チャンネル（ID）の直下。
     Channel(String),
     /// チャンネルの中の 1 つのスレッド（根の投稿の ID。返信がまだ無い投稿でもよい）。
@@ -59,6 +63,13 @@ impl PhonePlace {
             ("view", "threads") => Some(Self::Threads),
             ("view", "activity") => Some(Self::Activity),
             ("view", "later") => Some(Self::Later),
+            ("search", query) => {
+                let fits = !query.is_empty()
+                    && query.trim() == query
+                    && query.chars().count() <= MAX_QUERY
+                    && !query.chars().any(char::is_control);
+                fits.then(|| Self::Search(query.to_owned()))
+            }
             ("channel", channel) => Some(Self::Channel(id(channel)?)),
             ("thread", rest) => {
                 let (channel, root) = rest.split_once(':')?;
@@ -88,6 +99,7 @@ impl PhonePlace {
             Self::Threads => "view:threads".to_owned(),
             Self::Activity => "view:activity".to_owned(),
             Self::Later => "view:later".to_owned(),
+            Self::Search(query) => format!("search:{query}"),
             Self::Channel(channel) => format!("channel:{channel}"),
             Self::Thread { channel, root } => format!("thread:{channel}:{root}"),
         }
@@ -98,7 +110,7 @@ impl PhonePlace {
         match self {
             Self::Channel(channel) => Some((channel, None)),
             Self::Thread { channel, root } => Some((channel, Some(root))),
-            Self::Threads | Self::Activity | Self::Later => None,
+            Self::Threads | Self::Activity | Self::Later | Self::Search(_) => None,
         }
     }
 }
@@ -1494,6 +1506,7 @@ mod tests {
             "view:threads",
             "view:activity",
             "view:later",
+            "search:画面: 直し",
         ] {
             assert_eq!(PhonePlace::parse(key).unwrap().key(), key);
         }
@@ -1505,6 +1518,8 @@ mod tests {
             "thread:c1:",
             "view:other",
             "channel:../x",
+            "search:",
+            "search: x",
         ] {
             assert_eq!(PhonePlace::parse(key), None, "{key}");
         }

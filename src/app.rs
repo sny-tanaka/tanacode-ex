@@ -21458,6 +21458,45 @@ impl TanacodeApp {
                 .is_some_and(|post| post.deleted())
     }
 
+    /// 語 `query` で、チャンネル `ids` の投稿を探し始めます（Mac の「検索」のタブと、スマホの検索で同じ）。
+    fn start_post_search(
+        &mut self,
+        search: &mut crate::post_search::PostSearch,
+        query: String,
+        ids: Vec<String>,
+        author: Option<Member>,
+    ) {
+        use crate::post_search::MAX_HITS;
+        let (generation, slot) = search.begin();
+        match self.db.as_ref().map(|db| (db.file_path(), db)) {
+            // ふつうは、データベースのファイルを読むだけのつながりで、裏の糸で探す。
+            Some((Some(path), _)) => {
+                let ctx = self.ctx.clone();
+                std::thread::spawn(move || {
+                    let hits = Db::open_reader(&path)
+                        .and_then(|db| db.search(&query, &ids, author.as_ref(), MAX_HITS))
+                        .unwrap_or_default();
+                    *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                        Some((generation, hits));
+                    ctx.request_repaint();
+                });
+            }
+            // ファイルの無いデータベース（メモリの上。テストと画面の写真）は、その場で探す。
+            Some((None, db)) => match db.search(&query, &ids, author.as_ref(), MAX_HITS) {
+                Ok(hits) => {
+                    search.finish(generation, Some(hits));
+                }
+                Err(error) => {
+                    search.finish(generation, Some(Vec::new()));
+                    self.notify_failure("post_search_failed", error);
+                }
+            },
+            None => {
+                search.finish(generation, Some(Vec::new()));
+            }
+        }
+    }
+
     fn post_search_body(&mut self, ui: &mut Ui, search: &mut crate::post_search::PostSearch) {
         use crate::post_search::{AuthorFilter, ChannelFilter, MAX_HITS};
         let now = ui.input(|input| input.time);
@@ -21597,8 +21636,8 @@ impl TanacodeApp {
         match search.due(now) {
             Ok(true) => {
                 let query = search.query.trim().to_owned();
-                let (generation, slot) = search.begin();
                 if query.is_empty() {
+                    let (generation, _) = search.begin();
                     search.finish(generation, None);
                 } else {
                     let open_ids: Vec<String> = open.iter().map(|(id, _)| id.clone()).collect();
@@ -21606,38 +21645,7 @@ impl TanacodeApp {
                         archived.iter().map(|(id, _)| id.clone()).collect();
                     let ids = search.channel_ids(&open_ids, &archived_ids);
                     let author = search.author.member();
-                    match self.db.as_ref().map(|db| (db.file_path(), db)) {
-                        // ふつうは、データベースのファイルを読むだけのつながりで、裏の糸で探す。
-                        Some((Some(path), _)) => {
-                            let ctx = ui.ctx().clone();
-                            std::thread::spawn(move || {
-                                let hits = Db::open_reader(&path)
-                                    .and_then(|db| {
-                                        db.search(&query, &ids, author.as_ref(), MAX_HITS)
-                                    })
-                                    .unwrap_or_default();
-                                *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                                    Some((generation, hits));
-                                ctx.request_repaint();
-                            });
-                        }
-                        // ファイルの無いデータベース（メモリの上。テストと画面の写真）は、その場で探す。
-                        Some((None, db)) => {
-                            let hits = db.search(&query, &ids, author.as_ref(), MAX_HITS);
-                            match hits {
-                                Ok(hits) => {
-                                    search.finish(generation, Some(hits));
-                                }
-                                Err(error) => {
-                                    search.finish(generation, Some(Vec::new()));
-                                    self.notify_failure("post_search_failed", error);
-                                }
-                            }
-                        }
-                        None => {
-                            search.finish(generation, Some(Vec::new()));
-                        }
-                    }
+                    self.start_post_search(search, query, ids, author);
                 }
             }
             Ok(false) => {}
@@ -25450,6 +25458,9 @@ impl TanacodeApp {
         let mut places = std::collections::HashSet::new();
         let mut place_workspaces = Vec::new();
         for place in self.remote_app.opened_places() {
+            if self.phone_preparing(&place) {
+                continue;
+            }
             let key = place.key();
             if let Some(conversation) = self.phone_place(&place) {
                 conversations.insert(key.clone(), std::sync::Arc::new(conversation));
@@ -40125,6 +40136,61 @@ mod tests {
             read(&mut app, "view:later", 5.0)["items"],
             serde_json::json!([])
         );
+    }
+
+    #[test]
+    fn スマホで投稿を探すと_見つかった投稿が出て_消した投稿は出ない() {
+        let dir = workspace();
+        let data = tempfile::tempdir().unwrap();
+        let mut app = open_store(dir.path(), data.path());
+        let id = app.channels[0].id.clone();
+        let (root, _) = app.publish(0, Member::User, "税率を調べて".to_owned(), None, 0.0);
+        let (reply, _) = app.publish(
+            0,
+            Member::User,
+            "税率は 10% でした".to_owned(),
+            Some(root.clone()),
+            1.0,
+        );
+        app.publish(0, Member::User, "別の話".to_owned(), None, 2.0);
+        let key = "search:税率";
+        phone_opens(&app, key);
+        app.sync_remote_app(1.0);
+        // 探している間は、無いと出さずに待たせる。裏の糸の結果は、次に出すときに受ける
+        let mut now = 1.0;
+        while published(&app).waits_for(key) {
+            assert!(now < 100.0, "結果が届きません");
+            std::thread::sleep(Duration::from_millis(20));
+            now += 1.0;
+            app.sync_remote_app(now);
+        }
+        let rows = |app: &TanacodeApp| {
+            let shown = remote_conversation_json(app, key);
+            let items = shown["items"].as_array().unwrap().clone();
+            let mut rows: Vec<String> = items
+                .iter()
+                .map(|item| item["row"].as_str().unwrap().to_owned())
+                .collect();
+            rows.sort();
+            (rows, items)
+        };
+        let mut both = vec![root.clone(), reply.clone()];
+        both.sort();
+        let (found, items) = rows(&app);
+        assert_eq!(found, both);
+        let thread = format!("thread:{id}:{root}");
+        assert!(items.iter().all(|item| item["open"] == thread.as_str()));
+        let top = format!("channel:{id}");
+        phone_post_call(&mut app, "post_delete", &top, &reply, serde_json::json!({}));
+        app.sync_remote_app(now + 1.0);
+        assert_eq!(rows(&app).0, [root]);
+        // 検索を離れたら、結果を捨てる
+        app.remote_app
+            .link()
+            .viewing
+            .update(1, |seen| seen.agent = None);
+        app.sync_remote_app(now + 2.0);
+        assert!(app.phone.searches.is_empty());
     }
 
     #[test]

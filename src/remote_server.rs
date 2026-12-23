@@ -35,7 +35,7 @@ pub(crate) const SESSION_COOKIE: &str = "__Host-tanacode-ex-remote";
 const MAX_AUTH_BODY: usize = 64 * 1024;
 
 /// 認証の前の画面の CSP（スクリプト・スタイル・アイコンは同じ origin のファイルだけ。外へはつながない）。
-const LOGIN_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; manifest-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+const LOGIN_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; manifest-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 /// ほかの応答の CSP。
 const BASE_CSP: &str =
     "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
@@ -77,7 +77,7 @@ const APP_CSS: &str = include_str!("../assets/remote/app.css");
 const APP_SERVICE_WORKER: &str = include_str!("../assets/remote/sw.js");
 
 /// スマホの画面の文言の鍵（ロケールの `remote_app_` の後ろ）。画面のスクリプトでも同じ名前で引く。
-const APP_MESSAGE_KEYS: [&str; 154] = [
+const APP_MESSAGE_KEYS: [&str; 159] = [
     "row_menu",
     "row_copy",
     "row_copied",
@@ -120,7 +120,12 @@ const APP_MESSAGE_KEYS: [&str; 154] = [
     "dm",
     "dm_all",
     "activity",
-    "later",
+    "search",
+    "search_hint",
+    "search_found",
+    "quick_new",
+    "quick_none",
+    "quick_count",
     "find",
     "find_none",
     "channels_empty",
@@ -235,7 +240,8 @@ const APP_MESSAGE_KEYS: [&str; 154] = [
 ];
 
 /// スマホの画面で使うアイコン（画面のスクリプトの中の名前と、Mac と同じ線画）。
-const APP_ICONS: [(&str, Icon); 45] = [
+const APP_ICONS: [(&str, Icon); 46] = [
+    ("home", Icon::Home),
     ("search", Icon::Search),
     ("hash", Icon::Hash),
     ("thread", Icon::Thread),
@@ -583,7 +589,7 @@ fn router_with(
         .to_owned();
     // 画像のファイルは data URL で見せる（tanacode と同じ）ので、img-src に data: を足す
     let app_csp = HeaderValue::from_str(&format!(
-        "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; manifest-src 'self'; connect-src 'self' wss://{host}; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+        "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; manifest-src 'self'; connect-src 'self' wss://{host}; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
     ))
     .unwrap_or_else(|_| HeaderValue::from_static(BASE_CSP));
     let shared = Arc::new(Shared {
@@ -614,6 +620,8 @@ fn router_with(
         .route("/manifest.webmanifest", get(page_manifest))
         .route("/icon.png", get(page_icon))
         .route(HOME_ICON_PATH, get(page_home_icon))
+        .route(FONT_PATH, get(page_font))
+        .route(BOLD_FONT_PATH, get(page_bold_font))
         .route("/app", get(app_page))
         .route("/app/", get(app_page))
         .route("/app.js", get(app_js))
@@ -736,6 +744,28 @@ async fn page_manifest() -> Response {
 
 async fn page_icon(State(shared): State<Arc<Shared>>) -> Response {
     file(shared.icon.clone(), "image/png")
+}
+
+/// 画面の英数字の書体（Mac の画面と同じ Lato）。中身を替えるときは名前の番号も変える（スマホに長く覚えさせるため）。
+/// 日本語は、書体のファイルが大きい（約 10 MB）ので配らず、端末の書体で出す。
+const FONT_PATH: &str = "/lato-regular-1.ttf";
+const BOLD_FONT_PATH: &str = "/lato-bold-1.ttf";
+
+async fn page_font() -> Response {
+    font(crate::fonts::LATO)
+}
+
+async fn page_bold_font() -> Response {
+    font(crate::fonts::LATO_BOLD)
+}
+
+fn font(bytes: &'static [u8]) -> Response {
+    let mut response = file(bytes, "font/ttf");
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=31536000, immutable"),
+    );
+    response
 }
 
 async fn page_home_icon(State(shared): State<Arc<Shared>>) -> Response {
@@ -2258,6 +2288,7 @@ fn app_html(messages: &dyn Fn(&str) -> String) -> String {
   <button class="bar-button" id="back" hidden></button>
   <span class="bar-where" id="bar-where" aria-hidden="true" hidden></span>
   <div class="bar-title" id="bar-title">tanacode-ex</div>
+  <div class="bar-tools">
   <button class="bar-button icon-button" id="files" hidden></button>
   <button class="bar-button icon-button" id="changes" hidden></button>
   <button class="bar-button icon-button" id="terminal" hidden></button>
@@ -2265,6 +2296,7 @@ fn app_html(messages: &dyn Fn(&str) -> String) -> String {
   <button class="bar-button icon-button" id="push" hidden></button>
   <button class="bar-button" id="logout"></button>
   <button class="bar-button" id="more" aria-haspopup="menu" aria-expanded="false" aria-controls="bar-menu" hidden></button>
+  </div>
   <div class="bar-cover" id="bar-cover" aria-hidden="true" hidden></div>
   <div class="bar-menu" id="bar-menu" role="menu" hidden></div>
 </header>
@@ -2274,7 +2306,7 @@ fn app_html(messages: &dyn Fn(&str) -> String) -> String {
   <button class="tab" id="tab-home"></button>
   <button class="tab" id="tab-dm"></button>
   <button class="tab" id="tab-activity"></button>
-  <button class="tab" id="tab-later"></button>
+  <button class="tab" id="tab-search"></button>
 </nav>
 <div class="row-cover" id="row-cover" aria-hidden="true" hidden></div>
 <div class="bar-menu row-menu" id="row-menu" role="menu" hidden></div>
@@ -2475,7 +2507,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ホーム画面のアイコンは_mac_と同じ暗い地で_透ける所が無い() {
+    async fn ホーム画面のアイコンと書体は_mac_と同じで_アイコンに透ける所が無い() {
         let base = serve(RemoteAuth::memory()).await;
         let client = client();
         let get = |path: &str| {
@@ -2516,6 +2548,19 @@ mod tests {
             assert_eq!(icon.get_pixel(x, 0).0, [34, 42, 66]);
             assert_eq!(icon.get_pixel(x, 179).0, [10, 14, 28]);
         }
+        // 画面の書体は元のファイルのまま配り、スマホに長く覚えさせる。自分の待ち受けの物だけを読ませる
+        for (path, bytes) in [
+            (FONT_PATH, crate::fonts::LATO),
+            (BOLD_FONT_PATH, crate::fonts::LATO_BOLD),
+        ] {
+            assert!(LOGIN_CSS.contains(path));
+            let font = get(path).await.unwrap();
+            assert_eq!(font.headers()[header::CONTENT_TYPE], "font/ttf");
+            let cache = font.headers()[header::CACHE_CONTROL].to_str().unwrap();
+            assert!(cache.contains("immutable"));
+            assert!(font.bytes().await.unwrap() == bytes);
+        }
+        assert!(LOGIN_CSP.contains("font-src 'self'"));
         // ロゴも載っている
         assert!(
             icon.pixels()

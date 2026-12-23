@@ -377,12 +377,15 @@ pub(crate) struct Delivery {
 pub(crate) enum DeliveryReason {
     /// メンションされた（と、メンションと同じ扱いの依頼: 確認への答え・マスターへの確認など）。
     Mention,
-    /// 「メンション以外にも反応する」チャンネルの、メンションの無い人の投稿。作業中にたまった分は 1 つの束にまとめます。
+    /// メンションの無い人の投稿（「メンション以外にも反応する」チャンネルのマスターか、何人もいるスレッドの参加者に届く）。
+    /// 作業中にたまった分は 1 つの束にまとめます。
     Unmentioned {
         /// 束にまとめた投稿の ID（届いた順）。
         posts: Vec<String>,
         /// 束の本文にもう入っている投稿の ID（まとめた投稿と、添えたスレッドの履歴）。次に足す投稿の履歴から省きます。
         included: Vec<String>,
+        /// スレッドで前にメンションされたので届いたか。偽なら、メンション以外にも反応するマスターとして届いた。
+        thread: bool,
     },
     /// 人が 1 対 1 の会話で送り、始まる順番を待っている依頼（Mac の入力欄とスマホの画面）。始めるときは、すぐ送ったときと
     /// 同じ人の発言として会話に出します。
@@ -432,6 +435,8 @@ impl DeliveryReason {
             Some("unmentioned") => Self::Unmentioned {
                 posts: ids("posts"),
                 included: ids("included"),
+                // 前の版の受け箱には無い（どれもマスターに届いた物）。
+                thread: value[IN_THREAD_KEY].as_bool().unwrap_or(false),
             },
             Some("typed") => {
                 let mut typed = Typed::new(ids(IMAGE_NAMES_KEY));
@@ -451,6 +456,8 @@ impl DeliveryReason {
     }
 }
 
+/// メンションの無い投稿が、スレッドの参加者として届いたかの鍵。
+const IN_THREAD_KEY: &str = "in_thread";
 /// 人が送った依頼の ID・止めている印・スマホに渡している途中の印・添えた画像の元の名前の鍵。
 const TYPED_LEAVING_KEY: &str = "typed_leaving";
 const TYPED_ID_KEY: &str = "typed_id";
@@ -495,6 +502,10 @@ pub(crate) fn delivery_to_value(delivery: &Delivery) -> Value {
         },
         "included": match &delivery.reason {
             DeliveryReason::Unmentioned { included, .. } => Some(included),
+            _ => None,
+        },
+        IN_THREAD_KEY: match &delivery.reason {
+            DeliveryReason::Unmentioned { thread, .. } => Some(thread),
             _ => None,
         },
         TYPED_ID_KEY: delivery.typed().map(|typed| &typed.id),

@@ -141,7 +141,7 @@
   "replies": "{n} replies",
   "replies_one": "1 reply",
   "channel_composer": "Post to #{channel} (@ to mention; without a mention it stays as a note)",
-  "thread_composer": "Reply in thread (@ to mention)",
+  "thread_composer": "Reply in thread (@ an agent once and later replies reach it without @)",
   "channel_empty": "A post without a mention reaches no one and stays as a note.",
   "archive_master": "The channel master cannot be archived",
   "mention_header": "From {from} in {place}",

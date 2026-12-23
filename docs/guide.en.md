@@ -132,11 +132,20 @@ Mentions of you and things waiting for your answer are collected in the Inbox in
 
 You can send the next request while an agent is working. It waits above the input box under Queued, and queued requests start in the order you sent them once the current work finishes or you stop it. Until a request starts, you can cancel it with ×, which puts its text and attachments back in the input box. If the work fails, the remaining requests are held; click Start or send another request.
 
+### Continuing in a thread
+
+Once an agent has been mentioned with `@agent-name` in a thread, your later replies there reach it without the `@`. This includes agents mentioned in the thread's original post, and agents mentioned by other agents.
+
+- If several agents have been mentioned in the thread, your reply reaches all of them. Each agent is told to stay quiet if the reply isn't meant for it.
+- To ask just one of them, write `@agent-name`. That reply reaches only the agent you name.
+- An agent that can't use tools, such as an image model, needs the `@` when other agents have been mentioned in the thread.
+- Posts written by agents still reach only the members they mention.
+
 ### Quoting and replying
 
 Hover over a post and click the quote icon, or right-click it and choose Quote and reply. If you select text first, the same action quotes only that text. Click a quote to go to the original post.
 
-Quoting alone doesn't reach an agent, so write `@agent-name` in your text to ask for something. (If the channel's "Respond to posts without a mention" setting is on, posts without a mention go to the channel master.) In a one-on-one conversation, your message arrives with or without `@`.
+Quoting alone doesn't reach an agent, so write `@agent-name` in your text to ask for something. (An agent already mentioned in the thread gets your reply without it. If the channel's "Respond to posts without a mention" setting is on, posts without a mention go to the channel master.) In a one-on-one conversation, your message arrives with or without `@`.
 
 ### Opening files
 

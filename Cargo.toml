@@ -8,7 +8,7 @@ license = "MIT"
 [dependencies]
 base64 = "0.22"
 ring = "0.17"
-fontique = { version = "0.13", default-features = false, features = ["system", "fontconfig-dlopen"] }
+fontique = { version = "0.14", default-features = false, features = ["system", "fontconfig-dlopen"] }
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "ws"] }
 # axum の WebSocket が読めなかった理由（伝文が大きすぎる）を見分けるため。axum が使う版にそろえる（違えば遠隔のテストが落ちる）。

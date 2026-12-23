@@ -40058,10 +40058,9 @@ mod tests {
         app.channels[0].read = Default::default();
         phone_post_call(&mut app, "post_read", &thread, &root, serde_json::json!({}));
         assert!(
-            app.channels[0]
+            !app.channels[0]
                 .unread_posts(channel::ReadPlace::Thread(&root))
-                .len()
-                > 0
+                .is_empty()
         );
         phone_post_call(
             &mut app,

@@ -6645,15 +6645,25 @@ impl TanacodeApp {
         }
     }
 
-    /// 画像を選んでもらい、取り込んでメンバーのアイコンにします。
+    /// 選んでもらった画像を取り込んで、メンバーのアイコンにします。
     fn import_avatar(&mut self, member: &Member, source: &Path) {
+        if let Some(avatar) = self.import_avatar_image(source) {
+            self.set_avatar(member, Some(avatar));
+        }
+    }
+
+    /// 画像をデータ領域に取り込みます。取り込めなければ、理由を知らせて `None` を返します。
+    fn import_avatar_image(&mut self, source: &Path) -> Option<Avatar> {
         let Some(dir) = self.avatars_dir.clone() else {
             self.notify_error(self.l.t("avatar_failed"));
-            return;
+            return None;
         };
         match avatar::import(source, &dir) {
-            Ok(file) => self.set_avatar(member, Some(Avatar::Image(file))),
-            Err(error) => self.notify_failure("avatar_failed", error),
+            Ok(file) => Some(Avatar::Image(file)),
+            Err(error) => {
+                self.notify_failure("avatar_failed", error);
+                None
+            }
         }
     }
 
@@ -27275,9 +27285,11 @@ impl TanacodeApp {
             .map(|channel| (channel.id.clone(), format!("# {}", channel.name)))
             .collect();
         let mut edited = current.clone();
+        let mut icon = current.icon.clone();
         let mut delete = false;
         let mut name_ok = true;
         let mut add = false;
+        let mut import_icon = false;
         let mut imported = None;
         let title = self.l.t(if drafting {
             "agents_add"
@@ -27342,7 +27354,9 @@ impl TanacodeApp {
                         }
                     }
                     ui.add_space(tokens::SP_8);
-                    // 作る前は、名前などを決めて作成を押すだけ。チャンネルへの追加は作ってから。
+                    // 作る前は、アイコンや名前などを決めて作成を押すだけ。チャンネルへの追加は作ってから。
+                    import_icon = self.template_icon_field(ui, &mut icon);
+                    ui.add_space(tokens::SP_8);
                     (edited, delete, name_ok) = self.template_editor(ui, &current, false, None);
                     return;
                 }
@@ -27389,6 +27403,8 @@ impl TanacodeApp {
                         }
                     });
                 ui.add_space(tokens::SP_8);
+                import_icon = self.template_icon_field(ui, &mut icon);
+                ui.add_space(tokens::SP_8);
                 (edited, delete, name_ok) = self.template_editor(ui, &current, true, None);
             });
             let (icon, label) = if drafting {
@@ -27404,6 +27420,16 @@ impl TanacodeApp {
         let confirmed = response.inner == Some(DialogChoice::Confirm) && name_ok;
         if response.close {
             return;
+        }
+        if import_icon
+            && let Some(path) = self.pick_avatar_file()
+            && let Some(avatar) = self.import_avatar_image(&path)
+        {
+            icon = Some(avatar.id());
+        }
+        if icon != current.icon {
+            edited.icon = icon;
+            edited.updated_at = store::now_secs();
         }
         if drafting {
             if confirmed {
@@ -59972,6 +59998,58 @@ mod tests {
             .find(|template| template.name == "agent")
             .unwrap();
         assert_eq!(created.persona_prompt, "テストを書く");
+    }
+
+    #[test]
+    fn エージェントを作る窓でアイコンを選べ_選んだものがチャンネルの複製にも写る() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let mut app = open_store(dir.path(), data.path());
+        app.set_language("en".to_owned());
+        let mut harness = harness_sized(app, egui::vec2(1280.0, 1000.0));
+        harness.run_steps(3);
+        harness.get_by_label("Add an agent").click();
+        // 窓は中身の高さが決まるまで数フレームかけて真ん中に寄るので、落ち着くまで回してから押す。
+        harness.run_steps(12);
+        let icon = |harness: &Harness<'_, TanacodeApp>| {
+            let profile = harness.state().agent_profile.as_ref().unwrap();
+            profile.draft.as_ref().unwrap().icon.clone()
+        };
+        // 選ぶまでは決まっておらず、押すと書き換わり、既定に戻せる。
+        assert_eq!(icon(&harness), None);
+        harness.get_by_label("Icon 4").click();
+        harness.run_steps(3);
+        assert_eq!(icon(&harness).as_deref(), Some("template:3"));
+        harness.get_by_label("Reset to default").click();
+        harness.run_steps(3);
+        assert_eq!(icon(&harness), None);
+        harness.get_by_label("Icon 8").click();
+        harness.run_steps(3);
+        harness.get_by_label("Create").click();
+        harness.run_steps(3);
+        let saved = harness.state().db.as_ref().unwrap().load_templates();
+        assert_eq!(saved.unwrap()[0].icon.as_deref(), Some("template:7"));
+        // チャンネルに入れた複製も、選んだ顔になる。
+        let id = harness.state().templates[0].id.clone();
+        let app = harness.state_mut();
+        let copy = app.try_add_member(0, Some(&id), None).ok().unwrap().index;
+        assert_eq!(app.agents[copy].icon, Some(Avatar::Template(7)));
+        // 作ったあとも、一覧から開いた窓で選び直して保存できる。
+        app.open_agent_profile(&id);
+        harness.run_steps(12);
+        harness.get_by_label("Icon 2").click();
+        harness.run_steps(3);
+        assert_eq!(
+            harness.state().templates[0].icon.as_deref(),
+            Some("template:7")
+        );
+        harness.get_by_label("Save").click();
+        harness.run_steps(3);
+        assert!(harness.state().agent_profile.is_none());
+        assert_eq!(
+            harness.state().templates[0].icon.as_deref(),
+            Some("template:1")
+        );
     }
 
     #[test]

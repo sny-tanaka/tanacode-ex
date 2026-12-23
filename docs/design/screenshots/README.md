@@ -4,7 +4,7 @@
 
 - 大きさは 1440×900 で、Retina と同じく 2 倍の画素（2880×1800）で描いています。
 - 本物のアプリは起動せず、egui_kittest で画面の外に描いています（`src/app_screenshots.rs`）。
-  書体は Mac と同じ SF とヒラギノ角ゴシックです。
+  書体は本物と同じ、同梱の Lato と Noto Sans JP です。
 - 中のデータ（チャンネル「invoice」、エージェント @master・@coder・@reviewer・@designer、投稿やメモ）は架空のものです。
 - 撮り直すときは `cargo test screenshots -- --ignored` を動かします。環境変数で、撮る物を絞れます。
   - `SHOTS`: 撮る場面の名前（コンマ区切り。`SHOTS=02-channel,03-thread`）。無ければ全部。

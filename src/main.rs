@@ -276,7 +276,6 @@ fn main() -> eframe::Result {
                 let ctx = cc.egui_ctx.clone();
                 app.activation = instance.listen(move || ctx.request_repaint());
             }
-            fonts::install_system(&cc.egui_ctx);
             Ok(Box::new(app))
         }),
     )

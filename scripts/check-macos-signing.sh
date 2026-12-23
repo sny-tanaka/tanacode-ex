@@ -93,7 +93,7 @@ done
 LICENSES="$APP/Contents/Resources/licenses"
 {
   printf '%s\n' index.html LICENSE.txt rust-crates.txt cef/LICENSE.txt cef/CREDITS.html fonts/JetBrainsMono-OFL.txt \
-    mermaid/LICENSE mermaid/THIRD_PARTY_NOTICES.txt pdfjs/LICENSE pdfjs/THIRD_PARTY_NOTICES.txt
+    fonts/Lato-OFL.txt fonts/NotoSansJP-OFL.txt mermaid/LICENSE mermaid/THIRD_PARTY_NOTICES.txt pdfjs/LICENSE pdfjs/THIRD_PARTY_NOTICES.txt
   grep -o 'href="[^"]*"' "$LICENSES/index.html" 2>/dev/null | sed 's/^href="//; s/"$//' || true
 } | sort -u >"$WORK/licenses"
 while IFS= read -r FILE; do

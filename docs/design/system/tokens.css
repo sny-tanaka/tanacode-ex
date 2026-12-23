@@ -114,18 +114,18 @@
   --ease-linear: linear; /* 回る・流れる・脈打つものだけ。 */
   --op-disabled: 0.4; /* 無効の部品は文字・アイコン・枠をまとめてこの透明度にする（地は変えない）。 */
   --op-hover-reveal: 0; /* 乗せたときだけ出す操作の、乗せていないときの透明度（場所は取っておく）。 */
-  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Noto Sans JP", system-ui, sans-serif;
+  --font-sans: "Lato", "Noto Sans JP", sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
-  --text-display: 600 22px/30px var(--font-sans); /* 空の状態・初めての起動・会話の始めの画面の見出しだけ。1 画面に 1 つ。 */
-  --text-heading: 600 18px/24px var(--font-sans); /* 列の見出しの題（# 名前・@名前）と、設定の窓のページの題。 */
-  --text-title: 600 15px/22px var(--font-sans); /* ダイアログの見出し・パネルの見出し・カードの見出し・区切りの見出し（設定の中）。 */
+  --text-display: 700 22px/30px var(--font-sans); /* 空の状態・初めての起動・会話の始めの画面の見出しだけ。1 画面に 1 つ。 */
+  --text-heading: 700 18px/24px var(--font-sans); /* 列の見出しの題（# 名前・@名前）と、設定の窓のページの題。 */
+  --text-title: 700 15px/22px var(--font-sans); /* ダイアログの見出し・パネルの見出し・カードの見出し・区切りの見出し（設定の中）。 */
   --text-chat: 400 15px/22px var(--font-sans); /* 会話の本文（投稿・エージェントの返事・人の発言）と Markdown の段落。 */
-  --text-chat-strong: 600 15px/22px var(--font-sans); /* 投稿の名前・会話の中の太字。 */
+  --text-chat-strong: 700 15px/22px var(--font-sans); /* 投稿の名前・会話の中の太字。 */
   --text-body: 400 15px/22px var(--font-sans); /* UI の本文。一覧の行の題・入力した文字・メニューの行・カードの本文・ダイアログの本文。 */
-  --text-body-strong: 600 15px/22px var(--font-sans); /* 未読のチャンネル名・選んでいる行の題には使わない（選択は色で示す）。カードの中の小見出し。 */
+  --text-body-strong: 700 15px/22px var(--font-sans); /* 未読のチャンネル名・選んでいる行の題には使わない（選択は色で示す）。カードの中の小見出し。 */
   --text-label: 400 13px/18px var(--font-sans); /* ボタン・タブ・セグメント・チップ・入力欄のラベル・ツールチップ。 */
   --text-caption: 400 12px/16px var(--font-sans); /* 時刻・行の 2 段目・補足・エラーの文・ショートカット。 */
-  --text-caption-strong: 600 12px/16px var(--font-sans); /* 一覧の見出し（大文字・字間はやめる）・数の印の数字・タグ。 */
+  --text-caption-strong: 700 12px/16px var(--font-sans); /* 一覧の見出し（大文字・字間はやめる）・数の印の数字・タグ。 */
   --text-mono: 400 13px/20px var(--font-mono); /* コードブロック・差分・ターミナル・ツールのカードの要約・パス・URL の欄。 */
   --text-mono-small: 400 12px/16px var(--font-mono); /* 版の番号・ゲージの数字・ステータスバーの数字・差分の「−n +n」。 */
 }
@@ -133,21 +133,21 @@
   font-family: var(--font-sans);
   font-size: 22px;
   line-height: 30px;
-  font-weight: 600;
+  font-weight: 700;
   letter-spacing: 0;
 }
 .heading {
   font-family: var(--font-sans);
   font-size: 18px;
   line-height: 24px;
-  font-weight: 600;
+  font-weight: 700;
   letter-spacing: 0;
 }
 .title {
   font-family: var(--font-sans);
   font-size: 15px;
   line-height: 22px;
-  font-weight: 600;
+  font-weight: 700;
   letter-spacing: 0;
 }
 .chat {
@@ -161,7 +161,7 @@
   font-family: var(--font-sans);
   font-size: 15px;
   line-height: 22px;
-  font-weight: 600;
+  font-weight: 700;
   letter-spacing: 0;
 }
 .body {
@@ -175,7 +175,7 @@
   font-family: var(--font-sans);
   font-size: 15px;
   line-height: 22px;
-  font-weight: 600;
+  font-weight: 700;
   letter-spacing: 0;
 }
 .label {
@@ -196,7 +196,7 @@
   font-family: var(--font-sans);
   font-size: 12px;
   line-height: 16px;
-  font-weight: 600;
+  font-weight: 700;
   letter-spacing: 0;
 }
 .mono {

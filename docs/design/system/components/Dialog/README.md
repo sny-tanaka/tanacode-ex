@@ -7,7 +7,7 @@
 | 部分 | 値 |
 |---|---|
 | 面 | `BG_SURFACE` · `BORDER_STRONG` 1px · `r-md` 8 · `shadow-dialog` · 後ろに `SCRIM` |
-| 見出し | 高さ 48 · 内側 左 16 右 8 · アイコン 18 `TEXT_SECONDARY` → 題 15 600 `TEXT_HEADING` → 右上に × の中のアイコンボタン（Esc）。下に線 `BORDER_STRONG` |
+| 見出し | 高さ 48 · 内側 左 16 右 8 · アイコン 18 `TEXT_SECONDARY` → 題 15 700 `TEXT_HEADING` → 右上に × の中のアイコンボタン（Esc）。下に線 `BORDER_STRONG` |
 | 本文 | 内側 `sp-16` · 項目の間 `sp-20` · 文 15/22 |
 | 下の帯 | 内側 12×16 · 上に線 `BORDER_STRONG` · ボタンの間 `sp-8` · 決定はいちばん右 |
 

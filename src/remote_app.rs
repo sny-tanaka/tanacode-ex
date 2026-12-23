@@ -45,7 +45,7 @@ pub(crate) enum PhonePlace {
     /// すべてのチャンネルのスレッドの一覧。
     Threads,
     /// 自分に向いた物の一覧（Mac の受信箱）。
-    Activity,
+    Inbox,
     /// 後で見る投稿の一覧。
     Later,
     /// 投稿を探した結果（探す語）。
@@ -61,7 +61,7 @@ impl PhonePlace {
         let id = |id: &str| crate::store::valid_id(id).then(|| id.to_owned());
         match key.split_once(':')? {
             ("view", "threads") => Some(Self::Threads),
-            ("view", "activity") => Some(Self::Activity),
+            ("view", "inbox") => Some(Self::Inbox),
             ("view", "later") => Some(Self::Later),
             ("search", query) => {
                 let fits = !query.is_empty()
@@ -97,7 +97,7 @@ impl PhonePlace {
     pub(crate) fn key(&self) -> String {
         match self {
             Self::Threads => "view:threads".to_owned(),
-            Self::Activity => "view:activity".to_owned(),
+            Self::Inbox => "view:inbox".to_owned(),
             Self::Later => "view:later".to_owned(),
             Self::Search(query) => format!("search:{query}"),
             Self::Channel(channel) => format!("channel:{channel}"),
@@ -110,7 +110,7 @@ impl PhonePlace {
         match self {
             Self::Channel(channel) => Some((channel, None)),
             Self::Thread { channel, root } => Some((channel, Some(root))),
-            Self::Threads | Self::Activity | Self::Later | Self::Search(_) => None,
+            Self::Threads | Self::Inbox | Self::Later | Self::Search(_) => None,
         }
     }
 }
@@ -1504,7 +1504,7 @@ mod tests {
             "channel:c1",
             "thread:c1:p1",
             "view:threads",
-            "view:activity",
+            "view:inbox",
             "view:later",
             "search:画面: 直し",
         ] {

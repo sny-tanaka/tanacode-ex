@@ -155,7 +155,10 @@ impl Posts {
     /// 窓の頭の前に、DB から読んだ投稿 `older`（全体の位置 `first - older.len()` から窓の頭まで）を足します（窓を
     /// 広げる）。足したこと以外の変えたことと同じに、土台の版も進めます（数えた物は要約から数え直す）。
     pub(crate) fn prepend(&mut self, older: Vec<Post>) {
-        assert!(older.len() <= self.first, "窓の頭より前の分だけを足す");
+        assert!(
+            older.len() <= self.first,
+            "読み込み範囲より前の分だけを追加する"
+        );
         self.first -= older.len();
         self.items.splice(0..0, older);
         self.touch();

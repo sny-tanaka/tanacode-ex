@@ -9,15 +9,15 @@
 - 撮り直すときは `cargo test screenshots -- --ignored` を動かします。環境変数で、撮る物を絞れます。
   - `SHOTS`: 撮る場面の名前（コンマ区切り。`SHOTS=02-channel,03-thread`）。無ければ全部。
   - `SHOTS_OUT`: 書き出す場所。無ければこのフォルダ。
-  - `SHOTS_WIDTH`: 窓の幅（`1100` が窓の最小の幅）。狭い窓で字が切れないかを見るときに使います。
-  - `SHOTS_HEIGHT`: 窓の高さ（ふだんは 900）。低い窓で左下の利用枠や確認のカードが切れないかを見るときに使います。
+  - `SHOTS_WIDTH`: ウィンドウの幅（`1100` がウィンドウの最小の幅）。狭いウィンドウで字が切れないかを見るときに使います。
+  - `SHOTS_HEIGHT`: ウィンドウの高さ（ふだんは 900）。低いウィンドウで左下の利用枠や確認のカードが切れないかを見るときに使います。
 
 | ファイル | 画面 |
 |---|---|
 | `01-welcome.png` | 初めての起動（接続もチャンネルも無いとき） |
 | `01b-welcome-profile.png` | 初めての起動の 1 番目のステップ「名前とアイコンを決める」。アイコン・名前の欄（はじめの値は氏名から作った候補。写真は架空の名前）・投稿の見え方の見本・右下に「この名前を使う」 |
 | `01b-welcome-profile-en.png` | 同じ画面の英語 |
-| `01c-welcome-profile-decided.png` | 名前を決めたあと。ステップは見本と「変更」だけになり、続くステップが窓に収まる |
+| `01c-welcome-profile-decided.png` | 名前を決めたあと。ステップは見本と「変更」だけになり、続くステップがウィンドウに収まる |
 | `02-channel.png` | チャンネル。投稿・まとめた続き・スタンプ・スレッドのまとめ・答えた質問のカード・実行の確認のカード。右は概要（チャンネルのメモ）と、エディタの Markdown のプレビュー |
 | `02g-channel-departed-author.png` | 古いアーカイブとして消したエージェントの投稿（いちばん下）。名簿に残した名前と顔で出し、同じ名前の今のエージェントがいるので、名前の横に「退出」の印（Logout。乗せると説明）を付けて見分ける |
 | `02h-channel-unread.png` | 未読の形。一覧の「invoice」「docs」は人へのメンションの数の印（`BLUE`）、「design」はメンションでない新しい投稿で題の太字だけ。開いた「invoice」は、開いたときの最初の未読の前に「ここから未読」の線を引き、そこまで動かしている（一番下ではないので、右下に「最新へ戻る」） |
@@ -25,9 +25,9 @@
 | `02i-inbox.png` | 受信箱（未読だけ）。左の列の頭の「受信箱」の行（At。対応待ちがあるので数の印は `WARN`）を選んだ所。行は種類のアイコン → 書いた人のアバター → 本文の頭（主）と、その下に「書いた人 · 場所」（補助）。対応待ち（Warning `WARN`）を上に固め、いちばん上は @designer の 1 対 1 の会話のブラウザでの操作待ち（時刻なし・押すとその会話）、次にチャンネルの確認のカード。その下に未読のメンション（At `MENTION`・本文の太字）を新しい順。右上で「未読だけ／すべて」を切り替える |
 | `02i-inbox-en.png` | 同じ画面の英語 |
 | `02j-inbox-all.png` | 受信箱（すべて）。「未読のみ」には出ない、読んだメンション（docs の 1 件目。太字でない）と、あなたの投稿に @coder が付けたスタンプ（AddStamp・「LGTM · 本文」。時刻は付いた投稿の時刻）も並ぶ |
-| `02k-quick-switch.png` | ⌘K の名前で移る窓（何も打っていない形）。受信箱（At）→ チャンネル（Hash。未読のメンションがあれば右にその数）→ チャンネルのエージェント（アバター。右に属するチャンネル）→ エージェント定義（窓の下へスクロールした所）の順。左の列の「チャンネル」の見出しの ＋ の左に、「未読のみ」の切り替え（Filter） |
-| `02k-quick-switch-typed.png` | 同じ窓で「de」と打った形（⌘P と同じあいまい一致で、一致の良い順） |
-| `02k-quick-switch-en.png` | 同じ窓の英語 |
+| `02k-quick-switch.png` | ⌘K の名前で移動するダイアログ（何も打っていない形）。受信箱（At）→ チャンネル（Hash。未読のメンションがあれば右にその数）→ チャンネルのエージェント（アバター。右に属するチャンネル）→ エージェント定義（ダイアログの下へスクロールした所）の順。左の列の「チャンネル」の見出しの ＋ の左に、「未読のみ」の切り替え（Filter） |
+| `02k-quick-switch-typed.png` | 同じダイアログで「de」と打った形（⌘P と同じあいまい一致で、一致の良い順） |
+| `02k-quick-switch-en.png` | 同じダイアログの英語 |
 | `02l-list-unread-only.png` | 左の列を「未読のみ」にした形（切り替えは紫）。docs を読み終えたので隠れ、未読のある invoice と design だけが残る |
 | `02m-post-search.png` | 右の「検索」のタブを「投稿」にして「税率」で探した形。見出しの右で「ファイル／投稿」を切り替え（アイコンだけ）、上に検索の欄・チャンネル・書いた人・「アーカイブしたチャンネルも検索」、下に件数と結果の行（書いた人のアバター → 「書いた人 · 場所」と本文 → 右に時刻）。押すとその場所を開いてその投稿まで送る |
 | `02m-post-search-en.png` | 同じ画面の英語 |
@@ -44,7 +44,7 @@
 | `02p-drafts-en.png` | 同じ画面の英語 |
 | `02y-channel-attached-files.png` | 画像でないファイルを添えた形。投稿には画像の下に表・PDF のカード（種類のアイコン・名前・大きさ・保存）と、消えたファイルのカード。入力欄には画像・CSV・写している途中の動画のチップ（終わるまで送信は無効）（`cargo test screenshots_attached_files -- --ignored`） |
 | `02y-channel-attached-files-en.png` | 同じ画面の英語 |
-| `02z-attached-image-viewer.png` | 写して添えた画像を拡大した窓。縦に長い画像（四辺に色の縁を付けた見本）が、見出しと下の操作の帯の間に切れずに収まる |
+| `02z-attached-image-viewer.png` | 写して添えた画像を拡大したダイアログ。縦に長い画像（四辺に色の縁を付けた見本）が、見出しと下の操作の帯の間に切れずに収まる |
 | `04u-agent-attached-files.png` | エージェントとの 1 対 1 で、ログのファイルを添えて頼んだ会話（依頼のすぐ下にファイルのカード） |
 | `02ab-channel-marks.png` | 色の見分けの見本（チャンネル）。確認のカードの付いた自分宛ての投稿に、自分宛て（黄）・ほかの人宛て（青の地）・URL（青）・コード（オレンジ）・エディタで開くパス（紫）を並べる |
 | `02ac-path-hover.png` | エージェントの投稿の中のファイルのパスに乗せた形。字の色の下線と、開く場所（そのエージェントの worktree）のツールチップ。無いファイル（src/none.ts）は色が付かない |
@@ -52,8 +52,8 @@
 | `02ac-path-hover-gone-en.png` | 同じ画面の英語 |
 | `04v-agent-marks.png` | 色の見分けの見本（1 対 1）。同じ並びに、エディタで開くパス（紫）を足した返事 |
 | `04w-agent-tool-open.png` | ツールのカードを開いた形（検索の出力と、書いたファイルの差分）。中の面がカードの地と見分けられるかを見る |
-| `04wa-agent-tool-open-long.png` | 会話の一番下で、差分も出力も長いツールのカードを押して開いた所。押した見出しは押した場所に残り、右下に「最新へ戻る」が出る（低い窓は `SHOTS_HEIGHT=600`） |
-| `05ae-permission-and-question.png` | 入力欄の上に、許可と質問（選択肢 4 つ）のカードが重なった所。選択肢は中で切れず、積んだ所ごとスクロールする（低い窓は `SHOTS_HEIGHT=600`） |
+| `04wa-agent-tool-open-long.png` | 会話の一番下で、差分も出力も長いツールのカードを押して開いた所。押した見出しは押した場所に残り、右下に「最新へ戻る」が出る（低いウィンドウは `SHOTS_HEIGHT=600`） |
+| `05ae-permission-and-question.png` | 入力欄の上に、許可と質問（選択肢 4 つ）のカードが重なった所。選択肢は中で切れず、積んだ所ごとスクロールする（低いウィンドウは `SHOTS_HEIGHT=600`） |
 | `05ae-permission-and-question-below.png` | 同じ所を下まで送った形 |
 | `03-thread.png` | スレッドを開いた状態（会話の列の右に分かれて開く） |
 | `03d-thread-unread.png` | 人が始めたスレッドを開いた所。前からある返信のあと、最初の未読の返信の前に「ここから未読」の線。左のチャンネルの列では、人が返信して加わった @coder のスレッドのまとめに、新しい返信の数の印（`BLUE`）と「新しい返信」 |
@@ -65,7 +65,7 @@
 | `03i-threads-en.png` | 同じ画面の英語 |
 | `03j-threads-empty.png` | スレッドの一覧の空の形 |
 | `03h-inbox-thread-name.png` | 受信箱の補助の字に、スレッドの名前（「#invoice › スレッド「税率の計算の直し」」） |
-| `02k-quick-switch-threads.png` | ⌘K の窓に、名前の付いたスレッド（Thread。右にチャンネル）が並ぶ所 |
+| `02k-quick-switch-threads.png` | ⌘K のダイアログに、名前の付いたスレッド（Thread。右にチャンネル）が並ぶ所 |
 | `04-agent-conversation.png` | エージェントの会話。メンションで届いた依頼・ツールのまとまり（開いた状態）・ファイルの編集の確認のカード（差分）・作業中の入力欄（流れる枠と中断のボタン）。右はエクスプローラー |
 | `04d-agent-thinking-folded.png` | エージェントの会話の考え（既定で畳む）と補足の行（hooks の結果・警告・知らない出来事） |
 | `04e-agent-thinking-open.png` | 同じ会話で、最初の考えと hooks の結果を押して開いた状態 |
@@ -96,10 +96,10 @@
 | `06g-browser.png` | ブラウザ（まだ開いていないとき） |
 | `06k-browser-mirroring.png` | ブラウザ: スマホの遠隔の画面にタブを映している間の知らせ（`cargo test screenshots_browser_mirroring -- --ignored`） |
 | `06l-browser-width-errors.png` | ブラウザのツールバー: ページの幅を「スマホ」にし、コンソールのエラー 3 件がある形。右の広い所が狭いので、幅・エラー・↗・開発者ツールを「…」のメニューに畳み、「…」に数の印を出す（`cargo test screenshots_browser_width_errors -- --ignored`） |
-| `06m-browser-width-errors-wide.png` | 同じ形を 1920 の窓で。右の操作を並べ、エラーのボタンに数の印を出す |
-| `06n-browser-width-errors-narrowest.png` | 同じ形を 1332 の窓で。ブラウザの列がいちばん狭い（約 240）ときで、「…」に畳んでもアドレス欄は約 80 しか残らない |
-| `06o-browser-operating.png` | ブラウザ: エージェントがページを操作している間の帯。ぐるぐると流れる文字の「@master が操作中」、補足（`TEXT_SECONDARY`）に「クリック」（区切りの記号は無い。1920 の窓。`cargo test screenshots_browser_operating -- --ignored`） |
-| `06p-browser-pick.png` | ブラウザ: ツールバーの「要素を選択」（Pointer）が入（紫）で、ページの要素を選んでいる途中。案内の帯「ページの要素をクリックしてください（Esc でキャンセル）」と、ページの上の枠と札（「button.pay  160×40」）。チャンネルの入力欄には、前に選んだ要素の文（見出し・セレクタ・テキスト・HTML のコードブロック）と、要素のまわりを切り出した画像が入っている（1920 の窓。`cargo test screenshots_browser_pick -- --ignored`。撮影には CEF のビューが無いので、ページと枠・札はテストだけの見本を描いている） |
+| `06m-browser-width-errors-wide.png` | 同じ形を 1920 のウィンドウで。右の操作を並べ、エラーのボタンに数の印を出す |
+| `06n-browser-width-errors-narrowest.png` | 同じ形を 1332 のウィンドウで。ブラウザの列がいちばん狭い（約 240）ときで、「…」に畳んでもアドレス欄は約 80 しか残らない |
+| `06o-browser-operating.png` | ブラウザ: エージェントがページを操作している間の帯。ぐるぐると流れる文字の「@master が操作中」、補足（`TEXT_SECONDARY`）に「クリック」（区切りの記号は無い。1920 のウィンドウ。`cargo test screenshots_browser_operating -- --ignored`） |
+| `06p-browser-pick.png` | ブラウザ: ツールバーの「要素を選択」（Pointer）が入（紫）で、ページの要素を選んでいる途中。案内の帯「ページの要素をクリックしてください（Esc でキャンセル）」と、ページの上の枠と札（「button.pay  160×40」）。チャンネルの入力欄には、前に選んだ要素の文（見出し・セレクタ・テキスト・HTML のコードブロック）と、要素のまわりを切り出した画像が入っている（1920 のウィンドウ。`cargo test screenshots_browser_pick -- --ignored`。撮影には CEF のビューが無いので、ページと枠・札はテストだけの見本を描いている） |
 | `06q-explorer-claude-settings.png` | エクスプローラーの末尾の「Claude の設定ファイル」。Claude Code が読み込む設定ファイルを強い順（管理者・ローカル・プロジェクト・ユーザー）に、名前の右に段を添えて並べる。開いているプロジェクトの `.claude/settings.json` の行を選んでいる（読む場所は一時フォルダ） |
 | `06r-explorer-outside-files.png` | エクスプローラーのツリーの下の「外で読み書きしようとしたリポジトリ」「外で読み書きしようとしたファイル」。外の git のリポジトリ（開いて中身を出した）と、リポジトリに入っていないファイル 2 つ。どれもファイルのツールが断ったので、右に鍵の印が付く（場所は一時フォルダ） |
 | `06h-markdown-preview.png` | エディタで Markdown をプレビューしたところ |
@@ -118,32 +118,32 @@
 | `07e-dialog-add-agents.png` | ダイアログ: エージェントを追加 |
 | `07g-dialog-delete-post.png` | ダイアログ: メッセージを削除（確認） |
 | `07h-dialog-export.png` | ダイアログ: 作業を書き出す |
-| `07i-dialog-profile.png` | 窓: 自分のプロフィール |
-| `07j-dialog-stamps.png` | 窓: スタンプ |
+| `07i-dialog-profile.png` | ダイアログ: 自分のプロフィール |
+| `07j-dialog-stamps.png` | ダイアログ: スタンプ |
 | `07k-dialog-agent-template.png` | ダイアログ: エージェント定義の編集 |
 | `07l-dialog-trash.png` | ダイアログ: ゴミ箱に入れる（確認） |
 | `07m-dialog-quit-busy.png` | ダイアログ: 作業中のエージェントがいます（終了するとき） |
-| `07r-dialog-archived-agents.png` | 窓: アーカイブしたエージェント（worktree の残っている行に「worktree を削除」） |
-| `07s-dialog-members-make-master.png` | メンバーの窓で、マスターでないメンバーの行に乗せ、チャンネルマスターにするボタン（Crown）のツールチップを出した形（`cargo test screenshots_member_swap -- --ignored`） |
+| `07r-dialog-archived-agents.png` | ダイアログ: アーカイブしたエージェント（worktree の残っている行に「worktree を削除」） |
+| `07s-dialog-members-make-master.png` | メンバーのダイアログで、マスターでないメンバーの行に乗せ、チャンネルマスターにするボタン（Crown）のツールチップを出した形（`cargo test screenshots_member_swap -- --ignored`） |
 | `07t-dialog-members-make-master-busy.png` | 同じ行で @coder が作業中のとき。王冠は押せない形で、ツールチップに理由を出す |
-| `07v-dialog-import.png` | 窓: 既存の会話を開く。Claude の接続が 2 つあるので、上の段は 接続（色の点つき）・入れるチャンネル（今見ているチャンネル）・検索の順。候補の行は題と、作業フォルダ・更新時刻で、2 行目を選んでいて（紫）、右下の「取り込む」が押せる。左の列の「新規チャンネル」の下に入口（場所は一時フォルダ） |
-| `07u-dialog-members-master-toggles.png` | メンバーの窓のマスターの行の下の設定（入にした「メンション以外にも反応する」。実行許可にはいつも答えるので、その切り替えは無い）。情報アイコンに乗せてくわしい説明を出した形（`cargo test screenshots_master_toggles -- --ignored`） |
-| `08a-settings-connections.png` | 設定の窓: 接続 |
-| `08b-settings-general.png` | 設定の窓: 一般 |
-| `08c-settings-permissions.png` | 設定の窓: 権限（エージェントに渡すツールの群の入り・切りと、確認なしで通すツール） |
-| `08d-settings-remote.png` | 設定の窓: 遠隔操作 |
-| `08e-settings-tool-group-off.png` | 設定の窓: 権限で、内蔵ブラウザのツールを外した形（常に許可の内蔵ブラウザの行は選べない） |
-| `08f-settings-browser-hosts.png` | 設定の窓: 権限の「エージェントが内蔵ブラウザで確認なしに使えるサイト」。既定の先（「既定」のタグ）・足した 2 つ（外すボタン）・書き方の違う入力（`*.com`）のエラー（`cargo test screenshots_settings_browser_hosts -- --ignored`） |
+| `07v-dialog-import.png` | ダイアログ: 既存の会話を開く。Claude の接続が 2 つあるので、上の段は 接続（色の点つき）・入れるチャンネル（今見ているチャンネル）・検索の順。候補の行は題と、作業フォルダ・更新時刻で、2 行目を選んでいて（紫）、右下の「取り込む」が押せる。左の列の「新規チャンネル」の下に入口（場所は一時フォルダ） |
+| `07u-dialog-members-master-toggles.png` | メンバーのダイアログのマスターの行の下の設定（入にした「メンション以外にも反応する」。実行許可にはいつも答えるので、その切り替えは無い）。情報アイコンに乗せてくわしい説明を出した形（`cargo test screenshots_master_toggles -- --ignored`） |
+| `08a-settings-connections.png` | 設定画面: 接続 |
+| `08b-settings-general.png` | 設定画面: 一般 |
+| `08c-settings-permissions.png` | 設定画面: 権限（エージェントに渡すツールの群の入り・切りと、確認なしで通すツール） |
+| `08d-settings-remote.png` | 設定画面: 遠隔操作 |
+| `08e-settings-tool-group-off.png` | 設定画面: 権限で、内蔵ブラウザのツールを外した形（常に許可の内蔵ブラウザの行は選べない） |
+| `08f-settings-browser-hosts.png` | 設定画面: 権限の「エージェントが内蔵ブラウザで確認なしに使えるサイト」。既定の先（「既定」のタグ）・足した 2 つ（外すボタン）・書き方の違う入力（`*.com`）のエラー（`cargo test screenshots_settings_browser_hosts -- --ignored`） |
 | `08h-claude-version-older.png` | ステータスバーの Claude Code のバージョンの印。動作を確かめたバージョンより古い CLI のとき（ArrowDownCircle とバージョンを `DANGER` で。乗せると理由が出る） |
 | `08i-claude-version-tip.png` | 同じ印に乗せて、確かめたバージョンと比べた理由（ツールチップ）を出した形 |
 | `08j-claude-version-settings.png` | 同じとき、設定の接続のページの Claude Code CLI の欄に、印と理由を出した形 |
-| `08k-settings-archive-retention.png` | 設定の窓: 一般の「古いアーカイブの自動削除」の選ぶ一覧を開いた形。日数（7・30・90・消さない）ごとに、今なら消えるアーカイブ（チャンネルと、生きているチャンネルの中でアーカイブしたエージェント）の数を添える（30 日を選んでいて、40 日前と 120 日前のアーカイブしたチャンネル・最後に動いた時刻が読めないアーカイブしたチャンネル・50 日前にアーカイブしたエージェントがあるとき。数は片付けと同じ判定で数える） |
+| `08k-settings-archive-retention.png` | 設定画面: 一般の「古いアーカイブの自動削除」の選ぶ一覧を開いた形。日数（7・30・90・消さない）ごとに、今なら消えるアーカイブ（チャンネルと、生きているチャンネルの中でアーカイブしたエージェント）の数を添える（30 日を選んでいて、40 日前と 120 日前のアーカイブしたチャンネル・最後に動いた時刻が読めないアーカイブしたチャンネル・50 日前にアーカイブしたエージェントがあるとき。数は片付けと同じ判定で数える） |
 | `08l-settings-archive-retention-next.png` | 同じとき、一覧を閉じた形。下に、次の片付けで消えるもの（チャンネルは `#名前`、エージェントは `@名前`）と、消す頃だが残すもののわけごとの数を並べる |
 | `08m-settings-profile-colors.png` | 接続の色。Claude の接続が 2 つ（仕事・個人）あるので、設定の接続の一覧の名前の横と、ステータスバーの接続名の横に色の点が出る（Claude 以外の接続には出さない。背景は染めない） |
 | `08n-settings-profile-color-pick.png` | 同じとき、仕事の接続を直す欄まで下へ送った形。色を選ぶ 6 つの丸が並び、今の色に、丸に沿った細い紫の輪と中のチェックが付く（キーボードのフォーカスは別の、外側に離した共通の輪） |
 | `08p-settings-remote-control.png` | Claude Code の接続を直す欄の「Remote Control」。スマホのアイコンと見出し、その下に「Remote Control を有効にする」のチェック（入れた形）と説明 1 行。乗せると詳しい説明（つなぐエージェント・必要なログイン・閉じたときの扱い）が出る |
 | `08o-settings-live-idle.png` | 設定の一般のページの「自動でオフラインにするまでの時間」の選ぶ一覧を開いた形。電源のアイコンで 5・15・30（既定・選んでいる）・60・120 分・オフラインにしない が並ぶ |
-| `08q-settings-profile.png` | 設定の窓: プロフィール（自分の名前とアイコン。案内のステップと同じ欄） |
+| `08q-settings-profile.png` | 設定画面: プロフィール（自分の名前とアイコン。案内のステップと同じ欄） |
 | `08r-settings-profile-taken.png` | 同じページで、エージェントと大文字と小文字だけが違う名前を入れた形。欄の枠と下の理由が `DANGER` で、見本は今の名前のまま |
 | `09a-menu-channel-row.png` | 右クリックのメニュー: チャンネルの行 |
 | `09b-menu-agent-row.png` | 右クリックのメニュー: エージェントの行 |
@@ -169,7 +169,7 @@
 | `12e-offer-<幅>.png` | スマホ: 途中で閉じた作業の帯（「中断したままにする」「再開」）と順番待ち |
 | `13a-quote-channel.png` | 引用返信: 投稿に乗せた帯（左から 2 つ目が引用）・引用の付いた投稿の箱・入力欄の札。13a〜13j は `cargo test screenshots_quote -- --ignored` |
 | `13b-quote-thread.png` | スレッドの中の箱と札 |
-| `13c-quote-thread-1100.png` | 幅 1100 の窓の、狭いスレッドの列（箱は 2 段） |
+| `13c-quote-thread-1100.png` | 幅 1100 のウィンドウの、狭いスレッドの列（箱は 2 段） |
 | `13d-quote-deleted.png` | 引用した元を消したとき |
 | `13e-quote-thread-1100-en.png`・`13f-quote-channel-en.png` | 同じ画面の英語 |
 | `13g-quote-menu.png` | 投稿の右クリックのメニュー |
@@ -190,7 +190,7 @@
 | `15a-part-quote.png` | 一部だけの引用: 投稿の中の字を選んだところ・「一部」の付いた箱・入力欄の札。15a〜15g は `cargo test screenshots_part_quote -- --ignored`。どれも英語の `-en` がある |
 | `15b-part-quote-menu.png` | 選んだ字の上の右クリックのメニュー（「選択した部分を引用して返信」） |
 | `15c-part-quote-lost.png` | 元が直されて、引用した所が無くなったとき |
-| `15d-part-quote-thread-1100.png`・`15e-part-quote-lost-1100.png` | 幅 1100 の窓の、狭いスレッドの列（15e は引用した所が無くなったとき） |
+| `15d-part-quote-thread-1100.png`・`15e-part-quote-lost-1100.png` | 幅 1100 のウィンドウの、狭いスレッドの列（15e は引用した所が無くなったとき） |
 | `15f-part-quote-narrow.png` | 幅 260 の列（スレッドを開いたチャンネルの側） |
 | `15g-part-quote-direct.png` | エージェントとの 1 対 1 の会話 |
 

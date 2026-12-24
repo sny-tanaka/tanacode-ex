@@ -14,8 +14,10 @@ try:
 
 # 警告が 1 つでもあれば止める（cargo build と cargo clippy の両方。テストのコードも見る）。
 # 依存と、同梱する許諾の文の一覧がずれていても、macOS の sh で落ちる書き方がスクリプトにあっても止める。
+# 画面の文と文書に、docs/japanese-style.md の表の使わない言葉があるときも止める。
 check:
 	python3 -I scripts/check_shell.py
+	python3 -I scripts/check_japanese.py
 	cargo fmt --check
 	cargo clippy --all-targets -- -D warnings
 	python3 -I scripts/crate_licenses.py --check

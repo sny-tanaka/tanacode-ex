@@ -269,7 +269,7 @@
     {
       "name": "Skeleton",
       "group": "画面",
-      "summary": "窓の骨組みと、窓が狭いときに閉じる順。"
+      "summary": "ウィンドウの骨組みと、ウィンドウが狭いときに閉じる順。"
     },
     {
       "name": "ScreenChannel",

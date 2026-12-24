@@ -33,6 +33,15 @@ pub(crate) enum UserStatus {
 impl UserStatus {
     pub(crate) const ALL: [UserStatus; 3] = [Self::Active, Self::Busy, Self::Away];
 
+    /// ツールとスマホで使う名前。
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Busy => "busy",
+            Self::Away => "away",
+        }
+    }
+
     pub(crate) fn label_key(self) -> &'static str {
         match self {
             Self::Active => "status_active",
@@ -49,7 +58,7 @@ impl UserStatus {
         }
     }
 
-    fn parse(text: &str) -> Option<Self> {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
         match text {
             "active" => Some(Self::Active),
             "busy" => Some(Self::Busy),

@@ -950,6 +950,95 @@ pub(crate) fn parse_channel_request(message: &Value) -> Option<ChannelRequest> {
     })
 }
 
+/// 「自分」の画面からの操作。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum MeDeed {
+    /// 画面に出す中身をもらう。
+    Open,
+    Rename {
+        name: String,
+    },
+    /// 同梱のアイコン（`None` なら自動）。
+    Icon {
+        icon: Option<String>,
+    },
+    /// 画像（base64）をアイコンにする。
+    Picture {
+        data: String,
+    },
+    /// ステータスを変える。`until` は取り込み中の終わり（UNIX 秒）。
+    Status {
+        status: String,
+        until: Option<u64>,
+    },
+    /// 自作のスタンプを足す・消す。
+    AddStamp {
+        name: String,
+        meaning: String,
+        data: String,
+    },
+    RemoveStamp {
+        name: String,
+    },
+}
+
+/// 「自分」の画面からの依頼（`{type:call, kind:me_open など, …}`）。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MeRequest {
+    pub deed: MeDeed,
+    pub answer: Answer<Value>,
+}
+
+/// 「自分」の画面からの依頼の種類の頭。
+const ME_CALL: &str = "me_";
+/// 画像（base64）の長さの上限（字節）。スマホは 256px に小さくしてから送る。
+const MAX_PICTURE: usize = 1024 * 1024;
+
+/// 「自分」の画面からの依頼を読む（形が違えば `None`）。
+pub(crate) fn parse_me_request(message: &Value) -> Option<MeRequest> {
+    let text = |key: &str, max: usize| {
+        message[key]
+            .as_str()
+            .filter(|value| value.len() <= max)
+            .map(str::to_owned)
+    };
+    let deed = match message["kind"].as_str()?.strip_prefix(ME_CALL)? {
+        "open" => MeDeed::Open,
+        "rename" => MeDeed::Rename {
+            name: text("name", MAX_DEFINITION_FIELD)?,
+        },
+        "icon" => MeDeed::Icon {
+            icon: match &message["icon"] {
+                Value::Null => None,
+                _ => Some(text("icon", MAX_TOKEN)?),
+            },
+        },
+        "picture" => MeDeed::Picture {
+            data: text("data", MAX_PICTURE)?,
+        },
+        "status" => MeDeed::Status {
+            status: text("status", MAX_TOKEN)?,
+            until: match &message["until"] {
+                Value::Null => None,
+                until => Some(until.as_u64()?),
+            },
+        },
+        "add_stamp" => MeDeed::AddStamp {
+            name: text("name", MAX_DEFINITION_FIELD)?,
+            meaning: text("meaning", MAX_DEFINITION_FIELD)?,
+            data: text("data", MAX_PICTURE)?,
+        },
+        "remove_stamp" => MeDeed::RemoveStamp {
+            name: text("name", MAX_DEFINITION_FIELD)?,
+        },
+        _ => return None,
+    };
+    Some(MeRequest {
+        deed,
+        answer: Answer::default(),
+    })
+}
+
 /// エージェントとの会話への、スマホからの操作。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum TalkDeed {
@@ -1165,6 +1254,7 @@ pub(crate) fn is_screen_call(kind: &str) -> bool {
         CHANNEL_CALL,
         SCHEDULE_CALL,
         TALK_CALL,
+        ME_CALL,
     ]
     .iter()
     .any(|head| kind.starts_with(head))
@@ -1179,6 +1269,9 @@ pub(crate) fn parse_screen_command(message: &Value, answer: Answer<Value>) -> Op
     } else if kind.starts_with(AGENT_CALL) {
         let request = parse_agent_request(message)?;
         Some(Command::Agent(AgentRequest { answer, ..request }))
+    } else if kind.starts_with(ME_CALL) {
+        let request = parse_me_request(message)?;
+        Some(Command::Me(MeRequest { answer, ..request }))
     } else if kind.starts_with(TALK_CALL) {
         let request = parse_talk_request(message)?;
         Some(Command::Talk(TalkRequest { answer, ..request }))
@@ -1312,6 +1405,7 @@ pub(crate) enum Command {
     Channel(ChannelRequest),
     Schedule(ScheduleRequest),
     Talk(TalkRequest),
+    Me(MeRequest),
     Permission {
         agent: String,
         id: String,

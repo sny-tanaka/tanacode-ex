@@ -25386,6 +25386,7 @@ impl TanacodeApp {
             Command::Channel(request) => self.answer_channel_request(&request),
             Command::Schedule(request) => self.answer_schedule_request(&request),
             Command::Talk(request) => self.answer_talk_request(&request, now),
+            Command::Me(request) => self.answer_me_request(&request, now),
             Command::Permission { agent, id, reply } => {
                 let Some(index) = find(&self.agents, &agent) else {
                     return;
@@ -25532,7 +25533,7 @@ impl TanacodeApp {
             groups.push(json!({ "id": "", "name": "", "agents": others }));
         }
         let list = json!({
-            "me": { "name": self.user_name() },
+            "me": { "name": self.user_name(), "status": self.presence.status().id() },
             "unread": self.phone_unread(),
             "channels": groups,
             "archived": self.archived_channel_count.unwrap_or_default(),
@@ -60783,6 +60784,82 @@ mod tests {
     }
 
     #[test]
+    fn スマホから自分の名前とアイコンとステータスを変え_スタンプを追加できる() {
+        use base64::Engine;
+        use serde_json::json;
+        let dir = workspace();
+        let data = tempfile::tempdir().unwrap();
+        let mut app = TanacodeApp::with_store(
+            &egui::Context::default(),
+            ollama_app(dir.path()).settings.clone(),
+            false,
+            Some(data.path().to_path_buf()),
+        );
+        let ask = |app: &mut TanacodeApp, kind: &str, more: serde_json::Value| {
+            let mut message = more;
+            message["kind"] = kind.into();
+            phone_screen(app, message)
+        };
+        let done = json!({ "state": "done" });
+        let bad = ask(&mut app, "me_rename", json!({ "name": "a b" }));
+        assert_eq!(
+            (&bad["state"], &bad["field"]),
+            (&json!("refused"), &json!("name"))
+        );
+        assert_eq!(ask(&mut app, "me_rename", json!({ "name": "hana" })), done);
+        assert_eq!(app.user_name(), "hana");
+        assert_eq!(
+            ask(&mut app, "me_icon", json!({ "icon": "template:3" })),
+            done
+        );
+        // 画像のファイル名は指せない
+        let other = ask(&mut app, "me_icon", json!({ "icon": "image:../a.png" }));
+        assert_eq!(other["state"], "refused");
+        assert_eq!(app.settings.user_icon.as_deref(), Some("template:3"));
+
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(8, 4)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let picture = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
+        let picture = picture.as_str();
+        let sent = ask(&mut app, "me_picture", json!({ "data": picture }));
+        assert_eq!(sent, done);
+        assert!(matches!(app.avatar_of(&Member::User).0, Avatar::Image(_)));
+        let broken = ask(&mut app, "me_picture", json!({ "data": "AAAA" }));
+        assert_eq!(broken["field"], "icon");
+
+        let until = store::now_secs() + 600;
+        let busy = json!({ "status": "busy", "until": until });
+        assert_eq!(ask(&mut app, "me_status", busy), done);
+        assert_eq!(app.presence.status(), UserStatus::Busy);
+        let shown = ask(&mut app, "me_open", json!({}));
+        assert_eq!(
+            (&shown["status"], &shown["until"]),
+            (&json!("busy"), &json!(until))
+        );
+        let past = json!({ "status": "busy", "until": 1 });
+        assert_eq!(ask(&mut app, "me_status", past)["state"], "refused");
+
+        let stamp = |name: &str| json!({ "name": name, "meaning": "確認した", "data": picture });
+        assert_eq!(
+            ask(&mut app, "me_add_stamp", stamp("LGTM"))["field"],
+            "name"
+        );
+        assert_eq!(ask(&mut app, "me_add_stamp", stamp("確認済み")), done);
+        let shown = ask(&mut app, "me_open", json!({}));
+        assert_eq!(
+            shown["stamps"],
+            json!([{ "name": "確認済み", "meaning": "確認した" }])
+        );
+        let name = json!({ "name": "確認済み" });
+        assert_eq!(ask(&mut app, "me_remove_stamp", name.clone()), done);
+        assert_eq!(ask(&mut app, "me_remove_stamp", name)["state"], "gone");
+        // 消すのを待っている間でも、同じ名前で追加し直せる
+        assert_eq!(ask(&mut app, "me_add_stamp", stamp("確認済み")), done);
+    }
+
+    #[test]
     fn スマホの会話にやることとタスクが出て_タスクを停止できる() {
         use crate::background::JobState;
         use serde_json::json;
@@ -69083,6 +69160,10 @@ mod phone_channels;
 /// スマホからのエージェント定義の一覧・追加・編集。
 #[path = "phone_definitions.rs"]
 mod phone_definitions;
+
+/// スマホの「自分」の画面。
+#[path = "phone_me.rs"]
+mod phone_me;
 
 /// スマホの、エージェントとの会話の操作。
 #[path = "phone_talk.rs"]

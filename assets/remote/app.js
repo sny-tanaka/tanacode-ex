@@ -180,6 +180,7 @@
       if (inWeb()) enterWeb();
       // エージェント定義は、切れて届かなかった物を頼み直す（書きかけはそのまま）
       if (inDefs()) enterDefs();
+      if (inMe()) enterMe();
       if (inAdd()) enterAdd();
       if (inArchived() || inRoomArchive()) enterArchived();
       if (inRoomForm()) enterRoom();
@@ -316,7 +317,9 @@
   const inAgentInfo = () => inInfo() && !inAddFolder() && Boolean(opened()) && !isPosts(opened());
   // エージェント定義の一覧と編集の画面（&of=agent なら、チャンネルのエージェントの編集）
   const inDefs = () => ['defs', 'def'].includes(route().get('v'));
-  const inPanel = () => inFiles() || inScm() || inTerm() || inWeb() || inInfo() || inDefs() || inRoomForm() || inRoomArchive();
+  // 自分の画面（ステータス・名前とアイコン・利用枠・スタンプ）。#v=me
+  const inMe = () => route().get('v') === 'me';
+  const inPanel = () => inMe() || inFiles() || inScm() || inTerm() || inWeb() || inInfo() || inDefs() || inRoomForm() || inRoomArchive();
   // 上から読む画面（一覧）か。会話と違い、一番下に付けず、戻ったら前に見ていた所を出す
   const readsDown = () => !opened() || isView(opened());
   // 画面の中の移動は pushState で行い、履歴に何番目かを持たせる（書きかけを聞いて「やめる」を選んだとき、
@@ -710,6 +713,8 @@
   // タブの一番上の画面か（戻るを出さない）
   const atRoot = () => route().get('v') !== 'drafts' && (!opened() || opened() === 'view:inbox' || opened().startsWith('search:'));
   function drawTabs() {
+    // 「…」の顔に、取り込み中と離席の印を付ける
+    $('more').dataset.status = list ? list.me.status || '' : '';
     const now = atRoot() ? tabOf(route()) : tabNow();
     const shown = !inPanel();
     $('tabs').hidden = !shown;
@@ -1310,6 +1315,231 @@
     const files = el('div', 'rows');
     for (const row of personas) addRow(files, `p:${row.name}`, iconFace('file'), row.name, row.note, { persona: row.name });
     view.append(files);
+  }
+
+  // ---- 自分の画面 ----
+  // 検証と保存は Mac が行う（phone_me.rs）。
+  // me: { value: 届いた中身（まだなら null）, error, busy, name: 打っている名前, note, refused: { field, reason }, stamp: { data, url, name, meaning } }
+  let me = null;
+  const newStamp = () => ({ data: '', url: '', name: '', meaning: '' });
+  async function enterMe() {
+    if (!me) me = { value: null, error: '', busy: false, name: null, note: '', refused: null, stamp: newStamp() };
+    const mine = me;
+    render();
+    try {
+      mine.value = await call('me_open');
+      mine.error = '';
+    } catch (error) {
+      if (error.message !== 'offline') mine.error = failure(error);
+    }
+    if (inMe()) render();
+  }
+  async function meAct(kind, args, note, done = () => {}) {
+    if (me.busy) return;
+    Object.assign(me, { busy: true, note: '', refused: null });
+    render();
+    try {
+      const value = await call(`me_${kind}`, args);
+      if (value.state === 'done') { me.note = note; done(); }
+      else me.refused = { field: value.field || '', reason: value.reason || M.error_not_found };
+    } catch (error) {
+      me.refused = { field: '', reason: failure(error) };
+    }
+    me.busy = false;
+    if (inMe()) enterMe();
+  }
+  // 選んだ画像を、真ん中の正方形に切り抜いて小さくする（送る大きさを抑える。Mac の側でも同じ形に取り込み直す）
+  const PICTURE_PX = 256;
+  function pickPicture(use) {
+    const input = el('input');
+    input.type = 'file';
+    input.accept = 'image/*';
+    input.addEventListener('change', async () => {
+      const [chosen] = input.files;
+      if (!chosen) return;
+      const url = URL.createObjectURL(chosen);
+      try {
+        const image = new Image();
+        image.src = url;
+        await image.decode();
+        const side = Math.min(image.naturalWidth, image.naturalHeight);
+        const canvas = el('canvas');
+        canvas.width = canvas.height = PICTURE_PX;
+        canvas.getContext('2d').drawImage(image, (image.naturalWidth - side) / 2, (image.naturalHeight - side) / 2, side, side, 0, 0, PICTURE_PX, PICTURE_PX);
+        const made = canvas.toDataURL('image/png');
+        use(made.slice(made.indexOf(',') + 1), made);
+      } catch { window.alert(M.me_picture_failed); }
+      URL.revokeObjectURL(url);
+    });
+    input.click();
+  }
+  const meError = (view, field) => {
+    if (me.refused && me.refused.field === field) {
+      const node = el('p', 'field-error', me.refused.reason);
+      node.setAttribute('role', 'alert');
+      view.append(node);
+    }
+  };
+  function pickStatus(status) {
+    if (status !== 'busy') return meAct('status', { status, until: null }, '');
+    const now = Date.now();
+    const tomorrow = new Date(new Date(now).setHours(24, 0, 0, 0));
+    const ends = [[M.status_for_30m, new Date(now + 30 * 60000)], [M.status_for_1h, new Date(now + 60 * 60000)], [M.status_for_today, tomorrow], [M.status_no_end, null]];
+    return openSheet(M.status_busy, ends.map(([name, end]) => sheetRow('clock', name, () => meAct('status', { status, until: end && secsOf(end) }, ''))));
+  }
+  function renderMe(view) {
+    setTitle(M.me_title);
+    if (!me) return;
+    if (me.error) return view.append(el('p', 'lead', me.error));
+    if (!me.value) return;
+    const { value } = me;
+    const top = el('div', 'agent-top');
+    const about = el('div', 'agent-about');
+    const current = value.statuses.find(({ id }) => id === value.status);
+    about.append(el('h2', '', `@${value.name}`), el('p', 'row-sub', value.until ? M.status_until.replace('{status}', current.name).replace('{time}', momentText(value.until)) : current.name));
+    top.append(face('user', value.name, 'face large'), about);
+    view.append(top);
+    if (me.note) {
+      const note = el('p', 'field-note add-note', me.note);
+      note.setAttribute('role', 'status');
+      view.append(note);
+    }
+    meError(view, '');
+    meError(view, 'status');
+
+    view.append(el('h3', 'section-title', M.me_status));
+    const statuses = el('div', 'rows');
+    statuses.setAttribute('role', 'radiogroup');
+    statuses.setAttribute('aria-label', M.me_status);
+    for (const { id, name, hint } of value.statuses) {
+      const row = button('row agent-row act-row status-row', undefined, () => pickStatus(id));
+      row.setAttribute('role', 'radio');
+      row.setAttribute('aria-checked', String(id === value.status));
+      row.disabled = me.busy;
+      const text = el('span', 'row-text');
+      text.append(el('span', 'row-name', name), el('span', 'row-sub', hint));
+      row.append(el('span', `status-dot ${id}`), text);
+      if (id === value.status) row.append(icon('check'));
+      statuses.append(row);
+    }
+    view.append(statuses);
+
+    view.append(el('h3', 'section-title', M.me_profile));
+    const form = el('div', 'def-form');
+    const name = el('input', 'when-input me-name');
+    name.value = me.name === null ? value.name : me.name;
+    name.placeholder = value.default;
+    name.autocomplete = 'off';
+    name.autocapitalize = 'off';
+    name.spellcheck = false;
+    const save = iconButton('secondary', 'check', M.save, () => meAct('rename', { name: name.value }, M.me_saved, () => { me.name = null; }));
+    save.disabled = me.busy || name.value === value.name;
+    name.addEventListener('input', () => { me.name = name.value; save.disabled = me.busy || name.value === value.name; });
+    const wrap = el('label', 'field');
+    wrap.append(el('span', 'field-name', M.profile_name), name);
+    form.append(wrap);
+    if (me.refused && me.refused.field === 'name' && !me.stamp.data) meErrorAt(form);
+    form.append(el('p', 'field-note', M.profile_name_note_user.replace('{name}', value.default)), save);
+    const icons = el('div', 'field');
+    icons.append(el('span', 'field-name', M.profile_icon));
+    const grid = el('div', 'look-grid');
+    grid.setAttribute('role', 'group');
+    grid.setAttribute('aria-label', M.profile_icon);
+    grid.append(...value.icons.map(({ id, face: look }, index) => {
+      const node = button(`look${value.icon === id ? ' chosen' : ''}`, undefined, () => meAct('icon', { icon: id }, ''));
+      node.disabled = me.busy;
+      node.setAttribute('aria-pressed', String(value.icon === id));
+      node.setAttribute('aria-label', M.avatar_template.replace('{n}', index + 1));
+      const shown = el('span', 'face');
+      paint(shown, look || '');
+      node.append(shown);
+      return node;
+    }));
+    const tools = el('div', 'me-tools');
+    tools.append(
+      iconButton('tool-button', 'image', M.stamp_image, () => pickPicture((data) => meAct('picture', { data }, ''))),
+      iconButton('tool-button', 'undo', M.avatar_reset, () => meAct('icon', { icon: null }, '')),
+    );
+    icons.append(grid, tools);
+    form.append(icons);
+    meError(form, 'icon');
+    view.append(form);
+
+    if (value.usage.length) {
+      view.append(el('h3', 'section-title', M.usage_resume_section));
+      for (const account of value.usage) {
+        const card = el('section', 'card usage-card');
+        card.append(el('div', 'usage-name', account.name));
+        for (const limit of account.limits) {
+          const row = el('div', 'usage-row');
+          const head = el('div', 'usage-head');
+          head.append(el('span', '', limit.name), el('span', '', `${limit.percent}%`));
+          const meter = el('div', `usage-meter${limit.percent >= 100 ? ' full' : limit.percent >= 80 ? ' high' : ''}`);
+          meter.setAttribute('role', 'meter');
+          meter.setAttribute('aria-label', limit.name);
+          meter.setAttribute('aria-valuenow', limit.percent);
+          meter.setAttribute('aria-valuemin', 0);
+          meter.setAttribute('aria-valuemax', 100);
+          const fill = el('span');
+          fill.style.width = `${Math.min(100, limit.percent)}%`;
+          meter.append(fill);
+          row.append(head, meter);
+          if (limit.reset) row.append(el('div', 'usage-note', limit.reset));
+          card.append(row);
+        }
+        card.append(el('div', 'usage-note', account.note));
+        view.append(card);
+      }
+    }
+    stampSection(view, value);
+    return undefined;
+  }
+  function meErrorAt(view) {
+    const node = el('p', 'field-error', me.refused.reason);
+    node.setAttribute('role', 'alert');
+    view.append(node);
+  }
+  function stampSection(view, value) {
+    view.append(el('h3', 'section-title', M.stamps_title), el('p', 'field-note add-note', M.stamps_note));
+    const rows = el('div', 'rows');
+    for (const stamp of value.stamps) {
+      const row = el('div', 'row agent-row add-row');
+      const text = el('span', 'row-text');
+      text.append(el('span', 'row-name', stamp.name), el('span', 'row-sub', stamp.meaning));
+      const remove = iconButton('tool-button', 'trash', M.stamp_delete, () => { if (window.confirm(M.me_stamp_confirm.replace('{name}', stamp.name))) meAct('remove_stamp', { name: stamp.name }, ''); });
+      remove.disabled = me.busy;
+      remove.setAttribute('aria-label', `${M.stamp_delete}: ${stamp.name}`);
+      row.append(stampMark(stamp.name), text, remove);
+      rows.append(row);
+    }
+    view.append(rows);
+    const { stamp } = me;
+    const form = el('div', 'def-form');
+    form.append(el('span', 'field-name me-add-title', M.me_stamp_add));
+    const pick = iconButton('tool-button', 'image', M.stamp_image, () => pickPicture((data, url) => { Object.assign(stamp, { data, url }); if (inMe()) render(); }));
+    const shown = el('div', 'me-tools');
+    if (stamp.url) {
+      const image = el('span', 'stamp me-stamp');
+      paint(image, stamp.url);
+      shown.append(image);
+    }
+    shown.append(pick);
+    form.append(shown);
+    const add = iconButton('secondary', 'add', M.stamp_add_button, () => meAct('add_stamp', { name: stamp.name.trim(), meaning: stamp.meaning.trim(), data: stamp.data }, M.stamp_added.replace('{name}', stamp.name.trim()), () => { me.stamp = newStamp(); }));
+    const ready = () => { add.disabled = me.busy || !stamp.data || !stamp.name.trim(); };
+    for (const [key, label] of [['name', M.stamp_name], ['meaning', M.stamp_meaning]]) {
+      const input = el('input', `when-input me-stamp-${key}`);
+      input.value = stamp[key];
+      input.autocomplete = 'off';
+      input.addEventListener('input', () => { stamp[key] = input.value; ready(); });
+      const wrap = el('label', 'field');
+      wrap.append(el('span', 'field-name', label), input);
+      form.append(wrap);
+    }
+    if (me.refused && (me.refused.field === 'image' || (me.refused.field === 'name' && stamp.data))) meErrorAt(form);
+    ready();
+    form.append(add);
+    view.append(form);
   }
 
   // ---- 投稿 ----
@@ -5630,6 +5860,7 @@
     else if (inDefs()) (params.get('v') === 'def' ? renderDef : renderDefs)(view);
     else if (inRoomForm()) renderRoom(view);
     else if (inRoomArchive()) renderArchived(view);
+    else if (inMe()) renderMe(view);
     else if (params.get('v') === 'drafts') renderDrafts(view);
     else if (params.get('v') === 'agents') renderAgents(view);
     else if (params.get('v') === 'search') renderSearch(view);
@@ -5686,6 +5917,7 @@
     const shown = BAR_IDS.filter((id) => !$(id).hidden || (id === 'push' && Bar.pushBlocked(pushState)));
     const { menu } = narrow ? Bar.split(inner, !$('back').hidden, shown, pushState) : { menu: [] };
     for (const id of BAR_IDS) $(id).classList.toggle('over', menu.includes(id));
+    $('me').classList.toggle('over', narrow);
     $('logout').classList.toggle('over', narrow);
     $('more').hidden = !narrow;
     // ファイル・変更・ターミナル・ブラウザの画面では、題の頭にその絵を出す（ボタンは出ないので、どの画面にいるかが分かるように）
@@ -5838,6 +6070,7 @@
       else if (inTerm()) enterTerm();
       else if (inWeb()) enterWeb();
       else if (inDefs()) enterDefs();
+      else if (inMe()) enterMe();
       else if (inAdd()) enterAdd();
       else if (inArchived() || inRoomArchive()) enterArchived();
       else if (inRoomForm()) enterRoom();
@@ -6005,7 +6238,7 @@
     else if (params.has('at')) go({ v: 'channel' }, trailNow(), false, 'back');
     else if (inRoomForm() || inRoomArchive()) back({}, []);
     else if (inDefs()) back({ v: 'agents' });
-    else if (route().get('v') === 'drafts') back({}, []);
+    else if (route().get('v') === 'drafts' || inMe()) back({}, []);
     else goBack(key);
   });
   // 会話・場所から、開いて来た所へ戻る。来た道が分からなければ（通知から開いたなど）、スレッドはそのチャンネル、ほかはホームへ
@@ -6035,6 +6268,8 @@
   $('terminal').addEventListener('click', () => go({ a: opened(), t: '' }));
   $('web').append(icon('globe'), el('span', '', M.browser));
   $('web').addEventListener('click', () => go({ a: opened(), w: '' }));
+  $('me').append(icon('user'), el('span', '', M.me_title));
+  $('me').addEventListener('click', () => go({ v: 'me' }));
   $('logout').append(icon('logout'), el('span', '', M.logout));
   $('logout').addEventListener('click', async () => {
     forgetBacks();
@@ -6050,6 +6285,7 @@
   else if (inTerm()) enterTerm();
   else if (inWeb()) enterWeb();
   else if (inDefs()) enterDefs();
+  else if (inMe()) enterMe();
   else render();
   // 前のページが取り消しの途中で消えていれば、つながったら続ける
   readBacks();

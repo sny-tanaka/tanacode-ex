@@ -7,7 +7,9 @@
 - 不具合と要望は、まず [Issue](https://github.com/sny-tanaka/tanacode-ex/issues) へ書いてください。大きな変更は、作る前に Issue で相談してください。
 - 脆弱性は Issue ではなく、[SECURITY.md](SECURITY.md) の手順で報告してください。
 - PR は `develop` ブランチへ出してください。1 つの PR には 1 つの目的だけを入れます。
-- 出す前に `make check` と `cargo test` を通してください。プルリクエストでも、同じ物を GitHub Actions が macOS で流します。
+- 出す前に `make check` と `cargo test` を通してください。GitHub Actions の macOS の CI は普段の PR では動かないので、結果を待たずにマージできます。
+- CI が動くのはリリース PR（`Cargo.toml` の `version` を変える PR）だけです。リリース PR は CI が通ってからマージします。手順は[配る zip を作る](docs/release.md#リリース-pr)にあります。
+- リリース前に macOS で確かめたいときは、`gh workflow run ci.yml --ref <ブランチ>` で CI を手動で動かせます。
 - 画面を変えたときは、PR にスクリーンショットを付けてください。会話の中身・名前・パスなど、公開したくない物が写っていないかを確かめてください。
 
 個人で作っているため、返事に時間がかかることや、方針に合わない PR を取り込まないことがあります。

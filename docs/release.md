@@ -6,7 +6,27 @@
 
 ## GitHub Actions で公開する
 
-`Cargo.toml` の版を上げた物が `develop` に入ったら、`release` のワークフローを `develop` で起動します。
+### リリース PR
+
+macOS の CI（`make check` と `cargo test`）は、リリースの前にだけ動きます。
+
+1. 入れたい変更をすべて `develop` にマージしてから、`Cargo.toml` と `Cargo.lock` のバージョンを上げる PR を `develop` へ出します。これがリリース PR です。
+2. CI が動きます。`Cargo.toml` の `version` が変わる PR かどうかで見分けるので、ブランチの名前や題名は自由です。
+3. `check` が**成功**になったらマージします。「スキップ」はテストしていないという意味です。リリース PR でスキップになっていたら、`version` が変わっているかを確かめてください。
+
+失敗したときは、直しを別の PR で `develop` に入れてからリリース PR に取り込むか、リリース PR に直接入れます。どちらでも CI がもう一度動きます。
+
+リリース PR をマージしてから公開するまでの間に別の PR を入れたら、その変更は CI を通っていません。公開の前に `develop` で CI を手動で動かし、成功を確かめてください。
+
+```sh
+gh workflow run ci.yml --ref develop
+```
+
+普段の PR と `develop` への push では動かないので、macOS だけで起きる不具合はリリース PR でまとめて見つかります。キャッシュは 7 日使わないと消えます。無いときは 25〜35 分ほどかかる見込みです。
+
+### 公開
+
+リリース PR が `develop` に入ったら、`release` のワークフローを `develop` で起動します。
 
 ```sh
 gh workflow run release.yml --ref develop -f version=X.Y.Z -f dry_run=true    # 試し。公開しない

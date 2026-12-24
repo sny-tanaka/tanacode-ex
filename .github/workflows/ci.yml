@@ -1,30 +1,69 @@
-# プルリクエストと develop への push で、make check と cargo test を流す。
+# リリース PR（Cargo.toml の version を変えるプルリクエスト）でだけ、macOS で make check と cargo test を動かす。
+# - 普段のプルリクエストと develop への push では動かさない。途中で確かめたいときは手動で動かす
+#   （gh workflow run ci.yml --ref <ブランチ>）。
+# - リリース PR かどうかは、ブランチの名前や題名ではなく version の変化で見分ける。release.yml は公開済みのバージョンでは
+#   止まるので、リリースするには必ず version を変えることになり、付け忘れで CI を通らないことがない。
 # - アプリは macOS 専用で、make check も macOS のコードを見るので、macOS のランナーだけで動かす。
 # - リポジトリが public のときだけ動く。public なら標準のランナーは無料で、非公開だと macOS は 1 分ごとに料金がかかるため。
 #   条件に合わない job はランナーに送られず、「飛ばした」になる（必須の確かめとしては成功の扱い）。
 # - fork からのプルリクエストでも動くので、secrets は使わず、権限は読むだけにする。pull_request_target は使わない
 #   （fork のコードを、書き込みの権限や secrets のある所で動かすことになるため）。
-# - 文書だけの変更でも飛ばさない。README・docs の中身と照らすテストがあるため。
 name: ci
 
 on:
   pull_request:
-  push:
-    branches: [develop]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
-# 同じプルリクエストに新しい push が来たら、前の分をやめる。develop では、動いている回はキャッシュを残すために最後まで
-# 流す。その間に続けて push が来ると、待っている回は新しい物に置き換わって取り消される（最後の push の分は必ず流れる）。
+# 同じプルリクエストに新しい push が来たら、前の分をやめる。手動で動かした回は最後まで続ける。
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # リリース PR かどうかを、マージ先とマージした結果の version を比べて決める。数秒で終わり、macOS のランナーは使わない。
+  version:
+    if: github.event_name == 'pull_request' && github.event.repository.visibility == 'public'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      changed: ${{ steps.compare.outputs.changed }}
+    steps:
+      # プルリクエストではマージした結果のコミットを取り出すので、1 つ目の親（HEAD^1）がマージ先になる。
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: version が変わるか確かめる
+        id: compare
+        shell: bash
+        run: |
+          # 読み方は release.yml と同じにする。
+          version() { git show "$1:Cargo.toml" | awk -F '"' '/^version = / { print $2; exit }'; }
+          before="$(version HEAD^1)"
+          after="$(version HEAD)"
+          if [ -z "$before" ] || [ -z "$after" ]; then
+            echo "::error::Cargo.toml の version を読めません"
+            exit 1
+          fi
+          if [ "$before" = "$after" ]; then
+            echo "version は $after のままなので、macOS の確かめは飛ばします"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "version が $before から $after に変わるので、macOS で確かめます"
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
   # develop のルールセットが、この名前を必須の確かめに指す。変えるときは、ルールセットも変える。
   check:
-    if: github.event.repository.visibility == 'public'
+    needs: version
+    # 飛ばすのは、version が変わらないと分かったときだけ。上の job が失敗したら、見落とさないように動かす。
+    # !cancelled() が無いと、上の job を飛ばす手動の回や失敗した回で、この job まで飛ばされる。
+    if: >-
+      !cancelled() && github.event.repository.visibility == 'public' &&
+      (github.event_name == 'workflow_dispatch' || needs.version.outputs.changed != 'false')
     # macos-latest は中身が自動で変わるので、版で決めて手で上げる。Rust・cmake・ninja は、はじめから入っている。
     runs-on: macos-26
     # キャッシュが無いときで 25〜35 分の見込み。
@@ -45,11 +84,12 @@ jobs:
           cargo --version
           cmake --version
           ninja --version
-      # 依存のビルドと、ビルドの中で取ってくる CEF（約 200MB）。保存は develop の push のときだけにし、プルリクエストは
+      # 依存のビルドと、ビルドの中で取ってくる CEF（約 200MB）。保存は develop で手動で動かしたときだけにし、プルリクエストは
       # 読むだけにする（プルリクエストで作った物は、ほかのプルリクエストから読めず、上限の 10GB を使うだけ）。
+      # 7 日使わないと消えるので、リリース PR はキャッシュ無しになることが多い。
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.event_name == 'push' }}
+          save-if: ${{ github.ref == 'refs/heads/develop' }}
       # Cargo.toml と Cargo.lock のずれ。make check の中の cargo は、ずれていると Cargo.lock を黙って直すので、その前に見る。
       - name: Cargo.lock が合っているか確かめる
         run: cargo metadata --locked --format-version 1 > /dev/null

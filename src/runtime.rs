@@ -7237,7 +7237,7 @@ mod tests {
     async fn 中止の合図は先に送っても届く() {
         let (handle, mut token) = cancel_pair();
         handle.cancel();
-        tokio::time::timeout(std::time::Duration::from_secs(1), token.cancelled())
+        tokio::time::timeout(crate::test_wait::LIMIT, token.cancelled())
             .await
             .expect("中止が届きません");
     }
@@ -11675,11 +11675,17 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         let added = tempfile::tempdir().unwrap();
         env.workspace = dir.path().to_path_buf();
         env.added_folders = vec![added.path().to_path_buf()];
+        // 前処理は、始まったことを `begun` に書き、`go` ができるまで終わらない。
+        let [begun, go] = ["begun", "go"].map(|name| dir.path().join(name));
         let skill = write_added_skill(
             &env,
             "slow",
             "description: 遅い\nallowed-tools: Bash(sh *)",
-            "!`sh -c 'sleep 1; echo done'`",
+            &format!(
+                "!`sh -c 'touch {}; while [ ! -e {} ]; do sleep 0.05; done; echo done'`",
+                begun.display(),
+                go.display()
+            ),
         );
         // スキルの確認は「今後は聞かない」で答えてある（この試しは区切りを見る）。
         env.permissions
@@ -11699,13 +11705,21 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         let mut history = Vec::new();
         let mut session = None;
         let watch = async {
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            for _ in crate::test_wait::tries() {
+                if begun.exists() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            assert!(begun.exists(), "前処理が始まらない");
             handle.pause();
-            let started = tokio::time::Instant::now();
+            let short = std::time::Duration::from_millis(300);
+            let early = tokio::time::timeout(short, boundary.reached()).await;
+            std::fs::write(&go, "").unwrap();
             boundary.reached().await;
-            started.elapsed()
+            early.is_ok()
         };
-        let (result, waited) = tokio::join!(
+        let (result, early) = tokio::join!(
             super::drive(
                 &env,
                 &connection,
@@ -11718,10 +11732,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             watch
         );
         result.unwrap();
-        assert!(
-            waited >= std::time::Duration::from_millis(600),
-            "{waited:?}"
-        );
+        assert!(!early, "前処理の途中で区切りになった");
         assert!(
             matches!(&history[0], Message::Skill { name, prompt } if name == "slow" && prompt.contains("done"))
         );
@@ -15188,7 +15199,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"見まし�
                 let mark = mark.clone();
                 let handle = handle.clone();
                 tokio::spawn(async move {
-                    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                    let until = std::time::Instant::now() + crate::test_wait::LIMIT;
                     while !mark.exists() && std::time::Instant::now() < until {
                         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                     }
@@ -15200,7 +15211,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"見まし�
             Cancel::WhenExists(ref mark) | Cancel::TwiceWhenExists(ref mark) => {
                 // 時間で決め打ちすると、重いときは相手が進む前に止めてしまう。印ができるのを上限つきで待つ。
                 // 印を置く前に会話が終わったら（CLI が失敗したなど）待ちを抜け、届いた出来事を失敗の文に出す。
-                let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                let until = std::time::Instant::now() + crate::test_wait::LIMIT;
                 while !mark.exists() && !session.is_finished() {
                     assert!(
                         std::time::Instant::now() < until,
@@ -17161,7 +17172,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"done","ses
         };
         // 人の依頼が、スマホのターンの途中に CLI に届いてから、そのターンを進める。
         let queued = cli.path().join("queued");
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let until = std::time::Instant::now() + crate::test_wait::LIMIT;
         while !queued.exists() {
             assert!(
                 std::time::Instant::now() < until,
@@ -17245,7 +17256,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"done","ses
         } else {
             "queued"
         };
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let until = std::time::Instant::now() + crate::test_wait::LIMIT;
         while !cli.path().join(waited).exists() {
             assert!(
                 std::time::Instant::now() < until,
@@ -17331,7 +17342,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"done","ses
     /// 依頼が立ち上げたままの CLI を置き場から取り出すまで待つ（上限つき。取り出したら、依頼の始めの待ちに入っている）。
     #[cfg(unix)]
     async fn wait_taken(slot: &provider::LiveSlot) {
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let until = std::time::Instant::now() + crate::test_wait::LIMIT;
         while slot.is_open() {
             assert!(
                 std::time::Instant::now() < until,
@@ -17413,7 +17424,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"done","ses
     /// 読み手が、スマホのターンの引き取りを頼むまで待つ（上限つき）。
     #[cfg(unix)]
     async fn wait_remote(slot: &provider::LiveSlot) {
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let until = std::time::Instant::now() + crate::test_wait::LIMIT;
         while slot.waiting_remote().is_none() {
             assert!(std::time::Instant::now() < until, "引き取りを頼んでいない");
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -17576,7 +17587,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"done","ses
         let wait_requests = |count: usize| {
             let path = cli.path().to_path_buf();
             async move {
-                let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                let until = std::time::Instant::now() + crate::test_wait::LIMIT;
                 loop {
                     let lines: Vec<serde_json::Value> = recorded(&path, "remote.txt")
                         .lines()
@@ -17632,7 +17643,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"done","ses
         .await;
         assert!(matches!(run.events.last(), Some(UiEvent::Finished)));
         // 頼み直しの答えは、依頼が終わったあとに届くこともある（上限つきで待つ）。
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let until = std::time::Instant::now() + crate::test_wait::LIMIT;
         while slot.remote_session_id().as_deref() != Some("bridge-1") {
             assert!(
                 std::time::Instant::now() < until,
@@ -17826,7 +17837,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"done","ses
     /// 偽の CLI が起動の印（runs.txt の行）を `count` 行書くまで、上限つきで待つ（起こしたすぐあとは、まだ書いていない）。
     #[cfg(unix)]
     async fn wait_launches(cli: &Path, count: usize) {
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let until = std::time::Instant::now() + crate::test_wait::LIMIT;
         while recorded(cli, "runs.txt").lines().count() < count {
             assert!(
                 std::time::Instant::now() < until,
@@ -18691,7 +18702,7 @@ echo exit >> "$dir/log.txt"
             let slot = slot.clone();
             let marks = cli.path().to_path_buf();
             tokio::spawn(async move {
-                let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                let until = std::time::Instant::now() + crate::test_wait::LIMIT;
                 while !marks.join("waiting").exists() && std::time::Instant::now() < until {
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 }
@@ -19049,7 +19060,7 @@ sleep 30
             let slot = slot.clone();
             let marks = cli.path().to_path_buf();
             tokio::spawn(async move {
-                let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                let until = std::time::Instant::now() + crate::test_wait::LIMIT;
                 while !marks.join("waiting").exists() && std::time::Instant::now() < until {
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 }
@@ -19132,7 +19143,7 @@ sleep 30
         assert_eq!(provider_session(&paused), None);
         assert!(!slot.is_open());
         // CLI はすぐ止めた（書き続けていない）。
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let until = std::time::Instant::now() + crate::test_wait::LIMIT;
         let mut before = recorded(cli.path(), "late.txt").len();
         loop {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -19492,7 +19503,7 @@ wait
             .collect();
         assert_eq!(pids.len(), 2, "シェルと子の pid が残っていません");
         // 止まるまで、上限つきで待つ。
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let until = std::time::Instant::now() + crate::test_wait::LIMIT;
         for pid in pids {
             while !process_stopped(pid) {
                 assert!(
@@ -19625,12 +19636,9 @@ sleep 30
         );
         // もう一度合図を出すと、最後のツールが終わってから少し待って区切りになる。
         handle.pause();
-        tokio::time::timeout(
-            TOOL_RESULT_SETTLE + std::time::Duration::from_secs(2),
-            boundary.reached(),
-        )
-        .await
-        .expect("区切りになりません");
+        tokio::time::timeout(crate::test_wait::LIMIT, boundary.reached())
+            .await
+            .expect("区切りになりません");
         // すぐ止める合図のあとは、区切りで止める合図を出しても変わらない。
         handle.cancel();
         handle.pause();

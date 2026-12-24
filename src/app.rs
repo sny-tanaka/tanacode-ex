@@ -36038,12 +36038,12 @@ mod tests {
         std::fs::write(&project, "{}").unwrap();
         let mut app = empty_app(false, dir.path());
         let ctx = egui::Context::default();
-        // 裏で読むので、届くまで（最大 5 秒）同じ時刻で聞き直す。
+        // 裏で読むので、届くまで同じ時刻で聞き直す。
         let settle = |app: &mut TanacodeApp, now: f64, want: usize| {
             let started = std::time::Instant::now();
             loop {
                 let files = app.claude_settings_files(&ctx, now);
-                if files.len() == want || started.elapsed() > std::time::Duration::from_secs(5) {
+                if files.len() == want || started.elapsed() > crate::test_wait::LIMIT {
                     return files;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -46612,7 +46612,7 @@ mod tests {
 
     /// 投稿のパスの確かめ（裏の糸）が終わるまで描く。
     fn settle_paths(harness: &mut Harness<'static, TanacodeApp>) {
-        let limit = std::time::Instant::now() + Duration::from_secs(10);
+        let limit = std::time::Instant::now() + crate::test_wait::LIMIT;
         harness.run_steps(2);
         while !harness.state().post_files.borrow().idle() {
             assert!(
@@ -46808,7 +46808,7 @@ mod tests {
             .state_mut()
             .scm
             .discard_for_test(&ctx, &root, "src/new.rs");
-        let limit = std::time::Instant::now() + Duration::from_secs(10);
+        let limit = std::time::Instant::now() + crate::test_wait::LIMIT;
         while linked(&mut harness) != [new.clone()] {
             assert!(std::time::Instant::now() < limit, "リンクに戻らない");
             std::thread::sleep(Duration::from_millis(5));
@@ -53534,6 +53534,13 @@ mod tests {
             // 押すまでの間に消えたら、開かずに知らせる。
             let spot = hand_spots(&mut harness, "src/main.rs:1")[0];
             harness.state_mut().editor.close_all();
+            if place == "一対一" {
+                // 1 対 1 は 3 秒ごとに確かめ直し、無いファイルはリンクでなくなる。ここで見たいのは確かめ直す前の
+                // 一押しなので、確かめたばかりにする（画面ができるまでのコマ数は、裏の糸の速さで変わる）。
+                let now = harness.ctx.input(|input| input.time);
+                let (_, checked_at) = harness.state_mut().agents[0].file_links.as_mut().unwrap();
+                *checked_at = now;
+            }
             std::fs::remove_file(&path).unwrap();
             click_at(&mut harness, spot);
             let app = harness.state();
@@ -53543,6 +53550,11 @@ mod tests {
                 texts.iter().any(|toast| toast.contains("main.rs")),
                 "{place} {texts:?}"
             );
+            if place == "一対一" {
+                // 確かめ直したら、もうリンクではない。
+                harness.run_steps(13);
+                assert!(hand_spots(&mut harness, "src/main.rs:1").is_empty());
+            }
         }
     }
 
@@ -65809,14 +65821,12 @@ mod tests {
         std::fs::write(dir.join(format!("{id}.jsonl")), text.join("\n")).unwrap();
     }
 
-    /// 裏の糸の結果が届くまで（最大 5 秒）受け取り直します。
+    /// 裏の糸の結果が届くまで受け取り直します。
     fn settle_import(app: &mut TanacodeApp, done: impl Fn(&TanacodeApp) -> bool) {
-        let started = std::time::Instant::now();
-        while !done(app) && started.elapsed() < std::time::Duration::from_secs(5) {
-            std::thread::sleep(std::time::Duration::from_millis(10));
+        crate::test_wait::until("取り込みの結果が届く", || {
             app.finish_imports();
-        }
-        assert!(done(app), "取り込みの結果が届かない");
+            done(app)
+        });
     }
 
     #[test]
@@ -67859,26 +67869,21 @@ mod tests {
         app.create_channel_with(&draft).unwrap()
     }
 
-    /// 裏で消しているチャンネルが無くなるまで、結果を受け取ります（最大 5 秒）。
+    /// 裏で消しているチャンネルが無くなるまで、結果を受け取ります。
     fn settle_deletes(app: &mut TanacodeApp) {
-        let started = std::time::Instant::now();
-        while !app.deleting.is_empty() && started.elapsed() < Duration::from_secs(5) {
-            std::thread::sleep(Duration::from_millis(10));
+        crate::test_wait::until("裏の削除が終わる", || {
             app.finish_archive_deletes();
-        }
-        assert!(app.deleting.is_empty(), "裏の削除が終わらない");
+            app.deleting.is_empty()
+        });
     }
 
-    /// 設定の画面の見通しを、裏の数え直しが届くまで待って返します（最大 5 秒）。
+    /// 設定の画面の見通しを、裏の数え直しが届くまで待って返します。
     fn settle_preview(app: &mut TanacodeApp, now: f64) -> crate::archive_retention::Preview {
-        let started = std::time::Instant::now();
-        loop {
-            let preview = app.prune_preview(now);
-            if app.prune_preview.loading.is_none() || started.elapsed() > Duration::from_secs(5) {
-                return preview;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        crate::test_wait::until("裏の数え直しが届く", || {
+            app.prune_preview(now);
+            app.prune_preview.loading.is_none()
+        });
+        app.prune_preview(now)
     }
 
     #[test]

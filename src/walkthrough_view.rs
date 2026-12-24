@@ -130,12 +130,7 @@ impl WalkView {
     fn diff_of(&mut self, root: &Path, step: &Step) -> Option<&Patch> {
         let key = (step.path.clone(), step.start, step.end);
         if self.diff.as_ref().is_none_or(|(known, _)| *known != key) {
-            let info = crate::git::repo_info(root);
-            let patch = crate::git::branch_base(root, &info).map(|base| {
-                let (before, after) =
-                    crate::git::branch_diff_sides(root, &base.merge_base, &step.path);
-                hunks_in(&crate::diff::unified(&before, &after), step.start, step.end)
-            });
+            let patch = step_diff(root, step);
             self.diff = Some((key, patch));
         }
         self.diff.as_ref().and_then(|(_, patch)| patch.as_ref())
@@ -337,6 +332,15 @@ pub(crate) fn band(ui: &mut Ui, text: &str, open: &str) -> bool {
             )],
         )
         .is_some()
+}
+
+/// ステップの範囲に重なる、ブランチの差分（基点が無ければ `None`）。Mac の吹き出しと、スマホの画面で使います。
+pub(crate) fn step_diff(root: &Path, step: &Step) -> Option<Patch> {
+    let info = crate::git::repo_info(root);
+    crate::git::branch_base(root, &info).map(|base| {
+        let (before, after) = crate::git::branch_diff_sides(root, &base.merge_base, &step.path);
+        hunks_in(&crate::diff::unified(&before, &after), step.start, step.end)
+    })
 }
 
 /// 差分のうち、作業ツリーの側で `start`〜`end` 行に重なるかたまりだけ。

@@ -240,7 +240,7 @@ fn read_body(path: &Path, pdf: PageBackend) -> Body {
 }
 
 /// ディスクの今の中身（文字として読めるときだけ）。
-fn read_text(path: &Path) -> Option<String> {
+pub(crate) fn read_text(path: &Path) -> Option<String> {
     std::fs::read(path)
         .ok()
         .and_then(|bytes| String::from_utf8(bytes).ok())

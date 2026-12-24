@@ -175,6 +175,7 @@ impl TanacodeApp {
             "online": online,
             "exports": !agent.items.is_empty(),
             "tasks": tasks,
+            "walk": self.phone_code_head(index)["walk"],
             "folders": agent
                 .added_folders
                 .iter()

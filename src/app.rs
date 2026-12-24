@@ -25388,6 +25388,7 @@ impl TanacodeApp {
             Command::Talk(request) => self.answer_talk_request(&request, now),
             Command::Me(request) => self.answer_me_request(&request, now),
             Command::Memo(request) => self.answer_memo_request(&request),
+            Command::Code(request) => self.answer_code_request(&request, now),
             Command::Permission { agent, id, reply } => {
                 let Some(index) = find(&self.agents, &agent) else {
                     return;
@@ -25822,7 +25823,11 @@ impl TanacodeApp {
             "scheduled": self.phone_scheduled_messages(&agent.key),
         });
         if let (Some(index), Some(head)) = (self.agent_index(&agent.key), head.as_object_mut()) {
-            for more in [self.queue_for_phone(index), self.phone_talk_head(index)] {
+            for more in [
+                self.queue_for_phone(index),
+                self.phone_talk_head(index),
+                self.phone_code_head(index),
+            ] {
                 if let serde_json::Value::Object(more) = more {
                     head.extend(more);
                 }
@@ -60942,6 +60947,96 @@ mod tests {
     }
 
     #[test]
+    fn スマホから行にコメントして送り_ウォークスルーを進められる() {
+        use crate::walkthrough::{Mover, Step, View, Walkthrough};
+        use serde_json::json;
+        let dir = workspace();
+        std::fs::write(dir.path().join("tax.ts"), "a\nb\nc\nd\ne\nf\n").unwrap();
+        let mut app = ollama_app(dir.path());
+        let key = app.agent().key.clone();
+        let ask = |app: &mut TanacodeApp, kind: &str, more: serde_json::Value| {
+            let mut message = more;
+            message["kind"] = kind.into();
+            message["agent"] = app.agent().key.clone().into();
+            phone_screen(app, message)
+        };
+        let done = json!({ "state": "done" });
+        let comment = json!({ "path": "tax.ts", "start": 2, "end": 3, "text": "名前を変更する" });
+        assert_eq!(ask(&mut app, "code_comment", comment.clone()), done);
+        assert_eq!(app.review_comments[&key][0].quote, "b\nc");
+        // 開いたあとに短くなったファイルと、作業フォルダの外は断る
+        let mut past = comment.clone();
+        past["end"] = 99.into();
+        assert_eq!(ask(&mut app, "code_comment", past)["state"], "refused");
+        let mut outside = comment;
+        outside["path"] = "../tax.ts".into();
+        assert_eq!(ask(&mut app, "code_comment", outside)["state"], "refused");
+        phone_opens(&app, &key);
+        let shown = |app: &mut TanacodeApp, now: f64| {
+            app.sync_remote_app(now);
+            remote_conversation_json(app, &key)
+        };
+        assert_eq!(
+            shown(&mut app, 100.0)["reviews"],
+            json!([{ "place": "tax.ts:2-3", "text": "名前を変更する" }])
+        );
+        // 見えていた物と違えば消さない
+        let other = json!({ "row": 0, "place": "tax.ts:2", "text": "名前を変更する" });
+        assert_eq!(ask(&mut app, "code_uncomment", other)["state"], "gone");
+        // 文が無くても、コメントだけを送れる。送ったら一覧から外れる
+        let sent = app.send_from_phone(0, ("", None), &[], 0.0);
+        assert!(
+            !matches!(sent, crate::remote_app::SendOutcome::Refused { .. }),
+            "{sent:?}"
+        );
+        assert!(app.review_comments[&key].is_empty());
+        let ChatItem::User(text) = &app.agents[0].items[0] else {
+            panic!("依頼が出ていない");
+        };
+        assert!(text.contains("tax.ts:2-3") && text.contains("名前を変更する"));
+        let sent = app.send_from_phone(0, ("", None), &[], 0.0);
+        assert!(matches!(
+            sent,
+            crate::remote_app::SendOutcome::Refused { .. }
+        ));
+
+        let step = |title: &str, start: usize| Step {
+            path: "tax.ts".to_owned(),
+            start,
+            end: start,
+            title: title.to_owned(),
+            body: "説明".to_owned(),
+            view: View::File,
+        };
+        app.walkthroughs.set(
+            &key,
+            Walkthrough {
+                title: "税率".to_owned(),
+                steps: vec![step("一", 1), step("二", 5)],
+                open: true,
+                current: 0,
+                aside: None,
+                visited: vec![0],
+                moved_by: Mover::Agent,
+                seq: 1,
+                shown: None,
+            },
+        );
+        let walk = ask(&mut app, "code_walk", json!({}));
+        assert_eq!(
+            (&walk["title"], &walk["current"]),
+            (&json!("税率"), &json!(0))
+        );
+        let walk = ask(&mut app, "code_walk_go", json!({ "step": 1 }));
+        assert_eq!(walk["step"]["from"], 2);
+        assert_eq!(walk["step"]["lines"], json!(["b", "c", "d", "e", "f"]));
+        assert_eq!(app.walkthroughs.get(&key).unwrap().current, 1);
+        assert_eq!(shown(&mut app, 200.0)["walk"]["current"], 1);
+        assert_eq!(ask(&mut app, "code_walk_close", json!({})), done);
+        assert_eq!(shown(&mut app, 300.0)["walk"]["open"], false);
+    }
+
+    #[test]
     fn スマホの会話にやることとタスクが出て_タスクを停止できる() {
         use crate::background::JobState;
         use serde_json::json;
@@ -69243,6 +69338,8 @@ mod phone_channels;
 #[path = "phone_definitions.rs"]
 mod phone_definitions;
 
+#[path = "phone_code.rs"]
+mod phone_code;
 /// スマホの「自分」の画面。
 #[path = "phone_me.rs"]
 mod phone_me;

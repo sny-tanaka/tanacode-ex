@@ -186,6 +186,8 @@
       if (inRoomForm()) enterRoom();
       if (inAddFolder()) enterAddFolder();
       if (inMemo()) enterMemo();
+      if (inFind()) enterFind();
+      if (inWalk()) enterWalk();
       if (inAgentInfo()) enterAgentInfo();
       // プッシュ通知の購読を Mac に送り直す（画面を開いたあと、はじめてつながったとき）
       syncPush();
@@ -315,14 +317,18 @@
   const inRoomForm = () => route().get('v') === 'channel' || route().get('i') === 'edit';
   // アーカイブしたチャンネルの画面。#v=archived
   const inRoomArchive = () => route().get('v') === 'archived';
+  // 作業フォルダの検索。#a=<場所の鍵>&find=
+  const inFind = () => route().has('find');
+  // ウォークスルー。#a=<エージェントの鍵>&i=walk
+  const inWalk = () => route().get('i') === 'walk';
   // チャンネルの概要・エージェントのメモ（&i=memo）と、コンテキストの内訳（&i=context）
   const inMemo = () => ['memo', 'context'].includes(route().get('i'));
-  const inAgentInfo = () => inInfo() && !inAddFolder() && !inMemo() && Boolean(opened()) && !isPosts(opened());
+  const inAgentInfo = () => inInfo() && !inAddFolder() && !inMemo() && !inWalk() && Boolean(opened()) && !isPosts(opened());
   // エージェント定義の一覧と編集の画面（&of=agent なら、チャンネルのエージェントの編集）
   const inDefs = () => ['defs', 'def'].includes(route().get('v'));
   // 自分の画面（ステータス・名前とアイコン・利用枠・スタンプ）。#v=me
   const inMe = () => route().get('v') === 'me';
-  const inPanel = () => inMe() || inFiles() || inScm() || inTerm() || inWeb() || inInfo() || inDefs() || inRoomForm() || inRoomArchive();
+  const inPanel = () => inMe() || inFind() || inFiles() || inScm() || inTerm() || inWeb() || inInfo() || inDefs() || inRoomForm() || inRoomArchive();
   // 上から読む画面（一覧）か。会話と違い、一番下に付けず、戻ったら前に見ていた所を出す
   const readsDown = () => !opened() || isView(opened());
   // 画面の中の移動は pushState で行い、履歴に何番目かを持たせる（書きかけを聞いて「やめる」を選んだとき、
@@ -947,6 +953,7 @@
       listRow({ lead: iconFace('memo'), name: M.tab_memo, sub: M.memo_agent_note, to: { a: key, i: 'memo' }, tag: icon('chevron'), className: 'agent-row' }),
       listRow({ lead: iconFace('context'), name: M.tab_context, sub: info.context, to: { a: key, i: 'context' }, tag: icon('chevron'), className: 'agent-row' }),
     );
+    if (info.walk) notes.append(listRow({ lead: iconFace('play'), name: M.walk_title, sub: info.walk.title || info.walk.place, to: { a: key, i: 'walk' }, tag: icon('chevron'), className: 'agent-row' }));
     view.append(el('h3', 'section-title', M.memo_section), notes);
     if (info.tasks.length) {
       view.append(el('h3', 'section-title', M.task_tray_title));
@@ -2690,7 +2697,7 @@
     shell.stop.setAttribute('aria-label', label);
     shell.submit.disabled = !sendable(c) || scheduling.has(c.key);
     // 書いた物があるときだけ出す
-    shell.schedule.hidden = !sendable(c) || Boolean(editing);
+    shell.schedule.hidden = !sendable(c) || Boolean(editing) || !(attachedOf(c.key).length || shell.input.value.trim());
     shell.schedule.disabled = !canSchedule(c) || scheduling.has(c.key);
   }
 
@@ -3112,7 +3119,7 @@
     drawComposer();
     let value;
     try {
-      value = await call('send', { agent: key, token: request.token, text: request.text, files: attachedOf(key).map((entry) => entry.file), quote: quoted.has(key) ? quoted.get(key).id : null, quote_part: (quoted.get(key) || {}).part || null, ask });
+      value = await call('send', { agent: key, token: request.token, text: request.text, files: attachedOf(key).map((entry) => entry.file), quote: quoted.has(key) ? quoted.get(key).id : null, quote_part: (quoted.get(key) || {}).part || null, reviews: Boolean(conversation && conversation.key === key && (conversation.reviews || []).length), ask });
     } catch (error) {
       // 切れたときは onclose が進める。待つ間に手放した依頼の返事は見ない
       if (error.message !== 'offline' && outbox.get(key) === request) releaseRequest(key, failure(error));
@@ -4167,7 +4174,7 @@
 
   // 送れるか（送っている途中の依頼が無い・文かファイルがある。作業中でもよい。添付を送り終えていなければ、終わるまでためる）
   const sendable = (c) => Boolean(c && shell && shell.key === c.key && !outbox.has(c.key)
-    && (editing ? !editing.saving && shell.input.value.trim() : attachedOf(c.key).length || shell.input.value.trim()));
+    && (editing ? !editing.saving && shell.input.value.trim() : attachedOf(c.key).length || (c.reviews || []).length || shell.input.value.trim()));
 
   // 入力欄: ファイルの札（名前と ×。Mac へ送っている間はその様子）と、依頼を送っている様子
   function drawComposer() {
@@ -4453,7 +4460,7 @@
 
   // 確認・質問・人を待っている頼み・「続ける」の帯・順番待ちのカードを、変わったときだけ作り直す（並びはこの順で、入力欄の上）。
   // owner はカードが持つ物（質問の答えかけ）で、替わったら中身の印が同じでも作り直す（捨てた答えかけを持ち続けない）
-  const ASK_ORDER = ['permission', 'question', 'waits', 'scheduled', 'todos', 'tasks', 'offer', 'queue'];
+  const ASK_ORDER = ['permission', 'question', 'waits', 'scheduled', 'walk', 'todos', 'tasks', 'reviews', 'offer', 'queue'];
   function setAsk(name, sig, make, owner = null) {
     const current = shell.asks[name];
     if (current && current.sig === sig && current.owner === owner) return;
@@ -4572,7 +4579,9 @@
     setAsk('question', c.question ? JSON.stringify([c.question, answers.map((answer) => answer.picked)]) : null, () => questionCard(c.question, answers, (picked) => send({ type: 'question', agent: c.key, id: c.question.id, answers: picked })), answers);
     renderAsks(c);
     setAsk('scheduled', (c.scheduled || []).length ? JSON.stringify([c.scheduled, dayMark(Date.now() / 1000)]) : null, () => scheduleCard(c));
-    const { todos = [], tasks = [] } = c;
+    const { todos = [], tasks = [], reviews = [], walk: walking } = c;
+    setAsk('walk', walking && walking.open ? JSON.stringify(walking) : null, () => walkCard(c.key, walking));
+    setAsk('reviews', reviews.length ? JSON.stringify(reviews) : null, () => reviewCard(c.key, reviews));
     setAsk('todos', todos.length ? JSON.stringify(todos) : null, () => todoCard(todos));
     setAsk('tasks', tasks.length ? JSON.stringify(tasks) : null, () => taskCard(c.key, tasks));
     renderQueue(c);
@@ -4755,6 +4764,7 @@
     if (!folder.entries) return;
     if (folder.dir) view.append(el('div', 'file-path', folder.dir));
     const tools = el('div', 'file-tools');
+    if (!folder.dir) tools.append(iconButton('tool-button', 'search', M.tab_search, () => go({ a: folder.key, find: '' })));
     tools.append(
       iconButton('tool-button', 'file', M.file_new_file, () => createEntry(false)),
       iconButton('tool-button', 'folder', M.file_new_folder, () => createEntry(true)),
@@ -4874,6 +4884,18 @@
         render();
       }));
     }
+    if (!file.editing && MARKDOWN.test(file.path)) {
+      const preview = iconButton(file.preview ? 'tool-button chosen' : 'tool-button', 'file', M.editor_preview, () => { file.preview = !file.preview; file.comment = null; render(); });
+      preview.setAttribute('aria-pressed', String(Boolean(file.preview)));
+      tools.append(preview);
+    }
+    // 行へのコメントは、そのエージェントへの次の依頼に添える（チャンネルの画面には送り先が無いので出さない）
+    const comments = !file.editing && !file.preview && !isPosts(file.key);
+    if (comments) {
+      const add = iconButton(file.comment ? 'tool-button chosen' : 'tool-button', 'chat', M.code_comment, () => { file.comment = file.comment ? null : { start: 0, end: 0, text: '' }; render(); });
+      add.setAttribute('aria-pressed', String(Boolean(file.comment)));
+      tools.append(add);
+    }
     // 名前を変える・ゴミ箱は、編集中にも出す（tanacode のスマホの画面ではエクスプローラーからいつでもできる）
     entryTools(tools);
     if (file.note) tools.append(el('span', 'file-note', file.note));
@@ -4899,6 +4921,7 @@
       view.append(editor);
       return;
     }
+    if (file.preview) return view.append(markdown(data.text, whoNow()));
     const code = el('div', 'code');
     const lines = data.text.split('\n');
     if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
@@ -4911,8 +4934,313 @@
       mark.style.setProperty('--line', String(file.line - 1));
       code.append(mark);
     }
+    const { comment } = file;
+    if (comment && comment.start) {
+      const mark = el('div', 'line-mark');
+      mark.style.setProperty('--line', String(comment.start - 1));
+      mark.style.setProperty('--rows', String(comment.end - comment.start + 1));
+      code.append(mark);
+    }
     view.append(code);
     fillLines(code, gutter, text, lines, data.text);
+    if (!comments) return undefined;
+    // 行の番号を押すとコメントを始める。始めたあとは、行を押すとその行まで範囲を広げる
+    code.addEventListener('click', (event) => {
+      if (!file.comment && !gutter.contains(event.target)) return;
+      const style = getComputedStyle(text);
+      const line = Math.floor((event.clientY - text.getBoundingClientRect().top - Number.parseFloat(style.paddingTop)) / Number.parseFloat(style.lineHeight)) + 1;
+      if (line < 1 || line > lines.length) return;
+      const now = file.comment || { start: 0, end: 0, text: '' };
+      const one = !now.start || now.start !== now.end || line === now.start;
+      file.comment = { ...now, start: one ? line : Math.min(now.start, line), end: one ? line : Math.max(now.end, line) };
+      render();
+    });
+    if (comment) view.append(commentBox());
+    return undefined;
+  }
+  const MARKDOWN = /\.(md|markdown|mdx)$/i;
+  // 選んだ行へのコメントの欄（画面の下に留める）
+  function commentBox() {
+    const { comment } = file;
+    const box = el('form', 'comment-box');
+    if (!comment.start) {
+      box.append(el('p', 'field-note', M.code_comment_pick));
+      return box;
+    }
+    const range = comment.start === comment.end ? comment.start : `${comment.start}-${comment.end}`;
+    const label = M.review_title.replace('{place}', `${nameOf(file.path)}:${range}`);
+    const input = el('textarea', 'when-input comment-text');
+    input.rows = 2;
+    input.placeholder = M.code_comment_hint;
+    input.setAttribute('aria-label', label);
+    input.value = comment.text;
+    const add = iconButton('tool-button primary-tool', 'check', M.review_add_button);
+    add.type = 'submit';
+    const ready = () => { add.disabled = !input.value.trim(); };
+    input.addEventListener('input', () => { comment.text = input.value; ready(); });
+    ready();
+    const tools = el('div', 'me-tools');
+    tools.append(add, iconButton('tool-button', 'close', M.file_cancel, () => { file.comment = null; render(); }));
+    box.append(el('p', 'field-name', label), input, tools);
+    box.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const mine = file;
+      add.disabled = true;
+      if (!await codeCall(mine.key, 'comment', { path: mine.path, start: comment.start, end: comment.end, text: comment.text })) return ready();
+      Object.assign(mine, { comment: null, note: M.code_comment_added });
+      if (file === mine) render();
+      return undefined;
+    });
+    return box;
+  }
+  async function codeCall(key, kind, args = {}) {
+    let reason = M.error_not_found;
+    try {
+      const value = await call(`code_${kind}`, { agent: key, ...args });
+      if (value.state === 'done' || value.state === 'ready') return value;
+      if (value.state === 'refused') reason = value.reason;
+    } catch (error) {
+      reason = failure(error);
+    }
+    window.alert(reason);
+    return null;
+  }
+  // 次の依頼に添えるコメントの一覧（入力欄の上）
+  function reviewCard(key, reviews) {
+    const card = el('section', 'card queue');
+    const head = el('div', 'queue-head');
+    const text = el('div', 'queue-head-text');
+    text.append(el('span', 'queue-title', `${M.review_list_title} ${reviews.length}`), el('span', 'queue-note', M.review_list_hint));
+    head.append(text);
+    card.append(head, ...reviews.map(({ place, text: body }, row) => {
+      const node = el('div', 'queue-row review-row');
+      const words = el('span', 'row-text');
+      words.append(el('span', 'review-place', place), el('span', '', body));
+      const remove = button('queue-remove', undefined, () => codeCall(key, 'uncomment', { row, place, text: body }));
+      remove.append(icon('trash'));
+      remove.setAttribute('aria-label', `${M.review_delete}: ${place}`);
+      node.append(words, remove);
+      return node;
+    }));
+    return card;
+  }
+
+  // ---- 作業フォルダの検索（ファイル名と、ファイルの中身） ----
+  // 探すのは Mac（remote_search.rs）。find: { key, text: 中身を探すか, query, exact, regex, value, error, busy, round: 探した回 }
+  let find = null;
+  const FIND_WAIT_MS = 300;
+  let findTimer = 0;
+  function enterFind() {
+    const key = opened();
+    const fresh = !find || find.key !== key;
+    if (fresh) find = { key, text: false, query: '', exact: false, regex: false, value: null, error: '', busy: false, round: 0 };
+    render();
+    if (fresh || !find.value) lookFor(0);
+    const input = document.querySelector('.finder-input');
+    if (fresh && input) input.focus();
+  }
+  function lookFor(wait = FIND_WAIT_MS) {
+    clearTimeout(findTimer);
+    const mine = find;
+    mine.round += 1;
+    const { round } = mine;
+    findTimer = setTimeout(async () => {
+      mine.busy = true;
+      if (find === mine && inFind()) render();
+      let error = '';
+      let value = null;
+      try {
+        value = await call(mine.text ? 'search_text' : 'search_names', { query: mine.query, case: mine.exact, regex: mine.regex });
+      } catch (failed) {
+        if (failed.message !== 'offline') error = failure(failed);
+      }
+      if (find !== mine || mine.round !== round) return;
+      Object.assign(mine, { value, error, busy: false });
+      if (inFind()) render();
+    }, wait);
+  }
+  function renderFind(view) {
+    setTitle(M.tab_search, nameOfPlace(opened()));
+    if (!find) return;
+    const wrap = el('label', 'finder');
+    const input = el('input', 'finder-input');
+    input.type = 'search';
+    input.placeholder = find.text ? M.search_placeholder : M.quick_open_placeholder;
+    input.setAttribute('aria-label', input.placeholder);
+    input.value = find.query;
+    input.autocapitalize = 'off';
+    input.autocomplete = 'off';
+    input.spellcheck = false;
+    input.addEventListener('input', () => { find.query = input.value; if (!converting) lookFor(); });
+    input.addEventListener('compositionend', () => { find.query = input.value; lookFor(); });
+    wrap.append(icon('search'), input);
+    view.append(wrap);
+    const pick = (change) => () => { Object.assign(find, change, { value: null }); render(); lookFor(0); };
+    view.append(filters([[M.find_names, !find.text, pick({ text: false })], [M.find_text, find.text, pick({ text: true })]]));
+    if (find.text) view.append(filters([[M.search_case_sensitive, find.exact, pick({ exact: !find.exact })], [M.search_regex, find.regex, pick({ regex: !find.regex })]]));
+    if (find.error) return view.append(el('p', 'lead', find.error));
+    const { value } = find;
+    if (!value) { if (find.busy) view.append(el('p', 'lead', M.search_searching)); return undefined; }
+    if (value.invalid) return view.append(el('p', 'lead', M.search_invalid_regex));
+    if (find.text && !find.query) return undefined;
+    if (!value.files.length) return view.append(el('p', 'lead', M.quick_open_empty));
+    if (!find.text) {
+      const ul = el('ul', 'entries');
+      for (const path of value.files) ul.append(fileEntry(path));
+      return view.append(ul);
+    }
+    view.append(el('p', 'field-note add-note', (value.more ? M.search_summary_truncated : M.search_summary).replace('{files}', value.found).replace('{matches}', value.count)));
+    for (const { path, rows } of value.files) {
+      const ul = el('ul', 'entries found');
+      ul.append(fileEntry(path), ...rows.map(({ line, text: [before, hit, after] }) => {
+        const li = el('li');
+        const row = button('entry found-row', undefined, () => go({ a: find.key, f: path, l: line }));
+        const text = el('span', 'found-text');
+        text.append(before, el('mark', '', hit), after);
+        row.append(el('span', 'found-line', line), text);
+        li.append(row);
+        return li;
+      }));
+      view.append(ul);
+    }
+    return undefined;
+  }
+  function fileEntry(path) {
+    const li = el('li');
+    const row = button('entry', undefined, () => go({ a: find.key, f: path }));
+    row.append(icon('file'), el('span', 'entry-name', nameOf(path)));
+    if (parentOf(path)) row.append(el('span', 'entry-dir', parentOf(path)));
+    li.append(row);
+    return li;
+  }
+  // 場所の名前（題の下に出す）
+  function nameOfPlace(key) {
+    if (isPosts(key)) {
+      const channel = list && list.channels.find((other) => other.id === key.split(':')[1]);
+      return channel ? `#${channel.name}` : '';
+    }
+    const row = list && agentsOf().find(({ agent }) => agent.key === key);
+    return row ? `@${row.agent.name}` : '';
+  }
+
+  // ---- ウォークスルー ----
+  // エージェントごとの今の 1 つを、Mac と一緒に見る（phone_code.rs）。walk: { key, value, error, seq, busy, question }
+  let walk = null;
+  async function enterWalk(kind = 'walk', args = {}) {
+    const key = opened();
+    if (!walk || walk.key !== key) walk = { key, value: null, error: '', seq: null, busy: false, question: '' };
+    const mine = walk;
+    if (mine.busy) return;
+    mine.busy = true;
+    render();
+    try {
+      const value = await call(`code_${kind}`, { agent: key, ...args });
+      Object.assign(mine, value.state === 'ready' ? { value, seq: value.seq, error: '' } : { error: M.error_not_found });
+    } catch (error) {
+      if (error.message !== 'offline') mine.error = failure(error);
+    }
+    mine.busy = false;
+    if (walk !== mine || !inWalk()) return;
+    render();
+    if (kind !== 'walk') window.scrollTo(0, 0);
+  }
+  // エージェントか Mac が別のステップを出したら読み直す
+  function followWalk() {
+    if (!inWalk() || !walk || walk.busy || !conversation || conversation.key !== walk.key || !conversation.walk) return;
+    if (conversation.walk.seq !== walk.seq) enterWalk();
+  }
+  function walkCard(key, now) {
+    const card = el('section', 'card queue');
+    const row = button('walk-row', undefined, () => go({ a: key, i: 'walk' }));
+    const text = el('span', 'row-text');
+    const count = now.aside || !now.total ? M.walkthrough_aside : M.walkthrough_count.replace('{step}', now.current + 1).replace('{total}', now.total);
+    text.append(el('span', 'row-name', `${M.walk_title} ${count}`), el('span', 'row-sub', now.title || now.place));
+    row.append(icon('play'), text, icon('chevron'));
+    card.append(row);
+    return card;
+  }
+  function renderWalk(view) {
+    setTitle(M.walk_title, nameOfPlace(opened()));
+    if (!walk) return;
+    if (walk.error) return view.append(el('p', 'lead', walk.error));
+    const { value } = walk;
+    if (!value) return;
+    const { step, current, steps, aside } = value;
+    const total = steps.length;
+    const count = (template, at) => template.replace('{step}', at + 1).replace('{total}', total);
+    const head = el('div', 'walk-head');
+    head.append(el('p', 'field-note', aside || !total ? M.walkthrough_aside : `${value.title}  ${count(M.walkthrough_count, current)}`), el('h2', '', step.title));
+    view.append(head);
+    if (step.body) view.append(markdown(step.body, whoNow()));
+    const place = button('row channel-row act-row', undefined, () => go({ a: walk.key, f: step.path, l: step.start }));
+    place.append(icon('file'), el('span', 'row-text', step.place), icon('chevron'));
+    view.append(place);
+    const code = el('div', 'code');
+    const gutter = el('pre', 'gutter');
+    const text = el('pre', 'code-text');
+    const mark = el('div', 'line-mark');
+    mark.style.setProperty('--line', String(step.start - step.from));
+    mark.style.setProperty('--rows', String(Math.max(1, Math.min(step.end - step.from + 1, step.lines.length) - (step.start - step.from))));
+    code.append(gutter, text, mark);
+    if (step.lines.length) {
+      gutter.textContent = step.lines.map((_, index) => step.from + index).join('\n');
+      text.textContent = step.lines.join('\n');
+      view.append(code);
+    }
+    if (step.diff && step.diff.lines.length) {
+      view.append(el('h3', 'section-title', M.changes));
+      appendDiff(view, step.diff);
+    } else if (step.view === 'diff') view.append(el('p', 'field-note add-note', M.walkthrough_no_diff));
+    const ask = el('form', 'memo-add walk-ask');
+    const input = el('input', 'when-input walk-question');
+    input.placeholder = M.walkthrough_ask_here;
+    input.setAttribute('aria-label', M.walkthrough_ask_here);
+    input.value = walk.question;
+    input.autocomplete = 'off';
+    const send = iconButton('tool-button', 'send', M.walkthrough_ask);
+    send.type = 'submit';
+    const ready = () => { send.disabled = !input.value.trim(); };
+    input.addEventListener('input', () => { walk.question = input.value; ready(); });
+    ask.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      if (!input.value.trim()) return;
+      send.disabled = true;
+      // 答えは会話に届くので、会話へ戻る
+      if (await codeCall(walk.key, 'walk_ask', { text: input.value.trim() })) { walk.question = ''; go({ a: walk.key }, null, false, 'back'); } else ready();
+    });
+    ready();
+    ask.append(input, send);
+    view.append(ask);
+    const foot = el('div', 'def-foot walk-foot');
+    const move = (at) => enterWalk('walk_go', { step: at });
+    if (aside && total) foot.append(iconButton('secondary', 'back', count(M.walkthrough_back_to, current), () => move(current)));
+    else {
+      const previous = iconButton('secondary', 'back', M.walkthrough_previous, () => move(current - 1));
+      previous.disabled = current === 0;
+      foot.append(previous);
+    }
+    const last = !total || current + 1 >= total;
+    if (!aside || !total) foot.append(button('primary', last ? M.walkthrough_finish : M.walkthrough_next, async () => {
+      if (!last) return move(current + 1);
+      if (await codeCall(walk.key, 'walk_close')) { walk = null; go({ a: opened() }, null, false, 'back'); }
+      return undefined;
+    }));
+    view.append(foot);
+    if (total > 1) {
+      view.append(el('h3', 'section-title', M.walk_steps));
+      const rows = el('div', 'rows');
+      steps.forEach((one, at) => {
+        const row = button('row agent-row act-row', undefined, () => move(at));
+        const words = el('span', 'row-text');
+        words.append(el('span', 'row-name', `${at + 1}. ${one.title}`), el('span', 'row-sub', one.place));
+        row.append(words);
+        if (one.seen && at !== current) row.append(icon('check'));
+        if (at === current && !aside) row.setAttribute('aria-current', 'step');
+        rows.append(row);
+      });
+      view.append(rows);
+    }
+    return undefined;
   }
 
   // ファイルの中身の行（行の番号と字）を入れる。行の少ないファイルは今までどおり 1 つの字で入れる。長いファイル
@@ -5568,8 +5896,8 @@
   }
 
   // 破棄は、出している一覧のパスだけを送る（「すべて破棄」も。確かめている間に増えた、見ていない物は巻き込まない。Mac・tanacode と同じ）
-  const discard = (paths, all) => {
-    const text = all ? M.scm_discard_all_confirm : M.scm_discard_confirm.replace('{path}', paths[0]);
+  const discard = (paths, all, folderPath) => {
+    const text = all ? M.scm_discard_all_confirm : folderPath ? M.scm_discard_folder_confirm.replace('{path}', folderPath).replace('{count}', paths.length) : M.scm_discard_confirm.replace('{path}', paths[0]);
     if (window.confirm(text)) runGit('discard', { paths });
   };
 
@@ -5606,25 +5934,27 @@
     const name = el('span', 'entry-name', nameOf(item.path));
     const dir = parentOf(item.path);
     open.append(icon('file'), name);
-    if (dir) open.append(el('span', 'entry-dir', dir));
+    if (dir && !scmTree) open.append(el('span', 'entry-dir', dir));
     if (item.added !== undefined) open.append(el('span', 'entry-dir', item.binary ? M.scm_binary : `+${item.added} −${item.removed}`));
     open.append(el('span', `scm-code tone-${item.tone}`, item.code));
     if (item.code === 'D') name.classList.add('deleted');
     li.append(open);
-    for (const [iconName, label, onClick] of actions) {
-      const action = button('row-action', undefined, onClick);
-      action.append(icon(iconName));
-      action.setAttribute('aria-label', label);
-      action.title = label;
-      action.disabled = scm.busy;
-      li.append(action);
-    }
+    li.append(...scmActions(actions));
     return li;
   }
+  const scmActions = (actions) => actions.map(([iconName, label, onClick]) => {
+    const action = button('row-action', undefined, onClick);
+    action.append(icon(iconName));
+    action.setAttribute('aria-label', label);
+    action.title = label;
+    action.disabled = scm.busy;
+    return action;
+  });
 
-  function scmGroup(view, title, count, headerActions, rows) {
+  // items: 変更の並び。actionsOf(paths) はその行に出す操作（フォルダの行では、その下のファイルすべてに行う）
+  function scmGroup(view, title, items, headerActions, side, actionsOf) {
     const head = el('div', 'scm-head');
-    head.append(el('h3', 'group', `${title} (${count})`));
+    head.append(el('h3', 'group', `${title} (${items.length})`));
     for (const [name, label, onClick] of headerActions) {
       const action = iconButton('tool-button', name, label, onClick);
       action.disabled = scm.busy;
@@ -5632,9 +5962,55 @@
     }
     view.append(head);
     const ul = el('ul', 'entries');
-    rows.forEach((row) => ul.append(row));
-    markLong(ul, rows.length);
+    const row = (item) => scmRow(item, side, actionsOf([item.path]));
+    if (scmTree) scmBranch(ul, side, treeOf(items), 0, row, actionsOf);
+    else for (const item of items) ul.append(row(item));
+    markLong(ul, ul.children.length);
     view.append(ul);
+  }
+  // 変更の見せ方（一覧かツリー。この端末に覚える）と、閉じたフォルダ（`側:パス`）
+  const TREE_KEY = 'tanacode-ex-remote-scm-tree';
+  let scmTree = false;
+  try { scmTree = localStorage.getItem(TREE_KEY) === '1'; } catch { /* 使えない */ }
+  const scmClosed = new Set();
+  function treeOf(items) {
+    const root = { dirs: new Map(), files: [], path: '' };
+    for (const item of items) {
+      let at = root;
+      for (const name of parentOf(item.path).split('/').filter(Boolean)) {
+        if (!at.dirs.has(name)) at.dirs.set(name, { dirs: new Map(), files: [], path: at.path ? `${at.path}/${name}` : name });
+        at = at.dirs.get(name);
+      }
+      at.files.push(item);
+    }
+    return root;
+  }
+  const pathsIn = (dir) => [...dir.files.map((item) => item.path), ...[...dir.dirs.values()].flatMap(pathsIn)];
+  // フォルダが先・ファイルが後。子がフォルダ 1 つだけのフォルダは 1 行にまとめる（Mac と同じ）
+  function scmBranch(ul, side, dir, depth, row, actionsOf) {
+    const byName = (a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' });
+    for (const first of [...dir.dirs.keys()].sort(byName)) {
+      let [name, at] = [first, dir.dirs.get(first)];
+      while (!at.files.length && at.dirs.size === 1) {
+        const [[next, below]] = at.dirs;
+        [name, at] = [`${name}/${next}`, below];
+      }
+      const mark = `${side}:${at.path}`;
+      const li = el('li', 'scm-row');
+      li.style.setProperty('--depth', depth);
+      const open = !scmClosed.has(mark);
+      const fold = button('entry scm-dir', undefined, () => { if (open) scmClosed.add(mark); else scmClosed.delete(mark); render(); });
+      fold.setAttribute('aria-expanded', String(open));
+      fold.append(icon('chevron'), icon('folder'), el('span', 'entry-name', name));
+      li.append(fold, ...scmActions(actionsOf(pathsIn(at), at.path)));
+      ul.append(li);
+      if (open) scmBranch(ul, side, at, depth + 1, row, actionsOf);
+    }
+    for (const item of [...dir.files].sort((a, b) => byName(nameOf(a.path), nameOf(b.path)))) {
+      const li = row(item);
+      li.style.setProperty('--depth', depth);
+      ul.append(li);
+    }
   }
 
   function renderBranchPicker(view) {
@@ -5718,28 +6094,36 @@
     box.append(message, amend, commitButton);
     view.append(box);
     // 変更の一覧（Mac と同じ並び: ステージ済み・変更・ブランチの変更）
+    const named = (action, inside) => (inside ? M.scm_in_folder.replace('{action}', action) : action);
+    if (state.staged.length || state.changed.length || state.branch_files.length) {
+      const show = (tree) => () => {
+        scmTree = tree;
+        try { localStorage.setItem(TREE_KEY, tree ? '1' : ''); } catch { /* 使えない */ }
+        render();
+      };
+      view.append(filters([[M.scm_view_list, !scmTree, show(false)], [M.scm_view_tree, scmTree, show(true)]]));
+    }
     if (!state.staged.length && !state.changed.length) view.append(el('p', 'lead', M.scm_clean));
     if (state.staged.length) {
       const all = state.staged.map((item) => item.path);
-      scmGroup(view, M.scm_staged, all.length, [['minus', M.scm_unstage_all, () => runGit('unstage', { paths: all })]],
-        state.staged.map((item) => scmRow(item, SIDES.staged, [['minus', M.scm_unstage, () => runGit('unstage', { paths: [item.path] })]])));
+      scmGroup(view, M.scm_staged, state.staged, [['minus', M.scm_unstage_all, () => runGit('unstage', { paths: all })]], SIDES.staged,
+        (paths, inside) => [['minus', named(M.scm_unstage, inside), () => runGit('unstage', { paths })]]);
     }
     if (state.changed.length) {
       const all = state.changed.map((item) => item.path);
-      scmGroup(view, M.scm_changes, all.length, [
+      scmGroup(view, M.scm_changes, state.changed, [
         ['undo', M.scm_discard_all, () => discard(all, true)],
         ['add', M.scm_stage_all, () => runGit('stage', { paths: all })],
-      ], state.changed.map((item) => scmRow(item, SIDES.changed, [
-        ['undo', M.scm_discard, () => discard([item.path], false)],
-        ['add', M.scm_stage, () => runGit('stage', { paths: [item.path] })],
-      ])));
+      ], SIDES.changed, (paths, inside) => [
+        ['undo', named(M.scm_discard, inside), () => discard(paths, false, inside)],
+        ['add', named(M.scm_stage, inside), () => runGit('stage', { paths })],
+      ]);
     }
     if (state.base && state.branch_files.length) {
       const title = (state.base.from_branch ? M.scm_branch_changes : M.scm_unpushed_changes).replace('{base}', state.base.ref);
       const added = state.branch_files.reduce((sum, item) => sum + item.added, 0);
       const removed = state.branch_files.reduce((sum, item) => sum + item.removed, 0);
-      scmGroup(view, `${title}  +${added} −${removed}`, state.branch_files.length, [],
-        state.branch_files.map((item) => scmRow(item, SIDES.branch, [])));
+      scmGroup(view, `${title}  +${added} −${removed}`, state.branch_files, [], SIDES.branch, () => []);
     }
   }
 
@@ -6069,6 +6453,7 @@
   document.addEventListener('focusout', () => { if (converting) converted(); });
 
   function render() {
+    followWalk();
     if (converting) { deferred = true; return; }
     const view = $('view');
     // 打っている文字の欄がある間は、描き直したあとも同じ欄の同じ位置にいる（チェックボックスなどは位置を持たない）
@@ -6104,7 +6489,8 @@
     else if (opened() && params.has('g')) { if (scm) (scm.diff ? renderDiff : renderScm)(view); }
     else if (opened() && params.has('f')) { if (file) renderFile(view); }
     else if (opened() && params.has('d')) { if (folder) renderFolder(view); }
-    else if (opened() && params.has('i')) (inRoomForm() ? renderRoom : inMemo() ? renderMemo : inAddFolder() ? renderFolders : inAdd() ? renderAdd : inArchived() ? renderArchived : inAgentInfo() ? renderAgentInfo : renderInfo)(view);
+    else if (inFind()) renderFind(view);
+    else if (opened() && params.has('i')) (inWalk() ? renderWalk : inRoomForm() ? renderRoom : inMemo() ? renderMemo : inAddFolder() ? renderFolders : inAdd() ? renderAdd : inArchived() ? renderArchived : inAgentInfo() ? renderAgentInfo : renderInfo)(view);
     else if (opened()) renderConversation(view);
     else if (inDefs()) (params.get('v') === 'def' ? renderDef : renderDefs)(view);
     else if (inRoomForm()) renderRoom(view);
@@ -6325,6 +6711,8 @@
       else if (inRoomForm()) enterRoom();
       else if (inAddFolder()) enterAddFolder();
       else if (inMemo()) enterMemo();
+      else if (inFind()) enterFind();
+      else if (inWalk()) enterWalk();
       else if (inAgentInfo()) enterAgentInfo();
       else render();
     }
@@ -6483,6 +6871,7 @@
     else if (params.has('g')) back(params.has('p') ? { a: key, g: '' } : { a: key });
     else if (params.has('f')) back({ a: key, d: parentOf(params.get('f')) });
     else if (params.has('d')) back(params.get('d') ? { a: key, d: parentOf(params.get('d')) } : { a: key });
+    else if (params.has('find')) back({ a: key, d: '' });
     else if (params.has('i')) back(params.has('at') ? { a: key, i: params.get('i') === 'folders' ? '' : 'edit' } : params.get('i') ? { a: key, i: '' } : { a: key });
     else if (params.get('v') === 'def') leaveDef();
     else if (params.has('at')) go({ v: 'channel' }, trailNow(), false, 'back');

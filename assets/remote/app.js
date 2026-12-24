@@ -2076,7 +2076,13 @@
     if (latest && !parked) toBottom();
   }
 
-  // 指を置いた間だけ、その行の OS の字の選択とコールアウトを止める（いつも止めると、選んでコピーする・ページの中を探すことが減る）
+  // 指で使う端末か。OS の字の選択は app.css がいつも止めていて、「字を選ぶ」の間だけ戻す（setPicking）
+  const byTouch = window.matchMedia('(pointer: coarse)');
+  function setPicking(on) {
+    picking = on;
+    document.body.classList.toggle('selecting', on);
+  }
+  // マウスが主の端末（画面に触れるノートパソコンなど）では、マウスで選べるよう、指を置いた間だけその行の選択を止める
   function guardRow(node) {
     clearTimeout(node.guard);
     node.classList.add('pressing');
@@ -2108,9 +2114,12 @@
     // 入力欄の中の選択は数えない（会話の字を選んでいるときだけ、OS に任せる）
     const chosen = window.getSelection();
     const already = !chosen.isCollapsed && shell.items.contains(chosen.anchorNode);
-    const control = Boolean(event.target.closest('button, a, input, summary'));
+    // 投稿の一部に見える物（画像・引用・返信のまとめ）の上では、押せる物でも長押しでメニューを出す（離したときの押しは touchend が止める）
+    const pressed = event.target.closest('button, a, input, summary');
+    const control = Boolean(pressed) && !pressed.matches('.picture, .quote-box, .replies');
     const at = { x: event.clientX, y: event.clientY };
-    const again = Press.again(lastTouch, at, performance.now());
+    // ダブルタップで単語を選べるのは、OS の選択を止めていない端末だけ
+    const again = !byTouch.matches && Press.again(lastTouch, at, performance.now());
     if (!Press.begins({ pointer: event.pointerType, primary: event.isPrimary, already, selecting: picking, control, again })) return;
     guardRow(node);
     hold();
@@ -2333,7 +2342,7 @@
 
   // 「字を選ぶ」: 押した行の文を選んだ形から始め、終わるまで長押しを OS に任せる（どの行でも、今までどおり選べる）
   function startPicking({ entry, node }, inset) {
-    picking = true;
+    setPicking(true);
     pickedFrom = entry.row;
     const was = placeNow();
     hold();
@@ -2354,7 +2363,7 @@
   }
   function endPicking() {
     if (!picking) return;
-    picking = false;
+    setPicking(false);
     pickedFrom = choice = null;
     aim.drop();
     window.getSelection().removeAllRanges();
@@ -2473,7 +2482,7 @@
   function leaveRows() {
     endPress();
     closeRowMenu(false);
-    picking = false;
+    setPicking(false);
     pickedFrom = choice = null;
     aim.drop();
     parked = false;

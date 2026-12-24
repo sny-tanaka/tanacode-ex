@@ -5739,6 +5739,35 @@ mod tests {
     }
 
     #[test]
+    fn 指で使う端末では_字の選択をいつも止め_字を選ぶの間と読む所だけ戻す() {
+        // 指を置いてから止めても iPhone の選択には間に合わないので、CSS で先に止めておく
+        let touch = APP_CSS
+            .split("@media (pointer: coarse) {")
+            .nth(1)
+            .unwrap()
+            .split("\n}")
+            .next()
+            .unwrap();
+        for rule in [
+            "body.app { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }",
+            // 文を打つ欄まで止めると、iPhone では字を打てなくなることがある
+            "body.app input, body.app textarea { -webkit-user-select: text; user-select: text;",
+            "body.app.selecting .msg, body.app.selecting .msg .ask-body { -webkit-user-select: text;",
+        ] {
+            assert!(touch.contains(rule), "{rule}");
+        }
+        // 「字を選ぶ」の印は setPicking だけが替える（付いたままだと、長押しがまた OS の選択になる）
+        assert!(APP_JS.contains("document.body.classList.toggle('selecting', on);"));
+        assert_eq!(APP_JS.matches("setPicking(true)").count(), 1);
+        assert_eq!(APP_JS.matches("setPicking(false)").count(), 2);
+        assert_eq!(APP_JS.matches("picking = true;").count(), 0);
+        // 投稿の一部に見える画像・引用・返信のまとめの上でも、長押しでメニューを出す
+        assert!(APP_JS.contains("!pressed.matches('.picture, .quote-box, .replies')"));
+        // タップのすぐ後の長押しを OS に任せるのは、選択を止めていない端末だけ
+        assert!(APP_JS.contains("!byTouch.matches && Press.again("));
+    }
+
+    #[test]
     fn スマホの画面の位置は_回したときとキーボードの出入りでは人の操作とみなさず_触れている間は人の操作とみなす()
      {
         let shifted = |change: &str| {

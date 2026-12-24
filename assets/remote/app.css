@@ -45,7 +45,19 @@ body.app main { flex: 1; width: 100%; box-sizing: border-box; max-width: 760px; 
 .omitted { margin: 0; color: var(--text-secondary); font-size: 13px; text-align: center; }
 .msg { position: relative; white-space: pre-wrap; overflow-wrap: anywhere; scroll-margin: 72px 0 240px; outline: none; }
 .msg.mention { padding: 12px; background: var(--bg-surface); border: 1px solid var(--border-strong); border-radius: var(--r-md); }
-/* 会話の行の操作。.pressing は指を置いた間だけ（app.js の guardRow）、.held はメニューを開いている行、.flash は箱から飛んで着いた行 */
+/* 指で使う端末では、長押しで OS の字の選択・リンクのプレビュー・画像の持ち上げが始まらないよう、いつも止めておく（指を置いてから止めても、
+   iPhone の選択には間に合わない）。選べるのは、文を打つ欄、長押しのメニューが無い読む所（ファイル・差分・ターミナル・道具の中身・確認のコマンド）と、
+   「字を選ぶ」の間（app.js の setPicking）の会話だけ。外へのリンクは、URL を写せるよう OS のメニューを残す */
+@media (pointer: coarse) {
+  body.app { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+  body.app a, body.app img { -webkit-user-drag: none; }
+  body.app input, body.app textarea { -webkit-user-select: text; user-select: text; -webkit-touch-callout: default; }
+  .code-text, .diff, .term-screen, .tool-pre, .ask-body { -webkit-user-select: text; user-select: text; -webkit-touch-callout: default; }
+  .msg:has(.row-button) .ask-body { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+  body.app.selecting .msg, body.app.selecting .msg .ask-body { -webkit-user-select: text; user-select: text; }
+  .md-link, .image-view { -webkit-touch-callout: default; }
+}
+/* 会話の行の操作。.pressing は指を置いた間だけ（app.js の guardRow。マウスが主の端末を指で触ったとき）、.held はメニューを開いている行、.flash は箱から飛んで着いた行 */
 .msg.pressing { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
 .msg.held, .msg.flash { border-radius: var(--r-md); }
 .msg.held { background: var(--bg-hover); }

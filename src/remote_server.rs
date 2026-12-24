@@ -81,7 +81,7 @@ const APP_CSS: &str = include_str!("../assets/remote/app.css");
 const APP_SERVICE_WORKER: &str = include_str!("../assets/remote/sw.js");
 
 /// スマホの画面の文言の鍵（ロケールの `remote_app_` の後ろ）。画面のスクリプトでも同じ名前で引く。
-const APP_MESSAGE_KEYS: [&str; 239] = [
+const APP_MESSAGE_KEYS: [&str; 247] = [
     "row_menu",
     "row_copy",
     "row_copied",
@@ -326,6 +326,14 @@ const APP_MESSAGE_KEYS: [&str; 239] = [
     "code_comment_added",
     "walk_title",
     "walk_steps",
+    "search_author",
+    "pdf_previous",
+    "pdf_next",
+    "pdf_partial",
+    "diagram_loading",
+    "browser_open_tab",
+    "browser_url_invalid",
+    "browser_width_other",
 ];
 
 /// スマホの画面で使うアイコン（画面のスクリプトの中の名前と、Mac と同じ線画）。
@@ -399,7 +407,7 @@ const APP_ICONS: [(&str, Icon); 64] = [
 const APP_ICON_SIZE: IconSize = IconSize::Medium;
 
 /// スマホの画面で、Mac の画面と同じ文をそのまま使う文言の鍵（ロケールの鍵のまま。画面のスクリプトでも同じ名前で引く）。
-const APP_SHARED_KEYS: [&str; 251] = [
+const APP_SHARED_KEYS: [&str; 261] = [
     // エージェント定義の欄（Mac のダイアログと同じ文）
     "profile_icon",
     "avatar_template",
@@ -659,6 +667,16 @@ const APP_SHARED_KEYS: [&str; 251] = [
     "scm_view_tree",
     "scm_in_folder",
     "scm_discard_folder_confirm",
+    "post_search_all_channels",
+    "post_search_anyone",
+    "post_search_include_archived",
+    "editor_pdf_loading",
+    "editor_pdf_failed",
+    "editor_pdf_not_ready",
+    "browser_width",
+    "browser_width_full",
+    "browser_width_phone",
+    "browser_width_tablet",
 ];
 
 /// 画面の文言の鍵（ロケールの `remote_login_` の後ろ）と、画面のスクリプトの中の名前。
@@ -2066,6 +2084,44 @@ fn answer_terminal(
     reply
 }
 
+/// PDF の 1 ページの絵の依頼。
+const PDF_PAGE_CALL: &str = "pdf_page";
+
+/// PDF の 1 ページを絵にして返します（`{pages, page, data: PNG の base64, warning}`。準備ができていなければ `state: not_ready`）。
+async fn answer_pdf_page(
+    workspace: Option<&crate::remote_contents::Workspace>,
+    message: &Value,
+    renderer: Option<Arc<dyn crate::read_media::PdfPageRenderer>>,
+) -> Result<Value, crate::remote_contents::Failure> {
+    use crate::read_media::PageImageError;
+    use crate::remote_contents::Failure;
+    use base64::Engine as _;
+    let path = message["path"].as_str().ok_or(Failure::BadRequest)?;
+    let path = crate::remote_contents::watch_target(workspace, path)?;
+    let page = message["page"]
+        .as_u64()
+        .and_then(|page| usize::try_from(page).ok())
+        .ok_or(Failure::BadRequest)?;
+    let size = tokio::fs::metadata(&path)
+        .await
+        .map_err(|_| Failure::NotFound)?
+        .len();
+    if size > crate::pdf_view::MAX_PDF_BYTES {
+        return Err(Failure::TooLarge);
+    }
+    match crate::read_media::pdf_page(&path, page, renderer).await {
+        Ok((pages, drawn)) => Ok(json!({
+            "state": "ready",
+            "pages": pages,
+            "page": page,
+            "data": base64::engine::general_purpose::STANDARD.encode(&drawn.png),
+            "warning": drawn.warning.is_some(),
+        })),
+        Err(PageImageError::NotReady) => Ok(json!({ "state": "not_ready" })),
+        Err(PageImageError::Failed(_)) => Err(Failure::Failed),
+    }
+}
+
 /// スマホの中身の頼み（`call`）に応え、返事の伝文と、Mac に伝える変化（エージェントの鍵と変化）を返します。
 /// ターミナルの頼み（`remote_terminal`）・git の頼み（`remote_git`）・ファイルの頼み（`remote_contents`）を種類で分け、
 /// git とファイルは裏の糸で動かします（ターミナルは鍵を短く持つだけ）。
@@ -2157,6 +2213,17 @@ async fn answer(
         .await
         .unwrap_or(Err(Failure::Failed));
         let reply = match done {
+            Ok(value) => contents::reply_ok(id, &value),
+            Err(failure) => contents::reply_error(id, failure, None),
+        };
+        return (reply, None);
+    }
+    // PDF の 1 ページの絵（描くのは Mac の内蔵ブラウザ）
+    if kind == PDF_PAGE_CALL {
+        let workspace = message["agent"]
+            .as_str()
+            .and_then(|agent| current.workspaces.get(agent));
+        let reply = match answer_pdf_page(workspace, message, crate::read_media::renderer()).await {
             Ok(value) => contents::reply_ok(id, &value),
             Err(failure) => contents::reply_error(id, failure, None),
         };

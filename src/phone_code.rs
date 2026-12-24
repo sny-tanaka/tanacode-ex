@@ -20,11 +20,22 @@ const MAX_LINES: usize = 200;
 
 impl TanacodeApp {
     pub(super) fn answer_code_request(&mut self, request: &CodeRequest, now: f64) {
+        if let CodeDeed::Diagram { source } = &request.deed {
+            request.answer.send(self.diagram_for_phone(source, now));
+            return;
+        }
         let value = match self.live_agent(&request.agent) {
             None => json!({ "state": "gone" }),
             Some(index) => self.do_code_deed(index, &request.deed, now),
         };
         request.answer.send(value);
+    }
+
+    /// スマホに頼まれた図を描くのを進めます（毎フレーム呼ぶ）。
+    pub(super) fn pump_phone_diagrams(&mut self, now: f64) {
+        if !self.phone_diagrams.is_empty() {
+            self.phone_diagrams.pump(&self.ctx, now);
+        }
     }
 
     /// 会話の頭に足す物（次の依頼に添えるコメントと、ウォークスルーの今の場所）。
@@ -102,6 +113,7 @@ impl TanacodeApp {
                 list.remove(*row);
                 done
             }
+            CodeDeed::Diagram { .. } => gone,
             CodeDeed::Walk => self.walk_for_phone(index).unwrap_or(gone),
             CodeDeed::WalkGo { step } => {
                 self.walkthroughs.go(&key, *step);
@@ -128,6 +140,22 @@ impl TanacodeApp {
                     _ => done,
                 }
             }
+        }
+    }
+
+    /// 図の絵。描くのは Mac の内蔵ブラウザなので、描き終わるまで `loading` を返し、スマホが聞き直します。
+    fn diagram_for_phone(&mut self, source: &str, now: f64) -> Value {
+        use base64::Engine;
+        let texts = self.diagram_texts();
+        let drawn = self.phone_diagrams.png(source, now, &texts);
+        self.phone_diagrams.pump(&self.ctx, now);
+        match drawn {
+            None => json!({ "state": "loading" }),
+            Some(Ok(png)) => json!({
+                "state": "ready",
+                "data": base64::engine::general_purpose::STANDARD.encode(png),
+            }),
+            Some(Err(reason)) => json!({ "state": "refused", "reason": reason }),
         }
     }
 

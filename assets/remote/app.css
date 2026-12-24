@@ -811,3 +811,16 @@ body.app.typing .composer { padding-bottom: max(8px, env(safe-area-inset-bottom)
 .scm-dir > .icon:first-child { width: 14px; height: 14px; transition: transform var(--dur-fast) var(--ease-out); }
 .scm-dir[aria-expanded="true"] > .icon:first-child { transform: rotate(90deg); }
 .code + .field-note { margin-top: 8px; }
+
+/* 投稿の検索の絞り込み */
+.search-filters { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 12px; }
+.search-filters > .picker { flex: 1 1 140px; min-width: 0; }
+.search-filters > .filters { width: 100%; margin: 0; }
+/* PDF と図 */
+.pdf-bar { display: flex; align-items: center; justify-content: center; gap: 12px; margin-bottom: 8px; color: var(--text-secondary); font-size: 13px; font-variant-numeric: tabular-nums; }
+.pdf-page.busy { opacity: 0.5; }
+.diagram { margin: 8px 0; background: none; border: none; }
+.diagram-wait > .field-note, .diagram-wait > .field-error { margin: 4px 0 8px; }
+/* ブラウザの URL の欄と幅 */
+.web-open { margin: 8px 0 12px; }
+.width-picker { flex: none; width: 132px; }

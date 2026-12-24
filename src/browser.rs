@@ -1918,7 +1918,7 @@ impl Browsers {
         let this = self.clone();
         let owner = owner.to_owned();
         rt.spawn(async move {
-            if let Err(error) = this.apply_viewport(&owner, width.viewport()).await {
+            if let Err(error) = this.set_width(&owner, width).await {
                 lock(&this.view).note = Some(UserNote::Failed(error));
                 crate::wake::wake();
             }
@@ -2813,18 +2813,26 @@ impl Browsers {
         let agent = agent.to_owned();
         lock(&self.view).note = None;
         rt.spawn(async move {
-            let opened = match origin_of(&url) {
-                Ok(origin) => match this.allow(&agent, &origin, false).await {
-                    Ok(()) => this.navigate(&agent, &json!({ "url": url })).await,
-                    Err(error) => Err(error),
-                },
-                Err(error) => Err(error),
-            };
-            if let Err(error) = opened {
+            if let Err(error) = this.open_address(&agent, &url).await {
                 lock(&this.view).note = Some(UserNote::Failed(error));
                 crate::wake::wake();
             }
         });
+    }
+
+    /// 人が打った先（`user_url` を通した物）を、持ち主の今のタブで開きます（タブが無ければ作る）。
+    pub(crate) async fn open_address(&self, agent: &str, url: &str) -> Result<(), String> {
+        self.allow(agent, &origin_of(url)?, false).await?;
+        self.navigate(agent, &json!({ "url": url })).await.map(drop)
+    }
+
+    /// 人が選んだページの幅にします（エージェントが決めた大きさも、これで置き換わる）。
+    pub(crate) async fn set_width(
+        &self,
+        owner: &str,
+        width: crate::browser_act::PageWidth,
+    ) -> Result<(), String> {
+        self.apply_viewport(owner, width.viewport()).await
     }
 
     /// 人がほかの所（ターミナルの URL を ⌘ クリック）から開く先を、持ち主の新しいタブに開きます（tanacode と同じ）。

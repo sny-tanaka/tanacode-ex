@@ -190,14 +190,8 @@ impl Diagrams {
         }
     }
 
-    /// この図の今の様子（初めての図は、描く列に入れる）。`now` は画面の時計の秒。
-    pub(crate) fn view(
-        &mut self,
-        ctx: &egui::Context,
-        source: &str,
-        now: f64,
-        texts: &DiagramTexts,
-    ) -> DiagramView {
+    /// この図を出したことにします（初めての図は描く列に入れ、一時的な失敗は、間をおいて列へ戻す）。
+    fn touch(&mut self, source: &str, now: f64) -> &mut Entry {
         self.receive(now);
         let entry = self.entries.entry(source.to_owned()).or_insert(Entry {
             state: State::Queued { since: now },
@@ -213,6 +207,53 @@ impl Diagrams {
         {
             entry.state = State::Queued { since: now };
         }
+        entry
+    }
+
+    /// スマホに送る図の絵（PNG）。まだなら `None`、描けなければわけを返します。
+    pub(crate) fn png(
+        &mut self,
+        source: &str,
+        now: f64,
+        texts: &DiagramTexts,
+    ) -> Option<Result<Vec<u8>, String>> {
+        match &self.touch(source, now).state {
+            State::Ready { image, .. } => {
+                let image = image.as_ref()?;
+                let [width, height] = image.resolution();
+                let pixels: Vec<u8> = image
+                    .pixels()
+                    .iter()
+                    .flat_map(|pixel| pixel.to_srgba_unmultiplied())
+                    .collect();
+                let mut png = std::io::Cursor::new(Vec::new());
+                let written = image::RgbaImage::from_raw(width as u32, height as u32, pixels)
+                    .is_some_and(|image| image.write_to(&mut png, image::ImageFormat::Png).is_ok());
+                Some(if written {
+                    Ok(png.into_inner())
+                } else {
+                    Err(DiagramError::ImageFailed.text(texts))
+                })
+            }
+            State::Failed { error, .. } => Some(Err(error.text(texts))),
+            State::Queued { .. } | State::Running { .. } => None,
+        }
+    }
+
+    /// 描く図が無いか。
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// この図の今の様子（初めての図は、描く列に入れる）。`now` は画面の時計の秒。
+    pub(crate) fn view(
+        &mut self,
+        ctx: &egui::Context,
+        source: &str,
+        now: f64,
+        texts: &DiagramTexts,
+    ) -> DiagramView {
+        let entry = self.touch(source, now);
         match &mut entry.state {
             State::Ready {
                 image,

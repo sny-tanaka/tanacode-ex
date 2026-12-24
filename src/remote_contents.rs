@@ -16,7 +16,7 @@
 //! - 中身は Mac の画面のループを通さず、待ち受けの糸から作る（ファイルを読むのを画面が待たない）
 //! - 失敗の理由は id で返し、スマホの画面がロケールの文に直す
 
-use crate::{editor, explorer, image_view};
+use crate::{editor, explorer, image_view, pdf_view};
 use serde_json::{Value, json};
 use std::path::{Component, Path, PathBuf};
 
@@ -613,6 +613,9 @@ fn read_file(path: &Path) -> Result<Done, Failure> {
     }
     let value = if let Some(mime) = image_view::image_mime(path) {
         read_image(path, mime, meta.len())?
+    } else if meta.len() <= pdf_view::MAX_PDF_BYTES && pdf_view::is_pdf(path) {
+        // 中身は送らず、ページごとに絵を頼んでもらう（`pdf_page`）。
+        json!({ "kind": "pdf", "size": meta.len() })
     } else if meta.len() > editor::MAX_FILE_BYTES {
         json!({ "kind": "too_large", "size": meta.len() })
     } else {

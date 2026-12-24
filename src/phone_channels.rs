@@ -12,8 +12,10 @@
 //! `app` の子のモジュールです。
 
 use super::*;
+use crate::post_search::ChannelFilter;
 use crate::remote_app::{
-    self as ra, Conversation, PhonePlace, PhoneRequest, PostDeed, PostRequest, SendOutcome,
+    self as ra, Conversation, PhonePlace, PhoneRequest, PostDeed, PostRequest, SearchFor,
+    SendOutcome,
 };
 use serde_json::{Value, json};
 
@@ -28,7 +30,7 @@ pub(super) struct PhoneChannels {
     /// 自分に向いた物の一覧（開いている間だけ、出す前に集める）。
     inbox: Vec<crate::inbox::Item>,
     /// 投稿を探した結果（開いている語ごと）。
-    pub(super) searches: HashMap<String, crate::post_search::PostSearch>,
+    pub(super) searches: HashMap<SearchFor, crate::post_search::PostSearch>,
     /// 窓を広げる読みを頼んだチャンネル（頼んだときの窓の頭と、時刻）。
     widening: HashMap<String, (usize, f64)>,
     faces: std::cell::RefCell<Faces>,
@@ -85,30 +87,50 @@ impl TanacodeApp {
     /// スマホが開いている語で投稿を探す（語を開いたときに 1 回だけ。裏の糸で探し、届いたら次に出すときに受ける）。
     /// 探すのは、Mac の「検索」のタブと同じく、アーカイブしていないチャンネル。
     fn search_for_phone(&mut self, places: &[PhonePlace]) {
-        let queries: Vec<&String> = places
+        let wanted: Vec<&SearchFor> = places
             .iter()
             .filter_map(|place| match place {
-                PhonePlace::Search(query) => Some(query),
+                PhonePlace::Search(wanted) => Some(wanted),
                 _ => None,
             })
             .collect();
         self.phone
             .searches
-            .retain(|query, _| queries.contains(&query));
-        for query in queries {
-            if let Some(search) = self.phone.searches.get_mut(query) {
+            .retain(|search, _| wanted.contains(&search));
+        for wanted in wanted {
+            if let Some(search) = self.phone.searches.get_mut(wanted) {
                 search.receive();
                 continue;
             }
-            let channels = self
+            let open: Vec<String> = self
                 .channels
                 .iter()
                 .filter(|channel| !channel.archived)
                 .map(|channel| channel.id.clone())
                 .collect();
+            let archived: Vec<(String, String)> = if wanted.archived {
+                self.closed_archived_channels()
+                    .into_iter()
+                    .map(|(_, id, name)| (id, name))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let mut search = crate::post_search::PostSearch::default();
-            self.start_post_search(&mut search, query.clone(), channels, None);
-            self.phone.searches.insert(query.clone(), search);
+            search.include_archived = wanted.archived;
+            if let Some(channel) = &wanted.channel {
+                search.channel = ChannelFilter::One(channel.clone());
+            }
+            let ids: Vec<String> = archived.iter().map(|(id, _)| id.clone()).collect();
+            let channels = search.channel_ids(&open, &ids);
+            // 場所の名前に使う（投稿からは、アーカイブしたチャンネルの名前が分からない）。
+            search.archived(|| archived);
+            let author = wanted.author.as_ref().map(|key| match key.as_str() {
+                channel_memo::USER => Member::User,
+                key => Member::Agent(key.to_owned()),
+            });
+            self.start_post_search(&mut search, wanted.text.clone(), channels, author);
+            self.phone.searches.insert(wanted.clone(), search);
         }
     }
 
@@ -611,11 +633,14 @@ impl TanacodeApp {
     }
 
     /// 投稿を探した結果（合う順は Mac の「検索」のタブと同じ）。
-    fn phone_search(&self, query: &str, depth: usize) -> Conversation {
-        let hits: Vec<&crate::db::Hit> = self
-            .phone
-            .searches
-            .get(query)
+    fn phone_search(&self, query: &SearchFor, depth: usize) -> Conversation {
+        let search = self.phone.searches.get(query);
+        let archived: HashMap<&String, &String> = search
+            .into_iter()
+            .flat_map(|search| search.known_archived())
+            .map(|(id, name)| (id, name))
+            .collect();
+        let hits: Vec<&crate::db::Hit> = search
             .and_then(|search| search.hits.as_ref())
             .into_iter()
             .flatten()
@@ -625,16 +650,28 @@ impl TanacodeApp {
             .iter()
             .take(depth)
             .filter_map(|hit| {
-                let index = self.phone_channel(&hit.channel)?;
                 let post = &hit.post;
                 let root = post.parent.as_deref();
+                // アーカイブしたチャンネルの投稿は、見せるだけ（開くには、チャンネルを復元する）。
+                let (open, place) = match self.phone_channel(&hit.channel) {
+                    Some(index) => (
+                        Some(PhonePlace::of(&hit.channel, Some(root.unwrap_or(&post.id))).key()),
+                        self.place_of(index, root),
+                    ),
+                    None => (
+                        None,
+                        self.l
+                            .t("post_search_archived_place")
+                            .replace("{channel}", archived.get(&hit.channel)?),
+                    ),
+                };
                 Some(json!({
                     "kind": "news",
                     "row": post.id,
                     "what": "search",
-                    "open": PhonePlace::of(&hit.channel, Some(root.unwrap_or(&post.id))).key(),
+                    "open": open,
                     "post": post.id,
-                    "where": self.place_of(index, root),
+                    "where": place,
                     "from": self.phone_member(&post.author),
                     "text": self.phone_preview(post),
                     "time": post.created_at,
@@ -642,7 +679,7 @@ impl TanacodeApp {
                 }))
             })
             .collect();
-        let place = PhonePlace::Search(query.to_owned());
+        let place = PhonePlace::Search(query.clone());
         self.phone_view(&place, hits.len() > depth, &items)
     }
 

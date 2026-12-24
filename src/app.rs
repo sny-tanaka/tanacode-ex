@@ -3056,6 +3056,8 @@ pub(crate) struct TanacodeApp {
     phone: phone_channels::PhoneChannels,
     /// スマホで開いている会話の、やることとタスク・入力の候補の材料。
     phone_talk: phone_talk::PhoneTalk,
+    /// スマホの Markdown のプレビューに出す図。
+    phone_diagrams: crate::diagram::Diagrams,
     remote_published: f64,
     /// 前に写しを作ったときに、スマホが開いていた会話（変わったら、間引きを待たずにすぐ作る）。
     remote_opened: std::collections::HashSet<String>,
@@ -3760,6 +3762,7 @@ impl TanacodeApp {
             remote_app: crate::remote_app::AppSide::new(terminals.clone(), browsers.clone()),
             phone: phone_channels::PhoneChannels::default(),
             phone_talk: phone_talk::PhoneTalk::default(),
+            phone_diagrams: crate::diagram::Diagrams::default(),
             remote_published: f64::NEG_INFINITY,
             remote_opened: std::collections::HashSet::new(),
             remote_resync: 0,
@@ -14369,15 +14372,7 @@ impl TanacodeApp {
                 viewer_closed: self.l.t("editor_pdf_viewer_closed"),
                 crashed: self.l.t("editor_pdf_crashed"),
             },
-            diagram: crate::diagram::DiagramTexts {
-                failed: self.l.t("editor_diagram_failed"),
-                not_ready: self.l.t("editor_diagram_not_ready"),
-                timed_out: self.l.t("editor_diagram_timed_out"),
-                viewer_closed: self.l.t("editor_diagram_viewer_closed"),
-                too_large: self.l.t("editor_diagram_too_large"),
-                image_failed: self.l.t("editor_diagram_image_failed"),
-                unreadable: self.l.t("editor_diagram_unreadable"),
-            },
+            diagram: self.diagram_texts(),
         };
         let key = self.agent().key.clone();
         let root = self.agent().workspace.clone();
@@ -14467,6 +14462,19 @@ impl TanacodeApp {
                 &self.l.t("walkthrough_range_question"),
             );
             self.send_prompt(prompt, now);
+        }
+    }
+
+    /// 図を描けなかったときの文。
+    fn diagram_texts(&self) -> crate::diagram::DiagramTexts {
+        crate::diagram::DiagramTexts {
+            failed: self.l.t("editor_diagram_failed"),
+            not_ready: self.l.t("editor_diagram_not_ready"),
+            timed_out: self.l.t("editor_diagram_timed_out"),
+            viewer_closed: self.l.t("editor_diagram_viewer_closed"),
+            too_large: self.l.t("editor_diagram_too_large"),
+            image_failed: self.l.t("editor_diagram_image_failed"),
+            unreadable: self.l.t("editor_diagram_unreadable"),
         }
     }
 
@@ -25242,6 +25250,7 @@ impl TanacodeApp {
 
     /// スマホの画面からの頼みを受け、つながっている間は一覧と会話を出します。
     fn sync_remote_app(&mut self, now: f64) {
+        self.pump_phone_diagrams(now);
         for command in self.remote_app.take_commands() {
             self.apply_remote_command(command, now);
             self.remote_published = f64::NEG_INFINITY;
@@ -61034,6 +61043,47 @@ mod tests {
         assert_eq!(shown(&mut app, 200.0)["walk"]["current"], 1);
         assert_eq!(ask(&mut app, "code_walk_close", json!({})), done);
         assert_eq!(shown(&mut app, 300.0)["walk"]["open"], false);
+    }
+
+    #[test]
+    fn スマホの投稿の検索を_チャンネルと投稿者とアーカイブで絞り込める() {
+        use crate::remote_app::PhonePlace;
+        let dir = workspace();
+        let mut app = ollama_app(dir.path());
+        app.db = Some(crate::db::Db::memory().unwrap());
+        app.save_channel(0);
+        app.save_agent(0);
+        let channel = app.channels[0].id.clone();
+        let agent = app.agents[0].key.clone();
+        app.publish(0, Member::User, "請求書を確認する".to_owned(), None, 1.0);
+        app.publish(
+            0,
+            Member::Agent(agent.clone()),
+            "請求書を直した".to_owned(),
+            None,
+            2.0,
+        );
+        let mut found = |key: &str, now: f64| {
+            assert_eq!(PhonePlace::parse(key).unwrap().key(), key);
+            phone_opens(&app, key);
+            app.sync_remote_app(now);
+            app.sync_remote_app(now + 50.0);
+            remote_conversation_json(&app, key)["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["text"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(found("search:請求書", 100.0).len(), 2);
+        assert_eq!(found("search++user+:請求書", 200.0), ["請求書を確認する"]);
+        let by_agent = format!("search+{channel}+{agent}+1:請求書");
+        assert_eq!(found(&by_agent, 300.0), ["請求書を直した"]);
+        let elsewhere = format!("search+{agent}++:請求書");
+        assert!(found(&elsewhere, 400.0).is_empty());
+        for broken in ["search+:x", "search+a/b++:x", "search+++2:x", "search+++:"] {
+            assert_eq!(PhonePlace::parse(broken), None, "{broken}");
+        }
     }
 
     #[test]

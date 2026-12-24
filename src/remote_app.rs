@@ -1153,6 +1153,88 @@ pub(crate) fn parse_memo_request(message: &Value) -> Option<MemoRequest> {
     })
 }
 
+/// コードを見ながらの、スマホからの操作の中身。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum CodeDeed {
+    /// 行へのコメントを、次の依頼に添える一覧に追加する。
+    Comment {
+        path: String,
+        start: usize,
+        end: usize,
+        text: String,
+    },
+    /// 一覧の `row` 番目を消す（`place` と `text` は見えていた中身）。
+    Uncomment {
+        row: usize,
+        place: String,
+        text: String,
+    },
+    /// ウォークスルーの今のステップ。
+    Walk,
+    WalkGo {
+        step: usize,
+    },
+    WalkClose,
+    /// 今のステップについて質問する。
+    WalkAsk {
+        text: String,
+    },
+}
+
+/// コードを見ながらの操作の依頼（`{type:call, kind:code_comment など, agent: エージェントの鍵, …}`）。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CodeRequest {
+    pub agent: String,
+    pub deed: CodeDeed,
+    pub answer: Answer<Value>,
+}
+
+/// コードを見ながらの操作の依頼の種類の頭。
+const CODE_CALL: &str = "code_";
+/// パスの長さの上限（バイト）。
+const MAX_CODE_PATH: usize = 4_096;
+
+/// コードを見ながらの操作の依頼を読む（形が違えば `None`）。
+pub(crate) fn parse_code_request(message: &Value) -> Option<CodeRequest> {
+    let text = |key: &str| {
+        message[key]
+            .as_str()
+            .filter(|text| !text.trim().is_empty() && text.chars().count() <= MAX_REQUEST)
+            .map(str::to_owned)
+    };
+    let number = |key: &str| usize::try_from(message[key].as_u64()?).ok();
+    let deed = match message["kind"].as_str()?.strip_prefix(CODE_CALL)? {
+        "comment" => {
+            let (start, end) = (number("start")?, number("end")?);
+            CodeDeed::Comment {
+                path: text("path").filter(|path| path.len() <= MAX_CODE_PATH)?,
+                start: Some(start).filter(|start| (1..=end).contains(start))?,
+                end,
+                text: text("text")?,
+            }
+        }
+        "uncomment" => CodeDeed::Uncomment {
+            row: number("row")?,
+            place: text("place")?,
+            text: text("text")?,
+        },
+        "walk" => CodeDeed::Walk,
+        "walk_go" => CodeDeed::WalkGo {
+            step: number("step")?,
+        },
+        "walk_close" => CodeDeed::WalkClose,
+        "walk_ask" => CodeDeed::WalkAsk {
+            text: text("text")?,
+        },
+        _ => return None,
+    };
+    Some(CodeRequest {
+        agent: agent_of(message)?,
+        deed,
+        answer: Answer::default(),
+    })
+}
+
 /// エージェントとの会話への、スマホからの操作。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum TalkDeed {
@@ -1370,6 +1452,7 @@ pub(crate) fn is_screen_call(kind: &str) -> bool {
         TALK_CALL,
         ME_CALL,
         MEMO_CALL,
+        CODE_CALL,
     ]
     .iter()
     .any(|head| kind.starts_with(head))
@@ -1390,6 +1473,9 @@ pub(crate) fn parse_screen_command(message: &Value, answer: Answer<Value>) -> Op
     } else if kind.starts_with(MEMO_CALL) {
         let request = parse_memo_request(message)?;
         Some(Command::Memo(MemoRequest { answer, ..request }))
+    } else if kind.starts_with(CODE_CALL) {
+        let request = parse_code_request(message)?;
+        Some(Command::Code(CodeRequest { answer, ..request }))
     } else if kind.starts_with(TALK_CALL) {
         let request = parse_talk_request(message)?;
         Some(Command::Talk(TalkRequest { answer, ..request }))
@@ -1526,6 +1612,8 @@ pub(crate) enum Command {
     Me(MeRequest),
     /// 「概要」「メモ」「コンテキスト」の画面からの依頼。
     Memo(MemoRequest),
+    /// コードを見ながらの操作の依頼。
+    Code(CodeRequest),
     Permission {
         agent: String,
         id: String,
@@ -1780,7 +1868,8 @@ pub(crate) fn parse_request(message: &Value) -> Option<PhoneRequest> {
         }
         _ => return None,
     };
-    let empty = text.is_empty() && files.is_empty();
+    // 行へのコメントだけを送る依頼（コメントは Mac の側で添える）は、文が無くてもよい。
+    let empty = text.is_empty() && files.is_empty() && message["reviews"] != true;
     (!empty && text.chars().count() <= MAX_REQUEST).then(|| PhoneRequest {
         agent,
         text: text.to_owned(),

@@ -206,6 +206,8 @@ In a conversation with an agent, tap its name to open its settings. You can edit
 
 Tap a channel's name and open Overview to see its purpose, what to remember, progress, remaining work and requests for you, and to add, edit, check off or delete cards. From an agent's settings you can open its memo and the breakdown of its context.
 
+In Files you can search by file name or file contents, and preview Markdown. For an agent's files, use Comment on lines to add comments that are sent with your next message. When an agent starts a walkthrough it appears above the message box, and you can step through it on your phone in sync with the Mac. Changes can be shown as a tree.
+
 Under You in the … menu you can change your status, your name and icon, and your custom stamps, and check the usage limits of each account. Pictures for the icon and stamps come from the photos on your phone.
 
 Create a channel from New channel in the channel list. Choose its working folder from inside your Mac's home folder or an external disk, or make a new one. Channel settings below the member list lets you change the name and working folder, turn "Respond to posts without a mention" on or off, and archive the channel. Restore it from Archived channels in the channel list.

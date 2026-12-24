@@ -747,7 +747,17 @@ impl TanacodeApp {
             Ok(found) => found,
             Err(refused) => return refused,
         };
-        let Some(mut out) = self.outgoing(text.to_owned(), text.to_owned(), items) else {
+        // 行へのコメントを添える（`/コマンド` には添えず、次の依頼まで残す）。
+        let key = self.agents[index].key.clone();
+        let comments = match &command {
+            None => self.review_comments.get(&key).cloned().unwrap_or_default(),
+            Some(_) => Vec::new(),
+        };
+        if text.is_empty() && items.is_empty() && comments.is_empty() {
+            return SendOutcome::refused(self.l.t("phone_comments_gone"));
+        }
+        let body = crate::review::compose(text, &comments, &self.l.t("review_prompt"));
+        let Some(mut out) = self.outgoing(body.clone(), body, items) else {
             return SendOutcome::refused(self.l.t("post_images_failed"));
         };
         // スマホの画面で人が打った文の `@サーバー:URI` も、入力欄と同じく拾って構造で渡す（確認なしで読む）。置けなかった
@@ -762,6 +772,7 @@ impl TanacodeApp {
             if !self.queue_held(index, hold, out, called) {
                 return SendOutcome::refused(self.l.t("post_images_failed"));
             }
+            self.drop_sent_comments(&key, comments.len());
             // 画像は受け箱の写しに移したので、届いた物はもう使わない。
             shown_once.iter().for_each(Copying::discard);
             let agent = &self.agents[index];
@@ -781,9 +792,17 @@ impl TanacodeApp {
         self.agents[index].to_latest = true;
         self.mark_run_quote(index, quote);
         self.show_attached(index, out.placed.names);
+        self.drop_sent_comments(&key, comments.len());
         // 中身を渡した画像の写しは、もう使わない。
         shown_once.iter().for_each(Copying::discard);
         SendOutcome::Started
+    }
+
+    /// 送った行へのコメントを、次の依頼に添える一覧から外します。
+    fn drop_sent_comments(&mut self, key: &str, count: usize) {
+        if let Some(list) = self.review_comments.get_mut(key) {
+            list.drain(..count.min(list.len()));
+        }
     }
 
     /// スマホの会話に出す、添えたファイルのカードの中身。

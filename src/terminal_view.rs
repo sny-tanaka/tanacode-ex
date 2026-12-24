@@ -289,7 +289,7 @@ impl ScreenAt {
         let screen = terminal.parser.screen();
         Self {
             scroll: screen.scrollback(),
-            size: screen.size(),
+            size: crate::terminal::screen_size(screen),
             moves: terminal.moves,
         }
     }
@@ -690,7 +690,7 @@ fn screen(ui: &mut Ui, terminals: &Terminals, id: &str, texts: &Texts) -> Option
     let painter = ui.painter_at(rect);
     let hovered_link = terminals.with(id, |terminal| {
         let screen = terminal.parser.screen();
-        let (rows, cols) = screen.size();
+        let (rows, cols) = crate::terminal::screen_size(screen);
         for row in 0..rows {
             let mut job = LayoutJob::default();
             let mut col = 0;
@@ -962,7 +962,7 @@ mod tests {
 
     #[test]
     fn 全角の字の右半分から選び始めたら_その字に寄せる() {
-        let mut parser = vt100::Parser::new(1, 10, 0);
+        let mut parser = crate::terminal::new_parser(1, 10, 0);
         parser.process("a漢b".as_bytes());
         assert_eq!(wide_start(parser.screen(), (0, 2)), (0, 1));
         assert_eq!(wide_start(parser.screen(), (0, 1)), (0, 1));
@@ -998,7 +998,7 @@ mod tests {
 
     #[test]
     fn 選んだ文は_折り返した行をつなぎ_終わりの空白を除く() {
-        let mut parser = vt100::Parser::new(4, 10, 0);
+        let mut parser = crate::terminal::new_parser(4, 10, 0);
         // 1 行目は 10 桁で折り返す。3 行目は短い行
         parser.process(b"$ echo abcdefgh\r\nok   \r\nnext");
         let text = |anchor, head| {
@@ -1144,7 +1144,7 @@ mod tests {
 
     #[test]
     fn 太字の基本の色を反転すると地が明るい色になり_薄い字は字の色だけを薄くする() {
-        let mut parser = vt100::Parser::new(1, 10, 0);
+        let mut parser = crate::terminal::new_parser(1, 10, 0);
         parser.process(b"\x1b[1;7;32mA\x1b[0m\x1b[2;48;5;196mB\x1b[0m\x1b[7mC");
         let colors = |col| {
             cell_colors(&crate::terminal::CellStyle::of(

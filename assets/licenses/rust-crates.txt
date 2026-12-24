@@ -522,14 +522,14 @@ ecb 0.1.2
   Source: https://crates.io/crates/ecb/0.1.2
   Texts: 6f58f94baa
 
-ecolor 0.38.0
+ecolor 0.38.1
   License: MIT OR Apache-2.0
-  Source: https://crates.io/crates/ecolor/0.38.0
+  Source: https://crates.io/crates/ecolor/0.38.1
   Texts: 95ca92f5f8 8173d5c29b
 
-eframe 0.38.0
+eframe 0.38.1
   License: MIT OR Apache-2.0
-  Source: https://crates.io/crates/eframe/0.38.0
+  Source: https://crates.io/crates/eframe/0.38.1
   Texts: 95ca92f5f8 8173d5c29b
 
 ego-tree 0.11.1
@@ -537,29 +537,29 @@ ego-tree 0.11.1
   Source: https://crates.io/crates/ego-tree/0.11.1
   Texts: ddea4e94a1
 
-egui 0.38.0
+egui 0.38.1
   License: MIT OR Apache-2.0
-  Source: https://crates.io/crates/egui/0.38.0
+  Source: https://crates.io/crates/egui/0.38.1
   Texts: 95ca92f5f8 8173d5c29b
 
-egui-wgpu 0.38.0
+egui-wgpu 0.38.1
   License: MIT OR Apache-2.0
-  Source: https://crates.io/crates/egui-wgpu/0.38.0
+  Source: https://crates.io/crates/egui-wgpu/0.38.1
   Texts: 95ca92f5f8 8173d5c29b
 
-egui-winit 0.38.0
+egui-winit 0.38.1
   License: MIT OR Apache-2.0
-  Source: https://crates.io/crates/egui-winit/0.38.0
+  Source: https://crates.io/crates/egui-winit/0.38.1
   Texts: 95ca92f5f8 8173d5c29b
 
-egui_extras 0.38.0
+egui_extras 0.38.1
   License: MIT OR Apache-2.0
-  Source: https://crates.io/crates/egui_extras/0.38.0
+  Source: https://crates.io/crates/egui_extras/0.38.1
   Texts: 95ca92f5f8 8173d5c29b
 
-egui_system_font_provider 0.38.0
+egui_system_font_provider 0.38.1
   License: MIT OR Apache-2.0
-  Source: https://crates.io/crates/egui_system_font_provider/0.38.0
+  Source: https://crates.io/crates/egui_system_font_provider/0.38.1
   Texts: 95ca92f5f8 8173d5c29b
 
 either 1.19.0
@@ -567,9 +567,9 @@ either 1.19.0
   Source: https://crates.io/crates/either/1.19.0
   Texts: a60eea8175 7576269ea7
 
-emath 0.38.0
+emath 0.38.1
   License: MIT OR Apache-2.0
-  Source: https://crates.io/crates/emath/0.38.0
+  Source: https://crates.io/crates/emath/0.38.1
   Texts: 95ca92f5f8 8173d5c29b
 
 encoding_rs 0.8.44
@@ -592,14 +592,14 @@ enumn 0.1.14
   Source: https://crates.io/crates/enumn/0.1.14
   Texts: 62c7a1e35f 23f18e03dc
 
-epaint 0.38.0
+epaint 0.38.1
   License: MIT OR Apache-2.0
-  Source: https://crates.io/crates/epaint/0.38.0
+  Source: https://crates.io/crates/epaint/0.38.1
   Texts: 95ca92f5f8 8173d5c29b
 
-epaint_default_fonts 0.38.0
+epaint_default_fonts 0.38.1
   License: (MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0
-  Source: https://crates.io/crates/epaint_default_fonts/0.38.0
+  Source: https://crates.io/crates/epaint_default_fonts/0.38.1
   Texts: 95ca92f5f8 8173d5c29b 6a73f9541c 2f0015108d b9d2c1d909 47c0cccbee
 
 equivalent 1.0.3
@@ -1217,6 +1217,11 @@ objc2-quartz-core 0.3.2
   Source: https://crates.io/crates/objc2-quartz-core/0.3.2
   Texts: 7f976f7e9c e353f37b12 074e6e32c8
 
+objc2-uniform-type-identifiers 0.3.2
+  License: Zlib OR Apache-2.0 OR MIT
+  Source: https://crates.io/crates/objc2-uniform-type-identifiers/0.3.2
+  Texts: 7f976f7e9c e353f37b12 074e6e32c8
+
 once_cell 1.21.4
   License: MIT OR Apache-2.0
   Source: https://crates.io/crates/once_cell/1.21.4
@@ -1452,10 +1457,10 @@ resvg 0.50.0
   Source: https://crates.io/crates/resvg/0.50.0
   Texts: a6cba85bc9 f5d934dc28 35efe9e891
 
-rfd 0.15.4
+rfd 0.18.0
   License: MIT
-  Source: https://crates.io/crates/rfd/0.15.4
-  Texts: 65fc947f4b
+  Source: https://crates.io/crates/rfd/0.18.0
+  Texts: 65fc947f4b ae26bc7b1b
 
 rgb 0.8.53
   License: MIT
@@ -1797,9 +1802,9 @@ tinyvec 1.13.3
   Source: https://crates.io/crates/tinyvec/1.13.3
   Texts: c71d239df9 fd80a26fbb 84b34dd760
 
-tokio 1.54.1
+tokio 1.54.2
   License: MIT
-  Source: https://crates.io/crates/tokio/1.54.1
+  Source: https://crates.io/crates/tokio/1.54.2
   Texts: 253cd04c67
 
 tokio-macros 2.7.2
@@ -1972,9 +1977,9 @@ vello_cpu 0.4.0
   Source: https://crates.io/crates/vello_cpu/0.4.0
   Texts: a6cba85bc9 adf157330f 55a4095485
 
-vt100 0.16.2
+vt100 0.18.1
   License: MIT
-  Source: https://crates.io/crates/vt100/0.16.2
+  Source: https://crates.io/crates/vt100/0.18.1
   Texts: 53a04b0a11
 
 vte 0.15.0
@@ -19026,6 +19031,32 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
+
+========================================================================
+[ae26bc7b1b]
+========================================================================
+
+MIT License
+
+Copyright (c) 2020 Bilal Elmoussaoui
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 ========================================================================
 [ae56665ac7]

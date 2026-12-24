@@ -9,6 +9,7 @@ use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde_json::{Value, json};
 use std::{
     io::{Read, Write},
+    num::NonZeroU16,
     path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -262,7 +263,7 @@ impl Terminals {
             title: format!("{name} {number}"),
             tag: tag.map(str::to_owned),
             cwd: cwd.display().to_string(),
-            parser: vt100::Parser::new(size.rows, size.cols, SCROLLBACK),
+            parser: new_parser(size.rows, size.cols, SCROLLBACK),
             input,
             pending,
             master: pair.master,
@@ -383,9 +384,11 @@ impl Terminals {
         let (rows, cols) = (rows.max(2), cols.max(10));
         let mut inner = self.lock();
         if let Some(terminal) = inner.list.iter_mut().find(|terminal| terminal.id == id)
-            && terminal.parser.screen().size() != (rows, cols)
+            && screen_size(terminal.parser.screen()) != (rows, cols)
         {
-            terminal.parser.screen_mut().set_size(rows, cols);
+            terminal
+                .parser
+                .set_size(at_least_one(rows), at_least_one(cols));
             let _ = terminal.master.resize(PtySize {
                 rows,
                 cols,
@@ -567,7 +570,7 @@ impl Terminals {
         let before = self.with(id, |terminal| {
             let all = all_lines(&mut terminal.parser);
             let (row, _) = terminal.parser.screen().cursor_position();
-            let (rows, _) = terminal.parser.screen().size();
+            let (rows, _) = screen_size(terminal.parser.screen());
             // 打つ前のカーソルの行の、全体での位置。
             let cursor = all.len().saturating_sub(rows as usize) + row as usize;
             (cursor, all.get(cursor).cloned().unwrap_or_default())
@@ -651,6 +654,22 @@ pub(crate) fn typed(arguments: &Value) -> Result<Typed, String> {
     })
 }
 
+/// 行と桁の数を `vt100` に渡す形にします（0 は受け取れないので、1 にします）。
+fn at_least_one(count: u16) -> NonZeroU16 {
+    NonZeroU16::new(count).unwrap_or(NonZeroU16::MIN)
+}
+
+/// 行・桁・流れた行の上限を決めて、画面の読み手を作ります。
+pub(crate) fn new_parser(rows: u16, cols: u16, scrollback: usize) -> vt100::Parser {
+    vt100::Parser::new(at_least_one(rows), at_least_one(cols), scrollback)
+}
+
+/// 画面の行と桁の数。
+pub(crate) fn screen_size(screen: &vt100::Screen) -> (u16, u16) {
+    let (rows, cols) = screen.size();
+    (rows.get(), cols.get())
+}
+
 /// 流れた行として持っている行の数（人が上へ送って読んでいる位置は変えない）。
 fn scrollback_rows(parser: &mut vt100::Parser) -> usize {
     let offset = parser.screen().scrollback();
@@ -670,7 +689,8 @@ fn process_counting(parser: &mut vt100::Parser, bytes: &[u8]) -> u64 {
         parser.screen_mut().set_scrollback(offset);
     }
     let after = scrollback_rows(parser);
-    let moved = after.saturating_sub(before);
+    // 減るのは、プログラムが流れた行を消したとき（`clear` の CSI 3 J）。選んだ所がずれるので、同じく数える。
+    let moved = after.abs_diff(before);
     // 上限まで溜まると数が増えないので、出力が来たら必ず進める（折り返しや CSI S で流れても、
     // 選んだ所を中身とずれたまま残さない側に倒す）。
     if moved == 0 && after == SCROLLBACK && !bytes.is_empty() {
@@ -733,7 +753,7 @@ impl ScreenLink {
 
 /// 今見えている画面の URL。折り返した行（`row_wrapped`）は次の行とつないで探します（2 行にまたがる URL も 1 つ）。
 pub(crate) fn screen_links(screen: &vt100::Screen) -> Vec<ScreenLink> {
-    let (rows, cols) = screen.size();
+    let (rows, cols) = screen_size(screen);
     let mut found = Vec::new();
     // つないだ行の字と、字ごとのます目（行・始め・終わり）。
     let mut line = String::new();
@@ -789,21 +809,21 @@ fn clear_screen(parser: &mut vt100::Parser) -> bool {
     // 上へ送って読んでいても、今の画面のカーソルの行を残す。
     parser.screen_mut().set_scrollback(0);
     let screen = parser.screen();
-    let (rows, cols) = screen.size();
+    let (rows, cols) = screen_size(screen);
     let (row, col) = screen.cursor_position();
     let line = screen
         .rows_formatted(0, cols)
         .nth(usize::from(row))
         .unwrap_or_default();
-    let mut next = vt100::Parser::new(rows, cols, SCROLLBACK);
-    next.process(&screen.input_mode_formatted());
+    let mut next = new_parser(rows, cols, SCROLLBACK);
+    next.process(screen.input_mode_formatted().as_bytes());
     if screen.hide_cursor() {
         next.process(HIDE_CURSOR);
     }
-    next.process(&line);
+    next.process(line.as_bytes());
     // 行の中の位置へカーソルを戻す（1 から数える）。
     next.process(format!("\x1b[1;{}H", col + 1).as_bytes());
-    next.process(&screen.attributes_formatted());
+    next.process(screen.attributes_formatted().as_bytes());
     *parser.screen_mut() = next.screen().clone();
     true
 }
@@ -814,7 +834,7 @@ fn clear_screen(parser: &mut vt100::Parser) -> bool {
 /// 人が上へ送って読んでいる位置は変えない。
 pub(crate) fn tail_lines(parser: &mut vt100::Parser, back: usize) -> Vec<String> {
     let mut lines = tail_rows(parser, back, |screen, _| {
-        let cols = screen.size().1;
+        let (_, cols) = screen_size(screen);
         screen.rows(0, cols).collect()
     });
     while lines.last().is_some_and(|line| line.trim().is_empty()) {
@@ -832,7 +852,7 @@ fn tail_rows<T: Clone + Default>(
 ) -> Vec<T> {
     let screen = parser.screen_mut();
     let keep = screen.scrollback();
-    let rows = screen.size().0;
+    let (rows, _) = screen_size(screen);
     screen.set_scrollback(back);
     let start = screen.scrollback();
     let mut lines = vec![T::default(); start + rows as usize];
@@ -964,9 +984,9 @@ pub(crate) fn cursor_cell(screen: &vt100::Screen) -> Option<(u16, u16)> {
     if screen.hide_cursor() {
         return None;
     }
-    let (rows, cols) = screen.size();
+    let (rows, cols) = screen_size(screen);
     let (row, col) = screen.cursor_position();
-    if cols == 0 || row >= rows {
+    if row >= rows {
         return None;
     }
     let mut col = col.min(cols - 1);
@@ -984,7 +1004,7 @@ pub(crate) fn cursor_cell(screen: &vt100::Screen) -> Option<(u16, u16)> {
 /// 色とカーソルを出す）。カーソルは、隠していなければ今の画面の `cursor_cell` に付ける。
 pub(crate) fn tail_styled(parser: &mut vt100::Parser, back: usize) -> Vec<StyledLine> {
     let mut lines = tail_rows(parser, back, |screen, live| {
-        let (rows, cols) = screen.size();
+        let (rows, cols) = screen_size(screen);
         let cursor = live.then(|| cursor_cell(screen)).flatten();
         (0..rows)
             .map(|row| {
@@ -1138,7 +1158,7 @@ mod tests {
 
     #[test]
     fn ます目の見た目は色を表で直し_太字の基本の色は明るくする() {
-        let mut parser = vt100::Parser::new(2, 20, 0);
+        let mut parser = new_parser(2, 20, 0);
         // 赤・太字の緑・256 色の 196・RGB の背景・反転・薄い・斜体・下線
         parser.process(
             b"\x1b[31mR\x1b[0m\x1b[1;32mG\x1b[0m\x1b[38;5;196mX\x1b[0m\x1b[48;2;1;2;3mB\x1b[0m\x1b[7mI\x1b[0m\x1b[2;3;4mD\x1b[0m",
@@ -1167,7 +1187,7 @@ mod tests {
 
     #[test]
     fn 右端まで埋まった行のカーソルは最後の桁に付ける() {
-        let mut parser = vt100::Parser::new(2, 5, 0);
+        let mut parser = new_parser(2, 5, 0);
         parser.process(b"abcde");
         // vt100 は桁を画面の外（5）にする。Mac とスマホは最後の桁（4）に寄せる
         assert_eq!(parser.screen().cursor_position(), (0, 5));
@@ -1178,7 +1198,7 @@ mod tests {
 
     #[test]
     fn 全角の字と結合文字は_1_つのます目にし_右半分のカーソルはその字に付ける() {
-        let mut parser = vt100::Parser::new(2, 10, 0);
+        let mut parser = new_parser(2, 10, 0);
         // 全角の「あ」（0・1 桁）、結合文字の付いた e（2 桁）、x（3 桁）。カーソルを「あ」の右半分（1 桁）に置く
         parser.process("あe\u{301}x\x1b[2G".as_bytes());
         assert_eq!(parser.screen().cursor_position(), (0, 1));
@@ -1195,7 +1215,7 @@ mod tests {
 
     #[test]
     fn 太字と反転が同時のます目は明るい色と反転を持つ() {
-        let mut parser = vt100::Parser::new(1, 10, 0);
+        let mut parser = new_parser(1, 10, 0);
         parser.process(b"\x1b[1;7;32mok\x1b[0m");
         parser.process(b"\x1b[?25l");
         let lines = tail_styled(&mut parser, 0);
@@ -1208,7 +1228,7 @@ mod tests {
 
     #[test]
     fn 見た目付きの行は同じ見た目をまとめ_カーソルのます目を分け_字の行と同じ行を読む() {
-        let mut parser = vt100::Parser::new(3, 20, 100);
+        let mut parser = new_parser(3, 20, 100);
         for index in 0..10 {
             parser.process(format!("line{index}\r\n").as_bytes());
         }
@@ -1408,7 +1428,7 @@ mod tests {
 
     #[test]
     fn 画面を消すと_カーソルの行だけを上に残し_流れた行も消す() {
-        let mut parser = vt100::Parser::new(3, 20, 100);
+        let mut parser = new_parser(3, 20, 100);
         // 貼り付けの囲みを入れ、5 行出して流し、プロンプトの行で止める
         parser.process(b"\x1b[?2004h1\r\n2\r\n3\r\n4\r\n$ ls");
         assert!(clear_screen(&mut parser));
@@ -1429,7 +1449,7 @@ mod tests {
 
     #[test]
     fn 出力で画面が流れた行の数を数え_上へ送って読んでいる位置は保つ() {
-        let mut parser = vt100::Parser::new(3, 20, 100);
+        let mut parser = new_parser(3, 20, 100);
         // 画面に収まる間は流れない
         assert_eq!(process_counting(&mut parser, b"1\r\n2\r\n3"), 0);
         // 2 行足すと 2 行流れる
@@ -1444,8 +1464,32 @@ mod tests {
     }
 
     #[test]
+    fn プログラムが流れた行を消したら_消えた分も数える() {
+        let mut parser = new_parser(3, 20, 100);
+        assert_eq!(process_counting(&mut parser, b"1\r\n2\r\n3\r\n4\r\n5"), 2);
+        // `clear` が送る並び（左上へ・画面を消す・流れた行を消す）
+        assert_eq!(process_counting(&mut parser, b"\x1b[H\x1b[2J\x1b[3J"), 2);
+        assert_eq!(scrollback_rows(&mut parser), 0);
+        assert!(all_lines(&mut parser).is_empty());
+    }
+
+    #[test]
+    fn 画面を低くしてもカーソルの行は残り_高く戻すと流れた行も戻る() {
+        let mut parser = new_parser(4, 20, 100);
+        parser.process(b"1\r\n2\r\n3\r\n$ ");
+        parser.set_size(at_least_one(2), at_least_one(20));
+        assert_eq!(parser.screen().contents(), "3\n$ ");
+        assert_eq!(scrollback_rows(&mut parser), 2);
+        parser.set_size(at_least_one(4), at_least_one(20));
+        assert_eq!(scrollback_rows(&mut parser), 0);
+        assert_eq!(parser.screen().cursor_position(), (3, 2));
+        // 0 は受け取れないので 1 にする
+        assert_eq!(screen_size(new_parser(0, 0, 0).screen()), (1, 1));
+    }
+
+    #[test]
     fn 流れた行が上限まで溜まったら_出力が来るたびに必ず数を進める() {
-        let mut parser = vt100::Parser::new(2, 10, SCROLLBACK);
+        let mut parser = new_parser(2, 10, SCROLLBACK);
         let filler: Vec<u8> = b"x\r\n".repeat(SCROLLBACK + 5);
         parser.process(&filler);
         assert_eq!(scrollback_rows(&mut parser), SCROLLBACK);
@@ -1460,7 +1504,7 @@ mod tests {
 
     #[test]
     fn 上へ送って読んでいても_残すのは今の画面のカーソルの行() {
-        let mut parser = vt100::Parser::new(3, 20, 100);
+        let mut parser = new_parser(3, 20, 100);
         parser.process(b"old1\r\nold2\r\nold3\r\nold4\r\n$ ");
         parser.screen_mut().set_scrollback(2);
         assert!(clear_screen(&mut parser));
@@ -1471,7 +1515,7 @@ mod tests {
 
     #[test]
     fn 消してもカーソルを隠したままにし_途中の制御の並びは続きとして読む() {
-        let mut parser = vt100::Parser::new(3, 20, 100);
+        let mut parser = new_parser(3, 20, 100);
         parser.process(b"\x1b[?25l$ ");
         // 色を変える並びの途中まで届いたところで消す
         parser.process(b"\x1b[3");
@@ -1529,7 +1573,7 @@ mod tests {
 
     #[test]
     fn 折り返して_2_行にまたがる_url_は_1_つにつなぐ() {
-        let mut parser = vt100::Parser::new(3, 12, 0);
+        let mut parser = new_parser(3, 12, 0);
         // 12 桁で折り返す。2 行目の 6 桁目まで URL
         parser.process(b"> https://ab.cd/e f");
         let links = screen_links(parser.screen());
@@ -1543,14 +1587,14 @@ mod tests {
         assert!(links[0].contains(1, 3));
         assert!(!links[0].contains(1, 6));
         // 折り返していない行はつながない
-        let mut parser = vt100::Parser::new(3, 12, 0);
+        let mut parser = new_parser(3, 12, 0);
         parser.process(b"https://a.b\r\nc");
         assert_eq!(screen_links(parser.screen())[0].url, "https://a.b");
     }
 
     #[test]
     fn 流れた行も含めて読む() {
-        let mut parser = vt100::Parser::new(3, 20, 100);
+        let mut parser = new_parser(3, 20, 100);
         for n in 1..=7 {
             parser.process(format!("line {n}\r\n").as_bytes());
         }

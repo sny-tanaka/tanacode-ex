@@ -205,9 +205,30 @@ impl TanacodeApp {
             return json!({ "state": "gone" });
         };
         typed.leaving = Some(token.to_owned());
-        let mut originals = typed.image_names.iter();
+        let (stored, names) = (delivery.images.clone(), typed.image_names.clone());
+        let text = delivery.text.clone();
+        let quote = entry_quote::of_delivery(delivery);
+        self.save_agent(index);
+        let (files, lost) = self.drafts_for_phone(&stored, &names);
+        let mut value = json!({ "state": "returning", "text": text, "files": files, "lost": lost });
+        // 引用は ID と、札に出す中身で渡し、送り直すときに ID が戻って来る。
+        if let Some(quote) = quote {
+            let view = self.entry_quote_view(index, &quote);
+            value["quote"] = entry_quote::for_phone(&self.l, (&quote.post, quote.part), &view);
+        }
+        value
+    }
+
+    /// 送った添付の写しを、送る前の添付としてスマホに渡す形にします（渡せるもの・写せなかったものの名前）。
+    /// `originals` は、貼った画像の元の名前。
+    pub(super) fn drafts_for_phone(
+        &self,
+        stored: &[String],
+        originals: &[String],
+    ) -> (Vec<Value>, Vec<String>) {
+        let mut originals = originals.iter();
         let (mut files, mut lost) = (Vec::new(), Vec::new());
-        for stored in &delivery.images {
+        for stored in stored {
             let name = if crate::post_file::is_file(stored) {
                 crate::post_file::display_name(stored)
             } else {
@@ -222,16 +243,7 @@ impl TanacodeApp {
                 None => lost.push(name.to_owned()),
             }
         }
-        let text = delivery.text.clone();
-        let quote = entry_quote::of_delivery(delivery);
-        self.save_agent(index);
-        let mut value = json!({ "state": "returning", "text": text, "files": files, "lost": lost });
-        // 引用は ID と、札に出す中身で渡し、送り直すときに ID が戻って来る。
-        if let Some(quote) = quote {
-            let view = self.entry_quote_view(index, &quote);
-            value["quote"] = entry_quote::for_phone(&self.l, (&quote.post, quote.part), &view);
-        }
-        value
+        (files, lost)
     }
 
     /// 取り消しの 2 段目。スマホが文と添付を受け取ったので、受け箱から外します。`returned` なら、スマホは入力欄に戻してよく、

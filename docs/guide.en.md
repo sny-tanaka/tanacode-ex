@@ -186,7 +186,13 @@ Switch screens with the tabs at the bottom of the phone.
 - **Inbox**: confirmations waiting for you, mentions of you and stamps on your posts.
 - **Search**: finds channels, agents and posts.
 
-In channels and threads you can post, reply, mention, attach images and files, and answer confirmation and question cards. Touch and hold a post to add a stamp, reply in a thread, copy it or save it for later; on your own posts you can also edit and delete. In a conversation with an agent, touch and hold a message or a reply to quote it, copy it or select text.
+In channels and threads you can post, reply, mention, attach images and files, and answer confirmation and question cards. Touch and hold a post to add a stamp, reply in a thread, quote it, copy it, save it for later or set a reminder; on your own posts you can also edit and delete. In a conversation with an agent, touch and hold a message or a reply to quote it, copy it or select text.
+
+Use the clock button in the message box to schedule a post or a message to an agent. Scheduled items are listed above the message box, where you can send them now, change the time or cancel them. A cancelled item goes back into the message box. The Mac must be running for it to be sent.
+
+Touch and hold a post that has replies to name its thread. Tap a mention in a post to open the conversation with that agent, or tap the path of a file in the working folder to open it. You can narrow the inbox to unread items.
+
+Unsent text is kept on the phone and can be opened from Drafts in the channel list. Drafts are not shared with the Mac, and logging out deletes them.
 
 When you deny a confirmation, you can say why. You can also answer requests to act in the browser and questions from MCP servers. Signing in to an MCP server, entering keys, and opening a page that a question needs are done on the Mac.
 

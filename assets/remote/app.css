@@ -169,6 +169,7 @@ body.app button:disabled { opacity: 0.4; cursor: default; }
 .queue-note { color: var(--text-secondary); font-size: 13px; }
 .queue-head .tool-button { flex: none; }
 .queue-row { display: flex; align-items: center; gap: 8px; min-height: 44px; border-top: 1px solid var(--border-subtle); color: var(--text-secondary); }
+.queue-when { flex: none; font-size: 13px; font-variant-numeric: tabular-nums; }
 .queue-text { flex: 1; min-width: 0; overflow: hidden; color: var(--text-primary); font-size: 15px; text-overflow: ellipsis; white-space: nowrap; }
 .queue-row .queue-note { flex: none; }
 .queue-remove { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 44px; height: 44px; color: var(--text-secondary); background: none; border: none; }
@@ -533,6 +534,9 @@ label.field > .picker, label.field > .name-box { margin: 0; }
 .md-rule { height: 1px; margin: 8px 0; background: var(--border-strong); border: none; }
 .md-link { color: var(--blue); text-decoration: none; }
 .md-at { padding: 0 4px; color: var(--blue); background: var(--blue-a14); border-radius: var(--r-xs); }
+.md-at.opens { min-height: 0; border: none; font: inherit; }
+.md-path { cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
+span.md-path { color: var(--blue); }
 .md-at.me { color: var(--mention); background: var(--mention-a20); }
 .md-table { overflow-x: auto; }
 .md-table table { border-collapse: collapse; font-size: 13px; white-space: normal; }
@@ -550,6 +554,7 @@ label.field > .picker, label.field > .name-box { margin: 0; }
 .stamp-chip.add { color: var(--text-secondary); }
 .replies { display: flex; align-items: center; gap: 8px; max-width: 100%; min-height: 44px; margin: 0 0 -4px -4px; padding: 0 8px 0 4px; background: none; border: none; border-radius: var(--r-sm); font-size: 13px; line-height: 18px; }
 .replies .face + .face { margin-left: -12px; box-shadow: 0 0 0 2px var(--bg-chrome); }
+.replies-name { min-width: 0; overflow: hidden; color: var(--text-primary); font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 .replies-count { color: var(--blue); font-weight: 700; }
 .replies.unread .replies-count { font-weight: 700; }
 .replies.unread .replies-count::after { content: ''; display: inline-block; width: 8px; height: 8px; margin-left: 8px; background: var(--blue); border-radius: 50%; }
@@ -576,6 +581,9 @@ label.field > .picker, label.field > .name-box { margin: 0; }
 .news-title { overflow: hidden; color: var(--text-primary); font-size: 15px; line-height: 20px; text-overflow: ellipsis; white-space: nowrap; }
 .news.strong .news-title { color: var(--text-heading); font-weight: 700; }
 .news-body { display: -webkit-box; overflow: hidden; color: var(--text-secondary); font-size: 13px; line-height: 18px; overflow-wrap: anywhere; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+.news.done .news-body, .news.done .news-title { color: var(--text-secondary); }
+.news.done .news-foot { color: var(--text-secondary); }
+.news > .queue-remove { margin: 0 -8px 0 0; }
 .news-foot { color: var(--blue); font-size: 12px; line-height: 16px; }
 .news-dot { width: 8px; height: 8px; background: var(--blue); border-radius: var(--r-full); }
 /* 未読の印は、時刻の下に重ねる（印の有る行と無い行で、時刻の右端をそろえる） */
@@ -602,16 +610,16 @@ body.app.typing .composer { padding-bottom: max(8px, env(safe-area-inset-bottom)
 .slim .composer-row { display: contents; }
 .slim .composer-left { order: -1; }
 .slim .request { height: 40px !important; padding-left: 4px; padding-right: 16px; overflow: hidden; white-space: nowrap; -webkit-mask-image: linear-gradient(to left, transparent 12px, #000 32px); mask-image: linear-gradient(to left, transparent 12px, #000 32px); }
-.slim .composer-row .send, .slim .composer-left .at { display: none; }
+.slim .composer-right, .slim .composer-left .at { display: none; }
 .compose-box:focus-within { background: linear-gradient(var(--bg-input), var(--bg-input)) padding-box, linear-gradient(90deg, var(--agent), var(--ide) 55%, var(--blue)) border-box; border-color: transparent; }
 .compose-box > .attached, .compose-box > .quote-strip, .compose-box > .composer-note { margin: 4px 4px 0; }
 .request { width: 100%; min-height: 40px; max-height: 35vh; padding: 8px 12px; color: var(--text-heading); background: none; border: none; outline: none; font: 16px/24px var(--font-ui); resize: none; }
 .composer-row { display: flex; align-items: center; justify-content: space-between; }
-.composer-left { display: flex; gap: 4px; }
-.composer-left .tool-button, .composer-row .send, .stop-run { position: relative; display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; min-height: 44px; padding: 0; background: none; border: none; border-radius: var(--r-md); color: var(--text-secondary); }
-.composer-left .icon, .composer-row .send .icon, .stop-run .icon { width: 20px; height: 20px; }
-.composer-left .tool-button[hidden], .stop-run[hidden] { display: none; }
-.composer-left .tool-button span, .stop-run span, .composer-row .send span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.composer-left, .composer-right { display: flex; gap: 4px; }
+.composer-left .tool-button, .composer-right .tool-button, .stop-run { position: relative; display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; min-height: 44px; padding: 0; background: none; border: none; border-radius: var(--r-md); color: var(--text-secondary); }
+.composer-left .icon, .composer-right .icon, .stop-run .icon { width: 20px; height: 20px; }
+.composer-left .tool-button[hidden], .composer-right .tool-button[hidden], .stop-run[hidden] { display: none; }
+.composer-left .tool-button span, .composer-right .tool-button span, .stop-run span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .composer-left .stop-run { color: var(--danger); }
 .composer-left .stop-run > .icon { color: inherit; }
 .edit-strip { padding-left: 8px; color: var(--text-secondary); }
@@ -665,3 +673,24 @@ body.app.typing .composer { padding-bottom: max(8px, env(safe-area-inset-bottom)
   /* 飛んだ先の行の点滅は、場所を知らせる物なので残す */
   *:not(.flash), *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+/* 下から出るシート（予約・リマインダーの時刻と、行の操作） */
+.sheet-dialog { box-sizing: border-box; inset: auto 0 0; width: 100%; max-width: 560px; max-height: calc(100dvh - 16px); overflow-y: auto; margin: 0 auto; padding: 12px 8px max(12px, env(safe-area-inset-bottom)); color: var(--text-primary); background: var(--bg-surface); border: 1px solid var(--border-subtle); border-width: 1px 0 0; border-radius: var(--r-md) var(--r-md) 0 0; }
+.sheet-dialog:focus { outline: none; }
+.sheet-dialog::backdrop { background: var(--scrim); }
+.sheet-dialog[open] { animation: sheet-up var(--dur-slow) var(--ease-out); }
+@keyframes sheet-up { from { transform: translateY(100%); } }
+.sheet-title { margin: 4px 12px 8px; color: var(--text-heading); font-size: 15px; font-weight: 600; line-height: 24px; }
+.sheet-text { display: -webkit-box; margin: 0 12px 8px; overflow: hidden; color: var(--text-secondary); font-size: 13px; line-height: 18px; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
+.sheet-when { margin-left: auto; color: var(--text-secondary); font-size: 13px; font-variant-numeric: tabular-nums; }
+.sheet-field { display: block; margin: 12px 12px 16px; }
+.when-input { box-sizing: border-box; width: 100%; min-height: 44px; margin: 0; padding: 8px 12px; color: var(--text-heading); background: var(--bg-input); border: 1px solid var(--border-strong); border-radius: var(--r-sm); font: 16px/24px var(--font-ui); -webkit-appearance: none; appearance: none; }
+.sheet-dialog > .field-error { margin: -8px 12px 16px; }
+.sheet-dialog > .primary { width: calc(100% - 24px); margin: 0 12px 4px; }
+/* 下書きの一覧と、受信箱の絞り込み */
+.draft-row { display: flex; align-items: center; }
+.draft-row > .row { flex: 1; min-width: 0; }
+.draft-row > .queue-remove { margin-right: 8px; }
+.filters { display: flex; gap: 8px; margin: 4px 0 12px; }
+.filter-chip { min-height: 36px; padding: 0 16px; color: var(--text-secondary); background: none; border: 1px solid var(--border-strong); border-radius: var(--r-full); font-size: 13px; }
+.filter-chip[aria-pressed="true"] { color: var(--text-heading); background: var(--bg-hover); border-color: var(--border-focus); }

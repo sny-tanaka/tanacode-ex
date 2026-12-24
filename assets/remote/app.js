@@ -38,7 +38,39 @@
   let resyncing = false;
   // 質問の答えかけ（印ごと）・書きかけの依頼（会話ごと）・開いているツールのまとまり（会話の中の位置）
   const drafts = new Map();
-  const composing = new Map();
+  // 書きかけは、アプリを閉じても残るよう端末に控える（ログアウトしたら消す）。空になった物は持たない
+  const DRAFTS_KEY = 'tanacode-ex-drafts';
+  let draftsTimer = null;
+  function keepDrafts() {
+    clearTimeout(draftsTimer);
+    draftsTimer = null;
+    try {
+      if (composing.size) localStorage.setItem(DRAFTS_KEY, JSON.stringify([...composing]));
+      else localStorage.removeItem(DRAFTS_KEY);
+    } catch { /* 使えない・いっぱい */ }
+  }
+  class Drafts extends Map {
+    set(key, text) {
+      if (!text) { this.delete(key); return this; }
+      super.set(key, text);
+      this.later();
+      return this;
+    }
+    delete(key) {
+      const had = super.delete(key);
+      if (had) this.later();
+      return had;
+    }
+    later() { if (draftsTimer === null) draftsTimer = setTimeout(keepDrafts, 400); }
+    read() {
+      try {
+        for (const [key, text] of JSON.parse(localStorage.getItem(DRAFTS_KEY)) || []) if (typeof key === 'string' && typeof text === 'string') super.set(key, text);
+      } catch { /* 使えない・読めない */ }
+    }
+  }
+  const composing = new Drafts();
+  composing.read();
+  window.addEventListener('pagehide', () => { if (draftsTimer !== null) keepDrafts(); });
   const openTools = new Set();
   // 中身を開いているツールの行（呼び出しの ID ごとに、頼んだ中身か失敗の文と、頼んだときの行の様子。会話を移ると捨てる）
   const toolDetails = new Map();
@@ -544,10 +576,44 @@
       quick('bookmark', M.saved_kind, some(later), false, { a: 'view:later' }),
     );
     view.append(cards);
+    const left = draftPlaces().length;
+    if (left) view.append(listRow({ lead: icon('edit'), name: M.drafts, count: left, tone: 'quiet', to: { v: 'drafts' }, className: 'channel-row quiet' }));
     const channels = channelsOf();
     section(view, 'channels', 'hash', M.channels, [...channels.map((channel) => ({ node: channelRow(channel) })), { node: listRow({ lead: icon('add'), name: M.new_channel, to: { v: 'channel' }, className: 'channel-row quiet' }) }]);
     if (!channels.length) view.append(el('p', 'lead empty', M.channels_empty));
     if (list.archived) view.append(listRow({ lead: icon('archive'), name: M.archived_channels, count: list.archived, tone: 'quiet', to: { v: 'archived' }, className: 'channel-row quiet' }));
+  }
+  // 書きかけのある場所（この端末で打った物。一覧に無い場所の物は出さない）
+  function draftPlaces() {
+    return [...composing].filter(([, text]) => text.trim()).map(([key, text]) => {
+      const [kind, id] = key.split(':');
+      const channel = isPosts(key) && list.channels.find((other) => other.id === id);
+      const row = !isPosts(key) && agentsOf().find(({ agent }) => agent.key === key);
+      if (!channel && !row) return null;
+      return { key, text: text.trim().split('\n')[0], agent: row && row.agent, name: row ? row.agent.name : `#${channel.name}${kind === 'thread' ? ` › ${M.tab_thread}` : ''}`, thread: kind === 'thread' };
+    }).filter(Boolean);
+  }
+  function renderDrafts(view) {
+    setTitle(M.drafts);
+    if (!list) return;
+    const places = draftPlaces();
+    view.append(el('p', 'lead defs-lead', places.length ? M.drafts_lead : M.drafts_empty));
+    const box = el('div', 'rows');
+    for (const place of places) {
+      const wrap = el('div', 'draft-row');
+      const lead = place.agent ? face(place.agent.key, place.agent.name, 'face small') : icon(place.thread ? 'thread' : 'hash');
+      const remove = button('queue-remove', undefined, () => {
+        if (!window.confirm(M.drafts_confirm)) return;
+        composing.delete(place.key);
+        render();
+      });
+      remove.append(icon('trash'));
+      remove.title = M.drafts_discard;
+      remove.setAttribute('aria-label', `${M.drafts_discard}: ${place.name}`);
+      wrap.append(listRow({ lead, name: place.name, sub: place.text, to: { a: place.key }, className: 'agent-row' }), remove);
+      box.append(wrap);
+    }
+    view.append(box);
   }
   // チャンネルごとの見出しに分けて並べる。返事を待っている相手だけは、どのチャンネルの物も一番上に集める
   function renderAgents(view) {
@@ -639,7 +705,7 @@
   // 開いて来た道の、はじめのタブ（道が無ければ、開いている物から決める）
   const tabNow = () => { const [first] = trailNow(); return tabOf(first === undefined ? route() : new URLSearchParams(first)); };
   // タブの一番上の画面か（戻るを出さない）
-  const atRoot = () => !opened() || opened() === 'view:inbox' || opened().startsWith('search:');
+  const atRoot = () => route().get('v') !== 'drafts' && (!opened() || opened() === 'view:inbox' || opened().startsWith('search:'));
   function drawTabs() {
     const now = atRoot() ? tabOf(route()) : tabNow();
     const shown = !inPanel();
@@ -1204,11 +1270,75 @@
 
   // Markdown の部品（chat.js の Chat.blocks）を要素にする。字はすべて textContent で入れる
   const MARKS = { bold: 'strong', italic: 'em', strike: 's' };
+  // 本文の中のファイルのパス。パスらしい字の並びを Mac に渡し、実在すると分かった物だけを押せるようにする（Mac の本文のリンクと
+  // 同じ決まり）。答えはフォルダの持ち主と字の並びごとに持ち、無かった物は少しあとに聞き直す（エージェントがあとで作ることがある）
+  const PATH = /(?:~?\/)?[\p{L}\p{N}\p{M}_@+%~.-]+(?:\/[\p{L}\p{N}\p{M}_@+%~.-]+)*\.[A-Za-z][A-Za-z0-9]{0,9}(?::\d+(?::\d+)?|#L\d+(?:-L?\d+)?)?(?![A-Za-z0-9])/gu;
+  const PATH_AGAIN_MS = 10000;
+  const paths = new Map();
+  const askingPaths = new Map();
+  let pathOwner = null;
+  function pathNode(node, text) {
+    const owner = pathOwner;
+    if (!owner) return node;
+    const known = paths.get(`${owner} ${text}`);
+    if (known && known.hit) return openPath(node, owner, known.hit);
+    if (known && performance.now() - known.at < PATH_AGAIN_MS) return node;
+    if (!askingPaths.size) setTimeout(askPaths, 0);
+    if (!askingPaths.has(owner)) askingPaths.set(owner, new Map());
+    const waiting = askingPaths.get(owner);
+    waiting.set(text, [...(waiting.get(text) || []), node]);
+    return node;
+  }
+  function openPath(node, owner, hit) {
+    node.classList.add('md-path');
+    node.setAttribute('role', 'link');
+    node.tabIndex = 0;
+    const open = () => go(hit.line ? { a: owner, f: hit.path, l: hit.line } : { a: owner, f: hit.path });
+    node.addEventListener('click', open);
+    node.addEventListener('keydown', (event) => { if (event.key === 'Enter') open(); });
+    return node;
+  }
+  const PATHS_AT_ONCE = 100;
+  async function askPaths() {
+    const asked = [...askingPaths];
+    askingPaths.clear();
+    if (!connected()) return;
+    for (const [owner, waiting] of asked) {
+      const texts = [...waiting.keys()].slice(0, PATHS_AT_ONCE);
+      let found = [];
+      try { ({ found } = await call('find_files', { agent: owner, paths: texts })); } catch { continue; }
+      for (const text of texts) {
+        const hit = found.find((one) => one.text === text) || null;
+        paths.set(`${owner} ${text}`, { hit, at: performance.now() });
+        if (hit) for (const node of waiting.get(text)) openPath(node, owner, hit);
+      }
+    }
+  }
+  // 地の文の中のパスらしい所を分ける（URL の途中や、区切りの無い名前だけの物は拾わない）
+  function textNodes(text) {
+    if (!pathOwner || !text.includes('/')) return [document.createTextNode(text)];
+    const nodes = [];
+    let from = 0;
+    for (const match of text.matchAll(PATH)) {
+      if (!match[0].includes('/') || /[A-Za-z0-9_@+%~.:/\\-]/.test(text[match.index - 1] || '')) continue;
+      if (match.index > from) nodes.push(document.createTextNode(text.slice(from, match.index)));
+      nodes.push(pathNode(el('span', '', match[0]), match[0]));
+      from = match.index + match[0].length;
+    }
+    if (from < text.length || !nodes.length) nodes.push(document.createTextNode(text.slice(from)));
+    return nodes;
+  }
+  // メンションした相手がエージェントなら、押すと会話を開く
+  function atNode(part) {
+    const member = !part.me && conversation && (conversation.members || []).find(({ name }) => `@${name}` === part.text);
+    if (!member || !list || !agentsOf().some(({ agent }) => agent.key === member.key)) return el('span', part.me ? 'md-at me' : 'md-at', part.text);
+    return button('md-at opens', part.text, () => go({ a: member.key }));
+  }
   function inlineNodes(parts) {
-    return parts.map((part) => {
-      if (part.t === 'text') return document.createTextNode(part.text);
-      if (part.t === 'code') return el('code', 'md-code', part.text);
-      if (part.t === 'at') return el('span', part.me ? 'md-at me' : 'md-at', part.text);
+    return parts.flatMap((part) => {
+      if (part.t === 'text') return textNodes(part.text);
+      if (part.t === 'code') return /[./]/.test(part.text) && part.text.length < 1000 ? pathNode(el('code', 'md-code', part.text), part.text) : el('code', 'md-code', part.text);
+      if (part.t === 'at') return atNode(part);
       if (part.t === 'link') {
         const link = el('a', 'md-link');
         link.href = part.href;
@@ -1321,7 +1451,8 @@
   }
 
   // 投稿への操作を頼む。断られたら、わけを入力欄の下に出す。済んだら真
-  async function postCall(kind, args) {
+  const postCall = (kind, args) => placeCall(kind, args);
+  async function placeCall(kind, args) {
     const key = opened();
     let reason = M.post_gone;
     try {
@@ -1331,6 +1462,8 @@
     } catch (error) {
       reason = failure(error);
     }
+    // 集めた一覧には入力欄が無いので、ダイアログで知らせる
+    if (isView(key)) window.alert(reason);
     notices.set(key, reason);
     drawComposer();
     return null;
@@ -1396,7 +1529,10 @@
     if (entry.deleted) main.append(el('div', 'post-deleted', M.post_deleted));
     if (entry.quote) main.append(quoteBox(entry.quote));
     if (entry.text) {
+      // ファイルのパスは、書いたエージェントの作業フォルダ（人の投稿はチャンネルのフォルダ）で探す
+      pathOwner = from.key !== 'user' && agentsOf().some(({ agent }) => agent.key === from.key) ? from.key : opened();
       const body = markdown(entry.text, whoNow());
+      pathOwner = null;
       if (entry.edited) body.append(el('span', 'post-edited', M.post_edited));
       main.append(body);
       if (entry.cut) {
@@ -1412,7 +1548,7 @@
     if (entry.card) main.append(postCard(entry));
     if (entry.saved) {
       const mark = el('div', 'post-saved');
-      mark.append(icon('bookmark'), el('span', '', M.saved_kind));
+      mark.append(icon('bookmark'), el('span', '', [M.saved_kind, entry.remind ? remindText(entry.remind) : ''].filter(Boolean).join(' · ')));
       main.prepend(mark);
     }
     if (entry.stamps) {
@@ -1436,7 +1572,7 @@
     }
     if (entry.replies) {
       const thread = button(`replies${entry.replies.unread ? ' unread' : ''}`, undefined, () => openThread(entry.row));
-      thread.append(...entry.replies.faces.map((key) => face(key, '', 'face tiny')), el('span', 'replies-count', repliesText(entry.replies.count)), el('span', 'replies-time', momentText(entry.replies.last)));
+      thread.append(...entry.replies.faces.map((key) => face(key, '', 'face tiny')), ...(entry.thread_name ? [el('span', 'replies-name', entry.thread_name)] : []), el('span', 'replies-count', repliesText(entry.replies.count)), el('span', 'replies-time', momentText(entry.replies.last)));
       if (entry.replies.unread) thread.append(el('span', 'sr-only', M.unread));
       main.append(thread);
     }
@@ -1489,7 +1625,15 @@
       text.append(el('div', 'news-body', entry.text || kinds[entry.what][1]));
     }
     node.append(lead, text);
-    if (entry.mentions) node.append(el('span', 'count', String(entry.mentions)));
+    if (entry.what === 'later') {
+      if (entry.done) node.classList.add('done');
+      const state = entry.done ? M.saved_done_note : entry.remind ? remindText(entry.remind) : '';
+      if (state) text.append(el('div', 'news-foot', state));
+      const more = button('queue-remove', undefined, (event) => { event.preventDefault(); event.stopPropagation(); markTap(event); laterSheet(entry); });
+      more.append(icon('more'));
+      more.setAttribute('aria-label', M.saved_menu);
+      node.append(more);
+    } else if (entry.mentions) node.append(el('span', 'count', String(entry.mentions)));
     else if (entry.unread) {
       const dot = el('span', 'news-dot');
       dot.append(el('span', 'sr-only', M.unread));
@@ -1498,12 +1642,43 @@
     return node;
   }
 
+  const remindText = (at) => M.saved_remind_note.replace('{time}', momentText(at));
+  // 「後で見る」の行の操作
+  const laterCall = (entry, kind, args = {}) => placeCall(kind, { agent: entry.open, post: entry.post, ...args });
+  function laterSheet(entry) {
+    openSheet(entry.from ? entry.from.name : M.saved_kind, [
+      sheetRow('check', entry.done ? M.saved_undo : M.saved_done, () => laterCall(entry, 'done', { on: !entry.done })),
+      sheetRow('bell', M.saved_remind, () => remindSheet((at) => laterCall(entry, 'remind', { at }))),
+      ...(entry.remind ? [sheetRow('close', M.saved_remind_cancel.replace('{time}', momentText(entry.remind)), () => laterCall(entry, 'remind', { at: null }))] : []),
+      sheetRow('trash', M.saved_remove, () => laterCall(entry, 'save', { on: false })),
+    ]);
+  }
+  const remindSheet = (pick) => timeSheet(M.saved_remind, M.saved_remind_custom_set, pick);
+
+  // 受信箱の「すべて」と「未読のみ」
+  const UNREAD_KEY = 'tanacode-ex-inbox-unread';
+  let unreadOnly = false;
+  try { unreadOnly = localStorage.getItem(UNREAD_KEY) === '1'; } catch { /* 使えない */ }
+  function inboxFilter() {
+    const box = el('div', 'filters');
+    box.append(...[[false, M.inbox_all], [true, M.inbox_unread]].map(([only, name]) => {
+      const node = button('filter-chip', name, () => {
+        unreadOnly = only;
+        try { localStorage.setItem(UNREAD_KEY, only ? '1' : ''); } catch { /* 使えない */ }
+        render();
+      });
+      node.setAttribute('aria-pressed', String(unreadOnly === only));
+      return node;
+    }));
+    return box;
+  }
+
   // 「ここから未読」の線（開いたときの最初の未読に引き、離れるまで動かさない）と、読んだと知らせた最後の投稿
   let freshLine = null;
   let seenUpTo = null;
   function arranged(c) {
     if (!c.kind) return Chat.arrangeDirect(c.items);
-    if (c.kind === 'view') return c.items;
+    if (c.kind === 'view') return c.key === 'view:inbox' && unreadOnly ? c.items.filter((entry) => entry.unread) : c.items;
     if (!freshLine || freshLine.key !== c.key) freshLine = { key: c.key, id: c.unread };
     const items = c.items.map((entry) => (wholes.has(entry.row) ? { ...entry, text: wholes.get(entry.row), cut: false } : entry));
     const thread = c.kind === 'thread' ? { count: c.replies, skipped: c.skipped } : null;
@@ -1851,7 +2026,15 @@
     const box = el('div', 'compose-box');
     const left = el('div', 'composer-left');
     left.append(attach, at, stop);
-    row.append(left, submit);
+    const schedule = iconButton('tool-button', 'clock', M.schedule_send, (event) => {
+      if (!canSchedule(conversation)) return;
+      markTap(event);
+      input.blur();
+      timeSheet(M.schedule_send, M.schedule_set, (when) => scheduleRequest(c.key, when));
+    });
+    const right = el('div', 'composer-right');
+    right.append(schedule, submit);
+    row.append(left, right);
     // 送る途中の様子か、送れなかったわけ
     const note = el('div', 'composer-note');
     note.setAttribute('role', 'status');
@@ -1872,7 +2055,7 @@
     names.hidden = true;
     view.append(names, items, form);
     // asks: 確認・質問・MCP の頼み・「続ける」の帯・順番待ちのカード（{ sig, node }。中身が変わったときだけ作り直す）
-    shell = { key: c.key, items, omitted, form, input, submit, stop, attach, note, chips, quote, picking, suggest, edit, box, working, latest, names, entries: new Map(), asks: { permission: null, question: null, waits: null, offer: null, queue: null } };
+    shell = { key: c.key, items, omitted, form, input, submit, schedule, stop, attach, note, chips, quote, picking, suggest, edit, box, working, latest, names, entries: new Map(), asks: { permission: null, question: null, waits: null, offer: null, scheduled: null, queue: null } };
     drawComposer();
   }
 
@@ -1900,7 +2083,10 @@
     const label = c.next_waits ? M.cancel_then_next : M.stop;
     shell.stop.title = label;
     shell.stop.setAttribute('aria-label', label);
-    shell.submit.disabled = !sendable(c);
+    shell.submit.disabled = !sendable(c) || scheduling.has(c.key);
+    // 書いた物があるときだけ出す
+    shell.schedule.hidden = !sendable(c) || Boolean(editing);
+    shell.schedule.disabled = !canSchedule(c) || scheduling.has(c.key);
   }
 
   // 入力欄の高さを、文に合わせる（上限は app.css の .request の max-height）
@@ -2372,7 +2558,8 @@
     let value = null;
     let reason = M.quote_lost;
     try {
-      value = await call('quote_row', { agent: key, ...Queue.asking(quote) });
+      // 投稿は `post`、エージェントとの会話の行は `row` で指す
+      value = await call(isPosts(key) ? 'post_quote' : 'quote_row', { agent: key, post: quote.id, ...Queue.asking(quote) });
     } catch (error) {
       quote.flying = false;
       if (error.message === 'offline') return;
@@ -2777,10 +2964,18 @@
       rows.push(strip);
     }
     if (key.startsWith('channel:')) rows.push(line('thread', M.thread_reply, ({ entry: now }) => openThread(now.row)));
+    const quote = line('quote', M.quote_reply_entry, ({ entry: now }) => quoteRow(key, now));
+    quote.setAttribute('aria-disabled', String(outbox.has(key) || Boolean(editing)));
+    // スレッドの名前は、根の投稿に付く
+    const root = entry.replies || entry.root;
+    if (root) rows.push(line('rename', entry.thread_name ? M.thread_name_change : M.thread_name_set, ({ entry: now }) => nameThread(key, now)));
     rows.push(
+      quote,
       line('copy', M.copy_text, ({ entry: now }) => copyRow(key, now)),
       line('select', M.row_select, startPicking),
       line('bookmark', entry.saved ? M.saved_remove : M.saved_add, ({ entry: now }) => postCall('save', { post: now.row, on: !now.saved })),
+      line('bell', M.saved_remind, ({ entry: now }) => remindSheet((at) => postCall('remind', { post: now.row, at }))),
+      ...(entry.remind ? [line('close', M.saved_remind_cancel.replace('{time}', momentText(entry.remind)), ({ entry: now }) => postCall('remind', { post: now.row, at: null }))] : []),
     );
     if (entry.from.key === 'user') {
       const edit = line('edit', M.post_edit, ({ entry: now }) => startEdit(key, now));
@@ -2792,6 +2987,179 @@
       rows.push(edit, remove);
     }
     return rows;
+  }
+  function nameThread(key, entry) {
+    const name = window.prompt(M.thread_name_hint, entry.thread_name || '');
+    if (name === null) return;
+    postCall('thread_name', { agent: `channel:${key.split(':')[1]}`, post: entry.row, name });
+  }
+
+  // ---- 下から出るシート（予約・リマインダーの時刻と、行の操作） ----
+  let openedSheet = null;
+  function closeSheet() {
+    if (openedSheet) openedSheet.close();
+  }
+  function openSheet(title, rows) {
+    closeSheet();
+    const node = el('dialog', 'sheet-dialog');
+    node.setAttribute('aria-label', title);
+    node.append(el('h2', 'sheet-title', title), ...rows);
+    // 外側（覆い）を押したら閉じる
+    node.addEventListener('click', (event) => { if (event.target === node) { markTap(event); node.close(); } });
+    node.addEventListener('close', () => {
+      node.remove();
+      if (openedSheet === node) openedSheet = null;
+    });
+    document.body.append(node);
+    openedSheet = node;
+    node.tabIndex = -1;
+    node.showModal();
+    // 開いただけで最初の行が選ばれて見えないよう、シートそのものにフォーカスを置く
+    node.focus();
+  }
+  function sheetRow(name, label, run) {
+    const node = button('bar-menu-row', undefined, (event) => {
+      markTap(event);
+      closeSheet();
+      run();
+    });
+    node.append(icon(name), el('span', 'bar-menu-name', label));
+    return node;
+  }
+  // 選べる時刻（Mac の予約と同じ 4 つ。端末の時刻で数える）
+  function whenPresets() {
+    const now = new Date();
+    const morning = (days) => new Date(now.getFullYear(), now.getMonth(), now.getDate() + days, 9);
+    return [
+      [M.schedule_in_30_minutes, new Date(now.getTime() + 30 * 60000)],
+      [M.schedule_in_1_hour, new Date(now.getTime() + 60 * 60000)],
+      [M.schedule_tomorrow_morning, morning(1)],
+      [M.schedule_next_monday_morning, morning((8 - now.getDay()) % 7 || 7)],
+    ];
+  }
+  const secsOf = (date) => Math.floor(date.getTime() / 1000);
+  // 時刻を選ぶシート。pick には UNIX 秒を渡す
+  function timeSheet(title, label, pick) {
+    const rows = whenPresets().map(([name, date]) => {
+      const row = sheetRow('clock', name, () => pick(secsOf(date)));
+      row.append(el('span', 'sheet-when', momentText(secsOf(date))));
+      return row;
+    });
+    const wrap = el('label', 'field sheet-field');
+    const input = el('input', 'when-input');
+    input.type = 'datetime-local';
+    const later = new Date(Date.now() + 60 * 60000);
+    later.setMinutes(later.getMinutes() - later.getTimezoneOffset(), 0, 0);
+    input.value = later.toISOString().slice(0, 16);
+    wrap.append(el('span', 'field-name', M.when_label), input);
+    const refused = el('p', 'field-error');
+    refused.hidden = true;
+    refused.setAttribute('role', 'alert');
+    const set = button('primary', label, (event) => {
+      const at = secsOf(new Date(input.value));
+      if (!(at > Date.now() / 1000)) {
+        refused.textContent = M.schedule_past;
+        refused.hidden = false;
+        return;
+      }
+      markTap(event);
+      closeSheet();
+      pick(at);
+    });
+    openSheet(title, [...rows, wrap, refused, set]);
+  }
+
+  // ---- 予約 ----
+  // 入力欄の文・添付・引用を、選んだ時刻に送るよう予約する。受け付けられるまでは、入力欄に残す
+  const canSchedule = (c) => sendable(c) && !editing && attachedOf(c.key).every((entry) => entry.file) && (!quoted.has(c.key) || quoted.get(c.key).pinned) && connected();
+  const scheduling = new Set();
+  async function scheduleRequest(key, at) {
+    if (!shell || shell.key !== key || !canSchedule(conversation) || scheduling.has(key)) return;
+    const text = shell.input.value.trim();
+    const quote = quoted.get(key) || {};
+    scheduling.add(key);
+    refusals.delete(key);
+    notices.delete(key);
+    drawComposer();
+    let reason = null;
+    try {
+      const value = await call('schedule_add', { agent: key, text, files: attachedOf(key).map((entry) => entry.file), quote: quote.id || null, quote_part: quote.part || null, at });
+      if (value.state !== 'done') reason = value.reason || M.not_found;
+    } catch (error) {
+      reason = error.message === 'offline' ? M.schedule_unsure : failure(error);
+    }
+    scheduling.delete(key);
+    if (reason) refusals.set(key, reason);
+    else {
+      composing.delete(key);
+      attached.delete(key);
+      quoted.delete(key);
+      if (shell && shell.key === key) shell.input.value = '';
+      notices.set(key, (isPosts(key) ? M.schedule_post_added : M.schedule_added).replace('{time}', momentText(at)));
+    }
+    drawComposer();
+    fitInput();
+  }
+  async function scheduleCall(key, kind, args) {
+    let reason = M.schedule_gone;
+    try {
+      const value = await call(`schedule_${kind}`, { agent: key, ...args });
+      if (value.state === 'done' || value.state === 'ready') return value;
+      if (value.state === 'refused') reason = value.reason;
+    } catch (error) {
+      reason = failure(error);
+      if (error.message === 'offline') reason = M.schedule_unsure;
+    }
+    notices.set(key, reason);
+    drawComposer();
+    return null;
+  }
+  // 取り消す。自分の予約は、先に中身を受け取ってから取り消し、入力欄に戻す（途中で切れても文を失わない）
+  async function cancelSchedule(key, entry) {
+    const taken = entry.mine ? await scheduleCall(key, 'take', { scheduled: entry.id }) : null;
+    if (entry.mine && !taken) return;
+    const gone = await scheduleCall(key, 'cancel', { scheduled: entry.id });
+    if (gone) notices.delete(key);
+    drawComposer();
+    if (!taken || !gone) return;
+    restoring.set(key, [...(restoring.get(key) || []), { key, id: entry.id, token: entry.id, text: taken.text, files: taken.files, lost: taken.lost, quote: taken.quote, phase: 'confirm', flying: false }]);
+    restoreBacks(key);
+  }
+  function scheduleCard(c) {
+    const card = el('section', 'card queue');
+    const head = el('div', 'queue-head');
+    const text = el('div', 'queue-head-text');
+    text.append(el('span', 'queue-title', `${isPosts(c.key) ? M.schedule_posts_title : M.schedule_list_title} ${c.scheduled.length}`));
+    head.append(text);
+    card.append(head);
+    for (const entry of c.scheduled) {
+      const row = el('div', 'queue-row');
+      row.append(el('span', 'queue-when', momentText(entry.at)));
+      if (entry.missed) row.append(el('span', 'badge warn', M.schedule_missed_short));
+      if (entry.quote) row.append(icon('quote'));
+      if (entry.files) row.append(icon('clip'));
+      const body = [entry.by, entry.text || M.schedule_post_images.replace('{n}', entry.files)].filter(Boolean).join('  ');
+      row.append(el('span', 'queue-text', body));
+      if (entry.status) row.append(el('span', 'queue-note', entry.status));
+      const more = button('queue-remove', undefined, (event) => { markTap(event); scheduleSheet(c.key, entry); });
+      more.append(icon('more'));
+      more.setAttribute('aria-label', `${M.schedule_menu}: ${body}`);
+      // 送っている途中の投稿は、もう変えられない
+      more.disabled = isPosts(c.key) && Boolean(entry.status);
+      row.append(more);
+      card.append(row);
+    }
+    return card;
+  }
+  function scheduleSheet(key, entry) {
+    const args = { scheduled: entry.id };
+    const waiting = !entry.status;
+    openSheet(entry.by || M.schedule_list_title, [
+      el('p', 'sheet-text', entry.text || M.schedule_post_images.replace('{n}', entry.files)),
+      ...(waiting ? [sheetRow('send', M.schedule_send_now, () => scheduleCall(key, 'now', args))] : []),
+      ...(waiting && !entry.fixed ? [sheetRow('clock', M.schedule_move, () => timeSheet(M.schedule_move, M.schedule_set, (at) => scheduleCall(key, 'move', { ...args, at })))] : []),
+      sheetRow('close', M.schedule_cancel, () => cancelSchedule(key, entry)),
+    ]);
   }
   function placeRowMenu() {
     if (!rowMenu) return;
@@ -3310,7 +3678,7 @@
 
   // 確認・質問・人を待っている頼み・「続ける」の帯・順番待ちのカードを、変わったときだけ作り直す（並びはこの順で、入力欄の上）。
   // owner はカードが持つ物（質問の答えかけ）で、替わったら中身の印が同じでも作り直す（捨てた答えかけを持ち続けない）
-  const ASK_ORDER = ['permission', 'question', 'waits', 'offer', 'queue'];
+  const ASK_ORDER = ['permission', 'question', 'waits', 'offer', 'scheduled', 'queue'];
   function setAsk(name, sig, make, owner = null) {
     const current = shell.asks[name];
     if (current && current.sig === sig && current.owner === owner) return;
@@ -3413,7 +3781,11 @@
       shell.names.replaceChildren(searchNames(), el('h3', 'section-title', M.search_found));
       shell.names.hidden = false;
     }
-    if (c.kind && !items.length) shell.omitted.textContent = c.key.startsWith('search:') ? M.find_none : { 'view:threads': M.threads_empty, 'view:inbox': M.inbox_empty, 'view:later': M.saved_empty }[c.key] || M.channel_empty;
+    if (c.key === 'view:inbox') {
+      shell.names.replaceChildren(inboxFilter());
+      shell.names.hidden = false;
+    }
+    if (c.kind && !items.length) shell.omitted.textContent = c.key.startsWith('search:') ? M.find_none : { 'view:threads': M.threads_empty, 'view:inbox': unreadOnly ? M.inbox_empty_unread : M.inbox_empty, 'view:later': M.saved_empty }[c.key] || M.channel_empty;
     if (c.kind) shell.omitted.hidden = items.length > 0;
     const working = (c.working || []).length ? M.event_started.replace('{name}', c.working.length > 1 ? `${c.working[0]} +${c.working.length - 1}` : c.working[0]) : '';
     if (shell.working.textContent !== working) shell.working.textContent = working;
@@ -3424,6 +3796,7 @@
     const answers = c.question ? draftOf(c.question) : null;
     setAsk('question', c.question ? JSON.stringify([c.question, answers.map((answer) => answer.picked)]) : null, () => questionCard(c.question, answers, (picked) => send({ type: 'question', agent: c.key, id: c.question.id, answers: picked })), answers);
     renderAsks(c);
+    setAsk('scheduled', (c.scheduled || []).length ? JSON.stringify([c.scheduled, dayMark(Date.now() / 1000)]) : null, () => scheduleCard(c));
     renderQueue(c);
     shell.input.placeholder = c.kind === 'thread' ? M.thread_placeholder : c.kind ? M.channel_placeholder.replace('{name}', c.name) : c.busy ? M.placeholder_busy : M.placeholder;
     if (fresh) fitInput();
@@ -4958,6 +5331,7 @@
     else if (inDefs()) (params.get('v') === 'def' ? renderDef : renderDefs)(view);
     else if (inRoomForm()) renderRoom(view);
     else if (inRoomArchive()) renderArchived(view);
+    else if (params.get('v') === 'drafts') renderDrafts(view);
     else if (params.get('v') === 'agents') renderAgents(view);
     else if (params.get('v') === 'search') renderSearch(view);
     else renderHome(view);
@@ -5121,6 +5495,7 @@
     comeBack = readsDown() ? scrolls.get(location.hash.slice(1)) || 0 : null;
     // 前の画面のメニューを開いたままにしない
     closeBarMenu(true);
+    closeSheet();
     // 同じ会話の中で、会話とファイルを行き来するときは、会話を捨てない
     if (opened() !== shownAgent) {
       shownAgent = opened();
@@ -5330,6 +5705,7 @@
     else if (params.has('at')) go({ v: 'channel' }, trailNow(), false, 'back');
     else if (inRoomForm() || inRoomArchive()) back({}, []);
     else if (inDefs()) back({ v: 'agents' });
+    else if (route().get('v') === 'drafts') back({}, []);
     else goBack(key);
   });
   // 会話・場所から、開いて来た所へ戻る。来た道が分からなければ（通知から開いたなど）、スレッドはそのチャンネル、ほかはホームへ
@@ -5362,6 +5738,8 @@
   $('logout').append(icon('logout'), el('span', '', M.logout));
   $('logout').addEventListener('click', async () => {
     forgetBacks();
+    composing.clear();
+    keepDrafts();
     try { await post('/api/logout', {}); } catch { /* もう切れていても、ログインの画面へ戻す */ }
     signedOut();
   });

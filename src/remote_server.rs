@@ -81,7 +81,7 @@ const APP_CSS: &str = include_str!("../assets/remote/app.css");
 const APP_SERVICE_WORKER: &str = include_str!("../assets/remote/sw.js");
 
 /// スマホの画面の文言の鍵（ロケールの `remote_app_` の後ろ）。画面のスクリプトでも同じ名前で引く。
-const APP_MESSAGE_KEYS: [&str; 219] = [
+const APP_MESSAGE_KEYS: [&str; 226] = [
     "row_menu",
     "row_copy",
     "row_copied",
@@ -306,6 +306,13 @@ const APP_MESSAGE_KEYS: [&str; 219] = [
     "export_outputs",
     "export_changes",
     "export_html",
+    "me_title",
+    "me_status",
+    "me_profile",
+    "me_saved",
+    "me_picture_failed",
+    "me_stamp_add",
+    "me_stamp_confirm",
 ];
 
 /// スマホの画面で使うアイコン（画面のスクリプトの中の名前と、Mac と同じ線画）。
@@ -371,7 +378,7 @@ const APP_ICONS: [(&str, Icon); 56] = [
 const APP_ICON_SIZE: IconSize = IconSize::Medium;
 
 /// スマホの画面で、Mac の画面と同じ文をそのまま使う文言の鍵（ロケールの鍵のまま。画面のスクリプトでも同じ名前で引く）。
-const APP_SHARED_KEYS: [&str; 175] = [
+const APP_SHARED_KEYS: [&str; 193] = [
     // エージェント定義の欄（Mac のダイアログと同じ文）
     "profile_icon",
     "avatar_template",
@@ -555,6 +562,24 @@ const APP_SHARED_KEYS: [&str; 175] = [
     "added_folders",
     "added_folders_help",
     "added_folder_remove",
+    "status_until",
+    "status_busy",
+    "status_for_30m",
+    "status_for_1h",
+    "status_for_today",
+    "status_no_end",
+    "profile_name",
+    "profile_name_note_user",
+    "avatar_reset",
+    "usage_resume_section",
+    "stamps_title",
+    "stamps_note",
+    "stamp_image",
+    "stamp_name",
+    "stamp_meaning",
+    "stamp_add_button",
+    "stamp_delete",
+    "stamp_added",
 ];
 
 /// 画面の文言の鍵（ロケールの `remote_login_` の後ろ）と、画面のスクリプトの中の名前。
@@ -2590,6 +2615,7 @@ fn app_html(messages: &dyn Fn(&str) -> String) -> String {
   <button class="bar-button icon-button" id="changes" hidden></button>
   <button class="bar-button icon-button" id="web" hidden></button>
   <button class="bar-button icon-button" id="push" hidden></button>
+  <button class="bar-button" id="me"></button>
   <button class="bar-button" id="logout"></button>
   <button class="bar-button" id="more" aria-haspopup="menu" aria-expanded="false" aria-controls="bar-menu" hidden></button>
   </div>
@@ -6101,7 +6127,10 @@ mod tests {
     fn スマホの上のバーのメニューは_ログアウトを線で分け_消えた行のフォーカスを移さない() {
         assert_eq!(
             run_bar("[Bar.rows(['web', 'push']), Bar.rows([])]"),
-            json!([["web", "push", "line", "logout"], ["logout"]])
+            json!([
+                ["web", "push", "me", "line", "logout"],
+                ["me", "line", "logout"]
+            ])
         );
         // 同じ行が残っていればそこに、消えたら「…」のボタンへ（ログアウトには移さない）
         assert_eq!(

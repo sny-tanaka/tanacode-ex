@@ -723,3 +723,26 @@ body.app.typing .composer { padding-bottom: max(8px, env(safe-area-inset-bottom)
 .export-check input { flex: none; width: 20px; height: 20px; margin: 0; accent-color: var(--ide); }
 .sheet-text.sheet-warn { display: block; margin: 8px 12px 12px; color: var(--warn); }
 .suggest-name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* 自分の画面 */
+.status-dot { flex: none; box-sizing: border-box; width: 12px; height: 12px; margin: 0 6px; border-radius: 50%; background: var(--ok); }
+.status-dot.busy { background: var(--danger); }
+.status-dot.away { background: none; border: 2px solid var(--text-secondary); }
+.status-row > .icon { flex: none; width: 18px; height: 18px; color: var(--ide); }
+#more { position: relative; }
+#more[data-status="busy"]::after, #more[data-status="away"]::after { content: ''; position: absolute; right: 6px; bottom: 6px; box-sizing: border-box; width: 10px; height: 10px; border-radius: 50%; background: var(--danger); box-shadow: 0 0 0 2px var(--bg-chrome); }
+#more[data-status="away"]::after { background: var(--bg-chrome); border: 2px solid var(--text-secondary); }
+.me-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
+.me-stamp { width: 44px; height: 44px; }
+.me-add-title { display: block; margin: 8px 0; color: var(--text-secondary); font-size: 13px; }
+.def-form > .secondary { display: inline-flex; align-items: center; gap: 8px; margin-bottom: 16px; }
+.def-form > .me-tools { margin: 0 0 16px; }
+.usage-card { margin: 0 0 12px; padding: 12px; }
+.usage-name { margin-bottom: 8px; color: var(--text-heading); font-size: 15px; font-weight: 600; }
+.usage-row { margin-bottom: 12px; }
+.usage-head { display: flex; justify-content: space-between; gap: 8px; margin-bottom: 4px; font-size: 13px; font-variant-numeric: tabular-nums; }
+.usage-meter { height: 8px; overflow: hidden; background: var(--bg-input); border-radius: var(--r-full); }
+.usage-meter > span { display: block; height: 100%; background: var(--ide); border-radius: var(--r-full); }
+.usage-meter.high > span { background: var(--warn); }
+.usage-meter.full > span { background: var(--danger); }
+.usage-note { margin-top: 4px; color: var(--text-secondary); font-size: 12px; line-height: 16px; }

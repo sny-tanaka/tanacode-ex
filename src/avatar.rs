@@ -207,6 +207,16 @@ pub(crate) fn paint(
 /// 画像を取り込みます。真ん中を正方形に切り抜いて 128px にし、`dir` に PNG で保存して、そのファイル名を返します。
 pub(crate) fn import(source: &Path, dir: &Path) -> Result<String, String> {
     let image = image::open(source).map_err(|error| error.to_string())?;
+    place(&image, dir)
+}
+
+/// 画像のファイルの中身を取り込みます（スマホから届いた画像。形は `import` と同じ）。
+pub(crate) fn import_bytes(bytes: &[u8], dir: &Path) -> Result<String, String> {
+    let image = image::load_from_memory(bytes).map_err(|error| error.to_string())?;
+    place(&image, dir)
+}
+
+fn place(image: &image::DynamicImage, dir: &Path) -> Result<String, String> {
     let side = image.width().min(image.height());
     if side == 0 {
         return Err("画像が空です".to_owned());

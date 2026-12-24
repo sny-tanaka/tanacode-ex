@@ -1,0 +1,195 @@
+//! スマホの「自分」の画面: ステータス・名前とアイコン・利用枠・自作のスタンプ。
+//!
+//! - 返事を待つ依頼（`remote_app::MeRequest`）です。変える道と検証は、Mac の左下のメニューとプロフィールの画面と同じ物を使います。
+//! - 画像はスマホで小さくした物が届き、Mac の取り込み（`avatar::import_bytes`。正方形に切り抜いて PNG で置く）を通します。
+//!
+//! `app` の子のモジュールです。
+
+use super::*;
+use crate::remote_app::{MeDeed, MeRequest};
+use base64::Engine;
+use serde_json::{Value, json};
+
+fn refused(field: &str, reason: String) -> Value {
+    json!({ "state": "refused", "field": field, "reason": reason })
+}
+
+/// 届いた画像を `dir` に取り込みます。
+fn import_image(data: &str, dir: &Path) -> Result<String, String> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|error| error.to_string())?;
+    avatar::import_bytes(&bytes, dir)
+}
+
+impl TanacodeApp {
+    pub(super) fn answer_me_request(&mut self, request: &MeRequest, now: f64) {
+        let done = json!({ "state": "done" });
+        let value = match &request.deed {
+            MeDeed::Open => self.me_for_phone(),
+            MeDeed::Rename { name } => match self.check_user_name(name) {
+                Ok(_) => {
+                    self.rename_user(name);
+                    done
+                }
+                Err(reason) => refused("name", reason),
+            },
+            MeDeed::Icon { icon } => match icon.as_deref().map(Avatar::from_id) {
+                Some(None | Some(Avatar::Image(_))) => refused("icon", self.l.t("avatar_failed")),
+                chosen => {
+                    self.set_avatar(&Member::User, chosen.flatten());
+                    done
+                }
+            },
+            MeDeed::Picture { data } => match self.import_for_phone(data, self.avatars_dir.clone())
+            {
+                Ok(file) => {
+                    self.set_avatar(&Member::User, Some(Avatar::Image(file)));
+                    done
+                }
+                Err(reason) => refused("icon", reason),
+            },
+            MeDeed::Status { status, until } => {
+                let later = until.is_none_or(|until| until > store::now_secs());
+                match UserStatus::parse(status).filter(|_| later) {
+                    Some(status) => {
+                        // 終わりを決められるのは取り込み中だけ（Mac のメニューと同じ）。
+                        let until = until.filter(|_| status == UserStatus::Busy);
+                        self.set_status(status, until, now);
+                        done
+                    }
+                    None => refused("status", self.l.t("schedule_past")),
+                }
+            }
+            MeDeed::AddStamp {
+                name,
+                meaning,
+                data,
+            } => self.add_stamp_from_phone(name, meaning, data),
+            MeDeed::RemoveStamp { name } => {
+                if self.settings.stamps.iter().any(|stamp| stamp.name == *name)
+                    && !self.stamp_pending_removal(name)
+                {
+                    self.remove_stamp(name);
+                    done
+                } else {
+                    json!({ "state": "gone" })
+                }
+            }
+        };
+        request.answer.send(value);
+    }
+
+    fn import_for_phone(&self, data: &str, dir: Option<PathBuf>) -> Result<String, String> {
+        dir.ok_or_else(String::new)
+            .and_then(|dir| import_image(data, &dir))
+            .map_err(|error| {
+                format!("{} {error}", self.l.t("avatar_failed"))
+                    .trim()
+                    .to_owned()
+            })
+    }
+
+    fn add_stamp_from_phone(&mut self, name: &str, meaning: &str, data: &str) -> Value {
+        // 名前は、画像を置く前に確かめる（使えない名前で、不要な画像を残さない）。消すのを待っているスタンプの名前は使える。
+        let kept: Vec<Stamp> = (self.settings.stamps.iter())
+            .filter(|stamp| !self.stamp_pending_removal(&stamp.name))
+            .cloned()
+            .collect();
+        if let Err(reason) = stamp::check_name(&kept, name, None) {
+            return refused("name", reason);
+        }
+        let image = match self.import_for_phone(data, self.stamps_dir.clone()) {
+            Ok(image) => image,
+            Err(reason) => return refused("image", reason),
+        };
+        let added = self.add_stamp(&StampDraft {
+            image: Some(image),
+            name: name.to_owned(),
+            meaning: meaning.to_owned(),
+        });
+        if added {
+            json!({ "state": "done" })
+        } else {
+            refused("name", self.last_error.clone())
+        }
+    }
+
+    fn me_for_phone(&self) -> Value {
+        let now = store::now_secs();
+        let status = self.presence.status();
+        let statuses: Vec<Value> = [UserStatus::Active, UserStatus::Busy, UserStatus::Away]
+            .into_iter()
+            .map(|status| {
+                json!({
+                    "id": status.id(),
+                    "name": self.l.t(status.label_key()),
+                    "hint": self.l.t(status.hint_key()),
+                })
+            })
+            .collect();
+        let icons: Vec<Value> = (0..avatar::TEMPLATES)
+            .map(|index| {
+                let icon = Avatar::Template(index);
+                json!({ "id": icon.id(), "face": avatar::data_url(&icon, index, None) })
+            })
+            .collect();
+        let usage: Vec<Value> = self
+            .usage_accounts()
+            .iter()
+            .map(|account| self.usage_for_phone(account, now))
+            .collect();
+        let stamps: Vec<Value> = (self.settings.stamps.iter())
+            .filter(|stamp| !self.stamp_pending_removal(&stamp.name))
+            .map(|stamp| json!({ "name": stamp.name, "meaning": stamp.meaning }))
+            .collect();
+        json!({
+            "state": "ready",
+            "name": self.user_name(),
+            "default": settings::DEFAULT_USER_NAME,
+            "icon": self.settings.user_icon,
+            "icons": icons,
+            "status": status.id(),
+            "until": self.presence.until(),
+            "statuses": statuses,
+            "usage": usage,
+            "stamps": stamps,
+        })
+    }
+
+    /// 利用枠のある接続 1 つ。
+    fn usage_for_phone(&self, account: &usage_cards::UsageAccount, now: u64) -> Value {
+        let limits = account
+            .limits
+            .as_ref()
+            .filter(|limits| !limits.limits.is_empty());
+        let rows: Vec<Value> = limits
+            .iter()
+            .flat_map(|limits| &limits.limits)
+            .map(|limit| {
+                json!({
+                    "name": usage_label(&self.l, &limit.window),
+                    "percent": limit.percent_at(now).round(),
+                    "reset": usage_reset_text(&self.l, limit, now),
+                })
+            })
+            .collect();
+        let note = limits.map_or_else(
+            || self.l.t("usage_none"),
+            |limits| {
+                let updated = self
+                    .l
+                    .t("usage_updated")
+                    .replace("{time}", &post_clock(limits.updated_at, now));
+                match &limits.plan {
+                    Some(plan) => format!(
+                        "{updated} · {}",
+                        self.l.t("usage_plan").replace("{plan}", plan)
+                    ),
+                    None => updated,
+                }
+            },
+        );
+        json!({ "name": account.name, "limits": rows, "note": note })
+    }
+}

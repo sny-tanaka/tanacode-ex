@@ -52,7 +52,7 @@ To try the app without touching your usual data, run `make try` after `make app`
 
 ## First setup
 
-1. On first launch, the app walks you through choosing your name and icon, registering a connection and creating your first channel. Your connected models also see your name.
+1. On first launch, the app walks you through choosing your name and icon, registering a connection, creating an agent definition and creating your first channel. The agent definition sets the connection and model your agents use. Your connected models also see your name.
 2. Create a channel for a product or team. Set its name, working folder and channel master, then add agents.
 3. Post one request in the channel with `@agent-name`. Write follow-up instructions and answers in that post's thread, and start a new post for a different request.
 

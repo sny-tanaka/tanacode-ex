@@ -8,6 +8,8 @@ Provider ごとの違いは `src/provider.rs` のアダプターに閉じ込め�
 
 PR の前に `make check` と `cargo test` を通します。画面変更時はアプリを起動せず、可能な範囲でビルドと静的確認を行います。
 
+macOS の CI は、`Cargo.toml` の `version` を変えるリリース PR だけで動きます。普段の PR では CI を待たず、リリース PR では CI が通ってからマージします。途中で確かめたいときは `gh workflow run ci.yml --ref <ブランチ>` で動かします。
+
 PR を出す前に `make check`（`cargo fmt --check` と、警告をエラーにした `cargo clippy --all-targets`）を通し、警告を残さないでください。どうしても残す警告は、crate 全体ではなく、その場所に理由を添えた `#[allow(...)]` で抑えます。
 
 `make check` は、同梱する許諾の文の一覧が今の依存と合っているかも確かめます。依存を変えたら `make licenses` で作り直し、差分を確かめて一緒に入れてください。

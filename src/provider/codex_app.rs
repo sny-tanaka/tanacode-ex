@@ -1,24 +1,28 @@
-//! Codex CLI を立ち上げたままにする口（`codex app-server`）。チャンネルのメンバー・マスター・1 対 1 のエージェントで使い、
-//! 子エージェントとワークフローは今までどおり `codex exec --json` を 1 回ずつ起こします（`codex.rs`）。
+//! Codex CLI を app-server（`codex app-server`）で動かす口。チャンネルのメンバー・マスター・1 対 1 のエージェントでは立ち
+//! 上げたままにし、子エージェントとワークフローは依頼ごとに起こして閉じます。app-server を使えない CLI だけ、
+//! `codex exec --json` で動かします（`codex.rs`）。
 //!
 //! app-server は標準入出力の JSON-RPC 2.0（1 行 1 通。`"jsonrpc"` の欄は付けない）で話します。公開の文書と
 //! `codex-rs/app-server-protocol` の型（v2）に合わせ、使うのは次のものだけです。
 //! - 頼み: `initialize`（と知らせ `initialized`）・`thread/start`・`thread/resume`・`turn/start`・`turn/interrupt`
 //! - 知らせ: `item/started`・`item/completed`・`turn/started`・`turn/completed`・`error`
-//! - CLI からの頼み（確認・質問）: すべて断る。確認と実行は tanacode-ex の MCP サーバーを通る
+//! - 頼みの続き: `turn/steer`（断ったわけなどを、動いているターンに届ける）
+//! - CLI からの頼み: 組み込みのコマンドと変更の確認は Runtime に回す（`codex_tools`）。ほかの確認・質問はすべて断る
 //!
-//! 設定の上書き（内蔵のツールを切る・MCP サーバー・読み取り専用のサンドボックス・確認しない）は、`thread/start`・
+//! 設定の上書き（使わせないツールを切る・MCP サーバー・サンドボックス・確認の決まり）は、`thread/start`・
 //! `thread/resume` の `config`・`sandbox`・`approvalPolicy` で渡します。項目は `codex exec --json` の出来事と同じ形に直して、
 //! `codex.rs` の `StreamState` で読みます（会話と画面の出来事の作り方を 1 か所にする）。
 
 use super::{
     Connection, ContextReport, LiveProcess, LoopEnd, OwnLoop, WarmTicket,
+    builtin_tools::{Cli, Offer},
     cli::{PrivateDir, base_command, compose, keep_tail},
     codex::{
         DEFAULT_MODEL, DISABLED_FEATURES, Done, Failure, PERMISSIONS_NOTE, StreamState, TOKEN_ENV,
         TOOL_TIMEOUT_SECS, cause_of_info, developer_instructions, error_text, explain, finish,
         is_usage_limit, limit_hit, opens_output, resolve, write_images,
     },
+    codex_tools::{self, Gate, Next},
     mcp_server,
 };
 use crate::{
@@ -52,13 +56,19 @@ const SHARED_DIRS: [&str; 2] = ["sessions", "archived_sessions"];
 /// 止めるときに、CLI が終わったかを見る間隔。
 const CLOSE_POLL: Duration = Duration::from_millis(50);
 /// 知っていて使わない知らせ（ほかは補足の行に 1 回だけ出す）。
-const KNOWN_NOTIFICATIONS: [&str; 6] = [
+const KNOWN_NOTIFICATIONS: [&str; 11] = [
     "thread/started",
     "turn/started",
     "item/agentMessage/delta",
     "item/reasoning/textDelta",
     "item/reasoning/summaryTextDelta",
     "item/commandExecution/outputDelta",
+    "item/commandExecution/terminalInteraction",
+    "item/fileChange/outputDelta",
+    "item/fileChange/patchUpdated",
+    // 確認の頼みに答えた写しと、ターンの間の変更のまとめ（変更は、ファイルごとの行で見せる）。
+    "serverRequest/resolved",
+    "turn/diff/updated",
 ];
 
 /// 立ち上げたままの Codex CLI（app-server）。会話の間、手元の MCP サーバーと渡したファイルの置き場も持ち続けます。
@@ -74,6 +84,8 @@ pub(crate) struct Live {
     blank: bool,
     /// 次の依頼の会話に出す補足の行（手でオンラインにして起こしたときの知らせ）。
     note: Option<Aside>,
+    /// 組み込みのツールを、確認を通して使わせている会話か。
+    builtin: bool,
 }
 
 /// app-server を使えなかった CLI。起動のたびに 1 回だけ試し、使えなければアプリを閉じるまで `codex exec` の道で動かす
@@ -163,7 +175,7 @@ fn fingerprint(
     model: &str,
     workspace: &Path,
     system: &str,
-    tools: &[Value],
+    (tools, builtin): (&[Value], bool),
     connection: &Connection,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -177,21 +189,47 @@ fn fingerprint(
         .hash(&mut hasher);
     connection.effort.hash(&mut hasher);
     connection.builtins.web_search.hash(&mut hasher);
+    builtin.hash(&mut hasher);
     hasher.finish()
+}
+
+/// CLI に使わせる組み込みと、MCP で渡すツール。組み込みを確認に通せない CLI には、tanacode-ex のツールを全部渡す。
+fn offer(cli: &Path, tools: &[Value]) -> Offer {
+    if codex_tools::usable(cli) {
+        Offer::of(Cli::Codex, tools)
+    } else {
+        Offer::all(tools)
+    }
+}
+
+/// developer の発言として足す文。
+fn instructions(system: &str, builtin: bool) -> String {
+    if builtin {
+        codex_tools::instructions(system)
+    } else {
+        developer_instructions(system)
+    }
 }
 
 /// `thread/start`・`thread/resume` で渡す設定の上書き（`codex exec` の `-c`・`--disable` と同じ中身）。
 fn config_overrides(
     server: &mcp_server::McpServer,
+    builtin: bool,
     web_search: bool,
     effort: Option<&str>,
 ) -> Value {
     let name = mcp_server::SERVER_NAME;
     let mut config = serde_json::Map::new();
     for feature in DISABLED_FEATURES {
-        config.insert(format!("features.{feature}"), json!(false));
+        let on = builtin && codex_tools::SHELL_FEATURES.contains(&feature);
+        config.insert(format!("features.{feature}"), json!(on));
     }
-    // Codex が自分で足す「読み取り専用」の説明だけを外す（サンドボックスはそのまま効く）。
+    // 動いているコマンドへの入力は確認を通らないので、コマンドの標準入力をいつも閉じておく。
+    config.insert(
+        format!("features.{}", codex_tools::TTY_FEATURE),
+        json!(false),
+    );
+    // Codex が自分で足す、サンドボックスと確認の説明だけを外す（`instructions` で説明する。決まりはそのまま効く）。
     config.insert(PERMISSIONS_NOTE.to_owned(), json!(false));
     config.insert(format!("mcp_servers.{name}.url"), json!(server.url));
     config.insert(
@@ -224,16 +262,21 @@ struct ThreadSettings<'a> {
     config: Value,
     /// 会話の記録を残すか（親の会話だけ）。
     persist: bool,
+    /// 組み込みのツールを、確認を通して使わせるか。
+    builtin: bool,
 }
 
 impl ThreadSettings<'_> {
     fn params(&self, resume: Option<&str>) -> Value {
         let mut params = json!({
             "cwd": self.workspace,
-            // 書き換えは tanacode-ex のツールと確認だけを通す。内蔵の apply_patch は読み取り専用で失敗させる。
+            // 組み込みを使わせないときは、内蔵の apply_patch を読み取り専用で失敗させる。使わせるときも読み取り専用で
+            // 始め、書ける形は依頼ごとに渡す（`turn_params`。ここで書ける形にすると、Codex が作業フォルダを信頼した
+            // ことにして、リポジトリの設定と決まりを読んでしまう）。
             "sandbox": "read-only",
-            // 確認は CLI では出さない（tanacode-ex のツールの確認は Permission Engine が行う）。
-            "approvalPolicy": "never",
+            // 組み込みを使わせるときは、すべて確認を求めさせる。使わせないときは、CLI では確認を出さない
+            // （tanacode-ex のツールの確認は Permission Engine が行う）。
+            "approvalPolicy": if self.builtin { codex_tools::APPROVAL_POLICY } else { "never" },
             "config": self.config,
             "developerInstructions": self.instructions,
         });
@@ -594,6 +637,20 @@ fn exec_item(item: &Value) -> Value {
     item
 }
 
+/// 依頼（`turn/start`）の中身。組み込みを使わせるときは、確認を通したコマンドと変更を tanacode-ex のツールと同じ権限で
+/// 動かさせ（サンドボックス無し）、確認の決まりも依頼ごとに言い直す。
+fn turn_params(thread_id: &str, input: Value, effort: Option<&str>, builtin: bool) -> Value {
+    let mut params = json!({"threadId": thread_id, "input": input});
+    if let Some(effort) = effort {
+        params["effort"] = json!(effort);
+    }
+    if builtin {
+        params["approvalPolicy"] = json!(codex_tools::APPROVAL_POLICY);
+        params["sandboxPolicy"] = json!({"type": "dangerFullAccess"});
+    }
+    params
+}
+
 /// 1 回の依頼の終わり方。
 enum TurnEnd {
     Completed(Done),
@@ -610,6 +667,8 @@ struct Turn<'a, 'b> {
     model: &'a str,
     interrupts: Option<tokio::sync::watch::Receiver<u64>>,
     handover: &'a Handover,
+    /// 組み込みのツールの確認（使わせるときだけ）。
+    gate: Option<&'b mut Gate<'a>>,
 }
 
 impl Turn<'_, '_> {
@@ -627,12 +686,10 @@ impl Turn<'_, '_> {
             model,
             mut interrupts,
             handover,
+            mut gate,
         } = self;
         let fail = |error: anyhow::Error, started: bool| Failure { error, started };
-        let mut params = json!({"threadId": thread_id, "input": input});
-        if let Some(effort) = effort {
-            params["effort"] = json!(effort);
-        }
+        let params = turn_params(thread_id, input, effort, gate.is_some());
         let start_id = io
             .start_request("turn/start", params)
             .await
@@ -670,13 +727,49 @@ impl Turn<'_, '_> {
                     }
                     continue;
                 }
+                next = async {
+                    match gate.as_mut() {
+                        Some(gate) => gate.next().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let (reply, text) = match (next, gate.as_mut()) {
+                        (Next::Answer(answered), Some(gate)) => {
+                            let rpc = answered.rpc.clone();
+                            let refused = gate.answered(answered);
+                            let decision = if refused.is_some() { "decline" } else { "accept" };
+                            let reply = json!({"id": rpc, "result": {"decision": decision}});
+                            (Some(reply), refused)
+                        }
+                        (Next::Note(text), _) => (None, Some(codex_tools::note(&text))),
+                        _ => continue,
+                    };
+                    // 断ったわけは、断りの返事より先に届ける（モデルが次に読むときに、もう入っているように）。
+                    if let (Some(text), Some(turn), false) = (text, turn_id.as_deref(), interrupted) {
+                        let params = json!({
+                            "threadId": thread_id,
+                            "expectedTurnId": turn,
+                            "input": [{"type": "text", "text": text}],
+                        });
+                        io.start_request("turn/steer", params)
+                            .await
+                            .map_err(|error| fail(error, stream.started))?;
+                    }
+                    if let Some(reply) = reply {
+                        io.send(&reply)
+                            .await
+                            .map_err(|error| fail(error, stream.started))?;
+                    }
+                    continue;
+                }
             };
             let Some(message) = message else {
                 return Err(fail(io.ended("依頼"), stream.started));
             };
             let method = message["method"].as_str();
             match (method, message.get("id")) {
-                // CLI からの頼み。
+                // CLI からの頼み。組み込みのツールの確認は Runtime に回し、答えはあとで返す。
+                (Some(_), Some(_)) if gate.as_mut().is_some_and(|gate| gate.ask(&message)) => {}
                 (Some(_), Some(_)) => io
                     .decline(&message)
                     .await
@@ -686,10 +779,14 @@ impl Turn<'_, '_> {
                     if *id == json!(start_id) {
                         if let Some(error) = message.get("error") {
                             let text = error["message"].as_str().unwrap_or_default();
-                            return Err(fail(
-                                anyhow!(explain(format!("Codex CLI が依頼を断りました: {text}"))),
-                                false,
-                            ));
+                            let text = explain(format!("Codex CLI が依頼を断りました: {text}"));
+                            // 管理者の決まりで、確認の決まりやサンドボックスを変えられないのかもしれない。
+                            let error = if gate.is_some() {
+                                anyhow::Error::new(codex_tools::Refused(text))
+                            } else {
+                                anyhow!(text)
+                            };
+                            return Err(fail(error, false));
                         }
                         // app-server が依頼を受け付けた。
                         handover.taken();
@@ -704,6 +801,30 @@ impl Turn<'_, '_> {
                                 .or_else(|| params["turn"]["id"].as_str().map(str::to_owned));
                         }
                         "item/started" | "item/completed" => {
+                            let done = method == "item/completed";
+                            // 組み込みのツールは、tanacode-ex のツールの呼び出しと同じ形で会話に残す。
+                            if let Some((items, unapproved)) = gate
+                                .as_mut()
+                                .and_then(|gate| gate.item(&params["item"], done))
+                            {
+                                for item in items {
+                                    if opens_output(&item, done) {
+                                        handover.answering();
+                                    }
+                                    let before = history.len();
+                                    stream.item(&item, done, history, tx);
+                                    let from = stream.recorded_from(before);
+                                    handover.recorded(history.get(from..).unwrap_or_default());
+                                }
+                                if let Some(name) = unapproved {
+                                    let _ = tx.send(UiEvent::Aside(Aside::keyed(
+                                        AsideKind::Warning,
+                                        "cli_builtin_unapproved",
+                                        &name,
+                                    )));
+                                }
+                                continue;
+                            }
                             let item = exec_item(&params["item"]);
                             if item.is_null() {
                                 continue;
@@ -715,15 +836,22 @@ impl Turn<'_, '_> {
                                 stream.unknown(&format!("item/{name}"), &item["item"], tx);
                                 continue;
                             }
-                            let done = method == "item/completed";
                             if opens_output(&item, done) {
                                 handover.answering();
                             }
                             let before = history.len();
                             stream.item(&item, done, history, tx);
-                            handover.recorded(history.get(before..).unwrap_or_default());
+                            let from = stream.recorded_from(before);
+                            handover.recorded(history.get(from..).unwrap_or_default());
                         }
                         "turn/completed" => {
+                            for item in gate
+                                .as_mut()
+                                .map(|gate| gate.end_turn())
+                                .unwrap_or_default()
+                            {
+                                stream.item(&item, true, history, tx);
+                            }
                             let turn = &params["turn"];
                             match turn["status"].as_str().unwrap_or_default() {
                                 "interrupted" => return Ok(TurnEnd::Interrupted(stream.thread_id)),
@@ -810,8 +938,8 @@ fn turn_input(prompt: &str, images: &[PathBuf]) -> Value {
     Value::Array(input)
 }
 
-/// 親の会話の依頼を、立ち上げたままの app-server で動かします（`OwnLoop::live` があるとき）。app-server を使えない
-/// CLI（起こせない・初めの頼みで形が合わない）なら、この依頼を `codex exec` の道でやり直します。
+/// 依頼を app-server で動かします。置き場（`OwnLoop::live`）があれば立ち上げたままにし、無ければ依頼が終わったら閉じます。
+/// app-server を使えない CLI（起こせない・初めの頼みで形が合わない）なら、この依頼を `codex exec` の道でやり直します。
 pub(super) async fn run(connection: &Connection, model: &str, run: OwnLoop<'_>) -> Result<LoopEnd> {
     let cli = resolve(connection).await?;
     if unavailable(&cli) {
@@ -840,9 +968,6 @@ pub(super) async fn run(connection: &Connection, model: &str, run: OwnLoop<'_>) 
         live,
         handover,
     } = run;
-    let Some(slot) = live else {
-        return Err(anyhow!("立ち上げたままの置き場がありません。"));
-    };
     let Some(prompt) = history
         .last()
         .and_then(Message::user_text)
@@ -853,28 +978,37 @@ pub(super) async fn run(connection: &Connection, model: &str, run: OwnLoop<'_>) 
     let earlier = history.len() - 1;
     let seen = Seen::default();
     let resume = session.as_deref().and_then(|id| id.clone());
-    let print = fingerprint(&cli, model, workspace, system, tools, connection);
+    let offer = offer(&cli, tools);
+    let builtin = !offer.builtin.is_empty();
+    let print = fingerprint(&cli, model, workspace, system, (tools, builtin), connection);
     let effort = connection.effort.as_deref();
     // 起こしている途中・止めている途中なら、その終わりを待つ（`claude_code::run` と同じ）。
-    slot.settled().await;
-    let (held, epoch) = slot.take();
+    if let Some(slot) = live {
+        slot.settled().await;
+    }
+    let (held, epoch) = live.map_or((None, 0), |slot| slot.take());
+    let note_closed = |cause| {
+        if let Some(slot) = live {
+            slot.note_closed(cause);
+        }
+    };
     let held = match held {
         Some(LiveProcess::Codex(mut process)) => match process.fits(print, resume.as_deref()) {
             Ok(()) => Some(process),
             Err(cause) => {
-                slot.note_closed(cause);
+                note_closed(cause);
                 stop_and_wait(LiveProcess::Codex(process)).await;
                 None
             }
         },
         Some(other) => {
-            slot.note_closed(super::CloseCause::Changed);
+            note_closed(super::CloseCause::Changed);
             stop_and_wait(other).await;
             None
         }
         None => None,
     };
-    let interrupts = Some(slot.watch_interrupts());
+    let interrupts = live.map(super::LiveSlot::watch_interrupts);
     if let Some(mut process) = held {
         process.server.set_requests(requests.clone());
         if let Some(aside) = process.note.take() {
@@ -884,6 +1018,9 @@ pub(super) async fn run(connection: &Connection, model: &str, run: OwnLoop<'_>) 
         // 手でオンラインにして新しく始めた空の会話なら、これまでの記録を添える。
         let first = compose(handover, &history[..earlier], &prompt, !process.blank);
         let thread = process.thread_id.clone().unwrap_or_default();
+        let mut gate = process
+            .builtin
+            .then(|| Gate::new(requests.clone(), workspace));
         let turn = Turn {
             io: &mut process.io,
             thread_id: &thread,
@@ -891,6 +1028,7 @@ pub(super) async fn run(connection: &Connection, model: &str, run: OwnLoop<'_>) 
             model,
             interrupts: interrupts.clone(),
             handover,
+            gate: gate.as_mut(),
         };
         match turn
             .run(
@@ -903,11 +1041,11 @@ pub(super) async fn run(connection: &Connection, model: &str, run: OwnLoop<'_>) 
         {
             Ok(end) => {
                 process.blank = false;
-                slot.put(LiveProcess::Codex(process), epoch);
+                keep(live, process, epoch, gate).await;
                 return Ok(end_of(end, &mut session, context));
             }
             Err(failure) if !failure.started => {
-                slot.note_closed(super::CloseCause::Died);
+                note_closed(super::CloseCause::Died);
                 stop_and_wait(LiveProcess::Codex(process)).await;
             }
             Err(failure) => {
@@ -917,7 +1055,7 @@ pub(super) async fn run(connection: &Connection, model: &str, run: OwnLoop<'_>) 
         }
     }
     let server = mcp_server::start(
-        tools,
+        &offer.tools,
         requests.clone(),
         super::tool_files(crate::ProviderKind::Codex),
     )
@@ -927,9 +1065,11 @@ pub(super) async fn run(connection: &Connection, model: &str, run: OwnLoop<'_>) 
     let settings = ThreadSettings {
         workspace,
         model,
-        instructions: developer_instructions(system),
-        config: config_overrides(&server, connection.builtins.web_search, effort),
-        persist: true,
+        instructions: instructions(system, builtin),
+        config: config_overrides(&server, builtin, connection.builtins.web_search, effort),
+        // 親の会話だけを CLI に残す。子エージェントの会話は残さない。
+        persist: session.is_some(),
+        builtin,
     };
     // 起こして、続いている会話があれば付ける（付けられなければ新しく始める）。起こせない・初めの頼みで形が合わないなら、
     // app-server を使えない CLI として覚え、この依頼を `codex exec` の道でやり直す（理由は補足の行に出す）。
@@ -938,6 +1078,26 @@ pub(super) async fn run(connection: &Connection, model: &str, run: OwnLoop<'_>) 
     let (mut io, opened, blocked) =
         match start(&cli, workspace, &server.token, &settings, resume.as_deref()).await {
             Ok(started) => started,
+            // 組み込みを使わせる設定を CLI が受け付けない。tanacode-ex のツールで、この依頼をやり直す。
+            Err(StartError::Request(error)) if error.is::<codex_tools::Refused>() => {
+                codex_tools::mark_refused(&cli);
+                drop((server, interrupts));
+                let again = OwnLoop {
+                    workspace,
+                    system,
+                    label,
+                    history,
+                    images,
+                    tools,
+                    tx,
+                    requests,
+                    session,
+                    context,
+                    live,
+                    handover,
+                };
+                return Box::pin(self::run(connection, model, again)).await;
+            }
             Err(StartError::Request(error)) => return Err(error),
             Err(StartError::Server(error)) => {
                 mark_unavailable(&cli);
@@ -975,6 +1135,7 @@ pub(super) async fn run(connection: &Connection, model: &str, run: OwnLoop<'_>) 
         if let Some(slot) = session.as_deref_mut() {
             *slot = Some(thread.clone());
         }
+        let mut gate = builtin.then(|| Gate::new(requests.clone(), workspace));
         let turn = Turn {
             io: &mut io,
             thread_id: &thread,
@@ -982,6 +1143,7 @@ pub(super) async fn run(connection: &Connection, model: &str, run: OwnLoop<'_>) 
             model,
             interrupts: interrupts.clone(),
             handover,
+            gate: gate.as_mut(),
         };
         match turn
             .run(
@@ -993,18 +1155,17 @@ pub(super) async fn run(connection: &Connection, model: &str, run: OwnLoop<'_>) 
             .await
         {
             Ok(end) => {
-                slot.put(
-                    LiveProcess::Codex(Live {
-                        io,
-                        server,
-                        files,
-                        fingerprint: print,
-                        thread_id: Some(thread),
-                        blank: false,
-                        note: None,
-                    }),
-                    epoch,
-                );
+                let process = Live {
+                    io,
+                    server,
+                    files,
+                    fingerprint: print,
+                    thread_id: Some(thread),
+                    blank: false,
+                    note: None,
+                    builtin,
+                };
+                keep(live, process, epoch, gate).await;
                 return Ok(end_of(end, &mut session, context));
             }
             // 付けた会話で、何も出ないうちに失敗した（CLI 側の会話が壊れているなど）。新しく始めて記録を添える
@@ -1015,10 +1176,48 @@ pub(super) async fn run(connection: &Connection, model: &str, run: OwnLoop<'_>) 
                 thread = open_thread(&mut io, &settings, None).await?;
                 resumed = false;
             }
+            // 組み込みを使わせる頼み方を CLI が受け付けない。上と同じく、tanacode-ex のツールでやり直す。
+            Err(failure) if failure.error.is::<codex_tools::Refused>() => {
+                codex_tools::mark_refused(&cli);
+                drop((server, interrupts, io));
+                history.truncate(earlier + 1);
+                let again = OwnLoop {
+                    workspace,
+                    system,
+                    label,
+                    history,
+                    images,
+                    tools,
+                    tx,
+                    requests,
+                    session,
+                    context,
+                    live,
+                    handover,
+                };
+                return Box::pin(self::run(connection, model, again)).await;
+            }
             Err(failure) => {
                 forget(&mut session);
                 return Err(failure.error);
             }
+        }
+    }
+}
+
+/// うまく終わった CLI を、立ち上げたままの置き場へ戻します。置き場が無ければ止める。動いたままのコマンドがあるときも
+/// 止める（確認の画面の外で動き続けないように。次の依頼は、続きの会話で起こし直す）。
+async fn keep(live: Option<&super::LiveSlot>, process: Live, epoch: u64, gate: Option<Gate<'_>>) {
+    let left = gate.is_some_and(|gate| gate.left_running());
+    match live {
+        Some(slot) if !left => {
+            slot.put(LiveProcess::Codex(process), epoch);
+        }
+        slot => {
+            if let Some(slot) = slot {
+                slot.note_closed(super::CloseCause::Changed);
+            }
+            stop_and_wait(LiveProcess::Codex(process)).await;
         }
     }
 }
@@ -1096,6 +1295,13 @@ async fn open_thread(
         "thread/start"
     };
     let result = io.request(method, settings.params(resume)).await?;
+    // 確認を求めさせる決まりになっていない会話では、組み込みを使わせない。
+    if settings.builtin && result["approvalPolicy"] != codex_tools::APPROVAL_POLICY {
+        return Err(anyhow::Error::new(codex_tools::Refused(format!(
+            "Codex CLI の確認の決まりが {} になりました。",
+            result["approvalPolicy"]
+        ))));
+    }
     result["thread"]["id"]
         .as_str()
         .filter(|id| !id.is_empty())
@@ -1219,11 +1425,13 @@ async fn finish_warm(
     if unavailable(&cli) {
         return Err(anyhow!(crate::locale::text("codex_app_server_unavailable")));
     }
-    let print = fingerprint(&cli, model, workspace, system, tools, connection);
+    let offer = offer(&cli, tools);
+    let builtin = !offer.builtin.is_empty();
+    let print = fingerprint(&cli, model, workspace, system, (tools, builtin), connection);
     // ツールの受け口は、依頼のたびに差し替える（それまでの受け口は何も受けない）。
     let (requests, _) = tokio::sync::mpsc::channel(1);
     let server = mcp_server::start(
-        tools,
+        &offer.tools,
         requests,
         super::tool_files(crate::ProviderKind::Codex),
     )
@@ -1232,9 +1440,11 @@ async fn finish_warm(
     let settings = ThreadSettings {
         workspace,
         model,
-        instructions: developer_instructions(system),
+        instructions: instructions(system, builtin),
+        builtin,
         config: config_overrides(
             &server,
+            builtin,
             connection.builtins.web_search,
             connection.effort.as_deref(),
         ),
@@ -1268,6 +1478,7 @@ async fn finish_warm(
         blank,
         // 起こしたときには会話の行が無いので、最初の依頼で出す。
         note: blocked_aside(&blocked),
+        builtin,
     }));
     Ok(())
 }
@@ -1480,10 +1691,16 @@ mod tests {
                 crate::attachment::Accepts::Images,
             ))
             .unwrap();
-        let config = config_overrides(&server, false, None);
+        let config = config_overrides(&server, false, false, None);
         assert_eq!(config["include_permissions_instructions"], false);
         assert_eq!(config["features.shell_tool"], false);
         assert_eq!(config["features.multi_agent"], false);
+        // 組み込みを使わせるときは、コマンドだけを入れる。確認を通らない物（画像を見る・コマンドへの入力）は切ったまま。
+        let config = config_overrides(&server, true, false, None);
+        assert_eq!(config["features.shell_tool"], true);
+        for feature in ["view_image", "unified_exec_tty", "hooks", "multi_agent"] {
+            assert_eq!(config[format!("features.{feature}")], false, "{feature}");
+        }
         assert_eq!(config["mcp_servers.tanacode.url"], json!(server.url));
     }
 
@@ -1495,6 +1712,7 @@ mod tests {
             instructions: "指示".to_owned(),
             config: json!({"features.shell_tool": false}),
             persist: false,
+            builtin: false,
         };
         let start = settings.params(None);
         assert_eq!(start["sandbox"], "read-only");
@@ -1510,5 +1728,29 @@ mod tests {
             ..settings
         };
         assert!(default.params(None).get("model").is_none());
+    }
+
+    #[test]
+    fn 組み込みを使わせる会話は_すべて確認を求めさせ_書ける形は依頼ごとにだけ渡す() {
+        let settings = ThreadSettings {
+            workspace: Path::new("/tmp/work"),
+            model: DEFAULT_MODEL,
+            instructions: String::new(),
+            config: json!({}),
+            persist: true,
+            builtin: true,
+        };
+        // 会話を始めるときに書ける形を渡すと、Codex が作業フォルダを信頼したことにしてしまう。
+        let start = settings.params(None);
+        assert_eq!(start["sandbox"], "read-only");
+        assert_eq!(start["approvalPolicy"], "untrusted");
+        let turn = turn_params("thr-1", json!([]), None, true);
+        assert_eq!(turn["approvalPolicy"], "untrusted");
+        assert_eq!(turn["sandboxPolicy"], json!({"type": "dangerFullAccess"}));
+        let plain = turn_params("thr-1", json!([]), Some("high"), false);
+        assert_eq!(
+            plain,
+            json!({"threadId": "thr-1", "input": [], "effort": "high"})
+        );
     }
 }

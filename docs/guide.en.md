@@ -76,6 +76,7 @@ Charges, usage limits and terms follow your own agreement with each company. Ter
 - tanacode-ex runs **the CLI that you installed and logged in to yourself**. It does not bundle either one.
 - tanacode-ex does not read, store or relay the CLI's login credentials. "Log in" under Connections in Settings only runs the company's own CLI login command in a terminal.
 - When an agent stops at a usage limit, it resumes automatically after the limit resets (on by default; you can turn it off in Settings).
+- Files are read and changed and commands are run with the CLI's own built-in tools. Each one goes through tanacode-ex's approval before it runs. As with other connections, edits inside the working folder go through without asking and diffs are shown. Tools the CLI does not have (channels, notes, questions, the browser and so on) come from tanacode-ex.
 
 The terms for Claude Code are in the official [Legal and compliance](https://code.claude.com/docs/en/legal-and-compliance) page. Among other things, it says:
 
@@ -86,7 +87,7 @@ If the environment variable `ANTHROPIC_API_KEY` is set, Claude Code run from tan
 
 Each Claude Code connection can have its own settings folder, for example `~/.claude-work` (passed to the CLI as `CLAUDE_CONFIG_DIR`). Since Claude Code 2.1.347, `CLAUDE.md` and `rules` in `~/.claude` are not loaded when a folder is set. To keep using them, add `@~/.claude/CLAUDE.md` to that folder's `CLAUDE.md` and make its `rules` a symlink to `~/.claude/rules`.
 
-The terms for Codex are in [OpenAI's policies](https://openai.com/policies/). Codex's built-in shell, browser and similar tools are turned off, and file changes and commands go through tanacode-ex's tools. Conversations do not load your `~/.codex/config.toml`. When checking the model list and login status, the CLI is called as usual, so it may read that file.
+The terms for Codex are in [OpenAI's policies](https://openai.com/policies/). Codex's built-in browser, computer control and similar tools are turned off. When Codex cannot pass its approvals to tanacode-ex (an old version, or a Mac with rules set by an administrator), its built-in commands are turned off too, and files and commands go through tanacode-ex's tools. Conversations do not load your `~/.codex/config.toml`. When checking the model list and login status, the CLI is called as usual, so it may read that file.
 
 #### Also use the MCP servers in the CLI
 

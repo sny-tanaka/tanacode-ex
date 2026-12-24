@@ -76,6 +76,7 @@ open target/release/tanacode-ex.app
 - 動かすのは、**あなたが自分で入れ、自分でログインした CLI** です。tanacode-ex には同梱していません。
 - tanacode-ex は、CLI のログイン情報を読まず、保存も仲介もしません。設定の「接続」の「ログイン」は、ターミナルで各社の CLI のログインのコマンドを動かすだけです。
 - 利用枠の上限で止まると、枠が戻ったあとに自動で再開します（既定はオン。設定で切れます）。
+- ファイルの読み書きとコマンドは、CLI の組み込みのツールで行います。どれも動かす前に tanacode-ex の確認を通り、作業フォルダの中の編集を聞かずに通すことも、差分の表示も、ほかの接続と同じです。組み込みに無いツール（チャンネル・メモ・質問・ブラウザなど）は、tanacode-ex が渡します。
 
 Claude Code の条件は、公式の [Legal and compliance](https://code.claude.com/docs/en/legal-and-compliance) にあります。たとえば次の 2 点が書かれています。
 
@@ -86,7 +87,7 @@ Claude Code の条件は、公式の [Legal and compliance](https://code.claude.
 
 Claude Code の接続ごとに、別の設定フォルダ（例: `~/.claude-work`）を指定できます（CLI に `CLAUDE_CONFIG_DIR` として渡します）。Claude Code 2.1.347 からは、フォルダを指定すると `~/.claude` の `CLAUDE.md` と `rules` が読まれません。続けて使うには、そのフォルダの `CLAUDE.md` に `@~/.claude/CLAUDE.md` と書き、`rules` を `~/.claude/rules` へのシンボリックリンクにします。
 
-Codex の条件は、[OpenAI の規約](https://openai.com/policies/)にあります。Codex の内蔵のシェルやブラウザなどは止め、ファイルの変更とコマンドは tanacode-ex のツールで行います。会話では `~/.codex/config.toml` を読ませません。モデルの一覧とログインの状態を調べるときは、CLI をふだんどおりに呼ぶので、読まれることがあります。
+Codex の条件は、[OpenAI の規約](https://openai.com/policies/)にあります。Codex の内蔵のブラウザや、画面の操作などは止めます。確認を tanacode-ex に回せない Codex（古い版や、管理者の決まりがある Mac）では、内蔵のコマンドも止め、ファイルの読み書きとコマンドは tanacode-ex のツールで行います。会話では `~/.codex/config.toml` を読ませません。モデルの一覧とログインの状態を調べるときは、CLI をふだんどおりに呼ぶので、読まれることがあります。
 
 #### CLI の側の MCP サーバーも使う
 

@@ -212,6 +212,10 @@ pub(crate) enum KnownCommand {
     Head,
     Tail,
     Wc,
+    /// 行を番号で選んで出すだけの `sed -n '1,200p'`。
+    SedPrint,
+    Nl,
+    Pwd,
     Rg,
     Grep,
     Find,
@@ -790,6 +794,9 @@ const COMMANDS: &[(&[&str], KnownCommand)] = &[
     (&["head"], KnownCommand::Head),
     (&["tail"], KnownCommand::Tail),
     (&["wc"], KnownCommand::Wc),
+    (&["sed", "-n"], KnownCommand::SedPrint),
+    (&["nl"], KnownCommand::Nl),
+    (&["pwd"], KnownCommand::Pwd),
     (&["rg"], KnownCommand::Rg),
     (&["grep"], KnownCommand::Grep),
     (&["find"], KnownCommand::Find),
@@ -818,6 +825,9 @@ impl KnownCommand {
             | Self::Head
             | Self::Tail
             | Self::Wc
+            | Self::SedPrint
+            | Self::Nl
+            | Self::Pwd
             | Self::Rg
             | Self::Grep
             | Self::Find => CommandClass::ReadOnly,
@@ -847,6 +857,9 @@ impl KnownCommand {
             Self::Head => &HEAD,
             Self::Tail => &TAIL,
             Self::Wc => &WC,
+            Self::SedPrint => &SED_FILES,
+            Self::Nl => &NL,
+            Self::Pwd => &NO_ARGS,
             Self::Rg => &RG,
             Self::Grep => &GREP,
             Self::Find => &FIND,
@@ -859,6 +872,31 @@ impl KnownCommand {
             // `--script-shell` などで中身を変えられるので、引数は取らない。
             Self::NpmTest | Self::NpmRunBuild | Self::NpmRunLint | Self::NpmRunTest => &NO_ARGS,
         }
+    }
+
+    /// 引数を [`Spec::operands`] で読みます。`sed -n` は、先に式が行の番号で選んで出すだけの物かを見ます（式には、
+    /// ファイルに書く `w` やコマンドを動かす `e` も書けるため）。
+    fn operands(self, args: &[String]) -> Option<Vec<&str>> {
+        match self {
+            Self::SedPrint => {
+                let (script, files) = args.split_first()?;
+                prints_lines(script).then(|| self.spec().operands(files))?
+            }
+            _ => self.spec().operands(args),
+        }
+    }
+}
+
+/// `sed` の式が、行の番号で選んで出すだけ（`5p`・`1,200p`・`10,$p`）か。
+fn prints_lines(script: &str) -> bool {
+    let Some(lines) = script.strip_suffix('p') else {
+        return false;
+    };
+    let number =
+        |text: &str| text == "$" || (!text.is_empty() && text.chars().all(|c| c.is_ascii_digit()));
+    match lines.split_once(',') {
+        Some((from, to)) => number(from) && number(to),
+        None => number(lines),
     }
 }
 
@@ -893,11 +931,6 @@ enum AfterDashes {
 }
 
 impl Spec {
-    /// 引数がすべて、この一覧で許す使い方か。
-    fn allows(&self, args: &[String]) -> bool {
-        self.operands(args).is_some()
-    }
-
     /// 引数をこの一覧で読み、パスかもしれない語（オプションでない引数・`--` のあとの語・オプションの値。値は
     /// くっついた形も含む）を返します。一覧で許さない使い方なら `None`。
     ///
@@ -992,13 +1025,47 @@ impl Spec {
 
 /// 安全の表のコマンドの、パスかもしれない語（`Spec::operands`）。安全の表に無いか、一覧で許さない使い方なら `None`
 /// （そのときは引数を確かめなくても安全とはみなされない）。引数のパスを確かめる側（`delegation_facts`）が使います。
+/// 読むだけのコマンドをつないだ物（[`joined_commands`]）なら、全部の分です。
 pub(crate) fn path_operands(command: &str) -> Option<Vec<String>> {
-    let words = command_words(command)?;
-    let (prefix, known) = COMMANDS
-        .iter()
-        .find(|(prefix, _)| starts_with(&words, prefix))?;
-    let operands = known.spec().operands(&words[prefix.len()..])?;
-    Some(operands.into_iter().map(str::to_owned).collect())
+    let mut found = Vec::new();
+    for part in joined_commands(command) {
+        let words = command_words(part)?;
+        let (prefix, known) = COMMANDS
+            .iter()
+            .find(|(prefix, _)| starts_with(&words, prefix))?;
+        let operands = known.operands(&words[prefix.len()..])?;
+        found.extend(operands.into_iter().map(str::to_owned));
+    }
+    Some(found)
+}
+
+/// `|`・`&&`・`||`・`;`・改行でつないだコマンドを、1 つずつに分けます（つないでいなければ、そのまま 1 つ）。引用符の中は
+/// 分けません。ほかのシェルの記号（裏で動かす `&`・書き出し・展開など）は、分けた 1 つずつを読む [`split_words`] が断ります。
+pub(crate) fn joined_commands(command: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut quote = None;
+    let mut chars = command.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        match (quote, c) {
+            (Some(open), c) if c == open => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '|' | '&' | ';' | '\n') => {
+                let doubled =
+                    c != ';' && c != '\n' && chars.next_if(|(_, next)| *next == c).is_some();
+                // 1 つだけの `&` は、裏で動かすか書き出しの一部なので、分けずに残す（読む側が断る）。
+                if c == '&' && !doubled {
+                    continue;
+                }
+                parts.push(&command[start..at]);
+                start = at + if doubled { 2 } else { 1 };
+            }
+            _ => {}
+        }
+    }
+    parts.push(&command[start..]);
+    parts
 }
 
 const NO_ARGS: Spec = Spec {
@@ -1169,6 +1236,19 @@ const TAIL: Spec = Spec {
     long_valued: &["--lines", "--bytes"],
     positional: true,
     after_dashes: AfterDashes::Positional,
+    ..NO_ARGS
+};
+
+/// `sed -n` の式のあとの、読むファイル（オプションは取らない。`-i` は書き換える）。
+const SED_FILES: Spec = Spec {
+    positional: true,
+    ..NO_ARGS
+};
+
+const NL: Spec = Spec {
+    short: "p",
+    short_valued: "bfhnsvwil",
+    positional: true,
     ..NO_ARGS
 };
 
@@ -1601,7 +1681,29 @@ fn starts_with(words: &[String], prefix: &[&str]) -> bool {
 
 /// コマンドを表で分けます。`own` は確認を出したエージェント自身の worktree（worktree・ブランチを消すコマンドが自身の物かを
 /// 見分けるのにだけ使う。無ければ自身の物とみなさない）。ビルド・テストを worktree の中だけに限るのは `classify` が見ます。
+///
+/// つないだコマンド（`rg foo src | head -n 20` など）は、全部が読むだけのコマンドのときだけ安全とみなします（どれも、次の
+/// コマンドの意味を変えない）。ビルド・テストは、つないだ形では通しません。
 fn classify_command(command: &str, own: Option<&OwnWorktree>) -> Route {
+    let parts = joined_commands(command);
+    let [first, _, ..] = parts.as_slice() else {
+        return classify_one(command, own);
+    };
+    let read_only = |part: &&str| {
+        matches!(
+            classify_one(part, own),
+            Route::Safe(SafeKind::ReadOnlyCommand(_))
+        )
+    };
+    if parts.iter().all(read_only) {
+        classify_one(first, own)
+    } else {
+        Route::AskMaster(Risk::Command(CommandRisk::ShellSyntax))
+    }
+}
+
+/// つないでいない 1 つのコマンドを、表で分けます。
+fn classify_one(command: &str, own: Option<&OwnWorktree>) -> Route {
     let risk = |risk| Route::AskMaster(Risk::Command(risk));
     let words = match split_words(command) {
         Ok(words) => words,
@@ -1628,7 +1730,7 @@ fn classify_command(command: &str, own: Option<&OwnWorktree>) -> Route {
     if args.iter().any(|arg| points_outside(arg)) {
         return risk(CommandRisk::OutsidePathArgument);
     }
-    if !known.spec().allows(args) {
+    if known.operands(args).is_none() {
         return risk(CommandRisk::UnsafeOption);
     }
     match known.class() {
@@ -1773,6 +1875,56 @@ mod tests {
             root_dir: PathBuf::from(root_dir),
             relative: PathBuf::from(relative),
         })
+    }
+
+    #[test]
+    fn 読むだけのコマンドをつないだ物は_全部が読むだけのときだけ安全とみなす() {
+        let route = |text: &str| classify(&command(text), &in_worktree());
+        for text in [
+            "rg -n 'a|b' src | head -n 20",
+            "git status && git diff --stat",
+            "cat a.txt; cat b.txt",
+            "pwd\nls -la",
+            "sed -n '1,200p' src/main.rs",
+            "nl -ba src/main.rs | sed -n '10,$p'",
+        ] {
+            assert!(
+                matches!(route(text), Route::Safe(SafeKind::ReadOnlyCommand(_))),
+                "{text}"
+            );
+        }
+        for text in [
+            // 1 つでも読むだけでない物があれば通さない。
+            "cat a.txt | sh",
+            "ls && rm a.txt",
+            "git status; git push",
+            "cargo test && ls",
+            // 裏で動かす・書き出し・展開。
+            "ls & rm a.txt",
+            "ls &",
+            "cat a.txt > b.txt",
+            "cat a.txt |& tee b.txt",
+            "cat $(ls)",
+            "ls |",
+            "ls || ",
+            // 引用符とエスケープで、分け方をごまかす物。
+            r#"cat "a\"; rm b; cat "c""#,
+            r"cat a\; rm b",
+            // 行を出すだけでない sed。
+            "sed -n '1,5w out' a.txt",
+            "sed -n '1e rm b' a.txt",
+            "sed -n '1,5p;w out' a.txt",
+            "sed -n '1p' -i a.txt",
+            "sed -i 's/a/b/' a.txt",
+            // 外を読む物。
+            "cat a.txt | head ../b.txt",
+        ] {
+            assert!(matches!(route(text), Route::AskMaster(_)), "{text}");
+        }
+        assert_eq!(
+            path_operands("cat a.txt | head -n 5 b.txt"),
+            Some(["a.txt", "5", "b.txt"].map(str::to_owned).to_vec())
+        );
     }
 
     #[test]
@@ -3028,7 +3180,13 @@ mod tests {
                 CommandClass::ReadOnly => Route::Safe(SafeKind::ReadOnlyCommand(*known)),
                 CommandClass::Check => Route::Safe(SafeKind::CheckCommand(*known)),
             };
-            assert_eq!(run(&words.join(" ")), expected, "{words:?}");
+            // `sed -n` は、行を選んで出すだけの式があるときだけ通す。
+            let script = match known {
+                KnownCommand::SedPrint => " 1p",
+                _ => "",
+            };
+            let text = format!("{}{script}", words.join(" "));
+            assert_eq!(run(&text), expected, "{words:?}");
         }
     }
 

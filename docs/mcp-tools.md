@@ -26,8 +26,23 @@ tanacode-ex が自分で立てる MCP サーバーと、そこで出すツール
 
 自分でエージェントのループを回す接続（`ProviderKind::uses_cli` が真のもの）だけが、このサーバーを使います。
 
-- **Claude Code**: CLI を起こすたびに一時フォルダー（自分だけが読める）に `mcp.json` を書き、`--strict-mcp-config --mcp-config` でこのサーバーだけをつなぎます。`--allowedTools "mcp__tanacode__*"`（Web 検索を許すエージェントでは `WebSearch` も）で、CLI 側では確認なしに通します。接続で「Claude Code の側の MCP サーバーも使う」を入れたときは `--strict-mcp-config` を外し、CLI の側のツールの確認を受ける口（`/hook` と、モデルには見せない `approve_cli_mcp_tool`）も出します（[architecture.md](architecture.md) の「CLI の側の MCP サーバー」）。
-- **Codex**: `mcp_servers.tanacode.url`・`bearer_token_env_var`・`default_tools_approval_mode = "approve"`・`required = true` を `-c` で渡します。
+- **Claude Code**: CLI を起こすたびに一時フォルダー（自分だけが読める）に `mcp.json` を書き、`--strict-mcp-config --mcp-config` でこのサーバーだけをつなぎます。`--allowedTools "mcp__tanacode__*"`（Web 検索を許すエージェントでは `WebSearch` も）で、CLI 側では確認なしに通します。CLI の組み込みのツールの確認を受ける口（`/hook` と、モデルには見せない `approve_cli_mcp_tool`）も出します（[architecture.md](architecture.md) の「CLI の組み込みのツール」）。接続で「Claude Code の側の MCP サーバーも使う」を入れたときは `--strict-mcp-config` を外し、CLI の側の MCP のツールも同じ口で確認します。
+- **Codex**: `mcp_servers.tanacode.url`・`bearer_token_env_var`・`default_tools_approval_mode = "approve"`・`required = true` を、`thread/start`・`thread/resume` の設定（app-server を使えない版では `-c`）で渡します。
+
+### CLI の組み込みに任せるツール
+
+Claude Code と Codex には、CLI の組み込みと役目の重なるツールを渡しません。どの CLI でも決まりは同じで、選ぶ設定はありません。
+
+| このサーバーのツール | Claude Code の組み込み | Codex の組み込み |
+|---|---|---|
+| `list_workspace_files`・`find_workspace_files` | `Glob`（一覧は `Bash` も） | コマンド |
+| `search_workspace` | `Grep` | コマンド |
+| `read_workspace_file` | `Read` | コマンド（画像・PDF・ノートブックは、名前を変えた `view_media_file` を渡す） |
+| `write_workspace_file`・`edit_workspace_file` | `Write`・`Edit` | `apply_patch` |
+| `notebook_edit` | `NotebookEdit` | なし（このサーバーのツールを渡す） |
+| `run_command` | `Bash` | コマンド |
+
+コマンドを裏で動かす分（`run_in_background`）だけは、どちらの CLI にも `run_background_command` の名前で渡します（終わりの知らせと `monitor` のため）。人格の定義などで使わせないツールは、組み込みも渡しません。確認を回せない Codex には、これまでどおり全部を渡します。
 
 OpenAI・Gemini・Ollama・OpenAI 互換 API の接続は、同じツールの定義を API の tools としてそのまま受け取り、この MCP サーバーは通しません。
 
@@ -283,4 +298,4 @@ OpenAI・Gemini・Ollama・OpenAI 互換 API の接続は、同じツールの�
 
 ## MCP を通さないもの
 
-`web_search`（Web 検索）は Tool Registry のツールではなく、各社の内蔵のものを使います。Claude Code では `--tools WebSearch`、Codex では `web_search` の設定で、エージェントの設定に合わせて切ります。この MCP サーバーには並びません。各社の検索を持たない接続（Ollama・OpenAI 互換・Gemini 3 より前のモデル・OpenAI で Web 検索を断ったモデル）だけは、同じ名前の共通のツール（`query*`、`allowed_domains`、`blocked_domains`。確認なし。見えない CEF のページで Google の結果のページを読む。`src/web_search.rs`）を API の tools として渡します。
+`web_search`（Web 検索）は Tool Registry のツールではなく、各社の内蔵のものを使います。Claude Code では `--tools` の `WebSearch`、Codex では `web_search` の設定で、エージェントの設定に合わせて切ります。この MCP サーバーには並びません。各社の検索を持たない接続（Ollama・OpenAI 互換・Gemini 3 より前のモデル・OpenAI で Web 検索を断ったモデル）だけは、同じ名前の共通のツール（`query*`、`allowed_domains`、`blocked_domains`。確認なし。見えない CEF のページで Google の結果のページを読む。`src/web_search.rs`）を API の tools として渡します。

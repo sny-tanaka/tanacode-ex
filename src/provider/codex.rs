@@ -4,12 +4,13 @@
 //! tanacode-ex はログイン情報を預からず、読まず、渡しもしません。どのログインを使うかは CLI が自分で決めます。
 //!
 //! Codex は自分でエージェントのループを回すので、Claude Code と同じく、1 回の依頼を丸ごと任せます。
-//! Codex 内蔵のツール（シェル・ブラウザ・コンピューターの操作・プラグインなど）は止め、
-//! tanacode-ex の Tool Registry だけを手元の MCP サーバー（`mcp_server`）で渡します。
-//! ツールの実行と利用者への確認は、共通 Runtime が行います。
-//! 内蔵のファイルの書き換え（apply_patch）だけは切れないので、サンドボックスを読み取り専用にして、書き込めなくします。
+//! 依頼は `codex app-server` に頼み（`codex_app`）、コマンドとファイルの書き換えは Codex の組み込みを使わせます。動かす
+//! 前に必ず共通 Runtime の確認を通します（`codex_tools`）。組み込みに無いツールは、手元の MCP サーバー（`mcp_server`）で
+//! 渡します。ブラウザ・コンピューターの操作・プラグインなどの、ほかの組み込みは止めます。
 //!
-//! CLI とのやり取りは、公開されている `codex exec --json` の出力（JSON Lines）と、設定の上書き（`-c`）だけを使います。
+//! app-server が使えない CLI では `codex exec --json` の出力（JSON Lines）と設定の上書き（`-c`）で動かします（このファイル）。
+//! exec は確認を返せないので、組み込みのコマンドを切り、切れないファイルの書き換え（apply_patch）はサンドボックスを読み取り
+//! 専用にして書き込めなくし、tanacode-ex の Tool Registry を全部渡します。
 
 use super::{
     CliStatus, Connection, ContextReport, OwnLoop,
@@ -711,8 +712,9 @@ impl Job<'_> {
                 _ => {}
             }
             stream.apply(&event, history, tx);
+            let from = stream.recorded_from(before);
             self.handover
-                .recorded(history.get(before..).unwrap_or_default());
+                .recorded(history.get(from..).unwrap_or_default());
             // CLI 側の会話の ID が分かったら、すぐ控える。区切りで止めたとき（アップデートの前）に、
             // ターンの終わりを待たずにこの会話を再開できるように。
             if let (Some(slot), Some(id)) = (found.as_deref_mut(), stream.thread_id.as_ref())
@@ -838,6 +840,8 @@ pub(super) struct StreamState<'a> {
     searches: std::collections::HashSet<String>,
     /// 会話に足した tanacode-ex のツールの呼び出しの ID（始まりと終わりの両方で届くため）。
     calls: std::collections::HashSet<String>,
+    /// 最後に会話へ足したツールの結果の場所（`recorded_from`）。
+    result_at: Option<usize>,
     /// 最後の答え（`final_answer`）。無ければ最後の発言を答えにします。
     final_answer: Option<String>,
     last_message: Option<String>,
@@ -853,6 +857,22 @@ pub(super) struct StreamState<'a> {
     pub(super) unknown: Seen,
 }
 
+/// ツールの結果を置く場所。呼び出しのある発言と、その結果の並びのすぐあと（コマンドを動かしたままモデルが次の発言に
+/// 進んでいても、呼び出しと結果を離さない。離れた会話は、ほかの接続に引き継ぐと受け取られない）。
+fn result_place(history: &[Message], id: &str) -> usize {
+    let called = history.iter().rposition(|message| {
+        matches!(message, Message::Assistant { calls, .. } if calls.iter().any(|call| call.id == id))
+    });
+    let Some(called) = called else {
+        return history.len();
+    };
+    let results = history[called + 1..]
+        .iter()
+        .take_while(|message| matches!(message, Message::Tool { .. }))
+        .count();
+    called + 1 + results
+}
+
 impl<'a> StreamState<'a> {
     pub(super) fn new(label: &'a str) -> Self {
         Self {
@@ -861,6 +881,7 @@ impl<'a> StreamState<'a> {
             wrote_text: false,
             searches: std::collections::HashSet::new(),
             calls: std::collections::HashSet::new(),
+            result_at: None,
             final_answer: None,
             last_message: None,
             started: false,
@@ -1008,12 +1029,7 @@ impl<'a> StreamState<'a> {
             return;
         }
         self.started = true;
-        let call = ToolCall {
-            id: id.to_owned(),
-            name: item["tool"].as_str().unwrap_or_default().to_owned(),
-            arguments: item["arguments"].clone(),
-            metadata: None,
-        };
+        let call = called(id, item);
         match history.last_mut() {
             Some(Message::Assistant { calls, .. }) => calls.push(call),
             _ => history.push(Message::Assistant {
@@ -1051,14 +1067,24 @@ impl<'a> StreamState<'a> {
         if is_error && !content.starts_with("Tool error: ") {
             content = format!("Tool error: {content}");
         }
-        history.push(Message::Tool {
-            id: id.to_owned(),
-            name: item["tool"].as_str().unwrap_or_default().to_owned(),
-            content,
-            is_error,
-            attachments: Vec::new(),
-        });
+        let at = result_place(history, id);
+        history.insert(
+            at,
+            Message::Tool {
+                id: id.to_owned(),
+                name: called(id, item).name,
+                content,
+                is_error,
+                attachments: Vec::new(),
+            },
+        );
+        self.result_at = Some(at);
         self.after_tool(tx);
+    }
+
+    /// 会話の長さが `before` のところから足した分の始まり。
+    pub(super) fn recorded_from(&mut self, before: usize) -> usize {
+        self.result_at.take().map_or(before, |at| at.min(before))
     }
 
     /// ツールの行が挟まるので、次の文は新しい段落として出る。子エージェントが動いたあとの表示も戻す。
@@ -1066,6 +1092,16 @@ impl<'a> StreamState<'a> {
         self.wrote_text = false;
         let _ = tx.send(UiEvent::Continue(self.label.to_owned()));
     }
+}
+
+/// 項目の、tanacode-ex のツールの呼び出し（名前を変えて渡した口は、元のツールに戻す）。
+fn called(id: &str, item: &Value) -> ToolCall {
+    super::builtin_tools::plain(ToolCall {
+        id: id.to_owned(),
+        name: item["tool"].as_str().unwrap_or_default().to_owned(),
+        arguments: item["arguments"].clone(),
+        metadata: None,
+    })
 }
 
 /// Codex の失敗の知らせ（`error` の出来事か `turn.failed` の `error`）が、プランの利用枠の上限によるものか。
@@ -1257,6 +1293,31 @@ mod tests {
         );
         assert!(
             matches!(&history[2], Message::Assistant { content, calls } if content == "中身でした。" && calls.is_empty())
+        );
+    }
+
+    #[test]
+    fn 動かしたまま次の発言に進んだツールの結果も_呼び出しのすぐあとに置く() {
+        let result = |text: &str| json!({"content":[{"type":"text","text":text}]});
+        let (history, _, _) = apply_all(&[
+            json!({"type":"item.started","item": mcp("a", "in_progress", Value::Null, Value::Null)}),
+            json!({"type":"item.started","item": mcp("b", "in_progress", Value::Null, Value::Null)}),
+            json!({"type":"item.completed","item": mcp("b", "completed", result("b の結果"), Value::Null)}),
+            json!({"type":"item.completed","item":{"id":"m","type":"agent_message","text":"待つ間に話します。"}}),
+            json!({"type":"item.completed","item": mcp("a", "completed", result("a の結果"), Value::Null)}),
+        ]);
+        let shape: Vec<&str> = history
+            .iter()
+            .map(|message| match message {
+                Message::Assistant { content, calls } if calls.is_empty() => content.as_str(),
+                Message::Assistant { .. } => "呼び出し",
+                Message::Tool { content, .. } => content.as_str(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            ["呼び出し", "b の結果", "a の結果", "待つ間に話します。"]
         );
     }
 

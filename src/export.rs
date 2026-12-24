@@ -628,7 +628,7 @@ mod tests {
             home_to_tilde: false,
         };
         let html = render(&source, options, &texts());
-        assert!(!html.contains("書きました") && !html.contains("+b</span>"));
+        assert!(!html.contains("書き込みました") && !html.contains("+b</span>"));
         assert!(html.contains("/home/me/project"));
         assert_eq!(file_name("../.秘密: メモ", "export"), "秘密  メモ.html");
         assert_eq!(file_name("  ", "export"), "export.html");

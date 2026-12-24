@@ -97,14 +97,14 @@ pub(crate) fn for_write(roots: Roots<'_>, input: &str) -> Result<Located, String
             Err(_) => {}
         }
     }
-    Err(format!("{}: 書く先をたどれません。", input.trim()))
+    Err(format!("{}: 書き込み先を確認できません。", input.trim()))
 }
 
 /// 切れたシンボリックリンクを通って書こうとしたときの文。
-const BROKEN_LINK: &str = "書く先のシンボリックリンクがたどれないので書けません（どこにファイルができるか分かりません）。";
+const BROKEN_LINK: &str = "書き込み先のシンボリックリンクをたどれないため、書き込めません（ファイルの作成場所を特定できません）。";
 
 /// まだ無いフォルダのあとに `..` があるパスに書こうとしたときの文。
-const PARENT_AFTER_MISSING: &str = "まだ無いフォルダのあとに .. があるパスには書けません（どこを指すか決められません）。.. を除いたパスを指定してください。";
+const PARENT_AFTER_MISSING: &str = "存在しないフォルダの後に .. があるパスには書き込めません（場所を特定できません）。.. を除いたパスを指定してください。";
 
 /// 書く先を決めたときの置き場（書く直前に解き直して照らす物）。判定を待つ間に途中のフォルダをリンクに入れ替えられても、
 /// 判定のときと違う所へ書かないために使います（`still_same`）。
@@ -144,7 +144,7 @@ impl Pinned {
 
 /// 判定のあとに書く先の置き場が変わったときの文。最後の部品がリンクに替えられて `O_NOFOLLOW` で開けなかった
 /// とき（ELOOP）も、同じ文を返す（`tools::write_pinned`）。
-pub(crate) const MOVED: &str = "確認のあとに書く先の場所が変わりました（途中のフォルダがシンボリックリンクに替わったなど）。書いていません。パスを確かめてから、もう一度書いてください。";
+pub(crate) const MOVED: &str = "確認の後に書き込み先の場所が変わりました（途中のフォルダがシンボリックリンクに置き換わったなど）。書き込みは行っていません。パスを確認してから、もう一度書き込んでください。";
 
 /// モデルが書いたパスを、絶対パス（まだ解いていない）か、ネットワークの形にします。
 enum Absolute {
@@ -160,7 +160,7 @@ fn absolute(roots: Roots<'_>, input: &str) -> Result<Absolute, String> {
     if raw == "~" || raw.starts_with("~/") {
         let home = roots
             .home
-            .ok_or_else(|| "ホームフォルダが分からないので、~ を使えません。".to_owned())?;
+            .ok_or_else(|| "ホームフォルダが不明なため、~ を使えません。".to_owned())?;
         let rest = raw.trim_start_matches('~').trim_start_matches('/');
         return Ok(Absolute::Path(home.join(rest)));
     }

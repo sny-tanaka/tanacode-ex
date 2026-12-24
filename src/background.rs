@@ -1890,7 +1890,9 @@ impl Background {
             }
             OUTPUT_TOOL => {
                 let Some((job, output, truncated)) = self.full_output(agent, id) else {
-                    return ToolResult::error(format!("{id} という裏の作業はありません。"));
+                    return ToolResult::error(format!(
+                        "{id} というバックグラウンド処理はありません。"
+                    ));
                 };
                 let lines = args["lines"]
                     .as_u64()
@@ -1919,7 +1921,9 @@ impl Background {
                     .iter()
                     .any(|job| job.agent == agent && job.id == id);
                 if !known {
-                    return ToolResult::error(format!("{id} という裏の作業はありません。"));
+                    return ToolResult::error(format!(
+                        "{id} というバックグラウンド処理はありません。"
+                    ));
                 }
                 if self.stop(id) {
                     ToolResult::ok(format!("Stopped {id}."))

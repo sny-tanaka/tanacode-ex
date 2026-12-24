@@ -109,14 +109,14 @@ pub(crate) fn prepare(args: &Value) -> Result<FetchRequest, String> {
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .ok_or_else(|| "url を指定してください。".to_owned())?;
-    let url = Url::parse(text).map_err(|error| format!("URL として読めません: {error}"))?;
+    let url = Url::parse(text).map_err(|error| format!("URL として読み込めません: {error}"))?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err("http か https の URL を指定してください。".to_owned());
     }
     let host = url
         .host_str()
         .filter(|host| !host.is_empty())
-        .ok_or_else(|| "ホストの無い URL です。".to_owned())?
+        .ok_or_else(|| "ホスト名のない URL です。".to_owned())?
         .to_owned();
     let offset = args["offset"].as_u64().unwrap_or(0) as usize;
     let max_chars = args["max_chars"]
@@ -184,7 +184,7 @@ fn client_pinned(
         match decision {
             Redirect::Follow => attempt.follow(),
             Redirect::Stop => attempt.stop(),
-            Redirect::TooMany => attempt.error("転送が多すぎます。"),
+            Redirect::TooMany => attempt.error("リダイレクトが多すぎます。"),
         }
     });
     let mut builder = reqwest::Client::builder()
@@ -207,7 +207,7 @@ async fn read_body(
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|error| format!("中身を読めませんでした: {error}"))?
+        .map_err(|error| format!("内容を読み取れませんでした: {error}"))?
     {
         let room = max_bytes - body.len();
         if chunk.len() > room {
@@ -236,7 +236,7 @@ async fn fetch_using(request: FetchRequest, limits: Limits, client: reqwest::Cli
         Ok(response) => response,
         Err(error) if error.is_timeout() => {
             return ToolResult::error(format!(
-                "{} 秒のうちに返事がありませんでした。",
+                "{} 秒以内に応答がありませんでした。",
                 limits.timeout.as_secs_f32()
             ));
         }
@@ -257,7 +257,7 @@ async fn fetch_using(request: FetchRequest, limits: Limits, client: reqwest::Cli
                 "The page redirects to {location}, which is a different host or drops https. It was not followed.\nCall web_fetch again with that URL to read it."
             )),
             None => ToolResult::error(format!(
-                "転送の返事（HTTP {status}）に、転送先がありません。"
+                "リダイレクトの応答（HTTP {status}）に、移動先がありません。"
             )),
         };
     }
@@ -273,7 +273,7 @@ async fn fetch_using(request: FetchRequest, limits: Limits, client: reqwest::Cli
     };
     let Some(format) = Format::of(&content_type, &body, cut) else {
         return ToolResult::error(format!(
-            "この形式（{}）は web_fetch では読めません。文字のページ（HTML・JSON・テキストなど）だけを読めます。",
+            "この形式（{}）は web_fetch では読めません。テキスト形式のページ（HTML・JSON・テキストなど）だけを読めます。",
             mime(&content_type)
         ));
     };
@@ -866,7 +866,7 @@ mod tests {
         let looped = run(port, "/loop", few).await;
         assert!(looped.is_error, "{}", looped.content);
         assert!(
-            looped.content.contains("転送が多すぎます"),
+            looped.content.contains("リダイレクトが多すぎます"),
             "{}",
             looped.content
         );

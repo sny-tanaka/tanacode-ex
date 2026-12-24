@@ -278,7 +278,7 @@ struct Shrunk {
 /// PNG で収まらなければ JPEG にする）。重い仕事なので、裏のスレッドから呼びます。
 fn shrink_image(data: &[u8]) -> Result<Shrunk, String> {
     let image = image::load_from_memory(data)
-        .map_err(|error| format!("画像を読めませんでした: {error}"))?;
+        .map_err(|error| format!("画像を読み込めませんでした: {error}"))?;
     for edge in SHRINK_EDGES {
         let small = image.thumbnail(edge, edge);
         let (width, height) = (small.width(), small.height());
@@ -308,7 +308,7 @@ fn shrink_image(data: &[u8]) -> Result<Shrunk, String> {
         }
     }
     Err(format!(
-        "画像を縮めても {} MB に収まりませんでした。",
+        "画像を縮小しても {} MB に収まりませんでした。",
         attachment::MAX_BYTES / (1024 * 1024)
     ))
 }
@@ -381,7 +381,7 @@ impl Pages {
                 .filter(|number| *number >= 1)
                 .ok_or_else(|| {
                     format!(
-                        "pages は \"3\"・\"1-5\"・\"10-\" の形で、1 から数えて書いてください: {text}"
+                        "pages は \"3\"・\"1-5\"・\"10-\" の形式で、1 から始まる番号で指定してください: {text}"
                     )
                 })
         };
@@ -403,7 +403,7 @@ impl Pages {
             },
         };
         if pages.last.is_some_and(|last| last < pages.first) {
-            return Err(format!("pages の終わりが始めより前です: {text}"));
+            return Err(format!("pages の終了ページが開始ページより前です: {text}"));
         }
         Ok(pages)
     }
@@ -471,13 +471,15 @@ fn guarded<T>(work: impl FnOnce() -> T) -> Option<T> {
 /// PDF の選んだページの文字を抜き、そのページだけの PDF を作ります。
 fn pdf_text(data: &[u8], pages: Pages) -> Result<PdfText, String> {
     let mut document = guarded(|| pdf_extract::Document::load_mem(data))
-        .ok_or_else(|| "PDF を読めませんでした（中身が壊れているかもしれません）。".to_owned())?
-        .map_err(|error| format!("PDF を読めませんでした: {error}"))?;
+        .ok_or_else(|| {
+            "PDF を読み込めませんでした（ファイルが破損している可能性があります）。".to_owned()
+        })?
+        .map_err(|error| format!("PDF を読み込めませんでした: {error}"))?;
     if document.is_encrypted() {
         // 開くのにパスワードの要らない（空のパスワードの）暗号は解いて読む。要る物は断る。
         let opened = guarded(|| document.decrypt("")).is_some_and(|result| result.is_ok());
         if !opened || document.is_encrypted() {
-            return Err("パスワードで守られた PDF は読めません。".to_owned());
+            return Err("パスワードで保護された PDF は読み込めません。".to_owned());
         }
     }
     let numbers: Vec<u32> = document.get_pages().keys().copied().collect();
@@ -494,7 +496,7 @@ fn pdf_text(data: &[u8], pages: Pages) -> Result<PdfText, String> {
     }
     if pages.first > total {
         return Err(format!(
-            "この PDF は {total} ページです。pages は {total} までで書いてください。"
+            "この PDF は {total} ページです。pages は {total} 以下で指定してください。"
         ));
     }
     let wanted_last = pages.last.unwrap_or(total).min(total);
@@ -603,7 +605,7 @@ pub(crate) async fn read_pdf(
     .await
     .map_err(|_| {
         format!(
-            "PDF の文字を {} 秒のうちに抜き終えませんでした。pages でページを絞ってください。",
+            "PDF のテキストを {} 秒以内に抽出できませんでした。pages でページを絞ってください。",
             PDF_TEXT_TIMEOUT.as_secs()
         )
     })?
@@ -753,7 +755,7 @@ async fn attach_page_images(
 /// ノートブックの JSON を読みます。
 fn parse_notebook(text: &str) -> Result<Value, String> {
     let notebook: Value = serde_json::from_str(text)
-        .map_err(|error| format!("ノートブック（JSON）として読めません: {error}"))?;
+        .map_err(|error| format!("ノートブック（JSON）として読み込めません: {error}"))?;
     if !notebook["cells"].is_array() {
         return Err("ノートブックに cells がありません。".to_owned());
     }
@@ -781,7 +783,7 @@ pub(crate) fn read_notebook(path: &Path, display: &str, start: usize) -> Result<
         ));
     }
     let text = std::fs::read_to_string(path)
-        .map_err(|_| "テキスト（UTF-8）として読めないファイルです。".to_owned())?;
+        .map_err(|_| "テキスト（UTF-8）として読み込めないファイルです。".to_owned())?;
     let shown = present_notebook(display, &parse_notebook(&text)?, start)?;
     let mut read = Read {
         text: shown.text,
@@ -816,7 +818,7 @@ fn present_notebook(
         .unwrap_or_default();
     if start > cells.len().max(1) {
         return Err(format!(
-            "このノートブックのセルは {} 個です。offset は {} までで書いてください。",
+            "このノートブックのセルは {} 個です。offset は {} 以下で指定してください。",
             cells.len(),
             cells.len()
         ));
@@ -939,7 +941,7 @@ impl EditMode {
             "insert" => Ok(Self::Insert),
             "delete" => Ok(Self::Delete),
             other => Err(format!(
-                "edit_mode は replace・insert・delete のどれかです: {other}"
+                "edit_mode は replace・insert・delete のいずれかです: {other}"
             )),
         }
     }
@@ -989,7 +991,7 @@ fn cell_index(cells: &[Value], cell_id: &str) -> Result<usize, String> {
                 .filter(|number| (1..=cells.len()).contains(number))
                 .map(|number| number - 1)
         })
-        .ok_or_else(|| format!("cell_id に当たるセルがありません: {cell_id}"))
+        .ok_or_else(|| format!("cell_id に該当するセルがありません: {cell_id}"))
 }
 
 /// セルの中身を、Jupyter と同じく行の並びにします（各行は改行を含む）。
@@ -1217,7 +1219,7 @@ pub(crate) fn edit_notebook(before: &str, args: &Value) -> Result<NotebookEdit, 
             let cell = &mut cells[index];
             let old = joined(&cell["source"]);
             if old == new_source && cell_type.is_none() {
-                return Err("new_source が今のセルの中身と同じです。".to_owned());
+                return Err("new_source が現在のセルの内容と同じです。".to_owned());
             }
             cell["source"] = source_lines(new_source);
             if let Some(cell_type) = cell_type {
@@ -1232,8 +1234,8 @@ pub(crate) fn edit_notebook(before: &str, args: &Value) -> Result<NotebookEdit, 
         }
         EditMode::Insert => {
             let new_source = new_source.ok_or("new_source を指定してください。")?;
-            let cell_type =
-                cell_type.ok_or("足すときは cell_type（code か markdown）を指定してください。")?;
+            let cell_type = cell_type
+                .ok_or("追加するときは cell_type（code か markdown）を指定してください。")?;
             // cell_id のセルの後ろに足す。書かなければ先頭に足す。
             let at = match cell_id {
                 Some(id) => cell_index(cells, id)? + 1,

@@ -218,7 +218,7 @@ pub(super) fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     }
     let mut file = options
         .open(path)
-        .context("CLI に渡すファイルを作れません")?;
+        .context("CLI に渡すファイルを作成できません")?;
     file.write_all(data)?;
     Ok(())
 }
@@ -239,7 +239,7 @@ impl PrivateDir {
         }
         builder
             .create(&path)
-            .context("CLI に渡すファイルの置き場所を作れません")?;
+            .context("CLI に渡すファイルの保存先を作成できません")?;
         Ok(Self { path })
     }
 }

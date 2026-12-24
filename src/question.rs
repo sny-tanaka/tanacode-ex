@@ -89,9 +89,9 @@ pub(crate) fn parse(arguments: &Value) -> Result<Vec<Question>, String> {
     let list = arguments["questions"]
         .as_array()
         .filter(|list| !list.is_empty())
-        .ok_or("questions に質問を 1 つ以上入れてください。")?;
+        .ok_or("questions に質問を 1 つ以上指定してください。")?;
     if list.len() > MAX_QUESTIONS {
-        return Err(format!("質問は {MAX_QUESTIONS} つまでです。"));
+        return Err(format!("質問は {MAX_QUESTIONS} 個までです。"));
     }
     let text = |value: &Value| value.as_str().map(str::trim).unwrap_or_default().to_owned();
     let mut questions = Vec::new();
@@ -124,7 +124,7 @@ pub(crate) fn parse(arguments: &Value) -> Result<Vec<Question>, String> {
             .unwrap_or_default();
         if !(MIN_OPTIONS..=MAX_OPTIONS).contains(&options.len()) {
             return Err(format!(
-                "「{question}」の選択肢は {MIN_OPTIONS} から {MAX_OPTIONS} つにしてください。"
+                "「{question}」の選択肢は {MIN_OPTIONS} から {MAX_OPTIONS} 個にしてください。"
             ));
         }
         if options.iter().any(|option| option.label.is_empty()) {
@@ -136,7 +136,7 @@ pub(crate) fn parse(arguments: &Value) -> Result<Vec<Question>, String> {
                 .any(|other| other.label == option.label)
             {
                 return Err(format!(
-                    "「{question}」の選択肢が重なっています: {}",
+                    "「{question}」の選択肢が重複しています: {}",
                     option.label
                 ));
             }

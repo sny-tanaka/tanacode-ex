@@ -110,9 +110,12 @@ fn 入れられたら_tanacode_ex_の文を出し_プラグインと一覧を読
     settle(&mut app);
     let done = app.l.t("plugin_done_install").replace("{plugin}", "x@m");
     assert!(app.toasts.texts().contains(&done.as_str()));
-    assert!(notices(&app).iter().any(
-        |(text, kind)| *kind == NoticeKind::Info && text.contains("プラグインを読み直しました")
-    ));
+    assert!(
+        notices(&app)
+            .iter()
+            .any(|(text, kind)| *kind == NoticeKind::Info
+                && text.contains("プラグインを再読み込みしました"))
+    );
     let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
     let lines: Vec<&str> = log.lines().collect();
     assert_eq!(

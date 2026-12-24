@@ -228,7 +228,7 @@ pub(crate) fn load_vapid_key(
             Ok(key)
         }
         Err(error) => {
-            eprintln!("プッシュ通知の送り主の鍵を用意できませんでした: {error:?}");
+            eprintln!("プッシュ通知の送信元の鍵を準備できませんでした: {error:?}");
             cache.failed_at = Some(now);
             Err(error)
         }
@@ -697,7 +697,7 @@ pub(crate) fn spawn_sender(
     runtime.spawn(async move {
         let Some(transport) = HttpTransport::new() else {
             // 知らせを受ける口が閉じるので、渡す側（`push_notify`）が「止まっている」とログに残す
-            eprintln!("プッシュ通知の送り口を作れませんでした");
+            eprintln!("プッシュ通知の送信処理を作成できませんでした");
             return;
         };
         while let Some(notice) = notices.recv().await {

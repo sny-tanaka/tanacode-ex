@@ -77,7 +77,7 @@ Both are off by default. **They are protected differently, so treat them as sepa
 - **Add only your own devices.** A registered device can do the same things as someone sitting at this Mac, including running commands in a terminal and using the built-in browser with the sites you are logged in to. Adding another person's device also lets them use your AI accounts, which may violate the companies' terms.
 - tanacode-ex listens only inside this Mac (`127.0.0.1`). You set up any forwarder that reaches it from outside.
 - Connections marked as coming through Tailscale Funnel are refused. **Other public tunnels cannot be told apart.** Do not use a forwarder that exposes it to the public internet.
-- Registering needs a code shown on the Mac and approval on the Mac, and every login needs a passkey. [SECURITY.md](../SECURITY.md#遠隔操作) (in Japanese) describes the protection in detail.
+- Registering needs a code shown on the Mac and approval on the Mac, and every login needs a passkey. [SECURITY.md](../SECURITY.md#リモート操作) (in Japanese) describes the protection in detail.
 
 ### Claude's Remote Control
 

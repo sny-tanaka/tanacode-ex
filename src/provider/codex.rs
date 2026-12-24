@@ -67,7 +67,7 @@ pub(super) const DISABLED_FEATURES: [&str; 16] = [
     "defer_goal_tools",
 ];
 const LOGIN_HINT: &str =
-    "設定の「接続」で、この接続の「ログイン」を押してログインしてから、もう一度送ってください。";
+    "設定の「接続」で、この接続の「ログイン」を押してログインしてから、もう一度送信してください。";
 /// ChatGPT のアプリに同梱されている Codex CLI の、アプリの中の場所。
 const BUNDLED: &str = "Contents/Resources/codex-cli/bin/codex";
 
@@ -138,7 +138,7 @@ pub(super) async fn resolve(connection: &Connection) -> Result<PathBuf> {
         None => detect_cli().await.ok_or_else(|| {
             super::refused(
                 Cause::Elsewhere,
-                "Codex CLI（codex）が見つかりません。ChatGPT のアプリか Codex CLI を入れて、ログインしてください。",
+                "Codex CLI（codex）が見つかりません。ChatGPT アプリか Codex CLI をインストールして、ログインしてください。",
             )
         }),
     }
@@ -681,7 +681,7 @@ impl Job<'_> {
         let stdout = child
             .stdout
             .take()
-            .ok_or_else(|| fail(anyhow!("Codex CLI の出力を読めません。")))?;
+            .ok_or_else(|| fail(anyhow!("Codex CLI の出力を読み取れません。")))?;
         let mut lines = BufReader::new(stdout).lines();
         let mut stream = StreamState::new(self.label);
         stream.unknown = seen.clone();
@@ -691,7 +691,7 @@ impl Job<'_> {
                 Ok(None) => break,
                 Err(error) => {
                     return Err(Failure {
-                        error: anyhow!("Codex CLI の出力を読めません: {error}"),
+                        error: anyhow!("Codex CLI の出力を読み込めません: {error}"),
                         started: stream.started,
                     });
                 }
@@ -782,7 +782,7 @@ impl Job<'_> {
         .join("\n")
         .trim()
         .to_owned();
-        let mut message = format!("Codex CLI が結果を返さずに終わりました（{code}）。");
+        let mut message = format!("Codex CLI が結果を返さずに終了しました（{code}）。");
         if !detail.is_empty() {
             message.push('\n');
             message.push_str(&tools::truncate_chars(&detail, 1_000));

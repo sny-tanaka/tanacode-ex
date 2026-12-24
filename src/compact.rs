@@ -209,7 +209,7 @@ pub(crate) struct Paused;
 
 impl std::fmt::Display for Paused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("コンテキストがいっぱいに近いので、最適化圧縮のために止めました。")
+        f.write_str("コンテキストの上限に近づいたため、最適化圧縮を行うために停止しました。")
     }
 }
 

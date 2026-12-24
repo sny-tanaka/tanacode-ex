@@ -43,7 +43,7 @@
 | 警告・予備のモデルに切り替え・hooks の失敗や停止 | Warning | 印 `WARN` | 警告: … ／ 予備のモデルに切り替え: … ／ hooks の失敗・停止: … |
 | API の呼び出しをやり直している | Reload | ふつう | API の呼び出しをやり直しています: … |
 | hooks の結果 | Terminal | ふつう | hooks の結果: PostToolUse:Edit |
-| hooks の結果（成否の欄が無い版の CLI） | Terminal | ふつう | hooks の結果（成否不明）: … |
+| hooks の結果（成否の欄が無いバージョンの CLI） | Terminal | ふつう | hooks の結果（成否不明）: … |
 | 知らない出来事 | InfoCircle | ふつう | 知らない出来事: system/… |
 
 - 補足の見出しと中身は、秘密の形をした字（`Bearer …`・`api_key=…`・`password: …` のように名前が秘密の言葉で終わる同じ行の値、`sk-…`・`AIza…`・JWT など）を伏せ、長さの上限（4,000 字。超えたら真ん中を切る）で切る。知らない出来事は、秘密らしい名前の欄（token・secret・password・api-key・private_key・credential など。`input_tokens` のように値が数の欄は除く）の値も伏せる。

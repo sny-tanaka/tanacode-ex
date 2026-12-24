@@ -305,7 +305,7 @@ fn dedicated_home() -> Result<Home> {
     #[cfg(not(test))]
     let (path, guard, user) = {
         let data = crate::settings::data_dir()
-            .ok_or_else(|| anyhow!("アプリのデータ領域が分かりません。"))?;
+            .ok_or_else(|| anyhow!("アプリのデータ領域を特定できません。"))?;
         (data.join(HOME_DIR), (), super::codex::codex_home())
     };
     let blocked = prepare_home(&path, user.as_deref())?;
@@ -338,8 +338,12 @@ const LINK_ATTEMPTS: usize = 3;
 /// 無いままリンクを張ると、CLI がリンクの先に作れずに失敗する）。リンクにできなかった物の名前を返します。
 /// ほかの依頼が同時に同じフォルダを用意していてもよい（「もうある」「無い」は読み直して続ける）。
 fn prepare_home(home: &Path, user: Option<&Path>) -> Result<Vec<&'static str>> {
-    std::fs::create_dir_all(home)
-        .map_err(|error| anyhow!("Codex の置き場（{}）を作れません: {error}", home.display()))?;
+    std::fs::create_dir_all(home).map_err(|error| {
+        anyhow!(
+            "Codex のフォルダ（{}）を作成できません: {error}",
+            home.display()
+        )
+    })?;
     let Some(user) = user.filter(|user| user.is_dir()) else {
         return Ok(Vec::new());
     };
@@ -349,7 +353,7 @@ fn prepare_home(home: &Path, user: Option<&Path>) -> Result<Vec<&'static str>> {
         if !target.is_dir() {
             std::fs::create_dir_all(&target).map_err(|error| {
                 anyhow!(
-                    "Codex の会話の記録の置き場（{}）を作れません: {error}",
+                    "Codex の会話の記録の保存先（{}）を作成できません: {error}",
                     target.display()
                 )
             })?;
@@ -358,9 +362,9 @@ fn prepare_home(home: &Path, user: Option<&Path>) -> Result<Vec<&'static str>> {
     let mut blocked = Vec::new();
     for name in SHARED_FILES.iter().chain(SHARED_DIRS.iter()) {
         let (target, at) = (user.join(name), home.join(name));
-        match link(&target, &at)
-            .map_err(|error| anyhow!("Codex の置き場に {name} のリンクを張れません: {error}"))?
-        {
+        match link(&target, &at).map_err(|error| {
+            anyhow!("Codex のフォルダに {name} のリンクを作成できません: {error}")
+        })? {
             Linked::Done => {}
             Linked::Blocked => blocked.push(*name),
         }
@@ -408,7 +412,7 @@ fn link(target: &Path, at: &Path) -> std::io::Result<Linked> {
     match std::fs::read_link(at) {
         Ok(current) if current == target => Ok(Linked::Done),
         _ => Err(std::io::Error::other(
-            "ほかの依頼と競り合い、リンクが揃いません",
+            "ほかの依頼と競合したため、リンクを作成できません",
         )),
     }
 }
@@ -447,7 +451,7 @@ fn symlink(target: &Path, at: &Path) -> std::io::Result<()> {
 
 #[cfg(not(unix))]
 fn symlink(_target: &Path, _at: &Path) -> std::io::Result<()> {
-    Err(std::io::Error::other("シンボリックリンクを張れません"))
+    Err(std::io::Error::other("シンボリックリンクを作成できません"))
 }
 
 /// `initialize` で名乗る中身。
@@ -481,7 +485,7 @@ async fn spawn(cli: &Path, home: Home, workspace: &Path, token: &str) -> Result<
     let stdout = child
         .stdout
         .take()
-        .ok_or_else(|| anyhow!("Codex CLI の出力を読めません。"))?;
+        .ok_or_else(|| anyhow!("Codex CLI の出力を読み取れません。"))?;
     let mut io = Io {
         stdin: child.stdin.take(),
         process: Some(Process {
@@ -567,7 +571,7 @@ impl Io {
         )
         .trim()
         .to_owned();
-        let mut message = format!("Codex CLI（app-server）が {what} の途中で終わりました。");
+        let mut message = format!("Codex CLI（app-server）が {what} の途中で終了しました。");
         if !detail.is_empty() {
             message.push('\n');
             message.push_str(&tools::truncate_chars(&detail, ERROR_TAIL_CHARS));
@@ -779,7 +783,7 @@ impl Turn<'_, '_> {
                     if *id == json!(start_id) {
                         if let Some(error) = message.get("error") {
                             let text = error["message"].as_str().unwrap_or_default();
-                            let text = explain(format!("Codex CLI が依頼を断りました: {text}"));
+                            let text = explain(format!("Codex CLI が依頼を拒否しました: {text}"));
                             // 管理者の決まりで、確認の決まりやサンドボックスを変えられないのかもしれない。
                             let error = if gate.is_some() {
                                 anyhow::Error::new(codex_tools::Refused(text))
@@ -1298,7 +1302,7 @@ async fn open_thread(
     // 確認を求めさせる決まりになっていない会話では、組み込みを使わせない。
     if settings.builtin && result["approvalPolicy"] != codex_tools::APPROVAL_POLICY {
         return Err(anyhow::Error::new(codex_tools::Refused(format!(
-            "Codex CLI の確認の決まりが {} になりました。",
+            "Codex CLI の確認の設定が {} になりました。",
             result["approvalPolicy"]
         ))));
     }
@@ -1337,9 +1341,9 @@ impl std::fmt::Display for RpcFailure {
         match self {
             Self::Rejected {
                 method, message, ..
-            } => write!(f, "Codex CLI が {method} を断りました: {message}"),
+            } => write!(f, "Codex CLI が {method} を拒否しました: {message}"),
             Self::Malformed(method) => {
-                write!(f, "Codex CLI の {method} の答えを読めませんでした。")
+                write!(f, "Codex CLI の {method} の応答を読み取れませんでした。")
             }
         }
     }

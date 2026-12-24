@@ -1357,7 +1357,7 @@ pub(crate) fn load_with(
             Err(error) => {
                 config.skipped.push((
                     label,
-                    ConfigProblem::Text(format!("JSON を読めません: {error}")),
+                    ConfigProblem::Text(format!("JSON を読み込めません: {error}")),
                 ));
                 continue;
             }
@@ -1525,11 +1525,11 @@ fn parse_transport(
                     .iter()
                     .map(|arg| {
                         arg.as_str()
-                            .ok_or_else(|| "args は文字列の並びにしてください".to_owned())
+                            .ok_or_else(|| "args は文字列の配列にしてください".to_owned())
                             .and_then(&expand)
                     })
                     .collect::<Result<_, _>>()?,
-                _ => return Err("args は文字列の並びにしてください".to_owned()),
+                _ => return Err("args は文字列の配列にしてください".to_owned()),
             };
             Transport::Stdio {
                 command: expand(command)?,
@@ -1576,7 +1576,7 @@ fn parse_transport(
                 }
             }
         }
-        other => return Err(format!("{other} のサーバーにはつなげません")),
+        other => return Err(format!("{other} のサーバーには接続できません")),
     };
     Ok(ServerConfig {
         name: name.to_owned(),
@@ -1602,7 +1602,7 @@ fn pairs(
                     .map(|value| (key.clone(), value))
             })
             .collect::<Result<_, _>>()?,
-        _ => return Err(format!("{field} は名前と文字列の組にしてください")),
+        _ => return Err(format!("{field} は名前と文字列の組み合わせにしてください")),
     };
     list.sort();
     Ok(list)
@@ -1710,7 +1710,7 @@ fn check_endpoint(
         return if endpoint.origin() == opened.origin() {
             Ok(())
         } else {
-            Err("MCP サーバーが別のサイトを送り先にしました".into())
+            Err("MCP サーバーが別のサイトを送信先に指定しました".into())
         };
     }
     let url = endpoint.to_string();
@@ -1727,7 +1727,7 @@ fn check_endpoint(
 }
 
 /// 401 のあとに返す文（トークンは含めません）。
-const LOGIN_NEEDED: &str = "MCP サーバーにログインが要ります";
+const LOGIN_NEEDED: &str = "MCP サーバーへのログインが必要です";
 
 /// 送るたびの Authorization。持っていなければ付けません。
 async fn bearer(auth: &Option<Credentials>) -> Option<String> {
@@ -1795,7 +1795,7 @@ async fn send_authorized(
             request
                 .send()
                 .await
-                .map_err(|error| format!("MCP サーバーに送れません: {}", error.without_url()))
+                .map_err(|error| format!("MCP サーバーに送信できません: {}", error.without_url()))
         }
     };
     let mut response = send(token.clone()).await?;
@@ -1951,7 +1951,7 @@ impl Inner {
             let dropped = self.dropped.replies.fetch_add(1, Ordering::Relaxed) + 1;
             if should_log_dropped(dropped) {
                 eprintln!(
-                    "MCP サーバーへの答えを並べきれず、捨てました（ping の答え・知らない依頼への断り。これまでに {dropped} 件）"
+                    "MCP サーバーへの応答が多すぎるため、一部を破棄しました（ping への応答・未対応の依頼への拒否。これまでに {dropped} 件）"
                 );
             }
         }
@@ -2021,11 +2021,11 @@ impl Inner {
                 stdin
                     .write_all(line.as_bytes())
                     .await
-                    .map_err(|error| format!("MCP サーバーに送れません: {error}"))?;
+                    .map_err(|error| format!("MCP サーバーに送信できません: {error}"))?;
                 stdin
                     .flush()
                     .await
-                    .map_err(|error| format!("MCP サーバーに送れません: {error}"))?;
+                    .map_err(|error| format!("MCP サーバーに送信できません: {error}"))?;
                 Ok(None)
             }
             Link::Http {
@@ -2083,7 +2083,7 @@ impl Inner {
                     let text = response
                         .text()
                         .await
-                        .map_err(|error| format!("MCP サーバーの答えを読めません: {error}"))?;
+                        .map_err(|error| format!("MCP サーバーの応答を読み取れません: {error}"))?;
                     self.dispatch_text(&text);
                     Ok(None)
                 }
@@ -2730,20 +2730,20 @@ async fn run_headers_helper(
     }
     let child = process
         .spawn()
-        .map_err(|error| format!("headersHelper を動かせません: {error}"))?;
+        .map_err(|error| format!("headersHelper を実行できません: {error}"))?;
     // あきらめたとき（時間切れ・この呼び出しを落としたとき）は、見張りを落として、シェルが起こした子プロセスごと止める。
     let mut group = ProcessGroupGuard::new(&child, process.as_std().get_program());
     let output = tokio::time::timeout(limit, child.wait_with_output())
         .await
         .map_err(|_| {
             format!(
-                "headersHelper が {} 秒以内に終わりませんでした",
+                "headersHelper が {} 秒以内に終了しませんでした",
                 limit.as_secs_f64()
             )
         })?;
     // 終わった（うまくいったか、失敗の答えを返した）ので、止めない。
     group.disarm();
-    let output = output.map_err(|error| format!("headersHelper を動かせません: {error}"))?;
+    let output = output.map_err(|error| format!("headersHelper を実行できません: {error}"))?;
     if !output.status.success() {
         return Err(format!("headersHelper が失敗しました（{}）", output.status));
     }
@@ -2754,7 +2754,8 @@ async fn run_headers_helper(
 fn parse_helper_headers(stdout: &str) -> Result<Vec<(String, String)>, String> {
     let Ok(Value::Object(map)) = serde_json::from_str::<Value>(stdout.trim()) else {
         return Err(
-            "headersHelper の出力が、名前と文字列の組の JSON オブジェクトではありません".to_owned(),
+            "headersHelper の出力が、名前と文字列の組み合わせの JSON オブジェクトではありません"
+                .to_owned(),
         );
     };
     let mut headers = Vec::new();
@@ -3072,7 +3073,7 @@ impl Client {
         let listed = self.list_paged(ListKind::Prompts).await?;
         if listed.truncated {
             eprintln!(
-                "MCP サーバーの prompts の一覧が {MAX_LIST_PAGES} ページを超えたので、そこまでで打ち切りました（{} 件）",
+                "MCP サーバーの prompts の一覧が {MAX_LIST_PAGES} ページを超えたため、途中で打ち切りました（{} 件）",
                 listed.items.len()
             );
         }
@@ -3235,12 +3236,12 @@ impl Client {
             Ok(Ok(endpoint)) => endpoint,
             _ => {
                 reader.abort();
-                return Err("MCP サーバーが送り先（endpoint）を知らせませんでした".into());
+                return Err("MCP サーバーが送信先（endpoint）を通知しませんでした".into());
             }
         };
         let endpoint = base
             .join(endpoint.trim())
-            .map_err(|error| format!("送り先を読めません: {error}"))?;
+            .map_err(|error| format!("送信先を読み取れません: {error}"))?;
         if let Err(error) = check_endpoint(url, &base, &endpoint, auth.is_some()) {
             reader.abort();
             return Err(error);
@@ -3275,7 +3276,7 @@ impl Client {
         let listed = self.list_paged(ListKind::Tools).await?;
         if listed.truncated {
             eprintln!(
-                "MCP サーバーのツールの一覧が {MAX_LIST_PAGES} ページを超えたので、そこまでで打ち切りました（{} 件）",
+                "MCP サーバーのツールの一覧が {MAX_LIST_PAGES} ページを超えたため、途中で打ち切りました（{} 件）",
                 listed.items.len()
             );
         }
@@ -3650,15 +3651,15 @@ impl std::fmt::Display for CallError {
             Self::Exited => f.write_str("MCP サーバーが終了しました"),
             Self::TimedOut(timeout) => write!(
                 f,
-                "MCP サーバーが {} 秒以内に答えませんでした",
+                "MCP サーバーが {} 秒以内に応答しませんでした",
                 timeout.as_secs()
             ),
             Self::Idle(idle) => write!(
                 f,
-                "MCP サーバーが {} 秒の間、何も知らせませんでした",
+                "MCP サーバーが {} 秒間応答しませんでした",
                 idle.as_secs()
             ),
-            Self::Helper(text) => write!(f, "headersHelper でつなぎ直せません: {text}"),
+            Self::Helper(text) => write!(f, "headersHelper で再接続できません: {text}"),
         }
     }
 }
@@ -5729,7 +5730,7 @@ impl McpHub {
             // 同じぶつかりは 1 度だけ書く（候補を作るたびに呼ばれる）。
             if lock(&self.collisions_logged).insert(renamed.command.clone()) {
                 eprintln!(
-                    "MCP の prompt の打つ名前 /{original} がほかのサーバーとぶつかったので、サーバー「{}」の物を /{} にしました",
+                    "MCP プロンプトの名前 /{original} がほかのサーバーと重複したため、サーバー「{}」のプロンプトを /{} に変更しました",
                     renamed.server, renamed.command
                 );
             }

@@ -79,7 +79,7 @@ pub(crate) async fn create(repo: &Path, name: &str) -> Result<Worktree> {
     }
     let root = repo_root(repo)
         .await
-        .ok_or_else(|| anyhow!("git のリポジトリではありません: {}", repo.display()))?;
+        .ok_or_else(|| anyhow!("git リポジトリではありません: {}", repo.display()))?;
     exclude_worktrees(&root).await?;
     let path = root.join(WORKTREES_DIR).join(&name);
     let branch = branch_name(&name);
@@ -166,7 +166,7 @@ impl std::fmt::Display for RemoveError {
             Self::SubmoduleChanges(paths) => {
                 write!(
                     f,
-                    "submodule の中に失われる物があります: {}",
+                    "サブモジュールの中に失われるデータがあります: {}",
                     paths.join(", ")
                 )
             }
@@ -189,7 +189,7 @@ pub(crate) async fn remove(path: &Path) -> std::result::Result<Removal, RemoveEr
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
-        .ok_or_else(|| anyhow!("worktree の名前が読めません: {}", path.display()))?
+        .ok_or_else(|| anyhow!("worktree の名前を読み取れません: {}", path.display()))?
         .to_owned();
     let common = git(
         path,
@@ -199,9 +199,9 @@ pub(crate) async fn remove(path: &Path) -> std::result::Result<Removal, RemoveEr
     // 本体のリポジトリ（共通の git のデータの親）。
     let root = Path::new(&common)
         .parent()
-        .ok_or_else(|| anyhow!("リポジトリの場所が読めません: {common}"))?
+        .ok_or_else(|| anyhow!("リポジトリの場所を読み取れません: {common}"))?
         .to_path_buf();
-    let me = std::fs::canonicalize(path).context("worktree のフォルダが読めません")?;
+    let me = std::fs::canonicalize(path).context("worktree のフォルダを読み取れません")?;
     // 一覧に自身が見つからなければ、ロックを確かめられないので断る。
     let listed = list_worktrees(&root)
         .await?
@@ -320,7 +320,7 @@ async fn submodules_with_leftovers(path: &Path) -> Result<Vec<String>> {
     // 確かめられなければ、断る（失われる物が無いと言い切れない）。
     let status = git(path, &["submodule", "status", "--recursive"])
         .await
-        .context("submodule を確かめられません")?;
+        .context("サブモジュールを確認できません")?;
     let mut checked: Vec<PathBuf> = Vec::new();
     for line in status.lines() {
         // `[ +-U]<oid> <パス>( (<describe>))`。`-` はまだ取り出していない。
@@ -372,7 +372,7 @@ async fn submodules_with_leftovers(path: &Path) -> Result<Vec<String>> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => {
                 return Err(anyhow!(error).context(format!(
-                    "submodule のデータを確かめられません: {}",
+                    "サブモジュールのデータを確認できません: {}",
                     dir.display()
                 )));
             }
@@ -479,10 +479,10 @@ async fn backup_changes(root: &Path, path: &Path, name: &str, dirty: bool) -> Re
         let what = if dirty {
             "未コミットの変更と未追跡のファイル"
         } else {
-            "変更は無く、どのブランチ・タグ・リモートにも無いコミットを残すためだけの物"
+            "変更はなく、どのブランチ・タグ・リモートにも含まれないコミットを残すためのもの"
         };
         let message =
-            format!("tanacode-ex: worktree {name} を消す前の控え（{what}。親は、そのときの HEAD）");
+            format!("tanacode-ex: worktree {name} を削除する前のバックアップ（{what}。親は、そのときの HEAD）");
         // 署名の設定（commit.gpgsign）があっても、鍵の入力などで止まらないよう署名しない（控えは手元だけの物）。
         let commit = git_env(
             path,
@@ -526,10 +526,10 @@ async fn store_backup(root: &Path, name: &str, commit: &str) -> Result<String> {
             .await
             .is_err()
         {
-            bail!("控え {candidate} を作れません");
+            bail!("バックアップ {candidate} を作成できません");
         }
     }
-    bail!("控え {BACKUP_REFS}{name} の番号が尽きました")
+    bail!("バックアップ {BACKUP_REFS}{name} の番号の上限に達しました")
 }
 
 /// 同じ名前の控えの数の上限（番号を探し続けないため）。
@@ -755,7 +755,7 @@ pub(crate) mod tests {
         assert_eq!(run_git(&root, &["rev-parse", &format!("{backup}^")]), stray);
         // 控えの文は中身に合わせる（変更は無く、コミットを残すためだけの物）。
         let message = run_git(&root, &["log", "-1", "--format=%s", &backup]);
-        assert!(message.contains("変更は無く"), "{message}");
+        assert!(message.contains("変更はなく"), "{message}");
         // ブランチ（tanacode/stray）は手元にしか無いコミットが無いので消す。
         assert_eq!(
             removal.branches,

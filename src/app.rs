@@ -2054,17 +2054,17 @@ impl Agent {
             UiEvent::Change(request) => {
                 let _ = request
                     .answer
-                    .send(ToolResult::error("投稿を変えられませんでした。"));
+                    .send(ToolResult::error("投稿を変更できませんでした。"));
             }
             UiEvent::Read(request) => {
                 let _ = request
                     .answer
-                    .send(ToolResult::error("投稿を読めませんでした。"));
+                    .send(ToolResult::error("投稿を読み込めませんでした。"));
             }
             UiEvent::Manage(request) => {
                 let _ = request
                     .answer
-                    .send(ToolResult::error("エージェントを変えられませんでした。"));
+                    .send(ToolResult::error("エージェントを変更できませんでした。"));
             }
             // アプリの中ではチャンネルのマスターに届ける（`App` が先に受ける）。ここに来たら届け先が無い。
             UiEvent::AskMaster(request) => {
@@ -2077,7 +2077,7 @@ impl Agent {
             UiEvent::Configure(request) => {
                 let _ = request
                     .answer
-                    .send(ToolResult::error("設定を読めませんでした。"));
+                    .send(ToolResult::error("設定を読み込めませんでした。"));
             }
             UiEvent::Permission(request) => {
                 self.offer_permission(request, l);
@@ -2485,10 +2485,10 @@ impl PostChangeError {
     fn for_agent(&self, what: &str) -> String {
         match self {
             Self::Read(error) => {
-                format!("{what}を読めませんでした（{error}）。もう一度試してください。")
+                format!("{what}を読み込めませんでした（{error}）。もう一度お試しください。")
             }
             Self::Write(error) => {
-                format!("{what}を保存できませんでした（{error}）。もう一度試してください。")
+                format!("{what}を保存できませんでした（{error}）。もう一度お試しください。")
             }
         }
     }
@@ -2680,7 +2680,7 @@ struct ChannelDraft {
     adding: bool,
 }
 
-/// 一覧の「エージェント」から開くプロフィールの窓（Slack のアプリのプロフィール）。
+/// 一覧の「エージェント定義」から開くプロフィールの窓（Slack のアプリのプロフィール）。
 #[derive(Clone, Debug, Default)]
 struct AgentProfile {
     /// テンプレの ID。
@@ -2689,9 +2689,9 @@ struct AgentProfile {
     channel: Option<String>,
     /// 直している途中の中身（保存を押すまでテンプレには写さない）。変えていなければ `None`。
     editing: Option<StoredTemplate>,
-    /// 「このエージェントを削除」を押して、確認を出している。
+    /// 「このエージェント定義を削除」を押して、確認を出している。
     confirm_delete: bool,
-    /// 「＋ エージェントを追加」で開いた、まだ作っていないエージェント。作成を押すまで保存しません。
+    /// 「＋ エージェント定義を追加」で開いた、まだ作っていないテンプレ。作成を押すまで保存しません。
     draft: Option<StoredTemplate>,
     /// 下書きに取り込める定義（ホームと各チャンネルの作業フォルダの `.claude/agents` など）。開いたときに読みます。
     imports: Vec<PersonaImport>,
@@ -2855,7 +2855,7 @@ pub(crate) struct TanacodeApp {
     templates: Vec<StoredTemplate>,
     /// チャンネルを作るダイアログ（書きかけ）。
     channel_draft: Option<ChannelDraft>,
-    /// 開いているエージェント（テンプレ）のプロフィールの窓。
+    /// 開いているテンプレのプロフィールの窓。
     agent_profile: Option<AgentProfile>,
     /// チャンネルのエージェントを直すダイアログ（エージェントの追加と同じ欄）。
     agent_edit: Option<AgentEdit>,
@@ -4803,7 +4803,7 @@ impl TanacodeApp {
                 "投稿 {} から「{}」を外しました。",
                 request.post, request.stamp
             )),
-            Ok(false) => ToolResult::ok("変わりませんでした（すでにその状態です）。"),
+            Ok(false) => ToolResult::ok("変更はありません（既にその状態です）。"),
             Err(error) => ToolResult::error(error),
         }
     }
@@ -4818,7 +4818,7 @@ impl TanacodeApp {
         // エージェントは、窓の外の古い自分の投稿も直せる・消せる。
         let Some(text) = &request.text else {
             return match self.delete_post(target, &request.post, &me) {
-                Ok(Ok(())) => ToolResult::ok(format!("投稿 {} を消しました。", request.post)),
+                Ok(Ok(())) => ToolResult::ok(format!("投稿 {} を削除しました。", request.post)),
                 Ok(Err(error)) => ToolResult::error(error),
                 Err(error) => {
                     ToolResult::error(error.for_agent(&format!("投稿 {} ", request.post)))
@@ -4832,11 +4832,11 @@ impl TanacodeApp {
             let result = channel::edit_post(post, &me, text.clone(), now).map(|changed| {
                 if changed {
                     format!(
-                        "投稿 {} を直しました（だれにも通知し直していません）。",
+                        "投稿 {} を編集しました（通知は再送していません）。",
                         request.post
                     )
                 } else {
-                    "変わりませんでした（同じ本文です）。".to_owned()
+                    "変更はありません（本文が同じです）。".to_owned()
                 }
             });
             let modified = result.is_ok() && post.text != before;
@@ -5077,8 +5077,9 @@ impl TanacodeApp {
             self.post_for_agent(channel, post)
         };
         // 投稿を読めなかったとき（DB の誤り）の答え。
-        let failed =
-            |error: rusqlite::Error| ToolResult::error(format!("投稿を読めませんでした: {error}"));
+        let failed = |error: rusqlite::Error| {
+            ToolResult::error(format!("投稿を読み込めませんでした: {error}"))
+        };
         match kind {
             runtime::ReadKind::Agent {
                 name,
@@ -5275,7 +5276,9 @@ impl TanacodeApp {
                             .map(|hit| (hit.channel, hit.post))
                             .collect(),
                         Err(error) => {
-                            return ToolResult::error(format!("投稿を探せませんでした: {error}"));
+                            return ToolResult::error(format!(
+                                "投稿を検索できませんでした: {error}"
+                            ));
                         }
                     },
                     _ => Vec::new(),
@@ -5320,7 +5323,9 @@ impl TanacodeApp {
                                 .map(|hit| (hit.channel, hit.post)),
                         ),
                         Err(error) => {
-                            return ToolResult::error(format!("投稿を探せませんでした: {error}"));
+                            return ToolResult::error(format!(
+                                "投稿を検索できませんでした: {error}"
+                            ));
                         }
                     }
                 }
@@ -5672,7 +5677,7 @@ impl TanacodeApp {
     fn master_prompt(&self, index: usize) -> Option<String> {
         let channel = &self.channels[self.mastered_channel(index)?];
         let mut text = format!(
-            "\nYou are the channel master of #{}. You manage who is in the channel and know who is free: check with list_members, create an agent with create_agent only when no current member can take the work, and archive agents that are no longer needed with archive_agent. Any agent can mention any other agent directly, so work between members does not need to go through you. You also look after tanacode-ex's own settings when the user asks: agent templates (list_templates, create_template, update_template, delete_template), connections (list_connections, add_connection, update_connection, remove_connection), app-wide settings (get_app_settings, update_app_settings) and the connection and model of agents in your channel (configure_agent). Each change is shown to the user on a permission card first. Never ask for or accept API keys, tokens or passwords: after add_connection, the user types the key or logs in to the CLI in the settings window.\n",
+            "\nYou are the channel master of #{}. You manage who is in the channel and know who is free: check with list_members, create an agent with create_agent only when no current member can take the work, and archive agents that are no longer needed with archive_agent. Any agent can mention any other agent directly, so work between members does not need to go through you. You also look after tanacode-ex's own settings when the user asks: agent definitions, the presets agents are created from, called templates in the tools (list_templates, create_template, update_template, delete_template), connections (list_connections, add_connection, update_connection, remove_connection), app-wide settings (get_app_settings, update_app_settings) and the connection and model of agents in your channel (configure_agent). Each change is shown to the user on a permission card first. Never ask for or accept API keys, tokens or passwords: after add_connection, the user types the key or logs in to the CLI in the settings window.\n",
             channel.name
         );
         let templates: String = self
@@ -5692,7 +5697,7 @@ impl TanacodeApp {
             .collect();
         text.push_str(&crate::master_ask::standing_block(
             &self.agents[index].key,
-            "Agent templates you can create agents from (create_agent with template; several agents from one template can work in parallel), to choose from:",
+            "Agent definitions you can create agents from (create_agent with template; several agents from one definition can work in parallel), to choose from:",
             &templates,
         ));
         // 人格は、マスター自身の作業フォルダ（交代したマスターなら worktree）ではなく、チャンネルの作業フォルダから読む。
@@ -5711,16 +5716,16 @@ impl TanacodeApp {
     /// チャンネルマスターに返す、作ったエージェントの知らせ。
     fn created_text(&self, channel_name: &str, created: Invited) -> String {
         let agent = &self.agents[created.index];
-        let mut text = format!("#{channel_name} に @{} を作りました。", agent.name);
+        let mut text = format!("#{channel_name} に @{} を作成しました。", agent.name);
         match &agent.branch {
             Some(branch) => text.push_str(&format!(
-                "専用の worktree で作り、ブランチは {branch} です。"
+                "専用の worktree に作成しました。ブランチは {branch} です。"
             )),
             None => text.push_str(
-                "作業フォルダが git のリポジトリでないので、worktree を作らず同じフォルダで作りました。",
+                "作業フォルダが git リポジトリではないため、worktree を使わず同じフォルダに作成しました。",
             ),
         }
-        text.push_str("仕事を頼むときはメンションしてください。");
+        text.push_str("作業を依頼するときはメンションしてください。");
         text
     }
 
@@ -5734,7 +5739,7 @@ impl TanacodeApp {
         use crate::config_tools::{Outcome, plan};
         let Some(channel) = self.mastered_channel(index) else {
             return ToolResult::error(
-                "アプリの設定を読んだり変えたりできるのは、チャンネルマスターだけです。",
+                "アプリの設定を確認・変更できるのは、チャンネルマスターだけです。",
             );
         };
         let snapshot = self.config_snapshot(index, channel);
@@ -5751,7 +5756,7 @@ impl TanacodeApp {
             Ok(Outcome::Change { change, summary }) => {
                 if request.approved.as_deref() != Some(summary.as_str()) {
                     return ToolResult::error(
-                        "確認のあとに設定が変わったので、変えませんでした。もう一度呼んで、新しい確認を出してください。",
+                        "確認の後に設定が変わったため、変更しませんでした。もう一度呼び出し、新しい確認を表示してください。",
                     );
                 }
                 ToolResult::ok(self.apply_config_change(*change))
@@ -5825,13 +5830,15 @@ impl TanacodeApp {
                 let name = template.name.clone();
                 self.store_template(template);
                 format!(
-                    "テンプレ {name} を作りました。チャンネルでは create_agent の template で使えます。"
+                    "エージェント定義 {name} を作成しました。チャンネルでは create_agent の template で使えます。"
                 )
             }
             Change::UpdateTemplate(template) => {
                 let name = template.name.clone();
                 self.store_template(template);
-                format!("テンプレ {name} を直しました。すでに作ったエージェントは変わりません。")
+                format!(
+                    "エージェント定義 {name} を変更しました。既に作成したエージェントは変わりません。"
+                )
             }
             Change::DeleteTemplate { id } => {
                 let name = self
@@ -5846,7 +5853,9 @@ impl TanacodeApp {
                     self.agent_profile = None;
                 }
                 self.delete_template(&id);
-                format!("テンプレ {name} を消しました。作ったエージェントはそのまま残ります。")
+                format!(
+                    "エージェント定義 {name} を削除しました。この定義から作成したエージェントはそのまま残ります。"
+                )
             }
             Change::AddConnection(profile) => {
                 let id = profile.id.clone();
@@ -5876,14 +5885,14 @@ impl TanacodeApp {
                     });
                 }
                 let next = if kind.uses_cli() {
-                    "利用者が、開いた設定の窓（接続）のログインのボタンで CLI にログインします。ログインが済むまで、この接続では動けません。"
+                    "ユーザーが、開いた設定ウインドウ（接続）のログインボタンで CLI にログインします。ログインが完了するまで、この接続は使えません。"
                 } else if kind.accepts_key() {
-                    "利用者が、開いた設定の窓（接続）で API キーを入れます（キーはキーチェーンに保存されます）。キーが入るまで、この接続では動けません。"
+                    "ユーザーが、開いた設定ウインドウ（接続）で API キーを入力します（キーはキーチェーンに保存されます）。キーが入力されるまで、この接続は使えません。"
                 } else {
                     "このまま使えます。"
                 };
                 format!(
-                    "接続 {name}（id={id}）を足しました。{next}キーを尋ねたり受け取ったりしないでください。準備ができたかは list_connections で確かめられます。"
+                    "接続 {name}（id={id}）を追加しました。{next}キーを尋ねたり受け取ったりしないでください。準備ができたかどうかは list_connections で確認できます。"
                 )
             }
             Change::UpdateConnection(mut profile) => {
@@ -5896,7 +5905,7 @@ impl TanacodeApp {
                 }
                 self.save_settings();
                 self.refresh_models_for(&id);
-                format!("接続 {name} を直しました。")
+                format!("接続 {name} を変更しました。")
             }
             Change::RemoveConnection { id } => {
                 let name = self
@@ -5905,7 +5914,7 @@ impl TanacodeApp {
                     .unwrap_or_default();
                 self.remove_connection(&id);
                 format!(
-                    "接続 {name} を消しました。この接続を使っていたエージェントは既定の接続に戻りました。"
+                    "接続 {name} を削除しました。この接続を使っていたエージェントは既定の接続に戻りました。"
                 )
             }
             Change::AppSettings(change) => {
@@ -5939,7 +5948,7 @@ impl TanacodeApp {
                 if let Some(language) = change.language {
                     self.set_language(language);
                 }
-                "アプリの設定を変えました。".to_owned()
+                "アプリの設定を変更しました。".to_owned()
             }
             Change::ConfigureAgent {
                 key,
@@ -5961,7 +5970,7 @@ impl TanacodeApp {
                 }
                 self.save_agent(target);
                 format!(
-                    "@{} の設定を変えました。次の依頼から使います。",
+                    "@{} の設定を変更しました。次の依頼から適用されます。",
                     self.agents[target].name
                 )
             }
@@ -5976,7 +5985,7 @@ impl TanacodeApp {
     fn agent_manage(&mut self, index: usize, kind: &runtime::ManageKind) -> ToolResult {
         let Some(channel) = self.mastered_channel(index) else {
             return ToolResult::error(
-                "エージェントを作ったりアーカイブしたりできるのは、チャンネルマスターだけです。",
+                "エージェントの作成とアーカイブができるのは、チャンネルマスターだけです。",
             );
         };
         let channel_name = self.channels[channel].name.clone();
@@ -6000,13 +6009,13 @@ impl TanacodeApp {
                         names.join(", ")
                     };
                     return ToolResult::error(format!(
-                        "テンプレ {wanted} が見つかりません。使えるテンプレ: {names}"
+                        "エージェント定義 {wanted} が見つかりません。使えるエージェント定義: {names}"
                     ));
                 };
                 match self.try_add_member(channel, Some(&template), name.clone()) {
                     Ok(created) => ToolResult::ok(self.created_text(&channel_name, created)),
                     Err(reason) => {
-                        ToolResult::error(format!("エージェントを作れませんでした: {reason}"))
+                        ToolResult::error(format!("エージェントを作成できませんでした: {reason}"))
                     }
                 }
             }
@@ -6043,7 +6052,7 @@ impl TanacodeApp {
                 match self.try_invite_new_agent(channel, persona, name.clone()) {
                     Ok(created) => ToolResult::ok(self.created_text(&channel_name, created)),
                     Err(reason) => {
-                        ToolResult::error(format!("エージェントを作れませんでした: {reason}"))
+                        ToolResult::error(format!("エージェントを作成できませんでした: {reason}"))
                     }
                 }
             }
@@ -6061,7 +6070,7 @@ impl TanacodeApp {
                 }
                 if self.agents[target].busy {
                     return ToolResult::error(format!(
-                        "@{name} は作業中なので、アーカイブできません。"
+                        "@{name} は作業中のため、アーカイブできません。"
                     ));
                 }
                 self.archive_agent(target);
@@ -6276,7 +6285,7 @@ impl TanacodeApp {
             return Ok(found);
         }
         if self.agents[index].name == name {
-            return Err(ToolResult::error("自分自身は読めません。"));
+            return Err(ToolResult::error("自分自身の会話は読めません。"));
         }
         let names: Vec<String> = visible
             .iter()
@@ -6300,7 +6309,7 @@ impl TanacodeApp {
         } else if agent.pending_permission.is_some() {
             "許可の確認を待っている"
         } else if agent.waits_for_answer() {
-            "利用者の答えを待っている"
+            "ユーザーの回答を待っている"
         } else if agent.busy {
             "作業中"
         } else {
@@ -6328,7 +6337,7 @@ impl TanacodeApp {
         for (at, item) in agent.items.iter().enumerate() {
             match item {
                 ChatItem::User(request) => list.push(crate::peers::Turn {
-                    from: "利用者".to_owned(),
+                    from: "ユーザー".to_owned(),
                     request: self.asked_text(&agent.items, at, request),
                     ..Default::default()
                 }),
@@ -6985,7 +6994,7 @@ impl TanacodeApp {
             return Err("channel_name_taken");
         }
         let Some(workspace) = draft.workspace.clone().filter(|path| path.is_dir()) else {
-            return Err("channel_folder_missing");
+            return Err("channel_folder_choose");
         };
         if let Some(id) = &draft.master
             && self.template(id).is_none()
@@ -7956,7 +7965,7 @@ impl TanacodeApp {
                             job.data_dir.as_deref(),
                             still_delete,
                         )
-                        .map_err(|error| format!("消せません: {error}")),
+                        .map_err(|error| format!("削除できません: {error}")),
                         None => Err("データベースを開けません".to_owned()),
                     };
                     let _ = results.send((job.kind, job.id, job.members, result));
@@ -8054,7 +8063,7 @@ impl TanacodeApp {
                     Kind::Channel => "チャンネル",
                     Kind::Agent => "エージェント",
                 };
-                eprintln!("古いアーカイブの{what}（{id}）を消せませんでした: {error}");
+                eprintln!("古いアーカイブの{what}（{id}）を削除できませんでした: {error}");
                 self.prune_round.delete_failed += 1;
             }
         }
@@ -9179,7 +9188,7 @@ impl TanacodeApp {
     /// 区別せずに）選んで、作業フォルダの `.claude/settings.local.json` に書く（Claude Code と同じ。次の依頼から効く）。
     fn output_style_command(&mut self, index: usize, name: &str) {
         let Some(workspace) = self.agents[index].workspace.clone() else {
-            self.notify_error(self.l.t("channel_folder_missing"));
+            self.notify_error(self.l.t("channel_folder_choose"));
             return;
         };
         let roots = crate::skills::Roots::of(&workspace, &self.agents[index].added_folders);
@@ -9258,7 +9267,7 @@ impl TanacodeApp {
     /// 入れない）。
     fn reload_plugins(&mut self, index: usize) {
         let Some(workspace) = self.agents[index].workspace.clone() else {
-            self.notify_error(self.l.t("channel_folder_missing"));
+            self.notify_error(self.l.t("channel_folder_choose"));
             return;
         };
         let roots = crate::skills::Roots::of(&workspace, &self.agents[index].added_folders);
@@ -11476,7 +11485,7 @@ impl TanacodeApp {
             _ => None,
         };
         let Some(workspace) = self.channel_workspace(&self.channels[channel]) else {
-            return Err(self.l.t("channel_folder_missing"));
+            return Err(self.l.t("channel_folder_choose"));
         };
         let workspace = Some(workspace);
         let home = self.channels[channel].id.clone();
@@ -12228,10 +12237,10 @@ impl TanacodeApp {
         match sender.try_send(notice) {
             Ok(()) => {}
             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                eprintln!("プッシュ通知の知らせが溜まっているので、1 つ捨てました");
+                eprintln!("プッシュ通知が溜まっているため、1 件破棄しました");
             }
             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                eprintln!("プッシュ通知の送る係が止まっているので、知らせを捨てました");
+                eprintln!("プッシュ通知の送信処理が停止しているため、通知を破棄しました");
             }
         }
     }
@@ -12491,10 +12500,10 @@ impl TanacodeApp {
         }
         let place = match &post.parent {
             Some(root) => format!(
-                "スレッド {root} の返信です。引用するなら、thread に {root} を指定してください。"
+                "スレッド {root} の返信です。引用する場合は、thread に {root} を指定してください。"
             ),
             None => format!(
-                "チャンネル直下の投稿です。引用するなら、thread を省くか、thread に {id} を指定してください。"
+                "チャンネル直下の投稿です。引用する場合は、thread を省略するか、thread に {id} を指定してください。"
             ),
         };
         Err(format!(
@@ -12581,19 +12590,21 @@ impl TanacodeApp {
             .map(|member| self.member_name(member))
             .collect();
         let delivered = if delivered.is_empty() {
-            "なし（メンションが無いのでメモとして残りました）".to_owned()
+            "なし（メンションがないためメモとして残りました）".to_owned()
         } else {
             delivered.join(", ")
         };
         let images = match (wanted, attached) {
             (0, _) => String::new(),
-            (wanted, attached) if attached == wanted => format!("。画像 {attached} 枚を添えました"),
+            (wanted, attached) if attached == wanted => {
+                format!("。画像 {attached} 枚を添付しました")
+            }
             (wanted, attached) => {
-                format!("。画像は {wanted} 枚のうち {attached} 枚しか添えられませんでした")
+                format!("。画像は {wanted} 枚のうち {attached} 枚しか添付できませんでした")
             }
         };
         ToolResult::ok(format!(
-            "{place} に投稿しました。投稿の ID: {id}。届けた相手: {delivered}{images}"
+            "{place} に投稿しました。投稿の ID: {id}。送信先: {delivered}{images}"
         ))
     }
 
@@ -16151,6 +16162,7 @@ impl TanacodeApp {
         let archive = self.l.t("archive");
         let rename = self.l.t("rename");
         let edit_profile = self.l.t("edit_profile");
+        let edit_template = self.l.t("agent_profile_title");
         let edit_agent = self.l.t("agent_edit");
         let remove_agent = self.l.t("agent_remove");
         let remove_agent_menu = self.l.t("agent_remove_menu");
@@ -16265,9 +16277,9 @@ impl TanacodeApp {
         } else {
             "unread_only_off"
         });
-        let agents_title = self.l.t("agents");
+        let templates_title = self.l.t("templates");
         let new_channel_label = self.l.t("list_channel_add");
-        let agents_add = self.l.t("agents_add");
+        let templates_add = self.l.t("templates_add");
         // ⌘1 で頼まれていれば、選んでいる行にフォーカスを移す。
         let focus_row = self.focus_pane == Some(FocusPane::List);
         let mut row_focused = false;
@@ -16628,16 +16640,16 @@ impl TanacodeApp {
                 {
                     action = Some(ListAction::Archived(ArchiveKind::Channels));
                 }
-                // Slack の「アプリ」の欄にならい、チャンネルを跨ぐエージェント（テンプレ）を並べる。
+                // Slack の「アプリ」の欄にならい、チャンネルを跨ぐテンプレを並べる。
                 let mut header = list::ListHeaderResponse::default();
                 let agents_open = list::list_header(
                     ui,
                     egui::Id::unique("list_header_agents"),
-                    &agents_title,
+                    &templates_title,
                     self.templates.len(),
                     None,
                     list::ListHeaderActions {
-                        add: Some(&agents_add),
+                        add: Some(&templates_add),
                         filter: None,
                     },
                     &mut header,
@@ -16654,8 +16666,8 @@ impl TanacodeApp {
                             .is_some_and(|profile| profile.template == template.id);
                         let paint =
                             |ui: &Ui, rect: Rect| self.paint_template_avatar(ui, rect, template);
-                        // 乗せるとプロフィールの鉛筆を出す（行を押しても同じプロフィールを開く）。
-                        let buttons = [(Icon::Edit, edit_profile.as_str())];
+                        // 乗せると編集の鉛筆を出す（行を押しても同じ窓を開く）。
+                        let buttons = [(Icon::Edit, edit_template.as_str())];
                         let row = list::ListRow::new(list::RowKind::Single, &title)
                             .id(egui::Id::unique(("template_row", &template.id)))
                             .lead(list::Lead::Avatar(&paint))
@@ -21791,7 +21803,7 @@ impl TanacodeApp {
 
     /// ⌘K の窓の行き先（左の列から行ける所すべてと、名前の付いたスレッド）: 受信箱 → スレッドの一覧 → チャンネル（アーカイブして
     /// いない物。名前の付いたスレッドは、いちばん後ろ）→ チャンネルの
-    /// エージェント（左の一覧と同じ並び）→ 「エージェント」のテンプレ。補足は、チャンネルなら未読のメンションの数、
+    /// エージェント（左の一覧と同じ並び）→ テンプレ。補足は、チャンネルなら未読のメンションの数、
     /// エージェントなら属するチャンネル。
     fn quick_switch_entries(&self) -> Vec<crate::quick_switch::Entry> {
         use crate::quick_switch::{Entry, Target};
@@ -21840,12 +21852,12 @@ impl TanacodeApp {
                 });
             }
         }
-        // 左の列の「エージェント」（テンプレ）。押すと左の列と同じく、そのプロフィールを開く。
+        // 左の列の「エージェント定義」。押すと左の列と同じく、そのプロフィールを開く。
         for template in &self.templates {
             entries.push(Entry {
                 target: Target::Template(template.id.clone()),
                 name: format!("@{}", template.name),
-                detail: self.l.t("agents"),
+                detail: self.l.t("templates"),
                 channel: None,
             });
         }
@@ -26848,7 +26860,7 @@ impl TanacodeApp {
         );
     }
 
-    /// 一覧の「＋ エージェントを追加」: 空いている名前の下書きでプロフィールの窓を開きます。
+    /// 一覧の「＋ エージェント定義を追加」: 空いている名前の下書きでプロフィールの窓を開きます。
     /// 作成を押すまで保存しないので、閉じればなにも残りません。
     fn new_template(&mut self) {
         let draft = self.blank_template(store::new_id());
@@ -26979,7 +26991,7 @@ impl TanacodeApp {
             .and_then(|(effort, kind)| provider::clean_effort(kind, effort));
     }
 
-    /// エージェント（テンプレ）のプロフィールの窓を開きます。「チャンネルに追加」は、見ているチャンネルを選んでおく。
+    /// テンプレのプロフィールの窓を開きます。「チャンネルに追加」は、見ているチャンネルを選んでおく。
     fn open_agent_profile(&mut self, template: &str) {
         let channel = match self.view {
             View::Channel(index) => self.channels.get(index),
@@ -27053,9 +27065,13 @@ impl TanacodeApp {
             } else {
                 name_ok = false;
                 ui.label(
-                    RichText::new(self.l.t("name_invalid_or_taken"))
-                        .small()
-                        .color(theme::DANGER),
+                    RichText::new(self.l.t(if agent.is_some() {
+                        "name_invalid_or_taken_agent"
+                    } else {
+                        "name_invalid_or_taken"
+                    }))
+                    .small()
+                    .color(theme::DANGER),
                 );
             }
         });
@@ -27405,8 +27421,8 @@ impl TanacodeApp {
         self.save_agent(index);
     }
 
-    /// エージェント（テンプレ）のプロフィールの窓。設定を直して保存し、チャンネルに複製を招待します。
-    /// 作る前の下書き（「＋ エージェントを追加」）なら、作成を押すまで保存しません。
+    /// テンプレのプロフィールの窓。設定を直して保存し、チャンネルにテンプレからエージェントを追加します。
+    /// 作る前の下書き（「＋ エージェント定義を追加」）なら、作成を押すまで保存しません。
     fn agent_profile_dialog(&mut self, ui: &mut Ui) {
         let Some(mut profile) = self.agent_profile.take() else {
             return;
@@ -27437,7 +27453,7 @@ impl TanacodeApp {
         let mut import_icon = false;
         let mut imported = None;
         let title = self.l.t(if drafting {
-            "agents_add"
+            "templates_add"
         } else {
             "agent_profile_title"
         });
@@ -27461,7 +27477,7 @@ impl TanacodeApp {
                     ui.vertical(|ui| {
                         heading_label(ui, format!("@{}", current.name));
                         ui.label(
-                            RichText::new(self.l.t("agents"))
+                            RichText::new(self.l.t("templates"))
                                 .font(tokens::TextRole::Caption.font())
                                 .color(theme::TEXT_SECONDARY),
                         );
@@ -27505,7 +27521,7 @@ impl TanacodeApp {
                     (edited, delete, name_ok) = self.template_editor(ui, &current, false, None);
                     return;
                 }
-                // Slack の「チャンネルに追加」。押すたびに、このエージェントの複製を 1 人招待する。
+                // Slack の「チャンネルに追加」。押すたびに、このテンプレからエージェントを 1 人追加する。
                 Frame::new()
                     .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
                     .corner_radius(tokens::radius(tokens::R_SM))
@@ -27547,6 +27563,9 @@ impl TanacodeApp {
                             widgets::form_help(ui, &self.l.t("agent_profile_save_first"));
                         }
                     });
+                ui.add_space(tokens::SP_8);
+                // エージェントには作るときに写すだけなので、直しても今いるエージェントに効かないことを、欄の前に書く。
+                widgets::form_help(ui, &self.l.t("template_edit_note"));
                 ui.add_space(tokens::SP_8);
                 import_icon = self.template_icon_field(ui, &mut icon);
                 ui.add_space(tokens::SP_8);
@@ -27807,7 +27826,7 @@ impl TanacodeApp {
         }
     }
 
-    /// 「エージェントを追加」の窓（Slack の「メンバーを追加」）。選んだエージェントの複製をチャンネルに招待します。
+    /// 「エージェントを追加」の窓（Slack の「メンバーを追加」）。選んだテンプレからチャンネルにエージェントを追加します。
     fn add_agents_dialog(&mut self, ui: &mut Ui) {
         let Some(mut adding) = self.add_agents.take() else {
             return;
@@ -27822,7 +27841,7 @@ impl TanacodeApp {
             .replace("{name}", &channel.name);
         let query = adding.query.trim().to_lowercase();
         let matches = |name: &str| query.is_empty() || name.to_lowercase().contains(&query);
-        // 並び: エージェント（テンプレ）、標準、作業フォルダの人格。
+        // 並び: テンプレ、標準、作業フォルダの人格。
         let mut rows: Vec<(InviteChoice, String, String)> = self
             .templates
             .iter()
@@ -27944,7 +27963,7 @@ impl TanacodeApp {
                     ui.add_space(tokens::SP_4);
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(self.l.t("channel_folder_missing"))
+                            RichText::new(self.l.t("channel_folder_choose"))
                                 .font(tokens::TextRole::Label.font())
                                 .color(theme::WARN),
                         );
@@ -32733,16 +32752,16 @@ impl RestartReply {
         match self {
             Self::Started { busy, update } => {
                 let what = if *update {
-                    "新しい版に入れ替えて、アプリを起動し直します。"
+                    "新しいバージョンに更新し、アプリを再起動します。"
                 } else {
-                    "アプリを起動し直します。"
+                    "アプリを再起動します。"
                 };
                 format!(
-                    "{what}アプリのすべての（ほかのチャンネルも含む）作業中のエージェント {busy} 人（あなたも）は、動いているツールを終えた所で止まり、起動し直したら続きから再開します。このターンはここで終えてください。"
+                    "{what}アプリのすべての（ほかのチャンネルも含む）作業中のエージェント {busy} 人（あなたも）は、実行中のツールが終わったところで停止し、再起動後に続きから再開します。このターンはここで終了してください。"
                 )
             }
-            Self::AlreadyWaiting(crate::update_wait::AfterWait::Quit) => "アプリはもう、入れ替えて閉じるために作業の区切りを待っています。このターンを終えてください。".to_owned(),
-            Self::AlreadyWaiting(_) => "アプリはもう、起動し直すために作業の区切りを待っています。このターンを終えてください。".to_owned(),
+            Self::AlreadyWaiting(crate::update_wait::AfterWait::Quit) => "アプリは更新して終了するため、実行中の作業が一段落するのを待っています。このターンを終了してください。".to_owned(),
+            Self::AlreadyWaiting(_) => "アプリは再起動するため、実行中の作業が一段落するのを待っています。このターンを終了してください。".to_owned(),
         }
     }
 }
@@ -34444,9 +34463,9 @@ enum InviteChoice {
 /// 一覧で押されたもの。描き終えてから反映します。
 #[derive(Clone)]
 enum ListAction {
-    /// 一覧の「エージェント」の 1 人（テンプレの ID）のプロフィールを開く。
+    /// 一覧の「エージェント定義」の 1 つ（ID）のプロフィールを開く。
     OpenTemplate(String),
-    /// 「エージェント」の見出しの ＋。
+    /// 「エージェント定義」の見出しの ＋。
     NewTemplate,
     /// 「チャンネル」の見出しの ＋。
     NewChannel,
@@ -37333,7 +37352,7 @@ mod tests {
                 .query_by_label_contains("blocked by policy")
                 .is_none()
         );
-        harness.get_by_label("考え").click();
+        harness.get_by_label("思考").click();
         harness.run_steps(3);
         harness.get_by_label("まず README を読む。");
         harness
@@ -37342,7 +37361,7 @@ mod tests {
         harness.run_steps(3);
         harness.get_by_label_contains("blocked by policy");
         // もう一度押すと畳む（開いた状態は行ごとに覚える）。
-        harness.get_by_label("考え").click();
+        harness.get_by_label("思考").click();
         harness.run_steps(3);
         assert!(harness.query_by_label("まず README を読む。").is_none());
         harness.get_by_label_contains("blocked by policy");
@@ -37473,7 +37492,7 @@ mod tests {
         let mut app = empty_app(true, dir.path());
         let agent = app.agent_mut();
         agent.items.push(ChatItem::User("頼み".to_owned()));
-        agent.items.push(ChatItem::Thinking("考え".to_owned()));
+        agent.items.push(ChatItem::Thinking("思考".to_owned()));
         for name in ["一", "二", "三"] {
             agent
                 .items
@@ -37497,11 +37516,11 @@ mod tests {
             .map(|item| item["kind"].as_str().unwrap())
             .collect();
         assert_eq!(kinds, ["user", "notice", "assistant", "notice"]);
-        assert_eq!(items[1]["text"], "補足 3 件 · 最後: 警告: 三");
+        assert_eq!(items[1]["text"], "補足 3 件 · 最新: 警告: 三");
         // 名前の無い補足も、見出しが切れない。
         assert_eq!(
             items[3]["text"],
-            "API の呼び出しをやり直しています: （名前なし）"
+            "API の呼び出しを再試行しています: （名前なし）"
         );
         assert_eq!(value["omitted"], 0);
 
@@ -37510,7 +37529,7 @@ mod tests {
         agent.items.clear();
         for n in 0..crate::remote_app::MAX_ITEMS + 3 {
             agent.items.push(ChatItem::User(format!("頼み {n}")));
-            agent.items.push(ChatItem::Thinking("考え".to_owned()));
+            agent.items.push(ChatItem::Thinking("思考".to_owned()));
             agent
                 .items
                 .push(ChatItem::Aside(Aside::new(AsideKind::Warning, "w", "")));
@@ -37863,8 +37882,8 @@ mod tests {
         // 畳んだまとまりでも、動いているワークフローの段階とエージェントが見える。
         let mut harness = harness(app);
         harness.run_steps(2);
-        harness.get_by_label("終わったエージェント 1 / 3");
-        harness.get_by_label("段階 2 · 直す");
+        harness.get_by_label("完了したエージェント 1 / 3");
+        harness.get_by_label("フェーズ 2 · 直す");
         harness.get_by_label("直す子");
         harness.get_by_label("もう一人");
     }
@@ -37910,7 +37929,7 @@ mod tests {
                 id: id.clone(),
             })
         );
-        harness.get_by_label_contains("終わったもの");
+        harness.get_by_label_contains("終了したタスク");
         assert!(harness.get_all_by_label("cargo test").next().is_some());
         // 開いたカードには出力の終わりが出る。
         assert!(harness.get_all_by_label("compiling").next().is_some());
@@ -37918,19 +37937,19 @@ mod tests {
         // 中に絞って押す（アイコンバーのボタンとパネルの見出しも「タスク」だが、中に止めるボタンを持つのは箱だけ）。
         let stop = harness
             .get_all_by_label("タスク")
-            .find_map(|region| region.query_by_label("止める"))
+            .find_map(|region| region.query_by_label("停止"))
             .expect("トレイの箱の中の止めるボタン");
         stop.click();
         harness.run_steps(2);
         assert!(stopped.try_recv().is_ok());
         // 終わるまでは「止めている途中」: 止めるボタンは押せず、もう一度送らない（「もう終わっていました」も出さない）。
-        assert!(harness.query_by_label("止める").is_none());
+        assert!(harness.query_by_label("停止").is_none());
         // トレイの行の様子と押せないボタン、パネルのカードの状態と押せないボタン。
-        assert_eq!(harness.get_all_by_label("止めています").count(), 4);
+        assert_eq!(harness.get_all_by_label("停止しています").count(), 4);
         assert!(harness.state().task_stopping.contains(&id));
         assert!(
             harness
-                .query_by_label_contains("もう終わっていました")
+                .query_by_label_contains("既に終了していました")
                 .is_none()
         );
     }
@@ -38215,7 +38234,10 @@ mod tests {
         assert!(app.agents[0].busy);
         let shown = last_background_wake(&app, 0);
         assert!(shown.contains("dev server"), "{shown}");
-        assert!(shown.contains("アプリを閉じたので止めました"), "{shown}");
+        assert!(
+            shown.contains("アプリを終了したため停止しました"),
+            "{shown}"
+        );
         assert!(background_rows(&app, &key).is_empty());
 
         // 遅れた: 起こさず、会話に知らせるだけ。
@@ -38290,7 +38312,7 @@ mod tests {
         app.schedule_tick_at(3.5, at + 30);
         assert!(app.agents[0].busy);
         assert_eq!(background_wakes_shown(&app, 0), 1);
-        assert!(last_background_wake(&app, 0).contains("アプリを閉じたので止めました"));
+        assert!(last_background_wake(&app, 0).contains("アプリを終了したため停止しました"));
         assert!(background_rows(&app, &key).is_empty());
     }
 
@@ -38570,7 +38592,7 @@ mod tests {
         assert_eq!(app.agent_state(0), Activity::Background(1));
         assert_eq!(
             activity_label(app.agent_state(0), &app.l).as_deref(),
-            Some("裏の作業 1 件待ち")
+            Some("バックグラウンド処理 1 件を待機中")
         );
         let mut harness = harness(app);
         harness.run_steps(2);
@@ -38613,16 +38635,16 @@ mod tests {
         );
         assert_eq!(
             harness.state().agents[0].waiting_label(&l).as_deref(),
-            Some("ブラウザでの操作を待っています")
+            Some("ブラウザの操作を待っています")
         );
         assert!(
             harness
-                .query_by_label_contains("ブラウザでの操作を待っています")
+                .query_by_label_contains("ブラウザの操作を待っています")
                 .is_some()
         );
         assert!(
             harness
-                .query_by_label_contains("質問の答えを待っています")
+                .query_by_label_contains("質問への回答を待っています")
                 .is_none()
         );
         // 「終わった」と答えると、頼みが消えてブラウザ待ちは外れる（作業中に戻る）。
@@ -38776,7 +38798,7 @@ mod tests {
         // 依頼を止めると（ツールの行が失敗・保存は running のまま）、動いていた箱は止めたにする。
         harness.state_mut().agents[0].settle_running_tools(1.0);
         harness.run_steps(2);
-        harness.get_by_label("verify:a · 止めました");
+        harness.get_by_label("verify:a · 停止しました");
     }
 
     #[test]
@@ -38806,7 +38828,7 @@ mod tests {
             .get_all_by_label("請求書の税率を調べる")
             .next()
             .unwrap();
-        assert!(harness.query_by_label("止める").is_none());
+        assert!(harness.query_by_label("停止").is_none());
     }
 
     #[test]
@@ -39091,7 +39113,7 @@ mod tests {
         };
         assert_eq!(
             conversation::group_summary(&app.l, rows),
-            "2件の操作 · 編集 1 · 読込 1"
+            "2件の操作 · 編集 1 · 読み取り 1"
         );
         assert!(rows[0].state == ToolState::Done && rows[1].state == ToolState::Running);
         assert_eq!(rows[0].finished_at, Some(0.0));
@@ -39606,7 +39628,7 @@ mod tests {
         app.handle_events(1.0);
         let mut harness = harness(app);
         harness.run_steps(2);
-        harness.get_by_label_contains("あなたに聞くことにしました: 利用者の好みなので");
+        harness.get_by_label_contains("あなたに確認することにしました: 利用者の好みなので");
         // マスターが質問に答えたら、記録のカードに「質問」の行として、何と答えたかと理由を残す。
         let dir = workspace();
         let mut app = empty_app(false, dir.path());
@@ -41958,7 +41980,7 @@ mod tests {
         let mut harness = harness(app);
         harness.run_steps(2);
         // 帯の「すぐ止めて入れ替える」。
-        harness.get_by_label("すぐ止めて入れ替える").click();
+        harness.get_by_label("すぐに停止して更新").click();
         harness.run_steps(1);
         let app = harness.state_mut();
         assert!(
@@ -43483,8 +43505,8 @@ mod tests {
         app.reaping = || true;
         let mut harness = harness(app);
         harness.run_steps(2);
-        harness.get_by_label("上の「続ける」に答えると、順に始めます");
-        harness.get_by_label("このままにする").click();
+        harness.get_by_label("上の「再開」を選ぶと、順番に開始します");
+        harness.get_by_label("中断したままにする").click();
         harness.run_steps(2);
         let app = harness.state_mut();
         app.handle_events(3.0);
@@ -43560,7 +43582,7 @@ mod tests {
             // 作業中は帯が出ないので、一覧の文も「上の」と言わない。
             let mut harness = harness(app);
             harness.run_steps(2);
-            harness.get_by_label("今の作業のあとに「続ける」を選べます");
+            harness.get_by_label("現在の作業の後に「再開」を選べます");
             let app = harness.state_mut();
             app.agent()
                 .tx
@@ -43569,12 +43591,12 @@ mod tests {
             app.handle_events(2.0);
             assert!(!app.agent().busy && app.agent().resume_offer);
             harness.run_steps(2);
-            harness.get_by_label("上の「続ける」に答えると、順に始めます");
-            assert!(harness.query_by_label("始める").is_none());
+            harness.get_by_label("上の「再開」を選ぶと、順番に開始します");
+            assert!(harness.query_by_label("開始").is_none());
             let answer = if resumes {
-                "続ける"
+                "再開"
             } else {
-                "このままにする"
+                "中断したままにする"
             };
             harness.get_by_label(answer).click();
             harness.run_steps(2);
@@ -43628,8 +43650,8 @@ mod tests {
         // 一覧に、わけと「始める」を出す。押すと先頭だけを始め、また失敗したら残りを止める。
         let mut harness = harness(app);
         harness.run_steps(2);
-        harness.get_by_label("前の作業が失敗したので、止めています");
-        harness.get_by_label("始める").click();
+        harness.get_by_label("前の作業が失敗したため停止しています");
+        harness.get_by_label("開始").click();
         harness.run_steps(2);
         let app = harness.state_mut();
         // 始めたフレームのうちに失敗が届くこともあるので、作業中かでなく、会話の行と届いた依頼の数で確かめる。
@@ -43796,7 +43818,7 @@ mod tests {
         app.agent_mut().cancel = Some(handle);
         let mut harness = harness(app);
         harness.run_steps(2);
-        let (send, stop) = ("順番待ちに入れる（⌘Enter）", "止める");
+        let (send, stop) = ("順番待ちに追加（⌘Enter）", "停止");
         // 送信は、欄が空でも右端に残し（押せない）、その左に中断。
         let empty = harness.get_by_label(send).rect();
         assert!(harness.get_by_label(stop).rect().right() <= empty.left());
@@ -43811,8 +43833,8 @@ mod tests {
         assert_eq!(waiting(harness.state(), 0), ["これも"]);
         assert!(!harness.state().agent().stopping(), "送っても止めない");
         // 待っている依頼があれば、中断すると次が始まることを書き、一覧に出す。
-        harness.get_by_label("止める（続けて、順番待ちの次の依頼が始まります）");
-        harness.get_by_label_contains("今の作業が終わったら");
+        harness.get_by_label("停止（続けて、順番待ちの次の依頼を開始します）");
+        harness.get_by_label_contains("現在の作業が終わったら");
         // ⌘Enter は送る。Esc は止める（書きかけは残す）。
         harness.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Num2);
         harness.run_steps(2);
@@ -43862,7 +43884,7 @@ mod tests {
             for gap in [0.1, 0.2, 0.3, 0.5] {
                 let (mut harness, _dir, before) = working_with_queue();
                 let at = harness
-                    .get_by_label("止める（続けて、順番待ちの次の依頼が始まります）")
+                    .get_by_label("停止（続けて、順番待ちの次の依頼を開始します）")
                     .rect()
                     .center();
                 let press = |harness: &mut Harness<'static, TanacodeApp>, time: f64| {
@@ -43994,7 +44016,7 @@ mod tests {
         type_and_send(&mut app, "用意のあと", 1.0);
         let mut harness = harness(app);
         harness.run_steps(2);
-        harness.get_by_label("node_modules の用意が終わったら、順に始めます");
+        harness.get_by_label("node_modules の準備が終わったら順番に開始します");
         // 用意を知らせるトーストが、行の右端のボタンに重なる。
         harness.state_mut().toasts = Toasts::default();
         harness.run_steps(1);
@@ -44576,9 +44598,9 @@ mod tests {
         let mut harness = harness(app);
         harness.run_steps(2);
         // 帯の文と操作は、閉じるときの更新の形（閉じるのをやめる・更新せずに止めて閉じる・すぐ止めて入れ替え、閉じる）。
-        harness.get_by_label("閉じるのをやめる");
-        harness.get_by_label("すぐ止めて入れ替え、閉じる");
-        harness.get_by_label("更新せずに止めて閉じる").click();
+        harness.get_by_label("終了をキャンセル");
+        harness.get_by_label("すぐに停止し、更新して終了");
+        harness.get_by_label("更新せずに停止して終了").click();
         harness.run_steps(1);
         let app = harness.state_mut();
         // 押したときは閉じに行くだけで、片付けは閉じる直前に行う。
@@ -44606,7 +44628,7 @@ mod tests {
             app.editor.replace_text_for_test(0, "two\n");
             assert_eq!(app.editor.unsaved_count(), 1);
         }
-        harness.get_by_label("更新せずに止めて閉じる").click();
+        harness.get_by_label("更新せずに停止して終了").click();
         harness.run_steps(1);
         // 閉じに行った要求を、ふだんと同じ所で受ける。保存していない編集があるので確認が出る。
         {
@@ -44800,7 +44822,7 @@ mod tests {
         // 帯の「起動し直すのをやめる」。
         let mut harness = harness(app);
         harness.run_steps(2);
-        harness.get_by_label("起動し直すのをやめる").click();
+        harness.get_by_label("再起動を中止").click();
         harness.run_steps(1);
         let app = harness.state_mut();
         assert!(app.update_wait.is_none() && !app.update_relaunch);
@@ -44827,7 +44849,7 @@ mod tests {
         let key = app.agent().key.clone();
         let mut harness = harness(app);
         harness.run_steps(2);
-        harness.get_by_label("続ける").click();
+        harness.get_by_label("再開").click();
         harness.run_steps(1);
         let app = harness.state_mut();
         assert!(!app.agent().resume_offer);
@@ -44920,7 +44942,7 @@ mod tests {
         app.agents[current] = again;
         let mut harness = harness(app);
         harness.run_steps(2);
-        harness.get_by_label("このままにする").click();
+        harness.get_by_label("中断したままにする").click();
         harness.run_steps(1);
         let app = harness.state();
         assert!(!app.agent().resume_offer);
@@ -45044,7 +45066,7 @@ mod tests {
         assert!(!app.lsp.serves(&folder));
         assert!(app.agent().items.iter().any(|item| matches!(
             item,
-            ChatItem::Notice { text, kind: NoticeKind::Info } if text.contains("プラグインを読み直しました")
+            ChatItem::Notice { text, kind: NoticeKind::Info } if text.contains("プラグインを再読み込みしました")
         )));
     }
 
@@ -49347,7 +49369,7 @@ mod tests {
             0.0,
         );
         assert!(!result.is_error, "{}", result.content);
-        assert!(result.content.contains("画像 1 枚を添えました"));
+        assert!(result.content.contains("画像 1 枚を添付しました"));
         let post = app.channels[0].posts.last().unwrap().clone();
         assert_eq!(post.images, vec![format!("{}-1.png", post.id)]);
         assert!(store.path().join(&post.images[0]).is_file());
@@ -49542,7 +49564,7 @@ mod tests {
         let text = describe_picked(&L10n::load(true), &element);
         assert_eq!(
             text,
-            "内蔵ブラウザ（http://localhost:3000/cart）で選んだ要素:\n- セレクタ: ``main > a`b``\n- テキスト: 「買う」\n````html\n<p>```\n</p>\n````\n"
+            "内蔵ブラウザ（http://localhost:3000/cart）で選択した要素:\n- セレクタ: ``main > a`b``\n- テキスト: 「買う」\n````html\n<p>```\n</p>\n````\n"
         );
         // 見えている文字が無ければ、テキストの行は出さない
         let quiet = crate::browser_act::PickedElement {
@@ -54700,7 +54722,10 @@ mod tests {
         edit(&mut app, "丸めは明細ごとにする。");
         assert_eq!(head(&app), (None, app.l.t("quote_part_lost")));
         let asked = given(&app, &delivery);
-        assert!(asked.contains("引用した所は、投稿が編集されて"), "{asked}");
+        assert!(
+            asked.contains("投稿が編集され、引用した部分は残っていません"),
+            "{asked}"
+        );
         assert!(!asked.contains("税率ごと") && !asked.contains("明細ごと"));
     }
 
@@ -55566,7 +55591,7 @@ mod tests {
         }];
         assert_eq!(
             working_phase(&writing, false, &l),
-            vec!["応答を書いています", "約 2 トークン"]
+            vec!["応答を作成しています", "約 2 トークン"]
         );
         assert_eq!(
             working_phase(&writing, true, &l),
@@ -58544,7 +58569,7 @@ mod tests {
         assert!(
             reacted
                 .as_ref()
-                .is_err_and(|error| error.contains("読めませんでした")),
+                .is_err_and(|error| error.contains("読み込めませんでした")),
             "{reacted:?}"
         );
         let (answer, _answered) = tokio::sync::oneshot::channel();
@@ -58558,7 +58583,7 @@ mod tests {
             },
         );
         assert!(
-            changed.content.contains("読めませんでした"),
+            changed.content.contains("読み込めませんでした"),
             "{}",
             changed.content
         );
@@ -60480,7 +60505,7 @@ mod tests {
         // 作業フォルダは必須。名前は使える字だけで、ほかのチャンネルと重ならない。
         assert_eq!(
             app.create_channel_with(&draft),
-            Err("channel_folder_missing")
+            Err("channel_folder_choose")
         );
         draft.workspace = Some(dir.path().to_path_buf());
         draft.name = "general".to_owned();
@@ -60657,17 +60682,17 @@ mod tests {
     }
 
     #[test]
-    fn 一覧のエージェントから複製をチャンネルに招待し_メンバーの窓から足せる() {
+    fn 一覧のテンプレからチャンネルにエージェントを追加し_メンバーの窓から足せる() {
         let dir = workspace();
         let mut app = ollama_app(dir.path());
         app.store_template(reviewer_template());
         let mut harness = harness(app);
         harness.run_steps(3);
-        // 一覧の「エージェント」の欄に並び、押すとプロフィールが開く。設定にテンプレの頁は無い。
+        // 一覧の「エージェント定義」の欄に並び、押すとプロフィールが開く。設定にテンプレの頁は無い。
         harness.get_by_label("@reviewer").click();
         // 窓は中身の高さが決まるまで数フレームかけて真ん中に寄るので、落ち着くまで回してから押す。
         harness.run_steps(6);
-        harness.get_by_label("Add to a channel (invites a copy of this agent)");
+        harness.get_by_label("Add an agent from this definition");
         for _ in 0..2 {
             harness.get_by_label("Add").click();
             harness.run_steps(3);
@@ -60705,7 +60730,7 @@ mod tests {
         assert!(harness.state().members_open.is_none());
         harness.state_mut().add_agents.as_mut().unwrap().query = "rev".to_owned();
         harness.run_steps(3);
-        // 絞り込むと、名前の合うエージェントだけが並ぶ。
+        // 絞り込むと、名前の合うテンプレだけが並ぶ。
         harness.get_by_label("Add").click();
         harness.run_steps(3);
         harness.get_by_label("Added @reviewer-3.");
@@ -60717,8 +60742,8 @@ mod tests {
                 .iter()
                 .any(|page| page.label_key() == "settings_templates")
         );
-        // 「＋ エージェントを追加」で下書きの窓が開き、作成を押すと登録して窓を閉じ、一覧に並ぶ。
-        harness.get_by_label("Add an agent").click();
+        // 「＋ エージェント定義を追加」で下書きの窓が開き、作成を押すと登録して窓を閉じ、一覧に並ぶ。
+        harness.get_by_label("Add an agent definition").click();
         harness.run_steps(3);
         assert_eq!(harness.state().templates.len(), 1);
         harness.get_by_label("Create").click();
@@ -60748,7 +60773,7 @@ mod tests {
     }
 
     #[test]
-    fn エージェントを追加の窓は開いただけでは作らず_キャンセルや閉じるでは何も残さない() {
+    fn エージェント定義を追加の窓は開いただけでは作らず_キャンセルや閉じるでは何も残さない() {
         let dir = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         let mut app = open_store(dir.path(), data.path());
@@ -60757,7 +60782,7 @@ mod tests {
         let mut harness = harness(app);
         harness.run_steps(3);
         // 開いただけでは、一覧にも保存先にも増えない。
-        harness.get_by_label("Add an agent").click();
+        harness.get_by_label("Add an agent definition").click();
         harness.run_steps(3);
         assert!(
             harness
@@ -60789,15 +60814,15 @@ mod tests {
         assert_eq!(harness.state().templates.len(), 1);
         assert_eq!(saved_templates(&harness), 1);
         // 右上の閉じるでも同じ。
-        harness.get_by_label("Add an agent").click();
+        harness.get_by_label("Add an agent definition").click();
         harness.run_steps(3);
         harness.get_all_by_label("Close").last().unwrap().click();
         harness.run_steps(3);
         assert!(harness.state().agent_profile.is_none());
         assert_eq!(harness.state().templates.len(), 1);
         assert_eq!(saved_templates(&harness), 1);
-        // 作成を押せば、下書きで直した中身のまま 1 人できる。
-        harness.get_by_label("Add an agent").click();
+        // 作成を押せば、下書きで直した中身のまま 1 つできる。
+        harness.get_by_label("Add an agent definition").click();
         harness.run_steps(3);
         harness
             .state_mut()
@@ -60823,14 +60848,14 @@ mod tests {
     }
 
     #[test]
-    fn エージェントを作る窓でアイコンを選べ_選んだものがチャンネルの複製にも写る() {
+    fn テンプレを作る窓でアイコンを選べ_選んだものがチャンネルのエージェントにも写る() {
         let dir = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         let mut app = open_store(dir.path(), data.path());
         app.set_language("en".to_owned());
         let mut harness = harness_sized(app, egui::vec2(1280.0, 1000.0));
         harness.run_steps(3);
-        harness.get_by_label("Add an agent").click();
+        harness.get_by_label("Add an agent definition").click();
         // 窓は中身の高さが決まるまで数フレームかけて真ん中に寄るので、落ち着くまで回してから押す。
         harness.run_steps(12);
         let icon = |harness: &Harness<'_, TanacodeApp>| {
@@ -60851,7 +60876,7 @@ mod tests {
         harness.run_steps(3);
         let saved = harness.state().db.as_ref().unwrap().load_templates();
         assert_eq!(saved.unwrap()[0].icon.as_deref(), Some("template:7"));
-        // チャンネルに入れた複製も、選んだ顔になる。
+        // チャンネルに追加したエージェントも、選んだ顔になる。
         let id = harness.state().templates[0].id.clone();
         let app = harness.state_mut();
         let copy = app.try_add_member(0, Some(&id), None).ok().unwrap().index;
@@ -67411,11 +67436,7 @@ mod tests {
         harness.get_by_label("Done").click();
         harness.run_steps(3);
         let result = harness.state().rt.block_on(waiting).unwrap();
-        assert!(
-            result.content.contains("「終わった」"),
-            "{}",
-            result.content
-        );
+        assert!(result.content.contains("「完了」"), "{}", result.content);
         harness.state_mut().handle_events(0.0);
         assert!(harness.state().agent().browser_ask.is_none());
     }
@@ -67445,7 +67466,7 @@ mod tests {
         );
         assert_eq!(
             sent_files_notice(&ja, "coder", &refused),
-            "@coder から届いたファイル：docs（フォルダは送れません）"
+            "@coder から届いたファイル：docs（フォルダは送信できません）"
         );
         assert_eq!(
             sent_files_notice(&en, "coder", &refused),

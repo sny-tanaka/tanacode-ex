@@ -65,7 +65,7 @@ pub(crate) fn cut_middle(text: &str, max: usize) -> String {
     let tail = max - head;
     let start: String = text.chars().take(head).collect();
     let end: String = text.chars().skip(count - tail).collect();
-    format!("{start}\n…（{} 字を省きました）…\n{end}", count - max)
+    format!("{start}\n…（{} 文字を省略しました）…\n{end}", count - max)
 }
 
 /// 結果の全体を上限で切ります（後ろを残します。新しいものほど後ろにあるため）。
@@ -76,7 +76,7 @@ pub(crate) fn cap(text: String) -> String {
     }
     let kept: String = text.chars().skip(count - MAX_RESULT_CHARS).collect();
     format!(
-        "…（前の {} 字を省きました）…\n{kept}",
+        "…（前の {} 文字を省略しました）…\n{kept}",
         count - MAX_RESULT_CHARS
     )
 }
@@ -103,18 +103,18 @@ pub(crate) fn render_turns(turns: &[Turn], max: usize) -> String {
             cut_middle(turn.request.trim(), max)
         ));
         if turn.tools > 0 {
-            text.push_str(&format!("（ツールを {} 回使いました）\n", turn.tools));
+            text.push_str(&format!("（ツールを {} 回使用）\n", turn.tools));
         }
         let last = turn.responses.len().saturating_sub(1);
         for (at, response) in turn.responses.iter().enumerate() {
             let limit = if at == last { max } else { max.min(600) };
             text.push_str(&format!(
-                "\n### 返事\n{}\n",
+                "\n### 返信\n{}\n",
                 cut_middle(response.trim(), limit)
             ));
         }
         if turn.responses.is_empty() {
-            text.push_str("\n（まだ返事はありません）\n");
+            text.push_str("\n（返信はまだありません）\n");
         }
     }
     text
@@ -128,7 +128,7 @@ pub(crate) fn diff(cwd: &Path, path: Option<&str>) -> Result<String, String> {
         return Err("path はエージェントのフォルダからの相対パスで指定してください。".to_owned());
     }
     if crate::git::read(cwd, &["rev-parse", "--is-inside-work-tree"]).is_err() {
-        return Err("このエージェントのフォルダは git のリポジトリではありません。".to_owned());
+        return Err("このエージェントのフォルダは git リポジトリではありません。".to_owned());
     }
     let info = crate::git::repo_info(cwd);
     let base = if info.empty {
@@ -160,7 +160,7 @@ pub(crate) fn diff(cwd: &Path, path: Option<&str>) -> Result<String, String> {
     text.push_str("\n変更したファイル:\n");
     text.push_str(files.trim_end());
     for file in untracked.lines().filter(|line| !line.is_empty()) {
-        text.push_str(&format!("\n?\t{file}（まだ git に入っていない）"));
+        text.push_str(&format!("\n?\t{file}（git の管理対象外）"));
     }
     text.push_str("\n\n");
     text.push_str(&patch);
@@ -182,9 +182,9 @@ mod tests {
     fn 長い返事は真ん中を省き_最後の返事を長く残す() {
         assert_eq!(cut_middle("abc", 5), "abc");
         let cut = cut_middle(&"あ".repeat(30), 9);
-        assert!(cut.starts_with("ああああああ\n…（21 字を省きました）…\nあああ"));
+        assert!(cut.starts_with("ああああああ\n…（21 文字を省略しました）…\nあああ"));
         let turns = [Turn {
-            from: "利用者".into(),
+            from: "ユーザー".into(),
             request: "直して".into(),
             responses: vec!["x".repeat(1000), "y".repeat(1000)],
             tools: 2,
@@ -215,10 +215,7 @@ mod tests {
             text.contains("README.md") && text.contains("+変えた"),
             "{text}"
         );
-        assert!(
-            text.contains("new.txt（まだ git に入っていない）"),
-            "{text}"
-        );
+        assert!(text.contains("new.txt（git の管理対象外）"), "{text}");
         assert!(diff(dir.path(), Some("../x")).is_err());
         let only = diff(dir.path(), Some("new.txt")).unwrap();
         assert!(!only.contains("README.md"), "{only}");

@@ -114,7 +114,7 @@ fn in_range(
         value => match value.as_f64() {
             Some(n) if range.contains(&n) => Ok(Some(n)),
             _ => Err(format!(
-                "{key} は {} から {} の数で渡してください。",
+                "{key} は {} から {} の数値を指定してください。",
                 range.start(),
                 range.end()
             )),
@@ -149,17 +149,17 @@ pub(crate) fn viewport(args: &Value) -> Result<Option<Viewport>, String> {
                 Ok(n) => n,
                 Err(_) => {
                     return Err(format!(
-                        "width の {other} は読めません（full・mobile・tablet か、数）。"
+                        "width の {other} は読めません（full・mobile・tablet または数値）。"
                     ));
                 }
             },
         },
         Value::Number(n) => n.as_f64().unwrap_or(0.0),
-        _ => return Err("device か width を渡してください。".to_owned()),
+        _ => return Err("device か width を指定してください。".to_owned()),
     };
     if !SIZE_RANGE.contains(&width) {
         return Err(format!(
-            "width は {} から {} の数で渡してください。",
+            "width は {} から {} の数値を指定してください。",
             SIZE_RANGE.start(),
             SIZE_RANGE.end()
         ));

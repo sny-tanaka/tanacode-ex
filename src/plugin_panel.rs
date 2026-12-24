@@ -760,7 +760,7 @@ impl TanacodeApp {
         match action {
             conversation::RecommendAction::Install => {
                 let Some(target) = self.plugin_target(index) else {
-                    self.notify_error(self.l.t("channel_folder_missing"));
+                    self.notify_error(self.l.t("channel_folder_choose"));
                     return;
                 };
                 self.agents[index].lsp_recommendation.installing = true;

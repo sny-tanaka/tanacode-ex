@@ -336,13 +336,13 @@ impl MemoStore {
                     "UPDATE memo_cards SET closed_at = ?2, closed_as = 'removed', updated_at = ?2 WHERE id = ?1 AND closed_at IS NULL",
                     params![card, at],
                 )?;
-                add_note(&tx, card, "user", "利用者が消しました。")?;
+                add_note(&tx, card, "user", "ユーザーが削除しました。")?;
             } else {
                 tx.execute(
                     "UPDATE memo_cards SET closed_at = NULL, closed_as = NULL, updated_at = ?2 WHERE id = ?1",
                     params![card, at],
                 )?;
-                add_note(&tx, card, "user", "利用者が戻しました。")?;
+                add_note(&tx, card, "user", "ユーザーが復元しました。")?;
             }
             tx.commit()
         });
@@ -648,7 +648,7 @@ fn load_list_heads(conn: &Connection, agent: &str) -> rusqlite::Result<Vec<(i64,
 }
 
 fn missing_list(name: &str) -> String {
-    format!("「{name}」というリストはありません。memo_overview でリストの名前を確かめてください。")
+    format!("「{name}」というリストはありません。memo_overview でリストの名前を確認してください。")
 }
 
 /// 番号の書き方（"3"、"5-8"、"5,7,9"、"5-8,10"）を読みます。全角の数字も読みます。
@@ -682,7 +682,7 @@ pub(crate) fn parse_numbers(text: &str) -> Result<Vec<i64>, String> {
         };
         let Some((from, to)) = range.filter(|(from, to)| from <= to && to - from < 1_000) else {
             return Err(format!(
-                "番号「{text}」を読めませんでした。\"3\"、\"5-8\"、\"5,7,9\" のように書いてください。"
+                "番号「{text}」を読み取れませんでした。\"3\"、\"5-8\"、\"5,7,9\" のように指定してください。"
             ));
         };
         for number in from..=to {
@@ -719,7 +719,7 @@ fn cards_by_number(
         Ok(Ok(found))
     } else {
         Ok(Err(format!(
-            "{} のカードはありません（閉じたカードも含む）。memo_overview で番号を確かめてください。",
+            "{} のカードはありません（閉じたカードも含む）。memo_overview で番号を確認してください。",
             missing.join(", ")
         )))
     }
@@ -836,13 +836,13 @@ fn add(conn: &mut Connection, agent: &str, args: &Value, in_channel: bool) -> Ou
         return Ok(Err("リストの名前を指定してください。".to_owned()));
     }
     let Some(cards) = args["cards"].as_array().filter(|cards| !cards.is_empty()) else {
-        return Ok(Err("足すカードを cards に並べてください。".to_owned()));
+        return Ok(Err("追加するカードを cards に指定してください。".to_owned()));
     };
     let mut new_cards = Vec::new();
     for card in cards {
         let title = clip(text_arg(card, "title"), MAX_TITLE_CHARS);
         if title.is_empty() {
-            return Ok(Err("題名の無いカードは足せません。".to_owned()));
+            return Ok(Err("タイトルのないカードは追加できません。".to_owned()));
         }
         new_cards.push((
             title,
@@ -858,7 +858,7 @@ fn add(conn: &mut Connection, agent: &str, args: &Value, in_channel: bool) -> Ou
         None => {
             let Some(kind) = Kind::parse(text_arg(args, "kind")) else {
                 return Ok(Err(
-                    "kind は todo、decisions、state のどれかです。".to_owned()
+                    "kind は todo、decisions、state のいずれかです。".to_owned()
                 ));
             };
             if in_channel && kind == Kind::Decisions {
@@ -893,11 +893,14 @@ fn add(conn: &mut Connection, agent: &str, args: &Value, in_channel: bool) -> Ou
     )?;
     tx.commit()?;
     let created = if created {
-        format!("リスト「{name}」（{}）を作り、", kind.as_str())
+        format!("リスト「{name}」（{}）を作成し、", kind.as_str())
     } else {
         format!("「{name}」に")
     };
-    Ok(Ok(format!("{created}{} を足しました。", added.join(", "))))
+    Ok(Ok(format!(
+        "{created}{} を追加しました。",
+        added.join(", ")
+    )))
 }
 
 fn update(conn: &mut Connection, agent: &str, args: &Value) -> Outcome {
@@ -906,7 +909,7 @@ fn update(conn: &mut Connection, agent: &str, args: &Value) -> Outcome {
         return Ok(Err(missing_list(name)));
     };
     if kind == Kind::Decisions {
-        return Ok(Err("決定事項は書き換えられません。memo_close で取り下げ（revoked）、新しいカードを memo_add で足してください。".to_owned()));
+        return Ok(Err("決定事項は変更できません。memo_close で取り下げ（revoked）、新しいカードを memo_add で追加してください。".to_owned()));
     }
     let Some(number) = args["number"].as_i64() else {
         return Ok(Err("number を指定してください。".to_owned()));
@@ -922,7 +925,7 @@ fn update(conn: &mut Connection, agent: &str, args: &Value) -> Outcome {
         .as_str()
         .map(|body| clip(body.trim(), MAX_BODY_CHARS));
     if title.as_deref().is_some_and(str::is_empty) {
-        return Ok(Err("題名を空にはできません。".to_owned()));
+        return Ok(Err("タイトルは空にできません。".to_owned()));
     }
     if title.is_none() && body.is_none() {
         return Ok(Err("title か body を指定してください。".to_owned()));
@@ -940,7 +943,7 @@ fn update(conn: &mut Connection, agent: &str, args: &Value) -> Outcome {
             &tx,
             card.id,
             "agent",
-            &format!("題名を変えました（前: {}）", card.title),
+            &format!("タイトルを変更しました（前: {}）", card.title),
         )?;
     }
     if let Some(body) = &body {
@@ -950,9 +953,7 @@ fn update(conn: &mut Connection, agent: &str, args: &Value) -> Outcome {
         )?;
     }
     tx.commit()?;
-    Ok(Ok(format!(
-        "「{list_name}」の #{number} を書き換えました。"
-    )))
+    Ok(Ok(format!("「{list_name}」の #{number} を更新しました。")))
 }
 
 fn check(conn: &mut Connection, agent: &str, args: &Value) -> Outcome {
@@ -1024,7 +1025,7 @@ fn close(conn: &mut Connection, agent: &str, args: &Value) -> Outcome {
         match Closed::parse(text_arg(args, "as")) {
             Some(closed @ (Closed::Revoked | Closed::Settled)) => closed,
             _ => {
-                return Ok(Err("決定事項を閉じるときは、as に revoked（もう守らない）か settled（済んだ）を指定してください。".to_owned()));
+                return Ok(Err("決定事項を閉じるときは、as に revoked（今後は適用しない）か settled（完了した）を指定してください。".to_owned()));
             }
         }
     } else {
@@ -1048,8 +1049,8 @@ fn close(conn: &mut Connection, agent: &str, args: &Value) -> Outcome {
         )?;
         let verb = match how {
             Closed::Revoked => "取り下げました",
-            Closed::Settled => "済ませました",
-            Closed::Removed => "消しました",
+            Closed::Settled => "完了にしました",
+            Closed::Removed => "削除しました",
         };
         let text = if reason.is_empty() {
             format!("{verb}。")
@@ -1078,13 +1079,13 @@ fn manage_list(conn: &mut Connection, agent: &str, args: &Value) -> Outcome {
     let at = now();
     if args["delete"].as_bool() == Some(true) {
         if kind == Kind::Decisions {
-            return Ok(Err("決定事項のリストは消せません。要らない決定は memo_close で取り下げるか済ませてください。".to_owned()));
+            return Ok(Err("決定事項のリストは削除できません。不要な決定は memo_close で取り下げるか完了にしてください。".to_owned()));
         }
         conn.execute(
             "UPDATE memo_lists SET deleted_at = ?2, updated_at = ?2 WHERE id = ?1",
             params![list, at],
         )?;
-        return Ok(Ok(format!("リスト「{list_name}」を消しました。")));
+        return Ok(Ok(format!("リスト「{list_name}」を削除しました。")));
     }
     let new_name = clip(text_arg(args, "name"), MAX_NAME_CHARS);
     let description = args["description"]
@@ -1092,13 +1093,13 @@ fn manage_list(conn: &mut Connection, agent: &str, args: &Value) -> Outcome {
         .map(|text| clip(text.trim(), MAX_DESCRIPTION_CHARS));
     if new_name.is_empty() && description.is_none() {
         return Ok(Err(
-            "name、description、delete のどれかを指定してください。".to_owned(),
+            "name、description、delete のいずれかを指定してください。".to_owned(),
         ));
     }
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if !new_name.is_empty() && new_name.to_lowercase() != list_name.to_lowercase() {
         if find_list(&tx, agent, &new_name)?.is_some() {
-            return Ok(Err(format!("「{new_name}」というリストはもうあります。")));
+            return Ok(Err(format!("「{new_name}」というリストは既に存在します。")));
         }
         tx.execute(
             "UPDATE memo_lists SET name = ?2 WHERE id = ?1",
@@ -1116,7 +1117,7 @@ fn manage_list(conn: &mut Connection, agent: &str, args: &Value) -> Outcome {
         params![list, at],
     )?;
     tx.commit()?;
-    Ok(Ok(format!("リスト「{list_name}」を変えました。")))
+    Ok(Ok(format!("リスト「{list_name}」を変更しました。")))
 }
 
 // ---- 依頼のたびの知らせ ----

@@ -7,7 +7,8 @@
 // - 画面はすべて textContent で組む（会話の文を HTML として読まない）。例外はアイコンだけで、待ち受けがページに入れた決まった絵
 //   （`icons.rs` の線画）を innerHTML で入れる。会話やファイルの中身は、決して innerHTML に入れない
 // - どの会話・場所を開いているかは URL のフラグメント（#a=<鍵>）に置く（エージェントの一覧は #v=agents、エージェント定義の一覧は #v=defs、
-//   その編集は #v=def&id=<ID>（新しい定義は空）、チャンネルのメンバーは &i=、飛ぶ先の投稿は &m=<ID>）。ファイルの木は #a=<鍵>&d=<フォルダ>、ファイルは #a=<鍵>&f=<パス>
+//   その編集は #v=def&id=<ID>（新しい定義は空。&c=<チャンネル> があれば、終えたらそのチャンネルにエージェントを追加する画面へ戻る）、
+//   チャンネルのメンバーは &i=、エージェントを追加する画面は &i=add、飛ぶ先の投稿は &m=<ID>）。ファイルの木は #a=<鍵>&d=<フォルダ>、ファイルは #a=<鍵>&f=<パス>
 //   （会話のツールの行から開いたときは &l=<行> を足し、その行に印を付けて送る）
 // - ファイルなどの中身は、開いたときに頼む（{type:'call', id, kind, …} に {type:'reply', id, ok, value|error} が返る）。
 //   本人確認を通ったスマホは本人と同じに扱う（tanacode と同じ）。ファイルは読むだけの状態で開き、「編集」で書ける
@@ -147,6 +148,7 @@
       if (inWeb()) enterWeb();
       // エージェント定義は、切れて届かなかった物を頼み直す（書きかけはそのまま）
       if (inDefs()) enterDefs();
+      if (inAdd()) enterAdd();
       // プッシュ通知の購読を Mac に送り直す（画面を開いたあと、はじめてつながったとき）
       syncPush();
       // 切れている間にためた依頼と、送り終えていない添付を送る
@@ -265,6 +267,8 @@
   const inWeb = () => route().has('w');
   // チャンネルのメンバーの画面。#a=<場所の鍵>&i=
   const inInfo = () => route().has('i');
+  // チャンネルにエージェントを追加する画面。#a=<場所の鍵>&i=add
+  const inAdd = () => route().get('i') === 'add';
   // エージェント定義の一覧と編集の画面
   const inDefs = () => ['defs', 'def'].includes(route().get('v'));
   const inPanel = () => inFiles() || inScm() || inTerm() || inWeb() || inInfo() || inDefs();
@@ -661,6 +665,9 @@
     const agents = membersOf(channel);
     view.append(el('h3', 'section-title', `${M.members_others} ${agents.length + 1}`));
     const box = el('div', 'rows');
+    const add = el('span', 'face small add-face');
+    add.append(icon('user_add'));
+    box.append(listRow({ lead: add, name: M.invite, to: { a: opened(), i: 'add' }, tag: icon('chevron'), className: 'agent-row' }));
     box.append(...agents.map((agent) => {
       const row = agentRow({ agent, channel });
       if (agent === master) row.querySelector('.row-sub').textContent = [M.member_master, agent.title].filter(Boolean).join(' · ');
@@ -673,6 +680,87 @@
       tools.append(listRow({ lead: icon(name), name: label, to: { a: channel.key, [param]: '' }, className: 'channel-row quiet' }));
     }
     view.append(tools);
+  }
+
+  // ---- チャンネルにエージェントを追加する画面 ----
+  // 選べる物と、作れるかの確かめは Mac が決める（phone_members.rs）。追加した相手は、一覧の伝文で届く。
+  // adding: { key, value: 選べる物（届くまで null）, error, busy: 追加している行, added: 行ごとの追加した名前, failed: { id, reason }, notes }
+  let adding = null;
+  async function enterAdd() {
+    const key = opened();
+    if (!adding || adding.key !== key) adding = { key, value: null, error: '', busy: null, added: new Map(), failed: null, notes: new Map() };
+    const mine = adding;
+    render();
+    try {
+      const value = await call('member_choices');
+      Object.assign(mine, value.state === 'ready' ? { value, error: '' } : { error: M.error_not_found });
+    } catch (error) {
+      if (error.message !== 'offline') mine.error = failure(error);
+    }
+    if (adding === mine) render();
+  }
+  async function addAgent(id, source) {
+    const mine = adding;
+    if (mine.busy) return;
+    Object.assign(mine, { busy: id, failed: null });
+    render();
+    try {
+      const value = await call('member_add', source);
+      if (value.state === 'added') {
+        mine.added.set(id, [...(mine.added.get(id) || []), value.name]);
+        if (value.note) mine.notes.set(id, value.note);
+      } else mine.failed = { id, reason: value.reason || M.error_not_found };
+    } catch (error) {
+      // 切れたときは、Mac が作り終えていることがある（もう一度押すと 2 人になるので、確かめてもらう）
+      mine.failed = { id, reason: error.message === 'offline' ? M.member_add_unsure : failure(error) };
+    }
+    mine.busy = null;
+    if (adding === mine) render();
+  }
+  function addRow(box, id, lead, name, note, source) {
+    const row = el('div', 'row agent-row add-row');
+    const text = el('span', 'row-text');
+    const names = adding.added.get(id);
+    text.append(el('span', 'row-name', name));
+    if (names) {
+      const done = el('span', 'row-sub added', M.member_added.replace('{names}', names.map((added) => `@${added}`).join(' ')));
+      done.setAttribute('role', 'status');
+      text.append(done);
+    } else if (note) text.append(el('span', 'row-sub', note));
+    const busy = adding.busy === id;
+    const press = iconButton('tool-button', 'add', busy ? M.member_adding : M.add_agents_add, () => addAgent(id, source));
+    press.disabled = Boolean(adding.busy) || !adding.value.folder;
+    press.setAttribute('aria-label', `${name} ${busy ? M.member_adding : M.add_agents_add}`);
+    row.append(lead, text, press);
+    box.append(row);
+    if (adding.failed && adding.failed.id === id) box.append(el('p', 'field-error add-note', adding.failed.reason));
+    else if (adding.notes.has(id)) box.append(el('p', 'field-note add-note', adding.notes.get(id)));
+  }
+  function renderAdd(view) {
+    const channel = list && list.channels.find((other) => other.id === opened().split(':')[1]);
+    setTitle(M.invite, channel ? `#${channel.name}` : '');
+    if (!adding) return;
+    if (adding.error) return view.append(el('p', 'lead', adding.error));
+    if (!adding.value) return;
+    const { definitions, personas, faces: looks, folder: ready } = adding.value;
+    view.append(el('p', 'lead defs-lead', M.member_add_lead.replace('{name}', channel ? channel.name : '')));
+    if (!ready) view.append(el('p', 'field-error add-note', M.member_no_folder));
+    if (!definitions.length) view.append(el('p', 'lead defs-lead', M.member_no_definitions));
+    const box = el('div', 'rows');
+    for (const row of definitions) addRow(box, `d:${row.id}`, lookFace(row.face, looks, row.name, 'face small'), row.name, row.uses, { definition: row.id });
+    const lead = el('span', 'face small add-face');
+    lead.append(icon('add'));
+    box.append(listRow({ lead, name: M.def_add, to: { v: 'def', id: '', c: opened() }, tag: icon('chevron'), className: 'agent-row' }));
+    view.append(box);
+    if (!personas.length) return;
+    view.append(el('h3', 'section-title', M.member_files));
+    const files = el('div', 'rows');
+    for (const row of personas) {
+      const mark = el('span', 'face small add-face');
+      mark.append(icon('file'));
+      addRow(files, `p:${row.name}`, mark, row.name, row.note, { persona: row.name });
+    }
+    view.append(files);
   }
 
   // ---- 投稿 ----
@@ -4063,6 +4151,12 @@
     if (value.models && mine.draft.connection === connection && !mine.draft.model) mine.draft.model = value.models[0] || null;
     render();
   }
+  // 編集の画面から戻る先（エージェントを追加する画面から開いたなら、そこへ）
+  function leaveDef() {
+    const from = route().get('c');
+    if (from) return go({ a: from, i: 'add' }, trailNow().slice(0, -1), false, 'back');
+    return go({ v: 'defs' }, trailNow(), false, 'back');
+  }
   async function saveDef(version) {
     const mine = def;
     Object.assign(mine, { saving: true, refused: null, conflict: null });
@@ -4078,7 +4172,7 @@
     mine.saving = false;
     if (value.state === 'saved') {
       mine.base = sent;
-      return go({ v: 'defs' }, trailNow(), false, 'back');
+      return leaveDef();
     }
     if (value.state === 'conflict') mine.conflict = value.version;
     else mine.refused = value.state === 'refused' ? value : { field: '', reason: M.def_gone };
@@ -4309,7 +4403,7 @@
     else if (opened() && params.has('g')) { if (scm) (scm.diff ? renderDiff : renderScm)(view); }
     else if (opened() && params.has('f')) { if (file) renderFile(view); }
     else if (opened() && params.has('d')) { if (folder) renderFolder(view); }
-    else if (opened() && params.has('i')) renderInfo(view);
+    else if (opened() && params.has('i')) (inAdd() ? renderAdd : renderInfo)(view);
     else if (opened()) renderConversation(view);
     else if (inDefs()) (params.get('v') === 'def' ? renderDef : renderDefs)(view);
     else if (params.get('v') === 'agents') renderAgents(view);
@@ -4498,6 +4592,7 @@
     }
     if (route().get('v') !== 'def') def = null;
     if (route().get('v') !== 'defs') defs = null;
+    if (!inAdd()) adding = null;
     // ブラウザの映しの画面を離れたら、映すのをやめる
     if (!inWeb() && web && web.target) {
       web.target = null;
@@ -4512,6 +4607,7 @@
       else if (inTerm()) enterTerm();
       else if (inWeb()) enterWeb();
       else if (inDefs()) enterDefs();
+      else if (inAdd()) enterAdd();
       else render();
     }
   }
@@ -4669,8 +4765,9 @@
     else if (params.has('g')) back(params.has('p') ? { a: key, g: '' } : { a: key });
     else if (params.has('f')) back({ a: key, d: parentOf(params.get('f')) });
     else if (params.has('d')) back(params.get('d') ? { a: key, d: parentOf(params.get('d')) } : { a: key });
-    else if (params.has('i')) back({ a: key });
-    else if (inDefs()) back({ v: params.get('v') === 'def' ? 'defs' : 'agents' });
+    else if (params.has('i')) back(params.get('i') ? { a: key, i: '' } : { a: key });
+    else if (params.get('v') === 'def') leaveDef();
+    else if (inDefs()) back({ v: 'agents' });
     else goBack(key);
   });
   // 会話・場所から、開いて来た所へ戻る。来た道が分からなければ（通知から開いたなど）、スレッドはそのチャンネル、ほかはホームへ

@@ -81,7 +81,7 @@ const APP_CSS: &str = include_str!("../assets/remote/app.css");
 const APP_SERVICE_WORKER: &str = include_str!("../assets/remote/sw.js");
 
 /// スマホの画面の文言の鍵（ロケールの `remote_app_` の後ろ）。画面のスクリプトでも同じ名前で引く。
-const APP_MESSAGE_KEYS: [&str; 170] = [
+const APP_MESSAGE_KEYS: [&str; 177] = [
     "row_menu",
     "row_copy",
     "row_copied",
@@ -137,6 +137,14 @@ const APP_MESSAGE_KEYS: [&str; 170] = [
     "def_overwrite",
     "def_reopen",
     "def_gone",
+    // チャンネルにエージェントを追加する画面
+    "member_add_lead",
+    "member_added",
+    "member_adding",
+    "member_files",
+    "member_add_unsure",
+    "member_no_definitions",
+    "member_no_folder",
     "search",
     "search_hint",
     "search_found",
@@ -256,8 +264,9 @@ const APP_MESSAGE_KEYS: [&str; 170] = [
 ];
 
 /// スマホの画面で使うアイコン（画面のスクリプトの中の名前と、Mac と同じ線画）。
-const APP_ICONS: [(&str, Icon); 50] = [
+const APP_ICONS: [(&str, Icon); 51] = [
     ("user", Icon::User),
+    ("user_add", Icon::UserAdd),
     ("search", Icon::Search),
     ("hash", Icon::Hash),
     ("thread", Icon::Thread),
@@ -312,7 +321,7 @@ const APP_ICONS: [(&str, Icon); 50] = [
 const APP_ICON_SIZE: IconSize = IconSize::Medium;
 
 /// スマホの画面で、Mac の画面と同じ文をそのまま使う文言の鍵（ロケールの鍵のまま。画面のスクリプトでも同じ名前で引く）。
-const APP_SHARED_KEYS: [&str; 90] = [
+const APP_SHARED_KEYS: [&str; 92] = [
     // エージェント定義の欄（Mac の窓と同じ文）
     "profile_icon",
     "avatar_template",
@@ -333,6 +342,8 @@ const APP_SHARED_KEYS: [&str; 90] = [
     "inbox",
     "members_others",
     "member_master",
+    "invite",
+    "add_agents_add",
     "members_count",
     "saved_kind",
     "saved_add",
@@ -1871,6 +1882,14 @@ async fn answer(
         };
         return (reply, None);
     }
+    // チャンネルのメンバー（エージェントの追加）。Mac の画面が作り終えて、返事をするまで待つ
+    if crate::remote_app::is_member_call(kind) {
+        let reply = match answer_member(shared, message).await {
+            Ok(value) => contents::reply_ok(id, &value),
+            Err(failure) => contents::reply_error(id, failure, None),
+        };
+        return (reply, None);
+    }
     // ファイルの添付（置き場への写し）と、受け取ったファイルの保存
     if let Some(kind) = crate::remote_files::FileCall::from_id(kind) {
         let workspace = message["agent"]
@@ -2029,6 +2048,25 @@ async fn answer_definition(
         .link
         .commands
         .send(Command::Definition(request))
+        .map_err(|_| Failure::Failed)?;
+    repaint(shared);
+    value.await.map_err(|_| Failure::Failed)
+}
+
+/// チャンネルのメンバーの頼みを Mac の画面に渡し、返事を待ちます。
+async fn answer_member(
+    shared: &Shared,
+    message: &Value,
+) -> Result<Value, crate::remote_contents::Failure> {
+    use crate::remote_app::{Answer, parse_member_request};
+    use crate::remote_contents::Failure;
+    let mut request = parse_member_request(message).ok_or(Failure::BadRequest)?;
+    let (sender, value) = tokio::sync::oneshot::channel();
+    request.answer = Answer::to(sender);
+    shared
+        .link
+        .commands
+        .send(Command::Member(request))
         .map_err(|_| Failure::Failed)?;
     repaint(shared);
     value.await.map_err(|_| Failure::Failed)
@@ -3045,6 +3083,24 @@ mod tests {
         let reply = next_text(&mut stream).await.unwrap();
         assert_eq!(reply["id"], 9);
         assert_eq!(reply["value"]["definitions"], json!([]));
+        // チャンネルにエージェントを追加する頼みも、同じ道で渡る
+        let call = json!({
+            "type": "call", "id": 10, "kind": "member_add", "agent": "channel:c1", "definition": "d-1",
+        });
+        stream.send(Ws::text(call.to_string())).await.unwrap();
+        let request = loop {
+            if let Some(Command::Member(request)) = app.take_commands().pop() {
+                break request;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        };
+        assert_eq!(request.channel, "c1");
+        request.answer.send(json!({ "state": "added" }));
+        let reply = next_text(&mut stream).await.unwrap();
+        assert_eq!(
+            (&reply["id"], &reply["value"]["state"]),
+            (&json!(10), &json!("added"))
+        );
         // 無くなった場所は、無いと出す
         publish(r#"{"f":2}"#, Some(None));
         let gone = next_text(&mut stream).await.unwrap();

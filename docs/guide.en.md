@@ -190,7 +190,9 @@ In channels and threads you can post, reply, mention, attach images and files, a
 
 From the top right of a channel, a thread or a conversation with an agent, you can open the terminal, files, changes and browser (what does not fit is under "…"). In a channel you see the terminals open for that channel on the Mac, and you can open, type in and close them.
 
-Creating or deleting channels, adding agents to channels and deleting agent definitions is done on the Mac. Editing a definition does not change agents that are already in a channel.
+Tap a channel's title to see its members. From Add agents there, choose an agent definition to add an agent to the channel.
+
+Creating or archiving channels and deleting agent definitions is done on the Mac. Editing a definition does not change agents that are already in a channel.
 
 ### Notifications
 

@@ -405,6 +405,7 @@ body.app.tabbed.typing .tabs { display: none; }
 .section-title { margin: 16px 8px 4px; color: var(--text-secondary); font-size: 13px; font-weight: 700; }
 .lead.empty { margin: 24px 8px; text-align: center; }
 .count { flex: none; min-width: 18px; height: 18px; padding: 0 4px; color: var(--bg-chrome); background: var(--blue); border-radius: var(--r-full); font-size: 12px; font-weight: 700; line-height: 18px; text-align: center; }
+.count.quiet { color: var(--text-secondary); background: none; border: 1px solid var(--border-strong); line-height: 16px; }
 .badge { flex: none; padding: 0 4px; color: var(--text-secondary); border: 1px solid var(--border-strong); border-radius: var(--r-xs); font-size: 12px; font-weight: 700; line-height: 16px; }
 .badge.new { color: var(--bg-chrome); background: var(--blue); border-color: transparent; }
 /* 顔（人は丸、エージェントは角の丸い四角。Mac と同じ）とスタンプ。絵が無い間は名前の頭の字 */
@@ -424,7 +425,18 @@ body.app.tabbed.typing .tabs { display: none; }
 /* チャンネルにエージェントを追加する画面の行 */
 .add-row > .tool-button { flex: none; }
 .row-sub.added { color: var(--ok); white-space: normal; }
-.add-note { margin: 0 8px 8px; }
+.field-note.add-note, .field-error.add-note { margin: 0 16px 12px; }
+/* 押すと何かをする行（移る行と同じ形のボタン） */
+.act-row { width: 100%; text-align: left; background: none; border: none; font: inherit; }
+body.app .act-row:disabled { opacity: 1; }
+.act-row:disabled .row-name, .act-row:disabled .face { opacity: .5; }
+.act-row .row-sub { white-space: normal; }
+/* エージェントの画面の頭 */
+.agent-top { display: flex; align-items: center; gap: 12px; padding: 8px 8px 16px; }
+.agent-about { min-width: 0; }
+.agent-about h2 { margin: 0; overflow-wrap: anywhere; }
+.agent-about .row-sub { margin: 2px 0 0; white-space: normal; }
+.face.large { width: 56px; height: 56px; font-size: 22px; }
 .def-note { margin: 0 0 16px; padding: 12px; color: var(--text-secondary); background: var(--bg-surface); border-radius: var(--r-md); font-size: 13px; line-height: 18px; }
 .field { margin: 0 0 16px; }
 .field > .field-name { display: block; margin-bottom: 8px; color: var(--text-secondary); font-size: 13px; }

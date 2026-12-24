@@ -28,11 +28,22 @@ impl TanacodeApp {
     pub(super) fn answer_definition_request(&mut self, request: &DefinitionRequest) {
         let value = match &request.deed {
             DefinitionDeed::List => self.definition_list(),
-            DefinitionDeed::Open { id } => self.definition_form(id.as_deref()),
+            DefinitionDeed::Open { id } => match id {
+                Some(id) => match self.template(id) {
+                    Some(template) => self.definition_form(template, true),
+                    None => json!({ "state": "gone" }),
+                },
+                None => self.definition_form(&self.blank_template(store::new_id()), false),
+            },
+            DefinitionDeed::OpenAgent { agent } => match self.live_agent(agent) {
+                Some(index) => self.definition_form(&agent_settings(&self.agents[index]), true),
+                None => json!({ "state": "gone" }),
+            },
             DefinitionDeed::Models { connection, reload } => {
                 self.definition_models(connection, *reload)
             }
             DefinitionDeed::Save(draft) => self.save_definition(draft),
+            DefinitionDeed::SaveAgent(draft) => self.save_agent_settings(draft),
         };
         request.answer.send(value);
     }
@@ -44,21 +55,7 @@ impl TanacodeApp {
             .iter()
             .map(|template| {
                 let shown = self.shown_definition(template);
-                let uses = match shown
-                    .connection_id
-                    .as_deref()
-                    .and_then(|id| self.connection_profile(id))
-                {
-                    Some(profile) => {
-                        let model = shown.model.as_deref().unwrap_or_default();
-                        [profile.name.as_str(), model]
-                            .into_iter()
-                            .filter(|part| !part.is_empty())
-                            .collect::<Vec<_>>()
-                            .join(" · ")
-                    }
-                    None => self.l.t("template_default_connection"),
-                };
+                let uses = self.uses_label(shown.connection_id.as_deref(), shown.model.as_deref());
                 json!({
                     "id": template.id,
                     "name": template.name,
@@ -118,15 +115,10 @@ impl TanacodeApp {
     }
 
     /// 編集の画面の中身と、選べる物。
-    fn definition_form(&self, id: Option<&str>) -> Value {
-        let (template, version) = match id {
-            Some(id) => match self.template(id) {
-                Some(template) => (template.clone(), Some(definition_version(template))),
-                None => return json!({ "state": "gone" }),
-            },
-            None => (self.blank_template(store::new_id()), None),
-        };
-        let shown = self.shown_definition(&template);
+    /// `saved` は保存済みの物か（新しい定義の下書きなら、識別子を付けない）。
+    fn definition_form(&self, template: &StoredTemplate, saved: bool) -> Value {
+        let version = saved.then(|| definition_version(template));
+        let shown = self.shown_definition(template);
         let default = self.default_connection();
         let follow = match default {
             Some(profile) => format!(
@@ -171,7 +163,7 @@ impl TanacodeApp {
                 ..shown.clone()
             })
             .collect();
-        let faces = self.definition_faces(bundled.iter().chain([&template]));
+        let faces = self.definition_faces(bundled.iter().chain([template]));
         let mut icons: Vec<String> = bundled
             .iter()
             .filter_map(|look| look.icon.clone())
@@ -226,7 +218,16 @@ impl TanacodeApp {
         if before.is_none() && draft.version.is_some() {
             return json!({ "state": "gone" });
         }
-        let mut after = match self.checked_definition(before.as_ref(), draft) {
+        let name = |name: &str| {
+            if !channel::valid_name(name) {
+                Err(self.l.t("name_invalid"))
+            } else if self.template_name_taken(&draft.id, name) {
+                Err(self.l.t("name_taken"))
+            } else {
+                Ok(())
+            }
+        };
+        let mut after = match self.checked_definition(before.as_ref(), draft, name) {
             Ok(after) => after,
             Err(Refusal { field, reason }) => {
                 return json!({ "state": "refused", "field": field, "reason": reason });
@@ -259,23 +260,52 @@ impl TanacodeApp {
         }
     }
 
-    /// 届いた値を確かめて、定義にします。
+    /// チャンネルのエージェントの設定を、届いた値に変えます。名前は同じチャンネルのメンバーと重ならないこと。
+    /// ほかの検証と、先に変わっていたときの扱いは、定義の保存と同じです。
+    fn save_agent_settings(&mut self, draft: &DefinitionDraft) -> Value {
+        let Some(index) = self.live_agent(&draft.id) else {
+            return json!({ "state": "gone" });
+        };
+        let before = agent_settings(&self.agents[index]);
+        let home = &self.agents[index].channel;
+        let name = |name: &str| self.check_name(name, home, Some(index));
+        let after = match self.checked_definition(Some(&before), draft, name) {
+            Ok(after) => after,
+            Err(Refusal { field, reason }) => {
+                return json!({ "state": "refused", "field": field, "reason": reason });
+            }
+        };
+        if after == self.shown_definition(&before) || after == before {
+            return json!({ "state": "saved" });
+        }
+        let version = definition_version(&before);
+        if draft.version.as_ref() != Some(&version) {
+            return json!({ "state": "conflict", "version": version });
+        }
+        if after.icon != before.icon {
+            let member = Member::Agent(draft.id.clone());
+            self.set_avatar(&member, after.icon.as_deref().and_then(Avatar::from_id));
+        }
+        self.apply_agent_edit(index, &after);
+        json!({ "state": "saved" })
+    }
+
+    /// 届いた値を確かめて、定義にします。`check_name` は、使えない名前の理由を返します。
     fn checked_definition(
         &self,
         before: Option<&StoredTemplate>,
         draft: &DefinitionDraft,
+        check_name: impl Fn(&str) -> Result<(), String>,
     ) -> Result<StoredTemplate, Refusal> {
         let refuse = |field: &'static str, key: &str| Refusal {
             field,
             reason: self.l.t(key),
         };
         let name = draft.name.trim().trim_start_matches('@');
-        if !channel::valid_name(name) {
-            return Err(refuse("name", "name_invalid"));
-        }
-        if self.template_name_taken(&draft.id, name) {
-            return Err(refuse("name", "name_taken"));
-        }
+        check_name(name).map_err(|reason| Refusal {
+            field: "name",
+            reason,
+        })?;
         // アイコンは、同梱の物か、今ついている物だけ（ほかの取り込んだ画像の名前は受けない）。
         let kept = before.and_then(|before| before.icon.as_ref());
         if let Some(icon) = &draft.icon

@@ -3956,7 +3956,7 @@ async fn run_builtin(
         // CLI がこの呼び出しをあきらめた（止めた・落ちた）。
         () = run.decided.closed() => Err(BuiltinRefused {
             at: 0,
-            result: ToolResult::error(NOT_EXECUTED_RESULT),
+            reason: NOT_EXECUTED_RESULT.to_owned(),
             outside: None,
         }),
     };
@@ -3964,7 +3964,7 @@ async fn run_builtin(
     let prepared = match checked {
         Ok(prepared) => prepared,
         Err(refused) => {
-            let reason = refused.result.content.clone();
+            let reason = refused.reason;
             for (index, call) in calls.iter().enumerate() {
                 let (mut result, outside) = if index == refused.at {
                     (ToolResult::error(reason.as_str()), refused.outside.clone())
@@ -4015,7 +4015,8 @@ const BUILTIN_LOST: &str = "結果を受け取る前に、エージェントの�
 struct BuiltinRefused {
     /// 何番目の操作か。
     at: usize,
-    result: ToolResult,
+    /// 断ったわけ。
+    reason: String,
     /// フォルダの外を指していたなら、その先。
     outside: Option<PathBuf>,
 }
@@ -4033,25 +4034,19 @@ async fn check_builtin(
     // （し直した呼び出しで、同じ操作をもう一度聞かないように）。
     let mut used: Vec<PermissionDetail> = Vec::new();
     for (at, call) in calls.iter().enumerate() {
-        let refused = |result: ToolResult, outside: Option<PathBuf>| BuiltinRefused {
+        let refused = |reason: String, outside: Option<PathBuf>| BuiltinRefused {
             at,
-            result,
+            reason,
             outside,
         };
         if in_handoff(env, is_root) {
-            return Err(refused(ToolResult::error(HANDOFF_ONLY_MEMO), None));
+            return Err(refused(HANDOFF_ONLY_MEMO.to_owned(), None));
         }
         if !tool_allowed(env, &call.name) {
-            return Err(refused(
-                ToolResult::error(persona_refusal(&call.name)),
-                None,
-            ));
+            return Err(refused(persona_refusal(&call.name), None));
         }
         if let Some(skill) = env.skill_grants.denies(&call.name, &call.arguments) {
-            return Err(refused(
-                ToolResult::error(skill_refusal(&skill, &call.name)),
-                None,
-            ));
+            return Err(refused(skill_refusal(&skill, &call.name), None));
         }
         let prepared = match tools::prepare_builtin(&call.name, &call.arguments, file_roots(env)) {
             Ok(prepared) => guard_attached(env, prepared).await,
@@ -4059,7 +4054,7 @@ async fn check_builtin(
         };
         let prepared = match prepared {
             Ok(prepared) => prepared.trusting(own_outputs),
-            Err(message) => return Err(refused(ToolResult::error(message), None)),
+            Err(message) => return Err(refused(message, None)),
         };
         let outside = prepared.outside_file().map(Path::to_path_buf);
         let description = call.arguments["description"]
@@ -4086,7 +4081,7 @@ async fn check_builtin(
                         permissions().restore_grant(detail, Duration::ZERO);
                     }
                 }
-                return Err(refused(denied.result, outside));
+                return Err(refused(denied.result.content, outside));
             }
         }
     }
@@ -4095,7 +4090,7 @@ async fn check_builtin(
         if let Err(message) = prepared.still_same() {
             return Err(BuiltinRefused {
                 at,
-                result: ToolResult::error(message),
+                reason: message,
                 outside: None,
             });
         }

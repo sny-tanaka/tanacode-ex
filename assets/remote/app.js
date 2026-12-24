@@ -2355,38 +2355,48 @@
       return node;
     });
   }
+  // Markdown の段 1 つの要素
+  function blockNode(block) {
+    if (block.t === 'pre') return el('pre', 'md-pre', block.text);
+    if (block.t === 'rule') return el('hr', 'md-rule');
+    if (block.t === 'table') {
+      const wrap = el('div', 'md-table');
+      const table = el('table');
+      block.rows.forEach((row, index) => {
+        const line = el('tr');
+        for (const cell of row) {
+          const node = el(index ? 'td' : 'th');
+          node.append(...inlineNodes(cell));
+          line.append(node);
+        }
+        table.append(line);
+      });
+      wrap.append(table);
+      return wrap;
+    }
+    const node = el('div', `md-${block.t}`);
+    if (block.t === 'item') {
+      node.classList.add(`deep-${block.depth}`);
+      const mark = el('span', 'md-mark', 'done' in block ? (block.done ? '☑' : '☐') : block.mark);
+      const inner = el('span', 'md-in');
+      inner.append(...inlineNodes(block.in));
+      node.append(mark, inner);
+    } else node.append(...inlineNodes(block.in));
+    return node;
+  }
   function markdown(text, who) {
     const body = el('div', 'msg-text md');
-    for (const block of Chat.blocks(text, who)) {
-      if (block.t === 'pre') { body.append(el('pre', 'md-pre', block.text)); continue; }
-      if (block.t === 'rule') { body.append(el('hr', 'md-rule')); continue; }
-      if (block.t === 'table') {
-        const wrap = el('div', 'md-table');
-        const table = el('table');
-        block.rows.forEach((row, index) => {
-          const line = el('tr');
-          for (const cell of row) {
-            const node = el(index ? 'td' : 'th');
-            node.append(...inlineNodes(cell));
-            line.append(node);
-          }
-          table.append(line);
-        });
-        wrap.append(table);
-        body.append(wrap);
-        continue;
-      }
-      const node = el('div', `md-${block.t}`);
-      if (block.t === 'item') {
-        node.classList.add(`deep-${block.depth}`);
-        const mark = el('span', 'md-mark', 'done' in block ? (block.done ? '☑' : '☐') : block.mark);
-        const inner = el('span', 'md-in');
-        inner.append(...inlineNodes(block.in));
-        node.append(mark, inner);
-      } else node.append(...inlineNodes(block.in));
-      body.append(node);
-    }
+    body.append(...Chat.blocks(text, who).map(blockNode));
     return body;
+  }
+  // 書いている途中の返事: 変わった段から後ろだけを作り直す（読み終えた段の、選んでいる字と押している所が消えない）
+  function growMarkdown(body, before, after, who) {
+    const old = Chat.blocks(before, who).map((block) => JSON.stringify(block));
+    const blocks = Chat.blocks(after, who);
+    let same = 0;
+    while (same < old.length && same < blocks.length && old[same] === JSON.stringify(blocks[same])) same += 1;
+    while (body.childNodes.length > same) body.lastChild.remove();
+    body.append(...blocks.slice(same).map(blockNode));
   }
 
   // 投稿に添えた画像。見える所に来たら 1 枚ずつ頼む（伝文の数の上限に当たらないよう、間をあける）。高さは先に決めておく
@@ -2720,10 +2730,11 @@
   let seenUpTo = null;
   function arranged(c) {
     if (!c.kind) {
-      const items = c.items.map((entry) => translated(entry));
-      // 返事を書いている途中の行は、書き終えたら作り直す（伸びた文には、パスのリンクが付かないため）
+      // 「字を選ぶ」の間の返事は、選んだ所を文の位置で引用できるように、Markdown を解かずに出す
+      const items = c.items.map((entry) => translated(picking && entry.kind === 'assistant' && entry.row === pickedFrom ? { ...entry, raw: true } : entry));
+      // 返事を書いている途中の行は、書き終えたら作り直す（図を描くため）
       const last = items[items.length - 1];
-      if (c.busy && last && last.kind === 'assistant' && last.text.includes('/')) items[items.length - 1] = { ...last, live: true };
+      if (c.busy && last && last.kind === 'assistant') items[items.length - 1] = { ...last, live: true };
       return Chat.arrangeDirect(items);
     }
     if (c.kind === 'view') return c.key === 'view:inbox' && unreadOnly ? c.items.filter((entry) => entry.unread) : c.items;
@@ -2789,9 +2800,13 @@
       case 'assistant': {
         const { node, main } = said(entry, conversation.key, conversation.name, entry.label);
         // ファイルのパスは、押すと開ける
-        const text = el('div', 'msg-text');
         pathOwner = conversation.key;
-        text.append(...textNodes(entry.text));
+        let text;
+        if (entry.raw) {
+          text = el('div', 'msg-text');
+          text.append(...textNodes(entry.text));
+        // 書いている途中の返事の図は、書き終えてから描く
+        } else text = entry.live ? markdown(entry.text, whoNow()) : previewOf(entry.text, conversation.key);
         pathOwner = null;
         main.append(text);
         if (entry.translation) main.append(translationBox(entry));
@@ -3022,7 +3037,11 @@
     if (!holder) return false;
     const last = holder.lastChild;
     const added = after.slice(before.length);
-    if (last && last.nodeType === Node.TEXT_NODE) last.appendData(added);
+    if (holder.classList.contains('md')) {
+      pathOwner = conversation.key;
+      growMarkdown(holder, before, after, whoNow());
+      pathOwner = null;
+    } else if (last && last.nodeType === Node.TEXT_NODE) last.appendData(added);
     else holder.append(added);
     // 行の操作のボタンの名前は、名前に使う長さに届くまで、伸びた文に合わせる
     const menu = prev.node.querySelector('.row-button');
@@ -4475,6 +4494,11 @@
   function startPicking({ entry, node }, inset) {
     setPicking(true);
     pickedFrom = entry.row;
+    // 返事は、Markdown を解かない形に作り直してから選ぶ
+    if (entry.kind === 'assistant') {
+      render();
+      node = (rowNamed(entry.row) || { node }).node;
+    }
     const was = placeNow();
     hold();
     drawPicking();
@@ -4499,6 +4523,7 @@
     aim.drop();
     window.getSelection().removeAllRanges();
     drawPicking();
+    render();
     // 畳んでいたなら、始める前の場所へ戻す（どこへ戻すか・一番下へ動くかは Press.holding が決める。一番下へは unhold が動かす）
     if (holding.folded()) {
       const y = holding.unfold(window.innerWidth);
@@ -4550,8 +4575,10 @@
     for (const { entry, node } of shell.entries.values()) {
       const holder = entry.row && node.querySelector('.msg-text');
       if (!holder || !range.intersectsNode(holder)) continue;
-      const from = offsetIn(holder, range.startContainer, range.startOffset);
-      const to = offsetIn(holder, range.endContainer, range.endOffset);
+      // Markdown を解いて出している返事は、字の位置が文と合わないので、行の全体とみなす
+      const solved = holder.classList.contains('md');
+      const from = solved ? 0 : offsetIn(holder, range.startContainer, range.startOffset);
+      const to = solved ? entry.text.length : offsetIn(holder, range.endContainer, range.endOffset);
       if (entry.text.slice(from, to).trim()) rows.push({ row: entry.row, node, text: entry.text, from, to });
     }
     if (!rows.length) return null;
@@ -5496,34 +5523,39 @@
   // Markdown のプレビュー。mermaid の図は Mac が絵にする（描き終わるまで聞き直す）
   const DIAGRAM_POLL_MS = 700;
   const diagrams = new Map();
-  function previewOf(text) {
+  function previewOf(text, key) {
     const node = markdown(text, whoNow());
     const sources = Chat.blocks(text, whoNow()).filter((block) => block.t === 'pre').map((block) => (block.lang === 'mermaid' ? block.text : ''));
-    [...node.querySelectorAll('.md-pre')].forEach((pre, index) => { if (sources[index]) pre.replaceWith(diagram(sources[index], pre)); });
+    [...node.querySelectorAll('.md-pre')].forEach((pre, index) => { if (sources[index]) pre.replaceWith(diagram(sources[index], pre, key)); });
     return node;
   }
-  function diagram(source, pre) {
-    const shown = diagrams.get(source);
-    if (shown && shown.image) {
-      const image = el('img', 'image-view diagram');
-      image.alt = source;
-      image.src = shown.image;
-      return image;
-    }
+  // 図 1 つ。描けるまでは元の文を出し、届いたらその場で差し替える
+  function diagram(source, pre, key = file.key) {
     const box = el('div', 'diagram-wait');
-    box.append(pre.cloneNode(true), el('p', shown && shown.error ? 'field-error' : 'field-note', shown && shown.error ? shown.error : M.diagram_loading));
-    if (!shown) {
+    box.dataset.source = source;
+    fillDiagram(box, source, pre.cloneNode(true));
+    if (!diagrams.has(source)) {
       diagrams.set(source, {});
-      loadDiagram(file.key, source);
+      // 画面に付いてから頼む（待つ間に画面を離れたら、頼み直さない）
+      setTimeout(() => loadDiagram(key, source), 0);
     }
     return box;
   }
+  function fillDiagram(box, source, pre) {
+    const { image, error } = diagrams.get(source) || {};
+    if (!image) return box.replaceChildren(pre, el('p', error ? 'field-error' : 'field-note', error || M.diagram_loading));
+    const shown = el('img', 'image-view diagram');
+    shown.alt = source;
+    shown.src = image;
+    return box.replaceChildren(shown);
+  }
+  const waitingFor = (source) => [...document.querySelectorAll('.diagram-wait')].filter((box) => box.dataset.source === source);
   async function loadDiagram(key, source) {
     let made = {};
     try {
       const value = await call('code_diagram', { agent: key, source });
       if (value.state === 'loading') {
-        if (inFiles()) setTimeout(() => loadDiagram(key, source), DIAGRAM_POLL_MS);
+        if (waitingFor(source).length) setTimeout(() => loadDiagram(key, source), DIAGRAM_POLL_MS);
         else diagrams.delete(source);
         return;
       }
@@ -5533,7 +5565,7 @@
       made = { error: failure(error) };
     }
     diagrams.set(source, made);
-    if (inFiles() && file && file.preview) render();
+    for (const box of waitingFor(source)) fillDiagram(box, source, box.firstChild);
   }
   const MARKDOWN = /\.(md|markdown|mdx)$/i;
   // 選んだ行へのコメントの欄（画面の下に留める）

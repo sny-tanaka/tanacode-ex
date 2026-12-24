@@ -289,6 +289,7 @@ impl TanacodeApp {
             "members": members,
             "working": busy,
             "asks": asks,
+            "scheduled": self.phone_scheduled_posts(index, root),
         })
     }
 
@@ -328,6 +329,16 @@ impl TanacodeApp {
         }
         if self.saved.is_open(&post.id) {
             item["saved"] = json!(true);
+        }
+        if let Some(at) = self
+            .saved
+            .get(&post.id)
+            .and_then(|item| item.pending_remind())
+        {
+            item["remind"] = json!(at);
+        }
+        if let Some(name) = self.thread_names.get(&post.id) {
+            item["thread_name"] = json!(name);
         }
         if !post.reactions.is_empty() {
             item["stamps"] = post
@@ -554,14 +565,10 @@ impl TanacodeApp {
         self.phone_view(&PhonePlace::Inbox, all.len() > depth, &items)
     }
 
-    /// 後で見る投稿の一覧（済みにした物は出さない）。
+    /// 後で見る投稿の一覧（完了にした物は最後）。
     fn phone_later(&self, depth: usize) -> Conversation {
-        let open: Vec<_> = self
-            .saved
-            .ordered()
-            .into_iter()
-            .filter(|item| item.done_at.is_none())
-            .collect();
+        // 完了にした物は下に続く（`ordered`）。
+        let open = self.saved.ordered();
         for channel in self
             .channels
             .iter()
@@ -587,6 +594,8 @@ impl TanacodeApp {
                     "kind": "news",
                     "row": item.post,
                     "what": "later",
+                    "done": item.done_at.is_some(),
+                    "remind": item.pending_remind(),
                     "open": PhonePlace::of(&item.channel, Some(root.unwrap_or(&item.post))).key(),
                     "post": item.post,
                     "where": self.place_of(index, root),
@@ -884,6 +893,44 @@ impl TanacodeApp {
                 done()
             }
             PostDeed::Text => json!({ "state": "text", "text": text }),
+            PostDeed::Quote { pick } => self.quote_post_for_phone(index, post, *pick),
+            PostDeed::Remind { at } => {
+                let now = store::now_secs();
+                if at.is_some_and(|at| at <= now) {
+                    return refused(self.l.t("schedule_past"));
+                }
+                let channel = self.channels[index].id.clone();
+                match at {
+                    Some(at) => self.saved.remind(post, &channel, *at, now),
+                    None => self.saved.cancel_remind(post),
+                }
+                self.save_saved();
+                done()
+            }
+            PostDeed::Done { on } => {
+                if self.saved.get(post).is_none() {
+                    return gone();
+                }
+                let (channel, now) = (self.channels[index].id.clone(), store::now_secs());
+                if *on {
+                    self.saved.done(post, now);
+                } else {
+                    // 完了を外して戻す（知らせる時刻は残る）。
+                    self.saved.save(post, &channel, now);
+                }
+                self.save_saved();
+                done()
+            }
+            PostDeed::ThreadName { name } => {
+                if root.is_some() {
+                    return gone();
+                }
+                if self.name_thread(index, post, name) {
+                    done()
+                } else {
+                    refused(self.l.t("save_failed"))
+                }
+            }
             PostDeed::Permission { id, reply } => {
                 let Some(card) = self.waiting_card(index, post, id) else {
                     return gone();

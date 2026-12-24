@@ -575,6 +575,36 @@ fn list_dir(dir: &Path) -> Result<Done, Failure> {
     Ok(Done::read(json!({ "entries": entries })))
 }
 
+/// 本文の中のパスを調べる頼みの種類。
+pub(crate) const FIND_CALL: &str = "find_files";
+/// 1 度に調べるパスの数。
+const MAX_FIND: usize = 100;
+
+/// 本文の中のパスらしい字の並び（頼みの `paths`）のうち、実在するファイルを返します（Mac の本文のリンクと同じ決まり）。
+/// 返す `path` は、作業フォルダの中なら相対パス、ほかは絶対パスです。
+pub(crate) fn find_files(workspace: &Workspace, message: &Value) -> Result<Value, Failure> {
+    let texts = message["paths"]
+        .as_array()
+        .filter(|paths| paths.len() <= MAX_FIND)
+        .ok_or(Failure::BadRequest)?;
+    let resolver = crate::file_links::Resolver::new(
+        Some(workspace.root.clone()),
+        workspace.added.clone(),
+        std::env::var_os("HOME").map(PathBuf::from),
+    );
+    let found: Vec<Value> = texts
+        .iter()
+        .filter_map(|text| {
+            let text = text.as_str().filter(|text| text.len() <= MAX_PATH)?;
+            let (path, line) = crate::file_links::path_of_code(text)?;
+            let path = resolver.resolve(&path)?;
+            let shown = path.strip_prefix(&workspace.root).unwrap_or(&path);
+            Some(json!({ "text": text, "path": shown.to_string_lossy(), "line": line }))
+        })
+        .collect();
+    Ok(json!({ "found": found }))
+}
+
 /// ファイルを読みます（エディタと同じ決め。文字は 2 MB まで、UTF-8 でなければ文字でない、画像は画像）。
 fn read_file(path: &Path) -> Result<Done, Failure> {
     let meta = std::fs::metadata(path).map_err(|error| Failure::of_io(&error))?;
@@ -1320,5 +1350,28 @@ mod tests {
         std::fs::write(&file, "22").unwrap();
         let after = Stamp::of(&std::fs::metadata(&file).unwrap());
         assert_ne!(before, after);
+    }
+
+    #[test]
+    fn 本文のパスは_実在するファイルだけを_作業フォルダからの場所で返す() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/tax.ts"), "x").unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let other = outside.path().join("a.md");
+        std::fs::write(&other, "x").unwrap();
+        let workspace = Workspace::at(dir.path());
+        let other = other.to_str().unwrap();
+        let asked =
+            json!({ "paths": ["src/tax.ts:12", "src/none.ts", "../a.md", "and/or", other] });
+        assert_eq!(
+            find_files(&workspace, &asked).unwrap()["found"],
+            json!([
+                { "text": "src/tax.ts:12", "path": "src/tax.ts", "line": 12 },
+                { "text": other, "path": other, "line": null },
+            ])
+        );
+        let many = json!({ "paths": vec!["a/b.ts"; MAX_FIND + 1] });
+        assert_eq!(find_files(&workspace, &many), Err(Failure::BadRequest));
     }
 }

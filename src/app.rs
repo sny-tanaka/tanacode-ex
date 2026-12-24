@@ -25229,6 +25229,7 @@ impl TanacodeApp {
         }
         // アーカイブしたチャンネルの数は、数えていなければここで数えておく（`remote_snapshot` が一覧に入れる）。
         self.archived_channel_count();
+        self.refresh_phone_schedules();
         // スマホが開いた会話は、外していたら読み、すぐ出す（読むまでは、その会話を出さずに待たせる。`Snapshot::pending`）。
         // スマホが会話を開くと待ち受けが画面を起こすので、定期の描き直しを待たない。読めなかった会話は読み直さず、
         // スマホには読めなかったことを出す（`remote_snapshot`）。
@@ -25357,6 +25358,7 @@ impl TanacodeApp {
             Command::Ask(request) => self.answer_ask_request(&request),
             Command::Agent(request) => self.answer_agent_request(&request),
             Command::Channel(request) => self.answer_channel_request(&request),
+            Command::Schedule(request) => self.answer_schedule_request(&request),
             Command::Permission { agent, id, reply } => {
                 let Some(index) = find(&self.agents, &agent) else {
                     return;
@@ -25785,6 +25787,7 @@ impl TanacodeApp {
             "permission": permission,
             "question": question,
             "asks": self.phone_asks(agent),
+            "scheduled": self.phone_scheduled_messages(&agent.key),
         });
         if let (Some(index), Some(head)) = (self.agent_index(&agent.key), head.as_object_mut())
             && let serde_json::Value::Object(queue) = self.queue_for_phone(index)
@@ -60747,6 +60750,146 @@ mod tests {
     }
 
     #[test]
+    fn スマホから投稿を予約し_時刻の変更と取り消しができる() {
+        use serde_json::json;
+        let dir = workspace();
+        let mut app = empty_app(false, dir.path());
+        let place = format!("channel:{}", app.channels[0].id);
+        let (mine, _) = app.publish(0, Member::User, "元の投稿".to_owned(), None, 0.0);
+        let quoted = phone_post_call(&mut app, "post_quote", &place, &mine, json!({}));
+        assert_eq!(
+            (&quoted["state"], &quoted["quote"]["id"]),
+            (&json!("quoted"), &json!(mine))
+        );
+        let now = store::now_secs();
+        let add = |at: u64| json!({ "kind": "schedule_add", "agent": place, "text": "明日の確認", "quote": mine, "at": at });
+        assert_eq!(phone_screen(&mut app, add(now - 1))["state"], "refused");
+        assert_eq!(phone_screen(&mut app, add(now + 600))["state"], "done");
+        phone_opens(&app, &place);
+        app.sync_remote_app(1.0);
+        let shown = remote_conversation_json(&app, &place);
+        let row = shown["scheduled"][0].clone();
+        assert_eq!(
+            (&row["text"], &row["at"], &row["quote"]),
+            (&json!("明日の確認"), &json!(now + 600), &json!(true))
+        );
+        // ほかの場所からは触れない
+        let deed = |kind: &str, place: &str, at: Option<u64>| json!({ "kind": kind, "agent": place, "scheduled": row["id"], "at": at });
+        let other = format!("thread:{}:{mine}", app.channels[0].id);
+        assert_eq!(
+            phone_screen(&mut app, deed("schedule_cancel", &other, None))["state"],
+            "gone"
+        );
+        let moved = phone_screen(&mut app, deed("schedule_move", &place, Some(now + 900)));
+        assert_eq!(moved["state"], "done");
+        assert_eq!(app.scheduled.posts(None)[0].at, now + 900);
+        // 中身を受け取っても予約は残り、取り消すと消える
+        let taken = phone_screen(&mut app, deed("schedule_take", &place, None));
+        assert_eq!(
+            (&taken["text"], &taken["quote"]["id"]),
+            (&json!("明日の確認"), &json!(mine))
+        );
+        assert_eq!(app.scheduled.posts(None).len(), 1);
+        for state in ["done", "gone"] {
+            let answer = phone_screen(&mut app, deed("schedule_cancel", &place, None));
+            assert_eq!(answer["state"], state);
+        }
+        assert!(app.scheduled.posts(None).is_empty());
+        // 今すぐ送信すると、次の見回りで投稿する
+        phone_screen(&mut app, add(now + 600));
+        let id = app.scheduled.posts(None)[0].id.clone();
+        let send = json!({ "kind": "schedule_now", "agent": place, "scheduled": id });
+        assert_eq!(phone_screen(&mut app, send)["state"], "done");
+        app.scheduled_posts_tick(store::now_secs(), 2.0);
+        assert!(app.scheduled.posts(None).is_empty());
+        assert_eq!(
+            app.channels[0].posts.iter().last().unwrap().text,
+            "明日の確認"
+        );
+    }
+
+    #[test]
+    fn スマホからエージェントに予約を入れ_自分の予約だけ文を戻せる() {
+        use serde_json::json;
+        let dir = workspace();
+        let mut app = empty_app(false, dir.path());
+        let key = app.agents[0].key.clone();
+        let now = store::now_secs();
+        let add = json!({ "kind": "schedule_add", "agent": key, "text": "テストを実行して", "at": now + 600 });
+        assert_eq!(phone_screen(&mut app, add)["state"], "done");
+        app.scheduled
+            .add(&key, "続き", now + 700, By::Agent, now)
+            .unwrap();
+        phone_opens(&app, &key);
+        app.sync_remote_app(1.0);
+        let shown = remote_conversation_json(&app, &key);
+        let rows = shown["scheduled"].as_array().unwrap().clone();
+        assert_eq!(
+            rows.iter()
+                .map(|row| row["mine"].clone())
+                .collect::<Vec<_>>(),
+            [json!(true), json!(false)]
+        );
+        assert_eq!(rows[1]["by"], app.l.t("schedule_by_agent"));
+        let mut deed = |kind: &str, row: &serde_json::Value| {
+            let message = json!({ "kind": kind, "agent": key, "scheduled": row["id"] });
+            phone_screen(&mut app, message)
+        };
+        assert_eq!(deed("schedule_take", &rows[0])["text"], "テストを実行して");
+        assert_eq!(deed("schedule_take", &rows[1])["state"], "gone");
+        for row in &rows {
+            assert_eq!(deed("schedule_cancel", row)["state"], "done");
+        }
+        assert!(app.scheduled.list(Some(&key)).is_empty());
+    }
+
+    #[test]
+    fn スマホから_後で見る投稿の通知と完了と_スレッドの名前を変えられる() {
+        use serde_json::json;
+        let dir = workspace();
+        let mut app = empty_app(false, dir.path());
+        let channel = app.channels[0].id.clone();
+        let place = format!("channel:{channel}");
+        let (post, _) = app.publish(0, Member::User, "確認する".to_owned(), None, 0.0);
+        let now = store::now_secs();
+        let mut deed = |app: &mut TanacodeApp, kind: &str, more| {
+            phone_post_call(app, kind, &place, &post, more)["state"].clone()
+        };
+        // 「後で見る」に入れていない物は、完了にできない
+        assert_eq!(deed(&mut app, "post_done", json!({ "on": true })), "gone");
+        assert_eq!(
+            deed(&mut app, "post_remind", json!({ "at": now })),
+            "refused"
+        );
+        assert_eq!(
+            deed(&mut app, "post_remind", json!({ "at": now + 600 })),
+            "done"
+        );
+        let later = |app: &mut TanacodeApp, now: f64| {
+            phone_opens(app, "view:later");
+            app.sync_remote_app(now);
+            remote_conversation_json(app, "view:later")["items"][0].clone()
+        };
+        let row = later(&mut app, 1.0);
+        assert_eq!(
+            (&row["remind"], &row["done"]),
+            (&json!(now + 600), &json!(false))
+        );
+        assert_eq!(deed(&mut app, "post_remind", json!({ "at": null })), "done");
+        assert_eq!(deed(&mut app, "post_done", json!({ "on": true })), "done");
+        assert!(!app.saved.is_open(&post));
+        assert_eq!(later(&mut app, 20.0)["done"], true);
+        assert_eq!(deed(&mut app, "post_done", json!({ "on": false })), "done");
+        assert!(app.saved.is_open(&post));
+
+        for (name, kept) in [("  請求書  ", Some("請求書")), ("", None)] {
+            let answer = deed(&mut app, "post_thread_name", json!({ "name": name }));
+            assert_eq!(answer, "done");
+            assert_eq!(app.thread_names.get(&post), kept);
+        }
+    }
+
+    #[test]
     fn スマホからチャンネルを作成と編集でき_アーカイブして復元できる() {
         use serde_json::json;
         // 作業フォルダはホームの中だけを受けるので、ホームの中に作る
@@ -68737,6 +68880,10 @@ mod phone_channels;
 /// スマホからのエージェント定義の一覧・追加・編集。
 #[path = "phone_definitions.rs"]
 mod phone_definitions;
+
+/// スマホからの予約投稿と予約送信。
+#[path = "phone_schedule.rs"]
+mod phone_schedule;
 
 /// スマホからのチャンネルの操作（作成・編集・アーカイブと復元）。
 #[path = "phone_channel_edit.rs"]

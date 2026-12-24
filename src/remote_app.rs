@@ -541,6 +541,14 @@ pub(crate) enum PostDeed {
     Save { on: bool },
     /// 切っていない全文をもらう。
     Text,
+    /// 引用する前に確かめる（入力欄の上に出す中身をもらう）。
+    Quote { pick: Pick },
+    /// 「後で見る」に入れて、`at`（UNIX 秒）に知らせる。`None` なら、知らせる時刻だけを取り消す。
+    Remind { at: Option<u64> },
+    /// 「後で見る」を完了にする・未完了に戻す。
+    Done { on: bool },
+    /// スレッドの名前を変える（空なら名前を消す）。
+    ThreadName { name: String },
     /// カードの実行許可に答える（`id` は見えていたカードの印）。
     Permission { id: String, reply: PermissionReply },
     /// カードの質問に答える（`answers` が `None` なら、答えずに閉じる）。
@@ -599,6 +607,24 @@ pub(crate) fn parse_post_request(message: &Value) -> Option<PostRequest> {
             on: message["on"].as_bool()?,
         },
         "text" => PostDeed::Text,
+        "quote" => PostDeed::Quote {
+            pick: Pick::from_message(message),
+        },
+        "remind" => PostDeed::Remind {
+            at: match &message["at"] {
+                Value::Null => None,
+                at => Some(at.as_u64()?),
+            },
+        },
+        "done" => PostDeed::Done {
+            on: message["on"].as_bool()?,
+        },
+        "thread_name" => PostDeed::ThreadName {
+            name: message["name"]
+                .as_str()
+                .filter(|name| name.len() <= MAX_DEFINITION_FIELD)?
+                .to_owned(),
+        },
         // `id` は頼みの番号の欄なので、カードの印は `card` で受ける。
         "permission" => PostDeed::Permission {
             id: short("card")?,
@@ -926,6 +952,72 @@ pub(crate) fn parse_channel_request(message: &Value) -> Option<ChannelRequest> {
     })
 }
 
+/// 予約への、スマホからの操作（チャンネル・スレッドへの投稿と、エージェントへの依頼）。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ScheduleDeed {
+    /// `at`（UNIX 秒）に送る。
+    Add { request: Box<PhoneRequest>, at: u64 },
+    /// 時刻を待たずに送る。
+    Now { id: String },
+    /// 時刻を変える。
+    Move { id: String, at: u64 },
+    /// 取り消す前に、入力欄に戻す文・添付・引用をもらう（自分の予約だけ。予約は残す）。
+    Take { id: String },
+    /// 取り消す。
+    Cancel { id: String },
+}
+
+/// 予約の操作の依頼（`{type:call, kind:schedule_add など, agent: 場所かエージェントの鍵, …}`）。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ScheduleRequest {
+    pub place: String,
+    pub deed: ScheduleDeed,
+    pub answer: Answer<Value>,
+}
+
+impl ScheduleRequest {
+    /// 添付を置き場 `store` から開いて見分けます（中身を読むので、画面の外の糸で呼ぶ）。
+    pub(crate) fn open_files(mut self, store: Option<&std::path::Path>) -> Self {
+        if let ScheduleDeed::Add { request, .. } = &mut self.deed {
+            **request = std::mem::take(&mut **request).open_files(store);
+        }
+        self
+    }
+}
+
+/// 予約の操作の依頼の種類の頭。
+const SCHEDULE_CALL: &str = "schedule_";
+
+/// 予約の操作の依頼を読む（形が違えば `None`）。
+pub(crate) fn parse_schedule_request(message: &Value) -> Option<ScheduleRequest> {
+    let id = || {
+        message["scheduled"]
+            .as_str()
+            .filter(|id| crate::store::valid_id(id))
+            .map(str::to_owned)
+    };
+    let at = || message["at"].as_u64();
+    let deed = match message["kind"].as_str()?.strip_prefix(SCHEDULE_CALL)? {
+        "add" => ScheduleDeed::Add {
+            request: Box::new(parse_request(message)?),
+            at: at()?,
+        },
+        "now" => ScheduleDeed::Now { id: id()? },
+        "move" => ScheduleDeed::Move {
+            id: id()?,
+            at: at()?,
+        },
+        "take" => ScheduleDeed::Take { id: id()? },
+        "cancel" => ScheduleDeed::Cancel { id: id()? },
+        _ => return None,
+    };
+    Some(ScheduleRequest {
+        place: agent_of(message)?,
+        deed,
+        answer: Answer::default(),
+    })
+}
+
 /// エージェントへの、スマホからの操作。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum AgentDeed {
@@ -967,9 +1059,15 @@ pub(crate) fn parse_agent_request(message: &Value) -> Option<AgentRequest> {
 
 /// 頼みが、Mac の画面が返事をする種類（メンバー・エージェント・人を待っている頼み）か。
 pub(crate) fn is_screen_call(kind: &str) -> bool {
-    [MEMBER_CALL, AGENT_CALL, ASK_CALL, CHANNEL_CALL]
-        .iter()
-        .any(|head| kind.starts_with(head))
+    [
+        MEMBER_CALL,
+        AGENT_CALL,
+        ASK_CALL,
+        CHANNEL_CALL,
+        SCHEDULE_CALL,
+    ]
+    .iter()
+    .any(|head| kind.starts_with(head))
 }
 
 /// Mac の画面が返事をする頼みを読み、返事の宛先を付けて `Command` にする（形が違えば `None`）。
@@ -981,6 +1079,9 @@ pub(crate) fn parse_screen_command(message: &Value, answer: Answer<Value>) -> Op
     } else if kind.starts_with(AGENT_CALL) {
         let request = parse_agent_request(message)?;
         Some(Command::Agent(AgentRequest { answer, ..request }))
+    } else if kind.starts_with(SCHEDULE_CALL) {
+        let request = parse_schedule_request(message)?;
+        Some(Command::Schedule(ScheduleRequest { answer, ..request }))
     } else if kind.starts_with(CHANNEL_CALL) {
         let request = parse_channel_request(message)?;
         Some(Command::Channel(ChannelRequest { answer, ..request }))
@@ -1106,6 +1207,7 @@ pub(crate) enum Command {
     Ask(AskRequest),
     Agent(AgentRequest),
     Channel(ChannelRequest),
+    Schedule(ScheduleRequest),
     Permission {
         agent: String,
         id: String,

@@ -81,7 +81,7 @@ const APP_CSS: &str = include_str!("../assets/remote/app.css");
 const APP_SERVICE_WORKER: &str = include_str!("../assets/remote/sw.js");
 
 /// スマホの画面の文言の鍵（ロケールの `remote_app_` の後ろ）。画面のスクリプトでも同じ名前で引く。
-const APP_MESSAGE_KEYS: [&str; 201] = [
+const APP_MESSAGE_KEYS: [&str; 208] = [
     "row_menu",
     "row_copy",
     "row_copied",
@@ -288,10 +288,18 @@ const APP_MESSAGE_KEYS: [&str; 201] = [
     "push_denied_tip",
     "push_unsupported",
     "push_unsupported_tip",
+    "drafts_lead",
+    "drafts_confirm",
+    "saved_menu",
+    "when_label",
+    "schedule_menu",
+    "schedule_gone",
+    "schedule_unsure",
 ];
 
 /// スマホの画面で使うアイコン（画面のスクリプトの中の名前と、Mac と同じ線画）。
-const APP_ICONS: [(&str, Icon); 55] = [
+const APP_ICONS: [(&str, Icon); 56] = [
+    ("clock", Icon::Schedule),
     ("archive", Icon::Archive),
     ("unarchive", Icon::Unarchive),
     ("mcp", Icon::Mcp),
@@ -352,7 +360,7 @@ const APP_ICONS: [(&str, Icon); 55] = [
 const APP_ICON_SIZE: IconSize = IconSize::Medium;
 
 /// スマホの画面で、Mac の画面と同じ文をそのまま使う文言の鍵（ロケールの鍵のまま。画面のスクリプトでも同じ名前で引く）。
-const APP_SHARED_KEYS: [&str; 129] = [
+const APP_SHARED_KEYS: [&str; 161] = [
     // エージェント定義の欄（Mac のダイアログと同じ文）
     "profile_icon",
     "avatar_template",
@@ -490,6 +498,38 @@ const APP_SHARED_KEYS: [&str; 129] = [
     "terminal_new",
     "terminal_empty",
     "terminal_exited",
+    "drafts",
+    "drafts_discard",
+    "drafts_empty",
+    "saved_remind",
+    "saved_remind_note",
+    "saved_remind_custom_set",
+    "saved_remind_cancel",
+    "saved_done",
+    "saved_undo",
+    "saved_done_note",
+    "thread_name_set",
+    "thread_name_change",
+    "thread_name_hint",
+    "inbox_unread",
+    "inbox_all",
+    "inbox_empty_unread",
+    "schedule_send",
+    "schedule_in_30_minutes",
+    "schedule_in_1_hour",
+    "schedule_tomorrow_morning",
+    "schedule_next_monday_morning",
+    "schedule_past",
+    "schedule_set",
+    "schedule_added",
+    "schedule_post_added",
+    "schedule_posts_title",
+    "schedule_list_title",
+    "schedule_missed_short",
+    "schedule_post_images",
+    "schedule_send_now",
+    "schedule_move",
+    "schedule_cancel",
 ];
 
 /// 画面の文言の鍵（ロケールの `remote_login_` の後ろ）と、画面のスクリプトの中の名前。
@@ -1954,7 +1994,7 @@ async fn answer(
     }
     // メンバー・エージェントの操作と、人を待っている頼みへの答え。Mac の画面が確かめて、返事をするまで待つ
     if crate::remote_app::is_screen_call(kind) {
-        let reply = match answer_screen(shared, message).await {
+        let reply = match answer_screen(shared, current, message).await {
             Ok(value) => contents::reply_ok(id, &value),
             Err(failure) => contents::reply_error(id, failure, None),
         };
@@ -2036,6 +2076,23 @@ async fn answer(
                 refused.change.map(|change| (agent, change)),
             ),
         };
+    }
+    if kind == contents::FIND_CALL {
+        let workspace = message["agent"]
+            .as_str()
+            .and_then(|agent| current.workspaces.get(agent))
+            .cloned();
+        let message = message.clone();
+        let found = tokio::task::spawn_blocking(move || {
+            contents::find_files(&workspace.ok_or(Failure::NoWorkspace)?, &message)
+        })
+        .await
+        .unwrap_or(Err(Failure::Failed));
+        let reply = match found {
+            Ok(value) => contents::reply_ok(id, &value),
+            Err(failure) => contents::reply_error(id, failure, None),
+        };
+        return (reply, None);
     }
     let call = match contents::parse_call(message) {
         Ok(call) => call,
@@ -2141,12 +2198,23 @@ async fn answer_definition(
 /// Mac の画面が返事をする頼みを渡し、返事を待ちます。
 async fn answer_screen(
     shared: &Shared,
+    current: &Snapshot,
     message: &Value,
 ) -> Result<Value, crate::remote_contents::Failure> {
     use crate::remote_app::{Answer, parse_screen_command};
     use crate::remote_contents::Failure;
     let (sender, value) = tokio::sync::oneshot::channel();
-    let command = parse_screen_command(message, Answer::to(sender)).ok_or(Failure::BadRequest)?;
+    let mut command =
+        parse_screen_command(message, Answer::to(sender)).ok_or(Failure::BadRequest)?;
+    // 予約に添えたファイルは、画面を待たせないよう、ここで開いて見分けてから渡す
+    if let crate::remote_app::Command::Schedule(request) = command {
+        let store = current.attached_files.clone();
+        command = tokio::task::spawn_blocking(move || {
+            crate::remote_app::Command::Schedule(request.open_files(store.as_deref()))
+        })
+        .await
+        .map_err(|_| Failure::Failed)?;
+    }
     shared
         .link
         .commands

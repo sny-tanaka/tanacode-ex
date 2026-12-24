@@ -57,6 +57,10 @@ const MAX_MESSAGES_PER_10S: u32 = 60;
 const CLOSE_TOO_BIG: u16 = 1009;
 /// つないでから券を示すまでの時間。
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+/// スマホが開いたチャンネルやスレッドが Mac の写しに入るのを待つ時間の上限。ふつうは次のフレームで入る。
+/// Mac の画面が止まっていても、伝文を受け取れないままにしないための上限（決めた値）。
+const PLACE_WAIT: Duration = Duration::from_secs(3);
+
 /// セッションが生きているかを確かめる間隔。
 const ALIVE_CHECK: Duration = Duration::from_secs(10);
 
@@ -1431,6 +1435,8 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String)
     });
     let mut window = tokio::time::Instant::now();
     let mut received = 0u32;
+    // 開いたチャンネルやスレッドが Mac の写し（`Snapshot`）に入るまで、続きの伝文を受け取らずに待つ期限
+    let mut place_deadline = tokio::time::Instant::now();
     loop {
         // 見張りが要るのに付いていなければ、付け直しを決める（付いていれば試した回数を戻す）
         let missing = visible
@@ -1538,12 +1544,21 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String)
                 sent_conversation = Some((key.clone(), conversation));
             }
         }
+        // チャンネルとスレッドの作業フォルダやターミナルは、スマホが開いている間だけ写しに入る。つなぎ直した直後は
+        // まだ入っていないので、入る前に続きの伝文（ターミナルを見る・ファイルを読むなど）を扱うと、場所が無い物として
+        // 捨ててしまう。伝文は届いた順に扱うので、受け取るのを待てば順番も変わらない
+        let place_missing = opened
+            .as_deref()
+            .is_some_and(|key| current.lacks_posts(key))
+            && tokio::time::Instant::now() < place_deadline;
         tokio::select! {
             changed = snapshot.changed() => {
                 if changed.is_err() {
                     return close(&mut socket, 1001).await;
                 }
             }
+            // 期限が来たら、写しに無いまま受け取りを再開する（上で判定し直す）
+            _ = tokio::time::sleep_until(place_deadline), if place_missing => {}
             Some(reply) = answered_rx.recv() => {
                 if socket.send(Message::Text(reply.into())).await.is_err() {
                     return;
@@ -1734,7 +1749,7 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String)
                     return close(&mut socket, 4401).await;
                 }
             }
-            message = socket.recv() => {
+            message = socket.recv(), if !place_missing => {
                 let message = match message {
                     Some(Ok(message)) => message,
                     // 伝文が上限より大きければ、閉じる印（1009）を送ってから切る。ほかの読めなさ（切れた）は、そのまま終える
@@ -1958,6 +1973,7 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String)
                     // 同じ場所で出す投稿の数だけを増やしたとき（`depth`）は、前に送った物との差分のまま続ける
                     if opened != before {
                         sent_conversation = None;
+                        place_deadline = tokio::time::Instant::now() + PLACE_WAIT;
                     }
                     let agent = opened.clone();
                     let depth = message["depth"].as_u64().unwrap_or_default().min(crate::remote_app::MAX_POSTS as u64) as usize;
@@ -5101,6 +5117,131 @@ mod tests {
             }
         }
         assert!(closed);
+    }
+
+    #[tokio::test]
+    async fn チャンネルからつなぎ直した直後の依頼は_場所が写しに入るまで待ってから扱う() {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message as Ws;
+        let auth = RemoteAuth::memory();
+        let app = crate::remote_app::AppSide::default();
+        let base = serve_with(auth.clone(), app.link()).await;
+        let rp = rp();
+        let mut phone = Phone::new();
+        phone.pair(&auth, &rp);
+        let token = phone.login(&auth, &rp).unwrap().token;
+        let cookie = format!("{SESSION_COOKIE}={token}");
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("a.txt"), "a").unwrap();
+        let key = "channel:c1";
+        let id = app
+            .link()
+            .terminals
+            .open("c1", folder.path(), 24, 80)
+            .unwrap();
+        // つなぎ直すと、Mac は「どの場所も開いていない」写しを先に作る（まだ `open` が届いていないため）
+        let without = || Snapshot {
+            list: Arc::from(r#"{"channels":[]}"#),
+            ..Default::default()
+        };
+        let with = || Snapshot {
+            places: [key.to_owned()].into_iter().collect(),
+            conversations: [(
+                key.to_owned(),
+                Arc::new(crate::remote_app::Conversation::parse(
+                    r#"{"key":"channel:c1"}"#,
+                )),
+            )]
+            .into_iter()
+            .collect(),
+            workspaces: [(
+                key.to_owned(),
+                crate::remote_contents::Workspace {
+                    root: folder.path().to_path_buf(),
+                    added: Vec::new(),
+                },
+            )]
+            .into_iter()
+            .collect(),
+            terminals: [(
+                key.to_owned(),
+                crate::remote_terminal::TerminalPlaces {
+                    owner: "c1".into(),
+                    places: Vec::new(),
+                },
+            )]
+            .into_iter()
+            .collect(),
+            browsers: [(key.to_owned(), Vec::new())].into_iter().collect(),
+            ..without()
+        };
+        app.publish(without());
+        let connect = async || {
+            let challenge = auth.lock().challenge(Purpose::Ticket);
+            let ticket = auth
+                .lock()
+                .ticket(&token, &challenge, &phone.binding_sign(&challenge))
+                .unwrap();
+            let mut stream = ws_connect(&base, Some(&cookie), Some("https://mac.example.ts.net"))
+                .await
+                .unwrap();
+            // スマホの画面は、つながったら返事を待たずに続けて送る（`app.js` の `onopen`）
+            for message in [
+                json!({ "type": "hello", "ticket": ticket, "patch": true }),
+                json!({ "type": "visible", "visible": true }),
+                json!({ "type": "open", "agent": key, "depth": 0 }),
+                json!({ "type": "term_watch", "agent": key, "terminal": id }),
+                json!({ "type": "call", "id": 1, "kind": "term_list", "agent": key }),
+                json!({ "type": "call", "id": 2, "kind": "list_dir", "agent": key, "path": "" }),
+                json!({ "type": "call", "id": 3, "kind": "browser_tabs", "agent": key }),
+            ] {
+                stream.send(Ws::text(message.to_string())).await.unwrap();
+            }
+            assert_eq!(next_text(&mut stream).await.unwrap()["type"], "list");
+            stream
+        };
+        let mut stream = connect().await;
+        // `open` が届いて Mac の画面が場所を作るまで、失敗の返事も出さない
+        for _ in 0..100 {
+            if !app.opened_places().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(app.opened_places().len(), 1);
+        let early = tokio::time::timeout(Duration::from_millis(300), next_text(&mut stream)).await;
+        assert!(early.is_err(), "場所が入る前に届いた: {early:?}");
+        app.publish(with());
+        let (mut screen, mut replies) = (false, Vec::new());
+        while !screen || replies.len() < 3 {
+            let message = next_text(&mut stream)
+                .await
+                .expect("ターミナルの内容か返事が届かない");
+            match message["type"].as_str() {
+                Some("term_screen") => {
+                    assert_eq!(message["terminal"], id);
+                    screen = true;
+                }
+                Some("reply") => {
+                    assert_eq!(message["ok"], true, "{message}");
+                    replies.push(message["id"].as_u64().unwrap());
+                }
+                Some("conversation") => {}
+                _ => panic!("{message}"),
+            }
+        }
+        drop(stream);
+        // Mac の画面が場所を作らないままでも、上限の時間がたてば受け取りを再開して返事を出す
+        app.publish(without());
+        let mut stream = connect().await;
+        let begun = std::time::Instant::now();
+        let reply = next_text(&mut stream).await.unwrap();
+        assert_eq!(
+            (&reply["type"], &reply["ok"]),
+            (&json!("reply"), &json!(false))
+        );
+        assert!(begun.elapsed() >= PLACE_WAIT / 2, "{:?}", begun.elapsed());
+        app.link().terminals.close(&id);
     }
 
     #[test]

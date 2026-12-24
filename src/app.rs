@@ -7154,17 +7154,20 @@ impl TanacodeApp {
         self.store_template(template);
     }
 
-    /// テンプレを一覧に入れ（同じ ID なら置き換え）、書きます。
-    fn store_template(&mut self, template: StoredTemplate) {
+    /// テンプレを一覧に入れ（同じ ID なら置き換え）、書きます。書けたか（書けなくても、開いている間は一覧に残す）。
+    fn store_template(&mut self, template: StoredTemplate) -> bool {
+        let mut written = true;
         if let Some(db) = self.db.as_mut()
             && let Err(error) = db.save_template(&template)
         {
             self.notify_failure("save_failed", error);
+            written = false;
         }
         match self.templates.iter().position(|t| t.id == template.id) {
             Some(position) => self.templates[position] = template,
             None => self.templates.push(template),
         }
+        written
     }
 
     /// テンプレを消します。作ったエージェントはそのまま残ります。
@@ -25310,6 +25313,7 @@ impl TanacodeApp {
                 request.answer.send(value);
             }
             Command::Post(request) => self.answer_post_request(&request, now),
+            Command::Definition(request) => self.answer_definition_request(&request),
             Command::Permission { agent, id, reply } => {
                 let Some(index) = find(&self.agents, &agent) else {
                     return;
@@ -26833,15 +26837,7 @@ impl TanacodeApp {
     /// エージェントの今の設定は、一覧のエージェントの右クリックからテンプレとして残せます。
     /// テンプレのアイコンを描きます（選んでいなければ ID から決めたもの）。
     fn paint_template_avatar(&self, ui: &Ui, rect: Rect, template: &StoredTemplate) {
-        let fallback = match Avatar::default_for(&template.id) {
-            Avatar::Template(index) => index,
-            Avatar::Image(_) => 0,
-        };
-        let chosen = template
-            .icon
-            .as_deref()
-            .and_then(Avatar::from_id)
-            .unwrap_or(Avatar::Template(fallback));
+        let (chosen, fallback) = template_avatar(template);
         avatar::paint(
             ui,
             rect,
@@ -26855,11 +26851,21 @@ impl TanacodeApp {
     /// 一覧の「＋ エージェントを追加」: 空いている名前の下書きでプロフィールの窓を開きます。
     /// 作成を押すまで保存しないので、閉じればなにも残りません。
     fn new_template(&mut self) {
-        let name = self.unique_template_name("agent");
+        let draft = self.blank_template(store::new_id());
+        let imports = self.persona_imports();
+        self.open_agent_profile(&draft.id);
+        if let Some(profile) = &mut self.agent_profile {
+            profile.draft = Some(draft);
+            profile.imports = imports;
+        }
+    }
+
+    /// 作る前の、空の下書き（名前は空いているもの）。Mac の窓とスマホの画面で同じ物から始める。
+    fn blank_template(&self, id: String) -> StoredTemplate {
         let now = store::now_secs();
-        let draft = StoredTemplate {
-            id: store::new_id(),
-            name,
+        StoredTemplate {
+            id,
+            name: self.unique_template_name("agent"),
             persona: None,
             persona_prompt: String::new(),
             icon: None,
@@ -26870,13 +26876,14 @@ impl TanacodeApp {
             effort: None,
             created_at: now,
             updated_at: now,
-        };
-        let imports = self.persona_imports();
-        self.open_agent_profile(&draft.id);
-        if let Some(profile) = &mut self.agent_profile {
-            profile.draft = Some(draft);
-            profile.imports = imports;
         }
+    }
+
+    /// 名前 `name` を、`id` のほかの定義が使っているか。
+    fn template_name_taken(&self, id: &str, name: &str) -> bool {
+        self.templates
+            .iter()
+            .any(|other| other.id != id && other.name == name)
     }
 
     /// テンプレの名前に `base` を使えなければ、`base-2`・`base-3`… の空いているもの。
@@ -27035,10 +27042,7 @@ impl TanacodeApp {
             // テンプレはほかのテンプレと、チャンネルのエージェントは同じチャンネルのメンバーと重ならないこと。
             let taken = match agent {
                 Some(index) => self.name_taken(&input, &self.agents[index].channel, Some(index)),
-                None => self
-                    .templates
-                    .iter()
-                    .any(|other| other.id != template.id && other.name == input),
+                None => self.template_name_taken(&template.id, &input),
             };
             let valid = channel::valid_name(&input) && !taken;
             if response.changed() {
@@ -31759,6 +31763,20 @@ impl PickerStrings {
             refresh: &self.refresh,
         }
     }
+}
+
+/// 定義のアイコン（選んでいなければ ID から決めたもの）と、画像が読めないときに代わりに出す同梱のアイコンの番号。
+fn template_avatar(template: &StoredTemplate) -> (Avatar, usize) {
+    let fallback = match Avatar::default_for(&template.id) {
+        Avatar::Template(index) => index,
+        Avatar::Image(_) => 0,
+    };
+    let chosen = template
+        .icon
+        .as_deref()
+        .and_then(Avatar::from_id)
+        .unwrap_or(Avatar::Template(fallback));
+    (chosen, fallback)
 }
 
 /// 接続の種類の印（CLI のエージェント・雲の API・この Mac のモデル・互換の URL）。
@@ -60237,6 +60255,214 @@ mod tests {
         }
     }
 
+    /// スマホからの、エージェント定義の頼み 1 つ。返事を返します。
+    fn phone_definition(app: &mut TanacodeApp, message: serde_json::Value) -> serde_json::Value {
+        let (sender, mut answer) = oneshot::channel();
+        let mut request = crate::remote_app::parse_definition_request(&message).unwrap();
+        request.answer = crate::remote_app::Answer::to(sender);
+        app.apply_remote_command(crate::remote_app::Command::Definition(request), 10.0);
+        answer.try_recv().expect("返事がありません")
+    }
+
+    /// 届いた編集の中身を、`changes` だけ直して保存する頼み。
+    fn definition_save(form: &serde_json::Value, changes: serde_json::Value) -> serde_json::Value {
+        let mut message = form["definition"].clone();
+        message["definition"] = message["id"].clone();
+        message["kind"] = "def_save".into();
+        for (key, value) in changes.as_object().unwrap() {
+            message[key] = value.clone();
+        }
+        message
+    }
+
+    #[test]
+    fn スマホからエージェント定義を追加と編集でき_参加中のエージェントは変わらず_開き直しても残る()
+    {
+        use serde_json::json;
+        let dir = workspace();
+        let data = tempfile::tempdir().unwrap();
+        let settings = ollama_app(dir.path()).settings.clone();
+        let mut app = TanacodeApp::with_store(
+            &egui::Context::default(),
+            settings.clone(),
+            false,
+            Some(data.path().to_path_buf()),
+        );
+        app.store_template(reviewer_template());
+        let member = app.add_member(0, Some("t-reviewer"), None).unwrap();
+        app.models_by_connection
+            .insert("claude".to_owned(), Ok(vec!["sonnet".to_owned()]));
+
+        // 一覧は、名前・顔・接続とモデルの名前
+        let list = phone_definition(&mut app, json!({ "kind": "def_list" }));
+        let row = &list["definitions"][0];
+        assert_eq!(
+            (&row["name"], &row["face"]),
+            (&json!("reviewer"), &json!("template:4"))
+        );
+        assert_eq!(
+            row["uses"],
+            format!("{} · claude-opus", ProviderKind::Claude.label())
+        );
+        assert!(
+            list["faces"]["template:4"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/png")
+        );
+
+        // 新しい定義は、空いている名前の下書きから始まり、保存するまで何も残らない
+        let form = phone_definition(&mut app, json!({ "kind": "def_open", "definition": null }));
+        assert_eq!(form["definition"]["name"], "agent");
+        assert_eq!(form["definition"]["version"], json!(null));
+        assert_eq!(app.templates.len(), 1);
+        let add = definition_save(
+            &form,
+            json!({ "name": "@writer", "icon": "template:3", "prompt": "短く書く", "connection": "claude", "model": "sonnet", "effort": "high", "context_size": 200_000 }),
+        );
+        assert_eq!(phone_definition(&mut app, add.clone())["state"], "saved");
+        // 返事が届かずに同じ物がもう一度来ても、2 つにならない
+        assert_eq!(phone_definition(&mut app, add)["state"], "saved");
+        assert_eq!(app.templates.len(), 2);
+        let writer = app.templates[1].clone();
+        assert_eq!(writer.name, "writer");
+        assert_eq!(writer.connection_id.as_deref(), Some("claude"));
+        assert_eq!(writer.model.as_deref(), Some("sonnet"));
+        assert_eq!(writer.effort.as_deref(), Some("high"));
+        assert_eq!(writer.context_size, Some(200_000));
+
+        // 編集しても、画面に出さない項目と参加中のエージェントは変わらない。一覧に無い設定済みのモデルもそのまま保存できる
+        let open = json!({ "kind": "def_open", "definition": "t-reviewer" });
+        let form = phone_definition(&mut app, open.clone());
+        let edit = definition_save(&form, json!({ "name": "checker", "prompt": "見る" }));
+        assert_eq!(phone_definition(&mut app, edit)["state"], "saved");
+        let edited = app.template("t-reviewer").unwrap().clone();
+        assert_eq!(
+            (edited.name.as_str(), edited.persona_prompt.as_str()),
+            ("checker", "見る")
+        );
+        assert_eq!(edited.model.as_deref(), Some("claude-opus"));
+        assert_eq!(edited.builtins_off, vec!["web_search".to_owned()]);
+        assert_eq!(edited.created_at, 1);
+        assert_eq!(app.agents[member].name, "reviewer");
+        assert_eq!(app.agents[member].persona_prompt, "コードを読んで指摘する");
+
+        // 開いている間に Mac で変わっていたら、書かずに聞き返す。今の印を付けて送り直すと上書きする
+        let form = phone_definition(&mut app, open);
+        let mut other = app.template("t-reviewer").unwrap().clone();
+        other.persona_prompt = "Mac で直した".to_owned();
+        app.store_template(other);
+        let late = definition_save(&form, json!({ "prompt": "スマホで直した" }));
+        let conflict = phone_definition(&mut app, late.clone());
+        assert_eq!(conflict["state"], "conflict");
+        assert_eq!(
+            app.template("t-reviewer").unwrap().persona_prompt,
+            "Mac で直した"
+        );
+        let mut over = late;
+        over["version"] = conflict["version"].clone();
+        assert_eq!(phone_definition(&mut app, over.clone())["state"], "saved");
+        assert_eq!(
+            app.template("t-reviewer").unwrap().persona_prompt,
+            "スマホで直した"
+        );
+        // 消した定義は、作り直さない
+        app.delete_template("t-reviewer");
+        over["prompt"] = "もう一度".into();
+        assert_eq!(phone_definition(&mut app, over)["state"], "gone");
+
+        drop(app);
+        let reopened = TanacodeApp::with_store(
+            &egui::Context::default(),
+            settings,
+            false,
+            Some(data.path().to_path_buf()),
+        );
+        assert_eq!(reopened.templates, vec![writer]);
+    }
+
+    #[test]
+    fn スマホから届いた定義は_mac_で確かめ_使えない値なら保存せずに欄とわけを返す() {
+        use serde_json::json;
+        let dir = workspace();
+        let mut app = ollama_app(dir.path());
+        app.store_template(reviewer_template());
+        app.models_by_connection
+            .insert("claude".to_owned(), Ok(vec!["sonnet".to_owned()]));
+        let form = phone_definition(&mut app, json!({ "kind": "def_open", "definition": null }));
+        for (field, changes) in [
+            ("name", json!({ "name": "re view" })),
+            ("name", json!({ "name": "" })),
+            ("name", json!({ "name": "reviewer" })),
+            ("icon", json!({ "icon": "image:other.png" })),
+            ("icon", json!({ "icon": "template:99" })),
+            (
+                "connection",
+                json!({ "connection": "none", "model": "sonnet" }),
+            ),
+            ("model", json!({ "connection": "claude" })),
+            ("model", json!({ "connection": "claude", "model": "opus" })),
+            // 一覧をまだ読んでいない接続のモデルも受けない
+            ("model", json!({ "connection": "ollama", "model": "any" })),
+            ("effort", json!({ "effort": "ultra" })),
+            ("context_size", json!({ "context_size": 999 })),
+            ("prompt", json!({ "prompt": "あ".repeat(100_001) })),
+        ] {
+            let answer = phone_definition(&mut app, definition_save(&form, changes.clone()));
+            assert_eq!(answer["state"], "refused", "{changes}");
+            assert_eq!(answer["field"], field);
+            assert!(!answer["reason"].as_str().unwrap().is_empty());
+        }
+        assert_eq!(app.templates.len(), 1);
+        // 既定の接続なら、モデルは設定の既定に合わせる
+        let plain = definition_save(&form, json!({ "model": "sonnet" }));
+        assert_eq!(phone_definition(&mut app, plain)["state"], "saved");
+        assert_eq!(app.templates[1].model, None);
+    }
+
+    #[test]
+    fn スマホの定義の画面に_接続の秘密と_url_と失敗の原文を出さない() {
+        use serde_json::json;
+        let dir = workspace();
+        let mut app = ollama_app(dir.path());
+        app.settings.connections.push(ConnectionProfile {
+            id: "own".to_owned(),
+            name: "社内".to_owned(),
+            kind: ProviderKind::Compatible,
+            base_url: "https://secret.example/v1".to_owned(),
+            claude_dir: "/Users/me/.claude-secret".to_owned(),
+            ..app.settings.connections[0].clone()
+        });
+        app.models_by_connection.insert(
+            "own".to_owned(),
+            Err("https://secret.example/v1?key=abc に届きません".to_owned()),
+        );
+        app.store_template(reviewer_template());
+        let mut said = String::new();
+        for message in [
+            json!({ "kind": "def_list" }),
+            json!({ "kind": "def_open", "definition": "t-reviewer" }),
+            json!({ "kind": "def_models", "connection": "own" }),
+        ] {
+            said += &phone_definition(&mut app, message).to_string();
+        }
+        assert!(said.contains("社内") && said.contains(r#""state":"failed""#));
+        assert!(!said.contains("secret"), "{said}");
+        // 無い接続の一覧は読みに行かない
+        let gone = phone_definition(&mut app, json!({ "kind": "def_models", "connection": "x" }));
+        assert_eq!(gone["state"], "gone");
+        // 消えた接続を指す定義は、Mac の窓と同じく既定の接続に戻して出す
+        app.settings
+            .connections
+            .retain(|profile| profile.id != "claude");
+        let form = phone_definition(
+            &mut app,
+            json!({ "kind": "def_open", "definition": "t-reviewer" }),
+        );
+        assert_eq!(form["definition"]["connection"], json!(null));
+        assert_eq!(form["definition"]["model"], json!(null));
+    }
+
     #[test]
     fn チャンネルはダイアログで名前とフォルダとマスターと参加者を選んで作り_テンプレから何人でも足せる()
      {
@@ -67542,6 +67768,10 @@ mod phone_queue;
 /// スマホの画面のチャンネル・スレッド・一覧と、スマホからの投稿と投稿への操作。
 #[path = "phone_channels.rs"]
 mod phone_channels;
+
+/// スマホからのエージェント定義の一覧・追加・編集。
+#[path = "phone_definitions.rs"]
+mod phone_definitions;
 
 /// チャンネルとスレッドの下書き（入力欄の場所 `ComposerKey` ごと）。
 #[path = "draft.rs"]

@@ -614,6 +614,104 @@ pub(crate) fn parse_post_request(message: &Value) -> Option<PostRequest> {
     })
 }
 
+/// エージェント定義の、スマホからの頼み。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum DefinitionDeed {
+    /// 一覧をもらう。
+    List,
+    /// 編集の画面に出す中身をもらう（`None` なら、新しい定義の下書き）。
+    Open { id: Option<String> },
+    /// 接続のモデルの一覧をもらう。`reload` なら読み直す（起動コマンドのある接続のサーバーが止まっていれば起動する）。
+    Models { connection: String, reload: bool },
+    /// 作る・直す。
+    Save(DefinitionDraft),
+}
+
+/// スマホで書いた定義。どの欄も、使える値かは Mac の画面が確かめる（`phone_definitions`）。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DefinitionDraft {
+    pub id: String,
+    /// 開いたときの中身の印（新しい定義には無い）。今の定義の印と違えば、ほかで変わっている。
+    pub version: Option<String>,
+    pub name: String,
+    pub icon: Option<String>,
+    pub prompt: String,
+    pub connection: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub context_size: Option<u64>,
+}
+
+/// エージェント定義の頼み（`{type:call, kind:def_list など, …}`）。どのエージェントの物でもないので、`agent` は見ない。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DefinitionRequest {
+    pub deed: DefinitionDeed,
+    pub answer: Answer<Value>,
+}
+
+/// エージェント定義の頼みの種類の頭。
+const DEFINITION_CALL: &str = "def_";
+/// 定義の欄（名前・接続・モデルなど、指示のほか）の長さの上限（バイト）。
+const MAX_DEFINITION_FIELD: usize = 512;
+
+/// 頼みが、エージェント定義の種類か。
+pub(crate) fn is_definition_call(kind: &str) -> bool {
+    kind.starts_with(DEFINITION_CALL)
+}
+
+/// エージェント定義の頼みを読む（形が違えば `None`）。
+pub(crate) fn parse_definition_request(message: &Value) -> Option<DefinitionRequest> {
+    let id = |value: &Value| {
+        value
+            .as_str()
+            .filter(|id| crate::store::valid_id(id))
+            .map(str::to_owned)
+    };
+    let field = |key: &str| {
+        message[key]
+            .as_str()
+            .filter(|value| value.len() <= MAX_DEFINITION_FIELD)
+            .map(str::to_owned)
+    };
+    // 無くてもよい欄。null は「決めない」で、空の字や字でない物は形の違いとして断る。
+    let optional = |key: &str| match &message[key] {
+        Value::Null => Some(None),
+        _ => field(key).filter(|value| !value.is_empty()).map(Some),
+    };
+    let deed = match message["kind"].as_str()?.strip_prefix(DEFINITION_CALL)? {
+        "list" => DefinitionDeed::List,
+        "open" => DefinitionDeed::Open {
+            id: match &message["definition"] {
+                Value::Null => None,
+                value => Some(id(value)?),
+            },
+        },
+        "models" => DefinitionDeed::Models {
+            connection: optional("connection")??,
+            reload: message["reload"] == true,
+        },
+        "save" => DefinitionDeed::Save(DefinitionDraft {
+            id: id(&message["definition"])?,
+            version: optional("version")?,
+            name: field("name")?,
+            icon: optional("icon")?,
+            prompt: message["prompt"].as_str()?.to_owned(),
+            connection: optional("connection")?,
+            model: optional("model")?,
+            effort: optional("effort")?,
+            context_size: match &message["context_size"] {
+                Value::Null => None,
+                value => Some(value.as_u64()?),
+            },
+        }),
+        _ => return None,
+    };
+    Some(DefinitionRequest {
+        deed,
+        answer: Answer::default(),
+    })
+}
+
 /// 確認への答え（`reply`）を読む。
 fn permission_reply(message: &Value) -> Option<PermissionReply> {
     match message["reply"].as_str()? {
@@ -657,6 +755,7 @@ pub(crate) enum Command {
     Send(PhoneRequest),
     Queue(QueueRequest),
     Post(PostRequest),
+    Definition(DefinitionRequest),
     Permission {
         agent: String,
         id: String,
@@ -1554,6 +1653,60 @@ mod tests {
         for agent in ["view:threads", "a1"] {
             let message = json!({ "kind": "post_delete", "agent": agent, "post": "p1" });
             assert_eq!(parse_post_request(&message), None);
+        }
+    }
+
+    #[test]
+    fn エージェント定義の頼みは_形の合う物だけを受ける() {
+        let parse = |message: Value| parse_definition_request(&message).map(|request| request.deed);
+        let draft = json!({
+            "kind": "def_save", "agent": null, "definition": "d-1", "version": null, "name": "reviewer",
+            "icon": "template:3", "prompt": "", "connection": "claude", "model": "opus",
+            "effort": null, "context_size": 200_000,
+        });
+        assert!(matches!(
+            parse(draft.clone()),
+            Some(DefinitionDeed::Save(DefinitionDraft {
+                version: None,
+                context_size: Some(200_000),
+                ..
+            }))
+        ));
+        assert_eq!(
+            parse(json!({ "kind": "def_list" })),
+            Some(DefinitionDeed::List)
+        );
+        assert_eq!(
+            parse(json!({ "kind": "def_open", "definition": null })),
+            Some(DefinitionDeed::Open { id: None })
+        );
+        assert_eq!(
+            parse(json!({ "kind": "def_models", "connection": "claude" })),
+            Some(DefinitionDeed::Models {
+                connection: "claude".to_owned(),
+                reload: false
+            })
+        );
+        for bad in [
+            json!({ "kind": "def_delete", "definition": "d-1" }),
+            json!({ "kind": "def_open", "definition": "../d" }),
+            json!({ "kind": "def_models", "connection": null }),
+        ] {
+            assert_eq!(parse(bad.clone()), None, "{bad}");
+        }
+        for (key, value) in [
+            ("definition", json!(null)),
+            ("name", json!(3)),
+            ("name", json!("a".repeat(MAX_DEFINITION_FIELD + 1))),
+            ("prompt", json!(null)),
+            ("model", json!("")),
+            ("icon", json!(["template:3"])),
+            ("context_size", json!(-1)),
+            ("context_size", json!("200000")),
+        ] {
+            let mut bad = draft.clone();
+            bad[key] = value;
+            assert_eq!(parse(bad.clone()), None, "{bad}");
         }
     }
 

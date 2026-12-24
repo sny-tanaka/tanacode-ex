@@ -378,6 +378,14 @@ body.app.tabbed.typing .tabs { display: none; }
 .section-head > .icon { flex: none; width: 20px; height: 20px; margin: 0 6px; }
 .section-name { flex: 1; min-width: 0; }
 .section-mark { display: inline-flex; margin-right: 4px; color: var(--text-secondary); }
+/* チャンネルの行の右の小さな顔。動いている物は輪だけ、返事を待っている物は黄色の輪と点 */
+.channel-faces { display: flex; flex: none; align-items: center; gap: 8px; }
+.lively { position: relative; display: inline-flex; border-radius: var(--r-xs); box-shadow: 0 0 0 2px var(--agent); }
+.lively.awaits { box-shadow: 0 0 0 2px var(--warn); }
+.lively.awaits::after { content: ''; position: absolute; top: -6px; right: -6px; width: 8px; height: 8px; background: var(--warn); border: 2px solid var(--bg-chrome); border-radius: var(--r-full); box-sizing: content-box; }
+.lively-more { color: var(--text-secondary); font-size: 12px; }
+.defs-row .row-name { color: var(--text-primary); }
+.defs-row > .icon:last-child, .agent-row > .icon:last-child { width: 14px; height: 14px; margin: 0 4px; }
 /* ホームの上に横に並ぶ、集めた一覧への入口 */
 .quicks { display: flex; gap: 8px; margin: 4px -12px 12px; padding: 0 12px; overflow-x: auto; scrollbar-width: none; }
 .quick { display: flex; flex: 1 0 auto; flex-direction: column; min-width: 104px; padding: 12px 12px 8px; color: var(--text-secondary); border: 1px solid var(--border-strong); border-radius: var(--r-md); text-decoration: none; }
@@ -409,6 +417,35 @@ body.app.tabbed.typing .tabs { display: none; }
 .face-button { padding: 0; background: none; border: none; }
 .stamp { position: relative; display: inline-flex; flex: none; align-items: center; justify-content: center; width: 20px; height: 20px; font-size: 12px; }
 .stamp:has(img) { color: transparent; }
+/* エージェント定義の一覧と編集。字を打つ欄と選ぶ欄は 16px（iPhone の拡大を防ぐ） */
+.lead.defs-lead { margin: 4px 8px 8px; font-size: 13px; line-height: 18px; }
+.add-face { background: none; border: 1px solid var(--border-strong); }
+.def-form { padding: 4px 4px 0; }
+.def-note { margin: 0 0 16px; padding: 12px; color: var(--text-secondary); background: var(--bg-surface); border-radius: var(--r-md); font-size: 13px; line-height: 18px; }
+.field { margin: 0 0 16px; }
+.field > .field-name { display: block; margin-bottom: 8px; color: var(--text-secondary); font-size: 13px; }
+label.field > .picker, label.field > .name-box { margin: 0; }
+.field-note { margin: -8px 0 16px; color: var(--text-secondary); font-size: 13px; line-height: 18px; }
+.field-error { margin: -8px 0 16px; color: var(--danger); font-size: 13px; line-height: 18px; }
+.def-foot > .field-error, .field > .field-error { margin: 8px 0 0; }
+.field-tool { margin: -4px 0 16px; }
+.refused, .refused > select, .refused > input { border-color: var(--danger); }
+.name-box { position: relative; display: block; }
+.name-box > .name-at { position: absolute; top: 10px; left: 12px; margin: 0; font-size: 15px; line-height: 24px; }
+.name-box > input { padding-left: 28px; }
+.picker { position: relative; display: block; }
+.picker-input { width: 100%; min-height: 44px; padding: 8px 40px 8px 12px; overflow: hidden; color: var(--text-heading); background: var(--bg-input); border: 1px solid var(--border-strong); border-radius: var(--r-sm); outline: none; font: 16px/24px var(--font-ui); text-overflow: ellipsis; -webkit-appearance: none; appearance: none; }
+.picker-input:focus { border-color: var(--border-focus); }
+.picker-input:disabled { opacity: 1; color: var(--text-secondary); }
+.picker-input:disabled + .icon { display: none; }
+.picker > .icon { position: absolute; top: 15px; right: 12px; width: 14px; height: 14px; color: var(--text-secondary); transform: rotate(90deg); pointer-events: none; }
+.def-prompt { display: block; width: 100%; padding: 8px 12px; overflow: hidden; color: var(--text-heading); background: var(--bg-input); border: 1px solid var(--border-strong); border-radius: var(--r-sm); outline: none; font: 16px/24px var(--font-ui); resize: none; }
+.def-prompt:focus { border-color: var(--border-focus); }
+/* アイコンの格子。選んでいる物は紫の輪 */
+.look-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin-bottom: 8px; }
+.look { display: inline-flex; align-items: center; justify-content: center; min-height: 52px; padding: 4px; background: none; border: 1px solid var(--border-subtle); border-radius: var(--r-md); }
+.look.chosen { background: var(--ide-a16); border-color: var(--ide); }
+.def-foot { position: sticky; bottom: 0; z-index: 1; margin: 0 -4px; padding: 12px 4px max(12px, env(safe-area-inset-bottom)); background: linear-gradient(transparent, var(--bg-chrome) 12px); }
 /* 投稿と会話の発言 */
 .items { display: flex; flex-direction: column; padding: 8px 0; }
 .items.direct { gap: 8px; }
@@ -556,7 +593,7 @@ body.app.typing .composer { padding-bottom: max(8px, env(safe-area-inset-bottom)
    時間と緩急は、デザインシステムの --dur-* と --ease-* だけで作る。出るときは ease-out、消えるときは 2 割短く ease-in。
    下のタブの切り替えは動かさない（よく押すため）。「視差効果を減らす」では、下の決まりで全部止める */
 /* 押した手応え: 押した瞬間に地の色を替え、離すとゆっくり戻す */
-.row, .news, .quick, .entry, .file-open, .suggest-row, .bar-menu-row, .section-head, .stamp-pick, .stamp-chip, .replies, .choice, .secondary, .tool-button, .icon-button, .bar-button, .row-action, .queue-remove, .quote-remove, .quote-box, .attached-remove, .tool-detail-toggle, .tool.opens, .latest, .picture, .stop-run, .primary { transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out), opacity var(--dur-fast) var(--ease-out); }
+.row, .news, .quick, .entry, .file-open, .suggest-row, .bar-menu-row, .section-head, .stamp-pick, .stamp-chip, .replies, .choice, .secondary, .tool-button, .icon-button, .bar-button, .row-action, .queue-remove, .quote-remove, .quote-box, .attached-remove, .tool-detail-toggle, .tool.opens, .latest, .picture, .stop-run, .look, .primary { transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out), opacity var(--dur-fast) var(--ease-out); }
 .row:active, .news:active, .entry:active, .section-head:active, .quick:active, .file-open:active, .suggest-row:active, .stamp-pick:active, .replies:active, .choice:active, .secondary:active, .tool-button:active, .bar-button:active, .row-action:active, .queue-remove:active, .quote-remove:active, .quote-box:active, .attached-remove:active, .tool-detail-toggle:active, .tool.opens:active, .stop-run:active { background-color: var(--white-a08); transition-duration: var(--dur-instant); }
 .stamp-chip:active, .latest:active, .picture:active { border-color: var(--ide-a40); transition-duration: var(--dur-instant); }
 /* 付けた瞬間のスタンプは、軽く弾む（app.js の react） */

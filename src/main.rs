@@ -102,6 +102,7 @@ mod remote_auth;
 mod remote_browser;
 mod remote_contents;
 mod remote_files;
+mod remote_folders;
 mod remote_git;
 mod remote_push;
 mod remote_server;

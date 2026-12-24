@@ -21,3 +21,6 @@
 /scripts/verify-published.sh @sny-tanaka
 /scripts/update-cask.sh @sny-tanaka
 /scripts/push-cask.sh @sny-tanaka
+
+# 作者の Mac で CI を動かす台本（ci.yml の check が待つ）
+/scripts/ci-on-own-mac.sh @sny-tanaka

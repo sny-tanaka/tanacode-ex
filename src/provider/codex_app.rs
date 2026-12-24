@@ -407,6 +407,11 @@ fn symlink(_target: &Path, _at: &Path) -> std::io::Result<()> {
     Err(std::io::Error::other("シンボリックリンクを張れません"))
 }
 
+/// `initialize` で名乗る中身。
+pub(super) fn client_info() -> Value {
+    json!({"clientInfo": {"name": CLIENT_NAME, "title": CLIENT_NAME, "version": env!("CARGO_PKG_VERSION")}})
+}
+
 /// app-server を起こし、初めのあいさつ（`initialize`・`initialized`）を済ませます。
 async fn spawn(cli: &Path, home: Home, workspace: &Path, token: &str) -> Result<Io> {
     let mut command = base_command(cli);
@@ -445,11 +450,7 @@ async fn spawn(cli: &Path, home: Home, workspace: &Path, token: &str) -> Result<
         next_id: 0,
         _home: home._guard,
     };
-    io.request(
-        "initialize",
-        json!({"clientInfo": {"name": CLIENT_NAME, "title": CLIENT_NAME, "version": env!("CARGO_PKG_VERSION")}}),
-    )
-    .await?;
+    io.request("initialize", client_info()).await?;
     io.send(&json!({"method": "initialized", "params": {}}))
         .await?;
     Ok(io)
@@ -539,7 +540,7 @@ impl Io {
 }
 
 /// CLI からの頼みに返す、断りの返事（確認は decline、質問は答え無し、MCP の問い合わせは decline、ほかは知らない頼み）。
-fn decline_reply(request: &Value) -> Value {
+pub(super) fn decline_reply(request: &Value) -> Value {
     let id = request["id"].clone();
     match request["method"].as_str().unwrap_or_default() {
         "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {

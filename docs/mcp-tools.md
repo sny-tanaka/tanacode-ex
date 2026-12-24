@@ -26,7 +26,7 @@ tanacode-ex が自分で立てる MCP サーバーと、そこで出すツール
 
 自分でエージェントのループを回す接続（`ProviderKind::uses_cli` が真のもの）だけが、このサーバーを使います。
 
-- **Claude Code**: CLI を起こすたびに一時フォルダー（自分だけが読める）に `mcp.json` を書き、`--strict-mcp-config --mcp-config` でこのサーバーだけをつなぎます。`--allowedTools "mcp__tanacode__*"`（Web 検索を許すエージェントでは `WebSearch` も）で、CLI 側では確認なしに通します。
+- **Claude Code**: CLI を起こすたびに一時フォルダー（自分だけが読める）に `mcp.json` を書き、`--strict-mcp-config --mcp-config` でこのサーバーだけをつなぎます。`--allowedTools "mcp__tanacode__*"`（Web 検索を許すエージェントでは `WebSearch` も）で、CLI 側では確認なしに通します。接続で「Claude Code の側の MCP サーバーも使う」を入れたときは `--strict-mcp-config` を外し、CLI の側のツールの確認を受ける口（`/hook` と、モデルには見せない `approve_cli_mcp_tool`）も出します（[architecture.md](architecture.md) の「CLI の側の MCP サーバー」）。
 - **Codex**: `mcp_servers.tanacode.url`・`bearer_token_env_var`・`default_tools_approval_mode = "approve"`・`required = true` を `-c` で渡します。
 
 OpenAI・Gemini・Ollama・OpenAI 互換 API の接続は、同じツールの定義を API の tools としてそのまま受け取り、この MCP サーバーは通しません。

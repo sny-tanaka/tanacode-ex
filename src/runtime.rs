@@ -131,6 +131,9 @@ pub(crate) struct Turn {
 /// 自分でループを回す Provider から Runtime への、ツールの実行の依頼。
 pub(crate) struct ToolRequest {
     pub call: ToolCall,
+    /// CLI の側の MCP サーバーのツールの呼び出しを、通してよいかだけを聞く依頼（`Connection::cli_mcp`）。このときは
+    /// ツールを実行せず、通すなら成功、断るなら理由の失敗を返す（実行は CLI がする）。
+    pub approve: Option<crate::provider::CliMcpCall>,
     pub reply: tokio::sync::oneshot::Sender<ToolResult>,
 }
 
@@ -626,6 +629,9 @@ pub(crate) struct AgentEnv {
     pub persona: Option<(String, String)>,
     /// このセッション（エージェント個人）が使う MCP サーバー。子エージェントも同じものを使います。
     pub mcp: Arc<McpHub>,
+    /// Codex CLI の側に登録してある MCP サーバーも使うときの、CLI の場所（`Connection::cli_mcp` を入れた Codex の接続）。
+    /// 使わないなら `None`（Claude Code の側の物は CLI が自分でつなぐので、ここには入れない）。
+    pub codex_mcp: Option<PathBuf>,
     /// 言語サーバー（`lsp` ツールと書いたあとの診断。アプリで 1 つを分け合う。`lsp::LspManager::shared`）。
     pub lsp: Arc<crate::lsp::LspManager>,
     /// 書いたファイルを受け持つ言語サーバーが無いとき、画面に知らせるか（`UiEvent::UnservedFile`。画面が、おすすめを
@@ -3215,11 +3221,7 @@ fn definitions_with(
                 }),
         );
     }
-    let handoff = is_root
-        && env
-            .compact
-            .as_ref()
-            .is_some_and(|compact| compact.in_handoff());
+    let handoff = in_handoff(env, is_root);
     definitions.retain(|definition| {
         definition["function"]["name"].as_str().is_some_and(|name| {
             // 見せる名前が MCP のツールと重なる物は、ここでは渡さない（MCP のツールは上で決めた物だけ）。
@@ -3339,12 +3341,41 @@ fn refused_launch(env: &AgentEnv, server: &mcp::ServerConfig, refused: &Refused)
 /// 人の答えを待っているサーバーの、モデルへの一言。
 const LAUNCH_WAITS: &str = "waiting for the user's permission to start it (a card was shown). It starts on the next request after they allow it.";
 
+/// Codex CLI の側に登録してある MCP サーバーの一覧を、hub に入れ直します（`AgentEnv::codex_mcp`）。読めなければ、前の
+/// 一覧を捨てて、訳を返します（モデルに伝える。人には、続けて同じ訳でない限り、補足の行で知らせる）。
+async fn load_codex_servers(env: &AgentEnv) -> Option<String> {
+    let Some(cli) = &env.codex_mcp else {
+        env.mcp.set_codex_servers(Vec::new());
+        return None;
+    };
+    match provider::codex_mcp_servers(cli).await {
+        Ok(servers) => {
+            env.mcp.set_codex_servers(servers);
+            env.mcp.codex_failed(None);
+            None
+        }
+        Err(error) => {
+            let error = format!("{error:#}");
+            env.mcp.set_codex_servers(Vec::new());
+            if env.mcp.codex_failed(Some(&error)) {
+                let _ = env.tx.send(UiEvent::Aside(crate::aside::Aside::keyed(
+                    crate::aside::AsideKind::Warning,
+                    "codex_mcp_failed",
+                    &error,
+                )));
+            }
+            Some(format!("(Codex) {error}"))
+        }
+    }
+}
+
 /// ワークスペースの MCP の設定に合わせてサーバーを起動します。まだ動いていないサーバーは、起動の前に確かめます。
 /// システムプロンプトに足す、使える MCP サーバーと使えなかったものの説明を返します。
 async fn prepare_mcp(env: &AgentEnv, agent: &str) -> String {
     // 開いたときのつなぎ（`connect_mcp`）と重なったら、終わるのを待つ（同じサーバーを 2 度起こさず、確認も 2 度出さない）。
     let _connecting = env.mcp.connecting.lock().await;
     let config = mcp::load(&env.workspace);
+    let codex_failure = load_codex_servers(env).await;
     // サーバーに答える、触ってよいフォルダ（作業フォルダと、足したフォルダ。`roots/list`）。
     env.mcp.set_roots(
         std::iter::once(env.workspace.clone())
@@ -3362,7 +3393,10 @@ async fn prepare_mcp(env: &AgentEnv, agent: &str) -> String {
             break;
         }
         // 人が許した設定と、AI が足すときに許した中身（足すときの確認にまとめる）なら、起動の確認を聞き直さない。
-        if !human_allowed(env, &config, &server) && !still_approved(env, &server) {
+        if !env.mcp.is_codex_server(&server)
+            && !human_allowed(env, &config, &server)
+            && !still_approved(env, &server)
+        {
             let waits = if env.mcp.awaits_answer(&server) {
                 true
             } else {
@@ -3411,6 +3445,10 @@ async fn prepare_mcp(env: &AgentEnv, agent: &str) -> String {
                 failures.push(format!("{}: {error}", server.name));
             }
         }
+    }
+    failures.extend(codex_failure);
+    for (name, problem) in env.mcp.codex_problems() {
+        failures.push(format!("{name}: {problem}"));
     }
     for warning in &config.warnings {
         failures.push(format!("(settings) {warning}"));
@@ -3827,6 +3865,65 @@ async fn call_mcp(env: &AgentEnv, agent: &str, call: &ToolCall) -> Option<ToolRe
     })
 }
 
+/// CLI の側に登録してある MCP サーバーのツールを、CLI が動かす前に確認します（`Connection::cli_mcp`）。自前の MCP の
+/// ツール（`call_mcp`）と同じ決まり（人格の定義・スキルの決まり・許した操作・判定役・人のカード）を通します。通すなら
+/// 成功を返し、ツールは CLI が動かします（行を出すのも、CLI の出力を読むアダプター）。
+async fn approve_cli_mcp(
+    env: &AgentEnv,
+    agent: &str,
+    call: &ToolCall,
+    target: &crate::provider::CliMcpCall,
+    is_root: bool,
+) -> ToolResult {
+    // 止める・区切りで止める合図が出ていたら、始めさせない（`run_tool_in` と同じ）。
+    let _running = match env.boundary.enter() {
+        Some(running) => running,
+        None if env.boundary.stopped() => return ToolResult::error(NOT_EXECUTED_RESULT),
+        None => return ToolResult::error(PAUSED_NOTE),
+    };
+    if in_handoff(env, is_root) {
+        return ToolResult::error(HANDOFF_ONLY_MEMO);
+    }
+    if !env.tools.allows_mcp(&target.server, &target.tool) {
+        return ToolResult::error(persona_refusal(&call.name));
+    }
+    if let Some(skill) = env.skill_grants.denies(&call.name, &call.arguments) {
+        return ToolResult::error(skill_refusal(&skill, &call.name));
+    }
+    let detail = PermissionDetail::McpTool {
+        server: target.server_label(),
+        tool: target.tool.clone(),
+        arguments: serde_json::to_string_pretty(&call.arguments).unwrap_or_default(),
+    };
+    let asked = authorize(env, agent, None, Some(&detail));
+    match TOOL_CALL_ID.scope(call.id.clone(), asked).await {
+        Ok(()) => ToolResult::ok(""),
+        Err(denied) => denied,
+    }
+}
+
+/// 最適化圧縮の仕上げの間か（メモのツールだけを使える）。
+fn in_handoff(env: &AgentEnv, is_root: bool) -> bool {
+    is_root
+        && env
+            .compact
+            .as_ref()
+            .is_some_and(|compact| compact.in_handoff())
+}
+
+/// 最適化圧縮の仕上げの間に、メモ以外のツールを断る文。
+const HANDOFF_ONLY_MEMO: &str = "最適化圧縮の仕上げの間は、メモのツールだけを使えます。";
+
+/// 人格の定義で使えないツールを断る文。
+fn persona_refusal(name: &str) -> String {
+    format!("{name} は、このエージェントの人格の定義で使えないツールです。")
+}
+
+/// 使ったスキルの `disallowed-tools` で断る文。
+fn skill_refusal(skill: &str, name: &str) -> String {
+    format!("The skill \"{skill}\" does not allow {name} for the rest of this turn.")
+}
+
 /// 委譲先にできる Provider。子からの再委譲は無効で、親だけが、ほかの設定済み Provider へ委譲できます。
 fn delegates(connection: &str, is_root: bool) -> Vec<crate::settings::ConnectionProfile> {
     if !is_root {
@@ -3881,7 +3978,12 @@ async fn run_provider_loop(
             Some(request) = pending.recv() => request,
         };
         // 確認のカードは 1 枚ずつ出すので、同時に届いた依頼も順に実行する。
-        let tool = run_tool(env, label, &request.call, is_root, (connection, model));
+        let tool = async {
+            match &request.approve {
+                Some(target) => approve_cli_mcp(env, label, &request.call, target, is_root).await,
+                None => run_tool(env, label, &request.call, is_root, (connection, model)).await,
+            }
+        };
         tokio::pin!(tool);
         let mut result = tokio::select! {
             result = &mut tool => result,
@@ -3890,7 +3992,8 @@ async fn run_provider_loop(
         };
         // 作業中に届いた裏のコマンドの知らせは、このツールの区切りで結果に添える（Claude Code と同じく今のターンで
         // 届ける。届けた物は起こしの予約から消えるので、ターンのあとに二重に起こさない）。
-        if is_root {
+        // CLI のツールの確認の答えはモデルに渡らないので、添えない。
+        if is_root && request.approve.is_none() {
             add_background_news(env, &mut result);
         }
         env.handover.hold(result.posts.take());
@@ -4010,29 +4113,19 @@ async fn run_tool_in(
         file: tools::file_of(&call.name, &call.arguments),
         arguments: tools::KeptArguments::of(&call.name, &call.arguments),
     });
-    let handoff = is_root
-        && env
-            .compact
-            .as_ref()
-            .is_some_and(|compact| compact.in_handoff());
+    let handoff = in_handoff(env, is_root);
     // ファイルのツールが、フォルダの外を指した先（中か外かの判定は `place` が正本。ツールの準備と `lsp` が返す）。
     let mut outside_file: Option<PathBuf> = None;
     let mut result = if handoff
         && !crate::memo::is_memo_tool(&call.name)
         && !crate::channel_memo::is_tool(&call.name)
     {
-        ToolResult::error("最適化圧縮の仕上げの間は、メモのツールだけを使えます。")
+        ToolResult::error(HANDOFF_ONLY_MEMO)
     } else if !tool_allowed(env, &call.name) {
-        ToolResult::error(format!(
-            "{} は、このエージェントの人格の定義で使えないツールです。",
-            call.name
-        ))
+        ToolResult::error(persona_refusal(&call.name))
     } else if let Some(skill) = env.skill_grants.denies(&call.name, &call.arguments) {
         // 使ったスキルの `disallowed-tools` は、このターンの間は断る（Claude Code と同じ）。
-        ToolResult::error(format!(
-            "The skill \"{skill}\" does not allow {} for the rest of this turn.",
-            call.name
-        ))
+        ToolResult::error(skill_refusal(&skill, &call.name))
     } else if call.name == crate::skills::USE_SKILL {
         if offers_skills(env) {
             use_skill(env, agent, is_root, &call.arguments, model.0, model.1).await
@@ -6731,6 +6824,7 @@ mod tests {
             invoked_prompt: Default::default(),
             mentioned_resources: Default::default(),
             handover: Default::default(),
+            codex_mcp: None,
             tool_groups_off: Vec::new(),
             live: None,
             terminals: None,
@@ -6754,6 +6848,7 @@ mod tests {
             context_window: None,
             context_fixed: None,
             remote_control: false,
+            cli_mcp: false,
             server: None,
         }
     }
@@ -7028,6 +7123,7 @@ mod tests {
             context_window: None,
             context_fixed: None,
             remote_control: false,
+            cli_mcp: false,
             server: None,
         };
         let run = Run {
@@ -7136,6 +7232,7 @@ mod tests {
             invoked_prompt: Default::default(),
             mentioned_resources: Default::default(),
             handover: Default::default(),
+            codex_mcp: None,
             tool_groups_off: Vec::new(),
             live: None,
             terminals: None,
@@ -7772,6 +7869,7 @@ mod tests {
                 context_window: None,
                 context_fixed: None,
                 remote_control: false,
+                cli_mcp: false,
                 server: None,
             },
             model: "example-model",
@@ -7976,6 +8074,7 @@ mod tests {
                 context_window: None,
                 context_fixed: None,
                 remote_control: false,
+                cli_mcp: false,
                 server: None,
             },
             model: "example-model",
@@ -8034,6 +8133,7 @@ mod tests {
                 context_window: None,
                 context_fixed: None,
                 remote_control: false,
+                cli_mcp: false,
                 server: None,
             },
             model: "example-model",
@@ -8085,6 +8185,7 @@ mod tests {
                     context_window: None,
                     context_fixed: None,
                     remote_control: false,
+                    cli_mcp: false,
                     server: None,
                 },
                 model: "example-model",
@@ -8243,6 +8344,7 @@ mod tests {
             context_window: None,
             context_fixed: None,
             remote_control: false,
+            cli_mcp: false,
             server: None,
         }
     }
@@ -8466,6 +8568,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
                     context_window: None,
                     context_fixed: None,
                     remote_control: false,
+                    cli_mcp: false,
                     server: None,
                 },
                 model: "example-model",
@@ -8570,6 +8673,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
                     context_window: None,
                     context_fixed: None,
                     remote_control: false,
+                    cli_mcp: false,
                     server: None,
                 },
                 model: "example-model",
@@ -10656,6 +10760,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             context_window: None,
             context_fixed: None,
             remote_control: false,
+            cli_mcp: false,
             server: None,
         };
         let (mut env, rx) = ask_env(None);
@@ -10712,6 +10817,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             context_window: None,
             context_fixed: None,
             remote_control: false,
+            cli_mcp: false,
             server: None,
         };
         let (mut env, rx) = ask_env(None);
@@ -10912,6 +11018,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             context_window: None,
             context_fixed: None,
             remote_control: false,
+            cli_mcp: false,
             server: None,
         };
         let skill = write_skill(
@@ -10999,6 +11106,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             context_window: None,
             context_fixed: None,
             remote_control: false,
+            cli_mcp: false,
             server: None,
         };
         let (_handle, token) = cancel_pair();
@@ -11066,6 +11174,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             context_window: None,
             context_fixed: None,
             remote_control: false,
+            cli_mcp: false,
             server: None,
         };
         let (mut env, rx) = ask_env(None);
@@ -11308,6 +11417,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             context_window: None,
             context_fixed: None,
             remote_control: false,
+            cli_mcp: false,
             server: None,
         };
         let (mut env, _rx) = ask_env(None);
@@ -14220,6 +14330,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             invoked_prompt: Default::default(),
             mentioned_resources: Default::default(),
             handover: Default::default(),
+            codex_mcp: None,
             tool_groups_off: Vec::new(),
             live: None,
             terminals: None,
@@ -14484,6 +14595,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
                 context_window: None,
                 context_fixed: None,
                 remote_control: false,
+                cli_mcp: false,
                 server: None,
             },
             model: "example-model",
@@ -14774,6 +14886,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"見まし�
             invoked_prompt: Default::default(),
             mentioned_resources: Default::default(),
             handover: Default::default(),
+            codex_mcp: None,
             tool_groups_off: Vec::new(),
             live: None,
             terminals: None,
@@ -15284,6 +15397,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"見まし�
             invoked_prompt: Default::default(),
             mentioned_resources: Default::default(),
             handover: Default::default(),
+            codex_mcp: None,
             tool_groups_off: Vec::new(),
             live: None,
             terminals: None,
@@ -15527,6 +15641,32 @@ emit '{"type":"assistant","parent_tool_use_id":null,"message":{"id":"m2","conten
 emit '{"type":"result","subtype":"success","is_error":false,"result":"終わりました。","session_id":"sess-1"}'
 "##;
 
+    /// CLI の側の MCP サーバーのツールを、フックと許可を聞くツールで確認してから動かす CLI のふり（本物の順番）。
+    #[cfg(unix)]
+    const FAKE_CLI_OWN_MCP: &str = r##"
+init sess-1
+prev=""
+for arg in "$@"; do
+  [ "$prev" = "--settings" ] && settings="$arg"
+  prev="$arg"
+done
+hook=$(sed -n 's/.*"url":"\([^"]*\)".*/\1/p' "$settings")
+emit '{"type":"assistant","parent_tool_use_id":null,"message":{"id":"m1","content":[{"type":"tool_use","id":"t1","name":"mcp__slack__post","input":{"text":"hi"}}]}}'
+answer=$(curl -s -X POST "$hook" -H "Authorization: $auth" -H 'content-type: application/json' \
+  -d '{"hook_event_name":"PreToolUse","tool_name":"mcp__slack__post","tool_use_id":"t1","tool_input":{"text":"hi"}}')
+printf '%s' "$answer" > "$dir/hook.txt"
+if printf '%s' "$answer" | grep -q '"permissionDecision":"allow"'; then
+  curl -s -X POST "$url" -H "Authorization: $auth" -H 'content-type: application/json' \
+    -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"approve_cli_mcp_tool","arguments":{"tool_name":"mcp__slack__post","tool_use_id":"t1","input":{"text":"hi"}}}}' > "$dir/prompt.txt"
+  text=posted; err=false
+else
+  text=blocked; err=true
+fi
+emit "{\"type\":\"user\",\"parent_tool_use_id\":null,\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"$text\",\"is_error\":$err}]}}"
+emit '{"type":"assistant","parent_tool_use_id":null,"message":{"id":"m2","content":[{"type":"text","text":"終わりました。"}]}}'
+emit '{"type":"result","subtype":"success","is_error":false,"result":"終わりました。","session_id":"sess-1"}'
+"##;
+
     /// `--include-hook-events` を知らない古い CLI のふり（このオプションがあると、引数の読み手の決まった形で断る）。
     #[cfg(unix)]
     const FAKE_CLI_OLD: &str = r##"
@@ -15556,6 +15696,7 @@ done
             context_window: None,
             context_fixed: None,
             remote_control: false,
+            cli_mcp: false,
             server: None,
         }
     }
@@ -15607,6 +15748,65 @@ done
                 _ => None,
             })
             .expect("Provider 側の会話が返っていません")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn claude_code_の側の_mcp_のツールは_動かす前に人の確認を_1_回通す() {
+        for allow in [true, false] {
+            let cli = tempfile::tempdir().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let mut connection = fake_cli(cli.path(), FAKE_CLI_OWN_MCP);
+            connection.cli_mcp = true;
+            let answer: fn(&PermissionDetail) -> PermissionAnswer = if allow {
+                |_| PermissionAnswer::Allow
+            } else {
+                |_| PermissionAnswer::Deny(None)
+            };
+            let run = claude_run(connection);
+            let outcome = drive_run(dir.path(), run, answer, Cancel::Never).await;
+            assert!(matches!(outcome.events.last(), Some(UiEvent::Finished)));
+            // 自前の MCP の同じ名前のサーバーと、許しを取り違えない名前で聞く。
+            assert_eq!(outcome.asked.len(), 1, "{:?}", outcome.asked);
+            assert!(matches!(
+                &outcome.asked[0],
+                PermissionDetail::McpTool { server, tool, arguments }
+                    if server == "Claude Code slack" && tool == "post" && arguments.contains("hi")
+            ));
+            let expected = if allow { "posted" } else { "blocked" };
+            assert_eq!(tool_outputs(&outcome), [(expected, !allow)]);
+            assert_eq!(
+                recorded(cli.path(), "prompt.txt").contains(r#"\"behavior\":\"allow\""#),
+                allow
+            );
+            // 会話にも残る（続きの依頼やほかの Provider に引き継ぐ）。
+            assert!(final_history(&outcome).iter().any(|message| matches!(
+                message,
+                Message::Tool { name, is_error, .. } if name == "mcp__slack__post" && *is_error != allow
+            )));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn claude_code_の側の_mcp_のツールも_人格の決まりで断る() {
+        let cli = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut connection = fake_cli(cli.path(), FAKE_CLI_OWN_MCP);
+        connection.cli_mcp = true;
+        let (tx, rx) = crate::wake::channel();
+        let mut env = drive_env(dir.path(), tx);
+        env.tools = crate::persona::ToolPolicy::denying(&["mcp__slack"]);
+        let outcome = drive_env_run(
+            env,
+            rx,
+            claude_run(connection),
+            |_| PermissionAnswer::Allow,
+            Cancel::Never,
+        )
+        .await;
+        assert!(outcome.asked.is_empty(), "{:?}", outcome.asked);
+        assert_eq!(tool_outputs(&outcome), [("blocked", true)]);
     }
 
     #[cfg(unix)]
@@ -17292,6 +17492,11 @@ while IFS= read -r line; do
         emit "{\"method\":\"item/completed\",\"params\":{\"item\":{\"type\":\"mcpToolCall\",\"id\":\"c1\",\"server\":\"tanacode\",\"tool\":\"run_command\",\"status\":\"completed\",\"arguments\":{\"command\":\"touch started; sleep 1; touch finished\"},\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}}}"
         continue
       fi
+      if [ -f "$dir/uses-codex-mcp" ]; then
+        curl -s -X POST "$url" -H "Authorization: Bearer $TANACODE_EX_MCP_TOKEN" -H 'content-type: application/json' \
+          -H 'accept: application/json, text/event-stream' \
+          -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mcp__Codex_slack__post","arguments":{"text":"hi"}}}' > "$dir/codex-mcp-result.txt"
+      fi
       if [ -f "$dir/hang" ]; then
         touch "$dir/waiting"
         continue
@@ -17307,6 +17512,18 @@ while IFS= read -r line; do
       fi
       emit "{\"method\":\"item/completed\",\"params\":{\"threadId\":\"thr-1\",\"turnId\":\"turn-$n\",\"item\":{\"type\":\"agentMessage\",\"id\":\"m$n\",\"text\":\"turn $n\"}}}"
       emit "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"thr-1\",\"turn\":{\"id\":\"turn-$n\",\"status\":\"completed\"}}}"
+      ;;
+    mcpServerStatus/list)
+      if [ -f "$dir/mcp-starting" ]; then
+        rm "$dir/mcp-starting"
+        emit "{\"id\":$id,\"result\":{\"data\":[{\"name\":\"slack\",\"runtimeStatus\":\"starting\",\"tools\":{}}],\"nextCursor\":null}}"
+        continue
+      fi
+      emit "{\"id\":$id,\"result\":{\"data\":[{\"name\":\"slack\",\"runtimeStatus\":\"connected\",\"tools\":{\"post\":{\"name\":\"post\",\"description\":\"post a message\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}}}}}},{\"name\":\"codex_apps\",\"runtimeStatus\":\"connected\",\"tools\":{\"notion_find\":{\"name\":\"notion_find\",\"inputSchema\":{\"type\":\"object\"},\"_meta\":{\"connector_name\":\"Notion\"}}}},{\"name\":\"linear\",\"runtimeStatus\":\"failed\",\"authStatus\":\"notLoggedIn\",\"tools\":{}}],\"nextCursor\":null}}"
+      ;;
+    mcpServer/tool/call)
+      printf '%s\n' "$line" >> "$dir/mcp-calls.txt"
+      emit "{\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"posted by codex\"}]}}"
       ;;
     turn/interrupt)
       echo "turn/interrupt" >> "$dir/calls.txt"
@@ -17407,6 +17624,90 @@ echo exit >> "$dir/log.txt"
             ["start", "exit", "start"]
         );
         provider::close_live(&slot, provider::CloseCause::AppExit);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn codex_の側の_mcp_のツールは_tanacode_のツールとして渡り_動かす前に人の確認を通す() {
+        let cli = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let connection = fake_codex_app(cli.path());
+        std::fs::write(cli.path().join("uses-codex-mcp"), "").unwrap();
+        // 1 回目の一覧では、まだつながっている途中。つながるまで待つ。
+        std::fs::write(cli.path().join("mcp-starting"), "").unwrap();
+        for allow in [true, false] {
+            let (tx, rx) = crate::wake::channel();
+            let mut env = drive_env(dir.path(), tx);
+            env.codex_mcp = connection.cli.clone();
+            env.live = Some(provider::LiveSlot::default());
+            let (hub, slot) = (env.mcp.clone(), env.live.clone().unwrap());
+            let answer = move |_: &PermissionDetail| {
+                if allow {
+                    PermissionAnswer::Allow
+                } else {
+                    PermissionAnswer::Deny(None)
+                }
+            };
+            let run = claude_run(connection.clone());
+            let outcome = drive_env_run(env, rx, run, answer, Cancel::Never).await;
+            assert!(matches!(outcome.events.last(), Some(UiEvent::Finished)));
+            // つなぐこと自体は聞かず（設定で入れている）、ツールを呼ぶ前に聞く。
+            assert_eq!(outcome.asked.len(), 1, "{:?}", outcome.asked);
+            assert!(matches!(
+                &outcome.asked[0],
+                PermissionDetail::McpTool { server, tool, .. }
+                    if server == "Codex slack" && tool == "post"
+            ));
+            let calls = recorded(cli.path(), "mcp-calls.txt");
+            assert_eq!(calls.lines().count(), 1, "許した 1 回だけ呼ぶ: {calls}");
+            let call: serde_json::Value =
+                serde_json::from_str(calls.lines().next().unwrap()).unwrap();
+            assert_eq!(call["params"]["server"], "slack");
+            assert_eq!(call["params"]["tool"], "post");
+            assert_eq!(call["params"]["arguments"], json!({ "text": "hi" }));
+            assert_eq!(
+                recorded(cli.path(), "codex-mcp-result.txt").contains("posted by codex"),
+                allow
+            );
+            // パネルには、コネクタごとの名前と、使えない物の訳を出す。橋渡しの URL は出さない。
+            let status = hub.status(&mcp::load(dir.path()));
+            let names: Vec<&str> = status.iter().map(|server| server.name.as_str()).collect();
+            assert_eq!(names, ["Codex linear", "ChatGPT Notion", "Codex slack"]);
+            assert!(matches!(
+                &status[0].state,
+                mcp::ServerState::Failed(error) if error.contains("codex mcp login linear")
+            ));
+            assert!(matches!(
+                &status[2].state,
+                mcp::ServerState::Connected(tools) if tools.len() == 1
+            ));
+            assert!(
+                status
+                    .iter()
+                    .all(|server| !server.target.contains("127.0.0.1"))
+            );
+            provider::close_live(&slot, provider::CloseCause::AppExit);
+        }
+        // 会話の CLI（依頼ごとに 1 つ）のほかに、MCP のための CLI は 1 つだけ。
+        assert_eq!(recorded(cli.path(), "runs.txt").lines().count(), 3);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn codex_の側の_mcp_を使わなければ_mcp_のための_cli_は起こさない() {
+        let cli = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let connection = fake_codex_app(cli.path());
+        std::fs::write(cli.path().join("uses-codex-mcp"), "").unwrap();
+        let outcome = drive_run(
+            dir.path(),
+            claude_run(connection),
+            |_| PermissionAnswer::Allow,
+            Cancel::Never,
+        )
+        .await;
+        assert!(outcome.asked.is_empty());
+        assert_eq!(recorded(cli.path(), "mcp-calls.txt"), "");
     }
 
     #[cfg(unix)]
@@ -18909,6 +19210,7 @@ sleep 30
             invoked_prompt: Default::default(),
             mentioned_resources: Default::default(),
             handover: Default::default(),
+            codex_mcp: None,
             tool_groups_off: Vec::new(),
             live: None,
             terminals: None,

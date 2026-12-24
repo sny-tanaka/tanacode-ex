@@ -28,6 +28,7 @@ fn bench_app(dir: &std::path::Path) -> TanacodeApp {
             claude_dir: String::new(),
             color: crate::settings::ProfileColor::default(),
             remote_control: false,
+            cli_mcp: false,
             server: Default::default(),
         }],
         model: Some("example-model".to_owned()),
@@ -413,6 +414,7 @@ fn perf_bench_idle_usage() {
         claude_dir: claude_dir.display().to_string(),
         color: crate::settings::ProfileColor::default(),
         remote_control: false,
+        cli_mcp: false,
         server: Default::default(),
     };
     let key = crate::provider::usage_key(&profile).unwrap();

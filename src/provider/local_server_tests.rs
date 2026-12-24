@@ -127,6 +127,7 @@ while (my $client = $server->accept) {
             claude_dir: String::new(),
             color: Default::default(),
             remote_control: false,
+            cli_mcp: false,
             server: ServerSettings {
                 command: self.command(),
                 idle_minutes,

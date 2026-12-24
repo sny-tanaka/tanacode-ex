@@ -2474,6 +2474,7 @@ mod tests {
             claude_dir: String::new(),
             color: crate::settings::ProfileColor::default(),
             remote_control: false,
+            cli_mcp: false,
             server: Default::default(),
         };
         for tool in definitions(&[ollama]) {

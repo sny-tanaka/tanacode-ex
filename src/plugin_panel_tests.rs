@@ -13,6 +13,7 @@ fn app_in(folder: &Path) -> TanacodeApp {
             claude_dir: String::new(),
             color: crate::settings::ProfileColor::default(),
             remote_control: false,
+            cli_mcp: false,
             server: Default::default(),
         }],
         model: Some("example-model".to_owned()),

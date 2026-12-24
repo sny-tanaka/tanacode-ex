@@ -2424,6 +2424,8 @@ struct ConnectionForm {
     color: crate::settings::ProfileColor,
     /// Remote Control を使うか（Claude Code の接続だけ。新しく足すときは切）。
     remote_control: bool,
+    /// CLI の側に登録してある MCP サーバーも使うか（Claude Code と Codex の接続だけ。新しく足すときは切）。
+    cli_mcp: bool,
     /// サーバーを使うときだけ動かす設定（OpenAI 互換 API の接続だけ）。
     server: crate::settings::ServerSettings,
     error: Option<String>,
@@ -5868,6 +5870,7 @@ impl TanacodeApp {
                         claude_dir: profile.claude_dir.clone(),
                         color: profile.color,
                         remote_control: profile.remote_control,
+                        cli_mcp: profile.cli_mcp,
                         server: profile.server.clone(),
                         error: None,
                     });
@@ -15210,6 +15213,10 @@ impl TanacodeApp {
             invoked_prompt: Default::default(),
             mentioned_resources: Default::default(),
             handover: Default::default(),
+            codex_mcp: connection
+                .cli
+                .clone()
+                .filter(|_| connection.cli_mcp && kind == ProviderKind::Codex),
             tool_groups_off: Vec::new(),
             live: Some(agent.live.clone()),
         }
@@ -24517,6 +24524,7 @@ impl TanacodeApp {
                 claude_dir: profile.claude_dir.clone(),
                 color: profile.color,
                 remote_control: profile.remote_control,
+                cli_mcp: profile.cli_mcp,
                 server: profile.server.clone(),
                 error: None,
             });
@@ -24540,6 +24548,7 @@ impl TanacodeApp {
                     claude_dir: String::new(),
                     color: crate::settings::ProfileColor::next_free(&self.settings.connections),
                     remote_control: false,
+                    cli_mcp: false,
                     server: Default::default(),
                     error: None,
                 });
@@ -24823,6 +24832,24 @@ impl TanacodeApp {
                     )
                     .on_hover_text(self.l.t("remote_control_tip"));
                 }
+                if form.kind.uses_cli() {
+                    // CLI の側に登録してある MCP サーバーも使うか（Claude Code・Codex だけ）。
+                    ui.horizontal(|ui| {
+                        Icon::Plug.show(ui, IconSize::Large, theme::TEXT_SECONDARY);
+                        field_label(ui, self.l.t("cli_mcp_title"));
+                    });
+                    let (label, help, tip) = if form.kind == ProviderKind::Claude {
+                        (
+                            "cli_mcp_claude",
+                            "cli_mcp_claude_help",
+                            "cli_mcp_claude_tip",
+                        )
+                    } else {
+                        ("cli_mcp_codex", "cli_mcp_codex_help", "cli_mcp_codex_tip")
+                    };
+                    widgets::check_with(ui, &mut form.cli_mcp, &self.l.t(label), &self.l.t(help))
+                        .on_hover_text(self.l.t(tip));
+                }
                 if let Some(error) = &form.error {
                     ui.label(RichText::new(error).color(theme::DANGER));
                 }
@@ -24949,6 +24976,8 @@ impl TanacodeApp {
             color: form.color,
             // Remote Control は Claude Code の接続だけ（種類を替えたときに残さない）。
             remote_control: form.kind == ProviderKind::Claude && form.remote_control,
+            // CLI の側の MCP サーバーは、CLI で動く接続だけ（同じく、種類を替えたときに残さない）。
+            cli_mcp: form.kind.uses_cli() && form.cli_mcp,
             // 起動コマンドは OpenAI 互換 API の接続だけ（種類を替えたときに残さない）。
             server: if form.kind == ProviderKind::Compatible {
                 crate::settings::ServerSettings {
@@ -35702,6 +35731,7 @@ mod tests {
             claude_dir: String::new(),
             color: crate::settings::ProfileColor::default(),
             remote_control: false,
+            cli_mcp: false,
             server: Default::default(),
         }
     }
@@ -35735,6 +35765,7 @@ mod tests {
             claude_dir: String::new(),
             color: crate::settings::ProfileColor::default(),
             remote_control: false,
+            cli_mcp: false,
             server: Default::default(),
         });
         app.settings.provider = Some("claude".to_owned());
@@ -36409,6 +36440,7 @@ mod tests {
             claude_dir: claude_dir.display().to_string(),
             color: crate::settings::ProfileColor::default(),
             remote_control: false,
+            cli_mcp: false,
             server: Default::default(),
         };
         let key = crate::provider::usage_key(&profile).unwrap();
@@ -36457,6 +36489,7 @@ mod tests {
             claude_dir: home.join(name).display().to_string(),
             color: crate::settings::ProfileColor::default(),
             remote_control: false,
+            cli_mcp: false,
             server: Default::default(),
         };
         let key = crate::provider::usage_key(&profile).unwrap();
@@ -44428,6 +44461,7 @@ mod tests {
             claude_dir: String::new(),
             color: Default::default(),
             remote_control: false,
+            cli_mcp: false,
             server: crate::settings::ServerSettings {
                 command: command.to_owned(),
                 idle_minutes: 30,
@@ -44522,6 +44556,7 @@ mod tests {
             claude_dir: "~/.claude-home".to_owned(),
             color: crate::settings::ProfileColor::default(),
             remote_control: true,
+            cli_mcp: false,
             server: Default::default(),
         });
         app.set_agent_connection(index, Some(("other".to_owned(), "m".to_owned())));
@@ -45791,6 +45826,7 @@ mod tests {
                     claude_dir: String::new(),
                     color: crate::settings::ProfileColor::default(),
                     remote_control: false,
+                    cli_mcp: false,
                     server: Default::default(),
                 })
                 .collect(),
@@ -62277,6 +62313,7 @@ mod tests {
                 claude_dir: String::new(),
                 color: crate::settings::ProfileColor::default(),
                 remote_control: false,
+                cli_mcp: false,
                 server: Default::default(),
             }],
             model: Some("example-model".to_owned()),
@@ -62362,6 +62399,7 @@ mod tests {
                 claude_dir: String::new(),
                 color: crate::settings::ProfileColor::default(),
                 remote_control: false,
+                cli_mcp: false,
                 server: Default::default(),
             }],
             model: Some("example-model".to_owned()),
@@ -63558,6 +63596,7 @@ mod tests {
             claude_dir: config.to_string_lossy().into_owned(),
             color: crate::settings::ProfileColor::default(),
             remote_control: false,
+            cli_mcp: false,
             server: Default::default(),
         }
     }
@@ -66638,6 +66677,7 @@ mod tests {
             claude_dir: String::new(),
             color: crate::settings::ProfileColor::default(),
             remote_control: false,
+            cli_mcp: false,
             server: Default::default(),
             error: None,
         };
@@ -66714,6 +66754,7 @@ mod tests {
             claude_dir: String::new(),
             color: crate::settings::ProfileColor::default(),
             remote_control: false,
+            cli_mcp: false,
             server: Default::default(),
             error: None,
         };
@@ -66745,6 +66786,7 @@ mod tests {
             claude_dir: "~/.claude-work".to_owned(),
             color: crate::settings::ProfileColor::default(),
             remote_control: false,
+            cli_mcp: false,
             server: Default::default(),
             error: None,
         };
@@ -67086,6 +67128,7 @@ mod tests {
             claude_dir: String::new(),
             color: crate::settings::ProfileColor::default(),
             remote_control: false,
+            cli_mcp: false,
             server: Default::default(),
             error: None,
         };
@@ -67104,6 +67147,7 @@ mod tests {
             claude_dir: String::new(),
             color: crate::settings::ProfileColor::default(),
             remote_control: false,
+            cli_mcp: false,
             server: Default::default(),
             error: None,
         });
@@ -67336,6 +67380,7 @@ mod tests {
             claude_dir: String::new(),
             color,
             remote_control: false,
+            cli_mcp: false,
             server: Default::default(),
         };
         app.settings.connections = vec![
@@ -67419,6 +67464,7 @@ mod tests {
             claude_dir: String::new(),
             color: crate::settings::ProfileColor::default(),
             remote_control: false,
+            cli_mcp: false,
             server: Default::default(),
         });
         app.settings_page = Some(SettingsPage::Connections);

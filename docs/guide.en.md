@@ -212,6 +212,8 @@ In Search you can narrow posts by channel and author, and include archived chann
 
 Under You in the … menu you can change your status, your name and icon, and your custom stamps, and check the usage limits of each account. Pictures for the icon and stamps come from the photos on your phone.
 
+Settings at the bottom of You lets you change the default connection and model, language, notifications, automatic compaction, automatic deletion of old archives, and permissions, and shows plugins that could not be loaded. Adding connections, signing in, remote control and app updates stay in the settings on your Mac.
+
 Create a channel from New channel in the channel list. Choose its working folder from inside your Mac's home folder or an external disk, or make a new one. Channel settings below the member list lets you change the name and working folder, turn "Respond to posts without a mention" on or off, and archive the channel. Restore it from Archived channels in the channel list.
 
 Agent definitions are deleted on the Mac. Editing a definition does not change agents that are already in a channel.

@@ -181,6 +181,7 @@
       // エージェント定義は、切れて届かなかった物を頼み直す（書きかけはそのまま）
       if (inDefs()) enterDefs();
       if (inMe()) enterMe();
+      if (inSettings()) enterSettings();
       if (inAdd()) enterAdd();
       if (inArchived() || inRoomArchive()) enterArchived();
       if (inRoomForm()) enterRoom();
@@ -328,7 +329,8 @@
   const inDefs = () => ['defs', 'def'].includes(route().get('v'));
   // 自分の画面（ステータス・名前とアイコン・利用枠・スタンプ）。#v=me
   const inMe = () => route().get('v') === 'me';
-  const inPanel = () => inMe() || inFind() || inFiles() || inScm() || inTerm() || inWeb() || inInfo() || inDefs() || inRoomForm() || inRoomArchive();
+  const inSettings = () => route().get('v') === 'settings';
+  const inPanel = () => inMe() || inSettings() || inFind() || inFiles() || inScm() || inTerm() || inWeb() || inInfo() || inDefs() || inRoomForm() || inRoomArchive();
   // 上から読む画面（一覧）か。会話と違い、一番下に付けず、戻ったら前に見ていた所を出す
   const readsDown = () => !opened() || isView(opened());
   // 画面の中の移動は pushState で行い、履歴に何番目かを持たせる（書きかけを聞いて「やめる」を選んだとき、
@@ -1775,7 +1777,193 @@
       }
     }
     stampSection(view, value);
+    const more = el('div', 'rows');
+    more.append(listRow({ lead: iconFace('settings'), name: M.settings, sub: M.settings_lead, to: { v: 'settings' }, tag: icon('chevron'), className: 'agent-row' }));
+    view.append(el('h3', 'section-title', M.settings), more);
     return undefined;
+  }
+
+  // ---- 設定 ----
+  // 出す行と、選べる値かの確かめは Mac が決める（phone_settings.rs）。ここは行の種類（switch・choice・number・model・hosts など）を描くだけ。
+  // settings: { sections: 届いた区切り（まだなら null）, error, busy, saved: 保存した区切り, refused: { row, reason }, typed: 打っている字（行ごと）,
+  // picks: 接続とモデルの書きかけ（既定と判定） }
+  let settings = null;
+  const SETTINGS_ICONS = { model: 'chat', language: 'globe', notifications: 'bell', usage: 'clock', translate: 'at', compact: 'context', archive: 'archive', judge: 'question', tool_groups: 'mcp', always_allow: 'check_circle', browser_hosts: 'globe', plugins: 'warning' };
+  const pickName = (row) => (row.judge ? 'judge' : 'model');
+  async function enterSettings() {
+    if (!settings) settings = { sections: null, error: '', busy: false, saved: '', refused: null, typed: {}, picks: {} };
+    const mine = settings;
+    render();
+    try {
+      mine.sections = (await call('settings_open')).sections;
+      mine.error = '';
+      for (const row of mine.sections.flatMap(({ rows }) => rows)) {
+        if (row.type !== 'model') continue;
+        const { connections, connection, model, effort } = row;
+        const now = { connection, model, effort };
+        const held = mine.picks[pickName(row)];
+        // 書きかけがあれば残し、比べる元だけを新しくする
+        const draft = held && JSON.stringify(held.draft) !== held.base ? held.draft : now;
+        mine.picks[pickName(row)] = Object.assign(held || { models: new Map() }, { form: { connections }, draft, base: JSON.stringify(now) });
+      }
+    } catch (error) {
+      if (error.message !== 'offline') mine.error = failure(error);
+    }
+    if (!inSettings()) return;
+    render();
+    loadSettingModels();
+  }
+  // 開いている区切りに出る、接続のモデルの一覧を読む
+  function loadSettingModels() {
+    const pick = settings.picks[route().get('s')];
+    if (pick && pick.draft.connection && !pick.models.has(pick.draft.connection)) loadModels(pick.draft.connection, false, pick);
+  }
+  async function setSetting(kind, args, row, done = () => {}) {
+    if (settings.busy) return;
+    Object.assign(settings, { busy: true, saved: '', refused: null });
+    render();
+    try {
+      const value = await call(`settings_${kind}`, args);
+      if (value.state === 'done') done();
+      else settings.refused = { row, reason: value.reason || M.error_not_found };
+    } catch (error) {
+      settings.refused = { row, reason: failure(error) };
+    }
+    settings.busy = false;
+    if (inSettings()) enterSettings();
+  }
+  // 一覧で名前の下に出す、今の値
+  function settingNow({ rows: [first] }) {
+    if (first.type === 'choice') return (first.options.find(({ id }) => id === first.value) || {}).label || '';
+    if (first.type !== 'model') return '';
+    const { label = '' } = first.connections.find(({ id }) => id === first.connection) || {};
+    return [label, first.model].filter(Boolean).join(' · ');
+  }
+  function renderSettings(view) {
+    const at = route().get('s');
+    const shown = settings && settings.sections && settings.sections.find(({ id }) => id === at);
+    setTitle(shown ? shown.title : M.settings);
+    if (!settings) return;
+    if (settings.error) return view.append(el('p', 'lead', settings.error));
+    if (!settings.sections) return;
+    if (!shown) {
+      settings.saved = '';
+      const box = el('div', 'rows');
+      box.append(...settings.sections.map((part) => listRow({ lead: iconFace(SETTINGS_ICONS[part.id] || 'settings'), name: part.title, sub: settingNow(part), to: { v: 'settings', s: part.id }, tag: icon('chevron'), className: 'agent-row' })));
+      view.append(box, el('p', 'field-note add-note settings-mac', M.settings_on_mac));
+      return;
+    }
+    if (settings.saved === at) {
+      const note = el('p', 'field-note add-note', M.settings_saved);
+      note.setAttribute('role', 'status');
+      view.append(note);
+    }
+    const form = el('div', 'def-form settings-form');
+    for (const row of shown.rows) settingRow(form, row);
+    view.append(form);
+    return undefined;
+  }
+  function settingError(view, id) {
+    if (!settings.refused || settings.refused.row !== id) return;
+    const node = el('p', 'field-error', settings.refused.reason);
+    node.setAttribute('role', 'alert');
+    view.append(node);
+  }
+  function settingField(view, label, control) {
+    const wrap = el('label', 'field');
+    wrap.append(el('span', 'field-name', label), control);
+    view.append(wrap);
+  }
+  function settingRow(view, row) {
+    const set = (value) => setSetting('set', { row: row.id, value }, row.id, () => { if (row.id === 'language') window.location.reload(); });
+    if (row.type === 'note') view.append(el('p', 'field-note setting-note', row.text));
+    else if (row.type === 'place') view.append(el('h3', 'section-title', row.text));
+    else if (row.type === 'switch') {
+      const wrap = el('label', 'row agent-row switch-row');
+      const text = el('span', 'row-text');
+      text.append(el('span', 'row-name', row.label));
+      if (row.note) text.append(el('span', 'row-sub', row.note));
+      const input = el('input', 'switch');
+      input.type = 'checkbox';
+      input.setAttribute('role', 'switch');
+      input.checked = row.on;
+      input.disabled = row.disabled || settings.busy;
+      input.addEventListener('change', () => { row.on = input.checked; set(input.checked); });
+      wrap.append(text, input);
+      view.append(wrap);
+      settingError(view, row.id);
+    } else if (row.type === 'choice') {
+      settingField(view, row.label, picker(row.options, row.value, (value) => { row.value = value; set(value); }, settings.busy));
+      settingError(view, row.id);
+    } else if (row.type === 'number') {
+      const saved = row.value === null ? '' : String(row.value);
+      const input = el('input', `when-input setting-${row.id}`);
+      Object.assign(input, { type: 'text', inputMode: 'numeric', autocomplete: 'off', placeholder: row.hint, value: row.id in settings.typed ? settings.typed[row.id] : saved });
+      const save = iconButton('secondary', 'check', M.save, () => setSetting('set', { row: row.id, value: input.value ? Number(input.value) : null }, row.id, () => { delete settings.typed[row.id]; settings.saved = route().get('s'); }));
+      const ready = () => { save.disabled = settings.busy || input.value === saved; };
+      input.addEventListener('input', () => {
+        const digits = input.value.replace(/[^0-9]/g, '').slice(0, 12);
+        if (digits !== input.value) input.value = digits;
+        settings.typed[row.id] = digits;
+        ready();
+      });
+      settingField(view, row.label, input);
+      settingError(view, row.id);
+      ready();
+      view.append(save);
+    } else if (row.type === 'model') {
+      const name = pickName(row);
+      const pick = settings.picks[name];
+      if (!pick.form.connections.length) return void view.append(el('p', 'field-note setting-note', M.def_no_connection));
+      const save = iconButton('secondary', 'check', M.save, () => setSetting('model', { judge: row.judge, ...pick.draft }, name, () => { pick.base = JSON.stringify(pick.draft); settings.saved = route().get('s'); }));
+      const ready = () => { save.disabled = settings.busy || JSON.stringify(pick.draft) === pick.base || Boolean(pick.draft.connection && !pick.draft.model); };
+      connectionFields(view, pick, pick, (key, value) => { pick.draft[key] = value; ready(); });
+      settingError(view, name);
+      ready();
+      view.append(save);
+    } else if (row.type === 'hosts') hostRows(view, row);
+    else if (row.type === 'check_plugins') {
+      const again = iconButton('secondary', 'reload', row.busy ? M.plugins_checking : M.plugins_reload, () => setSetting('plugins', {}, 'plugins'));
+      again.disabled = row.busy || settings.busy;
+      settingError(view, 'plugins');
+      view.append(again);
+      // 読み終わるまで、少しずつ待って読み直す
+      if (row.busy && !settings.waiting) settings.waiting = setTimeout(() => { settings.waiting = 0; if (inSettings()) enterSettings(); }, MODELS_WAIT_MS);
+    } else if (row.type === 'problem') {
+      const card = el('section', 'card setting-problem');
+      card.append(el('div', 'usage-name', row.text), ...row.lines.map((line) => el('p', line.error ? 'field-error' : 'field-note', line.text)));
+      view.append(card);
+    }
+    return undefined;
+  }
+  function hostRows(view, row) {
+    const rows = el('div', 'rows');
+    const line = (host, tail) => {
+      const node = el('div', 'row agent-row add-row');
+      const text = el('span', 'row-text');
+      text.append(el('span', 'row-name', host));
+      node.append(text, tail);
+      return node;
+    };
+    rows.append(...row.fixed.map((host) => line(host, el('span', 'badge', M.browser_hosts_default))), ...row.hosts.map((host) => {
+      const remove = iconButton('tool-button', 'trash', M.browser_hosts_remove, () => setSetting('host', { host, on: false }, 'hosts'));
+      remove.setAttribute('aria-label', `${M.browser_hosts_remove}: ${host}`);
+      remove.disabled = settings.busy;
+      return line(host, remove);
+    }));
+    view.append(rows);
+    const input = el('input', 'when-input setting-host');
+    Object.assign(input, { type: 'text', inputMode: 'url', autocapitalize: 'off', autocomplete: 'off', spellcheck: false, placeholder: M.browser_hosts_placeholder, value: settings.typed.host || '' });
+    input.setAttribute('aria-label', M.browser_hosts_placeholder);
+    const add = iconButton('secondary', 'add', M.browser_hosts_add, () => setSetting('host', { host: input.value.trim(), on: true }, 'hosts', () => { settings.typed.host = ''; }));
+    const ready = () => { add.disabled = settings.busy || !input.value.trim(); };
+    input.addEventListener('input', () => { settings.typed.host = input.value; ready(); });
+    ready();
+    const box = el('div', 'field');
+    box.append(input);
+    view.append(box);
+    settingError(view, 'hosts');
+    view.append(add);
   }
   function meErrorAt(view) {
     const node = el('p', 'field-error', me.refused.reason);
@@ -6389,8 +6577,9 @@
     if (mine.form && mine.draft.connection) loadModels(mine.draft.connection, false);
   }
   // 接続のモデルの一覧。Mac が読み終わるまで、少しずつ待って聞き直す
-  async function loadModels(connection, reload) {
-    const mine = def;
+  // mine: 書きかけの入れ物（def か、設定の画面の settings.picks の 1 つ）
+  async function loadModels(connection, reload, mine = def) {
+    const stale = () => mine !== def && !(settings && Object.values(settings.picks).includes(mine));
     if ((mine.models.get(connection) || {}).state === 'loading') return;
     mine.models.set(connection, { state: 'loading' });
     render();
@@ -6398,13 +6587,13 @@
     try {
       for (let tries = 0; tries < MODELS_TRIES; tries += 1) {
         value = await call('def_models', { connection, reload: reload && !tries });
-        if (def !== mine) return;
+        if (stale()) return;
         if (value.state !== 'loading') break;
         await new Promise((resolve) => { setTimeout(resolve, MODELS_WAIT_MS); });
-        if (def !== mine) return;
+        if (stale()) return;
       }
     } catch { value = { state: 'failed' }; }
-    if (def !== mine) return;
+    if (stale()) return;
     mine.models.set(connection, value.state === 'loading' ? { state: 'failed' } : value);
     // 接続を選んで、まだモデルを選んでいなければ、先頭を選んでおく（Mac と同じ）
     if (value.models && mine.draft.connection === connection && !mine.draft.model) mine.draft.model = value.models[0] || null;
@@ -6470,7 +6659,7 @@
     wrap.append(el('span', 'field-name', caption), control);
     view.append(wrap);
     if (note) view.append(el('p', 'field-note', note));
-    if (def.refused && def.refused.field === name) {
+    if (inDefs() && def.refused && def.refused.field === name) {
       control.classList.add('refused');
       wrap.after(el('p', 'field-error', def.refused.reason));
     }
@@ -6526,21 +6715,21 @@
     view.append(box);
   }
   // 接続 → モデル → エフォートの順（前を変えたら、後ろは選び直す。Mac と同じ）
-  function connectionFields(view) {
-    const { form, draft } = def;
+  // 接続・モデル・エフォートの欄。change は欄を変えたときに呼ぶ
+  function connectionFields(view, mine, { form, draft, models } = mine, changed = change) {
     const chosen = form.connections.find(({ id }) => id === draft.connection) || form.connections[0];
     const pickConnection = (id) => {
       Object.assign(draft, { model: null, effort: null });
-      change('connection', id);
-      const known = def.models.get(id);
+      changed('connection', id);
+      const known = models.get(id);
       if (known && known.models) draft.model = known.models[0] || null;
       render();
-      if (id && !(known && known.models)) loadModels(id, false);
+      if (id && !(known && known.models)) loadModels(id, false, mine);
     };
-    field(view, 'connection', M.picker_connection, picker(form.connections, draft.connection, pickConnection), form.connections.length > 1 ? '' : M.def_no_connection);
-    if (!draft.connection) field(view, 'model', M.picker_model, picker([{ id: null, label: chosen.model }], null, () => {}, true));
-    else {
-      const known = def.models.get(draft.connection) || { state: 'loading' };
+    field(view, 'connection', M.picker_connection, picker(form.connections, draft.connection, pickConnection), form.connections.length > 1 || mine !== def ? '' : M.def_no_connection);
+    if (!draft.connection && chosen.model) field(view, 'model', M.picker_model, picker([{ id: null, label: chosen.model }], null, () => {}, true));
+    else if (draft.connection) {
+      const known = models.get(draft.connection) || { state: 'loading' };
       const names = known.models || [];
       const items = [
         ...(draft.model ? [] : [{ id: null, label: known.state === 'loading' ? M.loading_models : M.template_pick_model }]),
@@ -6548,10 +6737,10 @@
         ...(draft.model && !names.includes(draft.model) ? [draft.model] : []).concat(names).map((name) => ({ id: name, label: name })),
       ];
       const why = { failed: M.def_models_failed, asleep: M.def_models_asleep, gone: M.def_models_failed }[known.state] || '';
-      field(view, 'model', M.picker_model, picker(items, draft.model, (id) => { change('model', id); render(); }, items.length < 2 && !names.length), why || (known.state === 'loading' && draft.model ? M.loading_models : ''));
-      if (why) view.append(iconButton('tool-button field-tool', 'reload', M.def_models_reload, () => loadModels(draft.connection, true)));
+      field(view, 'model', M.picker_model, picker(items, draft.model, (id) => { changed('model', id); render(); }, items.length < 2 && !names.length), why || (known.state === 'loading' && draft.model ? M.loading_models : ''));
+      if (why) view.append(iconButton('tool-button field-tool', 'reload', M.def_models_reload, () => loadModels(draft.connection, true, mine)));
     }
-    field(view, 'effort', M.effort, picker(chosen.efforts, draft.effort, (id) => change('effort', id)));
+    if (chosen.efforts) field(view, 'effort', M.effort, picker(chosen.efforts, draft.effort, (id) => changed('effort', id)));
   }
   function renderDef(view) {
     setTitle(def && def.member ? M.agent_edit : def && def.at ? M.def_edit : M.def_new);
@@ -6572,7 +6761,7 @@
     named.append(el('span', 'name-at', '@'), name);
     field(form, 'name', M.agent_profile_name, named);
 
-    connectionFields(form);
+    connectionFields(form, def);
 
     const size = el('input', 'def-context');
     Object.assign(size, { type: 'text', inputMode: 'numeric', autocomplete: 'off', placeholder: M.context_size_auto, value: draft.context_size === null ? '' : String(draft.context_size) });
@@ -6669,6 +6858,7 @@
     else if (inRoomForm()) renderRoom(view);
     else if (inRoomArchive()) renderArchived(view);
     else if (inMe()) renderMe(view);
+    else if (inSettings()) renderSettings(view);
     else if (params.get('v') === 'drafts') renderDrafts(view);
     else if (params.get('v') === 'agents') renderAgents(view);
     else if (params.get('v') === 'search') renderSearch(view);
@@ -6879,6 +7069,7 @@
       else if (inWeb()) enterWeb();
       else if (inDefs()) enterDefs();
       else if (inMe()) enterMe();
+      else if (inSettings()) enterSettings();
       else if (inAdd()) enterAdd();
       else if (inArchived() || inRoomArchive()) enterArchived();
       else if (inRoomForm()) enterRoom();
@@ -7050,6 +7241,7 @@
     else if (params.has('at')) go({ v: 'channel' }, trailNow(), false, 'back');
     else if (inRoomForm() || inRoomArchive()) back({}, []);
     else if (inDefs()) back({ v: 'agents' });
+    else if (inSettings()) back(params.has('s') ? { v: 'settings' } : { v: 'me' });
     else if (route().get('v') === 'drafts' || inMe()) back({}, []);
     else goBack(key);
   });
@@ -7098,6 +7290,7 @@
   else if (inWeb()) enterWeb();
   else if (inDefs()) enterDefs();
   else if (inMe()) enterMe();
+  else if (inSettings()) enterSettings();
   else render();
   // 前のページが取り消しの途中で消えていれば、つながったら続ける
   readBacks();

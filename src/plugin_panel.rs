@@ -954,7 +954,7 @@ impl TanacodeApp {
 }
 
 /// 作業フォルダの短い名前（見出しと知らせに出す。名前が無ければ場所の全部）。
-fn short_folder_name(workspace: &Path) -> String {
+pub(super) fn short_folder_name(workspace: &Path) -> String {
     workspace.file_name().map_or_else(
         || workspace.display().to_string(),
         |name| name.to_string_lossy().into_owned(),

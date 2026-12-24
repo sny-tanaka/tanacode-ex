@@ -81,7 +81,7 @@ const APP_CSS: &str = include_str!("../assets/remote/app.css");
 const APP_SERVICE_WORKER: &str = include_str!("../assets/remote/sw.js");
 
 /// スマホの画面の文言の鍵（ロケールの `remote_app_` の後ろ）。画面のスクリプトでも同じ名前で引く。
-const APP_MESSAGE_KEYS: [&str; 247] = [
+const APP_MESSAGE_KEYS: [&str; 251] = [
     "row_menu",
     "row_copy",
     "row_copied",
@@ -334,10 +334,15 @@ const APP_MESSAGE_KEYS: [&str; 247] = [
     "browser_open_tab",
     "browser_url_invalid",
     "browser_width_other",
+    "settings_lead",
+    "settings_on_mac",
+    "settings_saved",
+    "plugins_checking",
 ];
 
 /// スマホの画面で使うアイコン（画面のスクリプトの中の名前と、Mac と同じ線画）。
-const APP_ICONS: [(&str, Icon); 64] = [
+const APP_ICONS: [(&str, Icon); 65] = [
+    ("settings", Icon::Settings),
     ("clock", Icon::Schedule),
     ("archive", Icon::Archive),
     ("unarchive", Icon::Unarchive),
@@ -407,7 +412,7 @@ const APP_ICONS: [(&str, Icon); 64] = [
 const APP_ICON_SIZE: IconSize = IconSize::Medium;
 
 /// スマホの画面で、Mac の画面と同じ文をそのまま使う文言の鍵（ロケールの鍵のまま。画面のスクリプトでも同じ名前で引く）。
-const APP_SHARED_KEYS: [&str; 261] = [
+const APP_SHARED_KEYS: [&str; 267] = [
     // エージェント定義の欄（Mac のダイアログと同じ文）
     "profile_icon",
     "avatar_template",
@@ -677,6 +682,12 @@ const APP_SHARED_KEYS: [&str; 261] = [
     "browser_width_full",
     "browser_width_phone",
     "browser_width_tablet",
+    "settings",
+    "plugins_reload",
+    "browser_hosts_add",
+    "browser_hosts_remove",
+    "browser_hosts_default",
+    "browser_hosts_placeholder",
 ];
 
 /// 画面の文言の鍵（ロケールの `remote_login_` の後ろ）と、画面のスクリプトの中の名前。

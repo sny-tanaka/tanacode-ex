@@ -7694,7 +7694,7 @@ impl TanacodeApp {
         self.prune_archives(store::now_secs());
     }
 
-    /// 今の「古いアーカイブを消す」の設定（この版の知らない設定は、消さないものとして扱う）。
+    /// 今の「古いアーカイブを消す」の設定（このバージョンの知らない設定は、消さないものとして扱う）。
     fn archive_retention(&self) -> crate::archive_retention::Retention {
         self.settings
             .archive_retention
@@ -25398,6 +25398,7 @@ impl TanacodeApp {
             Command::Me(request) => self.answer_me_request(&request, now),
             Command::Memo(request) => self.answer_memo_request(&request),
             Command::Code(request) => self.answer_code_request(&request, now),
+            Command::Settings(request) => self.answer_settings_request(&request, now),
             Command::Permission { agent, id, reply } => {
                 let Some(index) = find(&self.agents, &agent) else {
                     return;
@@ -29204,54 +29205,34 @@ impl TanacodeApp {
         }
     }
 
-    /// 古いアーカイブを消す設定: 日数（7・30・90・消さない）。消す前に何が消えるか分かるよう、選ぶ一覧の日数ごとに
-    /// 今なら消える数を添え、今の設定で消えるチャンネルの名前を下に並べます。選んでから `FIRST_DELAY_SECS` のあとに消す
-    /// （すぐには消さず、名前を見て戻せる間を置く）。
-    fn archive_retention_section(&mut self, ui: &mut Ui, width: f32) {
-        use crate::archive_retention::{FIRST_DELAY_SECS, Hold, Retention};
-        ui.add_space(tokens::SP_8);
-        section_title(ui, self.l.t("archive_retention"));
-        // 数と名前は、片付けと同じ判定（`decide`）から出す。
-        let preview = self.prune_preview(ui.input(|input| input.time));
-        let label = |retention: Retention, l: &L10n| match retention.days() {
-            Some(days) => l
+    /// 古いアーカイブを消す日数の名前（今なら消える数があれば添える）。
+    fn retention_label(
+        &self,
+        retention: crate::archive_retention::Retention,
+        preview: &crate::archive_retention::Preview,
+    ) -> String {
+        let text = match retention.days() {
+            Some(days) => self
+                .l
                 .t("archive_retention_days")
                 .replace("{count}", &days.to_string()),
-            None => l.t("archive_retention_never"),
+            None => self.l.t("archive_retention_never"),
         };
-        let items = Retention::ALL
-            .iter()
-            .map(|&retention| {
-                let count = preview.counts[retention.index()];
-                let mut text = label(retention, &self.l);
-                if count > 0 {
-                    text = format!(
-                        "{text} · {}",
-                        self.l
-                            .t("archive_retention_would_delete")
-                            .replace("{count}", &count.to_string())
-                    );
-                }
-                let icon = if retention.days().is_some() {
-                    Icon::Trash
-                } else {
-                    Icon::Archive
-                };
-                SelectItem::new(Some(retention), Mark::Icon(icon), text)
-            })
-            .collect();
-        let mut chosen = self.settings.archive_retention;
-        // この版の知らない設定は「消さない」として見せる（選び直すまで値はそのまま残す）。
-        let current = chosen.unwrap_or(Retention::Never);
-        Select::new("archive_retention", items)
-            .width(width)
-            .current_label(label(current, &self.l))
-            .show(ui, &mut chosen);
+        let count = preview.counts[retention.index()];
+        if count == 0 {
+            return text;
+        }
+        let would = self.l.t("archive_retention_would_delete");
+        format!("{text} · {}", would.replace("{count}", &count.to_string()))
+    }
+
+    /// 古いアーカイブを消す設定の下に出す文（決まり・次に消えるもの・残すもの）。
+    fn retention_lines(&self, preview: &crate::archive_retention::Preview) -> Vec<String> {
+        use crate::archive_retention::Hold;
         let separator = self.l.t("list_separator");
         let mut lines = vec![self.l.t("archive_retention_help")];
         if !preview.names.is_empty() {
             // 名前はチャンネルなら `#名前`、エージェントなら `@名前` の形で届く。
-            let shown = preview.names.clone();
             lines.push(
                 self.l
                     .t("archive_retention_next")
@@ -29263,7 +29244,7 @@ impl TanacodeApp {
                         "{interval}",
                         &crate::archive_retention::interval_hours().to_string(),
                     )
-                    .replace("{names}", &shown.join(&separator)),
+                    .replace("{names}", &preview.names.join(&separator)),
             );
         }
         // 消す頃だが残すものを、わけごとの数で出す（作業中・予約・用意中・読み込んだまま・時刻が読めない）。
@@ -29283,21 +29264,68 @@ impl TanacodeApp {
                     .replace("{reasons}", &held.join(&separator)),
             );
         }
-        for line in lines {
+        lines
+    }
+
+    /// 古いアーカイブを消す設定を変えます。すぐには消さず、少し置いてから片付けます（名前を見て戻せる間を置く）。
+    fn set_archive_retention(
+        &mut self,
+        chosen: Option<crate::archive_retention::Retention>,
+        now: f64,
+    ) {
+        if chosen == self.settings.archive_retention {
+            return;
+        }
+        self.settings.archive_retention = chosen;
+        self.save_settings();
+        self.prune_preview.forget();
+        // 投稿の検索が覚えているアーカイブしたチャンネルも読み直す。
+        self.post_search.forget_archived();
+        self.archive_prune_at = Some(now + crate::archive_retention::FIRST_DELAY_SECS);
+    }
+
+    /// 古いアーカイブを消す設定: 日数（7・30・90・消さない）。消す前に何が消えるか分かるよう、選ぶ一覧の日数ごとに
+    /// 今なら消える数を添え、今の設定で消えるチャンネルの名前を下に並べます。選んでから `FIRST_DELAY_SECS` のあとに消す
+    /// （すぐには消さず、名前を見て戻せる間を置く）。
+    fn archive_retention_section(&mut self, ui: &mut Ui, width: f32) {
+        use crate::archive_retention::Retention;
+        ui.add_space(tokens::SP_8);
+        section_title(ui, self.l.t("archive_retention"));
+        // 数と名前は、片付けと同じ判定（`decide`）から出す。
+        let now = ui.input(|input| input.time);
+        let preview = self.prune_preview(now);
+        let items = Retention::ALL
+            .iter()
+            .map(|&retention| {
+                let icon = if retention.days().is_some() {
+                    Icon::Trash
+                } else {
+                    Icon::Archive
+                };
+                let text = self.retention_label(retention, &preview);
+                SelectItem::new(Some(retention), Mark::Icon(icon), text)
+            })
+            .collect();
+        let mut chosen = self.settings.archive_retention;
+        // このバージョンの知らない設定は「消さない」として見せる（選び直すまで値はそのまま残す）。
+        let current = chosen.unwrap_or(Retention::Never);
+        let label = match current.days() {
+            Some(days) => self
+                .l
+                .t("archive_retention_days")
+                .replace("{count}", &days.to_string()),
+            None => self.l.t("archive_retention_never"),
+        };
+        Select::new("archive_retention", items)
+            .width(width)
+            .current_label(label)
+            .show(ui, &mut chosen);
+        for line in self.retention_lines(&preview) {
             ui.add(
                 egui::Label::new(RichText::new(line).small().color(theme::TEXT_SECONDARY)).wrap(),
             );
         }
-        if chosen != self.settings.archive_retention {
-            self.settings.archive_retention = chosen;
-            self.save_settings();
-            self.prune_preview.forget();
-            // 投稿の検索が覚えているアーカイブしたチャンネルも読み直す。
-            self.post_search.forget_archived();
-            // すぐには消さず、少し置いてから片付ける（名前を見て戻せる間を置く）。
-            let at = ui.input(|input| input.time) + FIRST_DELAY_SECS;
-            self.archive_prune_at = Some(at);
-        }
+        self.set_archive_retention(chosen, now);
     }
 
     /// 利用枠の設定: 上限で止まったエージェントを、枠が戻ったら自動で再開するか。切ったら待っている予約も取り消す。
@@ -61086,6 +61114,104 @@ mod tests {
         }
     }
 
+    /// 接続が 2 つあるアプリ（スマホの設定のテスト）。
+    fn app_with_connections(dir: &tempfile::TempDir) -> TanacodeApp {
+        let mut app = empty_app(false, dir.path());
+        app.settings.connections = ["work", "home"]
+            .map(|id| ConnectionProfile {
+                id: id.to_owned(),
+                name: id.to_owned(),
+                kind: ProviderKind::OpenAI,
+                base_url: "https://himitsu.example.test/v1".to_owned(),
+                claude_dir: "/himitsu".to_owned(),
+                color: Default::default(),
+                remote_control: false,
+                cli_mcp: false,
+                server: Default::default(),
+            })
+            .to_vec();
+        app
+    }
+
+    #[test]
+    fn スマホの設定で_スイッチと選択とサイトを変えられ_キーは送らない() {
+        let dir = workspace();
+        let mut app = app_with_connections(&dir);
+        let opened = phone_screen(&mut app, serde_json::json!({ "kind": "settings_open" }));
+        assert_eq!(opened["state"], "ready");
+        assert!(!opened.to_string().contains("himitsu"));
+        let set = |app: &mut TanacodeApp, row: &str, value: serde_json::Value| {
+            phone_screen(
+                app,
+                serde_json::json!({ "kind": "settings_set", "row": row, "value": value }),
+            )["state"]
+                .clone()
+        };
+        assert_eq!(set(&mut app, "notifications", false.into()), "done");
+        assert!(!app.settings.notifications);
+        assert_eq!(set(&mut app, "auto_compact", "0".into()), "done");
+        assert_eq!(app.settings.auto_compact, 0);
+        assert_eq!(set(&mut app, "auto_compact", "3".into()), "gone");
+        assert_eq!(set(&mut app, "context_window", 10.into()), "refused");
+        assert_eq!(set(&mut app, "context_window", 200_000.into()), "done");
+        assert_eq!(app.settings.context_window, Some(200_000));
+        assert_eq!(app.context_window_input, "200000");
+        assert_eq!(
+            set(&mut app, "context_window", serde_json::Value::Null),
+            "done"
+        );
+        assert_eq!(app.settings.context_window, None);
+        let (tool, _, _) = permission::BUILTIN_TOOLS[0];
+        let row = format!("always_allow:{tool}");
+        assert_eq!(set(&mut app, &row, true.into()), "done");
+        assert!(app.settings.always_allow.contains(tool));
+        assert_eq!(set(&mut app, "always_allow:rm", true.into()), "gone");
+        assert_eq!(set(&mut app, "api_key", "x".into()), "gone");
+        let host = |app: &mut TanacodeApp, host: &str, on: bool| {
+            phone_screen(
+                app,
+                serde_json::json!({ "kind": "settings_host", "host": host, "on": on }),
+            )["state"]
+                .clone()
+        };
+        assert_eq!(host(&mut app, "myapp.test", true), "done");
+        assert_eq!(app.settings.browser_hosts, ["myapp.test"]);
+        assert_eq!(host(&mut app, "だめ な字", true), "refused");
+        assert_eq!(host(&mut app, "localhost", true), "refused");
+        assert_eq!(host(&mut app, "myapp.test", false), "done");
+        assert!(app.settings.browser_hosts.is_empty());
+    }
+
+    #[test]
+    fn スマホの設定で_既定のモデルと判定のモデルを変えられる() {
+        let dir = workspace();
+        let mut app = app_with_connections(&dir);
+        let id = app.settings.connections[1].id.clone();
+        app.models_by_connection
+            .insert(id.clone(), Ok(vec!["model-a".to_owned()]));
+        let pick = |app: &mut TanacodeApp, judge: bool, connection: Option<&str>, model: &str| {
+            phone_screen(
+                app,
+                serde_json::json!({
+                    "kind": "settings_model", "judge": judge, "connection": connection,
+                    "model": model, "effort": null,
+                }),
+            )["state"]
+                .clone()
+        };
+        assert_eq!(pick(&mut app, false, Some(&id), "nai"), "refused");
+        assert_eq!(pick(&mut app, false, Some("nai"), "model-a"), "gone");
+        assert_eq!(pick(&mut app, false, None, "model-a"), "gone");
+        assert_eq!(pick(&mut app, false, Some(&id), "model-a"), "done");
+        assert_eq!(app.settings.provider.as_deref(), Some(id.as_str()));
+        assert_eq!(app.model, "model-a");
+        assert_eq!(pick(&mut app, true, Some(&id), "model-a"), "done");
+        let judge = app.settings.judge_model.clone().unwrap();
+        assert_eq!((judge.connection, judge.model), (id, "model-a".to_owned()));
+        assert_eq!(pick(&mut app, true, None, ""), "done");
+        assert!(app.settings.judge_model.is_none());
+    }
+
     #[test]
     fn スマホの会話にやることとタスクが出て_タスクを停止できる() {
         use crate::background::JobState;
@@ -68165,7 +68291,7 @@ mod tests {
             })
         );
         assert_eq!(app.toasts.texts().len(), 1);
-        // この版の知らない設定は、消さないものとして扱う
+        // このバージョンの知らない設定は、消さないものとして扱う
         app.settings.archive_retention = None;
         app.prune_archives(now + 365 * DAY);
         assert_eq!(app.archived(&ArchiveKind::Channels).channels.len(), 1);
@@ -69395,6 +69521,8 @@ mod phone_code;
 mod phone_me;
 #[path = "phone_memo.rs"]
 mod phone_memo;
+#[path = "phone_settings.rs"]
+mod phone_settings;
 
 /// スマホの、エージェントとの会話の操作。
 #[path = "phone_talk.rs"]

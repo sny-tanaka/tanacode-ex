@@ -1297,6 +1297,77 @@ pub(crate) fn parse_code_request(message: &Value) -> Option<CodeRequest> {
     })
 }
 
+/// 「設定」の画面からの依頼の中身。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum SettingsDeed {
+    /// 画面に出す行の並び。
+    Open,
+    /// 行 `id` の値を変える。
+    Set { id: String, value: Value },
+    /// 内蔵ブラウザで許可するサイトを足す・外す。
+    Host { host: String, on: bool },
+    /// 既定の接続・モデル・エフォートか、判定に使うモデル（`judge`）を変える。
+    Model {
+        judge: bool,
+        connection: Option<String>,
+        model: Option<String>,
+        effort: Option<String>,
+    },
+    /// プラグインを読み直す。
+    CheckPlugins,
+}
+
+/// 「設定」の画面からの依頼（`{type:call, kind:settings_open など, …}`）。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SettingsRequest {
+    pub deed: SettingsDeed,
+    pub answer: Answer<Value>,
+}
+
+/// 「設定」の画面からの依頼の種類の頭。
+const SETTINGS_CALL: &str = "settings_";
+
+/// 「設定」の画面からの依頼を読む（形が違えば `None`）。
+pub(crate) fn parse_settings_request(message: &Value) -> Option<SettingsRequest> {
+    let text = |key: &str| {
+        message[key]
+            .as_str()
+            .filter(|text| text.len() <= MAX_DEFINITION_FIELD)
+            .map(str::to_owned)
+    };
+    let maybe = |key: &str| match &message[key] {
+        Value::Null => Some(None),
+        _ => text(key).map(Some),
+    };
+    let deed = match message["kind"].as_str()?.strip_prefix(SETTINGS_CALL)? {
+        "open" => SettingsDeed::Open,
+        "set" => SettingsDeed::Set {
+            id: text("row")?,
+            value: match &message["value"] {
+                Value::String(_) => Value::String(text("value")?),
+                value @ (Value::Null | Value::Bool(_) | Value::Number(_)) => value.clone(),
+                _ => return None,
+            },
+        },
+        "host" => SettingsDeed::Host {
+            host: text("host")?,
+            on: message["on"].as_bool()?,
+        },
+        "model" => SettingsDeed::Model {
+            judge: message["judge"].as_bool()?,
+            connection: maybe("connection")?,
+            model: maybe("model")?,
+            effort: maybe("effort")?,
+        },
+        "plugins" => SettingsDeed::CheckPlugins,
+        _ => return None,
+    };
+    Some(SettingsRequest {
+        deed,
+        answer: Answer::default(),
+    })
+}
+
 /// エージェントとの会話への、スマホからの操作。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum TalkDeed {
@@ -1515,6 +1586,7 @@ pub(crate) fn is_screen_call(kind: &str) -> bool {
         ME_CALL,
         MEMO_CALL,
         CODE_CALL,
+        SETTINGS_CALL,
     ]
     .iter()
     .any(|head| kind.starts_with(head))
@@ -1538,6 +1610,9 @@ pub(crate) fn parse_screen_command(message: &Value, answer: Answer<Value>) -> Op
     } else if kind.starts_with(CODE_CALL) {
         let request = parse_code_request(message)?;
         Some(Command::Code(CodeRequest { answer, ..request }))
+    } else if kind.starts_with(SETTINGS_CALL) {
+        let request = parse_settings_request(message)?;
+        Some(Command::Settings(SettingsRequest { answer, ..request }))
     } else if kind.starts_with(TALK_CALL) {
         let request = parse_talk_request(message)?;
         Some(Command::Talk(TalkRequest { answer, ..request }))
@@ -1676,6 +1751,8 @@ pub(crate) enum Command {
     Memo(MemoRequest),
     /// コードを見ながらの操作の依頼。
     Code(CodeRequest),
+    /// 「設定」の画面からの依頼。
+    Settings(SettingsRequest),
     Permission {
         agent: String,
         id: String,

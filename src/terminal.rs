@@ -9,14 +9,15 @@ use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde_json::{Value, json};
 use std::{
     io::{Read, Write},
-    num::NonZeroU16,
     path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
-/// 画面の外へ流れた行を、いくつまで持つか。
-const SCROLLBACK: usize = 5_000;
+pub(crate) use crate::terminal_screen::{
+    SCROLLBACK, ScreenLink, ScreenParser, new_parser, screen_links, screen_size,
+};
+
 /// カーソルを隠す制御の並び（DECTCEM の切）。
 const HIDE_CURSOR: &[u8] = b"\x1b[?25l";
 /// 1 つのターミナルに、スマホから積んでまだ書けていない打鍵の量の上限（バイト）。
@@ -88,6 +89,13 @@ pub(crate) struct Terminal {
     pub tag: Option<String>,
     pub cwd: String,
     pub parser: ScreenParser,
+    /// 古い方式の罫線を、`parser` に渡す前に直す。
+    lines: crate::terminal_screen::LineDrawing,
+    /// ベルが鳴ってから、まだユーザーが見ていないか（タブの印）と、まだ音にしていないベルが鳴った時。
+    pub bell: bool,
+    rang_at: Option<Instant>,
+    /// プログラムがクリップボードに書こうとしている文と、その時。
+    copied: Option<(String, Instant)>,
     /// 打った物を積む口。そのターミナルの書き込みの糸が、積んだ順に書く（Mac の画面もスマホもエージェントも積むだけ）。
     input: std::sync::mpsc::Sender<Vec<u8>>,
     /// 積んだまま、まだ書けていないバイトの量（書けたら減らす）。スマホからの書き込みの上限に使う。
@@ -124,7 +132,18 @@ impl Terminal {
         Ok(())
     }
 
+    /// タブの帯に出す名前。プログラムが名前を決めていれば後ろに付ける（`zsh 1 · build.rs`）。終わったら付けない。
+    fn tab_title(&self) -> String {
+        let program = self.parser.callbacks().title();
+        if program.is_empty() || !self.running() {
+            self.title.clone()
+        } else {
+            format!("{} · {program}", self.title)
+        }
+    }
+
     /// タブの名前（`zsh 1` など。開いた場所の名前が付くときは `zsh 2 · @reviewer`）。ツールの答えに使います。
+    /// プログラムが決めた名前は、誰でも書けて指示にも見えるので、エージェントには渡しません。
     pub(crate) fn label(&self) -> String {
         match &self.tag {
             Some(tag) => format!("{} · {tag}", self.title),
@@ -140,6 +159,8 @@ pub(crate) struct TabParts {
     pub tag: Option<String>,
     /// 終わっていれば終わりのコード（0 なら成功）。
     pub exit_code: Option<u32>,
+    /// ベルが鳴ってから、まだユーザーが見ていないか。
+    pub bell: bool,
 }
 
 /// アプリのターミナルの一覧。画面と Runtime の両方から使います。
@@ -228,6 +249,11 @@ impl Terminals {
         command.cwd(cwd);
         command.env("TERM", "xterm-256color");
         command.env("TERM_PROGRAM", "tanacode-ex");
+        // 1677 万色を使えることを、プログラムに知らせる
+        command.env("COLORTERM", "truecolor");
+        if let Some(language) = shell_language() {
+            command.env("LANG", language);
+        }
         // テストでは、利用者の設定（~/.zshrc など）を読まず、打ったコマンドを利用者の履歴に残さない
         #[cfg(test)]
         for (key, value) in TEST_SHELL_ENV {
@@ -287,6 +313,10 @@ impl Terminals {
             tag: tag.map(str::to_owned),
             cwd: cwd.display().to_string(),
             parser: new_parser(size.rows, size.cols, SCROLLBACK),
+            lines: Default::default(),
+            bell: false,
+            rang_at: None,
+            copied: None,
             input,
             pending,
             master: pair.master,
@@ -313,15 +343,26 @@ impl Terminals {
         Ok(id)
     }
 
-    fn received(&self, id: &str, bytes: &[u8]) {
+    /// 届いた出力を画面に流します（読む糸が呼ぶ。テストでは、プログラムの出力の代わりに直に渡す）。
+    pub(crate) fn received(&self, id: &str, bytes: &[u8]) {
         let mut inner = self.lock();
         if let Some(terminal) = inner.list.iter_mut().find(|terminal| terminal.id == id) {
             // 人が上へ送って読んでいる間は、その位置を保つ（`process_counting` の中で）。
-            terminal.moves += process_counting(&mut terminal.parser, bytes);
-            terminal.last_output_at = Some(Instant::now());
+            let shown = terminal.lines.apply(bytes);
+            terminal.moves += process_counting(&mut terminal.parser, &shown);
+            let now = Instant::now();
+            terminal.last_output_at = Some(now);
             // 問い合わせへの返事は、出力を読むここだけで、キー入力と同じ列に積む（Mac とスマホの両方で見ていても 1 回だけ）。
             // 入力を読まないプログラムが問い合わせ続けたときは、上限を超えた分を捨てる
-            let answers = std::mem::take(&mut terminal.parser.callbacks_mut().0);
+            let side = terminal.parser.callbacks_mut();
+            let answers = side.take_answers();
+            if side.take_bell() {
+                terminal.bell = true;
+                terminal.rang_at = Some(now);
+            }
+            if let Some(text) = side.take_copied() {
+                terminal.copied = Some((text, now));
+            }
             if !answers.is_empty() {
                 let _ = terminal.push(&answers, Some(MAX_PENDING_INPUT));
             }
@@ -402,9 +443,8 @@ impl Terminals {
         if let Some(terminal) = inner.list.iter_mut().find(|terminal| terminal.id == id)
             && screen_size(terminal.parser.screen()) != (rows, cols)
         {
-            terminal
-                .parser
-                .set_size(at_least_one(rows), at_least_one(cols));
+            // 幅が変わったら、折り返し直す
+            crate::terminal_screen::resize(&mut terminal.parser, rows, cols);
             let _ = terminal.master.resize(PtySize {
                 rows,
                 cols,
@@ -471,9 +511,10 @@ impl Terminals {
             .filter(|terminal| terminal.agent == agent)
             .map(|terminal| TabParts {
                 id: terminal.id.clone(),
-                title: terminal.title.clone(),
+                title: terminal.tab_title(),
                 tag: terminal.tag.clone(),
                 exit_code: terminal.exit_code,
+                bell: terminal.bell,
             })
             .collect()
     }
@@ -485,6 +526,25 @@ impl Terminals {
             .iter_mut()
             .find(|terminal| terminal.id == id)
             .map(view)
+    }
+
+    /// まだ音にしていない、新しいベルがあるか（聞いたら、音にしたものとする）。
+    pub(crate) fn take_ring(&self, id: &str) -> bool {
+        self.with(id, |terminal| fresh(terminal.rang_at.take()))
+            .unwrap_or(false)
+    }
+
+    /// ユーザーが見たターミナルの、ベルの印を消します。
+    pub(crate) fn see_bell(&self, id: &str) {
+        self.with(id, |terminal| terminal.bell = false);
+    }
+
+    /// プログラムがクリップボードに書こうとしている文を取り出します。少し前の物は、いまのクリップボードを書き換えて
+    /// しまわないよう捨てます（表示していない間に届いた物を、あとで開いたときに使わない）。
+    pub(crate) fn take_copied(&self, id: &str) -> Option<String> {
+        self.with(id, |terminal| terminal.copied.take())
+            .flatten()
+            .and_then(|(text, at)| fresh(Some(at)).then_some(text))
     }
 
     // ---- エージェントのツール ----
@@ -625,6 +685,11 @@ impl Terminals {
     }
 }
 
+/// ベルやコピーを、届いてすぐの物として扱うか。
+fn fresh(at: Option<Instant>) -> bool {
+    at.is_some_and(|at| at.elapsed() < Duration::from_secs(2))
+}
+
 /// 打つ中身。確認に出す文と、ターミナルに送るバイト。
 pub(crate) struct Typed {
     pub shown: String,
@@ -668,69 +733,6 @@ pub(crate) fn typed(arguments: &Value) -> Result<Typed, String> {
         shown: if enter { format!("{text} ⏎") } else { text },
         bytes,
     })
-}
-
-/// 行と桁の数を `vt100` に渡す形にします（0 は受け取れないので、1 にします）。
-fn at_least_one(count: u16) -> NonZeroU16 {
-    NonZeroU16::new(count).unwrap_or(NonZeroU16::MIN)
-}
-
-/// 出力を画面に直す読み手。プログラムからの問い合わせへの返事も作る。
-pub(crate) type ScreenParser = vt100::Parser<Answers>;
-
-/// プログラムが端末に送る問い合わせへの返事（まだ送っていないバイト）。`gh` の確認の質問などは、返事が届くまで
-/// キー入力を読まずに待つ。問い合わせを読んだ時点で作るので、カーソルの位置は続きの出力で変わらない。
-/// 答えるのは tanacode のターミナル（xterm.js）と同じ基本の物だけで、内容も同じにする。ほかの問い合わせ（背景色など）は
-/// 答えない。プログラムは、一緒に送った基本の問い合わせの返事が先に届くことで、未対応と判断できる。
-#[derive(Default)]
-pub(crate) struct Answers(Vec<u8>);
-
-impl vt100::Callbacks for Answers {
-    fn unhandled_csi(
-        &mut self,
-        screen: &mut vt100::Screen,
-        first: Option<u8>,
-        second: Option<u8>,
-        params: &[&[u16]],
-        last: char,
-    ) {
-        if second.is_some() || params.len() > 1 {
-            return;
-        }
-        let param = params.first().and_then(|param| param.first()).copied();
-        let answer = match (first, last, param.unwrap_or(0)) {
-            // 端末の状態（異常なし）
-            (None, 'n', 5) => "\x1b[0n".to_owned(),
-            // カーソルの位置（1 から数える）。右端まで埋まった行では、最後の桁を答える
-            (None | Some(b'?'), 'n', 6) => {
-                let (row, col) = screen.cursor_position();
-                let (_, cols) = screen_size(screen);
-                let mark = if first.is_some() { "?" } else { "" };
-                format!("\x1b[{mark}{};{}R", row + 1, (col + 1).min(cols))
-            }
-            // 端末の種類（VT100 相当）と、そのバージョン
-            (None, 'c', 0) => "\x1b[?1;2c".to_owned(),
-            (Some(b'>'), 'c', 0) => "\x1b[>0;276;0c".to_owned(),
-            _ => return,
-        };
-        self.0.extend_from_slice(answer.as_bytes());
-    }
-}
-
-/// 行・桁・流れた行の上限を決めて、画面の読み手を作ります。
-pub(crate) fn new_parser(rows: u16, cols: u16, scrollback: usize) -> ScreenParser {
-    vt100::Parser::new_with_callbacks(
-        at_least_one(rows),
-        at_least_one(cols),
-        scrollback,
-        Answers::default(),
-    )
-}
-
-/// 画面の行と桁の数。
-pub(crate) fn screen_size(screen: &vt100::Screen) -> (u16, u16) {
-    let (rows, cols) = screen.size();
-    (rows.get(), cols.get())
 }
 
 /// 流れた行として持っている行の数（人が上へ送って読んでいる位置は変えない）。
@@ -798,24 +800,9 @@ pub(crate) fn links_in(line: &str) -> Vec<(std::ops::Range<usize>, String)> {
         .collect()
 }
 
-/// 画面の上の URL 1 つ。`cells` は行ごとの（行・始めの桁・終わりの桁（含まない））で、折り返した URL は 2 行以上になります。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ScreenLink {
-    pub url: String,
-    pub cells: Vec<(u16, u16, u16)>,
-}
-
-impl ScreenLink {
-    /// そのます目に乗っているか。
-    pub(crate) fn contains(&self, row: u16, col: u16) -> bool {
-        self.cells
-            .iter()
-            .any(|(at, start, end)| *at == row && (*start..*end).contains(&col))
-    }
-}
-
-/// 今見えている画面の URL。折り返した行（`row_wrapped`）は次の行とつないで探します（2 行にまたがる URL も 1 つ）。
-pub(crate) fn screen_links(screen: &vt100::Screen) -> Vec<ScreenLink> {
+/// 今見えている画面に書かれている URL。折り返した行（`row_wrapped`）は次の行とつないで探します（2 行にまたがる URL も
+/// 1 つ）。文字に付いたリンクと合わせた物は `screen_links`。
+pub(crate) fn written_links(screen: &vt100::Screen) -> Vec<ScreenLink> {
     let (rows, cols) = screen_size(screen);
     let mut found = Vec::new();
     // つないだ行の字と、字ごとのます目（行・始め・終わり）。
@@ -888,6 +875,7 @@ fn clear_screen(parser: &mut ScreenParser) -> bool {
     next.process(format!("\x1b[1;{}H", col + 1).as_bytes());
     next.process(screen.attributes_formatted().as_bytes());
     *parser.screen_mut() = next.screen().clone();
+    parser.callbacks_mut().forget_links();
     true
 }
 
@@ -1017,6 +1005,45 @@ pub(crate) struct Run {
     pub text: String,
     pub style: CellStyle,
     pub cursor: bool,
+    pub fit: Fit,
+}
+
+/// 字の幅を、ます目にどう合わせるか。スマホの画面は字の並びをそのまま出すので、幅がます目の数と違う字があると、
+/// 後ろの列がずれる。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Fit {
+    /// 半角の字。等幅のフォントの字は、そのままで 1 ます。
+    #[default]
+    Plain,
+    /// 漢字やかなの並び。どの字も同じ幅なので、字の間を広げて 2 ますずつにする。
+    Full,
+    /// 絵文字や記号の 1 字。フォントによって幅が違うので、この数のます目の枠に入れる。
+    Cells(u8),
+}
+
+impl Fit {
+    fn of(cell: &vt100::Cell) -> Self {
+        let mut chars = cell.contents().chars();
+        let first = chars.next().unwrap_or(' ');
+        let single = chars.next().is_none();
+        let cjk = matches!(first,
+            '\u{2e80}'..='\u{9fff}' | '\u{ac00}'..='\u{d7a3}' | '\u{f900}'..='\u{faff}'
+            | '\u{fe30}'..='\u{fe6f}' | '\u{ff01}'..='\u{ff60}' | '\u{ffe0}'..='\u{ffe6}'
+            | '\u{20000}'..='\u{3ffff}')
+            // 絵文字として出る物
+            && !matches!(first, '〰' | '〽' | '㊗' | '㊙');
+        if cell.is_wide() {
+            return if cjk && single {
+                Self::Full
+            } else {
+                Self::Cells(2)
+            };
+        }
+        // 丸付きの数字や矢印などは、等幅のフォントに無いことが多い（罫線と塗りの字は、続けて出すので枠に入れない）
+        let symbol = matches!(first, '\u{2100}'..='\u{24ff}' | '\u{25a0}'..='\u{27bf}'
+            | '\u{2900}'..='\u{2bff}' | '\u{e000}'..='\u{f8ff}' | '\u{1f000}'..='\u{1ffff}');
+        if symbol { Self::Cells(1) } else { Self::Plain }
+    }
 }
 
 /// 見た目の付いた 1 行（末尾の、字も背景も無います目は除く）。
@@ -1084,7 +1111,7 @@ pub(crate) fn tail_styled(parser: &mut ScreenParser, back: usize) -> Vec<StyledL
 
 /// 画面の 1 行を、見た目のひと続きに分ける（`cursor` はカーソルの桁。`cursor_cell` で、字のます目の頭の桁に寄せてある）。
 fn styled_row(screen: &vt100::Screen, row: u16, cols: u16, cursor: Option<u16>) -> StyledLine {
-    let mut cells: Vec<(&str, CellStyle, bool)> = Vec::new();
+    let mut cells: Vec<(&str, CellStyle, bool, Fit)> = Vec::new();
     for col in 0..cols {
         let Some(cell) = screen.cell(row, col) else {
             break;
@@ -1097,22 +1124,27 @@ fn styled_row(screen: &vt100::Screen, row: u16, cols: u16, cursor: Option<u16>) 
         } else {
             " "
         };
-        cells.push((text, CellStyle::of(cell), cursor == Some(col)));
+        let style = CellStyle::of(cell);
+        cells.push((text, style, cursor == Some(col), Fit::of(cell)));
     }
     // 末尾の、字も背景も線も無います目は送らない（カーソルのます目は残す）
-    while cells.last().is_some_and(|(text, style, cursor)| {
+    while cells.last().is_some_and(|(text, style, cursor, _)| {
         !cursor && *text == " " && style.bg.is_none() && !style.inverse && !style.underline
     }) {
         cells.pop();
     }
     let mut runs: Vec<Run> = Vec::new();
-    for (text, style, cursor) in cells {
+    for (text, style, cursor, fit) in cells {
+        let alone = cursor || matches!(fit, Fit::Cells(_));
         match runs.last_mut() {
-            Some(run) if run.style == style && !run.cursor && !cursor => run.text.push_str(text),
+            Some(run) if run.style == style && run.fit == fit && !run.cursor && !alone => {
+                run.text.push_str(text);
+            }
             _ => runs.push(Run {
                 text: text.to_owned(),
                 style,
                 cursor,
+                fit,
             }),
         }
     }
@@ -1162,6 +1194,60 @@ fn login_shell(shell: &str) -> CommandBuilder {
     CommandBuilder::new(shell)
 }
 
+/// シェルに渡す `LANG`。Finder から開いたアプリには言語の設定が無く、そのままだと日本語を扱えないプログラムがある
+/// ので、macOS のターミナルと同じく Mac の言語から決める。言語の設定が既にあれば `None`（変えない）。
+fn shell_language() -> Option<String> {
+    language(
+        |name| std::env::var(name).ok(),
+        &sys_locale::get_locales().collect::<Vec<_>>(),
+        |name| Path::new("/usr/share/locale").join(name).is_dir(),
+    )
+}
+
+/// `LANG` に入れる名前。`exists` は、その名前の設定が Mac にあるか（`en-JP` のような組み合わせは無い）。
+fn language(
+    var: impl Fn(&str) -> Option<String>,
+    locales: &[String],
+    exists: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let set = |name| var(name).is_some_and(|value| !value.is_empty());
+    if ["LC_ALL", "LC_CTYPE", "LANG"].into_iter().any(set) {
+        return None;
+    }
+    let fallback = "en_US.UTF-8";
+    let Some(first) = locales.first() else {
+        return Some(fallback.to_owned());
+    };
+    let mut parts = first.split(['-', '_', '.']);
+    let language = parts.next().unwrap_or_default().to_ascii_lowercase();
+    let rest: Vec<&str> = parts.collect();
+    let region = rest
+        .iter()
+        .find(|part| part.len() == 2 && part.bytes().all(|byte| byte.is_ascii_alphabetic()))
+        .map(|part| part.to_ascii_uppercase());
+    let usual = match language.as_str() {
+        "zh" if rest.contains(&"Hant") => "TW",
+        "zh" => "CN",
+        "ja" => "JP",
+        "ko" => "KR",
+        "pt" => "BR",
+        "en" => "US",
+        _ => "",
+    };
+    // 地域を書かない言語は、同じ字の国名の物（`fr_FR` など）を試す
+    [
+        region.as_deref(),
+        Some(usual),
+        Some(&language.to_ascii_uppercase()),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|region| !region.is_empty())
+    .map(|region| format!("{language}_{region}.UTF-8"))
+    .find(|name| exists(name))
+    .or_else(|| Some(fallback.to_owned()))
+}
+
 fn shell() -> String {
     #[cfg(test)]
     {
@@ -1187,7 +1273,7 @@ pub(crate) fn definitions() -> Vec<Value> {
     vec![
         function(
             "list_terminals",
-            "List the terminals of your channel in the user's Terminal tab of tanacode-ex (shared by the channel's members; the label may end with the agent whose work folder it opened in, like \"zsh 2 · @reviewer\"): id, tab (its position, from 1), kind, label (the tab name the user sees), cwd, running, exit_code and how many seconds ago it last printed. Use it only when the user asks you about their terminal.",
+            "List the terminals of your channel in the user's Terminal tab of tanacode-ex (shared by the channel's members; the label may end with the agent whose work folder it opened in, like \"zsh 2 · @reviewer\"): id, tab (its position, from 1), kind, label (the tab name the user sees; the user may see a name set by the running program after it), cwd, running, exit_code and how many seconds ago it last printed. Use it only when the user asks you about their terminal.",
             json!({}),
             &[],
         ),
@@ -1287,7 +1373,10 @@ mod tests {
         // 全角の字の後ろにカーソルがあるとき
         parser.process(b"\x1b[5G");
         let lines = tail_styled(&mut parser, 0);
-        assert_eq!(runs(&lines[0]), [("あe\u{301}x", false), (" ", true)]);
+        assert_eq!(
+            runs(&lines[0]),
+            [("あ", false), ("e\u{301}x", false), (" ", true)]
+        );
     }
 
     #[test]
@@ -1554,10 +1643,10 @@ mod tests {
     fn 画面を低くしてもカーソルの行は残り_高く戻すと流れた行も戻る() {
         let mut parser = new_parser(4, 20, 100);
         parser.process(b"1\r\n2\r\n3\r\n$ ");
-        parser.set_size(at_least_one(2), at_least_one(20));
+        crate::terminal_screen::resize(&mut parser, 2, 20);
         assert_eq!(parser.screen().contents(), "3\n$ ");
         assert_eq!(scrollback_rows(&mut parser), 2);
-        parser.set_size(at_least_one(4), at_least_one(20));
+        crate::terminal_screen::resize(&mut parser, 4, 20);
         assert_eq!(scrollback_rows(&mut parser), 0);
         assert_eq!(parser.screen().cursor_position(), (3, 2));
         // 0 は受け取れないので 1 にする
@@ -1653,7 +1742,7 @@ mod tests {
         let mut parser = new_parser(3, 12, 0);
         // 12 桁で折り返す。2 行目の 6 桁目まで URL
         parser.process(b"> https://ab.cd/e f");
-        let links = screen_links(parser.screen());
+        let links = written_links(parser.screen());
         assert_eq!(
             links,
             vec![ScreenLink {
@@ -1666,7 +1755,7 @@ mod tests {
         // 折り返していない行はつながない
         let mut parser = new_parser(3, 12, 0);
         parser.process(b"https://a.b\r\nc");
-        assert_eq!(screen_links(parser.screen())[0].url, "https://a.b");
+        assert_eq!(written_links(parser.screen())[0].url, "https://a.b");
     }
 
     #[test]
@@ -1765,7 +1854,7 @@ mod tests {
         let mut parser = new_parser(5, 10, 0);
         let mut ask = |bytes: &[u8]| {
             parser.process(bytes);
-            String::from_utf8(std::mem::take(&mut parser.callbacks_mut().0)).unwrap()
+            String::from_utf8(parser.callbacks_mut().take_answers()).unwrap()
         };
         // 続きの出力でカーソルが動いても、問い合わせた時点の位置を答える
         assert_eq!(ask(b"ab\r\ncd\x1b[6nefg\r\n"), "\x1b[2;3R");
@@ -1824,6 +1913,87 @@ mod tests {
         terminals.write(&id, b"y");
         let shown = wait("key=<");
         assert!(shown.contains("key=<y> answer=<["), "{shown}");
+        terminals.close(&id);
+    }
+
+    #[test]
+    fn 言語の設定が無ければ_mac_の言語から決める() {
+        let known = [
+            "ja_JP.UTF-8",
+            "en_US.UTF-8",
+            "fr_FR.UTF-8",
+            "fr_CA.UTF-8",
+            "zh_TW.UTF-8",
+        ];
+        let of = |locales: &[&str]| {
+            let locales: Vec<String> = locales.iter().map(|name| (*name).to_owned()).collect();
+            language(|_| None, &locales, |name| known.contains(&name)).unwrap()
+        };
+        assert_eq!(of(&["ja-JP", "en-US"]), "ja_JP.UTF-8");
+        assert_eq!(of(&["ja"]), "ja_JP.UTF-8");
+        assert_eq!(of(&["fr-CA"]), "fr_CA.UTF-8");
+        assert_eq!(of(&["fr"]), "fr_FR.UTF-8");
+        assert_eq!(of(&["zh-Hant"]), "zh_TW.UTF-8");
+        // 英語の表示で日本に住んでいるときの組み合わせは無いので、英語の既定にする
+        assert_eq!(of(&["en-JP"]), "en_US.UTF-8");
+        assert_eq!(of(&["tlh"]), "en_US.UTF-8");
+        assert_eq!(of(&[]), "en_US.UTF-8");
+        // どれか 1 つでも設定があれば、変えない（空の設定は、無いのと同じ）
+        for set in ["LANG", "LC_ALL", "LC_CTYPE"] {
+            let var = |name: &str| (name == set).then(|| "C".to_owned());
+            assert_eq!(language(var, &[], |_| true), None);
+        }
+        assert!(language(|_| Some(String::new()), &[], |_| true).is_some());
+    }
+
+    #[test]
+    fn 幅がます目と合わない字は_枠に入れる印を付ける() {
+        let mut parser = new_parser(1, 40, 0);
+        parser.process("ab日本語、①→✓😀😀か\u{3099}─".as_bytes());
+        let lines = tail_styled(&mut parser, 0);
+        let runs: Vec<(&str, Fit)> = lines[0]
+            .runs
+            .iter()
+            .map(|run| (run.text.as_str(), run.fit))
+            .collect();
+        assert_eq!(
+            runs[..9],
+            [
+                ("ab", Fit::Plain),
+                ("日本語、", Fit::Full),
+                ("①", Fit::Cells(1)),
+                ("→", Fit::Cells(1)),
+                ("✓", Fit::Cells(1)),
+                ("😀", Fit::Cells(2)),
+                ("😀", Fit::Cells(2)),
+                ("か\u{3099}", Fit::Cells(2)),
+                ("─", Fit::Plain),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn プログラムが決めた名前をタブに出し_ベルとコピーを受け取る() {
+        let dir = tempfile::tempdir().unwrap();
+        let terminals = Terminals::default();
+        let id = terminals.open("ch", dir.path(), 24, 80).unwrap();
+        let tab = || terminals.tab_parts("ch").remove(0);
+        assert_eq!(tab().title, "sh 1");
+        terminals.received(&id, b"\x1b]2;build\x07\x07\x1b]52;c;aGk=\x07");
+        assert_eq!(tab().title, "sh 1 · build");
+        // エージェントに渡す名前には付けない
+        assert_eq!(terminals.tabs("ch")[0].1, "sh 1");
+        assert!(tab().bell && terminals.take_ring(&id) && !terminals.take_ring(&id));
+        assert!(tab().bell);
+        terminals.see_bell(&id);
+        assert!(!tab().bell);
+        assert_eq!(terminals.take_copied(&id).as_deref(), Some("hi"));
+        assert_eq!(terminals.take_copied(&id), None);
+        // 古い方式の罫線も、画面に出す前に直す
+        terminals.received(&id, b"\x1b[H\x1b[2J\x1b(0lqk\x1b(B");
+        let shown = terminals.with(&id, |terminal| terminal.parser.screen().contents());
+        assert!(shown.unwrap().starts_with("┌─┐"));
         terminals.close(&id);
     }
 }

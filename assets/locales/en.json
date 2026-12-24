@@ -443,6 +443,8 @@
   "terminal_exited": "exited",
   "terminal_link_tip": "⌘-click to open in the app browser, ⌘⇧-click to open in your browser: {url}",
   "terminal_send_selection": "Send the selection to the agent (adds it to the input)",
+  "terminal_bell": "The bell rang",
+  "terminal_copied": "A program in the terminal copied text to the clipboard",
   "permission_terminal": "Type into the terminal",
   "run_in_background": "Runs in the background (no timeout)",
   "background_title": "Background commands",

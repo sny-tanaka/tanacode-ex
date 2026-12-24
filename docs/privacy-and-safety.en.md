@@ -56,6 +56,7 @@ You can turn off the built-in browser, web search and image generation in Settin
 - Files in the working folder and added folders are read without asking. **This includes `.env` and key files.** Keep anything you do not want to pass on out of the working folder.
 - Files outside the working folder are also read without asking. Only sensitive places outside it (`~/.ssh`, credentials, `.env`, shell settings, browser profiles and so on) and network locations are checked.
 - **Text on terminal screens is also read without checks.** This includes terminals you opened and the output of commands you typed, which any agent in the same channel can read. Secrets shown in a terminal may be passed to the model.
+- **Programs in a terminal can write to the clipboard.** The app shows a notice when they do. They cannot read the clipboard.
 - Conversations of other agents in the same channel and the diffs of their working folders, including uncommitted changes, are also read without checks.
 
 ## Repositories you do not trust

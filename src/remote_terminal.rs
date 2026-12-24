@@ -136,8 +136,11 @@ pub(crate) fn run(
         TermKind::Write => {
             let id = owned(message["terminal"].as_str())?;
             // まだ書けていない量がターミナルごとの上限を超えるなら、切らずに断る（書けて減ったら、また受ける）
+            let bracketed = terminals
+                .with(&id, |terminal| terminal.parser.screen().bracketed_paste())
+                .unwrap_or(false);
             terminals
-                .write_limited(&id, &written(message)?)
+                .write_limited(&id, &written(message, bracketed)?)
                 .map_err(|refused| match refused {
                     terminal::WriteRefused::NotFound => Failure::NotFound,
                     terminal::WriteRefused::Full => Failure::Busy,
@@ -156,19 +159,20 @@ fn phone_key_bytes(key: &str) -> Option<&'static [u8]> {
 }
 
 /// スマホが打った物のバイト: 名前の付いたキー（`key`）か、字（`data`。`enter` なら Enter を足す）。
-/// 字はそのまま送る（tanacode と同じく、長さの上限も制御文字の取り除きも無い。Ctrl 付きの字もここで届く）。
-fn written(message: &Value) -> Result<Vec<u8>, Failure> {
+/// 字はそのまま送る（tanacode と同じく、長さの上限も制御文字の取り除きも無い。Ctrl 付きの字もここで届く）。貼り付けた文
+/// （`paste`）は、Mac の貼り付けと同じに整える（`bracketed` は、プログラムが貼り付けの囲みを頼んでいるか）。
+fn written(message: &Value, bracketed: bool) -> Result<Vec<u8>, Failure> {
     if let Some(key) = message["key"].as_str() {
         return phone_key_bytes(key)
             .or_else(|| terminal::key_bytes(key))
             .map(<[u8]>::to_vec)
             .ok_or(Failure::BadRequest);
     }
-    let mut bytes = message["data"]
-        .as_str()
-        .ok_or(Failure::BadRequest)?
-        .as_bytes()
-        .to_vec();
+    let data = message["data"].as_str().ok_or(Failure::BadRequest)?;
+    if message["paste"].as_bool().unwrap_or(false) {
+        return Ok(crate::terminal_screen::paste_bytes(data, bracketed));
+    }
+    let mut bytes = data.as_bytes().to_vec();
     if message["enter"].as_bool().unwrap_or(false) {
         bytes.push(b'\r');
     }
@@ -273,11 +277,15 @@ pub(crate) fn screen_message(id: &str, old: Option<&Screen>, new: &Screen) -> Op
     )
 }
 
-/// スマホへ送る 1 行（見た目の無い行は字だけで、送る量を増やさない）。送る形とキー（t f b bo d it u r c）は
+/// スマホへ送る 1 行（見た目の無い行は字だけで、送る量を増やさない）。送る形とキー（t f b bo d it u r c w x）は
 /// `docs/architecture.md` の `src/remote_terminal.rs` の所が正本（スマホの画面 `assets/remote/app.js` の
 /// `fillTermScreen` も同じ所を指す）。
 fn line_value(line: &terminal::StyledLine) -> Value {
-    let plain = |run: &terminal::Run| !run.cursor && run.style == terminal::CellStyle::default();
+    let plain = |run: &terminal::Run| {
+        !run.cursor
+            && run.style == terminal::CellStyle::default()
+            && run.fit == terminal::Fit::Plain
+    };
     match line.runs.as_slice() {
         [] => json!(""),
         [run] if plain(run) => json!(run.text),
@@ -305,10 +313,14 @@ fn line_value(line: &terminal::StyledLine) -> Value {
                     ("u", style.underline),
                     ("r", style.inverse),
                     ("c", run.cursor),
+                    ("w", run.fit == terminal::Fit::Full),
                 ] {
                     if on {
                         value.insert(key.into(), json!(true));
                     }
+                }
+                if let terminal::Fit::Cells(cells) = run.fit {
+                    value.insert("x".into(), json!(cells));
                 }
                 Value::Object(value)
             })
@@ -328,6 +340,7 @@ mod tests {
                     text: text.to_owned(),
                     style: terminal::CellStyle::default(),
                     cursor: false,
+                    fit: terminal::Fit::Plain,
                 }],
             })
             .collect()
@@ -358,6 +371,34 @@ mod tests {
             ]
         );
         assert_eq!(line_value(&terminal::StyledLine::default()), json!(""));
+    }
+
+    #[test]
+    fn 幅がます目と合わない字には_そろえるための印を付けて送る() {
+        let mut parser = terminal::new_parser(1, 30, 0);
+        parser.process("a日本😀①\x1b[?25l".as_bytes());
+        let styled = terminal::tail_styled(&mut parser, 0);
+        assert_eq!(
+            line_value(&styled[0]),
+            json!([
+                "a",
+                { "t": "日本", "w": true },
+                { "t": "😀", "x": 2 },
+                { "t": "①", "x": 1 },
+            ])
+        );
+    }
+
+    #[test]
+    fn 貼り付けは囲んで送り_打った字はそのまま送る() {
+        let paste = json!({ "data": "a\nb\u{1b}[201~", "paste": true });
+        assert_eq!(
+            written(&paste, true).unwrap(),
+            b"\x1b[200~a\rb[201~\x1b[201~"
+        );
+        assert_eq!(written(&paste, false).unwrap(), b"a\rb[201~");
+        let typed = json!({ "data": "\u{1b}x", "enter": true });
+        assert_eq!(written(&typed, true).unwrap(), b"\x1bx\r");
     }
 
     #[test]

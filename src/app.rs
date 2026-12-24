@@ -25345,6 +25345,7 @@ impl TanacodeApp {
             }
             Command::Post(request) => self.answer_post_request(&request, now),
             Command::Definition(request) => self.answer_definition_request(&request),
+            Command::Member(request) => self.answer_member_request(&request),
             Command::Permission { agent, id, reply } => {
                 let Some(index) = find(&self.agents, &agent) else {
                     return;
@@ -60440,6 +60441,100 @@ mod tests {
         answer.try_recv().expect("返事がありません")
     }
 
+    /// スマホからの、チャンネルのメンバーの頼み 1 つ。返事を返します。
+    fn phone_member(app: &mut TanacodeApp, message: serde_json::Value) -> serde_json::Value {
+        let (sender, mut answer) = oneshot::channel();
+        let mut request = crate::remote_app::parse_member_request(&message).unwrap();
+        request.answer = crate::remote_app::Answer::to(sender);
+        app.apply_remote_command(crate::remote_app::Command::Member(request), 10.0);
+        answer.try_recv().expect("返事がありません")
+    }
+
+    #[test]
+    fn スマホからチャンネルにエージェントを追加でき_開き直しても残る() {
+        use serde_json::json;
+        let dir = workspace();
+        std::fs::create_dir_all(dir.path().join(".claude/agents")).unwrap();
+        std::fs::write(
+            dir.path().join(".claude/agents/tester.md"),
+            "---\nname: tester\ndescription: テストを書く\n---\nテストを書いてください。\n",
+        )
+        .unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let settings = ollama_app(dir.path()).settings.clone();
+        let mut app = TanacodeApp::with_store(
+            &egui::Context::default(),
+            settings.clone(),
+            false,
+            Some(data.path().to_path_buf()),
+        );
+        app.store_template(reviewer_template());
+        app.channels[0].workspace = Some(dir.path().to_path_buf());
+        app.save_channel(0);
+        let place = format!("channel:{}", app.channels[0].id);
+        let before = app.channels[0].members.len();
+
+        let choices = phone_member(
+            &mut app,
+            json!({ "kind": "member_choices", "agent": place }),
+        );
+        assert_eq!(choices["folder"], json!(true));
+        assert_eq!(choices["definitions"][0]["id"], "t-reviewer");
+        assert_eq!(choices["definitions"].as_array().unwrap().len(), 1);
+        let files = choices["personas"].as_array().unwrap();
+        assert!(files.contains(&json!({ "name": "tester", "note": "テストを書く" })));
+
+        // 同じ定義から何人でも追加でき、名前は重ならない
+        let add = json!({ "kind": "member_add", "agent": place, "definition": "t-reviewer" });
+        let first = phone_member(&mut app, add.clone());
+        let second = phone_member(&mut app, add);
+        assert_eq!(
+            (&first["state"], &first["name"]),
+            (&json!("added"), &json!("reviewer"))
+        );
+        assert_eq!(second["state"], "added");
+        assert_ne!(first["name"], second["name"]);
+        let file = phone_member(
+            &mut app,
+            json!({ "kind": "member_add", "agent": place, "persona": "tester" }),
+        );
+        assert_eq!(file["name"], "tester");
+        assert_eq!(app.channels[0].members.len(), before + 3);
+        let added = app
+            .agents
+            .iter()
+            .find(|agent| agent.name == "reviewer")
+            .unwrap();
+        assert_eq!(added.effort.as_deref(), Some("high"));
+
+        // 消えた定義・ファイルは、わけを返して作らない
+        for gone in [
+            json!({ "kind": "member_add", "agent": place, "definition": "t-gone" }),
+            json!({ "kind": "member_add", "agent": place, "persona": "gone" }),
+        ] {
+            assert_eq!(phone_member(&mut app, gone)["state"], "refused");
+        }
+        // 作業フォルダが決まっていないチャンネルには作らない
+        app.channels[0].workspace = None;
+        let add = json!({ "kind": "member_add", "agent": place, "definition": "t-reviewer" });
+        assert_eq!(
+            phone_member(&mut app, add)["reason"],
+            app.l.t("remote_app_member_no_folder")
+        );
+        assert_eq!(app.channels[0].members.len(), before + 3);
+        let gone = json!({ "kind": "member_choices", "agent": "channel:nope" });
+        assert_eq!(phone_member(&mut app, gone)["state"], "gone");
+        drop(app);
+
+        let again = TanacodeApp::with_store(
+            &egui::Context::default(),
+            settings,
+            false,
+            Some(data.path().to_path_buf()),
+        );
+        assert_eq!(again.channels[0].members.len(), before + 3);
+    }
+
     /// 届いた編集の中身を、`changes` だけ直して保存する頼み。
     fn definition_save(form: &serde_json::Value, changes: serde_json::Value) -> serde_json::Value {
         let mut message = form["definition"].clone();
@@ -68201,6 +68296,10 @@ mod phone_channels;
 /// スマホからのエージェント定義の一覧・追加・編集。
 #[path = "phone_definitions.rs"]
 mod phone_definitions;
+
+/// スマホからの、チャンネルへのエージェントの追加。
+#[path = "phone_members.rs"]
+mod phone_members;
 
 /// チャンネルとスレッドの下書き（入力欄の場所 `ComposerKey` ごと）。
 #[path = "draft.rs"]

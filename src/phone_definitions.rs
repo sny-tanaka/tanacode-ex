@@ -38,7 +38,7 @@ impl TanacodeApp {
     }
 
     /// 一覧（並びは Mac と同じ）と、その顔。
-    fn definition_list(&self) -> Value {
+    pub(super) fn definition_list(&self) -> Value {
         let rows: Vec<Value> = self
             .templates
             .iter()

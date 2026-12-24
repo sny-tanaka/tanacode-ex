@@ -712,6 +712,66 @@ pub(crate) fn parse_definition_request(message: &Value) -> Option<DefinitionRequ
     })
 }
 
+/// チャンネルのメンバーの、スマホからの頼み。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum MemberDeed {
+    /// 追加するエージェントの元に選べる物をもらう。
+    Choices,
+    /// エージェントを 1 人作って、チャンネルに追加する。
+    Add(MemberSource),
+}
+
+/// 追加するエージェントの元。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum MemberSource {
+    /// エージェント定義（ID）。
+    Definition(String),
+    /// チャンネルの作業フォルダにある定義のファイル（名前）。
+    Persona(String),
+}
+
+/// チャンネルのメンバーの頼み（`{type:call, kind:member_choices など, agent: 場所の鍵, …}`）。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MemberRequest {
+    pub channel: String,
+    pub deed: MemberDeed,
+    pub answer: Answer<Value>,
+}
+
+/// チャンネルのメンバーの頼みの種類の頭。
+const MEMBER_CALL: &str = "member_";
+
+/// 頼みが、チャンネルのメンバーの種類か。
+pub(crate) fn is_member_call(kind: &str) -> bool {
+    kind.starts_with(MEMBER_CALL)
+}
+
+/// チャンネルのメンバーの頼みを読む（形が違えば `None`）。
+pub(crate) fn parse_member_request(message: &Value) -> Option<MemberRequest> {
+    let place = PhonePlace::parse(message["agent"].as_str()?)?;
+    let (channel, _) = place.posts()?;
+    let deed = match message["kind"].as_str()?.strip_prefix(MEMBER_CALL)? {
+        "choices" => MemberDeed::Choices,
+        "add" => MemberDeed::Add(match (&message["definition"], &message["persona"]) {
+            (Value::String(id), Value::Null) if crate::store::valid_id(id) => {
+                MemberSource::Definition(id.clone())
+            }
+            (Value::Null, Value::String(name))
+                if !name.is_empty() && name.len() <= MAX_DEFINITION_FIELD =>
+            {
+                MemberSource::Persona(name.clone())
+            }
+            _ => return None,
+        }),
+        _ => return None,
+    };
+    Some(MemberRequest {
+        channel: channel.to_owned(),
+        deed,
+        answer: Answer::default(),
+    })
+}
+
 /// 確認への答え（`reply`）を読む。
 fn permission_reply(message: &Value) -> Option<PermissionReply> {
     match message["reply"].as_str()? {
@@ -756,6 +816,7 @@ pub(crate) enum Command {
     Queue(QueueRequest),
     Post(PostRequest),
     Definition(DefinitionRequest),
+    Member(MemberRequest),
     Permission {
         agent: String,
         id: String,
@@ -1653,6 +1714,37 @@ mod tests {
         for agent in ["view:threads", "a1"] {
             let message = json!({ "kind": "post_delete", "agent": agent, "post": "p1" });
             assert_eq!(parse_post_request(&message), None);
+        }
+    }
+
+    #[test]
+    fn チャンネルのメンバーの頼みを読み_形の違う物は断る() {
+        let parse = |message: Value| parse_member_request(&message);
+        let choices = parse(json!({ "kind": "member_choices", "agent": "channel:c1" })).unwrap();
+        assert_eq!(
+            (choices.channel.as_str(), &choices.deed),
+            ("c1", &MemberDeed::Choices)
+        );
+        let add = json!({ "kind": "member_add", "agent": "thread:c1:p1", "definition": "d-1" });
+        assert_eq!(
+            parse(add).unwrap().deed,
+            MemberDeed::Add(MemberSource::Definition("d-1".to_owned()))
+        );
+        let file = json!({ "kind": "member_add", "agent": "channel:c1", "persona": "a:b" });
+        assert_eq!(
+            parse(file).unwrap().deed,
+            MemberDeed::Add(MemberSource::Persona("a:b".to_owned()))
+        );
+        for bad in [
+            json!({ "kind": "member_add", "agent": "channel:c1" }),
+            json!({ "kind": "member_add", "agent": "channel:c1", "definition": "../d" }),
+            json!({ "kind": "member_add", "agent": "channel:c1", "definition": "d", "persona": "p" }),
+            json!({ "kind": "member_add", "agent": "channel:c1", "persona": "" }),
+            json!({ "kind": "member_add", "agent": "a1", "definition": "d-1" }),
+            json!({ "kind": "member_choices", "agent": "view:inbox" }),
+            json!({ "kind": "member_nope", "agent": "channel:c1" }),
+        ] {
+            assert_eq!(parse(bad.clone()), None, "{bad}");
         }
     }
 

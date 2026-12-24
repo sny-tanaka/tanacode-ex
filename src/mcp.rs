@@ -1526,7 +1526,7 @@ fn parse_transport(
                     .map(|arg| {
                         arg.as_str()
                             .ok_or_else(|| "args は文字列の配列にしてください".to_owned())
-                            .and_then(&expand)
+                            .and_then(expand)
                     })
                     .collect::<Result<_, _>>()?,
                 _ => return Err("args は文字列の配列にしてください".to_owned()),

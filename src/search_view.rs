@@ -192,7 +192,7 @@ impl SearchView {
                 } else {
                     String::new()
                 };
-                ui.add_space(crate::tokens::SP_4);
+                ui.add_space(crate::tokens::SP_8);
                 ui.label(
                     RichText::new(summary)
                         .size(crate::tokens::TextRole::Caption.size())

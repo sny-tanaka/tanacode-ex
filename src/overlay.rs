@@ -583,26 +583,19 @@ pub(crate) fn suggestions_header(
         theme::TEXT_SECONDARY,
     );
     x += IconSize::Small.px() + tokens::SP_4;
-    painter.text(
-        Pos2::new(x, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        title,
-        TextRole::CaptionStrong.font(),
-        theme::TEXT_SECONDARY,
-    );
     // キーの案内は右から並べる。
     let mut right = rect.right() - tokens::SP_8;
     for (key, meaning) in keys.iter().rev() {
         let text = painter.layout_no_wrap(
             meaning.clone(),
             TextRole::Caption.font(),
-            theme::TEXT_TERTIARY,
+            theme::TEXT_SECONDARY,
         );
         right -= text.size().x;
         painter.galley(
             Pos2::new(right, rect.center().y - text.size().y / 2.0),
             text,
-            theme::TEXT_TERTIARY,
+            theme::TEXT_SECONDARY,
         );
         right -= tokens::SP_4;
         let key_text = painter.layout_no_wrap(
@@ -628,6 +621,19 @@ pub(crate) fn suggestions_header(
         );
         right = key_rect.left() - tokens::SP_12;
     }
+    // 題は、キーの案内に重ならない所で「…」に切る。
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        title.to_owned(),
+        TextRole::CaptionStrong.font(),
+        theme::TEXT_SECONDARY,
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width((right - x).max(0.0));
+    let title = painter.layout_job(job);
+    painter.galley(
+        Pos2::new(x, rect.center().y - title.size().y / 2.0),
+        title,
+        theme::TEXT_SECONDARY,
+    );
 }
 
 /// 補完と ⌘P の一覧の 1 行（高さ `ROW_MD`）。選んでいる行は紫の地にします。

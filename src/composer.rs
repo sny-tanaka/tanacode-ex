@@ -149,8 +149,8 @@ pub(super) struct ComposerEvents {
     pub chosen: Option<usize>,
 }
 
-/// 下の段の高さ（中のボタンと、大の送信が収まる）。
-const TOOLBAR_HEIGHT: f32 = tokens::CTL_LG + tokens::SP_8;
+/// 下の段の高さ（中のボタン 32 と、上下の余白）。
+const TOOLBAR_HEIGHT: f32 = tokens::CTL_MD + tokens::SP_12;
 /// サムネイルの × を、角から離す幅。
 const THUMB_CLOSE_INSET: f32 = tokens::SP_2;
 /// サムネイルの絵を見分けるのに使う、画像の頭と終わりのバイト数（中身すべてを毎フレーム読まないため）。
@@ -233,7 +233,7 @@ impl Composer<'_> {
                     egui::TextEdit::multiline(text)
                         .id(input_id)
                         .lock_focus(keys.open)
-                        .hint_text(RichText::new(self.hint).color(theme::TEXT_TERTIARY))
+                        .hint_text(RichText::new(self.hint).color(theme::TEXT_SECONDARY))
                         .font(FontId::proportional(CHAT_SIZE))
                         .frame(Frame::new())
                         .margin(Margin {
@@ -314,82 +314,87 @@ impl Composer<'_> {
         schedule_custom: &mut String,
         events: &mut ComposerEvents,
     ) {
-        let width = ui.available_width();
-        ui.allocate_ui_with_layout(
-            Vec2::new(width, TOOLBAR_HEIGHT),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                ui.spacing_mut().item_spacing.x = tokens::SP_4;
-                // 添付（どこでも）。
-                if icon_button(
-                    ui,
-                    Icon::Paperclip,
-                    ButtonStyle::Ghost,
-                    &l.t("attach_button"),
-                    true,
-                )
-                .clicked()
-                    && let Some(paths) = rfd::FileDialog::new().pick_files()
-                {
-                    events.picked_files.extend(paths);
-                }
-                if let Some(agent) = &self.agent {
-                    let tip = if agent.folders.is_empty() {
-                        l.t("added_folders_tip")
-                    } else {
-                        l.t("added_folders_count")
-                            .replace("{n}", &agent.folders.len().to_string())
-                    };
-                    // ボタンの形を状態の表示に使わない。追加のフォルダがあることは、右上の点で示す。
-                    let response = opener_button(ui, Icon::Folder, ButtonStyle::Ghost, &tip, true);
-                    if !agent.folders.is_empty() {
-                        let half = status_ui::DOT_SMALL / 2.0;
-                        let center = response.rect.right_top() + Vec2::new(-half, half);
-                        status_ui::paint_small_dot(ui, center, theme::IDE, theme::BG_INPUT);
-                    }
-                    events.folder = added_folders_menu(&response, l, agent.folders);
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = tokens::SP_4;
-                    let working = self.agent.as_ref().filter(|agent| agent.busy);
-                    // 右から並べるので、送信を先に置く。
-                    let tip = if working.is_some() {
-                        "send_queue_tip"
-                    } else {
-                        "send_tip"
-                    };
-                    events.submit |= icon_button(
-                        ui,
-                        Icon::Send,
-                        ButtonStyle::Primary,
-                        &l.t(tip),
-                        self.can_send,
-                    )
-                    .clicked();
-                    if let Some(agent) = working {
-                        let tip = if agent.next_waits {
-                            "cancel_then_next"
-                        } else {
-                            "cancel"
-                        };
-                        if icon_button(ui, Icon::Stop, ButtonStyle::Stop, &l.t(tip), true).clicked()
-                        {
-                            events.stop = Some(StopPress::of(ui));
-                        }
-                    }
-                    let response = opener_button(
-                        ui,
-                        Icon::Schedule,
-                        ButtonStyle::Ghost,
-                        &l.t("schedule_send"),
-                        self.can_schedule,
-                    );
-                    if let Some(at) = schedule_menu(&response, l, schedule_custom) {
-                        events.schedule_at = Some(at);
-                    }
-                });
-            },
+        // 下の段の内側は左右 8（本文の左 12 より 4 外。ボタンの箱は 32 でもアイコンは 18 なので、本文の頭の近くにそろう）。
+        let (row, _) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width(), TOOLBAR_HEIGHT),
+            Sense::hover(),
         );
+        let row = Rect::from_min_max(row.min - Vec2::new(tokens::SP_4, 0.0), row.max);
+        // 子の Ui にして、4 はみ出した分で欄の枠まで広げない。
+        let ui = &mut ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(row)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        ui.spacing_mut().item_spacing.x = tokens::SP_4;
+        // 添付（どこでも）。
+        if icon_button(
+            ui,
+            Icon::Paperclip,
+            ButtonStyle::Ghost,
+            &l.t("attach_button"),
+            true,
+        )
+        .clicked()
+            && let Some(paths) = rfd::FileDialog::new().pick_files()
+        {
+            events.picked_files.extend(paths);
+        }
+        if let Some(agent) = &self.agent {
+            let tip = if agent.folders.is_empty() {
+                l.t("added_folders_tip")
+            } else {
+                l.t("added_folders_count")
+                    .replace("{n}", &agent.folders.len().to_string())
+            };
+            // ボタンの形を状態の表示に使わない。追加のフォルダがあることは、右上の点で示す。
+            let response = opener_button(ui, Icon::Folder, ButtonStyle::Ghost, &tip, true);
+            if !agent.folders.is_empty() {
+                let half = status_ui::DOT_SMALL / 2.0;
+                let center = response.rect.right_top() + Vec2::new(-half, half);
+                status_ui::paint_small_dot(ui, center, theme::IDE, theme::BG_INPUT);
+            }
+            events.folder = added_folders_menu(&response, l, agent.folders);
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = tokens::SP_4;
+            let working = self.agent.as_ref().filter(|agent| agent.busy);
+            // 右から並べるので、送信を先に置く。
+            let tip = if working.is_some() {
+                "send_queue_tip"
+            } else {
+                "send_tip"
+            };
+            events.submit |= icon_button(
+                ui,
+                Icon::Send,
+                // 隣のボタンと同じ控えめの形にする（紫の主のボタンは、ダイアログとカードの決定だけ）。
+                ButtonStyle::Ghost,
+                &l.t(tip),
+                self.can_send,
+            )
+            .clicked();
+            if let Some(agent) = working {
+                let tip = if agent.next_waits {
+                    "cancel_then_next"
+                } else {
+                    "cancel"
+                };
+                if icon_button(ui, Icon::Stop, ButtonStyle::Stop, &l.t(tip), true).clicked() {
+                    events.stop = Some(StopPress::of(ui));
+                }
+            }
+            let response = opener_button(
+                ui,
+                Icon::Schedule,
+                ButtonStyle::Ghost,
+                &l.t("schedule_send"),
+                self.can_schedule,
+            );
+            if let Some(at) = schedule_menu(&response, l, schedule_custom) {
+                events.schedule_at = Some(at);
+            }
+        });
     }
 }
 

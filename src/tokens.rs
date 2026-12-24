@@ -137,7 +137,7 @@ pub(crate) const fn radius(r: u8) -> CornerRadius {
 pub(crate) const CTL_SM: f32 = 24.0;
 /// 部品の高さ 中（既定）。ボタン・入力欄・セレクト・セグメント・見出しのアイコンボタン。
 pub(crate) const CTL_MD: f32 = 32.0;
-/// 部品の高さ 大。送信と中断のボタン。
+/// 部品の高さ 大。初めての画面の主なボタンと、最新へ戻る丸いボタン。
 pub(crate) const CTL_LG: f32 = 36.0;
 /// 下に付く一覧で「一番下にいる」とみなす、一番下からのずれの許し（`--scroll-end-slack`）。
 /// この内側なら下に付いた扱いにし、最新へ戻るボタンを出さない（`jump_latest`）。

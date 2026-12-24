@@ -591,7 +591,6 @@ impl Editor {
         let shown_preview = tab.shown_preview();
         egui::Panel::top("editor_crumb")
             .exact_size(CRUMB_HEIGHT)
-            .show_separator_line(false)
             .frame(
                 Frame::new()
                     .fill(theme::BG_PANEL)
@@ -1141,6 +1140,8 @@ fn code(
         ui.fonts_mut(|fonts| fonts.layout_job(job))
     };
     let text_id = ui.make_persistent_id(("editor_text", path));
+    // 1 行目を、パスの帯の下の線から離す。
+    ui.add_space(tokens::SP_4);
     let scroll = egui::ScrollArea::both()
         .id_salt(("editor_body", path))
         .auto_shrink(false);

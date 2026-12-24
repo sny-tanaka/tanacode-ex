@@ -1818,7 +1818,7 @@ pub(crate) fn activity_button(
     response.widget_info(|| WidgetInfo::selected(Role::Tab, true, on, label));
     if ui.is_rect_visible(rect) {
         let hovered = response.hovered();
-        let inner = Rect::from_center_size(rect.center(), Vec2::splat(tokens::CTL_LG));
+        let inner = Rect::from_center_size(rect.center(), Vec2::splat(tokens::CTL_MD));
         if on && kind == ActivityKind::Center {
             ui.painter()
                 .rect_filled(inner, tokens::R_SM, theme::BG_SELECTED_IDE);
@@ -1878,11 +1878,11 @@ pub(crate) fn activity_button(
 
 /// アイコンバーの持ち主の印の高さ。
 const ACTIVITY_OWNER_HEIGHT: f32 = 28.0;
-/// 持ち主の印の大きさ（`#`・Folder・アバター）。
-pub(crate) const ACTIVITY_OWNER_SIZE: f32 = 16.0;
+/// 持ち主の印の大きさ（アバター。マスターの王冠の角 14 を足しても顔が見える大きさ）。
+pub(crate) const ACTIVITY_OWNER_SIZE: f32 = tokens::AV_24;
 
 /// アイコンバーの、まとまりの頭の持ち主の印（高さ 28・押せない。乗せると誰のものかを出す）。
-/// `paint` には 16 の四角を渡します。
+/// `paint` には `ACTIVITY_OWNER_SIZE` の四角を渡します。
 pub(crate) fn activity_owner(ui: &mut Ui, tip: &str, paint: impl FnOnce(&Ui, Rect)) {
     let (rect, response) = ui.allocate_exact_size(
         Vec2::new(tokens::COL_ACTIVITY, ACTIVITY_OWNER_HEIGHT),

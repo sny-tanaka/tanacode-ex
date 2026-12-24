@@ -1287,7 +1287,6 @@
   "remote_app_quote_outside": "引用した発言は、スマホに出している範囲より前にあります。Mac で読めます。",
   "remote_app_quote_lost": "引用した発言が見つからないので、引用を外しました。もう一度選んでください。",
   "remote_app_omitted": "前の {n} 件は Mac で読めます",
-  "remote_app_tools": "ツール",
   "remote_app_tool_open": "ファイルを開く",
   "remote_app_tool_diff": "差分",
   "remote_app_tool_detail": "入力と結果",

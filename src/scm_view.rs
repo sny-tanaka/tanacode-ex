@@ -576,6 +576,7 @@ impl ScmView {
             .id_salt("scm_message")
             .hint(tr("scm_message_placeholder"))
             .show(ui);
+        ui.add_space(crate::tokens::SP_8);
         ui.horizontal(|ui| {
             let can_amend = !snapshot.info.empty;
             let before = self.amend;
@@ -591,6 +592,7 @@ impl ScmView {
                 }
             }
         });
+        ui.add_space(crate::tokens::SP_4);
         // コミットは次の段の右に置く（既定の幅 280 では、チェックの字と並べると重なる）。
         ui.horizontal(|ui| {
             let has_staged = entries.iter().any(StatusEntry::staged);

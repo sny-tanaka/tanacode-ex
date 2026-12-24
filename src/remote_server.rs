@@ -81,7 +81,7 @@ const APP_CSS: &str = include_str!("../assets/remote/app.css");
 const APP_SERVICE_WORKER: &str = include_str!("../assets/remote/sw.js");
 
 /// スマホの画面の文言の鍵（ロケールの `remote_app_` の後ろ）。画面のスクリプトでも同じ名前で引く。
-const APP_MESSAGE_KEYS: [&str; 156] = [
+const APP_MESSAGE_KEYS: [&str; 155] = [
     "row_menu",
     "row_copy",
     "row_copied",
@@ -159,7 +159,6 @@ const APP_MESSAGE_KEYS: [&str; 156] = [
     "disconnected",
     "logout",
     "omitted",
-    "tools",
     "tool_open",
     "tool_diff",
     "tool_detail",
@@ -241,7 +240,7 @@ const APP_MESSAGE_KEYS: [&str; 156] = [
 ];
 
 /// スマホの画面で使うアイコン（画面のスクリプトの中の名前と、Mac と同じ線画）。
-const APP_ICONS: [(&str, Icon); 45] = [
+const APP_ICONS: [(&str, Icon); 49] = [
     ("search", Icon::Search),
     ("hash", Icon::Hash),
     ("thread", Icon::Thread),
@@ -265,6 +264,10 @@ const APP_ICONS: [(&str, Icon); 45] = [
     ("file", Icon::File),
     ("edit", Icon::Edit),
     ("check", Icon::Check),
+    ("check_circle", Icon::CheckCircle),
+    ("error_circle", Icon::ErrorCircle),
+    ("lock", Icon::Lock),
+    ("question", Icon::Question),
     ("close", Icon::Close),
     ("back", Icon::ArrowLeft),
     ("chevron", Icon::ChevronRight),
@@ -292,7 +295,7 @@ const APP_ICONS: [(&str, Icon); 45] = [
 const APP_ICON_SIZE: IconSize = IconSize::Medium;
 
 /// スマホの画面で、Mac の画面と同じ文をそのまま使う文言の鍵（ロケールの鍵のまま。画面のスクリプトでも同じ名前で引く）。
-const APP_SHARED_KEYS: [&str; 76] = [
+const APP_SHARED_KEYS: [&str; 78] = [
     // チャンネル・スレッド・一覧（Mac の一覧と投稿と同じ文）
     "threads",
     "channels",
@@ -319,6 +322,9 @@ const APP_SHARED_KEYS: [&str; 76] = [
     "event_started",
     "post_image_missing",
     "tab_thread",
+    // 答えを待つカードの様子と、ツールのまとまりの見出し（Mac と同じ文）
+    "card_waiting",
+    "operations",
     // 引用の札とメニュー（Mac と同じ文）
     "quote_part",
     "quote_remove",
@@ -4701,6 +4707,115 @@ mod tests {
     }
 
     #[test]
+    fn スマホで下からふわっと出すのは_終わりに新しく足された投稿だけにする() {
+        let rises = |before: &str, after: &str| {
+            run_chat(&format!(
+                "Chat.arrived({before}, {after}.map(([at, row, kind = 'post']) => ({{ at, row, kind }})))"
+            ))
+        };
+        let shown = "[{ at: 3, row: 'a' }, { at: 4, row: 'b' }]";
+        // 送った文と、届いた返信
+        assert_eq!(rises(shown, "[[3, 'a'], [4, 'b'], [5, 'c']]"), json!([2]));
+        assert_eq!(rises("[]", "[[0, 'a']]"), json!([0]));
+        // 開いたときは、まとめて動かさない
+        assert_eq!(rises("null", "[[3, 'a'], [4, 'b']]"), json!([]));
+        // 前の投稿を読み足したとき・途中の投稿が消えたとき
+        assert_eq!(
+            rises(shown, "[[1, 'x'], [2, 'y'], [3, 'a'], [4, 'b']]"),
+            json!([])
+        );
+        assert_eq!(rises(shown, "[[3, 'b']]"), json!([]));
+        // 途中が消えて番号がずれたあとの、新しい投稿
+        assert_eq!(
+            rises("[{ at: 3, row: 'b' }]", "[[3, 'b'], [4, 'c']]"),
+            json!([1])
+        );
+        // つなぎ直しなどで一度にたくさん届いたときと、作業の記録
+        assert_eq!(
+            rises(shown, "[[4, 'b'], [5, 'c'], [6, 'd'], [7, 'e'], [8, 'f']]"),
+            json!([])
+        );
+        assert_eq!(rises(shown, "[[4, 'b'], [5, null, 'tools']]"), json!([]));
+    }
+
+    #[test]
+    fn スマホの画面の色と字と角丸と動きは_デザインシステムと同じ値にする() {
+        let tokens = include_str!("../docs/design/system/tokens.css");
+        // `--名前: 値;` を読む（行の後ろの説明は除く）
+        let read = |css: &str| -> std::collections::HashMap<String, String> {
+            let mut values = std::collections::HashMap::new();
+            for (name, value) in css
+                .split(['{', '}', ';', '\n'])
+                .filter_map(|part| part.trim().strip_prefix("--")?.split_once(": "))
+            {
+                // 色と字の段に同じ名前がある（TEXT_HEADING と text-heading）。色が先に並ぶので、先の値を使う
+                let name = name.to_ascii_lowercase().replace('_', "-");
+                values
+                    .entry(name)
+                    .or_insert_with(|| value.trim().to_owned());
+            }
+            values
+        };
+        let guide = read(tokens);
+        let phone = read(LOGIN_CSS);
+        let mut same = 0;
+        for (name, value) in &phone {
+            // 書体はスマホの書体で補う
+            if name.starts_with("font-") {
+                continue;
+            }
+            let expected = guide
+                .get(name)
+                .unwrap_or_else(|| panic!("--{name} がデザインシステムに無い"));
+            assert_eq!(value, expected, "--{name}");
+            same += 1;
+        }
+        assert!(same > 40, "{same}");
+
+        // 字は 22・18・15・13・12 だけ。16 は、iPhone が拡大しないようにする入力欄だけ
+        for css in [LOGIN_CSS, APP_CSS] {
+            for part in css.split("font-size: ").skip(1) {
+                let size = part.split([';', ' ', '}']).next().unwrap();
+                assert!(
+                    ["22px", "18px", "15px", "13px", "12px", "inherit"].contains(&size)
+                        || size.starts_with("var("),
+                    "font-size: {size}"
+                );
+            }
+            for part in css.split("border-radius: ").skip(1) {
+                let radius = part.split([';', '}']).next().unwrap().trim();
+                assert!(
+                    radius == "0" || radius == "50%" || radius.starts_with("var(--r-"),
+                    "border-radius: {radius}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn スマホの画面の移動は_開くと戻るだけを動かし_動きを減らす設定で止まる() {
+        // 下のタブの切り替えは動かさない
+        assert!(APP_JS.contains("return go(to, [], false, '');"));
+        // ブラウザの戻る（iPhone の端からのスワイプ）は、go を通らず、動かさずに描く
+        let popstate = APP_JS.split("addEventListener('popstate'").nth(1).unwrap();
+        let popstate = popstate.split("\n  });").next().unwrap();
+        assert!(!popstate.contains(" go(") && !popstate.contains("slide("));
+        assert!(APP_JS.contains("if (!way || still.matches"));
+        assert!(APP_CSS.contains("@media (prefers-reduced-motion: reduce)"));
+        // 動きの時間は、デザインシステムの名前だけで書く（回る・流れる・脈打つ物は別）
+        let moves = APP_CSS.split("/* ---- 動き ----").nth(1).unwrap();
+        for line in moves.lines().filter(|line| !line.starts_with("   ")) {
+            for word in line.split([' ', ',', ';', '(', ')']) {
+                let literal = word
+                    .strip_suffix("ms")
+                    .or_else(|| word.strip_suffix('s'))
+                    .is_some_and(|n| n.parse::<f64>().is_ok());
+                assert!(!literal, "{line}");
+            }
+        }
+    }
+
+    #[test]
     fn スマホのメンションの候補は_書きかけの名前に合う順に出し_選ぶと書き足す() {
         let members = "[{ name: 'Checker' }, { name: 'check' }, { name: '確認' }]";
         let names = |typed: &str| {
@@ -5544,6 +5659,35 @@ mod tests {
         );
         // OS が字を選び始める 500 ミリ秒より前に出す
         assert_eq!(run_press("Press.HOLD_MS < 500"), json!(true));
+    }
+
+    #[test]
+    fn 指で使う端末では_字の選択をいつも止め_字を選ぶの間と読む所だけ戻す() {
+        // 指を置いてから止めても iPhone の選択には間に合わないので、CSS で先に止めておく
+        let touch = APP_CSS
+            .split("@media (pointer: coarse) {")
+            .nth(1)
+            .unwrap()
+            .split("\n}")
+            .next()
+            .unwrap();
+        for rule in [
+            "body.app { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }",
+            // 文を打つ欄まで止めると、iPhone では字を打てなくなることがある
+            "body.app input, body.app textarea { -webkit-user-select: text; user-select: text;",
+            "body.app.selecting .msg, body.app.selecting .msg .ask-body { -webkit-user-select: text;",
+        ] {
+            assert!(touch.contains(rule), "{rule}");
+        }
+        // 「字を選ぶ」の印は setPicking だけが替える（付いたままだと、長押しがまた OS の選択になる）
+        assert!(APP_JS.contains("document.body.classList.toggle('selecting', on);"));
+        assert_eq!(APP_JS.matches("setPicking(true)").count(), 1);
+        assert_eq!(APP_JS.matches("setPicking(false)").count(), 2);
+        assert_eq!(APP_JS.matches("picking = true;").count(), 0);
+        // 投稿の一部に見える画像・引用・返信のまとめの上でも、長押しでメニューを出す
+        assert!(APP_JS.contains("!pressed.matches('.picture, .quote-box, .replies')"));
+        // タップのすぐ後の長押しを OS に任せるのは、選択を止めていない端末だけ
+        assert!(APP_JS.contains("!byTouch.matches && Press.again("));
     }
 
     #[test]

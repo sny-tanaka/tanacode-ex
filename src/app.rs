@@ -112,7 +112,7 @@ enum AgentHeaderAction {
 }
 
 /// エージェントの見出しの、ゲージ（割合の文字・棒・区切り）が取る幅。
-const AGENT_HEADER_GAUGE: f32 = 100.0;
+const AGENT_HEADER_GAUGE: f32 = 104.0;
 /// エージェントの見出しで、操作をしまってでも題に残す幅。
 const AGENT_HEADER_TITLE_MIN: f32 = 120.0;
 /// 実行が終わったツールカードの枠のグラデーションが消えるまでの秒数。
@@ -15840,7 +15840,7 @@ impl TanacodeApp {
                 egui::Label::new(
                     RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
                         .font(tokens::TextRole::MonoSmall.font())
-                        .color(theme::TEXT_TERTIARY),
+                        .color(theme::TEXT_SECONDARY),
                 )
                 .selectable(false),
             );
@@ -17686,7 +17686,7 @@ impl TanacodeApp {
                 }
                 ui.add_space(tokens::SP_4);
                 list::header_divider(ui);
-                ui.add_space(tokens::SP_4);
+                ui.add_space(tokens::SP_8);
                 // コンテキストの量（見積もり）。ゲージ 40 の右に割合。自動の圧縮が近づくと色を変える。
                 let level = context_level(percent, auto);
                 // 押すと、何がコンテキストを占めているかの一覧を右ペインに開く。
@@ -19454,6 +19454,8 @@ impl TanacodeApp {
         ] {
             ui.label(secondary(label));
             ui.add(egui::Label::new(RichText::new(value).color(theme::TEXT_PRIMARY)).wrap());
+            // 値と次の題を、題とその値より離す（どれがひと組かが分かるように）。
+            ui.add_space(tokens::SP_8);
         }
         if icon_text_button(ui, Icon::Edit, &self.l.t("agent_edit")).clicked() {
             self.open_agent_edit(index);
@@ -19511,6 +19513,7 @@ impl TanacodeApp {
         } else if folder_row(ui, &self.l, None, "choose_folder", !self.agents[index].busy) {
             self.select_workspace();
         }
+        ui.add_space(tokens::SP_8);
         ui.label(secondary(self.l.t("agent_branch")));
         let branch = self.agents[index]
             .branch
@@ -22976,6 +22979,9 @@ impl TanacodeApp {
                 .selected
                 .map(|index| (keys[index].0.clone(), keys[index].1.clone()));
             ui.add_space(tokens::SP_4);
+        } else {
+            // タブの帯が無いときは、アドレス欄を枠の上の辺から離す。
+            ui.add_space(tokens::SP_8);
         }
         if picked.is_some() {
             self.browser_pick = picked;
@@ -23620,13 +23626,14 @@ impl TanacodeApp {
             .replace("{window}", &short_tokens(window))
             .replace("{count}", &items.len().to_string());
         Frame::new()
-            .inner_margin(tokens::pad(tokens::SP_12, tokens::SP_4))
+            .inner_margin(tokens::pad(tokens::SP_12, tokens::SP_12))
             .show(ui, |ui| {
                 ui.label(
                     RichText::new(total)
                         .size(tokens::TextRole::Caption.size())
                         .color(theme::TEXT_SECONDARY),
                 );
+                ui.add_space(tokens::SP_8);
                 // 合計は幅いっぱいのゲージ。色の段は見出しのコンテキストのゲージと同じ。
                 let share = tokens as f32 / window.max(1) as f32;
                 let percent = (tokens * 100).checked_div(window).unwrap_or(0);
@@ -23637,7 +23644,6 @@ impl TanacodeApp {
                     context_level(percent, auto_compact),
                 );
             });
-        ui.add_space(tokens::SP_4);
         if items.is_empty() {
             status_ui::EmptyState::new(Icon::Context, &self.l.t("context_empty")).show(ui);
             return;
@@ -24108,7 +24114,7 @@ impl TanacodeApp {
                 egui::Label::new(
                     RichText::new(self.l.t("usage_none"))
                         .small()
-                        .color(theme::TEXT_TERTIARY),
+                        .color(theme::TEXT_SECONDARY),
                 )
                 .wrap(),
             );
@@ -24138,7 +24144,7 @@ impl TanacodeApp {
                 self.l.t("usage_plan").replace("{plan}", plan)
             );
         }
-        ui.label(RichText::new(footer).small().color(theme::TEXT_TERTIARY));
+        ui.label(RichText::new(footer).small().color(theme::TEXT_SECONDARY));
     }
 
     /// 「設定」の窓を開きます（OS のメニューの「設定…」・⌘,・左下の「設定」）。
@@ -24402,18 +24408,18 @@ impl TanacodeApp {
         }
         for profile in &self.settings.connections {
             let state = if self.models_pending.contains(&profile.id) {
-                (self.l.t("checking"), theme::TEXT_TERTIARY)
+                (self.l.t("checking"), theme::TEXT_SECONDARY)
             } else {
                 match self.models_by_connection.get(&profile.id) {
                     Some(Ok(models)) => (
                         self.l.tn("connection_models", models.len()),
-                        theme::TEXT_TERTIARY,
+                        theme::TEXT_SECONDARY,
                     ),
                     Some(Err(note)) if self.servers_asleep.contains(&profile.id) => {
-                        (note.clone(), theme::TEXT_TERTIARY)
+                        (note.clone(), theme::TEXT_SECONDARY)
                     }
                     Some(Err(error)) => (error.clone(), theme::DANGER),
-                    None => (String::new(), theme::TEXT_TERTIARY),
+                    None => (String::new(), theme::TEXT_SECONDARY),
                 }
             };
             Frame::new()
@@ -24797,12 +24803,15 @@ impl TanacodeApp {
                 if form.kind == ProviderKind::Claude {
                     field_label(ui, self.l.t("claude_dir"));
                     ui.horizontal(|ui| {
+                        // 欄の幅はボタンの残り（決め打ちにすると、字の長いボタンで行がカードを押し広げる）。
+                        let pick = self.l.t("claude_dir_pick");
+                        let button = crate::icons::text_button_width(ui.ctx(), &pick);
+                        let room = inner - button.ceil() - ui.spacing().item_spacing.x;
                         TextField::new(&mut form.claude_dir, FieldKind::Path)
                             .hint("~/.claude")
-                            .width((inner - 70.0).max(80.0))
+                            .width(room.max(80.0))
                             .show(ui);
-                        if icon_text_button(ui, Icon::Folder, &self.l.t("claude_dir_pick"))
-                            .clicked()
+                        if icon_text_button(ui, Icon::Folder, &pick).clicked()
                             && let Some(path) = rfd::FileDialog::new().pick_folder()
                         {
                             form.claude_dir = path.to_string_lossy().into_owned();
@@ -25753,7 +25762,7 @@ impl TanacodeApp {
         ui.label(
             RichText::new(self.l.t("remote_description"))
                 .small()
-                .color(theme::TEXT_TERTIARY),
+                .color(theme::TEXT_SECONDARY),
         );
         ui.label(
             RichText::new(self.l.t("remote_warning"))
@@ -25776,7 +25785,7 @@ impl TanacodeApp {
         ui.label(
             RichText::new(self.l.t("remote_public_url_hint"))
                 .small()
-                .color(theme::TEXT_TERTIARY),
+                .color(theme::TEXT_SECONDARY),
         );
         field_label(ui, self.l.t("remote_port"));
         TextField::new(&mut self.remote_form.port, FieldKind::Number)
@@ -25785,7 +25794,7 @@ impl TanacodeApp {
         ui.label(
             RichText::new(self.l.t("remote_port_hint"))
                 .small()
-                .color(theme::TEXT_TERTIARY),
+                .color(theme::TEXT_SECONDARY),
         );
         if icon_text_button(ui, Icon::Check, &self.l.t("remote_save")).clicked() {
             self.save_remote_form();
@@ -25880,7 +25889,7 @@ impl TanacodeApp {
                         .replace("{seconds}", &left.to_string()),
                 )
                 .small()
-                .color(theme::TEXT_TERTIARY),
+                .color(theme::TEXT_SECONDARY),
             );
         });
         // 秒を数えるため、受付の間は 1 秒ごとに描き直す
@@ -25892,7 +25901,7 @@ impl TanacodeApp {
         ui.label(
             RichText::new(self.l.t("remote_pairing_hint"))
                 .small()
-                .color(theme::TEXT_TERTIARY),
+                .color(theme::TEXT_SECONDARY),
         );
         for pending in &view.pending {
             ui.add_space(tokens::SP_4);
@@ -25979,7 +25988,7 @@ impl TanacodeApp {
             ui.label(
                 RichText::new(self.l.t("remote_no_devices"))
                     .small()
-                    .color(theme::TEXT_TERTIARY),
+                    .color(theme::TEXT_SECONDARY),
             );
         }
         let now = store::now_secs();
@@ -26002,7 +26011,7 @@ impl TanacodeApp {
                             .replace("{used}", &used),
                     )
                     .small()
-                    .color(theme::TEXT_TERTIARY),
+                    .color(theme::TEXT_SECONDARY),
                 );
                 if icon_button(
                     ui,
@@ -26055,7 +26064,7 @@ impl TanacodeApp {
                     self.remote_log_text(&entry.kind, entry.name.as_deref())
                 ))
                 .small()
-                .color(theme::TEXT_TERTIARY),
+                .color(theme::TEXT_SECONDARY),
             );
         }
     }
@@ -26083,7 +26092,7 @@ impl TanacodeApp {
             ui.label(
                 RichText::new(self.l.t("mcp_no_workspace"))
                     .small()
-                    .color(theme::TEXT_TERTIARY),
+                    .color(theme::TEXT_SECONDARY),
             );
             return;
         };
@@ -26114,7 +26123,7 @@ impl TanacodeApp {
             ui.label(
                 RichText::new(self.l.t("mcp_empty"))
                     .small()
-                    .color(theme::TEXT_TERTIARY),
+                    .color(theme::TEXT_SECONDARY),
             );
             return;
         }
@@ -26130,7 +26139,7 @@ impl TanacodeApp {
                     .replace("{connected}", &connected.to_string()),
             )
             .small()
-            .color(theme::TEXT_TERTIARY),
+            .color(theme::TEXT_SECONDARY),
         );
         let mut retry = None;
         let mut stop = None;
@@ -26175,8 +26184,8 @@ impl TanacodeApp {
                         .t("mcp_connected")
                         .replace("{n}", &tools.len().to_string()),
                 ),
-                mcp::ServerState::Waiting => (theme::TEXT_TERTIARY, self.l.t("mcp_waiting")),
-                mcp::ServerState::Denied => (theme::TEXT_TERTIARY, self.l.t("mcp_denied")),
+                mcp::ServerState::Waiting => (theme::TEXT_SECONDARY, self.l.t("mcp_waiting")),
+                mcp::ServerState::Denied => (theme::TEXT_SECONDARY, self.l.t("mcp_denied")),
                 mcp::ServerState::Failed(_) => (theme::DANGER, self.l.t("mcp_failed")),
                 mcp::ServerState::Invalid(_) => (theme::DANGER, self.l.t("mcp_invalid")),
                 mcp::ServerState::NeedsLogin {
@@ -26206,7 +26215,7 @@ impl TanacodeApp {
                             ui.label(
                                 RichText::new(self.l.t(source.label_key()))
                                     .small()
-                                    .color(theme::TEXT_TERTIARY),
+                                    .color(theme::TEXT_SECONDARY),
                             );
                         });
                     }
@@ -26215,7 +26224,7 @@ impl TanacodeApp {
                         ui.label(
                             RichText::new(server.transport)
                                 .small()
-                                .color(theme::TEXT_TERTIARY),
+                                .color(theme::TEXT_SECONDARY),
                         );
                         ui.label(
                             RichText::new(&server.target)
@@ -26531,7 +26540,7 @@ impl TanacodeApp {
         ui.label(
             RichText::new(self.l.t("mcp_help"))
                 .small()
-                .color(theme::TEXT_TERTIARY),
+                .color(theme::TEXT_SECONDARY),
         );
     }
 
@@ -27335,7 +27344,7 @@ impl TanacodeApp {
                         ui.label(
                             RichText::new(self.l.t("agents"))
                                 .font(tokens::TextRole::Caption.font())
-                                .color(theme::TEXT_TERTIARY),
+                                .color(theme::TEXT_SECONDARY),
                         );
                     });
                 });
@@ -27414,7 +27423,7 @@ impl TanacodeApp {
         let channels: Vec<(String, String)> = self
             .channels
             .iter()
-            .map(|channel| (channel.id.clone(), format!("# {}", channel.name)))
+            .map(|channel| (channel.id.clone(), channel.name.clone()))
             .collect();
         let mut edited = current.clone();
         let mut icon = current.icon.clone();
@@ -27450,7 +27459,7 @@ impl TanacodeApp {
                         ui.label(
                             RichText::new(self.l.t("agents"))
                                 .font(tokens::TextRole::Caption.font())
-                                .color(theme::TEXT_TERTIARY),
+                                .color(theme::TEXT_SECONDARY),
                         );
                     });
                 });
@@ -27737,7 +27746,7 @@ impl TanacodeApp {
                 let mut under_master = |ui: &mut Ui| {
                     ui.add_space(tokens::SP_4);
                     master_toggle_row(ui, &hears_text, &mut master_hears_all);
-                    ui.add_space(tokens::SP_8);
+                    ui.add_space(tokens::SP_16);
                 };
                 let (pick, plus) = member_list(
                     ui,
@@ -27893,7 +27902,7 @@ impl TanacodeApp {
                                     egui::Label::new(
                                         RichText::new(note)
                                             .font(tokens::TextRole::Caption.font())
-                                            .color(theme::TEXT_TERTIARY),
+                                            .color(theme::TEXT_SECONDARY),
                                     )
                                     .truncate(),
                                 );
@@ -28499,7 +28508,7 @@ impl TanacodeApp {
         ui.label(
             RichText::new(self.l.t("tool_groups_help"))
                 .small()
-                .color(theme::TEXT_TERTIARY),
+                .color(theme::TEXT_SECONDARY),
         );
     }
 
@@ -28597,7 +28606,7 @@ impl TanacodeApp {
         ui.label(
             RichText::new(self.l.t("always_allow_help"))
                 .small()
-                .color(theme::TEXT_TERTIARY),
+                .color(theme::TEXT_SECONDARY),
         );
     }
 
@@ -28886,19 +28895,19 @@ impl TanacodeApp {
             ui.label(
                 RichText::new(self.l.t("credential_links_bad_site"))
                     .small()
-                    .color(theme::TEXT_TERTIARY),
+                    .color(theme::TEXT_SECONDARY),
             );
         } else if !self.credential_link_input.trim().is_empty() && !valid {
             ui.label(
                 RichText::new(self.l.t("credential_links_bad_link"))
                     .small()
-                    .color(theme::TEXT_TERTIARY),
+                    .color(theme::TEXT_SECONDARY),
             );
         }
         ui.label(
             RichText::new(self.l.t("credential_links_help"))
                 .small()
-                .color(theme::TEXT_TERTIARY),
+                .color(theme::TEXT_SECONDARY),
         );
         if let Some(index) = remove
             && index < self.settings.credential_links.len()
@@ -29131,7 +29140,7 @@ impl TanacodeApp {
         }
         for line in lines {
             ui.add(
-                egui::Label::new(RichText::new(line).small().color(theme::TEXT_TERTIARY)).wrap(),
+                egui::Label::new(RichText::new(line).small().color(theme::TEXT_SECONDARY)).wrap(),
             );
         }
         if chosen != self.settings.archive_retention {
@@ -29195,7 +29204,7 @@ impl TanacodeApp {
         ui.label(
             RichText::new(self.l.t("auto_compact_help"))
                 .small()
-                .color(theme::TEXT_TERTIARY),
+                .color(theme::TEXT_SECONDARY),
         );
         let mut changed = auto != self.settings.auto_compact;
         self.settings.auto_compact = auto;
@@ -29242,7 +29251,7 @@ impl TanacodeApp {
         ui.label(
             RichText::new(self.l.t("live_idle_help"))
                 .small()
-                .color(theme::TEXT_TERTIARY),
+                .color(theme::TEXT_SECONDARY),
         )
         .tip(self.l.t("live_idle_tip"));
         if idle != self.settings.live_idle_minutes {
@@ -29290,7 +29299,7 @@ impl TanacodeApp {
                         ui,
                         RichText::new(self.l.t("checking"))
                             .small()
-                            .color(theme::TEXT_TERTIARY),
+                            .color(theme::TEXT_SECONDARY),
                     ),
                     Some(CliStatus { path: None, .. }) => wrapped(
                         ui,
@@ -29341,7 +29350,7 @@ impl TanacodeApp {
                     ui,
                     RichText::new(self.l.t(help))
                         .small()
-                        .color(theme::TEXT_TERTIARY),
+                        .color(theme::TEXT_SECONDARY),
                 );
             });
     }
@@ -29655,7 +29664,7 @@ impl TanacodeApp {
                                     egui::Label::new(
                                         RichText::new(l.t("channel_create_no_templates"))
                                             .size(tokens::TextRole::Caption.size())
-                                            .color(theme::TEXT_TERTIARY),
+                                            .color(theme::TEXT_SECONDARY),
                                     )
                                     .wrap(),
                                 );
@@ -29721,6 +29730,8 @@ impl TanacodeApp {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
+                            // 行の高さを先に取り、札と選ぶ欄の上下の真ん中をそろえる。
+                            ui.set_min_height(tokens::CTL_MD);
                             status_ui::tag(
                                 ui,
                                 Some(Icon::Crown),
@@ -30732,7 +30743,7 @@ fn cli_login_text(kind: ProviderKind, status: &CliStatus) -> (&'static str, egui
             (Some(false), _) | (_, Some("none")) => ("codex_auth_none", theme::DANGER),
             (_, Some("chatgpt")) => ("codex_auth_chatgpt", theme::TEXT_PRIMARY),
             (_, Some("api_key")) => ("codex_auth_api_key", theme::WARN),
-            _ => ("claude_auth_unknown", theme::TEXT_TERTIARY),
+            _ => ("claude_auth_unknown", theme::TEXT_SECONDARY),
         };
     }
     match (status.logged_in, status.auth_method.as_deref()) {
@@ -30741,7 +30752,7 @@ fn cli_login_text(kind: ProviderKind, status: &CliStatus) -> (&'static str, egui
         (_, Some("oauth_token")) => ("claude_auth_token", theme::TEXT_PRIMARY),
         (_, Some("api_key" | "api_key_helper")) => ("claude_auth_api_key", theme::WARN),
         (_, Some("third_party")) => ("claude_auth_third_party", theme::WARN),
-        _ => ("claude_auth_unknown", theme::TEXT_TERTIARY),
+        _ => ("claude_auth_unknown", theme::TEXT_SECONDARY),
     }
 }
 
@@ -34309,7 +34320,7 @@ fn status_item(ui: &mut Ui, icon: Icon, text: &str, color: Color32) -> egui::Res
     let galley = ui
         .painter()
         .layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER);
-    let pad = tokens::SP_4;
+    let pad = tokens::SP_8;
     let icon_size = IconSize::Small;
     let width = pad + icon_size.px() + tokens::SP_4 + galley.size().x + pad;
     let height = tokens::BAR_STATUS - tokens::SP_4;
@@ -34556,7 +34567,7 @@ fn paint_usage_meter(ui: &Ui, rect: Rect, label: &str, percent: f32, reset: &str
     let reset = painter.layout_no_wrap(
         reset.to_owned(),
         tokens::TextRole::Caption.font(),
-        theme::TEXT_TERTIARY,
+        theme::TEXT_SECONDARY,
     );
     let line_y = rect.top() + tokens::SP_8;
     let label_width = label.size().x;
@@ -34578,7 +34589,7 @@ fn paint_usage_meter(ui: &Ui, rect: Rect, label: &str, percent: f32, reset: &str
         painter.galley(
             egui::pos2(rect.right() - reset.size().x, line_y - reset.size().y / 2.0),
             reset,
-            theme::TEXT_TERTIARY,
+            theme::TEXT_SECONDARY,
         );
     }
     // 幅いっぱいの棒（Gauge）。
@@ -35158,29 +35169,14 @@ fn overview_section(
         .iter()
         .filter(|card| card.section == section)
         .collect();
-    ui.add_space(tokens::SP_8);
-    ui.horizontal(|ui| {
-        ui.add(icon.image(IconSize::Small, theme::TEXT_SECONDARY));
-        ui.add_space(tokens::SP_8);
-        ui.label(
-            RichText::new(l.t(key))
-                .size(tokens::TextRole::Body.size())
-                .strong()
-                .color(theme::TEXT_HEADING),
-        );
-        if section.checkable() {
-            let open = cards
-                .iter()
-                .filter(|card| card.closed.is_none() && !card.checked)
-                .count();
-            ui.add_space(tokens::SP_8);
-            ui.label(
-                RichText::new(open.to_string())
-                    .size(tokens::TextRole::Caption.size())
-                    .color(theme::TEXT_SECONDARY),
-            );
-        }
+    let open = section.checkable().then(|| {
+        cards
+            .iter()
+            .filter(|card| card.closed.is_none() && !card.checked)
+            .count()
     });
+    ui.add_space(tokens::SP_8);
+    list::section_header(ui, Some(icon), &l.t(key), open, &[]);
     let name = |id: &str| names.get(id).cloned().unwrap_or_else(|| id.to_owned());
     for card in &cards {
         let closed = card.closed.is_some();
@@ -35194,35 +35190,13 @@ fn overview_section(
                 theme::TEXT_PRIMARY
             };
             if section.checkable() {
-                let mark = if card.checked { "☑" } else { "☐" };
-                let mark_color = if card.checked && !closed {
-                    theme::OK
-                } else {
-                    color
-                };
-                let response = ui.add(
-                    egui::Label::new(
-                        RichText::new(mark)
-                            .size(tokens::TextRole::Label.size())
-                            .color(mark_color),
-                    )
-                    .sense(if closed {
-                        Sense::hover()
-                    } else {
-                        Sense::click()
-                    }),
-                );
-                if response.clicked() {
+                if widgets::check_box(ui, card.checked, !closed, &card.title).clicked() {
                     *action = Some(OverviewAction::Check(card.id, !card.checked));
                 }
             } else {
-                ui.label(
-                    RichText::new("•")
-                        .size(tokens::TextRole::Label.size())
-                        .color(color),
-                );
+                widgets::row_dot(ui, color);
             }
-            ui.add_space(tokens::SP_4);
+            ui.add_space(tokens::SP_8);
             // 進み具合はエージェントごとの 1 枚なので、題名の前に持ち主を出す。
             let label = match section {
                 Section::Progress => format!("{}: {}", name(&card.author), card.title),
@@ -35271,11 +35245,11 @@ fn overview_section(
             && section == Section::Remaining
         {
             ui.horizontal(|ui| {
-                ui.add_space(tokens::SP_20);
+                ui.add_space(tokens::SP_24);
                 ui.label(
                     RichText::new(format!("{}: {}", l.t("overview_assignee"), name(assignee)))
                         .size(tokens::TextRole::Caption.size())
-                        .color(theme::TEXT_TERTIARY),
+                        .color(theme::TEXT_SECONDARY),
                 );
             });
         }
@@ -35285,7 +35259,7 @@ fn overview_section(
             };
             Frame::new()
                 .inner_margin(Margin {
-                    left: tokens::SP_20 as i8,
+                    left: tokens::SP_24 as i8,
                     right: tokens::SP_4 as i8,
                     top: tokens::SP_2 as i8,
                     bottom: tokens::SP_8 as i8,
@@ -35314,7 +35288,7 @@ fn overview_section(
         } else if let Some(notes) = view.open.get(&card.id) {
             Frame::new()
                 .inner_margin(Margin {
-                    left: tokens::SP_20 as i8,
+                    left: tokens::SP_24 as i8,
                     right: tokens::SP_4 as i8,
                     top: tokens::SP_2 as i8,
                     bottom: tokens::SP_8 as i8,
@@ -35421,16 +35395,18 @@ fn memo_list_view(
         };
         ui.label(
             RichText::new(&list.name)
-                .size(tokens::TextRole::Body.size())
-                .strong()
+                .font(tokens::TextRole::Title.font())
                 .color(color),
         );
-        ui.add_space(tokens::SP_8);
-        ui.label(
-            RichText::new(kind)
-                .size(tokens::TextRole::Caption.size())
-                .color(theme::TEXT_SECONDARY),
-        );
+        // 名前が種類そのもの（「決定事項」）なら、同じ字を 2 つ並べない。
+        if kind != list.name {
+            ui.add_space(tokens::SP_8);
+            ui.label(
+                RichText::new(kind)
+                    .size(tokens::TextRole::Caption.size())
+                    .color(theme::TEXT_SECONDARY),
+            );
+        }
         if list.kind != memo::Kind::Decisions {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let (icon, label) = if list.deleted {
@@ -35448,7 +35424,7 @@ fn memo_list_view(
         ui.label(
             RichText::new(&list.description)
                 .size(tokens::TextRole::Caption.size())
-                .color(theme::TEXT_TERTIARY),
+                .color(theme::TEXT_SECONDARY),
         );
     }
     let mut any = false;
@@ -35456,11 +35432,6 @@ fn memo_list_view(
         any = true;
         let closed = card.closed.is_some();
         card_row(ui, |ui| {
-            let mark = match (list.kind, card.checked) {
-                (memo::Kind::Todo, true) => "☑",
-                (memo::Kind::Todo, false) => "☐",
-                _ => "•",
-            };
             let color = if closed {
                 theme::TEXT_TERTIARY
             } else if card.checked {
@@ -35468,17 +35439,13 @@ fn memo_list_view(
             } else {
                 theme::TEXT_PRIMARY
             };
-            let mark_color = if card.checked && !closed {
-                theme::OK
+            if list.kind == memo::Kind::Todo {
+                // エージェントのメモなので、ここでは見せるだけ（押して切り替えない）。
+                widgets::check_box(ui, card.checked, false, &card.title);
             } else {
-                color
-            };
-            ui.label(
-                RichText::new(mark)
-                    .size(tokens::TextRole::Label.size())
-                    .color(mark_color),
-            );
-            ui.add_space(tokens::SP_4);
+                widgets::row_dot(ui, color);
+            }
+            ui.add_space(tokens::SP_8);
             let mut text = RichText::new(format!("#{} {}", card.number, card.title))
                 .size(tokens::TextRole::Label.size())
                 .color(color);
@@ -35503,7 +35470,7 @@ fn memo_list_view(
         if let Some(notes) = open.get(&card.id) {
             Frame::new()
                 .inner_margin(Margin {
-                    left: tokens::SP_20 as i8,
+                    left: tokens::SP_24 as i8,
                     right: tokens::SP_4 as i8,
                     top: tokens::SP_2 as i8,
                     bottom: tokens::SP_8 as i8,

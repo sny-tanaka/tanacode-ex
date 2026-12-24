@@ -70,7 +70,7 @@ pub(super) struct CardHead<'a> {
 /// 折り返す題の行数の上限（`CardHead::wrap_title`）。
 const TITLE_WRAP_ROWS: usize = 2;
 
-/// 会話の中のカードの骨格: 枠 1px・`R_MD`・地 `BG_SURFACE`。見出しの行（最小 40・内側 8 / 左 12）の下に本文
+/// 会話の中のカードの骨格: 枠 1px・`R_MD`・地 `BG_SURFACE`。見出しの行（最小 40・内側 8×12）の下に本文
 /// （内側 左右 12・下 12・間 8）。下の操作は本文の終わりに `card_footer` で置きます。
 pub(super) fn card<R>(
     ui: &mut Ui,
@@ -114,7 +114,7 @@ fn card_head(ui: &mut Ui, l: &L10n, mark: CardMark, head: &CardHead, icon_color:
     Frame::new()
         .inner_margin(Margin {
             left: tokens::SP_12 as i8,
-            right: tokens::SP_8 as i8,
+            right: tokens::SP_12 as i8,
             top: tokens::SP_8 as i8,
             bottom: tokens::SP_8 as i8,
         })
@@ -337,11 +337,8 @@ pub(super) fn answered_card(
             let right_fits = right_end - right.size().x - tokens::SP_8 - title_left >= title_min;
             if ui.is_rect_visible(rect) {
                 if response.hovered() {
-                    ui.painter().rect_filled(
-                        rect.shrink(1.0),
-                        tokens::radius(tokens::R_MD),
-                        tokens::WHITE_A04,
-                    );
+                    ui.painter()
+                        .rect_filled(rect, tokens::radius(tokens::R_MD), tokens::WHITE_A04);
                 }
                 let (icon, color) = if answered.declined {
                     (Icon::ErrorCircle, theme::DANGER)
@@ -583,6 +580,8 @@ pub(super) fn sent_files_card(
             let row = crate::list::ListRow::new(crate::list::RowKind::Double, &file_name)
                 .lead(crate::list::Lead::Icon(lead))
                 .sub(crate::list::Sub::Text(&folder))
+                .on(crate::list::RowOn::Surface)
+                .flush()
                 .key(ui.scope_id().with(("sent_file", path)))
                 .show(ui);
             let response = row.response.tip(&tip);
@@ -1256,7 +1255,7 @@ pub(super) enum SecretAction {
 }
 
 /// MCP サーバーの設定の `${secret:…}` のキーを入れてもらうカード（確認待ちのカードと同じ形）。
-/// 入力欄は伏せ字。下の操作は 左に あとで（控えめ）、右に キーチェーンに置く（主。すべて入れるまで押せない）。
+/// 入力欄は伏せ字。下の操作は右に寄せて あとで（控えめ）・キーチェーンに置く（主。すべて入れるまで押せない）。
 pub(super) fn mcp_secret_card(
     ui: &mut Ui,
     l: &L10n,
@@ -1343,7 +1342,7 @@ pub(super) enum LoginAction {
 }
 
 /// MCP サーバーの OAuth の「ログインしてください」のカード（確認待ちのカードと同じ形）。
-/// 下の操作は 左に あとで（控えめ）、右に ブラウザでログイン（主）。ログインの途中は、やめる だけ。
+/// 下の操作は右に寄せて あとで（控えめ）・ブラウザでログイン（主）。ログインの途中は、やめる だけ。
 pub(super) fn mcp_login_card(
     ui: &mut Ui,
     l: &L10n,
@@ -1387,37 +1386,30 @@ pub(super) fn mcp_login_card(
         if let Some(error) = &view.error {
             ui.add(text(TextRole::Caption, localized_text(l, error), theme::DANGER).wrap());
         }
-        let signing_in = view.signing_in;
-        let mut later = |ui: &mut Ui, _width: f32| {
-            if !signing_in
-                && text_button(ui, Icon::Close, &l.t("mcp_login_later"), ButtonTone::Quiet)
-                    .clicked()
-            {
-                action = Some(LoginAction::Later);
-            }
-        };
-        let mut pressed = None;
-        card_footer(ui, Some(&mut later), |ui| {
-            if signing_in {
+        // 右から 主・控えめ を 1 行に並べる（控えめのボタンを左の欄に置くと、狭い列でそれだけが上の行に残る）。
+        card_footer(ui, None, |ui| {
+            if view.signing_in {
                 if text_button(ui, Icon::Stop, &l.t("mcp_login_cancel"), ButtonTone::Normal)
                     .clicked()
                 {
-                    pressed = Some(LoginAction::Cancel);
+                    action = Some(LoginAction::Cancel);
                 }
-            } else if text_button(ui, Icon::Key, &l.t("mcp_login"), ButtonTone::Primary).clicked() {
-                pressed = Some(LoginAction::SignIn);
+                return;
+            }
+            if text_button(ui, Icon::Key, &l.t("mcp_login"), ButtonTone::Primary).clicked() {
+                action = Some(LoginAction::SignIn);
+            }
+            if text_button(ui, Icon::Close, &l.t("mcp_login_later"), ButtonTone::Quiet).clicked() {
+                action = Some(LoginAction::Later);
             }
         });
-        if pressed.is_some() {
-            action = pressed;
-        }
     });
     ui.add_space(tokens::SP_8);
     action
 }
 
 /// マーケットプレイスが決めたコマンドを動かして入れるかの確認のカード（どのエージェント・どのフォルダで頼んだ物か
-/// を書く）。答えたら `Some(動かすか)`。下の操作は 左に やめる（控えめ）、右に 動かして入れる（主）。`enabled` が偽
+/// を書く）。答えたら `Some(動かすか)`。下の操作は右に寄せて やめる（控えめ）・動かして入れる（主）。`enabled` が偽
 /// （そのエージェントでほかの仕事が動いている）の間は押せない。
 pub(super) fn plugin_command_card(
     ui: &mut Ui,
@@ -1471,7 +1463,17 @@ pub(super) fn plugin_command_card(
                         .wrap(),
                     );
                 }
-                let mut cancel = |ui: &mut Ui, _width: f32| {
+                card_footer(ui, None, |ui| {
+                    if text_button(
+                        ui,
+                        Icon::Play,
+                        &l.t("plugin_command_run"),
+                        ButtonTone::Primary,
+                    )
+                    .clicked()
+                    {
+                        answer = Some(true);
+                    }
                     if text_button(
                         ui,
                         Icon::Close,
@@ -1482,23 +1484,7 @@ pub(super) fn plugin_command_card(
                     {
                         answer = Some(false);
                     }
-                };
-                let mut run = false;
-                card_footer(ui, Some(&mut cancel), |ui| {
-                    if text_button(
-                        ui,
-                        Icon::Play,
-                        &l.t("plugin_command_run"),
-                        ButtonTone::Primary,
-                    )
-                    .clicked()
-                    {
-                        run = true;
-                    }
                 });
-                if run {
-                    answer = Some(true);
-                }
             });
         });
     });
@@ -1519,7 +1505,7 @@ pub(super) enum RecommendAction {
     DisableAll,
 }
 
-/// 言語サーバーのおすすめのカード。下の操作は 左に 今はしない（控えめ）、右に 全部出さない・このプラグインは出さない
+/// 言語サーバーのおすすめのカード。下の操作は右に寄せて 今はしない（控えめ）・全部出さない・このプラグインは出さない
 /// （ふつう）· 入れる（主）。入れている途中は、操作を出さない。
 pub(super) fn lsp_recommendation_card(
     ui: &mut Ui,
@@ -1565,7 +1551,37 @@ pub(super) fn lsp_recommendation_card(
             ));
             return;
         }
-        let mut not_now = |ui: &mut Ui, _width: f32| {
+        card_footer(ui, None, |ui| {
+            if text_button(
+                ui,
+                Icon::Download,
+                &l.t("lsp_recommend_install"),
+                ButtonTone::Primary,
+            )
+            .clicked()
+            {
+                action = Some(RecommendAction::Install);
+            }
+            if text_button(
+                ui,
+                Icon::Minus,
+                &l.t("lsp_recommend_never"),
+                ButtonTone::Normal,
+            )
+            .clicked()
+            {
+                action = Some(RecommendAction::Never);
+            }
+            if text_button(
+                ui,
+                Icon::Stop,
+                &l.t("lsp_recommend_disable_all"),
+                ButtonTone::Normal,
+            )
+            .clicked()
+            {
+                action = Some(RecommendAction::DisableAll);
+            }
             if text_button(
                 ui,
                 Icon::Close,
@@ -1576,43 +1592,7 @@ pub(super) fn lsp_recommendation_card(
             {
                 action = Some(RecommendAction::NotNow);
             }
-        };
-        let mut pressed = None;
-        card_footer(ui, Some(&mut not_now), |ui| {
-            if text_button(
-                ui,
-                Icon::Download,
-                &l.t("lsp_recommend_install"),
-                ButtonTone::Primary,
-            )
-            .clicked()
-            {
-                pressed = Some(RecommendAction::Install);
-            }
-            if text_button(
-                ui,
-                Icon::Minus,
-                &l.t("lsp_recommend_never"),
-                ButtonTone::Normal,
-            )
-            .clicked()
-            {
-                pressed = Some(RecommendAction::Never);
-            }
-            if text_button(
-                ui,
-                Icon::Stop,
-                &l.t("lsp_recommend_disable_all"),
-                ButtonTone::Normal,
-            )
-            .clicked()
-            {
-                pressed = Some(RecommendAction::DisableAll);
-            }
         });
-        if pressed.is_some() {
-            action = pressed;
-        }
     });
     ui.add_space(tokens::SP_8);
     action
@@ -2369,7 +2349,7 @@ fn group_breakdown(l: &L10n, rows: &[ToolRow]) -> String {
 }
 
 /// ツールのまとまり: カードにしない 1 行（高さ 28）。開閉の山形 14 → 「6 件の操作」15 → 内訳 13。
-/// 乗せると `WHITE_A04`。開くと、中のツールのカードを左に 16 字下げして並べます（間 4）。
+/// 乗せると字の幅に `WHITE_A04`。開くと、中のツールのカードを左に 16 字下げして並べます（間 4）。
 pub(super) fn tool_group(
     ui: &mut Ui,
     l: &L10n,
@@ -2391,10 +2371,8 @@ pub(super) fn tool_group(
         response
             .widget_info(|| WidgetInfo::selected(Role::Button, true, open, group_summary(l, rows)));
         if ui.is_rect_visible(rect) {
-            if response.hovered() {
-                ui.painter()
-                    .rect_filled(rect, tokens::radius(tokens::R_SM), tokens::WHITE_A04);
-            }
+            // 乗せたときの面は、字の幅が決まってから敷く（右も左と同じ 8 を空ける）。
+            let face = ui.painter().add(egui::Shape::Noop);
             let chevron = Pos2::new(
                 rect.left() + tokens::SP_8 + IconSize::Small.px() / 2.0,
                 rect.center().y,
@@ -2407,31 +2385,41 @@ pub(super) fn tool_group(
                 theme::TEXT_SECONDARY,
             );
             let left = rect.left() + tokens::SP_8 + IconSize::Small.px() + tokens::SP_8;
+            let right = rect.right() - tokens::SP_8;
             let count_galley = truncated(
                 ui,
                 &count,
                 TextRole::Body.font(),
                 theme::TEXT_PRIMARY,
-                rect.right() - left,
+                right - left,
             );
-            let after = left + count_galley.size().x + tokens::SP_8;
+            let mut text_right = left + count_galley.size().x;
+            let after = text_right + tokens::SP_8;
             ui.painter().galley(
                 Pos2::new(left, rect.center().y - count_galley.size().y / 2.0),
                 count_galley,
                 theme::TEXT_PRIMARY,
             );
-            if !breakdown.is_empty() && after < rect.right() {
+            if !breakdown.is_empty() && after < right {
                 let galley = truncated(
                     ui,
                     &breakdown,
                     TextRole::Label.font(),
                     theme::TEXT_SECONDARY,
-                    rect.right() - after,
+                    right - after,
                 );
+                text_right = after + galley.size().x;
                 ui.painter().galley(
                     Pos2::new(after, rect.center().y - galley.size().y / 2.0),
                     galley,
                     theme::TEXT_SECONDARY,
+                );
+            }
+            if response.hovered() {
+                let lit = rect.with_max_x((text_right + tokens::SP_8).min(rect.right()));
+                ui.painter().set(
+                    face,
+                    egui::Shape::rect_filled(lit, tokens::radius(tokens::R_SM), tokens::WHITE_A04),
                 );
             }
         }
@@ -2529,7 +2517,17 @@ pub(super) fn tool_card(
                     fx::check_mark(&mut head, true, elapsed);
                 }
             }
-            head.add(text(TextRole::Title, &title, theme::TEXT_PRIMARY));
+            // 長い題（MCP のツールの名前）は、右の状態と山形に重ならない所で切る。
+            let title_max = head.available_width() - tool_status_width(ui, l, row, has_detail, now);
+            if text_width(ui, &title, TextRole::Title) <= title_max {
+                head.add(text(TextRole::Title, &title, theme::TEXT_PRIMARY));
+            } else {
+                head.scope(|ui| {
+                    ui.set_max_width(title_max.max(0.0));
+                    ui.add(text(TextRole::Title, &title, theme::TEXT_PRIMARY).truncate())
+                        .tip(&title);
+                });
+            }
             head.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = tokens::SP_8;
                 if has_detail {
@@ -2544,25 +2542,18 @@ pub(super) fn tool_card(
                     );
                 }
                 // 状態の文: 実行中は流れる「実行中 0:12」、完了は差分の数があればそれだけ、失敗は `DANGER`。
-                match row.state {
-                    ToolState::Running => {
-                        let mut label = l.t("tool_running");
-                        if let Some(started) = row.started_at {
-                            label = format!("{label} {}", clock_text(now - started));
+                if let Some(status) = tool_status(l, row, now) {
+                    match row.state {
+                        ToolState::Running => {
+                            fx::flow_text(ui, &status, TextRole::Label.size());
                         }
-                        fx::flow_text(ui, &label, TextRole::Label.size());
+                        ToolState::Failed => {
+                            ui.add(text(TextRole::Label, status, theme::DANGER));
+                        }
+                        ToolState::Done => {
+                            ui.add(text(TextRole::Label, status, theme::TEXT_SECONDARY));
+                        }
                     }
-                    ToolState::Failed => {
-                        ui.add(text(TextRole::Label, l.t("tool_failed"), theme::DANGER));
-                    }
-                    ToolState::Done if patch.is_none() => {
-                        ui.add(text(
-                            TextRole::Label,
-                            l.t("tool_done"),
-                            theme::TEXT_SECONDARY,
-                        ));
-                    }
-                    ToolState::Done => {}
                 }
                 // 書いたファイルの、足した行と消した行の数。
                 if let Some(patch) = patch {
@@ -2674,6 +2665,38 @@ pub(super) fn tool_card(
             open_tools.insert(row.id.clone());
         }
     }
+}
+
+/// ツールの見出しの右に出す状態の文（完了で差分の数があれば、数だけにして出さない）。
+fn tool_status(l: &L10n, row: &ToolRow, now: f64) -> Option<String> {
+    match row.state {
+        ToolState::Running => {
+            let label = l.t("tool_running");
+            Some(match row.started_at {
+                Some(started) => format!("{label} {}", clock_text(now - started)),
+                None => label,
+            })
+        }
+        ToolState::Failed => Some(l.t("tool_failed")),
+        ToolState::Done => row.patch.is_none().then(|| l.t("tool_done")),
+    }
+}
+
+/// ツールの見出しの右側（差分の数・状態の文・開閉の山形）が取る幅。それぞれの前の間も含みます。
+fn tool_status_width(ui: &Ui, l: &L10n, row: &ToolRow, has_detail: bool, now: f64) -> f32 {
+    let mut width = 0.0;
+    if has_detail {
+        width += tokens::SP_8 + IconSize::Small.px();
+    }
+    if let Some(status) = tool_status(l, row, now) {
+        width += tokens::SP_8 + text_width(ui, &status, TextRole::Label);
+    }
+    if let Some(patch) = &row.patch {
+        for count in [format!("−{}", patch.removed), format!("+{}", patch.added)] {
+            width += tokens::SP_8 + text_width(ui, &count, TextRole::MonoSmall);
+        }
+    }
+    width
 }
 
 /// ツールの行に添える判定役の理由の長さの上限（字。越えたら「…」で切る。決めた値）。
@@ -2866,13 +2889,20 @@ fn workflow_agent_row(
             |ui| {
                 ui.spacing_mut().item_spacing.x = tokens::SP_8;
                 state_mark(ui, agent_run);
-                ui.add(text(TextRole::Body, &agent.label, theme::TEXT_PRIMARY).truncate());
                 let note = match agent_run {
                     AgentRun::Cached => Some(l.t("workflow_cached")),
                     AgentRun::Failed => Some(l.t("workflow_agent_failed")),
                     AgentRun::Stopped => Some(l.t("workflow_stopped")),
                     AgentRun::Running | AgentRun::Done => None,
                 };
+                // 名前は、右に添える状態の分を残した幅で切る。
+                let reserved = note.as_deref().map_or(0.0, |note| {
+                    tokens::SP_8 + text_width(ui, note, TextRole::Caption)
+                });
+                ui.scope(|ui| {
+                    ui.set_max_width((ui.available_width() - reserved).max(0.0));
+                    ui.add(text(TextRole::Body, &agent.label, theme::TEXT_PRIMARY).truncate());
+                });
                 if let Some(note) = note {
                     ui.add(text(TextRole::Caption, note, theme::TEXT_SECONDARY));
                 }
@@ -4585,9 +4615,19 @@ fn post_name_row(ui: &mut Ui, view: &PostsView, row: &PostRow) {
         Layout::left_to_right(Align::Center),
         |ui| {
             ui.spacing_mut().item_spacing.x = tokens::SP_8;
-            ui.add(text(TextRole::ChatStrong, &row.author, theme::TEXT_HEADING));
             let clock = post_clock(post.created_at, view.now);
             let clock_width = text_width(ui, &clock, TextRole::Caption);
+            // 長い名前は、時刻の分を残した幅で切る（狭い列で時刻が列の外へ出ないように）。
+            let name_max = ui.available_width() - tokens::SP_8 - clock_width;
+            if text_width(ui, &row.author, TextRole::ChatStrong) <= name_max {
+                ui.add(text(TextRole::ChatStrong, &row.author, theme::TEXT_HEADING));
+            } else {
+                ui.scope(|ui| {
+                    ui.set_max_width(name_max.max(0.0));
+                    ui.add(text(TextRole::ChatStrong, &row.author, theme::TEXT_HEADING).truncate())
+                        .tip(&row.author);
+                });
+            }
             author_tags(ui, view.l, &(view.tag)(&post.author), clock_width);
             let full = format!("{} {clock}", date_label(view.l, post.created_at, view.now));
             ui.add(text(TextRole::Caption, clock, theme::TEXT_SECONDARY).sense(Sense::hover()))
@@ -5156,11 +5196,16 @@ pub(super) fn thread_name_key(named: bool) -> &'static str {
     }
 }
 
-/// スレッドのまとめ（高さ 28。名前が付いていれば、その上の段に名前 13 太字 `TEXT_HEADING`）:
-/// アバター 20 を最大 4 つ重ねる（束） → 「3 件の返信」13 `BLUE` →
+/// スレッドのまとめの右端に、乗せたときの ChevronRight のために空けておく幅（字との間・アイコン・右の内側）。
+/// 乗せていないときも空けておき、乗せたときに字を切り直したり、字に重ねたりしない。
+const THREAD_SUMMARY_TAIL: f32 = tokens::SP_8 + IconSize::Small.px() + tokens::SP_8;
+
+/// スレッドのまとめ（高さ 28。名前が付いていれば、その上の段に名前 15 太字 `TEXT_HEADING`）:
+/// アバター 20 を最大 4 つ重ねる（束。狭い列では返信の数が読めるまで減らす） → 「3 件の返信」13 `BLUE` →
 /// 未読のメンションは At 14＋「あなたへのメンション」12 `MENTION`、人が加わっているスレッドの新しい返信は
 /// 数の印（`BLUE`）＋「新しい返信」12 `BLUE` → 「最後の返信 16:45」12。
-/// 乗せると枠 `BORDER_STRONG`・右に ChevronRight。押すとスレッドを開き、右クリックで名前を付けます
+/// 中身の左端は投稿の本文にそろえ、乗せると、内側 左 4 右 8 の面（地 `BG_PANEL`・枠 `BORDER_STRONG`・`R_SM`）を
+/// 敷いて、並びの最後に ChevronRight を出します。幅は中身なり。押すとスレッドを開き、右クリックで名前を付けます
 /// （`root` は根の投稿の ID）。
 fn thread_summary(
     ui: &mut Ui,
@@ -5171,18 +5216,14 @@ fn thread_summary(
     let l = view.l;
     let count = l.replies(thread.count);
     let mut clicked = false;
+    let face = ui.painter().add(egui::Shape::Noop);
+    let room = (ui.available_width() - THREAD_SUMMARY_TAIL).max(0.0);
     // 名前は上の段に置く（同じ段に並べると、狭い列でメンションの印や新しい返信の数が入らなくなる）。
     let name_rect = thread.name.as_ref().map(|name| {
         ui.allocate_ui_with_layout(
-            Vec2::new(
-                ui.available_width(),
-                TextRole::BodyStrong.line_height() + tokens::SP_4,
-            ),
+            Vec2::new(room, TextRole::BodyStrong.line_height() + tokens::SP_4),
             Layout::left_to_right(Align::Center),
-            |ui| {
-                ui.add_space(tokens::SP_4);
-                ui.add(text(TextRole::BodyStrong, name, theme::TEXT_HEADING).truncate());
-            },
+            |ui| ui.add(text(TextRole::BodyStrong, name, theme::TEXT_HEADING).truncate()),
         )
         .response
         .rect
@@ -5192,44 +5233,48 @@ fn thread_summary(
         ui.add_space(-ui.spacing().item_spacing.y);
     }
     let unread = Unread::of(thread);
+    // 未読の印（@ か数）はどんなに狭くても置く。入らないときに省くのは、印の字だけ。
+    let mark_width = match unread {
+        Some(Unread::Mention) => IconSize::Small.px(),
+        Some(Unread::Replies(count)) => status_ui::count_width(ui, count),
+        None => 0.0,
+    };
+    let mark_room = if unread.is_some() {
+        mark_width + tokens::SP_8
+    } else {
+        0.0
+    };
+    // 顔は、返信の数が切れずに入るまで減らす（1 つは残す）。
+    let count_width = text_width(ui, &count, TextRole::Label);
+    let mut faces = thread.participants.len().min(status_ui::STACK_MAX);
+    while faces > 1 && status_ui::stack_width(faces) + tokens::SP_8 + count_width + mark_room > room
+    {
+        faces -= 1;
+    }
     // 狭くて省いた、未読の印の字。
     let mut omitted = None;
-    let response = ui
+    let line = ui
         .allocate_ui_with_layout(
-            Vec2::new(ui.available_width(), tokens::ROW_SM),
+            Vec2::new(room, tokens::ROW_SM),
             Layout::left_to_right(Align::Center),
             |ui| {
                 ui.spacing_mut().item_spacing.x = tokens::SP_8;
-                ui.add_space(tokens::SP_4);
-                if !thread.participants.is_empty() {
+                if faces > 0 {
                     // 束（アバター 20 を最大 4 つ、4 ずつ重ねる）。
                     let (rect, _) = ui.allocate_exact_size(
-                        Vec2::new(
-                            status_ui::stack_width(thread.participants.len()),
-                            tokens::AV_20,
-                        ),
+                        Vec2::new(status_ui::stack_width(faces), tokens::AV_20),
                         Sense::hover(),
                     );
                     status_ui::paint_stack(
                         ui,
                         rect,
-                        &thread.participants,
+                        &thread.participants[..faces],
                         theme::BG_PANEL,
                         view.avatar,
                     );
                 }
-                // 未読の印（@ か数）はどんなに狭くても置く。入らないときに省くのは、印の字だけ。
-                let mark_width = match unread {
-                    Some(Unread::Mention) => IconSize::Small.px(),
-                    Some(Unread::Replies(count)) => status_ui::count_width(ui, count),
-                    None => 0.0,
-                };
-                let count_room = if unread.is_some() {
-                    ui.available_width() - mark_width - tokens::SP_8
-                } else {
-                    ui.available_width()
-                };
                 // 「N 件の返信」は押せる字（読み上げの名前はこの字だけにする）。
+                let count_room = ui.available_width() - mark_room;
                 clicked = ui
                     .scope(|ui| {
                         ui.set_max_width(count_room.max(0.0));
@@ -5278,24 +5323,31 @@ fn thread_summary(
                 }
             },
         )
-        .response;
-    let response = ui.interact(
-        name_rect.map_or(response.rect, |name| name.union(response.rect)),
-        ui.scope_id().with("thread_summary"),
-        Sense::click(),
+        .response
+        .rect;
+    let content = name_rect.map_or(line, |name| name.union(line));
+    // 押せる面は、中身から左へ 4 はみ出し（字は本文にそろえたまま）、右に ChevronRight の場所を足した所。
+    let rect = Rect::from_min_max(
+        Pos2::new(content.left() - tokens::SP_4, content.top()),
+        Pos2::new(content.right() + THREAD_SUMMARY_TAIL, content.bottom()),
     );
+    let response = ui.interact(rect, ui.scope_id().with("thread_summary"), Sense::click());
     if response.hovered() {
-        ui.painter().rect_stroke(
-            response.rect,
-            tokens::radius(tokens::R_SM),
-            Stroke::new(1.0, theme::BORDER_STRONG),
-            egui::StrokeKind::Inside,
+        ui.painter().set(
+            face,
+            egui::epaint::RectShape::new(
+                rect,
+                tokens::radius(tokens::R_SM),
+                theme::BG_PANEL,
+                Stroke::new(1.0, theme::BORDER_STRONG),
+                egui::StrokeKind::Inside,
+            ),
         );
         Icon::ChevronRight.paint(
             ui,
             Pos2::new(
-                response.rect.right() - tokens::SP_8 - IconSize::Small.px() / 2.0,
-                response.rect.center().y,
+                rect.right() - tokens::SP_8 - IconSize::Small.px() / 2.0,
+                rect.center().y,
             ),
             IconSize::Small,
             theme::TEXT_SECONDARY,
@@ -5841,6 +5893,100 @@ mod tests {
             .collect();
         for (_, rect) in texts.iter().filter(|(text, _)| text.starts_with(&lead)) {
             assert!(!rect.intersects(count), "{rect:?} {count:?}");
+        }
+    }
+
+    #[test]
+    fn 返信の行に乗せると_枠は字から余白を空け_山形は字に重ならない() {
+        /// 描いた形を、入れ子もほどいて並べる。
+        fn flat<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::Shape>) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| flat(shape, out)),
+                shape => out.push(shape),
+            }
+        }
+        let column = tokens::SP_8;
+        for is_ja in [true, false] {
+            for width in [180.0, 260.0, 640.0] {
+                for (name, mentions, new_replies, people) in [
+                    (None, 0, 0, 1),
+                    (None, 1, 0, 4),
+                    (None, 0, 12, 3),
+                    (Some("とても長い名前を付けたスレッドの呼び名"), 0, 0, 2),
+                ] {
+                    let case = format!("{is_ja} {width} {name:?} {mentions} {new_replies}");
+                    let l = L10n::load(is_ja);
+                    let mut harness = narrow_harness(width, move |ui| {
+                        let thread = ThreadSummary {
+                            count: 14,
+                            mentions,
+                            new_replies,
+                            participants: vec![Member::User; people],
+                            last_at: Some(0),
+                            name: name.map(str::to_owned),
+                        };
+                        with_view(&l, |view| {
+                            thread_summary(ui, view, "p", &thread);
+                        });
+                    });
+                    harness.run_steps(2);
+                    harness.event(egui::Event::PointerMoved(Pos2::new(
+                        column + tokens::SP_12,
+                        column + tokens::SP_12,
+                    )));
+                    harness.run_steps(6);
+                    let mut shapes = Vec::new();
+                    for clipped in &harness.output().shapes {
+                        flat(&clipped.shape, &mut shapes);
+                    }
+                    let frame = shapes
+                        .iter()
+                        .find_map(|shape| match shape {
+                            egui::Shape::Rect(rect)
+                                if rect.stroke.color == theme::BORDER_STRONG =>
+                            {
+                                Some(rect.rect)
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| panic!("枠が無い: {case}"));
+                    let texts: Vec<Rect> = shapes
+                        .iter()
+                        .filter_map(|shape| match shape {
+                            egui::Shape::Text(text) => Some(text.visual_bounding_rect()),
+                            _ => None,
+                        })
+                        .filter(|rect| rect.is_positive() && frame.intersects(*rect))
+                        .collect();
+                    assert!(!texts.is_empty(), "{case}");
+                    // 山形（絵の四角）。枠の右から 8 の所の 14。
+                    let chevron = shapes
+                        .iter()
+                        .find_map(|shape| match shape {
+                            egui::Shape::Rect(rect)
+                                if rect.brush.is_some()
+                                    && (frame.right() - tokens::SP_8 - rect.rect.right()).abs()
+                                        < 1.0 =>
+                            {
+                                Some(rect.rect)
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| panic!("山形が無い: {case}"));
+                    for text in &texts {
+                        assert!(
+                            text.left() >= frame.left() + tokens::SP_4 - 1.0,
+                            "{case}: {text:?} {frame:?}"
+                        );
+                        assert!(
+                            text.right() <= chevron.left() - tokens::SP_4,
+                            "{case}: {text:?} {chevron:?}"
+                        );
+                    }
+                    // 枠は、kittest の外側の余白 8 を除いた列からはみ出さない（左は本文から 4 だけ）。
+                    assert!(frame.right() <= width - column + 0.5, "{case}: {frame:?}");
+                }
+            }
         }
     }
 

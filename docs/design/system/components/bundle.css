@@ -76,9 +76,6 @@ button { font: inherit; color: inherit; }
 .tx-ib:hover, .tx-ib.is-hover { background: var(--WHITE_A04); color: var(--TEXT_HEADING); }
 .tx-ib:active, .tx-ib.is-press { background: var(--WHITE_A08); }
 .tx-ib.boxed { border-color: var(--BORDER_STRONG); }
-.tx-ib.primary { background: var(--SEND_BG); border-color: var(--SEND_BORDER); color: var(--SEND_FG); }
-.tx-ib.primary:hover, .tx-ib.primary.is-hover { border-color: var(--IDE); color: var(--TEXT_HEADING); background: var(--SEND_BG); }
-.tx-ib.primary:active, .tx-ib.primary.is-press { background: linear-gradient(var(--IDE_A16), var(--IDE_A16)), var(--SEND_BG); }
 .tx-ib.stop { background: var(--DANGER_TINT); border-color: var(--DANGER_A40); color: var(--DANGER); }
 .tx-ib.stop:hover, .tx-ib.stop.is-hover { border-color: var(--DANGER); }
 .tx-ib.danger:hover, .tx-ib.danger.is-hover { color: var(--DANGER); background: var(--DANGER_TINT); }
@@ -403,7 +400,7 @@ button { font: inherit; color: inherit; }
 /* 枠を付けるのは、押せる物・書ける物、答えを待つ物、動いている物だけ。答えたあとのカード・止まっているツールのカード・コードの面には枠を付けない。 */
 .tx-card { background: var(--BG_SURFACE); border: 1px solid var(--BORDER_STRONG); border-radius: var(--r-md); overflow: hidden; }
 .tx-card.quiet { background: var(--BG_HOVER); border-color: transparent; }
-.tx-ch { display: flex; align-items: center; gap: var(--sp-8); min-height: 40px; padding: var(--sp-8) var(--sp-8) var(--sp-8) var(--sp-12); }
+.tx-ch { display: flex; align-items: center; gap: var(--sp-8); min-height: 40px; padding: var(--sp-8) var(--sp-12); }
 .tx-ch > .st { display: flex; flex: none; }
 .tx-ch .ttl { font-size: 15px; font-weight: 700; color: var(--TEXT_HEADING); white-space: nowrap; }
 .tx-ch .meta { font-size: 13px; color: var(--TEXT_SECONDARY); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
@@ -426,7 +423,7 @@ button { font: inherit; color: inherit; }
 .tx-tool .stat .a { color: var(--OK); } .tx-tool .stat .d { color: var(--DANGER); }
 .tx-tool .state { font-size: 13px; color: var(--TEXT_SECONDARY); flex: none; }
 .tx-tool .chev { color: var(--TEXT_SECONDARY); display: flex; flex: none; }
-.tx-toolgroup { display: flex; align-items: center; gap: var(--sp-8); height: 28px; padding: 0 var(--sp-4); font-size: 15px; color: var(--TEXT_PRIMARY); border-radius: var(--r-sm); cursor: pointer; width: fit-content; }
+.tx-toolgroup { display: flex; align-items: center; gap: var(--sp-8); height: 28px; padding: 0 var(--sp-8); font-size: 15px; color: var(--TEXT_PRIMARY); border-radius: var(--r-sm); cursor: pointer; width: fit-content; }
 .tx-toolgroup .c { color: var(--TEXT_SECONDARY); font-size: 13px; }
 .tx-toolgroup.is-hover { background: var(--WHITE_A04); }
 .tx-toolbody { border-top: 1px solid var(--BORDER_STRONG); max-height: 320px; overflow: auto; }
@@ -491,9 +488,9 @@ button { font: inherit; color: inherit; }
 .tx-threadsum .cnt { font-size: 13px; font-weight: 700; color: var(--BLUE); }
 .tx-threadsum .last { font-size: 12px; color: var(--TEXT_SECONDARY); }
 .tx-threadsum .me { display: inline-flex; align-items: center; gap: var(--sp-4); font-size: 12px; color: var(--MENTION); }
-.tx-threadsum .go { display: none; color: var(--TEXT_SECONDARY); }
+.tx-threadsum .go { display: flex; visibility: hidden; color: var(--TEXT_SECONDARY); }
 .tx-threadsum.is-hover { background: var(--BG_PANEL); border-color: var(--BORDER_STRONG); --ring: var(--BG_PANEL); }
-.tx-threadsum.is-hover .go { display: flex; }
+.tx-threadsum.is-hover .go { visibility: visible; }
 .tx-imgs { display: flex; gap: var(--sp-8); flex-wrap: wrap; }
 .tx-img { border-radius: var(--r-md); border: 1px solid var(--BORDER_STRONG); overflow: hidden; position: relative; }
 .tx-img .more { position: absolute; inset: 0; background: var(--SCRIM); color: var(--TEXT_HEADING); display: flex; align-items: center; justify-content: center; font-size: 18px; font-weight: 700; }

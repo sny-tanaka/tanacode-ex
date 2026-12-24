@@ -634,10 +634,10 @@ fn app_settings(snap: &Snapshot) -> String {
          - notifications（Mac の通知）: {}\n\
          - plain_notices（報告の無い完了の通知）: {}\n\
          - language（system・ja・en）: {}\n\
-         \n読むだけの設定（利用者が設定の画面で変えます）:\n\
+         \n読むだけの設定（ユーザーが設定画面で変えます）:\n\
          - 確認なしで通すツール: {}\n\
          - エージェントに渡さないツールの群（{}）: {}\n\
-         - 遠隔操作: {}\n\
+         - リモート操作: {}\n\
          - 自分（人）の名前: {}",
         if snap.default_model.is_empty() {
             "未選択"

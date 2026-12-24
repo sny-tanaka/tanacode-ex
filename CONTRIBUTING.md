@@ -32,7 +32,7 @@
 | `cargo run` | 起動します（内蔵ブラウザは動きません） |
 | `make app` | `target/release/tanacode-ex.app` を作ります |
 | `make try` | 作った `.app` を、毎回新しい空のデータのフォルダで開きます。いつものデータには触れません。同じ状態で続けるときは `make try TRY_DIR=…` |
-| `make check` | 整形（`cargo fmt --check`）と、警告をエラーにした `cargo clippy --all-targets`、同梱する許諾の文の一覧が今の依存と合っているかの確かめ |
+| `make check` | 整形（`cargo fmt --check`）と、警告をエラーにした `cargo clippy --all-targets`、使わない日本語が無いか、同梱する許諾の文の一覧が今の依存と合っているかの確かめ |
 | `make licenses` | 許諾の文の一覧を今の依存から作り直します。依存を変えたら流して、差分を一緒に入れてください |
 | `cargo test` | テスト。API キーやログインは必要ありません |
 
@@ -43,6 +43,7 @@
 ## 書き方の決まり
 
 - コメントと開発の文書は日本語で書きます。
+- 日本語を書く前に[日本語の書き方](docs/japanese-style.md)を読んでください。使わない言葉の表があり、画面の文と文書に残っていると `make check` が止まります。Cargo を使わずに `python3 -I scripts/check_japanese.py` だけでも確かめられます。
 - 画面の文言は日本語と英語の両方に対応し、`assets/locales/ja.json` と `assets/locales/en.json` に足します。
 - README・`docs/guide`・`docs/privacy-and-safety` は、日本語と英語（`.en.md`）を同じ中身に直します。
 - README は短い入口の頁です。くわしい説明は `docs/` に書きます。README の絵は `cargo test readme_pictures -- --ignored` で撮り直せます（データは架空の物）。

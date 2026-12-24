@@ -6002,7 +6002,7 @@ pub(crate) fn definitions() -> Vec<Value> {
             &BrowserTool::FillCredential.id(),
             "現在のページのログインの欄に、1Password のアイテムの値を、あなたに見せずに入れます（ユーザー名とパスワード、二段階認証の今のワンタイムパスワード（TOTP）、アイテムのほかの欄）。ログインや二段階認証のコードが必要なときは、ユーザーに先に聞かずに使ってください。item には、ユーザーからもらった 1Password のアイテムのリンク（https://start.1password.com/open/i?...）を渡します。ユーザーがそのサイトにアイテムを登録していれば、item は省けます（登録がなければ、そう返します）。tanacode-ex は 1Password アプリを通してアイテムを読み（ユーザーがそこで承認することがあります）、アイテムのウェブサイトの URL が現在のページに合うときだけ入れます。結果に値は入りません。selector を渡さなければ、見えているパスワードの欄と、その前のユーザー名の欄に入れます（二段階認証のコードの欄に見えるパスワードの欄には入れません。そのときは oneTimePasswordSelector を渡します）。selector を渡すと、渡した欄だけに入れます（ユーザー名・パスワード・コードを別の画面で聞くログイン向け）。oneTimePasswordSelector は今のワンタイムパスワードを入れ（1 桁ずつの欄に当たるセレクタでもよい）、fields はアイテムのほかの欄を名前で入れます（名前が違えば、結果に欄の名前の一覧を返します）。書いていない引数は受け付けません。入れたら、フォームは自分で送ってください（browser_click か browser_press_key）。入れたページを開いている間は、browser_evaluate は使えません。",
             json!({
-                "item": { "type": "string", "description": "利用者からもらった 1Password のアイテムのリンク" },
+                "item": { "type": "string", "description": "ユーザーからもらった 1Password のアイテムのリンク" },
                 "usernameSelector": { "type": "string", "description": "ユーザー名（かメールアドレス）の欄の CSS セレクタ" },
                 "passwordSelector": { "type": "string", "description": "パスワードの欄の CSS セレクタ" },
                 "oneTimePasswordSelector": { "type": "string", "description": "二段階認証のコードの欄の CSS セレクタ（アイテムの今のワンタイムパスワードを入れる。1 つの欄か、1 桁ずつの欄）" },
@@ -6024,7 +6024,7 @@ pub(crate) fn definitions() -> Vec<Value> {
         function(
             &BrowserTool::AskUserToAct.id(),
             "自分ではできない（すべきでない）ことを、ユーザーに頼みます。ログイン・二段階認証・決済のテスト画面や、見た目の判断（色が合っているかなど）。ログインや二段階認証のコードは、先に browser_fill_credential を試してください。それでもログインが必要なときは、message に、次からは 1Password のアイテムのリンク（1Password でアイテムを右クリックして「プライベートリンクをコピー」）を渡すか tanacode-ex でサイトに登録してもらえば、パスワードを見ずに入れられることを、短く 1 文添えてください。内蔵ブラウザの枠に頼みと「完了」「できない」のボタンを出し、ユーザーが押すまで返りません（10 分まで。過ぎたらそう返します）。押したボタン（できないなら訳）と、現在のページの URL と題を返します。message にパスワードなどの値を書かないでください（入れるのはユーザーで、返事に入れた値は入りません）。待つ間、ほかのブラウザのツールは使えません。頼みは、ユーザーが使っている言葉で書いてください。",
-            json!({ "message": { "type": "string", "description": "利用者に頼むこと（「テスト用のアカウントでログインしてください」など）" } }),
+            json!({ "message": { "type": "string", "description": "ユーザーに依頼すること（「テスト用のアカウントでログインしてください」など）" } }),
             &["message"],
         ),
         function(

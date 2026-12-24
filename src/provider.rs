@@ -1432,7 +1432,7 @@ pub(crate) async fn run_own_loop(
 /// Runtime が決め（エージェントの設定と人格の定義を見る）、アダプターは受け取った物を足すだけです。
 #[allow(
     clippy::too_many_arguments,
-    reason = "Provider ごとの頼みに要る物を、そのまま並べて渡す口（束ねると各アダプターで解き直すだけになる）"
+    reason = "Provider ごとの依頼に必要なものをそのまま並べて渡す入口（束ねると各アダプターで解き直すだけになる）"
 )]
 pub(crate) async fn stream(
     connection: &Connection,

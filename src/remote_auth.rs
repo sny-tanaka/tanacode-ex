@@ -329,7 +329,8 @@ impl RemoteAuth {
     pub(crate) fn memory_at(now: fn() -> i64) -> Self {
         let conn =
             rusqlite::Connection::open_in_memory().expect("メモリの上のデータベースは開ける");
-        conn.execute_batch(SCHEMA).expect("遠隔操作の表は作れる");
+        conn.execute_batch(SCHEMA)
+            .expect("リモート操作の表は作れる");
         Self::with_conn(conn, now)
     }
 

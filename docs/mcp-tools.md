@@ -165,7 +165,7 @@ OpenAI・Gemini・Ollama・OpenAI 互換 API の接続は、同じツールの�
 
 - 読む 4 つは確認なしで答えます。秘密（API キーなど）はどこにも出しません。接続は「キーあり」「ログイン済み」などの状態だけを返します。
 - 変える 9 つ（`restart_app` も）は、まず画面が中身を確かめて「何をどう変えるか」の文（項目ごとに前 → 後）を作り、その文を毎回、判定役に回します（`PermissionDetail::Setting`）。**判定役が許せば、利用者に聞かずに変えます。** 判定役が決めきれないときなどは、確認のカード（チャンネルで頼まれた作業なら、きっかけの投稿のスレッドに出ます）で利用者に見せ、許されたら、同じ引数での呼び直しで 1 回だけ変えます。確認のあとに設定が変わって文が違えば、変えずに断ります。「このセッションでは確認しない」は選べません。
-- 秘密は受け取りません。引数の名前に key・token・password・secret・credential を含むものは、値を返さずに断ります。`add_connection` は接続の枠を作るだけで、作ると設定の窓の「接続」を開き、利用者がそこで API キーを入れる（キーチェーンに保存）か、CLI のログインのボタンでログインします。
+- 秘密は受け取りません。引数の名前に key・token・password・secret・credential を含むものは、値を返さずに断ります。`add_connection` は接続の枠を作るだけで、作ると設定画面の「接続」を開き、利用者がそこで API キーを入れる（キーチェーンに保存）か、CLI のログインのボタンでログインします。
 - 変えないもの: 確認なしで通すツール（「常に許可」）、遠隔操作、1Password のリンク、CLI の場所、自分の名前とアイコン、自作のスタンプ。エージェント自身の確認の重さや外からの入り口に関わるか、利用者の持ち物なので、`get_app_settings` で読むだけにして、利用者が設定の画面で変えます。
 
 | ツール | すること | 主な引数 | 確認 |
@@ -177,7 +177,7 @@ OpenAI・Gemini・Ollama・OpenAI 互換 API の接続は、同じツールの�
 | `create_template` | エージェント定義を作る | `name*`、`instructions`、`persona`、`connection`、`model`、`context_size`、`web_search`、`image_generation` | 毎回 |
 | `update_template` | エージェント定義を直す（作ったエージェントは変わらない） | `name*`、`new_name`、ほかは `create_template` と同じ | 毎回 |
 | `delete_template` | エージェント定義を消す（作ったエージェントは残る） | `name*` | 毎回 |
-| `add_connection` | 接続の枠を足し、設定の窓を開く。同じ設定フォルダの Claude Code と、2 つ目の Codex は断る | `kind*`、`name`、`base_url`、`claude_dir` | 毎回 |
+| `add_connection` | 接続の枠を足し、設定画面を開く。同じ設定フォルダの Claude Code と、2 つ目の Codex は断る | `kind*`、`name`、`base_url`、`claude_dir` | 毎回 |
 | `update_connection` | 接続の名前・接続先・設定フォルダを直す | `connection*`、`name`、`base_url`、`claude_dir` | 毎回 |
 | `remove_connection` | 接続を消す（キーも消え、使っていたエージェントは既定に戻る）。その接続で作業中のメンバーがいれば断る | `connection*` | 毎回 |
 | `update_app_settings` | 既定の接続・モデル・エフォート、自動の最適化圧縮、コンテキストの上限、通知、言語を変える | `default_connection`、`default_model`、`default_effort`、`auto_compact`、`context_window`、`notifications`、`plain_notices`、`language` | 毎回 |

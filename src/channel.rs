@@ -991,7 +991,7 @@ impl Channel {
         debug_assert_eq!(
             self.prefix.len(),
             self.posts.first(),
-            "要約は窓の頭までの物"
+            "要約は読み込み範囲の先頭まで"
         );
         // 窓より前にある既読の印の位置は、読む口の覚えから引く（印ごとに 1 度だけ読む）。
         let mark_at = |id: &str| self.archive.place(&self.id, id);
@@ -1007,7 +1007,7 @@ impl Channel {
         debug_assert_eq!(
             first % crate::channel_summary::SUMMARY_CHUNK,
             0,
-            "窓の頭は区切りの頭"
+            "読み込み範囲の先頭は区切りの先頭"
         );
         self.archive
             .forget_all(&self.id, older.iter().map(|post| post.id.as_str()));
@@ -1041,10 +1041,10 @@ impl Channel {
         debug_assert_eq!(
             first % crate::channel_summary::SUMMARY_CHUNK,
             0,
-            "窓の頭は区切りの頭"
+            "読み込み範囲の先頭は区切りの先頭"
         );
         debug_assert!(first > self.posts.first() && first <= self.posts.total());
-        debug_assert_eq!(prefix.len(), first, "要約は新しい窓の頭まで");
+        debug_assert_eq!(prefix.len(), first, "要約は新しい読み込み範囲の先頭まで");
         let from = self.posts.first();
         let dropped = self.posts.drop_front(first - from);
         self.archive.forget_range(&self.id, from..first);

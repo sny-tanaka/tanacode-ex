@@ -625,7 +625,20 @@ mod tests {
         let link = format!("[文書](https://e.com/{})", "a".repeat(2_000));
         let text = format!("頭 **太字** {link} {}", "本文の字です。".repeat(20_000));
         let from = text.find("太字").unwrap();
-        let start = std::time::Instant::now();
+        // ほかの仕事で混んでいても変わらないよう、このスレッドが計算した時間で測る。
+        let spent = || {
+            let mut time = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: 書ける `time` を渡し、このスレッドの時計を読むだけ。
+            assert_eq!(
+                unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) },
+                0
+            );
+            time.tv_sec
+        };
+        let start = spent();
         assert!(
             spot(&text, from, from + 6)
                 .part(&text, &text, false)
@@ -634,7 +647,7 @@ mod tests {
         // 測れない所が長く続けば、あきらめて全体の引用にする。
         let at = text.find("aaaa").unwrap() + 1_000;
         assert_eq!(spot(&text, from, at).part(&text, &text, false), None);
-        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        assert!(spent() - start < 5);
     }
 
     #[test]

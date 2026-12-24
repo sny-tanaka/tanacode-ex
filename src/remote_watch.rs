@@ -1148,6 +1148,10 @@ mod tests {
         std::fs::read_to_string(path).ok()
     }
 
+    #[cfg_attr(
+        not(target_os = "macos"),
+        ignore = "macOS の見張り（FSEvents）はパスを見るが、Linux の見張り（inotify）はファイルの実体を見るので、消えて作り直された物には気づかない"
+    )]
     #[tokio::test]
     async fn ファイルの書き換え_名前の付け替えでの保存_消して作り直す_フォルダごと消える_に気づく()
     {
@@ -1221,6 +1225,50 @@ mod tests {
         );
         drop(probe);
         // フォルダを見張っている間に、フォルダの中が変わる・フォルダごと消える
+        let probe = Probe::start(&folder).await;
+        let other = folder.join("b.txt");
+        let create = || std::fs::write(&other, "b").unwrap();
+        ok(
+            "見張るフォルダの中に作る",
+            probe
+                .step(&folder, create, "b.txt", written, || other.exists())
+                .await,
+        );
+        probe.fence(&folder).await;
+        probe.forget();
+        std::fs::remove_dir_all(&folder).unwrap();
+        ok(
+            "見張るフォルダごと消す",
+            probe.until("src", removed, || !folder.exists()).await,
+        );
+    }
+
+    /// 上のテストのうち、実体を見る見張り（Linux）でも成り立つ分。
+    #[tokio::test]
+    async fn ファイルの書き換え_名前の付け替えでの保存_見張るフォルダの中の変化に気づく() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("src");
+        std::fs::create_dir(&folder).unwrap();
+        let file = folder.join("a.txt");
+        std::fs::write(&file, "1").unwrap();
+        let probe = Probe::start(&file).await;
+        let is = |want: &'static str| {
+            let file = file.clone();
+            move || text(&file).as_deref() == Some(want)
+        };
+        let write = || std::fs::write(&file, "2").unwrap();
+        ok(
+            "書き換え",
+            probe.step(&folder, write, "a.txt", written, is("2")).await,
+        );
+        let temp = folder.join(".a.txt.tmp");
+        std::fs::write(&temp, "3").unwrap();
+        let rename = || std::fs::rename(&temp, &file).unwrap();
+        ok(
+            "名前の付け替えでの保存",
+            probe.step(&folder, rename, "a.txt", written, is("3")).await,
+        );
+        drop(probe);
         let probe = Probe::start(&folder).await;
         let other = folder.join("b.txt");
         let create = || std::fs::write(&other, "b").unwrap();
@@ -1795,6 +1843,16 @@ mod tests {
         // この手順で書いた物の答えだけを見る（前の手順の記録は捨てる）
         probe.took().log.lock().unwrap().clear();
         std::fs::create_dir_all(&folder).unwrap();
+        if made && !cfg!(target_os = "macos") {
+            // Linux の見張り（inotify）は、新しいフォルダの中を、作った知らせのあとから見始める。見始める前に書いたファイルの
+            // 知らせは来ないが、フォルダは見始めたときに知らせるので、その知らせを待ってから書く
+            std::fs::create_dir(folder.join("watched")).unwrap();
+            probe
+                .until_took("target の中のフォルダ", |path| {
+                    ends_with(path, &["target", "watched"])
+                })
+                .await;
+        }
         std::fs::write(folder.join(name), "o").unwrap();
         let ours = |path: &Path| path == folder || ends_with(path, &["target", name]);
         let agree = |answers: &[Seen], when: &str| {
@@ -2352,15 +2410,36 @@ mod tests {
         assert_eq!(file_stamp(null), FileStamp::Special);
         let mut filter = TreeFilter::new(root.clone(), GitPlaces::of(&root, &env), env);
         assert!(filter.configs.iter().any(|config| config == null));
+        // 時刻が進んでも、ふつうのファイルでない物の様子は同じ（Linux の `/dev/null` は、書いても時刻が
+        // 進まないので、時刻を進められる名前付きパイプで見る。macOS では、下の `/dev/null` そのもので見る）
+        if !cfg!(target_os = "macos") {
+            let pipe = base.join("pipe");
+            let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+            assert!(made.unwrap().success());
+            let opened = std::fs::File::options()
+                .read(true)
+                .write(true)
+                .open(&pipe)
+                .unwrap();
+            let first = opened.metadata().unwrap().modified().unwrap();
+            assert_eq!(file_stamp(&pipe), FileStamp::Special);
+            let later = first + Duration::from_secs(60);
+            opened.set_modified(later).unwrap();
+            assert_eq!(std::fs::metadata(&pipe).unwrap().modified().unwrap(), later);
+            assert_eq!(file_stamp(&pipe), FileStamp::Special);
+        }
         // `/dev/null` に書き、その時刻が進んだのを確かめてから見比べる（進まなければ、この確かめは役に立たないので落とす。
-        // 回数で区切る）
+        // 回数で区切る。Linux の `/dev/null` は、書いても時刻が進まないので、進んだことは確かめない）
         const WRITES: usize = 100;
         let before = std::fs::metadata(null).unwrap().modified().unwrap();
         let moved = (0..WRITES).any(|_| {
             std::fs::write(null, "x").unwrap();
             std::fs::metadata(null).unwrap().modified().unwrap() != before
         });
-        assert!(moved, "/dev/null の時刻が進まない");
+        assert!(
+            moved || !cfg!(target_os = "macos"),
+            "/dev/null の時刻が進まない"
+        );
         assert_eq!(
             filter.recheck(std::time::Instant::now()),
             None,

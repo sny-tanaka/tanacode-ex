@@ -3629,7 +3629,7 @@ mod tests {
             .await
             .unwrap();
         let mut commands = Vec::new();
-        for _ in 0..50 {
+        for _ in crate::test_wait::tries() {
             commands = app.take_commands();
             if !commands.is_empty() {
                 break;
@@ -3713,7 +3713,7 @@ mod tests {
             ))
             .await
             .unwrap();
-        for _ in 0..50 {
+        for _ in crate::test_wait::tries() {
             if ctx.has_requested_repaint() {
                 break;
             }
@@ -4103,7 +4103,7 @@ mod tests {
             text
         );
         let mut commands = Vec::new();
-        for _ in 0..50 {
+        for _ in crate::test_wait::tries() {
             commands = app.take_commands();
             if !commands.is_empty() {
                 break;
@@ -4336,104 +4336,152 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn 見張っている場所が消えて作り直されても_見張りを残して気づく() {
-        use futures_util::SinkExt;
-        use tokio_tungstenite::tungstenite::Message as Ws;
-        let auth = RemoteAuth::memory();
-        let app = crate::remote_app::AppSide::default();
-        let base = serve_with(auth.clone(), app.link()).await;
-        let rp = rp();
-        let mut phone = Phone::new();
-        phone.pair(&auth, &rp);
-        let token = phone.login(&auth, &rp).unwrap().token;
-        let cookie = format!("{SESSION_COOKIE}={token}");
-        // 作業フォルダのパスの途中にリンクがある（テストの中で作る: 置き場 store を指すリンク via の下を作業フォルダにする）
-        let temp = tempfile::tempdir().unwrap();
-        let base_dir = std::fs::canonicalize(temp.path()).unwrap();
-        std::fs::create_dir_all(base_dir.join("store/ws")).unwrap();
-        std::os::unix::fs::symlink(base_dir.join("store"), base_dir.join("via")).unwrap();
-        let workspace = base_dir.join("via/ws");
-        let root = workspace.as_path();
-        assert_eq!(
-            std::fs::canonicalize(root).unwrap(),
-            base_dir.join("store/ws")
-        );
-        std::fs::create_dir(root.join("src")).unwrap();
-        std::fs::write(root.join("src/a.txt"), "1").unwrap();
-        std::fs::create_dir(root.join("real")).unwrap();
-        std::fs::write(root.join("real/t.txt"), "1").unwrap();
-        std::os::unix::fs::symlink(root.join("real/t.txt"), root.join("l.txt")).unwrap();
-        app.publish(Snapshot {
-            list: Arc::from(r#"{"channels":[]}"#),
-            workspaces: [("a1".to_owned(), crate::remote_contents::Workspace::at(root))]
-                .into_iter()
-                .collect(),
-            ..Default::default()
-        });
-        let challenge = auth.lock().challenge(Purpose::Ticket);
-        let ticket = auth
-            .lock()
-            .ticket(&token, &challenge, &phone.binding_sign(&challenge))
-            .unwrap();
-        let mut stream = ws_connect(&base, Some(&cookie), Some("https://mac.example.ts.net"))
-            .await
-            .unwrap();
-        stream
-            .send(Ws::text(
-                json!({ "type": "hello", "ticket": ticket }).to_string(),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(next_text(&mut stream).await.unwrap()["type"], "list");
-        // 見張りを付け終えたかは、続けて送った頼みの返事で確かめる
-        let watch = async |stream: &mut tokio_tungstenite::WebSocketStream<_>,
-                           path: &str,
-                           id: u64| {
+    /// `Watching::start` でつないだスマホと、見ている作業フォルダ。
+    struct Watching {
+        stream: tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        root: std::path::PathBuf,
+        /// 待ち受けに渡した写しと一時フォルダ（テストの間、残しておく）。
+        _app: crate::remote_app::AppSide,
+        _temp: tempfile::TempDir,
+    }
+
+    impl Watching {
+        /// 作業フォルダ（`src/a.txt`・`real/t.txt`・それを指すリンク `l.txt` がある）を開いたスマホをつなぐ。
+        async fn start() -> Self {
+            use futures_util::SinkExt;
+            use tokio_tungstenite::tungstenite::Message as Ws;
+            let auth = RemoteAuth::memory();
+            let app = crate::remote_app::AppSide::default();
+            let base = serve_with(auth.clone(), app.link()).await;
+            let rp = rp();
+            let mut phone = Phone::new();
+            phone.pair(&auth, &rp);
+            let token = phone.login(&auth, &rp).unwrap().token;
+            let cookie = format!("{SESSION_COOKIE}={token}");
+            // 作業フォルダのパスの途中にリンクがある（テストの中で作る: 置き場 store を指すリンク via の下を作業フォルダにする）
+            let temp = tempfile::tempdir().unwrap();
+            let base_dir = std::fs::canonicalize(temp.path()).unwrap();
+            std::fs::create_dir_all(base_dir.join("store/ws")).unwrap();
+            std::os::unix::fs::symlink(base_dir.join("store"), base_dir.join("via")).unwrap();
+            let workspace = base_dir.join("via/ws");
+            let root = workspace.as_path();
+            assert_eq!(
+                std::fs::canonicalize(root).unwrap(),
+                base_dir.join("store/ws")
+            );
+            std::fs::create_dir(root.join("src")).unwrap();
+            std::fs::write(root.join("src/a.txt"), "1").unwrap();
+            std::fs::create_dir(root.join("real")).unwrap();
+            std::fs::write(root.join("real/t.txt"), "1").unwrap();
+            std::os::unix::fs::symlink(root.join("real/t.txt"), root.join("l.txt")).unwrap();
+            app.publish(Snapshot {
+                list: Arc::from(r#"{"channels":[]}"#),
+                workspaces: [("a1".to_owned(), crate::remote_contents::Workspace::at(root))]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            });
+            let challenge = auth.lock().challenge(Purpose::Ticket);
+            let ticket = auth
+                .lock()
+                .ticket(&token, &challenge, &phone.binding_sign(&challenge))
+                .unwrap();
+            let mut stream = ws_connect(&base, Some(&cookie), Some("https://mac.example.ts.net"))
+                .await
+                .unwrap();
+            stream
+                .send(Ws::text(
+                    json!({ "type": "hello", "ticket": ticket }).to_string(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(next_text(&mut stream).await.unwrap()["type"], "list");
+            Self {
+                stream,
+                root: workspace,
+                _app: app,
+                _temp: temp,
+            }
+        }
+
+        /// 見張りを付け終えたかは、続けて送った頼みの返事で確かめる。
+        async fn watch(&mut self, path: &str, id: u64) {
+            use futures_util::SinkExt;
+            use tokio_tungstenite::tungstenite::Message as Ws;
             let message = json!({ "type": "watch", "agent": "a1", "path": path });
-            stream.send(Ws::text(message.to_string())).await.unwrap();
+            self.stream
+                .send(Ws::text(message.to_string()))
+                .await
+                .unwrap();
             let ask =
                 json!({ "type": "call", "id": id, "kind": "list_dir", "agent": "a1", "path": "" });
-            stream.send(Ws::text(ask.to_string())).await.unwrap();
-            assert_eq!(next_text(stream).await.unwrap()["id"], id);
-        };
-        watch(&mut stream, "src/a.txt", 1).await;
-        // 中身は、用意した物を名前の付け替えで置く（書く途中の様子で 2 回知らせない）
-        // 用意する仮のファイルは、置く場所と同じフォルダに書く（ほかのフォルダの知らせで見張りが起きないように）
-        let put = |at: &std::path::Path, text: &str| {
+            self.stream.send(Ws::text(ask.to_string())).await.unwrap();
+            assert_eq!(next_text(&mut self.stream).await.unwrap()["id"], id);
+        }
+
+        /// 見ている `path` が変わった知らせが来る。
+        async fn changed(&mut self, path: &str) {
+            assert_eq!(
+                next_text(&mut self.stream).await,
+                Some(json!({ "type": "changed", "path": path }))
+            );
+        }
+
+        /// 中身は、用意した物を名前の付け替えで置く（書く途中の様子で 2 回知らせない）。用意する仮のファイルは、置く場所と
+        /// 同じフォルダに書く（ほかのフォルダの知らせで見張りが起きないように）。
+        fn put(&self, at: &str, text: &str) {
+            let at = self.root.join(at);
             let ready = at.parent().unwrap().join(".ready");
             std::fs::write(&ready, text).unwrap();
             std::fs::rename(&ready, at).unwrap();
-        };
-        let changed = |path: &str| Some(json!({ "type": "changed", "path": path }));
+        }
+    }
+
+    #[cfg_attr(
+        not(target_os = "macos"),
+        ignore = "macOS の見張り（FSEvents）はパスを見るが、Linux の見張り（inotify）はファイルの実体を見るので、消えて作り直された物には気づかない"
+    )]
+    #[tokio::test]
+    async fn 見張っている場所が消えて作り直されても_見張りを残して気づく() {
+        let mut phone = Watching::start().await;
+        let root = phone.root.clone();
+        phone.watch("src/a.txt", 1).await;
         // 親フォルダごと消える（ブランチの切り替え）: 消えたことを知らせ、見張る場所が解けない間も見張りを残す。
         // 名前の付け替えで一度に外す（消している途中の、まだ親がある様子で知らせを受けないように）
         std::fs::rename(root.join("src"), root.join("src.old")).unwrap();
         std::fs::remove_dir_all(root.join("src.old")).unwrap();
-        assert_eq!(next_text(&mut stream).await, changed("src/a.txt"));
+        phone.changed("src/a.txt").await;
         // 作り直される: 残した見張りで気づき、そのあとの書き換えにも気づく
         std::fs::create_dir(root.join("src")).unwrap();
-        put(&root.join("src/a.txt"), "2");
-        assert_eq!(next_text(&mut stream).await, changed("src/a.txt"));
-        put(&root.join("src/a.txt"), "33");
-        assert_eq!(next_text(&mut stream).await, changed("src/a.txt"));
+        phone.put("src/a.txt", "2");
+        phone.changed("src/a.txt").await;
+        phone.put("src/a.txt", "33");
+        phone.changed("src/a.txt").await;
         // リンクの行き先が消されてから作り直される（消して書く保存・git）: 見張りを残して、作り直されたあとも気づく
-        watch(&mut stream, "l.txt", 2).await;
+        phone.watch("l.txt", 2).await;
         std::fs::remove_file(root.join("real/t.txt")).unwrap();
-        assert_eq!(next_text(&mut stream).await, changed("l.txt"));
-        put(&root.join("real/t.txt"), "2");
-        assert_eq!(next_text(&mut stream).await, changed("l.txt"));
-        put(&root.join("real/t.txt"), "33");
-        assert_eq!(next_text(&mut stream).await, changed("l.txt"));
+        phone.changed("l.txt").await;
+        phone.put("real/t.txt", "2");
+        phone.changed("l.txt").await;
+        phone.put("real/t.txt", "33");
+        phone.changed("l.txt").await;
+    }
+
+    #[tokio::test]
+    async fn まだ無いファイルを開いても_親ごと作られたらすぐ気づき_そのあとの書き換えにも気づく() {
+        let mut phone = Watching::start().await;
+        let root = phone.root.clone();
         // まだ無いファイルを、親ごと無いまま開く（ブランチの切り替え中に開いた・ツールの行から消えたファイル）: 作業フォルダの
         // 中なので、いちばん近くにある親フォルダを代わりに見て、親とファイルが作られたらすぐ気づき、そのあとの書き換えにも
         // 気づく（付け直しの間を待たない）
-        watch(&mut stream, "new/deep/b.txt", 3).await;
+        phone.watch("new/deep/b.txt", 1).await;
         std::fs::create_dir_all(root.join("new/deep")).unwrap();
-        put(&root.join("new/deep/b.txt"), "1");
-        assert_eq!(next_text(&mut stream).await, changed("new/deep/b.txt"));
-        put(&root.join("new/deep/b.txt"), "22");
-        assert_eq!(next_text(&mut stream).await, changed("new/deep/b.txt"));
+        phone.put("new/deep/b.txt", "1");
+        phone.changed("new/deep/b.txt").await;
+        phone.put("new/deep/b.txt", "22");
+        phone.changed("new/deep/b.txt").await;
     }
 
     #[test]
@@ -4846,7 +4894,7 @@ mod tests {
         assert_eq!(discarded["ok"], true, "{discarded}");
         assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "一\n");
         let mut commands = Vec::new();
-        for _ in 0..50 {
+        for _ in crate::test_wait::tries() {
             commands = app.take_commands();
             if !commands.is_empty() {
                 break;
@@ -4922,7 +4970,7 @@ mod tests {
         drop(stream);
         // 前の接続の遅いプッシュ（作業ツリーを変えないので知らせは無い）が順に終わってから、プルが動く
         let mut commands = Vec::new();
-        for _ in 0..1000 {
+        for _ in crate::test_wait::tries() {
             commands = app.take_commands();
             if !commands.is_empty() {
                 break;
@@ -5006,6 +5054,17 @@ mod tests {
             (Some(0), Some(0))
         );
         assert_eq!(first["cols"], crate::terminal::NEW_COLS);
+        // シェルが入力を待つ印（プロンプト）を出してから打つ。先に打つと、印が出力の行の頭に付いて、待っている行と違う物になる
+        let mut prompt = first.clone();
+        while prompt["type"] != "term_screen"
+            || prompt["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|line| term_line_text(line).trim().is_empty())
+        {
+            prompt = next_text(&mut stream).await.expect("プロンプトが出ない");
+        }
         // 打つと、出力が続きとして届く（頼みの番号は `id`、打つターミナルは `terminal`）
         stream
             .send(say(json!({
@@ -5202,7 +5261,7 @@ mod tests {
         };
         let mut stream = connect().await;
         // `open` が届いて Mac の画面が場所を作るまで、失敗の返事も出さない
-        for _ in 0..100 {
+        for _ in crate::test_wait::tries() {
             if !app.opened_places().is_empty() {
                 break;
             }
@@ -6802,7 +6861,7 @@ mod tests {
         assert_eq!(viewing.devices_on("a1"), [device.clone()].into());
         // 切れたら控えも消す
         drop(stream);
-        for _ in 0..50 {
+        for _ in crate::test_wait::tries() {
             if viewing.devices_on("a1").is_empty() {
                 break;
             }

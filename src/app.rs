@@ -36038,12 +36038,12 @@ mod tests {
         std::fs::write(&project, "{}").unwrap();
         let mut app = empty_app(false, dir.path());
         let ctx = egui::Context::default();
-        // 裏で読むので、届くまで（最大 5 秒）同じ時刻で聞き直す。
+        // 裏で読むので、届くまで同じ時刻で聞き直す。
         let settle = |app: &mut TanacodeApp, now: f64, want: usize| {
             let started = std::time::Instant::now();
             loop {
                 let files = app.claude_settings_files(&ctx, now);
-                if files.len() == want || started.elapsed() > std::time::Duration::from_secs(5) {
+                if files.len() == want || started.elapsed() > crate::test_wait::LIMIT {
                     return files;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -39706,7 +39706,7 @@ mod tests {
             }
             let (env, _) = app.launch_env(index, folder.clone(), &connection, model, None, "");
             let task = app.rt.spawn(runtime::connect_mcp(env, "agent".to_owned()));
-            for _ in 0..1000 {
+            for _ in crate::test_wait::tries() {
                 app.handle_events(0.0);
                 if task.is_finished() {
                     break;
@@ -40988,7 +40988,7 @@ mod tests {
         harness.run_steps(1);
         harness.key_press(egui::Key::Enter);
         harness.run_steps(1);
-        let opened = (0..200).any(|_| {
+        let opened = crate::test_wait::tries().any(|_| {
             std::thread::sleep(std::time::Duration::from_millis(10));
             handle.block_on(browsers.page_url(&person)) == "http://localhost:3000/"
         });
@@ -41000,7 +41000,7 @@ mod tests {
             "browser_navigate",
             &serde_json::json!({ "url": "http://localhost:4000/" }),
         ));
-        let listed = (0..100).any(|_| {
+        let listed = crate::test_wait::tries().any(|_| {
             harness.run_steps(1);
             std::thread::sleep(std::time::Duration::from_millis(10));
             let tab = |name: &str| {
@@ -41015,7 +41015,7 @@ mod tests {
         harness
             .get_by_role_and_label(egui::accesskit::Role::Tab, "@claude")
             .click();
-        let shown = (0..100).any(|_| {
+        let shown = crate::test_wait::tries().any(|_| {
             harness.run_steps(1);
             std::thread::sleep(std::time::Duration::from_millis(10));
             harness
@@ -41485,10 +41485,10 @@ mod tests {
         harness.run_steps(2);
         harness.get_by_role(Role::TextInput).type_text("needle");
         // 打つのが止まってから探すので、少し待つ。
-        for _ in 0..60 {
+        crate::test_wait::until("検索の結果", || {
             harness.step();
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+            harness.query_by_label_contains("needle").is_some()
+        });
         harness.run_steps(2);
         harness.get_by_label_contains("needle").click();
         harness.run_steps(3);
@@ -42034,10 +42034,10 @@ mod tests {
                 ]}),
             ))
         });
-        for _ in 0..60 {
+        crate::test_wait::until("案内の始まり", || {
             harness.step();
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+            call.is_finished()
+        });
         let result = call.join().unwrap();
         assert!(result.content.contains("Opened 1/2"), "{}", result.content);
         assert_eq!(harness.state().tab, WorkbenchTab::Editor);
@@ -42112,10 +42112,11 @@ mod tests {
         let mut app = empty_app(false, dir.path());
         app.tab = WorkbenchTab::Scm;
         let mut harness = harness(app);
-        for _ in 0..100 {
+        crate::test_wait::until("変更の一覧", || {
             harness.step();
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+            harness.query_by_label("Fetch").is_some()
+        });
+        harness.run_steps(2);
         // ステータスバーにも同じ名前があるので、上にある（パネルの）ものを取る。
         let button = harness
             .get_all_by_label(branch)
@@ -42147,10 +42148,10 @@ mod tests {
         let mut harness = harness(app);
         harness.run_steps(2);
         harness.get_by_role(Role::TextInput).type_text("needle");
-        for _ in 0..60 {
+        crate::test_wait::until("検索の結果", || {
             harness.step();
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+            harness.query_by_label_contains("needle").is_some()
+        });
         harness.run_steps(3);
         // 行は列の既定の幅（280）に収まり、列は中身に合わせて最大（520）まで広がらない。
         let row = harness.get_by_label_contains("needle").rect();
@@ -42172,20 +42173,20 @@ mod tests {
         let mut app = empty_app(false, dir.path());
         app.tab = WorkbenchTab::Scm;
         let mut harness = harness(app);
-        let wait = |harness: &mut egui_kittest::Harness<'_, TanacodeApp>| {
-            for _ in 0..100 {
+        let wait = |harness: &mut egui_kittest::Harness<'_, TanacodeApp>, label: &str| {
+            crate::test_wait::until(label, || {
                 harness.step();
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
+                harness.query_by_label(label).is_some()
+            });
         };
-        wait(&mut harness);
+        wait(&mut harness, "added.txt");
         // 行の操作は乗せたときだけ出る。
         harness.get_by_label("added.txt").hover();
         harness.run_steps(2);
         harness
             .get_by_role_and_label(Role::Button, "Stage changes")
             .click();
-        wait(&mut harness);
+        wait(&mut harness, "Staged Changes  1");
         let entries = crate::git::status(dir.path()).unwrap();
         assert!(
             entries
@@ -42229,7 +42230,7 @@ mod tests {
         // ボタンは日本語でない応答にだけ付く。
         assert_eq!(button(&harness), 1);
         harness.get_by_role_and_label(Role::Button, tip).click();
-        for _ in 0..50 {
+        for _ in crate::test_wait::tries() {
             harness.run_steps(1);
             if harness.query_by_label("誤字を直しました").is_some() {
                 break;
@@ -42282,7 +42283,7 @@ mod tests {
         // 自動で訳すと、本文の代わりに訳を出し、「原文を見る」で戻せる。
         harness.state_mut().settings.auto_translate = true;
         harness.state_mut().translations.get_mut().set_auto(true);
-        for _ in 0..50 {
+        for _ in crate::test_wait::tries() {
             harness.run_steps(1);
             if harness.query_by_label("投稿を訳しました").is_some() {
                 break;
@@ -46611,7 +46612,7 @@ mod tests {
 
     /// 投稿のパスの確かめ（裏の糸）が終わるまで描く。
     fn settle_paths(harness: &mut Harness<'static, TanacodeApp>) {
-        let limit = std::time::Instant::now() + Duration::from_secs(10);
+        let limit = std::time::Instant::now() + crate::test_wait::LIMIT;
         harness.run_steps(2);
         while !harness.state().post_files.borrow().idle() {
             assert!(
@@ -46807,7 +46808,7 @@ mod tests {
             .state_mut()
             .scm
             .discard_for_test(&ctx, &root, "src/new.rs");
-        let limit = std::time::Instant::now() + Duration::from_secs(10);
+        let limit = std::time::Instant::now() + crate::test_wait::LIMIT;
         while linked(&mut harness) != [new.clone()] {
             assert!(std::time::Instant::now() < limit, "リンクに戻らない");
             std::thread::sleep(Duration::from_millis(5));
@@ -47856,7 +47857,7 @@ mod tests {
         let mut harness = harness(app);
         harness.run_steps(1);
         // 探している間は結果が無く、届いたら出す（時刻ではなく、届くまで描き直して待つ）
-        for _ in 0..200 {
+        for _ in crate::test_wait::tries() {
             if harness.state().post_search.hits.is_some() {
                 break;
             }
@@ -51571,7 +51572,7 @@ mod tests {
         // 裏の糸で読み終わるのを待つ（読み終わると描き直しを頼まれる）。
         let ready = |harness: &mut Harness<'_, TanacodeApp>,
                      done: &dyn Fn(&TanacodeApp) -> bool| {
-            for _ in 0..500 {
+            for _ in crate::test_wait::tries() {
                 harness.run_steps(1);
                 if done(harness.state()) {
                     return;
@@ -51635,7 +51636,7 @@ mod tests {
         let channel = app.channels[0].id.clone();
         let mut harness = harness(app);
         let wait = |harness: &mut Harness<'_, TanacodeApp>, done: &dyn Fn(&TanacodeApp) -> bool| {
-            for _ in 0..1000 {
+            for _ in crate::test_wait::tries() {
                 harness.run_steps(1);
                 if done(harness.state()) {
                     return;
@@ -53533,6 +53534,13 @@ mod tests {
             // 押すまでの間に消えたら、開かずに知らせる。
             let spot = hand_spots(&mut harness, "src/main.rs:1")[0];
             harness.state_mut().editor.close_all();
+            if place == "一対一" {
+                // 1 対 1 は 3 秒ごとに確かめ直し、無いファイルはリンクでなくなる。ここで見たいのは確かめ直す前の
+                // 一押しなので、確かめたばかりにする（画面ができるまでのコマ数は、裏の糸の速さで変わる）。
+                let now = harness.ctx.input(|input| input.time);
+                let (_, checked_at) = harness.state_mut().agents[0].file_links.as_mut().unwrap();
+                *checked_at = now;
+            }
             std::fs::remove_file(&path).unwrap();
             click_at(&mut harness, spot);
             let app = harness.state();
@@ -53542,6 +53550,11 @@ mod tests {
                 texts.iter().any(|toast| toast.contains("main.rs")),
                 "{place} {texts:?}"
             );
+            if place == "一対一" {
+                // 確かめ直したら、もうリンクではない。
+                harness.run_steps(13);
+                assert!(hand_spots(&mut harness, "src/main.rs:1").is_empty());
+            }
         }
     }
 
@@ -55381,7 +55394,7 @@ mod tests {
                     .get_mut()
                     .toggle(body, &ctx);
             }
-            for _ in 0..100 {
+            for _ in crate::test_wait::tries() {
                 harness.run_steps(2);
                 if harness.query_all_by_value(TRANSLATED).next().is_some() {
                     break;
@@ -61441,7 +61454,7 @@ mod tests {
         let mut app = open_store(dir.path(), data.path());
         app.invite_new_agent(0, None, Some("coder".to_owned()));
         let wait = |app: &mut TanacodeApp| {
-            for _ in 0..200 {
+            for _ in crate::test_wait::tries() {
                 app.finish_worktree_prepares();
                 app.finish_worktree_cleanups();
                 if app.preparing_worktrees.is_empty() && app.cleaning_worktrees.is_empty() {
@@ -61635,7 +61648,7 @@ mod tests {
         let row = shown["items"][0]["row"].clone();
         let ask = json!({ "kind": "talk_translate", "agent": key, "row": row, "retry": false });
         assert_eq!(phone_screen(&mut app, ask.clone())["state"], "loading");
-        for _ in 0..100 {
+        for _ in crate::test_wait::tries() {
             app.poll_translations();
             let value = phone_screen(&mut app, ask.clone());
             if value["state"] == "ready" {
@@ -63063,7 +63076,7 @@ mod tests {
         let mut app = open_store(dir.path(), data.path());
         app.invite_new_agent(0, None, Some("coder".to_owned()));
         // 作ったときの node_modules の用意が終わるのを待つ（用意している間は片付けない）。
-        for _ in 0..200 {
+        for _ in crate::test_wait::tries() {
             app.finish_worktree_prepares();
             if app.preparing_worktrees.is_empty() {
                 break;
@@ -63091,7 +63104,7 @@ mod tests {
         harness.get_by_label(&cleanup).click();
         harness.run_steps(2);
         // 片付けは裏で動く（画面を止めない）。終わるまで描く。
-        for _ in 0..200 {
+        for _ in crate::test_wait::tries() {
             if harness.state().cleaning_worktrees.is_empty() {
                 break;
             }
@@ -63235,7 +63248,7 @@ mod tests {
         app.invite_new_agent(0, None, None);
         let key = app.agents[1].key.clone();
         let path = app.agents[1].workspace.clone().unwrap();
-        for _ in 0..200 {
+        for _ in crate::test_wait::tries() {
             app.finish_worktree_prepares();
             if app.preparing_worktrees.is_empty() {
                 break;
@@ -63330,7 +63343,7 @@ mod tests {
         let path = app.agents[1].workspace.clone().unwrap();
         // 作ったときの用意が終わるのを待つ。
         let wait = |app: &mut TanacodeApp| {
-            for _ in 0..200 {
+            for _ in crate::test_wait::tries() {
                 app.finish_worktree_prepares();
                 if app.preparing_worktrees.is_empty() {
                     return;
@@ -63560,7 +63573,7 @@ mod tests {
         assert_ne!(folder, worktree);
         assert!(app.in_own_worktree(1));
         // 作ったときの worktree の用意が終わるのを待つ（用意の途中は交代できない）。
-        for _ in 0..200 {
+        for _ in crate::test_wait::tries() {
             app.finish_worktree_prepares();
             if app.preparing_worktrees.is_empty() {
                 break;
@@ -65808,14 +65821,12 @@ mod tests {
         std::fs::write(dir.join(format!("{id}.jsonl")), text.join("\n")).unwrap();
     }
 
-    /// 裏の糸の結果が届くまで（最大 5 秒）受け取り直します。
+    /// 裏の糸の結果が届くまで受け取り直します。
     fn settle_import(app: &mut TanacodeApp, done: impl Fn(&TanacodeApp) -> bool) {
-        let started = std::time::Instant::now();
-        while !done(app) && started.elapsed() < std::time::Duration::from_secs(5) {
-            std::thread::sleep(std::time::Duration::from_millis(10));
+        crate::test_wait::until("取り込みの結果が届く", || {
             app.finish_imports();
-        }
-        assert!(done(app), "取り込みの結果が届かない");
+            done(app)
+        });
     }
 
     #[test]
@@ -67858,26 +67869,21 @@ mod tests {
         app.create_channel_with(&draft).unwrap()
     }
 
-    /// 裏で消しているチャンネルが無くなるまで、結果を受け取ります（最大 5 秒）。
+    /// 裏で消しているチャンネルが無くなるまで、結果を受け取ります。
     fn settle_deletes(app: &mut TanacodeApp) {
-        let started = std::time::Instant::now();
-        while !app.deleting.is_empty() && started.elapsed() < Duration::from_secs(5) {
-            std::thread::sleep(Duration::from_millis(10));
+        crate::test_wait::until("裏の削除が終わる", || {
             app.finish_archive_deletes();
-        }
-        assert!(app.deleting.is_empty(), "裏の削除が終わらない");
+            app.deleting.is_empty()
+        });
     }
 
-    /// 設定の画面の見通しを、裏の数え直しが届くまで待って返します（最大 5 秒）。
+    /// 設定の画面の見通しを、裏の数え直しが届くまで待って返します。
     fn settle_preview(app: &mut TanacodeApp, now: f64) -> crate::archive_retention::Preview {
-        let started = std::time::Instant::now();
-        loop {
-            let preview = app.prune_preview(now);
-            if app.prune_preview.loading.is_none() || started.elapsed() > Duration::from_secs(5) {
-                return preview;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        crate::test_wait::until("裏の数え直しが届く", || {
+            app.prune_preview(now);
+            app.prune_preview.loading.is_none()
+        });
+        app.prune_preview(now)
     }
 
     #[test]
@@ -69062,7 +69068,7 @@ mod tests {
         let auth = app.remote_auth.clone();
         let mut harness = harness(app);
         let listening = format!("Listening on 127.0.0.1:{port}.");
-        for _ in 0..100 {
+        for _ in crate::test_wait::tries() {
             harness.run_steps(1);
             if harness.query_by_label(&listening).is_some() {
                 break;
@@ -69407,7 +69413,7 @@ mod tests {
                 .await
         });
         let mut harness = harness(app);
-        for _ in 0..50 {
+        for _ in crate::test_wait::tries() {
             harness.state_mut().handle_events(0.0);
             if harness.state().agent().browser_ask.is_some() {
                 break;
@@ -69483,19 +69489,25 @@ mod tests {
                 refusal,
             })
         };
-        let shown = |refusal| {
+        let shown = |refusal: Option<crate::store::SendRefusal>| {
+            let refused = refusal.is_some();
             let mut app = empty_app(false, dir.path());
             let index = app.current();
             app.agents[index].items.push(card(refusal));
             app.select_agent(index);
             let mut harness = harness(app);
-            // 絵は裏で読むので、読み終わるまで何回か描く
-            for _ in 0..200 {
-                harness.run_steps(1);
-                if harness.query_all_by_label("shot.png").count() > 1 {
-                    break;
+            if refused {
+                // 出ないことを見るので、出るまでは待てない。何回か描いて、読み始めもしないことを確かめる
+                for _ in 0..50 {
+                    harness.run_steps(1);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
                 }
-                std::thread::sleep(std::time::Duration::from_millis(5));
+            } else {
+                // 絵は裏で読むので、読み終わるまで描く
+                crate::test_wait::until("絵", || {
+                    harness.run_steps(1);
+                    harness.query_all_by_label("shot.png").count() > 1
+                });
             }
             let labels = harness.query_all_by_label("shot.png").count();
             let decoded = harness.state().sent_file_textures.borrow().len();

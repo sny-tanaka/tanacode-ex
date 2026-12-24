@@ -1458,12 +1458,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let terminals = Terminals::default();
         let id = terminals.open("ch", dir.path(), 24, 80).unwrap();
-        // しばらく入力を読まず、そのあと全部読み捨てるプログラムにする（行の長さの上限と打ち返しを外す）
+        // 印（go）が置かれるまで入力を読まず、そのあと全部読み捨てるプログラムにする（行の長さの上限と打ち返しを外す）
         terminals.write(
             &id,
-            b"exec sh -c 'stty raw -echo; sleep 2; exec cat >/dev/null'\r",
+            b"exec sh -c 'stty raw -echo; echo READY$((1+1)); while [ ! -f go ]; do sleep 0.05; done; exec cat >/dev/null'\r",
         );
-        std::thread::sleep(Duration::from_millis(500));
+        shows(&terminals, &id, "READY2");
         let chunk = vec![b'x'; MAX_PENDING_INPUT / 4 * 3];
         assert_eq!(terminals.write_limited(&id, &chunk), Ok(()));
         // 積んだ量と合わせて上限を超えるので断る（積まない）
@@ -1476,15 +1476,8 @@ mod tests {
         terminals.write(&id, &chunk);
         assert!(terminals.pending(&id).unwrap() > MAX_PENDING_INPUT);
         // 読まれて書けたら減り、また受ける
-        let mut drained = false;
-        for _ in 0..400 {
-            if terminals.pending(&id) == Some(0) {
-                drained = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert!(drained, "書けても減らない");
+        std::fs::write(dir.path().join("go"), "").unwrap();
+        drained(&terminals, &id);
         // 列が空なら、上限より大きな 1 件（大きな貼り付け）も受ける
         let paste = vec![b'y'; MAX_PENDING_INPUT + 1];
         assert_eq!(terminals.write_limited(&id, &paste), Ok(()));
@@ -1495,15 +1488,22 @@ mod tests {
         terminals.close(&id);
     }
 
-    /// まだ書けていない量が 0 に戻るまで待つ（戻ったら `true`）。
-    fn drained(terminals: &Terminals, id: &str) -> bool {
-        for _ in 0..200 {
-            if terminals.pending(id) == Some(0) {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        false
+    /// まだ書けていない量が 0 に戻るまで待つ。
+    #[track_caller]
+    fn drained(terminals: &Terminals, id: &str) {
+        crate::test_wait::until("書けていない量が 0 に戻る", || {
+            terminals.pending(id) == Some(0)
+        });
+    }
+
+    /// 画面に `text` が出るまで待つ。
+    #[track_caller]
+    fn shows(terminals: &Terminals, id: &str, text: &str) {
+        crate::test_wait::until(text, || {
+            terminals.with(id, |terminal| {
+                terminal.parser.screen().contents().contains(text)
+            }) == Some(true)
+        });
     }
 
     #[test]
@@ -1512,22 +1512,16 @@ mod tests {
         let terminals = Terminals::default();
         let id = terminals.open("ch", dir.path(), 24, 80).unwrap();
         terminals.write(&id, b"exit\r");
-        let mut exited = false;
-        for _ in 0..200 {
-            if terminals.with(&id, |terminal| !terminal.running()) == Some(true) {
-                exited = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        assert!(exited, "シェルが閉じない");
+        crate::test_wait::until("シェルが閉じる", || {
+            terminals.with(&id, |terminal| !terminal.running()) == Some(true)
+        });
         // 閉じたあとの書き込みは書けない。続けて積んだ分（書き込みの糸が書けなくなったとき、まだ列に残っている分）も
         // 書けていない量から減り、また受ける（busy で断り続けない）
         for _ in 0..3 {
             for _ in 0..8 {
                 terminals.write(&id, &[b'z'; 64 * 1024]);
             }
-            assert!(drained(&terminals, &id), "書けなくなった分が減らない");
+            drained(&terminals, &id);
             assert_eq!(
                 terminals.write_limited(&id, &vec![b'z'; MAX_PENDING_INPUT / 2]),
                 Ok(())
@@ -1546,17 +1540,7 @@ mod tests {
             &id,
             b"exec sh -c 'stty raw -echo; echo READY$((1+1)); exec sleep 60'\r",
         );
-        let mut ready = false;
-        for _ in 0..400 {
-            ready = terminals.with(&id, |terminal| {
-                terminal.parser.screen().contents().contains("READY2")
-            }) == Some(true);
-            if ready {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        assert!(ready, "プログラムが動き出さない");
+        shows(&terminals, &id, "READY2");
         // pty の受け口より大きく打っても、打つ側は書けるのを待たずに戻る（書くのはターミナルの書き込みの糸）。
         // かかった時間でなく、戻ったときの様子で見る（遅い Mac でも同じ）。打つ側が書けるまで待つ作りなら、戻るのは
         // プログラムが終わったあとか、全部書けたあとになる。
@@ -1784,6 +1768,13 @@ mod tests {
                 .await
                 .is_err()
         );
+        // シェルが入力を待つ印を出してから打つ（ツールは、出力が 0.5 秒止まったら返すので、混んでいてシェルの起動がそれより
+        // 遅いと、出力の前に返る）
+        crate::test_wait::until("プロンプト", || {
+            terminals.with(&id, |terminal| {
+                !terminal.parser.screen().contents().trim().is_empty()
+            }) == Some(true)
+        });
         let output = terminals
             .call(
                 "agent-1",

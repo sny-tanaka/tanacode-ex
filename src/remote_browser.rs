@@ -1189,7 +1189,7 @@ mod tests {
         assert_eq!(mirror.ack_at, Some(now + Duration::from_secs(1)));
         mirror.ack();
         assert_eq!(mirror.ack_at, None);
-        for _ in 0..50 {
+        for _ in crate::test_wait::tries() {
             if !calls(&log, "Page.screencastFrameAck").is_empty() {
                 break;
             }
@@ -1207,7 +1207,7 @@ mod tests {
         };
         assert_eq!(mirror.frame(&other, now), None);
         drop(mirror);
-        for _ in 0..50 {
+        for _ in crate::test_wait::tries() {
             if !calls(&log, "Page.stopScreencast").is_empty() {
                 break;
             }
@@ -1306,7 +1306,7 @@ mod tests {
     }
 
     async fn wait_for(log: &Arc<Mutex<Vec<Value>>>, method: &str, count: usize) {
-        for _ in 0..100 {
+        for _ in crate::test_wait::tries() {
             if calls(log, method).len() >= count {
                 return;
             }
@@ -1333,20 +1333,21 @@ mod tests {
             .collect()
     }
 
-    /// タブの列が空になるのを待つ（積んだ頼みを送り終えるまで）。
-    async fn settle(registry: &Registry) {
-        for _ in 0..100 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            let state = lock(&registry.state);
-            if state
-                .lanes
-                .values()
-                .all(|lane| lane.is_closed() || state.owners.is_empty())
+    /// 積んだ頼みを送り終えるまで待つ。列は積んだ順に 1 つずつ送るので、何もしない頼み（タブが見つからない）を最後に積み、
+    /// その返事を待つ。持ち主がいなければ、列が閉じるのも待つ。
+    async fn settle(registry: &Arc<Registry>) {
+        let last = registry.start("T1".into(), OPTIONS, Box::pin(std::future::ready(None)));
+        assert!(last.finish().await.is_none());
+        for _ in crate::test_wait::tries() {
             {
-                break;
+                let state = lock(&registry.state);
+                if !state.owners.is_empty() || state.lanes.is_empty() {
+                    return;
+                }
             }
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        panic!("持ち主がいないのに、タブの列が閉じない");
     }
 
     #[tokio::test]
@@ -1475,7 +1476,7 @@ mod tests {
         mirror.last_frame = Some(99);
         mirror.recover();
         assert_eq!(
-            next_trouble(&mut mirror, Duration::from_secs(2)).await,
+            next_trouble(&mut mirror, crate::test_wait::LIMIT).await,
             Some(Trouble::Gone)
         );
     }
@@ -1501,7 +1502,8 @@ mod tests {
         let stuck = registry.start("T1".into(), OPTIONS, Box::pin(std::future::pending()));
         let begun = Instant::now();
         assert!(stuck.finish().await.is_none());
-        assert!(begun.elapsed() < FIND_TIMEOUT + Duration::from_secs(1));
+        // 諦めずに待ち続けるのとは、上限で見分ける（混んでいると、諦めたあと動くまでに時間がかかる）。
+        assert!(begun.elapsed() < crate::test_wait::LIMIT);
         // 前の映しは続き、手放すと止まる（列は待たされたままにならない）
         assert!(before.owned());
         drop(before);
@@ -1549,7 +1551,7 @@ mod tests {
         let (from_app, to_fake) = std::io::pipe().unwrap();
         drop((to_app, from_app));
         let cdp = Cdp::over(from_fake, to_fake);
-        for _ in 0..100 {
+        for _ in crate::test_wait::tries() {
             if cdp.is_closed() {
                 break;
             }

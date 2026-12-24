@@ -437,17 +437,39 @@ mod tests {
         assert_eq!(screen_message("t", Some(&same), &same), None);
     }
 
-    /// ターミナルの中身に、条件に合う行が出るまで待つ（出たら `true`）。
-    fn wait_for(terminals: &Terminals, id: &str, found: impl Fn(&str) -> bool) -> bool {
-        for _ in 0..200 {
-            if screen(terminals, "ch", id)
+    /// ターミナルの中身に、条件に合う行が出るまで待つ。
+    #[track_caller]
+    fn wait_for(terminals: &Terminals, id: &str, what: &str, found: impl Fn(&str) -> bool) {
+        crate::test_wait::until(what, || {
+            screen(terminals, "ch", id)
                 .is_some_and(|screen| screen.lines.iter().any(|line| found(&line.text())))
-            {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        false
+        });
+    }
+
+    /// 画面の行（字だけ）。
+    fn shown(terminals: &Terminals, id: &str) -> Vec<String> {
+        screen(terminals, "ch", id)
+            .map(|screen| {
+                screen
+                    .lines
+                    .iter()
+                    .map(terminal::StyledLine::text)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// `after` 行より下に、シェルが入力を待つ印（プロンプト）だけの行が出るまで待ち、その印と画面の行の数を返す。
+    #[track_caller]
+    fn wait_prompt(terminals: &Terminals, id: &str, mark: &str, after: usize) -> (String, usize) {
+        let mut found = (String::new(), 0);
+        crate::test_wait::until("プロンプト", || {
+            let lines = shown(terminals, id);
+            let last = lines.last().map(|line| line.trim().to_owned());
+            found = (last.unwrap_or_default(), lines.len());
+            lines.len() > after && !found.0.is_empty() && (mark.is_empty() || found.0 == mark)
+        });
+        found
     }
 
     fn places(dir: &std::path::Path) -> TerminalPlaces {
@@ -514,15 +536,16 @@ mod tests {
             ask("term_open", json!({ "place": 0 })),
             Err(Failure::BadRequest)
         );
+        // シェルが入力を待つ印（プロンプト）を出してから打つ。先に打つと、印が出力の行の頭に付いて `# remote-42` になる
+        let (mark, _) = wait_prompt(&terminals, &id, "", 0);
         ask(
             "term_write",
             json!({ "terminal": id, "data": "echo remote-$((40+2))", "enter": true }),
         )
         .unwrap();
-        assert!(
-            wait_for(&terminals, &id, |line| line.trim() == "remote-42"),
-            "打った字の出力が画面に出ない"
-        );
+        wait_for(&terminals, &id, "打った字の出力", |line| {
+            line.trim() == "remote-42"
+        });
         // スマホからの字は長さの上限も制御文字の取り除きも無い（tanacode と同じ）。Ctrl+U（行を消す）がそのまま届く
         let long = "x".repeat(terminal::TYPE_MAX_CHARS + 10);
         ask("term_write", json!({ "terminal": id, "data": long })).unwrap();
@@ -531,21 +554,32 @@ mod tests {
             json!({ "terminal": id, "data": "\u{15}echo cleared", "enter": true }),
         )
         .unwrap();
-        assert!(wait_for(&terminals, &id, |line| line.trim() == "cleared"));
+        wait_for(&terminals, &id, "行を消したあとの出力", |line| {
+            line.trim() == "cleared"
+        });
+        let (_, rows) = wait_prompt(&terminals, &id, &mark, 0);
         // 補助キー（エージェントのツールと同じ表のバイト）と、知らないキー
         ask("term_write", json!({ "terminal": id, "key": "ctrl-c" })).unwrap();
+        // 止める知らせを受けたシェルは、そのとき届いていた字を捨てる。次の印が出てから打つ
+        wait_prompt(&terminals, &id, &mark, rows);
         ask("term_write", json!({ "terminal": id, "key": "left" })).unwrap();
         assert_eq!(
             ask("term_write", json!({ "terminal": id, "key": "f13" })),
             Err(Failure::BadRequest)
         );
         // 入力を読まないプログラムの前で書けていない量が上限を超えると、スマホからの書き込みは busy で断る
+        // （前の ← は、行を編集しない sh では字として行に残るので、行を消してから打つ）
         ask(
             "term_write",
-            json!({ "terminal": id, "data": "exec sleep 30", "enter": true }),
+            json!({ "terminal": id, "data": "\u{15}exec sh -c 'echo READY$((1+1)); exec sleep 60'", "enter": true }),
         )
         .unwrap();
-        std::thread::sleep(Duration::from_millis(300));
+        wait_for(
+            &terminals,
+            &id,
+            "入力を読まないプログラム",
+            |line| line.trim() == "READY2",
+        );
         let big = "y".repeat(terminal::MAX_PENDING_INPUT / 4 * 3);
         ask("term_write", json!({ "terminal": id, "data": big })).unwrap();
         assert_eq!(

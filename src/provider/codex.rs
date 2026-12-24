@@ -1457,11 +1457,11 @@ mod tests {
     async fn 会話の_id_は分かった時点で控え_ターンの途中で止めても残る() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        // 会話が始まったことだけを知らせ、あとは応答を書いている（眠っている）CLI のふり。
+        // 会話が始まったことと、そのあとの出来事を 1 つ知らせ、あとは応答を書いている（眠っている）CLI のふり。
         let cli = dir.path().join("codex");
         std::fs::write(
             &cli,
-            "#!/bin/sh\ncat > /dev/null\nprintf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"thread-9\"}'\nsleep 30\n",
+            "#!/bin/sh\ncat > /dev/null\nprintf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"thread-9\"}' '{\"type\":\"after.started\"}'\nexec sleep 30\n",
         )
         .unwrap();
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1482,14 +1482,26 @@ mod tests {
             effort: None,
             handover: &Handover::default(),
         };
-        let (tx, _rx) = crate::wake::channel();
+        let (tx, rx) = crate::wake::channel();
         let mut history = Vec::new();
         let mut slot = None;
         // ターンの終わりを待たずに打ち切る（区切りで止めたのと同じく、途中で手放す）。
         let seen = Seen::default();
         let attempt = job.attempt("hi", None, &mut history, (&tx, &seen), Some(&mut slot));
-        let stopped = tokio::time::timeout(Duration::from_secs(3), attempt).await;
-        assert!(stopped.is_err(), "CLI が先に終わりました");
+        // 会話が始まった次の出来事が画面に届いたら、始まったことは読み終えている。
+        let told = async {
+            for _ in crate::test_wait::tries() {
+                if rx.try_recv().is_ok() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("CLI の出来事が届かない");
+        };
+        tokio::select! {
+            _ = attempt => panic!("CLI が先に終わりました"),
+            () = told => {}
+        }
         assert_eq!(slot.as_deref(), Some("thread-9"));
     }
 

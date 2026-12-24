@@ -81,7 +81,7 @@ const APP_CSS: &str = include_str!("../assets/remote/app.css");
 const APP_SERVICE_WORKER: &str = include_str!("../assets/remote/sw.js");
 
 /// スマホの画面の文言の鍵（ロケールの `remote_app_` の後ろ）。画面のスクリプトでも同じ名前で引く。
-const APP_MESSAGE_KEYS: [&str; 155] = [
+const APP_MESSAGE_KEYS: [&str; 170] = [
     "row_menu",
     "row_copy",
     "row_copied",
@@ -120,7 +120,23 @@ const APP_MESSAGE_KEYS: [&str; 155] = [
     "file_download",
     "file_downloading",
     "lang",
-    "agents_all",
+    // エージェント定義の一覧と編集
+    "defs",
+    "defs_lead",
+    "def_add",
+    "def_new",
+    "def_edit",
+    "def_edit_note",
+    "def_new_note",
+    "def_icon_auto",
+    "def_no_connection",
+    "def_models_failed",
+    "def_models_asleep",
+    "def_models_reload",
+    "def_conflict",
+    "def_overwrite",
+    "def_reopen",
+    "def_gone",
     "search",
     "search_hint",
     "search_found",
@@ -240,7 +256,8 @@ const APP_MESSAGE_KEYS: [&str; 155] = [
 ];
 
 /// スマホの画面で使うアイコン（画面のスクリプトの中の名前と、Mac と同じ線画）。
-const APP_ICONS: [(&str, Icon); 49] = [
+const APP_ICONS: [(&str, Icon); 50] = [
+    ("user", Icon::User),
     ("search", Icon::Search),
     ("hash", Icon::Hash),
     ("thread", Icon::Thread),
@@ -295,7 +312,20 @@ const APP_ICONS: [(&str, Icon); 49] = [
 const APP_ICON_SIZE: IconSize = IconSize::Medium;
 
 /// スマホの画面で、Mac の画面と同じ文をそのまま使う文言の鍵（ロケールの鍵のまま。画面のスクリプトでも同じ名前で引く）。
-const APP_SHARED_KEYS: [&str; 78] = [
+const APP_SHARED_KEYS: [&str; 90] = [
+    // エージェント定義の欄（Mac の窓と同じ文）
+    "profile_icon",
+    "avatar_template",
+    "agent_profile_name",
+    "picker_connection",
+    "picker_model",
+    "loading_models",
+    "template_pick_model",
+    "effort",
+    "agent_context_size",
+    "context_size_auto",
+    "template_instructions",
+    "save",
     // チャンネル・スレッド・一覧（Mac の一覧と投稿と同じ文）
     "threads",
     "channels",
@@ -1833,6 +1863,14 @@ async fn answer(
         };
         return (reply, None);
     }
+    // エージェント定義の一覧・編集。Mac の画面が確かめて保存し、返事をするまで待つ
+    if crate::remote_app::is_definition_call(kind) {
+        let reply = match answer_definition(shared, message).await {
+            Ok(value) => contents::reply_ok(id, &value),
+            Err(failure) => contents::reply_error(id, failure, None),
+        };
+        return (reply, None);
+    }
     // ファイルの添付（置き場への写し）と、受け取ったファイルの保存
     if let Some(kind) = crate::remote_files::FileCall::from_id(kind) {
         let workspace = message["agent"]
@@ -1972,6 +2010,25 @@ async fn answer_post(
         .link
         .commands
         .send(Command::Post(request))
+        .map_err(|_| Failure::Failed)?;
+    repaint(shared);
+    value.await.map_err(|_| Failure::Failed)
+}
+
+/// エージェント定義の頼みを Mac の画面に渡し、返事を待ちます。
+async fn answer_definition(
+    shared: &Shared,
+    message: &Value,
+) -> Result<Value, crate::remote_contents::Failure> {
+    use crate::remote_app::{Answer, parse_definition_request};
+    use crate::remote_contents::Failure;
+    let mut request = parse_definition_request(message).ok_or(Failure::BadRequest)?;
+    let (sender, value) = tokio::sync::oneshot::channel();
+    request.answer = Answer::to(sender);
+    shared
+        .link
+        .commands
+        .send(Command::Definition(request))
         .map_err(|_| Failure::Failed)?;
     repaint(shared);
     value.await.map_err(|_| Failure::Failed)
@@ -2968,6 +3025,26 @@ mod tests {
         let reply = next_text(&mut stream).await.unwrap();
         assert_eq!(reply["id"], 7);
         assert_eq!(reply["value"]["state"], "done");
+        // エージェント定義の頼みも Mac へ渡り、返事が返る。形の違う頼みは渡さない
+        for call in [
+            json!({ "type": "call", "id": 8, "kind": "def_delete", "agent": null }),
+            json!({ "type": "call", "id": 9, "kind": "def_list", "agent": null }),
+        ] {
+            stream.send(Ws::text(call.to_string())).await.unwrap();
+        }
+        let request = loop {
+            if let Some(Command::Definition(request)) = app.take_commands().pop() {
+                break request;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        };
+        assert_eq!(request.deed, crate::remote_app::DefinitionDeed::List);
+        let refused = next_text(&mut stream).await.unwrap();
+        assert_eq!((&refused["id"], &refused["ok"]), (&json!(8), &json!(false)));
+        request.answer.send(json!({ "definitions": [] }));
+        let reply = next_text(&mut stream).await.unwrap();
+        assert_eq!(reply["id"], 9);
+        assert_eq!(reply["value"]["definitions"], json!([]));
         // 無くなった場所は、無いと出す
         publish(r#"{"f":2}"#, Some(None));
         let gone = next_text(&mut stream).await.unwrap();

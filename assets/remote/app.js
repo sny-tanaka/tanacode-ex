@@ -6,8 +6,8 @@
 // - Cookie のセッションが切れていたら（401）、ログインの画面へ戻す。切れたら少しずつ間をあけてつなぎ直す
 // - 画面はすべて textContent で組む（会話の文を HTML として読まない）。例外はアイコンだけで、待ち受けがページに入れた決まった絵
 //   （`icons.rs` の線画）を innerHTML で入れる。会話やファイルの中身は、決して innerHTML に入れない
-// - どの会話・場所を開いているかは URL のフラグメント（#a=<鍵>）に置く（エージェントの一覧は #v=agents、チャンネルのメンバーは &i=、飛ぶ先の
-//   投稿は &m=<ID>）。ファイルの木は #a=<鍵>&d=<フォルダ>、ファイルは #a=<鍵>&f=<パス>
+// - どの会話・場所を開いているかは URL のフラグメント（#a=<鍵>）に置く（エージェントの一覧は #v=agents、エージェント定義の一覧は #v=defs、
+//   その編集は #v=def&id=<ID>（新しい定義は空）、チャンネルのメンバーは &i=、飛ぶ先の投稿は &m=<ID>）。ファイルの木は #a=<鍵>&d=<フォルダ>、ファイルは #a=<鍵>&f=<パス>
 //   （会話のツールの行から開いたときは &l=<行> を足し、その行に印を付けて送る）
 // - ファイルなどの中身は、開いたときに頼む（{type:'call', id, kind, …} に {type:'reply', id, ok, value|error} が返る）。
 //   本人確認を通ったスマホは本人と同じに扱う（tanacode と同じ）。ファイルは読むだけの状態で開き、「編集」で書ける
@@ -145,6 +145,8 @@
       if (inTerm()) enterTerm();
       // ブラウザの映しは、映すのを頼み直す（映しているのは接続ごと）
       if (inWeb()) enterWeb();
+      // エージェント定義は、切れて届かなかった物を頼み直す（書きかけはそのまま）
+      if (inDefs()) enterDefs();
       // プッシュ通知の購読を Mac に送り直す（画面を開いたあと、はじめてつながったとき）
       syncPush();
       // 切れている間にためた依頼と、送り終えていない添付を送る
@@ -263,7 +265,9 @@
   const inWeb = () => route().has('w');
   // チャンネルのメンバーの画面。#a=<場所の鍵>&i=
   const inInfo = () => route().has('i');
-  const inPanel = () => inFiles() || inScm() || inTerm() || inWeb() || inInfo();
+  // エージェント定義の一覧と編集の画面
+  const inDefs = () => ['defs', 'def'].includes(route().get('v'));
+  const inPanel = () => inFiles() || inScm() || inTerm() || inWeb() || inInfo() || inDefs();
   // 上から読む画面（一覧）か。会話と違い、一番下に付けず、戻ったら前に見ていた所を出す
   const readsDown = () => !opened() || isView(opened());
   // 画面の中の移動は pushState で行い、履歴に何番目かを持たせる（書きかけを聞いて「やめる」を選んだとき、
@@ -414,18 +418,36 @@
     return node;
   }
   function channelRow(channel) {
-    return listRow({ lead: icon('hash'), name: channel.name, strong: channel.unread, count: channel.mentions, to: { a: channel.key }, className: 'channel-row' });
+    return listRow({ lead: icon('hash'), name: channel.name, strong: channel.unread, count: channel.mentions, tag: channelFaces(channel), to: { a: channel.key }, className: 'channel-row' });
   }
-  function agentRow({ agent, channel }) {
-    const tag = agent.waiting ? el('span', 'badge warn', M.waiting) : agent.busy ? el('span', 'badge busy', M.busy) : agent.unread ? el('span', 'badge new', M.unread) : null;
-    const sub = [channel.name ? `#${channel.name}` : M.other_channel, agent.title].filter(Boolean).join(' · ');
+  // チャンネルの行の右の、返事を待っている・動いているエージェントの小さな顔（待っている物を先に出し、点を付ける）
+  const CHANNEL_FACES = 3;
+  function channelFaces(channel) {
+    const waiting = channel.agents.filter((agent) => agent.waiting);
+    const busy = channel.agents.filter((agent) => agent.busy && !agent.waiting);
+    const lively = [...waiting, ...busy];
+    if (!lively.length) return null;
+    const node = el('span', 'channel-faces');
+    node.append(...lively.slice(0, CHANNEL_FACES).map((agent) => {
+      const wrap = el('span', `lively${agent.waiting ? ' awaits' : ''}`);
+      wrap.append(face(agent.key, agent.name, 'face tiny'));
+      return wrap;
+    }));
+    if (lively.length > CHANNEL_FACES) node.append(el('span', 'lively-more', `+${lively.length - CHANNEL_FACES}`));
+    const said = [[M.waiting, waiting], [M.busy, busy]].filter(([, agents]) => agents.length);
+    node.append(el('span', 'sr-only', said.map(([state, agents]) => `${state}: ${agents.map((agent) => agent.name).join(', ')}`).join(' ')));
+    return node;
+  }
+  // nested: チャンネルの見出しの下に並べる（チャンネルの名前を繰り返さない）。gathered: 待っている物の見出しの下に並べる（札を繰り返さない）
+  function agentRow({ agent, channel }, { nested = false, gathered = false } = {}) {
+    const tag = gathered ? null : agent.waiting ? el('span', 'badge warn', M.waiting) : agent.busy ? el('span', 'badge busy', M.busy) : agent.unread ? el('span', 'badge new', M.unread) : null;
+    const sub = [nested ? '' : channel.name ? `#${channel.name}` : M.other_channel, agent.title].filter(Boolean).join(' · ');
     return listRow({ lead: face(agent.key, agent.name, 'face small'), name: agent.name, sub, strong: agent.unread || agent.waiting, tag, to: { a: agent.key }, className: 'agent-row' });
   }
   const agentsOf = () => list.channels.flatMap((channel) => channel.agents.map((agent) => ({ agent, channel })));
   const channelsOf = () => list.channels.filter((channel) => channel.key);
-  // 待っている・新着・動いている順（同じなら Mac の並び）
-  const liveliness = ({ agent }) => (agent.waiting ? 3 : agent.unread ? 2 : agent.busy ? 1 : 0);
-  const livelyFirst = (rows) => rows.map((row, index) => ({ row, index })).sort((a, b) => liveliness(b.row) - liveliness(a.row) || a.index - b.index).map(({ row }) => row);
+  // チャンネルのエージェント（チャンネルマスターが先。ほかは Mac の並び）
+  const membersOf = (channel) => [...channel.agents].sort((a, b) => (b.key === channel.master) - (a.key === channel.master));
 
   // 畳んだ見出し（この端末に覚える）
   const FOLDED_KEY = 'tanacode-ex-folded';
@@ -498,7 +520,6 @@
   function renderHome(view) {
     setTitle('tanacode-ex');
     if (!list) return;
-    const agents = agentsOf();
     const { threads, awaits, later } = list.unread;
     const some = (count) => M.quick_count.replace('{n}', count);
     const fresh = threads.new || threads.mentions > 0;
@@ -512,21 +533,32 @@
     const channels = channelsOf();
     section(view, 'channels', 'hash', M.channels, channels.map((channel) => ({ node: channelRow(channel) })));
     if (!channels.length) view.append(el('p', 'lead empty', M.channels_empty));
-    // エージェントは、待っている・動いている・新着の物だけを出す（全部はエージェントのタブに並ぶ）
-    const lively = livelyFirst(agents).filter((row) => liveliness(row));
-    if (agents.length) {
-      const all = listRow({ lead: icon('chat'), name: M.agents_all, to: { v: 'agents' }, className: 'channel-row quiet' });
-      section(view, 'agents', 'chat', M.agents, [...lively.map((row) => ({ node: agentRow(row) })), { node: all }]);
-    }
   }
+  // チャンネルごとの見出しに分けて並べる。返事を待っている相手だけは、どのチャンネルの物も一番上に集める
   function renderAgents(view) {
     setTitle(M.agents);
     if (!list) return;
     finder(view);
-    const rows = livelyFirst(agentsOf()).filter(({ agent, channel }) => found(`${agent.name} ${agent.title} ${channel.name}`));
-    const box = el('div', 'rows');
-    box.append(...rows.map(agentRow));
-    view.append(rows.length ? box : el('p', 'lead empty', wanted.trim() ? M.find_none : M.empty));
+    const seeking = wanted.trim();
+    if (!seeking) view.append(listRow({ lead: icon('user'), name: M.defs, to: { v: 'defs' }, tag: icon('chevron'), className: 'channel-row defs-row' }));
+    const fits = ({ agent, channel }) => found(`${agent.name} ${agent.title} ${channel.name}`);
+    // 絞り込んでいる間は、畳んだ見出しの中の物も出す
+    const group = (id, lead, title, rows) => {
+      if (!rows.length) return 0;
+      if (seeking) {
+        const box = el('div', 'rows');
+        box.append(...rows);
+        view.append(el('h3', 'section-title', title), box);
+      } else section(view, id, lead, title, rows.map((node) => ({ node })));
+      return rows.length;
+    };
+    const waiting = agentsOf().filter((row) => row.agent.waiting && fits(row));
+    let count = group('agents:waiting', 'question', M.card_waiting, waiting.map((row) => agentRow(row, { gathered: true })));
+    for (const channel of list.channels) {
+      const rows = membersOf(channel).map((agent) => ({ agent, channel })).filter((row) => !row.agent.waiting && fits(row));
+      count += group(`agents:${channel.id}`, channel.key ? 'hash' : 'chat', channel.key ? `${seeking ? '# ' : ''}${channel.name}` : M.other_channel, rows.map((row) => agentRow(row, { nested: true })));
+    }
+    if (!count) view.append(el('p', 'lead empty', seeking ? M.find_none : M.empty));
   }
 
   // 検索のタブ。欄は上のバーに置く（中身を作り直しても、打っている欄とキーボードがそのまま残る）。語はチャンネルとエージェントの名前を
@@ -572,7 +604,7 @@
     const box = el('div', 'rows');
     if (!list) return box;
     box.append(...channelsOf().filter((channel) => has(channel.name)).map(channelRow));
-    if (word) box.append(...agentsOf().filter(({ agent }) => has(`${agent.name} ${agent.title}`)).map(agentRow));
+    if (word) box.append(...agentsOf().filter(({ agent }) => has(`${agent.name} ${agent.title}`)).map((row) => agentRow(row)));
     return box;
   }
   function renderSearch(view) {
@@ -587,7 +619,7 @@
     const key = params.get('a') || '';
     if (key.startsWith('search:') || params.get('v') === 'search') return 'search';
     if (key === 'view:inbox') return 'inbox';
-    return params.get('v') === 'agents' || (key && !isPosts(key) && !isView(key)) ? 'agents' : 'channels';
+    return ['agents', 'defs', 'def'].includes(params.get('v')) || (key && !isPosts(key) && !isView(key)) ? 'agents' : 'channels';
   };
   // 開いて来た道の、はじめのタブ（道が無ければ、開いている物から決める）
   const tabNow = () => { const [first] = trailNow(); return tabOf(first === undefined ? route() : new URLSearchParams(first)); };
@@ -626,7 +658,7 @@
     if (!channel) return;
     const people = [listRow({ lead: face('user', list.me.name, 'face small'), name: list.me.name, sub: M.you, to: { a: channel.key }, className: 'agent-row' })];
     const master = channel.agents.find((agent) => agent.key === channel.master);
-    const agents = [...channel.agents].sort((a, b) => (b === master) - (a === master));
+    const agents = membersOf(channel);
     view.append(el('h3', 'section-title', `${M.members_others} ${agents.length + 1}`));
     const box = el('div', 'rows');
     box.append(...agents.map((agent) => {
@@ -3949,6 +3981,273 @@
   }
 
   // 書きかけがあるか（欄は改行を LF に直すので、改行の形は比べない）
+  // ---- エージェント定義（一覧・追加・編集） ----
+  // 選べる物と、使える値かの確かめは Mac が決める（phone_definitions.rs）。接続のキーや URL は届かない。
+  // defs: 一覧（{ definitions, faces }。届くまで value は null）。def: 編集の画面。at: URL の ID（新しい定義は空）、form: 届いた中身と
+  // 選べる物、draft: 書きかけ、base: 開いたときの中身の字、models: 接続ごとのモデルの一覧、refused: 断られた欄とわけ、
+  // conflict: ほかで変わっていたときの、今の印
+  let defs = null;
+  let def = null;
+  const MODELS_WAIT_MS = 1000;
+  const MODELS_TRIES = 60;
+  const defUnsaved = () => Boolean(def && def.form && JSON.stringify(def.draft) !== def.base);
+  const defsShown = () => (route().get('v') === 'def' ? Boolean(def && (def.form || def.error)) : Boolean(defs && (defs.value || defs.error)));
+
+  function enterDefs() {
+    if (route().get('v') === 'defs') return loadDefs();
+    const at = route().get('id') || '';
+    if (!def || def.at !== at) def = { at, form: null, draft: null, base: '', models: new Map(), error: '', refused: null, conflict: null, saving: false };
+    if (!def.form) return loadDef();
+    // つなぎ直したとき: 切れて読めなかったモデルの一覧だけを頼み直す
+    const { connection } = def.draft;
+    if (connection && !(def.models.get(connection) || {}).models) loadModels(connection, false);
+    return undefined;
+  }
+  async function loadDefs() {
+    const mine = defs || { value: null, error: '' };
+    defs = mine;
+    render();
+    try {
+      Object.assign(mine, { value: await call('def_list'), error: '' });
+    } catch (error) {
+      if (error.message !== 'offline') mine.error = failure(error);
+    }
+    if (defs === mine) render();
+  }
+  async function loadDef() {
+    const mine = def;
+    render();
+    try {
+      const form = await call('def_open', { definition: mine.at || null });
+      if (def !== mine || mine.form) return;
+      if (form.state === 'gone') mine.error = M.def_gone;
+      else {
+        const { id, version, ...draft } = form.definition;
+        Object.assign(mine, { form, id, version, draft, base: JSON.stringify(draft), error: '' });
+      }
+    } catch (error) {
+      if (error.message !== 'offline') mine.error = failure(error);
+    }
+    if (def !== mine) return;
+    render();
+    if (mine.form && mine.draft.connection) loadModels(mine.draft.connection, false);
+  }
+  // 接続のモデルの一覧。Mac が読み終わるまで、少しずつ待って聞き直す
+  async function loadModels(connection, reload) {
+    const mine = def;
+    if ((mine.models.get(connection) || {}).state === 'loading') return;
+    mine.models.set(connection, { state: 'loading' });
+    render();
+    let value = { state: 'failed' };
+    try {
+      for (let tries = 0; tries < MODELS_TRIES; tries += 1) {
+        value = await call('def_models', { connection, reload: reload && !tries });
+        if (def !== mine) return;
+        if (value.state !== 'loading') break;
+        await new Promise((resolve) => { setTimeout(resolve, MODELS_WAIT_MS); });
+        if (def !== mine) return;
+      }
+    } catch { value = { state: 'failed' }; }
+    if (def !== mine) return;
+    mine.models.set(connection, value.state === 'loading' ? { state: 'failed' } : value);
+    // 接続を選んで、まだモデルを選んでいなければ、先頭を選んでおく（Mac と同じ）
+    if (value.models && mine.draft.connection === connection && !mine.draft.model) mine.draft.model = value.models[0] || null;
+    render();
+  }
+  async function saveDef(version) {
+    const mine = def;
+    Object.assign(mine, { saving: true, refused: null, conflict: null });
+    render();
+    const sent = JSON.stringify(mine.draft);
+    let value;
+    try {
+      value = await call('def_save', { ...mine.draft, definition: mine.id, version });
+    } catch (error) {
+      value = { state: 'refused', field: '', reason: failure(error) };
+    }
+    if (def !== mine) return;
+    mine.saving = false;
+    if (value.state === 'saved') {
+      mine.base = sent;
+      return go({ v: 'defs' }, trailNow(), false, 'back');
+    }
+    if (value.state === 'conflict') mine.conflict = value.version;
+    else mine.refused = value.state === 'refused' ? value : { field: '', reason: M.def_gone };
+    render();
+    const spot = $('view').querySelector('.field-error, .card.conflict');
+    if (spot) spot.scrollIntoView({ block: 'center' });
+    return undefined;
+  }
+
+  // 定義の顔（一覧と、アイコンを選ぶ格子）
+  function lookFace(id, faces, name, className) {
+    const node = el('span', className, (name || '').slice(0, 1));
+    node.setAttribute('aria-hidden', 'true');
+    paint(node, faces[id] || '');
+    return node;
+  }
+  function renderDefs(view) {
+    setTitle(M.defs);
+    if (!defs) return;
+    if (defs.error) return view.append(el('p', 'lead', defs.error));
+    if (!defs.value) return;
+    const { definitions, faces } = defs.value;
+    view.append(el('p', 'lead defs-lead', M.defs_lead));
+    const box = el('div', 'rows');
+    const add = el('span', 'face small add-face');
+    add.append(icon('add'));
+    box.append(
+      ...definitions.map((row) => listRow({ lead: lookFace(row.face, faces, row.name, 'face small'), name: row.name, sub: row.uses, tag: icon('chevron'), to: { v: 'def', id: row.id }, className: 'agent-row' })),
+      listRow({ lead: add, name: M.def_add, to: { v: 'def', id: '' }, className: 'agent-row' }),
+    );
+    view.append(box);
+  }
+
+  // 欄 1 つ（見出し・部品・断られたわけ）
+  function field(view, name, caption, control, note = '') {
+    const wrap = el('label', 'field');
+    wrap.append(el('span', 'field-name', caption), control);
+    view.append(wrap);
+    if (note) view.append(el('p', 'field-note', note));
+    if (def.refused && def.refused.field === name) {
+      control.classList.add('refused');
+      wrap.after(el('p', 'field-error', def.refused.reason));
+    }
+    return wrap;
+  }
+  // 選ぶ欄。端末の選ぶ画面を使う。items: { id, label }（id が null なら、決めない）
+  function picker(items, chosen, pick, locked = false) {
+    const wrap = el('span', 'picker');
+    const node = el('select', 'picker-input');
+    node.append(...items.map(({ label }) => el('option', '', label)));
+    node.selectedIndex = Math.max(0, items.findIndex(({ id }) => id === chosen));
+    node.disabled = locked;
+    node.addEventListener('change', () => pick(items[node.selectedIndex].id));
+    wrap.append(node, icon('chevron'));
+    return wrap;
+  }
+  const change = (name, value) => {
+    def.draft[name] = value;
+    // 断られた欄を直し始めたら、わけを消す
+    if (def.refused && (def.refused.field === name || !def.refused.field)) {
+      def.refused = null;
+      render();
+    } else drawSave();
+  };
+  function drawSave() {
+    const node = $('view').querySelector('.def-save');
+    if (node) node.disabled = def.saving || (Boolean(def.at) && !defUnsaved());
+  }
+  function fitPrompt(node) {
+    node.style.height = 'auto';
+    node.style.height = `${node.scrollHeight + 2}px`;
+  }
+
+  function iconField(view) {
+    const { form, draft } = def;
+    const box = el('div', 'field');
+    box.append(el('span', 'field-name', M.profile_icon));
+    const grid = el('div', 'look-grid');
+    grid.setAttribute('role', 'group');
+    grid.setAttribute('aria-label', M.profile_icon);
+    const choose = (id) => () => { change('icon', id); render(); };
+    grid.append(...form.icons.map((id, index) => {
+      const node = button(`look${draft.icon === id ? ' chosen' : ''}`, undefined, choose(id));
+      node.setAttribute('aria-pressed', String(draft.icon === id));
+      node.setAttribute('aria-label', M.avatar_template.replace('{n}', index + 1));
+      node.append(lookFace(id, form.faces, '', 'face'));
+      return node;
+    }));
+    const auto = iconButton(`tool-button${draft.icon ? '' : ' chosen'}`, draft.icon ? 'undo' : 'check', M.def_icon_auto, choose(null));
+    auto.setAttribute('aria-pressed', String(!draft.icon));
+    box.append(grid, auto);
+    if (def.refused && def.refused.field === 'icon') box.append(el('p', 'field-error', def.refused.reason));
+    view.append(box);
+  }
+  // 接続 → モデル → エフォートの順（前を変えたら、後ろは選び直す。Mac と同じ）
+  function connectionFields(view) {
+    const { form, draft } = def;
+    const chosen = form.connections.find(({ id }) => id === draft.connection) || form.connections[0];
+    const pickConnection = (id) => {
+      Object.assign(draft, { model: null, effort: null });
+      change('connection', id);
+      const known = def.models.get(id);
+      if (known && known.models) draft.model = known.models[0] || null;
+      render();
+      if (id && !(known && known.models)) loadModels(id, false);
+    };
+    field(view, 'connection', M.picker_connection, picker(form.connections, draft.connection, pickConnection), form.connections.length > 1 ? '' : M.def_no_connection);
+    if (!draft.connection) field(view, 'model', M.picker_model, picker([{ id: null, label: chosen.model }], null, () => {}, true));
+    else {
+      const known = def.models.get(draft.connection) || { state: 'loading' };
+      const names = known.models || [];
+      const items = [
+        ...(draft.model ? [] : [{ id: null, label: known.state === 'loading' ? M.loading_models : M.template_pick_model }]),
+        // 今のモデルが一覧に無くても（まだ読んでいない・無くなった）、選んだままにできる
+        ...(draft.model && !names.includes(draft.model) ? [draft.model] : []).concat(names).map((name) => ({ id: name, label: name })),
+      ];
+      const why = { failed: M.def_models_failed, asleep: M.def_models_asleep, gone: M.def_models_failed }[known.state] || '';
+      field(view, 'model', M.picker_model, picker(items, draft.model, (id) => { change('model', id); render(); }, items.length < 2 && !names.length), why || (known.state === 'loading' && draft.model ? M.loading_models : ''));
+      if (why) view.append(iconButton('tool-button field-tool', 'reload', M.def_models_reload, () => loadModels(draft.connection, true)));
+    }
+    field(view, 'effort', M.effort, picker(chosen.efforts, draft.effort, (id) => change('effort', id)));
+  }
+  function renderDef(view) {
+    setTitle(def && def.at ? M.def_edit : M.def_new);
+    if (!def) return;
+    if (def.error) return view.append(el('p', 'lead', def.error));
+    if (!def.form) return;
+    const { draft } = def;
+    const form = el('div', 'def-form');
+    view.append(form);
+    form.append(el('p', 'def-note', def.at ? M.def_edit_note : M.def_new_note));
+    iconField(form);
+
+    const name = el('input', 'def-name');
+    Object.assign(name, { type: 'text', value: draft.name, autocapitalize: 'off', autocomplete: 'off', spellcheck: false });
+    name.setAttribute('autocorrect', 'off');
+    name.addEventListener('input', () => change('name', name.value));
+    const named = el('span', 'name-box');
+    named.append(el('span', 'name-at', '@'), name);
+    field(form, 'name', M.agent_profile_name, named);
+
+    connectionFields(form);
+
+    const size = el('input', 'def-context');
+    Object.assign(size, { type: 'text', inputMode: 'numeric', autocomplete: 'off', placeholder: M.context_size_auto, value: draft.context_size === null ? '' : String(draft.context_size) });
+    size.addEventListener('input', () => {
+      const digits = size.value.replace(/[^0-9]/g, '').slice(0, 12);
+      if (digits !== size.value) size.value = digits;
+      change('context_size', digits ? Number(digits) : null);
+    });
+    field(form, 'context_size', M.agent_context_size, size);
+
+    const prompt = el('textarea', 'def-prompt');
+    prompt.rows = 6;
+    prompt.value = draft.prompt;
+    prompt.addEventListener('input', () => { fitPrompt(prompt); change('prompt', prompt.value); });
+    field(form, 'prompt', M.template_instructions, prompt);
+    fitPrompt(prompt);
+
+    const foot = el('div', 'def-foot');
+    if (def.conflict) {
+      const card = el('section', 'card conflict');
+      const actions = el('div', 'actions');
+      const { conflict } = def;
+      actions.append(
+        button('secondary', M.def_overwrite, () => saveDef(conflict)),
+        button('secondary', M.def_reopen, () => { def = null; enterDefs(); }),
+      );
+      card.append(el('p', 'lead', M.def_conflict), actions);
+      form.append(card);
+    }
+    if (def.refused && !def.refused.field) foot.append(el('p', 'field-error', def.refused.reason));
+    // 重なったときは、上書きするか開き直すかを先に選ぶ
+    if (!def.conflict) foot.append(button('primary def-save', def.saving ? M.file_saving : M.save, () => saveDef(def.version)));
+    form.append(foot);
+    drawSave();
+  }
+
   const lf = (text) => text.replace(/\r\n/g, '\n');
   const unsaved = () => Boolean(file && file.editing && file.data && lf(file.draft) !== lf(file.data.text));
 
@@ -4003,6 +4302,7 @@
     else if (opened() && params.has('d')) { if (folder) renderFolder(view); }
     else if (opened() && params.has('i')) renderInfo(view);
     else if (opened()) renderConversation(view);
+    else if (inDefs()) (params.get('v') === 'def' ? renderDef : renderDefs)(view);
     else if (params.get('v') === 'agents') renderAgents(view);
     else if (params.get('v') === 'search') renderSearch(view);
     else renderHome(view);
@@ -4017,12 +4317,12 @@
         again.scrollTop = keep.top;
       }
     }
-    if (readsDown() && !inPanel()) {
+    if (readsDown() && (!inPanel() || inDefs())) {
       // 戻って来たら、前に見ていた所（中身が届くまで待つ）
-      if (comeBack !== null && (opened() ? conversation : list)) {
+      if (comeBack !== null && (inDefs() ? defsShown() : opened() ? conversation : list)) {
         window.scrollTo(0, comeBack);
         comeBack = null;
-      }
+      } else if (inDefs()) window.scrollTo(0, scrollY);
     } else if (inPanel()) window.scrollTo(0, scrollY);
     else if (opened() && atBottom) window.scrollTo(0, document.body.scrollHeight);
     else if (anchor && anchor.node.isConnected) {
@@ -4152,6 +4452,7 @@
   // 書きかけのファイルを離れてよいか（同じファイルに留まるなら聞かない）
   function leaving(hash) {
     const next = new URLSearchParams(hash.replace(/^#/, ''));
+    if (defUnsaved() && !(next.get('v') === 'def' && next.get('id') === def.at)) return window.confirm(M.file_unsaved);
     const stays = file && next.get('a') === file.key && next.get('f') === file.path;
     return stays || !unsaved() || window.confirm(M.file_unsaved);
   }
@@ -4186,6 +4487,8 @@
       term.id = null;
       send({ type: 'term_watch', terminal: null });
     }
+    if (route().get('v') !== 'def') def = null;
+    if (route().get('v') !== 'defs') defs = null;
     // ブラウザの映しの画面を離れたら、映すのをやめる
     if (!inWeb() && web && web.target) {
       web.target = null;
@@ -4199,6 +4502,7 @@
       if (inScm()) enterScm();
       else if (inTerm()) enterTerm();
       else if (inWeb()) enterWeb();
+      else if (inDefs()) enterDefs();
       else render();
     }
   }
@@ -4357,6 +4661,7 @@
     else if (params.has('f')) back({ a: key, d: parentOf(params.get('f')) });
     else if (params.has('d')) back(params.get('d') ? { a: key, d: parentOf(params.get('d')) } : { a: key });
     else if (params.has('i')) back({ a: key });
+    else if (inDefs()) back({ v: params.get('v') === 'def' ? 'defs' : 'agents' });
     else goBack(key);
   });
   // 会話・場所から、開いて来た所へ戻る。来た道が分からなければ（通知から開いたなど）、スレッドはそのチャンネル、ほかはホームへ
@@ -4398,6 +4703,7 @@
   else if (inScm()) enterScm();
   else if (inTerm()) enterTerm();
   else if (inWeb()) enterWeb();
+  else if (inDefs()) enterDefs();
   else render();
   // 前のページが取り消しの途中で消えていれば、つながったら続ける
   readBacks();

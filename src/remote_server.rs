@@ -81,7 +81,7 @@ const APP_CSS: &str = include_str!("../assets/remote/app.css");
 const APP_SERVICE_WORKER: &str = include_str!("../assets/remote/sw.js");
 
 /// スマホの画面の文言の鍵（ロケールの `remote_app_` の後ろ）。画面のスクリプトでも同じ名前で引く。
-const APP_MESSAGE_KEYS: [&str; 177] = [
+const APP_MESSAGE_KEYS: [&str; 181] = [
     "row_menu",
     "row_copy",
     "row_copied",
@@ -197,7 +197,12 @@ const APP_MESSAGE_KEYS: [&str; 177] = [
     "question_send",
     "question_cancel",
     "question_other",
-    "elicitation",
+    // 人を待っている頼み（スマホから開く・Mac で行う）
+    "ask_open_browser",
+    "ask_gone",
+    "ask_page",
+    "ask_login",
+    "ask_secret",
     "other_channel",
     "not_found",
     "load_failed",
@@ -264,7 +269,9 @@ const APP_MESSAGE_KEYS: [&str; 177] = [
 ];
 
 /// スマホの画面で使うアイコン（画面のスクリプトの中の名前と、Mac と同じ線画）。
-const APP_ICONS: [(&str, Icon); 51] = [
+const APP_ICONS: [(&str, Icon); 53] = [
+    ("mcp", Icon::Mcp),
+    ("key", Icon::Key),
     ("user", Icon::User),
     ("user_add", Icon::UserAdd),
     ("search", Icon::Search),
@@ -321,8 +328,8 @@ const APP_ICONS: [(&str, Icon); 51] = [
 const APP_ICON_SIZE: IconSize = IconSize::Medium;
 
 /// スマホの画面で、Mac の画面と同じ文をそのまま使う文言の鍵（ロケールの鍵のまま。画面のスクリプトでも同じ名前で引く）。
-const APP_SHARED_KEYS: [&str; 92] = [
-    // エージェント定義の欄（Mac の窓と同じ文）
+const APP_SHARED_KEYS: [&str; 106] = [
+    // エージェント定義の欄（Mac のダイアログと同じ文）
     "profile_icon",
     "avatar_template",
     "agent_profile_name",
@@ -365,6 +372,20 @@ const APP_SHARED_KEYS: [&str; 92] = [
     "tab_thread",
     // 答えを待つカードの様子と、ツールのまとまりの見出し（Mac と同じ文）
     "card_waiting",
+    "deny_reason",
+    "elicitation_title",
+    "elicitation_choose",
+    "elicitation_send",
+    "elicitation_decline",
+    "elicitation_cancel",
+    "elicitation_unsupported",
+    "field_required",
+    "browser_ask_title",
+    "browser_ask_done",
+    "browser_ask_decline",
+    "browser_ask_reason",
+    "mcp_login_card_title",
+    "mcp_secret_card_title",
     "operations",
     // 引用の札とメニュー（Mac と同じ文）
     "quote_part",
@@ -1890,6 +1911,14 @@ async fn answer(
         };
         return (reply, None);
     }
+    // 人を待っている頼み（MCP の質問・ブラウザの操作）への答え。Mac の画面が確かめて、返事をするまで待つ
+    if crate::remote_app::is_ask_call(kind) {
+        let reply = match answer_ask(shared, message).await {
+            Ok(value) => contents::reply_ok(id, &value),
+            Err(failure) => contents::reply_error(id, failure, None),
+        };
+        return (reply, None);
+    }
     // ファイルの添付（置き場への写し）と、受け取ったファイルの保存
     if let Some(kind) = crate::remote_files::FileCall::from_id(kind) {
         let workspace = message["agent"]
@@ -2067,6 +2096,25 @@ async fn answer_member(
         .link
         .commands
         .send(Command::Member(request))
+        .map_err(|_| Failure::Failed)?;
+    repaint(shared);
+    value.await.map_err(|_| Failure::Failed)
+}
+
+/// 人を待っている頼みへの答えを Mac の画面に渡し、返事を待ちます。
+async fn answer_ask(
+    shared: &Shared,
+    message: &Value,
+) -> Result<Value, crate::remote_contents::Failure> {
+    use crate::remote_app::{Answer, parse_ask_request};
+    use crate::remote_contents::Failure;
+    let mut request = parse_ask_request(message).ok_or(Failure::BadRequest)?;
+    let (sender, value) = tokio::sync::oneshot::channel();
+    request.answer = Answer::to(sender);
+    shared
+        .link
+        .commands
+        .send(Command::Ask(request))
         .map_err(|_| Failure::Failed)?;
     repaint(shared);
     value.await.map_err(|_| Failure::Failed)

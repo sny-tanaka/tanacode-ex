@@ -25346,6 +25346,7 @@ impl TanacodeApp {
             Command::Post(request) => self.answer_post_request(&request, now),
             Command::Definition(request) => self.answer_definition_request(&request),
             Command::Member(request) => self.answer_member_request(&request),
+            Command::Ask(request) => self.answer_ask_request(&request),
             Command::Permission { agent, id, reply } => {
                 let Some(index) = find(&self.agents, &agent) else {
                     return;
@@ -25357,7 +25358,7 @@ impl TanacodeApp {
                 if remote_permission_id(request) != id {
                     return;
                 }
-                let Some(answer) = phone_channels::phone_permission(&request.detail, reply) else {
+                let Some(answer) = phone_channels::phone_permission(&request.detail, &reply) else {
                     return;
                 };
                 target.answer_permission(answer);
@@ -25770,7 +25771,7 @@ impl TanacodeApp {
             "busy": agent.busy,
             "permission": permission,
             "question": question,
-            "elicitation": agent.pending_elicitation.is_some(),
+            "asks": self.phone_asks(agent),
         });
         if let (Some(index), Some(head)) = (self.agent_index(&agent.key), head.as_object_mut())
             && let serde_json::Value::Object(queue) = self.queue_for_phone(index)
@@ -33093,25 +33094,10 @@ struct RemoteForm {
     error: Option<String>,
 }
 
-/// MCP サーバーの質問の 1 項目の入力欄と、その誤り。
-fn elicitation_field(
-    ui: &mut Ui,
-    l: &L10n,
-    field: &elicitation::Field,
-    input: &mut elicitation::Input,
-    problem: Option<&elicitation::Problem>,
-) {
-    use elicitation::{Input, Kind, Problem};
-    // フォームの 1 項目: ラベル（必須は「（必須）」）→ 欄 → 補足かエラー。
-    let required = l.t("field_required");
-    let note = field.required.then_some(required.as_str());
-    let boolean = matches!(field.kind, Kind::Boolean);
-    if boolean {
-        ui.add_space(tokens::SP_8);
-    } else {
-        widgets::form_label(ui, &field.title, note);
-    }
-    let error = problem.map(|problem| match problem {
+/// MCP サーバーの質問の項目の、入力の誤りの文（スマホにも同じ文を返す）。
+fn elicitation_problem(l: &L10n, problem: &elicitation::Problem) -> String {
+    use elicitation::Problem;
+    match problem {
         Problem::Required => l.t("elicitation_required"),
         Problem::TooShort(n) => l.t("elicitation_too_short").replace("{n}", &n.to_string()),
         Problem::TooLong(n) => l.t("elicitation_too_long").replace("{n}", &n.to_string()),
@@ -33122,7 +33108,28 @@ fn elicitation_field(
         Problem::TooLarge(n) => l.t("elicitation_too_large").replace("{n}", &n.to_string()),
         Problem::TooFew(n) => l.t("elicitation_too_few").replace("{n}", &n.to_string()),
         Problem::TooMany(n) => l.t("elicitation_too_many").replace("{n}", &n.to_string()),
-    });
+    }
+}
+
+/// MCP サーバーの質問の 1 項目の入力欄と、その誤り。
+fn elicitation_field(
+    ui: &mut Ui,
+    l: &L10n,
+    field: &elicitation::Field,
+    input: &mut elicitation::Input,
+    problem: Option<&elicitation::Problem>,
+) {
+    use elicitation::{Input, Kind};
+    // フォームの 1 項目: ラベル（必須は「（必須）」）→ 欄 → 補足かエラー。
+    let required = l.t("field_required");
+    let note = field.required.then_some(required.as_str());
+    let boolean = matches!(field.kind, Kind::Boolean);
+    if boolean {
+        ui.add_space(tokens::SP_8);
+    } else {
+        widgets::form_label(ui, &field.title, note);
+    }
+    let error = problem.map(|problem| elicitation_problem(l, problem));
     let description = field.description.as_deref().unwrap_or_default();
     match (&field.kind, input) {
         (Kind::Text { .. }, Input::Text(text)) => {
@@ -40014,7 +40021,7 @@ mod tests {
             .send(Command::Permission {
                 agent: key.clone(),
                 id,
-                reply: PermissionReply::Deny,
+                reply: PermissionReply::Deny(None),
             })
             .unwrap();
         app.handle_events(4.0);
@@ -40560,7 +40567,7 @@ mod tests {
             let post = app.channels[0].find(post).unwrap();
             post.card.as_ref().unwrap().waiting()
         };
-        let allow = |id: &str| serde_json::json!({ "id": id, "reply": "allow" });
+        let allow = |id: &str| serde_json::json!({ "card": id, "reply": "allow" });
         let answer = phone_post_call(&mut app, "post_permission", &thread, post, allow("old"));
         assert_eq!(answer["state"], "gone");
         assert!(waiting(&app));
@@ -40577,6 +40584,172 @@ mod tests {
             .find(|item| item["row"] == post)
             .unwrap();
         assert_eq!(item["card"]["state"], "answered");
+    }
+
+    /// スマホからの、人を待つ頼みへの答え 1 つ。返事を返します。
+    fn phone_ask(app: &mut TanacodeApp, message: serde_json::Value) -> serde_json::Value {
+        let (sender, mut answer) = oneshot::channel();
+        let mut request = crate::remote_app::parse_ask_request(&message).unwrap();
+        request.answer = crate::remote_app::Answer::to(sender);
+        app.apply_remote_command(crate::remote_app::Command::Ask(request), 10.0);
+        answer.try_recv().expect("返事がありません")
+    }
+
+    /// エージェントに MCP サーバーの質問を届けます。
+    fn elicit(
+        app: &mut TanacodeApp,
+        params: serde_json::Value,
+    ) -> oneshot::Receiver<elicitation::Reply> {
+        let (message, mode) = elicitation::parse(&params);
+        let (answer, answered) = oneshot::channel();
+        app.agent()
+            .tx
+            .send(UiEvent::Elicitation(elicitation::ElicitationRequest {
+                server: "github".to_owned(),
+                message,
+                mode,
+                answer,
+            }))
+            .unwrap();
+        app.handle_events(0.0);
+        answered
+    }
+
+    #[test]
+    fn スマホから_mcp_サーバーの質問に答えられ_値は_mac_で確かめる() {
+        use serde_json::json;
+        let dir = workspace();
+        let mut app = empty_app(false, dir.path());
+        app.agent_mut().busy = true;
+        let key = app.agent().key.clone();
+        let form = json!({
+            "message": "Who are you?",
+            "requestedSchema": {"type": "object", "properties": {
+                "name": {"type": "string", "title": "Name"},
+                "tags": {"type": "array", "title": "Tags", "items": {"enum": ["alpha", "beta"]}}
+            }, "required": ["name"]}
+        });
+        let mut answered = elicit(&mut app, form.clone());
+        let asks = app.phone_asks(app.agent());
+        let ask = asks[0].clone();
+        assert_eq!((asks.len(), &ask["agent"]), (1, &json!(key)));
+        let keys: Vec<&str> = ask["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|field| field["title"].as_str().unwrap())
+            .collect();
+        let at = |title: &str| keys.iter().position(|key| *key == title).unwrap();
+        let values = |name: &str, tags: serde_json::Value| {
+            let mut values = vec![json!(null); 2];
+            values[at("Name")] = json!(name);
+            values[at("Tags")] = tags;
+            json!(values)
+        };
+        let send = |values: serde_json::Value| json!({ "kind": "ask_elicitation", "agent": key, "card": ask["id"], "reply": "send", "values": values });
+        // 足りない項目は、Mac と同じ文を項目ごとに返す
+        let invalid = phone_ask(&mut app, send(values("", json!([]))));
+        assert_eq!(invalid["state"], "invalid");
+        assert_eq!(
+            invalid["problems"][at("Name")],
+            app.l.t("elicitation_required")
+        );
+        // 選択肢に無い値・形の違う値・数の違う値は受けない
+        for bad in [
+            values("a", json!(["gamma"])),
+            values("a", json!("alpha")),
+            json!(["a"]),
+        ] {
+            assert_eq!(phone_ask(&mut app, send(bad))["state"], "refused");
+        }
+        // 違う印には答えない
+        let mut old = send(values("a", json!([])));
+        old["card"] = json!("old");
+        assert_eq!(phone_ask(&mut app, old)["state"], "gone");
+        assert!(answered.try_recv().is_err());
+        let good = send(values("hoge", json!(["beta"])));
+        assert_eq!(phone_ask(&mut app, good.clone())["state"], "done");
+        assert_eq!(
+            answered.try_recv().unwrap(),
+            elicitation::Reply::Accept(json!({"name": "hoge", "tags": ["beta"]}))
+        );
+        assert!(app.phone_asks(app.agent()).is_empty());
+        assert_eq!(phone_ask(&mut app, good)["state"], "gone");
+
+        // スレッドに出した質問は、誰からかの名前を付けて、そのスレッドにだけ出す
+        let mut answered = elicit(&mut app, form);
+        let here = CardPost {
+            channel: app.channels[0].id.clone(),
+            root: "p1".to_owned(),
+        };
+        assert!(app.phone_thread_asks(&here).is_empty());
+        app.agent_mut().elicitation_post = Some(here.clone());
+        let ask = app.phone_thread_asks(&here).remove(0);
+        assert_eq!(ask["name"], json!(app.agent().name));
+        let decline = json!({ "kind": "ask_elicitation", "agent": ask["agent"], "card": ask["id"], "reply": "decline" });
+        assert_eq!(phone_ask(&mut app, decline)["state"], "done");
+        assert_eq!(answered.try_recv().unwrap(), elicitation::Reply::Decline);
+    }
+
+    #[test]
+    fn スマホにはページを開く質問のホスト名と_ログインとキーのサーバー名だけを出す() {
+        use serde_json::json;
+        let dir = workspace();
+        let mut app = empty_app(false, dir.path());
+        let mut answered = elicit(
+            &mut app,
+            json!({ "mode": "url", "message": "Sign in", "url": "https://user@auth.example.com/start?token=hoge" }),
+        );
+        app.agent_mut().login_cards.push("remote".to_owned());
+        app.agent_mut().secret_cards.push(SecretCard::new(
+            "notes".to_owned(),
+            vec!["NOTES_KEY".to_owned()],
+        ));
+        app.agent_mut().secret_cards[0].inputs[0] = "himitsu".to_owned();
+        let asks = app.phone_asks(app.agent());
+        assert_eq!(asks[0]["host"], "auth.example.com");
+        assert_eq!(
+            (&asks[1]["kind"], &asks[1]["server"]),
+            (&json!("login"), &json!("remote"))
+        );
+        assert_eq!(
+            (&asks[2]["kind"], &asks[2]["server"]),
+            (&json!("secret"), &json!("notes"))
+        );
+        let sent = json!(asks).to_string();
+        for hidden in ["hoge", "himitsu", "NOTES_KEY", "user@"] {
+            assert!(!sent.contains(hidden), "{hidden}");
+        }
+        // 開くことへの同意は、スマホからは受けない。閉じることはできる
+        let reply = |reply: &str| json!({ "kind": "ask_elicitation", "agent": asks[0]["agent"], "card": asks[0]["id"], "reply": reply, "values": [] });
+        assert_eq!(phone_ask(&mut app, reply("send"))["state"], "refused");
+        assert!(answered.try_recv().is_err());
+        assert_eq!(phone_ask(&mut app, reply("cancel"))["state"], "done");
+        assert_eq!(answered.try_recv().unwrap(), elicitation::Reply::Cancel);
+    }
+
+    #[test]
+    fn スマホからブラウザの操作の頼みに_理由を添えて答えられる() {
+        use serde_json::json;
+        let dir = workspace();
+        let mut app = empty_app(false, dir.path());
+        let key = app.agent().key.clone();
+        let mut answered = app
+            .browsers
+            .insert_ask_for_test(&key, 7, "ログインしてください");
+        app.sync_browser_asks();
+        let ask = app.phone_asks(app.agent()).remove(0);
+        assert_eq!(
+            (&ask["kind"], &ask["message"]),
+            (&json!("browser"), &json!("ログインしてください"))
+        );
+        let reply = |card: &str| json!({ "kind": "ask_browser", "agent": key, "card": card, "done": false, "reason": "鍵が無い" });
+        assert_eq!(phone_ask(&mut app, reply("6"))["state"], "gone");
+        assert!(answered.try_recv().is_err());
+        assert_eq!(phone_ask(&mut app, reply("7"))["state"], "done");
+        assert_eq!(answered.try_recv().unwrap(), (false, "鍵が無い".to_owned()));
+        app.sync_browser_asks();
+        assert!(app.phone_asks(app.agent()).is_empty());
     }
 
     #[test]
@@ -68296,6 +68469,10 @@ mod phone_channels;
 /// スマホからのエージェント定義の一覧・追加・編集。
 #[path = "phone_definitions.rs"]
 mod phone_definitions;
+
+/// スマホに出す、人を待っている頼み（MCP の質問・ブラウザの操作など）と、その答え。
+#[path = "phone_asks.rs"]
+mod phone_asks;
 
 /// スマホからの、チャンネルへのエージェントの追加。
 #[path = "phone_members.rs"]

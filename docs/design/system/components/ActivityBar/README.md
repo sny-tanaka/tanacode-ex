@@ -5,7 +5,7 @@
 | 部分 | 値 |
 |---|---|
 | バー | 幅 `col-activity` 44 · 地 `BG_CHROME` · 隣の列との境目に線 `BORDER_SUBTLE` を 1 本（列の区切り線だけ。バーの側では重ねて引かない） |
-| 持ち主の印 | 高さ 28 · `#` 20 / Folder 20 / アバター 16 · `TEXT_TERTIARY` · 押せない（乗せると「チャンネル #invoice のもの」） |
+| 持ち主の印 | 高さ 28 · `#` 20 / Folder 20 / アバター 24（マスターの王冠の角 14 を足しても顔が見える大きさ） · `TEXT_TERTIARY` · 押せない（乗せると「チャンネル #invoice のもの」） |
 | ボタン | 44×40 · アイコン 24 `TEXT_SECONDARY` · 乗せると内側 32×32 に `WHITE_A04`＋`TEXT_HEADING` |
 | まとまりの区切り | 幅 20 の線 `BORDER_STRONG` · 上下 8 |
 

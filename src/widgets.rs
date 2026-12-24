@@ -643,6 +643,18 @@ pub(crate) fn color_choices<T: Copy + PartialEq>(
 /// 浮いた一覧の 1 行（Menu の行と同じ 28・アイコン 18・名前 15。説明付きは 2 段）。
 /// 選んでいる項目は右端に Check 18 `IDE`、乗せた行とキーボードの行は `BG_SELECTED_IDE`。
 fn option_row<T>(ui: &mut Ui, item: &SelectItem<'_, T>, selected: bool, focus: bool) -> Response {
+    option_row_with(ui, item, selected, focus, false)
+}
+
+/// [`option_row`] に、右端の ChevronRight 14（隣の列へ続く印）を足せるもの。`leads` なら山形の分を先に空けてから
+/// 名前を切るので、長い名前や Check と重なりません。
+fn option_row_with<T>(
+    ui: &mut Ui,
+    item: &SelectItem<'_, T>,
+    selected: bool,
+    focus: bool,
+    leads: bool,
+) -> Response {
     let width = ui.available_width();
     let height = if item.detail.is_some() {
         tokens::SP_8 * 2.0 + TextRole::Body.line_height() + TextRole::Label.line_height()
@@ -684,6 +696,15 @@ fn option_row<T>(ui: &mut Ui, item: &SelectItem<'_, T>, selected: bool, focus: b
         );
         let left = rect.left() + tokens::SP_8 + IconSize::Medium.px() + tokens::SP_8;
         let mut right = rect.right() - tokens::SP_8;
+        if leads {
+            Icon::ChevronRight.paint(
+                ui,
+                Pos2::new(right - IconSize::Small.px() / 2.0, rect.center().y),
+                IconSize::Small,
+                theme::TEXT_TERTIARY,
+            );
+            right -= IconSize::Small.px() + tokens::SP_8;
+        }
         if selected {
             Icon::Check.paint(
                 ui,
@@ -1041,6 +1062,8 @@ const PICKER_HEADING: f32 = 24.0;
 const PICKER_MODEL_MIN: f32 = 96.0;
 /// 閉じた形の字。3 つを 1 つの欄に並べるので、ふつうの欄の字（`Body`）より 1 段小さくする。
 const PICKER_ROLE: TextRole = TextRole::Label;
+/// 閉じた形で、接続の名前に残す幅（狭いときは、先にエフォートの字を切る）。
+const PICKER_CONNECTION_MIN: f32 = 72.0;
 
 impl<'a> ModelPicker<'a> {
     pub(crate) fn new(
@@ -1122,7 +1145,9 @@ impl<'a> ModelPicker<'a> {
         let fixed = (pad + icon + gap + pad) + separator + (pad + pad);
         // エフォートの字は、モデルの名前の分を残した幅まで。
         let effort_fixed = separator + pad + icon + gap + chevron_width;
-        let effort_room = (width - fixed - effort_fixed - PICKER_MODEL_MIN)
+        // 接続の名前も「…」だけにならないよう、短い分を残す。
+        let connection_min = measure(&connection_text).min(PICKER_CONNECTION_MIN);
+        let effort_room = (width - fixed - effort_fixed - PICKER_MODEL_MIN - connection_min)
             .max(0.0)
             .min(measure(&effort_text));
         let effort_width = if has_effort {
@@ -1348,23 +1373,7 @@ impl<'a> ModelPicker<'a> {
                         for item in connections {
                             let selected = item.value == *connection;
                             let focus = focus_column == Some(0) && selected;
-                            let response = option_row(ui, item, selected, focus);
-                            Icon::ChevronRight.paint(
-                                ui,
-                                Pos2::new(
-                                    response.rect.right()
-                                        - tokens::SP_8
-                                        - IconSize::Small.px() / 2.0
-                                        - if selected {
-                                            IconSize::Medium.px() + tokens::SP_8
-                                        } else {
-                                            0.0
-                                        },
-                                    response.rect.center().y,
-                                ),
-                                IconSize::Small,
-                                theme::TEXT_TERTIARY,
-                            );
+                            let response = option_row_with(ui, item, selected, focus, true);
                             if response.clicked() && !selected {
                                 *connection = item.value.clone();
                                 *model = None;
@@ -1598,6 +1607,35 @@ fn paint_choice_mark(
             }
         }
     }
+}
+
+/// 一覧の行の頭に置く、チェックの印だけ（16×16。字は呼ぶ側が隣に出す）。`enabled` のときだけ押せます。
+pub(crate) fn check_box(ui: &mut Ui, on: bool, enabled: bool, label: &str) -> Response {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(CHOICE_MARK), sense);
+    response.widget_info(|| WidgetInfo::selected(Role::CheckBox, enabled, on, label));
+    if ui.is_rect_visible(rect) {
+        let hovered = enabled && response.hovered();
+        // 押せない印（見せるだけの一覧）も、入・切が読めるよう薄くしない。
+        paint_choice_mark(ui, rect, ChoiceKind::Check, on, hovered, true);
+        fx::focus_ring_if_focused(ui, &response, f32::from(tokens::R_XS));
+    }
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
+/// チェックの無い一覧の行の頭の点（[`check_box`] と同じ 16×16 の真ん中に 4）。
+pub(crate) fn row_dot(ui: &mut Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(CHOICE_MARK), Sense::hover());
+    ui.painter()
+        .circle_filled(rect.center(), tokens::SP_4 / 2.0, color);
 }
 
 /// チェックかラジオの 1 行。印と文字の間 `SP_8`、説明は 2 行目に 12 `TEXT_SECONDARY`。行全体を押せます。
@@ -2019,6 +2057,8 @@ pub(crate) fn stepper(
         TextRole::Mono.font(),
         dim(color, enabled),
     );
+    // 面の角は、箱の枠 1px の内側の丸みに合わせる（箱の角からはみ出さないように）。
+    let inner = tokens::R_SM - 1;
     let step = |ui: &mut Ui, rect: Rect, icon: Icon, usable: bool, tip: &str, salt: &str| {
         let usable = enabled && usable;
         let sense = if usable {
@@ -2030,7 +2070,18 @@ pub(crate) fn stepper(
         button.widget_info(|| WidgetInfo::labeled(Role::Button, usable, tip));
         let hovered = usable && button.hovered();
         if hovered {
-            ui.painter().rect_filled(rect, 0.0, tokens::WHITE_A04);
+            let (west, east) = if salt == "minus" {
+                (inner, 0)
+            } else {
+                (0, inner)
+            };
+            let corners = egui::CornerRadius {
+                nw: west,
+                sw: west,
+                ne: east,
+                se: east,
+            };
+            ui.painter().rect_filled(rect, corners, tokens::WHITE_A04);
         }
         let color = if hovered {
             theme::TEXT_HEADING
@@ -2197,4 +2248,55 @@ pub(crate) fn grid_picker(
         ui.memory_mut(|memory| memory.request_focus(target));
     }
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 隣の列へ続く行の山形は_長い名前にもチェックにも重ならない() {
+        for selected in [true, false] {
+            let mut harness = egui_kittest::Harness::builder()
+                .with_size(Vec2::new(PICKER_COLUMN + tokens::SP_16, 80.0))
+                .allow_missing_glyphs()
+                .with_accessibility_check(false)
+                .with_context_setup(theme::apply)
+                .build_ui(move |ui| {
+                    let item =
+                        SelectItem::new((), Mark::Icon(Icon::Plug), "長い名前の接続".repeat(8))
+                            .dot(Some((theme::BLUE, "青".to_owned())));
+                    option_row_with(ui, &item, selected, false, true);
+                });
+            harness.run_steps(6);
+            let shapes: Vec<&Shape> = harness
+                .output()
+                .shapes
+                .iter()
+                .map(|clipped| &clipped.shape)
+                .collect();
+            let name = shapes
+                .iter()
+                .find_map(|shape| match shape {
+                    Shape::Text(text) => Some(text.visual_bounding_rect()),
+                    _ => None,
+                })
+                .expect("名前");
+            // 絵（前のアイコン・Check・山形）を左から。
+            let mut icons: Vec<Rect> = shapes
+                .iter()
+                .filter_map(|shape| match shape {
+                    Shape::Rect(rect) if rect.brush.is_some() => Some(rect.rect),
+                    _ => None,
+                })
+                .collect();
+            icons.sort_by(|a, b| a.left().total_cmp(&b.left()));
+            assert_eq!(icons.len(), if selected { 3 } else { 2 }, "{icons:?}");
+            assert!(name.left() >= icons[0].right());
+            assert!(name.right() <= icons[1].left(), "{name:?} {icons:?}");
+            for pair in icons.windows(2) {
+                assert!(pair[0].right() <= pair[1].left(), "{pair:?}");
+            }
+        }
+    }
 }

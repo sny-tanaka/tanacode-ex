@@ -18,7 +18,7 @@ pub(crate) enum IconSize {
     Small,
     /// 18。本文の字（15）の横、一覧の行、中のボタン。
     Medium,
-    /// 20。列の見出しの題の横、大のボタン（送信など）。
+    /// 20。列の見出しの題の横、大のボタン。
     Large,
     /// 24。縦のアイコンのバー。
     Bar,
@@ -768,16 +768,14 @@ pub(crate) enum ButtonStyle {
     /// 小の箱に中のアイコン（24×24・アイコン 18・角丸 `R_XS`）。投稿に乗せて出る帯だけ（帯を名前の行の高さに収めながら、
     /// アイコンは小さくしない）。
     Bar,
-    /// 中・控えめ（32×32・アイコン 18）。見出しの帯・パネルの見出し・入力欄の下の段・ダイアログの ×。
+    /// 中・控えめ（32×32・アイコン 18）。見出しの帯・パネルの見出し・入力欄の下の段（送信も）・ダイアログの ×。
     Ghost,
     /// 中・枠付き（32×32）。入力欄の横に並ぶときだけ（欄と高さをそろえる）。同じ帯に控えめと混ぜません。
     Boxed,
-    /// 大・主（36×36・アイコン 20）。送信だけ。塗らない紫（`SEND_*`）。
-    Primary,
-    /// 大・中断（36×36）。ふだんから `DANGER_TINT` の地・`DANGER_A40` の枠・`DANGER` のアイコン。
+    /// 中・中断（32×32）。ふだんから `DANGER_TINT` の地・`DANGER_A40` の枠・`DANGER` のアイコン。
     Stop,
     /// 大・浮かぶ（36×36・丸・アイコン 20）。一覧の上に重ねて出すボタン（最新へ戻る ↓）だけ。
-    /// 下の中身の上で触りやすいよう、送信と同じ大 36 にする。
+    /// 下の中身の上で触りやすいよう、大 36 にする。
     /// 浮いた面と同じ `BG_SURFACE` の地・`BORDER_STRONG` の枠・`SHADOW_FLOAT` の影。
     Floating,
 }
@@ -789,8 +787,7 @@ impl ButtonStyle {
         match self {
             Self::Small | Self::SmallDanger => (CTL_SM, R_XS, IconSize::Small),
             Self::Bar => (CTL_SM, R_XS, IconSize::Medium),
-            Self::Ghost | Self::Boxed => (CTL_MD, R_SM, IconSize::Medium),
-            Self::Primary | Self::Stop => (CTL_LG, R_SM, IconSize::Large),
+            Self::Ghost | Self::Boxed | Self::Stop => (CTL_MD, R_SM, IconSize::Medium),
             Self::Floating => (CTL_LG, R_FULL, IconSize::Large),
         }
     }
@@ -853,17 +850,6 @@ impl ButtonStyle {
                     ..quiet
                 }
             }
-            Self::Primary => ButtonLook {
-                fill: Some(theme::SEND_BG),
-                border: Some(if hovered {
-                    theme::IDE
-                } else {
-                    theme::SEND_BORDER
-                }),
-                pressed: pressed.then_some(tokens::IDE_A16),
-                icon: theme::SEND_FG,
-                text: theme::SEND_FG,
-            },
             Self::Stop => ButtonLook {
                 fill: Some(theme::DANGER_TINT),
                 border: Some(if hovered {
@@ -1037,7 +1023,7 @@ pub(crate) fn toggle_button(
 pub(crate) enum ButtonTone {
     /// ふつう。枠だけで地は無し。
     Normal,
-    /// 主。1 つの面（ダイアログ・カード・ポップオーバー）に 1 つだけ。送信と同じ塗らない紫（`SEND_*`）。
+    /// 主。1 つの面（ダイアログ・カード・ポップオーバー）に 1 つだけ。塗らない紫（`SEND_*`）。
     Primary,
     /// 控えめ。枠も地も無し。文の中の補助の操作と、カードの「断る」「取り下げる」。
     Quiet,

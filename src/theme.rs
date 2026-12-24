@@ -48,7 +48,7 @@ pub(crate) const GAUGE: Color32 = Color32::from_rgb(0x72, 0xb0, 0xe8);
 pub(crate) const OK_TINT: Color32 = Color32::from_rgb(0x1f, 0x2a, 0x23);
 pub(crate) const DANGER_TINT: Color32 = Color32::from_rgb(0x2a, 0x22, 0x22);
 
-// 送信ボタン（塗りつぶさない）。
+// 主ボタン（ダイアログとカードの決定。塗りつぶさない紫）。
 pub(crate) const SEND_BG: Color32 = Color32::from_rgb(0x2c, 0x28, 0x30);
 pub(crate) const SEND_BORDER: Color32 = Color32::from_rgb(0x4c, 0x44, 0x5e);
 pub(crate) const SEND_FG: Color32 = Color32::from_rgb(0xc5, 0xb9, 0xe6);

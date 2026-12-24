@@ -787,17 +787,32 @@ impl<'a> EmptyState<'a> {
                             }
                             if !self.actions.is_empty() {
                                 ui.add_space(tokens::SP_12);
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = tokens::SP_8;
-                                    for (index, action) in self.actions.iter().enumerate() {
-                                        if Button::new(action.icon, action.label, action.tone)
-                                            .show(ui)
-                                            .clicked()
-                                        {
-                                            clicked = Some(index);
+                                // ボタンの並びの幅を先に決めて、題と同じ真ん中に置く（`horizontal` は幅いっぱいを
+                                // 取るので、ボタンが左に寄る）。入りきらなければ折り返す。
+                                let gaps = tokens::SP_8 * (self.actions.len() - 1) as f32;
+                                let buttons: f32 = self
+                                    .actions
+                                    .iter()
+                                    .map(|action| {
+                                        crate::icons::text_button_width(ui.ctx(), action.label)
+                                    })
+                                    .sum();
+                                let width = (buttons + gaps).ceil().min(ui.available_width());
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(width, tokens::CTL_MD),
+                                    Layout::left_to_right(Align::Center).with_main_wrap(true),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::splat(tokens::SP_8);
+                                        for (index, action) in self.actions.iter().enumerate() {
+                                            if Button::new(action.icon, action.label, action.tone)
+                                                .show(ui)
+                                                .clicked()
+                                            {
+                                                clicked = Some(index);
+                                            }
                                         }
-                                    }
-                                });
+                                    },
+                                );
                             }
                         });
                 },
@@ -969,7 +984,7 @@ pub(crate) fn notification(
                         ui.add(
                             text(TextRole::Caption, view.place, theme::TEXT_SECONDARY).truncate(),
                         );
-                        ui.add(text(TextRole::Caption, view.time, theme::TEXT_TERTIARY));
+                        ui.add(text(TextRole::Caption, view.time, theme::TEXT_SECONDARY));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if icon_button(ui, Icon::Close, ButtonStyle::Small, dismiss_label, true)
                                 .clicked()

@@ -22,7 +22,7 @@ tanacode-ex は、Slack のようなチャンネルで複数の AI エージェ�
 - 選択は紫: 地 `BG_SELECTED_IDE`、アイコン `IDE`、文字 `TEXT_HEADING`。入力の補完の青（`SUGGESTION_SELECTED`）もやめて紫にそろえる。
 - 文字は `TEXT_HEADING`（見出しと選択中だけ）· `TEXT_PRIMARY`（本文）· `TEXT_SECONDARY`（補足・プレースホルダー）· `TEXT_TERTIARY`（無効と飾りだけ）。`TEXT_TERTIARY` は `BG_PANEL` で 3.5:1 なので、読ませる文字には使わない。
 - `TEXT_SECONDARY` は `#939089`。`BG_SURFACE` の上でも 4.8:1 で、4.5:1 を満たす（前の `#898781` は 4.2:1 で少し足りなかったので、明るくした）。
-- 主ボタン（送信とダイアログの決定）は塗らない紫（`SEND_BG`・`SEND_BORDER`・`SEND_FG`）の 1 種類だけ。紫で塗ったボタンはやめる。
+- 主ボタン（ダイアログとカードの決定）は塗らない紫（`SEND_BG`・`SEND_BORDER`・`SEND_FG`）の 1 種類だけ。紫で塗ったボタンはやめる。入力欄の送信は主にせず、下の段のほかの道具と同じ控えめのアイコンボタンにする。
 - 危ない操作は `DANGER_TINT` の地・`DANGER_A40` の枠・`DANGER` の文字。
 
 ### 状態の色

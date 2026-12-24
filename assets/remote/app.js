@@ -185,6 +185,7 @@
       if (inArchived() || inRoomArchive()) enterArchived();
       if (inRoomForm()) enterRoom();
       if (inAddFolder()) enterAddFolder();
+      if (inMemo()) enterMemo();
       if (inAgentInfo()) enterAgentInfo();
       // プッシュ通知の購読を Mac に送り直す（画面を開いたあと、はじめてつながったとき）
       syncPush();
@@ -314,7 +315,9 @@
   const inRoomForm = () => route().get('v') === 'channel' || route().get('i') === 'edit';
   // アーカイブしたチャンネルの画面。#v=archived
   const inRoomArchive = () => route().get('v') === 'archived';
-  const inAgentInfo = () => inInfo() && !inAddFolder() && Boolean(opened()) && !isPosts(opened());
+  // チャンネルの概要・エージェントのメモ（&i=memo）と、コンテキストの内訳（&i=context）
+  const inMemo = () => ['memo', 'context'].includes(route().get('i'));
+  const inAgentInfo = () => inInfo() && !inAddFolder() && !inMemo() && Boolean(opened()) && !isPosts(opened());
   // エージェント定義の一覧と編集の画面（&of=agent なら、チャンネルのエージェントの編集）
   const inDefs = () => ['defs', 'def'].includes(route().get('v'));
   // 自分の画面（ステータス・名前とアイコン・利用枠・スタンプ）。#v=me
@@ -758,6 +761,9 @@
     }), ...people);
     if (channel.archived) box.append(listRow({ lead: iconFace('archive'), name: M.archived_agents, count: channel.archived, tone: 'quiet', to: { a: opened(), i: 'archived' }, className: 'agent-row' }));
     view.append(box);
+    const notes = el('div', 'rows');
+    notes.append(listRow({ lead: iconFace('overview'), name: M.tab_overview, sub: M.memo_overview_note, to: { a: channel.key, i: 'memo' }, tag: icon('chevron'), className: 'agent-row' }));
+    view.append(el('h3', 'section-title', M.memo_section), notes);
     workRows(view, channel.key);
     roomRows(view, channel);
   }
@@ -936,6 +942,12 @@
     }
     box.append(actRow({ name: 'download', label: M.export_title, sub: M.talk_export_note, disabled: !info.exports, onClick: () => exportSheet(key) }));
     view.append(box);
+    const notes = el('div', 'rows');
+    notes.append(
+      listRow({ lead: iconFace('memo'), name: M.tab_memo, sub: M.memo_agent_note, to: { a: key, i: 'memo' }, tag: icon('chevron'), className: 'agent-row' }),
+      listRow({ lead: iconFace('context'), name: M.tab_context, sub: info.context, to: { a: key, i: 'context' }, tag: icon('chevron'), className: 'agent-row' }),
+    );
+    view.append(el('h3', 'section-title', M.memo_section), notes);
     if (info.tasks.length) {
       view.append(el('h3', 'section-title', M.task_tray_title));
       const tasks = el('div', 'rows tasks');
@@ -1317,6 +1329,252 @@
     view.append(files);
   }
 
+  // ---- 概要・メモ・コンテキストの画面 ----
+  // 中身も変更も Mac が持つ（phone_memo.rs）。
+  // memo: { key, page: 'memo'|'context', closed, bySize, value, error, busy, note, cards: 開いたカードの中身, editing: { id, title, body }, drafts: 区切りごとの書きかけ }
+  let memo = null;
+  const MEMO_POLL_MS = 5000;
+  const SECTIONS = { purpose: ['info', M.overview_purpose], remember: ['pin', M.overview_remember], progress: ['flow', M.overview_progress], remaining: ['tasks', M.overview_remaining], for_user: ['user', M.overview_for_user] };
+  const CONTEXT_KINDS = { request: ['user', M.context_kind_request], reply: ['chat', M.context_kind_reply], call: ['code', M.context_kind_call], result: ['result', M.context_kind_result] };
+  function enterMemo() {
+    const [key, page] = [opened(), route().get('i')];
+    if (!memo || memo.key !== key || memo.page !== page) memo = { key, page, closed: false, bySize: true, value: null, error: '', busy: false, note: '', cards: new Map(), editing: null, drafts: {} };
+    render();
+    return readMemo();
+  }
+  async function readMemo() {
+    const mine = memo;
+    let error = '';
+    let { value } = mine;
+    const { closed, bySize } = mine;
+    try {
+      const got = mine.page === 'context' ? await call('memo_context', { agent: mine.key, by_size: bySize }) : await call('memo_open', { agent: mine.key, closed });
+      if (got.state === 'ready') value = got;
+      else error = M.error_not_found;
+      for (const id of mine.cards.keys()) {
+        const card = await call('memo_card', { agent: mine.key, card: id });
+        if (card.state === 'ready') mine.cards.set(id, card);
+        else mine.cards.delete(id);
+      }
+    } catch (failed) {
+      if (failed.message !== 'offline') error = failure(failed);
+    }
+    // 読んでいる間に並びや表示を変えたら、その読み直しに任せる
+    if (memo !== mine || !inMemo() || mine.closed !== closed || mine.bySize !== bySize) return;
+    const shown = JSON.stringify([value, error, [...mine.cards]]);
+    if (mine.shown === shown) return;
+    Object.assign(mine, { value, error, shown });
+    render();
+  }
+  // エージェントが書き換えるので、見ている間は読み直す（中身が同じなら描き直さない）
+  setInterval(() => { if (inMemo() && memo && memo.value && !memo.busy && !memo.editing && !document.hidden) readMemo(); }, MEMO_POLL_MS);
+  async function memoAct(kind, args, done = () => {}) {
+    const mine = memo;
+    if (mine.busy) return;
+    Object.assign(mine, { busy: true, note: '' });
+    try {
+      const value = await call(`memo_${kind}`, { agent: mine.key, ...args });
+      if (value.state === 'done') done();
+      else mine.note = value.reason || M.error_not_found;
+    } catch (error) {
+      mine.note = failure(error);
+    }
+    mine.busy = false;
+    mine.shown = '';
+    if (memo === mine && inMemo()) readMemo();
+  }
+  const memoSet = (change) => { Object.assign(memo, change, { shown: '' }); render(); readMemo(); };
+  function filters(choices) {
+    const box = el('div', 'filters');
+    box.append(...choices.map(([name, on, run]) => {
+      const node = button('filter-chip', name, run);
+      node.setAttribute('aria-pressed', String(on));
+      return node;
+    }));
+    return box;
+  }
+  function renderMemo(view) {
+    if (!memo) return;
+    const { key } = memo;
+    const posts = isPosts(key);
+    const owner = posts ? list.channels.find((channel) => channel.key === key) : agentsOf().find(({ agent }) => agent.key === key);
+    const of = !owner ? '' : posts ? `#${owner.name}` : `@${owner.agent.name}`;
+    setTitle(memo.page === 'context' ? M.tab_context : posts ? M.tab_overview : M.tab_memo, of);
+    if (memo.error) return view.append(el('p', 'lead', memo.error));
+    const { value } = memo;
+    if (!value) return;
+    if (memo.page === 'context') return renderContext(view, value);
+    view.append(filters([[M.memo_show_closed, memo.closed, () => memoSet({ closed: !memo.closed })]]));
+    if (memo.note) {
+      const note = el('p', 'field-error add-note', memo.note);
+      note.setAttribute('role', 'alert');
+      view.append(note);
+    }
+    if (posts) for (const section of value.sections) memoSection(view, section);
+    else {
+      if (!value.lists.length) view.append(el('p', 'lead', M.memo_empty));
+      for (const list of value.lists) memoList(view, list);
+    }
+  }
+  function memoSection(view, section) {
+    const [name, label] = SECTIONS[section.id];
+    const waiting = section.cards.filter((card) => !card.closed && !card.checked).length;
+    const head = el('h3', 'section-title memo-head');
+    head.append(icon(name), el('span', '', section.checkable ? `${label} ${waiting}` : label));
+    view.append(head);
+    const box = el('div', 'rows memo-cards');
+    for (const card of section.cards) box.append(memoCard(card, section));
+    if (!section.cards.length) box.append(el('p', 'row-sub memo-none', section.id === 'progress' ? M.overview_progress_empty : M.memo_no_cards));
+    view.append(box);
+    if (!section.writable) return;
+    const form = el('form', 'memo-add');
+    const input = el('input', `when-input memo-new-${section.id}`);
+    input.placeholder = M.overview_add_hint;
+    input.setAttribute('aria-label', `${label}: ${M.overview_add_hint}`);
+    input.value = memo.drafts[section.id] || '';
+    input.autocomplete = 'off';
+    input.enterKeyHint = 'done';
+    const send = iconButton('tool-button', 'add', M.overview_add);
+    send.type = 'submit';
+    const ready = () => { send.disabled = !input.value.trim(); };
+    input.addEventListener('input', () => { memo.drafts[section.id] = input.value; ready(); });
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      if (input.value.trim()) memoAct('add', { section: section.id, title: input.value.trim() }, () => { memo.drafts[section.id] = ''; });
+    });
+    ready();
+    form.append(input, send);
+    view.append(form);
+  }
+  function memoTool(name, label, run) {
+    const node = button('icon-button memo-tool', undefined, run);
+    node.append(icon(name));
+    node.setAttribute('aria-label', label);
+    return node;
+  }
+  function memoList(view, list) {
+    const head = el('h3', 'section-title memo-head');
+    const name = el('span', list.closed ? 'memo-closed' : '', list.name);
+    head.append(name);
+    if (list.kind) head.append(el('span', 'memo-kind', list.kind));
+    if (list.removable) {
+      const label = list.closed ? M.memo_restore : M.memo_remove_list;
+      head.append(memoTool(list.closed ? 'unarchive' : 'trash', `${label}: ${list.name}`, () => {
+        if (list.closed || window.confirm(M.memo_remove_list_confirm.replace('{name}', list.name))) memoAct('remove_list', { list: list.id, on: !list.closed });
+      }));
+    }
+    view.append(head);
+    if (list.note) view.append(el('p', 'field-note add-note', list.note));
+    const box = el('div', 'rows memo-cards');
+    for (const card of list.cards) box.append(memoCard(card, null, list));
+    if (!list.cards.length) box.append(el('p', 'row-sub memo-none', M.memo_no_cards));
+    view.append(box);
+  }
+  // カード 1 枚。section はチャンネルの概要の区切り、list はエージェントのメモのリスト（チェックは見せるだけ）
+  function memoCard(card, section, list) {
+    const node = el('div', `memo-card${card.closed ? ' closed' : card.checked ? ' done' : ''}`);
+    const row = el('div', 'memo-row');
+    if (section ? section.checkable : list.todo) {
+      const check = el('input', 'memo-check');
+      check.type = 'checkbox';
+      check.checked = card.checked;
+      check.disabled = !section || card.closed;
+      check.setAttribute('aria-label', card.title);
+      check.addEventListener('change', () => memoAct('check', { card: card.id, on: check.checked }));
+      row.append(check);
+    } else row.append(el('span', 'memo-dot'));
+    const open = memo.cards.get(card.id);
+    const title = button('memo-title', undefined, async () => {
+      if (memo.cards.delete(card.id)) return memoSet({ editing: null });
+      try {
+        const got = await call('memo_card', { agent: memo.key, card: card.id });
+        if (got.state === 'ready') memo.cards.set(card.id, got);
+      } catch (error) { memo.note = failure(error); }
+      return memoSet({});
+    });
+    title.setAttribute('aria-expanded', String(Boolean(open)));
+    title.append(el('span', 'memo-name', card.owner ? `${card.owner}: ${card.title}` : `#${card.number} ${card.title}`));
+    if (card.assignee) title.append(el('span', 'row-sub', `${M.overview_assignee}: ${card.assignee}`));
+    row.append(title);
+    const tool = (name, label, run) => memoTool(name, `${label}: ${card.title}`, run);
+    if (card.thread) row.append(tool('thread', M.overview_open_thread, () => go({ a: card.thread })));
+    row.append(card.closed ? tool('unarchive', M.memo_restore, () => memoAct('remove', { card: card.id, on: false })) : tool('close', M.memo_remove_card, () => memoAct('remove', { card: card.id, on: true })));
+    node.append(row);
+    if (memo.editing && memo.editing.id === card.id) node.append(memoForm());
+    else if (open) node.append(memoDetail(card, open, section && section.writable && !card.closed));
+    return node;
+  }
+  function memoDetail(card, open, writable) {
+    const node = el('div', 'memo-detail');
+    node.append(el('p', 'memo-full', open.title));
+    if (open.body.trim()) node.append(markdown(open.body, whoNow()));
+    for (const note of open.notes) node.append(el('p', 'row-sub', `${note.who}: ${note.text}`));
+    if (writable) node.append(iconButton('tool-button', 'edit', M.overview_edit, () => { memo.editing = { id: card.id, title: open.title, body: open.body }; render(); }));
+    return node;
+  }
+  function memoForm() {
+    const { editing } = memo;
+    const node = el('form', 'memo-detail');
+    const title = el('input', 'when-input memo-edit-title');
+    title.value = editing.title;
+    title.placeholder = M.overview_title_hint;
+    title.setAttribute('aria-label', M.overview_title_hint);
+    const body = el('textarea', 'when-input memo-edit-body');
+    body.value = editing.body;
+    body.rows = 5;
+    body.placeholder = M.overview_body_hint;
+    body.setAttribute('aria-label', M.overview_body_hint);
+    const save = iconButton('tool-button primary-tool', 'check', M.save);
+    save.type = 'submit';
+    const ready = () => { save.disabled = !title.value.trim(); };
+    title.addEventListener('input', () => { editing.title = title.value; ready(); });
+    body.addEventListener('input', () => { editing.body = body.value; });
+    node.addEventListener('submit', (event) => {
+      event.preventDefault();
+      memoAct('edit', { card: editing.id, title: editing.title, body: editing.body }, () => { memo.editing = null; });
+    });
+    const tools = el('div', 'me-tools');
+    tools.append(save, iconButton('tool-button', 'close', M.file_cancel, () => { memo.editing = null; render(); }));
+    ready();
+    node.append(title, body, tools);
+    return node;
+  }
+  function renderContext(view, value) {
+    view.append(el('p', 'field-note add-note', value.total), meterOf(value.percent, M.tab_context));
+    if (!value.items.length) return view.append(el('p', 'lead', M.context_empty));
+    view.append(filters([[M.context_sort_size, memo.bySize, () => memoSet({ bySize: true })], [M.context_sort_order, !memo.bySize, () => memoSet({ bySize: false })]]));
+    const box = el('div', 'rows');
+    for (const item of value.items) {
+      const [name, kind] = CONTEXT_KINDS[item.kind];
+      const row = el('div', `context-row ${item.kind}`);
+      const text = el('span', 'context-text', item.label);
+      const mark = icon(name);
+      const bar = el('span', 'context-bar');
+      const fill = el('span');
+      fill.style.width = `${item.share}%`;
+      bar.append(fill);
+      const spoken = el('span', 'context-kind', kind);
+      row.append(mark, spoken, text, el('span', 'context-size', item.size), bar);
+      box.append(row);
+    }
+    view.append(box);
+    if (value.more) view.append(el('p', 'field-note add-note', M.memo_context_more.replace('{n}', value.more)));
+    return undefined;
+  }
+  // 使った割合の棒
+  function meterOf(percent, label) {
+    const meter = el('div', `usage-meter${percent >= 100 ? ' full' : percent >= 80 ? ' high' : ''}`);
+    meter.setAttribute('role', 'meter');
+    meter.setAttribute('aria-label', label);
+    meter.setAttribute('aria-valuenow', percent);
+    meter.setAttribute('aria-valuemin', 0);
+    meter.setAttribute('aria-valuemax', 100);
+    const fill = el('span');
+    fill.style.width = `${Math.min(100, percent)}%`;
+    meter.append(fill);
+    return meter;
+  }
+
   // ---- 自分の画面 ----
   // 検証と保存は Mac が行う（phone_me.rs）。
   // me: { value: 届いた中身（まだなら null）, error, busy, name: 打っている名前, note, refused: { field, reason }, stamp: { data, url, name, meaning } }
@@ -1474,16 +1732,7 @@
           const row = el('div', 'usage-row');
           const head = el('div', 'usage-head');
           head.append(el('span', '', limit.name), el('span', '', `${limit.percent}%`));
-          const meter = el('div', `usage-meter${limit.percent >= 100 ? ' full' : limit.percent >= 80 ? ' high' : ''}`);
-          meter.setAttribute('role', 'meter');
-          meter.setAttribute('aria-label', limit.name);
-          meter.setAttribute('aria-valuenow', limit.percent);
-          meter.setAttribute('aria-valuemin', 0);
-          meter.setAttribute('aria-valuemax', 100);
-          const fill = el('span');
-          fill.style.width = `${Math.min(100, limit.percent)}%`;
-          meter.append(fill);
-          row.append(head, meter);
+          row.append(head, meterOf(limit.percent, limit.name));
           if (limit.reset) row.append(el('div', 'usage-note', limit.reset));
           card.append(row);
         }
@@ -5855,7 +6104,7 @@
     else if (opened() && params.has('g')) { if (scm) (scm.diff ? renderDiff : renderScm)(view); }
     else if (opened() && params.has('f')) { if (file) renderFile(view); }
     else if (opened() && params.has('d')) { if (folder) renderFolder(view); }
-    else if (opened() && params.has('i')) (inRoomForm() ? renderRoom : inAddFolder() ? renderFolders : inAdd() ? renderAdd : inArchived() ? renderArchived : inAgentInfo() ? renderAgentInfo : renderInfo)(view);
+    else if (opened() && params.has('i')) (inRoomForm() ? renderRoom : inMemo() ? renderMemo : inAddFolder() ? renderFolders : inAdd() ? renderAdd : inArchived() ? renderArchived : inAgentInfo() ? renderAgentInfo : renderInfo)(view);
     else if (opened()) renderConversation(view);
     else if (inDefs()) (params.get('v') === 'def' ? renderDef : renderDefs)(view);
     else if (inRoomForm()) renderRoom(view);
@@ -6075,6 +6324,7 @@
       else if (inArchived() || inRoomArchive()) enterArchived();
       else if (inRoomForm()) enterRoom();
       else if (inAddFolder()) enterAddFolder();
+      else if (inMemo()) enterMemo();
       else if (inAgentInfo()) enterAgentInfo();
       else render();
     }

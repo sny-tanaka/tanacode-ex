@@ -1039,6 +1039,120 @@ pub(crate) fn parse_me_request(message: &Value) -> Option<MeRequest> {
     })
 }
 
+/// 「概要」「メモ」「コンテキスト」の画面からの依頼の中身。カードとリストは番号で指す。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum MemoDeed {
+    /// 一覧（`closed` なら、閉じたカードと削除したリストも）。
+    Open {
+        closed: bool,
+    },
+    /// カード 1 枚の本文と記録。
+    Card {
+        card: i64,
+    },
+    /// チェックを付ける・外す。
+    Check {
+        card: i64,
+        on: bool,
+    },
+    /// 削除する・復元する。
+    Remove {
+        card: i64,
+        on: bool,
+    },
+    Edit {
+        card: i64,
+        title: String,
+        body: String,
+    },
+    Add {
+        section: String,
+        title: String,
+    },
+    RemoveList {
+        list: i64,
+        on: bool,
+    },
+    /// コンテキストの内訳。
+    Context {
+        by_size: bool,
+    },
+}
+
+impl MemoDeed {
+    /// 指しているカード。
+    pub(crate) fn card(&self) -> Option<i64> {
+        match self {
+            Self::Card { card }
+            | Self::Check { card, .. }
+            | Self::Remove { card, .. }
+            | Self::Edit { card, .. } => Some(*card),
+            _ => None,
+        }
+    }
+}
+
+/// メモとコンテキストの画面からの依頼（`{type:call, kind:memo_open など, agent: 場所の鍵, …}`）。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MemoRequest {
+    pub agent: String,
+    pub deed: MemoDeed,
+    pub answer: Answer<Value>,
+}
+
+/// メモとコンテキストの画面からの依頼の種類の頭。
+const MEMO_CALL: &str = "memo_";
+/// カードの本文の長さの上限（バイト）。保存するときに、メモの側の字数の上限でも切る。
+const MAX_CARD_BODY: usize = 128 * 1024;
+
+/// メモとコンテキストの画面からの依頼を読む（形が違えば `None`）。
+pub(crate) fn parse_memo_request(message: &Value) -> Option<MemoRequest> {
+    let text = |key: &str, max: usize| {
+        message[key]
+            .as_str()
+            .filter(|value| value.len() <= max)
+            .map(str::to_owned)
+    };
+    let on = || message["on"].as_bool();
+    let card = || message["card"].as_i64();
+    let deed = match message["kind"].as_str()?.strip_prefix(MEMO_CALL)? {
+        "open" => MemoDeed::Open {
+            closed: message["closed"].as_bool()?,
+        },
+        "card" => MemoDeed::Card { card: card()? },
+        "check" => MemoDeed::Check {
+            card: card()?,
+            on: on()?,
+        },
+        "remove" => MemoDeed::Remove {
+            card: card()?,
+            on: on()?,
+        },
+        "edit" => MemoDeed::Edit {
+            card: card()?,
+            title: text("title", MAX_DEFINITION_FIELD)?,
+            body: text("body", MAX_CARD_BODY)?,
+        },
+        "add" => MemoDeed::Add {
+            section: text("section", MAX_TOKEN)?,
+            title: text("title", MAX_DEFINITION_FIELD)?,
+        },
+        "remove_list" => MemoDeed::RemoveList {
+            list: message["list"].as_i64()?,
+            on: on()?,
+        },
+        "context" => MemoDeed::Context {
+            by_size: message["by_size"].as_bool()?,
+        },
+        _ => return None,
+    };
+    Some(MemoRequest {
+        agent: text("agent", MAX_TOKEN)?,
+        deed,
+        answer: Answer::default(),
+    })
+}
+
 /// エージェントとの会話への、スマホからの操作。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum TalkDeed {
@@ -1255,6 +1369,7 @@ pub(crate) fn is_screen_call(kind: &str) -> bool {
         SCHEDULE_CALL,
         TALK_CALL,
         ME_CALL,
+        MEMO_CALL,
     ]
     .iter()
     .any(|head| kind.starts_with(head))
@@ -1272,6 +1387,9 @@ pub(crate) fn parse_screen_command(message: &Value, answer: Answer<Value>) -> Op
     } else if kind.starts_with(ME_CALL) {
         let request = parse_me_request(message)?;
         Some(Command::Me(MeRequest { answer, ..request }))
+    } else if kind.starts_with(MEMO_CALL) {
+        let request = parse_memo_request(message)?;
+        Some(Command::Memo(MemoRequest { answer, ..request }))
     } else if kind.starts_with(TALK_CALL) {
         let request = parse_talk_request(message)?;
         Some(Command::Talk(TalkRequest { answer, ..request }))
@@ -1406,6 +1524,8 @@ pub(crate) enum Command {
     Schedule(ScheduleRequest),
     Talk(TalkRequest),
     Me(MeRequest),
+    /// 「概要」「メモ」「コンテキスト」の画面からの依頼。
+    Memo(MemoRequest),
     Permission {
         agent: String,
         id: String,

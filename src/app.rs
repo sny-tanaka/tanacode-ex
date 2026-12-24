@@ -2364,6 +2364,8 @@ enum SettingsPage {
     Profile,
     /// 接続（名前・種類・キー・URL を複数登録）と、既定の接続とモデル。
     Connections,
+    /// エージェント定義の一覧（追加・編集・削除）。
+    Templates,
     /// 言語・通知・最適化圧縮・アップデート。
     General,
     /// 確認なしで通すツールと、1Password のリンク。
@@ -2375,9 +2377,10 @@ enum SettingsPage {
 }
 
 impl SettingsPage {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Profile,
         Self::Connections,
+        Self::Templates,
         Self::General,
         Self::Permissions,
         Self::Plugins,
@@ -2389,6 +2392,7 @@ impl SettingsPage {
         match self {
             Self::Profile => Icon::User,
             Self::Connections => Icon::Plug,
+            Self::Templates => Icon::Users,
             Self::General => Icon::Gear,
             Self::Permissions => Icon::Lock,
             Self::Remote => Icon::Remote,
@@ -2400,6 +2404,7 @@ impl SettingsPage {
         match self {
             Self::Profile => "settings_profile",
             Self::Connections => "settings_connections",
+            Self::Templates => "templates",
             Self::General => "settings_general",
             Self::Permissions => "settings_permissions",
             Self::Remote => "settings_remote",
@@ -2677,7 +2682,7 @@ struct ChannelDraft {
     adding: bool,
 }
 
-/// 一覧の「エージェント定義」から開くプロフィールの窓（Slack のアプリのプロフィール）。
+/// エージェント定義を作る・直す窓（設定・「エージェントを追加」の窓・⌘K から開く）。
 #[derive(Clone, Debug, Default)]
 struct AgentProfile {
     /// テンプレの ID。
@@ -16177,7 +16182,6 @@ impl TanacodeApp {
         let archive = self.l.t("archive");
         let rename = self.l.t("rename");
         let edit_profile = self.l.t("edit_profile");
-        let edit_template = self.l.t("agent_profile_title");
         let edit_agent = self.l.t("agent_edit");
         let remove_agent = self.l.t("agent_remove");
         let remove_agent_menu = self.l.t("agent_remove_menu");
@@ -16292,9 +16296,7 @@ impl TanacodeApp {
         } else {
             "unread_only_off"
         });
-        let templates_title = self.l.t("templates");
         let new_channel_label = self.l.t("list_channel_add");
-        let templates_add = self.l.t("templates_add");
         // ⌘1 で頼まれていれば、選んでいる行にフォーカスを移す。
         let focus_row = self.focus_pane == Some(FocusPane::List);
         let mut row_focused = false;
@@ -16655,45 +16657,6 @@ impl TanacodeApp {
                 {
                     action = Some(ListAction::Archived(ArchiveKind::Channels));
                 }
-                // Slack の「アプリ」の欄にならい、チャンネルを跨ぐテンプレを並べる。
-                let mut header = list::ListHeaderResponse::default();
-                let agents_open = list::list_header(
-                    ui,
-                    egui::Id::unique("list_header_agents"),
-                    &templates_title,
-                    self.templates.len(),
-                    None,
-                    list::ListHeaderActions {
-                        add: Some(&templates_add),
-                        filter: None,
-                    },
-                    &mut header,
-                );
-                if header.add {
-                    action = Some(ListAction::NewTemplate);
-                }
-                if agents_open {
-                    for template in &self.templates {
-                        let title = format!("@{}", template.name);
-                        let selected = self
-                            .agent_profile
-                            .as_ref()
-                            .is_some_and(|profile| profile.template == template.id);
-                        let paint =
-                            |ui: &Ui, rect: Rect| self.paint_template_avatar(ui, rect, template);
-                        // 乗せると編集の鉛筆を出す（行を押しても同じ窓を開く）。
-                        let buttons = [(Icon::Edit, edit_template.as_str())];
-                        let row = list::ListRow::new(list::RowKind::Single, &title)
-                            .id(egui::Id::unique(("template_row", &template.id)))
-                            .lead(list::Lead::Avatar(&paint))
-                            .selected(selected)
-                            .actions(&buttons)
-                            .show(ui);
-                        if row.clicked() || row.action.is_some() {
-                            action = Some(ListAction::OpenTemplate(template.id.clone()));
-                        }
-                    }
-                }
                 ui.add_space(tokens::SP_12);
             });
         if row_focused {
@@ -16720,10 +16683,6 @@ impl TanacodeApp {
             // チャンネルから外すのはアーカイブと同じで戻せるので、確認を出さず取り消しのトーストを出す。
             Some(ListAction::RemoveAgent(index)) => {
                 self.archive_agent_with_undo(index, ArchiveCause::RemoveFromChannel);
-            }
-            Some(ListAction::OpenTemplate(id)) => self.open_agent_profile(&id),
-            Some(ListAction::NewTemplate) => {
-                self.new_template();
             }
             Some(ListAction::NewChannel) => self.new_channel(),
             Some(ListAction::EditProfile(member)) => self.open_profile(member),
@@ -21868,7 +21827,7 @@ impl TanacodeApp {
                 });
             }
         }
-        // 左の列の「エージェント定義」。押すと左の列と同じく、そのプロフィールを開く。
+        // エージェント定義。押すと、直す窓を開く。
         for template in &self.templates {
             entries.push(Entry {
                 target: Target::Template(template.id.clone()),
@@ -24202,6 +24161,10 @@ impl TanacodeApp {
         let Some(mut page) = self.settings_page else {
             return;
         };
+        // この窓からテンプレを作っている・直している間は、そちらだけを出す（窓は 1 つずつ。閉じるとこの窓へ戻る）。
+        if self.agent_profile.is_some() {
+            return;
+        }
         // 大きな窓（760×560）。左にナビ 184、右に本文（内側 24・スクロール）。変えたらすぐ保存するので下の帯は無い。
         // 接続を足している・直している間は、外を押しても閉じない。
         let title = self.l.t("settings");
@@ -24259,6 +24222,7 @@ impl TanacodeApp {
                                 match page {
                                     SettingsPage::Profile => self.profile_page(ui),
                                     SettingsPage::Connections => self.connections_page(ui, width),
+                                    SettingsPage::Templates => self.templates_page(ui),
                                     SettingsPage::General => {
                                         self.language_section(ui);
                                         self.notification_section(ui);
@@ -24298,6 +24262,45 @@ impl TanacodeApp {
             self.removing_connection = None;
             self.removing_device = None;
             self.removing_key = None;
+        }
+    }
+
+    /// 設定の「エージェント定義」。チャンネルを跨ぐテンプレを並べ、行か鉛筆で直す窓を開きます（消すのもその窓）。
+    fn templates_page(&mut self, ui: &mut Ui) {
+        ui.add_space(tokens::SP_4);
+        section_title(ui, self.l.t("templates"));
+        if self.templates.is_empty() {
+            if no_templates(ui, &self.l) {
+                self.new_template();
+            }
+            return;
+        }
+        widgets::form_help(ui, &self.l.t("templates_help"));
+        let edit = self.l.t("agent_profile_title");
+        let mut open = None;
+        let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, tokens::SP_2);
+        for template in &self.templates {
+            let title = format!("@{}", template.name);
+            let uses = self.template_uses(template);
+            let paint = |ui: &Ui, rect: Rect| self.paint_template_avatar(ui, rect, template);
+            let buttons = [(Icon::Edit, edit.as_str())];
+            let row = list::ListRow::new(list::RowKind::Double, &title)
+                .id(egui::Id::unique(("template_row", &template.id)))
+                .lead(list::Lead::Avatar(&paint))
+                .sub(list::Sub::Text(&uses))
+                .actions(&buttons)
+                .flush()
+                .show(ui);
+            if row.clicked() || row.action.is_some() {
+                open = Some(template.id.clone());
+            }
+        }
+        ui.spacing_mut().item_spacing.y = gap;
+        ui.add_space(tokens::SP_8);
+        if icon_text_button(ui, Icon::Add, &self.l.t("no_templates_new")).clicked() {
+            self.new_template();
+        } else if let Some(id) = open {
+            self.open_agent_profile(&id);
         }
     }
 
@@ -27912,7 +27915,9 @@ impl TanacodeApp {
         let folder_missing = self.channel_workspace(channel).is_none();
         let mut choose_folder = false;
         let mut new_template = false;
+        let mut edit_template = None;
         let mut chosen = None;
+        let edit_label = self.l.t("agent_profile_title");
         let clear = self.l.t("search_clear");
         let close_label = self.l.t("close");
         // 行の「追加」はすぐ足すので、決定のボタンは置かず × で閉じる。
@@ -27966,13 +27971,30 @@ impl TanacodeApp {
                             {
                                 chosen = Some(choice.clone());
                             }
+                            if let InviteChoice::Template(id) = choice
+                                && icon_button(
+                                    ui,
+                                    Icon::Edit,
+                                    ButtonStyle::Boxed,
+                                    &edit_label,
+                                    true,
+                                )
+                                .clicked()
+                            {
+                                edit_template = Some(id.clone());
+                            }
                         });
                     });
                 }
                 if self.templates.is_empty() {
                     new_template = no_templates(ui, &self.l);
-                } else if rows.is_empty() {
-                    widgets::form_help(ui, &self.l.t("add_agents_none"));
+                } else {
+                    if rows.is_empty() {
+                        widgets::form_help(ui, &self.l.t("add_agents_none"));
+                    }
+                    ui.add_space(tokens::SP_4);
+                    new_template =
+                        icon_text_button(ui, Icon::Add, &self.l.t("no_templates_new")).clicked();
                 }
                 if !adding.added.is_empty() {
                     ui.add_space(tokens::SP_4);
@@ -28031,10 +28053,14 @@ impl TanacodeApp {
             }
         }
         if !close {
-            self.add_agents = Some(adding);
             if new_template {
+                // 戻ったときに、作ったテンプレが絞り込みで隠れないようにする。
+                adding.query.clear();
                 self.new_template();
+            } else if let Some(id) = edit_template {
+                self.open_agent_profile(&id);
             }
+            self.add_agents = Some(adding);
         }
     }
 
@@ -29705,15 +29731,9 @@ impl TanacodeApp {
                                     }
                                 }
                             }
+                            // 進んだあとに、チャンネルマスターのツールで全部消えたとき。
                             if self.templates.is_empty() {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(l.t("channel_create_no_templates"))
-                                            .size(tokens::TextRole::Caption.size())
-                                            .color(theme::TEXT_SECONDARY),
-                                    )
-                                    .wrap(),
-                                );
+                                new_template = no_templates(ui, l);
                             }
                         });
                     if let Some(problem) = draft.problem {
@@ -30055,7 +30075,14 @@ impl TanacodeApp {
                                         }
                                     }
                                     [only] => {
-                                        note(ui, self.template_summary(only));
+                                        note(
+                                            ui,
+                                            format!(
+                                                "@{} · {}",
+                                                only.name,
+                                                self.template_uses(only)
+                                            ),
+                                        );
                                         if icon_text_button(
                                             ui,
                                             Icon::Edit,
@@ -30154,8 +30181,8 @@ impl TanacodeApp {
         self.notices_area(ui);
     }
 
-    /// テンプレの名前と、使う接続・モデル（決めていなければ今の既定）を 1 行にした物。
-    fn template_summary(&self, template: &StoredTemplate) -> String {
+    /// テンプレが使う接続とモデル（決めていなければ今の既定）を 1 行にした物。
+    fn template_uses(&self, template: &StoredTemplate) -> String {
         let chosen = template
             .connection_id
             .as_deref()
@@ -30166,7 +30193,7 @@ impl TanacodeApp {
             None => (self.default_connection(), self.model.trim()),
         };
         let connection = connection.map_or("", |profile| profile.name.as_str());
-        [&format!("@{}", template.name), connection, model]
+        [connection, model]
             .into_iter()
             .filter(|part| !part.is_empty())
             .collect::<Vec<_>>()
@@ -34567,10 +34594,6 @@ enum InviteChoice {
 /// 一覧で押されたもの。描き終えてから反映します。
 #[derive(Clone)]
 enum ListAction {
-    /// 一覧の「エージェント定義」の 1 つ（ID）のプロフィールを開く。
-    OpenTemplate(String),
-    /// 「エージェント定義」の見出しの ＋。
-    NewTemplate,
     /// 「チャンネル」の見出しの ＋。
     NewChannel,
     SelectChannel(usize),
@@ -60816,8 +60839,14 @@ mod tests {
         app.store_template(reviewer_template());
         let mut harness = harness(app);
         harness.run_steps(3);
-        // 一覧の「エージェント定義」の欄に並び、押すとプロフィールが開く。設定にテンプレの頁は無い。
-        harness.get_by_label("@reviewer").click();
+        // 左の一覧には並ばない。設定の「エージェント定義」に使う接続とモデルつきで並び、押すと直す窓が開く。
+        assert!(harness.query_by_label("@reviewer").is_none());
+        assert!(harness.query_by_label("Agent definitions").is_none());
+        harness.state_mut().open_settings(SettingsPage::Connections);
+        harness.run_steps(6);
+        harness.get_by_label("Agent definitions").click();
+        harness.run_steps(6);
+        harness.get_by_label_contains("@reviewer").click();
         // 窓は中身の高さが決まるまで数フレームかけて真ん中に寄るので、落ち着くまで回してから押す。
         harness.run_steps(6);
         harness.get_by_label("Add an agent from this definition");
@@ -60831,7 +60860,11 @@ mod tests {
         assert_toasts_clear_of(&harness, "Close");
         harness.get_by_label("Close").click();
         harness.run_steps(3);
+        // 閉じると、設定の同じページへ戻る。
         assert!(harness.state().agent_profile.is_none());
+        assert!(harness.state().settings_page == Some(SettingsPage::Templates));
+        harness.state_mut().settings_page = None;
+        harness.run_steps(3);
         let names: Vec<String> = harness
             .state()
             .agents
@@ -60865,13 +60898,10 @@ mod tests {
         harness.get_all_by_label("Close").last().unwrap().click();
         harness.run_steps(3);
         assert_eq!(harness.state().channels[0].members.len(), 4);
-        assert!(
-            !SettingsPage::ALL
-                .iter()
-                .any(|page| page.label_key() == "settings_templates")
-        );
-        // 「＋ エージェント定義を追加」で下書きの窓が開き、作成を押すと登録して窓を閉じ、一覧に並ぶ。
-        harness.get_by_label("Add an agent definition").click();
+        // 設定の「エージェント定義を作成」で下書きの窓が開き、作成を押すと登録して設定に戻り、そこに並ぶ。
+        harness.state_mut().open_settings(SettingsPage::Templates);
+        harness.run_steps(6);
+        harness.get_by_label("Create an agent definition").click();
         harness.run_steps(3);
         assert_eq!(harness.state().templates.len(), 1);
         harness.get_by_label("Create").click();
@@ -60910,7 +60940,9 @@ mod tests {
         let mut harness = harness(app);
         harness.run_steps(3);
         // 開いただけでは、一覧にも保存先にも増えない。
-        harness.get_by_label("Add an agent definition").click();
+        harness.state_mut().open_settings(SettingsPage::Templates);
+        harness.run_steps(6);
+        harness.get_by_label("Create an agent definition").click();
         harness.run_steps(3);
         assert!(
             harness
@@ -60942,7 +60974,9 @@ mod tests {
         assert_eq!(harness.state().templates.len(), 1);
         assert_eq!(saved_templates(&harness), 1);
         // 右上の閉じるでも同じ。
-        harness.get_by_label("Add an agent definition").click();
+        harness.state_mut().open_settings(SettingsPage::Templates);
+        harness.run_steps(6);
+        harness.get_by_label("Create an agent definition").click();
         harness.run_steps(3);
         harness.get_all_by_label("Close").last().unwrap().click();
         harness.run_steps(3);
@@ -60950,7 +60984,9 @@ mod tests {
         assert_eq!(harness.state().templates.len(), 1);
         assert_eq!(saved_templates(&harness), 1);
         // 作成を押せば、下書きで直した中身のまま 1 つできる。
-        harness.get_by_label("Add an agent definition").click();
+        harness.state_mut().open_settings(SettingsPage::Templates);
+        harness.run_steps(6);
+        harness.get_by_label("Create an agent definition").click();
         harness.run_steps(3);
         harness
             .state_mut()
@@ -60983,7 +61019,9 @@ mod tests {
         app.set_language("en".to_owned());
         let mut harness = harness_sized(app, egui::vec2(1280.0, 1000.0));
         harness.run_steps(3);
-        harness.get_by_label("Add an agent definition").click();
+        harness.state_mut().open_settings(SettingsPage::Templates);
+        harness.run_steps(6);
+        harness.get_by_label("Create an agent definition").click();
         // 窓は中身の高さが決まるまで数フレームかけて真ん中に寄るので、落ち着くまで回してから押す。
         harness.run_steps(12);
         let icon = |harness: &Harness<'_, TanacodeApp>| {
@@ -61274,6 +61312,77 @@ mod tests {
     }
 
     #[test]
+    fn エージェントを追加の窓から_テンプレを直し_新しく作れて_元の窓へ戻る() {
+        let dir = workspace();
+        let mut app = ollama_app(dir.path());
+        app.store_template(reviewer_template());
+        app.open_add_agents(0);
+        let mut harness = harness(app);
+        harness.run_steps(6);
+        harness.get_by_label("Edit agent definition").click();
+        harness.run_steps(6);
+        let profile = harness.state().agent_profile.as_ref().unwrap();
+        assert_eq!(profile.template, "t-reviewer");
+        assert!(harness.query_by_label("Add agents to #general").is_some());
+        assert!(harness.query_by_label("Search by name").is_none());
+        harness.key_press(egui::Key::Escape);
+        harness.run_steps(6);
+        assert!(harness.state().agent_profile.is_none());
+        // 絞り込んだまま作っても、戻ったら作ったテンプレが見える。
+        harness.state_mut().add_agents.as_mut().unwrap().query = "rev".to_owned();
+        harness.run_steps(3);
+        harness.get_by_label("Create an agent definition").click();
+        harness.run_steps(6);
+        harness.get_by_label("Create").click();
+        harness.run_steps(6);
+        assert_eq!(harness.state().templates.len(), 2);
+        assert!(
+            harness
+                .state()
+                .add_agents
+                .as_ref()
+                .unwrap()
+                .query
+                .is_empty()
+        );
+        harness.get_by_label("@agent");
+        assert_eq!(harness.get_all_by_label("Add").count(), 2);
+    }
+
+    #[test]
+    fn 設定のエージェント定義は_消すと一覧から外れ_1つも無ければ作る入口を出す() {
+        let dir = workspace();
+        let mut app = ollama_app(dir.path());
+        app.store_template(reviewer_template());
+        app.open_settings(SettingsPage::Templates);
+        let mut harness = harness_sized(app, egui::vec2(1280.0, 1200.0));
+        harness.run_steps(6);
+        harness.get_by_label_contains("@reviewer").click();
+        harness.run_steps(6);
+        harness
+            .get_by_label("Delete this agent definition")
+            .scroll_to_me();
+        harness.run_steps(6);
+        harness.get_by_label("Delete this agent definition").click();
+        harness.run_steps(6);
+        harness.get_by_label("Delete").click();
+        harness.run_steps(6);
+        assert!(harness.state().templates.is_empty());
+        harness.get_by_label_contains("You need an agent definition");
+        harness.get_by_label("Create an agent definition").click();
+        harness.run_steps(6);
+        assert!(
+            harness
+                .state()
+                .agent_profile
+                .as_ref()
+                .unwrap()
+                .draft
+                .is_some()
+        );
+    }
+
+    #[test]
     fn エージェントを追加の窓は_テンプレが無ければ作る入口を出し_作ると並ぶ() {
         let dir = workspace();
         let mut app = ollama_app(dir.path());
@@ -61287,7 +61396,7 @@ mod tests {
         harness.run_steps(6);
         assert!(
             harness
-                .query_by_label("Create an agent definition")
+                .query_by_label_contains("You need an agent definition")
                 .is_none()
         );
         harness.get_by_label("Add").click();

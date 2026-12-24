@@ -1665,6 +1665,7 @@
   "cli_mcp_codex": "Also use the MCP servers in Codex",
   "cli_mcp_codex_help": "Use ChatGPT connectors and servers added with codex mcp add, after asking you",
   "cli_mcp_codex_tip": "Lets agents on this connection use tools from the MCP servers registered in Codex: connectors you added in ChatGPT (such as Slack) and servers added with codex mcp add or a plugin. It uses Codex's own sign-ins (sign in on ChatGPT, or with codex mcp login in a terminal). For this, one more Codex runs in the background just for MCP (it never runs a model, so it uses none of your plan's limits). tanacode-ex asks you as usual before a tool runs.",
+  "cli_builtin_unapproved": "A CLI's built-in tool ran without approval",
   "cli_mcp_unapproved": "A tool from Claude Code's MCP servers ran without approval",
   "codex_mcp_failed": "Could not read the MCP servers in Codex",
   "codex_mcp_needs_login": "Sign-in needed. Run codex mcp login {server} in a terminal.",

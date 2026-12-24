@@ -83,17 +83,22 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
 /// 名前は、表と同じ語の分け方（`delegation::command_words`。引用符を解いたもの）の最初の語です（`'rg' foo`・`r"g" foo`
 /// も `rg`）。語に分けられないコマンドは、表も通さないので、ここでも安全とみなさない側（真）にそろえます。
 pub(crate) fn from_repository_bin(command: &str, dirs: &[PathBuf]) -> bool {
-    let Some(words) = crate::delegation::command_words(command) else {
-        return true;
+    let one = |command: &str| {
+        let Some(words) = crate::delegation::command_words(command) else {
+            return true;
+        };
+        let Some(program) = words.first() else {
+            return false;
+        };
+        // パスで書いたコマンドは PATH を引かない（`./x` などは表が通さない）。
+        if program.contains('/') {
+            return false;
+        }
+        dirs.iter().any(|dir| dir.join(program).exists())
     };
-    let Some(program) = words.first() else {
-        return false;
-    };
-    // パスで書いたコマンドは PATH を引かない（`./x` などは表が通さない）。
-    if program.contains('/') {
-        return false;
-    }
-    dirs.iter().any(|dir| dir.join(program).exists())
+    crate::delegation::joined_commands(command)
+        .into_iter()
+        .any(one)
 }
 
 /// コマンドの引数のパスが、シンボリックリンクまで解いて作業フォルダの中に収まるか。安全の表のコマンドとして

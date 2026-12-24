@@ -6,6 +6,7 @@
 //! CLI で動く接続（Claude Code・Codex）は、モデルの応答を 1 回ずつ返すのではなく、自分でエージェントのループを回します。
 //! その場合も、ツールの実行と確認は Runtime に戻します（`runs_own_loop`・`run_own_loop`）。
 
+mod builtin_tools;
 mod claude_code;
 mod claude_live;
 // 既存の会話の取り込みの読み取り（Claude Code の会話ログ）。
@@ -17,6 +18,7 @@ pub(crate) use cli_mcp::CliMcpCall;
 mod codex;
 mod codex_app;
 mod codex_mcp;
+mod codex_tools;
 pub(crate) use codex_mcp::{CodexServer, servers as codex_mcp_servers};
 mod gemini;
 mod local_server;
@@ -1416,10 +1418,7 @@ pub(crate) async fn run_own_loop(
     match connection.kind {
         ProviderKind::Claude => claude_code::run(connection, model, run).await,
         // 親の会話（置き場がある）は app-server で立ち上げたままにし、子エージェント・ワークフローは 1 回ずつ起こす。
-        ProviderKind::Codex if run.live.is_some() => codex_app::run(connection, model, run).await,
-        ProviderKind::Codex => codex::run(connection, model, run)
-            .await
-            .map(LoopEnd::Answered),
+        ProviderKind::Codex => codex_app::run(connection, model, run).await,
         kind => Err(anyhow!(
             "{} は 1 回ずつ応答を返す Provider です",
             kind.label()

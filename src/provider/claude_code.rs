@@ -6,13 +6,16 @@
 //! それを `CLAUDE_CONFIG_DIR` で渡し、フォルダごとに分かれたログインを使わせます（複数のサブスクリプションの使い分け）。
 //!
 //! Claude Code は自分でエージェントのループを回すので、ほかの Provider と違い、1 回の依頼を丸ごと任せます。
-//! ただし Claude Code 内蔵のツールは止め（`--tools ""`）、tanacode-ex の Tool Registry だけを
-//! 手元の MCP サーバー（`mcp_server`）で渡します。ツールの実行と利用者への確認は、共通 Runtime が行います。
+//! 読み書きとコマンドは、Claude Code の組み込みのツールを使わせ（`builtin_tools`）、動かす前に必ず tanacode-ex の確認を
+//! 通します（`cli_mcp`）。組み込みに無いツールは、tanacode-ex の Tool Registry から手元の MCP サーバー（`mcp_server`）で
+//! 渡し、共通 Runtime が確認して実行します。ほかの組み込みのツールは止めます（`--tools`）。
 //!
 //! CLI とのやり取りは、公開されている引数と `stream-json` の出力だけを使います。
 
 use super::{
-    CliStatus, Connection, ContextReport, OwnLoop, claude_live,
+    CliStatus, Connection, ContextReport, OwnLoop,
+    builtin_tools::{self, Cli, Offer},
+    claude_live,
     cli::{
         PROBE_TIMEOUT, base_command, compose, create_private_dir, find_with_login_shell, keep_tail,
         shell_quote, write_private,
@@ -599,6 +602,7 @@ pub(super) async fn run(
     let server = start_server(
         connection,
         tools,
+        workspace,
         if live.is_some() {
             closed_requests()
         } else {
@@ -690,7 +694,7 @@ pub(super) async fn warm_up(
     let fingerprint = LaunchFingerprint::of(&cli, model, workspace, system, tools, connection);
     ticket.slot().set_remote_control(connection.remote_control);
     // ツールの受け口は、依頼の間だけ通す（それまでの受け口は何も受けない）。
-    let server = start_server(connection, tools, closed_requests()).await?;
+    let server = start_server(connection, tools, workspace, closed_requests()).await?;
     let files = Arc::new(RunFiles::create(&server, system, workspace)?);
     let job = Job {
         cli: &cli,
@@ -730,18 +734,25 @@ pub(super) async fn warm_up(
     Ok(())
 }
 
-/// CLI にツールを渡す手元の MCP サーバーを起動します。CLI の側の MCP サーバーも使う接続なら、その確認の口も付けます。
+/// CLI にツールを渡す手元の MCP サーバーを起動します。CLI が自分で動かすツール（組み込みと、CLI の側の MCP サーバーの物）を
+/// 使わせるなら、その確認の口も付けます。
 async fn start_server(
     connection: &Connection,
     tools: &[Value],
+    workspace: &Path,
     requests: tokio::sync::mpsc::Sender<ToolRequest>,
 ) -> Result<mcp_server::McpServer> {
     let accepts = super::tool_files(crate::ProviderKind::Claude);
-    if connection.cli_mcp {
-        mcp_server::start_for_cli_mcp(tools, requests, accepts).await
-    } else {
-        mcp_server::start(tools, requests, accepts).await
+    let offer = Offer::of(Cli::Claude, tools);
+    if offer.builtin.is_empty() && !connection.cli_mcp {
+        return mcp_server::start(&offer.tools, requests, accepts).await;
     }
+    let allowed = cli_mcp::Allowed {
+        builtin: offer.builtin,
+        mcp: connection.cli_mcp,
+        workspace: workspace.to_path_buf(),
+    };
+    mcp_server::start_for_claude(&offer.tools, requests, accepts, allowed).await
 }
 
 /// 使えなくなった立ち上げたままの CLI を止め、終わるまで待ちます（待つ間、ほかの仕事を止めないよう別の糸で）。
@@ -1115,12 +1126,12 @@ struct RunFiles {
     dir: PathBuf,
     mcp_config: PathBuf,
     system_prompt: PathBuf,
-    /// CLI の側の MCP サーバーも使うときの物（`Connection::cli_mcp`）。
-    cli_mcp: Option<CliMcpFiles>,
+    /// CLI が自分で動かすツールを使わせるときの物（組み込みと、CLI の側の MCP サーバーの物）。
+    gate: Option<GateFiles>,
 }
 
-/// CLI の側の MCP サーバーも使うときに、CLI に渡す設定と、確認の控え。
-struct CliMcpFiles {
+/// CLI が自分で動かすツールを使わせるときに、CLI に渡す設定と、確認の控え。
+struct GateFiles {
     /// `--settings` に渡すファイル（フックの合言葉が入るので、引数には書かない）。
     settings: PathBuf,
     approvals: Arc<cli_mcp::Approvals>,
@@ -1141,7 +1152,7 @@ impl RunFiles {
         let files = Self {
             mcp_config: dir.join("mcp.json"),
             system_prompt: dir.join("system-prompt.txt"),
-            cli_mcp: server.approvals.clone().map(|approvals| CliMcpFiles {
+            gate: server.approvals.clone().map(|approvals| GateFiles {
                 settings: dir.join("settings.json"),
                 approvals,
             }),
@@ -1157,18 +1168,20 @@ impl RunFiles {
                 }
             }
         });
-        if let Some(cli_mcp) = &files.cli_mcp {
+        if files.allowed().mcp {
             // CLI は、CLI の側のツールを名前だけ見せて探させる（ツールの探し方は CLI に任せる）。tanacode-ex のツールは、
             // これまでどおりいつも全部を前もって見せる。
             config["mcpServers"][mcp_server::SERVER_NAME]["alwaysLoad"] = json!(true);
+        }
+        if let Some(gate) = &files.gate {
             let mut settings: Value = serde_json::from_str(CLI_SETTINGS)?;
             cli_mcp::add_settings(
                 &mut settings,
-                &server.hook_url,
-                &server.token,
+                (&server.hook_url, &server.token),
+                &gate.approvals.allowed,
                 &cli_mcp::project_servers(workspace),
             );
-            write_private(&cli_mcp.settings, settings.to_string().as_bytes())?;
+            write_private(&gate.settings, settings.to_string().as_bytes())?;
         }
         write_private(
             &files.mcp_config,
@@ -1176,9 +1189,17 @@ impl RunFiles {
         )?;
         write_private(
             &files.system_prompt,
-            appended_prompt(system, files.cli_mcp.is_some()).as_bytes(),
+            appended_prompt(system, &files.allowed()).as_bytes(),
         )?;
         Ok(files)
+    }
+
+    /// CLI が自分で動かしてよいツール。
+    fn allowed(&self) -> cli_mcp::Allowed {
+        self.gate
+            .as_ref()
+            .map(|gate| gate.approvals.allowed.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -1189,23 +1210,35 @@ impl Drop for RunFiles {
 }
 
 /// Claude Code の既定のシステムプロンプトのあとに足す文。tanacode-ex の指示と、ツールの見え方を伝えます。
-fn appended_prompt(system: &str, cli_mcp: bool) -> String {
-    let prompt = format!(
-        "{system}\n\
-         You are running inside tanacode-ex through the Claude Code CLI. Claude Code's built-in tools are disabled here. \
-         The tanacode-ex tools named above are provided as MCP tools with the prefix `mcp__{}__` \
-         (for example `mcp__{}__read_workspace_file`); use those.\n",
-        mcp_server::SERVER_NAME,
-        mcp_server::SERVER_NAME,
-    );
-    if !cli_mcp {
-        return prompt;
+fn appended_prompt(system: &str, allowed: &cli_mcp::Allowed) -> String {
+    let server = mcp_server::SERVER_NAME;
+    let mut prompt = if allowed.builtin.is_empty() {
+        format!(
+            "{system}\n\
+             You are running inside tanacode-ex through the Claude Code CLI. \
+             The tanacode-ex tools named above are provided as MCP tools with the prefix `mcp__{server}__`; use those.\n"
+        )
+    } else {
+        format!(
+            "{}\n\
+             You are running inside tanacode-ex through the Claude Code CLI. Use Claude Code's own tools for files and commands: {}. \
+             tanacode-ex checks each call before it runs and asks the user when approval is needed, so call them as usual. \
+             When a message or a skill names one of these tanacode-ex tools, use the matching one: \
+             read_workspace_file is Read, write_workspace_file is Write, edit_workspace_file is Edit, find_workspace_files is Glob, \
+             search_workspace is Grep, run_command is Bash.\n\
+             The other tanacode-ex tools named above are provided as MCP tools with the prefix `mcp__{server}__`.\n",
+            builtin_tools::renamed(Cli::Claude, system),
+            allowed.builtin.join(", "),
+        )
+    };
+    if allowed.mcp {
+        prompt.push_str(&format!(
+            "The user also connected MCP servers to Claude Code itself (such as claude.ai connectors). Their tools have other \
+             `mcp__<server>__` prefixes and may have to be loaded with {TOOL_SEARCH} first. tanacode-ex asks for the user's \
+             approval before each of them runs, so just call them when they fit the request.\n"
+        ));
     }
-    format!(
-        "{prompt}The user also connected MCP servers to Claude Code itself (such as claude.ai connectors). Their tools have other \
-         `mcp__<server>__` prefixes and may have to be loaded with {TOOL_SEARCH} first. tanacode-ex asks for the user's \
-         approval before each of them runs, so just call them when they fit the request.\n"
-    )
+    prompt
 }
 
 struct Job<'a> {
@@ -1258,6 +1291,15 @@ impl Drop for ToolsOpen<'_> {
     }
 }
 
+/// 依頼の間の札。手放すと、CLI が動かしていた組み込みのツールの控えを空にする。
+struct TurnRuns(Arc<cli_mcp::Approvals>);
+
+impl Drop for TurnRuns {
+    fn drop(&mut self) {
+        self.0.end_turn();
+    }
+}
+
 /// 何も受けない（送るとすぐ失敗する）ツールの受け口。
 fn closed_requests() -> tokio::sync::mpsc::Sender<ToolRequest> {
     tokio::sync::mpsc::channel(1).0
@@ -1269,10 +1311,10 @@ impl Job<'_> {
         usage_limit::claude_key(self.config_dir)
     }
 
-    /// CLI の側の MCP サーバーのツールの確認の控え（使うときだけ）。
+    /// CLI が自分で動かすツールの確認の控え（使わせるときだけ）。
     fn approvals(&self) -> Option<Arc<cli_mcp::Approvals>> {
-        let files = self.files.cli_mcp.as_ref()?;
-        Some(files.approvals.clone())
+        let gate = self.files.gate.as_ref()?;
+        Some(gate.approvals.clone())
     }
 
     /// 依頼を `stream-json` の行で渡すか（画像を添える・コンテキストを聞く・立ち上げたままにする）。
@@ -1327,13 +1369,14 @@ impl Job<'_> {
         if self.live {
             command.arg("--replay-user-messages");
         }
-        // 内蔵のツールは Web 検索だけを使わせる（エージェントの設定で切れる）。ファイルの操作もコマンドの実行も、
-        // tanacode-ex のツールと確認を通す。Web 検索は結果を返すだけで、画面にも作業フォルダーにも触れないので、各社のものに任せる。
-        let mut builtin = Vec::new();
+        // 内蔵のツールは、読み書き・コマンド（動かす前に tanacode-ex の確認を通す）と、Web 検索（エージェントの設定で
+        // 切れる）だけを使わせる。Web 検索は結果を返すだけで、画面にも作業フォルダーにも触れないので、確認しない。
+        let allowed_tools = self.files.allowed();
+        let mut builtin = allowed_tools.builtin.clone();
         if self.web_search {
             builtin.push(BUILTIN_SEARCH);
         }
-        if self.files.cli_mcp.is_some() {
+        if allowed_tools.mcp {
             builtin.push(TOOL_SEARCH);
         }
         let mut allowed = format!("mcp__{}__*", mcp_server::SERVER_NAME);
@@ -1351,12 +1394,12 @@ impl Job<'_> {
             .arg("--disable-slash-commands")
             .arg("--append-system-prompt-file")
             .arg(&self.files.system_prompt);
-        match &self.files.cli_mcp {
-            // CLI の側の MCP サーバーも使う。その代わり、tanacode-ex のもの以外の MCP のツールは、動かす前に必ず
-            // tanacode-ex の確認を通す（`cli_mcp`）。利用者の既定のモードによらず、いつも同じ決まりで聞かせる。
-            Some(files) => command
+        match &self.files.gate {
+            // CLI が自分で動かすツールは、動かす前に必ず tanacode-ex の確認を通す（`cli_mcp`）。利用者の既定のモードに
+            // よらず、いつも同じ決まりで聞かせる。
+            Some(gate) => command
                 .arg("--settings")
-                .arg(&files.settings)
+                .arg(&gate.settings)
                 .arg("--permission-prompt-tool")
                 .arg(format!(
                     "mcp__{}__{}",
@@ -1366,10 +1409,12 @@ impl Job<'_> {
                 .args(["--permission-mode", "default"]),
             // 出力のスタイルは tanacode-ex が親のシステムプロンプトに入れる（`-p` で CLI が設定の `outputStyle` を効かせるかは
             // 公開の文書で確かめられないため）。CLI の側では Default にして、二重に効かせない。
-            None => command
-                .arg("--strict-mcp-config")
-                .args(["--settings", CLI_SETTINGS]),
+            None => command.args(["--settings", CLI_SETTINGS]),
         };
+        // CLI の側の MCP サーバーは、使うと決めた接続でだけつながせる。
+        if !allowed_tools.mcp {
+            command.arg("--strict-mcp-config");
+        }
         // 立ち上げたままの会話では、上限を依頼ごとに数え直すのか会話を通して数えるのかが公開の文書に無いので、付けない
         // （tanacode も会話の起動には付けていない）。人が止めるのは `interrupt` で行う。
         if !self.live {
@@ -1395,10 +1440,13 @@ impl Job<'_> {
         for (name, value) in cli_env(&|name| std::env::var_os(name)) {
             // CLI の側の MCP サーバーも使うときは、数が多くなりうるので、探して読み込む形を CLI の決まりのままにする
             // （tanacode-ex のツールは `alwaysLoad` で前もって見せる）。
-            if self.files.cli_mcp.is_some() && name == TOOL_SEARCH_ENV {
+            if allowed_tools.mcp && name == TOOL_SEARCH_ENV {
                 continue;
             }
             command.env(name, value);
+        }
+        if !allowed_tools.builtin.is_empty() {
+            command.envs(cli_mcp::BUILTIN_ENV);
         }
         command
             .current_dir(self.workspace)
@@ -1652,8 +1700,10 @@ impl Job<'_> {
             .expect("止めたあとの CLI は使わない")
             .child;
         let stderr = &io.stderr;
-        let mut stream =
-            StreamState::new(self.label, self.usage_key()).with_approvals(self.approvals());
+        // 結果の来なかった組み込みのツールの呼び出しは、ターンの終わりに手放す。
+        let approvals = self.approvals();
+        let _runs = approvals.clone().map(TurnRuns);
+        let mut stream = StreamState::new(self.label, self.usage_key()).with_approvals(approvals);
         stream.unknown = seen.clone();
         // 画面に知らせた会話の ID（同じ ID を何度も送らない）。
         let mut reported: Option<String> = None;
@@ -2083,7 +2133,9 @@ struct StreamState<'a> {
     tool_searches: std::collections::HashSet<String>,
     /// 実行中の、CLI の側の MCP サーバーのツールの呼び出し（ID から、CLI が見せている名前）。
     cli_calls: HashMap<String, String>,
-    /// CLI の側の MCP サーバーのツールの確認の控え（使うときだけ）。
+    /// 実行中の、CLI の組み込みのツール（読み書き・コマンド）の呼び出しの ID。
+    builtin_calls: HashSet<String>,
+    /// CLI が自分で動かすツールの確認の控え（使わせるときだけ）。
     approvals: Option<Arc<cli_mcp::Approvals>>,
     started: bool,
     auth_failed: bool,
@@ -2118,6 +2170,7 @@ impl<'a> StreamState<'a> {
             searches: std::collections::HashSet::new(),
             tool_searches: std::collections::HashSet::new(),
             cli_calls: HashMap::new(),
+            builtin_calls: HashSet::new(),
             approvals: None,
             started: false,
             auth_failed: false,
@@ -2289,7 +2342,7 @@ impl<'a> StreamState<'a> {
                 }
             }
             "api_retry" if event["error"] == "authentication_failed" => self.auth_failed = true,
-            // 自分で足した確認のフックが答えた知らせ。確認のカードと、ツールの行で分かるので出さない。
+            // 自分で足したフックが答えた知らせ。確認のカードと、ツールの行で分かるので出さない。
             "hook_response"
                 if self.approvals.is_some()
                     && event["outcome"] == "success"
@@ -2430,20 +2483,33 @@ impl<'a> StreamState<'a> {
                     {
                         super::show_cli_tool_started(tx, call_id, name, &block["input"]);
                     }
-                    let prefix = format!("mcp__{}__", mcp_server::SERVER_NAME);
-                    let name = name.strip_prefix(&prefix).unwrap_or(name);
-                    // ほかの Provider に引き継ぐ会話にも残るので、ツールの名前の長さの上限をどこでも守れる形にする。
-                    let name: String = name.chars().take(MAX_HISTORY_NAME_CHARS).collect();
-                    self.started = true;
-                    self.tool_names.insert(call_id.to_owned(), name.clone());
-                    let (_, calls) = self.slot(history, id.as_deref());
-                    if calls.iter().all(|call| call.id != call_id) {
-                        calls.push(ToolCall {
+                    // 組み込みの読み書き・コマンドは、このアプリのツールに読み替えて残す（ほかの Provider に引き継げるように）。
+                    // 画面の行は、確認を受けた Runtime が出す。
+                    let builtin = self.approvals.as_ref().and_then(|approvals| {
+                        approvals
+                            .allowed
+                            .builtin_call(call_id, name, &block["input"])
+                    });
+                    if builtin.is_some() {
+                        self.builtin_calls.insert(call_id.to_owned());
+                    }
+                    let call = builtin.unwrap_or_else(|| {
+                        let prefix = format!("mcp__{}__", mcp_server::SERVER_NAME);
+                        let name = name.strip_prefix(&prefix).unwrap_or(name);
+                        builtin_tools::plain(ToolCall {
                             id: call_id.to_owned(),
-                            name,
+                            // ほかの Provider に引き継ぐ会話にも残るので、ツールの名前の長さの上限をどこでも守れる形にする。
+                            name: name.chars().take(MAX_HISTORY_NAME_CHARS).collect(),
                             arguments: block["input"].clone(),
                             metadata: None,
-                        });
+                        })
+                    });
+                    self.started = true;
+                    self.tool_names
+                        .insert(call_id.to_owned(), call.name.clone());
+                    let (_, calls) = self.slot(history, id.as_deref());
+                    if calls.iter().all(|call| call.id != call_id) {
+                        calls.push(call);
                     }
                 }
                 _ => {}
@@ -2500,18 +2566,14 @@ impl<'a> StreamState<'a> {
             let mut content = block_text(&block["content"]);
             if let Some(name) = self.cli_calls.remove(id) {
                 super::show_builtin_finished(tx, id, &content, is_error);
-                // 確認を通さずに動いた（利用者が CLI に入れた拡張が、CLI の確認の道を飛ばしたなど）。止められなかったので、
-                // 分かるように知らせる。
-                if let Some(approvals) = &self.approvals
-                    && !is_error
-                    && !approvals.allowed(id)
-                {
-                    let _ = tx.send(UiEvent::Aside(Aside::keyed(
-                        AsideKind::Warning,
-                        "cli_mcp_unapproved",
-                        &name,
-                    )));
+                self.warn_unapproved(id, is_error, ("cli_mcp_unapproved", &name), tx);
+            }
+            if self.builtin_calls.remove(id) {
+                if let Some(approvals) = &self.approvals {
+                    approvals.closed(id, &content, is_error);
                 }
+                let name = self.tool_names.get(id).cloned().unwrap_or_default();
+                self.warn_unapproved(id, is_error, ("cli_builtin_unapproved", &name), tx);
             }
             if is_error && !content.starts_with("Tool error: ") {
                 content = format!("Tool error: {content}");
@@ -2530,6 +2592,23 @@ impl<'a> StreamState<'a> {
             self.wrote_text = false;
             self.pending_break = false;
             let _ = tx.send(UiEvent::Continue(self.label.to_owned()));
+        }
+    }
+
+    /// 確認を通さずに動いたツール（利用者が CLI に入れた拡張が、CLI の確認の道を飛ばしたなど）は、止められなかったので、
+    /// 分かるように知らせます。
+    fn warn_unapproved(
+        &self,
+        id: &str,
+        is_error: bool,
+        (key, name): (&'static str, &str),
+        tx: &crate::runtime::UiSender,
+    ) {
+        if let Some(approvals) = &self.approvals
+            && !is_error
+            && !approvals.passed(id)
+        {
+            let _ = tx.send(UiEvent::Aside(Aside::keyed(AsideKind::Warning, key, name)));
         }
     }
 
@@ -2650,7 +2729,7 @@ mod tests {
             dir: PathBuf::from("/nonexistent/tanacode-ex-test"),
             mcp_config: PathBuf::from("/nonexistent/tanacode-ex-test/mcp.json"),
             system_prompt: PathBuf::from("/nonexistent/tanacode-ex-test/system-prompt.txt"),
-            cli_mcp: None,
+            gate: None,
         };
         let args_of = |live: bool| -> Vec<String> {
             let job = Job {
@@ -2727,7 +2806,7 @@ mod tests {
             dir: PathBuf::from("/nonexistent/tanacode-ex-test"),
             mcp_config: PathBuf::from("/nonexistent/tanacode-ex-test/mcp.json"),
             system_prompt: PathBuf::from("/nonexistent/tanacode-ex-test/system-prompt.txt"),
-            cli_mcp: None,
+            gate: None,
         };
         let job = Job {
             cli: Path::new("/opt/tools/claude"),
@@ -3296,7 +3375,7 @@ mod tests {
             dir: PathBuf::from("/nonexistent/tanacode-ex-test"),
             mcp_config: PathBuf::from("/nonexistent/tanacode-ex-test/mcp.json"),
             system_prompt: PathBuf::from("/nonexistent/tanacode-ex-test/system-prompt.txt"),
-            cli_mcp: None,
+            gate: None,
         };
         let images = [crate::attachment::Image {
             name: "a.png".to_owned(),
@@ -3416,7 +3495,7 @@ mod tests {
         .unwrap();
         let mut connection = Connection::of_kind(crate::ProviderKind::Claude);
         connection.cli_mcp = true;
-        let server = start_server(&connection, &[], closed_requests())
+        let server = start_server(&connection, &[], dir.path(), closed_requests())
             .await
             .unwrap();
         let files = RunFiles::create(&server, "SYSTEM", dir.path()).unwrap();
@@ -3500,13 +3579,17 @@ mod tests {
 
     #[test]
     fn cli_の側の_mcp_のツールは行と会話に残し_探すツールは残さず_確認の無い物を知らせる() {
-        let approvals = Arc::new(cli_mcp::Approvals::default());
-        let cli_mcp::Asked::Call(call) = cli_mcp::Call::of_hook(&json!({
+        let allowed = cli_mcp::Allowed {
+            mcp: true,
+            ..Default::default()
+        };
+        let approvals = Arc::new(cli_mcp::Approvals::new(allowed));
+        let cli_mcp::Asked::Call(call) = approvals.allowed.of_hook(&json!({
             "tool_name": "mcp__slack__post", "tool_input": {"text": "hi"}, "tool_use_id": "t1",
         })) else {
             panic!("CLI の側のツールとして読めない");
         };
-        approvals.keep(call, Ok(()));
+        approvals.keep(*call, Ok(()));
         let long = format!("mcp__slack__{}", "x".repeat(100));
         let tool_use = |id: &str, name: &str| {
             json!({"type":"assistant","parent_tool_use_id":null,"message":{"id":id,"content":[
@@ -3593,7 +3676,7 @@ mod tests {
             dir: PathBuf::from("/nonexistent/tanacode-ex-test"),
             mcp_config: PathBuf::from("/nonexistent/tanacode-ex-test/mcp.json"),
             system_prompt: PathBuf::from("/nonexistent/tanacode-ex-test/system-prompt.txt"),
-            cli_mcp: None,
+            gate: None,
         };
         let job = |model: &'static str, persist: bool| Job {
             cli: Path::new("/opt/tools/claude"),
@@ -3691,7 +3774,7 @@ mod tests {
             dir: PathBuf::from("/nonexistent/tanacode-ex-test"),
             mcp_config: PathBuf::from("/nonexistent/tanacode-ex-test/mcp.json"),
             system_prompt: PathBuf::from("/nonexistent/tanacode-ex-test/system-prompt.txt"),
-            cli_mcp: None,
+            gate: None,
         };
         let job = Job {
             cli: Path::new("/opt/tools/claude"),

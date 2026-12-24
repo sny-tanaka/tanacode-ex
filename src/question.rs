@@ -1,7 +1,7 @@
 //! エージェントが利用者に選択肢で聞くツール（tanacode の AskUserQuestion の質問のカードを移したもの）。
 //!
-//! tanacode は Claude Code の組み込みの AskUserQuestion を画面で受けていました。tanacode-ex は Claude Code にも
-//! 組み込みのツールを渡さないので、同じ形の入力を持つ `ask_user_question` を自分で持ちます。
+//! tanacode は Claude Code の組み込みの AskUserQuestion を画面で受けていました。tanacode-ex は Claude Code でも
+//! 読み書き・コマンドと Web 検索のほかの組み込みを使わせないので、同じ形の入力を持つ `ask_user_question` を自分で持ちます。
 //! 答えの文も Claude Code と同じ形（`"質問"="答え" notes: 補足`）にして、モデルが同じように読めるようにします。
 
 use serde_json::{Value, json};

@@ -20,7 +20,9 @@ use crate::{
     tools::{self, ToolKind, ToolResult},
 };
 use anyhow::{Result, anyhow};
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde_json::{Value, json};
+use std::time::Duration;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -131,10 +133,31 @@ pub(crate) struct Turn {
 /// 自分でループを回す Provider から Runtime への、ツールの実行の依頼。
 pub(crate) struct ToolRequest {
     pub call: ToolCall,
-    /// CLI の側の MCP サーバーのツールの呼び出しを、通してよいかだけを聞く依頼（`Connection::cli_mcp`）。このときは
-    /// ツールを実行せず、通すなら成功、断るなら理由の失敗を返す（実行は CLI がする）。
-    pub approve: Option<crate::provider::CliMcpCall>,
+    /// CLI が自分で動かすツールなら、その種類。このときは tanacode-ex はツールを実行せず、動かしてよいかを確認する。
+    pub by_cli: Option<CliTool>,
     pub reply: tokio::sync::oneshot::Sender<ToolResult>,
+}
+
+/// CLI が自分で動かすツール。
+pub(crate) enum CliTool {
+    /// CLI の側に登録してある MCP サーバーのツール（`Connection::cli_mcp`）。通すなら成功、断るなら理由の失敗を返す。
+    Mcp(crate::provider::CliMcpCall),
+    /// CLI の組み込みのツール（読み書き・コマンド）。`ToolRequest::call` は、このアプリのツールの名前と引数に
+    /// 読み替えた物。
+    Builtin(BuiltinRun),
+}
+
+/// CLI の組み込みのツールの 1 回の呼び出し。確認の答えを `decided` へ返し、通したら `finished` で結果を待ちます。
+/// `ToolRequest::reply` には、モデルへ伝える添え書き（書いたあとの診断など。無ければ空）か、断ったわけを返します。
+pub(crate) struct BuiltinRun {
+    /// 同じ呼び出しで続けて動かす操作（1 つのパッチで直す、2 つ目からのファイル）。全部通ったときだけ動かす。
+    pub also: Vec<ToolCall>,
+    /// CLI がこの会話のために、長い結果を書き出す自分の置き場。ここを読むのは確かめない。
+    pub own_outputs: Option<PathBuf>,
+    /// 動かしてよいか（断るなら、モデルに伝えるわけ）。
+    pub decided: tokio::sync::oneshot::Sender<Result<(), String>>,
+    /// CLI が動かし終えた結果（画面の行に出す）。
+    pub finished: tokio::sync::oneshot::Receiver<ToolResult>,
 }
 
 /// Provider 側が持っている会話（Claude Code のセッションなど）。次の依頼で続きから再開するために覚えておきます。
@@ -3902,6 +3925,179 @@ async fn approve_cli_mcp(
     }
 }
 
+/// CLI の組み込みのツール（読み書き・コマンド）の呼び出しを確認し、通したら CLI が動かし終えるのを待ちます。動かすのが
+/// CLI なだけで、確認（人格の定義・スキルの決まり・1 段目の表・判定役・人のカード）・画面の行・差分・書いたあとの診断は、
+/// このアプリのツール（`run_tool_in`）と同じです。返すのは、モデルへの添え書き（断ったら、そのわけ）です。
+async fn run_builtin(
+    env: &AgentEnv,
+    agent: &str,
+    call: &ToolCall,
+    mut run: BuiltinRun,
+    is_root: bool,
+    gate: &tokio::sync::Mutex<()>,
+) -> ToolResult {
+    let turn = gate.lock().await;
+    let refuse = |decided: tokio::sync::oneshot::Sender<Result<(), String>>, reason: &str| {
+        let _ = decided.send(Err(reason.to_owned()));
+        ToolResult::error(reason)
+    };
+    // 動いている間は数え、区切りで止めるときに終わりを待たせる（`run_tool_in` と同じ）。
+    let _running = match env.boundary.enter() {
+        Some(running) => running,
+        None if env.boundary.stopped() => return refuse(run.decided, NOT_EXECUTED_RESULT),
+        None => return refuse(run.decided, PAUSED_NOTE),
+    };
+    let calls: Vec<&ToolCall> = std::iter::once(call).chain(&run.also).collect();
+    for call in &calls {
+        show_tool_started(env, call);
+    }
+    let checked = tokio::select! {
+        checked = check_builtin(env, agent, &calls, is_root, run.own_outputs.as_deref()) => checked,
+        // CLI がこの呼び出しをあきらめた（止めた・落ちた）。
+        () = run.decided.closed() => Err(BuiltinRefused {
+            at: 0,
+            reason: NOT_EXECUTED_RESULT.to_owned(),
+            outside: None,
+        }),
+    };
+    drop(turn);
+    let prepared = match checked {
+        Ok(prepared) => prepared,
+        Err(refused) => {
+            let reason = refused.reason;
+            for (index, call) in calls.iter().enumerate() {
+                let (mut result, outside) = if index == refused.at {
+                    (ToolResult::error(reason.as_str()), refused.outside.clone())
+                } else {
+                    (ToolResult::error(PATCH_NOT_RUN), None)
+                };
+                show_tool_finished(env, call, &result);
+                after_tool(env, call, is_root, outside, &mut result).await;
+            }
+            return refuse(run.decided, &reason);
+        }
+    };
+    let _ = run.decided.send(Ok(()));
+    let done = run
+        .finished
+        .await
+        .unwrap_or_else(|_| ToolResult::error(BUILTIN_LOST));
+    let mut notes = String::new();
+    for (call, prepared) in calls.into_iter().zip(prepared) {
+        let mut result = ToolResult {
+            content: done.content.clone(),
+            is_error: done.is_error,
+            patch: None,
+            attachments: Vec::new(),
+            posts: None,
+        };
+        let outside = prepared.outside_file().map(Path::to_path_buf);
+        if !result.is_error {
+            result.patch = tokio::task::spawn_blocking(move || prepared.written_patch())
+                .await
+                .unwrap_or_default();
+        }
+        show_tool_finished(env, call, &result);
+        let shown = result.content.len();
+        after_tool(env, call, is_root, outside, &mut result).await;
+        notes.push_str(&result.content[shown..]);
+    }
+    ToolResult::ok(notes.trim_start())
+}
+
+/// 同じパッチのほかのファイルが通らなかったので、動かさなかったときの行の文。
+const PATCH_NOT_RUN: &str =
+    "同じ編集のほかのファイルが通らなかったので、このファイルも変えていません。";
+/// CLI の組み込みのツールの結果を受け取れなかったときの行の文。
+const BUILTIN_LOST: &str = "結果を受け取る前に、エージェントのターンが終わりました。";
+
+/// CLI の組み込みのツールを通さなかったわけ。
+struct BuiltinRefused {
+    /// 何番目の操作か。
+    at: usize,
+    /// 断ったわけ。
+    reason: String,
+    /// フォルダの外を指していたなら、その先。
+    outside: Option<PathBuf>,
+}
+
+/// CLI の組み込みのツールの操作を、順に確認します。全部通ったときだけ、動かす形（書いたあとの差分に使う）を返します。
+async fn check_builtin(
+    env: &AgentEnv,
+    agent: &str,
+    calls: &[&ToolCall],
+    is_root: bool,
+    own_outputs: Option<&Path>,
+) -> Result<Vec<tools::Prepared>, BuiltinRefused> {
+    let mut passed: Vec<tools::Prepared> = Vec::new();
+    // 人が 1 回だけ許した操作のうち、ここで使った物。あとの操作がまだ人の答えを待つなら、使わなかったことにして戻す
+    // （し直した呼び出しで、同じ操作をもう一度聞かないように）。
+    let mut used: Vec<PermissionDetail> = Vec::new();
+    for (at, call) in calls.iter().enumerate() {
+        let refused = |reason: String, outside: Option<PathBuf>| BuiltinRefused {
+            at,
+            reason,
+            outside,
+        };
+        if in_handoff(env, is_root) {
+            return Err(refused(HANDOFF_ONLY_MEMO.to_owned(), None));
+        }
+        if !tool_allowed(env, &call.name) {
+            return Err(refused(persona_refusal(&call.name), None));
+        }
+        if let Some(skill) = env.skill_grants.denies(&call.name, &call.arguments) {
+            return Err(refused(skill_refusal(&skill, &call.name), None));
+        }
+        let prepared = match tools::prepare_builtin(&call.name, &call.arguments, file_roots(env)) {
+            Ok(prepared) => guard_attached(env, prepared).await,
+            Err(message) => Err(message),
+        };
+        let prepared = match prepared {
+            Ok(prepared) => prepared.trusting(own_outputs),
+            Err(message) => return Err(refused(message, None)),
+        };
+        let outside = prepared.outside_file().map(Path::to_path_buf);
+        let description = call.arguments["description"]
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned);
+        let detail = prepared.permission.as_ref();
+        let permissions = || {
+            env.permissions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        };
+        let granted = detail.is_some_and(|detail| permissions().has_grant(detail));
+        let asked = authorize_checked(env, agent, description, detail, prepared.file.clone());
+        match TOOL_CALL_ID.scope(call.id.clone(), asked).await {
+            Ok(()) => {
+                used.extend(detail.filter(|_| granted).cloned());
+                passed.push(prepared);
+            }
+            Err(denied) => {
+                if denied.waiting.is_some() {
+                    for detail in used {
+                        permissions().restore_grant(detail, Duration::ZERO);
+                    }
+                }
+                return Err(refused(denied.result.content, outside));
+            }
+        }
+    }
+    // 確認を待つ間に、書く先の途中がリンクに替わっていないか（書くのは CLI なので、通す直前に見る）。
+    for (at, prepared) in passed.iter().enumerate() {
+        if let Err(message) = prepared.still_same() {
+            return Err(BuiltinRefused {
+                at,
+                reason: message,
+                outside: None,
+            });
+        }
+    }
+    Ok(passed)
+}
+
 /// 最適化圧縮の仕上げの間か（メモのツールだけを使える）。
 fn in_handoff(env: &AgentEnv, is_root: bool) -> bool {
     is_root
@@ -3934,6 +4130,9 @@ fn delegates(connection: &str, is_root: bool) -> Vec<crate::settings::Connection
         .filter(|candidate| candidate.id != connection)
         .collect()
 }
+
+/// CLI のターンが終わったあと、動かし終えた組み込みのツールの行を閉じるのを待つ上限。
+const BUILTIN_DRAIN: Duration = Duration::from_secs(3);
 
 /// 自分でループを回す Provider を動かします。モデルとのやり取りと会話の記録はアダプターに任せ、
 /// アダプターから届くツールの依頼を 1 件ずつ、ほかの Provider と同じ `run_tool` で実行します。
@@ -3972,33 +4171,63 @@ async fn run_provider_loop(
         },
     );
     tokio::pin!(run);
+    // 確認のカードは 1 枚ずつ出すので、同時に届いた依頼も順に進める（先に届いた物から札を取る）。CLI の組み込みの
+    // ツールは、確認が済んだら札を返す（CLI が動かしている間も、次の確認へ進める。長いコマンドを動かしたまま、CLI が
+    // 次のツールを使うため）。
+    let gate = tokio::sync::Mutex::new(());
+    let mut serving = FuturesUnordered::new();
+    let mut builtin = FuturesUnordered::new();
     let result = loop {
         let request = tokio::select! {
+            // ツールの途中でエージェントが終わった（CLI が落ちたなど）ときも、ここで抜ける。
             result = &mut run => break result,
+            Some(()) = serving.next() => continue,
+            Some(()) = builtin.next() => continue,
             Some(request) = pending.recv() => request,
         };
-        // 確認のカードは 1 枚ずつ出すので、同時に届いた依頼も順に実行する。
-        let tool = async {
-            match &request.approve {
-                Some(target) => approve_cli_mcp(env, label, &request.call, target, is_root).await,
-                None => run_tool(env, label, &request.call, is_root, (connection, model)).await,
+        let ToolRequest {
+            call,
+            by_cli,
+            reply,
+        } = request;
+        let gate = &gate;
+        let finish = move |mut result: ToolResult, news: bool| {
+            // 作業中に届いた裏のコマンドの知らせは、このツールの区切りで結果に添える（Claude Code と同じく今のターンで
+            // 届ける。届けた物は起こしの予約から消えるので、ターンのあとに二重に起こさない）。
+            if is_root && news {
+                add_background_news(env, &mut result);
             }
+            env.handover.hold(result.posts.take());
+            let _ = reply.send(result);
         };
-        tokio::pin!(tool);
-        let mut result = tokio::select! {
-            result = &mut tool => result,
-            // ツールの途中でエージェントが終わった（CLI が落ちたなど）。
-            finished = &mut run => break finished,
-        };
-        // 作業中に届いた裏のコマンドの知らせは、このツールの区切りで結果に添える（Claude Code と同じく今のターンで
-        // 届ける。届けた物は起こしの予約から消えるので、ターンのあとに二重に起こさない）。
-        // CLI のツールの確認の答えはモデルに渡らないので、添えない。
-        if is_root && request.approve.is_none() {
-            add_background_news(env, &mut result);
+        match by_cli {
+            Some(CliTool::Builtin(run)) => builtin.push(async move {
+                let result = run_builtin(env, label, &call, run, is_root, gate).await;
+                finish(result, true);
+            }),
+            by_cli => serving.push(async move {
+                let _turn = gate.lock().await;
+                match by_cli {
+                    // CLI のツールの確認の答えはモデルに渡らないので、知らせは添えない。
+                    Some(CliTool::Mcp(target)) => {
+                        finish(
+                            approve_cli_mcp(env, label, &call, &target, is_root).await,
+                            false,
+                        );
+                    }
+                    _ => finish(
+                        run_tool(env, label, &call, is_root, (connection, model)).await,
+                        true,
+                    ),
+                }
+            }),
         }
-        env.handover.hold(result.posts.take());
-        let _ = request.reply.send(result);
     };
+    // CLI が動かし終えた組み込みのツールの行を閉じる（結果はもう届いているか、送り手がいなくなっている）。
+    let _ = tokio::time::timeout(BUILTIN_DRAIN, async {
+        while builtin.next().await.is_some() {}
+    })
+    .await;
     if is_root {
         apply_context_report(env, connection, model, &report);
     }
@@ -4105,14 +4334,7 @@ async fn run_tool_in(
             None => return ToolResult::error(PAUSED_NOTE),
         }
     };
-    let _ = env.tx.send(UiEvent::ToolStarted {
-        id: call.id.clone(),
-        name: call.name.clone(),
-        kind: tools::kind_of(&call.name),
-        summary: tools::summarize(&call.name, &call.arguments),
-        file: tools::file_of(&call.name, &call.arguments),
-        arguments: tools::KeptArguments::of(&call.name, &call.arguments),
-    });
+    show_tool_started(env, call);
     let handoff = in_handoff(env, is_root);
     // ファイルのツールが、フォルダの外を指した先（中か外かの判定は `place` が正本。ツールの準備と `lsp` が返す）。
     let mut outside_file: Option<PathBuf> = None;
@@ -4411,12 +4633,42 @@ async fn run_tool_in(
         request_room::text_bytes(&result.content)
             + crate::attachment::encoded_size(&result.attachments),
     );
+    show_tool_finished(env, call, &result);
+    after_tool(env, call, is_root, outside_file, &mut result).await;
+    result
+}
+
+/// ツールの始まりを画面に知らせます。
+fn show_tool_started(env: &AgentEnv, call: &ToolCall) {
+    let _ = env.tx.send(UiEvent::ToolStarted {
+        id: call.id.clone(),
+        name: call.name.clone(),
+        kind: tools::kind_of(&call.name),
+        summary: tools::summarize(&call.name, &call.arguments),
+        file: tools::file_of(&call.name, &call.arguments),
+        arguments: tools::KeptArguments::of(&call.name, &call.arguments),
+    });
+}
+
+/// ツールの終わりを画面に知らせます。
+fn show_tool_finished(env: &AgentEnv, call: &ToolCall, result: &ToolResult) {
     let _ = env.tx.send(UiEvent::ToolFinished {
         id: call.id.clone(),
         output: result.content.clone(),
         is_error: result.is_error,
         patch: result.patch.clone(),
     });
+}
+
+/// ツールが終わったあとの決まり（フォルダの外の一覧に足す・作業の区切りの知らせ・当たるスキルの知らせ・書いたあとの
+/// 診断）。モデルへの添え書きは `result` の中身の後ろに足します。
+async fn after_tool(
+    env: &AgentEnv,
+    call: &ToolCall,
+    is_root: bool,
+    outside_file: Option<PathBuf>,
+    result: &mut ToolResult,
+) {
     // フォルダの外を読み書きした・しようとしたファイル（tanacode と同じく、親のエージェントの呼び出しだけを数える）。
     // ツールの準備が外と決めた先（`outside_file`）だけを使い、パスを見直さない（先を決める前に中身の誤りで断ったときは
     // 載せない）。読めた・書けたか（判定や人が断った・待っている・失敗した）は、ツールの結果で分ける。
@@ -4432,7 +4684,7 @@ async fn run_tool_in(
     }
     // 作業の区切りでは、チャンネルのメモを見直すかをエージェントに判断させる（画面の出力には出さない）。
     if is_root
-        && !handoff
+        && !in_handoff(env, is_root)
         && !result.is_error
         && channel_memo(env).is_some()
         && let Some(milestone) = crate::channel_memo::milestone(&call.name, &call.arguments)
@@ -4487,7 +4739,6 @@ async fn run_tool_in(
             }
         });
     }
-    result
 }
 
 /// 人が添えたファイルの置き場を読むなら、確かめを付け外しします（`tools::Prepared::guard_attached`）。見られる添付かは
@@ -8833,12 +9084,9 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             let connection = fake_codex_app(cli.path());
             let (stopped, next) =
                 stop_before_handing_over(dir.path(), &connection, live, image).await;
-            let sent = if live {
-                assert!(recorded(cli.path(), "calls.txt").starts_with("thread/resume sess-0"));
-                last_turn_text(cli.path())
-            } else {
-                recorded(cli.path(), "exec-stdin.txt")
-            };
+            // 立ち上げたままにしない依頼も、app-server に頼む（組み込みのツールの確認を受けるため）。
+            assert!(recorded(cli.path(), "calls.txt").starts_with("thread/resume sess-0"));
+            let sent = last_turn_text(cli.path());
             assert_handed_over_next(&stopped, &next, &sent, image);
             // CLI に渡したファイルの中身（ふりの CLI が、受け取ったときに写しておく）。
             let received = std::fs::read(cli.path().join("image-seen")).ok();
@@ -15667,6 +15915,40 @@ emit '{"type":"assistant","parent_tool_use_id":null,"message":{"id":"m2","conten
 emit '{"type":"result","subtype":"success","is_error":false,"result":"終わりました。","session_id":"sess-1"}'
 "##;
 
+    /// 組み込みの Edit と Bash を使う CLI のふり。本物と同じく、フックの答えが許しのときだけ動かし、終わりを知らせる。
+    #[cfg(unix)]
+    const FAKE_CLI_BUILTIN: &str = r##"
+init sess-1
+prev=""
+for arg in "$@"; do
+  [ "$prev" = "--settings" ] && settings="$arg"
+  prev="$arg"
+done
+hook=$(sed -n 's/.*"PreToolUse":\[{"hooks":\[{[^]]*"url":"\([^"]*\)".*/\1/p' "$settings")
+cp "$settings" "$dir/settings.json"
+post() {
+  curl -s -X POST "$hook" -H "Authorization: $auth" -H 'content-type: application/json' -d "$1"
+}
+builtin() {
+  id="$1"; name="$2"; input="$3"; run="$4"
+  emit "{\"type\":\"assistant\",\"parent_tool_use_id\":null,\"message\":{\"id\":\"m-$id\",\"content\":[{\"type\":\"tool_use\",\"id\":\"$id\",\"name\":\"$name\",\"input\":$input}]}}"
+  common="\"tool_name\":\"$name\",\"tool_use_id\":\"$id\",\"cwd\":\"$PWD\",\"tool_input\":$input"
+  answer=$(post "{\"hook_event_name\":\"PreToolUse\",$common}")
+  if printf '%s' "$answer" | grep -q '"permissionDecision":"allow"'; then
+    eval "$run"
+    post "{\"hook_event_name\":\"PostToolUse\",$common,\"tool_response\":{\"stdout\":\"done\",\"stderr\":\"\"}}" > "$dir/post-$id.txt"
+    text=ran; err=false
+  else
+    text=blocked; err=true
+  fi
+  emit "{\"type\":\"user\",\"parent_tool_use_id\":null,\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"$id\",\"content\":\"$text\",\"is_error\":$err}]}}"
+}
+builtin e1 Edit '{"file_path":"a.txt","old_string":"one","new_string":"two"}' 'echo two > a.txt'
+builtin b1 Bash '{"command":"touch ran"}' 'touch ran'
+emit '{"type":"assistant","parent_tool_use_id":null,"message":{"id":"m2","content":[{"type":"text","text":"終わりました。"}]}}'
+emit '{"type":"result","subtype":"success","is_error":false,"result":"終わりました。","session_id":"sess-1"}'
+"##;
+
     /// `--include-hook-events` を知らない古い CLI のふり（このオプションがあると、引数の読み手の決まった形で断る）。
     #[cfg(unix)]
     const FAKE_CLI_OLD: &str = r##"
@@ -15807,6 +16089,188 @@ done
         .await;
         assert!(outcome.asked.is_empty(), "{:?}", outcome.asked);
         assert_eq!(tool_outputs(&outcome), [("blocked", true)]);
+    }
+
+    /// 出来事のうち、ツールの行（名前・対象・失敗か・差分があるか）。
+    fn tool_rows(outcome: &Outcome) -> Vec<(String, String, bool, bool)> {
+        let mut rows = Vec::new();
+        for event in &outcome.events {
+            if let UiEvent::ToolStarted {
+                id, name, summary, ..
+            } = event
+            {
+                let end = outcome.events.iter().find_map(|event| match event {
+                    UiEvent::ToolFinished {
+                        id: ended,
+                        is_error,
+                        patch,
+                        ..
+                    } if ended == id => Some((*is_error, patch.is_some())),
+                    _ => None,
+                });
+                let (is_error, patch) = end.expect("行が終わっていない");
+                rows.push((name.clone(), summary.clone(), is_error, patch));
+            }
+        }
+        rows
+    }
+
+    fn row(name: &str, summary: &str, is_error: bool, patch: bool) -> (String, String, bool, bool) {
+        (name.to_owned(), summary.to_owned(), is_error, patch)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn claude_code_の組み込みのツールは_安全な編集を聞かずに通し_ほかは動く前に人の確認を通す()
+     {
+        for allow in [true, false] {
+            let cli = tempfile::tempdir().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+            let answer: fn(&PermissionDetail) -> PermissionAnswer = if allow {
+                |_| PermissionAnswer::Allow
+            } else {
+                |_| PermissionAnswer::Deny(None)
+            };
+            let run = claude_run(fake_cli(cli.path(), FAKE_CLI_BUILTIN));
+            let outcome = drive_run(dir.path(), run, answer, Cancel::Never).await;
+            assert!(matches!(outcome.events.last(), Some(UiEvent::Finished)));
+            // 作業フォルダの中の編集は聞かず、コマンドだけを聞く。
+            assert_eq!(outcome.asked.len(), 1, "{:?}", outcome.asked);
+            assert!(matches!(
+                &outcome.asked[0],
+                PermissionDetail::Command { command, .. } if command == "touch ran"
+            ));
+            assert_eq!(dir.path().join("ran").exists(), allow);
+            // 行と会話は、このアプリのツールの名前で残る。編集の行には差分が出る。
+            assert_eq!(
+                tool_rows(&outcome),
+                [
+                    row("edit_workspace_file", "a.txt", false, true),
+                    row("run_command", "touch ran", !allow, false),
+                ]
+            );
+            let names: Vec<&str> = final_history(&outcome)
+                .iter()
+                .filter_map(|message| match message {
+                    Message::Tool { name, .. } => Some(name.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(names, ["edit_workspace_file", "run_command"]);
+            // CLI には、使わせる組み込みを全部聞かせる設定を渡している。
+            let settings: Value =
+                serde_json::from_str(&recorded(cli.path(), "settings.json")).unwrap();
+            assert_eq!(
+                settings["permissions"]["ask"],
+                json!([
+                    "Read",
+                    "Write",
+                    "Edit",
+                    "NotebookEdit",
+                    "Glob",
+                    "Grep",
+                    "Bash"
+                ])
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn claude_code_の組み込みのツールも_人格の決まりで使わせない() {
+        let cli = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+        let (tx, rx) = crate::wake::channel();
+        let mut env = drive_env(dir.path(), tx);
+        env.tools = crate::persona::ToolPolicy::denying(&["Bash", "Edit"]);
+        let run = claude_run(fake_cli(cli.path(), FAKE_CLI_BUILTIN));
+        let outcome = drive_env_run(env, rx, run, |_| PermissionAnswer::Allow, Cancel::Never).await;
+        assert!(outcome.asked.is_empty(), "{:?}", outcome.asked);
+        assert!(!dir.path().join("ran").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "one\n"
+        );
+        let args = recorded(cli.path(), "args.txt");
+        assert!(args.contains("--tools\nRead,Write,NotebookEdit,Glob,Grep,WebSearch\n"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn codex_の組み込みのツールは_安全なパッチを聞かずに通し_ほかは動く前に人の確認を通す() {
+        for (allow, live) in [(true, true), (false, true), (true, false)] {
+            let cli = tempfile::tempdir().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let work = std::fs::canonicalize(dir.path()).unwrap();
+            std::fs::write(work.join("a.txt"), "one\n").unwrap();
+            let mark = work.to_string_lossy().into_owned();
+            std::fs::write(cli.path().join("builtin-tools"), mark).unwrap();
+            let answer: fn(&PermissionDetail) -> PermissionAnswer = if allow {
+                |_| PermissionAnswer::Allow
+            } else {
+                |_| PermissionAnswer::Deny(Some("今はだめ".to_owned()))
+            };
+            let run = claude_run(fake_codex_app(cli.path()));
+            // 立ち上げたままの会話でも、依頼ごとに起こす会話でも同じ。
+            let live = live.then(provider::LiveSlot::default);
+            let outcome = drive_run_with(&work, run, answer, Cancel::Never, live).await;
+            assert!(matches!(outcome.events.last(), Some(UiEvent::Finished)));
+            assert_eq!(outcome.asked.len(), 1, "{:?}", outcome.asked);
+            assert!(matches!(
+                &outcome.asked[0],
+                PermissionDetail::Command { command, .. } if command == "touch ran"
+            ));
+            assert_eq!(work.join("ran").exists(), allow);
+            assert_eq!(
+                std::fs::read_to_string(work.join("a.txt")).unwrap(),
+                "two\n"
+            );
+            assert_eq!(
+                tool_rows(&outcome),
+                [
+                    row("run_command", "touch ran", !allow, false),
+                    row("edit_workspace_file", "a.txt", false, true),
+                    row("write_workspace_file", "new.txt", false, true),
+                ]
+            );
+            // 断ったわけは、断りの返事より先に、発言の続きで届ける。
+            let answers = recorded(cli.path(), "answers.txt");
+            let first = answers.lines().next().unwrap();
+            assert_eq!(first.contains("turn/steer"), !allow, "{answers}");
+            assert_eq!(answers.contains("今はだめ"), !allow, "{answers}");
+            assert!(!answers.contains("ForSession"), "{answers}");
+            // 会話を始めるときは読み取り専用のままで、書ける形は依頼ごとに渡す。
+            let thread = recorded(cli.path(), "thread-params.txt");
+            assert!(thread.contains(r#""sandbox":"read-only""#), "{thread}");
+            assert!(
+                thread.contains(r#""features.view_image":false"#),
+                "{thread}"
+            );
+            assert!(recorded(cli.path(), "turns.txt").contains("dangerFullAccess"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn codex_が確認の決まりを受け付けなければ_組み込みを使わせず_このアプリのツールで動かす()
+    {
+        let cli = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(cli.path().join("policy-fixed"), "").unwrap();
+        let run = claude_run(fake_codex_app(cli.path()));
+        let live = Some(provider::LiveSlot::default());
+        let answer = |_: &PermissionDetail| PermissionAnswer::Allow;
+        let outcome = drive_run_with(dir.path(), run, answer, Cancel::Never, live).await;
+        assert!(matches!(outcome.events.last(), Some(UiEvent::Finished)));
+        let thread = recorded(cli.path(), "thread-params.txt");
+        assert!(thread.contains(r#""approvalPolicy":"never""#), "{thread}");
+        assert!(
+            thread.contains(r#""features.shell_tool":false"#),
+            "{thread}"
+        );
+        assert!(!recorded(cli.path(), "turns.txt").contains("dangerFullAccess"));
     }
 
     #[cfg(unix)]
@@ -15953,10 +16417,10 @@ fi
             })
         );
 
-        // CLI には、内蔵のツールは Web 検索だけにし、tanacode-ex のツールを渡している。依頼は標準入力で渡す。
+        // CLI には、読み書き・コマンドと Web 検索の組み込みだけを使わせ、組み込みに無いツールを渡している。依頼は標準入力で渡す。
         let args = recorded(cli.path(), "args.txt");
         assert!(args.starts_with("-p\n"));
-        assert!(args.contains("--tools\nWebSearch\n"));
+        assert!(args.contains("--tools\nRead,Write,Edit,NotebookEdit,Glob,Grep,Bash,WebSearch\n"));
         assert!(args.contains("--allowedTools\nmcp__tanacode__*,WebSearch\n"));
         assert!(args.contains("--strict-mcp-config\n"));
         assert!(args.contains("--model\nopus\n"));
@@ -17442,6 +17906,9 @@ resumed=0
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/^{"id":\([0-9]*\),.*/\1/p')
   method=$(printf '%s' "$line" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
+  # 会話の答えには、頼まれた確認の決まりをそのまま載せる（本物の app-server と同じ）。
+  policy=$(printf '%s' "$line" | sed -n 's/.*"approvalPolicy":"\([^"]*\)".*/\1/p')
+  [ -f "$dir/policy-fixed" ] && policy=never
   case "$method" in
     initialize)
       emit "{\"id\":$id,\"result\":{\"userAgent\":\"fake\"}}"
@@ -17459,7 +17926,7 @@ while IFS= read -r line; do
       resumed=0
       url=$(printf '%s' "$line" | sed -n 's/.*"mcp_servers.tanacode.url":"\([^"]*\)".*/\1/p')
       printf '%s\n' "$line" > "$dir/thread-params.txt"
-      emit "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"thr-1\"}}}"
+      emit "{\"id\":$id,\"result\":{\"approvalPolicy\":\"$policy\",\"thread\":{\"id\":\"thr-1\"}}}"
       ;;
     thread/resume)
       thread=$(printf '%s' "$line" | sed -n 's/.*"threadId":"\([^"]*\)".*/\1/p')
@@ -17469,7 +17936,7 @@ while IFS= read -r line; do
         emit "{\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"no such thread\"}}"
       else
         resumed=1
-        emit "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"$thread\"}}}"
+        emit "{\"id\":$id,\"result\":{\"approvalPolicy\":\"$policy\",\"thread\":{\"id\":\"$thread\"}}}"
       fi
       ;;
     turn/start)
@@ -17496,6 +17963,31 @@ while IFS= read -r line; do
         curl -s -X POST "$url" -H "Authorization: Bearer $TANACODE_EX_MCP_TOKEN" -H 'content-type: application/json' \
           -H 'accept: application/json, text/event-stream' \
           -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mcp__Codex_slack__post","arguments":{"text":"hi"}}}' > "$dir/codex-mcp-result.txt"
+      fi
+      if [ -f "$dir/builtin-tools" ]; then
+        # 組み込みのコマンドとパッチ。確認の答えが許しのときだけ動かす（本物の app-server と同じ）。
+        work=$(cat "$dir/builtin-tools")
+        cmd="\"type\":\"commandExecution\",\"id\":\"c1\",\"command\":\"/bin/sh -lc 'touch ran'\",\"cwd\":\"$work\""
+        emit "{\"method\":\"item/started\",\"params\":{\"item\":{$cmd,\"status\":\"inProgress\"}}}"
+        emit "{\"id\":900,\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"kind\":\"command\",\"itemId\":\"c1\",\"command\":\"/bin/sh -lc 'touch ran'\",\"cwd\":\"$work\"}}"
+        while IFS= read -r answer; do
+          printf '%s\n' "$answer" >> "$dir/answers.txt"
+          case "$answer" in *'"id":900'*) break ;; esac
+        done
+        case "$answer" in
+          *'"accept"'*) (cd "$work" && touch ran); end='"status":"completed","exitCode":0,"aggregatedOutput":"done"' ;;
+          *) end='"status":"declined"' ;;
+        esac
+        emit "{\"method\":\"item/completed\",\"params\":{\"item\":{$cmd,$end}}}"
+        patch="\"type\":\"fileChange\",\"id\":\"p1\",\"changes\":[{\"path\":\"$work/a.txt\",\"kind\":{\"type\":\"update\"},\"diff\":\"@@ -1 +1 @@\\n-one\\n+two\\n\"},{\"path\":\"$work/new.txt\",\"kind\":{\"type\":\"add\"},\"diff\":\"new\\n\"}]"
+        emit "{\"method\":\"item/started\",\"params\":{\"item\":{$patch,\"status\":\"inProgress\"}}}"
+        emit "{\"id\":901,\"method\":\"item/fileChange/requestApproval\",\"params\":{\"itemId\":\"p1\"}}"
+        while IFS= read -r answer; do
+          printf '%s\n' "$answer" >> "$dir/answers.txt"
+          case "$answer" in *'"id":901'*) break ;; esac
+        done
+        case "$answer" in *'"accept"'*) echo two > "$work/a.txt"; echo new > "$work/new.txt" ;; esac
+        emit "{\"method\":\"item/completed\",\"params\":{\"item\":{$patch,\"status\":\"completed\"}}}"
       fi
       if [ -f "$dir/hang" ]; then
         touch "$dir/waiting"
@@ -17567,7 +18059,8 @@ echo exit >> "$dir/log.txt"
         .await;
         assert!(matches!(first.events.last(), Some(UiEvent::Finished)));
         assert_eq!(provider_session(&first).unwrap().id, "thr-1");
-        // app-server を起こした（exec ではない）。設定の上書きで、内蔵のツールを切り、読み取り専用にし、MCP サーバーを渡す。
+        // app-server を起こした（exec ではない）。組み込みのコマンドとパッチは、動く前に必ず聞かせる。会話は読み取り専用で
+        // 始め、MCP サーバーを渡す。
         assert_eq!(recorded(cli.path(), "args.txt"), "app-server\n");
         // tanacode-ex 専用の CODEX_HOME で起こした（テストでは一時フォルダ）。設定と決まりは置かない。
         let home = PathBuf::from(recorded(cli.path(), "home.txt").trim());
@@ -17578,8 +18071,9 @@ echo exit >> "$dir/log.txt"
         let params: serde_json::Value =
             serde_json::from_str(recorded(cli.path(), "thread-params.txt").trim()).unwrap();
         assert_eq!(params["params"]["sandbox"], "read-only");
-        assert_eq!(params["params"]["approvalPolicy"], "never");
-        assert_eq!(params["params"]["config"]["features.shell_tool"], false);
+        assert_eq!(params["params"]["approvalPolicy"], "untrusted");
+        assert_eq!(params["params"]["config"]["features.shell_tool"], true);
+        assert_eq!(params["params"]["config"]["features.view_image"], false);
         assert!(params["params"]["config"]["mcp_servers.tanacode.url"].is_string());
         // 2 回目は同じ app-server・同じ会話に頼む。ツールは、この依頼の受け口に届く。
         let second = drive_run_with(

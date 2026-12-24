@@ -1122,6 +1122,153 @@ pub(crate) fn prepare_in(
     }
 }
 
+/// CLI の組み込みのツールが動かす操作を、確認に出せる形にします（`call` は、このアプリのツールの名前と引数に読み替えた物）。
+/// 動かすのは CLI なので、中身の誤り（直す文が見つからないなど）では断らず、CLI に任せます。どこを指すか（中か外か・
+/// 機微な場所か）だけは、このアプリのツールと同じ決まりで確かめ、決められなければ断ります。
+pub(crate) fn prepare_builtin(
+    name: &str,
+    args: &Value,
+    roots: crate::place::Roots<'_>,
+) -> Result<Prepared, String> {
+    let path = || json!({ "path": args["path"].as_str().unwrap_or_default() });
+    match name {
+        READ_FILE => prepare_in(READ_FILE, &path(), roots),
+        "find_workspace_files" | "search_workspace" => {
+            // 起点は、探す形に書いてあるパスの分まで下りた所（`/etc/*` や `../*` で、起点の外を探せるため）。
+            let base = if name == "find_workspace_files" {
+                walk_base(
+                    args["path"].as_str().unwrap_or_default(),
+                    args["pattern"].as_str().unwrap_or_default(),
+                )?
+            } else {
+                args["path"].as_str().unwrap_or_default().to_owned()
+            };
+            // 探す言葉の誤りは CLI に任せるので、場所だけを確かめる。
+            let any = if name == "search_workspace" { "." } else { "*" };
+            let mut prepared = prepare_in(name, &json!({ "path": base, "pattern": any }), roots)?;
+            // 外をたどる途中の機微な場所を、CLI の組み込みは飛ばさない。フォルダを探すときは、いつも確かめる。
+            if prepared.permission.is_none()
+                && let Some(outside) = prepared.outside_file().filter(|path| path.is_dir())
+            {
+                prepared.permission = Some(PermissionDetail::ReadOutside {
+                    tool: if name == "search_workspace" {
+                        crate::permission::ReadTool::Search
+                    } else {
+                        crate::permission::ReadTool::Find
+                    },
+                    path: outside.to_string_lossy().into_owned(),
+                });
+            }
+            Ok(prepared)
+        }
+        EDIT_FILE | NOTEBOOK_EDIT => {
+            prepare_in(name, args, roots).or_else(|_| edit_by_cli(args, roots))
+        }
+        _ => prepare_in(name, args, roots),
+    }
+}
+
+/// 名前で探す形 `pattern` を `path` から探すときに、たどり始めるフォルダ。
+fn walk_base(path: &str, pattern: &str) -> Result<String, String> {
+    let fixed: Vec<&str> = pattern
+        .split('/')
+        .take_while(|part| !part.contains(['*', '?', '[', '{', '!', '\\']))
+        .collect();
+    let rest = pattern.split('/').skip(fixed.len());
+    if rest.into_iter().any(|part| part.contains("..")) {
+        return Err(
+            "探す形の途中の .. は使えません。path でフォルダを指定してください。".to_owned(),
+        );
+    }
+    // 記号が 1 つも無ければ、最後はファイルの名前なので、その親からたどる。
+    let folders = if fixed.len() == pattern.split('/').count() {
+        &fixed[..fixed.len().saturating_sub(1)]
+    } else {
+        &fixed[..]
+    };
+    let folder = match folders {
+        [""] => "/".to_owned(),
+        folders => folders.join("/"),
+    };
+    Ok(if folder.is_empty() {
+        path.to_owned()
+    } else if folder.starts_with(['/', '~']) || path.is_empty() {
+        folder
+    } else {
+        format!("{}/{folder}", path.trim_end_matches('/'))
+    })
+}
+
+/// このアプリの決まりでは直せない編集（直す文の空白が少し違うなど）を、CLI に任せる形にします。確認には、頼まれた前後の
+/// 文をそのまま見せます。まだ無いファイルへの編集（CLI は新しいファイルとして作る）も、書く先の決まりで確かめます。
+fn edit_by_cli(args: &Value, roots: crate::place::Roots<'_>) -> Result<Prepared, String> {
+    let located = writable(crate::place::for_write(
+        roots,
+        required_text(args, "path")?,
+    )?)?;
+    let pinned = crate::place::Pinned::new(roots, &located);
+    let path = located.path.clone();
+    let display = display_path(roots.workspace, &path);
+    let text = |keys: [&str; 2]| {
+        keys.into_iter()
+            .find_map(|key| args[key].as_str())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let before = std::fs::read_to_string(&path).unwrap_or_default();
+    Ok(Prepared {
+        permission: Some(PermissionDetail::Edit {
+            path: display.clone(),
+            old: text(["old_string", "old_source"]),
+            new: text(["new_string", "new_source"]),
+            occurrences: 1,
+        }),
+        file: Some(located.target),
+        action: Action::Edit {
+            path,
+            display,
+            after: before.clone(),
+            before,
+            occurrences: 1,
+            pinned,
+        },
+    })
+}
+
+impl Prepared {
+    /// CLI が今の会話のために書き出した自分の出力の置き場 `dir` を読むなら、確かめを外します（長い結果を CLI がファイルに
+    /// 置き、続きをそこから読ませる）。
+    pub(crate) fn trusting(mut self, dir: Option<&Path>) -> Self {
+        let own = dir.and_then(|dir| std::fs::canonicalize(dir).ok());
+        if let Action::Read { path, .. } = &self.action
+            && own.is_some_and(|dir| path.starts_with(dir))
+        {
+            self.permission = None;
+        }
+        self
+    }
+
+    /// 書く先が、確認を出したときと同じ置き場のままか（CLI が書く直前に確かめる）。
+    pub(crate) fn still_same(&self) -> Result<(), String> {
+        match &self.action {
+            Action::Write { pinned, .. } | Action::Edit { pinned, .. } => pinned.still_same(),
+            _ => Ok(()),
+        }
+    }
+
+    /// CLI が書いたあとの、ファイルの差分（書く前の中身は、確認を出したときに読んだ物）。書く操作でない・変わって
+    /// いなければ `None`。
+    pub(crate) fn written_patch(&self) -> Option<crate::diff::Patch> {
+        let (path, before) = match &self.action {
+            Action::Write { path, before, .. } => (path, before.as_deref().unwrap_or_default()),
+            Action::Edit { path, before, .. } => (path, before.as_str()),
+            _ => return None,
+        };
+        let after = std::fs::read_to_string(path).ok()?;
+        (after != before).then(|| crate::diff::unified(before, &after))
+    }
+}
+
 /// 確かめ終えたツールを実行します。確認が要る操作は、許可を受けてから呼びます。
 pub(crate) async fn execute(prepared: Prepared, workspace: &Path) -> ToolResult {
     match prepared.action {
@@ -2327,6 +2474,20 @@ async fn run_command(command: &str, timeout: Duration, workspace: &Path) -> Tool
         patch: None,
         attachments: Vec::new(),
         posts: None,
+    }
+}
+
+/// CLI が動かしたコマンドの結果の文（[`run_command`] と同じ見え方。標準出力と標準エラーは、CLI が 1 つにまとめる）。
+pub(crate) fn command_output(code: Option<i64>, output: &str) -> String {
+    let heading = match code {
+        Some(code) => format!("終了コード: {code}"),
+        None => "シグナルで終了しました。".to_owned(),
+    };
+    let output = truncate_middle(output.trim_end(), MAX_COMMAND_OUTPUT_CHARS);
+    if output.is_empty() {
+        heading
+    } else {
+        format!("{heading}\n--- output ---\n{output}")
     }
 }
 
@@ -3569,6 +3730,61 @@ mod tests {
             None
         );
         assert_eq!(file_of("run_command", &json!({"command": "ls"})), None);
+    }
+
+    #[test]
+    fn 名前で探す形は_書いてあるフォルダまで下りた所を場所とみなす() {
+        for (path, pattern, base) in [
+            ("", "**/*.rs", ""),
+            ("src", "*.rs", "src"),
+            ("", "/etc/*", "/etc"),
+            ("src", "../../x/*", "src/../../x"),
+            ("", "a/b.txt", "a"),
+            ("src", "~/x/*", "~/x"),
+            ("", "/*", "/"),
+        ] {
+            assert_eq!(walk_base(path, pattern).as_deref(), Ok(base), "{pattern}");
+        }
+        // 記号のあとの `..` は、どこへ出るか決められない。
+        assert!(walk_base("", "a/*/../../b").is_err());
+    }
+
+    #[test]
+    fn cli_の組み込みの操作は_このアプリの決まりで直せなくても場所と中身を確かめる() {
+        let base = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(base.path()).unwrap();
+        let (work, outside) = (base.join("work"), base.join("outside"));
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(work.join("a.txt"), "one\n").unwrap();
+        let roots = crate::place::Roots {
+            workspace: &work,
+            added: &[],
+            home: None,
+        };
+        let detail = |name: &str, args: Value| {
+            prepare_builtin(name, &args, roots).map(|prepared| prepared.permission)
+        };
+        // 直す文が見つからない編集も、頼まれた前後の文を見せる形になる。
+        assert!(matches!(
+            detail(EDIT_FILE, json!({"path": "a.txt", "old_string": "zzz", "new_string": "yyy"})),
+            Ok(Some(PermissionDetail::Edit { path, old, new, .. }))
+                if path == "a.txt" && old == "zzz" && new == "yyy"
+        ));
+        // 外のフォルダを探すのは、いつも確かめる。中は確かめない。
+        let pattern = format!("{}/*", outside.display());
+        assert!(matches!(
+            detail("find_workspace_files", json!({"pattern": pattern})),
+            Ok(Some(PermissionDetail::ReadOutside { .. }))
+        ));
+        assert!(matches!(
+            detail("search_workspace", json!({"path": outside, "pattern": "("})),
+            Ok(Some(PermissionDetail::ReadOutside { .. }))
+        ));
+        assert!(matches!(
+            detail("find_workspace_files", json!({"pattern": "**/*.txt"})),
+            Ok(None)
+        ));
     }
 
     #[test]

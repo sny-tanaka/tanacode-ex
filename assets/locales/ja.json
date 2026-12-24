@@ -1665,6 +1665,7 @@
   "cli_mcp_codex": "Codex の側の MCP サーバーも使う",
   "cli_mcp_codex_help": "ChatGPT のコネクタや codex mcp add で足したサーバーを、確認してから使います",
   "cli_mcp_codex_tip": "Codex に登録してある MCP サーバー（ChatGPT でつないだ Slack などのコネクタ、codex mcp add やプラグインで足したサーバー）のツールを、この接続のエージェントが使えるようにします。ログインは Codex の側の物をそのまま使います（ChatGPT の設定か、ターミナルの codex mcp login で行います）。そのために、MCP だけを受け持つ Codex をもう 1 つ裏で動かします（モデルは動かさないので、利用枠は使いません）。ツールを動かす前に、tanacode-ex がいつもの確認を出します。",
+  "cli_builtin_unapproved": "確認を通さずに、CLI の組み込みのツールが動きました",
   "cli_mcp_unapproved": "確認を通さずに、Claude Code の側の MCP のツールが動きました",
   "codex_mcp_failed": "Codex の側の MCP サーバーを読めませんでした",
   "codex_mcp_needs_login": "ログインが要ります。ターミナルで codex mcp login {server} を動かしてください。",

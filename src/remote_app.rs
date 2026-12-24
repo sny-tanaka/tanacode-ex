@@ -3,7 +3,7 @@
 //! Mac の画面（egui のループ）が、エージェントの一覧と会話を JSON にして `watch` で出し、スマホからの頼み（依頼を送る・確認に答える・
 //! 質問に答える）を `mpsc` で受けます。待ち受け（`remote_server`）はこの 2 つをつなぐだけで、エージェントには触りません。
 //! 決めたこと:
-//! - 一覧と会話は、読める形の要約だけを押し出す（会話は終わりから `MAX_ITEMS` 件、文は `MAX_TEXT` 字まで）
+//! - 一覧と会話は、読める形の要約だけを押し出す（会話は終わりから `FIRST_POSTS` 件、文は `MAX_TEXT` 字まで）
 //! - ファイルなどの中身は押し出さず、スマホが頼んだときに待ち受けが作って返す（`remote_contents`）。そのために、
 //!   会話ごとの作業フォルダを `Snapshot` に入れる。スマホがファイルを書いたら、Mac に読み直させる（`Command::FilesChanged`）
 //! - ツールの行は、読んだ・書いたファイルと中身（入力・差分・出力）の有無を出す（スマホは行からファイルを開き、中身は
@@ -20,8 +20,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use tokio::sync::watch;
 
-/// スマホへ出す会話の件数（終わりから）。
-pub(crate) const MAX_ITEMS: usize = 50;
 /// スマホへ出す 1 つの文の長さの上限（字）。
 pub(crate) const MAX_TEXT: usize = 4000;
 /// ツールのまとまりで出す行の数の上限（終わりから）。
@@ -31,7 +29,7 @@ pub(crate) const MAX_AGENT_KEY: usize = 128;
 /// スマホから送れる依頼の長さの上限（字）。
 pub(crate) const MAX_REQUEST: usize = 20_000;
 
-/// チャンネルを開いたときに出す投稿の数（終わりから）。スマホが上へ送ると、`MAX_POSTS` まで増やして頼む。
+/// 会話とチャンネルを開いたときに出す件数（終わりから）。スマホが上へ送ると、`MAX_POSTS` まで増やして頼む。
 pub(crate) const FIRST_POSTS: usize = 50;
 /// 1 つの場所で出す投稿と一覧の行の数の上限。
 pub(crate) const MAX_POSTS: usize = 1000;

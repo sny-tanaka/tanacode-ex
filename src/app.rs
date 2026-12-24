@@ -37693,7 +37693,7 @@ mod tests {
     }
 
     #[test]
-    fn 遠隔の画面には考えを出さず_続いた補足の行は_1_行にまとめる() {
+    fn スマホの会話では考えを_1_件として出し_続いた補足の行は_1_行にまとめる() {
         use crate::aside::{Aside, AsideKind};
         let dir = workspace();
         let mut app = empty_app(true, dir.path());
@@ -37722,11 +37722,11 @@ mod tests {
             .iter()
             .map(|item| item["kind"].as_str().unwrap())
             .collect();
-        assert_eq!(kinds, ["user", "notice", "assistant", "notice"]);
-        assert_eq!(items[1]["text"], "補足 3 件 · 最新: 警告: 三");
+        assert_eq!(kinds, ["user", "thinking", "notice", "assistant", "notice"]);
+        assert_eq!(items[2]["text"], "補足 3 件 · 最新: 警告: 三");
         // 名前の無い補足も、見出しが切れない。
         assert_eq!(
-            items[3]["text"],
+            items[4]["text"],
             "API の呼び出しを再試行しています: （名前なし）"
         );
         assert_eq!(value["omitted"], 0);
@@ -37734,7 +37734,7 @@ mod tests {
         // 省いた件数は、会話の行だけを数える（前に考えと補足が混じっていても）。
         let agent = app.agent_mut();
         agent.items.clear();
-        for n in 0..crate::remote_app::MAX_ITEMS + 3 {
+        for n in 0..crate::remote_app::FIRST_POSTS + 3 {
             agent.items.push(ChatItem::User(format!("頼み {n}")));
             agent.items.push(ChatItem::Thinking("思考".to_owned()));
             agent
@@ -37747,11 +37747,11 @@ mod tests {
         )
         .unwrap();
         let items = value["items"].as_array().unwrap();
-        assert_eq!(items.len(), crate::remote_app::MAX_ITEMS);
+        assert_eq!(items.len(), crate::remote_app::FIRST_POSTS);
         let shown_users = items.iter().filter(|item| item["kind"] == "user").count();
         assert_eq!(
             value["omitted"],
-            crate::remote_app::MAX_ITEMS + 3 - shown_users
+            crate::remote_app::FIRST_POSTS + 3 - shown_users
         );
     }
 

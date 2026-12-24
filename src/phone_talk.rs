@@ -19,7 +19,7 @@ const FILES_KEPT: f64 = 30.0;
 /// 開いている会話の、頭に入れる物と、入力の候補の材料。
 #[derive(Default)]
 pub(super) struct PhoneTalk {
-    /// エージェントの鍵ごとの、やること（メモの版と、送る形）。
+    /// エージェントの鍵ごとの、やること（メモのバージョンと、送る形）。
     todos: HashMap<String, (u64, Value)>,
     /// エージェントの鍵ごとの、タスク（送る形）。
     tasks: HashMap<String, Value>,

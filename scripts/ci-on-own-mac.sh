@@ -201,10 +201,7 @@ run() {
   gh api "repos/$REPO/pulls/$PR" --jq '"PR #\(.number) \(.title)（\(.user.login)、\(.head.sha[0:7])）"'
   echo "この PR のコードを、この Mac の $CI_USER で実行します。"
   echo "公開されるログの最初に、この Mac の名前「${HOST}」が 1 回だけ出ます（ランナーの仕様で消せません）。"
-  echo '出したくないときは中止し、sudo scutil --set HostName ci-mac で一時的に変えてください（戻すには sudo scutil --set HostName ""）。'
-  printf '続けますか？ [y/N] '
-  read -r ANSWER
-  [ "$ANSWER" = y ] || stop '中止しました'
+  echo '出したくないときは Ctrl+C で中止し、sudo scutil --set HostName ci-mac で一時的に変えてください（戻すには sudo scutil --set HostName ""）。'
   sudo -v
   # 終わるまで sudo の期限を延ばす（片付けのときに、パスワードの入力で止まらないように）。
   (while sleep 60 && sudo -n -v; do :; done) >/dev/null 2>&1 &

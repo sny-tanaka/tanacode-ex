@@ -421,6 +421,10 @@ body.app.tabbed.typing .tabs { display: none; }
 .lead.defs-lead { margin: 4px 8px 8px; font-size: 13px; line-height: 18px; }
 .add-face { background: none; border: 1px solid var(--border-strong); }
 .def-form { padding: 4px 4px 0; }
+/* チャンネルにエージェントを追加する画面の行 */
+.add-row > .tool-button { flex: none; }
+.row-sub.added { color: var(--ok); white-space: normal; }
+.add-note { margin: 0 8px 8px; }
 .def-note { margin: 0 0 16px; padding: 12px; color: var(--text-secondary); background: var(--bg-surface); border-radius: var(--r-md); font-size: 13px; line-height: 18px; }
 .field { margin: 0 0 16px; }
 .field > .field-name { display: block; margin-bottom: 8px; color: var(--text-secondary); font-size: 13px; }

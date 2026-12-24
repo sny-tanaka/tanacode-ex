@@ -56,7 +56,7 @@ To try the app without touching your usual data, run `make try` after `make app`
 2. Create a channel for a product or team. Set its name, working folder and channel master, then add agents.
 3. Post one request in the channel with `@agent-name`. Write follow-up instructions and answers in that post's thread, and start a new post for a different request.
 
-Agent definitions hold the setup for agents (instructions, connection, model, icon) and are registered under Agent definitions in the sidebar. Pick a built-in icon or import an image in the window where you add the definition. You add agents to a channel from an agent definition, as many as you like from the same one. The setup is copied when you add an agent, so changing the definition later does not change agents you already have.
+Agent definitions hold the setup for agents (instructions, connection, model, icon). Add, edit and delete them in Settings under Agent definitions. You can also add and edit them from Add agents in a channel. Pick a built-in icon or import an image in the window where you add the definition. You add agents to a channel from an agent definition, as many as you like from the same one. The setup is copied when you add an agent, so changing the definition later does not change agents you already have.
 
 ## Connections
 

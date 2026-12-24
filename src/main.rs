@@ -129,6 +129,8 @@ mod status_ui;
 mod store;
 mod system_stats;
 mod terminal;
+mod terminal_input;
+mod terminal_screen;
 mod terminal_view;
 mod theme;
 mod thread_list;
@@ -252,6 +254,8 @@ fn main() -> eframe::Result {
         }
         None => None,
     };
+    #[cfg(target_os = "macos")]
+    repeat_held_keys();
     let viewport = egui::ViewportBuilder::default()
         .with_inner_size([1440.0, 900.0])
         // 窓の最小の幅はデザインシステムの Skeleton にそろえる。
@@ -282,6 +286,25 @@ fn main() -> eframe::Result {
             Ok(Box::new(app))
         }),
     )
+}
+
+/// 字のキーを押したままにすると、続けて打てるようにします。日本語などを変換できる欄では、macOS がアクセント付きの字の一覧を
+/// 出そうとして、続けて届かなくなるためです（vim で j を押したままにして動けなくなる。egui はその一覧も扱えない）。
+/// 既定の値を登録するだけなので、ユーザーが自分で決めた値があればそちらが使われます。
+#[cfg(target_os = "macos")]
+fn repeat_held_keys() {
+    use objc2::{class, msg_send, runtime::AnyObject};
+    let name = objc2_foundation::NSString::from_str("ApplePressAndHoldEnabled");
+    objc2::rc::autoreleasepool(|_| {
+        // SAFETY: どれも Foundation の公開のメソッドで、引数と戻り値の型は宣言どおり。戻り値はこのプールの中だけで使う
+        unsafe {
+            let off: *mut AnyObject = msg_send![class!(NSNumber), numberWithBool: false];
+            let values: *mut AnyObject =
+                msg_send![class!(NSDictionary), dictionaryWithObject: off, forKey: &*name];
+            let defaults: *mut AnyObject = msg_send![class!(NSUserDefaults), standardUserDefaults];
+            let _: () = msg_send![defaults, registerDefaults: values];
+        }
+    });
 }
 
 /// `.app` の中の実行ファイルとして動いているか（`cargo run` などでは false）。

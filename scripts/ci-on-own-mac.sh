@@ -3,7 +3,8 @@
 #
 #   ./scripts/ci-on-own-mac.sh setup      最初に 1 回。管理者権限のない CI 専用のユーザーを作成し、Rust をインストール
 #   ./scripts/ci-on-own-mac.sh run <番号>  リリース PR ごと。つなぐ → 1 つのジョブを実行 → 登録とファイルを削除
-#   ./scripts/ci-on-own-mac.sh remove     CI 専用のユーザーを削除
+#   ./scripts/ci-on-own-mac.sh clear-cache 残したビルド結果を削除（次の run は最初からビルド）
+#   ./scripts/ci-on-own-mac.sh remove     CI 専用のユーザーを、残したビルド結果ごと削除
 #
 # 普段のユーザーで実行します。gh のログイン（リポジトリの管理者）と、sudo のパスワードが必要です。
 #
@@ -21,6 +22,9 @@ CI_USER=tanacodeci
 CI_HOME="/Users/$CI_USER"
 # Homebrew の cmake と ninja は、CI 専用のユーザーからも使える。
 CI_PATH="$CI_HOME/.cargo/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+# ログインシェルでないターミナル（アプリの中のターミナルなど）でも、Homebrew の gh・cmake・ninja を見つける。
+PATH="$PATH:/opt/homebrew/bin"
+export PATH
 
 stop() {
   printf '%s\n' "$1" >&2
@@ -46,22 +50,92 @@ user_exists() {
   id "$CI_USER" >/dev/null 2>&1
 }
 
+# 作成が途中で止まると、UID のないユーザーが残ることがある。そのときも true になる。
+record_exists() {
+  dscl . -read "/Users/$CI_USER" >/dev/null 2>&1
+}
+
+# CI 専用のユーザーの設定を、指定した値にする。すでに同じなら何もしない。
+set_user() {
+  [ "$(dscl . -read "/Users/$CI_USER" "$1" 2>/dev/null)" = "$1: $2" ] || sudo dscl . -create "/Users/$CI_USER" "$1" "$2"
+}
+
+tell_dialog() {
+  echo 'Mac の画面に、コンピュータの管理を求める確認が出たら、許可してください。答えるまで先へ進みません（スマホからは見えません）。'
+}
+
+# 依存ライブラリのビルド結果を、CI 専用のユーザーのフォルダに最新の 1 つだけ残す（$CACHE/saved）。
+# ビルドは写し（$CACHE/live）で行い、最後まで終わったときだけ入れ替える。途中で止めた回の物は残らない。
+# パスを毎回同じにするのは、CMake などがビルド結果に絶対パスを書くため。
+CACHE="$CI_HOME/build-cache"
+TARGET="$CACHE/live/target"
+
+# 前回のビルド結果を使う準備をする。コンパイラなどが前回と違うときは削除し、最初からビルドする。Cargo.toml と
+# Cargo.lock の変更は、cargo が見分けて、変わったライブラリだけをビルドし直す。
+prepare_cache() {
+  KEY="$(as_ci sh -c 'cd && rustc -vV && xcrun clang --version && xcrun --show-sdk-version && cmake --version')" ||
+    stop 'コンパイラのバージョンを確かめられませんでした'
+  # cp -c は APFS の複製。ディスクを二重に使わない。-p で更新時刻も保つ（cargo が変更の有無を見るため）。
+  as_ci sh -c 'mkdir -p "$1" && cd "$1" && rm -rf live || exit 1
+    if [ -d saved ] && [ "$(cat saved/key)" = "$2" ] && cp -cRp saved live; then
+      echo "前回のビルド結果を使います"
+    else
+      rm -rf saved live && mkdir live && echo "使えるビルド結果がないため、最初からビルドします"
+    fi' sh "$CACHE" "$KEY"
+}
+
+# ビルド結果を入れ替える。check が成功したときと、失敗と確定したときに呼ぶ。失敗でも残すのは、直したあとに最初から
+# ビルドし直さないため。cargo はコンパイルが済んだ物だけに印を付けるので、作りかけの物は使われない。
+# tanacode-ex 自身の物は残さない。毎回コンパイルとテストをやり直すので、前回の結果で合格にはならない。
+save_cache() {
+  as_ci CARGO_TARGET_DIR="$TARGET" sh -c 'cd "$1" && cargo clean --quiet --package tanacode-ex || exit 1
+    cd "$2" && SIZE="$(du -sk live/target | cut -f 1)" && [ -n "$SIZE" ] || exit 1
+    # base は、最初からビルドして成功したときの大きさ。使わなくなったバージョンの物が増え、1.5 倍を超えたら作り直す。
+    [ -f live/base ] || [ "$4" != success ] || echo "$SIZE" >live/base
+    if [ -f live/base ] && [ "$SIZE" -gt $(($(cat live/base) * 3 / 2)) ]; then
+      rm -rf saved live
+      echo "使わない物が増えたため、ビルド結果を削除しました。次は最初からビルドします"
+      exit
+    fi
+    printf "%s\n" "$3" >live/key && rm -rf saved && mv live saved &&
+      echo "次の実行のために、ビルド結果を残しました（$((SIZE / 1024 / 1024)) GB）"' \
+    sh "$WORK/_work/tanacode-ex/tanacode-ex" "$CACHE" "$KEY" "$RESULT" || echo 'ビルド結果は残せませんでした'
+}
+
+clear_cache() {
+  user_exists || stop "$CI_USER はありません"
+  ! pgrep -u "$CI_USER" -f 'Runner\.Listener' >/dev/null || stop 'CI の実行中です。終わってから実行してください'
+  sudo rm -rf "/Users/$CI_USER/build-cache"
+  echo '残したビルド結果を削除しました。'
+}
+
 setup() {
   need_tools
   echo "CI 専用のユーザー ${CI_USER}（管理者権限なし）を作成し、そのユーザーに Rust をインストールします。"
   sudo -v
-  if ! user_exists; then
-    # グループも専用にする。既定の staff のままだと、普段のユーザーと同じグループになり、読めるファイルが増えるため。
-    dscl . -read "/Groups/$CI_USER" >/dev/null 2>&1 || sudo dseditgroup -o create -r 'tanacode CI' "$CI_USER"
-    GROUP_ID="$(dscl . -read "/Groups/$CI_USER" PrimaryGroupID | awk '{ print $2 }')"
-    # パスワードは、その場で作る使い捨ての長い値にする（画面からはログインせず、sudo で切り替えて使うため）。
-    sudo sysadminctl -addUser "$CI_USER" -fullName 'tanacode CI' -GID "$GROUP_ID" -home "$CI_HOME" \
-      -shell /bin/zsh -password "$(openssl rand -hex 24)"
-    user_exists || stop "ユーザー $CI_USER を作成できませんでした"
-    # ログイン画面に出さない。
-    sudo dscl . -create "/Users/$CI_USER" IsHidden 1
+  if record_exists && ! user_exists; then
+    stop "作成の途中で止まったユーザー $CI_USER が残っています。./scripts/ci-on-own-mac.sh remove で削除してから、もう一度実行してください"
   fi
-  [ -d "$CI_HOME" ] || sudo createhomedir -c -u "$CI_USER" >/dev/null
+  tell_dialog
+  # グループも専用にする。既定の staff のままだと、普段のユーザーと同じグループになり、読めるファイルが増えるため。
+  dscl . -read "/Groups/$CI_USER" >/dev/null 2>&1 || sudo dseditgroup -o create -r 'tanacode CI' "$CI_USER"
+  GROUP_ID="$(dscl . -read "/Groups/$CI_USER" PrimaryGroupID | awk '{ print $2 }')"
+  [ -n "$GROUP_ID" ] || stop "グループ $CI_USER を作成できませんでした"
+  if ! user_exists; then
+    # パスワードは、その場で作る使い捨ての長い値にする（画面からはログインせず、sudo で切り替えて使うため）。
+    # sysadminctl は失敗しても 0 で終わることがあるので、作成できたかは下で確かめる。
+    sudo sysadminctl -addUser "$CI_USER" -fullName 'tanacode CI' -GID "$GROUP_ID" -home "$CI_HOME" \
+      -shell /bin/zsh -password "$(openssl rand -hex 24)" || true
+    user_exists || stop "ユーザー $CI_USER を作成できませんでした。確認を許可しなかったときは、macOS のターミナル.app から実行し直してください"
+  fi
+  # 前の setup が途中で止まっていても、ここで残りの設定をそろえる。IsHidden はログイン画面に出さないため。
+  set_user PrimaryGroupID "$GROUP_ID"
+  set_user UserShell /bin/zsh
+  set_user NFSHomeDirectory "$CI_HOME"
+  set_user IsHidden 1
+  [ -d "$CI_HOME" ] || sudo createhomedir -c -u "$CI_USER" >/dev/null || true
+  [ -d "$CI_HOME" ] || stop "$CI_HOME を作成できませんでした"
+  sudo chown "$CI_USER:$CI_USER" "$CI_HOME"
   sudo chmod 700 "$CI_HOME"
   if id -Gn "$CI_USER" | tr ' ' '\n' | grep -qx admin; then
     stop "$CI_USER に管理者権限があります。使わずに、システム設定で確かめてください"
@@ -136,6 +210,7 @@ run() {
   KEEP=$!
 
   # 2. ランナーを取得し、SHA-256 を確かめて、CI 専用のユーザーの新しいフォルダに展開する。
+  RESULT=''
   DOWNLOAD="$(mktemp -d)"
   NAME="release-$PR-$(date +%s)"
   WORK="$CI_HOME/runner-$NAME"
@@ -152,6 +227,7 @@ run() {
   as_ci tar -xzf - -C "$WORK" <"$DOWNLOAD/runner.tar.gz"
   write_guard "$WORK/guard.sh"
   as_ci sh -c 'cd && rustup update stable --no-self-update'
+  prepare_cache
 
   # 3. 登録する。トークンは標準入力で渡す（引数に書くと、同じ Mac のほかのプロセスから見えるため）。
   gh api -X POST "repos/$REPO/actions/runners/registration-token" --jq .token |
@@ -163,7 +239,7 @@ run() {
   echo "実行します。経過: https://github.com/$REPO/actions/runs/$RUN"
   caffeinate -i sudo -H -u "$CI_USER" /usr/bin/env -i HOME="$CI_HOME" USER="$CI_USER" LOGNAME="$CI_USER" \
     SHELL=/bin/zsh PATH="$CI_PATH" LANG=en_US.UTF-8 ACTIONS_RUNNER_HOOK_JOB_STARTED="$WORK/guard.sh" \
-    WANT_REPO="$REPO" WANT_PR="$PR" WANT_SHA="$SHA" HIDE_USER="$(id -un)" HIDE_HOST="$HOST" \
+    CARGO_TARGET_DIR="$TARGET" WANT_REPO="$REPO" WANT_PR="$PR" WANT_SHA="$SHA" HIDE_USER="$(id -un)" HIDE_HOST="$HOST" \
     "$WORK/run.sh" || true
   # 結果が GitHub に反映されるまで、少し待つことがある。
   for TRY in 1 2 3 4 5 6; do
@@ -173,29 +249,36 @@ run() {
   echo "check の結果: $RESULT"
 }
 
-# 途中で止めたときも、登録・残ったプロセス・ファイルを片付ける。
+# 途中で止めたときも、登録・残ったプロセス・ファイルを片付ける。片付けの間は、Ctrl+C で止まらないようにする。
 finish() {
   CODE=$?
-  trap - EXIT INT TERM HUP
+  trap - EXIT
+  trap '' INT TERM HUP
   set +e
   echo '片付けています'
   sudo pkill -KILL -u "$CI_USER"
   gh api --paginate "repos/$REPO/actions/runners" --jq ".runners[] | select(.name == \"$NAME\") | .id" |
     while read -r ID; do gh api -X DELETE "repos/$REPO/actions/runners/$ID" >/dev/null; done
-  sudo rm -rf "/Users/$CI_USER/runner-$NAME"
+  case "$RESULT" in success | failure) save_cache ;; esac
+  sudo rm -rf "/Users/$CI_USER/runner-$NAME" "/Users/$CI_USER/build-cache/live"
   rm -rf "$DOWNLOAD"
   kill "$KEEP" 2>/dev/null
   exit "$CODE"
 }
 
 remove() {
-  user_exists || stop "$CI_USER はありません"
+  record_exists || stop "$CI_USER はありません"
   printf '%s' "$CI_USER とそのホームフォルダ（${CI_HOME}）を削除します。続けますか？ [y/N] "
   read -r ANSWER
   [ "$ANSWER" = y ] || stop '中止しました'
-  sudo pkill -KILL -u "$CI_USER" || true
-  sudo sysadminctl -deleteUser "$CI_USER"
-  sudo dseditgroup -o delete "$CI_USER" || true
+  tell_dialog
+  ! user_exists || sudo pkill -KILL -u "$CI_USER" || true
+  sudo sysadminctl -deleteUser "$CI_USER" || true
+  # 作成の途中で止まったユーザーは、sysadminctl で削除できないことがある。
+  ! record_exists || sudo dscl . -delete "/Users/$CI_USER" || true
+  ! record_exists || stop "$CI_USER を削除できませんでした。システム設定の「ユーザとグループ」から削除してください"
+  ! dscl . -read "/Groups/$CI_USER" >/dev/null 2>&1 || sudo dseditgroup -o delete "$CI_USER"
+  [ ! -d "$CI_HOME" ] || echo "$CI_HOME が残っています。中を確かめてから削除してください。"
 }
 
 # CI 専用のユーザーから見えないフォルダにいると、切り替えたあとのコマンドが止まるため。
@@ -203,6 +286,7 @@ cd /
 case "${1:-} $#" in
   'setup 1') setup ;;
   'run 2') run "$2" ;;
+  'clear-cache 1') clear_cache ;;
   'remove 1') remove ;;
-  *) stop '使い方: ./scripts/ci-on-own-mac.sh setup | run <PR の番号> | remove' ;;
+  *) stop '使い方: ./scripts/ci-on-own-mac.sh setup | run <PR の番号> | clear-cache | remove' ;;
 esac

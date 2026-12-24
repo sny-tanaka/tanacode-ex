@@ -5,6 +5,7 @@ use crate::{
     icons::{ButtonStyle, ButtonTone, Icon, icon_button},
     overlay::Tip,
     terminal::Terminals,
+    terminal_input::{InputMode, Mouse, input_bytes, mouse_bytes, wheel_bytes},
     theme, tokens,
 };
 use eframe::egui::{
@@ -29,6 +30,8 @@ pub(crate) struct Texts {
     pub link_tip: String,
     /// 選んだ文をエージェントに送るボタンの名前。
     pub send_selection: String,
+    /// ベルが鳴ったタブの印の説明。
+    pub bell: String,
 }
 
 /// 新しいターミナルを開ける場所（タブに添える名前と、フォルダ）。先頭が既定（チャンネルの作業フォルダ）。
@@ -49,6 +52,8 @@ pub(crate) enum Action {
     OpenLink { url: String, external: bool },
     /// 選んだ文をエージェントに送る（見えている入力欄に、コードブロックにして入れる）。
     SendSelection(String),
+    /// ターミナルのプログラムがクリップボードにコピーした（知らせを出す。クリップボードにはもう入れてある）。
+    Copied,
 }
 
 /// URL を押したときの開き方（⌘ を押していなければ開かない。tanacode と同じ）。
@@ -125,6 +130,7 @@ pub(crate) fn show(
     texts: &Texts,
 ) -> Option<Action> {
     let tabs = terminals.tab_parts(owner);
+    ring(ui, terminals, &tabs, active.as_deref());
     if active
         .as_ref()
         .is_none_or(|id| !tabs.iter().any(|tab| &tab.id == id))
@@ -155,6 +161,10 @@ pub(crate) fn show(
                 Some(0) => crate::list::TabDone::Exited,
                 Some(_) => crate::list::TabDone::Failed,
             };
+            if tab.bell {
+                item.mark = crate::list::TabMark::Changed(theme::WARN);
+                item.mark_tip = Some(&texts.bell);
+            }
             item
         })
         .collect();
@@ -218,7 +228,10 @@ pub(crate) fn show(
     if let Some(id) = close {
         terminals.close(&id);
         // 閉じたターミナルの選んでいた所を片付ける。
-        ui.data_mut(|data| data.remove::<Selection>(selection_id(&id)));
+        ui.data_mut(|data| {
+            data.remove::<Selection>(selection_id(&id));
+            data.remove::<Pointer>(pointer_id(&id));
+        });
         if active.as_deref() == Some(id.as_str()) {
             *active = None;
         }
@@ -264,7 +277,44 @@ pub(crate) fn show(
         .inner_margin(tokens::pad(tokens::SP_8, tokens::SP_8))
         .show(ui, |ui| screen(ui, terminals, &id, texts))
         .inner;
-    send.map(Action::SendSelection).or(action)
+    let copied = terminals.take_copied(&id).map(|text| {
+        ui.ctx().copy_text(text);
+        Action::Copied
+    });
+    send.map(Action::SendSelection).or(action).or(copied)
+}
+
+/// ベルの音を鳴らし、見ているターミナルのベルの印を消します（ほかのタブと、アプリの外にいるときは印を残す）。
+fn ring(ui: &Ui, terminals: &Terminals, tabs: &[crate::terminal::TabParts], active: Option<&str>) {
+    let rang = tabs
+        .iter()
+        .filter(|tab| terminals.take_ring(&tab.id))
+        .count()
+        > 0;
+    let (now, focused) = ui.input(|input| (input.time, input.focused));
+    if focused && let Some(tab) = tabs.iter().find(|tab| tab.bell && active == Some(&*tab.id)) {
+        terminals.see_bell(&tab.id);
+    }
+    // 続けて鳴らすプログラムがあっても、1 秒に 1 回まで
+    let key = egui::Id::unique("terminal_bell");
+    let last = ui.data(|data| data.get_temp::<f64>(key));
+    if rang && last.is_none_or(|last| now - last >= 1.0) {
+        ui.data_mut(|data| data.insert_temp(key, now));
+        beep();
+    }
+}
+
+/// Mac の警告音を鳴らします（音と音量は、Mac の「サウンド」の設定のまま）。
+fn beep() {
+    #[cfg(target_os = "macos")]
+    {
+        #[link(name = "AppKit", kind = "framework")]
+        unsafe extern "C" {
+            fn NSBeep();
+        }
+        // SAFETY: 引数も戻り値も無い AppKit の関数で、どこから呼んでもよい
+        unsafe { NSBeep() };
+    }
 }
 
 /// 選んでいる範囲（今の画面のます目。始めた所と今の所）と、選んだときの画面の様子。
@@ -273,6 +323,8 @@ pub(crate) fn show(
 struct Selection {
     anchor: (u16, u16),
     head: (u16, u16),
+    /// 単語や行をまとめて選んだか（1 字の単語でも、選んだとみなす）。
+    whole: bool,
     at: ScreenAt,
 }
 
@@ -312,7 +364,7 @@ impl Selection {
 
     /// 1 つのます目の中だけなら、選んでいない（押しただけ）とみなす。
     fn is_empty(&self) -> bool {
-        self.anchor == self.head
+        !self.whole && self.anchor == self.head
     }
 
     /// 塗る所（行・始めの桁・終わりの桁（含まない））。行をまたぐときは、始めの行は右端まで、間の行は全部、
@@ -561,6 +613,17 @@ pub(crate) fn jobs(
         });
 }
 
+/// ターミナルごとに、マウスでしている操作の途中を置く所。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Pointer {
+    /// プログラムに送った、まだ離していないボタン。押している間は、文字の選択に使わない。
+    held: Option<u8>,
+    /// 最後に送ったます目（同じます目の中で動かしても送らない）。
+    cell: Option<(u16, u16)>,
+    /// 1 行に満たないホイールの動き。
+    wheel: f32,
+}
+
 /// ターミナルの画面と、打鍵の受け取り。
 fn screen(ui: &mut Ui, terminals: &Terminals, id: &str, texts: &Texts) -> Option<Action> {
     let font = FontId::monospace(FONT_SIZE);
@@ -573,7 +636,11 @@ fn screen(ui: &mut Ui, terminals: &Terminals, id: &str, texts: &Texts) -> Option
     let size = ui.available_size();
     let cols = ((size.x / cell_width).floor() as u16).max(10);
     let rows = ((size.y / row_height).floor() as u16).max(2);
-    terminals.resize(id, rows, cols);
+    // 枠の境目をドラッグしている間は変えず、放したときに 1 回だけ変える（流れた行をすべて折り返し直すので、1 桁ごとに
+    // 変えると引っかかる）
+    if !ui.input(|input| input.pointer.any_down()) {
+        terminals.resize(id, rows, cols);
+    }
     let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
     let focus_id = response.id;
     if response.clicked() {
@@ -594,37 +661,63 @@ fn screen(ui: &mut Ui, terminals: &Terminals, id: &str, texts: &Texts) -> Option
             );
         });
     }
-    // ホイールで流れた行を読む。
-    if response.hovered() {
-        let scroll = ui.input(|input| input.smooth_scroll_delta.y);
-        if scroll.abs() > 0.0 {
-            // 細かい量は貯めて、一行ぶんになったら流す。
-            let key = focus_id.with("scroll");
-            let total = ui.data_mut(|data| {
-                let total = data.get_temp_mut_or_default::<f32>(key);
-                *total += scroll;
-                *total
-            });
-            let lines = (total / row_height).trunc() as isize;
-            if lines != 0 {
-                terminals.scroll(id, lines);
-                ui.data_mut(|data| data.insert_temp(key, total - lines as f32 * row_height));
-            }
-        }
-    }
+    let cell = Vec2::new(cell_width, row_height);
+    let (mode, running, grid) = terminals.with(id, |terminal| {
+        let screen = terminal.parser.screen();
+        (
+            InputMode::of(screen),
+            terminal.running(),
+            crate::terminal::screen_size(screen),
+        )
+    })?;
     // ⌘K で画面を消す（macOS のターミナルと tanacode と同じ）。シェルには送らない。macOS の ⌘ だけを見るので、
     // ほかの OS の Ctrl+K はシェルに渡る。
     if focused && ui.input_mut(take_clear_key) {
         terminals.clear(id);
     }
-    let cell = Vec2::new(cell_width, row_height);
-    // ドラッグで文を選ぶ。押しただけなら外す。上へ送る位置・枠の大きさが変わった・出力で画面が流れた・消したら外す
-    // （選んだ所が中身とずれるため。`current_selection`）。
+    // マウス。プログラムが頼んでいればプログラムに送り、そうでなければ流れた行を読むのと、文字を選ぶのに使う。
+    let pointer_key = pointer_id(id);
+    let before = ui.data(|data| data.get_temp::<Pointer>(pointer_key).unwrap_or_default());
+    let mut pointer = before;
+    let taken = pointer.held.is_some();
+    if running {
+        let bytes = mouse_events(ui, &response, mode, &mut pointer, |pos| {
+            cell_at(pos, rect, cell, grid)
+        });
+        if !bytes.is_empty() {
+            terminals.write(id, &bytes);
+        }
+    } else {
+        pointer.held = None;
+    }
+    let taken = taken || pointer.held.is_some();
+    if response.hovered() {
+        let (scroll, modifiers) = ui.input(|input| (input.smooth_scroll_delta.y, input.modifiers));
+        // 細かい量は貯めて、一行ぶんになったら流す。
+        pointer.wheel += scroll;
+        let lines = (pointer.wheel / row_height).trunc() as isize;
+        if lines != 0 {
+            pointer.wheel -= lines as f32 * row_height;
+            let at = response
+                .hover_pos()
+                .map_or((0, 0), |pos| cell_at(pos, rect, cell, grid));
+            match wheel_bytes(mode, lines, at, modifiers).filter(|_| running) {
+                Some(bytes) => terminals.write(id, &bytes),
+                None => terminals.scroll(id, lines),
+            }
+        }
+    }
+    if pointer != before {
+        ui.data_mut(|data| data.insert_temp(pointer_key, pointer));
+    }
+    // ドラッグで文を選ぶ。2 回押せば単語、3 回押せば行。押しただけなら外す。上へ送る位置・枠の大きさが変わった・
+    // 出力で画面が流れた・消したら外す（選んだ所が中身とずれるため。`current_selection`）。
     let selection_key = selection_id(id);
     let at = terminals.with(id, ScreenAt::of)?;
     let grid = at.size;
     let mut selection = current_selection(ui.ctx(), terminals, id);
-    if response.drag_started()
+    if !taken
+        && response.drag_started()
         && let Some(origin) = ui.input(|input| input.pointer.press_origin())
     {
         // ドラッグで選んでも ⌘C が効くよう、フォーカスを取る。
@@ -637,16 +730,34 @@ fn screen(ui: &mut Ui, terminals: &Terminals, id: &str, texts: &Texts) -> Option
         selection = Some(Selection {
             anchor: start,
             head: start,
+            whole: false,
             at,
         });
     }
-    if response.dragged()
+    if !taken
+        && response.dragged()
         && let (Some(pos), Some(selection)) = (response.interact_pointer_pos(), selection.as_mut())
     {
         selection.head = cell_at(pos, rect, cell, grid);
     }
     if response.clicked() {
         selection = None;
+        if !taken && let Some(pos) = response.interact_pointer_pos() {
+            let on = cell_at(pos, rect, cell, grid);
+            let range = if response.triple_clicked() {
+                terminals.with(id, |terminal| Some(line_at(terminal.parser.screen(), on.0)))
+            } else if response.double_clicked() {
+                terminals.with(id, |terminal| word_at(terminal.parser.screen(), on))
+            } else {
+                None
+            };
+            selection = range.flatten().map(|(anchor, head)| Selection {
+                anchor,
+                head,
+                whole: true,
+                at,
+            });
+        }
     }
     ui.data_mut(|data| match selection {
         Some(selection) => {
@@ -658,80 +769,69 @@ fn screen(ui: &mut Ui, terminals: &Terminals, id: &str, texts: &Texts) -> Option
     let hovered_cell = response
         .hover_pos()
         .map(|pos| cell_at(pos, rect, cell, grid));
+    let preedit_key = focus_id.with("preedit");
+    let mut preedit = ui
+        .data(|data| data.get_temp::<Preedit>(preedit_key))
+        .filter(|_| focused && running)
+        .unwrap_or_default();
     if focused {
-        let (application_cursor, bracketed) = terminals
-            .with(id, |terminal| {
-                let screen = terminal.parser.screen();
-                (screen.application_cursor(), screen.bracketed_paste())
-            })
-            .unwrap_or_default();
         let events = ui.input(|input| input.events.clone());
         let mut bytes = Vec::new();
         // Copy は、macOS では ⌘C なので選んだ文をコピーする（選んでいなければ何もしない）。egui-winit は macOS 以外で
         // Ctrl+C を Copy だけにしてキーを出さないので、そこでは Ctrl+C としてシェルに送る（ほかのターミナルと同じく
         // 止められるように）。フレームの修飾キーは見ない（`copy_action`）。
         for event in events {
-            if matches!(event, egui::Event::Copy) {
-                match copy_action(cfg!(target_os = "macos"), || {
+            match &event {
+                egui::Event::Copy => match copy_action(cfg!(target_os = "macos"), || {
                     selected_text(ui.ctx(), terminals, id)
                 }) {
                     CopyAction::Copy(text) => ui.ctx().copy_text(text),
                     CopyAction::Interrupt => bytes.push(CTRL_C),
                     CopyAction::Nothing => {}
+                },
+                egui::Event::Ime(ime) => {
+                    preedit = Preedit::of(ime).unwrap_or(preedit);
+                    if !preedit.text.is_empty() {
+                        terminals.scroll(id, isize::MIN);
+                    }
+                    input_bytes(&event, mode, &mut bytes);
                 }
-                continue;
+                // 変換しているときのキー（文節を選ぶ矢印や、確定の Enter など）は、シェルに送らない
+                egui::Event::Key { .. } | egui::Event::Text(_) if !preedit.text.is_empty() => {}
+                // Shift+PageUp と Shift+PageDown は、流れた行を読む
+                egui::Event::Key {
+                    key: key @ (egui::Key::PageUp | egui::Key::PageDown),
+                    pressed,
+                    modifiers,
+                    ..
+                } if modifiers.shift_only() && !mode.alternate => {
+                    if *pressed {
+                        let page = isize::from(i16::try_from(grid.0).unwrap_or(i16::MAX)) - 1;
+                        let up = *key == egui::Key::PageUp;
+                        terminals.scroll(id, if up { page } else { -page });
+                    }
+                }
+                _ => input_bytes(&event, mode, &mut bytes),
             }
-            input_bytes(&event, application_cursor, bracketed, &mut bytes);
         }
         if !bytes.is_empty() {
             terminals.write(id, &bytes);
         }
     }
+    ui.data_mut(|data| {
+        if preedit.text.is_empty() {
+            data.remove::<Preedit>(preedit_key);
+        } else {
+            data.insert_temp(preedit_key, preedit.clone());
+        }
+    });
     let painter = ui.painter_at(rect);
     let hovered_link = terminals.with(id, |terminal| {
         let screen = terminal.parser.screen();
         let (rows, cols) = crate::terminal::screen_size(screen);
         for row in 0..rows {
-            let mut job = LayoutJob::default();
-            let mut col = 0;
-            while col < cols {
-                let Some(cell) = screen.cell(row, col) else {
-                    break;
-                };
-                col += 1;
-                if cell.is_wide_continuation() {
-                    continue;
-                }
-                let style = crate::terminal::CellStyle::of(cell);
-                let (fg, bg) = cell_colors(&style);
-                let text = if cell.has_contents() {
-                    cell.contents().to_owned()
-                } else {
-                    " ".to_owned()
-                };
-                job.append(
-                    &text,
-                    0.0,
-                    TextFormat {
-                        font_id: font.clone(),
-                        color: fg,
-                        background: bg,
-                        italics: style.italic,
-                        underline: if style.underline {
-                            Stroke::new(1.0, fg)
-                        } else {
-                            Stroke::NONE
-                        },
-                        ..Default::default()
-                    },
-                );
-            }
-            let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
-            painter.galley(
-                rect.min + Vec2::new(0.0, row as f32 * row_height),
-                galley,
-                theme::TEXT_PRIMARY,
-            );
+            let top = rect.min + Vec2::new(0.0, f32::from(row) * row_height);
+            paint_row(ui, &painter, screen, row, cols, top, cell, &font);
         }
         // 選んでいる所を、字の上から紫で薄く塗る（選んだときと画面の様子が違えば `current_selection` で外している）。
         if let Some(selection) = selection.filter(|selection| !selection.is_empty()) {
@@ -742,9 +842,29 @@ fn screen(ui: &mut Ui, terminals: &Terminals, id: &str, texts: &Texts) -> Option
                 painter.rect_filled(Rect::from_min_size(min, size), 0.0, tokens::IDE_A40);
             }
         }
+        let live = screen.scrollback() == 0;
+        // 流れた行を読んでいるときも変換を始められるよう、いつも伝える（始めたら今の画面に戻す）
+        // 日本語などを変換できるようにし、変換の候補を出す位置を伝える。変換中の字は、カーソルの所に出す
+        // （カーソルを隠しているプログラムでも、カーソルのある所）。
+        if focused && running {
+            let area = paint_preedit(ui, &painter, screen, &preedit, rect, cell, &font);
+            let to_global = ui
+                .ctx()
+                .layer_transform_to_global(ui.layer_id())
+                .unwrap_or_default();
+            ui.output_mut(|output| {
+                output.ime = Some(egui::output::IMEOutput {
+                    purpose: egui::IMEPurpose::Terminal,
+                    rect: to_global * rect,
+                    cursor_rect: to_global * area,
+                    should_interrupt_composition: false,
+                });
+            });
+        }
         // カーソル。流れた行を読んでいる間は出さない。ます目はスマホの画面と同じ `cursor_cell`（右端と全角の字に寄せる。
         // 全角の字なら 2 桁の幅で塗る）
-        if screen.scrollback() == 0
+        if live
+            && preedit.text.is_empty()
             && let Some((row, col)) = crate::terminal::cursor_cell(screen)
         {
             let wide = screen.cell(row, col).is_some_and(vt100::Cell::is_wide);
@@ -768,12 +888,13 @@ fn screen(ui: &mut Ui, terminals: &Terminals, id: &str, texts: &Texts) -> Option
         }
         // URL に乗せているか（折り返した URL は 2 行以上）。乗せている間だけ画面の URL を探す。
         hovered_cell.and_then(|(row, col)| {
-            crate::terminal::screen_links(screen)
+            crate::terminal::screen_links(&mut terminal.parser)
                 .into_iter()
                 .find(|link| link.contains(row, col))
         })
     })?;
-    // URL に乗せている間は下線と指の形、開く先と開き方を出す（tanacode と同じく、確かめずに開くので先を見せる）。
+    // URL に乗せている間は下線と指の形、開く先と開き方を出す（tanacode と同じく、確かめずに開くので先を見せる。
+    // 文字に付いたリンクは、書いてある字と行き先が違うことがあるので、いつも実際の行き先を出す）。
     let link = hovered_link?;
     for &(row, start, end) in &link.cells {
         let y = rect.min.y + (f32::from(row) + 1.0) * row_height - LINK_UNDERLINE_RAISE;
@@ -793,69 +914,336 @@ fn screen(ui: &mut Ui, terminals: &Terminals, id: &str, texts: &Texts) -> Option
     None
 }
 
-/// 画面の出来事を、ターミナルに送るバイトに直します。
-fn input_bytes(
-    event: &egui::Event,
-    application_cursor: bool,
-    bracketed: bool,
-    bytes: &mut Vec<u8>,
-) {
-    match event {
-        egui::Event::Text(text) => bytes.extend_from_slice(text.as_bytes()),
-        egui::Event::Paste(text) => {
-            if bracketed {
-                bytes.extend_from_slice(b"\x1b[200~");
-            }
-            bytes.extend_from_slice(text.replace("\r\n", "\r").replace('\n', "\r").as_bytes());
-            if bracketed {
-                bytes.extend_from_slice(b"\x1b[201~");
-            }
-        }
-        egui::Event::Key {
-            key,
-            pressed: true,
-            modifiers,
-            ..
-        } => {
-            use egui::Key;
-            let arrow = |code: u8| {
-                if application_cursor {
-                    vec![0x1b, b'O', code]
-                } else {
-                    vec![0x1b, b'[', code]
-                }
-            };
-            let sequence: Vec<u8> = match key {
-                Key::Enter => vec![b'\r'],
-                Key::Backspace => vec![0x7f],
-                Key::Tab if modifiers.shift => b"\x1b[Z".to_vec(),
-                Key::Tab => vec![b'\t'],
-                Key::Escape => vec![0x1b],
-                Key::ArrowUp => arrow(b'A'),
-                Key::ArrowDown => arrow(b'B'),
-                Key::ArrowRight => arrow(b'C'),
-                Key::ArrowLeft => arrow(b'D'),
-                Key::Home => b"\x1b[H".to_vec(),
-                Key::End => b"\x1b[F".to_vec(),
-                Key::PageUp => b"\x1b[5~".to_vec(),
-                Key::PageDown => b"\x1b[6~".to_vec(),
-                Key::Delete => b"\x1b[3~".to_vec(),
-                _ if modifiers.ctrl && !modifiers.alt => {
-                    // Ctrl+文字は、その文字の制御コード（Ctrl+C は 0x03）。
-                    let name = key.name();
-                    match name.as_bytes() {
-                        [letter] if letter.is_ascii_alphabetic() => {
-                            vec![letter.to_ascii_lowercase() & 0x1f]
-                        }
-                        _ => Vec::new(),
-                    }
-                }
-                _ => Vec::new(),
-            };
-            bytes.extend(sequence);
-        }
-        _ => {}
+/// ターミナルごとの、マウスでしている操作の途中を置く所。
+fn pointer_id(id: &str) -> egui::Id {
+    egui::Id::unique("terminal_pointer").with(id)
+}
+
+/// このフレームのマウスの操作のうち、プログラムに送る分（ホイールは別に扱う）。
+fn mouse_events(
+    ui: &Ui,
+    response: &egui::Response,
+    mode: InputMode,
+    pointer: &mut Pointer,
+    cell: impl Fn(egui::Pos2) -> (u16, u16),
+) -> Vec<u8> {
+    if mode.mouse == vt100::MouseProtocolMode::None {
+        pointer.held = None;
+        return Vec::new();
     }
+    let over = response.contains_pointer();
+    let (events, modifiers) = ui.input(|input| (input.events.clone(), input.modifiers));
+    let mut bytes = Vec::new();
+    for event in events {
+        match event {
+            egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers,
+            } => {
+                let Some(button) = crate::terminal_input::button(button) else {
+                    continue;
+                };
+                let mouse = if pressed && over && mode.takes_mouse(modifiers) {
+                    pointer.held = Some(button);
+                    Mouse::Press(button)
+                } else if !pressed && pointer.held == Some(button) {
+                    pointer.held = None;
+                    Mouse::Release(button)
+                } else {
+                    continue;
+                };
+                pointer.cell = Some(cell(pos));
+                bytes.extend(mouse_bytes(mode, mouse, cell(pos), modifiers.ctrl));
+            }
+            egui::Event::PointerMoved(pos) => {
+                let at = cell(pos);
+                let moving = pointer.held.is_some() || (over && mode.takes_mouse(modifiers));
+                if moving && pointer.cell != Some(at) {
+                    pointer.cell = Some(at);
+                    bytes.extend(mouse_bytes(
+                        mode,
+                        Mouse::Move(pointer.held),
+                        at,
+                        modifiers.ctrl,
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    bytes
+}
+
+/// 変換している途中の字と、そのうち変換している文節（字の番号）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Preedit {
+    text: String,
+    active: std::ops::Range<usize>,
+}
+
+impl Preedit {
+    /// 変換の様子を変える出来事なら、変えたあとの様子。
+    fn of(event: &egui::ImeEvent) -> Option<Self> {
+        match event {
+            egui::ImeEvent::Preedit {
+                text,
+                active_range_chars,
+            } => Some(Self {
+                // 改行などは、カーソルの所に出すときに崩れるので除く
+                text: text.chars().filter(|ch| !ch.is_control()).collect(),
+                active: active_range_chars.clone().unwrap_or_default(),
+            }),
+            egui::ImeEvent::Commit(_) => Some(Self::default()),
+            _ => None,
+        }
+    }
+}
+
+/// 変換している途中の字を、カーソルの所に下線を付けて出します（行の終わりで折り返す）。返すのは、変換の候補を出す位置。
+fn paint_preedit(
+    ui: &Ui,
+    painter: &egui::Painter,
+    screen: &vt100::Screen,
+    preedit: &Preedit,
+    rect: Rect,
+    cell: Vec2,
+    font: &FontId,
+) -> Rect {
+    let (rows, cols) = crate::terminal::screen_size(screen);
+    let (row, col) = screen.cursor_position();
+    let place =
+        |row: u16, col: u16| rect.min + Vec2::new(f32::from(col) * cell.x, f32::from(row) * cell.y);
+    let col = col.min(cols - 1);
+    let mut area = Rect::from_min_size(place(row, col), cell);
+    if preedit.text.is_empty() {
+        return area;
+    }
+    // 字の幅と折り返しは、画面と同じ数え方にする
+    let mut shown = crate::terminal::new_parser(rows, cols, 0);
+    shown.process(format!("\x1b[1;{}H{}", col + 1, preedit.text).as_bytes());
+    let shown = shown.screen();
+    let used = shown.cursor_position().0;
+    // 下の端からはみ出すなら、上にずらす
+    let first = row.min(rows - 1 - used.min(rows - 1));
+    let mut seen = 0;
+    let mut found = false;
+    for line in 0..=used {
+        let mut from = None;
+        let mut to = 0;
+        for at in 0..cols {
+            let Some(shown) = shown.cell(line, at).filter(|cell| cell.has_contents()) else {
+                continue;
+            };
+            let width = if shown.is_wide() { 2 } else { 1 };
+            let min = place(first + line, at);
+            let size = Vec2::new(cell.x * f32::from(width), cell.y);
+            let active = preedit.active.contains(&seen);
+            if !found && (active || preedit.active.is_empty()) {
+                area = Rect::from_min_size(min, cell);
+                found = true;
+            }
+            painter.rect_filled(Rect::from_min_size(min, size), 0.0, theme::BG_PANEL);
+            if active {
+                // 変換している文節は、下線を太くする
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        min + Vec2::new(0.0, cell.y - LINK_UNDERLINE_RAISE),
+                        min + size,
+                    ),
+                    0.0,
+                    theme::TEXT_PRIMARY,
+                );
+            }
+            seen += shown.contents().chars().count();
+            from.get_or_insert(at);
+            to = at + width;
+        }
+        let top = place(first + line, 0);
+        paint_row(ui, painter, shown, line, cols, top, cell, font);
+        if let Some(from) = from {
+            painter.hline(
+                place(0, from).x..=place(0, to).x,
+                top.y + cell.y - LINK_UNDERLINE_RAISE / 2.0,
+                Stroke::new(1.0, theme::TEXT_PRIMARY),
+            );
+        }
+    }
+    area
+}
+
+/// 画面の 1 行を描きます。字の幅がます目と合わない字（漢字・絵文字・丸付きの数字など、ほかの書体から補う字）は、1 字ずつ
+/// ます目の真ん中に置きます（続けて並べると、後ろの字の列がずれる）。地の色と下線は、ます目の幅で引きます。
+#[expect(
+    clippy::too_many_arguments,
+    reason = "描く先と画面の両方を受け取るため"
+)]
+fn paint_row(
+    ui: &Ui,
+    painter: &egui::Painter,
+    screen: &vt100::Screen,
+    row: u16,
+    cols: u16,
+    top: egui::Pos2,
+    cell: Vec2,
+    font: &FontId,
+) {
+    let x = |col: u16| top.x + f32::from(col) * cell.x;
+    // 地の色を先に塗る（隣のます目の字に重ならないように）
+    let mut cells = Vec::new();
+    let mut ground: Option<(u16, u16, Color32)> = None;
+    let fill = |ground: Option<(u16, u16, Color32)>| {
+        if let Some((from, to, color)) = ground {
+            let area = Rect::from_min_max(
+                egui::pos2(x(from), top.y),
+                egui::pos2(x(to), top.y + cell.y),
+            );
+            painter.rect_filled(area, 0.0, color);
+        }
+    };
+    for col in 0..cols {
+        let Some(shown) = screen.cell(row, col) else {
+            break;
+        };
+        if shown.is_wide_continuation() {
+            continue;
+        }
+        let end = col + if shown.is_wide() { 2 } else { 1 };
+        let style = crate::terminal::CellStyle::of(shown);
+        let (fg, bg) = cell_colors(&style);
+        match &mut ground {
+            Some((_, to, color)) if *to == col && *color == bg => *to = end,
+            _ => fill(ground.replace((col, end, bg)).filter(|at| at.2.a() > 0)),
+        }
+        cells.push((col, end, shown, style, fg));
+    }
+    fill(ground.filter(|at| at.2.a() > 0));
+    // 続けて並べられる字を貯めて、まとめて描く
+    let mut line = LayoutJob::default();
+    let mut start = 0;
+    let flush = |line: &mut LayoutJob, start: u16| {
+        if !line.text.trim().is_empty() {
+            let galley = ui.fonts_mut(|fonts| fonts.layout_job(std::mem::take(line)));
+            painter.galley(egui::pos2(x(start), top.y), galley, theme::TEXT_PRIMARY);
+        }
+        *line = LayoutJob::default();
+    };
+    for (col, end, shown, style, fg) in cells {
+        let text = shown.contents();
+        let format = |size: f32| TextFormat {
+            font_id: FontId::new(size, font.family.clone()),
+            color: fg,
+            italics: style.italic,
+            ..Default::default()
+        };
+        if style.underline {
+            painter.hline(
+                x(col)..=x(end),
+                top.y + cell.y - LINK_UNDERLINE_RAISE / 2.0,
+                Stroke::new(1.0, fg),
+            );
+        }
+        let room = f32::from(end - col) * cell.x;
+        let mut chars = text.chars();
+        let fits = match (chars.next(), chars.next()) {
+            (None, _) => true,
+            (Some(ch), None) => {
+                ch.is_ascii()
+                    || ui.fonts_mut(|fonts| (fonts.glyph_width(font, ch) - room).abs() < 0.01)
+            }
+            _ => false,
+        };
+        if fits {
+            if line.text.is_empty() {
+                start = col;
+            }
+            line.append(
+                if text.is_empty() { " " } else { text },
+                0.0,
+                format(font.size),
+            );
+            continue;
+        }
+        flush(&mut line, start);
+        let lay = |size| {
+            let mut job = LayoutJob::default();
+            job.append(text, 0.0, format(size));
+            ui.fonts_mut(|fonts| fonts.layout_job(job))
+        };
+        let mut galley = lay(font.size);
+        if galley.size().x > room {
+            // ます目からはみ出す字は、収まる大きさにする
+            galley = lay(font.size * room / galley.size().x);
+        }
+        let gap = (Vec2::new(room, cell.y) - galley.size()) / 2.0;
+        painter.galley(egui::pos2(x(col), top.y) + gap, galley, theme::TEXT_PRIMARY);
+    }
+    flush(&mut line, start);
+}
+
+/// ます目の字（空なら空白）。
+fn cell_char(screen: &vt100::Screen, (row, col): (u16, u16)) -> char {
+    screen
+        .cell(row, col)
+        .and_then(|cell| cell.contents().chars().next())
+        .unwrap_or(' ')
+}
+
+/// 単語の区切りの字（tanacode のターミナル（xterm.js）と同じ）。
+const WORD_BREAKS: &str = " ()[]{}',\"`";
+
+/// ます目にある単語の、始めと終わり（終わりのます目を含む）。折り返した行の続きも同じ単語とみなす。空白なら `None`、
+/// 区切りの字ならその 1 字。
+fn word_at(screen: &vt100::Screen, at: (u16, u16)) -> Option<((u16, u16), (u16, u16))> {
+    let (rows, cols) = crate::terminal::screen_size(screen);
+    let continued = |at: (u16, u16)| {
+        screen
+            .cell(at.0, at.1)
+            .is_some_and(vt100::Cell::is_wide_continuation)
+    };
+    let previous = |(row, col): (u16, u16)| {
+        if col > 0 {
+            Some((row, col - 1))
+        } else {
+            (row > 0 && screen.row_wrapped(row - 1)).then(|| (row - 1, cols - 1))
+        }
+    };
+    let next = |(row, col): (u16, u16)| {
+        if col + 1 < cols {
+            Some((row, col + 1))
+        } else {
+            (row + 1 < rows && screen.row_wrapped(row)).then_some((row + 1, 0))
+        }
+    };
+    let in_word = |at: (u16, u16)| continued(at) || !WORD_BREAKS.contains(cell_char(screen, at));
+    let at = wide_start(screen, at);
+    if cell_char(screen, at) == ' ' {
+        return None;
+    }
+    let (mut start, mut end) = (at, at);
+    if in_word(at) {
+        while let Some(before) = previous(start).filter(|&at| in_word(at)) {
+            start = before;
+        }
+        while let Some(after) = next(end).filter(|&at| in_word(at)) {
+            end = after;
+        }
+    }
+    Some((start, end))
+}
+
+/// `row` の行の、始めと終わり（折り返した行はつなぐ）。
+fn line_at(screen: &vt100::Screen, row: u16) -> ((u16, u16), (u16, u16)) {
+    let (rows, cols) = crate::terminal::screen_size(screen);
+    let (mut top, mut bottom) = (row, row);
+    while top > 0 && screen.row_wrapped(top - 1) {
+        top -= 1;
+    }
+    while bottom + 1 < rows && screen.row_wrapped(bottom) {
+        bottom += 1;
+    }
+    ((top, 0), (bottom, cols - 1))
 }
 
 /// ます目の字と地の色。見た目の決め（色の表・太字の明るい色）はスマホの画面と同じ `CellStyle`。反転は Mac の既定の色と
@@ -934,6 +1322,7 @@ mod tests {
         let selection = Selection {
             anchor: (0, 0),
             head: (1, 3),
+            whole: false,
             at: AT,
         };
         assert!(selection.fits(Some(AT)));
@@ -974,6 +1363,7 @@ mod tests {
         let selection = Selection {
             anchor: (2, 3),
             head: (0, 5),
+            whole: false,
             at: AT,
         };
         assert_eq!(selection.ordered(), ((0, 5), (2, 3)));
@@ -982,6 +1372,7 @@ mod tests {
         let one = Selection {
             anchor: (1, 2),
             head: (1, 6),
+            whole: false,
             at: AT,
         };
         assert_eq!(one.rows(10), vec![(1, 2, 7)]);
@@ -990,7 +1381,8 @@ mod tests {
             Selection {
                 anchor: (1, 2),
                 head: (1, 2),
-                at: AT
+                whole: false,
+                at: AT,
             }
             .is_empty()
         );
@@ -1005,6 +1397,7 @@ mod tests {
             Selection {
                 anchor,
                 head,
+                whole: false,
                 at: AT,
             }
             .text(parser.screen())
@@ -1112,37 +1505,6 @@ mod tests {
     }
 
     #[test]
-    fn 打鍵をターミナルのバイトに直す() {
-        let key = |key, ctrl| egui::Event::Key {
-            key,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers {
-                ctrl,
-                ..Default::default()
-            },
-        };
-        let mut bytes = Vec::new();
-        input_bytes(
-            &egui::Event::Text("ls".to_owned()),
-            false,
-            false,
-            &mut bytes,
-        );
-        input_bytes(&key(egui::Key::Enter, false), false, false, &mut bytes);
-        input_bytes(&key(egui::Key::C, true), false, false, &mut bytes);
-        input_bytes(&key(egui::Key::ArrowUp, false), true, false, &mut bytes);
-        input_bytes(
-            &egui::Event::Paste("a\nb".to_owned()),
-            false,
-            true,
-            &mut bytes,
-        );
-        assert_eq!(bytes, b"ls\r\x03\x1bOA\x1b[200~a\rb\x1b[201~");
-    }
-
-    #[test]
     fn 太字の基本の色を反転すると地が明るい色になり_薄い字は字の色だけを薄くする() {
         let mut parser = crate::terminal::new_parser(1, 10, 0);
         parser.process(b"\x1b[1;7;32mA\x1b[0m\x1b[2;48;5;196mB\x1b[0m\x1b[7mC");
@@ -1167,5 +1529,261 @@ mod tests {
         );
         // 既定の色の反転は、Mac の既定の字と地を入れ替える
         assert_eq!(colors(2), (theme::BG_PANEL, theme::TEXT_PRIMARY));
+    }
+
+    /// 本物のシェル 1 つと、その画面だけを出す枠（800×400）。
+    #[cfg(unix)]
+    struct Shown {
+        harness: egui_kittest::Harness<'static>,
+        terminals: Terminals,
+        id: String,
+        _dir: tempfile::TempDir,
+    }
+
+    #[cfg(unix)]
+    impl Shown {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let terminals = Terminals::default();
+            let id = terminals.open("ch", dir.path(), 24, 80).unwrap();
+            let texts = Texts {
+                new_terminal: String::new(),
+                add_tab: String::new(),
+                close: String::new(),
+                empty: String::new(),
+                exited: String::new(),
+                link_tip: "{url}".into(),
+                send_selection: String::new(),
+                bell: String::new(),
+            };
+            let (shared, shown) = (terminals.clone(), id.clone());
+            let mut installed = false;
+            let mut harness = egui_kittest::Harness::builder()
+                .with_size(egui::vec2(800.0, 400.0))
+                .with_step_dt(1.0 / 60.0)
+                .build_ui(move |ui| {
+                    if !installed {
+                        crate::fonts::install(ui.ctx());
+                        installed = true;
+                        return;
+                    }
+                    screen(ui, &shared, &shown, &texts);
+                });
+            harness.run_steps(3);
+            let mut shown = Self {
+                harness,
+                terminals,
+                id,
+                _dir: dir,
+            };
+            // 制御文字も見える形で書き戻すプログラムを動かし、画面を空にする
+            shown.terminals.write(&shown.id, b"stty -echo; cat -v\r");
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            shown.output("\x1b[H\x1b[2J");
+            shown.click(egui::pos2(300.0, 300.0), 1);
+            shown
+        }
+
+        fn output(&mut self, text: &str) {
+            self.terminals.received(&self.id, text.as_bytes());
+            self.harness.run_steps(2);
+        }
+
+        fn send(&mut self, event: egui::Event) {
+            self.harness.event(event);
+            self.harness.run_steps(1);
+        }
+
+        fn button(&mut self, pos: egui::Pos2, pressed: bool) {
+            self.send(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+
+        fn click(&mut self, pos: egui::Pos2, times: usize) {
+            self.send(egui::Event::PointerMoved(pos));
+            for _ in 0..times {
+                self.button(pos, true);
+                self.button(pos, false);
+            }
+        }
+
+        /// ます目の真ん中の位置。
+        fn at(&self, row: u16, col: u16) -> egui::Pos2 {
+            let font = FontId::monospace(FONT_SIZE);
+            let cell = self.harness.ctx.fonts_mut(|fonts| {
+                Vec2::new(fonts.glyph_width(&font, 'M'), fonts.row_height(&font))
+            });
+            // 枠の内側の余白の分を足す
+            let origin = egui::pos2(8.0, 8.0);
+            origin
+                + Vec2::new(
+                    (f32::from(col) + 0.5) * cell.x,
+                    (f32::from(row) + 0.5) * cell.y,
+                )
+        }
+
+        fn key(&mut self, key: egui::Key) {
+            self.send(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+
+        /// `cat` が書き戻した物に `text` が出るまで待つ。
+        fn wait(&mut self, text: &str) {
+            for _ in 0..100 {
+                if self.contents().contains(text) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            panic!("{text:?} が出ない: {:?}", self.contents());
+        }
+
+        fn contents(&self) -> String {
+            self.terminals
+                .with(&self.id, |terminal| terminal.parser.screen().contents())
+                .unwrap()
+        }
+
+        fn selected(&self) -> Option<String> {
+            selected_text(&self.harness.ctx, &self.terminals, &self.id)
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn 日本語を変換でき_決まった文だけをシェルに送る() {
+        let mut shown = Shown::new();
+        let ime = |shown: &Shown| shown.harness.output().platform_output.ime;
+        let before = ime(&shown).expect("変換できると伝える");
+        assert_eq!(before.purpose, egui::IMEPurpose::Terminal);
+        shown.output("\x1b[3;5H");
+        // 変換の候補を出す位置は、カーソルについていく
+        let after = ime(&shown).unwrap().cursor_rect;
+        assert!(after.min.y > before.cursor_rect.min.y && after.min.x > before.cursor_rect.min.x);
+        shown.send(egui::Event::Ime(egui::ImeEvent::Preedit {
+            text: "にほん".into(),
+            active_range_chars: Some(0..3),
+        }));
+        // 変換中の Enter と矢印は、シェルに送らない
+        shown.key(egui::Key::ArrowDown);
+        shown.key(egui::Key::Enter);
+        shown.send(egui::Event::Ime(egui::ImeEvent::Preedit {
+            text: String::new(),
+            active_range_chars: None,
+        }));
+        shown.send(egui::Event::Ime(egui::ImeEvent::Commit("abc日本".into())));
+        shown.key(egui::Key::Enter);
+        // `cat -v` は ASCII のほかの字を `M-…` と書くので、ASCII の所だけを見る
+        shown.wait("abcM-");
+        assert!(!shown.contents().contains("^["));
+        shown.terminals.close(&shown.id);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn 二回押すと単語を_三回押すと行を選ぶ() {
+        let mut shown = Shown::new();
+        shown.output("open src/main.rs (日本語 x)\r\n");
+        // フォーカスを取るために押した分を、続けて押した数に入れない
+        shown.harness.run_steps(60);
+        let pos = shown.at(0, 8);
+        shown.click(pos, 2);
+        assert_eq!(shown.selected().as_deref(), Some("src/main.rs"));
+        shown.button(pos, true);
+        shown.button(pos, false);
+        assert_eq!(
+            shown.selected().as_deref(),
+            Some("open src/main.rs (日本語 x)")
+        );
+        shown.harness.run_steps(60);
+        shown.click(shown.at(5, 3), 1);
+        assert_eq!(shown.selected(), None);
+        shown.terminals.close(&shown.id);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn マウスを使うプログラムには_押した所とホイールを送る() {
+        let mut shown = Shown::new();
+        shown.output("\x1b[?1002h\x1b[?1006h");
+        let (from, to) = (shown.at(1, 2), shown.at(1, 5));
+        shown.send(egui::Event::PointerMoved(from));
+        shown.button(from, true);
+        shown.send(egui::Event::PointerMoved(to));
+        shown.button(to, false);
+        // 選択はしない
+        assert_eq!(shown.selected(), None);
+        shown.send(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -1.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        });
+        shown.harness.run_steps(20);
+        shown.key(egui::Key::Enter);
+        shown.wait("^[[<0;3;2M^[[<32;6;2M^[[<0;6;2m^[[<65;6;2M");
+        shown.terminals.close(&shown.id);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn 別の画面では_ホイールで矢印を送る() {
+        let mut shown = Shown::new();
+        shown.output("\x1b[?1049h");
+        shown.send(egui::Event::PointerMoved(shown.at(3, 3)));
+        shown.send(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -1.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        });
+        shown.harness.run_steps(20);
+        shown.key(egui::Key::Enter);
+        shown.wait("^[[B");
+        shown.terminals.close(&shown.id);
+    }
+
+    #[test]
+    fn 単語は折り返しをまたいで選び_区切りの字と空白で止める() {
+        let mut parser = crate::terminal::new_parser(3, 10, 0);
+        parser.process("ab --long-option=x \"漢字\"".as_bytes());
+        let screen = parser.screen();
+        assert_eq!(word_at(screen, (0, 5)), Some(((0, 3), (1, 7))));
+        assert_eq!(word_at(screen, (1, 0)), Some(((0, 3), (1, 7))));
+        assert_eq!(word_at(screen, (0, 2)), None);
+        // 全角の字は右半分まで選ぶ（区切りの字は、その 1 字）
+        assert_eq!(word_at(screen, (2, 1)), Some(((2, 0), (2, 3))));
+        assert_eq!(word_at(screen, (1, 9)), Some(((1, 9), (1, 9))));
+        assert_eq!(line_at(screen, 1), ((0, 0), (2, 9)));
+    }
+
+    /// 見た目を目で確かめるための絵（`TERMINAL_SHOT` にファイルの名前を入れたときだけ書く）。
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "目で確かめるための絵を書く"]
+    fn 絵を書く() {
+        let Ok(path) = std::env::var("TERMINAL_SHOT") else {
+            return;
+        };
+        let mut shown = Shown::new();
+        shown.output(
+            "\x1b[H|0123456789012345678901234567|\r\n|日本語の列が、ずれないぞ!?ok|\r\n|①②→✓★…※×\x1b[4m下線\x1b[0m\x1b[41m背景\x1b[42mab\x1b[0m       |\r\n┌────────┬─────────┐\r\n│日本語  │\x1b[7m反転\x1b[0m     │\r\n└────────┴─────────┘\r\n$ ",
+        );
+        shown.send(egui::Event::Ime(egui::ImeEvent::Preedit {
+            text: "日本語を変換している".into(),
+            active_range_chars: Some(0..4),
+        }));
+        shown.harness.render().unwrap().save(path).unwrap();
     }
 }

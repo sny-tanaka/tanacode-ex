@@ -22706,6 +22706,7 @@ impl TanacodeApp {
             exited: self.l.t("terminal_exited"),
             link_tip: self.l.t("terminal_link_tip"),
             send_selection: self.l.t("terminal_send_selection"),
+            bell: self.l.t("terminal_bell"),
         };
         self.terminal_tab_with(ui, owner, places, members, texts);
     }
@@ -22830,6 +22831,9 @@ impl TanacodeApp {
                 let agent = self.agent().key.clone();
                 self.browsers.open_new_tab_for_user(&handle, &agent, &url);
                 self.tab = WorkbenchTab::Browser;
+            }
+            Some(crate::terminal_view::Action::Copied) => {
+                self.toasts.info(self.l.t("terminal_copied"));
             }
             None => {}
         }

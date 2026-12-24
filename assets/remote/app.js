@@ -6261,6 +6261,10 @@
       for (const run of line) {
         if (typeof run === 'string') { out.append(run); continue; }
         const span = el('span', run.c ? 'term-cursor' : '', run.t);
+        // 等幅のフォントとは幅が違う字を、ます目の数の幅にそろえる（後ろの列がずれないように）。漢字やかなは字の間を
+        // 広げ（term-wide）、絵文字や記号は 1 字ずつ枠に入れる（term-cell）
+        if (run.w) span.classList.add('term-wide');
+        if (run.x) { span.classList.add('term-cell'); span.style.width = `${run.x === 2 ? 2 : 1}ch`; }
         const fg = HEX.test(run.f) ? run.f : '';
         const bg = HEX.test(run.b) ? run.b : '';
         const color = run.r ? bg || 'var(--term-bg)' : fg;
@@ -6317,6 +6321,10 @@
     termCall('term_write', { terminal: term.id, data: sent });
   }
 
+  // 貼り付けた文を送る。待ち受けが、改行を Enter にし、プログラムが頼んでいれば貼り付けの囲みを付ける（何行もある文を
+  // シェルに貼っても、1 行ずつ動かない）
+  const pasteData = (data) => termCall('term_write', { terminal: term.id, data, paste: true });
+
   // 画面に直に打つ: 画面を押すと隠れた欄に入り、打った字をそのつど送る（日本語の変換は、決まった字だけを送る）
   const DIRECT_KEYS = { ArrowLeft: 'left', ArrowUp: 'up', ArrowDown: 'down', ArrowRight: 'right', Escape: 'escape', Tab: 'tab' };
   // 直に打つ欄に置いておく目印（幅の無い字。ターミナルには送らない）
@@ -6345,19 +6353,21 @@
     // 字は、欄に入った字（event.data ではなく、目印のあとの中身）を送り、送ったら目印だけに戻す。変換の確定のあとに、
     // ブラウザによって compositionend と input（insertText など）の両方が来ても、先に来た方が送り、あとの方は
     // 目印だけの欄を見て何も送らない（同じ字を 2 回送らない）
-    const flush = () => {
+    const flush = (pasted) => {
       // 目印は頭にあるとは限らない（カーソルの位置によって字のあとに残る）ので、どこにあっても全部除く
       const text = direct.value.split(DIRECT_MARK).join('');
-      if (text) typeData(text);
+      // 何行もある字は、貼り付けと同じに扱う（そのまま送ると、1 行ずつ動く）
+      if (text && (pasted || /[\r\n]/.test(text))) pasteData(text);
+      else typeData(text);
       reset();
     };
     direct.addEventListener('input', (event) => {
       if (event.isComposing) return;
       if (event.inputType === 'deleteContentBackward') { typeData('\x7f'); reset(); return; }
       if (event.inputType === 'insertLineBreak' || event.inputType === 'insertParagraph') { typeData('\r'); reset(); return; }
-      flush();
+      flush(event.inputType === 'insertFromPaste');
     });
-    direct.addEventListener('compositionend', flush);
+    direct.addEventListener('compositionend', () => flush(false));
     direct.addEventListener('focus', reset);
     return direct;
   }
@@ -6443,6 +6453,13 @@
     input.setAttribute('autocorrect', 'off');
     input.addEventListener('input', () => { term.input = input.value; });
     input.addEventListener('keydown', (event) => { if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); typeLine(); } });
+    // 1 行の欄に何行もある文を貼ると、ブラウザが改行を除いて 1 行につないでしまうので、ターミナルに直に貼る
+    input.addEventListener('paste', (event) => {
+      const text = event.clipboardData ? event.clipboardData.getData('text/plain') : '';
+      if (!/[\r\n]/.test(text.trim())) return;
+      event.preventDefault();
+      pasteData(text);
+    });
     row.append(input, iconButton('tool-button', 'send', M.terminal_send, typeLine));
     view.append(row);
     const enter = el('label', 'check-row');

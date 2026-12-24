@@ -937,11 +937,12 @@
         if (answering.has(card.id)) return;
         answering.add(card.id);
         render();
-        if (!(await postCall(kind, { post: entry.row, id: card.id, ...args }))) answering.delete(card.id);
+        // 印は card で送る（id は頼みの番号の欄で、上書きすると Mac に届かない）
+        if (!(await postCall(kind, { post: entry.row, card: card.id, ...args }))) answering.delete(card.id);
         render();
       };
       const node = card.state === 'permission'
-        ? permissionCard(card, (value) => reply('permission', { reply: value }))
+        ? permissionCard(card, (value, reason) => reply('permission', { reply: value, reason }))
         : questionCard(card, draftOf(card), (answers) => reply('question', { answers }));
       if (answering.has(card.id)) for (const control of node.querySelectorAll('button, input')) control.disabled = true;
       return node;
@@ -1256,15 +1257,33 @@
     head.append(icon(name), el('h2', '', title), el('span', 'ask-dot'), el('span', 'ask-state', M.card_waiting));
     return head;
   }
+  // 断る理由の書きかけ（カードの印ごと。カードを作り直しても残す）
+  const reasons = new Map();
+  function reasonField(id, hint) {
+    // 末尾の名前は、描き直したあとに打っていた欄へ戻る目印（render）
+    const node = el('input', `other reason-${id}`);
+    node.placeholder = hint;
+    node.setAttribute('aria-label', hint);
+    node.maxLength = 500;
+    node.value = reasons.get(id) || '';
+    node.addEventListener('input', () => reasons.set(id, node.value));
+    return node;
+  }
+  // 書いた理由を取り出す（送ったら捨てる）
+  function takeReason(id) {
+    const reason = (reasons.get(id) || '').trim();
+    reasons.delete(id);
+    return reason || undefined;
+  }
   function permissionCard(p, reply) {
     const card = el('section', 'card ask');
     card.append(askHead('lock', p.title), el('div', 'ask-agent', p.agent));
     if (p.description) card.append(el('p', 'lead', p.description));
-    card.append(el('pre', 'ask-body', p.body));
+    card.append(el('pre', 'ask-body', p.body), reasonField(p.id, M.deny_reason));
     const row = el('div', 'actions');
     row.append(iconButton('primary', 'check', M.allow, () => reply('allow')));
     if (p.session) row.append(iconButton('secondary', 'check', p.session, () => reply('session')));
-    row.append(iconButton('secondary quiet', 'close', M.deny, () => reply('deny')));
+    row.append(iconButton('secondary quiet', 'close', M.deny, () => reply('deny', takeReason(p.id))));
     card.append(row);
     return card;
   }
@@ -1438,7 +1457,7 @@
     names.hidden = true;
     view.append(names, items, form);
     // asks: 確認・質問・MCP の頼み・「続ける」の帯・順番待ちのカード（{ sig, node }。中身が変わったときだけ作り直す）
-    shell = { key: c.key, items, omitted, form, input, submit, stop, attach, note, chips, quote, picking, suggest, edit, box, working, latest, names, entries: new Map(), asks: { permission: null, question: null, elicitation: null, offer: null, queue: null } };
+    shell = { key: c.key, items, omitted, form, input, submit, stop, attach, note, chips, quote, picking, suggest, edit, box, working, latest, names, entries: new Map(), asks: { permission: null, question: null, waits: null, offer: null, queue: null } };
     drawComposer();
   }
 
@@ -2761,9 +2780,122 @@
     return node;
   }
 
-  // 確認・質問・MCP の頼み・「続ける」の帯・順番待ちのカードを、変わったときだけ作り直す（並びはこの順で、入力欄の上）。
+  // ---- 人を待っている頼み（MCP サーバーの質問・ブラウザの操作・MCP のログインとキー） ----
+  // 値を確かめるのは Mac（phone_asks.rs）。誤りは項目ごとの文で届く。
+  // waits: 頼みの印 → { key: 出している会話, values: 項目の値, problems: 項目の誤り, reason, busy, done, rev: 作り直す印 }
+  const waits = new Map();
+  function waitOf(ask, key) {
+    if (!waits.has(ask.id)) waits.set(ask.id, { key, values: (ask.fields || []).map((one) => one.value), problems: [], reason: '', busy: false, done: false, rev: 0 });
+    return waits.get(ask.id);
+  }
+  async function answerAsk(ask, state, args) {
+    if (state.busy) return;
+    Object.assign(state, { busy: true, reason: '', problems: [], rev: state.rev + 1 });
+    render();
+    try {
+      const value = await call(`ask_${ask.kind}`, { agent: ask.agent, card: ask.id, ...args });
+      if (value.state === 'done') state.done = true;
+      else if (value.state === 'invalid') state.problems = value.problems;
+      else state.reason = value.reason || M.ask_gone;
+    } catch (error) {
+      state.reason = failure(error);
+    }
+    // 答えたカードは、消えた知らせが届くまで押せないまま出しておく
+    Object.assign(state, { busy: state.done, rev: state.rev + 1 });
+    render();
+  }
+
+  // MCP サーバーの質問の 1 項目。端末の欄（日付・一覧など）を使う
+  function askField(field, state, ask, index) {
+    const set = (value) => { state.values[index] = value; };
+    const title = field.required ? `${field.title}${M.field_required}` : field.title;
+    const box = el(field.kind === 'multi' ? 'div' : 'label', 'field');
+    const check = (on, label, change) => {
+      const row = el('label', 'check-row');
+      const input = el('input');
+      input.type = 'checkbox';
+      input.checked = on;
+      input.addEventListener('change', () => change(input.checked));
+      row.append(input, el('span', '', label));
+      return row;
+    };
+    if (field.kind !== 'boolean') box.append(el('span', 'field-name', title));
+    if (field.kind === 'boolean') {
+      box.append(check(state.values[index], title, set));
+    } else if (field.kind === 'select') {
+      box.append(picker([{ id: null, label: M.elicitation_choose }, ...field.choices], state.values[index][0] ?? null, (id) => set(id === null ? [] : [id])));
+    } else if (field.kind === 'multi') {
+      box.setAttribute('role', 'group');
+      box.setAttribute('aria-label', title);
+      box.append(...field.choices.map(({ id, label }) => check(state.values[index].includes(id), label, (on) => set(on ? [...state.values[index], id] : state.values[index].filter((one) => one !== id)))));
+    } else {
+      const input = el('input', `ask-${ask}-${index}`);
+      input.type = field.kind === 'number' ? 'text' : field.kind;
+      if (field.kind === 'number') input.inputMode = 'decimal';
+      input.autocapitalize = 'off';
+      input.value = state.values[index];
+      input.addEventListener('input', () => set(input.value));
+      box.append(input);
+    }
+    const nodes = [box];
+    if (state.problems[index]) nodes.push(el('p', 'field-error', state.problems[index]));
+    else if (field.description) nodes.push(el('p', 'field-note', field.description));
+    return nodes;
+  }
+
+  function askCard(ask, key) {
+    const card = el('section', 'card ask');
+    const who = (name) => el('div', 'ask-agent', name);
+    // ログインとキーの入力は Mac だけで行う
+    if (ask.kind === 'login' || ask.kind === 'secret') {
+      card.append(askHead('key', ask.kind === 'login' ? M.mcp_login_card_title : M.mcp_secret_card_title), who(ask.server), el('p', 'lead', ask.kind === 'login' ? M.ask_login : M.ask_secret));
+      return card;
+    }
+    const state = waitOf(ask, key);
+    const row = el('div', 'actions');
+    if (ask.kind === 'browser') {
+      card.append(askHead('globe', M.browser_ask_title));
+      if (ask.name) card.append(who(`@${ask.name}`));
+      card.append(el('p', 'lead', ask.message), reasonField(ask.id, M.browser_ask_reason));
+      row.append(
+        iconButton('secondary', 'globe', M.ask_open_browser, () => go({ a: ask.agent, w: '' })),
+        iconButton('primary', 'check', M.browser_ask_done, () => { takeReason(ask.id); answerAsk(ask, state, { done: true }); }),
+        iconButton('secondary quiet', 'close', M.browser_ask_decline, () => answerAsk(ask, state, { done: false, reason: takeReason(ask.id) })),
+      );
+    } else {
+      card.append(askHead('mcp', M.elicitation_title), who(ask.name ? `@${ask.name} · ${ask.server}` : ask.server));
+      if (ask.message) card.append(el('p', 'lead', ask.message));
+      const fields = ask.fields || [];
+      fields.forEach((field, index) => card.append(...askField(field, state, ask.id, index)));
+      const names = ask.unsupported || [];
+      if (ask.host !== undefined) card.append(el('p', 'field-note first', M.ask_page.replace('{host}', ask.host)));
+      else if (names.length) card.append(el('p', 'field-note first', M.elicitation_unsupported.replace('{names}', names.join(', '))));
+      else row.append(iconButton('primary', 'send', M.elicitation_send, () => answerAsk(ask, state, { reply: 'send', values: state.values })));
+      row.append(
+        iconButton('secondary', 'close', M.elicitation_decline, () => answerAsk(ask, state, { reply: 'decline' })),
+        iconButton('secondary quiet', 'stop', M.elicitation_cancel, () => answerAsk(ask, state, { reply: 'cancel' })),
+      );
+    }
+    if (state.reason) card.append(el('p', 'field-error first', state.reason));
+    card.append(row);
+    if (state.busy) for (const control of card.querySelectorAll('button, input, select')) control.disabled = true;
+    return card;
+  }
+  function renderAsks(c) {
+    const asks = c.asks || [];
+    // 答え終えて消えた頼みの様子は捨てる（同じ質問がまた届いたら、初めから答えられる）
+    for (const [id, state] of waits) if (state.done && state.key === c.key && !asks.some((ask) => ask.id === id)) waits.delete(id);
+    const sig = asks.length ? JSON.stringify(asks.map((ask) => [ask, waits.has(ask.id) ? waits.get(ask.id).rev : 0])) : null;
+    setAsk('waits', sig, () => {
+      const box = el('div', 'waits');
+      box.append(...asks.map((ask) => askCard(ask, c.key)));
+      return box;
+    });
+  }
+
+  // 確認・質問・人を待っている頼み・「続ける」の帯・順番待ちのカードを、変わったときだけ作り直す（並びはこの順で、入力欄の上）。
   // owner はカードが持つ物（質問の答えかけ）で、替わったら中身の印が同じでも作り直す（捨てた答えかけを持ち続けない）
-  const ASK_ORDER = ['permission', 'question', 'elicitation', 'offer', 'queue'];
+  const ASK_ORDER = ['permission', 'question', 'waits', 'offer', 'queue'];
   function setAsk(name, sig, make, owner = null) {
     const current = shell.asks[name];
     if (current && current.sig === sig && current.owner === owner) return;
@@ -2871,12 +3003,12 @@
     const working = (c.working || []).length ? M.event_started.replace('{name}', c.working.length > 1 ? `${c.working[0]} +${c.working.length - 1}` : c.working[0]) : '';
     if (shell.working.textContent !== working) shell.working.textContent = working;
     if (fresh) landing = c.key;
-    setAsk('permission', c.permission ? JSON.stringify(c.permission) : null, () => permissionCard(c.permission, (reply) => send({ type: 'permission', agent: c.key, id: c.permission.id, reply })));
+    setAsk('permission', c.permission ? JSON.stringify(c.permission) : null, () => permissionCard(c.permission, (reply, reason) => send({ type: 'permission', agent: c.key, id: c.permission.id, reply, reason })));
     // 質問のカードは、カードと同じ答えかけを見て、選んだ選択肢が変わった・答えかけが替わったときも作り直す
     // （書いた文は欄が持つので、打っている間は作り直さない）
     const answers = c.question ? draftOf(c.question) : null;
     setAsk('question', c.question ? JSON.stringify([c.question, answers.map((answer) => answer.picked)]) : null, () => questionCard(c.question, answers, (picked) => send({ type: 'question', agent: c.key, id: c.question.id, answers: picked })), answers);
-    setAsk('elicitation', c.elicitation ? '' : null, () => el('p', 'notice', M.elicitation));
+    renderAsks(c);
     renderQueue(c);
     shell.input.placeholder = c.kind === 'thread' ? M.thread_placeholder : c.kind ? M.channel_placeholder.replace('{name}', c.name) : c.busy ? M.placeholder_busy : M.placeholder;
     if (fresh) fitInput();

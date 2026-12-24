@@ -275,11 +275,12 @@ fn appended(before: &str, after: &str) -> Option<String> {
 }
 
 /// 確認への答え。
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum PermissionReply {
     Allow,
     AllowForSession,
-    Deny,
+    /// 断る（書いてあれば、その理由）。
+    Deny(Option<String>),
 }
 
 /// 質問の 1 つへの答え（選んだ選択肢と、書いた文）。
@@ -596,12 +597,13 @@ pub(crate) fn parse_post_request(message: &Value) -> Option<PostRequest> {
             on: message["on"].as_bool()?,
         },
         "text" => PostDeed::Text,
+        // `id` は頼みの番号の欄なので、カードの印は `card` で受ける。
         "permission" => PostDeed::Permission {
-            id: short("id")?,
+            id: short("card")?,
             reply: permission_reply(message)?,
         },
         "question" => PostDeed::Question {
-            id: short("id")?,
+            id: short("card")?,
             answers: question_answers(message)?,
         },
         _ => return None,
@@ -772,12 +774,85 @@ pub(crate) fn parse_member_request(message: &Value) -> Option<MemberRequest> {
     })
 }
 
+/// エージェントが人を待っている頼みへの、スマホからの答え。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum AskDeed {
+    /// ブラウザでの操作の頼みに答える（`done` が偽なら「できない」）。
+    Browser { done: bool, reason: String },
+    /// MCP サーバーの質問に答える。
+    Elicitation(ElicitationReply),
+}
+
+/// MCP サーバーの質問への答え。項目の値は、Mac の側で項目の形に直して確かめる。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ElicitationReply {
+    /// 項目の順に並べた値（文字・真偽・選んだ値の並び）。
+    Send(Vec<Value>),
+    Decline,
+    Cancel,
+}
+
+/// 人を待っている頼みへの答え（`{type:call, kind:ask_browser など, agent: 頼んだエージェントの鍵, card: 見えていた印, …}`）。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct AskRequest {
+    pub agent: String,
+    /// 見えていた頼みの印。
+    pub id: String,
+    pub deed: AskDeed,
+    pub answer: Answer<Value>,
+}
+
+/// 人を待っている頼みへの答えの種類の頭。
+const ASK_CALL: &str = "ask_";
+
+/// 頼みが、人を待っている頼みへの答えの種類か。
+pub(crate) fn is_ask_call(kind: &str) -> bool {
+    kind.starts_with(ASK_CALL)
+}
+
+/// 人を待っている頼みへの答えを読む（形が違えば `None`）。
+pub(crate) fn parse_ask_request(message: &Value) -> Option<AskRequest> {
+    let deed = match message["kind"].as_str()?.strip_prefix(ASK_CALL)? {
+        "browser" => AskDeed::Browser {
+            done: message["done"].as_bool()?,
+            reason: reason_of(message)?.unwrap_or_default(),
+        },
+        "elicitation" => AskDeed::Elicitation(match message["reply"].as_str()? {
+            "send" => ElicitationReply::Send(message["values"].as_array()?.clone()),
+            "decline" => ElicitationReply::Decline,
+            "cancel" => ElicitationReply::Cancel,
+            _ => return None,
+        }),
+        _ => return None,
+    };
+    Some(AskRequest {
+        agent: agent_of(message)?,
+        id: message["card"]
+            .as_str()
+            .filter(|id| !id.is_empty() && id.len() <= MAX_TOKEN)?
+            .to_owned(),
+        deed,
+        answer: Answer::default(),
+    })
+}
+
 /// 確認への答え（`reply`）を読む。
 fn permission_reply(message: &Value) -> Option<PermissionReply> {
     match message["reply"].as_str()? {
         "allow" => Some(PermissionReply::Allow),
         "session" => Some(PermissionReply::AllowForSession),
-        "deny" => Some(PermissionReply::Deny),
+        "deny" => Some(PermissionReply::Deny(reason_of(message)?)),
+        _ => None,
+    }
+}
+
+/// 断る・できない理由（`reason`。書いていなければ `Some(None)`、形が違うか長すぎれば `None`）。
+fn reason_of(message: &Value) -> Option<Option<String>> {
+    match &message["reason"] {
+        Value::Null => Some(None),
+        Value::String(reason) if reason.chars().count() <= MAX_REQUEST => {
+            Some(Some(reason.trim().to_owned()).filter(|reason| !reason.is_empty()))
+        }
         _ => None,
     }
 }
@@ -817,6 +892,7 @@ pub(crate) enum Command {
     Post(PostRequest),
     Definition(DefinitionRequest),
     Member(MemberRequest),
+    Ask(AskRequest),
     Permission {
         agent: String,
         id: String,
@@ -1705,7 +1781,9 @@ mod tests {
             ("post_edit", json!({ "text": "  " })),
             ("post_react", json!({ "stamp": "LGTM" })),
             ("post_react", json!({ "on": true })),
-            ("post_permission", json!({ "id": "x", "reply": "always" })),
+            ("post_permission", json!({ "card": "x", "reply": "always" })),
+            // カードの印を頼みの番号の欄（`id`）で送ると、待ち受けが捨てるので、受けない
+            ("post_permission", json!({ "id": "x", "reply": "allow" })),
             ("post_other", json!({})),
         ] {
             assert_eq!(parse(kind, more), None, "{kind}");
@@ -1714,6 +1792,65 @@ mod tests {
         for agent in ["view:threads", "a1"] {
             let message = json!({ "kind": "post_delete", "agent": agent, "post": "p1" });
             assert_eq!(parse_post_request(&message), None);
+        }
+    }
+
+    #[test]
+    fn 人を待つ頼みへの答えは_形の合う物だけを受ける() {
+        let parse = |message: Value| parse_ask_request(&message).map(|request| request.deed);
+        let browser = |more: Value| {
+            let mut message = more;
+            message["kind"] = json!("ask_browser");
+            message["agent"] = json!("a1");
+            message["card"] = json!("7");
+            message
+        };
+        assert_eq!(
+            parse(browser(json!({ "done": false, "reason": " 鍵が無い " }))),
+            Some(AskDeed::Browser {
+                done: false,
+                reason: "鍵が無い".to_owned()
+            })
+        );
+        let elicitation = json!({
+            "kind": "ask_elicitation", "agent": "a1", "card": "e", "reply": "send", "values": ["a", true, ["b"]],
+        });
+        assert_eq!(
+            parse(elicitation),
+            Some(AskDeed::Elicitation(ElicitationReply::Send(vec![
+                json!("a"),
+                json!(true),
+                json!(["b"])
+            ])))
+        );
+        for bad in [
+            browser(json!({})),
+            browser(json!({ "done": false, "reason": "あ".repeat(MAX_REQUEST + 1) })),
+            json!({ "kind": "ask_browser", "agent": "a1", "done": true }),
+            json!({ "kind": "ask_browser", "agent": "", "card": "7", "done": true }),
+            json!({ "kind": "ask_elicitation", "agent": "a1", "card": "e", "reply": "send" }),
+            json!({ "kind": "ask_elicitation", "agent": "a1", "card": "e", "reply": "open" }),
+            json!({ "kind": "ask_login", "agent": "a1", "card": "e" }),
+        ] {
+            assert_eq!(parse(bad.clone()), None, "{bad}");
+        }
+        // 確認を断るときの理由は、書いてあれば添える
+        let deny = |reason: Value| {
+            let message = json!({ "type": "permission", "agent": "a1", "id": "x", "reply": "deny", "reason": reason });
+            parse_command(&message)
+        };
+        assert!(matches!(
+            deny(json!("本番なので")),
+            Some(Command::Permission { reply: PermissionReply::Deny(Some(reason)), .. }) if reason == "本番なので"
+        ));
+        for none in [Value::Null, json!("  ")] {
+            assert!(matches!(
+                deny(none),
+                Some(Command::Permission {
+                    reply: PermissionReply::Deny(None),
+                    ..
+                })
+            ));
         }
     }
 

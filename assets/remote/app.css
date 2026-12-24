@@ -431,6 +431,9 @@ body.app.tabbed.typing .tabs { display: none; }
 label.field > .picker, label.field > .name-box { margin: 0; }
 .field-note { margin: -8px 0 16px; color: var(--text-secondary); font-size: 13px; line-height: 18px; }
 .field-error { margin: -8px 0 16px; color: var(--danger); font-size: 13px; line-height: 18px; }
+.card.ask > .other { margin-bottom: 12px; }
+.waits > .card.ask + .card.ask { margin-top: 8px; }
+.card.ask > .field-note.first, .card.ask > .field-error.first { margin: 0 0 12px; }
 .def-foot > .field-error, .field > .field-error { margin: 8px 0 0; }
 .field-tool { margin: -4px 0 16px; }
 .refused, .refused > select, .refused > input { border-color: var(--danger); }

@@ -273,6 +273,13 @@ impl TanacodeApp {
             })
             .map(|agent| agent.name.as_str())
             .collect();
+        // スレッドでは、Mac のスレッドの入力欄の上に出すカード（MCP の質問・ブラウザの操作の頼み）も出す。
+        let asks = root.map_or_else(Vec::new, |root| {
+            self.phone_thread_asks(&CardPost {
+                channel: channel.id.clone(),
+                root: root.to_owned(),
+            })
+        });
         json!({
             "key": place.key(),
             "kind": if root.is_some() { "thread" } else { "channel" },
@@ -281,6 +288,7 @@ impl TanacodeApp {
             "root": root,
             "members": members,
             "working": busy,
+            "asks": asks,
         })
     }
 
@@ -883,7 +891,7 @@ impl TanacodeApp {
                 let crate::card::CardKind::Permission { detail, .. } = &card.kind else {
                     return gone();
                 };
-                let Some(answer) = phone_permission(detail, *reply) else {
+                let Some(answer) = phone_permission(detail, reply) else {
                     return gone();
                 };
                 self.answer_card(index, post, CardReply::Permission(answer));
@@ -982,14 +990,14 @@ pub(super) fn phone_questions(questions: &[question::Question]) -> Value {
 /// スマホの確認への答えを、Mac の答えにします（「今後は聞かない」を出していない確認への、その答えは受けない）。
 pub(super) fn phone_permission(
     detail: &PermissionDetail,
-    reply: ra::PermissionReply,
+    reply: &ra::PermissionReply,
 ) -> Option<PermissionAnswer> {
     match reply {
         ra::PermissionReply::Allow => Some(PermissionAnswer::Allow),
         ra::PermissionReply::AllowForSession => {
             permission_remember_key(detail).map(|_| PermissionAnswer::AllowForSession)
         }
-        ra::PermissionReply::Deny => Some(PermissionAnswer::Deny(None)),
+        ra::PermissionReply::Deny(reason) => Some(PermissionAnswer::Deny(reason.clone())),
     }
 }
 

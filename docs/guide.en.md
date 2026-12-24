@@ -188,6 +188,8 @@ Switch screens with the tabs at the bottom of the phone.
 
 In channels and threads you can post, reply, mention, attach images and files, and answer confirmation and question cards. Touch and hold a post to add a stamp, reply in a thread, copy it or save it for later; on your own posts you can also edit and delete. In a conversation with an agent, touch and hold a message or a reply to quote it, copy it or select text.
 
+When you deny a confirmation, you can say why. You can also answer requests to act in the browser and questions from MCP servers. Signing in to an MCP server, entering keys, and opening a page that a question needs are done on the Mac.
+
 From the top right of a channel, a thread or a conversation with an agent, you can open the terminal, files, changes and browser (what does not fit is under "…"). In a channel you see the terminals open for that channel on the Mac, and you can open, type in and close them.
 
 Tap a channel's title to see its members. From Add agents there, choose an agent definition to add an agent to the channel.

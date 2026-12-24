@@ -8,6 +8,9 @@
 #   条件に合わない job はランナーに送られず、「飛ばした」になる（必須の確かめとしては成功の扱い）。
 # - fork からのプルリクエストでも動くので、secrets は使わず、権限は読むだけにする。pull_request_target は使わない
 #   （fork のコードを、書き込みの権限や secrets のある所で動かすことになるため）。
+# - リリース PR の check は、作者の Mac を待つ（GitHub の macOS のランナーは空きが見つからず、始まらないことがあるため）。
+#   作者が scripts/ci-on-own-mac.sh を動かしている間だけ、1 つのジョブを受け取る。24 時間つながなければ失敗になる。
+#   GitHub のランナーで動かすときは、手動で動かす。
 name: ci
 
 on:
@@ -64,8 +67,13 @@ jobs:
     if: >-
       !cancelled() && github.event.repository.visibility == 'public' &&
       (github.event_name == 'workflow_dispatch' || needs.version.outputs.changed != 'false')
-    # macos-latest は中身が自動で変わるので、版で決めて手で上げる。Rust・cmake・ninja は、はじめから入っている。
-    runs-on: macos-26
+    # 作者の Mac に送るのは、このリポジトリのブランチから出したリリース PR だけ。fork の PR はこの条件を書き換えられるので、
+    # scripts/ci-on-own-mac.sh の側でも、確認したコミットのジョブかを確かめる。
+    # GitHub のランナーは、macos-latest だと中身が自動で変わるので、バージョンで決めて手で上げる。Rust・cmake・ninja は、
+    # はじめから入っている。
+    runs-on: >-
+      ${{ github.event_name == 'pull_request' && needs.version.outputs.changed == 'true' &&
+      github.event.pull_request.head.repo.full_name == github.repository && 'tanacode-ex-release' || 'macos-26' }}
     # キャッシュが無いときで 25〜35 分の見込み。
     timeout-minutes: 60
     env:
@@ -87,7 +95,9 @@ jobs:
       # 依存のビルドと、ビルドの中で取ってくる CEF（約 200MB）。保存は develop で手動で動かしたときだけにし、プルリクエストは
       # 読むだけにする（プルリクエストで作った物は、ほかのプルリクエストから読めず、上限の 10GB を使うだけ）。
       # 7 日使わないと消えるので、リリース PR はキャッシュ無しになることが多い。
+      # 作者の Mac では使わない（公開のキャッシュを Mac に入れず、~/.cargo も書き換えさせない）。
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment == 'github-hosted'
         with:
           save-if: ${{ github.ref == 'refs/heads/develop' }}
       # Cargo.toml と Cargo.lock のずれ。make check の中の cargo は、ずれていると Cargo.lock を黙って直すので、その前に見る。
@@ -98,5 +108,5 @@ jobs:
       - name: cargo test
         run: cargo test --locked -- --test-threads=3
       - name: 空きの確かめ
-        if: always()
+        if: always() && runner.environment == 'github-hosted'
         run: df -h . && du -sh target

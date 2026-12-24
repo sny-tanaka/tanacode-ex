@@ -303,6 +303,8 @@ pub(crate) struct PhoneFile {
 pub(crate) const SEND_CALL: &str = "send";
 /// 送る物の印の長さの上限（バイト）。
 const MAX_TOKEN: usize = 64;
+/// フォルダのパスの長さ（バイト。macOS の `PATH_MAX`）。
+const MAX_FOLDER_PATH: usize = 1024;
 
 /// スマホからの依頼。スマホは、返事（[`SendOutcome`]）が来るまで文と添付を入力欄に持ち、つながりが切れたら同じ印で、
 /// 受け取っていたかを聞きます。Mac は印で見分け、2 回は始めません（スマホの側の順の決まりは `assets/remote/outbox.js`）。
@@ -794,6 +796,136 @@ pub(crate) fn parse_member_request(message: &Value) -> Option<MemberRequest> {
     })
 }
 
+/// 新しいチャンネルの中身。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ChannelDraft {
+    pub name: String,
+    /// 作業フォルダの絶対パス。
+    pub folder: String,
+    /// チャンネルマスターにするエージェント定義の ID。
+    pub master: String,
+    /// ほかに追加するエージェント定義の ID と人数。
+    pub members: Vec<(String, usize)>,
+}
+
+/// チャンネルの、スマホからの操作。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ChannelDeed {
+    /// 作成（`None`）か編集の画面に出す中身をもらう。
+    Open {
+        channel: Option<String>,
+    },
+    Create(ChannelDraft),
+    /// 名前と作業フォルダを変える（`folder` が `None` なら、フォルダは決まっていないまま）。
+    Save {
+        channel: String,
+        name: String,
+        folder: Option<String>,
+    },
+    /// 「メンション以外にも反応する」を切り替える。
+    HearsAll {
+        channel: String,
+        on: bool,
+    },
+    Archive {
+        channel: String,
+    },
+    /// アーカイブしたチャンネルの一覧をもらう。
+    Archived,
+    Restore {
+        channel: String,
+    },
+}
+
+/// チャンネルの操作の依頼（`{type:call, kind:channel_open など, …}`）。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ChannelRequest {
+    pub deed: ChannelDeed,
+    pub answer: Answer<Value>,
+}
+
+/// チャンネルの操作の依頼の種類の頭。
+const CHANNEL_CALL: &str = "channel_";
+/// 1 回の作成で追加できるエージェントの数。
+const MAX_NEW_MEMBERS: usize = 50;
+
+/// チャンネルの操作の依頼を読む（形が違えば `None`）。
+pub(crate) fn parse_channel_request(message: &Value) -> Option<ChannelRequest> {
+    let id = |value: &Value| {
+        value
+            .as_str()
+            .filter(|id| crate::store::valid_id(id))
+            .map(str::to_owned)
+    };
+    let field = |key: &str| {
+        message[key]
+            .as_str()
+            .filter(|value| value.len() <= MAX_DEFINITION_FIELD)
+            .map(str::to_owned)
+    };
+    let folder = || {
+        message["folder"]
+            .as_str()
+            .filter(|path| !path.is_empty() && path.len() <= MAX_FOLDER_PATH)
+            .map(str::to_owned)
+    };
+    let channel = || id(&message["channel"]);
+    let deed = match message["kind"].as_str()?.strip_prefix(CHANNEL_CALL)? {
+        "open" => ChannelDeed::Open {
+            channel: match &message["channel"] {
+                Value::Null => None,
+                value => Some(id(value)?),
+            },
+        },
+        "create" => {
+            let members = message["members"]
+                .as_array()?
+                .iter()
+                .map(|member| {
+                    let count = usize::try_from(member["count"].as_u64()?).ok()?;
+                    Some((id(&member["definition"])?, count))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let total = members
+                .iter()
+                .try_fold(0usize, |total, (_, count)| total.checked_add(*count))?;
+            if total > MAX_NEW_MEMBERS {
+                return None;
+            }
+            ChannelDeed::Create(ChannelDraft {
+                name: field("name")?,
+                folder: folder()?,
+                master: id(&message["master"])?,
+                members,
+            })
+        }
+        "save" => ChannelDeed::Save {
+            channel: channel()?,
+            name: field("name")?,
+            folder: match &message["folder"] {
+                Value::Null => None,
+                _ => Some(folder()?),
+            },
+        },
+        "hears_all" => ChannelDeed::HearsAll {
+            channel: channel()?,
+            on: message["on"].as_bool()?,
+        },
+        "archive" => ChannelDeed::Archive {
+            channel: channel()?,
+        },
+        "archived" => ChannelDeed::Archived,
+        "restore" => ChannelDeed::Restore {
+            channel: channel()?,
+        },
+        _ => return None,
+    };
+    Some(ChannelRequest {
+        deed,
+        answer: Answer::default(),
+    })
+}
+
 /// エージェントへの、スマホからの操作。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum AgentDeed {
@@ -835,7 +967,7 @@ pub(crate) fn parse_agent_request(message: &Value) -> Option<AgentRequest> {
 
 /// 頼みが、Mac の画面が返事をする種類（メンバー・エージェント・人を待っている頼み）か。
 pub(crate) fn is_screen_call(kind: &str) -> bool {
-    [MEMBER_CALL, AGENT_CALL, ASK_CALL]
+    [MEMBER_CALL, AGENT_CALL, ASK_CALL, CHANNEL_CALL]
         .iter()
         .any(|head| kind.starts_with(head))
 }
@@ -849,6 +981,9 @@ pub(crate) fn parse_screen_command(message: &Value, answer: Answer<Value>) -> Op
     } else if kind.starts_with(AGENT_CALL) {
         let request = parse_agent_request(message)?;
         Some(Command::Agent(AgentRequest { answer, ..request }))
+    } else if kind.starts_with(CHANNEL_CALL) {
+        let request = parse_channel_request(message)?;
+        Some(Command::Channel(ChannelRequest { answer, ..request }))
     } else {
         let request = parse_ask_request(message)?;
         Some(Command::Ask(AskRequest { answer, ..request }))
@@ -970,6 +1105,7 @@ pub(crate) enum Command {
     Member(MemberRequest),
     Ask(AskRequest),
     Agent(AgentRequest),
+    Channel(ChannelRequest),
     Permission {
         agent: String,
         id: String,
@@ -1928,6 +2064,36 @@ mod tests {
                     ..
                 })
             ));
+        }
+    }
+
+    #[test]
+    fn チャンネルの操作の依頼は_形の合う物だけを受ける() {
+        let parse = |message: Value| parse_channel_request(&message).map(|request| request.deed);
+        let create = |members: Value| json!({ "kind": "channel_create", "name": "app", "folder": "/Users/a/app", "master": "d-1", "members": members });
+        assert_eq!(
+            parse(create(json!([{ "definition": "d-2", "count": 2 }]))),
+            Some(ChannelDeed::Create(ChannelDraft {
+                name: "app".to_owned(),
+                folder: "/Users/a/app".to_owned(),
+                master: "d-1".to_owned(),
+                members: vec![("d-2".to_owned(), 2)],
+            }))
+        );
+        assert_eq!(
+            parse(json!({ "kind": "channel_open", "channel": null })),
+            Some(ChannelDeed::Open { channel: None })
+        );
+        for bad in [
+            create(json!([{ "definition": "d-2", "count": 51 }])),
+            create(json!([{ "definition": "../d", "count": 1 }])),
+            create(json!([{ "definition": "d-2", "count": -1 }])),
+            json!({ "kind": "channel_save", "channel": "c1", "name": "a", "folder": "" }),
+            json!({ "kind": "channel_hears_all", "channel": "c1" }),
+            json!({ "kind": "channel_archive" }),
+            json!({ "kind": "channel_delete", "channel": "c1" }),
+        ] {
+            assert_eq!(parse(bad.clone()), None, "{bad}");
         }
     }
 

@@ -7025,6 +7025,13 @@ impl TanacodeApp {
     }
 
     fn create_channel_with(&mut self, draft: &ChannelDraft) -> Result<usize, &'static str> {
+        let index = self.make_channel(draft)?;
+        self.select_channel(index);
+        Ok(index)
+    }
+
+    /// `create_channel_with` の中身。作ったチャンネルを選ばず、見ている画面は変えません（スマホからの作成でも使う）。
+    fn make_channel(&mut self, draft: &ChannelDraft) -> Result<usize, &'static str> {
         let (name, workspace) = self.check_channel_draft(draft)?;
         let mut channel = Channel::new(name, String::new());
         channel.workspace = Some(workspace.clone());
@@ -7057,7 +7064,6 @@ impl TanacodeApp {
         }
         self.settings.workspace = Some(workspace);
         self.save_settings();
-        self.select_channel(index);
         Ok(index)
     }
 
@@ -25221,6 +25227,8 @@ impl TanacodeApp {
         if !self.remote_app.watched() {
             return;
         }
+        // アーカイブしたチャンネルの数は、数えていなければここで数えておく（`remote_snapshot` が一覧に入れる）。
+        self.archived_channel_count();
         // スマホが開いた会話は、外していたら読み、すぐ出す（読むまでは、その会話を出さずに待たせる。`Snapshot::pending`）。
         // スマホが会話を開くと待ち受けが画面を起こすので、定期の描き直しを待たない。読めなかった会話は読み直さず、
         // スマホには読めなかったことを出す（`remote_snapshot`）。
@@ -25348,6 +25356,7 @@ impl TanacodeApp {
             Command::Member(request) => self.answer_member_request(&request),
             Command::Ask(request) => self.answer_ask_request(&request),
             Command::Agent(request) => self.answer_agent_request(&request),
+            Command::Channel(request) => self.answer_channel_request(&request),
             Command::Permission { agent, id, reply } => {
                 let Some(index) = find(&self.agents, &agent) else {
                     return;
@@ -25471,6 +25480,7 @@ impl TanacodeApp {
                     "unread": unread.mentions > 0 || unread.new_posts,
                     "master": channel.master,
                     "archived": self.archived_agent_count(&channel.id),
+                    "hears_all": channel.master_hears_all,
                     "agents": live
                         .iter()
                         .filter(|agent| agent.channel == channel.id)
@@ -25496,6 +25506,7 @@ impl TanacodeApp {
             "me": { "name": self.user_name() },
             "unread": self.phone_unread(),
             "channels": groups,
+            "archived": self.archived_channel_count.unwrap_or_default(),
         })
         .to_string();
         let mut tools = HashMap::new();
@@ -27303,33 +27314,44 @@ impl TanacodeApp {
             editing.workspace = Some(path);
         }
         if save {
-            let name = editing.name.trim().trim_start_matches('#').to_owned();
-            editing.problem = if !channel::valid_name(&name) {
-                Some("channel_name_invalid")
-            } else if self
-                .channels
-                .iter()
-                .any(|channel| channel.id != editing.id && channel.name == name)
-            {
-                Some("channel_name_taken")
-            } else {
-                None
-            };
-            if editing.problem.is_none() {
-                if self.channels[index].name != name {
-                    self.channels[index].name = name;
-                    self.channels[index].updated_at = store::now_secs();
-                    self.save_channel(index);
-                }
-                if let Some(path) = editing.workspace.clone()
-                    && self.channels[index].workspace.as_ref() != Some(&path)
-                {
-                    self.set_channel_folder(index, path);
-                }
-                return;
+            match self.apply_channel_edit(index, &editing.name, editing.workspace.clone()) {
+                Ok(()) => return,
+                Err(problem) => editing.problem = Some(problem),
             }
         }
         self.channel_edit = Some(editing);
+    }
+
+    /// チャンネルの名前と作業フォルダを変えます。使えない名前なら何も変えず、理由の文言のキーを返します。
+    fn apply_channel_edit(
+        &mut self,
+        index: usize,
+        name: &str,
+        workspace: Option<PathBuf>,
+    ) -> Result<(), &'static str> {
+        let name = name.trim().trim_start_matches('#');
+        if !channel::valid_name(name) {
+            return Err("channel_name_invalid");
+        }
+        let id = &self.channels[index].id;
+        if self
+            .channels
+            .iter()
+            .any(|channel| &channel.id != id && channel.name == name)
+        {
+            return Err("channel_name_taken");
+        }
+        if self.channels[index].name != name {
+            self.channels[index].name = name.to_owned();
+            self.channels[index].updated_at = store::now_secs();
+            self.save_channel(index);
+        }
+        if let Some(path) = workspace
+            && self.channels[index].workspace.as_ref() != Some(&path)
+        {
+            self.set_channel_folder(index, path);
+        }
+        Ok(())
     }
 
     /// チャンネルのエージェントを直すダイアログを開きます（左の一覧の鉛筆・設定タブの「編集」）。
@@ -60715,17 +60737,114 @@ mod tests {
         assert_eq!(again.channels[0].members.len(), before + 3);
     }
 
-    /// スマホからの、エージェントの操作 1 つ。返事を返します。
-    fn phone_agent(app: &mut TanacodeApp, kind: &str, key: &str) -> serde_json::Value {
+    /// スマホからの、Mac の画面が返事をする依頼 1 つ。返事を返します。
+    fn phone_screen(app: &mut TanacodeApp, message: serde_json::Value) -> serde_json::Value {
         let (sender, mut answer) = oneshot::channel();
-        let message = serde_json::json!({ "kind": kind, "agent": key });
-        let command = crate::remote_app::parse_screen_command(
-            &message,
-            crate::remote_app::Answer::to(sender),
-        )
-        .unwrap();
+        let answer_to = crate::remote_app::Answer::to(sender);
+        let command = crate::remote_app::parse_screen_command(&message, answer_to).unwrap();
         app.apply_remote_command(command, 10.0);
         answer.try_recv().expect("返事がありません")
+    }
+
+    #[test]
+    fn スマホからチャンネルを作成と編集でき_アーカイブして復元できる() {
+        use serde_json::json;
+        // 作業フォルダはホームの中だけを受けるので、ホームの中に作る
+        let home = crate::delegation_facts::home_dir().unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("tanacode-ex-test-")
+            .tempdir_in(&home)
+            .unwrap();
+        let folder = dir.path().canonicalize().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let mut app = TanacodeApp::with_store(
+            &egui::Context::default(),
+            ollama_app(&folder).settings.clone(),
+            false,
+            Some(data.path().to_path_buf()),
+        );
+        app.store_template(reviewer_template());
+        app.select_channel(0);
+        let taken = app.channels[0].name.clone();
+
+        let form = phone_screen(&mut app, json!({ "kind": "channel_open", "channel": null }));
+        assert_eq!(
+            (&form["state"], &form["master"]),
+            (&json!("ready"), &json!("t-reviewer"))
+        );
+        let create = |name: &str, folder: &Path| {
+            json!({
+                "kind": "channel_create", "name": name, "folder": folder, "master": "t-reviewer",
+                "members": [{ "definition": "t-reviewer", "count": 2 }],
+            })
+        };
+        // 使えない名前・ホームの外のフォルダ・無くなった定義では作らない
+        let refused = |app: &mut TanacodeApp, message| phone_screen(app, message)["field"].clone();
+        assert_eq!(refused(&mut app, create(&taken, &folder)), "name");
+        assert_eq!(
+            refused(&mut app, create("kaizen", Path::new("/"))),
+            "folder"
+        );
+        let mut gone = create("kaizen", &folder);
+        gone["master"] = json!("t-gone");
+        assert_eq!(refused(&mut app, gone), "master");
+        assert_eq!(app.channels.len(), 1);
+
+        let made = phone_screen(&mut app, create("kaizen", &folder));
+        assert_eq!(made["state"], "done");
+        let id = app.channels[1].id.clone();
+        assert_eq!(made["key"], format!("channel:{id}"));
+        assert_eq!(app.channels[1].workspace.as_deref(), Some(folder.as_path()));
+        assert_eq!(app.channels[1].members.len(), 3);
+        // Mac で見ている画面は変えない
+        assert_eq!(app.view, View::Channel(0));
+
+        // 名前と作業フォルダを変える
+        let other = folder.join("other");
+        std::fs::create_dir(&other).unwrap();
+        let save = |name: &str, folder: &Path| json!({ "kind": "channel_save", "channel": id, "name": name, "folder": folder });
+        assert_eq!(
+            phone_screen(&mut app, save(&taken, &folder))["field"],
+            "name"
+        );
+        assert_eq!(
+            phone_screen(&mut app, save("kaizen-2", Path::new("/")))["field"],
+            "folder"
+        );
+        assert_eq!(app.channels[1].name, "kaizen");
+        assert_eq!(
+            phone_screen(&mut app, save("kaizen-2", &other))["state"],
+            "done"
+        );
+        assert_eq!(app.channels[1].name, "kaizen-2");
+        assert_eq!(app.channels[1].workspace.as_deref(), Some(other.as_path()));
+
+        let hears = json!({ "kind": "channel_hears_all", "channel": id, "on": true });
+        phone_screen(&mut app, hears);
+        assert!(app.channels[1].master_hears_all);
+
+        // 作業中のエージェントがいればアーカイブしない。終われば、一覧から復元できる
+        let archive = json!({ "kind": "channel_archive", "channel": id });
+        let member = app.agent_index(&app.channels[1].members[1]).unwrap();
+        app.agents[member].busy = true;
+        assert_eq!(
+            phone_screen(&mut app, archive.clone())["reason"],
+            app.l.t("archive_busy")
+        );
+        app.agents[member].busy = false;
+        assert_eq!(phone_screen(&mut app, archive)["state"], "done");
+        assert_eq!(app.channels.len(), 1);
+        let list = phone_screen(&mut app, json!({ "kind": "channel_archived" }));
+        assert_eq!(list["channels"], json!([{ "id": id, "name": "kaizen-2" }]));
+        let restore = json!({ "kind": "channel_restore", "channel": id });
+        assert_eq!(phone_screen(&mut app, restore.clone())["state"], "done");
+        assert_eq!(app.channels[1].members.len(), 3);
+        assert_eq!(phone_screen(&mut app, restore)["state"], "gone");
+    }
+
+    /// スマホからの、エージェントの操作 1 つ。返事を返します。
+    fn phone_agent(app: &mut TanacodeApp, kind: &str, key: &str) -> serde_json::Value {
+        phone_screen(app, serde_json::json!({ "kind": kind, "agent": key }))
     }
 
     #[test]
@@ -68618,6 +68737,10 @@ mod phone_channels;
 /// スマホからのエージェント定義の一覧・追加・編集。
 #[path = "phone_definitions.rs"]
 mod phone_definitions;
+
+/// スマホからのチャンネルの操作（作成・編集・アーカイブと復元）。
+#[path = "phone_channel_edit.rs"]
+mod phone_channel_edit;
 
 /// スマホからのエージェントの操作（編集・アーカイブ・マスターの交代）。
 #[path = "phone_agents.rs"]

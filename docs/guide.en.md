@@ -196,7 +196,9 @@ Tap a channel's title to see its members. From Add agents there, choose an agent
 
 In a conversation with an agent, tap its name to open its settings. You can edit its name, icon, connection, model and instructions, make it the channel master, save it as an agent definition, and archive it. Restore an archived agent from Archived agents in the channel's member list.
 
-Creating or archiving channels and deleting agent definitions is done on the Mac. Editing a definition does not change agents that are already in a channel.
+Create a channel from New channel in the channel list. Choose its working folder from inside your Mac's home folder or an external disk, or make a new one. Channel settings below the member list lets you change the name and working folder, turn "Respond to posts without a mention" on or off, and archive the channel. Restore it from Archived channels in the channel list.
+
+Agent definitions are deleted on the Mac. Editing a definition does not change agents that are already in a channel.
 
 ### Notifications
 

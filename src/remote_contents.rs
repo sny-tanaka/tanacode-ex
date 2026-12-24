@@ -455,7 +455,7 @@ fn entry_inside(workspace: &Workspace, target: &Path) -> Result<(), Failure> {
 }
 
 /// Mac のエクスプローラーの理由を、返事の理由にします。
-fn of_entry(error: explorer::EntryError) -> Failure {
+pub(crate) fn of_entry(error: explorer::EntryError) -> Failure {
     match error {
         explorer::EntryError::NoName | explorer::EntryError::BadName(_) => Failure::BadName,
         explorer::EntryError::Exists(_) => Failure::Exists,

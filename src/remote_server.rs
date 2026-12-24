@@ -81,7 +81,7 @@ const APP_CSS: &str = include_str!("../assets/remote/app.css");
 const APP_SERVICE_WORKER: &str = include_str!("../assets/remote/sw.js");
 
 /// スマホの画面の文言の鍵（ロケールの `remote_app_` の後ろ）。画面のスクリプトでも同じ名前で引く。
-const APP_MESSAGE_KEYS: [&str; 189] = [
+const APP_MESSAGE_KEYS: [&str; 201] = [
     "row_menu",
     "row_copy",
     "row_copied",
@@ -145,6 +145,19 @@ const APP_MESSAGE_KEYS: [&str; 189] = [
     "member_add_unsure",
     "member_no_definitions",
     "member_no_folder",
+    // チャンネルの作成・編集と、作業フォルダの選択
+    "room_settings",
+    "room_archive_note",
+    "room_archive_confirm",
+    "room_unsure",
+    "room_folder",
+    "room_folder_note",
+    "room_pick_folder",
+    "room_members",
+    "room_folder_up",
+    "room_folder_more",
+    "room_folder_empty",
+    "room_use_folder",
     // エージェントの画面
     "agent_edit_note",
     "agent_archive_confirm",
@@ -339,7 +352,7 @@ const APP_ICONS: [(&str, Icon); 55] = [
 const APP_ICON_SIZE: IconSize = IconSize::Medium;
 
 /// スマホの画面で、Mac の画面と同じ文をそのまま使う文言の鍵（ロケールの鍵のまま。画面のスクリプトでも同じ名前で引く）。
-const APP_SHARED_KEYS: [&str; 114] = [
+const APP_SHARED_KEYS: [&str; 129] = [
     // エージェント定義の欄（Mac のダイアログと同じ文）
     "profile_icon",
     "avatar_template",
@@ -390,6 +403,22 @@ const APP_SHARED_KEYS: [&str; 114] = [
     "archive",
     "archived_agents",
     "archived_none",
+    "archived_channels",
+    "archive_busy",
+    // チャンネルの作成と編集（Mac のダイアログと同じ文）
+    "new_channel",
+    "channel_edit",
+    "channel_create_title",
+    "channel_create_name",
+    "channel_create_master",
+    "channel_create_submit",
+    "channel_create_add",
+    "channel_create_remove",
+    "channel_master_pick",
+    "channel_folder_note",
+    "agent_workspace_none",
+    "master_hears_all_toggle",
+    "master_hears_all_hint",
     "restore",
     "card_waiting",
     "deny_reason",
@@ -1926,6 +1955,21 @@ async fn answer(
     // メンバー・エージェントの操作と、人を待っている頼みへの答え。Mac の画面が確かめて、返事をするまで待つ
     if crate::remote_app::is_screen_call(kind) {
         let reply = match answer_screen(shared, message).await {
+            Ok(value) => contents::reply_ok(id, &value),
+            Err(failure) => contents::reply_error(id, failure, None),
+        };
+        return (reply, None);
+    }
+    // チャンネルの作業フォルダを選ぶための、フォルダの一覧と作成
+    if matches!(
+        kind,
+        crate::remote_folders::LIST_CALL | crate::remote_folders::MAKE_CALL
+    ) {
+        let message = message.clone();
+        let done = tokio::task::spawn_blocking(move || crate::remote_folders::run(&message))
+            .await
+            .unwrap_or(Err(Failure::Failed));
+        let reply = match done {
             Ok(value) => contents::reply_ok(id, &value),
             Err(failure) => contents::reply_error(id, failure, None),
         };

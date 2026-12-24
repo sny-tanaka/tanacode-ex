@@ -87,7 +87,7 @@ pub(crate) struct Terminal {
     /// 開いた場所の名前（`@reviewer`）。チャンネルの作業フォルダなら `None`。
     pub tag: Option<String>,
     pub cwd: String,
-    pub parser: vt100::Parser,
+    pub parser: ScreenParser,
     /// 打った物を積む口。そのターミナルの書き込みの糸が、積んだ順に書く（Mac の画面もスマホもエージェントも積むだけ）。
     input: std::sync::mpsc::Sender<Vec<u8>>,
     /// 積んだまま、まだ書けていないバイトの量（書けたら減らす）。スマホからの書き込みの上限に使う。
@@ -103,6 +103,25 @@ pub(crate) struct Terminal {
 impl Terminal {
     pub(crate) fn running(&self) -> bool {
         self.exit_code.is_none()
+    }
+
+    /// 書き込みの列に積みます（書けていない分と合わせて `limit` を超えるなら断る）。
+    fn push(&self, bytes: &[u8], limit: Option<usize>) -> Result<(), WriteRefused> {
+        use std::sync::atomic::Ordering;
+        // 列が空なら、1 件は大きさによらず受ける（大きな貼り付けを 1 回で送れるように。tanacode に無い制限は足さない）
+        let pending = self.pending.load(Ordering::SeqCst);
+        if let Some(limit) = limit
+            && pending > 0
+            && pending + bytes.len() > limit
+        {
+            return Err(WriteRefused::Full);
+        }
+        self.pending.fetch_add(bytes.len(), Ordering::SeqCst);
+        if self.input.send(bytes.to_vec()).is_err() {
+            // 書き込みの糸が終わっている（シェルが閉じた）。積んだ分は書かれないので数えない
+            self.pending.fetch_sub(bytes.len(), Ordering::SeqCst);
+        }
+        Ok(())
     }
 
     /// タブの名前（`zsh 1` など。開いた場所の名前が付くときは `zsh 2 · @reviewer`）。ツールの答えに使います。
@@ -201,7 +220,11 @@ impl Terminals {
         };
         let pair = pty.openpty(size).map_err(|error| error.to_string())?;
         let shell = shell();
+        // テストは、ログインシェルが読むユーザーの設定（~/.profile など）も避けるため、普通に起動する
+        #[cfg(test)]
         let mut command = CommandBuilder::new(&shell);
+        #[cfg(not(test))]
+        let mut command = login_shell(&shell);
         command.cwd(cwd);
         command.env("TERM", "xterm-256color");
         command.env("TERM_PROGRAM", "tanacode-ex");
@@ -296,6 +319,12 @@ impl Terminals {
             // 人が上へ送って読んでいる間は、その位置を保つ（`process_counting` の中で）。
             terminal.moves += process_counting(&mut terminal.parser, bytes);
             terminal.last_output_at = Some(Instant::now());
+            // 問い合わせへの返事は、出力を読むここだけで、キー入力と同じ列に積む（Mac とスマホの両方で見ていても 1 回だけ）。
+            // 入力を読まないプログラムが問い合わせ続けたときは、上限を超えた分を捨てる
+            let answers = std::mem::take(&mut terminal.parser.callbacks_mut().0);
+            if !answers.is_empty() {
+                let _ = terminal.push(&answers, Some(MAX_PENDING_INPUT));
+            }
         }
         if let Some(context) = &inner.repaint {
             context.request_repaint();
@@ -348,27 +377,14 @@ impl Terminals {
     }
 
     fn queue(&self, id: &str, bytes: &[u8], limit: Option<usize>) -> Result<(), WriteRefused> {
-        use std::sync::atomic::Ordering;
         let mut inner = self.lock();
         let terminal = inner
             .list
             .iter_mut()
             .find(|terminal| terminal.id == id)
             .ok_or(WriteRefused::NotFound)?;
-        // 列が空なら、1 件は大きさによらず受ける（大きな貼り付けを 1 回で送れるように。tanacode に無い制限は足さない）
-        let pending = terminal.pending.load(Ordering::SeqCst);
-        if let Some(limit) = limit
-            && pending > 0
-            && pending + bytes.len() > limit
-        {
-            return Err(WriteRefused::Full);
-        }
+        terminal.push(bytes, limit)?;
         terminal.parser.screen_mut().set_scrollback(0);
-        terminal.pending.fetch_add(bytes.len(), Ordering::SeqCst);
-        if terminal.input.send(bytes.to_vec()).is_err() {
-            // 書き込みの糸が終わっている（シェルが閉じた）。積んだ分は書かれないので数えない
-            terminal.pending.fetch_sub(bytes.len(), Ordering::SeqCst);
-        }
         Ok(())
     }
 
@@ -659,9 +675,56 @@ fn at_least_one(count: u16) -> NonZeroU16 {
     NonZeroU16::new(count).unwrap_or(NonZeroU16::MIN)
 }
 
+/// 出力を画面に直す読み手。プログラムからの問い合わせへの返事も作る。
+pub(crate) type ScreenParser = vt100::Parser<Answers>;
+
+/// プログラムが端末に送る問い合わせへの返事（まだ送っていないバイト）。`gh` の確認の質問などは、返事が届くまで
+/// キー入力を読まずに待つ。問い合わせを読んだ時点で作るので、カーソルの位置は続きの出力で変わらない。
+/// 答えるのは tanacode のターミナル（xterm.js）と同じ基本の物だけで、内容も同じにする。ほかの問い合わせ（背景色など）は
+/// 答えない。プログラムは、一緒に送った基本の問い合わせの返事が先に届くことで、未対応と判断できる。
+#[derive(Default)]
+pub(crate) struct Answers(Vec<u8>);
+
+impl vt100::Callbacks for Answers {
+    fn unhandled_csi(
+        &mut self,
+        screen: &mut vt100::Screen,
+        first: Option<u8>,
+        second: Option<u8>,
+        params: &[&[u16]],
+        last: char,
+    ) {
+        if second.is_some() || params.len() > 1 {
+            return;
+        }
+        let param = params.first().and_then(|param| param.first()).copied();
+        let answer = match (first, last, param.unwrap_or(0)) {
+            // 端末の状態（異常なし）
+            (None, 'n', 5) => "\x1b[0n".to_owned(),
+            // カーソルの位置（1 から数える）。右端まで埋まった行では、最後の桁を答える
+            (None | Some(b'?'), 'n', 6) => {
+                let (row, col) = screen.cursor_position();
+                let (_, cols) = screen_size(screen);
+                let mark = if first.is_some() { "?" } else { "" };
+                format!("\x1b[{mark}{};{}R", row + 1, (col + 1).min(cols))
+            }
+            // 端末の種類（VT100 相当）と、そのバージョン
+            (None, 'c', 0) => "\x1b[?1;2c".to_owned(),
+            (Some(b'>'), 'c', 0) => "\x1b[>0;276;0c".to_owned(),
+            _ => return,
+        };
+        self.0.extend_from_slice(answer.as_bytes());
+    }
+}
+
 /// 行・桁・流れた行の上限を決めて、画面の読み手を作ります。
-pub(crate) fn new_parser(rows: u16, cols: u16, scrollback: usize) -> vt100::Parser {
-    vt100::Parser::new(at_least_one(rows), at_least_one(cols), scrollback)
+pub(crate) fn new_parser(rows: u16, cols: u16, scrollback: usize) -> ScreenParser {
+    vt100::Parser::new_with_callbacks(
+        at_least_one(rows),
+        at_least_one(cols),
+        scrollback,
+        Answers::default(),
+    )
 }
 
 /// 画面の行と桁の数。
@@ -671,7 +734,7 @@ pub(crate) fn screen_size(screen: &vt100::Screen) -> (u16, u16) {
 }
 
 /// 流れた行として持っている行の数（人が上へ送って読んでいる位置は変えない）。
-fn scrollback_rows(parser: &mut vt100::Parser) -> usize {
+fn scrollback_rows(parser: &mut ScreenParser) -> usize {
     let offset = parser.screen().scrollback();
     parser.screen_mut().set_scrollback(usize::MAX);
     let rows = parser.screen().scrollback();
@@ -681,7 +744,7 @@ fn scrollback_rows(parser: &mut vt100::Parser) -> usize {
 
 /// 出力を画面に流し、画面が流れた行の数を返します。人が上へ送って読んでいる間は、その位置を保ちます。
 /// 流れた行が上限（`SCROLLBACK`）まで溜まると数が増えなくなるので、その間は出力が来るたびに 1 を返します。
-fn process_counting(parser: &mut vt100::Parser, bytes: &[u8]) -> u64 {
+fn process_counting(parser: &mut ScreenParser, bytes: &[u8]) -> u64 {
     let offset = parser.screen().scrollback();
     let before = scrollback_rows(parser);
     parser.process(bytes);
@@ -802,7 +865,7 @@ pub(crate) fn screen_links(screen: &vt100::Screen) -> Vec<ScreenLink> {
 /// 読み手（`vte`）の状態はそのまま残し、画面（`Screen`）だけを差しかえます。出力の途中の制御の並び
 /// （届いたばかりの `ESC [ 3` の続きなど）を、消したあとも続きとして読むためです。
 /// 別の画面（vim など）を出している間は消しません（`false`）。
-fn clear_screen(parser: &mut vt100::Parser) -> bool {
+fn clear_screen(parser: &mut ScreenParser) -> bool {
     if parser.screen().alternate_screen() {
         return false;
     }
@@ -832,7 +895,7 @@ fn clear_screen(parser: &mut vt100::Parser) -> bool {
 /// 画面の外の行をすべては読まない（流れた行が多くても重くしない）。スマホの画面へは、同じ行を色とカーソル付きで
 /// 読む `tail_styled` を使う。
 /// 人が上へ送って読んでいる位置は変えない。
-pub(crate) fn tail_lines(parser: &mut vt100::Parser, back: usize) -> Vec<String> {
+pub(crate) fn tail_lines(parser: &mut ScreenParser, back: usize) -> Vec<String> {
     let mut lines = tail_rows(parser, back, |screen, _| {
         let (_, cols) = screen_size(screen);
         screen.rows(0, cols).collect()
@@ -846,7 +909,7 @@ pub(crate) fn tail_lines(parser: &mut vt100::Parser, back: usize) -> Vec<String>
 /// 今の画面と、その上へ流れた行のうち終わりの `back` 行を、`read` で 1 画面ずつ読む（`read` の 2 つ目は、今の画面
 /// （流れた行を読んでいない）か）。人が上へ送って読んでいる位置は変えない。
 fn tail_rows<T: Clone + Default>(
-    parser: &mut vt100::Parser,
+    parser: &mut ScreenParser,
     back: usize,
     mut read: impl FnMut(&vt100::Screen, bool) -> Vec<T>,
 ) -> Vec<T> {
@@ -1002,7 +1065,7 @@ pub(crate) fn cursor_cell(screen: &vt100::Screen) -> Option<(u16, u16)> {
 
 /// `tail_lines` と同じ行を、見た目とカーソル付きで読む（スマホの画面のターミナル。tanacode のスマホと同じく
 /// 色とカーソルを出す）。カーソルは、隠していなければ今の画面の `cursor_cell` に付ける。
-pub(crate) fn tail_styled(parser: &mut vt100::Parser, back: usize) -> Vec<StyledLine> {
+pub(crate) fn tail_styled(parser: &mut ScreenParser, back: usize) -> Vec<StyledLine> {
     let mut lines = tail_rows(parser, back, |screen, live| {
         let (rows, cols) = screen_size(screen);
         let cursor = live.then(|| cursor_cell(screen)).flatten();
@@ -1057,7 +1120,7 @@ fn styled_row(screen: &vt100::Screen, row: u16, cols: u16, cursor: Option<u16>) 
 }
 
 /// 画面の外へ流れた行も含めた、すべての行（末尾の空の行は除く）。
-fn all_lines(parser: &mut vt100::Parser) -> Vec<String> {
+fn all_lines(parser: &mut ScreenParser) -> Vec<String> {
     tail_lines(parser, SCROLLBACK)
 }
 
@@ -1084,6 +1147,20 @@ pub(crate) const TEST_SHELL_ENV: [(&str, &str); 4] = [
     ("BASH_ENV", "/dev/null"),
     ("ZDOTDIR", "/dev/null"),
 ];
+
+/// シェル `shell`（絶対パス）を、macOS のターミナルと同じくログインシェルとして起動するコマンド。
+/// Finder から開いたアプリの PATH は最小限なので、`~/.zprofile` などを読ませて Homebrew などの場所を PATH に入れる。
+/// `-l` を渡さず、名前の頭に `-` を付ける昔からの方法（`new_default_prog`）を使う。シェルごとの引数の違いを考えなくてよい。
+#[cfg(unix)]
+fn login_shell(shell: &str) -> CommandBuilder {
+    let mut command = CommandBuilder::new_default_prog();
+    command.env("SHELL", shell);
+    command
+}
+#[cfg(all(not(unix), not(test)))]
+fn login_shell(shell: &str) -> CommandBuilder {
+    CommandBuilder::new(shell)
+}
 
 fn shell() -> String {
     #[cfg(test)]
@@ -1641,5 +1718,112 @@ mod tests {
         assert!(terminals.list_json("agent-1").contains("\"running\": true"));
         terminals.close(&id);
         assert!(terminals.tabs("agent-1").is_empty());
+    }
+
+    /// アプリ内のターミナルでも、macOS のターミナルと同じくログインシェルの設定（Homebrew の PATH など）を読むこと。
+    #[cfg(unix)]
+    #[test]
+    fn ふだんのシェルは_ログインシェルの設定を読んで開く() {
+        for (shell, profile) in [
+            ("/bin/sh", ".profile"),
+            ("/bin/bash", ".bash_profile"),
+            ("/bin/zsh", ".zprofile"),
+        ] {
+            if !Path::new(shell).exists() {
+                continue;
+            }
+            // ユーザーの設定は読まず、空のホームに置いた設定だけを読ませる
+            let home = tempfile::tempdir().unwrap();
+            std::fs::write(home.path().join(profile), "echo \"$0\" > \"$HOME/mark\"\n").unwrap();
+            let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+            let mut command = login_shell(shell);
+            command.cwd(home.path());
+            for (key, value) in TEST_SHELL_ENV {
+                command.env(key, value);
+            }
+            command.env("HOME", home.path());
+            command.env("ZDOTDIR", home.path());
+            let mut child = pair.slave.spawn_command(command).unwrap();
+            let mark = home.path().join("mark");
+            let begun = Instant::now();
+            while std::fs::read_to_string(&mark)
+                .unwrap_or_default()
+                .is_empty()
+                && begun.elapsed().as_secs() < 20
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let read = std::fs::read_to_string(&mark).unwrap_or_default();
+            let _ = child.kill();
+            let _ = child.wait();
+            assert!(!read.is_empty(), "{shell} が {profile} を読まない");
+        }
+    }
+
+    #[test]
+    fn 端末への問い合わせに_読んだ時点の状態で_届いた順に答える() {
+        let mut parser = new_parser(5, 10, 0);
+        let mut ask = |bytes: &[u8]| {
+            parser.process(bytes);
+            String::from_utf8(std::mem::take(&mut parser.callbacks_mut().0)).unwrap()
+        };
+        // 続きの出力でカーソルが動いても、問い合わせた時点の位置を答える
+        assert_eq!(ask(b"ab\r\ncd\x1b[6nefg\r\n"), "\x1b[2;3R");
+        assert_eq!(ask(b"\x1b[?6n"), "\x1b[?3;1R");
+        // 右端まで埋まった行でも、画面の外の桁は答えない
+        assert_eq!(ask(b"0123456789\x1b[6n"), "\x1b[3;10R");
+        assert_eq!(
+            ask(b"\x1b[5n\x1b[c\x1b[>c"),
+            "\x1b[0n\x1b[?1;2c\x1b[>0;276;0c"
+        );
+        assert_eq!(ask(b"\x1b[0c\x1b[>0c"), "\x1b[?1;2c\x1b[>0;276;0c");
+        // 途中で切れて届いても 1 回だけ答える
+        assert_eq!(ask(b"\x1b["), "");
+        assert_eq!(ask(b"6n"), "\x1b[3;10R");
+        // 端末からの返事そのものや、知らない問い合わせには答えない
+        assert_eq!(
+            ask(b"\x1b[0n\x1b[3;1R\x1b[?1;2c\x1b[=c\x1b[7n\x1b]11;?\x07"),
+            ""
+        );
+    }
+
+    /// `gh` の確認の質問と同じ動き: 位置を問い合わせ、返事が届いてからキー入力を読む。返事は 1 回だけ届く。
+    #[cfg(unix)]
+    #[test]
+    fn 位置の返事を待つプログラムに_返事と打った字が順に届く() {
+        let dir = tempfile::tempdir().unwrap();
+        let terminals = Terminals::default();
+        let id = terminals.open("c1", dir.path(), 24, 80).unwrap();
+        // 位置の返事（`ESC [ 行 ; 列 R`）を読み終えてから 1 字を読み、受け取った字をそのまま見せる
+        std::fs::write(
+            dir.path().join("ask.sh"),
+            "stty raw -echo; printf 'Sure? (Y/n) \\033[6n'\n\
+             answer=''; while :; do c=$(dd bs=1 count=1 2>/dev/null); answer=\"$answer$c\"; [ \"$c\" = R ] && break; done\n\
+             printf READY; key=$(dd bs=1 count=1 2>/dev/null); stty sane\n\
+             printf '\\r\\nkey=<%s> answer=<%s>\\r\\n' \"$key\" \"$(printf %s \"$answer\" | tr -d '\\033')\"\n",
+        )
+        .unwrap();
+        let wait = |needle: &str| {
+            let begun = Instant::now();
+            loop {
+                let lines = terminals
+                    .with(&id, |terminal| tail_lines(&mut terminal.parser, 0))
+                    .unwrap()
+                    .join("\n");
+                if lines.contains(needle) {
+                    return lines;
+                }
+                assert!(begun.elapsed().as_secs() < 20, "{needle} が出ない: {lines}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        // Mac の画面とスマホが同時に見ていても（知らせを受ける相手が増えても）、返事は 1 回だけ
+        let _phone = terminals.changes();
+        terminals.write(&id, b"clear; sh ask.sh\r");
+        wait("READY");
+        terminals.write(&id, b"y");
+        let shown = wait("key=<");
+        assert!(shown.contains("key=<y> answer=<["), "{shown}");
+        terminals.close(&id);
     }
 }

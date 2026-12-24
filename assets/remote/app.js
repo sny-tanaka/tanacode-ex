@@ -6189,16 +6189,20 @@
     const key = opened();
     const id = route().get('t') || null;
     if (!term || term.key !== key) term = { key, list: null, error: '', note: '', input: '', enter: true, ctrl: false };
-    Object.assign(term, { id, lines: [], exitCode: null, cols: 0, closed: false, loaded: false });
+    // 同じターミナルを見直すとき（つなぎ直した・アプリに戻った）は、新しい内容が届くまで前の内容を残す。描き直しもしないので、
+    // 読んでいた位置と入力中の文字もそのまま残る
+    const same = Boolean(id) && term.id === id && !term.closed;
+    if (!same) Object.assign(term, { id, lines: [], exitCode: null, cols: 0, closed: false, loaded: false });
     send({ type: 'term_watch', agent: key, terminal: id });
-    render();
+    if (!same) render();
+    const before = JSON.stringify(term.list);
     try {
       const list = await call('term_list', {});
       if (term && term.key === key) Object.assign(term, { list, error: '' });
     } catch (error) {
       if (term && term.key === key && error.message !== 'offline') term.error = failure(error);
     }
-    if (inTerm()) render();
+    if (inTerm() && !(same && term && before === JSON.stringify(term.list))) render();
   }
 
   // 中身の続きが届いた: 前の中身の先頭から drop 行を捨てて keep 行を残し、届いた行を足す

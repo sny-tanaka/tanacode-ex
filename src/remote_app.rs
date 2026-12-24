@@ -208,6 +208,12 @@ impl Snapshot {
         self.pending.contains(key)
             || (PhonePlace::parse(key).is_some() && !self.places.contains(key))
     }
+
+    /// 開いたチャンネルかスレッド `key` を、Mac がまだ写しに入れていないか（作業フォルダ・ターミナル・ブラウザも引けない）。
+    pub(crate) fn lacks_posts(&self, key: &str) -> bool {
+        PhonePlace::parse(key).is_some_and(|place| place.posts().is_some())
+            && !self.places.contains(key)
+    }
 }
 
 /// スマホへ出す会話 1 つ。件（`items`）は 1 件ずつ JSON の字で持ち、待ち受けが前に送った物と件ごとに比べて、変わった件

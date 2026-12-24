@@ -81,7 +81,7 @@ const APP_CSS: &str = include_str!("../assets/remote/app.css");
 const APP_SERVICE_WORKER: &str = include_str!("../assets/remote/sw.js");
 
 /// スマホの画面の文言の鍵（ロケールの `remote_app_` の後ろ）。画面のスクリプトでも同じ名前で引く。
-const APP_MESSAGE_KEYS: [&str; 251] = [
+const APP_MESSAGE_KEYS: [&str; 257] = [
     "row_menu",
     "row_copy",
     "row_copied",
@@ -338,6 +338,12 @@ const APP_MESSAGE_KEYS: [&str; 251] = [
     "settings_on_mac",
     "settings_saved",
     "plugins_checking",
+    "tools_title",
+    "tools_note",
+    "tools_on_mac",
+    "tools_list",
+    "import_find",
+    "import_more",
 ];
 
 /// スマホの画面で使うアイコン（画面のスクリプトの中の名前と、Mac と同じ線画）。
@@ -412,7 +418,7 @@ const APP_ICONS: [(&str, Icon); 65] = [
 const APP_ICON_SIZE: IconSize = IconSize::Medium;
 
 /// スマホの画面で、Mac の画面と同じ文をそのまま使う文言の鍵（ロケールの鍵のまま。画面のスクリプトでも同じ名前で引く）。
-const APP_SHARED_KEYS: [&str; 267] = [
+const APP_SHARED_KEYS: [&str; 301] = [
     // エージェント定義の欄（Mac のダイアログと同じ文）
     "profile_icon",
     "avatar_template",
@@ -688,6 +694,40 @@ const APP_SHARED_KEYS: [&str; 267] = [
     "browser_hosts_remove",
     "browser_hosts_default",
     "browser_hosts_placeholder",
+    "agent_import",
+    "agent_import_pick",
+    "agent_builtins",
+    "agent_builtins_help",
+    "mcp_servers",
+    "mcp_help",
+    "mcp_tool_offered",
+    "mcp_always_allow",
+    "mcp_retry",
+    "mcp_stop",
+    "mcp_reload",
+    "lsp_recommend_title",
+    "lsp_recommend_install",
+    "lsp_recommend_not_now",
+    "lsp_recommend_never",
+    "lsp_recommend_disable_all",
+    "plugin_working",
+    "plugin_command_title",
+    "plugin_command_run",
+    "plugin_command_cancel",
+    "template_delete",
+    "template_delete_confirm",
+    "template_delete_note",
+    "worktree_cleanup",
+    "worktree_cleanup_tip",
+    "worktree_cleaning",
+    "import_title",
+    "import_connection",
+    "import_channel",
+    "import_searching",
+    "import_none",
+    "import_no_connection",
+    "import_confirm",
+    "import_reading",
 ];
 
 /// 画面の文言の鍵（ロケールの `remote_login_` の後ろ）と、画面のスクリプトの中の名前。

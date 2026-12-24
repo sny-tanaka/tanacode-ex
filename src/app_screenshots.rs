@@ -2558,7 +2558,7 @@ fn screenshots() {
         };
         let connection = app.settings.connections[0].id.clone();
         let channel = app.channels[0].id.clone();
-        app.create_imported_agent(&connection, &channel, &found, imported)
+        app.create_imported_agent(&connection, &channel, &found, imported, true)
             .unwrap();
         // 取り込みの知らせのトーストは、会話を隠さないよう消しておく。
         app.toasts = Toasts::default();

@@ -231,6 +231,13 @@ impl TanacodeApp {
                 });
                 done()
             }
+            TalkDeed::Tools => self.tools_for_phone(index),
+            TalkDeed::Builtin { name, on } => self.set_builtin_from_phone(index, name, *on),
+            TalkDeed::Server { name, act } => self.server_act_from_phone(index, name, act),
+            TalkDeed::Offer { id, reply } => self.answer_offer_from_phone(index, id, *reply),
+            TalkDeed::PluginCommand { id, plugin, run } => {
+                self.answer_command_from_phone(index, id, plugin, *run)
+            }
             TalkDeed::Task { task } => self.phone_task_detail(index, task, now),
             TalkDeed::Suggest { text } => {
                 json!({ "state": "ready", "rows": self.suggest_for_phone(index, text, now) })

@@ -123,10 +123,37 @@ impl TanacodeApp {
                         self.avatars_dir.as_deref()
                     ))
                 });
-                json!({ "key": key, "name": name, "face": avatar.id() })
+                json!({
+                    "key": key,
+                    "name": name,
+                    "face": avatar.id(),
+                    // 専用の worktree が残っているか・削除しているところか・削除できなかったわけ。
+                    "worktree": archived.worktrees.contains(key),
+                    "cleaning": self.cleaning_worktrees.contains(key),
+                    "failed": self.phone_tools.cleanup_failures.get(key),
+                })
             })
             .collect();
         json!({ "state": "ready", "agents": agents, "faces": faces })
+    }
+
+    /// アーカイブしたエージェントの worktree の削除を始めます（終わったかは、一覧を読み直して見る）。
+    pub(super) fn clean_member_worktree(&mut self, channel: usize, key: &str) -> Value {
+        let id = self.channels[channel].id.clone();
+        if !self
+            .archived(&ArchiveKind::Agents(id))
+            .worktrees
+            .contains(key)
+        {
+            return json!({ "state": "gone" });
+        }
+        if self.preparing_worktrees.contains(key) {
+            let reason = self.l.t("worktree_cleanup_preparing");
+            return json!({ "state": "refused", "reason": reason });
+        }
+        self.phone_tools.cleanup_failures.remove(key);
+        self.cleanup_worktree(key, None);
+        json!({ "state": "done" })
     }
 
     /// アーカイブしたエージェントを、属していたチャンネルに戻します。

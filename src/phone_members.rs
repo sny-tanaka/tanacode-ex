@@ -22,6 +22,9 @@ impl TanacodeApp {
             (Some(channel), MemberDeed::Add(source)) => self.add_member_from_phone(channel, source),
             (Some(channel), MemberDeed::Archived) => self.archived_members(channel),
             (Some(channel), MemberDeed::Restore { agent }) => self.restore_member(channel, agent),
+            (Some(channel), MemberDeed::CleanWorktree { agent }) => {
+                self.clean_member_worktree(channel, agent)
+            }
         };
         request.answer.send(value);
     }

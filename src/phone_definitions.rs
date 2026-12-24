@@ -28,6 +28,32 @@ impl TanacodeApp {
     pub(super) fn answer_definition_request(&mut self, request: &DefinitionRequest) {
         let value = match &request.deed {
             DefinitionDeed::List => self.definition_list(),
+            DefinitionDeed::Personas => self.personas_for_phone(),
+            DefinitionDeed::Persona { id } => {
+                let imports = self.persona_imports();
+                match imports.iter().find(|import| persona_id(import) == *id) {
+                    Some(import) => {
+                        let mut draft = self.blank_template(store::new_id());
+                        self.import_persona(&mut draft, &import.persona);
+                        self.definition_form(&draft, false)
+                    }
+                    None => json!({ "state": "gone" }),
+                }
+            }
+            DefinitionDeed::Picture { data } => {
+                match self.import_for_phone(data, self.avatars_dir.clone()) {
+                    Ok(image) => self.picture_for_phone(&image),
+                    Err(reason) => json!({ "state": "refused", "reason": reason }),
+                }
+            }
+            DefinitionDeed::Delete { id } => {
+                if self.template(id).is_none() {
+                    json!({ "state": "gone" })
+                } else {
+                    self.delete_template(id);
+                    json!({ "state": "done" })
+                }
+            }
             DefinitionDeed::Open { id } => match id {
                 Some(id) => match self.template(id) {
                     Some(template) => self.definition_form(template, true),
@@ -65,6 +91,32 @@ impl TanacodeApp {
             })
             .collect();
         json!({ "definitions": rows, "faces": self.definition_faces(self.templates.iter()) })
+    }
+
+    /// 取り込めるファイルの定義。
+    fn personas_for_phone(&self) -> Value {
+        let rows: Vec<Value> = self
+            .persona_imports()
+            .iter()
+            .map(|import| {
+                json!({
+                    "id": persona_id(import),
+                    "label": format!("{} ({})", import.persona.name, import.folder),
+                })
+            })
+            .collect();
+        json!({ "state": "ready", "rows": rows })
+    }
+
+    /// スマホから取り込んだ画像の、アイコンの ID と顔。保存で受け取れるよう覚えておく。
+    fn picture_for_phone(&mut self, image: &str) -> Value {
+        let icon = Avatar::Image(image.to_owned());
+        self.phone_tools.pictures.insert(icon.id());
+        json!({
+            "state": "done",
+            "icon": icon.id(),
+            "face": avatar::data_url(&icon, 0, self.avatars_dir.as_deref()),
+        })
     }
 
     /// 定義の顔（アイコンの ID ごとの data URL）。
@@ -306,10 +358,11 @@ impl TanacodeApp {
             field: "name",
             reason,
         })?;
-        // アイコンは、同梱の物か、今ついている物だけ（ほかの取り込んだ画像の名前は受けない）。
+        // アイコンは、同梱の物か、今ついている物か、スマホから取り込んだ物だけ（ほかの取り込んだ画像の名前は受けない）。
         let kept = before.and_then(|before| before.icon.as_ref());
         if let Some(icon) = &draft.icon
             && kept != Some(icon)
+            && !self.phone_tools.pictures.contains(icon)
             && !matches!(Avatar::from_id(icon), Some(Avatar::Template(_)))
         {
             return Err(refuse("icon", "remote_app_def_icon_gone"));
@@ -369,6 +422,11 @@ impl TanacodeApp {
             ..base
         })
     }
+}
+
+/// 取り込めるファイルの定義の印（置き場と名前）。
+fn persona_id(import: &PersonaImport) -> String {
+    crate::remote_app::fingerprint(&[&import.folder, &import.persona.name])
 }
 
 /// 定義の中身の印（スマホが開いてから変わったかを見る）。

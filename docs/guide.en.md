@@ -202,7 +202,9 @@ From the top right of a channel, a thread or a conversation with an agent, you c
 
 Tap a channel's title to see its members. From Add agents there, choose an agent definition to add an agent to the channel.
 
-In a conversation with an agent, tap its name to open its settings. You can edit its name, icon, connection, model and instructions, make it the channel master, save it as an agent definition, and archive it. You can also start optimized compaction, switch it online or offline, export the conversation, review finished tasks and change its added folders. Added folders are chosen from the Mac's home folder and external disks. Restore an archived agent from Archived agents in the channel's member list.
+In a conversation with an agent, tap its name to open its settings. You can edit its name, icon, connection, model and instructions, make it the channel master, save it as an agent definition, and archive it. You can also start optimized compaction, switch it online or offline, export the conversation, review finished tasks and change its added folders. Added folders are chosen from the Mac's home folder and external disks. Restore an archived agent from Archived agents in the channel's member list. An agent whose own worktree is still there shows Clean up worktree.
+
+Tools in an agent's settings turns provider tools such as web search on or off, and shows the state of MCP servers, where you can stop or reconnect a server and allow its tools one by one. You can also answer recommendations for language server plugins and confirm plugin commands on the cards above the message box.
 
 Tap a channel's name and open Overview to see its purpose, what to remember, progress, remaining work and requests for you, and to add, edit, check off or delete cards. From an agent's settings you can open its memo and the breakdown of its context.
 
@@ -216,7 +218,9 @@ Settings at the bottom of You lets you change the default connection and model, 
 
 Create a channel from New channel in the channel list. Choose its working folder from inside your Mac's home folder or an external disk, or make a new one. Channel settings below the member list lets you change the name and working folder, turn "Respond to posts without a mention" on or off, and archive the channel. Restore it from Archived channels in the channel list.
 
-Agent definitions are deleted on the Mac. Editing a definition does not change agents that are already in a channel.
+Under Agents, Agent definitions lets you add, edit and delete definitions. A new one can start from a definition file, such as those in `.claude/agents`, and its icon can be a photo from your phone. Editing a definition does not change agents that are already in a channel.
+
+Under Agents, Open Existing Conversation lets you choose a Claude Code conversation on your Mac and continue it as an agent in a channel.
 
 ### Notifications
 

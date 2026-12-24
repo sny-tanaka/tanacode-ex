@@ -80,7 +80,11 @@ impl TanacodeApp {
         request.answer.send(value);
     }
 
-    fn import_for_phone(&self, data: &str, dir: Option<PathBuf>) -> Result<String, String> {
+    pub(super) fn import_for_phone(
+        &self,
+        data: &str,
+        dir: Option<PathBuf>,
+    ) -> Result<String, String> {
         dir.ok_or_else(String::new)
             .and_then(|dir| import_image(data, &dir))
             .map_err(|error| {

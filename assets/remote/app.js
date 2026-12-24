@@ -182,11 +182,13 @@
       if (inDefs()) enterDefs();
       if (inMe()) enterMe();
       if (inSettings()) enterSettings();
+      if (inImport() && !(taking && (taking.busy || taking.rows))) enterImport();
       if (inAdd()) enterAdd();
       if (inArchived() || inRoomArchive()) enterArchived();
       if (inRoomForm()) enterRoom();
       if (inAddFolder()) enterAddFolder();
       if (inMemo()) enterMemo();
+      if (inTools()) enterTools();
       if (inFind()) enterFind();
       if (inWalk()) enterWalk();
       if (inAgentInfo()) enterAgentInfo();
@@ -324,13 +326,14 @@
   const inWalk = () => route().get('i') === 'walk';
   // チャンネルの概要・エージェントのメモ（&i=memo）と、コンテキストの内訳（&i=context）
   const inMemo = () => ['memo', 'context'].includes(route().get('i'));
-  const inAgentInfo = () => inInfo() && !inAddFolder() && !inMemo() && !inWalk() && Boolean(opened()) && !isPosts(opened());
+  const inTools = () => inInfo() && route().get('i') === 'tools' && Boolean(opened()) && !isPosts(opened());
+  const inAgentInfo = () => inInfo() && !inTools() && !inAddFolder() && !inMemo() && !inWalk() && Boolean(opened()) && !isPosts(opened());
   // エージェント定義の一覧と編集の画面（&of=agent なら、チャンネルのエージェントの編集）
   const inDefs = () => ['defs', 'def'].includes(route().get('v'));
   // 自分の画面（ステータス・名前とアイコン・利用枠・スタンプ）。#v=me
   const inMe = () => route().get('v') === 'me';
   const inSettings = () => route().get('v') === 'settings';
-  const inPanel = () => inMe() || inSettings() || inFind() || inFiles() || inScm() || inTerm() || inWeb() || inInfo() || inDefs() || inRoomForm() || inRoomArchive();
+  const inPanel = () => inMe() || inSettings() || inImport() || inFind() || inFiles() || inScm() || inTerm() || inWeb() || inInfo() || inDefs() || inRoomForm() || inRoomArchive();
   // 上から読む画面（一覧）か。会話と違い、一番下に付けず、戻ったら前に見ていた所を出す
   const readsDown = () => !opened() || isView(opened());
   // 画面の中の移動は pushState で行い、履歴に何番目かを持たせる（書きかけを聞いて「やめる」を選んだとき、
@@ -638,7 +641,7 @@
     if (!list) return;
     finder(view);
     const seeking = wanted.trim();
-    if (!seeking) view.append(listRow({ lead: icon('user'), name: M.defs, to: { v: 'defs' }, tag: icon('chevron'), className: 'channel-row defs-row' }));
+    if (!seeking) view.append(listRow({ lead: icon('user'), name: M.defs, to: { v: 'defs' }, tag: icon('chevron'), className: 'channel-row defs-row' }), listRow({ lead: icon('download'), name: M.import_title, to: { v: 'import' }, tag: icon('chevron'), className: 'channel-row defs-row' }));
     const fits = ({ agent, channel }) => found(`${agent.name} ${agent.title} ${channel.name}`);
     // 絞り込んでいる間は、畳んだ見出しの中の物も出す
     const group = (id, lead, title, rows) => {
@@ -976,6 +979,7 @@
       box.append(row);
     }
     box.append(actRow({ name: 'download', label: M.export_title, sub: M.talk_export_note, disabled: !info.exports, onClick: () => exportSheet(key) }));
+    box.append(listRow({ lead: iconFace('mcp'), name: M.tools_title, sub: M.tools_note, to: { a: key, i: 'tools' }, tag: icon('chevron'), className: 'agent-row' }));
     view.append(box);
     const notes = el('div', 'rows');
     notes.append(
@@ -1238,10 +1242,27 @@
     try {
       const value = await call(key ? 'member_archived' : 'channel_archived');
       Object.assign(mine, value.state === 'ready' ? { value, error: '' } : { error: M.error_not_found });
+      if ((value.agents || []).some((agent) => agent.cleaning)) setTimeout(() => { if (archived === mine && (inArchived() || inRoomArchive())) enterArchived(); }, CLEAN_POLL_MS);
     } catch (error) {
       if (error.message !== 'offline') mine.error = failure(error);
     }
     if (archived === mine) render();
+  }
+  // アーカイブしたエージェントの worktree を削除する。終わるまで一覧を読み直す
+  const CLEAN_POLL_MS = 1500;
+  async function cleanWorktree({ key, name }) {
+    const mine = archived;
+    if (mine.busy || !window.confirm(`${name}: ${M.worktree_cleanup}\n${M.worktree_cleanup_tip}`)) return;
+    Object.assign(mine, { busy: key, failed: null, note: '' });
+    render();
+    try {
+      const value = await call('member_worktree', { member: key });
+      if (value.state !== 'done') mine.failed = { key, reason: value.reason || M.error_not_found };
+    } catch (error) {
+      mine.failed = { key, reason: failure(error) };
+    }
+    mine.busy = '';
+    if (archived === mine) enterArchived();
   }
   async function restoreArchived({ key, name }) {
     const mine = archived;
@@ -1272,7 +1293,7 @@
     if (!archived.value) return;
     const { agents, channels, faces: looks } = archived.value;
     const items = agents
-      ? agents.map((agent) => ({ key: agent.key, name: `@${agent.name}`, lead: lookFace(agent.face, looks, agent.name, 'face small') }))
+      ? agents.map((agent) => ({ worktree: agent.worktree, cleaning: agent.cleaning, failed: agent.failed, key: agent.key, name: `@${agent.name}`, lead: lookFace(agent.face, looks, agent.name, 'face small') }))
       : channels.map((one) => ({ key: one.id, name: `#${one.name}`, lead: iconFace('hash') }));
     if (!items.length) return view.append(el('p', 'lead defs-lead', M.archived_none));
     const box = el('div', 'rows');
@@ -1283,8 +1304,14 @@
       const press = iconButton('tool-button', 'unarchive', M.restore, () => restoreArchived(one));
       press.disabled = Boolean(archived.busy);
       press.setAttribute('aria-label', `${one.name} ${M.restore}`);
-      row.append(one.lead, text, press);
+      if (one.worktree) {
+        const clean = iconButton('tool-button', 'trash', one.cleaning ? M.worktree_cleaning : M.worktree_cleanup, () => cleanWorktree(one));
+        clean.disabled = one.cleaning || Boolean(archived.busy);
+        row.append(one.lead, text, clean, press);
+        row.classList.add('wraps');
+      } else row.append(one.lead, text, press);
       box.append(row);
+      if (one.failed) box.append(el('p', 'field-error add-note', one.failed));
       if (archived.failed && archived.failed.key === one.key) box.append(el('p', 'field-error add-note', archived.failed.reason));
     }
     view.append(box);
@@ -1780,6 +1807,213 @@
     const more = el('div', 'rows');
     more.append(listRow({ lead: iconFace('settings'), name: M.settings, sub: M.settings_lead, to: { v: 'settings' }, tag: icon('chevron'), className: 'agent-row' }));
     view.append(el('h3', 'section-title', M.settings), more);
+    return undefined;
+  }
+
+  // ---- エージェントが使うツール（プロバイダーのツールと MCP サーバー） ----
+  // キーの入力とログインは Mac だけで行う（phone_tools.rs）。
+  let tools = null;
+  async function enterTools() {
+    const key = opened();
+    if (!tools || tools.key !== key) tools = { key, value: null, error: '', busy: false };
+    const mine = tools;
+    render();
+    try {
+      const value = await call('talk_tools');
+      Object.assign(mine, value.state === 'ready' ? { value, error: '' } : { error: M.error_not_found });
+    } catch (error) {
+      if (error.message !== 'offline') mine.error = failure(error);
+    }
+    mine.busy = false;
+    if (tools === mine && inTools()) render();
+  }
+  async function toolAct(kind, args) {
+    const mine = tools;
+    if (mine.busy) return;
+    mine.busy = true;
+    render();
+    await talk(mine.key, kind, args);
+    mine.busy = false;
+    if (tools === mine && inTools()) enterTools();
+  }
+  function toolSwitch(label, note, on, change) {
+    const wrap = el('label', 'row agent-row switch-row');
+    const text = el('span', 'row-text');
+    text.append(el('span', 'row-name', label));
+    if (note) text.append(el('span', 'row-sub', note));
+    const input = el('input', 'switch');
+    input.type = 'checkbox';
+    input.setAttribute('role', 'switch');
+    input.checked = on;
+    input.disabled = tools.busy;
+    input.addEventListener('change', () => change(input.checked));
+    wrap.append(text, input);
+    return wrap;
+  }
+  function renderTools(view) {
+    const row = list && agentsOf().find(({ agent }) => agent.key === opened());
+    setTitle(M.tools_title, row ? `@${row.agent.name}` : '');
+    if (!tools) return;
+    if (tools.error) return view.append(el('p', 'lead', tools.error));
+    if (!tools.value) return;
+    const { builtins, servers, empty, warnings } = tools.value;
+    const page = el('div', 'def-form settings-form');
+    page.append(el('h3', 'section-title', M.agent_builtins));
+    page.append(...builtins.map((one) => toolSwitch(one.label, '', one.on, (on) => { one.on = on; toolAct('builtin', { name: one.id, on }); })), el('p', 'field-note setting-note', M.agent_builtins_help));
+    page.append(el('h3', 'section-title', M.mcp_servers));
+    page.append(...warnings.map((text) => el('p', 'field-note setting-note', text)));
+    if (!servers.length) page.append(el('p', 'field-note setting-note', empty));
+    for (const server of servers) page.append(serverCard(server));
+    page.append(el('p', 'field-note setting-note', M.mcp_help));
+    const again = iconButton('secondary', 'reload', M.mcp_reload, () => enterTools());
+    again.disabled = tools.busy;
+    page.append(again);
+    view.append(page);
+    return undefined;
+  }
+  // 開いているサーバーのツールの一覧（描き直しても開いたままにする）
+  const openServers = new Set();
+  function serverCard(server) {
+    const card = el('section', 'card server-card');
+    const head = el('div', 'server-head');
+    head.append(el('span', 'usage-name', server.name), el('span', 'row-sub', server.transport));
+    card.append(head, el('p', `server-state ${server.tone}`, server.state));
+    if (server.on_mac) card.append(el('p', 'field-note first', M.tools_on_mac));
+    if (server.act) {
+      const act = iconButton('tool-button', server.act === 'stop' ? 'stop' : 'reload', server.act === 'stop' ? M.mcp_stop : M.mcp_retry, () => toolAct('server', { server: server.name, act: server.act }));
+      act.disabled = tools.busy;
+      card.append(act);
+    }
+    if (!server.tools.length) return card;
+    const id = `${tools.key} ${server.name}`;
+    const more = el('details', 'server-tools');
+    more.open = openServers.has(id);
+    more.addEventListener('toggle', () => { if (more.open) openServers.add(id); else openServers.delete(id); });
+    const summary = el('summary');
+    summary.append(icon('chevron'), el('span', '', M.tools_list.replace('{n}', server.tools.length)));
+    more.append(summary);
+    for (const tool of server.tools) {
+      const send = (act, key) => (on) => { tool[key] = on; toolAct('server', { server: server.name, act, tool: tool.name, on }); };
+      const box = el('div', 'server-tool');
+      box.append(el('div', 'server-tool-name', tool.name));
+      if (tool.note) box.append(el('div', 'row-sub', tool.note));
+      box.append(toolSwitch(M.mcp_tool_offered, '', tool.offered, send('offer', 'offered')), toolSwitch(M.mcp_always_allow, '', tool.allowed, send('allow', 'allowed')));
+      more.append(box);
+    }
+    card.append(more);
+    return card;
+  }
+
+  // ---- 既存の会話の取り込み ----
+  // 探すのと読むのは Mac が裏で行い、終わるまで聞き直す（phone_import.rs）。
+  // taking: { form: 選べる接続とチャンネル, connection, channel, query, rows: 見つかった会話（探している間は null）, more, picked, busy, error }
+  let taking = null;
+  const inImport = () => route().get('v') === 'import';
+  const IMPORT_WAIT_MS = 500;
+  const pause = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+  async function enterImport(connection = null) {
+    const mine = { form: null, connection: '', channel: taking ? taking.channel : '', query: taking ? taking.query : '', rows: null, more: 0, picked: '', busy: false, error: '' };
+    taking = mine;
+    render();
+    try {
+      const form = await call('import_open', { connection });
+      if (taking !== mine) return;
+      const channel = form.channels.some(({ id }) => id === mine.channel) ? mine.channel : (form.channels[0] || {}).id || '';
+      Object.assign(mine, { form, connection: form.connection, channel });
+      render();
+      if (form.connection) await findImports(mine);
+    } catch (error) {
+      if (taking === mine && error.message !== 'offline') { mine.error = failure(error); render(); }
+    }
+  }
+  async function findImports(mine) {
+    const { query } = mine;
+    const live = () => taking === mine && inImport() && mine.query === query;
+    while (live()) {
+      const value = await call('import_list', { query });
+      if (!live()) return;
+      if (value.state !== 'loading') {
+        Object.assign(mine, { rows: value.rows || [], more: value.more || 0 });
+        if (!mine.rows.some(({ id }) => id === mine.picked)) mine.picked = '';
+        return void render();
+      }
+      await pause(IMPORT_WAIT_MS);
+    }
+  }
+  async function takeImport() {
+    const mine = taking;
+    Object.assign(mine, { busy: true, error: '' });
+    render();
+    let value;
+    try {
+      value = await call('import_take', { conversation: mine.picked, channel: mine.channel });
+      while (value.state === 'loading') {
+        await pause(IMPORT_WAIT_MS);
+        value = await call('import_wait');
+      }
+    } catch (error) { value = { reason: failure(error) }; }
+    if (taking !== mine) return;
+    mine.busy = false;
+    if (value.state === 'done') {
+      taking = null;
+      if (inImport()) go({ a: value.agent }, [], true);
+      return;
+    }
+    mine.error = value.reason || M.error_not_found;
+    render();
+  }
+  let importTimer = 0;
+  function renderImport(view) {
+    setTitle(M.import_title);
+    if (!taking) return;
+    const page = el('div', 'def-form');
+    view.append(page);
+    const { form } = taking;
+    if (form && !form.connection) return void page.append(el('p', 'field-note setting-note', M.import_no_connection));
+    if (form) {
+      if (form.connections.length > 1) settingField(page, M.import_connection, picker(form.connections, taking.connection, (id) => enterImport(id), taking.busy));
+      settingField(page, M.import_channel, picker(form.channels, taking.channel, (id) => { taking.channel = id; }, taking.busy));
+      const wrap = el('label', 'finder');
+      const input = el('input', 'finder-input import-find');
+      input.type = 'search';
+      input.placeholder = M.import_find;
+      input.setAttribute('aria-label', M.import_find);
+      input.value = taking.query;
+      input.addEventListener('input', () => {
+        taking.query = input.value;
+        const mine = taking;
+        clearTimeout(importTimer);
+        importTimer = setTimeout(() => findImports(mine).catch(() => {}), SEARCH_WAIT_MS);
+      });
+      wrap.append(icon('search'), input);
+      page.append(wrap);
+      if (!taking.rows) page.append(el('p', 'field-note setting-note', M.import_searching));
+      else if (!taking.rows.length) page.append(el('p', 'field-note setting-note', M.import_none));
+      else {
+        const box = el('div', 'rows');
+        box.setAttribute('role', 'radiogroup');
+        for (const one of taking.rows) {
+          const row = button('row agent-row act-row', undefined, () => { taking.picked = one.id; render(); });
+          const text = el('span', 'row-text');
+          text.append(el('span', 'row-name', one.title), el('span', 'row-sub', one.note));
+          row.setAttribute('role', 'radio');
+          row.setAttribute('aria-checked', String(one.id === taking.picked));
+          row.disabled = taking.busy;
+          row.append(text);
+          if (one.id === taking.picked) row.append(icon('check'));
+          box.append(row);
+        }
+        page.append(box);
+        if (taking.more) page.append(el('p', 'field-note setting-note', M.import_more.replace('{n}', taking.more)));
+      }
+    }
+    if (taking.error) page.append(el('p', 'field-error', taking.error));
+    if (!form || !taking.rows || !taking.rows.length) return undefined;
+    const foot = el('div', 'import-foot');
+    const take = iconButton('primary', 'download', taking.busy ? M.import_reading : M.import_confirm, takeImport);
+    take.disabled = taking.busy || !taking.picked || !taking.channel;
+    foot.append(take);
+    page.append(foot);
     return undefined;
   }
 
@@ -4676,9 +4910,46 @@
     });
   }
 
+  // プラグインのコマンドの確認と、言語サーバーのおすすめ
+  function renderPlugins(c) {
+    const commands = c.plugin_commands || [];
+    const offer = c.lsp_offer;
+    setAsk('plugins', commands.length || offer ? JSON.stringify([commands, offer]) : null, () => {
+      const box = el('div', 'waits');
+      const card = (one, title, from, kind, args, buttons) => {
+        const node = el('section', 'card ask');
+        node.append(askHead('mcp', title), el('div', 'ask-agent', from), el('p', 'lead', one.text));
+        if (one.note || one.place) node.append(el('p', 'field-note first', one.note || one.place));
+        if (one.lines) node.append(el('pre', 'plugin-lines', one.lines.join('\n')));
+        if (one.busy) node.append(el('p', 'field-note first', M.plugin_working));
+        else {
+          const row = el('div', 'actions');
+          row.append(...buttons.map(([look, name, label, reply]) => iconButton(look, name, label, async () => {
+            for (const press of row.children) press.disabled = true;
+            if (!await talk(c.key, kind, { ...args, ...reply })) for (const press of row.children) press.disabled = false;
+          })));
+          node.append(row);
+        }
+        box.append(node);
+      };
+      for (const one of commands) {
+        card(one, M.plugin_command_title, one.plugin, 'plugin_command', { command: one.id, plugin: one.plugin }, [
+          ['primary', 'play', M.plugin_command_run, { run: true }], ['secondary quiet', 'close', M.plugin_command_cancel, { run: false }],
+        ]);
+      }
+      if (offer) {
+        card(offer, M.lsp_recommend_title, offer.id, 'offer', { offer: offer.id }, [
+          ['primary', 'download', M.lsp_recommend_install, { reply: 'install' }], ['secondary', 'clock', M.lsp_recommend_not_now, { reply: 'not_now' }],
+          ['secondary', 'minus', M.lsp_recommend_never, { reply: 'never' }], ['secondary quiet', 'close', M.lsp_recommend_disable_all, { reply: 'off' }],
+        ]);
+      }
+      return box;
+    });
+  }
+
   // 確認・質問・人を待っている頼み・「続ける」の帯・順番待ちのカードを、変わったときだけ作り直す（並びはこの順で、入力欄の上）。
   // owner はカードが持つ物（質問の答えかけ）で、替わったら中身の印が同じでも作り直す（捨てた答えかけを持ち続けない）
-  const ASK_ORDER = ['permission', 'question', 'waits', 'scheduled', 'walk', 'todos', 'tasks', 'reviews', 'offer', 'queue'];
+  const ASK_ORDER = ['permission', 'question', 'waits', 'plugins', 'scheduled', 'walk', 'todos', 'tasks', 'reviews', 'offer', 'queue'];
   function setAsk(name, sig, make, owner = null) {
     const current = shell.asks[name];
     if (current && current.sig === sig && current.owner === owner) return;
@@ -4797,6 +5068,7 @@
     const answers = c.question ? draftOf(c.question) : null;
     setAsk('question', c.question ? JSON.stringify([c.question, answers.map((answer) => answer.picked)]) : null, () => questionCard(c.question, answers, (picked) => send({ type: 'question', agent: c.key, id: c.question.id, answers: picked })), answers);
     renderAsks(c);
+    renderPlugins(c);
     setAsk('scheduled', (c.scheduled || []).length ? JSON.stringify([c.scheduled, dayMark(Date.now() / 1000)]) : null, () => scheduleCard(c));
     const { todos = [], tasks = [], reviews = [], walk: walking } = c;
     setAsk('walk', walking && walking.open ? JSON.stringify(walking) : null, () => walkCard(c.key, walking));
@@ -6575,6 +6847,26 @@
     if (def !== mine) return;
     render();
     if (mine.form && mine.draft.connection) loadModels(mine.draft.connection, false);
+    // 新しい定義なら、取り込めるファイルの定義の一覧ももらう
+    if (mine.form && !mine.at) {
+      try { mine.personas = (await call('def_personas')).rows; } catch { return; }
+      if (def === mine) render();
+    }
+  }
+  // ファイルの定義を、新しい定義の下書きに写す
+  async function takePersona(persona) {
+    const mine = def;
+    if (!persona) return;
+    try {
+      const form = await call('def_persona', { persona });
+      if (def !== mine || form.state !== 'ready') return;
+      const { id, version, ...draft } = form.definition;
+      Object.assign(mine, { form, id, version, draft, refused: null });
+    } catch (error) {
+      if (def === mine) mine.refused = { field: '', reason: failure(error) };
+    }
+    render();
+    if (mine.draft.connection) loadModels(mine.draft.connection, false);
   }
   // 接続のモデルの一覧。Mac が読み終わるまで、少しずつ待って聞き直す
   // mine: 書きかけの入れ物（def か、設定の画面の settings.picks の 1 つ）
@@ -6710,7 +7002,21 @@
     }));
     const auto = iconButton(`tool-button${draft.icon ? '' : ' chosen'}`, draft.icon ? 'undo' : 'check', M.def_icon_auto, choose(null));
     auto.setAttribute('aria-pressed', String(!draft.icon));
-    box.append(grid, auto);
+    const mine = def;
+    const own = iconButton('tool-button', 'image', M.stamp_image, () => pickPicture(async (data) => {
+      let value;
+      try { value = await call('def_picture', { data }); } catch (error) { value = { reason: failure(error) }; }
+      if (def !== mine) return;
+      if (value.state === 'done') {
+        if (!form.icons.includes(value.icon)) form.icons.push(value.icon);
+        form.faces[value.icon] = value.face;
+        change('icon', value.icon);
+      } else def.refused = { field: 'icon', reason: value.reason };
+      render();
+    }));
+    const tools = el('div', 'me-tools');
+    tools.append(own, auto);
+    box.append(grid, tools);
     if (def.refused && def.refused.field === 'icon') box.append(el('p', 'field-error', def.refused.reason));
     view.append(box);
   }
@@ -6751,6 +7057,7 @@
     const form = el('div', 'def-form');
     view.append(form);
     form.append(el('p', 'def-note', def.member ? M.agent_edit_note : def.at ? M.def_edit_note : M.def_new_note));
+    if (!def.at && def.personas && def.personas.length) field(form, 'persona', M.agent_import, picker([{ id: null, label: M.agent_import_pick }, ...def.personas], null, takePersona));
     iconField(form);
 
     const name = el('input', 'def-name');
@@ -6795,6 +7102,19 @@
     // 重なったときは、上書きするか開き直すかを先に選ぶ
     if (!def.conflict) foot.append(button('primary def-save', def.saving ? M.file_saving : M.save, () => saveDef(def.version)));
     form.append(foot);
+    if (def.at && !def.member) {
+      const mine = def;
+      const remove = iconButton('secondary danger def-delete', 'trash', M.template_delete, async () => {
+        if (!window.confirm(`${M.template_delete_confirm.replace('{name}', JSON.parse(mine.base).name)}\n${M.template_delete_note}`)) return;
+        let value;
+        try { value = await call('def_delete', { definition: mine.id }); } catch (error) { value = { reason: failure(error) }; }
+        if (def !== mine) return;
+        // 消した後に、書きかけがあると尋ねられないようにする
+        if (value.state === 'done') { mine.base = JSON.stringify(mine.draft); leaveDef(); } else { def.refused = { field: '', reason: value.reason || M.def_gone }; render(); }
+      });
+      remove.disabled = def.saving;
+      form.append(remove);
+    }
     drawSave();
   }
 
@@ -6852,13 +7172,14 @@
     else if (opened() && params.has('f')) { if (file) renderFile(view); }
     else if (opened() && params.has('d')) { if (folder) renderFolder(view); }
     else if (inFind()) renderFind(view);
-    else if (opened() && params.has('i')) (inWalk() ? renderWalk : inRoomForm() ? renderRoom : inMemo() ? renderMemo : inAddFolder() ? renderFolders : inAdd() ? renderAdd : inArchived() ? renderArchived : inAgentInfo() ? renderAgentInfo : renderInfo)(view);
+    else if (opened() && params.has('i')) (inWalk() ? renderWalk : inRoomForm() ? renderRoom : inMemo() ? renderMemo : inTools() ? renderTools : inAddFolder() ? renderFolders : inAdd() ? renderAdd : inArchived() ? renderArchived : inAgentInfo() ? renderAgentInfo : renderInfo)(view);
     else if (opened()) renderConversation(view);
     else if (inDefs()) (params.get('v') === 'def' ? renderDef : renderDefs)(view);
     else if (inRoomForm()) renderRoom(view);
     else if (inRoomArchive()) renderArchived(view);
     else if (inMe()) renderMe(view);
     else if (inSettings()) renderSettings(view);
+    else if (inImport()) renderImport(view);
     else if (params.get('v') === 'drafts') renderDrafts(view);
     else if (params.get('v') === 'agents') renderAgents(view);
     else if (params.get('v') === 'search') renderSearch(view);
@@ -7070,11 +7391,13 @@
       else if (inDefs()) enterDefs();
       else if (inMe()) enterMe();
       else if (inSettings()) enterSettings();
+      else if (inImport()) enterImport();
       else if (inAdd()) enterAdd();
       else if (inArchived() || inRoomArchive()) enterArchived();
       else if (inRoomForm()) enterRoom();
       else if (inAddFolder()) enterAddFolder();
       else if (inMemo()) enterMemo();
+      else if (inTools()) enterTools();
       else if (inFind()) enterFind();
       else if (inWalk()) enterWalk();
       else if (inAgentInfo()) enterAgentInfo();
@@ -7241,6 +7564,7 @@
     else if (params.has('at')) go({ v: 'channel' }, trailNow(), false, 'back');
     else if (inRoomForm() || inRoomArchive()) back({}, []);
     else if (inDefs()) back({ v: 'agents' });
+    else if (inImport()) back({ v: 'agents' }, []);
     else if (inSettings()) back(params.has('s') ? { v: 'settings' } : { v: 'me' });
     else if (route().get('v') === 'drafts' || inMe()) back({}, []);
     else goBack(key);
@@ -7291,6 +7615,7 @@
   else if (inDefs()) enterDefs();
   else if (inMe()) enterMe();
   else if (inSettings()) enterSettings();
+  else if (inImport()) enterImport();
   else render();
   // 前のページが取り消しの途中で消えていれば、つながったら続ける
   readBacks();

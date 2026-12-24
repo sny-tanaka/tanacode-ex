@@ -704,6 +704,14 @@ pub(crate) enum DefinitionDeed {
     List,
     /// 編集の画面に出す中身をもらう（`None` なら、新しい定義の下書き）。
     Open { id: Option<String> },
+    /// 取り込めるファイルの定義の一覧をもらう。
+    Personas,
+    /// ファイルの定義を写した、新しい定義の下書きをもらう。
+    Persona { id: String },
+    /// アイコンにする画像を取り込む（base64）。
+    Picture { data: String },
+    /// 削除する。
+    Delete { id: String },
     /// 接続のモデルの一覧をもらう。`reload` なら読み直す（起動コマンドのある接続のサーバーが止まっていれば起動する）。
     Models { connection: String, reload: bool },
     /// 作る・直す。
@@ -776,6 +784,16 @@ pub(crate) fn parse_definition_request(message: &Value) -> Option<DefinitionRequ
                 value => Some(id(value)?),
             },
         },
+        "personas" => DefinitionDeed::Personas,
+        "persona" => DefinitionDeed::Persona {
+            id: field("persona")?,
+        },
+        "picture" => DefinitionDeed::Picture {
+            data: message["data"].as_str()?.to_owned(),
+        },
+        "delete" => DefinitionDeed::Delete {
+            id: id(&message["definition"])?,
+        },
         "models" => DefinitionDeed::Models {
             connection: optional("connection")??,
             reload: message["reload"] == true,
@@ -820,6 +838,8 @@ pub(crate) enum MemberDeed {
     Archived,
     /// アーカイブしたエージェントを、このチャンネルに戻す。
     Restore { agent: String },
+    /// アーカイブしたエージェントの worktree を削除する。
+    CleanWorktree { agent: String },
 }
 
 /// 追加するエージェントの元。
@@ -850,6 +870,12 @@ pub(crate) fn parse_member_request(message: &Value) -> Option<MemberRequest> {
         "choices" => MemberDeed::Choices,
         "archived" => MemberDeed::Archived,
         "restore" => MemberDeed::Restore {
+            agent: message["member"]
+                .as_str()
+                .filter(|key| crate::store::valid_id(key))?
+                .to_owned(),
+        },
+        "worktree" => MemberDeed::CleanWorktree {
             agent: message["member"]
                 .as_str()
                 .filter(|key| crate::store::valid_id(key))?
@@ -1297,6 +1323,90 @@ pub(crate) fn parse_code_request(message: &Value) -> Option<CodeRequest> {
     })
 }
 
+/// 会話の取り込みの画面からの依頼の中身。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ImportDeed {
+    /// 画面を開き、接続の会話を探し始める（`None` なら最初の接続）。
+    Open { connection: Option<String> },
+    /// 見つかった会話（語で絞り込む）。
+    List { query: String },
+    /// 会話をチャンネルに取り込み始める。
+    Take {
+        conversation: String,
+        channel: String,
+    },
+    /// 取り込みの結果。
+    Wait,
+}
+
+/// 会話の取り込みの依頼（`{type:call, kind:import_open など, …}`）。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ImportRequest {
+    pub deed: ImportDeed,
+    pub answer: Answer<Value>,
+}
+
+/// 会話の取り込みの依頼の種類の頭。
+const IMPORT_CALL: &str = "import_";
+
+/// 会話の取り込みの依頼を読む（形が違えば `None`）。
+pub(crate) fn parse_import_request(message: &Value) -> Option<ImportRequest> {
+    let text = |key: &str| {
+        message[key]
+            .as_str()
+            .filter(|text| text.len() <= MAX_DEFINITION_FIELD)
+            .map(str::to_owned)
+    };
+    let deed = match message["kind"].as_str()?.strip_prefix(IMPORT_CALL)? {
+        "open" => ImportDeed::Open {
+            connection: match &message["connection"] {
+                Value::Null => None,
+                _ => Some(text("connection")?),
+            },
+        },
+        "list" => ImportDeed::List {
+            query: text("query")?,
+        },
+        "take" => ImportDeed::Take {
+            conversation: text("conversation")?,
+            channel: text("channel")?,
+        },
+        "wait" => ImportDeed::Wait,
+        _ => return None,
+    };
+    Some(ImportRequest {
+        deed,
+        answer: Answer::default(),
+    })
+}
+
+/// 言語サーバーのおすすめへの答え。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OfferReply {
+    Install,
+    NotNow,
+    Never,
+    DisableAll,
+}
+
+/// MCP サーバー 1 つの操作。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ServerAct {
+    Stop,
+    /// つなぎ直す。
+    Retry,
+    /// ツールを AI に提供するか。
+    Offer {
+        tool: String,
+        on: bool,
+    },
+    /// ツールを常に許可するか。
+    Allow {
+        tool: String,
+        on: bool,
+    },
+}
+
 /// 「設定」の画面からの依頼の中身。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum SettingsDeed {
@@ -1371,6 +1481,29 @@ pub(crate) fn parse_settings_request(message: &Value) -> Option<SettingsRequest>
 /// エージェントとの会話への、スマホからの操作。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum TalkDeed {
+    /// プロバイダーのツールと MCP サーバーの一覧。
+    Tools,
+    /// プロバイダーのツールを使うか。
+    Builtin {
+        name: String,
+        on: bool,
+    },
+    /// MCP サーバー 1 つの操作。
+    Server {
+        name: String,
+        act: ServerAct,
+    },
+    /// 言語サーバーのおすすめ（プラグインの ID）への答え。
+    Offer {
+        id: String,
+        reply: OfferReply,
+    },
+    /// プラグインのコマンドの確認（見せた中身の印とプラグイン）への答え。
+    PluginCommand {
+        id: String,
+        plugin: String,
+        run: bool,
+    },
     /// 最適化圧縮を始める。
     Compact,
     /// オンラインにする・オフラインにする。
@@ -1433,6 +1566,42 @@ pub(crate) fn parse_talk_request(message: &Value) -> Option<TalkRequest> {
     let flag = |key: &str| message[key].as_bool();
     let deed = match message["kind"].as_str()?.strip_prefix(TALK_CALL)? {
         "compact" => TalkDeed::Compact,
+        "tools" => TalkDeed::Tools,
+        "builtin" => TalkDeed::Builtin {
+            name: short("name", MAX_TOKEN)?,
+            on: flag("on")?,
+        },
+        "server" => TalkDeed::Server {
+            name: short("server", MAX_DEFINITION_FIELD)?,
+            act: match message["act"].as_str()? {
+                "stop" => ServerAct::Stop,
+                "retry" => ServerAct::Retry,
+                "offer" => ServerAct::Offer {
+                    tool: short("tool", MAX_DEFINITION_FIELD)?,
+                    on: flag("on")?,
+                },
+                "allow" => ServerAct::Allow {
+                    tool: short("tool", MAX_DEFINITION_FIELD)?,
+                    on: flag("on")?,
+                },
+                _ => return None,
+            },
+        },
+        "offer" => TalkDeed::Offer {
+            id: short("offer", MAX_DEFINITION_FIELD)?,
+            reply: match message["reply"].as_str()? {
+                "install" => OfferReply::Install,
+                "not_now" => OfferReply::NotNow,
+                "never" => OfferReply::Never,
+                "off" => OfferReply::DisableAll,
+                _ => return None,
+            },
+        },
+        "plugin_command" => TalkDeed::PluginCommand {
+            id: short("command", MAX_DEFINITION_FIELD)?,
+            plugin: short("plugin", MAX_DEFINITION_FIELD)?,
+            run: flag("run")?,
+        },
         "online" => TalkDeed::Online { on: flag("on")? },
         "stop_task" => TalkDeed::StopTask {
             task: short("task", MAX_TASK_ID)?,
@@ -1587,6 +1756,7 @@ pub(crate) fn is_screen_call(kind: &str) -> bool {
         MEMO_CALL,
         CODE_CALL,
         SETTINGS_CALL,
+        IMPORT_CALL,
     ]
     .iter()
     .any(|head| kind.starts_with(head))
@@ -1610,6 +1780,9 @@ pub(crate) fn parse_screen_command(message: &Value, answer: Answer<Value>) -> Op
     } else if kind.starts_with(CODE_CALL) {
         let request = parse_code_request(message)?;
         Some(Command::Code(CodeRequest { answer, ..request }))
+    } else if kind.starts_with(IMPORT_CALL) {
+        let request = parse_import_request(message)?;
+        Some(Command::Import(ImportRequest { answer, ..request }))
     } else if kind.starts_with(SETTINGS_CALL) {
         let request = parse_settings_request(message)?;
         Some(Command::Settings(SettingsRequest { answer, ..request }))
@@ -1753,6 +1926,8 @@ pub(crate) enum Command {
     Code(CodeRequest),
     /// 「設定」の画面からの依頼。
     Settings(SettingsRequest),
+    /// 会話の取り込みの依頼。
+    Import(ImportRequest),
     Permission {
         agent: String,
         id: String,
@@ -2806,6 +2981,12 @@ mod tests {
             Some(DefinitionDeed::Open { id: None })
         );
         assert_eq!(
+            parse(json!({ "kind": "def_delete", "definition": "d-1" })),
+            Some(DefinitionDeed::Delete {
+                id: "d-1".to_owned()
+            })
+        );
+        assert_eq!(
             parse(json!({ "kind": "def_models", "connection": "claude" })),
             Some(DefinitionDeed::Models {
                 connection: "claude".to_owned(),
@@ -2813,7 +2994,9 @@ mod tests {
             })
         );
         for bad in [
-            json!({ "kind": "def_delete", "definition": "d-1" }),
+            json!({ "kind": "def_delete" }),
+            json!({ "kind": "def_delete", "definition": "../a" }),
+            json!({ "kind": "def_nai", "definition": "d-1" }),
             json!({ "kind": "def_open", "definition": "../d" }),
             json!({ "kind": "def_models", "connection": null }),
         ] {

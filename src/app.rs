@@ -3056,6 +3056,7 @@ pub(crate) struct TanacodeApp {
     phone: phone_channels::PhoneChannels,
     /// スマホで開いている会話の、やることとタスク・入力の候補の材料。
     phone_talk: phone_talk::PhoneTalk,
+    phone_tools: phone_tools::PhoneTools,
     /// スマホの Markdown のプレビューに出す図。
     phone_diagrams: crate::diagram::Diagrams,
     remote_published: f64,
@@ -3299,6 +3300,15 @@ pub(crate) struct TanacodeApp {
     logo: HashMap<u32, egui::TextureHandle>,
     /// 文字のロゴ（assets/logo-text.png。背景は透明）。出す高さ（画面の画素）ごとに 1 枚作ります。
     logo_text: HashMap<u32, egui::TextureHandle>,
+}
+
+/// 取り込む会話の作業フォルダの表示（ホームの下は `~` で始める）。
+fn import_folder(cwd: &Path, home: Option<&Path>) -> String {
+    match home.and_then(|home| cwd.strip_prefix(home).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
+        Some(rest) => format!("~/{}", rest.to_string_lossy()),
+        None => cwd.to_string_lossy().into_owned(),
+    }
 }
 
 impl TanacodeApp {
@@ -3762,6 +3772,7 @@ impl TanacodeApp {
             remote_app: crate::remote_app::AppSide::new(terminals.clone(), browsers.clone()),
             phone: phone_channels::PhoneChannels::default(),
             phone_talk: phone_talk::PhoneTalk::default(),
+            phone_tools: phone_tools::PhoneTools::default(),
             phone_diagrams: crate::diagram::Diagrams::default(),
             remote_published: f64::NEG_INFINITY,
             remote_opened: std::collections::HashSet::new(),
@@ -7626,6 +7637,7 @@ impl TanacodeApp {
     /// 片付けの結果を 1 つ反映します。
     fn worktree_cleanup_done(&mut self, key: &str, outcome: CleanupOutcome) {
         self.cleaning_worktrees.remove(key);
+        self.phone_tools.cleanup_failures.remove(key);
         let result = match outcome {
             CleanupOutcome::Ran(result) => result,
             CleanupOutcome::InUse => {
@@ -7646,16 +7658,20 @@ impl TanacodeApp {
                         .t("worktree_cleanup_locked_reason")
                         .replace("{reason}", &reason)
                 };
+                (self.phone_tools.cleanup_failures).insert(key.to_owned(), reason.clone());
                 self.notify_warning(reason);
             }
             Err(worktree::RemoveError::SubmoduleChanges(paths)) => {
-                self.notify_warning(
-                    self.l
-                        .t("worktree_cleanup_submodules")
-                        .replace("{paths}", &paths.join(", ")),
-                );
+                let reason = self
+                    .l
+                    .t("worktree_cleanup_submodules")
+                    .replace("{paths}", &paths.join(", "));
+                (self.phone_tools.cleanup_failures).insert(key.to_owned(), reason.clone());
+                self.notify_warning(reason);
             }
             Err(error @ worktree::RemoveError::Failed(_)) => {
+                let reason = self.l.t("worktree_cleanup_failed");
+                (self.phone_tools.cleanup_failures).insert(key.to_owned(), reason);
                 self.notify_failure("worktree_cleanup_failed", error);
             }
         }
@@ -25399,6 +25415,7 @@ impl TanacodeApp {
             Command::Memo(request) => self.answer_memo_request(&request),
             Command::Code(request) => self.answer_code_request(&request, now),
             Command::Settings(request) => self.answer_settings_request(&request, now),
+            Command::Import(request) => self.answer_import_request(&request),
             Command::Permission { agent, id, reply } => {
                 let Some(index) = find(&self.agents, &agent) else {
                     return;
@@ -25836,6 +25853,7 @@ impl TanacodeApp {
             for more in [
                 self.queue_for_phone(index),
                 self.phone_talk_head(index),
+                self.phone_tools_head(index),
                 self.phone_code_head(index),
             ] {
                 if let serde_json::Value::Object(more) = more {
@@ -28250,17 +28268,26 @@ impl TanacodeApp {
         }
     }
 
+    /// 世代 `generation` の取り込み（Mac のダイアログか、スマホの画面）。開き直していれば `None`。
+    fn import_dialog_of(&mut self, generation: u64) -> Option<&mut crate::import::ImportDialog> {
+        let phone = self.phone_tools.import.as_mut();
+        self.importing
+            .as_mut()
+            .into_iter()
+            .chain(phone.map(|import| &mut import.dialog))
+            .find(|dialog| dialog.generation == generation)
+    }
+
     /// 開いている窓の接続の候補を、裏の糸で探し始めます（結果は `finish_imports` が受け取る）。
     fn start_import_list(&mut self, generation: u64) {
         let Some(connection) = self
-            .importing
-            .as_ref()
+            .import_dialog_of(generation)
             .map(|dialog| dialog.connection.clone())
         else {
             return;
         };
         let Some(source) = self.import_source(&connection) else {
-            if let Some(dialog) = self.importing.as_mut() {
+            if let Some(dialog) = self.import_dialog_of(generation) {
                 dialog.found = Some(Vec::new());
             }
             return;
@@ -28284,10 +28311,12 @@ impl TanacodeApp {
         })
     }
 
-    /// もう取り込んだ会話なら、断るわけを返します（今のエージェントが続けている会話なら、そのエージェントを選ぶ）。
-    fn refuse_known_import(&mut self, id: &str) -> Option<String> {
+    /// もう取り込んだ会話なら、断るわけを返します（`select` なら、その会話を続けている今のエージェントを Mac の画面で選ぶ）。
+    fn refuse_known_import(&mut self, id: &str, select: bool) -> Option<String> {
         if let Some(index) = self.agent_with_claude_session(id) {
-            self.select_agent(index);
+            if select {
+                self.select_agent(index);
+            }
             return Some(self.l.t("import_already"));
         }
         self.known_claude_sessions()
@@ -28296,11 +28325,11 @@ impl TanacodeApp {
     }
 
     /// 「取り込む」を押した。もう一度重なりを確かめてから、会話を裏で読み始めます。
-    fn begin_import(&mut self, dialog: &mut crate::import::ImportDialog) {
+    fn begin_import(&mut self, dialog: &mut crate::import::ImportDialog, select: bool) {
         let Some(found) = dialog.chosen().cloned() else {
             return;
         };
-        if let Some(reason) = self.refuse_known_import(&found.id) {
+        if let Some(reason) = self.refuse_known_import(&found.id, select) {
             dialog.error = Some(reason);
             return;
         }
@@ -28353,9 +28382,7 @@ impl TanacodeApp {
         while let Ok(event) = self.import_events.1.try_recv() {
             match event {
                 crate::import::ImportEvent::Found { generation, found } => {
-                    if let Some(dialog) = self.importing.as_mut()
-                        && dialog.generation == generation
-                    {
+                    if let Some(dialog) = self.import_dialog_of(generation) {
                         if dialog
                             .selected
                             .as_ref()
@@ -28373,19 +28400,31 @@ impl TanacodeApp {
                     found,
                     result,
                 } => {
+                    // スマホで始めた取り込みでは、Mac の画面で開いている会話を変えない。
+                    let phone = (self.phone_tools.import.as_ref())
+                        .is_some_and(|import| import.dialog.generation == generation);
                     let outcome = match *result {
-                        Ok(imported) => {
-                            self.create_imported_agent(&connection, &channel, &found, imported)
-                        }
+                        Ok(imported) => self.create_imported_agent(
+                            &connection,
+                            &channel,
+                            &found,
+                            imported,
+                            !phone,
+                        ),
                         Err(error) => Err(self.import_error_text(&error)),
                     };
                     // 結果を当てるのは、「取り込む」を押した窓（世代が同じ）だけ。閉じた・開き直した・接続を
                     // 替えたあとに届いた結果は、今の窓には触れず、失敗だけをトーストで知らせる（作れたときは
                     // `create_imported_agent` が知らせている）。
-                    let current = self
-                        .importing
-                        .as_mut()
-                        .filter(|dialog| dialog.generation == generation);
+                    if let (Ok(index), true) = (&outcome, phone) {
+                        let made = Some(self.agents[*index].key.clone());
+                        if let Some(import) = &mut self.phone_tools.import {
+                            import.dialog.reading = false;
+                            import.made = made;
+                        }
+                        continue;
+                    }
+                    let current = self.import_dialog_of(generation);
                     match (outcome, current) {
                         (Ok(_), Some(_)) => self.importing = None,
                         (Ok(_), None) => {}
@@ -28409,8 +28448,9 @@ impl TanacodeApp {
         channel: &str,
         found: &provider::FoundConversation,
         imported: provider::ImportedConversation,
+        select: bool,
     ) -> Result<usize, String> {
-        if let Some(reason) = self.refuse_known_import(&imported.session.id) {
+        if let Some(reason) = self.refuse_known_import(&imported.session.id, select) {
             return Err(reason);
         }
         let Some(channel_index) = self.channel_position(channel) else {
@@ -28461,7 +28501,9 @@ impl TanacodeApp {
         agent.settle_running_tools(LOADED_AT);
         self.invite(channel_index, index);
         self.save_agent(index);
-        self.select_agent(index);
+        if select {
+            self.select_agent(index);
+        }
         self.notify_ok(self.l.t("import_done").replace("{title}", &title));
         if skipped > 0 {
             self.notify_warning(
@@ -28562,14 +28604,7 @@ impl TanacodeApp {
                     .shown()
                     .into_iter()
                     .map(|found| {
-                        let folder = match &home {
-                            Some(home) => match found.cwd.strip_prefix(home) {
-                                Ok(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
-                                Ok(rest) => format!("~/{}", rest.to_string_lossy()),
-                                Err(_) => found.cwd.to_string_lossy().into_owned(),
-                            },
-                            None => found.cwd.to_string_lossy().into_owned(),
-                        };
+                        let folder = import_folder(&found.cwd, home.as_deref());
                         // 投稿の時刻と同じ書き方（今日なら時刻だけ、ほかの日は日付も）。
                         let time = post_clock(found.updated_at, now);
                         (
@@ -28613,7 +28648,7 @@ impl TanacodeApp {
         });
         let close = response.close;
         if response.inner == Some(DialogChoice::Confirm) {
-            self.begin_import(&mut dialog);
+            self.begin_import(&mut dialog, true);
         }
         if connection != dialog.connection {
             let generation = self.next_import_generation();
@@ -61213,6 +61248,232 @@ mod tests {
     }
 
     #[test]
+    fn スマホから既存の会話を取り込んでも_mac_で開いている会話は変わらない() {
+        use serde_json::json;
+        let dir = workspace();
+        let data = tempfile::tempdir().unwrap();
+        let config = data.path().join("claude-config");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let mut app = open_store(dir.path(), data.path());
+        app.settings.connections.push(import_connection(&config));
+        write_import_log(
+            &config,
+            "abc",
+            &[
+                json!({ "type": "user", "cwd": work, "message": { "role": "user", "content": "README を直して" } }),
+            ],
+        );
+        let shown = app.agent().key.clone();
+        let opened = phone_screen(&mut app, json!({ "kind": "import_open" }));
+        assert_eq!(opened["connection"], "claude");
+        // 設定フォルダは送らない
+        assert!(!opened.to_string().contains("claude-config"));
+        settle_import(&mut app, |app| {
+            let import = app.phone_tools.import.as_ref().unwrap();
+            import.dialog.found.is_some()
+        });
+        let list = phone_screen(
+            &mut app,
+            json!({ "kind": "import_list", "query": "readme" }),
+        );
+        assert_eq!(list["rows"][0]["id"], "abc");
+        let none = phone_screen(
+            &mut app,
+            json!({ "kind": "import_list", "query": "無い語" }),
+        );
+        assert_eq!(none["rows"], json!([]));
+        let channel = app.channels[0].id.clone();
+        let take = |app: &mut TanacodeApp, id: &str| {
+            let message = json!({ "kind": "import_take", "conversation": id, "channel": channel });
+            phone_screen(app, message)["state"].clone()
+        };
+        assert_eq!(take(&mut app, "nai"), "gone");
+        assert_eq!(take(&mut app, "abc"), "loading");
+        settle_import(&mut app, |app| {
+            let import = app.phone_tools.import.as_ref().unwrap();
+            !import.dialog.reading
+        });
+        let done = phone_screen(&mut app, json!({ "kind": "import_wait" }));
+        let made = app.agents.last().unwrap().key.clone();
+        assert_eq!(done, json!({ "state": "done", "agent": made }));
+        assert_eq!(app.agent().key, shown);
+        // 2 度は取り込まない
+        assert_eq!(take(&mut app, "abc"), "refused");
+    }
+
+    #[test]
+    fn スマホで_mcp_サーバーのツールとおすすめを操作でき_接続先は送らない() {
+        use serde_json::json;
+        let dir = workspace();
+        let mut app = ollama_app(dir.path());
+        connect_review_prompt(&mut app);
+        let index = app.current();
+        let key = app.agents[index].key.clone();
+        let workspace = app.agents[index].workspace.clone().unwrap();
+        let hub = Arc::new(mcp::McpHub::default());
+        hub.connected_for_test(
+            mcp::load(&workspace).servers[0].clone(),
+            vec![json!({ "name": "create_issue" })],
+        );
+        app.agents[index].mcp = hub;
+        let ask = |app: &mut TanacodeApp, kind: &str, more: serde_json::Value| {
+            let mut message = more;
+            message["kind"] = kind.into();
+            message["agent"] = key.clone().into();
+            phone_screen(app, message)
+        };
+        let value = ask(&mut app, "talk_tools", json!({}));
+        let server = &value["servers"][0];
+        assert_eq!(server["name"], "github");
+        assert_eq!(server["tools"][0]["name"], "create_issue");
+        assert!(server.get("target").is_none());
+        let id = permission::mcp_tool_id("github", "create_issue");
+        let act = |app: &mut TanacodeApp, act: &str, tool: &str, on: bool| {
+            let more = json!({ "server": "github", "act": act, "tool": tool, "on": on });
+            ask(app, "talk_server", more)["state"].clone()
+        };
+        assert_eq!(act(&mut app, "allow", "create_issue", true), "done");
+        assert!(app.settings.always_allow.contains(&id));
+        assert_eq!(act(&mut app, "offer", "create_issue", false), "done");
+        assert!(app.settings.mcp_tools_off.contains(&id));
+        assert_eq!(act(&mut app, "allow", "nai", true), "gone");
+        let builtin = json!({ "name": "web_search", "on": false });
+        assert_eq!(ask(&mut app, "talk_builtin", builtin)["state"], "done");
+        assert!(!app.agents[index].builtins.web_search);
+        // おすすめは、見せた物にだけ答えられる
+        app.agents[index].lsp_recommendation.offer = Some((
+            crate::plugin_cli::LspOffer {
+                id: "pyright-lsp@official".to_owned(),
+                marketplace: "official".to_owned(),
+                description: None,
+                extensions: vec![".py".to_owned()],
+                commands: vec!["pyright-langserver".to_owned()],
+            },
+            workspace.join("a.py"),
+        ));
+        let head = app.phone_tools_head(index);
+        assert_eq!(head["lsp_offer"]["id"], "pyright-lsp@official");
+        let reply = |app: &mut TanacodeApp, id: &str| {
+            let more = json!({ "offer": id, "reply": "never" });
+            ask(app, "talk_offer", more)["state"].clone()
+        };
+        assert_eq!(reply(&mut app, "other@official"), "gone");
+        assert_eq!(reply(&mut app, "pyright-lsp@official"), "done");
+        assert!(
+            app.settings
+                .lsp_recommendation_never
+                .contains("pyright-lsp@official")
+        );
+    }
+
+    #[test]
+    fn スマホで_エージェント定義をファイルから取り込み_画像を付けて_削除できる() {
+        use base64::Engine;
+        use serde_json::json;
+        let dir = workspace();
+        let data = tempfile::tempdir().unwrap();
+        let mut app = open_store(dir.path(), data.path());
+        app.avatars_dir = Some(data.path().join("avatars"));
+        std::fs::create_dir_all(dir.path().join(".claude/agents")).unwrap();
+        std::fs::write(
+            dir.path().join(".claude/agents/tester.md"),
+            "---\nname: tester\ndescription: テスト\n---\nテストを書いてください。\n",
+        )
+        .unwrap();
+        app.channels[0].workspace = Some(dir.path().to_path_buf());
+        let list = phone_definition(&mut app, json!({ "kind": "def_personas" }));
+        let rows = list["rows"].as_array().unwrap();
+        let row = (rows.iter())
+            .find(|row| row["label"].as_str().unwrap().starts_with("tester ("))
+            .unwrap();
+        let form = phone_definition(
+            &mut app,
+            json!({ "kind": "def_persona", "persona": row["id"] }),
+        );
+        assert_eq!(form["definition"]["name"], "tester");
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(32, 32)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let picture = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
+        let picture = phone_definition(&mut app, json!({ "kind": "def_picture", "data": picture }));
+        assert_eq!(picture["state"], "done", "{picture}");
+        let save = |app: &mut TanacodeApp, icon: &serde_json::Value| {
+            let given = &form["definition"];
+            phone_definition(
+                app,
+                json!({
+                    "kind": "def_save", "definition": given["id"], "version": null,
+                    "name": "tester", "icon": icon, "prompt": given["prompt"],
+                    "connection": null, "model": null, "effort": null, "context_size": null,
+                }),
+            )
+        };
+        // 取り込んでいない画像の名前は受けない
+        let other = json!("image:other.png");
+        assert_eq!(save(&mut app, &other)["state"], "refused");
+        assert_eq!(save(&mut app, &picture["icon"])["state"], "saved");
+        let id = form["definition"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            app.template(&id).unwrap().icon.as_deref(),
+            picture["icon"].as_str()
+        );
+        let delete = json!({ "kind": "def_delete", "definition": id });
+        assert_eq!(phone_definition(&mut app, delete.clone())["state"], "done");
+        assert!(app.template(&id).is_none());
+        assert_eq!(phone_definition(&mut app, delete)["state"], "gone");
+    }
+
+    #[test]
+    fn スマホで_アーカイブしたエージェントの_worktree_を削除できる() {
+        use serde_json::json;
+        if !worktree::tests::git_available() {
+            return;
+        }
+        let dir = workspace();
+        let data = tempfile::tempdir().unwrap();
+        worktree::tests::init_repo(dir.path());
+        let mut app = open_store(dir.path(), data.path());
+        app.invite_new_agent(0, None, Some("coder".to_owned()));
+        let wait = |app: &mut TanacodeApp| {
+            for _ in 0..200 {
+                app.finish_worktree_prepares();
+                app.finish_worktree_cleanups();
+                if app.preparing_worktrees.is_empty() && app.cleaning_worktrees.is_empty() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            panic!("worktree の処理が終わらない");
+        };
+        wait(&mut app);
+        let key = app.agents[1].key.clone();
+        let path = app.agents[1].workspace.clone().unwrap();
+        app.archive_agent_with_undo(1, ArchiveCause::Archive);
+        let place = format!("channel:{}", app.channels[0].id);
+        let ask = |app: &mut TanacodeApp, kind: &str| {
+            phone_screen(app, json!({ "kind": kind, "agent": place, "member": key }))
+        };
+        assert_eq!(
+            ask(&mut app, "member_archived")["agents"][0]["worktree"],
+            true
+        );
+        assert_eq!(ask(&mut app, "member_worktree")["state"], "done");
+        assert_eq!(
+            ask(&mut app, "member_archived")["agents"][0]["cleaning"],
+            true
+        );
+        wait(&mut app);
+        assert!(!path.exists());
+        assert_eq!(
+            ask(&mut app, "member_archived")["agents"][0]["worktree"],
+            false
+        );
+        assert_eq!(ask(&mut app, "member_worktree")["state"], "gone");
+    }
+
+    #[test]
     fn スマホの会話にやることとタスクが出て_タスクを停止できる() {
         use crate::background::JobState;
         use serde_json::json;
@@ -65617,7 +65878,7 @@ mod tests {
         // 選んで取り込む（読むのは裏）
         let mut dialog = app.importing.take().unwrap();
         dialog.selected = Some("abc".to_owned());
-        app.begin_import(&mut dialog);
+        app.begin_import(&mut dialog, true);
         assert!(dialog.reading);
         app.importing = Some(dialog);
         settle_import(&mut app, |app| app.importing.is_none());
@@ -65681,7 +65942,7 @@ mod tests {
             .unwrap();
         let count = app.agents.len();
         assert!(
-            app.create_imported_agent("claude", &channel, &found, imported)
+            app.create_imported_agent("claude", &channel, &found, imported, true)
                 .is_err()
         );
         assert_eq!(app.agents.len(), count);
@@ -65778,7 +66039,7 @@ mod tests {
         // 1 つ目の窓で「取り込む」を押し、結果が届く前に窓を開き直す
         let mut first = app.importing.take().unwrap();
         first.selected = Some("abc".to_owned());
-        app.begin_import(&mut first);
+        app.begin_import(&mut first, true);
         app.open_import();
         let second = app.importing.as_ref().unwrap().generation;
         assert_ne!(second, first.generation);
@@ -65818,7 +66079,7 @@ mod tests {
         let count = app.agents.len();
         let mut dialog = app.importing.take().unwrap();
         dialog.selected = Some("moved".to_owned());
-        app.begin_import(&mut dialog);
+        app.begin_import(&mut dialog, true);
         app.importing = Some(dialog);
         settle_import(&mut app, |app| !app.importing.as_ref().unwrap().reading);
         let dialog = app.importing.as_ref().unwrap();
@@ -69516,6 +69777,8 @@ mod phone_definitions;
 
 #[path = "phone_code.rs"]
 mod phone_code;
+#[path = "phone_import.rs"]
+mod phone_import;
 /// スマホの「自分」の画面。
 #[path = "phone_me.rs"]
 mod phone_me;
@@ -69523,6 +69786,8 @@ mod phone_me;
 mod phone_memo;
 #[path = "phone_settings.rs"]
 mod phone_settings;
+#[path = "phone_tools.rs"]
+mod phone_tools;
 
 /// スマホの、エージェントとの会話の操作。
 #[path = "phone_talk.rs"]

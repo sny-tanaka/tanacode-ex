@@ -73,7 +73,8 @@ TARGET="$CACHE/live/target"
 # 前回のビルド結果を使う準備をする。コンパイラなどが前回と違うときは削除し、最初からビルドする。Cargo.toml と
 # Cargo.lock の変更は、cargo が見分けて、変わったライブラリだけをビルドし直す。
 prepare_cache() {
-  KEY="$(as_ci sh -c 'cd && rustc -vV && xcrun clang --version && xcrun --show-sdk-version && cmake --version')" ||
+  # --sdk を省くと、Xcode を使う Mac でも Command Line Tools の SDK が選ばれ、バージョンの取得に失敗することがある。
+  KEY="$(as_ci sh -c 'cd && rustc -vV && xcrun clang --version && xcrun --sdk macosx --show-sdk-version && cmake --version')" ||
     stop 'コンパイラのバージョンを確かめられませんでした'
   # cp -c は APFS の複製。ディスクを二重に使わない。-p で更新時刻も保つ（cargo が変更の有無を見るため）。
   as_ci sh -c 'mkdir -p "$1" && cd "$1" && rm -rf live || exit 1

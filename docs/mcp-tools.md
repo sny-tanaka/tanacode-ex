@@ -14,20 +14,20 @@ tanacode-ex が自分で立てる MCP サーバーと、そこで出すツール
 | 項目 | 内容 |
 |---|---|
 | サーバー名 | `tanacode`（`SERVER_NAME`。アプリ名の tanacode-ex ではありません） |
-| `serverInfo` | `name: "tanacode-ex"`、`version` は Cargo のパッケージの版 |
+| `serverInfo` | `name: "tanacode-ex"`、`version` は Cargo のパッケージのバージョン |
 | モデルから見える名前 | `mcp__tanacode__<ツール名>`（例: `mcp__tanacode__read_workspace_file`） |
 | つなぎ方 | Streamable HTTP。`127.0.0.1` の空いているポートの `/mcp` に POST。応答は JSON、`tools/call` だけ SSE |
 | 認証 | 起動のたびに作る合言葉（Bearer トークン）。合言葉の無い依頼は 401、`Origin` の付いた依頼（ブラウザーから）は 403 |
 | 応える method | `initialize`、`ping`、`tools/list`、`tools/call`。ほかは `Method not found`（resources や prompts は出しません）。GET（サーバーからの通知用）は用意していません |
-| MCP の版 | `2025-06-18`、`2025-11-25`、`2025-03-26`、`2024-11-05`。相手が求めた版がこの中に無ければ `2025-06-18` で応えます |
+| MCP のバージョン | `2025-06-18`、`2025-11-25`、`2025-03-26`、`2024-11-05`。相手が求めたバージョンがこの中に無ければ `2025-06-18` で応えます |
 | 動いている間 | CLI が動いている間だけ。立ち上げたままの CLI（親の会話）では閉じるまで動き、ツールの呼び出しは依頼の間だけ Runtime に渡します。子エージェントなど 1 回で終わる CLI では、依頼が終わると止まります |
 
 ### 使う接続
 
 自分でエージェントのループを回す接続（`ProviderKind::uses_cli` が真のもの）だけが、このサーバーを使います。
 
-- **Claude Code**: CLI を起こすたびに一時フォルダー（自分だけが読める）に `mcp.json` を書き、`--strict-mcp-config --mcp-config` でこのサーバーだけをつなぎます。`--allowedTools "mcp__tanacode__*"`（Web 検索を許すエージェントでは `WebSearch` も）で、CLI 側では確認なしに通します。CLI の組み込みのツールの確認を受ける口（`/hook` と、モデルには見せない `approve_cli_mcp_tool`）も出します（[architecture.md](architecture.md) の「CLI の組み込みのツール」）。接続で「Claude Code の側の MCP サーバーも使う」を入れたときは `--strict-mcp-config` を外し、CLI の側の MCP のツールも同じ口で確認します。
-- **Codex**: `mcp_servers.tanacode.url`・`bearer_token_env_var`・`default_tools_approval_mode = "approve"`・`required = true` を、`thread/start`・`thread/resume` の設定（app-server を使えない版では `-c`）で渡します。
+- **Claude Code**: CLI を起こすたびに一時フォルダー（自分だけが読める）に `mcp.json` を書き、`--strict-mcp-config --mcp-config` でこのサーバーだけをつなぎます。`--allowedTools "mcp__tanacode__*"`（Web 検索を許すエージェントでは `WebSearch` も）で、CLI 側では確認なしに通します。CLI の組み込みのツールの確認を受ける口（`/hook` と、モデルには見せない `approve_cli_mcp_tool`）も出します（[architecture.md](architecture.md) の「CLI の組み込みのツール」）。接続で「Claude Code に登録した MCP サーバーも使う」を入れたときは `--strict-mcp-config` を外し、CLI の側の MCP のツールも同じ口で確認します。
+- **Codex**: `mcp_servers.tanacode.url`・`bearer_token_env_var`・`default_tools_approval_mode = "approve"`・`required = true` を、`thread/start`・`thread/resume` の設定（app-server を使えないバージョンでは `-c`）で渡します。
 
 ### CLI の組み込みに任せるツール
 
@@ -59,8 +59,8 @@ OpenAI・Gemini・Ollama・OpenAI 互換 API の接続は、同じツールの�
 - **親**（利用者の依頼を直接受けたエージェント）は、下の表のすべての群を、条件に合えば受け取ります。**子エージェント**（`delegate_task` やワークフローで動くもの）は「ワークスペース」（`delegate_task` は無し）・「スキルと言語サーバー」・「MCP」（設定を変える 5 つは無し）の群だけです。
 - 人格の定義で使えるツールを決めていれば（`ToolPolicy`）、それに合わないものは外します。ただしチャンネルの群・チャンネルマスターの群（`answer_member_permission`・`answer_member_question` を除く）・アプリの設定の群（`get_app_update`・`restart_app` を除く）・ほかのエージェントを読む群・メモの群・チャンネルのメモの群は、いつも使えます。
 - 最適化圧縮の引き継ぎの間は、メモとチャンネルのメモの群だけになります。
-- 内蔵ブラウザ・ターミナル・ウォークスルーの群は、設定の「権限」の「エージェントに渡すツール」で外せます（`src/tool_groups.rs`。tanacode の「MCP の設定」のサーバーごとの入り・切りにあたる）。外した群は、ツールの定義もシステムプロンプトの説明も渡さず、呼ばれても断ります。アプリ全体で 1 つの設定で、次の依頼から効きます。
-- ワークスペースの外部 MCP サーバーのツール（`mcp__<サーバー>__<ツール>`）も同じ一覧に並ぶので、Claude Code・Codex からは `mcp__tanacode__mcp__<サーバー>__<ツール>` として見えます。実行は外部 MCP のツールとして、毎回判定に回し、判定が許せば利用者に聞かずに動きます（「このセッションでは聞かない」と「常に許可」はツールごとで、選んだ物は判定もしません）。
+- 内蔵ブラウザ・ターミナル・ウォークスルーの群は、設定の「権限」の「エージェントが使えるツール」で外せます（`src/tool_groups.rs`。tanacode の「MCP の設定」のサーバーごとの入り・切りにあたる）。外した群は、ツールの定義もシステムプロンプトの説明も渡さず、呼ばれても断ります。アプリ全体で 1 つの設定で、次の依頼から効きます。
+- ワークスペースの外部 MCP サーバーのツール（`mcp__<サーバー>__<ツール>`）も同じ一覧に並ぶので、Claude Code・Codex からは `mcp__tanacode__mcp__<サーバー>__<ツール>` として見えます。実行は外部 MCP のツールとして、毎回判定に回し、判定が許せば利用者に聞かずに動きます（「このセッションでは確認しない」と「常に許可」はツールごとで、選んだ物は判定もしません）。
 
 | 群 | 渡す条件 |
 |---|---|
@@ -82,7 +82,7 @@ OpenAI・Gemini・Ollama・OpenAI 互換 API の接続は、同じツールの�
 | ステータス | 親で、人のステータスがあるとき |
 | ワークフロー | 親で、ワークフローの置き場があるとき |
 
-下の表の「確認」は、確認が要るかです。どのエージェントも auto で動き（権限のモードとプランモードはありません）、確認の要る物は、1 段目の表（`src/delegation.rs`）で明らかに安全なら聞かずに通し、ほかはチャンネルのメンバーならチャンネルマスターが、ほかのエージェントなら判定役が答え、決めきれない物を人に聞きます（[architecture.md](architecture.md) の「チャンネルマスターが確認に答える」）。「毎回」は「このセッションでは聞かない」を選べず、毎回確かめます。ただし、設定の「確認なしで通すツール」に入れたターミナル（`type_in_terminal`）・内蔵ブラウザの確認・PR へのコメント（`post_walkthrough`）は、「毎回」でも判定せずに通します。引数の `*` は必須です。
+下の表の「確認」は、確認が必要かどうかを示します。どのエージェントも auto で動き（権限のモードとプランモードはありません）、確認が必要なものは、1 段目の表（`src/delegation.rs`）で明らかに安全なら聞かずに通し、ほかはチャンネルのメンバーならチャンネルマスターが、ほかのエージェントなら判定役が答え、決めきれない物を人に聞きます（[architecture.md](architecture.md) の「チャンネルマスターが確認に答える」）。「毎回」は「このセッションでは確認しない」を選べず、毎回確かめます。ただし、設定の「確認せずに許可するツール」に入れたターミナル（`type_in_terminal`）・内蔵ブラウザの確認・PR へのコメント（`post_walkthrough`）は、「毎回」でも判定せずに通します。引数の `*` は必須です。
 
 作業フォルダと追加フォルダの外のファイルは、「なし」の読むツールでも、大事な場所（`~/.ssh`・資格情報・`.env` など）とネットワークの場所なら判定に回します。外に書くときは、いつも判定に回します。
 
@@ -94,11 +94,11 @@ OpenAI・Gemini・Ollama・OpenAI 互換 API の接続は、同じツールの�
 | `read_workspace_file` | ファイルを読む。テキストは既定で 2000 行まで。画像は結果に添える（大きな画像は縮めて）。PDF は選んだページの文字を返し（1 回に 20 ページまで）、選んだページだけの PDF（Gemini・OpenAI）か、ページの画像（ほかの接続。この MCP サーバーでは `image`。1 回に 5 ページまで）を添える。ノートブックはセルと出力を返し、画像の出力も添える | `path*`、`offset`、`limit`、`pages` | なし |
 | `find_workspace_files` | glob でファイルを探す。`.gitignore` のものは除く | `pattern*`、`path` | なし |
 | `search_workspace` | 正規表現で中身を検索し、`path:line: text` で返す | `pattern*`、`path`、`glob`、`case_insensitive` | なし |
-| `write_workspace_file` | ファイルを作る、または中身を丸ごと置き換える | `path*`、`content*` | あり（作業フォルダ・追加フォルダの中で機微なパスでなければ表で通す。「このセッションでは聞かない」は選べない） |
+| `write_workspace_file` | ファイルを作る、または中身を丸ごと置き換える | `path*`、`content*` | あり（作業フォルダ・追加フォルダの中で機微なパスでなければ表で通す。「このセッションでは確認しない」は選べない） |
 | `edit_workspace_file` | ファイルの中の文字列をそのまま置き換える | `path*`、`old_string*`、`new_string*`、`replace_all` | あり（同上） |
 | `notebook_edit` | ノートブック（`.ipynb`）のセルを置き換える・足す・消す。Jupyter と同じ形（字下げ 1）で書く | `path*`、`cell_id`、`new_source`、`cell_type`、`edit_mode` | あり（編集と同じ。確認にはセルの前後の中身を出す） |
 | `run_command` | ワークスペースでシェルのコマンドを実行する。既定 120 秒、最大 600 秒 | `command*`、`description`、`timeout_seconds`、`run_in_background` | あり（このセッションで同じコマンドを許していればなし） |
-| `web_fetch` | URL のページを読む。HTML は Markdown にし、長いページは区切って返す。別のホストへの転送と、https から http へ下がる転送は追わずに転送先を返す | `url*`、`offset`、`max_chars` | この Mac の外の先はあり（許す単位はホスト名だけ。利用者が同じホストを「このセッションでは聞かない」にしているか、使っているスキルの `allowed-tools` に当たればなし） |
+| `web_fetch` | URL のページを読む。HTML は Markdown にし、長いページは区切って返す。別のホストへの転送と、https から http へ下がる転送は追わずに転送先を返す | `url*`、`offset`、`max_chars` | この Mac の外の先はあり（許す単位はホスト名だけ。利用者が同じホストを「このセッションでは確認しない」にしているか、使っているスキルの `allowed-tools` に当たればなし） |
 | `delegate_task` | 別の接続とモデルの子エージェントに仕事を任せる | `connectionId*`、`model*`、`task*` | 毎回 |
 
 ## スキルと言語サーバー
@@ -155,34 +155,34 @@ OpenAI・Gemini・Ollama・OpenAI 互換 API の接続は、同じツールの�
 | ツール | すること | 主な引数 | 確認 |
 |---|---|---|---|
 | `create_agent` | エージェントを作ってチャンネルに入れる（git なら専用の worktree とブランチ） | `name`、`persona`、`template` | なし |
-| `archive_agent` | 要らなくなったエージェントをアーカイブする | `name*` | なし |
+| `archive_agent` | 不要になったエージェントをアーカイブする | `name*` | なし |
 | `answer_member_permission` | メンバーの確認に、利用者の代わりに答える（許す・断る・利用者に回す） | `id*`、`decision*`、`reason*` | なし |
 | `answer_member_question` | メンバーの質問に、利用者の代わりに答える（答える・利用者に回す） | `id*`、`decision*`、`reason*`、`answers` | なし |
 
 ## アプリの設定
 
-チャンネルマスターに、tanacode-ex そのものの設定を読んだり変えたりさせるツールです（`src/config_tools.rs`）。利用者が「Codex もつないで」「レビュー用のテンプレを作って」のように頼んだときに使います。
+チャンネルマスターに、tanacode-ex そのものの設定を読んだり変えたりさせるツールです（`src/config_tools.rs`）。利用者が「Codex もつないで」「レビュー用のエージェント定義を作って」のように頼んだときに使います。
 
 - 読む 4 つは確認なしで答えます。秘密（API キーなど）はどこにも出しません。接続は「キーあり」「ログイン済み」などの状態だけを返します。
-- 変える 9 つ（`restart_app` も）は、まず画面が中身を確かめて「何をどう変えるか」の文（項目ごとに前 → 後）を作り、その文を毎回、判定役に回します（`PermissionDetail::Setting`）。**判定役が許せば、利用者に聞かずに変えます。** 判定役が決めきれないときなどは、確認のカード（チャンネルで頼まれた作業なら、きっかけの投稿のスレッドに出ます）で利用者に見せ、許されたら、同じ引数での呼び直しで 1 回だけ変えます。確認のあとに設定が変わって文が違えば、変えずに断ります。「このセッションでは聞かない」は選べません。
+- 変える 9 つ（`restart_app` も）は、まず画面が中身を確かめて「何をどう変えるか」の文（項目ごとに前 → 後）を作り、その文を毎回、判定役に回します（`PermissionDetail::Setting`）。**判定役が許せば、利用者に聞かずに変えます。** 判定役が決めきれないときなどは、確認のカード（チャンネルで頼まれた作業なら、きっかけの投稿のスレッドに出ます）で利用者に見せ、許されたら、同じ引数での呼び直しで 1 回だけ変えます。確認のあとに設定が変わって文が違えば、変えずに断ります。「このセッションでは確認しない」は選べません。
 - 秘密は受け取りません。引数の名前に key・token・password・secret・credential を含むものは、値を返さずに断ります。`add_connection` は接続の枠を作るだけで、作ると設定の窓の「接続」を開き、利用者がそこで API キーを入れる（キーチェーンに保存）か、CLI のログインのボタンでログインします。
 - 変えないもの: 確認なしで通すツール（「常に許可」）、遠隔操作、1Password のリンク、CLI の場所、自分の名前とアイコン、自作のスタンプ。エージェント自身の確認の重さや外からの入り口に関わるか、利用者の持ち物なので、`get_app_settings` で読むだけにして、利用者が設定の画面で変えます。
 
 | ツール | すること | 主な引数 | 確認 |
 |---|---|---|---|
-| `list_templates` | エージェントのテンプレ（画面では「エージェント」）を並べる。`name` でその指示を全文読む | `name` | なし |
+| `list_templates` | エージェント定義（ツールの名前では template）を並べる。`name` でその指示を全文読む | `name` | なし |
 | `list_connections` | 接続（名前・ID・種類・設定フォルダ・準備できているか・モデルの一覧）と既定を並べる | なし | なし |
 | `get_app_settings` | アプリ全体の設定（変えられるものと、読むだけのもの）を返す | なし | なし |
-| `get_app_update` | アプリの版と、新しい版を入れられるかを返す | なし | なし |
-| `create_template` | テンプレを作る | `name*`、`instructions`、`persona`、`connection`、`model`、`context_size`、`web_search`、`image_generation` | 毎回 |
-| `update_template` | テンプレを直す（作ったエージェントは変わらない） | `name*`、`new_name`、ほかは `create_template` と同じ | 毎回 |
-| `delete_template` | テンプレを消す（作ったエージェントは残る） | `name*` | 毎回 |
+| `get_app_update` | アプリのバージョンと、新しいバージョンを入れられるかを返す | なし | なし |
+| `create_template` | エージェント定義を作る | `name*`、`instructions`、`persona`、`connection`、`model`、`context_size`、`web_search`、`image_generation` | 毎回 |
+| `update_template` | エージェント定義を直す（作ったエージェントは変わらない） | `name*`、`new_name`、ほかは `create_template` と同じ | 毎回 |
+| `delete_template` | エージェント定義を消す（作ったエージェントは残る） | `name*` | 毎回 |
 | `add_connection` | 接続の枠を足し、設定の窓を開く。同じ設定フォルダの Claude Code と、2 つ目の Codex は断る | `kind*`、`name`、`base_url`、`claude_dir` | 毎回 |
 | `update_connection` | 接続の名前・接続先・設定フォルダを直す | `connection*`、`name`、`base_url`、`claude_dir` | 毎回 |
 | `remove_connection` | 接続を消す（キーも消え、使っていたエージェントは既定に戻る）。その接続で作業中のメンバーがいれば断る | `connection*` | 毎回 |
 | `update_app_settings` | 既定の接続・モデル・エフォート、自動の最適化圧縮、コンテキストの上限、通知、言語を変える | `default_connection`、`default_model`、`default_effort`、`auto_compact`、`context_window`、`notifications`、`plain_notices`、`language` | 毎回 |
 | `configure_agent` | 自分のチャンネルのエージェントの接続とモデル・コンテキストの大きさ・各社の側のツールを変える（作業中のエージェントと自分は断る） | `name*`、`connection`、`model`、`context_size`、`web_search`、`image_generation` | 毎回 |
-| `restart_app` | 作業中のエージェントを区切りで止めて、アプリを起動し直す。新しい版があれば入れ替える | なし | 毎回 |
+| `restart_app` | 作業中のエージェントを区切りで止めて、アプリを起動し直す。新しいバージョンがあれば入れ替える | なし | 毎回 |
 
 `connection` は接続の名前・ID・種類（その種類が 1 つだけのとき）で指定し、`default` で既定に従います。モデルは、接続のモデルの一覧が読めていればその中から選ばせます。`context_size`・`context_window` は 1000 以上のトークン数か、0 で自動に戻します。
 
@@ -208,7 +208,7 @@ OpenAI・Gemini・Ollama・OpenAI 互換 API の接続は、同じツールの�
 | `channel_memo_add` | カードを足す（覚えておくことは足すか閉じるだけ） | `section*`、`cards*` | なし |
 | `channel_memo_update` | カードの題・本文・担当・スレッドを書き直す（覚えておくことと進み具合は不可） | `section*`、`number*`、`title`、`body`、`assignee`、`thread` | なし |
 | `channel_memo_check` | 残り・あなたに頼むことにチェックを付ける・外す | `section*`、`numbers*`、`done`、`note` | なし |
-| `channel_memo_close` | カードを閉じる（覚えておくことは取り下げか決着と理由が要る） | `section*`、`numbers*`、`as`、`reason` | なし |
+| `channel_memo_close` | カードを閉じる（覚えておくことは取り下げか決着と理由が必要） | `section*`、`numbers*`、`as`、`reason` | なし |
 | `channel_memo_progress` | 自分の進み具合のカードを書く（1 エージェント 1 枚、`done` で外す） | `title`、`body`、`thread`、`done` | なし |
 
 ## 質問・報告・ファイル

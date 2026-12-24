@@ -68,7 +68,7 @@ fn is_id(text: &str) -> bool {
 pub(crate) fn parse_item_ref(input: &str) -> Result<ItemRef, String> {
     let text = input.trim();
     let rest = text.strip_prefix("https://").ok_or(
-        "1Password のアイテムのリンク（アイテムの「プライベートリンクをコピー」: https://start.1password.com/open/i?...）を渡してください。",
+        "1Password のアイテムのリンク（アイテムの「プライベートリンクをコピー」: https://start.1password.com/open/i?...）を指定してください。",
     )?;
     let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
     let host = host.to_ascii_lowercase();
@@ -96,7 +96,7 @@ pub(crate) fn parse_item_ref(input: &str) -> Result<ItemRef, String> {
         .iter()
         .all(|id| is_id(id))
     {
-        return Err("1Password のアイテムのリンクに、アカウント・保管庫・アイテムの ID が無いか、形が違います。".to_owned());
+        return Err("1Password のアイテムのリンクに、アカウント・保管庫・アイテムの ID がないか、形式が正しくありません。".to_owned());
     }
     Ok(item)
 }
@@ -147,7 +147,7 @@ pub(crate) fn login_from_item(item: &Value) -> Login {
                     error: code.is_none().then(|| {
                         content["errorMessage"]
                             .as_str()
-                            .unwrap_or("コードを求められませんでした")
+                            .unwrap_or("コードを取得できませんでした")
                             .to_owned()
                     }),
                 };
@@ -217,28 +217,28 @@ pub(crate) fn find_field<'a>(login: &'a Login, name: &str) -> Result<&'a Field, 
     };
     match found.as_slice() {
         [] => Err(format!(
-            "1Password のアイテム「{}」に {name} という欄はありません（欄: {}）。何も入れていません。",
+            "1Password のアイテム「{}」に {name} という欄はありません（欄: {}）。何も入力していません。",
             login.title,
             names()
         )),
         [field] => {
             if field.kind == Kind::Otp && field.value.is_none() {
                 return Err(format!(
-                    "1Password がアイテム「{}」のワンタイムパスワードを求められませんでした（{}）。何も入れていません。",
+                    "1Password がアイテム「{}」のワンタイムパスワードを取得できませんでした（{}）。何も入力していません。",
                     login.title,
                     field.error.as_deref().unwrap_or("")
                 ));
             }
             if field.value.is_none() {
                 return Err(format!(
-                    "1Password のアイテム「{}」の {name} は空です。何も入れていません。",
+                    "1Password のアイテム「{}」の {name} は空です。何も入力していません。",
                     login.title
                 ));
             }
             Ok(field)
         }
         _ => Err(format!(
-            "1Password のアイテム「{}」に {name} という欄がいくつもあります。「セクション/欄」の形で 1 つを選んでください（欄: {}）。何も入れていません。",
+            "1Password のアイテム「{}」に {name} という欄が複数あります。「セクション/欄」の形式で 1 つを指定してください（欄: {}）。何も入力していません。",
             login.title,
             names()
         )),
@@ -254,13 +254,13 @@ pub(crate) fn one_time_password(login: &Login) -> Result<String, String> {
         .or_else(|| login.fields.iter().find(|f| f.kind == Kind::Otp))
         .ok_or_else(|| {
             format!(
-                "1Password のアイテム「{}」にワンタイムパスワードはありません。何も入れていません。",
+                "1Password のアイテム「{}」にワンタイムパスワードはありません。何も入力していません。",
                 login.title
             )
         })?;
     otp.value.clone().ok_or_else(|| {
         format!(
-            "1Password がアイテム「{}」のワンタイムパスワードを求められませんでした（{}）。何も入れていません。",
+            "1Password がアイテム「{}」のワンタイムパスワードを取得できませんでした（{}）。何も入力していません。",
             login.title,
             otp.error.as_deref().unwrap_or("")
         )
@@ -407,22 +407,22 @@ pub(crate) fn failure(text: &str) -> String {
     let lower = text.to_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| lower.contains(w));
     if has(&["desktop application not found", "could not load"]) {
-        return "1Password アプリが見つかりません（/Applications に入っていないか、連携のライブラリを読み込めませんでした）。利用者に、Mac 用の 1Password アプリを入れるよう頼んでください。".to_owned();
+        return "1Password アプリが見つかりません（/Applications に入っていないか、連携のライブラリを読み込めませんでした）。ユーザーに、Mac 用の 1Password アプリをインストールするよう依頼してください。".to_owned();
     }
     if is_denied(&lower) {
-        return "利用者が 1Password の承認をしなかったので、何も入れていません。利用者に頼まれない限り、やり直さないでください。".to_owned();
+        return "ユーザーが 1Password で承認しなかったため、何も入力していません。ユーザーから依頼されない限り、再試行しないでください。".to_owned();
     }
     if has(&["channel is closed", "dropped", "not enabled", "connect"]) {
-        return "1Password アプリにつながりませんでした。利用者に、1Password アプリを開いてロックを外し、設定 → 開発者 の「1Password SDKs と連携」をオンにするよう頼んでください。".to_owned();
+        return "1Password アプリに接続できませんでした。ユーザーに、1Password アプリを開いてロックを解除し、設定 → 開発者 の「1Password SDKs と連携」をオンにするよう依頼してください。".to_owned();
     }
     if lower.contains("locked") {
-        return "1Password アプリがロックされています。利用者にロックを外してもらってから、やり直してください。".to_owned();
+        return "1Password アプリがロックされています。ユーザーにロックを解除してもらってから、もう一度お試しください。".to_owned();
     }
     if lower.contains("account") && has(&["not found", "no account", "unknown"]) {
-        return "リンクの 1Password のアカウントが、1Password アプリに見つかりません（利用者がそのアカウントにサインインしていないのかもしれません）。".to_owned();
+        return "リンクの 1Password のアカウントが、1Password アプリに見つかりません（ユーザーがそのアカウントにサインインしていない可能性があります）。".to_owned();
     }
     if has(&["not found", "no item", "invalid"]) {
-        return "1Password のアイテムが見つかりません（リンクを確かめるか、利用者に正しいアイテムを聞いてください）。".to_owned();
+        return "1Password のアイテムが見つかりません（リンクを確認するか、ユーザーに正しいアイテムを確認してください）。".to_owned();
     }
     let first: String = text
         .lines()
@@ -432,7 +432,7 @@ pub(crate) fn failure(text: &str) -> String {
         .chars()
         .take(200)
         .collect();
-    format!("1Password がアイテムを読めませんでした: {first}")
+    format!("1Password がアイテムを読み込めませんでした: {first}")
 }
 
 fn is_denied(lower: &str) -> bool {
@@ -495,7 +495,8 @@ impl Desktop {
             "parameters": { "vault_id": item.vault, "item_id": item.item }
         } } });
         let answer = library.call(&item.account, "invoke", &invoke.to_string())?;
-        serde_json::from_str(&answer).map_err(|_| "1Password の答えを読めませんでした。".to_owned())
+        serde_json::from_str(&answer)
+            .map_err(|_| "1Password の応答を読み取れませんでした。".to_owned())
     }
 }
 
@@ -736,7 +737,7 @@ pub(crate) mod tests {
 
     #[test]
     fn 失敗の文には訳を書き_元の文は_1_行だけ添える() {
-        assert!(failure("User denied the request").contains("承認をしなかった"));
+        assert!(failure("User denied the request").contains("承認しなかった"));
         assert!(failure("desktop app connection channel is closed").contains("SDKs と連携"));
         assert!(failure("weird\nsecond line").ends_with("weird"));
     }

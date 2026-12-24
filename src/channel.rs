@@ -1502,7 +1502,7 @@ pub(crate) fn mention_matches(names: &[String], partial: &str) -> Vec<usize> {
 /// 書き手 `by` の投稿か（直す・消すのは書き手だけ）。
 fn own(post: &Post, by: &Member) -> Result<(), String> {
     if &post.author != by {
-        return Err("自分の投稿だけを直したり消したりできます。".to_owned());
+        return Err("自分の投稿だけを編集・削除できます。".to_owned());
     }
     Ok(())
 }

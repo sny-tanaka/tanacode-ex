@@ -66,7 +66,7 @@ const MAX_PUMP_DELAY: Duration = Duration::from_millis(1000 / 30);
 const CREATE_TIMEOUT: Duration = Duration::from_secs(15);
 /// CEF をまだ始めていない（か、終えている途中の）ときのわけ（エージェントのブラウザのツールに返す。アプリの中だけの
 /// ページは `PageError::NotReady` を返し、画面が言語ごとの文言で出す）。
-const NOT_READY: &str = "内蔵ブラウザの準備がまだできていません。";
+const NOT_READY: &str = "内蔵ブラウザの準備ができていません。";
 /// 見ていないタブのビューを置く x（窓の左の外）。
 const PARKED_X: f64 = -20000.0;
 
@@ -88,11 +88,11 @@ static QUITTING: AtomicBool = AtomicBool::new(false);
 /// - CEF の .framework を読み込み、NSApplication に CEF が求める印（`CrAppControlProtocol`）を足す。
 pub(crate) fn prepare() {
     if let Err(error) = reserve_pipe() {
-        fail(format!("CDP のパイプを用意できませんでした: {error}"));
+        fail(format!("CDP のパイプを準備できませんでした: {error}"));
         return;
     }
     let Ok(exe) = std::env::current_exe() else {
-        fail("アプリの場所が分かりません。".to_owned());
+        fail("アプリの場所を特定できません。".to_owned());
         return;
     };
     let loader = cef::library_loader::LibraryLoader::new(&exe, false);
@@ -216,22 +216,22 @@ pub(crate) fn start(parent: *mut std::ffi::c_void, data: Option<&Path>) {
         return;
     }
     if MainThreadMarker::new().is_none() {
-        fail("CEF はメインスレッドで始める必要があります。".to_owned());
+        fail("CEF はメインスレッドで起動する必要があります。".to_owned());
         return;
     }
     // SAFETY: eframe（winit）の窓の contentView。窓はアプリが終わるまである。
     let Some(parent) = (unsafe { Retained::retain(parent.cast::<NSView>()) }) else {
-        fail("ブラウザを置く窓が見つかりません。".to_owned());
+        fail("ブラウザを表示するウインドウが見つかりません。".to_owned());
         return;
     };
     let Some(data) = data else {
-        fail("ブラウザのプロファイルを置くフォルダがありません。".to_owned());
+        fail("ブラウザのプロファイルを保存するフォルダがありません。".to_owned());
         return;
     };
     let root = data.join("browser-cef");
     if let Err(error) = std::fs::create_dir_all(&root) {
         fail(format!(
-            "ブラウザのプロファイルのフォルダを作れませんでした: {error}"
+            "ブラウザのプロファイルのフォルダを作成できませんでした: {error}"
         ));
         return;
     }
@@ -254,7 +254,7 @@ pub(crate) fn start(parent: *mut std::ffi::c_void, data: Option<&Path>) {
         std::ptr::null_mut(),
     ) != 1
     {
-        fail("Chromium Embedded Framework を始められませんでした。".to_owned());
+        fail("Chromium Embedded Framework を開始できませんでした。".to_owned());
         return;
     }
     STARTED.store(true, Ordering::SeqCst);
@@ -286,7 +286,7 @@ pub(crate) fn launch() -> Result<(crate::cdp::Cdp, Option<std::process::Child>),
     }
     let (writer, reader) = lock(&PIPE)
         .take()
-        .ok_or("内蔵ブラウザが止まりました。tanacode-ex を開き直すと、また使えます。")?;
+        .ok_or("内蔵ブラウザが停止しました。tanacode-ex を開き直すと再び使えます。")?;
     let cdp = crate::cdp::Cdp::over(reader, writer)
         .with_create_target(|params| Box::pin(create_target(params)));
     Ok((cdp, None))
@@ -331,7 +331,7 @@ async fn create_target(params: Value) -> Result<Value, crate::cdp::CdpError> {
                 }
             }
             None => {
-                let _ = answer.send(Err("ブラウザのタブを作れませんでした。".to_owned()));
+                let _ = answer.send(Err("ブラウザのタブを作成できませんでした。".to_owned()));
             }
         }
     });
@@ -1312,7 +1312,7 @@ fn create_search_page(page: PageId, url: &str, reply: SearchReply, hold: SearchH
         Ok(()) => return,
         Err(NotCreated::NoHost) => RenderError::NotReady,
         Err(NotCreated::NoBrowser) => {
-            RenderError::Failed("検索のページのブラウザを作れませんでした。".to_owned())
+            RenderError::Failed("検索のページのブラウザを作成できませんでした。".to_owned())
         }
     };
     release(&hold);
@@ -1947,7 +1947,7 @@ fn remember_target(browser: &mut Browser, target: Option<String>, page: Option<P
         found.map(|index| waiters.remove(index).1)
     };
     if let Some(waiter) = waiter {
-        let _ = waiter.send(target.ok_or_else(|| "タブの番号が分かりませんでした。".to_owned()));
+        let _ = waiter.send(target.ok_or_else(|| "タブの番号を取得できませんでした。".to_owned()));
     }
 }
 

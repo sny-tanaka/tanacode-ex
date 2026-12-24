@@ -46,7 +46,7 @@ const MAX_RESULT_CHARS: usize = 200_000;
 const TOOL_ADOPT_WAIT: Duration = Duration::from_millis(super::claude_code::TOOL_TIMEOUT_MS);
 /// 引き取りを待って断ったときの結果の文（エージェントが終わったのではない、と分かるように分ける）。
 const ADOPT_REFUSED_PREFIX: &str =
-    "スマホ・claude.ai からの依頼が tanacode-ex に引き取られるのを待っていましたが、";
+    "スマホ・claude.ai からの依頼が tanacode-ex に引き継がれるのを待っていましたが、";
 const ADOPT_REFUSED_SUFFIX: &str = "ため、このツールは実行しませんでした。";
 
 /// CLI が自分で動かすツール（`cli_mcp`）のフックを受ける口。
@@ -142,7 +142,7 @@ async fn open_requests(shared: &Shared) -> Admitted {
             }
             () = tokio::time::sleep_until(until) => {
                 return Admitted::Refused(ToolResult::error(format!(
-                    "{ADOPT_REFUSED_PREFIX}待てる時間を過ぎた{ADOPT_REFUSED_SUFFIX}"
+                    "{ADOPT_REFUSED_PREFIX}待機時間を過ぎた{ADOPT_REFUSED_SUFFIX}"
                 )));
             }
         }
@@ -154,9 +154,9 @@ fn adopt_refused(reason: crate::provider::Refusal) -> ToolResult {
     use crate::provider::Refusal;
     let why = match reason {
         Refusal::Archived => "エージェントがアーカイブされた",
-        Refusal::Stopped => "人がエージェントを止めた",
-        Refusal::Closed => "CLI が閉じた",
-        Refusal::Overflow => "引き取るまでに取っておける量を超えた",
+        Refusal::Stopped => "エージェントが停止された",
+        Refusal::Closed => "CLI が終了した",
+        Refusal::Overflow => "引き継ぐまでに保持できる量を超えた",
     };
     ToolResult::error(format!("{ADOPT_REFUSED_PREFIX}{why}{ADOPT_REFUSED_SUFFIX}"))
 }
@@ -212,7 +212,7 @@ async fn start_with(
 ) -> Result<McpServer> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
-        .context("ツールを渡すための手元のサーバーを起動できません")?;
+        .context("ツールを渡すためのローカルサーバーを起動できません")?;
     let port = listener.local_addr()?.port();
     let token = format!(
         "{}{}",
@@ -826,7 +826,7 @@ mod tests {
         let refused = rpc_response(&stale.await.unwrap());
         assert_eq!(refused["result"]["isError"], true);
         let text = refused["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains("CLI が閉じた"), "{text}");
+        assert!(text.contains("CLI が終了した"), "{text}");
         assert!(!text.contains("エージェントが終了したため"));
     }
 

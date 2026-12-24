@@ -58,7 +58,7 @@ const MAX_HISTORY_NAME_CHARS: usize = 64;
 /// 利用者の確認待ちで止まっている間も、CLI がツールの呼び出しを打ち切らないようにする時間（ミリ秒）。
 pub(super) const TOOL_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1000;
 const LOGIN_HINT: &str =
-    "設定の「接続」で、この接続の「ログイン」を押してログインしてから、もう一度送ってください。";
+    "設定の「接続」で、この接続の「ログイン」を押してログインしてから、もう一度送信してください。";
 /// Claude Code の設定フォルダを指す環境変数。
 const CONFIG_DIR_VAR: &str = "CLAUDE_CONFIG_DIR";
 
@@ -135,7 +135,7 @@ fn not_found() -> anyhow::Error {
             "設定された場所に Claude Code CLI がありません: {}",
             path.display()
         ),
-        None => "Claude Code CLI（claude）が見つかりません。インストールしてログインするか、接続先のパネルで CLI の場所を指定してください。".to_owned(),
+        None => "Claude Code CLI（claude）が見つかりません。インストールしてログインするか、接続の設定で CLI の場所を指定してください。".to_owned(),
     };
     super::refused(Cause::Elsewhere, message)
 }
@@ -359,21 +359,21 @@ pub(super) async fn judge_once(
     let value: Value = serde_json::from_slice(&output.stdout).map_err(|_| {
         let stderr = String::from_utf8_lossy(&output.stderr);
         anyhow!(
-            "Claude Code CLI が判定の答えを返しませんでした（{}）: {}",
+            "Claude Code CLI が判定結果を返しませんでした（{}）: {}",
             output.status,
             tools::truncate_chars(stderr.trim(), 300)
         )
     })?;
     if value["is_error"].as_bool() == Some(true) {
         return Err(anyhow!(
-            "Claude Code CLI の判定が失敗しました: {}",
+            "Claude Code CLI の判定に失敗しました: {}",
             tools::truncate_chars(value["result"].as_str().unwrap_or_default(), 300)
         ));
     }
     value["result"]
         .as_str()
         .map(str::to_owned)
-        .ok_or_else(|| anyhow!("Claude Code CLI の判定の答えに result がありません"))
+        .ok_or_else(|| anyhow!("Claude Code CLI の判定結果に result がありません"))
 }
 
 /// 判定役の 1 回きりの起動に渡す設定（`--settings`）。ふだんの起動の [`CLI_SETTINGS`] に、hooks を全部切る鍵
@@ -1148,7 +1148,7 @@ impl RunFiles {
         }
         builder
             .create(&dir)
-            .context("CLI に渡すファイルの置き場所を作れません")?;
+            .context("CLI に渡すファイルの保存先を作成できません")?;
         let files = Self {
             mcp_config: dir.join("mcp.json"),
             system_prompt: dir.join("system-prompt.txt"),
@@ -1540,7 +1540,7 @@ impl Job<'_> {
         let stdout = child
             .stdout
             .take()
-            .ok_or_else(|| anyhow!("Claude Code CLI の出力を読めません。"))?;
+            .ok_or_else(|| anyhow!("Claude Code CLI の出力を読み取れません。"))?;
         let stdin = child.stdin.take();
         let (stdin, lines) = if self.live {
             let remote = self.remote.clone().unwrap_or_default();
@@ -1743,7 +1743,7 @@ impl Job<'_> {
                 Ok(None) => break,
                 Err(error) => {
                     return Err(Failure {
-                        error: anyhow!("Claude Code CLI の出力を読めません: {error}"),
+                        error: anyhow!("Claude Code CLI の出力を読み込めません: {error}"),
                         started: stream.started,
                     });
                 }
@@ -1951,7 +1951,7 @@ impl Job<'_> {
                     });
                 }
                 let mut message =
-                    format!("Claude Code CLI が結果を返さずに終わりました（{code}）。");
+                    format!("Claude Code CLI が結果を返さずに終了しました（{code}）。");
                 if !detail.is_empty() {
                     message.push('\n');
                     message.push_str(&tools::truncate_chars(&detail, 1_000));
@@ -2337,7 +2337,7 @@ impl<'a> StreamState<'a> {
                     && status != "connected"
                 {
                     self.fatal = Some(format!(
-                        "Claude Code が tanacode-ex のツールにつながりませんでした（{status}）。"
+                        "Claude Code が tanacode-ex のツールに接続できませんでした（{status}）。"
                     ));
                 }
             }

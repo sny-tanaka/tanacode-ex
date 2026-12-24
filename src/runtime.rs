@@ -2078,7 +2078,7 @@ fn skills_prompt(env: &AgentEnv, connection: &Connection) -> String {
     );
     if listing.dropped > 0 {
         eprintln!(
-            "スキルの一覧が予算（{} 字）を超えたので、{} 個のスキルの説明を落としました（名前は残しています）。",
+            "スキルの一覧が予算（{} 文字）を超えたため、{} 個のスキルの説明を省略しました（名前は残しています）。",
             limits.budget(window),
             listing.dropped
         );
@@ -4007,9 +4007,9 @@ async fn run_builtin(
 
 /// 同じパッチのほかのファイルが通らなかったので、動かさなかったときの行の文。
 const PATCH_NOT_RUN: &str =
-    "同じ編集のほかのファイルが通らなかったので、このファイルも変えていません。";
+    "同じ編集のほかのファイルを編集できなかったため、このファイルも変更していません。";
 /// CLI の組み込みのツールの結果を受け取れなかったときの行の文。
-const BUILTIN_LOST: &str = "結果を受け取る前に、エージェントのターンが終わりました。";
+const BUILTIN_LOST: &str = "結果を受け取る前に、エージェントのターンが終了しました。";
 
 /// CLI の組み込みのツールを通さなかったわけ。
 struct BuiltinRefused {
@@ -4108,11 +4108,11 @@ fn in_handoff(env: &AgentEnv, is_root: bool) -> bool {
 }
 
 /// 最適化圧縮の仕上げの間に、メモ以外のツールを断る文。
-const HANDOFF_ONLY_MEMO: &str = "最適化圧縮の仕上げの間は、メモのツールだけを使えます。";
+const HANDOFF_ONLY_MEMO: &str = "最適化圧縮の最終更新中は、メモのツールだけを使えます。";
 
 /// 人格の定義で使えないツールを断る文。
 fn persona_refusal(name: &str) -> String {
-    format!("{name} は、このエージェントの人格の定義で使えないツールです。")
+    format!("{name} は、このエージェントの人格の定義で使用が許可されていないツールです。")
 }
 
 /// 使ったスキルの `disallowed-tools` で断る文。
@@ -4373,7 +4373,9 @@ async fn run_tool_in(
                 &call.arguments,
                 env.channel.is_some(),
             ),
-            _ => ToolResult::error("メモを使えるのは、利用者の依頼を受けたエージェントだけです。"),
+            _ => {
+                ToolResult::error("メモを使えるのは、ユーザーの依頼を受けたエージェントだけです。")
+            }
         }
     } else if crate::channel_memo::is_tool(&call.name) {
         match channel_memo(env) {
@@ -4381,7 +4383,7 @@ async fn run_tool_in(
                 crate::channel_memo::call(store, channel, &call.name, &call.arguments)
             }
             _ => ToolResult::error(
-                "チャンネルのメモを使えるのは、チャンネルにいて利用者の依頼を受けたエージェントだけです。",
+                "チャンネルのメモを使えるのは、チャンネルにいてユーザーの依頼を受けたエージェントだけです。",
             ),
         }
     } else if crate::terminal::is_terminal_tool(&call.name) {
@@ -4391,7 +4393,7 @@ async fn run_tool_in(
             }
             _ => ToolResult::error(env.group_refusal(
                 ToolGroup::Terminal,
-                "ターミナルを使えるのは、利用者の依頼を受けたエージェントだけです。",
+                "ターミナルを使えるのは、ユーザーの依頼を受けたエージェントだけです。",
             )),
         }
     } else if crate::browser::is_browser_tool(&call.name) {
@@ -4401,17 +4403,17 @@ async fn run_tool_in(
             }
             _ => ToolResult::error(env.group_refusal(
                 ToolGroup::Browser,
-                "内蔵ブラウザを使えるのは、利用者の依頼を受けたエージェントだけです。",
+                "内蔵ブラウザを使えるのは、ユーザーの依頼を受けたエージェントだけです。",
             )),
         }
     } else if call.name == crate::report::TOOL {
         if !is_root {
-            ToolResult::error("報告を残せるのは、利用者の依頼を受けたエージェントだけです。")
+            ToolResult::error("報告を残せるのは、ユーザーの依頼を受けたエージェントだけです。")
         } else {
             match crate::report::message(&call.arguments) {
                 Ok(text) => {
                     let _ = env.tx.send(UiEvent::Report(text));
-                    ToolResult::ok("報告を残しました。ターンが終わったときの通知に出ます。")
+                    ToolResult::ok("報告を残しました。ターンが終わったときの通知に表示されます。")
                 }
                 Err(message) => ToolResult::error(message),
             }
@@ -4420,7 +4422,7 @@ async fn run_tool_in(
         match &env.status {
             Some(presence) if is_root => presence.call(&call.arguments, crate::store::now_secs()),
             _ => ToolResult::error(
-                "離席モードを変えられるのは、利用者の依頼を受けたエージェントだけです。",
+                "離席モードを変更できるのは、ユーザーの依頼を受けたエージェントだけです。",
             ),
         }
     } else if crate::scheduled::is_scheduled_tool(&call.name) {
@@ -4428,7 +4430,9 @@ async fn run_tool_in(
             Some((scheduled, owner)) if is_root => {
                 scheduled.call(owner, &call.name, &call.arguments, crate::store::now_secs())
             }
-            _ => ToolResult::error("予約を使えるのは、利用者の依頼を受けたエージェントだけです。"),
+            _ => {
+                ToolResult::error("予約を使えるのは、ユーザーの依頼を受けたエージェントだけです。")
+            }
         }
     } else if call.name == crate::walkthrough::POST_TOOL {
         match &env.walkthroughs {
@@ -4437,7 +4441,7 @@ async fn run_tool_in(
             }
             _ => ToolResult::error(env.group_refusal(
                 ToolGroup::Walkthrough,
-                "ウォークスルーを使えるのは、利用者の依頼を受けたエージェントだけです。",
+                "ウォークスルーを使えるのは、ユーザーの依頼を受けたエージェントだけです。",
             )),
         }
     } else if crate::walkthrough::is_walkthrough_tool(&call.name) {
@@ -4449,7 +4453,7 @@ async fn run_tool_in(
             }
             _ => ToolResult::error(env.group_refusal(
                 ToolGroup::Walkthrough,
-                "ウォークスルーを使えるのは、利用者の依頼を受けたエージェントだけです。",
+                "ウォークスルーを使えるのは、ユーザーの依頼を受けたエージェントだけです。",
             )),
         }
     } else if crate::background::is_background_tool(&call.name) {
@@ -4458,7 +4462,7 @@ async fn run_tool_in(
                 background.call(owner, &call.name, &call.arguments)
             }
             _ => ToolResult::error(
-                "裏の作業を使えるのは、利用者の依頼を受けたエージェントだけです。",
+                "バックグラウンド処理を使えるのは、ユーザーの依頼を受けたエージェントだけです。",
             ),
         }
     } else if call.name == "run_command"
@@ -4469,7 +4473,7 @@ async fn run_tool_in(
                 run_in_background(env, agent, background, owner, &call.arguments).await
             }
             _ => ToolResult::error(
-                "裏で動かせるのは、利用者の依頼を受けたエージェントだけです。run_in_background を外して動かしてください。",
+                "バックグラウンドで実行できるのは、ユーザーの依頼を受けたエージェントだけです。run_in_background を外して実行してください。",
             ),
         }
     } else if call.name == crate::background::MONITOR_TOOL {
@@ -4478,20 +4482,20 @@ async fn run_tool_in(
                 run_monitor(env, agent, background, owner, &call.arguments).await
             }
             _ => ToolResult::error(
-                "monitor を使えるのは、利用者の依頼を受けたエージェントだけです。",
+                "monitor を使えるのは、ユーザーの依頼を受けたエージェントだけです。",
             ),
         }
     } else if call.name == crate::question::TOOL {
         if is_root {
             ask_user(env, agent, &call.arguments).await
         } else {
-            ToolResult::error("子エージェントからは利用者に質問できません。")
+            ToolResult::error("子エージェントからはユーザーに質問できません。")
         }
     } else if call.name == tools::SEND_FILE {
         if is_root {
             send_file(env, &call.arguments)
         } else {
-            ToolResult::error("子エージェントからは利用者にファイルを渡せません。")
+            ToolResult::error("子エージェントからはユーザーにファイルを送信できません。")
         }
     } else if call.name == "post_message" {
         if is_root {
@@ -4509,7 +4513,7 @@ async fn run_tool_in(
         if is_root {
             change_message(env, &call.arguments, call.name == "delete_message").await
         } else {
-            ToolResult::error("子エージェントからは投稿を直したり消したりできません。")
+            ToolResult::error("子エージェントからは投稿を編集・削除できません。")
         }
     } else if matches!(
         call.name.as_str(),
@@ -4524,25 +4528,25 @@ async fn run_tool_in(
         if is_root {
             read_peer(env, &call.name, &call.arguments).await
         } else {
-            ToolResult::error("子エージェントからはほかのエージェントを読めません。")
+            ToolResult::error("子エージェントからはほかのエージェントの会話を読めません。")
         }
     } else if call.name == "create_agent" || call.name == "archive_agent" {
         if is_root && env.master.is_some() {
             manage_agent(env, &call.name, &call.arguments).await
         } else {
             ToolResult::error(
-                "エージェントを作ったりアーカイブしたりできるのは、チャンネルマスターだけです。",
+                "エージェントの作成とアーカイブができるのは、チャンネルマスターだけです。",
             )
         }
     } else if call.name == crate::master_ask::TOOL {
         match &env.master_desk {
             Some(desk) if is_root && env.master.is_some() => desk.answer(&call.arguments),
-            _ => ToolResult::error("メンバーの確認に答えられるのは、チャンネルマスターだけです。"),
+            _ => ToolResult::error("メンバーの確認に回答できるのは、チャンネルマスターだけです。"),
         }
     } else if call.name == crate::master_ask::QUESTION_TOOL {
         match &env.master_desk {
             Some(desk) if is_root && env.master.is_some() => desk.answer_question(&call.arguments),
-            _ => ToolResult::error("メンバーの質問に答えられるのは、チャンネルマスターだけです。"),
+            _ => ToolResult::error("メンバーの質問に回答できるのは、チャンネルマスターだけです。"),
         }
     } else if call.name == mcp::SEARCH_TOOL {
         search_mcp_tools(env, &call.arguments)
@@ -4563,9 +4567,7 @@ async fn run_tool_in(
         if is_root && env.master.is_some() {
             configure(env, agent, &call.name, &call.arguments).await
         } else {
-            ToolResult::error(
-                "アプリの設定を読んだり変えたりできるのは、チャンネルマスターだけです。",
-            )
+            ToolResult::error("アプリの設定を確認・変更できるのは、チャンネルマスターだけです。")
         }
     } else if call.name == crate::workflow::RUN_TOOL || call.name == crate::workflow::GET_TOOL {
         match &env.workflows {
@@ -4576,13 +4578,13 @@ async fn run_tool_in(
                     get_workflow(store, key, &call.arguments)
                 }
             }
-            _ => ToolResult::error("子エージェントからはワークフローを動かせません。"),
+            _ => ToolResult::error("子エージェントからはワークフローを実行できません。"),
         }
     } else if call.name == tools::DELEGATE_TOOL {
         if is_root {
             delegate_task(env, agent, &call.arguments, model.0.builtins).await
         } else {
-            ToolResult::error("子エージェントからは委譲できません。")
+            ToolResult::error("子エージェントからは委任できません。")
         }
     } else if call.name == crate::web_fetch::FETCH_TOOL {
         web_fetch(env, agent, &call.arguments).await
@@ -5518,7 +5520,7 @@ impl Refuser {
         match self {
             Self::Master => format!("チャンネルマスターが許可しませんでした。理由: {reason}"),
             Self::Judge => format!(
-                "判定役が許可しませんでした（実行していません）。理由: {reason} 別のやり方を考えてください。"
+                "AI の判定で許可されませんでした（実行していません）。理由: {reason} 別の方法を検討してください。"
             ),
         }
     }
@@ -6144,10 +6146,10 @@ async fn ask_person(
             Ok(())
         }
         Ok(PermissionAnswer::Deny(Some(reason))) => {
-            Err(ToolResult::error(format!("利用者が許可しませんでした。理由: {reason}")).into())
+            Err(ToolResult::error(format!("ユーザーが許可しませんでした。理由: {reason}")).into())
         }
         Ok(PermissionAnswer::Deny(None)) | Err(_) => {
-            Err(ToolResult::error("利用者が許可しませんでした。").into())
+            Err(ToolResult::error("ユーザーが許可しませんでした。").into())
         }
     }
 }
@@ -6212,7 +6214,7 @@ fn send_file(env: &AgentEnv, args: &Value) -> ToolResult {
         })
         .unwrap_or_default();
     if paths.is_empty() {
-        return ToolResult::error("渡すファイル（files）を 1 つ以上指定してください。");
+        return ToolResult::error("送信するファイル（files）を 1 つ以上指定してください。");
     }
     let caption = args["caption"]
         .as_str()
@@ -6244,19 +6246,19 @@ fn send_file(env: &AgentEnv, args: &Value) -> ToolResult {
         refusal,
     }));
     if refusal.is_none() {
-        return ToolResult::ok(format!("{count} 件のファイルを利用者に渡しました。"));
+        return ToolResult::ok(format!("{count} 件のファイルをユーザーに送信しました。"));
     }
     // 断ったわけごとに、当たった名前を全部並べる（フォルダと無いファイルを一緒に指したときも、両方を伝える）。
     let mut reasons = Vec::new();
     if !folders.is_empty() {
         reasons.push(format!(
-            "フォルダは渡せません。ファイルを指定してください: {}",
+            "フォルダは送信できません。ファイルを指定してください: {}",
             folders.join(", ")
         ));
     }
     if !missing.is_empty() {
         reasons.push(format!(
-            "ファイルが見つからないので渡せませんでした: {}",
+            "ファイルが見つからないため送信できませんでした: {}",
             missing.join(", ")
         ));
     }
@@ -6301,7 +6303,7 @@ async fn change_message(env: &AgentEnv, args: &Value, delete: bool) -> ToolResul
         let text = text_of("text");
         if text.is_empty() {
             return ToolResult::error(
-                "新しい本文を指定してください。消すときは delete_message を使います。",
+                "新しい本文を指定してください。削除するときは delete_message を使います。",
             );
         }
         Some(text.to_owned())
@@ -6314,10 +6316,10 @@ async fn change_message(env: &AgentEnv, args: &Value, delete: bool) -> ToolResul
         answer,
     };
     if env.tx.send(UiEvent::Change(request)).is_err() {
-        return ToolResult::error("投稿を変えられませんでした。");
+        return ToolResult::error("投稿を変更できませんでした。");
     }
     wait.await
-        .unwrap_or_else(|_| ToolResult::error("投稿を変えられませんでした。"))
+        .unwrap_or_else(|_| ToolResult::error("投稿を変更できませんでした。"))
 }
 
 /// チャンネルの投稿の読み方。
@@ -6403,10 +6405,10 @@ async fn manage_agent(env: &AgentEnv, name: &str, args: &Value) -> ToolResult {
         .send(UiEvent::Manage(ManageRequest { kind, answer }))
         .is_err()
     {
-        return ToolResult::error("エージェントを変えられませんでした。");
+        return ToolResult::error("エージェントを変更できませんでした。");
     }
     wait.await
-        .unwrap_or_else(|_| ToolResult::error("エージェントを変えられませんでした。"))
+        .unwrap_or_else(|_| ToolResult::error("エージェントを変更できませんでした。"))
 }
 
 /// アプリの設定を読むか変えるよう画面に頼みます。変えるツールは、画面が作った「何をどう変えるか」の文で
@@ -6421,10 +6423,10 @@ async fn configure(env: &AgentEnv, agent: &str, name: &str, args: &Value) -> Too
             answer,
         };
         if env.tx.send(UiEvent::Configure(request)).is_err() {
-            return ToolResult::error("設定を読めませんでした。");
+            return ToolResult::error("設定を読み込めませんでした。");
         }
         wait.await
-            .unwrap_or_else(|_| ToolResult::error("設定を読めませんでした。"))
+            .unwrap_or_else(|_| ToolResult::error("設定を読み込めませんでした。"))
     }
     let preview = ask(env, name, args, None).await;
     if preview.is_error || !crate::config_tools::is_write(name) {
@@ -6455,7 +6457,7 @@ async fn read_posts(env: &AgentEnv, name: &str, args: &Value) -> ToolResult {
     let kind = if name == "search_posts" {
         let query = text_of("query").to_owned();
         if query.is_empty() {
-            return ToolResult::error("探す語を指定してください。");
+            return ToolResult::error("検索キーワードを指定してください。");
         }
         ReadKind::Search {
             query,
@@ -6492,10 +6494,10 @@ async fn read_posts(env: &AgentEnv, name: &str, args: &Value) -> ToolResult {
         .send(UiEvent::Read(ReadRequest { kind, answer }))
         .is_err()
     {
-        return ToolResult::error("投稿を読めませんでした。");
+        return ToolResult::error("投稿を読み込めませんでした。");
     }
     wait.await
-        .unwrap_or_else(|_| ToolResult::error("投稿を読めませんでした。"))
+        .unwrap_or_else(|_| ToolResult::error("投稿を読み込めませんでした。"))
 }
 
 /// 同じチャンネルにいるエージェントの様子か変更を読みます（画面に聞きます）。
@@ -6530,10 +6532,10 @@ async fn read_peer(env: &AgentEnv, name: &str, args: &Value) -> ToolResult {
         .send(UiEvent::Read(ReadRequest { kind, answer }))
         .is_err()
     {
-        return ToolResult::error("エージェントを読めませんでした。");
+        return ToolResult::error("エージェントの会話を読み込めませんでした。");
     }
     wait.await
-        .unwrap_or_else(|_| ToolResult::error("エージェントを読めませんでした。"))
+        .unwrap_or_else(|_| ToolResult::error("エージェントの会話を読み込めませんでした。"))
 }
 
 /// 別の接続・モデルの子エージェントに作業を任せ、その答えをツールの結果として返します。
@@ -6555,7 +6557,7 @@ async fn delegate_task(
     let model = args["model"].as_str().unwrap_or_default().trim().to_owned();
     let task = args["task"].as_str().unwrap_or_default().trim().to_owned();
     if model.is_empty() || task.is_empty() {
-        return ToolResult::error("モデル名と委譲内容を指定してください。");
+        return ToolResult::error("モデル名と委任内容を指定してください。");
     }
     let mut connection = Connection::of(&profile, None);
     connection.builtins = builtins;
@@ -7663,7 +7665,7 @@ mod tests {
         .await;
         assert!(both.is_error);
         assert!(
-            both.content.contains("フォルダは渡せません"),
+            both.content.contains("フォルダは送信できません"),
             "{}",
             both.content
         );
@@ -7797,7 +7799,7 @@ mod tests {
         assert!(
             result
                 .content
-                .contains("利用者の依頼を受けたエージェントだけ")
+                .contains("ユーザーの依頼を受けたエージェントだけ")
         );
     }
 
@@ -12456,10 +12458,10 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         let (env, ui, _workspace) = judged_env(&judge);
         let refused = authorize(&env, "solo", None, Some(&push_detail()))
             .await
-            .expect_err("断る");
+            .expect_err("拒否");
         assert!(refused.is_error);
         assert!(
-            refused.content.contains("判定役が許可しませんでした")
+            refused.content.contains("AI の判定で許可されませんでした")
                 && refused.content.contains("force push は断る"),
             "{}",
             refused.content
@@ -13016,7 +13018,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         .await;
         assert!(refused.is_error);
         assert!(
-            refused.content.contains("判定役が許可しませんでした")
+            refused.content.contains("AI の判定で許可されませんでした")
                 && refused.content.contains("force push は断る"),
             "{}",
             refused.content
@@ -13078,7 +13080,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             )
             .await;
             assert!(
-                result.content.contains("判定役が許可しませんでした"),
+                result.content.contains("AI の判定で許可されませんでした"),
                 "{}",
                 result.content
             );
@@ -13128,7 +13130,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
                 ..Default::default()
             },
             file: env.workspace.join("SKILL.md"),
-            inline: Some("書く".to_owned()),
+            inline: Some("書き込み".to_owned()),
             dir: env.workspace.clone(),
             scope: crate::skills::Scope::Project,
             format: crate::skills::Format::Skill,
@@ -13159,7 +13161,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         )
         .await
         .expect_err("判定役が断る");
-        assert!(refused.content.contains("判定役が許可しませんでした"));
+        assert!(refused.content.contains("AI の判定で許可されませんでした"));
         assert_eq!(judge.asked(), 1);
         drop(env);
         ui.join().unwrap();
@@ -19738,6 +19740,6 @@ sleep 30
             (&Connection::of_kind(ProviderKind::Ollama), "m"),
         ));
         assert!(result.is_error);
-        assert!(result.content.contains("使えないツール"));
+        assert!(result.content.contains("使用が許可されていないツール"));
     }
 }

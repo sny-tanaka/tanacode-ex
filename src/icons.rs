@@ -195,7 +195,7 @@ pub(crate) enum Icon {
     // ---- デザインシステムで足したもの（docs/design/system/guide/2-icons.md。tanacode の線画の決まりで描いた） ----
     /// 添付する: クリップ
     Paperclip,
-    /// エージェントを追加する・招待する: 人と、右下の +
+    /// エージェントを追加する: 人と、右下の +
     UserAdd,
     /// 名前を変える（その場で）: 枠の中の文字と、文字のカーソル
     Rename,

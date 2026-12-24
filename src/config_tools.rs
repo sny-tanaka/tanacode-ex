@@ -193,7 +193,7 @@ fn refuse_secrets(args: &Value) -> Result<(), String> {
         })
     });
     if secret {
-        return Err("API キー・トークン・パスワードなどの秘密は受け取りません。会話にも書かないでください。キーの入力や CLI へのログインは、利用者に tanacode-ex の設定の画面（接続）でしてもらってください。".to_owned());
+        return Err("API キー・トークン・パスワードなどの秘密は受け取りません。会話にも書かないでください。キーの入力や CLI へのログインは、ユーザーに tanacode-ex の設定画面（接続）で行ってもらってください。".to_owned());
     }
     Ok(())
 }
@@ -218,7 +218,7 @@ fn size(args: &Value, key: &str) -> Result<Option<Option<usize>>, String> {
             Some(0) => Ok(Some(None)),
             Some(size) if size >= 1_000 => Ok(Some(Some(size as usize))),
             _ => Err(format!(
-                "{key} はトークンの数（1000 以上）か、自動に戻すなら 0 で指定してください。"
+                "{key} はトークン数（1000 以上）を指定し、自動に戻す場合は 0 を指定してください。"
             )),
         },
     }
@@ -301,8 +301,8 @@ fn check_model(snap: &Snapshot, profile: &ConnectionProfile, model: &str) -> Res
 fn models_hint(snap: &Snapshot, id: &str) -> String {
     match snap.states.get(id).and_then(|state| state.models.as_ref()) {
         Some(Ok(models)) if !models.is_empty() => format!("使えるモデル: {}", models.join(", ")),
-        Some(Err(error)) => format!("モデルの一覧は読めていません（{error}）。"),
-        _ => "モデルの一覧はまだ読めていません。".to_owned(),
+        Some(Err(error)) => format!("モデル一覧は取得できていません（{error}）。"),
+        _ => "モデル一覧はまだ取得できていません。".to_owned(),
     }
 }
 
@@ -315,7 +315,7 @@ fn connection_choice(
     let model = text(args, "model").unwrap_or_default();
     match connection {
         None if model.is_empty() => Ok(None),
-        None => Err("model を変えるときは connection も指定してください。".to_owned()),
+        None => Err("model を変更するときは connection も指定してください。".to_owned()),
         Some(query) if query.is_empty() || query.eq_ignore_ascii_case("default") => Ok(Some(None)),
         Some(query) => {
             let profile = find_connection(snap.settings, query)?;
@@ -448,7 +448,7 @@ fn first_lines(text: &str, chars: usize) -> String {
 fn list_templates(args: &Value, snap: &Snapshot) -> String {
     if let Some(name) = text(args, "name").filter(|name| !name.is_empty()) {
         let Some(template) = snap.templates.iter().find(|t| t.name == name) else {
-            return format!("テンプレ {name} はありません。");
+            return format!("エージェント定義 {name} はありません。");
         };
         let mut out = template_line(snap, template);
         out.push_str("\n指示（全文）:\n");
@@ -460,10 +460,10 @@ fn list_templates(args: &Value, snap: &Snapshot) -> String {
         return out;
     }
     if snap.templates.is_empty() {
-        return "エージェントのテンプレはまだありません。create_template で作れます。".to_owned();
+        return "エージェント定義はまだありません。create_template で作成できます。".to_owned();
     }
     let mut out = format!(
-        "エージェントのテンプレ（{} 件）。チャンネルでは create_agent の template で使います。\n",
+        "エージェント定義（{} 件）。チャンネルでは create_agent の template で使います。\n",
         snap.templates.len()
     );
     for template in snap.templates {
@@ -485,7 +485,7 @@ fn template_line(snap: &Snapshot, template: &StoredTemplate) -> String {
                 .connections
                 .iter()
                 .find(|profile| profile.id == id)
-                .map_or_else(|| format!("{id}（消えた接続）"), |p| p.name.clone());
+                .map_or_else(|| format!("{id}（削除された接続）"), |p| p.name.clone());
             format!("{name} / {model}")
         })
         .unwrap_or_else(|| "既定".to_owned());
@@ -501,7 +501,7 @@ fn template_line(snap: &Snapshot, template: &StoredTemplate) -> String {
         line.push_str("、Web 検索なし");
     }
     if !builtins.image_generation {
-        line.push_str("、画像の生成なし");
+        line.push_str("、画像生成なし");
     }
     let prompt = first_lines(&template.persona_prompt.replace('\n', " "), 100);
     if !prompt.is_empty() {
@@ -556,13 +556,13 @@ fn list_connections(snap: &Snapshot) -> String {
                 Some(Ok(models)) if !models.is_empty() => {
                     out.push_str(&format!(" モデル: {}", models.join(", ")));
                 }
-                Some(Err(error)) => out.push_str(&format!(" モデルの一覧を読めません: {error}")),
+                Some(Err(error)) => out.push_str(&format!(" モデル一覧を取得できません: {error}")),
                 _ => {}
             }
             out.push('\n');
         }
     }
-    out.push_str("\n足せる種類（add_connection の kind）: ");
+    out.push_str("\n追加できる種類（add_connection の kind）: ");
     out.push_str(
         &ProviderKind::ALL
             .iter()
@@ -570,7 +570,7 @@ fn list_connections(snap: &Snapshot) -> String {
             .collect::<Vec<_>>()
             .join(", "),
     );
-    out.push_str("\nキーの入力と CLI へのログインは、利用者が設定の画面でします。キーを尋ねたり受け取ったりしないでください。");
+    out.push_str("\nキーの入力と CLI へのログインは、ユーザーが設定画面で行います。キーを尋ねたり受け取ったりしないでください。");
     out
 }
 
@@ -579,14 +579,14 @@ fn state_text(kind: ProviderKind, state: &ConnectionState) -> &'static str {
         ProviderKind::Claude | ProviderKind::Codex => match (state.ready, state.logged_in) {
             (false, _) => "CLI が見つからない",
             (true, Some(true)) => "ログイン済み",
-            (true, Some(false)) => "未ログイン（利用者が設定の画面でログインする）",
+            (true, Some(false)) => "未ログイン（ユーザーが設定画面でログインする）",
             (true, None) => "ログインの状態は不明",
         },
         ProviderKind::OpenAI | ProviderKind::Gemini => {
             if state.ready {
                 "キーあり"
             } else {
-                "キー未入力（利用者が設定の画面で入れる）"
+                "キー未入力（ユーザーが設定画面で入力する）"
             }
         }
         ProviderKind::Compatible => {
@@ -596,7 +596,7 @@ fn state_text(kind: ProviderKind, state: &ConnectionState) -> &'static str {
                 "接続先が正しくない"
             }
         }
-        ProviderKind::Ollama => "手元の Ollama",
+        ProviderKind::Ollama => "ローカルの Ollama",
     }
 }
 
@@ -701,7 +701,7 @@ fn instructions_choice(
 fn check_template_name(snap: &Snapshot, name: &str, except: Option<&str>) -> Result<(), String> {
     if !crate::channel::valid_name(name) {
         return Err(format!(
-            "テンプレの名前 {name} は使えません。1〜32 字の英数字・ハイフン・アンダースコアにしてください。"
+            "エージェント定義の名前 {name} は使えません。1〜32 文字の英数字・ハイフン・アンダースコアにしてください。"
         ));
     }
     if snap
@@ -710,7 +710,7 @@ fn check_template_name(snap: &Snapshot, name: &str, except: Option<&str>) -> Res
         .any(|template| template.name == name && Some(template.id.as_str()) != except)
     {
         return Err(format!(
-            "テンプレ {name} はもうあります。update_template で直すか、別の名前にしてください。"
+            "エージェント定義 {name} は既に存在します。update_template で変更するか、別の名前を指定してください。"
         ));
     }
     Ok(())
@@ -723,7 +723,7 @@ fn find_template<'a>(snap: &'a Snapshot, name: &str) -> Result<&'a StoredTemplat
         .ok_or_else(|| {
             let names: Vec<&str> = snap.templates.iter().map(|t| t.name.as_str()).collect();
             format!(
-                "テンプレ {name} が見つかりません。あるテンプレ: {}",
+                "エージェント定義 {name} が見つかりません。登録済みのエージェント定義: {}",
                 if names.is_empty() {
                     "なし".to_owned()
                 } else {
@@ -867,7 +867,7 @@ fn update_template(args: &Value, snap: &Snapshot, t: Tr) -> Result<Outcome, Stri
     ));
     if lines.is_empty() {
         return Err(format!(
-            "テンプレ {name} は変わりません。変える項目を指定してください。"
+            "エージェント定義 {name} は変わりません。変更する項目を指定してください。"
         ));
     }
     after.updated_at = snap.now.max(before.updated_at);
@@ -938,7 +938,7 @@ fn apply_profile_args(args: &Value, profile: &mut ConnectionProfile) -> Result<(
         }
         profile.claude_dir = crate::provider::claude_dir(dir)
             .map_err(|()| {
-                "claude_dir は絶対パスか ~/ で始まるパスにしてください（空なら CLI の既定）。"
+                "claude_dir は絶対パスか ~/ で始まるパスを指定してください（空欄の場合は CLI の既定）。"
                     .to_owned()
             })?
             .map(|dir| dir.to_string_lossy().into_owned())
@@ -964,7 +964,7 @@ fn check_duplicate(snap: &Snapshot, profile: &ConnectionProfile) -> Result<(), S
             other.name
         )),
         (Some(other), _) => Err(format!(
-            "Codex の接続（{}）はもうあります。Codex のログインは 1 つなので、2 つ目は足せません。",
+            "Codex の接続（{}）は既に存在します。Codex のログインは 1 つのため、2 つ目は追加できません。",
             other.name
         )),
         (None, _) => Ok(()),
@@ -1010,7 +1010,7 @@ fn add_connection(args: &Value, snap: &Snapshot, t: Tr) -> Result<Outcome, Strin
     };
     apply_profile_args(args, &mut profile)?;
     if kind == ProviderKind::Compatible && profile.base_url.is_empty() {
-        return Err("OpenAI 互換 API の接続には base_url（接続先の URL）が要ります。".to_owned());
+        return Err("OpenAI 互換 API の接続には base_url（接続先の URL）が必要です。".to_owned());
     }
     check_duplicate(snap, &profile)?;
     let mut lines = profile_lines(&profile, t);
@@ -1046,7 +1046,7 @@ fn update_connection(args: &Value, snap: &Snapshot, t: Tr) -> Result<Outcome, St
         .collect();
     if lines.is_empty() {
         return Err(format!(
-            "接続 {} は変わりません。変える項目を指定してください。",
+            "接続 {} は変わりません。変更する項目を指定してください。",
             before.name
         ));
     }
@@ -1071,7 +1071,7 @@ fn remove_connection(args: &Value, snap: &Snapshot, t: Tr) -> Result<Outcome, St
                 .is_some_and(|(id, _)| id == &profile.id)
     }) {
         return Err(format!(
-            "@{} がこの接続で作業中なので、消せません。終わってからにしてください。",
+            "@{} がこの接続で作業中のため、削除できません。作業が終わってから、もう一度試してください。",
             busy.name
         ));
     }
@@ -1147,7 +1147,7 @@ fn update_app_settings(args: &Value, snap: &Snapshot, t: Tr) -> Result<Outcome, 
             Some(
                 crate::provider::clean_effort(profile.kind, effort).ok_or_else(|| {
                     format!(
-                        "エフォート {effort} は {} では選べません。選べるもの: {}",
+                        "エフォート {effort} は {} では選択できません。選択できる値: {}",
                         profile.kind.label(),
                         crate::provider::efforts(profile.kind).join(", ")
                     )
@@ -1166,7 +1166,7 @@ fn update_app_settings(args: &Value, snap: &Snapshot, t: Tr) -> Result<Outcome, 
             .as_u64()
             .and_then(|percent| u8::try_from(percent).ok())
             .filter(|percent| crate::compact::AUTO_PERCENTS.contains(percent))
-            .ok_or("auto_compact は 0・40・60・80 のどれかにしてください。".to_owned())?;
+            .ok_or("auto_compact は 0・40・60・80 のいずれかを指定してください。".to_owned())?;
         let text = |percent: u8| {
             if percent == 0 {
                 t("auto_compact_off")
@@ -1222,7 +1222,7 @@ fn update_app_settings(args: &Value, snap: &Snapshot, t: Tr) -> Result<Outcome, 
     }
     if let Some(language) = text(args, "language") {
         if !crate::settings::LANGUAGES.contains(&language) {
-            return Err("language は system・ja・en のどれかにしてください。".to_owned());
+            return Err("language は system・ja・en のいずれかを指定してください。".to_owned());
         }
         if let Some(line) = changed(
             t("language"),
@@ -1235,7 +1235,8 @@ fn update_app_settings(args: &Value, snap: &Snapshot, t: Tr) -> Result<Outcome, 
     }
     if lines.is_empty() {
         return Err(
-            "変わる設定がありません。get_app_settings で今の値を確かめてください。".to_owned(),
+            "変更される設定がありません。get_app_settings で現在の値を確認してください。"
+                .to_owned(),
         );
     }
     Ok(Outcome::Change {
@@ -1259,7 +1260,7 @@ fn configure_agent(args: &Value, snap: &Snapshot, t: Tr) -> Result<Outcome, Stri
     };
     if member.busy {
         return Err(format!(
-            "@{name} は作業中なので、設定を変えられません。終わってからにしてください（自分の設定は、自分が動いている間は変えられません）。"
+            "@{name} は作業中のため、設定を変更できません。作業が終わってから、もう一度試してください（自分の設定は、自分の作業中は変更できません）。"
         ));
     }
     let connection = connection_choice(args, snap)?;
@@ -1312,7 +1313,7 @@ fn configure_agent(args: &Value, snap: &Snapshot, t: Tr) -> Result<Outcome, Stri
     }
     if lines.is_empty() {
         return Err(format!(
-            "@{name} の設定は変わりません。変える項目を指定してください。"
+            "@{name} の設定は変わりません。変更する項目を指定してください。"
         ));
     }
     Ok(Outcome::Change {
@@ -1335,8 +1336,8 @@ pub(crate) fn definitions() -> Vec<Value> {
     vec![
         function(
             "list_templates",
-            "List the agent templates registered in tanacode-ex (shown to the user as \"agents\"): name, connection and model, persona, context size, provider tools and the start of the instructions. Give name to read one template's full instructions. Templates are app-wide and are copied when an agent is created from them in a channel (create_agent with template).",
-            json!({"name":{"type":"string","description":"Template name to read in full. Optional."}}),
+            "List the agent definitions (templates in these tools) registered in tanacode-ex, shown to the user as \"Agent definitions\" (「エージェント定義」 in Japanese); to the user, \"agents\" are the ones working in channels. Shows: name, connection and model, persona, context size, provider tools and the start of the instructions. Give name to read one definition's full instructions. Agent definitions are app-wide and are copied when an agent is created from them in a channel (create_agent with template).",
+            json!({"name":{"type":"string","description":"Name of the agent definition to read in full. Optional."}}),
             &[],
         ),
         function(
@@ -1360,11 +1361,11 @@ pub(crate) fn definitions() -> Vec<Value> {
         function(
             "create_template",
             &format!(
-                "Create a new agent template in tanacode-ex. Channels can then create agents from it with create_agent and template.{confirm}"
+                "Create a new agent definition in tanacode-ex. Channels can then create agents from it with create_agent and template.{confirm}"
             ),
             json!({
-                "name":{"type":"string","description":"Template name: 1 to 32 letters, digits, hyphens or underscores, not used by another template. Agents made from it are named after it."},
-                "instructions":{"type":"string","description":"Instructions (system prompt) for agents made from the template: their role, how they work. Optional; do not combine with persona."},
+                "name":{"type":"string","description":"Agent definition name: 1 to 32 letters, digits, hyphens or underscores, not used by another agent definition. Agents made from it are named after it."},
+                "instructions":{"type":"string","description":"Instructions (system prompt) for agents made from the definition: their role, how they work. Optional; do not combine with persona."},
                 "persona":{"type":"string","description":"Name of a persona from the workspace's .tanacode/agents or .claude/agents to use as the instructions. Optional; do not combine with instructions."},
                 "connection":connection,
                 "model":model,
@@ -1377,10 +1378,10 @@ pub(crate) fn definitions() -> Vec<Value> {
         function(
             "update_template",
             &format!(
-                "Change an agent template: its name, instructions, connection and model, context size or provider tools. Agents already created from it do not change.{confirm}"
+                "Change an agent definition: its name, instructions, connection and model, context size or provider tools. Agents already created from it do not change.{confirm}"
             ),
             json!({
-                "name":{"type":"string","description":"Name of the template to change."},
+                "name":{"type":"string","description":"Name of the agent definition to change."},
                 "new_name":{"type":"string","description":"New name. Optional."},
                 "instructions":{"type":"string","description":"New instructions, replacing the old ones whole. Optional; do not combine with persona."},
                 "persona":{"type":"string","description":"Name of a workspace persona to use as the instructions instead. Optional."},
@@ -1395,9 +1396,9 @@ pub(crate) fn definitions() -> Vec<Value> {
         function(
             "delete_template",
             &format!(
-                "Delete an agent template. Agents already created from it stay as they are.{confirm}"
+                "Delete an agent definition. Agents already created from it stay as they are.{confirm}"
             ),
-            json!({"name":{"type":"string","description":"Name of the template to delete."}}),
+            json!({"name":{"type":"string","description":"Name of the agent definition to delete."}}),
             &["name"],
         ),
         function(
@@ -1454,7 +1455,7 @@ pub(crate) fn definitions() -> Vec<Value> {
         function(
             "configure_agent",
             &format!(
-                "Change the connection and model, context size or provider tools of an agent in your channel (not a template). You cannot change an agent while it is working, including yourself.{confirm}"
+                "Change the connection and model, context size or provider tools of an agent in your channel (not an agent definition). You cannot change an agent while it is working, including yourself.{confirm}"
             ),
             json!({
                 "name":{"type":"string","description":"Name of the agent in your channel, without the leading @."},
@@ -1651,7 +1652,7 @@ mod tests {
         let args = json!({"kind":"openai","api_key":"sk-secret-123"});
         let error = plan("add_connection", &args, &snap, &t).unwrap_err();
         assert!(!error.contains("sk-secret-123"));
-        assert!(error.contains("設定の画面"));
+        assert!(error.contains("設定画面"));
     }
 
     #[test]

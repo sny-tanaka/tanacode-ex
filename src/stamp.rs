@@ -25,7 +25,7 @@ pub(crate) const BUILTIN: [(&str, &str); 10] = [
     ("やり直し", "別のやり方でもう一度"),
     ("？", "よく分からないので説明して"),
     ("短く", "もっと短く・要点だけに"),
-    ("テストして", "動くか確かめて"),
+    ("テストして", "動作を確認して"),
     ("PR にして", "ここまでをプルリクエストにまとめて"),
     (SEEN, "見ました・受け取りました"),
 ];
@@ -86,10 +86,10 @@ fn normalize(name: &str) -> String {
 pub(crate) fn check_name(custom: &[Stamp], name: &str, except: Option<&str>) -> Result<(), String> {
     let name = name.trim();
     if name.is_empty() {
-        return Err("名前を入れてください".to_owned());
+        return Err("名前を入力してください".to_owned());
     }
     if name.chars().count() > MAX_NAME {
-        return Err(format!("名前は {MAX_NAME} 字までです"));
+        return Err(format!("名前は {MAX_NAME} 文字までです"));
     }
     if name.contains(':') || name.contains('\n') {
         return Err("名前に : と改行は使えません".to_owned());
@@ -99,7 +99,7 @@ pub(crate) fn check_name(custom: &[Stamp], name: &str, except: Option<&str>) -> 
             && except.is_none_or(|except| normalize(except) != normalize(name))
     });
     if taken {
-        return Err(format!("「{name}」はもうあります"));
+        return Err(format!("「{name}」は既に存在します"));
     }
     Ok(())
 }

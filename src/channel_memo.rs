@@ -316,7 +316,7 @@ impl ChannelEnv {
                     .chain([USER.to_owned()])
                     .collect();
                 format!(
-                    "「{text}」というメンバーはいません。担当には {} のどれかを書いてください。",
+                    "「{text}」というメンバーはいません。担当には {} のいずれかを指定してください。",
                     names.join("、")
                 )
             })
@@ -506,7 +506,7 @@ pub(crate) fn edit_by_user(
             "UPDATE channel_memo_cards SET title = ?2, body = ?3, updated_at = ?4 WHERE id = ?1",
             params![card, title, clip(body.trim(), MAX_BODY_CHARS), now()],
         )?;
-        add_note(&tx, card, USER, "利用者が書き換えました。")?;
+        add_note(&tx, card, USER, "ユーザーが更新しました。")?;
         tx.commit()
     })
 }
@@ -526,9 +526,9 @@ pub(crate) fn set_checked_by_user(
             params![card, checked.then_some(at), at],
         )?;
         let text = if checked {
-            "利用者がチェックしました。"
+            "ユーザーがチェックしました。"
         } else {
-            "利用者がチェックを外しました。"
+            "ユーザーがチェックを外しました。"
         };
         add_note(&tx, card, USER, text)?;
         tx.commit()
@@ -550,13 +550,13 @@ pub(crate) fn set_removed_by_user(
                 "UPDATE channel_memo_cards SET closed_at = ?2, closed_as = 'removed', updated_at = ?2 WHERE id = ?1 AND closed_at IS NULL",
                 params![card, at],
             )?;
-            add_note(&tx, card, USER, "利用者が消しました。")?;
+            add_note(&tx, card, USER, "ユーザーが削除しました。")?;
         } else {
             tx.execute(
                 "UPDATE channel_memo_cards SET closed_at = NULL, closed_as = NULL, updated_at = ?2 WHERE id = ?1",
                 params![card, at],
             )?;
-            add_note(&tx, card, USER, "利用者が戻しました。")?;
+            add_note(&tx, card, USER, "ユーザーが復元しました。")?;
         }
         tx.commit()
     })
@@ -706,7 +706,7 @@ fn section_arg(args: &Value, allowed: &[Section]) -> Result<Section, String> {
     let names: Vec<&str> = allowed.iter().map(|section| section.as_str()).collect();
     Section::parse(text_arg(args, "section"))
         .filter(|section| allowed.contains(section))
-        .ok_or_else(|| format!("section は {} のどれかです。", names.join("、")))
+        .ok_or_else(|| format!("section は {} のいずれかです。", names.join("、")))
 }
 
 fn thread_arg(args: &Value) -> Option<String> {
@@ -736,7 +736,7 @@ fn open_by_number(
         Ok(Ok(found))
     } else {
         Ok(Err(format!(
-            "{} の {} のカードはありません（閉じたカードも含む）。channel_memo_read で番号を確かめてください。",
+            "{} の {} のカードはありません（閉じたカードも含む）。channel_memo_read で番号を確認してください。",
             section.as_str(),
             missing.join(", ")
         )))
@@ -860,13 +860,13 @@ fn add(conn: &mut Connection, env: &ChannelEnv, args: &Value) -> Outcome {
         Err(message) => return Ok(Err(message)),
     };
     let Some(items) = args["cards"].as_array().filter(|cards| !cards.is_empty()) else {
-        return Ok(Err("足すカードを cards に並べてください。".to_owned()));
+        return Ok(Err("追加するカードを cards に指定してください。".to_owned()));
     };
     let mut new_cards = Vec::new();
     for item in items {
         let title = clip(text_arg(item, "title"), MAX_TITLE_CHARS);
         if title.is_empty() {
-            return Ok(Err("題名の無いカードは足せません。".to_owned()));
+            return Ok(Err("タイトルのないカードは追加できません。".to_owned()));
         }
         let assignee = match (section, text_arg(item, "assignee")) {
             (Section::ForUser, _) => Some(USER.to_owned()),
@@ -896,7 +896,7 @@ fn add(conn: &mut Connection, env: &ChannelEnv, args: &Value) -> Outcome {
     }
     tx.commit()?;
     Ok(Ok(format!(
-        "チャンネルのメモの {} に {} を足しました。",
+        "チャンネルのメモの {} に {} を追加しました。",
         section.as_str(),
         added.join(", ")
     )))
@@ -904,11 +904,11 @@ fn add(conn: &mut Connection, env: &ChannelEnv, args: &Value) -> Outcome {
 
 fn update(conn: &mut Connection, env: &ChannelEnv, args: &Value) -> Outcome {
     if text_arg(args, "section") == "remember" {
-        return Ok(Err("覚えておくこと（remember）は書き換えられません。channel_memo_close で取り下げ（revoked）、新しいカードを channel_memo_add で足してください。".to_owned()));
+        return Ok(Err("覚えておくこと（remember）は変更できません。channel_memo_close で取り下げ（revoked）、新しいカードを channel_memo_add で追加してください。".to_owned()));
     }
     if text_arg(args, "section") == "progress" {
         return Ok(Err(
-            "自分の進み具合は channel_memo_progress で書いてください。ほかのエージェントの進み具合は書き換えられません。".to_owned(),
+            "自分の進捗は channel_memo_progress で書いてください。ほかのエージェントの進捗は変更できません。".to_owned(),
         ));
     }
     let section = match section_arg(
@@ -929,7 +929,7 @@ fn update(conn: &mut Connection, env: &ChannelEnv, args: &Value) -> Outcome {
         .as_str()
         .map(|title| clip(title.trim(), MAX_TITLE_CHARS));
     if title.as_deref().is_some_and(str::is_empty) {
-        return Ok(Err("題名を空にはできません。".to_owned()));
+        return Ok(Err("タイトルは空にできません。".to_owned()));
     }
     let body = args["body"]
         .as_str()
@@ -946,7 +946,7 @@ fn update(conn: &mut Connection, env: &ChannelEnv, args: &Value) -> Outcome {
     let thread = thread_arg(args);
     if title.is_none() && body.is_none() && assignee.is_none() && thread.is_none() {
         return Ok(Err(
-            "title、body、assignee、thread のどれかを指定してください。".to_owned(),
+            "title、body、assignee、thread のいずれかを指定してください。".to_owned(),
         ));
     }
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -963,14 +963,14 @@ fn update(conn: &mut Connection, env: &ChannelEnv, args: &Value) -> Outcome {
     )?;
     let note = match &title {
         Some(title) if *title != card.title => {
-            format!("書き換えました（前の題名: {}）", card.title)
+            format!("更新しました（前のタイトル: {}）", card.title)
         }
-        _ => "書き換えました。".to_owned(),
+        _ => "更新しました。".to_owned(),
     };
     add_note(&tx, card.id, &env.me, &note)?;
     tx.commit()?;
     Ok(Ok(format!(
-        "チャンネルのメモの {} #{number} を書き換えました。",
+        "チャンネルのメモの {} #{number} を更新しました。",
         section.as_str()
     )))
 }
@@ -1048,7 +1048,7 @@ fn close(conn: &mut Connection, env: &ChannelEnv, args: &Value) -> Outcome {
         match Closed::parse(text_arg(args, "as")) {
             Some(closed @ (Closed::Revoked | Closed::Settled)) => closed,
             _ => {
-                return Ok(Err("覚えておくことを閉じるときは、as に revoked（もう守らない）か settled（済んだ）を指定してください。".to_owned()));
+                return Ok(Err("覚えておくことを閉じるときは、as に revoked（今後は適用しない）か settled（完了した）を指定してください。".to_owned()));
             }
         }
     } else {
@@ -1070,8 +1070,8 @@ fn close(conn: &mut Connection, env: &ChannelEnv, args: &Value) -> Outcome {
         )?;
         let verb = match how {
             Closed::Revoked => "取り下げました",
-            Closed::Settled => "済ませました",
-            Closed::Removed => "消しました",
+            Closed::Settled => "完了にしました",
+            Closed::Removed => "削除しました",
         };
         let text = if reason.is_empty() {
             format!("{verb}。")
@@ -1100,21 +1100,21 @@ fn progress(conn: &mut Connection, env: &ChannelEnv, args: &Value) -> Outcome {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if args["done"].as_bool() == Some(true) {
         let Some(card) = own else {
-            return Ok(Ok("進み具合のカードはもうありません。".to_owned()));
+            return Ok(Ok("進捗のカードは既にありません。".to_owned()));
         };
         let at = now();
         tx.execute(
             "UPDATE channel_memo_cards SET closed_at = ?2, closed_as = 'removed', updated_at = ?2 WHERE id = ?1",
             params![card.id, at],
         )?;
-        add_note(&tx, card.id, &env.me, "作業を終えて消しました。")?;
+        add_note(&tx, card.id, &env.me, "作業が終わったため削除しました。")?;
         tx.commit()?;
-        return Ok(Ok("自分の進み具合のカードを消しました。".to_owned()));
+        return Ok(Ok("自分の進捗のカードを削除しました。".to_owned()));
     }
     let title = clip(text_arg(args, "title"), MAX_TITLE_CHARS);
     if title.is_empty() {
         return Ok(Err(
-            "title に、いまどこまで進んだかを 1 行で書いてください。".to_owned(),
+            "title に、現在の進捗を 1 行で書いてください。".to_owned()
         ));
     }
     let body = clip(
@@ -1132,7 +1132,7 @@ fn progress(conn: &mut Connection, env: &ChannelEnv, args: &Value) -> Outcome {
                 &tx,
                 card.id,
                 &env.me,
-                &format!("書き換えました（前: {}）", card.title),
+                &format!("更新しました（前: {}）", card.title),
             )?;
         }
         None => {
@@ -1146,7 +1146,7 @@ fn progress(conn: &mut Connection, env: &ChannelEnv, args: &Value) -> Outcome {
         }
     }
     tx.commit()?;
-    Ok(Ok("自分の進み具合を書きました。".to_owned()))
+    Ok(Ok("自分の進捗を書きました。".to_owned()))
 }
 
 // ---- 依頼のたびの知らせと、再開の文 ----

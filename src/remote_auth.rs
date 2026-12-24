@@ -1056,7 +1056,7 @@ impl AuthState {
             .conn
             .execute("UPDATE remote_devices SET push_subscription = NULL", [])
         {
-            eprintln!("プッシュ通知の購読を外せませんでした: {error}");
+            eprintln!("プッシュ通知の購読を解除できませんでした: {error}");
         }
     }
 }

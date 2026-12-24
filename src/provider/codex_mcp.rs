@@ -122,7 +122,7 @@ async fn bridge(cli: &Path) -> Result<Arc<Bridge>> {
     }
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
-        .context("Codex の MCP サーバーを渡すための手元のサーバーを起動できません")?;
+        .context("Codex の MCP サーバーを渡すためのローカルサーバーを起動できません")?;
     let bridge = Arc::new(Bridge {
         cli: cli.to_path_buf(),
         port: listener.local_addr()?.port(),
@@ -166,7 +166,7 @@ impl Bridge {
         *slot = None;
         let host = tokio::time::timeout(REQUEST_TIMEOUT, Host::start(&self.cli, stamp))
             .await
-            .map_err(|_| anyhow!("Codex CLI（app-server）が答えません"))??;
+            .map_err(|_| anyhow!("Codex CLI（app-server）が応答しません"))??;
         *slot = Some(host.clone());
         drop(slot);
         self.stop_when_idle(&host);
@@ -496,7 +496,7 @@ impl Host {
             .await?;
         host.thread = started["thread"]["id"]
             .as_str()
-            .context("Codex CLI が会話を始めませんでした")?
+            .context("Codex CLI が会話を開始しませんでした")?
             .to_owned();
         Ok(Arc::new(host))
     }
@@ -539,9 +539,9 @@ impl Host {
         let tail = String::from_utf8_lossy(&lock(&self.stderr)).into_owned();
         let tail = tail.trim();
         if tail.is_empty() {
-            anyhow!("Codex CLI（app-server）が終わりました")
+            anyhow!("Codex CLI（app-server）が終了しました")
         } else {
-            anyhow!("Codex CLI（app-server）が終わりました: {tail}")
+            anyhow!("Codex CLI（app-server）が終了しました: {tail}")
         }
     }
 
@@ -554,7 +554,7 @@ impl Host {
             let page = self.request("mcpServerStatus/list", params);
             let page = tokio::time::timeout(REQUEST_TIMEOUT, page)
                 .await
-                .map_err(|_| anyhow!("Codex CLI（app-server）が答えません"))??;
+                .map_err(|_| anyhow!("Codex CLI（app-server）が応答しません"))??;
             list.extend(page["data"].as_array().cloned().unwrap_or_default());
             cursor = page["nextCursor"].clone();
             if cursor.is_null() {
@@ -609,6 +609,6 @@ fn work_dir() -> Result<PathBuf> {
     let dir = base
         .unwrap_or_else(std::env::temp_dir)
         .join("tanacode-ex-codex-mcp");
-    create_private_dir(&dir).context("Codex の MCP のための置き場を作れません")?;
+    create_private_dir(&dir).context("Codex の MCP 用のフォルダを作成できません")?;
     Ok(dir)
 }

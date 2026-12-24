@@ -246,7 +246,7 @@ pub(crate) fn is_mostly_foreign(text: &str) -> bool {
 
 /// 補助プログラムの返事（JSON 1 行）を読みます。形が違えば Failed。
 pub(crate) fn parse_output(stdout: &str, count: usize) -> Outcome {
-    let unreadable = || Outcome::failed("翻訳の補助プログラムの返事を読めませんでした");
+    let unreadable = || Outcome::failed("翻訳の補助プログラムの応答を読み取れませんでした");
     let Ok(data) = serde_json::from_str::<Value>(stdout.trim()) else {
         return unreadable();
     };
@@ -350,7 +350,7 @@ fn run_helper(path: &std::path::Path, texts: &[String]) -> Outcome {
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Outcome::failed("時間内に訳し終わりませんでした");
+                return Outcome::failed("時間内に翻訳が完了しませんでした");
             }
         }
     }
@@ -638,8 +638,10 @@ impl Translations {
         };
         let texts = plan(text).texts;
         if texts.len() > MAX_TEXTS || texts.iter().map(String::len).sum::<usize>() > MAX_CHARS {
-            self.states
-                .insert(text, State::Failed(Outcome::failed("長すぎて訳せません")));
+            self.states.insert(
+                text,
+                State::Failed(Outcome::failed("長すぎるため翻訳できません")),
+            );
             return false;
         }
         if self.jobs.is_none() {

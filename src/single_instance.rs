@@ -123,7 +123,7 @@ pub(crate) fn acquire(dir: &Path, request: Request) -> std::io::Result<Startup> 
         let _ = std::fs::remove_file(&path);
         // 作れなくても（パスが長すぎるなど）起動は止めません。2 つ目は前に出せずに終わるだけです。
         let listener = std::os::unix::net::UnixListener::bind(&path)
-            .inspect_err(|error| eprintln!("単一起動のソケットを作れませんでした: {error}"))
+            .inspect_err(|error| eprintln!("単一起動のソケットを作成できませんでした: {error}"))
             .ok();
         Ok(Startup::Primary(Instance { lock, listener }))
     }
@@ -148,7 +148,7 @@ fn send(dir: &Path, request: Request) {
         }
     }
     eprintln!(
-        "動いている tanacode-ex につなげず、窓を前に出す頼みを送れませんでした（{}）",
+        "起動中の tanacode-ex に接続できず、ウインドウを前面に表示する依頼を送信できませんでした（{}）",
         path.display()
     );
 }
@@ -175,7 +175,7 @@ impl Instance {
             std::thread::Builder::new()
                 .name("single-instance".to_owned())
                 .spawn(move || serve(listener, flag, wake))
-                .inspect_err(|error| eprintln!("単一起動の受け口を始められませんでした: {error}"))
+                .inspect_err(|error| eprintln!("単一起動の受付を開始できませんでした: {error}"))
                 .ok();
         }
         #[cfg(not(unix))]

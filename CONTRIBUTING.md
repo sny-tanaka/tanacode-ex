@@ -23,7 +23,7 @@
 - Apple silicon の Mac と macOS 13 以降
 - Rust 1.96 以降と Cargo
 - cmake と ninja（`brew install cmake ninja`）
-- Xcode Command Line Tools（`xcode-select --install`。`make app` には macOS 15 以降の SDK が要ります）
+- Xcode Command Line Tools（`xcode-select --install`。`make app` には macOS 15 以降の SDK が必要です）
 
 初めてのビルドでは、CEF（アプリに組み込む Chromium、約 200MB）をダウンロードします。
 
@@ -34,11 +34,11 @@
 | `make try` | 作った `.app` を、毎回新しい空のデータのフォルダで開きます。いつものデータには触れません。同じ状態で続けるときは `make try TRY_DIR=…` |
 | `make check` | 整形（`cargo fmt --check`）と、警告をエラーにした `cargo clippy --all-targets`、同梱する許諾の文の一覧が今の依存と合っているかの確かめ |
 | `make licenses` | 許諾の文の一覧を今の依存から作り直します。依存を変えたら流して、差分を一緒に入れてください |
-| `cargo test` | テスト。API キーやログインは要りません |
+| `cargo test` | テスト。API キーやログインは必要ありません |
 
 `make app` の署名に使う証明書の決まりは、[使い方](docs/guide.md#ソースから)にあります。証明書が無いときの署名（ad-hoc）では、開くたびにキーチェーンの確認が出ることがあります。公証して配る zip を作る手順は、[配る zip を作る](docs/release.md)にあります。
 
-ふだん使っているアプリと同じデータのフォルダでは、2 つ同時に動きません。新しい版で開いたデータは、古い版で開けないことがあるので、開発中の物は `make try` で開くと安全です。ただし、`make try` で登録した API キーは、ふだんと同じキーチェーンに入り、フォルダを捨てても残ります。要らなくなったら、アプリの中で接続を消してください。
+ふだん使っているアプリと同じデータのフォルダでは、2 つ同時に動きません。新しいバージョンで開いたデータは、古いバージョンで開けないことがあるので、開発中の物は `make try` で開くと安全です。ただし、`make try` で登録した API キーは、ふだんと同じキーチェーンに入り、フォルダを捨てても残ります。不要になったら、アプリの中で接続を消してください。
 
 ## 書き方の決まり
 

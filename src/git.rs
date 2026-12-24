@@ -109,7 +109,7 @@ fn run_output(
     }
     child
         .wait_with_output()
-        .map_err(|error| format!("git の終わりを待てません: {error}"))
+        .map_err(|error| format!("git の終了を待機できません: {error}"))
 }
 
 /// tanacode-ex が自分で動かす、読むだけの git。インデックスも書き直しません（`GIT_OPTIONAL_LOCKS=0`）。
@@ -227,7 +227,7 @@ fn command_keys(cwd: &Path, budget: &mut usize, depth: usize) -> Result<Vec<Stri
             // 名前が UTF-8 で読めない設定は、打ち消しようがないので git を動かさない。
             if is_command_key(&String::from_utf8_lossy(name)) {
                 return Err(
-                    "このフォルダには、名前が UTF-8 でないため打ち消せない git の設定があります。"
+                    "このフォルダには、名前が UTF-8 ではないため無効にできない git の設定があります。"
                         .to_owned(),
                 );
             }
@@ -251,7 +251,7 @@ fn command_keys(cwd: &Path, budget: &mut usize, depth: usize) -> Result<Vec<Stri
     for dir in submodules(cwd) {
         if depth >= MAX_SUBMODULE_DEPTH || *budget == 0 {
             return Err(format!(
-                "取り出してあるサブモジュールが {MAX_SUBMODULES} 個か {MAX_SUBMODULE_DEPTH} 段より多いため、このフォルダでは git を動かしません。"
+                "チェックアウト済みのサブモジュールが {MAX_SUBMODULES} 個か {MAX_SUBMODULE_DEPTH} 階層を超えるため、このフォルダでは git を実行しません。"
             ));
         }
         *budget -= 1;
@@ -845,7 +845,7 @@ pub(crate) fn discard(cwd: &Path, paths: &[String]) -> Result<(), String> {
         } else {
             std::fs::remove_file(&target)
         };
-        removed.map_err(|error| format!("{path} を消せません: {error}"))?;
+        removed.map_err(|error| format!("{path} を削除できません: {error}"))?;
     }
     Ok(())
 }

@@ -506,7 +506,7 @@ impl Terminals {
     }
 
     fn owned(&self, agent: &str, id: Option<&str>) -> Result<String, String> {
-        let id = id.ok_or("id を指定してください（list_terminals で分かります）。")?;
+        let id = id.ok_or("id を指定してください（list_terminals で確認できます）。")?;
         let inner = self.lock();
         inner
             .list
@@ -514,7 +514,7 @@ impl Terminals {
             .find(|terminal| terminal.id == id && terminal.agent == agent)
             .map(|terminal| terminal.id.clone())
             .ok_or_else(|| {
-                format!("{id} というターミナルはありません。list_terminals で確かめてください。")
+                format!("{id} というターミナルはありません。list_terminals で確認してください。")
             })
     }
 
@@ -617,7 +617,7 @@ pub(crate) fn typed(arguments: &Value) -> Result<Typed, String> {
     if let Some(key) = arguments["key"].as_str() {
         let Some((_, shown, bytes)) = KEY_TABLE.iter().find(|(id, _, _)| *id == key) else {
             return Err(format!(
-                "key は {} のどれかにしてください。",
+                "key は {} のいずれかを指定してください。",
                 KEYS.join("・")
             ));
         };
@@ -631,11 +631,12 @@ pub(crate) fn typed(arguments: &Value) -> Result<Typed, String> {
         .ok_or("text か key を指定してください。")?;
     if text.contains('\n') || text.contains('\r') {
         return Err(
-            "text は 1 行にしてください。何行も打つときは、1 行ずつ呼んでください。".to_owned(),
+            "text は 1 行にしてください。複数行を入力するときは、1 行ずつ呼び出してください。"
+                .to_owned(),
         );
     }
     if text.chars().count() > TYPE_MAX_CHARS {
-        return Err(format!("text は {TYPE_MAX_CHARS} 字までです。"));
+        return Err(format!("text は {TYPE_MAX_CHARS} 文字までです。"));
     }
     // 制御文字は取り除く（Esc の並びでほかのことをさせないため）。
     let text: String = text.chars().filter(|char| !char.is_control()).collect();

@@ -333,12 +333,12 @@ fn result_of(item: &Value, refused: Option<&str>) -> ToolResult {
         return ToolResult::error(reason);
     }
     if status == "stopped" {
-        return ToolResult::error("ターンの終わりにまだ動いていたので、止めました。");
+        return ToolResult::error("ターンの終了時にまだ実行中だったため、停止しました。");
     }
     if item["type"] == "fileChange" {
         return match status {
-            "completed" => ToolResult::ok("書き換えました。"),
-            _ => ToolResult::error("書き換えられませんでした（パッチがファイルに当たりません）。"),
+            "completed" => ToolResult::ok("更新しました。"),
+            _ => ToolResult::error("編集できませんでした（パッチをファイルに適用できません）。"),
         };
     }
     let output = item["aggregatedOutput"].as_str().unwrap_or_default();

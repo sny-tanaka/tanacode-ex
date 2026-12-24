@@ -45,7 +45,7 @@ i=0
 while kill -0 "$pid" 2>/dev/null; do
   i=$((i + 1))
   if [ "$i" -gt 600 ]; then
-    echo "tanacode-ex が終わらないので、更新をやめました" >>"$log"
+    echo "tanacode-ex が終了しないため、更新を中止しました" >>"$log"
     echo 1 >"$result"
     exit 1
   fi

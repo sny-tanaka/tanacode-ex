@@ -5372,10 +5372,10 @@ mod tests {
     fn 判定役の理由は_1_行にそろえて長ければ切る() {
         let l = L10n::load(true);
         let shown = judge_allowed_text(&l, "頼まれた push で\n\n  取り消せる\tから");
-        assert_eq!(shown, "判定役が許可: 頼まれた push で 取り消せる から");
+        assert_eq!(shown, "AI の判定で許可: 頼まれた push で 取り消せる から");
         let long = "あ".repeat(JUDGE_REASON_MAX_CHARS * 2);
         let shown = judge_allowed_text(&l, &long);
-        let reason = shown.strip_prefix("判定役が許可: ").unwrap();
+        let reason = shown.strip_prefix("AI の判定で許可: ").unwrap();
         assert_eq!(reason.chars().count(), JUDGE_REASON_MAX_CHARS);
         assert!(reason.ends_with('…'));
     }

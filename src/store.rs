@@ -311,7 +311,7 @@ pub(crate) struct StoredAgent {
     pub outside_files: Vec<crate::outside_reads::Entry>,
 }
 
-/// エージェントのテンプレ（チャンネルをまたぐひな形）。チャンネルでは、テンプレから作ったエージェントを足します。
+/// エージェントのテンプレ（チャンネルをまたぐひな形）。画面と文書では「エージェント定義」と呼ぶ。チャンネルでは、テンプレから作ったエージェントを足します。
 /// 作ったエージェントは写しを持ち、テンプレをあとで変えても変わりません。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct StoredTemplate {

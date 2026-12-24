@@ -278,8 +278,8 @@ impl TanacodeApp {
         .map(Avatar::Template)
     }
 
-    /// エージェント（テンプレ）を作る・直す窓の、アイコンを選ぶ欄。`icon`（`Avatar::id` の形）を書き換え、画像を取り込む
-    /// ボタンが押されたかを返します。選んでいない間は、どれも選んだ形にしません（チャンネルに入れた複製は、それぞれの ID から
+    /// テンプレを作る・直す窓の、アイコンを選ぶ欄。`icon`（`Avatar::id` の形）を書き換え、画像を取り込む
+    /// ボタンが押されたかを返します。選んでいない間は、どれも選んだ形にしません（チャンネルに追加したエージェントは、それぞれの ID から
     /// 決まる別の顔になるので、窓の見本と同じ顔を選んだように見せないため）。
     pub(super) fn template_icon_field(&self, ui: &mut Ui, icon: &mut Option<String>) -> bool {
         let current = icon.as_deref().and_then(Avatar::from_id);

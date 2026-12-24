@@ -679,7 +679,7 @@ pub(crate) fn create_agent_definition() -> Value {
         json!({
             "name":{"type":"string","description":"Name to mention the agent with: 1 to 32 letters, digits, hyphens or underscores, not used by another agent in the channel. Optional; omit it to use the persona's name (with -2, -3, ... if taken) or claude-N."},
             "persona":{"type":"string","description":"Name of a persona from the workspace's .tanacode/agents or .claude/agents to give the agent. Optional."},
-            "template":{"type":"string","description":"Name of an agent template registered in tanacode-ex to create the agent from (its instructions, icon, connection, model and tools). Optional; you can create several agents from the same template to work in parallel. Do not combine with persona."}
+            "template":{"type":"string","description":"Name of an agent definition registered in tanacode-ex to create the agent from (its instructions, icon, connection, model and tools). Optional; you can create several agents from the same definition to work in parallel. Do not combine with persona."}
         }),
         &[],
     )
@@ -1013,13 +1013,15 @@ pub(crate) fn prepare_in(
                 .ok_or_else(|| "content を指定してください。".to_owned())?
                 .to_owned();
             if content.len() as u64 > MAX_FILE_BYTES {
-                return Err("5 MB を超える内容は書けません。".to_owned());
+                return Err("5 MB を超える内容は書き込めません。".to_owned());
             }
             let located = writable(crate::place::for_write(roots, relative)?)?;
             let pinned = crate::place::Pinned::new(roots, &located);
             let path = located.path.clone();
             if path.is_dir() {
-                return Err("フォルダには書けません。ファイルのパスを指定してください。".to_owned());
+                return Err(
+                    "フォルダには書き込めません。ファイルのパスを指定してください。".to_owned(),
+                );
             }
             let display = display_path(workspace, &path);
             let before = if path.exists() {
@@ -1052,7 +1054,7 @@ pub(crate) fn prepare_in(
                 .as_str()
                 .ok_or_else(|| "new_string を指定してください。".to_owned())?;
             if old.is_empty() {
-                return Err("old_string を指定してください。新しいファイルは write_workspace_file で作ります。".to_owned());
+                return Err("old_string を指定してください。新しいファイルは write_workspace_file で作成します。".to_owned());
             }
             if old == new {
                 return Err("old_string と new_string が同じです。".to_owned());
@@ -1064,11 +1066,11 @@ pub(crate) fn prepare_in(
             let occurrences = before.matches(old).count();
             let replace_all = args["replace_all"].as_bool().unwrap_or(false);
             if occurrences == 0 {
-                return Err("old_string がファイルに見つかりません。空白や改行まで、ファイルと同じに書いてください。".to_owned());
+                return Err("old_string がファイルに見つかりません。空白や改行まで、ファイルと一致させてください。".to_owned());
             }
             if occurrences > 1 && !replace_all {
                 return Err(format!(
-                    "old_string が {occurrences} か所にあります。前後の行を足して 1 か所に絞るか、replace_all を true にしてください。"
+                    "old_string が {occurrences} か所にあります。前後の行を追加して 1 か所に絞るか、replace_all を true にしてください。"
                 ));
             }
             let after = if replace_all {
@@ -1177,7 +1179,7 @@ fn walk_base(path: &str, pattern: &str) -> Result<String, String> {
     let rest = pattern.split('/').skip(fixed.len());
     if rest.into_iter().any(|part| part.contains("..")) {
         return Err(
-            "探す形の途中の .. は使えません。path でフォルダを指定してください。".to_owned(),
+            "検索パターンの途中の .. は使えません。path でフォルダを指定してください。".to_owned(),
         );
     }
     // 記号が 1 つも無ければ、最後はファイルの名前なので、その親からたどる。
@@ -1354,7 +1356,7 @@ fn canonical_root(workspace: &Path) -> Result<PathBuf, String> {
 }
 
 /// 確かめのあとでも、この Mac のファイルとして開けない先（`smb://` などの形）を指したときの文。
-const UNOPENABLE: &str = "この形の場所（smb:// や \\\\host\\ など）は、この Mac のファイルとして開けません。Finder でつないだあとの /Volumes の下のパスを使ってください。";
+const UNOPENABLE: &str = "この形の場所（smb:// や \\\\host\\ など）は、この Mac のファイルとして開けません。Finder で接続した後の /Volumes の下のパスを使ってください。";
 
 /// ネットワークの形のうち、この Mac のパスでない物（絶対パスでない `smb://…`・`\\host\…`）。
 fn unopenable(located: &crate::place::Located) -> bool {
@@ -1395,7 +1397,7 @@ impl OutsideWalk {
 /// 外を探して、機微な場所を飛ばしたときに結果へ足す知らせ。
 fn hidden_note(hidden: usize) -> String {
     format!(
-        "[作業フォルダの外の機微な場所（~/.ssh・シェルの設定・鍵など）にある {hidden} 件は飛ばしました。読むときは read_workspace_file でそのパスを指してください（確かめが入ります）]"
+        "[作業フォルダの外の機密情報を含む可能性のある場所（~/.ssh・シェルの設定・鍵など）にある {hidden} 件はスキップしました。読むときは read_workspace_file でそのパスを指定してください（確認が表示されます）]"
     )
 }
 
@@ -1469,11 +1471,11 @@ pub(crate) fn check_added_folder(workspace: &Path, folder: &Path) -> Result<Path
         return Err(format!("{} はフォルダではありません。", resolved.display()));
     }
     if resolved.parent().is_none() {
-        return Err("ディスクのいちばん上は追加できません。".to_owned());
+        return Err("ディスクのルートフォルダは追加できません。".to_owned());
     }
     if let Ok(root) = std::fs::canonicalize(workspace) {
         if resolved.starts_with(&root) {
-            return Err("ワークスペースの中のフォルダは、足さなくても使えます。".to_owned());
+            return Err("ワークスペースの中のフォルダは、追加しなくても使えます。".to_owned());
         }
         if root.starts_with(&resolved) {
             return Err("ワークスペースを含むフォルダは追加できません。".to_owned());
@@ -1619,14 +1621,14 @@ fn read_lines_of_big(path: &Path, offset: usize, limit: usize) -> Result<String,
             output.push('\n');
         }
         output.push_str(&format!(
-            "[{offset}〜{last} 行目を表示しています。大きなファイルなので全体の行数は数えていません。続きは offset と limit で読めます]"
+            "[{offset}〜{last} 行目を表示しています。大きなファイルのため全体の行数は数えていません。続きは offset と limit で読めます]"
         ));
     }
     Ok(output)
 }
 
 /// 文字として読めないファイルを読もうとしたときの文。
-const NOT_TEXT: &str = "テキスト（UTF-8）として読めないファイルです。中身を見るには、その種類に合うコマンド（unzip・textutil など）を run_command で使ってください。";
+const NOT_TEXT: &str = "テキスト（UTF-8）として読み込めないファイルです。内容を確認するには、その種類に合ったコマンド（unzip・textutil など）を run_command で使ってください。";
 
 fn read_lines(path: &Path, offset: usize, limit: usize) -> Result<String, String> {
     if std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > MAX_FILE_BYTES) {
@@ -1716,17 +1718,17 @@ fn compile_glob(pattern: &str) -> Result<ignore::overrides::Override, String> {
     let mut builder = ignore::overrides::OverrideBuilder::new("/");
     builder
         .add(pattern)
-        .map_err(|error| format!("glob のパターンを読めません: {error}"))?;
+        .map_err(|error| format!("glob のパターンが正しくありません: {error}"))?;
     builder
         .build()
-        .map_err(|error| format!("glob のパターンを読めません: {error}"))
+        .map_err(|error| format!("glob のパターンが正しくありません: {error}"))
 }
 
 fn compile_regex(pattern: &str, case_insensitive: bool) -> Result<regex::Regex, String> {
     regex::RegexBuilder::new(pattern)
         .case_insensitive(case_insensitive)
         .build()
-        .map_err(|error| format!("正規表現を読めません: {error}"))
+        .map_err(|error| format!("正規表現が正しくありません: {error}"))
 }
 
 /// フォルダの中のファイルを、.gitignore に従って順にたどります。`outside`（外を探すとき）があれば、機微な場所の
@@ -1806,7 +1808,7 @@ fn find_files(
         found.push(relative.to_string_lossy().into_owned());
     }
     let mut output = if found.is_empty() && note.is_none() {
-        "合うファイルはありません。".to_owned()
+        "一致するファイルはありません。".to_owned()
     } else {
         found.join("\n")
     };
@@ -1875,7 +1877,7 @@ fn search_files(
         }
     }
     let mut output = if matches.is_empty() && note.is_none() {
-        "合う行はありません。".to_owned()
+        "一致する行はありません。".to_owned()
     } else {
         matches.join("\n")
     };
@@ -1932,7 +1934,7 @@ async fn write_file(
     };
     if current.as_deref() != before {
         return ToolResult::error(
-            "確認のあとにファイルが変わりました。読み直してから、もう一度書いてください。",
+            "確認の後にファイルが変更されました。読み直してから、もう一度書き込んでください。",
         );
     }
     // フォルダを作る前にも照らす（外を指すリンクの先にフォルダを作らない）。
@@ -1971,7 +1973,7 @@ async fn edit_file(
         Ok(current) if current == before => {}
         _ => {
             return ToolResult::error(
-                "確認のあとにファイルが変わりました。読み直してから、もう一度編集してください。",
+                "確認の後にファイルが変更されました。読み直してから、もう一度編集してください。",
             );
         }
     }
@@ -2454,7 +2456,10 @@ async fn run_command(command: &str, timeout: Duration, workspace: &Path) -> Tool
             (format!("コマンドの終了を待てませんでした: {error}"), true)
         }
         CommandEnd::TimedOut => (
-            format!("{} 秒で終わらなかったため、止めました。", timeout.as_secs()),
+            format!(
+                "{} 秒以内に終了しなかったため、停止しました。",
+                timeout.as_secs()
+            ),
             true,
         ),
     };
@@ -2984,7 +2989,7 @@ mod tests {
         assert!(found.contains(&place.path("outside/notes.txt")), "{found}");
         assert!(
             !found.lines().any(|line| line.ends_with(".env"))
-                && found.contains("1 件は飛ばしました"),
+                && found.contains("1 件はスキップしました"),
             "{found}"
         );
         let search = place
@@ -3407,7 +3412,7 @@ mod tests {
         )
         .await;
         assert!(!none.is_error);
-        assert_eq!(none.content, "合うファイルはありません。");
+        assert_eq!(none.content, "一致するファイルはありません。");
     }
 
     #[tokio::test]
@@ -3466,7 +3471,7 @@ mod tests {
         .await;
         assert!(result.is_error);
         assert!(started.elapsed() < Duration::from_secs(10));
-        assert!(result.content.contains("1 秒で終わらなかった"));
+        assert!(result.content.contains("1 秒以内に終了しなかった"));
         assert!(result.content.contains("始め"));
         assert!(!result.content.contains("終わり"));
     }

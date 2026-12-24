@@ -3054,6 +3054,8 @@ pub(crate) struct TanacodeApp {
     remote_app: crate::remote_app::AppSide,
     /// スマホに出すチャンネルと一覧の覚え。
     phone: phone_channels::PhoneChannels,
+    /// スマホで開いている会話の、やることとタスク・入力の候補の材料。
+    phone_talk: phone_talk::PhoneTalk,
     remote_published: f64,
     /// 前に写しを作ったときに、スマホが開いていた会話（変わったら、間引きを待たずにすぐ作る）。
     remote_opened: std::collections::HashSet<String>,
@@ -3757,6 +3759,7 @@ impl TanacodeApp {
             remote_form: RemoteForm::default(),
             remote_app: crate::remote_app::AppSide::new(terminals.clone(), browsers.clone()),
             phone: phone_channels::PhoneChannels::default(),
+            phone_talk: phone_talk::PhoneTalk::default(),
             remote_published: f64::NEG_INFINITY,
             remote_opened: std::collections::HashSet::new(),
             remote_resync: 0,
@@ -4216,28 +4219,36 @@ impl TanacodeApp {
         let Some(path) = rfd::FileDialog::new().pick_folder() else {
             return;
         };
-        self.add_folder_path(self.current(), &workspace, &path);
+        let added = self.add_folder_path(self.current(), &workspace, &path);
+        self.tell_folder_failure(added);
     }
 
     /// エージェント `index` に追加フォルダ `path` を足します（手で選んだとき・「フォルダの外」の一覧から足すとき）。
     /// 足したら、その中に入った「フォルダの外」の行を一覧から外します（tanacode と同じく、追加フォルダの側に移る）。
-    fn add_folder_path(&mut self, index: usize, workspace: &Path, path: &Path) {
-        match tools::check_added_folder(workspace, path) {
-            Ok(folder) => {
-                let agent = &mut self.agents[index];
-                if !agent.added_folders.contains(&folder) {
-                    agent.added_folders.push(folder);
-                    self.save_agent(index);
-                }
-                let agent = &mut self.agents[index];
-                if crate::outside_reads::drop_added(&mut agent.outside_files, &agent.added_folders)
-                {
-                    self.save_outside_files(index);
-                }
-            }
-            Err(error) => {
-                self.notify_failure("added_folder_failed", error);
-            }
+    /// 足せなければ、わけを返します。
+    fn add_folder_path(
+        &mut self,
+        index: usize,
+        workspace: &Path,
+        path: &Path,
+    ) -> Result<(), String> {
+        let folder = tools::check_added_folder(workspace, path)?;
+        let agent = &mut self.agents[index];
+        if !agent.added_folders.contains(&folder) {
+            agent.added_folders.push(folder);
+            self.save_agent(index);
+        }
+        let agent = &mut self.agents[index];
+        if crate::outside_reads::drop_added(&mut agent.outside_files, &agent.added_folders) {
+            self.save_outside_files(index);
+        }
+        Ok(())
+    }
+
+    /// 追加フォルダを足せなかったわけを知らせます。
+    fn tell_folder_failure(&mut self, added: Result<(), String>) {
+        if let Err(error) = added {
+            self.notify_failure("added_folder_failed", error);
         }
     }
 
@@ -4344,7 +4355,8 @@ impl TanacodeApp {
                     self.notify_error(self.l.t("added_folder_no_workspace"));
                     return;
                 };
-                self.add_folder_path(index, &workspace, &path);
+                let added = self.add_folder_path(index, &workspace, &path);
+                self.tell_folder_failure(added);
             }
         }
     }
@@ -9358,6 +9370,23 @@ impl TanacodeApp {
         dialog: &ExportDialog,
         entries: &[Entry],
     ) -> std::io::Result<Option<String>> {
+        let (name, html) = self.export_html(dialog, entries);
+        let mut picker = rfd::FileDialog::new()
+            .set_title(self.l.t("export_title"))
+            .set_file_name(&name)
+            .add_filter("HTML", &["html"]);
+        if let Ok(home) = std::env::var("HOME") {
+            picker = picker.set_directory(PathBuf::from(home).join("Downloads"));
+        }
+        let Some(path) = picker.save_file() else {
+            return Ok(None);
+        };
+        crate::export::save(&path, &html)?;
+        Ok(Some(path.to_string_lossy().into_owned()))
+    }
+
+    /// 書き出す HTML と、そのファイルの名前。
+    fn export_html(&self, dialog: &ExportDialog, entries: &[Entry]) -> (String, String) {
         let agent = &self.agents[dialog.agent];
         let l = &self.l;
         let range = crate::export::slice(entries, dialog.from, dialog.to);
@@ -9426,18 +9455,7 @@ impl TanacodeApp {
             agent.title.as_deref().unwrap_or(&agent.name),
             &l.t("export_default_name"),
         );
-        let mut picker = rfd::FileDialog::new()
-            .set_title(l.t("export_title"))
-            .set_file_name(&name)
-            .add_filter("HTML", &["html"]);
-        if let Some(home) = &home {
-            picker = picker.set_directory(PathBuf::from(home).join("Downloads"));
-        }
-        let Some(path) = picker.save_file() else {
-            return Ok(None);
-        };
-        crate::export::save(&path, &html)?;
-        Ok(Some(path.to_string_lossy().into_owned()))
+        (name, html)
     }
 
     /// 自分の投稿を消してよいか確かめる窓。
@@ -14675,31 +14693,40 @@ impl TanacodeApp {
 
     /// 最適化圧縮のボタン。続きに要ることをメモに書かせ、会話を消してメモから再開します。
     fn compact_now(&mut self, now: f64) {
-        let current = self.current();
-        if self.agent().history.is_empty() {
-            return;
-        }
-        if let Some(key) = self.compact_refusal(current) {
+        if let Err(key) = self.start_compact(self.current(), now) {
             self.notify_error(self.l.t(key));
-            return;
+        }
+    }
+
+    /// エージェント（`index`）の会話の圧縮を始めます（まだ会話が無ければ何もしない）。始められなければ、わけ（文言の鍵）を返します。
+    fn start_compact(&mut self, index: usize, now: f64) -> Result<(), &'static str> {
+        if self.agents[index].history.is_empty() {
+            return Ok(());
+        }
+        if let Some(key) = self.compact_refusal(index) {
+            return Err(key);
         }
         let item = ChatItem::Notice {
             text: self.l.t("compact_requested"),
             kind: NoticeKind::Compacted,
         };
-        match self.start_run(current, item, Request::Compact, "", now) {
-            Ok(()) => self.agents[current].to_latest = true,
-            Err(key) => self.notify_error(self.l.t(key)),
-        }
+        self.start_run(index, item, Request::Compact, "", now)?;
+        self.agents[index].to_latest = true;
+        Ok(())
     }
 
     /// 選んでいるエージェントのコンテキストの量（トークンの見積もり）と、コンテキストの大きさ。
     fn context_usage(&self) -> (usize, usize) {
-        let agent = self.agent();
+        self.context_usage_of(self.current())
+    }
+
+    /// エージェント（`index`）のコンテキストの量と大きさ。
+    fn context_usage_of(&self, index: usize) -> (usize, usize) {
+        let agent = &self.agents[index];
         let tokens = agent
             .context_tokens
             .unwrap_or_else(|| compact::estimate_history(&agent.history));
-        (tokens, self.compact_config(self.current()).window)
+        (tokens, self.compact_config(index).window)
     }
 
     /// エージェント（`index`）の圧縮の設定。大きさは、エージェントで手で決めたもの、最後の依頼で決まったもの、
@@ -19174,32 +19201,11 @@ impl TanacodeApp {
         }
         let items = found
             .iter()
-            .map(|command| {
-                let detail = match command.source {
-                    crate::commands::Source::Builtin(crate::commands::Builtin::Compact) => {
-                        self.l.t("command_compact")
-                    }
-                    crate::commands::Source::Builtin(crate::commands::Builtin::Export) => {
-                        self.l.t("command_export")
-                    }
-                    crate::commands::Source::Builtin(crate::commands::Builtin::OutputStyle) => {
-                        self.l.t("command_output_style")
-                    }
-                    crate::commands::Source::Builtin(crate::commands::Builtin::ReloadPlugins) => {
-                        self.l.t("command_reload_plugins")
-                    }
-                    // MCP の prompt は、どのサーバーの物かと引数（必須は <名前>、ほかは [名前]）を出す。
-                    crate::commands::Source::McpPrompt(ref prompt) => {
-                        mcp_prompt_detail(prompt, &self.l)
-                    }
-                    _ => command.description.clone(),
-                };
-                Suggestion {
-                    label: format!("/{}", command.name),
-                    detail,
-                    member: None,
-                    icon: None,
-                }
+            .map(|command| Suggestion {
+                label: format!("/{}", command.name),
+                detail: self.command_detail(command),
+                member: None,
+                icon: None,
             })
             .collect();
         let names = found.iter().map(|command| command.name.clone()).collect();
@@ -19209,6 +19215,20 @@ impl TanacodeApp {
             items,
             action: SuggestionAction::Command { names },
         })
+    }
+
+    /// コマンドの候補に添える説明。
+    fn command_detail(&self, command: &crate::commands::Command) -> String {
+        use crate::commands::{Builtin, Source};
+        match &command.source {
+            Source::Builtin(Builtin::Compact) => self.l.t("command_compact"),
+            Source::Builtin(Builtin::Export) => self.l.t("command_export"),
+            Source::Builtin(Builtin::OutputStyle) => self.l.t("command_output_style"),
+            Source::Builtin(Builtin::ReloadPlugins) => self.l.t("command_reload_plugins"),
+            // MCP の prompt は、どのサーバーの物かと引数（必須は <名前>、ほかは [名前]）を出す。
+            Source::McpPrompt(prompt) => mcp_prompt_detail(prompt, &self.l),
+            _ => command.description.clone(),
+        }
     }
 
     /// 補完の候補を入力欄に入れます。
@@ -21109,20 +21129,24 @@ impl TanacodeApp {
             return list.clone();
         }
         let now = ui.input(|input| input.time);
-        let jobs = self.background.brief(&key);
         // 終わった（止まった）ものは「止めている途中」から外す。
         let background = &self.background;
         self.task_stopping.retain(|id| background.is_running(id));
-        let agent = self.agent();
-        let list = std::rc::Rc::new(tasks::collect(
-            &agent.items,
-            &agent.workflows,
-            &jobs,
-            &self.task_stopping,
-            now,
-        ));
+        let list = std::rc::Rc::new(self.tasks_of(self.current(), now));
         self.task_cache = Some((pass, key, list.clone()));
         list
+    }
+
+    /// エージェント（`index`）のタスクの一覧。
+    fn tasks_of(&self, index: usize, now: f64) -> Vec<tasks::Task> {
+        let agent = &self.agents[index];
+        tasks::collect(
+            &agent.items,
+            &agent.workflows,
+            &self.background.brief(&agent.key),
+            &self.task_stopping,
+            now,
+        )
     }
 
     /// タスクを止めます（今は裏のコマンドだけ。ほかは止める口が無いので何もしない）。止める頼みを送れたら、
@@ -25269,9 +25293,11 @@ impl TanacodeApp {
         }
         self.refresh_schedule_cache();
         self.prepare_phone_places(now);
+        self.prepare_phone_talk(now);
         for key in &self.remote_opened {
+            let depth = self.remote_app.depth(key);
             if let Some(agent) = self.agents.iter_mut().find(|agent| agent.key == *key) {
-                agent.offer_rows(crate::remote_app::MAX_ITEMS);
+                agent.offer_rows(depth);
             }
         }
         let snapshot = self.remote_snapshot();
@@ -25356,9 +25382,10 @@ impl TanacodeApp {
             Command::Definition(request) => self.answer_definition_request(&request),
             Command::Member(request) => self.answer_member_request(&request),
             Command::Ask(request) => self.answer_ask_request(&request),
-            Command::Agent(request) => self.answer_agent_request(&request),
+            Command::Agent(request) => self.answer_agent_request(&request, now),
             Command::Channel(request) => self.answer_channel_request(&request),
             Command::Schedule(request) => self.answer_schedule_request(&request),
+            Command::Talk(request) => self.answer_talk_request(&request, now),
             Command::Permission { agent, id, reply } => {
                 let Some(index) = find(&self.agents, &agent) else {
                     return;
@@ -25645,6 +25672,8 @@ impl TanacodeApp {
         use crate::remote_app as ra;
         use serde_json::json;
         let l = &self.l;
+        // 出す行の数（スマホで上へ送ると増える）。
+        let depth = self.remote_app.depth(&agent.key);
         let people = self.agent_index(&agent.key).map(|index| self.people(index));
         let now = store::now_secs();
         // 引用できる行の名前と、引用した行の中身（箱に出す）を足す。
@@ -25713,11 +25742,12 @@ impl TanacodeApp {
                 )
             }
             ChatItem::AttachedFiles(names) => ra::files_item("", "", &self.files_for_phone(names)),
-            // 下で除くかまとめるので、ここには来ない。
-            ChatItem::Thinking(_) | ChatItem::Aside(_) => serde_json::Value::Null,
+            // 補足は下でまとめるので、ここには来ない。
+            ChatItem::Thinking(text) => ra::thinking_item(text),
+            ChatItem::Aside(_) => serde_json::Value::Null,
         };
-        // 遠隔の画面には畳む部品が無い。考えは出さず、続いた補足の行は 1 行にまとめて、件数の枠を食わないようにする。
-        // 新しい方から MAX_ITEMS 件だけ作る（`run` は続いた補足の行で、新しい順）。
+        // 考えは畳んで出す。続いた補足の行は 1 行にまとめて、件数の枠を食わないようにする。
+        // 新しい方から `depth` 件だけ作る（`run` は続いた補足の行で、新しい順）。
         let summary = |run: &[&crate::aside::Aside]| {
             let title = conversation::aside_title(l, run[0]);
             let text = if run.len() == 1 {
@@ -25735,8 +25765,8 @@ impl TanacodeApp {
         let mut skip = agent.items.len();
         for (at, item) in agent.items.iter().enumerate().rev() {
             match item {
-                ChatItem::Thinking(_) | ChatItem::Aside(_) if items.len() >= ra::MAX_ITEMS => break,
-                ChatItem::Thinking(_) => {}
+                ChatItem::Thinking(_) | ChatItem::Aside(_) if items.len() >= depth => break,
+                ChatItem::Thinking(text) if text.trim().is_empty() => {}
                 ChatItem::Aside(aside) => run.push(aside),
                 // 文を書かずにファイルだけを送った依頼は、すぐ後ろの行のカードだけを出す（引用があれば、箱は出す）。
                 ChatItem::User(text)
@@ -25750,7 +25780,7 @@ impl TanacodeApp {
                         items.push(summary(&run));
                         run.clear();
                     }
-                    if items.len() >= ra::MAX_ITEMS {
+                    if items.len() >= depth {
                         break;
                     }
                     items.push(convert(at, item));
@@ -25758,7 +25788,7 @@ impl TanacodeApp {
             }
             skip = at;
         }
-        if !run.is_empty() && items.len() < ra::MAX_ITEMS {
+        if !run.is_empty() && items.len() < depth {
             items.push(summary(&run));
         }
         items.reverse();
@@ -25789,12 +25819,15 @@ impl TanacodeApp {
             "asks": self.phone_asks(agent),
             "scheduled": self.phone_scheduled_messages(&agent.key),
         });
-        if let (Some(index), Some(head)) = (self.agent_index(&agent.key), head.as_object_mut())
-            && let serde_json::Value::Object(queue) = self.queue_for_phone(index)
-        {
-            head.extend(queue);
+        if let (Some(index), Some(head)) = (self.agent_index(&agent.key), head.as_object_mut()) {
+            for more in [self.queue_for_phone(index), self.phone_talk_head(index)] {
+                if let serde_json::Value::Object(more) = more {
+                    head.extend(more);
+                }
+            }
         }
-        // 省いたのは会話の行だけを数える（出さない考えと、まとめる補足は数えない）。
+        head["more"] = json!(skip > 0 && depth < ra::MAX_POSTS);
+        // 省いたのは会話の行だけを数える（考えと、まとめる補足は数えない）。
         let omitted = agent.items[..skip]
             .iter()
             .filter(|item| !is_aside_like(item))
@@ -37660,7 +37693,7 @@ mod tests {
     }
 
     #[test]
-    fn 遠隔の画面には考えを出さず_続いた補足の行は_1_行にまとめる() {
+    fn スマホの会話では考えを_1_件として出し_続いた補足の行は_1_行にまとめる() {
         use crate::aside::{Aside, AsideKind};
         let dir = workspace();
         let mut app = empty_app(true, dir.path());
@@ -37689,11 +37722,11 @@ mod tests {
             .iter()
             .map(|item| item["kind"].as_str().unwrap())
             .collect();
-        assert_eq!(kinds, ["user", "notice", "assistant", "notice"]);
-        assert_eq!(items[1]["text"], "補足 3 件 · 最新: 警告: 三");
+        assert_eq!(kinds, ["user", "thinking", "notice", "assistant", "notice"]);
+        assert_eq!(items[2]["text"], "補足 3 件 · 最新: 警告: 三");
         // 名前の無い補足も、見出しが切れない。
         assert_eq!(
-            items[3]["text"],
+            items[4]["text"],
             "API の呼び出しを再試行しています: （名前なし）"
         );
         assert_eq!(value["omitted"], 0);
@@ -37701,7 +37734,7 @@ mod tests {
         // 省いた件数は、会話の行だけを数える（前に考えと補足が混じっていても）。
         let agent = app.agent_mut();
         agent.items.clear();
-        for n in 0..crate::remote_app::MAX_ITEMS + 3 {
+        for n in 0..crate::remote_app::FIRST_POSTS + 3 {
             agent.items.push(ChatItem::User(format!("頼み {n}")));
             agent.items.push(ChatItem::Thinking("思考".to_owned()));
             agent
@@ -37714,11 +37747,11 @@ mod tests {
         )
         .unwrap();
         let items = value["items"].as_array().unwrap();
-        assert_eq!(items.len(), crate::remote_app::MAX_ITEMS);
+        assert_eq!(items.len(), crate::remote_app::FIRST_POSTS);
         let shown_users = items.iter().filter(|item| item["kind"] == "user").count();
         assert_eq!(
             value["omitted"],
-            crate::remote_app::MAX_ITEMS + 3 - shown_users
+            crate::remote_app::FIRST_POSTS + 3 - shown_users
         );
     }
 
@@ -60750,6 +60783,176 @@ mod tests {
     }
 
     #[test]
+    fn スマホの会話にやることとタスクが出て_タスクを停止できる() {
+        use crate::background::JobState;
+        use serde_json::json;
+        let dir = workspace();
+        let mut app = empty_app(false, dir.path());
+        let key = app.agents[0].key.clone();
+        let list = json!({ "list": "やること", "kind": "todo", "description": "", "cards": [{ "title": "読む" }, { "title": "直す" }] });
+        assert!(!crate::memo::call(&app.memo, &key, "memo_add", &list).is_error);
+        let age = std::time::Duration::from_secs(12);
+        let (id, stopped) = app.background.insert_for_test(
+            &key,
+            "npm run dev",
+            Some("開発サーバー"),
+            JobState::Running,
+            "ready\n",
+            age,
+        );
+        app.background.insert_for_test(
+            &key,
+            "cargo test",
+            None,
+            JobState::Exited(Some(0)),
+            "",
+            age,
+        );
+        phone_opens(&app, &key);
+        app.sync_remote_app(1.0);
+        app.sync_remote_app(20.0);
+        let shown = remote_conversation_json(&app, &key);
+        let todo = &shown["todos"][0];
+        assert_eq!(
+            (&todo["done"], &todo["total"], &todo["current"]),
+            (&json!(0), &json!(2), &json!("読む"))
+        );
+        // 会話には実行中の物だけ、エージェントの画面には終わった物も出す
+        let tasks = shown["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0]["progress"], "ready");
+        let info = phone_screen(&mut app, json!({ "kind": "agent_info", "agent": key }));
+        assert_eq!(info["talk"]["tasks"].as_array().unwrap().len(), 2);
+        let detail = json!({ "kind": "talk_task", "agent": key, "task": id });
+        assert_eq!(phone_screen(&mut app, detail)["lines"], json!(["ready"]));
+        let stop = json!({ "kind": "talk_stop_task", "agent": key, "task": id });
+        assert_eq!(phone_screen(&mut app, stop)["state"], "done");
+        assert!(stopped.unwrap().try_recv().is_ok());
+        let gone = json!({ "kind": "talk_stop_task", "agent": key, "task": "none" });
+        assert_eq!(phone_screen(&mut app, gone)["state"], "refused");
+    }
+
+    #[test]
+    fn スマホの会話に考えを出し_上へ送ると前の発言も出る() {
+        use serde_json::json;
+        let dir = workspace();
+        let mut app = empty_app(false, dir.path());
+        let key = app.agents[0].key.clone();
+        for n in 0..80 {
+            app.agents[0]
+                .items
+                .push(ChatItem::User(format!("依頼 {n}")));
+        }
+        app.agents[0]
+            .items
+            .push(ChatItem::Thinking("比べる".to_owned()));
+        phone_opens(&app, &key);
+        let mut read = |depth: usize, now: f64| {
+            app.remote_app.link().viewing.update(1, |seen| {
+                seen.agent = Some(key.clone());
+                seen.depth = depth;
+            });
+            app.sync_remote_app(now);
+            let shown = remote_conversation_json(&app, &key);
+            (
+                shown["items"].as_array().unwrap().clone(),
+                shown["more"].clone(),
+            )
+        };
+        let (items, more) = read(0, 1.0);
+        assert_eq!((items.len(), more), (50, json!(true)));
+        assert_eq!(
+            items.last().unwrap(),
+            &json!({ "kind": "thinking", "text": "比べる" })
+        );
+        let (items, more) = read(100, 20.0);
+        assert_eq!((items.len(), more), (81, json!(false)));
+        assert_eq!(items[0]["text"], "依頼 0");
+    }
+
+    #[test]
+    fn スマホの入力欄に候補を出し_追加フォルダと書き出しができる() {
+        use serde_json::json;
+        let home = crate::delegation_facts::home_dir().unwrap();
+        let outer = tempfile::Builder::new()
+            .prefix("tanacode-ex-test-")
+            .tempdir_in(&home)
+            .unwrap();
+        let extra = outer.path().canonicalize().unwrap();
+        let dir = workspace();
+        std::fs::write(dir.path().join("invoice.md"), "x").unwrap();
+        let mut app = empty_app(false, dir.path());
+        let key = app.agents[0].key.clone();
+        let mut ask = |app: &mut TanacodeApp, kind: &str, more: serde_json::Value| {
+            let mut message = more;
+            message["kind"] = kind.into();
+            message["agent"] = key.clone().into();
+            phone_screen(app, message)
+        };
+        let rows = ask(&mut app, "talk_suggest", json!({ "text": "/comp" }));
+        assert_eq!(rows["rows"][0]["text"], "/compact ");
+        let rows = ask(&mut app, "talk_suggest", json!({ "text": "見て @invo" }));
+        assert_eq!(rows["rows"][0]["text"], "見て @invoice.md ");
+        let rows = ask(&mut app, "talk_suggest", json!({ "text": "ふつうの文" }));
+        assert_eq!(rows["rows"], json!([]));
+
+        // 追加フォルダは、ホームと外付けディスクの中だけを受ける
+        let folder = extra.to_str().unwrap();
+        for (path, state) in [("/etc", "refused"), (folder, "done")] {
+            let added = ask(&mut app, "talk_add_folder", json!({ "folder": path }));
+            assert_eq!(added["state"], state, "{path}");
+        }
+        assert_eq!(app.agents[0].added_folders, vec![extra.clone()]);
+        ask(&mut app, "talk_remove_folder", json!({ "folder": folder }));
+        assert!(app.agents[0].added_folders.is_empty());
+
+        app.agents[0]
+            .items
+            .push(ChatItem::User("税率を直して".to_owned()));
+        let options = json!({ "tool_output": true, "diffs": true, "tilde": true });
+        let file = ask(&mut app, "talk_export", options);
+        assert!(file["html"].as_str().unwrap().contains("税率を直して"));
+        assert!(file["name"].as_str().unwrap().ends_with(".html"));
+    }
+
+    #[test]
+    fn スマホから返事を訳すと_訳し終わったあとに文が届く() {
+        use serde_json::json;
+        let dir = workspace();
+        let mut app = empty_app(false, dir.path());
+        let key = app.agents[0].key.clone();
+        let ask = json!({ "kind": "talk_translate", "agent": key, "row": "r", "retry": false });
+        assert_eq!(phone_screen(&mut app, ask.clone())["state"], "gone");
+        app.translations =
+            std::cell::RefCell::new(crate::translate::Translations::with_runner(Some(
+                std::sync::Arc::new(|texts: &[String]| crate::translate::Outcome::Done {
+                    texts: texts.iter().map(|_| "訳した文".to_owned()).collect(),
+                }),
+            )));
+        app.agents[0].items.push(ChatItem::Assistant {
+            label: String::new(),
+            text: "Fixed the tax rate.".to_owned(),
+        });
+        phone_opens(&app, &key);
+        app.sync_remote_app(1.0);
+        let shown = remote_conversation_json(&app, &key);
+        assert_eq!(shown["translates"], true);
+        let row = shown["items"][0]["row"].clone();
+        let ask = json!({ "kind": "talk_translate", "agent": key, "row": row, "retry": false });
+        assert_eq!(phone_screen(&mut app, ask.clone())["state"], "loading");
+        for _ in 0..100 {
+            app.poll_translations();
+            let value = phone_screen(&mut app, ask.clone());
+            if value["state"] == "ready" {
+                assert_eq!(value["text"], "訳した文");
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("訳が届かない");
+    }
+
+    #[test]
     fn スマホから投稿を予約し_時刻の変更と取り消しができる() {
         use serde_json::json;
         let dir = workspace();
@@ -68880,6 +69083,10 @@ mod phone_channels;
 /// スマホからのエージェント定義の一覧・追加・編集。
 #[path = "phone_definitions.rs"]
 mod phone_definitions;
+
+/// スマホの、エージェントとの会話の操作。
+#[path = "phone_talk.rs"]
+mod phone_talk;
 
 /// スマホからの予約投稿と予約送信。
 #[path = "phone_schedule.rs"]

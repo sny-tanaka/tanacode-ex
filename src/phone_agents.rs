@@ -11,11 +11,11 @@ use crate::remote_app::{AgentDeed, AgentRequest};
 use serde_json::{Value, json};
 
 impl TanacodeApp {
-    pub(super) fn answer_agent_request(&mut self, request: &AgentRequest) {
+    pub(super) fn answer_agent_request(&mut self, request: &AgentRequest, now: f64) {
         let value = match self.live_agent(&request.agent) {
             None => json!({ "state": "gone" }),
             Some(index) => match request.deed {
-                AgentDeed::Info => self.agent_info(index),
+                AgentDeed::Info => self.agent_info(index, now),
                 AgentDeed::Archive => self.archive_from_phone(index),
                 AgentDeed::Master => self.make_master_from_phone(index),
                 AgentDeed::SaveDefinition => {
@@ -34,7 +34,8 @@ impl TanacodeApp {
     }
 
     /// エージェントの画面に出す中身と、今できない操作の理由。
-    fn agent_info(&self, index: usize) -> Value {
+    fn agent_info(&mut self, index: usize, now: f64) -> Value {
+        let talk = self.talk_info(index, now);
         let agent = &self.agents[index];
         let master = self.mastered_channel(index).is_some();
         let channel = self.channel_position(&agent.channel);
@@ -53,6 +54,7 @@ impl TanacodeApp {
                 Err(block) => self.l.t(block.note_key()),
             }),
             "archive": self.archive_block(index).unwrap_or_default(),
+            "talk": talk,
             "definition": definition,
             "overwrites": self.templates.iter().any(|template| template.name == definition),
         })

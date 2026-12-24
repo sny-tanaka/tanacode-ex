@@ -3,7 +3,7 @@
 //! Mac の画面（egui のループ）が、エージェントの一覧と会話を JSON にして `watch` で出し、スマホからの頼み（依頼を送る・確認に答える・
 //! 質問に答える）を `mpsc` で受けます。待ち受け（`remote_server`）はこの 2 つをつなぐだけで、エージェントには触りません。
 //! 決めたこと:
-//! - 一覧と会話は、読める形の要約だけを押し出す（会話は終わりから `MAX_ITEMS` 件、文は `MAX_TEXT` 字まで）
+//! - 一覧と会話は、読める形の要約だけを押し出す（会話は終わりから `FIRST_POSTS` 件、文は `MAX_TEXT` 字まで）
 //! - ファイルなどの中身は押し出さず、スマホが頼んだときに待ち受けが作って返す（`remote_contents`）。そのために、
 //!   会話ごとの作業フォルダを `Snapshot` に入れる。スマホがファイルを書いたら、Mac に読み直させる（`Command::FilesChanged`）
 //! - ツールの行は、読んだ・書いたファイルと中身（入力・差分・出力）の有無を出す（スマホは行からファイルを開き、中身は
@@ -20,8 +20,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use tokio::sync::watch;
 
-/// スマホへ出す会話の件数（終わりから）。
-pub(crate) const MAX_ITEMS: usize = 50;
 /// スマホへ出す 1 つの文の長さの上限（字）。
 pub(crate) const MAX_TEXT: usize = 4000;
 /// ツールのまとまりで出す行の数の上限（終わりから）。
@@ -31,7 +29,7 @@ pub(crate) const MAX_AGENT_KEY: usize = 128;
 /// スマホから送れる依頼の長さの上限（字）。
 pub(crate) const MAX_REQUEST: usize = 20_000;
 
-/// チャンネルを開いたときに出す投稿の数（終わりから）。スマホが上へ送ると、`MAX_POSTS` まで増やして頼む。
+/// 会話とチャンネルを開いたときに出す件数（終わりから）。スマホが上へ送ると、`MAX_POSTS` まで増やして頼む。
 pub(crate) const FIRST_POSTS: usize = 50;
 /// 1 つの場所で出す投稿と一覧の行の数の上限。
 pub(crate) const MAX_POSTS: usize = 1000;
@@ -952,6 +950,107 @@ pub(crate) fn parse_channel_request(message: &Value) -> Option<ChannelRequest> {
     })
 }
 
+/// エージェントとの会話への、スマホからの操作。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum TalkDeed {
+    /// 最適化圧縮を始める。
+    Compact,
+    /// オンラインにする・オフラインにする。
+    Online {
+        on: bool,
+    },
+    /// 裏のコマンドを止める。
+    StopTask {
+        task: String,
+    },
+    /// タスク 1 つの中身（出力の終わり・ワークフローのエージェント）。
+    Task {
+        task: String,
+    },
+    /// 入力の候補（`text` はキャレットの前までの文）。
+    Suggest {
+        text: String,
+    },
+    /// 追加フォルダを足す・外す。
+    AddFolder {
+        folder: String,
+    },
+    RemoveFolder {
+        folder: String,
+    },
+    /// 会話を HTML にする。
+    Export {
+        options: crate::export::Options,
+    },
+    /// 発言か投稿を日本語に訳す。`retry` なら、訳せなかった物を訳し直す。
+    Translate {
+        row: String,
+        retry: bool,
+    },
+}
+
+/// 会話の操作の依頼（`{type:call, kind:talk_compact など, agent: 会話の鍵, …}`。翻訳は、チャンネルとスレッドの鍵も受ける）。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TalkRequest {
+    pub agent: String,
+    pub deed: TalkDeed,
+    pub answer: Answer<Value>,
+}
+
+/// 会話の操作の依頼の種類の頭。
+const TALK_CALL: &str = "talk_";
+/// 入力の候補を頼む文の長さの上限（字節）。
+const MAX_SUGGEST: usize = 20_000;
+/// タスクの ID（ツールの呼び出しの ID か、裏のコマンドの ID）の長さの上限（字節）。
+const MAX_TASK_ID: usize = 256;
+
+/// 会話の操作の依頼を読む（形が違えば `None`）。
+pub(crate) fn parse_talk_request(message: &Value) -> Option<TalkRequest> {
+    let short = |key: &str, max: usize| {
+        message[key]
+            .as_str()
+            .filter(|value| !value.is_empty() && value.len() <= max)
+            .map(str::to_owned)
+    };
+    let flag = |key: &str| message[key].as_bool();
+    let deed = match message["kind"].as_str()?.strip_prefix(TALK_CALL)? {
+        "compact" => TalkDeed::Compact,
+        "online" => TalkDeed::Online { on: flag("on")? },
+        "stop_task" => TalkDeed::StopTask {
+            task: short("task", MAX_TASK_ID)?,
+        },
+        "task" => TalkDeed::Task {
+            task: short("task", MAX_TASK_ID)?,
+        },
+        "suggest" => TalkDeed::Suggest {
+            text: short("text", MAX_SUGGEST)?,
+        },
+        "add_folder" => TalkDeed::AddFolder {
+            folder: short("folder", MAX_DEFINITION_FIELD)?,
+        },
+        "remove_folder" => TalkDeed::RemoveFolder {
+            folder: short("folder", MAX_DEFINITION_FIELD)?,
+        },
+        "export" => TalkDeed::Export {
+            options: crate::export::Options {
+                tool_output: flag("tool_output")?,
+                diffs: flag("diffs")?,
+                home_to_tilde: flag("tilde")?,
+            },
+        },
+        "translate" => TalkDeed::Translate {
+            row: short("row", MAX_TOKEN)?,
+            retry: flag("retry")?,
+        },
+        _ => return None,
+    };
+    Some(TalkRequest {
+        agent: agent_of(message)?,
+        deed,
+        answer: Answer::default(),
+    })
+}
+
 /// 予約への、スマホからの操作（チャンネル・スレッドへの投稿と、エージェントへの依頼）。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ScheduleDeed {
@@ -1065,6 +1164,7 @@ pub(crate) fn is_screen_call(kind: &str) -> bool {
         ASK_CALL,
         CHANNEL_CALL,
         SCHEDULE_CALL,
+        TALK_CALL,
     ]
     .iter()
     .any(|head| kind.starts_with(head))
@@ -1079,6 +1179,9 @@ pub(crate) fn parse_screen_command(message: &Value, answer: Answer<Value>) -> Op
     } else if kind.starts_with(AGENT_CALL) {
         let request = parse_agent_request(message)?;
         Some(Command::Agent(AgentRequest { answer, ..request }))
+    } else if kind.starts_with(TALK_CALL) {
+        let request = parse_talk_request(message)?;
+        Some(Command::Talk(TalkRequest { answer, ..request }))
     } else if kind.starts_with(SCHEDULE_CALL) {
         let request = parse_schedule_request(message)?;
         Some(Command::Schedule(ScheduleRequest { answer, ..request }))
@@ -1208,6 +1311,7 @@ pub(crate) enum Command {
     Agent(AgentRequest),
     Channel(ChannelRequest),
     Schedule(ScheduleRequest),
+    Talk(TalkRequest),
     Permission {
         agent: String,
         id: String,
@@ -1518,6 +1622,11 @@ pub(crate) fn mark_item(item: &mut Value, row: Option<&str>, text: &str, quote: 
     if let Some(quote) = quote {
         item["quote"] = quote;
     }
+}
+
+/// エージェントの考え（スマホでは畳んで出す）。
+pub(crate) fn thinking_item(text: &str) -> Value {
+    json!({ "kind": "thinking", "text": clip(text.trim()) })
 }
 
 pub(crate) fn notice_item(text: &str, danger: bool) -> Value {

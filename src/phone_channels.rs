@@ -289,6 +289,7 @@ impl TanacodeApp {
             "members": members,
             "working": busy,
             "asks": asks,
+            "translates": self.translations.borrow().available(),
             "scheduled": self.phone_scheduled_posts(index, root),
         })
     }

@@ -2661,19 +2661,16 @@ impl MemberLink {
     }
 }
 
-/// エージェントを作るもと。テンプレの ID か、`None` なら標準（何も設定しない claude）。
-type AgentSource = Option<String>;
-
 /// チャンネルを作るダイアログの書きかけ。
 #[derive(Clone, Debug, Default)]
 struct ChannelDraft {
     name: String,
     /// チャンネルの作業フォルダ（必須）。
     workspace: Option<PathBuf>,
-    /// チャンネルマスターを作るもと（必須。標準かテンプレ）。
-    master: AgentSource,
-    /// ほかに参加させるエージェント。もとごとの人数（同じテンプレから何人でも）。
-    members: Vec<(AgentSource, usize)>,
+    /// チャンネルマスターを作るテンプレの ID（必須。選ぶまで窓の次へ進めない）。
+    master: Option<String>,
+    /// ほかに参加させるエージェント。テンプレの ID ごとの人数（同じテンプレから何人でも）。
+    members: Vec<(String, usize)>,
     /// 作れなかった理由（文言のキー）。
     problem: Option<&'static str>,
     /// Slack と同じく 2 段で作る。false は名前・フォルダ・マスター、true はエージェントの追加。
@@ -3311,7 +3308,7 @@ impl TanacodeApp {
                 crate::cef_host::start(appkit.ns_view.as_ptr(), data_dir.as_deref());
             }
         }
-        let mut app = Self::with_store(&cc.egui_ctx, settings, is_ja, data_dir.clone());
+        let mut app = Self::build(&cc.egui_ctx, settings, is_ja, data_dir.clone());
         app.licenses_page = crate::licenses::page();
         // 案内を出すときだけ、OS の氏名を名前の欄のはじめの値にする（人が決めるまで保存しない）。
         if app.channels.is_empty()
@@ -3367,8 +3364,24 @@ impl TanacodeApp {
         Self::with_store(ctx, settings, is_ja, None)
     }
 
-    /// 保存済みの設定と、`data_dir` に保存したセッションとチャンネルから画面を組み立てます（通信はしません）。
+    /// `build` に、チャンネルが 1 つも無ければ `general` を足した物（テストの多くは、チャンネルが 1 つある所から始める）。
+    #[cfg(test)]
     pub(crate) fn with_store(
+        ctx: &egui::Context,
+        settings: Settings,
+        is_ja: bool,
+        data_dir: Option<PathBuf>,
+    ) -> Self {
+        let mut app = Self::build(ctx, settings, is_ja, data_dir);
+        if app.channels.is_empty() && !app.settings.connections.is_empty() {
+            app.create_channel();
+        }
+        app
+    }
+
+    /// 保存済みの設定と、`data_dir` に保存したセッションとチャンネルから画面を組み立てます（通信はしません）。
+    /// チャンネルが 1 つも無ければ、作らずに案内を出します（マスターのもとのテンプレは、人が作って選ぶため）。
+    fn build(
         ctx: &egui::Context,
         settings: Settings,
         is_ja: bool,
@@ -3917,12 +3930,7 @@ impl TanacodeApp {
         app.remote_form.port = app.settings.remote_port.to_string();
         app.apply_remote();
         app.load_translations();
-        if app.channels.is_empty() {
-            // 接続がまだ無い（初めての起動）なら、エージェントを置かずに案内を出す。
-            if !app.settings.connections.is_empty() {
-                app.create_channel();
-            }
-        } else {
+        if !app.channels.is_empty() {
             // 最後に動きのあったチャンネルを開く。
             let latest = (0..app.channels.len())
                 .max_by_key(|&index| (app.channels[index].updated_at, index))
@@ -6874,8 +6882,9 @@ impl TanacodeApp {
             .any(|channel| channel.members.iter().any(|member| member == key))
     }
 
-    /// 新しいチャンネルを、今の作業フォルダ（選んでいるエージェントか、前回のフォルダ）と標準のチャンネルマスターで
-    /// 作って選びます。初めての起動で、前回のフォルダがあるときに使います。フォルダが無ければ作りません。
+    /// 新しいチャンネルを、今の作業フォルダ（選んでいるエージェントか、前回のフォルダ）と、何も設定しない
+    /// チャンネルマスターで作って選びます（テスト用）。フォルダが無ければ作りません。
+    #[cfg(test)]
     fn create_channel(&mut self) {
         let workspace = self
             .agents
@@ -6893,6 +6902,7 @@ impl TanacodeApp {
     }
 
     /// チャンネルを作るダイアログを開きます。作業フォルダは選んでいるチャンネル（なければ前回のフォルダ）から引き継ぎます。
+    /// マスターは、テンプレが 1 つだけならそれを選んでおき、いくつもあれば人が選びます。
     fn new_channel(&mut self) {
         // 案内で書きかけの名前があれば、先に決める（使えない名前なら理由を出して止まる）。
         if self.channels.is_empty() && !self.settle_profile_step() {
@@ -6913,9 +6923,14 @@ impl TanacodeApp {
             View::Inbox | View::Threads | View::Drafts => None,
         }
         .or_else(|| settings_workspace(&self.settings));
+        let master = match self.templates.as_slice() {
+            [only] => Some(only.id.clone()),
+            _ => None,
+        };
         self.channel_draft = Some(ChannelDraft {
             name: self.next_channel_name(),
             workspace,
+            master,
             ..ChannelDraft::default()
         });
     }
@@ -7032,7 +7047,7 @@ impl TanacodeApp {
         self.save_agent(master);
         for (source, count) in &draft.members {
             for _ in 0..*count {
-                self.add_member(index, source.as_deref(), None);
+                self.add_member(index, Some(source), None);
             }
         }
         self.settings.workspace = Some(workspace);
@@ -7072,7 +7087,7 @@ impl TanacodeApp {
         agent.effort = template.effort.clone();
     }
 
-    /// チャンネルに、標準（`template` が `None`）かテンプレからエージェントを 1 人作って入れます。
+    /// チャンネルに、テンプレからエージェントを 1 人作って入れます（`template` が `None` なら何も設定しない）。
     /// 名前を入れなければ、テンプレの名前（重なれば番号つき）にします。作れたら、その位置を返します。
     /// 人の操作から呼ぶので、作れなかった理由と注意はトーストで知らせます。
     fn add_member(
@@ -20746,7 +20761,8 @@ impl TanacodeApp {
                 // ダイアログ（設定・確認なども）はみな egui の Modal で描くので、モーダルの層があるかを egui に聞く
                 // （前のフレームの層。窓を足しても、ここに並べ直さなくてよい）。
                 let modal = ctx.memory(|memory| memory.top_modal_layer().is_some());
-                let ready = !self.channels.is_empty() || self.default_connection().is_some();
+                let ready = !self.channels.is_empty()
+                    || (self.default_connection().is_some() && !self.templates.is_empty());
                 if !modal && self.channel_draft.is_none() && ready {
                     // 右クリックのメニューや選ぶ欄を開いたままなら、窓の後ろに残らないよう閉じる。
                     egui::Popup::close_all(ctx);
@@ -26875,14 +26891,23 @@ impl TanacodeApp {
     /// 作る前の、空の下書き（名前は空いているもの）。Mac の窓とスマホの画面で同じ物から始める。
     fn blank_template(&self, id: String) -> StoredTemplate {
         let now = store::now_secs();
+        // 最初の 1 つは、どの接続とモデルで動くかを見て選べるよう、既定の接続とモデルを選んだ状態で始める。
+        let first = self
+            .default_connection()
+            .filter(|_| self.templates.is_empty())
+            .map(|profile| profile.id.clone());
+        let model = first
+            .is_some()
+            .then(|| self.model.trim().to_owned())
+            .filter(|model| !model.is_empty());
         StoredTemplate {
             id,
             name: self.unique_template_name("agent"),
             persona: None,
             persona_prompt: String::new(),
             icon: None,
-            connection_id: None,
-            model: None,
+            connection_id: first,
+            model,
             builtins_off: Vec::new(),
             context_size: None,
             effort: None,
@@ -27601,6 +27626,12 @@ impl TanacodeApp {
                 let now = store::now_secs();
                 edited.created_at = now;
                 edited.updated_at = now;
+                // チャンネルを作る窓から来たなら、作ったテンプレをマスターに選んでその窓へ戻る。
+                if let Some(draft) = &mut self.channel_draft
+                    && draft.master.is_none()
+                {
+                    draft.master = Some(edited.id.clone());
+                }
                 self.store_template(edited);
                 return;
             }
@@ -27828,6 +27859,10 @@ impl TanacodeApp {
 
     /// 「エージェントを追加」の窓（Slack の「メンバーを追加」）。選んだテンプレからチャンネルにエージェントを追加します。
     fn add_agents_dialog(&mut self, ui: &mut Ui) {
+        // この窓から新しいテンプレを作っている間は、そちらだけを出す（窓は 1 つずつ）。
+        if self.agent_profile.is_some() {
+            return;
+        }
         let Some(mut adding) = self.add_agents.take() else {
             return;
         };
@@ -27841,7 +27876,7 @@ impl TanacodeApp {
             .replace("{name}", &channel.name);
         let query = adding.query.trim().to_lowercase();
         let matches = |name: &str| query.is_empty() || name.to_lowercase().contains(&query);
-        // 並び: テンプレ、標準、作業フォルダの人格。
+        // 並び: テンプレ、作業フォルダの人格。
         let mut rows: Vec<(InviteChoice, String, String)> = self
             .templates
             .iter()
@@ -27860,14 +27895,6 @@ impl TanacodeApp {
                 )
             })
             .collect();
-        let standard = self.l.t("template_standard");
-        if matches(&standard) || matches("claude") {
-            rows.push((
-                InviteChoice::New,
-                standard,
-                self.l.t("add_agents_standard_note"),
-            ));
-        }
         rows.extend(
             adding
                 .personas
@@ -27884,6 +27911,7 @@ impl TanacodeApp {
         );
         let folder_missing = self.channel_workspace(channel).is_none();
         let mut choose_folder = false;
+        let mut new_template = false;
         let mut chosen = None;
         let clear = self.l.t("search_clear");
         let close_label = self.l.t("close");
@@ -27941,7 +27969,9 @@ impl TanacodeApp {
                         });
                     });
                 }
-                if rows.is_empty() {
+                if self.templates.is_empty() {
+                    new_template = no_templates(ui, &self.l);
+                } else if rows.is_empty() {
                     widgets::form_help(ui, &self.l.t("add_agents_none"));
                 }
                 if !adding.added.is_empty() {
@@ -28002,6 +28032,9 @@ impl TanacodeApp {
         }
         if !close {
             self.add_agents = Some(adding);
+            if new_template {
+                self.new_template();
+            }
         }
     }
 
@@ -28013,7 +28046,6 @@ impl TanacodeApp {
         personas: &[Persona],
     ) -> Result<Invited, String> {
         match choice {
-            InviteChoice::New => self.try_invite_new_agent(channel, None, None),
             InviteChoice::Persona(persona) => {
                 self.try_invite_new_agent(channel, personas.get(*persona).cloned(), None)
             }
@@ -29477,6 +29509,8 @@ impl TanacodeApp {
         if self.channels.is_empty() {
             self.welcome(ui);
             self.channel_dialog(ui);
+            // 最初のチャンネルを作る窓から、テンプレを作るとき。
+            self.agent_profile_dialog(ui);
             return;
         }
         // エクスプローラーとエディタは、見ているチャンネルかセッションのフォルダを見る（`workbench_folder`）。
@@ -29570,33 +29604,20 @@ impl TanacodeApp {
         self.agent_mut().scroll_to_bottom = false;
     }
 
-    /// 初めての起動の案内。接続を登録し、作業フォルダを選んで最初のチャンネルを作るまでを 2 つの手順で示す。
+    /// 初めての起動の案内。接続を登録し、テンプレを 1 つ作り、作業フォルダを選んで最初のチャンネルを作るまでを示す。
     /// 接続が無いうちはエージェントを置かない（つながらないエージェントがいると紛らわしいため）。
-    /// エージェントを作るもとの名前（標準か、テンプレの名前）。
-    fn source_label(&self, source: &AgentSource) -> String {
-        match source.as_deref().and_then(|id| self.template(id)) {
-            Some(template) => format!("@{}", template.name),
-            None => self.l.t("template_standard"),
-        }
-    }
-
     /// チャンネルを作るダイアログ。名前・作業フォルダ・チャンネルマスター（必須）・参加者を選びます。
     fn channel_dialog(&mut self, ui: &mut Ui) {
+        // この窓から新しいテンプレを作っている間は、そちらだけを出す（窓は 1 つずつ。作るか閉じると、書きかけのまま戻る）。
+        if self.agent_profile.is_some() {
+            return;
+        }
         let Some(mut draft) = self.channel_draft.take() else {
             return;
         };
         let l = &self.l;
-        let mut sources: Vec<AgentSource> = vec![None];
-        sources.extend(
-            self.templates
-                .iter()
-                .map(|template| Some(template.id.clone())),
-        );
-        let labels: Vec<String> = sources
-            .iter()
-            .map(|source| self.source_label(source))
-            .collect();
         let mut choose_folder = false;
+        let mut new_template = false;
         let mut create = false;
         let mut cancel = false;
         let mut next = false;
@@ -29650,7 +29671,8 @@ impl TanacodeApp {
                                 increase: &increase,
                                 at_max: &increase,
                             };
-                            for (source, label) in sources.iter().zip(&labels) {
+                            for template in &self.templates {
+                                let source = &template.id;
                                 let count = draft
                                     .members
                                     .iter()
@@ -29662,7 +29684,8 @@ impl TanacodeApp {
                                     // 高さを先に決め、名前を右の部品の真ん中にそろえる。
                                     ui.set_min_height(tokens::CTL_MD);
                                     ui.label(
-                                        RichText::new(label).font(tokens::TextRole::Body.font()),
+                                        RichText::new(format!("@{}", template.name))
+                                            .font(tokens::TextRole::Body.font()),
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         // 人数に上限は無いので、増やすはいつでも押せる。
@@ -29761,43 +29784,43 @@ impl TanacodeApp {
                                 &l.t("post_master_tag"),
                                 status_ui::TagTone::Master,
                             );
-                            // テンプレはアバター 16、標準は User の印。
-                            let templates: Vec<Option<StoredTemplate>> = sources
-                                .iter()
-                                .map(|source| {
-                                    source.as_deref().and_then(|id| self.template(id)).cloned()
-                                })
-                                .collect();
+                            // 選べるテンプレが無ければ、欄の代わりに、作る入口を出す。
+                            if self.templates.is_empty() {
+                                return;
+                            }
                             let app: &Self = self;
-                            let painters: Vec<widgets::MarkPainter<'_>> = templates
+                            let painters: Vec<widgets::MarkPainter<'_>> = app
+                                .templates
                                 .iter()
                                 .map(|template| {
                                     Box::new(move |ui: &Ui, rect: Rect| {
-                                        if let Some(template) = template {
-                                            app.paint_template_avatar(ui, rect, template);
-                                        }
+                                        app.paint_template_avatar(ui, rect, template);
                                     })
                                         as Box<dyn Fn(&Ui, Rect) + '_>
                                 })
                                 .collect();
-                            let items = sources
+                            let items = app
+                                .templates
                                 .iter()
-                                .zip(&labels)
-                                .zip(&templates)
                                 .zip(&painters)
-                                .map(|(((source, label), template), paint)| {
-                                    let mark = match template {
-                                        Some(_) => Mark::Paint(paint.as_ref()),
-                                        None => Mark::Icon(Icon::User),
-                                    };
-                                    SelectItem::new(source.clone(), mark, label.clone())
+                                .map(|(template, paint)| {
+                                    SelectItem::new(
+                                        Some(template.id.clone()),
+                                        Mark::Paint(paint.as_ref()),
+                                        format!("@{}", template.name),
+                                    )
                                 })
                                 .collect();
                             Select::new("channel_master", items)
                                 .width(240.0)
+                                .placeholder(l.t("channel_master_pick"))
                                 .filter_hint(l.t("select_filter"))
                                 .show(ui, &mut draft.master);
                         });
+                        if self.templates.is_empty() {
+                            ui.add_space(tokens::SP_4);
+                            new_template = no_templates(ui, l);
+                        }
                     });
                 if let Some(problem) = draft.problem {
                     ui.label(
@@ -29807,7 +29830,9 @@ impl TanacodeApp {
                     );
                 }
             });
-            let ready = !draft.name.trim().is_empty() && draft.workspace.is_some();
+            let ready = !draft.name.trim().is_empty()
+                && draft.workspace.is_some()
+                && draft.master.is_some();
             let next_label = l.t("channel_create_next");
             if parts.footer(
                 DialogFooter::new().confirm(
@@ -29852,6 +29877,9 @@ impl TanacodeApp {
             }
         }
         self.channel_draft = Some(draft);
+        if new_template {
+            self.new_template();
+        }
     }
 
     fn welcome(&mut self, ui: &mut Ui) {
@@ -29866,6 +29894,8 @@ impl TanacodeApp {
         let mut open_settings = false;
         let mut choose = false;
         let mut create = false;
+        let mut new_template = false;
+        let mut edit_template = None;
         let mut profile_step = std::mem::take(&mut self.profile_step);
         let mut profile_action = user_profile::ProfileStepAction::default();
         // 縦の真ん中に置くための、前に描いたときに測った中身の高さ（窓より高ければ上から並べてスクロールする）。
@@ -29998,7 +30028,55 @@ impl TanacodeApp {
                                 },
                             );
                             ui.add_space(tokens::SP_12);
-                            step(ui, "3", l.t("welcome_channel"), false, &mut |ui| {
+                            // テンプレを 1 つ、人が作る。どの接続とモデルで動くかを、ここで見て選ぶ。
+                            step(
+                                ui,
+                                "3",
+                                l.t("welcome_template"),
+                                !self.templates.is_empty(),
+                                &mut |ui| match self.templates.as_slice() {
+                                    [] => {
+                                        note(ui, l.t("welcome_template_help"));
+                                        if ui
+                                            .add_enabled_ui(connected.is_some(), |ui| {
+                                                icon_text_button(
+                                                    ui,
+                                                    Icon::Add,
+                                                    &l.t("no_templates_new"),
+                                                )
+                                            })
+                                            .inner
+                                            .clicked()
+                                        {
+                                            new_template = true;
+                                        }
+                                        if connected.is_none() {
+                                            note(ui, l.t("welcome_channel_wait"));
+                                        }
+                                    }
+                                    [only] => {
+                                        note(ui, self.template_summary(only));
+                                        if icon_text_button(
+                                            ui,
+                                            Icon::Edit,
+                                            &l.t("welcome_profile_change"),
+                                        )
+                                        .clicked()
+                                        {
+                                            edit_template = Some(only.id.clone());
+                                        }
+                                    }
+                                    many => note(
+                                        ui,
+                                        many.iter()
+                                            .map(|template| format!("@{}", template.name))
+                                            .collect::<Vec<_>>()
+                                            .join(" "),
+                                    ),
+                                },
+                            );
+                            ui.add_space(tokens::SP_12);
+                            step(ui, "4", l.t("welcome_channel"), false, &mut |ui| {
                                 note(ui, l.t("welcome_channel_help"));
                                 let folder = workspace
                                     .as_ref()
@@ -30019,7 +30097,7 @@ impl TanacodeApp {
                                         .truncate(),
                                     );
                                 });
-                                let ready = connected.is_some();
+                                let ready = connected.is_some() && !self.templates.is_empty();
                                 if ui
                                     .add_enabled_ui(ready, |ui| {
                                         text_button(
@@ -30034,7 +30112,10 @@ impl TanacodeApp {
                                 {
                                     create = true;
                                 }
-                                if !ready {
+                                // すぐ前の手順で足りない物だけを言う（接続が無いことは、テンプレの手順に出ている）。
+                                if self.templates.is_empty() {
+                                    note(ui, l.t("welcome_template_wait"));
+                                } else if !ready {
                                     note(ui, l.t("welcome_channel_wait"));
                                 }
                             });
@@ -30060,11 +30141,36 @@ impl TanacodeApp {
             self.settings.workspace = Some(path);
             self.save_settings();
         }
-        if create && self.default_connection().is_some() {
+        if new_template {
+            self.new_template();
+        }
+        if let Some(id) = edit_template {
+            self.open_agent_profile(&id);
+        }
+        if create && self.default_connection().is_some() && !self.templates.is_empty() {
             self.new_channel();
         }
         self.settings_window(ui);
         self.notices_area(ui);
+    }
+
+    /// テンプレの名前と、使う接続・モデル（決めていなければ今の既定）を 1 行にした物。
+    fn template_summary(&self, template: &StoredTemplate) -> String {
+        let chosen = template
+            .connection_id
+            .as_deref()
+            .and_then(|id| self.connection_profile(id))
+            .zip(template.model.as_deref());
+        let (connection, model) = match chosen {
+            Some((profile, model)) => (Some(profile), model),
+            None => (self.default_connection(), self.model.trim()),
+        };
+        let connection = connection.map_or("", |profile| profile.name.as_str());
+        [&format!("@{}", template.name), connection, model]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ")
     }
 
     /// 名前とアイコンを変える窓を開きます。
@@ -34452,8 +34558,6 @@ fn new_agent_button(ui: &mut Ui, width: f32, label: &str) -> bool {
 /// メンバーを招く欄で選んだもの。
 #[derive(Clone)]
 enum InviteChoice {
-    /// 新しいエージェント。
-    New,
     /// 人格（`invite_personas` の位置）から作るエージェント。
     Persona(usize),
     /// テンプレ（ID）から作るエージェント。
@@ -34908,6 +35012,13 @@ fn folder_row(
         });
     });
     clicked
+}
+
+/// 選べるテンプレが 1 つも無いときの、説明と「作る」ボタン。押されたら真を返します。
+fn no_templates(ui: &mut Ui, l: &L10n) -> bool {
+    widgets::form_help(ui, &l.t("no_templates_help"));
+    ui.add_space(tokens::SP_4);
+    icon_text_button(ui, Icon::Add, &l.t("no_templates_new")).clicked()
 }
 
 /// コンテキストの一覧の行の、割合の棒の太さ・行の下の辺からの離れ・色の濃さ。
@@ -39077,6 +39188,7 @@ mod tests {
         };
         let mut app = TanacodeApp::with_settings(&egui::Context::default(), settings, false);
         app.channels.clear();
+        app.store_template(reviewer_template());
         let mut harness = harness(app);
         harness.run_steps(2);
         assert!(harness.state().channels.is_empty());
@@ -45701,8 +45813,23 @@ mod tests {
         }
     }
 
-    /// チャンネルの見出しの「エージェントを追加」から、標準のエージェントを 1 人足して窓を閉じる。
-    fn add_standard_agent(harness: &mut Harness<'_, TanacodeApp>) {
+    /// チャンネルの見出しの「エージェントを追加」から、エージェントを 1 人足して窓を閉じる。もとのテンプレ「claude」は、
+    /// 左の一覧でエージェントの @claude と紛れないよう、足す間だけ置く。
+    fn add_plain_agent(harness: &mut Harness<'_, TanacodeApp>) {
+        harness.state_mut().store_template(StoredTemplate {
+            id: "t-claude".to_owned(),
+            name: "claude".to_owned(),
+            persona: None,
+            persona_prompt: String::new(),
+            icon: None,
+            connection_id: None,
+            model: None,
+            builtins_off: Vec::new(),
+            context_size: None,
+            effort: None,
+            created_at: 1,
+            updated_at: 1,
+        });
         harness
             .get_by_role_and_label(egui::accesskit::Role::Button, "Add agents to #general")
             .click();
@@ -45711,6 +45838,7 @@ mod tests {
         harness.run_steps(3);
         // 行の「追加」はすぐ足すので、決定のボタンは無く、右上の × で閉じる。
         harness.get_all_by_label("Close").last().unwrap().click();
+        harness.state_mut().delete_template("t-claude");
         harness.run_steps(3);
     }
 
@@ -45726,7 +45854,7 @@ mod tests {
         // エージェントはチャンネルの「エージェントを追加」で足し、一覧ではそのチャンネルの下に並ぶ。
         harness.get_by_label("# general").click();
         harness.run_steps(3);
-        add_standard_agent(&mut harness);
+        add_plain_agent(&mut harness);
         assert_eq!(harness.state().agents.len(), 2);
         assert_eq!(harness.state().agents[1].name, "claude-2");
         assert_eq!(
@@ -60498,7 +60626,7 @@ mod tests {
             name: "review".to_owned(),
             workspace: None,
             master: Some("t-reviewer".to_owned()),
-            members: vec![(Some("t-reviewer".to_owned()), 2), (None, 1)],
+            members: vec![("t-reviewer".to_owned(), 2)],
             problem: None,
             adding: false,
         };
@@ -60524,13 +60652,13 @@ mod tests {
             .iter()
             .map(|key| app.agents[app.agent_index(key).unwrap()].name.clone())
             .collect();
-        // テンプレの名前を、重なれば番号を付けて使う。標準は claude。
-        assert_eq!(names, ["reviewer", "reviewer-2", "reviewer-3", "claude"]);
+        // テンプレの名前を、重なれば番号を付けて使う。
+        assert_eq!(names, ["reviewer", "reviewer-2", "reviewer-3"]);
         let master = app.agent_index(&channel.master).unwrap();
         assert_eq!(app.agents[master].name, "reviewer");
         assert_eq!(app.agents[master].workspace.as_deref(), Some(dir.path()));
         // テンプレの設定は、作ったエージェントの写しになる。
-        for key in &channel.members[..3] {
+        for key in &channel.members {
             let agent = &app.agents[app.agent_index(key).unwrap()];
             assert_eq!(agent.persona_prompt, "コードを読んで指摘する");
             assert_eq!(
@@ -60998,6 +61126,173 @@ mod tests {
         harness.run_steps(3);
         assert!(harness.state().channel_draft.is_none());
         assert_eq!(harness.state().channels.len(), 1);
+    }
+
+    #[test]
+    fn チャンネルを作る窓のマスターは_テンプレが1つなら選んであり_いくつもあれば選ぶまで進めない() {
+        let dir = workspace();
+        let mut app = ollama_app(dir.path());
+        app.store_template(reviewer_template());
+        app.new_channel();
+        let master = |app: &TanacodeApp| app.channel_draft.as_ref().unwrap().master.clone();
+        assert_eq!(master(&app).as_deref(), Some("t-reviewer"));
+        app.store_template(StoredTemplate {
+            id: "t-writer".to_owned(),
+            name: "writer".to_owned(),
+            ..reviewer_template()
+        });
+        app.new_channel();
+        assert_eq!(master(&app), None);
+        let mut harness = harness(app);
+        harness.run_steps(6);
+        // 選ぶまで「次へ」は押せない。並ぶのはテンプレだけ。
+        harness.get_by_label("Next").click();
+        harness.run_steps(3);
+        assert!(!harness.state().channel_draft.as_ref().unwrap().adding);
+        harness.get_by_label("Choose an agent definition").click();
+        harness.run_steps(6);
+        assert!(harness.query_by_label_contains("Standard").is_none());
+        harness.get_all_by_label("@writer").last().unwrap().click();
+        harness.run_steps(6);
+        assert_eq!(master(harness.state()).as_deref(), Some("t-writer"));
+        harness.get_by_label("Next").click();
+        harness.run_steps(3);
+        assert!(harness.state().channel_draft.as_ref().unwrap().adding);
+        assert!(harness.query_by_label_contains("Standard").is_none());
+    }
+
+    #[test]
+    fn 案内では_自分でテンプレを1つ作るまでチャンネルを作れず_接続とモデルは選んだ形で始まる() {
+        let dir = workspace();
+        let mut harness = harness_sized(welcome_app(dir.path()), egui::vec2(1280.0, 1200.0));
+        harness.run_steps(6);
+        harness.get_by_label("Create an agent definition first.");
+        // ボタンも ⌘N も効かない。
+        harness.get_by_label("Create channel").scroll_to_me();
+        harness.run_steps(3);
+        harness.get_by_label("Create channel").click();
+        harness.run_steps(3);
+        harness.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::N);
+        harness.run_steps(3);
+        assert!(harness.state().channel_draft.is_none());
+        // 作る窓は、今の既定の接続とモデルを選んだ形で始まる。閉じれば何も残らない。
+        harness
+            .get_by_label("Create an agent definition")
+            .scroll_to_me();
+        harness.run_steps(3);
+        harness.get_by_label("Create an agent definition").click();
+        harness.run_steps(6);
+        let profile = harness.state().agent_profile.as_ref().unwrap();
+        let draft = profile.draft.as_ref().unwrap();
+        assert_eq!(draft.connection_id.as_deref(), Some("ollama"));
+        assert_eq!(draft.model.as_deref(), Some("example-model"));
+        harness.key_press(egui::Key::Escape);
+        harness.run_steps(6);
+        assert!(harness.state().templates.is_empty());
+        harness
+            .get_by_label("Create an agent definition")
+            .scroll_to_me();
+        harness.run_steps(3);
+        harness.get_by_label("Create an agent definition").click();
+        harness.run_steps(6);
+        harness.get_by_label("Create").click();
+        harness.run_steps(6);
+        // できた物と、使う接続・モデルが手順に出て、チャンネルを作れるようになる。
+        harness.get_by_label("@agent · Ollama · example-model");
+        assert!(
+            harness
+                .query_by_label("Create an agent definition first.")
+                .is_none()
+        );
+        harness.get_by_label("Create channel").scroll_to_me();
+        harness.run_steps(3);
+        harness.get_by_label("Create channel").click();
+        harness.run_steps(6);
+        let id = harness.state().templates[0].id.clone();
+        let draft = harness.state().channel_draft.as_ref().unwrap();
+        assert_eq!(draft.master, Some(id));
+        harness.get_by_label("Next").click();
+        harness.run_steps(6);
+        harness.get_by_label("Skip for now").click();
+        harness.run_steps(6);
+        let app = harness.state();
+        assert_eq!(app.channels.len(), 1);
+        let master = app.agent_index(&app.channels[0].master).unwrap();
+        assert_eq!(app.agents[master].name, "agent");
+        assert_eq!(
+            app.agents[master].connection,
+            Some(("ollama".to_owned(), "example-model".to_owned()))
+        );
+    }
+
+    #[test]
+    fn テンプレが無ければ_チャンネルを作る窓は先へ進めず_わけと作る入口を出す() {
+        let dir = workspace();
+        let mut app = ollama_app(dir.path());
+        app.new_channel();
+        app.channel_draft.as_mut().unwrap().name = "billing".to_owned();
+        let mut harness = harness(app);
+        harness.run_steps(6);
+        harness.get_by_label_contains("You need an agent definition");
+        harness.get_by_label("Next").click();
+        harness.run_steps(3);
+        assert!(!harness.state().channel_draft.as_ref().unwrap().adding);
+        harness.get_by_label("Create an agent definition").click();
+        harness.run_steps(6);
+        // 作っている間は、チャンネルの窓を重ねない。閉じると、書きかけのまま戻る。
+        assert!(
+            harness
+                .query_by_label("Channel master (required)")
+                .is_none()
+        );
+        harness.key_press(egui::Key::Escape);
+        harness.run_steps(6);
+        let draft = harness.state().channel_draft.as_ref().unwrap();
+        assert_eq!((draft.name.as_str(), &draft.master), ("billing", &None));
+        harness.get_by_label("Create an agent definition").click();
+        harness.run_steps(6);
+        harness.get_by_label("Create").click();
+        harness.run_steps(6);
+        // 作ったテンプレがマスターに選ばれ、先へ進める。
+        let id = harness.state().templates[0].id.clone();
+        let draft = harness.state().channel_draft.as_ref().unwrap();
+        assert_eq!(draft.master, Some(id));
+        harness.get_by_label("Next").click();
+        harness.run_steps(3);
+        assert!(harness.state().channel_draft.as_ref().unwrap().adding);
+    }
+
+    #[test]
+    fn チャンネルが無ければ_接続とフォルダがあっても勝手に作らず_案内を出す() {
+        let dir = workspace();
+        let settings = ollama_app(dir.path()).settings.clone();
+        let app = TanacodeApp::build(&egui::Context::default(), settings, false, None);
+        assert!(app.channels.is_empty() && app.agents.is_empty());
+        let mut harness = harness(app);
+        harness.run_steps(3);
+        harness.get_by_label("Welcome to tanacode-ex");
+    }
+
+    #[test]
+    fn エージェントを追加の窓は_テンプレが無ければ作る入口を出し_作ると並ぶ() {
+        let dir = workspace();
+        let mut app = ollama_app(dir.path());
+        app.open_add_agents(0);
+        let mut harness = harness(app);
+        harness.run_steps(6);
+        assert!(harness.query_by_label("Add").is_none());
+        harness.get_by_label("Create an agent definition").click();
+        harness.run_steps(6);
+        harness.get_by_label("Create").click();
+        harness.run_steps(6);
+        assert!(
+            harness
+                .query_by_label("Create an agent definition")
+                .is_none()
+        );
+        harness.get_by_label("Add").click();
+        harness.run_steps(3);
+        harness.get_by_label("Added @agent.");
     }
 
     #[test]
@@ -63684,7 +63979,7 @@ mod tests {
         let mut harness = harness(app);
         harness.run_steps(3);
         for _ in 0..2 {
-            add_standard_agent(&mut harness);
+            add_plain_agent(&mut harness);
         }
         assert_eq!(harness.state().view, View::Channel(0));
         assert_eq!(harness.state().channels[0].members.len(), 3);
@@ -66902,6 +67197,10 @@ mod tests {
         assert!(harness.state_mut().save_connection(&form).is_ok());
         harness.run_steps(3);
         harness.get_by_label("Ollama is your default connection.");
+        // テンプレを作るまでは、まだ作れない。
+        harness.get_by_label("Create an agent definition first.");
+        harness.state_mut().store_template(reviewer_template());
+        harness.run_steps(3);
         // 作るボタンでダイアログが開き、名前・作業フォルダ・チャンネルマスターを選んで作る。
         harness.get_by_label("Create channel").scroll_to_me();
         harness.run_steps(3);

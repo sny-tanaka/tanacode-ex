@@ -2419,9 +2419,9 @@ fn screenshots() {
             draft.name = "billing".to_owned();
             draft.adding = true;
             draft.members = vec![
-                (Some("t-review".to_owned()), 1),
-                (Some("t-coder".to_owned()), 2),
-                (Some("t-design".to_owned()), 0),
+                ("t-review".to_owned(), 1),
+                ("t-coder".to_owned(), 2),
+                ("t-design".to_owned(), 0),
             ];
         }
     });

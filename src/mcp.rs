@@ -4730,6 +4730,10 @@ struct Running {
 #[derive(Default)]
 struct HubState {
     running: Vec<Running>,
+    /// CLI の側に登録してあるサーバー（`set_codex_servers`）。設定のファイルの物と並べて使い、使えない物は訳を持つ。
+    codex: Vec<(ServerConfig, Option<String>)>,
+    /// CLI の側の一覧を読めなかった訳（`codex_failed`）。
+    codex_error: Option<String>,
     /// 設定にある全部のサーバーの名前（`sync` で入れる）。prompt の打つ名前がぶつかったときの番号は、動いている物でなく
     /// これの名前の順で付ける（落ちたサーバーがあっても、名前が変わらない）。
     configured: Vec<String>,
@@ -4933,35 +4937,26 @@ impl McpHub {
     /// 設定から消えたか変わったサーバーを止め、起動の確認が要るサーバーを返します。
     pub(crate) fn sync(&self, config: &Config) -> Vec<ServerConfig> {
         let mut state = self.state();
-        state.configured = config
-            .servers
-            .iter()
-            .map(|server| server.name.clone())
-            .collect();
+        let codex = state.codex.iter().map(|(server, _)| server.clone());
+        let servers: Vec<ServerConfig> = config.servers.iter().cloned().chain(codex).collect();
+        state.configured = servers.iter().map(|server| server.name.clone()).collect();
         state
             .running
-            .retain(|running| config.servers.contains(&running.config));
-        state
-            .denied
-            .retain(|denied| config.servers.contains(denied));
-        state
-            .awaiting
-            .retain(|waiting| config.servers.contains(waiting));
-        state
-            .failed
-            .retain(|(failed, _)| config.servers.contains(failed));
+            .retain(|running| servers.contains(&running.config));
+        state.denied.retain(|denied| servers.contains(denied));
+        state.awaiting.retain(|waiting| servers.contains(waiting));
+        state.failed.retain(|(failed, _)| servers.contains(failed));
         state
             .auth_failed
-            .retain(|(failed, _)| config.servers.contains(failed));
+            .retain(|(failed, _)| servers.contains(failed));
         state
             .needs_login
-            .retain(|wait| config.servers.contains(&wait.config));
+            .retain(|wait| servers.contains(&wait.config));
         state
             .approved
-            .retain(|(approved, _)| config.servers.contains(approved));
+            .retain(|(approved, _)| servers.contains(approved));
         state.timeouts = config.timeouts.clone();
-        state.known = config
-            .servers
+        state.known = servers
             .iter()
             .map(|server| (server.name.clone(), config.known_values(&server.name)))
             .collect();
@@ -4976,9 +4971,16 @@ impl McpHub {
                 .unwrap_or_else(|| ServerTimeouts::default_for(running.config.remote()));
             *lock(&running.client.inner.timeouts) = timeouts;
         }
-        config
-            .servers
+        // CLI の側で使えないと分かっている物は、つながない（`status` が訳を出す）。
+        let broken: Vec<ServerConfig> = state
+            .codex
             .iter()
+            .filter(|(_, problem)| problem.is_some())
+            .map(|(server, _)| server.clone())
+            .collect();
+        servers
+            .iter()
+            .filter(|server| !broken.contains(server))
             .filter(|server| {
                 !state
                     .running
@@ -4988,6 +4990,54 @@ impl McpHub {
                     && !state.needs_login.iter().any(|wait| &wait.config == *server)
             })
             .cloned()
+            .collect()
+    }
+
+    /// Codex CLI の側に登録してあるサーバーを入れ直します（`Connection::cli_mcp` を入れた Codex の接続で、つなぐ前に呼ぶ。
+    /// 使わないなら空）。次の `sync` で、増えた物はつなぎ、無くなった物は止めます。
+    pub(crate) fn set_codex_servers(&self, servers: Vec<crate::provider::CodexServer>) {
+        let servers = servers
+            .into_iter()
+            .map(|server| {
+                let config = ServerConfig {
+                    name: server.name,
+                    transport: Transport::Http {
+                        url: server.url,
+                        headers: vec![(
+                            "Authorization".to_owned(),
+                            format!("Bearer {}", server.token),
+                        )],
+                        oauth: OAuthConfig::default(),
+                        headers_helper: None,
+                    },
+                };
+                (config, server.problem)
+            })
+            .collect();
+        self.state().codex = servers;
+    }
+
+    /// Codex CLI の側に登録してあるサーバーか。CLI に登録したのも、使うと決めたのも利用者なので、起動の確認は出さない
+    /// （ツールの呼び出しは、ほかのサーバーと同じく確認する）。
+    pub(crate) fn is_codex_server(&self, server: &ServerConfig) -> bool {
+        self.state().codex.iter().any(|(known, _)| known == server)
+    }
+
+    /// Codex CLI の側の一覧を読めたか（`None`）、読めなかった訳を覚えます。前と違う訳なら `true`（人に知らせる）。
+    pub(crate) fn codex_failed(&self, error: Option<&str>) -> bool {
+        let mut state = self.state();
+        let new = error.is_some() && state.codex_error.as_deref() != error;
+        state.codex_error = error.map(str::to_owned);
+        new
+    }
+
+    /// Codex CLI の側に登録してあるが、使えないサーバーの名前と訳。
+    pub(crate) fn codex_problems(&self) -> Vec<(String, String)> {
+        let state = self.state();
+        state
+            .codex
+            .iter()
+            .filter_map(|(server, problem)| Some((server.name.clone(), problem.clone()?)))
             .collect()
     }
 
@@ -5319,10 +5369,13 @@ impl McpHub {
     /// 設定のサーバーごとの、つながりの状態（MCP のパネル）。問題のあるものを先に、あとは名前の順。
     pub(crate) fn status(&self, config: &Config) -> Vec<ServerStatus> {
         let state = self.state();
+        let codex = state.codex.iter().map(|(server, _)| server);
         let mut list: Vec<ServerStatus> = config
             .servers
             .iter()
+            .chain(codex)
             .map(|server| {
+                let codex = state.codex.iter().find(|(known, _)| known == server);
                 let running = state
                     .running
                     .iter()
@@ -5347,6 +5400,8 @@ impl McpHub {
                             })
                             .collect(),
                     )
+                } else if let Some((_, Some(problem))) = codex {
+                    ServerState::Failed(problem.clone())
                 } else if state.denied.contains(server) {
                     ServerState::Denied
                 } else if let Some((_, error)) = failed {
@@ -5362,9 +5417,13 @@ impl McpHub {
                 };
                 ServerStatus {
                     name: server.name.clone(),
-                    transport: server.kind_label(),
-                    // つなぎ方の名前は `transport` に出すので、ここには入れない（画面に 2 回出さない）。
-                    target: server.remote_detail(),
+                    transport: codex.map_or_else(|| server.kind_label(), |_| "Codex"),
+                    // つなぎ方の名前は `transport` に出すので、ここには入れない（画面に 2 回出さない）。Codex の側の物は、
+                    // つなぐ先が手元の橋渡しなので、その URL の代わりに、どこに登録してある物かを出す。
+                    target: codex.map_or_else(
+                        || server.remote_detail(),
+                        |_| crate::locale::text("codex_mcp_target"),
+                    ),
                     state: server_state,
                     oauth_url: server.oauth().map(|(url, _)| url.to_owned()),
                     source: config.source_of(&server.name),

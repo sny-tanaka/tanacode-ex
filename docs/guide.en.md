@@ -88,6 +88,16 @@ Each Claude Code connection can have its own settings folder, for example `~/.cl
 
 The terms for Codex are in [OpenAI's policies](https://openai.com/policies/). Codex's built-in shell, browser and similar tools are turned off, and file changes and commands go through tanacode-ex's tools. Conversations do not load your `~/.codex/config.toml`. When checking the model list and login status, the CLI is called as usual, so it may read that file.
 
+#### Also use the MCP servers in the CLI
+
+Some MCP servers, such as Slack's, only accept registered apps. If you already connected them in Claude Code or Codex, turn on "Also use the MCP servers in Claude Code" or "Also use the MCP servers in Codex" in the connection's settings, and agents on that connection can use them too (off by default).
+
+- This covers connectors you added on claude.ai or ChatGPT, and servers added with `claude mcp add`, `codex mcp add` or a plugin.
+- It uses the CLI's own sign-ins. If you have not signed in yet, do so in the settings of claude.ai or ChatGPT, or with `claude mcp login` or `codex mcp login` in a terminal.
+- Each tool call goes through the same approval as tools from other MCP servers. The approval card shows the server's name as "Claude Code …", "Codex …" or "ChatGPT …".
+- Servers in the work folder's `.mcp.json` are not started by the CLI. As before, tanacode-ex checks them and then connects.
+- For Codex, one more Codex runs in the background just for MCP. It never runs a model, so it uses none of your plan's limits.
+
 ### Gemini API
 
 The [Gemini API Additional Terms of Service](https://ai.google.dev/gemini-api/terms) (the version effective March 23, 2026) include the following rules. Read the current version before you use it.

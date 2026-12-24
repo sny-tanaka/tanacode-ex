@@ -88,6 +88,16 @@ Claude Code の接続ごとに、別の設定フォルダ（例: `~/.claude-work
 
 Codex の条件は、[OpenAI の規約](https://openai.com/policies/)にあります。Codex の内蔵のシェルやブラウザなどは止め、ファイルの変更とコマンドは tanacode-ex のツールで行います。会話では `~/.codex/config.toml` を読ませません。モデルの一覧とログインの状態を調べるときは、CLI をふだんどおりに呼ぶので、読まれることがあります。
 
+#### CLI の側の MCP サーバーも使う
+
+Slack のように、登録済みのアプリからしか使えない MCP サーバーがあります。Claude Code や Codex でもうつないでいれば、接続の設定で「Claude Code の側の MCP サーバーも使う」「Codex の側の MCP サーバーも使う」を入れると、その接続のエージェントも使えます（既定は切）。
+
+- 使えるのは、claude.ai・ChatGPT でつないだコネクタと、`claude mcp add`・`codex mcp add` やプラグインで足したサーバーです。
+- ログインは CLI の側の物をそのまま使います。まだなら、claude.ai・ChatGPT の設定か、ターミナルの `claude mcp login`・`codex mcp login` で済ませてください。
+- ツールを動かす前に、ほかの MCP サーバーのツールと同じ確認を通ります。確認のカードには、サーバーの名前が「Claude Code …」「Codex …」「ChatGPT …」と出ます。
+- 作業フォルダの `.mcp.json` のサーバーは、CLI には起こさせず、これまでどおり tanacode-ex が確認してからつなぎます。
+- Codex では、MCP だけを受け持つ Codex をもう 1 つ裏で動かします。モデルは動かさないので、利用枠は使いません。
+
 ### Gemini API
 
 [Gemini API の追加の利用規約](https://ai.google.dev/gemini-api/terms)（2026 年 3 月 23 日発効の版）には、次の決まりがあります。使う前に、今の版を読んでください。

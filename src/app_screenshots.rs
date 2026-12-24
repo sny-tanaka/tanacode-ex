@@ -182,6 +182,7 @@ fn connection(kind: ProviderKind, name: &str) -> ConnectionProfile {
         claude_dir: String::new(),
         color: crate::settings::ProfileColor::default(),
         remote_control: false,
+        cli_mcp: false,
         server: Default::default(),
     }
 }
@@ -2593,6 +2594,7 @@ fn screenshots() {
             claude_dir: work.claude_dir.clone(),
             color: work.color,
             remote_control: work.remote_control,
+            cli_mcp: false,
             server: work.server.clone(),
             error: None,
         });
@@ -4219,6 +4221,7 @@ fn screenshots_settings_remote_control() {
                 claude_dir: work.claude_dir.clone(),
                 color: work.color,
                 remote_control: work.remote_control,
+                cli_mcp: false,
                 server: work.server.clone(),
                 error: None,
             });
@@ -6164,6 +6167,7 @@ fn screenshots_local_server() {
                     claude_dir: String::new(),
                     color: Default::default(),
                     remote_control: false,
+                    cli_mcp: false,
                     server: crate::settings::ServerSettings {
                         command: "~/llm/start.sh".to_owned(),
                         ..Default::default()

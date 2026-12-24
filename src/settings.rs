@@ -28,6 +28,10 @@ pub(crate) struct ConnectionProfile {
     /// Remote Control を使うか（Claude Code の接続だけ。既定は切）。入れると、この接続で動く立ち上げたままのエージェントを
     /// すべて claude.ai・スマホの Claude アプリにつなぎます。ほかの種類では使いません。
     pub remote_control: bool,
+    /// CLI の側に登録してある MCP サーバーも使うか（Claude Code と Codex の接続だけ。既定は切）。入れると、
+    /// `claude mcp add`・`codex mcp add` で足したサーバーや、claude.ai・ChatGPT でつないだコネクタのツールも、
+    /// tanacode-ex の確認を通して使えます。ログインは CLI の側の物をそのまま使います。
+    pub cli_mcp: bool,
     /// サーバーを使うときだけ動かす設定（OpenAI 互換 API の接続だけ）。ほかの種類では使いません。
     pub server: ServerSettings,
 }
@@ -434,6 +438,7 @@ mod tests {
             claude_dir: String::new(),
             color,
             remote_control: false,
+            cli_mcp: false,
             server: Default::default(),
         }
     }
@@ -532,6 +537,7 @@ mod tests {
                     claude_dir: String::new(),
                     color: ProfileColor::Blue,
                     remote_control: false,
+                    cli_mcp: false,
                     server: Default::default(),
                 },
                 ConnectionProfile {
@@ -542,6 +548,7 @@ mod tests {
                     claude_dir: String::new(),
                     color: ProfileColor::Orange,
                     remote_control: false,
+                    cli_mcp: false,
                     server: Default::default(),
                 },
                 ConnectionProfile {
@@ -554,6 +561,7 @@ mod tests {
                     color: ProfileColor::Pink,
                     // Remote Control も保存して読み戻せる。
                     remote_control: true,
+                    cli_mcp: false,
                     server: Default::default(),
                 },
             ],

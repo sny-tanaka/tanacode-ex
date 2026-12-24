@@ -6,6 +6,7 @@
 //!
 //! 127.0.0.1 の空いているポートで待ち受け、起動のたびに作る合言葉（Bearer トークン）を知らない相手には応えません。
 
+use super::cli_mcp;
 use crate::{
     runtime::{ToolCall, ToolRequest},
     tools::{self, ToolKind, ToolResult},
@@ -48,10 +49,17 @@ const ADOPT_REFUSED_PREFIX: &str =
     "スマホ・claude.ai からの依頼が tanacode-ex に引き取られるのを待っていましたが、";
 const ADOPT_REFUSED_SUFFIX: &str = "ため、このツールは実行しませんでした。";
 
+/// CLI の側の MCP サーバーのツールの、使う前のフックを受ける口。
+const HOOK_PATH: &str = "/hook";
+
 /// 動いているサーバー。手放すと止まります。
 pub(crate) struct McpServer {
     pub url: String,
+    /// CLI の側の MCP サーバーのツールの、使う前のフックの送り先（`start_for_cli_mcp` で起動したときだけ応える）。
+    pub hook_url: String,
     pub token: String,
+    /// CLI の側の MCP サーバーのツールの確認の控え（`start_for_cli_mcp` で起動したときだけ）。
+    pub approvals: Option<Arc<cli_mcp::Approvals>>,
     shared: Arc<Shared>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -170,6 +178,8 @@ struct Shared {
     admit: std::sync::Mutex<Option<tokio::sync::watch::Receiver<crate::provider::ToolAdmit>>>,
     /// つなぐ接続が、ツールの結果の中で受け取れるファイル（`provider::tool_files` で引いた物）。
     accepts: crate::attachment::Accepts,
+    /// CLI の側の MCP サーバーのツールの、呼び出しごとの確認の控え（`Connection::cli_mcp` を入れたときだけ）。
+    approvals: Option<Arc<cli_mcp::Approvals>>,
 }
 
 /// サーバーを起動します。`definitions` は Tool Registry の定義、`requests` はツール呼び出しの渡し先、`accepts` は
@@ -178,6 +188,26 @@ pub(crate) async fn start(
     definitions: &[Value],
     requests: mpsc::Sender<ToolRequest>,
     accepts: crate::attachment::Accepts,
+) -> Result<McpServer> {
+    start_with(definitions, requests, accepts, None).await
+}
+
+/// [`start`] と同じサーバーに、CLI の側の MCP サーバーのツールの確認を受ける口も付けて起動します（`cli_mcp`。PreToolUse の
+/// フックの口 [`HOOK_PATH`] と、許可を聞くツール `cli_mcp::PROMPT_TOOL`）。
+pub(crate) async fn start_for_cli_mcp(
+    definitions: &[Value],
+    requests: mpsc::Sender<ToolRequest>,
+    accepts: crate::attachment::Accepts,
+) -> Result<McpServer> {
+    let approvals = Some(Arc::new(cli_mcp::Approvals::default()));
+    start_with(definitions, requests, accepts, approvals).await
+}
+
+async fn start_with(
+    definitions: &[Value],
+    requests: mpsc::Sender<ToolRequest>,
+    accepts: crate::attachment::Accepts,
+    approvals: Option<Arc<cli_mcp::Approvals>>,
 ) -> Result<McpServer> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -188,16 +218,22 @@ pub(crate) async fn start(
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     );
+    let mut tools = mcp_tools(definitions);
+    if approvals.is_some() {
+        tools.push(cli_mcp::prompt_tool());
+    }
     let shared = Arc::new(Shared {
         token: token.clone(),
-        tools: mcp_tools(definitions),
+        tools,
         requests: std::sync::Mutex::new(requests),
         requests_changed: tokio::sync::Notify::new(),
         admit: std::sync::Mutex::new(None),
         accepts,
+        approvals,
     });
     let router = Router::new()
         .route("/mcp", post(handle))
+        .route(HOOK_PATH, post(hook))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .with_state(shared.clone());
     let task = tokio::spawn(async move {
@@ -205,7 +241,9 @@ pub(crate) async fn start(
     });
     Ok(McpServer {
         url: format!("http://127.0.0.1:{port}/mcp"),
+        hook_url: format!("http://127.0.0.1:{port}{HOOK_PATH}"),
         token,
+        approvals: shared.approvals.clone(),
         shared,
         task,
     })
@@ -232,13 +270,18 @@ fn mcp_tools(definitions: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-async fn handle(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Bytes) -> Response {
+/// 受けない依頼か（ブラウザーのページからの物と、合言葉を知らない物）。
+pub(super) fn refused(headers: &HeaderMap, token: &str) -> Option<Response> {
     // ブラウザーのページからの依頼は受けない（合言葉も知らないはずだが、念のため）。
     if headers.contains_key(header::ORIGIN) {
-        return StatusCode::FORBIDDEN.into_response();
+        return Some(StatusCode::FORBIDDEN.into_response());
     }
-    if !authorized(&headers, &shared.token) {
-        return StatusCode::UNAUTHORIZED.into_response();
+    (!authorized(headers, token)).then(|| StatusCode::UNAUTHORIZED.into_response())
+}
+
+async fn handle(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Bytes) -> Response {
+    if let Some(refused) = refused(&headers, &shared.token) {
+        return refused;
     }
     let Ok(message) = serde_json::from_slice::<Value>(&body) else {
         return (
@@ -277,6 +320,25 @@ async fn handle(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Byt
         }
         "ping" => rpc_result(id, json!({})),
         "tools/list" => rpc_result(id, json!({ "tools": shared.tools })),
+        "tools/call"
+            if shared.approvals.is_some() && message["params"]["name"] == cli_mcp::PROMPT_TOOL =>
+        {
+            let call = cli_mcp::Call::of_prompt(&message["params"]["arguments"]);
+            let progress = message["params"]["_meta"]["progressToken"].clone();
+            let decided = async move {
+                let input = message["params"]["arguments"]["input"].clone();
+                let answer = match call {
+                    cli_mcp::Asked::Ours => Ok(()),
+                    cli_mcp::Asked::Call(call) => approve(&shared, call).await,
+                    cli_mcp::Asked::Unknown => Err(cli_mcp::NOT_OFFERED.to_owned()),
+                };
+                json!({
+                    "content": [{ "type": "text", "text": cli_mcp::prompt_answer(&answer, input) }],
+                    "isError": false,
+                })
+            };
+            answer_later(id, progress, decided)
+        }
         "tools/call" => call_tool(shared.clone(), id, &message["params"]),
         _ => rpc_error(id, -32601, "Method not found").into_response(),
     }
@@ -299,16 +361,111 @@ fn authorized(headers: &HeaderMap, token: &str) -> bool {
             == 0
 }
 
-fn rpc_result(id: Value, result: Value) -> Response {
+pub(super) fn rpc_result(id: Value, result: Value) -> Response {
     Json(json!({ "jsonrpc": "2.0", "id": id, "result": result })).into_response()
 }
 
-fn rpc_error(id: Value, code: i64, message: &str) -> Json<Value> {
+pub(super) fn rpc_error(id: Value, code: i64, message: &str) -> Json<Value> {
     Json(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } }))
 }
 
+/// 依頼を Runtime に渡し、結果を待ちます。
+async fn ask_runtime(
+    shared: &Shared,
+    call: ToolCall,
+    approve: Option<cli_mcp::CliMcpCall>,
+) -> ToolResult {
+    let (reply, wait) = oneshot::channel();
+    let request = ToolRequest {
+        call,
+        approve,
+        reply,
+    };
+    match open_requests(shared).await {
+        Admitted::Refused(result) => result,
+        Admitted::Send(requests) if requests.send(request).await.is_err() => {
+            ToolResult::error("エージェントが終了したため、ツールを実行できません。")
+        }
+        Admitted::Send(_) => wait.await.unwrap_or_else(|_| {
+            ToolResult::error("エージェントが終了したため、ツールを実行できませんでした。")
+        }),
+    }
+}
+
+/// CLI の側の MCP サーバーのツールの呼び出しを、通してよいか Runtime に聞きます。同じ呼び出し（ID も中身も同じ）を
+/// もう聞いていれば、その答えを使います（CLI は、フックと許可を聞くツールの両方で同じ呼び出しを聞いてくる）。
+async fn approve(shared: &Shared, call: cli_mcp::Call) -> Result<(), String> {
+    let Some(approvals) = &shared.approvals else {
+        return Err(cli_mcp::NOT_OFFERED.to_owned());
+    };
+    if let Some(answer) = approvals.answer(&call) {
+        return answer;
+    }
+    let result = ask_runtime(shared, call.tool_call(), Some(call.target.clone())).await;
+    let answer = if result.is_error {
+        Err(result.content)
+    } else {
+        Ok(())
+    };
+    approvals.keep(call, answer.clone());
+    answer
+}
+
+/// 使う前のフック（PreToolUse）。CLI の側の MCP サーバーのツールを、CLI が動かす前に確認へ回します。ここで答えを返せない
+/// とき（HTTP の失敗）は、CLI の側の設定（`onFailure: block`）でツールが止まります。
+async fn hook(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Bytes) -> Response {
+    if let Some(refused) = refused(&headers, &shared.token) {
+        return refused;
+    }
+    if shared.approvals.is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Ok(event) = serde_json::from_slice::<Value>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let call = cli_mcp::Call::of_hook(&event);
+    let (sender, receiver) = mpsc::channel::<Bytes>(4);
+    tokio::spawn(async move {
+        let decided = async {
+            match call {
+                // tanacode-ex のツールの確認は、呼び出しを受けたときに Runtime がする。ここでは何も決めない。
+                cli_mcp::Asked::Ours => json!({}),
+                cli_mcp::Asked::Call(call) => cli_mcp::hook_answer(&approve(&shared, call).await),
+                cli_mcp::Asked::Unknown => {
+                    cli_mcp::hook_answer(&Err(cli_mcp::NOT_OFFERED.to_owned()))
+                }
+            }
+        };
+        tokio::pin!(decided);
+        let mut interval = tokio::time::interval(KEEP_ALIVE);
+        interval.tick().await;
+        // 人の確認を待つ間は、答えの JSON の前に空白を送ってつないでおく（JSON の頭の空白は読み飛ばされる）。
+        let answer = loop {
+            tokio::select! {
+                answer = &mut decided => break answer,
+                _ = interval.tick() => {
+                    if sender.send(Bytes::from_static(b" ")).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        };
+        let _ = sender.send(Bytes::from(answer.to_string())).await;
+    });
+    let stream = futures_util::stream::unfold(receiver, |mut receiver| async move {
+        receiver
+            .recv()
+            .await
+            .map(|bytes| (Ok::<_, Infallible>(bytes), receiver))
+    });
+    (
+        [(header::CONTENT_TYPE, "application/json")],
+        axum::body::Body::from_stream(stream),
+    )
+        .into_response()
+}
+
 /// ツールの呼び出しを Runtime に渡し、結果が出るまでつないだまま待ちます。
-/// 利用者の確認や長いコマンドで時間がかかるので、すぐに応答を始め（SSE）、待つ間は進んでいることを知らせます。
 fn call_tool(shared: Arc<Shared>, id: Value, params: &Value) -> Response {
     let call = ToolCall {
         id: uuid::Uuid::new_v4().to_string(),
@@ -319,52 +476,9 @@ fn call_tool(shared: Arc<Shared>, id: Value, params: &Value) -> Response {
         },
         metadata: None,
     };
-    let progress_token = params["_meta"]["progressToken"].clone();
-    let accepts = shared.accepts;
-    let (events, receiver) = mpsc::channel::<Event>(8);
-    tokio::spawn(async move {
-        let (reply, mut wait) = oneshot::channel();
-        let sent =
-            match open_requests(&shared).await {
-                Admitted::Refused(result) => Err(result),
-                Admitted::Send(requests) => requests
-                    .send(ToolRequest { call, reply })
-                    .await
-                    .map_err(|_| {
-                        ToolResult::error("エージェントが終了したため、ツールを実行できません。")
-                    }),
-            };
-        let result = if let Err(refused) = sent {
-            refused
-        } else {
-            let mut ticks = 0_u64;
-            let mut interval = tokio::time::interval(PROGRESS_INTERVAL);
-            interval.tick().await;
-            loop {
-                tokio::select! {
-                    result = &mut wait => {
-                        break result.unwrap_or_else(|_| {
-                            ToolResult::error("エージェントが終了したため、ツールを実行できませんでした。")
-                        });
-                    }
-                    _ = interval.tick() => {
-                        if progress_token.is_null() {
-                            continue;
-                        }
-                        ticks += 1;
-                        let note = json!({
-                            "jsonrpc": "2.0",
-                            "method": "notifications/progress",
-                            "params": { "progressToken": progress_token, "progress": ticks },
-                        });
-                        if events.send(message_event(&note)).await.is_err() {
-                            // 相手がいなくなった。結果を届ける先も無い。
-                            return;
-                        }
-                    }
-                }
-            }
-        };
+    let progress = params["_meta"]["progressToken"].clone();
+    answer_later(id, progress, async move {
+        let result = ask_runtime(&shared, call, None).await;
         let text = if result.is_error {
             format!("Tool error: {}", result.content)
         } else {
@@ -374,20 +488,50 @@ fn call_tool(shared: Arc<Shared>, id: Value, params: &Value) -> Response {
         // 添えたファイルは画像（MCP の `image`）で渡す。PDF は、MCP の結果の PDF を CLI がモデルに渡すかを確かめて
         // いないので、ページの画像（`Role::PdfPage`）と文字で渡す（何を受け取るかは接続の種類で決める）。
         content.extend(
-            crate::attachment::images_for_mcp(&result.attachments, accepts)
+            crate::attachment::images_for_mcp(&result.attachments, shared.accepts)
                 .into_iter()
                 .map(|image| {
                     json!({ "type": "image", "data": image.base64(), "mimeType": image.media_type })
                 }),
         );
-        let response = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "content": content,
-                "isError": result.is_error,
-            },
-        });
+        json!({ "content": content, "isError": result.is_error })
+    })
+}
+
+/// 時間のかかる結果（`result`）を、出るまでつないだまま待って返します。
+/// 利用者の確認や長いコマンドで時間がかかるので、すぐに応答を始め（SSE）、待つ間は進んでいることを知らせます。
+pub(super) fn answer_later(
+    id: Value,
+    progress_token: Value,
+    result: impl Future<Output = Value> + Send + 'static,
+) -> Response {
+    let (events, receiver) = mpsc::channel::<Event>(8);
+    tokio::spawn(async move {
+        tokio::pin!(result);
+        let mut ticks = 0_u64;
+        let mut interval = tokio::time::interval(PROGRESS_INTERVAL);
+        interval.tick().await;
+        let result = loop {
+            tokio::select! {
+                result = &mut result => break result,
+                _ = interval.tick() => {
+                    if progress_token.is_null() {
+                        continue;
+                    }
+                    ticks += 1;
+                    let note = json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/progress",
+                        "params": { "progressToken": progress_token, "progress": ticks },
+                    });
+                    if events.send(message_event(&note)).await.is_err() {
+                        // 相手がいなくなった。結果を届ける先も無い。
+                        return;
+                    }
+                }
+            }
+        };
+        let response = json!({ "jsonrpc": "2.0", "id": id, "result": result });
         let _ = events.send(message_event(&response)).await;
     });
     let stream = futures_util::stream::unfold(receiver, |mut receiver| async move {
@@ -633,6 +777,127 @@ mod tests {
         let text = refused["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("CLI が閉じた"), "{text}");
         assert!(!text.contains("エージェントが終了したため"));
+    }
+
+    /// CLI の側のツールの確認で、受け口に届いた物（サーバー・ツール・引数）。届いた順に `answers` で答えます。
+    async fn cli_mcp_server(
+        answers: Vec<ToolResult>,
+    ) -> (
+        McpServer,
+        Arc<std::sync::Mutex<Vec<(cli_mcp::CliMcpCall, Value)>>>,
+    ) {
+        let (sender, mut receiver) = mpsc::channel::<ToolRequest>(4);
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        tokio::spawn(async move {
+            let mut answers = answers.into_iter();
+            while let Some(request) = receiver.recv().await {
+                let target = request.approve.expect("実行ではなく、確認だけを頼む");
+                seen.lock().unwrap().push((target, request.call.arguments));
+                let _ = request.reply.send(answers.next().expect("確認が多すぎる"));
+            }
+        });
+        let accepts = crate::provider::tool_files(crate::ProviderKind::Claude);
+        let server = start_for_cli_mcp(&[], sender, accepts).await.unwrap();
+        (server, asked)
+    }
+
+    async fn post_hook(server: &McpServer, token: &str, name: &str, id: &str) -> reqwest::Response {
+        reqwest::Client::new()
+            .post(&server.hook_url)
+            .bearer_auth(token)
+            .json(&json!({
+                "hook_event_name": "PreToolUse", "tool_name": name, "tool_use_id": id,
+                "tool_input": { "text": "hi" },
+            }))
+            .send()
+            .await
+            .unwrap()
+    }
+
+    /// 許可を聞くツールに聞いた答え（結果の文を JSON として読んだ物）。
+    async fn prompt(server: &McpServer, name: &str, id: &str, text: &str) -> Value {
+        let body = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": cli_mcp::PROMPT_TOOL, "arguments": {
+                "tool_name": name, "tool_use_id": id, "input": { "text": text },
+            }},
+        });
+        let answer = post(server, &server.token, body)
+            .await
+            .text()
+            .await
+            .unwrap();
+        let text = rpc_response(&answer)["result"]["content"][0]["text"].clone();
+        serde_json::from_str(text.as_str().unwrap()).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cli_の側の_mcp_のツールは_フックと許可のツールのどちらから来ても_1_回だけ確認する() {
+        let (server, asked) = cli_mcp_server(vec![
+            ToolResult::ok(""),
+            ToolResult::error("人が断りました。"),
+            ToolResult::ok(""),
+        ])
+        .await;
+        let hook = async |name: &str, id: &str| -> Value {
+            let answer = post_hook(&server, &server.token, name, id).await;
+            assert_eq!(answer.status(), 200);
+            answer.json().await.unwrap()
+        };
+        let allowed = hook("mcp__slack__post", "t1").await;
+        assert_eq!(allowed["hookSpecificOutput"]["permissionDecision"], "allow");
+        // 同じ呼び出しを許可のツールでも聞かれたら、もう出た答えを返す（確認は 1 回）。
+        let same = prompt(&server, "mcp__slack__post", "t1", "hi").await;
+        assert_eq!(
+            same,
+            json!({ "behavior": "allow", "updatedInput": { "text": "hi" } })
+        );
+        assert_eq!(asked.lock().unwrap().len(), 1);
+        assert_eq!(asked.lock().unwrap()[0].0.server, "slack");
+        assert_eq!(asked.lock().unwrap()[0].1, json!({ "text": "hi" }));
+        assert!(server.approvals.as_ref().unwrap().allowed("t1"));
+        // 断ったら、訳を添えて止める。
+        let denied = hook("mcp__slack__post", "t2").await;
+        assert_eq!(denied["hookSpecificOutput"]["permissionDecision"], "deny");
+        assert_eq!(
+            denied["hookSpecificOutput"]["permissionDecisionReason"],
+            "人が断りました。"
+        );
+        let same = prompt(&server, "mcp__slack__post", "t2", "hi").await;
+        assert_eq!(same["behavior"], "deny");
+        // 引数が変わっていたら（ほかのフックが書き換えたなど）、変わったあとの中身で聞き直す。
+        prompt(&server, "mcp__slack__post", "t1", "bye").await;
+        assert_eq!(asked.lock().unwrap().len(), 3);
+        assert_eq!(asked.lock().unwrap()[2].1, json!({ "text": "bye" }));
+        // tanacode-ex のツールは、呼び出しを受けたときに確認するので、ここでは止めない。
+        assert_eq!(hook("mcp__tanacode__run_command", "t3").await, json!({}));
+        let ours = prompt(&server, "mcp__tanacode__run_command", "t3", "hi").await;
+        assert_eq!(ours["behavior"], "allow");
+        // MCP でないツールは、聞かずに断る。
+        let other = prompt(&server, "Bash", "t4", "hi").await;
+        assert_eq!(other["behavior"], "deny");
+        assert_eq!(asked.lock().unwrap().len(), 3);
+        // 合言葉の無いフックは受けない。
+        let refused = post_hook(&server, "wrong", "mcp__slack__post", "t5").await;
+        assert_eq!(refused.status(), 401);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cli_の側の_mcp_を使わないサーバーは_確認の口を持たない() {
+        let (sender, _task) = answer_with(|_| ToolResult::ok(""));
+        let accepts = crate::provider::tool_files(crate::ProviderKind::Claude);
+        let server = start(&[], sender, accepts).await.unwrap();
+        assert!(server.approvals.is_none());
+        let answer = post_hook(&server, &server.token, "mcp__slack__post", "t1").await;
+        assert_eq!(answer.status(), 404);
+        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
+        let list: Value = post(&server, &server.token, body)
+            .await
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(list["result"]["tools"], json!([]));
     }
 
     #[tokio::test(flavor = "multi_thread")]

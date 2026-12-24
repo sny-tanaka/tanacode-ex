@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 
 /// データベースの形の版（`PRAGMA user_version`）。形を変えたら上げます。`ADDITIVE_FROM` から後の版は、
 /// 順に今の形へ移し、中身を引き継ぎます（`Db::migrate`）。それより古い版は、消さずに退けて新しく作ります（`Db::open`）。
-const SCHEMA_VERSION: i64 = 61;
+const SCHEMA_VERSION: i64 = 62;
 
 /// `channels.master_answers` の列に書く値。チャンネルマスターはいつもチャンネル内の実行許可に答える（切り替えは
 /// 無い）ので、この列は読みません。列は前の版のために残し、前の版がオンとして読むよう真を書きます。
@@ -388,7 +388,9 @@ CREATE TABLE connections (
     -- サーバーを使うときだけ動かす起動コマンド（OpenAI 互換 API の接続だけ。空なら起動しない）と、使わずに止めるまでの
     -- 分数（0 は止めない。既定の 10 は provider::DEFAULT_SERVER_IDLE_MINUTES とそろえる）。
     server_command TEXT NOT NULL DEFAULT '',
-    server_idle_minutes INTEGER NOT NULL DEFAULT 10
+    server_idle_minutes INTEGER NOT NULL DEFAULT 10,
+    -- CLI の側に登録してある MCP サーバーも使うか（1 は使う。Claude Code と Codex の接続だけ。既定は切）。
+    cli_mcp INTEGER NOT NULL DEFAULT 0
 );
 -- 確認なしで通すと決めたツール（`permission::tool_id` の形）。
 CREATE TABLE tool_permissions (
@@ -1254,6 +1256,10 @@ impl Db {
                         crate::provider::DEFAULT_SERVER_IDLE_MINUTES
                     ),
                 )?;
+            }
+            if version < 62 {
+                // 61 → 62: CLI の側の MCP サーバーも使うかの列を足す（前の版の接続は切のまま）。
+                add_column(&tx, "connections", "cli_mcp", "INTEGER NOT NULL DEFAULT 0")?;
             }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             return tx.commit();
@@ -3002,7 +3008,7 @@ impl Db {
         settings.browser_hosts = crate::browser_hosts::keep_valid(&hosts);
         let mut statement = self.conn.prepare(
             "SELECT id, name, kind, base_url, claude_dir, color, remote_control, server_command,
-                    server_idle_minutes
+                    server_idle_minutes, cli_mcp
                  FROM connections ORDER BY position, id",
         )?;
         settings.connections = statement
@@ -3016,7 +3022,7 @@ impl Db {
                     row.get::<_, String>(3)?,
                     row.get::<_, String>(4)?,
                     row.get::<_, String>(5)?,
-                    row.get::<_, bool>(6)?,
+                    (row.get::<_, bool>(6)?, row.get::<_, bool>(9)?),
                     crate::settings::ServerSettings {
                         command: row.get(7)?,
                         idle_minutes: row.get(8)?,
@@ -3026,7 +3032,14 @@ impl Db {
             .collect::<rusqlite::Result<Vec<_>>>()?
             .into_iter()
             .filter_map(
-                |((id, name, kind), base_url, claude_dir, color, remote_control, server)| {
+                |(
+                    (id, name, kind),
+                    base_url,
+                    claude_dir,
+                    color,
+                    (remote_control, cli_mcp),
+                    server,
+                )| {
                     let kind = crate::ProviderKind::from_id(&kind)?;
                     Some(crate::settings::ConnectionProfile {
                         kind,
@@ -3038,6 +3051,8 @@ impl Db {
                         color: crate::settings::ProfileColor::from_id(&color).unwrap_or_default(),
                         // Claude Code の接続だけが使う（手で書き換えたほかの種類の値は切で読む）。
                         remote_control: kind == crate::ProviderKind::Claude && remote_control,
+                        // CLI で動く接続だけが使う（同じく、ほかの種類の値は切で読む）。
+                        cli_mcp: kind.uses_cli() && cli_mcp,
                         server,
                     })
                 },
@@ -3155,8 +3170,8 @@ impl Db {
             tx.execute(
                 "INSERT INTO connections
                      (id, name, kind, base_url, position, claude_dir, color, remote_control,
-                      server_command, server_idle_minutes)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                      server_command, server_idle_minutes, cli_mcp)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     connection.id,
                     connection.name,
@@ -3168,6 +3183,7 @@ impl Db {
                     connection.remote_control,
                     connection.server.command,
                     connection.server.idle_minutes,
+                    connection.cli_mcp,
                 ],
             )?;
         }
@@ -4466,6 +4482,7 @@ mod tests {
             claude_dir: String::new(),
             color: crate::settings::ProfileColor::default(),
             remote_control: false,
+            cli_mcp: false,
             server: Default::default(),
         };
         {
@@ -5364,6 +5381,7 @@ mod tests {
                 claude_dir: String::new(),
                 color,
                 remote_control: false,
+                cli_mcp: false,
                 server: Default::default(),
             };
         let settings = Settings {
@@ -5981,6 +5999,63 @@ mod tests {
     }
 
     #[test]
+    fn 版61のデータベースは_cli_の側の_mcp_の列を足し_切で読む() {
+        use crate::settings::{ConnectionProfile, Settings};
+        let dir = tempfile::tempdir().unwrap();
+        let path = path_in(dir.path());
+        let connection = |id: &str, kind| ConnectionProfile {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            kind,
+            base_url: String::new(),
+            claude_dir: String::new(),
+            color: Default::default(),
+            remote_control: false,
+            cli_mcp: false,
+            server: Default::default(),
+        };
+        let before = vec![
+            connection("claude", crate::ProviderKind::Claude),
+            connection("codex", crate::ProviderKind::Codex),
+        ];
+        let save = |db: &mut Db, connections: &[ConnectionProfile]| {
+            db.save_settings(&Settings {
+                connections: connections.to_vec(),
+                ..Settings::default()
+            })
+            .unwrap();
+        };
+        {
+            let mut db = Db::open(&path).unwrap();
+            save(&mut db, &before);
+            db.conn
+                .execute_batch(
+                    "ALTER TABLE connections DROP COLUMN cli_mcp;
+                     PRAGMA user_version = 61;",
+                )
+                .unwrap();
+        }
+        let mut db = Db::open(&path).unwrap();
+        assert_eq!(user_version(&db.conn).unwrap(), SCHEMA_VERSION);
+        let connections = |db: &Db| db.load_settings().unwrap().unwrap().connections;
+        assert_eq!(connections(&db), before);
+        let on: Vec<_> = before
+            .into_iter()
+            .map(|profile| ConnectionProfile {
+                cli_mcp: true,
+                ..profile
+            })
+            .collect();
+        save(&mut db, &on);
+        assert_eq!(connections(&db), on);
+        // CLI で動かない接続に書いてあっても、切で読む。
+        db.conn
+            .execute_batch("UPDATE connections SET kind = 'openai';")
+            .unwrap();
+        assert!(connections(&db).iter().all(|profile| !profile.cli_mcp));
+    }
+
+    #[test]
     fn 版60のデータベースは接続の起動コマンドの列を足し_何も起動しない形で読む() {
         use crate::settings::{ConnectionProfile, ServerSettings, Settings};
         let dir = tempfile::tempdir().unwrap();
@@ -5993,6 +6068,7 @@ mod tests {
             claude_dir: String::new(),
             color: Default::default(),
             remote_control: false,
+            cli_mcp: false,
             server: Default::default(),
         };
         let save = |db: &mut Db, connection: &ConnectionProfile| {
@@ -6051,6 +6127,7 @@ mod tests {
             claude_dir: String::new(),
             color: ProfileColor::Pink,
             remote_control: false,
+            cli_mcp: false,
             server: Default::default(),
         };
         {
@@ -6088,6 +6165,7 @@ mod tests {
         // 入れた値を読み戻せる。
         let on = ConnectionProfile {
             remote_control: true,
+            cli_mcp: false,
             server: Default::default(),
             ..claude
         };

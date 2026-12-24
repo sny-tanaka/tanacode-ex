@@ -1004,6 +1004,7 @@ fn add_connection(args: &Value, snap: &Snapshot, t: Tr) -> Result<Outcome, Strin
         color: crate::settings::ProfileColor::next_free(&snap.settings.connections),
         // Remote Control は、人が設定の画面で入れる（エージェントの設定のツールからは切のまま足す）。
         remote_control: false,
+        cli_mcp: false,
         // 起動コマンドも、人が設定の画面で入れる（ツールの引数には無く、入れることも読むこともできない）。
         server: Default::default(),
     };
@@ -1493,6 +1494,7 @@ mod tests {
             claude_dir: String::new(),
             color: crate::settings::ProfileColor::default(),
             remote_control: false,
+            cli_mcp: false,
             server: Default::default(),
         }
     }

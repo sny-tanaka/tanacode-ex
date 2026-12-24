@@ -12,8 +12,12 @@ mod claude_live;
 mod claude_transcript;
 pub(crate) use claude_transcript::MAX_TRANSCRIPT_BYTES;
 mod cli;
+mod cli_mcp;
+pub(crate) use cli_mcp::CliMcpCall;
 mod codex;
 mod codex_app;
+mod codex_mcp;
+pub(crate) use codex_mcp::{CodexServer, servers as codex_mcp_servers};
 mod gemini;
 mod local_server;
 mod mcp_server;
@@ -187,6 +191,8 @@ pub(crate) struct Connection {
     /// Remote Control を使うか（Claude Code の接続だけ。`ConnectionProfile::remote_control`）。立ち上げたままの CLI を
     /// 起こしたら、claude.ai・スマホの Claude アプリにつなぎます。
     pub remote_control: bool,
+    /// CLI の側に登録してある MCP サーバーも使うか（Claude Code と Codex の接続だけ。`ConnectionProfile::cli_mcp`）。
+    pub cli_mcp: bool,
     /// サーバーを使うときだけ動かす接続の、起動のしかた（OpenAI 互換 API の接続だけ。`local_server`）。
     pub server: Option<local_server::Launch>,
 }
@@ -258,6 +264,7 @@ impl Connection {
             context_window: None,
             context_fixed: None,
             remote_control: kind == ProviderKind::Claude && profile.remote_control,
+            cli_mcp: kind.uses_cli() && profile.cli_mcp,
             server: local_server::Launch::of(profile),
         }
     }
@@ -274,6 +281,7 @@ impl Connection {
                 claude_dir: String::new(),
                 color: crate::settings::ProfileColor::default(),
                 remote_control: false,
+                cli_mcp: false,
                 server: Default::default(),
             },
             None,
@@ -1687,6 +1695,19 @@ pub(super) fn show_web_search_started(tx: &UiSender, id: &str, query: &str) {
     });
 }
 
+/// CLI の側の MCP サーバーのツールを、ツールの行として画面に出し始めます（動かすのは CLI。`cli_mcp`）。
+fn show_cli_tool_started(tx: &UiSender, id: &str, name: &str, arguments: &serde_json::Value) {
+    use crate::tools;
+    let _ = tx.send(UiEvent::ToolStarted {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        kind: tools::kind_of(name),
+        summary: tools::summarize(name, arguments),
+        file: None,
+        arguments: tools::KeptArguments::of(name, arguments),
+    });
+}
+
 /// 各社が自分の側で動かしたツール（Web 検索・画像の生成）の行を終えます。
 pub(super) fn show_builtin_finished(tx: &UiSender, id: &str, output: &str, is_error: bool) {
     let _ = tx.send(UiEvent::ToolFinished {
@@ -2010,6 +2031,7 @@ mod tests {
             claude_dir: "/tmp/c".to_owned(),
             color: crate::settings::ProfileColor::default(),
             remote_control: true,
+            cli_mcp: false,
             server: Default::default(),
         };
         let connection = Connection::of(&profile, None);

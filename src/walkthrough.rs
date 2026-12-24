@@ -188,7 +188,7 @@ impl Walkthroughs {
         self.lock().walks.get(agent).cloned()
     }
 
-    fn set(&self, agent: &str, walkthrough: Walkthrough) {
+    pub(crate) fn set(&self, agent: &str, walkthrough: Walkthrough) {
         let mut inner = self.lock();
         inner.walks.insert(agent.to_owned(), walkthrough);
         inner.revision += 1;

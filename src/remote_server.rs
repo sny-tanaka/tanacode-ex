@@ -81,7 +81,7 @@ const APP_CSS: &str = include_str!("../assets/remote/app.css");
 const APP_SERVICE_WORKER: &str = include_str!("../assets/remote/sw.js");
 
 /// スマホの画面の文言の鍵（ロケールの `remote_app_` の後ろ）。画面のスクリプトでも同じ名前で引く。
-const APP_MESSAGE_KEYS: [&str; 231] = [
+const APP_MESSAGE_KEYS: [&str; 239] = [
     "row_menu",
     "row_copy",
     "row_copied",
@@ -318,6 +318,14 @@ const APP_MESSAGE_KEYS: [&str; 231] = [
     "memo_remove_list_confirm",
     "memo_overview_note",
     "memo_agent_note",
+    "find_names",
+    "find_text",
+    "code_comment",
+    "code_comment_pick",
+    "code_comment_hint",
+    "code_comment_added",
+    "walk_title",
+    "walk_steps",
 ];
 
 /// スマホの画面で使うアイコン（画面のスクリプトの中の名前と、Mac と同じ線画）。
@@ -391,7 +399,7 @@ const APP_ICONS: [(&str, Icon); 64] = [
 const APP_ICON_SIZE: IconSize = IconSize::Medium;
 
 /// スマホの画面で、Mac の画面と同じ文をそのまま使う文言の鍵（ロケールの鍵のまま。画面のスクリプトでも同じ名前で引く）。
-const APP_SHARED_KEYS: [&str; 222] = [
+const APP_SHARED_KEYS: [&str; 251] = [
     // エージェント定義の欄（Mac のダイアログと同じ文）
     "profile_icon",
     "avatar_template",
@@ -622,6 +630,35 @@ const APP_SHARED_KEYS: [&str; 222] = [
     "context_kind_reply",
     "context_kind_call",
     "context_kind_result",
+    "tab_search",
+    "search_placeholder",
+    "search_case_sensitive",
+    "search_regex",
+    "search_searching",
+    "search_summary",
+    "search_summary_truncated",
+    "search_invalid_regex",
+    "quick_open_placeholder",
+    "quick_open_empty",
+    "editor_preview",
+    "review_title",
+    "review_add_button",
+    "review_list_title",
+    "review_list_hint",
+    "review_delete",
+    "walkthrough_ask_here",
+    "walkthrough_count",
+    "walkthrough_aside",
+    "walkthrough_previous",
+    "walkthrough_next",
+    "walkthrough_finish",
+    "walkthrough_back_to",
+    "walkthrough_ask",
+    "walkthrough_no_diff",
+    "scm_view_list",
+    "scm_view_tree",
+    "scm_in_folder",
+    "scm_discard_folder_confirm",
 ];
 
 /// 画面の文言の鍵（ロケールの `remote_login_` の後ろ）と、画面のスクリプトの中の名前。
@@ -2116,6 +2153,24 @@ async fn answer(
         let (store, message) = (current.attached_files.clone(), message.clone());
         let done = tokio::task::spawn_blocking(move || {
             crate::remote_files::run(kind, store.as_deref(), workspace.as_ref(), &message)
+        })
+        .await
+        .unwrap_or(Err(Failure::Failed));
+        let reply = match done {
+            Ok(value) => contents::reply_ok(id, &value),
+            Err(failure) => contents::reply_error(id, failure, None),
+        };
+        return (reply, None);
+    }
+    // 作業フォルダの検索（ファイル名と、ファイルの中身）
+    if let Some(kind) = crate::remote_search::SearchCall::from_id(kind) {
+        let workspace = message["agent"]
+            .as_str()
+            .and_then(|agent| current.workspaces.get(agent))
+            .cloned();
+        let message = message.clone();
+        let done = tokio::task::spawn_blocking(move || {
+            crate::remote_search::run(kind, workspace.as_ref(), &message)
         })
         .await
         .unwrap_or(Err(Failure::Failed));

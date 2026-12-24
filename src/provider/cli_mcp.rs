@@ -21,7 +21,7 @@
 //! 作業フォルダの `.mcp.json` のサーバーは、CLI には起こさせません（`disabledMcpjsonServers`）。`-p` の CLI は、取ってきた
 //! リポジトリに書いてあるコマンドを聞かずに起こすためで、こちらは tanacode-ex の MCP（起動の前に確認する）が使います。
 //!
-//! 2026-12-24 に Claude Code 2.1.357 で確かめました（`docs/architecture.md` の「Claude Code CLI の Provider」）。
+//! 2026-12-24 に Claude Code 2.1.358 で確認しました（`docs/architecture.md` の「Claude Code CLI の Provider」）。
 
 use super::{builtin_tools, mcp_server::SERVER_NAME};
 use crate::{runtime::ToolCall, tools::ToolResult};

@@ -34589,7 +34589,7 @@ fn claude_version_reason(
         .replace("{verified}", crate::claude_version::VERIFIED)
 }
 
-/// ステータスバーの Claude Code の版の印（印 14＋`v2.1.356`）。動作を確かめた版と比べた印と色で、乗せると理由が出ます。
+/// ステータスバーの Claude Code のバージョンの印（印 14＋`v2.1.358`）。動作を確かめたバージョンと比べた印と色で、乗せると理由が出ます。
 fn claude_version_mark(
     ui: &mut Ui,
     found: crate::claude_version::VersionMatch,
@@ -61574,7 +61574,7 @@ mod tests {
         std::fs::write(dir.path().join("invoice.md"), "x").unwrap();
         let mut app = empty_app(false, dir.path());
         let key = app.agents[0].key.clone();
-        let mut ask = |app: &mut TanacodeApp, kind: &str, more: serde_json::Value| {
+        let ask = |app: &mut TanacodeApp, kind: &str, more: serde_json::Value| {
             let mut message = more;
             message["kind"] = kind.into();
             message["agent"] = key.clone().into();
@@ -61746,7 +61746,7 @@ mod tests {
         let place = format!("channel:{channel}");
         let (post, _) = app.publish(0, Member::User, "確認する".to_owned(), None, 0.0);
         let now = store::now_secs();
-        let mut deed = |app: &mut TanacodeApp, kind: &str, more| {
+        let deed = |app: &mut TanacodeApp, kind: &str, more| {
             phone_post_call(app, kind, &place, &post, more)["state"].clone()
         };
         // 「後で見る」に入れていない物は、完了にできない
@@ -69687,7 +69687,7 @@ mod tests {
         // API キーで動く状態は、従量課金になることを伝える。
         let status = CliStatus {
             path: Some(PathBuf::from("/opt/tools/claude")),
-            version: Some("2.1.356 (Claude Code)".to_owned()),
+            version: Some("2.1.358 (Claude Code)".to_owned()),
             logged_in: Some(true),
             auth_method: Some("api_key".to_owned()),
         };

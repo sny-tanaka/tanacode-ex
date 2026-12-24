@@ -1,4 +1,4 @@
-//! Claude Code の版の印（tanacode のステータスバーの「v2.1.356」と同じ）。
+//! Claude Code のバージョンの印（tanacode のステータスバーの「v2.1.358」と同じ）。
 //!
 //! 接続に使う Claude Code CLI の版（`claude --version`）を、tanacode-ex で動作を確かめた版（`VERIFIED`）と
 //! 比べます。CLI は低い版でも高い版でも引数や出力の形が違うことがあるので、同じ版でなければステータスバーの
@@ -14,7 +14,7 @@ use std::cmp::Ordering;
 
 /// tanacode-ex で動作を確かめた Claude Code の版。版の数の正本はここだけです（`docs/architecture.md` の
 /// 「確かめたこと」と一致することをテストで確かめます）。確かめ直したら、アプリの版と一緒に上げます。
-pub(crate) const VERIFIED: &str = "2.1.356";
+pub(crate) const VERIFIED: &str = "2.1.358";
 
 /// CLI の版を確かめ直す間隔（秒）。tanacode と同じ 10 分。
 pub(crate) const RECHECK_SECS: f64 = 10.0 * 60.0;
@@ -33,7 +33,7 @@ pub(crate) enum VersionMatch {
 }
 
 impl VersionMatch {
-    /// 入っている CLI の版（`claude --version` の出力。例 `2.1.356 (Claude Code)`）を、`verified` と比べます。
+    /// 入っている CLI のバージョン（`claude --version` の出力。例 `2.1.358 (Claude Code)`）を、`verified` と比べます。
     pub(crate) fn of(installed: Option<&str>, verified: &str) -> Self {
         let installed = installed.and_then(number).and_then(Version::parse);
         let (Some(installed), Some(verified)) = (installed, Version::parse(verified)) else {
@@ -113,7 +113,7 @@ impl PreId {
 }
 
 impl Version {
-    /// `2.1.356`・`v2.1.356`・`2.1.356-beta.1` を読みます。形が違えば（`2.1`・`2.1.356.`・`2.1.356-`）`None`。
+    /// `2.1.358`・`v2.1.358`・`2.1.358-beta.1` を読みます。形が違えば（`2.1`・`2.1.358.`・`2.1.358-`）`None`。
     fn parse(text: &str) -> Option<Self> {
         let text = text.strip_prefix('v').unwrap_or(text);
         let (core, stage) = match text.split_once('-') {
@@ -140,9 +140,9 @@ impl Version {
 }
 
 /// 出力の中の版の語（空白で区切った語のうち、最初に版として読めるもの。前の `v` は外す）。
-/// 語の前後の括弧や読点などの記号（`(2.1.356)`・`2.1.356,`）は外してから読みます。版の中に使う点と `-` は
-/// 外さないので、`2.1.356.` のような形は読めないままです。
-/// `2.1.356 (Claude Code)` なら `2.1.356`。
+/// 語の前後の括弧や読点などの記号（`(2.1.358)`・`2.1.358,`）は外してから読みます。バージョンの中に使う点と `-` は
+/// 外さないので、`2.1.358.` のような形は読めないままです。
+/// `2.1.358 (Claude Code)` なら `2.1.358`。
 pub(crate) fn number(text: &str) -> Option<&str> {
     text.split_whitespace()
         .map(|word| {
@@ -227,10 +227,10 @@ mod tests {
 
     #[test]
     fn 版は数として比べる() {
-        let of = |installed: &str| VersionMatch::of(Some(installed), "2.1.356");
-        assert_eq!(of("2.1.356 (Claude Code)"), VersionMatch::Same);
-        assert_eq!(of("2.1.356"), VersionMatch::Same);
-        // 字の順なら 2.1.1000 < 2.1.356 になるが、数として比べる
+        let of = |installed: &str| VersionMatch::of(Some(installed), "2.1.358");
+        assert_eq!(of("2.1.358 (Claude Code)"), VersionMatch::Same);
+        assert_eq!(of("2.1.358"), VersionMatch::Same);
+        // 字の順なら 2.1.1000 < 2.1.358 になるが、数として比べる
         assert_eq!(of("2.1.1000 (Claude Code)"), VersionMatch::Newer);
         assert_eq!(of("2.2.0"), VersionMatch::Newer);
         assert_eq!(of("2.1.99"), VersionMatch::Older);
@@ -239,11 +239,11 @@ mod tests {
 
     #[test]
     fn プレリリースは同じ数の確かめた版より古い() {
-        let of = |installed: &str| VersionMatch::of(Some(installed), "2.1.356");
-        assert_eq!(of("2.1.356-beta.1 (Claude Code)"), VersionMatch::Older);
-        assert_eq!(of("2.1.356-rc.2"), VersionMatch::Older);
+        let of = |installed: &str| VersionMatch::of(Some(installed), "2.1.358");
+        assert_eq!(of("2.1.358-beta.1 (Claude Code)"), VersionMatch::Older);
+        assert_eq!(of("2.1.358-rc.2"), VersionMatch::Older);
         // 数が大きければ、プレリリースでも新しい
-        assert_eq!(of("2.1.357-beta.1"), VersionMatch::Newer);
+        assert_eq!(of("2.1.359-beta.1"), VersionMatch::Newer);
     }
 
     #[test]
@@ -252,10 +252,10 @@ mod tests {
         for output in [
             "Claude Code",
             "2.1",
-            "2.1.356.",
-            "2.1.356. (Claude Code)",
-            "2.1.356-",
-            "2.1.356-beta.",
+            "2.1.358.",
+            "2.1.358. (Claude Code)",
+            "2.1.358-",
+            "2.1.358-beta.",
             "2..346",
         ] {
             assert_eq!(
@@ -268,11 +268,11 @@ mod tests {
 
     #[test]
     fn 出力から版の語だけを取り出す() {
-        assert_eq!(number("2.1.356 (Claude Code)"), Some("2.1.356"));
-        assert_eq!(number("claude v2.1.356"), Some("2.1.356"));
+        assert_eq!(number("2.1.358 (Claude Code)"), Some("2.1.358"));
+        assert_eq!(number("claude v2.1.358"), Some("2.1.358"));
         assert_eq!(
-            number("2.1.356-beta.1 (Claude Code)"),
-            Some("2.1.356-beta.1")
+            number("2.1.358-beta.1 (Claude Code)"),
+            Some("2.1.358-beta.1")
         );
         assert_eq!(number("Claude Code"), None);
     }
@@ -280,15 +280,15 @@ mod tests {
     #[test]
     fn cliの場所が無ければ_版があっても見つからない() {
         let mut watch = Watch::default();
-        watch.learn(&status(false, Some("2.1.356 (Claude Code)")));
+        watch.learn(&status(false, Some("2.1.358 (Claude Code)")));
         assert_eq!(
             watch.mark(ProviderKind::Claude),
             Some((VersionMatch::Missing, None))
         );
-        watch.learn(&status(true, Some("2.1.356 (Claude Code)")));
+        watch.learn(&status(true, Some("2.1.358 (Claude Code)")));
         assert_eq!(
             watch.mark(ProviderKind::Claude),
-            Some((VersionMatch::Same, Some("2.1.356")))
+            Some((VersionMatch::Same, Some("2.1.358")))
         );
     }
 
@@ -297,7 +297,7 @@ mod tests {
         let mut watch = Watch::default();
         // まだ版を知らなければ、Claude Code でも出さない
         assert_eq!(watch.mark(ProviderKind::Claude), None);
-        watch.learn(&status(true, Some("2.1.356 (Claude Code)")));
+        watch.learn(&status(true, Some("2.1.358 (Claude Code)")));
         for kind in [
             ProviderKind::Codex,
             ProviderKind::OpenAI,
@@ -318,10 +318,10 @@ mod tests {
         let ticket = watch.start_due(100.0 + RECHECK_SECS).unwrap();
         // 終わるまでは、時間がたっても重ねて起こさない
         assert_eq!(watch.start_due(100.0 + RECHECK_SECS * 3.0), None);
-        watch.finish(ticket, Some("2.1.357 (Claude Code)".to_owned()));
+        watch.finish(ticket, Some("2.1.359 (Claude Code)".to_owned()));
         assert_eq!(
             watch.mark(ProviderKind::Claude),
-            Some((VersionMatch::Newer, Some("2.1.357")))
+            Some((VersionMatch::Newer, Some("2.1.359")))
         );
         // 終わったあとは、始めた時刻から 10 分たてば、また始める
         assert!(watch.start_due(100.0 + RECHECK_SECS * 3.0).is_some());
@@ -330,10 +330,10 @@ mod tests {
     #[test]
     fn 接続の状態を読み直しても_確かめ直しの最中の印は残る() {
         let mut watch = Watch::default();
-        watch.learn(&status(true, Some("2.1.356 (Claude Code)")));
+        watch.learn(&status(true, Some("2.1.358 (Claude Code)")));
         watch.start_due(0.0);
         assert!(watch.start_due(RECHECK_SECS).is_some());
-        watch.learn(&status(true, Some("2.1.356 (Claude Code)")));
+        watch.learn(&status(true, Some("2.1.358 (Claude Code)")));
         assert_eq!(watch.start_due(RECHECK_SECS * 2.0), None);
     }
 
@@ -344,12 +344,12 @@ mod tests {
         watch.start_due(0.0);
         let ticket = watch.start_due(RECHECK_SECS).unwrap();
         // 確かめ直しの最中に CLI の場所を変え、新しい場所の版を読んだ
-        watch.learn(&status(true, Some("2.1.356 (Claude Code)")));
+        watch.learn(&status(true, Some("2.1.358 (Claude Code)")));
         // 古い場所の結果があとから届いても、新しい場所の版を残す
         watch.finish(ticket, Some("2.1.200 (Claude Code)".to_owned()));
         assert_eq!(
             watch.mark(ProviderKind::Claude),
-            Some((VersionMatch::Same, Some("2.1.356")))
+            Some((VersionMatch::Same, Some("2.1.358")))
         );
         // 最中の印は外れているので、次の確かめ直しは始められる
         assert!(watch.start_due(RECHECK_SECS * 2.0).is_some());
@@ -359,27 +359,27 @@ mod tests {
     fn プレリリースどうしは部分ごとに_数は数として比べる() {
         let parse = |text: &str| Version::parse(text).unwrap();
         // 字の順なら beta.10 < beta.2 になるが、数として比べる
-        assert!(parse("2.1.356-beta.10") > parse("2.1.356-beta.2"));
+        assert!(parse("2.1.358-beta.10") > parse("2.1.358-beta.2"));
         // 数だけの部分は、字を含む部分より古い
-        assert!(parse("2.1.356-1") < parse("2.1.356-alpha"));
+        assert!(parse("2.1.358-1") < parse("2.1.358-alpha"));
         // 字の部分は字の順
-        assert!(parse("2.1.356-alpha") < parse("2.1.356-beta"));
+        assert!(parse("2.1.358-alpha") < parse("2.1.358-beta"));
         // 前の部分が同じなら、部分の多いほうが新しい
-        assert!(parse("2.1.356-alpha") < parse("2.1.356-alpha.1"));
-        assert!(parse("2.1.356-rc.1") < parse("2.1.356"));
+        assert!(parse("2.1.358-alpha") < parse("2.1.358-alpha.1"));
+        assert!(parse("2.1.358-rc.1") < parse("2.1.358"));
     }
 
     #[test]
     fn 語の前後の記号は外して読む() {
-        assert_eq!(number("Claude Code (2.1.356)"), Some("2.1.356"));
-        assert_eq!(number("2.1.356, Claude Code"), Some("2.1.356"));
-        assert_eq!(number("[v2.1.356-beta.1]"), Some("2.1.356-beta.1"));
+        assert_eq!(number("Claude Code (2.1.358)"), Some("2.1.358"));
+        assert_eq!(number("2.1.358, Claude Code"), Some("2.1.358"));
+        assert_eq!(number("[v2.1.358-beta.1]"), Some("2.1.358-beta.1"));
         assert_eq!(
-            VersionMatch::of(Some("Claude Code (2.1.356)"), VERIFIED),
+            VersionMatch::of(Some("Claude Code (2.1.358)"), VERIFIED),
             VersionMatch::Same
         );
         // 版の中に使う点は外さないので、末尾の点は読めないまま
-        assert_eq!(number("(2.1.356.)"), None);
+        assert_eq!(number("(2.1.358.)"), None);
     }
 
     #[test]

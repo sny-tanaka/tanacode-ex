@@ -6,7 +6,7 @@ description = "複数の AI エージェントが協調する macOS デスクト
 license = "MIT"
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 ring = "0.17"
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "ws"] }
@@ -19,7 +19,7 @@ ignore = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 keyring = { version = "3.6", features = ["apple-native", "windows-native", "async-secret-service", "async-io", "crypto-rust"] }
 regex = "1"
-rfd = "0.15"
+rfd = "0.18"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 serde_json = "1"
 # スキルの前書き（SKILL.md の YAML）を読む（syntect も使っている物）。
@@ -29,7 +29,7 @@ uuid = { version = "1", features = ["v4"] }
 sys-locale = "0.3"
 rusqlite = { version = "0.44", features = ["bundled"] }
 portable-pty = "0.9"
-vt100 = "0.16"
+vt100 = "0.18"
 trash = "5"
 
 # SVG のプレビューを絵にする（egui_extras の svg と同じ版。外のファイルを読まないよう、自分で描きます）。

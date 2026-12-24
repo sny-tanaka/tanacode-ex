@@ -227,7 +227,7 @@ pub(crate) fn screen(terminals: &Terminals, owner: &str, id: &str) -> Option<Scr
             (terminal.agent == owner).then(|| Screen {
                 lines: terminal::tail_styled(&mut terminal.parser, BACK_LINES),
                 exit_code: terminal.exit_code,
-                cols: terminal.parser.screen().size().1,
+                cols: terminal::screen_size(terminal.parser.screen()).1,
             })
         })
         .flatten()
@@ -345,7 +345,7 @@ mod tests {
 
     #[test]
     fn 見た目の無い行は字だけで送り_ある行はひと続きの並びで送る() {
-        let mut parser = vt100::Parser::new(3, 30, 0);
+        let mut parser = terminal::new_parser(3, 30, 0);
         parser.process(b"plain\r\n\x1b[1;31merr\x1b[0m \x1b[7mrev\x1b[0m\r\n$ ");
         let styled = terminal::tail_styled(&mut parser, BACK_LINES);
         let sent: Vec<Value> = styled.iter().map(line_value).collect();
@@ -530,7 +530,7 @@ mod tests {
 
     #[test]
     fn 画面の上へ流れた行は終わりの_300_行だけを読む() {
-        let mut parser = vt100::Parser::new(5, 20, 1_000);
+        let mut parser = terminal::new_parser(5, 20, 1_000);
         for index in 0..600 {
             parser.process(format!("line{index}\r\n").as_bytes());
         }

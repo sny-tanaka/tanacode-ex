@@ -244,7 +244,7 @@ Runtime ──(1 回の依頼)──▶ claude_code アダプター ──▶ cl
 - 人格の定義などで一覧に無いツールは、組み込みも渡しません。`Glob`・`Grep` で外のフォルダを探すときは、途中の機微な場所を CLI が飛ばさないので、いつも確認します。
 - コマンドを裏で動かす分だけは、tanacode-ex の `run_background_command` を渡します（一覧に出し、終わったら起こすため）。
 
-Claude Code では、次の 2 つを重ねます（`src/provider/cli_mcp.rs`）。Claude Code CLI 2.1.357 で、`--tools` に渡す 7 つがどれも両方に来ることを確かめました。
+Claude Code では、次の 2 つを重ねます（`src/provider/cli_mcp.rs`）。Claude Code CLI 2.1.358 で、`--tools` に渡す 7 つがどれも両方に来ることを確認しました。
 
 1. PreToolUse の HTTP のフック。手元の MCP サーバーの `/hook` に来て、答えが出るまで動きません。答えを返せないときは `onFailure: "block"` で止まります。動かし終えた知らせ（PostToolUse・PostToolUseFailure）も同じ口で受けます。
 2. `permissions.ask` と `--permission-prompt-tool`。利用者の設定がフックを切っていても、ここで聞かれます。
@@ -270,7 +270,7 @@ Codex では、`approvalPolicy: "untrusted"` で、コマンドとパッチを�
 - 作業フォルダ（と上のフォルダ）の `.mcp.json` のサーバーは、名前を `disabledMcpjsonServers` に書いて、CLI には起こさせません。`-p` の CLI は、取ってきたリポジトリに書いてあるコマンドを聞かずに起こすためです。これまでどおり、tanacode-ex の MCP が起動の前に確認して使います。
 - 画面の行と共通の会話には、ほかのツールと同じく残します（行はアダプターが CLI の出力から出す）。`ToolSearch` の呼び出しは CLI の中だけの段取りなので残しません。
 - 確認を通さずに動いたツールがあれば、会話の補足の行で知らせます。利用者が自分で Claude Code に入れた拡張（mod）には、CLI の確認の道そのものを変えられる物があり、tanacode-ex からは止められないためです。
-- 確かめたこと: Claude Code 2.1.357 で、偽の API と手元の MCP サーバーを相手に、許す・断るの両方が確認を通ること、`bypassPermissions`・許可の決まり・`disableAllHooks`・フックの失敗のどれでも確認なしに動かないこと、確認を 7 分待っても打ち切られないこと。
+- 確かめたこと: Claude Code 2.1.358 で、偽の API とローカルの MCP サーバーを相手に、許可と拒否の両方が確認を通ること、`bypassPermissions`・許可の決まり・`disableAllHooks`・フックの失敗のどれでも確認なしに動かないこと。確認を 7 分待っても打ち切られないことは 2.1.357 で確認。
 - まだ確かめていないこと: claude.ai のサブスクリプションでログインした CLI での、本物のコネクタの呼び出し。
 
 ### Remote Control
@@ -308,7 +308,7 @@ Codex では、`approvalPolicy: "untrusted"` で、コマンドとパッチを�
 ### 確かめたことと、まだ確かめていないこと
 
 - バージョンの印: ここで確かめたバージョンを `src/claude_version.rs` の `VERIFIED` に書き、ステータスバーで今の CLI のバージョン（10 分ごとに確かめ直す）と比べます。同じならチェック、新しければ注意の色の ↑、古いか見つからなければ危ない色の ↓・! を出し、乗せると理由が出ます。確かめ直したら、下のバージョンと `VERIFIED` を一緒に上げます。
-- 確かめたこと: Claude Code CLI 2.1.356 が、上の引数を受け付け、tanacode-ex の MCP サーバー（`provider::mcp_server`）につながり、ツールの一覧として tanacode-ex のツールと `WebSearch` だけを受け取ること（ログインしていない空の設定で起動し、最初の出来事で確認）。未ログインのときの出力の形。サブスクリプションでログインした CLI に、アダプターと同じ引数と試し用の MCP サーバーで、返事・MCP のツールの呼び出し（答えを待たせる）・ツールの途中の `interrupt`・そのあとの依頼・`--resume` での続きを頼めること。公式の MCP クライアント（`@modelcontextprotocol/sdk` 1.32.2）から、ツールの一覧と呼び出しができること。依頼から完了までの流れは、CLI のふりをするスクリプトを相手にしたテストで確かめています。
+- 確かめたこと: Claude Code CLI 2.1.358 が、上の引数を受け付け、tanacode-ex の MCP サーバー（`provider::mcp_server`）につながり、ツールの一覧として tanacode-ex のツールと `WebSearch` だけを受け取ること（ログインしていない空の設定で起動し、最初の出来事で確認）。未ログインのときの出力の形。偽の API を相手に、組み込みのツールの確認・ツールの途中の `interrupt`・そのあとの依頼・`--resume` での続き・`get_usage` と `get_context_usage` の応答が 2.1.356 と同じ形であること。2.1.356 では、サブスクリプションでログインした CLI に、アダプターと同じ引数と試し用の MCP サーバーで、返事・MCP のツールの呼び出し（答えを待たせる）・ツールの途中の `interrupt`・そのあとの依頼・`--resume` での続きを頼めること。公式の MCP クライアント（`@modelcontextprotocol/sdk` 1.32.2）から、ツールの一覧と呼び出しができること。依頼から完了までの流れは、CLI のふりをするスクリプトを相手にしたテストで確かめています。
 - まだ確かめていないこと: tanacode-ex の画面からの、本物の CLI での通しの動作（モデルが tanacode-ex の MCP サーバーのツールを実際に呼ぶ所を含む）。長い確認待ちや大きなツールの結果の扱い（`timeout`、`MAX_MCP_OUTPUT_TOKENS` の効き方）。macOS の Finder から起動したときの CLI の探索。
 
 ### 公開の文書に無い物に頼る所

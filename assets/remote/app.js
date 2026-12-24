@@ -149,6 +149,8 @@
       // エージェント定義は、切れて届かなかった物を頼み直す（書きかけはそのまま）
       if (inDefs()) enterDefs();
       if (inAdd()) enterAdd();
+      if (inArchived()) enterArchived();
+      if (inAgentInfo()) enterAgentInfo();
       // プッシュ通知の購読を Mac に送り直す（画面を開いたあと、はじめてつながったとき）
       syncPush();
       // 切れている間にためた依頼と、送り終えていない添付を送る
@@ -265,11 +267,14 @@
   // ファイル・変更・ターミナルの画面（一覧や会話が届いても描き直さない）
   // ブラウザの画面。#a=<鍵>&w= がタブの一覧、&w=<持ち主>&x=<タブ> がそのタブの映し
   const inWeb = () => route().has('w');
-  // チャンネルのメンバーの画面。#a=<場所の鍵>&i=
+  // チャンネルのメンバーの画面。#a=<場所の鍵>&i=（エージェントの鍵なら、そのエージェントの画面）
   const inInfo = () => route().has('i');
   // チャンネルにエージェントを追加する画面。#a=<場所の鍵>&i=add
   const inAdd = () => route().get('i') === 'add';
-  // エージェント定義の一覧と編集の画面
+  // アーカイブしたエージェントの画面。#a=<場所の鍵>&i=archived
+  const inArchived = () => route().get('i') === 'archived';
+  const inAgentInfo = () => inInfo() && Boolean(opened()) && !isPosts(opened());
+  // エージェント定義の一覧と編集の画面（&of=agent なら、チャンネルのエージェントの編集）
   const inDefs = () => ['defs', 'def'].includes(route().get('v'));
   const inPanel = () => inFiles() || inScm() || inTerm() || inWeb() || inInfo() || inDefs();
   // 上から読む画面（一覧）か。会話と違い、一番下に付けず、戻ったら前に見ていた所を出す
@@ -665,21 +670,181 @@
     const agents = membersOf(channel);
     view.append(el('h3', 'section-title', `${M.members_others} ${agents.length + 1}`));
     const box = el('div', 'rows');
-    const add = el('span', 'face small add-face');
-    add.append(icon('user_add'));
-    box.append(listRow({ lead: add, name: M.invite, to: { a: opened(), i: 'add' }, tag: icon('chevron'), className: 'agent-row' }));
+    box.append(listRow({ lead: iconFace('user_add'), name: M.invite, to: { a: opened(), i: 'add' }, tag: icon('chevron'), className: 'agent-row' }));
     box.append(...agents.map((agent) => {
       const row = agentRow({ agent, channel });
       if (agent === master) row.querySelector('.row-sub').textContent = [M.member_master, agent.title].filter(Boolean).join(' · ');
       return row;
     }), ...people);
+    if (channel.archived) box.append(listRow({ lead: iconFace('archive'), name: M.archived_agents, count: channel.archived, tone: 'quiet', to: { a: opened(), i: 'archived' }, className: 'agent-row' }));
     view.append(box);
-    view.append(el('h3', 'section-title', M.workspace));
+    workRows(view, channel.key);
+  }
+  // 作業フォルダの画面への入口
+  function workRows(view, key, title = M.workspace) {
+    view.append(el('h3', 'section-title', title));
     const tools = el('div', 'rows');
     for (const [name, label, param] of [['terminal', M.terminal, 't'], ['folder', M.files, 'd'], ['branch', M.changes, 'g'], ['globe', M.browser, 'w']]) {
-      tools.append(listRow({ lead: icon(name), name: label, to: { a: channel.key, [param]: '' }, className: 'channel-row quiet' }));
+      tools.append(listRow({ lead: icon(name), name: label, to: { a: key, [param]: '' }, className: 'channel-row quiet' }));
     }
     view.append(tools);
+  }
+  // 顔の代わりのアイコン
+  function iconFace(name) {
+    const node = el('span', 'face small add-face');
+    node.append(icon(name));
+    return node;
+  }
+  // 押すと何かをする行（ほかの画面へ移る行は listRow）
+  function actRow({ name, label, sub, onClick, disabled = false, danger = false }) {
+    const node = button(`row agent-row act-row${danger ? ' danger' : ''}`, undefined, onClick);
+    const text = el('span', 'row-text');
+    text.append(el('span', 'row-name', label));
+    if (sub) text.append(el('span', 'row-sub', sub));
+    node.append(iconFace(name), text);
+    node.disabled = disabled;
+    return node;
+  }
+
+  // ---- エージェントの画面（編集・マスターの交代・定義として保存・アーカイブ） ----
+  // できるかどうかは Mac が決め、できない理由は文で届く（phone_agents.rs）。
+  // agentInfo: { key, value: 届いた中身（まだなら null）, error, busy: 頼んでいる操作, note, failed }
+  let agentInfo = null;
+  async function enterAgentInfo() {
+    const key = opened();
+    if (!agentInfo || agentInfo.key !== key) agentInfo = { key, value: null, error: '', busy: '', note: '', failed: '' };
+    const mine = agentInfo;
+    render();
+    try {
+      const value = await call('agent_info', { agent: key });
+      Object.assign(mine, value.state === 'ready' ? { value, error: '' } : { error: M.error_not_found });
+    } catch (error) {
+      if (error.message !== 'offline') mine.error = failure(error);
+    }
+    if (agentInfo === mine) render();
+  }
+  async function agentAct(kind, done) {
+    const mine = agentInfo;
+    if (mine.busy) return;
+    Object.assign(mine, { busy: kind, note: '', failed: '' });
+    render();
+    let ok = false;
+    try {
+      const value = await call(`agent_${kind}`, { agent: mine.key });
+      ok = value.state === 'done';
+      if (!ok) mine.failed = value.reason || M.error_not_found;
+    } catch (error) {
+      mine.failed = failure(error);
+    }
+    mine.busy = '';
+    if (agentInfo !== mine) return;
+    if (ok) done(mine);
+    else render();
+  }
+  function renderAgentInfo(view) {
+    const key = opened();
+    const row = list && agentsOf().find(({ agent }) => agent.key === key);
+    if (!row) return setTitle('');
+    const { agent, channel } = row;
+    setTitle(agent.name, channel.name ? `#${channel.name}` : '');
+    const info = agentInfo && agentInfo.value;
+    const top = el('div', 'agent-top');
+    const about = el('div', 'agent-about');
+    about.append(el('h2', '', `@${agent.name}`));
+    if (info) about.append(el('p', 'row-sub', [info.master ? M.member_master : '', info.uses].filter(Boolean).join(' · ')));
+    top.append(face(key, agent.name, 'face large'), about);
+    view.append(top);
+    if (agentInfo && agentInfo.error) return view.append(el('p', 'lead', agentInfo.error));
+    if (!info) return undefined;
+    if (agentInfo.note) {
+      const note = el('p', 'field-note add-note', agentInfo.note);
+      note.setAttribute('role', 'status');
+      view.append(note);
+    }
+    if (agentInfo.failed) view.append(el('p', 'field-error add-note', agentInfo.failed));
+    const busy = Boolean(agentInfo.busy);
+    const box = el('div', 'rows');
+    const stay = (note) => (mine) => { mine.note = note; enterAgentInfo(); };
+    box.append(listRow({ lead: iconFace('edit'), name: M.agent_edit, to: { v: 'def', id: key, of: 'agent' }, tag: icon('chevron'), className: 'agent-row' }));
+    if (info.swap !== null) {
+      box.append(actRow({
+        name: 'crown', label: M.master_swap, sub: info.swap, disabled: busy || Boolean(info.swap),
+        onClick: () => { if (window.confirm(M.agent_master_confirm.replace('{name}', agent.name).replace('{channel}', channel.name))) agentAct('master', stay(M.agent_master_done)); },
+      }));
+    }
+    box.append(
+      actRow({
+        name: 'copy', label: M.save_as_template, disabled: busy,
+        onClick: () => { if (!info.overwrites || window.confirm(M.agent_overwrite_confirm.replace('{name}', info.definition))) agentAct('definition', stay(M.agent_definition_saved.replace('{name}', info.definition))); },
+      }),
+      actRow({
+        name: 'archive', label: M.archive, sub: info.archive || M.agent_archive_note, disabled: busy || Boolean(info.archive),
+        // 閉じた会話には戻らない（開いて来た道も捨てる）
+        onClick: () => { if (window.confirm(M.agent_archive_confirm.replace('{name}', agent.name))) agentAct('archive', () => go(channel.key ? { a: channel.key, i: '' } : { v: 'agents' }, [], false, 'back')); },
+      }),
+    );
+    view.append(box);
+    workRows(view, key, M.agent_workspace);
+    return undefined;
+  }
+
+  // ---- アーカイブしたエージェントの画面 ----
+  // archived: { key, value: 一覧（届くまで null）, error, busy: 戻しているエージェントの鍵, failed: { key, reason }, note }
+  let archived = null;
+  async function enterArchived() {
+    const key = opened();
+    if (!archived || archived.key !== key) archived = { key, value: null, error: '', busy: '', failed: null, note: '' };
+    const mine = archived;
+    render();
+    try {
+      const value = await call('member_archived');
+      Object.assign(mine, value.state === 'ready' ? { value, error: '' } : { error: M.error_not_found });
+    } catch (error) {
+      if (error.message !== 'offline') mine.error = failure(error);
+    }
+    if (archived === mine) render();
+  }
+  async function restoreAgent({ key, name }) {
+    const mine = archived;
+    if (mine.busy) return;
+    Object.assign(mine, { busy: key, failed: null, note: '' });
+    render();
+    try {
+      const value = await call('member_restore', { member: key });
+      if (value.state === 'done') mine.note = M.agent_restored.replace('{name}', name);
+      else mine.failed = { key, reason: value.reason || M.error_not_found };
+    } catch (error) {
+      mine.failed = { key, reason: failure(error) };
+    }
+    mine.busy = '';
+    if (archived === mine) enterArchived();
+  }
+  function renderArchived(view) {
+    const channel = list && list.channels.find((other) => other.id === opened().split(':')[1]);
+    setTitle(M.archived_agents, channel ? `#${channel.name}` : '');
+    if (!archived) return;
+    if (archived.error) return view.append(el('p', 'lead', archived.error));
+    if (archived.note) {
+      const note = el('p', 'field-note add-note', archived.note);
+      note.setAttribute('role', 'status');
+      view.append(note);
+    }
+    if (!archived.value) return;
+    const { agents, faces: looks } = archived.value;
+    if (!agents.length) return view.append(el('p', 'lead defs-lead', M.archived_none));
+    const box = el('div', 'rows');
+    for (const agent of agents) {
+      const row = el('div', 'row agent-row add-row');
+      const text = el('span', 'row-text');
+      text.append(el('span', 'row-name', agent.name));
+      const press = iconButton('tool-button', 'unarchive', M.restore, () => restoreAgent(agent));
+      press.disabled = Boolean(archived.busy);
+      press.setAttribute('aria-label', `${agent.name} ${M.restore}`);
+      row.append(lookFace(agent.face, looks, agent.name, 'face small'), text, press);
+      box.append(row);
+      if (archived.failed && archived.failed.key === agent.key) box.append(el('p', 'field-error add-note', archived.failed.reason));
+    }
+    view.append(box);
   }
 
   // ---- チャンネルにエージェントを追加する画面 ----
@@ -748,18 +913,12 @@
     if (!definitions.length) view.append(el('p', 'lead defs-lead', M.member_no_definitions));
     const box = el('div', 'rows');
     for (const row of definitions) addRow(box, `d:${row.id}`, lookFace(row.face, looks, row.name, 'face small'), row.name, row.uses, { definition: row.id });
-    const lead = el('span', 'face small add-face');
-    lead.append(icon('add'));
-    box.append(listRow({ lead, name: M.def_add, to: { v: 'def', id: '', c: opened() }, tag: icon('chevron'), className: 'agent-row' }));
+    box.append(listRow({ lead: iconFace('add'), name: M.def_add, to: { v: 'def', id: '', c: opened() }, tag: icon('chevron'), className: 'agent-row' }));
     view.append(box);
     if (!personas.length) return;
     view.append(el('h3', 'section-title', M.member_files));
     const files = el('div', 'rows');
-    for (const row of personas) {
-      const mark = el('span', 'face small add-face');
-      mark.append(icon('file'));
-      addRow(files, `p:${row.name}`, mark, row.name, row.note, { persona: row.name });
-    }
+    for (const row of personas) addRow(files, `p:${row.name}`, iconFace('file'), row.name, row.note, { persona: row.name });
     view.append(files);
   }
 
@@ -2954,7 +3113,7 @@
       const row = list && agentsOf().find(({ agent }) => agent.key === key);
       if (!c && !row) return setTitle('');
       const { name, title } = c || row.agent;
-      return setTitle(name, [row && row.channel.name ? `#${row.channel.name}` : '', title].filter(Boolean).join(' · '));
+      return setTitle(name, [row && row.channel.name ? `#${row.channel.name}` : '', title].filter(Boolean).join(' · '), { a: key, i: '' });
     }
     const [kind, id] = key.split(':');
     const channel = list && list.channels.find((other) => other.id === id);
@@ -4225,7 +4384,8 @@
   function enterDefs() {
     if (route().get('v') === 'defs') return loadDefs();
     const at = route().get('id') || '';
-    if (!def || def.at !== at) def = { at, form: null, draft: null, base: '', models: new Map(), error: '', refused: null, conflict: null, saving: false };
+    const member = route().get('of') === 'agent';
+    if (!def || def.at !== at) def = { at, member, form: null, draft: null, base: '', models: new Map(), error: '', refused: null, conflict: null, saving: false };
     if (!def.form) return loadDef();
     // つなぎ直したとき: 切れて読めなかったモデルの一覧だけを頼み直す
     const { connection } = def.draft;
@@ -4243,13 +4403,16 @@
     }
     if (defs === mine) render();
   }
+  // チャンネルのエージェントの編集なら、頼みに付ける印と、無くなっていたときの文を替える
+  const ofAgent = (mine) => (mine.member ? { of: 'agent' } : {});
+  const goneText = (mine) => (mine.member ? M.error_not_found : M.def_gone);
   async function loadDef() {
     const mine = def;
     render();
     try {
-      const form = await call('def_open', { definition: mine.at || null });
+      const form = await call('def_open', { definition: mine.at || null, ...ofAgent(mine) });
       if (def !== mine || mine.form) return;
-      if (form.state === 'gone') mine.error = M.def_gone;
+      if (form.state === 'gone') mine.error = goneText(mine);
       else {
         const { id, version, ...draft } = form.definition;
         Object.assign(mine, { form, id, version, draft, base: JSON.stringify(draft), error: '' });
@@ -4286,6 +4449,7 @@
   // 編集の画面から戻る先（エージェントを追加する画面から開いたなら、そこへ）
   function leaveDef() {
     const from = route().get('c');
+    if (route().get('of') === 'agent') return go({ a: route().get('id'), i: '' }, trailNow().slice(0, -1), false, 'back');
     if (from) return go({ a: from, i: 'add' }, trailNow().slice(0, -1), false, 'back');
     return go({ v: 'defs' }, trailNow(), false, 'back');
   }
@@ -4296,7 +4460,7 @@
     const sent = JSON.stringify(mine.draft);
     let value;
     try {
-      value = await call('def_save', { ...mine.draft, definition: mine.id, version });
+      value = await call('def_save', { ...mine.draft, definition: mine.id, version, ...ofAgent(mine) });
     } catch (error) {
       value = { state: 'refused', field: '', reason: failure(error) };
     }
@@ -4307,7 +4471,7 @@
       return leaveDef();
     }
     if (value.state === 'conflict') mine.conflict = value.version;
-    else mine.refused = value.state === 'refused' ? value : { field: '', reason: M.def_gone };
+    else mine.refused = value.state === 'refused' ? value : { field: '', reason: goneText(mine) };
     render();
     const spot = $('view').querySelector('.field-error, .card.conflict');
     if (spot) spot.scrollIntoView({ block: 'center' });
@@ -4329,11 +4493,9 @@
     const { definitions, faces } = defs.value;
     view.append(el('p', 'lead defs-lead', M.defs_lead));
     const box = el('div', 'rows');
-    const add = el('span', 'face small add-face');
-    add.append(icon('add'));
     box.append(
       ...definitions.map((row) => listRow({ lead: lookFace(row.face, faces, row.name, 'face small'), name: row.name, sub: row.uses, tag: icon('chevron'), to: { v: 'def', id: row.id }, className: 'agent-row' })),
-      listRow({ lead: add, name: M.def_add, to: { v: 'def', id: '' }, className: 'agent-row' }),
+      listRow({ lead: iconFace('add'), name: M.def_add, to: { v: 'def', id: '' }, className: 'agent-row' }),
     );
     view.append(box);
   }
@@ -4428,14 +4590,14 @@
     field(view, 'effort', M.effort, picker(chosen.efforts, draft.effort, (id) => change('effort', id)));
   }
   function renderDef(view) {
-    setTitle(def && def.at ? M.def_edit : M.def_new);
+    setTitle(def && def.member ? M.agent_edit : def && def.at ? M.def_edit : M.def_new);
     if (!def) return;
     if (def.error) return view.append(el('p', 'lead', def.error));
     if (!def.form) return;
     const { draft } = def;
     const form = el('div', 'def-form');
     view.append(form);
-    form.append(el('p', 'def-note', def.at ? M.def_edit_note : M.def_new_note));
+    form.append(el('p', 'def-note', def.member ? M.agent_edit_note : def.at ? M.def_edit_note : M.def_new_note));
     iconField(form);
 
     const name = el('input', 'def-name');
@@ -4535,7 +4697,7 @@
     else if (opened() && params.has('g')) { if (scm) (scm.diff ? renderDiff : renderScm)(view); }
     else if (opened() && params.has('f')) { if (file) renderFile(view); }
     else if (opened() && params.has('d')) { if (folder) renderFolder(view); }
-    else if (opened() && params.has('i')) (inAdd() ? renderAdd : renderInfo)(view);
+    else if (opened() && params.has('i')) (inAdd() ? renderAdd : inArchived() ? renderArchived : inAgentInfo() ? renderAgentInfo : renderInfo)(view);
     else if (opened()) renderConversation(view);
     else if (inDefs()) (params.get('v') === 'def' ? renderDef : renderDefs)(view);
     else if (params.get('v') === 'agents') renderAgents(view);
@@ -4725,6 +4887,8 @@
     if (route().get('v') !== 'def') def = null;
     if (route().get('v') !== 'defs') defs = null;
     if (!inAdd()) adding = null;
+    if (!inArchived()) archived = null;
+    if (!inAgentInfo()) agentInfo = null;
     // ブラウザの映しの画面を離れたら、映すのをやめる
     if (!inWeb() && web && web.target) {
       web.target = null;
@@ -4740,6 +4904,8 @@
       else if (inWeb()) enterWeb();
       else if (inDefs()) enterDefs();
       else if (inAdd()) enterAdd();
+      else if (inArchived()) enterArchived();
+      else if (inAgentInfo()) enterAgentInfo();
       else render();
     }
   }

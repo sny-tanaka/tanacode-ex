@@ -81,7 +81,7 @@ const APP_CSS: &str = include_str!("../assets/remote/app.css");
 const APP_SERVICE_WORKER: &str = include_str!("../assets/remote/sw.js");
 
 /// スマホの画面の文言の鍵（ロケールの `remote_app_` の後ろ）。画面のスクリプトでも同じ名前で引く。
-const APP_MESSAGE_KEYS: [&str; 181] = [
+const APP_MESSAGE_KEYS: [&str; 189] = [
     "row_menu",
     "row_copy",
     "row_copied",
@@ -145,6 +145,15 @@ const APP_MESSAGE_KEYS: [&str; 181] = [
     "member_add_unsure",
     "member_no_definitions",
     "member_no_folder",
+    // エージェントの画面
+    "agent_edit_note",
+    "agent_archive_confirm",
+    "agent_archive_note",
+    "agent_master_confirm",
+    "agent_master_done",
+    "agent_overwrite_confirm",
+    "agent_definition_saved",
+    "agent_restored",
     "search",
     "search_hint",
     "search_found",
@@ -269,7 +278,9 @@ const APP_MESSAGE_KEYS: [&str; 181] = [
 ];
 
 /// スマホの画面で使うアイコン（画面のスクリプトの中の名前と、Mac と同じ線画）。
-const APP_ICONS: [(&str, Icon); 53] = [
+const APP_ICONS: [(&str, Icon); 55] = [
+    ("archive", Icon::Archive),
+    ("unarchive", Icon::Unarchive),
     ("mcp", Icon::Mcp),
     ("key", Icon::Key),
     ("user", Icon::User),
@@ -328,7 +339,7 @@ const APP_ICONS: [(&str, Icon); 53] = [
 const APP_ICON_SIZE: IconSize = IconSize::Medium;
 
 /// スマホの画面で、Mac の画面と同じ文をそのまま使う文言の鍵（ロケールの鍵のまま。画面のスクリプトでも同じ名前で引く）。
-const APP_SHARED_KEYS: [&str; 106] = [
+const APP_SHARED_KEYS: [&str; 114] = [
     // エージェント定義の欄（Mac のダイアログと同じ文）
     "profile_icon",
     "avatar_template",
@@ -371,6 +382,15 @@ const APP_SHARED_KEYS: [&str; 106] = [
     "post_image_missing",
     "tab_thread",
     // 答えを待つカードの様子と、ツールのまとまりの見出し（Mac と同じ文）
+    // エージェントの画面とアーカイブ（Mac と同じ文）
+    "agent_edit",
+    "agent_workspace",
+    "master_swap",
+    "save_as_template",
+    "archive",
+    "archived_agents",
+    "archived_none",
+    "restore",
     "card_waiting",
     "deny_reason",
     "elicitation_title",
@@ -1903,17 +1923,9 @@ async fn answer(
         };
         return (reply, None);
     }
-    // チャンネルのメンバー（エージェントの追加）。Mac の画面が作り終えて、返事をするまで待つ
-    if crate::remote_app::is_member_call(kind) {
-        let reply = match answer_member(shared, message).await {
-            Ok(value) => contents::reply_ok(id, &value),
-            Err(failure) => contents::reply_error(id, failure, None),
-        };
-        return (reply, None);
-    }
-    // 人を待っている頼み（MCP の質問・ブラウザの操作）への答え。Mac の画面が確かめて、返事をするまで待つ
-    if crate::remote_app::is_ask_call(kind) {
-        let reply = match answer_ask(shared, message).await {
+    // メンバー・エージェントの操作と、人を待っている頼みへの答え。Mac の画面が確かめて、返事をするまで待つ
+    if crate::remote_app::is_screen_call(kind) {
+        let reply = match answer_screen(shared, message).await {
             Ok(value) => contents::reply_ok(id, &value),
             Err(failure) => contents::reply_error(id, failure, None),
         };
@@ -2082,39 +2094,19 @@ async fn answer_definition(
     value.await.map_err(|_| Failure::Failed)
 }
 
-/// チャンネルのメンバーの頼みを Mac の画面に渡し、返事を待ちます。
-async fn answer_member(
+/// Mac の画面が返事をする頼みを渡し、返事を待ちます。
+async fn answer_screen(
     shared: &Shared,
     message: &Value,
 ) -> Result<Value, crate::remote_contents::Failure> {
-    use crate::remote_app::{Answer, parse_member_request};
+    use crate::remote_app::{Answer, parse_screen_command};
     use crate::remote_contents::Failure;
-    let mut request = parse_member_request(message).ok_or(Failure::BadRequest)?;
     let (sender, value) = tokio::sync::oneshot::channel();
-    request.answer = Answer::to(sender);
+    let command = parse_screen_command(message, Answer::to(sender)).ok_or(Failure::BadRequest)?;
     shared
         .link
         .commands
-        .send(Command::Member(request))
-        .map_err(|_| Failure::Failed)?;
-    repaint(shared);
-    value.await.map_err(|_| Failure::Failed)
-}
-
-/// 人を待っている頼みへの答えを Mac の画面に渡し、返事を待ちます。
-async fn answer_ask(
-    shared: &Shared,
-    message: &Value,
-) -> Result<Value, crate::remote_contents::Failure> {
-    use crate::remote_app::{Answer, parse_ask_request};
-    use crate::remote_contents::Failure;
-    let mut request = parse_ask_request(message).ok_or(Failure::BadRequest)?;
-    let (sender, value) = tokio::sync::oneshot::channel();
-    request.answer = Answer::to(sender);
-    shared
-        .link
-        .commands
-        .send(Command::Ask(request))
+        .send(command)
         .map_err(|_| Failure::Failed)?;
     repaint(shared);
     value.await.map_err(|_| Failure::Failed)

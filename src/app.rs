@@ -25347,6 +25347,7 @@ impl TanacodeApp {
             Command::Definition(request) => self.answer_definition_request(&request),
             Command::Member(request) => self.answer_member_request(&request),
             Command::Ask(request) => self.answer_ask_request(&request),
+            Command::Agent(request) => self.answer_agent_request(&request),
             Command::Permission { agent, id, reply } => {
                 let Some(index) = find(&self.agents, &agent) else {
                     return;
@@ -25469,6 +25470,7 @@ impl TanacodeApp {
                     "mentions": unread.mentions,
                     "unread": unread.mentions > 0 || unread.new_posts,
                     "master": channel.master,
+                    "archived": self.archived_agent_count(&channel.id),
                     "agents": live
                         .iter()
                         .filter(|agent| agent.channel == channel.id)
@@ -27335,24 +27337,10 @@ impl TanacodeApp {
         let Some(agent) = self.agents.get(index) else {
             return;
         };
-        let (connection_id, model) = match &agent.connection {
-            Some((id, model)) => (Some(id.clone()), Some(model.clone())),
-            None => (None, None),
-        };
         let draft = StoredTemplate {
             // 名前の欄の入力の控えを、テンプレと分ける。
             id: format!("agent:{}", agent.key),
-            name: agent.name.clone(),
-            persona: agent.persona.clone(),
-            persona_prompt: agent.persona_prompt.clone(),
-            icon: agent.icon.as_ref().map(Avatar::id),
-            connection_id,
-            model,
-            builtins_off: agent.builtins.off(),
-            context_size: agent.context_size,
-            effort: agent.effort.clone(),
-            created_at: agent.created_at,
-            updated_at: agent.updated_at,
+            ..agent_settings(agent)
         };
         self.agent_edit = Some(AgentEdit {
             key: agent.key.clone(),
@@ -31916,6 +31904,25 @@ impl PickerStrings {
             no_models: &self.no_models,
             refresh: &self.refresh,
         }
+    }
+}
+
+/// エージェントの今の設定を、エージェント定義の形にした物（編集の画面の中身。ID はエージェントの鍵）。
+fn agent_settings(agent: &Agent) -> StoredTemplate {
+    let (connection_id, model) = agent.connection.clone().unzip();
+    StoredTemplate {
+        id: agent.key.clone(),
+        name: agent.name.clone(),
+        persona: agent.persona.clone(),
+        persona_prompt: agent.persona_prompt.clone(),
+        icon: agent.icon.as_ref().map(Avatar::id),
+        connection_id,
+        model,
+        builtins_off: agent.builtins.off(),
+        context_size: agent.context_size,
+        effort: agent.effort.clone(),
+        created_at: agent.created_at,
+        updated_at: agent.updated_at,
     }
 }
 
@@ -60708,6 +60715,148 @@ mod tests {
         assert_eq!(again.channels[0].members.len(), before + 3);
     }
 
+    /// スマホからの、エージェントの操作 1 つ。返事を返します。
+    fn phone_agent(app: &mut TanacodeApp, kind: &str, key: &str) -> serde_json::Value {
+        let (sender, mut answer) = oneshot::channel();
+        let message = serde_json::json!({ "kind": kind, "agent": key });
+        let command = crate::remote_app::parse_screen_command(
+            &message,
+            crate::remote_app::Answer::to(sender),
+        )
+        .unwrap();
+        app.apply_remote_command(command, 10.0);
+        answer.try_recv().expect("返事がありません")
+    }
+
+    #[test]
+    fn スマホからチャンネルマスターを交代し_アーカイブと復元ができる() {
+        use serde_json::json;
+        let dir = workspace();
+        let data = tempfile::tempdir().unwrap();
+        let mut app = TanacodeApp::with_store(
+            &egui::Context::default(),
+            ollama_app(dir.path()).settings.clone(),
+            false,
+            Some(data.path().to_path_buf()),
+        );
+        app.store_template(reviewer_template());
+        app.channels[0].workspace = Some(dir.path().to_path_buf());
+        app.save_channel(0);
+        let place = format!("channel:{}", app.channels[0].id);
+        phone_member(
+            &mut app,
+            json!({ "kind": "member_add", "agent": place, "definition": "t-reviewer" }),
+        );
+        let old = app.channels[0].master.clone();
+        let new = app.channels[0].members[1].clone();
+
+        // マスターはアーカイブできず、理由は Mac と同じ文
+        let info = phone_agent(&mut app, "agent_info", &old);
+        assert_eq!(
+            (&info["master"], &info["swap"], &info["archive"]),
+            (
+                &json!(true),
+                &json!(null),
+                &json!(app.l.t("archive_master"))
+            )
+        );
+        let refused = phone_agent(&mut app, "agent_archive", &old);
+        assert_eq!(refused["reason"], app.l.t("archive_master"));
+
+        // 作業中は交代できない。終わればできる
+        let index = app.agent_index(&new).unwrap();
+        app.agents[index].busy = true;
+        let refused = phone_agent(&mut app, "agent_master", &new);
+        assert_eq!(refused["reason"], app.l.t("master_swap_busy"));
+        assert_eq!(
+            phone_agent(&mut app, "agent_archive", &new)["reason"],
+            app.l.t("archive_busy")
+        );
+        assert_eq!(app.channels[0].master, old);
+        app.agents[index].busy = false;
+        assert_eq!(phone_agent(&mut app, "agent_info", &new)["swap"], "");
+        assert_eq!(phone_agent(&mut app, "agent_master", &new)["state"], "done");
+        assert_eq!(app.channels[0].master, new);
+
+        // 前のマスターをアーカイブし、一覧から戻す
+        let list = |app: &mut TanacodeApp| {
+            phone_member(app, json!({ "kind": "member_archived", "agent": place }))["agents"]
+                .clone()
+        };
+        assert_eq!(list(&mut app), json!([]));
+        assert_eq!(
+            phone_agent(&mut app, "agent_archive", &old)["state"],
+            "done"
+        );
+        assert_eq!(app.channels[0].members, vec![new.clone()]);
+        assert_eq!(phone_agent(&mut app, "agent_info", &old)["state"], "gone");
+        assert_eq!(list(&mut app)[0]["key"], json!(old));
+        let restore =
+            |key: &str| json!({ "kind": "member_restore", "agent": place, "member": key });
+        assert_eq!(phone_member(&mut app, restore(&new))["state"], "gone");
+        assert_eq!(phone_member(&mut app, restore(&old))["state"], "done");
+        assert_eq!(app.channels[0].members, vec![new, old]);
+        assert_eq!(list(&mut app), json!([]));
+    }
+
+    #[test]
+    fn スマホからエージェントの設定を変え_定義として保存できる() {
+        use serde_json::json;
+        let dir = workspace();
+        let mut app = ollama_app(dir.path());
+        app.templates.clear();
+        app.invite_new_agent(0, None, None);
+        let (first, key) = (app.agents[0].name.clone(), app.agents[1].key.clone());
+        app.agents[1].persona = Some("reviewer".to_owned());
+        let open = json!({ "kind": "def_open", "definition": key, "of": "agent" });
+        let form = phone_definition(&mut app, open.clone());
+        assert_eq!(form["state"], "ready");
+        assert_eq!(form["definition"]["name"], json!(app.agents[1].name));
+        let save = |form: &serde_json::Value, changes: serde_json::Value| {
+            let mut message = definition_save(form, changes);
+            message["of"] = json!("agent");
+            message
+        };
+        // ほかのメンバーと同じ名前にはできない
+        let taken = phone_definition(&mut app, save(&form, json!({ "name": first })));
+        assert_eq!(
+            (&taken["state"], &taken["field"], &taken["reason"]),
+            (
+                &json!("refused"),
+                &json!("name"),
+                &json!(app.l.t("name_taken"))
+            )
+        );
+        let changes = json!({ "name": "kaizen-2", "icon": "template:4", "prompt": "丁寧に" });
+        let sent = save(&form, changes);
+        assert_eq!(phone_definition(&mut app, sent.clone())["state"], "saved");
+        let agent = &app.agents[1];
+        assert_eq!(
+            (agent.name.as_str(), agent.persona_prompt.as_str()),
+            ("kaizen-2", "丁寧に")
+        );
+        assert_eq!(agent.icon, Some(Avatar::Template(4)));
+        // 指示を直したら、定義のファイルからは読み直さない（Mac の編集と同じ）
+        assert_eq!(agent.persona, None);
+        // 同じ中身の送り直しは保存済み。開いたあとに変わっていれば、上書きするかを尋ねる
+        assert_eq!(phone_definition(&mut app, sent)["state"], "saved");
+        let late = phone_definition(&mut app, save(&form, json!({ "prompt": "別の指示" })));
+        assert_eq!(late["state"], "conflict");
+        assert_eq!(app.agents[1].persona_prompt, "丁寧に");
+
+        // 番号を外した名前の定義として保存する
+        let info = phone_agent(&mut app, "agent_info", &key);
+        assert_eq!(
+            (&info["definition"], &info["overwrites"]),
+            (&json!("kaizen"), &json!(false))
+        );
+        phone_agent(&mut app, "agent_definition", &key);
+        assert_eq!(app.templates[0].name, "kaizen");
+        assert_eq!(app.templates[0].persona_prompt, "丁寧に");
+        app.agents[1].archived = true;
+        assert_eq!(phone_definition(&mut app, open)["state"], "gone");
+    }
+
     /// 届いた編集の中身を、`changes` だけ直して保存する頼み。
     fn definition_save(form: &serde_json::Value, changes: serde_json::Value) -> serde_json::Value {
         let mut message = form["definition"].clone();
@@ -68469,6 +68618,10 @@ mod phone_channels;
 /// スマホからのエージェント定義の一覧・追加・編集。
 #[path = "phone_definitions.rs"]
 mod phone_definitions;
+
+/// スマホからのエージェントの操作（編集・アーカイブ・マスターの交代）。
+#[path = "phone_agents.rs"]
+mod phone_agents;
 
 /// スマホに出す、人を待っている頼み（MCP の質問・ブラウザの操作など）と、その答え。
 #[path = "phone_asks.rs"]

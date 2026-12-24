@@ -2,7 +2,7 @@
 //!
 //! - 返事を待つ頼み（`remote_app::MemberRequest`）です。選べる物の一覧は、スマホが画面を開いたときに作ります。
 //! - 追加は、Mac の「エージェントを追加」のダイアログと同じ `add_choice` を通ります（名前の重なり・worktree・保存の決まりも同じ）。
-//! - 「標準」（何も設定しないエージェント）は出しません。
+//! - アーカイブしたエージェントの一覧と復元は `phone_agents` にあります。
 //! - 追加したエージェントは、いつもの一覧の伝文でスマホに届きます。
 //!
 //! `app` の子のモジュールです。
@@ -20,6 +20,8 @@ impl TanacodeApp {
             (None, _) => json!({ "state": "gone" }),
             (Some(channel), MemberDeed::Choices) => self.member_choices(channel),
             (Some(channel), MemberDeed::Add(source)) => self.add_member_from_phone(channel, source),
+            (Some(channel), MemberDeed::Archived) => self.archived_members(channel),
+            (Some(channel), MemberDeed::Restore { agent }) => self.restore_member(channel, agent),
         };
         request.answer.send(value);
     }

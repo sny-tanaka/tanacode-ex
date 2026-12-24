@@ -627,6 +627,10 @@ pub(crate) enum DefinitionDeed {
     Models { connection: String, reload: bool },
     /// 作る・直す。
     Save(DefinitionDraft),
+    /// チャンネルのエージェントの、編集の画面に出す中身をもらう（欄は定義と同じ）。
+    OpenAgent { agent: String },
+    /// チャンネルのエージェントの設定を保存する（`id` はエージェントの鍵）。
+    SaveAgent(DefinitionDraft),
 }
 
 /// スマホで書いた定義。どの欄も、使える値かは Mac の画面が確かめる（`phone_definitions`）。
@@ -682,6 +686,9 @@ pub(crate) fn parse_definition_request(message: &Value) -> Option<DefinitionRequ
     };
     let deed = match message["kind"].as_str()?.strip_prefix(DEFINITION_CALL)? {
         "list" => DefinitionDeed::List,
+        "open" if message["of"] == "agent" => DefinitionDeed::OpenAgent {
+            agent: id(&message["definition"])?,
+        },
         "open" => DefinitionDeed::Open {
             id: match &message["definition"] {
                 Value::Null => None,
@@ -692,20 +699,27 @@ pub(crate) fn parse_definition_request(message: &Value) -> Option<DefinitionRequ
             connection: optional("connection")??,
             reload: message["reload"] == true,
         },
-        "save" => DefinitionDeed::Save(DefinitionDraft {
-            id: id(&message["definition"])?,
-            version: optional("version")?,
-            name: field("name")?,
-            icon: optional("icon")?,
-            prompt: message["prompt"].as_str()?.to_owned(),
-            connection: optional("connection")?,
-            model: optional("model")?,
-            effort: optional("effort")?,
-            context_size: match &message["context_size"] {
-                Value::Null => None,
-                value => Some(value.as_u64()?),
-            },
-        }),
+        "save" => {
+            let draft = DefinitionDraft {
+                id: id(&message["definition"])?,
+                version: optional("version")?,
+                name: field("name")?,
+                icon: optional("icon")?,
+                prompt: message["prompt"].as_str()?.to_owned(),
+                connection: optional("connection")?,
+                model: optional("model")?,
+                effort: optional("effort")?,
+                context_size: match &message["context_size"] {
+                    Value::Null => None,
+                    value => Some(value.as_u64()?),
+                },
+            };
+            if message["of"] == "agent" {
+                DefinitionDeed::SaveAgent(draft)
+            } else {
+                DefinitionDeed::Save(draft)
+            }
+        }
         _ => return None,
     };
     Some(DefinitionRequest {
@@ -721,6 +735,10 @@ pub(crate) enum MemberDeed {
     Choices,
     /// エージェントを 1 人作って、チャンネルに追加する。
     Add(MemberSource),
+    /// アーカイブしたエージェントの一覧をもらう。
+    Archived,
+    /// アーカイブしたエージェントを、このチャンネルに戻す。
+    Restore { agent: String },
 }
 
 /// 追加するエージェントの元。
@@ -743,17 +761,19 @@ pub(crate) struct MemberRequest {
 /// チャンネルのメンバーの頼みの種類の頭。
 const MEMBER_CALL: &str = "member_";
 
-/// 頼みが、チャンネルのメンバーの種類か。
-pub(crate) fn is_member_call(kind: &str) -> bool {
-    kind.starts_with(MEMBER_CALL)
-}
-
 /// チャンネルのメンバーの頼みを読む（形が違えば `None`）。
 pub(crate) fn parse_member_request(message: &Value) -> Option<MemberRequest> {
     let place = PhonePlace::parse(message["agent"].as_str()?)?;
     let (channel, _) = place.posts()?;
     let deed = match message["kind"].as_str()?.strip_prefix(MEMBER_CALL)? {
         "choices" => MemberDeed::Choices,
+        "archived" => MemberDeed::Archived,
+        "restore" => MemberDeed::Restore {
+            agent: message["member"]
+                .as_str()
+                .filter(|key| crate::store::valid_id(key))?
+                .to_owned(),
+        },
         "add" => MemberDeed::Add(match (&message["definition"], &message["persona"]) {
             (Value::String(id), Value::Null) if crate::store::valid_id(id) => {
                 MemberSource::Definition(id.clone())
@@ -772,6 +792,67 @@ pub(crate) fn parse_member_request(message: &Value) -> Option<MemberRequest> {
         deed,
         answer: Answer::default(),
     })
+}
+
+/// エージェントへの、スマホからの操作。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum AgentDeed {
+    /// エージェントの画面に出す中身をもらう。
+    Info,
+    /// アーカイブする（チャンネルからも外れる）。
+    Archive,
+    /// チャンネルマスターにする。
+    Master,
+    /// 今の設定をエージェント定義として保存する。
+    SaveDefinition,
+}
+
+/// エージェントへの操作の頼み（`{type:call, kind:agent_info など, agent: エージェントの鍵}`）。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct AgentRequest {
+    pub agent: String,
+    pub deed: AgentDeed,
+    pub answer: Answer<Value>,
+}
+
+/// エージェントへの操作の頼みの種類の頭。
+const AGENT_CALL: &str = "agent_";
+
+/// エージェントへの操作の頼みを読む（形が違えば `None`）。
+pub(crate) fn parse_agent_request(message: &Value) -> Option<AgentRequest> {
+    Some(AgentRequest {
+        agent: agent_of(message)?,
+        deed: match message["kind"].as_str()?.strip_prefix(AGENT_CALL)? {
+            "info" => AgentDeed::Info,
+            "archive" => AgentDeed::Archive,
+            "master" => AgentDeed::Master,
+            "definition" => AgentDeed::SaveDefinition,
+            _ => return None,
+        },
+        answer: Answer::default(),
+    })
+}
+
+/// 頼みが、Mac の画面が返事をする種類（メンバー・エージェント・人を待っている頼み）か。
+pub(crate) fn is_screen_call(kind: &str) -> bool {
+    [MEMBER_CALL, AGENT_CALL, ASK_CALL]
+        .iter()
+        .any(|head| kind.starts_with(head))
+}
+
+/// Mac の画面が返事をする頼みを読み、返事の宛先を付けて `Command` にする（形が違えば `None`）。
+pub(crate) fn parse_screen_command(message: &Value, answer: Answer<Value>) -> Option<Command> {
+    let kind = message["kind"].as_str()?;
+    if kind.starts_with(MEMBER_CALL) {
+        let request = parse_member_request(message)?;
+        Some(Command::Member(MemberRequest { answer, ..request }))
+    } else if kind.starts_with(AGENT_CALL) {
+        let request = parse_agent_request(message)?;
+        Some(Command::Agent(AgentRequest { answer, ..request }))
+    } else {
+        let request = parse_ask_request(message)?;
+        Some(Command::Ask(AskRequest { answer, ..request }))
+    }
 }
 
 /// エージェントが人を待っている頼みへの、スマホからの答え。
@@ -804,11 +885,6 @@ pub(crate) struct AskRequest {
 
 /// 人を待っている頼みへの答えの種類の頭。
 const ASK_CALL: &str = "ask_";
-
-/// 頼みが、人を待っている頼みへの答えの種類か。
-pub(crate) fn is_ask_call(kind: &str) -> bool {
-    kind.starts_with(ASK_CALL)
-}
 
 /// 人を待っている頼みへの答えを読む（形が違えば `None`）。
 pub(crate) fn parse_ask_request(message: &Value) -> Option<AskRequest> {
@@ -893,6 +969,7 @@ pub(crate) enum Command {
     Definition(DefinitionRequest),
     Member(MemberRequest),
     Ask(AskRequest),
+    Agent(AgentRequest),
     Permission {
         agent: String,
         id: String,

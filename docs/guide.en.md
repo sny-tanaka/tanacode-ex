@@ -194,6 +194,8 @@ From the top right of a channel, a thread or a conversation with an agent, you c
 
 Tap a channel's title to see its members. From Add agents there, choose an agent definition to add an agent to the channel.
 
+In a conversation with an agent, tap its name to open its settings. You can edit its name, icon, connection, model and instructions, make it the channel master, save it as an agent definition, and archive it. Restore an archived agent from Archived agents in the channel's member list.
+
 Creating or archiving channels and deleting agent definitions is done on the Mac. Editing a definition does not change agents that are already in a channel.
 
 ### Notifications

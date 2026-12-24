@@ -694,3 +694,32 @@ body.app.typing .composer { padding-bottom: max(8px, env(safe-area-inset-bottom)
 .filters { display: flex; gap: 8px; margin: 4px 0 12px; }
 .filter-chip { min-height: 36px; padding: 0 16px; color: var(--text-secondary); background: none; border: 1px solid var(--border-strong); border-radius: var(--r-full); font-size: 13px; }
 .filter-chip[aria-pressed="true"] { color: var(--text-heading); background: var(--bg-hover); border-color: var(--border-focus); }
+
+/* エージェントとの会話: 考え・翻訳・やること・タスク */
+.thinking-text { padding: 8px 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.translation { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border-strong); }
+.translation-head { display: flex; align-items: center; gap: 8px; color: var(--text-secondary); font-size: 12px; }
+.translation-head .tool-button { min-height: 32px; padding: 0 8px; font-size: 12px; }
+.translation-text { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text-primary); font-size: 15px; line-height: 22px; }
+.translation-note { color: var(--text-secondary); font-size: 13px; line-height: 18px; }
+.todo > summary { list-style: none; cursor: pointer; }
+.todo > summary::-webkit-details-marker { display: none; }
+.todo > summary > .icon { flex: none; width: 14px; height: 14px; color: var(--text-secondary); transition: transform var(--dur-base) var(--ease-out); }
+.todo[open] > summary > .icon { transform: rotate(90deg); }
+.todo + .todo { border-top: 1px solid var(--border-subtle); }
+.todo-row { display: flex; gap: 8px; padding: 6px 12px 6px 0; color: var(--text-primary); font-size: 15px; line-height: 22px; overflow-wrap: anywhere; }
+.todo-row:last-child { padding-bottom: 12px; }
+.todo-row.done { color: var(--text-secondary); }
+.todo-row.current { font-weight: 600; }
+.todo-mark { flex: none; color: var(--text-secondary); font-weight: 400; }
+.task-open { display: flex; flex: 1; align-items: center; gap: 12px; min-width: 0; min-height: 44px; padding: 4px 0; color: var(--text-primary); background: none; border: none; text-align: left; }
+.task-open > .icon { flex: none; width: 18px; height: 18px; color: var(--text-secondary); }
+.task-open > .row-text { flex: 1; min-width: 0; }
+.task-name, .task-note { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-name { font-size: 15px; line-height: 22px; }
+.rows.tasks > .queue-row { padding: 0 8px 0 16px; border-top: none; }
+.task-lines { max-height: 50dvh; margin: 0 12px 12px; padding: 12px; overflow: auto; color: var(--text-primary); background: var(--bg-input); border-radius: var(--r-sm); font: 12px/18px var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.export-check { display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 0 12px; font-size: 15px; }
+.export-check input { flex: none; width: 20px; height: 20px; margin: 0; accent-color: var(--ide); }
+.sheet-text.sheet-warn { display: block; margin: 8px 12px 12px; color: var(--warn); }
+.suggest-name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

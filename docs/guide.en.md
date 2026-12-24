@@ -186,7 +186,9 @@ Switch screens with the tabs at the bottom of the phone.
 - **Inbox**: confirmations waiting for you, mentions of you and stamps on your posts.
 - **Search**: finds channels, agents and posts.
 
-In channels and threads you can post, reply, mention, attach images and files, and answer confirmation and question cards. Touch and hold a post to add a stamp, reply in a thread, quote it, copy it, save it for later or set a reminder; on your own posts you can also edit and delete. In a conversation with an agent, touch and hold a message or a reply to quote it, copy it or select text.
+In channels and threads you can post, reply, mention, attach images and files, and answer confirmation and question cards. Touch and hold a post to add a stamp, reply in a thread, quote it, copy it, save it for later or set a reminder; on your own posts you can also edit and delete. In a conversation with an agent, touch and hold a message or a reply to quote it, copy it or select text. Replies and posts that are not in Japanese can be translated into Japanese when the app is set to Japanese (translation runs on the Mac). Scroll up to load earlier messages.
+
+In the message box for an agent, type `/` for commands and `@` for files. The to-do progress and running tasks appear above the message box, where you can stop commands.
 
 Use the clock button in the message box to schedule a post or a message to an agent. Scheduled items are listed above the message box, where you can send them now, change the time or cancel them. A cancelled item goes back into the message box. The Mac must be running for it to be sent.
 
@@ -200,7 +202,7 @@ From the top right of a channel, a thread or a conversation with an agent, you c
 
 Tap a channel's title to see its members. From Add agents there, choose an agent definition to add an agent to the channel.
 
-In a conversation with an agent, tap its name to open its settings. You can edit its name, icon, connection, model and instructions, make it the channel master, save it as an agent definition, and archive it. Restore an archived agent from Archived agents in the channel's member list.
+In a conversation with an agent, tap its name to open its settings. You can edit its name, icon, connection, model and instructions, make it the channel master, save it as an agent definition, and archive it. You can also start optimized compaction, switch it online or offline, export the conversation, review finished tasks and change its added folders. Added folders are chosen from the Mac's home folder and external disks. Restore an archived agent from Archived agents in the channel's member list.
 
 Create a channel from New channel in the channel list. Choose its working folder from inside your Mac's home folder or an external disk, or make a new one. Channel settings below the member list lets you change the name and working folder, turn "Respond to posts without a mention" on or off, and archive the channel. Restore it from Archived channels in the channel list.
 

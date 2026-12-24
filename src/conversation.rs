@@ -3668,7 +3668,7 @@ pub(super) fn translatable_body(
 }
 
 /// 訳せなかったわけ（日本語の文だったときは無し）。
-fn failure_reason(l: &L10n, outcome: &crate::translate::Outcome) -> Option<String> {
+pub(super) fn failure_reason(l: &L10n, outcome: &crate::translate::Outcome) -> Option<String> {
     use crate::translate::{Error, Outcome};
     let Outcome::Failed {
         error,

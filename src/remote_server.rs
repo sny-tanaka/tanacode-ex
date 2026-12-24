@@ -81,7 +81,7 @@ const APP_CSS: &str = include_str!("../assets/remote/app.css");
 const APP_SERVICE_WORKER: &str = include_str!("../assets/remote/sw.js");
 
 /// スマホの画面の文言の鍵（ロケールの `remote_app_` の後ろ）。画面のスクリプトでも同じ名前で引く。
-const APP_MESSAGE_KEYS: [&str; 208] = [
+const APP_MESSAGE_KEYS: [&str; 219] = [
     "row_menu",
     "row_copy",
     "row_copied",
@@ -295,6 +295,17 @@ const APP_MESSAGE_KEYS: [&str; 208] = [
     "schedule_menu",
     "schedule_gone",
     "schedule_unsure",
+    "talk_title",
+    "talk_compact",
+    "talk_compact_confirm",
+    "talk_online",
+    "talk_online_note",
+    "talk_export_note",
+    "talk_folder_add",
+    "talk_folder_confirm",
+    "export_outputs",
+    "export_changes",
+    "export_html",
 ];
 
 /// スマホの画面で使うアイコン（画面のスクリプトの中の名前と、Mac と同じ線画）。
@@ -360,7 +371,7 @@ const APP_ICONS: [(&str, Icon); 56] = [
 const APP_ICON_SIZE: IconSize = IconSize::Medium;
 
 /// スマホの画面で、Mac の画面と同じ文をそのまま使う文言の鍵（ロケールの鍵のまま。画面のスクリプトでも同じ名前で引く）。
-const APP_SHARED_KEYS: [&str; 161] = [
+const APP_SHARED_KEYS: [&str; 175] = [
     // エージェント定義の欄（Mac のダイアログと同じ文）
     "profile_icon",
     "avatar_template",
@@ -530,6 +541,20 @@ const APP_SHARED_KEYS: [&str; 161] = [
     "schedule_send_now",
     "schedule_move",
     "schedule_cancel",
+    "thinking_done",
+    "translate_label",
+    "translate_loading",
+    "translate_retry",
+    "task_tray_title",
+    "task_stopping",
+    "background_stop",
+    "export_title",
+    "export_home",
+    "export_warning",
+    "suggest_files",
+    "added_folders",
+    "added_folders_help",
+    "added_folder_remove",
 ];
 
 /// 画面の文言の鍵（ロケールの `remote_login_` の後ろ）と、画面のスクリプトの中の名前。

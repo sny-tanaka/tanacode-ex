@@ -183,6 +183,7 @@
       if (inAdd()) enterAdd();
       if (inArchived() || inRoomArchive()) enterArchived();
       if (inRoomForm()) enterRoom();
+      if (inAddFolder()) enterAddFolder();
       if (inAgentInfo()) enterAgentInfo();
       // プッシュ通知の購読を Mac に送り直す（画面を開いたあと、はじめてつながったとき）
       syncPush();
@@ -307,10 +308,12 @@
   // アーカイブしたエージェントの画面。#a=<場所の鍵>&i=archived
   const inArchived = () => route().get('i') === 'archived';
   // チャンネルの作成（#v=channel）と編集（#a=<場所の鍵>&i=edit）の画面。&at= があれば、作業フォルダを選ぶ一覧
+  // エージェントの追加フォルダを選ぶ画面。#a=<エージェントの鍵>&i=folders
+  const inAddFolder = () => route().get('i') === 'folders';
   const inRoomForm = () => route().get('v') === 'channel' || route().get('i') === 'edit';
   // アーカイブしたチャンネルの画面。#v=archived
   const inRoomArchive = () => route().get('v') === 'archived';
-  const inAgentInfo = () => inInfo() && Boolean(opened()) && !isPosts(opened());
+  const inAgentInfo = () => inInfo() && !inAddFolder() && Boolean(opened()) && !isPosts(opened());
   // エージェント定義の一覧と編集の画面（&of=agent なら、チャンネルのエージェントの編集）
   const inDefs = () => ['defs', 'def'].includes(route().get('v'));
   const inPanel = () => inFiles() || inScm() || inTerm() || inWeb() || inInfo() || inDefs() || inRoomForm() || inRoomArchive();
@@ -893,8 +896,72 @@
       }),
     );
     view.append(box);
+    talkRows(view, key, info.talk);
     workRows(view, key, M.agent_workspace);
     return undefined;
+  }
+
+  // エージェントの画面の、会話の操作（圧縮・オンライン・書き出し）と、タスク・追加フォルダ
+  function talkRows(view, key, info) {
+    const again = (value) => { if (value) enterAgentInfo(); };
+    view.append(el('h3', 'section-title', M.talk_title));
+    const box = el('div', 'rows');
+    box.append(actRow({
+      name: 'reload', label: M.talk_compact, sub: [info.context, info.compact].filter(Boolean).join(' '), disabled: info.compact === null || Boolean(info.compact),
+      onClick: async () => { if (window.confirm(M.talk_compact_confirm) && await talk(key, 'compact')) go({ a: key }, null, false, 'back'); },
+    }));
+    if (info.online) {
+      const row = el('label', 'row agent-row switch-row');
+      const text = el('span', 'row-text');
+      text.append(el('span', 'row-name', M.talk_online), el('span', 'row-sub', info.online.note || M.talk_online_note));
+      const input = el('input', 'switch');
+      input.type = 'checkbox';
+      input.setAttribute('role', 'switch');
+      input.checked = info.online.on;
+      input.disabled = Boolean(info.online.note);
+      input.addEventListener('change', async () => {
+        input.disabled = true;
+        await talk(key, 'online', { on: input.checked });
+        // 起動し終えるまで少しかかるので、様子を読み直す
+        enterAgentInfo();
+        setTimeout(() => { if (inAgentInfo() && opened() === key) enterAgentInfo(); }, 4000);
+      });
+      row.append(iconFace('chat'), text, input);
+      box.append(row);
+    }
+    box.append(actRow({ name: 'download', label: M.export_title, sub: M.talk_export_note, disabled: !info.exports, onClick: () => exportSheet(key) }));
+    view.append(box);
+    if (info.tasks.length) {
+      view.append(el('h3', 'section-title', M.task_tray_title));
+      const tasks = el('div', 'rows tasks');
+      tasks.append(...info.tasks.map((task) => taskRow(key, task)));
+      view.append(tasks);
+    }
+    view.append(el('h3', 'section-title', M.added_folders), el('p', 'field-note add-note', M.added_folders_help));
+    const folders = el('div', 'rows');
+    for (const folder of info.folders) {
+      const row = el('div', 'row agent-row add-row');
+      const text = el('span', 'row-text');
+      text.append(el('span', 'row-name', nameOf(folder)), el('span', 'row-sub', folder));
+      const remove = iconButton('tool-button', 'close', M.added_folder_remove, async () => { if (window.confirm(M.talk_folder_confirm.replace('{name}', nameOf(folder)))) again(await talk(key, 'remove_folder', { folder })); });
+      remove.setAttribute('aria-label', `${M.added_folder_remove}: ${nameOf(folder)}`);
+      row.append(iconFace('folder'), text, remove);
+      folders.append(row);
+    }
+    folders.append(actRow({ name: 'add', label: M.talk_folder_add, onClick: () => go({ a: key, i: 'folders', at: '' }) }));
+    view.append(folders);
+  }
+  // 追加フォルダを選ぶ画面（#a=<エージェントの鍵>&i=folders&at=<見ているフォルダ>）。一覧は、チャンネルの作業フォルダを選ぶ物と同じ
+  function enterAddFolder() {
+    const agent = opened();
+    const key = `folders:${agent}`;
+    if (!room || room.key !== key) {
+      room = {
+        key, form: null, draft: null, base: '', error: '', refused: null, saving: false, picking: null,
+        pick: async (folder) => { if (await talk(agent, 'add_folder', { folder })) go({ a: agent, i: '' }, trailNow(), false, 'back'); },
+      };
+    }
+    return enterFolders(route().get('at'));
   }
 
   // ---- チャンネルの作成と編集の画面 ----
@@ -928,7 +995,7 @@
     if (room === mine) render();
   }
   // 編集なら編集の画面、作成なら作成の画面の URL
-  const roomRoute = (more = {}) => (room.key ? { a: opened(), i: 'edit', ...more } : { v: 'channel', ...more });
+  const roomRoute = (more = {}) => (room.pick ? { a: opened(), i: 'folders', at: '', ...more } : room.key ? { a: opened(), i: 'edit', ...more } : { v: 'channel', ...more });
   async function saveRoom() {
     const mine = room;
     Object.assign(mine, { saving: true, refused: null });
@@ -1078,6 +1145,7 @@
     }
   }
   function renderFolders(view) {
+    if (!room) return;
     const { picking } = room;
     setTitle((picking && picking.value && picking.value.name) || M.room_folder);
     if (!picking) return;
@@ -1101,7 +1169,7 @@
     const foot = el('div', 'def-foot room-foot');
     foot.append(
       iconButton('secondary', 'add', M.file_new_folder, makeFolder),
-      button('primary', M.room_use_folder, () => { room.draft.folder = path; room.refused = null; go(roomRoute(), trailNow(), false, 'back'); }),
+      button('primary', M.room_use_folder, () => { if (room.pick) { room.pick(path); return; } room.draft.folder = path; room.refused = null; go(roomRoute(), trailNow(), false, 'back'); }),
     );
     view.append(foot);
   }
@@ -1544,6 +1612,7 @@
         main.append(more);
       }
     }
+    if (entry.translation) main.append(translationBox(entry));
     if (entry.files) main.append(postFiles(entry.files));
     if (entry.card) main.append(postCard(entry));
     if (entry.saved) {
@@ -1673,14 +1742,55 @@
     return box;
   }
 
+  // ---- 翻訳 ----
+  // 訳した文（行の名前ごと。{ text, error, loading }）。訳すのは Mac で、終わるまで聞き直す
+  const translations = new Map();
+  const TRANSLATE_POLL_MS = 700;
+  const translated = (entry) => (entry.row && translations.has(entry.row) ? { ...entry, translation: translations.get(entry.row) } : entry);
+  // かなの無い文だけに出す（日本語の文は訳さない）
+  const translates = (entry) => Boolean(conversation && conversation.translates && entry.text && !/[\u3040-\u30ff]/.test(entry.text));
+  async function translate(row, retry = false) {
+    const key = opened();
+    translations.set(row, { loading: true });
+    render();
+    let shown = null;
+    for (let first = true; !shown; first = false) {
+      if (!first) await new Promise((resolve) => { setTimeout(resolve, TRANSLATE_POLL_MS); });
+      if (opened() !== key) { translations.delete(row); return; }
+      try {
+        const value = await call('talk_translate', { agent: key, row, retry: retry && first });
+        if (value.state === 'ready') shown = { text: value.text };
+        else if (value.state !== 'loading') shown = { error: value.reason || M.error_not_found };
+      } catch (error) { shown = { error: failure(error) }; }
+    }
+    translations.set(row, shown);
+    render();
+  }
+  function translationBox(entry) {
+    const { loading, text, error } = entry.translation;
+    const box = el('div', 'translation');
+    const head = el('div', 'translation-head');
+    head.append(el('span', '', M.translate_label));
+    if (error) head.append(button('tool-button', M.translate_retry, () => translate(entry.row, true)));
+    if (!loading) head.append(button('tool-button', M.close, () => { translations.delete(entry.row); render(); }));
+    box.append(head, el('div', loading || error ? 'translation-note' : 'translation-text', loading ? M.translate_loading : error || text));
+    return box;
+  }
+
   // 「ここから未読」の線（開いたときの最初の未読に引き、離れるまで動かさない）と、読んだと知らせた最後の投稿
   let freshLine = null;
   let seenUpTo = null;
   function arranged(c) {
-    if (!c.kind) return Chat.arrangeDirect(c.items);
+    if (!c.kind) {
+      const items = c.items.map((entry) => translated(entry));
+      // 返事を書いている途中の行は、書き終えたら作り直す（伸びた文には、パスのリンクが付かないため）
+      const last = items[items.length - 1];
+      if (c.busy && last && last.kind === 'assistant' && last.text.includes('/')) items[items.length - 1] = { ...last, live: true };
+      return Chat.arrangeDirect(items);
+    }
     if (c.kind === 'view') return c.key === 'view:inbox' && unreadOnly ? c.items.filter((entry) => entry.unread) : c.items;
     if (!freshLine || freshLine.key !== c.key) freshLine = { key: c.key, id: c.unread };
-    const items = c.items.map((entry) => (wholes.has(entry.row) ? { ...entry, text: wholes.get(entry.row), cut: false } : entry));
+    const items = c.items.map((entry) => translated(wholes.has(entry.row) ? { ...entry, text: wholes.get(entry.row), cut: false } : entry));
     const thread = c.kind === 'thread' ? { count: c.replies, skipped: c.skipped } : null;
     if (thread && items.length) items[0] = { ...items[0], root: true };
     return Chat.arrange(items, { day: dayMark, fresh: freshLine.id, thread });
@@ -1698,7 +1808,7 @@
   let asked = null;
   function askMore() {
     const c = conversation;
-    if (!c || !c.more || !c.kind || !shell || shell.key !== c.key || inPanel() || !connected() || holding) return;
+    if (!c || !c.more || !shell || shell.key !== c.key || inPanel() || !connected() || holding) return;
     const near = c.kind === 'view' ? pageEnd() - window.scrollY < 600 : window.scrollY < 600;
     if (!near || (asked && asked.key === c.key && asked.count === c.items.length)) return;
     asked = { key: c.key, count: c.items.length };
@@ -1740,8 +1850,23 @@
       }
       case 'assistant': {
         const { node, main } = said(entry, conversation.key, conversation.name, entry.label);
-        main.append(el('div', 'msg-text', entry.text));
+        // ファイルのパスは、押すと開ける
+        const text = el('div', 'msg-text');
+        pathOwner = conversation.key;
+        text.append(...textNodes(entry.text));
+        pathOwner = null;
+        main.append(text);
+        if (entry.translation) main.append(translationBox(entry));
         if (entry.row) main.append(rowButton(entry));
+        return node;
+      }
+      case 'thinking': {
+        const node = el('details', 'tools thinking');
+        node.open = openTools.has(index);
+        node.addEventListener('toggle', () => { if (node.open) openTools.add(index); else openTools.delete(index); });
+        const head = el('summary');
+        head.append(icon('chevron'), el('span', '', M.thinking_done));
+        node.append(head, el('div', 'tools-rows thinking-text', entry.text));
         return node;
       }
       case 'mention': {
@@ -2015,7 +2140,8 @@
     suggest.setAttribute('aria-label', M.mention_pick);
     suggest.hidden = true;
     const at = iconButton('tool-button at', 'at', M.mention_pick, () => typeAt());
-    at.hidden = !isPosts(c.key);
+    if (!isPosts(c.key)) at.title = M.suggest_files;
+    if (!isPosts(c.key)) at.setAttribute('aria-label', M.suggest_files);
     for (const name of ['keyup', 'click', 'focus']) input.addEventListener(name, () => stayLow(drawSuggest));
     // 直している投稿の帯
     const edit = el('div', 'composer-note edit-strip');
@@ -2055,7 +2181,7 @@
     names.hidden = true;
     view.append(names, items, form);
     // asks: 確認・質問・MCP の頼み・「続ける」の帯・順番待ちのカード（{ sig, node }。中身が変わったときだけ作り直す）
-    shell = { key: c.key, items, omitted, form, input, submit, schedule, stop, attach, note, chips, quote, picking, suggest, edit, box, working, latest, names, entries: new Map(), asks: { permission: null, question: null, waits: null, offer: null, scheduled: null, queue: null } };
+    shell = { key: c.key, items, omitted, form, input, submit, schedule, stop, attach, note, chips, quote, picking, suggest, edit, box, working, latest, names, entries: new Map(), asks: { permission: null, question: null, waits: null, scheduled: null, todos: null, tasks: null, offer: null, queue: null } };
     drawComposer();
   }
 
@@ -2104,9 +2230,51 @@
     if (low && document.body.scrollHeight !== before) toBottom();
   }
   // ---- メンションの候補 ----
+  // エージェントとの会話の候補（`/` のコマンドと `@` のファイル）。Mac に、キャレットの前までの文に合う物を聞く
+  const SUGGEST_WAIT_MS = 120;
+  let suggestTimer = null;
+  let suggested = { key: '', text: '', rows: [] };
+  const suggestHead = (input) => (document.activeElement === input && input.selectionStart === input.selectionEnd ? input.value.slice(0, input.selectionStart) : '');
+  const suggestible = (head) => /^\/\S*$/.test(head) || /(^|\s)@("[^"]*|[^\s"]*)$/.test(head);
+  function askSuggest() {
+    const { key, input } = shell;
+    const head = suggestHead(input);
+    if (!suggestible(head) || input.readOnly) { suggested = { key, text: '', rows: [] }; return; }
+    if (suggested.key === key && suggested.text === head) return;
+    clearTimeout(suggestTimer);
+    suggestTimer = setTimeout(async () => {
+      let rows = [];
+      try { ({ rows = [] } = await call('talk_suggest', { agent: key, text: head })); } catch { /* 候補なしで続ける */ }
+      if (!shell || shell.key !== key || suggestHead(shell.input) !== head) return;
+      suggested = { key, text: head, rows };
+      stayLow(drawSuggest);
+    }, SUGGEST_WAIT_MS);
+  }
+  function drawAgentSuggest() {
+    const { key, input, suggest } = shell;
+    askSuggest();
+    const rows = suggested.key === key && suggested.text && suggested.text === suggestHead(input) ? suggested.rows : [];
+    suggest.hidden = !rows.length;
+    suggest.replaceChildren(...rows.map((option) => {
+      const row = button('suggest-row', undefined, () => {
+        const rest = input.value.slice(input.selectionStart);
+        input.value = option.text + rest.replace(/^ /, '');
+        input.focus();
+        input.setSelectionRange(option.text.length, option.text.length);
+        input.dispatchEvent(new Event('input'));
+      });
+      row.setAttribute('role', 'option');
+      row.addEventListener('mousedown', (event) => event.preventDefault());
+      const text = el('span', 'row-text');
+      text.append(el('span', 'suggest-name', option.label), el('span', 'row-sub', option.detail));
+      row.append(text);
+      return row;
+    }));
+  }
   function drawSuggest() {
     if (!shell) return;
     const { input, suggest } = shell;
+    if (!isPosts(shell.key)) { if (!isView(shell.key)) drawAgentSuggest(); return; }
     const members = (conversation && conversation.members) || [];
     const typed = members.length && document.activeElement === input && input.selectionStart === input.selectionEnd ? Chat.partial(input.value, input.selectionStart) : null;
     const shown = typed ? Chat.matches(members, typed.partial).slice(0, 6) : [];
@@ -2405,6 +2573,14 @@
   const refusals = new Map();
 
   function submitRequest(key, text) {
+    // 書き出しは、Mac のダイアログではなくスマホで開く
+    if (!isPosts(key) && text === '/export' && !attachedOf(key).length) {
+      composing.delete(key);
+      shell.input.value = '';
+      drawComposer();
+      fitInput();
+      return exportSheet(key);
+    }
     refusals.delete(key);
     notices.delete(key);
     noticeScroll();
@@ -2414,6 +2590,7 @@
     outbox.set(key, { ...Outbox.create(crypto.randomUUID(), text, Date.now(), connected()), moves });
     if (!socket) connect();
     advanceRequest(key);
+    return undefined;
   }
 
   // 送れなかった・やめた。文と添付は入力欄に残っているので、また直して送れる
@@ -2931,7 +3108,7 @@
       const quote = line('quote', M.quote_reply_entry, ({ entry }) => quoteRow(key, entry));
       // 送っている途中の依頼の引用は替えられない
       quote.setAttribute('aria-disabled', String(outbox.has(key)));
-      $('row-menu').replaceChildren(quote, line('copy', M.row_copy, ({ entry }) => copyRow(key, entry)), line('select', M.row_select, startPicking));
+      $('row-menu').replaceChildren(quote, line('copy', M.row_copy, ({ entry }) => copyRow(key, entry)), line('select', M.row_select, startPicking), ...(translates(found.entry) ? [line('globe', M.translate_label, () => translate(row))] : []));
       first = quote;
     }
     $('row-cover').hidden = $('row-menu').hidden = false;
@@ -2973,6 +3150,7 @@
       quote,
       line('copy', M.copy_text, ({ entry: now }) => copyRow(key, now)),
       line('select', M.row_select, startPicking),
+      ...(translates(entry) ? [line('globe', M.translate_label, () => translate(entry.row))] : []),
       line('bookmark', entry.saved ? M.saved_remove : M.saved_add, ({ entry: now }) => postCall('save', { post: now.row, on: !now.saved })),
       line('bell', M.saved_remind, ({ entry: now }) => remindSheet((at) => postCall('remind', { post: now.row, at }))),
       ...(entry.remind ? [line('close', M.saved_remind_cancel.replace('{time}', momentText(entry.remind)), ({ entry: now }) => postCall('remind', { post: now.row, at: null }))] : []),
@@ -3067,6 +3245,131 @@
       pick(at);
     });
     openSheet(title, [...rows, wrap, refused, set]);
+  }
+
+  // ---- やることとタスク ----
+  const openTodos = new Set();
+  function todoCard(todos) {
+    const card = el('section', 'card queue');
+    for (const list of todos) {
+      const node = el('details', 'todo');
+      node.open = openTodos.has(list.id);
+      node.addEventListener('toggle', () => { if (node.open) openTodos.add(list.id); else openTodos.delete(list.id); });
+      const head = el('summary', 'queue-head');
+      const text = el('div', 'queue-head-text');
+      text.append(el('span', 'queue-title', `${list.name} ${list.done}/${list.total}`));
+      if (list.current) text.append(el('span', 'queue-note', list.current));
+      head.append(icon('chevron'), text);
+      node.append(head, ...list.cards.map(({ title, mark }) => {
+        const row = el('div', `todo-row ${mark}`);
+        row.append(el('span', 'todo-mark', mark === 'done' ? '☑' : '☐'), el('span', '', title));
+        if (mark === 'done') row.append(el('span', 'sr-only', M.saved_done_note));
+        return row;
+      }));
+      card.append(node);
+    }
+    return card;
+  }
+  // 経過時間は端末で数える（Mac からは始まった時刻だけが届く）
+  const spanText = (from) => {
+    const secs = Math.max(0, Math.floor(Date.now() / 1000) - from);
+    const two = (value) => String(value).padStart(2, '0');
+    return secs < 3600 ? `${Math.floor(secs / 60)}:${two(secs % 60)}` : `${Math.floor(secs / 3600)}:${two(Math.floor(secs / 60) % 60)}:${two(secs % 60)}`;
+  };
+  setInterval(() => {
+    for (const node of document.querySelectorAll('.task-clock')) node.textContent = spanText(Number(node.dataset.from));
+  }, 1000);
+  function taskCard(key, tasks) {
+    const card = el('section', 'card queue');
+    const head = el('div', 'queue-head');
+    const text = el('div', 'queue-head-text');
+    text.append(el('span', 'queue-title', `${M.task_tray_title} ${tasks.length}`));
+    head.append(text);
+    card.append(head, ...tasks.map((task) => taskRow(key, task)));
+    return card;
+  }
+  function taskRow(key, task) {
+    const row = el('div', 'queue-row task-row');
+    const open = button('task-open', undefined, (event) => { markTap(event); showTask(key, task); });
+    const text = el('span', 'row-text');
+    const head = el('span', 'task-head');
+    head.append(el('span', 'task-name', task.name));
+    text.append(head);
+    const note = [task.state || '', task.stopping ? M.task_stopping : task.progress].filter(Boolean).join(' · ');
+    if (note) text.append(el('span', 'row-sub task-note', note));
+    open.setAttribute('aria-label', `${task.kind}: ${task.name}`);
+    open.append(icon(task.icon), text);
+    row.append(open);
+    if (task.started && !task.state) {
+      const clock = el('span', 'queue-when task-clock', spanText(task.started));
+      clock.dataset.from = task.started;
+      row.append(clock);
+    }
+    if (task.stoppable) {
+      const stop = button('queue-remove', undefined, async (event) => {
+        markTap(event);
+        stop.disabled = true;
+        await talk(key, 'stop_task', { task: task.id });
+      });
+      stop.append(icon('stop'));
+      stop.disabled = task.stopping;
+      stop.title = M.background_stop;
+      stop.setAttribute('aria-label', `${M.background_stop}: ${task.name}`);
+      row.append(stop);
+    }
+    return row;
+  }
+  // 会話の操作を頼む。できなければ理由を知らせて null を返す
+  async function talk(key, kind, args = {}) {
+    let reason = M.error_not_found;
+    try {
+      const value = await call(`talk_${kind}`, { agent: key, ...args });
+      if (value.state === 'done' || value.state === 'ready') return value;
+      if (value.state === 'refused') reason = value.reason;
+    } catch (error) {
+      reason = failure(error);
+    }
+    window.alert(reason);
+    return null;
+  }
+  async function showTask(key, task) {
+    const value = await talk(key, 'task', { task: task.id });
+    if (!value || opened() !== key) return;
+    openSheet(task.name, [
+      el('p', 'sheet-text', [task.kind, value.status, value.progress].filter(Boolean).join(' · ')),
+      ...(value.lines.length ? [el('pre', 'task-lines', value.lines.join('\n'))] : []),
+    ]);
+  }
+
+  // ---- 会話の書き出し ----
+  function saveBlob(name, parts, type) {
+    const link = el('a');
+    link.href = URL.createObjectURL(new File(parts, name, { type }));
+    link.download = name;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+  }
+  function exportSheet(key) {
+    const check = (label, checked) => {
+      const wrap = el('label', 'export-check');
+      const input = el('input');
+      input.type = 'checkbox';
+      input.checked = checked;
+      wrap.append(input, el('span', '', label));
+      return { wrap, input };
+    };
+    const outputs = check(M.export_outputs, true);
+    const diffs = check(M.export_changes, true);
+    const tilde = check(M.export_home, true);
+    const save = button('primary', M.export_html, async () => {
+      save.disabled = true;
+      const value = await talk(key, 'export', { tool_output: outputs.input.checked, diffs: diffs.input.checked, tilde: tilde.input.checked });
+      closeSheet();
+      if (value) saveBlob(value.name, [value.html], 'text/html');
+    });
+    openSheet(M.export_title, [outputs.wrap, diffs.wrap, tilde.wrap, el('p', 'sheet-text sheet-warn', M.export_warning), save]);
   }
 
   // ---- 予約 ----
@@ -3524,14 +3827,7 @@
         offset = value.next;
         label.textContent = M.file_downloading.replace('{n}', value.size ? Math.floor(offset * 100 / value.size) : 100);
       }
-      const saved = new File(parts, name, { type: 'application/octet-stream' });
-      const link = el('a');
-      link.href = URL.createObjectURL(saved);
-      link.download = name;
-      document.body.append(link);
-      link.click();
-      link.remove();
-      setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+      saveBlob(name, parts, 'application/octet-stream');
     } catch (error) {
       window.alert(`${nameOf(path)}: ${failure(error)}`);
     }
@@ -3678,7 +3974,7 @@
 
   // 確認・質問・人を待っている頼み・「続ける」の帯・順番待ちのカードを、変わったときだけ作り直す（並びはこの順で、入力欄の上）。
   // owner はカードが持つ物（質問の答えかけ）で、替わったら中身の印が同じでも作り直す（捨てた答えかけを持ち続けない）
-  const ASK_ORDER = ['permission', 'question', 'waits', 'offer', 'scheduled', 'queue'];
+  const ASK_ORDER = ['permission', 'question', 'waits', 'scheduled', 'todos', 'tasks', 'offer', 'queue'];
   function setAsk(name, sig, make, owner = null) {
     const current = shell.asks[name];
     if (current && current.sig === sig && current.owner === owner) return;
@@ -3797,6 +4093,9 @@
     setAsk('question', c.question ? JSON.stringify([c.question, answers.map((answer) => answer.picked)]) : null, () => questionCard(c.question, answers, (picked) => send({ type: 'question', agent: c.key, id: c.question.id, answers: picked })), answers);
     renderAsks(c);
     setAsk('scheduled', (c.scheduled || []).length ? JSON.stringify([c.scheduled, dayMark(Date.now() / 1000)]) : null, () => scheduleCard(c));
+    const { todos = [], tasks = [] } = c;
+    setAsk('todos', todos.length ? JSON.stringify(todos) : null, () => todoCard(todos));
+    setAsk('tasks', tasks.length ? JSON.stringify(tasks) : null, () => taskCard(c.key, tasks));
     renderQueue(c);
     shell.input.placeholder = c.kind === 'thread' ? M.thread_placeholder : c.kind ? M.channel_placeholder.replace('{name}', c.name) : c.busy ? M.placeholder_busy : M.placeholder;
     if (fresh) fitInput();
@@ -5326,7 +5625,7 @@
     else if (opened() && params.has('g')) { if (scm) (scm.diff ? renderDiff : renderScm)(view); }
     else if (opened() && params.has('f')) { if (file) renderFile(view); }
     else if (opened() && params.has('d')) { if (folder) renderFolder(view); }
-    else if (opened() && params.has('i')) (inRoomForm() ? renderRoom : inAdd() ? renderAdd : inArchived() ? renderArchived : inAgentInfo() ? renderAgentInfo : renderInfo)(view);
+    else if (opened() && params.has('i')) (inRoomForm() ? renderRoom : inAddFolder() ? renderFolders : inAdd() ? renderAdd : inArchived() ? renderArchived : inAgentInfo() ? renderAgentInfo : renderInfo)(view);
     else if (opened()) renderConversation(view);
     else if (inDefs()) (params.get('v') === 'def' ? renderDef : renderDefs)(view);
     else if (inRoomForm()) renderRoom(view);
@@ -5542,6 +5841,7 @@
       else if (inAdd()) enterAdd();
       else if (inArchived() || inRoomArchive()) enterArchived();
       else if (inRoomForm()) enterRoom();
+      else if (inAddFolder()) enterAddFolder();
       else if (inAgentInfo()) enterAgentInfo();
       else render();
     }
@@ -5700,7 +6000,7 @@
     else if (params.has('g')) back(params.has('p') ? { a: key, g: '' } : { a: key });
     else if (params.has('f')) back({ a: key, d: parentOf(params.get('f')) });
     else if (params.has('d')) back(params.get('d') ? { a: key, d: parentOf(params.get('d')) } : { a: key });
-    else if (params.has('i')) back(params.has('at') ? { a: key, i: 'edit' } : params.get('i') ? { a: key, i: '' } : { a: key });
+    else if (params.has('i')) back(params.has('at') ? { a: key, i: params.get('i') === 'folders' ? '' : 'edit' } : params.get('i') ? { a: key, i: '' } : { a: key });
     else if (params.get('v') === 'def') leaveDef();
     else if (params.has('at')) go({ v: 'channel' }, trailNow(), false, 'back');
     else if (inRoomForm() || inRoomArchive()) back({}, []);

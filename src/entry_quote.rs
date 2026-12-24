@@ -229,7 +229,7 @@ impl Agent {
     }
 
     /// スマホの画面が `row`（`row_name`）と呼ぶ行の位置と文。
-    fn named_row(&self, row: &str) -> Option<(usize, &str)> {
+    pub(super) fn named_row(&self, row: &str) -> Option<(usize, &str)> {
         let (at, _) = self
             .item_marks
             .iter()

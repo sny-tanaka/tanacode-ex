@@ -746,3 +746,40 @@ body.app.typing .composer { padding-bottom: max(8px, env(safe-area-inset-bottom)
 .usage-meter.high > span { background: var(--warn); }
 .usage-meter.full > span { background: var(--danger); }
 .usage-note { margin-top: 4px; color: var(--text-secondary); font-size: 12px; line-height: 16px; }
+
+/* 概要・メモ・コンテキストの画面 */
+.memo-head { display: flex; align-items: center; gap: 8px; }
+.memo-head > .icon { flex: none; width: 18px; height: 18px; color: var(--text-secondary); }
+.memo-head > .memo-tool { margin-left: auto; }
+.memo-kind { color: var(--text-secondary); font-size: 12px; font-weight: 400; }
+.memo-closed, .memo-card.closed .memo-name { color: var(--text-secondary); text-decoration: line-through; }
+.memo-card.done .memo-name { color: var(--text-secondary); }
+.memo-row { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 0 0 8px; }
+.memo-check { position: relative; flex: none; width: 24px; height: 44px; margin: 0; background: none; border: none; appearance: none; -webkit-appearance: none; }
+.memo-check::before { content: ''; position: absolute; top: 12px; left: 2px; box-sizing: border-box; width: 20px; height: 20px; border: 2px solid var(--text-secondary); border-radius: var(--r-xs); }
+.memo-check:checked::before { background: var(--ide); border-color: var(--ide); }
+.memo-check:checked::after { content: ''; position: absolute; top: 15px; left: 9px; width: 4px; height: 9px; border: solid var(--bg-chrome); border-width: 0 2px 2px 0; transform: rotate(45deg); }
+.memo-check:disabled { opacity: 0.5; }
+.memo-dot { flex: none; width: 6px; height: 6px; margin: 0 7px; border-radius: 50%; background: var(--text-secondary); }
+.memo-title { flex: 1; min-width: 0; min-height: 44px; padding: 8px 0; color: inherit; background: none; border: 0; text-align: left; }
+.memo-title > .row-sub { display: block; }
+.memo-name { display: -webkit-box; overflow: hidden; color: var(--text-primary); font-size: 15px; line-height: 22px; overflow-wrap: anywhere; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+.memo-tool { flex: none; width: 44px; height: 44px; color: var(--text-secondary); background: none; border: none; }
+#view > .usage-meter { margin: 0 12px 16px; }
+.memo-detail { margin: 0 8px 12px 36px; padding: 12px; background: var(--bg-surface); border-radius: var(--r-sm); }
+.memo-detail > .row-sub { margin: 8px 0 0; white-space: normal; }
+.memo-detail > .tool-button { margin-top: 12px; }
+.memo-full { margin: 0 0 8px; color: var(--text-heading); font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
+.memo-detail > .when-input { width: 100%; margin-bottom: 8px; }
+.memo-none { padding: 8px; }
+.memo-add { display: flex; gap: 8px; margin: 4px 8px 16px; }
+.memo-add > .when-input { flex: 1; min-width: 0; }
+.context-row { position: relative; display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 4px 8px; color: var(--text-secondary); }
+.context-row > .icon { flex: none; width: 18px; height: 18px; }
+.context-row.reply > .icon { color: var(--ide); }
+.context-row.result > .icon { color: var(--blue); }
+.context-text { flex: 1; min-width: 0; overflow: hidden; color: var(--text-primary); font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
+.context-kind { flex: none; width: 52px; font-size: 12px; }
+.context-size { flex: none; font-size: 12px; font-variant-numeric: tabular-nums; }
+.context-bar { position: absolute; right: 8px; bottom: 2px; left: 34px; height: 2px; background: var(--bg-surface); }
+.context-bar > span { display: block; height: 100%; background: currentColor; }

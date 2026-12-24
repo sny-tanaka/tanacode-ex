@@ -25387,6 +25387,7 @@ impl TanacodeApp {
             Command::Schedule(request) => self.answer_schedule_request(&request),
             Command::Talk(request) => self.answer_talk_request(&request, now),
             Command::Me(request) => self.answer_me_request(&request, now),
+            Command::Memo(request) => self.answer_memo_request(&request),
             Command::Permission { agent, id, reply } => {
                 let Some(index) = find(&self.agents, &agent) else {
                     return;
@@ -60860,6 +60861,87 @@ mod tests {
     }
 
     #[test]
+    fn スマホの概要とメモで_カードを追加し編集し削除できる() {
+        use channel_memo::Section;
+        use serde_json::json;
+        let dir = workspace();
+        let mut app = ollama_app(dir.path());
+        let channel = app.channels[0].id.clone();
+        let place = format!("channel:{channel}");
+        let agent = app.agents[0].key.clone();
+        let ask = |app: &mut TanacodeApp, kind: &str, place: &str, more: serde_json::Value| {
+            let mut message = more;
+            message["kind"] = kind.into();
+            message["agent"] = place.into();
+            phone_screen(app, message)
+        };
+        let done = json!({ "state": "done" });
+        let add = json!({ "section": "remaining", "title": "請求書の確認" });
+        assert_eq!(ask(&mut app, "memo_add", &place, add), done);
+        // 進捗はエージェントが書く欄なので、スマホからも足せない
+        let add = json!({ "section": "progress", "title": "x" });
+        assert_eq!(ask(&mut app, "memo_add", &place, add)["state"], "gone");
+
+        let cards = |app: &TanacodeApp| channel_memo::cards(&app.memo, &channel, true).unwrap();
+        let card = cards(&app)[0].id;
+        let edit = json!({ "card": card, "title": "請求書を確認する", "body": "**税率**を見る" });
+        assert_eq!(ask(&mut app, "memo_edit", &place, edit), done);
+        let check = json!({ "card": card, "on": true });
+        assert_eq!(ask(&mut app, "memo_check", &place, check.clone()), done);
+        let shown = ask(&mut app, "memo_open", &place, json!({ "closed": false }));
+        let remaining = &shown["sections"][3];
+        assert_eq!(remaining["id"], Section::Remaining.as_str());
+        assert_eq!(remaining["cards"][0]["title"], "請求書を確認する");
+        assert_eq!(remaining["cards"][0]["checked"], true);
+        let detail = ask(&mut app, "memo_card", &place, json!({ "card": card }));
+        assert_eq!(detail["body"], "**税率**を見る");
+        assert_eq!(detail["notes"].as_array().unwrap().len(), 2);
+
+        // ほかの場所のカードは変えられない
+        assert_eq!(
+            ask(&mut app, "memo_remove", &agent, check.clone())["state"],
+            "gone"
+        );
+        assert_eq!(ask(&mut app, "memo_remove", &place, check), done);
+        let shown = ask(&mut app, "memo_open", &place, json!({ "closed": false }));
+        assert_eq!(shown["sections"][3]["cards"], json!([]));
+        let restore = json!({ "card": card, "on": false });
+        assert_eq!(ask(&mut app, "memo_remove", &place, restore), done);
+        assert!(cards(&app)[0].closed.is_none());
+
+        // エージェントのメモ
+        let cards = json!([{ "title": "調べる" }, { "title": "直す" }]);
+        let args = json!({ "list": "手順", "cards": cards });
+        let made = memo::call(&app.memo, &agent, "memo_add", &args);
+        assert!(!made.is_error, "{}", made.content);
+        let shown = ask(&mut app, "memo_open", &agent, json!({ "closed": false }));
+        assert_eq!(shown["lists"][0]["kind"], "0/2");
+        let list = shown["lists"][0]["id"].clone();
+        let step = shown["lists"][0]["cards"][0]["id"].clone();
+        let check = json!({ "card": step, "on": true });
+        // チェックするのはエージェントだけ
+        assert_eq!(
+            ask(&mut app, "memo_check", &agent, check.clone())["state"],
+            "gone"
+        );
+        assert_eq!(ask(&mut app, "memo_remove", &agent, check), done);
+        let remove = json!({ "list": list, "on": true });
+        assert_eq!(ask(&mut app, "memo_remove_list", &agent, remove), done);
+        let shown = ask(&mut app, "memo_open", &agent, json!({ "closed": false }));
+        assert_eq!(shown["lists"], json!([]));
+
+        // コンテキストの内訳
+        app.agents[0].history.set(vec![
+            crate::runtime::Message::User("短い依頼".to_owned()),
+            crate::runtime::Message::User("長い依頼".repeat(200)),
+        ]);
+        let shown = ask(&mut app, "memo_context", &agent, json!({ "by_size": true }));
+        assert_eq!(shown["items"][0]["share"], 100);
+        assert_eq!(shown["items"][1]["label"], "短い依頼");
+        assert_eq!(shown["more"], 0);
+    }
+
+    #[test]
     fn スマホの会話にやることとタスクが出て_タスクを停止できる() {
         use crate::background::JobState;
         use serde_json::json;
@@ -69164,6 +69246,8 @@ mod phone_definitions;
 /// スマホの「自分」の画面。
 #[path = "phone_me.rs"]
 mod phone_me;
+#[path = "phone_memo.rs"]
+mod phone_memo;
 
 /// スマホの、エージェントとの会話の操作。
 #[path = "phone_talk.rs"]

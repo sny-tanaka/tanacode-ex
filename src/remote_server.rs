@@ -81,7 +81,7 @@ const APP_CSS: &str = include_str!("../assets/remote/app.css");
 const APP_SERVICE_WORKER: &str = include_str!("../assets/remote/sw.js");
 
 /// スマホの画面の文言の鍵（ロケールの `remote_app_` の後ろ）。画面のスクリプトでも同じ名前で引く。
-const APP_MESSAGE_KEYS: [&str; 226] = [
+const APP_MESSAGE_KEYS: [&str; 231] = [
     "row_menu",
     "row_copy",
     "row_copied",
@@ -313,10 +313,15 @@ const APP_MESSAGE_KEYS: [&str; 226] = [
     "me_picture_failed",
     "me_stamp_add",
     "me_stamp_confirm",
+    "memo_section",
+    "memo_context_more",
+    "memo_remove_list_confirm",
+    "memo_overview_note",
+    "memo_agent_note",
 ];
 
 /// スマホの画面で使うアイコン（画面のスクリプトの中の名前と、Mac と同じ線画）。
-const APP_ICONS: [(&str, Icon); 56] = [
+const APP_ICONS: [(&str, Icon); 64] = [
     ("clock", Icon::Schedule),
     ("archive", Icon::Archive),
     ("unarchive", Icon::Unarchive),
@@ -373,12 +378,20 @@ const APP_ICONS: [(&str, Icon); 56] = [
     ("forward", Icon::ArrowRight),
     ("stop", Icon::Stop),
     ("play", Icon::Play),
+    ("overview", Icon::ListView),
+    ("memo", Icon::Checklist),
+    ("context", Icon::Context),
+    ("info", Icon::InfoCircle),
+    ("pin", Icon::Pin),
+    ("flow", Icon::Flow),
+    ("tasks", Icon::Tasks),
+    ("result", Icon::ArrowDownCircle),
 ];
 /// スマホの画面のアイコンの線の太さを借りる段（線 1.9。スマホでの大きさは `assets/remote/app.css` が決める）。
 const APP_ICON_SIZE: IconSize = IconSize::Medium;
 
 /// スマホの画面で、Mac の画面と同じ文をそのまま使う文言の鍵（ロケールの鍵のまま。画面のスクリプトでも同じ名前で引く）。
-const APP_SHARED_KEYS: [&str; 193] = [
+const APP_SHARED_KEYS: [&str; 222] = [
     // エージェント定義の欄（Mac のダイアログと同じ文）
     "profile_icon",
     "avatar_template",
@@ -580,6 +593,35 @@ const APP_SHARED_KEYS: [&str; 193] = [
     "stamp_add_button",
     "stamp_delete",
     "stamp_added",
+    "tab_memo",
+    "tab_overview",
+    "tab_context",
+    "overview_purpose",
+    "overview_remember",
+    "overview_progress",
+    "overview_remaining",
+    "overview_for_user",
+    "overview_progress_empty",
+    "overview_assignee",
+    "overview_open_thread",
+    "overview_edit",
+    "overview_title_hint",
+    "overview_body_hint",
+    "overview_add_hint",
+    "overview_add",
+    "memo_show_closed",
+    "memo_empty",
+    "memo_no_cards",
+    "memo_restore",
+    "memo_remove_card",
+    "memo_remove_list",
+    "context_sort_size",
+    "context_sort_order",
+    "context_empty",
+    "context_kind_request",
+    "context_kind_reply",
+    "context_kind_call",
+    "context_kind_result",
 ];
 
 /// 画面の文言の鍵（ロケールの `remote_login_` の後ろ）と、画面のスクリプトの中の名前。

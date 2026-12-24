@@ -824,3 +824,12 @@ body.app.typing .composer { padding-bottom: max(8px, env(safe-area-inset-bottom)
 /* ブラウザの URL の欄と幅 */
 .web-open { margin: 8px 0 12px; }
 .width-picker { flex: none; width: 132px; }
+/* 設定 */
+.settings-form { padding: 8px 16px 0; }
+.settings-form .rows { margin: 0 -16px 12px; }
+.settings-form > .switch-row { margin: 0 -16px; }
+.settings-form .row-name { white-space: normal; }
+.switch:disabled { opacity: 0.5; }
+.setting-note { margin: 8px 0 16px; }
+.settings-mac { margin-top: 16px; }
+.setting-problem > p { margin: 4px 0 0; }

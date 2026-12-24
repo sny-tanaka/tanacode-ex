@@ -1834,6 +1834,8 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
             let read = std::fs::read_to_string(&mark).unwrap_or_default();
+            // 読んでいない出力が残っていると、macOS ではシェルが終了の途中で止まる。待つ前に端末を閉じて捨てる
+            drop(pair);
             let _ = child.kill();
             let _ = child.wait();
             assert!(!read.is_empty(), "{shell} が {profile} を読まない");

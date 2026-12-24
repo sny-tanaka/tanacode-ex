@@ -47,7 +47,7 @@ pub(crate) enum PhonePlace {
     /// 後で見る投稿の一覧。
     Later,
     /// 投稿を探した結果（探す語）。
-    Search(String),
+    Search(SearchFor),
     /// チャンネル（ID）の直下。
     Channel(String),
     /// チャンネルの中の 1 つのスレッド（根の投稿の ID。返信がまだ無い投稿でもよい）。
@@ -61,12 +61,8 @@ impl PhonePlace {
             ("view", "threads") => Some(Self::Threads),
             ("view", "inbox") => Some(Self::Inbox),
             ("view", "later") => Some(Self::Later),
-            ("search", query) => {
-                let fits = !query.is_empty()
-                    && query.trim() == query
-                    && query.chars().count() <= MAX_QUERY
-                    && !query.chars().any(char::is_control);
-                fits.then(|| Self::Search(query.to_owned()))
+            (head, text) if head == "search" || head.starts_with("search+") => {
+                SearchFor::parse(head, text).map(Self::Search)
             }
             ("channel", channel) => Some(Self::Channel(id(channel)?)),
             ("thread", rest) => {
@@ -97,7 +93,7 @@ impl PhonePlace {
             Self::Threads => "view:threads".to_owned(),
             Self::Inbox => "view:inbox".to_owned(),
             Self::Later => "view:later".to_owned(),
-            Self::Search(query) => format!("search:{query}"),
+            Self::Search(search) => search.key(),
             Self::Channel(channel) => format!("channel:{channel}"),
             Self::Thread { channel, root } => format!("thread:{channel}:{root}"),
         }
@@ -110,6 +106,65 @@ impl PhonePlace {
             Self::Thread { channel, root } => Some((channel, Some(root))),
             Self::Threads | Self::Inbox | Self::Later | Self::Search(_) => None,
         }
+    }
+}
+
+/// 探す投稿（語と絞り込み）。鍵は `search:<語>` か、絞り込みがあれば
+/// `search+<チャンネルの ID>+<投稿した人の鍵>+<アーカイブも探すなら 1>:<語>`（絞らない所は空）です。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct SearchFor {
+    pub text: String,
+    /// チャンネルの ID。
+    pub channel: Option<String>,
+    /// 投稿した人（`user` か、エージェントの鍵）。
+    pub author: Option<String>,
+    /// アーカイブしたチャンネルも探す。
+    pub archived: bool,
+}
+
+impl SearchFor {
+    fn parse(head: &str, text: &str) -> Option<Self> {
+        let fits = !text.is_empty()
+            && text.trim() == text
+            && text.chars().count() <= MAX_QUERY
+            && !text.chars().any(char::is_control);
+        let mut search = Self {
+            text: fits.then(|| text.to_owned())?,
+            ..Self::default()
+        };
+        let Some(filter) = head.strip_prefix("search+") else {
+            return Some(search);
+        };
+        let parts: Vec<&str> = filter.split('+').collect();
+        let [channel, author, archived] = parts[..] else {
+            return None;
+        };
+        let pick = |id: &str| match id {
+            "" => Some(None),
+            id if crate::store::valid_id(id) => Some(Some(id.to_owned())),
+            _ => None,
+        };
+        search.channel = pick(channel)?;
+        search.author = pick(author)?;
+        search.archived = match archived {
+            "" => false,
+            "1" => true,
+            _ => return None,
+        };
+        Some(search)
+    }
+
+    fn key(&self) -> String {
+        if self.channel.is_none() && self.author.is_none() && !self.archived {
+            return format!("search:{}", self.text);
+        }
+        format!(
+            "search+{}+{}+{}:{}",
+            self.channel.as_deref().unwrap_or_default(),
+            self.author.as_deref().unwrap_or_default(),
+            if self.archived { "1" } else { "" },
+            self.text
+        )
     }
 }
 
@@ -1175,6 +1230,10 @@ pub(crate) enum CodeDeed {
         step: usize,
     },
     WalkClose,
+    /// Markdown の中の図（mermaid の文）を絵にする。
+    Diagram {
+        source: String,
+    },
     /// 今のステップについて質問する。
     WalkAsk {
         text: String,
@@ -1223,6 +1282,9 @@ pub(crate) fn parse_code_request(message: &Value) -> Option<CodeRequest> {
             step: number("step")?,
         },
         "walk_close" => CodeDeed::WalkClose,
+        "diagram" => CodeDeed::Diagram {
+            source: text("source")?,
+        },
         "walk_ask" => CodeDeed::WalkAsk {
             text: text("text")?,
         },

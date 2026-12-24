@@ -618,6 +618,46 @@ pub(crate) async fn read_pdf(
     Ok(read)
 }
 
+/// スマホの画面に出す、PDF の 1 ページ（全部のページの数と、描いた絵）。
+pub(crate) async fn pdf_page(
+    path: &Path,
+    page: usize,
+    renderer: Option<Arc<dyn PdfPageRenderer>>,
+) -> Result<(usize, crate::pdf_pages::Drawn), PageImageError> {
+    let failed = |error: String| PageImageError::Failed(error);
+    let renderer = renderer.ok_or(PageImageError::NotReady)?;
+    let owned = path.to_owned();
+    let read = tokio::task::spawn_blocking(move || -> Result<(usize, Arc<[u8]>), String> {
+        let data = std::fs::read(&owned).map_err(|error| error.to_string())?;
+        let total = guarded(|| pdf_extract::Document::load_mem(&data))
+            .and_then(Result::ok)
+            .map_or(0, |document| document.get_pages().len());
+        Ok((total, Arc::from(data)))
+    });
+    let (total, data) = read
+        .await
+        .map_err(|error| failed(error.to_string()))?
+        .map_err(failed)?;
+    if page == 0 || page > total {
+        return Err(failed("no such page".to_owned()));
+    }
+    let drawn = tokio::time::timeout(PDF_IMAGE_TIMEOUT, async {
+        let permit = RENDER_PAGES
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| failed("closed".to_owned()))?;
+        renderer.render(data, vec![page], permit).await
+    })
+    .await
+    .map_err(|_| failed("timed out".to_owned()))??;
+    let (_, image) = drawn
+        .into_iter()
+        .next()
+        .ok_or_else(|| failed("no image".to_owned()))?;
+    Ok((total, image.map_err(failed)?))
+}
+
 /// 読んだ PDF に、接続が受け取れる物を添え、何を添えたかを文に書きます（文と、実際に渡す物を合わせる）。
 async fn attach_pdf(
     read: &mut Read,

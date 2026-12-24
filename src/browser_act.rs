@@ -64,6 +64,19 @@ pub(crate) enum PageWidth {
 impl PageWidth {
     pub(crate) const ALL: [Self; 3] = [Self::Full, Self::Phone, Self::Tablet];
 
+    /// スマホとやり取りする名前。
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Phone => "phone",
+            Self::Tablet => "tablet",
+        }
+    }
+
+    pub(crate) fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|width| width.id() == id)
+    }
+
     /// この幅の画面の大きさ（全幅は元の大きさ。スマホとタブレットは幅だけを変える。set_viewport の width の
     /// full・mobile・tablet と同じ値）。
     pub(crate) fn viewport(self) -> Option<Viewport> {

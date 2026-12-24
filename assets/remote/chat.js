@@ -92,7 +92,7 @@ const Chat = (() => {
   }
 
   // ---- 段（段落・見出し・一覧・引用・コード・表・線） ----
-  // 返す部品: { t: 'p' | 'head' | 'item' | 'quote', in, … } か { t: 'pre', text } か { t: 'table', rows: [[[部品]]] } か { t: 'rule' }
+  // 返す部品: { t: 'p' | 'head' | 'item' | 'quote', in, … } か { t: 'pre', text, lang } か { t: 'table', rows: [[[部品]]] } か { t: 'rule' }
   // 続いた 'item' は、画面が 1 つの一覧として並べる（mark: 番号か「•」、depth: 字下げの深さ、done: 済みの印）
   const cells = (line) => line.trim().replace(/^\||\|$/g, '').split('|').map((cell) => cell.trim());
   const LIST_ROW = /^(\s*)(?:([-*+])|(\d{1,9})[.)])\s+(.*)$/;
@@ -112,7 +112,8 @@ const Chat = (() => {
         const body = [];
         const close = new RegExp(`^\\s*${fence[1][0]}{${fence[1].length},}\\s*$`);
         for (index += 1; index < lines.length && !close.test(lines[index]); index += 1) body.push(lines[index]);
-        out.push({ t: 'pre', text: body.join('\n') });
+        const lang = line.slice(fence[0].length).trim().split(/\s+/)[0];
+        out.push({ t: 'pre', text: body.join('\n'), ...(lang ? { lang } : {}) });
         continue;
       }
       if (!line.trim()) { flush(); continue; }

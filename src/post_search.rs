@@ -142,6 +142,11 @@ impl PostSearch {
         }
     }
 
+    /// 覚えているアーカイブしたチャンネル（まだ読んでいなければ空）。
+    pub(crate) fn known_archived(&self) -> &[(String, String)] {
+        self.archived.as_deref().unwrap_or_default()
+    }
+
     /// 探す先のチャンネルの ID。`open` はアーカイブしていないチャンネル、`archived` はアーカイブしたチャンネル。
     /// 一つを選んでいればそれだけ（もう無いチャンネルなら空）。
     pub(crate) fn channel_ids(&self, open: &[String], archived: &[String]) -> Vec<String> {

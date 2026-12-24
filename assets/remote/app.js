@@ -293,7 +293,7 @@
   const depths = new Map();
   const sendOpen = () => send({ type: 'open', agent: opened(), depth: depths.get(opened()) || 0 });
   // 開いている物の種類。チャンネルなどの場所（投稿が並ぶ）と、集めた一覧（上から読む）
-  const isView = (key) => Boolean(key) && /^(view|search):/.test(key);
+  const isView = (key) => Boolean(key) && /^(view:|search[+:])/.test(key);
   const isPosts = (key) => Boolean(key) && /^(channel|thread):/.test(key);
   // 画面が前に出ているかを知らせる（裏に回っても接続が残ることがあるため。前に出て見ている会話の知らせは、この端末へプッシュ通知を送らない）
   const sendVisible = () => send({ type: 'visible', visible: document.visibilityState === 'visible' });
@@ -663,16 +663,21 @@
   const SEARCH_MAX = 100;
   let searchBox = null;
   let searchTimer = 0;
+  const isSearch = (key) => /^search[+:]/.test(key || '');
+  // 絞り込み（チャンネルの ID・投稿した人の鍵・アーカイブも探すか）。鍵の形は remote_app.rs の SearchFor
+  const narrow = { channel: '', author: '', archived: false };
+  const searchKey = (word) => (narrow.channel || narrow.author || narrow.archived ? `search+${narrow.channel}+${narrow.author}+${narrow.archived ? 1 : ''}:${word}` : `search:${word}`);
+  const searchText = (key) => (isSearch(key) ? key.slice(key.indexOf(':') + 1) : '');
   const searchWord = () => (searchBox ? searchBox.value : '').trim().replace(/\s+/g, ' ').slice(0, SEARCH_MAX);
   function lookUp() {
     clearTimeout(searchTimer);
     const word = searchWord();
-    const to = word ? { a: `search:${word}` } : { v: 'search' };
+    const to = word ? { a: searchKey(word) } : { v: 'search' };
     if (location.hash.slice(1) !== new URLSearchParams(to).toString()) go(to, trailNow(), true);
   }
   function searchTitle() {
     const node = $('bar-title');
-    const word = opened() ? opened().slice('search:'.length) : '';
+    const word = searchText(opened());
     if (!searchBox) {
       searchBox = el('input', 'finder-input');
       searchBox.type = 'search';
@@ -685,6 +690,10 @@
         if (!converting) render();
       });
       searchBox.addEventListener('keydown', (event) => { if (event.key === 'Enter' && !event.isComposing) { searchBox.blur(); lookUp(); } });
+    }
+    if (isSearch(opened())) {
+      const [, channel = '', author = '', archived = ''] = opened().slice(0, opened().indexOf(':')).split('+');
+      Object.assign(narrow, { channel, author, archived: archived === '1' });
     }
     if (node.dataset.sig === 'search' && node.contains(searchBox)) return;
     node.dataset.sig = 'search';
@@ -705,7 +714,25 @@
   }
   function renderSearch(view) {
     searchTitle();
-    if (list) view.append(searchNames());
+    if (list) view.append(searchNames(), el('h3', 'section-title', M.search_found), searchFilters());
+  }
+  // 投稿の絞り込み
+  function searchFilters() {
+    const box = el('div', 'search-filters');
+    if (!list) return box;
+    const set = (key) => (value) => { narrow[key] = value; lookUp(); render(); };
+    const choice = (label, key, items) => {
+      const node = picker(items, narrow[key], set(key));
+      node.firstChild.setAttribute('aria-label', label);
+      return node;
+    };
+    box.append(
+      choice(M.channels, 'channel', [{ id: '', label: M.post_search_all_channels }, ...channelsOf().filter((channel) => channel.key).map((channel) => ({ id: channel.id, label: `#${channel.name}` }))]),
+      choice(M.search_author, 'author', [{ id: '', label: M.post_search_anyone }, { id: 'user', label: `@${list.me.name}` }, ...agentsOf().filter(({ channel }) => channel.key).map(({ agent }) => ({ id: agent.key, label: `@${agent.name}` }))]),
+    );
+    const archivedToo = filters([[M.post_search_include_archived, narrow.archived, () => set('archived')(!narrow.archived)]]);
+    box.append(archivedToo);
+    return box;
   }
 
   // 下のタブ。チャンネルやスレッドを開いている間も出し、作業フォルダなどの画面では出さない（字を打っている間は app.css が隠す）
@@ -713,14 +740,14 @@
   const TAB_NAMES = { channels: M.channels, agents: M.agents, inbox: M.inbox, search: M.search };
   const tabOf = (params) => {
     const key = params.get('a') || '';
-    if (key.startsWith('search:') || params.get('v') === 'search') return 'search';
+    if (isSearch(key) || params.get('v') === 'search') return 'search';
     if (key === 'view:inbox') return 'inbox';
     return ['agents', 'defs', 'def'].includes(params.get('v')) || (key && !isPosts(key) && !isView(key)) ? 'agents' : 'channels';
   };
   // 開いて来た道の、はじめのタブ（道が無ければ、開いている物から決める）
   const tabNow = () => { const [first] = trailNow(); return tabOf(first === undefined ? route() : new URLSearchParams(first)); };
   // タブの一番上の画面か（戻るを出さない）
-  const atRoot = () => route().get('v') !== 'drafts' && (!opened() || opened() === 'view:inbox' || opened().startsWith('search:'));
+  const atRoot = () => route().get('v') !== 'drafts' && (!opened() || opened() === 'view:inbox' || isSearch(opened()));
   function drawTabs() {
     // 「…」の顔に、取り込み中と離席の印を付ける
     $('more').dataset.status = list ? list.me.status || '' : '';
@@ -2153,9 +2180,12 @@
     const { from } = entry;
     const kinds = { await: ['warning', M.inbox_kind_await], mention: ['at', M.inbox_kind_mention], stamp: ['add_stamp', M.inbox_kind_stamp], later: ['bookmark', M.saved_kind], search: [null, ''] };
     const to = entry.post ? { a: entry.open, m: entry.post } : { a: entry.open };
-    const node = el('a', `news${entry.unread ? ' strong' : ''}`);
-    node.href = `#${new URLSearchParams(to)}`;
-    node.addEventListener('click', (event) => { event.preventDefault(); go(to); });
+    // 開く所の無い行（アーカイブしたチャンネルの投稿）は、見せるだけ
+    const node = el(entry.open ? 'a' : 'div', `news${entry.unread ? ' strong' : ''}`);
+    if (entry.open) {
+      node.href = `#${new URLSearchParams(to)}`;
+      node.addEventListener('click', (event) => { event.preventDefault(); go(to); });
+    }
     const lead = el('div', 'news-lead');
     if (entry.kind === 'news') {
       const [name] = kinds[entry.what];
@@ -4513,7 +4543,7 @@
   // 上のバーの題（チャンネルは押すとメンバー、スレッドは押すとそのチャンネル）
   function titleFor(key, c) {
     const views = { 'view:threads': M.threads, 'view:inbox': M.inbox, 'view:later': M.saved_kind };
-    if (key.startsWith('search:')) return searchTitle();
+    if (isSearch(key)) return searchTitle();
     if (views[key]) return setTitle(views[key]);
     if (!isPosts(key)) {
       const row = list && agentsOf().find(({ agent }) => agent.key === key);
@@ -4533,7 +4563,7 @@
     if (!c) {
       // 場所は、開いてから届くまでの間がある（無い物は null が届く）
       titleFor(opened(), null);
-      if (opened().startsWith('search:')) view.append(searchNames());
+      if (isSearch(opened())) view.append(searchNames(), el('h3', 'section-title', M.search_found), searchFilters());
       if (list && ((!isPosts(opened()) && !isView(opened())) || missing)) view.append(el('p', 'lead', M.not_found));
       return;
     }
@@ -4559,15 +4589,16 @@
     shell.omitted.textContent = c.omitted ? M.omitted.replace('{n}', c.omitted) : '';
     const items = arranged(c);
     patchItems({ ...c, items });
-    if (c.key.startsWith('search:')) {
-      shell.names.replaceChildren(searchNames(), el('h3', 'section-title', M.search_found));
+    if (isSearch(c.key)) {
+      // 選択の一覧を開いている間は作り直さない
+      if (document.activeElement.tagName !== 'SELECT') shell.names.replaceChildren(searchNames(), el('h3', 'section-title', M.search_found), searchFilters());
       shell.names.hidden = false;
     }
     if (c.key === 'view:inbox') {
       shell.names.replaceChildren(inboxFilter());
       shell.names.hidden = false;
     }
-    if (c.kind && !items.length) shell.omitted.textContent = c.key.startsWith('search:') ? M.find_none : { 'view:threads': M.threads_empty, 'view:inbox': unreadOnly ? M.inbox_empty_unread : M.inbox_empty, 'view:later': M.saved_empty }[c.key] || M.channel_empty;
+    if (c.kind && !items.length) shell.omitted.textContent = isSearch(c.key) ? M.find_none : { 'view:threads': M.threads_empty, 'view:inbox': unreadOnly ? M.inbox_empty_unread : M.inbox_empty, 'view:later': M.saved_empty }[c.key] || M.channel_empty;
     if (c.kind) shell.omitted.hidden = items.length > 0;
     const working = (c.working || []).length ? M.event_started.replace('{name}', c.working.length > 1 ? `${c.working[0]} +${c.working.length - 1}` : c.working[0]) : '';
     if (shell.working.textContent !== working) shell.working.textContent = working;
@@ -4866,6 +4897,7 @@
         image.src = `data:${data.mime};base64,${data.data}`;
         return view.append(image);
       }
+      if (data.kind === 'pdf') return pdfPages(view);
       const why = { binary: M.file_binary, too_large: M.file_too_large, image_too_large: M.file_image_too_large }[data.kind] || M.error_failed;
       return view.append(el('p', 'lead', why));
     }
@@ -4921,7 +4953,7 @@
       view.append(editor);
       return;
     }
-    if (file.preview) return view.append(markdown(data.text, whoNow()));
+    if (file.preview) return view.append(previewOf(data.text));
     const code = el('div', 'code');
     const lines = data.text.split('\n');
     if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
@@ -4957,6 +4989,91 @@
     });
     if (comment) view.append(commentBox());
     return undefined;
+  }
+  // PDF。Mac がページごとに絵にして送る。file.pdf: { page, pages, image, error, busy, partial }
+  function pdfPages(view) {
+    if (!file.pdf) {
+      file.pdf = { page: 1, pages: 0, image: '', error: '', busy: false, partial: false };
+      loadPdf(1);
+    }
+    const { page, pages, image, error, busy, partial } = file.pdf;
+    const bar = el('div', 'pdf-bar');
+    const step = (name, label, to) => {
+      const node = button('icon-button', undefined, () => loadPdf(to));
+      node.append(icon(name));
+      node.setAttribute('aria-label', label);
+      node.disabled = busy || to < 1 || to > pages;
+      return node;
+    };
+    bar.append(step('back', M.pdf_previous, page - 1), el('span', '', pages ? `${page} / ${pages}` : ''), step('forward', M.pdf_next, page + 1));
+    if (pages > 1) view.append(bar);
+    if (error) view.append(el('p', 'lead', error));
+    else if (busy && !image) view.append(el('p', 'lead', M.editor_pdf_loading));
+    if (partial) view.append(el('p', 'field-note add-note', M.pdf_partial));
+    if (image && !error) {
+      const node = el('img', `image-view pdf-page${busy ? ' busy' : ''}`);
+      node.alt = `${nameOf(file.path)} ${page}`;
+      node.src = image;
+      view.append(node);
+    }
+    return undefined;
+  }
+  async function loadPdf(page) {
+    const mine = file;
+    const { pdf } = mine;
+    Object.assign(pdf, { busy: true, error: '' });
+    if (file === mine) render();
+    try {
+      const value = await call('pdf_page', { path: mine.path, page });
+      if (value.state === 'ready') Object.assign(pdf, { page: value.page, pages: value.pages, image: `data:image/png;base64,${value.data}`, partial: value.warning });
+      else pdf.error = M.editor_pdf_not_ready;
+    } catch (error) {
+      pdf.error = error.message === 'failed' ? M.editor_pdf_failed : failure(error);
+    }
+    pdf.busy = false;
+    if (file === mine) render();
+  }
+  // Markdown のプレビュー。mermaid の図は Mac が絵にする（描き終わるまで聞き直す）
+  const DIAGRAM_POLL_MS = 700;
+  const diagrams = new Map();
+  function previewOf(text) {
+    const node = markdown(text, whoNow());
+    const sources = Chat.blocks(text, whoNow()).filter((block) => block.t === 'pre').map((block) => (block.lang === 'mermaid' ? block.text : ''));
+    [...node.querySelectorAll('.md-pre')].forEach((pre, index) => { if (sources[index]) pre.replaceWith(diagram(sources[index], pre)); });
+    return node;
+  }
+  function diagram(source, pre) {
+    const shown = diagrams.get(source);
+    if (shown && shown.image) {
+      const image = el('img', 'image-view diagram');
+      image.alt = source;
+      image.src = shown.image;
+      return image;
+    }
+    const box = el('div', 'diagram-wait');
+    box.append(pre.cloneNode(true), el('p', shown && shown.error ? 'field-error' : 'field-note', shown && shown.error ? shown.error : M.diagram_loading));
+    if (!shown) {
+      diagrams.set(source, {});
+      loadDiagram(file.key, source);
+    }
+    return box;
+  }
+  async function loadDiagram(key, source) {
+    let made = {};
+    try {
+      const value = await call('code_diagram', { agent: key, source });
+      if (value.state === 'loading') {
+        if (inFiles()) setTimeout(() => loadDiagram(key, source), DIAGRAM_POLL_MS);
+        else diagrams.delete(source);
+        return;
+      }
+      made = value.state === 'ready' ? { image: `data:image/png;base64,${value.data}` } : { error: value.reason || M.error_failed };
+    } catch (error) {
+      if (error.message === 'offline') { diagrams.delete(source); return; }
+      made = { error: failure(error) };
+    }
+    diagrams.set(source, made);
+    if (inFiles() && file && file.preview) render();
   }
   const MARKDOWN = /\.(md|markdown|mdx)$/i;
   // 選んだ行へのコメントの欄（画面の下に留める）
@@ -5388,6 +5505,7 @@
     setTitle(M.browser);
     if (web.error) return view.append(el('p', 'lead', web.error));
     if (!web.list) return;
+    openWebRow(view);
     let count = 0;
     for (const group of web.list.owners) {
       if (!group.tabs.length) continue;
@@ -5405,6 +5523,46 @@
       view.append(ul);
     }
     if (!count) view.append(el('p', 'lead', M.browser_empty));
+  }
+  // URL を入力して、選んだ持ち主のタブで開く（Mac のアドレス欄と同じ。タブが無ければ作る）
+  function openWebRow(view) {
+    const { owners } = web.list;
+    if (!owners.length) return;
+    if (!owners.some(({ owner }) => owner === web.opener)) web.opener = (owners.find(({ owner }) => owner === web.key) || owners[0]).owner;
+    const form = el('form', 'memo-add web-open');
+    const input = el('input', 'when-input web-address');
+    input.placeholder = M.browser_url;
+    input.setAttribute('aria-label', M.browser_url);
+    input.value = web.address || '';
+    input.inputMode = 'url';
+    input.autocapitalize = 'off';
+    input.autocomplete = 'off';
+    input.spellcheck = false;
+    const open = iconButton('tool-button', 'globe', M.browser_open_tab);
+    open.type = 'submit';
+    const ready = () => { open.disabled = web.opening || !input.value.trim(); };
+    input.addEventListener('input', () => { web.address = input.value; ready(); });
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      if (!input.value.trim() || web.opening) return;
+      const mine = web;
+      Object.assign(mine, { opening: true, note: '' });
+      ready();
+      try {
+        const value = await call('browser_open', { owner: mine.opener, url: input.value.trim() });
+        if (value.done) mine.address = '';
+        else mine.note = value.reason;
+      } catch (error) {
+        mine.note = error.message === 'bad_request' ? M.browser_url_invalid : failure(error);
+      }
+      mine.opening = false;
+      if (web === mine && inWeb()) enterWeb();
+    });
+    ready();
+    form.append(input, open);
+    if (owners.length > 1) view.append(picker(owners.map(({ owner, label }) => ({ id: owner, label })), web.opener, (owner) => { web.opener = owner; }));
+    view.append(form);
+    if (web.note) view.append(el('p', 'field-error', web.note));
   }
 
   function renderMirror(view) {
@@ -5427,6 +5585,21 @@
     });
     saver.setAttribute('aria-pressed', String(web.saver));
     tools.append(saver);
+    const widths = [['full', M.browser_width_full], ['phone', M.browser_width_phone], ['tablet', M.browser_width_tablet]].map(([id, label]) => ({ id, label }));
+    // エージェントが機種や数で決めた大きさのときは、選んでいる物が無い
+    if (group && !group.width) widths.unshift({ id: '', label: M.browser_width_other });
+    const width = picker(widths, (group && group.width) || (group ? '' : 'full'), async (id) => {
+      if (!id) return;
+      try {
+        const value = await call('browser_width', { owner: web.owner, width: id });
+        web.note = value.done ? '' : value.reason;
+        if (value.done && group) group.width = id;
+      } catch (error) { web.note = failure(error); }
+      render();
+    }, !group);
+    width.classList.add('width-picker');
+    width.firstChild.setAttribute('aria-label', M.browser_width.replace('{width}', '').replace(/[:：]\s*$/, ''));
+    tools.append(width);
     if (web.note) tools.append(el('span', 'file-note mirror-note', web.note));
     view.append(tools);
     // URL を打って開く

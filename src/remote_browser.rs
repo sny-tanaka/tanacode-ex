@@ -13,6 +13,7 @@
 //!   タブごとの 1 本の列に積み、積んだ順に送る（古い「止める」が新しい「始める」を追い越さない）
 
 use crate::browser::MirrorTab;
+use crate::browser_act::PageWidth;
 use crate::cdp::{Cdp, Event};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
@@ -283,6 +284,10 @@ pub(crate) enum BrowserKind {
     Tabs,
     /// 戻る・進む・読み込み直し・URL への移動。
     Navigate,
+    /// 持ち主のタブで URL を開く（タブが無ければ作る。Mac のアドレス欄と同じ）。
+    Open,
+    /// ページの幅（全幅・スマホ・タブレット）。
+    Width,
 }
 
 impl BrowserKind {
@@ -290,6 +295,8 @@ impl BrowserKind {
         match id {
             "browser_tabs" => Some(Self::Tabs),
             "browser_navigate" => Some(Self::Navigate),
+            "browser_open" => Some(Self::Open),
+            "browser_width" => Some(Self::Width),
             _ => None,
         }
     }
@@ -318,7 +325,8 @@ pub(crate) async fn answer(
                 for tab in browsers.mirror_tabs(&owner.key).await {
                     tabs.push(json!({ "target": tab.target, "title": tab.title, "url": tab.url, "current": tab.current }));
                 }
-                groups.push(json!({ "owner": owner.key, "label": owner.label, "tabs": tabs }));
+                let width = PageWidth::of(browsers.viewport(&owner.key)).map(PageWidth::id);
+                groups.push(json!({ "owner": owner.key, "label": owner.label, "tabs": tabs, "width": width }));
             }
             // スマホのキーのボタン（ID と名前）
             let keys: Vec<Value> = KEYS
@@ -326,6 +334,29 @@ pub(crate) async fn answer(
                 .map(|(_, id, _, _, label)| json!({ "key": id, "label": label }))
                 .collect();
             Ok(json!({ "owners": groups, "keys": keys }))
+        }
+        BrowserKind::Open => {
+            let owner = message["owner"].as_str().ok_or(Failure::BadRequest)?;
+            let owner = owner_of(Some(owners), owner).ok_or(Failure::NotFound)?;
+            let url = message["url"]
+                .as_str()
+                .filter(|url| url.chars().count() <= MAX_TEXT_CHARS)
+                .and_then(crate::browser::user_url)
+                .ok_or(Failure::BadRequest)?;
+            Ok(match browsers.open_address(&owner.key, &url).await {
+                Ok(()) => json!({ "done": true }),
+                Err(reason) => json!({ "done": false, "reason": reason }),
+            })
+        }
+        BrowserKind::Width => {
+            let owner = message["owner"].as_str().ok_or(Failure::BadRequest)?;
+            let owner = owner_of(Some(owners), owner).ok_or(Failure::NotFound)?;
+            let width = message["width"].as_str().and_then(PageWidth::from_id);
+            let width = width.ok_or(Failure::BadRequest)?;
+            Ok(match browsers.set_width(&owner.key, width).await {
+                Ok(()) => json!({ "done": true }),
+                Err(reason) => json!({ "done": false, "reason": reason }),
+            })
         }
         BrowserKind::Navigate => {
             let owner = message["owner"].as_str().ok_or(Failure::BadRequest)?;
@@ -1576,7 +1607,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             tabs["owners"],
-            json!([{ "owner": "a1", "label": "@coder", "tabs": [] }])
+            json!([{ "owner": "a1", "label": "@coder", "tabs": [], "width": "full" }])
         );
         assert_eq!(tabs["keys"][0], json!({ "key": "Enter", "label": "⏎" }));
         assert_eq!(tabs["keys"].as_array().unwrap().len(), KEYS.len());

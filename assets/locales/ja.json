@@ -443,6 +443,8 @@
   "terminal_exited": "終了",
   "terminal_link_tip": "⌘クリックでアプリ内ブラウザ、⌘⇧クリックで既定のブラウザで開く: {url}",
   "terminal_send_selection": "選択したテキストをエージェントに送る（入力欄に追加）",
+  "terminal_bell": "ベルが鳴りました",
+  "terminal_copied": "ターミナルのプログラムがクリップボードにコピーしました",
   "permission_terminal": "ターミナルに入力します",
   "run_in_background": "バックグラウンドで実行します（制限時間なし）",
   "background_title": "バックグラウンドで実行中のコマンド",

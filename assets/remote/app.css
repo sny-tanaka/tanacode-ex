@@ -284,6 +284,9 @@ p.notice { color: var(--text-secondary); background: var(--bg-surface); }
 /* ターミナルの中身。既定の字と地の色は変数にし、反転のます目とカーソルもここから引く */
 .term-screen { --term-fg: var(--text-heading); --term-bg: var(--bg-input);
   height: 55vh; margin: 0 0 8px; padding: 8px 12px; overflow: auto; color: var(--term-fg); background: var(--term-bg); border: 1px solid var(--border-strong); border-radius: var(--r-md); font: 13px/20px var(--font-mono); white-space: pre; cursor: text; }
+/* 字の幅を、ます目（半角の字の幅 1ch）にそろえる。漢字やかなは 1em なので、2 ます分になるよう字の間を広げる */
+.term-wide { letter-spacing: calc(2ch - 1em); }
+.term-cell { display: inline-block; height: 20px; text-align: center; vertical-align: top; }
 .term-keys { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
 .term-keys .tool-button { min-width: 44px; justify-content: center; font-family: var(--font-mono); }
 .term-line { display: flex; gap: 8px; margin-bottom: 8px; }

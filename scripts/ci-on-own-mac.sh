@@ -21,6 +21,9 @@ CI_USER=tanacodeci
 CI_HOME="/Users/$CI_USER"
 # Homebrew の cmake と ninja は、CI 専用のユーザーからも使える。
 CI_PATH="$CI_HOME/.cargo/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+# ログインシェルでないターミナル（アプリの中のターミナルなど）でも、Homebrew の gh・cmake・ninja を見つける。
+PATH="$PATH:/opt/homebrew/bin"
+export PATH
 
 stop() {
   printf '%s\n' "$1" >&2
@@ -46,22 +49,47 @@ user_exists() {
   id "$CI_USER" >/dev/null 2>&1
 }
 
+# 作成が途中で止まると、UID のないユーザーが残ることがある。そのときも true になる。
+record_exists() {
+  dscl . -read "/Users/$CI_USER" >/dev/null 2>&1
+}
+
+# CI 専用のユーザーの設定を、指定した値にする。すでに同じなら何もしない。
+set_user() {
+  [ "$(dscl . -read "/Users/$CI_USER" "$1" 2>/dev/null)" = "$1: $2" ] || sudo dscl . -create "/Users/$CI_USER" "$1" "$2"
+}
+
+tell_dialog() {
+  echo 'Mac の画面に、コンピュータの管理を求める確認が出たら、許可してください。答えるまで先へ進みません（スマホからは見えません）。'
+}
+
 setup() {
   need_tools
   echo "CI 専用のユーザー ${CI_USER}（管理者権限なし）を作成し、そのユーザーに Rust をインストールします。"
   sudo -v
-  if ! user_exists; then
-    # グループも専用にする。既定の staff のままだと、普段のユーザーと同じグループになり、読めるファイルが増えるため。
-    dscl . -read "/Groups/$CI_USER" >/dev/null 2>&1 || sudo dseditgroup -o create -r 'tanacode CI' "$CI_USER"
-    GROUP_ID="$(dscl . -read "/Groups/$CI_USER" PrimaryGroupID | awk '{ print $2 }')"
-    # パスワードは、その場で作る使い捨ての長い値にする（画面からはログインせず、sudo で切り替えて使うため）。
-    sudo sysadminctl -addUser "$CI_USER" -fullName 'tanacode CI' -GID "$GROUP_ID" -home "$CI_HOME" \
-      -shell /bin/zsh -password "$(openssl rand -hex 24)"
-    user_exists || stop "ユーザー $CI_USER を作成できませんでした"
-    # ログイン画面に出さない。
-    sudo dscl . -create "/Users/$CI_USER" IsHidden 1
+  if record_exists && ! user_exists; then
+    stop "作成の途中で止まったユーザー $CI_USER が残っています。./scripts/ci-on-own-mac.sh remove で削除してから、もう一度実行してください"
   fi
-  [ -d "$CI_HOME" ] || sudo createhomedir -c -u "$CI_USER" >/dev/null
+  tell_dialog
+  # グループも専用にする。既定の staff のままだと、普段のユーザーと同じグループになり、読めるファイルが増えるため。
+  dscl . -read "/Groups/$CI_USER" >/dev/null 2>&1 || sudo dseditgroup -o create -r 'tanacode CI' "$CI_USER"
+  GROUP_ID="$(dscl . -read "/Groups/$CI_USER" PrimaryGroupID | awk '{ print $2 }')"
+  [ -n "$GROUP_ID" ] || stop "グループ $CI_USER を作成できませんでした"
+  if ! user_exists; then
+    # パスワードは、その場で作る使い捨ての長い値にする（画面からはログインせず、sudo で切り替えて使うため）。
+    # sysadminctl は失敗しても 0 で終わることがあるので、作成できたかは下で確かめる。
+    sudo sysadminctl -addUser "$CI_USER" -fullName 'tanacode CI' -GID "$GROUP_ID" -home "$CI_HOME" \
+      -shell /bin/zsh -password "$(openssl rand -hex 24)" || true
+    user_exists || stop "ユーザー $CI_USER を作成できませんでした。確認を許可しなかったときは、macOS のターミナル.app から実行し直してください"
+  fi
+  # 前の setup が途中で止まっていても、ここで残りの設定をそろえる。IsHidden はログイン画面に出さないため。
+  set_user PrimaryGroupID "$GROUP_ID"
+  set_user UserShell /bin/zsh
+  set_user NFSHomeDirectory "$CI_HOME"
+  set_user IsHidden 1
+  [ -d "$CI_HOME" ] || sudo createhomedir -c -u "$CI_USER" >/dev/null || true
+  [ -d "$CI_HOME" ] || stop "$CI_HOME を作成できませんでした"
+  sudo chown "$CI_USER:$CI_USER" "$CI_HOME"
   sudo chmod 700 "$CI_HOME"
   if id -Gn "$CI_USER" | tr ' ' '\n' | grep -qx admin; then
     stop "$CI_USER に管理者権限があります。使わずに、システム設定で確かめてください"
@@ -189,13 +217,18 @@ finish() {
 }
 
 remove() {
-  user_exists || stop "$CI_USER はありません"
+  record_exists || stop "$CI_USER はありません"
   printf '%s' "$CI_USER とそのホームフォルダ（${CI_HOME}）を削除します。続けますか？ [y/N] "
   read -r ANSWER
   [ "$ANSWER" = y ] || stop '中止しました'
-  sudo pkill -KILL -u "$CI_USER" || true
-  sudo sysadminctl -deleteUser "$CI_USER"
-  sudo dseditgroup -o delete "$CI_USER" || true
+  tell_dialog
+  ! user_exists || sudo pkill -KILL -u "$CI_USER" || true
+  sudo sysadminctl -deleteUser "$CI_USER" || true
+  # 作成の途中で止まったユーザーは、sysadminctl で削除できないことがある。
+  ! record_exists || sudo dscl . -delete "/Users/$CI_USER" || true
+  ! record_exists || stop "$CI_USER を削除できませんでした。システム設定の「ユーザとグループ」から削除してください"
+  ! dscl . -read "/Groups/$CI_USER" >/dev/null 2>&1 || sudo dseditgroup -o delete "$CI_USER"
+  [ ! -d "$CI_HOME" ] || echo "$CI_HOME が残っています。中を確かめてから削除してください。"
 }
 
 # CI 専用のユーザーから見えないフォルダにいると、切り替えたあとのコマンドが止まるため。

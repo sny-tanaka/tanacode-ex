@@ -674,7 +674,7 @@ mod tests {
         // 画面が返事をしたことにする。
         let answer = walks.clone();
         let handle = tokio::spawn(async move {
-            for _ in 0..50 {
+            for _ in crate::test_wait::tries() {
                 if let Some(walk) = answer.get("agent") {
                     answer.shown("agent", walk.seq, Shown::Moved);
                     return;

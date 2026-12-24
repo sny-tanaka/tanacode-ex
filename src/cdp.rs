@@ -365,7 +365,7 @@ while True:
             .unwrap();
         child.wait().unwrap();
         // 読み終わりが来れば、閉じたと分かり、それからの頼みはすぐ失敗する。
-        for _ in 0..100 {
+        for _ in crate::test_wait::tries() {
             if cdp.is_closed() {
                 break;
             }

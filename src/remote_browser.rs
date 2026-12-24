@@ -1189,7 +1189,7 @@ mod tests {
         assert_eq!(mirror.ack_at, Some(now + Duration::from_secs(1)));
         mirror.ack();
         assert_eq!(mirror.ack_at, None);
-        for _ in 0..50 {
+        for _ in crate::test_wait::tries() {
             if !calls(&log, "Page.screencastFrameAck").is_empty() {
                 break;
             }
@@ -1207,7 +1207,7 @@ mod tests {
         };
         assert_eq!(mirror.frame(&other, now), None);
         drop(mirror);
-        for _ in 0..50 {
+        for _ in crate::test_wait::tries() {
             if !calls(&log, "Page.stopScreencast").is_empty() {
                 break;
             }
@@ -1306,7 +1306,7 @@ mod tests {
     }
 
     async fn wait_for(log: &Arc<Mutex<Vec<Value>>>, method: &str, count: usize) {
-        for _ in 0..100 {
+        for _ in crate::test_wait::tries() {
             if calls(log, method).len() >= count {
                 return;
             }
@@ -1335,7 +1335,7 @@ mod tests {
 
     /// タブの列が空になるのを待つ（積んだ頼みを送り終えるまで）。
     async fn settle(registry: &Registry) {
-        for _ in 0..100 {
+        for _ in crate::test_wait::tries() {
             tokio::time::sleep(Duration::from_millis(10)).await;
             let state = lock(&registry.state);
             if state
@@ -1549,7 +1549,7 @@ mod tests {
         let (from_app, to_fake) = std::io::pipe().unwrap();
         drop((to_app, from_app));
         let cdp = Cdp::over(from_fake, to_fake);
-        for _ in 0..100 {
+        for _ in crate::test_wait::tries() {
             if cdp.is_closed() {
                 break;
             }

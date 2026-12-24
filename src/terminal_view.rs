@@ -1577,8 +1577,12 @@ mod tests {
                 _dir: dir,
             };
             // 制御文字も見える形で書き戻すプログラムを動かし、画面を空にする
-            shown.terminals.write(&shown.id, b"stty -echo; cat -v\r");
-            std::thread::sleep(std::time::Duration::from_millis(400));
+            shown
+                .terminals
+                .write(&shown.id, b"stty -echo; echo READY$((1+1)); exec cat -v\r");
+            crate::test_wait::until("打った字を書き戻すプログラム", || {
+                shown.contents().contains("READY2")
+            });
             shown.output("\x1b[H\x1b[2J");
             shown.click(egui::pos2(300.0, 300.0), 1);
             shown
@@ -1638,13 +1642,7 @@ mod tests {
 
         /// `cat` が書き戻した物に `text` が出るまで待つ。
         fn wait(&mut self, text: &str) {
-            for _ in 0..100 {
-                if self.contents().contains(text) {
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            panic!("{text:?} が出ない: {:?}", self.contents());
+            crate::test_wait::until(text, || self.contents().contains(text));
         }
 
         fn contents(&self) -> String {

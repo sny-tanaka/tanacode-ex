@@ -550,7 +550,7 @@ mod tests {
     }
 
     fn wait_for(updater: &Updater, want: impl Fn(&Status) -> bool) -> Status {
-        for _ in 0..200 {
+        for _ in crate::test_wait::tries() {
             let status = updater.status();
             if want(&status) {
                 return status;

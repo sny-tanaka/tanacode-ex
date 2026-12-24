@@ -925,7 +925,7 @@ mod tests {
         std::fs::write(&path, png(4, 3)).unwrap();
         let mut file = ImageFile::open(&path);
         let ctx = egui::Context::default();
-        for _ in 0..500 {
+        for _ in crate::test_wait::tries() {
             file.poll(&ctx, &path);
             if file.size().is_some() {
                 break;
@@ -937,7 +937,7 @@ mod tests {
 
     /// 結果が届くまで描き直す。
     fn wait(file: &mut ImageFile, ctx: &egui::Context, path: &Path) {
-        for _ in 0..500 {
+        for _ in crate::test_wait::tries() {
             file.poll(ctx, path);
             if matches!(file.state, State::Ready { .. } | State::Failed(_)) {
                 return;

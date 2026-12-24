@@ -132,6 +132,8 @@ mod terminal;
 mod terminal_input;
 mod terminal_screen;
 mod terminal_view;
+#[cfg(test)]
+mod test_wait;
 mod theme;
 mod thread_list;
 mod thread_name;

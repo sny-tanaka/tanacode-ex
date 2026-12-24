@@ -16603,8 +16603,9 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"続けま�
 
     /// 立ち上げたままの CLI のふり。標準入力を 1 行ずつ読み、依頼（user の行）が来るたびに答えて、次の依頼を待ちます。
     /// 2 回目の依頼では tanacode-ex のツールを呼ぶ（依頼ごとに差し替えた受け口に届くかを見る）。
+    /// `read` の待つ上限（`-t`）は bash の機能なので、bash で動かす（Linux の sh（dash）には無く、依頼を読めない）。
     #[cfg(unix)]
-    const FAKE_LIVE_CLI: &str = r##"#!/bin/sh
+    const FAKE_LIVE_CLI: &str = r##"#!/bin/bash
 dir=$(dirname "$0")
 echo run >> "$dir/runs.txt"
 # 起動と終わりの順（log.txt に start と exit を書く）。

@@ -2,58 +2,67 @@
 @font-face { font-family: Lato; font-weight: 700; font-display: swap; src: url('/lato-bold-1.ttf') format('truetype'); }
 :root {
   color-scheme: dark;
-  --bg-chrome: #111111; --bg-panel: #151515; --bg-surface: #262625; --bg-input: #20201f;
-  --border-subtle: #232323; --border-strong: #333332; --border-focus: #4c445e;
-  --text-heading: #f0efec; --text-primary: #c7c6c3; --text-secondary: #898781; --text-tertiary: #6e6c66;
-  --blue: #6d9ccf; --ok: #5fb98a; --ok-tint: #1f2a23; --danger: #d98a82; --danger-tint: #2a2222;
-  /* 変更の記号の色（theme::WARN と同じ） */
-  --warn: #d3ae5e;
-  /* 開けるファイルの名前（theme::IDE と同じ。Mac の画面の、エディタで開くパスの色） */
-  --ide: #9083cf;
-  --send-bg: #2c2830; --send-bg-hover: #342f3a; --send-fg: #c5b9e6; --send-border: #4c445e;
-  --grad: linear-gradient(90deg, #d4835c, #9083cf 55%, #6d9ccf);
+  /* 色・角丸・動きの時間は、デザインシステム（docs/design/system/tokens.css）と同じ値（remote_server.rs のテストが見比べる） */
+  --bg-chrome: #111111; --bg-panel: #151515; --bg-surface: #262625; --bg-input: #20201f; --bg-hover: #1e1e1d;
+  --border-subtle: #2b2b2b; --border-strong: #454544; --border-focus: #4c445e;
+  /* --text-tertiary は無効の字と飾りだけ。読む字の補足は --text-secondary */
+  --text-heading: #f0efec; --text-primary: #c7c6c3; --text-secondary: #939089; --text-tertiary: #6e6c66;
+  --blue: #6d9ccf; --ok: #5fb98a; --ok-tint: #1f2a23; --danger: #d98a82; --danger-tint: #2a2222; --danger-a40: #d98a8266;
+  --agent: #d4835c; --mention: #f2e26b; --mention-a20: #f2e26b33; --blue-a14: #6d9ccf24;
+  /* 変更の記号と、人の対応待ちの色（theme::WARN と同じ） */
+  --warn: #d3ae5e; --warn-a12: #d3ae5e1f;
+  /* 選択の色と、開けるファイルの名前（theme::IDE と同じ。Mac の画面の、エディタで開くパスの色） */
+  --ide: #9083cf; --ide-a16: #9083cf29; --ide-a40: #9083cf66;
+  --send-bg: #2c2830; --send-fg: #c5b9e6; --send-border: #4c445e;
+  --code-inline-fg: #e8912d; --white-a04: #ffffff0a; --white-a08: #ffffff14; --scrim: #00000080;
+  --shadow-float: 0 8px 24px #00000066;
+  --r-xs: 4px; --r-sm: 6px; --r-md: 8px; --r-full: 999px;
+  /* 動き: 押したときの地・色の変化・メニューと見出しの出入り・画面と下からのメニューの出入り。消えるときは 2 割短く、ease-in */
+  --dur-instant: 80ms; --dur-fast: 120ms; --dur-base: 180ms; --dur-slow: 260ms;
+  --ease-out: cubic-bezier(0.2, 0, 0, 1); --ease-in: cubic-bezier(0.4, 0, 1, 1);
   /* Mac の画面と同じ Lato と Noto Sans JP（待ち受けが配る。日本語の読み込みの決まりは noto.css）。無い字は端末の書体 */
   --font-ui: Lato, 'Noto Sans JP', -apple-system, BlinkMacSystemFont, 'Hiragino Sans', 'Hiragino Kaku Gothic ProN', sans-serif;
   --font-mono: ui-monospace, Menlo, 'Noto Sans JP', monospace;
 }
 * { box-sizing: border-box; }
 html, body { background: var(--bg-chrome); }
-body { margin: 0; color: var(--text-primary); font: 15px/1.6 var(--font-ui); -webkit-text-size-adjust: 100%;
-  padding: max(24px, env(safe-area-inset-top)) max(18px, env(safe-area-inset-right)) max(32px, env(safe-area-inset-bottom)) max(18px, env(safe-area-inset-left)); }
+body { margin: 0; color: var(--text-primary); font: 15px/22px var(--font-ui); -webkit-text-size-adjust: 100%;
+  padding: max(24px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) max(32px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left)); }
 main { max-width: 440px; margin: 0 auto; }
 [hidden] { display: none !important; }
-.brand { display: flex; align-items: center; gap: 12px; margin: 8px 2px 22px; }
-.brand img { border-radius: 10px; }
-.brand-name { color: var(--text-heading); font-size: 19px; font-weight: 600; letter-spacing: 0.01em; }
+.brand { display: flex; align-items: center; gap: 12px; margin: 8px 2px 20px; }
+.brand img { border-radius: var(--r-md); }
+.brand-name { color: var(--text-heading); font-size: 18px; font-weight: 700; letter-spacing: 0.01em; }
 .brand-sub { color: var(--text-secondary); font-size: 13px; }
-.card { position: relative; background: var(--bg-panel); border: 1px solid var(--border-subtle); border-radius: 14px; padding: 20px 18px 18px; overflow: hidden; }
-.card::before { content: ''; position: absolute; inset: 0 0 auto; height: 2px; background: var(--grad); opacity: 0.8; }
-h2 { margin: 0 0 6px; color: var(--text-heading); font-size: 17px; font-weight: 600; }
-.lead { margin: 0 0 16px; color: var(--text-secondary); font-size: 14px; }
-label { display: block; margin: 0 0 14px; }
-label span { display: block; margin-bottom: 6px; color: var(--text-secondary); font-size: 13px; }
-input { width: 100%; padding: 11px 12px; font: inherit; color: var(--text-heading); background: var(--bg-input); border: 1px solid var(--border-strong); border-radius: 10px; outline: none; }
+.card { position: relative; background: var(--bg-surface); border: 1px solid var(--border-strong); border-radius: var(--r-md); padding: 16px; overflow: hidden; }
+h2 { margin: 0 0 8px; color: var(--text-heading); font-size: 15px; font-weight: 700; }
+.lead { margin: 0 0 16px; color: var(--text-secondary); }
+label { display: block; margin: 0 0 12px; }
+label span { display: block; margin-bottom: 8px; color: var(--text-secondary); font-size: 13px; }
+/* 入力欄の字は 16px（iPhone は、これより小さい欄に入ると画面を拡大する） */
+input { width: 100%; min-height: 44px; padding: 8px 12px; color: var(--text-heading); background: var(--bg-input); border: 1px solid var(--border-strong); border-radius: var(--r-sm); outline: none; font: 16px/24px var(--font-ui); }
 input:focus { border-color: var(--border-focus); }
-input::placeholder { color: var(--text-tertiary); }
-.code-input { font: 22px/1.3 var(--font-mono); letter-spacing: 0.3em; text-align: center; }
+input::placeholder { color: var(--text-secondary); }
+.code-input { font: 22px/30px var(--font-mono); letter-spacing: 0.3em; text-align: center; }
 button { font: inherit; cursor: pointer; -webkit-tap-highlight-color: transparent; }
-.primary { display: block; width: 100%; min-height: 48px; margin-top: 4px; padding: 12px 16px; color: var(--send-fg); background: var(--send-bg); border: 1px solid var(--send-border); border-radius: 12px; font-size: 16px; font-weight: 600; }
-.primary:active:not(:disabled) { background: var(--send-bg-hover); }
-.primary:disabled { color: var(--text-tertiary); background: var(--bg-surface); border-color: var(--border-strong); cursor: default; }
+button:focus-visible { outline: 2px solid var(--ide); outline-offset: 2px; }
+.primary { display: block; width: 100%; min-height: 44px; margin-top: 4px; padding: 8px 16px; color: var(--send-fg); background: var(--send-bg); border: 1px solid var(--send-border); border-radius: var(--r-sm); font-size: 15px; font-weight: 700; }
+.primary:active:not(:disabled) { background: linear-gradient(var(--ide-a16), var(--ide-a16)) var(--send-bg); }
+.primary:disabled { opacity: 0.4; cursor: default; }
 .steps { margin: 0; padding: 0; list-style: none; counter-reset: step; }
 .steps li { position: relative; min-height: 28px; margin: 0 0 12px; padding-left: 40px; color: var(--text-primary); counter-increment: step; }
 .steps li::before { content: counter(step); position: absolute; left: 0; top: -1px; width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center;
-  color: var(--send-fg); background: var(--send-bg); border: 1px solid var(--send-border); font-size: 13px; font-weight: 600; }
-.number { margin: 14px 0 16px; padding: 16px 8px; color: var(--text-heading); background: var(--bg-input); border: 1px solid var(--border-strong); border-radius: 12px;
-  font: 600 40px/1.2 var(--font-mono); letter-spacing: 0.22em; text-align: center; }
-.waiting { display: flex; align-items: center; gap: 10px; margin: 0; color: var(--text-secondary); font-size: 14px; }
-.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--blue); animation: pulse 1.4s ease-in-out infinite; }
+  color: var(--send-fg); background: var(--send-bg); border: 1px solid var(--send-border); font-size: 13px; font-weight: 700; }
+.number { margin: 12px 0 16px; padding: 16px 8px; color: var(--text-heading); background: var(--bg-input); border: 1px solid var(--border-strong); border-radius: var(--r-md);
+  font: 700 40px/48px var(--font-mono); letter-spacing: 0.22em; text-align: center; }
+.waiting { display: flex; align-items: center; gap: 8px; margin: 0; color: var(--text-secondary); font-size: 13px; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--blue); animation: pulse 1.6s linear infinite; }
 @keyframes pulse { 0%, 100% { opacity: 0.25; } 50% { opacity: 1; } }
 .done-title::before { content: '✓'; margin-right: 8px; color: var(--ok); }
-.notice, .error { margin: 14px 0 0; padding: 11px 13px; border-radius: 10px; font-size: 14px; }
+.notice, .error { margin: 12px 0 0; padding: 12px; border-radius: var(--r-md); font-size: 13px; }
 .notice { color: var(--ok); background: var(--ok-tint); }
 .error { color: var(--danger); background: var(--danger-tint); }
-.status { min-height: 1.6em; margin: 12px 2px 0; color: var(--text-secondary); font-size: 14px; }
+.status { min-height: 1.6em; margin: 12px 2px 0; color: var(--text-secondary); font-size: 13px; }
 .status:empty { display: none; }
-.links { margin-top: 18px; text-align: center; }
-.link { padding: 8px; color: var(--text-secondary); background: none; border: none; font-size: 14px; text-decoration: underline; text-underline-offset: 3px; }
+.links { margin-top: 16px; text-align: center; }
+.link { padding: 8px; color: var(--text-secondary); background: none; border: none; font-size: 13px; text-decoration: underline; text-underline-offset: 3px; }

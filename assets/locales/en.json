@@ -1287,7 +1287,6 @@
   "remote_app_quote_lost": "The quoted message wasn't found, so the quote was removed. Choose it again.",
   "remote_app_logout": "Log out",
   "remote_app_omitted": "{n} earlier items are on the Mac",
-  "remote_app_tools": "Tools",
   "remote_app_tool_open": "Open file",
   "remote_app_tool_diff": "Diff",
   "remote_app_tool_detail": "Input and result",

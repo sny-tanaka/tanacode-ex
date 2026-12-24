@@ -272,10 +272,15 @@
   if (!history.state || !Number.isInteger(history.state.i)) history.replaceState({ i: place, trail: [] }, '');
   // 開いて来た道（戻るボタンで戻る先。会話・場所を移るごとに、前にいた所の URL を足す。同じ会話の中の画面の行き来では変えない）
   const trailNow = () => (history.state && Array.isArray(history.state.trail) ? history.state.trail : []);
-  // stay: 履歴を増やさずに、今の URL を替える
-  const go = (params, trail = null, stay = false) => {
+  // stay: 履歴を増やさずに、今の URL を替える。way: 画面の動き（'forward' は開く、'back' は戻る、空なら動かさない）
+  const go = (params, trail = null, stay = false, way = 'forward') => {
     const hash = new URLSearchParams(params).toString();
+    // 続けて押した 2 回目で、同じ画面を 2 つ重ねない
+    if (landSlide() && hash === location.hash.slice(1)) return;
     if (!leaving(hash)) return;
+    slide(stay ? '' : way, () => move(hash, params, trail, stay));
+  };
+  const move = (hash, params, trail, stay) => {
     const from = route();
     const moved = (params.a || null) !== from.get('a');
     const next = trail || (moved ? [...trailNow(), from.has('a') ? `a=${encodeURIComponent(from.get('a'))}` : from.toString()].slice(-20) : trailNow());
@@ -284,6 +289,52 @@
     history[stay ? 'replaceState' : 'pushState']({ i: place, trail: next }, '', hash ? `#${hash}` : location.pathname);
     routed();
   };
+  // ---- 画面の動き ----
+  // 開くと右から重なり、戻ると右へ抜ける（形と時間は app.css の「動き」）。前の画面の絵を残せるブラウザ（iOS 18 から）では
+  // View Transitions で両方を動かし、無ければ新しい画面をふわっと出す。下のタブの切り替え・ブラウザの戻ると進む（iPhone は、端から
+  // なぞる間に自分で画面を動かすので、重ねない）・「視差効果を減らす」では動かさない
+  const still = window.matchMedia('(prefers-reduced-motion: reduce)');
+  const motion = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  const timing = () => ({ duration: parseFloat(motion('--dur-slow')), easing: motion('--ease-out') });
+  // 開く物が届くのを、動かし始める前に待つ長さ（届かなければ、空のまま動かす）
+  const SLIDE_WAIT_MS = 120;
+  // まだ替えていない画面の替え方（前の画面の絵を撮り終わるまでの間だけある）と、開いた物が出たら呼ぶ口
+  let sliding = null;
+  let onFilled = null;
+  // 待っている替え方があれば、すぐに替える。替えたか
+  function landSlide() {
+    if (!sliding) return false;
+    const change = sliding;
+    sliding = null;
+    change();
+    return true;
+  }
+  const filled = () => (opened() && !inPanel() ? Boolean(conversation) || missing : $('view').hasChildNodes());
+  function slide(way, change) {
+    if (!way || still.matches || document.visibilityState !== 'visible') return change();
+    if (!document.startViewTransition) {
+      change();
+      // 横へ動かすと、ページが横へ伸びて、画面に留めた入力欄とタブがずれるので、薄い所から出すだけにする
+      const fade = () => $('view').animate([{ opacity: 0 }, { opacity: 1 }], timing());
+      onFilled = null;
+      if (filled()) fade();
+      else onFilled = fade;
+      return undefined;
+    }
+    const page = document.documentElement;
+    sliding = change;
+    page.dataset.slide = way;
+    const moving = document.startViewTransition(() => {
+      landSlide();
+      if (filled()) return undefined;
+      return new Promise((resolve) => { onFilled = resolve; setTimeout(resolve, SLIDE_WAIT_MS); });
+    });
+    page.sliding = moving;
+    const done = () => { if (page.sliding === moving) delete page.dataset.slide; };
+    moving.ready.catch(() => {});
+    return moving.finished.then(done, done);
+  }
+
   // 上から読む画面の、前に見ていた所（URL ごと）と、これから戻す所（中身が届いて描いたら戻す）
   const scrolls = new Map();
   let comeBack = null;
@@ -380,21 +431,31 @@
   const FOLDED_KEY = 'tanacode-ex-folded';
   const foldedNow = () => { try { return JSON.parse(localStorage.getItem(FOLDED_KEY)) || []; } catch { return []; } };
   function section(view, id, lead, title, rows) {
-    const folded = foldedNow().includes(id);
-    const head = button(`section-head${folded ? ' folded' : ''}`, undefined, () => {
+    // 開け閉めは組み名だけを替え、行の高さは app.css の .fold が動かす（描き直すと動きが途切れる）
+    const show = (folded) => {
+      head.classList.toggle('folded', folded);
+      head.setAttribute('aria-expanded', String(!folded));
+    };
+    const head = button('section-head', undefined, () => {
+      const folded = !head.classList.contains('folded');
       const next = foldedNow().filter((other) => other !== id);
-      try { localStorage.setItem(FOLDED_KEY, JSON.stringify(folded ? next : [...next, id])); } catch { /* 使えない */ }
-      render();
+      try { localStorage.setItem(FOLDED_KEY, JSON.stringify(folded ? [...next, id] : next)); } catch { /* 使えない */ }
+      show(folded);
     });
-    head.setAttribute('aria-expanded', String(!folded));
+    show(foldedNow().includes(id));
     const mark = el('span', 'section-mark');
     mark.append(icon('chevron'));
     head.append(icon(lead), el('span', 'section-name', title), mark);
     view.append(head);
     // 畳んでいても、未読のある行は残す（Slack と同じ）
-    const shown = folded ? rows.filter(({ node }) => node.classList.contains('strong')) : rows;
     const box = el('div', 'rows');
-    box.append(...shown.map(({ node }) => node));
+    box.append(...rows.map(({ node }) => {
+      if (node.classList.contains('strong')) return node;
+      const fold = el('div', 'fold');
+      fold.append(el('div'));
+      fold.firstChild.append(node);
+      return fold;
+    }));
     view.append(box);
   }
 
@@ -426,8 +487,9 @@
   }
 
   // ホームの上に横に並ぶ、集めた一覧への入口
-  function quick(name, title, note, strong, to) {
-    const node = el('a', `quick${strong ? ' strong' : ''}`);
+  // waiting: 答えを待つ物がある（対応待ちの色）
+  function quick(name, title, note, strong, to, waiting = false) {
+    const node = el('a', `quick${strong ? ' strong' : ''}${waiting ? ' awaits' : ''}`);
     node.href = `#${new URLSearchParams(to)}`;
     node.addEventListener('click', (event) => { event.preventDefault(); go(to); });
     node.append(icon(name), el('span', 'quick-name', title), el('span', 'quick-note', note));
@@ -443,7 +505,7 @@
     const cards = el('div', 'quicks');
     cards.append(
       quick('thread', M.threads, fresh ? M.quick_new : M.quick_none, fresh, { a: 'view:threads' }),
-      quick('warning', M.inbox_kind_await, some(awaits), awaits > 0, { a: 'view:inbox' }),
+      quick('warning', M.inbox_kind_await, some(awaits), awaits > 0, { a: 'view:inbox' }, awaits > 0),
       quick('bookmark', M.saved_kind, some(later), false, { a: 'view:later' }),
     );
     view.append(cards);
@@ -549,7 +611,7 @@
       badge.hidden = !mark;
       // チャンネルは点だけ、ほかは数
       badge.textContent = typeof mark === 'number' && mark ? String(Math.min(mark, 99)) : '';
-      badge.classList.toggle('dot', mark === true);
+      badge.classList.toggle('some', mark === true);
       badge.classList.toggle('warn', id === 'inbox' && awaits > 0);
       const label = TAB_NAMES[id];
       node.setAttribute('aria-label', mark ? `${label}（${mark === true ? M.unread : mark}）` : label);
@@ -738,9 +800,12 @@
     drawComposer();
     return null;
   }
+  // 付けたスタンプ { row, name }。Mac から届いて描くときに 1 度だけ弾ませる
+  let popping = null;
   const react = (entry, name) => {
     const mine = (entry.stamps || []).some((stamp) => stamp.name === name && stamp.mine);
-    return postCall('react', { post: entry.row, stamp: name, on: !mine });
+    popping = mine ? null : { row: entry.row, name };
+    return postCall('react', { post: entry.row, stamp: name, on: !mine }).then((done) => { if (!done) popping = null; });
   };
 
   // 投稿に付いた、答えを待つカード・答えたカード・記録
@@ -763,7 +828,7 @@
     }
     const node = el('div', `card-done${card.declined ? ' declined' : ''}`);
     const head = el('div', 'card-done-head');
-    head.append(icon(card.state === 'log' ? 'crown' : card.declined ? 'close' : 'check'), el('span', '', card.title));
+    head.append(icon(card.state === 'log' ? 'crown' : card.declined ? 'error_circle' : 'check_circle'), el('span', '', card.title));
     node.append(head);
     if (card.text) node.append(el('div', 'card-done-text', card.text));
     for (const row of card.rows || []) node.append(el('div', 'card-done-row', row));
@@ -818,6 +883,10 @@
       const row = el('div', 'stamps');
       for (const stamp of entry.stamps) {
         const chip = button(stamp.mine ? 'stamp-chip mine' : 'stamp-chip', undefined, (event) => { markTap(event); react(entry, stamp.name); });
+        if (stamp.mine && popping && popping.row === entry.row && popping.name === stamp.name) {
+          chip.classList.add('pop');
+          popping = null;
+        }
         chip.setAttribute('aria-pressed', String(stamp.mine));
         chip.setAttribute('aria-label', `${stamp.name} ${stamp.count}（${stamp.by}）`);
         chip.append(stampMark(stamp.name), el('span', '', String(stamp.count)));
@@ -975,8 +1044,11 @@
         const node = el('details', 'tools');
         node.open = openTools.has(index);
         node.addEventListener('toggle', () => { if (node.open) openTools.add(index); else openTools.delete(index); });
-        node.append(el('summary', '', `${M.tools} ${entry.count}`));
-        for (const row of entry.rows) node.append(toolRow(row));
+        const head = el('summary');
+        head.append(icon('chevron'), el('span', '', M.operations.replace('{n}', entry.count)));
+        const rows = el('div', 'tools-rows');
+        rows.append(...entry.rows.map(toolRow));
+        node.append(head, rows);
         return node;
       }
       default: return el('div');
@@ -1058,15 +1130,21 @@
     loadToolDetail(key, state, shown);
   }
 
+  // 答えを待つカードの見出し: 種類のアイコンと題、下の段に脈打つ点と「返事を待っています」（Mac のカードと同じ）
+  function askHead(name, title) {
+    const head = el('div', 'ask-head');
+    head.append(icon(name), el('h2', '', title), el('span', 'ask-dot'), el('span', 'ask-state', M.card_waiting));
+    return head;
+  }
   function permissionCard(p, reply) {
     const card = el('section', 'card ask');
-    card.append(el('h2', '', p.title), el('div', 'ask-agent', p.agent));
+    card.append(askHead('lock', p.title), el('div', 'ask-agent', p.agent));
     if (p.description) card.append(el('p', 'lead', p.description));
     card.append(el('pre', 'ask-body', p.body));
     const row = el('div', 'actions');
-    row.append(button('primary', M.allow, () => reply('allow')));
-    if (p.session) row.append(button('secondary', p.session, () => reply('session')));
-    row.append(button('secondary danger', M.deny, () => reply('deny')));
+    row.append(iconButton('primary', 'check', M.allow, () => reply('allow')));
+    if (p.session) row.append(iconButton('secondary', 'check', p.session, () => reply('session')));
+    row.append(iconButton('secondary quiet', 'close', M.deny, () => reply('deny')));
     card.append(row);
     return card;
   }
@@ -1080,9 +1158,9 @@
   // answers は今の答えかけ（draftOf）。答えた・取り消したら捨てるので、同じ質問がまた届くと新しい答えかけでカードを作り直す
   function questionCard(q, answers, reply) {
     const card = el('section', 'card ask');
-    card.append(el('h2', '', M.question), el('div', 'ask-agent', q.agent));
+    card.append(askHead('question', M.question), el('div', 'ask-agent', q.agent));
     const row = el('div', 'actions');
-    const submit = button('primary', M.question_send, () => {
+    const submit = iconButton('primary', 'send', M.question_send, () => {
       reply(answers);
       drafts.delete(q.id);
     });
@@ -1110,7 +1188,7 @@
       card.append(block);
     });
     update();
-    row.append(submit, button('secondary', M.question_cancel, () => {
+    row.append(submit, iconButton('secondary quiet', 'close', M.question_cancel, () => {
       reply(null);
       drafts.delete(q.id);
     }));
@@ -1169,7 +1247,7 @@
     const input = el('textarea', 'request');
     input.rows = 1;
     input.value = composing.get(c.key) || '';
-    const submit = iconButton('primary', 'send', M.send, (event) => {
+    const submit = iconButton('tool-button send', 'send', M.send, (event) => {
       if (!sendable(conversation)) return;
       markTap(event);
       if (editing) return saveEdit();
@@ -1509,7 +1587,7 @@
 
   // 「続ける」の帯（Mac の入力欄の上の帯と同じ）
   function offerCard(c) {
-    const card = el('section', 'card ask offer');
+    const card = el('section', 'card offer');
     const row = el('div', 'offer-actions');
     const keep = iconButton('secondary', 'close', M.interrupted_offer_dismiss, (event) => { markTap(event); answerOffer(c, false); });
     const resume = iconButton('secondary chosen', 'play', M.interrupted_offer_resume, (event) => { markTap(event); answerOffer(c, true); });
@@ -1940,7 +2018,7 @@
     // 続けて押しても、もう一度光らせる
     void node.offsetWidth;
     node.classList.add('flash');
-    node.addEventListener('animationend', () => node.classList.remove('flash'), { once: true });
+    node.addEventListener('animationend', (event) => { if (event.target === node) node.classList.remove('flash'); });
     // 読み上げも、飛んだ先から続ける
     node.tabIndex = -1;
     return node.focus({ preventScroll: true });
@@ -2093,6 +2171,7 @@
     };
     const sheet = isPosts(key);
     $('row-menu').classList.toggle('sheet', sheet);
+    $('row-cover').classList.toggle('dim', sheet);
     let first;
     if (sheet) {
       const rows = postMenu(key, found.entry, line);
@@ -2572,6 +2651,9 @@
   // 名前で前の要素を探す（前の行が抜けて位置がずれても、選んでいる字と押している行が替わらない）
   function patchItems(c) {
     const next = new Map();
+    const seenItems = shell.filled ? [...shell.entries].map(([at, { entry }]) => ({ at, row: entry.row })) : null;
+    const risen = Chat.arrived(seenItems, c.items.map(({ row, kind }, index) => ({ at: c.omitted + index, row, kind })));
+    shell.filled = true;
     const named = new Map([...shell.entries.values()].filter(({ entry }) => entry.row).map((prev) => [prev.entry.row, prev]));
     const kept = new Set(c.items.map((entry) => named.get(entry.row)).filter(Boolean));
     const nodes = c.items.map((entry, index) => {
@@ -2592,6 +2674,8 @@
       if (node === cursor) cursor = cursor.nextSibling;
       else shell.items.insertBefore(node, cursor);
     }
+    // 送った文と届いた返信は、下からふわっと出す（開いたとき・前の投稿を読み足したとき・一度にたくさん届いたときは動かさない）
+    if (!still.matches && c.kind !== 'view') for (const at of risen) nodes[at].animate([{ opacity: 0, transform: 'translateY(8px)' }, { opacity: 1, transform: 'none' }], timing());
     roveRows();
     // メニューの行が会話から無くなったら閉じる
     if (rowMenu && !rowNamed(rowMenu.row)) closeRowMenu(true);
@@ -3158,7 +3242,8 @@
         count += 1;
         const li = el('li');
         const row = button(tab.current ? 'entry current' : 'entry', undefined, () => go({ a: web.key, w: group.owner, x: tab.target }));
-        row.append(icon('globe'), el('span', 'entry-name', tab.title || tab.url), el('span', 'entry-dir', tab.url));
+        row.append(icon('globe'), el('span', 'entry-name', tab.title || tab.url));
+        if (tab.title) row.append(el('span', 'entry-dir', tab.url));
         li.append(row);
         ul.append(li);
       }
@@ -3200,7 +3285,7 @@
     url.addEventListener('input', () => { web.url = url.value; });
     const openUrl = () => { if (url.value.trim()) { navigateMirror('open', url.value.trim()); web.url = ''; } };
     url.addEventListener('keydown', (event) => { if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); openUrl(); } });
-    row.append(url, iconButton('tool-button primary-tool', 'send', M.browser_open, openUrl));
+    row.append(url, iconButton('tool-button', 'globe', M.browser_open, openUrl));
     view.append(row);
     if (web.stopped) {
       view.append(el('p', 'lead', M.browser_stopped));
@@ -3270,7 +3355,7 @@
       text.value = '';
     };
     text.addEventListener('keydown', (event) => { if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); sendText(); } });
-    textRow.append(text, iconButton('tool-button primary-tool', 'send', M.terminal_send, sendText));
+    textRow.append(text, iconButton('tool-button', 'send', M.terminal_send, sendText));
     view.append(textRow);
   }
 
@@ -3534,7 +3619,7 @@
     input.setAttribute('autocorrect', 'off');
     input.addEventListener('input', () => { term.input = input.value; });
     input.addEventListener('keydown', (event) => { if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); typeLine(); } });
-    row.append(input, iconButton('tool-button primary-tool', 'send', M.terminal_send, typeLine));
+    row.append(input, iconButton('tool-button', 'send', M.terminal_send, typeLine));
     view.append(row);
     const enter = el('label', 'check-row');
     const check = el('input', 'term-enter');
@@ -3780,7 +3865,7 @@
     }
     view.append(bar);
     if (scm.picking) renderBranchPicker(view);
-    if (scm.note) view.append(el('p', 'notice danger-note', scm.note));
+    if (scm.note) view.append(el('p', 'danger-note', scm.note));
     // コミット
     const box = el('div', 'composer-inline');
     const message = el('textarea', 'commit-message');
@@ -3952,6 +4037,10 @@
       land();
       settled();
     }
+    if (onFilled && filled()) {
+      onFilled();
+      onFilled = null;
+    }
   }
 
   // ---- 上のバー ----
@@ -4118,6 +4207,7 @@
   let undoing = false;
   window.addEventListener('popstate', (event) => {
     if (undoing) { undoing = false; return; }
+    sliding = onFilled = null;
     const to = event.state && Number.isInteger(event.state.i) ? event.state.i : null;
     if (!leaving(location.hash)) {
       undoing = true;
@@ -4257,22 +4347,23 @@
 
   $('back').append(icon('back'));
   $('back').setAttribute('aria-label', M.back);
+  const back = (params, trail = null) => go(params, trail, false, 'back');
   $('back').addEventListener('click', () => {
     const params = route();
     const key = params.get('a');
-    if (params.has('w')) go(params.get('w') ? { a: key, w: '' } : { a: key });
-    else if (params.has('t')) go(params.get('t') ? { a: key, t: '' } : { a: key });
-    else if (params.has('g')) go(params.has('p') ? { a: key, g: '' } : { a: key });
-    else if (params.has('f')) go({ a: key, d: parentOf(params.get('f')) });
-    else if (params.has('d')) go(params.get('d') ? { a: key, d: parentOf(params.get('d')) } : { a: key });
-    else if (params.has('i')) go({ a: key });
+    if (params.has('w')) back(params.get('w') ? { a: key, w: '' } : { a: key });
+    else if (params.has('t')) back(params.get('t') ? { a: key, t: '' } : { a: key });
+    else if (params.has('g')) back(params.has('p') ? { a: key, g: '' } : { a: key });
+    else if (params.has('f')) back({ a: key, d: parentOf(params.get('f')) });
+    else if (params.has('d')) back(params.get('d') ? { a: key, d: parentOf(params.get('d')) } : { a: key });
+    else if (params.has('i')) back({ a: key });
     else goBack(key);
   });
   // 会話・場所から、開いて来た所へ戻る。来た道が分からなければ（通知から開いたなど）、スレッドはそのチャンネル、ほかはホームへ
   function goBack(key) {
     const trail = trailNow();
-    if (trail.length) return go(Object.fromEntries(new URLSearchParams(trail[trail.length - 1])), trail.slice(0, -1));
-    return go(key && key.startsWith('thread:') ? { a: `channel:${key.split(':')[1]}` } : {}, []);
+    if (trail.length) return back(Object.fromEntries(new URLSearchParams(trail[trail.length - 1])), trail.slice(0, -1));
+    return back(key && key.startsWith('thread:') ? { a: `channel:${key.split(':')[1]}` } : {}, []);
   }
   for (const [id, to] of TABS) {
     const node = $(`tab-${id}`);
@@ -4281,7 +4372,7 @@
     node.append(icon({ channels: 'hash', agents: 'chat', inbox: 'at', search: 'search' }[id]), el('span', 'tab-name', TAB_NAMES[id]), mark);
     // 今のタブをもう一度押したら、一番上へ
     node.addEventListener('click', () => {
-      if (!atRoot() || tabOf(route()) !== id) return go(to, []);
+      if (!atRoot() || tabOf(route()) !== id) return go(to, [], false, '');
       window.scrollTo(0, 0);
       if (id === 'search') searchBox.focus();
       return undefined;

@@ -195,6 +195,19 @@ const Chat = (() => {
     });
   }
 
+  // 会話を描き直したとき、下に新しく足された件の番号（ふわっと出す物）。before は前に出していた件 { at: 会話の中の位置, row }、after は今の
+  // 件 { at, row, kind }。開いたばかり（before が null）・上に読み足した件・一度に RISE_MAX より多く届いた物（つなぎ直しなど）は動かさない
+  const RISE_MAX = 3;
+  const RISING = ['post', 'user', 'assistant', 'mention', 'files'];
+  function arrived(before, after) {
+    if (!before) return [];
+    const names = new Set(before.map(({ row }) => row).filter(Boolean));
+    const end = Math.max(-1, ...before.map(({ at }) => at));
+    const last = after.findLastIndex(({ at, row }) => at <= end || names.has(row));
+    const fresh = after.map((entry, index) => ({ entry, index })).filter(({ entry, index }) => index > last && RISING.includes(entry.kind));
+    return fresh.length > RISE_MAX || (last < 0 && before.length) ? [] : fresh.map(({ index }) => index);
+  }
+
   // ---- メンションの候補 ----
   // 欄の文 text の、キャレット caret の前が書きかけの `@名前` なら { from: `@` の位置, partial }
   function partial(text, caret) {
@@ -220,5 +233,5 @@ const Chat = (() => {
     return { text: head + text.slice(caret).replace(/^ /, ''), caret: head.length };
   }
 
-  return { inline, blocks, arrange, arrangeDirect, partial, matches, mention };
+  return { inline, blocks, arrange, arrangeDirect, arrived, partial, matches, mention };
 })();

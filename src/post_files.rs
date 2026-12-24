@@ -343,7 +343,7 @@ mod tests {
             hit
         };
         let settle = || {
-            let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let limit = std::time::Instant::now() + crate::test_wait::LIMIT;
             loop {
                 store.borrow_mut().poll(&ctx, || None);
                 if store.borrow().idle() {

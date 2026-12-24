@@ -319,7 +319,7 @@ mod tests {
             .trim()
             .parse()
             .unwrap();
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let until = std::time::Instant::now() + crate::test_wait::LIMIT;
         let mut stopped = 0;
         while stopped == 0 && std::time::Instant::now() < until {
             std::thread::sleep(std::time::Duration::from_millis(50));
@@ -335,7 +335,7 @@ mod tests {
             stopped = reap(&record);
         }
         assert_eq!(stopped, 1);
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let until = std::time::Instant::now() + crate::test_wait::LIMIT;
         // SAFETY: kill は引数の値を読むだけ。合図 0 は、まだあるかを確かめるだけ。
         while unsafe { libc::kill(sleep, 0) == 0 } {
             assert!(

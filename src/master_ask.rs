@@ -1739,7 +1739,7 @@ mod tests {
         assert_eq!(outcome, Outcome::Human(Fallback::MasterBusy));
         // 何度も届け直したうえで、全体の待ち時間のうちに諦める。
         assert!(master.tried.load(Ordering::SeqCst) > 1);
-        assert!(started.elapsed() < SHORT + Duration::from_secs(1));
+        assert!(started.elapsed() < crate::test_wait::LIMIT);
         assert!(desk.waiting().is_empty());
         assert!(!desk.has_undelivered());
     }

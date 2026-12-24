@@ -1345,7 +1345,8 @@ mod tests {
     }
 
     /// スマホからの発言で始まったターンを、印が置かれるまで終えない CLI のふり。終えたら、依頼（標準入力の 1 行）を
-    /// 読んで、依頼のターンの行を出す。
+    /// 読んで、依頼のターンの行を出す。最後の `sleep` は、シェルを置き換えて動かす（子のままだと、シェルを止めても `sleep` が
+    /// 標準出力を持ち続け、読み手が終わらない。bash は最後の命令を自分で置き換えるが、Linux の sh（dash）は置き換えない）。
     #[cfg(unix)]
     fn phone_cli(release: &std::path::Path) -> tokio::process::Child {
         let script = format!(
@@ -1354,7 +1355,7 @@ while [ ! -f '{}' ]; do sleep 0.02; done
 printf '%s\n' '{{"type":"result","subtype":"success","result":"スマホへの答え"}}'
 read request
 printf '%s\n' '{{"type":"result","subtype":"success","result":"依頼の答え"}}'
-sleep 30"#,
+exec sleep 30"#,
             release.display()
         );
         tokio::process::Command::new("sh")

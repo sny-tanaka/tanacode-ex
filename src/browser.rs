@@ -8334,7 +8334,7 @@ pub(crate) mod tests {
             )
             .await
             .unwrap();
-            for _ in 0..100 {
+            for _ in crate::test_wait::tries() {
                 if browsers.user_note().is_some() {
                     break;
                 }
@@ -8790,7 +8790,7 @@ pub(crate) mod tests {
                 )
                 .await;
             let mut listed = Vec::new();
-            for _ in 0..100 {
+            for _ in crate::test_wait::tries() {
                 listed = browsers.mirror_tabs("a").await;
                 if listed.first().is_some_and(|tab| !tab.title.is_empty()) {
                     break;
@@ -8905,9 +8905,9 @@ pub(crate) mod tests {
         rt.block_on(take_opened_settled(browsers))
     }
 
-    /// 裏で動く頼みが終わるまで待つ（`done` が真になるまで、長くて 2 秒）。
+    /// 裏で動く頼みが終わるまで待つ（`done` が真になるまで）。
     async fn wait_until(mut done: impl AsyncFnMut() -> bool) {
-        for _ in 0..200 {
+        for _ in crate::test_wait::tries() {
             if done().await {
                 return;
             }
@@ -9123,7 +9123,7 @@ pub(crate) mod tests {
                 .watched_target()
                 .is_some_and(|target| !target.is_empty())
         );
-        let followed = (0..100).any(|_| {
+        let followed = crate::test_wait::tries().any(|_| {
             std::thread::sleep(Duration::from_millis(10));
             browsers.url() == "http://localhost:3000/"
         });
@@ -9133,10 +9133,9 @@ pub(crate) mod tests {
             "Runtime.evaluate",
             json!({ "expression": "history.back()" }),
         );
-        std::thread::sleep(Duration::from_millis(50));
-        assert!(
+        crate::test_wait::until("頼みがタブに届く", || {
             sent(&log, "Runtime.evaluate").contains(&json!({ "expression": "history.back()" }))
-        );
+        });
         browsers.unwatch(rt.handle());
         assert_eq!(browsers.watched_target(), None);
     }
@@ -9164,7 +9163,7 @@ pub(crate) mod tests {
         );
         assert!(!browsers.watch(rt.handle(), "a", None, None));
         browsers.open_for_user(rt.handle(), "a", "example.com/");
-        let navigated = (0..200).any(|_| {
+        let navigated = crate::test_wait::tries().any(|_| {
             std::thread::sleep(Duration::from_millis(10));
             !sent(&log, "Page.navigate").is_empty()
         });

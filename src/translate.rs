@@ -885,7 +885,7 @@ mod tests {
         assert_eq!(translations.state(text), Some(&State::Loading));
         let started = Instant::now();
         while translations.state(text) == Some(&State::Loading) {
-            assert!(started.elapsed() < Duration::from_secs(5));
+            assert!(started.elapsed() < crate::test_wait::LIMIT);
             std::thread::sleep(Duration::from_millis(10));
             translations.poll();
         }
@@ -928,7 +928,7 @@ mod tests {
         let ctx = eframe::egui::Context::default();
         let started = Instant::now();
         while matches!(translations.state(text), Some(State::Loading)) {
-            assert!(started.elapsed() < Duration::from_secs(5));
+            assert!(started.elapsed() < crate::test_wait::LIMIT);
             std::thread::sleep(Duration::from_millis(10));
             translations.poll();
             translations.request(text, &ctx);
@@ -968,7 +968,7 @@ mod tests {
         // 1 つ目を訳している間に切る。
         let started = Instant::now();
         while calls.load(std::sync::atomic::Ordering::SeqCst) == 0 {
-            assert!(started.elapsed() < Duration::from_secs(5));
+            assert!(started.elapsed() < crate::test_wait::LIMIT);
             std::thread::sleep(Duration::from_millis(5));
         }
         translations.set_auto(false);
@@ -978,7 +978,7 @@ mod tests {
         open.send(()).unwrap();
         let started = Instant::now();
         while translations.cache.get(first).is_none() {
-            assert!(started.elapsed() < Duration::from_secs(5));
+            assert!(started.elapsed() < crate::test_wait::LIMIT);
             std::thread::sleep(Duration::from_millis(10));
             translations.poll();
         }

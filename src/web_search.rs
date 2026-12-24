@@ -797,7 +797,7 @@ mod tests {
     }
 
     /// 閉じ終えるのを待つ上限（合図が来ないまま止まったときに、試しを失敗にするためだけの歯止め）。
-    const CLOSE_WAIT: Duration = Duration::from_secs(5);
+    const CLOSE_WAIT: Duration = crate::test_wait::LIMIT;
 
     /// `count` 枚のページが閉じ終えるのを、閉じ終えた合図で待ちます。合図が来ないまま上限を過ぎたら、その場で失敗。
     async fn closed_soon(browser: &FakeBrowser, count: usize) {

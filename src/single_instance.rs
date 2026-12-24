@@ -255,7 +255,7 @@ mod tests {
             acquire(dir.path(), Request::Activate).unwrap(),
             Startup::Secondary
         ));
-        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        rx.recv_timeout(crate::test_wait::LIMIT).unwrap();
         assert!(activation.take());
         assert!(!activation.take(), "印は一度で下りる");
     }
@@ -395,7 +395,7 @@ mod tests {
             acquire(dir.path(), Request::Activate).unwrap(),
             Startup::Secondary
         ));
-        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        rx.recv_timeout(crate::test_wait::LIMIT).unwrap();
         assert!(activation.take());
     }
 

@@ -788,10 +788,11 @@ async fn アプリを閉じると動いている作業を孫まで止め_コマ�
         .start_monitor("a", script, None, dir.path(), None)
         .unwrap();
     // シェルが自分で終わったあとに残る、わざと切り離した常駐の物。
+    // macOS の `nohup` は、画面にログインしていないユーザー（CI 専用のユーザーなど）では起動に失敗するので使わない。
     let detached = background
         .start(
             "a",
-            "nohup sleep 1000 > /dev/null 2>&1 & echo pid $! $$",
+            "(trap '' HUP; exec sleep 1000) > /dev/null 2>&1 & echo pid $! $$",
             None,
             dir.path(),
         )

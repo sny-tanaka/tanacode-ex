@@ -19287,12 +19287,10 @@ impl TanacodeApp {
         };
         self.schedule_custom = custom;
         if let (Some(chosen), Some((at, partial))) = (events.chosen, &mention) {
-            let end = at + '@'.len_utf8() + partial.len();
-            let name = format!("@{} ", candidates[matches[chosen]].0);
-            // 後ろに空白があれば、重ねない。
-            let end = end + usize::from(input[end..].starts_with(' '));
-            input.replace_range(*at..end, &name);
-            focus_input_at(ui, input_id, input[..at + name.len()].chars().count());
+            let names: Vec<String> = candidates.iter().map(|(name, _)| name.clone()).collect();
+            let chosen = &candidates[matches[chosen]].0;
+            let cursor = channel::complete_mention(&mut input, *at, partial, chosen, &names);
+            focus_input_at(ui, input_id, cursor);
         }
         *self.post_input(is_thread) = input;
         self.attach_files(key.clone(), &events.picked_files);

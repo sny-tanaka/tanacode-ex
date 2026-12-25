@@ -8848,7 +8848,10 @@ impl TanacodeApp {
     /// 投稿の行で選んだ操作（スレッドを開く以外）を行います。
     fn post_action(&mut self, index: usize, action: PostAction, now: f64) {
         match action {
-            PostAction::OpenThread(root) => self.open_thread(root),
+            PostAction::OpenThread(root) => {
+                self.open_thread(root);
+                self.focus_shown_composer();
+            }
             // どちらの列で押したかで行き先が変わるので、列の側で受ける（`quote_action`）。
             PostAction::Quote(_) | PostAction::OpenQuoted(_) => {}
             PostAction::OpenAgent(key) => self.open_mentioned(&key),
@@ -10947,7 +10950,7 @@ impl TanacodeApp {
             .agent_index(key)
             .filter(|&index| !self.agents[index].archived)
         {
-            self.select_agent(index);
+            self.show_view(View::Agent(index));
         }
     }
 
@@ -11207,7 +11210,7 @@ impl TanacodeApp {
             }
             crate::inbox::Place::Agent(key) => {
                 if let Some(index) = self.agent_index(key) {
-                    self.select_agent(index);
+                    self.show_view(View::Agent(index));
                 }
             }
         }
@@ -11563,6 +11566,7 @@ impl TanacodeApp {
         if let Some(root) = root {
             self.open_thread(root);
         }
+        self.focus_shown_composer();
     }
 
     fn close_thread(&mut self) {
@@ -15572,7 +15576,7 @@ impl TanacodeApp {
                 }
                 NoticeTarget::Agent(key) => {
                     if let Some(index) = self.agents.iter().position(|agent| agent.key == key) {
-                        self.select_agent(index);
+                        self.show_view(View::Agent(index));
                     }
                 }
                 NoticeTarget::Remote => self.open_settings(SettingsPage::Remote),
@@ -16969,8 +16973,8 @@ impl TanacodeApp {
     /// 左の一覧で押されたもの（行・行の操作・右クリック）を行います。
     fn apply_list_action(&mut self, action: Option<ListAction>, now: f64) {
         match action {
-            Some(ListAction::SelectChannel(index)) => self.select_channel(index),
-            Some(ListAction::SelectAgent(index)) => self.select_agent(index),
+            Some(ListAction::SelectChannel(index)) => self.show_view(View::Channel(index)),
+            Some(ListAction::SelectAgent(index)) => self.show_view(View::Agent(index)),
             Some(ListAction::ArchiveChannel(index)) => self.archive_channel_with_undo(index),
             Some(ListAction::ArchiveAgent(index)) => {
                 self.archive_agent_with_undo(index, ArchiveCause::Archive);
@@ -17623,7 +17627,7 @@ impl TanacodeApp {
         let channel = self.channels[index].id.clone();
         match key {
             ComposerKey::Thread(root) => self.go_to(&channel, Some(root)),
-            _ => self.select_channel(index),
+            _ => self.show_view(View::Channel(index)),
         }
     }
 
@@ -18677,7 +18681,10 @@ impl TanacodeApp {
             line.scroll = false;
         }
         match action.and_then(|action| self.quote_action(ui, index, None, action)) {
-            Some(PostAction::OpenThread(root)) => self.open_thread(root),
+            Some(PostAction::OpenThread(root)) => {
+                self.open_thread(root);
+                self.focus_shown_composer();
+            }
             Some(action) => self.post_action(index, action, now),
             None => {}
         }
@@ -20903,6 +20910,17 @@ impl TanacodeApp {
         self.focus_composer = Some(key);
     }
 
+    /// 人が場所を移ったあと、その場所の入力欄にキーを移します（すぐ書き始められるように）。入力欄の無い場所では何もしません。
+    fn focus_shown_composer(&mut self) {
+        let key = match (self.view, &self.open_thread) {
+            (View::Channel(_), Some(root)) => ComposerKey::Thread(root.clone()),
+            (View::Channel(index), None) => ComposerKey::Channel(self.channels[index].id.clone()),
+            (View::Agent(index), _) => ComposerKey::Agent(self.agents[index].key.clone()),
+            (View::Inbox | View::Threads | View::Drafts, _) => return,
+        };
+        self.focus_composer(key);
+    }
+
     /// `focus_composer` で頼まれた欄（`key`。部品は `input_id`）なら、キーを移します。
     fn give_focus(&mut self, ui: &Ui, key: &ComposerKey, input_id: egui::Id) {
         if self.focus_composer.as_ref() != Some(key) {
@@ -21241,6 +21259,7 @@ impl TanacodeApp {
             View::Threads => self.select_threads(),
             View::Drafts => self.select_drafts(),
         }
+        self.focus_shown_composer();
     }
 
     /// 最後に選んだもの（`tab`）を、横のパネル（`side`）か広い所（`center`）に写します。
@@ -22342,7 +22361,7 @@ impl TanacodeApp {
             Some(crate::quick_switch::Target::Threads) => self.select_threads(),
             Some(crate::quick_switch::Target::Channel(id)) => {
                 if let Some(index) = self.channels.iter().position(|c| c.id == id) {
-                    self.select_channel(index);
+                    self.show_view(View::Channel(index));
                 }
             }
             Some(crate::quick_switch::Target::Thread { channel, root }) => {
@@ -22350,7 +22369,7 @@ impl TanacodeApp {
             }
             Some(crate::quick_switch::Target::Agent(key)) => {
                 if let Some(index) = self.agent_index(&key) {
-                    self.select_agent(index);
+                    self.show_view(View::Agent(index));
                 }
             }
             None => {}
@@ -48886,6 +48905,31 @@ mod tests {
             .push(ChatItem::User("端数も\n直して".to_owned()));
         agent.run_item = Some(agent.items.len() - 1);
         assert_eq!(app.current_work(1).as_deref(), Some("端数も"));
+    }
+
+    #[test]
+    fn 場所を移ると_その場所の入力欄にすぐ書ける() {
+        let dir = workspace();
+        let mut app = ollama_app(dir.path());
+        let root = app.channels[0].post(Member::User, "頼みます".to_owned(), None, vec![]);
+        let channel = app.channels[0].id.clone();
+        let mut harness = harness(app);
+        harness.run_steps(3);
+        let typed = |harness: &mut Harness<'static, TanacodeApp>, text: &str| {
+            harness.run_steps(3);
+            harness.event(egui::Event::Text(text.to_owned()));
+            harness.run_steps(2);
+        };
+        harness.state_mut().show_view(View::Agent(0));
+        typed(&mut harness, "a");
+        assert_eq!(harness.state().agents[0].input, "a");
+        harness.state_mut().show_view(View::Channel(0));
+        typed(&mut harness, "b");
+        assert_eq!(harness.state().channel_input, "b");
+        harness.state_mut().go_to(&channel, Some(root));
+        typed(&mut harness, "c");
+        assert_eq!(harness.state().thread_input, "c");
+        assert_eq!(harness.state().channel_input, "b");
     }
 
     #[test]

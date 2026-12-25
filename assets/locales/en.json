@@ -1564,6 +1564,7 @@
   "update_queue_title": "Send after the update",
   "queue_title": "Queued",
   "queue_note_busy": "These start in order when the current work ends",
+  "queue_note_step": "These reach the agent at the next break in the current work",
   "queue_note_worktree": "These start in order when node_modules are ready",
   "queue_note_stalled": "On hold because they can't start now",
   "queue_note_usage": "Waiting for usage to reset. Send another to start now",

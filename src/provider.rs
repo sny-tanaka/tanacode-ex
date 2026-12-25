@@ -1722,6 +1722,34 @@ pub(crate) fn accepts_tools(kind: ProviderKind, model: &str) -> bool {
     !(kind == ProviderKind::Gemini && gemini::image_model(model))
 }
 
+/// 作業の途中の依頼を断った接続（ID）とモデル。アプリを閉じるまで、作業の後に届ける。
+static REFUSED_STEERS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// 作業の切れ目で依頼を届けられるか。会話を毎回丸ごと送る接続だけで、ツールを使えないモデルには切れ目がありません。
+pub(crate) fn steers(connection: &str, kind: ProviderKind, model: &str) -> bool {
+    let sends_all = match kind {
+        ProviderKind::OpenAI
+        | ProviderKind::Gemini
+        | ProviderKind::Ollama
+        | ProviderKind::Compatible => true,
+        ProviderKind::Claude | ProviderKind::Codex => false,
+    };
+    sends_all
+        && accepts_tools(kind, model)
+        && !REFUSED_STEERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .any(|(id, name)| id == connection && name == model)
+}
+
+/// ツールの結果の直後の依頼を断った接続とモデルを覚えます（Mistral の API など、並びを決めている接続先がある）。
+pub(crate) fn mark_steer_refused(connection: &str, model: &str) {
+    if let Ok(mut refused) = REFUSED_STEERS.lock() {
+        refused.push((connection.to_owned(), model.to_owned()));
+    }
+}
+
 /// Provider 側の会話の ID が分かったことを画面に知らせます（`UiEvent::ProviderConversation`）。各アダプターは、CLI の
 /// 出力から ID を読めたとき（変わったときも）にこれを呼びます。会話ログを残さない起動（Claude Code の
 /// `--no-session-persistence`）では、取り込みの候補に出る会話が無いので呼びません。

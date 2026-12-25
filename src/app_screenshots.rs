@@ -718,6 +718,64 @@ fn screenshots_typical_request() {
     }
 }
 
+/// 作業の切れ目で届く依頼: 待っている・渡している（× を押せない）・届いた（会話に出る）と、スレッドの行。
+#[test]
+#[ignore]
+fn screenshots_steer() {
+    use crate::steer::{News, Place};
+    fn scene(app: &mut TanacodeApp) -> usize {
+        // 途中で届けられる接続にする。
+        for profile in &mut app.settings.connections {
+            profile.kind = ProviderKind::Compatible;
+        }
+        let queued = ["端数は切り捨てにして", "終わったら README の説明も直して"];
+        let coder = coder_conversation(app);
+        app.agents[coder].pending_permission = None;
+        app.agents[coder].steer_place = Some(Place::Conversation);
+        for text in queued {
+            app.agents[coder].input = text.to_owned();
+            app.send(0.0);
+        }
+        coder
+    }
+    fn hand_over(app: &mut TanacodeApp, coder: usize) {
+        let (answer, mut order) = oneshot::channel();
+        app.steer_news(coder, News::Next(answer));
+        assert!(order.try_recv().is_ok());
+    }
+    for (name, is_ja) in [("steer-waiting", true), ("steer-waiting-en", false)] {
+        shoot_with(name, |app, _| {
+            app.l = L10n::load(is_ja);
+            scene(app);
+        });
+    }
+    shoot_with("steer-handing", |app, _| {
+        let coder = scene(app);
+        hand_over(app, coder);
+    });
+    shoot_with("steer-arrived", |app, _| {
+        let coder = scene(app);
+        hand_over(app, coder);
+        app.steer_news(coder, News::Arrived);
+    });
+    shoot_with("steer-thread", |app, _| {
+        let coder = scene(app);
+        app.agents[coder].inbox.clear();
+        let root = post_id(app, "`src/tax.ts` を直しました");
+        let channel = app.channels[0].id.clone();
+        app.agents[coder].origin_post = Some((channel.clone(), root.clone()));
+        app.agents[coder].steer_place = Some(Place::Thread {
+            channel,
+            root: root.clone(),
+        });
+        let text = "@coder 端数は切り捨てにしてください。".to_owned();
+        app.publish(0, Member::User, text, Some(root.clone()), 0.0);
+        app.select_channel(0);
+        app.open_thread(root);
+        side(app, WorkbenchTab::Overview);
+    });
+}
+
 /// スレッドの依頼で作業中・停止を待っている・順番待ちの行。`-en` は英語。
 #[test]
 #[ignore]

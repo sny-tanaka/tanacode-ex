@@ -3658,7 +3658,8 @@
       remove.append(icon('close'));
       remove.title = M.update_queue_cancel;
       remove.setAttribute('aria-label', `${M.update_queue_cancel}: ${entry.text}`);
-      remove.disabled = back;
+      // 接続に渡した依頼は取り消せない
+      remove.disabled = back || Boolean(entry.handing);
       row.append(remove);
       card.append(row);
     }

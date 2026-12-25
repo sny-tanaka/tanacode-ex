@@ -1297,6 +1297,12 @@ struct Agent {
     last_active: u64,
     /// 動いている間に届いたメンション。今の作業が終わったら、届いた順に始めます（保存はしません）。
     inbox: VecDeque<Delivery>,
+    /// 作業の切れ目で渡し、まだ届いたと分かっていない依頼（`steer`）。保存では順番待ちの先頭に入れます。
+    handing: Option<crate::steer::Handing>,
+    /// いまの作業に途中で届けてよい依頼の場所。無ければ、どの依頼も作業の後に届けます。
+    steer_place: Option<crate::steer::Place>,
+    /// 途中で届ける依頼が待っているか（動いている Runtime と分け合う）。
+    steer_waiting: crate::steer::Waiting,
     /// メンションで始めた依頼で、まだ投稿していない場所（チャンネルの ID と、メンションした投稿の ID）。
     waiting_post: Option<(String, String)>,
     /// いまの依頼のモデルがツールを使えない（Gemini の画像のモデルなど）。
@@ -1356,6 +1362,7 @@ fn answers_without_conversation(event: &UiEvent) -> bool {
         UiEvent::React(_)
             | UiEvent::PostsRead(_)
             | UiEvent::Undelivered(..)
+            | UiEvent::Steer(_)
             | UiEvent::Change(_)
             | UiEvent::Read(_)
             | UiEvent::Manage(_)
@@ -1517,6 +1524,9 @@ impl Agent {
             live: crate::provider::LiveSlot::default(),
             last_active: 0,
             inbox: VecDeque::new(),
+            handing: None,
+            steer_place: None,
+            steer_waiting: Default::default(),
             waiting_post: None,
             replies_as_post: false,
             origin_post: None,
@@ -1708,7 +1718,7 @@ impl Agent {
             },
             history: self.history.clone(),
             provider_session: self.provider_session.clone(),
-            inbox: self.inbox.iter().cloned().collect(),
+            inbox: self.waiting().cloned().collect(),
             connection_id: self.connection.as_ref().map(|(id, _)| id.clone()),
             model: self.connection.as_ref().map(|(_, model)| model.clone()),
             builtins_off: self.builtins.off(),
@@ -2135,7 +2145,7 @@ impl Agent {
                     .answer
                     .send(ToolResult::error("スタンプを付けられませんでした。"));
             }
-            UiEvent::PostsRead(_) | UiEvent::Undelivered(..) => {}
+            UiEvent::PostsRead(_) | UiEvent::Undelivered(..) | UiEvent::Steer(_) => {}
             UiEvent::Change(request) => {
                 let _ = request
                     .answer
@@ -4745,7 +4755,12 @@ impl TanacodeApp {
             forgotten,
         } = left;
         // 受け箱で待つ依頼が「もう会話にある」と省いた投稿も、外したので読まれない（受け箱は、ターンの終わりに保存する）。
-        for delivery in &mut self.agents[index].inbox {
+        let agent = &mut self.agents[index];
+        let handing = agent
+            .handing
+            .iter_mut()
+            .map(|handing| &mut handing.delivery);
+        for delivery in handing.chain(&mut agent.inbox) {
             crate::handover::unread(&mut delivery.read_posts, &delivery.prompt, &forgotten);
         }
         for (key, labels) in [
@@ -7143,7 +7158,7 @@ impl TanacodeApp {
             .iter()
             .filter(|agent| {
                 !agent.archived
-                    && agent.inbox.iter().any(|delivery| {
+                    && agent.waiting().any(|delivery| {
                         delivery.channel == channel.id
                             && match &delivery.reason {
                                 DeliveryReason::Mention | DeliveryReason::Answered(_) => {
@@ -7252,7 +7267,7 @@ impl TanacodeApp {
                         }
                     }
                     ThreadWorkState::Queued => {
-                        let note = self.queue_note(at).map(|key| l.t(key));
+                        let note = self.queue_note(at, root).map(|key| l.t(key));
                         let mut event =
                             conversation::ChannelEvent::Queued { name: &name }.row(l, note);
                         event.indent = false;
@@ -10056,7 +10071,13 @@ impl TanacodeApp {
             crate::part::drop_gone(&quote.post, &mut quote.part, gone);
         }
         for agent in &mut self.agents {
-            let waiting = agent.inbox.iter_mut().map(|delivery| &mut delivery.quotes);
+            let handing = agent
+                .handing
+                .iter_mut()
+                .map(|handing| &mut handing.delivery);
+            let waiting = handing
+                .chain(&mut agent.inbox)
+                .map(|delivery| &mut delivery.quotes);
             let kept = agent.undelivered.iter_mut().map(|item| &mut item.quotes);
             for quote in waiting.chain(kept).flatten() {
                 crate::part::drop_gone(&quote.post, &mut quote.part, gone);
@@ -13877,6 +13898,7 @@ impl TanacodeApp {
         let unstarted = delivery.typed().is_some().then(|| delivery.clone());
         let waiting = (delivery.channel.clone(), delivery.post.clone());
         let task = self.delivery_task(&delivery);
+        let steer_place = self.steer_place(&delivery, &task);
         let reason = delivery.reason.clone();
         let mut delivery = delivery;
         if let DeliveryReason::Unmentioned { thread, .. } = reason {
@@ -14025,6 +14047,7 @@ impl TanacodeApp {
         if started.is_ok() {
             let agent = &mut self.agents[index];
             agent.origin_post = (!waiting.0.is_empty()).then(|| waiting.clone());
+            agent.steer_place = steer_place;
             // メンションの無い投稿は、返さないのが普通なので、投稿せずに終えても印を付けない。ツールを使えないモデルの
             // 返事を自動で投稿することもしない（返すまでもないときも毎回投稿してしまうため）。
             agent.waiting_post = match reason {
@@ -14063,10 +14086,15 @@ impl TanacodeApp {
     /// いつも同じチャンネルの物です（チャンネルの一致も念のため見る）。
     fn enqueue(&mut self, index: usize, delivery: Delivery) {
         let bundle_header = self.l.t("unmentioned_bundle_header");
+        // スレッドの参加者に届く返信は、同じスレッドの物だけをまとめる（別のスレッドの返信が混ざると、途中で届けられない）。
+        let same_place = self.agents[index]
+            .inbox
+            .back()
+            .is_some_and(|queued| self.same_thread(queued, &delivery));
         let inbox = &mut self.agents[index].inbox;
         let target = inbox
             .back_mut()
-            .filter(|queued| bundle_fits(queued, &delivery));
+            .filter(|queued| same_place && bundle_fits(queued, &delivery));
         match (target, delivery.reason) {
             (
                 Some(queued),
@@ -15822,6 +15850,9 @@ impl TanacodeApp {
         let (workspace, connection, model) = self.launch_connection(index)?;
         let kind = connection.kind;
         let label = runtime::agent_label(kind, &model);
+        // 人が会話で頼んだ作業。投稿で始めた作業は `deliver_unless` が、予約で始めた作業は送った側が決め直す。
+        let steer_place =
+            matches!(task, Task::User(_)).then_some(crate::steer::Place::Conversation);
         let stepped_out = self.presence.status() != UserStatus::Active;
         let own_worktree = self.own_worktree(index);
         let agent = &mut self.agents[index];
@@ -15864,6 +15895,7 @@ impl TanacodeApp {
         agent.report = None;
         agent.origin_post = None;
         agent.origin_bundle.clear();
+        agent.steer_place = steer_place;
         agent.limit_resume = None;
         agent.asked_human = false;
         agent.asked_login = false;
@@ -16299,6 +16331,7 @@ impl TanacodeApp {
             request_from: TaskSource::default(),
             user_words: Default::default(),
             added: Default::default(),
+            steer_waiting: agent.steer_waiting.clone(),
             // ターミナルはチャンネルの持ち物なので、同じチャンネルのターミナルを読み書きできる。
             terminals: Some((self.terminals.clone(), terminal_owner)),
             browser: Some((self.browsers.clone(), agent.key.clone())),
@@ -16394,6 +16427,7 @@ impl TanacodeApp {
             self.resume_inboxes(now);
         }
         self.start_idle_inboxes(now);
+        self.sync_steering();
         self.retry_marks();
         self.refresh_pr_link(now);
         self.finish_worktree_prepares();
@@ -16567,6 +16601,10 @@ impl TanacodeApp {
                     }
                     UiEvent::Undelivered(left) => {
                         self.keep_undelivered(index, left);
+                        continue;
+                    }
+                    UiEvent::Steer(news) => {
+                        self.steer_news(index, news);
                         continue;
                     }
                     UiEvent::Change(request) => {
@@ -16836,6 +16874,8 @@ impl TanacodeApp {
                 let agent = &mut self.agents[index];
                 if was_busy && !agent.busy {
                     files_changed = true;
+                    // 届いたと知らせる前に終わったので、順番待ちに戻す。
+                    agent.take_back_handing();
                     // チャンネルの作業の結果はスレッドに出るので、会話を読む必要があるのは、1 対 1 の作業と失敗だけ。
                     agent.unread = visible != Some(index)
                         && (agent.unread
@@ -21093,6 +21133,8 @@ impl TanacodeApp {
             match started {
                 Ok(()) => {
                     self.mark_run_quote(index, message.quote.clone());
+                    // 予約した依頼は 1 つの作業として進め、途中では何も届けない。
+                    self.agents[index].steer_place = None;
                     // 始められたので予約から消す（始める前に消すと、始められなかったときに本文を失う）。
                     self.scheduled.remove(&message.id);
                     if matches!(message.by, By::UsageLimit | By::Update | By::Resume) {
@@ -21779,11 +21821,11 @@ impl TanacodeApp {
             tip: String,
             icon: Option<Icon>,
             leaving: bool,
+            handing: bool,
         }
         let queued: Vec<Queued> = self
             .agent()
-            .inbox
-            .iter()
+            .waiting()
             .filter_map(|delivery| {
                 let typed = delivery.typed()?;
                 let text = self.queued_text(delivery);
@@ -21806,6 +21848,7 @@ impl TanacodeApp {
                     tip,
                     icon,
                     leaving: typed.leaving.is_some(),
+                    handing: self.agent().hands_over(&typed.id),
                 })
             })
             .collect();
@@ -21828,7 +21871,8 @@ impl TanacodeApp {
                     id: QueuedButton::Cancel,
                     icon: Icon::Close,
                     label: l.t("update_queue_cancel"),
-                    enabled: true,
+                    // 接続に渡したあとは取り消せない。
+                    enabled: !row.handing,
                     opens_schedule: false,
                     danger: false,
                 }],
@@ -73795,6 +73839,9 @@ mod columns_tests;
 #[path = "perf_bench.rs"]
 mod perf_bench;
 #[cfg(test)]
+#[path = "steer_tests.rs"]
+mod steer_tests;
+#[cfg(test)]
 #[path = "thread_work_tests.rs"]
 mod thread_work_tests;
 
@@ -73837,6 +73884,10 @@ mod composer;
 /// 人が添えるファイル（入力欄で持つ形・添える道・送るときの置き方・カード）。
 #[path = "attach.rs"]
 mod attach;
+
+/// 作業の切れ目で依頼を届けるときの、順番待ちと会話の書き換え。
+#[path = "app_steer.rs"]
+mod app_steer;
 
 /// 順番待ちの見出しと、スマホからの操作。
 #[path = "phone_queue.rs"]

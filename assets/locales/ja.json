@@ -1564,6 +1564,7 @@
   "update_queue_title": "アップデート後に送る依頼",
   "queue_title": "順番待ち",
   "queue_note_busy": "現在の作業が終わったら順番に開始します",
+  "queue_note_step": "現在の作業の切れ目で届きます",
   "queue_note_worktree": "node_modules の準備が終わったら順番に開始します",
   "queue_note_stalled": "現在は開始できないため停止しています",
   "queue_note_usage": "利用枠が回復するのを待っています。次の依頼を送信するとすぐに順番に開始します",

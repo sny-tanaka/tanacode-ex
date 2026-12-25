@@ -129,6 +129,7 @@ mod skills;
 mod stamp;
 mod status;
 mod status_ui;
+mod steer;
 mod store;
 mod system_stats;
 mod terminal;

@@ -72,7 +72,7 @@ impl TanacodeApp {
             start = held;
             Some("queue_note_failed")
         } else {
-            self.queue_note_last(index)
+            self.queue_note_last(index, None)
         };
         QueueHead {
             icon: Icon::ListView,
@@ -84,12 +84,13 @@ impl TanacodeApp {
 
     /// 投稿から届いて順番を待つ依頼が、まだ始まらない理由の文の鍵。人の 1 対 1 の依頼を止めていても（`Agent::holds_typed`）、
     /// 投稿の依頼は続けて始まるので、その理由は出しません。`queue_head` と同じく、予約の控えを先に新しくしておきます。
-    pub(super) fn queue_note(&self, index: usize) -> Option<&'static str> {
+    /// `root` は、順番待ちを出すスレッドの根の投稿。
+    pub(super) fn queue_note(&self, index: usize, root: &str) -> Option<&'static str> {
         if self.update_holds() {
             return None;
         }
         self.queue_note_first(index)
-            .or_else(|| self.queue_note_last(index))
+            .or_else(|| self.queue_note_last(index, Some(root)))
     }
 
     /// どの依頼も始められない理由（worktree の用意・先に送る予約）。
@@ -106,12 +107,14 @@ impl TanacodeApp {
     }
 
     /// `queue_note_first` のほかの理由（前のアプリの片付け・始められない設定・いまの作業）。
-    fn queue_note_last(&self, index: usize) -> Option<&'static str> {
+    fn queue_note_last(&self, index: usize, root: Option<&str>) -> Option<&'static str> {
         let agent = &self.agents[index];
         if (self.reaping)() {
             Some("queue_note_reaping")
         } else if self.stalled_inboxes.contains_key(&agent.key) {
             Some("queue_note_stalled")
+        } else if agent.busy && self.steers_next(index, root) {
+            Some("queue_note_step")
         } else {
             agent.busy.then_some("queue_note_busy")
         }
@@ -141,8 +144,7 @@ impl TanacodeApp {
     pub(super) fn queue_for_phone(&self, index: usize) -> Value {
         let agent = &self.agents[index];
         let rows: Vec<Value> = agent
-            .inbox
-            .iter()
+            .waiting()
             .filter_map(|delivery| {
                 let typed = delivery.typed()?;
                 let quote = entry_quote::of_delivery(delivery)
@@ -156,6 +158,8 @@ impl TanacodeApp {
                     "text": truncate_chars(first_line(&self.queued_text(delivery)), 200),
                     "attached": !delivery.images.is_empty(),
                     "leaving": typed.leaving.is_some(),
+                    // 接続に渡したので、もう取り消せない。
+                    "handing": agent.hands_over(&typed.id),
                 }))
             })
             .collect();
@@ -225,7 +229,8 @@ impl TanacodeApp {
             let started = self
                 .queue_ends
                 .iter()
-                .any(|(ended, end)| ended == id && *end == QueueEnd::Started);
+                .any(|(ended, end)| ended == id && *end == QueueEnd::Started)
+                || self.agents[index].hands_over(id);
             return json!({ "state": if started { "started" } else { "gone" } });
         };
         let delivery = &mut self.agents[index].inbox[position];

@@ -1723,6 +1723,8 @@
   "agent_branch": "ブランチ",
   "agent_branch_none": "（専用の worktree ではありません）",
   "added_folders": "追加フォルダ",
+  "session_allowed": "アプリを終了するまで確認しない操作",
+  "session_allowed_remove": "次から確認する",
   "welcome_heading": "tanacode-ex へようこそ",
   "welcome_lead": "エージェントを使うにはモデルへの接続が必要です。名前とアイコンを決めて接続を登録し、エージェント定義と最初のチャンネルを作成しましょう。",
   "welcome_profile": "名前とアイコンを決める",

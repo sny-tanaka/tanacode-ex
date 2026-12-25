@@ -1723,6 +1723,8 @@
   "agent_branch": "Branch",
   "agent_branch_none": "(Not in its own worktree)",
   "added_folders": "Added folders",
+  "session_allowed": "Allowed without asking until you quit",
+  "session_allowed_remove": "Ask again next time",
   "welcome_heading": "Welcome to tanacode-ex",
   "welcome_lead": "Agents need a model connection to work. Choose your name and icon, register a connection, create an agent definition, then create your first channel.",
   "welcome_profile": "Choose your name and icon",

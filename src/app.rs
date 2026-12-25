@@ -19926,8 +19926,50 @@ impl TanacodeApp {
         if icon_text_button(ui, Icon::Add, &self.l.t("added_folder_add")).clicked() {
             self.add_folder();
         }
+        self.remembered_permissions(ui, index);
         // MCP サーバー（このエージェントの作業フォルダの設定）。プラグインの知らせはアプリの設定の「プラグイン」。
         self.mcp_section(ui);
+    }
+
+    /// 確認のカードで「このセッションでは確認しない」とした物の一覧と、取り消すボタン。無ければ何も出しません。
+    fn remembered_permissions(&mut self, ui: &mut Ui, index: usize) {
+        use crate::permission::Remembered;
+        let permissions = self.agents[index].permissions.clone();
+        let mut permissions = permissions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let items = permissions.remembered();
+        if items.is_empty() {
+            return;
+        }
+        ui.add_space(tokens::SP_8);
+        ui.label(RichText::new(self.l.t("session_allowed")).color(theme::TEXT_SECONDARY));
+        let width = ui.available_width();
+        for item in &items {
+            let (icon, text) = match item {
+                Remembered::Command(command) => (Icon::Terminal, first_line(command).to_owned()),
+                Remembered::McpTool((server, tool)) => (Icon::Mcp, format!("{server} · {tool}")),
+                Remembered::McpResources(server) => (Icon::Mcp, server.clone()),
+                Remembered::WebHost(host) => (Icon::Globe, host.clone()),
+                Remembered::Skill(name) => (Icon::Unlock, format!("/{name}")),
+            };
+            ui.horizontal(|ui| {
+                ui.set_width(width);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let label = self.l.t("session_allowed_remove");
+                    if icon_button(ui, Icon::Close, ButtonStyle::Small, &label, true).clicked() {
+                        permissions.forget(item);
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        icon.show(ui, IconSize::Small, theme::TEXT_SECONDARY);
+                        ui.add(
+                            egui::Label::new(RichText::new(text).color(theme::TEXT_PRIMARY))
+                                .truncate(),
+                        );
+                    });
+                });
+            });
+        }
     }
 
     /// MCP サーバーが閉じて、待つ側がいなくなった入力の頼みを、黙って片付けます。

@@ -1837,7 +1837,7 @@
   "effort_help_gemini": "thinkingConfig の thinkingLevel に設定します。使用できるレベルはモデルによって異なります（minimal に対応していないモデルもあります）。",
   "effort_help_ollama": "/api/chat の think に設定します。off にすると推論しません。low・medium・high は gpt-oss などレベルに対応したモデルでのみ使えます。推論に対応していないモデルではエラーになることがあります。",
   "effort_help_compatible": "Chat Completions の reasoning_effort に設定します。対応しているかどうかは接続先とモデルによって異なります。",
-  "channel_name_invalid": "チャンネル名は 1〜32 文字の英数字・ハイフン・アンダースコアで入力してください。",
+  "channel_name_invalid": "チャンネル名は文字・数字・ハイフン・アンダースコアを使って 1〜32 文字で入力してください。",
   "channel_name_taken": "同じ名前のチャンネルがあります。",
   "channel_folder_choose": "チャンネルの作業フォルダを選択してください。",
   "channel_edit": "チャンネルを編集",

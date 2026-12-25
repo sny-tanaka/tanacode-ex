@@ -1220,6 +1220,8 @@ struct Agent {
     /// ボタンで始めた最適化圧縮が、原因を見分けられない失敗で終わった。入力欄の上に「もう一度圧縮」と「会話を消去して再開」を
     /// 出す（保存しない。次の作業を始めたら消す）。
     reset_offer: bool,
+    /// 自動の最適化圧縮が続けて失敗したときに空ける間。
+    compact_retry: compact::AutoRetry,
     /// 今の（終わっていれば最後の）作業の印。始めるたびに替える（スマホからの中断が、押したときの作業だけに効くように）。
     run_id: String,
     /// 今の作業を、人が入力欄から中断した（`stop_from_composer`）。次の作業が始まったら `follows_stop` に移す。
@@ -1441,6 +1443,7 @@ impl Agent {
             queue_seq: 0,
             resume_offer: false,
             reset_offer: false,
+            compact_retry: Default::default(),
             run_item: None,
             lowered_item: None,
             unread: false,
@@ -3250,6 +3253,8 @@ pub(crate) struct TanacodeApp {
     removing_key: Option<String>,
     /// 会話を消去してメモから再開する確認を出しているエージェント。
     resetting: Option<String>,
+    /// このフレームで、その確認を描いたか。
+    reset_drawn: bool,
     /// 拡大の窓で見ている投稿の画像（チャンネルの ID、投稿の ID、何枚目か）。
     viewing_image: Option<(String, String, usize)>,
     /// 作業の書き出しの窓（開いていれば）。
@@ -3888,6 +3893,7 @@ impl TanacodeApp {
             removing_device: None,
             removing_key: None,
             resetting: None,
+            reset_drawn: false,
             viewing_image: None,
             exporting: None,
             mcp_config: None,
@@ -15418,6 +15424,7 @@ impl TanacodeApp {
             compact: Some(
                 compact::Compaction::new(compact_config)
                     .with_cap(self.settings.context_window)
+                    .with_retry(agent.compact_retry.clone())
                     .with_attached_budget(crate::provider::attached_bytes_budget(kind)),
             ),
             workflows: Some((self.workflows.clone(), agent.key.clone())),
@@ -20579,11 +20586,10 @@ impl TanacodeApp {
 
     /// メモを更新せずに会話を消去し、メモから再開する確認（戻せない操作）。
     fn reset_confirm(&mut self, ui: &mut Ui) {
-        // 別のエージェントに切り替えたら閉じる。
         if self.resetting.as_ref() != Some(&self.agent().key) {
-            self.resetting = None;
             return;
         }
+        self.reset_drawn = true;
         let title = self.l.t("compact_reset_title");
         let message = self
             .l
@@ -29861,6 +29867,15 @@ impl TanacodeApp {
     }
 
     pub(crate) fn draw(&mut self, ui: &mut Ui) {
+        self.reset_drawn = false;
+        self.draw_view(ui);
+        // 確認を開いたまま作業が始まった・ほかの画面に移ったときは閉じる（残すと、次に帯が出たときに勝手に開く）。
+        if !self.reset_drawn {
+            self.resetting = None;
+        }
+    }
+
+    fn draw_view(&mut self, ui: &mut Ui) {
         let now = ui.input(|input| input.time);
         let entry_menu = match self.view {
             View::Agent(index) => self.agents.get(index),
@@ -66336,6 +66351,47 @@ mod tests {
                 .iter()
                 .any(|item| matches!(item, ChatItem::Notice { text, .. } if *text == requested))
         );
+    }
+
+    #[test]
+    fn 会話を消去する確認は_作業が始まるかほかの画面に移ると閉じ_帯は次の依頼で消える() {
+        type Leave = fn(&mut TanacodeApp);
+        let leaves: [(&str, Leave); 3] = [
+            ("作業が始まる", |app| app.agent_mut().busy = true),
+            ("帯の無いエージェント", |app| app.select_agent(1)),
+            ("チャンネル", |app| app.select_channel(0)),
+        ];
+        for (name, leave) in leaves {
+            let dir = workspace();
+            let mut app = ollama_app(dir.path());
+            app.invite_new_agent(0, None, None);
+            app.select_agent(0);
+            app.agents[0].reset_offer = true;
+            let open = app.l.t("compact_reset_open");
+            let mut harness = harness(app);
+            harness.run_steps(3);
+            harness.get_by_label(&open).click();
+            harness.run_steps(3);
+            assert!(harness.state().resetting.is_some(), "{name}");
+            leave(harness.state_mut());
+            harness.run_steps(3);
+            assert!(harness.state().resetting.is_none(), "{name}");
+            // 戻って帯が出ても、確認は開かない。
+            let app = harness.state_mut();
+            app.agents[0].busy = false;
+            app.select_agent(0);
+            harness.run_steps(3);
+            assert!(harness.query_by_label(&open).is_some(), "{name}");
+            assert!(harness.state().resetting.is_none(), "{name}");
+            // 次の依頼を送ると帯は消え、終わっても戻らない。
+            let app = harness.state_mut();
+            app.agent_mut().input = "続けて".to_owned();
+            app.send(10.0);
+            assert!(app.agent().busy && !app.agent().reset_offer, "{name}");
+            app.agents[0].finish_run(11.0);
+            harness.run_steps(3);
+            assert!(harness.query_by_label(&open).is_none(), "{name}");
+        }
     }
 
     #[test]

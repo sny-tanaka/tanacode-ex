@@ -1058,6 +1058,19 @@ mod tests {
     }
 
     #[test]
+    fn 会話を減らしても直らない失敗を_わけで見分ける() {
+        for (cause, outside) in [
+            (Cause::Elsewhere, true),
+            (Cause::LikelyElsewhere, true),
+            (Cause::Content, false),
+            (Cause::ContextFull, false),
+            (Cause::Unknown, false),
+        ] {
+            assert_eq!(cause.outside_conversation(), outside, "{cause:?}");
+        }
+    }
+
+    #[test]
     fn 渡らなかった依頼は次に持ち越し_答え始めたら両方の投稿を1回だけ知らせて控えから外す() {
         let (tx, rx) = crate::wake::channel();
         let mut history = Vec::new();

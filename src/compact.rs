@@ -18,7 +18,11 @@ use crate::memo::{self, Kind, List};
 use crate::runtime::Message;
 use std::{
     fmt::Write as _,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 pub(crate) const HANDOFF_TAG: &str = "tanacode-handoff";
@@ -81,6 +85,57 @@ pub(crate) fn default_window(kind: crate::ProviderKind) -> usize {
     }
 }
 
+/// 自動の圧縮が続けて失敗したときに空ける間。エージェントごとに持ち、依頼をまたいで覚えます（アプリを閉じるまで）。
+/// 1 回目の失敗は次のターンの終わりにやり直し、2 回目からは間を倍ずつ空けます。ボタンで始める圧縮は待ちません。
+#[derive(Clone, Default)]
+pub(crate) struct AutoRetry(Arc<Mutex<Failures>>);
+
+#[derive(Default)]
+struct Failures {
+    count: u32,
+    /// この時刻までは自動で始めない。
+    until: Option<Instant>,
+}
+
+/// 2 回続けて失敗したあとに空ける間と、その上限。
+const RETRY_WAIT: Duration = Duration::from_secs(5 * 60);
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(60 * 60);
+
+/// `count` 回続けて失敗したあとに空ける間。
+fn retry_wait(count: u32) -> Duration {
+    match count {
+        0 | 1 => Duration::ZERO,
+        _ => RETRY_WAIT
+            .saturating_mul(2_u32.saturating_pow(count - 2))
+            .min(MAX_RETRY_WAIT),
+    }
+}
+
+impl AutoRetry {
+    fn failures(&self) -> std::sync::MutexGuard<'_, Failures> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 自動の圧縮を今始めてよいか。
+    pub(crate) fn ready(&self) -> bool {
+        self.failures()
+            .until
+            .is_none_or(|until| Instant::now() >= until)
+    }
+
+    pub(crate) fn failed(&self) {
+        let mut failures = self.failures();
+        failures.count = failures.count.saturating_add(1);
+        failures.until = Some(Instant::now() + retry_wait(failures.count));
+    }
+
+    pub(crate) fn succeeded(&self) {
+        *self.failures() = Failures::default();
+    }
+}
+
 /// 1 人のエージェントの依頼を動かす間の、圧縮の状態（`AgentEnv` に入れます）。
 /// 子エージェントへ写すときは、その時点の値を持つ別のものになります（子は使いません）。
 pub(crate) struct Compaction {
@@ -98,6 +153,8 @@ pub(crate) struct Compaction {
     pub overhead: AtomicUsize,
     /// 頼み 1 回に添える物のバイト数の目安（無ければ見ない）。
     attached_budget: Option<u64>,
+    /// 続けて失敗したときに空ける間。
+    pub retry: AutoRetry,
 }
 
 impl Clone for Compaction {
@@ -110,6 +167,7 @@ impl Clone for Compaction {
             handoff: AtomicBool::new(self.in_handoff()),
             overhead: AtomicUsize::new(self.overhead.load(Ordering::Relaxed)),
             attached_budget: self.attached_budget,
+            retry: self.retry.clone(),
         }
     }
 }
@@ -124,7 +182,14 @@ impl Compaction {
             handoff: AtomicBool::new(false),
             overhead: AtomicUsize::new(0),
             attached_budget: None,
+            retry: AutoRetry::default(),
         }
+    }
+
+    /// 前の依頼までに続けて失敗した数を引き継ぎます。
+    pub(crate) fn with_retry(mut self, retry: AutoRetry) -> Self {
+        self.retry = retry;
+        self
     }
 
     pub(crate) fn in_handoff(&self) -> bool {
@@ -655,6 +720,22 @@ mod tests {
     use crate::memo::MemoStore;
     use crate::runtime::ToolCall;
     use serde_json::json;
+
+    #[test]
+    fn 続けて失敗したら間を空け_成功したら戻す() {
+        assert_eq!(retry_wait(1), Duration::ZERO);
+        assert_eq!(retry_wait(2), RETRY_WAIT);
+        assert_eq!(retry_wait(3), RETRY_WAIT * 2);
+        assert_eq!(retry_wait(u32::MAX), MAX_RETRY_WAIT);
+        let retry = AutoRetry::default();
+        retry.failed();
+        assert!(retry.ready());
+        retry.failed();
+        // 次の依頼が持つコピーにも効く。
+        assert!(!retry.clone().ready());
+        retry.succeeded();
+        assert!(retry.ready());
+    }
 
     #[test]
     fn limits_follow_the_percent() {

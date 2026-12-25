@@ -149,7 +149,12 @@ fn messages(system: &str, history: &[Message]) -> Vec<Value> {
 /// コンテキストの超過か。接続先によって知らせ方が違うので、`code`・`type` の決まった値を先に見る。どちらも理由を
 /// 表さない接続先（vLLM・OpenRouter・DeepSeek など）だけ、文で見分ける。
 fn context_full(error: &Value) -> bool {
-    let kinds = [&error["code"], &error["type"]];
+    // `metadata.error_type` は OpenRouter（公式の文書の「Errors and Debugging」）。
+    let kinds = [
+        &error["code"],
+        &error["type"],
+        &error["metadata"]["error_type"],
+    ];
     // `exceed_context_size_error` は llama.cpp のサーバー。
     if kinds
         .iter()
@@ -428,6 +433,8 @@ mod tests {
         for error in [
             json!({ "message": "x", "code": "context_length_exceeded" }),
             json!({ "message": "x", "code": 400, "type": "exceed_context_size_error" }),
+            json!({ "message": "x", "code": 400,
+                "metadata": { "error_type": "context_length_exceeded" } }),
             json!({ "message": FULL, "code": 400, "type": "BadRequestError" }),
             json!({ "message": FULL, "code": "invalid_request_error", "type": "invalid_request_error" }),
             json!(FULL),
@@ -437,6 +444,8 @@ mod tests {
         for error in [
             json!({ "message": "bad reasoning_effort", "code": 400 }),
             json!({ "message": FULL, "code": 429 }),
+            json!({ "message": FULL, "code": 400,
+                "metadata": { "error_type": "max_tokens_exceeded" } }),
             json!({ "message": FULL, "code": "rate_limit_exceeded" }),
             json!({ "message": FULL, "type": "authentication_error" }),
             Value::Null,

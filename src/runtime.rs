@@ -1173,7 +1173,7 @@ async fn drive(
             .config()
             .turn_end_limit()
             .is_some_and(|limit| tokens >= limit);
-        if !paused && !over {
+        if !paused && !(over && compact.retry.ready()) {
             return Ok(());
         }
         let trigger = Trigger::Auto {
@@ -1294,7 +1294,6 @@ async fn optimized_compact(
         .send(UiEvent::Compact(CompactEvent::Started(trigger)));
     let revision = store.revision();
     let length = history.len();
-    let session = session_id.clone();
     history.push(Message::User(crate::compact::handoff_text(
         trigger,
         channel_memo(env).is_some(),
@@ -1312,13 +1311,16 @@ async fn optimized_compact(
         Err(error) if provider::cause_of(&error) == Cause::ContextFull => true,
         // ほかの失敗では会話を捨てず、仕上げのやり取りだけを外す。
         Err(error) => {
-            // Provider 側の会話は、結果の無いツールの呼び出しが残っていなければ、仕上げの前の物を続ける。
-            *session_id = session.filter(|_| !unanswered_tool_use(&history[length..]));
+            compact.retry.failed();
             history.truncate(length);
+            // Provider 側の会話には仕上げの依頼（作業を続けずにメモだけを書く）が残っているので続けず、次の依頼は会話の
+            // コピーから始める。
+            *session_id = None;
             if trigger.mid_turn() {
                 return Err(error);
             }
-            // 返事は終わっているので、ターンは成功のまま、圧縮の失敗だけを知らせる。自動の圧縮は次のターンの終わりにやり直す。
+            // 返事は終わっているので、ターンは成功のまま、圧縮の失敗だけを知らせる。自動の圧縮はあとのターンの終わりにやり直す
+            // （`AutoRetry`）。
             let _ = env.tx.send(UiEvent::Compact(CompactEvent::Failed {
                 error: error.to_string(),
                 offer: trigger == Trigger::Manual
@@ -1327,6 +1329,7 @@ async fn optimized_compact(
             return Ok(false);
         }
     };
+    compact.retry.succeeded();
     if !skipped && store.revision() == revision {
         let _ = env.tx.send(UiEvent::Compact(CompactEvent::NotUsed));
         return Ok(false);
@@ -1973,6 +1976,8 @@ async fn run_agent(
                 .config()
                 .mid_turn_limit()
                 .is_some_and(|limit| tokens >= limit)
+                // 続けて失敗して間を空けている間は、止めずに作業を続ける。
+                && compact.retry.ready()
             {
                 return Err(anyhow::Error::new(crate::compact::Paused));
             }
@@ -20135,29 +20140,27 @@ sleep 30
         );
     }
 
-    /// Claude Code の接続で返事のあとの自動圧縮が失敗しても、CLI の会話を次の依頼で続ける。
-    #[cfg(unix)]
+    /// 続けて失敗したら間を空け、その間も圧縮のボタンはすぐ動く。
     #[tokio::test(flavor = "multi_thread")]
-    async fn 自動圧縮が失敗しても_cli_の会話を続けられる() {
-        let cli = tempfile::tempdir().unwrap();
+    async fn 自動圧縮が続けて失敗したら間を空け_ボタンではすぐ始める() {
         let dir = tempfile::tempdir().unwrap();
-        let mut connection = fake_cli(
-            cli.path(),
-            r##"
-n=$(wc -l < "$dir/runs.txt" | tr -d ' ')
-init "sess-$n"
-if [ "$n" -ge 2 ]; then
-  emit '{"type":"result","subtype":"error_during_execution","is_error":true,"api_error_status":503,"errors":["busy"],"session_id":"sess-x"}'
-  exit 0
-fi
-emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。","session_id":"sess-1"}'
-"##,
-        );
-        connection.context_fixed = Some(2_000);
-        let outcome = drive_run_setup(
-            dir.path(),
-            Run {
-                prompt: "次の依頼",
+        let retry = crate::compact::AutoRetry::default();
+        for (prompt, tried) in [("1", true), ("2", true), ("3", false), (COMPACT_RUN, true)] {
+            let error = json!({ "message": "busy" });
+            let replies = if prompt == COMPACT_RUN {
+                Vec::new()
+            } else {
+                vec![text_reply("はい。")]
+            };
+            let base_url = endpoint_then_error(replies, "503 Service Unavailable", error).await;
+            let run = Run {
+                connection: Connection {
+                    base_url: Some(base_url),
+                    context_fixed: Some(2_000),
+                    ..api_connection(ProviderKind::Compatible)
+                },
+                model: "example-model",
+                prompt,
                 history: vec![
                     Message::User("前の依頼".repeat(2_000)),
                     Message::Assistant {
@@ -20165,24 +20168,106 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
                         calls: Vec::new(),
                     },
                 ],
-                ..claude_run(connection)
+                provider_session: None,
+                remote: false,
+                images: Vec::new(),
+            };
+            let kept = retry.clone();
+            let outcome = drive_run_setup(
+                dir.path(),
+                run,
+                |_| PermissionAnswer::Allow,
+                Cancel::Never,
+                |env| {
+                    with_compaction(env);
+                    env.compact = env.compact.take().map(|compact| compact.with_retry(kept));
+                },
+            )
+            .await;
+            assert!(matches!(outcome.events.last(), Some(UiEvent::Finished)));
+            let started = outcome
+                .events
+                .iter()
+                .any(|event| matches!(event, UiEvent::Compact(CompactEvent::Started(_))));
+            assert_eq!(started, tried, "{prompt}");
+        }
+    }
+
+    /// Claude Code の接続で返事のあとの自動圧縮が失敗したら、仕上げの依頼が残る CLI の会話は続けず、次の依頼は
+    /// それまでの会話のコピーから始める。
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn 自動圧縮が失敗したら_cli_の会話を捨て_次の依頼に会話のコピーを渡す() {
+        let cli = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        // 返事（1 回目）のあとの仕上げ（続きからと、コピーから）だけを断る。
+        let mut connection = fake_cli(
+            cli.path(),
+            r##"
+n=$(wc -l < "$dir/runs.txt" | tr -d ' ')
+cp "$dir/stdin.txt" "$dir/stdin-$n.txt"
+init "sess-$n"
+if [ -f "$dir/busy" ] && [ "$n" -ge 2 ]; then
+  emit '{"type":"result","subtype":"error_during_execution","is_error":true,"api_error_status":503,"errors":["busy"],"session_id":"sess-x"}'
+  exit 0
+fi
+emit '{"type":"result","subtype":"success","is_error":false,"result":"今の返事","session_id":"sess-1"}'
+"##,
+        );
+        let busy = cli.path().join("busy");
+        std::fs::write(&busy, "").unwrap();
+        connection.context_fixed = Some(2_000);
+        let failed = drive_run_setup(
+            dir.path(),
+            Run {
+                prompt: "今の依頼",
+                history: vec![
+                    Message::User(format!("前の依頼{}", "。".repeat(4_000))),
+                    Message::Assistant {
+                        content: "前の返事".to_owned(),
+                        calls: Vec::new(),
+                    },
+                ],
+                ..claude_run(connection.clone())
             },
             |_| PermissionAnswer::Allow,
             Cancel::Never,
             with_compaction,
         )
         .await;
-        assert!(matches!(outcome.events.last(), Some(UiEvent::Finished)));
-        let session = outcome
-            .events
-            .iter()
-            .find_map(|event| match event {
-                UiEvent::ProviderSession(session) => Some(session.clone()),
-                _ => None,
-            })
-            .flatten()
-            .expect("CLI の会話が残っていない");
-        assert_eq!(session.id, "sess-1");
-        assert_eq!(session.history_len, final_history(&outcome).len());
+        assert!(matches!(failed.events.last(), Some(UiEvent::Finished)));
+        assert!(
+            failed
+                .events
+                .iter()
+                .any(|event| matches!(event, UiEvent::Compact(CompactEvent::Failed { .. })))
+        );
+        assert!(
+            failed
+                .events
+                .iter()
+                .any(|event| matches!(event, UiEvent::ProviderSession(None)))
+        );
+        std::fs::remove_file(busy).unwrap();
+        let next = drive_run_setup(
+            dir.path(),
+            Run {
+                prompt: "次の依頼",
+                history: final_history(&failed).to_vec(),
+                ..claude_run(connection)
+            },
+            |_| PermissionAnswer::Allow,
+            Cancel::Never,
+            |_| {},
+        )
+        .await;
+        assert!(matches!(next.events.last(), Some(UiEvent::Finished)));
+        let runs = recorded(cli.path(), "runs.txt").lines().count();
+        let sent = recorded(cli.path(), &format!("stdin-{runs}.txt"));
+        for text in ["前の依頼", "前の返事", "今の依頼", "今の返事", "次の依頼"]
+        {
+            assert!(sent.contains(text), "{text}");
+        }
+        assert!(!sent.contains(crate::compact::HANDOFF_TAG));
     }
 }

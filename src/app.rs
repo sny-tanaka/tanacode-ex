@@ -30201,7 +30201,7 @@ impl TanacodeApp {
         // エクスプローラーとエディタは、見ているチャンネルかセッションのフォルダを見る（`workbench_folder`）。
         let workspace = self.workbench_folder();
         if self.explorer.set_root(workspace.as_deref()) {
-            self.editor.close_all();
+            self.editor.switch_root(workspace.as_deref());
         }
         self.app_shortcuts(ui, crate::shortcuts::Screen::Main);
         self.search_shortcuts(ui);

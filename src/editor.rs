@@ -18,6 +18,7 @@ use crate::{
     widgets::Segment,
 };
 use eframe::egui::{self, FontId, Frame, RichText, Sense, Ui};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -256,6 +257,10 @@ enum Action {
 pub(crate) struct Editor {
     tabs: Vec<OpenFile>,
     active: usize,
+    /// 見ている作業フォルダ（`switch_root`）。
+    root: Option<PathBuf>,
+    /// ほかの作業フォルダを見ている間、開いていたファイルと選んでいたファイルを覚えておく（作業フォルダごと）。
+    kept: HashMap<PathBuf, (Vec<PathBuf>, Option<PathBuf>)>,
     /// 保存していない変更があるので、閉じてよいか聞いているタブ。
     confirm_close: Option<usize>,
     /// 書いている途中のレビューコメント。
@@ -293,6 +298,8 @@ impl Default for Editor {
         Self {
             tabs: Vec::new(),
             active: 0,
+            root: None,
+            kept: HashMap::new(),
             confirm_close: None,
             draft: None,
             highlight: None,
@@ -397,7 +404,34 @@ impl Editor {
             .unwrap_or(0);
     }
 
-    /// ワークスペースを替えたときに閉じます。保存していない変更があるタブは残します。
+    /// 見る作業フォルダを替えます。前のフォルダのタブは覚えて閉じ（保存していない変更があるものは残す）、`root` で前に
+    /// 開いていたタブを開き直します。
+    pub(crate) fn switch_root(&mut self, root: Option<&Path>) {
+        let active = self.active_path().map(Path::to_path_buf);
+        if let Some(before) = self.root.take() {
+            let paths = self
+                .tabs
+                .iter()
+                .filter(|tab| !tab.dirty())
+                .map(|tab| tab.path.clone())
+                .collect();
+            self.kept.insert(before, (paths, active));
+        }
+        self.close_all();
+        self.root = root.map(Path::to_path_buf);
+        let Some(root) = root else {
+            return;
+        };
+        let (paths, active) = self.kept.remove(root).unwrap_or_default();
+        for path in paths.iter().filter(|path| path.exists()) {
+            self.open(root, path);
+        }
+        self.active = active
+            .and_then(|active| self.tabs.iter().position(|tab| tab.path == active))
+            .unwrap_or(0);
+    }
+
+    /// タブを閉じます。保存していない変更があるタブは残します。
     pub(crate) fn close_all(&mut self) {
         self.tabs.retain(OpenFile::dirty);
         self.active = 0;
@@ -1441,6 +1475,36 @@ fn svg_preview(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 作業フォルダを替えて戻ると_開いていたタブも戻る() {
+        let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let file = |dir: &Path, name: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, "x").unwrap();
+            path
+        };
+        let (a, b, gone) = (
+            file(first.path(), "a.txt"),
+            file(first.path(), "b.txt"),
+            file(first.path(), "gone.txt"),
+        );
+        let mut editor = Editor::default();
+        editor.switch_root(Some(first.path()));
+        for path in [&a, &gone, &b] {
+            editor.open(first.path(), path);
+        }
+        editor.open(first.path(), &a);
+        editor.switch_root(Some(second.path()));
+        assert!(editor.tab_names().is_empty());
+        editor.open(second.path(), &file(second.path(), "c.txt"));
+        std::fs::remove_file(&gone).unwrap();
+        editor.switch_root(Some(first.path()));
+        assert_eq!(editor.tab_names(), ["a.txt", "b.txt"]);
+        assert_eq!(editor.active_path(), Some(a.as_path()));
+        editor.switch_root(Some(second.path()));
+        assert_eq!(editor.tab_names(), ["c.txt"]);
+    }
 
     #[test]
     fn svgを絵にし_外のファイルは読まない() {

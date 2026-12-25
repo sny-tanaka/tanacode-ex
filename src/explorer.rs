@@ -49,6 +49,8 @@ pub(crate) struct Explorer {
     root: Option<PathBuf>,
     /// 開いているフォルダ。
     expanded: HashSet<PathBuf>,
+    /// ほかの作業フォルダを見ている間、開いていたフォルダを覚えておく（作業フォルダごと）。
+    kept: HashMap<PathBuf, HashSet<PathBuf>>,
     /// 読んだフォルダの中身。
     listing: HashMap<PathBuf, Vec<Entry>>,
     /// 名前を書いているところ（作る・名前を変える）。
@@ -381,8 +383,14 @@ impl Explorer {
         if self.root.as_deref() == root {
             return false;
         }
+        let expanded = std::mem::take(&mut self.expanded);
+        if let Some(before) = self.root.take() {
+            self.kept.insert(before, expanded);
+        }
         self.root = root.map(Path::to_path_buf);
-        self.expanded.clear();
+        self.expanded = root
+            .and_then(|root| self.kept.remove(root))
+            .unwrap_or_default();
         self.listing.clear();
         true
     }

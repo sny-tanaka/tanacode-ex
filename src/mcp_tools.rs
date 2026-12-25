@@ -1940,7 +1940,7 @@ mod tests {
                 patch: None,
                 file: None,
                 arguments: Default::default(),
-                judge_allowed: None,
+                judged: Vec::new(),
             }])
         };
         let marker = |file: &Path| {

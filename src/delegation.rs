@@ -30,7 +30,7 @@ pub(crate) enum Route {
     AskMaster(Risk),
 }
 
-/// 明らかに安全な物の種類（記録の行に理由として出す）。
+/// 明らかに安全な物の種類。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SafeKind {
     /// 作業フォルダ・追加フォルダ（根）の中のファイルの作成・書き換え（根の外へ出る物と機微なパスを除く）。自分の worktree の
@@ -42,7 +42,7 @@ pub(crate) enum SafeKind {
     CheckCommand(KnownCommand),
 }
 
-/// 決まりの表が付ける危うさの種類。マスターに判断の材料として渡し、マスターが通したら記録の行を目立たせます。
+/// 決まりの表が付ける危うさの種類。マスターに判断の材料として渡します。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Risk {
     /// 書き換えとコマンドのほかの操作（子エージェント・MCP・ターミナル・ブラウザ・PR へのコメントなど）。

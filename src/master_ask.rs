@@ -167,40 +167,6 @@ pub(crate) enum MasterNote {
     DenyLimit(crate::judge::DenyLimit),
 }
 
-/// マスターが確認に答えたことの記録。誰の・何の確認に・どの判定で・どう答えたか。
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct MasterAnswer {
-    /// 確認を出したメンバー（名前）。
-    pub member: String,
-    pub asked: AnsweredAsk,
-    pub by: AnsweredBy,
-}
-
-/// マスターが答えた（または人に回した）物。
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum AnsweredAsk {
-    /// 確認（許可）。
-    Permission {
-        detail: PermissionDetail,
-        route: crate::delegation::Route,
-    },
-    /// 質問。
-    Question {
-        questions: Vec<crate::question::Question>,
-    },
-}
-
-/// 誰がどう答えたか。
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum AnsweredBy {
-    /// 決まりの表で明らかに安全だったので、マスターに聞かずに通した。
-    Rule(crate::delegation::SafeKind),
-    /// マスターが答えた。
-    Master(MasterVerdict),
-    /// マスターの答えを使えず、人に出した。
-    Fallback(Fallback),
-}
-
 /// マスターに渡す材料。
 #[derive(Clone, Debug)]
 pub(crate) struct AskMaterial {

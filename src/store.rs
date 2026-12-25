@@ -243,9 +243,77 @@ pub(crate) struct ToolEntry {
     /// 入力の正本で、会話を縮めて履歴から消えても、開き直して入力を出せる（tanacode が会話ログの tool_use の入力から
     /// 作るのと同じ）。前の版の行は空。読んだ字は、画面の行にするときに今の決めに直す（`KeptArguments::restored`）。
     pub arguments: crate::tools::KeptArguments,
-    /// 判定役がこの呼び出しの確認を許したときの理由（行に「判定役が許可: 理由」を添える。鍵 `judge_allowed`）。
-    /// 判定役に回らなかった行と、前の版の行は `None`。
-    pub judge_allowed: Option<String>,
+    /// 人の代わりにこの呼び出しの確認や質問へ答えたのがだれかと、その理由（答えた順。行に添える。鍵 `judged`）。
+    /// 1 回の呼び出しで確認がいくつも出ることがある。判定に回らなかった行は空。
+    pub judged: Vec<Judged>,
+}
+
+/// 人の代わりに答えた相手。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum JudgedBy {
+    /// 判定役が確認を許した。
+    Judge,
+    /// チャンネルマスターが確認を許した。
+    Master,
+    /// チャンネルマスターが質問に回答した（回答の中身はツールの結果に入っている）。
+    MasterAnswer,
+}
+
+impl JudgedBy {
+    pub(crate) const ALL: [Self; 3] = [Self::Judge, Self::Master, Self::MasterAnswer];
+
+    /// 保存に使う ID。
+    fn id(self) -> &'static str {
+        match self {
+            Self::Judge => "judge",
+            Self::Master => "master",
+            Self::MasterAnswer => "master_answer",
+        }
+    }
+}
+
+/// 人の代わりに答えた記録（ツールの行に添える）。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Judged {
+    pub by: JudgedBy,
+    pub reason: String,
+}
+
+impl Judged {
+    /// ツールの行 `row` に書きます。判定役の理由は、以前のバージョンが読む鍵 `judge_allowed`（最後の 1 つ）にも書きます。
+    fn write(judged: &[Self], row: &mut Value) {
+        if judged.is_empty() {
+            return;
+        }
+        row["judged"] = judged
+            .iter()
+            .map(|judged| json!({"by": judged.by.id(), "reason": judged.reason}))
+            .collect();
+        if let Some(last) = judged.iter().rfind(|judged| judged.by == JudgedBy::Judge) {
+            row["judge_allowed"] = json!(last.reason);
+        }
+    }
+
+    /// ツールの行から読みます。以前のバージョンの行には `judge_allowed` だけがあります。
+    fn read(row: &Value) -> Vec<Self> {
+        if row["judged"].is_array() {
+            return list(&row["judged"], |judged| {
+                let id = judged["by"].as_str()?;
+                Some(Self {
+                    by: JudgedBy::ALL.into_iter().find(|by| by.id() == id)?,
+                    reason: judged["reason"].as_str()?.to_owned(),
+                })
+            });
+        }
+        row["judge_allowed"]
+            .as_str()
+            .map(|reason| Self {
+                by: JudgedBy::Judge,
+                reason: reason.to_owned(),
+            })
+            .into_iter()
+            .collect()
+    }
 }
 
 /// 保存したエージェントの会話の中身（見た目の行とモデルに渡す履歴）を、読んだか（`StoredAgent::conversation`）。
@@ -727,9 +795,7 @@ pub(crate) fn entry_to_value(entry: &Entry) -> Value {
                 if row.arguments.omitted > 0 {
                     value["arguments_omitted"] = json!(row.arguments.omitted);
                 }
-                if let Some(reason) = &row.judge_allowed {
-                    value["judge_allowed"] = json!(reason);
-                }
+                Judged::write(&row.judged, &mut value);
                 value
             }).collect::<Vec<_>>(),
         }),
@@ -789,7 +855,7 @@ pub(crate) fn entry_from_value(value: &Value) -> Option<Entry> {
                     omitted: count(&row["arguments_omitted"]),
                 },
                 // 前の版の行には無い。
-                judge_allowed: row["judge_allowed"].as_str().map(str::to_owned),
+                judged: Judged::read(row),
             })
         })),
         "mention" => Entry::Mention {
@@ -1044,7 +1110,7 @@ pub(crate) mod tests {
                             text: r#"{"path":"README.md"}"#.to_owned(),
                             omitted: 4,
                         },
-                        judge_allowed: None,
+                        judged: Vec::new(),
                     },
                     ToolEntry {
                         id: "2".to_owned(),
@@ -1055,7 +1121,10 @@ pub(crate) mod tests {
                         patch: Some(crate::diff::unified("a\n", "b\n")),
                         file: None,
                         arguments: Default::default(),
-                        judge_allowed: Some("作業に要るテスト".to_owned()),
+                        judged: vec![Judged {
+                            by: JudgedBy::Judge,
+                            reason: "作業に必要なテスト".to_owned(),
+                        }],
                     },
                 ]),
                 Entry::Notice {
@@ -1517,5 +1586,33 @@ pub(crate) mod tests {
             Some(provider)
         );
         assert!(valid_id(&new_id()) && !valid_id("../escape") && !valid_id(""));
+    }
+
+    #[test]
+    fn 人の代わりに答えた記録は全部を順に保存し_以前の形も読む() {
+        let judged: Vec<Judged> = [
+            (JudgedBy::Master, "一つ目"),
+            (JudgedBy::Judge, "二つ目"),
+            (JudgedBy::Master, "三つ目"),
+            (JudgedBy::MasterAnswer, "四つ目"),
+        ]
+        .into_iter()
+        .map(|(by, reason)| Judged {
+            by,
+            reason: reason.to_owned(),
+        })
+        .collect();
+        let mut row = json!({});
+        Judged::write(&judged, &mut row);
+        assert_eq!(Judged::read(&row), judged);
+        assert_eq!(row["judge_allowed"], "二つ目");
+        assert_eq!(
+            Judged::read(&json!({"judge_allowed": "前の理由"})),
+            [Judged {
+                by: JudgedBy::Judge,
+                reason: "前の理由".to_owned(),
+            }]
+        );
+        assert_eq!(Judged::read(&json!({})), []);
     }
 }

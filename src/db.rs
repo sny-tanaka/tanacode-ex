@@ -85,11 +85,11 @@ pub(crate) struct StoredDraft {
     pub images: Vec<String>,
     pub pastes: Vec<String>,
     pub quote: Option<PostQuote>,
-    /// `text` に、アプリが入れた引用。
-    pub input_quotes: crate::judge::InputQuotes,
+    /// `text` のうち、人が打っていない部分。
+    pub inserted: crate::judge::InsertedText,
 }
 
-/// 下書きの文に、アプリが入れた引用（JSON の配列。分けられない文なら null）。`SCHEMA_VERSION` には数えず、開くたびに無ければ
+/// 下書きの文のうち、人が打っていない部分（`judge::TextPart` の JSON の配列。分けられない文なら null）。`SCHEMA_VERSION` には数えず、開くたびに無ければ
 /// 作ります（`prepare`）。以前のバージョンが下書きを書き換えると行が古くなるので、同じ文（`text`）の下書きにだけ使います。
 const DRAFT_QUOTES: &str = "
 CREATE TABLE IF NOT EXISTS draft_quotes (
@@ -2464,7 +2464,7 @@ impl Db {
                     draft.kind,
                     draft.id,
                     draft.text,
-                    json!(draft.input_quotes).to_string()
+                    crate::judge::TextPart::list_value(&draft.inserted).to_string()
                 ])?;
             }
         }
@@ -2494,10 +2494,10 @@ impl Db {
                     pastes: list(row.get(5)?),
                     quote: quote_from_column(row.get(6)?),
                     // 行が無ければ（以前のバージョンの下書き）、分けられない文。
-                    input_quotes: row
+                    inserted: row
                         .get::<_, Option<String>>(7)?
-                        .and_then(|quotes| serde_json::from_str(&quotes).ok())
-                        .flatten(),
+                        .and_then(|inserted| serde_json::from_str(&inserted).ok())
+                        .and_then(|inserted| crate::judge::TextPart::list_from(&inserted)),
                 })
             })?
             .collect()
@@ -6347,7 +6347,7 @@ mod tests {
         let path = path_in(dir.path());
         let draft =
             |kind: &str, id: &str, text: &str, images: &[&str], pastes: &[&str]| StoredDraft {
-                input_quotes: Some(Vec::new()),
+                inserted: Some(Vec::new()),
                 kind: kind.to_owned(),
                 id: id.to_owned(),
                 channel: "c-1".to_owned(),
@@ -6467,7 +6467,7 @@ mod tests {
                 quote_of(&first),
             );
             let draft = StoredDraft {
-                input_quotes: Some(Vec::new()),
+                inserted: Some(Vec::new()),
                 kind: "channel".to_owned(),
                 id: "c-1".to_owned(),
                 channel: "c-1".to_owned(),

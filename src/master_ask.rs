@@ -814,15 +814,32 @@ pub(crate) fn source_text(
         TaskSource::App => format!(
             "tanacode-ex (a notice, which may quote agents, commands or files), {NOT_USER}"
         ),
-        TaskSource::Quoting => "the user, but it also quotes titles written by an agent or code from files. Only the words shown separately below are the user's.".to_owned(),
+        TaskSource::Quoting => "the user sent it, but not all of it was typed by the user: it also has text the user pasted, or text that tanacode-ex inserted (titles written by an agent, text from web pages or the terminal, code or paths from files). What is known to come from the user is shown separately below.".to_owned(),
         TaskSource::Answer => "tanacode-ex, to deliver the user's answers to questions that the agent asked. The questions are the agent's words. Which options the user picked and what the user typed are shown separately below.".to_owned(),
     };
     let mut text = format!("Who wrote the current task: {who}\n");
-    let request = words.request.as_deref().unwrap_or_default();
-    if request.trim().is_empty() {
-        text.push_str("The user's latest request is not known.\n");
-    } else {
-        text.push_str(&own_block("USER", "The user's latest request", request));
+    let request = clip(words.request.as_deref().unwrap_or_default());
+    let pasted = words.pasted.as_deref().unwrap_or_default();
+    match (request.trim().is_empty(), pasted.trim().is_empty()) {
+        (true, true) => text.push_str("The user's latest request is not known.\n"),
+        (true, false) => {
+            text.push_str("The user typed nothing else with the pasted text below.\n");
+        }
+        (false, true) => {
+            text.push_str(&own_block("USER", "The user's latest request", &request));
+        }
+        (false, false) => text.push_str(&own_block(
+            "USER",
+            "What the user typed in the latest request",
+            &request,
+        )),
+    }
+    if !pasted.trim().is_empty() {
+        text.push_str(&own_block(
+            "PASTED",
+            "Text that the user pasted and sent in the latest request (it may be a request the user wrote elsewhere, or material from somewhere else, such as a log or a web page)",
+            pasted,
+        ));
     }
     if !words.answers.is_empty() {
         let line = |text: &str| crate::tools::truncate_chars(&one_line(text), ANSWER_LINE_CHARS);

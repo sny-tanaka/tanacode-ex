@@ -28,7 +28,11 @@ impl ReviewComment {
     }
 
     /// 送る本文のうち、引用したコードの分（人が書いた文ではない）。
-    pub(crate) fn quoted(&self) -> String {
+    pub(crate) fn part(&self) -> crate::judge::TextPart {
+        crate::judge::TextPart::Quote(self.quoted())
+    }
+
+    fn quoted(&self) -> String {
         format!("```\n{}\n```\n", self.quote)
     }
 }

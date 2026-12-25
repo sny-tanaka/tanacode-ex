@@ -294,7 +294,11 @@ impl TanacodeApp {
         }
         if !folders.is_empty() {
             let text = folders.join("\n");
-            self.append_input(&key, &text, Some(vec![text.clone()]));
+            self.append_input(
+                &key,
+                &text,
+                Some(vec![crate::judge::TextPart::quote(&text)]),
+            );
         }
         self.attach_each(key, files);
     }
@@ -387,7 +391,7 @@ impl TanacodeApp {
         }
         self.pastes.remove(key);
         self.quotes.remove(key);
-        self.input_quotes.remove(key);
+        self.inserted_text.remove(key);
     }
 
     /// 裏の糸が終えた物を片付けます。依頼に中身を添えられる画像だった物は画像にし、読めなかった・写せなかった物は入力欄から
@@ -744,13 +748,13 @@ impl TanacodeApp {
         self.send_from_phone_quoting(index, (text, quote), Some(&[]), files, now)
     }
 
-    /// [`Self::send_from_phone`] と同じですが、`text` にアプリが添えた引用 `quotes` が入っています
+    /// [`Self::send_from_phone`] と同じですが、`text` に人が打っていない部分 `inserted` が入っています
     /// （分けられない文なら `None`）。
     pub(super) fn send_from_phone_quoting(
         &mut self,
         index: usize,
         (text, quote): (&str, Option<PostQuote>),
-        quotes: Option<&[String]>,
+        inserted: Option<&[crate::judge::TextPart]>,
         files: &[PhoneFile],
         now: f64,
     ) -> SendOutcome {
@@ -773,11 +777,11 @@ impl TanacodeApp {
             return SendOutcome::refused(self.l.t("phone_comments_gone"));
         }
         let body = crate::review::compose(text, &comments, &self.l.t("review_prompt"));
-        let code = comments.iter().map(crate::review::ReviewComment::quoted);
-        let parts = match quotes {
-            Some(quotes) => {
-                let quotes: Vec<String> = quotes.iter().cloned().chain(code).collect();
-                crate::judge::UserText::split(&body, &quotes)
+        let code = comments.iter().map(crate::review::ReviewComment::part);
+        let parts = match inserted {
+            Some(inserted) => {
+                let inserted: Vec<_> = inserted.iter().cloned().chain(code).collect();
+                crate::judge::UserText::split(&body, &inserted)
             }
             None => crate::judge::UserText::Unknown,
         };

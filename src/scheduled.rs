@@ -1576,7 +1576,7 @@ mod tests {
         let store = Scheduled::memory();
         let message = store.add_due("a", "題 質問", By::User, 1).unwrap();
         assert_eq!(store.parts(&message.id), UserText::Unknown);
-        let parts = UserText::split("題 質問", &["題 ".to_owned()]);
+        let parts = UserText::split("題 質問", &[crate::judge::TextPart::quote("題 ")]);
         store.set_parts(&message.id, &parts);
         assert_eq!(store.parts(&message.id), parts);
     }

@@ -136,7 +136,7 @@ impl TanacodeApp {
                 match self.send_from_phone_quoting(
                     index,
                     (&asked.prompt(), None),
-                    Some(std::slice::from_ref(&asked.head)),
+                    Some(&[asked.quote()]),
                     &[],
                     now,
                 ) {

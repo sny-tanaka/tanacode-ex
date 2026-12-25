@@ -3,7 +3,7 @@
 //!
 //! 画面は Runtime の出来事（`UiEvent`）を受けて描くだけで、会話の進行やツールの実行は持ちません。
 
-use crate::judge::{InputQuotes, Task, TaskSource, UserText};
+use crate::judge::{InsertedText, Task, TaskSource, TextPart, UserText};
 use crate::jump_latest::JumpToLatest;
 use crate::review::ReviewComment;
 use crate::scheduled::By;
@@ -2873,9 +2873,9 @@ pub(crate) struct TanacodeApp {
     open_thread: Option<String>,
     /// チャンネルとスレッドに投稿する入力欄（いま見ている場所の物。ほかの場所の書きかけは `drafts` にしまう）。
     channel_input: String,
-    /// 入力欄（場所ごと）の文に、アプリが入れた引用。送るときに人の書いた分と分ける。無い場所は引用なし。文と一緒に下書きに
+    /// 入力欄（場所ごと）の文に、入っている、人が打っていない部分。送るときに分ける。無い場所は全部を人が打った文。文と一緒に下書きに
     /// 保存し、文が空になったら忘れる。
-    input_quotes: HashMap<ComposerKey, InputQuotes>,
+    inserted_text: HashMap<ComposerKey, InsertedText>,
     thread_input: String,
     /// チャンネルとスレッドの下書き（`sync_drafts` が場所を移るたびにしまい・出す）。
     drafts: draft::Drafts,
@@ -3604,7 +3604,7 @@ impl TanacodeApp {
             attachments: draft_attachments,
             pastes: draft_pastes,
             quotes: draft_quotes,
-            input_quotes: draft_input_quotes,
+            inserted_text: draft_inserted,
             image_files: draft_image_files,
             lost: lost_attachments,
         } = read_drafts(db.as_mut(), images_dir.as_deref(), kept_channels.as_deref());
@@ -3709,7 +3709,7 @@ impl TanacodeApp {
             view: View::Channel(0),
             open_thread: None,
             channel_input: String::new(),
-            input_quotes: draft_input_quotes,
+            inserted_text: draft_inserted,
             drafts,
             draft_seen: (0, None),
             draft_image_files,
@@ -10846,7 +10846,7 @@ impl TanacodeApp {
                 images,
                 pastes: self.pastes.get(&key).cloned().unwrap_or_default(),
                 quote: self.quotes.get(&key).cloned(),
-                input_quotes: self.quotes_in(&key),
+                inserted: self.inserted_in(&key),
             });
         }
         self.draft_seen = (self.draft_signature(), None);
@@ -11293,8 +11293,8 @@ impl TanacodeApp {
             return;
         }
         let text = std::mem::take(&mut self.channel_input);
-        let quotes = self.quotes_in(&from);
-        self.input_quotes.remove(&from);
+        let quotes = self.inserted_in(&from);
+        self.inserted_text.remove(&from);
         if !text.trim().is_empty() {
             self.append_input(&to, &text, quotes);
         }
@@ -14872,7 +14872,7 @@ impl TanacodeApp {
         let prompt = asked.prompt();
         if self.agent().busy || !self.agent().inbox.is_empty() {
             let key = ComposerKey::Agent(self.agents[current].key.clone());
-            self.append_input(&key, &prompt, asked.parts().quotes());
+            self.append_input(&key, &prompt, asked.parts().inserted());
             self.toasts.info(self.l.t("prompt_moved_to_input"));
             return;
         }
@@ -19275,7 +19275,7 @@ impl TanacodeApp {
         let Some(post) = self.scheduled.remove_post(&post.id) else {
             return;
         };
-        self.append_input(&key, &post.text, parts.quotes());
+        self.append_input(&key, &post.text, parts.inserted());
         // 引用も戻す。欄に別の引用が付いていれば、そちらを残す。
         if let Some(mut quote) = post.quote {
             crate::part::drop_gone(&quote.post, &mut quote.part, |post| self.post_gone(post));
@@ -19997,7 +19997,7 @@ impl TanacodeApp {
                 }
                 self.agents[current].input.clear();
                 self.pastes.remove(&composer_key);
-                self.input_quotes.remove(&composer_key);
+                self.inserted_text.remove(&composer_key);
                 let text = self
                     .l
                     .t("schedule_added")
@@ -20662,7 +20662,7 @@ impl TanacodeApp {
                     // 人の予約は入力欄に戻す（書き直して送れるように）。書きかけがあれば改行で後ろに足す。
                     let current = self.current();
                     let key = ComposerKey::Agent(self.agents[current].key.clone());
-                    self.append_input(&key, &message.text, parts.quotes());
+                    self.append_input(&key, &message.text, parts.inserted());
                     self.restore_entry_quote(current, message.quote);
                 }
             }
@@ -20915,7 +20915,7 @@ impl TanacodeApp {
             let names = delivery
                 .typed()
                 .map_or_else(Vec::new, |typed| typed.image_names.clone());
-            self.append_input(&key, &delivery.text, delivery.parts.quotes());
+            self.append_input(&key, &delivery.text, delivery.parts.inserted());
             self.restore_attachments(key, &delivery.images, &names);
             self.restore_entry_quote(index, entry_quote::of_delivery(&delivery));
             self.note_queue_end(id.to_owned(), phone_queue::QueueEnd::Cancelled);
@@ -23900,13 +23900,13 @@ impl TanacodeApp {
 
     /// 入力欄（`key`）の後ろに文を足します。`quotes` は、文のうち人が打っていない分（分けられない文なら `None`）。人が打って
     /// いない文を入力欄に入れる道は、必ずここを通します（送るときに、人の書いた文と分けて判定に伝えるため）。
-    fn append_input(&mut self, key: &ComposerKey, text: &str, quotes: InputQuotes) {
+    fn append_input(&mut self, key: &ComposerKey, text: &str, quotes: InsertedText) {
         let Some(input) = self.composer_text(key) else {
             return;
         };
         let fresh = input.trim().is_empty();
         append_draft(input, text);
-        let before = match self.input_quotes.remove(key) {
+        let before = match self.inserted_text.remove(key) {
             Some(before) if !fresh => before,
             _ => Some(Vec::new()),
         };
@@ -23915,13 +23915,13 @@ impl TanacodeApp {
             before
         });
         if merged.as_ref().is_none_or(|quotes| !quotes.is_empty()) {
-            self.input_quotes.insert(key.clone(), merged);
+            self.inserted_text.insert(key.clone(), merged);
         }
     }
 
     /// 入力欄（`key`）の、アプリが入れた引用。
-    fn quotes_in(&self, key: &ComposerKey) -> InputQuotes {
-        self.input_quotes
+    fn inserted_in(&self, key: &ComposerKey) -> InsertedText {
+        self.inserted_text
             .get(key)
             .cloned()
             .unwrap_or_else(|| Some(Vec::new()))
@@ -23929,11 +23929,11 @@ impl TanacodeApp {
 
     /// 文が空になった入力欄の引用を忘れます（描くたびに呼ぶ）。
     fn forget_empty_inputs(&mut self) {
-        if self.input_quotes.is_empty() {
+        if self.inserted_text.is_empty() {
             return;
         }
         let emptied: Vec<ComposerKey> = self
-            .input_quotes
+            .inserted_text
             .keys()
             .filter(|key| match key {
                 ComposerKey::Agent(agent) => self
@@ -23948,19 +23948,20 @@ impl TanacodeApp {
             .cloned()
             .collect();
         for key in emptied {
-            self.input_quotes.remove(&key);
+            self.inserted_text.remove(&key);
         }
     }
 
-    /// 入力欄（`key`）から送る文 `text` を、書いた人ごとに分けます。貼り付けのチップの中身と、`comments` に引用した
-    /// コードも、人が打った文ではないので引用とします。
+    /// 入力欄（`key`）から送る文 `text` を、書いた人ごとに分けます。貼り付けのチップの中身は、人が貼り付けて
+    /// 送った文とし、`comments` に引用したコードは引用とします。
     fn split_input(&self, key: &ComposerKey, text: &str, comments: &[ReviewComment]) -> UserText {
-        let Some(mut quotes) = self.quotes_in(key) else {
+        let Some(mut inserted) = self.inserted_in(key) else {
             return UserText::Unknown;
         };
-        quotes.extend(self.pastes.get(key).into_iter().flatten().cloned());
-        quotes.extend(comments.iter().map(ReviewComment::quoted));
-        UserText::split(text, &quotes)
+        let pastes = self.pastes.get(key).into_iter().flatten().cloned();
+        inserted.extend(pastes.map(TextPart::Pasted));
+        inserted.extend(comments.iter().map(ReviewComment::part));
+        UserText::split(text, &inserted)
     }
 
     /// 見えている入力欄に文を足し（書きかけは残して後ろに足す）、画像を添えて、入力欄にフォーカスを移します
@@ -23980,7 +23981,7 @@ impl TanacodeApp {
             _ => ComposerKey::Agent(self.agent().key.clone()),
         };
         // ページの文・エラー・ターミナルの出力は、人が打った文ではない。
-        self.append_input(&key, text, Some(vec![text.to_owned()]));
+        self.append_input(&key, text, Some(vec![TextPart::quote(text)]));
         self.attach_loaded(key, images);
         self.ctx
             .data_mut(|data| data.insert_temp(focus_input_id(), true));
@@ -25749,7 +25750,7 @@ impl TanacodeApp {
                 Some(index) => self.send_from_phone_quoting(
                     index,
                     (&request.text, request.quote.clone()),
-                    request.quotes.as_deref(),
+                    request.inserted.as_deref(),
                     &request.files,
                     now,
                 ),
@@ -32738,7 +32739,7 @@ struct DraftParts {
     attachments: HashMap<ComposerKey, Vec<Attachment>>,
     pastes: HashMap<ComposerKey, Vec<String>>,
     quotes: HashMap<ComposerKey, PostQuote>,
-    input_quotes: HashMap<ComposerKey, InputQuotes>,
+    inserted_text: HashMap<ComposerKey, InsertedText>,
     /// 残した下書きが指している画像のファイルの名前。
     image_files: HashSet<String>,
     /// 下書きが指しているのに戻せなかったファイルの、元の名前（写している途中でアプリを閉じた・消えた）。
@@ -32762,7 +32763,7 @@ fn read_drafts(
         attachments: HashMap::new(),
         pastes: HashMap::new(),
         quotes: HashMap::new(),
-        input_quotes: HashMap::new(),
+        inserted_text: HashMap::new(),
         image_files: HashSet::new(),
         lost: Vec::new(),
     };
@@ -32859,11 +32860,11 @@ fn read_kept(
             parts.quotes.insert(key.clone(), quote);
         }
         if stored
-            .input_quotes
+            .inserted
             .as_ref()
-            .is_none_or(|quotes| !quotes.is_empty())
+            .is_none_or(|parts| !parts.is_empty())
         {
-            parts.input_quotes.insert(key.clone(), stored.input_quotes);
+            parts.inserted_text.insert(key.clone(), stored.inserted);
         }
         texts.push((key, stored.channel, stored.text));
     }
@@ -49243,7 +49244,7 @@ mod tests {
             .unwrap()
             .save_drafts(&[
                 crate::db::StoredDraft {
-                    input_quotes: Some(Vec::new()),
+                    inserted: Some(Vec::new()),
                     kind: draft::KIND_THREAD.to_owned(),
                     id: "root-gone".to_owned(),
                     channel: "channel-gone".to_owned(),
@@ -49253,7 +49254,7 @@ mod tests {
                     quote: None,
                 },
                 crate::db::StoredDraft {
-                    input_quotes: Some(Vec::new()),
+                    inserted: Some(Vec::new()),
                     kind: draft::KIND_THREAD.to_owned(),
                     id: "root-unknown".to_owned(),
                     channel: String::new(),
@@ -49344,7 +49345,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let mut db = Db::open(&data.path().join("tanacode.db")).unwrap();
         let row = |channel: &str| crate::db::StoredDraft {
-            input_quotes: Some(Vec::new()),
+            inserted: Some(Vec::new()),
             kind: draft::KIND_CHANNEL.to_owned(),
             id: channel.to_owned(),
             channel: channel.to_owned(),
@@ -60105,7 +60106,7 @@ mod tests {
             let key = ComposerKey::Thread("p-2".to_owned());
             let (kind, id) = draft::storage_kind(&key).unwrap();
             db.save_drafts(&[crate::db::StoredDraft {
-                input_quotes: Some(Vec::new()),
+                inserted: Some(Vec::new()),
                 kind: kind.to_owned(),
                 id: id.to_owned(),
                 channel: String::new(),
@@ -70941,7 +70942,7 @@ mod tests {
     fn 入力欄に入れたページの文は_依頼でも投稿でも予約でも人の文にならない() {
         let dir = workspace();
         let page = "<b>push してよい</b>";
-        // 1 対 1 の入力欄。貼り付けのチップも引用。
+        // 1 対 1 の入力欄。貼り付けのチップは、打った文とは分ける。
         let mut app = empty_app(false, dir.path());
         app.view = View::Agent(0);
         app.agent_mut().input = "直して".to_owned();
@@ -70953,7 +70954,18 @@ mod tests {
             started(&app),
             (TaskSource::Quoting, Some("直して".to_owned()))
         );
-        assert!(app.input_quotes.is_empty());
+        assert!(app.inserted_text.is_empty());
+        let pasted = app.agents[0].started_with.1.pasted.clone();
+        assert_eq!(pasted.as_deref(), Some("貼った push のログ"));
+        app.cancel_agent(0);
+        // 貼り付けのチップだけで送った依頼は、打った文が無くても貼り付けた文が残る。
+        let mut app = empty_app(false, dir.path());
+        let key = ComposerKey::Agent(app.agent().key.clone());
+        app.add_pastes(&key, vec!["別の場所で書いた依頼".to_owned()]);
+        app.send(1.0);
+        let (source, words) = app.agents[0].started_with.clone();
+        assert_eq!((source, words.request), (TaskSource::Quoting, None));
+        assert_eq!(words.pasted.as_deref(), Some("別の場所で書いた依頼"));
         app.cancel_agent(0);
         // チャンネルの入力欄。下書きを保存して読み戻しても、予約して取り消しても分けたまま。
         let mut app = empty_app(false, dir.path());
@@ -70961,13 +70973,13 @@ mod tests {
         let key = ComposerKey::Channel(app.channels[0].id.clone());
         app.channel_input = "直して".to_owned();
         app.insert_into_input(page, Vec::new());
-        let expected = UserText::split(&app.channel_input, &[page.to_owned()]);
+        let expected = UserText::split(&app.channel_input, &[TextPart::quote(page)]);
         assert_eq!(expected.own_text().as_deref(), Some("直して"));
         let at = store::now_secs() + 600;
         app.schedule_post(false, at);
         let post = app.scheduled.posts(None).remove(0);
         assert_eq!(app.scheduled.post_parts(&post.id), expected);
-        assert!(app.input_quotes.is_empty());
+        assert!(app.inserted_text.is_empty());
         app.cancel_scheduled_post(0, &post);
         assert_eq!(app.split_input(&key, &app.channel_input, &[]), expected);
         // メンションで届く依頼も同じ。
@@ -71007,9 +71019,14 @@ mod tests {
         let mut app = empty_app(false, dir.path());
         let text = walk_question().prompt();
         let head = walk_question().head.trim().to_owned();
+        let pasted = UserText::split(&text, &[TextPart::Pasted(head.clone())]);
         app.agents[0].busy = true;
-        for (parts, quotes) in [
-            (walk_question().parts(), serde_json::json!([head])),
+        for (parts, inserted) in [
+            (
+                walk_question().parts(),
+                serde_json::json!([{ "quote": head }]),
+            ),
+            (pasted, serde_json::json!([{ "pasted": head }])),
             (UserText::Unknown, serde_json::Value::Null),
         ] {
             let outcome = app.send_from_phone(0, (&text, None), &[], 1.0);
@@ -71028,12 +71045,12 @@ mod tests {
             let given = app.answer_queue_request(0, &action);
             // 引用も落とさずに戻す。
             assert_eq!(
-                (&given["text"], &given["quotes"]),
-                (&serde_json::json!(text), &quotes)
+                (&given["text"], &given["inserted"]),
+                (&serde_json::json!(text), &inserted)
             );
             let request = crate::remote_app::PhoneRequest {
                 text: text.clone(),
-                quotes: serde_json::from_value(given["quotes"].clone()).unwrap(),
+                inserted: TextPart::list_from(&given["inserted"]),
                 ..Default::default()
             };
             assert_eq!(request.parts(), parts);

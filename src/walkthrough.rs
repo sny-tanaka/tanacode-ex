@@ -550,9 +550,14 @@ pub(crate) struct Asked {
 }
 
 impl Asked {
+    /// 質問の前に添える文（人が打っていない）。
+    pub(crate) fn quote(&self) -> crate::judge::TextPart {
+        crate::judge::TextPart::quote(&self.head)
+    }
+
     /// 書いた人ごとに分けた文。
     pub(crate) fn parts(&self) -> crate::judge::UserText {
-        crate::judge::UserText::split(&self.prompt(), std::slice::from_ref(&self.head))
+        crate::judge::UserText::split(&self.prompt(), &[self.quote()])
     }
 
     /// エージェントに送る文。

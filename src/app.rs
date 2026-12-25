@@ -7137,7 +7137,9 @@ impl TanacodeApp {
                     && agent.inbox.iter().any(|delivery| {
                         delivery.channel == channel.id
                             && match &delivery.reason {
-                                DeliveryReason::Mention => here(&delivery.post),
+                                DeliveryReason::Mention | DeliveryReason::Answered(_) => {
+                                    here(&delivery.post)
+                                }
                                 DeliveryReason::Unmentioned { posts, .. } => {
                                     posts.iter().any(|post| here(post))
                                 }
@@ -13410,7 +13412,7 @@ impl TanacodeApp {
             .t("compact_failed_notice")
             .replace("{name}", &self.agents[index].name);
         if !self.window_focused {
-            self.notify_agent(index, text);
+            self.notify_agent(index, text, None);
         } else if self.view != View::Agent(index) {
             self.toasts.error(text);
         }

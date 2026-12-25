@@ -183,6 +183,9 @@ fn 別の作業の後ろで待つ依頼は_頼んだスレッドにだけ順番�
         state: ThreadWorkState::Queued,
     }];
     assert_eq!(app.thread_work(0, &second), queued);
+    // 質問への回答も、質問したスレッドで順番を待つ。
+    app.agents[1].inbox[0].reason = DeliveryReason::Answered(Vec::new());
+    assert_eq!(app.thread_work(0, &second), queued);
     assert!(matches!(
         app.thread_work(0, &first)[..],
         [ThreadWork {
@@ -282,6 +285,7 @@ fn まとめた依頼の作業は_どのスレッドにも出し_ほかのスレ
     let delivery = Delivery {
         header: "まとめ".to_owned(),
         text: "続きもお願いします".to_owned(),
+        parts: crate::judge::UserText::own("続きもお願いします"),
         prompt: "続きもお願いします".to_owned(),
         channel,
         post: posts[1].clone(),
@@ -335,6 +339,7 @@ fn 次に始まる依頼が無ければ_停止のあとに続けて始めると�
     let held = Delivery {
         header: String::new(),
         text: "あとで".to_owned(),
+        parts: crate::judge::UserText::own("あとで"),
         prompt: "あとで".to_owned(),
         channel: String::new(),
         post: String::new(),

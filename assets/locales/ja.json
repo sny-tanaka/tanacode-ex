@@ -1461,6 +1461,7 @@
   "remote_app_working_now": "{name} が作業中です",
   "remote_app_terminal_new": "新しいターミナル（{place}）",
   "remote_app_file_more": "そのほかの操作",
+  "remote_app_logout_offline": "ログアウトを Mac に伝えられませんでした。このスマホの書きかけと通知の登録は削除しましたが、Mac にはログインの状態が残っています（使わないと 30 分で終了します）。すぐに終了するには、Mac の「設定」の「リモート操作」で「切断」を押してください。",
   "remote_app_logout_confirm": "ログアウトすると、下書きと保存していない編集がこのスマホから削除されます。ログアウトしますか？",
   "remote_app_error_offline": "Mac に接続していません。",
   "remote_app_changes": "変更",

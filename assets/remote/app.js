@@ -211,6 +211,7 @@
       sendVisible();
       sendOpen();
       cards.joined();
+      if (viewer) viewer.joined();
       // つなぎ直したら、見張りを頼み直し（見張りは接続ごと）、切れていた間の変更を読み直す
       if (inFiles()) resync();
       // 変更の一覧は、つなぎ直したら見張りを頼み直し（見張りは接続ごと）、読み直す（切れていた間の変更も出す）
@@ -415,6 +416,8 @@
     const hash = new URLSearchParams(params).toString();
     // 続けて押した 2 回目で、同じ画面を 2 つ重ねない
     if (landSlide() && hash === location.hash.slice(1)) return;
+    // 後ろの画面へ移るなら、画像や動画を閉じるだけでよい
+    if (viewer && hash === route().toString()) { viewer.leave(); return; }
     if (!leaving(hash)) return;
     slide(stay ? '' : way, () => move(hash, params, trail, stay));
   };
@@ -4322,8 +4325,10 @@
     // Esc や Android の戻る操作は、ブラウザが先にダイアログを閉じることがある
     node.addEventListener('cancel', (event) => { event.preventDefault(); leave(); });
     const frame = {
-      node, stage, pager, waits, leave,
+      node, head, stage, pager, waits, leave,
       leaving: () => leaving,
+      // つなぎ直した
+      joined() {},
       // 保存のボタン（path が空なら出さない）
       keep(path) {
         if (keep.dataset.path === path) return;
@@ -4613,6 +4618,10 @@
     let retried = -1;
     // 最後に操作を知らせた時刻（開いた時も含む）
     let touched = 0;
+    // つながるのを待っている間の、続きの位置と、再生していたか
+    let waiting = null;
+    const cut = el('p', 'connection', M.disconnected);
+    cut.setAttribute('role', 'status');
     const release = () => {
       if (media) call('media_close', { agent, media }).catch(() => {});
       media = '';
@@ -4636,7 +4645,9 @@
     video.disableRemotePlayback = true;
     const say = (text) => stage.replaceChildren(el('p', 'viewer-note', text));
     // 開いて再生する。from: 続きから始める位置
-    const start = async (from) => {
+    const start = async (from, playing = true) => {
+      waiting = null;
+      cut.remove();
       try {
         const made = await call('media_open', { agent, path });
         media = made.id;
@@ -4646,17 +4657,27 @@
         video.src = made.url;
         if (from > 0) video.currentTime = from;
         // 拒否されたら、再生バーのボタンで始めてもらう
-        video.play().catch(() => {});
+        if (playing) video.play().catch(() => {});
       } catch (error) {
-        if (viewer === frame) say(error.message === 'wrong_kind' ? M.video_failed : failure(error));
+        if (viewer !== frame) return undefined;
+        if (error.message !== 'offline') say(error.message === 'wrong_kind' ? M.video_failed : failure(error));
+        else {
+          // つながったら、続きから開く
+          waiting = { from, playing };
+          retried = -1;
+          frame.head.append(cut);
+        }
       }
       return undefined;
     };
+    frame.joined = () => { if (waiting) start(waiting.from, waiting.playing); };
     // 通信が切れた・ファイルが変わったときも同じ知らせなので、1 度は開き直す。同じ所でまた止まれば、再生できない形式とみなす
     video.addEventListener('error', () => {
       if (viewer !== frame || !media) return;
       release();
       const at = video.currentTime || 0;
+      // 一時停止している間に Mac が送るのをやめた。続きを読むのは、再生を始めてから
+      if (video.paused) { start(at, false); return; }
       if (retried >= 0 && at - retried < 1) { say(M.video_failed); return; }
       retried = at;
       start(at);
@@ -5917,8 +5938,11 @@
     const { path } = file;
     const progress = el('span', 'file-note');
     progress.append(el('span'));
+    // 表示できないファイルは、端末に保存して開くことが多いので、メニューに入れない
+    const hidden = file.data && !['text', 'image', 'pdf'].includes(file.data.kind);
+    if (hidden) tools.append(downloadButton(path));
     // 編集中に出すと、編集の「保存」と取り違える
-    const save = file.editing ? [] : [sheetRow('download', M.file_download, () => download(path, progress, ''))];
+    const save = file.editing || hidden ? [] : [sheetRow('download', M.file_download, () => download(path, progress, ''))];
     // 添えたファイルの写し（読むだけ）は、名前もゴミ箱も変えられない
     moreTools(tools, path, false, file.data && file.data.paths, Boolean(file.data && file.data.readonly), save);
     tools.append(progress);
@@ -8242,13 +8266,18 @@
       setPush('off');
     }
   }
+  // この端末のプッシュ通知の購読を解除する
+  async function dropSubscription() {
+    if (!pushSupported) return;
+    const registration = await workerRegistration();
+    const subscription = registration ? await registration.pushManager.getSubscription() : null;
+    if (subscription) await subscription.unsubscribe();
+  }
   async function turnPushOff() {
     setPush('busy');
     try {
       await call('push_unsubscribe');
-      const registration = await workerRegistration();
-      const subscription = registration ? await registration.pushManager.getSubscription() : null;
-      if (subscription) await subscription.unsubscribe();
+      await dropSubscription();
     } catch {
       /* Mac に届かなければ、この端末の購読は外さずに「切」と出す（tanacode と同じ）。次に開いたとき、残った購読を送り直して「入」に戻る */
     } finally {
@@ -8266,7 +8295,7 @@
     navigator.serviceWorker.addEventListener('message', (event) => {
       const data = event.data || {};
       if (data.type !== OPEN_AGENT || typeof data.agent !== 'string') return;
-      if (Place.leads({ key: opened(), panel: inPanel() }, data.agent)) go({ a: data.agent });
+      if (Place.leads({ key: opened(), panel: covered() }, data.agent)) go({ a: data.agent });
     });
   }
 
@@ -8324,11 +8353,19 @@
   $('me').append(icon('user'), el('span', '', M.me_title));
   $('me').addEventListener('click', () => go({ v: 'me' }));
   $('logout').append(icon('logout'), el('span', '', M.logout));
+  const LOGOUT_MS = 10000;
   $('logout').addEventListener('click', async () => {
     keepDrafts();
     if ((unsaved() || Kept.any(localStorage)) && !window.confirm(M.logout_confirm)) return;
     forgetTexts();
-    try { await post('/api/logout', {}); } catch { /* もう切れていても、ログインの画面へ戻す */ }
+    // 端末の購読は、Mac に届かなくても解除する（Mac に残った購読へ送っても、この端末には出ない）
+    const dropped = dropSubscription().catch(() => {});
+    const told = await Promise.race([
+      post('/api/logout', {}).then(() => true, () => false),
+      new Promise((resolve) => { setTimeout(resolve, LOGOUT_MS, false); }),
+    ]);
+    await Promise.race([dropped, new Promise((resolve) => { setTimeout(resolve, LOGOUT_MS); })]);
+    if (!told) window.alert(M.logout_offline);
     signedOut('');
   });
   // 絵と名前がそろってから、バーに割り当てる

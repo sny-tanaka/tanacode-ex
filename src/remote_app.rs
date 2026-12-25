@@ -2020,8 +2020,14 @@ pub(crate) struct Seen {
     pub panel: bool,
     /// 端末から応答が無く、接続が切れているかもしれないか。見ているとはみなさない。
     pub silent: bool,
-    /// 会話を見ているとみなして送らなかった、回答待ちの知らせと、その時刻。
-    pub missed: Option<(crate::remote_push::Notice, std::time::Instant)>,
+    /// 会話を見ているとみなして送らなかった、回答待ちの知らせと、その順番（`next_order`）。
+    pub missed: Option<(crate::remote_push::Notice, u64)>,
+}
+
+/// 知らせを控えたのと、スマホから何かが届いたのと、どちらが先かを比べる番号（あとの物ほど大きい）。
+pub(crate) fn next_order() -> u64 {
+    static ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    ORDER.fetch_add(1, Ordering::SeqCst)
 }
 
 impl Seen {
@@ -2058,7 +2064,7 @@ impl Viewing {
             .filter(|seen| seen.watches(&notice.agent))
             .map(|seen| {
                 if notice.waits.is_some() {
-                    seen.missed = Some((notice.clone(), std::time::Instant::now()));
+                    seen.missed = Some((notice.clone(), next_order()));
                 }
                 seen.device.clone()
             })

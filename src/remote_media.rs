@@ -18,8 +18,9 @@ use serde_json::{Value, json};
 use std::fs::File;
 use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+use tokio::sync::{mpsc, watch};
 
 /// 1 回に読んで送る量。前の分を渡し終えるまで次を読まないので、使うメモリは動画の大きさによらない。
 pub(crate) const CHUNK_BYTES: u64 = 256 * 1024;
@@ -28,6 +29,11 @@ const MAX_OPEN: usize = 4;
 /// 同時に送る数の上限（1 つのセッションと全体）。シークでは、前の読み込みが切れる前に次が届く。
 const MAX_SENDING_EACH: usize = 8;
 const MAX_SENDING: usize = 16;
+/// 送る物が 1 回分（[`CHUNK_BYTES`]）も受け取られないまま、この時間が過ぎたら、送るのをやめる。一時停止したままの動画や電波の
+/// 届かない端末が、同時に送る数を占め続けないようにするため。動画は開いたままなので、再生を始めれば続きから読める。
+const STALL: Duration = Duration::from_secs(60);
+/// 期限で切れたセッションの動画を閉じるために、見直す間隔。
+const LOOK: Duration = Duration::from_secs(10);
 /// 長さを調べるときにたどる見出しの数の上限（壊れたファイルで回り続けないため）。
 const MAX_BOXES: usize = 256;
 
@@ -208,7 +214,7 @@ pub(crate) struct Opened {
     stamp: String,
     pub size: u64,
     pub format: Format,
-    closed: AtomicBool,
+    closed: watch::Sender<bool>,
 }
 
 impl Opened {
@@ -220,7 +226,7 @@ impl Opened {
     }
 
     fn fresh(&self) -> bool {
-        !self.closed.load(Ordering::SeqCst)
+        !*self.closed.borrow()
             && self.file.metadata().is_ok_and(|meta| {
                 meta.nlink() > 0 && crate::remote_files::stamp(&meta) == self.stamp
             })
@@ -242,8 +248,15 @@ impl Drop for Sending {
     }
 }
 
+/// 閉じられるまで待つ。
+async fn closing(closed: &mut watch::Receiver<bool>) {
+    let _ = closed.wait_for(|closed| *closed).await;
+}
+
 #[derive(Default)]
 struct Shelf {
+    /// 待ち受けが終わった（もう開かせない）。
+    ended: bool,
     /// 開いている動画（開いた順）。
     opened: Vec<Arc<Opened>>,
     /// 送っているセッション（送っている数だけ並ぶ）。
@@ -251,21 +264,38 @@ struct Shelf {
 }
 
 /// 開いている動画の一覧。
-#[derive(Default)]
-pub(crate) struct Media(Mutex<Shelf>);
+pub(crate) struct Media {
+    shelf: Mutex<Shelf>,
+    stall: Duration,
+    look: Duration,
+}
+
+impl Default for Media {
+    fn default() -> Self {
+        Self::timed(STALL, LOOK)
+    }
+}
 
 impl Media {
-    fn shelf(&self) -> MutexGuard<'_, Shelf> {
-        self.0.lock().unwrap_or_else(|error| error.into_inner())
+    /// 待つ時間を決めた一覧（テストで短くする）。
+    pub(crate) fn timed(stall: Duration, look: Duration) -> Self {
+        Self {
+            shelf: Mutex::default(),
+            stall,
+            look,
+        }
     }
 
-    /// 動画を開き、URL を返します（ファイルを読むので、待ち受けの糸の外で呼ぶ）。`alive` は、セッションが生きているか。
+    fn shelf(&self) -> MutexGuard<'_, Shelf> {
+        self.shelf.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// 動画を開き、URL を返します（ファイルを読むので、待ち受けの糸の外で呼ぶ）。
     pub(crate) fn open(
         &self,
         session: &str,
         workspace: Option<&Workspace>,
         message: &Value,
-        alive: impl Fn(&str) -> bool,
     ) -> Result<Value, Failure> {
         let path = message["path"].as_str().ok_or(Failure::BadRequest)?;
         let path = watch_target(workspace, path)?;
@@ -290,9 +320,8 @@ impl Media {
             stamp,
             size,
             format: video.format,
-            closed: AtomicBool::new(false),
+            closed: watch::Sender::new(false),
         });
-        self.drop_where(|one| !alive(&one.session));
         let mine: Vec<String> = self
             .shelf()
             .opened
@@ -304,7 +333,12 @@ impl Media {
             let old = &mine[..=mine.len() - MAX_OPEN];
             self.drop_where(|one| old.contains(&one.id));
         }
-        self.shelf().opened.push(opened);
+        let mut shelf = self.shelf();
+        if shelf.ended {
+            return Err(Failure::Failed);
+        }
+        shelf.opened.push(opened);
+        drop(shelf);
         Ok(json!({ "id": id, "url": format!("/media/{id}") }))
     }
 
@@ -313,11 +347,100 @@ impl Media {
         self.drop_where(|one| one.session == session && one.id == id);
     }
 
+    /// 全部を閉じ、もう開かせません（リモート操作をオフにした・待ち受けを始め直した）。
+    pub(crate) fn end(&self) {
+        self.shelf().ended = true;
+        self.drop_where(|_| true);
+    }
+
+    /// セッションが捨てられるか期限が切れたら、その動画を閉じます。動画が閉じられるまで続きます。
+    pub(crate) async fn watch(
+        self: Arc<Self>,
+        session: String,
+        id: String,
+        mut dropped: watch::Receiver<()>,
+        alive: impl Fn(&str) -> bool,
+    ) {
+        // ファイルを持ち続けないよう、閉じた知らせだけを持つ
+        let Some(mut closed) = self
+            .shelf()
+            .opened
+            .iter()
+            .find(|one| one.id == id)
+            .map(|one| one.closed.subscribe())
+        else {
+            return;
+        };
+        while alive(&session) {
+            tokio::select! {
+                () = closing(&mut closed) => return,
+                Ok(()) = dropped.changed() => {}
+                () = tokio::time::sleep(self.look) => {}
+            }
+        }
+        self.close(&session, &id);
+    }
+
+    /// `from` から `length` バイトを、受け取られるのに合わせて少しずつ読んで流します。閉じた・セッションが切れた・元のファイルが
+    /// 変わった・受け取りが進まないときは途中で終わり、流れは失敗になります（長さが足りないと相手に分かる）。
+    pub(crate) fn stream(
+        self: &Arc<Self>,
+        opened: Arc<Opened>,
+        sending: Sending,
+        (mut from, length): (u64, u64),
+        alive: impl Fn(&str) -> bool + Send + 'static,
+    ) -> impl futures_util::Stream<Item = std::io::Result<Vec<u8>>> + Send + 'static {
+        let (give, taken) = mpsc::channel(1);
+        let stall = self.stall;
+        // 受け取りが止まった接続は、応答の側が呼ばれなくなる。止めどきを見られるよう、読むのは別のタスクで行う
+        tokio::spawn(async move {
+            let _sending = sending;
+            let mut closed = opened.closed.subscribe();
+            let mut left = length;
+            while left > 0 && alive(&opened.session) {
+                let size = left.min(CHUNK_BYTES);
+                let file = opened.clone();
+                let read = tokio::task::spawn_blocking(move || file.read(from, size)).await;
+                let Ok(Some(data)) = read else {
+                    return;
+                };
+                tokio::select! {
+                    given = tokio::time::timeout(stall, give.send(data)) => {
+                        if !matches!(given, Ok(Ok(()))) {
+                            return;
+                        }
+                    }
+                    () = closing(&mut closed) => return,
+                }
+                from += size;
+                left -= size;
+            }
+        });
+        futures_util::stream::try_unfold((taken, length), |(mut taken, left)| async move {
+            if left == 0 {
+                return Ok(None);
+            }
+            let data: Vec<u8> = taken
+                .recv()
+                .await
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::ConnectionAborted))?;
+            let left = left - data.len() as u64;
+            Ok(Some((data, (taken, left))))
+        })
+    }
+
+    /// 開いている数と、送っている数。
+    #[cfg(test)]
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        let shelf = self.shelf();
+        (shelf.opened.len(), shelf.sending.len())
+    }
+
     fn drop_where(&self, gone: impl Fn(&Opened) -> bool) {
         self.shelf().opened.retain(|one| {
             let gone = gone(one);
             if gone {
-                one.closed.store(true, Ordering::SeqCst);
+                one.closed.send_replace(true);
             }
             !gone
         });
@@ -510,7 +633,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn 開いた動画は同じセッションだけが読め_古い物と切れたセッションの物は閉じる() {
+    fn 開いた動画は同じセッションだけが読め_古い物は閉じ_終わったら開かせない() {
         let dir = tempfile::tempdir().unwrap();
         let workspace = Workspace::at(dir.path());
         std::fs::write(dir.path().join("a.mp4"), movie(b"isom", b"body")).unwrap();
@@ -518,22 +641,18 @@ pub(crate) mod tests {
         let media = Arc::new(Media::default());
         let open = |session: &str, path: &str| {
             media
-                .open(session, Some(&workspace), &json!({ "path": path }), |one| {
-                    one != "gone"
-                })
+                .open(session, Some(&workspace), &json!({ "path": path }))
                 .map(|value| value["id"].as_str().unwrap().to_owned())
         };
-        let gone = open("gone", "a.mp4").unwrap();
         let first = open("s1", "a.mp4").unwrap();
         assert!(media.get("s1", &first).is_some());
         assert!(media.get("s2", &first).is_none());
-        assert!(media.get("gone", &gone).is_none());
         // 開ける場所は、ファイルを読む頼みと同じ
         assert_eq!(open("s1", "../a.mp4"), Err(Failure::Outside));
         assert_eq!(open("s1", "none.mp4"), Err(Failure::NotFound));
         assert_eq!(open("s1", "page.mp4"), Err(Failure::WrongKind));
         assert_eq!(
-            media.open("s1", None, &json!({ "path": "a.mp4" }), |_| true),
+            media.open("s1", None, &json!({ "path": "a.mp4" })),
             Err(Failure::NoWorkspace)
         );
         // ほかのセッションからは閉じられない
@@ -558,6 +677,37 @@ pub(crate) mod tests {
         assert!(media.send("s3").is_none());
         drop((sending, others));
         assert!(media.send("s1").is_some());
+        media.end();
+        assert_eq!(media.counts().0, 0);
+        assert_eq!(open("s1", "a.mp4"), Err(Failure::Failed));
+    }
+
+    #[test]
+    fn リンクは先の動画を開き_あとで指す先を替えても混ざらず_名前付きパイプは待たずに断る() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let workspace = Workspace::at(dir.path());
+        let first = outside.path().join("first.mp4");
+        std::fs::write(&first, movie(b"isom", b"1111")).unwrap();
+        std::fs::write(outside.path().join("next.mp4"), movie(b"isom", b"2222")).unwrap();
+        let link = dir.path().join("link.mp4");
+        std::os::unix::fs::symlink(&first, &link).unwrap();
+        let media = Media::default();
+        let open = |path: &str| media.open("s", Some(&workspace), &json!({ "path": path }));
+        let made = open("link.mp4").unwrap();
+        let held = media.get("s", made["id"].as_str().unwrap()).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("next.mp4"), &link).unwrap();
+        // ftyp（16 バイト）と mdat の見出し（8 バイト）の後ろが本体
+        assert_eq!(held.read(24, 4).unwrap(), b"1111");
+        // 先が無いリンクと、ファイルでない物
+        std::os::unix::fs::symlink("none", dir.path().join("broken.mp4")).unwrap();
+        assert_eq!(open("broken.mp4"), Err(Failure::NotFound));
+        assert_eq!(open("."), Err(Failure::Failed));
+        let pipe = dir.path().join("pipe.mp4");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        assert_eq!(open("pipe.mp4"), Err(Failure::Failed));
     }
 
     #[test]
@@ -583,7 +733,7 @@ pub(crate) mod tests {
             std::fs::write(&path, movie(b"isom", b"body")).unwrap();
             let media = Media::default();
             let made = media
-                .open("s", Some(&workspace), &json!({ "path": "a.mp4" }), |_| true)
+                .open("s", Some(&workspace), &json!({ "path": "a.mp4" }))
                 .unwrap();
             let id = made["id"].as_str().unwrap();
             let held = media.get("s", id).unwrap();

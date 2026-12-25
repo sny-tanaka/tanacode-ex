@@ -715,7 +715,7 @@ body.app.typing .composer { padding-bottom: max(8px, env(safe-area-inset-bottom)
 .viewer-note { margin: 0; padding: 0 16px; text-align: center; }
 .viewer-head { position: absolute; inset: 0 0 auto; background: linear-gradient(var(--scrim), transparent); }
 .viewer-bar { display: flex; align-items: center; justify-content: space-between; gap: 4px; min-height: 48px; padding: max(8px, env(safe-area-inset-top)) max(8px, env(safe-area-inset-right)) 8px max(8px, env(safe-area-inset-left)); }
-.viewer-bar .icon-button { width: 44px; height: 44px; padding: 0; color: var(--text-heading); background: var(--float); border: 1px solid var(--border-strong); border-radius: var(--r-full); }
+.viewer-bar .icon-button { flex: none; width: 44px; height: 44px; padding: 0; color: var(--text-heading); background: var(--float); border: 1px solid var(--border-strong); border-radius: var(--r-full); }
 .viewer-bar .icon-button:disabled { opacity: 0.4; }
 .viewer-bar .tool-button { background: var(--float); border-radius: var(--r-full); }
 .viewer-pager { display: flex; align-items: center; gap: 4px; }

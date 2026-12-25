@@ -176,7 +176,7 @@ const Page = (() => {
     }
     setPointerCapture() {}
     // 動画。操作は played に残し、中身は読まない
-    play() { (this.played ||= []).push('play'); return Promise.resolve(); }
+    play() { this.paused = false; (this.played ||= []).push('play'); return Promise.resolve(); }
     pause() { (this.played ||= []).push('pause'); }
     load() { (this.played ||= []).push('load'); }
     // ダイアログ
@@ -263,7 +263,7 @@ const Page = (() => {
     document.activeElement = document.body;
     Object.assign(document, { visibilityState: 'visible', hidden: false });
     location.hash = hash;
-    entries[0].hash = hash;
+    entries[entries.length - 1].hash = hash;
     document.getElementById = (id) => document.querySelector(`#${id}`);
     document.createElement = (name) => new Element(name);
     document.createElementNS = (_, name) => new Element(name);
@@ -340,5 +340,8 @@ const Page = (() => {
   const find = (selector) => document.querySelector(selector);
   const all = (selector) => document.querySelectorAll(selector);
 
-  return { open, storage, keys, advance, accept, tell, calls, reply, tap, type, find, all, socket, sockets, asked, left, agree: true };
+  // 開く前の履歴（読み込み直したとき）
+  const past = (list) => { entries.splice(0, entries.length, ...list); };
+
+  return { open, past, storage, keys, advance, accept, tell, calls, reply, tap, type, find, all, socket, sockets, asked, left, agree: true };
 })();

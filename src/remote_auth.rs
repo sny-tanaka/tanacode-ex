@@ -310,6 +310,8 @@ pub(crate) struct AuthState {
     ticket_failures: HashMap<String, Vec<i64>>,
     login_failures: HashMap<String, (u32, i64)>,
     notices: Vec<Notice>,
+    /// セッションを捨てたことの知らせ（開いている動画を閉じる）。
+    dropped: tokio::sync::watch::Sender<()>,
     now: fn() -> i64,
 }
 
@@ -352,6 +354,7 @@ impl RemoteAuth {
             ticket_failures: HashMap::new(),
             login_failures: HashMap::new(),
             notices: Vec::new(),
+            dropped: tokio::sync::watch::Sender::new(()),
             now,
         })))
     }
@@ -562,6 +565,11 @@ impl AuthState {
         self.notify(Notice::DisconnectAll);
     }
 
+    /// セッションを捨てると起きる知らせ。期限で切れたときは起きないので、待つ側が見直します。
+    pub(crate) fn dropped(&self) -> tokio::sync::watch::Receiver<()> {
+        self.dropped.subscribe()
+    }
+
     fn drop_sessions(&mut self, which: impl Fn(&Session) -> bool) {
         let dropped: Vec<String> = self
             .sessions
@@ -574,6 +582,7 @@ impl AuthState {
         }
         self.tickets
             .retain(|ticket| !dropped.contains(&ticket.session_id));
+        self.dropped.send_replace(());
     }
 
     /// 知らせることを取り出す（Mac の画面が毎回読む）。
@@ -886,9 +895,10 @@ impl AuthState {
     /// ログアウト。
     pub(crate) fn logout(&mut self, token: &str) {
         if let Some(id) = self.session(token, false) {
-            // 端末にはログアウトしたあとも通知の内容が出るので、届けるのをやめる（ログインすると、画面が購読を送り直す）
+            // 端末にはログアウトしたあとも通知の内容が出るので、届けるのをやめる（端末の側の購読は、画面が解除する）
             self.remove_push(&id);
             self.sessions.remove(&id);
+            self.dropped.send_replace(());
             self.tickets.retain(|ticket| ticket.session_id != id);
         }
     }

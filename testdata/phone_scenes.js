@@ -203,18 +203,27 @@ const Scenes = (() => {
       const seen = {};
       const localStorage = Page.storage();
       const kept = () => localStorage.getItem('tanacode-ex-drafts') !== null;
+      let subscribed = 1;
+      const subscription = { unsubscribe: async () => { subscribed -= 1; } };
       localStorage.setItem('tanacode-ex-drafts', '[["a1","書きかけ"]]');
       await start('#a=a1', { localStorage });
+      navigator.serviceWorker.getRegistration = async () => ({ pushManager: { getSubscription: async () => (subscribed ? subscription : null) } });
+      const now = () => [Page.asked.length, kept(), [...Page.left], subscribed];
       Page.agree = false;
       await press(Page.find('#logout'));
-      seen.refused = [Page.asked.length, kept(), [...Page.left]];
+      seen.refused = now();
       Page.agree = true;
       await press(Page.find('#logout'));
       await Page.advance(10);
-      seen.agreed = [Page.asked.length, kept(), [...Page.left]];
+      seen.agreed = now();
+      // 書きかけが無ければ聞かない。Mac に届かなくても端末の購読は解除し、届かなかったことを知らせる
       Page.asked.length = 0;
+      subscribed = 1;
+      globalThis.fetch = () => new Promise(() => {});
       await press(Page.find('#logout'));
-      seen.empty = Page.asked.length;
+      await Page.advance(11000);
+      seen.offline = now();
+      seen.offline[1] = Page.asked[0] === M.logout_offline;
       return seen;
     },
     // 人が触っていない間に画面がひとりでに送る頼みには、印が付く
@@ -244,6 +253,12 @@ const Scenes = (() => {
       Page.find('.sheet-dialog').close();
       await press(button(M.file_edit));
       seen.editing = tools();
+      Page.agree = true;
+      await move('#a=a1&f=a.zip');
+      await Page.reply(Page.calls('read_file').pop(), { kind: 'binary', name: 'a.zip' });
+      const outside = tools();
+      await press(Page.find('.file-tools').querySelector('.row-action'));
+      seen.binary = [outside, labels(Page.all('.bar-menu-row').filter((node) => node.closest('.sheet-dialog')))];
       return seen;
     },
     // Mac で端末の登録が解除された: 端末に残した書きかけを、確認せずに全部消す
@@ -331,16 +346,32 @@ const Scenes = (() => {
       await Page.advance(50);
       seen.band = look();
 
+      // 開いたまま同じ会話の通知を押すと、閉じるだけ（履歴を増やさない）
+      const notice = async (agent) => {
+        window.navigator.serviceWorker.dispatchEvent(new Event('message', { data: { type: 'tanacode-ex:open-agent', agent } }));
+        await Page.advance(500);
+      };
+      await press(Page.all('.picture')[0]);
+      await notice('channel:c1');
+      seen.same = [...look(), window.history.state.i];
       // 開いたまま通知から別の会話へ移っても、戻ると元の会話に着く
       await press(Page.all('.picture')[0]);
-      window.navigator.serviceWorker.dispatchEvent(new Event('message', { data: { type: 'tanacode-ex:open-agent', agent: 'a2' } }));
-      await Page.advance(500);
+      await notice('a2');
       seen.moved = look();
       window.history.back();
       await Page.advance(50);
       seen.home = look();
       seen.asked = Page.asked.length;
       return seen;
+    },
+    // 画像を開いたまま読み込み直した。画像のための履歴を戻し、会話を出す
+    async picture_reloaded() {
+      const at = '#a=a1';
+      Page.past([{ state: { i: 3, trail: [''] }, hash: at }, { state: { i: 4, trail: [''], viewer: true }, hash: at }]);
+      await start(at);
+      await talk('a1', { items: [{ kind: 'user', text: '依頼' }] });
+      const { i, viewer } = window.history.state;
+      return [i, Boolean(viewer), window.location.hash, Boolean(Page.find('.viewer')), Page.find('#view').textContent.includes('依頼')];
     },
     // ファイルの画面の画像と PDF。帯を押すと、ファイルの画面からも会話へ戻る
     async picture_in_files() {
@@ -400,12 +431,26 @@ const Scenes = (() => {
       video().ended = false;
       video().dispatchEvent(new Event('seeked'));
       seen.touched.push(touches(), Page.calls('media_touch').map(({ idle }) => idle));
+      // 一時停止している間に Mac が送るのをやめた。再生は始めず、続きの位置だけを用意する
+      video().paused = true;
+      await broke(3);
+      await Page.reply(Page.calls('media_open')[1], made('p1'));
+      seen.paused = [video().src, video().currentTime, video().paused];
+      video().paused = false;
+      // Mac との接続も切れたら、つながるのを待って続きから開く
+      const line = () => viewer().querySelector('.connection');
+      Page.socket().onclose();
+      await broke(4);
+      seen.offline = [Boolean(video()), line().textContent === M.disconnected, Page.calls('media_open').length];
+      await Page.accept();
+      await Page.reply(Page.calls('media_open')[2], made('p2'));
+      seen.joined = [video().src, video().currentTime, line() === null, video().paused];
       // 途中で切れたら、続きから開き直す。同じ所でまた止まれば、再生できないと出す
       await broke(5);
-      await Page.reply(Page.calls('media_open')[1], made('m2'));
+      await Page.reply(Page.calls('media_open')[3], made('m2'));
       seen.again = [video().src, video().currentTime];
       await broke(5);
-      seen.failed = [viewer().querySelector('.viewer-note').textContent, Boolean(viewer().querySelector('.viewer-keep').querySelector('.tool-button')), kinds().slice(0, 2)];
+      seen.failed = [viewer().querySelector('.viewer-note').textContent, Boolean(viewer().querySelector('.viewer-keep').querySelector('.tool-button')), kinds()[0].length, kinds()[1].map(([, id]) => id)];
       window.history.back();
       await Page.advance(50);
       // 開くのを待つ間に閉じたら、届いた物もすぐ閉じる
@@ -413,11 +458,11 @@ const Scenes = (() => {
       const node = video();
       window.history.back();
       await Page.advance(50);
-      await Page.reply(Page.calls('media_open')[2], made('m3'));
+      await Page.reply(Page.calls('media_open')[4], made('m3'));
       seen.late = [Boolean(viewer()), node.src, kinds()[1].map(([, id]) => id)];
       // 再生中に閉じる
       await press(Page.all('.file-open')[0]);
-      await Page.reply(Page.calls('media_open')[3], made('m4'));
+      await Page.reply(Page.calls('media_open')[5], made('m4'));
       const last = video();
       window.history.back();
       await Page.advance(50);

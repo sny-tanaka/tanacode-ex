@@ -168,6 +168,10 @@ Quoting alone doesn't reach an agent, so write `@agent-name` in your text to ask
 
 Paths of files that exist, such as `src/app.rs:120`, turn purple; click one to open it in the editor on the right.
 
+### Search posts
+
+Press ⌘F to search the posts in the channel you are viewing. To search file contents, press ⇧⌘F.
+
 ### Changing the display size
 
 Choose Zoom In, Zoom Out or Actual Size from the View menu, or press ⌘+, ⌘- or ⌘0. The zoom level is kept the next time you start the app. When it isn't 100%, it appears in the status bar below your channels and conversations; click it to go back to 100%. The setup screen shown before you create your first channel has no status bar, so choose Actual Size from the menu there.

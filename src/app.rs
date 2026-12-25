@@ -21605,6 +21605,13 @@ impl TanacodeApp {
             ],
         );
         if let Some(tab) = chosen {
+            // チャンネルや受信箱を見ているときは、投稿の検索から始める。
+            if tab == WorkbenchTab::Search
+                && self.side != WorkbenchTab::Search
+                && !matches!(self.view, View::Agent(_))
+            {
+                self.search_mode = crate::post_search::SearchMode::Posts;
+            }
             self.tab = tab;
             self.sync_tabs();
         }
@@ -22502,7 +22509,24 @@ impl TanacodeApp {
         viewing || active || unread.mentions > 0 || unread.new_posts
     }
 
-    /// ⌘⇧F で検索のタブ、⌘P でファイル名で探す窓を開きます。
+    /// 投稿の検索を、見ているチャンネル（ほかの場所ならすべてのチャンネル）に絞って開き、すぐ書けるようにします（⌘F）。
+    fn find_posts_here(&mut self) {
+        use crate::post_search::{ChannelFilter, SearchMode};
+        self.tab = WorkbenchTab::Search;
+        self.search_mode = SearchMode::Posts;
+        self.post_search.focus = true;
+        let channel = match self.view {
+            View::Channel(index) => ChannelFilter::One(self.channels[index].id.clone()),
+            _ => ChannelFilter::All,
+        };
+        if self.post_search.channel != channel {
+            let now = self.ctx.input(|input| input.time);
+            self.post_search.channel = channel;
+            self.post_search.changed(now);
+        }
+    }
+
+    /// ⌘⇧F で検索のタブ、⌘F で投稿の検索、⌘P でファイル名で探すダイアログを開きます。
     fn search_shortcuts(&mut self, ui: &mut Ui) {
         let (find, quick) = ui.input_mut(|input| {
             (
@@ -22516,9 +22540,19 @@ impl TanacodeApp {
                 )),
             )
         });
+        let find_posts = ui.input_mut(|input| {
+            input.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::COMMAND,
+                egui::Key::F,
+            ))
+        });
         if find {
             self.tab = WorkbenchTab::Search;
+            self.search_mode = crate::post_search::SearchMode::Files;
             self.search.focus = true;
+        }
+        if find_posts {
+            self.find_posts_here();
         }
         if quick && let Some(root) = self.workbench_folder() {
             self.quick_open.show_for(&root);
@@ -49076,6 +49110,28 @@ mod tests {
         harness.run_steps(3);
         assert!(harness.state().agent_edit.is_none());
         assert_eq!(harness.state().agents[0].name, written);
+    }
+
+    #[test]
+    fn 投稿の検索は_見ているチャンネルに絞って開き_ファイルの検索にはいつも戻れる() {
+        use crate::post_search::{ChannelFilter, SearchMode};
+        let dir = workspace();
+        let app = ollama_app(dir.path());
+        let channel = app.channels[0].id.clone();
+        let mut harness = harness(app);
+        harness.run_steps(3);
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::F);
+        harness.run_steps(3);
+        let app = harness.state();
+        assert!(app.side == WorkbenchTab::Search && app.search_mode == SearchMode::Posts);
+        assert_eq!(app.post_search.channel, ChannelFilter::One(channel));
+        harness.event(egui::Event::Text("税率".to_owned()));
+        harness.run_steps(2);
+        assert_eq!(harness.state().post_search.query, "税率");
+        let shift = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+        harness.key_press_modifiers(shift, egui::Key::F);
+        harness.run_steps(3);
+        assert!(harness.state().search_mode == SearchMode::Files);
     }
 
     #[test]

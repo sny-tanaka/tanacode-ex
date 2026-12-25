@@ -34,6 +34,9 @@ fn main() {
             minimize: t("minimize"),
             zoom: t("zoom"),
             fullscreen: t("fullscreen"),
+            help: t("help"),
+            guide: t("guide"),
+            guide_url: String::new(),
             shortcuts: shortcuts::SHORTCUTS
                 .iter()
                 .map(|def| (def.id, t(def.text)))
@@ -43,7 +46,7 @@ fn main() {
 
     let menu = AppMenu::build(&texts("ja")).expect("メニューを作れる");
     let before = menu.shown();
-    assert_eq!(before.len(), 14 + shortcuts::SHORTCUTS.len());
+    assert_eq!(before.len(), 16 + shortcuts::SHORTCUTS.len());
     assert!(
         before.iter().all(|text| text.starts_with("ja ")),
         "{before:?}"

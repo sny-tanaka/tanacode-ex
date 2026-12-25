@@ -24699,6 +24699,9 @@ impl TanacodeApp {
             minimize: t("menu_minimize"),
             zoom: t("menu_zoom"),
             fullscreen: t("menu_fullscreen"),
+            help: t("menu_help"),
+            guide: t("menu_guide"),
+            guide_url: t("menu_guide_url"),
             shortcuts: crate::shortcuts::SHORTCUTS
                 .iter()
                 .map(|def| (def.id, t(def.text)))

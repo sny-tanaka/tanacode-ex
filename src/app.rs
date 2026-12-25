@@ -25425,7 +25425,10 @@ impl TanacodeApp {
                 self.answer_ask_request(&crate::remote_app::AskRequest {
                     agent,
                     id,
-                    deed: crate::remote_app::AskDeed::Permission(reply),
+                    deed: crate::remote_app::AskDeed::Permission {
+                        reply,
+                        whole: false,
+                    },
                     answer: crate::remote_app::Answer::default(),
                 });
             }
@@ -25804,14 +25807,16 @@ impl TanacodeApp {
         }
         items.reverse();
         let permission = agent.pending_permission.as_ref().map(|request| {
-            json!({
-                "id": remote_permission_id(request),
-                "title": l.t(permission_title_key(&request.detail)),
-                "agent": request.agent,
-                "description": request.description.as_deref().map(ra::clip),
-                "body": ra::clip(&permission_plain(&request.detail)),
-                "session": permission_remember_key(&request.detail).map(|key| l.t(key)),
-            })
+            let mut card = phone_channels::PhonePermission::of(
+                request.description.as_deref(),
+                &request.detail,
+            )
+            .card();
+            card["id"] = json!(remote_permission_id(request));
+            card["title"] = json!(l.t(permission_title_key(&request.detail)));
+            card["agent"] = json!(request.agent);
+            card["session"] = json!(permission_remember_key(&request.detail).map(|key| l.t(key)));
+            card
         });
         let question = agent.pending_question.as_ref().map(|pending| {
             json!({
@@ -40329,6 +40334,108 @@ mod tests {
         assert!(app.agents[0].pending_question.is_some());
         assert_eq!(phone_ask(&mut app, reply("Safe"))["state"], "done");
         assert!(app.agents[0].pending_question.is_none());
+    }
+
+    #[test]
+    fn スマホの長い確認は_全文を出してからでないと許可できない() {
+        use crate::remote_app::{Command, MAX_TEXT, MAX_WHOLE_PERMISSION, PermissionReply};
+        use serde_json::json;
+        let dir = workspace();
+        let mut app = empty_app(false, dir.path());
+        let link = app.remote_app.link();
+        app.agent_mut().busy = true;
+        let key = app.agents[0].key.clone();
+        phone_opens(&app, &key);
+        let ask = |app: &mut TanacodeApp, command: String, at: f64| {
+            let (answer, answered) = oneshot::channel();
+            app.agent()
+                .tx
+                .send(UiEvent::Permission(PermissionRequest {
+                    agent: "Claude Code".to_owned(),
+                    description: None,
+                    detail: PermissionDetail::Command {
+                        command,
+                        timeout_secs: 60,
+                        background: false,
+                    },
+                    route: crate::delegation::Route::AskMaster(crate::delegation::Risk::NoWorktree),
+                    skill_call: None,
+                    master_note: None,
+                    answer,
+                }))
+                .unwrap();
+            app.handle_events(at);
+            (
+                remote_conversation_json(app, &key)["permission"].clone(),
+                answered,
+            )
+        };
+        let call = |kind: &str, card: &serde_json::Value, more: serde_json::Value| {
+            let mut message = more;
+            message["kind"] = json!(kind);
+            message["agent"] = json!(key);
+            message["card"] = card["id"].clone();
+            message
+        };
+        let long = format!("echo {}; rm -rf ./dist", "長".repeat(MAX_TEXT));
+        let (card, mut answered) = ask(&mut app, long.clone(), 0.0);
+        assert_eq!(card["cut"], true);
+        assert!(!card["body"].as_str().unwrap().contains("rm -rf"));
+        // 全文を出していない許可は受けず、カードを残す。以前のバージョンの画面からの許可も同じ
+        for reply in ["allow", "session"] {
+            let refused = phone_ask(
+                &mut app,
+                call("ask_permission", &card, json!({ "reply": reply })),
+            );
+            assert_eq!(refused["state"], "refused");
+        }
+        link.commands
+            .send(Command::Permission {
+                agent: key.clone(),
+                id: card["id"].as_str().unwrap().to_owned(),
+                reply: PermissionReply::Allow,
+            })
+            .unwrap();
+        app.handle_events(1.0);
+        assert!(app.agents[0].pending_permission.is_some());
+        // 全文をもらえば許可できる
+        let whole = phone_ask(&mut app, call("ask_text", &card, json!({})));
+        assert_eq!(whole["body"], long.as_str());
+        let allow = json!({ "reply": "allow", "whole": true });
+        assert_eq!(
+            phone_ask(&mut app, call("ask_permission", &card, allow.clone()))["state"],
+            "done"
+        );
+        app.handle_events(2.0);
+        assert!(answered.try_recv().is_ok());
+        // 長すぎて送らない確認は、許可を受けない。拒否はできる
+        let (card, _answered) = ask(&mut app, "長".repeat(MAX_WHOLE_PERMISSION + 1), 3.0);
+        assert_eq!(card["too_long"], true);
+        assert_eq!(
+            phone_ask(&mut app, call("ask_text", &card, json!({})))["state"],
+            "gone"
+        );
+        assert_eq!(
+            phone_ask(&mut app, call("ask_permission", &card, allow))["state"],
+            "refused"
+        );
+        assert_eq!(
+            phone_ask(
+                &mut app,
+                call("ask_permission", &card, json!({ "reply": "deny" }))
+            )["state"],
+            "done"
+        );
+        // 短い確認は、これまでどおり
+        let (card, _answered) = ask(&mut app, "git push".to_owned(), 5.0);
+        assert_eq!(card["cut"], false);
+        assert_eq!(
+            phone_ask(
+                &mut app,
+                call("ask_permission", &card, json!({ "reply": "allow" }))
+            )["state"],
+            "done"
+        );
     }
 
     /// スマホからの、投稿への操作 1 つ。返事を返します。

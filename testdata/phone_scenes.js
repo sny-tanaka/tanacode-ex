@@ -1,0 +1,283 @@
+// スマホの画面を実際に操作する場面（テスト専用。土台は phone_page.js、確かめるのは remote_server.rs）。
+// APP・LOGIN は本物のスクリプト、APP_HTML・LOGIN_HTML は待ち受けが配るページ。
+const Scenes = (() => {
+  const LIST = {
+    me: { name: 'tana', status: '' }, unread: { awaits: 0, mentions: 0, threads: { new: false, mentions: 0 }, later: 0 }, archived: 0,
+    channels: [{ id: 'c1', key: 'channel:c1', name: 'app', archived: 0, agents: [{ key: 'a1', name: 'a1', title: '' }, { key: 'a2', name: 'a2', title: '' }] }],
+  };
+  const PERMISSION = { id: 'p', title: '確認', agent: 'x', description: null, body: 'git push', session: null, cut: false, too_long: false };
+  let seq = 0;
+  const talk = (key, more = {}) => Page.tell({ type: 'conversation', agent: key, seq: (seq += 1), data: { key, name: key, title: '', omitted: 0, items: [], permission: null, question: null, ...more } });
+  async function start(hash, more) {
+    Page.open(APP_HTML, hash, more);
+    (0, eval)(APP);
+    await Page.accept();
+    await Page.tell({ type: 'list', data: LIST });
+  }
+  // 画面の中の移動（下のタブと一覧の行を押す代わり）
+  async function move(hash) {
+    window.history.pushState({ i: 0, trail: [] }, '', hash || '/app/');
+    window.dispatchEvent(new Event('popstate', { state: { i: 0 } }));
+    await Page.advance(10);
+  }
+  const card = () => Page.find('.card.ask');
+  const allow = () => card().querySelector('.primary');
+  const allowed = () => Page.calls('ask_permission').map((call) => call.agent);
+  // 続けて押した 2 回目とみなされないよう、場所を変えて押す
+  let spot = 0;
+  const press = (node) => Page.tap(node, (spot += 100), 100);
+  const button = (text) => Page.all('button').find((node) => node.textContent === text);
+
+  return {
+    // 確認のカードが、画面に出直すたびに、出た直後の押しを受けない
+    async fresh_cards() {
+      const seen = {};
+      await start('#a=a1');
+      await talk('a1', { permission: PERMISSION });
+      await press(allow());
+      seen.first = allowed();
+      await Page.advance(900);
+      // 一覧へ行って戻る
+      await move('#v=agents');
+      await move('#a=a1');
+      await talk('a1', { permission: PERMISSION });
+      await press(allow());
+      seen.returned = allowed();
+      // 同じ中身の確認が、別の会話にもある
+      await Page.advance(900);
+      await move('#a=a2');
+      await talk('a2', { permission: PERMISSION });
+      await press(allow());
+      seen.other = allowed();
+      // 画面を開いたまま、消えて同じ中身でまた出た。拒否の理由の書きかけも残らない
+      await Page.advance(900);
+      await Page.type(card().querySelector('.other'), '理由');
+      await talk('a2');
+      await talk('a2', { permission: PERMISSION });
+      await press(allow());
+      seen.again = allowed();
+      seen.note = card().querySelector('.other').value;
+      await Page.advance(900);
+      await press(allow());
+      seen.read = allowed();
+      return seen;
+    },
+    // ターミナルの画面を開いている間に、その会話の通知を押す
+    async notice_from_panel() {
+      await start('#a=a1&t=');
+      const at = [window.location.hash];
+      navigator.serviceWorker.dispatchEvent(new Event('message', { data: { type: 'tanacode-ex:open-agent', agent: 'a1' } }));
+      await Page.advance(10);
+      return [...at, window.location.hash];
+    },
+    // 切って届いた確認は、全文が出るまで許可できない
+    async long_permission() {
+      const seen = {};
+      const cut = { ...PERMISSION, id: 'long', body: '頭…', cut: true, session: '今後は聞かない' };
+      const blocked = () => card().querySelectorAll('button').filter((node) => node.disabled).map((node) => node.textContent);
+      await start('#a=a1');
+      await talk('a1', { permission: cut });
+      await Page.advance(900);
+      await press(allow());
+      seen.loading = [blocked(), allowed()];
+      // もらえなかったら理由と再読み込みを出す
+      const [first] = Page.calls('ask_text');
+      await Page.tell({ type: 'reply', id: first.id, ok: false, error: 'failed' });
+      seen.missed = [blocked(), Boolean(card().querySelector('.ask-again'))];
+      await press(card().querySelector('.ask-again'));
+      const asks = Page.calls('ask_text');
+      seen.asked = asks.map((call) => [call.agent, call.card]);
+      await Page.reply(asks[1], { state: 'text', description: '説明の全文', body: '頭から終わりまで' });
+      seen.whole = [blocked(), card().querySelector('.ask-body').textContent, card().querySelector('.lead').textContent];
+      await press(allow());
+      seen.sent = Page.calls('ask_permission').map((call) => [call.reply, call.whole]);
+      // 長すぎる確認は、全文を頼まず、拒否だけできる
+      await talk('a1');
+      await talk('a1', { permission: { ...cut, id: 'huge', too_long: true } });
+      seen.huge = [blocked(), Page.calls('ask_text').length];
+      return seen;
+    },
+    // チャンネルの投稿のカードも同じ
+    async long_permission_in_channel() {
+      await start('#a=channel%3Ac1');
+      const post = { kind: 'post', row: 'p1', from: { key: 'a1', name: 'a1' }, time: 1, text: '', card: { ...PERMISSION, state: 'permission', cut: true, body: '頭…' } };
+      await talk('channel:c1', { kind: 'channel', items: [post] });
+      await Page.advance(900);
+      await press(allow());
+      const before = Page.calls('post_permission').length;
+      const [ask] = Page.calls('post_card_text');
+      await Page.reply(ask, { state: 'text', description: null, body: '頭から終わりまで' });
+      await press(allow());
+      return [before, [ask.post, ask.card], card().querySelector('.ask-body').textContent, Page.calls('post_permission').map((call) => [call.reply, call.whole])];
+    },
+    // 質問の選択肢と、切断中に押した回答
+    async question() {
+      const seen = {};
+      const option = (label) => ({ label, description: '' });
+      const question = { id: 'q', agent: 'x', questions: [{ header: '', question: '1 つ', multi: false, options: [option('甲'), option('乙')] }, { header: '', question: '複数', multi: true, options: [option('丙')] }] };
+      const chosen = () => Page.all('.choice').filter((node) => node.getAttribute('aria-pressed') === 'true' && node.querySelector('.icon')).map((node) => node.textContent);
+      await start('#a=a1');
+      await talk('a1', { question });
+      await Page.advance(900);
+      seen.multi = Page.all('.choice').map((node) => Boolean(node.querySelector('.multi')));
+      await press(Page.all('.choice')[1]);
+      await press(Page.all('.choice')[2]);
+      seen.chosen = chosen();
+      Page.socket().onclose();
+      await Page.advance(10);
+      await press(allow());
+      seen.offline = [chosen(), Boolean(card().querySelector('.field-error'))];
+      await Page.accept();
+      await talk('a1', { question });
+      seen.joined = [chosen(), Boolean(card().querySelector('.field-error'))];
+      await press(allow());
+      await Page.reply(Page.calls('ask_question')[0], { state: 'done' });
+      seen.answered = chosen();
+      return seen;
+    },
+    // Mac が応答しない: 送った依頼は 15 秒で手放せるようになり、接続は 50 秒で切ってつなぎ直す
+    async silence() {
+      const seen = {};
+      await start('#a=a1');
+      await talk('a1');
+      await Page.type(Page.find('.request'), '直して');
+      await press(Page.find('.composer').querySelectorAll('button').find((node) => node.className.includes('send')));
+      seen.sent = Page.calls('send').length;
+      const release = () => Boolean(button(M.send_let_go));
+      seen.release = [release()];
+      await Page.advance(16000);
+      seen.release.push(release());
+      // Mac が生きていれば（beat が届けば）切らない
+      for (let i = 0; i < 6; i += 1) { await Page.tell({ type: 'beat' }); await Page.advance(20000); }
+      seen.alive = Page.sockets.length;
+      await Page.advance(60000);
+      seen.reconnected = Page.sockets.length > 1 && Page.sockets[0].readyState === 3;
+      return seen;
+    },
+    // 保存していない編集は、セッションが切れても端末に残り、開き直すと戻る
+    async unsaved_edit() {
+      const seen = {};
+      const localStorage = Page.storage();
+      const file = (text, version) => ({ kind: 'text', text, version, eol: 'lf', name: 'a.txt' });
+      await start('#a=a1&f=a.txt', { localStorage });
+      await Page.reply(Page.calls('read_file')[0], file('元', 'v1'));
+      await press(button(M.file_edit));
+      await Page.type(Page.find('.file-editor'), '元と追記');
+      await Page.advance(500);
+      seen.kept = JSON.parse(localStorage.getItem('tanacode-ex-edits')).map(([, edit]) => edit);
+      // 入力した直後にセッションが切れた
+      await Page.type(Page.find('.file-editor'), '元と追記 2');
+      globalThis.fetch = async () => ({ ok: false, status: 401 });
+      Page.socket().onclose();
+      await Page.advance(3000);
+      seen.signed_out = [Page.left, Page.asked.length, JSON.parse(localStorage.getItem('tanacode-ex-edits'))[0][1].text];
+      // 破棄すると、端末からも消える
+      await move('#a=a1&d=');
+      seen.discarded = [Page.asked.length, localStorage.getItem('tanacode-ex-edits')];
+      return seen;
+    },
+    // 開き直した（Mac でファイルが変わっている）
+    async restored_edit() {
+      const seen = {};
+      const localStorage = Page.storage();
+      const kept = (path) => [Edits.file('a1', path), { text: '続き', version: 'v1' }];
+      localStorage.setItem('tanacode-ex-edits', JSON.stringify([kept('a.txt'), [Edits.commit('a1'), { text: 'メッセージ' }]]));
+      await start('#a=a1&f=a.txt', { localStorage });
+      await Page.reply(Page.calls('read_file')[0], { kind: 'text', text: 'Mac で変わった', version: 'v2', eol: 'lf', name: 'a.txt' });
+      seen.draft = Page.find('.file-editor').value;
+      await press(button(M.file_save));
+      seen.base = Page.calls('write_file').map((call) => [call.text, call.base]);
+      await Page.reply(Page.calls('write_file')[0], { version: 'v3' });
+      seen.left = JSON.parse(localStorage.getItem('tanacode-ex-edits')).length;
+      return seen;
+    },
+    // 変更の画面: プッシュとブランチの切り替えは確認し、終わったら知らせる
+    async git() {
+      const seen = {};
+      const state = { repo: true, branch: 'fix', upstream: 'origin/fix', ahead: 2, behind: 0, staged: [], changed: [], base: null, branch_files: [] };
+      const runs = () => Page.calls('git_run').map((call) => call.action);
+      await start('#a=a1&g=');
+      await Page.reply(Page.calls('git_state')[0], state);
+      Page.agree = false;
+      await press(button(M.scm_push));
+      await press(button(M.scm_latest_default));
+      seen.refused = [runs(), [...Page.asked]];
+      Page.agree = true;
+      await press(button(M.scm_push));
+      seen.running = Page.find('.scm-status').textContent;
+      await Page.reply(Page.calls('git_run')[0], {});
+      seen.done = [runs(), Page.find('.scm-status').textContent];
+      return seen;
+    },
+    // ターミナルの終了は確認する
+    async terminal() {
+      const seen = {};
+      const tab = (id, exit_code) => ({ id, title: id, tag: '', exit_code });
+      await start('#a=a1&t=');
+      await Page.reply(Page.calls('term_list')[0], { places: [], tabs: [tab('zsh', null), tab('終わった', 0)], keys: [] });
+      const [running, exited] = Page.all('.row-action');
+      Page.agree = false;
+      await press(running);
+      seen.refused = [Page.calls('term_close').length, [...Page.asked]];
+      await press(exited);
+      seen.exited = Page.calls('term_close').map((call) => call.terminal);
+      return seen;
+    },
+
+    // ---- ログインの画面 ----
+    async pairing() {
+      const seen = { statuses: 0, passkey: null, allowed: [] };
+      let next = () => { throw new TypeError('offline'); };
+      const answer = (status, value) => ({ ok: status === 200, status, json: async () => value });
+      const more = {
+        fetch: async (path) => {
+          if (path === '/api/pair/begin') return answer(200, { pairingId: 'p', userId: 'dQ', challenge: 'c', rpId: 'mac' });
+          if (path === '/api/pair/finish') return answer(200, { requestId: 'r', number: '482913' });
+          if (path === '/api/pair/status') { seen.statuses += 1; return next(); }
+          if (path === '/api/login/begin') return answer(200, { challenge: 'c', rpId: 'mac' });
+          return answer(200, {});
+        },
+      };
+      Page.keys.clear();
+      Page.open(LOGIN_HTML, '#pair=12345678', more);
+      Object.assign(crypto.subtle, { generateKey: async () => ({ privateKey: {}, publicKey: {} }), exportKey: async () => ({ x: 'x', y: 'y' }) });
+      const response = { clientDataJSON: [], attestationObject: [], authenticatorData: [], signature: [] };
+      navigator.credentials = {
+        create: async ({ publicKey }) => { seen.passkey = publicKey.user.name; return { rawId: [1, 2, 3], response }; },
+        get: async ({ publicKey }) => { seen.allowed.push(publicKey.allowCredentials.length); return { rawId: [1, 2, 3], response }; },
+      };
+      (0, eval)(LOGIN);
+      await Page.advance(10);
+      const step = () => Page.all('section').filter((node) => !node.hidden).map((node) => node.dataset.step);
+      await Page.type(Page.find('#name'), 'iPhone');
+      await press(Page.find('#pair'));
+      await Page.advance(100);
+      // 通信が続けて失敗しても、数字を出したまま待つ
+      await Page.advance(6000);
+      seen.offline = [step(), Page.find('#number').textContent, seen.statuses];
+      seen.kept = Page.keys.has('pending');
+      next = () => answer(200, { state: 'approved' });
+      await Page.advance(2100);
+      seen.approved = [step(), Page.keys.has('pending'), Page.keys.has('binding')];
+      await press(Page.find('#login'));
+      await Page.advance(1000);
+      seen.left = Page.left;
+      return seen;
+    },
+    // 承認を待つ間に画面を閉じて開き直した
+    async pairing_reopened() {
+      let state = 'pending';
+      const answer = (value) => ({ ok: true, status: 200, json: async () => value });
+      Page.keys.clear();
+      Page.keys.set('pending', { privateKey: {}, requestId: 'r', number: '482913' });
+      Page.open(LOGIN_HTML, '', { fetch: async () => answer({ state }) });
+      (0, eval)(LOGIN);
+      await Page.advance(100);
+      const step = () => Page.all('section').filter((node) => !node.hidden).map((node) => node.dataset.step);
+      const seen = [step(), Page.find('#number').textContent];
+      state = 'approved';
+      await Page.advance(2100);
+      return [...seen, step(), Page.keys.has('binding')];
+    },
+  };
+})();

@@ -78,6 +78,8 @@ const LOGIN_CSS: &str = concat!(
 const APP_JS: &str = concat!(
     include_str!("../assets/remote/place.js"),
     include_str!("../assets/remote/answer.js"),
+    include_str!("../assets/remote/edits.js"),
+    include_str!("../assets/remote/link.js"),
     include_str!("../assets/remote/outbox.js"),
     include_str!("../assets/remote/queue.js"),
     include_str!("../assets/remote/bar.js"),
@@ -90,7 +92,23 @@ const APP_CSS: &str = include_str!("../assets/remote/app.css");
 const APP_SERVICE_WORKER: &str = include_str!("../assets/remote/sw.js");
 
 /// スマホの画面の文言の鍵（ロケールの `remote_app_` の後ろ）。画面のスクリプトでも同じ名前で引く。
-const APP_MESSAGE_KEYS: [&str; 257] = [
+const APP_MESSAGE_KEYS: [&str; 273] = [
+    "permission_long",
+    "permission_loading",
+    "permission_missed",
+    "permission_reload",
+    "permission_too_long",
+    "permission_unread",
+    "error_timeout",
+    "file_restored",
+    "terminal_end",
+    "terminal_end_confirm",
+    "scm_running",
+    "scm_done",
+    "scm_push_confirm",
+    "scm_push_new_confirm",
+    "scm_checkout_confirm",
+    "scm_default_confirm",
     "row_menu",
     "row_copy",
     "row_copied",
@@ -878,6 +896,28 @@ fn router(
     router_with(auth, rp, link, messages, repaint, Watchers::default())
 }
 
+/// 応答の無い接続の扱い。スマホが電波の届かない所へ入ると、切れた知らせが届かないまま接続だけが残ります。
+#[derive(Clone, Copy)]
+struct Pulse {
+    /// ping と `beat` を送る間隔。ping にはブラウザが自動で応答し、`beat` はスマホの画面が接続を確かめるのに使います。
+    every: Duration,
+    /// この時間なにも届かなければ、その端末は会話を見ていないとみなします（プッシュ通知を送る）。
+    silent: Duration,
+    /// この時間なにも届かなければ、接続を切ります。大きな添付は 1 つの伝文で届き、送り終わるまで ping の応答も
+    /// 届かないので、遅い回線でも送り終わる長さにします。
+    lost: Duration,
+}
+
+impl Default for Pulse {
+    fn default() -> Self {
+        Self {
+            every: Duration::from_secs(20),
+            silent: Duration::from_secs(45),
+            lost: Duration::from_secs(180),
+        }
+    }
+}
+
 /// 変更の一覧の見張りを付ける所と、付けられなかったときの付け直しのはじめの間（テストで差し替える）。
 #[derive(Clone)]
 struct Watchers {
@@ -892,6 +932,8 @@ struct Watchers {
     >,
     /// 付け直すまでのはじめの間（`ATTACH_FIRST_WAIT`）。
     first_wait: Duration,
+    /// 接続が生きているかの確かめ方。
+    pulse: Pulse,
     /// 接続のループが決めた、いまの付け直しの予定（テストで、閉じたあとに予定が空なことを直に見る）。
     #[cfg(test)]
     retry: Arc<Mutex<AttachRetry>>,
@@ -902,6 +944,7 @@ impl Default for Watchers {
         Self {
             scm: Arc::new(|root, changed| crate::remote_watch::start_tree(&root, changed)),
             first_wait: ATTACH_FIRST_WAIT,
+            pulse: Pulse::default(),
             #[cfg(test)]
             retry: Arc::new(Mutex::new(AttachRetry::new())),
         }
@@ -1379,6 +1422,12 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String)
     // 見張り（開いているファイル・変更の一覧）を付けられなかったときの付け直し（`AttachRetry`）
     let mut attach = AttachRetry::new();
     let watchers = shared.watchers.clone();
+    let pulse = watchers.pulse;
+    let mut beat = tokio::time::interval(pulse.every);
+    beat.reset();
+    // 最後にスマホから何か（ping の応答も含む）が届いた時刻
+    let mut heard = tokio::time::Instant::now();
+    let mut silent = false;
     // 別のタスクで済んだ頼みの返事の伝文（Mac への知らせはタスクの中で送る）
     let (answered_tx, mut answered_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     // この接続で同時に動かす頼みの数
@@ -1754,7 +1803,27 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String)
                     return close(&mut socket, 4401).await;
                 }
             }
+            _ = beat.tick() => {
+                if heard.elapsed() >= pulse.lost {
+                    return;
+                }
+                if !silent && heard.elapsed() >= pulse.silent {
+                    silent = true;
+                    viewing.update(|seen| seen.silent = true);
+                }
+                let message = json!({ "type": "beat" }).to_string();
+                if socket.send(Message::Ping(Vec::new().into())).await.is_err()
+                    || socket.send(Message::Text(message.into())).await.is_err()
+                {
+                    return;
+                }
+            }
             message = socket.recv(), if !place_missing => {
+                heard = tokio::time::Instant::now();
+                if silent {
+                    silent = false;
+                    viewing.update(|seen| seen.silent = false);
+                }
                 let message = match message {
                     Some(Ok(message)) => message,
                     // 伝文が上限より大きければ、閉じる印（1009）を送ってから切る。ほかの読めなさ（切れた）は、そのまま終える
@@ -4542,6 +4611,7 @@ mod tests {
                         .then(|| crate::remote_watch::FileWatch::fake(&root))
                 }),
                 first_wait: Duration::from_millis(1),
+                pulse: Pulse::default(),
                 retry: Arc::new(Mutex::new(AttachRetry::new())),
             }
         };
@@ -5636,6 +5706,198 @@ mod tests {
         ));
         assert_eq!(sizes, json!([true, true, false, false, 44]));
         assert!(APP_CSS.contains(".bar.narrow { --tap: 44px;"));
+    }
+
+    /// 本物のページとスクリプトをブラウザなしで動かし、`testdata/phone_scenes.js` の場面 `name` が返した物を JSON で返します。
+    /// 要素・時計・通信の相手は `testdata/phone_page.js` が用意します（配置と見た目は確かめられない）。
+    fn run_scene(name: &str) -> Value {
+        let texts: Value = serde_json::from_str(include_str!("../assets/locales/ja.json")).unwrap();
+        let text = |key: &str| texts[key].as_str().unwrap().to_owned();
+        let app = app_html(&text);
+        let messages = app
+            .split_once(r#"id="messages">"#)
+            .and_then(|(_, rest)| rest.split_once("</script>"))
+            .unwrap()
+            .0;
+        let source = format!(
+            "const M = {messages}; const APP_HTML = {}; const LOGIN_HTML = {}; const APP = {}; const LOGIN = {};
+             {}\n{}\n{}
+             Scenes.{name}().then((value) => JSON.stringify(value));",
+            json!(app),
+            json!(login_html(&text)),
+            json!(APP_JS),
+            json!(LOGIN_JS),
+            include_str!("../assets/remote/edits.js"),
+            include_str!("../testdata/phone_page.js"),
+            include_str!("../testdata/phone_scenes.js"),
+        );
+        let runtime = rquickjs::Runtime::new().unwrap();
+        runtime.set_max_stack_size(4 * 1024 * 1024);
+        let context = rquickjs::Context::full(&runtime).unwrap();
+        let shown: String = context.with(|ctx| {
+            ctx.eval::<rquickjs::Promise<'_>, _>(source)
+                .and_then(|scene| scene.finish())
+                .unwrap_or_else(|_| {
+                    let caught = ctx.catch();
+                    let error = caught.as_exception();
+                    panic!(
+                        "{name}: {:?} {:?}",
+                        error.map(ToString::to_string),
+                        error.and_then(|error| error.stack())
+                    )
+                })
+        });
+        serde_json::from_str(&shown).unwrap()
+    }
+
+    #[test]
+    fn スマホのページは_出し直したカードの直後の押しを送らず_通知で会話へ移る() {
+        // 一覧から戻った・別の会話の同じ中身・消えてまた出た、のどれも、出た直後は送らない。読んでから押せば送る
+        assert_eq!(
+            run_scene("fresh_cards"),
+            json!({ "first": [], "returned": [], "other": [], "again": [], "note": "", "read": ["a2"] })
+        );
+        assert_eq!(run_scene("notice_from_panel"), json!(["#a=a1&t=", "#a=a1"]));
+    }
+
+    #[test]
+    fn スマホのページは_切って届いた確認を_全文を出すまで許可させない() {
+        let blocked = json!(["許可", "今後は聞かない"]);
+        assert_eq!(
+            run_scene("long_permission"),
+            json!({
+                "loading": [blocked, []],
+                "missed": [blocked, true],
+                "asked": [["a1", "long"], ["a1", "long"]],
+                "whole": [[], "頭から終わりまで", "説明の全文"],
+                "sent": [["allow", true]],
+                "huge": [blocked, 2],
+            })
+        );
+        assert_eq!(
+            run_scene("long_permission_in_channel"),
+            json!([0, ["p1", "p"], "頭から終わりまで", [["allow", true]]])
+        );
+    }
+
+    #[test]
+    fn スマホのページは_選んだ選択肢にチェックを付け_切断中に押した回答を残す() {
+        assert_eq!(
+            run_scene("question"),
+            json!({
+                "multi": [false, false, true],
+                "chosen": ["乙", "丙"],
+                "offline": [["乙", "丙"], true],
+                "joined": [["乙", "丙"], false],
+                "answered": [],
+            })
+        );
+    }
+
+    #[test]
+    fn スマホのページは_応答が無ければ依頼を手放せるようにし_つなぎ直す() {
+        assert_eq!(
+            run_scene("silence"),
+            json!({ "sent": 1, "release": [false, true], "alive": 1, "reconnected": true })
+        );
+        // 大きなファイルを待つ間と、端末が眠っていた直後は、すぐには切らない
+        let lost = |script: &str| {
+            run_js(format!(
+                "{}\nJSON.stringify((() => {{ const link = Link.create(0); const tick = (until, kinds) => {{ let lost = false; for (let at = link.tickAt + Link.TICK_MS; at <= until; at += Link.TICK_MS) lost = Link.lost(link, at, kinds); return lost; }}; {script} }})())",
+                include_str!("../assets/remote/link.js")
+            ))
+        };
+        assert_eq!(
+            lost(
+                "return [tick(45000, []), tick(50000, []), tick(60000, ['send']), tick(60000 + 5000, ['read_file']), tick(180000, ['read_file'])];"
+            ),
+            json!([false, true, true, false, true])
+        );
+        assert_eq!(
+            lost("return [Link.lost(link, 3600000, []), tick(3605000, []), tick(3610000, [])];"),
+            json!([false, false, true])
+        );
+    }
+
+    #[test]
+    fn スマホのページは_保存していない編集を端末に残し_開き直したら戻す() {
+        let edited = json!([{ "text": "元と追記", "version": "v1" }]);
+        assert_eq!(
+            run_scene("unsaved_edit"),
+            json!({
+                "kept": edited,
+                "signed_out": [["/#a=a1&f=a.txt"], 0, "元と追記 2"],
+                "discarded": [1, null],
+            })
+        );
+        // 編集を始めたときのバージョンで保存するので、Mac で変わっていれば上書きするかを確認する
+        assert_eq!(
+            run_scene("restored_edit"),
+            json!({ "draft": "続き", "base": [["続き", "v1"]], "left": 1 })
+        );
+        // 端末に書けないときは、書けなかったと返す。読めない控えは捨てる
+        let edits = |script: &str| {
+            run_js(format!(
+                "{}\nJSON.stringify((() => {{ {script} }})())",
+                include_str!("../assets/remote/edits.js")
+            ))
+        };
+        assert_eq!(
+            edits(
+                "const full = Edits.open({ getItem: () => '{', setItem() { throw new Error(); }, removeItem() {} }, 'e'); full.put('a', { text: 'x' }); return [full.write(), full.get('a').text];"
+            ),
+            json!([false, "x"])
+        );
+        // 中身が同じ・読むだけのファイル・文字でないファイルには戻さない
+        assert_eq!(
+            edits(
+                "const edit = { text: 'a\\nb', version: 'v' }; return [{ kind: 'text', text: 'a\\r\\nb' }, { kind: 'text', text: 'c', readonly: true }, { kind: 'image' }].map((data) => Edits.restore(data, edit));"
+            ),
+            json!([null, null, null])
+        );
+    }
+
+    #[test]
+    fn スマホのページは_外へ送る操作とプロセスを止める操作を確認し_終わったら知らせる() {
+        let shown = run_scene("git");
+        assert_eq!(shown["refused"][0], json!([]));
+        let asked = shown["refused"][1][0].as_str().unwrap();
+        assert!(
+            asked.contains("2 件") && asked.contains("origin/fix"),
+            "{asked}"
+        );
+        assert_eq!(shown["refused"][1].as_array().unwrap().len(), 2);
+        assert_eq!(shown["running"], "「プッシュ」を実行しています…");
+        assert_eq!(
+            shown["done"],
+            json!([["push"], "「プッシュ」が完了しました。"])
+        );
+        let shown = run_scene("terminal");
+        assert_eq!(shown["refused"][0], 0);
+        assert!(shown["refused"][1][0].as_str().unwrap().contains("「zsh」"));
+        // もう終わっているターミナルは聞かない
+        assert_eq!(shown["exited"], json!(["終わった"]));
+    }
+
+    #[test]
+    fn 登録のページは_承認を待つ間に通信が切れても数字を出し続け_登録したパスキーだけでログインする()
+     {
+        assert_eq!(
+            run_scene("pairing"),
+            json!({
+                "statuses": 4,
+                "passkey": "tanacode-ex (iPhone)",
+                "allowed": [1],
+                "offline": [["number"], "482913", 3],
+                "kept": true,
+                "approved": [["login"], false, true],
+                "left": ["/app/"],
+            })
+        );
+        assert_eq!(
+            run_scene("pairing_reopened"),
+            json!([["number"], "482913", ["login"], true])
+        );
     }
 
     /// 回答を待つカードの決まり（`answer.js`）を動かし、`script`（関数の中身）が返した物を JSON で返します。
@@ -6900,8 +7162,8 @@ mod tests {
         // 送りかけて切れたら、時間では終わらず、つながったら（すぐでも、何分たっていても）聞くだけにする
         assert_eq!(
             run_outbox(
-                "const r = press(true); Outbox.transmitted(r);
-                 const flying = [ask(r, 99, true), Outbox.release(r), Outbox.phase(r, true)];
+                "const r = press(true); Outbox.transmitted(r, T);
+                 const flying = [ask(r, 99, true), Outbox.release(r, T), Outbox.phase(r, true)];
                  cut(r, 0);
                  return [flying, ask(r, 1, false), ask(r, 99, false), left(r, 99), ask(r, 1, true), ask(r, 99, true)];"
             ),
@@ -6910,9 +7172,9 @@ mod tests {
         // 聞いている途中でまた切れても、もう一度聞く。受け取っていなければ、新しい印で、古さを見てから送る
         assert_eq!(
             run_outbox(
-                "const r = press(true); Outbox.transmitted(r); cut(r, 1); join(r, 3); Outbox.transmitted(r); cut(r, 4); join(r, 5);
+                "const r = press(true); Outbox.transmitted(r, T); cut(r, 1); join(r, 3); Outbox.transmitted(r, T); cut(r, 4); join(r, 5);
                  const again = ask(r, 5, true);
-                 Outbox.transmitted(r); Outbox.unknown(r, 't2');
+                 Outbox.transmitted(r, T); Outbox.unknown(r, 't2');
                  return [again, r.token, r.text, ask(r, 6, true), left(r, 6)];"
             ),
             json!(["ask", "t2", "見て", "send", null])
@@ -6920,9 +7182,9 @@ mod tests {
         // 30 秒を過ぎてからつながったら、聞くだけは聞き、受け取っていなければ送らない
         assert_eq!(
             run_outbox(
-                "const r = press(true); Outbox.transmitted(r); cut(r, 1); join(r, 31);
+                "const r = press(true); Outbox.transmitted(r, T); cut(r, 1); join(r, 31);
                  const first = ask(r, 31, true);
-                 Outbox.transmitted(r); Outbox.unknown(r, 't2');
+                 Outbox.transmitted(r, T); Outbox.unknown(r, 't2');
                  return [first, ask(r, 31, true)];"
             ),
             json!(["ask", "expire"])
@@ -6930,9 +7192,9 @@ mod tests {
         // 人がやめられるか: まだ送っていなければそのまま、送りかけなら断ってから
         assert_eq!(
             run_outbox(
-                "const r = press(false); const before = [Outbox.release(r), Outbox.phase(r, false), Outbox.phase(r, true)];
-                 Outbox.transmitted(r); cut(r, 1);
-                 return [before, Outbox.release(r), Outbox.phase(r, false)];"
+                "const r = press(false); const before = [Outbox.release(r, T), Outbox.phase(r, false), Outbox.phase(r, true)];
+                 Outbox.transmitted(r, T); cut(r, 1);
+                 return [before, Outbox.release(r, T), Outbox.phase(r, false)];"
             ),
             json!([["cancel", "waiting", "uploading"], "let_go", "checking"])
         );
@@ -7118,6 +7380,66 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(viewing.devices_on("a1").is_empty());
+    }
+
+    #[tokio::test]
+    async fn 応答の無い接続は_会話を見ていないとみなしてから切り_応答のある接続は残す() {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message as Ws;
+        let auth = RemoteAuth::memory();
+        let app = crate::remote_app::AppSide::default();
+        let watchers = Watchers {
+            pulse: Pulse {
+                every: Duration::from_millis(100),
+                silent: Duration::from_millis(600),
+                lost: Duration::from_millis(2500),
+            },
+            ..Watchers::default()
+        };
+        let base = serve_watching(auth.clone(), app.link(), None, watchers).await;
+        let mut phone = Phone::new();
+        phone.pair(&auth, &rp());
+        let token = phone.login(&auth, &rp()).unwrap().token;
+        let cookie = format!("{SESSION_COOKIE}={token}");
+        let challenge = auth.lock().challenge(Purpose::Ticket);
+        let ticket = auth
+            .lock()
+            .ticket(&token, &challenge, &phone.binding_sign(&challenge))
+            .unwrap();
+        let mut stream = ws_connect(&base, Some(&cookie), Some("https://mac.example.ts.net"))
+            .await
+            .unwrap();
+        for message in [
+            json!({ "type": "hello", "ticket": ticket, "patch": true }),
+            json!({ "type": "open", "agent": "a1" }),
+        ] {
+            stream.send(Ws::text(message.to_string())).await.unwrap();
+        }
+        let viewing = app.link().viewing;
+        // 読んでいる間は、ping に自動で応答する。画面のスクリプトには `beat` が届く
+        let until = tokio::time::Instant::now() + Duration::from_millis(1500);
+        let mut beats = 0;
+        while tokio::time::Instant::now() < until {
+            if next_text(&mut stream).await == Some(json!({ "type": "beat" })) {
+                beats += 1;
+            }
+        }
+        assert!(beats >= 3, "{beats}");
+        assert_eq!(viewing.devices_on("a1").len(), 1);
+        // 読むのをやめると応答も返らない。先に見ていないとみなし、そのあとで切る
+        let wait = async |done: &dyn Fn() -> bool| {
+            for _ in crate::test_wait::tries() {
+                if done() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("変わらない");
+        };
+        wait(&|| viewing.devices_on("a1").is_empty()).await;
+        assert!(viewing.opened().contains("a1"), "まだつながっている");
+        wait(&|| !viewing.opened().contains("a1")).await;
+        drop(stream);
     }
 
     #[test]

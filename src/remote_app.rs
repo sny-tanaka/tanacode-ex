@@ -22,6 +22,9 @@ use tokio::sync::watch;
 
 /// スマホへ出す 1 つの文の長さの上限（字）。
 pub(crate) const MAX_TEXT: usize = 4000;
+
+/// 確認の全文をスマホに送る上限（文字数）。これより長い確認は、スマホでは許可できず Mac で答えます。
+pub(crate) const MAX_WHOLE_PERMISSION: usize = 200_000;
 /// ツールのまとまりで出す行の数の上限（終わりから）。
 pub(crate) const MAX_TOOL_ROWS: usize = 20;
 /// スマホが示すエージェントの鍵の長さの上限（バイト。頼み・会話を開く・中身の頼みで共有する）。
@@ -608,8 +611,14 @@ pub(crate) enum PostDeed {
     Done { on: bool },
     /// スレッドの名前を変える（空なら名前を消す）。
     ThreadName { name: String },
-    /// カードの実行許可に答える（`id` は見えていたカードの印）。
-    Permission { id: String, reply: PermissionReply },
+    /// カードの実行許可に答える（`id` は見えていたカードの印、`whole` は、切っていない中身を画面に出したか）。
+    Permission {
+        id: String,
+        reply: PermissionReply,
+        whole: bool,
+    },
+    /// カードの実行許可の、切っていない説明と中身をもらう。
+    CardText { id: String },
     /// カードの質問に答える（`answers` が `None` なら、答えずに閉じる）。
     Question {
         id: String,
@@ -688,7 +697,9 @@ pub(crate) fn parse_post_request(message: &Value) -> Option<PostRequest> {
         "permission" => PostDeed::Permission {
             id: short("card")?,
             reply: permission_reply(message)?,
+            whole: message["whole"] == true,
         },
+        "card_text" => PostDeed::CardText { id: short("card")? },
         "question" => PostDeed::Question {
             id: short("card")?,
             answers: question_answers(message)?,
@@ -1814,8 +1825,10 @@ pub(crate) enum AskDeed {
     Browser { done: bool, reason: String },
     /// MCP サーバーの質問に答える。
     Elicitation(ElicitationReply),
-    /// 確認（許可・拒否）に答える。
-    Permission(PermissionReply),
+    /// 確認（許可・拒否）に答える。`whole` は、切っていない中身を画面に出したか。
+    Permission { reply: PermissionReply, whole: bool },
+    /// 確認の、切っていない説明と中身をもらう。
+    PermissionText,
     /// 質問に答える（`None` なら答えずに閉じる）。
     Question(Option<Vec<QuestionDraft>>),
 }
@@ -1855,7 +1868,11 @@ pub(crate) fn parse_ask_request(message: &Value) -> Option<AskRequest> {
             "cancel" => ElicitationReply::Cancel,
             _ => return None,
         }),
-        "permission" => AskDeed::Permission(permission_reply(message)?),
+        "permission" => AskDeed::Permission {
+            reply: permission_reply(message)?,
+            whole: message["whole"] == true,
+        },
+        "text" => AskDeed::PermissionText,
         "question" => AskDeed::Question(question_answers(message)?),
         _ => return None,
     };
@@ -1999,6 +2016,8 @@ pub(crate) struct Seen {
     pub visible: bool,
     /// 会話の代わりに、ファイルやターミナルなどの画面を出しているか。会話の確認や質問は見えていない。
     pub panel: bool,
+    /// 端末から応答が無く、接続が切れているかもしれないか。見ているとはみなさない。
+    pub silent: bool,
 }
 
 impl Viewing {
@@ -2022,7 +2041,9 @@ impl Viewing {
     pub(crate) fn devices_on(&self, agent: &str) -> std::collections::HashSet<String> {
         self.lock()
             .values()
-            .filter(|seen| seen.visible && !seen.panel && seen.agent.as_deref() == Some(agent))
+            .filter(|seen| {
+                seen.visible && !seen.panel && !seen.silent && seen.agent.as_deref() == Some(agent)
+            })
             .map(|seen| seen.device.clone())
             .collect()
     }
@@ -2888,7 +2909,27 @@ mod tests {
         };
         assert_eq!(
             parse(ask("ask_permission", json!({ "reply": "allow" }))),
-            Some(AskDeed::Permission(PermissionReply::Allow))
+            Some(AskDeed::Permission {
+                reply: PermissionReply::Allow,
+                whole: false
+            })
+        );
+        // 全文を出したかは、真のときだけ受ける
+        for (whole, expected) in [(json!(true), true), (json!("true"), false)] {
+            assert_eq!(
+                parse(ask(
+                    "ask_permission",
+                    json!({ "reply": "allow", "whole": whole })
+                )),
+                Some(AskDeed::Permission {
+                    reply: PermissionReply::Allow,
+                    whole: expected
+                })
+            );
+        }
+        assert_eq!(
+            parse(ask("ask_text", json!({}))),
+            Some(AskDeed::PermissionText)
         );
         assert_eq!(
             parse(ask("ask_question", json!({ "answers": null }))),

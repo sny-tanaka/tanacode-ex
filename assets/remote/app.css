@@ -146,6 +146,8 @@ body.app button:disabled { opacity: 0.4; cursor: default; }
 .ask-dot { justify-self: center; width: 8px; height: 8px; background: var(--warn); border-radius: var(--r-full); animation: ask-pulse 1.6s linear infinite; }
 @keyframes ask-pulse { from { box-shadow: 0 0 0 0 #d3ae5e80; } to { box-shadow: 0 0 0 6px transparent; } }
 .ask-agent { margin-bottom: 8px; color: var(--text-secondary); font-size: 12px; }
+.ask-long { margin: 0 0 12px; color: var(--warn); font-size: 13px; }
+.ask-again { display: inline-flex; align-items: center; gap: 8px; margin-bottom: 12px; }
 .ask-body { max-height: 40vh; margin: 0 0 12px; padding: 8px; overflow: auto; color: var(--text-primary); background: var(--bg-input); border-radius: var(--r-md);
   font: 13px/20px var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .actions { display: flex; flex-direction: column; gap: 8px; }
@@ -156,8 +158,13 @@ body.app button:disabled { opacity: 0.4; cursor: default; }
 .question { margin-bottom: 12px; }
 .question-header { color: var(--text-secondary); font-size: 12px; }
 .question-text { margin: 2px 0 8px; color: var(--text-heading); }
-.choice { display: block; width: 100%; margin-bottom: 8px; padding: 12px; text-align: left; color: var(--text-primary); background: none; border: 1px solid var(--border-strong); border-radius: var(--r-sm); }
-.choice.chosen { border-color: var(--ide-a40); background: #29272f; color: var(--text-heading); }
+.choice { display: flex; align-items: flex-start; gap: 12px; width: 100%; margin-bottom: 8px; padding: 12px; text-align: left; color: var(--text-primary); background: none; border: 1px solid var(--border-strong); border-radius: var(--r-sm); }
+.choice.chosen { border-color: var(--ide); background: #29272f; color: var(--text-heading); }
+.choice-mark { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 20px; height: 20px; border: 1px solid var(--text-tertiary); border-radius: var(--r-full); }
+.choice-mark.multi { border-radius: var(--r-xs); }
+.choice.chosen .choice-mark { color: var(--bg-chrome); background: var(--ide); border-color: var(--ide); }
+.choice-mark .icon { width: 14px; height: 14px; stroke-width: 3; }
+.choice-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .choice-label { display: block; font-weight: 700; }
 .choice-description { display: block; color: var(--text-secondary); font-size: 13px; }
 /* 添付。入力欄の上の札（名前と ×）と、下の段（添付・送る） */
@@ -309,7 +316,11 @@ p.notice { color: var(--text-secondary); background: var(--bg-surface); }
 /* Ctrl のトグルが入っているとき（選択状態は紫） */
 .tool-button.chosen { color: var(--send-fg); background: var(--send-bg); border-color: var(--send-border); }
 /* ブラウザの映し（押すとタップ、なぞるとスクロール。ページのスクロールにしない） */
-.mirror-image { display: block; width: 100%; height: auto; margin: 0 0 8px; background: var(--bg-input); border: 1px solid var(--border-strong); border-radius: var(--r-md); touch-action: none; user-select: none; -webkit-user-select: none; }
+/* 縦長のタブは、上のバーと下の入力欄（.mirror-foot）の間に収まる高さにする。--ratio は絵の幅÷高さ（app.js が入れる） */
+.mirror-image { display: block; width: min(100%, max(200px, 100dvh - 184px) * var(--ratio, 1)); height: auto; margin: 0 auto 8px; background: var(--bg-input); border: 1px solid var(--border-strong); border-radius: var(--r-md); touch-action: none; user-select: none; -webkit-user-select: none; }
+.mirror-foot { position: sticky; bottom: 0; z-index: 1; margin: auto 0 0; padding: 8px 0 max(8px, env(safe-area-inset-bottom)); background: var(--bg-chrome); }
+.mirror-foot .term-keys { flex-wrap: nowrap; overflow-x: auto; }
+.mirror-foot .term-keys > * { flex: none; }
 .mirror-url, .mirror-text { flex: 1; min-width: 0; }
 .entry.current { background: #29272f; }
 .entry.current .icon { color: var(--ide); }

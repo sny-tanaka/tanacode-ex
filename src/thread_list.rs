@@ -268,6 +268,7 @@ mod tests {
             edited_at: None,
             deleted_at: None,
             images: Vec::new(),
+            files: Vec::new(),
             card: None,
             quote: None,
         }

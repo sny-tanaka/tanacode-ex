@@ -9,6 +9,7 @@
 
 use super::*;
 use crate::aside::{Aside, AsideKind};
+use crate::channel::Attached;
 use crate::status_ui::{self, SpinnerSize};
 use crate::tokens::TextRole;
 use crate::workflow::{AgentRun, RunState};
@@ -4901,11 +4902,11 @@ const MAX_POST_IMAGES: usize = 64;
 #[derive(Default)]
 pub(crate) struct PostImages {
     /// 絵と、最後に描いたフレーム（`cumulative_pass_nr`）と、縮めたときの画素比。
-    files: HashMap<String, (crate::image_view::ImageFile, u64, f32)>,
+    files: HashMap<Attached, (crate::image_view::ImageFile, u64, f32)>,
 }
 
 impl PostImages {
-    pub(crate) fn get(&mut self, ui: &Ui, path: &std::path::Path, name: &str) -> PostImage {
+    pub(crate) fn get(&mut self, ui: &Ui, path: &std::path::Path, name: &Attached) -> PostImage {
         let ctx = ui.ctx();
         let pass = ctx.cumulative_pass_nr();
         let pixels_per_point = ctx.pixels_per_point();
@@ -4932,7 +4933,7 @@ impl PostImages {
                 post_image_decode_side(size, pixels_per_point)
             });
             self.files
-                .insert(name.to_owned(), (file, pass, pixels_per_point));
+                .insert(name.clone(), (file, pass, pixels_per_point));
         }
         let Some((file, used, _)) = self.files.get_mut(name) else {
             return PostImage::Failed;
@@ -4954,7 +4955,7 @@ impl PostImages {
     /// 読み終えた絵の大きさ（画素。試しで、縮めた大きさを確かめる）。
     #[cfg(test)]
     pub(crate) fn texture_size(&self, name: &str) -> Option<[usize; 2]> {
-        let (file, _, _) = self.files.get(name)?;
+        let (file, _, _) = self.files.get(&Attached::Stored(name.to_owned()))?;
         file.texture().map(egui::TextureHandle::resolution)
     }
 
@@ -4977,9 +4978,11 @@ pub(crate) fn post_image_decode_side((width, height): (u32, u32), pixels_per_poi
     (longest * scale).ceil() as usize
 }
 
-/// 1 枚の画像を出す倍率（最大の辺 240。小さい画像は引き伸ばさない）。2 枚以上は `image_row` で並べます。
-pub(super) fn image_scale(size: Vec2) -> f32 {
-    (IMAGE_MAX_SIDE / size.x.max(size.y).max(1.0)).min(1.0)
+/// 1 枚の画像を出す倍率（最大の辺 240、幅は `available` まで。小さい画像は引き伸ばさない）。2 枚以上は `image_row` で並べます。
+pub(super) fn image_scale(size: Vec2, available: f32) -> f32 {
+    (IMAGE_MAX_SIDE / size.x.max(size.y).max(1.0))
+        .min(available.max(0.0) / size.x.max(1.0))
+        .min(1.0)
 }
 
 /// 投稿に並べて出す画像の枚数。これより多いときは、最後の 1 枚に「+n」（並べていない枚数）を重ねて畳みます。
@@ -5021,19 +5024,20 @@ pub(super) fn image_row(sizes: &[Vec2], available: f32, gap: f32) -> (f32, Vec<(
 /// （`attach::file_card`。画像と混ぜて添えられる）。
 fn post_attachments(ui: &mut Ui, view: &PostsView, post: &Post) -> Option<PostAction> {
     let (pictures, files): (Vec<_>, Vec<_>) = post
-        .images
-        .iter()
-        .map(|name| (name.as_str(), (view.attached)(name)))
+        .attached()
+        .map(|item| {
+            let shown = (view.attached)(&item);
+            (item, shown)
+        })
         .partition(|(_, shown)| shown.picture);
-    let pictures: Vec<&str> = pictures.into_iter().map(|(name, _)| name).collect();
     let mut action = post_images(ui, view, post, &pictures);
     if !files.is_empty() {
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = tokens::SP_8;
-            for (name, shown) in &files {
-                if let Some(click) = attach::file_card(ui, view.l, name, shown) {
+            for (item, shown) in &files {
+                if let Some(click) = attach::file_card(ui, view.l, item, shown) {
                     action = Some(PostAction::File {
-                        stored: (*name).to_owned(),
+                        item: item.clone(),
                         click,
                     });
                 }
@@ -5043,8 +5047,13 @@ fn post_attachments(ui: &mut Ui, view: &PostsView, post: &Post) -> Option<PostAc
     action
 }
 
-/// 投稿に添えた物のうち、絵で出す物（`images`。置き場の名前）。
-fn post_images(ui: &mut Ui, view: &PostsView, post: &Post, images: &[&str]) -> Option<PostAction> {
+/// 投稿に添えた物のうち、絵で出す物（`images`）。
+fn post_images(
+    ui: &mut Ui,
+    view: &PostsView,
+    post: &Post,
+    images: &[(Attached, attach::Shown)],
+) -> Option<PostAction> {
     if images.is_empty() {
         return None;
     }
@@ -5052,7 +5061,14 @@ fn post_images(ui: &mut Ui, view: &PostsView, post: &Post, images: &[&str]) -> O
     let rest = images.len() - shown;
     let textures: Vec<PostImage> = images[..shown]
         .iter()
-        .map(|name| (view.post_image)(ui, name))
+        .map(|(item, shown)| {
+            // あるかを確かめ終わるまでは、ファイルを開かない。
+            if shown.checking {
+                PostImage::Loading(None)
+            } else {
+                (view.post_image)(ui, item)
+            }
+        })
         .collect();
     // 読めない画像（と、縦横の分からないまま読んでいる画像）は、真四角の場所に出す。
     let sizes: Vec<Vec2> = textures
@@ -5063,7 +5079,7 @@ fn post_images(ui: &mut Ui, view: &PostsView, post: &Post, images: &[&str]) -> O
         })
         .collect();
     let tiles: Vec<(Vec2, egui::Rangef)> = if shown == 1 {
-        let size = sizes[0] * image_scale(sizes[0]);
+        let size = sizes[0] * image_scale(sizes[0], ui.available_width());
         vec![(size, egui::Rangef::new(0.0, 1.0))]
     } else {
         let (height, tiles) = image_row(&sizes, ui.available_width(), tokens::SP_8);
@@ -5076,7 +5092,7 @@ fn post_images(ui: &mut Ui, view: &PostsView, post: &Post, images: &[&str]) -> O
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = Vec2::splat(tokens::SP_8);
         for (index, ((size, crop), texture)) in tiles.iter().zip(&textures).enumerate() {
-            let name = crate::post_file::display_name(images[index]);
+            let name = &images[index].0.name();
             let folded = (rest > 0 && index == shown - 1).then_some(rest);
             let (rect, response) = ui.allocate_exact_size(*size, Sense::click());
             let radius = tokens::radius(tokens::R_MD);
@@ -6044,12 +6060,8 @@ mod tests {
         let paint_stamp = |_: &Ui, _: Rect, _: &Stamp| {};
         let avatar = |_: &Ui, _: Rect, _: &Member| {};
         let name_of = |_: &Member| String::new();
-        let post_image = |_: &Ui, _: &str| PostImage::Failed;
-        let attached = |_: &str| attach::Shown {
-            picture: true,
-            info: None,
-            video: None,
-        };
+        let post_image = |_: &Ui, _: &Attached| PostImage::Failed;
+        let attached = |_: &Attached| attach::Shown::PICTURE;
         let card = |_: &mut Ui, _: &Post| None;
         let tag = |_: &Member| AuthorTag::default();
         let mention = |_: &Post, _: &str, _: &str| None;
@@ -6431,8 +6443,10 @@ mod tests {
     #[test]
     fn 画像は上限まで縮め_小さい画像は引き伸ばさない() {
         // 1 枚: 最大の辺 240。
-        assert_eq!(image_scale(Vec2::new(480.0, 240.0)), 0.5);
-        assert_eq!(image_scale(Vec2::new(100.0, 50.0)), 1.0);
+        assert_eq!(image_scale(Vec2::new(480.0, 240.0), 600.0), 0.5);
+        assert_eq!(image_scale(Vec2::new(100.0, 50.0), 600.0), 1.0);
+        // 狭い列では、列の幅に収める。
+        assert_eq!(image_scale(Vec2::new(480.0, 240.0), 120.0), 0.25);
     }
 
     #[test]

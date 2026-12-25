@@ -395,6 +395,31 @@ const Scenes = (() => {
       const { i, viewer } = window.history.state;
       return [i, Boolean(viewer), window.location.hash, Boolean(Page.find('.viewer')), Page.find('#view').textContent.includes('依頼')];
     },
+    // エージェントが投稿に付けたファイル。画像は拡大、動画は再生、ほかと開けない物はファイルの画面で理由を出す
+    async post_files() {
+      const seen = {};
+      const file = (name, more = {}) => ({ path: `/x/${name}`, name, note: '', image: false, video: false, ...more });
+      const files = [file('a.png', { image: true }), file('b.mp4', { video: true }), file('c.md', { note: 'テキスト · 1 KB' }), file('d.md', { note: '見つかりません' })];
+      await start('');
+      await move('#a=channel:c1');
+      await talk('channel:c1', { kind: 'channel', channel: 'c1', items: [{ kind: 'post', row: 'p1', from: { key: 'a1', name: 'a1' }, time: 1, text: 'できました', files }] });
+      seen.rows = [Page.all('.picture').length, Page.all('.file-card-name').map((node) => node.textContent)];
+      await press(Page.all('.picture')[0]);
+      await Page.reply(Page.calls('read_file')[0], { kind: 'image', mime: 'image/png', data: 'AAAA', size: 3 });
+      seen.picture = [Boolean(Page.find('.viewer')), Page.calls('read_file').map(({ agent, path }) => [agent, path])];
+      window.history.back();
+      await Page.advance(50);
+      await press(Page.all('.file-open')[0]);
+      seen.video = [Boolean(Page.find('.viewer-video')), Page.calls('media_open').map(({ agent, path }) => [agent, path])];
+      window.history.back();
+      await Page.advance(50);
+      await press(Page.all('.file-open')[2]);
+      await Page.advance(500);
+      seen.missing = [window.location.hash, Page.calls('read_file').at(-1).path];
+      await Page.tell({ type: 'reply', id: Page.calls('read_file').at(-1).id, ok: false, error: 'not_found' });
+      seen.reason = Page.find('#view').textContent.includes(M.error_not_found);
+      return seen;
+    },
     // ファイルの画面の画像と PDF。帯を押すと、ファイルの画面からも会話へ戻る
     async picture_in_files() {
       const seen = {};

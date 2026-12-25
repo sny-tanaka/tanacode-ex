@@ -10,13 +10,16 @@
 //!   作業フォルダがあるのにファイルが無いときは、代わりを探しません（消した・まだ取り込んでいないファイルなので）。
 //! - ファイルが変わったと分かる出来事（`TanacodeApp` の、エクスプローラーを読み直す所と窓に戻ったとき）と、押したら
 //!   無かったときに `refresh` を呼び、次に画面に出たときに確かめ直します。確かめ直す間は前の結果のままにします。
+//! - エージェントが投稿に付けたファイル（`Store::linked`）も、同じ仕組みで種類と大きさを確かめます。
 
 use crate::file_links::{Files, Hit, Resolver};
+use crate::post_file::Shown;
 use eframe::egui;
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
-    path::PathBuf,
+    hash::Hash,
+    path::{Path, PathBuf},
     sync::mpsc,
 };
 
@@ -78,18 +81,106 @@ pub(crate) struct Notes {
 /// 確かめるパスと、探す所。
 type Question = (Place, String);
 
-/// 裏の糸で確かめている物。
-struct Checking {
-    questions: HashSet<Question>,
+/// バックグラウンドのスレッドで確かめている物。
+struct Checking<Q, A> {
+    questions: HashSet<Q>,
     /// 頼んだときの `Store::round`。
     round: u64,
-    /// 結果を受け取る口（`questions` を回す順）。
-    done: mpsc::Receiver<Vec<Option<Found>>>,
+    /// 結果を受け取るチャンネル（`questions` を回す順）。
+    done: mpsc::Receiver<Vec<Option<A>>>,
+}
+
+/// 頼まれた物（`Q`）を、バックグラウンドのスレッド 1 本でまとめて確かめる仕組み。結果を覚えるのは呼ぶ側です。
+struct Checker<Q, A> {
+    /// これから確かめる物。
+    asked: HashSet<Q>,
+    checking: Option<Checking<Q, A>>,
+}
+
+impl<Q, A> Default for Checker<Q, A> {
+    fn default() -> Self {
+        Self {
+            asked: HashSet::new(),
+            checking: None,
+        }
+    }
+}
+
+impl<Q, A> Checker<Q, A>
+where
+    Q: Clone + Eq + Hash + Send + 'static,
+    A: Send + 'static,
+{
+    /// 確かめるように頼みます。既に頼んであれば何もしません。
+    fn ask(&mut self, ctx: &egui::Context, question: Q) {
+        let checking = self
+            .checking
+            .as_ref()
+            .is_some_and(|checking| checking.questions.contains(&question));
+        if !checking && self.asked.insert(question) {
+            ctx.request_repaint();
+        }
+    }
+
+    /// 終わった結果（と、頼んだときの `round`）を返し、頼まれた物があれば次を確かめ始めます。
+    fn poll<C>(
+        &mut self,
+        ctx: &egui::Context,
+        round: u64,
+        check: impl FnOnce() -> C,
+    ) -> Vec<(Q, Known<A>)>
+    where
+        C: Fn(&Q) -> Option<A> + Send + 'static,
+    {
+        let mut finished = Vec::new();
+        if let Some(checking) = &self.checking {
+            let results = match checking.done.try_recv() {
+                Ok(results) => results,
+                Err(mpsc::TryRecvError::Empty) => return finished,
+                // スレッドが途中で落ちた。結果は無いので、見つからなかったことにする（頼み直し続けない）。
+                Err(mpsc::TryRecvError::Disconnected) => Vec::new(),
+            };
+            if let Some(Checking {
+                questions, round, ..
+            }) = self.checking.take()
+            {
+                let mut results = results.into_iter();
+                finished.extend(questions.into_iter().map(|question| {
+                    let found = results.next().flatten();
+                    (question, Known { found, round })
+                }));
+            }
+        }
+        if self.asked.is_empty() {
+            return finished;
+        }
+        let questions = std::mem::take(&mut self.asked);
+        // 渡すコピーと取っておく元は、同じ集まりを同じ順で回す。
+        let list: Vec<Q> = questions.iter().cloned().collect();
+        let (check, ctx) = (check(), ctx.clone());
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let results = list.iter().map(check).collect();
+            let _ = tx.send(results);
+            ctx.request_repaint();
+        });
+        self.checking = Some(Checking {
+            questions,
+            round,
+            done: rx,
+        });
+        finished
+    }
+
+    #[cfg(test)]
+    fn idle(&self) -> bool {
+        self.asked.is_empty() && self.checking.is_none()
+    }
 }
 
 /// 覚えた結果。
-struct Known {
-    found: Option<Found>,
+struct Known<A> {
+    found: Option<A>,
     /// 頼んだときの `Store::round`。
     round: u64,
 }
@@ -98,13 +189,13 @@ struct Known {
 #[derive(Default)]
 pub(crate) struct Store {
     /// 確かめた結果。
-    known: HashMap<Place, HashMap<String, Known>>,
+    known: HashMap<Place, HashMap<String, Known<Found>>>,
     /// 覚えている結果の数。
     kept: usize,
-    /// これから確かめる物。
-    asked: HashSet<Question>,
-    /// 確かめている物（裏の糸は 1 本だけ）。
-    checking: Option<Checking>,
+    checker: Checker<Question, Found>,
+    /// 投稿に付いたファイル（`channel::Attached::Linked`）の、カードに出す中身。
+    linked: HashMap<PathBuf, Known<Shown>>,
+    linked_checker: Checker<PathBuf, Shown>,
     /// `refresh` のたびに進む数。これより前に頼んだ結果は、次に画面に出たときに確かめ直す。
     round: u64,
     /// ディスクを確かめに行った回数（テスト用）。
@@ -120,52 +211,48 @@ impl Store {
 
     /// 確かめ終えた物を受け取り、頼まれた物があれば裏で確かめ始めます（描き始めに 1 回呼ぶ）。
     pub(crate) fn poll(&mut self, ctx: &egui::Context, home: impl FnOnce() -> Option<PathBuf>) {
-        if let Some(checking) = &self.checking {
-            let results = match checking.done.try_recv() {
-                Ok(results) => results,
-                Err(mpsc::TryRecvError::Empty) => return,
-                // 糸が途中で落ちた。結果は無いので、見つからなかったことにする（頼み直し続けない）。
-                Err(mpsc::TryRecvError::Disconnected) => Vec::new(),
-            };
-            if let Some(Checking {
-                questions, round, ..
-            }) = self.checking.take()
-            {
-                let mut results = results.into_iter();
-                for question in questions {
-                    let found = results.next().flatten();
-                    self.keep(question, Known { found, round });
-                }
-            }
-        }
-        if self.asked.is_empty() {
-            return;
-        }
-        let questions = std::mem::take(&mut self.asked);
+        let finished = self.checker.poll(ctx, self.round, || {
+            let home = home();
+            move |(place, path): &Question| check(place, home.clone(), path)
+        });
         #[cfg(test)]
         {
-            self.checked += questions.len();
+            self.checked += finished.len();
         }
-        // 渡す写しと取っておく元は、同じ集まりを同じ順で回す。
-        let list: Vec<Question> = questions.iter().cloned().collect();
-        let (home, ctx) = (home(), ctx.clone());
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let results = list
-                .iter()
-                .map(|(place, path)| check(place, home.clone(), path))
-                .collect();
-            let _ = tx.send(results);
+        for (question, known) in finished {
+            self.keep(question, known);
+        }
+        let finished = self.linked_checker.poll(ctx, self.round, || {
+            |path: &PathBuf| Some(Shown::look(path, &crate::post_file::file_name(path)))
+        });
+        #[cfg(test)]
+        {
+            self.checked += finished.len();
+        }
+        if self.linked.len() + finished.len() > KEPT_LIMIT {
+            self.linked.clear();
+        }
+        // スマホに出す中身は、描き直したフレームで作り直す。
+        if !finished.is_empty() {
             ctx.request_repaint();
-        });
-        self.checking = Some(Checking {
-            questions,
-            round: self.round,
-            done: rx,
-        });
+        }
+        self.linked.extend(finished);
     }
 
-    fn keep(&mut self, (place, path): Question, known: Known) {
+    /// 投稿に付いたファイルの、カードに出す中身。覚えた結果だけを返し、無いか古ければバックグラウンドで確かめます。
+    pub(crate) fn linked(&mut self, ctx: &egui::Context, path: &Path) -> Shown {
+        let known = self.linked.get(path);
+        let shown = known.map_or_else(
+            || Shown::unchecked(path),
+            |known| known.found.unwrap_or(Shown::MISSING),
+        );
+        if known.is_none_or(|known| known.round != self.round) {
+            self.linked_checker.ask(ctx, path.to_path_buf());
+        }
+        shown
+    }
+
+    fn keep(&mut self, (place, path): Question, known: Known<Found>) {
         if self.kept >= KEPT_LIMIT {
             self.known.clear();
             self.kept = 0;
@@ -179,7 +266,7 @@ impl Store {
     /// 確かめを頼んだ物も、確かめている物も無いか（テストで、終わるまで待つ）。
     #[cfg(test)]
     pub(crate) fn idle(&self) -> bool {
-        self.asked.is_empty() && self.checking.is_none()
+        self.checker.idle() && self.linked_checker.idle()
     }
 }
 
@@ -210,14 +297,7 @@ impl<'a> PostFiles<'a> {
         }
         let mut store = self.store.borrow_mut();
         for path in wanted {
-            let question = (self.place.clone(), path);
-            let checking = store
-                .checking
-                .as_ref()
-                .is_some_and(|checking| checking.questions.contains(&question));
-            if !checking && store.asked.insert(question) {
-                ctx.request_repaint();
-            }
+            store.checker.ask(ctx, (self.place.clone(), path));
         }
     }
 }
@@ -374,5 +454,42 @@ mod tests {
         settle();
         assert_eq!(look(true), None);
         assert_eq!(store.borrow().checked, 3);
+    }
+
+    #[test]
+    fn 付いたファイルは_1_回だけ確かめ_消えて戻ったら確かめ直す() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut store = Store::default();
+        let settle = |store: &mut Store| {
+            let limit = std::time::Instant::now() + crate::test_wait::LIMIT;
+            while {
+                store.poll(&ctx, || None);
+                !store.idle()
+            } {
+                assert!(std::time::Instant::now() < limit);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        let path = file(dir.path(), "まとめ.md");
+        // 確かめ終わるまでは「見つかりません」と出さない。
+        assert!(store.linked(&ctx, &path).checking);
+        settle(&mut store);
+        for _ in 0..3 {
+            let shown = store.linked(&ctx, &path);
+            assert!(!shown.checking && shown.info.is_some());
+            settle(&mut store);
+        }
+        assert_eq!(store.checked, 1, "描くたびにディスクを見ない");
+        std::fs::remove_file(&path).unwrap();
+        store.refresh();
+        store.linked(&ctx, &path);
+        settle(&mut store);
+        assert_eq!(store.linked(&ctx, &path), Shown::MISSING);
+        file(dir.path(), "まとめ.md");
+        store.refresh();
+        store.linked(&ctx, &path);
+        settle(&mut store);
+        assert!(store.linked(&ctx, &path).info.is_some());
     }
 }

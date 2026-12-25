@@ -713,6 +713,7 @@ pub(crate) mod tests {
                     edited_at: None,
                     deleted_at: (i % 23 == 11).then_some(5_000),
                     images: Vec::new(),
+                    files: Vec::new(),
                     card,
                     quote: None,
                 }

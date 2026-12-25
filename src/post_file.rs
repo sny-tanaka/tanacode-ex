@@ -156,6 +156,98 @@ pub(crate) struct Info {
     pub text: bool,
 }
 
+/// ファイルの、画面に出す中身。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Shown {
+    /// 画像として見せるか（偽ならカード）。
+    pub picture: bool,
+    /// 種類と大きさ。読めない（無くなった）か、まだ確かめていなければ `None`。
+    pub info: Option<Info>,
+    /// スマホで再生できる動画なら、その様子。
+    pub video: Option<crate::remote_media::Video>,
+    /// まだ確かめていない（`info` が無くても「見つかりません」とは出さない）。
+    pub checking: bool,
+}
+
+impl Shown {
+    pub(crate) const MISSING: Self = Self {
+        picture: false,
+        info: None,
+        video: None,
+        checking: false,
+    };
+    /// 種類を調べずに画像として見せる物。
+    pub(crate) const PICTURE: Self = Self {
+        picture: true,
+        ..Self::MISSING
+    };
+
+    /// 確かめ終わるまでの間に出す中身。確かめたあとに高さがなるべく変わらないよう、画像かどうかは拡張子から選びます。
+    pub(crate) fn unchecked(path: &Path) -> Self {
+        Self {
+            picture: crate::image_view::is_image(path),
+            checking: true,
+            ..Self::MISSING
+        }
+    }
+
+    /// ファイルの先頭を読んで決めます。`name` は元の名前。
+    pub(crate) fn look(path: &Path, name: &str) -> Self {
+        let Ok(info) = inspect(path, name) else {
+            return Self::MISSING;
+        };
+        let picture = info.kind == Kind::Image
+            && info.size <= crate::image_view::MAX_IMAGE_BYTES
+            && image_sides(path).is_some_and(|(width, height)| {
+                width.max(height) <= crate::image_view::MAX_IMAGE_SIDE
+            });
+        let video = (info.kind == Kind::Video)
+            .then(|| crate::remote_media::Video::look(path))
+            .flatten();
+        Self {
+            picture,
+            info: Some(info),
+            video,
+            checking: false,
+        }
+    }
+}
+
+/// 画像の縦横（頭だけを読む。形式は中身で見分ける）。
+fn image_sides(path: &Path) -> Option<(u32, u32)> {
+    image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()
+}
+
+/// macOS の既定のアプリで開く拡張子。開くだけで動く物（アプリ・スクリプト・インストーラー・ターミナルの設定・ショートカット
+/// など）は種類が多く、挙げ切れません。そのため、開いても動かないと分かっている物だけを並べ、ほかは Finder で表示します。
+const DEFAULT_APP_EXTENSIONS: &[&str] = &[
+    // 動画・音声
+    "mp4", "m4v", "mov", "webm", "mkv", "avi", "mp3", "m4a", "m4b", "wav", "aif", "aiff", "flac",
+    "ogg", // 画像
+    "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "avif", "tif", "tiff", "bmp", "ico",
+    "psd", // 文書・表・スライド
+    "pdf", "doc", "docx", "odt", "rtf", "pages", "epub", "xls", "xlsx", "ods", "numbers", "csv",
+    "tsv", "ppt", "pptx", "odp", "key", // 大きなテキスト
+    "txt", "log", "md", "json", "jsonl", // 圧縮ファイル
+    "zip", "gz", "tgz", "tar", "bz2", "xz", "7z",
+];
+
+/// 既定のアプリで開いてよいか。`path` は、シンボリックリンクを解決したパス。
+pub(crate) fn opens_in_default_app(path: &Path) -> bool {
+    let known = path.extension().is_some_and(|extension| {
+        DEFAULT_APP_EXTENSIONS
+            .iter()
+            .any(|known| extension.eq_ignore_ascii_case(known))
+    });
+    // 拡張子だけを変えたプログラムも開かない。
+    known && inspect(path, &file_name(path)).is_ok_and(|info| info.kind != Kind::Program)
+}
+
 /// ファイルを添えられなかったわけ（出す文は、画面の言語で `Display` が引く）。
 #[derive(Debug)]
 pub(crate) enum Problem {
@@ -898,6 +990,15 @@ pub(crate) fn save_to(from: &Path, to: &Path) -> io::Result<()> {
     result
 }
 
+/// エージェントに渡す、投稿に付いたファイルのパスの行（JSON の文字列。名前の中の改行で行が分かれない）。
+pub(crate) fn path_lines(paths: &[PathBuf]) -> String {
+    let lines: Vec<String> = paths
+        .iter()
+        .map(|path| serde_json::json!({ "path": path.to_string_lossy() }).to_string())
+        .collect();
+    lines.join("\n")
+}
+
 /// エージェントに渡す、添えたファイルの文の行（`path`・`name`・`type`・`size` を JSON で。名前の中の `"` などで行の形が
 /// 崩れない）。`names` のうち、この仕組みで写したファイルだけ。無ければ `None`。
 pub(crate) fn lines_for_agent(dir: &Path, names: &[String]) -> Option<String> {
@@ -930,6 +1031,37 @@ pub(crate) mod tests {
     /// 写し終えるのを待つ上限。裏の糸が止まった・知らせを忘れたときに、終わらない試しにしないため（ふつうは一瞬で終わる。
     /// 重い機械でも届かない長さにする）。
     pub(crate) const COPY_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+    #[test]
+    fn 既定のアプリで開くのは_開いても動かないと分かっている物だけ() {
+        let dir = tempfile::tempdir().unwrap();
+        let mp4: &[u8] = b"\0\0\0\x18ftypmp42rest";
+        let cases: &[(&str, &[u8], bool)] = &[
+            ("画面.mp4", mp4, true),
+            ("音.MP3", b"ID3rest", true),
+            ("まとめ.xlsx", b"PK\x03\x04rest", true),
+            // 名前だけを変えたプログラム
+            ("偽物.mp4", b"#!/bin/sh\ntouch ran\n", false),
+            ("偽物.png", b"\xcf\xfa\xed\xferest", false),
+            ("run.command", b"touch ran\n", false),
+            // 内容が動画でも、開くとターミナルが実行する名前
+            ("動画.command", mp4, false),
+            ("設定.terminal", b"<plist/>", false),
+            ("setup.pkg", b"xar!rest", false),
+            ("app.jar", b"PK\x03\x04rest", false),
+            ("page.html", b"<html></html>", false),
+            ("tool", b"\xcf\xfa\xed\xferest", false),
+        ];
+        for (name, data, open) in cases {
+            let path = dir.path().join(name);
+            std::fs::write(&path, data).unwrap();
+            assert_eq!(opens_in_default_app(&path), *open, "{name}");
+        }
+        assert!(!opens_in_default_app(&dir.path().join("無い.mp4")));
+        // フォルダ（アプリや書類のパッケージ）は開かない。
+        std::fs::create_dir(dir.path().join("本.pages")).unwrap();
+        assert!(!opens_in_default_app(&dir.path().join("本.pages")));
+    }
 
     /// 写し終わる（か、失敗する）のを、知らせで待つ。
     fn copy(dir: &Path, name: &str, source: Source) -> Copying {

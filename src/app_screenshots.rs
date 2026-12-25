@@ -980,6 +980,52 @@ fn image_posts(app: &mut TanacodeApp, root: &std::path::Path) {
     channel.posts.last_mut().unwrap().created_at = t - 10;
 }
 
+/// エージェントが投稿に付けたファイルの場面: 画像・動画・レポートと、見つからないファイル。`thread` ならスレッドの中に投稿する。
+fn post_files_scene(app: &mut TanacodeApp, root: &std::path::Path, thread: bool) {
+    let write = |name: &str, data: &[u8]| {
+        let path = root.join("out").join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, data).unwrap();
+        path
+    };
+    let mut movie = b"\0\0\0\x18ftypmp42".to_vec();
+    movie.resize(3_400_000, 0);
+    let files = vec![
+        write("請求書の画面.png", &sample_png(640, 400, 0)),
+        write("税率を変えて PDF に書き出すまでの操作.mp4", &movie),
+        write("税率の確認.md", "# 税率の確認\n\n問題なし\n".as_bytes()),
+        root.join("out/以前の結果.csv"),
+    ];
+    let t = now();
+    let coder = Member::Agent(app.agents[index_of(app, "coder")].key.clone());
+    let parent = thread.then(|| post_id(app, "`src/tax.ts` を直しました"));
+    if let Some(parent) = &parent {
+        app.open_thread(parent.clone());
+    }
+    let text = "税率ごとの小計を直しました。画面と操作の動画、確認の結果を付けます。";
+    let channel = &mut app.channels[0];
+    channel.post(coder, text.to_owned(), parent, vec![]);
+    let post = channel.posts.last_mut().unwrap();
+    post.files = files;
+    post.created_at = t - 10;
+}
+
+/// 投稿に付いたファイルのカード（チャンネルと、スレッドの狭い列）。
+#[test]
+#[ignore]
+fn screenshots_post_files() {
+    for (name, thread, ja) in [
+        ("17a-post-files", false, true),
+        ("17b-post-files-thread", true, true),
+        ("17c-post-files-thread-en", true, false),
+    ] {
+        shoot_with(name, |app, root| {
+            app.l = L10n::load(ja);
+            post_files_scene(app, root, thread);
+        });
+    }
+}
+
 /// 引用返信の場面: 質問の投稿に、引用して返した投稿を足し、次の返信の札を欄に付ける。`thread` なら、同じことをスレッドの
 /// 中でする。返すのは、引用した投稿の ID。
 fn quote_scene(app: &mut TanacodeApp, thread: bool) -> String {

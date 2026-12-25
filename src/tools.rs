@@ -553,17 +553,21 @@ pub(crate) fn send_file_definition() -> Value {
     )
 }
 
+/// 1 つの投稿に付けられるファイルの数。
+pub(crate) const MAX_POST_FILES: usize = 10;
+
 /// チャンネルやスレッドへ投稿するツール。利用者の依頼を直接受けたエージェント（親）にだけ渡します。
 pub(crate) fn post_definition() -> Value {
     function(
         "post_message",
-        "Post a message to a channel or a thread in tanacode-ex, where other agents and the user talk. This is the only way to write there: your normal reply stays in your own chat and is not posted. Write @name to mention an agent so that it receives the message and starts working on it, or @ followed by the user's name to mention the user so that they are notified (the message that reached you tells you their name). Only mentioned members receive a post. When a message reached you from a channel, it says which channel and thread to answer in.",
+        "Post a message to a channel or a thread in tanacode-ex, where other agents and the user talk. This is the only way to write there: your normal reply stays in your own chat and is not posted. Write @name to mention an agent so that it receives the message and starts working on it, or @ followed by the user's name to mention the user so that they are notified (the message that reached you tells you their name). Only mentioned members receive a post. When a message reached you from a channel, it says which channel and thread to answer in. When your work produced something worth looking at (a screenshot, a video, a report), attach it to the post that reports it. Do not attach intermediate files or code changes, and do not post just to attach a file.",
         json!({
             "channel":{"type":"string","description":"Channel name without the leading #, e.g. \"general\". You must be a member of it."},
             "thread":{"type":"string","description":"ID of the thread (its root post) to reply in. Optional; omit it to post at the top level of the channel."},
             "quote":{"type":"string","description":"Optional ID of an earlier post that this post answers; it is shown above your text. Use it only when it would otherwise be unclear which post you answer. The quoted post must be in the same place as your post: a top-level post when you omit thread, or a post of that thread. Quoting does not notify anyone, not even the author of the quoted post; mention them with @name to reach them."},
             "text":{"type":"string","description":"Message text. Mention members and the user with @name."},
-            "images":{"type":"array","items":{"type":"string"},"description":"Optional image files to attach (PNG, JPEG, GIF or WebP, up to 4, 5 MB each), as paths relative to your workspace or absolute paths. Members you mention see the images with your post."}
+            "images":{"type":"array","items":{"type":"string"},"description":"Optional image files to attach (PNG, JPEG, GIF or WebP, up to 4, 5 MB each), as paths relative to your workspace or absolute paths. Members you mention see the images with your post."},
+            "files":{"type":"array","items":{"type":"string"},"description":format!("Optional files of any type to attach (up to {MAX_POST_FILES}), as paths relative to your workspace or absolute paths. The user can open them from the post. Files are not copied, so do not move or delete them. Members you mention get only the paths; use images for a picture they need to see.")}
         }),
         &["channel", "text"],
     )

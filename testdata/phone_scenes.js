@@ -198,6 +198,54 @@ const Scenes = (() => {
       seen.saved = [Boolean(Page.find('.file-editor')), kept()];
       return seen;
     },
+    // ログアウトは、端末に残した書きかけがあるときだけ確認する
+    async logout() {
+      const seen = {};
+      const localStorage = Page.storage();
+      const kept = () => localStorage.getItem('tanacode-ex-drafts') !== null;
+      localStorage.setItem('tanacode-ex-drafts', '[["a1","書きかけ"]]');
+      await start('#a=a1', { localStorage });
+      Page.agree = false;
+      await press(Page.find('#logout'));
+      seen.refused = [Page.asked.length, kept(), [...Page.left]];
+      Page.agree = true;
+      await press(Page.find('#logout'));
+      await Page.advance(10);
+      seen.agreed = [Page.asked.length, kept(), [...Page.left]];
+      Page.asked.length = 0;
+      await press(Page.find('#logout'));
+      seen.empty = Page.asked.length;
+      return seen;
+    },
+    // 人が触っていない間に画面がひとりでに送る頼みには、印が付く
+    async idle_calls() {
+      await start('#a=a1&g=');
+      const last = () => Page.calls('git_state').pop().idle;
+      const seen = [last()];
+      await Page.reply(Page.calls('git_state')[0], { repo: false });
+      for (let i = 0; i < 3; i += 1) { await Page.tell({ type: 'beat' }); await Page.advance(25000); }
+      await Page.tell({ type: 'scm_changed' });
+      seen.push(last());
+      await Page.reply(Page.calls('git_state').pop(), { repo: false });
+      await press(Page.find('#view'));
+      await Page.tell({ type: 'scm_changed' });
+      seen.push(last());
+      return seen;
+    },
+    // ファイルの画面のボタン
+    async file_tools() {
+      const labels = (nodes) => nodes.map((node) => node.textContent);
+      await start('#a=a1&f=a.txt');
+      await Page.reply(Page.calls('read_file')[0], { kind: 'text', text: '元', version: 'v1', eol: 'lf', name: 'a.txt', paths: { abs: '/w/a.txt', rel: 'a.txt' } });
+      const tools = () => labels(Page.find('.file-tools').querySelectorAll('button'));
+      const seen = { reading: tools() };
+      await press(Page.find('.file-tools').querySelector('.row-action'));
+      seen.more = labels(Page.all('.bar-menu-row').filter((node) => node.closest('.sheet-dialog')));
+      Page.find('.sheet-dialog').close();
+      await press(button(M.file_edit));
+      seen.editing = tools();
+      return seen;
+    },
     // Mac で端末の登録が解除された: 端末に残した書きかけを、確認せずに全部消す
     async unregistered() {
       const localStorage = Page.storage();
@@ -346,6 +394,12 @@ const Scenes = (() => {
       seen.touched.push(touches());
       for (const kind of ['pause', 'seeked', 'play']) video().dispatchEvent(new Event(kind));
       seen.touched.push(touches());
+      await Page.advance(11000);
+      video().ended = true;
+      video().dispatchEvent(new Event('pause'));
+      video().ended = false;
+      video().dispatchEvent(new Event('seeked'));
+      seen.touched.push(touches(), Page.calls('media_touch').map(({ idle }) => idle));
       // 途中で切れたら、続きから開き直す。同じ所でまた止まれば、再生できないと出す
       await broke(5);
       await Page.reply(Page.calls('media_open')[1], made('m2'));
@@ -404,15 +458,23 @@ const Scenes = (() => {
       await drag(0, 100); seen.push(look());
       return seen;
     },
-    // 遅い回線で大きな一覧を受け取っている間は切らない
+    // 遅い回線で大きな一覧を受け取る。途中で圏外に出たら、大きさによらず同じ時間でつなぎ直す
     async slow_download() {
-      await start('#a=a1');
-      await Page.tell({ type: 'bulk', size: 1024 * 1024 });
-      await Page.advance(120000);
-      const during = Page.sockets.length;
-      await Page.tell({ type: 'list', data: LIST });
-      await Page.advance(60000);
-      return [during, Page.sockets.length > 1];
+      const seen = {};
+      await start('#v=agents');
+      const text = JSON.stringify({ type: 'list', data: LIST });
+      const part = (mark, from, to) => Page.socket().onmessage({ data: mark + text.slice(from, to) });
+      for (let i = 0; i < 9; i += 1) { part('+', i * 10, i * 10 + 10); await Page.advance(40000); }
+      seen.during = Page.sockets.length;
+      part('=', 90);
+      await Page.advance(10);
+      seen.whole = ['a1', 'a2'].filter((name) => Page.find('#view').textContent.includes(name));
+      part('+', 0, 10);
+      await Page.advance(45000);
+      seen.stalled = [Page.sockets.length];
+      await Page.advance(12000);
+      seen.stalled.push(Page.sockets.length);
+      return seen;
     },
     // 開き直した（Mac でファイルが変わっている）
     async restored_edit() {

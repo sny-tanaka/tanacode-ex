@@ -243,14 +243,14 @@ body.app button:disabled { opacity: 0.4; cursor: default; }
 .line-mark { position: absolute; left: 0; right: 0; top: calc(var(--code-pad) + var(--line) * var(--code-font) * var(--code-line));
   height: calc(var(--rows, 1) * var(--code-font) * var(--code-line)); background: var(--ide-a16); pointer-events: none; }
 .gutter { flex: none; position: sticky; left: 0; padding: var(--code-pad) var(--gutter-pad-right) var(--code-pad) var(--gutter-pad-left) !important; color: var(--text-secondary); background: var(--bg-input); border-right: 1px solid var(--border-subtle); text-align: right; user-select: none; -webkit-user-select: none; }
-.code-text { flex: 1; padding: var(--code-pad) var(--code-pad-x) !important; color: var(--text-heading); white-space: pre; }
+.code-text { flex: 1; padding: var(--code-pad) var(--code-pad-x) !important; color: var(--text-heading); white-space: pre; tab-size: 4; }
 /* 長いファイル（app.js の fillLines）: 行を全部置いたまま、まとまり（.line-chunk）ごとに画面の外の描画を省く。まとまりの高さは
    行の数（--lines）と行の高さから決まる（行は折り返さないので、描く前と描いたあとで同じ。行の印の位置も変わらない）。描いて
    いないまとまりは幅を持たないので、横の幅はいちばん長い行の字の数（--code-cols）と行の番号の桁の数（--gutter-cols）で取っておく */
 .code.long .line-chunk { display: block; content-visibility: auto; contain-intrinsic-block-size: calc(var(--lines) * var(--code-font) * var(--code-line)); }
 .code.long .code-text { min-width: calc(var(--code-cols, 0) * 1ch + 2 * var(--code-pad-x)); }
 .code.long .gutter { min-width: calc(var(--gutter-cols) * 1ch + var(--gutter-pad-left) + var(--gutter-pad-right)); }
-.file-editor { width: 100%; min-height: 60vh; padding: 8px 12px; color: var(--text-heading); background: var(--bg-input); border: 1px solid var(--border-focus); border-radius: var(--r-md); outline: none; font: 13px/20px var(--font-mono); white-space: pre; overflow-wrap: normal; overflow-x: auto; resize: vertical; tab-size: 4; }
+.file-editor { width: 100%; min-height: 60vh; padding: 8px 12px; color: var(--text-heading); background: var(--bg-input); border: 1px solid var(--border-focus); border-radius: var(--r-md); outline: none; font: 16px/24px var(--font-mono); white-space: pre; overflow-wrap: normal; overflow-x: auto; resize: vertical; tab-size: 4; }
 .tool-button.danger-tool { color: var(--danger); background: var(--danger-tint); border-color: var(--danger-a40); }
 /* 画像（幅に収まるように縮める。元より大きくはしない） */
 .image-view { display: block; max-width: 100%; height: auto; margin: 0 auto; background: var(--bg-input); border: 1px solid var(--border-subtle); border-radius: var(--r-md); image-rendering: auto; }
@@ -304,7 +304,7 @@ p.notice { color: var(--text-secondary); background: var(--bg-surface); }
 .term-line { display: flex; gap: 8px; margin-bottom: 8px; }
 .term-input { flex: 1; min-width: 0; font-family: var(--font-mono); }
 /* 画面に直に打つための隠れた欄（字は 16px にして、押したときに iOS が拡大しないようにする） */
-.term-direct { position: absolute; left: -9999px; width: 1px; height: 1px; opacity: 0; font-size: 15px; }
+.term-direct { position: absolute; left: -9999px; width: 1px; height: 1px; opacity: 0; font-size: 16px; }
 /* カーソル（Mac の画面と同じく、字の色で塗ったます目。ます目の色より前に出す）。濃さは Mac と同じ値
    （terminal::CURSOR_ALPHA）を app.js が --term-cursor-opacity（数）と --term-cursor-alpha（%）で入れる。
    color-mix() を読めない古いブラウザ（iOS 16.2 より前など）でも見えるよう、先に地を字の色で塗って全体を薄くする形を置き、
@@ -483,6 +483,9 @@ label.field > .picker, label.field > .name-box { margin: 0; }
 .field-note { margin: -8px 0 16px; color: var(--text-secondary); font-size: 13px; line-height: 18px; }
 .field-error { margin: -8px 0 16px; color: var(--danger); font-size: 13px; line-height: 18px; }
 .card.ask > .other { margin-bottom: 12px; }
+textarea.other { display: block; width: 100%; min-height: 44px; max-height: 40vh; padding: 9px 12px; color: var(--text-heading); background: var(--bg-input); border: 1px solid var(--border-strong); border-radius: var(--r-sm); outline: none; font: 16px/24px var(--font-ui); resize: none; }
+textarea.other:focus { border-color: var(--border-focus); }
+textarea.other::placeholder { color: var(--text-secondary); }
 .waits > .card.ask + .card.ask { margin-top: 8px; }
 .card.ask > .field-note.first, .card.ask > .field-error.first { margin: 0 0 12px; }
 .def-foot > .field-error, .field > .field-error { margin: 8px 0 0; }

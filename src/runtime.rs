@@ -14297,8 +14297,11 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         let detail = prepared.permission.as_ref().expect("確認の要るツール");
         let route = route_of(env, detail, prepared.file.clone()).await.route;
         let safe = matches!(route, crate::delegation::Route::Safe(_));
-        // 取り消せる操作は、判定役が無くても通る。
-        let undone = matches!(route, crate::delegation::Route::AskMaster(risk) if risk.unjudged(detail) == crate::delegation::Unjudged::Allow);
+        // 判定役が無いときの扱い（人に聞く物だけが画面に届く）。
+        let unjudged = match route {
+            crate::delegation::Route::AskMaster(risk) => Some(risk.unjudged(detail)),
+            _ => None,
+        };
         // 確認を画面へ送るところまで進める（画面は答えないので、答えを待つところで止まる）。
         let mut authorize = std::pin::pin!(authorize_with(
             env,
@@ -14315,7 +14318,12 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             }
             tokio::select! {
                 passed = &mut authorize => {
-                    assert!((safe || undone) && passed.is_ok(), "聞かずに通るはずのない物: {route:?}");
+                    let expected = match unjudged {
+                        Some(crate::delegation::Unjudged::Refuse) => passed.is_err(),
+                        Some(crate::delegation::Unjudged::Allow) => passed.is_ok(),
+                        _ => safe && passed.is_ok(),
+                    };
+                    assert!(expected, "聞かずに決まるはずのない物: {route:?}");
                     return route;
                 }
                 _ = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}

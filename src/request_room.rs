@@ -40,6 +40,13 @@ impl RequestRoom {
         }
     }
 
+    /// 足した物を会話から外したので、その分を戻します。
+    pub(crate) fn give_back(&self, bytes: u64) {
+        if let Some(used) = self.used().as_mut() {
+            used.bytes = used.bytes.saturating_sub(bytes);
+        }
+    }
+
     /// 残り。上限が分からなければ `None`。
     pub(crate) fn left(&self) -> Option<u64> {
         self.used()

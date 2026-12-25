@@ -188,7 +188,7 @@ fn 収まらなかった依頼は_会話が圧縮されるまで渡さず_作業
     app.agents[1].inbox.push_back(typed("次"));
     let before = saved(&app);
     assert!(next(&mut app).is_some());
-    app.steer_news(1, News::TooLong);
+    app.steer_news(1, News::Later);
     assert_eq!(saved(&app), before);
     // 次の切れ目でも渡さず、後ろの依頼も追い越さない。
     assert!(next(&mut app).is_none());
@@ -206,7 +206,7 @@ fn 収まらなかった依頼は_会話が圧縮されるまで渡さず_作業
     assert_eq!(note(&app), Some(app.l.t("queue_note_step")));
     assert_eq!(next(&mut app).unwrap().text, "長い追加");
     // 取り消せば、後ろの依頼を届ける。
-    app.steer_news(1, News::TooLong);
+    app.steer_news(1, News::Later);
     app.cancel_queued(1, &id);
     assert_eq!(next(&mut app).unwrap().text, "次");
 }
@@ -503,7 +503,7 @@ fn 届いたか分からない依頼は_許可の根拠にせず_禁止として
         ..Added::of(&user)
     };
     let (added, work) = (AddedNow::default(), crate::work_words::LiveWork::default());
-    added.push(sent.clone(), "push して".to_owned());
+    added.push(sent.clone(), "push して".to_owned(), Vec::new());
     assert_eq!(work.words(&added).added.len(), 1);
     added.doubt();
     let words = work.words(&added);
@@ -516,14 +516,14 @@ fn 届いたか分からない依頼は_許可の根拠にせず_禁止として
         &added.with(&UserWords::default()),
     );
     assert!(shown.contains("never as permission"));
-    added.push(sent, "push して".to_owned());
+    added.push(sent, "push して".to_owned(), Vec::new());
     let words = work.words(&added);
     assert_eq!((words.added.len(), words.later.len()), (1, 0));
     // 記録の番号が無いときは、文で見分ける。
     let other = AddedNow::default();
-    other.push(Added::of(&user), "push して".to_owned());
+    other.push(Added::of(&user), "push して".to_owned(), Vec::new());
     other.doubt();
-    other.push(Added::of(&user), "push して".to_owned());
+    other.push(Added::of(&user), "push して".to_owned(), Vec::new());
     assert_eq!(other.with(&UserWords::default()).added.len(), 1);
 }
 
@@ -627,4 +627,58 @@ fn 画像を渡せないと分かった接続では_画像つきの依頼だけ�
     assert_eq!(app.queue_head(1).note, Some(app.l.t("queue_note_busy")));
     app.agents[1].inbox[0] = typed("文だけ");
     assert!(next(&mut app).is_some());
+}
+
+#[test]
+fn 途中で渡せない画像つきの依頼を取り消すと_同じ作業のまま後ろの文だけの依頼が届く() {
+    let (mut app, [first, _], _dir) = app();
+    let store = tempfile::tempdir().unwrap();
+    work(&mut app, &first);
+    let delivery = with_attachments(&mut app, store.path(), "見て");
+    let id = delivery.typed().unwrap().id.clone();
+    app.agents[1].inbox.push_back(delivery);
+    app.agents[1].inbox.push_back(typed("文だけ"));
+    let order = next(&mut app).unwrap();
+    assert_eq!(order.images.len(), 1);
+    app.steer_news(1, News::Later);
+    // 順番を守り、画像つきの依頼がある間は後ろの依頼も待つ。
+    assert_eq!(saved(&app), ["見て", "文だけ"]);
+    assert!(next(&mut app).is_none());
+    app.cancel_queued(1, &id);
+    assert_eq!(next(&mut app).unwrap().text, "文だけ");
+}
+
+#[test]
+fn 届いてすぐ読めるファイルは_1対1の依頼に添えた物だけ() {
+    let (mut app, [first, _], _dir) = app();
+    let store = tempfile::tempdir().unwrap();
+    work(&mut app, &first);
+    let delivery = with_attachments(&mut app, store.path(), "見て");
+    let file = delivery.images[1].clone();
+    app.agents[1].inbox.push_back(delivery);
+    assert_eq!(next(&mut app).unwrap().files, [file]);
+    app.steer_news(1, News::Arrived);
+    reply(&mut app, &first, "@a 追加");
+    assert!(next(&mut app).unwrap().files.is_empty());
+}
+
+#[test]
+fn 画像を読み込めない返信は_残りで始めて_1対1の依頼と同じように知らせる() {
+    let (mut app, [first, _], _dir) = app();
+    let store = tempfile::tempdir().unwrap();
+    app.post_images_dir = Some(store.path().to_path_buf());
+    app.agents[1].busy = true;
+    reply(&mut app, &first, "@a 見て");
+    app.agents[1].busy = false;
+    let mut delivery = app.agents[1].inbox.pop_front().unwrap();
+    delivery.images = vec!["post-9-1.png".to_owned()];
+    let posts = app.channels[0].posts.len();
+    app.toasts = Toasts::default();
+    app.start_now(1, delivery, 2.0);
+    assert!(app.agents[1].busy);
+    let lost = app.l.t("attach_queued_lost");
+    let lost = lost.replace("{names}", "post-9-1.png");
+    assert_eq!(app.toasts.texts(), [lost.as_str()]);
+    assert_eq!(app.channels[0].posts.len(), posts);
+    assert!(app.os_notices.is_empty() && app.push_notices.is_empty());
 }

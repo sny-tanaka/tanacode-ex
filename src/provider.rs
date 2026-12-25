@@ -1763,17 +1763,28 @@ pub(crate) fn mark_steer_images_refused(connection: &str, model: &str) {
 }
 
 /// 会話を丸ごと送る接続のモデルが、画像を読めるか。読めないモデルに渡すと、接続先が画像だけを捨てることがあります。
-/// 調べられない接続では読めるとみなします（断られたら外してやり直す）。
-pub(crate) async fn reads_images(kind: ProviderKind, model: &str) -> bool {
+/// 聞いても答えが無ければ `None`。調べられない接続では読めるとみなします（断られたら外してやり直す）。
+pub(crate) async fn reads_images(kind: ProviderKind, model: &str) -> Option<bool> {
     match kind {
         ProviderKind::Ollama => ollama::reads_images(model).await,
         ProviderKind::Claude
         | ProviderKind::Codex
         | ProviderKind::OpenAI
         | ProviderKind::Gemini
-        | ProviderKind::Compatible => true,
+        | ProviderKind::Compatible => Some(true),
     }
 }
+
+/// 試しで、モデル `model` の説明を聞く Ollama を `url` に替えます。
+#[cfg(test)]
+pub(crate) fn fake_ollama(model: &str, url: &str) {
+    let mut fakes = ollama::FAKES.lock().unwrap();
+    fakes.push((model.to_owned(), url.to_owned()));
+}
+
+/// モデルが画像を読めるかの答えを待つ上限。ツールの結果を返すのを待たせているので、短くします。過ぎたら、画像を添えた依頼は
+/// 作業の後に回します。
+const IMAGE_CHECK_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// 途中の依頼をモデルに渡す文。Claude Code は自分で案内を添えるので、そのまま渡します。
 pub(crate) fn steer_prompt(kind: ProviderKind, prompt: &str) -> String {
@@ -1807,6 +1818,8 @@ pub(crate) enum Taken {
     Unsupported,
     /// このモデルは画像を読めないので、画像を添えた依頼だけは渡せない。
     NoImages,
+    /// モデルが画像を読めるか分からないので、画像を添えた依頼は作業の後に回す。覚えない。
+    Later,
 }
 
 /// CLI に書き、会話に入ったとまだ分からない途中の依頼。

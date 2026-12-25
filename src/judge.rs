@@ -131,27 +131,35 @@ impl Added {
 
 /// 動いている作業に途中で足された人の依頼。親と子のエージェントが同じ物を見るので、確認のたびに今の値になります。
 #[derive(Clone, Default)]
-pub(crate) struct AddedNow(std::sync::Arc<std::sync::Mutex<Vec<(Added, String)>>>);
+pub(crate) struct AddedNow(std::sync::Arc<std::sync::Mutex<Vec<AddedItem>>>);
+
+struct AddedItem {
+    added: Added,
+    /// 再開の文に残す文。
+    text: String,
+    /// 添えたファイル（置き場での名前）。
+    files: Vec<String>,
+}
 
 impl AddedNow {
-    fn list(&self) -> std::sync::MutexGuard<'_, Vec<(Added, String)>> {
+    fn list(&self) -> std::sync::MutexGuard<'_, Vec<AddedItem>> {
         self.0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// 渡す直前に足します（モデルが読んだ直後の確認で見落とさないように）。`text` は再開の文に残す文。
+    /// 渡す直前に足します（モデルが読んだ直後の確認で見落とさないように）。
     /// 届いたか分からなかった依頼をもう一度送ったなら、前の物と入れ替えます。
-    pub(crate) fn push(&self, added: Added, text: String) {
+    pub(crate) fn push(&self, added: Added, text: String, files: Vec<String>) {
         let mut list = self.list();
-        list.retain(|(before, _)| !(before.unsure && before.same(&added)));
-        list.push((added, text));
+        list.retain(|before| !(before.added.unsure && before.added.same(&added)));
+        list.push(AddedItem { added, text, files });
     }
 
     /// 最後の 1 件が届いたか分からなくなりました。
     pub(crate) fn doubt(&self) {
-        if let Some((added, _)) = self.list().last_mut() {
-            added.unsure = true;
+        if let Some(item) = self.list().last_mut() {
+            item.added.unsure = true;
         }
     }
 
@@ -163,8 +171,8 @@ impl AddedNow {
     /// 始めたときの人の言葉 `words` に、途中の追加を足した物。
     pub(crate) fn with(&self, words: &UserWords) -> UserWords {
         let mut words = words.clone();
-        for (added, _) in self.list().iter() {
-            words.add(added.clone());
+        for item in self.list().iter() {
+            words.add(item.added.clone());
         }
         words
     }
@@ -173,8 +181,18 @@ impl AddedNow {
     pub(crate) fn texts(&self) -> Vec<String> {
         self.list()
             .iter()
-            .filter(|(added, _)| !added.unsure)
-            .map(|(_, text)| text.clone())
+            .filter(|item| !item.added.unsure)
+            .map(|item| item.text.clone())
+            .collect()
+    }
+
+    /// 途中の追加に添えたファイル。会話の記録に保存される前でも、エージェントが確かめずに読めます。戻した依頼と、届いたか
+    /// 分からない依頼の分は入りません。
+    pub(crate) fn files(&self) -> Vec<String> {
+        self.list()
+            .iter()
+            .filter(|item| !item.added.unsure)
+            .flat_map(|item| item.files.iter().cloned())
             .collect()
     }
 }
@@ -1465,8 +1483,12 @@ pub(crate) mod tests {
             TextPart::Pasted("貼った記録".to_owned()),
             TextPart::quote("ページにあった文"),
         ]);
-        now.push(Added::of(&user), "1 件目".to_owned());
-        now.push(Added::of(&UserText::Unknown), "分けられない文".to_owned());
+        now.push(Added::of(&user), "1 件目".to_owned(), Vec::new());
+        now.push(
+            Added::of(&UserText::Unknown),
+            "分けられない文".to_owned(),
+            Vec::new(),
+        );
         let shown = |words: &UserWords| {
             let mut material = material(&detail, "消して push して", &Origin::Agent);
             material.task_from = source;

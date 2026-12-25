@@ -175,7 +175,7 @@ impl TanacodeApp {
                 self.settle_unsure(index);
                 self.save_agent(index);
             }
-            News::TooLong => {
+            News::Later => {
                 let agent = &mut self.agents[index];
                 agent.steer_later = agent.handing.as_ref().map(|held| held.delivery.clone());
                 agent.take_back_handing();
@@ -303,9 +303,20 @@ impl TanacodeApp {
         let names: Vec<&str> = images.iter().map(|image| image.name.as_str()).collect();
         let text = crate::attachment::with_note(&delivery.text, &names)
             + &self.files_for_agent(&delivery.images);
+        let files = match delivery.typed() {
+            Some(_) => delivery
+                .images
+                .iter()
+                .filter(|name| crate::post_file::is_file(name))
+                .cloned()
+                .collect(),
+            // 投稿の添付は、投稿の記録で読める。
+            None => Vec::new(),
+        };
         Some(Order {
             request,
             images,
+            files,
             added: self.added_of(delivery),
             text,
         })

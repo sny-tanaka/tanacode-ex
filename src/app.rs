@@ -1304,7 +1304,7 @@ struct Agent {
     steer_place: Option<crate::steer::Place>,
     /// いまの作業を動かしている接続（ID と種類）とモデル。作業中に設定を変えても、動いている作業には効かない。
     steer_on: Option<(String, ProviderKind, String)>,
-    /// いまの作業では途中で渡せなかった依頼（足すと収まらない・画像を読み込めない）。会話が圧縮されるまで途中では届けない
+    /// いまの作業では途中で渡せなかった依頼（足すと収まらない・画像を読み込めない・モデルが画像を読めない）。会話が圧縮されるまで途中では届けない
     /// （切れ目ごとに渡しては戻さない）。
     steer_later: Option<Delivery>,
     /// 途中で届ける依頼が待っているか（動いている Runtime と分け合う）。
@@ -1370,7 +1370,7 @@ fn answers_without_conversation(event: &UiEvent) -> bool {
             | UiEvent::Steer(
                 crate::steer::News::Next(_)
                     | crate::steer::News::Returned { .. }
-                    | crate::steer::News::TooLong
+                    | crate::steer::News::Later
             )
             | UiEvent::Change(_)
             | UiEvent::Read(_)
@@ -13828,6 +13828,12 @@ impl TanacodeApp {
                         }
                     }
                 } else if !resumes_skill {
+                    if matches!(task, Task::User(_)) {
+                        let missing = delivery.images.iter().filter(|name| {
+                            !crate::post_file::is_file(name) && !names.contains(name)
+                        });
+                        lost.extend(missing.cloned());
+                    }
                     self.agents[index].reading_images = names;
                 }
                 images

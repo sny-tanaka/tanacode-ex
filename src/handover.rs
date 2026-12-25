@@ -1149,12 +1149,21 @@ impl Handover {
 
     /// 途中の依頼は CLI の会話に入らなかった。順番待ちに戻します。`refused` なら、この作業ではもう渡しません。
     pub(crate) fn passed_back(&self, refused: bool) {
+        self.passed_ends(News::Returned { refused });
+    }
+
+    /// 途中の依頼は、今の作業には届けられない。順番待ちに戻し、作業の後に回します。
+    pub(crate) fn passed_later(&self) {
+        self.passed_ends(News::Later);
+    }
+
+    fn passed_ends(&self, news: News) {
         let Some(mut state) = self.state() else {
             return;
         };
         if let Some(passed) = state.passed.take() {
             passed.added.take_back();
-            let _ = state.tx.send(UiEvent::Steer(News::Returned { refused }));
+            let _ = state.tx.send(UiEvent::Steer(news));
         }
     }
 

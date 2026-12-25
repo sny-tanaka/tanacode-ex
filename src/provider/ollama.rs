@@ -29,9 +29,29 @@ pub(super) async fn context_length(model: &str) -> Result<Option<usize>> {
     Ok(context_length_of(&show(model).await?))
 }
 
-/// 画像を読めるモデルか。分からなければ、始めた依頼の画像と同じくそのまま渡します。
-pub(super) async fn reads_images(model: &str) -> bool {
-    show(model).await.is_ok_and(|show| !lacks_vision(&show))
+/// 画像を読めるモデルか。答えが無ければ `None`。
+pub(super) async fn reads_images(model: &str) -> Option<bool> {
+    let show = tokio::time::timeout(super::IMAGE_CHECK_WAIT, show(model)).await;
+    show.ok()?.ok().map(|show| !lacks_vision(&show))
+}
+
+/// Ollama のふりをするサーバーの URL（モデルの名前ごと）。
+#[cfg(test)]
+pub(super) static FAKES: std::sync::Mutex<Vec<(String, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// `/api/show` を聞く先。
+fn show_url(_model: &str) -> String {
+    #[cfg(test)]
+    if let Some((_, url)) = FAKES
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(model, _)| model == _model)
+    {
+        return format!("{url}/api/show");
+    }
+    format!("{OLLAMA_URL}/api/show")
 }
 
 /// `/api/show` の `capabilities` に、画像（`vision`）が無いか。
@@ -44,7 +64,7 @@ fn lacks_vision(show: &Value) -> bool {
 /// モデルの説明（`/api/show`）。
 async fn show(model: &str) -> Result<Value> {
     let response = http::client()?
-        .post(format!("{OLLAMA_URL}/api/show"))
+        .post(show_url(model))
         .json(&json!({"model": model}))
         .timeout(http::LOOKUP_TIMEOUT)
         .send()

@@ -298,9 +298,9 @@ mod imp {
             })
         }
 
-        /// いまメニューに出している文言（`tests/app_menu.rs` で確かめる）。
+        /// いまメニューに出している文言（`examples/app_menu.rs` で確かめる）。
         #[cfg(test)]
-        #[allow(dead_code, reason = "tests/app_menu.rs だけが使う")]
+        #[allow(dead_code, reason = "examples/app_menu.rs だけが使う")]
         pub(crate) fn shown(&self) -> Vec<String> {
             let labels = self.labels.iter().map(|(label, _)| match label {
                 Label::Menu(menu) => menu.text(),

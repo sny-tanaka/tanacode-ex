@@ -111,7 +111,7 @@ impl TanacodeApp {
                     .unwrap_or_default()
                     .iter()
                     .map(
-                        |note| json!({ "who": self.overview_who(&note.author), "text": note.text }),
+                        |note| json!({ "who": self.overview_who(&note.author), "text": crate::memo::shown_note(&note.author, &note.text, &self.l) }),
                     )
                     .collect();
                 return Some(json!({
@@ -204,7 +204,7 @@ impl TanacodeApp {
                         } else {
                             "memo_by_agent"
                         };
-                        json!({ "who": self.l.t(who), "text": note.text })
+                        json!({ "who": self.l.t(who), "text": crate::memo::shown_note(&note.author, &note.text, &self.l) })
                     })
                     .collect();
                 Some(json!({

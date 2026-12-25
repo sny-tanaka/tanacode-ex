@@ -549,7 +549,14 @@ impl<U: Clone> Toasts<U> {
             .collect();
         let top = content.top() + tokens::BAR_TITLE + tokens::SP_8;
         let bottom = content.bottom() - tokens::BAR_STATUS - BOTTOM_GAP;
-        let plan = plan_toasts(content, top, bottom, &sizes, &kept_out(ctx));
+        // ダイアログを出している間はビューが隠れるので、いつもの真ん中に出す。
+        let area = if ctx.memory(|memory| memory.top_modal_layer().is_some()) {
+            content
+        } else {
+            let width = sizes.iter().map(|size| size.x).fold(MIN_WIDTH, f32::max);
+            crate::overlay::beside_views(ctx, content, width + tokens::SP_8 * 2.0)
+        };
+        let plan = plan_toasts(area, top, bottom, &sizes, &kept_out(ctx));
         // 入らないものは、このフレームは出さない（入る所ができたら出す）。
         let shown_ids = &shown_ids[..plan.count.min(shown_ids.len())];
         let center_x = plan.x;

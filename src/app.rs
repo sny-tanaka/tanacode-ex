@@ -119,10 +119,10 @@ const CARD_FADE_SECS: f32 = 0.6;
 
 /// 画面の文言。
 #[derive(Clone)]
-struct L10n(Arc<HashMap<String, String>>);
+pub(crate) struct L10n(Arc<HashMap<String, String>>);
 
 impl L10n {
-    fn load(is_ja: bool) -> Self {
+    pub(crate) fn load(is_ja: bool) -> Self {
         Self(Arc::new(
             serde_json::from_str(if is_ja {
                 include_str!("../assets/locales/ja.json")
@@ -133,7 +133,7 @@ impl L10n {
         ))
     }
 
-    fn t(&self, key: &str) -> String {
+    pub(crate) fn t(&self, key: &str) -> String {
         self.0.get(key).cloned().unwrap_or_else(|| key.to_owned())
     }
 
@@ -1155,6 +1155,8 @@ struct Agent {
     scroll_to_item: Option<String>,
     /// 送り終えて光らせている行（位置と、着いた時刻）。
     flash_item: Option<(usize, f64)>,
+    /// 会話を上へ戻して読んでいる場所。
+    reading_spot: ReadingSpot,
     /// 右クリックのメニューを開いている行の ID と、これから開くか（`entry_quote::row_menu`）。
     menu_item: Option<(String, bool)>,
     /// モデルに渡す履歴と、その版。読むのは `&agent.history`（`Vec<Message>` として読める）で、変えるのは
@@ -1402,6 +1404,7 @@ impl Agent {
             item_times: Vec::new(),
             item_marks: store::EntryMarks::new(),
             scroll_to_item: None,
+            reading_spot: ReadingSpot::default(),
             flash_item: None,
             menu_item: None,
             history: history::History::default(),
@@ -2820,13 +2823,19 @@ pub(crate) struct TanacodeApp {
     /// 「設定」の接続のページで、足している・直している接続。
     connection_form: Option<ConnectionForm>,
     /// macOS のメニューバー（「設定…」を受ける）。ほかの OS とテストでは無し。
-    app_menu: Option<crate::app_menu::AppMenu>,
+    app_menu: Option<Box<dyn crate::app_menu::MenuBar>>,
     /// ⌘1・⌘3・⌘4 で移るよう頼まれている欄（その欄を描いたときに取ります）。
     focus_pane: Option<FocusPane>,
     /// メニューバーから届いたショートカット（Mac ではキーで押したものもここに届く）。
     menu_queue: crate::app_menu::MenuQueue,
     /// IME で変換している途中か（変換中は ⌘1〜⌘4 で欄を移らない）。
     ime_composing: bool,
+    /// 前のフレームの終わりにフォーカスがあった部品（egui はフレームの始めに Esc でフォーカスを外す）。
+    last_focused: Option<egui::Id>,
+    /// 日本語入力の変換を始めたときにフォーカスがあった部品（変換中だけ `Some`）。
+    composing_in: Option<Option<egui::Id>>,
+    /// このフレームの Esc を受け取る相手。
+    escape: composer::EscapeOwner,
     /// 操作の結果の知らせ（トースト）。取り消しできる操作は、トーストが消えるまで本当には行いません。
     toasts: Toasts<UndoAction>,
     /// 最後に知らせた失敗。エージェントのツールに、作れなかった理由を返すのに使います。
@@ -3039,6 +3048,8 @@ pub(crate) struct TanacodeApp {
     ctx: egui::Context,
     /// 名前を変えているセッションと、入力中の名前。
     renaming: Option<(usize, String)>,
+    /// 名前を変更する欄に、次に描くときフォーカスを移すか。
+    focus_renaming: bool,
     /// セッションとチャンネルの置き場（SQLite）。`None` なら保存しません（テストなど）。
     db: Option<Db>,
     /// エージェントのメモ（データベースと同じファイルを別の接続で開いたもの）。
@@ -3292,6 +3303,9 @@ pub(crate) struct TanacodeApp {
     /// 画面の写真で、CEF のビューの代わりにブラウザの枠に描くページ（テストのときだけ。無ければ「読み込んでいます」）。
     #[cfg(test)]
     screenshot_page: Option<fn(&mut Ui, Rect)>,
+    /// CEF のビューがあることにする（テストで、ビューの置き場所を確かめるため）。
+    #[cfg(test)]
+    fake_page_view: bool,
     /// ブラウザの枠に映しているタブ（持ち主と、そのタブの targetId）。無ければ見ているエージェントの今のタブ。
     /// 位置でなく targetId で持つので、ほかのタブが閉じて位置がずれても、映すタブは入れ替わらない。
     browser_pick: Option<(String, String)>,
@@ -3365,7 +3379,8 @@ impl TanacodeApp {
             &app.menu_texts(),
             &cc.egui_ctx,
             app.menu_queue.clone(),
-        );
+        )
+        .map(|menu| Box::new(menu) as Box<dyn crate::app_menu::MenuBar>);
         app.refresh_models();
         if let Some(dir) = data_dir.as_deref()
             && crate::app_update::take_failed_upgrade(dir).is_some()
@@ -3659,6 +3674,9 @@ impl TanacodeApp {
             focus_pane: None,
             menu_queue: crate::app_menu::MenuQueue::default(),
             ime_composing: false,
+            last_focused: None,
+            composing_in: None,
+            escape: composer::EscapeOwner::Focused(None),
             agents,
             active: 0,
             next_agent_id,
@@ -3769,6 +3787,7 @@ impl TanacodeApp {
             activation: Default::default(),
             ctx: ctx.clone(),
             renaming: None,
+            focus_renaming: false,
             db,
             memo,
             workflows,
@@ -3896,6 +3915,8 @@ impl TanacodeApp {
             browser_address: String::new(),
             #[cfg(test)]
             screenshot_page: None,
+            #[cfg(test)]
+            fake_page_view: false,
             browser_pick: None,
             browser_pick_at: None,
             focus: None,
@@ -4796,8 +4817,8 @@ impl TanacodeApp {
             .t("reaction_header")
             .replace("{place}", &place)
             .replace("{from}", &self.member_name(by))
-            .replace("{stamp}", &stamp.name);
-        let text = format!("{}: {}", stamp.name, stamp.meaning);
+            .replace("{stamp}", &stamp.label(&self.l));
+        let text = format!("{}: {}", stamp.label(&self.l), stamp.shown_meaning(&self.l));
         let prompt = format!(
             "[{header}]\n{}\n{quoted}\nStamp \"{}\" means: {}\n\n[Take the stamp as that response to your post and act on it. To answer in this place, call post_message with channel \"{channel_name}\" and thread \"{thread}\". Your normal reply stays in your own chat and is not posted. The user is @{}.]",
             self.l.t("reaction_your_post"),
@@ -6474,8 +6495,8 @@ impl TanacodeApp {
         for action in waiting {
             self.commit_undoable(action);
         }
-        if let Err(error) = stamp::check_name(&self.settings.stamps, name, None) {
-            self.notify_error(error);
+        if let Err(error) = stamp::check_new_name(&self.settings.stamps, name) {
+            self.notify_error(error.text(&self.l));
             return false;
         }
         self.settings.stamps.push(Stamp {
@@ -6541,6 +6562,7 @@ impl TanacodeApp {
                 ToastEvent::Expired(action) => self.commit_undoable(action),
             }
         }
+        overlay::settle_lasting(ctx);
     }
 
     /// 取り消しできる操作を戻します。
@@ -7031,7 +7053,7 @@ impl TanacodeApp {
                 .channels
                 .get(index)
                 .and_then(|channel| self.channel_workspace(channel)),
-            _ => self.agent().workspace.clone(),
+            _ => self.agents.get(self.current())?.workspace.clone(),
         }
     }
 
@@ -12435,7 +12457,7 @@ impl TanacodeApp {
         let text = self
             .l
             .t("notice_stamp")
-            .replace("{stamp}", &stamp.name)
+            .replace("{stamp}", &stamp.label(&self.l))
             .replace("{post}", &quoted);
         let mut notice = self.new_notice(
             index,
@@ -16357,6 +16379,8 @@ impl TanacodeApp {
             .resizable(false)
             .exact_size(usage_height + tokens::ROW_LG + me_margin.sum().y)
             .show(ui, |ui| {
+                // 内蔵ブラウザの横へずらしたトーストを、スタンプと設定のボタンに重ねない。
+                crate::toast::keep_out(ui.ctx(), ui.max_rect());
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 let top = ui.max_rect().top() - tokens::SP_12;
                 ui.painter().hline(
@@ -16874,6 +16898,7 @@ impl TanacodeApp {
             Some(ListAction::RenameAgent(index)) => {
                 self.select_agent(index);
                 self.renaming = Some((index, self.agents[index].name.clone()));
+                self.focus_renaming = true;
             }
             None => {}
         }
@@ -17269,10 +17294,10 @@ impl TanacodeApp {
         let kind_title = item.stamp.is_none() && line.is_empty();
         let text = match &item.stamp {
             // 文の無い投稿（画像だけなど）に付いたスタンプは、スタンプの名前だけ。
-            Some(stamp) if line.is_empty() => stamp.clone(),
+            Some(stamp) if line.is_empty() => stamp::label(stamp, l),
             Some(stamp) => l
                 .t("inbox_stamp_text")
-                .replace("{stamp}", stamp)
+                .replace("{stamp}", &stamp::label(stamp, l))
                 .replace("{text}", &line),
             // 文が無ければ、主の字を空にせず、種類の名前を出す。
             None if kind_title => l.t(kind),
@@ -17763,6 +17788,8 @@ impl TanacodeApp {
         let mut start_rename = false;
         let mut finish_rename = None;
         let mut renaming = self.renaming.take().filter(|(index, _)| *index == current);
+        let mut focus_renaming = std::mem::take(&mut self.focus_renaming);
+        let mut cancel_rename = false;
         let more = self.l.t("more_actions");
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = tokens::SP_8;
@@ -17857,6 +17884,11 @@ impl TanacodeApp {
                                         .max(0.0),
                                 )
                                 .show(ui);
+                            if std::mem::take(&mut focus_renaming) {
+                                response.request_focus();
+                            }
+                            cancel_rename = response.lost_focus()
+                                && ui.input(|input| input.key_pressed(egui::Key::Escape));
                             let confirm =
                                 icon_button(ui, Icon::Check, ButtonStyle::Ghost, &done, true)
                                     .clicked();
@@ -17881,7 +17913,7 @@ impl TanacodeApp {
                 });
             });
         });
-        self.renaming = renaming;
+        self.renaming = renaming.filter(|_| !cancel_rename);
         if toggle_live {
             if online {
                 self.go_offline(current);
@@ -17897,6 +17929,7 @@ impl TanacodeApp {
         }
         if start_rename {
             self.renaming = Some((current, self.agents[current].name.clone()));
+            self.focus_renaming = true;
         }
         if let Some(name) = finish_rename
             && self.rename_agent(current, &name)
@@ -19468,6 +19501,7 @@ impl TanacodeApp {
             agent: Some(composer::AgentTools {
                 folders: &folders,
                 busy,
+                escape: self.escape,
                 next_waits,
             }),
             completion: suggestions.as_ref().map(|list| composer::Completion {
@@ -23013,7 +23047,7 @@ impl TanacodeApp {
         match self.view {
             View::Channel(index) if index < self.channels.len() => Some(index),
             _ => {
-                let id = &self.agent().channel;
+                let id = &self.agents.get(self.current())?.channel;
                 self.channels.iter().position(|channel| &channel.id == id)
             }
         }
@@ -23488,15 +23522,12 @@ impl TanacodeApp {
         if let Some(target) = self
             .browsers
             .watched_target()
-            .filter(|target| crate::cef_host::has_view(target))
+            .filter(|target| self.has_page_view(target))
         {
             let id = ui.scope_id().with(("cef_browser", &target));
             // スマホ・タブレットの幅（エージェントが決めた大きさも）のときは、ビューをその大きさにして真ん中に置く。
-            let rect = page_rect(
-                ui.available_rect_before_wrap(),
-                self.browsers.viewport(&agent),
-            );
-            ui.put(rect, egui::EmbeddedView::new(id).above());
+            let viewport = self.browsers.viewport(&agent);
+            overlay::put_view(ui, id, |area| page_rect(area, viewport));
             crate::cef_host::place(&target, id);
             return;
         }
@@ -23518,6 +23549,16 @@ impl TanacodeApp {
                 .place(status_ui::EmptyPlace::Center)
                 .show(ui);
         }
+    }
+
+    /// タブのページを、重ねて出すビューで見せられるか。
+    #[cfg(target_os = "macos")]
+    fn has_page_view(&self, target: &str) -> bool {
+        #[cfg(test)]
+        if self.fake_page_view {
+            return true;
+        }
+        crate::cef_host::has_view(target)
     }
 
     /// 「@名前 が操作中」の帯（tanacode の ClaudeBar）。動いているツールの名前を補足に添えます。
@@ -23974,7 +24015,7 @@ impl TanacodeApp {
         let channel = match self.view {
             View::Channel(index) => self.channels.get(index),
             View::Agent(_) | View::Inbox | View::Threads | View::Drafts => {
-                let id = &self.agent().channel;
+                let id = &self.agents.get(self.current())?.channel;
                 self.channels.iter().find(|channel| &channel.id == id)
             }
         }?;
@@ -24783,7 +24824,7 @@ impl TanacodeApp {
             self.removing_connection = remove;
         }
         if let Some(id) = login {
-            self.login_cli(&id);
+            self.login_cli(ui.ctx(), &id);
             return;
         }
         if self.connection_form.is_none() {
@@ -25169,7 +25210,8 @@ impl TanacodeApp {
     /// CLI で動く接続にログインします。Claude Code は接続の設定フォルダを渡した `claude auth login`、
     /// Codex は `codex login` を、ターミナルのタブで動かします（tanacode の「ログイン…」）。
     /// 設定の窓は閉じ、ターミナルを見せます。
-    fn login_cli(&mut self, id: &str) {
+    /// エージェントがまだ 0 件（初回の案内）ならターミナルを出す場所が無いので、コマンドをコピーして実行を案内します。
+    fn login_cli(&mut self, ctx: &egui::Context, id: &str) {
         let Some(profile) = self.connection_profile(id).cloned() else {
             return;
         };
@@ -25177,6 +25219,12 @@ impl TanacodeApp {
         let Some(command) = provider::login_command(profile.kind, dir.as_deref()) else {
             return;
         };
+        if self.agents.is_empty() {
+            ctx.copy_text(command.clone());
+            let text = self.l.t("cli_login_copied").replace("{command}", &command);
+            self.notify_warning(text);
+            return;
+        }
         self.settings_page = None;
         self.connection_form = None;
         self.run_in_terminal(&command);
@@ -29297,6 +29345,10 @@ impl TanacodeApp {
         self.schedule_texts.clear();
         // 訳すのは画面が日本語のときだけ（訳す先は日本語）。
         self.translations.get_mut().set_enabled(is_ja);
+        let texts = self.menu_texts();
+        if let Some(menu) = self.app_menu.as_mut() {
+            menu.set_texts(&texts);
+        }
     }
 
     /// 前に訳して残した文と、自動で訳すかの設定を読み込みます（起動したとき）。
@@ -29782,6 +29834,25 @@ impl TanacodeApp {
         .filter(|agent| agent.menu_item.is_some())
         .map(|agent| agent.id);
         self.picked.begin(ui.ctx(), entry_menu);
+        // 変換中にフォーカスが外れるか移ると、変換は終わったのに egui には何も届かないことがある（winit が送る
+        // `Ime::Disabled` を egui-winit が捨てる）。
+        let moved = self
+            .composing_in
+            .is_some_and(|field| field != self.last_focused);
+        if moved || !ui.input(|input| input.focused) {
+            self.ime_composing = false;
+            self.composing_in = None;
+        }
+        // 日本語入力の出来事と同じフレームの Esc は、変換の取り消しに使われた物とみなす。ほかのアプリから戻ったときは、
+        // 変換が残っていても上で解除しているので、出来事で見分ける。
+        let composing = self.ime_composing
+            || ui.input(|input| {
+                input
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, egui::Event::Ime(_)))
+            });
+        self.escape = composer::EscapeOwner::of(ui.ctx(), self.last_focused, composing);
         self.draw_click_shield(ui.ctx());
         self.poll_translations();
         if self.scm.take_files_changed() {
@@ -29797,6 +29868,7 @@ impl TanacodeApp {
             self.channel_dialog(ui);
             // 最初のチャンネルを作る窓から、テンプレを作るとき。
             self.agent_profile_dialog(ui);
+            self.remember_focus(ui);
             return;
         }
         // エクスプローラーとエディタは、見ているチャンネルかセッションのフォルダを見る（`workbench_folder`）。
@@ -29887,7 +29959,19 @@ impl TanacodeApp {
         self.image_window(ui);
         self.export_window(ui);
         self.archive_window(ui);
+        self.remember_focus(ui);
         self.agent_mut().scroll_to_bottom = false;
+    }
+
+    /// 描き終えたときのフォーカスを、次のフレームの Esc と日本語入力の変換のために残します。
+    fn remember_focus(&mut self, ui: &Ui) {
+        let focused = ui.memory(|memory| memory.focused());
+        if self.ime_composing {
+            self.composing_in.get_or_insert(focused);
+        } else {
+            self.composing_in = None;
+        }
+        self.last_focused = focused;
     }
 
     /// 初めての起動の案内。接続を登録し、テンプレを 1 つ作り、作業フォルダを選んで最初のチャンネルを作るまでを示す。
@@ -30559,12 +30643,12 @@ impl TanacodeApp {
                                 );
                                 self.paint_stamp(ui, rect, stamp);
                                 ui.label(
-                                    RichText::new(&stamp.name)
+                                    RichText::new(stamp.label(&self.l))
                                         .font(tokens::TextRole::BodyStrong.font())
                                         .color(theme::TEXT_HEADING),
                                 );
                                 ui.label(
-                                    RichText::new(&stamp.meaning)
+                                    RichText::new(stamp.shown_meaning(&self.l))
                                         .font(tokens::TextRole::Label.font())
                                         .color(theme::TEXT_SECONDARY),
                                 );
@@ -30835,7 +30919,7 @@ impl TanacodeApp {
         let now = store::now_secs();
         let mut opened = None;
         let mut dismissed = None;
-        egui::Area::new(egui::Id::unique("mention_notices"))
+        let area = egui::Area::new(egui::Id::unique("mention_notices"))
             .anchor(
                 egui::Align2::RIGHT_BOTTOM,
                 Vec2::new(-tokens::SP_16, -(STATUSBAR_HEIGHT + tokens::SP_16)),
@@ -30863,12 +30947,30 @@ impl TanacodeApp {
                     }
                 }
             });
+        overlay::report_lasting(ui.ctx(), area.response.rect);
         if let Some(index) = opened {
             self.open_notice(index);
         } else if let Some(index) = dismissed {
             self.notices.remove(index);
         }
     }
+}
+
+/// 会話を上へ戻して読んでいる場所。全部の行の高さを測り直す間（幅・名前・スタンプなどが変わったとき）、見ている行を
+/// 同じ所に保つために使います。
+#[derive(Clone, Copy, Debug, Default)]
+struct ReadingSpot {
+    /// 見えている一番上の行。一番下に付いている間は `None`。
+    top: Option<TopItem>,
+    /// 測り終えるまで合わせ直している行。
+    pinned: Option<TopItem>,
+}
+
+/// 会話の行の位置と、その頭が一覧の上端からはみ出している高さ。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TopItem {
+    index: usize,
+    offset: f32,
 }
 
 /// 会話の項目の、高さの覚えの鍵（`virtual_rows`）と、見えていなくても描くか。
@@ -30889,15 +30991,16 @@ fn chat_item_key(
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     (index, open_groups.contains(&index), live, quoting).hash(&mut hasher);
+    let body = virtual_rows::body_mark;
     let moving = match item {
         ChatItem::User(text) => {
-            (0u8, text).hash(&mut hasher);
+            (0u8, body(text)).hash(&mut hasher);
             false
         }
         ChatItem::Assistant { label, text } => {
             // 書いている途中の応答には訳す操作を出さない（`offers` を見ない）。
             let translation = (!live).then(|| translations.borrow_mut().layout_key(text));
-            (1u8, label, text, translation).hash(&mut hasher);
+            (1u8, label, body(text), translation).hash(&mut hasher);
             live
         }
         ChatItem::Tools(rows) => {
@@ -30906,10 +31009,10 @@ fn chat_item_key(
                 (
                     &row.id,
                     &row.name,
-                    &row.summary,
-                    format!("{:?}", row.kind),
+                    body(&row.summary),
+                    row.kind as u8,
                     row.state as u8,
-                    &*row.output,
+                    body(&row.output),
                     row.patch.is_some(),
                     &row.file,
                     row.finished_at.is_some(),
@@ -30928,11 +31031,11 @@ fn chat_item_key(
             false
         }
         ChatItem::Mention { header, text } => {
-            (4u8, header, text).hash(&mut hasher);
+            (4u8, header, body(text)).hash(&mut hasher);
             false
         }
         ChatItem::Thinking(text) => {
-            (5u8, text).hash(&mut hasher);
+            (5u8, body(text)).hash(&mut hasher);
             live
         }
         ChatItem::Aside(aside) => {
@@ -31379,6 +31482,7 @@ impl Agent {
             opened_at,
             file_links,
             name,
+            reading_spot: reading,
             ..
         } = self;
         let files = file_links
@@ -31405,6 +31509,18 @@ impl Agent {
         } else if target.is_some() {
             latest.park(ui);
         }
+        // 人がホイールで動かした・ほかの所へ移るときは、合わせ直さない。
+        let scrolled = ui.rect_contains_pointer(ui.max_rect())
+            && ui.input(|input| input.smooth_scroll_delta.y != 0.0);
+        if scrolled || target.is_some() || latest.jumping() {
+            reading.pinned = None;
+        }
+        let may_pin = !scrolled && target.is_none() && !latest.jumping();
+        // egui は頭をそろえて送るとき、送る先を `ScrollArea` の行の間だけ下げる（合わせ直しで足し戻す）。
+        let scroll_spacing = ui.spacing().item_spacing.y;
+        let mut top_item: Option<TopItem> = None;
+        let mut pinned = None;
+        let mut rows_settled = true;
         let quote_rows = entry_quote::Rows {
             items: items.as_slice(),
             marks: &*item_marks,
@@ -31438,6 +31554,14 @@ impl Agent {
                             row_heights,
                             virtual_rows::List::Conversation(*id),
                         );
+                        if may_pin && rows.restarted() && reading.pinned.is_none() {
+                            reading.pinned = reading.top;
+                        }
+                        pinned = reading.pinned;
+                        if pinned.is_some() {
+                            latest.release(ui);
+                        }
+                        let clip = ui.clip_rect();
                         for (index, item) in items.iter().enumerate() {
                             let live = *busy && index + 1 == items.len();
                             let quote = item_marks
@@ -31450,7 +31574,8 @@ impl Agent {
                                 (open_groups, open_tools),
                                 translations,
                             );
-                            let force = moving || target == Some(index);
+                            let pin = pinned.filter(|pin| pin.index == index);
+                            let force = moving || target == Some(index) || pin.is_some();
                             let at = item_times.get(index).copied().unwrap_or_default();
                             let mention = |name: &str, rest: &str| mention(at, name, rest);
                             let options = markdown::Options {
@@ -31621,6 +31746,27 @@ impl Agent {
                             let bottom = ui.cursor().min.y - ui.spacing().item_spacing.y;
                             let rect =
                                 Rect::from_min_max(top, Pos2::new(ui.max_rect().right(), bottom));
+                            if top_item.is_none()
+                                && rect.bottom() > clip.top()
+                                && rect.top() < clip.bottom()
+                            {
+                                top_item = Some(TopItem {
+                                    index,
+                                    offset: clip.top() - rect.top(),
+                                });
+                            }
+                            if let Some(pin) = pin {
+                                // 幅が広がって行が低くなっても、その行が見えている所に残す。
+                                let offset = pin.offset.min(rect.height());
+                                ui.scroll_to_rect_animation(
+                                    Rect::from_min_size(
+                                        rect.min + Vec2::new(0.0, offset + scroll_spacing),
+                                        Vec2::new(rect.width(), clip.height()),
+                                    ),
+                                    Some(Align::TOP),
+                                    egui::style::ScrollAnimation::none(),
+                                );
+                            }
                             picked::watch(ui, rect, || quote_rows.owner(*id, index));
                             if let Some((_, strength)) = flash.filter(|(at, _)| *at == index) {
                                 ui.painter().rect_filled(
@@ -31658,7 +31804,8 @@ impl Agent {
                             }
                         }
                         // 送る先の上の行の高さを測り終えるまでは、次のフレームでも送り直す。
-                        landed &= rows.settled();
+                        rows_settled = rows.settled();
+                        landed &= rows_settled;
                         rows.end(ui);
                         // 人が止めて、止まるのを待っている間は「止めています…」を出す（CLI がターンを終えるまで）。
                         if stopping {
@@ -31690,9 +31837,16 @@ impl Agent {
                     });
                 latest.scroll_if_asked(ui);
             });
-        latest.show(ui, &output, latest_items(items), |n| {
+        let shown = latest.show(ui, &output, latest_items(items), |n| {
             jump_to_latest_label(l, n)
         });
+        if pinned.is_none() {
+            reading.top = top_item.filter(|_| !shown.at_bottom);
+        } else if rows_settled {
+            // 送る先は次のフレームから効く。
+            reading.pinned = None;
+            ui.ctx().request_repaint();
+        }
         if landed {
             self.scroll_to_item = None;
             self.flash_item = target.map(|at| (at, now));
@@ -34072,7 +34226,7 @@ fn stamp_menu(
         let shown: Vec<&Stamp> = view
             .stamps
             .iter()
-            .filter(|stamp| stamp_matches(stamp, &needle))
+            .filter(|stamp| stamp_matches(stamp, &needle, view.l))
             .collect();
         if shown.is_empty() {
             widgets::form_help(ui, &view.l.t("stamp_none"));
@@ -34088,7 +34242,7 @@ fn stamp_menu(
             GridKind::Stamp,
             shown.len(),
             |index| mine(shown[index]),
-            |index| shown[index].name.clone(),
+            |index| shown[index].label(view.l),
             |ui, rect, index| (view.paint_stamp)(ui, rect, shown[index]),
         );
         let hovered: Option<&Stamp> = grid.hovered.map(|index| shown[index]);
@@ -34113,13 +34267,13 @@ fn stamp_menu(
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.label(
-                            RichText::new(&stamp.name)
+                            RichText::new(stamp.label(view.l))
                                 .font(tokens::TextRole::Label.font())
                                 .color(theme::TEXT_HEADING),
                         );
                         ui.add(
                             egui::Label::new(
-                                RichText::new(&stamp.meaning)
+                                RichText::new(stamp.shown_meaning(view.l))
                                     .font(tokens::TextRole::Caption.font())
                                     .color(theme::TEXT_SECONDARY),
                             )
@@ -34160,8 +34314,10 @@ fn stamp_menu(
 }
 
 /// スタンプ選びの絞り込み（`needle` は小文字にしたもの）。名前か意味に含まれれば合うとします。
-fn stamp_matches(stamp: &Stamp, needle: &str) -> bool {
+fn stamp_matches(stamp: &Stamp, needle: &str, l: &L10n) -> bool {
     needle.is_empty()
+        || stamp.label(l).to_lowercase().contains(needle)
+        || stamp.shown_meaning(l).to_lowercase().contains(needle)
         || stamp.name.to_lowercase().contains(needle)
         || stamp.meaning.to_lowercase().contains(needle)
 }
@@ -35781,9 +35937,13 @@ fn overview_section(
                     }
                     for note in notes {
                         ui.prose(
-                            RichText::new(format!("{}: {}", name(&note.author), note.text))
-                                .size(tokens::TextRole::Caption.size())
-                                .color(theme::TEXT_SECONDARY),
+                            RichText::new(format!(
+                                "{}: {}",
+                                name(&note.author),
+                                memo::shown_note(&note.author, &note.text, l)
+                            ))
+                            .size(tokens::TextRole::Caption.size())
+                            .color(theme::TEXT_SECONDARY),
                         );
                     }
                 });
@@ -35952,9 +36112,12 @@ fn memo_list_view(
                             l.t("memo_by_agent")
                         };
                         ui.prose(
-                            RichText::new(format!("{who}: {}", note.text))
-                                .size(tokens::TextRole::Caption.size())
-                                .color(theme::TEXT_SECONDARY),
+                            RichText::new(format!(
+                                "{who}: {}",
+                                memo::shown_note(&note.author, &note.text, l)
+                            ))
+                            .size(tokens::TextRole::Caption.size())
+                            .color(theme::TEXT_SECONDARY),
                         );
                     }
                 });
@@ -60317,7 +60480,13 @@ mod tests {
         let inbox = &app.agents[1].inbox;
         assert_eq!(inbox.len(), 1);
         assert!(inbox[0].header.contains("LGTM"), "{}", inbox[0].header);
-        assert_eq!(inbox[0].text, "LGTM: 承認。この内容で進めてよい");
+        // 画面には画面の言語の意味を出し、エージェントには登録してある意味を渡す。
+        assert_eq!(inbox[0].text, "LGTM: Approved. Go ahead with this");
+        assert!(
+            inbox[0]
+                .prompt
+                .contains("means: 承認。この内容で進めてよい")
+        );
         assert!(inbox[0].prompt.contains("> ログイン画面を作りました"));
         assert!(inbox[0].prompt.contains(&format!("thread \"{post}\"")));
         // 外したときは届けない。
@@ -60642,7 +60811,7 @@ mod tests {
         assert_eq!(harness.get_all_by_label("Add a stamp").count(), 1);
         harness.get_by_label("Add a stamp").click();
         harness.run_steps(3);
-        harness.get_by_label("見ました").click();
+        harness.get_by_label("Seen").click();
         harness.run_steps(3);
         let reactions = &harness.state().channels[0].posts[0].reactions;
         assert_eq!(reactions[1].stamp, "見ました");
@@ -60817,7 +60986,7 @@ mod tests {
         let names = |needle: &str| -> Vec<String> {
             stamps
                 .iter()
-                .filter(|stamp| stamp_matches(stamp, needle))
+                .filter(|stamp| stamp_matches(stamp, needle, &L10n::load(true)))
                 .map(|stamp| stamp.name.clone())
                 .collect()
         };
@@ -70377,6 +70546,9 @@ mod readme {
 #[cfg(test)]
 #[path = "perf_bench.rs"]
 mod perf_bench;
+#[cfg(test)]
+#[path = "app_view_tests.rs"]
+mod view_tests;
 
 /// 会話の部品（Card・AwaitCard・ToolCard・Post・EventRow・AgentTurn）。
 #[path = "conversation.rs"]

@@ -168,6 +168,12 @@ Quoting alone doesn't reach an agent, so write `@agent-name` in your text to ask
 
 Paths of files that exist, such as `src/app.rs:120`, turn purple; click one to open it in the editor on the right.
 
+### Changing the display size
+
+Choose Zoom In, Zoom Out or Actual Size from the View menu, or press ⌘+, ⌘- or ⌘0. The zoom level is kept the next time you start the app. When it isn't 100%, it appears in the status bar below your channels and conversations; click it to go back to 100%. The setup screen shown before you create your first channel has no status bar, so choose Actual Size from the menu there.
+
+While an image is open in the editor, ⌘+ and ⌘- zoom the image. To zoom the whole window instead, click the message box first.
+
 ### Skills and plugins
 
 tanacode-ex reads skills in the Claude Code format and parts of the plugins installed in Claude Code (skills, commands, agents, workflows and so on). See [Safety and privacy](privacy-and-safety.en.md#what-runs-without-these-checks) for how tools allowed by a skill are handled.

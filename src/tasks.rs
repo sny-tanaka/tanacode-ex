@@ -363,7 +363,7 @@ pub(super) fn panel(
                         }
                         list::section_header(ui, None, &title, Some(group.len()), &[]);
                         if group.is_empty() {
-                            ui.label(
+                            ui.prose(
                                 RichText::new(l.t("task_none_running"))
                                     .font(tokens::TextRole::Caption.font())
                                     .color(theme::TEXT_TERTIARY),

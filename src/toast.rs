@@ -19,6 +19,7 @@ use crate::icons::{
     ButtonStyle, ButtonTone, Icon, IconSize, icon_button, text_button, text_button_width,
 };
 use crate::overlay::appear;
+use crate::prose::{self, Prose};
 use crate::theme;
 use crate::tokens::{self, TextRole};
 use eframe::egui::{self, Align, Frame, Id, Layout, Margin, Pos2, Rect, RichText, Stroke};
@@ -354,7 +355,10 @@ fn estimate_size<U>(ctx: &egui::Context, toast: &Toast<U>, labels: &ToastLabels)
         let mut width: f32 = 0.0;
         let mut height = 0.0;
         let mut add = |text: &str, font: egui::FontId| {
-            let galley = fonts.layout(text.to_owned(), font, theme::TEXT_PRIMARY, wrap);
+            let mut job =
+                egui::text::LayoutJob::simple(text.to_owned(), font, theme::TEXT_PRIMARY, wrap);
+            prose::space_lines(&mut job);
+            let galley = fonts.layout_job(job);
             width = width.max(galley.size().x);
             height += galley.size().y;
         };
@@ -627,23 +631,17 @@ impl<U: Clone> Toasts<U> {
                                     }
                                     ui.with_layout(Layout::top_down(Align::Min), |ui| {
                                         ui.spacing_mut().item_spacing.y = 0.0;
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&toast.text)
-                                                    .font(TextRole::Body.font())
-                                                    .color(theme::TEXT_PRIMARY),
-                                            )
-                                            .wrap(),
-                                        );
+                                        ui.add(Prose::new(
+                                            RichText::new(&toast.text)
+                                                .font(TextRole::Body.font())
+                                                .color(theme::TEXT_PRIMARY),
+                                        ));
                                         if let Some(detail) = &toast.detail {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(detail)
-                                                        .font(TextRole::Label.font())
-                                                        .color(theme::TEXT_SECONDARY),
-                                                )
-                                                .wrap(),
-                                            );
+                                            ui.add(Prose::new(
+                                                RichText::new(detail)
+                                                    .font(TextRole::Label.font())
+                                                    .color(theme::TEXT_SECONDARY),
+                                            ));
                                         }
                                     });
                                 });

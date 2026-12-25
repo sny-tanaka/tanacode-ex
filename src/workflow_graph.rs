@@ -106,7 +106,7 @@ pub(super) fn show(
     salt: impl std::hash::Hash + std::fmt::Debug,
 ) {
     if columns.is_empty() {
-        ui.label(
+        ui.prose(
             RichText::new(waiting)
                 .font(tokens::TextRole::Caption.font())
                 .color(theme::TEXT_SECONDARY),

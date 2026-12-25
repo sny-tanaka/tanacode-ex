@@ -12,6 +12,7 @@ use crate::{
     icons::{ButtonStyle, ButtonTone, DialogButton, Icon, icon_button, text_button},
     list::{Lead, ListRow, RowKind, RowResponse},
     overlay::{MenuRow, Tip},
+    prose::ProseUi,
     scm_tree::{self, Line, ScmLayout},
     theme,
     widgets::TextField,
@@ -350,7 +351,7 @@ impl ScmView {
                         self.commit_box(ui, &ctx, &snapshot, &entries, tr);
                         if let Some(error) = &self.error {
                             ui.add_space(crate::tokens::SP_8);
-                            ui.label(RichText::new(error).small().color(theme::DANGER));
+                            ui.prose(RichText::new(error).small().color(theme::DANGER));
                         }
                         ui.add_space(crate::tokens::SP_12);
                         let staged: Vec<&StatusEntry> =
@@ -388,9 +389,9 @@ impl ScmView {
                         }
                         if let (Some((path, _)), Some(patch)) = (&self.selected, &self.patch) {
                             ui.add_space(crate::tokens::SP_12);
-                            ui.label(RichText::new(path).monospace().small());
+                            ui.prose(RichText::new(path).monospace().small());
                             if patch.lines.is_empty() {
-                                ui.label(
+                                ui.prose(
                                     RichText::new(tr("scm_no_text_diff"))
                                         .small()
                                         .color(theme::TEXT_SECONDARY),

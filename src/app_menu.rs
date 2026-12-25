@@ -1,5 +1,5 @@
 //! macOS のメニューバー。アプリのメニューに「設定…」（⌘,）、「ファイル」に「新規チャンネル」（⌘N）、
-//! 「編集」に「文字のまま貼り付け」（⌘⇧V）、
+//! 「編集」に「文字のまま貼り付け」（⌘⇧V）、「表示」に画面全体の拡大・縮小、
 //! 「移動」にフォーカスの移動・会話とタブの切り替えなどを置きます（tanacode と同じく、設定はメイン画面ではなく
 //! OS のメニューから開く）。項目とキーは `shortcuts::SHORTCUTS` の表から並べ、ここでは持ちません。
 //! ほかの OS ではメニューバーを作らず、画面の左下の「設定」と Ctrl のショートカットで操作します。
@@ -23,6 +23,7 @@ pub(crate) struct MenuTexts {
     pub quit: String,
     pub file: String,
     pub edit: String,
+    pub view: String,
     pub go: String,
     pub window: String,
     pub minimize: String,
@@ -97,6 +98,10 @@ mod imp {
         (egui::Key::Num2, Code::Digit2),
         (egui::Key::Num3, Code::Digit3),
         (egui::Key::Num4, Code::Digit4),
+        (egui::Key::Num0, Code::Digit0),
+        // muda は「+」のキーをテンキーの名前で受け取り、メニューには「⌘+」と出す。
+        (egui::Key::Plus, Code::NumpadAdd),
+        (egui::Key::Minus, Code::Minus),
         (egui::Key::A, Code::KeyA),
         (egui::Key::J, Code::KeyJ),
         (egui::Key::K, Code::KeyK),
@@ -209,6 +214,7 @@ mod imp {
             app.append(&separator()).ok()?;
             let file = Submenu::new(&texts.file, true);
             let edit = Submenu::new(&texts.edit, true);
+            let view = Submenu::new(&texts.view, true);
             let go = Submenu::new(&texts.go, true);
             // 表の順に、置き場所のメニューへ足す。「移動」は組が変わるところに区切り線を引く。
             let mut group = None;
@@ -218,6 +224,7 @@ mod imp {
                     MenuPlace::App => app.append(item).ok()?,
                     MenuPlace::File => file.append(item).ok()?,
                     MenuPlace::Edit => edit.append(item).ok()?,
+                    MenuPlace::View => view.append(item).ok()?,
                     MenuPlace::Go(this) => {
                         if group.is_some_and(|group| group != this) {
                             go.append(&separator()).ok()?;
@@ -274,10 +281,11 @@ mod imp {
                 ],
             )
             .ok()?;
-            let menu = Menu::with_items(&[&app, &file, &edit, &go, &window]).ok()?;
+            let menu = Menu::with_items(&[&app, &file, &edit, &view, &go, &window]).ok()?;
             labels.extend([
                 (Label::Menu(file), (|texts| &texts.file) as TextOf),
                 (Label::Menu(edit), |texts| &texts.edit),
+                (Label::Menu(view), |texts| &texts.view),
                 (Label::Menu(go), |texts| &texts.go),
                 (Label::Menu(window.clone()), |texts| &texts.window),
             ]);
@@ -431,6 +439,9 @@ mod tests {
             (Shortcut::FocusQuestion, Code::KeyA),
             (Shortcut::NewChannel, Code::KeyN),
             (Shortcut::PastePlain, Code::KeyV),
+            (Shortcut::ZoomReset, Code::Digit0),
+            (Shortcut::ZoomIn, Code::NumpadAdd),
+            (Shortcut::ZoomOut, Code::Minus),
             (Shortcut::OpenSettings, Code::Comma),
         ];
         assert_eq!(expected.len(), SHORTCUTS.len());

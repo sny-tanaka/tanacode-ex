@@ -67,6 +67,9 @@ pub(crate) fn apply(ctx: &egui::Context) {
     crate::fonts::install(ctx);
     ctx.set_theme(egui::Theme::Dark);
     let mut visuals = egui::Visuals::dark();
+    // egui の暗いテーマは文字の縁を明るく持ち上げるため、同じ大きさでも Slack より線が太くなる。
+    // Slack（`-webkit-font-smoothing: antialiased`）と同じ太さにするため、変換を切る。
+    visuals.text_options.color_transfer_function = egui::epaint::FontColorTransferFunction::Off;
     visuals.panel_fill = BG_PANEL;
     visuals.window_fill = BG_SURFACE;
     visuals.window_stroke = Stroke::new(1.0, BORDER_STRONG);
@@ -127,4 +130,22 @@ pub(crate) fn apply(ctx: &egui::Context) {
         style.spacing.tooltip_width = crate::overlay::TIP_MAX_WIDTH;
         style.interaction.tooltip_delay = tokens::TOOLTIP_DELAY;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 文字の塗りを変換しない() {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        assert_eq!(
+            ctx.global_style()
+                .visuals
+                .text_options
+                .color_transfer_function,
+            egui::epaint::FontColorTransferFunction::Off
+        );
+    }
 }

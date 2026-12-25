@@ -28,6 +28,7 @@ fn main() {
             quit: t("quit"),
             file: t("file"),
             edit: t("edit"),
+            view: t("view"),
             go: t("go"),
             window: t("window"),
             minimize: t("minimize"),
@@ -42,7 +43,7 @@ fn main() {
 
     let menu = AppMenu::build(&texts("ja")).expect("メニューを作れる");
     let before = menu.shown();
-    assert_eq!(before.len(), 13 + shortcuts::SHORTCUTS.len());
+    assert_eq!(before.len(), 14 + shortcuts::SHORTCUTS.len());
     assert!(
         before.iter().all(|text| text.starts_with("ja ")),
         "{before:?}"
@@ -53,6 +54,17 @@ fn main() {
         .map(|text| text.replacen("ja ", "en ", 1))
         .collect();
     assert_eq!(menu.shown(), expected);
+    // 「表示」のメニューと、その中の項目（表示の倍率）も入っている。
+    let view: Vec<_> = shortcuts::SHORTCUTS
+        .iter()
+        .filter(|def| def.place == shortcuts::MenuPlace::View)
+        .collect();
+    assert!(!view.is_empty());
+    let shown = menu.shown();
+    assert!(shown.contains(&"en view".to_owned()));
+    for def in view {
+        assert!(shown.contains(&format!("en {}", def.text)), "{}", def.text);
+    }
     println!("メニューの文言の切り替え: ok");
 }
 

@@ -3,6 +3,7 @@
 use crate::{
     icons::{Icon, ToggleSize, toggle_button},
     list::{CountTone, Lead, ListRow, Mark, RowKind, TREE_INDENT},
+    prose::ProseUi,
     search::{self, Found, Options},
     theme,
     tokens::TextRole,
@@ -193,7 +194,7 @@ impl SearchView {
                     String::new()
                 };
                 ui.add_space(crate::tokens::SP_8);
-                ui.label(
+                ui.prose(
                     RichText::new(summary)
                         .size(crate::tokens::TextRole::Caption.size())
                         .color(theme::TEXT_SECONDARY),

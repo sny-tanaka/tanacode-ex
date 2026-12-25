@@ -7,7 +7,7 @@
 //! 利用者は画像・名前・意味で自作のスタンプを足せます。自作のスタンプの名前と意味はデータベースの
 //! `stamps` に、その画像はデータ領域の `stamps/` に置きます（データベースには `stamps/…` のパスだけ）。
 
-use crate::{app::L10n, avatar::Textures, theme};
+use crate::{app::L10n, avatar::Textures, theme, tokens::TextRole};
 use eframe::egui::{self, Align2, CornerRadius, FontId, Rect, Ui};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -249,9 +249,24 @@ pub(crate) fn paint(ui: &Ui, rect: Rect, stamp: &Stamp, textures: &Textures, dir
         rect.center(),
         Align2::CENTER_CENTER,
         head,
-        FontId::proportional(rect.height() * 0.6),
+        initial_font(rect.height()),
         theme::TEXT_PRIMARY,
     );
+}
+
+/// 絵の無いスタンプの頭文字の書体。大きさは、描く場所の高さの 6 割に収まる、いちばん大きい段にします
+/// （収まる段が無ければ、いちばん小さい段）。文ではなく絵の代わりなので、見出しの段でも太字にしません。
+fn initial_font(height: f32) -> FontId {
+    let role = [
+        TextRole::Display,
+        TextRole::Heading,
+        TextRole::Body,
+        TextRole::Label,
+    ]
+    .into_iter()
+    .find(|role| role.size() <= height * 0.6)
+    .unwrap_or(TextRole::Caption);
+    FontId::proportional(role.size())
 }
 
 /// スマホの画面へ出すスタンプの大きさ（px）。
@@ -269,6 +284,19 @@ pub(crate) fn data_url(stamp: &Stamp, dir: Option<&Path>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 頭文字は場所の高さに合う段で描く() {
+        for (height, size) in [
+            (40.0, 22.0),
+            (32.0, 18.0),
+            (28.0, 15.0),
+            (24.0, 13.0),
+            (16.0, 12.0),
+        ] {
+            assert_eq!(initial_font(height), FontId::proportional(size), "{height}");
+        }
+    }
 
     #[test]
     fn 同梱のスタンプの画像はどれも読め_128px_の透過画像() {

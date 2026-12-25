@@ -370,7 +370,7 @@ fn 見えていない行の鍵を作るのに_ツールの出力を全部は読�
             arguments: Default::default(),
             started_at: None,
             finished_at: None,
-            judged: None,
+            judged: Vec::new(),
         }]);
         let start = std::time::Instant::now();
         let (key, _) = chat_item_key(
@@ -548,10 +548,21 @@ fn ビューの横へずらしたトーストは_左下の設定のボタンに�
 #[test]
 fn 画面の言語を変えると_メニューバーの文言も差し替える() {
     use std::{cell::RefCell, rc::Rc};
-    struct Fake(Rc<RefCell<Vec<String>>>);
+    struct Fake(Rc<RefCell<Vec<Vec<String>>>>);
+    fn view_items() -> impl Iterator<Item = &'static crate::shortcuts::Def> {
+        crate::shortcuts::SHORTCUTS
+            .iter()
+            .filter(|def| def.place == crate::shortcuts::MenuPlace::View)
+    }
     impl crate::app_menu::MenuBar for Fake {
         fn set_texts(&self, texts: &crate::app_menu::MenuTexts) {
-            self.0.borrow_mut().push(texts.file.clone());
+            // 「ファイル」と「表示」、「表示」の中の項目。
+            let mut shown = vec![texts.file.clone(), texts.view.clone()];
+            for def in view_items() {
+                let text = texts.shortcuts.iter().find(|(id, _)| *id == def.id);
+                shown.push(text.unwrap().1.clone());
+            }
+            self.0.borrow_mut().push(shown);
         }
         fn set_scene(&mut self, _scene: crate::shortcuts::Scene) {}
     }
@@ -560,9 +571,20 @@ fn 画面の言語を変えると_メニューバーの文言も差し替える(
     app.app_menu = Some(Box::new(Fake(seen.clone())));
     app.set_language("en".to_owned());
     app.set_language("ja".to_owned());
-    let file = |ja| L10n::load(ja).t("menu_file");
-    assert_eq!(*seen.borrow(), [file(false), file(true)]);
-    assert_ne!(file(false), file(true));
+    let expected = |ja| -> Vec<String> {
+        let l = L10n::load(ja);
+        ["menu_file", "menu_view"]
+            .into_iter()
+            .chain(view_items().map(|def| def.text))
+            .map(|key| l.t(key))
+            .collect()
+    };
+    let (en, ja) = (expected(false), expected(true));
+    assert_eq!(*seen.borrow(), [en.clone(), ja.clone()]);
+    assert!(en.len() > 2);
+    for (en, ja) in en.iter().zip(&ja) {
+        assert_ne!(en, ja);
+    }
 }
 
 fn has_japanese(text: &str) -> bool {

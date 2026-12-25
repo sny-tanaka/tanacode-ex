@@ -320,7 +320,7 @@ fn perf_bench_conversation() {
                 arguments: Default::default(),
                 started_at: None,
                 finished_at: None,
-                judged: None,
+                judged: Vec::new(),
             }]));
         }
         let mut harness = harness(app);

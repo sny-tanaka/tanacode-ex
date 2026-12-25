@@ -193,6 +193,8 @@ const THUMB_CLOSE_INSET: f32 = tokens::SP_2;
 const THUMB_SAMPLE_BYTES: usize = 4096;
 /// 入力欄の上に積む所（ComposerTray）の高さの上限（画面の高さに対する割合）。
 const TRAY_MAX_SHARE: f32 = 0.6;
+/// 入力欄が高くて場所が残らないときも、積む所に残す高さ（送って読める 1 行ぶん）。
+const TRAY_MIN: f32 = tokens::ROW_LG;
 /// これより多くの文字を貼り付けると、本文に入れずにチップにする（tanacode・Claude Code の CLI と同じ境目）。
 const PASTE_CHIP_CHARS: usize = 800;
 /// 貼り付けがこの行数以上なら、チップにする（tanacode・Claude Code の CLI と同じ境目）。
@@ -265,22 +267,39 @@ impl Composer<'_> {
                         chips(ui, l, self.attachments, self.pastes);
                     ui.add_space(tokens::SP_8);
                 }
-                let response = ui.add(
-                    egui::TextEdit::multiline(text)
-                        .id(input_id)
-                        .lock_focus(keys.open)
-                        .hint_text(RichText::new(self.hint).color(theme::TEXT_SECONDARY))
-                        .font(FontId::proportional(CHAT_SIZE))
-                        .frame(Frame::new())
-                        .margin(Margin {
-                            left: 0,
-                            right: tokens::SP_4 as i8,
-                            top: 0,
-                            bottom: 0,
-                        })
-                        .desired_rows(self.place.min_rows())
-                        .desired_width(ui.available_width()),
-                );
+                let edit = egui::TextEdit::multiline(text)
+                    .id(input_id)
+                    .lock_focus(keys.open)
+                    .hint_text(
+                        RichText::new(self.hint)
+                            .line_height(Some(tokens::TextRole::Chat.line_height()))
+                            .color(theme::TEXT_SECONDARY),
+                    )
+                    .font(tokens::TextRole::Chat.font())
+                    .frame(Frame::new())
+                    .margin(Margin {
+                        left: 0,
+                        right: tokens::SP_4 as i8,
+                        top: 0,
+                        bottom: 0,
+                    })
+                    .desired_rows(self.place.min_rows())
+                    .desired_width(ui.available_width());
+                // 下書きが長いときは欄の中でスクロールさせ、上に積んだカードと下の道具を押し出さない。
+                let above = ui.cursor().top() - ui.max_rect().top() + tokens::SP_8;
+                let room = ui
+                    .data(|data| data.get_temp::<f32>(room_id(input_id)))
+                    .map_or(f32::INFINITY, |room| room - above - TOOLBAR_HEIGHT);
+                let limit = draft_height(room, self.place.min_rows());
+                let response = egui::ScrollArea::vertical()
+                    .id_salt(input_id.with("draft"))
+                    .max_height(limit)
+                    .min_scrolled_height(limit)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        prose::with_line_spacing(ui, tokens::TextRole::Chat, |ui| ui.add(edit))
+                    })
+                    .inner;
                 hold_suggestion_keys(ui, input_id, keys.open);
                 if response.has_focus() {
                     remember_focus(ui.ctx(), input_id);
@@ -295,6 +314,15 @@ impl Composer<'_> {
                 self.toolbar(ui, l, schedule_custom, &mut events);
             });
         let rect = frame.response.rect;
+        let before = ui.data_mut(|data| {
+            let before: Option<f32> = data.get_temp(height_id(input_id));
+            data.insert_temp(height_id(input_id), rect.height());
+            before
+        });
+        // 上に積む所の上限は、次のフレームでこの高さに合わせる。
+        if before != Some(rect.height()) {
+            ui.ctx().request_repaint();
+        }
         // 入力欄と送るボタンの上にトーストを重ねない。
         crate::toast::keep_out(ui.ctx(), rect);
         if busy {
@@ -858,8 +886,23 @@ pub(super) fn forget_thumbnails<'a>(
 /// 入力欄の上に積む所（答えを待つカード → 予約 → 行へのコメント → フォルダのチップ）。
 /// 間は `SP_8`。高さは画面の 60% までで、超えたら積んだ所だけをスクロールし、入力欄は動かしません。
 /// 何も積まなければ場所を取らず、積んだときだけ入力欄との間を `SP_8` 空けます。
-pub(super) fn tray<R>(ui: &mut Ui, id: impl egui::AsIdSalt, add: impl FnOnce(&mut Ui) -> R) -> R {
-    let limit = ui.ctx().content_rect().height() * TRAY_MAX_SHARE;
+///
+/// `column` は会話と入力欄で分け合う高さ、`input_id` は下に続く入力欄の ID です。低いウィンドウで入力欄が下に
+/// はみ出さないよう、入力欄の高さ（前のフレームで描いた高さ）を引いた残りも上限にします。
+/// 積んだ物の高さを引いた残りは、入力欄が使ってよい高さとして渡します（長い下書きは欄の中でスクロールする）。
+pub(super) fn tray<R>(
+    ui: &mut Ui,
+    id: impl egui::AsIdSalt,
+    input_id: egui::Id,
+    column: f32,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let input: f32 = ui
+        .data(|data| data.get_temp(height_id(input_id)))
+        .unwrap_or(0.0);
+    let room = column - input_frame().total_margin().sum().y - input - tokens::SP_8;
+    let share = ui.ctx().content_rect().height() * TRAY_MAX_SHARE;
+    let limit = share.min(room).max(TRAY_MIN);
     let output = egui::ScrollArea::vertical()
         .id_salt(id)
         // 下の枠の中では使える高さが前のフレームの高さになるので、溢れたときは上限まで取らせて切れないようにする。
@@ -870,10 +913,30 @@ pub(super) fn tray<R>(ui: &mut Ui, id: impl egui::AsIdSalt, add: impl FnOnce(&mu
             ui.spacing_mut().item_spacing.y = tokens::SP_8;
             add(ui)
         });
-    if output.content_size.y > 0.0 {
+    let mut stacked = output.content_size.y.min(share);
+    if stacked > 0.0 {
         ui.add_space(tokens::SP_8);
+        stacked += tokens::SP_8;
     }
+    let left = column - input_frame().total_margin().sum().y - stacked;
+    ui.data_mut(|data| data.insert_temp(room_id(input_id), left));
     output.inner
+}
+
+/// 入力欄の高さを覚える所の ID（`tray` が次のフレームで引く）。
+fn height_id(input_id: egui::Id) -> egui::Id {
+    input_id.with("height")
+}
+
+/// 入力欄が使ってよい高さを渡す所の ID（`tray` が書き、同じフレームの入力欄が読む）。
+fn room_id(input_id: egui::Id) -> egui::Id {
+    input_id.with("room")
+}
+
+/// 下書きを見せる高さの上限。`room` に収まる行数ぶんで、最小の行数は必ず見せます。
+fn draft_height(room: f32, min_rows: usize) -> f32 {
+    let line = tokens::TextRole::Chat.line_height();
+    (room / line).floor().max(min_rows as f32) * line
 }
 
 /// やることのトレイの見出しで、リストの名前に使ってよい幅の割合（数といまのカードを押し出さないため）。

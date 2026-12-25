@@ -2106,6 +2106,7 @@ fn cause_of_name(name: &str) -> Cause {
         "invalid_request" => Cause::Content,
         // 429・401・529 にあたる名前だけ。ほか（サーバーの失敗・権限・モデルの名前など）は、中身のせいのこともある。
         "rate_limit" | "authentication_failed" | "overloaded" => Cause::Elsewhere,
+        "server_error" | "billing_error" => Cause::LikelyElsewhere,
         _ => Cause::Unknown,
     }
 }
@@ -3018,7 +3019,12 @@ mod tests {
             ),
             ("overloaded", json!(529), "api_error", Cause::Elsewhere),
             ("overloaded", none.clone(), "api_error", Cause::Elsewhere),
-            ("server_error", json!(503), "api_error", Cause::Unknown),
+            (
+                "server_error",
+                json!(503),
+                "api_error",
+                Cause::LikelyElsewhere,
+            ),
             ("rate_limit", json!(429), "api_error", Cause::Elsewhere),
             ("model_not_found", json!(404), "api_error", Cause::Unknown),
             ("unknown", json!(400), "api_error", Cause::Content),
@@ -3029,8 +3035,18 @@ mod tests {
                 "api_error",
                 Cause::Elsewhere,
             ),
-            ("server_error", json!(500), "api_error", Cause::Unknown),
-            ("server_error", none.clone(), "api_error", Cause::Unknown),
+            (
+                "server_error",
+                json!(500),
+                "api_error",
+                Cause::LikelyElsewhere,
+            ),
+            (
+                "server_error",
+                none.clone(),
+                "api_error",
+                Cause::LikelyElsewhere,
+            ),
             (
                 "unknown",
                 none.clone(),

@@ -1211,7 +1211,8 @@ struct Agent {
     /// 前回、作業の途中でアプリが閉じた（落ちた）。入力欄の上に「続ける」を出す。新しく作業を始めるか、人が答えたら消し、
     /// それまでは保存のたびに「途中で止まった」として残す（答えないまま閉じても、次も出す）。
     resume_offer: bool,
-    /// ボタンで始めた最適化圧縮が失敗した。入力欄の上に「会話を消去して再開」を出す（保存しない。次の作業を始めたら消す）。
+    /// ボタンで始めた最適化圧縮が、原因を見分けられない失敗で終わった。入力欄の上に「もう一度圧縮」と「会話を消去して再開」を
+    /// 出す（保存しない。次の作業を始めたら消す）。
     reset_offer: bool,
     /// 今の（終わっていれば最後の）作業の印。始めるたびに替える（スマホからの中断が、押したときの作業だけに効くように）。
     run_id: String,
@@ -2138,8 +2139,8 @@ impl Agent {
                         NoticeKind::Compacted,
                     ),
                     compact::Event::NotUsed => (l.t("compact_not_used"), NoticeKind::Error),
-                    compact::Event::Failed { error, manual } => {
-                        self.reset_offer = manual;
+                    compact::Event::Failed { error, offer } => {
+                        self.reset_offer = offer;
                         (
                             l.t("compact_failed").replace("{error}", &error),
                             NoticeKind::Error,
@@ -20410,7 +20411,8 @@ impl TanacodeApp {
         }
     }
 
-    /// ボタンで始めた最適化圧縮が失敗したエージェントの入力欄の上に出す帯。会話を消す操作なので、押すと確認を開きます。
+    /// 原因を見分けられない失敗で圧縮できなかったエージェントの入力欄の上に出す帯（`Agent::reset_offer`）。会話を消す操作は
+    /// 控えめに並べ、押すと確認を開きます。
     fn reset_offer_banner(&mut self, ui: &mut Ui) {
         let agent = self.agent();
         if !agent.reset_offer || agent.busy || agent.archived {
@@ -20418,20 +20420,23 @@ impl TanacodeApp {
         }
         let key = agent.key.clone();
         let text = self.l.t("compact_reset_offer");
-        let keep = self.l.t("compact_reset_dismiss");
+        let retry = self.l.t("compact_retry");
         let reset = self.l.t("compact_reset_open");
         let clicked = status_ui::Banner::new(status_ui::BannerMark::Caution, &text)
             .edge(status_ui::BannerEdge::Top)
             .show(
                 ui,
                 &[
-                    status_ui::BannerAction::new(Icon::Close, &keep, ButtonTone::Normal),
-                    status_ui::BannerAction::new(Icon::Trash, &reset, ButtonTone::Danger),
+                    status_ui::BannerAction::new(Icon::Trash, &reset, ButtonTone::Quiet),
+                    status_ui::BannerAction::new(Icon::Compress, &retry, ButtonTone::Primary),
                 ],
             );
         match clicked {
-            Some(0) => self.agent_mut().reset_offer = false,
-            Some(1) => self.resetting = Some(key),
+            Some(0) => self.resetting = Some(key),
+            Some(1) => {
+                let now = ui.input(|input| input.time);
+                self.compact_now(now);
+            }
             _ => {}
         }
         self.reset_confirm(ui);
@@ -65741,18 +65746,18 @@ mod tests {
     }
 
     #[test]
-    fn 圧縮の失敗は_ボタンで始めたときだけ_会話を消去して再開する帯を出し_確認してから始める() {
+    fn 圧縮の失敗は_選んでもらうときだけ帯を出し_会話の消去は確認してから始める() {
         let dir = workspace();
         let mut app = ollama_app(dir.path());
-        let failed = |manual| {
+        let failed = |offer| {
             UiEvent::Compact(compact::Event::Failed {
                 error: "HTTP 400: x".to_owned(),
-                manual,
+                offer,
             })
         };
         let before = vec![Message::User("before".to_owned())];
         app.agent_mut().history.set(before);
-        // 返事のあとの自動の圧縮では、知らせの行だけを足す。
+        // 待てば直る失敗と自動の圧縮の失敗では、知らせの行だけを足す。
         app.agent_mut().busy = true;
         app.agent().tx.send(failed(false)).unwrap();
         app.agent().tx.send(UiEvent::Finished).unwrap();
@@ -65776,13 +65781,37 @@ mod tests {
         assert!(!harness.state().agent().busy);
         harness.get_by_label(&submit).click();
         harness.run_steps(3);
-        assert!(!harness.state().agent().reset_offer);
+        assert!(harness.state().agent().busy && !harness.state().agent().reset_offer);
         assert!(harness.state().resetting.is_none());
         let requested = harness.state().l.t("compact_reset_requested");
         assert!(
             harness
                 .state()
                 .agent()
+                .items
+                .iter()
+                .any(|item| matches!(item, ChatItem::Notice { text, .. } if *text == requested))
+        );
+    }
+
+    #[test]
+    fn 圧縮の失敗の帯から_もう一度圧縮できる() {
+        let dir = workspace();
+        let mut app = ollama_app(dir.path());
+        let before = vec![Message::User("before".to_owned())];
+        app.agent_mut().history.set(before);
+        app.agent_mut().reset_offer = true;
+        app.select_agent(0);
+        let retry = app.l.t("compact_retry");
+        let mut harness = harness(app);
+        harness.run_steps(3);
+        harness.get_by_label(&retry).click();
+        harness.run_steps(3);
+        let app = harness.state();
+        assert!(app.agent().busy && !app.agent().reset_offer && app.resetting.is_none());
+        let requested = app.l.t("compact_requested");
+        assert!(
+            app.agent()
                 .items
                 .iter()
                 .any(|item| matches!(item, ChatItem::Notice { text, .. } if *text == requested))

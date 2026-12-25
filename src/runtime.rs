@@ -1323,7 +1323,8 @@ async fn optimized_compact(
             // 返事は終わっているので、ターンは成功のまま、圧縮の失敗だけを知らせる。自動の圧縮は次のターンの終わりにやり直す。
             let _ = env.tx.send(UiEvent::Compact(CompactEvent::Failed {
                 error: error.to_string(),
-                manual: trigger == Trigger::Manual,
+                offer: trigger == Trigger::Manual
+                    && !provider::cause_of(&error).outside_conversation(),
             }));
             return Ok(false);
         }
@@ -20168,7 +20169,7 @@ sleep 30
         assert!(matches!(failed.events.last(), Some(UiEvent::Finished)));
         assert!(failed.events.iter().any(|event| matches!(
             event,
-            UiEvent::Compact(CompactEvent::Failed { manual: true, error }) if error.contains("見分けられない超過")
+            UiEvent::Compact(CompactEvent::Failed { offer: true, error }) if error.contains("見分けられない超過")
         )));
         assert!(
             final_history(&failed)[0]
@@ -20176,6 +20177,24 @@ sleep 30
                 .unwrap()
                 .contains("大事な前の依頼")
         );
+        // 待つかログインし直せば直る失敗では、会話を消す選択を出さない。
+        for status in [
+            "401 Unauthorized",
+            "429 Too Many Requests",
+            "503 Service Unavailable",
+        ] {
+            let failed = compact_run(
+                COMPACT_RUN,
+                Vec::new(),
+                status,
+                json!({ "message": "見分けられない超過" }),
+            )
+            .await;
+            assert!(failed.events.iter().any(|event| matches!(
+                event,
+                UiEvent::Compact(CompactEvent::Failed { offer: false, .. })
+            )));
+        }
         // 選んだあとは、仕上げを頼まずに再開の文だけを送る。
         let reset = compact_run(
             RESET_RUN,

@@ -198,7 +198,7 @@ impl Accumulator {
     fn push(&mut self, event: &Value) -> Result<Option<String>> {
         let error = &event["error"];
         if let Some(message) = error["message"].as_str().or_else(|| error.as_str()) {
-            return Err(super::failed_midway(context_full(error), message));
+            return Err(super::failed_midway(error, context_full(error), message));
         }
         let delta = &event["choices"][0]["delta"];
         if let Some(calls) = delta["tool_calls"].as_array() {

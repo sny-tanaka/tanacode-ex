@@ -4834,8 +4834,9 @@ fn screenshots_queue() {
     crop(name, area);
 }
 
-/// 最適化圧縮の失敗。`manual` はボタンで始めた圧縮か（偽なら、返事のあとの自動の圧縮）。
-fn failed_compaction(app: &mut TanacodeApp, manual: bool) {
+/// 最適化圧縮の失敗。`manual` はボタンで始めた圧縮か（偽なら、返事のあとの自動の圧縮）、`offer` は原因を見分けられず、
+/// どうするかを選んでもらうか。
+fn failed_compaction(app: &mut TanacodeApp, manual: bool, offer: bool) {
     let coder = coder_conversation(app);
     app.agents[coder].pending_permission = None;
     let tx = app.agents[coder].tx.clone();
@@ -4857,8 +4858,13 @@ fn failed_compaction(app: &mut TanacodeApp, manual: bool) {
         }));
     }
     events.push(compact::Event::Failed {
-        error: "HTTP 503: The server is overloaded. Please try again later.".to_owned(),
-        manual,
+        error: if offer {
+            "HTTP 400: Invalid request."
+        } else {
+            "HTTP 503: The server is overloaded. Please try again later."
+        }
+        .to_owned(),
+        offer,
     });
     for event in events {
         tx.send(UiEvent::Compact(event)).unwrap();
@@ -4867,14 +4873,15 @@ fn failed_compaction(app: &mut TanacodeApp, manual: bool) {
     app.handle_events(6.0);
 }
 
-/// 最適化圧縮の失敗: 返事のあとの失敗の 1 行・ボタンで始めたときの帯（列が狭いときも）・消去して再開する確認。
+/// 最適化圧縮の失敗: 返事のあとの失敗の 1 行・ボタンで始めて待てば直る失敗のとき（帯なし）・原因を見分けられない
+/// ときの帯（列が狭いときも）・消去して再開する確認。
 #[test]
 #[ignore]
 fn screenshots_compact_failed() {
     // 切り抜きは、`label` の文字の高さを中心にした 500 点四方（2 倍の画素で 1,000 ピクセル）まで。横は、確認なら文字の
     // 中心、ほかは会話の列の左端に合わせる。
     let take = |name: &str,
-                manual: bool,
+                (manual, offer): (bool, bool),
                 label: &str,
                 act: &dyn Fn(&mut Harness<'static, TanacodeApp>)| {
         if !wanted(name) {
@@ -4882,7 +4889,7 @@ fn screenshots_compact_failed() {
         }
         let (_dir, root) = sample_workspace();
         let mut app = sample_app(&root);
-        failed_compaction(&mut app, manual);
+        failed_compaction(&mut app, manual, offer);
         let label = app.l.t(label);
         let label = label.split('{').next().unwrap().to_owned();
         let mut h = harness(app);
@@ -4909,22 +4916,30 @@ fn screenshots_compact_failed() {
         h.get_by_label(&label).click();
         h.run_steps(3);
     };
-    take("10f-compact-failed-auto", false, "compact_failed", &|_| {});
+    let nothing = |_: &mut Harness<'static, TanacodeApp>| {};
     take(
-        "10g-compact-failed-offer",
-        true,
-        "compact_reset_open",
-        &|_| {},
+        "10f-compact-failed-auto",
+        (false, false),
+        "compact_failed",
+        &nothing,
     );
     take(
+        "10j-compact-failed-temporary",
+        (true, false),
+        "compact_failed",
+        &nothing,
+    );
+    let offered = "compact_reset_open";
+    take("10g-compact-failed-offer", (true, true), offered, &nothing);
+    take(
         "10h-compact-failed-offer-narrow",
-        true,
-        "compact_reset_open",
+        (true, true),
+        offered,
         &narrow_chat,
     );
     take(
         "10i-compact-reset-confirm",
-        true,
+        (true, true),
         "compact_reset_detail",
         &open,
     );

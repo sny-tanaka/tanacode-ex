@@ -404,7 +404,7 @@
   "compact_skipped": "The wrap-up could not run, so the memo is as it was before.",
   "compact_failed": "Optimized compaction failed (the conversation is unchanged): {error}",
   "compact_reset_offer": "Compaction failed",
-  "compact_reset_dismiss": "Dismiss",
+  "compact_retry": "Compact again",
   "compact_reset_open": "Clear and resume…",
   "compact_reset_title": "Clear the conversation and resume",
   "compact_reset_message": "@{name} will forget the conversation so far and resume with only what's in its memo.",

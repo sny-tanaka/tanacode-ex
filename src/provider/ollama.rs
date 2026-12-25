@@ -142,7 +142,11 @@ fn parse_chunk(line: &str, turn: &mut Turn, tx: &UiSender) -> Result<()> {
     }
     let value: Value = serde_json::from_str(line)?;
     if let Some(error) = value["error"].as_str() {
-        return Err(super::failed_midway(context_full(&value["error"]), error));
+        return Err(super::failed_midway(
+            &value["error"],
+            context_full(&value["error"]),
+            error,
+        ));
     }
     let message = &value["message"];
     // 考える型のモデルの考え（`message.thinking`）は画面にだけ出す（会話には残さない）。

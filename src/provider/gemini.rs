@@ -138,7 +138,11 @@ pub(super) async fn stream(
             images: Vec::new(),
         };
         if let Some(message) = event["error"]["message"].as_str() {
-            return Err(super::failed_midway(context_full(&event["error"]), message));
+            return Err(super::failed_midway(
+                &event["error"],
+                context_full(&event["error"]),
+                message,
+            ));
         }
         let finish_reason = event["candidates"][0]["finishReason"]
             .as_str()

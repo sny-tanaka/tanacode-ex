@@ -1161,6 +1161,9 @@ pub(super) fn cause_of_info(error: &Value) -> Cause {
         | "projectSpendLimitExceeded"
         | "organizationSpendLimitExceeded"
         | "gatewaySpendLimitExceeded" => Cause::Elsewhere,
+        "internalServerError" | "responseStreamDisconnected" | "responseTooManyFailedAttempts" => {
+            Cause::LikelyElsewhere
+        }
         _ => Cause::Unknown,
     }
 }
@@ -1356,7 +1359,7 @@ mod tests {
             (json!("modelNotFound"), Cause::Unknown),
             (json!("rateLimitExceeded"), Cause::Elsewhere),
             (json!("unauthorized"), Cause::Elsewhere),
-            (json!("internalServerError"), Cause::Unknown),
+            (json!("internalServerError"), Cause::LikelyElsewhere),
             (json!("brand_new"), Cause::Unknown),
             (Value::Null, Cause::Unknown),
             (

@@ -1601,12 +1601,30 @@ fn error_body(body: &str) -> Value {
     }
 }
 
-/// 応答の途中で届いた失敗。`context_full` は、コンテキストの超過とアダプターが見分けたか。
-fn failed_midway(context_full: bool, message: impl Into<String>) -> anyhow::Error {
+/// 応答の途中で届いた失敗。`error` は失敗の中身、`context_full` はコンテキストの超過とアダプターが見分けたか。
+/// ほかは `code`（HTTP の番号か名前）と `type` で見分けます。
+fn failed_midway(error: &Value, context_full: bool, message: impl Into<String>) -> anyhow::Error {
+    let status = error["code"]
+        .as_u64()
+        .and_then(|code| u16::try_from(code).ok());
+    let named = [&error["code"], &error["type"]].into_iter().any(|kind| {
+        matches!(
+            kind.as_str(),
+            Some(
+                "rate_limit_exceeded"
+                    | "insufficient_quota"
+                    | "server_error"
+                    | "overloaded_error"
+                    | "authentication_error"
+            )
+        )
+    });
     let cause = if context_full {
         Cause::ContextFull
+    } else if named {
+        Cause::LikelyElsewhere
     } else {
-        Cause::Unknown
+        status.map_or(Cause::Unknown, cause_of_status)
     };
     refused(cause, message)
 }
@@ -1656,17 +1674,21 @@ pub(crate) fn cause_of(error: &anyhow::Error) -> Cause {
         Some(error) if error.is_connect() || error.is_timeout() || error.is_request() => {
             Cause::Elsewhere
         }
+        // 応答の途中で切れた。
+        Some(error) if error.is_body() || error.is_decode() => Cause::LikelyElsewhere,
         _ => Cause::Unknown,
     }
 }
 
 /// HTTP の失敗の番号から見分けたわけ。中身に関わらないと言い切れるのは 401（キーの誤り）・429（混雑・利用枠）・
 /// 529（Claude の混雑）だけです。
+/// 402（支払い）・408 と 502〜504（サーバーの不調）は、見込みが高いだけなので `LikelyElsewhere`。
 /// ほかの番号は、画像を読めないモデルを 403・404・500 で断る接続先もあるので、見分けられないとします。
 fn cause_of_status(status: u16) -> Cause {
     match status {
         400 | 413 | 415 | 422 => Cause::Content,
         401 | 429 | 529 => Cause::Elsewhere,
+        402 | 408 | 502..=504 => Cause::LikelyElsewhere,
         _ => Cause::Unknown,
     }
 }
@@ -2124,10 +2146,10 @@ mod tests {
             (401, Cause::Elsewhere),
             (429, Cause::Elsewhere),
             (529, Cause::Elsewhere),
-            (402, Cause::Unknown),
+            (402, Cause::LikelyElsewhere),
             (403, Cause::Unknown),
             (404, Cause::Unknown),
-            (503, Cause::Unknown),
+            (503, Cause::LikelyElsewhere),
             (500, Cause::Unknown),
             (418, Cause::Unknown),
         ] {
@@ -2139,6 +2161,30 @@ mod tests {
             ["API_KEY_INVALID"]
         );
         assert_eq!(error_reasons("Bad Gateway").count(), 0);
+    }
+
+    #[test]
+    fn 応答の途中の失敗は_番号と名前で見分ける() {
+        use serde_json::json;
+        for (error, cause) in [
+            (json!({ "code": 429 }), Cause::Elsewhere),
+            (json!({ "code": 503 }), Cause::LikelyElsewhere),
+            (
+                json!({ "code": "rate_limit_exceeded" }),
+                Cause::LikelyElsewhere,
+            ),
+            (json!({ "type": "server_error" }), Cause::LikelyElsewhere),
+            (json!({ "message": "rate limit" }), Cause::Unknown),
+            (json!("rate limit"), Cause::Unknown),
+        ] {
+            assert_eq!(
+                cause_of(&failed_midway(&error, false, "x")),
+                cause,
+                "{error}"
+            );
+        }
+        let full = failed_midway(&Value::Null, true, "x");
+        assert_eq!(cause_of(&full), Cause::ContextFull);
     }
 
     #[test]

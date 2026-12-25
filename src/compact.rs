@@ -223,8 +223,9 @@ pub(crate) enum Event {
     Started(Trigger),
     /// 仕上げでメモが書き換わらなかったので、会話を消さなかった。
     NotUsed,
-    /// 仕上げが失敗したので、会話を消さなかった。`manual` は、ボタンで始めた圧縮か。
-    Failed { error: String, manual: bool },
+    /// 仕上げが失敗したので、会話を消さなかった。`offer` は、もう一度圧縮するか会話を消去して再開するかを選んでもらうか
+    /// （ボタンで始めた圧縮で、待つかログインし直せば直ると見分けられなかったとき）。
+    Failed { error: String, offer: bool },
     /// 会話を消して、メモから再開した。`before`・`after` は切り替えの前後のトークンの見積もり。
     Resumed {
         before: usize,

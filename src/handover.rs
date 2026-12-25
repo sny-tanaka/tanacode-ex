@@ -38,8 +38,18 @@ pub(crate) enum Cause {
     ContextFull,
     /// 中身に関わらないと分かる失敗（応答が無かった・401・429 と利用枠・529）。何度でも持ち越す。
     Elsewhere,
+    /// 中身に関わらない見込みが高いが、言い切れない（サーバーの不調・途中の切断・支払い）。会話を減らしても直らないとみなす。
+    /// 画像を読めないモデルを 5xx で断る接続先もあるので、控えの扱いは `Unknown` と同じ。
+    LikelyElsewhere,
     /// どちらか見分けられない（ほかの番号・わけの分からない失敗）。
     Unknown,
+}
+
+impl Cause {
+    /// 待つかログインし直せば直る見込みで、会話を減らしても直らない失敗か。
+    pub(crate) fn outside_conversation(self) -> bool {
+        matches!(self, Self::Elsewhere | Self::LikelyElsewhere)
+    }
 }
 
 /// 依頼の終わり方。
@@ -822,7 +832,7 @@ impl Handover {
             }
             // 文は会話に残す（次の依頼で、会話ごとか、会話の写しで渡る。写しから落ちたら `left_out`）。
             End::Failed(Cause::Content | Cause::ContextFull) => request = None,
-            End::Failed(Cause::Unknown) if lent => {
+            End::Failed(Cause::Unknown | Cause::LikelyElsewhere) if lent => {
                 for item in &mut left.items {
                     item.failures += 1;
                 }
@@ -832,7 +842,7 @@ impl Handover {
                 left.items = kept;
                 left.dropped = forget(history, &cut, dropped, &mut left.forgotten);
             }
-            End::Failed(Cause::Unknown) => {}
+            End::Failed(Cause::Unknown | Cause::LikelyElsewhere) => {}
         }
         if let Some(request) = request {
             left.items.push(request);

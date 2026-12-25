@@ -228,7 +228,7 @@ fn failure(event: &Value) -> anyhow::Error {
     let message = error["message"]
         .as_str()
         .unwrap_or("OpenAI API が応答を完了できませんでした。");
-    super::failed_midway(context_full(error), message)
+    super::failed_midway(error, context_full(error), message)
 }
 
 /// 頼みの本文。エフォートがあれば `reasoning.effort` に入れます（無ければモデルの既定）。
@@ -431,7 +431,10 @@ mod web_search_tests {
         // `code` がほかの物なら、文が似ていても超過としない。
         let other = json!({ "type": "error", "code": "rate_limit_exceeded",
             "message": "Your input exceeds the context window of this model." });
-        assert_eq!(crate::provider::cause_of(&failure(&other)), Cause::Unknown);
+        assert_eq!(
+            crate::provider::cause_of(&failure(&other)),
+            Cause::LikelyElsewhere
+        );
     }
 
     #[test]

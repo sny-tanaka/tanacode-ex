@@ -21,6 +21,7 @@ mod codex_mcp;
 mod codex_tools;
 pub(crate) use codex_mcp::{CodexServer, servers as codex_mcp_servers};
 mod gemini;
+pub(crate) mod http;
 mod local_server;
 mod mcp_server;
 mod ollama;

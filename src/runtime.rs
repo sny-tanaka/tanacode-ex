@@ -20,7 +20,7 @@ use crate::{
     tools::{self, ToolKind, ToolResult},
 };
 use anyhow::{Result, anyhow};
-use futures_util::{StreamExt, stream::FuturesUnordered};
+use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use serde_json::{Value, json};
 use std::time::Duration;
 use std::{
@@ -31,8 +31,8 @@ use tokio::sync::watch;
 
 /// 画面へ出来事を送る送り口。送ったら画面を起こします（`crate::wake`）。
 pub(crate) type UiSender = crate::wake::WakeSender<UiEvent>;
-use crate::handover::End;
 pub(crate) use crate::handover::{Carried, Handover, Left, PostsRead, Undelivered};
+use crate::handover::{Cause, End};
 
 /// 1 回の依頼で、モデルの応答とツールの実行を繰り返す回数の上限。暴走を止めるためのもの。
 pub(crate) const MAX_STEPS: usize = 200;
@@ -834,6 +834,13 @@ pub(crate) async fn run_session(
             )
             .await
         };
+        // panic しても失敗として終える（このタスクごと落ちると終了の知らせが画面に届かず、作業中のまま戻らない）。
+        let run = async {
+            std::panic::AssertUnwindSafe(run)
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|panic| Err(panicked(panic.as_ref())))
+        };
         tokio::pin!(run);
         let mut forced = cancel.clone();
         // ターンの途中で手放すとき（人が止めた・区切りで止める）、立ち上げたままの CLI の依頼なら、CLI の中で止めて
@@ -943,6 +950,19 @@ pub(crate) async fn run_session(
     let _ = env.tx.send(UiEvent::History(history));
     let _ = env.tx.send(UiEvent::ProviderSession(session));
     let _ = env.tx.send(event);
+}
+
+/// 依頼の途中の panic を、画面に出す失敗にします。
+fn panicked(panic: &(dyn std::any::Any + Send)) -> anyhow::Error {
+    let detail = panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or_default();
+    anyhow!(
+        crate::locale::text("run_panicked")
+            .replace("{detail}", &crate::tools::truncate_chars(detail, 300))
+    )
 }
 
 /// 途中で止めた依頼のあとも続ける、Provider 側の会話。最適化圧縮の仕上げの途中なら、こちらの会話と合わないので残さない。
@@ -1273,6 +1293,7 @@ async fn optimized_compact(
         .then(|| crate::compact::stopped_at(history));
     let before = compact.tokens(history);
     let revision = store.revision();
+    let length = history.len();
     history.push(Message::User(crate::compact::handoff_text(
         trigger,
         channel_memo(env).is_some(),
@@ -1284,8 +1305,16 @@ async fn optimized_compact(
     compact
         .handoff
         .store(false, std::sync::atomic::Ordering::Relaxed);
-    // 仕上げが失敗した（多くはコンテキストがいっぱい）なら、会話はもう続けられないので、メモが古いかもしれないと書き添えて切り替える。
-    let skipped = wrapped.is_err();
+    let skipped = match wrapped {
+        Ok(_) => false,
+        // この会話はもう続けられないので、メモが古いかもしれないと書き添えて切り替える。
+        Err(error) if conversation_rejected(&error) => true,
+        // 混雑・利用枠・回線の切断などでは会話を捨てない。仕上げのやり取りだけを外し、圧縮は次のターンの終わりにやり直す。
+        Err(error) => {
+            history.truncate(length);
+            return Err(error);
+        }
+    };
     if !skipped && store.revision() == revision {
         let _ = env.tx.send(UiEvent::Compact(CompactEvent::NotUsed));
         return Ok(false);
@@ -1317,6 +1346,13 @@ async fn optimized_compact(
         run_agent(env, connection, model, history, &[], Some(session_id)).await?;
     }
     Ok(true)
+}
+
+/// 会話の中身（多くはコンテキストの超過）のせいで断られ、同じ会話を送り直しても続けられない失敗か。
+fn conversation_rejected(error: &anyhow::Error) -> bool {
+    crate::usage_limit::hit_of(error).is_none()
+        && (provider::cause_of(error) == Cause::Content
+            || crate::context_window::exceeded(&format!("{error:#}")))
 }
 
 /// 途中で止まった会話を、どの Provider にも送り直せる形に整えます。
@@ -3470,6 +3506,11 @@ async fn prepare_mcp(env: &AgentEnv, agent: &str) -> String {
         }
     }
     failures.extend(codex_failure);
+    for server in env.mcp.given_up() {
+        failures.push(format!(
+            "{server}: it kept stopping, so tanacode-ex no longer restarts it. The user can reconnect it in the MCP settings."
+        ));
+    }
     for (name, problem) in env.mcp.codex_problems() {
         failures.push(format!("{name}: {problem}"));
     }
@@ -3859,7 +3900,12 @@ async fn signed_out(env: &AgentEnv, client: &Arc<mcp::Client>, server: &str) -> 
 
 /// MCP のツールを、確認してから実行します。
 async fn call_mcp(env: &AgentEnv, agent: &str, call: &ToolCall) -> Option<ToolResult> {
-    let (tool, client) = env.mcp.find(&call.name)?;
+    let Some((tool, client)) = env.mcp.find(&call.name) else {
+        let server = env.mcp.stopped_server_of(&call.name)?;
+        return Some(ToolResult::error(format!(
+            "The MCP server \"{server}\" stopped, so its tools cannot be used in this turn. tanacode-ex tries to start it again on the next request."
+        )));
+    };
     let detail = PermissionDetail::McpTool {
         server: tool.server.clone(),
         tool: tool.tool.clone(),
@@ -8687,9 +8733,9 @@ mod tests {
 n=$(wc -l < "$dir/runs.txt" | tr -d ' ')
 cp "$dir/stdin.txt" "$dir/stdin-$n.txt"
 init sess-1
-# 圧縮のボタン: 仕上げのターン（続きからと、写しから）を失敗させると、メモの再開の文に置き換わる。
+# 圧縮のボタン: 仕上げのターン（続きからと、写しから）をコンテキストの超過で失敗させると、メモの再開の文に置き換わる。
 if [ -f "$dir/manual" ] && [ "$n" -le 2 ]; then
-  emit '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["no"],"session_id":"sess-1"}'
+  emit '{"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"prompt_too_long","errors":["no"],"session_id":"sess-1"}'
   exit 0
 fi
 emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。","session_id":"sess-1"}'
@@ -19750,5 +19796,294 @@ sleep 30
         ));
         assert!(result.is_error);
         assert!(result.content.contains("使用が許可されていないツール"));
+    }
+
+    const LONG_LIMITS: provider::http::Limits = provider::http::Limits {
+        connect: std::time::Duration::from_secs(10),
+        silence: std::time::Duration::from_secs(60),
+    };
+
+    /// 依頼を動かし、確認には許可で答えながら、セッションのタスクが終わるまでイベントを集める。
+    /// アプリと同じく送信側のコピー（`keep`）を持ち続ける（タスクが落ちても受信側は閉じない）。
+    async fn run_to_end(
+        workspace: &Path,
+        base_url: String,
+        limits: provider::http::Limits,
+        setup: impl FnOnce(&mut AgentEnv),
+    ) -> Vec<UiEvent> {
+        let (tx, rx) = crate::wake::channel();
+        let _keep = tx.clone();
+        let mut env = drive_env(workspace, tx);
+        setup(&mut env);
+        let (_handle, token) = cancel_pair();
+        let session = tokio::spawn(provider::http::TEST_LIMITS.scope(
+            limits,
+            run_session(
+                env,
+                Connection {
+                    base_url: Some(base_url),
+                    ..api_connection(ProviderKind::Compatible)
+                },
+                "example-model".to_owned(),
+                Request::Prompt("ワークフローを動かして".to_owned()),
+                Vec::new(),
+                None,
+                token,
+            ),
+        ));
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut events = Vec::new();
+        while !session.is_finished() && std::time::Instant::now() < until {
+            while let Ok(event) = rx.try_recv() {
+                match event {
+                    UiEvent::Permission(request) => {
+                        let _ = request.answer.send(PermissionAnswer::Allow);
+                    }
+                    other => events.push(other),
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(session.is_finished(), "依頼が終わらない");
+        session.await.expect("依頼のタスクが panic した");
+        events.extend(rx.try_iter());
+        events
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ワークフローの子の返事で_json_が途切れていても_依頼は最後まで進む() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = "export const meta = { name: 'p1', description: 'd' };\nreturn await agent('JSON で', { schema: { type: 'object', properties: { n: { type: 'number' } } } });";
+        let broken = || text_reply("余分な } を消しました。結果: {\"n\": 1");
+        let (base_url, _requests) = fake_endpoint(vec![
+            call_reply(
+                "call-1",
+                crate::workflow::RUN_TOOL,
+                json!({ "script": script }),
+            ),
+            broken(),
+            broken(),
+            broken(),
+            broken(),
+        ])
+        .await;
+        // 応答が尽きたあとの依頼は、無応答の上限で終わる。
+        let limits = provider::http::Limits {
+            silence: std::time::Duration::from_secs(2),
+            ..LONG_LIMITS
+        };
+        let events = run_to_end(dir.path(), base_url, limits, |_| {}).await;
+        assert!(matches!(
+            events.last(),
+            Some(UiEvent::Finished | UiEvent::Failed(_))
+        ));
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            UiEvent::Failed(message) if message.contains("byte range")
+        )));
+    }
+
+    struct PanickingJudge;
+
+    impl crate::judge::JudgeAsk for PanickingJudge {
+        fn ask<'a>(&'a self, _system: &'a str, _user: &'a str) -> crate::judge::Asking<'a> {
+            panic!("テストの panic")
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn 依頼の途中で_panic_しても_会話を整えて失敗で終わる() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base_url, _requests) = fake_endpoint(vec![call_reply(
+            "call-1",
+            "run_command",
+            json!({ "command": "touch pushed.txt" }),
+        )])
+        .await;
+        let events = run_to_end(dir.path(), base_url, LONG_LIMITS, |env| {
+            env.judge = crate::judge::JudgeSeat {
+                asker: Some(Arc::new(PanickingJudge)),
+                timeout: std::time::Duration::from_secs(10),
+            };
+        })
+        .await;
+        assert!(
+            matches!(events.last(), Some(UiEvent::Failed(message)) if message.contains("テストの panic"))
+        );
+        let history = events
+            .iter()
+            .find_map(|event| match event {
+                UiEvent::History(history) => Some(history),
+                _ => None,
+            })
+            .expect("会話が届かない");
+        // 実行できなかったツールの呼び出しにも結果があり、次の依頼で送り直せる。
+        assert!(!unanswered_tool_use(history));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn 応答を返さない接続先への依頼は_無応答の上限で失敗して終わる() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base_url, requests) = fake_endpoint(Vec::new()).await;
+        let limits = provider::http::Limits {
+            silence: std::time::Duration::from_millis(500),
+            ..LONG_LIMITS
+        };
+        let events = run_to_end(dir.path(), base_url, limits, |_| {}).await;
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert!(matches!(
+            events.last(),
+            Some(UiEvent::Failed(message)) if *message == crate::locale::text("api_no_response")
+        ));
+    }
+
+    /// 決めた応答を順に返し、尽きたら決めた失敗を返す接続先。
+    async fn endpoint_then_error(
+        replies: Vec<Vec<Value>>,
+        status: &'static str,
+        message: &'static str,
+    ) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut replies = replies.into_iter();
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buffer = Vec::new();
+                let get = loop {
+                    let mut chunk = [0_u8; 4096];
+                    let Ok(read) = socket.read(&mut chunk).await else {
+                        break true;
+                    };
+                    if read == 0 {
+                        break true;
+                    }
+                    buffer.extend_from_slice(&chunk[..read]);
+                    let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n")
+                    else {
+                        continue;
+                    };
+                    let head = String::from_utf8_lossy(&buffer[..end]).to_lowercase();
+                    let length: usize = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|value| value.trim().parse().ok())
+                        .unwrap_or(0);
+                    if buffer.len() >= end + 4 + length {
+                        break head.starts_with("get ");
+                    }
+                };
+                let response = if get {
+                    "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                        .to_owned()
+                } else if let Some(events) = replies.next() {
+                    let mut payload = String::new();
+                    for event in events {
+                        payload.push_str(&format!("data: {event}\n\n"));
+                    }
+                    payload.push_str("data: [DONE]\n\n");
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    )
+                } else {
+                    let body = json!({ "error": { "message": message } }).to_string();
+                    format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        base_url
+    }
+
+    /// 1 回目の依頼にだけ応答し、最適化圧縮の仕上げは決めた失敗で断る接続先で、自動の圧縮まで動かします。
+    async fn compact_with_failure(status: &'static str, message: &'static str) -> Outcome {
+        let dir = tempfile::tempdir().unwrap();
+        let base_url = endpoint_then_error(vec![text_reply("はい。")], status, message).await;
+        let earlier = vec![
+            Message::User("大事な前の依頼".repeat(1_000)),
+            Message::Assistant {
+                content: "前の返事".to_owned(),
+                calls: Vec::new(),
+            },
+        ];
+        let run = Run {
+            connection: Connection {
+                base_url: Some(base_url),
+                context_fixed: Some(2_000),
+                ..api_connection(ProviderKind::Compatible)
+            },
+            model: "example-model",
+            prompt: "次の依頼",
+            history: earlier,
+            provider_session: None,
+            remote: false,
+            images: Vec::new(),
+        };
+        drive_run_setup(
+            dir.path(),
+            run,
+            |_| PermissionAnswer::Allow,
+            Cancel::Never,
+            |env| {
+                env.memo = Some((crate::memo::MemoStore::memory(), "me".to_owned()));
+                env.compact = Some(crate::compact::Compaction::new(crate::compact::Config {
+                    window: 2_000,
+                    auto_percent: 50,
+                }));
+            },
+        )
+        .await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn 自動圧縮の仕上げが一時的な失敗で終わったら_会話を残す() {
+        for (status, message) in [
+            ("503 Service Unavailable", "overloaded, try again later"),
+            ("429 Too Many Requests", "rate limit reached"),
+        ] {
+            let outcome = compact_with_failure(status, message).await;
+            assert!(!outcome.events.iter().any(|event| matches!(
+                event,
+                UiEvent::Compact(crate::compact::Event::Resumed { .. })
+            )));
+            assert!(matches!(
+                outcome.events.last(),
+                Some(UiEvent::Failed(error)) if error.contains(message)
+            ));
+            let history = final_history(&outcome);
+            let texts: Vec<&str> = history.iter().filter_map(Message::user_text).collect();
+            assert!(texts.iter().any(|text| text.contains("大事な前の依頼")));
+            assert!(texts.iter().any(|text| text.contains("次の依頼")));
+            // 仕上げの依頼は残さない。
+            assert!(
+                !texts
+                    .iter()
+                    .any(|text| text.contains("tanacode-compact-handoff"))
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn 自動圧縮の仕上げがコンテキストの超過で断られたら_メモから再開する() {
+        for (status, message) in [
+            ("400 Bad Request", "too many tokens"),
+            (
+                "500 Internal Server Error",
+                "Your input exceeds the context window of this model.",
+            ),
+        ] {
+            let outcome = compact_with_failure(status, message).await;
+            assert!(outcome.events.iter().any(|event| matches!(
+                event,
+                UiEvent::Compact(crate::compact::Event::Resumed { skipped: true, .. })
+            )));
+        }
     }
 }

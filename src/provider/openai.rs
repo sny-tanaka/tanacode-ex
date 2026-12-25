@@ -1,17 +1,18 @@
-use super::{IMAGE_GENERATION, ensure_success, sse::parse};
+use super::{IMAGE_GENERATION, ensure_success, http, sse::parse};
 use crate::runtime::UiSender;
 use crate::runtime::{Handover, Message, ToolCall, Turn, UiEvent};
 use anyhow::{Result, anyhow};
-use reqwest::Client;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
 pub(super) async fn list_models(key: &str) -> Result<Vec<String>> {
-    let response = Client::new()
+    let response = http::client()?
         .get("https://api.openai.com/v1/models")
         .bearer_auth(key)
+        .timeout(http::LOOKUP_TIMEOUT)
         .send()
-        .await?;
+        .await
+        .map_err(http::failed)?;
     let body: Value = ensure_success(response).await?.json().await?;
     Ok(body["data"]
         .as_array()
@@ -236,7 +237,7 @@ pub(super) async fn stream(
     (tools, search_fallback): (&[Value], Option<&Value>),
     (tx, handover): (&UiSender, &Handover),
 ) -> Result<Turn> {
-    let client = Client::new();
+    let client = http::client()?;
     let mut input = history_openai(history);
     crate::attachment::attach_openai_responses(&mut input, images);
     // OpenAI の Web 検索と画像の生成を足して頼みます。モデルが受け付けないときは、そのツールを外して頼み直します。
@@ -254,7 +255,8 @@ pub(super) async fn stream(
             .bearer_auth(key)
             .json(&request_body((model, effort), system, &input, &tool_list))
             .send()
-            .await?;
+            .await
+            .map_err(http::failed)?;
         match ensure_success(response).await {
             Ok(response) => break response,
             Err(error) => match refused_builtin(&error.to_string(), search, image) {
@@ -313,6 +315,7 @@ pub(super) async fn stream(
             return Err(anyhow!(
                 event["error"]["message"]
                     .as_str()
+                    .or_else(|| event["response"]["error"]["message"].as_str())
                     .unwrap_or("OpenAI API が応答を完了できませんでした。")
                     .to_owned()
             ));

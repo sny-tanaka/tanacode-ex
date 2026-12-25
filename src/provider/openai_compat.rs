@@ -3,7 +3,7 @@
 //! 接続先の URL を変えるだけで、この形式に対応した各社のサービス（OpenRouter・xAI・Mistral・
 //! DeepSeek・Groq など）や、手元のサーバー（LM Studio・llama.cpp・vLLM など）につなげます。
 
-use super::{ensure_success, sse::parse};
+use super::{ensure_success, http, sse::parse};
 use crate::runtime::UiSender;
 use crate::runtime::{Handover, Message, ToolCall, Turn, UiEvent};
 use anyhow::{Result, anyhow};
@@ -27,13 +27,15 @@ fn request(
 
 pub(super) async fn list_models(base_url: &str, key: Option<&str>) -> Result<Vec<String>> {
     let response = request(
-        &Client::new(),
+        &http::client()?,
         reqwest::Method::GET,
         format!("{base_url}/models"),
         key,
     )
+    .timeout(http::LOOKUP_TIMEOUT)
     .send()
-    .await?;
+    .await
+    .map_err(http::failed)?;
     let body: Value = ensure_success(response).await?.json().await?;
     let mut models: Vec<String> = body["data"]
         .as_array()
@@ -53,13 +55,15 @@ pub(super) async fn context_length(
     model: &str,
 ) -> Result<Option<usize>> {
     let response = request(
-        &Client::new(),
+        &http::client()?,
         reqwest::Method::GET,
         format!("{base_url}/models"),
         key,
     )
+    .timeout(http::LOOKUP_TIMEOUT)
     .send()
-    .await?;
+    .await
+    .map_err(http::failed)?;
     let body: Value = ensure_success(response).await?.json().await?;
     Ok(context_length_of(&body, model))
 }
@@ -223,14 +227,15 @@ pub(super) async fn stream(
         body["reasoning_effort"] = json!(effort);
     }
     let response = request(
-        &Client::new(),
+        &http::client()?,
         reqwest::Method::POST,
         format!("{base_url}/chat/completions"),
         key,
     )
     .json(&body)
     .send()
-    .await?;
+    .await
+    .map_err(http::failed)?;
     let response = ensure_success(response).await?;
     handover.accepted(history);
     let mut accumulator = Accumulator::default();

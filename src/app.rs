@@ -2157,7 +2157,10 @@ impl Agent {
             UiEvent::ProviderSession(agent) => self.provider_session = agent,
             // 会話 ID の控えは、データベースを持つ `TanacodeApp` が受け取る（`record_provider_conversation`）。
             UiEvent::ProviderConversation { .. } => {}
-            UiEvent::Finished => self.finish_run(now),
+            UiEvent::Finished => {
+                self.finish_run(now);
+                self.desk.turn_ended();
+            }
             UiEvent::Cancelled => {
                 self.finish_run(now);
                 // マスターの作業を中止したら、答えを待っているメンバーの確認を人に出す。
@@ -5534,6 +5537,8 @@ impl TanacodeApp {
         self.agents[master].answering_member = false;
         // 始められなかった（接続が無いなど）なら、マスターは止まっている。
         if self.agents[master].busy {
+            // 聞く側が結果を受け取る前にターンが終わっても、渡した確認として片付けられるようにする。
+            desk.mark_delivered(id);
             Ok(())
         } else {
             Err(Unavailable::Stopped)
@@ -33640,6 +33645,7 @@ fn master_note_text(note: &crate::master_ask::MasterNote, l: &L10n) -> String {
                 Fallback::MasterArchived => "master_note_archived",
                 Fallback::OwnRequest => "master_note_own",
                 Fallback::MasterReplaced => "master_note_replaced",
+                Fallback::Unanswered => "master_note_unanswered",
             })
             // 待つ長さの正本は `master_ask::ASK_TIMEOUT`。
             .replace(
@@ -65590,6 +65596,25 @@ mod tests {
     }
 
     #[test]
+    fn マスターが回答せずにターンを終えたら_渡した確認だけを人に出す() {
+        use crate::master_ask::Fallback;
+        let dir = workspace();
+        let mut app = empty_app(false, dir.path());
+        let desk = app.agents[0].desk.clone();
+        let mut given = desk.place_for_test("given");
+        let _next = desk.place_undelivered_for_test("next");
+        app.agents[0].busy = true;
+        app.agents[0].tx.send(UiEvent::Finished).unwrap();
+        app.handle_events(1.0);
+        assert_eq!(given.try_recv(), Ok(Err(Fallback::Unanswered)));
+        // まだ渡していない確認は、このあと手の空いたマスターに届く。
+        assert!(desk.is_waiting("next"));
+        desk.mark_delivered("next");
+        desk.turn_ended();
+        assert!(!desk.is_waiting("next"));
+    }
+
+    #[test]
     fn マスターが人に回した理由は確認のカードの説明に添える() {
         use crate::master_ask::{Fallback, MasterNote};
         let l = L10n::load(true);
@@ -65609,6 +65634,10 @@ mod tests {
             (
                 MasterNote::Fallback(Fallback::MasterArchived),
                 "master_note_archived",
+            ),
+            (
+                MasterNote::Fallback(Fallback::Unanswered),
+                "master_note_unanswered",
             ),
         ] {
             let mut agent = Agent::new(1, "alice".to_owned(), None);

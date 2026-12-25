@@ -1,19 +1,20 @@
-use super::ensure_success;
+use super::{ensure_success, http};
 use crate::runtime::UiSender;
 use crate::runtime::{Handover, Message, ToolCall, Turn, UiEvent};
 use anyhow::{Result, anyhow};
 use futures_util::StreamExt;
-use reqwest::Client;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 pub(super) const OLLAMA_URL: &str = "http://127.0.0.1:11434";
 
 pub(super) async fn list_models() -> Result<Vec<String>> {
-    let response = Client::new()
+    let response = http::client()?
         .get(format!("{OLLAMA_URL}/api/tags"))
+        .timeout(http::LOOKUP_TIMEOUT)
         .send()
-        .await?;
+        .await
+        .map_err(http::failed)?;
     let body: Value = ensure_success(response).await?.json().await?;
     Ok(body["models"]
         .as_array()
@@ -25,11 +26,13 @@ pub(super) async fn list_models() -> Result<Vec<String>> {
 
 /// モデルのコンテキストの大きさ（`/api/show` の `model_info` の `<アーキテクチャ>.context_length`）。
 pub(super) async fn context_length(model: &str) -> Result<Option<usize>> {
-    let response = Client::new()
+    let response = http::client()?
         .post(format!("{OLLAMA_URL}/api/show"))
         .json(&json!({"model": model}))
+        .timeout(http::LOOKUP_TIMEOUT)
         .send()
-        .await?;
+        .await
+        .map_err(http::failed)?;
     let body: Value = ensure_success(response).await?.json().await?;
     Ok(context_length_of(&body))
 }
@@ -62,7 +65,7 @@ pub(super) async fn stream(
     tools: &[Value],
     (tx, handover): (&UiSender, &Handover),
 ) -> Result<Turn> {
-    let client = Client::new();
+    let client = http::client()?;
     let mut messages = vec![json!({"role":"system","content":system})];
     // Ollama は PDF を読めないので、PDF はページの画像で受け取る。添えた物は、どのツールの結果にも、その場所で毎回添える。
     let accepts = super::tool_files(crate::ProviderKind::Ollama);
@@ -98,7 +101,8 @@ pub(super) async fn stream(
         .post(format!("{OLLAMA_URL}/api/chat"))
         .json(&body)
         .send()
-        .await?;
+        .await
+        .map_err(http::failed)?;
     let mut stream = ensure_success(response).await?.bytes_stream();
     handover.accepted(history);
     let mut pending = Vec::<u8>::new();
@@ -108,7 +112,7 @@ pub(super) async fn stream(
         images: Vec::new(),
     };
     while let Some(bytes) = stream.next().await {
-        pending.extend_from_slice(&bytes?);
+        pending.extend_from_slice(&bytes.map_err(http::failed)?);
         while let Some(pos) = pending.iter().position(|byte| *byte == b'\n') {
             let line = String::from_utf8(pending[..pos].to_vec())?;
             pending.drain(..=pos);

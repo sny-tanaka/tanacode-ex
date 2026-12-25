@@ -1,18 +1,19 @@
-use super::{ensure_success, sse::parse};
+use super::{ensure_success, http, sse::parse};
 use crate::attachment::ToolFile;
 use crate::runtime::UiSender;
 use crate::runtime::{Handover, Message, ToolCall, Turn, UiEvent};
 use anyhow::{Result, anyhow};
-use reqwest::Client;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 pub(super) async fn list_models(key: &str) -> Result<Vec<String>> {
-    let response = Client::new()
+    let response = http::client()?
         .get("https://generativelanguage.googleapis.com/v1beta/models")
         .header("x-goog-api-key", key)
+        .timeout(http::LOOKUP_TIMEOUT)
         .send()
-        .await?;
+        .await
+        .map_err(http::failed)?;
     let body: Value = ensure_success(response).await?.json().await?;
     Ok(body["models"]
         .as_array()
@@ -34,13 +35,15 @@ pub(super) async fn context_length(key: &str, model: &str) -> Result<Option<usiz
     } else {
         format!("models/{model}")
     };
-    let response = Client::new()
+    let response = http::client()?
         .get(format!(
             "https://generativelanguage.googleapis.com/v1beta/{name}"
         ))
         .header("x-goog-api-key", key)
+        .timeout(http::LOOKUP_TIMEOUT)
         .send()
-        .await?;
+        .await
+        .map_err(http::failed)?;
     let body: Value = ensure_success(response).await?.json().await?;
     Ok(body["inputTokenLimit"]
         .as_u64()
@@ -102,12 +105,13 @@ pub(super) async fn stream(
             with_google_search(&mut body);
         }
         with_thinking_level(&mut body, effort);
-        let response = Client::new()
+        let response = http::client()?
             .post(&url)
             .header("x-goog-api-key", key)
             .json(&body)
             .send()
-            .await?;
+            .await
+            .map_err(http::failed)?;
         match ensure_success(response).await {
             Ok(response) => break response,
             Err(error) if search && rejects_search(&error.to_string()) => search = false,

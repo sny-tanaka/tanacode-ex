@@ -2584,8 +2584,8 @@ pub(super) fn tool_card(
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked();
             }
-            // 判定役が許した呼び出しは、見出しの下に小さく理由を添える（閉じていても出す）。
-            if let Some(reason) = &row.judge_allowed {
+            // 判定役かチャンネルマスターが人の代わりに答えた呼び出しは、見出しの下に小さく理由を添える（閉じていても出す）。
+            if let Some(judged) = &row.judge_allowed {
                 Frame::new()
                     .inner_margin(Margin {
                         left: tokens::SP_12 as i8,
@@ -2598,7 +2598,7 @@ pub(super) fn tool_card(
                         ui.add(
                             text(
                                 TextRole::Caption,
-                                judge_allowed_text(l, reason),
+                                judged_text(l, judged),
                                 theme::TEXT_SECONDARY,
                             )
                             .truncate(),
@@ -2702,11 +2702,21 @@ fn tool_status_width(ui: &Ui, l: &L10n, row: &ToolRow, has_detail: bool, now: f6
 /// ツールの行に添える判定役の理由の長さの上限（字。越えたら「…」で切る。決めた値）。
 const JUDGE_REASON_MAX_CHARS: usize = 120;
 
-/// ツールの行に添える、判定役が許したことの 1 行（「判定役が許可: 理由」）。理由は描くときに 1 行にそろえ（改行・
+/// ツールの行に添える、人の代わりに答えたことの 1 行（「チャンネルマスターが許可: 理由」）。理由は描くときに 1 行にそろえ（改行・
 /// 空白の続きを 1 つの空白に）、[`JUDGE_REASON_MAX_CHARS`] 字で切る（覚えた理由は変えない）。
-pub(super) fn judge_allowed_text(l: &L10n, reason: &str) -> String {
-    let line = reason.split_whitespace().collect::<Vec<_>>().join(" ");
-    l.t("judge_allowed_tool").replace(
+pub(super) fn judged_text(l: &L10n, judged: &crate::store::Judged) -> String {
+    use crate::store::JudgedBy;
+    let key = match judged.by {
+        JudgedBy::Judge => "judge_allowed_tool",
+        JudgedBy::Master => "master_allowed_tool",
+        JudgedBy::MasterAnswer => "master_answered_tool",
+    };
+    let line = judged
+        .reason
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    l.t(key).replace(
         "{reason}",
         &crate::tools::truncate_chars(&line, JUDGE_REASON_MAX_CHARS),
     )
@@ -2987,7 +2997,7 @@ impl EventRow<'_> {
 }
 
 /// チャンネルでの出来事（EventRow の表）。種類から印と文を決めます。
-// 外れた・作業を終えた・子エージェント・利用枠の上限は、起きた時刻をチャンネルに保存していないので、まだ出す所が無い。
+// 外れた・作業を終えた・子エージェントは、起きた時刻をチャンネルに保存していないので、まだ出す所が無い。
 // 保存の形（チャンネルの出来事の記録）を足したら出す。
 #[allow(dead_code)]
 pub(super) enum ChannelEvent<'a> {
@@ -3007,8 +3017,13 @@ pub(super) enum ChannelEvent<'a> {
     Delegated { name: &'a str },
     /// 投稿せずに終えた。
     Quiet { name: &'a str },
-    /// 利用枠の上限に来た。
-    UsageLimit { name: &'a str },
+    /// エラーで停止した。
+    Failed { name: &'a str },
+    /// 利用枠の上限で停止した。`resume` は自動で再開する時刻（表示する形）。
+    UsageLimit {
+        name: &'a str,
+        resume: Option<String>,
+    },
     /// チャンネルをアーカイブした。
     Archived,
 }
@@ -3040,14 +3055,29 @@ impl<'a> ChannelEvent<'a> {
             ),
             Self::Delegated { name } => (quiet(Icon::Flow), "event_delegated", Some(name)),
             Self::Quiet { name } => (quiet(Icon::Chat), "ended_without_post", Some(name)),
-            Self::UsageLimit { name } => (
+            Self::Failed { name } => (
+                EventMark::Icon(Icon::ErrorCircle, theme::DANGER),
+                "event_failed",
+                Some(name),
+            ),
+            Self::UsageLimit { name, ref resume } => (
                 EventMark::Icon(Icon::Warning, theme::WARN),
-                "event_usage_limit",
+                if resume.is_some() {
+                    "event_usage_limit_resume"
+                } else {
+                    "event_usage_limit"
+                },
                 Some(name),
             ),
             Self::Archived => (quiet(Icon::Archive), "event_channel_archived", None),
         };
-        let template = l.t(key);
+        let mut template = l.t(key);
+        if let Self::UsageLimit {
+            resume: Some(time), ..
+        } = self
+        {
+            template = template.replace("{time}", time);
+        }
         EventRow {
             mark,
             parts: match name {
@@ -3058,6 +3088,24 @@ impl<'a> ChannelEvent<'a> {
             time,
             indent: true,
             fold: None,
+        }
+    }
+}
+
+/// 投稿の下に出す、作業の終わり方の行。失敗と利用枠の上限には、起きた時刻を付けます。
+pub(super) fn work_end_row<'a>(
+    l: &L10n,
+    name: &'a str,
+    end: crate::channel::WorkEnd,
+    now: u64,
+) -> EventRow<'a> {
+    use crate::channel::WorkEnd;
+    match end {
+        WorkEnd::Quiet => ChannelEvent::Quiet { name }.row(l, None),
+        WorkEnd::Failed { at } => ChannelEvent::Failed { name }.row(l, Some(post_clock(at, now))),
+        WorkEnd::UsageLimit { at, resume_at } => {
+            let resume = resume_at.map(|at| post_clock(at, now));
+            ChannelEvent::UsageLimit { name, resume }.row(l, Some(post_clock(at, now)))
         }
     }
 }
@@ -4126,9 +4174,9 @@ pub(super) fn post_row(
         let shape = egui::Shape::rect_filled(rect, CornerRadius::ZERO, color);
         ui.painter().set(flash, shape);
     }
-    // 投稿せずに終えたエージェントは、投稿の下に出来事の行で出す。
-    for name in &row.quiet {
-        event_row(ui, &ChannelEvent::Quiet { name }.row(l, None));
+    // 投稿せずに終えた・失敗した・利用枠の上限で停止した作業は、投稿の下に出来事の行で出す。
+    for (name, end) in &row.quiet {
+        event_row(ui, &work_end_row(l, name, *end, view.now));
     }
     // 重なっているか: 帯の上なら帯の持ち主、そうでなければ行の上。メニューを開いている間も出し続ける。
     // スレッドの根は 2 つの列に並ぶので、どちらも列と組で覚える。
@@ -5371,10 +5419,23 @@ mod tests {
     #[test]
     fn 判定役の理由は_1_行にそろえて長ければ切る() {
         let l = L10n::load(true);
-        let shown = judge_allowed_text(&l, "頼まれた push で\n\n  取り消せる\tから");
+        let judged = |by, reason: &str| {
+            let reason = reason.to_owned();
+            judged_text(&l, &crate::store::Judged { by, reason })
+        };
+        use crate::store::JudgedBy;
+        let shown = judged(JudgedBy::Judge, "頼まれた push で\n\n  取り消せる\tから");
         assert_eq!(shown, "AI の判定で許可: 頼まれた push で 取り消せる から");
         let long = "あ".repeat(JUDGE_REASON_MAX_CHARS * 2);
-        let shown = judge_allowed_text(&l, &long);
+        assert_eq!(
+            judged(JudgedBy::Master, "README だけ"),
+            "チャンネルマスターが許可: README だけ"
+        );
+        assert_eq!(
+            judged(JudgedBy::MasterAnswer, "今の画面と同じ"),
+            "チャンネルマスターが回答: 今の画面と同じ"
+        );
+        let shown = judged(JudgedBy::Judge, &long);
         let reason = shown.strip_prefix("AI の判定で許可: ").unwrap();
         assert_eq!(reason.chars().count(), JUDGE_REASON_MAX_CHARS);
         assert!(reason.ends_with('…'));

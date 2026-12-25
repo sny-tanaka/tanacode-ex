@@ -627,102 +627,115 @@ fn git_marks_sample(app: &mut TanacodeApp, root: &std::path::Path) {
     EXPAND_DIRS.with(|dirs| dirs.borrow_mut().push("src".to_owned()));
 }
 
-/// coder の作業（`src/tax.ts` のスレッド）で、マスターが確認に答えた記録のカード。すぐ通した物（畳まれる）・
-/// マスターが通した物（`WARN`）・断った物・人に回した物を 1 枚に並べる。
+/// 以前のバージョンが coder の作業（`src/tax.ts` のスレッド）に残した記録のカード。すぐ通した物（畳まれる）・マスターが
+/// 通した物と答えた質問（`WARN`）・断った物・人に回した物を 1 枚に並べる。
 fn master_log(app: &mut TanacodeApp) {
-    use crate::master_ask::{AnsweredBy, Fallback, MasterAnswer, MasterVerdict};
+    use crate::card::{Card, CardKind, LogEntry, LogKind, LogOutcome, PassedClass, SafeClass};
     let coder = index_of(app, "coder");
-    let channel = app.agents[coder].channel.clone();
     let root_post = post_id(app, "`src/tax.ts` を直しました");
-    app.agents[coder].origin_post = Some((channel, root_post));
-    let command = |text: &str| PermissionDetail::Command {
-        command: text.to_owned(),
-        timeout_secs: 120,
-        background: false,
+    let entry = |kind, target: &str, outcome, reason: Option<&str>| LogEntry {
+        at: store::now_secs(),
+        kind,
+        target: target.to_owned(),
+        outcome,
+        reason: reason.map(str::to_owned),
     };
-    let edit = |path: &str| PermissionDetail::Edit {
-        path: path.to_owned(),
-        old: "a".to_owned(),
-        new: "b".to_owned(),
-        occurrences: 1,
-    };
-    let safe = AnsweredBy::Rule(crate::delegation::SafeKind::RootEdit);
-    let answers = [
-        (edit("src/tax.ts"), safe.clone()),
-        (edit("src/settings.ts"), safe.clone()),
-        (command("npm test"), safe),
-        (
-            command("git push origin tanacode/coder"),
-            AnsweredBy::Master(MasterVerdict::Allow {
-                reason: "作業ブランチへの push で、main には触れない".to_owned(),
-            }),
+    let passed = |class| LogOutcome::Passed(Some(PassedClass::Known(class)));
+    let (command, file) = (LogKind::Command, LogKind::File);
+    let entries = vec![
+        entry(file, "src/tax.ts", passed(SafeClass::Edit), None),
+        entry(file, "src/settings.ts", passed(SafeClass::Edit), None),
+        entry(command, "npm test", passed(SafeClass::Check), None),
+        entry(
+            command,
+            "git push origin tanacode/coder",
+            LogOutcome::Allowed,
+            Some("作業ブランチへの push で、main には触れない"),
         ),
-        (
-            command("rm -rf node_modules dist"),
-            AnsweredBy::Master(MasterVerdict::Deny {
-                reason: "node_modules は消さずに npm ci で入れ直してください".to_owned(),
-            }),
+        entry(
+            command,
+            "rm -rf node_modules dist",
+            LogOutcome::Denied,
+            Some("node_modules は消さずに npm ci で入れ直してください"),
         ),
-        (
-            command("curl -X POST https://api.example.com/deploy"),
-            AnsweredBy::Master(MasterVerdict::AskHuman {
-                reason: "本番へのデプロイなので、あなたが決めてください".to_owned(),
-            }),
+        entry(
+            command,
+            "curl -X POST https://api.example.com/deploy",
+            LogOutcome::AskedHuman,
+            Some("本番へのデプロイなので、あなたが決めてください"),
         ),
-        (edit(".env"), AnsweredBy::Fallback(Fallback::TimedOut)),
-    ];
-    for (detail, by) in answers {
-        app.log_master_answer(
-            coder,
-            MasterAnswer {
-                member: "coder".to_owned(),
-                asked: crate::master_ask::AnsweredAsk::Permission {
-                    detail,
-                    route: crate::delegation::Route::AskMaster(crate::delegation::Risk::NoWorktree),
-                },
-                by,
-            },
-        );
-    }
-    // メンバーの質問にもマスターが答える（答えた行は `WARN`、答えられなければ人に回す）。
-    let asked = |text: &str| crate::master_ask::AnsweredAsk::Question {
-        questions: vec![question::Question {
-            question: text.to_owned(),
-            header: String::new(),
-            multi_select: false,
-            options: Vec::new(),
-        }],
-    };
-    let questions = [
-        (
-            asked("税込みの金額の端数は、どう扱いますか？"),
-            AnsweredBy::Master(MasterVerdict::Answered {
-                answers: vec![question::Answer {
-                    question: "税込みの金額の端数は、どう扱いますか？".to_owned(),
-                    answer: "切り捨て".to_owned(),
-                    notes: None,
-                    preview: None,
-                }],
-                reason: "今の請求書の画面と同じにそろえる".to_owned(),
-            }),
+        entry(
+            file,
+            ".env",
+            LogOutcome::Fallback(crate::master_ask::Fallback::TimedOut),
+            None,
         ),
-        (
-            asked("請求書の書き出しは PDF と CSV のどちらを先に作りますか？"),
-            AnsweredBy::Master(MasterVerdict::AskHuman {
-                reason: "お客さんとの約束で決まることなので、あなたが決めてください".to_owned(),
-            }),
+        entry(
+            LogKind::Question,
+            "税込みの金額の端数は、どう扱いますか？",
+            LogOutcome::Answered("切り捨て".to_owned()),
+            Some("今の請求書の画面と同じにそろえる"),
         ),
     ];
-    for (asked, by) in questions {
-        app.log_master_answer(
-            coder,
-            MasterAnswer {
-                member: "coder".to_owned(),
-                asked,
-                by,
-            },
-        );
+    let member = app.agents[coder].key.clone();
+    let card = Card {
+        agent: member.clone(),
+        label: "coder".to_owned(),
+        origin: None,
+        kind: CardKind::MasterLog { member, entries },
+        answered: None,
+    };
+    let master = Member::Agent(app.channels[0].master.clone());
+    let text = "@coder の確認と質問にチャンネルマスターが回答しました".to_owned();
+    app.channels[0].post_card(master, text, Some(root_post), vec![], card);
+}
+
+/// 典型的な依頼 1 件のスレッド（`tests::typical_request`）。
+#[test]
+#[ignore]
+fn screenshots_typical_request() {
+    for (name, height) in [("typical-900", HEIGHT), ("typical-tall", 2100.0)] {
+        if !wanted(name) {
+            continue;
+        }
+        // git のフォルダだと、招いたエージェントが worktree の用意を待って動き出さないので、ただのフォルダにする。
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, thread) = super::tests::typical_request(dir.path(), true, true, |app| {
+            for (index, icon) in [1, 5, 3].into_iter().enumerate() {
+                app.agents[index].icon = Some(Avatar::Template(icon));
+            }
+            app.select_channel(0);
+        });
+        app.notices.clear();
+        app.open_thread(thread);
+        side(&mut app, WorkbenchTab::Overview);
+        let mut h = harness_wide(app, WIDTH);
+        h.set_size(egui::vec2(WIDTH, height));
+        shoot(&mut h, name);
     }
+}
+
+/// チャンネルで頼んだ作業が、エラーと利用枠の上限で停止した所。
+#[test]
+#[ignore]
+fn screenshots_failed_in_thread() {
+    shoot_with("failed-in-thread", |app, _| {
+        let now = store::now_secs();
+        let root_post = post_id(app, "`src/tax.ts` を直しました");
+        let at = (app.channels[0].id.clone(), root_post.clone());
+        let coder = index_of(app, "coder");
+        app.agents[coder].origin_post = Some(at.clone());
+        assert!(app.fail_in_thread(coder, channel::WorkEnd::Failed { at: now }));
+        let reviewer = index_of(app, "reviewer");
+        app.agents[reviewer].origin_post = Some(at);
+        let end = channel::WorkEnd::UsageLimit {
+            at: now,
+            resume_at: Some(now + 3600),
+        };
+        assert!(app.fail_in_thread(reviewer, end));
+        app.open_thread(root_post);
+        side(app, WorkbenchTab::Overview);
+    });
 }
 
 fn index_of(app: &TanacodeApp, name: &str) -> usize {
@@ -3099,10 +3112,13 @@ fn screenshots_judge() {
             UiEvent::ToolJudged {
                 id: "j1".to_owned(),
                 // 改行を含む長い理由（描くときに 1 行にそろえ、長さで切る）。
-                reason: "頼まれた作業のブランチへの push で、取り消せる。\n\n本番の main には触れず、\
+                judged: store::Judged {
+                    by: store::JudgedBy::Judge,
+                    reason: "頼まれた作業のブランチへの push で、取り消せる。\n\n本番の main には触れず、\
                          force push でもない。ブランチは tanacode/reviewer で、利用者が今の依頼で push \
                          を頼んでいる。リモートは origin だけで、ほかの送り先は無い。履歴を書き換える選び肢も無い。"
-                    .to_owned(),
+                        .to_owned(),
+                },
             },
         ] {
             agent.tx.send(event).unwrap();

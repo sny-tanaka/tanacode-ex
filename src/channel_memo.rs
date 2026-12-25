@@ -237,6 +237,7 @@ pub(crate) struct Card {
     pub thread: Option<String>,
     pub checked: bool,
     pub closed: Option<Closed>,
+    pub created_at: i64,
     pub updated_at: i64,
 }
 
@@ -362,7 +363,7 @@ pub(crate) fn notes(store: &MemoStore, card: i64) -> rusqlite::Result<Vec<Note>>
 
 fn load_cards(conn: &Connection, channel: &str, closed: bool) -> rusqlite::Result<Vec<Card>> {
     let mut statement = conn.prepare(
-        "SELECT id, section, number, title, body, author, assignee, thread, checked_at, closed_as, updated_at
+        "SELECT id, section, number, title, body, author, assignee, thread, checked_at, closed_as, updated_at, created_at
          FROM channel_memo_cards WHERE channel = ?1 ORDER BY number",
     )?;
     let rows = statement.query_map(params![channel], |row| {
@@ -384,6 +385,7 @@ fn load_cards(conn: &Connection, channel: &str, closed: bool) -> rusqlite::Resul
                     .as_deref()
                     .and_then(Closed::parse),
                 updated_at: row.get(10)?,
+                created_at: row.get(11)?,
             },
         ))
     })?;

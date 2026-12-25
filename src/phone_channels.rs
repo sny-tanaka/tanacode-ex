@@ -413,11 +413,18 @@ impl TanacodeApp {
         {
             item["card"] = card;
         }
-        let quiet = self.quiet_names(post);
+        let quiet = self.work_ends(post);
         if !quiet.is_empty() {
             item["quiet"] = quiet
                 .iter()
-                .map(|name| self.l.t("ended_without_post").replace("{name}", name))
+                .map(|(name, end)| {
+                    let row = conversation::work_end_row(&self.l, name, *end, now);
+                    let text: String = row.parts.iter().map(|(text, _)| text.as_str()).collect();
+                    match row.time {
+                        Some(time) => format!("{text} {time}"),
+                        None => text,
+                    }
+                })
                 .collect();
         }
         item

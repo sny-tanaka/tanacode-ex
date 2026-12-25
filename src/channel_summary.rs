@@ -78,7 +78,7 @@ pub(crate) struct ChunkCounts {
     pub end: usize,
     /// 人の答えを待っているカードの投稿と、カードを出したエージェント（消した投稿は入れない）。
     pub awaits: Vec<(Spot, String)>,
-    /// 人へのメンションの投稿（人が書いた・消した・答えを待つカードの物は入れない）。
+    /// 人へのメンションの投稿（人が書いた・消した・カードの物は入れない）。
     pub mentions: Vec<Spot>,
     /// エージェントがスタンプを付けた、人の投稿（消した投稿は入れない）と、受信箱に出す行の数。
     pub stamped: Vec<(Spot, usize)>,
@@ -151,7 +151,10 @@ impl ChunkCounts {
                 }
             }
         }
-        if let Some(root) = old.parent.as_deref().filter(|_| !old.deleted())
+        if let Some(root) = old
+            .parent
+            .as_deref()
+            .filter(|_| !old.deleted() && !old.is_record())
             && let Some(thread) = self.threads.get_mut(root)
         {
             Arc::make_mut(thread).count -= 1;
@@ -215,7 +218,7 @@ impl ChunkCounts {
         if post.deleted() {
             return;
         }
-        if let Some(root) = root {
+        if let Some(root) = root.filter(|_| !post.is_record()) {
             let thread = Arc::make_mut(self.threads.entry(root).or_default());
             thread.count += 1;
             if !patching || thread.last_at.is_none() {
@@ -237,7 +240,7 @@ impl ChunkCounts {
         }
         if let Some(agent) = crate::inbox::waiting_card(post) {
             insert_spot(&mut self.awaits, (Spot::of(at, post), agent.to_owned()));
-        } else if post.mentions.contains(&Member::User) {
+        } else if post.mentions.contains(&Member::User) && !post.is_answered() {
             insert_spot(&mut self.mentions, Spot::of(at, post));
         }
     }

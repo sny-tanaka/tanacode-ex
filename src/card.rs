@@ -35,7 +35,8 @@ pub(crate) enum CardKind {
     Question {
         questions: Vec<Question>,
     },
-    /// チャンネルマスターがメンバーの確認に答えた記録（メンバーの 1 ターンに 1 枚）。答えを待たない。
+    /// 以前のバージョンが投稿に残した、チャンネルマスターがメンバーの確認に答えた記録（メンバーの 1 ターンに 1 枚）。
+    /// 新しくは作らず、読み戻して描くだけ（未読と返信には数えない。`Post::is_record`）。
     MasterLog {
         /// 確認を出したメンバー（保存用 ID）。
         member: String,
@@ -54,9 +55,6 @@ pub(crate) enum CardKind {
     Unknown(Value),
 }
 
-/// 記録のカードの 1 枚に入れる行の上限。超えたら、次の行から新しいカードにします（1 枚の投稿が重くならないように）。
-pub(crate) const MAX_LOG_ENTRIES: usize = 200;
-
 /// 記録のカードの 1 行（確認 1 つ）。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct LogEntry {
@@ -69,9 +67,6 @@ pub(crate) struct LogEntry {
     /// マスターの理由（マスターが答えたとき）。
     pub reason: Option<String>,
 }
-
-/// 記録の行で、いくつかの質問や答えを 1 つの値にまとめるときのつなぎ。
-pub(crate) const LOG_JOIN: &str = " / ";
 
 /// 確認の種類（記録の行のアイコン）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,79 +104,6 @@ impl LogKind {
         Self::Question,
     ];
 
-    /// マスターが答えた物の種類と、記録に残す対象の生の値。
-    pub(crate) fn of_asked(asked: &crate::master_ask::AnsweredAsk) -> (Self, String) {
-        use crate::master_ask::AnsweredAsk;
-        match asked {
-            AnsweredAsk::Permission { detail, .. } => (Self::of(detail), Self::target(detail)),
-            AnsweredAsk::Question { questions } => (
-                Self::Question,
-                questions
-                    .iter()
-                    .map(|question| question.question.as_str())
-                    .collect::<Vec<_>>()
-                    .join(LOG_JOIN),
-            ),
-        }
-    }
-
-    pub(crate) fn of(detail: &PermissionDetail) -> Self {
-        match detail {
-            // 言語サーバーを起こすのは、コマンドを動かすことに当たる。
-            PermissionDetail::Command { .. } | PermissionDetail::LanguageServer { .. } => {
-                Self::Command
-            }
-            PermissionDetail::Write { .. }
-            | PermissionDetail::Edit { .. }
-            | PermissionDetail::ReadOutside { .. } => Self::File,
-            PermissionDetail::Delegate { .. } => Self::Agent,
-            PermissionDetail::Workflow { .. } => Self::Workflow,
-            PermissionDetail::McpServer { .. }
-            | PermissionDetail::McpTool { .. }
-            | PermissionDetail::McpResource { .. }
-            | PermissionDetail::McpSetup { .. } => Self::Mcp,
-            PermissionDetail::Terminal { .. } => Self::Terminal,
-            PermissionDetail::PostComment { .. } => Self::Comment,
-            PermissionDetail::Browser { .. }
-            | PermissionDetail::BrowserScript { .. }
-            | PermissionDetail::BrowserUpload { .. }
-            | PermissionDetail::BrowserLeave { .. }
-            | PermissionDetail::WebFetch { .. } => Self::Browser,
-            PermissionDetail::Skill { .. } => Self::Skill,
-            PermissionDetail::Setting { .. } => Self::Setting,
-        }
-    }
-
-    /// 記録に残す対象の生の値（コマンド・パス・URL など。画面の言葉は表示するときに組む）。
-    pub(crate) fn target(detail: &PermissionDetail) -> String {
-        let first_line = |text: &str| text.lines().next().unwrap_or_default().to_owned();
-        // 記録は保存するので、秘密らしい値は伏せる。
-        match &detail.redacted() {
-            PermissionDetail::Command { command, .. } => command.clone(),
-            PermissionDetail::Write { path, .. }
-            | PermissionDetail::Edit { path, .. }
-            | PermissionDetail::ReadOutside { path, .. } => path.clone(),
-            PermissionDetail::Delegate { task, .. } => first_line(task),
-            PermissionDetail::Workflow { name, .. } => name.clone(),
-            PermissionDetail::McpServer { name, .. } => name.clone(),
-            PermissionDetail::McpTool { server, tool, .. } => format!("{server}/{tool}"),
-            PermissionDetail::McpResource { server, uri } => format!("{server} {uri}"),
-            PermissionDetail::Terminal { typed, .. } => first_line(typed),
-            PermissionDetail::PostComment { target, .. } => target.clone(),
-            PermissionDetail::Browser { url, .. }
-            | PermissionDetail::BrowserScript { url, .. }
-            | PermissionDetail::BrowserUpload { url, .. }
-            | PermissionDetail::BrowserLeave { url }
-            | PermissionDetail::WebFetch { url, .. } => url.clone(),
-            PermissionDetail::Skill { name, .. } => name.clone(),
-            PermissionDetail::Setting { tool, .. } => tool.clone(),
-            PermissionDetail::McpSetup { change } => change.server.clone(),
-            PermissionDetail::LanguageServer { command, args, .. } => {
-                crate::permission::command_line(command, args)
-            }
-        }
-    }
-
     fn id(self) -> &'static str {
         match self {
             Self::Command => "command",
@@ -204,7 +126,7 @@ impl LogKind {
     }
 }
 
-/// 決まりの表で明らかに安全とした物の種類（`delegation::SafeKind` の大まかな種類。記録の行の言葉に使う）。
+/// 決まりの表で明らかに安全とした物の種類（記録の行の言葉に使う）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SafeClass {
     /// 作業フォルダ・追加フォルダの中の書き換え。
@@ -217,15 +139,6 @@ pub(crate) enum SafeClass {
 
 impl SafeClass {
     pub(crate) const ALL: [Self; 3] = [Self::Edit, Self::ReadOnly, Self::Check];
-
-    pub(crate) fn of(kind: crate::delegation::SafeKind) -> Self {
-        use crate::delegation::SafeKind;
-        match kind {
-            SafeKind::RootEdit => Self::Edit,
-            SafeKind::ReadOnlyCommand(_) => Self::ReadOnly,
-            SafeKind::CheckCommand(_) => Self::Check,
-        }
-    }
 
     pub(crate) fn id(self) -> &'static str {
         match self {
@@ -288,37 +201,6 @@ pub(crate) enum LogOutcome {
 }
 
 impl LogOutcome {
-    /// マスターの記録から、どう答えたかを決めます。
-    pub(crate) fn of(by: &crate::master_ask::AnsweredBy) -> (Self, Option<String>) {
-        use crate::master_ask::{AnsweredBy, MasterVerdict};
-        match by {
-            AnsweredBy::Rule(kind) => (
-                Self::Passed(Some(PassedClass::Known(SafeClass::of(*kind)))),
-                None,
-            ),
-            AnsweredBy::Master(MasterVerdict::Allow { reason }) => {
-                (Self::Allowed, Some(reason.clone()))
-            }
-            AnsweredBy::Master(MasterVerdict::Deny { reason }) => {
-                (Self::Denied, Some(reason.clone()))
-            }
-            AnsweredBy::Master(MasterVerdict::AskHuman { reason }) => {
-                (Self::AskedHuman, Some(reason.clone()))
-            }
-            AnsweredBy::Master(MasterVerdict::Answered { answers, reason }) => (
-                Self::Answered(
-                    answers
-                        .iter()
-                        .map(|answer| answer.answer.as_str())
-                        .collect::<Vec<_>>()
-                        .join(LOG_JOIN),
-                ),
-                Some(reason.clone()),
-            ),
-            AnsweredBy::Fallback(fallback) => (Self::Fallback(*fallback), None),
-        }
-    }
-
     fn to_value(&self) -> Value {
         match self {
             Self::Passed(class) => {
@@ -909,8 +791,6 @@ mod tests {
         let saved = detail_to_value(&skill);
         assert_eq!(saved["type"], "skill");
         assert_eq!(detail_from_value(&saved), Some(skill.clone()));
-        assert_eq!(LogKind::of(&skill), LogKind::Skill);
-        assert_eq!(LogKind::target(&skill), "toolkit:deploy");
     }
 
     #[test]
@@ -924,8 +804,6 @@ mod tests {
             assert_eq!(saved["type"], "read_outside");
             assert_eq!(saved["tool"], tool.id());
             assert_eq!(detail_from_value(&saved), Some(detail.clone()));
-            assert_eq!(LogKind::of(&detail), LogKind::File);
-            assert_eq!(LogKind::target(&detail), "/Users/me/.ssh/config");
         }
         assert_eq!(
             detail_from_value(&json!({"type": "read_outside", "tool": "peek", "path": "/x"})),

@@ -244,11 +244,11 @@ pub(crate) enum UiEvent {
         /// ファイルを書いたときの差分。
         patch: Option<crate::diff::Patch>,
     },
-    /// 判定役が、このツールの呼び出しの確認を許した（理由）。画面はその行に「判定役が許可: 理由」を添える
-    /// （チャンネルマスターの答えは記録のカードに出すので、ここには来ない）。
+    /// 判定役かチャンネルマスターが、人の代わりにこのツールの呼び出しの確認や質問へ答えた。画面はその行に
+    /// だれが答えたかと理由を添える（チャンネルやスレッドには出さない）。
     ToolJudged {
         id: String,
-        reason: String,
+        judged: crate::store::Judged,
     },
     /// 親のエージェントが、ファイルのツールで作業フォルダと追加フォルダの外を読み書きしようとした（`path` は絶対パス。
     /// 断られても送る）。画面がエクスプローラーの「フォルダの外」の一覧に足す（`outside_reads`）。
@@ -282,8 +282,6 @@ pub(crate) enum UiEvent {
     Permission(PermissionRequest),
     /// メンバーの確認への答えを、チャンネルマスターに依頼として届ける頼み。画面がすぐ返事をします。
     AskMaster(MasterAskRequest),
-    /// 確認にチャンネルマスターが答えた（決まりで通したものも含む）記録。
-    MasterAnswered(crate::master_ask::MasterAnswer),
     /// エージェントが利用者に選択肢で聞いている。
     Question(crate::question::QuestionRequest),
     /// MCP サーバーが利用者に聞いている（elicitation）。
@@ -1815,7 +1813,11 @@ async fn agent_system(
         ));
     }
     if is_root {
-        system.push_str(crate::report::INSTRUCTIONS);
+        system.push_str(if env.channel.is_some() {
+            crate::report::CHANNEL_INSTRUCTIONS
+        } else {
+            crate::report::INSTRUCTIONS
+        });
     }
     if is_root {
         system.push_str(&tool_group_instructions(env));
@@ -5664,7 +5666,8 @@ fn human_only(detail: &PermissionDetail) -> bool {
 /// 4. チャンネルのメンバー（とその子）はチャンネルマスターに、ほか（1 対 1 のエージェント・マスター自身と、その子）は
 ///    判定役（`judge`）に聞く。
 ///
-/// マスターに任せていれば、マスターの答え（表で通した物も）を画面に記録として送ります。
+/// 表で通した物は記録しません（ツールの行がそのまま記録になる）。マスターと判定役が通した物は、ツールの行に理由を
+/// 添えます。
 async fn auto_step(
     env: &AgentEnv,
     detail: &PermissionDetail,
@@ -5676,22 +5679,9 @@ async fn auto_step(
     if human_only(detail) || human_denied(env, detail) {
         return AutoStep::Human(None);
     }
-    if let crate::delegation::Route::Safe(kind) = route {
-        if let Some(answers) = &env.master_answers {
-            record_master_answer(
-                env,
-                answers,
-                crate::master_ask::AnsweredAsk::Permission {
-                    detail: detail.clone(),
-                    route,
-                },
-                crate::master_ask::AnsweredBy::Rule(kind),
-            );
-        }
-        return AutoStep::Proceed;
-    }
-    let crate::delegation::Route::AskMaster(risk) = route else {
-        unreachable!("上で受けた");
+    let risk = match route {
+        crate::delegation::Route::Safe(_) => return AutoStep::Proceed,
+        crate::delegation::Route::AskMaster(risk) => risk,
     };
     // 数えるのは本当に断った物だけ（答えを待っている判定は数えない。同時に回した物がみな断ると、上限を少し越えることが
     // ある。人に聞く回数が少ないほうを選ぶ）。
@@ -5706,7 +5696,7 @@ async fn auto_step(
     let step = match &env.master_answers {
         // マスター自身（とその子）の頼みはマスターに聞かず、判定役に回す（マスターにマスターを聞かない）。
         Some(answers) if env.master.is_none() => {
-            master_step(env, answers, detail, route, risk, origin).await
+            master_step(env, answers, detail, risk, origin).await
         }
         _ => judge_step(env, detail, risk, origin).await,
     };
@@ -5732,16 +5722,19 @@ async fn auto_step(
 }
 
 tokio::task_local! {
-    /// いま動かしているツールの呼び出しの ID（`run_tool` が決める）。判定役が許したことを、そのツールの行に添える先。
+    /// いま動かしているツールの呼び出しの ID（`run_tool` が決める）。人の代わりに答えたことを、そのツールの行に添える先。
     static TOOL_CALL_ID: String;
 }
 
-/// 判定役が許したことを、いま動かしているツールの行に添えるよう画面へ送ります（ツールの外の確認なら送らない）。
-fn note_judge_allowed(env: &AgentEnv, reason: &str) {
+/// 人の代わりに答えたことを、いま動かしているツールの行に添えるよう画面へ送ります（ツールの外の確認なら送らない）。
+fn note_judged(env: &AgentEnv, by: crate::store::JudgedBy, reason: &str) {
     if let Ok(id) = TOOL_CALL_ID.try_with(Clone::clone) {
         let _ = env.tx.send(UiEvent::ToolJudged {
             id,
-            reason: reason.to_owned(),
+            judged: crate::store::Judged {
+                by,
+                reason: reason.to_owned(),
+            },
         });
     }
 }
@@ -5769,7 +5762,7 @@ async fn judge_step(
     };
     match crate::judge::judge(&env.judge, &material, &env.tx).await {
         Ok(MasterVerdict::Allow { reason }) => {
-            note_judge_allowed(env, &reason);
+            note_judged(env, crate::store::JudgedBy::Judge, &reason);
             AutoStep::Proceed
         }
         Ok(MasterVerdict::Deny { reason }) => AutoStep::Refuse(Refuser::Judge, reason),
@@ -5784,28 +5777,15 @@ async fn judge_step(
     }
 }
 
-/// チャンネルマスターに聞きます（チャンネルのメンバーとその子の確認）。答えたことを画面に記録として送ります。
+/// チャンネルマスターに聞きます（チャンネルのメンバーとその子の確認）。通したら、ツールの行に理由を添えます。
 async fn master_step(
     env: &AgentEnv,
     answers: &MasterAnswers,
     detail: &PermissionDetail,
-    route: crate::delegation::Route,
     risk: crate::delegation::Risk,
     origin: &crate::judge::Origin,
 ) -> AutoStep {
-    use crate::master_ask::{AnsweredBy, MasterNote, MasterVerdict, Outcome};
-    let record = |answers: &MasterAnswers, by: AnsweredBy| {
-        record_master_answer(
-            env,
-            answers,
-            crate::master_ask::AnsweredAsk::Permission {
-                detail: detail.clone(),
-                route,
-            },
-            by,
-        );
-    };
-    let record = |by: AnsweredBy| record(answers, by);
+    use crate::master_ask::{MasterNote, MasterVerdict, Outcome};
     let outcome = ask_master(
         env,
         answers,
@@ -5818,26 +5798,20 @@ async fn master_step(
     .await;
     match outcome {
         // 確認に質問の答えは来ない（受付が答えのツールの種類を確かめる）が、来たら崩れた返事として人に出す。
-        Outcome::Master(MasterVerdict::Answered { .. }) => {
-            let fallback = crate::master_ask::Fallback::Malformed;
-            record(AnsweredBy::Fallback(fallback));
-            AutoStep::Human(Some(MasterNote::Fallback(fallback)))
+        Outcome::Master(MasterVerdict::Answered { .. }) => AutoStep::Human(Some(
+            MasterNote::Fallback(crate::master_ask::Fallback::Malformed),
+        )),
+        Outcome::Master(MasterVerdict::Allow { reason }) => {
+            note_judged(env, crate::store::JudgedBy::Master, &reason);
+            AutoStep::Proceed
         }
-        Outcome::Master(verdict) => {
-            record(AnsweredBy::Master(verdict.clone()));
-            match verdict {
-                MasterVerdict::Allow { .. } => AutoStep::Proceed,
-                MasterVerdict::Deny { reason } => AutoStep::Refuse(Refuser::Master, reason),
-                MasterVerdict::AskHuman { reason } => {
-                    AutoStep::Human(Some(MasterNote::AskedHuman { reason }))
-                }
-                MasterVerdict::Answered { .. } => unreachable!("上で受けた"),
-            }
+        Outcome::Master(MasterVerdict::Deny { reason }) => {
+            AutoStep::Refuse(Refuser::Master, reason)
         }
-        Outcome::Human(fallback) => {
-            record(AnsweredBy::Fallback(fallback));
-            AutoStep::Human(Some(MasterNote::Fallback(fallback)))
+        Outcome::Master(MasterVerdict::AskHuman { reason }) => {
+            AutoStep::Human(Some(MasterNote::AskedHuman { reason }))
         }
+        Outcome::Human(fallback) => AutoStep::Human(Some(MasterNote::Fallback(fallback))),
     }
 }
 
@@ -5869,29 +5843,13 @@ async fn ask_master(
         .await
 }
 
-/// マスターが答えた（または人に回した）ことを画面へ送ります（記録のカードに 1 行足す）。
-fn record_master_answer(
-    env: &AgentEnv,
-    answers: &MasterAnswers,
-    asked: crate::master_ask::AnsweredAsk,
-    by: crate::master_ask::AnsweredBy,
-) {
-    let _ = env
-        .tx
-        .send(UiEvent::MasterAnswered(crate::master_ask::MasterAnswer {
-            member: answers.member.clone(),
-            asked,
-            by,
-        }));
-}
-
 /// メンバーの質問を、チャンネルマスターに任せていれば、人に出す前にここで聞きます。
 /// マスターが答えたら、その答えをメンバーに返す文。人に出すなら、カードに添える 1 行（任せていなければ `None`）。
 async fn master_question(
     env: &AgentEnv,
     questions: &[crate::question::Question],
 ) -> Result<String, Option<crate::master_ask::MasterNote>> {
-    use crate::master_ask::{AnsweredBy, MasterNote, MasterVerdict, Outcome};
+    use crate::master_ask::{MasterNote, MasterVerdict, Outcome};
     let Some(answers) = &env.master_answers else {
         return Err(None);
     };
@@ -5907,47 +5865,22 @@ async fn master_question(
         ) => outcome,
         () = env.boundary.stopping() => return Err(None),
     };
-    let asked = || crate::master_ask::AnsweredAsk::Question {
-        questions: questions.to_vec(),
-    };
     match outcome {
         Outcome::Master(MasterVerdict::Answered {
             answers: given,
             reason,
         }) => {
-            let text = crate::question::master_reply_text(&given, &reason);
-            record_master_answer(
-                env,
-                answers,
-                asked(),
-                AnsweredBy::Master(MasterVerdict::Answered {
-                    answers: given,
-                    reason,
-                }),
-            );
-            Ok(text)
+            note_judged(env, crate::store::JudgedBy::MasterAnswer, &reason);
+            Ok(crate::question::master_reply_text(&given, &reason))
         }
         Outcome::Master(MasterVerdict::AskHuman { reason }) => {
-            record_master_answer(
-                env,
-                answers,
-                asked(),
-                AnsweredBy::Master(MasterVerdict::AskHuman {
-                    reason: reason.clone(),
-                }),
-            );
             Err(Some(MasterNote::AskedHuman { reason }))
         }
         // 質問に許す・断るの答えは来ない（受付が答えのツールの種類を確かめる）が、来たら崩れた返事として人に出す。
-        Outcome::Master(MasterVerdict::Allow { .. } | MasterVerdict::Deny { .. }) => {
-            let fallback = crate::master_ask::Fallback::Malformed;
-            record_master_answer(env, answers, asked(), AnsweredBy::Fallback(fallback));
-            Err(Some(MasterNote::Fallback(fallback)))
-        }
-        Outcome::Human(fallback) => {
-            record_master_answer(env, answers, asked(), AnsweredBy::Fallback(fallback));
-            Err(Some(MasterNote::Fallback(fallback)))
-        }
+        Outcome::Master(MasterVerdict::Allow { .. } | MasterVerdict::Deny { .. }) => Err(Some(
+            MasterNote::Fallback(crate::master_ask::Fallback::Malformed),
+        )),
+        Outcome::Human(fallback) => Err(Some(MasterNote::Fallback(fallback))),
     }
 }
 
@@ -9536,8 +9469,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         let saved = crate::card::detail_to_value(detail);
         let grants =
             crate::update_wait::grants_to_json(&[(detail.clone(), Default::default())], 100);
-        let log = crate::card::LogKind::target(detail);
-        format!("{judge}\n{saved}\n{grants}\n{log}")
+        format!("{judge}\n{saved}\n{grants}")
     }
 
     #[test]
@@ -11976,8 +11908,8 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         Card(Option<crate::master_ask::MasterNote>),
         /// 人への質問のカード（添えた 1 行）。
         Question(Option<crate::master_ask::MasterNote>),
-        /// マスターが答えた記録。
-        Answered(crate::master_ask::AnsweredBy),
+        /// ツールの行に添える、人の代わりに答えた記録。
+        Judged(crate::store::Judged),
     }
 
     /// 偽の画面: マスターへの依頼を偽のマスターに渡し、人の確認には `Pending` を返し、届いたものを集める。
@@ -12022,7 +11954,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
                         seen.push(Seen::Question(request.master_note));
                         let _ = request.answer.send(crate::question::Reply::Pending);
                     }
-                    UiEvent::MasterAnswered(record) => seen.push(Seen::Answered(record.by)),
+                    UiEvent::ToolJudged { judged, .. } => seen.push(Seen::Judged(judged)),
                     _ => {}
                 }
             }
@@ -12069,7 +12001,12 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             timeout_secs: 120,
             background: false,
         };
-        let result = authorize(&env, "alice", None, Some(&detail)).await;
+        let result = TOOL_CALL_ID
+            .scope(
+                "call-1".to_owned(),
+                authorize(&env, "alice", None, Some(&detail)),
+            )
+            .await;
         drop(env);
         (result, ui.join().unwrap())
     }
@@ -12116,16 +12053,8 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             std::fs::read_to_string(workspace.path().join("src/new.rs")).unwrap(),
             "fn new() {}"
         );
-        assert!(
-            !seen
-                .iter()
-                .any(|seen| matches!(seen, Seen::Card(_) | Seen::Asked))
-        );
-        assert!(
-            seen.contains(&Seen::Answered(crate::master_ask::AnsweredBy::Rule(
-                crate::delegation::SafeKind::RootEdit
-            )))
-        );
+        // マスターにも人にも聞かず、ツールの行に添える記録も出さない。
+        assert_eq!(seen, []);
     }
 
     /// 止める合図を出した見張り（人が止めて、CLI がターンを終えるのを待っている間）。
@@ -12260,21 +12189,14 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
 
     #[tokio::test]
     async fn 明らかに安全な確認はマスターに聞かずにすぐ通す() {
-        use crate::delegation::{KnownCommand, SafeKind};
         let (result, seen) =
             ask_through_master("cat src/a.rs", true, false, FakeMaster::Silent).await;
         assert!(result.is_ok());
-        assert_eq!(
-            seen,
-            vec![Seen::Answered(crate::master_ask::AnsweredBy::Rule(
-                SafeKind::ReadOnlyCommand(KnownCommand::Cat)
-            ))]
-        );
+        assert_eq!(seen, []);
     }
 
     #[tokio::test]
-    async fn マスターが許せば通し_断れば理由をメンバーに返す() {
-        use crate::master_ask::{AnsweredBy, MasterVerdict};
+    async fn マスターが許せば通してツールの行に理由を添え_断れば理由をメンバーに返す() {
         let (result, seen) = ask_through_master(
             "git push",
             true,
@@ -12287,9 +12209,10 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             seen,
             vec![
                 Seen::Asked,
-                Seen::Answered(AnsweredBy::Master(MasterVerdict::Allow {
+                Seen::Judged(crate::store::Judged {
+                    by: crate::store::JudgedBy::Master,
                     reason: "README だけの変更".to_owned()
-                }))
+                })
             ]
         );
         let (result, seen) = ask_through_master(
@@ -12309,13 +12232,13 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
                 .contains("チャンネルマスターが許可しませんでした")
         );
         assert!(denied.content.contains("main へ直接 push しないで"));
-        // 人の確認のカードは出ない。
-        assert!(!seen.iter().any(|seen| matches!(seen, Seen::Card(_))));
+        // 人の確認のカードは出ない（断った理由は、ツールの結果に残る）。
+        assert_eq!(seen, [Seen::Asked]);
     }
 
     #[tokio::test]
     async fn マスターが人に回すか答えを使えなければ理由を添えて人の確認にする() {
-        use crate::master_ask::{AnsweredBy, Fallback, MasterNote, MasterVerdict, Unavailable};
+        use crate::master_ask::{Fallback, MasterNote, Unavailable};
         let (result, seen) = ask_through_master(
             "git push",
             true,
@@ -12328,9 +12251,6 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             seen,
             vec![
                 Seen::Asked,
-                Seen::Answered(AnsweredBy::Master(MasterVerdict::AskHuman {
-                    reason: "force push かもしれない".to_owned()
-                })),
                 Seen::Card(Some(MasterNote::AskedHuman {
                     reason: "force push かもしれない".to_owned()
                 })),
@@ -12355,7 +12275,6 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
                 Some(&Seen::Card(Some(MasterNote::Fallback(fallback)))),
                 "{fallback:?}"
             );
-            assert!(seen.contains(&Seen::Answered(AnsweredBy::Fallback(fallback))));
         }
     }
 
@@ -12386,14 +12305,15 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
                 {"label": "四捨五入", "description": "例に合わせる"}
             ]
         }]});
-        let result = ask_user(&env, "alice", &args).await;
+        let result = TOOL_CALL_ID
+            .scope("call-1".to_owned(), ask_user(&env, "alice", &args))
+            .await;
         drop(env);
         (result, ui.join().unwrap())
     }
 
     #[tokio::test]
     async fn メンバーの質問はまずマスターに聞き_答えられればカードを出さずに答えを返す() {
-        use crate::master_ask::{AnsweredBy, MasterVerdict};
         let (result, seen) = question_through_master(
             true,
             false,
@@ -12412,22 +12332,22 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
                 .contains("\"端数はどう扱いますか？\"=\"切り捨て\"")
         );
         assert!(result.content.contains("今の請求書に合わせる"));
-        // 人の質問のカードは出ず、答えた記録が 1 つ届く。
-        assert!(!seen.iter().any(|seen| matches!(seen, Seen::Question(_))));
-        let answered: Vec<&Seen> = seen
-            .iter()
-            .filter(|seen| matches!(seen, Seen::Answered(_)))
-            .collect();
-        assert_eq!(answered.len(), 1);
-        assert!(matches!(
-            answered[0],
-            Seen::Answered(AnsweredBy::Master(MasterVerdict::Answered { .. }))
-        ));
+        // 人の質問のカードは出ず、ツールの行に添える理由だけが届く（回答はツールの結果に入る）。
+        assert_eq!(
+            seen,
+            [
+                Seen::Asked,
+                Seen::Judged(crate::store::Judged {
+                    by: crate::store::JudgedBy::MasterAnswer,
+                    reason: "今の請求書に合わせる".to_owned(),
+                })
+            ]
+        );
     }
 
     #[tokio::test]
     async fn マスターが質問に答えられないか答えを使えなければ理由を添えて人の質問にする() {
-        use crate::master_ask::{AnsweredBy, Fallback, MasterNote, MasterVerdict, Unavailable};
+        use crate::master_ask::{Fallback, MasterNote, Unavailable};
         let (result, seen) = question_through_master(
             true,
             false,
@@ -12439,9 +12359,6 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             seen,
             vec![
                 Seen::Asked,
-                Seen::Answered(AnsweredBy::Master(MasterVerdict::AskHuman {
-                    reason: "利用者の好み".to_owned()
-                })),
                 Seen::Question(Some(MasterNote::AskedHuman {
                     reason: "利用者の好み".to_owned()
                 })),
@@ -12468,7 +12385,6 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
                 Some(&Seen::Question(Some(MasterNote::Fallback(fallback)))),
                 "{fallback:?}"
             );
-            assert!(seen.contains(&Seen::Answered(AnsweredBy::Fallback(fallback))));
         }
     }
 
@@ -13513,7 +13429,10 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         let judged: Vec<(String, String)> = rx
             .try_iter()
             .filter_map(|event| match event {
-                UiEvent::ToolJudged { id, reason } => Some((id, reason)),
+                UiEvent::ToolJudged { id, judged } => {
+                    assert_eq!(judged.by, crate::store::JudgedBy::Judge);
+                    Some((id, judged.reason))
+                }
                 _ => None,
             })
             .collect();
@@ -13633,12 +13552,8 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
                 "plain".to_owned(),
             ]
         );
-        // 判定・マスターへの文、保存する形、記録のどれにも値は出ない。
-        let text = format!(
-            "{}{}",
-            crate::master_ask::detail_text(&detail),
-            crate::card::LogKind::target(&detail)
-        );
+        // 判定・マスターへの文と保存する形のどちらにも値は出ない。
+        let text = crate::master_ask::detail_text(&detail);
         let saved = crate::card::detail_to_value(&detail).to_string();
         for secret in [
             "sk-live-123",
@@ -15414,7 +15329,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"見まし�
     #[tokio::test(flavor = "multi_thread")]
     async fn マスターのいないエージェントも作業フォルダの中の書き換えは表で通し_カードを出さない() {
         // 1 対 1 のエージェント（マスターに任せていない・専用の worktree も無い）。1 段目の表で
-        // 安全な物はどのエージェントでも聞かずに通す。マスターがいないので、記録も送らない。
+        // 安全な物はどのエージェントでも聞かずに通し、行に添える記録も送らない。
         let dir = tempfile::tempdir().unwrap();
         let (base_url, requests) = fake_endpoint(vec![
             call_reply(
@@ -15438,7 +15353,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"見まし�
             !outcome
                 .events
                 .iter()
-                .any(|event| matches!(event, UiEvent::MasterAnswered(_)))
+                .any(|event| matches!(event, UiEvent::ToolJudged { .. }))
         );
         let outputs = tool_outputs(&outcome);
         assert!(!outputs[0].1, "{}", outputs[0].0);
@@ -20108,6 +20023,13 @@ sleep 30
                 .any(|text| text.contains(crate::compact::HANDOFF_TAG))
         );
         assert!(matches!(outcome.events.last(), Some(UiEvent::Finished)));
+        // 失敗の通知と再開の予約の元になる知らせも出さない。
+        assert!(
+            !outcome
+                .events
+                .iter()
+                .any(|event| matches!(event, UiEvent::Failed(_) | UiEvent::UsageLimit(_)))
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -323,7 +323,7 @@ impl std::fmt::Debug for Posts {
     }
 }
 
-/// スレッドの返信のまとめ（消した返信は数えない）。
+/// スレッドの返信のまとめ（消した返信と、以前のバージョンの記録のカードは数えない）。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ThreadFold {
     pub count: usize,
@@ -391,7 +391,7 @@ pub(crate) struct ChannelCounts {
     base: Arc<Merged>,
     /// 窓の中の、人の答えを待っているカードの投稿（場所と、カードを出したエージェント）。消した投稿は入れない。
     awaits: Vec<(Spot, String)>,
-    /// 窓の中の、人へのメンションの投稿（人が書いた・消した・答えを待つカードの物は入れない）。
+    /// 読み込んである範囲の、人へのメンションの投稿（人が書いた・消した・カードの物は入れない）。
     mentions: Vec<Spot>,
     /// 窓の中の、エージェントがスタンプを付けた人の投稿（消した投稿は入れない）。
     stamped: Vec<(Spot, usize)>,
@@ -558,7 +558,7 @@ impl ChannelCounts {
         if post.deleted() {
             return;
         }
-        if let Some(root) = post.parent.as_deref() {
+        if let Some(root) = post.parent.as_deref().filter(|_| !post.is_record()) {
             // 窓より前にも返信があるスレッドは、窓より前のまとめから数え足す（重ねた物を数え足すときに 1 度だけ作って
             // 持つ。引くたびに重ねて写さない。重ね方は `PrefixCounts::merged` と同じ）。
             let base = &self.base;
@@ -583,7 +583,7 @@ impl ChannelCounts {
         }
         if let Some(agent) = crate::inbox::waiting_card(post) {
             self.awaits.push((Spot::of(index, post), agent.to_owned()));
-        } else if post.mentions.contains(&Member::User) {
+        } else if post.mentions.contains(&Member::User) && !post.is_answered() {
             self.mentions.push(Spot::of(index, post));
         }
     }

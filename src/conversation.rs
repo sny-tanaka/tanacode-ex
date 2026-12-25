@@ -872,7 +872,7 @@ const OUTPUT_MAX_HEIGHT: f32 = 260.0;
 /// 会話や投稿の並びの中に置く、中を送る欄。中身が短ければ全部を見せ、`limit` を超えたら欄の中で送ります。
 /// 外の並びもスクロールなので、下の方では使える高さが残っておらず、`max_height` だけだと egui の既定の下限（64）まで
 /// 縮みます。下限も `limit` にして、置く場所と窓の高さによらず、上限までは中身の高さを取らせます。
-fn capped_scroll(id: impl egui::AsIdSalt, limit: f32) -> egui::ScrollArea {
+pub(super) fn capped_scroll(id: impl egui::AsIdSalt, limit: f32) -> egui::ScrollArea {
     egui::ScrollArea::vertical()
         .id_salt(id)
         .max_height(limit)

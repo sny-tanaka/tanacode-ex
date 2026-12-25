@@ -20120,21 +20120,34 @@ impl TanacodeApp {
         let width = ui.available_width();
         for item in &items {
             let (icon, text) = match item {
-                Remembered::Command(command) => (Icon::Terminal, first_line(command).to_owned()),
+                Remembered::Command(command) => (Icon::Terminal, command.clone()),
                 Remembered::McpTool((server, tool)) => (Icon::Mcp, format!("{server} · {tool}")),
                 Remembered::McpResources(server) => (Icon::Mcp, server.clone()),
                 Remembered::WebHost(host) => (Icon::Globe, host.clone()),
                 Remembered::Skill(name) => (Icon::Unlock, format!("/{name}")),
             };
+            // コマンドは文字列が完全に同じ物だけを許しているので、全文を出して見分けられるようにする。
+            let command = matches!(item, Remembered::Command(_));
+            let align = if command { Align::Min } else { Align::Center };
             ui.horizontal(|ui| {
                 ui.set_width(width);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.with_layout(Layout::right_to_left(align), |ui| {
                     let label = self.l.t("session_allowed_remove");
                     if icon_button(ui, Icon::Close, ButtonStyle::Small, &label, true).clicked() {
                         permissions.forget(item);
                     }
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.with_layout(Layout::left_to_right(align), |ui| {
                         icon.show(ui, IconSize::Small, theme::TEXT_SECONDARY);
+                        if command {
+                            ui.vertical(|ui| {
+                                let id = ("session_allowed", &text);
+                                conversation::capped_scroll(id, ALLOWED_COMMAND_HEIGHT)
+                                    .show(ui, |ui| {
+                                        conversation::code_block(ui, &text, theme::TEXT_PRIMARY)
+                                    });
+                            });
+                            return;
+                        }
                         ui.add(
                             egui::Label::new(RichText::new(text).color(theme::TEXT_PRIMARY))
                                 .truncate(),
@@ -31779,6 +31792,9 @@ fn first_line(text: &str) -> &str {
     text.lines().next().unwrap_or_default()
 }
 
+/// 「確認しない」としたコマンドの全文を出す高さの上限（超えたら中でスクロールする）。
+const ALLOWED_COMMAND_HEIGHT: f32 = 160.0;
+
 /// 1 行の行に出す本文の頭の字数の上限（行の幅で切るので、広い窓でも足りる分だけ）。
 const BODY_PREVIEW_CHARS: usize = 200;
 /// 場所の名前（「#チャンネル › スレッド「…」」）に入れる、名前の無いスレッドの書き出しの字数の上限。
@@ -41045,6 +41061,28 @@ mod tests {
             app.agents[1].items.last(),
             Some(ChatItem::Mention { text, .. }) if text.contains("直して")
         ));
+    }
+
+    #[test]
+    fn 確認しないとしたコマンドは_全文を出して見分けられる() {
+        let dir = workspace();
+        let mut app = empty_app(true, dir.path());
+        let commands = ["set -e\ncargo test", "set -e\nrm -rf target"];
+        for command in commands {
+            let detail = PermissionDetail::Command {
+                command: command.to_owned(),
+                timeout_secs: 60,
+                background: false,
+            };
+            app.agents[0].permissions.lock().unwrap().remember(&detail);
+        }
+        app.select_agent(0);
+        app.tab = WorkbenchTab::AgentSettings;
+        let mut harness = harness(app);
+        harness.run_steps(3);
+        for command in commands {
+            assert!(harness.query_by_label(command).is_some(), "{command}");
+        }
     }
 
     #[test]

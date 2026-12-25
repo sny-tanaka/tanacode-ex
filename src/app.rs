@@ -16493,7 +16493,6 @@ impl TanacodeApp {
         let rename = self.l.t("rename");
         let edit_profile = self.l.t("edit_profile");
         let edit_agent = self.l.t("agent_edit");
-        let remove_agent = self.l.t("agent_remove");
         let remove_agent_menu = self.l.t("agent_remove_menu");
         let master_note = self.l.t("menu_note_master");
         let busy_note = self.l.t("menu_note_busy");
@@ -16739,10 +16738,7 @@ impl TanacodeApp {
                         continue;
                     }
                     // 乗せたときだけ、編集（鉛筆）とアーカイブを出す。
-                    let buttons = [
-                        (Icon::Edit, edit_channel.as_str()),
-                        (Icon::Archive, archive.as_str()),
-                    ];
+                    let buttons = [(Icon::Edit, edit_channel.as_str())];
                     let speak = format!("# {}", channel.name);
                     // 下書き（チャンネル直下か、その中のスレッドの書きかけ）があれば、読み上げに添え、右に鉛筆
                     // （Edit・`TEXT_SECONDARY`）を出す。未読のメンションの数があれば、数とその左の鉛筆の両方を出す。
@@ -16778,10 +16774,8 @@ impl TanacodeApp {
                         focus_list_row(&row.response);
                         row_focused = true;
                     }
-                    match row.action {
-                        Some(0) => action = Some(ListAction::EditChannel(index)),
-                        Some(_) => action = Some(ListAction::ArchiveChannel(index)),
-                        None => {}
+                    if row.action.is_some() {
+                        action = Some(ListAction::EditChannel(index));
                     }
                     if row.clicked() {
                         action = Some(ListAction::SelectChannel(index));
@@ -16854,12 +16848,9 @@ impl TanacodeApp {
                                 );
                             }
                         };
-                        // 乗せたときだけ、編集（鉛筆）とチャンネルから外す（ゴミ箱）を出す。
-                        // チャンネルマスターは外せないので、ゴミ箱は出さない。
-                        let mut buttons = vec![(Icon::Edit, edit_agent.as_str())];
-                        if !is_master {
-                            buttons.push((Icon::Trash, remove_agent.as_str()));
-                        }
+                        // 乗せたときだけ、編集（鉛筆）を出す。アーカイブと外すは、行の選択と押し間違えないよう
+                        // 右クリックのメニューだけに置く。
+                        let buttons = [(Icon::Edit, edit_agent.as_str())];
                         let row = list::ListRow::new(list::RowKind::Double, &title)
                             .id(egui::Id::unique(("agent_row", &agent.key)))
                             .lead(list::Lead::Avatar(&paint))
@@ -16885,10 +16876,8 @@ impl TanacodeApp {
                             focus_list_row(&row.response);
                             row_focused = true;
                         }
-                        match row.action {
-                            Some(0) => action = Some(ListAction::EditAgent(agent_index)),
-                            Some(_) => action = Some(ListAction::RemoveAgent(agent_index)),
-                            None => {}
+                        if row.action.is_some() {
+                            action = Some(ListAction::EditAgent(agent_index));
                         }
                         if row.clicked() {
                             action = Some(ListAction::SelectAgent(agent_index));

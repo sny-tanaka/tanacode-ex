@@ -1106,6 +1106,14 @@ impl Handover {
         }
     }
 
+    /// 途中の依頼を CLI に書いて、行方を待っているか。
+    pub(crate) fn passed_is_written(&self) -> bool {
+        self.state()
+            .as_ref()
+            .and_then(|state| state.passed.as_ref())
+            .is_some_and(|passed| passed.written)
+    }
+
     /// 途中の依頼が CLI の会話に入った。こちらの会話にも、その位置に足します。
     pub(crate) fn passed_arrived(&self, history: &mut Vec<Message>) {
         let Some(mut state) = self.state() else {

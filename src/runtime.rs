@@ -2364,8 +2364,10 @@ async fn take_steer(
             return;
         }
         env.request_room.add(bytes);
-        note_order(env, order.added, order.text);
+        // モデルが読んだ直後の確認で見落とさないよう、渡す前に判定へ反映する。
+        env.added.push(order.added, order.text);
         env.handover.steer(order.request, history);
+        recount_refusals(env);
     }
 }
 
@@ -2383,10 +2385,9 @@ async fn next_order(env: &AgentEnv) -> Option<crate::steer::Order> {
     tokio::time::timeout(STEER_WAIT, order).await.ok()?.ok()
 }
 
-/// 途中で渡す依頼を判定に反映します。モデルが読んだ直後の確認で見落とさないよう、渡す前に呼びます。
-fn note_order(env: &AgentEnv, added: crate::judge::Added, text: String) {
-    env.added.push(added, text);
-    // 人が頼み直したので、断った回数を数え直す。
+/// 人が途中で頼み直したので、断った回数を数え直します。渡せずに戻した依頼では呼びません（切れ目のたびに渡しては戻すと、
+/// 断られた操作の繰り返しが止まらなくなる）。
+fn recount_refusals(env: &AgentEnv) {
     *env.refusals() = Default::default();
 }
 
@@ -2408,7 +2409,8 @@ async fn pass_steer(
         return;
     };
     let prompt = order.request.prompt.clone();
-    note_order(env, order.added, order.text);
+    // CLI の確認は渡した直後にも来るので、渡す前に判定へ反映する。
+    env.added.push(order.added, order.text);
     env.handover.pass(order.request, env.added.clone());
     let (answer, taken) = tokio::sync::oneshot::channel();
     let taken = match steers.send(provider::Steer { prompt, answer }).await {
@@ -2416,8 +2418,13 @@ async fn pass_steer(
         Err(_) => Ok(Ok(provider::Taken::NotNow)),
     };
     match taken {
+        Ok(Ok(provider::Taken::Passed)) => recount_refusals(env),
         // 返事が遅いだけなら、行方はアダプターが知らせる。
-        Err(_) | Ok(Ok(provider::Taken::Passed)) => {}
+        Err(_) => {
+            if env.handover.passed_is_written() {
+                recount_refusals(env);
+            }
+        }
         Ok(Ok(provider::Taken::NotNow)) => env.handover.passed_back(false),
         // 返事の前に CLI が終わった。
         Ok(Err(_)) => env.handover.passed_unknown(),

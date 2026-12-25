@@ -234,6 +234,8 @@ struct Steered {
     added: usize,
     /// 届いたか分からず、取り消しとしてだけ見せる物の数。
     unsure: usize,
+    /// 始める前に断り続けた操作を、まだ止めているか。
+    stops: bool,
     slot: provider::LiveSlot,
     cli: tempfile::TempDir,
 }
@@ -303,6 +305,15 @@ async fn steer(kind: ProviderKind, mode: &str, stop: bool) -> Steered {
     env.live = Some(slot.clone());
     env.handover = Handover::new(env.tx.clone(), Carried::load(Vec::new(), None), None);
     env.steer_waiting.set(true);
+    let blocked = PermissionDetail::Command {
+        command: "blocked".to_owned(),
+        timeout_secs: 60,
+        background: false,
+    };
+    for _ in 0..3 {
+        env.refusals().refused(&blocked);
+    }
+    let refusals = env.work_words.refusals.clone();
     let (waiting, added) = (env.steer_waiting.clone(), env.added.clone());
     // 立ち上げたままの CLI が送り口を持ち続けるので、終わりは待たない。
     std::thread::spawn(move || {
@@ -350,6 +361,7 @@ async fn steer(kind: ProviderKind, mode: &str, stop: bool) -> Steered {
         outcome,
         added: added.len(),
         unsure: unsure.len(),
+        stops: refusals.lock().unwrap().stops(&blocked),
         slot,
         cli,
     }
@@ -490,6 +502,19 @@ async fn 元のターンが失敗しても_続けて始まる途中の依頼の�
     };
     assert!(error.contains("API Error: 400 bad"), "{error}");
     close(&run);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 断った回数は_渡せたときだけ数え直し_渡せずに戻した依頼では数え直さない() {
+    for (kind, mode, stops) in [
+        (ProviderKind::Claude, "phone-first", true),
+        (ProviderKind::Claude, "step", false),
+        (ProviderKind::Codex, "step", false),
+    ] {
+        let run = steer(kind, mode, false).await;
+        assert_eq!(run.stops, stops, "{} {mode}", kind.id());
+        close(&run);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

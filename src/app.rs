@@ -69321,7 +69321,9 @@ mod tests {
         };
         field(&harness);
         harness.run_steps(2);
-        // カーソルを名前の途中へ動かすと閉じ、↑ は候補でなくカーソルを動かす。
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::ArrowDown);
+        harness.run_steps(2);
+        // カーソルを名前の途中へ動かしても開かず、↑ は候補でなくカーソルを動かす。
         harness.key_press(egui::Key::ArrowLeft);
         harness.run_steps(3);
         assert_eq!(shown(&harness), without);
@@ -69406,13 +69408,13 @@ mod tests {
         harness.run_steps(3);
         assert_eq!(harness.state().channel_input, "次は @claude-2 ");
         // 打ち切った名前（claude）も、claude-2 と並んで候補に残り、先頭に来る。Enter は改行せずに補う。
-        harness.state_mut().channel_input.push_str("@claude");
+        harness.event(egui::Event::Text("@claude".to_owned()));
         harness.run_steps(3);
         harness.key_press(egui::Key::Enter);
         harness.run_steps(3);
         assert_eq!(harness.state().channel_input, "次は @claude-2 @claude ");
         // ↑ は先頭から末尾へ回る。
-        harness.state_mut().channel_input.push_str("@cl");
+        harness.event(egui::Event::Text("@cl".to_owned()));
         harness.run_steps(3);
         harness.key_press(egui::Key::ArrowUp);
         harness.run_steps(2);
@@ -69428,7 +69430,7 @@ mod tests {
         let shown =
             |harness: &Harness<'_, TanacodeApp>| harness.query_all_by_label("@claude-2").count();
         let without = shown(&harness);
-        harness.state_mut().channel_input = "@clau".to_owned();
+        harness.event(egui::Event::Text("@clau".to_owned()));
         harness.run_steps(3);
         assert_eq!(shown(&harness), without + 1);
         harness.key_press(egui::Key::Escape);
@@ -69442,7 +69444,9 @@ mod tests {
             "@clau",
             "閉じたあとの Tab は補わない"
         );
-        harness.state_mut().channel_input = "@claud".to_owned();
+        harness.get_all_by_value("@clau").next().unwrap().click();
+        harness.run_steps(2);
+        harness.event(egui::Event::Text("d".to_owned()));
         harness.run_steps(3);
         assert_eq!(shown(&harness), without + 1);
         harness.state_mut().channel_input.clear();

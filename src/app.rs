@@ -13662,12 +13662,20 @@ impl TanacodeApp {
         };
         // 断った・取り下げたかは、答えの種類から決める（畳んだカードの印の色）。
         let declined = conversation::declines(&reply);
+        // 取り下げは届ける物が無いので、エージェントがいなくても「届かなかった」とはしない。
+        let delivered = agent.is_some() || matches!(reply, CardReply::Dismiss);
+        let reason = match &reply {
+            CardReply::Permission(PermissionAnswer::Deny(reason)) => reason.clone(),
+            _ => None,
+        };
         card.answered = Some(crate::card::CardAnswer {
             at,
             text,
             answers,
             declined,
             closed: false,
+            delivered: Some(delivered),
+            reason,
         });
         let card = card.clone();
         self.card_forms.borrow_mut().remove(post);
@@ -26475,7 +26483,7 @@ impl TanacodeApp {
                 mcp::ServerState::NeedsLogin { .. } => (theme::WARN, self.l.t("mcp_needs_login")),
                 mcp::ServerState::AuthFailed(_) => (theme::DANGER, self.l.t("mcp_auth_failed")),
             };
-            if mcp_server_row(ui, &server.name, color) {
+            if mcp_server_row(ui, &server.name, (&state, color)) {
                 ui.indent(("mcp_server_body", &server.name), |ui| {
                     ui.prose(RichText::new(&state).small().color(color));
                     // どの置き場に書いてあるか（全体の設定か、この作業フォルダか）。
@@ -35426,20 +35434,30 @@ fn welcome_step(
     clicked
 }
 
-/// MCP サーバーの一覧の 1 行（山形・状態の点・名前）。押すと開け閉めし、開いているかを返します。
-fn mcp_server_row(ui: &mut Ui, name: &str, color: Color32) -> bool {
+/// MCP サーバーの一覧の 1 行（山形・状態の点・名前）。押すと開け閉めし、開いているかを返します。閉じている間は、状態の文字を
+/// 名前の下に出します（開くと中身の頭に全文が出る）。読み上げの名前には、いつも状態を入れます。
+fn mcp_server_row(ui: &mut Ui, name: &str, (state, color): (&str, Color32)) -> bool {
     let open_id = ui.scope_id().with(("mcp_server_open", name));
     let mut open = ui.data(|data| data.get_temp::<bool>(open_id).unwrap_or(false));
-    let size = Vec2::new(ui.available_width(), tokens::ROW_SM);
+    let height = if open { tokens::ROW_SM } else { tokens::ROW_LG };
+    let size = Vec2::new(ui.available_width(), height);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open, name));
+    let speak = format!("{name}{}{state}", list::SPEAK_SEPARATOR);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open, &speak));
     if ui.is_rect_visible(rect) {
         if response.hovered() {
             ui.painter()
                 .rect_filled(rect, tokens::radius(tokens::R_SM), theme::BG_HOVER);
         }
         let half = IconSize::Small.px() / 2.0;
-        let y = rect.center().y;
+        let state = (!open).then(|| {
+            let left = tokens::SP_4 + 2.0 * half + tokens::SP_8 + tokens::SP_8 + tokens::SP_8;
+            let font = tokens::TextRole::Caption.font();
+            truncated(ui, state, font, color, rect.width() - left)
+        });
+        // 状態を出すときは、名前と合わせた 2 行を行の真ん中に置く。
+        let below = state.as_ref().map_or(0.0, |state| state.size().y);
+        let y = rect.center().y - below / 2.0;
         let chevron = Pos2::new(rect.left() + tokens::SP_4 + half, y);
         fx::paint_disclosure(ui, chevron, open_id, open, theme::TEXT_SECONDARY);
         let dot = Pos2::new(chevron.x + half + tokens::SP_8 + tokens::SP_4, y);
@@ -35452,11 +35470,15 @@ fn mcp_server_row(ui: &mut Ui, name: &str, color: Color32) -> bool {
             theme::TEXT_PRIMARY,
             rect.right() - left,
         );
+        let bottom = y + name.size().y / 2.0;
         ui.painter().galley(
             Pos2::new(left, y - name.size().y / 2.0),
             name,
             theme::TEXT_PRIMARY,
         );
+        if let Some(state) = state {
+            ui.painter().galley(Pos2::new(left, bottom), state, color);
+        }
         fx::focus_ring_if_focused(ui, &response, f32::from(tokens::R_SM));
     }
     if response
@@ -35986,6 +36008,10 @@ fn overview_section(
                 response.scroll_to_me(None);
                 view.focus_add = false;
             }
+        }
+        // 書いている間に文字をすべて消しても、欄を残す（書きかけがあって開いていた欄も、追加中の欄として扱う）。
+        if response.has_focus() && !view.focus_add {
+            view.adding = Some(section);
         }
         if response.lost_focus() {
             let empty = draft.trim().is_empty();
@@ -40521,6 +40547,124 @@ mod tests {
         view.adding = None;
         harness.run_steps(3);
         assert_eq!(fields(&harness), 0);
+    }
+
+    #[test]
+    fn 概要の書きかけを残した欄は_戻って文字をすべて消してもフォーカス中は残る() {
+        use egui::accesskit::Role;
+        let dir = workspace();
+        let mut app = empty_app(true, dir.path());
+        app.invite_new_agent(0, None, None);
+        let channel = app.channels[0].id.clone();
+        app.view = View::Channel(0);
+        app.tab = WorkbenchTab::Overview;
+        // 書きかけを残してチャンネルを移り、戻った形（追加中の区切りは覚えていない）。
+        app.overview_view
+            .drafts
+            .insert((channel, "purpose"), "あ".to_owned());
+        let hint = app.l.t("overview_add_hint");
+        let mut harness = harness(app);
+        harness.run_steps(3);
+        assert_eq!(harness.state().overview_view.adding, None);
+        harness
+            .get_all_by_role(Role::TextInput)
+            .find(|node| node.value().as_deref() == Some("あ"))
+            .unwrap()
+            .focus();
+        harness.run_steps(3);
+        // カーソルが前と後ろのどちらにあっても消えるようにする。
+        harness.key_press(egui::Key::Backspace);
+        harness.key_press(egui::Key::Delete);
+        harness.run_steps(3);
+        let fields = |harness: &Harness<'static, TanacodeApp>| {
+            harness
+                .query_all_by(|node| node.placeholder() == Some(hint.as_str()))
+                .count()
+        };
+        let written = |harness: &Harness<'static, TanacodeApp>| {
+            let drafts = &harness.state().overview_view.drafts;
+            drafts.values().any(|draft| !draft.is_empty())
+        };
+        assert!(!written(&harness));
+        assert_eq!(fields(&harness), 1);
+        // 続けて書ける。空にして離れると閉じる。
+        harness.event(egui::Event::Text("い".to_owned()));
+        harness.run_steps(3);
+        assert!(written(&harness));
+        harness.key_press(egui::Key::Backspace);
+        harness.run_steps(3);
+        harness.key_press(egui::Key::Escape);
+        harness.run_steps(3);
+        assert_eq!(fields(&harness), 0);
+    }
+
+    #[test]
+    fn mcp_サーバーの行は_閉じていても状態を文字で出し_読み上げにも入れる() {
+        for (name, state) in [
+            ("github", "Connected (3 tools)"),
+            ("notion", "Sign-in required"),
+        ] {
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(280.0, 120.0))
+                .with_context_setup(theme::apply)
+                .build_ui(move |ui| {
+                    mcp_server_row(ui, name, (state, theme::WARN));
+                });
+            harness.run_steps(3);
+            let label = format!("{name} · {state}");
+            let shown = |harness: &Harness<'static, ()>| {
+                harness.output().shapes.iter().any(|clipped| {
+                    matches!(&clipped.shape, egui::Shape::Text(text) if text.galley.text() == state)
+                })
+            };
+            assert!(shown(&harness), "{name}");
+            harness.get_by_label(&label).click();
+            harness.run_steps(3);
+            // 開くと中身の頭に全文が出るので、行には重ねて出さない。
+            assert!(!shown(&harness), "{name}");
+            harness.get_by_label(&label);
+        }
+    }
+
+    #[test]
+    fn 依頼したエージェントが既にいないカードは_許可しても届いていないと記録する() {
+        let dir = workspace();
+        let mut app = empty_app(true, dir.path());
+        for gone in [true, false] {
+            let agent = if gone {
+                "gone".to_owned()
+            } else {
+                app.agents[0].key.clone()
+            };
+            let post = app.channels[0].post(Member::User, String::new(), None, vec![]);
+            let found = app.channels[0].posts.iter_mut().find(|p| p.id == post);
+            found.unwrap().card = Some(crate::card::Card {
+                agent,
+                label: "Claude Code".to_owned(),
+                origin: None,
+                kind: crate::card::CardKind::Permission {
+                    description: None,
+                    detail: PermissionDetail::Command {
+                        command: "npm test".to_owned(),
+                        timeout_secs: 60,
+                        background: false,
+                    },
+                    skill_call: None,
+                },
+                answered: None,
+            });
+            let reason = Some("まだ早い".to_owned());
+            let answer = if gone {
+                PermissionAnswer::Allow
+            } else {
+                PermissionAnswer::Deny(reason.clone())
+            };
+            app.answer_card(0, &post, CardReply::Permission(answer));
+            let card = app.channels[0].find(&post).unwrap().card.clone().unwrap();
+            let answered = card.answered.unwrap();
+            assert_eq!(answered.delivered, Some(!gone));
+            assert_eq!(answered.reason, reason.filter(|_| !gone));
+        }
     }
 
     #[test]
@@ -60079,6 +60223,8 @@ mod tests {
                             answers: Vec::new(),
                             declined: false,
                             closed: false,
+                            delivered: None,
+                            reason: None,
                         }),
                     });
                     true
@@ -68520,6 +68666,8 @@ mod tests {
                     answers: Vec::new(),
                     declined: false,
                     closed: false,
+                    delivered: None,
+                    reason: None,
                 }),
             });
             if in_thread {

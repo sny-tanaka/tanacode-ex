@@ -253,6 +253,7 @@ impl WalkView {
                                     text_button(ui, Icon::Send, &texts.ask, ButtonTone::Primary)
                                 })
                                 .inner
+                                .tip_keys(&texts.ask, "Enter")
                                 .clicked();
                             let id = ui.scope_id().with("walkthrough_question");
                             let response = crate::widgets::TextField::single(&mut self.question)

@@ -290,8 +290,8 @@ const ANSWERED_TITLE_MIN: f32 = 80.0;
 
 /// 答えたあとのカード（畳んだ 1 行）の中身。
 pub(super) struct Answered<'a> {
-    /// 断った・取り下げたなら真（ErrorCircle `DANGER`）。答えたなら CheckCircle `OK`。
-    pub declined: bool,
+    /// 左の印（`answered_parts`）。
+    pub mark: (Icon, Color32),
     /// 種類のアイコン（何のカードだったかは、文字ではなくこれで表す）。
     pub kind: Icon,
     /// カードの題（読み上げとツールチップに出す）。
@@ -352,11 +352,7 @@ pub(super) fn answered_card(
                     ui.painter()
                         .rect_filled(rect, tokens::radius(tokens::R_MD), tokens::WHITE_A04);
                 }
-                let (icon, color) = if answered.declined {
-                    (Icon::ErrorCircle, theme::DANGER)
-                } else {
-                    (Icon::CheckCircle, theme::OK)
-                };
+                let (icon, color) = answered.mark;
                 let mut x = title_left;
                 for (left, icon, color) in [
                     (rect.left() + tokens::SP_12, icon, color),
@@ -1772,6 +1768,64 @@ pub(super) fn declines(reply: &CardReply) -> bool {
     )
 }
 
+/// 畳んだ 1 行の中身。
+struct AnsweredParts {
+    mark: (Icon, Color32),
+    kind: Icon,
+    summary: String,
+    note: String,
+}
+
+/// 答えたカードの畳んだ 1 行に出す物を決めます。
+///
+/// 主に出す中身は、質問なら選んだ答え、許可なら何の許可か（コマンド・パス・サイトなど）、ほかは答えの文。拒否したときは
+/// 人が書いた理由だけを後ろに添えます。依頼したエージェントが既にいなければ、実行されたように見えないよう、届いていない
+/// ことを主にして、完了のチェックを使いません。
+fn answered_parts(
+    l: &L10n,
+    card: &crate::card::Card,
+    answered: &crate::card::CardAnswer,
+) -> AnsweredParts {
+    let (kind, summary) = match &card.kind {
+        // 届いたかを記録していない以前のバージョンの許可は、実行されたか分からないので、答えの文をそのまま出す。
+        crate::card::CardKind::Permission { detail, .. } if answered.delivered.is_none() => {
+            (permission_icon(detail), answered.text.clone())
+        }
+        crate::card::CardKind::Permission { detail, .. } => (
+            permission_icon(detail),
+            permission_subject(detail).to_owned(),
+        ),
+        _ if answered.answers.is_empty() => (Icon::Question, answered.text.clone()),
+        _ => (
+            Icon::Question,
+            answered
+                .answers
+                .iter()
+                .map(|item| item.answer.as_str())
+                .collect::<Vec<_>>()
+                .join(" · "),
+        ),
+    };
+    if answered.delivered == Some(false) {
+        return AnsweredParts {
+            mark: (Icon::AlertCircle, theme::TEXT_SECONDARY),
+            kind,
+            summary: l.t("card_agent_gone"),
+            note: summary,
+        };
+    }
+    AnsweredParts {
+        mark: if answered.declined {
+            (Icon::ErrorCircle, theme::DANGER)
+        } else {
+            (Icon::CheckCircle, theme::OK)
+        },
+        kind,
+        summary,
+        note: answered.reason.clone().unwrap_or_default(),
+    }
+}
+
 /// チャンネルの投稿のカード（答えたあと）: 畳んだ 1 行。開くと、許可なら元の中身、質問なら質問ごとの答え。
 pub(super) fn answered_post_card(ui: &mut Ui, l: &L10n, post: &Post, card: &crate::card::Card) {
     // 前の版の計画のカードで、まだ閉じていない物（読み戻して閉じる前）も、閉じた記録として出す。
@@ -1785,6 +1839,8 @@ pub(super) fn answered_post_card(ui: &mut Ui, l: &L10n, post: &Post, card: &crat
                 answers: Vec::new(),
                 declined: true,
                 closed: true,
+                delivered: None,
+                reason: None,
             };
             &not_closed_yet
         }
@@ -1804,30 +1860,12 @@ pub(super) fn answered_post_card(ui: &mut Ui, l: &L10n, post: &Post, card: &crat
         | crate::card::CardKind::Unknown(_)
         | crate::card::CardKind::MasterLog { .. } => &[],
     };
-    // 主に出す中身: 質問なら選んだ答え、許可なら何の許可か（コマンド・パス・サイトなど）、ほかは答えの文。
-    // 許可で拒否したときは、答えの文（理由）を後ろに添える。
-    let (kind, summary, note) = match &card.kind {
-        crate::card::CardKind::Permission { detail, .. } => (
-            permission_icon(detail),
-            permission_subject(detail).to_owned(),
-            if answered.declined {
-                answered.text.clone()
-            } else {
-                String::new()
-            },
-        ),
-        _ if answered.answers.is_empty() => (Icon::Question, answered.text.clone(), String::new()),
-        _ => (
-            Icon::Question,
-            answered
-                .answers
-                .iter()
-                .map(|item| item.answer.as_str())
-                .collect::<Vec<_>>()
-                .join(" · "),
-            String::new(),
-        ),
-    };
+    let AnsweredParts {
+        mark,
+        kind,
+        summary,
+        note,
+    } = answered_parts(l, card, answered);
     // アプリが閉じたカードは、人が答えたのではないので「あなた」と出さない。
     let right = if answered.closed {
         String::new()
@@ -1836,7 +1874,7 @@ pub(super) fn answered_post_card(ui: &mut Ui, l: &L10n, post: &Post, card: &crat
             .replace("{time}", &post_clock(answered.at, store::now_secs()))
     };
     let row = Answered {
-        declined: answered.declined,
+        mark,
         kind,
         title: &title,
         summary: &summary,
@@ -5606,12 +5644,75 @@ mod tests {
                 answers: Vec::new(),
                 declined: false,
                 closed: false,
+                delivered: None,
+                reason: None,
             }),
         };
         move |ui| {
             let id = ui.scope_id().with(("answered", &post.id)).with("open");
             ui.data_mut(|data| data.insert_temp(id, true));
             answered_post_card(ui, &l, &post, &card);
+        }
+    }
+
+    #[test]
+    fn 答えた許可の行は_届いていなければそう書いてチェックを使わず_拒否には理由だけを添える() {
+        use egui_kittest::kittest::Queryable;
+        let mut channel = crate::channel::Channel::new("general".to_owned(), "m".to_owned());
+        channel.post(Member::User, String::new(), None, vec![]);
+        let post = channel.posts.iter().next().unwrap().clone();
+        for is_ja in [true, false] {
+            let l = L10n::load(is_ja);
+            let card =
+                |declined: bool, delivered: Option<bool>, reason: Option<&str>| crate::card::Card {
+                    agent: "a".to_owned(),
+                    label: "Claude Code".to_owned(),
+                    origin: None,
+                    kind: crate::card::CardKind::Permission {
+                        description: None,
+                        detail: PermissionDetail::Command {
+                            command: "npm test".to_owned(),
+                            timeout_secs: 60,
+                            background: false,
+                        },
+                        skill_call: None,
+                    },
+                    answered: Some(crate::card::CardAnswer {
+                        at: 0,
+                        text: "TEXT npm test".to_owned(),
+                        answers: Vec::new(),
+                        declined,
+                        closed: false,
+                        delivered,
+                        reason: reason.map(str::to_owned),
+                    }),
+                };
+            let parts = |card: &crate::card::Card| {
+                let parts = answered_parts(&l, card, card.answered.as_ref().unwrap());
+                (parts.mark, parts.summary, parts.note)
+            };
+            let done = (Icon::CheckCircle, theme::OK);
+            let command = "npm test".to_owned();
+            let allowed = card(false, Some(true), None);
+            assert_eq!(parts(&allowed), (done, command.clone(), String::new()));
+            // エージェントが既にいない: 届いていないことを主にし、チェックと緑を使わない。
+            let gone = card(false, Some(false), None);
+            let (mark, summary, note) = parts(&gone);
+            assert!(mark.0 != done.0 && mark.1 != done.1);
+            assert_eq!((summary, note), (l.t("card_agent_gone"), command.clone()));
+            // 拒否: 後ろは理由だけ（コマンドを繰り返さない）。
+            let denied = card(true, Some(true), Some("too early"));
+            let danger = (Icon::ErrorCircle, theme::DANGER);
+            assert_eq!(parts(&denied), (danger, command, "too early".to_owned()));
+            // 以前のバージョンの記録は、答えの文をそのまま出す。
+            assert_eq!(parts(&card(false, None, None)).1, "TEXT npm test");
+            // 画面の行（読み上げの名前）にも、届いていないことが出る。
+            let (post, row_l) = (post.clone(), l.clone());
+            let mut harness = narrow_harness(480.0, move |ui| {
+                answered_post_card(ui, &row_l, &post, &gone);
+            });
+            harness.run_steps(2);
+            harness.get_by_label_contains(&l.t("card_agent_gone"));
         }
     }
 

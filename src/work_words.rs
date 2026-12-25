@@ -1,8 +1,8 @@
 //! 今の作業の元になった人の文と、依頼を渡したあとに届いた人の文。取り消せない操作を頼まれたかの判定
 //! （`judge::asked_by_user`）に見せます。
 //!
-//! - 作業には ID が 1 つあり、元の依頼と見始める番号を [`Works`] が ID ごとに持ちます。質問・確認のカードと再開の予約は
-//!   その ID を覚え、答えや再開はその作業だけを続けます。間に別の作業が始まっても混ざりません。
+//! - 作業には ID が 1 つあり、元の依頼と見始める番号を [`Works`] が ID ごとに持ちます。質問・確認のカード・再開の予約・
+//!   バックグラウンドのコマンドはその ID を覚え、答え・再開・コマンドの終了はその作業だけを続けます。間に別の作業が始まっても混ざりません。
 //! - 根拠にする文（[`Work::words`]）は、作業を始めた依頼と、その作業の途中で届いた依頼だけです。ほかのエージェントの投稿で
 //!   始まった作業は、投稿の ID から元の依頼をたどります。
 //! - 依頼が通ってきた会話とスレッドに、そのあと届いた人の文は、取り消し・禁止・条件の追加としてだけ使います
@@ -12,6 +12,7 @@
 
 use crate::judge::{AddedNow, Task, TextPart, UserText, UserWords};
 use crate::question::Answer;
+use crate::scheduled::Origin;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -41,8 +42,13 @@ pub(crate) enum Said {
     Answers(Vec<Answer>),
     /// 確認を断った（操作と理由）。
     Denied(String),
-    /// 前の投稿を書き直した（今の文）。
-    Edited(String),
+    /// 前の投稿を書き直した。
+    Edited {
+        /// 書き直した文の番号。
+        of: u64,
+        before: String,
+        now: String,
+    },
 }
 
 impl Said {
@@ -71,8 +77,8 @@ impl Said {
         Self::Text(fits.then_some(text))
     }
 
-    /// 判定に見せる文。見せられなければ `None`。
-    fn shown(&self) -> Option<String> {
+    /// 判定に見せる文。見せられなければ `None`。`requests` は、根拠の側に見せる依頼の番号。
+    fn shown(&self, requests: &[u64]) -> Option<String> {
         Some(match self {
             Self::Text(text) => text.clone()?,
             Self::Answers(answers) => {
@@ -90,9 +96,12 @@ impl Said {
                 shown.join("\n")
             }
             Self::Denied(text) => format!("(the user denied this action) {text}"),
-            Self::Edited(text) => {
-                format!("(the user edited an earlier message; it now reads) {text}")
+            Self::Edited { of, now, .. } if requests.contains(of) => {
+                format!("(the user edited the request itself; the request now reads) {now}")
             }
+            Self::Edited { before, now, .. } => format!(
+                "(the user edited another message, not the request) before: {before}\nafter: {now}"
+            ),
         })
     }
 }
@@ -166,10 +175,18 @@ impl HumanLog {
     }
 
     /// 人が投稿 `id` を書き直した。前の文は根拠のまま残し、今の文は取り消し・条件の追加としてだけ見せます。
-    pub(crate) fn edited(&self, id: &str, text: &str) {
-        let places = self.entries().find(id).map(|entry| entry.places.clone());
-        if let Some(places) = places {
-            self.say(None, places, Said::Edited(text.to_owned()));
+    pub(crate) fn edited(&self, id: &str, before: &str, now: &str) {
+        let found = self
+            .entries()
+            .find(id)
+            .map(|entry| (entry.at, entry.places.clone()));
+        if let Some((of, places)) = found {
+            let said = Said::Edited {
+                of,
+                before: before.to_owned(),
+                now: now.to_owned(),
+            };
+            self.say(None, places, said);
         }
     }
 
@@ -295,12 +312,24 @@ pub(crate) struct Works {
     posted: Kept<Work>,
     /// カードの投稿の ID と、カードを出した作業の ID。
     cards: Kept<String>,
+    /// 作業の ID と、きっかけの投稿。
+    origins: Kept<Origin>,
     pub log: HumanLog,
 }
 
 impl Works {
     pub(crate) fn get(&self, id: &str) -> Option<&Work> {
         self.works.get(id)
+    }
+
+    pub(crate) fn set_origin(&mut self, origin: Origin) {
+        let work = origin.work.clone();
+        self.origins.put(&work, origin);
+    }
+
+    /// 作業 `id` のきっかけの投稿。
+    pub(crate) fn origin(&self, id: &str) -> Option<&Origin> {
+        self.origins.get(id)
     }
 
     /// 作業 `id` の途中で人の依頼が届いた。
@@ -456,7 +485,7 @@ impl LiveWork {
             words.later.extend(added.own.map(|text| gone(&text)));
         }
         for (_, said) in said.iter().filter(|(at, _)| !shown.contains(at)) {
-            match said.shown() {
+            match said.shown(&shown) {
                 Some(text) => words.later.push(text),
                 None => hidden = true,
             }

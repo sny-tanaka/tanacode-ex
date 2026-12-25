@@ -833,6 +833,7 @@ impl Channel {
 
     /// 書き手が投稿の本文を直します。メンションの相手は変えず、だれにも届け直しません。
     /// 直したら真、同じ本文なら偽、投稿が無いか書き手でないか消した投稿なら誤りを返します。
+    #[cfg(test)]
     pub(crate) fn edit(&mut self, post: &str, by: &Member, text: String) -> Result<bool, String> {
         let at = self.own_post(post, by)?;
         // 同じ本文なら触れない（版を進めない）。
@@ -866,6 +867,7 @@ impl Channel {
     }
 
     /// 書き手 `by` の、消していない投稿 `id` の位置。
+    #[cfg(test)]
     fn own_post(&self, id: &str, by: &Member) -> Result<usize, String> {
         let at = self
             .posts

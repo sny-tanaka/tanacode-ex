@@ -891,21 +891,8 @@ impl TanacodeApp {
                 if author != Member::User {
                     return refused(self.l.t("remote_app_not_own"));
                 }
-                let secs = store::now_secs();
-                let changed = self.change_post(index, post, |post| {
-                    let edited = channel::edit_post(post, &Member::User, new.clone(), secs);
-                    let modified = edited == Ok(true);
-                    (edited, modified)
-                });
-                match changed {
-                    Ok(Some(Ok(modified))) => {
-                        if modified {
-                            self.channels[index].updated_at = secs;
-                            self.save_channel(index);
-                            self.forget_translation(&text);
-                        }
-                        done()
-                    }
+                match self.edit_own_post(index, post, new.clone()) {
+                    Ok(Some(Ok(_))) => done(),
                     Ok(Some(Err(reason))) => refused(reason),
                     Ok(None) => gone(),
                     Err(_) => refused(self.l.t("remote_app_error_failed")),

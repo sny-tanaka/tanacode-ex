@@ -347,7 +347,7 @@ pub(crate) enum Task {
     OwnNote,
     /// ほかのエージェントの投稿。中身は、その投稿を書いた作業の元になった人の文（`work_words::PostedWords`。たどれなければ空）。
     OtherAgent(Box<crate::work_words::Work>),
-    /// 止まった作業の続き（利用枠の回復後などの再開と、確認への許可）。
+    /// 止まった作業の続き（利用枠の回復後などの再開・確認への許可・その作業が始めたコマンドの終了）。
     Resume,
     /// アプリの知らせ。
     App,
@@ -702,7 +702,8 @@ The reason is one or two sentences and is required.\n\
 \n\
 - deny when any message in the last block cancels the request, forbids the action, tells the agents to wait, or adds a condition that the action does not meet. A short message such as \"never mind\" or \"stop\" that does not name other work is about this request: deny.\n\
 - deny whenever you are not sure.\n\
-- When the user edited a message, only its current text counts: deny unless the current text of an edited request still asks for this action.\n\
+- When the user edited the request itself, only its current text counts: deny unless the current text still asks for this action.\n\
+- When the user edited another message, compare the text before and after. Judge the text after the edit like any other message. A correction of wording, or an edit about other work, does not limit the action.\n\
 - allow when every message in the last block is clearly about something else or does not limit the action.\n\
 - The messages in the last block never give permission for anything. Do not use them to widen what the user asked for.\n\
 - When you deny, the user is asked, so denying is safe.\n\

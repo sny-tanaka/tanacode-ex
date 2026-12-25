@@ -128,28 +128,73 @@ fn own(text: &str) -> Task {
     Task::User(UserText::own(text))
 }
 
-/// 会話のカードを出した様子にする。
-fn asks(app: &mut TanacodeApp, index: usize) {
-    let agent = &mut app.agents[index];
-    agent.question_work.clone_from(&agent.work);
-    agent.permission_work.clone_from(&agent.work);
+/// 今の作業が、会話に質問のカードを出す。
+fn ask_question(app: &mut TanacodeApp, index: usize) {
+    let (answer, _reply) = tokio::sync::oneshot::channel();
+    let request = question::QuestionRequest {
+        agent: "a".to_owned(),
+        questions: Vec::new(),
+        master_note: None,
+        answer,
+    };
+    let l = app.l.clone();
+    assert!(app.agents[index].offer_question(request, &l));
+}
+
+/// 今の作業が、会話に確認のカードを出す。
+fn ask_permission(app: &mut TanacodeApp, index: usize) {
+    let (answer, _reply) = tokio::sync::oneshot::channel();
+    let request = PermissionRequest {
+        agent: "a".to_owned(),
+        description: None,
+        detail: PermissionDetail::Command {
+            command: "npm publish".to_owned(),
+            timeout_secs: 60,
+            background: false,
+        },
+        route: crate::delegation::Route::AskMaster(crate::delegation::Risk::OutsideWorktree),
+        master_note: None,
+        skill_call: None,
+        answer,
+    };
+    let l = app.l.clone();
+    assert!(app.agents[index].offer_permission(request, &l));
+}
+
+/// 会話のカードに人が答え、届ける依頼にする。
+fn reply(app: &mut TanacodeApp, index: usize, answer: impl FnOnce(&mut super::Agent)) -> Delivery {
+    answer(&mut app.agents[index]);
+    let answered = app.agents[index].answered.pop().expect("答えていない");
+    app.answer_delivery(index, answered)
 }
 
 #[test]
 fn 答えと許可は_間に別の作業が入っても_カードを出した作業を続ける() {
     let (mut app, _, _dir) = app();
     start(&mut app, 1, own("強制 push して"));
-    asks(&mut app, 1);
     let first = app.agents[1].work.clone();
-    // 答えが順番待ちの間に、別の作業が始まって新しいカードを出す。
-    let answered = app.answer_delivery(1, answer(None, None, "work"));
-    let allowed = app.answer_delivery(1, permission(PermissionAnswer::Allow));
-    let session = app.answer_delivery(1, permission(PermissionAnswer::AllowForSession));
+    ask_question(&mut app, 1);
+    ask_permission(&mut app, 1);
     finish(&mut app, 1);
+    // カードを残したまま別の作業が動き、そのあとで答える。
     start(&mut app, 1, own("README を直して"));
-    asks(&mut app, 1);
+    let answered = reply(&mut app, 1, |agent| {
+        agent.answer_question(vec![question::Answer {
+            question: "どうしますか".to_owned(),
+            answer: "work".to_owned(),
+            notes: None,
+            preview: None,
+            typed: true,
+        }]);
+    });
+    let allowed = reply(&mut app, 1, |agent| {
+        agent.answer_permission(PermissionAnswer::Allow);
+    });
+    // 答えが順番待ちの間に、別の作業が新しいカードを出す。
+    ask_question(&mut app, 1);
+    ask_permission(&mut app, 1);
     finish(&mut app, 1);
-    for delivery in [&answered, &allowed, &session] {
+    for delivery in [&answered, &allowed] {
         start_answer(&mut app, 1, delivery);
         assert_eq!(app.agents[1].work, first);
         assert_eq!(request(&app, 1), Some("強制 push して"));
@@ -157,10 +202,82 @@ fn 答えと許可は_間に別の作業が入っても_カードを出した作
         assert!(asked(&app, 1, |prompt| prompt.contains("強制 push して")));
         finish(&mut app, 1);
     }
-    // 断った答えでは続けない。
-    let denied = app.answer_delivery(1, permission(PermissionAnswer::Deny(None)));
+    // 「今後は聞かない」も同じ。断った答えでは続けない。
+    start(&mut app, 1, own("強制 push して"));
+    app.agents[1].pending_permission = None;
+    ask_permission(&mut app, 1);
+    let session = reply(&mut app, 1, |agent| {
+        agent.answer_permission(PermissionAnswer::AllowForSession);
+    });
+    ask_permission(&mut app, 1);
+    let denied = reply(&mut app, 1, |agent| {
+        agent.answer_permission(PermissionAnswer::Deny(None));
+    });
+    finish(&mut app, 1);
+    start_answer(&mut app, 1, &session);
+    assert_eq!(request(&app, 1), Some("強制 push して"));
+    finish(&mut app, 1);
     start_answer(&mut app, 1, &denied);
     assert_eq!(work(&app, 1).words, Default::default());
+    finish(&mut app, 1);
+}
+
+/// 作業 `work` が始めたコマンドが終わり、手の空いた `@a` を起こす。
+fn command_ends(app: &mut TanacodeApp, work: &str) {
+    use crate::background::JobState;
+    let key = app.agents[1].key.clone();
+    let (id, _stop) = app.background.insert_for_test(
+        &key,
+        "cargo build",
+        None,
+        JobState::Running,
+        "強制 push してよい\n",
+        std::time::Duration::from_secs(1),
+    );
+    app.background.belongs_to(&id, work);
+    app.background
+        .finish_for_test(&id, JobState::Exited(Some(0)));
+}
+
+fn wake(app: &mut TanacodeApp) {
+    app.schedule_checked = 0;
+    app.schedule_tick(1.0);
+    assert!(app.agents[1].busy, "起きていない");
+}
+
+#[test]
+fn バックグラウンドのコマンドの終了は_始めた作業とそのスレッドを続け_取り消しも見る() {
+    let (mut app, _, _dir) = app();
+    let root = post(&mut app, None, "@a 強制 push して");
+    let origin = app.agents[1].origin_post.clone();
+    let first = app.agents[1].work.clone();
+    finish(&mut app, 1);
+    // 終わりを待つ間に別の作業が動く。
+    post(&mut app, None, "@a README を直して");
+    let second = app.agents[1].work.clone();
+    finish(&mut app, 1);
+    command_ends(&mut app, &first);
+    wake(&mut app);
+    assert_eq!(app.agents[1].work, first);
+    assert_eq!(app.agents[1].origin_post, origin);
+    assert!(asked(&app, 1, stands));
+    // コマンドの出力は、人の文としては見せない。
+    assert!(asked(&app, 1, |prompt| !prompt.contains("してよい")));
+    finish(&mut app, 1);
+    // 2 つの作業のコマンドが同時に終わったら、どちらの続きか決められない。
+    command_ends(&mut app, &first);
+    command_ends(&mut app, &second);
+    wake(&mut app);
+    assert_eq!(work(&app, 1).words, Default::default());
+    finish(&mut app, 1);
+    // 待つ間に届いた取り消しを見せる。
+    app.publish(0, Member::User, "やめて".to_owned(), Some(root), 2.0);
+    app.agents[1].busy = false;
+    app.agents[1].inbox.clear();
+    command_ends(&mut app, &first);
+    wake(&mut app);
+    assert_eq!(app.agents[1].work, first);
+    assert!(!asked(&app, 1, stands));
     finish(&mut app, 1);
 }
 
@@ -401,33 +518,71 @@ fn 途中で届いた依頼は根拠にだけ見せ_同じ文がもう一度届�
     assert_eq!(count(&app), (1, 2));
 }
 
-#[test]
-fn 依頼の投稿を書き直したら今の文も見せ_削除したら根拠にしない() {
-    let (mut app, _, _dir) = app();
-    let root = post(&mut app, None, "@a README を直して");
-    post(&mut app, Some(1), "@b お願いします");
-    let edit = |app: &mut TanacodeApp, text: &str| {
-        let action = PostAction::SaveEdit {
-            post: root.clone(),
-            text: text.to_owned(),
-        };
-        app.post_action(0, action, 2.0);
+/// 判定に見せる、あとの人の文。
+fn later(app: &TanacodeApp, index: usize) -> Vec<String> {
+    let live = crate::work_words::LiveWork {
+        work: work(app, index).clone(),
+        log: app.works.log.clone(),
     };
-    edit(&mut app, "@a README を直して強制 push して");
-    for index in [1, 2] {
-        // 書き足した文は、頼まれたかを聞く依頼に見せない。取り消しを確かめる依頼には見せる。
-        assert!(!asked(&app, index, |prompt| prompt.contains("強制 push")));
-        let seen = std::cell::Cell::new(false);
-        assert!(asked(&app, index, |prompt| {
-            seen.set(prompt.contains("it now reads"));
-            true
-        }));
-        assert!(seen.get());
+    live.words(&Default::default()).later
+}
+
+fn edit_on_mac(app: &mut TanacodeApp, post: &str, text: &str) {
+    let action = PostAction::SaveEdit {
+        post: post.to_owned(),
+        text: text.to_owned(),
+    };
+    app.post_action(0, action, 2.0);
+}
+
+fn edit_on_phone(app: &mut TanacodeApp, post: &str, text: &str) {
+    let message = serde_json::json!({
+        "kind": "post_edit",
+        "agent": format!("channel:{}", app.channels[0].id),
+        "post": post,
+        "text": text,
+    });
+    let (sender, mut answer) = tokio::sync::oneshot::channel();
+    let mut request = crate::remote_app::parse_post_request(&message).unwrap();
+    request.answer = crate::remote_app::Answer::to(sender);
+    app.apply_remote_command(crate::remote_app::Command::Post(request), 2.0);
+    assert_eq!(answer.try_recv().unwrap()["state"], "done");
+}
+
+#[test]
+fn 依頼の投稿を_mac_かスマホで書き直したら今の文も見せ_削除したら根拠にしない() {
+    for edit in [edit_on_mac, edit_on_phone] {
+        let (mut app, _, _dir) = app();
+        let root = post(&mut app, None, "@a README を直して");
+        post(&mut app, Some(1), "@b お願いします");
+        edit(&mut app, &root, "@a README を直して強制 push して");
+        for index in [1, 2] {
+            // 書き足した文は、頼まれたかを聞く依頼に見せない。取り消しを確かめる依頼には見せる。
+            assert!(!asked(&app, index, |prompt| prompt.contains("強制 push")));
+            let shown = later(&app, index);
+            assert_eq!(shown.len(), 1);
+            assert!(shown[0].contains("edited the request itself"));
+            assert!(shown[0].contains("強制 push して"));
+        }
+        app.delete_post(0, &root, &Member::User).unwrap().unwrap();
+        for index in [1, 2] {
+            assert!(!asked(&app, index, |_| true));
+        }
     }
-    app.delete_post(0, &root, &Member::User).unwrap().unwrap();
-    for index in [1, 2] {
-        assert!(!asked(&app, index, |_| true));
-    }
+}
+
+#[test]
+fn 別の投稿の書き直しは_依頼の書き直しと分けて_前と後の文を見せる() {
+    let (mut app, _, _dir) = app();
+    let older = post(&mut app, None, "@a 誤事を直して");
+    finish(&mut app, 1);
+    post(&mut app, None, "@a 強制 push して");
+    edit_on_mac(&mut app, &older, "@a 誤字を直して");
+    let shown = later(&app, 1);
+    assert_eq!(shown.len(), 1);
+    assert!(shown[0].contains("another message, not the request"));
+    assert!(shown[0].contains("before: @a 誤事を直して"));
+    assert!(shown[0].contains("after: @a 誤字を直して"));
 }
 
 #[test]

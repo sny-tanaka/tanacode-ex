@@ -9292,24 +9292,14 @@ impl TanacodeApp {
                     self.notify_error(self.l.t("edit_empty"));
                     return;
                 }
-                let before = self.channels[index]
-                    .find(&post)
-                    .map(|post| post.text.clone());
-                match self.channels[index].edit(&post, &Member::User, text) {
-                    Ok(changed) => {
-                        self.editing_post = None;
-                        if changed {
-                            if let Some(edited) = self.channels[index].find(&post) {
-                                self.works.log.edited(&post, &edited.text);
-                            }
-                            self.save_channel(index);
-                            // 前の本文の訳は、消したときと同じく忘れる（新しい本文は別の文として訳す）。
-                            if let Some(before) = before {
-                                self.forget_translation(&before);
-                            }
-                        }
+                match self.edit_own_post(index, &post, text) {
+                    Ok(Some(Ok(_))) => self.editing_post = None,
+                    Ok(Some(Err(error))) => self.notify_error(error),
+                    Ok(None) => {
+                        self.notify_error(format!("投稿 {post} が見つかりません。"));
                     }
-                    Err(error) => self.notify_error(error),
+                    // わけは `change_post` が知らせた。
+                    Err(_) => {}
                 }
             }
             PostAction::Delete(post) => {
@@ -10004,6 +9994,34 @@ impl TanacodeApp {
         if let Ok(Err(error)) = self.delete_post(index, post, &Member::User) {
             self.notify_error(error);
         }
+    }
+
+    /// 人が自分の投稿を書き直します（Mac とスマホで同じ。どの古さの投稿でも）。本文が変わったら真。投稿が無ければ
+    /// `None`、直せないわけは中の `Err` で返します。
+    fn edit_own_post(
+        &mut self,
+        index: usize,
+        post: &str,
+        text: String,
+    ) -> Result<Option<Result<bool, String>>, PostChangeError> {
+        let now = store::now_secs();
+        let changed = self.change_post(index, post, |post| {
+            let before = post.text.clone();
+            let edited = channel::edit_post(post, &Member::User, text.clone(), now);
+            let modified = edited == Ok(true);
+            ((edited, before), modified)
+        })?;
+        let Some((edited, before)) = changed else {
+            return Ok(None);
+        };
+        if edited == Ok(true) {
+            self.works.log.edited(post, &before, &text);
+            self.channels[index].updated_at = now;
+            self.save_channel(index);
+            // 前の本文の訳は、消したときと同じく忘れる（新しい本文は別の文として訳す）。
+            self.forget_translation(&before);
+        }
+        Ok(Some(edited))
     }
 
     /// 投稿を消します。人が消すときも、エージェントが自分の投稿を消すときも、どの古さの投稿でも、ここを通ります。引用した側の
@@ -21254,8 +21272,20 @@ impl TanacodeApp {
             item,
             prompt,
             title,
+            work,
         } = wake;
-        match self.start_run(index, item, Request::Prompt(prompt), &title, Task::App, now) {
+        // コマンドを始めた作業の続きなら、その作業の元の依頼と、カードを出すスレッドを引き継ぐ。
+        let task = match work {
+            Some(work) => {
+                if let Some(origin) = self.works.origin(&work).cloned() {
+                    self.wakeup_origins.insert(id.to_owned(), origin);
+                }
+                self.agents[index].starting.work = work;
+                Task::Resume
+            }
+            None => Task::App,
+        };
+        match self.start_run(index, item, Request::Prompt(prompt), &title, task, now) {
             Ok(()) => {
                 for message in &left {
                     self.scheduled.remove(message);
@@ -21293,7 +21323,12 @@ impl TanacodeApp {
         let mut items: Vec<Stored> = taken.iter().cloned().map(Stored::News).collect();
         items.extend(left.iter().map(|message| Stored::decode(&message.text)));
         let title = background_news_text(&self.l, &items);
+        let work = left
+            .is_empty()
+            .then(|| self.background.work_of(&taken))
+            .flatten();
         Some(BackgroundWake {
+            work,
             taken,
             left: left.into_iter().map(|message| message.id).collect(),
             item: ChatItem::Mention {
@@ -21351,8 +21386,9 @@ impl TanacodeApp {
     }
 
     /// いまの作業のきっかけの投稿を保存します（途中で閉じても、続きのカードを同じスレッドに出せるように）。
-    fn save_origin(&self, index: usize) {
+    fn save_origin(&mut self, index: usize) {
         let agent = &self.agents[index];
+        self.works.set_origin(Self::work_origin(agent));
         // 前回止まった作業を続けるか聞いている間は、もう一度開き直しても続けられるよう、その作業の記録を残す。
         if agent.resume_offer {
             return;
@@ -34722,6 +34758,8 @@ fn usage_limit_notice(l: &L10n, resume: Option<u64>, resets_at: Option<u64>, now
 
 /// 裏のコマンドの知らせで起こす依頼（`TanacodeApp::background_wake` が組む）。
 struct BackgroundWake {
+    /// 知らせが全部、1 つの作業が始めたコマンドの終わりなら、その作業の ID。
+    work: Option<String>,
     /// この起動の作業から取り出した知らせ（始められなかったら `Background::put_back` で戻す）。
     taken: Vec<crate::background::News>,
     /// まとめて届ける、前の起動が残した知らせ（予約の ID。始められたら消す）。

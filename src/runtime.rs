@@ -5407,9 +5407,12 @@ async fn run_in_background(
     }
     let command = args["command"].as_str().unwrap_or_default();
     match background.start(owner, command, description, &env.workspace) {
-        Ok(id) => ToolResult::ok(format!(
-            "Started in the background as {id}. Read its output with background_output and stop it with stop_background."
-        )),
+        Ok(id) => {
+            background.belongs_to(&id, &env.work_words.work.id);
+            ToolResult::ok(format!(
+                "Started in the background as {id}. Read its output with background_output and stop it with stop_background."
+            ))
+        }
         Err(error) => ToolResult::error(error),
     }
 }
@@ -15593,6 +15596,21 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         background.set_wakes(scheduled.clone());
         env.background = Some((background.clone(), "me".to_owned()));
         (env, rx, background, scheduled)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn 裏のコマンドは_始めた作業の_id_を覚える() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut env, _rx, background, _scheduled) = background_env(dir.path());
+        env.work_words.work.id = "w".to_owned();
+        let args = json!({ "command": "echo ok" });
+        let started = run_in_background(&env, "a", &background, "me", &args).await;
+        assert!(!started.is_error, "{}", started.content);
+        let job = background.jobs("me").remove(0).id;
+        background.wait_done(&job).await;
+        let news = background.take("me");
+        assert_eq!(background.work_of(&news).as_deref(), Some("w"));
     }
 
     /// 作業中に終わる裏のコマンドの材料。動いている作業を 1 つ足し（知らせを入れる予約の表もつなぐ）、最初の確認が

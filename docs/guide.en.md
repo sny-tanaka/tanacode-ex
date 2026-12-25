@@ -202,6 +202,8 @@ In channels and threads you can post, reply, mention, attach images and files, a
 
 Tap an image to open it full screen. Pinch or double-tap to zoom, swipe sideways for the other images in the same post, and pull down to close. Images and PDFs opened in Files and mermaid diagrams zoom the same way.
 
+Tap a video (MP4, MOV or WebM) to play it. Nothing is loaded until you play it. If your device doesn't support the format, use Save to download the file. You are signed out after 30 minutes without any action, even while a video is playing.
+
 In the message box for an agent, type `/` for commands and `@` for files. The to-do progress and running tasks appear above the message box, where you can stop commands.
 
 Use the clock button in the message box to schedule a post or a message to an agent. Scheduled items are listed above the message box, where you can send them now, change the time or cancel them. A cancelled item goes back into the message box. The Mac must be running for it to be sent.

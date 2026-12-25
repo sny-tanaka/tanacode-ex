@@ -134,6 +134,8 @@ pub(super) struct Shown {
     pub picture: bool,
     /// 種類と大きさ。読めない（消えた）なら `None`。
     pub info: Option<post_file::Info>,
+    /// スマホで再生できる動画なら、その様子。
+    pub video: Option<crate::remote_media::Video>,
 }
 
 impl Shown {
@@ -143,6 +145,7 @@ impl Shown {
             return Self {
                 picture: true,
                 info: None,
+                video: None,
             };
         }
         let info = post_file::inspect(path, post_file::display_name(stored)).ok();
@@ -153,7 +156,14 @@ impl Shown {
                     width.max(height) <= crate::image_view::MAX_IMAGE_SIDE
                 })
         });
-        Self { picture, info }
+        let video = info
+            .filter(|info| info.kind == post_file::Kind::Video)
+            .and_then(|_| crate::remote_media::Video::look(path));
+        Self {
+            picture,
+            info,
+            video,
+        }
     }
 }
 
@@ -810,13 +820,22 @@ impl TanacodeApp {
         let dir = self.post_images_dir.clone().unwrap_or_default();
         names
             .iter()
-            .map(|name| crate::remote_app::FileShown {
-                path: dir.join(name).display().to_string(),
-                name: post_file::display_name(name).to_owned(),
-                note: self.attached(name).info.map_or_else(
+            .map(|name| {
+                let shown = self.attached(name);
+                let length = shown.video.and_then(|video| video.seconds);
+                let mut note = shown.info.map_or_else(
                     || self.l.t("attached_missing"),
                     |info| info_line(&self.l, &info),
-                ),
+                );
+                if let Some(seconds) = length {
+                    note = format!("{note} · {}", crate::remote_media::length_text(seconds));
+                }
+                crate::remote_app::FileShown {
+                    path: dir.join(name).display().to_string(),
+                    name: post_file::display_name(name).to_owned(),
+                    note,
+                    video: shown.video.is_some(),
+                }
             })
             .collect()
     }
@@ -920,6 +939,7 @@ pub(super) fn shown_in(
         _ => Shown {
             picture: !post_file::is_file(stored),
             info: None,
+            video: None,
         },
     };
     seen.borrow_mut().insert(stored.to_owned(), shown);

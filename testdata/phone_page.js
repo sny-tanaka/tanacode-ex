@@ -175,6 +175,10 @@ const Page = (() => {
       return copy;
     }
     setPointerCapture() {}
+    // 動画。操作は played に残し、中身は読まない
+    play() { (this.played ||= []).push('play'); return Promise.resolve(); }
+    pause() { (this.played ||= []).push('pause'); }
+    load() { (this.played ||= []).push('load'); }
     // ダイアログ
     showModal() { this.open = true; }
     close() { if (this.open) { this.open = false; addTimer(() => this.dispatchEvent(new Event('close')), 0, 0); } }

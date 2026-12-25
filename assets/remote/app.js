@@ -404,7 +404,7 @@
   let place = history.state && Number.isInteger(history.state.i) ? history.state.i : 0;
   if (!history.state || !Number.isInteger(history.state.i)) history.replaceState({ i: place, trail: [] }, '');
   // 開いて来た道（戻るボタンで戻る先。会話・場所を移るごとに、前にいた所の URL を足す。同じ会話の中の画面の行き来では変えない）
-  // 開いている画像（openViewer）と、今の履歴が画像のために増やした物か
+  // 開いている画像か動画（viewerFrame）と、今の履歴がそのために増やした物か
   let viewer = null;
   let onViewer = Boolean(history.state.viewer);
   const trailNow = () => (history.state && Array.isArray(history.state.trail) ? history.state.trail : []);
@@ -4262,8 +4262,8 @@
     postCall('thread_name', { agent: `channel:${key.split(':')[1]}`, post: entry.row, name });
   }
 
-  // ---- 画像を全画面で見る ----
-  // 計算は zoom.js。開くと履歴を 1 つ増やし、戻ると閉じる（× と下へ引く操作も、戻るのと同じ道を通す）。
+  // ---- 画像と動画を全画面で見る ----
+  // 開くと履歴を 1 つ増やし、戻ると閉じる（× と下へ引く操作も、戻るのと同じ道を通す）。画像の計算は zoom.js。
   // item: { name, path: 保存するファイル（無ければ空）, shown(): 届いている画像の URL, load(): 届いていなければ頼む, failed, waiting }
   const VIEWER_TAP_MS = 300;
   function zoomable(image, open) {
@@ -4272,13 +4272,26 @@
     node.append(image);
     return node;
   }
-  function openViewer(items, first, closed = () => {}) {
-    if (viewer) return;
-    const node = el('dialog', 'viewer');
-    const bar = el('div', 'viewer-bar');
+  const roundButton = (name, label, run) => {
+    const made = button('icon-button', undefined, run);
+    made.append(icon(name));
+    made.setAttribute('aria-label', label);
+    return made;
+  };
+  // 全画面の土台: バーと、中身を置く所。kind: 見た目の組、cleared: 片付けるときに 1 度呼ぶ。
+  // open() で開くと viewer になり、履歴を戻すか、ほかの画面へ移ると remove() で片付く
+  function viewerFrame(kind, cleared) {
+    const node = el('dialog', kind);
     const stage = el('div', 'viewer-stage');
-    const count = el('span', 'viewer-count');
+    const pager = el('div', 'viewer-pager');
     const keep = el('div', 'viewer-keep');
+    let leaving = false;
+    // 閉じる。履歴を戻すと popstate が片付ける（続けて押しても 1 つだけ戻る）
+    const leave = () => {
+      if (leaving) return;
+      leaving = true;
+      history.back();
+    };
     const waits = button('awaiting', undefined, (event) => {
       markTap(event);
       if (inPanel()) go({ a: opened() }, null, false, '');
@@ -4286,25 +4299,64 @@
     });
     waits.append(icon('warning'), el('span', '', M.waiting), icon('chevron'));
     waits.hidden = true;
-    const round = (name, label, run) => {
-      const made = button('icon-button', undefined, run);
-      made.append(icon(name));
-      made.setAttribute('aria-label', label);
-      return made;
-    };
-    const before = round('back', M.image_previous, () => show(index - 1));
-    const after = round('forward', M.image_next, () => show(index + 1));
-    const pager = el('div', 'viewer-pager');
-    pager.hidden = items.length < 2;
-    pager.append(before, count, after);
-    bar.append(round('close', M.close, () => leave()), pager, keep);
+    const bar = el('div', 'viewer-bar');
+    bar.append(roundButton('close', M.close, leave), pager, keep);
     const head = el('div', 'viewer-head');
     head.append(bar, waits);
     node.append(stage, head);
+    // Esc や Android の戻る操作は、ブラウザが先にダイアログを閉じることがある
+    node.addEventListener('cancel', (event) => { event.preventDefault(); leave(); });
+    const frame = {
+      node, stage, pager, waits, leave,
+      leaving: () => leaving,
+      // 保存のボタン（path が空なら出さない）
+      keep(path) {
+        if (keep.dataset.path === path) return;
+        keep.dataset.path = path;
+        keep.replaceChildren(...(path ? [downloadButton(path)] : []));
+      },
+      await(waiting) {
+        waits.hidden = !waiting;
+        if (waiting) node.classList.remove('bare');
+      },
+      open() {
+        viewer = frame;
+        onViewer = true;
+        place += 1;
+        history.pushState({ i: place, trail: trailNow(), viewer: true }, '', location.hash || location.pathname);
+        document.body.append(node);
+        node.tabIndex = -1;
+        node.showModal();
+        node.focus();
+        drawAwaiting();
+        sendOpen();
+      },
+      remove() {
+        viewer = null;
+        if (node.open) node.close();
+        node.remove();
+        cleared();
+      },
+    };
+    node.addEventListener('close', () => { if (viewer === frame) leave(); });
+    return frame;
+  }
+  function openViewer(items, first, closed = () => {}) {
+    if (viewer) return;
+    const frame = viewerFrame('viewer', () => {
+      clearTimeout(tapTimer);
+      window.removeEventListener('resize', resized);
+      closed(index);
+    });
+    const { node, stage, pager, waits, leave, leaving } = frame;
+    const count = el('span', 'viewer-count');
+    const before = roundButton('back', M.image_previous, () => show(index - 1));
+    const after = roundButton('forward', M.image_next, () => show(index + 1));
+    pager.hidden = items.length < 2;
+    pager.append(before, count, after);
 
     let index = first;
     let at = Zoom.WHOLE;
-    let leaving = false;
     // 出している画像と、その前後（番号ごと。{ box, image }）
     const panes = new Map();
     const viewSize = () => ({ width: stage.clientWidth, height: stage.clientHeight });
@@ -4394,7 +4446,7 @@
       }
     };
     const show = (next, smooth = true) => {
-      if (!items[next] || leaving) return;
+      if (!items[next] || leaving()) return;
       index = next;
       at = Zoom.WHOLE;
       const { name, path } = items[index];
@@ -4403,21 +4455,11 @@
       count.textContent = `${index + 1} / ${items.length}`;
       before.disabled = index === 0;
       after.disabled = index === items.length - 1;
-      if (keep.dataset.path !== path) {
-        keep.dataset.path = path;
-        keep.replaceChildren(...(path ? [downloadButton(path)] : []));
-      }
+      frame.keep(path);
       prepare();
       lay(smooth);
     };
     const zoom = (next) => { at = next; lay(true); };
-
-    // 閉じる。履歴を戻すと popstate が片付ける（続けて押しても 1 つだけ戻る）
-    const leave = () => {
-      if (leaving) return;
-      leaving = true;
-      history.back();
-    };
 
     // ---- 指の操作 ----
     const fingers = new Map();
@@ -4445,7 +4487,7 @@
       return time > 0 ? { x: (last.x - old.x) / time, y: (last.y - old.y) / time } : { x: 0, y: 0 };
     };
     stage.addEventListener('pointerdown', (event) => {
-      if (leaving || fingers.size > 1 || (event.pointerType === 'mouse' && event.button !== 0)) return;
+      if (leaving() || fingers.size > 1 || (event.pointerType === 'mouse' && event.button !== 0)) return;
       stage.setPointerCapture(event.pointerId);
       fingers.set(event.pointerId, pointOf(event));
       // 横や下へ動かしている途中で 2 本目が触れたら、動かした分は戻す
@@ -4479,7 +4521,7 @@
       fingers.delete(event.pointerId);
       const done = act;
       act = null;
-      if (leaving || !done) return;
+      if (leaving() || !done) return;
       const now = sizes();
       if (fingers.size) {
         // 1 本を離しても、残りの指で動かし続けられる
@@ -4534,9 +4576,6 @@
       } else return;
       event.preventDefault();
     });
-    // Esc や Android の戻る操作は、ブラウザが先にダイアログを閉じることがある
-    node.addEventListener('cancel', (event) => { event.preventDefault(); leave(); });
-    node.addEventListener('close', () => { if (viewer === self) leave(); });
     const resized = () => {
       const now = sizes();
       if (now) at = Zoom.settled(at, now.size, now.view, now.limit);
@@ -4544,32 +4583,81 @@
     };
     window.addEventListener('resize', resized);
 
-    const self = {
-      await(waiting) {
-        waits.hidden = !waiting;
-        if (waiting) node.classList.remove('bare');
-      },
-      // 履歴を戻した・ほかの画面へ移ったときに片付ける
-      remove() {
-        viewer = null;
-        clearTimeout(tapTimer);
-        window.removeEventListener('resize', resized);
-        if (node.open) node.close();
-        node.remove();
-        closed(index);
-      },
-    };
-    viewer = self;
-    onViewer = true;
-    place += 1;
-    history.pushState({ i: place, trail: trailNow(), viewer: true }, '', location.hash || location.pathname);
-    document.body.append(node);
-    node.tabIndex = -1;
-    node.showModal();
-    node.focus();
+    frame.open();
     show(index, false);
-    drawAwaiting();
-    sendOpen();
+  }
+
+  // ---- 動画を再生する ----
+  // 中身は、Mac が発行した URL から、ブラウザが必要な所だけを読む（remote_media.rs）。押すまで何も頼まない。
+  const MEDIA_TOUCH_MS = 10000;
+  function openVideo(path, name) {
+    if (viewer) return;
+    const agent = opened();
+    // 今の動画の ID（まだ無ければ空）と、読み直しを始めた再生位置
+    let media = '';
+    let retried = -1;
+    // 最後に操作を知らせた時刻（開いた時も含む）
+    let touched = 0;
+    const release = () => {
+      if (media) call('media_close', { agent, media }).catch(() => {});
+      media = '';
+    };
+    const video = el('video', 'viewer-video');
+    const frame = viewerFrame('viewer playing', () => {
+      // 続きの読み込みも止める
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
+      release();
+    });
+    const { node, stage, pager } = frame;
+    node.setAttribute('aria-label', name);
+    pager.hidden = true;
+    frame.keep(path);
+    video.controls = true;
+    video.preload = 'none';
+    video.setAttribute('playsinline', '');
+    // 映す先の機器は、この URL を読めない
+    video.disableRemotePlayback = true;
+    const say = (text) => stage.replaceChildren(el('p', 'viewer-note', text));
+    // 開いて再生する。from: 続きから始める位置
+    const start = async (from) => {
+      try {
+        const made = await call('media_open', { agent, path });
+        media = made.id;
+        touched = performance.now();
+        // 待つ間に閉じた
+        if (viewer !== frame) return release();
+        video.src = made.url;
+        if (from > 0) video.currentTime = from;
+        // 拒否されたら、再生バーのボタンで始めてもらう
+        video.play().catch(() => {});
+      } catch (error) {
+        if (viewer === frame) say(error.message === 'wrong_kind' ? M.video_failed : failure(error));
+      }
+      return undefined;
+    };
+    // 通信が切れた・ファイルが変わったときも同じ知らせなので、1 度は開き直す。同じ所でまた止まれば、再生できない形式とみなす
+    video.addEventListener('error', () => {
+      if (viewer !== frame || !media) return;
+      release();
+      const at = video.currentTime || 0;
+      if (retried >= 0 && at - retried < 1) { say(M.video_failed); return; }
+      retried = at;
+      start(at);
+    });
+    // 再生・一時停止・シークは人の操作なので、使わない時間を数え直してもらう。再生が進むだけでは数えない
+    for (const kind of ['play', 'pause', 'seeked']) {
+      video.addEventListener(kind, () => {
+        const now = performance.now();
+        if (!media || now - touched < MEDIA_TOUCH_MS) return;
+        touched = now;
+        call('media_touch', { agent }).catch(() => {});
+      });
+    }
+    stage.append(video);
+    frame.open();
+    start(0);
   }
 
   // ---- 下から出るシート（予約・リマインダーの時刻と、行の操作） ----
@@ -5250,11 +5338,12 @@
   function fileCard(shown) {
     shownNames.set(shown.path, shown.name);
     const row = el('div', 'file-card');
-    const open = button('file-open', undefined, () => go({ a: opened(), f: shown.path }));
+    const open = button('file-open', undefined, () => (shown.video ? openVideo(shown.path, shown.name) : go({ a: opened(), f: shown.path })));
+    if (shown.video) open.setAttribute('aria-label', [M.video_play, shown.name, shown.note].filter(Boolean).join(' '));
     const text = el('span', 'file-card-text');
     text.append(el('span', 'file-card-name', shown.name));
     if (shown.note) text.append(el('span', 'file-card-note', shown.note));
-    open.append(icon('file'), text);
+    open.append(icon(shown.video ? 'play' : 'file'), text);
     row.append(open, downloadButton(shown.path));
     return row;
   }
@@ -5847,6 +5936,11 @@
         return view.append(zoomable(image, () => openViewer([{ name: image.alt, path: file.path, shown: () => url }], 0)));
       }
       if (data.kind === 'pdf') return pdfPages(view);
+      if (data.kind === 'video') {
+        const row = el('div', 'file-tools');
+        row.append(iconButton('tool-button primary-tool', 'play', M.video_play, () => openVideo(file.path, nameOf(file.path))), el('span', 'file-note', data.note));
+        return view.append(row);
+      }
       const why = { binary: M.file_binary, too_large: M.file_too_large, image_too_large: M.file_image_too_large }[data.kind] || M.error_failed;
       return view.append(el('p', 'lead', why));
     }

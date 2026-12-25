@@ -399,6 +399,7 @@ impl TanacodeApp {
                         "name": file.name,
                         "note": file.note,
                         "image": image,
+                        "video": file.video,
                     })
                 })
                 .collect();

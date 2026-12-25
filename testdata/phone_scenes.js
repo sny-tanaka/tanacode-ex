@@ -320,6 +320,60 @@ const Scenes = (() => {
       seen.talk = [Boolean(viewer()), window.location.hash, Boolean(card())];
       return seen;
     },
+    // 動画は押すまで頼まず、止まったら 1 度だけ開き直し、閉じたら読み込みをやめる
+    async video() {
+      const seen = {};
+      const files = [{ path: '/x/a.mp4', name: 'a.mp4', note: '動画 · 1 MB · 0:09', video: true }, { path: '/x/b.txt', name: 'b.txt', note: '', video: false }];
+      const viewer = () => Page.find('.viewer');
+      const video = () => Page.find('.viewer-video');
+      const kinds = () => ['media_open', 'media_close', 'media_touch'].map((kind) => Page.calls(kind).map(({ agent, path, media }) => [agent, path || media || '']));
+      const made = (id) => ({ id, url: `/media/${id}` });
+      const broke = async (at) => { video().currentTime = at; video().dispatchEvent(new Event('error')); await Page.advance(10); };
+      await start('#a=a1');
+      await talk('a1', { items: [{ kind: 'files', title: '', caption: '', files }] });
+      seen.quiet = kinds();
+      await press(Page.all('.file-open')[0]);
+      seen.asked = [kinds()[0], video().src, video().preload, video().hasAttribute('playsinline'), window.location.hash];
+      await Page.reply(Page.calls('media_open')[0], made('m1'));
+      seen.playing = [video().src, video().played];
+      // 続けて操作しても、知らせるのは 10 秒に 1 回
+      const touches = () => Page.calls('media_touch').length;
+      video().dispatchEvent(new Event('play'));
+      seen.touched = [touches()];
+      await Page.advance(11000);
+      // 再生が進むだけでは数えない
+      video().dispatchEvent(new Event('timeupdate'));
+      seen.touched.push(touches());
+      for (const kind of ['pause', 'seeked', 'play']) video().dispatchEvent(new Event(kind));
+      seen.touched.push(touches());
+      // 途中で切れたら、続きから開き直す。同じ所でまた止まれば、再生できないと出す
+      await broke(5);
+      await Page.reply(Page.calls('media_open')[1], made('m2'));
+      seen.again = [video().src, video().currentTime];
+      await broke(5);
+      seen.failed = [viewer().querySelector('.viewer-note').textContent, Boolean(viewer().querySelector('.viewer-keep').querySelector('.tool-button')), kinds().slice(0, 2)];
+      window.history.back();
+      await Page.advance(50);
+      // 開くのを待つ間に閉じたら、届いた物もすぐ閉じる
+      await press(Page.all('.file-open')[0]);
+      const node = video();
+      window.history.back();
+      await Page.advance(50);
+      await Page.reply(Page.calls('media_open')[2], made('m3'));
+      seen.late = [Boolean(viewer()), node.src, kinds()[1].map(([, id]) => id)];
+      // 再生中に閉じる
+      await press(Page.all('.file-open')[0]);
+      await Page.reply(Page.calls('media_open')[3], made('m4'));
+      const last = video();
+      window.history.back();
+      await Page.advance(50);
+      seen.closed = [last.src, last.played, kinds()[1].map(([, id]) => id)];
+      // 動画でないファイルは、ファイルの画面で開く
+      await press(Page.all('.file-open')[1]);
+      await Page.advance(500);
+      seen.file = [Boolean(viewer()), window.location.hash];
+      return seen;
+    },
     // 指の動き（大きさは 0 のページなので、どの操作とみなすかと、閉じるかだけを見る）
     async picture_by_finger() {
       const seen = [];

@@ -26002,6 +26002,7 @@ impl TanacodeApp {
                         path: path.display().to_string(),
                         name: crate::post_file::file_name(path),
                         note: String::new(),
+                        video: crate::remote_media::named_like_video(path),
                     })
                     .collect();
                 ra::files_item(

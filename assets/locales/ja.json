@@ -1315,6 +1315,8 @@
   "remote_app_today": "今日",
   "remote_app_yesterday": "昨日",
   "remote_app_image_open": "画像を開く",
+  "remote_app_video_play": "動画を再生",
+  "remote_app_video_failed": "この端末では再生できない動画です。",
   "remote_app_stamp_add": "スタンプを付ける",
   "remote_app_post_more": "すべて表示",
   "remote_app_thread_reply": "スレッドで返信",

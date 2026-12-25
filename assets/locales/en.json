@@ -1315,6 +1315,8 @@
   "remote_app_today": "Today",
   "remote_app_yesterday": "Yesterday",
   "remote_app_image_open": "Open image",
+  "remote_app_video_play": "Play video",
+  "remote_app_video_failed": "This device can't play this video.",
   "remote_app_stamp_add": "Add a stamp",
   "remote_app_post_more": "Show all",
   "remote_app_thread_reply": "Reply in thread",

@@ -2317,6 +2317,8 @@ pub(crate) struct FileShown {
     pub path: String,
     pub name: String,
     pub note: String,
+    /// 押すと再生する動画か。
+    pub video: bool,
 }
 
 /// 届いた・添えたファイルのカード（押すとファイルの画面で開き、保存もできる）。
@@ -2327,7 +2329,7 @@ pub(crate) fn files_item(title: &str, caption: &str, files: &[FileShown]) -> Val
         "caption": clip(caption),
         "files": files
             .iter()
-            .map(|file| json!({ "path": file.path, "name": file.name, "note": file.note }))
+            .map(|file| json!({ "path": file.path, "name": file.name, "note": file.note, "video": file.video }))
             .collect::<Vec<_>>(),
     })
 }

@@ -95,7 +95,9 @@ const APP_CSS: &str = include_str!("../assets/remote/app.css");
 const APP_SERVICE_WORKER: &str = include_str!("../assets/remote/sw.js");
 
 /// スマホの画面の文言の鍵（ロケールの `remote_app_` の後ろ）。画面のスクリプトでも同じ名前で引く。
-const APP_MESSAGE_KEYS: [&str; 274] = [
+const APP_MESSAGE_KEYS: [&str; 276] = [
+    "video_play",
+    "video_failed",
     "permission_long",
     "permission_loading",
     "permission_missed",
@@ -847,6 +849,8 @@ struct Shared {
     mirrors: Arc<crate::remote_browser::Registry>,
     /// 変更の一覧の見張りを付ける所と、付け直しの間（テストで差し替える）。
     watchers: Watchers,
+    /// 開いている動画。
+    media: Arc<crate::remote_media::Media>,
 }
 
 /// 待ち受けを始めます。`messages` は画面の言語で引いた文言（`remote_login_<鍵>`）。
@@ -1004,7 +1008,7 @@ fn router_with(
         .to_owned();
     // 画像のファイルは data URL で見せる（tanacode と同じ）ので、img-src に data: を足す
     let app_csp = HeaderValue::from_str(&format!(
-        "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; manifest-src 'self'; connect-src 'self' wss://{host}; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+        "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src https://{host}/media/; font-src 'self'; manifest-src 'self'; connect-src 'self' wss://{host}; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
     ))
     .unwrap_or_else(|_| HeaderValue::from_static(BASE_CSP));
     let shared = Arc::new(Shared {
@@ -1027,6 +1031,7 @@ fn router_with(
         },
         git_locks: crate::remote_git::GitLocks::default(),
         watchers,
+        media: Arc::default(),
     });
     let fonts = JAPANESE_FONTS
         .iter()
@@ -1047,6 +1052,7 @@ fn router_with(
         .route("/app.js", get(app_js))
         .route("/app.css", get(app_css))
         .route("/app/sw.js", get(app_service_worker))
+        .route("/media/{id}", get(media))
         .route("/ws", get(ws_upgrade))
         .route("/api/pair/begin", post(pair_begin))
         .route("/api/pair/finish", post(pair_finish))
@@ -1250,6 +1256,105 @@ async fn app_service_worker(State(shared): State<Arc<Shared>>, headers: HeaderMa
         )
             .into_response(),
         BASE_CSP,
+    )
+}
+
+/// 動画の中身（`remote_media`）。Cookie のセッションと、そのセッションの WebSocket で発行した ID の両方がそろったときだけ、頼まれた範囲を
+/// 少しずつ送る。どこで断ったかは相手に教えない。
+async fn media(
+    State(shared): State<Arc<Shared>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let missing = || reply(StatusCode::NOT_FOUND, json!({ "error": "not found" }));
+    let text = |name: header::HeaderName| headers.get(name).and_then(|value| value.to_str().ok());
+    // 動画の部品からの読み込みだけに応える（知らせないブラウザもある）
+    let elsewhere = headers
+        .get("sec-fetch-dest")
+        .is_some_and(|dest| dest != "video");
+    let Some(session) = session_of(&shared, &headers, false).filter(|_| !elsewhere) else {
+        return missing();
+    };
+    let Some(opened) = shared.media.get(&session, &id) else {
+        return missing();
+    };
+    let size = opened.size;
+    let tag = format!("\"{}\"", &opened.id[..16]);
+    let same = text(header::IF_RANGE).is_none_or(|known| known == tag);
+    let span = crate::remote_media::Span::of(text(header::RANGE).filter(|_| same), size);
+    let (status, from, length) = match span {
+        crate::remote_media::Span::Whole => (StatusCode::OK, 0, size),
+        crate::remote_media::Span::Part(from, to) => {
+            (StatusCode::PARTIAL_CONTENT, from, to - from + 1)
+        }
+        crate::remote_media::Span::Outside => (StatusCode::RANGE_NOT_SATISFIABLE, 0, 0),
+    };
+    let Some(sending) = shared.media.send(&session) else {
+        return reply(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": "busy" }));
+    };
+    let mime = opened.format.mime();
+    let body = Body::from_stream(media_stream(shared, opened, session, sending, from, length));
+    let mut response = with_base((status, body).into_response(), BASE_CSP);
+    let mut put = |name: header::HeaderName, value: String| {
+        if let Ok(value) = HeaderValue::from_str(&value) {
+            response.headers_mut().insert(name, value);
+        }
+    };
+    put(header::CONTENT_TYPE, mime.to_owned());
+    put(header::CONTENT_LENGTH, length.to_string());
+    put(header::CONTENT_DISPOSITION, "inline".to_owned());
+    put(header::ACCEPT_RANGES, "bytes".to_owned());
+    put(header::ETAG, tag);
+    match status {
+        StatusCode::PARTIAL_CONTENT => put(
+            header::CONTENT_RANGE,
+            format!("bytes {from}-{}/{size}", from + length - 1),
+        ),
+        StatusCode::RANGE_NOT_SATISFIABLE => {
+            put(header::CONTENT_RANGE, format!("bytes */{size}"));
+        }
+        _ => {}
+    }
+    response
+}
+
+/// 動画の中身を少しずつ読んで流す。前の分を渡し終えるまで次を読まない。セッションが切れた・動画を閉じた・元のファイルが変わったら、
+/// 途中で接続を切る（長さが足りないので、受け取った側は失敗とみなす）。
+fn media_stream(
+    shared: Arc<Shared>,
+    opened: Arc<crate::remote_media::Opened>,
+    session: String,
+    sending: crate::remote_media::Sending,
+    from: u64,
+    length: u64,
+) -> impl futures_util::Stream<Item = std::io::Result<Vec<u8>>> + Send + 'static {
+    futures_util::stream::try_unfold(
+        (shared, opened, session, sending, from, length),
+        |(shared, opened, session, sending, from, left)| async move {
+            if left == 0 {
+                return Ok(None);
+            }
+            let cut = || std::io::Error::from(std::io::ErrorKind::ConnectionAborted);
+            if !shared.auth.lock().session_alive(&session) {
+                return Err(cut());
+            }
+            let length = left.min(crate::remote_media::CHUNK_BYTES);
+            let file = opened.clone();
+            let data = tokio::task::spawn_blocking(move || file.read(from, length))
+                .await
+                .ok()
+                .flatten()
+                .ok_or_else(cut)?;
+            let next = (
+                shared,
+                opened,
+                session,
+                sending,
+                from + length,
+                left - length,
+            );
+            Ok(Some((data, next)))
+        },
     )
 }
 
@@ -2119,9 +2224,10 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String,
                     // 別のタスクで応え、済んだら `answered` から返事を送る。Mac への知らせはタスクの中で送る
                     // （頼みの途中で接続が切れても、Mac のエディタとエクスプローラーに読み直させる）
                     let (shared, answered) = (shared.clone(), answered_tx.clone());
+                    let session = session_id.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        let (reply, change) = answer(&shared, &current, id, &message).await;
+                        let (reply, change) = answer(&shared, &session, &current, id, &message).await;
                         if let Some((agent, change)) = change
                             && shared.link.commands.send(Command::FilesChanged { agent, change }).is_ok()
                         {
@@ -2488,7 +2594,8 @@ async fn answer_pdf_page(
 /// ターミナルの頼み（`remote_terminal`）・git の頼み（`remote_git`）・ファイルの頼み（`remote_contents`）を種類で分け、
 /// git とファイルは裏の糸で動かします（ターミナルは鍵を短く持つだけ）。
 async fn answer(
-    shared: &Shared,
+    shared: &Arc<Shared>,
+    session: &str,
     current: &Snapshot,
     id: u64,
     message: &Value,
@@ -2574,6 +2681,40 @@ async fn answer(
         })
         .await
         .unwrap_or(Err(Failure::Failed));
+        let reply = match done {
+            Ok(value) => contents::reply_ok(id, &value),
+            Err(failure) => contents::reply_error(id, failure, None),
+        };
+        return (reply, None);
+    }
+    // 動画を開く・閉じる・操作した（中身は `/media/` で送る）
+    if let Some(kind) = crate::remote_media::MediaCall::from_id(kind) {
+        use crate::remote_media::MediaCall;
+        let done = match kind {
+            MediaCall::Open => {
+                let workspace = message["agent"]
+                    .as_str()
+                    .and_then(|agent| current.workspaces.get(agent))
+                    .cloned();
+                let (shared, session) = (shared.clone(), session.to_owned());
+                let message = message.clone();
+                tokio::task::spawn_blocking(move || {
+                    shared
+                        .media
+                        .open(&session, workspace.as_ref(), &message, |one| {
+                            shared.auth.lock().session_alive(one)
+                        })
+                })
+                .await
+                .unwrap_or(Err(Failure::Failed))
+            }
+            MediaCall::Close => {
+                let id = message["media"].as_str().unwrap_or_default();
+                shared.media.close(session, id);
+                Ok(json!({}))
+            }
+            MediaCall::Touch => Ok(json!({})),
+        };
         let reply = match done {
             Ok(value) => contents::reply_ok(id, &value),
             Err(failure) => contents::reply_error(id, failure, None),
@@ -7311,6 +7452,289 @@ mod tests {
                 "refusals.delete(key);\n      notices.set(key, M.quote_missing);\n      return drawComposer();"
             )
         );
+    }
+
+    #[test]
+    fn スマホの動画は_押すまで頼まず_途切れたら続きから開き直し_閉じたら読み込みをやめる() {
+        let asked = json!(["a1", "/x/a.mp4"]);
+        assert_eq!(
+            run_scene("video"),
+            json!({
+                "quiet": [[], [], []],
+                "asked": [[asked], "", "none", true, "#a=a1"],
+                "playing": ["/media/m1", ["play", "play", "pause", "load"]],
+                "touched": [0, 0, 1],
+                "again": ["/media/m2", 5],
+                "failed": [
+                    "この端末では再生できない動画です。",
+                    true,
+                    [[asked, asked], [["a1", "m1"], ["a1", "m2"]]],
+                ],
+                "late": [false, "", ["m1", "m2", "m3"]],
+                "closed": ["", ["play", "pause", "load"], ["m1", "m2", "m3", "m4"]],
+                "file": [false, "#a=a1&f=%2Fx%2Fb.txt"],
+            })
+        );
+    }
+
+    /// 動画を 1 つ開いたスマホ。`movie` は作業フォルダの `a.mp4` の中身。
+    struct Watcher {
+        base: String,
+        auth: RemoteAuth,
+        token: String,
+        stream: WsStream,
+        dir: tempfile::TempDir,
+        _app: crate::remote_app::AppSide,
+    }
+
+    impl Watcher {
+        async fn start(movie: &[u8]) -> Self {
+            use futures_util::SinkExt;
+            use tokio_tungstenite::tungstenite::Message as Ws;
+            let auth = RemoteAuth::memory();
+            let app = crate::remote_app::AppSide::default();
+            let base = serve_with(auth.clone(), app.link()).await;
+            let rp = rp();
+            let mut phone = Phone::new();
+            phone.pair(&auth, &rp);
+            let token = phone.login(&auth, &rp).unwrap().token;
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("a.mp4"), movie).unwrap();
+            app.publish(Snapshot {
+                list: Arc::from(r#"{"channels":[]}"#),
+                workspaces: [(
+                    "a1".to_owned(),
+                    crate::remote_contents::Workspace::at(dir.path()),
+                )]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            });
+            let challenge = auth.lock().challenge(Purpose::Ticket);
+            let ticket = auth
+                .lock()
+                .ticket(&token, &challenge, &phone.binding_sign(&challenge))
+                .unwrap();
+            let cookie = format!("{SESSION_COOKIE}={token}");
+            let mut stream = ws_connect(&base, Some(&cookie), Some("https://mac.example.ts.net"))
+                .await
+                .unwrap();
+            let hello = json!({ "type": "hello", "ticket": ticket }).to_string();
+            stream.send(Ws::text(hello)).await.unwrap();
+            assert_eq!(next_text(&mut stream).await.unwrap()["type"], "list");
+            Self {
+                base,
+                auth,
+                token,
+                stream,
+                dir,
+                _app: app,
+            }
+        }
+
+        async fn call(&mut self, kind: &str, more: Value) -> Value {
+            use futures_util::SinkExt;
+            use tokio_tungstenite::tungstenite::Message as Ws;
+            let mut message = json!({ "type": "call", "id": 1, "kind": kind, "agent": "a1" });
+            for (key, value) in more.as_object().unwrap() {
+                message[key] = value.clone();
+            }
+            let message = Ws::text(message.to_string());
+            self.stream.send(message).await.unwrap();
+            next_text(&mut self.stream).await.unwrap()
+        }
+
+        async fn open(&mut self) -> String {
+            let reply = self.call("media_open", json!({ "path": "a.mp4" })).await;
+            reply["value"]["url"].as_str().unwrap().to_owned()
+        }
+
+        fn get(&self, client: &reqwest::Client, url: &str, token: &str) -> reqwest::RequestBuilder {
+            client
+                .get(format!("{}{url}", self.base))
+                .header(header::HOST, "mac.example.ts.net")
+                .header(header::COOKIE, format!("{SESSION_COOKIE}={token}"))
+        }
+    }
+
+    #[tokio::test]
+    async fn スマホの動画は頼まれた範囲だけを送り_キャッシュさせず_中身の種類は_mac_が決める() {
+        let body: Vec<u8> = (0..700_000u32).map(|n| (n % 251) as u8).collect();
+        let movie = crate::remote_media::tests::movie(b"isom", &body);
+        let size = movie.len();
+        let mut watcher = Watcher::start(&movie).await;
+        let read = watcher.call("read_file", json!({ "path": "a.mp4" })).await;
+        assert_eq!(read["value"]["kind"], "video");
+        assert!(read["value"]["data"].is_null());
+        let url = watcher.open().await;
+        let client = client();
+        let whole = watcher.get(&client, &url, &watcher.token);
+        let whole = whole.send().await.unwrap();
+        assert_eq!(whole.status(), StatusCode::OK);
+        for (name, value) in [
+            ("content-type", "video/mp4"),
+            ("accept-ranges", "bytes"),
+            ("cache-control", "no-store"),
+            ("x-content-type-options", "nosniff"),
+            ("cross-origin-resource-policy", "same-origin"),
+            ("content-security-policy", BASE_CSP),
+        ] {
+            assert_eq!(whole.headers()[name], value);
+        }
+        assert_eq!(whole.headers()["content-length"], size.to_string().as_str());
+        let tag = whole.headers()["etag"].clone();
+        assert!(whole.bytes().await.unwrap() == movie);
+        let last = size - 1;
+        for (range, from, to) in [
+            ("bytes=0-1".to_owned(), 0, 1),
+            // 1 回に読む量をまたぐ
+            ("bytes=100-600000".to_owned(), 100, 600_000),
+            (format!("bytes={}-", size - 5), size - 5, last),
+            ("bytes=-7".to_owned(), size - 7, last),
+        ] {
+            let part = watcher
+                .get(&client, &url, &watcher.token)
+                .header(header::RANGE, &range)
+                .header(header::IF_RANGE, tag.clone())
+                .header("sec-fetch-dest", "video")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(part.status(), StatusCode::PARTIAL_CONTENT, "{range}");
+            assert_eq!(
+                part.headers()["content-range"],
+                format!("bytes {from}-{to}/{size}").as_str()
+            );
+            assert!(part.bytes().await.unwrap() == movie[from..=to], "{range}");
+        }
+        let status = async |range: String, known: &str| {
+            let part = watcher
+                .get(&client, &url, &watcher.token)
+                .header(header::RANGE, range)
+                .header(header::IF_RANGE, known)
+                .send()
+                .await
+                .unwrap();
+            let shown = part.headers().get("content-range").cloned();
+            (part.status(), shown)
+        };
+        let (outside, shown) = status(format!("bytes={size}-"), tag.to_str().unwrap()).await;
+        assert_eq!(outside, StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(shown.unwrap(), format!("bytes */{size}").as_str());
+        // 前に読んだ物と違うなら、範囲でなく全体を送る
+        let (other, _) = status("bytes=0-1".to_owned(), "\"other\"").await;
+        assert_eq!(other, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn スマホの動画は_開いたセッションの_cookie_と_id_の両方が無ければ読めない() {
+        let movie = crate::remote_media::tests::movie(b"isom", b"body");
+        let mut watcher = Watcher::start(&movie).await;
+        std::fs::write(watcher.dir.path().join("page.mp4"), "<html></html>").unwrap();
+        for (path, error) in [
+            ("page.mp4", "wrong_kind"),
+            ("../a.mp4", "outside"),
+            ("none.mp4", "not_found"),
+        ] {
+            let refused = watcher.call("media_open", json!({ "path": path })).await;
+            assert_eq!(refused["error"], error, "{path}");
+        }
+        let url = watcher.open().await;
+        let client = client();
+        let status = async |watcher: &Watcher, url: &str, token: &str| {
+            let response = watcher.get(&client, url, token).send().await.unwrap();
+            response.status()
+        };
+        let token = watcher.token.clone();
+        assert_eq!(status(&watcher, &url, &token).await, StatusCode::OK);
+        // 別にログインした端末・でたらめな Cookie・でたらめな ID・パスを付けた物
+        let rp = rp();
+        let mut other = Phone::new();
+        other.pair(&watcher.auth, &rp);
+        let other = other.login(&watcher.auth, &rp).unwrap().token;
+        for (url, token) in [
+            (url.as_str(), other.as_str()),
+            (url.as_str(), "x"),
+            ("/media/x", token.as_str()),
+            ("/media/a.mp4", token.as_str()),
+            ("/media/..%2Fa.mp4", token.as_str()),
+        ] {
+            assert_eq!(
+                status(&watcher, url, token).await,
+                StatusCode::NOT_FOUND,
+                "{url}"
+            );
+        }
+        // ページとして開かせない
+        let page = watcher
+            .get(&client, &url, &token)
+            .header("sec-fetch-dest", "document");
+        assert_eq!(page.send().await.unwrap().status(), StatusCode::NOT_FOUND);
+        let app = watcher.get(&client, "/app/", &token).send().await.unwrap();
+        let csp = app.headers()["content-security-policy"].to_str().unwrap();
+        assert!(csp.contains("media-src https://mac.example.ts.net/media/;"));
+        assert!(csp.starts_with("default-src 'none';"));
+        // 閉じた・ログアウトした
+        let id = url.rsplit('/').next().unwrap().to_owned();
+        watcher.call("media_close", json!({ "media": id })).await;
+        assert_eq!(status(&watcher, &url, &token).await, StatusCode::NOT_FOUND);
+        let url = watcher.open().await;
+        assert_eq!(status(&watcher, &url, &token).await, StatusCode::OK);
+        watcher.auth.lock().logout(&token);
+        assert_eq!(status(&watcher, &url, &token).await, StatusCode::NOT_FOUND);
+        // 読ませてよい所は、ログインしたあとの画面から、動画の URL だけ
+        assert!(!LOGIN_CSP.contains("media-src") && !BASE_CSP.contains("media-src"));
+    }
+
+    #[tokio::test]
+    async fn スマホの大きな動画は_受け取った分だけ読み_やめたら止まり_ログアウトで切れる() {
+        // 中身の無い 5 GB（ディスクは使わない）
+        const HUGE: u64 = 5 * 1024 * 1024 * 1024;
+        let mut watcher = Watcher::start(b"\0\0\0\x10ftypisom\0\0\0\0").await;
+        let path = watcher.dir.path().join("a.mp4");
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_len(HUGE).unwrap();
+        drop(file);
+        let url = watcher.open().await;
+        let token = watcher.token.clone();
+        let client = client();
+        let tail = watcher.get(&client, &url, &token);
+        let tail = tail.header(header::RANGE, "bytes=-9").send().await.unwrap();
+        assert_eq!(tail.bytes().await.unwrap().len(), 9);
+        // 受け取らないまま上限まで並べると、次は断る。やめれば空く（送る側が止まっている）
+        let mut held = Vec::new();
+        let busy = loop {
+            let response = watcher.get(&client, &url, &token).send().await.unwrap();
+            if response.status() != StatusCode::OK {
+                break response.status();
+            }
+            held.push(response);
+            assert!(held.len() < 100);
+        };
+        assert_eq!(busy, StatusCode::SERVICE_UNAVAILABLE);
+        drop(held);
+        let mut again = None;
+        for _ in crate::test_wait::tries() {
+            let response = watcher.get(&client, &url, &token).send().await.unwrap();
+            if response.status() == StatusCode::OK {
+                again = Some(response);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // 送っている途中でログアウトしたら、終わりまで送らずに切る
+        let mut playing = again.expect("やめたら空く");
+        assert!(playing.chunk().await.unwrap().is_some());
+        watcher.auth.lock().logout(&token);
+        let mut got = 0;
+        let ended = loop {
+            match playing.chunk().await {
+                Ok(Some(part)) => got += part.len() as u64,
+                Ok(None) => break true,
+                Err(_) => break false,
+            }
+        };
+        assert!(!ended && got < HUGE / 4, "{ended} {got}");
     }
 
     /// 画像の拡大の計算（`zoom.js`）を動かし、式の値を JSON で返します。画面は 400×800、画像は 1600×800（画面では 400×200）です。

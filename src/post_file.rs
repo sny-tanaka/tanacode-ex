@@ -195,7 +195,7 @@ impl std::fmt::Display for Problem {
 
 /// ふつうのファイルを読むために開きます。確かめるのは開いたあとの口（確かめてから開くまでに入れ替えられても、違う物を
 /// 読まない）。名前付きパイプは、相手を待たずに開いて断ります。
-fn open_file(path: &Path) -> Result<(File, u64), Problem> {
+pub(crate) fn open_file(path: &Path) -> Result<(File, u64), Problem> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -227,7 +227,7 @@ fn read_head(from: &mut impl Read, size: u64, name: &str) -> Result<(Info, Vec<u
 }
 
 /// 中身の頭と元の名前から、種類と、文字として読めそうかを決めます。
-fn kind_of(head: &[u8], name: &str) -> (Kind, bool) {
+pub(crate) fn kind_of(head: &[u8], name: &str) -> (Kind, bool) {
     let extension = Path::new(name)
         .extension()
         .map(|extension| extension.to_string_lossy().to_ascii_lowercase())

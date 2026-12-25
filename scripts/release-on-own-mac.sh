@@ -39,7 +39,7 @@ as_job() {
   JOB_PATH=/usr/bin:/bin:/usr/sbin:/sbin
   [ "$1" != build ] || JOB_PATH="/Users/$JOB_USER/.cargo/bin:/opt/homebrew/bin:$JOB_PATH"
   shift
-  as_user "$JOB_USER" PATH="$JOB_PATH" TMPDIR="/Users/$JOB_USER/tmp" "$@"
+  as_user "$JOB_USER" PATH="$JOB_PATH" TMPDIR="/Users/$JOB_USER/tmp.noindex" "$@"
 }
 
 need_accounts() {
@@ -56,12 +56,12 @@ empty_account() {
     *) return 1 ;;
   esac
   EMPTY=0
-  # 停止と同時に新しいプロセスが作られることがあるので、いなくなるまで繰り返す。macOS が用意する常駐（/usr/libexec と
-  # /System の中と、設定・通知の常駐）は自動で起動し直されるため、数えない。Z は、終わって消えるのを待っている物。
+  # 停止と同時に新しいプロセスが作られることがあるので、いなくなるまで繰り返す。macOS の常駐は自動で起動し直されるため、
+  # 書き換えられない場所にある Apple の物は数えない。Z は、終わって消えるのを待っている物。
   for TRY in 1 2 3 4 5; do
     sudo pkill -KILL -u "$1" || true
     LEFT="$(pgrep -u "$1" | while read -r ID; do ps -o stat= -o comm= -p "$ID"; done |
-      grep -Ev '^Z|^[^ ]+ +(/usr/libexec/|/System/|/usr/sbin/(cfprefsd|distnoted)$)')" || LEFT=''
+      grep -Ev '^Z|^[^ ]+ +(/usr/libexec/|/usr/sbin/|/System/|/Library/Apple/)')" || LEFT=''
     [ -n "$LEFT" ] || break
     sleep 1
   done
@@ -78,9 +78,19 @@ empty_account() {
       FOLDER="$(getconf "$NAME")" && [ -n "$FOLDER" ] && find "$FOLDER" -mindepth 1 -delete
     done
     find /private/tmp /private/var/tmp -mindepth 1 -user "$USER" -delete' >/dev/null 2>&1 || true
-  # macOS が最初に用意した空のフォルダは、保護されていて削除できないことがある。ファイルが残っていないかを見る。
-  sudo rm -rf "/Users/$1" 2>/dev/null || true
-  LEFT="$(sudo find "/Users/$1" ! -type d ! -name .localized 2>/dev/null | head -n 5)"
+  # 変更できない印（uchg）が付いた物は root でも削除できないので、先に外す。リンクの先に影響しないよう、本人の権限で行う。
+  as_user "$1" chflags -R nouchg,nouappnd "/Users/$1" >/dev/null 2>&1 || true
+  # Spotlight などが動くと、macOS がコンテナ（Library/Containers など）に管理用のファイルを作り、root でも削除できない。
+  # 鍵もビルド結果もここには書かないので、決まった場所と名前のこのファイルと、空のフォルダだけは残ってもよい。
+  # macOS の常駐が削除の直後に設定を書き戻すことがあるので、何度か試す。
+  for TRY in 1 2 3 4 5; do
+    sudo rm -rf "/Users/$1" 2>/dev/null || true
+    LEFT="$(sudo find "/Users/$1" \( ! -type d -o -name runner.noindex \) 2>/dev/null |
+      grep -Ev "^/Users/$1/Library/((Group|Daemon) )?Containers/[^/]+/[.]com[.]apple[.]containermanagerd[.]metadata[.]plist\$" |
+      head -n 5)"
+    [ -n "$LEFT" ] || break
+    sleep 1
+  done
   if [ -n "$LEFT" ]; then
     printf '%s\n' "/Users/$1 のファイルを削除できませんでした:" "$LEFT" >&2
     EMPTY=1
@@ -103,16 +113,17 @@ setup() {
   as_job build sh -c 'cmake --version | head -n 1 && ninja --version' || stop "$BUILD_USER から cmake と ninja を使えません"
   warn_visible_home "$BUILD_USER"
   warn_visible_home "$SIGN_USER"
-  for JOB in build sign; do empty_account "$(user_of "$JOB")" || true; done
+  clean_up || stop '専用のユーザーは作成できましたが、上の理由で準備を終えられません'
   echo "準備ができました。次に $AGAIN dry-run で試せます。"
 }
 
 # ジョブ $1 のユーザーに、新しいホームフォルダを用意する。security が設定とキーチェーンの一覧を書くフォルダも作成する。
+# 名前が .noindex で終わるフォルダは、Spotlight の索引に入らない（公証のキーなどの中身を索引に残さないため）。
 fresh_home() {
-  sudo mkdir -p "/Users/$(user_of "$1")"
-  sudo chown "$(user_of "$1"):$(user_of "$1")" "/Users/$(user_of "$1")"
+  sudo mkdir -p "/Users/$(user_of "$1")/Library"
+  sudo chown "$(user_of "$1"):$(user_of "$1")" "/Users/$(user_of "$1")" "/Users/$(user_of "$1")/Library"
   sudo chmod 700 "/Users/$(user_of "$1")"
-  as_job "$1" sh -c 'mkdir -p "$HOME/tmp" "$HOME/Library/Preferences" "$HOME/Library/Keychains"'
+  as_job "$1" sh -c 'mkdir -p "$HOME/tmp.noindex" "$HOME/Library/Preferences" "$HOME/Library/Keychains"'
 }
 
 # ビルドが終わってから止まらないように、署名のユーザーで使う道具を先に確かめる。
@@ -162,8 +173,8 @@ prepare() {
   fetch_runner "$DOWNLOAD"
   for JOB in "$@"; do
     fresh_home "$JOB"
-    as_job "$JOB" mkdir "/Users/$(user_of "$JOB")/runner"
-    as_job "$JOB" tar -xzf - -C "/Users/$(user_of "$JOB")/runner" <"$DOWNLOAD/runner.tar.gz"
+    as_job "$JOB" mkdir "/Users/$(user_of "$JOB")/runner.noindex"
+    as_job "$JOB" tar -xzf - -C "/Users/$(user_of "$JOB")/runner.noindex" <"$DOWNLOAD/runner.tar.gz"
     write_guard "$JOB"
     case "$JOB" in
       build)
@@ -185,7 +196,7 @@ run_url() {
   echo "https://github.com/$REPO/actions/runs/$RUN"
 }
 
-# ジョブ $1 を 1 つだけ受け取って実行し、終わったら、そのユーザーのプロセスとファイルを削除する。
+# ジョブ $1 を 1 つだけ受け取って実行し、成功しなければ停止する。片付けは呼び出した側で行う。
 connect() {
   for TRY in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24; do
     WAITING="$(job "$1" 'status + " " + (.labels | join(","))')" || WAITING=''
@@ -195,10 +206,10 @@ connect() {
   done
   NAME="$LABEL-$1"
   WORK="/Users/$(user_of "$1")"
-  register_runner "$(user_of "$1")" "$WORK/runner" "$NAME" "$LABEL-$1"
+  register_runner "$(user_of "$1")" "$WORK/runner.noindex" "$NAME" "$LABEL-$1"
   echo "$1 を実行します。経過: $(run_url)"
   as_job "$1" ACTIONS_RUNNER_HOOK_JOB_STARTED="$WORK/guard.sh" WANT_REPO="$REPO" WANT_RUN="$RUN" WANT_JOB="$1" \
-    WANT_SHA="$SHA" HIDE_USER="$(id -un)" HIDE_HOST="$HOST" "$WORK/runner/run.sh" || true
+    WANT_SHA="$SHA" HIDE_USER="$(id -un)" HIDE_HOST="$HOST" "$WORK/runner.noindex/run.sh" || true
   # 結果が GitHub に反映されるまで、少し待つことがある。
   for TRY in 1 2 3 4 5 6; do
     RESULT="$(job "$1" 'conclusion // .status')" || RESULT=''
@@ -208,7 +219,6 @@ connect() {
   [ "$1 $RESULT" != 'sign success' ] || ON_MAC=0
   unregister_runner "$NAME"
   NAME=''
-  empty_account "$(user_of "$1")" || stop "$1 のあとの片付けができないため、先へ進みません"
   echo "$1 の結果: ${RESULT:-不明}"
   [ "$RESULT" = success ] || stop "$1 が成功しませんでした: $(run_url)"
 }
@@ -218,11 +228,19 @@ follow() {
   case "$1" in
     build | sign)
       ON_MAC=1
-      [ "$1" != build ] || connect build
+      if [ "$1" = build ]; then
+        connect build
+        empty_account "$BUILD_USER" || stop 'build のあとの片付けができないため、署名へ進みません'
+      fi
       connect sign
-      clean_up || stop '署名の鍵を置いたフォルダを削除できませんでした。上のファイルを確かめてください'
-      echo "この Mac での作業は終わりました（$((($(date +%s) - STARTED) / 60)) 分）。鍵とファイルは削除しました。"
-      kill "$KEEP" 2>/dev/null || true
+      echo "この Mac での作業は終わりました（$((($(date +%s) - STARTED) / 60)) 分）。"
+      # 署名が終わると、GitHub の側は公開へ進む。片付けに失敗しても、公開の結果までは見届ける（終わるときにもう一度片付ける）。
+      if clean_up; then
+        echo '鍵とファイルは削除しました。'
+        kill "$KEEP" 2>/dev/null || true
+      else
+        echo '片付けを終えられませんでした。最後にもう一度試します。' >&2
+      fi
       ;;
   esac
   # publish と homebrew は GitHub の Linux のランナーで動く。中止しても、GitHub の側では続く。
@@ -239,6 +257,8 @@ follow() {
     echo '試しは成功です。公開はしていません。できた zip は、3 日の間、次のコマンドで取得できます。'
     echo "  gh run download $RUN -R $REPO -n dist -D ~/Downloads/tanacode-ex-dry-run"
   fi
+  # 最後まで成功したので、片付けに失敗しても、やり直しは案内しない。
+  RUN=''
 }
 
 # develop の最新のコミットで release.yml を起動し、最後まで進める。$1 は試しか（true・false）、$2 は変更点のファイル。
@@ -337,7 +357,11 @@ finish() {
     if clean_up; then
       echo '鍵とファイルは、この Mac に残っていません。'
     else
-      echo "鍵かファイルが残っています。$AGAIN clean を実行してください" >&2
+      if sudo test -e "/Users/$SIGN_USER/runner.noindex"; then
+        echo "署名の鍵が、この Mac に残っている可能性があります。Mac を再起動してから $AGAIN clean を実行してください" >&2
+      else
+        echo '署名の鍵を置いたフォルダは削除しましたが、上の物が残っています。' >&2
+      fi
       CODE=1
     fi
   fi

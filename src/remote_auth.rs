@@ -886,6 +886,8 @@ impl AuthState {
     /// ログアウト。
     pub(crate) fn logout(&mut self, token: &str) {
         if let Some(id) = self.session(token, false) {
+            // 端末にはログアウトしたあとも通知の内容が出るので、届けるのをやめる（ログインすると、画面が購読を送り直す）
+            self.remove_push(&id);
             self.sessions.remove(&id);
             self.tickets.retain(|ticket| ticket.session_id != id);
         }
@@ -2003,6 +2005,28 @@ pub(crate) mod tests {
         // 登録が無いとわかった
         run("DELETE FROM remote_devices");
         assert_eq!(phone.login(&auth, &rp).err(), Some(Refusal::UnknownDevice));
+    }
+
+    #[test]
+    fn ログアウトすると_その端末へのプッシュ通知を止める() {
+        let auth = RemoteAuth::memory();
+        let rp = rp();
+        let mut phone = Phone::new();
+        phone.pair(&auth, &rp);
+        let subscribe = |phone: &mut Phone| {
+            let token = phone.login(&auth, &rp).unwrap().token;
+            let session = auth.lock().session(&token, false).unwrap();
+            let subscription = push_subscription("https://web.push.apple.com/a");
+            assert!(auth.lock().set_push(&session, &subscription));
+            token
+        };
+        let token = subscribe(&mut phone);
+        auth.lock().logout(&token);
+        assert!(auth.lock().push_subscriptions().is_empty());
+        // Mac からの切断とセッション切れでは止めない
+        subscribe(&mut phone);
+        auth.lock().disconnect_all();
+        assert_eq!(auth.lock().push_subscriptions().len(), 1);
     }
 
     #[test]

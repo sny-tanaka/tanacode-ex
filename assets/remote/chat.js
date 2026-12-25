@@ -184,13 +184,17 @@ const Chat = (() => {
     });
     return out;
   }
-  // エージェントとの会話（時刻は無い）。前の件も同じ側なら続きとみなす
+  // エージェントとの会話（時刻は無い）。前の件も同じ側なら続きとみなす。返事の見出し（アイコン・名前・モデル）は、ツールの行の
+  // あとに続く返事でも、依頼のあとの最初の返事に付ける
   function arrangeDirect(items) {
     let last = null;
+    let spoken = false;
     return items.map((entry) => {
       // ほかの場所から届いた依頼（mention）は、誰の発言とも続けない
       const side = entry.kind === 'user' ? 'user' : entry.kind === 'mention' ? null : 'agent';
-      const joined = side === last && (entry.kind === 'user' || entry.kind === 'assistant');
+      if (side !== 'agent') spoken = false;
+      const joined = side === last && (entry.kind === 'user' || (entry.kind === 'assistant' && spoken));
+      if (entry.kind === 'assistant') spoken = true;
       last = side;
       return joined ? { ...entry, joined } : entry;
     });

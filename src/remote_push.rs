@@ -665,7 +665,7 @@ pub(crate) enum Waiting {
     },
 }
 
-/// スマホへ送る知らせ（Mac の通知と同じ文）。`agent` は押したときに開く会話（チャンネルの知らせなら空で、一覧を開く）。
+/// スマホへ送る知らせ（Mac の通知と同じ文）。`agent` は押したときに開く会話（エージェントの鍵か、チャンネルとスレッドの場所の鍵）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Notice {
     pub agent: String,

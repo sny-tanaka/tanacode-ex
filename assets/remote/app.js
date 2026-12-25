@@ -473,14 +473,19 @@
   const parentOf = (path) => (path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '');
   const join = (dir, name) => (dir ? `${dir}/${name}` : name);
 
+  const IDLE_MS = 60000;
+  let touchedAt = performance.now();
+  for (const name of ['pointerdown', 'click', 'keydown', 'input']) document.addEventListener(name, () => { touchedAt = performance.now(); }, { passive: true, capture: true });
+
   // 頼みを送り、返事を待つ。失敗は理由の id を持つ Error で返す。limit: 待つ上限（ミリ秒。無ければ、つながっている間は待つ）
+  // idle: 人がしばらく触っていない（画面がひとりでに送る頼みは、Mac が使わない時間を数え直さない）
   function call(kind, args, limit = 0) {
     if (!socket || socket.readyState !== WebSocket.OPEN) return Promise.reject(new Error('offline'));
     const id = nextCall++;
     return new Promise((resolve, reject) => {
       calls.set(id, { resolve, reject });
       if (limit) setTimeout(() => { if (calls.delete(id)) reject(new Error('timeout')); }, limit);
-      socket.send(JSON.stringify({ type: 'call', id, kind, agent: opened(), ...args }));
+      socket.send(JSON.stringify({ type: 'call', id, kind, agent: opened(), idle: performance.now() - touchedAt > IDLE_MS, ...args }));
     });
   }
   function settle(message) {
@@ -3023,7 +3028,7 @@
   // 会話のカードに、送った回答の様子（失敗の理由・送っている間は押せない）を出す
   function showAnswer(card, state) {
     if (state.reason) card.insertBefore(el('p', 'field-error first', state.reason), card.querySelector('.actions'));
-    if (state.busy) for (const control of card.querySelectorAll('button, input, select')) control.disabled = true;
+    if (state.busy) for (const control of card.querySelectorAll('button, input, textarea, select')) control.disabled = true;
     return card;
   }
   // 切って届いた確認の全文をもらう
@@ -3099,10 +3104,18 @@
         if (option.description) choice.lastChild.append(el('span', 'choice-description', option.description));
         block.append(choice);
       }
-      const other = el('input', `other other-${index}`);
+      const other = el('textarea', `other other-${index}`);
+      other.rows = 1;
+      // 文に合わせて伸ばす
+      const fit = () => {
+        if (!other.offsetHeight) return;
+        other.style.height = 'auto';
+        other.style.height = `${other.scrollHeight + 2}px`;
+      };
+      requestAnimationFrame(fit);
       other.placeholder = M.question_other;
       other.value = answer.text;
-      other.addEventListener('input', () => { answer.text = other.value; update(); });
+      other.addEventListener('input', () => { answer.text = other.value; update(); fit(); });
       block.append(other);
       card.append(block);
     });
@@ -4894,7 +4907,8 @@
 
   // 分けて受け取り、全部をメモリに集めてから端末に保存する（保存できる大きさは、端末のメモリで決まる。iPhone では共有の
   // 一覧から「ファイルに保存」や、ほかのアプリを選べる）。stamp は始めの回の印で、途中で元が変わったら Mac が断る
-  async function download(path, node) {
+  // node: 進み具合を出す要素（最後の子の文字を替える）、after: 終わったあとの文字
+  async function download(path, node, after = M.file_download) {
     if (downloading.has(path)) return;
     downloading.add(path);
     const label = node.lastChild;
@@ -4915,7 +4929,7 @@
       window.alert(`${nameOf(path)}: ${failure(error)}`);
     }
     downloading.delete(path);
-    label.textContent = M.file_download;
+    label.textContent = after;
   }
   const downloadButton = (path) => {
     const node = iconButton('tool-button', 'download', M.file_download, () => download(path, node));
@@ -5198,7 +5212,7 @@
     }
     if (c.kind && !items.length) shell.omitted.textContent = isSearch(c.key) ? M.find_none : { 'view:threads': M.threads_empty, 'view:inbox': unreadOnly ? M.inbox_empty_unread : M.inbox_empty, 'view:later': M.saved_empty }[c.key] || M.channel_empty;
     if (c.kind) shell.omitted.hidden = items.length > 0;
-    const working = (c.working || []).length ? M.event_started.replace('{name}', c.working.length > 1 ? `${c.working[0]} +${c.working.length - 1}` : c.working[0]) : '';
+    const working = (c.working || []).length ? M.working_now.replace('{name}', c.working.length > 1 ? `${c.working[0]} +${c.working.length - 1}` : c.working[0]) : '';
     if (shell.working.textContent !== working) shell.working.textContent = working;
     if (fresh) landing = c.key;
     // 会話の確認と質問に答える
@@ -5236,6 +5250,13 @@
     landing = null;
     const target = route().get('m');
     if (target && rowNamed(target)) return openQuoted(target);
+    // 回答を待つカードが画面より高ければ、頭から読めるようにする
+    const ask = ['permission', 'question', 'waits'].map((name) => shell.asks[name]).find(Boolean);
+    const above = ask ? ask.node.getBoundingClientRect().top - openRoom().top - 8 : 0;
+    if (above < 0) {
+      window.scrollBy(0, above);
+      return keepPlace();
+    }
     const line = shell.items.querySelector('.divider.fresh');
     if (!line || readsDown()) return;
     // 線から下が画面に収まるなら、一番下のまま
@@ -5404,19 +5425,13 @@
     if (!folder.entries) return;
     if (folder.dir) view.append(el('div', 'file-path', folder.dir));
     const tools = el('div', 'file-tools');
-    if (!folder.dir) tools.append(iconButton('tool-button', 'search', M.tab_search, () => go({ a: folder.key, find: '' })));
+    tools.append(iconButton('tool-button', 'search', M.tab_search, () => go({ a: folder.key, find: '' })));
     tools.append(
       iconButton('tool-button', 'file', M.file_new_file, () => createEntry(false)),
       iconButton('tool-button', 'folder', M.file_new_folder, () => createEntry(true)),
     );
     // 作業フォルダそのものは、名前を変えたりゴミ箱に入れたりしない（Mac のエクスプローラーと同じ）
-    if (folder.dir) {
-      tools.append(
-        iconButton('tool-button', 'rename', M.file_rename, () => renameEntry(folder.dir, true)),
-        iconButton('tool-button danger-tool', 'trash', M.file_trash, () => trashEntry(folder.dir, true)),
-      );
-    }
-    copyTools(tools, folder.paths);
+    moreTools(tools, folder.dir, true, folder.paths, !folder.dir);
     if (folder.note) tools.append(el('span', 'file-note', folder.note));
     view.append(tools);
     if (!folder.entries.length) return view.append(el('p', 'lead', M.files_empty));
@@ -5480,25 +5495,40 @@
 
   // 名前を変える・ゴミ箱に入れる・パスをコピーするボタン
   const entryTools = (tools) => {
-    tools.append(downloadButton(file.path));
+    const { path } = file;
+    const progress = el('span', 'file-note');
+    progress.append(el('span'));
+    // 編集中に出すと、編集の「保存」と取り違える
+    const save = file.editing ? [] : [sheetRow('download', M.file_download, () => download(path, progress, ''))];
     // 添えたファイルの写し（読むだけ）は、名前もゴミ箱も変えられない
-    if (!(file.data && file.data.readonly)) {
-      tools.append(
-        iconButton('tool-button', 'rename', M.file_rename, () => renameEntry(file.path, false)),
-        iconButton('tool-button danger-tool', 'trash', M.file_trash, () => trashEntry(file.path, false)),
-      );
-    }
-    copyTools(tools, file.data && file.data.paths);
+    moreTools(tools, path, false, file.data && file.data.paths, Boolean(file.data && file.data.readonly), save);
+    tools.append(progress);
   };
 
-  // パスをコピーするボタン（tanacode のエクスプローラーのメニューの「パスをコピー」「相対パスをコピー」と同じ写し方。
+  // 名前の変更・ゴミ箱・パスのコピー（と、first の行）は、読む物が下へ押されないよう「…」にまとめる
+  function moreTools(tools, path, isDir, paths, readonly, first = []) {
+    const trash = sheetRow('trash', M.file_trash, () => trashEntry(path, isDir));
+    trash.classList.add('danger');
+    const change = readonly ? [] : [sheetRow('rename', M.file_rename, () => renameEntry(path, isDir)), trash];
+    const rows = [...first, ...change, ...copyRows(paths)];
+    if (!rows.length) return;
+    const more = button('row-action', undefined, () => openSheet(nameOf(path) || M.files, rows));
+    more.append(icon('more'));
+    more.setAttribute('aria-label', M.file_more);
+    more.title = M.file_more;
+    tools.append(more);
+  }
+
+  // パスをコピーする行（tanacode のエクスプローラーのメニューの「パスをコピー」「相対パスをコピー」と同じ写し方。
   // paths は待ち受けが返す { abs, rel }。作業フォルダそのものと作業フォルダの外のファイルは、相対パスが無いので出さない）。
   // tanacode と同じく、写せなかったときも知らせない
-  function copyTools(tools, paths) {
-    if (!paths) return;
+  function copyRows(paths) {
+    if (!paths) return [];
     const copy = (text) => () => { if (navigator.clipboard) navigator.clipboard.writeText(text).catch(() => {}); };
-    tools.append(iconButton('tool-button', 'copy', M.explorer_copy_path, copy(paths.abs)));
-    if (paths.rel) tools.append(iconButton('tool-button', 'copy', M.explorer_copy_relative_path, copy(paths.rel)));
+    return [
+      sheetRow('copy', M.explorer_copy_path, copy(paths.abs)),
+      ...(paths.rel ? [sheetRow('copy', M.explorer_copy_relative_path, copy(paths.rel))] : []),
+    ];
   }
 
   function renderFile(view) {
@@ -6534,7 +6564,7 @@
     if (term.error) return view.append(el('p', 'lead', term.error));
     if (!term.list) return;
     const tools = el('div', 'file-tools');
-    term.list.places.forEach((place, index) => tools.append(iconButton('tool-button', 'terminal', place.label, () => openTerm(index))));
+    term.list.places.forEach((place, index) => tools.append(iconButton('tool-button', 'add', M.terminal_new.replace('{place}', place.label), () => openTerm(index))));
     if (term.note) tools.append(el('span', 'file-note', term.note));
     view.append(tools);
     if (!term.list.tabs.length) return view.append(el('p', 'lead', M.terminal_empty));
@@ -7830,6 +7860,8 @@
   $('me').addEventListener('click', () => go({ v: 'me' }));
   $('logout').append(icon('logout'), el('span', '', M.logout));
   $('logout').addEventListener('click', async () => {
+    keepDrafts();
+    if ((unsaved() || Kept.any(localStorage)) && !window.confirm(M.logout_confirm)) return;
     forgetTexts();
     try { await post('/api/logout', {}); } catch { /* もう切れていても、ログインの画面へ戻す */ }
     signedOut('');

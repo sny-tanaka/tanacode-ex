@@ -206,7 +206,7 @@ Use the clock button in the message box to schedule a post or a message to an ag
 
 Touch and hold a post that has replies to name its thread. Tap a mention in a post to open the conversation with that agent, or tap the path of a file in the working folder to open it. You can narrow the inbox to unread items.
 
-Unsent text is kept on the phone and can be opened from Drafts in the channel list. Drafts are not shared with the Mac. Unsaved file edits and commit messages are also kept on the phone, so you can continue when you open the same screen. Logging out deletes all of them.
+Unsent text is kept on the phone and can be opened from Drafts in the channel list. Drafts are not shared with the Mac. Unsaved file edits and commit messages are also kept on the phone, so you can continue when you open the same screen. Logging out deletes all of them. It also stops notifications to that phone until you log in again.
 
 When you deny a confirmation, you can say why. You can't allow a long command until its full text has loaded; allow it on the Mac if it is too long to show on the phone. You can also answer requests to act in the browser and questions from MCP servers. Signing in to an MCP server, entering keys, and opening a page that a question needs are done on the Mac.
 

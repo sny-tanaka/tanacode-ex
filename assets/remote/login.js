@@ -162,7 +162,7 @@
 
   function done() {
     show('done');
-    setTimeout(() => location.replace(Place.app(location.hash)), 700);
+    location.replace(Place.app(location.hash));
   }
 
   async function loginWith(key) {
@@ -221,6 +221,8 @@
   $('login').disabled = $('pair').disabled = blocked;
   const fragment = new URLSearchParams(location.hash.slice(1)).get('pair');
   if (fragment) $('code').value = fragment;
+  // ホーム画面から開き直すとコードは引き継がれないので、控えられるように出す
+  $('install-code').textContent = fragment ? M.installCode.replace('{code}', fragment) : '';
   $('login').addEventListener('click', run(login));
   $('pair').addEventListener('click', run(pair));
   $('to-pair').addEventListener('click', () => { notice(''); error(''); show('pair'); });

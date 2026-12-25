@@ -175,6 +175,9 @@ const Page = (() => {
       return copy;
     }
     setPointerCapture() {}
+    // ダイアログ
+    showModal() {}
+    close() { this.dispatchEvent(new Event('close')); }
     scrollIntoView() {}
     animate() { return { finished: Promise.resolve(), cancel() {} }; }
   }

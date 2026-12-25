@@ -94,7 +94,11 @@ const APP_CSS: &str = include_str!("../assets/remote/app.css");
 const APP_SERVICE_WORKER: &str = include_str!("../assets/remote/sw.js");
 
 /// スマホの画面の文言の鍵（ロケールの `remote_app_` の後ろ）。画面のスクリプトでも同じ名前で引く。
-const APP_MESSAGE_KEYS: [&str; 274] = [
+const APP_MESSAGE_KEYS: [&str; 278] = [
+    "working_now",
+    "terminal_new",
+    "file_more",
+    "logout_confirm",
     "permission_long",
     "permission_loading",
     "permission_missed",
@@ -448,7 +452,7 @@ const APP_ICONS: [(&str, Icon); 65] = [
 const APP_ICON_SIZE: IconSize = IconSize::Medium;
 
 /// スマホの画面で、Mac の画面と同じ文をそのまま使う文言の鍵（ロケールの鍵のまま。画面のスクリプトでも同じ名前で引く）。
-const APP_SHARED_KEYS: [&str; 301] = [
+const APP_SHARED_KEYS: [&str; 300] = [
     // エージェント定義の欄（Mac のダイアログと同じ文）
     "profile_icon",
     "avatar_template",
@@ -487,7 +491,6 @@ const APP_SHARED_KEYS: [&str; 301] = [
     "inbox_empty",
     "threads_empty",
     "copy_text",
-    "event_started",
     "post_image_missing",
     "tab_thread",
     // 答えを待つカードの様子と、ツールのまとまりの見出し（Mac と同じ文）
@@ -761,7 +764,8 @@ const APP_SHARED_KEYS: [&str; 301] = [
 ];
 
 /// 画面の文言の鍵（ロケールの `remote_login_` の後ろ）と、画面のスクリプトの中の名前。
-const MESSAGE_KEYS: [(&str, &str); 28] = [
+const MESSAGE_KEYS: [(&str, &str); 29] = [
+    ("install_code", "installCode"),
     ("title", "title"),
     ("install_title", "installTitle"),
     ("install_lead", "installLead"),
@@ -2132,8 +2136,10 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String,
                 }
                 let Some(message) = parsed else { continue };
                 if message["type"] == "call" {
-                    // 人の操作なので、使わない時間を数え直す
-                    shared.auth.lock().touch(&session_id);
+                    // 人の操作なので、使わない時間を数え直す（人が触っていない間に、画面がひとりでに送る頼みは数えない）
+                    if message["idle"] != true {
+                        shared.auth.lock().touch(&session_id);
+                    }
                     let Some(id) = crate::remote_contents::call_id(&message) else { continue };
                     let kind = message["kind"].as_str().unwrap_or_default();
                     if let Some(kind) = crate::remote_push::PushCall::from_id(kind) {
@@ -3111,6 +3117,7 @@ fn login_html(messages: &dyn Fn(&str) -> String) -> String {
     <h2 id="install-title"></h2>
     <p class="lead" id="install-lead"></p>
     <ol class="steps"><li id="install-1"></li><li id="install-2"></li><li id="install-3"></li></ol>
+    <p class="install-code" id="install-code"></p>
   </section>
   <section class="card" data-step="login" hidden>
     <h2 id="login-title"></h2>
@@ -5804,6 +5811,14 @@ mod tests {
             ),
             json!([false, false, true, false])
         );
+        // 見出しは、ツールの行のあとに来た最初の返事に付く
+        assert_eq!(
+            run_chat(
+                "Chat.arrangeDirect(['user', 'tools', 'assistant', 'tools', 'assistant', 'user', 'assistant'].map((kind) => ({ kind })))\
+                 .map((entry) => Boolean(entry.joined))"
+            ),
+            json!([false, false, false, false, true, false, false])
+        );
     }
 
     #[test]
@@ -6100,6 +6115,33 @@ mod tests {
                 "saved": [false, []],
             })
         );
+    }
+
+    #[test]
+    fn スマホのページは_ログアウトの前に書きかけを消すことを確認し_触っていない間の頼みを見分ける()
+    {
+        assert_eq!(
+            run_scene("logout"),
+            json!({ "refused": [1, true, []], "agreed": [2, false, ["/"]], "empty": 0 })
+        );
+        assert_eq!(run_scene("idle_calls"), json!([false, true, false]));
+    }
+
+    #[test]
+    fn スマホのファイルの画面は_使う操作だけを並べ_編集中に端末への保存を出さない() {
+        let shown = run_scene("file_tools");
+        assert_eq!(shown["reading"], json!(["編集", "行にコメント", ""]));
+        assert_eq!(
+            shown["more"],
+            json!([
+                "端末に保存",
+                "名前を変更",
+                "ゴミ箱に入れる",
+                "パスをコピー",
+                "相対パスをコピー"
+            ])
+        );
+        assert_eq!(shown["editing"], json!(["保存", "キャンセル", ""]));
     }
 
     #[test]

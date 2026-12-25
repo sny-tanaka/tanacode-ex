@@ -178,8 +178,10 @@ impl<'a> Dialog<'a> {
         ctx: &egui::Context,
         content: impl FnOnce(&mut DialogUi<'_>) -> R,
     ) -> DialogResponse<R> {
-        let t = fx::ease_out(appear(ctx, self.id, tokens::DUR_SLOW));
-        let first = t == 0.0;
+        let opened = appear(ctx, self.id, tokens::DUR_SLOW);
+        // `ease_out(0)` は計算の誤差で 0 にならないので、動きを付ける前の値で見る。
+        let first = opened == 0.0;
+        let t = fx::ease_out(opened);
         let area = egui::Modal::default_area(self.id)
             .anchor(Align2::CENTER_CENTER, Vec2::new(0.0, RISE * (1.0 - t)));
         let frame = Frame::new()
@@ -190,9 +192,9 @@ impl<'a> Dialog<'a> {
             .inner_margin(Margin::ZERO);
         let max_height = ctx.content_rect().height() * MAX_HEIGHT_RATIO;
         let size = self.size;
-        // 設定のウィンドウは、開いただけで欄に書き込める形にしない。
-        if first && self.header.is_some() && !self.focus_close && size != DialogSize::ExtraLarge {
-            set_note(ctx, FieldNote::WantsFocus);
+        let waits_focus = self.id.with("waits_focus");
+        if first {
+            ctx.data_mut(|data| data.insert_temp(waits_focus, true));
         }
         let modal = egui::Modal::new(self.id)
             .area(area)
@@ -201,6 +203,17 @@ impl<'a> Dialog<'a> {
             .show(ctx, |ui| {
                 ui.multiply_opacity(t);
                 ui.set_width(size.width());
+                // 大きさを測るだけの描画では、部品が無効でフォーカスを受け取れない。使える最初の描画まで待つ。
+                let opening = ui.is_enabled()
+                    && ctx.data_mut(|data| data.remove_temp::<bool>(waits_focus).is_some());
+                // 設定のウィンドウは、開いただけで欄に書き込める形にしない。
+                if opening
+                    && self.header.is_some()
+                    && !self.focus_close
+                    && size != DialogSize::ExtraLarge
+                {
+                    set_note(ctx, FieldNote::WantsFocus);
+                }
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let mut closed = false;
                 let mut header_height = 0.0;
@@ -212,7 +225,7 @@ impl<'a> Dialog<'a> {
                         title,
                         self.close_label,
                         self.steps,
-                        self.focus_close && first,
+                        self.focus_close && opening,
                     );
                     header_height = HEADER_HEIGHT + LINE;
                 }

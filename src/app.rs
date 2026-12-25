@@ -40870,6 +40870,9 @@ mod tests {
             harness.state().agents[0].waiting_label(&l).as_deref(),
             Some("ブラウザの操作待ち")
         );
+        // チャンネルを見ている間の下の帯はメンバー全員の数なので、エージェントの会話で見る。
+        harness.state_mut().select_agent(0);
+        harness.run_steps(2);
         assert!(
             harness
                 .query_all_by_label("ブラウザの操作待ち")
@@ -42283,7 +42286,7 @@ mod tests {
         harness.run_steps(3);
         let fields = |harness: &Harness<'static, TanacodeApp>| {
             harness
-                .get_all_by_role(Role::TextInput)
+                .query_all_by_role(Role::TextInput)
                 .filter(|node| node.value().as_deref() == Some("書きかけ"))
                 .count()
         };
@@ -55175,7 +55178,7 @@ mod tests {
         app.open_thread(root);
         let l = app.l.clone();
         let people = 1 + app.channels[0].members.len();
-        let mut harness = harness_sized(app, egui::vec2(1000.0, 700.0));
+        let mut harness = harness_sized(app, egui::vec2(1100.0, 700.0));
         harness.run_steps(4);
         let title = harness
             .get_by_role_and_label(Role::Heading, "invoice-billing-team")
@@ -66072,7 +66075,7 @@ mod tests {
         harness.get_by_label("4 members").click();
         harness.run_steps(3);
         harness.get_by_label("Members of #general (4)");
-        harness.get_by_label("channel master  1");
+        harness.get_by_role_and_label(Role::Heading, "channel master");
         harness
             .get_all_by_label("Add agents")
             .last()

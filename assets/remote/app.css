@@ -304,7 +304,7 @@ p.notice { color: var(--text-secondary); background: var(--bg-surface); }
 .term-line { display: flex; gap: 8px; margin-bottom: 8px; }
 .term-input { flex: 1; min-width: 0; font-family: var(--font-mono); }
 /* 画面に直に打つための隠れた欄（字は 16px にして、押したときに iOS が拡大しないようにする） */
-.term-direct { position: absolute; left: -9999px; width: 1px; height: 1px; opacity: 0; font-size: 16px; }
+.term-direct { position: absolute; left: -9999px; width: 1px; height: 1px; opacity: 0; font: 16px/24px var(--font-mono); }
 /* カーソル（Mac の画面と同じく、字の色で塗ったます目。ます目の色より前に出す）。濃さは Mac と同じ値
    （terminal::CURSOR_ALPHA）を app.js が --term-cursor-opacity（数）と --term-cursor-alpha（%）で入れる。
    color-mix() を読めない古いブラウザ（iOS 16.2 より前など）でも見えるよう、先に地を字の色で塗って全体を薄くする形を置き、

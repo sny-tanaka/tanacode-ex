@@ -1523,7 +1523,7 @@ pub(crate) mod tests {
             Self {
                 passkey: key(&signature::ECDSA_P256_SHA256_ASN1_SIGNING),
                 binding: key(&signature::ECDSA_P256_SHA256_FIXED_SIGNING),
-                credential_id: b"credential-1".to_vec(),
+                credential_id: random_id(12).into_bytes(),
                 counter: 0,
             }
         }

@@ -8838,6 +8838,8 @@ mod tests {
         let (pulse, clock) = by_hand();
         let (app, mut stream) = opened_with(pulse).await;
         let viewing = app.link().viewing;
+        // 会話を開いた返事が先に届く
+        while next_text(&mut stream).await.unwrap()["type"] != "conversation" {}
         // 読んでいる間は、ping に自動で応答する。画面のスクリプトには `beat` が届く
         for _ in 0..12 {
             let marks = clock.marks();

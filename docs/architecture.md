@@ -265,9 +265,26 @@ Runtime ──(1 回の依頼)──▶ claude_code アダプター ──▶ cl
 Claude Code では、次の 2 つを重ねます（`src/provider/cli_mcp.rs`）。Claude Code CLI 2.1.358 で、`--tools` に渡す 7 つがどれも両方に来ることを確認しました。
 
 1. PreToolUse の HTTP のフック。手元の MCP サーバーの `/hook` に来て、答えが出るまで動きません。答えを返せないときは `onFailure: "block"` で止まります。動かし終えた知らせ（PostToolUse・PostToolUseFailure）も同じ口で受けます。
-2. `permissions.ask` と `--permission-prompt-tool`。利用者の設定がフックを切っていても、ここで聞かれます。
+2. `--permission-prompt-tool`。default モードでは `permissions.ask` も渡すので、ユーザーの設定がフックを切っていてもここで聞かれます。
 
-設定は `--settings` に、自分だけが読める一時ファイルで渡し（フックの合言葉が入るので、引数には書かない）、`--permission-mode default` を付けます。裏の実行は `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS` で切ります。確認を通さずに動いたと分かったら、会話に警告を出します。CLI が自分の決まりで断った呼び出し（読む前の `Edit` など）は確認に来ないので、画面の行にも出ません。
+設定は `--settings` に、自分だけが読める一時ファイルで渡し（フックの合言葉が入るので、引数には書かない）、権限のモードは下の「Claude Code の auto モード」で決めます。裏の実行は `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS` で切ります。確認を通さずに動いたと分かったら、会話に警告を出します。CLI が自分の決まりで断った呼び出し（読む前の `Edit` など）は確認に来ないので、画面の行にも出ません。
+
+#### Claude Code の auto モード
+
+Claude Code の auto モードには、Anthropic のサーバーで動く安全の分類器があります。使えるときは `--permission-mode auto` で起こし、AI の判定を分類器に任せます。判定役とチャンネルマスターには聞きません。
+
+1. PreToolUse のフックで、取り消せない操作は人の答えを返し、表で安全な物は `allow` を返します。残りは何も決めずに返します（`cli_mcp::Answer::Left`）。
+2. フックが決めなかった物は CLI の分類器が決めます。止めた理由は CLI がモデルに返します。
+3. `--permission-prompt-tool` に来た物のうち、分類器に任せた物は拒否して理由を返します。フックを通っていない物は全部を tanacode-ex が判定します。
+
+- 任せるのは、フックの出来事の `permission_mode` が `auto` のときだけです。auto を使えないモデルや設定では CLI が `default` に直すので、残りも tanacode-ex の判定に回ります。
+- フックが来ないと取り消せない操作を先に見られません。読み込まれる設定のどれかに `disableAllHooks` か `allowManagedHooksOnly` があるか、設定を読めないときは default モードで起こします（`cli_mcp::may_use_auto`）。
+- 許可の決まり（`permissions.allow`）に当たる物は、フックが何も決めなければ分類器を通らずに動きます。作業フォルダの `.claude/settings.json` と `.claude/settings.local.json` に許可の決まりか `autoMode` があるときも default モードで起こします。ユーザーの設定と管理者の設定の許可は、本人の選択として扱います。
+- auto モードでは `permissions.ask` を渡しません。渡すと分類器に進まず、全部が `--permission-prompt-tool` に来ます。
+- 分類器を使えない接続（API の接続先を差し替えたときなど）は PermissionDenied のフックの理由で見分け、次の呼び出しから tanacode-ex の判定に戻します。見分けるまでの呼び出しは拒否されます。
+- auto モードを知らないバージョンの CLI は、default モードで起こし直します。
+- 確かめたこと: Claude Code 2.1.356 で、偽の API と専用の `CLAUDE_CONFIG_DIR` を使い、`-p` でも auto になること、フックの `allow` が分類器を飛ばすこと、分類器が使えないと拒否されること、`disableAutoMode` と未対応のモデルで default に直ること、`Bash(curl:*)` のような許可の決まりが分類器を飛ばすことを確認しました。
+- まだ確かめていないこと: 本物の分類器が止めた後の動き、続けて何度も止めた後に `--permission-prompt-tool` へ来るか、CLI の中のサブエージェントのツール。
 
 Codex では、`approvalPolicy: "untrusted"` で、コマンドとパッチを全部 app-server に聞かせます（`src/provider/codex_tools.rs`。Codex CLI 0.180.0 で確かめました）。
 
@@ -282,7 +299,7 @@ Codex では、`approvalPolicy: "untrusted"` で、コマンドとパッチを�
 
 - つなぐのもログインを持つのも CLI です。ツールも CLI が動かすので、**動かす前に必ず** tanacode-ex の確認を通すよう、公開の仕組みを 2 つ重ねます（`src/provider/cli_mcp.rs`）。
   1. PreToolUse の HTTP のフック。tanacode-ex のもの以外の MCP のツール（`^mcp__(?!tanacode__)`）は、すべて手元の MCP サーバーの `/hook` に来て、答えが出るまで動きません。答えを返せないとき（アプリが終わった・断られた）は、`onFailure: "block"` でツールが止まります。人の答えを待つ間は、答えの JSON の前に空白を送ってつないでおきます。
-  2. `permissions.ask` の `mcp__*` と `--permission-prompt-tool`。利用者の設定がフックを切っていても（`disableAllHooks`）、許可の決まりや `bypassPermissions` を書いていても、ここで聞かれます。tanacode-ex は、切ってあるフックを入れ直しません。
+  2. `permissions.ask` の `mcp__*` と `--permission-prompt-tool`（default モードのとき。auto モードは上の「Claude Code の auto モード」）。ユーザーの設定がフックを切っていても（`disableAllHooks`）、許可の決まりや `bypassPermissions` を書いていても、ここで聞かれます。tanacode-ex は、切ってあるフックを入れ直しません。
 - どちらの道も `ToolRequest::approve` で Runtime に渡り、自前の MCP のツールと同じ決まり（人格の定義・スキルの決まり・許した操作・判定役・人のカード）で決めます（`runtime::approve_cli_mcp`）。同じ呼び出しには 1 回だけ聞き、引数が変わっていれば聞き直します。許した操作は `Claude Code <サーバー>` の名前で覚えるので、自前の MCP の同じ名前のサーバーとは混ざりません。
 - 起動の引数は、`--strict-mcp-config` を外し、`--tools` に `ToolSearch` を足します（確認の設定のファイルは、組み込みのツールと同じ物）。`ENABLE_TOOL_SEARCH` は渡しません。CLI の側のツールは CLI が探して読み込み、tanacode-ex のツールは `alwaysLoad` でいつも前もって見せます。
 - 作業フォルダ（と上のフォルダ）の `.mcp.json` のサーバーは、名前を `disabledMcpjsonServers` に書いて、CLI には起こさせません。`-p` の CLI は、取ってきたリポジトリに書いてあるコマンドを聞かずに起こすためです。これまでどおり、tanacode-ex の MCP が起動の前に確認して使います。

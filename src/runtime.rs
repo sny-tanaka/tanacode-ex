@@ -139,10 +139,39 @@ pub(crate) struct ToolRequest {
 /// CLI が自分で動かすツール。
 pub(crate) enum CliTool {
     /// CLI の側に登録してある MCP サーバーのツール（`Connection::cli_mcp`）。通すなら成功、断るなら理由の失敗を返す。
-    Mcp(crate::provider::CliMcpCall),
+    Mcp(crate::provider::CliMcpCall, Option<LeftToCli>),
     /// CLI の組み込みのツール（読み書き・コマンド）。`ToolRequest::call` は、このアプリのツールの名前と引数に
     /// 読み替えた物。
     Builtin(BuiltinRun),
+}
+
+/// 判定が必要な操作を CLI が自分で判定してよいときの印（Claude Code の auto モードの分類器）。表で決まる物（安全な物と
+/// 取り消せない操作）は Runtime が決め、残りを CLI に任せたら印を付けます。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LeftToCli(Arc<std::sync::atomic::AtomicBool>);
+
+impl LeftToCli {
+    fn mark(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// CLI の判定に任せたか。
+    pub(crate) fn is_left(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+tokio::task_local! {
+    /// いま確認しているツールの判定を CLI に任せてよいときの印。
+    static CLI_JUDGES: LeftToCli;
+}
+
+/// `asking` の確認を進めます。`left` があれば、表で決まらない物を CLI の判定に任せます。
+async fn with_cli_judge<T>(left: Option<LeftToCli>, asking: impl Future<Output = T>) -> T {
+    match left {
+        Some(left) => CLI_JUDGES.scope(left, asking).await,
+        None => asking.await,
+    }
 }
 
 /// CLI の組み込みのツールの 1 回の呼び出し。確認の答えを `decided` へ返し、通したら `finished` で結果を待ちます。
@@ -152,6 +181,8 @@ pub(crate) struct BuiltinRun {
     pub also: Vec<ToolCall>,
     /// CLI がこの会話のために、長い結果を書き出す自分の置き場。ここを読むのは確かめない。
     pub own_outputs: Option<PathBuf>,
+    /// CLI の判定に任せてよいときの印。
+    pub left: Option<LeftToCli>,
     /// 動かしてよいか（断るなら、モデルに伝えるわけ）。
     pub decided: tokio::sync::oneshot::Sender<Result<(), String>>,
     /// CLI が動かし終えた結果（画面の行に出す）。
@@ -4174,8 +4205,9 @@ async fn run_builtin(
     for call in &calls {
         show_tool_started(env, call);
     }
+    let checking = check_builtin(env, agent, &calls, is_root, run.own_outputs.as_deref());
     let checked = tokio::select! {
-        checked = check_builtin(env, agent, &calls, is_root, run.own_outputs.as_deref()) => checked,
+        checked = with_cli_judge(run.left.clone(), checking) => checked,
         // CLI がこの呼び出しをあきらめた（止めた・落ちた）。
         () = run.decided.closed() => Err(BuiltinRefused {
             at: 0,
@@ -4432,11 +4464,9 @@ async fn run_provider_loop(
                 let _turn = gate.lock().await;
                 match by_cli {
                     // CLI のツールの確認の答えはモデルに渡らないので、知らせは添えない。
-                    Some(CliTool::Mcp(target)) => {
-                        finish(
-                            approve_cli_mcp(env, label, &call, &target, is_root).await,
-                            false,
-                        );
+                    Some(CliTool::Mcp(target, left)) => {
+                        let asking = approve_cli_mcp(env, label, &call, &target, is_root);
+                        finish(with_cli_judge(left, asking).await, false);
                     }
                     _ => finish(
                         run_tool(env, label, &call, is_root, (connection, model)).await,
@@ -5768,7 +5798,8 @@ fn human_only(detail: &PermissionDetail) -> bool {
 /// 人が決めた許しで通らなかった確認を、人に出す前にここで答えます。判定の順:
 /// 1. 取り消せない操作は、人が打った文ではっきり頼まれていれば通し、ほかは人に出す（`judge::asked_by_user`）。
 /// 2. 安全の表（`delegation::classify`）で安全なら、どのエージェントでも聞かずに通す。
-/// 3. 判定への文に入らない長さなら、分けるよう伝えて断る。
+/// 3. Claude Code が auto モードで動いていれば、CLI の分類器に任せる（`LeftToCli`）。任せない物のうち、判定への文に
+///    入らない長さの物は、分けるよう伝えて断る。
 /// 4. チャンネルのメンバー（とその子）はチャンネルマスターに、ほか（1 対 1 のエージェント・マスター自身と、その子）は
 ///    判定役（`judge`）に聞く。マスターが答えられなければ判定役がやり直す。答えは許すか断るかだけ。
 /// 5. 判定できなければ、取り消せる操作は通し、コミットしていない変更が消えるような操作は断り、取り消せない操作を隠して
@@ -5811,6 +5842,11 @@ async fn auto_step(
             };
         }
     };
+    // Claude Code の auto モードなら CLI の分類器に任せる（マスターにも判定役にも聞かない）。
+    if let Ok(left) = CLI_JUDGES.try_with(Clone::clone) {
+        left.mark();
+        return AutoStep::Proceed;
+    }
     if detail.too_long() {
         return AutoStep::Refuse(Refuser::TooLong, String::new());
     }
@@ -16358,22 +16394,68 @@ done
                 })
                 .collect();
             assert_eq!(names, ["edit_workspace_file", "run_command"]);
-            // CLI には、使わせる組み込みを全部聞かせる設定を渡している。
+            // CLI には、使わせる組み込みをどれもフックへ回す設定を渡している（聞く決まりは、分類器に進めないので渡さない）。
             let settings: Value =
                 serde_json::from_str(&recorded(cli.path(), "settings.json")).unwrap();
+            assert!(settings["permissions"].is_null());
             assert_eq!(
-                settings["permissions"]["ask"],
-                json!([
-                    "Read",
-                    "Write",
-                    "Edit",
-                    "NotebookEdit",
-                    "Glob",
-                    "Grep",
-                    "Bash"
-                ])
+                settings["hooks"]["PreToolUse"][0]["matcher"],
+                "^(Read|Write|Edit|NotebookEdit|Glob|Grep|Bash)$"
             );
         }
+    }
+
+    /// auto モードの CLI のふり: 表で決まらない物は CLI の分類器に任せ、取り消せない操作は先に人に聞く。
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn claude_code_が_auto_モードなら_表で決まらない物を任せ_取り消せない操作は先に人に聞く()
+    {
+        // 分類器が通す CLI（何も決めない答えなら動かす）。
+        let auto = FAKE_CLI_BUILTIN
+            .replace(
+                r#"common="\"tool_name\""#,
+                r#"common="\"permission_mode\":\"auto\",\"tool_name\""#,
+            )
+            .replace(
+                r#"grep -q '"permissionDecision":"allow"'"#,
+                r#"grep -qv '"permissionDecision":"deny"'"#,
+            );
+        assert!(auto.contains("permission_mode") && auto.contains("grep -qv"));
+        let run = async |script: &str| {
+            let cli = tempfile::tempdir().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+            let run = claude_run(fake_cli(cli.path(), script));
+            let answer = |_: &PermissionDetail| PermissionAnswer::Deny(None);
+            let outcome = drive_run(dir.path(), run, answer, Cancel::Never).await;
+            assert!(matches!(outcome.events.last(), Some(UiEvent::Finished)));
+            let ran = dir.path().join("ran").exists();
+            (outcome, ran)
+        };
+        // 判定が必要な物は、判定役が無くても人に聞かず、CLI に任せる。
+        let (outcome, ran) = run(&auto).await;
+        assert!(outcome.asked.is_empty(), "{:?}", outcome.asked);
+        assert!(ran);
+        assert_eq!(
+            tool_rows(&outcome),
+            [
+                row("edit_workspace_file", "a.txt", false, true),
+                row("run_command", "touch -f ran", false, false),
+            ]
+        );
+        // 確認を通さずに動いたという警告は出さない。
+        assert!(!outcome.events.iter().any(|event| matches!(
+            event,
+            UiEvent::Aside(aside) if aside.key == Some("cli_builtin_unapproved")
+        )));
+        // 取り消せない操作は、分類器より先に人に聞く。断れば動かない。
+        let risky = auto.replace(
+            r#"'{"command":"touch -f ran"}'"#,
+            r#"'{"command":"touch -f ran; npm publish"}'"#,
+        );
+        let (outcome, ran) = run(&risky).await;
+        assert_eq!(outcome.asked.len(), 1, "{:?}", outcome.asked);
+        assert!(!ran);
     }
 
     #[cfg(unix)]

@@ -751,6 +751,9 @@ async fn start_server(
         builtin: offer.builtin,
         mcp: connection.cli_mcp,
         workspace: workspace.to_path_buf(),
+        // フックが来ないと、取り消せない操作を分類器より先に見られない。そのときは全部を tanacode-ex が判定する。
+        auto: cli_mcp::may_use_auto(workspace, connection.claude_dir.as_deref())
+            .then(|| connection.id.clone()),
     };
     mcp_server::start_for_claude(&offer.tools, requests, accepts, allowed).await
 }
@@ -788,6 +791,8 @@ impl LaunchFingerprint {
         connection.claude_dir.hash(&mut hasher);
         connection.builtins.web_search.hash(&mut hasher);
         connection.cli_mcp.hash(&mut hasher);
+        // auto モードで起こすかは、設定の中身で変わる。
+        cli_mcp::may_use_auto(workspace, connection.claude_dir.as_deref()).hash(&mut hasher);
         if connection.cli_mcp {
             // CLI に起こさせない `.mcp.json` のサーバーの名前は、起動の設定に書く。増えたら起こし直す。
             cli_mcp::project_servers(workspace).hash(&mut hasher);
@@ -1091,6 +1096,44 @@ fn remember_hook_events_rejected(cli: &Path) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .insert(cli_identity(cli));
+}
+
+/// auto モードを知らないと分かった CLI。このアプリの間は、その CLI を default で起こします（フックの出来事が auto で
+/// なくなるので、全部を tanacode-ex が判定する）。
+static AUTO_REJECTED: LazyLock<Mutex<HashSet<CliIdentity>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+fn auto_rejected(cli: &Path) -> bool {
+    AUTO_REJECTED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(&cli_identity(cli))
+}
+
+fn remember_auto_rejected(cli: &Path) {
+    AUTO_REJECTED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(cli_identity(cli));
+}
+
+/// CLI が auto モードを知らないと言って終わった（default で起動し直す合図）。
+#[derive(Debug)]
+struct AutoRejected;
+
+impl std::fmt::Display for AutoRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Claude Code CLI が --permission-mode auto を受け付けませんでした。")
+    }
+}
+
+impl std::error::Error for AutoRejected {}
+
+/// 標準エラーが、`--permission-mode` の値として `auto` を断っているか（CLI の引数の読み手の決まった形）。
+fn rejects_auto(stderr: &str) -> bool {
+    stderr.lines().any(|line| {
+        line.contains("--permission-mode") && line.contains("'auto'") && line.contains("invalid")
+    })
 }
 
 /// CLI が `HOOK_EVENTS_FLAG` を知らないと言って終わった（付けずに起動し直す合図）。
@@ -1406,7 +1449,15 @@ impl Job<'_> {
                     mcp_server::SERVER_NAME,
                     cli_mcp::PROMPT_TOOL
                 ))
-                .args(["--permission-mode", "default"]),
+                .args([
+                    "--permission-mode",
+                    // モデルや管理の設定で auto を使えないときは、CLI が default に直して動く。
+                    if gate.approvals.allowed.auto.is_some() && !auto_rejected(self.cli) {
+                        cli_mcp::AUTO_MODE
+                    } else {
+                        "default"
+                    },
+                ]),
             // 出力のスタイルは tanacode-ex が親のシステムプロンプトに入れる（`-p` で CLI が設定の `outputStyle` を効かせるかは
             // 公開の文書で確かめられないため）。CLI の側では Default にして、二重に効かせない。
             None => command.args(["--settings", CLI_SETTINGS]),
@@ -1491,30 +1542,34 @@ impl Job<'_> {
         (tx, seen): (&crate::runtime::UiSender, &Seen),
         mut found: Option<&mut Option<String>>,
     ) -> Result<(Done, Option<Io>), Failure> {
-        let hook_events = !hook_events_rejected(self.cli);
         // 始める前の控え（再開する会話の ID か、無し）。やり直すときはここに戻す。
         let before = found.as_deref().cloned().flatten();
-        match self
-            .attempt_once(
-                prompt,
-                resume,
-                history,
-                (tx, seen),
-                (hook_events, found.as_deref_mut()),
-            )
-            .await
-        {
-            Err(failure) if failure.error.is::<HookEventsRejected>() => {
-                remember_hook_events_rejected(self.cli);
-                // 断られた 1 回目の会話の ID を控えに残さない（2 回目が ID を出す前に区切りで止まったとき、
-                // 断られた会話を --resume しないように）。
-                if let Some(slot) = found.as_deref_mut() {
-                    *slot = before;
+        loop {
+            let hook_events = !hook_events_rejected(self.cli);
+            let result = self
+                .attempt_once(
+                    prompt,
+                    resume,
+                    history,
+                    (tx, seen),
+                    (hook_events, found.as_deref_mut()),
+                )
+                .await;
+            // どちらも覚えるので、断られるのは 1 回ずつ。
+            match &result {
+                Err(failure) if failure.error.is::<HookEventsRejected>() => {
+                    remember_hook_events_rejected(self.cli);
                 }
-                self.attempt_once(prompt, resume, history, (tx, seen), (false, found))
-                    .await
+                Err(failure) if failure.error.is::<AutoRejected>() => {
+                    remember_auto_rejected(self.cli);
+                }
+                _ => return result,
             }
-            other => other,
+            // 断られた会話の ID を控えに残さない（次が ID を出す前に区切りで止まったとき、断られた会話を --resume
+            // しないように）。
+            if let Some(slot) = found.as_deref_mut() {
+                (*slot).clone_from(&before);
+            }
         }
     }
 
@@ -1943,6 +1998,12 @@ impl Job<'_> {
                 )
                 .trim()
                 .to_owned();
+                if !started && rejects_auto(&detail) && !auto_rejected(self.cli) {
+                    return Err(Failure {
+                        error: anyhow::Error::new(AutoRejected),
+                        started,
+                    });
+                }
                 // 何も出ないうちに、hooks の出来事を出させるオプションを知らないと言って終わった。
                 if hook_events && !started && rejects_hook_events(&detail) {
                     return Err(Failure {
@@ -3558,13 +3619,15 @@ mod tests {
             after("--permission-prompt-tool"),
             "mcp__tanacode__approve_cli_mcp_tool"
         );
-        assert_eq!(after("--permission-mode"), "default");
+        assert_eq!(after("--permission-mode"), "auto");
         // 合言葉は、引数には出さない。
         assert!(args.iter().all(|arg| !arg.contains(&server.token)));
         let settings: Value =
             serde_json::from_slice(&std::fs::read(after("--settings")).unwrap()).unwrap();
         assert_eq!(settings["outputStyle"], "default");
-        assert_eq!(settings["permissions"]["ask"], json!(["mcp__*"]));
+        // 聞く決まりを渡すと、auto モードの分類器に進まない。
+        assert!(settings["permissions"].is_null());
+        assert!(settings["hooks"]["PermissionDenied"].is_array());
         assert_eq!(settings["disabledMcpjsonServers"], json!(["repo"]));
         let hook = &settings["hooks"]["PreToolUse"][0];
         assert_eq!(hook["matcher"], "^mcp__(?!tanacode__)");
@@ -3610,7 +3673,7 @@ mod tests {
         })) else {
             panic!("CLI の側のツールとして読めない");
         };
-        approvals.keep(*call, Ok(()));
+        approvals.keep(*call, cli_mcp::Answer::Allowed);
         let long = format!("mcp__slack__{}", "x".repeat(100));
         let tool_use = |id: &str, name: &str| {
             json!({"type":"assistant","parent_tool_use_id":null,"message":{"id":id,"content":[
@@ -3622,8 +3685,8 @@ mod tests {
         };
         let hook = json!({"type":"system","subtype":"hook_response","hook_event":"PreToolUse",
             "hook_name":"PreToolUse:mcp__slack__post","outcome":"success","exit_code":200,
-            "output":cli_mcp::hook_answer(&Ok(())).to_string(),
-            "stdout":cli_mcp::hook_answer(&Ok(())).to_string()});
+            "output":cli_mcp::hook_answer(&cli_mcp::Answer::Allowed).to_string(),
+            "stdout":cli_mcp::hook_answer(&cli_mcp::Answer::Allowed).to_string()});
         let events = [
             tool_use("s1", "ToolSearch"),
             result("s1", "", false),
@@ -3990,6 +4053,11 @@ mod tests {
             "--include-hook-events requires --verbose"
         ));
         assert!(!rejects_hook_events("Invalid API key"));
+        // auto モードを知らない CLI の断り方。
+        assert!(rejects_auto(
+            "error: option '--permission-mode <mode>' argument 'auto' is invalid. Allowed choices are default, plan."
+        ));
+        assert!(!rejects_auto("error: unknown option '--effort'"));
     }
 
     #[test]

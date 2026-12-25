@@ -8,7 +8,7 @@
 
 use super::{builtin_tools, cli_mcp};
 use crate::{
-    runtime::{BuiltinRun, CliTool, ToolCall, ToolRequest},
+    runtime::{BuiltinRun, CliTool, LeftToCli, ToolCall, ToolRequest},
     tools::{self, ToolKind, ToolResult},
 };
 use anyhow::{Context, Result};
@@ -330,9 +330,11 @@ async fn handle(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Byt
                 let call = approvals.allowed.of_prompt(&message["params"]["arguments"]);
                 let input = message["params"]["arguments"]["input"].clone();
                 let answer = match call {
-                    cli_mcp::Asked::Ours => Ok(()),
-                    cli_mcp::Asked::Call(call) => approve(&shared, &approvals, *call).await,
-                    cli_mcp::Asked::Unknown => Err(cli_mcp::NOT_OFFERED.to_owned()),
+                    cli_mcp::Asked::Ours => cli_mcp::Answer::Allowed,
+                    cli_mcp::Asked::Call(call) => approve(&shared, &approvals, *call, false).await,
+                    cli_mcp::Asked::Unknown => {
+                        cli_mcp::Answer::Denied(cli_mcp::NOT_OFFERED.to_owned())
+                    }
                 };
                 json!({
                     "content": [{ "type": "text", "text": cli_mcp::prompt_answer(&answer, input) }],
@@ -407,6 +409,7 @@ async fn approve_builtin(
     approvals: &cli_mcp::Approvals,
     call: ToolCall,
     own_outputs: Option<std::path::PathBuf>,
+    left: Option<LeftToCli>,
 ) -> Result<(), String> {
     let id = call.id.clone();
     let (decided, answer) = oneshot::channel();
@@ -417,6 +420,7 @@ async fn approve_builtin(
         by_cli: Some(CliTool::Builtin(BuiltinRun {
             also: Vec::new(),
             own_outputs,
+            left,
             decided,
             finished: wait,
         })),
@@ -432,20 +436,24 @@ async fn approve_builtin(
 
 /// CLI が自分で動かすツールの呼び出しを、通してよいか Runtime に聞きます。同じ呼び出し（ID も中身も同じ）を
 /// もう聞いていれば、その答えを使います（CLI は、フックと許可を聞くツールの両方で同じ呼び出しを聞いてくる）。
+/// `may_leave` なら、表で決まらない物を CLI の分類器に任せます。
 async fn approve(
     shared: &Shared,
     approvals: &cli_mcp::Approvals,
     call: cli_mcp::Call,
-) -> Result<(), String> {
+    may_leave: bool,
+) -> cli_mcp::Answer {
     if let Some(answer) = approvals.answer(&call) {
         return answer;
     }
+    let left = may_leave.then(LeftToCli::default);
     let answer = match call.target.clone() {
         cli_mcp::Target::Builtin(call, own_outputs) => {
-            approve_builtin(shared, approvals, call, own_outputs).await
+            approve_builtin(shared, approvals, call, own_outputs, left.clone()).await
         }
         cli_mcp::Target::Mcp(target) => {
-            let result = ask_runtime(shared, call.tool_call(), Some(CliTool::Mcp(target))).await;
+            let asked = Some(CliTool::Mcp(target, left.clone()));
+            let result = ask_runtime(shared, call.tool_call(), asked).await;
             if result.is_error {
                 Err(result.content)
             } else {
@@ -453,6 +461,7 @@ async fn approve(
             }
         }
     };
+    let answer = cli_mcp::Answer::of(answer, left.as_ref());
     approvals.keep(call, answer.clone());
     answer
 }
@@ -473,17 +482,23 @@ async fn hook(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Bytes
     let (sender, receiver) = mpsc::channel::<Bytes>(4);
     tokio::spawn(async move {
         let decided = async {
-            if event["hook_event_name"] != "PreToolUse" {
-                return approvals.finished(&event).await;
+            match event["hook_event_name"].as_str() {
+                Some("PreToolUse") => {}
+                Some("PermissionDenied") => {
+                    approvals.not_cleared(&event);
+                    return json!({});
+                }
+                _ => return approvals.finished(&event).await,
             }
             match approvals.allowed.of_hook(&event) {
                 // tanacode-ex のツールの確認は、呼び出しを受けたときに Runtime がする。ここでは何も決めない。
                 cli_mcp::Asked::Ours => json!({}),
                 cli_mcp::Asked::Call(call) => {
-                    cli_mcp::hook_answer(&approve(&shared, &approvals, *call).await)
+                    let may_leave = approvals.may_leave(&event);
+                    cli_mcp::hook_answer(&approve(&shared, &approvals, *call, may_leave).await)
                 }
                 cli_mcp::Asked::Unknown => {
-                    cli_mcp::hook_answer(&Err(cli_mcp::NOT_OFFERED.to_owned()))
+                    cli_mcp::hook_answer(&cli_mcp::Answer::Denied(cli_mcp::NOT_OFFERED.to_owned()))
                 }
             }
         };
@@ -843,7 +858,7 @@ mod tests {
         tokio::spawn(async move {
             let mut answers = answers.into_iter();
             while let Some(request) = receiver.recv().await {
-                let Some(CliTool::Mcp(target)) = request.by_cli else {
+                let Some(CliTool::Mcp(target, _)) = request.by_cli else {
                     panic!("実行ではなく、確認だけを頼む");
                 };
                 seen.lock().unwrap().push((target, request.call.arguments));
@@ -909,6 +924,7 @@ mod tests {
             builtin: vec!["Bash"],
             mcp: false,
             workspace: "/nowhere".into(),
+            auto: None,
         };
         let accepts = crate::provider::tool_files(crate::ProviderKind::Claude);
         let server = start_for_claude(&[], sender, accepts, allowed)

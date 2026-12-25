@@ -76,7 +76,7 @@ Charges, usage limits and terms follow your own agreement with each company. Ter
 - tanacode-ex runs **the CLI that you installed and logged in to yourself**. It does not bundle either one.
 - tanacode-ex does not read, store or relay the CLI's login credentials. "Log in" under Connections in Settings only runs the company's own CLI login command in a terminal.
 - When an agent stops at a usage limit, it resumes automatically after the limit resets (on by default; you can turn it off in Settings).
-- Files are read and changed and commands are run with the CLI's own built-in tools. Each one goes through tanacode-ex's approval before it runs. As with other connections, edits inside the working folder go through without asking and diffs are shown. Tools the CLI does not have (channels, notes, questions, the browser and so on) come from tanacode-ex.
+- Files are read and changed and commands are run with the CLI's own built-in tools. Each one goes through tanacode-ex's approval before it runs. When Claude Code's auto mode is available, the AI judgment is left to Claude Code. As with other connections, edits inside the working folder go through without asking and diffs are shown. Tools the CLI does not have (channels, notes, questions, the browser and so on) come from tanacode-ex.
 
 The terms for Claude Code are in the official [Legal and compliance](https://code.claude.com/docs/en/legal-and-compliance) page. Among other things, it says:
 

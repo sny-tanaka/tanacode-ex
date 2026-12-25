@@ -400,44 +400,6 @@ pub(crate) fn paint_pulse(ui: &Ui, center: Pos2, size: f32, color: Color32) {
     ui.painter().circle_filled(center, radius, color);
 }
 
-/// ふわっと出す動き（`new-session-rise`）の長さ（デザインシステムの `dur-slow`）。
-pub(crate) const RISE_SECS: f32 = tokens::DUR_SLOW;
-/// ふわっと出す動きで、下から持ち上げる距離（px）。
-pub(crate) const RISE_DISTANCE: f32 = 8.0;
-
-/// 出し始めてから `shown` 秒たった時点の、`delay` 秒遅れで始まる動きの進み具合（0〜1）。
-pub(crate) fn rise(shown: f32, delay: f32) -> f32 {
-    ease_out((shown - delay) / RISE_SECS)
-}
-
-/// 中心がいちばん濃く、外へ向かって消える丸い光。
-pub(crate) fn glow(ui: &Ui, center: Pos2, radius: f32, color: Color32, alpha: f32) {
-    const SEGMENTS: usize = 48;
-    const RINGS: usize = 6;
-    let mut mesh = Mesh::default();
-    mesh.colored_vertex(center, color.gamma_multiply(alpha));
-    for ring in 1..=RINGS {
-        let t = ring as f32 / RINGS as f32;
-        // なめらかに消えるよう、外側ほどゆっくり薄くする。
-        let ring_color = color.gamma_multiply(alpha * (1.0 - t) * (1.0 - t));
-        for segment in 0..SEGMENTS {
-            let angle = segment as f32 / SEGMENTS as f32 * TAU;
-            mesh.colored_vertex(center + radius * t * Vec2::angled(angle), ring_color);
-        }
-    }
-    let ring_start = |ring: usize| 1 + (ring as u32 - 1) * SEGMENTS as u32;
-    for segment in 0..SEGMENTS as u32 {
-        let next = (segment + 1) % SEGMENTS as u32;
-        mesh.add_triangle(0, ring_start(1) + segment, ring_start(1) + next);
-        for ring in 1..RINGS {
-            let (inner, outer) = (ring_start(ring), ring_start(ring + 1));
-            mesh.add_triangle(inner + segment, outer + segment, outer + next);
-            mesh.add_triangle(inner + segment, outer + next, inner + next);
-        }
-    }
-    ui.painter().add(Shape::mesh(mesh));
-}
-
 /// 3 次ベジェの曲線 `cubic-bezier(x1, y1, x2, y2)` の、時間 `t`（0〜1）での進み具合。
 fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);

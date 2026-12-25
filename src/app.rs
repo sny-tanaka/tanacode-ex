@@ -92,9 +92,6 @@ const WINDOW_BUTTONS_WIDTH: f32 = 72.0;
 const LOGO_TEXT_HEIGHT: f32 = 18.0;
 /// 上の帯のロゴの絵の大きさ。
 const LOGO_SIZE: f32 = 22.0;
-/// はじめの画面のロゴの絵の大きさ。
-/// 会話の始めの画面のロゴ（空の状態の部品と大きさをそろえる）。
-const START_LOGO_SIZE: f32 = tokens::AV_48;
 /// 初めての起動の画面のロゴ。
 const WELCOME_LOGO_SIZE: f32 = tokens::AV_64;
 const STATUSBAR_HEIGHT: f32 = tokens::BAR_STATUS;
@@ -1237,8 +1234,6 @@ struct Agent {
     /// `run_workflow` の呼び出し（id）ごとの進み具合と、DB から読もうとした呼び出し。
     workflows: HashMap<String, WorkflowView>,
     workflows_loaded: HashSet<String>,
-    /// 何も頼んでいない画面を出し始めた時刻（ふわっと出す動きに使います）。
-    opened_at: Option<f64>,
     /// Provider 側で続いている会話（Claude Code の会話の ID など）。次の依頼を続きから始めるのに使います。
     provider_session: Option<ProviderSession>,
     /// 立ち上げたままの CLI の置き場（CLI で動く接続のとき）。閉じるのは `provider::close_live` だけ（保存はしません）。
@@ -1444,7 +1439,6 @@ impl Agent {
             open_tools: HashSet::new(),
             workflows: HashMap::new(),
             workflows_loaded: HashSet::new(),
-            opened_at: None,
             provider_session: None,
             live: crate::provider::LiveSlot::default(),
             last_active: 0,
@@ -10904,7 +10898,6 @@ impl TanacodeApp {
         let agent = &mut self.agents[index];
         agent.unread = false;
         agent.to_latest = true;
-        agent.opened_at = None;
         // 場所を変えたその場で下書きをしまう（同じ描画の中で、違う場所の欄に文が入らないように）。
         self.sync_drafts();
     }
@@ -17654,7 +17647,6 @@ impl TanacodeApp {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(theme::BG_PANEL))
             .show(ui, |ui| {
-                let logo = self.logo_at(ui.ctx(), START_LOGO_SIZE);
                 let index = self.current();
                 // 見る会話が変わったら、前の会話で読んだ届いた画像を捨てる（覚えたまま増やさない）。
                 if self.sent_file_agent != Some(index) {
@@ -17696,14 +17688,7 @@ impl TanacodeApp {
                     ui,
                     &l,
                     now,
-                    (
-                        logo,
-                        translations,
-                        sent_textures,
-                        row_heights,
-                        &attached,
-                        look,
-                    ),
+                    (translations, sent_textures, row_heights, &attached, look),
                     markdown::Me {
                         name: &me,
                         past: &past_me,
@@ -18919,11 +18904,7 @@ impl TanacodeApp {
         let hint = match thread {
             Some(_) => l.t("thread_composer"),
             None => l
-                .t(if self.channels[index].master_hears_all {
-                    "channel_composer_heard"
-                } else {
-                    "channel_composer"
-                })
+                .t("channel_composer")
                 .replace("{channel}", &self.channels[index].name),
         };
         let candidates = self.mention_candidates(index);
@@ -24230,7 +24211,6 @@ impl TanacodeApp {
         if folder.is_none() {
             let choose_label = self.l.t("choose_workspace_ellipsis");
             choose |= status_ui::EmptyState::new(Icon::Folder, &self.l.t("workspace_none_title"))
-                .body(&self.l.t("welcome"))
                 .action(Icon::Folder, &choose_label, ButtonTone::Primary)
                 .show(ui)
                 .is_some();
@@ -29017,7 +28997,7 @@ impl TanacodeApp {
             &done,
             ButtonTone::Primary,
         ));
-        let reason_hint = self.l.t("browser_ask_reason");
+        let reason_hint = self.l.t("browser_ask_reason_field");
         let reason = &mut self.browser_ask_reason;
         let mut fields = |ui: &mut Ui| {
             TextField::single(reason)
@@ -30280,214 +30260,131 @@ impl TanacodeApp {
                         ui.add_space(((height - content) / 2.0).max(tokens::SP_24));
                         let top = ui.cursor().top();
                         ui.vertical_centered(|ui| {
-                            ui.set_max_width(520.0);
-                            let (rect, _) =
-                                ui.allocate_exact_size(Vec2::splat(64.0), Sense::hover());
-                            egui::Image::from_texture((logo, Vec2::splat(64.0))).paint_at(ui, rect);
+                            let size = Vec2::splat(WELCOME_LOGO_SIZE);
+                            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                            egui::Image::from_texture((logo, size)).paint_at(ui, rect);
                             ui.add_space(tokens::SP_16);
                             ui.prose(
                                 RichText::new(self.l.t("welcome_heading"))
-                                    .size(tokens::TextRole::Display.size())
+                                    .font(tokens::TextRole::Display.font())
                                     .color(theme::TEXT_HEADING),
                             );
-                            ui.add_space(tokens::SP_8);
-                            ui.add(Prose::new(
-                                RichText::new(self.l.t("welcome_lead"))
-                                    .size(tokens::TextRole::Body.size())
-                                    .color(theme::TEXT_SECONDARY),
-                            ));
                         });
                         ui.add_space(tokens::SP_20);
                         let connected = self.default_connection().cloned();
                         let workspace = settings_workspace(&self.settings);
+                        // 今のステップ（済んでいない最初の物）だけを開く。済んだ物と先の物は 1 行にする。
+                        let done = [
+                            !profile_step.is_open(),
+                            connected.is_some(),
+                            !self.templates.is_empty(),
+                            false,
+                        ];
+                        let current = done.iter().position(|done| !done).unwrap_or(3);
+                        let state = |index: usize| {
+                            if done[index] {
+                                WelcomeStep::Done
+                            } else if index == current {
+                                WelcomeStep::Current
+                            } else {
+                                WelcomeStep::Later
+                            }
+                        };
                         ui.vertical_centered(|ui| {
-                            ui.set_max_width(520.0);
-                            let step =
-                                |ui: &mut Ui,
-                                 number: &str,
-                                 title: String,
-                                 done: bool,
-                                 body: &mut dyn FnMut(&mut Ui)| {
-                                    Frame::new()
-                                        .fill(theme::BG_CHROME)
-                                        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
-                                        .corner_radius(tokens::radius(tokens::R_MD))
-                                        .inner_margin(tokens::pad(tokens::SP_16, tokens::SP_12))
-                                        .show(ui, |ui| {
-                                            ui.set_width(488.0);
-                                            ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                                                ui.spacing_mut().item_spacing.y = tokens::SP_8;
-                                                ui.horizontal(|ui| {
-                                                    let mark = if done { "✓" } else { number };
-                                                    let color = if done {
-                                                        theme::OK
-                                                    } else {
-                                                        theme::TEXT_SECONDARY
-                                                    };
-                                                    ui.label(
-                                                        RichText::new(mark)
-                                                            .size(tokens::TextRole::Chat.size())
-                                                            .color(color),
-                                                    );
-                                                    ui.label(
-                                                        RichText::new(title)
-                                                            .size(tokens::TextRole::Chat.size())
-                                                            .color(theme::TEXT_HEADING),
-                                                    );
-                                                });
-                                                body(ui);
-                                            });
-                                        });
-                                };
+                            ui.set_max_width(tokens::DLG_LG);
+                            ui.spacing_mut().item_spacing.y = tokens::SP_8;
                             let note = |ui: &mut Ui, text: String| {
-                                ui.add(Prose::new(
-                                    RichText::new(text)
-                                        .size(tokens::TextRole::Label.size())
-                                        .color(theme::TEXT_SECONDARY),
-                                ));
+                                ui.add(wrapped_label(text));
                             };
                             let l = &self.l;
-                            step(
+                            let change = l.t("welcome_profile_change");
+                            // 1. 名前とアイコン。
+                            let name = format!("@{}", self.user_name());
+                            let avatar = |ui: &Ui, rect: Rect| {
+                                self.paint_avatar(ui, rect, &Member::User);
+                            };
+                            profile_action.reopen = welcome_step(
                                 ui,
-                                "1",
-                                l.t("welcome_profile"),
-                                !profile_step.is_open(),
+                                (1, state(0), &l.t("welcome_profile")),
+                                (Some(&avatar), &name, Some(&change)),
                                 &mut |ui| {
                                     profile_action = self.profile_step_body(ui, &mut profile_step);
                                 },
                             );
-                            ui.add_space(tokens::SP_12);
-                            step(
+                            // 2. 接続。
+                            let name = connected
+                                .as_ref()
+                                .map(|profile| profile.name.clone())
+                                .unwrap_or_default();
+                            open_settings |= welcome_step(
                                 ui,
-                                "2",
-                                l.t("welcome_connect"),
-                                connected.is_some(),
-                                &mut |ui| match &connected {
-                                    Some(profile) => {
-                                        note(
-                                            ui,
-                                            l.t("welcome_connected")
-                                                .replace("{name}", &profile.name),
-                                        );
-                                        if icon_text_button(
-                                            ui,
-                                            Icon::Add,
-                                            &l.t("welcome_more_connections"),
-                                        )
-                                        .clicked()
-                                        {
-                                            open_settings = true;
-                                        }
-                                    }
-                                    None => {
-                                        note(ui, l.t("welcome_connect_help"));
-                                        if icon_text_button(ui, Icon::Gear, &l.t("settings_open"))
-                                            .clicked()
-                                        {
-                                            open_settings = true;
-                                        }
-                                    }
-                                },
-                            );
-                            ui.add_space(tokens::SP_12);
-                            // テンプレを 1 つ、人が作る。どの接続とモデルで動くかを、ここで見て選ぶ。
-                            step(
-                                ui,
-                                "3",
-                                l.t("welcome_template"),
-                                !self.templates.is_empty(),
-                                &mut |ui| match self.templates.as_slice() {
-                                    [] => {
-                                        note(ui, l.t("welcome_template_help"));
-                                        if ui
-                                            .add_enabled_ui(connected.is_some(), |ui| {
-                                                icon_text_button(
-                                                    ui,
-                                                    Icon::Add,
-                                                    &l.t("no_templates_new"),
-                                                )
-                                            })
-                                            .inner
-                                            .clicked()
-                                        {
-                                            new_template = true;
-                                        }
-                                        if connected.is_none() {
-                                            note(ui, l.t("welcome_channel_wait"));
-                                        }
-                                    }
-                                    [only] => {
-                                        note(
-                                            ui,
-                                            format!(
-                                                "@{} · {}",
-                                                only.name,
-                                                self.template_uses(only)
-                                            ),
-                                        );
-                                        if icon_text_button(
-                                            ui,
-                                            Icon::Edit,
-                                            &l.t("welcome_profile_change"),
-                                        )
-                                        .clicked()
-                                        {
-                                            edit_template = Some(only.id.clone());
-                                        }
-                                    }
-                                    many => note(
+                                (2, state(1), &l.t("welcome_connect")),
+                                (None, &name, Some(&l.t("welcome_more_connections"))),
+                                &mut |ui| {
+                                    note(ui, l.t("welcome_connect_help"));
+                                    open_settings |= text_button(
                                         ui,
-                                        many.iter()
-                                            .map(|template| format!("@{}", template.name))
-                                            .collect::<Vec<_>>()
-                                            .join(" "),
-                                    ),
+                                        Icon::Plug,
+                                        &l.t("welcome_connect_open"),
+                                        ButtonTone::Primary,
+                                    )
+                                    .clicked();
                                 },
                             );
-                            ui.add_space(tokens::SP_12);
-                            step(ui, "4", l.t("welcome_channel"), false, &mut |ui| {
-                                note(ui, l.t("welcome_channel_help"));
-                                let folder = workspace
-                                    .as_ref()
-                                    .map(|path| path.to_string_lossy().into_owned())
-                                    .unwrap_or_else(|| l.t("agent_workspace_none"));
-                                ui.horizontal(|ui| {
-                                    if icon_text_button(ui, Icon::Folder, &l.t("choose_folder"))
-                                        .clicked()
-                                    {
-                                        choose = true;
-                                    }
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(folder)
-                                                .size(tokens::TextRole::Label.size())
-                                                .color(theme::TEXT_PRIMARY),
-                                        )
-                                        .truncate(),
+                            // 3. エージェント定義を 1 つ、人が作る。どの接続とモデルで動くかを、ここで見て選ぶ。
+                            let (made, only) = match self.templates.as_slice() {
+                                [only] => (
+                                    format!("@{} · {}", only.name, self.template_uses(only)),
+                                    Some(only.id.clone()),
+                                ),
+                                many => (
+                                    many.iter()
+                                        .map(|template| format!("@{}", template.name))
+                                        .collect::<Vec<_>>()
+                                        .join(" "),
+                                    None,
+                                ),
+                            };
+                            let edit = welcome_step(
+                                ui,
+                                (3, state(2), &l.t("welcome_template")),
+                                (None, &made, only.is_some().then_some(change.as_str())),
+                                &mut |ui| {
+                                    note(ui, l.t("welcome_template_help"));
+                                    new_template |= text_button(
+                                        ui,
+                                        Icon::Add,
+                                        &l.t("no_templates_new"),
+                                        ButtonTone::Primary,
+                                    )
+                                    .clicked();
+                                },
+                            );
+                            if edit {
+                                edit_template = only;
+                            }
+                            // 4. 最初のチャンネル。
+                            welcome_step(
+                                ui,
+                                (4, state(3), &l.t("welcome_channel")),
+                                (None, "", None),
+                                &mut |ui| {
+                                    choose |= folder_row(
+                                        ui,
+                                        l,
+                                        workspace.as_deref(),
+                                        "choose_folder",
+                                        true,
                                     );
-                                });
-                                let ready = connected.is_some() && !self.templates.is_empty();
-                                if ui
-                                    .add_enabled_ui(ready, |ui| {
-                                        text_button(
-                                            ui,
-                                            Icon::Chat,
-                                            &l.t("welcome_create_channel"),
-                                            ButtonTone::Primary,
-                                        )
-                                    })
-                                    .inner
-                                    .clicked()
-                                {
-                                    create = true;
-                                }
-                                // すぐ前の手順で足りない物だけを言う（接続が無いことは、テンプレの手順に出ている）。
-                                if self.templates.is_empty() {
-                                    note(ui, l.t("welcome_template_wait"));
-                                } else if !ready {
-                                    note(ui, l.t("welcome_channel_wait"));
-                                }
-                            });
+                                    create |= text_button(
+                                        ui,
+                                        Icon::Hash,
+                                        &l.t("welcome_create_channel"),
+                                        ButtonTone::Primary,
+                                    )
+                                    .clicked();
+                                },
+                            );
                         });
                         measured = ui.cursor().top() - top;
                     });
@@ -30585,7 +30482,9 @@ impl TanacodeApp {
         )
         .dirty(draft != original)
         .show(ui.ctx(), |parts| {
-            parts.body(|ui| input = self.profile_fields(ui, &member, &mut draft, None));
+            parts.body(|ui| {
+                input = self.profile_fields(ui, &member, &mut draft, ProfileNotes::Dialog)
+            });
             let save_label = self.l.t("save");
             parts.footer(DialogFooter::new().confirm(DialogButton::new(
                 Icon::Check,
@@ -31407,8 +31306,7 @@ impl Agent {
         ui: &mut Ui,
         l: &L10n,
         now: f64,
-        (logo, translations, sent_textures, row_heights, attached, quoting): (
-            egui::TextureId,
+        (translations, sent_textures, row_heights, attached, quoting): (
             &std::cell::RefCell<crate::translate::Translations>,
             &conversation::SentImages,
             &virtual_rows::Registry,
@@ -31486,7 +31384,6 @@ impl Agent {
             compacting,
             scroll_to_bottom,
             to_latest,
-            opened_at,
             file_links,
             name,
             reading_spot: reading,
@@ -31544,16 +31441,6 @@ impl Agent {
                         ui.set_width(ui.available_width());
                         // 部品の間は `SP_12`（AgentTurn）。
                         ui.spacing_mut().item_spacing = Vec2::new(tokens::SP_8, tokens::SP_12);
-                        if items.is_empty() {
-                            let shown = (now - *opened_at.get_or_insert(now)) as f32;
-                            conversation::start_screen(
-                                ui,
-                                l,
-                                logo,
-                                shown,
-                                viewport_height - tokens::SP_32,
-                            );
-                        }
                         // 見えている所の項目だけを描く（`virtual_rows`）。動いている項目（実行中のツール・書いている
                         // 途中の考え）は、高さが変わり続けるので、見えていなくても描く。
                         let mut rows = VirtualRows::begin(
@@ -35463,6 +35350,111 @@ fn folder_row(
             ui.add_enabled_ui(enabled, |ui| {
                 widgets::path_field(ui, text.as_deref(), &l.t("agent_workspace_none"), width);
             });
+        });
+    });
+    clicked
+}
+
+/// 初めての起動の案内の、ステップの様子。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WelcomeStep {
+    /// 済んだ（1 行。右に変更の操作）。
+    Done,
+    /// 今のステップ（面を敷いて中身を開く）。
+    Current,
+    /// 先のステップ（番号と見出しだけ）。
+    Later,
+}
+
+/// 済んだステップの右に出す物: 顔（あれば）・決めた中身・変更のボタンの文言（あれば）。
+type WelcomeDone<'a> = (Option<PaintAvatar<'a>>, &'a str, Option<&'a str>);
+
+/// 案内の補足の文（13 `TEXT_SECONDARY`）。
+fn wrapped_label(text: String) -> Prose {
+    Prose::new(
+        RichText::new(text)
+            .font(tokens::TextRole::Label.font())
+            .color(theme::TEXT_SECONDARY),
+    )
+}
+
+/// 案内のステップ 1 つ（番号・様子・見出し）。`body` は今のステップにだけ描きます。済んだステップの変更のボタンが
+/// 押されたら真を返します。
+fn welcome_step(
+    ui: &mut Ui,
+    (number, state, title): (usize, WelcomeStep, &str),
+    (avatar, note, change): WelcomeDone<'_>,
+    body: &mut dyn FnMut(&mut Ui),
+) -> bool {
+    let current = state == WelcomeStep::Current;
+    let mut clicked = false;
+    let mut frame = Frame::new().inner_margin(if current {
+        tokens::pad(tokens::SP_16, tokens::SP_16)
+    } else {
+        tokens::pad(tokens::SP_16, tokens::SP_2)
+    });
+    if current {
+        frame = frame
+            .fill(theme::BG_SURFACE)
+            .corner_radius(tokens::radius(tokens::R_MD));
+    }
+    frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+            ui.spacing_mut().item_spacing.y = tokens::SP_12;
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), tokens::CTL_MD),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = tokens::SP_8;
+                    let (role, color) = if current {
+                        (tokens::TextRole::Title, theme::TEXT_HEADING)
+                    } else {
+                        (tokens::TextRole::Body, theme::TEXT_SECONDARY)
+                    };
+                    let text = |text: String| RichText::new(text).font(role.font()).color(color);
+                    // 番号とチェックは同じ幅に置き、見出しの頭をそろえる。
+                    let (slot, _) =
+                        ui.allocate_exact_size(Vec2::splat(IconSize::Medium.px()), Sense::hover());
+                    if state == WelcomeStep::Done {
+                        Icon::CheckCircle.paint(ui, slot.center(), IconSize::Medium, theme::OK);
+                    } else {
+                        ui.painter().text(
+                            slot.center(),
+                            egui::Align2::CENTER_CENTER,
+                            number,
+                            role.font(),
+                            color,
+                        );
+                    }
+                    ui.label(text(title.to_owned()));
+                    if state != WelcomeStep::Done {
+                        return;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if let Some(change) = change {
+                            clicked =
+                                text_button(ui, Icon::Edit, change, ButtonTone::Quiet).clicked();
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(note)
+                                    .font(tokens::TextRole::Body.font())
+                                    .color(theme::TEXT_PRIMARY),
+                            )
+                            .truncate(),
+                        );
+                        if let Some(avatar) = avatar {
+                            let (rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(tokens::AV_24), Sense::hover());
+                            avatar(ui, rect);
+                        }
+                    });
+                },
+            );
+            if current {
+                body(ui);
+            }
         });
     });
     clicked
@@ -42017,7 +42009,7 @@ mod tests {
         assert_eq!(harness.state().tab, WorkbenchTab::Browser);
         // 何も開いていなければ、空の状態で、開き方を出す。
         harness.get_by_label("No page open");
-        harness.get_by_label("Type a URL above to open it in the selected agent's tab.");
+        harness.get_by_label("Enter a URL above.");
         // 人もアドレス欄から開ける。タブが無ければ、チャンネルの人のタブで開く（エージェントのタブは動かさない）。
         harness
             .get_by_role(egui::accesskit::Role::TextInput)
@@ -42889,9 +42881,7 @@ mod tests {
             .click();
         harness.run_steps(2);
         harness
-            .get_by(|node| {
-                node.placeholder() == Some("What to fix or what concerns you (⌘Enter to add)")
-            })
+            .get_by(|node| node.placeholder() == Some("What to fix or what concerns you"))
             .type_text("rename");
         harness.run_steps(1);
         harness
@@ -61154,8 +61144,7 @@ mod tests {
         let dir = workspace();
         let mut harness = harness(welcome_app(dir.path()));
         harness.run_steps(3);
-        // 見本は候補の名前で出るが、決めるまで設定は変わらない。
-        harness.get_by_label("@hanako");
+        // 欄には候補の名前が入るが、決めるまで設定は変わらない。
         assert_eq!(harness.state().user_name(), "user");
         harness.get_by_label("Icon 4").click();
         harness.run_steps(3);
@@ -63813,12 +63802,12 @@ mod tests {
         let dir = workspace();
         let mut harness = harness_sized(welcome_app(dir.path()), egui::vec2(1280.0, 1200.0));
         harness.run_steps(6);
-        harness.get_by_label("Create an agent definition first.");
-        // ボタンも ⌘N も効かない。
-        harness.get_by_label("Create channel").scroll_to_me();
-        harness.run_steps(3);
-        harness.get_by_label("Create channel").click();
-        harness.run_steps(3);
+        // 名前は後回しにできる。今のステップだけが開き、チャンネルを作るボタンはまだ無い。
+        harness.get_by_label("Decide later").click();
+        harness.run_steps(6);
+        assert_eq!(harness.state().user_name(), "user");
+        assert!(harness.query_by_label("Create channel").is_none());
+        // ⌘N も効かない。
         harness.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::N);
         harness.run_steps(3);
         assert!(harness.state().channel_draft.is_none());
@@ -63846,11 +63835,6 @@ mod tests {
         harness.run_steps(6);
         // できた物と、使う接続・モデルが手順に出て、チャンネルを作れるようになる。
         harness.get_by_label("@agent · Ollama · example-model");
-        assert!(
-            harness
-                .query_by_label("Create an agent definition first.")
-                .is_none()
-        );
         harness.get_by_label("Create channel").scroll_to_me();
         harness.run_steps(3);
         harness.get_by_label("Create channel").click();
@@ -69700,7 +69684,7 @@ mod tests {
         assert!(harness.query_by_label("Connection").is_none());
         // エディタは縦のバーのパネルと並んで、いつも真ん中に出ている。
         assert_eq!(harness.state().center, WorkbenchTab::Editor);
-        harness.get_by_label("Select a file to view it here");
+        harness.get_by_label("No file open");
         // 左下の「設定」で、設定の窓が接続のページで開く。
         harness.get_by_label("Settings").click();
         harness.run_steps(3);
@@ -69736,15 +69720,13 @@ mod tests {
         let mut harness = harness(app);
         harness.run_steps(3);
         harness.get_by_label("Welcome to tanacode-ex");
-        harness.get_by_label("Register a connection first.");
-        // 接続が無いうちは、チャンネルを作るボタンを押しても何も起きない（窓の下に続くので、送ってから押す）。
-        harness.get_by_label("Create channel").scroll_to_me();
+        // 開いているのは今のステップだけ。名前を後回しにすると、接続の登録に進む。
+        assert!(harness.query_by_label("Register a connection…").is_none());
+        harness.get_by_label("Decide later").click();
         harness.run_steps(3);
-        harness.get_by_label("Create channel").click();
-        harness.run_steps(3);
-        assert!(harness.state().channels.is_empty());
-        // 設定の窓は、どのページを開いても案内の上で動く。
-        harness.get_by_label("Settings…").click();
+        assert!(harness.query_by_label("Create channel").is_none());
+        // 設定のダイアログは、どのページを開いても案内の上で動く。
+        harness.get_by_label("Register a connection…").click();
         harness.run_steps(3);
         assert_eq!(
             harness.state().settings_page,
@@ -69772,9 +69754,9 @@ mod tests {
         };
         assert!(harness.state_mut().save_connection(&form).is_ok());
         harness.run_steps(3);
-        harness.get_by_label("Ollama is your default connection.");
-        // テンプレを作るまでは、まだ作れない。
-        harness.get_by_label("Create an agent definition first.");
+        assert!(harness.query_by_label("Register a connection…").is_none());
+        // エージェント定義を作るまでは、まだ作れない。
+        assert!(harness.query_by_label("Create channel").is_none());
         harness.state_mut().store_template(reviewer_template());
         harness.run_steps(3);
         // 作るボタンでダイアログが開き、名前・作業フォルダ・チャンネルマスターを選んで作る。

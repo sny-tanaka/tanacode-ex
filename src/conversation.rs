@@ -777,7 +777,7 @@ fn question_view(
     });
     TextField::multi(&mut draft.text, 1)
         .id_salt(("question_text", index))
-        .hint(l.t("question_other"))
+        .hint(l.t("question_other_field"))
         .show(ui);
     // 単一選択で書いてから選んだときは、書いた文を補足として一緒に送る。
     chosen
@@ -838,7 +838,7 @@ pub(super) fn permission_form(
         let mut entered = false;
         let mut field = |ui: &mut Ui, width: f32| {
             let reason = TextField::single(deny_reason)
-                .hint(l.t("deny_reason"))
+                .hint(l.t("deny_reason_field"))
                 .width(width)
                 .show(ui);
             entered = reason.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
@@ -3812,83 +3812,6 @@ pub(super) fn waiting_row(ui: &mut Ui, label: &str) {
             ui.add(text(TextRole::Body, label, theme::WARN));
         },
     );
-}
-
-/// 始めの画面の部品を、順に遅らせて出す間（秒）。
-const START_STEP: f32 = 0.08;
-/// 最後の部品が出終わるまで描き直す、動きの長さに足す時間（秒。遅らせた分より長く）。
-const START_LAST_DELAY: f32 = 0.3;
-/// 中身を置いた残りの高さのうち、上に空ける割合（真ん中より少し上に置く）。
-const START_ABOVE: f32 = 0.4;
-/// ロゴの後ろの光の濃さ（橙と青。tanacode の始めの画面と同じ）。
-const GLOW_AGENT: f32 = 0.2;
-const GLOW_BLUE: f32 = 0.22;
-
-/// まだ何も頼んでいない会話の始めの画面。列の真ん中より少し上に、ロゴ 48（光付き）→ `display` 22 の見出し →
-/// 説明 12 `TEXT_SECONDARY` を、順に少し下から（rise）出します。
-pub(super) fn start_screen(ui: &mut Ui, l: &L10n, logo: egui::TextureId, shown: f32, height: f32) {
-    if shown < fx::RISE_SECS + START_LAST_DELAY {
-        ui.ctx().request_repaint();
-    }
-    // 1 つ分の動き。少し下から、透明から出す（前後の余白を足し引きして、全体の高さは変えない）。
-    let risen = |ui: &mut Ui, delay: f32, add: &mut dyn FnMut(&mut Ui)| {
-        let progress = fx::rise(shown, delay);
-        ui.add_space(fx::RISE_DISTANCE * (1.0 - progress));
-        ui.scope(|ui| {
-            ui.set_opacity(progress);
-            add(ui);
-        });
-        ui.add_space(fx::RISE_DISTANCE * progress);
-    };
-    let size = START_LOGO_SIZE;
-    ui.spacing_mut().item_spacing = Vec2::ZERO;
-    // 真ん中より少し上（中身の高さを引いた残りの 4 割を上に）。
-    let content = size + tokens::SP_16 + TextRole::Display.line_height() + tokens::SP_32 * 2.0;
-    ui.add_space(((height - content) * START_ABOVE).max(tokens::SP_32));
-    ui.vertical_centered(|ui| {
-        risen(ui, 0.0, &mut |ui| {
-            let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-            // ロゴの後ろに、アプリの配色（橙と青）のほのかな光を敷く。大きさはロゴに合わせる。
-            let opacity = ui.opacity();
-            let scale = size / tokens::AV_64;
-            let center = rect.center() + Vec2::new(0.0, tokens::SP_12 * scale);
-            let shift = Vec2::new(tokens::SP_16 * scale, 0.0);
-            let reach = (tokens::AV_64 - tokens::SP_8) * scale;
-            fx::glow(
-                ui,
-                center - shift,
-                reach,
-                theme::AGENT,
-                GLOW_AGENT * opacity,
-            );
-            fx::glow(ui, center + shift, reach, theme::BLUE, GLOW_BLUE * opacity);
-            egui::Image::from_texture((logo, Vec2::splat(size)))
-                .tint(Color32::WHITE.gamma_multiply(opacity))
-                .paint_at(ui, rect);
-        });
-        ui.add_space(tokens::SP_16);
-        risen(ui, START_STEP, &mut |ui| {
-            ui.add(wrapped(
-                TextRole::Display,
-                l.t("start_heading"),
-                theme::TEXT_HEADING,
-            ));
-        });
-        ui.add_space(tokens::SP_8);
-        risen(ui, START_STEP * 2.0, &mut |ui| {
-            ui.spacing_mut().item_spacing.y = tokens::SP_4;
-            for key in ["start_about_folder", "start_about_model"] {
-                ui.add(
-                    Prose::new(
-                        RichText::new(l.t(key))
-                            .font(TextRole::Label.font())
-                            .color(theme::TEXT_SECONDARY),
-                    )
-                    .selectable(false),
-                );
-            }
-        });
-    });
 }
 
 // ==================== Post ====================

@@ -1012,7 +1012,7 @@
   "cfg_field_next": "Next",
   "cfg_field_templates_using": "Agent definitions using it",
   "cfg_field_default": "Default connection and model",
-  "cfg_field_notifications": "Mac notifications",
+  "cfg_field_notifications": "Mac and phone notifications",
   "cfg_next_login": "The settings window opens; log in to the CLI with its login button",
   "cfg_next_key": "The settings window opens; type the API key there (saved in the keychain)",
   "cfg_next_none": "No key or login needed",

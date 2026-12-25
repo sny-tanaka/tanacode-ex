@@ -147,7 +147,7 @@ impl Presence {
                 name(status)
             )),
             None => ToolResult::ok(
-                "The user's status is now active. tanacode-ex tells them what was added to the for_user section of each channel memo meanwhile, and asks each agent outside a channel that worked meanwhile to report.",
+                "The user's status is now active. What was added to the for_user section of each channel memo meanwhile stays in the channel overview; tanacode-ex does not notify the user about it. It asks each agent outside a channel that worked meanwhile to report.",
             ),
         }
     }
@@ -197,7 +197,7 @@ pub(crate) fn question_pending() -> String {
 pub(crate) fn definition() -> Value {
     json!({"type":"function","function":{
         "name": TOOL,
-        "description": "Change the user's status, only when the user asks you to. \"busy\": they want few interruptions (you decide small things yourself and record them). \"away\": they are leaving and want you to keep working without them (for example \"I'm going to bed, carry on\"). \"active\": they are back (for example \"good morning\" or \"I'm back\"); then the user is told what was added to the for_user section of each channel memo meanwhile, and every agent outside a channel that worked meanwhile reports what it decided and put on hold. A message from the user alone does not change it. The user can also change it from their own icon at the bottom left.",
+        "description": "Change the user's status, only when the user asks you to. \"busy\": they want few interruptions (you decide small things yourself and record them). \"away\": they are leaving and want you to keep working without them (for example \"I'm going to bed, carry on\"). \"active\": they are back (for example \"good morning\" or \"I'm back\"); then every agent outside a channel that worked meanwhile reports what it decided and put on hold. What was added to the for_user section of each channel memo meanwhile only stays in the channel overview, without a notification. A message from the user alone does not change it. The user can also change it from their own icon at the bottom left.",
         "parameters":{"type":"object","properties":{
             "status":{"type":"string","enum":["active","busy","away"]},
             "minutes":{"type":"integer","description":"For busy: how many minutes until it goes back to active. Leave it out for no end."}
@@ -238,6 +238,19 @@ mod tests {
         assert!(!presence.expire(1000 + 30 * 60 - 1));
         assert!(presence.expire(1000 + 30 * 60));
         assert_eq!(presence.status(), UserStatus::Active);
+        // 概要に増えた依頼は知らせないので、伝わると約束しない。
+        let back = presence.call(&json!({"status": "active"}), 0).content;
+        let described = definition()["function"]["description"].to_string();
+        for text in [back, described] {
+            assert!(
+                !text.contains("tells them") && !text.contains("is told"),
+                "{text}"
+            );
+            assert!(
+                text.contains("channel overview") && text.contains("notif"),
+                "{text}"
+            );
+        }
         presence.call(&json!({"status": "away", "minutes": 5}), 0);
         assert_eq!(presence.until(), None, "離席には終わりを付けない");
         assert!(rules(UserStatus::Away).unwrap().contains("for_user"));

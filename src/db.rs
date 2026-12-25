@@ -822,6 +822,7 @@ impl Db {
         db.conn.execute_batch(PAST_USER_NAMES)?;
         db.conn.execute_batch(DRAFT_QUOTES)?;
         db.conn.execute_batch(crate::scheduled::PARTS_SCHEMA)?;
+        db.conn.execute_batch(crate::scheduled::ORIGIN_SCHEMA)?;
         Ok(db)
     }
 

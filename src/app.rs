@@ -403,12 +403,6 @@ struct ConversationLinks<'a> {
     opens: &'a dyn Fn(&str) -> bool,
 }
 
-/// エージェントが予約を入れたときの、作業のきっかけの投稿（`Agent::origin_post` と `Agent::origin_bundle`）。
-struct WakeupOrigin {
-    post: (String, String),
-    bundle: Vec<String>,
-}
-
 /// スレッドの入力欄の上に最後に出した行（`TanacodeApp::thread_work_rows`）。
 #[derive(Default)]
 struct ThreadWorkShown {
@@ -3303,7 +3297,7 @@ pub(crate) struct TanacodeApp {
     schedule_checked: u64,
     /// エージェントが自分で予約した起こしの、予約したときのきっかけの投稿（予約の ID ごと）。
     /// 起きた作業のカードを、そのスレッドに出すのに使います。保存はしません。
-    wakeup_origins: HashMap<String, WakeupOrigin>,
+    wakeup_origins: HashMap<String, crate::scheduled::Origin>,
     /// 予約で起こす依頼を始められず、わけを会話に出した、エージェント（キー）とわけ（文言の鍵）の組。わけごとに 1 回
     /// 出し、始められたらそのエージェントの組を外します（`note_start_refused`）。
     schedule_refused: HashSet<(String, &'static str)>,
@@ -13832,6 +13826,7 @@ impl TanacodeApp {
                 }
                 DeliveryReason::Typed(_) => None,
             };
+            self.save_origin(index);
         }
         if let Err(key) = started {
             // 始められなかったことを、そのセッションの会話にも残す。
@@ -15707,6 +15702,8 @@ impl TanacodeApp {
         // 途中でアプリを閉じても依頼が残るよう、送った時点で保存する（動いている印つき）。
         // メモの行はエージェントの行を指すので、動かす前に書いておく。
         self.save_agent(index);
+        // 前の作業のきっかけを残さない。投稿で始めた作業なら、呼んだ側がこのあと書く。
+        self.save_origin(index);
         let key = self.agents[index].key.clone();
         // 始められたので、予約で始められなかったときの知らせを次はまた出す。
         self.schedule_refused.retain(|(agent, _)| *agent != key);
@@ -20957,7 +20954,7 @@ impl TanacodeApp {
     }
 
     /// 利用枠の上限で止まった（アダプターが型で知らせた）。設定が入なら、枠が戻る時刻に再開の予約を入れ、
-    /// 会話に「何時に再開するか」の知らせを出します。ターンの終わりの通知の本文にも使います。
+    /// 会話に「何時に再開するか」の知らせを出します。
     /// `now` はいまの時刻（UNIX 秒。テストでは決めた時刻を渡す）。
     fn usage_limit_hit(&mut self, index: usize, hit: &crate::usage_limit::LimitHit, now: u64) {
         let retries = self.agents[index].limit_retries;
@@ -21221,14 +21218,39 @@ impl TanacodeApp {
         }
     }
 
-    /// 予約 `id` で始めた作業に、予約したときのきっかけの投稿を引き継がせます。
+    /// いまの作業のきっかけの投稿。
+    fn work_origin(agent: &Agent) -> Option<crate::scheduled::Origin> {
+        Some(crate::scheduled::Origin {
+            post: agent.origin_post.clone()?,
+            bundle: agent.origin_bundle.clone(),
+        })
+    }
+
+    /// いまの作業のきっかけの投稿を保存します（途中で閉じても、続きのカードを同じスレッドに出せるように）。
+    fn save_origin(&self, index: usize) {
+        let agent = &self.agents[index];
+        self.scheduled.set_origin(
+            crate::scheduled::OriginOf::Agent,
+            &agent.key,
+            Self::work_origin(agent).as_ref(),
+        );
+    }
+
+    /// 予約 `id` で始めた作業に、予約したときのきっかけの投稿を引き継がせます。投稿かチャンネルがもう無ければ引き継がず、
+    /// 1 対 1 の作業と同じく会話にカードを出します。
     fn take_wakeup_origin(&mut self, index: usize, id: &str) {
-        let origin = self.wakeup_origins.remove(id);
+        let origin = self.wakeup_origins.remove(id).filter(|origin| {
+            let (channel, post) = &origin.post;
+            self.channels
+                .iter()
+                .any(|held| held.id == *channel && held.root_of(post).is_some())
+        });
         let agent = &mut self.agents[index];
         (agent.origin_post, agent.origin_bundle) = match origin {
             Some(origin) => (Some(origin.post), origin.bundle),
             None => (None, Vec::new()),
         };
+        self.save_origin(index);
     }
 
     /// エージェントが新しく予約した起こしに、そのときのきっかけの投稿を覚えます（予約が変わったときだけ見る）。
@@ -21266,17 +21288,26 @@ impl TanacodeApp {
             if self.wakeup_origins.contains_key(&message.id) {
                 continue;
             }
-            if let Some(origin) = self
-                .agents
-                .iter()
-                .find(|agent| agent.key == message.agent)
-                .and_then(|agent| {
-                    Some(WakeupOrigin {
-                        post: agent.origin_post.clone()?,
-                        bundle: agent.origin_bundle.clone(),
-                    })
-                })
-            {
+            use crate::scheduled::OriginOf;
+            // 前の起動が保存した物を先に見る。止まった作業の続きは、その作業のきっかけを引き継ぐ（予約に書く前に閉じたときも、
+            // 開き直したあとに人が「再開」を押したときも）。
+            let saved = self
+                .scheduled
+                .origin(OriginOf::Message, &message.id)
+                .or_else(|| {
+                    matches!(message.by, By::Update | By::Resume)
+                        .then(|| self.scheduled.origin(OriginOf::Agent, &message.agent))
+                        .flatten()
+                });
+            let running = || {
+                self.agents
+                    .iter()
+                    .find(|agent| agent.key == message.agent)
+                    .and_then(Self::work_origin)
+            };
+            if let Some(origin) = saved.or_else(running) {
+                self.scheduled
+                    .set_origin(OriginOf::Message, &message.id, Some(&origin));
                 self.wakeup_origins.insert(message.id.clone(), origin);
             }
         }
@@ -42717,6 +42748,90 @@ mod tests {
         app.handle_events(3.0);
         assert!(app.agents[0].pending_permission.is_some());
         assert_eq!(app.channels[0].posts.len(), posts);
+    }
+
+    #[test]
+    fn 開き直して再開したチャンネルの作業は_確認のカードを同じスレッドに出す() {
+        #[derive(Debug, PartialEq)]
+        enum Case {
+            Resume,
+            Update,
+            /// きっかけの投稿がもう無い。
+            Gone,
+            /// きっかけを保存しない以前のバージョンのデータ。
+            Old,
+        }
+        for case in [Case::Resume, Case::Update, Case::Gone, Case::Old] {
+            let dir = workspace();
+            let data = tempfile::tempdir().unwrap();
+            let mut app = open_store(dir.path(), data.path());
+            let root = channel_request(&mut app, "公開して");
+            let key = app.agents[1].key.clone();
+            let secs = store::now_secs();
+            if case == Case::Update {
+                // 区切りで止めて予約を入れた直後に閉じた。
+                app.scheduled
+                    .add(&key, "続き", secs + 1, By::Update, secs)
+                    .unwrap();
+            }
+            if case == Case::Gone {
+                let mut origin = app
+                    .scheduled
+                    .origin(crate::scheduled::OriginOf::Agent, &key)
+                    .unwrap();
+                origin.post.1 = "p-none".to_owned();
+                app.scheduled
+                    .set_origin(crate::scheduled::OriginOf::Agent, &key, Some(&origin));
+            }
+            app.flush_posts(&[0]);
+            drop(app);
+            if case == Case::Old {
+                rusqlite::Connection::open(db::path_in(data.path()))
+                    .unwrap()
+                    .execute_batch("DROP TABLE scheduled_origins; DROP TABLE agent_origins;")
+                    .unwrap();
+            }
+
+            let mut app = open_store(dir.path(), data.path());
+            let index = app.agent_index(&key).unwrap();
+            assert_eq!(app.agents[index].origin_post, None);
+            if case != Case::Update {
+                app.resume_interrupted(index);
+            }
+            // ほかの予約の見回りが先にあっても、きっかけは変わらない。
+            app.schedule_checked = 0;
+            app.schedule_tick(1.0);
+            app.scheduled.tick(store::now_secs() + 5);
+            app.schedule_checked = 0;
+            app.schedule_tick(2.0);
+            assert!(app.agents[index].busy, "{case:?}");
+            let (answer, _answered) = oneshot::channel();
+            app.agents[index]
+                .tx
+                .send(UiEvent::Permission(PermissionRequest {
+                    master_note: None,
+                    route: crate::delegation::Route::AskMaster(crate::delegation::Risk::NoWorktree),
+                    agent: "a".to_owned(),
+                    description: None,
+                    detail: PermissionDetail::Command {
+                        command: "git push".to_owned(),
+                        timeout_secs: 60,
+                        background: false,
+                    },
+                    skill_call: None,
+                    answer,
+                }))
+                .unwrap();
+            app.handle_events(3.0);
+            let threads = matches!(case, Case::Resume | Case::Update);
+            let cards = |app: &TanacodeApp| {
+                let waiting = |post: &&Post| post.card.as_ref().is_some_and(|card| card.waiting());
+                app.channels[0].replies(&root).filter(waiting).count()
+            };
+            assert_eq!(cards(&app), usize::from(threads), "{case:?}");
+            let talks = app.agents[index].pending_permission.is_some();
+            assert_eq!(talks, !threads, "{case:?}");
+        }
     }
 
     #[test]

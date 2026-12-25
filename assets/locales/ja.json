@@ -1012,7 +1012,7 @@
   "cfg_field_next": "次の手順",
   "cfg_field_templates_using": "この接続を使うエージェント定義",
   "cfg_field_default": "既定の接続とモデル",
-  "cfg_field_notifications": "Mac の通知",
+  "cfg_field_notifications": "Mac とスマホの通知",
   "cfg_next_login": "設定ウインドウが開くので、ログインボタンから CLI にログインしてください",
   "cfg_next_key": "設定ウインドウが開くので、API キーを入力してください（キーチェーンに保存します）",
   "cfg_next_none": "キーもログインも不要です",

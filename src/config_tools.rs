@@ -630,7 +630,7 @@ fn app_settings(snap: &Snapshot) -> String {
          - default_effort: {}\n\
          - auto_compact（自動の最適化圧縮を始める割合。0・40・60・80）: {auto}\n\
          - context_window（コンテキストの大きさの上限。0 で既定）: {window}\n\
-         - notifications（Mac の通知）: {}\n\
+         - notifications（Mac とスマホの通知）: {}\n\
          - language（system・ja・en）: {}\n\
          \n読むだけの設定（ユーザーが設定画面で変えます）:\n\
          - 確認なしで通すツール: {}\n\
@@ -1433,7 +1433,7 @@ pub(crate) fn definitions() -> Vec<Value> {
                 "default_effort":{"type":"string","description":"Default reasoning effort for that model (for claude and codex: low, medium, high, xhigh or max), or \"default\" for the model's default. Agents without their own effort use it."},
                 "auto_compact":{"type":"integer","enum":[0,40,60,80],"description":"Context usage percentage at which automatic compaction starts; 0 turns it off."},
                 "context_window":{"type":"integer","description":"Upper limit of the context window in tokens (1000 or more), or 0 for the per-connection default."},
-                "notifications":{"type":"boolean","description":"Whether to show OS notifications."},
+                "notifications":{"type":"boolean","description":"Whether to notify the user on the Mac and phone (mentions in channels, reminders)."},
                 "language":{"type":"string","enum":["system","ja","en"],"description":"Language of the app's screens."}
             }),
             &[],

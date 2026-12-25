@@ -62,6 +62,19 @@ CREATE TABLE IF NOT EXISTS scheduled_post_parts (
 );
 ";
 
+/// 作業のきっかけの投稿（[`Origin`] の JSON）の表。予約ごとの物と、エージェントが最後に始めた作業の物。[`PARTS_SCHEMA`] と同じく、
+/// データベースのバージョンには数えず、開くたびに無ければ作ります。
+pub(crate) const ORIGIN_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS scheduled_origins (
+    id TEXT PRIMARY KEY REFERENCES scheduled_messages(id) ON DELETE CASCADE,
+    origin TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS agent_origins (
+    id TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+    origin TEXT NOT NULL
+);
+";
+
 /// 予約した投稿（人がチャンネルとスレッドに時刻を決めて投稿する）の表。`db.rs` のスキーマに入れて作ります。
 /// 版 30 で足した表で、前の版のデータベースにも足せるよう `IF NOT EXISTS` にしています。
 pub(crate) const POST_SCHEMA: &str = "
@@ -183,6 +196,49 @@ pub(crate) struct Message {
     pub by: By,
     /// 人が入れた予約で、引用した会話の行（`entry_quote`）。
     pub quote: Option<PostQuote>,
+}
+
+/// 作業のきっかけの投稿。確認と質問のカードを出すスレッドを決めます。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Origin {
+    /// チャンネルの ID と投稿の ID。
+    pub post: (String, String),
+    /// まとめて始めた、メンションの無い投稿の ID。
+    pub bundle: Vec<String>,
+}
+
+impl Origin {
+    fn encode(&self) -> String {
+        json!({ "channel": self.post.0, "post": self.post.1, "bundle": self.bundle }).to_string()
+    }
+
+    /// 読めなければ `None`（きっかけの投稿が無い作業として扱う）。
+    fn decode(text: &str) -> Option<Self> {
+        let value: Value = serde_json::from_str(text).ok()?;
+        let id = |value: &Value| value.as_str().map(str::to_owned);
+        Some(Self {
+            post: (id(&value["channel"])?, id(&value["post"])?),
+            bundle: crate::store::list(&value["bundle"], id),
+        })
+    }
+}
+
+/// [`Origin`] を持つ物。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OriginOf {
+    /// 予約（ID）。
+    Message,
+    /// エージェント（保存用の ID）。
+    Agent,
+}
+
+impl OriginOf {
+    fn table(self) -> &'static str {
+        match self {
+            Self::Message => "scheduled_origins",
+            Self::Agent => "agent_origins",
+        }
+    }
 }
 
 /// 予約した投稿。時刻が来たら、人の名前でそのチャンネル（`parent` があればそのスレッド）に投稿します。
@@ -320,6 +376,8 @@ impl Scheduled {
             .expect("予約した投稿の表は作れる");
         conn.execute_batch(PARTS_SCHEMA)
             .expect("予約の文の表は作れる");
+        conn.execute_batch(ORIGIN_SCHEMA)
+            .expect("きっかけの投稿の表は作れる");
         Self::new(conn)
     }
 
@@ -396,6 +454,34 @@ impl Scheduled {
             .cloned()
             .collect();
         Some((changes.revision, ids))
+    }
+
+    /// `id` の作業のきっかけの投稿を書きます（`None` なら消す）。予約かエージェントがもう無ければ何もしません。
+    pub(crate) fn set_origin(&self, of: OriginOf, id: &str, origin: Option<&Origin>) {
+        let table = of.table();
+        let _ = self.with(|conn| match origin {
+            Some(origin) => conn.execute(
+                &format!(
+                    "INSERT INTO {table} (id, origin) VALUES (?1, ?2)
+                     ON CONFLICT(id) DO UPDATE SET origin = excluded.origin"
+                ),
+                params![id, origin.encode()],
+            ),
+            None => conn.execute(&format!("DELETE FROM {table} WHERE id = ?1"), params![id]),
+        });
+    }
+
+    pub(crate) fn origin(&self, of: OriginOf, id: &str) -> Option<Origin> {
+        let text: String = self
+            .with(|conn| {
+                conn.query_row(
+                    &format!("SELECT origin FROM {} WHERE id = ?1", of.table()),
+                    params![id],
+                    |row| row.get(0),
+                )
+            })
+            .ok()?;
+        Origin::decode(&text)
     }
 
     /// エージェントの予約（時刻の順）。`None` なら全員の分。

@@ -314,6 +314,11 @@ fn まとめた依頼の作業は_どのスレッドにも出し_ほかのスレ
             "{:?}",
             app.thread_work(0, root)
         );
+        // スマホのスレッドの「作業中」も同じ。
+        let place = crate::remote_app::PhonePlace::of(&app.channels[0].id, Some(root));
+        let shown = app.phone_place(&place).unwrap();
+        let head: serde_json::Value = serde_json::from_str(&shown.head).unwrap();
+        assert_eq!(head["working"], serde_json::json!(["a"]));
     }
     app.open_thread(first);
     let harness = harness(app);

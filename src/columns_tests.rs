@@ -121,3 +121,51 @@ fn 低いウィンドウではアイコンを詰めて_いちばん下まで出�
     resize(&mut harness, 1000.0, 545.0);
     assert!(rect(&harness, last).bottom() <= 545.0 - STATUSBAR_HEIGHT);
 }
+
+#[test]
+fn エディタが隠れている狭い幅では_ウォークスルーを帯で知らせず_エディタを出して開く() {
+    let (mut app, _, _dir) = app();
+    app.tab = WorkbenchTab::Explorer;
+    let mut harness = harness(app);
+    resize(&mut harness, 1100.0, 600.0);
+    let app = harness.state_mut();
+    let key = app.agent().key.clone();
+    let root = app.agent().workspace.clone().unwrap();
+    for name in ["a.rs", "b.rs"] {
+        std::fs::write(root.join(name), "fn main() {}\n").unwrap();
+    }
+    // 隠れたエディタには、別のファイルが開いてある。
+    app.editor.open(&root, &root.join("a.rs"));
+    assert_eq!(shown(&harness), (true, false));
+    let step = crate::walkthrough::Step {
+        path: "b.rs".to_owned(),
+        start: 1,
+        end: 1,
+        title: "入口".to_owned(),
+        body: "始まり".to_owned(),
+        view: crate::walkthrough::View::File,
+    };
+    let walk = crate::walkthrough::Walkthrough {
+        title: "案内".to_owned(),
+        steps: vec![step],
+        open: true,
+        current: 0,
+        aside: None,
+        visited: vec![0],
+        moved_by: crate::walkthrough::Mover::Agent,
+        seq: 1,
+        shown: None,
+    };
+    harness.state().walkthroughs.set(&key, walk);
+    harness.run_steps(3);
+    let answer = harness.state().walkthroughs.get(&key).unwrap().shown;
+    assert_eq!(answer, Some((1, crate::walkthrough::Shown::Moved)));
+    assert_eq!(shown(&harness), (false, true));
+    let active = harness.state().editor.active_path().map(Path::to_path_buf);
+    assert_eq!(active, Some(root.join("b.rs")));
+    assert!(harness.state().walk_view.following);
+    // パネルに切り替えてエディタが隠れたら、案内を見ている扱いにしない。
+    harness.state_mut().tab = WorkbenchTab::Explorer;
+    harness.run_steps(2);
+    assert!(!harness.state().walk_view.following);
+}

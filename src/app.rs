@@ -7011,6 +7011,17 @@ impl TanacodeApp {
         }
     }
 
+    /// エージェントのいまの依頼が、`channel` のスレッド `root` の投稿から始まったか。まとめた依頼では、まとめた投稿の
+    /// どれかがそのスレッドにあれば真です。
+    fn started_in_thread(agent: &Agent, channel: &Channel, root: &str) -> bool {
+        agent.origin_post.as_ref().is_some_and(|(id, post)| {
+            *id == channel.id
+                && std::iter::once(post)
+                    .chain(&agent.origin_bundle)
+                    .any(|post| channel.root_of(post).as_deref() == Some(root))
+        })
+    }
+
     /// チャンネル（位置）のスレッド `root` の依頼で、いま作業しているエージェント（位置）。
     fn thread_workers<'a>(
         &'a self,
@@ -7022,12 +7033,7 @@ impl TanacodeApp {
             let agent = &self.agents[index];
             agent.busy
                 && agent.turn == TurnKind::Work
-                && agent.origin_post.as_ref().is_some_and(|(id, post)| {
-                    *id == channel.id
-                        && std::iter::once(post)
-                            .chain(&agent.origin_bundle)
-                            .any(|post| channel.root_of(post).as_deref() == Some(root))
-                })
+                && Self::started_in_thread(agent, channel, root)
         })
     }
 
@@ -14992,7 +14998,7 @@ impl TanacodeApp {
                     }
                     crate::walkthrough::Shown::Unseen
                 } else if self.walk_view.following
-                    || self.center != WorkbenchTab::Editor
+                    || !self.shows_center(WorkbenchTab::Editor)
                     || self.editor.active_path().is_none()
                 {
                     // エディタが見えていないか、何も開いていなければ、示された場所へそのまま動かす。
@@ -15015,7 +15021,7 @@ impl TanacodeApp {
             .and_then(|walk| walk.shown_step().cloned())
             .zip(self.agent().workspace.clone())
             .map(|(step, root)| (root.join(&step.path), step.start, step.end));
-        self.walk_view.following = self.center == WorkbenchTab::Editor
+        self.walk_view.following = self.shows_center(WorkbenchTab::Editor)
             && shown
                 .as_ref()
                 .is_some_and(|(path, ..)| self.editor.active_path() == Some(path.as_path()));

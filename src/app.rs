@@ -404,6 +404,24 @@ struct ConversationLinks<'a> {
     opens: &'a dyn Fn(&str) -> bool,
 }
 
+/// エージェントが予約を入れたときの、作業のきっかけの投稿（`Agent::origin_post` と `Agent::origin_bundle`）。
+struct WakeupOrigin {
+    post: (String, String),
+    bundle: Vec<String>,
+}
+
+/// スレッドの入力欄の上に最後に出した行（`TanacodeApp::thread_work_rows`）。
+#[derive(Default)]
+struct ThreadWorkShown {
+    /// スレッドの根の投稿の ID。
+    root: String,
+    rows: Vec<ThreadWork>,
+    /// この並びで出し始めた時刻。
+    since: f64,
+    /// 最後に描いた回（`cumulative_pass_nr`）。間が空いたら、出し直したとみなす。
+    pass: u64,
+}
+
 /// スレッドの依頼の今の様子（入力欄の上の 1 行）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ThreadWork {
@@ -415,7 +433,12 @@ struct ThreadWork {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ThreadWorkState {
     /// 作業中。`run` は作業の ID（止めるのは、押した行の作業だけ）、`stopping` は止まるのを待っているか。
-    Working { run: String, stopping: bool },
+    /// `shared` は、同じ作業にまとめた、ほかのスレッドの数（停止するとそちらの依頼も止まる）。
+    Working {
+        run: String,
+        stopping: bool,
+        shared: usize,
+    },
     /// 受け箱で順番を待っている。
     Queued,
 }
@@ -1286,6 +1309,9 @@ struct Agent {
     replies_as_post: bool,
     /// いまの依頼を始めた投稿（チャンネルの ID と投稿の ID）。投稿しても消さず、質問や確認の答えを返す場所に使います。
     origin_post: Option<(String, String)>,
+    /// いまの依頼にまとめた、メンションの無い投稿の ID（`origin_post` と同じチャンネル。別のスレッドの物もある）。
+    /// 1 件だけの依頼とメンションの依頼では空。
+    origin_bundle: Vec<String>,
     /// カードで出た人の答え。`deliver_answers` が届けます。
     answered: Vec<Answered>,
     /// MCP の入力の頼みのカードを投稿したスレッド。
@@ -1484,6 +1510,7 @@ impl Agent {
             waiting_post: None,
             replies_as_post: false,
             origin_post: None,
+            origin_bundle: Vec::new(),
             answered: Vec::new(),
             elicitation_post: None,
             browser_post: None,
@@ -2958,10 +2985,10 @@ pub(crate) struct TanacodeApp {
     focus_composer: Option<ComposerKey>,
     /// チャンネルごとの、最後に開いていたスレッドの根（× で閉じたら外す。`return_to_channel` が開き直す）。
     last_threads: HashMap<String, String>,
-    /// ⇧⌘A で最後に移った確認待ち。続けて押すと、受信箱の並びでその次へ移る。
-    last_await: Option<crate::inbox::Place>,
-    /// スレッドの入力欄の上に出している作業の行と、その並びになった時刻（`thread_work_rows`）。
-    thread_work_shown: (Vec<ThreadWork>, f64),
+    /// ⇧⌘A で最後に移った確認待ちと、そのとき受信箱の並びで後ろにあった物。続けて押すと、その次へ移る。
+    last_await: Option<(crate::inbox::Place, Vec<crate::inbox::Place>)>,
+    /// スレッドの入力欄の上に出している作業の行（`thread_work_rows`）。
+    thread_work_shown: ThreadWorkShown,
     /// チャンネル直下とスレッドの「ここから未読」の線。
     top_line: Option<UnreadLine>,
     thread_line: Option<UnreadLine>,
@@ -3214,7 +3241,7 @@ pub(crate) struct TanacodeApp {
     schedule_checked: u64,
     /// エージェントが自分で予約した起こしの、予約したときのきっかけの投稿（予約の ID ごと）。
     /// 起きた作業のカードを、そのスレッドに出すのに使います。保存はしません。
-    wakeup_origins: HashMap<String, (String, String)>,
+    wakeup_origins: HashMap<String, WakeupOrigin>,
     /// 予約で起こす依頼を始められず、わけを会話に出した、エージェント（キー）とわけ（文言の鍵）の組。わけごとに 1 回
     /// 出し、始められたらそのエージェントの組を外します（`note_start_refused`）。
     schedule_refused: HashSet<(String, &'static str)>,
@@ -3759,7 +3786,7 @@ impl TanacodeApp {
             focus_composer: None,
             last_threads: HashMap::new(),
             last_await: None,
-            thread_work_shown: (Vec::new(), 0.0),
+            thread_work_shown: ThreadWorkShown::default(),
             top_line: None,
             thread_line: None,
             notice_clicks: mpsc::channel(),
@@ -6993,7 +7020,10 @@ impl TanacodeApp {
             agent.busy
                 && agent.turn == TurnKind::Work
                 && agent.origin_post.as_ref().is_some_and(|(id, post)| {
-                    *id == channel.id && channel.root_of(post).as_deref() == Some(root)
+                    *id == channel.id
+                        && std::iter::once(post)
+                            .chain(&agent.origin_bundle)
+                            .any(|post| channel.root_of(post).as_deref() == Some(root))
                 })
         })
     }
@@ -7003,9 +7033,16 @@ impl TanacodeApp {
         let channel = &self.channels[index];
         let working = self.thread_workers(index, root).map(|at| {
             let agent = &self.agents[at];
+            let others: HashSet<String> = agent
+                .origin_bundle
+                .iter()
+                .filter_map(|post| channel.root_of(post))
+                .filter(|other| other != root)
+                .collect();
             ThreadWork {
                 agent: agent.key.clone(),
                 state: ThreadWorkState::Working {
+                    shared: others.len(),
                     run: agent.run_id.clone(),
                     stopping: agent.stopping(),
                 },
@@ -7040,10 +7077,24 @@ impl TanacodeApp {
     /// 動いた行に当たったものとして受けません。
     fn thread_work_rows(&mut self, ui: &mut Ui, index: usize, root: &str, now: f64) {
         let work = self.thread_work(index, root);
-        if self.thread_work_shown.0 != work {
-            self.thread_work_shown = (work, now);
+        if !work.is_empty() {
+            // 順番待ちの理由（`queue_note`）と、続けて始まる依頼（`next_waits`）が見る。
+            self.refresh_schedule_cache();
         }
-        let (work, since) = &self.thread_work_shown;
+        let pass = ui.ctx().cumulative_pass_nr();
+        let shown = &mut self.thread_work_shown;
+        if shown.root != root || shown.rows != work || pass > shown.pass + 1 {
+            *shown = ThreadWorkShown {
+                root: root.to_owned(),
+                rows: work,
+                since: now,
+                pass,
+            };
+        }
+        shown.pass = pass;
+        let ThreadWorkShown {
+            rows: work, since, ..
+        } = &self.thread_work_shown;
         if work.is_empty() {
             return;
         }
@@ -7059,14 +7110,18 @@ impl TanacodeApp {
                 let agent = &self.agents[at];
                 let name = format!("@{}", agent.name);
                 match &row.state {
-                    ThreadWorkState::Working { run, stopping } => {
+                    ThreadWorkState::Working {
+                        run,
+                        stopping,
+                        shared,
+                    } => {
                         let force = l.t("thread_stop_now");
                         let (event, tip) = if *stopping {
                             (
                                 conversation::ChannelEvent::Stopping { name: &name },
                                 "thread_stop_now_tip",
                             )
-                        } else if agent.inbox.is_empty() {
+                        } else if !self.next_waits(at) {
                             (
                                 conversation::ChannelEvent::Working { name: &name },
                                 "thread_stop",
@@ -7077,7 +7132,9 @@ impl TanacodeApp {
                                 "thread_stop_then_next",
                             )
                         };
-                        let mut event = event.row(l, None);
+                        // まとめた作業を止めると、ほかのスレッドの依頼も止まることを、押す前に見せる。
+                        let note = (*shared > 0).then(|| l.tn("thread_stop_shared", *shared));
+                        let mut event = event.row(l, note);
                         event.indent = false;
                         let tip = l.t(tip).replace("{name}", &name);
                         // 止まるのを待っている間の停止は、立ち上げたままの CLI を止めるときだけ効く。
@@ -7104,10 +7161,7 @@ impl TanacodeApp {
                         }
                     }
                     ThreadWorkState::Queued => {
-                        // 「再開」の帯はエージェントの会話にだけ出るので、帯を指す文は出さない。
-                        let note = (!agent.resume_offer)
-                            .then(|| self.queue_head(at).note)
-                            .flatten();
+                        let note = self.queue_note(at).map(|key| l.t(key));
                         let mut event =
                             conversation::ChannelEvent::Queued { name: &name }.row(l, note);
                         event.indent = false;
@@ -11398,18 +11452,23 @@ impl TanacodeApp {
         .filter(|item| item.kind == crate::inbox::Kind::Await)
         .map(|item| item.place)
         .collect();
-        let at = self
-            .last_await
-            .as_ref()
-            .filter(|place| self.shows_place(place))
-            .and_then(|last| places.iter().position(|place| place == last))
-            .or_else(|| places.iter().position(|place| self.shows_place(place)));
-        let next = at.map_or(0, |at| (at + 1) % places.len());
-        let Some(place) = places.into_iter().nth(next) else {
+        let position = |place: &crate::inbox::Place| places.iter().position(|one| one == place);
+        let shown = || places.iter().position(|place| self.shows_place(place));
+        let after = |at: Option<usize>| at.map_or(0, |at| (at + 1) % places.len());
+        // 最後に開いた物をまだ見ていれば、その次へ。答えて並びから無くなっていれば、開いたときに後ろにあった物へ進む。
+        let next = match &self.last_await {
+            Some((last, rest)) if self.shows_place(last) => match position(last) {
+                Some(at) => after(Some(at)),
+                None => rest.iter().find_map(position).unwrap_or(0),
+            },
+            _ => after(shown()),
+        };
+        let Some(place) = places.get(next).cloned() else {
             self.last_await = None;
             self.toasts.info(self.l.t("shortcut_no_question"));
             return;
         };
+        let rest = places[next + 1..].to_vec();
         self.open_place(&place);
         match &place {
             crate::inbox::Place::Agent(_) => {
@@ -11422,7 +11481,7 @@ impl TanacodeApp {
                 });
             }
         }
-        self.last_await = Some(place);
+        self.last_await = Some((place, rest));
     }
 
     /// 受信箱の行の場所（エージェントの会話か、投稿のあるチャンネルとスレッド）を、いま中央に出しているか。
@@ -13481,7 +13540,11 @@ impl TanacodeApp {
             // 返事を自動で投稿することもしない（返すまでもないときも毎回投稿してしまうため）。
             agent.waiting_post = match reason {
                 DeliveryReason::Mention => Some(waiting),
-                DeliveryReason::Unmentioned { .. } | DeliveryReason::Typed(_) => None,
+                DeliveryReason::Unmentioned { posts, .. } => {
+                    agent.origin_bundle = posts;
+                    None
+                }
+                DeliveryReason::Typed(_) => None,
             };
         }
         if let Err(key) = started {
@@ -15249,6 +15312,7 @@ impl TanacodeApp {
         agent.resume_offer &= agent.inbox.iter().any(|queued| queued.typed().is_some());
         agent.report = None;
         agent.origin_post = None;
+        agent.origin_bundle.clear();
         agent.limit_resume = None;
         agent.asked_human = false;
         agent.asked_login = false;
@@ -20320,7 +20384,7 @@ impl TanacodeApp {
                     }
                     if message.by != By::User {
                         // 起こしと利用枠からの再開は、予約したときのきっかけの投稿を引き継ぐ（カードをそのスレッドに出す）。
-                        self.agents[index].origin_post = self.wakeup_origins.remove(&message.id);
+                        self.take_wakeup_origin(index, &message.id);
                     }
                 }
                 Err(reason) if matches!(message.by, By::UsageLimit | By::Update | By::Resume) => {
@@ -20630,7 +20694,7 @@ impl TanacodeApp {
                 for message in &left {
                     self.scheduled.remove(message);
                 }
-                self.agents[index].origin_post = self.wakeup_origins.remove(id);
+                self.take_wakeup_origin(index, id);
                 self.save_agent(index);
                 true
             }
@@ -20692,6 +20756,16 @@ impl TanacodeApp {
         }
     }
 
+    /// 予約 `id` で始めた作業に、予約したときのきっかけの投稿を引き継がせます。
+    fn take_wakeup_origin(&mut self, index: usize, id: &str) {
+        let origin = self.wakeup_origins.remove(id);
+        let agent = &mut self.agents[index];
+        (agent.origin_post, agent.origin_bundle) = match origin {
+            Some(origin) => (Some(origin.post), origin.bundle),
+            None => (None, Vec::new()),
+        };
+    }
+
     /// エージェントが新しく予約した起こしに、そのときのきっかけの投稿を覚えます（予約が変わったときだけ見る）。
     fn note_wakeup_origins(&mut self) {
         self.refresh_schedule_cache();
@@ -20731,7 +20805,12 @@ impl TanacodeApp {
                 .agents
                 .iter()
                 .find(|agent| agent.key == message.agent)
-                .and_then(|agent| agent.origin_post.clone())
+                .and_then(|agent| {
+                    Some(WakeupOrigin {
+                        post: agent.origin_post.clone()?,
+                        bundle: agent.origin_bundle.clone(),
+                    })
+                })
             {
                 self.wakeup_origins.insert(message.id.clone(), origin);
             }

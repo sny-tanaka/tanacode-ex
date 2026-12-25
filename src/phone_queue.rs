@@ -58,12 +58,9 @@ impl TanacodeApp {
             .find(|typed| typed.held)
             .map(|typed| typed.id.clone());
         let mut start = None;
-        let note = if self.preparing_worktrees.contains(&agent.key) {
-            Some("queue_note_worktree")
-        } else if self.scheduled_ahead(index, &[By::UsageLimit]) {
-            Some("queue_note_usage")
-        } else if self.scheduled_ahead(index, &[By::Update, By::Resume]) {
-            Some("queue_note_resume")
+        // 止めている人の依頼にだけ当たる理由（帯の答え待ち・前の失敗）は、`queue_note` の 2 つの組の間に入る。
+        let note = if let Some(note) = self.queue_note_first(index) {
+            Some(note)
         } else if agent.resume_offer {
             // 帯は、作業中は出ない。
             Some(if agent.busy {
@@ -74,18 +71,49 @@ impl TanacodeApp {
         } else if held.is_some() {
             start = held;
             Some("queue_note_failed")
-        } else if (self.reaping)() {
-            Some("queue_note_reaping")
-        } else if self.stalled_inboxes.contains_key(&agent.key) {
-            Some("queue_note_stalled")
         } else {
-            agent.busy.then_some("queue_note_busy")
+            self.queue_note_last(index)
         };
         QueueHead {
             icon: Icon::ListView,
             title: self.l.t("queue_title"),
             note: note.map(|key| self.l.t(key)),
             start,
+        }
+    }
+
+    /// 投稿から届いて順番を待つ依頼が、まだ始まらない理由の文の鍵。人の 1 対 1 の依頼を止めていても（`Agent::holds_typed`）、
+    /// 投稿の依頼は続けて始まるので、その理由は出しません。`queue_head` と同じく、予約の控えを先に新しくしておきます。
+    pub(super) fn queue_note(&self, index: usize) -> Option<&'static str> {
+        if self.update_holds() {
+            return None;
+        }
+        self.queue_note_first(index)
+            .or_else(|| self.queue_note_last(index))
+    }
+
+    /// どの依頼も始められない理由（worktree の用意・先に送る予約）。
+    fn queue_note_first(&self, index: usize) -> Option<&'static str> {
+        if self.preparing_worktrees.contains(&self.agents[index].key) {
+            Some("queue_note_worktree")
+        } else if self.scheduled_ahead(index, &[By::UsageLimit]) {
+            Some("queue_note_usage")
+        } else if self.scheduled_ahead(index, &[By::Update, By::Resume]) {
+            Some("queue_note_resume")
+        } else {
+            None
+        }
+    }
+
+    /// `queue_note_first` のほかの理由（前のアプリの片付け・始められない設定・いまの作業）。
+    fn queue_note_last(&self, index: usize) -> Option<&'static str> {
+        let agent = &self.agents[index];
+        if (self.reaping)() {
+            Some("queue_note_reaping")
+        } else if self.stalled_inboxes.contains_key(&agent.key) {
+            Some("queue_note_stalled")
+        } else {
+            agent.busy.then_some("queue_note_busy")
         }
     }
 

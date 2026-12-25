@@ -2027,6 +2027,7 @@
   "event_queued": "{name} は順番待ちです",
   "thread_stop": "{name} を停止",
   "thread_stop_then_next": "{name} を停止（続けて、順番待ちの次の依頼を開始します）",
+  "thread_stop_shared": "停止すると、ほかのスレッド {n} 件の依頼も停止します",
   "thread_stop_now": "すぐに停止",
   "thread_stop_now_tip": "{name} が止まるのを待たずに、CLI ごと停止します",
   "mention_open_thread": "元のスレッドを開く",

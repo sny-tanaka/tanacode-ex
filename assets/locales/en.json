@@ -2027,6 +2027,7 @@
   "event_queued": "Queued for {name}",
   "thread_stop": "Stop {name}",
   "thread_stop_then_next": "Stop {name} (then start the next queued request)",
+  "thread_stop_shared": "Stopping also stops requests from other threads ({n})",
   "thread_stop_now": "Stop now",
   "thread_stop_now_tip": "Stop the CLI without waiting for {name} to finish stopping",
   "mention_open_thread": "Open the original thread",

@@ -364,6 +364,8 @@ pub(crate) struct PostRequest {
     pub text: String,
     /// 添える画像（読んで確かめたもの）。
     pub images: Vec<crate::attachment::Image>,
+    /// 付けるファイルの絶対パス（あることは確かめてある）。
+    pub files: Vec<PathBuf>,
     pub answer: tokio::sync::oneshot::Sender<ToolResult>,
 }
 
@@ -6482,6 +6484,10 @@ async fn post_message(env: &AgentEnv, args: &Value) -> ToolResult {
         Ok(images) => images,
         Err(error) => return ToolResult::error(error),
     };
+    let files = match post_files(env, args) {
+        Ok(files) => files,
+        Err(error) => return ToolResult::error(format!("{error}\n投稿はしていません。")),
+    };
     let (answer, wait) = tokio::sync::oneshot::channel();
     let request = PostRequest {
         channel,
@@ -6489,6 +6495,7 @@ async fn post_message(env: &AgentEnv, args: &Value) -> ToolResult {
         quote,
         text,
         images,
+        files,
         answer,
     };
     if env.tx.send(UiEvent::Post(request)).is_err() {
@@ -6498,12 +6505,9 @@ async fn post_message(env: &AgentEnv, args: &Value) -> ToolResult {
         .unwrap_or_else(|_| ToolResult::error("投稿できませんでした。"))
 }
 
-/// 利用者にファイルを渡します（`send_file`。tanacode の SendUserFile と同じく、パスだけを渡し、ファイルは写さない）。
-/// 相対パスは作業フォルダにつなぎ、絶対パスはそのまま使います（場所の制限は無い）。無いファイルがあれば断り、
-/// カードに「送れませんでした」と出します。どちらでも、画面にカード（`UiEvent::SentFiles`）を送ります。
-fn send_file(env: &AgentEnv, args: &Value) -> ToolResult {
-    let paths: Vec<PathBuf> = args["files"]
-        .as_array()
+/// 引数のファイルのパス。相対パスは作業フォルダにつなぎ、絶対パスはそのまま使います（場所の制限は無い）。
+fn file_paths(env: &AgentEnv, list: &Value) -> Vec<PathBuf> {
+    list.as_array()
         .map(|list| {
             list.iter()
                 .filter_map(Value::as_str)
@@ -6516,15 +6520,11 @@ fn send_file(env: &AgentEnv, args: &Value) -> ToolResult {
                 })
                 .collect()
         })
-        .unwrap_or_default();
-    if paths.is_empty() {
-        return ToolResult::error("送信するファイル（files）を 1 つ以上指定してください。");
-    }
-    let caption = args["caption"]
-        .as_str()
-        .map(str::trim)
-        .filter(|caption| !caption.is_empty())
-        .map(str::to_owned);
+        .unwrap_or_default()
+}
+
+/// フォルダと、無い（読めない）ファイルがあれば、断る理由と、当てはまる名前を並べた文を返します。
+fn refuse_files(paths: &[PathBuf]) -> Option<(crate::store::SendRefusal, String)> {
     use crate::store::SendRefusal;
     let list = |pick: &dyn Fn(&Path) -> bool| -> Vec<String> {
         paths
@@ -6533,26 +6533,9 @@ fn send_file(env: &AgentEnv, args: &Value) -> ToolResult {
             .map(|path| path.display().to_string())
             .collect()
     };
-    // フォルダは送れない（わけを分けて伝える）。それ以外のファイルでないもの（無い・読めない）は無いとして断る。
     let folders = list(&|path| path.is_dir());
     let missing = list(&|path| !path.is_dir() && !path.is_file());
-    let refusal = if !folders.is_empty() {
-        Some(SendRefusal::Folder)
-    } else if !missing.is_empty() {
-        Some(SendRefusal::Missing)
-    } else {
-        None
-    };
-    let count = paths.len();
-    let _ = env.tx.send(UiEvent::SentFiles(crate::store::SentFiles {
-        paths,
-        caption,
-        refusal,
-    }));
-    if refusal.is_none() {
-        return ToolResult::ok(format!("{count} 件のファイルをユーザーに送信しました。"));
-    }
-    // 断ったわけごとに、当たった名前を全部並べる（フォルダと無いファイルを一緒に指したときも、両方を伝える）。
+    // 両方あれば、両方を伝える。
     let mut reasons = Vec::new();
     if !folders.is_empty() {
         reasons.push(format!(
@@ -6566,7 +6549,65 @@ fn send_file(env: &AgentEnv, args: &Value) -> ToolResult {
             missing.join(", ")
         ));
     }
-    ToolResult::error(reasons.join("\n"))
+    let refusal = if !folders.is_empty() {
+        SendRefusal::Folder
+    } else if !missing.is_empty() {
+        SendRefusal::Missing
+    } else {
+        return None;
+    };
+    Some((refusal, reasons.join("\n")))
+}
+
+/// `post_message` の `files`。1 つでも付けられなければ、理由を返します（投稿もしない）。
+fn post_files(env: &AgentEnv, args: &Value) -> Result<Vec<PathBuf>, String> {
+    let list = &args["files"];
+    let texts = |list: &Vec<Value>| list.iter().all(Value::is_string);
+    if !list.is_null() && !list.as_array().is_some_and(texts) {
+        return Err("files にはファイルのパスの配列を指定してください。".to_owned());
+    }
+    let mut files: Vec<PathBuf> = Vec::new();
+    for path in file_paths(env, list) {
+        if !files.contains(&path) {
+            files.push(path);
+        }
+    }
+    if files.len() > tools::MAX_POST_FILES {
+        return Err(format!(
+            "ファイルは 1 つの投稿に {} 件までです。",
+            tools::MAX_POST_FILES
+        ));
+    }
+    match refuse_files(&files) {
+        Some((_, reason)) => Err(reason),
+        None => Ok(files),
+    }
+}
+
+/// 利用者にファイルを渡します（`send_file`。tanacode の SendUserFile と同じく、パスだけを渡し、ファイルは写さない）。
+/// 相対パスは作業フォルダにつなぎ、絶対パスはそのまま使います（場所の制限は無い）。無いファイルがあれば断り、
+/// カードに「送れませんでした」と出します。どちらでも、画面にカード（`UiEvent::SentFiles`）を送ります。
+fn send_file(env: &AgentEnv, args: &Value) -> ToolResult {
+    let paths = file_paths(env, &args["files"]);
+    if paths.is_empty() {
+        return ToolResult::error("送信するファイル（files）を 1 つ以上指定してください。");
+    }
+    let caption = args["caption"]
+        .as_str()
+        .map(str::trim)
+        .filter(|caption| !caption.is_empty())
+        .map(str::to_owned);
+    let refused = refuse_files(&paths);
+    let count = paths.len();
+    let _ = env.tx.send(UiEvent::SentFiles(crate::store::SentFiles {
+        paths,
+        caption,
+        refusal: refused.as_ref().map(|(refusal, _)| *refusal),
+    }));
+    match refused {
+        Some((_, reason)) => ToolResult::error(reason),
+        None => ToolResult::ok(format!("{count} 件のファイルをユーザーに送信しました。")),
+    }
 }
 
 /// 投稿へのスタンプを画面に頼み、その結果を返します。
@@ -8315,6 +8356,61 @@ mod tests {
                 assert_eq!(result.content, off.off_message(), "{tool}");
             }
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn 投稿にはファイルのパスだけを付け_付けられない物があれば投稿しない() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut env, rx) = ask_env(None);
+        env.workspace = temp.path().join("work");
+        std::fs::create_dir_all(env.workspace.join("out")).unwrap();
+        std::fs::write(env.workspace.join("out/画面.mp4"), "x").unwrap();
+        let outside = temp.path().join("外.md");
+        std::fs::write(&outside, "x").unwrap();
+        // 頼まれた投稿のファイルを返す側。
+        let posted = tokio::task::spawn_blocking(move || {
+            let mut posted = Vec::new();
+            while let Ok(event) = rx.recv() {
+                if let UiEvent::Post(request) = event {
+                    assert!(request.images.is_empty());
+                    posted.push(request.files);
+                    let _ = request.answer.send(ToolResult::ok("投稿しました。"));
+                }
+            }
+            posted
+        });
+        let post =
+            |files: Value| json!({ "channel": "general", "text": "できました", "files": files });
+        let video = "./out/画面.mp4";
+        // 同じファイルは 1 つにまとめる。
+        let ok = post_message(&env, &post(json!([video, outside, "out/画面.mp4"]))).await;
+        assert!(!ok.is_error, "{}", ok.content);
+        assert!(!post_message(&env, &post(Value::Null)).await.is_error);
+        let many: Vec<String> = (0..=tools::MAX_POST_FILES)
+            .map(|index| {
+                let name = format!("{index}.txt");
+                std::fs::write(env.workspace.join(&name), "x").unwrap();
+                name
+            })
+            .collect();
+        let most = &many[..tools::MAX_POST_FILES];
+        assert!(!post_message(&env, &post(json!(most))).await.is_error);
+        for (files, reason) in [
+            (json!([video, "無い.txt"]), "無い.txt"),
+            (json!([video, "out"]), "フォルダは送信できません"),
+            (json!(many), "10 件まで"),
+            (json!(video), "配列"),
+            (json!([video, 1]), "配列"),
+        ] {
+            let refused = post_message(&env, &post(files)).await;
+            assert!(refused.is_error, "{reason}");
+            assert!(refused.content.contains(reason), "{}", refused.content);
+            assert!(refused.content.contains("投稿はしていません"));
+        }
+        let first = vec![env.workspace.join("out/画面.mp4"), outside];
+        let most: Vec<PathBuf> = most.iter().map(|name| env.workspace.join(name)).collect();
+        drop(env);
+        assert_eq!(posted.await.unwrap(), [first, Vec::new(), most]);
     }
 
     #[tokio::test(flavor = "multi_thread")]

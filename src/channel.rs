@@ -45,10 +45,31 @@ pub(crate) struct Post {
     pub deleted_at: Option<u64>,
     /// 添えた画像（アプリのデータ領域の `post_images/` に置いたファイルの名前、添えた順）。
     pub images: Vec<String>,
+    /// エージェントが付けたファイルの絶対パス（付けた順）。コピーは作らないため、元のファイルが無くなると開けません。
+    pub files: Vec<PathBuf>,
     /// 人に頼むカード（実行許可・質問）。ふつうの投稿なら `None`。
     pub card: Option<crate::card::Card>,
     /// 引用した投稿（引用返信）。投稿したあとは変わりません。
     pub quote: Option<PostQuote>,
+}
+
+/// 投稿に付いた物 1 つの場所。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Attached {
+    /// `post_images/` に置いたファイルの名前（`Post::images`）。
+    Stored(String),
+    /// 元の場所にあるファイルの絶対パス（`Post::files`）。
+    Linked(PathBuf),
+}
+
+impl Attached {
+    /// 画面に出す名前。
+    pub(crate) fn name(&self) -> String {
+        match self {
+            Self::Stored(stored) => crate::post_file::display_name(stored).to_owned(),
+            Self::Linked(path) => crate::post_file::file_name(path),
+        }
+    }
 }
 
 /// 投稿で始めた作業の、投稿からはわからない終わり方。
@@ -172,6 +193,12 @@ impl PostQuote {
 }
 
 impl Post {
+    /// 付いた物すべて（`images`、`files` の順）。
+    pub(crate) fn attached(&self) -> impl Iterator<Item = Attached> + '_ {
+        let stored = self.images.iter().cloned().map(Attached::Stored);
+        stored.chain(self.files.iter().cloned().map(Attached::Linked))
+    }
+
     pub(crate) fn deleted(&self) -> bool {
         self.deleted_at.is_some()
     }
@@ -784,6 +811,7 @@ impl Channel {
             edited_at: None,
             deleted_at: None,
             images: Vec::new(),
+            files: Vec::new(),
             card,
             quote,
         });

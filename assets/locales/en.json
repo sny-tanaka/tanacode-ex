@@ -928,6 +928,7 @@
   "attach_copying_wait": "Files are still being copied. Send it when they finish",
   "attached_files_note": "(Attached files: {names})",
   "attached_files_for_agent": "{count} file(s) are attached. To read one, pass its path below to {tool} as is (no approval is needed). Read formats that aren't text with a command that suits them",
+  "linked_files_for_agent": "This post has {count} file(s) attached. Only their paths are given; read a path below only when you need the contents",
   "attached_open": "Open {name}",
   "attached_save": "Save {name}",
   "attached_missing": "File not found",

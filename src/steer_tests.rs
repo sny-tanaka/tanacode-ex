@@ -122,6 +122,33 @@ fn 届くまで順番待ちに残って保存され_届いたら会話に出て_
 }
 
 #[test]
+fn 返信に添えたスレッドの投稿のファイルは_パスをモデルに伝え_判定に見せる人の文には入れない() {
+    let (mut app, [first, _], dir) = app();
+    let file = dir.path().join("結果.md");
+    std::fs::write(&file, "x").unwrap();
+    work(&mut app, &first);
+    let channel = app.channels[0].name.clone();
+    let attached = AgentAttached {
+        images: Vec::new(),
+        files: vec![file.clone()],
+    };
+    let place = (Some(first.clone()), None);
+    let posted = app.agent_post_quoting(0, &channel, place, "できました".to_owned(), attached, 1.0);
+    assert!(!posted.is_error, "{}", posted.content);
+    reply(&mut app, &first, "@a この結果に合わせて");
+    let order = next(&mut app).expect("返信が渡されていない");
+    let line = serde_json::json!({ "path": file.to_string_lossy() }).to_string();
+    assert!(
+        order.request.prompt.contains(&line),
+        "{}",
+        order.request.prompt
+    );
+    assert_eq!(order.added.own.as_deref(), Some("@a この結果に合わせて"));
+    assert!(order.added.pasted.is_none());
+    assert!(!order.text.contains("結果.md"));
+}
+
+#[test]
 fn 届かなかった依頼は元の位置に戻り_断った接続では作業の後に回す() {
     let (mut app, [first, second], _dir) = app();
     work(&mut app, &first);

@@ -85,6 +85,7 @@ fn filled(dir: &std::path::Path, channels: usize, posts: usize) -> TanacodeApp {
                 edited_at: None,
                 deleted_at: None,
                 images: Vec::new(),
+                files: Vec::new(),
                 card: None,
                 quote: None,
             });

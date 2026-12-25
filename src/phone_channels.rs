@@ -378,24 +378,26 @@ impl TanacodeApp {
                 })
                 .collect();
         }
-        if !post.images.is_empty() {
-            item["files"] = self
-                .files_for_phone(&post.images)
-                .into_iter()
-                .zip(&post.images)
-                .map(|(file, stored)| {
-                    // 貼った画像と、スマホで開ける大きさの画像のファイル（写真など）は、その場に絵で出す。
-                    let image = !crate::post_file::is_file(stored)
-                        || self.attached(stored).info.is_some_and(|info| {
-                            info.kind == crate::post_file::Kind::Image
-                                && info.size <= crate::remote_contents::MAX_IMAGE_BYTES
-                        });
+        let files: Vec<channel::Attached> = post.attached().collect();
+        if !files.is_empty() {
+            item["files"] = files
+                .iter()
+                .map(|attached| {
+                    let file = self.file_for_phone(attached);
+                    let shown = self.shown(attached);
+                    // スマホで開ける大きさの画像は、その場に絵で出す（種類を調べない貼った画像と、確かめている間は `picture`）。
+                    let image = shown.info.map_or(shown.picture, |info| {
+                        info.kind == crate::post_file::Kind::Image
+                            && info.size <= crate::remote_contents::MAX_IMAGE_BYTES
+                    });
                     json!({
                         "path": file.path,
                         "name": file.name,
                         "note": file.note,
                         "image": image,
                         "video": file.video,
+                        "checking": shown.checking,
+                        "version": shown.version.map(|version| format!("{version:x}")),
                     })
                 })
                 .collect();
@@ -848,6 +850,7 @@ impl TanacodeApp {
                 parts: request.parts(),
                 parent: root.map(str::to_owned),
                 images: PostImages::Saved(placed.names),
+                files: Vec::new(),
                 quote: request.quote.clone(),
             },
             now,

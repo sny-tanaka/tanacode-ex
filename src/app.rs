@@ -13,7 +13,7 @@ use crate::virtual_rows::{self, VirtualRows};
 use crate::{
     ProviderKind,
     avatar::{self, Avatar},
-    channel::{self, Channel, Member, Post, PostQuote},
+    channel::{self, Attached, Channel, Member, Post, PostQuote},
     channel_memo, compact, context_window,
     db::{self, Db},
     dialog::{Confirm, ConfirmChoice, Dialog, DialogSize},
@@ -2712,8 +2712,8 @@ enum PostAction {
     Card { post: String, reply: CardReply },
     /// 投稿の画像を拡大の窓で開く（投稿の ID、絵で出す物の何枚目か）。
     OpenImage { post: String, image: usize },
-    /// 投稿のファイルのカードを押した（置き場の名前と、開くか保存するか）。
-    File { stored: String, click: FileClick },
+    /// 投稿のファイルのカードを押した（開くか保存するか）。
+    File { item: Attached, click: FileClick },
     /// 投稿に「後で見る」の印を付ける（`on` が偽なら外す）。
     Save { post: String, on: bool },
     /// 投稿を `at`（UNIX 秒）に知らせる（`None` なら知らせを取り消す）。
@@ -3368,7 +3368,7 @@ pub(crate) struct TanacodeApp {
     /// 投稿の画像を描く大きさに縮めて裏で読んだ絵（ファイルの名前ごと。`PostImages`）。
     post_image_files: std::cell::RefCell<conversation::PostImages>,
     /// 拡大の窓で見ている画像の、元の大きさの絵（ファイルの名前と、裏で読む絵。窓を閉じたら捨てる）。
-    viewing_image_file: Option<(String, crate::image_view::ImageFile)>,
+    viewing_image_file: Option<(Attached, crate::image_view::ImageFile)>,
     /// エクスプローラーの読んだ・直した印と、作ったときの鍵（エージェント・履歴の版・フォルダ）。鍵が変わったときだけ作り直す。
     explorer_marks: (Option<ExplorerMarksKey>, ExplorerMarks),
     /// エージェントが `send_file` で渡した画像の絵（絶対パスごと。`conversation::SentImages`）。
@@ -4529,7 +4529,8 @@ impl TanacodeApp {
     /// ファイルを読めるか確かめ、読めなければ「開けません」と知らせます（消えた・読めないファイルを、空のタブで
     /// 開かないため）。読めれば真。
     fn openable_or_warn(&mut self, path: &Path) -> bool {
-        match std::fs::File::open(path) {
+        // 名前付きパイプなど、ふつうに開くと戻らない物でも待たない。
+        match crate::post_file::open_file(path) {
             Ok(_) => true,
             Err(error) => {
                 self.notify_warning(
@@ -4652,17 +4653,11 @@ impl TanacodeApp {
     }
 
     /// 投稿に添えた画像の絵（描く大きさに縮めて、裏の糸で読む）。
-    fn post_image(&self, ui: &Ui, name: &str) -> conversation::PostImage {
-        let Some(dir) = self
-            .post_images_dir
-            .as_deref()
-            .filter(|_| crate::post_image::valid_name(name))
-        else {
+    fn post_image(&self, ui: &Ui, item: &Attached) -> conversation::PostImage {
+        let Some(path) = self.attached_path(item) else {
             return conversation::PostImage::Failed;
         };
-        self.post_image_files
-            .borrow_mut()
-            .get(ui, &dir.join(name), name)
+        self.post_image_files.borrow_mut().get(ui, &path, item)
     }
 
     /// 同梱と自作を合わせたスタンプ。
@@ -6410,6 +6405,7 @@ impl TanacodeApp {
                 quoted.text = part.chars().take(MAX_QUOTE_CHARS).collect();
                 // 添えた画像とファイルは、引用した所には入らない。
                 quoted.images.clear();
+                quoted.files.clear();
                 text.push_str(&self.post_for_agent(channel, &quoted));
                 if part.chars().count() > MAX_QUOTE_CHARS {
                     text.push_str(&format!("{}\n", self.l.t("quote_part_for_agent_cut")));
@@ -6503,10 +6499,14 @@ impl TanacodeApp {
         text.push('\n');
         text.push_str(&crate::handover::quoted(&post.text));
         // 添えたファイルの場所も出し、あとからスレッドを読んだエージェントも中身を読めるようにする。
-        let files = self.files_for_agent(&post.images);
-        if !files.is_empty() {
-            text.push_str(files.trim_start());
-            text.push('\n');
+        for files in [
+            self.files_for_agent(&post.images),
+            self.linked_for_agent(&post.files),
+        ] {
+            if !files.is_empty() {
+                text.push_str(files.trim_start());
+                text.push('\n');
+            }
         }
         text
     }
@@ -9325,7 +9325,7 @@ impl TanacodeApp {
             PostAction::OpenImage { post, image } => {
                 self.viewing_image = Some((self.channels[index].id.clone(), post, image));
             }
-            PostAction::File { stored, click } => self.attached_click(&stored, click),
+            PostAction::File { item, click } => self.attachment_click(&item, click),
             PostAction::Save { post, on } => {
                 let channel = self.channels[index].id.clone();
                 if on {
@@ -9416,24 +9416,17 @@ impl TanacodeApp {
 
     /// 拡大の窓に出す画像。元の画像をファイルから裏の糸で読み直し（投稿に出す絵は縮めてあるので）、読み終わるまでは
     /// 投稿に出す縮めた絵を使います。
-    fn viewer_image(&mut self, ui: &Ui, name: &str) -> conversation::PostImage {
-        let Some(path) = self
-            .post_images_dir
-            .as_deref()
-            .filter(|_| crate::post_image::valid_name(name))
-            .map(|dir| dir.join(name))
-        else {
+    fn viewer_image(&mut self, ui: &Ui, item: &Attached) -> conversation::PostImage {
+        let Some(path) = self.attached_path(item) else {
             return conversation::PostImage::Failed;
         };
         if self
             .viewing_image_file
             .as_ref()
-            .is_none_or(|(shown, _)| shown != name)
+            .is_none_or(|(shown, _)| shown != item)
         {
-            self.viewing_image_file = Some((
-                name.to_owned(),
-                crate::image_view::ImageFile::open_unlimited(&path),
-            ));
+            self.viewing_image_file =
+                Some((item.clone(), crate::image_view::ImageFile::open_unlimited()));
         }
         let Some((_, file)) = self.viewing_image_file.as_mut() else {
             return conversation::PostImage::Failed;
@@ -9453,7 +9446,7 @@ impl TanacodeApp {
                 conversation::PostImage::Ready(texture, size)
             }
             Some(None) => conversation::PostImage::Failed,
-            None => self.post_image(ui, name),
+            None => self.post_image(ui, item),
         }
     }
 
@@ -9472,9 +9465,9 @@ impl TanacodeApp {
             .find(|channel| channel.id == channel_id)
             .and_then(|channel| channel.find(&post_id))
             .filter(|post| !post.deleted())
-            .map(|post| post.images.clone())
+            .map(|post| post.attached().collect::<Vec<_>>())
             .unwrap_or_default();
-        images.retain(|name| self.attached(name).picture);
+        images.retain(|item| self.shown(item).picture);
         if images.is_empty() {
             self.viewing_image = None;
             return;
@@ -11899,11 +11892,13 @@ impl TanacodeApp {
             let code = post.text.trim_start().starts_with("```");
             return (code.then_some(Icon::Code), text);
         }
-        let files: Vec<&str> = post
-            .images
-            .iter()
-            .filter(|name| crate::post_file::is_file(name))
-            .map(|name| crate::post_file::display_name(name))
+        let files: Vec<String> = post
+            .attached()
+            .filter(|item| match item {
+                Attached::Stored(name) => crate::post_file::is_file(name),
+                Attached::Linked(_) => true,
+            })
+            .map(|item| item.name())
             .collect();
         match (inline_images(&post.images), files.is_empty()) {
             (0, true) => (None, String::new()),
@@ -12396,6 +12391,7 @@ impl TanacodeApp {
                 parts,
                 parent,
                 images: PostImages::Saved(placed.names),
+                files: Vec::new(),
                 quote,
             },
             now,
@@ -12556,6 +12552,7 @@ impl TanacodeApp {
                     parts,
                     parent,
                     images: PostImages::Saved(post.images),
+                    files: Vec::new(),
                     quote: post.quote,
                 },
                 now,
@@ -12612,6 +12609,7 @@ impl TanacodeApp {
                 text,
                 parent,
                 images: PostImages::New(Vec::new()),
+                files: Vec::new(),
                 quote: None,
             },
             now,
@@ -12633,6 +12631,7 @@ impl TanacodeApp {
             parts,
             parent,
             images,
+            files,
             quote,
         } = post;
         let mut quote =
@@ -12672,9 +12671,10 @@ impl TanacodeApp {
         self.channels[index].posts.update(
             |post| post.id == id,
             |post| {
-                let changed = post.images != saved;
+                let changed = post.images != saved || post.files != files;
                 if changed {
                     post.images = saved.clone();
+                    post.files = files.clone();
                 }
                 changed
             },
@@ -12705,7 +12705,7 @@ impl TanacodeApp {
                 })
                 .collect()
         };
-        let prompt = self.mention_prompt(index, &id, parent.as_deref(), &text, &saved);
+        let prompt = self.mention_prompt(index, &id, parent.as_deref(), &text, (&saved, &files));
         let head = format!("[{header}]\n");
         let delivery = Delivery {
             parts,
@@ -12834,7 +12834,7 @@ impl TanacodeApp {
         post: &str,
         parent: Option<&str>,
         text: &str,
-        images: &[String],
+        (images, files): (&[String], &[PathBuf]),
     ) -> String {
         let mut prompt = text.to_owned();
         let count = inline_images(images);
@@ -12847,6 +12847,7 @@ impl TanacodeApp {
             ));
         }
         prompt.push_str(&self.files_for_agent(images));
+        prompt.push_str(&self.linked_for_agent(files));
         // 返す場所をモデルに伝える。チャンネル直下の投稿には、その投稿のスレッドで返すよう案内する。
         let thread = parent.unwrap_or(post);
         prompt.push_str(&format!(
@@ -12914,7 +12915,7 @@ impl TanacodeApp {
             &post.id,
             post.parent.as_deref(),
             &post.text,
-            &post.images,
+            (&post.images, &post.files),
         );
         let quotes = post
             .quote
@@ -13462,9 +13463,10 @@ impl TanacodeApp {
         channel: &str,
         (thread, quote): (Option<String>, Option<String>),
         text: String,
-        images: Vec<crate::attachment::Image>,
+        attached: impl Into<AgentAttached>,
         now: f64,
     ) -> ToolResult {
+        let AgentAttached { images, files } = attached.into();
         let key = self.agents[index].key.clone();
         let target = match self.joined_channel(index, channel) {
             Ok(target) => target,
@@ -13488,7 +13490,7 @@ impl TanacodeApp {
         {
             return ToolResult::error(format!("{reason}投稿はしていません。"));
         }
-        let wanted = images.len();
+        let (wanted, linked) = (images.len(), files.len());
         let (id, mentions) = self.publish_with_images(
             target,
             Member::Agent(key),
@@ -13498,6 +13500,7 @@ impl TanacodeApp {
                 text,
                 parent: parent.clone(),
                 images: PostImages::New(images),
+                files,
                 quote,
             },
             now,
@@ -13537,8 +13540,13 @@ impl TanacodeApp {
                 format!("。画像は {wanted} 枚のうち {attached} 枚しか添付できませんでした")
             }
         };
+        let files = if linked == 0 {
+            String::new()
+        } else {
+            format!("。ファイル {linked} 件を添付しました")
+        };
         ToolResult::ok(format!(
-            "{place} に投稿しました。投稿の ID: {id}。送信先: {delivered}{images}"
+            "{place} に投稿しました。投稿の ID: {id}。送信先: {delivered}{images}{files}"
         ))
     }
 
@@ -16600,7 +16608,10 @@ impl TanacodeApp {
                             &request.channel,
                             (request.thread, request.quote),
                             request.text,
-                            request.images,
+                            AgentAttached {
+                                images: request.images,
+                                files: request.files,
+                            },
                             now,
                         );
                         let _ = request.answer.send(result);
@@ -19161,8 +19172,8 @@ impl TanacodeApp {
         let paint_stamp = |ui: &Ui, rect: Rect, stamp: &Stamp| self.paint_stamp(ui, rect, stamp);
         let avatar = |ui: &Ui, rect: Rect, member: &Member| self.paint_avatar(ui, rect, member);
         let name_of = |member: &Member| self.member_name(member);
-        let post_image = |ui: &Ui, name: &str| self.post_image(ui, name);
-        let attached = |name: &str| self.attached(name);
+        let post_image = |ui: &Ui, item: &Attached| self.post_image(ui, item);
+        let attached = |item: &Attached| self.shown(item);
         let card = |ui: &mut Ui, post: &Post| self.card_view(ui, post);
         let master = self.channels[index].master.clone();
         let tag = |member: &Member| self.author_tag(member, &master);
@@ -19204,6 +19215,8 @@ impl TanacodeApp {
         let mut open_add = false;
         let mut top_bottom = None;
         let mut post_scrolled = false;
+        // 動かし終えたか。終えるまでは、描くたびに狙い直す（途中で行の高さが変わっても、目的の投稿に着く）。
+        let mut arrived = true;
         let mut rows_settled = true;
         // 窓より前の空け場所が見えたか・見えている一番上の投稿・合わせ直す投稿を描いたか。
         let mut spacer_seen = false;
@@ -19268,6 +19281,7 @@ impl TanacodeApp {
                     .id_salt(("channel_posts", &channel.id))
                     .auto_shrink(false)
                     .stick_to_bottom(latest.sticks());
+                let area = latest.placed(area);
                 #[cfg(test)]
                 let area = match scroll_to {
                     Some(offset) => area.vertical_scroll_offset(offset),
@@ -19506,12 +19520,12 @@ impl TanacodeApp {
                                         // 線を描けたときだけ、一番下ではなく線の所を出す
                                         // （下に付いて追いかけるのをやめる）。
                                         latest.release(ui);
-                                        ui.scroll_to_rect(line_rect, Some(Align::TOP));
+                                        latest.aim(ui, line_rect, Align::TOP);
                                     }
                                     if target {
                                         // 受信箱から押した投稿まで送り、そこに留まる。
                                         latest.park(ui);
-                                        ui.scroll_to_rect(rect, Some(Align::Center));
+                                        latest.aim(ui, rect, Align::Center);
                                         post_scrolled = true;
                                     }
                                 }
@@ -19525,6 +19539,7 @@ impl TanacodeApp {
                     latest.scroll_if_asked(ui);
                 });
                 let count = channel_latest_count(channel);
+                arrived = latest.arrived(ui);
                 let shown = latest.show(ui, &output, count, |n| jump_to_latest_label(&self.l, n));
                 // 合わせる投稿をまだ描けていない（窓を広げて待っている）間は、一番下に見えても一番下としない
                 // （既読を進めない。戻る先へ合わせる前の、仮の位置なので）。
@@ -19603,11 +19618,12 @@ impl TanacodeApp {
         }
         // 送る先の上の行の高さを測り終えるまでは、次のフレームでも送り直す（見積もりの高さが測った高さに
         // 置き換わると、送る先の位置が動くため）。
-        if post_scrolled && rows_settled {
+        if post_scrolled && rows_settled && arrived {
             self.flash = self.scroll_to_post.take().map(|post| (post, now));
         }
         if scroll_line
             && rows_settled
+            && arrived
             && let Some(line) = &mut self.top_line
         {
             line.scroll = false;
@@ -19732,8 +19748,8 @@ impl TanacodeApp {
         let paint_stamp = |ui: &Ui, rect: Rect, stamp: &Stamp| self.paint_stamp(ui, rect, stamp);
         let avatar = |ui: &Ui, rect: Rect, member: &Member| self.paint_avatar(ui, rect, member);
         let name_of = |member: &Member| self.member_name(member);
-        let post_image = |ui: &Ui, name: &str| self.post_image(ui, name);
-        let attached = |name: &str| self.attached(name);
+        let post_image = |ui: &Ui, item: &Attached| self.post_image(ui, item);
+        let attached = |item: &Attached| self.shown(item);
         let card = |ui: &mut Ui, post: &Post| self.card_view(ui, post);
         let master = self.channels[index].master.clone();
         let tag = |member: &Member| self.author_tag(member, &master);
@@ -19774,6 +19790,8 @@ impl TanacodeApp {
         };
         let mut thread_bottom = None;
         let mut post_scrolled = false;
+        // 動かし終えたか。終えるまでは、描くたびに狙い直す（途中で行の高さが変わっても、目的の投稿に着く）。
+        let mut arrived = true;
         let mut root_scrolled = false;
         let mut rows_settled = true;
         let line_label = self.l.t("unread_line");
@@ -19786,7 +19804,8 @@ impl TanacodeApp {
                 if own_post {
                     latest.unpark(ui);
                 }
-                let output = egui::ScrollArea::vertical()
+                let output = latest
+                    .placed(egui::ScrollArea::vertical())
                     .id_salt(("thread_posts", root))
                     .auto_shrink(false)
                     .stick_to_bottom(latest.sticks())
@@ -19814,7 +19833,7 @@ impl TanacodeApp {
                                     if self.scroll_to_root {
                                         latest.park(ui);
                                         let rect = posted_rect(ui, top);
-                                        ui.scroll_to_rect(rect, Some(Align::TOP));
+                                        latest.aim(ui, rect, Align::TOP);
                                         root_scrolled = true;
                                     }
                                 }
@@ -19897,11 +19916,11 @@ impl TanacodeApp {
                                         {
                                             // 線を描けたときだけ、線の所を出す。
                                             latest.release(ui);
-                                            ui.scroll_to_rect(line_rect, Some(Align::TOP));
+                                            latest.aim(ui, line_rect, Align::TOP);
                                         }
                                         if target {
                                             latest.park(ui);
-                                            ui.scroll_to_rect(rect, Some(Align::Center));
+                                            latest.aim(ui, rect, Align::Center);
                                             post_scrolled = true;
                                         }
                                     }
@@ -19912,6 +19931,7 @@ impl TanacodeApp {
                             });
                         latest.scroll_if_asked(ui);
                     });
+                arrived = latest.arrived(ui);
                 let shown = latest.show(ui, &output, latest_count(channel.replies(root)), |n| {
                     jump_to_latest_label(&self.l, n)
                 });
@@ -19925,16 +19945,17 @@ impl TanacodeApp {
             self.read_bottom.thread = thread_bottom;
         }
         // 測り終えるまでは送り直す（`channel_view` と同じ）。
-        if post_scrolled && rows_settled {
+        if post_scrolled && rows_settled && arrived {
             self.flash = self.scroll_to_post.take().map(|post| (post, now));
         }
         if scroll_line
             && rows_settled
+            && arrived
             && let Some(line) = &mut self.thread_line
         {
             line.scroll = false;
         }
-        if root_scrolled {
+        if root_scrolled && arrived {
             self.scroll_to_root = false;
             self.flash = Some((root.to_owned(), now));
         }
@@ -32534,7 +32555,13 @@ fn post_row_key(
     });
     crate::virtual_rows::key((
         (&post.id, &post.text, post.edited_at, post.deleted_at),
-        (&reactions, &post.images, card, ends, &post.mentions),
+        (
+            &reactions,
+            (&post.images, &post.files),
+            card,
+            ends,
+            &post.mentions,
+        ),
         // 引用の箱の高さは列の幅だけで決まるので、元の投稿の中身は入れない（`quote::quote_box`）。
         (new_day, line, continued, thread, post.quote.is_some()),
         translation,
@@ -32966,7 +32993,8 @@ impl Agent {
             marks: &*item_marks,
             times: item_times.as_slice(),
         };
-        let output = egui::ScrollArea::vertical()
+        let output = latest
+            .placed(egui::ScrollArea::vertical())
             .id_salt(("conversation", *id))
             .auto_shrink(false)
             .stick_to_bottom(latest.sticks())
@@ -33134,8 +33162,9 @@ impl Agent {
                                 ChatItem::AttachedFiles(names) => {
                                     ui.spacing_mut().item_spacing.y = tokens::SP_8;
                                     for name in names {
+                                        let item = Attached::Stored(name.clone());
                                         if let Some(click) =
-                                            attach::file_card(ui, l, name, &attached(name))
+                                            attach::file_card(ui, l, &item, &attached(name))
                                         {
                                             clicked = Some(ConversationClick::AttachedFile(
                                                 name.clone(),
@@ -34163,7 +34192,26 @@ struct NewPost {
     /// スレッドの根の投稿の ID（チャンネル直下なら `None`）。
     parent: Option<String>,
     images: PostImages,
+    /// エージェントが付けたファイルの絶対パス（`Post::files`）。
+    files: Vec<PathBuf>,
     quote: Option<PostQuote>,
+}
+
+/// エージェントが投稿に付けた物。
+struct AgentAttached {
+    /// 内容を保存先にコピーし、メンションした相手のモデルにも見せる画像。
+    images: Vec<crate::attachment::Image>,
+    /// パスだけを持つファイル。
+    files: Vec<PathBuf>,
+}
+
+impl From<Vec<crate::attachment::Image>> for AgentAttached {
+    fn from(images: Vec<crate::attachment::Image>) -> Self {
+        Self {
+            images,
+            files: Vec::new(),
+        }
+    }
 }
 
 /// 投稿に添える画像。
@@ -34486,10 +34534,10 @@ struct PostsView<'a> {
     paint_stamp: &'a dyn Fn(&Ui, Rect, &Stamp),
     avatar: &'a dyn Fn(&Ui, Rect, &Member),
     name_of: &'a dyn Fn(&Member) -> String,
-    /// 投稿に添えた画像（置き場のファイルの名前）の絵（裏で読んでいる・読めないも返す）。
-    post_image: &'a dyn Fn(&Ui, &str) -> conversation::PostImage,
-    /// 投稿に添えた物（置き場のファイルの名前）を、絵で出すかカードで出すかと、カードの中身。
-    attached: &'a dyn Fn(&str) -> attach::Shown,
+    /// 投稿に添えた画像の絵（裏で読んでいる・読めないも返す）。
+    post_image: &'a dyn Fn(&Ui, &Attached) -> conversation::PostImage,
+    /// 投稿に添えた物を、絵で出すかカードで出すかと、カードの中身。
+    attached: &'a dyn Fn(&Attached) -> attach::Shown,
     /// 今の時刻（UNIX 秒）。今日の投稿は時刻だけ、ほかの日は日付も出します。
     now: u64,
     /// 直している投稿の ID。
@@ -54770,6 +54818,441 @@ mod tests {
         );
     }
 
+    /// エージェントが `files` を付けて投稿する。投稿の ID を返す。
+    fn post_with_files(app: &mut TanacodeApp, text: &str, files: &[PathBuf]) -> String {
+        let attached = AgentAttached {
+            images: Vec::new(),
+            files: files.to_vec(),
+        };
+        let result =
+            app.agent_post_quoting(0, "general", (None, None), text.to_owned(), attached, 0.0);
+        assert!(!result.is_error, "{}", result.content);
+        let count = format!("ファイル {} 件を添付しました", files.len());
+        assert!(result.content.contains(&count), "{}", result.content);
+        app.channels[0].posts.last().unwrap().id.clone()
+    }
+
+    #[test]
+    fn エージェントが投稿に付けたファイルは_パスだけを保存して相手に伝え_投稿を消しても元を残す() {
+        let dir = workspace();
+        let data = tempfile::tempdir().unwrap();
+        let mut app = open_store(dir.path(), data.path());
+        app.invite_new_agent(0, None, None);
+        app.agents[1].busy = true;
+        let (author, target) = (app.agents[0].key.clone(), app.agents[1].name.clone());
+        let video = dir.path().join("画面.mp4");
+        std::fs::write(&video, b"\0\0\0\x18ftypmp42secret").unwrap();
+        let line = serde_json::json!({ "path": video.to_string_lossy() }).to_string();
+        let id = post_with_files(
+            &mut app,
+            &format!("@{target} 見てください"),
+            std::slice::from_ref(&video),
+        );
+        // メンションした相手にはパスだけを伝える。
+        let delivery = app.agents[1].inbox.back().unwrap().clone();
+        assert!(delivery.prompt.contains(&line), "{}", delivery.prompt);
+        assert!(!delivery.prompt.contains("secret"));
+        assert!(delivery.images.is_empty());
+        let post = |app: &TanacodeApp| app.channels[0].find(&id).unwrap().clone();
+        let seen = |app: &TanacodeApp| app.post_for_agent(&app.channels[0], &post(app));
+        assert!(seen(&app).contains(&line));
+        // 引用した投稿と一緒に渡す。一部だけの引用には付けない。
+        let quoted = |app: &TanacodeApp, part| {
+            let quote = crate::handover::Quoted::new(id.clone(), false, 0).of_part(part);
+            let channel = app.channels[0].id.clone();
+            app.quote_for_agent(&channel, &quote).0
+        };
+        assert!(quoted(&app, None).contains(&line));
+        let text = post(&app).text;
+        let part = crate::part::Part::find(&text, "見て");
+        assert!(part.is_some());
+        assert!(!quoted(&app, part).contains(&line));
+        // もう一度依頼するときも伝える。
+        let member = app.agents[1].key.clone();
+        app.channels[0].posts.update(
+            |post| post.id == id,
+            |post| {
+                post.quiet.push(channel::EndMark {
+                    agent: member.clone(),
+                    end: channel::WorkEnd::Failed { at: 1 },
+                });
+                true
+            },
+        );
+        app.ask_again(0, &id, &member, 1.0);
+        assert_eq!(app.agents[1].inbox.len(), 2);
+        assert!(app.agents[1].inbox.back().unwrap().prompt.contains(&line));
+        // 編集しても、開き直しても残る。
+        let change = |app: &mut TanacodeApp, text: Option<&str>| {
+            let (answer, _wait) = oneshot::channel();
+            let request = runtime::ChangeRequest {
+                channel: "general".to_owned(),
+                post: id.clone(),
+                text: text.map(str::to_owned),
+                answer,
+            };
+            // 開き直すとエージェントの並びは変わることがあるので、書き手は ID で探す。
+            let index = app.agent_index(&author).unwrap();
+            let result = app.agent_change(index, &request);
+            assert!(!result.is_error, "{}", result.content);
+        };
+        change(&mut app, Some("直しました"));
+        assert_eq!(post(&app).files, std::slice::from_ref(&video));
+        drop(app);
+        let mut app = open_store(dir.path(), data.path());
+        assert_eq!(post(&app).files, std::slice::from_ref(&video));
+        // 投稿を消すと相手には見えなくなり、元のファイルは残る。
+        change(&mut app, None);
+        assert!(!seen(&app).contains("画面.mp4"));
+        assert!(video.is_file());
+        let copies = crate::post_image::dir_in(data.path());
+        assert!(std::fs::read_dir(copies).map_or(true, |list| list.count() == 0));
+    }
+
+    #[test]
+    fn 投稿に付いたファイルを押すと_エディタか既定のアプリで開き_動く物は_finder_で見せる() {
+        let dir = workspace();
+        let mut app = ollama_app(dir.path());
+        app.select_channel(0);
+        let path = |name: &str| dir.path().join(name);
+        let mp4 = b"\0\0\0\x18ftypmp42rest";
+        std::fs::write(path("まとめ.md"), "# 結果\n").unwrap();
+        std::fs::write(path("画面.mp4"), mp4).unwrap();
+        std::fs::write(path("動く.command"), mp4).unwrap();
+        std::fs::write(path("リンク.mp4"), "").unwrap();
+        std::fs::remove_file(path("リンク.mp4")).unwrap();
+        std::os::unix::fs::symlink(path("動く.command"), path("リンク.mp4")).unwrap();
+        image::RgbImage::new(20, 10).save(path("表.png")).unwrap();
+        let names = [
+            "まとめ.md",
+            "画面.mp4",
+            "動く.command",
+            "リンク.mp4",
+            "表.png",
+            "無い.md",
+        ];
+        post_with_files(&mut app, "できました", &names.map(path));
+        crate::explorer::take_revealed();
+        crate::explorer::take_opened();
+        let l = app.l.clone();
+        let label = |key: &str, name: &str| l.t(key).replace("{name}", name);
+        let mut harness = harness(app);
+        settle_paths(&mut harness);
+        harness.get_by_label(&label("attached_missing_name", "無い.md"));
+        // 元の場所にあるので、保存のボタンは出さない。
+        assert!(
+            harness
+                .query_by_label(&label("attached_save", "画面.mp4"))
+                .is_none()
+        );
+        // 描くだけなら、もうディスクを確かめない。
+        let checked = harness.state().post_files.borrow().checked;
+        assert_eq!(checked, names.len());
+        harness.run_steps(5);
+        assert_eq!(harness.state().post_files.borrow().checked, checked);
+
+        let mut press = |key: &str, name: &str| {
+            harness.get_by_label(&label(key, name)).click();
+            harness.run_steps(3);
+            let opened = crate::explorer::take_opened();
+            let revealed = crate::explorer::take_revealed();
+            (
+                opened,
+                revealed
+                    .into_iter()
+                    .map(|(path, _)| path)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let real = std::fs::canonicalize(path("画面.mp4")).unwrap();
+        assert_eq!(press("attached_open", "画面.mp4"), (vec![real], vec![]));
+        for name in ["動く.command", "リンク.mp4"] {
+            assert_eq!(press("attached_open", name), (vec![], vec![path(name)]));
+        }
+        assert_eq!(press("attached_open", "まとめ.md"), (vec![], vec![]));
+        assert_eq!(press("post_image_open", "表.png"), (vec![], vec![]));
+        assert!(harness.state().viewing_image.is_some());
+        harness.state_mut().viewing_image = None;
+        assert_eq!(
+            harness.state().editor.active_path(),
+            Some(path("まとめ.md").as_path())
+        );
+        // 出したあとに消えたファイルは、開かずに見つからないと出す。
+        std::fs::remove_file(path("画面.mp4")).unwrap();
+        harness.run_steps(2);
+        harness
+            .get_by_label(&label("attached_open", "画面.mp4"))
+            .click();
+        settle_paths(&mut harness);
+        assert!(crate::explorer::take_opened().is_empty());
+        harness.get_by_label(&label("attached_missing_name", "画面.mp4"));
+    }
+
+    #[test]
+    fn スレッドの狭い列でも_付いた画像とカードは列からはみ出さない() {
+        let dir = workspace();
+        let mut app = ollama_app(dir.path());
+        app.select_channel(0);
+        let path = |name: &str| dir.path().join(name);
+        image::RgbImage::new(640, 400).save(path("表.png")).unwrap();
+        std::fs::write(path("まとめ.md"), "# 結果\n").unwrap();
+        let (root, _) = app.publish(0, Member::User, "見て".to_owned(), None, 0.0);
+        let id = post_with_files(&mut app, "できました", &["表.png", "まとめ.md"].map(path));
+        app.channels[0].posts.update(
+            |post| post.id == id,
+            |post| {
+                post.parent = Some(root.clone());
+                true
+            },
+        );
+        app.open_thread(root);
+        let l = app.l.clone();
+        let mut harness = harness_sized(app, egui::vec2(1100.0, 900.0));
+        settle_paths(&mut harness);
+        let ready = |app: &TanacodeApp| app.post_image_files.borrow().len() == 1;
+        assert!(ready(harness.state()));
+        for _ in 0..20 {
+            harness.step();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // スレッドの見出しの「閉じる」は、列の右端の内側にある。
+        let edge = harness.get_by_label(&l.t("close_thread")).rect().right();
+        for (key, name) in [
+            ("post_image_open", "表.png"),
+            ("attached_open", "まとめ.md"),
+        ] {
+            let rect = harness
+                .get_by_label(&l.t(key).replace("{name}", name))
+                .rect();
+            assert!(
+                rect.width() > 100.0 && rect.right() <= edge + 1.0,
+                "{name}: {rect:?} {edge}"
+            );
+        }
+    }
+
+    type Screen = Harness<'static, TanacodeApp>;
+
+    /// 縦長の画像を付けた投稿と、その下に `memos` 件の短い投稿があるチャンネル。画像の縦横は、`learn_size` で教えるまで
+    /// 分からないままにする。
+    fn tall_image_channel(dir: &std::path::Path, memos: usize) -> Screen {
+        let mut app = ollama_app(dir);
+        app.select_channel(0);
+        app.post_image_files.get_mut().held = true;
+        let path = dir.join("縦長.png");
+        image::RgbImage::new(100, 240).save(&path).unwrap();
+        post_with_files(&mut app, "できました", &[path]);
+        for n in 0..memos {
+            app.publish(0, Member::User, format!("メモ{n}番"), None, 0.0);
+        }
+        let mut harness = harness(app);
+        settle_paths(&mut harness);
+        harness.run_steps(5);
+        harness
+    }
+
+    /// 次のフレームで、画像の縦横が分かるようにする（場所の高さが 128 から 240 に変わる）。
+    fn learn_size(harness: &mut Screen) {
+        let app = harness.state_mut();
+        let item = app.channels[0]
+            .posts
+            .iter()
+            .find_map(|post| post.attached().next());
+        let images = app.post_image_files.get_mut();
+        images.remember(&item.unwrap(), Vec2::new(100.0, 240.0));
+    }
+
+    fn memo_top(harness: &Screen, n: usize) -> f32 {
+        harness.get_by_label(&format!("メモ{n}番")).rect().top()
+    }
+
+    fn rows_height(harness: &Screen) -> f32 {
+        let list = virtual_rows::List::Channel(harness.state().channels[0].id.clone());
+        harness.state().row_heights.total(&list)
+    }
+
+    fn aim_memo(harness: &mut Screen, n: usize) {
+        let app = harness.state_mut();
+        let text = format!("メモ{n}番");
+        let post = app.channels[0].posts.iter().find(|post| post.text == text);
+        app.scroll_to_post = Some(post.unwrap().id.clone());
+    }
+
+    /// 投稿まで移って留まる。画像はすぐ上の、見えない所に描かれる。
+    fn move_to_memo(harness: &mut Screen, n: usize) {
+        aim_memo(harness, n);
+        harness.run_steps(20);
+        assert!(harness.state().scroll_to_post.is_none());
+    }
+
+    #[test]
+    fn 見えている所より上の画像の縦横が分かっても_読んでいる位置は動かない() {
+        let dir = workspace();
+        let mut harness = tall_image_channel(dir.path(), 60);
+        move_to_memo(&mut harness, 20);
+        let (before, height) = (memo_top(&harness, 20), rows_height(&harness));
+        learn_size(&mut harness);
+        harness.run_steps(3);
+        assert!(rows_height(&harness) > height + 100.0);
+        let after = memo_top(&harness, 20);
+        assert!((after - before).abs() < 1.0, "{before} {after}");
+    }
+
+    #[test]
+    fn ホイールで動かしている間に縦横が分かっても_回した分だけ動く() {
+        // 回している途中で縦横が分かったときと、分からないままのときで、動いた量を比べる。
+        let moved = |learn: bool| {
+            let dir = workspace();
+            let mut harness = tall_image_channel(dir.path(), 60);
+            move_to_memo(&mut harness, 20);
+            let (before, height) = (memo_top(&harness, 20), rows_height(&harness));
+            harness.hover_at(harness.get_by_label("メモ20番").rect().center());
+            for step in 0..6 {
+                harness.event(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, 5.0),
+                    modifiers: egui::Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
+                });
+                if learn && step == 3 {
+                    learn_size(&mut harness);
+                }
+                harness.step();
+            }
+            harness.run_steps(10);
+            assert_eq!(rows_height(&harness) > height + 100.0, learn);
+            memo_top(&harness, 20) - before
+        };
+        let (plain, learned) = (moved(false), moved(true));
+        assert!(plain > 10.0, "{plain}");
+        assert!((plain - learned).abs() < 1.0, "{plain} {learned}");
+    }
+
+    #[test]
+    fn 投稿へ移る途中で縦横が分かっても_目的の投稿に着く() {
+        let landed = |learn: bool| {
+            let dir = workspace();
+            let mut harness = tall_image_channel(dir.path(), 60);
+            move_to_memo(&mut harness, 15);
+            let height = rows_height(&harness);
+            // テストの画面では切ってある、移るときの動きを付ける。
+            harness.ctx.all_styles_mut(|style| {
+                style.scroll_animation = egui::style::ScrollAnimation::default();
+            });
+            aim_memo(&mut harness, 30);
+            harness.step();
+            assert!(harness.state().scroll_to_post.is_some(), "まだ着いていない");
+            if learn {
+                learn_size(&mut harness);
+            }
+            harness.run_steps(20);
+            assert!(harness.state().scroll_to_post.is_none());
+            assert_eq!(rows_height(&harness) > height + 100.0, learn);
+            memo_top(&harness, 30)
+        };
+        let (plain, learned) = (landed(false), landed(true));
+        assert!((plain - learned).abs() < 1.0, "{plain} {learned}");
+    }
+
+    #[test]
+    fn 一番下を追いかけている間に縦横が分かっても_一番下のまま() {
+        let dir = workspace();
+        let mut harness = tall_image_channel(dir.path(), 35);
+        let (before, height) = (memo_top(&harness, 34), rows_height(&harness));
+        learn_size(&mut harness);
+        harness.run_steps(5);
+        assert!(rows_height(&harness) > height + 100.0);
+        let after = memo_top(&harness, 34);
+        assert!((after - before).abs() < 1.0, "{before} {after}");
+        assert!(matches!(harness.state().read_bottom.top, Some((_, true))));
+    }
+
+    #[test]
+    fn 名前付きパイプは_待たずに開けないと知らせる() {
+        let dir = workspace();
+        let mut app = ollama_app(dir.path());
+        let pipe = dir.path().join("a.md");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        // 書く側も開いておく。`File::open` に戻すと、テストが固まらずに「開ける」と答えて落ちる。
+        let _both = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&pipe)
+            .unwrap();
+        assert!(!app.openable_or_warn(&pipe));
+        app.attachment_click(&Attached::Linked(pipe), FileClick::Open);
+        assert!(app.editor.active_path().is_none());
+    }
+
+    #[test]
+    fn スマホの投稿にも付いたファイルを出し_画像と動画と見つからない物を分ける() {
+        let dir = workspace();
+        let mut app = ollama_app(dir.path());
+        app.select_channel(0);
+        let path = |name: &str| dir.path().join(name);
+        std::fs::write(path("画面.mp4"), b"\0\0\0\x18ftypmp42rest").unwrap();
+        image::RgbImage::new(20, 10).save(path("表.png")).unwrap();
+        std::fs::write(path("まとめ.md"), "# 結果\n").unwrap();
+        let names = ["画面.mp4", "表.png", "まとめ.md", "無い.md"];
+        post_with_files(&mut app, "できました", &names.map(path));
+        let place = crate::remote_app::PhonePlace::Channel(app.channels[0].id.clone());
+        let missing = app.l.t("attached_missing");
+        let shown = |app: &TanacodeApp| -> Vec<serde_json::Value> {
+            let shown = app.phone_place(&place).unwrap();
+            let item = shown.items.last().unwrap();
+            let item: serde_json::Value = serde_json::from_str(item).unwrap();
+            item["files"].as_array().unwrap().clone()
+        };
+        // 確かめ終わるまでは「見つかりません」と出さない。
+        assert!(shown(&app).iter().all(|file| file["note"] == ""));
+        let ctx = app.ctx.clone();
+        let limit = std::time::Instant::now() + crate::test_wait::LIMIT;
+        while {
+            app.post_files.get_mut().poll(&ctx, || None);
+            !app.post_files.borrow().idle()
+        } {
+            assert!(std::time::Instant::now() < limit);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let files = shown(&app);
+        for (file, name) in files.iter().zip(names) {
+            assert_eq!(file["name"], name);
+            assert_eq!(file["path"], path(name).display().to_string());
+            assert_eq!(file["image"], name == "表.png");
+            assert_eq!(file["video"], name == "画面.mp4");
+            assert_eq!(
+                file["note"] == missing.as_str(),
+                name == "無い.md",
+                "{file}"
+            );
+        }
+        // 同じ名前で撮り直した画像は、違う値を付けて送る。あとからできた画像も出す。
+        let settle = |app: &mut TanacodeApp| {
+            app.post_files.get_mut().refresh();
+            shown(app);
+            crate::test_wait::until("ファイルの確認", || {
+                app.post_files.get_mut().poll(&ctx, || None);
+                app.post_files.borrow().idle()
+            });
+            shown(app)
+        };
+        let same = settle(&mut app);
+        assert!(files[1]["version"].is_string());
+        assert_eq!(same, files);
+        image::RgbImage::new(40, 30).save(path("表.png")).unwrap();
+        let again = settle(&mut app);
+        assert_ne!(again[1]["version"], files[1]["version"]);
+        assert_eq!(again[2], files[2]);
+        std::fs::remove_file(path("表.png")).unwrap();
+        assert_eq!(settle(&mut app)[1]["image"], false);
+        image::RgbImage::new(20, 10).save(path("表.png")).unwrap();
+        let back = settle(&mut app);
+        assert_eq!(back[1]["image"], true);
+        assert!(back[1]["version"].is_string());
+    }
+
     #[test]
     fn ファイルのカードを押すと_読める物はエディタで開き_ほかは_finder_で見せる() {
         let dir = workspace();
@@ -59946,6 +60429,7 @@ mod tests {
                 edited_at: None,
                 deleted_at: [8, 12, 13, 21].contains(&n).then_some(2_000),
                 images: Vec::new(),
+                files: Vec::new(),
                 card: None,
                 // 直下の投稿が、前の直下の投稿（消した物もある）を引用した物を混ぜる。
                 quote: (n % 4 == 2 && n > 4).then(|| PostQuote::whole(format!("p-{}", n - 2))),
@@ -62424,6 +62908,7 @@ mod tests {
                 edited_at: None,
                 deleted_at: None,
                 images: Vec::new(),
+                files: Vec::new(),
                 card: None,
                 quote: None,
             });
@@ -63743,6 +64228,7 @@ mod tests {
             edited_at: None,
             deleted_at: None,
             images: Vec::new(),
+            files: Vec::new(),
             card: None,
             quote: None,
         };
@@ -67519,6 +68005,7 @@ mod tests {
                 text: String::new(),
                 parent: None,
                 images: PostImages::Saved(vec!["shot.png".to_owned()]),
+                files: Vec::new(),
                 quote: None,
             },
             0.0,
@@ -68541,6 +69028,7 @@ mod tests {
                     text: format!("{lead}\n青にして"),
                     parent: None,
                     images: PostImages::New(images),
+                    files: Vec::new(),
                     quote: None,
                 },
                 0.0,

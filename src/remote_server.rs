@@ -7719,6 +7719,34 @@ mod tests {
     }
 
     #[test]
+    fn スマホの投稿に付いたファイルは_画像を拡大し_動画を再生し_開けない物は理由を出す() {
+        assert_eq!(
+            run_scene("post_files"),
+            json!({
+                "rows": [1, ["b.mp4", "c.md", "d.md"]],
+                "picture": [true, [["channel:c1", "/x/a.png"]]],
+                "video": [true, [["channel:c1", "/x/b.mp4"]]],
+                "missing": ["#a=channel%3Ac1&f=%2Fx%2Fd.md", "/x/d.md"],
+                "reason": true,
+            })
+        );
+    }
+
+    #[test]
+    fn スマホの画像は_中身が変わったら覚えた物を使わず読み直す() {
+        assert_eq!(
+            run_scene("picture_versions"),
+            json!([
+                ["data:image/png;base64,AAAA", false, 1],
+                ["", false, 1],
+                ["data:image/png;base64,BBBB", false, 2],
+                ["", true, 3],
+                ["", false, 3],
+            ])
+        );
+    }
+
+    #[test]
     fn スマホの動画は_押すまで頼まず_途切れたら続きから開き直し_閉じたら読み込みをやめる() {
         let asked = json!(["a1", "/x/a.mp4"]);
         assert_eq!(

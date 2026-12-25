@@ -401,6 +401,8 @@
   "compact_started_auto": "コンテキストが {n}% に達したため最適化圧縮を開始しました。作業の続きに必要な内容をエージェントがメモに書き出しています。",
   "compact_not_used": "メモが更新されなかったため、最適化圧縮を中止しました（会話はそのまま残っています）。",
   "compact_resumed": "会話を消去し、メモから再開しました（約 {before} → {after} トークン）。",
+  "compact_resumed_overflow": "コンテキストの上限を超えたため、会話を消去してメモから再開しました（約 {before} → {after} トークン）。",
+  "compact_failed_notice": "@{name} の会話を圧縮できませんでした",
   "compact_skipped": "メモの最終更新ができなかったためメモは以前のままです。",
   "compact_failed": "最適化圧縮に失敗しました（会話はそのまま残っています）: {error}",
   "compact_reset_offer": "圧縮に失敗",

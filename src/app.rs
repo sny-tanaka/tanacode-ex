@@ -1223,6 +1223,8 @@ struct Agent {
     reset_offer: bool,
     /// 自動の最適化圧縮が続けて失敗したときに空ける間。
     compact_retry: compact::AutoRetry,
+    /// このターンで、ユーザーがボタンで始めた最適化圧縮が失敗した（終わりに知らせる）。
+    compact_failed: bool,
     /// 今の（終わっていれば最後の）作業の印。始めるたびに替える（スマホからの中断が、押したときの作業だけに効くように）。
     run_id: String,
     /// 今の作業を、人が入力欄から中断した（`stop_from_composer`）。次の作業が始まったら `follows_stop` に移す。
@@ -1446,6 +1448,7 @@ impl Agent {
             resume_offer: false,
             reset_offer: false,
             compact_retry: Default::default(),
+            compact_failed: false,
             run_item: None,
             lowered_item: None,
             unread: false,
@@ -2156,6 +2159,7 @@ impl Agent {
                     compact::Event::NotUsed => (l.t("compact_not_used"), NoticeKind::Error),
                     compact::Event::Failed { error, offer } => {
                         self.reset_offer = offer;
+                        self.compact_failed = self.turn == TurnKind::Compact;
                         (
                             l.t("compact_failed").replace("{error}", &error),
                             NoticeKind::Error,
@@ -2165,12 +2169,17 @@ impl Agent {
                         before,
                         after,
                         skipped,
+                        overflow,
                     } => {
                         let mut text = l
-                            .t("compact_resumed")
+                            .t(if overflow {
+                                "compact_resumed_overflow"
+                            } else {
+                                "compact_resumed"
+                            })
                             .replace("{before}", &short_tokens(before))
                             .replace("{after}", &short_tokens(after));
-                        if skipped {
+                        if skipped && !overflow {
                             text.push(' ');
                             text.push_str(&l.t("compact_skipped"));
                         }
@@ -12878,6 +12887,10 @@ impl TanacodeApp {
             }
             return;
         }
+        if self.agents[index].compact_failed {
+            self.tell_compact_failure(index);
+            return;
+        }
         let agent = &self.agents[index];
         // MCP のログインとキーのカードは会話にだけ出て、出たときには知らせない。チャンネルの作業でも、カードがまだ残っていれば
         // 待っていることを知らせる（このターンで人にメンションしていれば、その知らせに重ねない）。
@@ -12899,6 +12912,20 @@ impl TanacodeApp {
         self.refresh_schedule_cache();
         if self.settings.plain_notices && !self.scheduled_ahead(index, &[By::Agent]) {
             self.notify_agent(index, self.l.t("notify_finished"));
+        }
+    }
+
+    /// ユーザーがボタンで始めた圧縮の失敗を、その会話を見ていないときに右下へ 1 回知らせます（ほかのアプリを見ていれば OS の
+    /// 通知とプッシュ）。
+    fn tell_compact_failure(&mut self, index: usize) {
+        let text = self
+            .l
+            .t("compact_failed_notice")
+            .replace("{name}", &self.agents[index].name);
+        if !self.window_focused {
+            self.notify_agent(index, text);
+        } else if self.view != View::Agent(index) {
+            self.toasts.error(text);
         }
     }
 
@@ -15005,6 +15032,7 @@ impl TanacodeApp {
         // （先に始まったメンションなどで、答える前に消さない。人が答えた・送ったときは、始める前に消してある）。
         agent.resume_offer &= agent.inbox.iter().any(|queued| queued.typed().is_some());
         agent.reset_offer = false;
+        agent.compact_failed = false;
         agent.report = None;
         agent.origin_post = None;
         agent.limit_resume = None;
@@ -15946,7 +15974,10 @@ impl TanacodeApp {
                     files_changed = true;
                     // チャンネルの作業の結果はスレッドに出るので、会話を読む必要があるのは、1 対 1 の作業と失敗だけ。
                     agent.unread = visible != Some(index)
-                        && (agent.unread || agent.ends_for_user() || ended == Some(false));
+                        && (agent.unread
+                            || agent.ends_for_user()
+                            || agent.compact_failed
+                            || ended == Some(false));
                     agent.updated_at = store::now_secs();
                     self.save_agent(index);
                     if self.agents[index].replies_as_post {
@@ -40464,6 +40495,7 @@ mod tests {
         let channel = app.channels[0].name.clone();
         let thread = Some(root.clone());
         app.agent_post(1, &channel, thread, "直しました".to_owned(), vec![], 1.0);
+        app.toasts = Toasts::default();
         app.notices.clear();
         app.os_notices.clear();
         app.push_notices.clear();
@@ -40487,6 +40519,8 @@ mod tests {
         assert!(app.notices.is_empty());
         assert_eq!(app.os_notices, []);
         assert!(app.push_notices.is_empty());
+        assert!(!app.agents[1].unread);
+        assert!(app.toasts.texts().is_empty(), "{:?}", app.toasts.texts());
         // 失敗したことは、エージェントの会話の行に残る。
         assert!(app.agents[1].items.iter().any(
             |item| matches!(item, ChatItem::Notice { text, .. } if text.contains("HTTP 503"))
@@ -61804,6 +61838,7 @@ mod tests {
             id: "old".to_owned(),
             workspace: dir.path().to_path_buf(),
             history_len: 0,
+            wrap_up_left: false,
         });
         app.set_agent_connection(2, Some(("claude".to_owned(), "sonnet".to_owned())));
         assert_eq!(app.agents[2].provider_session, None);
@@ -66600,6 +66635,39 @@ mod tests {
     }
 
     #[test]
+    fn ボタンで始めた圧縮の失敗だけ_見ていないエージェントを未読にして_1_回知らせる() {
+        // ターンの種類・見ている会話・ウィンドウが手前か・未読・右下の知らせ・OS の通知。
+        for (turn, viewing, focused, unread, toasts, notices) in [
+            (TurnKind::Compact, false, true, true, 1, 0),
+            (TurnKind::Compact, false, false, true, 0, 1),
+            (TurnKind::Compact, true, true, false, 0, 0),
+        ] {
+            let dir = workspace();
+            let mut app = ollama_app(dir.path());
+            app.window_focused = focused;
+            if viewing {
+                app.select_agent(0);
+            } else {
+                app.select_channel(0);
+            }
+            app.agents[0].busy = true;
+            app.agents[0].turn = turn;
+            app.toasts = Toasts::default();
+            let failed = compact::Event::Failed {
+                error: "x".to_owned(),
+                offer: true,
+            };
+            let tx = app.agents[0].tx.clone();
+            tx.send(UiEvent::Compact(failed)).unwrap();
+            tx.send(UiEvent::Finished).unwrap();
+            app.handle_events(1.0);
+            assert_eq!(app.agents[0].unread, unread);
+            assert_eq!(app.toasts.texts().len(), toasts);
+            assert_eq!(app.os_notices.len(), notices);
+        }
+    }
+
+    #[test]
     fn 会話を消去する確認は_作業が始まるかほかの画面に移ると閉じ_帯は次の依頼で消える() {
         type Leave = fn(&mut TanacodeApp);
         let leaves: [(&str, Leave); 3] = [
@@ -66968,6 +67036,7 @@ mod tests {
             id: "recorded".to_owned(),
             workspace: work.clone(),
             history_len: 1,
+            wrap_up_left: false,
         });
         app.save_agent(0);
         app.agents[0].provider_session = None;

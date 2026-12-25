@@ -169,6 +169,8 @@ pub(crate) struct ProviderSession {
     pub workspace: PathBuf,
     /// Provider 側の会話が取り込み済みの `Message` の件数。こちらの会話がこれより進んでいたら再開しません。
     pub history_len: usize,
+    /// 取りやめた最適化圧縮の仕上げの依頼が、Provider 側の会話に残っている。次の依頼で、無効になったと伝えます。
+    pub wrap_up_left: bool,
 }
 
 /// Runtime から画面へ送る出来事。
@@ -811,7 +813,10 @@ pub(crate) async fn run_session(
                 && session.workspace == env.workspace
                 && session.history_len == history.len()
         })
-        .map(|session| session.id);
+        .map(|session| {
+            env.handover.set_wrap_up_left(session.wrap_up_left);
+            session.id
+        });
     // 親と子のエージェントのツールを、同じ見張りで数える。
     env.boundary = Boundary::watching(Some(cancel.clone()));
     let boundary = env.boundary.clone();
@@ -915,6 +920,7 @@ pub(crate) async fn run_session(
                 id,
                 workspace: env.workspace.clone(),
                 history_len: history.len(),
+                wrap_up_left: env.handover.wrap_up_left(),
             });
             (UiEvent::Finished, session)
         }
@@ -980,6 +986,7 @@ fn kept_session(
             id,
             workspace: env.workspace.clone(),
             history_len: history.len(),
+            wrap_up_left: env.handover.wrap_up_left(),
         })
 }
 
@@ -1002,7 +1009,14 @@ async fn drive(
             return Ok(());
         }
         Request::Reset => {
-            resume_from_memo(env, history, session_id, Trigger::Manual, None, true)?;
+            resume_from_memo(
+                env,
+                history,
+                session_id,
+                Trigger::Manual,
+                None,
+                WrapUp::Failed,
+            )?;
             run_agent(env, connection, model, history, &[], Some(session_id)).await?;
             return Ok(());
         }
@@ -1146,6 +1160,8 @@ async fn drive(
         Some(name) => Message::Skill { name, prompt },
         None => Message::User(prompt),
     });
+    let asked = history.len() - 1;
+    let request = history[asked].user_text().unwrap_or_default().to_owned();
     // 依頼を会話に残した。ここからは、区切りで止めてよい。
     drop(starting);
     // 入れてあるプラグインの monitor を始める（この起動の間に 1 回。`/名前` で呼んだスキルで始める物も）。
@@ -1159,9 +1175,19 @@ async fn drive(
     }
     // 自動の圧縮は、1 つの依頼の間に何度でも行う。ただし、切り替えた直後でもまだ大きいなら、それ以上は行わない。
     let mut auto = true;
+    let mut overflowed = false;
     loop {
         let result = run_agent(env, connection, model, history, &images, Some(session_id)).await;
         let paused = matches!(&result, Err(error) if error.is::<crate::compact::Paused>());
+        if let Err(error) = &result
+            && !overflowed
+            && provider::cause_of(error) == Cause::ContextFull
+            && resume_after_overflow(env, history, session_id, (asked, &request))?
+        {
+            // 仕上げを待たずに再開した。それでも超過するなら、依頼の失敗にする。
+            overflowed = true;
+            continue;
+        }
         if !paused {
             result?;
         }
@@ -1293,6 +1319,9 @@ async fn optimized_compact(
         .tx
         .send(UiEvent::Compact(CompactEvent::Started(trigger)));
     let revision = store.revision();
+    let session = session_id.clone();
+    // 前に取りやめたと伝える文は、新しい仕上げの依頼と食い違うので添えない。
+    env.handover.set_wrap_up_left(false);
     let length = history.len();
     history.push(Message::User(crate::compact::handoff_text(
         trigger,
@@ -1311,11 +1340,12 @@ async fn optimized_compact(
         Err(error) if provider::cause_of(&error) == Cause::ContextFull => true,
         // ほかの失敗では会話を捨てず、仕上げのやり取りだけを外す。
         Err(error) => {
-            compact.retry.failed();
+            let failures = compact.retry.failed();
+            // Provider 側の会話は、結果の無いツールの呼び出しが残っていなければ、そのまま続ける（コピーから始めると、長い会話の
+            // 古い分が渡らない）。残っている仕上げの依頼は、次の依頼で無効と伝える。
+            *session_id = session.filter(|_| !unanswered_tool_use(&history[length..]));
+            env.handover.set_wrap_up_left(session_id.is_some());
             history.truncate(length);
-            // Provider 側の会話には仕上げの依頼（作業を続けずにメモだけを書く）が残っているので続けず、次の依頼は会話の
-            // コピーから始める。
-            *session_id = None;
             if trigger.mid_turn() {
                 return Err(error);
             }
@@ -1323,14 +1353,16 @@ async fn optimized_compact(
             // （`AutoRetry`）。
             let _ = env.tx.send(UiEvent::Compact(CompactEvent::Failed {
                 error: error.to_string(),
+                // 一時的に見える失敗でも、続くなら抜け出せるようにする。
                 offer: trigger == Trigger::Manual
-                    && !provider::cause_of(&error).outside_conversation(),
+                    && (failures > 1 || !provider::cause_of(&error).outside_conversation()),
             }));
             return Ok(false);
         }
     };
-    compact.retry.succeeded();
     if !skipped && store.revision() == revision {
+        compact.retry.failed();
+        env.handover.set_wrap_up_left(session_id.is_some());
         let _ = env.tx.send(UiEvent::Compact(CompactEvent::NotUsed));
         return Ok(false);
     }
@@ -1338,7 +1370,12 @@ async fn optimized_compact(
     let stopped = trigger
         .mid_turn()
         .then(|| crate::compact::stopped_at(&history[..length]));
-    resume_from_memo(env, history, session_id, trigger, stopped, skipped)?;
+    let why = if skipped {
+        WrapUp::Failed
+    } else {
+        WrapUp::Done
+    };
+    resume_from_memo(env, history, session_id, trigger, stopped, why)?;
     if trigger == Trigger::Manual {
         run_agent(env, connection, model, history, &[], Some(session_id)).await?;
     }
@@ -1355,16 +1392,62 @@ fn compaction(
     }
 }
 
-/// 会話を、メモから作った再開の文 1 つに置き換えます。`skipped` は、メモの最終更新ができていないか。
+/// 依頼がコンテキストの超過で断られた会話を、仕上げをせずにメモから再開します。依頼（会話の中の位置と文）は、再開の文の後ろに
+/// そのまま添えます。再開しなければ `false`（メモが無い・自動の圧縮を切っている・依頼の文そのものが大きく、会話を減らしても
+/// 収まる見込みが無い）。
+fn resume_after_overflow(
+    env: &AgentEnv,
+    history: &mut Vec<Message>,
+    session_id: &mut Option<String>,
+    (asked, request): (usize, &str),
+) -> Result<bool> {
+    let Ok((_, _, compact)) = compaction(env) else {
+        return Ok(false);
+    };
+    let own = crate::compact::estimate_text(request);
+    if compact.config().turn_end_limit().is_none()
+        || crate::compact::estimate_history(history).saturating_sub(own) <= own
+    {
+        return Ok(false);
+    }
+    let trigger = Trigger::Auto {
+        percent: compact.config().percent_of(compact.tokens(history)),
+        mid_turn: history.len() > asked + 1,
+    };
+    let stopped = trigger
+        .mid_turn()
+        .then(|| crate::compact::stopped_at(history));
+    resume_from_memo(env, history, session_id, trigger, stopped, WrapUp::Overflow)?;
+    if let Some(Message::User(resume)) = history.first_mut() {
+        resume.push_str("\n\nThe request that was in progress when the context overflowed, word for word. It is not finished: work on it now.\n\n");
+        resume.push_str(request);
+    }
+    env.handover.request_moved(0);
+    Ok(true)
+}
+
+/// 再開の前に、メモの最終更新ができたか。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WrapUp {
+    /// できた。
+    Done,
+    /// 仕上げができなかった（ユーザーが、できないまま再開すると選んだときも）。
+    Failed,
+    /// 依頼が超過で断られたので、仕上げをしなかった。
+    Overflow,
+}
+
+/// 会話を、メモから作った再開の文 1 つに置き換えます。
 fn resume_from_memo(
     env: &AgentEnv,
     history: &mut Vec<Message>,
     session_id: &mut Option<String>,
     trigger: Trigger,
     stopped: Option<crate::compact::StoppedAt>,
-    skipped: bool,
+    wrap_up: WrapUp,
 ) -> Result<()> {
     let (store, agent, compact) = compaction(env)?;
+    let skipped = wrap_up != WrapUp::Done;
     let before = compact.tokens(history);
     let lists = store.lists(agent, false).unwrap_or_default();
     let channel = channel_memo(env).map(|(store, channel)| crate::compact::ChannelResume {
@@ -1381,12 +1464,15 @@ fn resume_from_memo(
     env.handover.history_replaced();
     // Provider 側の会話（Claude Code）も捨てて、新しく始める。CLI が数えた量も、もう当てはまらない。
     *session_id = None;
+    env.handover.set_wrap_up_left(false);
+    compact.retry.succeeded();
     compact.set_measured(0);
     let after = compact.tokens(history);
     let _ = env.tx.send(UiEvent::Compact(CompactEvent::Resumed {
         before,
         after,
         skipped,
+        overflow: wrap_up == WrapUp::Overflow,
     }));
     let _ = env.tx.send(UiEvent::Context(after));
     Ok(())
@@ -8731,6 +8817,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             id: "sess-0".to_owned(),
             workspace: dir.path().to_path_buf(),
             history_len: earlier.len(),
+            wrap_up_left: false,
         };
         let carried = Carried::load(vec![item], None);
         let outcome = drive_run_setup(
@@ -8999,6 +9086,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             id: "sess-0".to_owned(),
             workspace: dir.to_path_buf(),
             history_len: earlier.len(),
+            wrap_up_left: false,
         };
         // 起こしている途中の札を持っておくと、依頼は会話に入ったあと、CLI に渡る前で待ち続ける。
         let slot = provider::LiveSlot::default();
@@ -16433,6 +16521,7 @@ fi
                 id: "sess-1".to_owned(),
                 workspace: dir.path().to_path_buf(),
                 history_len: 4,
+                wrap_up_left: false,
             })
         );
 
@@ -16578,6 +16667,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"続けま�
             id: "sess-0".to_owned(),
             workspace: dir.path().to_path_buf(),
             history_len,
+            wrap_up_left: false,
         };
         let body = r##"
 init sess-1
@@ -18248,6 +18338,7 @@ echo exit >> "$dir/log.txt"
                     id: "thr-old".to_owned(),
                     workspace: dir.path().to_path_buf(),
                     history_len: earlier.len(),
+                    wrap_up_left: false,
                 }),
                 ..claude_run(connection)
             },
@@ -18424,6 +18515,7 @@ echo exit >> "$dir/log.txt"
                     id: "thr-old".to_owned(),
                     workspace: dir.path().to_path_buf(),
                     history_len: earlier.len(),
+                    wrap_up_left: false,
                 }),
                 ..claude_run(connection)
             },
@@ -19423,6 +19515,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"始め直�
                 id: "sess-0".to_owned(),
                 workspace: dir.path().to_path_buf(),
                 history_len: 2,
+                wrap_up_left: false,
             }),
             ..claude_run(fake_cli(cli.path(), body))
         };
@@ -20193,81 +20286,243 @@ sleep 30
         }
     }
 
-    /// Claude Code の接続で返事のあとの自動圧縮が失敗したら、仕上げの依頼が残る CLI の会話は続けず、次の依頼は
-    /// それまでの会話のコピーから始める。
+    /// Claude Code の接続で自動圧縮の失敗が続いても、元の会話の続きに依頼を書き、仕上げの依頼は無効と 1 度だけ伝える。
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
-    async fn 自動圧縮が失敗したら_cli_の会話を捨て_次の依頼に会話のコピーを渡す() {
+    async fn 自動圧縮が失敗しても_長い_cli_の会話を続け_仕上げの取りやめを_1_度だけ伝える() {
         let cli = tempfile::tempdir().unwrap();
         let dir = tempfile::tempdir().unwrap();
-        // 返事（1 回目）のあとの仕上げ（続きからと、コピーから）だけを断る。
+        // 仕上げの依頼だけを断る。
         let mut connection = fake_cli(
             cli.path(),
             r##"
 n=$(wc -l < "$dir/runs.txt" | tr -d ' ')
 cp "$dir/stdin.txt" "$dir/stdin-$n.txt"
-init "sess-$n"
-if [ -f "$dir/busy" ] && [ "$n" -ge 2 ]; then
+printf '%s' "$resume" > "$dir/resume-$n.txt"
+init "${resume:-sess-copy-$n}"
+if grep -q '<tanacode-handoff trigger' "$dir/stdin.txt"; then
   emit '{"type":"result","subtype":"error_during_execution","is_error":true,"api_error_status":503,"errors":["busy"],"session_id":"sess-x"}'
   exit 0
 fi
-emit '{"type":"result","subtype":"success","is_error":false,"result":"今の返事","session_id":"sess-1"}'
+emit "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"はい。\",\"session_id\":\"${resume:-sess-copy-$n}\"}"
 "##,
         );
-        let busy = cli.path().join("busy");
-        std::fs::write(&busy, "").unwrap();
         connection.context_fixed = Some(2_000);
-        let failed = drive_run_setup(
-            dir.path(),
-            Run {
-                prompt: "今の依頼",
-                history: vec![
-                    Message::User(format!("前の依頼{}", "。".repeat(4_000))),
-                    Message::Assistant {
-                        content: "前の返事".to_owned(),
-                        calls: Vec::new(),
-                    },
-                ],
-                ..claude_run(connection.clone())
+        // コピーでは渡し切れない長さの会話。
+        let mut history = vec![
+            Message::User(format!(
+                "最初の決定{}",
+                "。".repeat(crate::handover::CARRY_LIMIT + 1)
+            )),
+            Message::Assistant {
+                content: "前の返事".to_owned(),
+                calls: Vec::new(),
             },
-            |_| PermissionAnswer::Allow,
-            Cancel::Never,
-            with_compaction,
-        )
-        .await;
-        assert!(matches!(failed.events.last(), Some(UiEvent::Finished)));
-        assert!(
-            failed
-                .events
-                .iter()
-                .any(|event| matches!(event, UiEvent::Compact(CompactEvent::Failed { .. })))
-        );
-        assert!(
-            failed
-                .events
-                .iter()
-                .any(|event| matches!(event, UiEvent::ProviderSession(None)))
-        );
-        std::fs::remove_file(busy).unwrap();
-        let next = drive_run_setup(
-            dir.path(),
-            Run {
-                prompt: "次の依頼",
-                history: final_history(&failed).to_vec(),
-                ..claude_run(connection)
-            },
-            |_| PermissionAnswer::Allow,
-            Cancel::Never,
-            |_| {},
-        )
-        .await;
-        assert!(matches!(next.events.last(), Some(UiEvent::Finished)));
-        let runs = recorded(cli.path(), "runs.txt").lines().count();
-        let sent = recorded(cli.path(), &format!("stdin-{runs}.txt"));
-        for text in ["前の依頼", "前の返事", "今の依頼", "今の返事", "次の依頼"]
+        ];
+        let mut session = Some(ProviderSession {
+            kind: ProviderKind::Claude,
+            id: "sess-long".to_owned(),
+            workspace: dir.path().to_path_buf(),
+            history_len: history.len(),
+            wrap_up_left: false,
+        });
+        for (turn, prompt) in ["1 つ目の依頼です", "2 つ目の依頼です", "3 つ目の依頼です"]
+            .into_iter()
+            .enumerate()
         {
-            assert!(sent.contains(text), "{text}");
+            let before = recorded(cli.path(), "runs.txt").lines().count();
+            let outcome = drive_run_setup(
+                dir.path(),
+                Run {
+                    prompt,
+                    history: history.clone(),
+                    provider_session: session.take(),
+                    ..claude_run(connection.clone())
+                },
+                |_| PermissionAnswer::Allow,
+                Cancel::Never,
+                |env| {
+                    with_compaction(env);
+                    env.handover = Handover::new(env.tx.clone(), Carried::default(), None);
+                },
+            )
+            .await;
+            assert!(matches!(outcome.events.last(), Some(UiEvent::Finished)));
+            assert!(
+                outcome
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, UiEvent::Compact(CompactEvent::Failed { .. })))
+            );
+            // 依頼は元の会話の続きに書くので、コピーで古い分が落ちることは無い。
+            let name = format!("resume-{}.txt", before + 1);
+            assert_eq!(recorded(cli.path(), &name), "sess-long");
+            let sent = recorded(cli.path(), &format!("stdin-{}.txt", before + 1));
+            assert!(sent.contains(prompt) && !sent.contains("<transcript>"));
+            let told = sent.matches("<tanacode-compact-cancelled>").count();
+            assert_eq!(told, usize::from(turn > 0), "{prompt}");
+            history = final_history(&outcome).to_vec();
+            // 伝える文も仕上げの依頼も、アプリ側の会話には残さない。
+            assert!(history.iter().filter_map(Message::user_text).all(|text| {
+                !text.contains("<tanacode-compact-cancelled>")
+                    && !text.contains(crate::compact::HANDOFF_TAG)
+            }));
+            session = outcome.events.iter().find_map(|event| match event {
+                UiEvent::ProviderSession(session) => session.clone(),
+                _ => None,
+            });
+            assert!(
+                session
+                    .as_ref()
+                    .is_some_and(|kept| kept.id == "sess-long" && kept.wrap_up_left)
+            );
         }
-        assert!(!sent.contains(crate::compact::HANDOFF_TAG));
+    }
+
+    /// 自動圧縮の間を空けている間でも、依頼が超過で断られたらメモから再開し、依頼はそのまま渡す。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn 依頼がコンテキストの超過で断られたら_間を空けていてもメモから再開する() {
+        for (percent, resumes) in [(50, true), (0, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let base_url = overflow_once().await;
+            let retry = crate::compact::AutoRetry::default();
+            retry.failed();
+            retry.failed();
+            assert!(!retry.ready());
+            let outcome = drive_run_setup(
+                dir.path(),
+                Run {
+                    connection: Connection {
+                        base_url: Some(base_url),
+                        context_fixed: Some(2_000),
+                        ..api_connection(ProviderKind::Compatible)
+                    },
+                    model: "example-model",
+                    prompt: "次の依頼",
+                    history: vec![
+                        Message::User("大事な前の依頼".repeat(1_000)),
+                        Message::Assistant {
+                            content: "前の返事".to_owned(),
+                            calls: Vec::new(),
+                        },
+                    ],
+                    provider_session: None,
+                    remote: false,
+                    images: Vec::new(),
+                },
+                |_| PermissionAnswer::Allow,
+                Cancel::Never,
+                |env| {
+                    with_compaction(env);
+                    env.compact = Some(
+                        crate::compact::Compaction::new(crate::compact::Config {
+                            window: 2_000,
+                            auto_percent: percent,
+                        })
+                        .with_retry(retry),
+                    );
+                },
+            )
+            .await;
+            let resumed = outcome.events.iter().any(|event| {
+                matches!(
+                    event,
+                    UiEvent::Compact(CompactEvent::Resumed { overflow: true, .. })
+                )
+            });
+            assert_eq!(resumed, resumes);
+            let history = final_history(&outcome);
+            let first = history[0].user_text().unwrap();
+            if resumes {
+                assert!(matches!(outcome.events.last(), Some(UiEvent::Finished)));
+                assert!(first.contains(crate::compact::RESUME_TAG) && first.ends_with("次の依頼"));
+                assert!(!first.contains("大事な前の依頼"));
+            } else {
+                // 自動の圧縮を切っているなら、会話を捨てない。
+                assert!(matches!(outcome.events.last(), Some(UiEvent::Failed(_))));
+                assert!(first.contains("大事な前の依頼"));
+            }
+        }
+    }
+
+    /// 1 回目の依頼を超過で断り、2 回目からは応答する接続先。
+    async fn overflow_once() -> String {
+        let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let router = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move || {
+                let full = first.swap(false, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    if full {
+                        let error = json!({ "error": { "message": "x", "code": "context_length_exceeded" } });
+                        return (axum::http::StatusCode::BAD_REQUEST, error.to_string());
+                    }
+                    let event = json!({ "choices": [{ "delta": { "content": "はい。" } }] });
+                    (
+                        axum::http::StatusCode::OK,
+                        format!("data: {event}\n\ndata: [DONE]\n\n"),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        format!("http://{address}/v1")
+    }
+
+    /// メモが書き換わらない圧縮も、続けば間を空ける。一時的に見える失敗が続けば、会話を消す選択を出す。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn メモが書き換わらない圧縮も失敗と数え_続けて失敗したら選択を出す() {
+        let dir = tempfile::tempdir().unwrap();
+        let retry = crate::compact::AutoRetry::default();
+        let run = async |prompt: &'static str, replies: Vec<Vec<Value>>| {
+            let error = json!({ "message": "x", "type": "server_error" });
+            let base_url = endpoint_then_error(replies, "503 Service Unavailable", error).await;
+            let retry = retry.clone();
+            drive_run_setup(
+                dir.path(),
+                Run {
+                    connection: Connection {
+                        base_url: Some(base_url),
+                        context_fixed: Some(2_000),
+                        ..api_connection(ProviderKind::Compatible)
+                    },
+                    model: "example-model",
+                    prompt,
+                    history: vec![Message::User("前の依頼".repeat(2_000))],
+                    provider_session: None,
+                    remote: false,
+                    images: Vec::new(),
+                },
+                |_| PermissionAnswer::Allow,
+                Cancel::Never,
+                |env| {
+                    with_compaction(env);
+                    env.compact = env.compact.take().map(|compact| compact.with_retry(retry));
+                },
+            )
+            .await
+        };
+        let offered = |outcome: &Outcome| {
+            outcome.events.iter().find_map(|event| match event {
+                UiEvent::Compact(CompactEvent::Failed { offer, .. }) => Some(*offer),
+                _ => None,
+            })
+        };
+        assert_eq!(offered(&run(COMPACT_RUN, Vec::new()).await), Some(false));
+        assert_eq!(offered(&run(COMPACT_RUN, Vec::new()).await), Some(true));
+        retry.succeeded();
+        for ready in [true, false] {
+            let done = vec![text_reply("はい。"), text_reply("メモは書きません。")];
+            let outcome = run("依頼", done).await;
+            assert!(
+                outcome
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, UiEvent::Compact(CompactEvent::NotUsed)))
+            );
+            assert_eq!(retry.ready(), ready);
+        }
     }
 }

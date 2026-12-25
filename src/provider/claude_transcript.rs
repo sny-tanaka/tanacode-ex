@@ -470,6 +470,7 @@ pub(crate) fn read(path: &Path) -> Result<ImportedConversation, ImportError> {
             id,
             workspace: cwd.clone(),
             history_len,
+            wrap_up_left: false,
         },
         cwd,
         title,

@@ -85,6 +85,9 @@ pub(crate) fn default_window(kind: crate::ProviderKind) -> usize {
     }
 }
 
+/// 圧縮の仕上げに失敗したあとも続ける CLI の会話に、次の依頼と一緒に渡す文（仕上げの依頼が CLI 側に残っているため）。
+pub(crate) const WRAP_UP_CANCELLED: &str = "<tanacode-compact-cancelled>\ntanacode-ex cancelled the optimized compaction and did not reset the conversation. Every earlier <tanacode-handoff> message is void: do not follow its instructions to only update the memo, to avoid other tools or to stop working. Work normally on the user's message below.\n</tanacode-compact-cancelled>";
+
 /// 自動の圧縮が続けて失敗したときに空ける間。エージェントごとに持ち、依頼をまたいで覚えます（アプリを閉じるまで）。
 /// 1 回目の失敗は次のターンの終わりにやり直し、2 回目からは間を倍ずつ空けます。ボタンで始める圧縮は待ちません。
 #[derive(Clone, Default)]
@@ -125,10 +128,12 @@ impl AutoRetry {
             .is_none_or(|until| Instant::now() >= until)
     }
 
-    pub(crate) fn failed(&self) {
+    /// 失敗を数え、続けて失敗した数を返します。仕上げをしてもメモが書き換わらなかったときも数えます。
+    pub(crate) fn failed(&self) -> u32 {
         let mut failures = self.failures();
         failures.count = failures.count.saturating_add(1);
         failures.until = Some(Instant::now() + retry_wait(failures.count));
+        failures.count
     }
 
     pub(crate) fn succeeded(&self) {
@@ -289,13 +294,15 @@ pub(crate) enum Event {
     /// 仕上げでメモが書き換わらなかったので、会話を消さなかった。
     NotUsed,
     /// 仕上げが失敗したので、会話を消さなかった。`offer` は、もう一度圧縮するか会話を消去して再開するかを選んでもらうか
-    /// （ボタンで始めた圧縮で、待つかログインし直せば直ると見分けられなかったとき）。
+    /// （ボタンで始めた圧縮で、待つかログインし直せば直ると見分けられなかったときと、続けて失敗したとき）。
     Failed { error: String, offer: bool },
     /// 会話を消して、メモから再開した。`before`・`after` は切り替えの前後のトークンの見積もり。
     Resumed {
         before: usize,
         after: usize,
         skipped: bool,
+        /// 仕上げをせず、依頼がコンテキストの超過で断られたので再開した。
+        overflow: bool,
     },
 }
 

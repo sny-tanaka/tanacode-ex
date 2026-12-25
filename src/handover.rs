@@ -557,6 +557,10 @@ struct State {
     request: Option<Undelivered>,
     /// この依頼に添えた画像のうち、まだどこにも保存されていない物。
     unsaved: Vec<Image>,
+    /// Provider 側の会話に、取りやめた最適化圧縮の仕上げの依頼が残っている（`ProviderSession::wrap_up_left`）。
+    wrap_up_left: bool,
+    /// この依頼の文を組んだ（`wrap_up_left` なら、取りやめたと伝える文を添えた）。
+    wrap_up_told: bool,
     /// 接続が依頼を受け取った。
     taken: bool,
     /// モデルに渡った。
@@ -578,6 +582,9 @@ impl State {
     fn deliver(&mut self) {
         if std::mem::replace(&mut self.delivered, true) {
             return;
+        }
+        if self.wrap_up_told {
+            self.wrap_up_left = false;
         }
         let mut read = Vec::new();
         if self.lent {
@@ -624,6 +631,8 @@ impl Handover {
             shortened: Vec::new(),
             request,
             unsaved: Vec::new(),
+            wrap_up_left: false,
+            wrap_up_told: false,
             taken: false,
             delivered: false,
             held: Vec::new(),
@@ -767,6 +776,33 @@ impl Handover {
             prompt.push_str(&format!("\n{file}"));
         }
         prompt
+    }
+
+    /// Provider 側の会話に、取りやめた圧縮の仕上げの依頼が残っているか。
+    pub(crate) fn wrap_up_left(&self) -> bool {
+        self.state().is_some_and(|state| state.wrap_up_left)
+    }
+
+    pub(crate) fn set_wrap_up_left(&self, left: bool) {
+        if let Some(mut state) = self.state() {
+            state.wrap_up_left = left;
+        }
+    }
+
+    /// CLI に渡す文を組む。`resumed`（CLI 側の会話の続き）で仕上げの依頼が残っていれば、取りやめたと伝える文を返す。
+    pub(crate) fn tell_wrap_up(&self, resumed: bool) -> Option<&'static str> {
+        let mut state = self.state()?;
+        state.wrap_up_told = true;
+        (resumed && state.wrap_up_left).then_some(crate::compact::WRAP_UP_CANCELLED)
+    }
+
+    /// 会話を置き換えて、この依頼の文の位置が `at` に変わった。
+    pub(crate) fn request_moved(&self, at: usize) {
+        if let Some(mut state) = self.state()
+            && let Some(request) = state.request.as_mut()
+        {
+            request.at = Some(at);
+        }
     }
 
     /// 圧縮で会話を置き換えた。前に渡らなかった文も会話から消えたので、次に渡すときは文を添え直す。

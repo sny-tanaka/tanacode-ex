@@ -1561,6 +1561,15 @@ pub(crate) async fn judge_once(
 
 /// 失敗の応答を、API が返した理由つきのエラーにします（キーの誤り・モデル名の誤りなどが分かるように）。
 async fn ensure_success(response: reqwest::Response) -> Result<reqwest::Response> {
+    ensure_accepted(response, |_| false).await
+}
+
+/// 会話を渡した依頼の [`ensure_success`]。`context_full` は、失敗の中身（`error` の欄。無ければ本文）がコンテキストの超過か
+/// （アダプターが自分の接続先の形で見分ける）。混雑・利用枠・キーの誤りの番号なら、中身によらず超過としない。
+async fn ensure_accepted(
+    response: reqwest::Response,
+    context_full: fn(&Value) -> bool,
+) -> Result<reqwest::Response> {
     let status = response.status();
     if status.is_success() {
         return Ok(response);
@@ -1571,9 +1580,35 @@ async fn ensure_success(response: reqwest::Response) -> Result<reqwest::Response
     let cause = if error_reasons(&body).any(|reason| reason == "API_KEY_INVALID") {
         Cause::Elsewhere
     } else {
-        cause_of_status(status)
+        match cause_of_status(status) {
+            Cause::Elsewhere => Cause::Elsewhere,
+            _ if context_full(&error_body(&body)) => Cause::ContextFull,
+            cause => cause,
+        }
     };
     Err(refused(cause, error_message(status, &body)))
+}
+
+/// 失敗の応答の `error` の欄（無ければ本文の全体）。
+fn error_body(body: &str) -> Value {
+    let value = match serde_json::from_str(body).unwrap_or(Value::Null) {
+        Value::Array(mut items) if !items.is_empty() => items.swap_remove(0),
+        other => other,
+    };
+    match &value["error"] {
+        Value::Null => value,
+        error => error.clone(),
+    }
+}
+
+/// 応答の途中で届いた失敗。`context_full` は、コンテキストの超過とアダプターが見分けたか。
+fn failed_midway(context_full: bool, message: impl Into<String>) -> anyhow::Error {
+    let cause = if context_full {
+        Cause::ContextFull
+    } else {
+        Cause::Unknown
+    };
+    refused(cause, message)
 }
 
 /// Google の API の失敗の応答に添えられたわけ（`error.details[].reason`）。

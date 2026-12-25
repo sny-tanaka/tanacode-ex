@@ -1,7 +1,7 @@
-use super::{ensure_success, http};
+use super::{ensure_accepted, ensure_success, http};
 use crate::runtime::UiSender;
 use crate::runtime::{Handover, Message, ToolCall, Turn, UiEvent};
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -103,7 +103,9 @@ pub(super) async fn stream(
         .send()
         .await
         .map_err(http::failed)?;
-    let mut stream = ensure_success(response).await?.bytes_stream();
+    let mut stream = ensure_accepted(response, context_full)
+        .await?
+        .bytes_stream();
     handover.accepted(history);
     let mut pending = Vec::<u8>::new();
     let mut turn = Turn {
@@ -125,13 +127,22 @@ pub(super) async fn stream(
     Ok(turn)
 }
 
+/// コンテキストの超過か。Ollama の失敗は文だけなので、文で見分ける。
+fn context_full(error: &Value) -> bool {
+    let text = error.as_str().unwrap_or_default().to_ascii_lowercase();
+    text.contains("exceed")
+        && ["context length", "context size"]
+            .iter()
+            .any(|size| text.contains(size))
+}
+
 fn parse_chunk(line: &str, turn: &mut Turn, tx: &UiSender) -> Result<()> {
     if line.is_empty() {
         return Ok(());
     }
     let value: Value = serde_json::from_str(line)?;
     if let Some(error) = value["error"].as_str() {
-        return Err(anyhow!(error.to_owned()));
+        return Err(super::failed_midway(context_full(&value["error"]), error));
     }
     let message = &value["message"];
     // 考える型のモデルの考え（`message.thinking`）は画面にだけ出す（会話には残さない）。
@@ -168,6 +179,14 @@ mod tests {
         assert_eq!(context_length_of(&show), Some(40_960));
         assert_eq!(context_length_of(&json!({"model_info":{}})), None);
         assert_eq!(context_length_of(&json!({})), None);
+    }
+
+    #[test]
+    fn 超過は文で見分ける() {
+        assert!(context_full(&json!(
+            "the request exceeds the available context size, try increasing it"
+        )));
+        assert!(!context_full(&json!("model \"x\" not found")));
     }
 
     #[test]

@@ -106,42 +106,9 @@ pub(crate) fn from_error(text: &str) -> Option<usize> {
     })
 }
 
-/// 上限を超えたことを知らせるエラーの本文か。型の印を付けない接続（ストリーミングの途中のエラー・`codex exec` など）の
-/// ために、決まった言い回しで見分けます。
-pub(crate) fn exceeded(text: &str) -> bool {
-    const PHRASES: [&str; 5] = [
-        "context_length_exceeded",
-        "exceeds the context window",
-        "exceed the context window",
-        "ran out of room in the model's context window",
-        "exceeds the available context size",
-    ];
-    let lower = text.to_ascii_lowercase();
-    from_error(text).is_some() || PHRASES.iter().any(|phrase| lower.contains(phrase))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn 上限を超えたエラーだけを見分ける() {
-        for full in [
-            "This model's maximum context length is 128000 tokens. However, you requested 130512 tokens.",
-            "Your input exceeds the context window of this model. Please adjust your input and try again.",
-            "Codex ran out of room in the model's context window. Start a new thread.",
-            "the request exceeds the available context size, try increasing it",
-        ] {
-            assert!(exceeded(full), "{full}");
-        }
-        for other in [
-            "HTTP 503: overloaded, try again later",
-            "You've hit your usage limit.",
-            "connection closed before message completed",
-        ] {
-            assert!(!exceeded(other), "{other}");
-        }
-    }
 
     #[test]
     fn the_smaller_of_model_and_setting_wins() {

@@ -2239,7 +2239,7 @@ impl<'a> StreamState<'a> {
                 }
                 // HTTP の番号があれば、合成の発言の名前より確か（番号でも分からなければ、名前のまま）。
                 if event["terminal_reason"] == "prompt_too_long" {
-                    self.cause = Cause::Content;
+                    self.cause = Cause::ContextFull;
                 } else if let Some(status) = event["api_error_status"].as_u64() {
                     let status = u16::try_from(status).unwrap_or_default();
                     let cause = super::cause_of_status(status);
@@ -3031,7 +3031,12 @@ mod tests {
             ),
             ("server_error", json!(500), "api_error", Cause::Unknown),
             ("server_error", none.clone(), "api_error", Cause::Unknown),
-            ("unknown", none.clone(), "prompt_too_long", Cause::Content),
+            (
+                "unknown",
+                none.clone(),
+                "prompt_too_long",
+                Cause::ContextFull,
+            ),
             ("unknown", none.clone(), "api_error", Cause::Unknown),
         ] {
             assert_eq!(cause(name, status, reason), expected, "{name} {reason}");

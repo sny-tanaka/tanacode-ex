@@ -7,7 +7,8 @@
 //!    ターンの途中で止めたなら止めた場所）を最初の発言として、エージェントを動かす。続けるか待つかは、メモで決めさせる。
 //!
 //! 仕上げでメモを 1 度も書き換えなかったら、会話は消しません（tanacode の not-used）。
-//! 仕上げのターン自体が失敗したら（多くはコンテキストがいっぱい）、メモが古いかもしれないと書き添えて、切り替えます。
+//! 仕上げのターンがコンテキストの超過で断られたら、メモが古いかもしれないと書き添えて切り替えます。ほかの失敗では会話を
+//! 残します。ボタンで始めたときは、最終更新なしで切り替えるかをユーザーに選んでもらいます（`runtime::Request::Reset`）。
 //!
 //! 自動で始める大きさは、コンテキストの割合で選びます（40 / 60 / 80%、既定 80%、切ることもできる）。
 //! ターンの終わりに超えていれば仕上げを始め、1 つのターンが長いときは、ツールの切れ目で 10 ポイント上（90% まで）を超えたら止めます。
@@ -216,12 +217,14 @@ impl std::fmt::Display for Paused {
 impl std::error::Error for Paused {}
 
 /// 画面に知らせる、圧縮の段階。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Event {
     /// 仕上げを始めた。
     Started(Trigger),
     /// 仕上げでメモが書き換わらなかったので、会話を消さなかった。
     NotUsed,
+    /// 仕上げが失敗したので、会話を消さなかった。`manual` は、ボタンで始めた圧縮か。
+    Failed { error: String, manual: bool },
     /// 会話を消して、メモから再開した。`before`・`after` は切り替えの前後のトークンの見積もり。
     Resumed {
         before: usize,
@@ -619,7 +622,7 @@ pub(crate) fn resume_text(
     }
     intro.push_str("- Write to the user in the language the user is using: the language of the memo. If that does not tell you, use the language of this message.");
     if skipped {
-        intro.push_str("\n- The wrap-up before this reset could not run (the request failed, most likely because the context was full). So the memo was NOT brought up to date: it is as it was before, and may be out of date or incomplete. Check against the files, and ask the user when something that matters is missing.");
+        intro.push_str("\n- The wrap-up before this reset could not run (the request failed). So the memo was NOT brought up to date: it is as it was before, and may be out of date or incomplete. Check against the files, and ask the user when something that matters is missing.");
     }
     let parts = [
         intro,

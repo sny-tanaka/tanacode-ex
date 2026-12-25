@@ -1,7 +1,7 @@
-use super::{IMAGE_GENERATION, ensure_success, http, sse::parse};
+use super::{IMAGE_GENERATION, ensure_accepted, ensure_success, http, sse::parse};
 use crate::runtime::UiSender;
 use crate::runtime::{Handover, Message, ToolCall, Turn, UiEvent};
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -214,6 +214,23 @@ fn openai_tools(tools: &[Value]) -> Vec<Value> {
     tools.iter().map(|t| json!({"type":"function","name":t["function"]["name"],"description":t["function"]["description"],"parameters":t["function"]["parameters"],"strict":false})).collect()
 }
 
+/// コンテキストの超過か（公式の API は決まった `code` で知らせる）。
+fn context_full(error: &Value) -> bool {
+    error["code"] == "context_length_exceeded"
+}
+
+/// 応答の途中の失敗（`response.failed` は `response.error`、`error` は `error` の欄か出来事そのものに中身が載る）。
+fn failure(event: &Value) -> anyhow::Error {
+    let error = [&event["response"]["error"], &event["error"]]
+        .into_iter()
+        .find(|error| error.is_object())
+        .unwrap_or(event);
+    let message = error["message"]
+        .as_str()
+        .unwrap_or("OpenAI API が応答を完了できませんでした。");
+    super::failed_midway(context_full(error), message)
+}
+
 /// 頼みの本文。エフォートがあれば `reasoning.effort` に入れます（無ければモデルの既定）。
 fn request_body(
     (model, effort): (&str, Option<&str>),
@@ -257,7 +274,7 @@ pub(super) async fn stream(
             .send()
             .await
             .map_err(http::failed)?;
-        match ensure_success(response).await {
+        match ensure_accepted(response, context_full).await {
             Ok(response) => break response,
             Err(error) => match refused_builtin(&error.to_string(), search, image) {
                 Some(Builtin::WebSearch) => {
@@ -312,13 +329,7 @@ pub(super) async fn stream(
             }
         }
         if kind == "response.failed" || kind == "error" {
-            return Err(anyhow!(
-                event["error"]["message"]
-                    .as_str()
-                    .or_else(|| event["response"]["error"]["message"].as_str())
-                    .unwrap_or("OpenAI API が応答を完了できませんでした。")
-                    .to_owned()
-            ));
+            return Err(failure(&event));
         }
         if kind == "response.output_text.delta"
             && let Some(d) = event["delta"].as_str()
@@ -400,6 +411,27 @@ mod web_search_tests {
                 }
             ])
         );
+    }
+
+    #[test]
+    fn 応答の途中の失敗は_どの形でも文と超過の印を読む() {
+        use crate::handover::Cause;
+        let error = json!({ "code": "context_length_exceeded", "message": "too long" });
+        let mut flat = error.clone();
+        flat["type"] = json!("error");
+        for event in [
+            json!({ "type": "response.failed", "response": { "error": error } }),
+            json!({ "type": "error", "error": error }),
+            flat,
+        ] {
+            let failed = failure(&event);
+            assert_eq!(failed.to_string(), "too long");
+            assert_eq!(crate::provider::cause_of(&failed), Cause::ContextFull);
+        }
+        // `code` がほかの物なら、文が似ていても超過としない。
+        let other = json!({ "type": "error", "code": "rate_limit_exceeded",
+            "message": "Your input exceeds the context window of this model." });
+        assert_eq!(crate::provider::cause_of(&failure(&other)), Cause::Unknown);
     }
 
     #[test]

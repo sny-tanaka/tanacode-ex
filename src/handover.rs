@@ -33,6 +33,9 @@ const MAX_ITEMS: usize = 20;
 pub(crate) enum Cause {
     /// 依頼の中身のせいで断られた（形・大きさ・読めない画像など）。同じ物を送り直しても断られる。
     Content,
+    /// 依頼の中身のうち、会話がコンテキストの大きさを超えたと接続先が知らせた。会話を減らすまで断られる。控えの扱いは
+    /// `Content` と同じ。
+    ContextFull,
     /// 中身に関わらないと分かる失敗（応答が無かった・401・429 と利用枠・529）。何度でも持ち越す。
     Elsewhere,
     /// どちらか見分けられない（ほかの番号・わけの分からない失敗）。
@@ -813,12 +816,12 @@ impl Handover {
             End::Failed(Cause::Elsewhere) => {}
             // 控えを添えていたなら、断られたのは控えのせいかもしれないので、控えだけを捨てて、この依頼は残す（この依頼の
             // せいなら、次に断られたときに捨てる）。
-            End::Failed(Cause::Content) if lent => {
+            End::Failed(Cause::Content | Cause::ContextFull) if lent => {
                 let dropped = left.items.drain(..);
                 left.dropped = forget(history, &cut, dropped, &mut left.forgotten);
             }
             // 文は会話に残す（次の依頼で、会話ごとか、会話の写しで渡る。写しから落ちたら `left_out`）。
-            End::Failed(Cause::Content) => request = None,
+            End::Failed(Cause::Content | Cause::ContextFull) => request = None,
             End::Failed(Cause::Unknown) if lent => {
                 for item in &mut left.items {
                     item.failures += 1;

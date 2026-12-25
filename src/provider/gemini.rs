@@ -1,4 +1,4 @@
-use super::{ensure_success, http, sse::parse};
+use super::{ensure_accepted, ensure_success, http, sse::parse};
 use crate::attachment::ToolFile;
 use crate::runtime::UiSender;
 use crate::runtime::{Handover, Message, ToolCall, Turn, UiEvent};
@@ -71,6 +71,14 @@ fn with_thinking_level(body: &mut Value, effort: Option<&str>) {
     }
 }
 
+/// コンテキストの超過か。Gemini は超過もほかの誤りと同じ `INVALID_ARGUMENT` で返すので、文で見分ける。
+fn context_full(error: &Value) -> bool {
+    let text = error["message"].as_str().unwrap_or_default();
+    error["status"] == "INVALID_ARGUMENT"
+        && text.contains("input token count")
+        && text.contains("exceeds the maximum number of tokens")
+}
+
 pub(super) async fn stream(
     (model, effort): (&str, Option<&str>),
     (key, builtins): (&str, super::Builtins),
@@ -112,7 +120,7 @@ pub(super) async fn stream(
             .send()
             .await
             .map_err(http::failed)?;
-        match ensure_success(response).await {
+        match ensure_accepted(response, context_full).await {
             Ok(response) => break response,
             Err(error) if search && rejects_search(&error.to_string()) => search = false,
             Err(error) => return Err(error),
@@ -129,13 +137,8 @@ pub(super) async fn stream(
             calls: Vec::new(),
             images: Vec::new(),
         };
-        if event["error"]["message"].as_str().is_some() {
-            return Err(anyhow!(
-                event["error"]["message"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned()
-            ));
+        if let Some(message) = event["error"]["message"].as_str() {
+            return Err(super::failed_midway(context_full(&event["error"]), message));
         }
         let finish_reason = event["candidates"][0]["finishReason"]
             .as_str()
@@ -797,5 +800,17 @@ mod tests {
         assert!(
             matches!(&events[..], [UiEvent::Thinking(a), UiEvent::Delta(b)] if a == "考え" && b == "答え")
         );
+    }
+
+    #[test]
+    fn 超過は_invalid_argument_の入力の量の文だけで見分ける() {
+        let error = |status: &str, message: &str| json!({ "status": status, "message": message });
+        let full = "The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).";
+        assert!(context_full(&error("INVALID_ARGUMENT", full)));
+        assert!(!context_full(&error("RESOURCE_EXHAUSTED", full)));
+        assert!(!context_full(&error(
+            "INVALID_ARGUMENT",
+            "Unknown name \"thinkingLevel\""
+        )));
     }
 }

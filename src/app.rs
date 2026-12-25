@@ -1211,6 +1211,8 @@ struct Agent {
     /// 前回、作業の途中でアプリが閉じた（落ちた）。入力欄の上に「続ける」を出す。新しく作業を始めるか、人が答えたら消し、
     /// それまでは保存のたびに「途中で止まった」として残す（答えないまま閉じても、次も出す）。
     resume_offer: bool,
+    /// ボタンで始めた最適化圧縮が失敗した。入力欄の上に「会話を消去して再開」を出す（保存しない。次の作業を始めたら消す）。
+    reset_offer: bool,
     /// 今の（終わっていれば最後の）作業の印。始めるたびに替える（スマホからの中断が、押したときの作業だけに効くように）。
     run_id: String,
     /// 今の作業を、人が入力欄から中断した（`stop_from_composer`）。次の作業が始まったら `follows_stop` に移す。
@@ -1427,6 +1429,7 @@ impl Agent {
             follows_stop: false,
             queue_seq: 0,
             resume_offer: false,
+            reset_offer: false,
             run_item: None,
             lowered_item: None,
             unread: false,
@@ -2135,6 +2138,13 @@ impl Agent {
                         NoticeKind::Compacted,
                     ),
                     compact::Event::NotUsed => (l.t("compact_not_used"), NoticeKind::Error),
+                    compact::Event::Failed { error, manual } => {
+                        self.reset_offer = manual;
+                        (
+                            l.t("compact_failed").replace("{error}", &error),
+                            NoticeKind::Error,
+                        )
+                    }
                     compact::Event::Resumed {
                         before,
                         after,
@@ -3225,6 +3235,8 @@ pub(crate) struct TanacodeApp {
     removing_device: Option<String>,
     /// キーチェーンのキーを消すかを確かめている接続（ID）。戻せないので確認を出す。
     removing_key: Option<String>,
+    /// 会話を消去してメモから再開する確認を出しているエージェント。
+    resetting: Option<String>,
     /// 拡大の窓で見ている投稿の画像（チャンネルの ID、投稿の ID、何枚目か）。
     viewing_image: Option<(String, String, usize)>,
     /// 作業の書き出しの窓（開いていれば）。
@@ -3861,6 +3873,7 @@ impl TanacodeApp {
             removing_connection: None,
             removing_device: None,
             removing_key: None,
+            resetting: None,
             viewing_image: None,
             exporting: None,
             mcp_config: None,
@@ -14729,6 +14742,17 @@ impl TanacodeApp {
 
     /// エージェント（`index`）の会話の圧縮を始めます（まだ会話が無ければ何もしない）。始められなければ、わけ（文言の鍵）を返します。
     fn start_compact(&mut self, index: usize, now: f64) -> Result<(), &'static str> {
+        self.start_compaction(index, Request::Compact, "compact_requested", now)
+    }
+
+    /// 圧縮（`Request::Compact`）か、最終更新なしの再開（`Request::Reset`）を始めます。
+    fn start_compaction(
+        &mut self,
+        index: usize,
+        request: Request,
+        notice: &str,
+        now: f64,
+    ) -> Result<(), &'static str> {
         if self.agents[index].history.is_empty() {
             return Ok(());
         }
@@ -14736,10 +14760,10 @@ impl TanacodeApp {
             return Err(key);
         }
         let item = ChatItem::Notice {
-            text: self.l.t("compact_requested"),
+            text: self.l.t(notice),
             kind: NoticeKind::Compacted,
         };
-        self.start_run(index, item, Request::Compact, "", now)?;
+        self.start_run(index, item, request, "", now)?;
         self.agents[index].to_latest = true;
         Ok(())
     }
@@ -14860,6 +14884,7 @@ impl TanacodeApp {
         // 新しく作業を始めたので、前回の途中で止まった作業を「続ける」はもう出さない。人の依頼を帯の答えまで止めているなら残す
         // （先に始まったメンションなどで、答える前に消さない。人が答えた・送ったときは、始める前に消してある）。
         agent.resume_offer &= agent.inbox.iter().any(|queued| queued.typed().is_some());
+        agent.reset_offer = false;
         agent.report = None;
         agent.origin_post = None;
         // 記録のカードは 1 ターンに 1 枚。新しいターンでは新しいカードにする。
@@ -14899,7 +14924,7 @@ impl TanacodeApp {
         let prompt = with_plan_mode_note(&mut self.plan_mode_notes, &key, prompt);
         let text = match &prompt {
             Request::Prompt(text) | Request::WithImages { prompt: text, .. } => Some(text.as_str()),
-            Request::Compact | Request::Remote(_) => None,
+            Request::Compact | Request::Reset | Request::Remote(_) => None,
         };
         // 文のある依頼は、どれも始めから控える（会話に入る前に止めても失わない）。`/名前` と `/mcp__…` は、呼んだ文が依頼の
         // 文に入っていないので、打った文を頭に置く。
@@ -14942,7 +14967,7 @@ impl TanacodeApp {
             Request::WithImages { images, .. } => {
                 crate::attachment::MAX_IMAGES.saturating_sub(images.len())
             }
-            Request::Compact | Request::Remote(_) => 0,
+            Request::Compact | Request::Reset | Request::Remote(_) => 0,
         };
         let carried =
             runtime::Carried::load_newest(undelivered, self.post_images_dir.as_deref(), room);
@@ -19293,6 +19318,7 @@ impl TanacodeApp {
             self.todo_tray(ui);
             self.task_tray(ui);
             self.resume_offer_banner(ui);
+            self.reset_offer_banner(ui);
             self.queue_list(ui);
             // アップデートの区切りを待つ間（と、閉じるまで）は、送った依頼をアップデートのあとに送ることを入力欄の上に出す
             // （取っておいた依頼があれば、その一覧が見出しで伝える）。
@@ -20381,6 +20407,74 @@ impl TanacodeApp {
             Some(0) => self.release_typed(current),
             Some(1) => self.resume_interrupted(current),
             _ => {}
+        }
+    }
+
+    /// ボタンで始めた最適化圧縮が失敗したエージェントの入力欄の上に出す帯。会話を消す操作なので、押すと確認を開きます。
+    fn reset_offer_banner(&mut self, ui: &mut Ui) {
+        let agent = self.agent();
+        if !agent.reset_offer || agent.busy || agent.archived {
+            return;
+        }
+        let key = agent.key.clone();
+        let text = self.l.t("compact_reset_offer");
+        let keep = self.l.t("compact_reset_dismiss");
+        let reset = self.l.t("compact_reset_open");
+        let clicked = status_ui::Banner::new(status_ui::BannerMark::Caution, &text)
+            .edge(status_ui::BannerEdge::Top)
+            .show(
+                ui,
+                &[
+                    status_ui::BannerAction::new(Icon::Close, &keep, ButtonTone::Normal),
+                    status_ui::BannerAction::new(Icon::Trash, &reset, ButtonTone::Danger),
+                ],
+            );
+        match clicked {
+            Some(0) => self.agent_mut().reset_offer = false,
+            Some(1) => self.resetting = Some(key),
+            _ => {}
+        }
+        self.reset_confirm(ui);
+    }
+
+    /// メモを更新せずに会話を消去し、メモから再開する確認（戻せない操作）。
+    fn reset_confirm(&mut self, ui: &mut Ui) {
+        // 別のエージェントに切り替えたら閉じる。
+        if self.resetting.as_ref() != Some(&self.agent().key) {
+            self.resetting = None;
+            return;
+        }
+        let title = self.l.t("compact_reset_title");
+        let message = self
+            .l
+            .t("compact_reset_message")
+            .replace("{name}", &self.agent().name);
+        let detail = self.l.t("compact_reset_detail");
+        let close_label = self.l.t("close");
+        let confirm_label = self.l.t("compact_reset_submit");
+        let choice = Confirm {
+            id_salt: "compact_reset",
+            icon: Icon::Trash,
+            title: &title,
+            message: &message,
+            detail: Some(&detail),
+            avatar: None,
+            close_label: &close_label,
+            confirm: DialogButton::new(Icon::Trash, &confirm_label, ButtonTone::Danger),
+            other: None,
+        }
+        .show(ui.ctx());
+        if choice.is_some() {
+            self.resetting = None;
+        }
+        if choice == Some(ConfirmChoice::Confirm) {
+            let now = ui.input(|input| input.time);
+            let index = self.current();
+            if let Err(key) =
+                self.start_compaction(index, Request::Reset, "compact_reset_requested", now)
+            {
+                self.notify_error(self.l.t(key));
+            }
         }
     }
 
@@ -65593,6 +65687,55 @@ mod tests {
             let (_, color, _) = conversation::log_mark(&outcome);
             assert!(color == theme::TEXT_SECONDARY);
         }
+    }
+
+    #[test]
+    fn 圧縮の失敗は_ボタンで始めたときだけ_会話を消去して再開する帯を出し_確認してから始める() {
+        let dir = workspace();
+        let mut app = ollama_app(dir.path());
+        let failed = |manual| {
+            UiEvent::Compact(compact::Event::Failed {
+                error: "HTTP 400: x".to_owned(),
+                manual,
+            })
+        };
+        let before = vec![Message::User("before".to_owned())];
+        app.agent_mut().history.set(before);
+        // 返事のあとの自動の圧縮では、知らせの行だけを足す。
+        app.agent_mut().busy = true;
+        app.agent().tx.send(failed(false)).unwrap();
+        app.agent().tx.send(UiEvent::Finished).unwrap();
+        app.handle_events(1.0);
+        assert!(!app.agent().busy && !app.agent().reset_offer);
+        assert!(matches!(
+            app.agent().items.last(),
+            Some(ChatItem::Notice { text, .. }) if text.contains("HTTP 400: x")
+        ));
+        app.agent().tx.send(failed(true)).unwrap();
+        app.handle_events(2.0);
+        assert!(app.agent().reset_offer);
+        let open = app.l.t("compact_reset_open");
+        let submit = app.l.t("compact_reset_submit");
+        app.select_agent(0);
+        let mut harness = harness(app);
+        harness.run_steps(3);
+        harness.get_by_label(&open).click();
+        harness.run_steps(3);
+        // 確認で決めるまでは始めない。
+        assert!(!harness.state().agent().busy);
+        harness.get_by_label(&submit).click();
+        harness.run_steps(3);
+        assert!(!harness.state().agent().reset_offer);
+        assert!(harness.state().resetting.is_none());
+        let requested = harness.state().l.t("compact_reset_requested");
+        assert!(
+            harness
+                .state()
+                .agent()
+                .items
+                .iter()
+                .any(|item| matches!(item, ChatItem::Notice { text, .. } if *text == requested))
+        );
     }
 
     #[test]

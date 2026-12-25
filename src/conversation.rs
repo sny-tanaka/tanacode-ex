@@ -4114,7 +4114,7 @@ pub(super) fn post_row(
         ui.painter().set(flash, shape);
     }
     // 投稿せずに終えた・失敗した・利用枠の上限で停止した作業は、投稿の下に出来事の行で出す。
-    for ((name, end), mark) in row.quiet.iter().zip(&post.quiet) {
+    for ((name, end, refused), mark) in row.quiet.iter().zip(&post.quiet) {
         event_row(ui, &work_end_row(l, name, *end, view.now));
         if matches!(end, crate::channel::WorkEnd::Failed { .. }) {
             ui.horizontal(|ui| {
@@ -4130,6 +4130,21 @@ pub(super) fn post_row(
                     });
                 }
             });
+            if let Some(refused) = refused {
+                Frame::new()
+                    .inner_margin(Margin {
+                        left: (tokens::SP_16 + tokens::AV_36 + tokens::SP_12) as i8,
+                        right: tokens::SP_16 as i8,
+                        ..Margin::ZERO
+                    })
+                    .show(ui, |ui| {
+                        ui.add(Prose::new(
+                            RichText::new(refused)
+                                .font(TextRole::Label.font())
+                                .color(theme::DANGER),
+                        ));
+                    });
+            }
         }
     }
     // Tab で行を選べるようにし、選んでいる間（帯のボタンに移っている間も）は帯を出す。

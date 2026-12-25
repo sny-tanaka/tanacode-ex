@@ -417,7 +417,7 @@ impl TanacodeApp {
         if !quiet.is_empty() {
             item["quiet"] = quiet
                 .iter()
-                .map(|(name, end)| {
+                .map(|(name, end, _)| {
                     let row = conversation::work_end_row(&self.l, name, *end, now);
                     let text: String = row.parts.iter().map(|(text, _)| text.as_str()).collect();
                     match row.time {

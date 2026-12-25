@@ -2894,6 +2894,8 @@ pub(crate) struct TanacodeApp {
     open_thread: Option<String>,
     /// チャンネルを見ている間、右の作業台にフォルダを映すメンバー（チャンネルの ID ごと。アプリを閉じるまで）。
     member_folders: HashMap<String, String>,
+    /// 「もう一度依頼」で始められなかった理由（投稿とエージェントの ID ごと）。投稿の下のボタンの後ろに出す。
+    ask_refusals: HashMap<(String, String), String>,
     /// チャンネルとスレッドに投稿する入力欄（いま見ている場所の物。ほかの場所の書きかけは `drafts` にしまう）。
     channel_input: String,
     thread_input: String,
@@ -3736,6 +3738,7 @@ impl TanacodeApp {
             view: View::Channel(0),
             open_thread: None,
             member_folders: HashMap::new(),
+            ask_refusals: HashMap::new(),
             channel_input: String::new(),
             drafts,
             draft_seen: (0, None),
@@ -6990,13 +6993,14 @@ impl TanacodeApp {
         }
     }
 
-    /// 投稿で始めた作業の、投稿からはわからない終わり方（エージェントの名前と）。
-    fn work_ends(&self, post: &Post) -> Vec<(String, channel::WorkEnd)> {
+    /// 投稿で始めた作業の、投稿からはわからない終わり方（エージェントの名前と、「もう一度依頼」で始められなかった理由と）。
+    fn work_ends(&self, post: &Post) -> Vec<WorkEndRow> {
         post.quiet
             .iter()
             .map(|mark| {
                 let name = self.member_name(&Member::Agent(mark.agent.clone()));
-                (name, mark.end)
+                let spot = (post.id.clone(), mark.agent.clone());
+                (name, mark.end, self.ask_refusals.get(&spot).cloned())
             })
             .collect()
     }
@@ -12397,7 +12401,33 @@ impl TanacodeApp {
         prompt
     }
 
-    /// エラーで停止した作業を、同じ投稿からもう一度依頼します。投稿の下の「エラーで停止しました」は消します。
+    /// 投稿 `post` をエージェント `target` にもう一度届けるときの、元と同じ届ける理由。
+    fn reason_of(&self, index: usize, post: &Post, target: usize) -> DeliveryReason {
+        let unmentioned = |thread| DeliveryReason::Unmentioned {
+            posts: vec![post.id.clone()],
+            included: vec![post.id.clone()],
+            thread,
+        };
+        let mut earlier = post
+            .parent
+            .as_deref()
+            .map(|root| self.channels[index].thread_any(root))
+            .unwrap_or_default();
+        if let Some(at) = earlier.iter().position(|other| other.id == post.id) {
+            earlier.truncate(at);
+        }
+        match self.thread_followers(index, &post.author, &post.mentions, &earlier) {
+            Followers::Direct(agents) if agents.contains(&target) => DeliveryReason::Mention,
+            Followers::Shared(agents) if agents.contains(&target) => unmentioned(true),
+            _ if self.unmentioned_listener(index, &post.author, &post.mentions) == Some(target) => {
+                unmentioned(false)
+            }
+            _ => DeliveryReason::Mention,
+        }
+    }
+
+    /// エラーで停止した作業を、同じ投稿からもう一度依頼します。届いたら投稿の下の「エラーで停止しました」を消し、
+    /// 始められなければ残して理由を添えます。
     fn ask_again(&mut self, index: usize, post: &str, agent: &str, now: f64) {
         let Some(target) = self
             .agent_index(agent)
@@ -12405,21 +12435,20 @@ impl TanacodeApp {
         else {
             return;
         };
-        let cleared = self.change_post(index, post, |post| {
-            let count = post.quiet.len();
-            post.quiet.retain(|mark| mark.agent != agent);
-            (post.clone(), post.quiet.len() != count)
+        let marked = self.change_post(index, post, |post| {
+            let marked = post.quiet.iter().any(|mark| mark.agent == agent);
+            ((marked && !post.deleted()).then(|| post.clone()), false)
         });
-        let Ok(Some(post)) = cleared else {
+        let Ok(Some(Some(post))) = marked else {
             return;
         };
-        self.save_channel(index);
-        if post.deleted() {
-            return;
-        }
+        let reason = self.reason_of(index, &post, target);
         let header = self
             .l
-            .t("mention_header")
+            .t(match &reason {
+                DeliveryReason::Unmentioned { .. } => "unmentioned_header",
+                _ => "mention_header",
+            })
             .replace("{place}", &self.place_of(index, post.parent.as_deref()))
             .replace("{from}", &self.member_name(&post.author));
         let head = format!("[{header}]\n");
@@ -12454,9 +12483,22 @@ impl TanacodeApp {
             mcp_resources: Vec::new(),
             read_posts: vec![post.id.clone()],
             quotes,
-            reason: DeliveryReason::Mention,
+            reason,
         };
-        self.deliver(target, delivery, now);
+        let spot = (post.id.clone(), agent.to_owned());
+        if let Some(refusal) = self.deliver(target, delivery, now) {
+            self.ask_refusals.insert(spot, refusal);
+            return;
+        }
+        self.ask_refusals.remove(&spot);
+        let cleared = self.change_post(index, &post.id, |post| {
+            let count = post.quiet.len();
+            post.quiet.retain(|mark| mark.agent != agent);
+            ((), post.quiet.len() != count)
+        });
+        if matches!(cleared, Ok(Some(()))) {
+            self.save_channel(index);
+        }
     }
 
     /// スレッドの中の、人のメンションの無い投稿を届けるエージェント。`earlier` はそのスレッドのここまでの投稿で、だれかが
@@ -13252,9 +13294,10 @@ impl TanacodeApp {
 
     /// 新しく届いたメンションをセッションに届けます。動いている間と、受け箱にまだ始めていない依頼があるとき
     /// （確認の届け直しを待つ間など）は、受け箱の後ろに積みます（先に届いた依頼を追い越さない）。
-    fn deliver(&mut self, index: usize, delivery: Delivery, now: f64) {
+    /// 始められず、受け箱にも残さなかったときだけ、その理由を返します。
+    fn deliver(&mut self, index: usize, delivery: Delivery, now: f64) -> Option<String> {
         let held = self.queues_delivery(index);
-        self.deliver_unless(index, delivery, now, held);
+        self.deliver_unless(index, delivery, now, held)
     }
 
     /// 新しく届いた依頼を、すぐ始めずに受け箱に積むか（`deliver` と、束の履歴を省く `publish` で同じ条件を使う）。
@@ -13270,17 +13313,24 @@ impl TanacodeApp {
     }
 
     /// メンションをセッションに届けます。動いている間か `held` なら、あとで始めるよう受け箱に取っておきます。
-    fn deliver_unless(&mut self, index: usize, delivery: Delivery, now: f64, held: bool) {
+    /// 始められず、受け箱にも残さなかったときだけ、その理由を返します。
+    fn deliver_unless(
+        &mut self,
+        index: usize,
+        delivery: Delivery,
+        now: f64,
+        held: bool,
+    ) -> Option<String> {
         let agent = &mut self.agents[index];
         if agent.busy || held {
             self.enqueue(index, delivery);
-            return;
+            return None;
         }
         // 受け箱を通らずに始まる依頼（手の空いたエージェントへのメンション・確認への答え）も、会話を読めなければ受け箱の先頭に
         // 残し、読めたら始める（ここへ来るのは、受け箱が空か、先に始める依頼なので、順は入れ替わらない）。
         if let Some(stall) = self.unread_stall(index, now) {
             self.stall_inbox(index, 0, delivery, stall);
-            return;
+            return None;
         }
         // 始められなかったら、受け箱へそのまま戻す（呼んだスキルなどを取り出す前に写す）。
         let unstarted = delivery.typed().is_some().then(|| delivery.clone());
@@ -13410,7 +13460,7 @@ impl TanacodeApp {
             agent.sent_skill = None;
             let reason = self.l.t(key);
             self.stall_inbox(index, 0, unstarted, ("inbox_stalled", reason));
-            return;
+            return None;
         }
         self.notify_lost("attach_queued_lost", &lost);
         if let Some(typed) = typed {
@@ -13448,7 +13498,9 @@ impl TanacodeApp {
             });
             agent.unread = self.view != View::Agent(index);
             self.save_agent(index);
+            return Some(message);
         }
+        None
     }
 
     /// 動いている間に届いた依頼を受け箱に積みます。メンションの無い投稿は、受け箱の最後がメンションの無い投稿の束で、
@@ -18670,6 +18722,7 @@ impl TanacodeApp {
                                 let editing = view.editing == Some(post.id.as_str());
                                 let key = post_row_key(
                                     post,
+                                    &self.work_ends(post),
                                     (new_day, line, continued),
                                     fold.map(|fold| {
                                         let name = self.thread_names.get(&post.id);
@@ -19097,6 +19150,7 @@ impl TanacodeApp {
                                     let editing = view.editing == Some(post.id.as_str());
                                     let key = post_row_key(
                                         post,
+                                        &self.work_ends(post),
                                         (new_day, line, continued),
                                         None,
                                         &self.translations,
@@ -31641,6 +31695,7 @@ fn chat_item_key(
 /// 直す欄の高さを残さないためです。
 fn post_row_key(
     post: &Post,
+    ends: &[WorkEndRow],
     (new_day, line, continued): (bool, bool, bool),
     thread: Option<(
         &crate::channel_counts::ThreadFold,
@@ -31671,7 +31726,7 @@ fn post_row_key(
     });
     crate::virtual_rows::key((
         (&post.id, &post.text, post.edited_at, post.deleted_at),
-        (&reactions, &post.images, card, &post.quiet, &post.mentions),
+        (&reactions, &post.images, card, ends, &post.mentions),
         // 引用の箱の高さは列の幅だけで決まるので、元の投稿の中身は入れない（`quote::quote_box`）。
         (new_day, line, continued, thread, post.quote.is_some()),
         translation,
@@ -33769,12 +33824,15 @@ impl ThreadSummary {
     }
 }
 
+/// 投稿の下に出す作業の終わり方 1 つ（エージェントの名前・終わり方・「もう一度依頼」で始められなかった理由）。
+type WorkEndRow = (String, channel::WorkEnd, Option<String>);
+
 /// 1 行に出す投稿。
 struct PostRow<'a> {
     post: &'a Post,
     author: String,
     /// 投稿で始めた作業の終わり方（`TanacodeApp::work_ends`）。
-    quiet: Vec<(String, channel::WorkEnd)>,
+    quiet: Vec<WorkEndRow>,
     /// 同じ人がすぐ前にも投稿していれば真（アイコンと名前を繰り返さない）。
     continued: bool,
     /// チャンネル直下なら Some（返信が無くても、操作の帯に「スレッドで返信」を出す）。
@@ -40990,6 +41048,67 @@ mod tests {
     }
 
     #[test]
+    fn もう一度依頼しても始められなければ_行とボタンと理由を投稿の下に残す() {
+        let dir = workspace();
+        let mut app = empty_app(true, dir.path());
+        let root = channel_request(&mut app, "直して");
+        let agent = app.agents[1].key.clone();
+        let failed = UiEvent::Failed("x".to_owned());
+        app.agents[1].tx.send(failed).unwrap();
+        app.handle_events(1.0);
+        app.toasts = Toasts::default();
+        app.select_channel(0);
+        let connections = std::mem::take(&mut app.settings.connections);
+        let posts = app.channels[0].posts.len();
+        let mut harness = harness(app);
+        harness.run_steps(3);
+        harness
+            .get_by_role_and_label(Role::Button, "もう一度依頼")
+            .click();
+        harness.run_steps(3);
+        let refused = harness.state().l.t(SetupBlock::Connection.key());
+        assert!(harness.query_by_label(&refused).is_some());
+        assert!(
+            harness
+                .query_by_role_and_label(Role::Button, "もう一度依頼")
+                .is_some()
+        );
+        let app = harness.state_mut();
+        assert_eq!(app.channels[0].find(&root).unwrap().quiet.len(), 1);
+        assert_eq!(app.channels[0].posts.len(), posts);
+        // 接続を戻して依頼できたら、行も理由も消える。
+        app.settings.connections = connections;
+        app.ask_again(0, &root, &agent, 2.0);
+        assert!(app.agents[1].busy);
+        assert!(app.channels[0].find(&root).unwrap().quiet.is_empty());
+        assert!(app.ask_refusals.is_empty());
+    }
+
+    #[test]
+    fn メンションの無い投稿へのもう一度の依頼は_元と同じ理由で届く() {
+        let dir = workspace();
+        let mut app = empty_app(true, dir.path());
+        app.channels[0].master_hears_all = true;
+        let text = "メモです".to_owned();
+        let (post, _) = app.publish(0, Member::User, text, None, 0.0);
+        assert!(app.agents[0].busy);
+        let failed = UiEvent::Failed("x".to_owned());
+        app.agents[0].tx.send(failed).unwrap();
+        app.handle_events(1.0);
+        assert_eq!(app.channels[0].find(&post).unwrap().quiet.len(), 1);
+        // 作業中に頼んだことにして、受け箱に積まれた中身を見る。
+        app.agents[0].busy = true;
+        let agent = app.agents[0].key.clone();
+        app.ask_again(0, &post, &agent, 2.0);
+        let queued = app.agents[0].inbox.back().unwrap();
+        assert!(matches!(
+            &queued.reason,
+            DeliveryReason::Unmentioned { posts, thread: false, .. } if *posts == [post.clone()]
+        ));
+        assert!(app.channels[0].find(&post).unwrap().quiet.is_empty());
+    }
+
+    #[test]
     fn 利用枠の上限で止まったら_再開する時刻と一緒に投稿の下に出す() {
         let dir = workspace();
         let mut app = empty_app(true, dir.path());
@@ -41005,7 +41124,7 @@ mod tests {
         tx.send(UiEvent::Failed("上限".to_owned())).unwrap();
         app.handle_events(1.0);
         let post = app.channels[0].find(&root).unwrap();
-        let [(name, end)] = &app.work_ends(post)[..] else {
+        let [(name, end, _)] = &app.work_ends(post)[..] else {
             panic!("{:?}", post.quiet);
         };
         let channel::WorkEnd::UsageLimit {

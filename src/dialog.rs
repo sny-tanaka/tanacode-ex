@@ -66,6 +66,47 @@ impl DialogSize {
 pub(crate) struct DialogResponse<R> {
     pub(crate) inner: R,
     pub(crate) close: bool,
+    /// Esc で閉じた（押し間違えやすいので、書きかけのあるダイアログは次に開いたときに戻す）。
+    pub(crate) escaped: bool,
+}
+
+/// 同じ描画の中で、入力欄からダイアログへ伝えること。描画の番号を持たせ、前の描画の物は使わない。
+#[derive(Clone, Copy)]
+enum FieldNote {
+    /// 開いた直後なので、最初の入力欄がフォーカスを受け取る。
+    WantsFocus,
+    /// 複数行の欄がある（Enter は改行）。
+    Multiline,
+    /// 検索・その場の名前の欄が Enter を使った。
+    EnterUsed,
+}
+
+fn note_id(note: FieldNote) -> Id {
+    Id::unique(("dialog_field", note as u8))
+}
+
+fn set_note(ctx: &egui::Context, note: FieldNote) {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|data| data.insert_temp(note_id(note), pass));
+}
+
+fn take_note(ctx: &egui::Context, note: FieldNote) -> bool {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|data| data.remove_temp::<u64>(note_id(note))) == Some(pass)
+}
+
+/// 入力欄（`widgets::TextField`）を描いたら呼びます。`own_enter` は、Enter を自分で使う欄か。
+pub(crate) fn field_drawn(response: &egui::Response, multiline: bool, own_enter: bool) {
+    let ctx = &response.ctx;
+    if response.enabled() && take_note(ctx, FieldNote::WantsFocus) {
+        response.request_focus();
+    }
+    if multiline {
+        set_note(ctx, FieldNote::Multiline);
+    }
+    if own_enter && response.lost_focus() {
+        set_note(ctx, FieldNote::EnterUsed);
+    }
 }
 
 /// ダイアログ 1 枚。`show` の中で `DialogUi::body` と `DialogUi::footer` を順に呼びます。
@@ -149,6 +190,10 @@ impl<'a> Dialog<'a> {
             .inner_margin(Margin::ZERO);
         let max_height = ctx.content_rect().height() * MAX_HEIGHT_RATIO;
         let size = self.size;
+        // 設定のウィンドウは、開いただけで欄に書き込める形にしない。
+        if first && self.header.is_some() && !self.focus_close && size != DialogSize::ExtraLarge {
+            set_note(ctx, FieldNote::WantsFocus);
+        }
         let modal = egui::Modal::new(self.id)
             .area(area)
             .backdrop_color(tokens::SCRIM.gamma_multiply(t))
@@ -181,6 +226,7 @@ impl<'a> Dialog<'a> {
                     size,
                     body_max,
                     below_header: top + header_height,
+                    first,
                 };
                 let inner = content(&mut parts);
                 (inner, closed)
@@ -193,6 +239,7 @@ impl<'a> Dialog<'a> {
         DialogResponse {
             inner,
             close: closed || escape || outside || modal.response.should_close(),
+            escaped: escape,
         }
     }
 }
@@ -204,6 +251,8 @@ pub(crate) struct DialogUi<'u> {
     body_max: f32,
     /// 見出しと下の線のすぐ下（見出しが無ければダイアログの上端）。
     below_header: f32,
+    /// 開いた最初の描画か（ダイアログを開いた Enter で、そのまま決定しない）。
+    first: bool,
 }
 
 /// 本文の下端に重ねる、面の色へ薄める帯の高さ。
@@ -271,8 +320,34 @@ impl DialogUi<'_> {
         add(&mut child)
     }
 
-    /// 下の帯（上に線・内側 12×16・決定はいちばん右）。
+    /// ⌘Enter か、複数行の欄が無いときの Enter が押されたか。ボタンや選択の欄にフォーカスがあれば、その部品に任せます。
+    fn enter_pressed(&self) -> bool {
+        let ctx = self.ui.ctx();
+        let plain = !take_note(ctx, FieldNote::Multiline) & !take_note(ctx, FieldNote::EnterUsed)
+            && ctx.memory(|memory| memory.focused()).is_none();
+        if self.first
+            || egui::Popup::is_any_open(ctx)
+            || ctx.memory(|memory| memory.top_modal_layer()) != Some(self.ui.layer_id())
+        {
+            return false;
+        }
+        ctx.input(|input| {
+            input.events.iter().any(|event| match event {
+                egui::Event::Key {
+                    key: Key::Enter,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } => modifiers.command_only() || plain && modifiers.is_none(),
+                _ => false,
+            })
+        })
+    }
+
+    /// 下の帯（上に線・内側 12×16・決定はいちばん右）。⌘Enter と、複数行の欄が無ければ Enter でも決定します。
     pub(crate) fn footer(&mut self, footer: DialogFooter<'_>) -> Option<DialogChoice> {
+        let entered = self.enter_pressed() && footer.takes_enter();
         let ui = &mut *self.ui;
         let y = ui.cursor().top();
         ui.painter().hline(
@@ -288,6 +363,7 @@ impl DialogUi<'_> {
                 footer.show_bare(ui)
             })
             .inner
+            .or(entered.then_some(DialogChoice::Confirm))
     }
 }
 

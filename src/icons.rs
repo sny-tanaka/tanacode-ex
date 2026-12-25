@@ -1352,6 +1352,13 @@ impl<'a> DialogFooter<'a> {
         self
     }
 
+    /// Enter で決定してよいか（決定があって押せる。危ない決定は、押し間違えないようクリックだけにする）。
+    pub(crate) fn takes_enter(&self) -> bool {
+        self.confirm
+            .as_ref()
+            .is_some_and(|confirm| confirm.enabled && !confirm.is_danger())
+    }
+
     /// 上に少し間を空けて、ボタンを並べます（ダイアログの外の、パネルの中のフォーム）。押されたボタンを返します。
     pub(crate) fn show(self, ui: &mut Ui) -> Option<DialogChoice> {
         ui.add_space(crate::tokens::SP_12);

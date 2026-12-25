@@ -340,6 +340,8 @@ impl<'a> TextField<'a> {
             response.mark_changed();
             response.request_focus();
         }
+        let own_enter = matches!(self.kind, FieldKind::Search | FieldKind::Rename);
+        crate::dialog::field_drawn(&response, false, own_enter);
         let active = enabled && (response.has_focus() || ui.rect_contains_pointer(rect));
         ui.painter().set(
             background,
@@ -379,6 +381,7 @@ impl<'a> TextField<'a> {
             });
         let rect = shown.response.rect;
         let response = shown.inner;
+        crate::dialog::field_drawn(&response, true, false);
         let active = enabled && (response.has_focus() || ui.rect_contains_pointer(rect));
         ui.painter().rect_stroke(
             rect,

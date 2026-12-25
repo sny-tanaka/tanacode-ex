@@ -474,10 +474,19 @@ impl TanacodeApp {
                     .collect::<Vec<_>>()
                     .join(" · ")
             };
+            // 頼んだエージェントがもういなければ、答えは届いていない（Mac のカードと同じ文を先に出す）。
+            let undelivered = answered.is_some_and(|answered| answered.delivered == Some(false));
+            let gone = l.t("card_agent_gone");
+            let text = if undelivered && text != gone {
+                format!("{gone} · {text}")
+            } else {
+                text
+            };
             return Some(json!({
                 "state": "answered",
                 "title": title,
                 "text": ra::clip(&text),
+                "undelivered": undelivered,
                 "declined": answered.is_none_or(|answered| answered.declined),
             }));
         }

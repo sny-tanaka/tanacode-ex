@@ -1584,9 +1584,11 @@ pub(crate) fn complete_mention(
     let word = after
         .find(|char: char| !(char.is_ascii() && is_name_char(char)))
         .unwrap_or(after.len());
-    let cut = chosen
-        .get(partial.len()..)
-        .is_some_and(|rest| rest.starts_with(&after[..word]));
+    // `@` だけなら、後ろの英単語が名前の続きとは言えない（`@|code を直して`）。
+    let cut = !partial.is_empty()
+        && chosen
+            .get(partial.len()..)
+            .is_some_and(|rest| rest.starts_with(&after[..word]));
     let end = end + if cut { whole.max(word) } else { whole };
     // 後ろに空白があれば、重ねない。
     let end = end + usize::from(text[end..].starts_with(' '));
@@ -2279,6 +2281,11 @@ pub(crate) mod tests {
         );
         assert_eq!(complete("@coderby", 3, "coder"), done("@coder derby", 7));
         assert_eq!(complete("@design", 1, "coder"), done("@coder design", 7));
+        // `@` だけを入れたなら、後ろの単語が名前の書き出しと同じでも残す。
+        assert_eq!(
+            complete("@code を直して", 1, "coder"),
+            done("@coder code を直して", 7)
+        );
         assert_eq!(
             complete("お願い @co", 7, "coder"),
             done("お願い @coder ", 11)

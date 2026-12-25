@@ -492,6 +492,8 @@ fn 確認待ちに答えたあとも_並びの続きへ進む() {
             answers: Vec::new(),
             declined: false,
             closed: false,
+            delivered: None,
+            reason: None,
         });
     };
     next_await(&mut harness);

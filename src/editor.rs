@@ -271,6 +271,8 @@ pub(crate) struct Editor {
     draft: Option<Draft>,
     /// ウォークスルーで示している範囲（ファイルと行）。
     pub(crate) highlight: Option<(PathBuf, usize, usize)>,
+    /// コメントと質問の場所を、作業フォルダからの相対パスでなくフルパスで書くか（受け手が別のフォルダで働くとき）。
+    pub(crate) full_places: bool,
     /// 空の状態の「⌘P で探す」が押された（呼ぶ側が `take_find_request` で受け取る）。
     find_requested: bool,
     /// PDF のビューアのページを開く口（内蔵ブラウザ。テストでは偽物）。
@@ -289,7 +291,6 @@ pub(crate) struct Ask {
 /// 書いている途中のレビューコメント。
 struct Draft {
     path: PathBuf,
-    relative: String,
     start: usize,
     end: usize,
     text: String,
@@ -307,6 +308,7 @@ impl Default for Editor {
             confirm_close: None,
             draft: None,
             highlight: None,
+            full_places: false,
             find_requested: false,
             pdf: pdf_view::CEF_BACKEND,
             diagrams: Diagrams::default(),
@@ -517,6 +519,11 @@ impl Editor {
 
     pub(crate) fn active_path(&self) -> Option<&Path> {
         self.tabs.get(self.active).map(|tab| tab.path.as_path())
+    }
+
+    /// 選んでいるタブを開いたときに見ていた作業フォルダ。
+    pub(crate) fn active_home(&self) -> Option<&Path> {
+        self.tabs.get(self.active).map(|tab| tab.home.as_path())
     }
 
     /// 選んでいる画像のタブが ⌘＋ と ⌘− を使うか。
@@ -760,7 +767,11 @@ impl Editor {
                     }
                 });
         }
-        let relative = tab.parts.join("/");
+        let relative = if self.full_places {
+            tab.path.to_string_lossy().into_owned()
+        } else {
+            tab.parts.join("/")
+        };
         let mut asked = None;
         if let Some(draft) = &mut self.draft
             && draft.path == tab.path
@@ -777,7 +788,7 @@ impl Editor {
                 )
                 .show(ui, |ui| {
                     let place = ReviewComment {
-                        path: draft.relative.clone(),
+                        path: relative.clone(),
                         start: draft.start,
                         end: draft.end,
                         quote: String::new(),
@@ -830,7 +841,7 @@ impl Editor {
                 });
             if ask && !draft.text.trim().is_empty() {
                 let location = ReviewComment {
-                    path: draft.relative.clone(),
+                    path: relative.clone(),
                     start: draft.start,
                     end: draft.end,
                     quote: String::new(),
@@ -846,7 +857,7 @@ impl Editor {
             }
             if add && !draft.text.trim().is_empty() {
                 comments.push(ReviewComment {
-                    path: draft.relative.clone(),
+                    path: relative.clone(),
                     start: draft.start,
                     end: draft.end,
                     quote: review::quote(&file.text, draft.start, draft.end),
@@ -946,7 +957,6 @@ impl Editor {
                 .unwrap_or_default();
             self.draft = Some(Draft {
                 path: tab.path.clone(),
-                relative,
                 start,
                 end,
                 text,

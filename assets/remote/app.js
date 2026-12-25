@@ -2609,9 +2609,9 @@
         : questionCard(card, one, (answers) => reply('question', { answers }));
       return showAnswer(node, one);
     }
-    const node = el('div', `card-done${card.declined ? ' declined' : ''}`);
+    const node = el('div', `card-done${card.undelivered ? ' undelivered' : card.declined ? ' declined' : ''}`);
     const head = el('div', 'card-done-head');
-    head.append(icon(card.state === 'log' ? 'crown' : card.declined ? 'error_circle' : 'check_circle'), el('span', '', card.title));
+    head.append(icon(card.state === 'log' ? 'crown' : card.undelivered ? 'warning' : card.declined ? 'error_circle' : 'check_circle'), el('span', '', card.title));
     node.append(head);
     if (card.text) node.append(el('div', 'card-done-text', card.text));
     for (const row of card.rows || []) node.append(el('div', 'card-done-row', row));

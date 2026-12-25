@@ -7420,6 +7420,43 @@ impl TanacodeApp {
         .unwrap_or_else(|| self.current())
     }
 
+    /// エディタで選んでいるファイルへの行コメントと「ここを聞く」の宛先。ほかのフォルダから残っているタブなら、
+    /// 映しているフォルダの持ち主でなく、そのタブを開いたフォルダの持ち主です。持ち主がもういなければ `None`。
+    fn comment_owner(&self) -> Option<usize> {
+        let shown = self.workbench_owner();
+        let Some(home) = self.editor.active_home() else {
+            return Some(shown);
+        };
+        if self.workbench_folder().as_deref() == Some(home) {
+            return Some(shown);
+        }
+        let current = match self.view {
+            View::Channel(index) if self.focus.is_none() => Some(index),
+            _ => {
+                let id = &self.agents[shown].channel;
+                self.channels.iter().position(|channel| &channel.id == id)
+            }
+        };
+        let live = |index: &usize| !self.agents[*index].archived;
+        let works_here = |index: &usize| self.agents[*index].workspace.as_deref() == Some(home);
+        // 見ているチャンネルを先に探す（同じフォルダを使うチャンネルが、ほかにもあるとき）。
+        current
+            .into_iter()
+            .chain(0..self.channels.len())
+            .find_map(|index| {
+                let channel = &self.channels[index];
+                if self.channel_workspace(channel).as_deref() == Some(home) {
+                    return self.agent_index(&channel.master).filter(live);
+                }
+                channel
+                    .members
+                    .iter()
+                    .filter_map(|key| self.agent_index(key))
+                    .find(|index| live(index) && works_here(index))
+            })
+            .or_else(|| (0..self.agents.len()).find(|index| live(index) && works_here(index)))
+    }
+
     /// チャンネル（位置）のフォルダとは別のフォルダ（専用の worktree）で働くメンバー。
     fn members_with_folder(&self, index: usize) -> Vec<usize> {
         let channel = &self.channels[index];
@@ -15362,8 +15399,11 @@ impl TanacodeApp {
             crate::file_drop::register_editor(ui.ctx(), area);
         }
         let hovering = droppable && crate::file_drop::hovering(ui.ctx(), area);
-        // 場所は相対パスで書くので、映しているフォルダの持ち主に届ける（別の worktree の同じ名前のファイルと取り違えない）。
-        let owner = self.workbench_owner();
+        // 場所は相対パスで書くので、ファイルのあるフォルダの持ち主に届ける（別の worktree の同じ名前のファイルと
+        // 取り違えない）。持ち主がもういなければ、映しているフォルダの持ち主にフルパスで伝える。
+        let owner = self.comment_owner();
+        self.editor.full_places = owner.is_none();
+        let owner = owner.unwrap_or_else(|| self.workbench_owner());
         let comments = self
             .review_comments
             .entry(self.agents[owner].key.clone())
@@ -19896,8 +19936,10 @@ impl TanacodeApp {
         let cursor = egui::text_edit::TextEditState::load(ui.ctx(), input_id)
             .and_then(|state| state.cursor.char_range())
             .map_or(usize::MAX, |range| range.primary.index.into());
-        let mention =
-            channel::partial_mention(&input, cursor).map(|(at, partial)| (at, partial.to_owned()));
+        let mention = typed_last(ui, input_id, &key, &input, cursor)
+            .then(|| channel::partial_mention(&input, cursor))
+            .flatten()
+            .map(|(at, partial)| (at, partial.to_owned()));
         let matches: Vec<usize> = mention.as_ref().map_or_else(Vec::new, |(_, partial)| {
             let names: Vec<String> = candidates.iter().map(|(name, _)| name.clone()).collect();
             channel::mention_matches(&names, partial)
@@ -20763,10 +20805,8 @@ impl TanacodeApp {
                         }
                         ui.add(
                             egui::Label::new(RichText::new(text).color(theme::TEXT_PRIMARY))
-                                .show_tooltip_when_elided(false)
                                 .truncate(),
-                        )
-                        .tip(whole);
+                        );
                     });
                 });
             });
@@ -34282,6 +34322,36 @@ fn suggestion_popup(
     chosen
 }
 
+/// 入力欄 `key` で最後にしたのが、文を変えることか。カーソルを動かしただけのときと、開いたばかりの欄では偽です。
+/// 候補の一覧は ↑↓ と Enter を受け取るので、書き終えた `@名前` にカーソルを置いただけで開かないようにします。
+fn typed_last(ui: &Ui, input_id: egui::Id, key: &ComposerKey, text: &str, cursor: usize) -> bool {
+    /// 前のフレームの欄・文・カーソルと、そのときの答え。
+    #[derive(Clone, Copy)]
+    struct Seen {
+        key: u64,
+        text: u64,
+        cursor: usize,
+        typed: bool,
+    }
+    let id = input_id.with("typed_last");
+    let (key, hash) = (hash_of(key), hash_of(text));
+    // 欄の文の終わりより後ろは、文の終わりと同じ。
+    let cursor = cursor.min(text.chars().count());
+    let typed = ui
+        .data(|data| data.get_temp::<Seen>(id))
+        .is_some_and(|seen| {
+            seen.key == key && (seen.text != hash || (seen.typed && seen.cursor == cursor))
+        });
+    let seen = Seen {
+        key,
+        text: hash,
+        cursor,
+        typed,
+    };
+    ui.data_mut(|data| data.insert_temp(id, seen));
+    typed
+}
+
 /// 一覧を出している間は、Tab・↑↓・Esc を入力欄が受け取り、フォーカスを外へ動かさない（入力欄を足したあとに呼びます）。
 /// egui は Esc を押すとフォーカスを外すので、`lock_focus` だけでは Esc で一覧を閉じられません。
 fn hold_suggestion_keys(ui: &Ui, input_id: egui::Id, open: bool) {
@@ -43758,6 +43828,18 @@ mod tests {
             .find(|item| item["row"] == post)
             .unwrap();
         assert_eq!(item["card"]["state"], "answered");
+        assert_eq!(item["card"]["undelivered"], false);
+        // 頼んだエージェントがもういなければ、済んだ印でなく、届いていないことを伝える。
+        let found = app.channels[0].posts.iter_mut().find(|p| p.id == post);
+        let card = found.unwrap().card.as_mut().unwrap();
+        card.answered.as_mut().unwrap().delivered = Some(false);
+        app.sync_remote_app(23.0);
+        let shown = remote_conversation_json(&app, &thread);
+        let items = shown["items"].as_array().unwrap();
+        let card = &items.iter().find(|item| item["row"] == post).unwrap()["card"];
+        assert_eq!(card["undelivered"], true);
+        let text = card["text"].as_str().unwrap();
+        assert!(text.starts_with(&app.l.t("card_agent_gone")), "{text}");
     }
 
     /// スマホからの、人を待つ頼みへの答え 1 つ。返事を返します。
@@ -50902,6 +50984,66 @@ mod tests {
         assert!(!app.review_comments.contains_key(&keys[0]));
         assert!(app.agents[1].input.contains("rename"));
         assert_eq!(app.agents[0].input, "");
+    }
+
+    #[test]
+    fn 別のフォルダから残ったタブのコメントと質問は_そのフォルダの持ち主に届く() {
+        let dir = workspace();
+        let own = tempfile::tempdir().unwrap();
+        for folder in [dir.path(), own.path()] {
+            std::fs::write(folder.join("notes.txt"), "one\ntwo\n").unwrap();
+        }
+        let mut app = empty_app(false, dir.path());
+        app.invite_new_agent(0, None, None);
+        app.toasts = Toasts::default();
+        app.agents[1].workspace = Some(own.path().to_path_buf());
+        app.agents[0].busy = true;
+        app.agents[1].busy = true;
+        app.select_channel(0);
+        app.tab = WorkbenchTab::Editor;
+        let keys = [app.agents[0].key.clone(), app.agents[1].key.clone()];
+        let channel = app.channels[0].id.clone();
+        app.member_folders.insert(channel.clone(), keys[1].clone());
+        let mut harness = harness(app);
+        harness.run_steps(2);
+        let file = own.path().join("notes.txt");
+        let app = harness.state_mut();
+        app.editor.open(own.path(), &file);
+        app.editor.replace_text_for_test(0, "one\nedited\n");
+        // チャンネルのフォルダに戻しても、未保存のタブは残る。
+        app.member_folders.remove(&channel);
+        harness.run_steps(2);
+        let app = harness.state();
+        assert_eq!(app.workbench_folder().as_deref(), Some(dir.path()));
+        assert_eq!(app.editor.active_path(), Some(file.as_path()));
+        assert_eq!((app.workbench_owner(), app.comment_owner()), (0, Some(1)));
+        let write = |harness: &mut Harness<'_, TanacodeApp>, button: &str| {
+            let button = harness.state().l.t(button);
+            let gutter = harness.state().l.t("review_add");
+            harness.get_by_role_and_label(Role::Button, &gutter).click();
+            harness.run_steps(2);
+            let hint = harness.state().l.t("review_placeholder");
+            harness
+                .get_by(|node| node.placeholder() == Some(hint.as_str()))
+                .type_text("rename");
+            harness.run_steps(1);
+            harness.get_by_role_and_label(Role::Button, &button).click();
+            harness.run_steps(2);
+        };
+        write(&mut harness, "review_add_button");
+        write(&mut harness, "walkthrough_ask_here");
+        let app = harness.state_mut();
+        assert_eq!(app.review_comments[&keys[1]][0].path, "notes.txt");
+        assert!(app.review_comments.get(&keys[0]).is_none_or(Vec::is_empty));
+        assert!(app.agents[1].input.contains("rename"));
+        assert_eq!(app.agents[0].input, "");
+        // 持ち主がもういなければ、映しているフォルダの持ち主に、取り違えないフルパスで伝える。
+        app.agents[1].archived = true;
+        assert_eq!(app.comment_owner(), None);
+        harness.run_steps(2);
+        write(&mut harness, "review_add_button");
+        let comments = &harness.state().review_comments[&keys[0]];
+        assert_eq!(comments[0].path, file.to_string_lossy());
     }
 
     #[test]
@@ -69154,6 +69296,59 @@ mod tests {
             &l,
         );
         assert!(text.contains("force push かもしれない"));
+    }
+
+    #[test]
+    fn 書き終えたメンションにカーソルを置いただけでは候補を開かず_打つと開く() {
+        let dir = workspace();
+        let mut app = ollama_app(dir.path());
+        app.invite_new_agent(0, None, None);
+        app.select_channel(0);
+        let mut harness = harness(app);
+        harness.run_steps(3);
+        let shown =
+            |harness: &Harness<'_, TanacodeApp>| harness.query_all_by_label("@claude-2").count();
+        let without = shown(&harness);
+        harness.state_mut().channel_input = "x\n@claude-2".to_owned();
+        harness.run_steps(3);
+        assert_eq!(shown(&harness), without + 1);
+        let field = |harness: &Harness<'_, TanacodeApp>| {
+            harness
+                .get_all_by_value("x\n@claude-2")
+                .next()
+                .unwrap()
+                .click();
+        };
+        field(&harness);
+        harness.run_steps(2);
+        // カーソルを名前の途中へ動かすと閉じ、↑ は候補でなくカーソルを動かす。
+        harness.key_press(egui::Key::ArrowLeft);
+        harness.run_steps(3);
+        assert_eq!(shown(&harness), without);
+        let cursor = |harness: &Harness<'_, TanacodeApp>| {
+            let id = harness.ctx.memory(|memory| memory.focused()).unwrap();
+            let state = egui::text_edit::TextEditState::load(&harness.ctx, id).unwrap();
+            usize::from(state.cursor.char_range().unwrap().primary.index)
+        };
+        assert_eq!(cursor(&harness), 10);
+        harness.key_press(egui::Key::ArrowUp);
+        harness.run_steps(3);
+        assert!(cursor(&harness) <= 1);
+        // 名前の直後に戻しても開かず、Enter は書き終えた名前を補わない。
+        harness.key_press(egui::Key::ArrowDown);
+        harness.run_steps(2);
+        harness.key_press(egui::Key::End);
+        harness.run_steps(3);
+        assert_eq!(cursor(&harness), 11);
+        assert_eq!(shown(&harness), without);
+        harness.key_press(egui::Key::Enter);
+        harness.run_steps(3);
+        assert_eq!(harness.state().channel_input, "x\n@claude-2\n");
+        // 文が変わると、また開く。
+        harness.key_press(egui::Key::Backspace);
+        harness.run_steps(3);
+        assert_eq!(harness.state().channel_input, "x\n@claude-2");
+        assert_eq!(shown(&harness), without + 1);
     }
 
     #[test]

@@ -590,6 +590,7 @@ span.md-path { color: var(--blue); }
 .card-done-head { display: flex; align-items: center; gap: 8px; color: var(--ok); }
 .card-done-head span { color: var(--text-primary); }
 .card-done.declined .card-done-head { color: var(--danger); }
+.card-done.undelivered .card-done-head { color: var(--text-secondary); }
 .card-done-text { margin-top: 2px; padding-left: 26px; color: var(--text-secondary); overflow-wrap: anywhere; }
 .card-done-row { padding-left: 26px; overflow: hidden; color: var(--text-secondary); font: 13px/20px var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
 /* 集めた一覧（スレッド・受信箱・後で見る・検索） */

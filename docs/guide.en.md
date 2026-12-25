@@ -137,11 +137,9 @@ With Ollama, OpenAI-compatible APIs, models before Gemini 3, and OpenAI models t
 
 A channel shows the posts agents write and the questions and permission requests for you. Output from work in progress stays in each agent's own conversation. Click `@agent-name` to open it. When the channel master allows a member's permission request or answers its question, that is recorded with the reason on the tool row in the member's conversation. Permission to start an MCP server is recorded only in the channel master's conversation.
 
-When work stops because of an error or a usage limit, it is shown under the post that asked for the work, and a notice appears at the bottom right.
+When work stops because of an error or a usage limit, it is shown under the post that asked for the work.
 
-The result of work you ask for in a channel is posted in the thread, so finishing alone sends no notification to your Mac or phone. You are notified of mentions of you, questions and permission requests, and work that stopped. For work you ask for one to one, you are also notified when it finishes.
-
-When you return to "Active" from "Busy" or "Away", a notice at the bottom right shows each channel where "For you" in the overview gained items meanwhile.
+You are notified on your Mac, on your phone and at the bottom right of the app when you are mentioned in a channel or thread. This includes questions and permission requests addressed to you there. Reminders you set on a post with "Remind me" also notify you when their time comes. Finished work, errors, usage limits and requests in one-to-one conversations do not notify you, so check the sidebar and the Inbox for them.
 
 Mentions of you and things waiting for your answer are collected in the Inbox in the sidebar. Threads lists the threads from every channel, most recent reply first. You can name a thread from its header or by right-clicking it. Press ⇧⌘A to open the things waiting for your answer one by one, in the same order as the Inbox.
 

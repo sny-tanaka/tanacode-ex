@@ -180,7 +180,7 @@ OpenAI・Gemini・Ollama・OpenAI 互換 API の接続は、同じツールの�
 | `add_connection` | 接続の枠を足し、設定画面を開く。同じ設定フォルダの Claude Code と、2 つ目の Codex は断る | `kind*`、`name`、`base_url`、`claude_dir` | 毎回 |
 | `update_connection` | 接続の名前・接続先・設定フォルダを直す | `connection*`、`name`、`base_url`、`claude_dir` | 毎回 |
 | `remove_connection` | 接続を消す（キーも消え、使っていたエージェントは既定に戻る）。その接続で作業中のメンバーがいれば断る | `connection*` | 毎回 |
-| `update_app_settings` | 既定の接続・モデル・エフォート、自動の最適化圧縮、コンテキストの上限、通知、言語を変える | `default_connection`、`default_model`、`default_effort`、`auto_compact`、`context_window`、`notifications`、`plain_notices`、`language` | 毎回 |
+| `update_app_settings` | 既定の接続・モデル・エフォート、自動の最適化圧縮、コンテキストの上限、通知、言語を変える | `default_connection`、`default_model`、`default_effort`、`auto_compact`、`context_window`、`notifications`、`language` | 毎回 |
 | `configure_agent` | 自分のチャンネルのエージェントの接続とモデル・コンテキストの大きさ・各社の側のツールを変える（作業中のエージェントと自分は断る） | `name*`、`connection`、`model`、`context_size`、`web_search`、`image_generation` | 毎回 |
 | `restart_app` | 作業中のエージェントを区切りで止めて、アプリを起動し直す。新しいバージョンがあれば入れ替える | なし | 毎回 |
 
@@ -216,7 +216,6 @@ OpenAI・Gemini・Ollama・OpenAI 互換 API の接続は、同じツールの�
 | ツール | すること | 主な引数 | 確認 |
 |---|---|---|---|
 | `ask_user_question` | 利用者に選択肢つきの質問を 1〜4 個出す。答えはあとで届く | `questions*` | なし |
-| `report_result` | その回の作業の結果を短く残し、終わりの通知に出す | `message*` | なし |
 | `send_file` | ファイルを利用者に渡す（会話にカードで出す。写しは作らない） | `files*`、`caption` | なし |
 
 ## ターミナル

@@ -144,7 +144,6 @@ pub(crate) struct AppChange {
     pub auto_compact: Option<u8>,
     pub context_window: Option<Option<usize>>,
     pub notifications: Option<bool>,
-    pub plain_notices: Option<bool>,
     pub language: Option<String>,
 }
 
@@ -632,7 +631,6 @@ fn app_settings(snap: &Snapshot) -> String {
          - auto_compact（自動の最適化圧縮を始める割合。0・40・60・80）: {auto}\n\
          - context_window（コンテキストの大きさの上限。0 で既定）: {window}\n\
          - notifications（Mac の通知）: {}\n\
-         - plain_notices（報告の無い完了の通知）: {}\n\
          - language（system・ja・en）: {}\n\
          \n読むだけの設定（ユーザーが設定画面で変えます）:\n\
          - 確認なしで通すツール: {}\n\
@@ -646,7 +644,6 @@ fn app_settings(snap: &Snapshot) -> String {
         },
         settings.effort.as_deref().unwrap_or("モデルの既定"),
         on(settings.notifications),
-        on(settings.plain_notices),
         settings.language,
         if always.is_empty() {
             "なし".to_owned()
@@ -1210,16 +1207,6 @@ fn update_app_settings(args: &Value, snap: &Snapshot, t: Tr) -> Result<Outcome, 
         lines.push(line);
         change.notifications = Some(value);
     }
-    if let Some(value) = flag(args, "plain_notices")?
-        && let Some(line) = changed(
-            t("notifications_plain"),
-            on(settings.plain_notices),
-            on(value),
-        )
-    {
-        lines.push(line);
-        change.plain_notices = Some(value);
-    }
     if let Some(language) = text(args, "language") {
         if !crate::settings::LANGUAGES.contains(&language) {
             return Err("language は system・ja・en のいずれかを指定してください。".to_owned());
@@ -1447,7 +1434,6 @@ pub(crate) fn definitions() -> Vec<Value> {
                 "auto_compact":{"type":"integer","enum":[0,40,60,80],"description":"Context usage percentage at which automatic compaction starts; 0 turns it off."},
                 "context_window":{"type":"integer","description":"Upper limit of the context window in tokens (1000 or more), or 0 for the per-connection default."},
                 "notifications":{"type":"boolean","description":"Whether to show OS notifications."},
-                "plain_notices":{"type":"boolean","description":"Whether to also notify plain \"work finished\" without a report."},
                 "language":{"type":"string","enum":["system","ja","en"],"description":"Language of the app's screens."}
             }),
             &[],

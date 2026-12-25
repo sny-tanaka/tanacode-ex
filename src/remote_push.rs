@@ -646,15 +646,7 @@ pub(crate) const PUSH_QUEUE: usize = 64;
 pub(crate) enum Waiting {
     /// 投稿のカード（投稿の ID）。
     Card(String),
-    /// エージェントの会話の確認・質問・MCP サーバーの質問（スマホのカードの ID）と、ブラウザの操作。
-    Permission {
-        agent: String,
-        id: String,
-    },
-    Question {
-        agent: String,
-        id: String,
-    },
+    /// エージェントの会話の MCP サーバーの質問（スマホのカードの ID）と、ブラウザの操作。
     Elicitation {
         agent: String,
         id: String,
@@ -665,7 +657,7 @@ pub(crate) enum Waiting {
     },
 }
 
-/// スマホへ送る知らせ（Mac の通知と同じ文）。`agent` は押したときに開く会話（エージェントの鍵か、チャンネルとスレッドの場所の鍵）。
+/// スマホへ送る知らせ（Mac の通知と同じ文）。`agent` は押したときに開く場所の鍵（チャンネルかスレッド）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Notice {
     pub agent: String,

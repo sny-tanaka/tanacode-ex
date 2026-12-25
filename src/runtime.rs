@@ -219,8 +219,6 @@ pub(crate) enum UiEvent {
     RemoteSection(String),
     /// 先に読んだスマホ・claude.ai からの依頼の答えまで来た。このあとは人の依頼のターン。
     RemoteSectionEnded,
-    /// このターンの、人への報告（report_result）。ターンの終わりの通知に使います。
-    Report(String),
     ToolStarted {
         id: String,
         name: String,
@@ -1934,12 +1932,8 @@ async fn agent_system(
             &env.workspace,
         ));
     }
-    if is_root {
-        system.push_str(if env.channel.is_some() {
-            crate::report::CHANNEL_INSTRUCTIONS
-        } else {
-            crate::report::INSTRUCTIONS
-        });
+    if is_root && env.channel.is_some() {
+        system.push_str(crate::report::CHANNEL_INSTRUCTIONS);
     }
     if is_root {
         system.push_str(&tool_group_instructions(env));
@@ -3372,7 +3366,6 @@ fn definitions_with(
             definitions.extend(crate::channel_memo::definitions());
         }
         definitions.push(crate::question::definition());
-        definitions.push(crate::report::definition());
         definitions.push(tools::send_file_definition());
         if env.terminals.is_some() {
             definitions.extend(crate::terminal::definitions());
@@ -4613,18 +4606,6 @@ async fn run_tool_in(
                 ToolGroup::Browser,
                 "内蔵ブラウザを使えるのは、ユーザーの依頼を受けたエージェントだけです。",
             )),
-        }
-    } else if call.name == crate::report::TOOL {
-        if !is_root {
-            ToolResult::error("報告を残せるのは、ユーザーの依頼を受けたエージェントだけです。")
-        } else {
-            match crate::report::message(&call.arguments) {
-                Ok(text) => {
-                    let _ = env.tx.send(UiEvent::Report(text));
-                    ToolResult::ok("報告を残しました。ターンが終わったときの通知に表示されます。")
-                }
-                Err(message) => ToolResult::error(message),
-            }
         }
     } else if call.name == crate::status::TOOL {
         match &env.status {
@@ -7304,8 +7285,13 @@ mod tests {
             with_tools.trim_end().ends_with(rules.trim_end()),
             "{with_tools}"
         );
-        // 変わりにくい指示（報告のしかた）は、変わりうる指示より前にある。
-        assert!(with_tools.find(crate::report::INSTRUCTIONS.trim()).unwrap() < status_at);
+        // 変わりにくい指示（`@ファイル` の読み方）は、変わりうる指示より前にある。
+        assert!(
+            with_tools
+                .find(crate::file_ref::INSTRUCTIONS.trim())
+                .unwrap()
+                < status_at
+        );
         assert!(!with_tools.contains(NO_TOOLS_NOTICE));
         // ツールの無いモデル: 断りがいちばん最後で、状態の決まりを打ち消す。
         let connection = api_connection(ProviderKind::Gemini);

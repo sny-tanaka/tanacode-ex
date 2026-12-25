@@ -66,8 +66,6 @@ CREATE TABLE channel_memo_notes (
 /// 作業の区切りが分かるときだけ、ツールの結果に一行添えます。書くかどうかはエージェントが決めます。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Milestone {
-    /// 依頼の作業を終えて報告した（`report_result`）。
-    Report,
     /// PR を作った・マージした・push した。
     Git,
 }
@@ -76,9 +74,6 @@ impl Milestone {
     /// ツールの結果に添える一行。
     pub(crate) fn hint(self) -> &'static str {
         match self {
-            Milestone::Report => {
-                "\n\n[tanacode-ex] You have finished this piece of work. If it changed what the channel needs to know (a decision or requirement for remember, work done or newly found for remaining, your progress card, something only the user can do for for_user), update the channel memo now. If nothing changed at the channel level, leave it as it is."
-            }
             Milestone::Git => {
                 "\n\n[tanacode-ex] This was a milestone (a pull request, a merge or a push). If it changed what the channel needs to know (your progress card, a remaining card now done, new work found), update the channel memo now. If it did not, leave it as it is."
             }
@@ -88,9 +83,6 @@ impl Milestone {
 
 /// ツールの呼び出しが節目なら、その種類を返します。
 pub(crate) fn milestone(name: &str, args: &Value) -> Option<Milestone> {
-    if name == crate::report::TOOL {
-        return Some(Milestone::Report);
-    }
     if name == "run_command" && args["command"].as_str().is_some_and(git_milestone) {
         return Some(Milestone::Git);
     }
@@ -1532,11 +1524,7 @@ mod tests {
     }
 
     #[test]
-    fn milestones_are_reports_and_git_steps() {
-        assert_eq!(
-            milestone(crate::report::TOOL, &json!({"message": "済み"})),
-            Some(Milestone::Report)
-        );
+    fn milestones_are_git_steps() {
         for command in [
             "git push -u origin feature/x",
             "cargo fmt && git -C repo -c push.negotiate=true push",

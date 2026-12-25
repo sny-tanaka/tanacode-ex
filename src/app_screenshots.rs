@@ -703,7 +703,7 @@ fn screenshots_typical_request() {
         }
         // git のフォルダだと、招いたエージェントが worktree の用意を待って動き出さないので、ただのフォルダにする。
         let dir = tempfile::tempdir().unwrap();
-        let (mut app, thread) = super::tests::typical_request(dir.path(), true, true, |app, _| {
+        let (mut app, thread) = super::tests::typical_request(dir.path(), true, |app, _| {
             for (index, icon) in [1, 5, 3].into_iter().enumerate() {
                 app.agents[index].icon = Some(Avatar::Template(icon));
             }
@@ -758,14 +758,14 @@ fn screenshots_failed_in_thread() {
         let at = (app.channels[0].id.clone(), root_post.clone());
         let coder = index_of(app, "coder");
         app.agents[coder].origin_post = Some(at.clone());
-        assert!(app.fail_in_thread(coder, channel::WorkEnd::Failed { at: now }));
+        app.fail_in_thread(coder, channel::WorkEnd::Failed { at: now });
         let reviewer = index_of(app, "reviewer");
         app.agents[reviewer].origin_post = Some(at);
         let end = channel::WorkEnd::UsageLimit {
             at: now,
             resume_at: Some(now + 3600),
         };
-        assert!(app.fail_in_thread(reviewer, end));
+        app.fail_in_thread(reviewer, end);
         app.open_thread(root_post);
         side(app, WorkbenchTab::Overview);
     });
@@ -6507,7 +6507,7 @@ fn screenshots_review_fixes() {
         for name in ["coder", "reviewer"] {
             let index = index_of(app, name);
             app.agents[index].origin_post = Some(at.clone());
-            assert!(app.fail_in_thread(index, channel::WorkEnd::Failed { at: now }));
+            app.fail_in_thread(index, channel::WorkEnd::Failed { at: now });
         }
         let coder = app.agents[index_of(app, "coder")].key.clone();
         app.settings.connections.clear();

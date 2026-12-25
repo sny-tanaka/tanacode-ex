@@ -3742,6 +3742,9 @@ fn screenshots_menus() {
             .unwrap()
             .click_secondary();
     });
+    shoot_after("09g-status-zoom", |h| {
+        h.ctx.set_zoom_factor(1.1);
+    });
     shoot_after("09b-menu-agent-row", |h| {
         h.query_all_by_label("@coder")
             .next()
@@ -4295,7 +4298,9 @@ fn screenshots_master_toggles() {
                 .rect()
                 .center()
                 .x;
-            h.hover_at(egui::pos2(x, row.center().y));
+            // アイコンは題の行の高さにある（説明が付くと、行全体の真ん中より上になる）。
+            let y = row.top() + tokens::TextRole::Body.line_height() / 2.0;
+            h.hover_at(egui::pos2(x, y));
             h.step();
             for _ in 0..60 {
                 h.step();
@@ -4732,10 +4737,25 @@ fn screenshots_attached_files() {
 #[test]
 #[ignore]
 fn screenshots_paste_chips() {
-    shoot_with("04c-agent-composer-paste", |app, root| {
+    let short = "このテストの失敗を直して。ログを貼ります".to_owned();
+    // 長い下書き。低いウィンドウ（`SHOTS_HEIGHT=600`）でも、確認のカードのボタンと送信のボタンが見える。
+    let long = (1..=10)
+        .map(|n| format!("{n}. 失敗したテストを直す"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for (name, draft) in [
+        ("04c-agent-composer-paste", short),
+        ("04ca-agent-composer-long-draft", long),
+    ] {
+        shoot_paste_chips(name, draft);
+    }
+}
+
+fn shoot_paste_chips(name: &str, draft: String) {
+    shoot_with(name, |app, root| {
         let coder = coder_conversation(app);
         app.agents[coder].busy = false;
-        app.agents[coder].input = "このテストの失敗を直して。ログを貼ります".to_owned();
+        app.agents[coder].input = draft;
         let key = ComposerKey::Agent(app.agents[coder].key.clone());
         app.attachments.insert(
             key.clone(),

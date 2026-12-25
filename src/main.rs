@@ -92,6 +92,7 @@ mod post_image;
 mod post_search;
 mod post_window;
 mod pr_link;
+mod prose;
 mod provider;
 mod qr;
 mod question;

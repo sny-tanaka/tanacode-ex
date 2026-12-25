@@ -9,6 +9,7 @@ use crate::icons::{
     ButtonStyle, DialogButton, DialogChoice, DialogFooter, Icon, IconSize, icon_button,
 };
 use crate::overlay::appear;
+use crate::prose::Prose;
 use crate::theme;
 use crate::tokens::{self, TextRole};
 use eframe::egui::{
@@ -439,21 +440,21 @@ impl Confirm<'_> {
             parts.body(|ui| {
                 let text = |ui: &mut Ui| {
                     ui.add(
-                        egui::Label::new(
+                        Prose::new(
                             RichText::new(message)
                                 .font(TextRole::Body.font())
                                 .color(theme::TEXT_PRIMARY),
                         )
-                        .wrap(),
+                        .no_orphan(),
                     );
                     if let Some(detail) = detail {
                         ui.add(
-                            egui::Label::new(
+                            Prose::new(
                                 RichText::new(detail)
                                     .font(TextRole::Label.font())
                                     .color(theme::TEXT_SECONDARY),
                             )
-                            .wrap(),
+                            .no_orphan(),
                         );
                     }
                 };

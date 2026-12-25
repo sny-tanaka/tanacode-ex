@@ -16,6 +16,7 @@ use crate::{
     list::{DOT_SMALL, Lead, ListRow, Mark, ROW_TREE, RowKind},
     outside_reads::{Access, Entry as OutsideEntry, Unit},
     overlay::Tip,
+    prose::ProseUi,
     theme, tokens,
 };
 use eframe::egui::{self, Ui, Vec2};
@@ -567,7 +568,7 @@ impl Explorer {
             .inner_margin(tokens::pad(tokens::SP_12, tokens::SP_8))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(tokens::SP_8, tokens::SP_4);
-                ui.label(
+                ui.prose(
                     egui::RichText::new(if place.is_empty() {
                         title.clone()
                     } else {
@@ -600,7 +601,7 @@ impl Explorer {
                         .clicked();
                 });
                 if let Some(error) = &edit.error {
-                    ui.label(
+                    ui.prose(
                         egui::RichText::new(error)
                             .size(tokens::TextRole::Label.size())
                             .color(theme::DANGER),

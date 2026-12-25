@@ -6457,3 +6457,199 @@ fn screenshots_widths() {
         }
     }
 }
+
+/// 点検の指摘を直した所: ステータスバーと左の一覧の今の依頼・もう一度の依頼と始められない理由・Tab で選んだ投稿・
+/// 確認しない操作の一覧・作業フォルダのメニュー・「最新へ戻る」と確認のカードのボタン・名前を後で決めた案内・
+/// 英語の MCP と Web の確認カード。
+#[test]
+#[ignore]
+fn screenshots_review_fixes() {
+    let command = |command: &str| PermissionDetail::Command {
+        command: command.to_owned(),
+        timeout_secs: 60,
+        background: false,
+    };
+    let steps = |h: &mut Harness<'static, TanacodeApp>, count: usize| {
+        for _ in 0..count {
+            h.step();
+        }
+    };
+    let wheel = |h: &mut Harness<'static, TanacodeApp>, at: egui::Pos2, up: f32| {
+        h.hover_at(at);
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, up),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+        });
+    };
+    shoot_with("20a-channel-status", |app, _| {
+        coder_conversation(app);
+        let reviewer = index_of(app, "reviewer");
+        let agent = &mut app.agents[reviewer];
+        agent.busy = true;
+        agent.run_started = Some(0.0);
+        let request = "税率の変更をレビューして、端数の扱いを確かめてください。";
+        agent.items.push(ChatItem::User(request.to_owned()));
+        app.select_channel(0);
+        side(app, WorkbenchTab::Overview);
+    });
+    shoot_with("20b-ask-again", |app, _| {
+        let root_post = post_id(app, "`src/tax.ts` を直しました");
+        let at = (app.channels[0].id.clone(), root_post.clone());
+        let now = store::now_secs();
+        for name in ["coder", "reviewer"] {
+            let index = index_of(app, name);
+            app.agents[index].origin_post = Some(at.clone());
+            assert!(app.fail_in_thread(index, channel::WorkEnd::Failed { at: now }));
+        }
+        let coder = app.agents[index_of(app, "coder")].key.clone();
+        app.settings.connections.clear();
+        app.ask_again(0, &root_post, &coder, 0.0);
+        app.open_thread(root_post);
+        side(app, WorkbenchTab::Overview);
+    });
+    shoot_acting(
+        "20c-post-focus",
+        |app, _| side(app, WorkbenchTab::Overview),
+        |h| {
+            let post = post_id(h.state(), "メモ: 軽減税率");
+            let id = egui::Id::unique("post_focus").with((PostColumn::Channel, post));
+            h.ctx.memory_mut(|memory| memory.request_focus(id));
+            steps(h, 3);
+        },
+    );
+    for (name, is_ja) in [("20d-allowed", true), ("20d-allowed-en", false)] {
+        shoot_acting(
+            name,
+            |app, _| {
+                app.l = L10n::load(is_ja);
+                let coder = index_of(app, "coder");
+                let permissions = app.agents[coder].permissions.clone();
+                let mut permissions = permissions.lock().unwrap();
+                let long = "set -e\nnpm ci\nnpm run lint -- --max-warnings 0 --report-unused-disable-directives\nnpm test -- src/tax.test.ts\nnpm run build\nls -la dist\ndu -sh dist";
+                for detail in [
+                    command("npm test"),
+                    command(long),
+                    PermissionDetail::McpTool {
+                        server: "github".to_owned(),
+                        tool: "create_issue".to_owned(),
+                        arguments: String::new(),
+                    },
+                    PermissionDetail::McpResource {
+                        server: "github".to_owned(),
+                        uri: "issue://1".to_owned(),
+                    },
+                    PermissionDetail::WebFetch {
+                        host: "www.example.com".to_owned(),
+                        url: "https://www.example.com/tax".to_owned(),
+                    },
+                ] {
+                    permissions.remember(&detail);
+                }
+                drop(permissions);
+                app.select_agent(coder);
+                side(app, WorkbenchTab::AgentSettings);
+            },
+            |h| {
+                let label = h.state().l.t("session_allowed");
+                h.get_by_label(&label).scroll_to_me();
+                steps(h, 10);
+            },
+        );
+    }
+    shoot_acting(
+        "20e-folder-menu",
+        |app, root| {
+            let coder = index_of(app, "coder");
+            let own = root.join("src");
+            app.agents[coder].workspace = Some(own);
+            app.select_channel(0);
+            side(app, WorkbenchTab::Overview);
+        },
+        |h| {
+            let label = h.state().l.t("activity_owner_folder").replace("{path}", "");
+            h.query_all_by_label_contains(&label)
+                .next()
+                .unwrap()
+                .click();
+            steps(h, 5);
+        },
+    );
+    for (name, narrow, up) in [
+        ("20f-latest-card", false, 70.0),
+        ("20f-latest-card-narrow", true, 110.0),
+    ] {
+        shoot_acting(
+            name,
+            |app, _| side(app, WorkbenchTab::Overview),
+            |h| {
+                if narrow {
+                    narrow_chat(h);
+                }
+                wheel(h, egui::pos2(500.0, 300.0), up);
+                steps(h, 10);
+            },
+        );
+    }
+    if wanted("20g-welcome-later") {
+        let app = TanacodeApp::with_settings(&egui::Context::default(), Settings::default(), true);
+        let mut h = harness(app);
+        steps(&mut h, 3);
+        h.get_by_label("後で決める").click();
+        steps(&mut h, 3);
+        shoot(&mut h, "20g-welcome-later");
+    }
+    for (name, detail) in [
+        (
+            "20h-mcp-card-en",
+            PermissionDetail::McpTool {
+                server: "github".to_owned(),
+                tool: "create_issue".to_owned(),
+                arguments: "{\n  \"title\": \"Tax rate is fixed\",\n  \"labels\": [\"bug\"]\n}"
+                    .to_owned(),
+            },
+        ),
+        (
+            "20i-web-card-en",
+            PermissionDetail::WebFetch {
+                host: "www.example.com".to_owned(),
+                url: "https://www.example.com/guides/consumption-tax/rounding".to_owned(),
+            },
+        ),
+    ] {
+        shoot_acting(
+            name,
+            |app, _| {
+                app.l = L10n::load(false);
+                let reviewer = index_of(app, "reviewer");
+                app.select_agent(reviewer);
+                let agent = &mut app.agents[reviewer];
+                let request = "Check the tax rules and file an issue.";
+                agent.items.push(ChatItem::User(request.to_owned()));
+                let (answer, answered) = oneshot::channel();
+                let request = PermissionRequest {
+                    master_note: None,
+                    route: crate::delegation::Route::AskMaster(crate::delegation::Risk::Command(
+                        crate::delegation::CommandRisk::Known(
+                            crate::delegation::RiskyCommand::GitPush,
+                        ),
+                    )),
+                    agent: "Codex · gpt-5.5-codex".to_owned(),
+                    description: None,
+                    detail,
+                    skill_call: None,
+                    answer,
+                };
+                agent.tx.send(UiEvent::Permission(request)).unwrap();
+                app.handle_events(0.0);
+                std::mem::forget(answered);
+            },
+            |h| {
+                narrow_chat(h);
+                steps(h, 5);
+            },
+        );
+    }
+}

@@ -744,10 +744,8 @@ impl TanacodeApp {
         Ok((items, shown_once))
     }
 
-    /// スマホの画面からの依頼を送り、どうなったかを返します。小さな画像は、Mac の入力欄で添えたときと同じく中身を見せます。
-    /// 作業中・アップデートや worktree の用意を待つ間・先に待っている依頼があるときは、Mac の入力欄と同じく受け箱に積みます
-    /// （わけは `Hold`）。始められなければ、写しを送る前の
-    /// 形に戻してわけを返します（スマホは文と添付を入力欄に残し、そのまま送り直せる）。
+    /// [`Self::send_from_phone_quoting`] を、全部を人が打った文で呼びます（テスト用）。
+    #[cfg(test)]
     pub(super) fn send_from_phone(
         &mut self,
         index: usize,
@@ -758,8 +756,11 @@ impl TanacodeApp {
         self.send_from_phone_quoting(index, (text, quote), Some(&[]), files, now)
     }
 
-    /// [`Self::send_from_phone`] と同じですが、`text` に人が打っていない部分 `inserted` が入っています
-    /// （分けられない文なら `None`）。
+    /// スマホの画面からの依頼を送り、どうなったかを返します。`inserted` は `text` の中の、人が打っていない部分です
+    /// （分けられない文なら `None`）。小さな画像は、Mac の入力欄で添えたときと同じく中身を見せます。
+    /// 作業中・アップデートや worktree の用意を待つ間・先に待っている依頼があるときは、Mac の入力欄と同じく受け箱に積みます
+    /// （理由は `Hold`）。始められなければ、コピーを送る前の形に戻して理由を返します（スマホは文と添付を入力欄に残し、
+    /// そのまま送り直せる）。
     pub(super) fn send_from_phone_quoting(
         &mut self,
         index: usize,

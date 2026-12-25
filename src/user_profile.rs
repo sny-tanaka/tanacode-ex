@@ -389,9 +389,11 @@ impl TanacodeApp {
         ui: &mut Ui,
         step: &mut ProfileStep,
     ) -> ProfileStepAction {
-        let mut action = ProfileStepAction::default();
-        action.input =
-            self.profile_fields(ui, &Member::User, &mut step.draft, ProfileNotes::Welcome);
+        let input = self.profile_fields(ui, &Member::User, &mut step.draft, ProfileNotes::Welcome);
+        let mut action = ProfileStepAction {
+            input,
+            ..ProfileStepAction::default()
+        };
         ui.add_space(tokens::SP_8);
         let ready = self.check_user_name(&step.draft).is_ok();
         ui.allocate_ui_with_layout(

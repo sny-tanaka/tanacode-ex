@@ -1384,7 +1384,7 @@ struct MentionNotice {
 /// 人に頼む投稿（`post_card`）が、何の回答を待つか。
 enum Asked {
     /// 投稿に付けるカード。
-    Card(crate::card::Card),
+    Card(Box<crate::card::Card>),
     /// 会話で待っている物（投稿にはカードを付けない）。
     Open(Waiting),
 }
@@ -14241,7 +14241,7 @@ impl TanacodeApp {
         let parent = Some(root.clone());
         let (id, waits) = match asked {
             Asked::Card(card) => {
-                let id = self.channels[target].post_card(author, text, parent, mentions, card);
+                let id = self.channels[target].post_card(author, text, parent, mentions, *card);
                 (id.clone(), Waiting::Card(id))
             }
             Asked::Open(waits) => {
@@ -14332,7 +14332,7 @@ impl TanacodeApp {
                 },
                 answered: None,
             };
-            self.post_card(index, origin, &text, Asked::Card(card));
+            self.post_card(index, origin, &text, Asked::Card(Box::new(card)));
         }
         let _ = answer.send(PermissionAnswer::Pending);
         None
@@ -14377,7 +14377,7 @@ impl TanacodeApp {
             kind: crate::card::CardKind::Question { questions },
             answered: None,
         };
-        self.post_card(index, origin, &text, Asked::Card(card));
+        self.post_card(index, origin, &text, Asked::Card(Box::new(card)));
         let _ = answer.send(question::Reply::Pending);
         None
     }
@@ -23502,11 +23502,10 @@ impl TanacodeApp {
 
     /// 未読のメンションがスレッドの中にだけあるチャンネル（位置）の、最後の返信がいちばん新しいそのスレッド。
     fn unread_mention_thread(&self, index: usize) -> Option<String> {
-        let channel = &self.channels[index];
-        if channel.unread_mentions(channel::ReadPlace::Top) > 0 {
+        let counts = self.channels[index].counts();
+        if counts.top_unread().mentions > 0 {
             return None;
         }
-        let counts = channel.counts();
         counts
             .threads()
             .filter(|(root, _)| counts.thread_unread(root).mentions > 0)
@@ -35677,31 +35676,28 @@ fn stamp_menu(
         let (footer, _) =
             ui.allocate_exact_size(Vec2::new(width, STAMP_HOVER_HEIGHT), Sense::hover());
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(footer));
-        match hovered {
-            Some(stamp) => {
-                child.horizontal(|ui| {
-                    let (rect, _) =
-                        ui.allocate_exact_size(Vec2::splat(STAMP_HOVER_ART), Sense::hover());
-                    (view.paint_stamp)(ui, rect, stamp);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.label(
-                            RichText::new(stamp.label(view.l))
-                                .font(tokens::TextRole::Label.font())
-                                .color(theme::TEXT_HEADING),
-                        );
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(stamp.shown_meaning(view.l))
-                                    .font(tokens::TextRole::Caption.font())
-                                    .color(theme::TEXT_SECONDARY),
-                            )
-                            .truncate(),
-                        );
-                    });
+        if let Some(stamp) = hovered {
+            child.horizontal(|ui| {
+                let (rect, _) =
+                    ui.allocate_exact_size(Vec2::splat(STAMP_HOVER_ART), Sense::hover());
+                (view.paint_stamp)(ui, rect, stamp);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.label(
+                        RichText::new(stamp.label(view.l))
+                            .font(tokens::TextRole::Label.font())
+                            .color(theme::TEXT_HEADING),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(stamp.shown_meaning(view.l))
+                                .font(tokens::TextRole::Caption.font())
+                                .color(theme::TEXT_SECONDARY),
+                        )
+                        .truncate(),
+                    );
                 });
-            }
-            None => {}
+            });
         }
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;

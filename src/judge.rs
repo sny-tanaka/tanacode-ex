@@ -303,7 +303,8 @@ impl UserWords {
         }
     }
 
-    /// 人の新しい依頼。前の依頼への回答は外す。
+    /// 人の新しい依頼。前の依頼への回答は外す（テスト用）。
+    #[cfg(test)]
     pub(crate) fn asked(&mut self, request: String) {
         *self = Self {
             request: Some(request),

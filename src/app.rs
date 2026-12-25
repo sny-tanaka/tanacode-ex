@@ -12813,6 +12813,8 @@ impl TanacodeApp {
         let delivery = Delivery {
             header,
             text: post.text.clone(),
+            // 投稿は、人が打った文と引用の分け方を持たない。人の文としては判定に見せない。
+            parts: UserText::Unknown,
             prompt: format!("{head}{prompt}"),
             channel: self.channels[index].id.clone(),
             post: post.id.clone(),
@@ -17062,11 +17064,7 @@ impl TanacodeApp {
                         .l
                         .t("status_working")
                         .replace("{n}", &working.to_string());
-                    ui.label(
-                        RichText::new(text)
-                            .size(size)
-                            .color(theme::TEXT_SECONDARY),
-                    );
+                    ui.label(RichText::new(text).size(size).color(theme::TEXT_SECONDARY));
                 }
                 if waiting + working == 0 {
                     ready(ui);
@@ -18378,11 +18376,17 @@ impl TanacodeApp {
             self.discard_draft(&key);
             return;
         }
+        self.open_draft(index, key);
+    }
+
+    /// 下書きのある欄を開きます。チャンネルの欄なら、最後に開いていたスレッドは開き直しません（`return_to_channel` と違う）。
+    fn open_draft(&mut self, index: usize, key: ComposerKey) {
+        let root = match key {
+            ComposerKey::Thread(root) => Some(root),
+            _ => None,
+        };
         let channel = self.channels[index].id.clone();
-        match key {
-            ComposerKey::Thread(root) => self.go_to(&channel, Some(root)),
-            _ => self.show_view(View::Channel(index)),
-        }
+        self.go_to(&channel, root);
     }
 
     /// 下書きの一覧の 1 行（`drafts_view`）。
@@ -20644,11 +20648,26 @@ impl TanacodeApp {
         let width = ui.available_width();
         for item in &items {
             let (icon, text) = match item {
-                Remembered::Command(command) => (Icon::Terminal, first_line(command).to_owned()),
+                // 2 行目から違うコマンドを同じ物に見せない。
+                Remembered::Command(command) if command.trim().contains('\n') => {
+                    (Icon::Terminal, format!("{} …", first_line(command)))
+                }
+                Remembered::Command(command) => (Icon::Terminal, command.trim().to_owned()),
                 Remembered::McpTool((server, tool)) => (Icon::Mcp, format!("{server} · {tool}")),
-                Remembered::McpResources(server) => (Icon::Mcp, server.clone()),
-                Remembered::WebHost(host) => (Icon::Globe, host.clone()),
+                // サーバーとサイトは、確認のカードと同じく、効く範囲を書く。
+                Remembered::McpResources(server) => {
+                    let all = self.l.t("session_allowed_resources");
+                    (Icon::Mcp, all.replace("{server}", server))
+                }
+                Remembered::WebHost(host) => {
+                    let all = self.l.t("session_allowed_pages");
+                    (Icon::Globe, all.replace("{host}", host))
+                }
                 Remembered::Skill(name) => (Icon::Unlock, format!("/{name}")),
+            };
+            let whole = match item {
+                Remembered::Command(command) => command.clone(),
+                _ => text.clone(),
             };
             ui.horizontal(|ui| {
                 ui.set_width(width);
@@ -20661,8 +20680,10 @@ impl TanacodeApp {
                         icon.show(ui, IconSize::Small, theme::TEXT_SECONDARY);
                         ui.add(
                             egui::Label::new(RichText::new(text).color(theme::TEXT_PRIMARY))
+                                .show_tooltip_when_elided(false)
                                 .truncate(),
-                        );
+                        )
+                        .tip(whole);
                     });
                 });
             });
@@ -22475,9 +22496,9 @@ impl TanacodeApp {
             ],
         );
         if let Some(tab) = chosen {
-            // チャンネルや受信箱を見ているときは、投稿の検索から始める。
+            // チャンネルや受信箱を見ているときは、投稿の検索から始める（狭い幅でエディタの後ろに隠れていたときも）。
             if tab == WorkbenchTab::Search
-                && self.side != WorkbenchTab::Search
+                && !(self.side == WorkbenchTab::Search && self.side_shown())
                 && !matches!(self.view, View::Agent(_))
             {
                 self.search_mode = crate::post_search::SearchMode::Posts;
@@ -41859,8 +41880,17 @@ mod tests {
         assert_eq!(app.channels[0].posts.len(), posts);
         assert_eq!(
             app.agents[1].origin_post,
-            Some((app.channels[0].id.clone(), root))
+            Some((app.channels[0].id.clone(), root.clone()))
         );
+        // 頼んだスレッドに作業中と出る。どこまでが人の打った文か分からないので、人の依頼の文としては判定に見せない。
+        assert!(matches!(
+            app.thread_work(0, &root)[..],
+            [ThreadWork {
+                state: ThreadWorkState::Working { shared: 0, .. },
+                ..
+            }]
+        ));
+        assert_eq!(app.agents[1].user_words.request, None);
         assert!(matches!(
             app.agents[1].items.last(),
             Some(ChatItem::Mention { text, .. }) if text.contains("直して")
@@ -51342,6 +51372,24 @@ mod tests {
         app.discard_draft(&thread);
         assert!(app.draft_places().is_empty());
         assert!(reopened_drafts(data.path()).is_empty());
+    }
+
+    #[test]
+    fn 下書きの一覧からチャンネルの下書きを開くと_前に開いていたスレッドは開かない() {
+        let dir = workspace();
+        let data = tempfile::tempdir().unwrap();
+        let mut app = drafts_app(dir.path(), data.path());
+        let root = app.channels[0].post(Member::User, "根".to_owned(), None, Vec::new());
+        app.channel_input = "チャンネルの書きかけ".to_owned();
+        app.open_thread(root.clone());
+        app.select_drafts();
+        let channel = ComposerKey::Channel(app.channels[0].id.clone());
+        app.open_draft(0, channel);
+        assert_eq!((app.view, &app.open_thread), (View::Channel(0), &None));
+        // 左の一覧から戻ったときは開き直す。
+        app.select_drafts();
+        app.show_view(View::Channel(0));
+        assert_eq!(app.open_thread.as_ref(), Some(&root));
     }
 
     #[test]

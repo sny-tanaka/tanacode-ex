@@ -1754,6 +1754,8 @@
   "agent_branch_none": "（専用の worktree ではありません）",
   "added_folders": "追加フォルダ",
   "session_allowed": "アプリを終了するまで確認しない操作",
+  "session_allowed_resources": "{server}（すべてのリソース）",
+  "session_allowed_pages": "{host}（すべてのページ）",
   "session_allowed_remove": "次から確認する",
   "welcome_heading": "tanacode-ex へようこそ",
   "welcome_profile": "名前とアイコンを決める",

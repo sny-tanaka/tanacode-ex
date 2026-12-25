@@ -430,6 +430,40 @@ pub(crate) enum Remembered {
     Skill(String),
 }
 
+impl Remembered {
+    /// この許しで通る操作か。
+    fn covers(&self, detail: &PermissionDetail) -> bool {
+        match (self, detail) {
+            // 1 回だけの許しは、秘密を伏せた形でも同じ物とみなすので（`same_request`）、ここでもそろえる。
+            (
+                Self::Command(known),
+                PermissionDetail::Command {
+                    timeout_secs,
+                    background,
+                    ..
+                },
+            ) => PermissionDetail::Command {
+                command: known.clone(),
+                timeout_secs: *timeout_secs,
+                background: *background,
+            }
+            .same_request(detail),
+            (
+                Self::McpTool((server, tool)),
+                PermissionDetail::McpTool {
+                    server: s, tool: t, ..
+                },
+            ) => server == s && tool == t,
+            (Self::McpResources(known), PermissionDetail::McpResource { server, .. }) => {
+                known == server
+            }
+            (Self::WebHost(known), PermissionDetail::WebFetch { host, .. }) => known == host,
+            (Self::Skill(known), PermissionDetail::Skill { name, .. }) => known == name,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct PermissionEngine {
     /// このセッションで「今後は聞かない」としたコマンド（文字列が完全に同じものだけ）。
@@ -811,38 +845,39 @@ impl PermissionEngine {
 
     /// このセッションで「今後は聞かない」とした物（種類と名前の順）。
     pub(crate) fn remembered(&self) -> Vec<Remembered> {
+        // 覚える物を増やしたら、ここで一覧に足し忘れないよう、欄を全部並べる。
+        let Self {
+            session_commands,
+            session_mcp_tools,
+            session_mcp_resources,
+            session_web_hosts,
+            session_skills,
+            standing: _,
+            grants: _,
+            skill_grants: _,
+            denies: _,
+        } = self;
         let mut list: Vec<Remembered> = Vec::new();
+        list.extend(session_commands.iter().cloned().map(Remembered::Command));
+        list.extend(session_mcp_tools.iter().cloned().map(Remembered::McpTool));
         list.extend(
-            self.session_commands
-                .iter()
-                .cloned()
-                .map(Remembered::Command),
-        );
-        list.extend(
-            self.session_mcp_tools
-                .iter()
-                .cloned()
-                .map(Remembered::McpTool),
-        );
-        list.extend(
-            self.session_mcp_resources
+            session_mcp_resources
                 .iter()
                 .cloned()
                 .map(Remembered::McpResources),
         );
-        list.extend(
-            self.session_web_hosts
-                .iter()
-                .cloned()
-                .map(Remembered::WebHost),
-        );
-        list.extend(self.session_skills.iter().cloned().map(Remembered::Skill));
+        list.extend(session_web_hosts.iter().cloned().map(Remembered::WebHost));
+        list.extend(session_skills.iter().cloned().map(Remembered::Skill));
         list.sort();
         list
     }
 
-    /// 「今後は聞かない」を取り消し、次からまた確認します。
+    /// 「今後は聞かない」を取り消し、次からまた確認します。まだ使っていない 1 回だけの許しも、同じ操作の物は捨てます（残すと
+    /// 次の 1 回が確認なしで通る）。
     pub(crate) fn forget(&mut self, item: &Remembered) {
+        self.grants.retain(|(detail, _)| !item.covers(detail));
+        self.skill_grants
+            .retain(|(_, detail, _)| !item.covers(detail));
         match item {
             Remembered::Command(command) => self.session_commands.remove(command),
             Remembered::McpTool(tool) => self.session_mcp_tools.remove(tool),
@@ -1228,5 +1263,60 @@ mod tests {
         engine.forget(&item);
         assert!(engine.remembered().is_empty());
         assert!(engine.decide(&detail) == Decision::Ask);
+        // 選べる種類はどれも、一覧に 1 つ出て、取り消すと通らなくなる。使っていない 1 回だけの許しも残さない。
+        let text = |text: &str| text.to_owned();
+        let resource = |server: &str| PermissionDetail::McpResource {
+            server: text(server),
+            uri: text("docs://a"),
+        };
+        let skill = |name: &str| PermissionDetail::Skill {
+            name: text(name),
+            allowed_tools: Vec::new(),
+            disallowed_tools: Vec::new(),
+            hooks: false,
+        };
+        for (detail, other) in [
+            (command("ls\nrm -rf ./dist"), command("ls")),
+            (
+                PermissionDetail::McpTool {
+                    server: text("docs"),
+                    tool: text("write"),
+                    arguments: text("{}"),
+                },
+                PermissionDetail::McpTool {
+                    server: text("docs"),
+                    tool: text("read"),
+                    arguments: text("{}"),
+                },
+            ),
+            (
+                PermissionDetail::WebFetch {
+                    host: text("docs.rs"),
+                    url: text("https://docs.rs/a"),
+                },
+                PermissionDetail::WebFetch {
+                    host: text("example.com"),
+                    url: text("https://example.com/"),
+                },
+            ),
+            (resource("docs"), resource("other")),
+            (skill("deploy"), skill("review")),
+        ] {
+            assert!(PermissionEngine::can_remember(&detail));
+            let mut engine = PermissionEngine::new();
+            engine.remember(&detail);
+            engine.grant(detail.clone());
+            engine.grant(other.clone());
+            engine.grant_for_skill(&SkillCall::Invoked(1), detail.clone());
+            let items = engine.remembered();
+            assert_eq!(items.len(), 1, "{detail:?}");
+            assert!(engine.decide(&detail) == Decision::Allow);
+            engine.forget(&items[0]);
+            assert!(engine.remembered().is_empty());
+            assert!(engine.decide(&detail) == Decision::Ask, "{detail:?}");
+            assert!(!engine.has_grant(&detail), "{detail:?}");
+            assert!(!engine.has_any_skill_grant(&detail), "{detail:?}");
+            assert!(engine.has_grant(&other), "ほかの操作の許しは残す");
+        }
     }
 }

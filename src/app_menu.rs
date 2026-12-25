@@ -29,6 +29,10 @@ pub(crate) struct MenuTexts {
     pub minimize: String,
     pub zoom: String,
     pub fullscreen: String,
+    pub help: String,
+    pub guide: String,
+    /// 使い方のページ（画面の言語の物）。
+    pub guide_url: String,
     /// 表の各ショートカットの項目名（表の `text` のキーを訳したもの）。
     pub shortcuts: Vec<(Shortcut, String)>,
 }
@@ -90,7 +94,7 @@ mod imp {
         Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu,
         accelerator::{Accelerator, Code, Modifiers},
     };
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     /// 表のキー（egui）と、メニューのキーの場所（muda）の対応。表で使うキーはみなここに置きます。
     pub(super) const KEY_CODES: &[(egui::Key, Code)] = &[
@@ -129,6 +133,7 @@ mod imp {
     enum Label {
         Menu(Submenu),
         Item(PredefinedMenuItem),
+        Plain(MenuItem),
     }
 
     /// 文言のうち、その物に出す物。
@@ -144,6 +149,9 @@ mod imp {
         items: Vec<(Shortcut, MenuItem)>,
         /// 押せる・押せないを最後に合わせた画面。
         scene: Option<Scene>,
+        /// 「使い方」の項目と、押したときに開くページ。
+        guide: MenuItem,
+        guide_url: Arc<Mutex<String>>,
     }
 
     /// 押し続けて OS がくり返し送ってきたキーで選ばれたか（メニューの知らせは、そのキーの出来事の中で届く）。
@@ -173,7 +181,17 @@ mod imp {
                 .map(|(id, item)| (item.id().clone(), *id))
                 .collect();
             let ctx = ctx.clone();
+            let (guide, guide_url) = (this.guide.id().clone(), this.guide_url.clone());
             MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
+                if event.id == guide {
+                    let url = guide_url
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .clone();
+                    ctx.open_url(egui::OpenUrl::new_tab(url));
+                    ctx.request_repaint();
+                    return;
+                }
                 let Some(&(_, id)) = ids.iter().find(|(menu_id, _)| *menu_id == event.id) else {
                     return;
                 };
@@ -281,13 +299,17 @@ mod imp {
                 ],
             )
             .ok()?;
-            let menu = Menu::with_items(&[&app, &file, &edit, &view, &go, &window]).ok()?;
+            let guide = MenuItem::new(&texts.guide, true, None);
+            let help = Submenu::with_items(&texts.help, true, &[&guide]).ok()?;
+            let menu = Menu::with_items(&[&app, &file, &edit, &view, &go, &window, &help]).ok()?;
             labels.extend([
                 (Label::Menu(file), (|texts| &texts.file) as TextOf),
                 (Label::Menu(edit), |texts| &texts.edit),
                 (Label::Menu(view), |texts| &texts.view),
                 (Label::Menu(go), |texts| &texts.go),
                 (Label::Menu(window.clone()), |texts| &texts.window),
+                (Label::Menu(help), |texts| &texts.help),
+                (Label::Plain(guide.clone()), |texts| &texts.guide),
             ]);
             Some(Self {
                 menu,
@@ -295,6 +317,8 @@ mod imp {
                 labels,
                 items,
                 scene: None,
+                guide,
+                guide_url: Arc::new(Mutex::new(texts.guide_url.clone())),
             })
         }
 
@@ -305,6 +329,7 @@ mod imp {
             let labels = self.labels.iter().map(|(label, _)| match label {
                 Label::Menu(menu) => menu.text(),
                 Label::Item(item) => item.text(),
+                Label::Plain(item) => item.text(),
             });
             labels
                 .chain(self.items.iter().map(|(_, item)| item.text()))
@@ -318,8 +343,13 @@ mod imp {
                 match label {
                     Label::Menu(menu) => menu.set_text(text(texts)),
                     Label::Item(item) => item.set_text(text(texts)),
+                    Label::Plain(item) => item.set_text(text(texts)),
                 }
             }
+            *self
+                .guide_url
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = texts.guide_url.clone();
             for (id, item) in &self.items {
                 item.set_text(texts.shortcut(*id));
             }

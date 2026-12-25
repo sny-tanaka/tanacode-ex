@@ -418,6 +418,18 @@ pub(crate) enum Decision {
     Ask,
 }
 
+/// このセッションで「今後は聞かない」とした物 1 つ（`PermissionEngine::remembered`）。
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Remembered {
+    Command(String),
+    /// サーバーとツールの名前。
+    McpTool((String, String)),
+    /// サーバーの名前。
+    McpResources(String),
+    WebHost(String),
+    Skill(String),
+}
+
 #[derive(Default)]
 pub(crate) struct PermissionEngine {
     /// このセッションで「今後は聞かない」としたコマンド（文字列が完全に同じものだけ）。
@@ -797,6 +809,49 @@ impl PermissionEngine {
         )
     }
 
+    /// このセッションで「今後は聞かない」とした物（種類と名前の順）。
+    pub(crate) fn remembered(&self) -> Vec<Remembered> {
+        let mut list: Vec<Remembered> = Vec::new();
+        list.extend(
+            self.session_commands
+                .iter()
+                .cloned()
+                .map(Remembered::Command),
+        );
+        list.extend(
+            self.session_mcp_tools
+                .iter()
+                .cloned()
+                .map(Remembered::McpTool),
+        );
+        list.extend(
+            self.session_mcp_resources
+                .iter()
+                .cloned()
+                .map(Remembered::McpResources),
+        );
+        list.extend(
+            self.session_web_hosts
+                .iter()
+                .cloned()
+                .map(Remembered::WebHost),
+        );
+        list.extend(self.session_skills.iter().cloned().map(Remembered::Skill));
+        list.sort();
+        list
+    }
+
+    /// 「今後は聞かない」を取り消し、次からまた確認します。
+    pub(crate) fn forget(&mut self, item: &Remembered) {
+        match item {
+            Remembered::Command(command) => self.session_commands.remove(command),
+            Remembered::McpTool(tool) => self.session_mcp_tools.remove(tool),
+            Remembered::McpResources(server) => self.session_mcp_resources.remove(server),
+            Remembered::WebHost(host) => self.session_web_hosts.remove(host),
+            Remembered::Skill(name) => self.session_skills.remove(name),
+        };
+    }
+
     /// 「許して、このセッションでは聞かない」を覚えます。
     pub(crate) fn remember(&mut self, detail: &PermissionDetail) {
         match detail {
@@ -1156,5 +1211,22 @@ mod tests {
         };
         assert!(write.judged().is_some());
         assert!(command(&long[1..]).judged().is_some());
+    }
+
+    #[test]
+    fn 今後は聞かないとした物を一覧し_取り消すとまた聞く() {
+        let mut engine = PermissionEngine::new();
+        let detail = PermissionDetail::Command {
+            command: "cargo publish".to_owned(),
+            timeout_secs: 120,
+            background: false,
+        };
+        engine.remember(&detail);
+        let item = Remembered::Command("cargo publish".to_owned());
+        assert_eq!(engine.remembered(), std::slice::from_ref(&item));
+        assert!(engine.decide(&detail) == Decision::Allow);
+        engine.forget(&item);
+        assert!(engine.remembered().is_empty());
+        assert!(engine.decide(&detail) == Decision::Ask);
     }
 }

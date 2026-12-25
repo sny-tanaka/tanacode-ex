@@ -271,7 +271,7 @@ impl TextRole {
         }
     }
 
-    /// 行の高さ（px）。
+    /// 行の高さ（px）。折り返す文には `prose` が当てます。
     pub(crate) const fn line_height(self) -> f32 {
         match self {
             Self::Display => 30.0,
@@ -282,6 +282,32 @@ impl TextRole {
             Self::Caption | Self::CaptionStrong | Self::MonoSmall => 16.0,
         }
     }
+
+    /// 書体と大きさから引いた行の高さ。段に無い大きさなら `None`。
+    pub(crate) fn line_height_of(font: &FontId) -> Option<f32> {
+        let mono = font.family == FontFamily::Monospace;
+        Self::ALL
+            .into_iter()
+            .find(|role| {
+                role.size() == font.size && (role.font().family == FontFamily::Monospace) == mono
+            })
+            .map(Self::line_height)
+    }
+
+    const ALL: [Self; 12] = [
+        Self::Display,
+        Self::Heading,
+        Self::Title,
+        Self::Chat,
+        Self::ChatStrong,
+        Self::Body,
+        Self::BodyStrong,
+        Self::Label,
+        Self::Caption,
+        Self::CaptionStrong,
+        Self::Mono,
+        Self::MonoSmall,
+    ];
 
     fn bold(self) -> bool {
         matches!(
@@ -506,6 +532,35 @@ mod tests {
     }
 
     #[test]
+    fn 行の高さは書体と大きさから1つに決まる() {
+        for role in TextRole::ALL {
+            assert_eq!(
+                TextRole::line_height_of(&role.font()),
+                Some(role.line_height()),
+                "{role:?}"
+            );
+        }
+        assert_eq!(TextRole::line_height_of(&FontId::proportional(14.0)), None);
+    }
+
+    /// `egui::Label::wrap` で折り返すと、行の高さの段が当たりません。`prose` に直してください。
+    #[test]
+    fn 折り返す文は_prose_で描く() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for entry in std::fs::read_dir(root).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if !name.ends_with(".rs") || name == "tokens.rs" || name == "prose.rs" {
+                continue;
+            }
+            for (at, line) in std::fs::read_to_string(&path).unwrap().lines().enumerate() {
+                let code = line.split("//").next().unwrap();
+                assert!(!code.contains(".wrap()"), "{name}:{}: {line}", at + 1);
+            }
+        }
+    }
+
+    #[test]
     fn 余白は2のほかは4の倍数だけ() {
         for sp in [SP_4, SP_8, SP_12, SP_16, SP_20, SP_24, SP_32, SP_48] {
             assert_eq!(sp % 4.0, 0.0, "{sp}");
@@ -515,21 +570,10 @@ mod tests {
 
     #[test]
     fn 文字の大きさはデザインの5段だけ() {
-        let roles = [
-            TextRole::Display,
-            TextRole::Heading,
-            TextRole::Title,
-            TextRole::Chat,
-            TextRole::ChatStrong,
-            TextRole::Body,
-            TextRole::BodyStrong,
-            TextRole::Label,
-            TextRole::Caption,
-            TextRole::CaptionStrong,
-            TextRole::Mono,
-            TextRole::MonoSmall,
-        ];
-        let mut sizes: Vec<u32> = roles.iter().map(|role| role.size() as u32).collect();
+        let mut sizes: Vec<u32> = TextRole::ALL
+            .iter()
+            .map(|role| role.size() as u32)
+            .collect();
         sizes.sort_unstable();
         sizes.dedup();
         assert_eq!(sizes, [12, 13, 15, 18, 22]);

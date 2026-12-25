@@ -821,7 +821,7 @@ impl TanacodeApp {
             return;
         }
         if self.plugin_panel.busy() {
-            ui.label(
+            ui.prose(
                 RichText::new(l.t("plugin_working"))
                     .small()
                     .color(theme::TEXT_TERTIARY),
@@ -872,14 +872,11 @@ impl TanacodeApp {
             match &section.failure {
                 Some(CliError::Missing) => widgets::form_help(ui, &l.t("plugin_cli_missing")),
                 Some(CliError::Failed(failure)) => {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(failure_text(&l, failure))
-                                .small()
-                                .color(theme::DANGER),
-                        )
-                        .wrap(),
-                    );
+                    ui.add(Prose::new(
+                        RichText::new(failure_text(&l, failure))
+                            .small()
+                            .color(theme::DANGER),
+                    ));
                 }
                 None => {}
             }
@@ -898,7 +895,7 @@ impl TanacodeApp {
                         ProblemLevel::Error => theme::DANGER,
                         ProblemLevel::Note => theme::WARN,
                     };
-                    ui.add(egui::Label::new(RichText::new(&line.text).small().color(color)).wrap());
+                    ui.add(Prose::new(RichText::new(&line.text).small().color(color)));
                 }
             }
         }

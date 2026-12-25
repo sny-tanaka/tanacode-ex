@@ -143,7 +143,7 @@ fn card_head(ui: &mut Ui, l: &L10n, mark: CardMark, head: &CardHead, icon_color:
                     );
                     job.wrap.max_rows = TITLE_WRAP_ROWS;
                     job.wrap.overflow_character = Some('…');
-                    ui.add(egui::Label::new(job).wrap().selectable(false));
+                    ui.add(Prose::new(job).selectable(false));
                 } else {
                     ui.add(text(TextRole::Title, head.title, theme::TEXT_HEADING).truncate());
                 }
@@ -489,14 +489,11 @@ pub(super) fn sent_files_card(
             });
         }
         if let Some(caption) = &sent.caption {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(caption)
-                        .font(TextRole::Chat.font())
-                        .color(theme::TEXT_PRIMARY),
-                )
-                .wrap(),
-            );
+            ui.add(Prose::new(
+                RichText::new(caption)
+                    .font(TextRole::Chat.font())
+                    .color(theme::TEXT_PRIMARY),
+            ));
         }
         for path in &sent.paths {
             let file_name = path
@@ -675,7 +672,7 @@ pub(super) fn question_form(
     card(ui, l, CardMark::Await, head, |ui| {
         // チャンネルマスターに聞いたが人に回ったときは、そのわけを 1 行添える（確認のカードと同じ言葉）。
         if let Some(note) = note {
-            ui.add(text(TextRole::Caption, note, theme::TEXT_SECONDARY).wrap());
+            ui.add(wrapped(TextRole::Caption, note, theme::TEXT_SECONDARY));
         }
         // 中にスクロールの枠を置かず、選択肢の数だけ縦に伸ばす。投稿の一覧の中では、枠の高さが
         // 「今見えている残り」までに縮み、選択肢が隠れてしまうため。長ければ投稿の一覧ごとスクロールする。
@@ -741,14 +738,11 @@ fn question_view(
         if !question.header.is_empty() {
             tag(ui, &question.header);
         }
-        ui.add(
-            egui::Label::new(
-                RichText::new(&question.question)
-                    .font(TextRole::Body.font())
-                    .color(theme::TEXT_HEADING),
-            )
-            .wrap(),
-        );
+        ui.add(Prose::new(
+            RichText::new(&question.question)
+                .font(TextRole::Body.font())
+                .color(theme::TEXT_HEADING),
+        ));
     });
     if question.multi_select {
         ui.add(text(
@@ -826,14 +820,11 @@ pub(super) fn permission_form(
     };
     card(ui, l, CardMark::Await, head, |ui| {
         if let Some(description) = description {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(description)
-                        .font(TextRole::Body.font())
-                        .color(theme::TEXT_PRIMARY),
-                )
-                .wrap(),
-            );
+            ui.add(Prose::new(
+                RichText::new(description)
+                    .font(TextRole::Body.font())
+                    .color(theme::TEXT_PRIMARY),
+            ));
         }
         // 差分は最大 320（超えたらスクロール）。
         capped_scroll("permission_detail", DIFF_MAX_HEIGHT).show(ui, |ui| {
@@ -891,45 +882,33 @@ fn capped_scroll(id: impl egui::AsIdSalt, limit: f32) -> egui::ScrollArea {
 /// 許可の確認の中身（種類ごと）。
 pub(super) fn permission_detail(ui: &mut Ui, l: &L10n, detail: &PermissionDetail) {
     let heading = |ui: &mut Ui, value: &str| {
-        ui.add(
-            egui::Label::new(
-                RichText::new(value)
-                    .font(TextRole::BodyStrong.font())
-                    .color(theme::TEXT_HEADING),
-            )
-            .wrap(),
-        );
+        ui.add(Prose::new(
+            RichText::new(value)
+                .font(TextRole::BodyStrong.font())
+                .color(theme::TEXT_HEADING),
+        ));
     };
     let path = |ui: &mut Ui, value: &str| {
-        ui.add(
-            egui::Label::new(
-                RichText::new(value)
-                    .font(TextRole::Mono.font())
-                    .color(theme::TEXT_HEADING),
-            )
-            .wrap(),
-        );
+        ui.add(Prose::new(
+            RichText::new(value)
+                .font(TextRole::Mono.font())
+                .color(theme::TEXT_HEADING),
+        ));
     };
     let note = |ui: &mut Ui, value: String| {
-        ui.add(
-            egui::Label::new(
-                RichText::new(value)
-                    .font(TextRole::Label.font())
-                    .color(theme::TEXT_SECONDARY),
-            )
-            .wrap(),
-        );
+        ui.add(Prose::new(
+            RichText::new(value)
+                .font(TextRole::Label.font())
+                .color(theme::TEXT_SECONDARY),
+        ));
     };
     // 見落とすと困る注意（注意の色で出す）。
     let caution = |ui: &mut Ui, value: String| {
-        ui.add(
-            egui::Label::new(
-                RichText::new(value)
-                    .font(TextRole::Label.font())
-                    .color(theme::WARN),
-            )
-            .wrap(),
-        );
+        ui.add(Prose::new(
+            RichText::new(value)
+                .font(TextRole::Label.font())
+                .color(theme::WARN),
+        ));
     };
     // 人が見て決める値を、保存で伏せてある（許してももう一度聞く）。
     if detail.needs_another_look() {
@@ -998,14 +977,11 @@ pub(super) fn permission_detail(ui: &mut Ui, l: &L10n, detail: &PermissionDetail
             task,
         } => {
             heading(ui, &runtime::agent_label(*provider, model));
-            ui.add(
-                egui::Label::new(
-                    RichText::new(task)
-                        .font(TextRole::Body.font())
-                        .color(theme::TEXT_PRIMARY),
-                )
-                .wrap(),
-            );
+            ui.add(Prose::new(
+                RichText::new(task)
+                    .font(TextRole::Body.font())
+                    .color(theme::TEXT_PRIMARY),
+            ));
         }
         PermissionDetail::Workflow { name, script } => {
             heading(ui, name);
@@ -1271,14 +1247,11 @@ pub(super) fn mcp_secret_card(
     };
     let mut action = None;
     card(ui, l, CardMark::Await, head, |ui| {
-        ui.add(
-            text(
-                TextRole::Body,
-                l.t("mcp_secret_card_body"),
-                theme::TEXT_PRIMARY,
-            )
-            .wrap(),
-        );
+        ui.add(wrapped(
+            TextRole::Body,
+            l.t("mcp_secret_card_body"),
+            theme::TEXT_PRIMARY,
+        ));
         let super::SecretCard {
             names,
             inputs,
@@ -1298,7 +1271,7 @@ pub(super) fn mcp_secret_card(
             });
         }
         if let Some(error) = error {
-            ui.add(text(TextRole::Caption, error.clone(), theme::DANGER).wrap());
+            ui.add(wrapped(TextRole::Caption, error.clone(), theme::DANGER));
         }
         let filled = inputs.iter().all(|input| !input.trim().is_empty());
         let mut pressed = None;
@@ -1375,7 +1348,7 @@ pub(super) fn mcp_login_card(
             }
             (crate::mcp::LoginReason::MoreScope, None) => l.t("mcp_login_card_scope_none"),
         };
-        ui.add(text(TextRole::Body, body, theme::TEXT_PRIMARY).wrap());
+        ui.add(wrapped(TextRole::Body, body, theme::TEXT_PRIMARY));
         if view.signing_in {
             ui.add(text(
                 TextRole::Caption,
@@ -1384,7 +1357,11 @@ pub(super) fn mcp_login_card(
             ));
         }
         if let Some(error) = &view.error {
-            ui.add(text(TextRole::Caption, localized_text(l, error), theme::DANGER).wrap());
+            ui.add(wrapped(
+                TextRole::Caption,
+                localized_text(l, error),
+                theme::DANGER,
+            ));
         }
         // 右から 主・控えめ を 1 行に並べる（控えめのボタンを左の欄に置くと、狭い列でそれだけが上の行に残る）。
         card_footer(ui, None, |ui| {
@@ -1439,13 +1416,13 @@ pub(super) fn plugin_command_card(
                 let body = l
                     .t("plugin_command_confirm")
                     .replace("{plugin}", &pending.action.plugin);
-                ui.add(text(TextRole::Body, body, theme::TEXT_PRIMARY).wrap());
+                ui.add(wrapped(TextRole::Body, body, theme::TEXT_PRIMARY));
                 // CLI が動くのは作業フォルダ（追加フォルダは並べない）。
                 let place = l
                     .t("plugin_command_place")
                     .replace("{agent}", &format!("@{agent}"))
                     .replace("{folder}", &pending.target.workspace.display().to_string());
-                ui.add(text(TextRole::Caption, place, theme::TEXT_SECONDARY).wrap());
+                ui.add(wrapped(TextRole::Caption, place, theme::TEXT_SECONDARY));
                 for (key, value) in &pending.shown.details {
                     // 知っている欄は文言の見出しにし、知らない欄は名前のまま出す。
                     let heading = match key.as_str() {
@@ -1453,15 +1430,12 @@ pub(super) fn plugin_command_card(
                         "plugin" => l.t("plugin_command_field_plugin"),
                         _ => key.clone(),
                     };
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("{heading}: {value}"))
-                                .monospace()
-                                .small()
-                                .color(theme::TEXT_SECONDARY),
-                        )
-                        .wrap(),
-                    );
+                    ui.add(Prose::new(
+                        RichText::new(format!("{heading}: {value}"))
+                            .monospace()
+                            .small()
+                            .color(theme::TEXT_SECONDARY),
+                    ));
                 }
                 card_footer(ui, None, |ui| {
                     if text_button(
@@ -1532,16 +1506,13 @@ pub(super) fn lsp_recommendation_card(
             .replace("{plugin}", &offer.id)
             .replace("{file}", &file)
             .replace("{command}", &offer.commands.join(", "));
-        ui.add(text(TextRole::Body, body, theme::TEXT_PRIMARY).wrap());
+        ui.add(wrapped(TextRole::Body, body, theme::TEXT_PRIMARY));
         if let Some(description) = &offer.description {
-            ui.add(
-                text(
-                    TextRole::Caption,
-                    description.clone(),
-                    theme::TEXT_SECONDARY,
-                )
-                .wrap(),
-            );
+            ui.add(wrapped(
+                TextRole::Caption,
+                description.clone(),
+                theme::TEXT_SECONDARY,
+            ));
         }
         if installing {
             ui.add(text(
@@ -1622,31 +1593,25 @@ pub(super) fn elicitation_form(
     };
     card(ui, l, CardMark::Await, head, |ui| {
         if !pending.request.message.is_empty() {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(&pending.request.message)
-                        .font(TextRole::Body.font())
-                        .color(theme::TEXT_PRIMARY),
-                )
-                .wrap(),
-            );
+            ui.add(Prose::new(
+                RichText::new(&pending.request.message)
+                    .font(TextRole::Body.font())
+                    .color(theme::TEXT_PRIMARY),
+            ));
         }
         // 主の操作（送る・ページを開く）。押せないときは `None`。
         let mut primary: Option<(Icon, String)> = None;
         match &pending.request.mode {
             elicitation::Mode::Url { url, openable } => {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(url)
-                            .font(TextRole::Mono.font())
-                            .color(theme::TEXT_SECONDARY),
-                    )
-                    .wrap(),
-                );
+                ui.add(Prose::new(
+                    RichText::new(url)
+                        .font(TextRole::Mono.font())
+                        .color(theme::TEXT_SECONDARY),
+                ));
                 if *openable {
                     primary = Some((Icon::ExternalLink, l.t("elicitation_open")));
                 } else {
-                    ui.add(text(
+                    ui.add(wrapped(
                         TextRole::Caption,
                         l.t("elicitation_url_unsafe"),
                         theme::DANGER,
@@ -1671,17 +1636,14 @@ pub(super) fn elicitation_form(
                 if unsupported.is_empty() {
                     primary = Some((Icon::Send, l.t("elicitation_send")));
                 } else {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(
-                                l.t("elicitation_unsupported")
-                                    .replace("{names}", &unsupported.join(", ")),
-                            )
-                            .font(TextRole::Caption.font())
-                            .color(theme::WARN),
+                    ui.add(Prose::new(
+                        RichText::new(
+                            l.t("elicitation_unsupported")
+                                .replace("{names}", &unsupported.join(", ")),
                         )
-                        .wrap(),
-                    );
+                        .font(TextRole::Caption.font())
+                        .color(theme::WARN),
+                    ));
                 }
             }
         }
@@ -1817,14 +1779,11 @@ pub(super) fn answered_post_card(ui: &mut Ui, l: &L10n, post: &Post, card: &crat
         {
             ui.add(text(TextRole::Label, &card.label, theme::TEXT_SECONDARY));
             if let Some(description) = description {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(description)
-                            .font(TextRole::Body.font())
-                            .color(theme::TEXT_PRIMARY),
-                    )
-                    .wrap(),
-                );
+                ui.add(Prose::new(
+                    RichText::new(description)
+                        .font(TextRole::Body.font())
+                        .color(theme::TEXT_PRIMARY),
+                ));
             }
             capped_scroll(("answered_detail", &post.id), DIFF_MAX_HEIGHT).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -1833,14 +1792,11 @@ pub(super) fn answered_post_card(ui: &mut Ui, l: &L10n, post: &Post, card: &crat
         }
         if answered.answers.is_empty() {
             // 実行許可・取り下げ・前の版の記録は、答えの文をそのまま出す。
-            ui.add(
-                egui::Label::new(
-                    RichText::new(&answered.text)
-                        .font(TextRole::Body.font())
-                        .color(theme::TEXT_PRIMARY),
-                )
-                .wrap(),
-            );
+            ui.add(Prose::new(
+                RichText::new(&answered.text)
+                    .font(TextRole::Body.font())
+                    .color(theme::TEXT_PRIMARY),
+            ));
             return;
         }
         // 質問ごとに、札・質問・答え（と補足）を並べる。
@@ -1855,29 +1811,23 @@ pub(super) fn answered_post_card(ui: &mut Ui, l: &L10n, post: &Post, card: &crat
                 if let Some(header) = header {
                     tag(ui, header);
                 }
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(&item.question)
-                            .font(TextRole::Body.font())
-                            .color(theme::TEXT_SECONDARY),
-                    )
-                    .wrap(),
-                );
+                ui.add(Prose::new(
+                    RichText::new(&item.question)
+                        .font(TextRole::Body.font())
+                        .color(theme::TEXT_SECONDARY),
+                ));
             });
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = tokens::SP_8;
                 Icon::ArrowRight.show(ui, IconSize::Medium, theme::OK);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(&item.answer)
-                            .font(TextRole::BodyStrong.font())
-                            .color(theme::TEXT_PRIMARY),
-                    )
-                    .wrap(),
-                );
+                ui.add(Prose::new(
+                    RichText::new(&item.answer)
+                        .font(TextRole::BodyStrong.font())
+                        .color(theme::TEXT_PRIMARY),
+                ));
             });
             if let Some(notes) = &item.notes {
-                ui.add(text(
+                ui.add(wrapped(
                     TextRole::Caption,
                     l.t("card_answer_notes").replace("{notes}", notes),
                     theme::TEXT_SECONDARY,
@@ -1984,7 +1934,7 @@ fn master_log_line(ui: &mut Ui, l: &L10n, row: &MasterLogRow) {
                 job.wrap.max_rows = LOG_TARGET_ROWS;
                 job.wrap.break_anywhere = true;
                 job.wrap.overflow_character = Some('…');
-                ui.add(egui::Label::new(job).wrap()).tip(&row.target);
+                ui.add(Prose::new(job)).tip(&row.target);
             },
         );
         ui.add(text(TextRole::Caption, &row.time, theme::TEXT_SECONDARY));
@@ -2026,7 +1976,7 @@ fn master_log_line(ui: &mut Ui, l: &L10n, row: &MasterLogRow) {
                         Layout::top_down(Align::Min),
                         |ui| {
                             ui.set_width(width);
-                            ui.add(egui::Label::new(job).wrap())
+                            ui.add(Prose::new(job))
                         },
                     )
                     .inner;
@@ -2131,7 +2081,7 @@ pub(super) fn code_block(ui: &mut Ui, value: &str, color: Color32) {
         .inner_margin(Margin::symmetric(tokens::SP_12 as i8, tokens::SP_8 as i8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.add(egui::Label::new(mono_job(value, color)).wrap());
+            ui.add(Prose::new(mono_job(value, color)));
         });
 }
 
@@ -2196,7 +2146,7 @@ fn diff_rows<'a>(ui: &mut Ui, lines: impl Iterator<Item = (DiffLine, &'a str)>) 
                     })
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.add(egui::Label::new(mono_job(body, color)).wrap());
+                        ui.add(Prose::new(mono_job(body, color)));
                     })
                     .response;
                 if !sign.is_empty() {
@@ -3142,14 +3092,14 @@ pub(super) fn event_row(ui: &mut Ui, row: &EventRow) {
                     match row.fold {
                         None => {
                             job.wrap.max_width = ui.available_width();
-                            ui.add(egui::Label::new(job).wrap());
+                            ui.add(Prose::new(job));
                         }
                         Some(open) => {
                             ui.horizontal_top(|ui| {
                                 ui.spacing_mut().item_spacing.x = tokens::SP_4;
                                 let chevron = IconSize::Small.px();
                                 job.wrap.max_width = ui.available_width() - chevron - tokens::SP_4;
-                                ui.add(egui::Label::new(job).wrap().selectable(false));
+                                ui.add(Prose::new(job).selectable(false));
                                 let (rect, _) = ui.allocate_exact_size(
                                     Vec2::new(chevron, TextRole::Body.line_height()),
                                     Sense::hover(),
@@ -3268,14 +3218,11 @@ pub(super) fn thinking_row(ui: &mut Ui, l: &L10n, text: &str, open: bool, live: 
         EventMark::Icon(Icon::Chat, theme::TEXT_SECONDARY)
     };
     let body = (!text.trim().is_empty()).then_some(|ui: &mut Ui| {
-        ui.add(
-            egui::Label::new(
-                RichText::new(text.trim())
-                    .font(TextRole::Body.font())
-                    .color(theme::TEXT_SECONDARY),
-            )
-            .wrap(),
-        );
+        ui.add(Prose::new(
+            RichText::new(text.trim())
+                .font(TextRole::Body.font())
+                .color(theme::TEXT_SECONDARY),
+        ));
     });
     fold_row(ui, l, (mark, title, open), body)
 }
@@ -3748,14 +3695,11 @@ pub(super) fn translation_panel(
             }
             State::Failed(outcome @ Outcome::Failed { error, .. }) => {
                 let reason = failure_reason(l, outcome).unwrap_or_default();
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(reason)
-                            .font(TextRole::Label.font())
-                            .color(theme::DANGER),
-                    )
-                    .wrap(),
-                );
+                ui.add(Prose::new(
+                    RichText::new(reason)
+                        .font(TextRole::Label.font())
+                        .color(theme::DANGER),
+                ));
                 if *error == Error::NotInstalled
                     && text_button(
                         ui,
@@ -3897,13 +3841,12 @@ pub(super) fn start_screen(ui: &mut Ui, l: &L10n, logo: egui::TextureId, shown: 
             ui.spacing_mut().item_spacing.y = tokens::SP_4;
             for key in ["start_about_folder", "start_about_model"] {
                 ui.add(
-                    egui::Label::new(
+                    Prose::new(
                         RichText::new(l.t(key))
                             .font(TextRole::Label.font())
                             .color(theme::TEXT_SECONDARY),
                     )
-                    .selectable(false)
-                    .wrap(),
+                    .selectable(false),
                 );
             }
         });
@@ -5048,7 +4991,7 @@ fn reaction_chips(ui: &mut Ui, view: &PostsView, post: &Post) -> Option<PostActi
                     if !stamp.meaning.is_empty() {
                         widgets::form_help(ui, &stamp.meaning);
                     }
-                    ui.label(
+                    ui.prose(
                         RichText::new(who.join(", "))
                             .font(TextRole::Label.font())
                             .color(theme::TEXT_PRIMARY),

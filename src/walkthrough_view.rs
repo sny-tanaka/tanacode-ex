@@ -5,6 +5,7 @@ use crate::overlay::Tip;
 use crate::{
     diff::Patch,
     icons::{ButtonStyle, ButtonTone, Icon, icon_button, text_button},
+    prose::ProseUi,
     theme, tokens,
     walkthrough::{Step, View, Walkthrough},
 };
@@ -205,7 +206,7 @@ impl WalkView {
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             if !step.title.is_empty() {
-                                ui.label(
+                                ui.prose(
                                     RichText::new(&step.title)
                                         .strong()
                                         .color(theme::TEXT_HEADING),
@@ -222,7 +223,7 @@ impl WalkView {
                                 match self.diff_of(root, &step) {
                                     Some(patch) if !patch.lines.is_empty() => patch_view(ui, patch),
                                     _ => {
-                                        ui.label(
+                                        ui.prose(
                                             RichText::new(&texts.no_diff)
                                                 .small()
                                                 .color(theme::TEXT_SECONDARY),

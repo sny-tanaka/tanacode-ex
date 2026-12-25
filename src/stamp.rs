@@ -7,8 +7,8 @@
 //! 利用者は画像・名前・意味で自作のスタンプを足せます。自作のスタンプの名前と意味はデータベースの
 //! `stamps` に、その画像はデータ領域の `stamps/` に置きます（データベースには `stamps/…` のパスだけ）。
 
-use crate::{avatar::Textures, theme};
-use eframe::egui::{self, Align2, CornerRadius, FontId, Rect, Ui};
+use crate::{avatar::Textures, theme, tokens::TextRole};
+use eframe::egui::{self, Align2, CornerRadius, Rect, Ui};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -183,9 +183,17 @@ pub(crate) fn paint(ui: &Ui, rect: Rect, stamp: &Stamp, textures: &Textures, dir
         rect.center(),
         Align2::CENTER_CENTER,
         head,
-        FontId::proportional(rect.height() * 0.6),
+        initial_role(rect.height()).font(),
         theme::TEXT_PRIMARY,
     );
+}
+
+/// 絵の無いスタンプの頭文字の段。描く場所の高さの 6 割に収まる、いちばん大きい段にします。
+fn initial_role(height: f32) -> TextRole {
+    [TextRole::Body, TextRole::Label]
+        .into_iter()
+        .find(|role| role.size() <= height * 0.6)
+        .unwrap_or(TextRole::Caption)
 }
 
 /// スマホの画面へ出すスタンプの大きさ（px）。
@@ -203,6 +211,13 @@ pub(crate) fn data_url(stamp: &Stamp, dir: Option<&Path>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 頭文字は場所の高さに合う段で描く() {
+        assert_eq!(initial_role(28.0), TextRole::Body);
+        assert_eq!(initial_role(24.0), TextRole::Label);
+        assert_eq!(initial_role(16.0), TextRole::Caption);
+    }
 
     #[test]
     fn 同梱のスタンプの画像はどれも読め_128px_の透過画像() {

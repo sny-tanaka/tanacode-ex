@@ -3726,6 +3726,9 @@ fn screenshots_menus() {
             .unwrap()
             .click_secondary();
     });
+    shoot_after("09g-status-zoom", |h| {
+        h.ctx.set_zoom_factor(1.1);
+    });
     shoot_after("09b-menu-agent-row", |h| {
         h.query_all_by_label("@coder")
             .next()
@@ -4279,7 +4282,9 @@ fn screenshots_master_toggles() {
                 .rect()
                 .center()
                 .x;
-            h.hover_at(egui::pos2(x, row.center().y));
+            // アイコンは題の行の高さにある（説明が付くと、行全体の真ん中より上になる）。
+            let y = row.top() + tokens::TextRole::Body.line_height() / 2.0;
+            h.hover_at(egui::pos2(x, y));
             h.step();
             for _ in 0..60 {
                 h.step();

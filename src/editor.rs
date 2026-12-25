@@ -12,6 +12,7 @@ use crate::status_ui::{Banner, BannerAction, BannerMark};
 use crate::{
     dialog::{Confirm, ConfirmChoice},
     icons::{ButtonTone, DialogButton, Icon, IconSize, text_button},
+    prose::ProseUi,
     review::{self, ReviewComment},
     theme, tokens,
     widgets::Segment,
@@ -452,6 +453,14 @@ impl Editor {
 
     pub(crate) fn active_path(&self) -> Option<&Path> {
         self.tabs.get(self.active).map(|tab| tab.path.as_path())
+    }
+
+    /// 選んでいる画像のタブが ⌘＋ と ⌘− を使うか。
+    pub(crate) fn image_takes_zoom(&self, ctx: &egui::Context) -> bool {
+        matches!(
+            self.tabs.get(self.active).map(|tab| &tab.body),
+            Some(Body::Image(image)) if image_view::takes_zoom(ctx, image)
+        )
     }
 
     /// ステータスバーに出す、選んでいるファイルの行数。
@@ -1419,7 +1428,7 @@ fn svg_preview(
                             ui.add(egui::Image::new((texture.id(), size)));
                         }
                         _ => {
-                            ui.label(
+                            ui.prose(
                                 egui::RichText::new(&texts.svg_invalid)
                                     .color(theme::TEXT_SECONDARY),
                             );

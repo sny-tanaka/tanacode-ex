@@ -32,6 +32,7 @@ use crate::{
         SharedPermissions,
     },
     persona::{self, Persona},
+    prose::{self, Prose, ProseUi, wrapped},
     provider::{self, CliStatus, Connection},
     question,
     runtime::{self, AgentEnv, CancelHandle, Message, ProviderSession, Request, UiEvent},
@@ -72,8 +73,6 @@ use tokio::runtime::Runtime;
 
 /// 確認のカードに出す差分・内容の行数の上限。
 const MAX_PREVIEW_LINES: usize = 200;
-/// チャットの本文の文字の大きさ。
-const CHAT_SIZE: f32 = tokens::TextRole::Chat.size();
 /// セッションの名前にする、最初の依頼の文字数の上限。
 const MAX_TITLE_CHARS: usize = 60;
 
@@ -9196,14 +9195,11 @@ impl TanacodeApp {
                         .replace("{replies}", &counts.replies.to_string())
                         .replace("{tools}", &counts.tools.to_string()),
                 );
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(l.t("export_warning"))
-                            .font(tokens::TextRole::Label.font())
-                            .color(theme::WARN),
-                    )
-                    .wrap(),
-                );
+                ui.add(Prose::new(
+                    RichText::new(l.t("export_warning"))
+                        .font(tokens::TextRole::Label.font())
+                        .color(theme::WARN),
+                ));
             });
             let save_label = l.t("export_save");
             parts.footer(DialogFooter::new().confirm(DialogButton::new(
@@ -16185,6 +16181,23 @@ impl TanacodeApp {
                 {
                     claude_version_mark(ui, found, version, &self.l, size);
                 }
+                // 表示の倍率は保存されるので、100% でない間は出しておき、押すと戻せるようにする。
+                let zoom = zoom_percent(ui.ctx());
+                if zoom != 100
+                    && status_item(
+                        ui,
+                        Icon::ActualSize,
+                        &format!("{zoom}%"),
+                        theme::TEXT_SECONDARY,
+                    )
+                    .tip_keys(
+                        &self.l.t("status_zoom_reset"),
+                        &crate::shortcuts::label(crate::shortcuts::Shortcut::ZoomReset),
+                    )
+                    .clicked()
+                {
+                    ui.ctx().set_zoom_factor(1.0);
+                }
             });
         });
     }
@@ -19455,7 +19468,7 @@ impl TanacodeApp {
             .persona
             .clone()
             .unwrap_or_else(|| self.l.t("agent_persona_none"));
-        ui.label(RichText::new(persona).color(theme::TEXT_PRIMARY));
+        ui.prose(RichText::new(persona).color(theme::TEXT_PRIMARY));
         // 接続・モデル・エフォート・コンテキストの大きさは、ここでは見せるだけにし、
         // エージェントの追加と同じ編集のダイアログで直す（接続とモデルを別の選択肢で選ぶ）。
         ui.add_space(tokens::SP_8);
@@ -19492,7 +19505,7 @@ impl TanacodeApp {
             (self.l.t("agent_context_size"), context_text),
         ] {
             ui.label(secondary(label));
-            ui.add(egui::Label::new(RichText::new(value).color(theme::TEXT_PRIMARY)).wrap());
+            ui.add(Prose::new(RichText::new(value).color(theme::TEXT_PRIMARY)));
             // 値と次の題を、題とその値より離す（どれがひと組かが分かるように）。
             ui.add_space(tokens::SP_8);
         }
@@ -20687,7 +20700,10 @@ impl TanacodeApp {
         let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
         let scene = shortcuts::Scene::new(screen, composer::has_focus(ui.ctx()), page_has_keys())
             .terminal(crate::terminal_view::has_focus(ui.ctx()))
-            .modal(ui.ctx().memory(|memory| memory.top_modal_layer().is_some()));
+            .modal(ui.ctx().memory(|memory| memory.top_modal_layer().is_some()))
+            .image_zoom(
+                self.center == WorkbenchTab::Editor && self.editor.image_takes_zoom(ui.ctx()),
+            );
         if let Some(menu) = self.app_menu.as_mut() {
             menu.set_scene(scene);
         }
@@ -20780,6 +20796,9 @@ impl TanacodeApp {
             }
             Shortcut::OpenSettings => self.open_settings(SettingsPage::Connections),
             Shortcut::PastePlain => composer::request_plain_paste(ctx),
+            Shortcut::ZoomIn => egui::gui_zoom::zoom_in(ctx),
+            Shortcut::ZoomOut => egui::gui_zoom::zoom_out(ctx),
+            Shortcut::ZoomReset => ctx.set_zoom_factor(1.0),
             Shortcut::ToggleTerminal => {
                 self.sync_tabs();
                 self.tab = if self.center == WorkbenchTab::Terminal {
@@ -24123,6 +24142,7 @@ impl TanacodeApp {
             quit: t("menu_quit"),
             file: t("menu_file"),
             edit: t("menu_edit"),
+            view: t("menu_view"),
             go: t("menu_go"),
             window: t("menu_window"),
             minimize: t("menu_minimize"),
@@ -24158,14 +24178,11 @@ impl TanacodeApp {
         ui.add_space(tokens::SP_4);
         let Some(limits) = crate::usage_limit::get(&key).filter(|limits| !limits.limits.is_empty())
         else {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(self.l.t("usage_none"))
-                        .small()
-                        .color(theme::TEXT_SECONDARY),
-                )
-                .wrap(),
-            );
+            ui.add(Prose::new(
+                RichText::new(self.l.t("usage_none"))
+                    .small()
+                    .color(theme::TEXT_SECONDARY),
+            ));
             return;
         };
         request_usage_repaint(ui.ctx(), &limits, now, true);
@@ -24192,7 +24209,7 @@ impl TanacodeApp {
                 self.l.t("usage_plan").replace("{plan}", plan)
             );
         }
-        ui.label(RichText::new(footer).small().color(theme::TEXT_SECONDARY));
+        ui.prose(RichText::new(footer).small().color(theme::TEXT_SECONDARY));
     }
 
     /// 「設定」の窓を開きます（OS のメニューの「設定…」・⌘,・左下の「設定」）。
@@ -24573,7 +24590,7 @@ impl TanacodeApp {
                                 {
                                     detail = format!("{detail} · {}", profile.claude_dir);
                                 }
-                                ui.label(
+                                ui.prose(
                                     RichText::new(detail).small().color(theme::TEXT_SECONDARY),
                                 );
                                 if profile.kind.uses_cli()
@@ -24583,12 +24600,9 @@ impl TanacodeApp {
                                     let (key, color) = cli_login_text(profile.kind, status);
                                     // 文は長いことがある（Codex のプランの説明など）ので、横に並べず折り返し、
                                     // ボタンは次の行に置く。横に並べると、カードがダイアログの幅を越えて伸びる。
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(self.l.t(key)).small().color(color),
-                                        )
-                                        .wrap(),
-                                    );
+                                    ui.add(Prose::new(
+                                        RichText::new(self.l.t(key)).small().color(color),
+                                    ));
                                     let label = if status.logged_in == Some(true) {
                                         "claude_relogin"
                                     } else {
@@ -24599,12 +24613,9 @@ impl TanacodeApp {
                                     }
                                 }
                                 if !state.0.is_empty() {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&state.0).small().color(state.1),
-                                        )
-                                        .wrap(),
-                                    );
+                                    ui.add(Prose::new(
+                                        RichText::new(&state.0).small().color(state.1),
+                                    ));
                                 }
                                 self.usage_detail(ui, profile);
                             });
@@ -24952,7 +24963,7 @@ impl TanacodeApp {
                         .on_hover_text(self.l.t(tip));
                 }
                 if let Some(error) = &form.error {
-                    ui.label(RichText::new(error).color(theme::DANGER));
+                    ui.prose(RichText::new(error).color(theme::DANGER));
                 }
                 ui.add_space(tokens::SP_4);
                 let remove_key = self.l.t("remove_key");
@@ -25884,12 +25895,12 @@ impl TanacodeApp {
     fn remote_section(&mut self, ui: &mut Ui, width: f32) {
         ui.add_space(tokens::SP_16);
         section_title(ui, self.l.t("remote_title"));
-        ui.label(
+        ui.prose(
             RichText::new(self.l.t("remote_description"))
                 .small()
                 .color(theme::TEXT_SECONDARY),
         );
-        ui.label(
+        ui.prose(
             RichText::new(self.l.t("remote_warning"))
                 .small()
                 .color(theme::DANGER),
@@ -25907,7 +25918,7 @@ impl TanacodeApp {
             .hint("https://….ts.net")
             .width(width)
             .show(ui);
-        ui.label(
+        ui.prose(
             RichText::new(self.l.t("remote_public_url_hint"))
                 .small()
                 .color(theme::TEXT_SECONDARY),
@@ -25916,7 +25927,7 @@ impl TanacodeApp {
         TextField::new(&mut self.remote_form.port, FieldKind::Number)
             .width(80.0)
             .show(ui);
-        ui.label(
+        ui.prose(
             RichText::new(self.l.t("remote_port_hint"))
                 .small()
                 .color(theme::TEXT_SECONDARY),
@@ -25925,7 +25936,7 @@ impl TanacodeApp {
             self.save_remote_form();
         }
         if let Some(error) = &self.remote_form.error {
-            ui.label(RichText::new(error).color(theme::DANGER));
+            ui.prose(RichText::new(error).color(theme::DANGER));
         }
         let status = match (&self.remote_server, self.settings.remote_enabled) {
             (_, false) => self.l.t("remote_status_off"),
@@ -25941,7 +25952,7 @@ impl TanacodeApp {
                 }
             },
         };
-        ui.label(RichText::new(status).color(theme::TEXT_PRIMARY));
+        ui.prose(RichText::new(status).color(theme::TEXT_PRIMARY));
         let listening = self.remote_server.as_ref().is_some_and(|server| {
             matches!(
                 server.status(),
@@ -26001,7 +26012,7 @@ impl TanacodeApp {
                 )
                 .selectable(false),
             );
-            ui.label(
+            ui.prose(
                 RichText::new(&view.code)
                     .monospace()
                     .size(tokens::TextRole::Display.size())
@@ -26023,14 +26034,14 @@ impl TanacodeApp {
         let link = format!("{}/#pair={}", self.settings.remote_url, view.code);
         self.remote_qr(ui, &link);
         ui.add(egui::Label::new(RichText::new(&link).monospace().small()).selectable(true));
-        ui.label(
+        ui.prose(
             RichText::new(self.l.t("remote_pairing_hint"))
                 .small()
                 .color(theme::TEXT_SECONDARY),
         );
         for pending in &view.pending {
             ui.add_space(tokens::SP_4);
-            ui.label(
+            ui.prose(
                 RichText::new(self.l.t("remote_request").replace("{name}", &pending.name))
                     .color(theme::TEXT_PRIMARY),
             );
@@ -26110,7 +26121,7 @@ impl TanacodeApp {
         section_title(ui, self.l.t("remote_devices"));
         let devices = self.remote_auth.lock().devices();
         if devices.is_empty() {
-            ui.label(
+            ui.prose(
                 RichText::new(self.l.t("remote_no_devices"))
                     .small()
                     .color(theme::TEXT_SECONDARY),
@@ -26182,7 +26193,7 @@ impl TanacodeApp {
         section_title(ui, self.l.t("remote_log"));
         let now = store::now_secs();
         for entry in log.iter().take(10) {
-            ui.label(
+            ui.prose(
                 RichText::new(format!(
                     "{}  {}",
                     post_clock((entry.at / 1000) as u64, now),
@@ -26214,7 +26225,7 @@ impl TanacodeApp {
             });
         });
         let Some(root) = workspace.clone() else {
-            ui.label(
+            ui.prose(
                 RichText::new(self.l.t("mcp_no_workspace"))
                     .small()
                     .color(theme::TEXT_SECONDARY),
@@ -26238,14 +26249,14 @@ impl TanacodeApp {
         let list = hub.status(config);
         // 既定に戻して読んだ物（読めない時間の上限の環境変数など）を知らせる。
         for warning in &config.warnings {
-            ui.label(
+            ui.prose(
                 RichText::new(localized_text(&self.l, warning))
                     .small()
                     .color(theme::WARN),
             );
         }
         if list.is_empty() {
-            ui.label(
+            ui.prose(
                 RichText::new(self.l.t("mcp_empty"))
                     .small()
                     .color(theme::TEXT_SECONDARY),
@@ -26256,7 +26267,7 @@ impl TanacodeApp {
             .iter()
             .filter(|server| matches!(server.state, mcp::ServerState::Connected(_)))
             .count();
-        ui.label(
+        ui.prose(
             RichText::new(
                 self.l
                     .t("mcp_count")
@@ -26326,7 +26337,7 @@ impl TanacodeApp {
             egui::CollapsingHeader::new(RichText::new(format!("● {}", server.name)).color(color))
                 .id_salt(("mcp_server", &server.name))
                 .show(ui, |ui| {
-                    ui.label(RichText::new(&state).small().color(color));
+                    ui.prose(RichText::new(&state).small().color(color));
                     // どの置き場に書いてあるか（全体の設定か、この作業フォルダか）。
                     if let Some(source) = server.source {
                         ui.horizontal(|ui| {
@@ -26351,7 +26362,7 @@ impl TanacodeApp {
                                 .small()
                                 .color(theme::TEXT_SECONDARY),
                         );
-                        ui.label(
+                        ui.prose(
                             RichText::new(&server.target)
                                 .small()
                                 .monospace()
@@ -26361,24 +26372,24 @@ impl TanacodeApp {
                     match &server.state {
                         mcp::ServerState::Failed(error)
                         | mcp::ServerState::Invalid(mcp::ConfigProblem::Text(error)) => {
-                            ui.label(RichText::new(error).small().color(theme::DANGER));
+                            ui.prose(RichText::new(error).small().color(theme::DANGER));
                         }
                         mcp::ServerState::Invalid(mcp::ConfigProblem::OAuth(error)) => {
-                            ui.label(
+                            ui.prose(
                                 RichText::new(localized_text(&self.l, error))
                                     .small()
                                     .color(theme::DANGER),
                             );
                         }
                         mcp::ServerState::Invalid(mcp::ConfigProblem::Timeout(problem)) => {
-                            ui.label(
+                            ui.prose(
                                 RichText::new(localized_text(&self.l, problem))
                                     .small()
                                     .color(theme::DANGER),
                             );
                         }
                         mcp::ServerState::Invalid(mcp::ConfigProblem::Secret(problem)) => {
-                            ui.label(
+                            ui.prose(
                                 RichText::new(localized_text(&self.l, problem))
                                     .small()
                                     .color(theme::DANGER),
@@ -26416,7 +26427,7 @@ impl TanacodeApp {
                                     save_keys = Some(names.clone());
                                 }
                                 if let Some(error) = &self.mcp_key_error {
-                                    ui.label(
+                                    ui.prose(
                                         RichText::new(localized_text(&self.l, error))
                                             .small()
                                             .color(theme::DANGER),
@@ -26425,7 +26436,7 @@ impl TanacodeApp {
                             }
                         }
                         mcp::ServerState::AuthFailed(error) => {
-                            ui.label(
+                            ui.prose(
                                 RichText::new(localized_text(&self.l, error))
                                     .small()
                                     .color(theme::DANGER),
@@ -26462,7 +26473,7 @@ impl TanacodeApp {
                                     } else {
                                         "mcp_client_secret_none"
                                     };
-                                    ui.label(
+                                    ui.prose(
                                         RichText::new(self.l.t(note))
                                             .small()
                                             .color(theme::TEXT_SECONDARY),
@@ -26472,7 +26483,7 @@ impl TanacodeApp {
                                         .as_ref()
                                         .filter(|(name, _)| name == &server.name)
                                     {
-                                        ui.label(
+                                        ui.prose(
                                             RichText::new(localized_text(&self.l, error))
                                                 .small()
                                                 .color(theme::DANGER),
@@ -26558,7 +26569,7 @@ impl TanacodeApp {
                         if let crate::mcp_auth::LogoutOutcome::RevokeFailed(error) = outcome {
                             note = note.replace("{reason}", &localized_text(&self.l, error));
                         }
-                        ui.label(RichText::new(note).small().color(color));
+                        ui.prose(RichText::new(note).small().color(color));
                     }
                     // ログインしているサーバーには「ログアウト」（取り消してから、手元のトークンを消す）。
                     let signed_in = server
@@ -26662,7 +26673,7 @@ impl TanacodeApp {
         if let Some((tool, offered)) = offer {
             self.set_mcp_tool_offered(&tool, offered);
         }
-        ui.label(
+        ui.prose(
             RichText::new(self.l.t("mcp_help"))
                 .small()
                 .color(theme::TEXT_SECONDARY),
@@ -28087,7 +28098,7 @@ impl TanacodeApp {
                     ui.add_space(tokens::SP_4);
                     let names: Vec<String> =
                         adding.added.iter().map(|name| format!("@{name}")).collect();
-                    ui.label(
+                    ui.prose(
                         RichText::new(
                             self.l
                                 .t("add_agents_added")
@@ -28690,7 +28701,7 @@ impl TanacodeApp {
         {
             self.save_settings();
         }
-        ui.label(
+        ui.prose(
             RichText::new(self.l.t("tool_groups_help"))
                 .small()
                 .color(theme::TEXT_SECONDARY),
@@ -28788,7 +28799,7 @@ impl TanacodeApp {
         if let Some((tool, on)) = change {
             self.set_always_allow(tool, on);
         }
-        ui.label(
+        ui.prose(
             RichText::new(self.l.t("always_allow_help"))
                 .small()
                 .color(theme::TEXT_SECONDARY),
@@ -29077,19 +29088,19 @@ impl TanacodeApp {
             .clicked()
             || (entered && normalized.is_some() && valid);
         if !self.credential_site_input.trim().is_empty() && normalized.is_none() {
-            ui.label(
+            ui.prose(
                 RichText::new(self.l.t("credential_links_bad_site"))
                     .small()
                     .color(theme::TEXT_SECONDARY),
             );
         } else if !self.credential_link_input.trim().is_empty() && !valid {
-            ui.label(
+            ui.prose(
                 RichText::new(self.l.t("credential_links_bad_link"))
                     .small()
                     .color(theme::TEXT_SECONDARY),
             );
         }
-        ui.label(
+        ui.prose(
             RichText::new(self.l.t("credential_links_help"))
                 .small()
                 .color(theme::TEXT_SECONDARY),
@@ -29360,9 +29371,9 @@ impl TanacodeApp {
             .current_label(label)
             .show(ui, &mut chosen);
         for line in self.retention_lines(&preview) {
-            ui.add(
-                egui::Label::new(RichText::new(line).small().color(theme::TEXT_SECONDARY)).wrap(),
-            );
+            ui.add(Prose::new(
+                RichText::new(line).small().color(theme::TEXT_SECONDARY),
+            ));
         }
         self.set_archive_retention(chosen, now);
     }
@@ -29413,7 +29424,7 @@ impl TanacodeApp {
             .hint(default.to_string())
             .width(width)
             .show(ui);
-        ui.label(
+        ui.prose(
             RichText::new(self.l.t("auto_compact_help"))
                 .small()
                 .color(theme::TEXT_SECONDARY),
@@ -29460,7 +29471,7 @@ impl TanacodeApp {
             .width(width)
             .current_label(label(idle, &self.l))
             .show(ui, &mut idle);
-        ui.label(
+        ui.prose(
             RichText::new(self.l.t("live_idle_help"))
                 .small()
                 .color(theme::TEXT_SECONDARY),
@@ -29480,7 +29491,7 @@ impl TanacodeApp {
     fn cli_section(&mut self, ui: &mut Ui, width: f32, kind: ProviderKind) {
         let claude = kind == ProviderKind::Claude;
         let wrapped = |ui: &mut Ui, text: RichText| {
-            ui.add(egui::Label::new(text).wrap());
+            ui.add(Prose::new(text));
         };
         ui.add_space(tokens::SP_8);
         // CLI の場所と版はどの接続でも同じ。ログインは接続ごとに、接続の行に出す。
@@ -29543,7 +29554,7 @@ impl TanacodeApp {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = tokens::SP_4;
                         found.icon().show(ui, IconSize::Small, found.color());
-                        ui.label(RichText::new(reason).small().color(found.color()));
+                        ui.prose(RichText::new(reason).small().color(found.color()));
                     });
                 }
                 // CLI の場所を決められるのは Claude Code だけ（Codex は ChatGPT のアプリの中も探す）。
@@ -29806,14 +29817,11 @@ impl TanacodeApp {
             if draft.adding {
                 // 2 段目: エージェントを足す（Slack の「メンバーを追加」。飛ばせる）。
                 parts.body(|ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(l.t("channel_create_add_help"))
-                                .size(tokens::TextRole::Label.size())
-                                .color(theme::TEXT_SECONDARY),
-                        )
-                        .wrap(),
-                    );
+                    ui.add(Prose::new(
+                        RichText::new(l.t("channel_create_add_help"))
+                            .size(tokens::TextRole::Label.size())
+                            .color(theme::TEXT_SECONDARY),
+                    ));
                     ui.add_space(tokens::SP_8);
                     Frame::new()
                         .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
@@ -29868,7 +29876,7 @@ impl TanacodeApp {
                             }
                         });
                     if let Some(problem) = draft.problem {
-                        ui.label(
+                        ui.prose(
                             RichText::new(l.t(problem))
                                 .size(tokens::TextRole::Label.size())
                                 .color(theme::DANGER),
@@ -29974,7 +29982,7 @@ impl TanacodeApp {
                         }
                     });
                 if let Some(problem) = draft.problem {
-                    ui.label(
+                    ui.prose(
                         RichText::new(l.t(problem))
                             .size(tokens::TextRole::Label.size())
                             .color(theme::DANGER),
@@ -30068,20 +30076,17 @@ impl TanacodeApp {
                                 ui.allocate_exact_size(Vec2::splat(64.0), Sense::hover());
                             egui::Image::from_texture((logo, Vec2::splat(64.0))).paint_at(ui, rect);
                             ui.add_space(tokens::SP_16);
-                            ui.label(
+                            ui.prose(
                                 RichText::new(self.l.t("welcome_heading"))
                                     .size(tokens::TextRole::Display.size())
                                     .color(theme::TEXT_HEADING),
                             );
                             ui.add_space(tokens::SP_8);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(self.l.t("welcome_lead"))
-                                        .size(tokens::TextRole::Body.size())
-                                        .color(theme::TEXT_SECONDARY),
-                                )
-                                .wrap(),
-                            );
+                            ui.add(Prose::new(
+                                RichText::new(self.l.t("welcome_lead"))
+                                    .size(tokens::TextRole::Body.size())
+                                    .color(theme::TEXT_SECONDARY),
+                            ));
                         });
                         ui.add_space(tokens::SP_20);
                         let connected = self.default_connection().cloned();
@@ -30126,14 +30131,11 @@ impl TanacodeApp {
                                         });
                                 };
                             let note = |ui: &mut Ui, text: String| {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(text)
-                                            .size(tokens::TextRole::Label.size())
-                                            .color(theme::TEXT_SECONDARY),
-                                    )
-                                    .wrap(),
-                                );
+                                ui.add(Prose::new(
+                                    RichText::new(text)
+                                        .size(tokens::TextRole::Label.size())
+                                        .color(theme::TEXT_SECONDARY),
+                                ));
                             };
                             let l = &self.l;
                             step(
@@ -33799,14 +33801,11 @@ fn added_folders_menu(
     let mut action = None;
     overlay::popover(response, overlay::POPOVER_MAX_WIDTH, |ui| {
         overlay::popover_title(ui, Icon::Folder, &l.t("added_folders_title"));
-        ui.add(
-            egui::Label::new(
-                RichText::new(l.t("added_folders_help"))
-                    .font(tokens::TextRole::Label.font())
-                    .color(theme::TEXT_SECONDARY),
-            )
-            .wrap(),
-        );
+        ui.add(Prose::new(
+            RichText::new(l.t("added_folders_help"))
+                .font(tokens::TextRole::Label.font())
+                .color(theme::TEXT_SECONDARY),
+        ));
         if !folders.is_empty() {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = tokens::SP_4;
@@ -34453,14 +34452,11 @@ fn master_toggle_row(ui: &mut Ui, text: &MasterToggleText, on: &mut bool) {
             Icon::InfoCircle
                 .show(ui, IconSize::Medium, theme::TEXT_SECONDARY)
                 .tip_detail(&text.label, |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&text.detail)
-                                .font(tokens::TextRole::Label.font())
-                                .color(theme::TEXT_PRIMARY),
-                        )
-                        .wrap(),
-                    );
+                    ui.add(Prose::new(
+                        RichText::new(&text.detail)
+                            .font(tokens::TextRole::Label.font())
+                            .color(theme::TEXT_PRIMARY),
+                    ));
                 });
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 text.icon.show(ui, IconSize::Medium, theme::TEXT_SECONDARY);
@@ -34638,6 +34634,11 @@ fn claude_version_mark(
         );
     }
     response.tip(reason);
+}
+
+/// 画面全体の表示の倍率（%）。
+fn zoom_percent(ctx: &egui::Context) -> u32 {
+    (ctx.zoom_factor() * 100.0).round() as u32
 }
 
 /// ステータスバーの押せる項目（ブランチ・PR）。アイコン 14＋文字 12 で、乗せると `WHITE_A04` の面を敷きます。
@@ -35649,7 +35650,7 @@ fn overview_section(
                         markdown::show(ui, &card.body, tokens::TextRole::Label.size());
                     }
                     for note in notes {
-                        ui.label(
+                        ui.prose(
                             RichText::new(format!("{}: {}", name(&note.author), note.text))
                                 .size(tokens::TextRole::Caption.size())
                                 .color(theme::TEXT_SECONDARY),
@@ -35748,7 +35749,7 @@ fn memo_list_view(
         }
     });
     if !list.description.is_empty() {
-        ui.label(
+        ui.prose(
             RichText::new(&list.description)
                 .size(tokens::TextRole::Caption.size())
                 .color(theme::TEXT_SECONDARY),
@@ -35805,7 +35806,7 @@ fn memo_list_view(
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = tokens::SP_4;
                     if !card.title.is_empty() {
-                        ui.label(
+                        ui.prose(
                             RichText::new(&card.title)
                                 .size(tokens::TextRole::Label.size())
                                 .color(theme::TEXT_HEADING),
@@ -35820,7 +35821,7 @@ fn memo_list_view(
                         } else {
                             l.t("memo_by_agent")
                         };
-                        ui.label(
+                        ui.prose(
                             RichText::new(format!("{who}: {}", note.text))
                                 .size(tokens::TextRole::Caption.size())
                                 .color(theme::TEXT_SECONDARY),
@@ -39284,6 +39285,30 @@ mod tests {
         assert!(queue.push(Shortcut::NewChannel, false));
         harness.run_steps(1);
         assert!(harness.state().channel_draft.is_some());
+    }
+
+    #[test]
+    fn 表示の倍率はキーとメニューで変わり_ステータスバーから戻せる() {
+        use crate::shortcuts::Shortcut;
+        let (app, _answered, _dir) = sample_app(false);
+        let mut harness = harness(app);
+        harness.run_steps(2);
+        assert!(harness.query_by_label("100%").is_none());
+        harness.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Plus);
+        harness.run_steps(3);
+        // 1 回のキーで 1 段だけ変わる（egui の既定のキーと二重に効かない）。
+        assert_eq!(zoom_percent(&harness.ctx), 110);
+        let queue = harness.state().menu_queue.clone();
+        assert!(queue.push(Shortcut::ZoomOut, false));
+        harness.run_steps(3);
+        // 押し続けたくり返しでも、続けて変わる。
+        assert!(queue.push(Shortcut::ZoomOut, true));
+        harness.run_steps(3);
+        assert_eq!(zoom_percent(&harness.ctx), 90);
+        harness.get_by_label("90%").click();
+        harness.run_steps(3);
+        assert_eq!(zoom_percent(&harness.ctx), 100);
+        assert!(harness.query_by_label("90%").is_none());
     }
 
     #[test]
@@ -53387,15 +53412,16 @@ mod tests {
 
     #[test]
     fn 窓を開いている間に投稿が届いて送られても_帯の形が変わらず_窓が閉じない() {
-        // メンションのある行と無い行が交互に並ぶ長い投稿。送られると、帯の下の行が入れ替わり、畳むかの決めが変わる。
+        // 3 行ごとにメンションのある長い投稿。1〜3 行の投稿で送ると、帯の下に来る行がひと回りするので、
+        // 入力欄の高さなどが変わっても、畳むかの決めが変わる場面を必ず含む。
         let long: Vec<String> = (0..40)
-            .map(|line| match line % 2 {
+            .map(|line| match line % 3 {
                 0 => format!("mmmmm @qa {line}"),
                 _ => format!("plain {line}"),
             })
             .collect();
         let mut changed = 0;
-        for lines in [1, 3] {
+        for lines in [1, 2, 3] {
             for stamps in [false, true] {
                 let (mut harness, _rect, _dir) = narrow_post("mmmmm @qa ok", false);
                 let post = |harness: &mut Harness<'static, TanacodeApp>, text: String| {

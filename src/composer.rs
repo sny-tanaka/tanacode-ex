@@ -229,22 +229,26 @@ impl Composer<'_> {
                         chips(ui, l, self.attachments, self.pastes);
                     ui.add_space(tokens::SP_8);
                 }
-                let response = ui.add(
-                    egui::TextEdit::multiline(text)
-                        .id(input_id)
-                        .lock_focus(keys.open)
-                        .hint_text(RichText::new(self.hint).color(theme::TEXT_SECONDARY))
-                        .font(FontId::proportional(CHAT_SIZE))
-                        .frame(Frame::new())
-                        .margin(Margin {
-                            left: 0,
-                            right: tokens::SP_4 as i8,
-                            top: 0,
-                            bottom: 0,
-                        })
-                        .desired_rows(self.place.min_rows())
-                        .desired_width(ui.available_width()),
-                );
+                let edit = egui::TextEdit::multiline(text)
+                    .id(input_id)
+                    .lock_focus(keys.open)
+                    .hint_text(
+                        RichText::new(self.hint)
+                            .line_height(Some(tokens::TextRole::Chat.line_height()))
+                            .color(theme::TEXT_SECONDARY),
+                    )
+                    .font(tokens::TextRole::Chat.font())
+                    .frame(Frame::new())
+                    .margin(Margin {
+                        left: 0,
+                        right: tokens::SP_4 as i8,
+                        top: 0,
+                        bottom: 0,
+                    })
+                    .desired_rows(self.place.min_rows())
+                    .desired_width(ui.available_width());
+                let response =
+                    prose::with_line_spacing(ui, tokens::TextRole::Chat, |ui| ui.add(edit));
                 hold_suggestion_keys(ui, input_id, keys.open);
                 if response.has_focus() {
                     remember_focus(ui.ctx(), input_id);

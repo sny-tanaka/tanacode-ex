@@ -19,7 +19,7 @@
 //! 置き場はアプリのデータベース（`channel_memo_cards`・`channel_memo_notes`）で、個人メモと同じ接続
 //! （`MemoStore`）を使います。消したカードは行を残し、画面から戻せます。
 
-use crate::memo::MemoStore;
+use crate::memo::{MemoStore, UserNote};
 use crate::tools::ToolResult;
 use rusqlite::{Connection, Transaction, params};
 use serde_json::{Value, json};
@@ -508,7 +508,7 @@ pub(crate) fn edit_by_user(
             "UPDATE channel_memo_cards SET title = ?2, body = ?3, updated_at = ?4 WHERE id = ?1",
             params![card, title, clip(body.trim(), MAX_BODY_CHARS), now()],
         )?;
-        add_note(&tx, card, USER, "ユーザーが更新しました。")?;
+        add_note(&tx, card, USER, UserNote::Updated.stored())?;
         tx.commit()
     })
 }
@@ -527,12 +527,12 @@ pub(crate) fn set_checked_by_user(
             "UPDATE channel_memo_cards SET checked_at = ?2, updated_at = ?3 WHERE id = ?1",
             params![card, checked.then_some(at), at],
         )?;
-        let text = if checked {
-            "ユーザーがチェックしました。"
+        let note = if checked {
+            UserNote::Checked
         } else {
-            "ユーザーがチェックを外しました。"
+            UserNote::Unchecked
         };
-        add_note(&tx, card, USER, text)?;
+        add_note(&tx, card, USER, note.stored())?;
         tx.commit()
     })
 }
@@ -552,13 +552,13 @@ pub(crate) fn set_removed_by_user(
                 "UPDATE channel_memo_cards SET closed_at = ?2, closed_as = 'removed', updated_at = ?2 WHERE id = ?1 AND closed_at IS NULL",
                 params![card, at],
             )?;
-            add_note(&tx, card, USER, "ユーザーが削除しました。")?;
+            add_note(&tx, card, USER, UserNote::Removed.stored())?;
         } else {
             tx.execute(
                 "UPDATE channel_memo_cards SET closed_at = NULL, closed_as = NULL, updated_at = ?2 WHERE id = ?1",
                 params![card, at],
             )?;
-            add_note(&tx, card, USER, "ユーザーが復元しました。")?;
+            add_note(&tx, card, USER, UserNote::Restored.stored())?;
         }
         tx.commit()
     })

@@ -7,7 +7,7 @@
 //! 利用者は画像・名前・意味で自作のスタンプを足せます。自作のスタンプの名前と意味はデータベースの
 //! `stamps` に、その画像はデータ領域の `stamps/` に置きます（データベースには `stamps/…` のパスだけ）。
 
-use crate::{avatar::Textures, theme, tokens::TextRole};
+use crate::{app::L10n, avatar::Textures, theme, tokens::TextRole};
 use eframe::egui::{self, Align2, CornerRadius, FontId, Rect, Ui};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -54,6 +54,54 @@ impl Stamp {
     pub(crate) fn builtin(&self) -> bool {
         matches!(self.look, Look::Builtin(_))
     }
+
+    /// 画面に出す名前。同梱のスタンプの `name` は投稿に保存する識別子なので、画面の言語の名前に置き換えます。
+    pub(crate) fn label(&self, l: &L10n) -> String {
+        match self.look {
+            Look::Builtin(index) => l.t(&format!("stamp_label_{}", IMAGES[index].0)),
+            Look::Image(_) => self.name.clone(),
+        }
+    }
+
+    /// 画面に出す意味。エージェントには `meaning` をそのまま届けます。
+    pub(crate) fn shown_meaning(&self, l: &L10n) -> String {
+        match self.look {
+            Look::Builtin(index) => l.t(&format!("stamp_means_{}", IMAGES[index].0)),
+            Look::Image(_) => self.meaning.clone(),
+        }
+    }
+}
+
+/// 投稿に保存したスタンプの名前から、画面に出す名前を作ります（自作のスタンプは保存した名前のまま）。
+pub(crate) fn label(name: &str, l: &L10n) -> String {
+    match BUILTIN.iter().position(|(builtin, _)| *builtin == name) {
+        Some(index) => l.t(&format!("stamp_label_{}", IMAGES[index].0)),
+        None => name.to_owned(),
+    }
+}
+
+/// 自作のスタンプの名前を使えない理由。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NameError {
+    Empty,
+    TooLong,
+    BadCharacter,
+    /// 同じ名前（入力した名前）が既にある。
+    Taken(String),
+}
+
+impl NameError {
+    /// 画面に出す文。
+    pub(crate) fn text(&self, l: &L10n) -> String {
+        match self {
+            Self::Empty => l.t("stamp_name_empty"),
+            Self::TooLong => l
+                .t("stamp_name_too_long")
+                .replace("{max}", &MAX_NAME.to_string()),
+            Self::BadCharacter => l.t("stamp_name_bad_character"),
+            Self::Taken(name) => l.t("stamp_name_taken").replace("{name}", name),
+        }
+    }
 }
 
 /// 同梱と自作を合わせたスタンプの一覧（同梱が先）。
@@ -82,24 +130,42 @@ fn normalize(name: &str) -> String {
     name.trim().trim_matches(':').trim().to_lowercase()
 }
 
-/// 自作のスタンプの名前を確かめます。使えないときは、その理由を返します。
-pub(crate) fn check_name(custom: &[Stamp], name: &str, except: Option<&str>) -> Result<(), String> {
+/// 新しく作るスタンプの名前を確かめます。使えないときは、その理由を返します。
+///
+/// 同梱のスタンプの表示名とも比べます。画面の言語をあとで変えても同じ名前が 2 つ並ばないように、両方の言語で見ます。
+pub(crate) fn check_new_name(custom: &[Stamp], name: &str) -> Result<(), NameError> {
+    check_name(custom, name, None)?;
+    let shown = IMAGES.iter().any(|(key, _)| {
+        [true, false].into_iter().any(|japanese| {
+            let label = crate::locale::text_in(japanese, &format!("stamp_label_{key}"));
+            normalize(&label) == normalize(name)
+        })
+    });
+    if shown {
+        return Err(NameError::Taken(name.trim().to_owned()));
+    }
+    Ok(())
+}
+
+/// 自作のスタンプの名前を確かめます。使えないときは、その理由を返します。以前に保存した名前を読むときにも使うので、
+/// 同梱のスタンプの表示名とは比べません（比べるとスタンプが消える）。
+fn check_name(custom: &[Stamp], name: &str, except: Option<&str>) -> Result<(), NameError> {
     let name = name.trim();
     if name.is_empty() {
-        return Err("名前を入力してください".to_owned());
+        return Err(NameError::Empty);
     }
     if name.chars().count() > MAX_NAME {
-        return Err(format!("名前は {MAX_NAME} 文字までです"));
+        return Err(NameError::TooLong);
     }
     if name.contains(':') || name.contains('\n') {
-        return Err("名前に : と改行は使えません".to_owned());
+        return Err(NameError::BadCharacter);
     }
     let taken = all(custom).iter().any(|stamp| {
         normalize(&stamp.name) == normalize(name)
             && except.is_none_or(|except| normalize(except) != normalize(name))
     });
     if taken {
-        return Err(format!("「{name}」は既に存在します"));
+        return Err(NameError::Taken(name.to_owned()));
     }
     Ok(())
 }

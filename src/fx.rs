@@ -1,9 +1,8 @@
 //! グラデーションと動き。tanacode の `global.css` の決まりを、そのまま写したものです。
 //!
 //! グラデーションは「エージェントが動いている場所」と「いま選んでいる場所」だけに使います
-//! （入力欄の枠・実行中のツールカードの枠・エディタの選択中タブの上辺・チャットの見出しの印・
-//! ぐるぐる・進行中の文字）。それ以外の場所は単色です。例外は左下の利用枠の輪（`RingHue`）だけで、
-//! 動いている印と取り違えないよう、橙を使わず、流しません。
+//! （入力欄の枠・エディタの選択中タブの上辺・チャットの見出しの印・スピナー・「作業中…」の文字）。
+//! それ以外の場所は単色です。
 
 use crate::{theme, tokens};
 use eframe::egui::{
@@ -19,7 +18,7 @@ const GRAD_A: Color32 = theme::AGENT;
 const GRAD_B: Color32 = theme::IDE;
 const GRAD_C: Color32 = theme::BLUE;
 
-/// 進行中の文字と、実行中のツールカードの枠が 1 周する秒数（`grad-flow 3s`）。
+/// 「作業中…」の文字が 1 周する秒数（`grad-flow 3s`）。
 pub(crate) const FLOW_SECS: f32 = 3.0;
 /// 入力欄の枠が 1 周する秒数（`grad-flow-border 6s`）。
 pub(crate) const INPUT_FLOW_SECS: f32 = 6.0;
@@ -47,58 +46,14 @@ pub(crate) fn grad_short(t: f32) -> Color32 {
     mix(GRAD_A, GRAD_C, t)
 }
 
-/// 利用枠の輪の色の組。`stops` は満ちた所の始まり・真ん中・終わりの色、`text` は輪の中の割合の字の色。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct RingHue {
-    stops: [Color32; 3],
-    pub(crate) text: Color32,
-}
-
-// 色はロゴ（`assets/logo-text.svg`・`assets/icon.svg`）の青緑・青・紫・桃。手前の黄（`WARN`）と達した赤（`DANGER`）に
-// 紛れる橙と赤は使いません。
-const LOGO_TEAL: Color32 = Color32::from_rgb(0x6b, 0xe8, 0xe9);
-const LOGO_BLUE: Color32 = Color32::from_rgb(0x55, 0xaa, 0xf3);
-const LOGO_PERIWINKLE: Color32 = Color32::from_rgb(0x8f, 0xa2, 0xee);
-const LOGO_PURPLE: Color32 = Color32::from_rgb(0xb7, 0x8d, 0xf5);
-const LOGO_PINK: Color32 = Color32::from_rgb(0xe5, 0x6f, 0xcc);
-
-impl RingHue {
-    /// Claude Code: 青緑 → 青 → 紫。
-    pub(crate) const CLAUDE: Self = Self {
-        stops: [LOGO_TEAL, LOGO_BLUE, LOGO_PURPLE],
-        text: LOGO_TEAL,
-    };
-    /// Codex: 青 → 紫 → 桃。
-    pub(crate) const CODEX: Self = Self {
-        stops: [LOGO_PERIWINKLE, LOGO_PURPLE, LOGO_PINK],
-        text: LOGO_PURPLE,
-    };
-    /// そのほかの接続: 青緑 → 青 → 青紫（いまは利用枠の届く接続が無い）。
-    pub(crate) const OTHER: Self = Self {
-        stops: [LOGO_TEAL, LOGO_BLUE, LOGO_PERIWINKLE],
-        text: LOGO_BLUE,
-    };
-
-    /// 満ちた所の、始まりから終わりまでの `along`（0〜1）の位置の色。
-    pub(crate) fn at(self, along: f32) -> Color32 {
-        let [start, middle, end] = self.stops;
-        if along < 0.5 {
-            mix(start, middle, along * 2.0)
-        } else {
-            mix(middle, end, along * 2.0 - 1.0)
-        }
-    }
-}
-
-/// 真上から時計回りに `ratio`（0〜1 周）だけ、端の丸い弧を描きます。`color` は弧の始まりから終わりまで（0〜1）の
-/// 位置の色。動かしません。
+/// 真上から時計回りに `ratio`（0〜1 周）だけ、端の丸い弧を単色で描きます。動かしません。
 pub(crate) fn paint_arc(
     ui: &Ui,
     center: Pos2,
     radius: f32,
     thickness: f32,
     ratio: f32,
-    color: impl Fn(f32) -> Color32 + Copy + Send + Sync + 'static,
+    color: Color32,
 ) {
     let ratio = ratio.clamp(0.0, 1.0);
     if ratio <= 0.0 {
@@ -111,26 +66,16 @@ pub(crate) fn paint_arc(
     let points: Vec<Pos2> = (0..=steps)
         .map(|step| at(ratio * step as f32 / steps as f32))
         .collect();
-    let stroke = PathStroke::new_uv(thickness, move |_bounds: Rect, pos: Pos2| {
-        let offset = pos - center;
-        let turn = (offset.x.atan2(-offset.y) / TAU).rem_euclid(1.0);
-        // 線のにじみは弧の端の少し外にも出る。始まりより手前に出た分は、始まりの色にする。
-        color(if turn > (1.0 + ratio) / 2.0 {
-            0.0
-        } else {
-            (turn / ratio).min(1.0)
-        })
-    });
+    let stroke = Stroke::new(thickness, color);
     let painter = ui.painter();
     if ratio >= 1.0 {
         // 閉じた輪に端は無い（最後の点は始まりと同じなので除く）。
-        let ring = points[..steps].to_vec();
-        painter.add(Shape::Path(PathShape::closed_line(ring, stroke)));
+        painter.add(Shape::closed_line(points[..steps].to_vec(), stroke));
         return;
     }
-    painter.add(Shape::Path(PathShape::line(points, stroke)));
-    painter.circle_filled(at(0.0), thickness / 2.0, color(0.0));
-    painter.circle_filled(at(ratio), thickness / 2.0, color(1.0));
+    painter.add(Shape::line(points, stroke));
+    painter.circle_filled(at(0.0), thickness / 2.0, color);
+    painter.circle_filled(at(ratio), thickness / 2.0, color);
 }
 
 /// `--grad-flow`: 端がつながる並び（#d4835c → #9083cf → #6d9ccf → #9083cf → #d4835c）。

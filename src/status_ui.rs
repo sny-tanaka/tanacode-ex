@@ -448,25 +448,13 @@ pub(crate) fn paint_gauge(ui: &Ui, rect: Rect, ratio: f32, level: GaugeLevel) {
 }
 
 /// ゲージの輪（左下の利用枠）を `center` に描きます。外の直径は `GAUGE_RING`、太さは棒と同じ `GAUGE_HEIGHT`、地は
-/// `BORDER_STRONG` です。真上から時計回りに満ち、ふつうは `hue` のグラデーション、手前と達したときは
-/// 棒と同じ単色（意味の色を混ぜない）。動かしません。
-pub(crate) fn paint_gauge_ring(
-    ui: &Ui,
-    center: Pos2,
-    ratio: f32,
-    level: GaugeLevel,
-    hue: fx::RingHue,
-) {
+/// `BORDER_STRONG` です。真上から時計回りに満ちます。いつも見えている所なので、ふつうは中の数と同じ補足の色にし、
+/// 色は手前（`WARN`）と達したとき（`DANGER`）だけに使います。動かしません。
+pub(crate) fn paint_gauge_ring(ui: &Ui, center: Pos2, ratio: f32, level: GaugeLevel) {
     let radius = (GAUGE_RING - GAUGE_HEIGHT) / 2.0;
     // 地も同じ描き方にして、満ちた所と縁をそろえる。
-    fx::paint_arc(ui, center, radius, GAUGE_HEIGHT, 1.0, |_| {
-        theme::BORDER_STRONG
-    });
-    let color = move |along: f32| match level {
-        GaugeLevel::Normal => hue.at(along),
-        other => other.fill(),
-    };
-    fx::paint_arc(ui, center, radius, GAUGE_HEIGHT, ratio, color);
+    fx::paint_arc(ui, center, radius, GAUGE_HEIGHT, 1.0, theme::BORDER_STRONG);
+    fx::paint_arc(ui, center, radius, GAUGE_HEIGHT, ratio, level.text());
 }
 
 /// 文字の並びの中に置くゲージ（幅 `width`・高さ 4）。

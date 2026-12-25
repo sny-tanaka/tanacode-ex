@@ -540,6 +540,8 @@ pub(crate) struct SelectItem<'a, T> {
     pub(crate) value: T,
     pub(crate) mark: Mark<'a>,
     pub(crate) label: String,
+    /// 閉じた ModelPicker に出す短い名前（無ければ `label`）。
+    pub(crate) short: Option<String>,
     /// 一覧の 2 段目の説明（13 `TEXT_SECONDARY`）。
     pub(crate) detail: Option<String>,
     /// 乗せたときの説明。
@@ -554,6 +556,7 @@ impl<'a, T> SelectItem<'a, T> {
             value,
             mark,
             label: label.into(),
+            short: None,
             detail: None,
             tip: None,
             dot: None,
@@ -563,6 +566,12 @@ impl<'a, T> SelectItem<'a, T> {
     /// 名前のすぐ右に色の点を置きます（`name` は読み上げに足す色の名前。色だけで分けない）。
     pub(crate) fn dot(mut self, color: Option<(Color32, String)>) -> Self {
         self.dot = color;
+        self
+    }
+
+    /// 閉じた ModelPicker に出す短い名前。接続とモデルの名前に幅を残します（全文は開いた一覧と読み上げに出す）。
+    pub(crate) fn short(mut self, short: impl Into<String>) -> Self {
+        self.short = Some(short.into());
         self
     }
 
@@ -1140,6 +1149,9 @@ impl<'a> ModelPicker<'a> {
         let effort_text = chosen_effort
             .map(|item| item.label.clone())
             .unwrap_or_default();
+        let effort_short = chosen_effort
+            .and_then(|item| item.short.clone())
+            .unwrap_or_else(|| effort_text.clone());
         // 開閉の山形の分（エフォートの区画が無いときも、右の端に置く）。
         let chevron_width = gap + separator + gap;
         // 接続とモデルの区画の、字のほかの幅。
@@ -1150,7 +1162,7 @@ impl<'a> ModelPicker<'a> {
         let connection_min = measure(&connection_text).min(PICKER_CONNECTION_MIN);
         let effort_room = (width - fixed - effort_fixed - PICKER_MODEL_MIN - connection_min)
             .max(0.0)
-            .min(measure(&effort_text));
+            .min(measure(&effort_short));
         let effort_width = if has_effort {
             effort_fixed + effort_room
         } else {
@@ -1307,7 +1319,7 @@ impl<'a> ModelPicker<'a> {
                 }
                 let galley = elided(
                     ui,
-                    &effort_text,
+                    &effort_short,
                     PICKER_ROLE,
                     text_color(true, usable),
                     effort_room,

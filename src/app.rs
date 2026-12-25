@@ -2462,8 +2462,8 @@ struct OverviewView {
     open: HashMap<i64, Vec<channel_memo::Note>>,
     /// 閉じたカードも見る。
     show_closed: bool,
-    /// 区切りごとの、追加するカードの題名（書きかけは欄を閉じても残す）。
-    drafts: HashMap<&'static str, String>,
+    /// チャンネル（ID）と区切りごとの、追加するカードの題名の書きかけ。書きかけがある区切りの欄は開いたままにします。
+    drafts: HashMap<(String, &'static str), String>,
     /// 追加の欄を開いている区切り。
     adding: Option<channel_memo::Section>,
     /// 追加の欄にフォーカスを移す（開いたときと、続けて追加するとき）。
@@ -24150,7 +24150,7 @@ impl TanacodeApp {
                 let title = self
                     .overview_view
                     .drafts
-                    .remove(section.as_str())
+                    .remove(&(channel.clone(), section.as_str()))
                     .unwrap_or_default();
                 channel_memo::add_by_user(&self.memo, &channel, section, &title)
             }
@@ -24945,7 +24945,9 @@ impl TanacodeApp {
         kind: Option<ProviderKind>,
         first: String,
     ) -> Vec<SelectItem<'static, Option<String>>> {
-        let mut items = vec![SelectItem::new(None, Mark::Effort(0), first)];
+        let mut items = vec![
+            SelectItem::new(None, Mark::Effort(0), first).short(self.l.t("effort_default_short")),
+        ];
         if let Some(kind) = kind {
             let efforts = provider::efforts(kind);
             items.extend(efforts.iter().enumerate().map(|(index, effort)| {
@@ -24954,6 +24956,7 @@ impl TanacodeApp {
                     Mark::Effort(widgets::effort_level(index, efforts.len())),
                     self.effort_label(effort),
                 )
+                .short(*effort)
             }));
         }
         items
@@ -25179,7 +25182,8 @@ impl TanacodeApp {
     /// エフォートを決めていないときの表示（「設定の既定に合わせる（high）」のように、今の既定を添える）。
     fn effort_follow_label(&self, kind: Option<ProviderKind>) -> String {
         let value = match kind.and_then(|kind| self.default_effort(kind)) {
-            Some(effort) => self.effort_label(&effort),
+            // 括弧の中なので、値だけを出す（「high（高）」のように括弧を重ねない）。
+            Some(effort) => effort,
             None => self.l.t("effort_default"),
         };
         self.l
@@ -29107,7 +29111,7 @@ impl TanacodeApp {
     fn browser_hosts_section(&mut self, ui: &mut Ui, width: f32) {
         ui.add_space(tokens::SP_8);
         section_title(ui, self.l.t("browser_hosts"));
-        widgets::form_help(ui, &self.l.t("browser_hosts_help"));
+        widgets::form_help(ui, &self.l.t("browser_hosts_note"));
         let default_tag = self.l.t("browser_hosts_default");
         for host in crate::browser_hosts::defaults() {
             ui.horizontal(|ui| {
@@ -29582,7 +29586,7 @@ impl TanacodeApp {
             .width(width)
             .show(ui);
         ui.prose(
-            RichText::new(self.l.t("auto_compact_help"))
+            RichText::new(self.l.t("auto_compact_note"))
                 .small()
                 .color(theme::TEXT_SECONDARY),
         );
@@ -30483,7 +30487,8 @@ impl TanacodeApp {
         .dirty(draft != original)
         .show(ui.ctx(), |parts| {
             parts.body(|ui| {
-                input = self.profile_fields(ui, &member, &mut draft, ProfileNotes::Dialog)
+                input =
+                    self.profile_fields(ui, &member, &mut draft, user_profile::ProfileNotes::Dialog)
             });
             let save_label = self.l.t("save");
             parts.footer(DialogFooter::new().confirm(DialogButton::new(
@@ -31406,7 +31411,6 @@ impl Agent {
             streaming: false,
             on_surface: false,
         };
-        let viewport_height = ui.available_height();
         let mut latest = JumpToLatest::new(ui, ("conversation", *id));
         if std::mem::take(to_latest) {
             latest.follow(ui);
@@ -35777,9 +35781,18 @@ fn overview_section(
     } else {
         &[(Icon::Add, &add)]
     };
+    let channel = view.loaded.as_ref().map(|(channel, ..)| channel.clone());
+    let draft_key = (channel.unwrap_or_default(), section.as_str());
+    let written = |view: &OverviewView| {
+        view.drafts
+            .get(&draft_key)
+            .is_some_and(|draft| !draft.trim().is_empty())
+    };
     if list::section_header(ui, Some(icon), &l.t(key), open, actions).is_some() {
-        view.adding = (view.adding != Some(section)).then_some(section);
-        view.focus_add = view.adding.is_some();
+        // 書きかけがある欄は閉じず、そこへ移る。
+        let opens = view.adding != Some(section) || written(view);
+        view.adding = opens.then_some(section);
+        view.focus_add = opens;
     }
     let name = |id: &str| names.get(id).cloned().unwrap_or_else(|| id.to_owned());
     for card in &cards {
@@ -35951,19 +35964,21 @@ fn overview_section(
             .place(status_ui::EmptyPlace::Section)
             .show(ui);
     }
-    if view.adding == Some(section) {
-        let draft = view.drafts.entry(section.as_str()).or_default();
+    if view.adding == Some(section) || written(view) {
+        let draft = view.drafts.entry(draft_key).or_default();
         ui.add_space(tokens::SP_2);
         let response = TextField::single(draft)
             .id_salt(("overview_add", section.as_str()))
             .hint(l.t("overview_add_hint"))
             .show(ui);
-        if view.focus_add {
+        if view.focus_add && view.adding == Some(section) {
             // ＋ を押したフレームでは、egui が「欄の外を押した」と見てフォーカスを外すので、次のフレームで移す。
             if ui.input(|input| input.pointer.any_click()) {
                 ui.ctx().request_repaint();
             } else {
                 response.request_focus();
+                // カードが多いと欄が画面の外に出るので、見える所まで動かす。
+                response.scroll_to_me(None);
                 view.focus_add = false;
             }
         }
@@ -35972,8 +35987,9 @@ fn overview_section(
             if ui.input(|input| input.key_pressed(egui::Key::Enter)) && !empty {
                 // 続けて追加できるよう、欄は開いたままにする。
                 *action = Some(OverviewAction::Add(section));
+                view.adding = Some(section);
                 view.focus_add = true;
-            } else if empty || ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+            } else if empty && view.adding == Some(section) {
                 view.adding = None;
             }
         }
@@ -40443,7 +40459,10 @@ mod tests {
             // Enter で追加しても欄は開いたままで、続けて書ける。
             harness.event(egui::Event::Text(title.to_owned()));
             harness.run_steps(2);
-            assert_eq!(harness.state().overview_view.drafts["purpose"], title);
+            assert_eq!(
+                harness.state().overview_view.drafts[&(channel.clone(), "purpose")],
+                title
+            );
             harness.key_press(egui::Key::Enter);
             harness.run_steps(3);
         }
@@ -40452,10 +40471,24 @@ mod tests {
             .iter()
             .filter(|card| card.section == channel_memo::Section::Purpose);
         assert_eq!(purpose.count(), 2);
-        // 何も書かずに Esc を押すと、欄を閉じる。
+        // 書きかけのまま Esc を押しても欄は残る。別のチャンネルの欄には出ない。
+        harness.event(egui::Event::Text("書きかけ".to_owned()));
+        harness.run_steps(2);
         harness.key_press(egui::Key::Escape);
         harness.run_steps(3);
-        assert_eq!(harness.state().overview_view.adding, None);
+        let fields = |harness: &Harness<'static, TanacodeApp>| {
+            harness
+                .get_all_by_role(Role::TextInput)
+                .filter(|node| node.value().as_deref() == Some("書きかけ"))
+                .count()
+        };
+        assert_eq!(fields(&harness), 1);
+        let view = &mut harness.state_mut().overview_view;
+        let draft = view.drafts.remove(&(channel.clone(), "purpose")).unwrap();
+        view.drafts.insert(("other".to_owned(), "purpose"), draft);
+        view.adding = None;
+        harness.run_steps(3);
+        assert_eq!(fields(&harness), 0);
     }
 
     #[test]

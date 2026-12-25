@@ -231,7 +231,7 @@ pub(super) fn card_footer(
     }
     if stacked {
         let height = footer_probe(ui, "stack", Layout::top_down(Align::Max), &mut buttons).y;
-        ui.allocate_ui_with_layout(
+        let row = ui.allocate_ui_with_layout(
             Vec2::new(width, height),
             Layout::bottom_up(Align::Max),
             |ui| {
@@ -239,8 +239,9 @@ pub(super) fn card_footer(
                 buttons(ui);
             },
         );
+        crate::jump_latest::keep_out(ui, row.response.rect);
     } else {
-        ui.allocate_ui_with_layout(
+        let row = ui.allocate_ui_with_layout(
             Vec2::new(width, tokens::CTL_MD),
             Layout::right_to_left(Align::Center),
             |ui| {
@@ -252,6 +253,7 @@ pub(super) fn card_footer(
                 }
             },
         );
+        crate::jump_latest::keep_out(ui, row.response.rect);
     }
 }
 

@@ -43,10 +43,6 @@ const Queue = (() => {
   const REPEAT_PX = 24;
   const repeated = (last, tap) => Boolean(last) && tap.at - last.at < REPEAT_MS && Math.hypot(tap.x - last.x, tap.y - last.y) < REPEAT_PX;
 
-  // 回答を待つカードが画面に出た直後（at: 押した時刻、since: 出た時刻）は、前のカードや別のボタンへ続けて押した 2 回目かもしれないので
-  // 受けない。読まずに許可しないよう、押した場所によらない
-  const justShown = (since, at) => at - since < REPEAT_MS;
-
   // 止めた作業のあとに次が始まった直後の「止める」は、前の作業へ続けて押した 2 回目なので受けない（Mac の stop_from_composer と
   // 同じ決め）。次の「止める」が出るまでの長さは通信で変わるので、押してからでなく、この画面に次の作業が出てから数える。
   // 止めた作業の覚え: { run: 止めた作業, next: そのあとに出た作業（まだなら null）, at: 出た時刻 }
@@ -85,5 +81,5 @@ const Queue = (() => {
   // 引用した行を Mac に確かめてもらう頼みの欄。at: 「字を選ぶ」で選んだ所、part: 前に Mac が渡した所
   const asking = (quote) => ({ row: quote.id, picked: quote.at || null, part: quote.part || null });
 
-  return { create, step, sent, cut, answered, merge, unseen, repeated, justShown, stopping, follow, justBegan, keep, kept, write, read, restored, asking };
+  return { create, step, sent, cut, answered, merge, unseen, repeated, stopping, follow, justBegan, keep, kept, write, read, restored, asking };
 })();

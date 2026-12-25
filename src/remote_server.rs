@@ -5642,7 +5642,8 @@ mod tests {
     fn run_answer(script: &str) -> Value {
         run_js(format!(
             "{}\nJSON.stringify((() => {{
-                const state = Answer.create('a1');
+                const cards = Answer.cards();
+                const state = cards.of('a1', 'p');
                 const seen = () => [state.busy, state.done, state.reason];
                 {script}
             }})())",
@@ -5665,8 +5666,8 @@ mod tests {
         assert_eq!(
             run_answer(
                 "Answer.begin(state); Answer.failed(state, '接続なし', true); const steps = [seen()];
-                 Answer.joined(state); steps.push(seen(), Answer.begin(state));
-                 Answer.failed(state, '失敗', false); Answer.joined(state); steps.push(seen());
+                 cards.joined(); steps.push(seen(), Answer.begin(state));
+                 Answer.failed(state, '失敗', false); cards.joined(); steps.push(seen());
                  return steps;"
             ),
             json!([[false, false, "接続なし"], [false, false, ""], true, [false, false, "失敗"]])
@@ -5689,8 +5690,8 @@ mod tests {
         // 受け取られたのに同じカードが残っていれば（同じ中身の確認が続けて届いた）、また押せる。送っている途中は変えない
         assert_eq!(
             run_answer(
-                "Answer.begin(state); const steps = [Answer.reopen(state), seen()];
-                 Answer.settled(state, { state: 'done' }, ''); steps.push(Answer.reopen(state), seen(), Answer.begin(state));
+                "Answer.begin(state); const steps = [cards.again(state), seen()];
+                 Answer.settled(state, { state: 'done' }, ''); steps.push(cards.again(state), seen(), Answer.begin(state));
                  return steps;"
             ),
             json!([false, [true, false, ""], true, [false, false, ""], true])
@@ -5702,17 +5703,122 @@ mod tests {
     }
 
     #[test]
-    fn スマホの回答を待つカードは_出た直後の押しを受けず_どのカードも同じ決まりを通る() {
+    fn スマホの回答を待つカードは_画面に出直すたびに_出た直後の押しを受けない() {
         assert_eq!(
-            run_queue(
-                "return [0, 450, 799, 800, 5000].map((at) => Queue.justShown(100, 100 + at));"
+            run_answer(
+                "cards.opened(); cards.show(state, 100);
+                 return [0, 450, 799, 800, 5000].map((after) => cards.ready(state, 100 + after));"
             ),
-            json!([true, true, true, false, false])
+            json!([false, false, false, true, true])
         );
-        // ボタンのあるカードは、どれも askSection で作る（ほかは、ログインとキーの入力を Mac で待つカードだけ）
+        // 選び直して部品を作り直しただけなら、時刻は変えない
+        assert_eq!(
+            run_answer(
+                "cards.show(state, 100); cards.show(state, 850); return cards.ready(state, 950);"
+            ),
+            json!(true)
+        );
+        // 同じ中身の確認を別の会話で開いたときと、一覧から同じ会話へ戻ったときは、出た時刻から数え直す
+        for key in ["a2", "a1"] {
+            assert_eq!(
+                run_answer(&format!(
+                    "cards.opened(); cards.show(state, 100); cards.follow('a1', ['p'], []);
+                     cards.opened(); const next = cards.of('{key}', 'p'); cards.show(next, 9000);
+                     return [cards.ready(next, 9100), cards.ready(next, 9800)];"
+                )),
+                json!([false, true]),
+                "{key}"
+            );
+        }
+        // 画面を開いたまま、消えて同じ中身でまた出たカードと、受け取られたあとも残っていて押せる形に戻したカードも同じ
+        for again in [
+            "cards.follow('a1', [], []);",
+            "Answer.begin(state); Answer.settled(state, { state: 'done' }, ''); cards.again(state);",
+        ] {
+            assert_eq!(
+                run_answer(&format!(
+                    "cards.show(state, 100); {again} const next = cards.of('a1', 'p'); cards.show(next, 9000);
+                     return [cards.ready(next, 9100), cards.ready(next, 9800)];"
+                )),
+                json!([false, true]),
+                "{again}"
+            );
+        }
+    }
+
+    #[test]
+    fn スマホの回答の書きかけは_会話ごとに持ち_受け取られるか消えたら捨てる() {
+        let fill = "state.answers = ['沖縄']; state.values = ['値']; state.note = '理由';
+                    const typed = (card) => [card.answers, card.values, card.note];";
+        let kept = json!([["沖縄"], ["値"], "理由"]);
+        let blank = json!([null, null, ""]);
+        for (steps, card, expected) in [
+            // 同じ中身の質問でも、別の会話には出ない
+            ("", "cards.of('a2', 'p')", &blank),
+            ("", "cards.of('a1', 'p')", &kept),
+            // 届かなかった・受け取られなかったなら残す
+            (
+                "Answer.begin(state); Answer.failed(state, '接続なし', true);",
+                "state",
+                &kept,
+            ),
+            (
+                "Answer.begin(state); Answer.settled(state, { state: 'refused' }, '');",
+                "state",
+                &kept,
+            ),
+            // 受け取られたら捨てる（同じ中身の質問が、間を空けずに続いても残らない）
+            (
+                "Answer.begin(state); Answer.settled(state, { state: 'done' }, '');",
+                "cards.of('a1', 'p')",
+                &blank,
+            ),
+            // Mac で答えるなどして消えたら捨てる。ほかの会話の知らせでは捨てない
+            (
+                "cards.follow('a1', ['q'], []);",
+                "cards.of('a1', 'p')",
+                &blank,
+            ),
+            ("cards.follow('a2', [], []);", "cards.of('a1', 'p')", &kept),
+        ] {
+            assert_eq!(
+                run_answer(&format!("{fill} {steps} return typed({card});")),
+                *expected,
+                "{steps} {card}"
+            );
+        }
+        // 投稿のカードは、画面に出ていない間も残し、受け取られて消えたら捨てる
+        assert_eq!(
+            run_answer(
+                "const post = cards.of('c1', 'x', true); post.note = '理由';
+                 cards.follow('c1', [], []); const steps = [cards.of('c1', 'x', true) === post];
+                 Answer.begin(post); Answer.settled(post, { state: 'done' }, '');
+                 cards.follow('c1', [], ['x']); steps.push(cards.of('c1', 'x', true).busy);
+                 cards.follow('c1', [], []); steps.push(cards.of('c1', 'x', true).busy);
+                 return steps;"
+            ),
+            json!([true, true, false])
+        );
+        // ボタンのあるカードは、どれも同じ決まりを通る askSection で作る（ほかは、Mac だけで入力するカード）
         assert_eq!(APP_JS.matches("'card ask'").count(), 2);
-        assert!(APP_JS.contains("ask.id ? askSection(ask.id) : el('section', 'card ask')"));
-        assert_eq!(APP_JS.matches("askSection(").count(), 5, "定義と 4 種類");
+    }
+
+    #[test]
+    fn スマホで通知を押すと_同じ会話のターミナルなどの画面からも会話へ移る() {
+        let leads = |key: Value, panel: bool| {
+            run_js(format!(
+                "{}\nJSON.stringify(Place.leads({{ key: {key}, panel: {panel} }}, 'a1'))",
+                include_str!("../assets/remote/place.js")
+            ))
+        };
+        assert_eq!(leads(json!("a1"), true), json!(true));
+        assert_eq!(
+            leads(json!("a1"), false),
+            json!(false),
+            "既に会話を見ている"
+        );
+        assert_eq!(leads(json!("a2"), false), json!(true));
+        assert_eq!(leads(Value::Null, false), json!(true));
     }
 
     #[test]

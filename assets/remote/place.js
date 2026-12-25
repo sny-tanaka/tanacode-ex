@@ -3,5 +3,7 @@
 const Place = (() => {
   // 登録のコード（#pair=<コード>）は、ログインしたあとの画面の URL に残さない
   const kept = (hash) => (hash.length < 2 || /[#&]pair=/.test(hash) ? '' : hash);
-  return { login: (hash) => `/${kept(hash)}`, app: (hash) => `/app/${kept(hash)}` };
+  // 会話 agent の通知を押したとき、会話へ移るか。key: 開いている会話、panel: その会話のターミナルなどの画面を出しているか
+  const leads = ({ key, panel }, agent) => key !== agent || panel;
+  return { leads, login: (hash) => `/${kept(hash)}`, app: (hash) => `/app/${kept(hash)}` };
 })();

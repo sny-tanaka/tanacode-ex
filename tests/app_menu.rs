@@ -1,0 +1,60 @@
+//! macOS のメニューの文言の切り替え。本物のメニューの部品を作り、メニューバーには出さずに確かめます。
+//! `harness = false` なので、`main` がそのままメインスレッドで動きます。
+
+#![allow(
+    dead_code,
+    unused_imports,
+    reason = "アプリのモジュールを取り込み、一部だけを使うため"
+)]
+
+#[path = "../src/app_menu.rs"]
+mod app_menu;
+#[path = "../src/shortcuts.rs"]
+mod shortcuts;
+
+#[cfg(target_os = "macos")]
+fn main() {
+    use app_menu::{AppMenu, MenuBar, MenuTexts};
+
+    /// どの文言も `mark` で始まり、互いに違う組。
+    fn texts(mark: &str) -> MenuTexts {
+        let t = |name: &str| format!("{mark} {name}");
+        MenuTexts {
+            about: t("about"),
+            services: t("services"),
+            hide: t("hide"),
+            hide_others: t("hide_others"),
+            show_all: t("show_all"),
+            quit: t("quit"),
+            file: t("file"),
+            edit: t("edit"),
+            go: t("go"),
+            window: t("window"),
+            minimize: t("minimize"),
+            zoom: t("zoom"),
+            fullscreen: t("fullscreen"),
+            shortcuts: shortcuts::SHORTCUTS
+                .iter()
+                .map(|def| (def.id, t(def.text)))
+                .collect(),
+        }
+    }
+
+    let menu = AppMenu::build(&texts("ja")).expect("メニューを作れる");
+    let before = menu.shown();
+    assert_eq!(before.len(), 13 + shortcuts::SHORTCUTS.len());
+    assert!(
+        before.iter().all(|text| text.starts_with("ja ")),
+        "{before:?}"
+    );
+    menu.set_texts(&texts("en"));
+    let expected: Vec<String> = before
+        .iter()
+        .map(|text| text.replacen("ja ", "en ", 1))
+        .collect();
+    assert_eq!(menu.shown(), expected);
+    println!("メニューの文言の切り替え: ok");
+}
+
+#[cfg(not(target_os = "macos"))]
+fn main() {}

@@ -130,12 +130,26 @@ fn normalize(name: &str) -> String {
     name.trim().trim_matches(':').trim().to_lowercase()
 }
 
-/// 自作のスタンプの名前を確かめます。使えないときは、その理由を返します。
-pub(crate) fn check_name(
-    custom: &[Stamp],
-    name: &str,
-    except: Option<&str>,
-) -> Result<(), NameError> {
+/// 新しく作るスタンプの名前を確かめます。使えないときは、その理由を返します。
+///
+/// 同梱のスタンプの表示名とも比べます。画面の言語をあとで変えても同じ名前が 2 つ並ばないように、両方の言語で見ます。
+pub(crate) fn check_new_name(custom: &[Stamp], name: &str) -> Result<(), NameError> {
+    check_name(custom, name, None)?;
+    let shown = IMAGES.iter().any(|(key, _)| {
+        [true, false].into_iter().any(|japanese| {
+            let label = crate::locale::text_in(japanese, &format!("stamp_label_{key}"));
+            normalize(&label) == normalize(name)
+        })
+    });
+    if shown {
+        return Err(NameError::Taken(name.trim().to_owned()));
+    }
+    Ok(())
+}
+
+/// 自作のスタンプの名前を確かめます。使えないときは、その理由を返します。以前に保存した名前を読むときにも使うので、
+/// 同梱のスタンプの表示名とは比べません（比べるとスタンプが消える）。
+fn check_name(custom: &[Stamp], name: &str, except: Option<&str>) -> Result<(), NameError> {
     let name = name.trim();
     if name.is_empty() {
         return Err(NameError::Empty);

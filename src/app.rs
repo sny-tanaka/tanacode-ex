@@ -2814,7 +2814,7 @@ pub(crate) struct TanacodeApp {
     /// 「設定」の接続のページで、足している・直している接続。
     connection_form: Option<ConnectionForm>,
     /// macOS のメニューバー（「設定…」を受ける）。ほかの OS とテストでは無し。
-    app_menu: Option<crate::app_menu::AppMenu>,
+    app_menu: Option<Box<dyn crate::app_menu::MenuBar>>,
     /// ⌘1・⌘3・⌘4 で移るよう頼まれている欄（その欄を描いたときに取ります）。
     focus_pane: Option<FocusPane>,
     /// メニューバーから届いたショートカット（Mac ではキーで押したものもここに届く）。
@@ -2823,6 +2823,8 @@ pub(crate) struct TanacodeApp {
     ime_composing: bool,
     /// 前のフレームの終わりにフォーカスがあった部品（egui はフレームの始めに Esc でフォーカスを外す）。
     last_focused: Option<egui::Id>,
+    /// 日本語入力の変換を始めたときにフォーカスがあった部品（変換中だけ `Some`）。
+    composing_in: Option<Option<egui::Id>>,
     /// このフレームの Esc を受け取る相手。
     escape: composer::EscapeOwner,
     /// 操作の結果の知らせ（トースト）。取り消しできる操作は、トーストが消えるまで本当には行いません。
@@ -3290,6 +3292,9 @@ pub(crate) struct TanacodeApp {
     /// 画面の写真で、CEF のビューの代わりにブラウザの枠に描くページ（テストのときだけ。無ければ「読み込んでいます」）。
     #[cfg(test)]
     screenshot_page: Option<fn(&mut Ui, Rect)>,
+    /// CEF のビューがあることにする（テストで、ビューの置き場所を確かめるため）。
+    #[cfg(test)]
+    fake_page_view: bool,
     /// ブラウザの枠に映しているタブ（持ち主と、そのタブの targetId）。無ければ見ているエージェントの今のタブ。
     /// 位置でなく targetId で持つので、ほかのタブが閉じて位置がずれても、映すタブは入れ替わらない。
     browser_pick: Option<(String, String)>,
@@ -3363,7 +3368,8 @@ impl TanacodeApp {
             &app.menu_texts(),
             &cc.egui_ctx,
             app.menu_queue.clone(),
-        );
+        )
+        .map(|menu| Box::new(menu) as Box<dyn crate::app_menu::MenuBar>);
         app.refresh_models();
         if let Some(dir) = data_dir.as_deref()
             && crate::app_update::take_failed_upgrade(dir).is_some()
@@ -3658,6 +3664,7 @@ impl TanacodeApp {
             menu_queue: crate::app_menu::MenuQueue::default(),
             ime_composing: false,
             last_focused: None,
+            composing_in: None,
             escape: composer::EscapeOwner::Focused(None),
             agents,
             active: 0,
@@ -3896,6 +3903,8 @@ impl TanacodeApp {
             browser_address: String::new(),
             #[cfg(test)]
             screenshot_page: None,
+            #[cfg(test)]
+            fake_page_view: false,
             browser_pick: None,
             browser_pick_at: None,
             focus: None,
@@ -6474,7 +6483,7 @@ impl TanacodeApp {
         for action in waiting {
             self.commit_undoable(action);
         }
-        if let Err(error) = stamp::check_name(&self.settings.stamps, name, None) {
+        if let Err(error) = stamp::check_new_name(&self.settings.stamps, name) {
             self.notify_error(error.text(&self.l));
             return false;
         }
@@ -23351,15 +23360,12 @@ impl TanacodeApp {
         if let Some(target) = self
             .browsers
             .watched_target()
-            .filter(|target| crate::cef_host::has_view(target))
+            .filter(|target| self.has_page_view(target))
         {
             let id = ui.scope_id().with(("cef_browser", &target));
             // スマホ・タブレットの幅（エージェントが決めた大きさも）のときは、ビューをその大きさにして真ん中に置く。
-            let rect = page_rect(
-                overlay::clear_of_lasting(ui.ctx(), ui.available_rect_before_wrap()),
-                self.browsers.viewport(&agent),
-            );
-            ui.put(rect, egui::EmbeddedView::new(id).above());
+            let viewport = self.browsers.viewport(&agent);
+            overlay::put_view(ui, id, |area| page_rect(area, viewport));
             crate::cef_host::place(&target, id);
             return;
         }
@@ -23381,6 +23387,16 @@ impl TanacodeApp {
                 .place(status_ui::EmptyPlace::Center)
                 .show(ui);
         }
+    }
+
+    /// タブのページを、重ねて出すビューで見せられるか。
+    #[cfg(target_os = "macos")]
+    fn has_page_view(&self, target: &str) -> bool {
+        #[cfg(test)]
+        if self.fake_page_view {
+            return true;
+        }
+        crate::cef_host::has_view(target)
     }
 
     /// 「@名前 が操作中」の帯（tanacode の ClaudeBar）。動いているツールの名前を補足に添えます。
@@ -29687,6 +29703,15 @@ impl TanacodeApp {
         .filter(|agent| agent.menu_item.is_some())
         .map(|agent| agent.id);
         self.picked.begin(ui.ctx(), entry_menu);
+        // 変換中にフォーカスが外れるか移ると、変換は終わったのに egui には何も届かないことがある（winit が送る
+        // `Ime::Disabled` を egui-winit が捨てる）。
+        let moved = self
+            .composing_in
+            .is_some_and(|field| field != self.last_focused);
+        if moved || !ui.input(|input| input.focused) {
+            self.ime_composing = false;
+            self.composing_in = None;
+        }
         let composing = self.ime_composing
             || ui.input(|input| crate::shortcuts::ime_composing(false, &input.events));
         self.escape = composer::EscapeOwner::of(ui.ctx(), self.last_focused, composing);
@@ -29705,6 +29730,7 @@ impl TanacodeApp {
             self.channel_dialog(ui);
             // 最初のチャンネルを作る窓から、テンプレを作るとき。
             self.agent_profile_dialog(ui);
+            self.remember_focus(ui);
             return;
         }
         // エクスプローラーとエディタは、見ているチャンネルかセッションのフォルダを見る（`workbench_folder`）。
@@ -29795,8 +29821,19 @@ impl TanacodeApp {
         self.image_window(ui);
         self.export_window(ui);
         self.archive_window(ui);
-        self.last_focused = ui.memory(|memory| memory.focused());
+        self.remember_focus(ui);
         self.agent_mut().scroll_to_bottom = false;
+    }
+
+    /// 描き終えたときのフォーカスを、次のフレームの Esc と日本語入力の変換のために残します。
+    fn remember_focus(&mut self, ui: &Ui) {
+        let focused = ui.memory(|memory| memory.focused());
+        if self.ime_composing {
+            self.composing_in.get_or_insert(focused);
+        } else {
+            self.composing_in = None;
+        }
+        self.last_focused = focused;
     }
 
     /// 初めての起動の案内。接続を登録し、テンプレを 1 つ作り、作業フォルダを選んで最初のチャンネルを作るまでを示す。
@@ -30825,7 +30862,7 @@ fn chat_item_key(
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     (index, open_groups.contains(&index), live, quoting).hash(&mut hasher);
-    let body = body_mark;
+    let body = virtual_rows::body_mark;
     let moving = match item {
         ChatItem::User(text) => {
             (0u8, body(text)).hash(&mut hasher);
@@ -30886,22 +30923,6 @@ fn chat_item_key(
         }
     };
     (hasher.finish(), moving)
-}
-
-/// 長い本文を、中身を全部読まずに見分ける値（置き場所・長さ・頭と終わりの数バイト）。
-///
-/// 会話の本文は、書き換えると長さか置き場所が変わります。見分け損ねても、見えている行は描くたびに測り直すので、
-/// 見えていない行の高さが次に見えるまで前のままになるだけです。
-fn body_mark(text: &str) -> (usize, usize, &[u8], &[u8]) {
-    const SAMPLE: usize = 32;
-    let bytes = text.as_bytes();
-    let sample = bytes.len().min(SAMPLE);
-    (
-        bytes.as_ptr() as usize,
-        bytes.len(),
-        &bytes[..sample],
-        &bytes[bytes.len() - sample..],
-    )
 }
 
 /// 投稿の行の、高さの覚えの鍵（`virtual_rows`）。行の高さを変える物を全部入れます（本文・直した・消した・

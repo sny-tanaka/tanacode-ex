@@ -35,9 +35,9 @@ const KEY_BOX: f32 = 16.0;
 /// ツールチップの幅の上限（超えたら折り返す）。
 pub(crate) const TIP_MAX_WIDTH: f32 = 240.0;
 
-// ---- 長く残る面 ----
+// ---- egui より手前にあるビューと、長く残る面 ----
 
-/// 閉じるまで残る面（右下の通知・トースト）の、このフレームと前のフレームの場所。
+/// 閉じるまで残る面（右下の通知）の、このフレームと前のフレームの場所。
 #[derive(Clone, Default)]
 struct Lasting {
     now: Vec<Rect>,
@@ -76,7 +76,7 @@ pub(crate) fn settle_lasting(ctx: &egui::Context) {
 /// 内蔵ブラウザと PDF のビューは egui の絵より手前にあり、上に何かを描くとビュー全体を隠すことになります
 /// （`cef_host::end_frame`）。すぐ閉じるメニューやダイアログはそれでよいものの、残る面では閉じるまでページが見えなくなるので、
 /// ビューの方を縮めます。
-pub(crate) fn clear_of_lasting(ctx: &egui::Context, area: Rect) -> Rect {
+fn clear_of_lasting(ctx: &egui::Context, area: Rect) -> Rect {
     let lasting = ctx
         .data(|data| data.get_temp::<Lasting>(lasting_id()))
         .unwrap_or_default();
@@ -96,6 +96,59 @@ pub(crate) fn clear_of_lasting(ctx: &egui::Context, area: Rect) -> Rect {
         .max_by(|a, b| a.area().total_cmp(&b.area()))
         .unwrap_or(area)
     })
+}
+
+/// このフレームで置いたビューの場所。
+#[derive(Clone, Default)]
+struct Views {
+    pass: u64,
+    rects: Vec<Rect>,
+}
+
+fn views_id() -> Id {
+    Id::unique("embedded_view_rects")
+}
+
+/// 内蔵ブラウザか PDF のビューを、残りの場所に置きます。残る面とは重ねません。`fit` は使える範囲からビューの範囲を決めます。
+pub(crate) fn put_view(ui: &mut Ui, id: Id, fit: impl FnOnce(Rect) -> Rect) {
+    let rect = fit(clear_of_lasting(ui.ctx(), ui.available_rect_before_wrap()));
+    ui.put(rect, egui::EmbeddedView::new(id).above());
+    let pass = ui.ctx().cumulative_pass_nr();
+    ui.data_mut(|data| {
+        let views = data.get_temp_mut_or_default::<Views>(views_id());
+        if views.pass != pass {
+            *views = Views {
+                pass,
+                rects: Vec::new(),
+            };
+        }
+        views.rects.push(rect);
+    });
+}
+
+/// `area` のうち、このフレームで置いたビューの左か右の広い方。
+///
+/// 数秒で消えるトーストのためにビューを縮めると、ページのレイアウトが 2 回変わります。トーストの方をビューの横へ
+/// ずらすために使います。幅 `need` が入らなければ `area` のまま返します。
+pub(crate) fn beside_views(ctx: &egui::Context, area: Rect, need: f32) -> Rect {
+    let pass = ctx.cumulative_pass_nr();
+    let views = ctx
+        .data(|data| data.get_temp::<Views>(views_id()))
+        .filter(|views| views.pass == pass)
+        .unwrap_or_default();
+    let beside = views.rects.iter().fold(area, |area, view| {
+        if !area.intersects(*view) {
+            return area;
+        }
+        let left = area.with_max_x(view.left());
+        let right = area.with_min_x(view.right());
+        if left.width() >= right.width() {
+            left
+        } else {
+            right
+        }
+    });
+    if beside.width() >= need { beside } else { area }
 }
 
 // ---- 面 ----

@@ -130,6 +130,22 @@ pub(crate) fn key(parts: impl Hash) -> u64 {
     hasher.finish()
 }
 
+/// 長い本文を、中身を全部読まずに見分ける値（置き場所・長さ・頭と終わりの数バイト）。
+///
+/// 会話の本文は、書き換えると長さか置き場所が変わります。見分け損ねても、見えている行は描くたびに測り直すので、
+/// 見えていない行の高さが次に見えるまで前のままになるだけです。
+pub(crate) fn body_mark(text: &str) -> (usize, usize, &[u8], &[u8]) {
+    const SAMPLE: usize = 32;
+    let bytes = text.as_bytes();
+    let sample = bytes.len().min(SAMPLE);
+    (
+        bytes.as_ptr() as usize,
+        bytes.len(),
+        &bytes[..sample],
+        &bytes[bytes.len() - sample..],
+    )
+}
+
 /// 1 行が、一覧の部品の番号を進める数（`new_child` と `advance_cursor_after_rect` で 1 つずつ）。描かない行も同じだけ
 /// 進めて、一覧の後ろに続く部品の ID もずらさない。
 const ROW_IDS: usize = 2;

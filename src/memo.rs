@@ -155,7 +155,10 @@ pub(crate) struct Note {
 pub(crate) fn shown_note(author: &str, text: &str, l: &crate::app::L10n) -> String {
     UserNote::ALL
         .into_iter()
-        .find(|note| author == crate::channel_memo::USER && text == note.stored())
+        .find(|note| {
+            author == crate::channel_memo::USER
+                && (text == note.stored() || text == note.stored_v01())
+        })
         .map_or_else(|| text.to_owned(), |note| l.t(note.label_key()))
 }
 
@@ -187,6 +190,17 @@ impl UserNote {
             Self::Unchecked => "ユーザーがチェックを外しました。",
             Self::Removed => "ユーザーが削除しました。",
             Self::Restored => "ユーザーが復元しました。",
+        }
+    }
+
+    /// バージョン 0.1 が保存した文。見分けるためだけに使い、画面には出しません。
+    pub(crate) fn stored_v01(self) -> &'static str {
+        match self {
+            Self::Updated => "利用者が書き換えました。",
+            Self::Checked => "利用者がチェックしました。",
+            Self::Unchecked => "利用者がチェックを外しました。",
+            Self::Removed => "利用者が消しました。",
+            Self::Restored => "利用者が戻しました。",
         }
     }
 

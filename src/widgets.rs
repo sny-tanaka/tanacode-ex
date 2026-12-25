@@ -483,6 +483,8 @@ pub(crate) type MarkPainter<'a> = Box<dyn Fn(&Ui, Rect) + 'a>;
 /// 選ぶ項目の印。文字だけの項目は作りません。
 #[derive(Clone, Copy)]
 pub(crate) enum Mark<'a> {
+    /// 付けない。どの項目も同じアイコンになり、見分けに使えないとき（時間・割合の一覧など）。
+    None,
     Icon(Icon),
     /// エフォートの段の棒（5 本のうち満ちた本数。0 はモデルの既定）。
     Effort(usize),
@@ -491,8 +493,17 @@ pub(crate) enum Mark<'a> {
 }
 
 impl Mark<'_> {
+    /// 名前の前に取る幅（印と、その後ろの間）。
+    fn lead(&self) -> f32 {
+        match self {
+            Self::None => 0.0,
+            _ => IconSize::Medium.px() + tokens::SP_8,
+        }
+    }
+
     fn paint(&self, ui: &Ui, center: Pos2, color: Color32) {
         match self {
+            Self::None => {}
             Self::Icon(icon) => icon.paint(ui, center, IconSize::Medium, color),
             Self::Effort(level) => paint_effort_bars(ui, center, *level, color),
             Self::Paint(paint) => paint(
@@ -704,7 +715,7 @@ fn option_row_with<T>(
             ),
             icon_color,
         );
-        let left = rect.left() + tokens::SP_8 + IconSize::Medium.px() + tokens::SP_8;
+        let left = rect.left() + tokens::SP_8 + item.mark.lead();
         let mut right = rect.right() - tokens::SP_8;
         if leads {
             Icon::ChevronRight.paint(
@@ -891,7 +902,10 @@ impl<'a, T: PartialEq + Clone> Select<'a, T> {
                 open,
                 dim(theme::TEXT_SECONDARY, enabled),
             );
-            let text_left = left + IconSize::Medium.px() + tokens::SP_8;
+            let text_left = left
+                + chosen.map_or(IconSize::Medium.px() + tokens::SP_8, |item| {
+                    item.mark.lead()
+                });
             let room = chevron_x - IconSize::Small.px() / 2.0 - tokens::SP_8 - text_left;
             match chosen {
                 Some(item) => {

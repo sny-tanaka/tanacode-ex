@@ -207,7 +207,7 @@ const TAG_HEIGHT: f32 = tokens::COUNT_H;
 /// タグの色合い。色付きの枠はその色の 40%。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TagTone {
-    /// マスター（`IDE`）。
+    /// マスター（役割なので選択の紫は使わず、王冠と `TEXT_SECONDARY` の文字だけ）。
     Master,
     /// ただの印（枠なし・地 `BG_PANEL`・字 `TEXT_SECONDARY`。デザインシステムの「読むだけ」の形。設定の「既定」）。
     Plain,
@@ -217,7 +217,11 @@ impl TagTone {
     /// 地・枠・字の色。
     fn colors(self) -> (Color32, Color32, Color32) {
         match self {
-            Self::Master => (Color32::TRANSPARENT, tokens::IDE_A40, theme::IDE),
+            Self::Master => (
+                Color32::TRANSPARENT,
+                Color32::TRANSPARENT,
+                theme::TEXT_SECONDARY,
+            ),
             Self::Plain => (theme::BG_PANEL, Color32::TRANSPARENT, theme::TEXT_SECONDARY),
         }
     }
@@ -318,7 +322,7 @@ pub(crate) fn paint_corner(ui: &Ui, face: Rect, corner: Corner, ground: Color32)
             );
         }
         Corner::Master => {
-            painter.circle_filled(center, radius, theme::IDE);
+            painter.circle_filled(center, radius, theme::TEXT_SECONDARY);
             Icon::Crown
                 .image(IconSize::Small, theme::BG_CHROME)
                 .paint_at(
@@ -485,7 +489,7 @@ pub(crate) enum BannerMark {
     Pulse,
     /// 人の対応待ち（アイコン 18 `WARN`）。
     Await(Icon),
-    /// 案内（アイコン 18 `IDE`）。
+    /// 案内（アイコン 18 `TEXT_SECONDARY`）。
     Guide(Icon),
     /// 注意（Warning `WARN`）。
     Caution,
@@ -502,7 +506,9 @@ impl BannerMark {
         match self {
             Self::Pulse => paint_dot(ui, center, Dot::Waiting),
             Self::Await(icon) => icon.paint(ui, center, IconSize::Medium, theme::WARN),
-            Self::Guide(icon) => icon.paint(ui, center, IconSize::Medium, theme::IDE),
+            Self::Guide(icon) => {
+                icon.paint(ui, center, IconSize::Medium, theme::TEXT_SECONDARY);
+            }
             Self::Caution => Icon::Warning.paint(ui, center, IconSize::Medium, theme::WARN),
             Self::Error => Icon::ErrorCircle.paint(ui, center, IconSize::Medium, theme::DANGER),
             Self::Working => paint_spinner(ui, center, SpinnerSize::Medium),

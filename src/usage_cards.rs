@@ -43,7 +43,6 @@ fn cell_height() -> f32 {
 /// 1 つのアカウントの、左下に出すもの。
 pub(super) struct UsageAccount {
     pub name: String,
-    pub kind: ProviderKind,
     /// 接続の色の点（Claude の接続が 2 つ以上のときだけ）。
     pub dot: Option<Color32>,
     pub limits: Option<Limits>,
@@ -332,7 +331,6 @@ impl TanacodeApp {
                 let key = crate::provider::usage_key(profile)?;
                 seen.insert(key.clone()).then(|| UsageAccount {
                     name: profile.name.clone(),
-                    kind: profile.kind,
                     dot: self.profile_dot(profile).map(|(color, _)| color),
                     limits: crate::usage_limit::get(&key),
                 })

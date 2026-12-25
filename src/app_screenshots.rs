@@ -2995,18 +2995,18 @@ fn screenshots_mcp_tools_offered() {
         },
         |h| {
             // サーバーの行を開き、ツールの行が見えるところまで送る。
-            h.query_all_by_label("● github")
+            h.query_all_by_label("github")
                 .next()
                 .unwrap()
                 .scroll_to_me();
             for _ in 0..5 {
                 h.step();
             }
-            h.query_all_by_label("● github").next().unwrap().click();
+            h.query_all_by_label("github").next().unwrap().click();
             for _ in 0..5 {
                 h.step();
             }
-            h.query_all_by_label("delete_repo  [壊しうる]")
+            h.query_all_by_label("delete_repo")
                 .next()
                 .or_else(|| h.query_all_by_label_contains("delete_repo").next())
                 .unwrap()
@@ -3688,8 +3688,10 @@ fn screenshots_public_notices() {
         }
         let name = format!("01-welcome-connect{language}");
         if wanted(&name) {
-            let app =
+            let mut app =
                 TanacodeApp::with_settings(&egui::Context::default(), Settings::default(), is_ja);
+            // 名前のステップを済ませ、接続のステップを開く。
+            app.profile_step.close();
             let mut h = harness(app);
             h.run_steps(3);
             show(&mut h, &l.t("welcome_connect_help"));

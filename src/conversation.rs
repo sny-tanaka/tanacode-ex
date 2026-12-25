@@ -292,9 +292,14 @@ const ANSWERED_TITLE_MIN: f32 = 80.0;
 pub(super) struct Answered<'a> {
     /// 断った・取り下げたなら真（ErrorCircle `DANGER`）。答えたなら CheckCircle `OK`。
     pub declined: bool,
+    /// 種類のアイコン（何のカードだったかは、文字ではなくこれで表す）。
+    pub kind: Icon,
+    /// カードの題（読み上げとツールチップに出す）。
     pub title: &'a str,
-    /// 要約（コマンド・選んだ答え・断った理由）。
+    /// 主に出す中身（選んだ答え・許可したコマンドやパス）。
     pub summary: &'a str,
+    /// 主の後ろの補足（拒否した理由など。無ければ空）。
+    pub note: &'a str,
     /// 右の「17:09 · あなた」。
     pub right: &'a str,
 }
@@ -318,7 +323,16 @@ pub(super) fn answered_card(
                 Vec2::new(ui.available_width(), tokens::ROW_MD),
                 Sense::click(),
             );
-            let label = format!("{} {}", answered.title, answered.summary);
+            let label = [answered.title, answered.summary, answered.note]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            // 種類の名前はどのカードも同じなので、答えやコマンドのほうを主にする。
+            let main = match first_line(answered.summary) {
+                "" => answered.title,
+                summary => summary,
+            };
             response.widget_info(|| WidgetInfo::selected(Role::Button, true, open, &label));
             let half = IconSize::Small.px() / 2.0;
             let right = ui.painter().layout_no_wrap(
@@ -326,11 +340,12 @@ pub(super) fn answered_card(
                 TextRole::Caption.font(),
                 theme::TEXT_SECONDARY,
             );
-            let title_left = rect.left() + tokens::SP_12 + IconSize::Medium.px() + tokens::SP_8;
+            let mark_left = rect.left() + tokens::SP_12 + IconSize::Medium.px() + tokens::SP_8;
+            let title_left = mark_left + IconSize::Medium.px() + tokens::SP_8;
             let chevron = Pos2::new(rect.right() - tokens::SP_8 - half, rect.center().y);
             let right_end = chevron.x - half - tokens::SP_8;
             // 題が読めないほど狭い列では、右の「時刻 · 答えた人」を省いてツールチップに回す。
-            let title_min = text_width(ui, answered.title, TextRole::Body).min(ANSWERED_TITLE_MIN);
+            let title_min = text_width(ui, main, TextRole::Body).min(ANSWERED_TITLE_MIN);
             let right_fits = right_end - right.size().x - tokens::SP_8 - title_left >= title_min;
             if ui.is_rect_visible(rect) {
                 if response.hovered() {
@@ -343,15 +358,17 @@ pub(super) fn answered_card(
                     (Icon::CheckCircle, theme::OK)
                 };
                 let mut x = title_left;
-                icon.paint(
-                    ui,
-                    Pos2::new(
-                        x - tokens::SP_8 - IconSize::Medium.px() / 2.0,
-                        rect.center().y,
-                    ),
-                    IconSize::Medium,
-                    color,
-                );
+                for (left, icon, color) in [
+                    (rect.left() + tokens::SP_12, icon, color),
+                    (mark_left, answered.kind, theme::TEXT_SECONDARY),
+                ] {
+                    icon.paint(
+                        ui,
+                        Pos2::new(left + IconSize::Medium.px() / 2.0, rect.center().y),
+                        IconSize::Medium,
+                        color,
+                    );
+                }
                 // 右から: 開閉の山形 → 「17:09 · あなた」。
                 fx::paint_disclosure(ui, chevron, open_id, open, theme::TEXT_SECONDARY);
                 let right_left = if right_fits {
@@ -367,7 +384,7 @@ pub(super) fn answered_card(
                 };
                 let title = truncated(
                     ui,
-                    answered.title,
+                    main,
                     TextRole::Body.font(),
                     theme::TEXT_PRIMARY,
                     right_left - tokens::SP_8 - x,
@@ -379,11 +396,11 @@ pub(super) fn answered_card(
                     theme::TEXT_PRIMARY,
                 );
                 x += title_width + tokens::SP_8;
-                if !answered.summary.is_empty() && x < right_left - tokens::SP_8 {
+                if !answered.note.is_empty() && x < right_left - tokens::SP_8 {
                     let summary = truncated(
                         ui,
-                        first_line(answered.summary),
-                        TextRole::Mono.font(),
+                        first_line(answered.note),
+                        TextRole::Label.font(),
                         theme::TEXT_SECONDARY,
                         right_left - tokens::SP_8 - x,
                     );
@@ -395,9 +412,9 @@ pub(super) fn answered_card(
                 }
             }
             let response = if right_fits {
-                response
+                response.tip(answered.title)
             } else {
-                response.tip(answered.right)
+                response.tip(format!("{}\n{}", answered.title, answered.right))
             };
             if response
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -635,6 +652,42 @@ fn permission_icon(detail: &PermissionDetail) -> Icon {
         // スキルが確認なしに通すツールを足す（鍵を開ける）。
         PermissionDetail::Skill { .. } => Icon::Unlock,
         PermissionDetail::Setting { .. } => Icon::Settings,
+    }
+}
+
+/// 何の許可か（答えたあとの 1 行に出す、確認の中身の短い名前）。
+fn permission_subject(detail: &PermissionDetail) -> &str {
+    match detail {
+        PermissionDetail::Command { command, .. } => command,
+        PermissionDetail::Write { path, .. }
+        | PermissionDetail::Edit { path, .. }
+        | PermissionDetail::ReadOutside { path, .. } => path,
+        PermissionDetail::Delegate { task, .. } => task,
+        PermissionDetail::Workflow { name, .. }
+        | PermissionDetail::McpServer { name, .. }
+        | PermissionDetail::Skill { name, .. }
+        | PermissionDetail::LanguageServer { name, .. } => name,
+        PermissionDetail::McpTool { tool, .. } => tool,
+        PermissionDetail::McpResource { uri, .. } => uri,
+        PermissionDetail::Terminal { typed, .. } => typed,
+        PermissionDetail::PostComment { target, .. } => target,
+        PermissionDetail::Browser { url, .. }
+        | PermissionDetail::BrowserLeave { url }
+        | PermissionDetail::BrowserScript { url, .. }
+        | PermissionDetail::BrowserUpload { url, .. }
+        | PermissionDetail::WebFetch { url, .. } => url,
+        PermissionDetail::Setting { change, .. } => change,
+        // 追加するサーバーの名前は変更の中にあるので、題のほうを出す。
+        PermissionDetail::McpSetup { .. } => "",
+    }
+}
+
+/// ツールのまとまりの数（「6 件の操作」）。
+fn operations_text(l: &L10n, count: usize) -> String {
+    if count == 1 {
+        l.t("operations_one")
+    } else {
+        l.tn("operations", count)
     }
 }
 
@@ -1495,8 +1548,8 @@ pub(super) enum RecommendAction {
     DisableAll,
 }
 
-/// 言語サーバーのおすすめのカード。下の操作は右に寄せて 今はしない（控えめ）・全部出さない・このプラグインは出さない
-/// （ふつう）· 入れる（主）。入れている途中は、操作を出さない。
+/// 言語サーバーのおすすめのカード。だれも待っていないので情報のカードにします。下の操作は右に寄せて …（今後表示しない・
+/// すべて表示しない）・後で（控えめ）・インストール（主）。インストールの途中は、操作を出しません。
 pub(super) fn lsp_recommendation_card(
     ui: &mut Ui,
     l: &L10n,
@@ -1512,7 +1565,7 @@ pub(super) fn lsp_recommendation_card(
         wrap_title: false,
     };
     let mut action = None;
-    card(ui, l, CardMark::Await, head, |ui| {
+    card(ui, l, CardMark::Info, head, |ui| {
         let file = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -1551,26 +1604,6 @@ pub(super) fn lsp_recommendation_card(
             }
             if text_button(
                 ui,
-                Icon::Minus,
-                &l.t("lsp_recommend_never"),
-                ButtonTone::Normal,
-            )
-            .clicked()
-            {
-                action = Some(RecommendAction::Never);
-            }
-            if text_button(
-                ui,
-                Icon::Stop,
-                &l.t("lsp_recommend_disable_all"),
-                ButtonTone::Normal,
-            )
-            .clicked()
-            {
-                action = Some(RecommendAction::DisableAll);
-            }
-            if text_button(
-                ui,
                 Icon::Close,
                 &l.t("lsp_recommend_not_now"),
                 ButtonTone::Quiet,
@@ -1579,6 +1612,27 @@ pub(super) fn lsp_recommendation_card(
             {
                 action = Some(RecommendAction::NotNow);
             }
+            let more = crate::icons::opener_button(
+                ui,
+                Icon::More,
+                crate::icons::ButtonStyle::Ghost,
+                &l.t("lsp_recommend_more"),
+                true,
+            );
+            overlay::menu(&more, |ui| {
+                if MenuRow::new(Icon::Close, &l.t("lsp_recommend_never"))
+                    .show(ui)
+                    .clicked()
+                {
+                    action = Some(RecommendAction::Never);
+                }
+                if MenuRow::new(Icon::Puzzle, &l.t("lsp_recommend_disable_all"))
+                    .show(ui)
+                    .clicked()
+                {
+                    action = Some(RecommendAction::DisableAll);
+                }
+            });
         });
     });
     ui.add_space(tokens::SP_8);
@@ -1750,16 +1804,29 @@ pub(super) fn answered_post_card(ui: &mut Ui, l: &L10n, post: &Post, card: &crat
         | crate::card::CardKind::Unknown(_)
         | crate::card::CardKind::MasterLog { .. } => &[],
     };
-    // 要約: 質問なら選んだ答え、ほかは答えの文（「許可しました」・断った理由など）。
-    let summary = if answered.answers.is_empty() {
-        answered.text.clone()
-    } else {
-        answered
-            .answers
-            .iter()
-            .map(|item| item.answer.as_str())
-            .collect::<Vec<_>>()
-            .join(" · ")
+    // 主に出す中身: 質問なら選んだ答え、許可なら何の許可か（コマンド・パス・サイトなど）、ほかは答えの文。
+    // 許可で拒否したときは、答えの文（理由）を後ろに添える。
+    let (kind, summary, note) = match &card.kind {
+        crate::card::CardKind::Permission { detail, .. } => (
+            permission_icon(detail),
+            permission_subject(detail).to_owned(),
+            if answered.declined {
+                answered.text.clone()
+            } else {
+                String::new()
+            },
+        ),
+        _ if answered.answers.is_empty() => (Icon::Question, answered.text.clone(), String::new()),
+        _ => (
+            Icon::Question,
+            answered
+                .answers
+                .iter()
+                .map(|item| item.answer.as_str())
+                .collect::<Vec<_>>()
+                .join(" · "),
+            String::new(),
+        ),
     };
     // アプリが閉じたカードは、人が答えたのではないので「あなた」と出さない。
     let right = if answered.closed {
@@ -1770,8 +1837,10 @@ pub(super) fn answered_post_card(ui: &mut Ui, l: &L10n, post: &Post, card: &crat
     };
     let row = Answered {
         declined: answered.declined,
+        kind,
         title: &title,
         summary: &summary,
+        note: &note,
         right: &right,
     };
     answered_card(ui, ui.scope_id().with(("answered", &post.id)), &row, |ui| {
@@ -2286,7 +2355,7 @@ fn kind_label(l: &L10n, kind: ToolKind) -> String {
 
 /// まとまりの読み上げの名前（例: `6件の操作 · 編集 3 · 読込 3`）。
 pub(super) fn group_summary(l: &L10n, rows: &[ToolRow]) -> String {
-    let count = l.tn("operations", rows.len());
+    let count = operations_text(l, rows.len());
     let breakdown = group_breakdown(l, rows);
     if breakdown.is_empty() {
         count
@@ -2326,7 +2395,7 @@ pub(super) fn tool_group(
     now: f64,
 ) {
     let open = open_groups.contains(&key.1);
-    let count = l.tn("operations", rows.len());
+    let count = operations_text(l, rows.len());
     let breakdown = group_breakdown(l, rows);
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = tokens::SP_4;
@@ -2505,7 +2574,7 @@ pub(super) fn tool_card(
                         theme::TEXT_SECONDARY,
                     );
                 }
-                // 状態の文: 実行中は「実行中 0:12」、完了は差分の数があればそれだけ、失敗は `DANGER`。
+                // 状態の文: 実行中は「実行中 0:12」、失敗は `DANGER`。
                 if let Some(status) = tool_status(l, row, now) {
                     let color = match row.state {
                         ToolState::Failed => theme::DANGER,
@@ -2612,7 +2681,7 @@ pub(super) fn tool_card(
     }
 }
 
-/// ツールの見出しの右に出す状態の文（完了で差分の数があれば、数だけにして出さない）。
+/// ツールの見出しの右に出す状態の文（完了は左のチェックで分かるので出さない）。
 fn tool_status(l: &L10n, row: &ToolRow, now: f64) -> Option<String> {
     match row.state {
         ToolState::Running => {
@@ -2623,7 +2692,8 @@ fn tool_status(l: &L10n, row: &ToolRow, now: f64) -> Option<String> {
             })
         }
         ToolState::Failed => Some(l.t("tool_failed")),
-        ToolState::Done => row.patch.is_none().then(|| l.t("tool_done")),
+        // 緑のチェックで分かるので、文字は出さない。
+        ToolState::Done => None,
     }
 }
 
@@ -3801,7 +3871,7 @@ pub(super) fn stopping_row(ui: &mut Ui, l: &L10n) {
     );
 }
 
-/// 確認待ちの行（28）: 脈打つ点 → 「許可の確認を待っています」`WARN`。
+/// 待機の行（28）: 脈打つ点 → 「ブラウザの操作待ち」`WARN`。
 pub(super) fn waiting_row(ui: &mut Ui, label: &str) {
     ui.allocate_ui_with_layout(
         Vec2::new(ui.available_width(), tokens::ROW_SM),

@@ -754,23 +754,6 @@ fn until_next_second(seconds: f64) -> Duration {
     Duration::from_secs_f64(left.clamp(0.001, 1.0))
 }
 
-/// 経過時間の表記（5秒・1分5秒・1時間2分。Claude Code の画面と同じ刻み）。
-fn elapsed_text(seconds: f64, l: &L10n) -> String {
-    let total = seconds as usize;
-    let (hours, minutes, seconds) = (total / 3600, total % 3600 / 60, total % 60);
-    if hours > 0 {
-        l.t("elapsed_hours")
-            .replace("{h}", &hours.to_string())
-            .replace("{m}", &minutes.to_string())
-    } else if minutes > 0 {
-        l.t("elapsed_minutes")
-            .replace("{m}", &minutes.to_string())
-            .replace("{s}", &seconds.to_string())
-    } else {
-        l.tn("seconds", seconds)
-    }
-}
-
 /// 読み込んだツールの「終わった時刻」。ずっと前に終わったものとして描きます。
 const LOADED_AT: f64 = -1.0e6;
 /// 1 MB のバイト数（取り込めない会話ログの大きさを MB で出すとき）。
@@ -9023,10 +9006,8 @@ impl TanacodeApp {
         let index = index.min(images.len() - 1);
         let count = images.len();
         let l = self.l.clone();
-        let title = l
-            .t("image_viewer_title")
-            .replace("{i}", &(index + 1).to_string())
-            .replace("{n}", &count.to_string());
+        // 何枚目かは、下の操作の間に出す。
+        let title = l.t("image_viewer_title");
         let close_label = l.t("close");
         let texture = self.viewer_image(ui, &images[index]);
         let mut step: Option<usize> = None;
@@ -21969,12 +21950,15 @@ impl TanacodeApp {
                         let line = first_line(&hit.post.text).to_owned();
                         let avatar =
                             |ui: &Ui, rect: Rect| self.paint_avatar(ui, rect, &hit.post.author);
-                        let clicked = list::ListRow::new(list::RowKind::Double, &title)
+                        // 受信箱と同じく本文を主にし、書いた人と場所は補足にする。
+                        let clicked = list::ListRow::new(list::RowKind::Double, &line)
+                            .speak(&title)
+                            .title_job(list::highlighted(&line, &terms))
                             .id(egui::Id::unique(("post_search_row", &hit.post.id)))
                             .no_gap()
                             .lead(list::Lead::Avatar(&avatar))
                             // 打った語は太字と強い色で強調する（色だけで分けない）。
-                            .sub(list::Sub::Highlight(&line, &terms))
+                            .sub(list::Sub::Text(&title))
                             .speak_note(Some(&line))
                             .mark(list::Mark::Text(
                                 post_clock(hit.post.created_at, clock),
@@ -24674,7 +24658,7 @@ impl TanacodeApp {
     fn connections_page(&mut self, ui: &mut Ui, width: f32) {
         let note = |ui: &mut Ui, text: String| widgets::form_help(ui, &text);
         ui.add_space(tokens::SP_4);
-        section_title(ui, self.l.t("connections"));
+        section_title(ui, self.l.t("settings_connections"));
         note(ui, self.l.t("connections_help"));
         ui.add_space(tokens::SP_4);
         let default_id = self.default_connection().map(|profile| profile.id.clone());
@@ -24682,7 +24666,9 @@ impl TanacodeApp {
         let mut remove = None;
         let mut login = None;
         if self.settings.connections.is_empty() {
-            note(ui, self.l.t("connections_empty"));
+            status_ui::EmptyState::new(Icon::Plug, &self.l.t("connections_empty_title"))
+                .body(&self.l.t("connections_empty"))
+                .show(ui);
         }
         for profile in &self.settings.connections {
             let state = if self.models_pending.contains(&profile.id) {
@@ -25050,9 +25036,7 @@ impl TanacodeApp {
                     };
                     let items = provider::SERVER_IDLE_CHOICES
                         .into_iter()
-                        .map(|minutes| {
-                            SelectItem::new(minutes, Mark::Icon(Icon::Power), label(minutes))
-                        })
+                        .map(|minutes| SelectItem::new(minutes, Mark::None, label(minutes)))
                         .collect();
                     let current = label(form.server.idle_minutes);
                     Select::new("server_idle", items)
@@ -26491,9 +26475,8 @@ impl TanacodeApp {
                 mcp::ServerState::NeedsLogin { .. } => (theme::WARN, self.l.t("mcp_needs_login")),
                 mcp::ServerState::AuthFailed(_) => (theme::DANGER, self.l.t("mcp_auth_failed")),
             };
-            egui::CollapsingHeader::new(RichText::new(format!("● {}", server.name)).color(color))
-                .id_salt(("mcp_server", &server.name))
-                .show(ui, |ui| {
+            if mcp_server_row(ui, &server.name, color) {
+                ui.indent(("mcp_server_body", &server.name), |ui| {
                     ui.prose(RichText::new(&state).small().color(color));
                     // どの置き場に書いてあるか（全体の設定か、この作業フォルダか）。
                     if let Some(source) = server.source {
@@ -26677,19 +26660,24 @@ impl TanacodeApp {
                         }
                         mcp::ServerState::Connected(tools) => {
                             for tool in tools {
-                                let mut line = tool.name.clone();
-                                if tool.read_only {
-                                    line.push_str(&format!("  [{}]", self.l.t("mcp_read_only")));
-                                }
-                                if tool.destructive {
-                                    line.push_str(&format!("  [{}]", self.l.t("mcp_destructive")));
-                                }
                                 let id = permission::mcp_tool_id(&server.name, &tool.name);
                                 let mut on = self.settings.always_allow.contains(&id);
                                 // 「渡す」の印（外すと、モデルに渡さず、探しても出さず、呼べない）。
                                 let mut offered = !self.settings.mcp_tools_off.contains(&id);
                                 // 名前の行の下に、印を並べる（狭い欄でも、名前と印の文字が重ならない）。
-                                ui.prose(RichText::new(line).small().monospace());
+                                ui.prose(RichText::new(&tool.name).small().monospace());
+                                let tags = [
+                                    (tool.read_only, "mcp_read_only"),
+                                    (tool.destructive, "mcp_destructive"),
+                                ];
+                                if tags.iter().any(|(on, _)| *on) {
+                                    ui.horizontal(|ui| {
+                                        for (_, key) in tags.iter().filter(|(on, _)| *on) {
+                                            let tone = status_ui::TagTone::Plain;
+                                            status_ui::tag(ui, None, &self.l.t(key), tone);
+                                        }
+                                    });
+                                }
                                 ui.horizontal_wrapped(|ui| {
                                     if check(ui, &mut offered, self.l.t("mcp_tool_offered"))
                                         .changed()
@@ -26768,6 +26756,7 @@ impl TanacodeApp {
                         }
                     }
                 });
+            }
         }
         if let Some(name) = retry {
             hub.retry(&name);
@@ -27642,14 +27631,7 @@ impl TanacodeApp {
                     let (rect, _) =
                         ui.allocate_exact_size(Vec2::splat(tokens::AV_48), Sense::hover());
                     self.paint_avatar(ui, rect, &member);
-                    ui.vertical(|ui| {
-                        heading_label(ui, format!("@{}", draft.name));
-                        ui.label(
-                            RichText::new(self.l.t("agents"))
-                                .font(tokens::TextRole::Caption.font())
-                                .color(theme::TEXT_SECONDARY),
-                        );
-                    });
+                    heading_label(ui, format!("@{}", draft.name));
                 });
                 ui.add_space(tokens::SP_8);
                 (edited, _, name_ok) = self.template_editor(ui, &draft, false, Some(index));
@@ -28859,7 +28841,7 @@ impl TanacodeApp {
             self.save_settings();
         }
         ui.prose(
-            RichText::new(self.l.t("tool_groups_help"))
+            RichText::new(self.l.t("tool_groups_note"))
                 .small()
                 .color(theme::TEXT_SECONDARY),
         );
@@ -28937,7 +28919,7 @@ impl TanacodeApp {
             // モデルが決まるまでは保存しない（保存してある値は変えない）。
             JudgeChoice::Pending(connection) => self.judge_connection_pending = Some(connection),
         }
-        widgets::form_help(ui, &self.l.t("judge_model_help"));
+        widgets::form_help(ui, &self.l.t("judge_model_note"));
     }
 
     fn always_allow_section(&mut self, ui: &mut Ui) {
@@ -28957,7 +28939,7 @@ impl TanacodeApp {
             self.set_always_allow(tool, on);
         }
         ui.prose(
-            RichText::new(self.l.t("always_allow_help"))
+            RichText::new(self.l.t("always_allow_note"))
                 .small()
                 .color(theme::TEXT_SECONDARY),
         );
@@ -29508,13 +29490,8 @@ impl TanacodeApp {
         let items = Retention::ALL
             .iter()
             .map(|&retention| {
-                let icon = if retention.days().is_some() {
-                    Icon::Trash
-                } else {
-                    Icon::Archive
-                };
                 let text = self.retention_label(retention, &preview);
-                SelectItem::new(Some(retention), Mark::Icon(icon), text)
+                SelectItem::new(Some(retention), Mark::None, text)
             })
             .collect();
         let mut chosen = self.settings.archive_retention;
@@ -29567,13 +29544,7 @@ impl TanacodeApp {
         };
         let items = compact::AUTO_PERCENTS
             .iter()
-            .map(|percent| {
-                SelectItem::new(
-                    *percent,
-                    Mark::Icon(Icon::Compress),
-                    label(*percent, &self.l),
-                )
-            })
+            .map(|percent| SelectItem::new(*percent, Mark::None, label(*percent, &self.l)))
             .collect();
         Select::new("auto_compact", items)
             .width(width)
@@ -29624,9 +29595,7 @@ impl TanacodeApp {
         };
         let items = crate::provider::LIVE_IDLE_CHOICES
             .iter()
-            .map(|minutes| {
-                SelectItem::new(*minutes, Mark::Icon(Icon::Power), label(*minutes, &self.l))
-            })
+            .map(|minutes| SelectItem::new(*minutes, Mark::None, label(*minutes, &self.l)))
             .collect();
         Select::new("live_idle", items)
             .width(width)
@@ -29992,7 +29961,7 @@ impl TanacodeApp {
                     .replace("{name}", &channel_name),
             )
         } else {
-            (Icon::Chat, l.t("channel_create_title"))
+            (Icon::Hash, l.t("channel_create_title"))
         };
         let close_label = l.t("close");
         let step = usize::from(draft.adding);
@@ -30041,6 +30010,11 @@ impl TanacodeApp {
                                 ui.horizontal(|ui| {
                                     // 高さを先に決め、名前を右の部品の真ん中にそろえる。
                                     ui.set_min_height(tokens::CTL_MD);
+                                    let (face, _) = ui.allocate_exact_size(
+                                        Vec2::splat(tokens::AV_24),
+                                        Sense::hover(),
+                                    );
+                                    self.paint_template_avatar(ui, face, template);
                                     ui.label(
                                         RichText::new(format!("@{}", template.name))
                                             .font(tokens::TextRole::Body.font()),
@@ -30119,61 +30093,39 @@ impl TanacodeApp {
                 choose_folder =
                     folder_row(ui, l, draft.workspace.as_deref(), "choose_folder", true);
                 ui.add_space(tokens::SP_8);
-                // チャンネルマスター（必須）と、ほかの参加者は枠を分ける。
                 caption(ui, l.t("channel_create_master"));
-                Frame::new()
-                    .stroke(Stroke::new(1.0, theme::BORDER_FOCUS))
-                    .corner_radius(tokens::radius(tokens::R_SM))
-                    .inner_margin(tokens::pad(tokens::SP_8, tokens::SP_8))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            // 行の高さを先に取り、札と選ぶ欄の上下の真ん中をそろえる。
-                            ui.set_min_height(tokens::CTL_MD);
-                            status_ui::tag(
-                                ui,
-                                Some(Icon::Crown),
-                                &l.t("post_master_tag"),
-                                status_ui::TagTone::Master,
-                            );
-                            // 選べるテンプレが無ければ、欄の代わりに、作る入口を出す。
-                            if self.templates.is_empty() {
-                                return;
-                            }
-                            let app: &Self = self;
-                            let painters: Vec<widgets::MarkPainter<'_>> = app
-                                .templates
-                                .iter()
-                                .map(|template| {
-                                    Box::new(move |ui: &Ui, rect: Rect| {
-                                        app.paint_template_avatar(ui, rect, template);
-                                    })
-                                        as Box<dyn Fn(&Ui, Rect) + '_>
-                                })
-                                .collect();
-                            let items = app
-                                .templates
-                                .iter()
-                                .zip(&painters)
-                                .map(|(template, paint)| {
-                                    SelectItem::new(
-                                        Some(template.id.clone()),
-                                        Mark::Paint(paint.as_ref()),
-                                        format!("@{}", template.name),
-                                    )
-                                })
-                                .collect();
-                            Select::new("channel_master", items)
-                                .width(240.0)
-                                .placeholder(l.t("channel_master_pick"))
-                                .filter_hint(l.t("select_filter"))
-                                .show(ui, &mut draft.master);
-                        });
-                        if self.templates.is_empty() {
-                            ui.add_space(tokens::SP_4);
-                            new_template = no_templates(ui, l);
-                        }
-                    });
+                // 選べるエージェント定義が無ければ、欄の代わりに、作成する入口を出す。
+                if self.templates.is_empty() {
+                    new_template = no_templates(ui, l);
+                } else {
+                    let app: &Self = self;
+                    let painters: Vec<widgets::MarkPainter<'_>> = app
+                        .templates
+                        .iter()
+                        .map(|template| {
+                            Box::new(move |ui: &Ui, rect: Rect| {
+                                app.paint_template_avatar(ui, rect, template);
+                            }) as Box<dyn Fn(&Ui, Rect) + '_>
+                        })
+                        .collect();
+                    let items = app
+                        .templates
+                        .iter()
+                        .zip(&painters)
+                        .map(|(template, paint)| {
+                            SelectItem::new(
+                                Some(template.id.clone()),
+                                Mark::Paint(paint.as_ref()),
+                                format!("@{}", template.name),
+                            )
+                        })
+                        .collect();
+                    Select::new("channel_master", items)
+                        .width(width)
+                        .placeholder(l.t("channel_master_pick"))
+                        .filter_hint(l.t("select_filter"))
+                        .show(ui, &mut draft.master);
+                }
                 if let Some(problem) = draft.problem {
                     ui.prose(
                         RichText::new(l.t(problem))
@@ -30704,6 +30656,7 @@ impl TanacodeApp {
                 // 片付けている間（`cleaning`）は、どちらも出さずに「片付けています」とだけ出す（戻すと、消している最中の
                 // フォルダで動き出すため）。
                 let row = |ui: &mut Ui,
+                           member: Option<Member>,
                            title: String,
                            cleanable: bool,
                            cleaning: bool,
@@ -30712,6 +30665,11 @@ impl TanacodeApp {
                     ui.horizontal(|ui| {
                         // 高さを先に決め、名前を右のボタンの真ん中にそろえる。
                         ui.set_min_height(tokens::CTL_MD);
+                        if let Some(member) = &member {
+                            let (face, _) =
+                                ui.allocate_exact_size(Vec2::splat(tokens::AV_24), Sense::hover());
+                            self.paint_avatar(ui, face, member);
+                        }
                         ui.label(
                             RichText::new(&title)
                                 .font(tokens::TextRole::Body.font())
@@ -30765,7 +30723,7 @@ impl TanacodeApp {
                 }
                 if kind == ArchiveKind::Channels {
                     for (id, name) in &list.channels {
-                        if row(ui, format!("# {name}"), false, false, false).is_some() {
+                        if row(ui, None, format!("# {name}"), false, false, false).is_some() {
                             restore_channel = Some(id.clone());
                         }
                     }
@@ -30773,6 +30731,7 @@ impl TanacodeApp {
                     for (key, name) in &list.agents {
                         match row(
                             ui,
+                            Some(Member::Agent(key.clone())),
                             format!("@{name}"),
                             list.worktrees.contains(key),
                             cleaning.contains(key),
@@ -31710,12 +31669,13 @@ impl Agent {
                             conversation::stopping_row(ui, l);
                         // 質問と確認のカードは待たないので、ほかの作業をしている間は作業中と出す。
                         } else if *busy && pending_elicitation.is_none() {
-                            // 「作業中… モデル名 · 応答を書いています · 120 トークン · 1分5秒」（tanacode の WorkingNote）。
+                            // 「作業中… モデル名 · 応答を書いています · 120 トークン · 1:05」（tanacode の WorkingNote）。
                             let mut parts = vec![current_label.clone()];
                             parts.extend(working_phase(items, *compacting, l));
                             if let Some(started) = run_started {
                                 let elapsed = (now - *started).max(0.0);
-                                parts.push(elapsed_text(elapsed, l));
+                                // 経過時間は、ツールのカードと同じ形（5:18）にする。
+                                parts.push(conversation::clock_text(elapsed));
                                 // 秒が 1 つ飛んで見えないよう、次の秒の境目で描き直す（見回りの 1 秒に任せると、
                                 // フレームの揺れで境目をまたいで 2 秒進んで見えることがある）。
                                 ui.ctx().request_repaint_after(until_next_second(elapsed));
@@ -34140,7 +34100,7 @@ fn stamp_menu(
                 on: !mine(stamp),
             });
         }
-        // 乗せたスタンプの名前と意味（乗せていなければ、そのことを書く）。高さは変えない。
+        // 乗せたスタンプの名前と意味（乗せていなければ空ける）。高さは変えない。
         let (footer, _) =
             ui.allocate_exact_size(Vec2::new(width, STAMP_HOVER_HEIGHT), Sense::hover());
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(footer));
@@ -34168,13 +34128,7 @@ fn stamp_menu(
                     });
                 });
             }
-            None => {
-                child.label(
-                    RichText::new(view.l.t("stamp_pick_hint"))
-                        .font(tokens::TextRole::Caption.font())
-                        .color(theme::TEXT_SECONDARY),
-                );
-            }
+            None => {}
         }
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -34410,7 +34364,15 @@ fn member_list(
             (&sections.1, Some(add_label))
         };
         let plus: Vec<(Icon, &str)> = plus.map(|label| (Icon::Add, label)).into_iter().collect();
-        add |= list::section_header(ui, None, title, Some(group.len()), &plus).is_some();
+        add |= list::section_header(
+            ui,
+            None,
+            title,
+            // マスターはいつも 1 人なので数えない。
+            (!is_master).then_some(group.len()),
+            &plus,
+        )
+        .is_some();
         for (member, name, note) in group {
             let paint = |ui: &Ui, rect: Rect| {
                 avatar(ui, rect, member);
@@ -35462,6 +35424,49 @@ fn welcome_step(
         });
     });
     clicked
+}
+
+/// MCP サーバーの一覧の 1 行（山形・状態の点・名前）。押すと開け閉めし、開いているかを返します。
+fn mcp_server_row(ui: &mut Ui, name: &str, color: Color32) -> bool {
+    let open_id = ui.scope_id().with(("mcp_server_open", name));
+    let mut open = ui.data(|data| data.get_temp::<bool>(open_id).unwrap_or(false));
+    let size = Vec2::new(ui.available_width(), tokens::ROW_SM);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open, name));
+    if ui.is_rect_visible(rect) {
+        if response.hovered() {
+            ui.painter()
+                .rect_filled(rect, tokens::radius(tokens::R_SM), theme::BG_HOVER);
+        }
+        let half = IconSize::Small.px() / 2.0;
+        let y = rect.center().y;
+        let chevron = Pos2::new(rect.left() + tokens::SP_4 + half, y);
+        fx::paint_disclosure(ui, chevron, open_id, open, theme::TEXT_SECONDARY);
+        let dot = Pos2::new(chevron.x + half + tokens::SP_8 + tokens::SP_4, y);
+        ui.painter().circle_filled(dot, status_ui::DOT / 2.0, color);
+        let left = dot.x + tokens::SP_4 + tokens::SP_8;
+        let name = truncated(
+            ui,
+            name,
+            tokens::TextRole::Body.font(),
+            theme::TEXT_PRIMARY,
+            rect.right() - left,
+        );
+        ui.painter().galley(
+            Pos2::new(left, y - name.size().y / 2.0),
+            name,
+            theme::TEXT_PRIMARY,
+        );
+        fx::focus_ring_if_focused(ui, &response, f32::from(tokens::R_SM));
+    }
+    if response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+    {
+        open = !open;
+        ui.data_mut(|data| data.insert_temp(open_id, open));
+    }
+    open
 }
 
 /// 選べるテンプレが 1 つも無いときの、説明と「作る」ボタン。押されたら真を返します。
@@ -39808,7 +39813,7 @@ mod tests {
         };
         assert_eq!(
             conversation::group_summary(&app.l, rows),
-            "2件の操作 · 編集 1 · 読み取り 1"
+            "2 件の操作 · 編集 1 · 読み取り 1"
         );
         assert!(rows[0].state == ToolState::Done && rows[1].state == ToolState::Running);
         assert_eq!(rows[0].finished_at, Some(0.0));
@@ -40414,6 +40419,33 @@ mod tests {
             text,
             format!("{name} は利用枠の上限に達しました。{time} に再開します")
         );
+    }
+
+    /// 空の状態の説明は 2 行で切るので、それに収まる長さで書く（幅 272・13 の文字で、日本語は 1 行 20 文字ほど）。
+    #[test]
+    fn 空の状態の説明は_2_行で切れない長さにする() {
+        for (is_ja, limit) in [(true, 40), (false, 84)] {
+            let l = L10n::load(is_ja);
+            for key in [
+                "channel_empty",
+                "channel_empty_heard",
+                "inbox_empty_unread_body",
+                "inbox_empty_body",
+                "saved_empty_body",
+                "threads_empty_body",
+                "drafts_empty_body",
+                "post_search_empty_body",
+                "browser_empty",
+                "memo_empty",
+                "overview_no_channel",
+                "connections_empty",
+                "task_empty_hint",
+            ] {
+                let text = l.t(key);
+                assert_ne!(text, key);
+                assert!(text.chars().count() <= limit, "{key}: {text}");
+            }
+        }
     }
 
     #[test]
@@ -42397,7 +42429,7 @@ mod tests {
         app.select_agent(0);
         let mut harness = harness(app);
         harness.run_steps(3);
-        harness.get_by_label("Please sign in");
+        harness.get_by_label("Sign in to an MCP server");
         harness.get_by_label("Later").click();
         harness.run_steps(3);
         assert!(harness.state().agent().login_cards.is_empty());
@@ -47186,13 +47218,13 @@ mod tests {
         let (app, _answered, _dir) = sample_app(false);
         let mut harness = harness(app);
         harness.run_steps(3);
-        assert!(harness.query_by_label("Done").is_none());
+        let detail = "Show details README.md";
+        assert!(harness.query_by_label(detail).is_none());
         harness
             .get_by_label("2 operations · Edit 1 · Read 1")
             .click();
         harness.run_steps(3);
-        harness.get_by_label("Done");
-        harness.get_by_label("Show details README.md").click();
+        harness.get_by_label(detail).click();
         harness.run_steps(3);
         harness.get_by_label("# tanacode-ex\n");
     }
@@ -54411,7 +54443,7 @@ mod tests {
                 match key {
                     "add_reaction" => {
                         // スタンプ選びが開き、選ぶと付く。
-                        let hint = harness.state().l.t("stamp_pick_hint");
+                        let hint = harness.state().l.t("stamp_add_menu");
                         assert_eq!(harness.query_all_by_label(&hint).count(), 1);
                         let name = harness.state().stamps()[0].name.clone();
                         let stamp = harness.get_by_label(&name).rect().center();
@@ -54452,7 +54484,7 @@ mod tests {
         }
         harness.run_steps(4);
         let key = if stamps {
-            "stamp_pick_hint"
+            "stamp_add_menu"
         } else {
             "copy_text"
         };
@@ -57134,18 +57166,17 @@ mod tests {
         // 境目のすぐ手前でも、0 にはしない（すぐ描き直し続けない）
         assert!(until_next_second(6.9999999).as_secs_f64() >= 0.001);
         // 表記が変わるのは、まさにその境目
-        let l = L10n::load(true);
         let at = 5.25 + until_next_second(5.25).as_secs_f64();
-        assert_eq!(elapsed_text(at - 1e-6, &l), "5秒");
-        assert_eq!(elapsed_text(at, &l), "6秒");
+        assert_eq!(conversation::clock_text(at - 1e-6), "0:05");
+        assert_eq!(conversation::clock_text(at), "0:06");
     }
 
     #[test]
     fn 作業中の行に段階とトークンと経過時間を出す() {
         let l = L10n::load(true);
-        assert_eq!(elapsed_text(5.4, &l), "5秒");
-        assert_eq!(elapsed_text(65.0, &l), "1分5秒");
-        assert_eq!(elapsed_text(3720.0, &l), "1時間2分");
+        assert_eq!(conversation::clock_text(5.4), "0:05");
+        assert_eq!(conversation::clock_text(65.0), "1:05");
+        assert_eq!(conversation::clock_text(3720.0), "1:02:00");
         assert_eq!(working_phase(&[], false, &l), vec!["応答を待っています"]);
         let writing = [ChatItem::Assistant {
             label: String::new(),

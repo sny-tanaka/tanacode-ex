@@ -19158,6 +19158,8 @@ impl TanacodeApp {
         let mut open_add = false;
         let mut top_bottom = None;
         let mut post_scrolled = false;
+        // 動かし終えたか。終えるまでは、描くたびに狙い直す（途中で行の高さが変わっても、目的の投稿に着く）。
+        let mut arrived = true;
         let mut rows_settled = true;
         // 窓より前の空け場所が見えたか・見えている一番上の投稿・合わせ直す投稿を描いたか。
         let mut spacer_seen = false;
@@ -19222,6 +19224,7 @@ impl TanacodeApp {
                     .id_salt(("channel_posts", &channel.id))
                     .auto_shrink(false)
                     .stick_to_bottom(latest.sticks());
+                let area = latest.placed(area);
                 #[cfg(test)]
                 let area = match scroll_to {
                     Some(offset) => area.vertical_scroll_offset(offset),
@@ -19460,12 +19463,12 @@ impl TanacodeApp {
                                         // 線を描けたときだけ、一番下ではなく線の所を出す
                                         // （下に付いて追いかけるのをやめる）。
                                         latest.release(ui);
-                                        ui.scroll_to_rect(line_rect, Some(Align::TOP));
+                                        latest.aim(ui, line_rect, Align::TOP);
                                     }
                                     if target {
                                         // 受信箱から押した投稿まで送り、そこに留まる。
                                         latest.park(ui);
-                                        ui.scroll_to_rect(rect, Some(Align::Center));
+                                        latest.aim(ui, rect, Align::Center);
                                         post_scrolled = true;
                                     }
                                 }
@@ -19479,6 +19482,7 @@ impl TanacodeApp {
                     latest.scroll_if_asked(ui);
                 });
                 let count = channel_latest_count(channel);
+                arrived = latest.arrived(ui);
                 let shown = latest.show(ui, &output, count, |n| jump_to_latest_label(&self.l, n));
                 // 合わせる投稿をまだ描けていない（窓を広げて待っている）間は、一番下に見えても一番下としない
                 // （既読を進めない。戻る先へ合わせる前の、仮の位置なので）。
@@ -19557,11 +19561,12 @@ impl TanacodeApp {
         }
         // 送る先の上の行の高さを測り終えるまでは、次のフレームでも送り直す（見積もりの高さが測った高さに
         // 置き換わると、送る先の位置が動くため）。
-        if post_scrolled && rows_settled {
+        if post_scrolled && rows_settled && arrived {
             self.flash = self.scroll_to_post.take().map(|post| (post, now));
         }
         if scroll_line
             && rows_settled
+            && arrived
             && let Some(line) = &mut self.top_line
         {
             line.scroll = false;
@@ -19728,6 +19733,8 @@ impl TanacodeApp {
         };
         let mut thread_bottom = None;
         let mut post_scrolled = false;
+        // 動かし終えたか。終えるまでは、描くたびに狙い直す（途中で行の高さが変わっても、目的の投稿に着く）。
+        let mut arrived = true;
         let mut root_scrolled = false;
         let mut rows_settled = true;
         let line_label = self.l.t("unread_line");
@@ -19740,7 +19747,8 @@ impl TanacodeApp {
                 if own_post {
                     latest.unpark(ui);
                 }
-                let output = egui::ScrollArea::vertical()
+                let output = latest
+                    .placed(egui::ScrollArea::vertical())
                     .id_salt(("thread_posts", root))
                     .auto_shrink(false)
                     .stick_to_bottom(latest.sticks())
@@ -19768,7 +19776,7 @@ impl TanacodeApp {
                                     if self.scroll_to_root {
                                         latest.park(ui);
                                         let rect = posted_rect(ui, top);
-                                        ui.scroll_to_rect(rect, Some(Align::TOP));
+                                        latest.aim(ui, rect, Align::TOP);
                                         root_scrolled = true;
                                     }
                                 }
@@ -19851,11 +19859,11 @@ impl TanacodeApp {
                                         {
                                             // 線を描けたときだけ、線の所を出す。
                                             latest.release(ui);
-                                            ui.scroll_to_rect(line_rect, Some(Align::TOP));
+                                            latest.aim(ui, line_rect, Align::TOP);
                                         }
                                         if target {
                                             latest.park(ui);
-                                            ui.scroll_to_rect(rect, Some(Align::Center));
+                                            latest.aim(ui, rect, Align::Center);
                                             post_scrolled = true;
                                         }
                                     }
@@ -19866,6 +19874,7 @@ impl TanacodeApp {
                             });
                         latest.scroll_if_asked(ui);
                     });
+                arrived = latest.arrived(ui);
                 let shown = latest.show(ui, &output, latest_count(channel.replies(root)), |n| {
                     jump_to_latest_label(&self.l, n)
                 });
@@ -19879,16 +19888,17 @@ impl TanacodeApp {
             self.read_bottom.thread = thread_bottom;
         }
         // 測り終えるまでは送り直す（`channel_view` と同じ）。
-        if post_scrolled && rows_settled {
+        if post_scrolled && rows_settled && arrived {
             self.flash = self.scroll_to_post.take().map(|post| (post, now));
         }
         if scroll_line
             && rows_settled
+            && arrived
             && let Some(line) = &mut self.thread_line
         {
             line.scroll = false;
         }
-        if root_scrolled {
+        if root_scrolled && arrived {
             self.scroll_to_root = false;
             self.flash = Some((root.to_owned(), now));
         }
@@ -32922,7 +32932,8 @@ impl Agent {
             marks: &*item_marks,
             times: item_times.as_slice(),
         };
-        let output = egui::ScrollArea::vertical()
+        let output = latest
+            .placed(egui::ScrollArea::vertical())
             .id_salt(("conversation", *id))
             .auto_shrink(false)
             .stick_to_bottom(latest.sticks())
@@ -54959,50 +54970,141 @@ mod tests {
         }
     }
 
-    #[test]
-    fn 見えている所より上の画像の縦横が分かっても_読んでいる位置は動かない() {
-        let dir = workspace();
-        let mut app = ollama_app(dir.path());
+    type Screen = Harness<'static, TanacodeApp>;
+
+    /// 縦長の画像を付けた投稿と、その下に `memos` 件の短い投稿があるチャンネル。画像の縦横は、`learn_size` で教えるまで
+    /// 分からないままにする。
+    fn tall_image_channel(dir: &std::path::Path, memos: usize) -> Screen {
+        let mut app = ollama_app(dir);
         app.select_channel(0);
-        let path = dir.path().join("縦長.png");
+        app.post_image_files.get_mut().held = true;
+        let path = dir.join("縦長.png");
         image::RgbImage::new(100, 240).save(&path).unwrap();
         post_with_files(&mut app, "できました", &[path]);
-        for n in 0..60 {
+        for n in 0..memos {
             app.publish(0, Member::User, format!("メモ{n}番"), None, 0.0);
         }
         let mut harness = harness(app);
         settle_paths(&mut harness);
         harness.run_steps(5);
-        // 遠くにある間は、画像を読み始めない。
-        assert_eq!(harness.state().post_image_files.borrow().len(), 0);
-        // 投稿へ移動して留まる。画像はすぐ上の、見えない所に描かれる。
+        harness
+    }
+
+    /// 次のフレームで、画像の縦横が分かるようにする（場所の高さが 128 から 240 に変わる）。
+    fn learn_size(harness: &mut Screen) {
         let app = harness.state_mut();
-        let target = app.channels[0]
+        let item = app.channels[0]
             .posts
             .iter()
-            .find(|post| post.text == "メモ20番");
-        app.scroll_to_post = Some(target.unwrap().id.clone());
-        crate::test_wait::until("移動", || {
-            harness.run_steps(10);
-            harness.state().scroll_to_post.is_none()
-        });
-        type Screen<'a> = Harness<'a, TanacodeApp>;
-        let reading = |harness: &Screen<'_>| harness.get_by_label("メモ20番").rect().top();
-        // 行の高さの合計で、画像の場所の高さが変わったことを見る（見えない部品は引けない）。
+            .find_map(|post| post.attached().next());
+        let images = app.post_image_files.get_mut();
+        images.remember(&item.unwrap(), Vec2::new(100.0, 240.0));
+    }
+
+    fn memo_top(harness: &Screen, n: usize) -> f32 {
+        harness.get_by_label(&format!("メモ{n}番")).rect().top()
+    }
+
+    fn rows_height(harness: &Screen) -> f32 {
         let list = virtual_rows::List::Channel(harness.state().channels[0].id.clone());
-        let total = |harness: &Screen<'_>| harness.state().row_heights.total(&list);
-        // 読み終わる速さによらず、縦横がまだ分からない所から始める。
-        *harness.state_mut().post_image_files.get_mut() = Default::default();
-        harness.step();
-        assert_eq!(harness.state().post_image_files.borrow().len(), 1);
-        let (before, reserved) = (reading(&harness), total(&harness));
-        crate::test_wait::until("画像の縦横", || {
-            harness.step();
-            total(&harness) > reserved + 100.0
-        });
+        harness.state().row_heights.total(&list)
+    }
+
+    fn aim_memo(harness: &mut Screen, n: usize) {
+        let app = harness.state_mut();
+        let text = format!("メモ{n}番");
+        let post = app.channels[0].posts.iter().find(|post| post.text == text);
+        app.scroll_to_post = Some(post.unwrap().id.clone());
+    }
+
+    /// 投稿まで移って留まる。画像はすぐ上の、見えない所に描かれる。
+    fn move_to_memo(harness: &mut Screen, n: usize) {
+        aim_memo(harness, n);
+        harness.run_steps(20);
+        assert!(harness.state().scroll_to_post.is_none());
+    }
+
+    #[test]
+    fn 見えている所より上の画像の縦横が分かっても_読んでいる位置は動かない() {
+        let dir = workspace();
+        let mut harness = tall_image_channel(dir.path(), 60);
+        move_to_memo(&mut harness, 20);
+        let (before, height) = (memo_top(&harness, 20), rows_height(&harness));
+        learn_size(&mut harness);
         harness.run_steps(3);
-        let after = reading(&harness);
+        assert!(rows_height(&harness) > height + 100.0);
+        let after = memo_top(&harness, 20);
         assert!((after - before).abs() < 1.0, "{before} {after}");
+    }
+
+    #[test]
+    fn ホイールで動かしている間に縦横が分かっても_回した分だけ動く() {
+        // 回している途中で縦横が分かったときと、分からないままのときで、動いた量を比べる。
+        let moved = |learn: bool| {
+            let dir = workspace();
+            let mut harness = tall_image_channel(dir.path(), 60);
+            move_to_memo(&mut harness, 20);
+            let (before, height) = (memo_top(&harness, 20), rows_height(&harness));
+            harness.hover_at(harness.get_by_label("メモ20番").rect().center());
+            for step in 0..6 {
+                harness.event(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, 5.0),
+                    modifiers: egui::Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
+                });
+                if learn && step == 3 {
+                    learn_size(&mut harness);
+                }
+                harness.step();
+            }
+            harness.run_steps(10);
+            assert_eq!(rows_height(&harness) > height + 100.0, learn);
+            memo_top(&harness, 20) - before
+        };
+        let (plain, learned) = (moved(false), moved(true));
+        assert!(plain > 10.0, "{plain}");
+        assert!((plain - learned).abs() < 1.0, "{plain} {learned}");
+    }
+
+    #[test]
+    fn 投稿へ移る途中で縦横が分かっても_目的の投稿に着く() {
+        let landed = |learn: bool| {
+            let dir = workspace();
+            let mut harness = tall_image_channel(dir.path(), 60);
+            move_to_memo(&mut harness, 15);
+            let height = rows_height(&harness);
+            // テストの画面では切ってある、移るときの動きを付ける。
+            harness.ctx.all_styles_mut(|style| {
+                style.scroll_animation = egui::style::ScrollAnimation::default();
+            });
+            aim_memo(&mut harness, 30);
+            harness.step();
+            assert!(harness.state().scroll_to_post.is_some(), "まだ着いていない");
+            if learn {
+                learn_size(&mut harness);
+            }
+            harness.run_steps(20);
+            assert!(harness.state().scroll_to_post.is_none());
+            assert_eq!(rows_height(&harness) > height + 100.0, learn);
+            memo_top(&harness, 30)
+        };
+        let (plain, learned) = (landed(false), landed(true));
+        assert!((plain - learned).abs() < 1.0, "{plain} {learned}");
+    }
+
+    #[test]
+    fn 一番下を追いかけている間に縦横が分かっても_一番下のまま() {
+        let dir = workspace();
+        let mut harness = tall_image_channel(dir.path(), 35);
+        let (before, height) = (memo_top(&harness, 34), rows_height(&harness));
+        learn_size(&mut harness);
+        harness.run_steps(5);
+        assert!(rows_height(&harness) > height + 100.0);
+        let after = memo_top(&harness, 34);
+        assert!((after - before).abs() < 1.0, "{before} {after}");
+        assert!(matches!(harness.state().read_bottom.top, Some((_, true))));
     }
 
     #[test]

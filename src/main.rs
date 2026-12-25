@@ -36,6 +36,7 @@ mod delegation_facts;
 mod diagram;
 mod dialog;
 mod diff;
+mod disk_gate;
 mod editor;
 mod elicitation;
 mod explorer;

@@ -12,15 +12,17 @@
 //!   無かったときに `refresh` を呼び、次に画面に出たときに確かめ直します。確かめ直す間は前の結果のままにします。
 //! - エージェントが投稿に付けたファイル（`Store::linked`）も、同じ仕組みで種類と大きさを確かめます。
 
+use crate::disk_gate::{Gate, STALL, Ticket};
 use crate::file_links::{Files, Hit, Resolver};
 use crate::post_file::Shown;
 use eframe::egui;
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     hash::Hash,
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{Arc, Mutex, mpsc},
+    time::Duration,
 };
 
 /// 覚えておく結果の数の上限。超えたら全部忘れて確かめ直します（画面に出ている物は少ないので、すぐ埋まり直す）。
@@ -81,48 +83,92 @@ pub(crate) struct Notes {
 /// 確かめるパスと、探す所。
 type Question = (Place, String);
 
-/// バックグラウンドのスレッドで確かめている物。
-struct Checking<Q, A> {
-    questions: HashSet<Q>,
-    /// 頼んだときの `Store::round`。
-    round: u64,
-    /// 結果を受け取るチャンネル（`questions` を回す順）。
-    done: mpsc::Receiver<Vec<Option<A>>>,
+/// 同時に確かめる数。
+const CHECKS: usize = 2;
+/// 応答しないドライブで止まった物も含めた、確かめるスレッドの数の上限。
+const MAX_CHECK_THREADS: usize = 8;
+
+/// 確かめる物と、頼んだときの `Store::round`。
+type Job<Q> = (Q, u64);
+
+/// 確かめる物が、どこのファイルか（止まったドライブを見分ける。`disk_gate`）。
+trait OnDisk {
+    fn place(&self) -> &Path;
 }
 
-/// 頼まれた物（`Q`）を、バックグラウンドのスレッド 1 本でまとめて確かめる仕組み。結果を覚えるのは呼ぶ側です。
+impl OnDisk for Question {
+    fn place(&self) -> &Path {
+        let (place, path) = self;
+        match &place.own {
+            Some(own) if !path.starts_with('/') => own,
+            _ => Path::new(path),
+        }
+    }
+}
+
+impl OnDisk for PathBuf {
+    fn place(&self) -> &Path {
+        self
+    }
+}
+
+/// 頼まれた物（`Q`）を、バックグラウンドの数本のスレッドで 1 つずつ確かめる仕組み。応答しないドライブの物があっても、ほかの物は
+/// 進めます。結果を覚えるのは呼ぶ側です。
 struct Checker<Q, A> {
     /// これから確かめる物。
     asked: HashSet<Q>,
-    checking: Option<Checking<Q, A>>,
+    /// 順番を待っているか、確かめている物。
+    pending: HashSet<Q>,
+    /// 順番を待っている物（スレッドが手の空いた順に取る）。
+    waiting: Arc<Mutex<VecDeque<Job<Q>>>>,
+    gate: Arc<Gate>,
+    sender: mpsc::Sender<(Q, Known<A>)>,
+    done: mpsc::Receiver<(Q, Known<A>)>,
 }
 
 impl<Q, A> Default for Checker<Q, A> {
     fn default() -> Self {
+        let (sender, done) = mpsc::channel();
         Self {
             asked: HashSet::new(),
-            checking: None,
+            pending: HashSet::new(),
+            waiting: Arc::default(),
+            gate: Gate::new(CHECKS, MAX_CHECK_THREADS, STALL),
+            sender,
+            done,
         }
     }
 }
 
+/// 順番を待っている物から、今始めてよい最初の物を取ります。待っているのに始められなければ、次に見直すまでの時間を返します。
+fn next_job<Q: OnDisk>(
+    waiting: &Mutex<VecDeque<Job<Q>>>,
+    gate: &Arc<Gate>,
+) -> Result<(Job<Q>, Ticket), Option<Duration>> {
+    let mut waiting = waiting.lock().unwrap_or_else(|error| error.into_inner());
+    let mut retry: Option<Duration> = None;
+    for at in 0..waiting.len() {
+        match gate.start(waiting[at].0.place()) {
+            Ok(ticket) => return waiting.remove(at).map(|job| (job, ticket)).ok_or(None),
+            Err(wait) => retry = Some(retry.map_or(wait, |known| known.min(wait))),
+        }
+    }
+    Err(retry)
+}
+
 impl<Q, A> Checker<Q, A>
 where
-    Q: Clone + Eq + Hash + Send + 'static,
+    Q: OnDisk + Clone + Eq + Hash + Send + 'static,
     A: Send + 'static,
 {
     /// 確かめるように頼みます。既に頼んであれば何もしません。
     fn ask(&mut self, ctx: &egui::Context, question: Q) {
-        let checking = self
-            .checking
-            .as_ref()
-            .is_some_and(|checking| checking.questions.contains(&question));
-        if !checking && self.asked.insert(question) {
+        if !self.pending.contains(&question) && self.asked.insert(question) {
             ctx.request_repaint();
         }
     }
 
-    /// 終わった結果（と、頼んだときの `round`）を返し、頼まれた物があれば次を確かめ始めます。
+    /// 終わった結果（と、頼んだときの `round`）を返し、頼まれた物があれば確かめ始めます。
     fn poll<C>(
         &mut self,
         ctx: &egui::Context,
@@ -130,51 +176,61 @@ where
         check: impl FnOnce() -> C,
     ) -> Vec<(Q, Known<A>)>
     where
-        C: Fn(&Q) -> Option<A> + Send + 'static,
+        C: Fn(&Q) -> Option<A> + Send + Sync + 'static,
     {
-        let mut finished = Vec::new();
-        if let Some(checking) = &self.checking {
-            let results = match checking.done.try_recv() {
-                Ok(results) => results,
-                Err(mpsc::TryRecvError::Empty) => return finished,
-                // スレッドが途中で落ちた。結果は無いので、見つからなかったことにする（頼み直し続けない）。
-                Err(mpsc::TryRecvError::Disconnected) => Vec::new(),
-            };
-            if let Some(Checking {
-                questions, round, ..
-            }) = self.checking.take()
-            {
-                let mut results = results.into_iter();
-                finished.extend(questions.into_iter().map(|question| {
-                    let found = results.next().flatten();
-                    (question, Known { found, round })
-                }));
-            }
+        let finished: Vec<_> = self.done.try_iter().collect();
+        for (question, _) in &finished {
+            self.pending.remove(question);
         }
-        if self.asked.is_empty() {
+        if self.pending.is_empty() && self.asked.is_empty() {
             return finished;
         }
-        let questions = std::mem::take(&mut self.asked);
-        // 渡すコピーと取っておく元は、同じ集まりを同じ順で回す。
-        let list: Vec<Q> = questions.iter().cloned().collect();
-        let (check, ctx) = (check(), ctx.clone());
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let results = list.iter().map(check).collect();
-            let _ = tx.send(results);
-            ctx.request_repaint();
-        });
-        self.checking = Some(Checking {
-            questions,
-            round,
-            done: rx,
-        });
+        self.waiting
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .extend(self.asked.iter().cloned().map(|question| (question, round)));
+        self.pending.extend(self.asked.drain());
+        let mut first = match next_job(&self.waiting, &self.gate) {
+            Ok(first) => first,
+            Err(retry) => {
+                if let Some(retry) = retry {
+                    ctx.request_repaint_after(retry);
+                }
+                return finished;
+            }
+        };
+        let check = Arc::new(check());
+        let retry = loop {
+            let (check, ctx) = (check.clone(), ctx.clone());
+            let (waiting, gate) = (self.waiting.clone(), self.gate.clone());
+            let sender = self.sender.clone();
+            std::thread::spawn(move || {
+                let mut next = Ok(first);
+                while let Ok(((question, round), ticket)) = next {
+                    // 途中で落ちたら、見つからなかったことにする（頼み直し続けない）。
+                    let look = std::panic::AssertUnwindSafe(|| check(&question));
+                    let found = std::panic::catch_unwind(look).ok().flatten();
+                    drop(ticket);
+                    let _ = sender.send((question, Known { found, round }));
+                    ctx.request_repaint();
+                    next = next_job(&waiting, &gate);
+                }
+            });
+            match next_job(&self.waiting, &self.gate) {
+                Ok(next) => first = next,
+                Err(retry) => break retry,
+            }
+        };
+        // 動いている物が止まったら、その分のスレッドを足せるように見直す。
+        if retry.is_some() {
+            ctx.request_repaint_after(STALL);
+        }
         finished
     }
 
     #[cfg(test)]
     fn idle(&self) -> bool {
-        self.asked.is_empty() && self.checking.is_none()
+        self.asked.is_empty() && self.pending.is_empty()
     }
 }
 
@@ -491,5 +547,43 @@ mod tests {
         store.linked(&ctx, &path);
         settle(&mut store);
         assert!(store.linked(&ctx, &path).info.is_some());
+    }
+
+    #[test]
+    fn 戻ってこないファイルがあっても_ほかのファイルは確かめ終える() {
+        let ctx = egui::Context::default();
+        let mut checker = Checker::<PathBuf, bool>::default();
+        let (release, held) = mpsc::channel::<()>();
+        let held = Arc::new(Mutex::new(held));
+        let stuck = |n: usize| PathBuf::from(format!("/Volumes/dead/{n}"));
+        // 同時に確かめる数だけ、戻ってこない物で埋める。
+        for n in 0..CHECKS {
+            checker.ask(&ctx, stuck(n));
+        }
+        let mut finished = Vec::new();
+        let mut poll = |checker: &mut Checker<PathBuf, bool>| {
+            let held = held.clone();
+            let check = move |path: &PathBuf| {
+                if path.starts_with("/Volumes/dead") {
+                    let _ = held.lock().unwrap().recv();
+                }
+                Some(true)
+            };
+            let done = checker.poll(&ctx, 0, || check);
+            finished.extend(done.into_iter().map(|(path, _)| path));
+            finished.len()
+        };
+        poll(&mut checker);
+        for n in 0..50 {
+            checker.ask(&ctx, stuck(CHECKS + n));
+            checker.ask(&ctx, PathBuf::from(format!("/work/{n}")));
+        }
+        crate::test_wait::until("ほかのファイル", || poll(&mut checker) == 50);
+        assert!(checker.gate.running() <= MAX_CHECK_THREADS);
+        // ドライブが戻れば、残りも確かめる。
+        drop(release);
+        crate::test_wait::until("戻ったドライブ", || {
+            poll(&mut checker) == 100 + CHECKS && checker.idle()
+        });
     }
 }

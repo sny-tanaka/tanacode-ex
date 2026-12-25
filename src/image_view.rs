@@ -3,13 +3,14 @@
 //! デコードは裏のスレッドで行い、終わったらテクスチャにします。テクスチャはタブ（`ImageFile`）と一緒に捨てます。
 //! 見せ方は「枠に合わせる（幅と高さの両方に収め、拡大はしない）」と倍率の 2 通りで、⌘ ホイール・⌘＋／⌘−・ボタンで変えます。
 
+use crate::disk_gate::{Gate, STALL, Ticket};
 use crate::icons::{ButtonStyle, Icon, icon_button};
 use crate::status_ui::{EmptyPlace, EmptyState};
 use crate::tokens::{self, TextRole};
 use crate::{theme, widgets::Segment};
 use eframe::egui::{self, Color32, Frame, Margin, Rect, Sense, Ui, Vec2};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Arc, LazyLock, mpsc};
 use std::time::SystemTime;
 
 /// これより大きいファイルは開きません。
@@ -22,40 +23,15 @@ const MAX_TEXTURE_SIDE: usize = 8192;
 pub(crate) const THUMBNAIL_RECHECK_SECS: f64 = 3.0;
 /// 小さく出す絵を同時にデコードする数の上限（画像の多い会話で、全部が一度に走らないように。残りは順に待つ）。
 const MAX_THUMBNAIL_DECODES: usize = 2;
-/// 小さく出す絵が順番を待っているとき、描き直して空きを見る間隔（秒）。
-const THUMBNAIL_QUEUE_RETRY_SECS: f32 = 0.1;
-/// 小さく出す絵の、いま走っているデコードの数（すべてのカードで分け合う）。
-static THUMBNAIL_DECODES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// 小さく出す絵のデコードの枠を 1 つ取ります（空きが無ければ `None`）。落としたら返します。
-struct DecodeSlot;
-
-impl DecodeSlot {
-    fn take() -> Option<Self> {
-        // `then_some(Self)` だと、取れなかったときも枠を作って落とし、返していない枠を返してしまう（数が負に回る）。
-        if try_take(&THUMBNAIL_DECODES, MAX_THUMBNAIL_DECODES) {
-            Some(Self)
-        } else {
-            None
-        }
-    }
-}
-
-/// `running` が `max` 未満なら 1 つ増やして真を返します（枠を取る）。
-fn try_take(running: &std::sync::atomic::AtomicUsize, max: usize) -> bool {
-    use std::sync::atomic::Ordering;
-    running
-        .try_update(Ordering::AcqRel, Ordering::Acquire, |now| {
-            (now < max).then_some(now + 1)
-        })
-        .is_ok()
-}
-
-impl Drop for DecodeSlot {
-    fn drop(&mut self) {
-        THUMBNAIL_DECODES.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-    }
-}
+/// 応答しないドライブで止まった物も含めた、小さく出す絵を読むスレッドの数の上限。
+const MAX_THUMBNAIL_THREADS: usize = 8;
+/// ディスクの様子を同時に確かめる数と、止まった物も含めたスレッドの数の上限。
+const MAX_LOOKS: usize = 4;
+const MAX_LOOK_THREADS: usize = 16;
+/// 小さく出す絵を読む数と、ディスクの様子を確かめる数（すべての画像で分け合う）。
+static DECODES: LazyLock<Arc<Gate>> =
+    LazyLock::new(|| Gate::new(MAX_THUMBNAIL_DECODES, MAX_THUMBNAIL_THREADS, STALL));
+static LOOKS: LazyLock<Arc<Gate>> = LazyLock::new(|| Gate::new(MAX_LOOKS, MAX_LOOK_THREADS, STALL));
 
 /// これより画素の多い画像は、広げるのを同時に 1 枚だけにします（4096×4096。RGBA で約 64 MB）。
 const BIG_DECODE_PIXELS: u64 = 4096 * 4096;
@@ -379,6 +355,16 @@ impl ImageFile {
         {
             return;
         }
+        let ticket = match LOOKS.start(path) {
+            Ok(ticket) => ticket,
+            Err(retry) => {
+                // 前の様子があれば、描き直しを頼まず、次に描いたときに確かめる。
+                if !self.looked {
+                    ctx.request_repaint_after(retry);
+                }
+                return;
+            }
+        };
         self.last_check = Some(now);
         let (sender, receiver) = mpsc::channel();
         self.looking = Some(receiver);
@@ -387,7 +373,9 @@ impl ImageFile {
         std::thread::spawn(move || {
             // 変わっていなければ中身は読まず、描き直しも頼まない（描くたびに確かめ続けない）。
             let changed = known != Some(stamp(&path));
-            let _ = sender.send(changed.then(|| Look::at(&path, limits)));
+            let found = changed.then(|| Look::at(&path, limits));
+            drop(ticket);
+            let _ = sender.send(found);
             if changed {
                 ctx.request_repaint();
             }
@@ -482,12 +470,10 @@ impl ImageFile {
         if matches!(self.state, State::Waiting) && !self.in_flight {
             // 小さく出す絵は、デコードの枠が空くまで待つ（空いたかは少しあとに描き直して見る）。
             let slot = if self.queued {
-                match DecodeSlot::take() {
-                    Some(slot) => Some(slot),
-                    None => {
-                        ctx.request_repaint_after(std::time::Duration::from_secs_f32(
-                            THUMBNAIL_QUEUE_RETRY_SECS,
-                        ));
+                match DECODES.start(path) {
+                    Ok(slot) => Some(slot),
+                    Err(retry) => {
+                        ctx.request_repaint_after(retry);
                         return;
                     }
                 }
@@ -503,8 +489,9 @@ impl ImageFile {
                 .min(self.side_limit);
             let limits = self.limits;
             std::thread::spawn(move || {
-                let result = std::panic::catch_unwind(|| load(&path, max_side, limits))
-                    .unwrap_or(Err(ImageError::Crashed));
+                let result =
+                    std::panic::catch_unwind(|| load(&path, max_side, limits, slot.as_ref()))
+                        .unwrap_or(Err(ImageError::Crashed));
                 // デコードが終わったら（落ちても）枠を返す。
                 drop(slot);
                 // タブが先に閉じられていたら、送れなくてもかまわない。
@@ -548,8 +535,16 @@ impl ImageFile {
 }
 
 /// ファイルを読んでデコードします（裏のスレッドで呼びます）。
-fn load(path: &Path, max_texture_side: usize, limits: bool) -> Result<Decoded, ImageError> {
+fn load(
+    path: &Path,
+    max_texture_side: usize,
+    limits: bool,
+    slot: Option<&Ticket>,
+) -> Result<Decoded, ImageError> {
     let bytes = std::fs::read(path).map_err(|error| ImageError::Unreadable(error.to_string()))?;
+    if let Some(slot) = slot {
+        slot.read();
+    }
     if limits && bytes.len() as u64 > MAX_IMAGE_BYTES {
         return Err(ImageError::TooManyBytes(bytes.len() as u64));
     }
@@ -913,18 +908,6 @@ mod tests {
     }
 
     #[test]
-    fn 小さく出す絵のデコードの枠は上限までで_返すとまた取れる() {
-        let running = std::sync::atomic::AtomicUsize::new(0);
-        assert!(try_take(&running, 2));
-        assert!(try_take(&running, 2));
-        // 上限に達したら取れない（残りは順に待つ）
-        assert!(!try_take(&running, 2));
-        running.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-        assert!(try_take(&running, 2));
-        assert_eq!(running.load(std::sync::atomic::Ordering::Acquire), 2);
-    }
-
-    #[test]
     fn 大きな画像を広げるのは同時に1枚だけにし_小さい画像は待たない() {
         // 小さい画像は順番を取らない（ほかの糸が大きな画像を広げていても待たない）。
         assert!(big_decode_turn(BIG_DECODE_PIXELS).is_none());
@@ -940,27 +923,34 @@ mod tests {
     }
 
     #[test]
-    fn 枠が空いていないときに取ろうとしても_数を減らさない() {
-        // 全体の数はほかの試しとも分け合うので、枠を全部この試しが持ってから確かめる（ほかの試しの枠は、デコードが
-        // 終われば返る）。
-        let mut held = Vec::new();
-        for _ in 0..10_000 {
-            if held.len() == MAX_THUMBNAIL_DECODES {
-                break;
-            }
-            match DecodeSlot::take() {
-                Some(slot) => held.push(slot),
-                None => std::thread::sleep(std::time::Duration::from_millis(1)),
-            }
+    fn 読み込みが戻ってこない画像があっても_ほかの画像は出す() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        // 書く側のいない名前付きパイプは、開くと戻らない。確かめたあとに入れ替わったことにする。
+        let stuck: Vec<PathBuf> = (0..MAX_THUMBNAIL_DECODES)
+            .map(|n| {
+                let pipe = dir.path().join(format!("{n}.png"));
+                let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+                assert!(made.unwrap().success());
+                let mut file = ImageFile::open_limited(480);
+                file.looked = true;
+                crate::test_wait::until("読み始める", || {
+                    file.poll(&ctx, &pipe);
+                    file.started == 1
+                });
+                pipe
+            })
+            .collect();
+        let path = dir.path().join("a.png");
+        std::fs::write(&path, png(4, 3)).unwrap();
+        let mut file = ImageFile::open_limited(480);
+        crate::test_wait::until("ほかの画像", || {
+            matches!(file.thumbnail(&ctx, &path, 0.0), Thumbnail::Ready(_))
+        });
+        // 書く側を開いて閉じ、止まっているスレッドを終わらせる。
+        for pipe in stuck {
+            drop(std::fs::OpenOptions::new().write(true).open(pipe));
         }
-        assert_eq!(held.len(), MAX_THUMBNAIL_DECODES);
-        assert!(DecodeSlot::take().is_none());
-        assert!(DecodeSlot::take().is_none());
-        assert_eq!(
-            THUMBNAIL_DECODES.load(std::sync::atomic::Ordering::Acquire),
-            MAX_THUMBNAIL_DECODES
-        );
-        drop(held);
     }
 
     fn png(width: u32, height: u32) -> Vec<u8> {

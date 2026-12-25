@@ -673,10 +673,7 @@ fn keep_reading_place(ui: &Ui, id: egui::Id, top: f32, waiting: bool) {
         && ui.is_visible()
         && top < ui.clip_rect().top()
     {
-        ui.scroll_with_delta_animation(
-            Vec2::new(0.0, before - height),
-            egui::style::ScrollAnimation::none(),
-        );
+        crate::jump_latest::grew_above(ui, height - before);
     }
 }
 
@@ -4934,6 +4931,9 @@ pub(crate) struct PostImages {
     files: HashMap<Attached, (crate::image_view::ImageFile, u64, f32)>,
     /// 分かった元の縦横。絵を捨てても残し、読み直す間も同じ高さの場所を取る。
     sizes: HashMap<Attached, Vec2>,
+    /// ファイルを開かず、`remember` で教えた縦横だけを使う（縦横が分かるフレームを、テストが決める）。
+    #[cfg(test)]
+    pub(crate) held: bool,
 }
 
 /// 覚えておく元の縦横の数の上限。超えたら全部忘れる。
@@ -4945,6 +4945,10 @@ impl PostImages {
         let pass = ctx.cumulative_pass_nr();
         let pixels_per_point = ctx.pixels_per_point();
         let known = self.sizes.get(name).copied();
+        #[cfg(test)]
+        if self.held {
+            return PostImage::Loading(known);
+        }
         // 高さを測るだけの行では、画像を読み始めない。
         if !ui.is_visible() {
             return PostImage::Loading(known);
@@ -4996,7 +5000,7 @@ impl PostImages {
         PostImage::Ready(texture, shown)
     }
 
-    fn remember(&mut self, name: &Attached, size: Vec2) {
+    pub(crate) fn remember(&mut self, name: &Attached, size: Vec2) {
         if self.sizes.get(name) == Some(&size) {
             return;
         }

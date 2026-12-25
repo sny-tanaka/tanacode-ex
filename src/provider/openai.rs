@@ -250,13 +250,14 @@ pub(super) async fn stream(
     (key, builtins): (&str, super::Builtins),
     system: &str,
     history: &[Message],
-    images: &[crate::attachment::Image],
+    images: crate::attachment::RequestImages<'_>,
     (tools, search_fallback): (&[Value], Option<&Value>),
     (tx, handover): (&UiSender, &Handover),
 ) -> Result<Turn> {
     let client = http::client()?;
     let mut input = history_openai(history);
-    crate::attachment::attach_openai_responses(&mut input, images);
+    let at = images.place(history, |before| history_openai(before).len());
+    crate::attachment::attach_openai_responses(&mut input, at, images.images);
     // OpenAI の Web 検索と画像の生成を足して頼みます。モデルが受け付けないときは、そのツールを外して頼み直します。
     // Web 検索を断ったモデルは覚え（`mark_native_search_refused`）、Runtime が渡してよいとした共通の Web 検索
     // （`search_fallback`）があれば、代わりに足します（検索が無くならないように。Runtime も、断ったモデルには

@@ -84,7 +84,7 @@ pub(super) async fn stream(
     (key, builtins): (&str, super::Builtins),
     system: &str,
     history: &[Message],
-    images: &[crate::attachment::Image],
+    images: crate::attachment::RequestImages<'_>,
     tools: &[Value],
     (tx, handover): (&UiSender, &Handover),
 ) -> Result<Turn> {
@@ -97,8 +97,9 @@ pub(super) async fn stream(
         .iter()
         .map(|t| json!({"name":t["function"]["name"],"description":t["function"]["description"],"parameters":gemini_schema(&t["function"]["parameters"])}))
         .collect();
+    let at = images.place(history, |before| contents(before).len());
     let mut contents = contents(history);
-    crate::attachment::attach_gemini(&mut contents, images);
+    crate::attachment::attach_gemini(&mut contents, at, images.images);
     // Google 検索を足して頼みます（関数と一緒に使えるモデルだけ）。受け付けられないときは、足さずに頼み直します。
     let image = image_model(model);
     let mut search = builtins.web_search && !image && search_supported(model);

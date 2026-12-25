@@ -252,12 +252,13 @@ pub(super) async fn stream(
     (model, effort): (&str, Option<&str>),
     system: &str,
     history: &[Message],
-    images: &[crate::attachment::Image],
+    images: crate::attachment::RequestImages<'_>,
     tools: &[Value],
     (tx, handover): (&UiSender, &Handover),
 ) -> Result<Turn> {
+    let at = images.place(history, |before| messages(system, before).len());
     let mut messages = messages(system, history);
-    crate::attachment::attach_chat(&mut messages, images);
+    crate::attachment::attach_chat(&mut messages, at, images.images);
     let mut body = json!({"model":model,"messages":messages,"stream":true});
     if !tools.is_empty() {
         body["tools"] = json!(tools);
@@ -564,7 +565,7 @@ mod tests {
             ("model", None),
             "system",
             &[Message::User("こんにちは".to_owned())],
-            &[],
+            Default::default(),
             &[],
             (&tx, &Handover::default()),
         )

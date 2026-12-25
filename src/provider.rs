@@ -1440,7 +1440,7 @@ pub(crate) async fn stream(
     model: &str,
     system: &str,
     history: &[Message],
-    images: &[crate::attachment::Image],
+    images: crate::attachment::RequestImages<'_>,
     tools: &[Value],
     search_fallback: Option<&Value>,
     // 出来事の送り先と、会話が渡ったかの控え。
@@ -1543,7 +1543,7 @@ pub(crate) async fn judge_once(
                 model,
                 system,
                 &[Message::User(user.to_owned())],
-                &[],
+                Default::default(),
                 &[],
                 None,
                 (&tx, &Handover::default()),

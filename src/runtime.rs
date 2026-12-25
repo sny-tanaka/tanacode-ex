@@ -2022,6 +2022,10 @@ async fn run_agent(
             .store(overhead, std::sync::atomic::Ordering::Relaxed);
     }
     let fallback = search_fallback(env, connection, model);
+    // 画像はこの依頼の発言に付ける。途中で届いた依頼や、アプリが足した発言には移さない。
+    let asked = history
+        .iter()
+        .rposition(|message| message.user_text().is_some());
     let mut loaded_seen = env.mcp.loaded_seq();
     for _ in 0..MAX_STEPS {
         // ターンの途中でも、MCP サーバーがツールの一覧が変わったと知らせたら（ログインのあとに増えるなど）、
@@ -2038,7 +2042,7 @@ async fn run_agent(
             model,
             &system,
             history,
-            images,
+            crate::attachment::RequestImages { images, at: asked },
             &definitions,
             fallback.as_ref(),
             (&env.tx, &env.handover),

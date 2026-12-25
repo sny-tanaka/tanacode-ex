@@ -497,19 +497,36 @@ pub(crate) fn images_for_mcp(attachments: &[Attached], accepts: Accepts) -> Vec<
         .collect()
 }
 
-/// 最後の `role: user` の発言の位置。
-fn last_user(messages: &[Value]) -> Option<usize> {
-    messages
-        .iter()
-        .rposition(|message| message["role"] == "user")
+/// 依頼に添えた画像と、その依頼が会話（`Message` の列）のどこにあるか。
+///
+/// 依頼の後ろには、作った画像の保存先の知らせや途中で届いた依頼など、別の user の発言が続くことがあるので、
+/// 「最後の user の発言」ではなく位置で決めます。
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RequestImages<'a> {
+    pub images: &'a [Image],
+    pub at: Option<usize>,
 }
 
-/// OpenAI の Responses API の input の、最後の依頼に画像を添えます。
-pub(crate) fn attach_openai_responses(input: &mut [Value], images: &[Image]) {
+impl RequestImages<'_> {
+    /// 接続の形に直した会話の中で、依頼の発言がある位置。`count` は、会話の頭からの一部を直したときの発言の数。
+    /// 画像が無ければ数えません。
+    pub(crate) fn place(
+        &self,
+        history: &[crate::runtime::Message],
+        count: impl Fn(&[crate::runtime::Message]) -> usize,
+    ) -> Option<usize> {
+        self.at
+            .filter(|at| !self.images.is_empty() && *at < history.len())
+            .map(|at| count(&history[..at]))
+    }
+}
+
+/// OpenAI の Responses API の input の、`at` の依頼に画像を添えます。
+pub(crate) fn attach_openai_responses(input: &mut [Value], at: Option<usize>, images: &[Image]) {
     if images.is_empty() {
         return;
     }
-    if let Some(index) = last_user(input) {
+    if let Some(index) = at.filter(|at| *at < input.len()) {
         let text = input[index]["content"]
             .as_str()
             .unwrap_or_default()
@@ -524,12 +541,12 @@ pub(crate) fn attach_openai_responses(input: &mut [Value], images: &[Image]) {
     }
 }
 
-/// Chat Completions の messages の、最後の依頼に画像を添えます。
-pub(crate) fn attach_chat(messages: &mut [Value], images: &[Image]) {
+/// Chat Completions の messages の、`at` の依頼に画像を添えます。
+pub(crate) fn attach_chat(messages: &mut [Value], at: Option<usize>, images: &[Image]) {
     if images.is_empty() {
         return;
     }
-    if let Some(index) = last_user(messages) {
+    if let Some(index) = at.filter(|at| *at < messages.len()) {
         let text = messages[index]["content"]
             .as_str()
             .unwrap_or_default()
@@ -544,29 +561,25 @@ pub(crate) fn attach_chat(messages: &mut [Value], images: &[Image]) {
     }
 }
 
-/// Ollama の messages の、最後の依頼に画像を添えます。
-pub(crate) fn attach_ollama(messages: &mut [Value], images: &[Image]) {
+/// Ollama の messages の、`at` の依頼に画像を添えます。
+pub(crate) fn attach_ollama(messages: &mut [Value], at: Option<usize>, images: &[Image]) {
     if images.is_empty() {
         return;
     }
-    if let Some(index) = last_user(messages) {
+    if let Some(index) = at.filter(|at| *at < messages.len()) {
         messages[index]["images"] = images.iter().map(Image::base64).collect();
     }
 }
 
-/// Gemini の contents の、最後の依頼に画像を添えます。ツールの結果も user なので、文の parts を持つものを探します。
-pub(crate) fn attach_gemini(contents: &mut [Value], images: &[Image]) {
+/// Gemini の contents の、`at` の依頼に画像を添えます。
+pub(crate) fn attach_gemini(contents: &mut [Value], at: Option<usize>, images: &[Image]) {
     if images.is_empty() {
         return;
     }
-    let index = contents.iter().rposition(|content| {
-        content["role"] == "user"
-            && content["parts"]
-                .as_array()
-                .is_some_and(|parts| parts.iter().any(|part| part.get("text").is_some()))
-    });
-    if let Some(index) = index
-        && let Some(parts) = contents[index]["parts"].as_array_mut()
+    if let Some(index) = at
+        && let Some(parts) = contents
+            .get_mut(index)
+            .and_then(|content| content["parts"].as_array_mut())
     {
         parts.extend(images.iter().map(
             |image| json!({"inline_data": {"mime_type": image.media_type, "data": image.base64()}}),
@@ -799,33 +812,45 @@ mod tests {
             json!({"role": "assistant", "content": "a"}),
             json!({"role": "user", "content": "今"}),
             json!({"role": "tool", "content": "t"}),
+            json!({"role": "user", "content": "途中の追加"}),
         ];
-        attach_chat(&mut chat, &images);
+        attach_chat(&mut chat, Some(3), &images);
         assert_eq!(chat[1]["content"], "前");
         assert_eq!(chat[3]["content"][0]["text"], "今");
+        assert_eq!(chat[5]["content"], "途中の追加");
         assert!(
             chat[3]["content"][1]["image_url"]["url"]
                 .as_str()
                 .unwrap()
                 .starts_with("data:image/png;base64,")
         );
-        let mut responses = vec![json!({"role": "user", "content": "今"})];
-        attach_openai_responses(&mut responses, &images);
+        let mut responses = vec![
+            json!({"role": "user", "content": "今"}),
+            json!({"role": "user", "content": "途中の追加"}),
+        ];
+        attach_openai_responses(&mut responses, Some(0), &images);
         assert_eq!(responses[0]["content"][1]["type"], "input_image");
-        let mut ollama = vec![json!({"role": "user", "content": "今"})];
-        attach_ollama(&mut ollama, &images);
+        assert_eq!(responses[1]["content"], "途中の追加");
+        let mut ollama = vec![
+            json!({"role": "user", "content": "今"}),
+            json!({"role": "user", "content": "途中の追加"}),
+        ];
+        attach_ollama(&mut ollama, Some(0), &images);
         assert_eq!(ollama[0]["images"][0], png().base64());
+        assert!(ollama[1].get("images").is_none());
         let mut gemini = vec![
             json!({"role": "user", "parts": [{"text": "今"}]}),
             json!({"role": "model", "parts": [{"functionCall": {}}]}),
             json!({"role": "user", "parts": [{"functionResponse": {}}]}),
+            json!({"role": "user", "parts": [{"text": "途中の追加"}]}),
         ];
-        attach_gemini(&mut gemini, &images);
+        attach_gemini(&mut gemini, Some(0), &images);
         assert_eq!(
             gemini[0]["parts"][1]["inline_data"]["mime_type"],
             "image/png"
         );
         assert_eq!(gemini[2]["parts"].as_array().unwrap().len(), 1);
+        assert_eq!(gemini[3]["parts"].as_array().unwrap().len(), 1);
         let line = claude_code_input("見て", &images, None);
         let value: Value = serde_json::from_str(line.trim()).unwrap();
         assert!(value.get("uuid").is_none() && value.get("priority").is_none());
@@ -840,7 +865,7 @@ mod tests {
         );
         // 画像が無ければ変えない。
         let mut plain = vec![json!({"role": "user", "content": "今"})];
-        attach_chat(&mut plain, &[]);
+        attach_chat(&mut plain, Some(0), &[]);
         assert_eq!(plain[0]["content"], "今");
     }
 }

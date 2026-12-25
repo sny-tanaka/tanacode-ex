@@ -61,7 +61,7 @@ pub(super) async fn stream(
     (model, effort, num_ctx): (&str, Option<&str>, Option<usize>),
     system: &str,
     history: &[Message],
-    images: &[crate::attachment::Image],
+    images: crate::attachment::RequestImages<'_>,
     tools: &[Value],
     (tx, handover): (&UiSender, &Handover),
 ) -> Result<Turn> {
@@ -89,7 +89,9 @@ pub(super) async fn stream(
         }
     }
     }
-    crate::attachment::attach_ollama(&mut messages, images);
+    // 1 つの `Message` が 1 つの発言になり、頭に system が付く。
+    let at = images.place(history, |before| before.len() + 1);
+    crate::attachment::attach_ollama(&mut messages, at, images.images);
     let mut body = json!({"model":model,"messages":messages,"tools":tools,"stream":true});
     if let Some(effort) = effort {
         body["think"] = think(effort);

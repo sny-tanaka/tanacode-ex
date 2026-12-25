@@ -700,6 +700,7 @@ pub(crate) fn provider_to_value(provider: &ProviderSession) -> Value {
         "id": provider.id,
         "workspace": provider.workspace.to_string_lossy(),
         "historyLen": provider.history_len,
+        "wrapUpLeft": provider.wrap_up_left,
     })
 }
 
@@ -709,6 +710,8 @@ pub(crate) fn provider_from_value(value: &Value) -> Option<ProviderSession> {
         id: value["id"].as_str()?.to_owned(),
         workspace: PathBuf::from(value["workspace"].as_str()?),
         history_len: value["historyLen"].as_u64()? as usize,
+        // 以前のバージョンの記録には無い。
+        wrap_up_left: value["wrapUpLeft"] == true,
     })
 }
 
@@ -1133,6 +1136,7 @@ pub(crate) mod tests {
                 id: "claude-session".to_owned(),
                 workspace: PathBuf::from("/tmp/project"),
                 history_len: 3,
+                wrap_up_left: false,
             }),
         }
     }

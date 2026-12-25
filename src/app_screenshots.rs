@@ -4870,6 +4870,117 @@ fn screenshots_queue() {
     crop(name, area);
 }
 
+/// 最適化圧縮の失敗。`manual` はボタンで始めた圧縮か（偽なら、返事のあとの自動の圧縮）、`offer` は原因を見分けられず、
+/// どうするかを選んでもらうか。
+fn failed_compaction(app: &mut TanacodeApp, manual: bool, offer: bool) {
+    let coder = coder_conversation(app);
+    app.agents[coder].pending_permission = None;
+    let tx = app.agents[coder].tx.clone();
+    let mut events = Vec::new();
+    if manual {
+        app.agents[coder].items.push(ChatItem::Notice {
+            text: app.l.t("compact_requested"),
+            kind: NoticeKind::Compacted,
+        });
+        events.push(compact::Event::Started(compact::Trigger::Manual));
+    } else {
+        tx.send(UiEvent::Delta(
+            "税率を `src/settings.ts` から読むようにし、テストも通りました。".to_owned(),
+        ))
+        .unwrap();
+        events.push(compact::Event::Started(compact::Trigger::Auto {
+            percent: 82,
+            mid_turn: false,
+        }));
+    }
+    events.push(compact::Event::Failed {
+        error: if offer {
+            "HTTP 400: Invalid request."
+        } else {
+            "HTTP 503: The server is overloaded. Please try again later."
+        }
+        .to_owned(),
+        offer,
+    });
+    for event in events {
+        tx.send(UiEvent::Compact(event)).unwrap();
+    }
+    tx.send(UiEvent::Finished).unwrap();
+    app.handle_events(6.0);
+}
+
+/// 最適化圧縮の失敗: 返事のあとの失敗の 1 行・ボタンで始めて待てば直る失敗のとき（帯なし）・原因を見分けられない
+/// ときの帯（列が狭いときも）・消去して再開する確認。
+#[test]
+#[ignore]
+fn screenshots_compact_failed() {
+    // 切り抜きは、`label` の文字の高さを中心にした 500 点四方（2 倍の画素で 1,000 ピクセル）まで。横は、確認なら文字の
+    // 中心、ほかは会話の列の左端に合わせる。
+    let take = |name: &str,
+                (manual, offer): (bool, bool),
+                label: &str,
+                act: &dyn Fn(&mut Harness<'static, TanacodeApp>)| {
+        if !wanted(name) {
+            return;
+        }
+        let (_dir, root) = sample_workspace();
+        let mut app = sample_app(&root);
+        failed_compaction(&mut app, manual, offer);
+        let label = app.l.t(label);
+        let label = label.split('{').next().unwrap().to_owned();
+        let mut h = harness(app);
+        h.run_steps(3);
+        act(&mut h);
+        shoot(&mut h, name);
+        let center = h
+            .get_all_by_label_contains(&label)
+            .last()
+            .unwrap()
+            .rect()
+            .center();
+        let window = h.ctx.content_rect();
+        let size = egui::Vec2::splat(500.0).min(window.size());
+        let mut min = center - size / 2.0;
+        if h.state().resetting.is_none() {
+            min.x = tokens::COL_LEFT;
+        }
+        let min = min.clamp(window.min, window.max - size);
+        crop(name, egui::Rect::from_min_size(min, size));
+    };
+    let open = |h: &mut Harness<'static, TanacodeApp>| {
+        let label = h.state().l.t("compact_reset_open");
+        h.get_by_label(&label).click();
+        h.run_steps(3);
+    };
+    let nothing = |_: &mut Harness<'static, TanacodeApp>| {};
+    take(
+        "10f-compact-failed-auto",
+        (false, false),
+        "compact_failed",
+        &nothing,
+    );
+    take(
+        "10j-compact-failed-temporary",
+        (true, false),
+        "compact_failed",
+        &nothing,
+    );
+    let offered = "compact_reset_open";
+    take("10g-compact-failed-offer", (true, true), offered, &nothing);
+    take(
+        "10h-compact-failed-offer-narrow",
+        (true, true),
+        offered,
+        &narrow_chat,
+    );
+    take(
+        "10i-compact-reset-confirm",
+        (true, true),
+        "compact_reset_detail",
+        &open,
+    );
+}
+
 /// 会話の列の右の境を引いて、いちばん狭くします。
 fn narrow_chat(h: &mut Harness<'static, TanacodeApp>) {
     let edge = tokens::COL_LEFT + super::CHAT_WIDTH.0;

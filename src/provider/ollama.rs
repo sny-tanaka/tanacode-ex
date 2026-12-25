@@ -1,19 +1,20 @@
-use super::ensure_success;
+use super::{ensure_accepted, ensure_success, http};
 use crate::runtime::UiSender;
 use crate::runtime::{Handover, Message, ToolCall, Turn, UiEvent};
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use futures_util::StreamExt;
-use reqwest::Client;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 pub(super) const OLLAMA_URL: &str = "http://127.0.0.1:11434";
 
 pub(super) async fn list_models() -> Result<Vec<String>> {
-    let response = Client::new()
+    let response = http::client()?
         .get(format!("{OLLAMA_URL}/api/tags"))
+        .timeout(http::LOOKUP_TIMEOUT)
         .send()
-        .await?;
+        .await
+        .map_err(http::failed)?;
     let body: Value = ensure_success(response).await?.json().await?;
     Ok(body["models"]
         .as_array()
@@ -25,11 +26,13 @@ pub(super) async fn list_models() -> Result<Vec<String>> {
 
 /// モデルのコンテキストの大きさ（`/api/show` の `model_info` の `<アーキテクチャ>.context_length`）。
 pub(super) async fn context_length(model: &str) -> Result<Option<usize>> {
-    let response = Client::new()
+    let response = http::client()?
         .post(format!("{OLLAMA_URL}/api/show"))
         .json(&json!({"model": model}))
+        .timeout(http::LOOKUP_TIMEOUT)
         .send()
-        .await?;
+        .await
+        .map_err(http::failed)?;
     let body: Value = ensure_success(response).await?.json().await?;
     Ok(context_length_of(&body))
 }
@@ -62,7 +65,7 @@ pub(super) async fn stream(
     tools: &[Value],
     (tx, handover): (&UiSender, &Handover),
 ) -> Result<Turn> {
-    let client = Client::new();
+    let client = http::client()?;
     let mut messages = vec![json!({"role":"system","content":system})];
     // Ollama は PDF を読めないので、PDF はページの画像で受け取る。添えた物は、どのツールの結果にも、その場所で毎回添える。
     let accepts = super::tool_files(crate::ProviderKind::Ollama);
@@ -98,8 +101,11 @@ pub(super) async fn stream(
         .post(format!("{OLLAMA_URL}/api/chat"))
         .json(&body)
         .send()
-        .await?;
-    let mut stream = ensure_success(response).await?.bytes_stream();
+        .await
+        .map_err(http::failed)?;
+    let mut stream = ensure_accepted(response, context_full)
+        .await?
+        .bytes_stream();
     handover.accepted(history);
     let mut pending = Vec::<u8>::new();
     let mut turn = Turn {
@@ -108,7 +114,7 @@ pub(super) async fn stream(
         images: Vec::new(),
     };
     while let Some(bytes) = stream.next().await {
-        pending.extend_from_slice(&bytes?);
+        pending.extend_from_slice(&bytes.map_err(http::failed)?);
         while let Some(pos) = pending.iter().position(|byte| *byte == b'\n') {
             let line = String::from_utf8(pending[..pos].to_vec())?;
             pending.drain(..=pos);
@@ -121,13 +127,26 @@ pub(super) async fn stream(
     Ok(turn)
 }
 
+/// コンテキストの超過か。Ollama の失敗は文だけなので、文で見分ける。
+fn context_full(error: &Value) -> bool {
+    let text = error.as_str().unwrap_or_default().to_ascii_lowercase();
+    text.contains("exceed")
+        && ["context length", "context size"]
+            .iter()
+            .any(|size| text.contains(size))
+}
+
 fn parse_chunk(line: &str, turn: &mut Turn, tx: &UiSender) -> Result<()> {
     if line.is_empty() {
         return Ok(());
     }
     let value: Value = serde_json::from_str(line)?;
     if let Some(error) = value["error"].as_str() {
-        return Err(anyhow!(error.to_owned()));
+        return Err(super::failed_midway(
+            &value["error"],
+            context_full(&value["error"]),
+            error,
+        ));
     }
     let message = &value["message"];
     // 考える型のモデルの考え（`message.thinking`）は画面にだけ出す（会話には残さない）。
@@ -164,6 +183,14 @@ mod tests {
         assert_eq!(context_length_of(&show), Some(40_960));
         assert_eq!(context_length_of(&json!({"model_info":{}})), None);
         assert_eq!(context_length_of(&json!({})), None);
+    }
+
+    #[test]
+    fn 超過は文で見分ける() {
+        assert!(context_full(&json!(
+            "the request exceeds the available context size, try increasing it"
+        )));
+        assert!(!context_full(&json!("model \"x\" not found")));
     }
 
     #[test]

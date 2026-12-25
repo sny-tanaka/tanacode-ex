@@ -70,6 +70,8 @@ pub(crate) enum Fallback {
     MasterArchived,
     /// マスター自身が出した質問（マスターにマスターを聞かない。マスター自身の確認は判定役に回すので、ここには来ない）。
     OwnRequest,
+    /// マスターがツールで回答しないまま、確認を受けたターンを終えた。
+    Unanswered,
     /// チャンネルマスターが交代した（前のマスターに聞いていた確認と、前のマスターに聞こうとした確認）。
     MasterReplaced,
 }
@@ -94,7 +96,7 @@ pub(crate) enum Unavailable {
 }
 
 impl Fallback {
-    pub(crate) const ALL: [Self; 10] = [
+    pub(crate) const ALL: [Self; 11] = [
         Self::Malformed,
         Self::TimedOut,
         Self::NoMaster,
@@ -105,6 +107,7 @@ impl Fallback {
         Self::MasterArchived,
         Self::OwnRequest,
         Self::MasterReplaced,
+        Self::Unanswered,
     ];
 
     /// 保存に使う ID（記録のカード）。
@@ -120,6 +123,7 @@ impl Fallback {
             Self::MasterArchived => "archived",
             Self::OwnRequest => "own",
             Self::MasterReplaced => "replaced",
+            Self::Unanswered => "unanswered",
         }
     }
 
@@ -390,9 +394,10 @@ impl MasterDesk {
         let deadline = tokio::time::Instant::now() + timeout;
         let id = crate::store::new_id();
         let (tx, mut rx) = oneshot::channel();
+        // 受付に置く前に「渡していない」とする（逆の順だと、間に終わったターンの `turn_ended` が渡した物と取り違える）。
+        self.undelivered().insert(id.clone());
         self.waiting()
             .insert(id.clone(), (material.subject.expect(), tx));
-        self.undelivered().insert(id.clone());
         let _placed = Placed {
             desk: self,
             id: id.clone(),
@@ -545,6 +550,28 @@ impl MasterDesk {
             return Some(Err(()));
         }
         waiting.remove(id).map(Ok)
+    }
+
+    /// 確認 `id` をマスターのターンに渡した。
+    pub(crate) fn mark_delivered(&self, id: &str) {
+        self.undelivered().remove(id);
+    }
+
+    /// マスターがターンを終えた。渡したのに回答の無い確認を、時間切れを待たずに人に出します。
+    /// まだ渡していない確認は、手の空いたマスターにこのあと届くので残します。
+    pub(crate) fn turn_ended(&self) {
+        let mut waiting = self.waiting();
+        let undelivered = self.undelivered().clone();
+        let left: Vec<String> = waiting
+            .keys()
+            .filter(|id| !undelivered.contains(*id))
+            .cloned()
+            .collect();
+        for id in left {
+            if let Some((_, answer)) = waiting.remove(&id) {
+                let _ = answer.send(Err(Fallback::Unanswered));
+            }
+        }
     }
 
     /// マスターの作業がエラーで終わった・中止された・マスターがアーカイブされたとき、この受付で待っている確認を
@@ -2080,12 +2107,13 @@ mod tests {
             Fallback::MasterArchived => 7,
             Fallback::OwnRequest => 8,
             Fallback::MasterReplaced => 9,
+            Fallback::Unanswered => 10,
         }
     }
 
     #[test]
     fn 人に出す理由の一覧はどの理由も一度ずつ持ち_保存の_id_から戻る() {
-        const COUNT: usize = 10;
+        const COUNT: usize = 11;
         let mut numbers: Vec<usize> = Fallback::ALL.into_iter().map(fallback_number).collect();
         numbers.sort_unstable();
         assert_eq!(numbers, (0..COUNT).collect::<Vec<_>>());

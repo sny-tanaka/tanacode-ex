@@ -748,7 +748,11 @@ pub(crate) fn structured_output(reply: &str, schema: &Value) -> Result<Value, St
         .trim();
     let start = text.find('{').ok_or("The reply has no JSON object.")?;
     let end = text.rfind('}').ok_or("The reply has no JSON object.")?;
-    let value: Value = serde_json::from_str(&text[start..=end])
+    // 文中の `}` のあとで JSON が途切れた返事では、最後の `}` が最初の `{` より前に来る。
+    let object = text
+        .get(start..=end)
+        .ok_or("The reply has no JSON object.")?;
+    let value: Value = serde_json::from_str(object)
         .map_err(|error| format!("The reply is not valid JSON: {error}"))?;
     if !value.is_object() {
         return Err("The reply must be a JSON object.".to_owned());
@@ -1474,5 +1478,15 @@ return { found, total };
         let described = describe(&saved, 100);
         assert_eq!(described["result"], json!({"ok": true}));
         assert_eq!(described["agents"][1]["state"], "failed");
+    }
+
+    #[test]
+    fn 閉じ括弧が先にあって_json_が途切れた返事は_失敗を返す() {
+        let schema = json!({ "type": "object", "properties": {} });
+        let reply = "余分な } を消しました。結果: {\"n\": 1";
+        assert_eq!(
+            structured_output(reply, &schema),
+            Err("The reply has no JSON object.".to_owned())
+        );
     }
 }

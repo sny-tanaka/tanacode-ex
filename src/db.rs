@@ -5516,6 +5516,7 @@ mod tests {
                 id: session.to_owned(),
                 workspace: PathBuf::from("/w"),
                 history_len: 2,
+                wrap_up_left: false,
             }),
             ..member(id, &channel.id, 1)
         };

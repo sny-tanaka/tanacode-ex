@@ -3,10 +3,11 @@
 //! 接続先の URL を変えるだけで、この形式に対応した各社のサービス（OpenRouter・xAI・Mistral・
 //! DeepSeek・Groq など）や、手元のサーバー（LM Studio・llama.cpp・vLLM など）につなげます。
 
-use super::{ensure_success, sse::parse};
+use super::{ensure_accepted, ensure_success, http, sse::parse};
+use crate::handover::Cause;
 use crate::runtime::UiSender;
 use crate::runtime::{Handover, Message, ToolCall, Turn, UiEvent};
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -27,13 +28,15 @@ fn request(
 
 pub(super) async fn list_models(base_url: &str, key: Option<&str>) -> Result<Vec<String>> {
     let response = request(
-        &Client::new(),
+        &http::client()?,
         reqwest::Method::GET,
         format!("{base_url}/models"),
         key,
     )
+    .timeout(http::LOOKUP_TIMEOUT)
     .send()
-    .await?;
+    .await
+    .map_err(http::failed)?;
     let body: Value = ensure_success(response).await?.json().await?;
     let mut models: Vec<String> = body["data"]
         .as_array()
@@ -53,13 +56,15 @@ pub(super) async fn context_length(
     model: &str,
 ) -> Result<Option<usize>> {
     let response = request(
-        &Client::new(),
+        &http::client()?,
         reqwest::Method::GET,
         format!("{base_url}/models"),
         key,
     )
+    .timeout(http::LOOKUP_TIMEOUT)
     .send()
-    .await?;
+    .await
+    .map_err(http::failed)?;
     let body: Value = ensure_success(response).await?.json().await?;
     Ok(context_length_of(&body, model))
 }
@@ -141,6 +146,45 @@ fn messages(system: &str, history: &[Message]) -> Vec<Value> {
     result
 }
 
+/// コンテキストの超過か。接続先によって知らせ方が違うので、`code`・`type` の決まった値を先に見る。どちらも理由を
+/// 表さない接続先（vLLM・OpenRouter・DeepSeek など）だけ、文で見分ける。
+fn context_full(error: &Value) -> bool {
+    // `metadata.error_type` は OpenRouter（公式の文書の「Errors and Debugging」）。
+    let kinds = [
+        &error["code"],
+        &error["type"],
+        &error["metadata"]["error_type"],
+    ];
+    // `exceed_context_size_error` は llama.cpp のサーバー。
+    if kinds
+        .iter()
+        .any(|kind| **kind == "context_length_exceeded" || **kind == "exceed_context_size_error")
+    {
+        return true;
+    }
+    // 応答の途中の失敗では、`code` に HTTP の番号が載ることがある。
+    if let Some(status) = error["code"]
+        .as_u64()
+        .and_then(|code| u16::try_from(code).ok())
+        && super::cause_of_status(status) == Cause::Elsewhere
+    {
+        return false;
+    }
+    let says_nothing = |kind: &Value| match kind.as_str() {
+        None => true,
+        Some(kind) => ["", "400", "invalid_request_error", "BadRequestError"].contains(&kind),
+    };
+    if !kinds.into_iter().all(says_nothing) {
+        return false;
+    }
+    let text = error["message"]
+        .as_str()
+        .or_else(|| error.as_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    text.contains("maximum context length") || text.contains("exceeds the available context size")
+}
+
 #[derive(Default)]
 struct CallParts {
     id: String,
@@ -159,7 +203,7 @@ impl Accumulator {
     fn push(&mut self, event: &Value) -> Result<Option<String>> {
         let error = &event["error"];
         if let Some(message) = error["message"].as_str().or_else(|| error.as_str()) {
-            return Err(anyhow!(message.to_owned()));
+            return Err(super::failed_midway(error, context_full(error), message));
         }
         let delta = &event["choices"][0]["delta"];
         if let Some(calls) = delta["tool_calls"].as_array() {
@@ -223,15 +267,16 @@ pub(super) async fn stream(
         body["reasoning_effort"] = json!(effort);
     }
     let response = request(
-        &Client::new(),
+        &http::client()?,
         reqwest::Method::POST,
         format!("{base_url}/chat/completions"),
         key,
     )
     .json(&body)
     .send()
-    .await?;
-    let response = ensure_success(response).await?;
+    .await
+    .map_err(http::failed)?;
+    let response = ensure_accepted(response, context_full).await?;
     handover.accepted(history);
     let mut accumulator = Accumulator::default();
     let mut turn = parse(response, |event| {
@@ -380,6 +425,38 @@ mod tests {
             result[4],
             json!({"role":"assistant","content":"src があります。"})
         );
+    }
+
+    #[test]
+    fn 超過は_code_と_type_を先に見て_理由の無い接続先だけ文で見分ける() {
+        const FULL: &str = "This model's maximum context length is 8192 tokens.";
+        for error in [
+            json!({ "message": "x", "code": "context_length_exceeded" }),
+            json!({ "message": "x", "code": 400, "type": "exceed_context_size_error" }),
+            json!({ "message": "x", "code": 400,
+                "metadata": { "error_type": "context_length_exceeded" } }),
+            json!({ "message": FULL, "code": 400, "type": "BadRequestError" }),
+            json!({ "message": FULL, "code": "invalid_request_error", "type": "invalid_request_error" }),
+            json!(FULL),
+        ] {
+            assert!(context_full(&error), "{error}");
+        }
+        for error in [
+            json!({ "message": "bad reasoning_effort", "code": 400 }),
+            json!({ "message": FULL, "code": 429 }),
+            json!({ "message": FULL, "code": 400,
+                "metadata": { "error_type": "max_tokens_exceeded" } }),
+            json!({ "message": FULL, "code": "rate_limit_exceeded" }),
+            json!({ "message": FULL, "type": "authentication_error" }),
+            Value::Null,
+        ] {
+            assert!(!context_full(&error), "{error}");
+        }
+        // 応答の途中で届いた失敗でも、型で知らせる。
+        let event = json!({ "error": { "message": "x", "code": "context_length_exceeded" } });
+        let failed = Accumulator::default().push(&event).unwrap_err();
+        assert_eq!(crate::provider::cause_of(&failed), Cause::ContextFull);
+        assert_eq!(failed.to_string(), "x");
     }
 
     #[test]

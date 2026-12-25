@@ -126,7 +126,8 @@ impl TanacodeApp {
         let agent = &self.agents[index];
         let held = agent.holds_typed();
         !self.inbox_held_now(index)
-            && agent.inbox.iter().any(|delivery| match delivery.typed() {
+            // 渡している途中の依頼も、届く前に止めれば次の作業として始まる。
+            && agent.waiting().any(|delivery| match delivery.typed() {
                 Some(typed) => !held && typed.leaving.is_none(),
                 None => delivery.skill.is_none(),
             })

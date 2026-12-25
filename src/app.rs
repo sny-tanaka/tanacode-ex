@@ -1301,6 +1301,8 @@ struct Agent {
     handing: Option<crate::steer::Handing>,
     /// いまの作業に途中で届けてよい依頼の場所。無ければ、どの依頼も作業の後に届けます。
     steer_place: Option<crate::steer::Place>,
+    /// いまの作業を動かしている接続（ID と種類）とモデル。作業中に設定を変えても、動いている作業には効かない。
+    steer_on: Option<(String, ProviderKind, String)>,
     /// 途中で届ける依頼が待っているか（動いている Runtime と分け合う）。
     steer_waiting: crate::steer::Waiting,
     /// メンションで始めた依頼で、まだ投稿していない場所（チャンネルの ID と、メンションした投稿の ID）。
@@ -1356,13 +1358,14 @@ fn read_retry_wait(tries: u32) -> f64 {
 }
 
 /// 会話の中身を使わずに答えられる頼み（答えの口を持ち、会話の行にも履歴にも触れない）。会話を読めない間も先に答える。
+/// 途中の依頼が届いた知らせは会話に行を足すので、入らない。
 fn answers_without_conversation(event: &UiEvent) -> bool {
     matches!(
         event,
         UiEvent::React(_)
             | UiEvent::PostsRead(_)
             | UiEvent::Undelivered(..)
-            | UiEvent::Steer(_)
+            | UiEvent::Steer(crate::steer::News::Next(_) | crate::steer::News::Returned { .. })
             | UiEvent::Change(_)
             | UiEvent::Read(_)
             | UiEvent::Manage(_)
@@ -1526,6 +1529,7 @@ impl Agent {
             inbox: VecDeque::new(),
             handing: None,
             steer_place: None,
+            steer_on: None,
             steer_waiting: Default::default(),
             waiting_post: None,
             replies_as_post: false,
@@ -15896,6 +15900,7 @@ impl TanacodeApp {
         agent.origin_post = None;
         agent.origin_bundle.clear();
         agent.steer_place = steer_place;
+        agent.steer_on = Some((connection.id.clone(), kind, model.clone()));
         agent.limit_resume = None;
         agent.asked_human = false;
         agent.asked_login = false;

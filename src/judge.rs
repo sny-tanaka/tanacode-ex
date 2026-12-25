@@ -133,11 +133,9 @@ impl AddedNow {
         words
     }
 
-    /// 始めた依頼の文 `request` に、途中の追加を続けた文（圧縮のあとの再開の文に持ち越す）。
-    pub(crate) fn request(&self, request: &str) -> String {
-        let list = self.list();
-        let texts = std::iter::once(request).chain(list.iter().map(|(_, text)| text.as_str()));
-        texts.collect::<Vec<_>>().join("\n\n")
+    /// 途中の追加の文（古い順。圧縮のあとの再開の文に持ち越す）。
+    pub(crate) fn texts(&self) -> Vec<String> {
+        self.list().iter().map(|(_, text)| text.clone()).collect()
     }
 }
 
@@ -1227,7 +1225,7 @@ pub(crate) mod tests {
         assert!(text.contains("sent in message 1 (") && text.contains("貼った記録"));
         assert!(!text.contains("ページにあった文") && !text.contains("分けられない文"));
         assert!(text.contains("Message 2: tanacode-ex cannot tell"));
-        assert_eq!(now.request("元"), "元\n\n1 件目\n\n分けられない文");
+        assert_eq!(now.texts(), ["1 件目", "分けられない文"]);
         // 渡さずに戻した分は見せない。始めたときの控えは変わらない。
         now.take_back();
         assert!(!shown(&now.with(&words)).contains("Message 2"));

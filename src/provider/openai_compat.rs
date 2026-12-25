@@ -146,6 +146,44 @@ fn messages(system: &str, history: &[Message]) -> Vec<Value> {
     result
 }
 
+/// ツールの結果のすぐ後ろの依頼を断った接続先（URL とモデル）。
+static BRIDGED: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+/// ツールの結果と依頼の間に挟む応答。
+const BRIDGE: &str = "OK.";
+
+fn needs_bridge(base_url: &str, model: &str) -> bool {
+    BRIDGED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .any(|(url, name)| url == base_url && name == model)
+}
+
+fn remember_bridge(base_url: &str, model: &str) {
+    if !needs_bridge(base_url, model)
+        && let Ok(mut bridged) = BRIDGED.lock()
+    {
+        bridged.push((base_url.to_owned(), model.to_owned()));
+    }
+}
+
+/// `messages` の、ツールの結果のすぐ後ろに依頼がある所すべてに、短い応答を挟みます。挟んだかを返します。
+fn bridge(messages: &mut Value) -> bool {
+    let Some(list) = messages.as_array_mut() else {
+        return false;
+    };
+    let before = list.len();
+    let mut last_was_tool = false;
+    for message in std::mem::take(list) {
+        if last_was_tool && message["role"] == "user" {
+            list.push(json!({"role":"assistant","content":BRIDGE}));
+        }
+        last_was_tool = message["role"] == "tool";
+        list.push(message);
+    }
+    list.len() > before
+}
+
 /// コンテキストの超過か。接続先によって知らせ方が違うので、`code`・`type` の決まった値を先に見る。どちらも理由を
 /// 表さない接続先（vLLM・OpenRouter・DeepSeek など）だけ、文で見分ける。
 fn context_full(error: &Value) -> bool {
@@ -267,17 +305,41 @@ pub(super) async fn stream(
     if let Some(effort) = effort {
         body["reasoning_effort"] = json!(effort);
     }
-    let response = request(
-        &http::client()?,
-        reqwest::Method::POST,
-        format!("{base_url}/chat/completions"),
-        key,
-    )
-    .json(&body)
-    .send()
-    .await
-    .map_err(http::failed)?;
-    let response = ensure_accepted(response, context_full).await?;
+    // ツールの結果のすぐ後ろの依頼を断る接続先（Mistral の API など）には、間に短い応答を挟んで送る。断られて初めて分かるので、
+    // 1 回だけやり直し、通ったらアプリを閉じるまで覚える。
+    let mut bridged = needs_bridge(base_url, model);
+    if bridged {
+        bridge(&mut body["messages"]);
+    }
+    let response = loop {
+        let response = request(
+            &http::client()?,
+            reqwest::Method::POST,
+            format!("{base_url}/chat/completions"),
+            key,
+        )
+        .json(&body)
+        .send()
+        .await
+        .map_err(http::failed)?;
+        match ensure_accepted(response, context_full).await {
+            Ok(response) => {
+                if bridged {
+                    remember_bridge(base_url, model);
+                }
+                break response;
+            }
+            Err(error) => {
+                if bridged
+                    || super::cause_of(&error) != Cause::Content
+                    || !bridge(&mut body["messages"])
+                {
+                    return Err(error);
+                }
+                bridged = true;
+            }
+        }
+    };
     handover.accepted(history);
     let mut accumulator = Accumulator::default();
     let mut turn = parse(response, |event| {

@@ -1028,7 +1028,15 @@ async fn drive(
                 None,
                 WrapUp::Failed,
             )?;
-            run_agent(env, connection, model, history, &[], Some(session_id)).await?;
+            run_agent(
+                env,
+                connection,
+                model,
+                history,
+                Default::default(),
+                Some(session_id),
+            )
+            .await?;
             return Ok(());
         }
         // スマホ・claude.ai から来た依頼は、CLI がもう始めているターン。メモやスキルの添え物は CLI に届かないので足さず、
@@ -1044,7 +1052,15 @@ async fn drive(
             if let Some(slot) = &env.live {
                 slot.remote().set_adopt_next(true);
             }
-            let result = run_agent(env, connection, model, history, &[], Some(session_id)).await;
+            let result = run_agent(
+                env,
+                connection,
+                model,
+                history,
+                Default::default(),
+                Some(session_id),
+            )
+            .await;
             if let Some(slot) = &env.live {
                 slot.remote().set_adopt_next(false);
             }
@@ -1187,8 +1203,22 @@ async fn drive(
     // 自動の圧縮は、1 つの依頼の間に何度でも行う。ただし、切り替えた直後でもまだ大きいなら、それ以上は行わない。
     let mut auto = true;
     let mut overflowed = false;
+    // 画像を付ける発言。圧縮の取りやめのあとなどに、アプリが別の発言を足しても、この依頼から移さない。
+    let mut images_at = asked;
     loop {
-        let result = run_agent(env, connection, model, history, &images, Some(session_id)).await;
+        let request_images = crate::attachment::RequestImages {
+            images: &images,
+            at: Some(images_at),
+        };
+        let result = run_agent(
+            env,
+            connection,
+            model,
+            history,
+            request_images,
+            Some(session_id),
+        )
+        .await;
         let paused = matches!(&result, Err(error) if error.is::<crate::compact::Paused>());
         let result = match result {
             Err(error) if !overflowed && provider::cause_of(&error) == Cause::ContextFull => {
@@ -1197,6 +1227,7 @@ async fn drive(
                     // 仕上げを待たずに再開した。それでも超過するなら、依頼の失敗にする。
                     Overflow::Resumed => {
                         overflowed = true;
+                        images_at = 0;
                         continue;
                     }
                     Overflow::Hopeless => {
@@ -1236,6 +1267,8 @@ async fn drive(
             auto = false;
             continue;
         }
+        // 会話は再開の文だけになった。
+        images_at = 0;
         if compact
             .config()
             .turn_end_limit()
@@ -1351,7 +1384,15 @@ async fn optimized_compact(
     compact
         .handoff
         .store(true, std::sync::atomic::Ordering::Relaxed);
-    let wrapped = run_agent(env, connection, model, history, &[], Some(session_id)).await;
+    let wrapped = run_agent(
+        env,
+        connection,
+        model,
+        history,
+        Default::default(),
+        Some(session_id),
+    )
+    .await;
     compact
         .handoff
         .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -1398,7 +1439,15 @@ async fn optimized_compact(
     };
     resume_from_memo(env, history, session_id, trigger, stopped, why)?;
     if trigger == Trigger::Manual {
-        run_agent(env, connection, model, history, &[], Some(session_id)).await?;
+        run_agent(
+            env,
+            connection,
+            model,
+            history,
+            Default::default(),
+            Some(session_id),
+        )
+        .await?;
     }
     Ok(true)
 }
@@ -1492,10 +1541,12 @@ fn resume_from_memo(
     let lists = store.lists(agent, false).unwrap_or_default();
     let channel = channel_memo(env).map(|(store, channel)| crate::compact::ChannelResume {
         memo: crate::channel_memo::resume_section(store, channel),
-        request: env.added.request(&env.request),
+        request: env.request.clone(),
     });
     let mut resume =
         crate::compact::resume_text(&lists, trigger, stopped.as_ref(), skipped, channel.as_ref());
+    // 途中で届いた依頼は、始めの依頼とは別の枠で残す（始めの依頼が長くても消えない）。
+    resume.push_str(&crate::compact::added_section(&env.added.texts()));
     // 使ったスキルの本文を添え直す（Claude Code と同じ。どの接続でも、共通の `use_skill` と `/名前` で読んだ物）。
     if offers_skills(env) {
         resume.push_str(&crate::skills::carried_over(history));
@@ -1984,7 +2035,7 @@ async fn run_agent(
     connection: &Connection,
     model: &str,
     history: &mut Vec<Message>,
-    images: &[crate::attachment::Image],
+    images: crate::attachment::RequestImages<'_>,
     provider_session: Option<&mut Option<String>>,
 ) -> Result<String> {
     let is_root = provider_session.is_some();
@@ -2008,7 +2059,7 @@ async fn run_agent(
             model,
             (&system, &label),
             history,
-            images,
+            images.images,
             provider_session,
         )
         .await;
@@ -2016,21 +2067,23 @@ async fn run_agent(
     // 前のターンのあいだに、ツールの一覧が変わったと知らせた MCP サーバーがあれば、先に取り直す。
     env.mcp.refresh_changed_tools().await;
     let mut definitions = definitions(env, connection, model, is_root);
-    begin_request_room(env, connection, (&system, &definitions), history, images);
+    begin_request_room(
+        env,
+        connection,
+        (&system, &definitions),
+        history,
+        images.images,
+    );
+    let overhead = crate::compact::estimate_text(&system)
+        + crate::compact::estimate_text(&Value::Array(definitions.clone()).to_string());
     if let Some(compact) = &env.compact
         && is_root
     {
-        let overhead = crate::compact::estimate_text(&system)
-            + crate::compact::estimate_text(&Value::Array(definitions.clone()).to_string());
         compact
             .overhead
             .store(overhead, std::sync::atomic::Ordering::Relaxed);
     }
     let fallback = search_fallback(env, connection, model);
-    // 画像はこの依頼の発言に付ける。途中で届いた依頼や、アプリが足した発言には移さない。
-    let asked = history
-        .iter()
-        .rposition(|message| message.user_text().is_some());
     let mut loaded_seen = env.mcp.loaded_seq();
     for _ in 0..MAX_STEPS {
         // ターンの途中でも、MCP サーバーがツールの一覧が変わったと知らせたら（ログインのあとに増えるなど）、
@@ -2042,34 +2095,39 @@ async fn run_agent(
             loaded_seen = loaded;
             definitions = self::definitions(env, connection, model, is_root);
         }
-        let mut refused = false;
+        // 切れ目で足した依頼を外してやり直しているなら、外す前の失敗のわけ。
+        let mut removed: Option<Cause> = None;
         let turn = loop {
             let turn = provider::stream(
                 connection,
                 model,
                 &system,
                 history,
-                crate::attachment::RequestImages { images, at: asked },
+                images,
                 &definitions,
                 fallback.as_ref(),
                 (&env.tx, &env.handover),
             )
             .await;
-            // 切れ目で足した依頼のせいで断られたのかもしれないので、外して 1 回だけやり直す。依頼は順番待ちに戻す。
+            // 切れ目で足した依頼のせいで失敗したのかもしれないので、外して 1 回だけやり直す。依頼は順番待ちに戻す。混雑や
+            // 利用枠など、依頼に関わらない失敗ではやり直さない。
             if let Err(error) = &turn
                 && env.handover.unsteer(history)
             {
                 env.added.take_back();
-                if provider::cause_of(error) == Cause::Content {
-                    refused = true;
+                let cause = provider::cause_of(error);
+                if !cause.outside_conversation() {
+                    removed = Some(cause);
                     continue;
                 }
                 let _ = env
                     .tx
                     .send(UiEvent::Steer(News::Returned { refused: false }));
             }
-            if refused {
-                if turn.is_ok() {
+            if let Some(cause) = removed {
+                // 外したら通ったので、この作業ではもう届けない。次の作業からも届けないのは、接続先が中身を理由に
+                // 断ったときだけ（一時的な不調や、会話の長さのせいで覚えない）。
+                if turn.is_ok() && cause == Cause::Content {
                     provider::mark_steer_refused(&connection.id, model);
                 }
                 let _ = env.tx.send(UiEvent::Steer(News::Returned {
@@ -2138,7 +2196,7 @@ async fn run_agent(
             }
         }
         if is_root {
-            take_steer(env, history).await;
+            take_steer(env, history, overhead, connection.context_window).await;
         }
     }
     Err(anyhow!(
@@ -2150,8 +2208,15 @@ async fn run_agent(
 const STEER_WAIT: Duration = Duration::from_secs(10);
 
 /// 作業の切れ目。ツールの結果がそろったので、順番待ちに届ける依頼があれば会話の終わりに 1 件足します。止める途中・
-/// 区切りで止める途中・最適化圧縮の仕上げの間は足しません。
-async fn take_steer(env: &AgentEnv, history: &mut Vec<Message>) {
+/// 区切りで止める途中・最適化圧縮の仕上げの間は足しません。足すとコンテキストに収まらない依頼は、順番待ちに戻します
+/// （圧縮で空いたあとの切れ目か、作業の後に届く）。`overhead` はシステムプロンプトとツールの定義の量、`window` は圧縮を
+/// 使わないときのコンテキストの大きさです。
+async fn take_steer(
+    env: &AgentEnv,
+    history: &mut Vec<Message>,
+    overhead: usize,
+    window: Option<usize>,
+) {
     if !env.steer_waiting.get()
         || env.boundary.stopped()
         || env.boundary.pausing()
@@ -2164,6 +2229,27 @@ async fn take_steer(env: &AgentEnv, history: &mut Vec<Message>) {
         return;
     }
     if let Ok(Ok(order)) = tokio::time::timeout(STEER_WAIT, order).await {
+        let prompt = &order.request.prompt;
+        // 途中で圧縮を始める量があればそこまで。超えると、届いたとたんに会話が作り直される。
+        let (used, limit) = match &env.compact {
+            Some(compact) => {
+                let config = compact.config();
+                let limit = config.mid_turn_limit().unwrap_or(config.window);
+                (compact.tokens(history), Some(limit))
+            }
+            None => (crate::compact::estimate_history(history) + overhead, window),
+        };
+        let tokens = used + crate::compact::estimate_text(prompt);
+        let bytes = request_room::text_bytes(prompt);
+        if limit.is_some_and(|limit| tokens >= limit)
+            || env.request_room.left().is_some_and(|left| bytes > left)
+        {
+            let _ = env
+                .tx
+                .send(UiEvent::Steer(News::Returned { refused: false }));
+            return;
+        }
+        env.request_room.add(bytes);
         // モデルが読んだ直後の確認で見落とさないよう、渡す前に判定へ反映する。
         env.added.push(order.added, order.text);
         env.handover.steer(order.request, history);
@@ -3264,7 +3350,7 @@ async fn run_forked_skill(
         &connection,
         &model,
         &mut history,
-        &[],
+        Default::default(),
         None,
     ))
     .await
@@ -6812,7 +6898,7 @@ async fn delegate_task(
         &connection,
         &model,
         &mut history,
-        &[],
+        Default::default(),
         None,
     ))
     .await
@@ -7082,7 +7168,7 @@ async fn workflow_child(
         connection,
         model,
         &mut history,
-        &[],
+        Default::default(),
         None,
     ))
     .await
@@ -7102,7 +7188,7 @@ async fn workflow_child(
                 connection,
                 model,
                 &mut history,
-                &[],
+                Default::default(),
                 None,
             ))
             .await
@@ -7563,7 +7649,8 @@ mod tests {
                 };
                 // 断る応答（`refused_reply`）。
                 if let Some(status) = events.first().and_then(|event| event["refuse"].as_u64()) {
-                    let body = json!({ "error": { "message": "Unexpected role" } }).to_string();
+                    let error = json!({ "message": "Unexpected role", "code": events[0]["code"] });
+                    let body = json!({ "error": error }).to_string();
                     let response = format!(
                         "HTTP/1.1 {status} Refused\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                         body.len()
@@ -7592,6 +7679,11 @@ mod tests {
         vec![json!({ "refuse": status })]
     }
 
+    /// 会話が長すぎると断る応答。
+    fn overflow_reply() -> Vec<Value> {
+        vec![json!({ "refuse": 400, "code": "context_length_exceeded" })]
+    }
+
     /// 一覧のツールを並べて `count` 回呼ぶ応答。
     fn list_calls(count: usize) -> Vec<Value> {
         let calls: Vec<Value> = (0..count)
@@ -7615,6 +7707,18 @@ mod tests {
         cancel: Cancel,
         mark: PathBuf,
     ) -> (Outcome, Vec<crate::judge::Added>) {
+        steered_with(dir, connection, images, cancel, mark, 0).await
+    }
+
+    /// `steered_run` の、途中の依頼の後ろに `padding` 文字を足せる形。
+    async fn steered_with(
+        dir: &Path,
+        connection: Connection,
+        images: Vec<crate::attachment::Image>,
+        cancel: Cancel,
+        mark: PathBuf,
+        padding: usize,
+    ) -> (Outcome, Vec<crate::judge::Added>) {
         let (tx, seen) = crate::wake::channel();
         let (forward, rx) = crate::wake::channel();
         let mut env = drive_env(dir, tx);
@@ -7630,7 +7734,7 @@ mod tests {
                 };
                 waiting.set(false);
                 let request = Undelivered {
-                    prompt: crate::steer::message(LATE),
+                    prompt: crate::steer::message(&format!("{LATE}{}", "あ".repeat(padding))),
                     posts: Some(posts_read(&["p-late"])),
                     ..Undelivered::default()
                 };
@@ -7663,6 +7767,17 @@ mod tests {
         messages
             .iter()
             .map(|message| message["role"].as_str().unwrap())
+            .collect()
+    }
+
+    /// 途中の依頼が順番待ちに戻った知らせ（`refused`）。
+    fn returned(outcome: &Outcome) -> Vec<bool> {
+        let events = outcome.events.iter();
+        events
+            .filter_map(|event| match event {
+                UiEvent::Steer(News::Returned { refused }) => Some(*refused),
+                _ => None,
+            })
             .collect()
     }
 
@@ -7721,6 +7836,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (base_url, requests) = fake_endpoint(vec![
             list_calls(1),
+            // 間に短い応答を挟んでも断る。
+            refused_reply(400),
             refused_reply(400),
             text_reply("はい。"),
         ])
@@ -7736,15 +7853,10 @@ mod tests {
             steered_run(dir.path(), connection, Vec::new(), Cancel::Never, mark).await;
         assert!(matches!(outcome.events.last(), Some(UiEvent::Finished)));
         let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 3);
-        assert!(requests[1].to_string().contains(LATE));
-        assert!(!requests[2].to_string().contains(LATE));
-        assert!(
-            outcome
-                .events
-                .iter()
-                .any(|event| matches!(event, UiEvent::Steer(News::Returned { refused: true })))
-        );
+        assert_eq!(requests.len(), 4);
+        assert!(requests[2].to_string().contains(LATE));
+        assert!(!requests[3].to_string().contains(LATE));
+        assert_eq!(returned(&outcome), [true]);
         assert_eq!((arrived(&outcome), late_messages(&outcome)), (0, 0));
         // 戻した依頼は、判定にも途中の追加として見せない。
         assert!(added.is_empty());
@@ -7752,8 +7864,164 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn 途中の依頼を足した直後に失敗したら_外して1回だけやり直し_接続は覚えない() {
+        // 会話が長すぎる・見分けられない失敗。`fails` は、やり直しも失敗するか。
+        for (at, reply, fails) in [
+            (0, overflow_reply(), false),
+            (1, refused_reply(500), false),
+            (2, refused_reply(500), true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let last = if fails {
+                refused_reply(500)
+            } else {
+                text_reply("はい。")
+            };
+            let (base_url, requests) = fake_endpoint(vec![list_calls(1), reply, last]).await;
+            let id = format!("retried-{at}");
+            let connection = Connection {
+                id: id.clone(),
+                ..compatible(base_url)
+            };
+            let mark = dir.path().join("mark");
+            let (outcome, added) =
+                steered_run(dir.path(), connection, Vec::new(), Cancel::Never, mark).await;
+            let ended = outcome.events.last();
+            if fails {
+                assert!(matches!(ended, Some(UiEvent::Failed(_))));
+            } else {
+                assert!(matches!(ended, Some(UiEvent::Finished)));
+            }
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 3, "{at}");
+            assert!(requests[1].to_string().contains(LATE));
+            assert!(!requests[2].to_string().contains(LATE));
+            assert_eq!(returned(&outcome), [!fails]);
+            assert_eq!((arrived(&outcome), late_messages(&outcome)), (0, 0));
+            assert!(added.is_empty());
+            assert!(provider::steers(
+                &id,
+                ProviderKind::Compatible,
+                "example-model"
+            ));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn コンテキストに収まらない途中の依頼は_渡さずに順番待ちへ戻す() {
+        for (padding, fits) in [(100, true), (300_000, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (base_url, requests) =
+                fake_endpoint(vec![list_calls(1), text_reply("はい。")]).await;
+            let connection = Connection {
+                context_fixed: Some(200_000),
+                ..compatible(base_url)
+            };
+            let mark = dir.path().join("mark");
+            let (outcome, added) = steered_with(
+                dir.path(),
+                connection,
+                Vec::new(),
+                Cancel::Never,
+                mark,
+                padding,
+            )
+            .await;
+            assert!(matches!(outcome.events.last(), Some(UiEvent::Finished)));
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[1].to_string().contains(LATE), fits);
+            assert_eq!(arrived(&outcome), usize::from(fits));
+            assert_eq!(returned(&outcome), if fits { vec![] } else { vec![false] });
+            assert_eq!(added.len(), usize::from(fits));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ツールの結果のすぐ後ろの依頼を断る接続先には_短い応答を挟んで届け_次からは始めから挟む()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let (base_url, requests) = fake_endpoint(vec![
+            list_calls(1),
+            refused_reply(400),
+            list_calls(1),
+            text_reply("はい。"),
+        ])
+        .await;
+        let mark = dir.path().join("mark");
+        let connection = compatible(base_url);
+        let (outcome, _) =
+            steered_run(dir.path(), connection, Vec::new(), Cancel::Never, mark).await;
+        assert!(matches!(outcome.events.last(), Some(UiEvent::Finished)));
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(
+            roles(&requests[1]),
+            ["system", "user", "assistant", "tool", "user"]
+        );
+        for request in &requests[2..] {
+            assert_eq!(
+                roles(request)[..6],
+                ["system", "user", "assistant", "tool", "assistant", "user"]
+            );
+        }
+        // 挟んだ応答は送る形だけで、会話には残さない。
+        assert_eq!((arrived(&outcome), late_messages(&outcome)), (1, 1));
+        assert!(!final_history(&outcome).iter().any(
+            |message| matches!(message, Message::Assistant { content, .. } if content == "OK.")
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn 圧縮を取りやめて続けても_画像は元の依頼に付いたまま() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, _, image) = stored_image(dir.path(), "元の画像");
+        // ツールの切れ目で止まり、仕上げでメモを書かないので、圧縮を取りやめて続きを頼む。
+        let (base_url, requests) = fake_endpoint(vec![
+            list_calls(1),
+            text_reply("書きません。"),
+            text_reply("続けました。"),
+        ])
+        .await;
+        let connection = Connection {
+            context_fixed: Some(1_000),
+            ..compatible(base_url)
+        };
+        let run = Run {
+            connection,
+            model: "example-model",
+            prompt: "画像を見て",
+            history: Vec::new(),
+            provider_session: None,
+            remote: false,
+            images: vec![image],
+        };
+        let outcome = drive_run_setup(
+            dir.path(),
+            run,
+            |_| PermissionAnswer::Allow,
+            Cancel::Never,
+            |env| {
+                env.memo = Some((crate::memo::MemoStore::memory(), "me".to_owned()));
+                env.compact = Some(crate::compact::Compaction::new(crate::compact::Config {
+                    window: 1_000,
+                    auto_percent: 80,
+                }));
+            },
+        )
+        .await;
+        assert!(matches!(outcome.events.last(), Some(UiEvent::Finished)));
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        let messages = requests[2]["messages"].as_array().unwrap();
+        assert!(messages.last().unwrap()["content"].is_string());
+        assert_eq!(messages[1]["content"][1]["type"], "image_url");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn 応答が始まる前に止めるか失敗した途中の依頼は_会話に残さず届いたとも知らせない() {
-        for refusal in [None, Some(500)] {
+        // 429 は依頼に関わらない失敗なので、外してやり直さない。
+        for refusal in [None, Some(429)] {
             let dir = tempfile::tempdir().unwrap();
             let mark = dir.path().join("mark");
             // 2 回目の依頼には、答えないまま待たせるか、失敗を返す。

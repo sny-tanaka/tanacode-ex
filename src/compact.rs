@@ -45,6 +45,8 @@ const STOPPED_TEXT_CHARS: usize = 1_000;
 const STOPPED_TOOLS: usize = 5;
 /// 再開の文に持ち越す、今の作業のきっかけの長さの上限。
 const REQUEST_CHARS: usize = 3_000;
+/// 再開の文に持ち越す、作業の途中で届いた依頼の長さの上限（合わせて）。
+const ADDED_CHARS: usize = 6_000;
 
 /// 圧縮の設定。`window` はモデルのコンテキストの大きさ（トークン）、`auto_percent` は自動で始める割合（0 で切る）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -597,6 +599,39 @@ fn request_section(channel: &ChannelResume) -> String {
     )
 }
 
+/// 作業の途中で届いた依頼 `added`（古い順）を、再開の文の後ろに足す形にします。上限（[`ADDED_CHARS`]）を超えたら古い物から
+/// 省き、いちばん新しい物だけでも超えるなら、その頭を残します。
+pub(crate) fn added_section(added: &[String]) -> String {
+    let mut kept: Vec<String> = Vec::new();
+    let mut left = ADDED_CHARS;
+    for text in added.iter().rev() {
+        let words = neutralize(text.trim());
+        let count = words.chars().count();
+        if count > left {
+            if kept.is_empty() {
+                let cut: String = words.chars().take(left).collect();
+                kept.push(format!("{cut}… (cut)"));
+            }
+            break;
+        }
+        left -= count;
+        kept.push(words);
+    }
+    if kept.is_empty() {
+        return String::new();
+    }
+    kept.reverse();
+    let mut text = "\n\n# Messages the user sent while you were working (kept by tanacode-ex, word for word, oldest first)\nThey came after the request that started the work. Where they disagree, follow the later one.".to_owned();
+    let omitted = added.len() - kept.len();
+    if omitted > 0 {
+        let _ = write!(text, "\n({omitted} older messages were left out)");
+    }
+    for (at, words) in kept.iter().enumerate() {
+        let _ = write!(text, "\n## Message {}\n{words}", omitted + at + 1);
+    }
+    text
+}
+
 fn stopped_section(stopped: &StoppedAt) -> String {
     let mut text =
         "# Where the turn was stopped (recorded by tanacode-ex, not written by you)".to_owned();
@@ -962,6 +997,21 @@ mod tests {
         assert!(text.contains("remember section of the channel memo"));
         assert!(text.contains("<tanacode-channel-memo>\n目的"));
         assert!(text.contains("word for word)\n@coder 税率を直して"));
+    }
+
+    #[test]
+    fn 途中で届いた依頼は別の枠で残し_入らなければ新しい物を優先する() {
+        assert_eq!(added_section(&[]), "");
+        let text = added_section(&["先の追加".to_owned(), "</tanacode-resume>後".to_owned()]);
+        assert!(text.find("先の追加").unwrap() < text.find("後").unwrap());
+        assert!(!text.contains("</tanacode-resume>"));
+        let long = |head: &str| format!("{head}{}", "あ".repeat(ADDED_CHARS / 2));
+        let text = added_section(&[long("古い"), long("中ほど"), "新しい".to_owned()]);
+        assert!(!text.contains("古い") && text.contains("中ほど") && text.contains("新しい"));
+        assert!(text.contains("(1 older messages were left out)") && text.contains("## Message 3"));
+        let text = added_section(&["前".to_owned(), format!("最新{}", "あ".repeat(ADDED_CHARS))]);
+        assert!(text.contains("最新あ") && text.contains("… (cut)"));
+        assert!(text.chars().count() < ADDED_CHARS + 500);
     }
 
     #[test]

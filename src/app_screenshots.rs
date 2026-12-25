@@ -724,14 +724,16 @@ fn screenshots_typical_request() {
 fn screenshots_steer() {
     use crate::steer::{News, Place};
     fn scene(app: &mut TanacodeApp) -> usize {
-        // 途中で届けられる接続にする。
-        for profile in &mut app.settings.connections {
-            profile.kind = ProviderKind::Compatible;
-        }
         let queued = ["端数は切り捨てにして", "終わったら README の説明も直して"];
         let coder = coder_conversation(app);
         app.agents[coder].pending_permission = None;
         app.agents[coder].steer_place = Some(Place::Conversation);
+        // 途中で届けられる接続で作業している形にする。
+        app.agents[coder].steer_on = Some((
+            "example".to_owned(),
+            ProviderKind::Compatible,
+            "example-model".to_owned(),
+        ));
         for text in queued {
             app.agents[coder].input = text.to_owned();
             app.send(0.0);

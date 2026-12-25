@@ -3261,12 +3261,12 @@ pub(super) fn event_row(ui: &mut Ui, row: &EventRow) {
         };
         job.append(part, 0.0, format(TextRole::Body, part_color));
     }
+    // 文の後ろに続ける形と、次の行に置く形。
+    let mut below = job.clone();
     if let Some(time) = &row.time {
-        job.append(
-            time,
-            tokens::SP_8,
-            format(TextRole::Caption, theme::TEXT_SECONDARY),
-        );
+        let format = format(TextRole::Caption, theme::TEXT_SECONDARY);
+        job.append(time, tokens::SP_8, format.clone());
+        below.append(&format!("\n{time}"), 0.0, format);
     }
     let (left, slot) = if row.indent {
         // 投稿の行と同じく、アバターの列（36）の真ん中に印を置き、本文の位置（左 64）から字を始める。
@@ -3302,7 +3302,15 @@ pub(super) fn event_row(ui: &mut Ui, row: &EventRow) {
                     ui.add_space(tokens::SP_4);
                     match row.fold {
                         None => {
-                            job.wrap.max_width = ui.available_width();
+                            // 後ろの説明が同じ行に入りきらないなら、途中で折り返さず丸ごと次の行に置く。
+                            let width = ui.available_width();
+                            let one_line = ui.painter().layout_job(job.clone()).size().x;
+                            let mut job = if row.time.is_some() && one_line > width {
+                                below
+                            } else {
+                                job
+                            };
+                            job.wrap.max_width = width;
                             ui.add(Prose::new(job));
                         }
                         Some(open) => {
@@ -6470,6 +6478,24 @@ mod tests {
             let key = tool_title_key(name).unwrap();
             assert_ne!(ja.t(key), key);
             assert_ne!(en.t(key), key);
+        }
+    }
+
+    #[test]
+    fn 出来事の行の説明は_同じ行に入らなければ丸ごと次の行に置く() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        for (width, gap) in [(200.0, "\n"), (600.0, "")] {
+            let harness = Harness::builder()
+                .with_size(Vec2::new(width, 120.0))
+                .with_context_setup(theme::apply)
+                .build_ui(|ui| {
+                    let l = L10n::load(true);
+                    let note = Some("現在の作業の切れ目で届きます".to_owned());
+                    let mut row = ChannelEvent::Queued { name: "@coder" }.row(&l, note);
+                    row.indent = false;
+                    event_row(ui, &row);
+                });
+            harness.get_by_label_contains(&format!("待ちです{gap}現在の作業の切れ目で届きます"));
         }
     }
 }

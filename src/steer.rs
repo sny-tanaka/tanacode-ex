@@ -80,7 +80,7 @@ pub(crate) fn place(
         })
 }
 
-/// 始めるときの処理（スキル・MCP の prompt と resource・画像の読み込み・アップデートの待ち）が要らない依頼か。
+/// 始めるときの処理（スキル・MCP の prompt と resource・画像の読み込み・アップデートの待ち）が不要な依頼か。
 fn plain(delivery: &Delivery) -> bool {
     delivery.images.is_empty()
         && delivery.skill.is_none()

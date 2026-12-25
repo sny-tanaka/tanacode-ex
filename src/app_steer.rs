@@ -70,8 +70,8 @@ impl TanacodeApp {
                 && !self.update_holds()
                 && !agent.inbox.is_empty()
         })?;
-        let (profile, model) = self.agent_connection(index)?;
-        if !crate::provider::steers(&profile.id, profile.kind, &model) {
+        let (connection, kind, model) = agent.steer_on.as_ref()?;
+        if !crate::provider::steers(connection, *kind, model) {
             return None;
         }
         steer::pick(

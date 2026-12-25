@@ -13,10 +13,16 @@ fn work(app: &mut TanacodeApp, post: &str) {
     agent.run_started = Some(0.0);
     agent.cancel = Some(runtime::cancel_pair().0);
     agent.origin_post = Some((channel.clone(), post.to_owned()));
+    agent.steer_on = Some(running(ProviderKind::Compatible));
     agent.steer_place = Some(Place::Thread {
         channel,
         root: post.to_owned(),
     });
+}
+
+/// `kind` の接続で動いている作業。
+fn running(kind: ProviderKind) -> (String, ProviderKind, String) {
+    ("running".to_owned(), kind, "example-model".to_owned())
 }
 
 fn reply(app: &mut TanacodeApp, root: &str, text: &str) -> String {
@@ -83,6 +89,11 @@ fn 届くまで順番待ちに残って保存され_届いたら会話に出て_
 
     // 次の切れ目で、会話の入力欄から送った依頼を渡す。渡している間は、Mac でもスマホでも取り消せない。
     assert!(next(&mut app).is_some());
+    app.agents[1]
+        .inbox
+        .retain(|delivery| delivery.post != elsewhere);
+    // ほかに待つ依頼が無くても、渡している途中の依頼は、止めれば次に始まる。
+    assert!(app.next_waits(1));
     app.cancel_queued(1, &id);
     let taken = crate::remote_app::QueueAction::Take {
         id: id.clone(),
@@ -95,11 +106,13 @@ fn 届くまで順番待ちに残って保存され_届いたら会話に出て_
     assert_eq!(app.queue_for_phone(1)["queue"], serde_json::Value::Null);
     assert_eq!(app.agents[1].user_words.added.len(), 2);
 
-    // 別のスレッドの依頼だけは、作業の後まで残る。
+    assert!(!app.next_waits(1));
+    // 別のスレッドの依頼は渡さない。
+    let elsewhere = reply(&mut app, &second, "@a もう 1 件");
     assert!(next(&mut app).is_none());
-    assert_eq!(app.agents[1].inbox.len(), 1);
     assert_eq!(app.agents[1].inbox[0].post, elsewhere);
-    assert_eq!(app.channels[0].posts.len(), posts);
+    // 増えた投稿は、いま人が書いた 1 件だけ。
+    assert_eq!(app.channels[0].posts.len(), posts + 1);
     let after = (
         app.notices.len(),
         app.os_notices.len(),
@@ -208,6 +221,35 @@ fn スレッドの参加者に届く返信は_同じスレッドの物だけを1
 }
 
 #[test]
+fn 作業中に設定の接続を変えても_動いている作業の接続で決める() {
+    let (mut app, [first, _], _dir) = app();
+    reply(&mut app, &first, "@a 直して");
+    let on = app.agents[1].steer_on.clone().unwrap();
+    assert_eq!(
+        (on.0.as_str(), on.1),
+        ("compatible", ProviderKind::Compatible)
+    );
+    app.agents[1].inbox.push_back(typed("追加"));
+    for profile in &mut app.settings.connections {
+        profile.kind = ProviderKind::Claude;
+    }
+    assert!(next(&mut app).is_some());
+}
+
+#[test]
+fn 会話を読めない間に届いた知らせは_会話に行を足すので先に処理しない() {
+    let (answer, _order) = tokio::sync::oneshot::channel();
+    assert!(answers_without_conversation(&UiEvent::Steer(News::Next(
+        answer
+    ))));
+    let returned = News::Returned { refused: false };
+    assert!(answers_without_conversation(&UiEvent::Steer(returned)));
+    assert!(!answers_without_conversation(&UiEvent::Steer(
+        News::Arrived
+    )));
+}
+
+#[test]
 fn 途中で届けられる接続のときだけ_切れ目で届くと出す() {
     let (mut app, [first, second], _dir) = app();
     work(&mut app, &first);
@@ -221,9 +263,7 @@ fn 途中で届けられる接続のときだけ_切れ目で届くと出す() {
     assert_eq!(app.queue_note(1, &first), Some("queue_note_step"));
     assert_eq!(app.queue_note(1, &second), Some("queue_note_busy"));
     for kind in [ProviderKind::Claude, ProviderKind::Codex] {
-        for profile in &mut app.settings.connections {
-            profile.kind = kind;
-        }
+        app.agents[1].steer_on = Some(running(kind));
         assert_eq!(app.queue_note(1, &first), Some("queue_note_busy"));
         assert!(next(&mut app).is_none());
         app.agents[1].inbox.push_front(typed("追加"));

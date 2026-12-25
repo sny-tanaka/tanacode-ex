@@ -1869,7 +1869,7 @@ impl Db {
                             .collect::<Vec<_>>()
                     )
                     .to_string(),
-                    json!(item.quiet).to_string(),
+                    end_marks(&item.quiet),
                     channel::reactions_to_value(&item.reactions).to_string(),
                     item.edited_at.map(|at| at as i64),
                     item.deleted_at.map(|at| at as i64),
@@ -2627,7 +2627,7 @@ impl Db {
                         .collect::<Vec<_>>()
                 )
                 .to_string(),
-                json!(post.quiet).to_string(),
+                end_marks(&post.quiet),
                 channel::reactions_to_value(&post.reactions).to_string(),
                 post.edited_at.map(|at| at as i64),
                 post.deleted_at.map(|at| at as i64),
@@ -3650,6 +3650,14 @@ fn author_column(member: &Member) -> Option<&str> {
     }
 }
 
+fn end_marks(marks: &[channel::EndMark]) -> String {
+    marks
+        .iter()
+        .map(channel::EndMark::to_value)
+        .collect::<Value>()
+        .to_string()
+}
+
 fn post_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Post> {
     let json = |index: usize| -> rusqlite::Result<Value> {
         let text: String = row.get(index)?;
@@ -3664,11 +3672,7 @@ fn post_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Post> {
         text: row.get(3)?,
         created_at: row.get::<_, i64>(4)? as u64,
         mentions: store::list(&json(5)?, channel::member_from_value),
-        quiet: store::list(&json(6)?, |id| {
-            id.as_str()
-                .filter(|id| store::valid_id(id))
-                .map(str::to_owned)
-        }),
+        quiet: store::list(&json(6)?, channel::EndMark::from_value),
         reactions: channel::reactions_from_value(&json(7)?),
         edited_at: row.get::<_, Option<i64>>(8)?.map(|at| at as u64),
         deleted_at: row.get::<_, Option<i64>>(9)?.map(|at| at as u64),

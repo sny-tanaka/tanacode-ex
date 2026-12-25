@@ -6,7 +6,8 @@
 //!   終わりの時間を付けられ、時間が来たらアクティブに戻ります。
 //! - 離席: 聞かずに決めて記録し、取り消せない操作や外に出る操作はチャンネルのメモの「あなたに頼むこと」に回します。OS の通知を止めます。
 //!
-//! アクティブに戻ると、その間に動いたエージェントに、決めたことと保留したことを報告させます（`app.rs`）。
+//! アクティブに戻ると、チャンネルでは概要の「あなたへの依頼」に増えた物を 1 回知らせ、チャンネルに入っていない
+//! エージェントには、決めたことと保留したことを報告させます（`app.rs`）。
 //! 確認と質問のカードは時間で取り下げず、戻ってから答えられるように残します。
 //! ステータスは保存しません（起動し直したら、アクティブから始める）。
 
@@ -146,7 +147,7 @@ impl Presence {
                 name(status)
             )),
             None => ToolResult::ok(
-                "The user's status is now active. tanacode-ex asks each agent that worked while they were busy or away to report.",
+                "The user's status is now active. tanacode-ex tells them what was added to the for_user section of each channel memo meanwhile, and asks each agent outside a channel that worked meanwhile to report.",
             ),
         }
     }
@@ -196,7 +197,7 @@ pub(crate) fn question_pending() -> String {
 pub(crate) fn definition() -> Value {
     json!({"type":"function","function":{
         "name": TOOL,
-        "description": "Change the user's status, only when the user asks you to. \"busy\": they want few interruptions (you decide small things yourself and record them). \"away\": they are leaving and want you to keep working without them (for example \"I'm going to bed, carry on\"). \"active\": they are back (for example \"good morning\" or \"I'm back\"); then every agent that worked meanwhile reports what it decided and put on hold. A message from the user alone does not change it. The user can also change it from their own icon at the bottom left.",
+        "description": "Change the user's status, only when the user asks you to. \"busy\": they want few interruptions (you decide small things yourself and record them). \"away\": they are leaving and want you to keep working without them (for example \"I'm going to bed, carry on\"). \"active\": they are back (for example \"good morning\" or \"I'm back\"); then the user is told what was added to the for_user section of each channel memo meanwhile, and every agent outside a channel that worked meanwhile reports what it decided and put on hold. A message from the user alone does not change it. The user can also change it from their own icon at the bottom left.",
         "parameters":{"type":"object","properties":{
             "status":{"type":"string","enum":["active","busy","away"]},
             "minutes":{"type":"integer","description":"For busy: how many minutes until it goes back to active. Leave it out for no end."}

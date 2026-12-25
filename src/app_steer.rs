@@ -74,12 +74,14 @@ impl TanacodeApp {
         if !crate::provider::steers(connection, *kind, model) {
             return None;
         }
-        steer::pick(
+        let position = steer::pick(
             work,
             &agent.inbox,
             |delivery| Writer::of(&self.delivery_task(delivery)),
             |channel, post| self.steer_root(channel, post),
-        )
+        )?;
+        // 収まらなかった依頼が先頭にある間は、後ろの依頼も追い越さないよう待つ。
+        (agent.inbox.get(position) != agent.steer_too_long.as_ref()).then_some(position)
     }
 
     /// 1 対 1 の会話の順番待ち（`root` があれば、そのスレッドの順番待ち）の先頭が、次の切れ目で届くか。
@@ -117,6 +119,12 @@ impl TanacodeApp {
         match news {
             News::Next(answer) => self.hand_over(index, answer),
             News::Arrived => self.steer_arrived(index),
+            News::TooLong => {
+                let agent = &mut self.agents[index];
+                agent.steer_too_long = agent.handing.as_ref().map(|held| held.delivery.clone());
+                agent.take_back_handing();
+                self.save_agent(index);
+            }
             News::Returned { refused } => {
                 let agent = &mut self.agents[index];
                 agent.take_back_handing();

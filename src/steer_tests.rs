@@ -147,6 +147,39 @@ fn 届かなかった依頼は元の位置に戻り_断った接続では作業�
 }
 
 #[test]
+fn 収まらなかった依頼は_会話が圧縮されるまで渡さず_作業の後に始まると出す() {
+    let (mut app, [first, _], _dir) = app();
+    work(&mut app, &first);
+    let long = typed("長い追加");
+    let id = long.typed().unwrap().id.clone();
+    app.agents[1].inbox.push_back(long);
+    app.agents[1].inbox.push_back(typed("次"));
+    let before = saved(&app);
+    assert!(next(&mut app).is_some());
+    app.steer_news(1, News::TooLong);
+    assert_eq!(saved(&app), before);
+    // 次の切れ目でも渡さず、後ろの依頼も追い越さない。
+    assert!(next(&mut app).is_none());
+    assert!(app.agents[1].handing.is_none());
+    let note = |app: &TanacodeApp| app.queue_head(1).note;
+    assert_eq!(note(&app), Some(app.l.t("queue_note_busy")));
+    let resumed = compact::Event::Resumed {
+        before: 100,
+        after: 10,
+        skipped: false,
+        overflow: false,
+    };
+    let l = app.l.clone();
+    app.agents[1].apply(UiEvent::Compact(resumed), 1.0, &l);
+    assert_eq!(note(&app), Some(app.l.t("queue_note_step")));
+    assert_eq!(next(&mut app).unwrap().text, "長い追加");
+    // 取り消せば、後ろの依頼を届ける。
+    app.steer_news(1, News::TooLong);
+    app.cancel_queued(1, &id);
+    assert_eq!(next(&mut app).unwrap().text, "次");
+}
+
+#[test]
 fn 届く前に作業が終わった依頼は_次の作業として1回だけ始まる() {
     let (mut app, [first, _], _dir) = app();
     work(&mut app, &first);

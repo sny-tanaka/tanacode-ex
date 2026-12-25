@@ -2244,9 +2244,7 @@ async fn take_steer(
         if limit.is_some_and(|limit| tokens >= limit)
             || env.request_room.left().is_some_and(|left| bytes > left)
         {
-            let _ = env
-                .tx
-                .send(UiEvent::Steer(News::Returned { refused: false }));
+            let _ = env.tx.send(UiEvent::Steer(News::TooLong));
             return;
         }
         env.request_room.add(bytes);
@@ -7932,7 +7930,9 @@ mod tests {
             assert_eq!(requests.len(), 2);
             assert_eq!(requests[1].to_string().contains(LATE), fits);
             assert_eq!(arrived(&outcome), usize::from(fits));
-            assert_eq!(returned(&outcome), if fits { vec![] } else { vec![false] });
+            let too_long = |event: &&UiEvent| matches!(event, UiEvent::Steer(News::TooLong));
+            let told = outcome.events.iter().filter(too_long).count();
+            assert_eq!(told, usize::from(!fits));
             assert_eq!(added.len(), usize::from(fits));
         }
     }

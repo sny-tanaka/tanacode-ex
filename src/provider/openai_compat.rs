@@ -95,14 +95,17 @@ fn messages(system: &str, history: &[Message]) -> Vec<Value> {
         }
     };
     for message in history {
-        if !matches!(message, Message::Tool { .. }) {
-            flush(&mut result, &mut pending);
-        }
         match message {
+            // ツールの結果の画像のすぐ後ろの依頼は、画像と 1 つの発言にまとめる（user が続くのを断る接続先がある）。
+            Message::User(text) | Message::Skill { prompt: text, .. } if !pending.is_empty() => {
+                pending.push(json!({"type": "text", "text": text}));
+                flush(&mut result, &mut pending);
+            }
             Message::User(text) | Message::Skill { prompt: text, .. } => {
                 result.push(json!({"role":"user","content":text}))
             }
             Message::Assistant { content, calls } => {
+                flush(&mut result, &mut pending);
                 let mut assistant = json!({"role":"assistant","content":content});
                 if !calls.is_empty() {
                     if content.is_empty() {
@@ -294,7 +297,7 @@ pub(super) async fn stream(
     tools: &[Value],
     (tx, handover): (&UiSender, &Handover),
 ) -> Result<Turn> {
-    let at = images.place(history, |before| messages(system, before).len());
+    let at = images.place(history, |upto| messages(system, upto).len());
     let mut messages = messages(system, history);
     crate::attachment::attach_chat(&mut messages, at, images.images);
     let mut body = json!({"model":model,"messages":messages,"stream":true});
@@ -402,7 +405,7 @@ mod tests {
             arguments: json!({}),
             metadata: None,
         };
-        let history = vec![
+        let mut history = vec![
             Message::User("撮って".to_owned()),
             Message::Assistant {
                 content: String::new(),
@@ -426,7 +429,8 @@ mod tests {
                 attachments: Vec::new(),
             },
         ];
-        let messages = messages("sys", &history);
+        let shape = |history: &[Message]| super::messages("sys", history);
+        let messages = shape(&history);
         let roles: Vec<_> = messages
             .iter()
             .map(|m| m["role"].as_str().unwrap())
@@ -442,6 +446,28 @@ mod tests {
                 .unwrap()
                 .starts_with("data:image/png;base64,")
         );
+        // すぐ後ろに依頼が続けば、user を 2 つ並べず 1 つの発言にまとめる。その依頼に添えた画像も同じ発言に付ける。
+        history.push(Message::User("途中の追加".to_owned()));
+        let image = crate::attachment::Image {
+            name: "b.png".to_owned(),
+            media_type: "image/png",
+            data: b"\x89PNG\r\n\x1a\n".to_vec(),
+        };
+        let images = crate::attachment::RequestImages {
+            images: std::slice::from_ref(&image),
+            at: Some(history.len() - 1),
+        };
+        let mut joined = shape(&history);
+        assert_eq!(joined.len(), 6);
+        let at = images.place(&history, |upto| shape(upto).len());
+        crate::attachment::attach_chat(&mut joined, at, images.images);
+        let parts = joined[5]["content"].as_array().unwrap();
+        let kinds: Vec<_> = parts
+            .iter()
+            .map(|part| part["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, ["text", "image_url", "text", "image_url"]);
+        assert_eq!(parts[2]["text"], "途中の追加");
     }
 
     #[test]

@@ -90,7 +90,7 @@ pub(super) async fn stream(
     }
     }
     // 1 つの `Message` が 1 つの発言になり、頭に system が付く。
-    let at = images.place(history, |before| before.len() + 1);
+    let at = images.place(history, |upto| upto.len() + 1);
     crate::attachment::attach_ollama(&mut messages, at, images.images);
     let mut body = json!({"model":model,"messages":messages,"tools":tools,"stream":true});
     if let Some(effort) = effort {

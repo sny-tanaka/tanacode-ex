@@ -256,7 +256,7 @@ pub(super) async fn stream(
 ) -> Result<Turn> {
     let client = http::client()?;
     let mut input = history_openai(history);
-    let at = images.place(history, |before| history_openai(before).len());
+    let at = images.place(history, |upto| history_openai(upto).len());
     crate::attachment::attach_openai_responses(&mut input, at, images.images);
     // OpenAI の Web 検索と画像の生成を足して頼みます。モデルが受け付けないときは、そのツールを外して頼み直します。
     // Web 検索を断ったモデルは覚え（`mark_native_search_refused`）、Runtime が渡してよいとした共通の Web 検索

@@ -508,7 +508,8 @@ pub(crate) struct RequestImages<'a> {
 }
 
 impl RequestImages<'_> {
-    /// 接続の形に直した会話の中で、依頼の発言がある位置。`count` は、会話の頭からの一部を直したときの発言の数。
+    /// 接続の形に直した会話の中で、依頼の発言がある位置。`count` は、会話の頭から依頼までを直したときの発言の数（依頼は、
+    /// その最後の発言に入っている）。
     /// 画像が無ければ数えません。
     pub(crate) fn place(
         &self,
@@ -517,7 +518,7 @@ impl RequestImages<'_> {
     ) -> Option<usize> {
         self.at
             .filter(|at| !self.images.is_empty() && *at < history.len())
-            .map(|at| count(&history[..at]))
+            .and_then(|at| count(&history[..=at]).checked_sub(1))
     }
 }
 
@@ -547,11 +548,11 @@ pub(crate) fn attach_chat(messages: &mut [Value], at: Option<usize>, images: &[I
         return;
     }
     if let Some(index) = at.filter(|at| *at < messages.len()) {
-        let text = messages[index]["content"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
-        let mut content = vec![json!({"type": "text", "text": text})];
+        // ツールの結果の画像と 1 つにまとめた発言なら、もう部分の並びになっている。
+        let mut content = match messages[index]["content"].take() {
+            Value::Array(parts) => parts,
+            text => vec![json!({"type": "text", "text": text.as_str().unwrap_or_default()})],
+        };
         content.extend(
             images
                 .iter()

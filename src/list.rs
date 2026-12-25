@@ -1903,17 +1903,36 @@ pub(crate) const ACTIVITY_OWNER_SIZE: f32 = tokens::AV_24;
 /// アイコンバーの、まとまりの頭の持ち主の印（高さ 28・押せない。乗せると誰のものかを出す）。
 /// `paint` には `ACTIVITY_OWNER_SIZE` の四角を渡します。
 pub(crate) fn activity_owner(ui: &mut Ui, tip: &str, paint: impl FnOnce(&Ui, Rect)) {
+    activity_owner_with(ui, tip, Sense::hover(), paint);
+}
+
+/// `activity_owner` を、押せる形にもできる物（`sense` がクリックなら、乗せたときと開いている間は面を敷く）。
+pub(crate) fn activity_owner_with(
+    ui: &mut Ui,
+    tip: &str,
+    sense: Sense,
+    paint: impl FnOnce(&Ui, Rect),
+) -> Response {
     let (rect, response) = ui.allocate_exact_size(
         Vec2::new(tokens::COL_ACTIVITY, ACTIVITY_OWNER_HEIGHT),
-        Sense::hover(),
+        sense,
     );
+    if sense.senses_click() {
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, true, tip));
+    }
     if ui.is_rect_visible(rect) {
+        if sense.senses_click() && (response.hovered() || response.has_focus()) {
+            let face = Rect::from_center_size(rect.center(), Vec2::splat(ACTIVITY_OWNER_HEIGHT));
+            ui.painter()
+                .rect_filled(face, tokens::R_SM, theme::BG_HOVER);
+        }
         paint(
             ui,
             Rect::from_center_size(rect.center(), Vec2::splat(ACTIVITY_OWNER_SIZE)),
         );
     }
-    response.tip(tip);
+    response.clone().tip(tip);
+    response
 }
 
 /// アイコンバーの、まとまりの間の線（幅 20・`BORDER_STRONG`・上下 8）。

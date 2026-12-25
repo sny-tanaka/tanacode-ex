@@ -2892,6 +2892,8 @@ pub(crate) struct TanacodeApp {
     view: View,
     /// 右ペインに開いているスレッド（中央のチャンネルの、根の投稿の ID）。
     open_thread: Option<String>,
+    /// チャンネルを見ている間、右の作業台にフォルダを映すメンバー（チャンネルの ID ごと。アプリを閉じるまで）。
+    member_folders: HashMap<String, String>,
     /// チャンネルとスレッドに投稿する入力欄（いま見ている場所の物。ほかの場所の書きかけは `drafts` にしまう）。
     channel_input: String,
     thread_input: String,
@@ -3733,6 +3735,7 @@ impl TanacodeApp {
             archived_channel_count: None,
             view: View::Channel(0),
             open_thread: None,
+            member_folders: HashMap::new(),
             channel_input: String::new(),
             drafts,
             draft_seen: (0, None),
@@ -7106,12 +7109,40 @@ impl TanacodeApp {
     /// そのエージェントの作業フォルダ。
     fn workbench_folder(&self) -> Option<PathBuf> {
         match self.view {
-            View::Channel(index) if self.focus.is_none() => self
-                .channels
-                .get(index)
-                .and_then(|channel| self.channel_workspace(channel)),
+            View::Channel(index) if self.focus.is_none() => match self.shown_member(index) {
+                Some(member) => self.agents[member].workspace.clone(),
+                None => self
+                    .channels
+                    .get(index)
+                    .and_then(|channel| self.channel_workspace(channel)),
+            },
             _ => self.agents.get(self.current())?.workspace.clone(),
         }
+    }
+
+    /// チャンネル（位置）を見ている間、右の作業台にフォルダを映すよう選んだメンバー。
+    fn shown_member(&self, index: usize) -> Option<usize> {
+        let channel = self.channels.get(index)?;
+        let key = self.member_folders.get(&channel.id)?;
+        let member = self.agent_index(key)?;
+        let agent = &self.agents[member];
+        (!agent.archived && agent.workspace.is_some() && channel.members.contains(key))
+            .then_some(member)
+    }
+
+    /// チャンネル（位置）のフォルダとは別のフォルダ（専用の worktree）で働くメンバー。
+    fn members_with_folder(&self, index: usize) -> Vec<usize> {
+        let channel = &self.channels[index];
+        let shared = self.channel_workspace(channel);
+        channel
+            .members
+            .iter()
+            .filter_map(|key| self.agent_index(key))
+            .filter(|&member| {
+                let agent = &self.agents[member];
+                !agent.archived && agent.workspace.is_some() && agent.workspace != shared
+            })
+            .collect()
     }
 
     /// エージェントのチャンネルの作業フォルダ（人格を読む元。チャンネルマスターが新しいエージェントに付ける人格も、
@@ -21629,19 +21660,67 @@ impl TanacodeApp {
             ],
         );
         list::activity_separator(ui);
-        // 作業フォルダ（チャンネルを見ているときはチャンネルマスターの、つまりチャンネルの作業フォルダ）。
+        // 作業フォルダ。チャンネルを見ているときは、押すとメンバーの専用の worktree に切り替えられる。
         let folder = self
-            .agent()
-            .workspace
-            .as_ref()
+            .workbench_folder()
             .map(|path| path.to_string_lossy().into_owned());
         let tip = match &folder {
             Some(path) => l.t("activity_owner_folder").replace("{path}", path),
             None => l.t("agent_workspace_none"),
         };
-        list::activity_owner(ui, &tip, |ui, rect| {
-            Icon::Folder.paint(ui, rect.center(), IconSize::Large, theme::TEXT_TERTIARY);
+        let shown = match self.view {
+            View::Channel(index) => Some((index, self.members_with_folder(index))),
+            _ => None,
+        }
+        .filter(|(_, members)| !members.is_empty());
+        let member = shown
+            .as_ref()
+            .and_then(|(index, _)| self.shown_member(*index));
+        let sense = if shown.is_some() {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let response = list::activity_owner_with(ui, &tip, sense, |ui, rect| match member {
+            Some(member) => {
+                let face = Rect::from_center_size(rect.center(), Vec2::splat(owner_size));
+                self.paint_avatar(ui, face, &Member::Agent(self.agents[member].key.clone()));
+            }
+            None => Icon::Folder.paint(ui, rect.center(), IconSize::Large, theme::TEXT_TERTIARY),
         });
+        if let Some((index, members)) = shown {
+            let mut picked = None;
+            overlay::menu(&response, |ui| {
+                let label = format!("#{}", self.channels[index].name);
+                if MenuRow::new(Icon::Hash, &label)
+                    .checked(member.is_none())
+                    .show(ui)
+                    .clicked()
+                {
+                    picked = Some(None);
+                }
+                for &candidate in &members {
+                    let agent = &self.agents[candidate];
+                    let label = format!("@{}", agent.name);
+                    let person = Member::Agent(agent.key.clone());
+                    let paint = |ui: &Ui, rect: Rect| self.paint_avatar(ui, rect, &person);
+                    if MenuRow::with_lead(overlay::Lead::Paint(&paint), &label)
+                        .checked(member == Some(candidate))
+                        .show(ui)
+                        .clicked()
+                    {
+                        picked = Some(Some(agent.key.clone()));
+                    }
+                }
+            });
+            if let Some(picked) = picked {
+                let channel = self.channels[index].id.clone();
+                match picked {
+                    Some(key) => self.member_folders.insert(channel, key),
+                    None => self.member_folders.remove(&channel),
+                };
+            }
+        }
         group(
             self,
             ui,
@@ -49303,6 +49382,25 @@ mod tests {
         harness.key_press(egui::Key::Enter);
         harness.run_steps(3);
         assert_eq!(harness.state().open_thread, Some(root));
+    }
+
+    #[test]
+    fn チャンネルを見ながら_メンバーの作業フォルダを映せる() {
+        let dir = workspace();
+        let own = tempfile::tempdir().unwrap();
+        let mut app = ollama_app(dir.path());
+        app.invite_new_agent(0, None, None);
+        app.agents[1].workspace = Some(own.path().to_path_buf());
+        app.select_channel(0);
+        let shared = app.channels[0].workspace.clone();
+        assert_eq!(app.workbench_folder(), shared);
+        assert_eq!(app.members_with_folder(0), [1]);
+        let (channel, key) = (app.channels[0].id.clone(), app.agents[1].key.clone());
+        app.member_folders.insert(channel, key);
+        assert_eq!(app.workbench_folder().as_deref(), Some(own.path()));
+        // アーカイブしたら、チャンネルのフォルダに戻る。
+        app.agents[1].archived = true;
+        assert_eq!(app.workbench_folder(), shared);
     }
 
     #[test]

@@ -7,7 +7,7 @@
 - 不具合と要望は、まず [Issue](https://github.com/sny-tanaka/tanacode-ex/issues) へ書いてください。大きな変更は、作る前に Issue で相談してください。
 - 脆弱性は Issue ではなく、[SECURITY.md](SECURITY.md) の手順で報告してください。
 - PR は `develop` ブランチへ出してください。1 つの PR には 1 つの目的だけを入れます。
-- 出す前に `make check` と `cargo test` を通してください。GitHub Actions の macOS の CI は普段の PR では動かないので、結果を待たずにマージできます。
+- 出す前に `make verify`（`make check` と `cargo test`）を通してください。GitHub Actions の macOS の CI は普段の PR では動かないので、結果を待たずにマージできます。
 - CI が動くのはリリース PR（`Cargo.toml` の `version` を変える PR）だけです。リリース PR は CI が通ってからマージします。手順は[配る zip を作る](docs/release.md#リリース-pr)にあります。
 - リリース前に macOS で確かめたいときは、`gh workflow run ci.yml --ref <ブランチ>` で CI を手動で動かせます。
 - 画面を変えたときは、PR にスクリーンショットを付けてください。会話の中身・名前・パスなど、公開したくない物が写っていないかを確かめてください。
@@ -35,6 +35,14 @@
 | `make check` | 整形（`cargo fmt --check`）と、警告をエラーにした `cargo clippy --all-targets`、使わない日本語が無いか、同梱する許諾の文の一覧が今の依存と合っているかの確かめ |
 | `make licenses` | 許諾の文の一覧を今の依存から作り直します。依存を変えたら流して、差分を一緒に入れてください |
 | `cargo test` | テスト。API キーやログインは必要ありません |
+| `make verify` | `make check` と `cargo test` を続けて実行します。PR の前の確認用です |
+
+### ビルドを軽く保つ
+
+- crate が 1 つなので、1 行の変更でも全体をコンパイルし直します。変更はまとめてから確かめ、`make verify` は最後に 1 回だけ実行してください。
+- `cargo clippy` と `cargo test` はビルド結果を共有しません。途中の確認はどちらか片方で済ませてください。
+- 開発用のビルドではデバッグ情報を減らしています。デバッガーで変数の値を見るときは `CARGO_PROFILE_DEV_DEBUG=full` を付けてください。
+- `target` は変更のたびに大きくなります。大きくなりすぎたら `cargo clean` で削除できます。
 
 `make app` の署名に使う証明書の決まりは、[使い方](docs/guide.md#ソースから)にあります。証明書が無いときの署名（ad-hoc）では、開くたびにキーチェーンの確認が出ることがあります。公証して配る zip を作る手順は、[配る zip を作る](docs/release.md)にあります。
 

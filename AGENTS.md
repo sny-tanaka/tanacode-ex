@@ -8,7 +8,7 @@ Provider ごとの違いは `src/provider.rs` のアダプターに閉じ込め�
 
 画面は tanacode（同じ作者の別のアプリ。<https://github.com/sny-tanaka/tanacode>）の思想にそろえます。選ばせる部品は文字だけにせずアイコンで意味を表し、伝わりにくいときだけアイコンと文字を並べます。選択状態は紫にします。くわしくは `docs/architecture.md` の「画面の決まりごと」にあります。
 
-PR の前に `make check` と `cargo test` を通します。画面変更時はアプリを起動せず、可能な範囲でビルドと静的確認を行います。
+PR の前に `make verify`（`make check` と `cargo test`）を最後に 1 回だけ通します。変更のたびに全体をコンパイルし直すため、途中の確認は変更をまとめてから行います。画面変更時はアプリを起動せず、可能な範囲でビルドと静的確認を行います。
 
 macOS の CI は、`Cargo.toml` の `version` を変えるリリース PR だけで動きます。普段の PR では CI を待たず、リリース PR では CI が通ってからマージします。途中で確かめたいときは `gh workflow run ci.yml --ref <ブランチ>` で動かします。
 

@@ -1,4 +1,4 @@
-.PHONY: app check check-signing clean licenses try
+.PHONY: app check check-signing clean licenses try verify
 
 app:
 	./scripts/package-macos.sh
@@ -21,6 +21,11 @@ check:
 	cargo fmt --check
 	cargo clippy --all-targets -- -D warnings
 	python3 -I scripts/crate_licenses.py --check
+
+# PR の前の確認をまとめて実行する。変更のたびではなく、まとめて 1 回だけ使う。短く終わる check が先なので、
+# 警告などがあれば、重いテストのビルドを始める前に止まる。
+verify: check
+	cargo test
 
 # 同梱する Rust の crate の許諾の文の一覧（assets/licenses/rust-crates.txt）を、今の依存から作り直す。
 licenses:

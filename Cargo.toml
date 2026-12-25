@@ -70,8 +70,11 @@ name = "tanacode-ex-helper"
 path = "src/bin/cef_helper.rs"
 
 # メニューはメインスレッドでしか作れないので、Rust のテストの仕組み（別のスレッドで動かす）を使わない。
-[[test]]
+# `tests/` に置くと、`cargo test` のたびに Cargo がテスト用とは別にアプリ本体もビルドする（結合テストから実行ファイルを
+# 起動できるようにするため）。本体は使わないので、それが起きない example にして `test = true` で実行する。
+[[example]]
 name = "app_menu"
+test = true
 harness = false
 
 [dev-dependencies]
@@ -81,6 +84,16 @@ tempfile = "3"
 # test-util: 時間で決まる所を、止めた時計（`tokio::time::pause`）で確かめるため（言語サーバーの待ちの試し）。
 tokio = { version = "1", features = ["test-util"] }
 tokio-tungstenite = "0.29"
+
+# 開発とテストのビルド（test は dev を引き継ぐ）を軽くする。`[profile.release]` には影響しない。
+# デバッグ情報は、バックトレースにファイル名と行番号を出せる分だけにする（panic の場所はデバッグ情報が無くても出る）。
+# デバッガーで変数の値を見るときは `CARGO_PROFILE_DEV_DEBUG=full cargo test …` とする。
+[profile.dev]
+debug = "line-tables-only"
+
+# 依存にはデバッグ情報を付けない。バックトレースに関数名は出る。
+[profile.dev.package."*"]
+debug = false
 
 [profile.release]
 # true（fat）は、配る物を作る GitHub のランナー（メモリ 7GB）に収まらない恐れがある。Apple silicon の Mac で

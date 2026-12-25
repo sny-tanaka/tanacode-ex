@@ -195,8 +195,6 @@ pub(crate) struct Settings {
     pub live_idle_minutes: u32,
     /// OS の通知を出すか。
     pub notifications: bool,
-    /// 報告（report_result）の無い「作業が完了しました」の通知も出すか。
-    pub plain_notices: bool,
     /// 確認なしで通すツール（`permission::tool_id` の形）。アプリ全体で 1 つ。
     pub always_allow: std::collections::BTreeSet<String>,
     /// 切った tanacode-ex のツールの群（`tool_groups::ToolGroup::id` の形。既定は空で、すべて入）。アプリ全体で 1 つ。
@@ -268,7 +266,6 @@ impl Default for Settings {
             context_window: None,
             live_idle_minutes: crate::provider::DEFAULT_LIVE_IDLE_MINUTES,
             notifications: true,
-            plain_notices: true,
             always_allow: Default::default(),
             tool_groups_off: Default::default(),
             mcp_tools_off: Default::default(),
@@ -594,7 +591,6 @@ mod tests {
             context_window: Some(128_000),
             live_idle_minutes: 5,
             notifications: false,
-            plain_notices: false,
             language: "en".to_owned(),
             remote_enabled: true,
             remote_port: 48000,

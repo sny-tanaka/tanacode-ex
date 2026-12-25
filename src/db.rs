@@ -355,7 +355,7 @@ CREATE TABLE app_settings (
     -- 自動の最適化圧縮を始めるコンテキストの割合（0 は切る）と、コンテキストの大きさ（空なら接続先ごとの既定）。
     auto_compact INTEGER NOT NULL DEFAULT 80,
     context_window INTEGER,
-    -- OS の通知を出すか、報告の無い完了の通知も出すか。
+    -- 通知を出すか。plain_notices は以前のバージョンの設定で、読み書きしない。
     notifications INTEGER NOT NULL DEFAULT 1,
     plain_notices INTEGER NOT NULL DEFAULT 1,
     -- 画面の言語（system・ja・en）。
@@ -2917,9 +2917,9 @@ impl Db {
         let mut settings = self
             .conn
             .query_row(
-                // 4 番目の欄は前の版の権限のモードの場所（読まない。ほかの欄の番号を変えないよう NULL を置く）。
+                // NULL は、以前のバージョンの権限のモードと完了の通知の場所（読まない。ほかの列の番号を変えないように置く）。
                 "SELECT provider, model, workspace, NULL, compatible_base_url, claude_path,
-                    auto_compact, context_window, notifications, plain_notices, language,
+                    auto_compact, context_window, notifications, NULL, language,
                     remote_enabled, remote_port, remote_url, update_on_quit, effort,
                     auto_translate, usage_resume, scm_layout, archive_retention
                  FROM app_settings WHERE id = 1",
@@ -2937,7 +2937,6 @@ impl Db {
                             .filter(|window| *window > 0)
                             .map(|window| window as usize),
                         notifications: row.get(8)?,
-                        plain_notices: row.get(9)?,
                         language: row.get(10)?,
                         remote_enabled: row.get(11)?,
                         remote_port: u16::try_from(row.get::<_, i64>(12)?)
@@ -3141,22 +3140,22 @@ impl Db {
         tx.execute(
             "INSERT INTO app_settings (id, provider, model, workspace, permission_mode,
                 compatible_base_url, claude_path, auto_compact, context_window, notifications,
-                plain_notices, language, remote_enabled, remote_port, remote_url, update_on_quit,
+                language, remote_enabled, remote_port, remote_url, update_on_quit,
                 effort, auto_translate, usage_resume, scm_layout, archive_retention)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                ?18, COALESCE(?19, 'list'), COALESCE(?20, 'never'))
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+                ?17, COALESCE(?18, 'list'), COALESCE(?19, 'never'))
              ON CONFLICT(id) DO UPDATE SET provider = excluded.provider, model = excluded.model,
                 workspace = excluded.workspace, permission_mode = excluded.permission_mode,
                 compatible_base_url = excluded.compatible_base_url,
                 claude_path = excluded.claude_path, auto_compact = excluded.auto_compact,
                 context_window = excluded.context_window,
-                notifications = excluded.notifications, plain_notices = excluded.plain_notices,
+                notifications = excluded.notifications,
                 language = excluded.language, remote_enabled = excluded.remote_enabled,
                 remote_port = excluded.remote_port, remote_url = excluded.remote_url,
                 update_on_quit = excluded.update_on_quit, effort = excluded.effort,
                 auto_translate = excluded.auto_translate,
-                usage_resume = excluded.usage_resume, scm_layout = COALESCE(?19, app_settings.scm_layout),
-                archive_retention = COALESCE(?20, app_settings.archive_retention)",
+                usage_resume = excluded.usage_resume, scm_layout = COALESCE(?18, app_settings.scm_layout),
+                archive_retention = COALESCE(?19, app_settings.archive_retention)",
             params![
                 settings.provider,
                 settings.model,
@@ -3170,7 +3169,6 @@ impl Db {
                 settings.auto_compact as i64,
                 settings.context_window.map(|window| window as i64),
                 settings.notifications,
-                settings.plain_notices,
                 settings.language,
                 settings.remote_enabled,
                 settings.remote_port as i64,

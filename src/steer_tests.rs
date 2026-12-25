@@ -152,6 +152,8 @@ fn 返信に添えたスレッドの投稿のファイルは_パスをモデル�
 fn 届かなかった依頼は元の位置に戻り_断った接続では作業の後に回す() {
     let (mut app, [first, second], _dir) = app();
     work(&mut app, &first);
+    app.window_focused = false;
+    app.toasts = Toasts::default();
     reply(&mut app, &second, "@a 別の件");
     reply(&mut app, &first, "@a 追加");
     app.agents[1].inbox.push_back(typed("最後"));
@@ -171,6 +173,9 @@ fn 届かなかった依頼は元の位置に戻り_断った接続では作業�
     assert_eq!(saved(&app), before);
     assert!(next(&mut app).is_none());
     assert!(shown(&app).is_empty());
+    // 戻ったことは行の表示だけで伝え、通知は出さない。
+    assert!(app.notices.is_empty() && app.os_notices.is_empty() && app.push_notices.is_empty());
+    assert!(app.toasts.texts().is_empty(), "{:?}", app.toasts.texts());
 }
 
 #[test]

@@ -88,13 +88,6 @@ impl TanacodeApp {
         ] }));
         sections.push(json!({ "id": "notifications", "title": t("notifications"), "rows": [
             switch("notifications", t("notifications_on"), blank(), self.settings.notifications, false),
-            switch(
-                "plain_notices",
-                t("notifications_plain"),
-                blank(),
-                self.settings.plain_notices,
-                !self.settings.notifications,
-            ),
         ] }));
         sections.push(
             json!({ "id": "usage", "title": t("usage_resume_section"), "rows": [
@@ -341,10 +334,6 @@ impl TanacodeApp {
             }
             "notifications" => {
                 self.settings.notifications = on?;
-                self.save_settings();
-            }
-            "plain_notices" => {
-                self.settings.plain_notices = on?;
                 self.save_settings();
             }
             "usage_resume" => self.set_usage_resume(on?),

@@ -19048,8 +19048,12 @@ impl TanacodeApp {
         let candidates = self.mention_candidates(index);
         let is_thread = thread.is_some();
         let mut input = std::mem::take(self.post_input(is_thread));
+        // まだ触っていない欄では、文の終わりにあるとみなす。
+        let cursor = egui::text_edit::TextEditState::load(ui.ctx(), input_id)
+            .and_then(|state| state.cursor.char_range())
+            .map_or(usize::MAX, |range| range.primary.index.into());
         let mention =
-            channel::partial_mention(&input).map(|(at, partial)| (at, partial.to_owned()));
+            channel::partial_mention(&input, cursor).map(|(at, partial)| (at, partial.to_owned()));
         let matches: Vec<usize> = mention.as_ref().map_or_else(Vec::new, |(_, partial)| {
             let names: Vec<String> = candidates.iter().map(|(name, _)| name.clone()).collect();
             channel::mention_matches(&names, partial)
@@ -19111,10 +19115,13 @@ impl TanacodeApp {
             .show(ui, &mut input, &l, &mut custom)
         };
         self.schedule_custom = custom;
-        if let (Some(chosen), Some((at, _))) = (events.chosen, &mention) {
-            input.truncate(*at);
-            input.push_str(&format!("@{} ", candidates[matches[chosen]].0));
-            focus_input_end(ui, input_id, &input);
+        if let (Some(chosen), Some((at, partial))) = (events.chosen, &mention) {
+            let end = at + '@'.len_utf8() + partial.len();
+            let name = format!("@{} ", candidates[matches[chosen]].0);
+            // 後ろに空白があれば、重ねない。
+            let end = end + usize::from(input[end..].starts_with(' '));
+            input.replace_range(*at..end, &name);
+            focus_input_at(ui, input_id, input[..at + name.len()].chars().count());
         }
         *self.post_input(is_thread) = input;
         self.attach_files(key.clone(), &events.picked_files);
@@ -33182,11 +33189,16 @@ fn hold_suggestion_keys(ui: &Ui, input_id: egui::Id, open: bool) {
 
 /// 補ったあと、入力欄にフォーカスを戻し、カーソルを文の終わりへ置きます。
 fn focus_input_end(ui: &Ui, input_id: egui::Id, text: &str) {
+    focus_input_at(ui, input_id, text.chars().count());
+}
+
+/// 入力欄にキーを移し、カーソルを `cursor` 文字目に置きます。
+fn focus_input_at(ui: &Ui, input_id: egui::Id, cursor: usize) {
     let mut state = egui::text_edit::TextEditState::load(ui.ctx(), input_id).unwrap_or_default();
     state
         .cursor
         .set_char_range(Some(egui::text::CCursorRange::one(
-            egui::text::CCursor::new(text.chars().count()),
+            egui::text::CCursor::new(cursor),
         )));
     state.store(ui.ctx(), input_id);
     ui.memory_mut(|memory| memory.request_focus(input_id));

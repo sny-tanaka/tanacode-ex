@@ -1537,8 +1537,17 @@ fn scan_mentions(
     found
 }
 
-/// 入力の終わりが書きかけの `@名前` なら、その `@` の位置と書きかけの名前。
-pub(crate) fn partial_mention(text: &str) -> Option<(usize, &str)> {
+/// カーソル（`cursor` 文字目）の直前が書きかけの `@名前` なら、その `@` の位置と書きかけの名前。名前の途中にあるカーソルでは
+/// 出しません。
+pub(crate) fn partial_mention(text: &str, cursor: usize) -> Option<(usize, &str)> {
+    let end = text
+        .char_indices()
+        .nth(cursor)
+        .map_or(text.len(), |(at, _)| at);
+    let (text, after) = text.split_at(end);
+    if after.chars().next().is_some_and(is_name_char) {
+        return None;
+    }
     let at = text.rfind('@')?;
     let partial = &text[at + 1..];
     let before = text[..at].chars().next_back();
@@ -2196,10 +2205,17 @@ pub(crate) mod tests {
 
     #[test]
     fn 書きかけのメンションと名前の形を見分ける() {
-        assert_eq!(partial_mention("お願い @cla"), Some((10, "cla")));
-        assert_eq!(partial_mention("@"), Some((0, "")));
-        assert_eq!(partial_mention("@claude できた"), None);
-        assert_eq!(partial_mention("a@b"), None);
+        assert_eq!(
+            partial_mention("お願い @cla", usize::MAX),
+            Some((10, "cla"))
+        );
+        assert_eq!(partial_mention("@", usize::MAX), Some((0, "")));
+        assert_eq!(partial_mention("@claude できた", usize::MAX), None);
+        assert_eq!(partial_mention("a@b", usize::MAX), None);
+        // 本文の途中では、カーソルの前だけを見る。
+        assert_eq!(partial_mention("@cla お願い", 4), Some((0, "cla")));
+        assert_eq!(partial_mention("@claude お願い", 4), None);
+        assert_eq!(partial_mention("お願い", 0), None);
         let names: Vec<String> = ["claude-2", "Claude", "reviewer", "gemini"]
             .map(str::to_owned)
             .into();

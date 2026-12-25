@@ -4617,6 +4617,8 @@ mod tests {
             answers: Vec::new(),
             declined: false,
             closed: false,
+            delivered: None,
+            reason: None,
         });
         db.save_channel(&channel).unwrap();
         assert_eq!(db.load_channels().unwrap()[0].posts, channel.posts);

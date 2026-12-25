@@ -846,6 +846,8 @@ pub(crate) mod tests {
             answers: Vec::new(),
             declined: false,
             closed: false,
+            delivered: None,
+            reason: None,
         };
         // 直し方（区切り 1 の中）: 答えを待つカードに答える（p-211）・人の投稿のスタンプを外す（p-210）・人の投稿に
         // スタンプを付ける（p-205）・メンションの返信を消す（p-202）・返信を消す（p-214）・エージェントの根を消す（p-217）。

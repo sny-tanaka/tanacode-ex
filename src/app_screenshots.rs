@@ -436,6 +436,8 @@ fn sample_app(workspace: &std::path::Path) -> TanacodeApp {
             }],
             declined: false,
             closed: false,
+            delivered: Some(true),
+            reason: None,
         }),
     };
     channel.post_card(
@@ -3028,14 +3030,17 @@ fn screenshots_mcp_tools_offered() {
         },
         |h| {
             // サーバーの行を開き、ツールの行が見えるところまで送る。
-            h.query_all_by_label("github")
+            h.query_all_by_label_contains("github · ")
                 .next()
                 .unwrap()
                 .scroll_to_me();
             for _ in 0..5 {
                 h.step();
             }
-            h.query_all_by_label("github").next().unwrap().click();
+            h.query_all_by_label_contains("github · ")
+                .next()
+                .unwrap()
+                .click();
             for _ in 0..5 {
                 h.step();
             }

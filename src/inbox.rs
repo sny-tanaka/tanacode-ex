@@ -581,6 +581,8 @@ mod tests {
                                     answers: Vec::new(),
                                     declined: false,
                                     closed: false,
+                                    delivered: None,
+                                    reason: None,
                                 });
                         }
                     }

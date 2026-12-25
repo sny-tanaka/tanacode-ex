@@ -36,8 +36,8 @@
   // 手元の会話の番号（待ち受けが会話を送るたびに進める、接続ごとの通し番号）と、全部を取り直している途中か
   let conversationSeq = null;
   let resyncing = false;
-  // 質問の答えかけ（印ごと）・書きかけの依頼（会話ごと）・開いているツールのまとまり（会話の中の位置）
-  const drafts = new Map();
+  // 回答を待つカード（書きかけと、送った回答の様子）・書きかけの依頼（会話ごと）・開いているツールのまとまり（会話の中の位置）
+  const cards = Answer.cards();
   // 書きかけは、アプリを閉じても残るよう端末に控える（ログアウトしたら消す）。空になった物は持たない
   const DRAFTS_KEY = 'tanacode-ex-drafts';
   let draftsTimer = null;
@@ -128,7 +128,8 @@
     return res.json();
   }
 
-  const signedOut = () => location.replace('/');
+  // ログインの画面へ移る。hash: ログインしたあとに開く場所
+  const signedOut = (hash = location.hash) => location.replace(Place.login(hash));
 
   async function ticket() {
     const key = await bindingKey();
@@ -142,11 +143,24 @@
   // つながりの様子の帯。出入りで会話が上下にずれるので、一番下を見ていたら付いたままにし、ずれた分を人の操作と数えない
   function connection(text) {
     if ($('connection').textContent === text) return;
+    resizeTop(() => { $('connection').textContent = text; });
+  }
+  // 上のバーの下の帯の高さを変える。スクロールしているときは、読んでいる所と押そうとしている所を動かさない
+  function resizeTop(change) {
     noticeScroll();
     const following = shell && !readsDown() && seen.near && !parked && !holding;
-    $('connection').textContent = text;
-    if (following) toBottom();
-    else keepPlace();
+    const scrolled = window.scrollY > 0;
+    const { top } = $('view').getBoundingClientRect();
+    change();
+    if (following) return toBottom();
+    if (scrolled) window.scrollBy(0, $('view').getBoundingClientRect().top - top);
+    return keepPlace();
+  }
+  // ファイルやターミナルなどの画面を開いている間に、その会話が人の回答を待っていることを知らせる帯。押すと会話へ戻る
+  function drawAwaiting() {
+    const row = list && agentsOf().find(({ agent }) => agent.key === opened());
+    const shown = inPanel() && Boolean(opened()) && Answer.awaited(row && row.agent, conversation);
+    if ($('awaiting').hidden === shown) resizeTop(() => { $('awaiting').hidden = !shown; });
   }
 
   let connecting = false;
@@ -170,6 +184,7 @@
       ws.send(JSON.stringify({ type: 'hello', ticket: issued, patch: true }));
       sendVisible();
       sendOpen();
+      cards.joined();
       // つなぎ直したら、見張りを頼み直し（見張りは接続ごと）、切れていた間の変更を読み直す
       if (inFiles()) resync();
       // 変更の一覧は、つなぎ直したら見張りを頼み直し（見張りは接続ごと）、読み直す（切れていた間の変更も出す）
@@ -225,13 +240,14 @@
       // ファイルを見ている間は、一覧と会話が変わっても描き直さない（読んでいる所と書きかけを動かさない）
       // 一覧は、一覧の画面と、会話がまだ無い（無い会話の知らせを出す）ときだけ描き直す（ほかのエージェントの様子が
       // 変わっても、開いている会話を描き直さない）
-      if (message.type === 'list') { list = message.data; if ((!inPanel() && (!opened() || !conversation)) || inInfo()) render(); else drawTabs(); }
+      if (message.type === 'list') { list = message.data; if ((!inPanel() && (!opened() || !conversation)) || inInfo()) render(); else { drawTabs(); drawAwaiting(); } }
       if (message.type === 'conversation' && message.agent === opened()) {
         conversation = message.data;
         missing = !message.data;
         conversationSeq = message.seq;
         resyncing = false;
-        if (!inPanel()) render();
+        if (inPanel()) drawAwaiting();
+        else render();
       }
       if (message.type === 'conversation_patch' && message.agent === opened() && !resyncing) {
         const next = applyPatch(conversation, conversationSeq, message);
@@ -239,7 +255,8 @@
         if (!next) return askResync();
         conversation = next;
         conversationSeq = message.seq;
-        if (!inPanel()) render();
+        if (inPanel()) drawAwaiting();
+        else render();
       }
     };
     ws.onclose = () => {
@@ -294,7 +311,12 @@
   const opened = () => route().get('a');
   // depth: 出してほしい投稿の数（チャンネルなどの場所だけ。上へ送ると増やす）
   const depths = new Map();
-  const sendOpen = () => send({ type: 'open', agent: opened(), depth: depths.get(opened()) || 0 });
+  // panel: 会話の代わりにファイルなどの画面を出しているか（その間は確認が見えないので、この端末にもプッシュ通知を送ってもらう）
+  let sentPanel = false;
+  const sendOpen = () => {
+    sentPanel = inPanel();
+    send({ type: 'open', agent: opened(), depth: depths.get(opened()) || 0, panel: sentPanel });
+  };
   // 開いている物の種類。チャンネルなどの場所（投稿が並ぶ）と、集めた一覧（上から読む）
   const isView = (key) => Boolean(key) && /^(view:|search[+:])/.test(key);
   const isPosts = (key) => Boolean(key) && /^(channel|thread):/.test(key);
@@ -2490,23 +2512,24 @@
   };
 
   // 投稿に付いた、答えを待つカード・答えたカード・記録
-  const answering = new Set();
   function postCard(entry) {
     const { card } = entry;
     if (card.state === 'permission' || card.state === 'question') {
+      const one = cards.of(opened(), card.id, true);
       const reply = async (kind, args) => {
-        if (answering.has(card.id)) return;
-        answering.add(card.id);
-        render();
+        if (!Answer.begin(one)) return;
+        redraw();
         // 印は card で送る（id は頼みの番号の欄で、上書きすると Mac に届かない）
-        if (!(await postCall(kind, { post: entry.row, card: card.id, ...args }))) answering.delete(card.id);
-        render();
+        const value = await postCall(kind, { post: entry.row, card: card.id, ...args });
+        // 失敗の理由は、投稿へのほかの操作と同じく入力欄の下に出る
+        if (value) Answer.settled(one, value, '');
+        else Answer.failed(one, '', false);
+        redraw();
       };
       const node = card.state === 'permission'
-        ? permissionCard(card, (value, reason) => reply('permission', { reply: value, reason }))
-        : questionCard(card, draftOf(card), (answers) => reply('question', { answers }));
-      if (answering.has(card.id)) for (const control of node.querySelectorAll('button, input')) control.disabled = true;
-      return node;
+        ? permissionCard(card, one, (value, reason) => reply('permission', { reply: value, reason }))
+        : questionCard(card, one, (answers) => reply('question', { answers }));
+      return showAnswer(node, one);
     }
     const node = el('div', `card-done${card.declined ? ' declined' : ''}`);
     const head = el('div', 'card-done-head');
@@ -2926,51 +2949,65 @@
     return head;
   }
   // 断る理由の書きかけ（カードの印ごと。カードを作り直しても残す）
-  const reasons = new Map();
-  function reasonField(id, hint) {
+  function reasonField(one, hint) {
     // 末尾の名前は、描き直したあとに打っていた欄へ戻る目印（render）
-    const node = el('input', `other reason-${id}`);
+    const node = el('input', `other reason-${one.id}`);
     node.placeholder = hint;
     node.setAttribute('aria-label', hint);
     node.maxLength = 500;
-    node.value = reasons.get(id) || '';
-    node.addEventListener('input', () => reasons.set(id, node.value));
+    node.value = one.note;
+    node.addEventListener('input', () => { one.note = node.value; });
     return node;
   }
-  // 書いた理由を取り出す（送ったら捨てる）
-  function takeReason(id) {
-    const reason = (reasons.get(id) || '').trim();
-    reasons.delete(id);
-    return reason || undefined;
-  }
-  function permissionCard(p, reply) {
+  // 書いた理由（捨てるのは、Mac が受け取ってから）
+  const reasonOf = (one) => one.note.trim() || undefined;
+
+  // ファイルなどの画面へ移っていたら、その画面は描き直さない
+  const redraw = () => { if (!inPanel()) render(); };
+  // 回答を待つカード。出た直後（answer.js）と、同じ場所を続けて押した 2 回目（queue.js）は、ボタンに届けない
+  function askSection(one) {
     const card = el('section', 'card ask');
+    cards.show(one, performance.now());
+    card.addEventListener('click', (event) => {
+      if (!event.target.closest('button')) return;
+      if (!cards.ready(one, event.timeStamp)) {
+        event.preventDefault();
+        event.stopPropagation();
+      } else if (event.target.closest('.actions')) markTap(event);
+    }, true);
+    return card;
+  }
+  // 会話のカードに、送った回答の様子（失敗の理由・送っている間は押せない）を出す
+  function showAnswer(card, state) {
+    if (state.reason) card.insertBefore(el('p', 'field-error first', state.reason), card.querySelector('.actions'));
+    if (state.busy) for (const control of card.querySelectorAll('button, input, select')) control.disabled = true;
+    return card;
+  }
+  function permissionCard(p, one, reply) {
+    const card = askSection(one);
     card.append(askHead('lock', p.title), el('div', 'ask-agent', p.agent));
     if (p.description) card.append(el('p', 'lead', p.description));
-    card.append(el('pre', 'ask-body', p.body), reasonField(p.id, M.deny_reason));
+    card.append(el('pre', 'ask-body', p.body), reasonField(one, M.deny_reason));
     const row = el('div', 'actions');
     row.append(iconButton('primary', 'check', M.allow, () => reply('allow')));
     if (p.session) row.append(iconButton('secondary', 'check', p.session, () => reply('session')));
-    row.append(iconButton('secondary quiet', 'close', M.deny, () => reply('deny', takeReason(p.id))));
+    row.append(iconButton('secondary quiet', 'close', M.deny, () => reply('deny', reasonOf(one))));
     card.append(row);
     return card;
   }
 
   // 質問の答えかけ（無ければ空で作る。カードも印も、この 1 つを見る）
-  function draftOf(q) {
-    if (!drafts.has(q.id)) drafts.set(q.id, q.questions.map(() => ({ picked: [], text: '' })));
-    return drafts.get(q.id);
+  function draftOf(q, one) {
+    one.answers ??= q.questions.map(() => ({ picked: [], text: '' }));
+    return one.answers;
   }
 
-  // answers は今の答えかけ（draftOf）。答えた・取り消したら捨てるので、同じ質問がまた届くと新しい答えかけでカードを作り直す
-  function questionCard(q, answers, reply) {
-    const card = el('section', 'card ask');
+  function questionCard(q, one, reply) {
+    const answers = draftOf(q, one);
+    const card = askSection(one);
     card.append(askHead('question', M.question), el('div', 'ask-agent', q.agent));
     const row = el('div', 'actions');
-    const submit = iconButton('primary', 'send', M.question_send, () => {
-      reply(answers);
-      drafts.delete(q.id);
-    });
+    const submit = iconButton('primary', 'send', M.question_send, () => reply(answers));
     const update = () => { submit.disabled = !answers.every((a) => a.picked.length || a.text.trim()); };
     q.questions.forEach((question, index) => {
       const answer = answers[index];
@@ -2995,10 +3032,7 @@
       card.append(block);
     });
     update();
-    row.append(submit, iconButton('secondary quiet', 'close', M.question_cancel, () => {
-      reply(null);
-      drafts.delete(q.id);
-    }));
+    row.append(submit, iconButton('secondary quiet', 'close', M.question_cancel, () => reply(null)));
     card.append(row);
     return card;
   }
@@ -3015,8 +3049,11 @@
   function itemSig(entry) {
     const text = JSON.stringify(shownPart(entry));
     // 投稿の質問のカードは、選んだ選択肢が変わったときも作り直す
-    if (entry.card && entry.card.state === 'question') return `${text}|${answering.has(entry.card.id)}|${JSON.stringify(draftOf(entry.card).map((answer) => answer.picked))}`;
-    if (entry.card && entry.card.state === 'permission') return `${text}|${answering.has(entry.card.id)}`;
+    if (entry.card && ['permission', 'question'].includes(entry.card.state)) {
+      const one = cards.of(opened(), entry.card.id, true);
+      const picked = entry.card.state === 'question' ? draftOf(entry.card, one).map((answer) => answer.picked) : null;
+      return `${text}|${one.rev}|${JSON.stringify(picked)}`;
+    }
     if (entry.kind !== 'tools') return text;
     return `${text}|${entry.rows.map((row) => detailSig(row.key)).join(',')}`;
   }
@@ -3051,6 +3088,7 @@
 
   // 会話の画面の部品を作る（会話を開いたとき・ほかの画面から戻ったときだけ）
   function buildShell(view, c) {
+    cards.opened();
     const items = el('div', c.kind ? `items ${c.kind}` : 'items direct');
     const omitted = el('p', 'omitted');
     items.append(omitted);
@@ -3866,7 +3904,7 @@
   }
   // 上のバーと入力欄の間に見えている会話の範囲（横向きでは狭いので測る）
   function openRoom() {
-    const top = document.querySelector('.bar').getBoundingClientRect().bottom;
+    const top = $('top').getBoundingClientRect().bottom;
     return { top, height: shell.form.getBoundingClientRect().top - top };
   }
   // 行を、見えている範囲の真ん中に出す。入らない長い返事は、頭を出す
@@ -4826,27 +4864,18 @@
 
   // ---- 人を待っている頼み（MCP サーバーの質問・ブラウザの操作・MCP のログインとキー） ----
   // 値を確かめるのは Mac（phone_asks.rs）。誤りは項目ごとの文で届く。
-  // waits: 頼みの印 → { key: 出している会話, values: 項目の値, problems: 項目の誤り, reason, busy, done, rev: 作り直す印 }
-  const waits = new Map();
-  function waitOf(ask, key) {
-    if (!waits.has(ask.id)) waits.set(ask.id, { key, values: (ask.fields || []).map((one) => one.value), problems: [], reason: '', busy: false, done: false, rev: 0 });
-    return waits.get(ask.id);
-  }
   async function answerAsk(ask, state, args) {
-    if (state.busy) return;
-    Object.assign(state, { busy: true, reason: '', problems: [], rev: state.rev + 1 });
-    render();
+    if (!Answer.begin(state)) return;
+    redraw();
     try {
       const value = await call(`ask_${ask.kind}`, { agent: ask.agent, card: ask.id, ...args });
-      if (value.state === 'done') state.done = true;
-      else if (value.state === 'invalid') state.problems = value.problems;
-      else state.reason = value.reason || M.ask_gone;
+      if (Answer.settled(state, value, M.ask_gone)) {
+        setTimeout(() => { if (cards.again(state)) redraw(); }, Answer.REOPEN_MS);
+      }
     } catch (error) {
-      state.reason = failure(error);
+      Answer.failed(state, failure(error), error.message === 'offline');
     }
-    // 答えたカードは、消えた知らせが届くまで押せないまま出しておく
-    Object.assign(state, { busy: state.done, rev: state.rev + 1 });
-    render();
+    redraw();
   }
 
   // MCP サーバーの質問の 1 項目。端末の欄（日付・一覧など）を使う
@@ -4888,23 +4917,24 @@
   }
 
   function askCard(ask, key) {
-    const card = el('section', 'card ask');
+    const state = ask.id ? cards.of(key, ask.id) : null;
+    const card = state ? askSection(state) : el('section', 'card ask');
     const who = (name) => el('div', 'ask-agent', name);
     // ログインとキーの入力は Mac だけで行う
     if (ask.kind === 'login' || ask.kind === 'secret') {
       card.append(askHead('key', ask.kind === 'login' ? M.mcp_login_card_title : M.mcp_secret_card_title), who(ask.server), el('p', 'lead', ask.kind === 'login' ? M.ask_login : M.ask_secret));
       return card;
     }
-    const state = waitOf(ask, key);
+    state.values ??= (ask.fields || []).map((field) => field.value);
     const row = el('div', 'actions');
     if (ask.kind === 'browser') {
       card.append(askHead('globe', M.browser_ask_title));
       if (ask.name) card.append(who(`@${ask.name}`));
-      card.append(el('p', 'lead', ask.message), reasonField(ask.id, M.browser_ask_reason));
+      card.append(el('p', 'lead', ask.message), reasonField(state, M.browser_ask_reason));
       row.append(
         iconButton('secondary', 'globe', M.ask_open_browser, () => go({ a: ask.agent, w: '' })),
-        iconButton('primary', 'check', M.browser_ask_done, () => { takeReason(ask.id); answerAsk(ask, state, { done: true }); }),
-        iconButton('secondary quiet', 'close', M.browser_ask_decline, () => answerAsk(ask, state, { done: false, reason: takeReason(ask.id) })),
+        iconButton('primary', 'check', M.browser_ask_done, () => answerAsk(ask, state, { done: true })),
+        iconButton('secondary quiet', 'close', M.browser_ask_decline, () => answerAsk(ask, state, { done: false, reason: reasonOf(state) })),
       );
     } else {
       card.append(askHead('mcp', M.elicitation_title), who(ask.name ? `@${ask.name} · ${ask.server}` : ask.server));
@@ -4920,16 +4950,17 @@
         iconButton('secondary quiet', 'stop', M.elicitation_cancel, () => answerAsk(ask, state, { reply: 'cancel' })),
       );
     }
-    if (state.reason) card.append(el('p', 'field-error first', state.reason));
     card.append(row);
-    if (state.busy) for (const control of card.querySelectorAll('button, input, select')) control.disabled = true;
-    return card;
+    return showAnswer(card, state);
   }
   function renderAsks(c) {
     const asks = c.asks || [];
-    // 答え終えて消えた頼みの様子は捨てる（同じ質問がまた届いたら、初めから答えられる）
-    for (const [id, state] of waits) if (state.done && state.key === c.key && !asks.some((ask) => ask.id === id)) waits.delete(id);
-    const sig = asks.length ? JSON.stringify(asks.map((ask) => [ask, waits.has(ask.id) ? waits.get(ask.id).rev : 0])) : null;
+    // 消えたカードの様子と書きかけは捨てる（同じ中身の確認や質問がまた届いたら、初めから答えられる）
+    const live = [c.permission, c.question, ...asks].filter((card) => card && card.id).map(({ id }) => id);
+    const plugins = [...(c.plugin_commands || []), c.lsp_offer].filter(Boolean).map(pluginId);
+    const posts = c.items.filter(({ card }) => card && ['permission', 'question'].includes(card.state)).map(({ card }) => card.id);
+    cards.follow(c.key, [...live, ...plugins], posts);
+    const sig = asks.length ? JSON.stringify(asks.map((ask) => [ask, ask.id ? cards.of(c.key, ask.id).rev : 0])) : null;
     setAsk('waits', sig, () => {
       const box = el('div', 'waits');
       box.append(...asks.map((ask) => askCard(ask, c.key)));
@@ -4938,13 +4969,14 @@
   }
 
   // プラグインのコマンドの確認と、言語サーバーのおすすめ
+  const pluginId = ({ id }) => `plugin:${id}`;
   function renderPlugins(c) {
     const commands = c.plugin_commands || [];
     const offer = c.lsp_offer;
     setAsk('plugins', commands.length || offer ? JSON.stringify([commands, offer]) : null, () => {
       const box = el('div', 'waits');
       const card = (one, title, from, kind, args, buttons) => {
-        const node = el('section', 'card ask');
+        const node = askSection(cards.of(c.key, pluginId(one)));
         node.append(askHead('mcp', title), el('div', 'ask-agent', from), el('p', 'lead', one.text));
         if (one.note || one.place) node.append(el('p', 'field-note first', one.note || one.place));
         if (one.lines) node.append(el('pre', 'plugin-lines', one.lines.join('\n')));
@@ -5089,11 +5121,18 @@
     const working = (c.working || []).length ? M.event_started.replace('{name}', c.working.length > 1 ? `${c.working[0]} +${c.working.length - 1}` : c.working[0]) : '';
     if (shell.working.textContent !== working) shell.working.textContent = working;
     if (fresh) landing = c.key;
-    setAsk('permission', c.permission ? JSON.stringify(c.permission) : null, () => permissionCard(c.permission, (reply, reason) => send({ type: 'permission', agent: c.key, id: c.permission.id, reply, reason })));
+    // 会話の確認と質問に答える
+    const asking = (kind, card) => {
+      const state = cards.of(c.key, card.id);
+      return { rev: state.rev, state, reply: (args) => answerAsk({ kind, id: card.id, agent: c.key }, state, args) };
+    };
+    const permission = c.permission ? asking('permission', c.permission) : null;
+    setAsk('permission', permission ? JSON.stringify([c.permission, permission.rev]) : null, () => showAnswer(permissionCard(c.permission, permission.state, (reply, reason) => permission.reply({ reply, reason })), permission.state));
     // 質問のカードは、カードと同じ答えかけを見て、選んだ選択肢が変わった・答えかけが替わったときも作り直す
     // （書いた文は欄が持つので、打っている間は作り直さない）
-    const answers = c.question ? draftOf(c.question) : null;
-    setAsk('question', c.question ? JSON.stringify([c.question, answers.map((answer) => answer.picked)]) : null, () => questionCard(c.question, answers, (picked) => send({ type: 'question', agent: c.key, id: c.question.id, answers: picked })), answers);
+    const question = c.question ? asking('question', c.question) : null;
+    const answers = question ? draftOf(c.question, question.state) : null;
+    setAsk('question', c.question ? JSON.stringify([c.question, question.rev, answers.map((answer) => answer.picked)]) : null, () => showAnswer(questionCard(c.question, question.state, (picked) => question.reply({ answers: picked })), question.state), answers);
     renderAsks(c);
     renderPlugins(c);
     setAsk('scheduled', (c.scheduled || []).length ? JSON.stringify([c.scheduled, dayMark(Date.now() / 1000)]) : null, () => scheduleCard(c));
@@ -5130,8 +5169,7 @@
 
   // 読んでいる所の件（上の帯の下の端にかかる、いちばん上の件）と、その画面の中の位置
   function readingAnchor() {
-    const bar = document.querySelector('.bar');
-    const edge = bar ? bar.getBoundingClientRect().bottom : 0;
+    const edge = $('top').getBoundingClientRect().bottom;
     for (const { node } of shell.entries.values()) {
       const rect = node.getBoundingClientRect();
       if (rect.bottom > edge) return { node, top: rect.top };
@@ -7239,6 +7277,7 @@
     else renderHome(view);
     // バーは幅を測るので、中身を入れ終えてから（空のまま測ると、ページが縮んだとみなされてスクロールが先頭へ飛ぶ）
     layoutBar();
+    drawAwaiting();
     // 打っていた欄が作り直されたときだけ、同じ欄の同じ位置に戻す（直しただけなら欄はそのまま）
     if (keep && !focused.isConnected) {
       const again = view.querySelector(`.${keep.name}`);
@@ -7414,7 +7453,7 @@
       openTools.clear();
       toolDetails.clear();
       sendOpen();
-    }
+    } else if (inPanel() !== sentPanel) sendOpen();
     // 変更の一覧を離れたら、見張りをやめてもらう
     if (!inScm()) watchScm(false);
     // ターミナルの画面を離れたら、見るのをやめる（送り続けさせない）
@@ -7596,10 +7635,12 @@
     navigator.serviceWorker.addEventListener('message', (event) => {
       const data = event.data || {};
       if (data.type !== OPEN_AGENT || typeof data.agent !== 'string') return;
-      if (opened() !== data.agent) go({ a: data.agent });
+      if (Place.leads({ key: opened(), panel: inPanel() }, data.agent)) go({ a: data.agent });
     });
   }
 
+  $('awaiting').append(icon('warning'), el('span', '', M.waiting), icon('chevron'));
+  $('awaiting').addEventListener('click', () => back({ a: opened() }));
   $('back').append(icon('back'));
   $('back').setAttribute('aria-label', M.back);
   const back = (params, trail = null) => go(params, trail, false, 'back');
@@ -7657,7 +7698,7 @@
     composing.clear();
     keepDrafts();
     try { await post('/api/logout', {}); } catch { /* もう切れていても、ログインの画面へ戻す */ }
-    signedOut();
+    signedOut('');
   });
   // 絵と名前がそろってから、バーに割り当てる
   renderPush();

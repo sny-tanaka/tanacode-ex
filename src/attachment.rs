@@ -606,6 +606,17 @@ pub(crate) fn claude_code_input(prompt: &str, images: &[Image], uuid: Option<&st
     format!("{line}\n")
 }
 
+/// 作業の途中で書く依頼の 1 行。今のターンのツールの切れ目で読ませます。`origin` は、スマホから来た発言と見分けるため付けません。
+pub(crate) fn claude_code_steer(prompt: &str, uuid: &str) -> String {
+    let line = json!({
+        "type": "user",
+        "message": {"role": "user", "content": [{"type": "text", "text": prompt}]},
+        "uuid": uuid,
+        "priority": "next",
+    });
+    format!("{line}\n")
+}
+
 /// 今のターンが終わってから別のターンにする発言の印（Claude Code の `priority`）。
 pub(crate) const LATER_PRIORITY: &str = "later";
 

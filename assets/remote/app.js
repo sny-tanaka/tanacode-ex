@@ -3666,6 +3666,14 @@
       row.append(el('span', 'queue-text', entry.text));
       const back = backs.has(entry.id);
       if (back || entry.leaving) row.append(el('span', 'queue-note', back ? M.queue_returning : M.queue_leaving));
+      else if (entry.unsure) {
+        row.append(el('span', 'queue-note', M.queue_unsure));
+        const again = button('queue-remove', undefined, (event) => { markTap(event); again.disabled = true; press('queue_resend', { agent: c.key, queued: entry.id }, () => { again.disabled = false; }); });
+        again.append(icon('reload'));
+        again.title = M.queue_send_again;
+        again.setAttribute('aria-label', `${M.queue_send_again}: ${entry.text}`);
+        row.append(again);
+      }
       const remove = button('queue-remove', undefined, (event) => { markTap(event); takeBack(c.key, entry.id); });
       remove.append(icon('close'));
       remove.title = M.update_queue_cancel;

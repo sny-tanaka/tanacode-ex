@@ -275,6 +275,7 @@ pub(super) async fn run(connection: &Connection, model: &str, run: OwnLoop<'_>) 
         tools,
         tx,
         requests,
+        steers: _,
         mut session,
         context,
         // 置き場がある（親の会話）ときは `codex_app` が app-server で受けるので、ここに来るのは置き場の無い依頼だけ。

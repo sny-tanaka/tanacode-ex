@@ -6,7 +6,8 @@
 //! `codex-rs/app-server-protocol` の型（v2）に合わせ、使うのは次のものだけです。
 //! - 頼み: `initialize`（と知らせ `initialized`）・`thread/start`・`thread/resume`・`turn/start`・`turn/interrupt`
 //! - 知らせ: `item/started`・`item/completed`・`turn/started`・`turn/completed`・`error`
-//! - 頼みの続き: `turn/steer`（断ったわけなどを、動いているターンに届ける）
+//! - 頼みの続き: `turn/steer`（断ったわけなどと、作業の途中の依頼を、動いているターンに届ける。依頼には
+//!   `clientUserMessageId` を付け、同じ ID の `userMessage` の項目で会話に入ったと分かる）
 //! - CLI からの頼み: 組み込みのコマンドと変更の確認は Runtime に回す（`codex_tools`）。ほかの確認・質問はすべて断る
 //!
 //! 設定の上書き（使わせないツールを切る・MCP サーバー・サンドボックス・確認の決まり）は、`thread/start`・
@@ -643,8 +644,14 @@ fn exec_item(item: &Value) -> Value {
 
 /// 依頼（`turn/start`）の中身。組み込みを使わせるときは、確認を通したコマンドと変更を tanacode-ex のツールと同じ権限で
 /// 動かさせ（サンドボックス無し）、確認の決まりも依頼ごとに言い直す。
-fn turn_params(thread_id: &str, input: Value, effort: Option<&str>, builtin: bool) -> Value {
-    let mut params = json!({"threadId": thread_id, "input": input});
+fn turn_params(
+    thread_id: &str,
+    (input, client_id): (Value, &str),
+    effort: Option<&str>,
+    builtin: bool,
+) -> Value {
+    let mut params =
+        json!({"threadId": thread_id, "input": input, "clientUserMessageId": client_id});
     if let Some(effort) = effort {
         params["effort"] = json!(effort);
     }
@@ -673,6 +680,58 @@ struct Turn<'a, 'b> {
     handover: &'a Handover,
     /// 組み込みのツールの確認（使わせるときだけ）。
     gate: Option<&'b mut Gate<'a>>,
+    /// 作業の途中の依頼。
+    steers: &'b mut Option<tokio::sync::mpsc::Receiver<super::Steer>>,
+}
+
+/// `turn/steer` で渡し、会話に入ったとまだ分からない途中の依頼。
+struct Steering {
+    /// 頼みの番号。
+    rpc: Value,
+    /// 受け付けの答えが来た。
+    accepted: bool,
+    written: super::Written,
+}
+
+/// 会話に入った人の発言の項目なら、こちらで付けた ID（付けていない・知らない CLI なら空）。
+fn user_message(item: &Value) -> Option<&str> {
+    (item["type"] == "userMessage").then(|| item["clientId"].as_str().unwrap_or_default())
+}
+
+/// ターンが終わったのに会話に入らなかった途中の依頼の行方を決めます。Codex は、止めると、受け付けただけの依頼を捨てます
+/// （Codex CLI 0.180.0 の app-server を偽の API につないで確かめた）。
+async fn settle(io: &mut Io, mut steering: Steering, interrupted: bool, handover: &Handover) {
+    // ターンの終わりと行き違ったときは、受け付けたかの答えがあとから来る。
+    let mut refused = false;
+    if !steering.accepted {
+        let answer = tokio::time::timeout(super::STEER_SETTLE, async {
+            loop {
+                match io.next_message().await {
+                    Ok(Some(message)) if message["id"] == steering.rpc => {
+                        return Some(message.get("error").is_none());
+                    }
+                    Ok(Some(message))
+                        if message.get("method").is_some() && message.get("id").is_some() =>
+                    {
+                        let _ = io.decline(&message).await;
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => return None,
+                }
+            }
+        })
+        .await;
+        if let Ok(Some(accepted)) = answer {
+            refused = !accepted;
+            steering.accepted = accepted;
+        }
+    }
+    if refused || (interrupted && steering.accepted) {
+        handover.passed_back(false);
+    } else {
+        handover.passed_unknown();
+    }
+    steering.written.received();
 }
 
 impl Turn<'_, '_> {
@@ -691,9 +750,11 @@ impl Turn<'_, '_> {
             mut interrupts,
             handover,
             mut gate,
+            steers,
         } = self;
         let fail = |error: anyhow::Error, started: bool| Failure { error, started };
-        let params = turn_params(thread_id, input, effort, gate.is_some());
+        let own_id = uuid::Uuid::new_v4().to_string();
+        let params = turn_params(thread_id, (input, &own_id), effort, gate.is_some());
         let start_id = io
             .start_request("turn/start", params)
             .await
@@ -705,6 +766,10 @@ impl Turn<'_, '_> {
         // 人が止めた。ターンの番号が分かったら（分かっていれば すぐ）CLI に止める頼みを送る。
         let mut interrupted = false;
         let mut interrupt_sent = false;
+        // 発言に付けた ID を項目に付けて返す CLI か（この依頼の発言の項目で分かる）。返さなければ、途中の依頼が届いたかを
+        // 確かめられない。
+        let mut echoes: Option<bool> = None;
+        let mut steering: Option<Steering> = None;
         loop {
             if interrupted
                 && !interrupt_sent
@@ -729,6 +794,34 @@ impl Turn<'_, '_> {
                     } else {
                         interrupts = None;
                     }
+                    continue;
+                }
+                steer = super::next_steer(steers), if steering.is_none() => {
+                    let refused = match turn_id.as_deref() {
+                        _ if echoes == Some(false) => super::Taken::Unsupported,
+                        Some(turn) if echoes.is_some() && !interrupted => {
+                            let id = uuid::Uuid::new_v4().to_string();
+                            let params = json!({
+                                "threadId": thread_id,
+                                "expectedTurnId": turn,
+                                "clientUserMessageId": id,
+                                "input": [{"type": "text", "text": steer.prompt}],
+                            });
+                            handover.passed_written();
+                            let rpc = io
+                                .start_request("turn/steer", params)
+                                .await
+                                .map_err(|error| fail(error, stream.started))?;
+                            steering = Some(Steering {
+                                rpc: json!(rpc),
+                                accepted: false,
+                                written: super::Written { id, answer: Some(steer.answer) },
+                            });
+                            continue;
+                        }
+                        _ => super::Taken::NotNow,
+                    };
+                    let _ = steer.answer.send(refused);
                     continue;
                 }
                 next = async {
@@ -795,6 +888,16 @@ impl Turn<'_, '_> {
                         // app-server が依頼を受け付けた。
                         handover.taken();
                         turn_id = message["result"]["turn"]["id"].as_str().map(str::to_owned);
+                    } else if let Some(mut sent) = steering.take_if(|sent| sent.rpc == *id) {
+                        // ターンが先に終わっていた（足せないターンだった）なら、入っていない。
+                        if message.get("error").is_some() {
+                            handover.passed_back(false);
+                            sent.written.received();
+                        } else {
+                            sent.written.received();
+                            sent.accepted = true;
+                            steering = Some(sent);
+                        }
                     }
                 }
                 (Some(method), None) => {
@@ -806,6 +909,17 @@ impl Turn<'_, '_> {
                         }
                         "item/started" | "item/completed" => {
                             let done = method == "item/completed";
+                            if let Some(id) = user_message(&params["item"]) {
+                                echoes.get_or_insert(id == own_id);
+                                if done
+                                    && let Some(mut sent) =
+                                        steering.take_if(|sent| sent.written.id == id)
+                                {
+                                    handover.passed_arrived(history);
+                                    sent.written.received();
+                                }
+                                continue;
+                            }
                             // 組み込みのツールは、tanacode-ex のツールの呼び出しと同じ形で会話に残す。
                             if let Some((items, unapproved)) = gate
                                 .as_mut()
@@ -857,6 +971,10 @@ impl Turn<'_, '_> {
                                 stream.item(&item, true, history, tx);
                             }
                             let turn = &params["turn"];
+                            if let Some(sent) = steering.take() {
+                                let stopped = turn["status"] == "interrupted";
+                                settle(io, sent, stopped, handover).await;
+                            }
                             match turn["status"].as_str().unwrap_or_default() {
                                 "interrupted" => return Ok(TurnEnd::Interrupted(stream.thread_id)),
                                 "failed" => {
@@ -967,6 +1085,7 @@ pub(super) async fn run(connection: &Connection, model: &str, run: OwnLoop<'_>) 
         tools,
         tx,
         requests,
+        mut steers,
         mut session,
         context,
         live,
@@ -1033,6 +1152,7 @@ pub(super) async fn run(connection: &Connection, model: &str, run: OwnLoop<'_>) 
             interrupts: interrupts.clone(),
             handover,
             gate: gate.as_mut(),
+            steers: &mut steers,
         };
         match turn
             .run(
@@ -1095,6 +1215,7 @@ pub(super) async fn run(connection: &Connection, model: &str, run: OwnLoop<'_>) 
                     tools,
                     tx,
                     requests,
+                    steers,
                     session,
                     context,
                     live,
@@ -1106,7 +1227,7 @@ pub(super) async fn run(connection: &Connection, model: &str, run: OwnLoop<'_>) 
             Err(StartError::Server(error)) => {
                 mark_unavailable(&cli);
                 let _ = tx.send(UiEvent::Aside(fallback_aside(&error)));
-                drop(server);
+                drop((server, steers));
                 // exec の依頼では止める見張りを持たない（持ったままだと、止めたときに Runtime が CLI の中で止まるのを待つ）。
                 drop(interrupts);
                 let run = OwnLoop {
@@ -1118,6 +1239,7 @@ pub(super) async fn run(connection: &Connection, model: &str, run: OwnLoop<'_>) 
                     tools,
                     tx,
                     requests,
+                    steers: None,
                     session,
                     context,
                     live: None,
@@ -1148,6 +1270,7 @@ pub(super) async fn run(connection: &Connection, model: &str, run: OwnLoop<'_>) 
             interrupts: interrupts.clone(),
             handover,
             gate: gate.as_mut(),
+            steers: &mut steers,
         };
         match turn
             .run(
@@ -1194,6 +1317,7 @@ pub(super) async fn run(connection: &Connection, model: &str, run: OwnLoop<'_>) 
                     tools,
                     tx,
                     requests,
+                    steers,
                     session,
                     context,
                     live,
@@ -1281,8 +1405,12 @@ fn blocked_aside(blocked: &[&str]) -> Option<Aside> {
 }
 
 /// この依頼を `codex exec` の道で動かします（app-server を使えない CLI のとき）。立ち上げたままにはしない。
-async fn exec(connection: &Connection, model: &str, run: OwnLoop<'_>) -> Result<LoopEnd> {
-    super::codex::run(connection, model, OwnLoop { live: None, ..run })
+async fn exec(connection: &Connection, model: &str, mut run: OwnLoop<'_>) -> Result<LoopEnd> {
+    run.live = None;
+    // 途中で入力を足す方法が無い。
+    run.steers = None;
+    super::mark_steer_refused(&connection.id, model);
+    super::codex::run(connection, model, run)
         .await
         .map(LoopEnd::Answered)
 }
@@ -1748,13 +1876,15 @@ mod tests {
         let start = settings.params(None);
         assert_eq!(start["sandbox"], "read-only");
         assert_eq!(start["approvalPolicy"], "untrusted");
-        let turn = turn_params("thr-1", json!([]), None, true);
+        let turn = turn_params("thr-1", (json!([]), "m-1"), None, true);
         assert_eq!(turn["approvalPolicy"], "untrusted");
         assert_eq!(turn["sandboxPolicy"], json!({"type": "dangerFullAccess"}));
-        let plain = turn_params("thr-1", json!([]), Some("high"), false);
+        let plain = turn_params("thr-1", (json!([]), "m-1"), Some("high"), false);
         assert_eq!(
             plain,
-            json!({"threadId": "thr-1", "input": [], "effort": "high"})
+            json!({
+                "threadId": "thr-1", "input": [], "clientUserMessageId": "m-1", "effort": "high"
+            })
         );
     }
 }

@@ -320,7 +320,6 @@ fn 途中で届けられる接続のときだけ_切れ目で届くと出す() {
     work(&mut app, &first);
     app.agents[1].inbox.push_back(typed("追加"));
     let step = app.l.t("queue_note_step");
-    let busy = app.l.t("queue_note_busy");
     assert_eq!(app.queue_head(1).note.as_deref(), Some(step.as_str()));
     app.agents[1].inbox.clear();
     reply(&mut app, &first, "@a こちら");
@@ -328,11 +327,202 @@ fn 途中で届けられる接続のときだけ_切れ目で届くと出す() {
     assert_eq!(app.queue_note(1, &first), Some("queue_note_step"));
     assert_eq!(app.queue_note(1, &second), Some("queue_note_busy"));
     for kind in [ProviderKind::Claude, ProviderKind::Codex] {
-        app.agents[1].steer_on = Some(running(kind));
-        assert_eq!(app.queue_note(1, &first), Some("queue_note_busy"));
-        assert!(next(&mut app).is_none());
-        app.agents[1].inbox.push_front(typed("追加"));
-        assert_eq!(app.queue_head(1).note.as_deref(), Some(busy.as_str()));
-        app.agents[1].inbox.pop_front();
+        // 途中の依頼に対応していないと分かった CLI。
+        let old = (format!("old-{}", kind.id()), kind, "m".to_owned());
+        crate::provider::mark_steer_refused(&old.0, &old.2);
+        for (on, step) in [(running(kind), true), (old, false)] {
+            app.agents[1].steer_on = Some(on);
+            let key = if step {
+                "queue_note_step"
+            } else {
+                "queue_note_busy"
+            };
+            assert_eq!(app.queue_note(1, &first), Some(key));
+            app.agents[1].inbox.push_front(typed("追加"));
+            assert_eq!(app.queue_head(1).note, Some(app.l.t(key)));
+            app.agents[1].inbox.pop_front();
+        }
     }
+}
+
+/// 通知・トーストと、投稿の数。
+fn noise(app: &TanacodeApp) -> (usize, usize, usize, usize, usize) {
+    (
+        app.notices.len(),
+        app.os_notices.len(),
+        app.push_notices.len(),
+        app.toasts.texts().len(),
+        app.channels[0].posts.len(),
+    )
+}
+
+#[test]
+fn 届いたか分からない依頼は_人がもう一度送るまで始めず_送れば1回だけ始まる() {
+    let (mut app, [first, _], _dir) = app();
+    work(&mut app, &first);
+    app.window_focused = false;
+    app.agents[1].steer_on = Some(running(ProviderKind::Claude));
+    let delivery = typed("追加");
+    let id = delivery.typed().unwrap().id.clone();
+    app.agents[1].inbox.push_back(delivery);
+    // Claude Code は自分で案内を添える。
+    assert_eq!(next(&mut app).unwrap().request.prompt, "追加");
+    let before = noise(&app);
+    app.steer_news(1, News::Unknown);
+    assert_eq!(noise(&app), before);
+    assert!(shown(&app).is_empty() && saved(&app).is_empty());
+    // 後ろの依頼は止めない。
+    app.agents[1].inbox.push_back(typed("次"));
+    assert_eq!(next(&mut app).unwrap().text, "次");
+    app.steer_news(1, News::Arrived);
+    let row = app.queue_for_phone(1)["queue"]["rows"][0].clone();
+    assert_eq!(
+        (&row["text"], &row["unsure"]),
+        (&"追加".into(), &true.into())
+    );
+    assert_eq!(app.queue_head(1).note, None);
+    assert!(!app.next_waits(1));
+    // 作業が終わっても、手が空いても始まらない。
+    app.agents[1].tx.send(UiEvent::Finished).unwrap();
+    app.handle_events(1.0);
+    app.start_idle_inboxes(2.0);
+    assert!(!app.agents[1].busy);
+    let resend = crate::remote_app::QueueAction::Resend { id: id.clone() };
+    app.answer_queue_request(1, &resend);
+    app.answer_queue_request(1, &resend);
+    app.start_idle_inboxes(3.0);
+    assert!(app.agents[1].busy);
+    assert_eq!(shown(&app), ["次", "追加"]);
+    assert!(app.agents[1].unsure.is_empty() && app.agents[1].inbox.is_empty());
+}
+
+#[test]
+fn 届いたか分からない依頼を取り消すと_始まらずに文が戻る() {
+    let (mut app, [first, _], _dir) = app();
+    work(&mut app, &first);
+    app.agents[1].steer_on = Some(running(ProviderKind::Codex));
+    for text in ["Mac で取り消す", "スマホで取り消す"] {
+        app.agents[1].inbox.push_back(typed(text));
+        assert!(next(&mut app).is_some());
+        app.steer_news(1, News::Unknown);
+    }
+    let ids: Vec<String> = app.agents[1]
+        .unsure
+        .iter()
+        .map(|delivery| delivery.typed().unwrap().id.clone())
+        .collect();
+    app.cancel_queued(1, &ids[0]);
+    let take = crate::remote_app::QueueAction::Take {
+        id: ids[1].clone(),
+        token: "t".to_owned(),
+    };
+    assert_eq!(
+        app.answer_queue_request(1, &take)["text"],
+        "スマホで取り消す"
+    );
+    // スマホが受け取ったと返す前に作業が終わっても、始まらない。
+    app.agents[1].tx.send(UiEvent::Finished).unwrap();
+    app.handle_events(1.0);
+    app.start_idle_inboxes(2.0);
+    assert!(!app.agents[1].busy);
+    let taken = crate::remote_app::QueueAction::Taken {
+        id: ids[1].clone(),
+        token: "t".to_owned(),
+    };
+    assert_eq!(app.answer_queue_request(1, &taken)["state"], "returned");
+    assert!(app.agents[1].unsure.is_empty() && app.agents[1].inbox.is_empty());
+}
+
+#[test]
+fn 届いたか分からない返信は_投稿の下に出し_もう一度依頼できる() {
+    let (mut app, [first, _], _dir) = app();
+    work(&mut app, &first);
+    app.window_focused = false;
+    app.agents[1].steer_on = Some(running(ProviderKind::Claude));
+    let post = reply(&mut app, &first, "@a 追加");
+    assert!(next(&mut app).is_some());
+    let before = noise(&app);
+    app.steer_news(1, News::Unknown);
+    assert_eq!(noise(&app), before);
+    assert!(app.agents[1].unsure.is_empty() && app.agents[1].inbox.is_empty());
+    let ends = |app: &TanacodeApp| app.channels[0].find(&post).unwrap().quiet.clone();
+    assert!(matches!(
+        ends(&app)[..],
+        [channel::EndMark {
+            end: channel::WorkEnd::Unsure { .. },
+            ..
+        }]
+    ));
+    let agent = app.agents[1].key.clone();
+    app.ask_again(0, &post, &agent, 2.0);
+    assert!(ends(&app).is_empty());
+    assert_eq!(app.agents[1].inbox.len(), 1);
+}
+
+#[test]
+fn 渡している途中で落ちたら_api_は順番待ちに_cli_は分からない依頼に戻る() {
+    let dir = tempfile::tempdir().unwrap();
+    for (kind, unsure) in [
+        (ProviderKind::Compatible, false),
+        (ProviderKind::Claude, true),
+        (ProviderKind::Codex, true),
+    ] {
+        let (mut app, [first, _], _dir) = app();
+        work(&mut app, &first);
+        app.agents[1].steer_on = Some(running(kind));
+        app.agents[1].inbox.push_back(typed("追加"));
+        app.agents[1].inbox.push_back(typed("次"));
+        assert!(next(&mut app).is_some());
+        let stored = app.agents[1].to_stored();
+        let mut db = crate::db::Db::open(&dir.path().join(format!("{}.db", kind.id()))).unwrap();
+        db.save_channel(&app.channels[0]).unwrap();
+        db.save_agent(&stored).unwrap();
+        let read = db.load_agents().unwrap().remove(0);
+        let texts = |list: &[Delivery]| -> Vec<String> {
+            list.iter().map(|delivery| delivery.text.clone()).collect()
+        };
+        let (waiting, lost): (&[&str], &[&str]) = if unsure {
+            (&["次"], &["追加"])
+        } else {
+            (&["追加", "次"], &[])
+        };
+        assert_eq!(texts(&read.inbox), waiting);
+        assert_eq!(texts(&read.unsure), lost);
+        // 渡している間は、どちらも順番待ちとして見せる。
+        assert_eq!(app.agents[1].queue_rows().count(), 2);
+        assert!(app.agents[1].queue_rows().all(|(_, unsure)| !unsure));
+    }
+}
+
+#[test]
+fn 届いたか分からない依頼は_許可の根拠にせず_禁止としては残し_もう一度送っても2回数えない() {
+    use crate::judge::{Added, AddedNow, UserWords};
+    let user = UserText::own("push して");
+    let sent = Added {
+        said: vec![7],
+        ..Added::of(&user)
+    };
+    let (added, work) = (AddedNow::default(), crate::work_words::LiveWork::default());
+    added.push(sent.clone(), "push して".to_owned());
+    assert_eq!(work.words(&added).added.len(), 1);
+    added.doubt();
+    let words = work.words(&added);
+    assert!(words.added.is_empty());
+    assert_eq!(words.later, ["push して"]);
+    assert!(added.texts().is_empty());
+    // 普段の判定にも、許可にはならないと伝えて見せる。
+    let shown = crate::master_ask::source_text(
+        crate::judge::TaskSource::User,
+        &added.with(&UserWords::default()),
+    );
+    assert!(shown.contains("never as permission"));
+    added.push(sent, "push して".to_owned());
+    let words = work.words(&added);
+    assert_eq!((words.added.len(), words.later.len()), (1, 0));
+    // 記録の番号が無いときは、文で見分ける。
+    let other = AddedNow::default();
+    other.push(Added::of(&user), "push して".to_owned());
+    other.doubt();
+    other.push(Added::of(&user), "push して".to_owned());
+    assert_eq!(other.with(&UserWords::default()).added.len(), 1);
 }

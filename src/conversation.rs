@@ -3139,6 +3139,8 @@ pub(super) enum ChannelEvent<'a> {
     Quiet { name: &'a str },
     /// エラーで停止した。
     Failed { name: &'a str },
+    /// 作業の途中で渡した返信が、届いたか分からない。
+    Unsure { name: &'a str },
     /// 利用枠の上限で停止した。`resume` は自動で再開する時刻（表示する形）。
     UsageLimit {
         name: &'a str,
@@ -3187,6 +3189,11 @@ impl<'a> ChannelEvent<'a> {
                 "event_failed",
                 Some(name),
             ),
+            Self::Unsure { name } => (
+                EventMark::Icon(Icon::Warning, theme::WARN),
+                "event_unsure",
+                Some(name),
+            ),
             Self::UsageLimit { name, ref resume } => (
                 EventMark::Icon(Icon::Warning, theme::WARN),
                 if resume.is_some() {
@@ -3230,6 +3237,7 @@ pub(super) fn work_end_row<'a>(
     match end {
         WorkEnd::Quiet => ChannelEvent::Quiet { name }.row(l, None),
         WorkEnd::Failed { at } => ChannelEvent::Failed { name }.row(l, Some(post_clock(at, now))),
+        WorkEnd::Unsure { at } => ChannelEvent::Unsure { name }.row(l, Some(post_clock(at, now))),
         WorkEnd::UsageLimit { at, resume_at } => {
             let resume = resume_at.map(|at| post_clock(at, now));
             ChannelEvent::UsageLimit { name, resume }.row(l, Some(post_clock(at, now)))
@@ -4256,7 +4264,10 @@ pub(super) fn post_row(
     // 投稿せずに終えた・失敗した・利用枠の上限で停止した作業は、投稿の下に出来事の行で出す。
     for ((name, end, refused), mark) in row.quiet.iter().zip(&post.quiet) {
         event_row(ui, &work_end_row(l, name, *end, view.now));
-        if matches!(end, crate::channel::WorkEnd::Failed { .. }) {
+        if matches!(
+            end,
+            crate::channel::WorkEnd::Failed { .. } | crate::channel::WorkEnd::Unsure { .. }
+        ) {
             ui.horizontal(|ui| {
                 // 上の行の文の頭にそろえる。
                 ui.add_space(tokens::SP_16 + tokens::AV_36 + tokens::SP_12);

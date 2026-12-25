@@ -17,6 +17,7 @@ use crate::attachment::Image;
 use crate::channel::PART_KEY;
 use crate::part::Part;
 use crate::runtime::{Message, UiEvent, UiSender};
+use crate::steer::News;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -571,6 +572,17 @@ struct State {
     recorded: Vec<ShownPost>,
     /// 作業の切れ目で会話に足し、まだモデルに届いていない依頼（会話の中の位置と中身。1 件だけ）。
     steered: Option<(usize, Undelivered)>,
+    /// 作業の途中で、会話を自分で持つ接続（CLI）に渡し、届いたとまだ分からない依頼（1 件だけ）。
+    passed: Option<Passed>,
+}
+
+/// CLI に渡した途中の依頼。
+struct Passed {
+    request: Undelivered,
+    /// 判定に見せる途中の追加。届かずに戻すときに外す。
+    added: crate::judge::AddedNow,
+    /// CLI に書いた。書く前に終わったなら、届いていないと分かる。
+    written: bool,
 }
 
 impl State {
@@ -640,6 +652,7 @@ impl Handover {
             held: Vec::new(),
             recorded: Vec::new(),
             steered: None,
+            passed: None,
         }))))
     }
 
@@ -850,10 +863,23 @@ impl Handover {
         true
     }
 
+    /// 作業の切れ目で、CLI に渡す依頼を控えます。このあとの行方は、アダプターが下の `passed_*` で知らせます。
+    pub(crate) fn pass(&self, request: Undelivered, added: crate::judge::AddedNow) {
+        if let Some(mut state) = self.state() {
+            state.passed = Some(Passed {
+                request,
+                added,
+                written: false,
+            });
+        }
+    }
+
     /// 依頼が終わった。渡らずに残った物を返す。止めたのに会話にまだ入っていない依頼の文は、`history` に足す。
     pub(crate) fn finish(&self, end: End, history: &mut Vec<Message>) -> Left {
         // 届く前に終わった途中の依頼は、順番待ちに残っている（画面が戻す）ので、会話には残さない。
         self.unsteer(history);
+        // アダプターが行方を知らせる前に、手放されたか落ちた。
+        self.passed_unknown();
         let Some(mut state) = self.state() else {
             return Left::default();
         };
@@ -1063,9 +1089,72 @@ impl Handover {
             state.deliver();
             state.flush_tools();
             if let Some((_, request)) = state.steered.take() {
-                let _ = state.tx.send(UiEvent::Steer(crate::steer::News::Arrived));
+                let _ = state.tx.send(UiEvent::Steer(News::Arrived));
                 state.tell(request.read());
             }
+        }
+    }
+
+    /// 途中の依頼を CLI に書いた。
+    pub(crate) fn passed_written(&self) {
+        if let Some(passed) = self
+            .state()
+            .as_mut()
+            .and_then(|state| state.passed.as_mut())
+        {
+            passed.written = true;
+        }
+    }
+
+    /// 途中の依頼を CLI に書いて、行方を待っているか。
+    pub(crate) fn passed_is_written(&self) -> bool {
+        self.state()
+            .as_ref()
+            .and_then(|state| state.passed.as_ref())
+            .is_some_and(|passed| passed.written)
+    }
+
+    /// 途中の依頼が CLI の会話に入った。こちらの会話にも、その位置に足します。
+    pub(crate) fn passed_arrived(&self, history: &mut Vec<Message>) {
+        let Some(mut state) = self.state() else {
+            return;
+        };
+        if let Some(Passed { request, .. }) = state.passed.take() {
+            history.push(Message::User(request.prompt.clone()));
+            let _ = state.tx.send(UiEvent::Steer(News::Arrived));
+            state.tell(request.read());
+        }
+    }
+
+    /// 途中の依頼は CLI の会話に入らなかった。順番待ちに戻します。`refused` なら、この作業ではもう渡しません。
+    pub(crate) fn passed_back(&self, refused: bool) {
+        let Some(mut state) = self.state() else {
+            return;
+        };
+        if let Some(passed) = state.passed.take() {
+            passed.added.take_back();
+            let _ = state.tx.send(UiEvent::Steer(News::Returned { refused }));
+        }
+    }
+
+    /// 途中の依頼が届いたか、もう分からない。人が選ぶまで送り直さず、許可の根拠からも外します。書く前なら順番待ちに戻します。
+    pub(crate) fn passed_unknown(&self) {
+        let written = match self
+            .state()
+            .as_ref()
+            .and_then(|state| state.passed.as_ref())
+        {
+            Some(passed) => passed.written,
+            None => return,
+        };
+        if !written {
+            return self.passed_back(false);
+        }
+        if let Some(mut state) = self.state() {
+            if let Some(passed) = state.passed.take() {
+                passed.added.doubt();
+            }
+            let _ = state.tx.send(UiEvent::Steer(News::Unknown));
         }
     }
 

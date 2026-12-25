@@ -89,6 +89,8 @@ pub(crate) enum WorkEnd {
     Failed { at: u64 },
     /// 利用枠の上限で停止した。自動で再開するなら、その時刻も持つ。
     UsageLimit { at: u64, resume_at: Option<u64> },
+    /// 作業の途中で渡した返信が、届いたか分からない。
+    Unsure { at: u64 },
 }
 
 impl EndMark {
@@ -98,6 +100,7 @@ impl EndMark {
         match self.end {
             WorkEnd::Quiet => json!(self.agent),
             WorkEnd::Failed { at } => json!({"agent": self.agent, "end": "failed", "at": at}),
+            WorkEnd::Unsure { at } => json!({"agent": self.agent, "end": "unsure", "at": at}),
             WorkEnd::UsageLimit { at, resume_at } => json!({
                 "agent": self.agent,
                 "end": "usage_limit",
@@ -121,6 +124,7 @@ impl EndMark {
             agent: id(&value["agent"])?,
             end: match value["end"].as_str()? {
                 "failed" => WorkEnd::Failed { at },
+                "unsure" => WorkEnd::Unsure { at },
                 "usage_limit" => WorkEnd::UsageLimit {
                     at,
                     resume_at: value["resume_at"].as_u64(),
@@ -2428,6 +2432,7 @@ pub(crate) mod tests {
         for end in [
             WorkEnd::Quiet,
             WorkEnd::Failed { at: 5 },
+            WorkEnd::Unsure { at: 6 },
             WorkEnd::UsageLimit {
                 at: 5,
                 resume_at: Some(9),

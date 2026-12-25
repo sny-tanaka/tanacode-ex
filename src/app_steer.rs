@@ -6,6 +6,54 @@ use super::*;
 use crate::steer::{self, Handing, News, Order, Place, Writer};
 
 impl Agent {
+    /// 渡している途中の依頼は、アプリが落ちても接続の側（CLI）に残っているかもしれないか。
+    fn handed_to_cli(&self) -> bool {
+        self.steer_on
+            .as_ref()
+            .is_some_and(|(_, kind, _)| crate::provider::runs_own_loop(*kind))
+    }
+
+    /// 順番待ちとして保存する依頼。
+    pub(super) fn waiting_to_save(&self) -> Vec<Delivery> {
+        if self.handed_to_cli() {
+            self.inbox.iter().cloned().collect()
+        } else {
+            self.waiting().cloned().collect()
+        }
+    }
+
+    /// 届いたか分からない物として保存する依頼。CLI に渡している途中の物も、そのまま落ちたら届いたか分からない。
+    pub(super) fn unsure_to_save(&self) -> Vec<Delivery> {
+        let handing = self.handing.iter().filter(|_| self.handed_to_cli());
+        self.unsure
+            .iter()
+            .chain(handing.map(|handing| &handing.delivery))
+            .cloned()
+            .collect()
+    }
+
+    /// 順番待ちの一覧に出す依頼と、届いたか分からない物か。
+    pub(super) fn queue_rows(&self) -> impl Iterator<Item = (&Delivery, bool)> {
+        self.unsure
+            .iter()
+            .map(|delivery| (delivery, true))
+            .chain(self.waiting().map(|delivery| (delivery, false)))
+    }
+
+    /// 届いたか分からない依頼 `id` を、順番待ちの先頭に入れます。無ければ何もしません。
+    pub(super) fn requeue_unsure(&mut self, id: &str) -> bool {
+        let found = self
+            .unsure
+            .iter()
+            .position(|delivery| delivery.typed().is_some_and(|typed| typed.id == id));
+        let Some(position) = found else {
+            return false;
+        };
+        let delivery = self.unsure.remove(position);
+        self.inbox.push_front(delivery);
+        true
+    }
+
     /// 順番を待っている依頼。渡している途中の物も、届くまではここに入ります。
     pub(super) fn waiting(&self) -> impl Iterator<Item = &Delivery> {
         self.handing
@@ -119,6 +167,13 @@ impl TanacodeApp {
         match news {
             News::Next(answer) => self.hand_over(index, answer),
             News::Arrived => self.steer_arrived(index),
+            News::Unknown => {
+                let agent = &mut self.agents[index];
+                let lost = agent.handing.take().map(|handing| handing.delivery);
+                agent.unsure.extend(lost);
+                self.settle_unsure(index);
+                self.save_agent(index);
+            }
             News::TooLong => {
                 let agent = &mut self.agents[index];
                 agent.steer_too_long = agent.handing.as_ref().map(|held| held.delivery.clone());
@@ -134,6 +189,45 @@ impl TanacodeApp {
                 self.save_agent(index);
             }
         }
+    }
+
+    /// 届いたか分からない依頼のうち、投稿で届いた物を外し、その投稿の下に「もう一度依頼」と一緒に出します。1 対 1 の依頼は、
+    /// 順番待ちの一覧に残します。どちらも通知しません。
+    pub(super) fn settle_unsure(&mut self, index: usize) {
+        let unsure = std::mem::take(&mut self.agents[index].unsure);
+        if unsure.is_empty() {
+            return;
+        }
+        let (typed, posted): (Vec<_>, Vec<_>) = unsure
+            .into_iter()
+            .partition(|delivery| delivery.typed().is_some());
+        self.agents[index].unsure = typed;
+        let end = channel::WorkEnd::Unsure {
+            at: store::now_secs(),
+        };
+        for delivery in &posted {
+            let posts = match &delivery.reason {
+                DeliveryReason::Unmentioned { posts, .. } => posts.as_slice(),
+                _ => std::slice::from_ref(&delivery.post),
+            };
+            for post in posts {
+                self.mark_end(index, &(delivery.channel.clone(), post.clone()), end);
+            }
+        }
+        if !posted.is_empty() {
+            self.save_agent(index);
+        }
+    }
+
+    /// 届いたか分からない依頼 `id` を、人がもう一度送った。作業中なら次の切れ目か作業の後に、手が空いていればすぐ始めます。
+    pub(super) fn resend_unsure(&mut self, index: usize, id: &str) {
+        if !self.agents[index].requeue_unsure(id) {
+            return;
+        }
+        self.agents[index].to_latest = true;
+        // 次の依頼を送ったときと同じく、止めていた依頼も始められるようにする。
+        self.release_typed(index);
+        self.save_agent(index);
     }
 
     /// 切れ目に来たので、届ける依頼を 1 件渡します。届いたと分かるまでは、順番待ちとして保存します。
@@ -165,7 +259,10 @@ impl TanacodeApp {
             self.quoted_for_agent(index, &delivery.channel, quote)
         });
         let mut request = runtime::Undelivered {
-            prompt: steer::message(&prompt),
+            prompt: match &self.agents[index].steer_on {
+                Some((_, kind, _)) => crate::provider::steer_prompt(*kind, &prompt),
+                None => steer::message(&prompt),
+            },
             posts: (!delivery.read_posts.is_empty()).then(|| runtime::PostsRead {
                 channel: delivery.channel.clone(),
                 posts: delivery.read_posts.clone(),

@@ -368,6 +368,8 @@ pub(crate) struct StoredAgent {
     pub provider_session: Option<ProviderSession>,
     /// 動いている間に届き、まだ始めていないメンション（届いた順）。次に起動したときも順に始めます。
     pub inbox: Vec<Delivery>,
+    /// 作業の途中で CLI に渡したが、届いたか分からない依頼。人が選ぶまで始めません。
+    pub unsure: Vec<Delivery>,
     /// このエージェントの接続（`settings::ConnectionProfile::id`）とモデル。無ければ既定の接続とモデルを使います。
     pub connection_id: Option<String>,
     pub model: Option<String>,
@@ -1111,6 +1113,7 @@ pub(crate) mod tests {
             archived: false,
             interrupted: false,
             conversation: Held::Full,
+            unsure: Vec::new(),
             inbox: vec![Delivery {
                 parts: Default::default(),
                 header: "#general で @user が あなたにメンションしました".to_owned(),

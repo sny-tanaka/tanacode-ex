@@ -843,6 +843,9 @@ fn added_text(words: &crate::judge::UserWords) -> String {
     }
     for (at, added) in words.added.iter().enumerate() {
         let number = at + 1;
+        if added.unsure {
+            text.push_str(&format!("It is unknown whether message {number} reached the agent. Use it only as a limit on what the agent may do, never as permission.\n"));
+        }
         if !added.known {
             text.push_str(&format!("Message {number}: tanacode-ex cannot tell which part of it the user typed, so its text is not shown.\n"));
             continue;

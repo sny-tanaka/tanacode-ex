@@ -9,6 +9,8 @@
 //!   CLI がそのターンを始めていたら、人の依頼がそのターンを先に読む（`REMOTE_TURN_MARK` で分ける）。引き取らないと
 //!   決めたとき（アーカイブした・人が止めた・CLI が閉じた・量の上限）だけ、来たことと答えを補足の行に出す。
 //! - それ以外の行は、依頼の間（`Shared::begin` から、その札を手放すまで）だけ依頼に渡す。依頼の外の行は捨てる。
+//! - 作業の途中で書いた依頼（`Steers`）は uuid で追い、写しが出たら届いた印（[`Steered`]）を依頼に渡す。届く前にターンが
+//!   終わると、CLI はその依頼から次のターンを始めるので、その行も同じ依頼に渡す。
 //! - 手元の MCP サーバーへのツールの呼び出しは、依頼のターンの間だけ通す（`ToolAdmit`）。依頼の答えが来たら、札を
 //!   手放す前でも待たせる（すぐあとに来たスマホのターンの呼び出しを、閉じかけの依頼に渡さない）。
 //!
@@ -16,7 +18,10 @@
 //! 標準入力も書き手のタスク 1 つが持ち、依頼・止める要求・Remote Control の入れ切りを、来た順に書きます
 //! （手が空いている CLI にも、入れ切りをすぐ伝えられるように）。
 
-use super::{Refusal, RemoteState, ToolAdmit};
+use super::{
+    Refusal, RemoteState, ToolAdmit,
+    claude_code::{LIFECYCLE, LIFECYCLE_CANCELLED, LIFECYCLE_COMPLETED, LIFECYCLE_DISCARDED},
+};
 use crate::{
     aside::{Aside, AsideKind},
     runtime::UiEvent,
@@ -54,6 +59,33 @@ pub(super) const REMOTE_TURN_MARK: &str = "tanacode_remote_turn";
 pub(super) fn remote_turn(event: &Value) -> Option<String> {
     (event["type"] == REMOTE_TURN_MARK)
         .then(|| event["prompt"].as_str().unwrap_or_default().to_owned())
+}
+
+/// 作業の途中で書いた依頼の行方の印（読み手が依頼に渡す行。CLI は出さない）。
+const STEER_MARK: &str = "tanacode_steer";
+
+/// 作業の途中で書いた依頼の行方。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Steered {
+    /// モデルに渡った。
+    Arrived,
+    /// CLI がモデルに渡さずに終えた（ユーザーの `UserPromptSubmit` のフックが拒否したときなど）。
+    Dropped,
+}
+
+/// 依頼に渡した行が、途中で書いた依頼の行方の印なら、その中身。
+pub(super) fn steered(event: &Value) -> Option<Steered> {
+    (event["type"] == STEER_MARK).then(|| {
+        if event["arrived"] == true {
+            Steered::Arrived
+        } else {
+            Steered::Dropped
+        }
+    })
+}
+
+fn steer_line(steered: Steered) -> String {
+    json!({"type": STEER_MARK, "arrived": steered == Steered::Arrived}).to_string()
 }
 
 fn remote_turn_line(prompt: &str) -> String {
@@ -241,6 +273,9 @@ impl Shared {
                         self.gate.remote.set_foreign_turn(false);
                     }
                     state.active = true;
+                    state.answered = false;
+                    state.silent = false;
+                    state.steered = None;
                     state.awaiting = echo;
                     state.held.clear();
                     state.admit.set(ToolAdmit::Open);
@@ -286,6 +321,9 @@ impl Shared {
             state.admit.set(ToolAdmit::Open);
         }
         state.active = true;
+        // 引き取ったターンには、途中の依頼を書かない。
+        state.answered = true;
+        state.steered = None;
         state.awaiting = None;
         state.held.clear();
         while self.lines.try_recv().is_ok() {}
@@ -293,9 +331,45 @@ impl Shared {
         Ok(Active(self.gate.clone()))
     }
 
+    /// 作業の途中の依頼を書くための口。
+    pub(super) fn steers(&self) -> Steers {
+        Steers(self.gate.clone())
+    }
+
     /// 読み手が知った CLI の会話の ID（無ければ `None`）。
     pub(super) fn session_id(&self) -> Option<String> {
         lock(&self.gate.state).session_id.clone()
+    }
+}
+
+/// 作業の途中の依頼を、読み手に知らせる口。
+pub(super) struct Steers(Arc<Gate>);
+
+/// 途中の依頼を今は書けないわけ。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Closed {
+    /// ターンが終わった・スマホから来たターンの途中。
+    NotNow,
+    /// 依頼の写しを返さない CLI。届いたかを確かめられない。
+    NoEcho,
+}
+
+impl Steers {
+    /// これから書く途中の依頼の uuid を知らせます（書く前に呼ぶ）。
+    pub(super) fn expect(&self, uuid: &str) -> Result<(), Closed> {
+        let mut state = lock(&self.0.state);
+        if !state.active || state.answered || state.inline || state.steered.is_some() {
+            return Err(Closed::NotNow);
+        }
+        if state.awaiting.is_some() {
+            return Err(if state.silent {
+                Closed::NoEcho
+            } else {
+                Closed::NotNow
+            });
+        }
+        state.steered = Some(uuid.to_owned());
+        Ok(())
     }
 }
 
@@ -307,6 +381,7 @@ impl Drop for Active {
         let mut state = lock(&self.0.state);
         state.active = false;
         state.inline = false;
+        state.steered = None;
         state.awaiting = None;
         state.held.clear();
         // 依頼の外に戻る。次に来るほかのターンのツールの呼び出しは、引き取りを待つ（読み手がそのターンを見る前に
@@ -355,6 +430,12 @@ struct GateState {
     connected: bool,
     /// 依頼に付けた印（uuid）。その写しがまだ来ていない間は `Some`。
     awaiting: Option<String>,
+    /// 作業の途中で書いた依頼の uuid。行方が分かるまで `Some`。
+    steered: Option<String>,
+    /// 依頼のターンの答えが出た（このあとに書いた依頼は、別のターンになる）。
+    answered: bool,
+    /// 依頼の写しが出ないまま、そのターンの中身が出た（写しを返さない CLI）。
+    silent: bool,
     /// この CLI が、依頼の写しを返すと分かった（写しを返さない版では、写しを待たずに依頼の行を渡す）。
     echoes: bool,
     /// 依頼の写しより前に来て、どちらのターンのものか分かるまで取っておく行。
@@ -407,6 +488,8 @@ enum Route {
     Adopt,
     /// 依頼より先に CLI が始めたスマホのターン（依頼の文）。その始まりの印を依頼に渡す。
     Ahead(String),
+    /// 作業の途中で書いた依頼の行方が分かった。その印を依頼に渡す。
+    Steer(Steered),
 }
 
 impl Gate {
@@ -463,6 +546,7 @@ fn route_line(line: String, state: &mut GateState, remote: &RemoteState) -> Vec<
             Vec::new()
         }
         Route::Ahead(prompt) => vec![remote_turn_line(&prompt)],
+        Route::Steer(steered) => vec![steer_line(steered)],
     }
 }
 
@@ -532,6 +616,39 @@ fn classify(event: &Value, state: &mut GateState, remote: &RemoteState) -> Route
         remote.set_connected(connected);
         return Route::Kept;
     }
+    // 作業の途中で書いた依頼の写し。モデルに渡すときに出る。前のターンが先に終わっていれば、ここから次のターンが始まる。
+    if kind == "user"
+        && event["isReplay"] == true
+        && state.steered.is_some()
+        && event["uuid"].as_str() == state.steered.as_deref()
+    {
+        if state.awaiting == state.steered {
+            let held = std::mem::take(&mut state.held);
+            settle_held_as_foreign(&held, state, remote);
+        }
+        settle_steer(state);
+        state.answered = false;
+        state.admit.set(ToolAdmit::Open);
+        return Route::Steer(Steered::Arrived);
+    }
+    // 途中の依頼の写しが出ないまま、CLI がその依頼を終えた。
+    if kind == LIFECYCLE
+        && state.steered.is_some()
+        && event["command_uuid"].as_str() == state.steered.as_deref()
+        && matches!(
+            event["state"].as_str(),
+            Some(LIFECYCLE_COMPLETED | LIFECYCLE_CANCELLED | LIFECYCLE_DISCARDED)
+        )
+    {
+        // 止めて取り消した物は、止める要求の答えで分かるので、そのまま渡す。
+        let cancelled = event["state"] == LIFECYCLE_CANCELLED;
+        settle_steer(state);
+        return if cancelled {
+            Route::Request
+        } else {
+            Route::Steer(Steered::Dropped)
+        };
+    }
     // この依頼の写し（`--replay-user-messages`）。印（uuid）で見分ける（写しに `origin.kind = human` が付いていても、
     // スマホの発言と取り違えない）。ここから、この依頼のターン。それより前に取っておいた行は、直前に来たほかの依頼の
     // ターンのもの。
@@ -562,6 +679,7 @@ fn classify(event: &Value, state: &mut GateState, remote: &RemoteState) -> Route
                 remote.set_foreign_turn(false);
             }
             state.inline = true;
+            state.admit.set(ToolAdmit::Open);
             return Route::Ahead(prompt);
         }
         start_foreign(state, remote);
@@ -579,6 +697,9 @@ fn classify(event: &Value, state: &mut GateState, remote: &RemoteState) -> Route
         }
         return Route::Request;
     }
+    if state.active && !state.echoes && state.awaiting.is_some() && is_turn_line(kind) {
+        state.silent = true;
+    }
     // 写しを返す CLI で、この依頼の写しより前に来たターンの行は、まだどちらのものか分からないので取っておく
     // （写しが来たら、ほかの依頼のターン。写しが来ないまま答えが来たら、この依頼の答えとして渡し、待ち続けない）。
     if state.active
@@ -587,6 +708,12 @@ fn classify(event: &Value, state: &mut GateState, remote: &RemoteState) -> Route
         && !state.foreign
         && is_turn_line(kind)
     {
+        if kind == "result" && state.steered.is_some() {
+            // 途中の依頼から始まったターンが、写しの無いまま終わった。前のターンの答えはもう渡してある。
+            settle_steer(state);
+            state.held.clear();
+            return Route::Steer(Steered::Dropped);
+        }
         if kind == "result" {
             state.awaiting = None;
             // この CLI は写しを返さなくなった。次の依頼からは写しを待たない。
@@ -665,12 +792,22 @@ fn classify(event: &Value, state: &mut GateState, remote: &RemoteState) -> Route
         if kind == "result" {
             state.admit.hold_if_open();
             // 依頼のターンは終わった。このあとに来たスマホのターンは、依頼より先のターンではない（写しを返さない CLI
-            // でも、写しを待ったままにしない）。
-            state.awaiting = None;
+            // でも、写しを待ったままにしない）。まだ届いていない途中の依頼があれば、CLI はそこから次のターンを始めるので、
+            // その写しを待つ。
+            state.answered = true;
+            state.awaiting = state.steered.clone();
         }
         Route::Request
     } else {
         Route::Kept
+    }
+}
+
+/// 途中で書いた依頼を追うのを終えます。その写しからターンが始まるのを待っていたなら、それもやめる。
+fn settle_steer(state: &mut GateState) {
+    let steered = state.steered.take();
+    if state.awaiting == steered {
+        state.awaiting = None;
     }
 }
 

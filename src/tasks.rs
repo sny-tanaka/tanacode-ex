@@ -382,7 +382,7 @@ pub(super) fn panel(
 }
 
 /// タスクの 1 枚（地 `BG_SURFACE`・`R_MD`。開いたものは紫の地 `BG_SELECTED_IDE` と枠 `IDE_A40`）。
-/// 1 行目: 種類のアイコン 18＋種類＋状態（動いていればぐるぐる 14）、右に経過時間と止める。
+/// 1 行目: 種類のアイコン 18＋種類＋状態（動いている間は、上の見出しが「実行中」なので出さない）、右に経過時間と停止。
 /// 2 行目: 名前 12 `TEXT_PRIMARY`。3 行目: 進み具合 11 `TEXT_SECONDARY`。
 fn card(
     ui: &mut Ui,
@@ -525,9 +525,15 @@ fn card(
     action
 }
 
-/// 状態の印と字（動いているものはぐるぐる 14、終わったものは印のアイコン 14）。
+/// 状態のアイコン 14 と文字。停止している途中だけスピナー 14 にし、動いている間は何も出しません。
 fn state_mark(ui: &mut Ui, l: &L10n, state: TaskState, stopping: bool) {
-    state_icon(ui, state);
+    if stopping {
+        crate::status_ui::spinner(ui, crate::status_ui::SpinnerSize::Small);
+    } else if state == TaskState::Running {
+        return;
+    } else {
+        state_icon(ui, state);
+    }
     let color = match state {
         TaskState::Failed => theme::DANGER,
         _ => theme::TEXT_SECONDARY,
@@ -548,13 +554,13 @@ fn state_icon(ui: &mut Ui, state: TaskState) {
     paint_state(ui, rect.center(), state);
 }
 
-/// 状態の印 14 を `center` に描きます（場所は取らない）。タスクのカード・トレイ・ワークフローの図で同じ印を使う正本：
-/// 動いている ぐるぐる（動いている間だけ描き直しを頼む）・完了 CheckCircle `OK`・失敗 ErrorCircle `DANGER`・
+/// 状態のアイコン 14 を `center` に描きます（場所は取らない）。タスクのカードとワークフローの図で同じ物を使う正本：
+/// 動いている ArrowRight `TEXT_PRIMARY`（箱ごとに回さない）・完了 CheckCircle `OK`・失敗 ErrorCircle `DANGER`・
 /// 止めた Stop `TEXT_TERTIARY`。
 pub(super) fn paint_state(ui: &Ui, center: Pos2, state: TaskState) {
     match state {
         TaskState::Running => {
-            crate::status_ui::paint_spinner(ui, center, crate::status_ui::SpinnerSize::Small);
+            Icon::ArrowRight.paint(ui, center, IconSize::Small, theme::TEXT_PRIMARY);
         }
         TaskState::Done => Icon::CheckCircle.paint(ui, center, IconSize::Small, theme::OK),
         TaskState::Failed => Icon::ErrorCircle.paint(ui, center, IconSize::Small, theme::DANGER),

@@ -114,8 +114,6 @@ enum AgentHeaderAction {
 const AGENT_HEADER_GAUGE: f32 = 104.0;
 /// エージェントの見出しで、操作をしまってでも題に残す幅。
 const AGENT_HEADER_TITLE_MIN: f32 = 120.0;
-/// 実行が終わったツールカードの枠のグラデーションが消えるまでの秒数。
-const CARD_FADE_SECS: f32 = 0.6;
 
 /// 画面の文言。
 #[derive(Clone)]
@@ -2470,8 +2468,12 @@ struct OverviewView {
     open: HashMap<i64, Vec<channel_memo::Note>>,
     /// 閉じたカードも見る。
     show_closed: bool,
-    /// 区切りごとの、足すカードの題名。
+    /// 区切りごとの、追加するカードの題名（書きかけは欄を閉じても残す）。
     drafts: HashMap<&'static str, String>,
+    /// 追加の欄を開いている区切り。
+    adding: Option<channel_memo::Section>,
+    /// 追加の欄にフォーカスを移す（開いたときと、続けて追加するとき）。
+    focus_add: bool,
     /// 書き換えているカード（ID・題名・本文）。
     editing: Option<(i64, String, String)>,
 }
@@ -16186,7 +16188,7 @@ impl TanacodeApp {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = tokens::SP_8;
             let size = tokens::TextRole::Caption.size();
-            if let Some(key) = agent.waiting_key(WaitingPlace::StatusBar) {
+            if let Some(key) = agent.waiting_key() {
                 if agent.waits_only_for_login() {
                     // ログインを待つときは、鍵のアイコンで「ログイン」と分かるようにする。
                     Icon::Key.show(ui, IconSize::Small, theme::WARN);
@@ -16196,17 +16198,17 @@ impl TanacodeApp {
                 ui.label(RichText::new(self.l.t(key)).size(size).color(theme::WARN));
             } else if agent.busy {
                 status_ui::spinner(ui, SpinnerSize::Small);
-                // 中断の合図を出したあとは、止まるまで「止めています」にする。
-                let text = if agent
-                    .cancel
-                    .as_ref()
-                    .is_some_and(|handle| handle.is_cancelled())
-                {
-                    self.l.t("cancelling")
+                // 中断の合図を出したあとは、止まるまで「停止しています」にする。接続とモデルは右に出している。
+                let key = if agent.stopping() {
+                    "cancelling"
                 } else {
-                    format!("{} {}", agent.current_label, self.l.t("agent_running"))
+                    "agent_running"
                 };
-                fx::flow_text(ui, &text, size);
+                ui.label(
+                    RichText::new(self.l.t(key))
+                        .size(size)
+                        .color(theme::TEXT_SECONDARY),
+                );
             } else {
                 // 成功と失敗の知らせはトーストに出し、ここは今の状態（待機）だけにする。
                 status_ui::dot(ui, Dot::Idle);
@@ -16694,7 +16696,7 @@ impl TanacodeApp {
                             | list::Activity::Waiting
                             | list::Activity::Browser => list::Sub::Waiting(&label, &detail),
                             list::Activity::Working | list::Activity::Connecting => {
-                                list::Sub::Working(&label, &detail)
+                                list::Sub::Note(&label, &detail)
                             }
                             list::Activity::Background(_) | list::Activity::Offline => {
                                 list::Sub::Note(&label, &detail)
@@ -21476,7 +21478,11 @@ impl TanacodeApp {
 
     /// 入力欄の上のタスクのトレイ（ComposerTray の一覧の箱）。動いているものだけを並べ、無ければ出さない。
     /// 行を押すと「タスク」のパネルでそのカードを開き、裏のコマンドは右の ■ で止める。
+    /// 右の「タスク」のパネルを開いている間は、同じ物を 2 か所に並べないよう出さない（止めるのもパネルでできる）。
     fn task_tray(&mut self, ui: &mut Ui) {
+        if self.side == WorkbenchTab::Tasks {
+            return;
+        }
         let running: Vec<tasks::Task> = self
             .agent_tasks(ui)
             .iter()
@@ -24062,6 +24068,7 @@ impl TanacodeApp {
             } else {
                 self.overview_view.open.clear();
                 self.overview_view.editing = None;
+                self.overview_view.adding = None;
             }
             self.overview_view.loaded = Some((channel.clone(), revision, show_closed));
         }
@@ -31862,9 +31869,11 @@ impl Agent {
         clicked
     }
 
-    /// 確認待ちの行の文（入力欄の上のカードで人の答えを待っているとき）。待っていなければ `None`。
+    /// 会話の中の待機の行の文。確認・質問・ログイン・キーを待つ間は、入力欄の上のカードの見出しが「確認待ち」を出すので
+    /// 出しません。出すのは、この画面にカードが無いブラウザの操作待ちだけです。
     fn waiting_label(&self, l: &L10n) -> Option<String> {
-        self.waiting_key(WaitingPlace::Conversation)
+        self.waiting_key()
+            .filter(|_| !self.waits_for_reply())
             .map(|key| l.t(key))
     }
 
@@ -31883,29 +31892,15 @@ impl Agent {
         })
     }
 
-    /// 人を待っているときの文言の鍵（下の帯か会話の中）。待つものは一覧の印と同じ様子で分けます
-    /// （確認待ちは許可か質問か、ブラウザ待ちはブラウザでの操作）。待っていなければ `None`。
-    fn waiting_key(&self, place: WaitingPlace) -> Option<&'static str> {
+    /// 人を待っているときの文言のキー（ステータスバーと会話の中）。言葉は左の一覧と同じ「確認待ち」「ブラウザの操作待ち」に
+    /// そろえ、ログインとキーの入力だけを待つときはそれと分かる言葉にします。待っていなければ `None`。
+    fn waiting_key(&self) -> Option<&'static str> {
         // 人を待つかだけを見るので、オンラインかどうかは見ない。
         match self.activity(0, false) {
-            list::Activity::Waiting if self.pending_permission.is_some() => {
-                Some("waiting_permission")
-            }
-            // 待っているのがログインのカードだけなら、下の帯は「ログインを待っています」にする。
-            list::Activity::Waiting if self.waits_only_for_login() => Some(match place {
-                WaitingPlace::StatusBar => "waiting_login",
-                WaitingPlace::Conversation => "card_waiting",
-            }),
-            // 待っているのがキーのカードだけなら、下の帯は「キーの入力を待っています」にする。
-            list::Activity::Waiting if self.waits_only_for_secret() => Some(match place {
-                WaitingPlace::StatusBar => "waiting_secret",
-                WaitingPlace::Conversation => "card_waiting",
-            }),
-            list::Activity::Waiting => Some(match place {
-                WaitingPlace::StatusBar => "waiting_question",
-                WaitingPlace::Conversation => "card_waiting",
-            }),
-            list::Activity::Browser => Some("waiting_browser"),
+            list::Activity::Waiting if self.waits_only_for_login() => Some("waiting_login"),
+            list::Activity::Waiting if self.waits_only_for_secret() => Some("waiting_secret"),
+            list::Activity::Waiting => Some("agent_waiting"),
+            list::Activity::Browser => Some("agent_browser_waiting"),
             // 止めている間は、下の帯と会話のそれぞれが「止めています」を出す（人を待つ物ではない）。
             list::Activity::Stopping
             | list::Activity::Working
@@ -32054,7 +32049,7 @@ impl Agent {
 // ---- 部品 ----
 
 /// 答えを待つカード（確認・質問）を描きます。止めている間（`stopping`）は、カードのボタンを押せなくし、見出しの
-/// 「返事を待っています」も出しません（答えると、止めている途中のツールが動き出すため）。「止めています…」は会話の行に
+/// 「確認待ち」も出しません（答えると、止めている途中のツールが動き出すため）。「止めています…」は会話の行に
 /// 1 回だけ出します（`conversation::stopping_row`）。
 fn stopping_guard<R>(
     ui: &mut Ui,
@@ -35413,13 +35408,6 @@ fn paint_status_mark(ui: &Ui, center: Pos2, status: UserStatus) {
     status_ui::paint_dot(ui, center, dot);
 }
 
-/// 人を待っている文を出す場所（下の帯と会話の中で、質問待ちの言い方を変える）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WaitingPlace {
-    StatusBar,
-    Conversation,
-}
-
 /// 一覧の行の 2 段目の頭に出す、様子の言葉（何もしていなければ `None`）。
 fn activity_label(activity: list::Activity, l: &L10n) -> Option<String> {
     match activity {
@@ -35761,7 +35749,7 @@ fn holds_mention(text: &str, post: &Post) -> bool {
     })
 }
 
-/// 概要のタブの区切り 1 つ。見出し・カード・足す欄。
+/// 概要のタブの区切り 1 つ。見出し（右に追加の ＋）・カード・＋ を押した区切りにだけ追加の欄。
 fn overview_section(
     ui: &mut Ui,
     l: &L10n,
@@ -35790,12 +35778,22 @@ fn overview_section(
             .count()
     });
     ui.add_space(tokens::SP_8);
-    list::section_header(ui, Some(icon), &l.t(key), open, &[]);
+    // 進み具合はエージェントが自分のカードを書くので、人が追加する ＋ は出さない。
+    let add = l.t("overview_add");
+    let actions: &[(Icon, &str)] = if section == Section::Progress {
+        &[]
+    } else {
+        &[(Icon::Add, &add)]
+    };
+    if list::section_header(ui, Some(icon), &l.t(key), open, actions).is_some() {
+        view.adding = (view.adding != Some(section)).then_some(section);
+        view.focus_add = view.adding.is_some();
+    }
     let name = |id: &str| names.get(id).cloned().unwrap_or_else(|| id.to_owned());
     for card in &cards {
         let closed = card.closed.is_some();
         let editing = view.editing.as_ref().is_some_and(|(id, ..)| *id == card.id);
-        card_row(ui, |ui| {
+        hover_row(ui, ("overview_card", card.id), |ui, active| {
             let color = if closed {
                 theme::TEXT_TERTIARY
             } else if card.checked {
@@ -35822,17 +35820,20 @@ fn overview_section(
             if closed {
                 text = text.strikethrough();
             }
-            // 右の小さいボタン（スレッドを開く・外す）と、その前の間の分を空ける。
+            // 右の小さいボタン（スレッドを開く・外す）は、行に乗せている間だけ出す。その前の間の分も空ける。
             let one = tokens::CTL_SM + ui.spacing().item_spacing.x;
-            let buttons = if card.thread.is_some() {
-                one * 2.0
-            } else {
-                one
+            let buttons = match (active, &card.thread) {
+                (false, _) => 0.0,
+                (true, Some(_)) => one * 2.0,
+                (true, None) => one,
             };
             let width = (ui.available_width() - buttons).max(40.0);
             let response = card_title(ui, width, text);
             if response.clicked() {
                 *action = Some(OverviewAction::Toggle(card.id));
+            }
+            if !active {
+                return;
             }
             if let Some(root) = &card.thread
                 && icon_button(
@@ -35950,7 +35951,6 @@ fn overview_section(
         }
     }
     if cards.is_empty() {
-        // 区切りの空は小さい形（足す欄はそのまま下に出す）。
         let title = l.t(match section {
             Section::Progress => "overview_progress_empty",
             _ => "memo_no_cards",
@@ -35959,31 +35959,32 @@ fn overview_section(
             .place(status_ui::EmptyPlace::Section)
             .show(ui);
     }
-    // 進み具合はエージェントが自分のカードを書くので、人が足す欄は出さない。
-    if section != Section::Progress {
+    if view.adding == Some(section) {
         let draft = view.drafts.entry(section.as_str()).or_default();
         ui.add_space(tokens::SP_2);
-        ui.horizontal(|ui| {
-            let one = tokens::CTL_SM + ui.spacing().item_spacing.x;
-            let width = (ui.available_width() - one).max(40.0);
-            let response = TextField::single(draft)
-                .width(width)
-                .hint(l.t("overview_add_hint"))
-                .show(ui);
-            let enter =
-                response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-            let clicked = icon_button(
-                ui,
-                Icon::Add,
-                ButtonStyle::Small,
-                &l.t("overview_add"),
-                !draft.trim().is_empty(),
-            )
-            .clicked();
-            if (enter || clicked) && !draft.trim().is_empty() {
-                *action = Some(OverviewAction::Add(section));
+        let response = TextField::single(draft)
+            .id_salt(("overview_add", section.as_str()))
+            .hint(l.t("overview_add_hint"))
+            .show(ui);
+        if view.focus_add {
+            // ＋ を押したフレームでは、egui が「欄の外を押した」と見てフォーカスを外すので、次のフレームで移す。
+            if ui.input(|input| input.pointer.any_click()) {
+                ui.ctx().request_repaint();
+            } else {
+                response.request_focus();
+                view.focus_add = false;
             }
-        });
+        }
+        if response.lost_focus() {
+            let empty = draft.trim().is_empty();
+            if ui.input(|input| input.key_pressed(egui::Key::Enter)) && !empty {
+                // 続けて追加できるよう、欄は開いたままにする。
+                *action = Some(OverviewAction::Add(section));
+                view.focus_add = true;
+            } else if empty || ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                view.adding = None;
+            }
+        }
     }
 }
 
@@ -36049,7 +36050,7 @@ fn memo_list_view(
     for card in &list.cards {
         any = true;
         let closed = card.closed.is_some();
-        card_row(ui, |ui| {
+        hover_row(ui, ("memo_card", card.id), |ui, active| {
             let color = if closed {
                 theme::TEXT_TERTIARY
             } else if card.checked {
@@ -36070,11 +36071,18 @@ fn memo_list_view(
             if closed {
                 text = text.strikethrough();
             }
-            let one = tokens::CTL_SM + ui.spacing().item_spacing.x;
+            let one = if active {
+                tokens::CTL_SM + ui.spacing().item_spacing.x
+            } else {
+                0.0
+            };
             let width = (ui.available_width() - one).max(40.0);
             let response = card_title(ui, width, text);
             if response.clicked() {
                 *toggle = Some(card.id);
+            }
+            if !active {
+                return;
             }
             let (icon, label) = if closed {
                 (Icon::Unarchive, l.t("memo_restore"))
@@ -36139,6 +36147,27 @@ fn card_row<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
         add,
     )
     .inner
+}
+
+/// [`card_row`] のうち、右の操作を「行に乗せている間」か「行の中にフォーカスがある間」だけ出す行。
+/// `add` には出すかが渡ります。乗せているかは行の全幅で見ます（操作の上に動かしても消えない）。
+fn hover_row(ui: &mut Ui, id: impl egui::AsIdSalt, add: impl FnOnce(&mut Ui, bool)) {
+    let rect = Rect::from_min_size(
+        ui.cursor().min,
+        Vec2::new(ui.available_width(), tokens::CTL_SM),
+    );
+    let focus_id = ui.scope_id().with(("hover_row", &id));
+    let focused = ui.data(|data| data.get_temp::<bool>(focus_id).unwrap_or(false));
+    let active = ui.is_enabled() && (ui.rect_contains_pointer(rect) || focused);
+    let row = ui.scope(|ui| card_row(ui, |ui| add(ui, active))).response;
+    let inside = ui
+        .memory(|memory| memory.focused())
+        .and_then(|id| ui.ctx().read_response(id))
+        .is_some_and(|focus| row.rect.contains(focus.rect.center()));
+    if inside != focused {
+        ui.data_mut(|data| data.insert_temp(focus_id, inside));
+        ui.ctx().request_repaint();
+    }
 }
 
 /// 概要とメモのカードの題（幅 `width` の左寄せ。入りきらなければ「…」で切る）。
@@ -36383,10 +36412,10 @@ mod tests {
         assert!(app.agent().pending_permission.is_some());
         app.handle_events(1.0);
         assert!(!matches!(answered.try_recv(), Ok(PermissionAnswer::Allow)));
-        // 許可のボタンは押せず、見出しの「返事を待っています」も出さない。「止めています…」は会話の行に出る。
+        // 許可のボタンは押せず、見出しの「確認待ち」も出さない。「止めています…」は会話の行に出る。
         let allow = app.l.t("allow");
         let stopping = app.l.t("agent_stopping");
-        let waiting = app.l.t("card_waiting");
+        let waiting = app.l.t("agent_waiting");
         let mut harness = harness(app);
         harness.run_steps(2);
         assert!(harness.query_all_by_label(&stopping).count() >= 1);
@@ -38517,19 +38546,23 @@ mod tests {
         assert!(harness.get_all_by_label("cargo test").next().is_some());
         // 開いたカードには出力の終わりが出る。
         assert!(harness.get_all_by_label("compiling").next().is_some());
-        // トレイの ■ で止める。パネルのカードにも同じボタンがあるので、名前の付いたトレイの箱（題「タスク」の領域）の
-        // 中に絞って押す（アイコンバーのボタンとパネルの見出しも「タスク」だが、中に止めるボタンを持つのは箱だけ）。
-        let stop = harness
-            .get_all_by_label("タスク")
-            .find_map(|region| region.query_by_label("停止"))
-            .expect("トレイの箱の中の止めるボタン");
-        stop.click();
+        // パネルを開いている間は、同じ物を並べるトレイを出さない（停止のボタンはパネルのカードの 1 つだけ）。
+        assert!(harness.query_by_label("タスク 1").is_none());
+        assert_eq!(harness.query_all_by_label("停止").count(), 1);
+        // ほかのパネルに切り替えるとトレイに戻る。その ■ で停止する。
+        harness.state_mut().tab = WorkbenchTab::Memo;
+        harness.run_steps(2);
+        harness.get_by_label("タスク 1");
+        harness.get_by_label("停止").click();
         harness.run_steps(2);
         assert!(stopped.try_recv().is_ok());
         // 終わるまでは「止めている途中」: 止めるボタンは押せず、もう一度送らない（「もう終わっていました」も出さない）。
         assert!(harness.query_by_label("停止").is_none());
-        // トレイの行の様子と押せないボタン、パネルのカードの状態と押せないボタン。
-        assert_eq!(harness.get_all_by_label("停止しています").count(), 4);
+        // トレイの行の様子と押せないボタン。パネルを開くと、カードの状態と押せないボタン。
+        assert_eq!(harness.get_all_by_label("停止しています").count(), 2);
+        harness.state_mut().tab = WorkbenchTab::Tasks;
+        harness.run_steps(2);
+        assert_eq!(harness.get_all_by_label("停止しています").count(), 2);
         assert!(harness.state().task_stopping.contains(&id));
         assert!(
             harness
@@ -39207,30 +39240,32 @@ mod tests {
         });
         assert_eq!(harness.state().agent_state(0), Activity::Waiting);
         assert_eq!(
-            harness.state().agents[0].waiting_key(WaitingPlace::Conversation),
-            Some("waiting_permission")
+            harness.state().agents[0].waiting_key(),
+            Some("agent_waiting")
+        );
+        // カードが「確認待ち」を出すので、会話の中の待機の行は出さない。
+        assert_eq!(
+            harness.state().agents[0].waiting_label(&harness.state().l),
+            None
         );
         harness.state_mut().agents[0].pending_permission = None;
         // ブラウザ待ちの間は、下の帯も会話の中も「ブラウザでの操作」を待つ文にする（質問の文にしない）。
         let l = harness.state().l.clone();
         assert_eq!(
-            harness.state().agents[0].waiting_key(WaitingPlace::StatusBar),
-            Some("waiting_browser")
+            harness.state().agents[0].waiting_key(),
+            Some("agent_browser_waiting")
         );
         assert_eq!(
             harness.state().agents[0].waiting_label(&l).as_deref(),
-            Some("ブラウザの操作を待っています")
+            Some("ブラウザの操作待ち")
         );
         assert!(
             harness
-                .query_by_label_contains("ブラウザの操作を待っています")
+                .query_all_by_label("ブラウザの操作待ち")
+                .next()
                 .is_some()
         );
-        assert!(
-            harness
-                .query_by_label_contains("質問への回答を待っています")
-                .is_none()
-        );
+        assert!(harness.query_all_by_label("確認待ち").next().is_none());
         // 「終わった」と答えると、頼みが消えてブラウザ待ちは外れる（作業中に戻る）。
         harness.state().browsers.answer_ask(&key, 7, true, "");
         harness.state_mut().handle_events(0.0);
@@ -39404,10 +39439,13 @@ mod tests {
             finished_at: None,
             judged: Vec::new(),
         }]));
-        app.tab = WorkbenchTab::Tasks;
+        app.tab = WorkbenchTab::Memo;
         let mut harness = harness(app);
         harness.run_steps(2);
         harness.get_by_label("タスク 1");
+        assert!(harness.query_by_label("停止").is_none());
+        harness.state_mut().tab = WorkbenchTab::Tasks;
+        harness.run_steps(2);
         harness
             .get_all_by_label("請求書の税率を調べる")
             .next()
@@ -40368,6 +40406,64 @@ mod tests {
             text,
             format!("{name} は利用枠の上限に達しました。{time} に再開します")
         );
+    }
+
+    #[test]
+    fn 概要の追加の欄は_見出しの追加を押した区切りにだけ出し_カードの操作は乗せたときだけ出す() {
+        use egui::accesskit::Role;
+        let dir = workspace();
+        let mut app = empty_app(true, dir.path());
+        app.invite_new_agent(0, None, None);
+        let channel = app.channels[0].id.clone();
+        let remember = channel_memo::Section::Remember;
+        channel_memo::add_by_user(&app.memo, &channel, remember, "端数は切り捨て").unwrap();
+        app.view = View::Channel(0);
+        app.tab = WorkbenchTab::Overview;
+        let hint = app.l.t("overview_add_hint");
+        let add = app.l.t("overview_add");
+        let remove = app.l.t("memo_remove_card");
+        let mut harness = harness(app);
+        harness.run_steps(3);
+        // 開いただけでは、欄もカードの × も出ない。追加は進捗のほかの 4 つの見出しにある。
+        assert!(harness.query_by_label(&hint).is_none());
+        assert!(harness.query_by_label(&remove).is_none());
+        let buttons = harness.query_all_by_role_and_label(Role::Button, &add);
+        assert_eq!(buttons.count(), 4);
+        // カードに乗せると × が出て、離すと消える。
+        harness.get_by_label("#1 端数は切り捨て").hover();
+        harness.run_steps(3);
+        assert!(harness.query_by_label(&remove).is_some());
+        harness.hover_at(Pos2::ZERO);
+        harness.run_steps(3);
+        assert!(harness.query_by_label(&remove).is_none());
+        // 「目的」（いちばん上）の追加を押すと、その区切りに 1 つだけ欄が出てフォーカスが入る。
+        let first = harness
+            .query_all_by_role_and_label(Role::Button, &add)
+            .min_by(|a, b| a.rect().top().total_cmp(&b.rect().top()))
+            .unwrap();
+        first.click();
+        harness.run_steps(3);
+        assert_eq!(
+            harness.state().overview_view.adding,
+            Some(channel_memo::Section::Purpose)
+        );
+        for title in ["税率を設定にする", "テストを足す"] {
+            // Enter で追加しても欄は開いたままで、続けて書ける。
+            harness.event(egui::Event::Text(title.to_owned()));
+            harness.run_steps(2);
+            assert_eq!(harness.state().overview_view.drafts["purpose"], title);
+            harness.key_press(egui::Key::Enter);
+            harness.run_steps(3);
+        }
+        let cards = channel_memo::cards(&harness.state().memo, &channel, false).unwrap();
+        let purpose = cards
+            .iter()
+            .filter(|card| card.section == channel_memo::Section::Purpose);
+        assert_eq!(purpose.count(), 2);
+        // 何も書かずに Esc を押すと、欄を閉じる。
+        harness.key_press(egui::Key::Escape);
+        harness.run_steps(3);
+        assert_eq!(harness.state().overview_view.adding, None);
     }
 
     #[test]
@@ -42248,22 +42344,10 @@ mod tests {
             .unwrap();
         app.handle_events(0.0);
         app.select_agent(0);
-        assert_eq!(
-            app.agent().waiting_key(WaitingPlace::StatusBar),
-            Some("waiting_login")
-        );
+        assert_eq!(app.agent().waiting_key(), Some("waiting_login"));
         let mut harness = harness(app);
         harness.run_steps(3);
-        assert!(
-            harness
-                .query_by_label_contains("Waiting for sign-in")
-                .is_some()
-        );
-        assert!(
-            harness
-                .query_by_label_contains("Waiting for your answer")
-                .is_none()
-        );
+        assert!(harness.query_all_by_label("Needs sign-in").next().is_some());
     }
 
     #[test]

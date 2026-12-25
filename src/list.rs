@@ -98,11 +98,9 @@ pub(crate) enum Lead<'a> {
 pub(crate) enum Sub<'a> {
     None,
     Text(&'a str),
-    /// 「作業中 · …」。言葉は流れる文字にします（選んでいる行の上でも同じ）。
-    Working(&'a str, &'a str),
     /// 「確認待ち · …」。言葉は `WARN`。
     Waiting(&'a str, &'a str),
-    /// 「裏の作業 1 件待ち · …」。言葉は動かない `TEXT_SECONDARY`（長く続くので描き直しを増やさない）。
+    /// 「作業中 · …」「バックグラウンド処理 1 件を待機中 · …」。`TEXT_SECONDARY` で、動かしません（作業中の動きは右のスピナーだけ）。
     Note(&'a str, &'a str),
     /// 本文の中の語（空白で区切った探した語）を、太字（`CaptionStrong`）と `TEXT_HEADING` で強調する（投稿の検索）。
     Highlight(&'a str, &'a [String]),
@@ -728,7 +726,6 @@ fn sub_galley(ui: &Ui, sub: Sub<'_>, width: f32) -> Arc<egui::Galley> {
     let (mut job, rest) = match sub {
         Sub::None => (LayoutJob::default(), ""),
         Sub::Text(text) => (LayoutJob::default(), text),
-        Sub::Working(label, rest) => (fx::flow_job(ui, label, font.clone()), rest),
         Sub::Note(label, rest) => (
             LayoutJob::simple_singleline(label.to_owned(), font.clone(), theme::TEXT_SECONDARY),
             rest,

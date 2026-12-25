@@ -1114,6 +1114,7 @@ pub(crate) struct Button<'a> {
     small: bool,
     min_width: f32,
     max_width: f32,
+    wrap: bool,
 }
 
 impl<'a> Button<'a> {
@@ -1127,12 +1128,20 @@ impl<'a> Button<'a> {
             small: false,
             min_width: 0.0,
             max_width: f32::INFINITY,
+            wrap: false,
         }
     }
 
     /// 幅の上限。文字が収まらなければ「…」で切ります（狭い列に置くブランチ名など）。
     pub(crate) fn max_width(mut self, width: f32) -> Self {
         self.max_width = width;
+        self
+    }
+
+    /// 幅の上限。文字が収まらなければボタンの中で折り返し、高さを広げます（切ると選べない、カードの操作）。
+    pub(crate) fn wrap_width(mut self, width: f32) -> Self {
+        self.max_width = width;
+        self.wrap = true;
         self
     }
 
@@ -1162,14 +1171,25 @@ impl<'a> Button<'a> {
             button_metrics(self.small, self.large);
         // 色は描くときに決める（乗せたときに変えるため）。
         let fixed = pad_left + icon_size.px() + gap + pad_right;
+        let room = (self.max_width - fixed).max(0.0);
         let mut job = egui::text::LayoutJob::simple_singleline(
             self.label.to_owned(),
             role.font(),
             Color32::PLACEHOLDER,
         );
-        job.wrap = egui::text::TextWrapping::truncate_at_width((self.max_width - fixed).max(0.0));
+        job.wrap = if self.wrap {
+            egui::text::TextWrapping::wrap_at_width(room)
+        } else {
+            egui::text::TextWrapping::truncate_at_width(room)
+        };
         let galley = ui.painter().layout_job(job);
         let width = fixed + galley.size().x;
+        // 1 行なら段の高さのまま、折り返したら文字の上下に余白を付ける。
+        let height = if galley.rows.len() > 1 {
+            height.max(galley.size().y + tokens::SP_16)
+        } else {
+            height
+        };
         let size = Vec2::new(width.max(self.min_width), height);
         let (rect, response) = ui.allocate_exact_size(size, Sense::click());
         response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, self.label));

@@ -2063,7 +2063,6 @@
   "master_swap_done": "@{name} is now the channel master of #{channel}",
   "master_log_title": "@{name}: {count} requests and questions",
   "master_log_title_one": "@{name}: 1 request or question",
-  "master_log_text": "The channel master answered @{name}'s requests and questions",
   "master_log_passed": "passed right away",
   "master_log_allowed": "allowed by the master",
   "master_log_answered": "The master answered: {answer}",

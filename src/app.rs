@@ -304,8 +304,8 @@ struct ToolRow {
     started_at: Option<f64>,
     /// 終わった時刻（画面の時刻）。完了の印と枠の動きに使います。
     finished_at: Option<f64>,
-    /// 人の代わりにこの呼び出しの確認や質問へ答えたのがだれかと、その理由（見出しの下に添える。保存する）。
-    judge_allowed: Option<store::Judged>,
+    /// 人の代わりにこの呼び出しの確認や質問へ答えたのがだれかと、その理由（答えた順。見出しの下に添える。保存する）。
+    judged: Vec<store::Judged>,
 }
 
 /// スタンプ選びの下の、乗せたスタンプの名前と意味の欄の高さと、そこに出すスタンプの大きさ。
@@ -810,7 +810,7 @@ fn chat_item(entry: Entry) -> ChatItem {
                     output: row.output.into(),
                     patch: row.patch.map(std::sync::Arc::new),
                     file: row.file,
-                    judge_allowed: row.judge_allowed,
+                    judged: row.judged,
                 })
                 .collect(),
         ),
@@ -846,7 +846,7 @@ fn entry(item: &ChatItem) -> Entry {
                     patch: row.patch.as_deref().cloned(),
                     file: row.file.clone(),
                     arguments: (*row.arguments).clone(),
-                    judge_allowed: row.judge_allowed.clone(),
+                    judged: row.judged.clone(),
                 })
                 .collect(),
         ),
@@ -1095,6 +1095,10 @@ struct Agent {
     /// 次に始める依頼は、メンバーの確認・質問への答え（`deliver_master_ask`。`start_run` の頭で取り出す）。頭にチャンネルの
     /// メモの知らせを添えない。
     answering_member: bool,
+    /// このターンで、答えを頼む通知（許可・質問・ブラウザの操作）を出した。
+    asked_human: bool,
+    /// このターンで、MCP のログインかキーのカードを出した。
+    asked_login: bool,
     /// いまの（終わっていれば最後の）ターンの種類。
     turn: TurnKind,
     /// 利用枠の上限で停止した時刻と、自動で再開する時刻（`usage_limit_hit` が入れ、ターンの終わりに投稿の下の行にする）。
@@ -1185,7 +1189,7 @@ struct Agent {
     pending_elicitation: Option<PendingElicitation>,
     /// ツールの行より先に届いた、判定役が許した理由（ツールの呼び出しの ID ごと。Claude Code の接続では、確認が
     /// ツールの行より先に来る）。行を作るときに添え、依頼の終わりとアーカイブで捨てる（残し続けない）。
-    early_judged: HashMap<String, store::Judged>,
+    early_judged: HashMap<String, Vec<store::Judged>>,
     /// 「ログインしてください」のカードを出している MCP サーバーの名前（届いた順）。
     /// ログインが済むか、つなぎ直すか、「あとで」を押すと外します。
     login_cards: Vec<String>,
@@ -1367,6 +1371,8 @@ impl Agent {
             reading_quotes: None,
             passing: false,
             answering_member: false,
+            asked_human: false,
+            asked_login: false,
             turn: TurnKind::Work,
             limit_resume: None,
             undelivered: Vec::new(),
@@ -1945,7 +1951,7 @@ impl Agent {
                 arguments,
             } => {
                 // 行より先に届いていた判定役の理由があれば添える。
-                let judge_allowed = self.early_judged.remove(&id);
+                let judged = self.early_judged.remove(&id).unwrap_or_default();
                 let row = ToolRow {
                     id,
                     name,
@@ -1958,7 +1964,7 @@ impl Agent {
                     arguments: Arc::new(arguments),
                     started_at: Some(now),
                     finished_at: None,
-                    judge_allowed,
+                    judged,
                 };
                 // 起きた順を守る。考えや補足の行が間に入ったら、操作のまとまりを分ける。
                 match self.items.last_mut() {
@@ -1985,10 +1991,10 @@ impl Agent {
                     _ => None,
                 });
                 match row {
-                    Some(row) => row.judge_allowed = Some(judged),
+                    Some(row) => row.judged.push(judged),
                     // まだ行が無い（Claude Code の接続では確認が行より先に来る）。行を作るときに添える。
                     None => {
-                        self.early_judged.insert(id, judged);
+                        self.early_judged.entry(id).or_default().push(judged);
                     }
                 }
             }
@@ -2073,7 +2079,6 @@ impl Agent {
                     .answer
                     .send(Err(crate::master_ask::Unavailable::NoMaster));
             }
-            // 記録は `App` がチャンネルのカードにまとめる（ここに来たら置き場所が無い）。
             UiEvent::Configure(request) => {
                 let _ = request
                     .answer
@@ -2094,6 +2099,7 @@ impl Agent {
                     .wait(&server, crate::mcp_tools::WaitKind::Login);
                 if !self.login_cards.contains(&server) {
                     self.login_cards.push(server);
+                    self.asked_login = true;
                 }
                 self.scroll_to_bottom = true;
             }
@@ -2115,6 +2121,7 @@ impl Agent {
                     None if dismissed => {}
                     None => {
                         self.secret_cards.push(SecretCard::new(server, names));
+                        self.asked_login = true;
                         self.scroll_to_bottom = true;
                     }
                 }
@@ -12360,7 +12367,7 @@ impl TanacodeApp {
                 let origin = self.agents[index].origin_post.clone();
                 match self.post_card(index, origin, &body, None) {
                     Some((card, _)) => self.agents[index].browser_post = Some((ask.id, card)),
-                    None => self.notify_agent(index, body),
+                    None => self.notify_ask(index, body),
                 }
             }
         }
@@ -12368,9 +12375,10 @@ impl TanacodeApp {
 
     /// エージェントの出来事（ターンの終わり・許可の確認・質問）を OS の通知で知らせます。
     /// その会話を前に出して見ているときは出しません。
-    fn notify_agent(&mut self, index: usize, body: String) {
+    /// 知らせたら真を返します。
+    fn notify_agent(&mut self, index: usize, body: String) -> bool {
         if self.window_focused && self.view == View::Agent(index) {
-            return;
+            return false;
         }
         let agent = &self.agents[index];
         let subtitle = agent
@@ -12380,6 +12388,15 @@ impl TanacodeApp {
             .unwrap_or_else(|| format!("@{}", agent.name));
         let target = NoticeTarget::Agent(agent.key.clone());
         self.notify_out(subtitle, body, target);
+        true
+    }
+
+    /// 会話のカードで人に頼んだことを知らせ、知らせたことを覚えます（`turn_ended` が、同じターンの終わりを重ねて
+    /// 知らせないため）。
+    fn notify_ask(&mut self, index: usize, body: String) {
+        if self.notify_agent(index, body) {
+            self.agents[index].asked_human = true;
+        }
     }
 
     /// 人へのメンションに、未読の印と知らせを付けます。その場所を見ているときは付けません。
@@ -12494,13 +12511,34 @@ impl TanacodeApp {
         }
     }
 
-    /// その場所（チャンネルか、開いているスレッド）を見ているか。
+    /// その場所（チャンネルか、開いているスレッド）を見ているか。ほかのアプリを使っている間は、開いていても見ていない。
     fn viewing_place(&self, index: usize, root: Option<&str>) -> bool {
-        self.view == View::Channel(index)
+        self.window_focused
+            && self.view == View::Channel(index)
             && match root {
                 Some(root) => self.open_thread.as_deref() == Some(root),
                 None => true,
             }
+    }
+
+    /// ウィンドウのフォーカスが変わったことを反映します。戻ったときに開いている場所の、投稿の知らせは役目が終わる。
+    fn focus_changed(&mut self, focused: bool) {
+        let back = focused && !self.window_focused;
+        self.window_focused = focused;
+        if !back {
+            return;
+        }
+        let mut notices = std::mem::take(&mut self.notices);
+        notices.retain(|notice| {
+            use status_ui::NotificationKind as Kind;
+            let about_post = match notice.kind {
+                Kind::Mention | Kind::Stamp | Kind::Await | Kind::Failed | Kind::UsageLimit => true,
+                Kind::ScheduleMissed | Kind::Reminder | Kind::Requests => false,
+            };
+            let place = self.channels.iter().position(|c| c.id == notice.channel);
+            !(about_post && place.is_some_and(|at| self.viewing_place(at, notice.root.as_deref())))
+        });
+        self.notices = notices;
     }
 
     /// 右下の知らせを 1 つ作ります（文は 1 行目を `NOTICE_TEXT_CHARS` 字まで）。
@@ -12686,7 +12724,8 @@ impl TanacodeApp {
     }
 
     /// ツールを使えないエージェント（Gemini の画像のモデルなど）の返事と作った画像を、
-    /// メンションした投稿のスレッドに投稿します。メンションで始めた依頼でなければ何もしません。
+    /// メンションした投稿のスレッドに投稿します。メンションで始めた依頼でなければ何もしません。人の依頼への返事は、
+    /// 自分で人にメンションできないので、メンションと同じに知らせます。
     fn post_reply(&mut self, index: usize, now: f64) {
         let Some((channel_id, post)) = self.agents[index].waiting_post.clone() else {
             return;
@@ -12703,10 +12742,38 @@ impl TanacodeApp {
         if text.trim().is_empty() && images.is_empty() {
             return;
         }
-        let result = self.agent_post(index, &channel, Some(post), text, images, now);
+        let result = self.agent_post(index, &channel, Some(post.clone()), text, images, now);
         if result.is_error {
             self.notify_error(result.content);
+            return;
         }
+        let Some(target) = self.channels.iter().position(|c| c.id == channel_id) else {
+            return;
+        };
+        let held = &self.channels[target];
+        let asked_by_user = held
+            .find_any(&post)
+            .is_some_and(|asked| asked.author == Member::User);
+        let Some(reply) = held.posts.last().cloned() else {
+            return;
+        };
+        // 本文にたまたま人へのメンションがあれば、投稿したときに知らせてある。
+        if !asked_by_user || reply.mentions.contains(&Member::User) {
+            return;
+        }
+        let text = if reply.text.trim().is_empty() {
+            self.l.t("notify_finished")
+        } else {
+            reply.text
+        };
+        let place = self.place_of(target, reply.parent.as_deref());
+        self.notify_user(
+            target,
+            (reply.parent, place),
+            &reply.author,
+            &text,
+            status_ui::NotificationKind::Mention,
+        );
     }
 
     /// メンションで始めた依頼を、どこにも投稿せずに終えたら、メンションした投稿に印を付けます。
@@ -12765,8 +12832,14 @@ impl TanacodeApp {
             return;
         }
         let agent = &self.agents[index];
-        // 人の答えを待って終えたターンは、答えを頼む通知が先に届いている（続けて「完了しました」と出さない）。
-        if !agent.ends_for_user() || agent.waits_for_human() {
+        // MCP のログインとキーのカードは会話にだけ出て、出たときには知らせない。チャンネルの作業でも、待っていることを知らせる。
+        if agent.asked_login && !agent.ends_for_user() {
+            let body = self.await_summary(&self.agents[index]);
+            self.notify_agent(index, body);
+            return;
+        }
+        // このターンで答えを頼む通知を出し、まだ答えを待っているなら、続けて「完了しました」と出さない。
+        if !agent.ends_for_user() || (agent.asked_human && agent.waits_for_human()) {
             return;
         }
         if let Some(report) = report {
@@ -14874,6 +14947,8 @@ impl TanacodeApp {
         agent.report = None;
         agent.origin_post = None;
         agent.limit_resume = None;
+        agent.asked_human = false;
+        agent.asked_login = false;
         agent.run_started = Some(now);
         agent.run_id = store::new_id();
         agent.follows_stop = std::mem::take(&mut agent.stop_pressed);
@@ -15656,7 +15731,7 @@ impl TanacodeApp {
                         );
                         let body = self.l.t("notify_permission").replace("{detail}", &detail);
                         if self.agents[index].offer_permission(request, &self.l) {
-                            self.notify_agent(index, body);
+                            self.notify_ask(index, body);
                         }
                         continue;
                     }
@@ -15744,7 +15819,7 @@ impl TanacodeApp {
                             continue;
                         };
                         if self.agents[index].offer_question(request, &self.l) {
-                            self.notify_agent(index, self.l.t("notify_question"));
+                            self.notify_ask(index, self.l.t("notify_question"));
                         }
                         continue;
                     }
@@ -15796,7 +15871,7 @@ impl TanacodeApp {
                         .post_card(index, origin, &text, None)
                         .map(|(card, _)| card);
                     if card.is_none() {
-                        self.notify_agent(index, body);
+                        self.notify_ask(index, body);
                     }
                     self.agents[index].elicitation_post = card;
                 }
@@ -30847,7 +30922,7 @@ fn chat_item_key(
                     &row.file,
                     row.finished_at.is_some(),
                     open_tools.contains(&row.id),
-                    &row.judge_allowed,
+                    &row.judged,
                 )
                     .hash(&mut hasher);
             }
@@ -31165,7 +31240,7 @@ impl TanacodeApp {
         if focused && !self.window_focused {
             self.post_files.get_mut().refresh();
         }
-        self.window_focused = focused;
+        self.focus_changed(focused);
         self.sync_read_marks();
         self.sync_drafts_at(Some(now));
         if std::mem::take(&mut self.focus_window) {
@@ -37918,7 +37993,7 @@ mod tests {
             }),
             started_at: None,
             finished_at: None,
-            judge_allowed: None,
+            judged: Vec::new(),
         };
         let key = app.agent().key.clone();
         app.agent_mut().items.push(ChatItem::Tools(vec![
@@ -38182,7 +38257,7 @@ mod tests {
                 arguments: Default::default(),
                 started_at: None,
                 finished_at: None,
-                judge_allowed: None,
+                judged: Vec::new(),
             },
             ToolRow {
                 id: "now".to_owned(),
@@ -38196,7 +38271,7 @@ mod tests {
                 arguments: Default::default(),
                 started_at: None,
                 finished_at: None,
-                judge_allowed: None,
+                judged: Vec::new(),
             },
         ]));
         app.load_workflow_views();
@@ -39109,7 +39184,7 @@ mod tests {
             arguments: Default::default(),
             started_at: Some(0.0),
             finished_at: None,
-            judge_allowed: None,
+            judged: Vec::new(),
         }]));
         let agent = |label: &str, phase: &str, state: &'static str| AgentState {
             label: label.to_owned(),
@@ -39168,7 +39243,7 @@ mod tests {
             arguments: Default::default(),
             started_at: Some(0.0),
             finished_at: None,
-            judge_allowed: None,
+            judged: Vec::new(),
         }]));
         app.tab = WorkbenchTab::Tasks;
         let mut harness = harness(app);
@@ -39597,7 +39672,7 @@ mod tests {
         dir: &std::path::Path,
         is_ja: bool,
         reports: bool,
-        look: impl FnOnce(&mut TanacodeApp),
+        look: impl FnOnce(&mut TanacodeApp, &str),
     ) -> (TanacodeApp, String) {
         const LEAD: usize = 0;
         const CODER: usize = 1;
@@ -39606,10 +39681,10 @@ mod tests {
         app.agents[LEAD].name = "lead".to_owned();
         app.invite_new_agent(0, None, Some("coder".to_owned()));
         app.invite_new_agent(0, None, Some("reviewer".to_owned()));
-        look(&mut app);
         let user = app.user_name().to_owned();
         let request = "@lead 請求書の税率を設定で変えられるようにして".to_owned();
         let (root, _) = app.publish(0, Member::User, request, None, 0.0);
+        look(&mut app, &root);
         let clock = std::cell::Cell::new(0.0);
         let tick = || {
             clock.set(clock.get() + 1.0);
@@ -39704,13 +39779,22 @@ mod tests {
     /// 点検（2026-12-25）で数えた場面。以前はスレッドの返信が 10 件、OS の通知とプッシュが 11 件ずつだった。
     #[test]
     fn 典型的な依頼_1_件で_スレッドの返信は_6_件_通知は最後のメンションの_1_件だけ() {
-        for (reports, focused) in [(true, false), (false, false), (true, true)] {
+        for (reports, focused, opened) in [
+            (true, false, false),
+            (false, false, false),
+            (true, false, true),
+            (true, true, false),
+            (true, true, true),
+        ] {
             let dir = workspace();
-            let (mut app, root) = typical_request(dir.path(), true, reports, |app| {
+            let (mut app, root) = typical_request(dir.path(), true, reports, |app, root| {
                 app.window_focused = focused;
                 app.select_channel(0);
+                if opened {
+                    app.open_thread(root.to_owned());
+                }
             });
-            let case = format!("reports={reports} focused={focused}");
+            let case = format!("reports={reports} focused={focused} opened={opened}");
             assert_eq!(app.channels[0].top_level().count(), 1, "{case}");
             assert_eq!(app.channels[0].replies(&root).count(), 6, "{case}");
             let counts = app.channels[0].counts();
@@ -39723,8 +39807,14 @@ mod tests {
                     .iter()
                     .all(|(_, body)| body.contains("終わりました"))
             );
-            assert_eq!(app.notices.len(), 1, "{case}");
-            assert_eq!(app.notices[0].kind, status_ui::NotificationKind::Mention);
+            // スレッドを開いてこのアプリを使っているときだけ、右下にも出さない。
+            let shown = usize::from(!(focused && opened));
+            assert_eq!(app.notices.len(), shown, "{case}");
+            assert!(
+                app.notices
+                    .iter()
+                    .all(|notice| notice.kind == status_ui::NotificationKind::Mention)
+            );
             // 会話を読む必要は無いので、エージェントの行は 1 つも未読にならない。
             assert!(app.agents.iter().all(|agent| !agent.unread), "{case}");
             // マスターが許可したことは、メンバーの会話のツールの行で確かめられる。
@@ -39737,9 +39827,9 @@ mod tests {
                 })
                 .flatten()
                 .filter(|row| {
-                    row.judge_allowed
-                        .as_ref()
-                        .is_some_and(|judged| judged.by == store::JudgedBy::Master)
+                    row.judged
+                        .iter()
+                        .any(|judged| judged.by == store::JudgedBy::Master)
                 })
                 .count();
             assert_eq!(judged, 4, "{case}");
@@ -39779,6 +39869,94 @@ mod tests {
         answering.run_steps(2);
         let label = format!("@{name} が作業を開始しました");
         assert!(answering.query_by_label_contains(&label).is_some());
+    }
+
+    #[test]
+    fn 開いたスレッドの知らせは_ほかのアプリを使う間だけ出し_戻ったら片付ける() {
+        let dir = workspace();
+        let mut app = empty_app(true, dir.path());
+        let root = channel_request(&mut app, "直して");
+        app.select_channel(0);
+        app.open_thread(root.clone());
+        let at = (app.channels[0].id.clone(), root);
+        let ends = [
+            channel::WorkEnd::Failed { at: 1 },
+            channel::WorkEnd::UsageLimit {
+                at: 1,
+                resume_at: None,
+            },
+        ];
+        let notify = |app: &mut TanacodeApp| {
+            for end in ends {
+                app.agents[1].origin_post = Some(at.clone());
+                assert!(app.fail_in_thread(1, end));
+            }
+            app.post_card(1, Some(at.clone()), "確認してください", None)
+                .unwrap();
+        };
+        notify(&mut app);
+        assert!(app.notices.is_empty() && app.os_notices.is_empty());
+        app.focus_changed(false);
+        notify(&mut app);
+        assert_eq!((app.notices.len(), app.os_notices.len()), (3, 3));
+        assert_eq!(app.push_notices.len(), 3);
+        app.focus_changed(true);
+        assert!(app.notices.is_empty());
+    }
+
+    #[test]
+    fn mcp_のログインやキーを待って終えたターンは知らせ_先に知らせた待ちだけを重ねない() {
+        for in_channel in [false, true] {
+            for wait in [
+                UiEvent::McpLogin("github".to_owned()),
+                UiEvent::McpSecret {
+                    server: "github".to_owned(),
+                    names: vec!["KEY".to_owned()],
+                },
+            ] {
+                let dir = workspace();
+                let mut app = empty_app(true, dir.path());
+                channel_request(&mut app, "つないで");
+                if !in_channel {
+                    app.agents[1].origin_post = None;
+                }
+                app.window_focused = false;
+                let tx = app.agents[1].tx.clone();
+                tx.send(wait).unwrap();
+                tx.send(UiEvent::Finished).unwrap();
+                app.handle_events(1.0);
+                assert_eq!(app.os_notices.len(), 1, "in_channel={in_channel}");
+                assert_eq!(app.push_notices.len(), 1);
+            }
+        }
+        // 質問のカードを出して終えたターンは、質問の通知だけ。
+        let dir = workspace();
+        let mut app = empty_app(true, dir.path());
+        channel_request(&mut app, "聞いて");
+        app.agents[1].origin_post = None;
+        app.window_focused = false;
+        let (answer, _answered) = oneshot::channel();
+        let tx = app.agents[1].tx.clone();
+        tx.send(UiEvent::Question(question::QuestionRequest {
+            master_note: None,
+            agent: "a".to_owned(),
+            questions: vec![question::Question {
+                question: "どちら".to_owned(),
+                header: String::new(),
+                multi_select: false,
+                options: Vec::new(),
+            }],
+            answer,
+        }))
+        .unwrap();
+        tx.send(UiEvent::Finished).unwrap();
+        app.handle_events(1.0);
+        let bodies: Vec<&str> = app
+            .os_notices
+            .iter()
+            .map(|(_, body)| body.as_str())
+            .collect();
+        assert_eq!(bodies, [app.l.t("notify_question")]);
     }
 
     #[test]
@@ -52338,7 +52516,7 @@ mod tests {
                     ChatItem::Tools(rows) => rows
                         .iter()
                         .map(|row| {
-                            let judged = row.judge_allowed.as_ref();
+                            let judged = row.judged.first();
                             (row.id.clone(), judged.map(|judged| judged.reason.clone()))
                         })
                         .collect(),
@@ -52359,6 +52537,14 @@ mod tests {
             vec![("c1".to_owned(), Some("頼まれた push".to_owned()))]
         );
         assert!(app.agents[1].early_judged.is_empty());
+        // 1 回の呼び出しで確認がいくつも出たら、理由を全部残す。
+        tx.send(judged("c1")).unwrap();
+        app.handle_events(1.5);
+        let kept = app.agents[1].items.iter().find_map(|item| match item {
+            ChatItem::Tools(rows) => Some(rows[0].judged.len()),
+            _ => None,
+        });
+        assert_eq!(kept, Some(2));
         // 行が来ないまま依頼が終わったら捨てる（あとで同じ ID の行が来ても添えない）。
         tx.send(judged("c2")).unwrap();
         tx.send(UiEvent::Finished).unwrap();
@@ -52420,6 +52606,10 @@ mod tests {
         assert_eq!(reply.images.len(), 1);
         // 投稿したので、投稿せずに終えた印は付かない。
         assert!(app.channels[0].posts[0].quiet.is_empty());
+        // 自分で人にメンションできないので、依頼した人に知らせる。
+        assert_eq!(app.notices.len(), 1);
+        assert_eq!(app.notices[0].text, "描きました。");
+        assert_eq!(app.notices[0].root.as_deref(), Some(post.as_str()));
     }
 
     #[test]
@@ -53308,7 +53498,7 @@ mod tests {
             arguments: Default::default(),
             started_at: (!done).then_some(0.0),
             finished_at: done.then_some(-100.0),
-            judge_allowed: None,
+            judged: Vec::new(),
         }]);
         app.agents[0].open_groups.insert(2);
         app
@@ -56532,7 +56722,7 @@ mod tests {
             arguments: Default::default(),
             started_at: None,
             finished_at: None,
-            judge_allowed: None,
+            judged: Vec::new(),
         }])];
         assert!(working_phase(&tools, false, &l).is_empty());
     }
@@ -67757,7 +67947,7 @@ mod tests {
             arguments: Default::default(),
             started_at: None,
             finished_at: None,
-            judge_allowed: None,
+            judged: Vec::new(),
         }
     }
 

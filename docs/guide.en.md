@@ -135,7 +135,7 @@ With Ollama, OpenAI-compatible APIs, models before Gemini 3, and OpenAI models t
 
 ### Reports and the work behind them
 
-A channel shows the posts agents write and the questions and permission requests for you. Output from work in progress stays in each agent's own conversation. Click `@agent-name` to open it. When the channel master allows a member's permission request or answers its question, that is recorded with the reason on the tool row in the member's conversation.
+A channel shows the posts agents write and the questions and permission requests for you. Output from work in progress stays in each agent's own conversation. Click `@agent-name` to open it. When the channel master allows a member's permission request or answers its question, that is recorded with the reason on the tool row in the member's conversation. Permission to start an MCP server is recorded only in the channel master's conversation.
 
 When work stops because of an error or a usage limit, it is shown under the post that asked for the work, and a notice appears at the bottom right.
 

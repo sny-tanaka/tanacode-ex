@@ -616,7 +616,7 @@ mod tests {
             arguments: Default::default(),
             started_at: Some(10.0),
             finished_at: (state != ToolState::Running).then_some(15.0),
-            judge_allowed: None,
+            judged: Vec::new(),
         }
     }
 

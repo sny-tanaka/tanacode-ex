@@ -2585,7 +2585,7 @@ pub(super) fn tool_card(
                     .clicked();
             }
             // 判定役かチャンネルマスターが人の代わりに答えた呼び出しは、見出しの下に小さく理由を添える（閉じていても出す）。
-            if let Some(judged) = &row.judge_allowed {
+            if !row.judged.is_empty() {
                 Frame::new()
                     .inner_margin(Margin {
                         left: tokens::SP_12 as i8,
@@ -2595,14 +2595,10 @@ pub(super) fn tool_card(
                     })
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.add(
-                            text(
-                                TextRole::Caption,
-                                judged_text(l, judged),
-                                theme::TEXT_SECONDARY,
-                            )
-                            .truncate(),
-                        );
+                        for judged in &row.judged {
+                            let line = judged_text(l, judged);
+                            ui.add(text(TextRole::Caption, line, theme::TEXT_SECONDARY).truncate());
+                        }
                     });
             }
             if workflow.is_none() && !open {
@@ -5602,7 +5598,7 @@ mod tests {
             arguments: Default::default(),
             started_at: None,
             finished_at: None,
-            judge_allowed: None,
+            judged: Vec::new(),
         }
     }
 

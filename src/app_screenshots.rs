@@ -700,7 +700,7 @@ fn screenshots_typical_request() {
         }
         // git のフォルダだと、招いたエージェントが worktree の用意を待って動き出さないので、ただのフォルダにする。
         let dir = tempfile::tempdir().unwrap();
-        let (mut app, thread) = super::tests::typical_request(dir.path(), true, true, |app| {
+        let (mut app, thread) = super::tests::typical_request(dir.path(), true, true, |app, _| {
             for (index, icon) in [1, 5, 3].into_iter().enumerate() {
                 app.agents[index].icon = Some(Avatar::Template(icon));
             }

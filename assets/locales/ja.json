@@ -2063,7 +2063,6 @@
   "master_swap_done": "@{name} を #{channel} のチャンネルマスターにしました",
   "master_log_title": "@{name} の確認と質問 {count} 件",
   "master_log_title_one": "@{name} の確認と質問 1 件",
-  "master_log_text": "@{name} の確認と質問にチャンネルマスターが回答しました",
   "master_log_passed": "自動で許可",
   "master_log_allowed": "マスターが許可",
   "master_log_answered": "マスターが回答: {answer}",

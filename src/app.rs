@@ -19539,7 +19539,7 @@ impl TanacodeApp {
                     latest.scroll_if_asked(ui);
                 });
                 let count = channel_latest_count(channel);
-                arrived = latest.arrived(ui);
+                arrived = latest.arrived(ui, &output);
                 let shown = latest.show(ui, &output, count, |n| jump_to_latest_label(&self.l, n));
                 // 合わせる投稿をまだ描けていない（窓を広げて待っている）間は、一番下に見えても一番下としない
                 // （既読を進めない。戻る先へ合わせる前の、仮の位置なので）。
@@ -19931,7 +19931,7 @@ impl TanacodeApp {
                             });
                         latest.scroll_if_asked(ui);
                     });
-                arrived = latest.arrived(ui);
+                arrived = latest.arrived(ui, &output);
                 let shown = latest.show(ui, &output, latest_count(channel.replies(root)), |n| {
                     jump_to_latest_label(&self.l, n)
                 });

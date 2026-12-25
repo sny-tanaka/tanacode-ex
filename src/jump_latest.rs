@@ -189,6 +189,13 @@ fn kept_out(ui: &Ui) -> Vec<Rect> {
         .unwrap_or_default()
 }
 
+/// 一覧の縦のスクロールバーを、いま押しているか（押した最初のフレームから真）。
+fn bar_grabbed<R>(ui: &Ui, output: &ScrollAreaOutput<R>) -> bool {
+    ui.ctx()
+        .read_response(output.id.with(1_usize))
+        .is_some_and(|bar| bar.is_pointer_button_down_on())
+}
+
 /// `kept` のどれとも重ならない所まで、`button` を上へずらします。上端（`top`）を越えるなら元の場所のままにします。
 fn clear_of(button: Rect, top: f32, kept: &[Rect]) -> Rect {
     let mut rect = button;
@@ -350,13 +357,17 @@ impl JumpToLatest {
         ui.ctx().request_repaint();
     }
 
-    /// `aim` で動かし終えたか。途中で人がホイールを回したら、そこでやめるので真です。
-    pub(crate) fn arrived(&self, ui: &Ui) -> bool {
+    /// `aim` で動かし終えたか（`ScrollArea` を描いたあとで呼ぶ）。途中で人がホイールを回すか、スクロールバーをつかんだら、そこで
+    /// やめるので真です。
+    pub(crate) fn arrived<R>(&self, ui: &Ui, output: &ScrollAreaOutput<R>) -> bool {
+        let grabbed = bar_grabbed(ui, output);
         let longest = f64::from(ui.style().scroll_animation.duration.max);
         let now = ui.input(|input| input.time);
         ui.data(|data| data.get_temp::<Memo>(self.key))
             .and_then(|memo| memo.aim)
-            .is_none_or(|(since, _)| now - since >= longest || (self.hand.wheel && now > since))
+            .is_none_or(|(since, _)| {
+                now - since >= longest || ((self.hand.wheel || grabbed) && now > since)
+            })
     }
 
     /// この描画で一番下へ動かすか（押された直後・追いかける間）。動かすフレームの見えている所は、まだ動かす前の
@@ -384,7 +395,7 @@ impl JumpToLatest {
     ) -> Shown {
         let max = output.content_size.y - output.inner_rect.height();
         let offset = output.state.clamped_offset().y;
-        let dragging = ui.ctx().is_being_dragged(output.id.with(1_usize));
+        let dragging = bar_grabbed(ui, output);
         let (at_bottom, unseen, chase, grown) = ui.data_mut(|data| {
             let pressed = data.remove_temp::<f32>(toggled_id());
             let grown = data.remove_temp::<f32>(grown_id()).unwrap_or_default();
@@ -566,6 +577,82 @@ mod tests {
             source: egui::MouseWheelSource::Wheel,
         });
         harness.run_steps(10);
+    }
+
+    #[test]
+    fn 投稿へ移る途中でスクロールバーをつかんだら_引き戻さない() {
+        let target = Rc::new(Cell::new(None::<usize>));
+        // 一覧の位置と、見えている所。
+        let at = Rc::new(Cell::new((0.0_f32, Rect::ZERO)));
+        let (aiming, seen) = (target.clone(), at.clone());
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(Vec2::new(320.0, 240.0))
+            .with_step_dt(1.0 / 60.0)
+            .allow_missing_glyphs()
+            .with_accessibility_check(false)
+            .with_context_setup(crate::theme::apply)
+            .build_ui(move |ui| {
+                let mut latest = JumpToLatest::new(ui, "a");
+                if aiming.get().is_some() {
+                    latest.park(ui);
+                }
+                let output = egui::ScrollArea::vertical()
+                    .id_salt("a")
+                    .auto_shrink(false)
+                    .stick_to_bottom(latest.sticks())
+                    .show(ui, |ui| {
+                        for index in 0..200 {
+                            let row = ui.add_sized(
+                                Vec2::new(ui.available_width(), tokens::ROW_SM),
+                                egui::Label::new(format!("row {index}")),
+                            );
+                            if aiming.get() == Some(index) {
+                                latest.aim(ui, row.rect, Align::TOP);
+                            }
+                        }
+                    });
+                if latest.arrived(ui, &output) {
+                    aiming.set(None);
+                }
+                seen.set((output.state.offset.y, output.inner_rect));
+                latest.show(ui, &output, 200, |_| LABEL.to_owned());
+            });
+        // テストの画面では切ってある、移るときの動きを付ける。
+        harness.ctx.all_styles_mut(|style| {
+            style.scroll_animation = egui::style::ScrollAnimation::default();
+        });
+        harness.run_steps(3);
+        let (_, inner) = at.get();
+        let scroll = harness.ctx.global_style().spacing.scroll;
+        let bar = inner.right() - scroll.bar_outer_margin - scroll.bar_width / 2.0;
+        let bar = egui::pos2(bar, inner.top() + inner.height() * 0.6);
+        harness.hover_at(bar);
+        harness.run_steps(20);
+        target.set(Some(5));
+        harness.run_steps(3);
+        assert_eq!(
+            target.get(),
+            Some(5),
+            "移り終えるのが早すぎて、途中を試せない"
+        );
+        let press = |pressed| egui::Event::PointerButton {
+            pos: bar,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        harness.event(press(true));
+        harness.run_steps(2);
+        let (grabbed, _) = at.get();
+        // 目的の行（5 行目）ではなく、つかんだ所にいる。
+        assert!(grabbed > 20.0 * tokens::ROW_SM, "{grabbed}");
+        harness.event(press(false));
+        harness.run_steps(40);
+        assert!(
+            (at.get().0 - grabbed).abs() < 1.0,
+            "引き戻された: {}",
+            at.get().0
+        );
     }
 
     /// `steps` 回描き、そのたびにボタンを出していない（下に付いている）ことを確かめる。

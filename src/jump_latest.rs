@@ -614,7 +614,7 @@ mod tests {
                 if latest.arrived(ui, &output) {
                     aiming.set(None);
                 }
-                seen.set((output.state.offset.y, output.inner_rect));
+                seen.set((output.state.clamped_offset().y, output.inner_rect));
                 latest.show(ui, &output, 200, |_| LABEL.to_owned());
             });
         // テストの画面では切ってある、移るときの動きを付ける。

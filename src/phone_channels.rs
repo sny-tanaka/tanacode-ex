@@ -504,7 +504,7 @@ impl TanacodeApp {
                 shown["id"] = json!(id);
                 shown["title"] = json!(title);
                 shown["agent"] = json!(card.label);
-                shown["session"] = json!(permission_remember_key(detail).map(|key| l.t(key)));
+                shown["session"] = json!(crate::session_scope::label(detail, l));
                 Some(shown)
             }
             CardKind::Question { questions } => Some(json!({
@@ -1165,7 +1165,7 @@ pub(super) fn phone_permission(
     match reply {
         ra::PermissionReply::Allow => Some(PermissionAnswer::Allow),
         ra::PermissionReply::AllowForSession => {
-            permission_remember_key(detail).map(|_| PermissionAnswer::AllowForSession)
+            PermissionEngine::can_remember(detail).then_some(PermissionAnswer::AllowForSession)
         }
         ra::PermissionReply::Deny(reason) => Some(PermissionAnswer::Deny(reason.clone())),
     }

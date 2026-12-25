@@ -935,7 +935,7 @@ pub(super) fn permission_form(
 ) -> Option<PermissionAnswer> {
     let title = l.t(permission_title_key(detail));
     // ボタンは短くし、何を確認しなくなるかはツールチップに全文で出す。
-    let remember_tip = permission_remember_key(detail).map(|key| l.t(key));
+    let remember_tip = crate::session_scope::label(detail, l);
     let remember_label = l.t("allow_for_session");
     let mut answer = None;
     let head = CardHead {
@@ -958,10 +958,8 @@ pub(super) fn permission_form(
             ui.spacing_mut().item_spacing.y = tokens::SP_8;
             permission_detail(ui, l, detail);
         });
-        if remember_tip.is_some()
-            && let Some(key) = remember_scope_key(detail)
-        {
-            ui.add(wrapped(TextRole::Label, l.t(key), theme::TEXT_SECONDARY));
+        if let Some(scope) = crate::session_scope::note(detail, l) {
+            ui.add(wrapped(TextRole::Label, scope, theme::TEXT_SECONDARY));
         }
         let mut entered = false;
         let mut field = |ui: &mut Ui, width: f32| {
@@ -993,17 +991,6 @@ pub(super) fn permission_form(
         }
     });
     answer
-}
-
-/// 「このセッションで許可」が、カードに出している中身より広く効くときの説明の文言のキー（同じ引数・URL でなくても
-/// 確認しなくなる物）。コマンドとスキルは、カードに出している物だけに効くので書きません。
-fn remember_scope_key(detail: &PermissionDetail) -> Option<&'static str> {
-    match detail {
-        PermissionDetail::McpTool { .. } => Some("permission_mcp_tool_scope"),
-        PermissionDetail::McpResource { .. } => Some("permission_mcp_resource_scope"),
-        PermissionDetail::WebFetch { .. } => Some("permission_web_fetch_scope"),
-        _ => None,
-    }
 }
 
 /// MCP サーバーが聞く入力の欄（elicitation）の高さの上限（超えたらスクロール）。

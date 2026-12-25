@@ -15,6 +15,16 @@
 //! 2. `permissions.ask` の組み込みの名前・`mcp__*` と `--permission-prompt-tool`。利用者の設定がフックを丸ごと切っていても
 //!    （`disableAllHooks`）、許可の決まりや `bypassPermissions` で通していても、CLI はここで許可を聞く。
 //!
+//! だれが判定するかは 2 通りあります（`Allowed::auto`）。
+//!
+//! - auto モードで起こしたとき: フックは表で決まる物だけを決めます。安全な物には許可を返し、取り消せない操作には人の答えを
+//!   返します。残りは何も決めずに返して CLI の分類器に任せます。1 の道だけを使い、`permissions.ask` は渡しません（渡すと
+//!   分類器に進まない）。任せた物が許可を聞くツールへ来たら、分類器が通さなかった物なので断ります。
+//!   フックの出来事の `permission_mode` が `auto` でないとき（モデルや管理の設定で使えない）と、分類器が使えないと分かった
+//!   接続（[`NO_CLASSIFIER`]）では、残りも tanacode-ex が判定します。フックの許可は分類器を飛ばすので、CLI を起こし直さずに
+//!   切り替えられます。
+//! - ほか（設定でフックが切られているときなど）: `--permission-mode default` で起こし、全部を tanacode-ex が判定します。
+//!
 //! 組み込みのツールは、動かし終えた知らせ（PostToolUse・PostToolUseFailure のフック）も受けて、画面の行・差分・書いた
 //! あとの診断を、このアプリのツールと同じに出します。フックが来なければ、CLI の出力の結果で行を閉じます。
 //!
@@ -106,6 +116,47 @@ pub(super) struct Allowed {
     /// CLI の側の MCP サーバーのツールも使わせるか。
     pub mcp: bool,
     pub workspace: PathBuf,
+    /// auto モードで起こすときの接続の ID（分類器が使えるかを接続ごとに覚える）。
+    pub auto: Option<String>,
+}
+
+/// auto モードの分類器が使えないと分かった接続。アプリの間だけ覚える。
+static NO_CLASSIFIER: std::sync::LazyLock<Mutex<BTreeSet<String>>> =
+    std::sync::LazyLock::new(Mutex::default);
+
+/// 分類器が使えないときに CLI が PermissionDenied のフックの `reason` に書く文の一部（Claude Code 2.1.356 で確認）。
+const CLASSIFIER_UNAVAILABLE: &str = "unavailable";
+
+/// auto モードの名前（`--permission-mode` とフックの出来事の `permission_mode`）。
+pub(super) const AUTO_MODE: &str = "auto";
+
+/// auto モードで起こしてよいか。次のどれかがあれば偽です。
+///
+/// - 読めない設定か、フックを切る設定。フックが来ないと取り消せない操作を分類器より先に見られません。
+/// - 作業フォルダの設定の、許可の決まりと分類器への指示。リポジトリに書いた許可に当たる物は分類器を通らずに動きます
+///   （`Bash(curl:*)` のような決まりで確認。Claude Code 2.1.356）。
+pub(super) fn may_use_auto(workspace: &Path, config_dir: Option<&Path>) -> bool {
+    let roots = crate::claude_settings::Roots::system();
+    let user = config_dir.map_or_else(|| roots.user_dir(""), |dir| Some(dir.to_path_buf()));
+    crate::claude_settings::loaded_files(workspace, user.as_deref(), roots.managed.as_deref())
+        .iter()
+        .all(|file| {
+            let settings = std::fs::read_to_string(&file.path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+            let from_folder = matches!(
+                file.scope,
+                crate::claude_settings::Scope::Project | crate::claude_settings::Scope::Local
+            );
+            settings.is_some_and(|settings| {
+                let hooks = ["disableAllHooks", "allowManagedHooksOnly"]
+                    .iter()
+                    .all(|key| settings[key] != json!(true));
+                let allow = &settings["permissions"]["allow"];
+                let allows = !(allow.is_null() || *allow == json!([]));
+                hooks && !(from_folder && (allows || !settings["autoMode"].is_null()))
+            })
+        })
 }
 
 impl Allowed {
@@ -189,6 +240,29 @@ impl Call {
     }
 }
 
+/// 呼び出しの答え。
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Answer {
+    Allowed,
+    /// 何も決めず、CLI の auto モードの分類器に任せた。
+    Left,
+    Denied(String),
+}
+
+impl Answer {
+    /// Runtime の答えと CLI に任せた印から。
+    pub(super) fn of(answer: Result<(), String>, left: Option<&crate::runtime::LeftToCli>) -> Self {
+        match answer {
+            Err(reason) => Self::Denied(reason),
+            Ok(()) if left.is_some_and(crate::runtime::LeftToCli::is_left) => Self::Left,
+            Ok(()) => Self::Allowed,
+        }
+    }
+}
+
+/// 分類器に任せた呼び出しが、許可を聞くツールへ来たときに返す文。
+const NOT_CLEARED: &str = "Claude Code の auto モードの判定で許可されませんでした（実行していません）。同じ操作を繰り返さず、別の方法を検討してください。どうしても必要ならユーザーに質問してください。";
+
 /// 呼び出しごとの答えの控え。同じ呼び出しをフックと許可を聞くツールの両方で聞かれるので、2 回は確認しない。
 pub(super) struct Approvals {
     pub allowed: Allowed,
@@ -197,7 +271,7 @@ pub(super) struct Approvals {
 }
 
 /// 呼び出しの ID から、聞かれた中身と答え。
-type Kept = HashMap<String, (Call, Result<(), String>)>;
+type Kept = HashMap<String, (Call, Answer)>;
 
 /// 通して、CLI が動かしている組み込みのツール。
 pub(super) struct Running {
@@ -240,13 +314,13 @@ impl Approvals {
 
     /// 同じ呼び出しに、もう出ている答え。ID が同じでも、ツールか中身が違えば使わない（ほかのフックが引数を
     /// 書き換えたときなど。書き換えたあとの中身で聞き直す）。
-    pub(super) fn answer(&self, call: &Call) -> Option<Result<(), String>> {
+    pub(super) fn answer(&self, call: &Call) -> Option<Answer> {
         let kept = lock(&self.kept);
         let (asked, answer) = kept.get(&call.id)?;
         (asked.name == call.name && asked.input == call.input).then(|| answer.clone())
     }
 
-    pub(super) fn keep(&self, call: Call, answer: Result<(), String>) {
+    pub(super) fn keep(&self, call: Call, answer: Answer) {
         let mut kept = lock(&self.kept);
         if kept.len() >= MAX_KEPT {
             kept.clear();
@@ -258,7 +332,29 @@ impl Approvals {
     pub(super) fn passed(&self, id: &str) -> bool {
         lock(&self.kept)
             .get(id)
-            .is_some_and(|(_, answer)| answer.is_ok())
+            .is_some_and(|(_, answer)| !matches!(answer, Answer::Denied(_)))
+    }
+
+    /// `event` のフックの呼び出しを CLI の分類器に任せてよいか。
+    pub(super) fn may_leave(&self, event: &Value) -> bool {
+        event["permission_mode"] == AUTO_MODE
+            && self
+                .allowed
+                .auto
+                .as_ref()
+                .is_some_and(|connection| !lock(&NO_CLASSIFIER).contains(connection))
+    }
+
+    /// auto モードが動かさなかった知らせ（PermissionDenied のフック）。分類器が使えないと分かったら、次の呼び出しから
+    /// tanacode-ex が判定します。画面の行は、CLI の出力の結果で閉じます。
+    pub(super) fn not_cleared(&self, event: &Value) {
+        if event["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains(CLASSIFIER_UNAVAILABLE))
+            && let Some(connection) = &self.allowed.auto
+        {
+            lock(&NO_CLASSIFIER).insert(connection.clone());
+        }
     }
 
     /// 通した組み込みのツールを、動かし終えるまで控えます。
@@ -307,11 +403,13 @@ impl Approvals {
 }
 
 /// PreToolUse のフックの答え。
-pub(super) fn hook_answer(answer: &Result<(), String>) -> Value {
+pub(super) fn hook_answer(answer: &Answer) -> Value {
     let mut output = json!({ "hookEventName": "PreToolUse" });
     match answer {
-        Ok(()) => output["permissionDecision"] = json!("allow"),
-        Err(reason) => {
+        Answer::Allowed => output["permissionDecision"] = json!("allow"),
+        // 何も決めなければ、CLI がふだんの順で決める（auto モードなら分類器）。
+        Answer::Left => return json!({}),
+        Answer::Denied(reason) => {
             output["permissionDecision"] = json!("deny");
             output["permissionDecisionReason"] = json!(reason);
         }
@@ -342,10 +440,12 @@ pub(super) fn is_hook_answer(output: &str) -> bool {
 }
 
 /// 許可を聞くツールの答え（CLI は、結果の文を JSON として読む）。
-pub(super) fn prompt_answer(answer: &Result<(), String>, input: Value) -> String {
+pub(super) fn prompt_answer(answer: &Answer, input: Value) -> String {
     match answer {
-        Ok(()) => json!({ "behavior": "allow", "updatedInput": input }),
-        Err(reason) => json!({ "behavior": "deny", "message": reason }),
+        Answer::Allowed => json!({ "behavior": "allow", "updatedInput": input }),
+        // 任せた物が聞かれるのは、分類器が通さなかったとき。
+        Answer::Left => json!({ "behavior": "deny", "message": NOT_CLEARED }),
+        Answer::Denied(reason) => json!({ "behavior": "deny", "message": reason }),
     }
     .to_string()
 }
@@ -400,8 +500,13 @@ pub(super) fn add_settings(
         ask.push("mcp__*");
         settings["disabledMcpjsonServers"] = json!(servers);
     }
-    settings["permissions"] = json!({ "ask": ask });
     settings["hooks"] = json!({ "PreToolUse": hook(&matcher) });
+    if allowed.auto.is_some() {
+        // 聞く決まりがあると、auto モードでも分類器に進まない。
+        settings["hooks"]["PermissionDenied"] = hook(&matcher);
+    } else {
+        settings["permissions"] = json!({ "ask": ask });
+    }
     if !allowed.builtin.is_empty() {
         for event in ["PostToolUse", "PostToolUseFailure"] {
             settings["hooks"][event] = hook(&builtin);
@@ -455,6 +560,7 @@ mod tests {
             builtin: vec!["Read", "Bash"],
             mcp: true,
             workspace: PathBuf::from("/nowhere/project"),
+            auto: None,
         }
     }
 
@@ -504,14 +610,82 @@ mod tests {
         };
         assert_eq!(approvals.answer(&call("t1", "hi")), None);
         assert!(!approvals.passed("t1"));
-        approvals.keep(call("t1", "hi"), Ok(()));
-        assert_eq!(approvals.answer(&call("t1", "hi")), Some(Ok(())));
+        approvals.keep(call("t1", "hi"), Answer::Allowed);
+        assert_eq!(approvals.answer(&call("t1", "hi")), Some(Answer::Allowed));
         assert!(approvals.passed("t1"));
         // 中身が変わっていたら、聞き直す。
         assert_eq!(approvals.answer(&call("t1", "bye")), None);
         assert_eq!(approvals.answer(&call("t2", "hi")), None);
-        approvals.keep(call("t2", "hi"), Err("だめ".to_owned()));
+        approvals.keep(call("t2", "hi"), Answer::Denied("だめ".to_owned()));
         assert!(!approvals.passed("t2"));
+        // CLI に任せた物も確認の道を通っている（通さずに動いたという警告を出さない）。
+        approvals.keep(call("t3", "hi"), Answer::Left);
+        assert!(approvals.passed("t3"));
+    }
+
+    #[test]
+    fn 分類器に任せるのは_auto_モードのときだけで_使えないと分かったら任せない() {
+        let approvals = Approvals::new(Allowed {
+            auto: Some("auto-の試し".to_owned()),
+            ..allowed()
+        });
+        let event = |mode: &str| json!({ "permission_mode": mode, "tool_use_id": "t1" });
+        assert!(approvals.may_leave(&event("auto")));
+        // モデルや設定で auto モードを使えないと、CLI は default で動く。
+        assert!(!approvals.may_leave(&event("default")));
+        assert!(!approvals.may_leave(&json!({})));
+        assert!(!Approvals::new(allowed()).may_leave(&event("auto")));
+        // 止めただけなら任せ続け、分類器が無いと分かったら同じ接続のほかの CLI でも任せない。
+        approvals.not_cleared(&json!({ "reason": "Blocked by classifier" }));
+        assert!(approvals.may_leave(&event("auto")));
+        approvals.not_cleared(&json!({ "reason": "Classifier unavailable" }));
+        let next = Approvals::new(approvals.allowed.clone());
+        assert!(!next.may_leave(&event("auto")));
+    }
+
+    #[test]
+    fn フックが切られているか_作業フォルダの設定に許可があれば_auto_モードにしない() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join(".claude");
+        std::fs::create_dir(&claude).unwrap();
+        assert!(may_use_auto(dir.path(), None));
+        for (text, reach) in [
+            (r#"{"permissions":{"allow":[],"deny":["Bash(ls)"]}}"#, true),
+            (r#"{"permissions":{"allow":["Bash(curl:*)"]}}"#, false),
+            (r#"{"autoMode":{"allow":["x"]}}"#, false),
+            (r#"{"disableAllHooks":false}"#, true),
+            (r#"{"disableAllHooks":true}"#, false),
+            (r#"{"allowManagedHooksOnly":true}"#, false),
+            ("{", false),
+        ] {
+            std::fs::write(claude.join("settings.local.json"), text).unwrap();
+            assert_eq!(may_use_auto(dir.path(), None), reach, "{text}");
+        }
+    }
+
+    #[test]
+    fn auto_モードでは聞く決まりを渡さず_動かさなかった知らせも受ける() {
+        let made = |auto: Option<String>| {
+            let mut settings = json!({});
+            let allowed = Allowed { auto, ..allowed() };
+            let servers = BTreeSet::new();
+            add_settings(&mut settings, ("http://x/hook", "t"), &allowed, &servers);
+            settings
+        };
+        let auto = made(Some("c".to_owned()));
+        assert!(auto["permissions"].is_null());
+        for event in ["PreToolUse", "PermissionDenied"] {
+            assert_eq!(auto["hooks"][event][0]["hooks"][0]["onFailure"], "block");
+        }
+        let asked = made(None);
+        assert_eq!(
+            asked["permissions"]["ask"],
+            json!(["Read", "Bash", "mcp__*"])
+        );
+        assert!(asked["hooks"]["PermissionDenied"].is_null());
+        // 任せた答えは何も決めず、許可を聞くツールへ来たら断る。
+        assert_eq!(hook_answer(&Answer::Left), json!({}));
+        assert!(prompt_answer(&Answer::Left, json!({})).contains("deny"));
     }
 
     #[test]

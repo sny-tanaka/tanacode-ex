@@ -340,6 +340,5 @@ pub(super) const NAMES_ONLY: [&str; 5] = [
     "--files-without-match",
 ];
 /// 入力の行を選ぶか並べ替えて、そのまま出すコマンド。
-pub(super) const FILTERS: [&str; 8] = [
-    "sort", "uniq", "head", "tail", "grep", "egrep", "rg", "cat",
-];
+pub(super) const FILTERS: [&str; 8] =
+    ["sort", "uniq", "head", "tail", "grep", "egrep", "rg", "cat"];

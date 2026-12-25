@@ -3064,7 +3064,7 @@ fn screenshots_mcp_tools_offered() {
 fn screenshots_judge() {
     use crate::judge::JudgeNote;
     use crate::master_ask::MasterNote;
-    fn judged_card(app: &mut TanacodeApp, ask: &str, note: JudgeNote, detail: PermissionDetail) {
+    fn judged_card(app: &mut TanacodeApp, ask: &str, note: MasterNote, detail: PermissionDetail) {
         let reviewer = index_of(app, "reviewer");
         app.select_agent(reviewer);
         app.agents[reviewer]
@@ -3074,7 +3074,7 @@ fn screenshots_judge() {
         app.agents[reviewer]
             .tx
             .send(UiEvent::Permission(PermissionRequest {
-                master_note: Some(MasterNote::Judge(note)),
+                master_note: Some(note),
                 route: crate::delegation::Route::AskMaster(crate::delegation::Risk::Command(
                     crate::delegation::CommandRisk::Known(crate::delegation::RiskyCommand::GitPush),
                 )),
@@ -3092,10 +3092,7 @@ fn screenshots_judge() {
         judged_card(
             app,
             "税率の変更を main に入れて",
-            JudgeNote::AskedHuman {
-                reason: "main への force push は取り消しにくく、頼みからは言い切れません"
-                    .to_owned(),
-            },
+            MasterNote::Irreversible(crate::irreversible::Irreversible::RewriteRemote),
             PermissionDetail::Command {
                 command: "git push --force-with-lease origin main".to_owned(),
                 timeout_secs: 120,
@@ -3107,9 +3104,9 @@ fn screenshots_judge() {
         judged_card(
             app,
             "型の定義を探して",
-            JudgeNote::Unreachable {
+            MasterNote::Judge(JudgeNote::Unreachable {
                 error: "HTTP 401: invalid x-api-key".to_owned(),
-            },
+            }),
             PermissionDetail::LanguageServer {
                 plugin: "tax-lsp@team-market".to_owned(),
                 name: "tax-ls".to_owned(),
@@ -3121,16 +3118,12 @@ fn screenshots_judge() {
             },
         );
     });
-    // 作業フォルダの外の機微な場所を読む確認（判定役が人に回した）。
+    // 作業フォルダの外の鍵の場所を読む確認。
     shoot_with("05ad-judge-read-outside", |app, _| {
         judged_card(
             app,
             "ssh の設定を見て、つながらないわけを調べて",
-            JudgeNote::AskedHuman {
-                reason:
-                    "~/.ssh の下は鍵が入りうる場所で、頼みは設定を見ることだけなので言い切れません"
-                        .to_owned(),
-            },
+            MasterNote::Irreversible(crate::irreversible::Irreversible::ReadSecret),
             PermissionDetail::ReadOutside {
                 tool: crate::permission::ReadTool::Read,
                 path: "/Users/me/.ssh/config".to_owned(),

@@ -1,0 +1,1064 @@
+//! シェルの組み込み・ほかのコマンドを動かす物・パッケージの道具・通信のコマンド。
+
+use super::inline::harmless_python;
+use super::options::{Options, short};
+use super::tables::{self, Site, changes_programs, site, task_effect};
+use super::{Checker, ITEM, NUMBER, Role, State, Stream, known};
+use crate::command_places::Spot;
+use crate::delegation::{CommandRisk, RiskyCommand};
+use crate::irreversible::Irreversible;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+const NETWORK: CommandRisk = CommandRisk::Known(RiskyCommand::Network);
+const INSTALL: CommandRisk = CommandRisk::Known(RiskyCommand::Install);
+
+impl Checker<'_> {
+    pub(super) fn special(
+        &mut self,
+        state: &mut State,
+        name: &str,
+        args: &[String],
+        stdin: &Stream,
+    ) -> Stream {
+        match name {
+            "echo" | "printf" => {
+                self.certain = true;
+                return printed(name, args);
+            }
+            "true" | ":" => self.certain = true,
+            "false" | "test" | "[" | "exit" | "return" | "break" | "continue" | "shift"
+            | "disown" | "clear" => {}
+            "pwd" => {
+                return state.cwds.as_ref().map_or_else(Stream::data, |cwds| {
+                    Stream::items(
+                        cwds.iter()
+                            .map(|cwd| cwd.to_string_lossy().into_owned())
+                            .collect(),
+                    )
+                });
+            }
+            "cd" | "pushd" => self.change_folder(state, args),
+            "popd" => state.cwds = None,
+            "set" => {
+                self.certain = true;
+                // 引数が無ければ全部の変数を出す。
+                if args.is_empty() {
+                    self.ask_judge(CommandRisk::Unknown);
+                }
+            }
+            "shopt" => {
+                const HARMLESS: [&str; 8] = [
+                    "-s",
+                    "-u",
+                    "-q",
+                    "nullglob",
+                    "globstar",
+                    "dotglob",
+                    "failglob",
+                    "nocaseglob",
+                ];
+                if !args.iter().all(|arg| HARMLESS.contains(&arg.as_str())) {
+                    self.unreadable();
+                }
+            }
+            "unset" => {
+                for arg in args {
+                    state.vars.insert(arg.clone(), Some(vec![String::new()]));
+                }
+            }
+            "export" | "local" | "declare" | "typeset" | "readonly" => {
+                self.declare(state, name, args);
+            }
+            "read" => {
+                let split = short("rs", "pdntu").split(args);
+                self.check_split(&split);
+                for name in &split.rest {
+                    // 2 つ以上の名前には、行を空白で分けた物が入る。
+                    let whole = split.rest.len() == 1;
+                    let values = stdin.items.clone().filter(|items| {
+                        !items.is_empty()
+                            && (whole || items.iter().all(|item| !item.contains([' ', '\t'])))
+                    });
+                    self.set(state, name, values, false);
+                }
+            }
+            "trap" => {
+                if let Some(text) = args.first().filter(|arg| !arg.starts_with('-')) {
+                    self.text(&mut state.clone(), text, &Stream::data());
+                }
+            }
+            "eval" => return self.text(state, &args.join(" "), stdin),
+            "source" | "." => self.source(state, args),
+            "sh" | "bash" | "zsh" | "dash" | "ksh" => return self.shell(state, args, stdin),
+            "env" => return self.environment(state, args, stdin),
+            "printenv" => {
+                if args.iter().any(|arg| crate::masking::secret_name(arg)) {
+                    self.ask_human(Irreversible::ReadSecret);
+                } else if args.is_empty() {
+                    self.ask_judge(CommandRisk::Unknown);
+                }
+                return Stream::data();
+            }
+            "sudo" | "doas" | "su" => {
+                self.ask_judge(CommandRisk::Known(RiskyCommand::Privilege));
+                self.exact_only = true;
+                let at = args
+                    .iter()
+                    .position(|arg| !arg.starts_with('-'))
+                    .unwrap_or(args.len());
+                self.command(&mut state.clone(), &args[at..], stdin);
+                self.tail(state, args);
+                return Stream::data();
+            }
+            "xargs" => return self.xargs(state, args, stdin),
+            "find" => return self.find(state, args),
+            "sed" => return self.sed(state, args, stdin),
+            "awk" | "gawk" | "mawk" => return self.awk(state, args),
+            "jq" | "yq" => return self.jq(state, args),
+            "mktemp" => return self.make_temporary(state, args),
+            "rm" | "rmdir" | "unlink" | "trash" => self.delete(state, name, args),
+            "tee" => {
+                self.create(state, name, args);
+                return Stream {
+                    text: None,
+                    ..stdin.clone()
+                };
+            }
+            "mkdir" | "touch" | "chmod" | "chown" | "gzip" | "gunzip" | "truncate" => {
+                self.create(state, name, args);
+            }
+            "dd" => self.block_copy(state, args),
+            "cp" | "mv" | "ln" | "rsync" | "scp" | "sftp" | "ditto" => {
+                self.copy(state, name, args);
+            }
+            "tar" | "zip" | "unzip" => return self.archive(state, name, args),
+            "kill" => {
+                // この文の中で始めた物（`$!`・`%1`）だけ。
+                let own = args
+                    .iter()
+                    .all(|arg| arg == NUMBER || arg.starts_with(['%', '-']) || !known(arg));
+                if !own {
+                    self.ask_judge(CommandRisk::Unknown);
+                }
+            }
+            "ps" => {
+                // `e` の付く指定は、ほかのプログラムの環境変数まで出すことがある。
+                const LISTING: [&str; 4] = ["-e", "-ef", "-efl", "-Ao"];
+                let shows = |arg: &String| {
+                    arg.contains(['e', 'E']) && !arg.contains('=') && !arg.contains(',')
+                };
+                let names = ["time", "etime", "pid,etime", "command"];
+                if args.iter().any(|arg| {
+                    shows(arg) && !LISTING.contains(&arg.as_str()) && !names.contains(&arg.as_str())
+                }) {
+                    self.ask_judge(CommandRisk::UnsafeOption);
+                }
+                return Stream::data();
+            }
+            _ => {
+                self.program(state, name, args, stdin);
+                return Stream::data();
+            }
+        }
+        Stream::empty()
+    }
+
+    /// 出力を追わないコマンド。
+    fn program(&mut self, state: &mut State, name: &str, args: &[String], stdin: &Stream) {
+        const PIP: &[&str] = &["list", "show", "freeze", "check"];
+        const BREW: &[&str] = &[
+            "list", "ls", "info", "search", "outdated", "deps", "--prefix", "config",
+        ];
+        const DOCKER: &[&str] = &[
+            "ps", "images", "logs", "version", "info", "inspect", "stats", "top",
+        ];
+        match name {
+            "curl" | "wget" => self.fetch(state, name, args, stdin),
+            "nc" | "ncat" | "telnet" | "ftp" | "ssh" => self.connect(state, name, args, stdin),
+            "python" | "python3" => self.python(state, args, stdin),
+            "node" | "deno" | "bun" | "ruby" | "perl" | "php" | "osascript" => {
+                self.interpreter(state, name, args, stdin);
+            }
+            "npm" | "pnpm" | "yarn" => self.packages(state, name, args, stdin),
+            "npx" | "bunx" | "uvx" | "pipx" => self.run_package(state, args, stdin),
+            "uv" | "poetry" | "bundle" | "pipenv" | "rye" => self.project_tool(state, args, stdin),
+            "pip" | "pip3" => self.listed(state, args, PIP),
+            "brew" => self.listed(state, args, BREW),
+            "docker" | "podman" => self.listed(state, args, DOCKER),
+            "rustup" => self.listed(state, args, &["show", "which"]),
+            "cargo" => self.cargo(state, args),
+            "go" => self.go(state, args),
+            "gh" => self.github(state, args),
+            "git" => {
+                self.git(state, args, stdin);
+            }
+            _ => {
+                self.unknown(state, args);
+            }
+        }
+    }
+
+    /// 最初の引数が `reading` のどれかなら安全。
+    fn listed(&mut self, state: &State, args: &[String], reading: &[&str]) {
+        if !args
+            .first()
+            .is_some_and(|arg| reading.contains(&arg.as_str()))
+        {
+            self.unknown(state, args);
+        }
+    }
+
+    fn declare(&mut self, state: &mut State, name: &str, args: &[String]) {
+        self.certain = true;
+        let exported = name == "export" || args.iter().any(|arg| arg == "-x");
+        let mut named = false;
+        for arg in args {
+            if let Some(option) = arg.strip_prefix(['-', '+']) {
+                if !option.chars().all(|c| "xrgiau".contains(c)) {
+                    self.ask_judge(CommandRisk::UnsafeOption);
+                }
+                continue;
+            }
+            named = true;
+            if let Some((name, value)) = arg.split_once('=') {
+                let values = known(value).then(|| vec![value.to_owned()]);
+                self.set(state, name, values, exported);
+            } else if exported && let Some(values) = state.vars.get(arg).cloned() {
+                self.set(state, arg, values, true);
+            }
+        }
+        // 引数が無ければ全部の変数を出す。
+        if !named {
+            self.ask_judge(CommandRisk::Unknown);
+        }
+    }
+
+    fn source(&mut self, state: &mut State, args: &[String]) {
+        let Some((file, args)) = args.split_first() else {
+            return;
+        };
+        self.run_file(state, file, args);
+        // 中で変数もフォルダも変えられる。
+        for values in state.vars.values_mut() {
+            *values = None;
+        }
+        // 仮想環境を有効にするだけの物はフォルダを変えない。
+        if !file.ends_with("bin/activate") {
+            state.cwds = None;
+        }
+    }
+
+    fn shell(&mut self, state: &State, args: &[String], stdin: &Stream) -> Stream {
+        let mut inline = false;
+        let mut at = 0;
+        while let Some(option) = args.get(at).and_then(|arg| arg.strip_prefix('-')) {
+            if !option.is_empty() && option.chars().all(|c| "celxunf".contains(c)) {
+                inline |= option.contains('c');
+            } else if option.ends_with('o') && args.get(at + 1).is_some_and(|arg| arg == "pipefail")
+            {
+                at += 1;
+            } else {
+                self.unreadable();
+                return Stream::data();
+            }
+            at += 1;
+        }
+        let mut inner = State {
+            // 渡した変数かどうかを分けず、値の分からない物にする。
+            vars: state.vars.keys().map(|name| (name.clone(), None)).collect(),
+            cwds: state.cwds.clone(),
+        };
+        match args.get(at) {
+            Some(script) if inline => {
+                if !known(script) {
+                    self.unreadable();
+                }
+                self.text(&mut inner, script, stdin)
+            }
+            Some(file) => {
+                self.run_file(state, file, &args[at + 1..]);
+                Stream::data()
+            }
+            None => match &stdin.text {
+                Some(text) => self.text(&mut inner, text, &Stream::data()),
+                None => {
+                    self.unreadable();
+                    Stream::data()
+                }
+            },
+        }
+    }
+
+    fn environment(&mut self, state: &mut State, args: &[String], stdin: &Stream) -> Stream {
+        let mut at = 0;
+        while let Some(arg) = args.get(at) {
+            match arg.as_str() {
+                "-u" => at += 1,
+                "-i" | "--" => {}
+                option if option.starts_with('-') => {
+                    self.unreadable();
+                    self.tail(state, args);
+                    return Stream::data();
+                }
+                word => match word.split_once('=') {
+                    Some((name, value)) => {
+                        if changes_programs(name, Some(value), true) {
+                            self.ask_judge(CommandRisk::Environment);
+                        }
+                    }
+                    None => return self.command(state, &args[at..], stdin),
+                },
+            }
+            at += 1;
+        }
+        // 全部の環境変数を出す。
+        self.ask_judge(CommandRisk::Unknown);
+        Stream::data()
+    }
+
+    pub(super) fn wrapper(
+        &mut self,
+        state: &mut State,
+        wrapper: &tables::Wrapper,
+        args: &[String],
+        stdin: &Stream,
+    ) -> Stream {
+        let mut at = 0;
+        while let Some(option) = args
+            .get(at)
+            .and_then(|arg| arg.strip_prefix('-'))
+            .filter(|option| !option.is_empty())
+        {
+            at += 1;
+            if option == "-" {
+                break;
+            }
+            if wrapper.flags.contains('#') && option.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            // `command -v 名前` は場所を出すだけ。
+            if wrapper.name == "command" && ["v", "V"].contains(&option) {
+                return Stream::default();
+            }
+            let first = option.chars().next().unwrap_or_default();
+            if wrapper.valued.contains(first) {
+                at += usize::from(option.chars().count() == 1);
+            } else if !option.chars().all(|c| wrapper.flags.contains(c)) && option != "-foreground"
+            {
+                self.ask_judge(CommandRisk::UnsafeOption);
+                self.tail(state, args);
+                return Stream::data();
+            }
+        }
+        match args.get(at + wrapper.skip..) {
+            Some(inner) if !inner.is_empty() => self.command(state, inner, stdin),
+            _ => Stream::default(),
+        }
+    }
+
+    /// リポジトリのコードを動かす道具。
+    pub(super) fn dev_tool(&mut self, state: &State, name: &str, args: &[String]) {
+        self.at_work(state);
+        self.outside_args(state, args);
+        if !tables::TASK_RUNNERS.contains(&name) {
+            return;
+        }
+        for arg in args.iter().filter(|arg| !arg.starts_with('-')) {
+            if let Some((variable, value)) = arg.split_once('=') {
+                if changes_programs(variable, Some(value), true) {
+                    self.ask_judge(CommandRisk::Environment);
+                }
+            } else if let Some(kind) = task_effect(arg) {
+                self.ask_human(kind);
+            }
+        }
+    }
+
+    /// ファイルをプログラムとして動かす（作業フォルダと一時フォルダの物だけを安全とする）。
+    pub(super) fn run_file(&mut self, state: &State, file: &str, args: &[String]) {
+        if !known(file) || file.contains(['*', '?', '[']) {
+            return self.unreadable();
+        }
+        if self.fetched {
+            self.ask_judge(CommandRisk::Downloaded);
+        }
+        let cwds = match &state.cwds {
+            Some(cwds) => cwds.clone(),
+            None if file.starts_with(['/', '~']) => vec![PathBuf::from("/")],
+            None => return self.ask_judge(CommandRisk::OutsidePathArgument),
+        };
+        for cwd in cwds {
+            let spot = self
+                .around
+                .absolute(&cwd, file)
+                .and_then(|path| self.around.spot(&path));
+            if !matches!(spot, Some(Spot::Work(_) | Spot::Temp(_))) {
+                self.ask_judge(CommandRisk::OutsidePathArgument);
+            }
+        }
+        if !args.iter().all(|arg| known(arg)) {
+            self.unreadable();
+        }
+        let name = file.rsplit('/').next().unwrap_or_default();
+        let task = args
+            .first()
+            .filter(|arg| !arg.starts_with('-') && !arg.contains('/'));
+        for text in std::iter::once(name).chain(task.map(String::as_str)) {
+            if let Some(kind) = task_effect(text) {
+                self.ask_human(kind);
+            }
+        }
+        self.outside_args(state, args);
+        self.tail(state, args);
+    }
+
+    fn python(&mut self, state: &mut State, args: &[String], stdin: &Stream) {
+        let mut at = 0;
+        while let Some(arg) = args.get(at) {
+            match arg.as_str() {
+                "-I" | "-u" | "-B" | "-E" | "-s" | "-S" | "-O" | "-q" | "-Iu" | "-uI" => at += 1,
+                "-X" | "-W" => at += 2,
+                _ => break,
+            }
+        }
+        let rest = args.get(at + 1..).unwrap_or_default();
+        let code = match args.get(at).map(String::as_str) {
+            None | Some("-") => stdin.text.as_ref(),
+            Some("-c") => rest.first(),
+            Some("-m") => return self.python_module(state, rest, stdin),
+            Some(option) if option.starts_with('-') => {
+                return self.ask_judge(CommandRisk::UnsafeOption);
+            }
+            Some(file) => return self.run_file(state, file, rest),
+        };
+        self.kind = "python -c".to_owned();
+        if !code.is_some_and(|code| harmless_python(code)) {
+            self.ask_judge(CommandRisk::InlineCode);
+        }
+    }
+
+    fn python_module(&mut self, state: &mut State, args: &[String], stdin: &Stream) {
+        const TOOLS: [&str; 14] = [
+            "pytest",
+            "unittest",
+            "json.tool",
+            "venv",
+            "compileall",
+            "py_compile",
+            "black",
+            "ruff",
+            "mypy",
+            "http.server",
+            "build",
+            "isort",
+            "flake8",
+            "pylint",
+        ];
+        let Some((module, rest)) = args.split_first() else {
+            return;
+        };
+        self.kind = format!("python -m {module}");
+        if TOOLS.contains(&module.as_str()) {
+            self.dev_tool(state, module, rest);
+        } else if module == "pip" || module == "twine" {
+            self.command(state, args, stdin);
+        } else {
+            let file = module.replace('.', "/");
+            let here = state.cwds.as_ref().is_some_and(|cwds| {
+                cwds.iter()
+                    .all(|cwd| cwd.join(&file).is_dir() || cwd.join(format!("{file}.py")).is_file())
+            });
+            if here {
+                self.run_file(state, &file, rest);
+            } else {
+                self.unknown(state, rest);
+            }
+        }
+    }
+
+    fn interpreter(&mut self, state: &mut State, name: &str, args: &[String], stdin: &Stream) {
+        const FLAGS: [&str; 6] = ["--test", "--watch", "-w", "--no-warnings", "-l", "--check"];
+        let at = args
+            .iter()
+            .take_while(|arg| FLAGS.contains(&arg.as_str()))
+            .count();
+        let Some(first) = args.get(at) else {
+            if at == 0 {
+                self.ask_judge(CommandRisk::InlineCode);
+            } else {
+                self.at_work(state);
+            }
+            return;
+        };
+        let rest = &args[at + 1..];
+        match (name, first.as_str()) {
+            ("node" | "ruby" | "php", "-v") => {}
+            ("bun", "x") => self.run_package(state, rest, stdin),
+            ("bun", "run" | "test" | "install") => self.packages(state, name, args, stdin),
+            ("deno", "test" | "lint" | "fmt" | "check" | "task") => {
+                self.dev_tool(state, "task", rest);
+            }
+            ("deno", "run") => match rest.iter().find(|arg| !arg.starts_with('-')) {
+                Some(file) if !file.contains("://") => self.run_file(state, file, &[]),
+                _ => self.ask_judge(CommandRisk::Unknown),
+            },
+            (_, option) if option.starts_with('-') || name == "osascript" => {
+                self.ask_judge(CommandRisk::InlineCode);
+            }
+            _ => self.run_file(state, first, rest),
+        }
+    }
+
+    /// `npm`・`pnpm`・`yarn`・`bun`。
+    fn packages(&mut self, state: &mut State, name: &str, args: &[String], stdin: &Stream) {
+        const FLAGS: [&str; 20] = [
+            "-s",
+            "--silent",
+            "--if-present",
+            "--workspaces",
+            "--no-audit",
+            "--no-fund",
+            "--prefer-offline",
+            "--offline",
+            "--legacy-peer-deps",
+            "--frozen-lockfile",
+            "--immutable",
+            "--ignore-scripts",
+            "-r",
+            "--recursive",
+            "--json",
+            "-v",
+            "-D",
+            "--save-dev",
+            "--production",
+            "-w",
+        ];
+        const READING: [&str; 14] = [
+            "ls", "list", "view", "info", "outdated", "why", "explain", "audit", "root", "bin",
+            "help", "search", "ping", "prefix",
+        ];
+        // `pnpm lint` のようにスクリプトの名前だけで動かせる物。
+        const SCRIPTS: [&str; 14] = [
+            "build",
+            "lint",
+            "typecheck",
+            "type-check",
+            "check",
+            "format",
+            "fmt",
+            "dev",
+            "tsc",
+            "eslint",
+            "prettier",
+            "vitest",
+            "jest",
+            "storybook",
+        ];
+        self.at_work(state);
+        self.outside_args(state, args);
+        // `--` の後ろはリポジトリのコードが読む。
+        let own = args
+            .iter()
+            .position(|arg| arg == "--")
+            .map_or(args, |at| &args[..at]);
+        let plain: Vec<&str> = own
+            .iter()
+            .filter(|arg| !arg.starts_with('-'))
+            .map(String::as_str)
+            .collect();
+        let strange = own.iter().any(|arg| {
+            arg.starts_with('-')
+                && !FLAGS.contains(&arg.as_str())
+                && !arg.starts_with("--workspace=")
+        });
+        match plain.as_slice() {
+            ["run" | "run-script", task, ..] => {
+                if let Some(kind) = task_effect(task) {
+                    self.ask_human(kind);
+                }
+                if own.iter().any(|arg| arg.starts_with("--script-shell")) {
+                    self.ask_judge(CommandRisk::UnsafeOption);
+                }
+                return;
+            }
+            ["test" | "t" | "start" | "run", ..] => {}
+            ["exec" | "dlx", ..] => {
+                let at = args
+                    .iter()
+                    .position(|arg| arg == "exec" || arg == "dlx")
+                    .unwrap_or_default();
+                return self.run_package(state, &args[at + 1..], stdin);
+            }
+            // 固定したバージョンか `package.json` の物を入れる。
+            [] | ["ci" | "install" | "i" | "version"] => {}
+            [
+                "install" | "i" | "add" | "remove" | "uninstall" | "update" | "up",
+                ..,
+            ] => self.ask_judge(INSTALL),
+            [word, ..] if READING.contains(word) && !plain.contains(&"fix") => {}
+            [word, ..] => {
+                if let Some(kind) = task_effect(word).filter(|_| name != "npm") {
+                    self.ask_human(kind);
+                }
+                let script = word.split(':').next().unwrap_or_default();
+                if name == "npm" || !SCRIPTS.contains(&script) {
+                    self.ask_judge(CommandRisk::Unknown);
+                }
+            }
+        }
+        if strange {
+            self.ask_judge(CommandRisk::UnsafeOption);
+        }
+    }
+
+    /// パッケージのコマンドを動かす（無ければ取ってくる）。よく知る道具だけを安全とする。
+    fn run_package(&mut self, state: &mut State, args: &[String], stdin: &Stream) {
+        const FLAGS: [&str; 5] = ["-y", "--yes", "--no-install", "--", "-q"];
+        let at = args
+            .iter()
+            .take_while(|arg| FLAGS.contains(&arg.as_str()))
+            .count();
+        let mut words = args[at..].to_vec();
+        let Some(first) = words.first_mut() else {
+            return self.ask_judge(INSTALL);
+        };
+        // `tsc@5` のバージョンを外す（`@scope/name` は残す）。
+        if let Some((name, _)) = first.clone().split_once('@')
+            && !name.is_empty()
+        {
+            name.clone_into(first);
+        }
+        if first.starts_with('-') || first.contains('/') {
+            self.ask_judge(INSTALL);
+            return self.tail(state, args);
+        }
+        let familiar = tables::DEV_TOOLS.contains(&first.as_str());
+        self.command(state, &words, stdin);
+        if !familiar {
+            self.ask_judge(INSTALL);
+        }
+    }
+
+    /// `uv run`・`bundle exec` のようにプロジェクトの環境で後ろのコマンドを動かす道具。
+    fn project_tool(&mut self, state: &mut State, args: &[String], stdin: &Stream) {
+        const FLAGS: [&str; 4] = ["--", "--frozen", "--locked", "-q"];
+        self.at_work(state);
+        let Some((sub, rest)) = args.split_first() else {
+            return;
+        };
+        match sub.as_str() {
+            "run" | "exec" => {
+                let at = rest
+                    .iter()
+                    .take_while(|arg| FLAGS.contains(&arg.as_str()))
+                    .count();
+                self.command(state, &rest[at..], stdin);
+            }
+            "sync" | "lock" | "install" | "tree" | "show" | "check" | "list" => {
+                if rest.iter().any(|arg| !arg.starts_with('-')) {
+                    self.ask_judge(INSTALL);
+                }
+            }
+            _ => {
+                self.unknown(state, args);
+            }
+        }
+    }
+
+    fn cargo(&mut self, state: &State, args: &[String]) {
+        const SAFE: [&str; 33] = [
+            "build",
+            "b",
+            "check",
+            "c",
+            "test",
+            "t",
+            "clippy",
+            "fmt",
+            "run",
+            "r",
+            "doc",
+            "bench",
+            "metadata",
+            "tree",
+            "nextest",
+            "clean",
+            "update",
+            "fetch",
+            "fix",
+            "machete",
+            "deny",
+            "audit",
+            "llvm-cov",
+            "insta",
+            "xtask",
+            "add",
+            "remove",
+            "generate-lockfile",
+            "locate-project",
+            "pkgid",
+            "version",
+            "init",
+            "new",
+        ];
+        let args = match args.first() {
+            Some(first) if first.starts_with('+') => &args[1..],
+            _ => args,
+        };
+        let Some((sub, args)) = args.split_first() else {
+            return;
+        };
+        self.kind = format!("cargo {sub}");
+        if !SAFE.contains(&sub.as_str()) {
+            return self.ask_judge(if sub == "install" {
+                INSTALL
+            } else {
+                CommandRisk::Unknown
+            });
+        }
+        self.at_work(state);
+        self.outside_args(state, args);
+        let own = args
+            .iter()
+            .position(|arg| arg == "--")
+            .map_or(args, |at| &args[..at]);
+        // ビルドで動かすコマンドを差し込める。
+        let injects = |arg: &String| {
+            arg.starts_with("--config")
+                || arg.starts_with("-Z")
+                || arg == "--target"
+                || arg.starts_with("--target=")
+        };
+        if own.iter().any(injects) {
+            self.ask_judge(CommandRisk::UnsafeOption);
+        }
+        for (at, arg) in own.iter().enumerate() {
+            for option in ["--target-dir", "--artifact-dir", "--out-dir"] {
+                let value = if arg == option {
+                    own.get(at + 1).map(String::as_str)
+                } else {
+                    arg.strip_prefix(option)
+                        .and_then(|value| value.strip_prefix('='))
+                };
+                if let Some(value) = value {
+                    self.path(state, value, Role::Make);
+                }
+            }
+        }
+        if sub == "xtask"
+            && let Some(kind) = args.first().and_then(|task| task_effect(task))
+        {
+            self.ask_human(kind);
+        }
+    }
+
+    fn go(&mut self, state: &State, args: &[String]) {
+        const SAFE: [&str; 14] = [
+            "build", "test", "vet", "fmt", "run", "mod", "list", "env", "doc", "generate", "tool",
+            "clean", "version", "work",
+        ];
+        let Some((sub, args)) = args.split_first() else {
+            return;
+        };
+        self.at_work(state);
+        self.outside_args(state, args);
+        // `go run 名前@latest` は取ってきた物を動かす。
+        if !SAFE.contains(&sub.as_str()) || args.iter().any(|arg| arg.contains('@')) {
+            self.ask_judge(INSTALL);
+        }
+        let injects = |arg: &String| {
+            let name = arg.trim_start_matches('-');
+            arg.starts_with('-')
+                && (["exec", "toolexec", "overlay"]
+                    .iter()
+                    .any(|option| name.starts_with(option))
+                    || (sub == "env" && name.starts_with('w')))
+        };
+        if args.iter().any(injects) {
+            self.ask_judge(CommandRisk::UnsafeOption);
+        }
+    }
+
+    fn github(&mut self, state: &State, args: &[String]) {
+        let plain: Vec<&str> = args
+            .iter()
+            .filter(|arg| !arg.starts_with('-'))
+            .map(String::as_str)
+            .collect();
+        let has = |options: &[&str]| args.iter().any(|arg| options.contains(&arg.as_str()));
+        let reading = match plain.as_slice() {
+            [
+                "pr" | "issue" | "run" | "workflow" | "repo" | "release" | "label" | "gist"
+                | "cache" | "ruleset",
+                "view" | "list" | "diff" | "checks" | "status" | "watch",
+                ..,
+            ]
+            | ["search", ..]
+            | ["auth", "status", ..] => true,
+            ["api", path, ..] => self.github_api(args, path),
+            _ => false,
+        };
+        if plain.first() == Some(&"auth") && has(&["-t", "--show-token"]) {
+            self.ask_human(Irreversible::ReadSecret);
+        }
+        if !reading {
+            self.ask_judge(NETWORK);
+        }
+        // 本文に使うファイルは外から読めるようになる。
+        for (at, arg) in args.iter().enumerate() {
+            if ["-F", "--body-file", "--input"].contains(&arg.as_str())
+                && plain.first() != Some(&"api")
+                && let Some(file) = args.get(at + 1)
+            {
+                self.path(state, file, Role::Read);
+            }
+        }
+    }
+
+    /// `gh api` が読むだけか。
+    fn github_api(&mut self, args: &[String], path: &str) -> bool {
+        const FIELDS: [&str; 5] = ["-f", "-F", "--field", "--raw-field", "--input"];
+        let method = args.iter().enumerate().find_map(|(at, arg)| {
+            if arg == "-X" || arg == "--method" {
+                args.get(at + 1).cloned()
+            } else {
+                arg.strip_prefix("-X")
+                    .or_else(|| arg.strip_prefix("--method="))
+                    .map(str::to_owned)
+            }
+        });
+        let sends = args
+            .iter()
+            .any(|arg| FIELDS.iter().any(|option| arg.starts_with(option)));
+        match method {
+            Some(method) if method.eq_ignore_ascii_case("DELETE") => {
+                self.ask_human(Irreversible::RewriteRemote);
+                false
+            }
+            Some(method) => method.eq_ignore_ascii_case("GET"),
+            None => !sends && !path.contains("://"),
+        }
+    }
+
+    /// 別のコンピュータにつなぐ。
+    fn connect(&mut self, state: &State, name: &str, args: &[String], stdin: &Stream) {
+        self.ask_judge(NETWORK);
+        if stdin.data {
+            self.ask_human(Irreversible::SendFile);
+        }
+        let _ = state;
+        if name != "ssh" {
+            return;
+        }
+        // つないだ先で動くコマンド。
+        let command = args
+            .iter()
+            .position(|arg| !arg.starts_with('-'))
+            .map(|at| args[at + 1..].join(" "))
+            .filter(|command| !command.is_empty());
+        if let Some(command) = command {
+            let mut away = State {
+                vars: BTreeMap::new(),
+                cwds: None,
+            };
+            self.text(&mut away, &command, stdin);
+        }
+    }
+
+    fn fetch(&mut self, state: &State, name: &str, args: &[String], stdin: &Stream) {
+        let curl = name == "curl";
+        // curl の `-O` は値を取らず、URL の名前で今のフォルダに書く。
+        let mut saves = false;
+        let args: Vec<String> = args
+            .iter()
+            .map(|arg| match arg.strip_prefix('-') {
+                Some(cluster)
+                    if curl
+                        && cluster.contains('O')
+                        && cluster.chars().all(|c| "sSLfOJ".contains(c)) =>
+                {
+                    saves = true;
+                    "-s".to_owned()
+                }
+                _ => arg.clone(),
+            })
+            .collect();
+        let split = if curl { CURL } else { WGET }.split(&args);
+        self.check_split(&split);
+        let sites: Vec<Site> = split
+            .rest
+            .iter()
+            .chain(split.value(&["--url"]))
+            .map(|url| site(url))
+            .collect();
+        let local = !sites.is_empty() && sites.iter().all(|site| *site == Site::Local);
+        if sites.contains(&Site::Unclear) {
+            self.ask_judge(NETWORK);
+        }
+        saves |= split.has("--remote-name") || (!curl && split.value(&["-O"]).is_none());
+        if saves {
+            self.path(state, ITEM, Role::Write);
+        }
+        for (option, value) in &split.values {
+            match option.as_str() {
+                "-o" | "--output" | "--output-document" | "-O" if value != "-" => {
+                    saves = true;
+                    self.path(state, value, Role::Write);
+                }
+                "-P" | "--directory-prefix" => self.path(state, value, Role::Make),
+                "-T" if !curl => {}
+                "-T" | "--upload-file" | "--post-file" | "--body-file" => {
+                    self.send(state, value, local, stdin);
+                }
+                "-d" | "--data" | "--data-binary" | "--data-ascii" | "--json" => {
+                    self.body(state, value.strip_prefix('@'), local, stdin);
+                }
+                "-F" | "--form" | "--data-urlencode" => {
+                    let file = value.split_once(['@', '<']).map(|(_, file)| file);
+                    self.body(state, file, local, stdin);
+                }
+                "--data-raw" | "--form-string" | "--post-data" | "--body-data" => {
+                    self.body(state, None, local, stdin);
+                }
+                "-X" | "--request" | "--method" => {
+                    let reads = ["GET", "HEAD", "OPTIONS"]
+                        .iter()
+                        .any(|method| value.eq_ignore_ascii_case(method));
+                    if !reads && !local {
+                        self.ask_judge(NETWORK);
+                    }
+                }
+                "-H" | "--header" => {
+                    if let Some(file) = value.strip_prefix('@') {
+                        self.send(state, file, local, stdin);
+                    }
+                    let header = value.split(':').next().unwrap_or_default();
+                    if !local && crate::masking::secret_name(header) {
+                        self.ask_judge(NETWORK);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if saves && !local {
+            self.fetched = true;
+        }
+    }
+
+    /// 送る本文。`file` はファイルの中身を送るときのパス。
+    fn body(&mut self, state: &State, file: Option<&str>, local: bool, stdin: &Stream) {
+        if let Some(file) = file {
+            self.send(state, file, local, stdin);
+        }
+        if !local {
+            self.ask_judge(NETWORK);
+        }
+    }
+
+    /// ファイルか入力を送る。文の中に書いた入力はファイルの送信とみなさない。
+    fn send(&mut self, state: &State, file: &str, local: bool, stdin: &Stream) {
+        if file == "-" && !stdin.data {
+            return;
+        }
+        let file = file.split(';').next().unwrap_or_default();
+        self.path(state, file, Role::Read);
+        if !local {
+            self.ask_human(Irreversible::SendFile);
+        }
+    }
+}
+
+const CURL: Options = Options {
+    long: &[
+        "--silent",
+        "--show-error",
+        "--location",
+        "--fail",
+        "--fail-with-body",
+        "--head",
+        "--include",
+        "--verbose",
+        "--compressed",
+        "--globoff",
+        "--remote-name",
+        "--create-dirs",
+        "--no-progress-meter",
+        "--get",
+        "--http1.1",
+        "--http2",
+        "--no-buffer",
+    ],
+    long_valued: &[
+        "--output",
+        "--header",
+        "--user-agent",
+        "--max-time",
+        "--connect-timeout",
+        "--retry",
+        "--retry-delay",
+        "--write-out",
+        "--request",
+        "--max-redirs",
+        "--range",
+        "--url",
+        "--referer",
+        "--data",
+        "--data-raw",
+        "--data-binary",
+        "--data-urlencode",
+        "--data-ascii",
+        "--json",
+        "--form",
+        "--form-string",
+        "--upload-file",
+    ],
+    ..short("sSLfIivgGN0146", "oHAmwXdFTer")
+};
+
+const WGET: Options = Options {
+    long: &[
+        "--quiet",
+        "--no-verbose",
+        "--spider",
+        "--server-response",
+        "--no-clobber",
+        "--continue",
+    ],
+    long_valued: &[
+        "--output-document",
+        "--directory-prefix",
+        "--timeout",
+        "--tries",
+        "--user-agent",
+        "--header",
+        "--post-data",
+        "--post-file",
+        "--body-data",
+        "--body-file",
+        "--method",
+    ],
+    ..short("qSncN", "OPTtU")
+};
+
+/// `echo` と `printf` の出力。
+fn printed(name: &str, args: &[String]) -> Stream {
+    if !args.iter().all(|arg| known(arg)) {
+        return Stream::data();
+    }
+    let words: Vec<String> = args
+        .iter()
+        .filter(|arg| !["-n", "-e", "-E"].contains(&arg.as_str()))
+        .cloned()
+        .collect();
+    let text = words.join(" ");
+    // エスケープと書式は開かない。
+    if name == "printf" || text.contains('\\') {
+        return Stream::default();
+    }
+    Stream {
+        items: Some(vec![text.clone()]),
+        data: false,
+        text: Some(text),
+    }
+}

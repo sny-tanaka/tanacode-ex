@@ -83,7 +83,7 @@ fn secret_word(word: &str) -> bool {
 }
 
 /// 名前が秘密らしいか。
-fn secret_name(name: &str) -> bool {
+pub(crate) fn secret_name(name: &str) -> bool {
     let words = name_words(name);
     !name.starts_with(CONFIG_PREFIX)
         && !matches!(name, "PWD" | "OLDPWD")

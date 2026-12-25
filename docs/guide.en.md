@@ -177,7 +177,11 @@ Choose a number of days in Settings, and archives with no activity for that long
 
 ### Who decides what is allowed
 
-Apart from actions the rules allow, such as edits inside the working folder, an AI decides whether an action is allowed. The channel master decides for channel members. The model you pick under Permissions in Settings decides for one-on-one agents, channel masters themselves and their child agents; it gets no conversation or tools and is asked once.
+Work inside the working folder and the temporary folder, read-only actions, development commands and pushes to the agent's own branch are allowed by the rules and simply run. Joined commands are split into parts and checked too.
+
+For actions the rules do not settle, an AI allows or denies them. The channel master decides for channel members. The model you pick under "Model for judging" in Settings decides for one-on-one agents, channel masters themselves and their child agents; it gets no conversation or tools.
+
+You are asked **only about actions that cannot be undone**, such as force pushing, deploying to production, publishing, paying, changing files outside the working folder, reading keys and sending files to an outside service. Actions you clearly asked for in your request run without asking. For the full list, see [Privacy and safety](privacy-and-safety.en.md#what-you-are-asked-about).
 
 For tools you turn off, agents don't get the instructions either. Tools for channels, other agents and memos are always available.
 

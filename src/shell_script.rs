@@ -895,7 +895,9 @@ pub(crate) fn braces(word: &[Atom]) -> Vec<Word> {
     };
     let tails = braces(&word[close + 1..]);
     let inner = &word[open + 1..close];
-    let range = inner.windows(2).any(|pair| is(&pair[0], '.') && is(&pair[1], '.'));
+    let range = inner
+        .windows(2)
+        .any(|pair| is(&pair[0], '.') && is(&pair[1], '.'));
     let middles: Vec<Word> = if cuts.len() > 1 {
         cuts.push(close);
         cuts.windows(2)

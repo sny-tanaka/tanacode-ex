@@ -215,7 +215,12 @@ mod tests {
         assert_eq!(of("create_payment"), Some(Irreversible::Payment));
         assert_eq!(of("deployToProduction"), Some(Irreversible::Deploy));
         assert_eq!(of("publish-package"), Some(Irreversible::Publish));
-        for tool in ["list_payments", "getDeployStatus", "create_issue", "display"] {
+        for tool in [
+            "list_payments",
+            "getDeployStatus",
+            "create_issue",
+            "display",
+        ] {
             assert_eq!(of(tool), None, "{tool}");
         }
     }

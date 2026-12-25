@@ -8,7 +8,6 @@
 use crate::ProviderKind;
 use crate::masking::{Masker, hides};
 use std::{
-    collections::HashSet,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -205,31 +204,19 @@ impl PermissionDetail {
         detail
     }
 
-    /// 判定（マスターと判定役）に出す形と、伏せた値の数。判定に見せられない物があり、人に聞くなら `None`
-    /// （`masking::judged_launch`・`judged_url` の決まり）。動く物（コマンド・スクリプト・起動・ツールの引数など）と外へ
-    /// 送る物が判定への文の上限を超えるときも、省いた所が見えないので人に聞く。子への依頼の文は長いのが普通なので
-    /// 判定に回す（`master_ask::clip`）。ファイルの中身は書く先で扱いが変わるので [`Self::hides_file_content`] で見る。
+    /// 判定（マスターと判定役）に出す形と、伏せた値の数。秘密らしい値があって判定に見せられないなら `None`
+    /// （`masking::judged_launch`・`judged_url` の決まり。人に聞く）。長さは [`Self::too_long`] で見る。
     pub(crate) fn judged(&self) -> Option<(Self, HiddenCounts)> {
-        let fits = |texts: &[&str]| {
-            texts
-                .iter()
-                .all(|text| text.chars().count() <= crate::master_ask::MAX_CONTENT_CHARS)
-        };
         let mut detail = self.clone();
         let hidden = match &mut detail {
             Self::McpServer {
-                name,
-                command,
-                judged,
-                ..
+                command, judged, ..
             } => {
                 let (line, hidden) = *judged.take()?;
                 *command = line;
-                fits(&[name, command]).then_some(hidden)?
+                hidden
             }
             Self::LanguageServer {
-                plugin,
-                name,
                 command,
                 args,
                 env,
@@ -238,48 +225,35 @@ impl PermissionDetail {
             } => {
                 let (shown, hidden) = crate::masking::judged_launch(command, args, env, sent)?;
                 *env = shown;
-                let line = command_line(command, args);
-                fits(&[plugin, name, &line, &env_lines(env), &sent_lines(sent)])
-                    .then(|| vec![("env", hidden)])?
+                vec![("env", hidden)]
             }
-            Self::McpSetup { change } => (change.redacted() == *change
-                && fits(&[&change.summary(), &change.entry]))
-            .then(Vec::new)?,
-            // ワイルドカードを使わない（種類が増えたら、全部を見せられないときの扱いをここで決める）。
-            Self::Command { command, .. } => fits(&[command]).then(Vec::new)?,
-            Self::Workflow { name, script } => fits(&[name, script]).then(Vec::new)?,
-            Self::McpTool {
-                server,
-                tool,
-                arguments,
-            } => fits(&[server, tool, arguments]).then(Vec::new)?,
-            Self::McpResource { server, uri } => fits(&[server, uri]).then(Vec::new)?,
-            Self::Terminal { terminal, typed } => fits(&[terminal, typed]).then(Vec::new)?,
-            Self::PostComment { target, body } => fits(&[target, body]).then(Vec::new)?,
-            Self::Browser { origin, url } => fits(&[origin, url]).then(Vec::new)?,
-            Self::BrowserScript { url, expression } => fits(&[url, expression]).then(Vec::new)?,
-            Self::BrowserUpload { url, paths } => fits(&[url, &paths.join(", ")]).then(Vec::new)?,
-            Self::BrowserLeave { url } => fits(&[url]).then(Vec::new)?,
-            Self::WebFetch { host, url } => fits(&[host, url]).then(Vec::new)?,
-            Self::Setting { tool, change } => fits(&[tool, change]).then(Vec::new)?,
-            Self::Write { path, .. } | Self::Edit { path, .. } | Self::ReadOutside { path, .. } => {
-                fits(&[path]).then(Vec::new)?
-            }
-            Self::Delegate { model, .. } => fits(&[model]).then(Vec::new)?,
-            Self::Skill { name, .. } => fits(&[name]).then(Vec::new)?,
+            Self::McpSetup { change } => (change.redacted() == *change).then(Vec::new)?,
+            // ワイルドカードを使わない（種類が増えたら、見せられない値の扱いをここで決める）。
+            Self::Command { .. }
+            | Self::Workflow { .. }
+            | Self::McpTool { .. }
+            | Self::McpResource { .. }
+            | Self::Terminal { .. }
+            | Self::PostComment { .. }
+            | Self::Browser { .. }
+            | Self::BrowserScript { .. }
+            | Self::BrowserUpload { .. }
+            | Self::BrowserLeave { .. }
+            | Self::WebFetch { .. }
+            | Self::Setting { .. }
+            | Self::Write { .. }
+            | Self::Edit { .. }
+            | Self::ReadOutside { .. }
+            | Self::Delegate { .. }
+            | Self::Skill { .. } => Vec::new(),
         };
         let hidden = hidden.into_iter().filter(|(_, count)| *count > 0);
         Some((detail, hidden.collect()))
     }
 
-    /// ファイルに書く中身が、判定への文に全部は入らないか。
-    pub(crate) fn hides_file_content(&self) -> bool {
-        let cut = |text: &str| text.chars().count() > crate::master_ask::MAX_CONTENT_CHARS;
-        match self {
-            Self::Write { content, .. } => cut(content),
-            Self::Edit { old, new, .. } => cut(old) || cut(new),
-            _ => false,
-        }
+    /// 判定への文に全文が入らない長さか（省いた所のある物を判定させず、分けるよう伝えて断る）。
+    pub(crate) fn too_long(&self) -> bool {
+        crate::master_ask::detail_text(self).chars().count() > crate::master_ask::MAX_JUDGED_CHARS
     }
 
     /// 同じ呼び出しの確認か（許しの照らし合わせ）。片方が保存から読んだ、値を伏せた物でも、指紋で値まで比べる。
@@ -412,79 +386,178 @@ pub(crate) struct PermissionRequest {
     pub answer: tokio::sync::oneshot::Sender<PermissionAnswer>,
 }
 
+#[cfg(test)]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Decision {
     Allow,
     Ask,
 }
 
-/// このセッションで「今後は聞かない」とした物 1 つ（`PermissionEngine::remembered`）。
+/// このセッションで「今後は聞かない」とした物 1 つ（`PermissionEngine::remembered`）。同じ種類の操作に効く。取り消せない
+/// 操作（`irreversible`）には効かない（`runtime` が許しを見る前に人に回す）。
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Remembered {
+    /// 同じ文のコマンド。
     Command(String),
+    /// 同じ種類のコマンド（`docker build` など。`command_policy::Checked::kinds`）。
+    CommandKind(String),
     /// サーバーとツールの名前。
     McpTool((String, String)),
     /// サーバーの名前。
     McpResources(String),
     WebHost(String),
     Skill(String),
+    /// 書き換えるか読むファイルのパス。
+    File(String),
+    /// 子エージェントのモデル。
+    Delegate(String),
+    /// ワークフローの名前。
+    Workflow(String),
+    Terminal,
+    PostComment,
+    /// 内蔵ブラウザのサイト（オリジン）。
+    Site(String),
+    /// アプリの設定を変えるツールの名前。
+    Setting(String),
+}
+
+/// 人に出した確認の、「このセッションで許可」の範囲。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AskedScope {
+    /// 取り消せない操作なので選べない。
+    Never,
+    /// 判定が必要だったコマンドの種類。空なら同じ文だけ。
+    Kinds(Vec<String>),
+}
+
+/// 人に出した確認（コマンドの文かファイルのパス）の範囲。カードが保存から戻っても、アプリを開き直すまで使う。
+static ASKED_SCOPES: std::sync::LazyLock<Mutex<std::collections::HashMap<String, AskedScope>>> =
+    std::sync::LazyLock::new(Mutex::default);
+/// 覚えておく範囲の数の上限。
+const MAX_ASKED_SCOPES: usize = 500;
+
+/// 範囲を覚える鍵（文とパスだけを持つ確認）。
+fn scope_key(detail: &PermissionDetail) -> Option<&String> {
+    match detail {
+        PermissionDetail::Command { command, .. } => Some(command),
+        PermissionDetail::Write { path, .. }
+        | PermissionDetail::Edit { path, .. }
+        | PermissionDetail::ReadOutside { path, .. } => Some(path),
+        PermissionDetail::Terminal { typed, .. } => Some(typed),
+        _ => None,
+    }
+}
+
+/// 人に出す確認の範囲を覚えます。`irreversible` なら「このセッションで許可」を選べません。
+pub(crate) fn note_asked(detail: &PermissionDetail, irreversible: bool, kinds: Vec<String>) {
+    let Some(key) = scope_key(detail) else {
+        return;
+    };
+    let mut scopes = ASKED_SCOPES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if scopes.len() >= MAX_ASKED_SCOPES {
+        scopes.clear();
+    }
+    let scope = if irreversible {
+        AskedScope::Never
+    } else {
+        AskedScope::Kinds(kinds)
+    };
+    scopes.insert(key.clone(), scope);
+}
+
+fn asked_scope(detail: &PermissionDetail) -> Option<AskedScope> {
+    let scopes = ASKED_SCOPES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    scopes.get(scope_key(detail)?).cloned()
+}
+
+/// URL のオリジン（読めなければ URL のまま）。
+fn origin_of(url: &str) -> String {
+    reqwest::Url::parse(url)
+        .map(|url| url.origin().ascii_serialization())
+        .unwrap_or_else(|_| url.to_owned())
 }
 
 impl Remembered {
-    /// この許しで通る操作か。
+    /// 「このセッションで許可」で覚える物。選べない確認は空。
+    pub(crate) fn of(detail: &PermissionDetail) -> Vec<Self> {
+        let asked = asked_scope(detail);
+        if asked == Some(AskedScope::Never) || crate::irreversible::of_detail(detail).is_some() {
+            return Vec::new();
+        }
+        match detail {
+            PermissionDetail::Command { command, .. } => match asked {
+                Some(AskedScope::Kinds(kinds)) if !kinds.is_empty() => {
+                    kinds.into_iter().map(Self::CommandKind).collect()
+                }
+                _ => vec![Self::Command(command.clone())],
+            },
+            // 取り消せない操作かどうかは、確認を出したときに分かる。
+            PermissionDetail::Write { path, .. }
+            | PermissionDetail::Edit { path, .. }
+            | PermissionDetail::ReadOutside { path, .. } => asked
+                .map(|_| Self::File(path.clone()))
+                .into_iter()
+                .collect(),
+            PermissionDetail::Terminal { .. } => {
+                asked.map(|_| Self::Terminal).into_iter().collect()
+            }
+            PermissionDetail::McpTool { server, tool, .. } => {
+                vec![Self::McpTool((server.clone(), tool.clone()))]
+            }
+            PermissionDetail::McpResource { server, .. } => {
+                vec![Self::McpResources(server.clone())]
+            }
+            PermissionDetail::WebFetch { host, .. } => vec![Self::WebHost(host.clone())],
+            PermissionDetail::Skill { name, .. } => vec![Self::Skill(name.clone())],
+            PermissionDetail::Delegate {
+                provider, model, ..
+            } => vec![Self::Delegate(format!("{} {model}", provider.id()))],
+            PermissionDetail::Workflow { name, .. } => vec![Self::Workflow(name.clone())],
+            PermissionDetail::PostComment { .. } => vec![Self::PostComment],
+            PermissionDetail::Browser { origin, .. } => vec![Self::Site(origin.clone())],
+            PermissionDetail::BrowserScript { url, .. }
+            | PermissionDetail::BrowserLeave { url } => vec![Self::Site(origin_of(url))],
+            PermissionDetail::Setting { tool, .. } => vec![Self::Setting(tool.clone())],
+            // 起動の許しは、同じ設定の間ずっと効く形で別に覚える（`mcp::AnsweredLaunch`・`lsp`）。
+            PermissionDetail::McpServer { .. }
+            | PermissionDetail::McpSetup { .. }
+            | PermissionDetail::LanguageServer { .. }
+            // いつも取り消せない操作。
+            | PermissionDetail::BrowserUpload { .. } => Vec::new(),
+        }
+    }
+
+    /// この許しで通る操作か。コマンドの種類は、部分に分けて調べた結果と [`PermissionEngine::allows_kinds`] で照らす。
     fn covers(&self, detail: &PermissionDetail) -> bool {
         match (self, detail) {
-            // 1 回だけの許しは、秘密を伏せた形でも同じ物とみなすので（`same_request`）、ここでもそろえる。
+            (Self::Command(known), PermissionDetail::Command { command, .. }) => known == command,
             (
-                Self::Command(known),
-                PermissionDetail::Command {
-                    timeout_secs,
-                    background,
-                    ..
-                },
-            ) => PermissionDetail::Command {
-                command: known.clone(),
-                timeout_secs: *timeout_secs,
-                background: *background,
-            }
-            .same_request(detail),
-            (
-                Self::McpTool((server, tool)),
-                PermissionDetail::McpTool {
-                    server: s, tool: t, ..
-                },
-            ) => server == s && tool == t,
-            (Self::McpResources(known), PermissionDetail::McpResource { server, .. }) => {
-                known == server
-            }
-            (Self::WebHost(known), PermissionDetail::WebFetch { host, .. }) => known == host,
-            (Self::Skill(known), PermissionDetail::Skill { name, .. }) => known == name,
-            _ => false,
+                Self::File(known),
+                PermissionDetail::Write { path, .. }
+                | PermissionDetail::Edit { path, .. }
+                | PermissionDetail::ReadOutside { path, .. },
+            ) => known == path,
+            (Self::Terminal, PermissionDetail::Terminal { .. }) => true,
+            (Self::Command(_) | Self::CommandKind(_) | Self::File(_) | Self::Terminal, _) => false,
+            _ => Self::of(detail).contains(self),
         }
     }
 }
 
 #[derive(Default)]
 pub(crate) struct PermissionEngine {
-    /// このセッションで「今後は聞かない」としたコマンド（文字列が完全に同じものだけ）。
-    session_commands: HashSet<String>,
-    /// このセッションで「今後は聞かない」とした MCP のツール（サーバーとツールの名前）。
-    session_mcp_tools: HashSet<(String, String)>,
-    /// このセッションで「今後は聞かない」とした、resources を読むサーバー（サーバーの名前。そのサーバーのどの
-    /// resource も聞かない）。
-    session_mcp_resources: HashSet<String>,
-    /// このセッションで「今後は聞かない」とした、ページを読む先のホスト。
-    session_web_hosts: HashSet<String>,
-    /// このセッションで「今後は聞かない」としたスキル（名前）。
-    session_skills: HashSet<String>,
+    /// このセッションで「今後は聞かない」とした物。
+    session: std::collections::BTreeSet<Remembered>,
     /// 設定で「常に許可」にしたツール（`tool_id` の形）。セッションによらず通します。
     standing: std::collections::BTreeSet<String>,
     /// 確認で許された、1 回だけ使える許可（中身と、許した時刻）。
     grants: Vec<(PermissionDetail, Instant)>,
     /// スキルの呼び出しに結んだ、1 回だけ使える許可（そのスキルの前処理でしか使わない）。
     skill_grants: Vec<(SkillCall, PermissionDetail, Instant)>,
-    /// 判定（チャンネルマスターと判定役）が断った数（このエージェントと子で分け合う。保存しない）。
-    denies: crate::judge::DenyCount,
 }
 
 impl SkillCall {
@@ -735,26 +808,6 @@ impl PermissionEngine {
             .push((detail, now.checked_sub(age).unwrap_or(now)));
     }
 
-    /// 判定（マスターか判定役）が断った数が多ければ、判定に回さずに人に聞くわけ（`judge::DenyCount::limit`）。
-    pub(crate) fn deny_limit(&self) -> Option<crate::judge::DenyLimit> {
-        self.denies.limit()
-    }
-
-    /// 判定が断った。
-    pub(crate) fn judge_denied(&mut self) {
-        self.denies.denied();
-    }
-
-    /// 判定が通した（続けて断った数を 0 に戻す）。
-    pub(crate) fn judge_allowed(&mut self) {
-        self.denies.approved();
-    }
-
-    /// 人が確認のカードで許した（続けて断った数を 0 に戻す。合わせての数は戻さない）。
-    pub(crate) fn human_approved(&mut self) {
-        self.denies.approved();
-    }
-
     /// 設定の「常に許可」を差し替えます。
     pub(crate) fn set_standing(&mut self, tools: &std::collections::BTreeSet<String>) {
         self.standing = tools.clone();
@@ -764,57 +817,29 @@ impl PermissionEngine {
         Arc::new(Mutex::new(Self::new()))
     }
 
-    /// 人が決めた許し（「常に許可」と「このセッションでは聞かない」）で通すか。ここで `Ask` になった物は、
-    /// 1 段目の表（`delegation::classify`）と、その先の判定に回ります。
+    /// 設定の「常に許可」で通すか。
+    pub(crate) fn always_allows(&self, detail: &PermissionDetail) -> bool {
+        tool_id(detail).is_some_and(|id| self.standing.contains(&id))
+    }
+
+    /// 「このセッションで許可」で通すか。取り消せない操作には使わないこと（先に表で見分ける）。
+    pub(crate) fn allows_for_session(&self, detail: &PermissionDetail) -> bool {
+        self.session.iter().any(|item| item.covers(detail))
+    }
+
+    /// 判定が必要だったコマンドの種類が、どれもこのセッションで許した物か。
+    pub(crate) fn allows_kinds(&self, kinds: &std::collections::BTreeSet<String>) -> bool {
+        !kinds.is_empty()
+            && kinds.iter().all(|kind| {
+                self.session
+                    .contains(&Remembered::CommandKind(kind.clone()))
+            })
+    }
+
+    /// 人が決めた許し（「常に許可」と「このセッションでは聞かない」）で通すか。
+    #[cfg(test)]
     pub(crate) fn decide(&self, detail: &PermissionDetail) -> Decision {
-        if tool_id(detail).is_some_and(|id| self.standing.contains(&id)) {
-            return Decision::Allow;
-        }
-        let allowed = match detail {
-            // 作業フォルダの中の書き換えは 1 段目の表で通す。表で通らない書き換え（大事な場所・外）は、
-            // 毎回確かめる（セッションで覚えさせると、大事な場所への書き込みまで黙って通ってしまう）。
-            PermissionDetail::Write { .. } | PermissionDetail::Edit { .. } => false,
-            // 外の機微な場所・ネットワークの場所を読むのは、毎回確かめる（覚えさせると、鍵などを黙って読めてしまう）。
-            PermissionDetail::ReadOutside { .. } => false,
-            PermissionDetail::Command { command, .. } => self.session_commands.contains(command),
-            // 子エージェントは別の Provider に料金がかかりうるので、毎回確かめる。
-            PermissionDetail::Delegate { .. } => false,
-            // 子エージェントを次々に動かし、利用枠を使うので、毎回確かめる。
-            PermissionDetail::Workflow { .. } => false,
-            // ワークスペースのファイルに書かれたコマンドを動かすので、毎回確かめる。
-            PermissionDetail::McpServer { .. } => false,
-            // 外のサービスに書き込むツールもあるので、確かめる。
-            PermissionDetail::McpTool { server, tool, .. } => self
-                .session_mcp_tools
-                .contains(&(server.clone(), tool.clone())),
-            // 読むだけでも外のサービスの中身がモデルに渡るので、確かめる（覚えるのはサーバーごと）。
-            PermissionDetail::McpResource { server, .. } => {
-                self.session_mcp_resources.contains(server)
-            }
-            // 人が使うシェルに打つので、毎回確かめる。
-            PermissionDetail::Terminal { .. } => false,
-            // 他の人にも見えるところへ書くので、毎回確かめる。
-            PermissionDetail::PostComment { .. } => false,
-            // 外のサイトは、開くだけでも何かが起きうるので、毎回確かめる。
-            PermissionDetail::Browser { .. } => false,
-            // ページの中で何でもできる（送信・購入なども）ので、毎回確かめる。
-            PermissionDetail::BrowserScript { .. } => false,
-            // この Mac のファイルを外のサイトへ送るので、毎回確かめる。
-            PermissionDetail::BrowserUpload { .. } => false,
-            // 利用者が入力したものが消えるかもしれないので、毎回確かめる。
-            PermissionDetail::BrowserLeave { .. } => false,
-            // 読むだけでも外のサイトに届くので、確かめる（Claude Code の WebFetch と同じ）。
-            PermissionDetail::WebFetch { host, .. } => self.session_web_hosts.contains(host),
-            // 確認なしに通すツールを足すので、確かめる（Claude Code の Skill と同じ）。
-            PermissionDetail::Skill { name, .. } => self.session_skills.contains(name),
-            // アプリそのものの設定なので、毎回確かめる。
-            PermissionDetail::Setting { .. } => false,
-            // どの作業フォルダでも効く設定を書き、手元でコマンドを動かすこともあるので、毎回確かめる。
-            PermissionDetail::McpSetup { .. } => false,
-            // 起こすのは作業フォルダとサーバーごとに 1 回だけで、許したら言語サーバーの側が覚える（`lsp`）。
-            PermissionDetail::LanguageServer { .. } => false,
-        };
-        if allowed {
+        if self.always_allows(detail) || self.allows_for_session(detail) {
             Decision::Allow
         } else {
             Decision::Ask
@@ -823,53 +848,12 @@ impl PermissionEngine {
 
     /// 「今後は聞かない」を選べる確認か。
     pub(crate) fn can_remember(detail: &PermissionDetail) -> bool {
-        !matches!(
-            detail,
-            PermissionDetail::Write { .. }
-                | PermissionDetail::Edit { .. }
-                | PermissionDetail::ReadOutside { .. }
-                | PermissionDetail::Delegate { .. }
-                | PermissionDetail::Workflow { .. }
-                | PermissionDetail::McpServer { .. }
-                | PermissionDetail::Terminal { .. }
-                | PermissionDetail::PostComment { .. }
-                | PermissionDetail::Browser { .. }
-                | PermissionDetail::BrowserScript { .. }
-                | PermissionDetail::BrowserUpload { .. }
-                | PermissionDetail::BrowserLeave { .. }
-                | PermissionDetail::Setting { .. }
-                | PermissionDetail::McpSetup { .. }
-                | PermissionDetail::LanguageServer { .. }
-        )
+        !Remembered::of(detail).is_empty()
     }
 
     /// このセッションで「今後は聞かない」とした物（種類と名前の順）。
     pub(crate) fn remembered(&self) -> Vec<Remembered> {
-        // 覚える物を増やしたら、ここで一覧に足し忘れないよう、欄を全部並べる。
-        let Self {
-            session_commands,
-            session_mcp_tools,
-            session_mcp_resources,
-            session_web_hosts,
-            session_skills,
-            standing: _,
-            grants: _,
-            skill_grants: _,
-            denies: _,
-        } = self;
-        let mut list: Vec<Remembered> = Vec::new();
-        list.extend(session_commands.iter().cloned().map(Remembered::Command));
-        list.extend(session_mcp_tools.iter().cloned().map(Remembered::McpTool));
-        list.extend(
-            session_mcp_resources
-                .iter()
-                .cloned()
-                .map(Remembered::McpResources),
-        );
-        list.extend(session_web_hosts.iter().cloned().map(Remembered::WebHost));
-        list.extend(session_skills.iter().cloned().map(Remembered::Skill));
-        list.sort();
-        list
+        self.session.iter().cloned().collect()
     }
 
     /// 「今後は聞かない」を取り消し、次からまた確認します。まだ使っていない 1 回だけの許しも、同じ操作の物は捨てます（残すと
@@ -878,50 +862,12 @@ impl PermissionEngine {
         self.grants.retain(|(detail, _)| !item.covers(detail));
         self.skill_grants
             .retain(|(_, detail, _)| !item.covers(detail));
-        match item {
-            Remembered::Command(command) => self.session_commands.remove(command),
-            Remembered::McpTool(tool) => self.session_mcp_tools.remove(tool),
-            Remembered::McpResources(server) => self.session_mcp_resources.remove(server),
-            Remembered::WebHost(host) => self.session_web_hosts.remove(host),
-            Remembered::Skill(name) => self.session_skills.remove(name),
-        };
+        self.session.remove(item);
     }
 
     /// 「許して、このセッションでは聞かない」を覚えます。
     pub(crate) fn remember(&mut self, detail: &PermissionDetail) {
-        match detail {
-            PermissionDetail::Command { command, .. } => {
-                self.session_commands.insert(command.clone());
-            }
-            PermissionDetail::McpTool { server, tool, .. } => {
-                self.session_mcp_tools
-                    .insert((server.clone(), tool.clone()));
-            }
-            PermissionDetail::McpResource { server, .. } => {
-                self.session_mcp_resources.insert(server.clone());
-            }
-            PermissionDetail::WebFetch { host, .. } => {
-                self.session_web_hosts.insert(host.clone());
-            }
-            PermissionDetail::Skill { name, .. } => {
-                self.session_skills.insert(name.clone());
-            }
-            PermissionDetail::Write { .. }
-            | PermissionDetail::Edit { .. }
-            | PermissionDetail::ReadOutside { .. }
-            | PermissionDetail::Delegate { .. }
-            | PermissionDetail::Workflow { .. }
-            | PermissionDetail::McpServer { .. }
-            | PermissionDetail::Terminal { .. }
-            | PermissionDetail::PostComment { .. }
-            | PermissionDetail::Browser { .. }
-            | PermissionDetail::BrowserScript { .. }
-            | PermissionDetail::BrowserUpload { .. }
-            | PermissionDetail::BrowserLeave { .. }
-            | PermissionDetail::Setting { .. }
-            | PermissionDetail::McpSetup { .. }
-            | PermissionDetail::LanguageServer { .. } => {}
-        }
+        self.session.extend(Remembered::of(detail));
     }
 }
 
@@ -998,8 +944,21 @@ mod tests {
     }
 
     #[test]
-    fn 覚えたコマンドは完全に同じものだけ通す() {
+    fn 覚えたコマンドは同じ文か同じ種類だけ通し_取り消せない操作は覚えない() {
         let mut engine = PermissionEngine::new();
+        // 種類が分かっていれば、同じ種類のコマンドに効く。
+        let build = command("docker build . # 種類の試し");
+        note_asked(&build, false, vec!["docker build".to_owned()]);
+        engine.remember(&build);
+        let kinds = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+        assert!(engine.allows_kinds(&kinds(&["docker build"])));
+        assert!(!engine.allows_kinds(&kinds(&["docker build", "docker run"])));
+        assert!(!engine.allows_kinds(&kinds(&[])));
+        let forced = command("git push --force # 種類の試し");
+        note_asked(&forced, true, Vec::new());
+        assert!(!PermissionEngine::can_remember(&forced));
+        engine.remember(&forced);
+        assert_eq!(engine.decide(&forced), Decision::Ask);
         engine.remember(&command("git status"));
         assert_eq!(engine.decide(&command("git status")), Decision::Allow);
         assert_eq!(engine.decide(&command("git status --short")), Decision::Ask);
@@ -1018,8 +977,8 @@ mod tests {
     }
 
     #[test]
-    fn ファイルの変更はセッションで覚えられない() {
-        // 表で通らない書き換え（大事な場所・作業フォルダの外）は毎回確かめる。覚えさせても通らない。
+    fn 取り消せない操作か分からないファイルの変更は覚えられない() {
+        // 出した確認の範囲を覚えていない（アプリを開き直した）。
         let mut engine = PermissionEngine::new();
         assert!(!PermissionEngine::can_remember(&edit()));
         assert!(!PermissionEngine::can_remember(&write()));
@@ -1027,14 +986,30 @@ mod tests {
         engine.remember(&write());
         assert_eq!(engine.decide(&edit()), Decision::Ask);
         assert_eq!(engine.decide(&write()), Decision::Ask);
+        // 作業フォルダの中の機微なファイルは、そのファイルだけ覚えられる。
+        let env = PermissionDetail::Write {
+            path: "範囲の試し/.env".to_owned(),
+            content: "A=1".to_owned(),
+            overwrites: true,
+        };
+        note_asked(&env, false, Vec::new());
+        engine.remember(&env);
+        assert_eq!(engine.decide(&env), Decision::Allow);
+        assert_eq!(engine.decide(&write()), Decision::Ask);
     }
 
     #[test]
-    fn 子エージェントの起動は覚えられない() {
+    fn 子エージェントの起動は同じモデルだけ覚える() {
         let mut engine = PermissionEngine::new();
-        assert!(!PermissionEngine::can_remember(&delegate()));
+        assert!(PermissionEngine::can_remember(&delegate()));
         engine.remember(&delegate());
-        assert_eq!(engine.decide(&delegate()), Decision::Ask);
+        assert_eq!(engine.decide(&delegate()), Decision::Allow);
+        let other = PermissionDetail::Delegate {
+            provider: ProviderKind::Ollama,
+            model: "other".to_owned(),
+            task: "t".to_owned(),
+        };
+        assert_eq!(engine.decide(&other), Decision::Ask);
     }
 
     #[test]
@@ -1105,7 +1080,7 @@ mod tests {
     }
 
     #[test]
-    fn 内蔵ブラウザの外のサイトと_javascript_は毎回確かめ_常に許可でだけ通す() {
+    fn 内蔵ブラウザの操作は同じサイトだけ覚え_ファイルの送信は覚えない() {
         let open = PermissionDetail::Browser {
             origin: "https://example.com".to_owned(),
             url: "https://example.com/a".to_owned(),
@@ -1124,8 +1099,13 @@ mod tests {
         let mut engine = PermissionEngine::new();
         for detail in [&open, &script, &upload, &leave] {
             assert_eq!(engine.decide(detail), Decision::Ask);
-            assert!(!PermissionEngine::can_remember(detail));
+            assert_eq!(PermissionEngine::can_remember(detail), detail != &upload);
         }
+        let mut session = PermissionEngine::new();
+        session.remember(&open);
+        session.remember(&upload);
+        assert_eq!(session.decide(&script), Decision::Allow);
+        assert_eq!(session.decide(&upload), Decision::Ask);
         engine.set_standing(&["browser".to_owned()].into_iter().collect());
         assert_eq!(engine.decide(&open), Decision::Allow);
         assert_eq!(engine.decide(&script), Decision::Allow);
@@ -1200,52 +1180,16 @@ mod tests {
     }
 
     #[test]
-    fn 動く物と外へ送る物は_全部を見せられない長さなら判定に出さない() {
-        let long = "x".repeat(crate::master_ask::MAX_CONTENT_CHARS + 1);
-        let text = || long.clone();
-        let short = || "x".to_owned();
-        for detail in [
-            command(&long),
-            PermissionDetail::Workflow {
-                name: short(),
-                script: text(),
-            },
-            PermissionDetail::McpTool {
-                server: short(),
-                tool: short(),
-                arguments: text(),
-            },
-            PermissionDetail::Terminal {
-                terminal: short(),
-                typed: text(),
-            },
-            PermissionDetail::PostComment {
-                target: short(),
-                body: text(),
-            },
-            PermissionDetail::BrowserScript {
-                url: short(),
-                expression: text(),
-            },
-            PermissionDetail::WebFetch {
-                host: short(),
-                url: text(),
-            },
-            PermissionDetail::Setting {
-                tool: short(),
-                change: text(),
-            },
-        ] {
-            assert!(detail.judged().is_none(), "{detail:?}");
-        }
-        // ファイルの中身は長いのが普通なので、判定に出す（先頭と末尾を見せる）。
+    fn 判定への文に入らない長さの物だけを長すぎるとみなす() {
+        let limit = crate::master_ask::MAX_JUDGED_CHARS;
+        assert!(command(&"x".repeat(limit + 1)).too_long());
+        assert!(!command(&"x".repeat(limit / 2)).too_long());
         let write = PermissionDetail::Write {
-            path: short(),
-            content: text(),
+            path: "x".to_owned(),
+            content: "x".repeat(limit + 1),
             overwrites: false,
         };
-        assert!(write.judged().is_some());
-        assert!(command(&long[1..]).judged().is_some());
+        assert!(write.too_long());
     }
 
     #[test]

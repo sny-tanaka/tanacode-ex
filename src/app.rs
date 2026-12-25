@@ -14675,11 +14675,9 @@ impl TanacodeApp {
             let call = waiting.invoked.skill_call();
             match answer {
                 PermissionAnswer::Allow => {
-                    engine.human_approved();
                     engine.grant_for_skill(&call, pending.detail.clone());
                 }
                 PermissionAnswer::AllowForSession => {
-                    engine.human_approved();
                     engine.remember(&pending.detail);
                     engine.grant_for_skill(&call, pending.detail.clone());
                 }
@@ -14961,7 +14959,6 @@ impl TanacodeApp {
                     if !pending.detail.needs_another_look() {
                         engine.grant_answered(pending.skill_call.as_ref(), pending.detail.clone());
                     }
-                    engine.human_approved();
                     if launch {
                         crate::ask::PermissionOutcome::AllowLaunch
                     } else {
@@ -14971,7 +14968,6 @@ impl TanacodeApp {
                 // 「今後は聞かない」は決まりとして覚え、スキルの呼び出しのカードなら、その呼び出しにも 1 回の許しを結ぶ
                 // （覚えた決まりを見ない道でも、答えが効くように）。
                 PermissionAnswer::AllowForSession => {
-                    engine.human_approved();
                     engine.remember(&pending.detail);
                     if let Some(call) = &pending.skill_call {
                         engine.grant_for_skill(call, pending.detail.clone());
@@ -20780,6 +20776,21 @@ impl TanacodeApp {
                     (Icon::Globe, all.replace("{host}", host))
                 }
                 Remembered::Skill(name) => (Icon::Unlock, format!("/{name}")),
+                Remembered::CommandKind(kind) => {
+                    let all = self.l.t("session_allowed_kind");
+                    (Icon::Terminal, all.replace("{kind}", kind))
+                }
+                Remembered::File(path) => (Icon::File, path.clone()),
+                Remembered::Delegate(name) | Remembered::Workflow(name) => {
+                    (Icon::Users, name.clone())
+                }
+                Remembered::Terminal => (Icon::Terminal, self.l.t("always_allow_terminal")),
+                Remembered::PostComment => (Icon::Chat, self.l.t("always_allow_post_comment")),
+                Remembered::Site(origin) => {
+                    let all = self.l.t("session_allowed_pages");
+                    (Icon::Globe, all.replace("{host}", origin))
+                }
+                Remembered::Setting(tool) => (Icon::Gear, tool.clone()),
             };
             // コマンドは文字列が完全に同じ物だけを許しているので、全文を出して見分けられるようにする。
             let command = matches!(item, Remembered::Command(_));
@@ -27436,7 +27447,7 @@ impl TanacodeApp {
             card["id"] = json!(remote_permission_id(request));
             card["title"] = json!(l.t(permission_title_key(&request.detail)));
             card["agent"] = json!(request.agent);
-            card["session"] = json!(permission_remember_key(&request.detail).map(|key| l.t(key)));
+            card["session"] = json!(crate::session_scope::label(&request.detail, l));
             card
         });
         let question = agent.pending_question.as_ref().map(|pending| {
@@ -35048,34 +35059,6 @@ fn elicitation_field(
     }
 }
 
-/// 確認で「このセッションでは聞かない」を出すなら、そのボタンの文言のキー。
-fn permission_remember_key(detail: &PermissionDetail) -> Option<&'static str> {
-    let key = match detail {
-        PermissionDetail::Command { .. } => "allow_session_command",
-        PermissionDetail::McpTool { .. } => "allow_session_mcp_tool",
-        PermissionDetail::McpResource { .. } => "allow_session_mcp_resource",
-        PermissionDetail::WebFetch { .. } => "allow_session_web_fetch",
-        PermissionDetail::Skill { .. } => "allow_session_skill",
-        // ファイルの変更は覚えない（表で通らない書き換えは毎回確かめる）。外の機微な場所を読むのも覚えない。
-        PermissionDetail::Write { .. }
-        | PermissionDetail::Edit { .. }
-        | PermissionDetail::ReadOutside { .. }
-        | PermissionDetail::Delegate { .. }
-        | PermissionDetail::Workflow { .. }
-        | PermissionDetail::McpServer { .. }
-        | PermissionDetail::Terminal { .. }
-        | PermissionDetail::PostComment { .. }
-        | PermissionDetail::Browser { .. }
-        | PermissionDetail::BrowserScript { .. }
-        | PermissionDetail::BrowserUpload { .. }
-        | PermissionDetail::BrowserLeave { .. }
-        | PermissionDetail::Setting { .. }
-        | PermissionDetail::McpSetup { .. }
-        | PermissionDetail::LanguageServer { .. } => return None,
-    };
-    PermissionEngine::can_remember(detail).then_some(key)
-}
-
 /// 「判定に使うモデル」の欄で選んだ物を、どう扱うか。
 #[derive(Debug, PartialEq, Eq)]
 enum JudgeChoice {
@@ -35299,12 +35282,9 @@ fn permission_title_key(detail: &PermissionDetail) -> &'static str {
 
 /// マスターか判定役が人に回した（か、答えを使えなかった）ことを、画面の言語の 1 行にします。
 fn master_note_text(note: &crate::master_ask::MasterNote, l: &L10n) -> String {
-    use crate::judge::{DenyLimit, JudgeFailure, JudgeNote};
+    use crate::judge::{JudgeFailure, JudgeNote};
     use crate::master_ask::{Fallback, MasterNote};
     match note {
-        MasterNote::Judge(JudgeNote::AskedHuman { reason }) => {
-            l.t("judge_note_asked_human").replace("{reason}", reason)
-        }
         MasterNote::Judge(JudgeNote::Unreachable { error }) => {
             l.t("judge_note_connection").replace("{error}", error)
         }
@@ -35320,14 +35300,9 @@ fn master_note_text(note: &crate::master_ask::MasterNote, l: &L10n) -> String {
                 "{minutes}",
                 &(crate::judge::JUDGE_TIMEOUT.as_secs() / 60).to_string(),
             ),
-        MasterNote::DenyLimit(limit) => match limit {
-            DenyLimit::Streak => l
-                .t("judge_note_deny_streak")
-                .replace("{count}", &crate::judge::DENY_STREAK_LIMIT.to_string()),
-            DenyLimit::Total => l
-                .t("judge_note_deny_total")
-                .replace("{count}", &crate::judge::DENY_TOTAL_LIMIT.to_string()),
-        },
+        MasterNote::Irreversible(kind) => l
+            .t("irreversible_note")
+            .replace("{kind}", &l.t(kind.label_key())),
         MasterNote::AskedHuman { reason } => {
             l.t("master_note_asked_human").replace("{reason}", reason)
         }
@@ -38081,7 +38056,9 @@ mod tests {
             },
             UiEvent::Permission(PermissionRequest {
                 master_note: None,
-                route: crate::delegation::Route::AskMaster(crate::delegation::Risk::NoWorktree),
+                route: crate::delegation::Route::AskMaster(
+                    crate::delegation::Risk::OutsideWorktree,
+                ),
                 agent: label,
                 description: None,
                 detail: PermissionDetail::Edit {
@@ -41938,7 +41915,7 @@ mod tests {
                 background: false,
             },
             answer,
-            route: crate::delegation::Route::AskMaster(crate::delegation::Risk::NoWorktree),
+            route: crate::delegation::Route::AskMaster(crate::delegation::Risk::OutsideWorktree),
         };
         app.agents[1].tx.send(UiEvent::Permission(request)).unwrap();
         app.handle_events(1.0);
@@ -42461,7 +42438,9 @@ mod tests {
                 let (answer, _answered) = oneshot::channel();
                 PermissionRequest {
                     master_note: None,
-                    route: crate::delegation::Route::AskMaster(crate::delegation::Risk::NoWorktree),
+                    route: crate::delegation::Route::AskMaster(
+                        crate::delegation::Risk::OutsideWorktree,
+                    ),
                     agent: "Ollama".to_owned(),
                     description: None,
                     detail: PermissionDetail::Command {
@@ -42521,7 +42500,9 @@ mod tests {
             let (answer, _answered) = oneshot::channel();
             PermissionRequest {
                 master_note: None,
-                route: crate::delegation::Route::AskMaster(crate::delegation::Risk::NoWorktree),
+                route: crate::delegation::Route::AskMaster(
+                    crate::delegation::Risk::OutsideWorktree,
+                ),
                 agent: "Ollama".to_owned(),
                 description: None,
                 detail: PermissionDetail::McpServer {
@@ -42723,7 +42704,9 @@ mod tests {
             .tx
             .send(UiEvent::Permission(PermissionRequest {
                 master_note: None,
-                route: crate::delegation::Route::AskMaster(crate::delegation::Risk::NoWorktree),
+                route: crate::delegation::Route::AskMaster(
+                    crate::delegation::Risk::OutsideWorktree,
+                ),
                 agent: ProviderKind::Compatible.label().to_owned(),
                 description: None,
                 detail: PermissionDetail::Command {
@@ -42759,7 +42742,9 @@ mod tests {
             .tx
             .send(UiEvent::Permission(PermissionRequest {
                 master_note: None,
-                route: crate::delegation::Route::AskMaster(crate::delegation::Risk::NoWorktree),
+                route: crate::delegation::Route::AskMaster(
+                    crate::delegation::Risk::OutsideWorktree,
+                ),
                 agent: ProviderKind::Compatible.label().to_owned(),
                 description: None,
                 detail: PermissionDetail::Command {
@@ -42944,7 +42929,9 @@ mod tests {
             .tx
             .send(UiEvent::Permission(PermissionRequest {
                 master_note: None,
-                route: crate::delegation::Route::AskMaster(crate::delegation::Risk::NoWorktree),
+                route: crate::delegation::Route::AskMaster(
+                    crate::delegation::Risk::OutsideWorktree,
+                ),
                 agent: ProviderKind::Compatible.label().to_owned(),
                 description: None,
                 detail: PermissionDetail::Command {
@@ -43000,7 +42987,9 @@ mod tests {
             .tx
             .send(UiEvent::Permission(PermissionRequest {
                 master_note: None,
-                route: crate::delegation::Route::AskMaster(crate::delegation::Risk::NoWorktree),
+                route: crate::delegation::Route::AskMaster(
+                    crate::delegation::Risk::OutsideWorktree,
+                ),
                 agent: "Claude Code".to_owned(),
                 description: None,
                 detail: PermissionDetail::Command {
@@ -43218,7 +43207,9 @@ mod tests {
                     timeout_secs: 60,
                     background: false,
                 },
-                route: crate::delegation::Route::AskMaster(crate::delegation::Risk::NoWorktree),
+                route: crate::delegation::Route::AskMaster(
+                    crate::delegation::Risk::OutsideWorktree,
+                ),
                 skill_call: None,
                 master_note: None,
                 answer,
@@ -43295,7 +43286,9 @@ mod tests {
                         timeout_secs: 60,
                         background: false,
                     },
-                    route: crate::delegation::Route::AskMaster(crate::delegation::Risk::NoWorktree),
+                    route: crate::delegation::Route::AskMaster(
+                        crate::delegation::Risk::OutsideWorktree,
+                    ),
                     skill_call: None,
                     master_note: None,
                     answer,
@@ -43401,7 +43394,9 @@ mod tests {
             .tx
             .send(UiEvent::Permission(PermissionRequest {
                 master_note: None,
-                route: crate::delegation::Route::AskMaster(crate::delegation::Risk::NoWorktree),
+                route: crate::delegation::Route::AskMaster(
+                    crate::delegation::Risk::OutsideWorktree,
+                ),
                 agent: ProviderKind::Compatible.label().to_owned(),
                 description: None,
                 detail: PermissionDetail::Command {
@@ -55551,7 +55546,9 @@ mod tests {
                     timeout_secs: 60,
                     background: false,
                 },
-                route: crate::delegation::Route::AskMaster(crate::delegation::Risk::NoWorktree),
+                route: crate::delegation::Route::AskMaster(
+                    crate::delegation::Risk::OutsideWorktree,
+                ),
                 skill_call: None,
                 master_note: None,
                 answer,
@@ -55618,7 +55615,9 @@ mod tests {
                         timeout_secs: 60,
                         background: false,
                     },
-                    route: crate::delegation::Route::AskMaster(crate::delegation::Risk::NoWorktree),
+                    route: crate::delegation::Route::AskMaster(
+                        crate::delegation::Risk::OutsideWorktree,
+                    ),
                     skill_call: None,
                     master_note: None,
                     answer,
@@ -69267,7 +69266,9 @@ mod tests {
                         timeout_secs: 120,
                         background: false,
                     },
-                    route: crate::delegation::Route::AskMaster(crate::delegation::Risk::NoWorktree),
+                    route: crate::delegation::Route::AskMaster(
+                        crate::delegation::Risk::OutsideWorktree,
+                    ),
                     skill_call: None,
                     master_note: Some(note),
                     answer,

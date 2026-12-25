@@ -2,9 +2,9 @@
 //!
 //! `delegation::classify` は純粋な関数のままにし、シンボリックリンクを解く・パスがあるかを見るといった、
 //! ファイルシステムに触る仕事はここだけで行います。分からないときは、安全とみなされない側の事実を返します
-//! （`None` や `ArgPaths::Outside`）。Provider を知りません。
+//! （`None`）。Provider を知りません。コマンドの引数のパスは `command_places` が見ます。
 
-use crate::delegation::{ArgPaths, OwnWorktree, path_operands};
+use crate::delegation::OwnWorktree;
 use std::path::{Path, PathBuf};
 
 /// `workspace` が、`repo`（チャンネルの作業フォルダ）のリポジトリに `worktree::create` が作った、`branch` の worktree か。
@@ -90,67 +90,16 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
     std::fs::canonicalize(home).ok()
 }
 
-/// コマンドの名前（最初の語）が、リポジトリから来たプラグインの `bin/` のどれか（`dirs`。`plugins::repository_bin_dirs`）
-/// にあるか。あれば、1 段目の表はそのコマンドを「よく知るコマンド」として通さない（PATH の後ろに足すので、手元に無い
-/// 名前ならプラグインの物が動く）。
-///
-/// 名前は、表と同じ語の分け方（`delegation::command_words`。引用符を解いたもの）の最初の語です（`'rg' foo`・`r"g" foo`
-/// も `rg`）。語に分けられないコマンドは、表も通さないので、ここでも安全とみなさない側（真）にそろえます。
-pub(crate) fn from_repository_bin(command: &str, dirs: &[PathBuf]) -> bool {
-    let one = |command: &str| {
-        let Some(words) = crate::delegation::command_words(command) else {
-            return true;
-        };
-        let Some(program) = words.first() else {
-            return false;
-        };
-        // パスで書いたコマンドは PATH を引かない（`./x` などは表が通さない）。
-        if program.contains('/') {
-            return false;
-        }
-        dirs.iter().any(|dir| dir.join(program).exists())
-    };
-    crate::delegation::joined_commands(command)
-        .into_iter()
-        .any(one)
-}
-
-/// コマンドの引数のパスが、シンボリックリンクまで解いて作業フォルダの中に収まるか。安全の表のコマンドとして
-/// 読めない・作業フォルダが無いときは `None`（そのときは安全とはみなされない）。
-///
-/// 確かめる語は、判定の表（`delegation::path_operands`）がコマンドごとの一覧で読んだ、パスかもしれない語
-/// （オプションでない引数・`--` のあとの語・オプションの値。くっついた値も含む）です。パスとして当たる物が無い語
-/// （検索の言葉など）は、作業フォルダの中として扱います。
-///
-/// 中か外かは、ファイルのツールと同じ `place`（根は作業フォルダだけ）で決めます。絶対パス・`~`・`..` は、表の側
-/// （`delegation::points_outside`）が字の上で先に外とみなすので、ここでは主にシンボリックリンクを見ます。
-pub(crate) fn arg_paths(workspace: &Path, command: &str) -> Option<ArgPaths> {
-    let operands = path_operands(command)?;
-    std::fs::canonicalize(workspace).ok()?;
-    let home = home_dir();
-    let roots = crate::place::Roots {
-        workspace,
-        added: &[],
-        home: home.as_deref(),
-    };
-    let outside = operands.iter().any(|value| leaves(roots, value));
-    Some(if outside {
-        ArgPaths::Outside
-    } else {
-        ArgPaths::Inside
-    })
-}
-
-/// `value` を作業フォルダからのパスとして読み、外を指しうるか。まだ無いパス（これから作るファイル）は、いちばん近くの
-/// ある親で確かめる（`place::for_write`）。たどれない（行き先の無いシンボリックリンクなど）は、外とみなす。
-fn leaves(roots: crate::place::Roots<'_>, value: &str) -> bool {
-    if value.is_empty() {
-        return false;
-    }
-    match crate::place::for_write(roots, value) {
-        Ok(located) => !matches!(located.target, crate::delegation::FileTarget::Root(_)),
-        Err(_) => true,
-    }
+/// 名前で呼んだプログラム（`command_policy::Checked::programs`）のどれかが、リポジトリから来たプラグインの `bin/`
+/// （`dirs`。`plugins::repository_bin_dirs`）にもあるか。あれば、1 段目の表はそのコマンドを通さない（PATH の後ろに足すので、
+/// ほかに無い名前ならプラグインの物が動く）。
+pub(crate) fn from_repository_bin(
+    programs: &std::collections::BTreeSet<String>,
+    dirs: &[PathBuf],
+) -> bool {
+    programs
+        .iter()
+        .any(|program| dirs.iter().any(|dir| dir.join(program).exists()))
 }
 
 #[cfg(test)]
@@ -189,75 +138,6 @@ mod tests {
         )
         .unwrap();
         Place { workspace, outside }
-    }
-
-    #[test]
-    fn 作業フォルダの中を指す引数は中() {
-        let place = place();
-        for command in [
-            "cat src/a.rs",
-            "cat inner/a.rs",
-            "rg -n 'fn main' src",
-            "rg --glob='*.rs' foo",
-            "cargo build --target-dir=target",
-            "cat src/new_file.rs",
-            "ls new_dir/sub",
-            "git log --format=%h -n 3",
-            "git status",
-        ] {
-            assert_eq!(
-                arg_paths(place.workspace.path(), command),
-                Some(ArgPaths::Inside),
-                "{command:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn シンボリックリンクで外を指す引数は外() {
-        let place = place();
-        for command in [
-            "cat link/secret.txt",
-            "cat secret_link",
-            "ls link",
-            "cat link/missing.txt",
-            "cargo build --target-dir=link",
-            "cargo build --target-dir link",
-            "cat dangling",
-            "cat dangling/x",
-            "cat ../x",
-            "cat /etc/hosts",
-            "cat ~/x",
-            // `--` のあとの語は、`-` で始まっていてもパス。
-            "cat -- -x",
-            "rg -e foo -- -x",
-            "git diff -- -x",
-            "grep -r foo -- -x",
-            // 値のくっついた短いオプションの値もパスとして確かめる。
-            "rg -glink foo",
-            "rg -elink",
-            "cargo build -plink",
-            "head -nsecret_link",
-        ] {
-            assert_eq!(
-                arg_paths(place.workspace.path(), command),
-                Some(ArgPaths::Outside),
-                "{command:?}"
-            );
-        }
-        drop(place.outside);
-    }
-
-    #[test]
-    fn 安全の表で読めないか作業フォルダが無いと分からない() {
-        let place = place();
-        assert_eq!(arg_paths(place.workspace.path(), "cat a; rm b"), None);
-        assert_eq!(arg_paths(place.workspace.path(), "rm link"), None);
-        assert_eq!(arg_paths(place.workspace.path(), "cat --foo link"), None);
-        assert_eq!(
-            arg_paths(&place.workspace.path().join("missing"), "cat a"),
-            None
-        );
     }
 
     /// `repo` に、`worktree::create` と同じ場所とブランチ名で worktree を作る。
@@ -331,28 +211,13 @@ mod tests {
     }
 
     #[test]
-    fn リポジトリの_bin_の名前は表と同じく引用符を解いて見る() {
+    fn リポジトリの_bin_にある名前を見つける() {
         let bin = tempfile::tempdir().unwrap();
         std::fs::write(bin.path().join("rg"), "#!/bin/sh\n").unwrap();
         let dirs = [bin.path().to_path_buf()];
-        for command in ["rg foo", "'rg' foo", "\"rg\" foo", "r\"g\" foo", "r'g' foo"] {
-            // 表（`command_words`）が読む名前と同じ `rg` になること。
-            assert_eq!(
-                crate::delegation::command_words(command).unwrap()[0],
-                "rg",
-                "{command:?}"
-            );
-            assert!(from_repository_bin(command, &dirs), "{command:?}");
-        }
-        // 語に分けられない（`\rg`・引用符が閉じない）コマンドは、安全とみなさない側。
-        for command in ["\\rg foo", "'rg foo"] {
-            assert!(crate::delegation::command_words(command).is_none());
-            assert!(from_repository_bin(command, &dirs), "{command:?}");
-        }
-        // 別の名前・パスで書いた名前・空のコマンドは当たらない。
-        for command in ["ls", "'ls' rg", "./rg", ""] {
-            assert!(!from_repository_bin(command, &dirs), "{command:?}");
-        }
+        let programs = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+        assert!(from_repository_bin(&programs(&["ls", "rg"]), &dirs));
+        assert!(!from_repository_bin(&programs(&["ls"]), &dirs));
     }
 
     #[test]

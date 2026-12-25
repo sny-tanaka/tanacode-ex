@@ -30,7 +30,7 @@
   let retries = 0;
   let list = null;
   let userIcon = '';
-  // エージェントの顔（鍵ごと）とスタンプ（{ name, meaning, image, auto }）。自分のアイコンと同じく、変わったときだけ届く
+  // エージェントの顔（鍵ごと）とスタンプ（{ name, label, meaning, image, auto }。name は識別子で、画面には label を出す）。自分のアイコンと同じく、変わったときだけ届く
   let faces = { members: {}, stamps: [] };
   let conversation = null;
   // 手元の会話の番号（待ち受けが会話を送るたびに進める、接続ごとの通し番号）と、全部を取り直している途中か
@@ -515,8 +515,10 @@
     node.append(fresh);
   }
   const stampOf = (name) => faces.stamps.find((stamp) => stamp.name === name);
+  // 今は無いスタンプは、投稿に残る名前のまま出す
+  const stampLabel = (name) => (stampOf(name) || {}).label || name;
   function stampMark(name) {
-    const node = el('span', 'stamp', [...name][0] || '');
+    const node = el('span', 'stamp', [...stampLabel(name)][0] || '');
     node.dataset.stamp = name;
     node.setAttribute('aria-hidden', 'true');
     paint(node, (stampOf(name) || {}).image || '');
@@ -2636,7 +2638,7 @@
           popping = null;
         }
         chip.setAttribute('aria-pressed', String(stamp.mine));
-        chip.setAttribute('aria-label', `${stamp.name} ${stamp.count}（${stamp.by}）`);
+        chip.setAttribute('aria-label', `${stampLabel(stamp.name)} ${stamp.count}（${stamp.by}）`);
         chip.append(stampMark(stamp.name), el('span', '', String(stamp.count)));
         row.append(chip);
       }
@@ -4205,8 +4207,8 @@
         node.tabIndex = -1;
         node.setAttribute('role', 'menuitemcheckbox');
         node.setAttribute('aria-checked', String(mine));
-        node.setAttribute('aria-label', `${stamp.name}（${stamp.meaning}）`);
-        node.append(stampMark(stamp.name), el('span', 'stamp-name', stamp.name));
+        node.setAttribute('aria-label', `${stamp.label}（${stamp.meaning}）`);
+        node.append(stampMark(stamp.name), el('span', 'stamp-name', stamp.label));
         strip.append(node);
       }
       rows.push(strip);

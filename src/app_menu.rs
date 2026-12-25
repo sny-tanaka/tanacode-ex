@@ -45,6 +45,16 @@ impl MenuTexts {
     }
 }
 
+/// 画面から見たメニューバー（テストでは偽物に差し替える）。
+pub(crate) trait MenuBar {
+    /// メニューの文言を差し替えます（画面の言語を変えたとき）。
+    fn set_texts(&self, texts: &MenuTexts);
+
+    /// 画面とキーのある所に合わせて、行き先の無い項目を押せなくします（押せない項目はキーでも選ばれず、
+    /// キーはメニューに取られずにウィンドウへ届く。⌘⇧V は入力欄の外ではターミナルやページに残す）。
+    fn set_scene(&mut self, scene: shortcuts::Scene);
+}
+
 /// メニューから届いたショートカットの待ち行列。画面は毎フレーム [`MenuQueue::take`] で取り出します。
 #[derive(Clone, Default)]
 pub(crate) struct MenuQueue(Arc<Mutex<Vec<Shortcut>>>);
@@ -73,7 +83,7 @@ impl MenuQueue {
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use super::{MenuQueue, MenuTexts};
+    use super::{MenuBar, MenuQueue, MenuTexts};
     use crate::shortcuts::{self, Def, MenuPlace, Scene, Shortcut};
     use eframe::egui;
     use muda::{
@@ -115,9 +125,21 @@ mod imp {
         Some(Accelerator::new(modifiers, code))
     }
 
+    /// 文言を書き換えられる物。
+    enum Label {
+        Menu(Submenu),
+        Item(PredefinedMenuItem),
+    }
+
+    /// 文言のうち、その物に出す物。
+    type TextOf = fn(&MenuTexts) -> &str;
+
     pub(crate) struct AppMenu {
         // 消すとメニューも消えるので持っておく。
-        _menu: Menu,
+        menu: Menu,
+        window: Submenu,
+        /// 表に無い項目とメニューの名前（言語を変えたときに書き換える）。
+        labels: Vec<(Label, TextOf)>,
         /// 表から作った項目（画面に合わせて押せる・押せないを切り替える）。
         items: Vec<(Shortcut, MenuItem)>,
         /// 押せる・押せないを最後に合わせた画面。
@@ -142,6 +164,28 @@ mod imp {
             ctx: &egui::Context,
             queue: MenuQueue,
         ) -> Option<Self> {
+            let this = Self::build(texts)?;
+            this.menu.init_for_nsapp();
+            this.window.set_as_windows_menu_for_nsapp();
+            let ids: Vec<_> = this
+                .items
+                .iter()
+                .map(|(id, item)| (item.id().clone(), *id))
+                .collect();
+            let ctx = ctx.clone();
+            MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
+                let Some(&(_, id)) = ids.iter().find(|(menu_id, _)| *menu_id == event.id) else {
+                    return;
+                };
+                if queue.push(id, repeated_key()) {
+                    ctx.request_repaint();
+                }
+            })));
+            Some(this)
+        }
+
+        /// メニューを組み立てます（まだメニューバーには出さない）。メインスレッドで呼びます。
+        pub(crate) fn build(texts: &MenuTexts) -> Option<Self> {
             let items: Vec<(Shortcut, MenuItem)> = shortcuts::SHORTCUTS
                 .iter()
                 .map(|def| {
@@ -157,8 +201,16 @@ mod imp {
             };
             let separator = PredefinedMenuItem::separator;
             let app = Submenu::new("tanacode-ex", true);
-            app.append(&PredefinedMenuItem::about(Some(&texts.about), None))
-                .ok()?;
+            let mut labels: Vec<(Label, TextOf)> = Vec::new();
+            let mut keep = |item: PredefinedMenuItem, text: TextOf| {
+                labels.push((Label::Item(item.clone()), text));
+                item
+            };
+            app.append(&keep(
+                PredefinedMenuItem::about(Some(&texts.about), None),
+                |texts| &texts.about,
+            ))
+            .ok()?;
             app.append(&separator()).ok()?;
             let file = Submenu::new(&texts.file, true);
             let edit = Submenu::new(&texts.edit, true);
@@ -183,55 +235,97 @@ mod imp {
                 }
             }
             app.append(&separator()).ok()?;
-            app.append(&PredefinedMenuItem::services(Some(&texts.services)))
-                .ok()?;
+            app.append(&keep(
+                PredefinedMenuItem::services(Some(&texts.services)),
+                |texts| &texts.services,
+            ))
+            .ok()?;
             app.append(&separator()).ok()?;
-            app.append(&PredefinedMenuItem::hide(Some(&texts.hide)))
-                .ok()?;
-            app.append(&PredefinedMenuItem::hide_others(Some(&texts.hide_others)))
-                .ok()?;
-            app.append(&PredefinedMenuItem::show_all(Some(&texts.show_all)))
-                .ok()?;
+            app.append(&keep(
+                PredefinedMenuItem::hide(Some(&texts.hide)),
+                |texts| &texts.hide,
+            ))
+            .ok()?;
+            app.append(&keep(
+                PredefinedMenuItem::hide_others(Some(&texts.hide_others)),
+                |texts| &texts.hide_others,
+            ))
+            .ok()?;
+            app.append(&keep(
+                PredefinedMenuItem::show_all(Some(&texts.show_all)),
+                |texts| &texts.show_all,
+            ))
+            .ok()?;
             app.append(&separator()).ok()?;
-            app.append(&PredefinedMenuItem::quit(Some(&texts.quit)))
-                .ok()?;
+            app.append(&keep(
+                PredefinedMenuItem::quit(Some(&texts.quit)),
+                |texts| &texts.quit,
+            ))
+            .ok()?;
             let window = Submenu::with_items(
                 &texts.window,
                 true,
                 &[
-                    &PredefinedMenuItem::minimize(Some(&texts.minimize)),
-                    &PredefinedMenuItem::maximize(Some(&texts.zoom)),
+                    &keep(
+                        PredefinedMenuItem::minimize(Some(&texts.minimize)),
+                        |texts| &texts.minimize,
+                    ),
+                    &keep(PredefinedMenuItem::maximize(Some(&texts.zoom)), |texts| {
+                        &texts.zoom
+                    }),
                     &separator(),
-                    &PredefinedMenuItem::fullscreen(Some(&texts.fullscreen)),
+                    &keep(
+                        PredefinedMenuItem::fullscreen(Some(&texts.fullscreen)),
+                        |texts| &texts.fullscreen,
+                    ),
                 ],
             )
             .ok()?;
             let menu = Menu::with_items(&[&app, &file, &edit, &view, &go, &window]).ok()?;
-            menu.init_for_nsapp();
-            window.set_as_windows_menu_for_nsapp();
-            let ids: Vec<_> = items
-                .iter()
-                .map(|(id, item)| (item.id().clone(), *id))
-                .collect();
-            let ctx = ctx.clone();
-            MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
-                let Some(&(_, id)) = ids.iter().find(|(menu_id, _)| *menu_id == event.id) else {
-                    return;
-                };
-                if queue.push(id, repeated_key()) {
-                    ctx.request_repaint();
-                }
-            })));
+            labels.extend([
+                (Label::Menu(file), (|texts| &texts.file) as TextOf),
+                (Label::Menu(edit), |texts| &texts.edit),
+                (Label::Menu(view), |texts| &texts.view),
+                (Label::Menu(go), |texts| &texts.go),
+                (Label::Menu(window.clone()), |texts| &texts.window),
+            ]);
             Some(Self {
-                _menu: menu,
+                menu,
+                window,
+                labels,
                 items,
                 scene: None,
             })
         }
 
-        /// 画面とキーのある所に合わせて、行き先の無い項目を押せなくします（押せない項目はキーでも選ばれず、
-        /// キーはメニューに取られずに窓へ届く。⌘⇧V は入力欄の外ではターミナルやページに残す）。
-        pub(crate) fn set_scene(&mut self, scene: Scene) {
+        /// いまメニューに出している文言（`tests/app_menu.rs` で確かめる）。
+        #[cfg(test)]
+        #[allow(dead_code, reason = "tests/app_menu.rs だけが使う")]
+        pub(crate) fn shown(&self) -> Vec<String> {
+            let labels = self.labels.iter().map(|(label, _)| match label {
+                Label::Menu(menu) => menu.text(),
+                Label::Item(item) => item.text(),
+            });
+            labels
+                .chain(self.items.iter().map(|(_, item)| item.text()))
+                .collect()
+        }
+    }
+
+    impl MenuBar for AppMenu {
+        fn set_texts(&self, texts: &MenuTexts) {
+            for (label, text) in &self.labels {
+                match label {
+                    Label::Menu(menu) => menu.set_text(text(texts)),
+                    Label::Item(item) => item.set_text(text(texts)),
+                }
+            }
+            for (id, item) in &self.items {
+                item.set_text(texts.shortcut(*id));
+            }
+        }
+
+        fn set_scene(&mut self, scene: Scene) {
             if self.scene == Some(scene) {
                 return;
             }
@@ -245,7 +339,7 @@ mod imp {
 
 #[cfg(not(target_os = "macos"))]
 mod imp {
-    use super::{MenuQueue, MenuTexts};
+    use super::{MenuBar, MenuQueue, MenuTexts};
     use crate::shortcuts::Scene;
     use eframe::egui;
 
@@ -259,8 +353,12 @@ mod imp {
         ) -> Option<Self> {
             None
         }
+    }
 
-        pub(crate) fn set_scene(&mut self, _scene: Scene) {}
+    impl MenuBar for AppMenu {
+        fn set_texts(&self, _texts: &MenuTexts) {}
+
+        fn set_scene(&mut self, _scene: Scene) {}
     }
 }
 

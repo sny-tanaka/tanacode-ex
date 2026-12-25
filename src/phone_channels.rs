@@ -757,11 +757,10 @@ impl TanacodeApp {
             .iter()
             .map(|(key, avatar, _)| format!("{key} {}", avatar.id()))
             .collect();
-        parts.extend(
-            stamps
-                .iter()
-                .map(|stamp| format!("{:?} {} {}", stamp.look, stamp.name, stamp.meaning)),
-        );
+        parts.extend(stamps.iter().map(|stamp| {
+            let (label, meaning) = (stamp.label(&self.l), stamp.shown_meaning(&self.l));
+            format!("{:?} {} {label} {meaning}", stamp.look, stamp.name)
+        }));
         let mut faces = self.phone.faces.borrow_mut();
         if let Some((made, json)) = &faces.made
             && *made == parts
@@ -791,8 +790,10 @@ impl TanacodeApp {
                     stamp::data_url(stamp, self.stamps_dir.as_deref())
                 });
                 json!({
+                    // `name` は投稿に付けるときの識別子で、画面には `label` を出す。
                     "name": stamp.name,
-                    "meaning": stamp.meaning,
+                    "label": stamp.label(&self.l),
+                    "meaning": stamp.shown_meaning(&self.l),
                     "image": &*url,
                     // 既読はアプリが付ける物なので、選ぶ一覧には出さない。
                     "auto": stamp.name == stamp::SEEN,

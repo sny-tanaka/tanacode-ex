@@ -4993,7 +4993,7 @@ fn reaction_chips(ui: &mut Ui, view: &PostsView, post: &Post) -> Option<PostActi
                 CHIP,
             );
             let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-            let label = format!("{} {count}", stamp.name);
+            let label = format!("{} {count}", stamp.label(view.l));
             response.widget_info(|| WidgetInfo::selected(Role::Button, true, mine, &label));
             let (fill, border) = match (mine, response.hovered()) {
                 (true, false) => (tokens::IDE_A16, tokens::IDE_A40),
@@ -5031,9 +5031,9 @@ fn reaction_chips(ui: &mut Ui, view: &PostsView, post: &Post) -> Option<PostActi
             // くわしい表示: 名前・意味・付けた人。
             if response
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .tip_detail(&stamp.name, |ui| {
+                .tip_detail(&stamp.label(view.l), |ui| {
                     if !stamp.meaning.is_empty() {
-                        widgets::form_help(ui, &stamp.meaning);
+                        widgets::form_help(ui, &stamp.shown_meaning(view.l));
                     }
                     ui.prose(
                         RichText::new(who.join(", "))

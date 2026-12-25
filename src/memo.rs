@@ -151,6 +151,70 @@ pub(crate) struct Note {
     pub created_at: i64,
 }
 
+/// カードの履歴を画面に出す文。人の操作の記録は画面の言語に置き換えます。
+pub(crate) fn shown_note(author: &str, text: &str, l: &crate::app::L10n) -> String {
+    UserNote::ALL
+        .into_iter()
+        .find(|note| {
+            author == crate::channel_memo::USER
+                && (text == note.stored() || text == note.stored_v01())
+        })
+        .map_or_else(|| text.to_owned(), |note| l.t(note.label_key()))
+}
+
+/// 人が画面からカードを操作した記録の種類。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UserNote {
+    Updated,
+    Checked,
+    Unchecked,
+    Removed,
+    Restored,
+}
+
+impl UserNote {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Updated,
+        Self::Checked,
+        Self::Unchecked,
+        Self::Removed,
+        Self::Restored,
+    ];
+
+    /// データベースに保存する文。人の名前で書くのはアプリだけなので、種類の識別子としても使います。以前のバージョンの
+    /// 記録を見分けられなくなるため、変えません。
+    pub(crate) fn stored(self) -> &'static str {
+        match self {
+            Self::Updated => "ユーザーが更新しました。",
+            Self::Checked => "ユーザーがチェックしました。",
+            Self::Unchecked => "ユーザーがチェックを外しました。",
+            Self::Removed => "ユーザーが削除しました。",
+            Self::Restored => "ユーザーが復元しました。",
+        }
+    }
+
+    /// バージョン 0.1 が保存した文。見分けるためだけに使い、画面には出しません。
+    pub(crate) fn stored_v01(self) -> &'static str {
+        match self {
+            Self::Updated => "利用者が書き換えました。",
+            Self::Checked => "利用者がチェックしました。",
+            Self::Unchecked => "利用者がチェックを外しました。",
+            Self::Removed => "利用者が消しました。",
+            Self::Restored => "利用者が戻しました。",
+        }
+    }
+
+    fn label_key(self) -> &'static str {
+        match self {
+            Self::Updated => "memo_note_updated",
+            Self::Checked => "memo_note_checked",
+            Self::Unchecked => "memo_note_unchecked",
+            Self::Removed => "memo_note_removed",
+            Self::Restored => "memo_note_restored",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Card {
     pub id: i64,
@@ -336,13 +400,13 @@ impl MemoStore {
                     "UPDATE memo_cards SET closed_at = ?2, closed_as = 'removed', updated_at = ?2 WHERE id = ?1 AND closed_at IS NULL",
                     params![card, at],
                 )?;
-                add_note(&tx, card, "user", "ユーザーが削除しました。")?;
+                add_note(&tx, card, "user", UserNote::Removed.stored())?;
             } else {
                 tx.execute(
                     "UPDATE memo_cards SET closed_at = NULL, closed_as = NULL, updated_at = ?2 WHERE id = ?1",
                     params![card, at],
                 )?;
-                add_note(&tx, card, "user", "ユーザーが復元しました。")?;
+                add_note(&tx, card, "user", UserNote::Restored.stored())?;
             }
             tx.commit()
         });

@@ -1099,6 +1099,8 @@ struct Agent {
     asked_human: bool,
     /// このターンで、MCP のログインかキーのカードを出した。
     asked_login: bool,
+    /// このターンで、人にメンションして投稿した。
+    mentioned_user: bool,
     /// いまの（終わっていれば最後の）ターンの種類。
     turn: TurnKind,
     /// 利用枠の上限で停止した時刻と、自動で再開する時刻（`usage_limit_hit` が入れ、ターンの終わりに投稿の下の行にする）。
@@ -1373,6 +1375,7 @@ impl Agent {
             answering_member: false,
             asked_human: false,
             asked_login: false,
+            mentioned_user: false,
             turn: TurnKind::Work,
             limit_resume: None,
             undelivered: Vec::new(),
@@ -12689,6 +12692,7 @@ impl TanacodeApp {
             .map_or(0, |post| post.images.len());
         let channel_id = self.channels[target].id.clone();
         let agent = &mut self.agents[index];
+        agent.mentioned_user |= mentions.contains(&Member::User);
         if agent
             .waiting_post
             .as_ref()
@@ -12832,8 +12836,10 @@ impl TanacodeApp {
             return;
         }
         let agent = &self.agents[index];
-        // MCP のログインとキーのカードは会話にだけ出て、出たときには知らせない。チャンネルの作業でも、待っていることを知らせる。
-        if agent.asked_login && !agent.ends_for_user() {
+        // MCP のログインとキーのカードは会話にだけ出て、出たときには知らせない。チャンネルの作業でも、カードがまだ残っていれば
+        // 待っていることを知らせる（このターンで人にメンションしていれば、その知らせに重ねない）。
+        let waits_login = !agent.login_cards.is_empty() || !agent.secret_cards.is_empty();
+        if agent.asked_login && waits_login && !agent.mentioned_user && !agent.ends_for_user() {
             let body = self.await_summary(&self.agents[index]);
             self.notify_agent(index, body);
             return;
@@ -14949,6 +14955,7 @@ impl TanacodeApp {
         agent.limit_resume = None;
         agent.asked_human = false;
         agent.asked_login = false;
+        agent.mentioned_user = false;
         agent.run_started = Some(now);
         agent.run_id = store::new_id();
         agent.follows_stop = std::mem::take(&mut agent.stop_pressed);
@@ -39934,6 +39941,50 @@ mod tests {
             .map(|(_, body)| body.as_str())
             .collect();
         assert_eq!(bodies, [app.l.t("notify_question")]);
+    }
+
+    #[test]
+    fn ログイン待ちのカードが消えていれば_チャンネルの作業の終わりに知らせない() {
+        let dir = workspace();
+        let mut app = empty_app(true, dir.path());
+        channel_request(&mut app, "つないで");
+        app.window_focused = false;
+        let tx = app.agents[1].tx.clone();
+        tx.send(UiEvent::McpLogin("github".to_owned())).unwrap();
+        app.handle_events(1.0);
+        app.agents[1].login_cards.clear();
+        tx.send(UiEvent::Finished).unwrap();
+        app.handle_events(2.0);
+        assert_eq!(app.os_notices, []);
+    }
+
+    #[test]
+    fn 人にメンションして終えたら_ログイン待ちを重ねて知らせない() {
+        let dir = workspace();
+        let mut app = empty_app(true, dir.path());
+        let root = channel_request(&mut app, "つないで");
+        app.window_focused = false;
+        let channel = app.channels[0].name.clone();
+        let text = format!("@{} ログインしてください", app.user_name());
+        let posted = app.agent_post(1, &channel, Some(root), text, Vec::new(), 1.0);
+        assert!(!posted.is_error, "{}", posted.content);
+        // カードが残ったまま終わる。
+        app.agents[1].login_cards.push("github".to_owned());
+        app.agents[1].asked_login = true;
+        app.turn_ended(1, true, 2);
+        assert_eq!(app.os_notices.len(), 1, "{:?}", app.os_notices);
+        assert!(app.os_notices[0].1.contains("ログインしてください"));
+        // 次のターンでメンションしなければ知らせる。
+        app.agents[1].tx.send(UiEvent::Finished).unwrap();
+        app.handle_events(3.0);
+        let again = format!("@{} もう一度", app.agents[1].name);
+        app.publish(0, Member::User, again, None, 4.0);
+        app.agents[1].login_cards = vec!["github".to_owned()];
+        app.agents[1].asked_login = true;
+        app.os_notices.clear();
+        app.turn_ended(1, true, 5);
+        assert_eq!(app.os_notices.len(), 1, "{:?}", app.os_notices);
+        assert!(app.os_notices[0].1.contains("github"));
     }
 
     #[test]

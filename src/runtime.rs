@@ -5998,16 +5998,16 @@ fn unjudged(
     note: Option<crate::master_ask::MasterNote>,
 ) -> AutoStep {
     use crate::delegation::Unjudged;
+    // CLI の判定を通らなかった物は、こちらでも判定できなければ、取り消せる操作でも通さない。人にも回さない。
+    if RETURNED.try_with(|()| ()).is_ok() {
+        return AutoStep::Refuse(Refuser::Returned, String::new());
+    }
     match risk.unjudged(detail) {
         Unjudged::Allow => {
             note_judged(env, crate::store::JudgedBy::Judge, UNJUDGED_ALLOWED);
             AutoStep::Proceed
         }
         Unjudged::Refuse => AutoStep::Refuse(Refuser::Unjudged, String::new()),
-        // CLI の判定も通らなかった物は、人に回さずに断る。
-        Unjudged::AskHuman if RETURNED.try_with(|()| ()).is_ok() => {
-            AutoStep::Refuse(Refuser::Returned, String::new())
-        }
         Unjudged::AskHuman => AutoStep::Human(note),
     }
 }
@@ -12699,16 +12699,31 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
     async fn 同じ種類のコマンドはこのセッションで許したら聞かない() {
         let judge = crate::judge::tests::FakeJudge::answering("崩れた答え");
         let (env, ui, _workspace) = judged_env(&judge);
-        let sent = |file: &str| command_detail(&format!("ssh example.test cat {file}"));
+        let sent =
+            |body: &str| command_detail(&format!("curl -d a={body} https://example.test/api"));
         // 判定できず、取り消せないかもしれないので人に聞く。
         assert!(authorize(&env, "a", None, Some(&sent("x"))).await.is_err());
         env.permissions.lock().unwrap().remember(&sent("x"));
         assert!(authorize(&env, "a", None, Some(&sent("y"))).await.is_ok());
+        // つないだ先で何でも動かせる `ssh` は、同じ文だけに効く。
+        let remote = |file: &str| command_detail(&format!("ssh example.test cat {file}"));
+        assert!(
+            authorize(&env, "a", None, Some(&remote("x")))
+                .await
+                .is_err()
+        );
+        env.permissions.lock().unwrap().remember(&remote("x"));
+        assert!(authorize(&env, "a", None, Some(&remote("x"))).await.is_ok());
+        assert!(
+            authorize(&env, "a", None, Some(&remote("y")))
+                .await
+                .is_err()
+        );
         // 取り消せない操作には効かない。
         let removes = command_detail("ssh example.test cat x; rm -rf /etc/hosts");
         assert!(authorize(&env, "a", None, Some(&removes)).await.is_err());
         drop(env);
-        assert_eq!(ui.join().unwrap().len(), 2);
+        assert_eq!(ui.join().unwrap().len(), 4);
     }
 
     /// 選択肢つきの質問を、チャンネルマスターに任せた（`on`）メンバーとして出し、結果と偽の画面に届いたものを返す。
@@ -13703,13 +13718,14 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
     async fn 判定が何度断っても人に回さず_理由をエージェントに返す() {
         let judge = crate::judge::tests::FakeJudge::answering(JUDGE_DENY);
         let (env, ui, _workspace) = judged_env(&judge);
-        for _ in 0..25 {
+        for at in 1..=25 {
             let refused = authorize(&env, "solo", None, Some(&push_detail())).await;
             let content = refused.unwrap_err().content;
-            assert!(content.contains("force push は断る"), "{content}");
-            assert!(content.contains("同じ操作を繰り返さず"), "{content}");
+            // 3 回目からは終えて報告するよう伝え、その後は判定にも聞かない。
+            assert_eq!(content.contains("force push は断る"), at <= 3, "{content}");
+            assert_eq!(content.contains(STOP_REPEATING), at >= 3, "{content}");
         }
-        assert_eq!(judge.asked(), 25);
+        assert_eq!(judge.asked(), 3);
         drop(env);
         assert_eq!(ui.join().unwrap(), []);
     }
@@ -16560,8 +16576,8 @@ done
                 &format!(r#"{returns}  if printf '%s' "$answer" | grep"#),
             );
         assert!(script.contains("approve_cli_mcp_tool"));
-        // 判定役が無いときの決まりで、取り消せる物は通し、読み取れない物は人に回さずに断る。
-        for (command, ran) in [("frobnicate", true), ("touch -f ran", false)] {
+        // 判定役が無ければ、取り消せる物も読み取れない物も、人に回さずに断る。
+        for command in ["frobnicate", "touch -f ran"] {
             let script = script.replace(
                 r#"'{"command":"touch -f ran"}'"#,
                 &format!(r#"'{{"command":"{command}"}}'"#),
@@ -16575,13 +16591,13 @@ done
             assert!(matches!(outcome.events.last(), Some(UiEvent::Finished)));
             assert!(recorded(cli.path(), "asked.txt").contains("behavior"));
             assert!(outcome.asked.is_empty(), "{command}: {:?}", outcome.asked);
-            assert_eq!(dir.path().join("ran").exists(), ran, "{command}");
+            assert!(!dir.path().join("ran").exists(), "{command}");
             // 判定し直しても行は 1 つのまま。
             assert_eq!(
                 tool_rows(&outcome),
                 [
                     row("edit_workspace_file", "a.txt", false, true),
-                    row("run_command", command, !ran, false),
+                    row("run_command", command, true, false),
                 ]
             );
         }

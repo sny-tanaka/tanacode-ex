@@ -122,6 +122,43 @@ pub(crate) fn managed_files(managed_dir: &Path) -> Vec<PathBuf> {
     files
 }
 
+/// Claude Code が `.claude/settings.local.json` を読むフォルダ。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LocalFolders {
+    /// 強い順。
+    pub folders: Vec<PathBuf>,
+    /// 全部を確かめられたか。worktree の元の場所が分からなければ偽。
+    pub complete: bool,
+}
+
+/// フォルダ `workspace` で動く Claude Code が `.claude/settings.local.json` を読むフォルダ。リポジトリのルート（worktree なら
+/// 元のチェックアウトのルート）と、起動したフォルダです（公式の文書の 2.1.211 以降の決まりと、2.1.356 で確認）。
+/// `.claude/settings.json` は起動したフォルダの物だけを読みます。
+pub(crate) fn local_folders(workspace: &Path) -> LocalFolders {
+    use crate::runtime::{MainWorktree, trace_main_worktree};
+    let here = workspace.to_path_buf();
+    let real = std::fs::canonicalize(workspace).unwrap_or_else(|_| here.clone());
+    let top = real
+        .ancestors()
+        .find(|folder| folder.join(".git").symlink_metadata().is_ok());
+    let Some(top) = top else {
+        return LocalFolders {
+            folders: vec![here],
+            complete: true,
+        };
+    };
+    let (root, complete) = match trace_main_worktree(top) {
+        Ok(MainWorktree::Found(main)) => (main, true),
+        Ok(MainWorktree::Itself) => (top.to_path_buf(), true),
+        Ok(MainWorktree::Unknown) | Err(_) => (top.to_path_buf(), false),
+    };
+    let same = std::fs::canonicalize(&root).is_ok_and(|root| root == real);
+    LocalFolders {
+        folders: if same { vec![here] } else { vec![root, here] },
+        complete,
+    }
+}
+
 /// フォルダ `workspace` で動く Claude Code が読む設定ファイルのうち、あるものを強い順に返します。
 /// 同じファイルが 2 つの段に当たるとき（ワークスペースがホームのときなど）は、強いほうに 1 つだけ出します。
 /// `managed_dir` は管理者の設定のフォルダ（本物は `MANAGED_DIR`。`None` なら探さない）。
@@ -142,10 +179,12 @@ pub(crate) fn loaded_files(
         );
     }
     let claude = workspace.join(".claude");
-    candidates.push(SettingsFile {
-        path: claude.join("settings.local.json"),
-        scope: Scope::Local,
-    });
+    for folder in local_folders(workspace).folders {
+        candidates.push(SettingsFile {
+            path: folder.join(".claude/settings.local.json"),
+            scope: Scope::Local,
+        });
+    }
     candidates.push(SettingsFile {
         path: claude.join("settings.json"),
         scope: Scope::Project,
@@ -295,6 +334,46 @@ mod tests {
                 scope: Scope::Project,
             }]
         );
+    }
+
+    /// 元のチェックアウトのルート・サブフォルダ・worktree・worktree のサブフォルダのどこで起動しても、CLI が読む物を並べる。
+    #[test]
+    fn local_の設定はリポジトリのルートと元のチェックアウトの物も読む() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap().join("repo");
+        std::fs::create_dir_all(root.join("sub/deep")).unwrap();
+        crate::worktree::tests::init_repo(&root);
+        let tree = root.parent().unwrap().join("tree");
+        crate::git::user(
+            &root,
+            &["worktree", "add", "-q", &tree.to_string_lossy()],
+            None,
+        )
+        .unwrap();
+        std::fs::create_dir_all(tree.join("sub")).unwrap();
+        for folder in [&root, &root.join("sub"), &tree] {
+            write(&folder.join(".claude/settings.json"));
+            write(&folder.join(".claude/settings.local.json"));
+        }
+        let read = |workspace: &Path| -> Vec<PathBuf> {
+            loaded_files(workspace, None, None)
+                .into_iter()
+                .map(|file| file.path)
+                .collect()
+        };
+        let local = |folder: &Path| folder.join(".claude/settings.local.json");
+        let project = |folder: &Path| folder.join(".claude/settings.json");
+        assert_eq!(read(&root), [local(&root), project(&root)]);
+        // ルートの `settings.json` は読まない。
+        let sub = root.join("sub");
+        assert_eq!(read(&sub), [local(&root), local(&sub), project(&sub)]);
+        assert_eq!(read(&root.join("sub/deep")), [local(&root)]);
+        assert_eq!(read(&tree), [local(&root), local(&tree), project(&tree)]);
+        assert_eq!(read(&tree.join("sub")), [local(&root)]);
+        assert!(local_folders(&tree).complete);
+        // 元の場所が分からない worktree。
+        std::fs::write(tree.join(".git"), "gitdir: /nowhere/x\n").unwrap();
+        assert!(!local_folders(&tree).complete);
     }
 
     #[test]

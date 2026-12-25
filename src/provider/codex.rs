@@ -1528,7 +1528,7 @@ mod tests {
             cli: &cli,
             model: "gpt-x",
             workspace: dir.path(),
-            server: &server,
+            server: Some(&server),
             instructions: "",
             label: "Codex · gpt-x",
             persist: true,

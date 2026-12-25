@@ -2720,6 +2720,9 @@ impl<'a> StreamState<'a> {
             approvals.missed();
             let _ = tx.send(UiEvent::Aside(Aside::keyed(AsideKind::Warning, key, name)));
         }
+        if let Some(approvals) = &self.approvals {
+            approvals.settle(id);
+        }
     }
 
     /// 失敗の理由に、ログインが要りそうなら手順を足します。

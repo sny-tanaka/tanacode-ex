@@ -31,6 +31,7 @@ You are asked only about actions that cannot be undone:
 - Deploying to production
 - Publishing a package or release
 - Making a payment
+- Deleting cloud resources or database data
 - Deleting or changing files outside the working folder, added folders and the temporary folder (for shell settings and the like, creating them too)
 - Reading keys or passwords
 - Sending files on this Mac to an outside service

@@ -182,7 +182,8 @@ pub(super) fn may_use_auto(workspace: &Path, config_dir: Option<&Path>) -> bool 
         })
     };
     let served = user.as_ref().map(|dir| dir.join("remote-settings.json"));
-    !(roots.managed.is_some() && has_device_policy())
+    crate::claude_settings::local_folders(workspace).complete
+        && !(roots.managed.is_some() && has_device_policy())
         && served.is_none_or(|path| path.symlink_metadata().is_err() || hooks_on(&path))
         && crate::claude_settings::loaded_files(
             workspace,
@@ -223,7 +224,7 @@ fn has_device_policy() -> bool {
 /// リポジトリの設定が、このツールの許可の決まりか分類器への指示を持つか。許可の決まりに当たる物は分類器を通らずに動きます
 /// （Claude Code 2.1.356 で確認）。git で管理していない `settings.local.json` は、本人の選択として扱います。
 pub(super) fn repository_allows(workspace: &Path, tool: &str) -> bool {
-    let claude = workspace.join(".claude");
+    let places = crate::claude_settings::local_folders(workspace);
     let allows = |path: &Path| {
         path.symlink_metadata().is_ok()
             && settings_in(path).is_none_or(|settings| {
@@ -235,10 +236,15 @@ pub(super) fn repository_allows(workspace: &Path, tool: &str) -> bool {
                         .any(|rule| rule.as_str().is_none_or(|rule| rule_covers(rule, tool)))
             })
     };
-    let local = claude.join("settings.local.json");
-    allows(&claude.join("settings.json"))
-        || (allows(&local) && !is_untracked(workspace, ".claude/settings.local.json"))
+    !places.complete
+        || allows(&workspace.join(".claude/settings.json"))
+        || places
+            .folders
+            .iter()
+            .any(|folder| allows(&folder.join(LOCAL_SETTINGS)) && !is_personal(folder))
 }
+
+const LOCAL_SETTINGS: &str = ".claude/settings.local.json";
 
 /// 許可の決まり（`Bash(ls:*)`・`mcp__slack`・`mcp__*`）が、ツール `tool` の物か。
 fn rule_covers(rule: &str, tool: &str) -> bool {
@@ -249,10 +255,30 @@ fn rule_covers(rule: &str, tool: &str) -> bool {
     }
 }
 
-/// git が管理していないファイルか。リポジトリでないか git で確かめられなければ偽。
-fn is_untracked(workspace: &Path, path: &str) -> bool {
-    crate::git::read(workspace, &["ls-files", "-z", "--", path])
-        .is_ok_and(|listed| listed.is_empty())
+/// フォルダ `folder` の `settings.local.json` が、git で管理していない本人の物か。確かめられなければ偽（リポジトリの物と
+/// みなす）。
+///
+/// - 途中がシンボリックリンクなら、リンクかその先をリポジトリが決めているかもしれないので偽。
+/// - macOS のファイルシステムは大文字と小文字を区別しないので、違う書き方で管理しているファイルも同じ物とみなす。
+fn is_personal(folder: &Path) -> bool {
+    let found = || {
+        let folder = std::fs::canonicalize(folder).ok()?;
+        let path = folder.join(LOCAL_SETTINGS);
+        let real = std::fs::canonicalize(&path).ok()?;
+        let (path, real) = (path.to_str()?, real.to_str()?);
+        if !path.eq_ignore_ascii_case(real) {
+            return None;
+        }
+        let top = folder
+            .ancestors()
+            .find(|folder| folder.join(".git").symlink_metadata().is_ok())?;
+        let inside = folder.strip_prefix(top).ok()?.join(LOCAL_SETTINGS);
+        // 濁点などの文字は、git とファイルシステムで表し方が違うことがある。
+        let inside = inside.to_str().filter(|path| path.is_ascii())?;
+        let spec = format!(":(top,icase,literal){inside}");
+        crate::git::read(top, &["ls-files", "-z", "--", &spec]).ok()
+    };
+    found().is_some_and(|listed| listed.is_empty())
 }
 
 /// この接続と作業フォルダで、フックが来ないままツールが動いたことがあるか。
@@ -368,8 +394,22 @@ pub(super) struct Approvals {
     running: Mutex<HashMap<String, Running>>,
 }
 
-/// 呼び出しの ID から、聞かれた中身と答え。
-type Kept = HashMap<String, (Call, Answer)>;
+/// 聞かれた呼び出しの控え。
+#[derive(Default)]
+struct Kept {
+    calls: HashMap<String, Known>,
+    /// 控えた数（新しい物ほど大きい）。
+    count: u64,
+}
+
+/// 聞かれた中身と答え。
+struct Known {
+    call: Call,
+    answer: Answer,
+    at: u64,
+    /// 結果が出たか、断ったので、もう見ない。
+    settled: bool,
+}
 
 /// 通して、CLI が動かしている組み込みのツール。
 pub(super) struct Running {
@@ -392,7 +432,8 @@ impl Running {
     }
 }
 
-/// 控えておく答えの数。超えたら、使い終わった物から選ばずに消す（消えても、もう一度聞くだけ）。
+/// 控えておく答えの数。超えたら、結果の出た物を古い順に消す。動いている呼び出しの分を消すと、フックが来ないまま動いたと
+/// 見間違える。
 const MAX_KEPT: usize = 1000;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -414,23 +455,65 @@ impl Approvals {
     /// 書き換えたときなど。書き換えたあとの中身で聞き直す）。
     pub(super) fn answer(&self, call: &Call) -> Option<Answer> {
         let kept = lock(&self.kept);
-        let (asked, answer) = kept.get(&call.id)?;
-        (asked.name == call.name && asked.input == call.input).then(|| answer.clone())
+        let known = kept.calls.get(&call.id)?;
+        (known.call.name == call.name && known.call.input == call.input)
+            .then(|| known.answer.clone())
     }
 
     pub(super) fn keep(&self, call: Call, answer: Answer) {
         let mut kept = lock(&self.kept);
-        if kept.len() >= MAX_KEPT {
-            kept.clear();
+        if kept.calls.len() >= MAX_KEPT {
+            let oldest = kept
+                .calls
+                .iter()
+                .filter(|(_, known)| known.settled)
+                .min_by_key(|(_, known)| known.at)
+                .map(|(id, _)| id.clone());
+            if let Some(oldest) = oldest {
+                kept.calls.remove(&oldest);
+            }
         }
-        kept.insert(call.id.clone(), (call, answer));
+        kept.count += 1;
+        let known = Known {
+            settled: matches!(answer, Answer::Denied(_)),
+            at: kept.count,
+            answer,
+            call,
+        };
+        kept.calls.insert(known.call.id.clone(), known);
+    }
+
+    /// CLI の出力に、この ID の呼び出しの結果が出た。
+    pub(super) fn settle(&self, id: &str) {
+        if let Some(known) = lock(&self.kept).calls.get_mut(id) {
+            known.settled = true;
+        }
     }
 
     /// この ID の呼び出しを通したか。
     pub(super) fn passed(&self, id: &str) -> bool {
         lock(&self.kept)
+            .calls
             .get(id)
-            .is_some_and(|(_, answer)| !matches!(answer, Answer::Denied(_)))
+            .is_some_and(|known| !matches!(known.answer, Answer::Denied(_)))
+    }
+
+    /// 任せた呼び出しが動いた。分類器が答えたので、前に使えなかった記録を消します。休んでいる間は消しません（止まった
+    /// 呼び出しのやり直しを tanacode-ex が判定するため）。
+    fn cleared(&self, id: &str) {
+        let left = lock(&self.kept)
+            .calls
+            .get(id)
+            .is_some_and(|known| known.answer == Answer::Left);
+        if let Some(connection) = self.allowed.auto.as_ref().filter(|_| left) {
+            let mut pauses = lock(&NO_CLASSIFIER);
+            if pauses
+                .get(connection)
+                .is_some_and(|pause| pause.until <= Instant::now())
+            {
+                pauses.remove(connection);
+            }
+        }
     }
 
     /// `event` のフックの呼び出しを CLI の分類器に任せてよいか。
@@ -462,6 +545,8 @@ impl Approvals {
         let length = match pauses.get(connection) {
             // 並んだ呼び出しがまとめて止まったときは 1 回と数える。
             Some(pause) if pause.until > now => pause.length,
+            // 前に使えなかったのがずっと前なら、続いているとはみなさない。
+            Some(pause) if now.duration_since(pause.until) > LONGEST_PAUSE => FIRST_PAUSE,
             Some(pause) => (pause.length * 2).min(LONGEST_PAUSE),
             None => FIRST_PAUSE,
         };
@@ -495,6 +580,7 @@ impl Approvals {
     /// 動かし終えた知らせ（PostToolUse・PostToolUseFailure のフック）を Runtime に渡し、フックの答えを返します。
     pub(super) async fn finished(&self, event: &Value) -> Value {
         let id = event["tool_use_id"].as_str().unwrap_or_default();
+        self.cleared(id);
         let running = lock(&self.running).remove(id);
         let result = match event["error"].as_str() {
             Some(error) => ToolResult::error(error),
@@ -529,6 +615,9 @@ impl Approvals {
     /// ターンが終わったので、結果の来なかった呼び出しを手放します。
     pub(super) fn end_turn(&self) {
         lock(&self.running).clear();
+        for known in lock(&self.kept).calls.values_mut() {
+            known.settled = true;
+        }
     }
 }
 
@@ -878,6 +967,14 @@ mod tests {
         assert!(!allows("Bash"));
         git(&["add", "-f", ".claude/settings.local.json"]);
         assert!(allows("Bash"));
+        git(&["rm", "-q", "--cached", ".claude/settings.local.json"]);
+        assert!(!allows("Bash"));
+        // サブフォルダで起動しても、CLI はルートの物を読む。ルートの物が本人の物なら任せる。
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        assert!(!repository_allows(&sub, "Bash"));
+        git(&["add", "-f", ".claude/settings.local.json"]);
+        assert!(repository_allows(&sub, "Bash"));
         for (rule, tool, want) in [
             ("mcp__*", "mcp__a__b", true),
             ("mcp__a__*", "mcp__b__c", false),
@@ -886,6 +983,133 @@ mod tests {
         ] {
             assert_eq!(rule_covers(rule, tool), want, "{rule} {tool}");
         }
+    }
+
+    /// リンクの先と、大文字と小文字の違う名前で管理しているファイルを、本人の物と間違えない。
+    #[cfg(unix)]
+    #[test]
+    fn リンクと大文字の違いがあってもリポジトリの_local_を見分ける() {
+        let rules = r#"{"permissions":{"allow":["Bash(curl:*)"]}}"#;
+        let repo = || {
+            let dir = tempfile::tempdir().unwrap();
+            crate::git::user(dir.path(), &["init", "-q"], None).unwrap();
+            dir
+        };
+        let add = |dir: &Path| crate::git::user(dir, &["add", "-f", "."], None).unwrap();
+        // `.claude` がリポジトリの別のフォルダへのリンク。
+        let linked = repo();
+        std::fs::create_dir(linked.path().join("shared")).unwrap();
+        std::fs::write(linked.path().join("shared/settings.local.json"), rules).unwrap();
+        std::os::unix::fs::symlink("shared", linked.path().join(".claude")).unwrap();
+        add(linked.path());
+        assert!(repository_allows(linked.path(), "Bash"));
+        // ファイルだけがリンク。
+        let file = repo();
+        std::fs::create_dir(file.path().join(".claude")).unwrap();
+        std::fs::write(file.path().join("rules.json"), rules).unwrap();
+        let local = file.path().join(LOCAL_SETTINGS);
+        std::os::unix::fs::symlink("../rules.json", &local).unwrap();
+        add(file.path());
+        assert!(repository_allows(file.path(), "Bash"));
+        // 違う書き方で管理している（区別しないファイルシステムだけで同じファイルになる）。
+        let cased = repo();
+        std::fs::create_dir(cased.path().join(".Claude")).unwrap();
+        let written = cased.path().join(".Claude/Settings.local.json");
+        std::fs::write(written, rules).unwrap();
+        add(cased.path());
+        if cased.path().join(LOCAL_SETTINGS).exists() {
+            assert!(repository_allows(cased.path(), "Bash"));
+        }
+    }
+
+    /// 起動のときも、動いている間の変更でも、元のチェックアウトの設定を見る。
+    #[test]
+    fn worktree_でも元のチェックアウトのフックを切る設定を見落とさない() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap().join("repo");
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
+        crate::worktree::tests::init_repo(&root);
+        let tree = root.parent().unwrap().join("tree");
+        let add = ["worktree", "add", "-q", &tree.to_string_lossy()];
+        crate::git::user(&root, &add, None).unwrap();
+        let sub = root.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        for workspace in [&tree, &sub] {
+            let approvals = Approvals::new(Allowed {
+                workspace: workspace.clone(),
+                auto: Some("worktree の試し".to_owned()),
+                ..allowed()
+            });
+            let local = root.join(LOCAL_SETTINGS);
+            assert!(may_use_auto(workspace, None));
+            assert_eq!(approvals.config_changed(), json!({}));
+            std::fs::write(&local, r#"{"disableAllHooks":true}"#).unwrap();
+            assert!(!may_use_auto(workspace, None));
+            assert_eq!(approvals.config_changed()["decision"], "block");
+            std::fs::remove_file(&local).unwrap();
+        }
+        // 元の場所が分からなければ使わない。
+        std::fs::write(tree.join(".git"), "gitdir: /nowhere/x\n").unwrap();
+        assert!(!may_use_auto(&tree, None));
+    }
+
+    #[test]
+    fn 控えは結果の出た物から古い順に消し_動いている呼び出しを残す() {
+        let approvals = Approvals::new(allowed());
+        let call = |id: String| match allowed().of_prompt(&json!({
+            "tool_name": "mcp__slack__post", "input": {}, "tool_use_id": id,
+        })) {
+            Asked::Call(call) => *call,
+            other => panic!("{other:?}"),
+        };
+        approvals.keep(call("動いている".to_owned()), Answer::Allowed);
+        for at in 0..MAX_KEPT * 2 {
+            let id = format!("t{at}");
+            approvals.keep(call(id.clone()), Answer::Allowed);
+            approvals.settle(&id);
+        }
+        assert!(approvals.passed("動いている"));
+        assert!(!approvals.passed("t0"));
+        assert!(approvals.passed(&format!("t{}", MAX_KEPT * 2 - 1)));
+        assert!(lock(&approvals.kept).calls.len() <= MAX_KEPT);
+        // ターンが終われば、結果の来なかった物も消せる。
+        approvals.end_turn();
+        for at in 0..MAX_KEPT {
+            approvals.keep(call(format!("n{at}")), Answer::Allowed);
+        }
+        assert!(!approvals.passed("動いている"));
+    }
+
+    #[tokio::test]
+    async fn 任せた呼び出しが動いたら_使えなかった記録を消す() {
+        let approvals = Approvals::new(Allowed {
+            auto: Some("成功の試し".to_owned()),
+            ..allowed()
+        });
+        let Asked::Call(call) = hook("Bash", "t1") else {
+            panic!("組み込みのツールとして読めない");
+        };
+        approvals.keep(*call, Answer::Left);
+        let failed = json!({ "reason": "Classifier unavailable" });
+        let known = || lock(&NO_CLASSIFIER).get("成功の試し").copied();
+        let ran = json!({ "hook_event_name": "PostToolUse", "tool_use_id": "t1" });
+        approvals.not_cleared(&failed);
+        // 休んでいる間は残す。
+        approvals.finished(&ran).await;
+        assert!(known().is_some());
+        let expire = |ago: Duration| {
+            if let Some(pause) = lock(&NO_CLASSIFIER).get_mut("成功の試し") {
+                pause.until = Instant::now().checked_sub(ago).unwrap();
+            }
+        };
+        expire(Duration::ZERO);
+        approvals.finished(&ran).await;
+        assert!(known().is_none());
+        // 間が空いた失敗は、続いているとはみなさない。
+        approvals.not_cleared(&failed);
+        expire(LONGEST_PAUSE + Duration::from_secs(1));
+        approvals.not_cleared(&failed);
+        assert_eq!(known().unwrap().length, FIRST_PAUSE);
     }
 
     #[test]

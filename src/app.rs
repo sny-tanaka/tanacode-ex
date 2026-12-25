@@ -16366,6 +16366,8 @@ impl TanacodeApp {
             .resizable(false)
             .exact_size(usage_height + tokens::ROW_LG + me_margin.sum().y)
             .show(ui, |ui| {
+                // 内蔵ブラウザの横へずらしたトーストを、スタンプと設定のボタンに重ねない。
+                crate::toast::keep_out(ui.ctx(), ui.max_rect());
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 let top = ui.max_rect().top() - tokens::SP_12;
                 ui.painter().hline(
@@ -29824,8 +29826,15 @@ impl TanacodeApp {
             self.ime_composing = false;
             self.composing_in = None;
         }
+        // 日本語入力の出来事と同じフレームの Esc は、変換の取り消しに使われた物とみなす。ほかのアプリから戻ったときは、
+        // 変換が残っていても上で解除しているので、出来事で見分ける。
         let composing = self.ime_composing
-            || ui.input(|input| crate::shortcuts::ime_composing(false, &input.events));
+            || ui.input(|input| {
+                input
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, egui::Event::Ime(_)))
+            });
         self.escape = composer::EscapeOwner::of(ui.ctx(), self.last_focused, composing);
         self.draw_click_shield(ui.ctx());
         self.poll_translations();

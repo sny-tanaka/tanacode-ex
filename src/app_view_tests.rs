@@ -147,6 +147,45 @@ fn 日本語入力の変換を取り消す_esc_では作業を止めない() {
 }
 
 #[test]
+fn ほかのアプリから戻って残っていた変換を取り消す_esc_では作業を止めない() {
+    let (app, _dir) = busy_app();
+    let mut harness = harness(app);
+    let preedit = |text: &str| {
+        egui::Event::Ime(egui::ImeEvent::Preedit {
+            text: text.to_owned(),
+            active_range_chars: None,
+        })
+    };
+    harness.event(preedit("か"));
+    harness.run_steps(1);
+    assert!(harness.state().ime_composing);
+    // 非アクティブになると、変換の終わりが届かないことがあるので解除する。
+    harness.input_mut().focused = false;
+    harness.run_steps(2);
+    assert!(!harness.state().ime_composing);
+    harness.input_mut().focused = true;
+    harness.run_steps(1);
+    // 残っていた変換の取り消しと Esc が同じフレームに届く。
+    harness.input_mut().events.extend([
+        preedit(""),
+        egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]);
+    harness.run_steps(1);
+    assert!(!stopping(&harness));
+    harness.key_up(egui::Key::Escape);
+    harness.run_steps(1);
+    // 変換が無くなったあとの Esc では止まる。
+    press_escape(&mut harness);
+    assert!(stopping(&harness));
+}
+
+#[test]
 fn 変換中にフォーカスが外れたら_次の_esc_で止められる() {
     let (app, _dir) = busy_app();
     let mut harness = harness(app);
@@ -331,7 +370,7 @@ fn 見えていない行の鍵を作るのに_ツールの出力を全部は読�
             arguments: Default::default(),
             started_at: None,
             finished_at: None,
-            judge_allowed: None,
+            judged: None,
         }]);
         let start = std::time::Instant::now();
         let (key, _) = chat_item_key(
@@ -434,8 +473,8 @@ fn 内蔵ブラウザのページは_通知では縮み_トーストでは動か
     view_avoids_overlays(app);
 }
 
-#[test]
-fn pdf_のページは_通知では縮み_トーストでは動かない() {
+/// PDF のページを出している画面。
+fn pdf_app() -> (TanacodeApp, tempfile::TempDir) {
     use crate::pdf_view::tests as fake;
     fake::reset();
     let (mut app, dir) = app(true);
@@ -456,7 +495,54 @@ fn pdf_のページは_通知では縮み_トーストでは動かない() {
         std::thread::sleep(std::time::Duration::from_millis(10));
         waiting.run_steps(1);
     }
-    view_avoids_overlays(waiting.into_state());
+    (waiting.into_state(), dir)
+}
+
+#[test]
+fn pdf_のページは_通知では縮み_トーストでは動かない() {
+    let (app, _dir) = pdf_app();
+    view_avoids_overlays(app);
+}
+
+#[test]
+fn ビューの横へずらしたトーストは_左下の設定のボタンに重ならない() {
+    let (mut app, _dir) = pdf_app();
+    app.select_inbox();
+    let settings = app.l.t("settings");
+    let mut harness = harness(app);
+    // 左の一覧を一番広くする。
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let from = egui::pos2(SESSIONS_WIDTH.0, 500.0);
+    let to = egui::pos2(SESSIONS_WIDTH.2, 500.0);
+    for event in [
+        egui::Event::PointerMoved(from),
+        button(from, true),
+        egui::Event::PointerMoved(to),
+        button(to, false),
+    ] {
+        harness.event(event);
+        harness.run_steps(1);
+    }
+    harness
+        .state_mut()
+        .notify_error("保存できませんでした。".repeat(12));
+    harness.run_steps(6);
+    let settings = harness.get_by_label(&settings).rect();
+    let view = view_of(&harness).visible;
+    let toasts = harness.state().toasts.rects(&harness.ctx);
+    assert_eq!(toasts.len(), 1);
+    // 横は重なる位置にあり、縦によけている。
+    assert!(
+        toasts[0].x_range().intersects(settings.x_range()),
+        "{toasts:?} {settings:?}"
+    );
+    assert!(!toasts[0].intersects(settings), "{toasts:?} {settings:?}");
+    assert!(!toasts[0].intersects(view), "{toasts:?} {view:?}");
 }
 
 #[test]

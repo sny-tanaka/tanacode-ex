@@ -23,6 +23,8 @@
   "busy": "応答を生成しています…",
   "working": "作業中…",
   "ready": "準備完了",
+  "status_waiting": "確認待ち {n}",
+  "status_working": "作業中 {n}",
   "missing_model": "モデルが見つかりません。接続先を確認してください。",
   "choose_first": "先にワークスペースを選択してください。",
   "key_removed": "API キーを削除しました。",

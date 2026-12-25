@@ -23,6 +23,8 @@
   "busy": "Generating a response…",
   "working": "Working…",
   "ready": "Ready",
+  "status_waiting": "{n} waiting",
+  "status_working": "{n} working",
   "missing_model": "No models found. Check the provider connection.",
   "choose_first": "Choose a workspace first.",
   "key_removed": "API key removed.",

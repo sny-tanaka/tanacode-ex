@@ -16250,12 +16250,65 @@ impl TanacodeApp {
         }
     }
 
+    /// 見ている場所の、確認待ちと作業中のエージェントの数。チャンネルならそのメンバー、受信箱などなら全部のエージェント。
+    fn shown_activity(&self) -> (usize, usize) {
+        let members = match self.view {
+            View::Channel(index) => Some(&self.channels[index].members),
+            _ => None,
+        };
+        let states = (0..self.agents.len())
+            .filter(|&index| {
+                let agent = &self.agents[index];
+                !agent.archived && members.is_none_or(|members| members.contains(&agent.key))
+            })
+            .map(|index| self.agent_state(index));
+        states.fold((0, 0), |(waiting, working), state| match state {
+            list::Activity::Waiting | list::Activity::Browser => (waiting + 1, working),
+            list::Activity::Working | list::Activity::Stopping | list::Activity::Connecting => {
+                (waiting, working + 1)
+            }
+            list::Activity::Background(_) | list::Activity::Offline | list::Activity::Idle => {
+                (waiting, working)
+            }
+        })
+    }
+
     fn statusbar_row(&self, ui: &mut Ui, open_scm: &mut bool) {
         let agent = self.agent();
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = tokens::SP_8;
             let size = tokens::TextRole::Caption.size();
-            if let Some(key) = agent.waiting_key(WaitingPlace::StatusBar) {
+            let ready = |ui: &mut Ui| {
+                // 成功と失敗の知らせはトーストに出し、ここは今の状態（待機）だけにする。
+                status_ui::dot(ui, Dot::Idle);
+                ui.label(
+                    RichText::new(self.l.t("ready"))
+                        .size(size)
+                        .color(theme::TEXT_SECONDARY),
+                );
+            };
+            if !matches!(self.view, View::Agent(_)) {
+                let (waiting, working) = self.shown_activity();
+                if waiting > 0 {
+                    status_ui::dot(ui, Dot::Waiting);
+                    let text = self
+                        .l
+                        .t("status_waiting")
+                        .replace("{n}", &waiting.to_string());
+                    ui.label(RichText::new(text).size(size).color(theme::WARN));
+                }
+                if working > 0 {
+                    status_ui::spinner(ui, SpinnerSize::Small);
+                    let text = self
+                        .l
+                        .t("status_working")
+                        .replace("{n}", &working.to_string());
+                    fx::flow_text(ui, &text, size);
+                }
+                if waiting + working == 0 {
+                    ready(ui);
+                }
+            } else if let Some(key) = agent.waiting_key(WaitingPlace::StatusBar) {
                 if agent.waits_only_for_login() {
                     // ログインを待つときは、鍵のアイコンで「ログイン」と分かるようにする。
                     Icon::Key.show(ui, IconSize::Small, theme::WARN);
@@ -16277,13 +16330,7 @@ impl TanacodeApp {
                 };
                 fx::flow_text(ui, &text, size);
             } else {
-                // 成功と失敗の知らせはトーストに出し、ここは今の状態（待機）だけにする。
-                status_ui::dot(ui, Dot::Idle);
-                ui.label(
-                    RichText::new(self.l.t("ready"))
-                        .size(size)
-                        .color(theme::TEXT_SECONDARY),
-                );
+                ready(ui);
             }
             if let Some(name) = agent.workspace_name() {
                 ui.add_space(tokens::SP_12);
@@ -48800,6 +48847,23 @@ mod tests {
             channel.read = channel::ReadMarks::initial(&channel.posts, false, &[]);
         }
         master
+    }
+
+    #[test]
+    fn チャンネルを見ている間のステータスバーは_メンバー全員の状態を数える() {
+        let dir = workspace();
+        let mut app = ollama_app(dir.path());
+        app.invite_new_agent(0, None, None);
+        app.create_channel();
+        let other = app.agent_index(&app.channels[1].master).unwrap();
+        app.select_channel(0);
+        assert_eq!(app.shown_activity(), (0, 0));
+        app.agents[1].busy = true;
+        app.agents[other].busy = true;
+        assert_eq!(app.shown_activity(), (0, 1));
+        // 受信箱では、どのチャンネルのエージェントも数える。
+        app.select_inbox();
+        assert_eq!(app.shown_activity(), (0, 2));
     }
 
     #[test]

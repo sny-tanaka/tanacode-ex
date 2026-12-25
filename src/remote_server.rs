@@ -7704,14 +7704,22 @@ mod tests {
                 "playing": ["/media/m1", ["play", "play", "play", "pause", "load"]],
                 "touched": [0, 0, 1, 2, [false, false]],
                 "paused": ["/media/p1", 3, true],
-                "offline": [true, true, 2],
+                "offline": [true, true, 3],
                 "joined": ["/media/p2", 4, true, false],
                 "again": ["/media/m2", 5],
-                "failed": ["この端末では再生できない動画です。", true, 4, ["m1", "p2", "m2"]],
-                "late": [false, "", ["m1", "p2", "m2", "m3"]],
-                "closed": ["", ["play", "pause", "load"], ["m1", "p2", "m2", "m3", "m4"]],
+                "failed": ["この端末では再生できない動画です。", true, 5, ["m1", "p0", "p2", "m2"]],
+                "late": [false, "", ["m1", "p0", "p2", "m2", "m3"]],
+                "closed": ["", ["play", "pause", "load"], ["m1", "p0", "p2", "m2", "m3", "m4"]],
                 "file": [false, "#a=a1&f=%2Fx%2Fb.txt"],
             })
+        );
+    }
+
+    #[test]
+    fn スマホの動画は_再生を拒否されても_再生できない形式なら_2_回で開き直しをやめる() {
+        assert_eq!(
+            run_scene("video_refused"),
+            json!([2, 2, "この端末では再生できない動画です。", []])
         );
     }
 

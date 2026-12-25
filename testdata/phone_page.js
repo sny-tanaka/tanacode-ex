@@ -176,7 +176,11 @@ const Page = (() => {
     }
     setPointerCapture() {}
     // 動画。操作は played に残し、中身は読まない
-    play() { this.paused = false; (this.played ||= []).push('play'); return Promise.resolve(); }
+    play() {
+      if (Page.refusesPlay) { this.paused = true; return Promise.reject(new Error('NotAllowedError')); }
+      this.paused = false; (this.played ||= []).push('play');
+      return Promise.resolve();
+    }
     pause() { (this.played ||= []).push('pause'); }
     load() { (this.played ||= []).push('load'); }
     // ダイアログ
@@ -343,5 +347,5 @@ const Page = (() => {
   // 開く前の履歴（読み込み直したとき）
   const past = (list) => { entries.splice(0, entries.length, ...list); };
 
-  return { open, past, storage, keys, advance, accept, tell, calls, reply, tap, type, find, all, socket, sockets, asked, left, agree: true };
+  return { open, past, storage, keys, advance, accept, tell, calls, reply, tap, type, find, all, socket, sockets, asked, left, agree: true, refusesPlay: false };
 })();

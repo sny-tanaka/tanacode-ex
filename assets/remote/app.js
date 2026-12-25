@@ -4610,6 +4610,9 @@
   // ---- 動画を再生する ----
   // 中身は、Mac が発行した URL から、ブラウザが必要な所だけを読む（remote_media.rs）。押すまで何も頼まない。
   const MEDIA_TOUCH_MS = 10000;
+  // 一時停止中の失敗を、Mac が送るのをやめたため（60 秒受け取られないとき。remote_media.rs の STALL）とみなす、開いてからの時間。
+  // 再生できない動画は開いてすぐ失敗する
+  const MEDIA_IDLE_MS = 30000;
   function openVideo(path, name) {
     if (viewer) return;
     const agent = opened();
@@ -4618,6 +4621,7 @@
     let retried = -1;
     // 最後に操作を知らせた時刻（開いた時も含む）
     let touched = 0;
+    let openedAt = 0;
     // つながるのを待っている間の、続きの位置と、再生していたか
     let waiting = null;
     const cut = el('p', 'connection', M.disconnected);
@@ -4651,7 +4655,7 @@
       try {
         const made = await call('media_open', { agent, path });
         media = made.id;
-        touched = performance.now();
+        openedAt = touched = performance.now();
         // 待つ間に閉じた
         if (viewer !== frame) return release();
         video.src = made.url;
@@ -4677,10 +4681,10 @@
       release();
       const at = video.currentTime || 0;
       // 一時停止している間に Mac が送るのをやめた。続きを読むのは、再生を始めてから
-      if (video.paused) { start(at, false); return; }
+      if (video.paused && performance.now() - openedAt >= MEDIA_IDLE_MS) { start(at, false); return; }
       if (retried >= 0 && at - retried < 1) { say(M.video_failed); return; }
       retried = at;
-      start(at);
+      start(at, !video.paused);
     });
     // 再生・一時停止・シークは人の操作なので、使わない時間を数え直してもらう。再生が進むだけでは数えない
     for (const kind of ['play', 'pause', 'seeked']) {

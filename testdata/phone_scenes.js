@@ -364,6 +364,28 @@ const Scenes = (() => {
       seen.asked = Page.asked.length;
       return seen;
     },
+    // タップの効力が切れて再生を拒否され、しかも再生できない動画。1 度だけ開き直し、勝手に再生せず、文を出して止まる
+    async video_refused() {
+      const video = () => Page.find('.viewer-video');
+      const opens = () => Page.calls('media_open');
+      await start('#a=a1');
+      await talk('a1', { items: [{ kind: 'files', title: '', caption: '', files: [{ path: '/x/a.mp4', name: 'a.mp4', note: '', video: true }] }] });
+      Page.refusesPlay = true;
+      await press(Page.find('.file-open'));
+      const node = video();
+      let tried = 0;
+      for (; tried < 5 && video(); tried += 1) {
+        const call = opens()[tried];
+        if (!call) break;
+        await Page.reply(call, { id: `m${tried}`, url: `/media/m${tried}` });
+        // 2 回目からは拒否されない。開き直しが勝手に再生しないかを見る
+        Page.refusesPlay = false;
+        video().dispatchEvent(new Event('error'));
+        await Page.advance(10);
+      }
+      const note = Page.find('.viewer-note');
+      return [tried, opens().length, note && note.textContent, node.played || []];
+    },
     // 画像を開いたまま読み込み直した。画像のための履歴を戻し、会話を出す
     async picture_reloaded() {
       const at = '#a=a1';
@@ -433,8 +455,12 @@ const Scenes = (() => {
       seen.touched.push(touches(), Page.calls('media_touch').map(({ idle }) => idle));
       // 一時停止している間に Mac が送るのをやめた。再生は始めず、続きの位置だけを用意する
       video().paused = true;
-      await broke(3);
-      await Page.reply(Page.calls('media_open')[1], made('p1'));
+      // 長く止めておくと、同じ位置で何度も起きる
+      for (const [index, id] of [[1, 'p0'], [2, 'p1']]) {
+        for (let i = 0; i < 3; i += 1) { await Page.advance(20000); await Page.tell({ type: 'beat' }); }
+        await broke(3);
+        await Page.reply(Page.calls('media_open')[index], made(id));
+      }
       seen.paused = [video().src, video().currentTime, video().paused];
       video().paused = false;
       // Mac との接続も切れたら、つながるのを待って続きから開く
@@ -443,11 +469,11 @@ const Scenes = (() => {
       await broke(4);
       seen.offline = [Boolean(video()), line().textContent === M.disconnected, Page.calls('media_open').length];
       await Page.accept();
-      await Page.reply(Page.calls('media_open')[2], made('p2'));
+      await Page.reply(Page.calls('media_open')[3], made('p2'));
       seen.joined = [video().src, video().currentTime, line() === null, video().paused];
       // 途中で切れたら、続きから開き直す。同じ所でまた止まれば、再生できないと出す
       await broke(5);
-      await Page.reply(Page.calls('media_open')[3], made('m2'));
+      await Page.reply(Page.calls('media_open')[4], made('m2'));
       seen.again = [video().src, video().currentTime];
       await broke(5);
       seen.failed = [viewer().querySelector('.viewer-note').textContent, Boolean(viewer().querySelector('.viewer-keep').querySelector('.tool-button')), kinds()[0].length, kinds()[1].map(([, id]) => id)];
@@ -458,11 +484,11 @@ const Scenes = (() => {
       const node = video();
       window.history.back();
       await Page.advance(50);
-      await Page.reply(Page.calls('media_open')[4], made('m3'));
+      await Page.reply(Page.calls('media_open')[5], made('m3'));
       seen.late = [Boolean(viewer()), node.src, kinds()[1].map(([, id]) => id)];
       // 再生中に閉じる
       await press(Page.all('.file-open')[0]);
-      await Page.reply(Page.calls('media_open')[5], made('m4'));
+      await Page.reply(Page.calls('media_open')[6], made('m4'));
       const last = video();
       window.history.back();
       await Page.advance(50);

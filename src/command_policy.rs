@@ -100,6 +100,18 @@ const MAX_DEPTH: usize = 24;
 const MAX_NESTED: usize = 48;
 /// 文の途中で切り替えたブランチを覚える名前（変数の名前には来ない文字を使う）。
 const CURRENT_BRANCH: &str = "@branch";
+/// 外から取った物の保存先を覚えておく数の上限。
+const MAX_FETCHED: usize = 2_000;
+/// コマンドが外から取って置いたファイル。後のコマンドで動かすときに判定に回す。アプリの間だけ覚える。
+static FETCHED: std::sync::LazyLock<std::sync::Mutex<BTreeSet<PathBuf>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn fetched_files() -> std::sync::MutexGuard<'static, BTreeSet<PathBuf>> {
+    FETCHED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// 1 回に調べるパスの数の上限。
 const MAX_PATHS: usize = 10_000;
 /// 1 つのコマンドの、値の組み合わせの数と引数の数を掛けた物の上限。
@@ -269,8 +281,20 @@ struct Checker<'a> {
     kind: String,
     /// 外から取った物をファイルに書いたかもしれない。
     fetched: bool,
+    /// 外から取るコマンドを動かした数。
+    fetches: usize,
+    /// この文の中で書いたファイルとその中身（分からなければ `None`）。
+    written: BTreeMap<PathBuf, Option<String>>,
     /// 秘密らしい名前の変数を使った。
     secret_used: bool,
+    /// 秘密らしい値を入れた変数。
+    secret_vars: BTreeSet<String>,
+    /// ファイルの中身を読んで出すコマンドを動かした。
+    file_read: bool,
+    /// 今の文の語にファイルの中身を埋め込んだ。
+    file_embedded: bool,
+    /// ファイルの中身を入れた変数。
+    file_vars: BTreeSet<String>,
     /// 今の文は失敗しない（後ろの `&&` は必ず動く）。
     certain: bool,
     /// 今の文が失敗したときの状態（`cd` と、ブランチの切り替え）。
@@ -316,7 +340,13 @@ impl<'a> Checker<'a> {
             programs: BTreeSet::new(),
             kind: String::new(),
             fetched: false,
+            fetches: 0,
+            written: BTreeMap::new(),
             secret_used: false,
+            secret_vars: BTreeSet::new(),
+            file_read: false,
+            file_embedded: false,
+            file_vars: BTreeSet::new(),
             certain: false,
             failure: None,
             left: None,
@@ -368,6 +398,14 @@ impl<'a> Checker<'a> {
         {
             self.judge = Some(risk);
         }
+        // 中身で働きが決まる物は、同じ文だけを許す。
+        self.exact_only |= matches!(
+            risk,
+            CommandRisk::InlineCode
+                | CommandRisk::LocalCode
+                | CommandRisk::Downloaded
+                | CommandRisk::AllVariables
+        );
         if self.kind.is_empty() {
             self.exact_only = true;
         } else {
@@ -546,7 +584,7 @@ impl<'a> Checker<'a> {
                 self.branch_lost,
                 self.cwd_lost,
             ],
-            self.suspects.len() + self.removed.len(),
+            self.suspects.len() + self.removed.len() + self.written.len(),
         )
     }
 
@@ -561,7 +599,14 @@ impl<'a> Checker<'a> {
         for redirect in &node.redirects {
             input = self.redirect(state, redirect, input);
         }
+        let fetches = self.fetches;
         let out = self.kind_of_node(state, &node.kind, &input);
+        for redirect in &node.redirects {
+            if let Redirect::Write(word) = redirect {
+                let paths: Vec<String> = self.word(state, word).into_iter().flatten().collect();
+                self.note_written(state, &paths, out.text.clone(), self.fetches > fetches);
+            }
+        }
         // 書き出しは失敗しうる。制御の文は中の最後の文と成否が違うことがある。
         if !node.redirects.is_empty() || !matches!(node.kind, Kind::Simple { .. }) {
             self.certain = false;
@@ -644,9 +689,37 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// 書いたファイルの中身を覚える。`fetched` は外から取った物を書いたか。
+    fn note_written(
+        &mut self,
+        state: &State,
+        paths: &[String],
+        text: Option<String>,
+        fetched: bool,
+    ) {
+        for path in paths.iter().filter(|path| known(path)) {
+            for cwd in state.cwds.iter().flatten() {
+                let Some(path) = self.around.absolute(cwd, path) else {
+                    continue;
+                };
+                let path = self.resolved(&path);
+                if fetched {
+                    let mut files = fetched_files();
+                    if files.len() >= MAX_FETCHED {
+                        files.pop_first();
+                    }
+                    files.insert(path);
+                } else {
+                    self.written.insert(path, text.clone());
+                }
+            }
+        }
+    }
+
     fn redirect(&mut self, state: &State, redirect: &Redirect, input: Stream) -> Stream {
         match redirect {
             Redirect::Read(word) => {
+                self.file_read = true;
                 for path in self.word(state, word).into_iter().flatten() {
                     self.path(state, &path, Role::Read);
                 }
@@ -746,6 +819,10 @@ impl<'a> Checker<'a> {
                     vec![NUMBER.to_owned()]
                 }
                 Atom::Opaque => vec![UNKNOWN.to_string()],
+                Atom::Part(name) => {
+                    self.note_used(state, name);
+                    vec![UNKNOWN.to_string()]
+                }
                 Atom::Process(script) => {
                     self.embedded(state, script);
                     vec!["/dev/fd/9".to_owned()]
@@ -796,8 +873,11 @@ impl<'a> Checker<'a> {
         let kind = std::mem::take(&mut self.kind);
         let certain = self.certain;
         let used = self.secret_used;
+        let embedded = self.file_embedded;
+        let read = std::mem::take(&mut self.file_read);
         let mut inner = state.clone();
         let out = self.script(&mut inner, script, &Stream::default());
+        self.file_embedded = embedded | std::mem::replace(&mut self.file_read, read);
         self.branch_lost |= inner.vars.get(CURRENT_BRANCH) != state.vars.get(CURRENT_BRANCH);
         self.kind = kind;
         self.certain = certain;
@@ -805,7 +885,15 @@ impl<'a> Checker<'a> {
         out
     }
 
+    /// 値を使う変数が、秘密らしい物か、ファイルの中身を入れた物か。
+    fn note_used(&mut self, state: &State, name: &str) {
+        let inherited = !state.vars.contains_key(name) && crate::masking::secret_name(name);
+        self.secret_used |= inherited || self.secret_vars.contains(name);
+        self.file_embedded |= self.file_vars.contains(name);
+    }
+
     fn variable(&mut self, state: &State, name: &str) -> Vec<String> {
+        self.note_used(state, name);
         let unknown = || vec![UNKNOWN.to_string()];
         if let Some(values) = state.vars.get(name) {
             return values
@@ -827,10 +915,7 @@ impl<'a> Checker<'a> {
                     .collect()
             }),
             "RANDOM" | "SECONDS" | "LINENO" | "UID" | "PPID" => vec![NUMBER.to_owned()],
-            _ => {
-                self.secret_used |= crate::masking::secret_name(name);
-                unknown()
-            }
+            _ => unknown(),
         }
     }
 
@@ -883,6 +968,16 @@ impl<'a> Checker<'a> {
         values.iter().all(|value| known(value)).then_some(values)
     }
 
+    /// 今の文で使った値の出どころを、変数 `name` に引き継ぐ。
+    fn taint(&mut self, name: &str) {
+        if self.secret_used {
+            self.secret_vars.insert(name.to_owned());
+        }
+        if self.file_embedded {
+            self.file_vars.insert(name.to_owned());
+        }
+    }
+
     fn simple(
         &mut self,
         state: &mut State,
@@ -892,7 +987,10 @@ impl<'a> Checker<'a> {
     ) -> Stream {
         let Some((first, others)) = words.split_first() else {
             for (name, word) in assigns {
+                self.secret_used = false;
+                self.file_embedded = false;
                 let values = self.assigned(state, word);
+                self.taint(name);
                 self.set(state, name, values, false);
             }
             // 埋め込んだコマンドが失敗すると、代入の文も失敗する。
@@ -903,6 +1001,7 @@ impl<'a> Checker<'a> {
             return Stream::empty();
         };
         self.secret_used = false;
+        self.file_embedded = false;
         let mut combinations = self.word(state, first);
         let reads = combinations
             .first()
@@ -944,6 +1043,17 @@ impl<'a> Checker<'a> {
             combinations.truncate(1);
         }
         let secret = self.secret_used;
+        // `export X=$KEY` のように、組み込みのコマンドで決める変数。
+        for words in &combinations {
+            let declares = words.first().is_some_and(|name| {
+                ["export", "declare", "typeset", "local", "readonly"].contains(&name.as_str())
+            });
+            for (name, _) in words.iter().filter_map(|word| word.split_once('=')) {
+                if declares {
+                    self.taint(name);
+                }
+            }
+        }
         let original = state.clone();
         let mut start = state.clone();
         for name in &given {
@@ -1145,18 +1255,37 @@ impl<'a> Checker<'a> {
             .take(40)
             .map(|arg| arg.to_lowercase())
             .collect();
-        let hit = tables::IRREVERSIBLE.iter().find(|(program, sub, _)| {
-            *program == name
-                && (sub.is_empty()
-                    || plain
-                        .windows(sub.len())
-                        .any(|found| found.iter().zip(*sub).all(|(a, b)| a == b)))
-        });
-        if let Some((_, _, kind)) = hit {
+        let has = |sub: &[&str]| {
+            plain
+                .windows(sub.len())
+                .any(|found| found.iter().zip(sub).all(|(a, b)| a == b))
+        };
+        // `kubectl rollout status` は様子を見るだけ。
+        let looks =
+            name == "kubectl" && (has(&["rollout", "status"]) || has(&["rollout", "history"]));
+        let hit = tables::IRREVERSIBLE
+            .iter()
+            .find(|(program, sub, _)| *program == name && (sub.is_empty() || has(sub)))
+            .map(|(_, _, kind)| *kind)
+            .or_else(|| tables::deletes_cloud(name, &plain).then_some(Irreversible::DeleteData))
+            .or_else(|| {
+                // `docker buildx build --push`。
+                (["docker", "podman", "nerdctl", "buildah"].contains(&name)
+                    && args
+                        .iter()
+                        .any(|arg| arg == "--push" || arg == "--push=true"))
+                .then_some(Irreversible::Publish)
+            })
+            .or_else(|| {
+                (name == "fastlane" && !tables::harmless_lane(&plain))
+                    .then_some(Irreversible::Deploy)
+            })
+            .filter(|_| !looks);
+        if let Some(kind) = hit {
             if args.iter().any(|arg| REHEARSALS.contains(&arg.as_str())) {
                 self.ask_judge(CommandRisk::Unknown);
             } else {
-                self.ask_human(*kind);
+                self.ask_human(kind);
             }
         }
         // この Mac のファイルを S3 へ写す。
@@ -1245,6 +1374,10 @@ impl<'a> Checker<'a> {
     ) -> Stream {
         let name = reader.name;
         let split = reader.options.split(args);
+        // 数や照らした結果だけを出す物は、中身を出さない。
+        self.file_read = !readers::SUMMARIES.contains(&name)
+            && (self.file_read
+                || (matches!(reader.role, Role::Read | Role::Walk) && !split.rest.is_empty()));
         self.check_split(&split);
         let searches = readers::SEARCHERS.contains(&name) || name == "fgrep";
         let pattern_given =

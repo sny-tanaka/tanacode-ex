@@ -5911,6 +5911,8 @@ async fn auto_step(
     if detail.too_long() {
         return AutoStep::Refuse(Refuser::TooLong, String::new());
     }
+    // 待つ長さは、マスターと判定役のやり直しを合わせて数える。
+    let started = tokio::time::Instant::now();
     let by_master = match &env.master_answers {
         // マスター自身（とその子）の頼みはマスターに聞かず、判定役に回す（マスターにマスターを聞かない）。
         Some(answers) if env.master.is_none() => {
@@ -5920,7 +5922,7 @@ async fn auto_step(
     };
     let step = match by_master {
         Some(step) => step,
-        None => judge_step(env, detail, risk, origin).await,
+        None => judge_step(env, detail, risk, origin, started.elapsed()).await,
     };
     // 判定を待つ間に、人が別のカードで断っていたら、人の答えが勝つ。
     if matches!(step, AutoStep::Proceed) && human_denied(env, detail) {
@@ -5947,13 +5949,17 @@ fn note_judged(env: &AgentEnv, by: crate::store::JudgedBy, reason: &str) {
     }
 }
 
-/// 判定役に聞きます（チャンネルマスターが答えない物）。
+/// 判定役に聞きます（チャンネルマスターが答えない物）。先にマスターを待った長さ（`waited`）を、待つ長さから引きます。
 async fn judge_step(
     env: &AgentEnv,
     detail: &PermissionDetail,
     risk: crate::delegation::Risk,
     origin: &crate::judge::Origin,
+    waited: std::time::Duration,
 ) -> AutoStep {
+    let mut seat = env.judge.clone();
+    let left = crate::judge::JUDGE_TIMEOUT.saturating_sub(waited);
+    seat.timeout = seat.timeout.min(left);
     use crate::master_ask::{MasterNote, MasterVerdict};
     let folder = env
         .workspace
@@ -5969,7 +5975,7 @@ async fn judge_step(
         risk,
         origin,
     };
-    match crate::judge::judge(&env.judge, &material, &env.tx).await {
+    match crate::judge::judge(&seat, &material, &env.tx).await {
         Ok(MasterVerdict::Allow { reason }) => {
             note_judged(env, crate::store::JudgedBy::Judge, &reason);
             AutoStep::Proceed
@@ -6027,6 +6033,8 @@ async fn master_step(
             risk,
             origin: origin.clone(),
         },
+        // 答えが無いときに判定役がやり直す時間を残す。
+        answers.timeout / 2,
     )
     .await;
     match outcome {
@@ -6049,6 +6057,7 @@ async fn ask_master(
     env: &AgentEnv,
     answers: &MasterAnswers,
     subject: crate::master_ask::Subject,
+    timeout: std::time::Duration,
 ) -> crate::master_ask::Outcome {
     let material = crate::master_ask::AskMaterial {
         member: answers.member.clone(),
@@ -6068,7 +6077,7 @@ async fn ask_master(
                 desk: &answers.desk,
             },
             &material,
-            answers.timeout,
+            timeout,
         )
         .await
 }
@@ -6092,6 +6101,7 @@ async fn master_question(
             crate::master_ask::Subject::Question {
                 questions: questions.to_vec(),
             },
+            answers.timeout,
         ) => outcome,
         () = env.boundary.stopping() => return Err(None),
     };
@@ -6350,11 +6360,31 @@ async fn authorize_inner(
             return Ok(());
         }
     }
+    let judged = matches!(route, crate::delegation::Route::AskMaster(_));
+    let engine = || {
+        env.permissions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    };
+    // 同じ操作を何度も断ったら判定にも聞かない（人にも出さない）。
+    if judged && engine().refused_enough(&env.request, detail) {
+        return Err(ToolResult::error(STOP_REPEATING).into());
+    }
     // 安全の表で通るか、判定（チャンネルマスターか判定役）が答えれば、人には出さない。
     let master_note = match auto_step(env, detail, route, origin).await {
-        AutoStep::Proceed => return Ok(()),
+        AutoStep::Proceed => {
+            if judged {
+                engine().note_passed();
+            }
+            return Ok(());
+        }
         AutoStep::Refuse(by, reason) => {
-            return Err(ToolResult::error(by.refusal(&reason)).into());
+            let mut text = by.refusal(&reason);
+            if engine().note_refused(&env.request, detail) {
+                text.push('\n');
+                text.push_str(STOP_REPEATING);
+            }
+            return Err(ToolResult::error(text).into());
         }
         AutoStep::Human(note) => note,
     };
@@ -6371,6 +6401,9 @@ async fn authorize_inner(
     )
     .await
 }
+
+/// 断り続けたときにモデルに返す文。
+const STOP_REPEATING: &str = "この操作は何度も許可されていません（実行していません）。同じ目的の操作を繰り返さないでください。別の方法で進めるか、できた所までで作業を終えて、できなかったことと理由を報告してください。";
 
 /// 確認のカードを人に出し、答えを待ちます（`authorize_inner` が使う）。
 /// `skill_call` は、このカードを出したスキルの呼び出し（許されたら、画面がその呼び出しに 1 回だけの許しを結ぶ）。

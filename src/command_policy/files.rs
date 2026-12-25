@@ -135,7 +135,7 @@ impl Checker<'_> {
     }
 
     /// 今ある所までリンクを解いたパス（大文字と小文字を区別しないため小文字にする）。最後の名前がリンクなら解かない。
-    fn resolved(&self, path: &Path) -> PathBuf {
+    pub(super) fn resolved(&self, path: &Path) -> PathBuf {
         let path = lexical(path);
         let mut rest: Vec<std::ffi::OsString> = Vec::new();
         let mut at = path.as_path();
@@ -553,7 +553,8 @@ impl Checker<'_> {
             }
         }
         if let Some(target) = target.filter(|target| !remote(target)) {
-            self.destination(state, sources, &target);
+            self.destination(state, sources, &target, name == "rsync");
+            self.copy_written(state, sources, &target);
             if split.has("--delete") {
                 self.path(state, &target, Role::Delete);
             }
@@ -645,15 +646,33 @@ impl Checker<'_> {
         })
     }
 
-    /// 写す先。フォルダならその中に元と同じ名前でできる。
-    fn destination(&mut self, state: &State, sources: &[String], target: &str) {
+    /// この文の中で書いたファイルを写すか移したら、写した先も同じ中身とする。
+    fn copy_written(&mut self, state: &State, sources: &[String], target: &str) {
+        for source in sources {
+            let text = state.cwds.iter().flatten().find_map(|cwd| {
+                let path = self.around.absolute(cwd, source)?;
+                self.written.get(&self.resolved(&path)).cloned()
+            });
+            if let Some(text) = text {
+                let name = Path::new(source).file_name().and_then(|name| name.to_str());
+                let inside = format!("{}/{}", target.trim_end_matches('/'), name.unwrap_or("."));
+                self.note_written(state, &[target.to_owned(), inside], text, false);
+            }
+        }
+    }
+
+    /// 写す先。フォルダならその中に元と同じ名前でできる。`merges` なら今ある中身も書き換える（`rsync`）。
+    fn destination(&mut self, state: &State, sources: &[String], target: &str, merges: bool) {
         let is_folder = state.cwds.iter().flatten().any(|cwd| {
             self.around
                 .absolute(cwd, target)
                 .is_some_and(|path| path.is_dir())
         });
+        if !is_folder || merges {
+            self.path(state, target, Role::Write);
+        }
         if !is_folder {
-            return self.path(state, target, Role::Write);
+            return;
         }
         for source in sources {
             if self.is_over() {
@@ -1014,6 +1033,7 @@ impl Checker<'_> {
         if !scripts.iter().all(|script| harmless_sed(script)) {
             self.ask_judge(CommandRisk::InlineCode);
         }
+        self.file_read |= !files.is_empty() && !in_place;
         for file in &files {
             self.path(state, file, if in_place { Role::Write } else { Role::Read });
         }
@@ -1031,6 +1051,7 @@ impl Checker<'_> {
                 self.ask_judge(CommandRisk::InlineCode);
             }
             for file in files.iter().filter(|file| !file.contains('=')) {
+                self.file_read = true;
                 self.path(state, file, Role::Read);
             }
         }
@@ -1083,6 +1104,7 @@ impl Checker<'_> {
                 self.ask_judge(CommandRisk::InlineCode);
             }
             for file in files {
+                self.file_read = true;
                 self.path(state, file, Role::Read);
             }
         }

@@ -329,6 +329,18 @@ pub(super) const READERS: &[Reader] = &[
 
 /// 出力が、引数の下のファイルの名前の並びになるコマンド。
 pub(super) const LISTERS: [&str; 2] = ["ls", "fd"];
+/// ファイルの中身でなく、数や照らした結果だけを出すコマンド。
+pub(super) const SUMMARIES: [&str; 9] = [
+    "wc",
+    "md5",
+    "md5sum",
+    "shasum",
+    "sha1sum",
+    "sha256sum",
+    "cksum",
+    "file",
+    "cmp",
+];
 /// 名前だけを出すオプションを持つ検索のコマンド。
 pub(super) const SEARCHERS: [&str; 3] = ["rg", "grep", "egrep"];
 /// 名前だけを出すオプション。

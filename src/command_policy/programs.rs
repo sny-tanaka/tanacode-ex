@@ -1,9 +1,9 @@
 //! シェルの組み込み・ほかのコマンドを動かす物・パッケージの道具・通信のコマンド。
 
-use super::inline::harmless_python;
+use super::inline::{harmless_python, stays_local};
 use super::options::{Options, short};
-use super::tables::{self, Site, changes_programs, site, task_effect};
-use super::{Checker, ITEM, JOB, Role, State, Stream, known};
+use super::tables::{self, Site, changes_programs, runner_effect, site, task_effect};
+use super::{Checker, ITEM, JOB, Role, State, Stream, fetched_files, known};
 use crate::command_places::Spot;
 use crate::delegation::{CommandRisk, RiskyCommand};
 use crate::irreversible::Irreversible;
@@ -114,7 +114,7 @@ impl Checker<'_> {
                 if args.iter().any(|arg| crate::masking::secret_name(arg)) {
                     self.ask_human(Irreversible::ReadSecret);
                 } else if args.is_empty() {
-                    self.ask_judge(CommandRisk::Unknown);
+                    self.ask_judge(CommandRisk::AllVariables);
                 }
                 return Stream::data();
             }
@@ -138,6 +138,12 @@ impl Checker<'_> {
             "rm" | "rmdir" | "unlink" | "trash" => self.delete(state, name, args),
             "tee" => {
                 self.create(state, name, args);
+                let files: Vec<String> = args
+                    .iter()
+                    .filter(|arg| !arg.starts_with('-'))
+                    .cloned()
+                    .collect();
+                self.note_written(state, &files, stdin.text.clone(), self.fetches > 0);
                 return Stream {
                     text: None,
                     ..stdin.clone()
@@ -211,7 +217,7 @@ impl Checker<'_> {
         ];
         // 引数が無ければ全部の変数を出す。
         if args.is_empty() {
-            return self.ask_judge(CommandRisk::Unknown);
+            return self.ask_judge(CommandRisk::AllVariables);
         }
         for arg in args {
             if arg == "--" {
@@ -293,9 +299,31 @@ impl Checker<'_> {
             "cargo" => self.cargo(state, args),
             "go" => self.go(state, args),
             "gh" => self.github(state, args),
+            _ if tables::DATABASES.contains(&name) => self.database(state, args, stdin),
             _ => {
                 self.unknown(state, args);
             }
+        }
+    }
+
+    /// データベースにつなぐコマンド。
+    fn database(&mut self, state: &State, args: &[String], stdin: &Stream) {
+        self.unknown(state, args);
+        let written = args
+            .iter()
+            .map(String::as_str)
+            .chain(stdin.text.as_deref())
+            .any(tables::deletes_rows);
+        if written || args.first().is_some_and(|arg| arg == "rm") {
+            self.ask_human(Irreversible::DeleteData);
+        }
+        // ファイルに書いた文は見ていない。
+        let from_file = stdin.data
+            || args
+                .iter()
+                .any(|arg| arg.starts_with("-f") || arg.starts_with("--file"));
+        if from_file {
+            self.ask_judge(CommandRisk::UnsafeOption);
         }
     }
 
@@ -338,7 +366,7 @@ impl Checker<'_> {
         }
         // 引数が無ければ全部の変数を出す。
         if !named {
-            self.ask_judge(CommandRisk::Unknown);
+            self.ask_judge(CommandRisk::AllVariables);
         }
     }
 
@@ -425,7 +453,7 @@ impl Checker<'_> {
             at += 1;
         }
         // 全部の環境変数を出す。
-        self.ask_judge(CommandRisk::Unknown);
+        self.ask_judge(CommandRisk::AllVariables);
         Stream::data()
     }
 
@@ -538,9 +566,53 @@ impl Checker<'_> {
                 if changes_programs(variable, Some(value), true) {
                     self.ask_judge(CommandRisk::Environment);
                 }
-            } else if let Some(kind) = task_effect(arg) {
+            } else if let Some(kind) = runner_effect(arg) {
                 self.ask_human(kind);
+            } else if arg == "install" && ["make", "gmake", "ninja", "just", "task"].contains(&name)
+            {
+                // 作業フォルダの外に入れることが多い。
+                self.ask_judge(INSTALL);
             }
+        }
+    }
+
+    /// この文の中で書いたファイルを動かす前に、書いた中身を調べる。
+    fn written_program(&mut self, state: &State, file: &str, text: Option<&str>) {
+        let Some(text) = text else {
+            return self.ask_judge(CommandRisk::InlineCode);
+        };
+        let first = text.lines().next().unwrap_or_default();
+        let by = |names: &[&str]| {
+            first.starts_with("#!") && names.iter().any(|name| first.contains(name))
+        };
+        let extension = file.rsplit_once('.').map_or("", |(_, extension)| extension);
+        if extension == "py" || by(&["python"]) {
+            self.code(Some(text), true);
+        } else if [
+            "js", "mjs", "cjs", "ts", "mts", "tsx", "rb", "pl", "php", "swift",
+        ]
+        .contains(&extension)
+            || by(&["node", "deno", "bun", "ruby", "perl", "php"])
+        {
+            self.code(Some(text), false);
+        } else {
+            let mut inner = State {
+                vars: BTreeMap::new(),
+                cwds: state.cwds.clone(),
+            };
+            let certain = self.certain;
+            self.text(&mut inner, text, &Stream::data());
+            self.failure = None;
+            self.certain = certain;
+        }
+    }
+
+    /// 文に書いたプログラム。
+    fn code(&mut self, code: Option<&str>, python: bool) {
+        match code {
+            Some(code) if python && harmless_python(code) => {}
+            Some(code) if stays_local(code) => self.ask_judge(CommandRisk::LocalCode),
+            _ => self.ask_judge(CommandRisk::InlineCode),
         }
     }
 
@@ -558,12 +630,23 @@ impl Checker<'_> {
             None => return self.ask_judge(CommandRisk::OutsidePathArgument),
         };
         for cwd in cwds {
-            let spot = self
-                .around
-                .absolute(&cwd, file)
-                .and_then(|path| self.around.spot(&path));
+            let path = self.around.absolute(&cwd, file);
+            let spot = path.as_ref().and_then(|path| self.around.spot(path));
             if !matches!(spot, Some(Spot::Work(_) | Spot::Temp(_))) {
                 self.ask_judge(CommandRisk::OutsidePathArgument);
+            }
+            let Some(path) = path.map(|path| self.resolved(&path)) else {
+                continue;
+            };
+            // 前のコマンドで外から取った物。
+            let fetched = fetched_files().contains(&path);
+            if fetched {
+                self.ask_judge(CommandRisk::Downloaded);
+            }
+            // 調べる間は外しておく（自分自身を動かすスクリプトを、くり返し調べない）。
+            if let Some(text) = self.written.remove(&path) {
+                self.written_program(state, file, text.as_deref());
+                self.written.insert(path, text);
             }
         }
         if !args.iter().all(|arg| known(arg)) {
@@ -576,10 +659,12 @@ impl Checker<'_> {
             .iter()
             .filter(|arg| !arg.starts_with('-') && !arg.contains('/'))
             .take(if runner { args.len() } else { 1 });
-        for text in std::iter::once(name).chain(tasks.map(String::as_str)) {
-            if let Some(kind) = task_effect(text) {
-                self.ask_human(kind);
-            }
+        if let Some(kind) = task_effect(name) {
+            self.ask_human(kind);
+        }
+        let effect = if runner { runner_effect } else { task_effect };
+        if let Some(kind) = tasks.filter_map(|task| effect(task)).next() {
+            self.ask_human(kind);
         }
         self.outside_args(state, args);
         self.tail(state, args);
@@ -605,9 +690,7 @@ impl Checker<'_> {
             Some(file) => return self.run_file(state, file, rest),
         };
         self.kind = "python -c".to_owned();
-        if !code.is_some_and(|code| harmless_python(code)) {
-            self.ask_judge(CommandRisk::InlineCode);
-        }
+        self.code(code.map(String::as_str), true);
     }
 
     fn python_module(&mut self, state: &mut State, args: &[String], stdin: &Stream) {
@@ -675,6 +758,9 @@ impl Checker<'_> {
                 Some(file) if !file.contains("://") => self.run_file(state, file, &[]),
                 _ => self.ask_judge(CommandRisk::Unknown),
             },
+            ("node", "-e" | "-p" | "-pe" | "--eval" | "--print") => {
+                self.code(rest.first().map(String::as_str), false);
+            }
             (_, option) if option.starts_with('-') || name == "osascript" => {
                 self.ask_judge(CommandRisk::InlineCode);
             }
@@ -775,21 +861,33 @@ impl Checker<'_> {
                 && !arg.starts_with("--workspace=")
                 && !arg.starts_with("--filter=")
         });
-        // `npm run -- deploy` のタスクは `--` の後ろにある。
-        if matches!(plain.as_slice(), ["run" | "run-script"])
-            && let Some(kind) = args
-                .iter()
-                .skip(own.len())
-                .find(|arg| !arg.starts_with('-'))
-                .and_then(|task| task_effect(task))
-        {
-            self.ask_human(kind);
-        }
-        match plain.as_slice() {
-            ["run" | "run-script", task, ..] => {
-                if let Some(kind) = task_effect(task) {
+        // `npm run -- deploy` のタスクは `--` の後ろにあり、`npm run cdk deploy` ではタスクの後ろの引数が働きを決める。
+        let all: Vec<String> = plain
+            .iter()
+            .map(|word| (*word).to_owned())
+            .chain(
+                args.iter()
+                    .skip(own.len())
+                    .filter(|arg| *arg != "--")
+                    .cloned(),
+            )
+            .collect();
+        let runs = usize::from(matches!(plain.first(), Some(&("run" | "run-script"))));
+        if let Some((task, rest)) = all.get(runs..).and_then(<[String]>::split_first) {
+            if runs == 1
+                && let Some(kind) = runner_effect(task)
+            {
+                self.ask_human(kind);
+            }
+            if runs == 1 || name != "npm" {
+                self.irreversible(task, rest);
+                if let Some(kind) = tables::argument_effect(task, rest) {
                     self.ask_human(kind);
                 }
+            }
+        }
+        match plain.as_slice() {
+            ["run" | "run-script", _, ..] => {
                 if own.iter().any(|arg| arg.starts_with("--script-shell")) {
                     self.ask_judge(CommandRisk::UnsafeOption);
                 }
@@ -1045,8 +1143,29 @@ impl Checker<'_> {
         if plain.first() == Some(&"auth") && shows {
             self.ask_human(Irreversible::ReadSecret);
         }
-        if !reading {
-            self.ask_judge(NETWORK);
+        match plain.as_slice() {
+            _ if reading => {}
+            // 共有のブランチに取り込む。
+            ["pr", "merge", ..] => {
+                self.ask_judge(CommandRisk::Known(RiskyCommand::GitPush));
+            }
+            ["issue", "delete" | "transfer", ..] => self.ask_judge(NETWORK),
+            ["pr" | "issue" | "label", ..] | ["run", "rerun" | "cancel", ..] => {
+                self.ask_judge(CommandRisk::Known(RiskyCommand::GitHub));
+            }
+            _ => self.ask_judge(NETWORK),
+        }
+        // コードを公開するか、新しい場所へ送る。
+        let sends = args
+            .iter()
+            .any(|arg| ["--public", "--push", "--visibility=public"].contains(&arg.as_str()));
+        if matches!(plain.as_slice(), ["repo", "create", ..]) && sends {
+            self.ask_human(Irreversible::Publish);
+        }
+        if let ["workflow", "run", rest @ ..] = plain.as_slice()
+            && let Some(kind) = rest.iter().find_map(|name| task_effect(name))
+        {
+            self.ask_human(kind);
         }
         // 本文に使うファイルは外から読めるようになる。
         for (at, arg) in args.iter().enumerate() {
@@ -1114,6 +1233,8 @@ impl Checker<'_> {
         if name != "ssh" {
             return;
         }
+        // つないだ先で何でも動かせるので、「このセッションで許可」は同じ文だけに効かせる。
+        self.exact_only = true;
         // つないだ先で動くコマンド。
         let command = args
             .iter()
@@ -1156,17 +1277,33 @@ impl Checker<'_> {
             .map(|url| site(url))
             .collect();
         let local = !sites.is_empty() && sites.iter().all(|site| *site == Site::Local);
+        // 「このセッションで許可」は同じ相手だけに効かせる。
+        if let [url] = split.rest.as_slice()
+            && let Some(host) = host_of(url)
+        {
+            self.kind = format!("{name} {host}");
+        }
+        self.fetches += usize::from(!local);
         if sites.contains(&Site::Unclear) {
             self.ask_judge(NETWORK);
         }
         saves |= split.has("--remote-name") || (!curl && split.value(&["-O"]).is_none());
         if saves {
             self.path(state, ITEM, Role::Write);
+            let names: Vec<String> = split
+                .rest
+                .iter()
+                .filter_map(|url| url.split(['?', '#']).next()?.rsplit('/').next())
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .collect();
+            self.note_written(state, &names, None, !local);
         }
         for (option, value) in &split.values {
             match option.as_str() {
                 "-o" | "--output" | "--output-document" | "-O" if value != "-" => {
                     saves = true;
+                    self.note_written(state, std::slice::from_ref(value), None, !local);
                     // curl の `#1` は URL の一部に置き換わる。
                     if curl && value.contains('#') {
                         self.ask_judge(CommandRisk::UnsafeOption);
@@ -1191,8 +1328,19 @@ impl Checker<'_> {
                 "-d" | "--data" | "--data-binary" | "--data-ascii" | "--json" => {
                     self.body(state, value.strip_prefix('@'), local, stdin);
                 }
-                "-F" | "--form" | "--data-urlencode" => {
-                    let file = value.split_once(['@', '<']).map(|(_, file)| file);
+                "-F" | "--form" => {
+                    // `名前=@ファイル` と `名前=<ファイル`。
+                    let file = value
+                        .split_once('=')
+                        .and_then(|(_, content)| content.strip_prefix(['@', '<']));
+                    self.body(state, file, local, stdin);
+                }
+                "--data-urlencode" => {
+                    // `@ファイル` と `名前@ファイル`。`=` の後ろの `@` は文字。
+                    let file = value
+                        .split_once('@')
+                        .filter(|(head, _)| !head.contains('='))
+                        .map(|(_, file)| file);
                     self.body(state, file, local, stdin);
                 }
                 "--data-raw" | "--form-string" | "--post-data" | "--body-data" => {
@@ -1230,6 +1378,10 @@ impl Checker<'_> {
         }
         if !local {
             self.ask_judge(NETWORK);
+            // `-d "$(cat ファイル)"` もファイルの中身を送る。
+            if self.file_embedded {
+                self.ask_human(Irreversible::SendFile);
+            }
         }
     }
 
@@ -1317,6 +1469,19 @@ const WGET: Options = Options {
     ],
     ..short("qSncN", "OPTtU")
 };
+
+/// URL の相手の名前。
+fn host_of(url: &str) -> Option<String> {
+    let text = if url.contains("://") {
+        url.to_owned()
+    } else {
+        format!("http://{url}")
+    };
+    reqwest::Url::parse(&text)
+        .ok()?
+        .host_str()
+        .map(str::to_owned)
+}
 
 /// `echo` と `printf` の出力。
 fn printed(name: &str, args: &[String]) -> Stream {

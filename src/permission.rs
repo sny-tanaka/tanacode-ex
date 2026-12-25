@@ -393,6 +393,24 @@ pub(crate) enum Decision {
     Ask,
 }
 
+/// AI の判定が断った操作の控え。人の新しい依頼が来たら数え直します。
+#[derive(Default)]
+struct Refused {
+    /// 今の依頼。
+    request: String,
+    /// 操作と断った回数。
+    details: Vec<(PermissionDetail, usize)>,
+    /// 通さないまま断り続けた回数（操作が違っても数える）。
+    in_a_row: usize,
+}
+
+/// 同じ操作をこの回数だけ断ったら、判定に聞かずに断る。
+const MAX_SAME_REFUSALS: usize = 3;
+/// 操作が違っても、この回数だけ続けて断ったら、作業を終えて報告するよう伝える。
+const MAX_REFUSALS_IN_A_ROW: usize = 6;
+/// 控えておく操作の数の上限。
+const MAX_REFUSED: usize = 100;
+
 /// このセッションで「今後は聞かない」とした物 1 つ（`PermissionEngine::remembered`）。同じ種類の操作に効く。取り消せない
 /// 操作（`irreversible`）には効かない（`runtime` が許しを見る前に人に回す）。
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -552,6 +570,8 @@ impl Remembered {
 pub(crate) struct PermissionEngine {
     /// このセッションで「今後は聞かない」とした物。
     session: std::collections::BTreeSet<Remembered>,
+    /// AI の判定が続けて断った操作。
+    refused: Refused,
     /// 設定で「常に許可」にしたツール（`tool_id` の形）。セッションによらず通します。
     standing: std::collections::BTreeSet<String>,
     /// 確認で許された、1 回だけ使える許可（中身と、許した時刻）。
@@ -827,6 +847,51 @@ impl PermissionEngine {
         self.session.iter().any(|item| item.covers(detail))
     }
 
+    /// 依頼 `request` の間に同じ操作を断りすぎて、もう判定に聞かないか。
+    pub(crate) fn refused_enough(&self, request: &str, detail: &PermissionDetail) -> bool {
+        self.refused.request == request
+            && self
+                .refused
+                .details
+                .iter()
+                .any(|(known, count)| known == detail && *count >= MAX_SAME_REFUSALS)
+    }
+
+    /// AI の判定が断ったことを数え、断り続けているか（繰り返さずに終えるよう伝えるか）を返します。
+    pub(crate) fn note_refused(&mut self, request: &str, detail: &PermissionDetail) -> bool {
+        if self.refused.request != request {
+            self.refused = Refused {
+                request: request.to_owned(),
+                ..Refused::default()
+            };
+        }
+        let refused = &mut self.refused;
+        refused.in_a_row += 1;
+        let same = match refused
+            .details
+            .iter_mut()
+            .find(|(known, _)| known == detail)
+        {
+            Some((_, count)) => {
+                *count += 1;
+                *count
+            }
+            None => {
+                if refused.details.len() >= MAX_REFUSED {
+                    refused.details.remove(0);
+                }
+                refused.details.push((detail.clone(), 1));
+                1
+            }
+        };
+        same >= MAX_SAME_REFUSALS || refused.in_a_row >= MAX_REFUSALS_IN_A_ROW
+    }
+
+    /// AI の判定が通したので、続けて断った数を数え直します。
+    pub(crate) fn note_passed(&mut self) {
+        self.refused.in_a_row = 0;
+    }
+
     /// 判定が必要だったコマンドの種類が、どれもこのセッションで許した物か。
     pub(crate) fn allows_kinds(&self, kinds: &std::collections::BTreeSet<String>) -> bool {
         !kinds.is_empty()
@@ -874,6 +939,28 @@ impl PermissionEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 断り続けた操作は判定に聞くのをやめ_新しい依頼で数え直す() {
+        let mut engine = PermissionEngine::new();
+        let detail = command("docker build .");
+        for _ in 0..2 {
+            assert!(!engine.note_refused("依頼", &detail));
+            assert!(!engine.refused_enough("依頼", &detail));
+        }
+        assert!(engine.note_refused("依頼", &detail));
+        assert!(engine.refused_enough("依頼", &detail));
+        assert!(!engine.refused_enough("依頼", &command("docker build x")));
+        assert!(!engine.refused_enough("次の依頼", &detail));
+        // 操作が違っても続けて断れば伝える。1 つでも通れば数え直す。
+        assert!(!engine.note_refused("次の依頼", &detail));
+        for at in 0..4 {
+            assert!(!engine.note_refused("次の依頼", &command(&format!("x {at}"))));
+        }
+        assert!(engine.note_refused("次の依頼", &command("y")));
+        engine.note_passed();
+        assert!(!engine.note_refused("次の依頼", &command("z")));
+    }
 
     fn command(text: &str) -> PermissionDetail {
         PermissionDetail::Command {

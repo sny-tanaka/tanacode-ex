@@ -17,7 +17,7 @@ use crate::master_ask::MasterVerdict;
 use crate::permission::PermissionDetail;
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
-/// 判定の 1 回の答えを待つ長さ（チャンネルマスターの答えを待つ長さと同じ）。
+/// 判定の答えを待つ長さ（やり直しを含む。チャンネルマスターが先に答えを待たせた分は `runtime` が引く）。
 pub(crate) const JUDGE_TIMEOUT: Duration = crate::master_ask::ASK_TIMEOUT;
 /// 答えを使えないときに聞く回数（やり直しは 1 回）。
 const ATTEMPTS: usize = 2;
@@ -325,8 +325,6 @@ pub(crate) enum JudgeFailure {
     TimedOut,
     /// 答えが決まった JSON の形でなかった。
     Malformed,
-    /// その接続では 1 回きりの依頼ができない。
-    Unsupported,
     /// 判定に使うモデルが無い。
     NoModel,
 }
@@ -343,8 +341,6 @@ pub(crate) enum JudgeNote {
 /// 1 回きりの依頼の失敗（`provider::judge_once`）。
 #[derive(Debug)]
 pub(crate) enum OneShotError {
-    /// その接続では 1 回きりの依頼ができない。
-    Unsupported,
     /// 依頼が失敗した。
     Failed(anyhow::Error),
 }
@@ -556,13 +552,13 @@ async fn ask(
     };
     let _server = asker.prepare(tx).await.map_err(unreachable)?;
     let mut last = JudgeNote::Failed(JudgeFailure::Malformed);
-    for _ in 0..ATTEMPTS {
-        last = match tokio::time::timeout(seat.timeout, asker.ask(system, text)).await {
+    // 待つ長さはやり直しを含めた全体で数える。1 回目が答えなければ、残りの時間でやり直す。
+    let deadline = tokio::time::Instant::now() + seat.timeout;
+    for attempt in 0..ATTEMPTS {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let wait = left / u32::try_from(ATTEMPTS - attempt).unwrap_or(1);
+        last = match tokio::time::timeout(wait, asker.ask(system, text)).await {
             Err(_) => JudgeNote::Failed(JudgeFailure::TimedOut),
-            // やり直しても同じ。
-            Ok(Err(OneShotError::Unsupported)) => {
-                return Err(JudgeNote::Failed(JudgeFailure::Unsupported));
-            }
             Ok(Err(OneShotError::Failed(error))) => unreachable(error),
             Ok(Ok(answer)) => match parse_answer(&answer) {
                 Some(verdict) => return Ok(verdict),
@@ -926,10 +922,6 @@ pub(crate) mod tests {
             failed(JudgeFailure::Malformed)
         );
         assert_eq!(
-            ask(FakeJudge::with(|| Err(OneShotError::Unsupported)).seat()).await,
-            failed(JudgeFailure::Unsupported)
-        );
-        assert_eq!(
             ask(FakeJudge::with(|| Err(OneShotError::Failed(anyhow::anyhow!("HTTP 401")))).seat())
                 .await,
             Err(JudgeNote::Unreachable {
@@ -975,10 +967,20 @@ pub(crate) mod tests {
         let broken = FakeJudge::answering("ok");
         assert!(judge(&broken.seat(), &material, &tx).await.is_err());
         assert_eq!(broken.asked(), 2);
-        // できない接続には聞き直さない。
-        let unsupported = FakeJudge::with(|| Err(OneShotError::Unsupported));
-        assert!(judge(&unsupported.seat(), &material, &tx).await.is_err());
-        assert_eq!(unsupported.asked(), 1);
+    }
+
+    /// 時刻を止めて動かすので、本当には待たない。
+    #[tokio::test(start_paused = true)]
+    async fn 答えが無いときはやり直しを含めて決めた長さで終わる() {
+        let (tx, _rx) = crate::wake::channel();
+        let seat = JudgeSeat {
+            asker: Some(Arc::new(Silent)),
+            timeout: JUDGE_TIMEOUT,
+        };
+        let started = tokio::time::Instant::now();
+        let answer = judge(&seat, &material(&push(), "t", &Origin::Agent), &tx).await;
+        assert_eq!(answer, Err(JudgeNote::Failed(JudgeFailure::TimedOut)));
+        assert!(started.elapsed() <= JUDGE_TIMEOUT + Duration::from_secs(1));
     }
 
     #[tokio::test]

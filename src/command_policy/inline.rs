@@ -270,6 +270,77 @@ pub(super) fn harmless_python(code: &str) -> bool {
     })
 }
 
+/// 埋め込んだプログラムが、計算と今のフォルダの下のファイルの読み書きだけに見えるか。ほかのコマンド・通信・環境変数に
+/// 届く名前と、外を指すパスがあれば偽です。安全とはみなさず、判定できなかったときの扱いを分けるのに使います。
+pub(super) fn stays_local(code: &str) -> bool {
+    const REFUSED: &[&str] = &[
+        "subprocess",
+        "system",
+        "popen",
+        "Popen",
+        "child_process",
+        "eval",
+        "compile",
+        "importlib",
+        "import_module",
+        "getattr",
+        "globals",
+        "builtins",
+        "socket",
+        "socketserver",
+        "requests",
+        "urllib",
+        "http",
+        "https",
+        "net",
+        "fetch",
+        "axios",
+        "httpx",
+        "aiohttp",
+        "ftplib",
+        "smtplib",
+        "paramiko",
+        "boto3",
+        "ssl",
+        "ctypes",
+        "pty",
+        "rmtree",
+        "rmSync",
+        "environ",
+        "getenv",
+        "env",
+        "home",
+        "expanduser",
+        "homedir",
+        "HOME",
+        "Function",
+        "chr",
+        "fromCharCode",
+        "base64",
+        "b64decode",
+        "decode",
+        "fromhex",
+    ];
+    if too_long(code) || code.contains(UNKNOWN) || hides_letters(code) || code.contains("../") {
+        return false;
+    }
+    let mut words = code.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+    if words.any(|word| {
+        ["__", "exec", "spawn", "posix_spawn"]
+            .iter()
+            .any(|start| word.starts_with(start))
+            || REFUSED.contains(&word)
+    }) {
+        return false;
+    }
+    // 外のパスで始まる文字列。
+    let chars: Vec<char> = code.chars().collect();
+    let outward = chars
+        .windows(2)
+        .any(|pair| matches!(pair[0], '"' | '\'' | '`') && matches!(pair[1], '/' | '~'));
+    !outward && !code.contains("'..'") && !code.contains("\"..\"")
+}
+
 /// 文字の番号で書いた文字（`\x5f`）か、行をまたぐ `\` があるか。名前の検査から隠れる。
 fn hides_letters(code: &str) -> bool {
     let mut chars = code.chars();
@@ -344,6 +415,30 @@ mod tests {
             "# \"\nBEGIN{print \"x\" | \"sh\"}",
         ] {
             assert!(!harmless_awk(program), "{program}");
+        }
+    }
+
+    #[test]
+    fn 今のフォルダの下の読み書きだけのプログラムを見分ける() {
+        for code in [
+            "import json\nd = json.load(open('a.json'))\nopen('b.json', 'w').write(json.dumps(d))",
+            "from pathlib import Path\nPath('src/a.rs').write_text('x')",
+            "const fs = require('fs'); fs.writeFileSync('a.txt', 'x')",
+        ] {
+            assert!(stays_local(code), "{code}");
+        }
+        for code in [
+            "import subprocess; subprocess.run(['ls'])",
+            "import os; os.system('ls')",
+            "open('/etc/hosts')",
+            "open('~/x')",
+            "open('../x', 'w')",
+            "import os; print(os.environ)",
+            "require('child_process')",
+            "import urllib.request",
+            "import os; os.execv('x', [])",
+        ] {
+            assert!(!stays_local(code), "{code}");
         }
     }
 

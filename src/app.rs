@@ -35292,7 +35292,6 @@ fn master_note_text(note: &crate::master_ask::MasterNote, l: &L10n) -> String {
             .t(match failure {
                 JudgeFailure::TimedOut => "judge_note_timed_out",
                 JudgeFailure::Malformed => "judge_note_malformed",
-                JudgeFailure::Unsupported => "judge_note_unsupported",
                 JudgeFailure::NoModel => "judge_note_no_model",
             })
             // 待つ長さの正本は `judge::JUDGE_TIMEOUT`。

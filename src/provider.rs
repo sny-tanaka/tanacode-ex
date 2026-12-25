@@ -1516,7 +1516,7 @@ pub(crate) async fn stream(
 /// - API の接続（Ollama・OpenAI・Gemini・OpenAI 互換）: 利用者の発言 1 つだけの頼みを、ツールも各社の側で動くツール
 ///   （Web 検索・画像の生成）も渡さずに送る（ふだんの `stream` と同じアダプター。流れる字は画面に出さない）。
 /// - Claude Code: 内蔵のツールも MCP も切った `claude -p` を 1 回動かす（`claude_code::judge_once`）。
-/// - Codex: CLI の内蔵のシェルを切れず「ツールを渡さない」依頼にならないので、できない（`Unsupported`。人に回る）。
+/// - Codex: 内蔵のツールを切り、読み取り専用で MCP もつながない `codex exec` を 1 回動かす（`codex::judge_once`）。
 ///
 /// 待つ長さは呼ぶ側（`judge::JUDGE_TIMEOUT`）が決めます（手放すと CLI も止まる）。
 pub(crate) async fn judge_once(
@@ -1555,7 +1555,9 @@ pub(crate) async fn judge_once(
         ProviderKind::Claude => claude_code::judge_once(connection, model, system, user)
             .await
             .map_err(OneShotError::Failed),
-        ProviderKind::Codex => Err(OneShotError::Unsupported),
+        ProviderKind::Codex => codex::judge_once(connection, model, system, user)
+            .await
+            .map_err(OneShotError::Failed),
     }
 }
 
@@ -1992,15 +1994,6 @@ mod tests {
                 {"role": "user", "content": "REQUEST"},
             ])
         );
-    }
-
-    #[tokio::test]
-    async fn codex_の接続は_1_回きりの依頼ができない() {
-        let connection = Connection::of_kind(ProviderKind::Codex);
-        assert!(matches!(
-            judge_once(&connection, "gpt-5", "S", "U").await,
-            Err(crate::judge::OneShotError::Unsupported)
-        ));
     }
 
     #[test]

@@ -302,7 +302,7 @@ pub(super) async fn run(connection: &Connection, model: &str, run: OwnLoop<'_>) 
         cli: &cli,
         model,
         workspace,
-        server: &server,
+        server: Some(&server),
         instructions: &developer_instructions(system),
         label,
         // 親の会話だけを CLI に残す。子エージェントの会話は残さない。
@@ -533,11 +533,46 @@ fn toml_string(text: &str) -> String {
     serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_owned())
 }
 
+/// 会話もツールも持たない 1 回きりの依頼（`provider::judge_once`）。`codex exec` を、内蔵のツールを切り、サンドボックスを
+/// 読み取り専用、確認なし（求めたら失敗）にして、MCP を 1 つもつながずに動かします。シェルと画像を見るツールが無いので
+/// この Mac のファイルは読めません。会話は残さず、一時フォルダで動かしてリポジトリの指示（AGENTS.md）を混ぜません。
+pub(super) async fn judge_once(
+    connection: &Connection,
+    model: &str,
+    system: &str,
+    user: &str,
+) -> Result<String> {
+    let cli = resolve(connection).await?;
+    let files = PrivateDir::create()?;
+    let handover = Handover::default();
+    let job = Job {
+        cli: &cli,
+        model,
+        workspace: &files.path,
+        server: None,
+        instructions: system,
+        label: "",
+        persist: false,
+        images: &[],
+        web_search: false,
+        effort: connection.effort.as_deref(),
+        handover: &handover,
+    };
+    // 流れる文字は画面に出さない。
+    let (tx, _) = crate::wake::channel();
+    let mut history = Vec::new();
+    job.attempt(user, None, &mut history, (&tx, &Seen::default()), None)
+        .await
+        .map(|done| done.answer)
+        .map_err(|failure| failure.error)
+}
+
 struct Job<'a> {
     cli: &'a Path,
     model: &'a str,
     workspace: &'a Path,
-    server: &'a mcp_server::McpServer,
+    /// tanacode-ex のツールを渡すサーバー。判定の依頼では渡さない。
+    server: Option<&'a mcp_server::McpServer>,
     instructions: &'a str,
     label: &'a str,
     persist: bool,
@@ -582,27 +617,33 @@ impl Job<'_> {
             // 確認は CLI では出さない（出しても答える人がいない）。tanacode-ex のツールの確認は Permission Engine が行う。
             ("approval_policy".to_owned(), toml_string("never")),
             (
-                format!("mcp_servers.{server}.url"),
-                toml_string(&self.server.url),
-            ),
-            (
-                format!("mcp_servers.{server}.bearer_token_env_var"),
-                toml_string(TOKEN_ENV),
-            ),
-            (
-                format!("mcp_servers.{server}.default_tools_approval_mode"),
-                toml_string("approve"),
-            ),
-            (
-                format!("mcp_servers.{server}.tool_timeout_sec"),
-                TOOL_TIMEOUT_SECS.to_string(),
-            ),
-            (format!("mcp_servers.{server}.required"), "true".to_owned()),
-            (
                 "developer_instructions".to_owned(),
                 toml_string(self.instructions),
             ),
         ];
+        match self.server {
+            Some(running) => config.extend([
+                (
+                    format!("mcp_servers.{server}.url"),
+                    toml_string(&running.url),
+                ),
+                (
+                    format!("mcp_servers.{server}.bearer_token_env_var"),
+                    toml_string(TOKEN_ENV),
+                ),
+                (
+                    format!("mcp_servers.{server}.default_tools_approval_mode"),
+                    toml_string("approve"),
+                ),
+                (
+                    format!("mcp_servers.{server}.tool_timeout_sec"),
+                    TOOL_TIMEOUT_SECS.to_string(),
+                ),
+                (format!("mcp_servers.{server}.required"), "true".to_owned()),
+            ]),
+            // 判定にユーザーの AGENTS.md の指示を混ぜない。
+            None => config.push(("project_doc_max_bytes".to_owned(), "0".to_owned())),
+        }
         if !self.web_search {
             config.push(("web_search".to_owned(), toml_string("disabled")));
         }
@@ -636,7 +677,7 @@ impl Job<'_> {
         let mut command = base_command(self.cli);
         command
             .args(self.args(resume))
-            .env(TOKEN_ENV, &self.server.token)
+            .envs(self.server.map(|server| (TOKEN_ENV, &server.token)))
             .current_dir(self.workspace)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1553,7 +1594,7 @@ mod tests {
             cli: Path::new("/bin/codex"),
             model: "gpt-x",
             workspace: Path::new("/tmp"),
-            server: &server,
+            server: Some(&server),
             instructions: "line1\n\"quoted\"",
             label: "Codex · gpt-x",
             persist: false,
@@ -1589,6 +1630,60 @@ mod tests {
         assert_eq!(&resumed[..2], ["exec", "resume"]);
         assert_eq!(&resumed[resumed.len() - 2..], ["thread-1", "-"]);
         assert!(!resumed.contains(&"--ephemeral".to_owned()));
+    }
+
+    /// CLI のふりをするスクリプトで、判定の依頼がツールも MCP も渡さず答えだけを返すことを確かめる。
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn 判定の依頼はツールも_mcp_も渡さずに答えを返す() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("codex");
+        let answer = r#"{"decision":"allow","reason":"ok"}"#;
+        let events = [
+            serde_json::json!({"type":"thread.started","thread_id":"t"}),
+            serde_json::json!({"type":"turn.started"}),
+            serde_json::json!({"type":"item.completed","item":{
+                "id":"i","type":"agent_message","text":answer}}),
+            serde_json::json!({"type":"turn.completed","usage":{}}),
+        ];
+        let events: Vec<String> = events.iter().map(Value::to_string).collect();
+        std::fs::write(dir.path().join("events.txt"), events.join("\n") + "\n").unwrap();
+        let script = r#"#!/bin/sh
+here=$(dirname "$0")
+printf '%s\n' "$@" > "$here/args.txt"
+cat > "$here/stdin.txt"
+cat "$here/events.txt"
+"#;
+        std::fs::write(&cli, script).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut connection = Connection::of_kind(crate::ProviderKind::Codex);
+        connection.cli = Some(cli);
+        let text = judge_once(&connection, DEFAULT_MODEL, "SYSTEM", "REQUEST")
+            .await
+            .unwrap();
+        assert_eq!(text, answer);
+        let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap();
+        assert_eq!(read("stdin.txt"), "REQUEST");
+        let args = read("args.txt");
+        let lines: Vec<&str> = args.lines().collect();
+        for wanted in [
+            "shell_tool",
+            "unified_exec",
+            "view_image",
+            "sandbox_mode=\"read-only\"",
+            "approval_policy=\"never\"",
+            "web_search=\"disabled\"",
+            "developer_instructions=\"SYSTEM\"",
+            "project_doc_max_bytes=0",
+            "--ephemeral",
+            "--ignore-user-config",
+        ] {
+            assert!(lines.contains(&wanted), "{wanted}: {args}");
+        }
+        assert!(!args.contains("mcp_servers"), "{args}");
+        // 依頼の文は、プロセスの一覧から見える引数に載せない。
+        assert!(!args.contains("REQUEST"));
     }
 
     #[test]

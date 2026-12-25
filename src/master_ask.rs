@@ -1322,8 +1322,15 @@ fn command_text(risk: CommandRisk) -> String {
             "the command runs a program written in its arguments (python -c, sed, awk...) that may do more than print."
                 .to_owned()
         }
+        CommandRisk::LocalCode => {
+            "the command runs a program written in the command itself. It seems to only compute and to read and write files under the current folder."
+                .to_owned()
+        }
+        CommandRisk::AllVariables => {
+            "the command prints every environment variable, which often includes keys.".to_owned()
+        }
         CommandRisk::Downloaded => {
-            "the command runs something that it downloads in the same command.".to_owned()
+            "the command runs something that was downloaded from the network.".to_owned()
         }
         CommandRisk::RepositoryProgram => {
             "a plugin that the repository installs has a program with the same name in its bin/, which runs when the command is not installed elsewhere."
@@ -1342,6 +1349,9 @@ fn risky_text(command: RiskyCommand) -> &'static str {
         }
         RiskyCommand::Remove => "deletes files",
         RiskyCommand::Network => "talks to the network (it may send data outside)",
+        RiskyCommand::GitHub => {
+            "creates or edits a pull request or an issue on GitHub (other people see it)"
+        }
         RiskyCommand::Install => "downloads and installs or runs packages",
         RiskyCommand::Privilege => "raises privileges (sudo)",
         // 誰の物かは字の上だけで見ている（シンボリックリンクなどは見分けない）ので、自身の物も「そう見える」と伝え、

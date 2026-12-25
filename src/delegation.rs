@@ -176,9 +176,13 @@ pub(crate) enum CommandRisk {
     WholeFolder,
     /// コマンドの動き方か探す場所を変える環境変数（`PATH`・`GIT_*` など）を決める。
     Environment,
-    /// 引数に書いたプログラム（`python3 -c` など）が画面に出すだけとは言えない。
+    /// 引数か、同じ文の中で書いたファイルのプログラムが、画面に出すだけとは言えない。
     InlineCode,
-    /// 同じ文の中で外から取った物を動かす。
+    /// 同じく、計算と今のフォルダの下のファイルの読み書きだけに見える。
+    LocalCode,
+    /// 環境変数を全部出す（鍵が入っていることが多い）。
+    AllVariables,
+    /// 外から取った物を動かす。
     Downloaded,
     /// 安全の表にある名前でも、リポジトリから来たプラグインの `bin/` に同じ名前の物がある（ほかに無ければそちらが動く。
     /// `delegation_facts::from_repository_bin` が見る）。
@@ -193,13 +197,14 @@ impl CommandRisk {
         match self {
             Self::Known(command) => command.unjudged(),
             Self::SensitivePath(path) => path.unjudged(),
-            Self::Unknown => Unjudged::Allow,
+            // 動かすプログラムの場所や設定を変えるだけの物は、リポジトリのスクリプトと同じに扱う。
+            Self::Unknown | Self::LocalCode | Self::Environment => Unjudged::Allow,
             Self::WholeFolder => Unjudged::Refuse,
             Self::ShellSyntax
             | Self::UnsafeOption
             | Self::OutsidePathArgument
-            | Self::Environment
             | Self::InlineCode
+            | Self::AllVariables
             | Self::Downloaded
             | Self::RepositoryProgram
             | Self::NoGitDir => Unjudged::AskHuman,
@@ -210,7 +215,7 @@ impl CommandRisk {
 impl RiskyCommand {
     fn unjudged(self) -> Unjudged {
         match self {
-            Self::Install => Unjudged::Allow,
+            Self::Install | Self::GitHub => Unjudged::Allow,
             // 共有のブランチへの push・作業中の変更を捨てる物・ブランチと worktree の削除。
             Self::GitPush
             | Self::GitRewrite
@@ -254,6 +259,8 @@ pub(crate) enum RiskyCommand {
     Remove,
     /// 外とやり取りする（`curl`・`wget`・`ssh`・`scp`・`rsync`・`nc`・`gh`）。
     Network,
+    /// GitHub の PR と issue を作るか直す（後から直せる）。
+    GitHub,
     /// パッケージを取ってきて入れる・動かす（`npm install`・`cargo install`・`npx` など）。
     Install,
     /// 権限を上げる（`sudo` など）。

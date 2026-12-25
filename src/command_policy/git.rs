@@ -746,6 +746,13 @@ impl Checker<'_> {
         if rehearsal {
             return;
         }
+        if split
+            .rest
+            .first()
+            .is_some_and(|remote| super::tables::LIVE_REMOTES.contains(&remote.as_str()))
+        {
+            self.ask_human(Irreversible::Deploy);
+        }
         let ordinary = CommandRisk::Known(RiskyCommand::GitPush);
         // 名前でなく場所を書いた送り先は、いつものリモートではない。
         if split

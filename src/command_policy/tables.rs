@@ -2,7 +2,7 @@
 
 use super::UNKNOWN;
 use crate::irreversible::Irreversible::{
-    self, Deploy, Payment, Publish, ReadSecret, RewriteRemote, SendFile,
+    self, DeleteData, Deploy, Payment, Publish, ReadSecret, RewriteRemote, SendFile,
 };
 
 /// 引数の値が分からなくても何も変えないコマンド。
@@ -187,6 +187,16 @@ pub(super) const IRREVERSIBLE: &[(&str, &[&str], Irreversible)] = &[
     ("hatch", &["publish"], Publish),
     ("docker", &["push"], Publish),
     ("podman", &["push"], Publish),
+    ("nerdctl", &["push"], Publish),
+    ("buildah", &["push"], Publish),
+    ("crane", &["push"], Publish),
+    ("oras", &["push"], Publish),
+    ("skopeo", &["copy"], Publish),
+    ("dropdb", &[], DeleteData),
+    ("mysqladmin", &["drop"], DeleteData),
+    ("prisma", &["migrate", "reset"], DeleteData),
+    ("rails", &["db:drop"], DeleteData),
+    ("rake", &["db:drop"], DeleteData),
     ("helm", &["push"], Publish),
     ("mvn", &["deploy"], Publish),
     ("mvnw", &["deploy"], Publish),
@@ -252,7 +262,6 @@ pub(super) const IRREVERSIBLE: &[(&str, &[&str], Irreversible)] = &[
     ("prisma", &["migrate", "deploy"], Deploy),
     ("eas", &["submit"], Publish),
     ("eas", &["update"], Deploy),
-    ("fastlane", &[], Deploy),
     ("xcrun", &["altool"], Publish),
     ("xcrun", &["notarytool", "submit"], SendFile),
     ("aws", &["s3", "rm"], Deploy),
@@ -301,6 +310,117 @@ pub(crate) fn irreversible_patterns() -> std::collections::BTreeSet<String> {
         .chain(others.map(str::to_owned))
         .collect()
 }
+
+/// クラウドの資源を扱うコマンド。
+const CLOUDS: [&str; 16] = [
+    "aws",
+    "gcloud",
+    "gsutil",
+    "az",
+    "doctl",
+    "hcloud",
+    "oci",
+    "eksctl",
+    "firebase",
+    "heroku",
+    "fly",
+    "flyctl",
+    "supabase",
+    "netlify",
+    "vercel",
+    "linode-cli",
+];
+
+/// クラウドの資源を消すコマンドか（`aws rds delete-db-instance`・`gcloud sql instances delete` など）。
+pub(super) fn deletes_cloud(name: &str, plain: &[String]) -> bool {
+    const DELETES: [&str; 8] = [
+        "delete",
+        "destroy",
+        "terminate",
+        "purge",
+        "drop",
+        "deregister",
+        "rm",
+        "rb",
+    ];
+    // 後ろの引数は資源の名前。
+    let depth = if name == "aws" { 2 } else { 5 };
+    CLOUDS.contains(&name)
+        && plain.iter().take(depth).any(|arg| {
+            crate::irreversible::words(arg)
+                .iter()
+                .any(|word| DELETES.contains(&word.as_str()))
+        })
+}
+
+/// データベースにつなぐコマンド。
+pub(super) const DATABASES: [&str; 12] = [
+    "psql",
+    "mysql",
+    "mariadb",
+    "mongosh",
+    "mongo",
+    "redis-cli",
+    "valkey-cli",
+    "cockroach",
+    "clickhouse-client",
+    "sqlcmd",
+    "bq",
+    "snowsql",
+];
+
+/// データベースの中身を消す文が入っているか。
+pub(super) fn deletes_rows(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    let starts = |pair: &[&str]| {
+        let first = pair[0].trim_start_matches(|c: char| !c.is_alphanumeric());
+        first == "drop"
+            || first == "truncate"
+            || (first == "delete" && pair.get(1) == Some(&"from"))
+    };
+    (0..words.len()).any(|at| starts(&words[at..words.len().min(at + 2)]))
+        || [
+            "flushall",
+            "flushdb",
+            ".drop(",
+            "dropdatabase",
+            "deletemany",
+            ".remove(",
+        ]
+        .iter()
+        .any(|word| lower.contains(word))
+}
+
+/// fastlane のレーンが、テストやビルドだけの物か。
+pub(super) fn harmless_lane(plain: &[String]) -> bool {
+    const HARMLESS: [&str; 11] = [
+        "test",
+        "tests",
+        "lint",
+        "build",
+        "scan",
+        "gym",
+        "check",
+        "snapshot",
+        "screenshots",
+        "lanes",
+        "list",
+    ];
+    const SENDS: [&str; 5] = ["deploy", "release", "upload", "submit", "publish"];
+    let has = |list: &[&str]| {
+        plain.iter().any(|arg| {
+            crate::irreversible::words(arg)
+                .iter()
+                .any(|word| list.contains(&word.as_str()))
+        })
+    };
+    has(&HARMLESS) && !has(&SENDS)
+}
+
+/// `heroku` のように、push するとそのまま反映されるリモートの名前。
+pub(super) const LIVE_REMOTES: [&str; 6] =
+    ["heroku", "dokku", "production", "prod", "live", "deploy"];
 
 /// 後ろのコマンドを動かすコマンド。
 pub(super) struct Wrapper {
@@ -460,8 +580,7 @@ pub(super) fn task_effect(name: &str) -> Option<Irreversible> {
     } else if has(&["deploy", "destroy", "rollout", "rollback", "ship"]) {
         Some(Deploy)
     } else if has(&[
-        "build", "test", "tests", "check", "lint", "assemble", "bundle", "dry", "plan", "preview",
-        "local",
+        "build", "test", "tests", "assemble", "bundle", "start", "serve", "dev", "watch",
     ]) {
         None
     } else if has(&["release"]) {
@@ -471,6 +590,39 @@ pub(super) fn task_effect(name: &str) -> Option<Irreversible> {
     } else {
         None
     }
+}
+
+/// `make`・`npm run` などのタスクの名前が、反映や公開を指すか。スクリプトのファイルの名前には使わない。
+pub(super) fn runner_effect(name: &str) -> Option<Irreversible> {
+    // 整形やパッチを当てる物と、手元の準備。
+    const LOCAL: [&str; 12] = [
+        "check", "lint", "dry", "plan", "preview", "local", "patch", "patches", "format", "fmt",
+        "fix", "hooks",
+    ];
+    let words = crate::irreversible::words(name);
+    let has = |list: &[&str]| words.iter().any(|word| list.contains(&word.as_str()));
+    task_effect(name).or_else(|| (has(&["apply", "push"]) && !has(&LOCAL)).then_some(Deploy))
+}
+
+/// タスクの後ろの引数が反映や公開を指すか（`npm run infra -- deploy`）。テストの名前を絞る引数などでは見ない。
+pub(super) fn argument_effect(task: &str, args: &[String]) -> Option<Irreversible> {
+    const LOCAL: [&str; 8] = [
+        "test",
+        "tests",
+        "lint",
+        "check",
+        "e2e",
+        "unit",
+        "format",
+        "typecheck",
+    ];
+    let words = crate::irreversible::words(task);
+    if words.iter().any(|word| LOCAL.contains(&word.as_str())) {
+        return None;
+    }
+    args.iter()
+        .filter(|arg| ["deploy", "publish", "destroy"].contains(&arg.to_lowercase().as_str()))
+        .find_map(|arg| task_effect(arg))
 }
 
 /// つなぐ先。

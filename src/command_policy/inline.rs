@@ -154,7 +154,7 @@ pub(super) fn harmless_awk(program: &str) -> bool {
             '/' => {
                 let mut ahead = at;
                 while let Some(c) = chars.get(ahead).filter(|c| !matches!(c, '/' | '\n')) {
-                    if *c == '"' && chars[ahead..].iter().any(|c| *c == '/') {
+                    if *c == '"' && chars[ahead..].contains(&'/') {
                         return false;
                     }
                     ahead += if *c == '\\' { 2 } else { 1 };

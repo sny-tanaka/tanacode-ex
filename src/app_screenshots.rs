@@ -755,6 +755,11 @@ fn screenshots_steer() {
         let coder = scene(app);
         hand_over(app, coder);
     });
+    shoot_with("steer-too-long", |app, _| {
+        let coder = scene(app);
+        hand_over(app, coder);
+        app.steer_news(coder, News::TooLong);
+    });
     shoot_with("steer-arrived", |app, _| {
         let coder = scene(app);
         hand_over(app, coder);
@@ -3195,16 +3200,26 @@ fn screenshots_judge() {
         std::mem::forget(answered);
     }
     shoot_with("05aa-judge-asked-human", |app, _| {
-        judged_card(
-            app,
-            "税率の変更を main に入れて",
-            MasterNote::Irreversible(crate::irreversible::Irreversible::RewriteRemote),
-            PermissionDetail::Command {
-                command: "git push --force-with-lease origin main".to_owned(),
-                timeout_secs: 120,
-                background: false,
-            },
-        );
+        let detail = PermissionDetail::Command {
+            command: "git push --force-with-lease origin main".to_owned(),
+            timeout_secs: 120,
+            background: false,
+        };
+        crate::permission::note_asked(&detail, true, Vec::new());
+        let note = MasterNote::Irreversible(crate::irreversible::Irreversible::RewriteRemote);
+        judged_card(app, "税率の変更を main に入れて", note, detail);
+    });
+    // 「このセッションで許可」が効く範囲の文。
+    shoot_with("05ae-permission-scope", |app, _| {
+        let detail = PermissionDetail::Command {
+            command: "docker build -t invoice . && npm publish --dry-run".to_owned(),
+            timeout_secs: 600,
+            background: false,
+        };
+        let kinds = vec!["docker build".to_owned(), "npm publish".to_owned()];
+        crate::permission::note_asked(&detail, false, kinds);
+        let note = MasterNote::Judge(JudgeNote::Failed(crate::judge::JudgeFailure::TimedOut));
+        judged_card(app, "イメージを作って", note, detail);
     });
     shoot_with("05ab-judge-language-server", |app, _| {
         judged_card(
@@ -3784,6 +3799,14 @@ fn screenshots_public_notices() {
                 app.settings_page = Some(SettingsPage::General);
             },
             |h| show(h, &l.t("about_unofficial")),
+        );
+        shoot_acting(
+            &format!("08w-settings-notifications{language}"),
+            |app, _| {
+                app.l = L10n::load(is_ja);
+                app.settings_page = Some(SettingsPage::General);
+            },
+            |h| show(h, &l.t("notifications_on")),
         );
         for (name, pairing) in [("08t-remote-add", false), ("08u-remote-pairing", true)] {
             shoot_acting(

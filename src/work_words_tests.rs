@@ -68,7 +68,7 @@ fn 人の依頼を渡した投稿で始まった作業は_元の人の文をた�
     post(&mut app, Some(1), "@b お願いします");
     for index in [1, 2] {
         assert!(request(&app, index).unwrap().ends_with("強制 push して"));
-        assert_eq!(work(&app, index).words.added, [late.clone()]);
+        assert_eq!(work(&app, index).words.added, std::slice::from_ref(&late));
         // 人の依頼そのものではないので、書き手はほかのエージェントのまま。
         assert_eq!(app.agents[index].started_with.0, TaskSource::OtherAgent);
     }
@@ -638,8 +638,7 @@ fn 断った回数は_作業の続きでは引き継ぎ_頼み直したら同じ
     };
     let stops = |app: &TanacodeApp| {
         let refusals = app.works.refusals(&app.agents[1].work);
-        let stops = refusals.lock().unwrap().stops(&detail);
-        stops
+        refusals.lock().unwrap().stops(&detail)
     };
     start(&mut app, 1, own("続けて"));
     let refusals = app.works.refusals(&app.agents[1].work);

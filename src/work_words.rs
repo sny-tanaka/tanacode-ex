@@ -323,6 +323,7 @@ pub(crate) struct Works {
 }
 
 impl Works {
+    #[cfg(test)]
     pub(crate) fn get(&self, id: &str) -> Option<&Work> {
         self.works.get(id)
     }

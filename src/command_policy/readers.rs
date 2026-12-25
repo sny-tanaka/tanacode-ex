@@ -417,10 +417,9 @@ pub(super) fn prints_number(name: &str, split: &Split, operands: &[String]) -> b
                     .iter()
                     .all(|arg| arg.chars().all(|c| c.is_ascii_digit() || "-.".contains(c)))
         }
-        "date" => operands.iter().all(|arg| {
-            arg.strip_prefix('+')
-                .is_some_and(|format| plain_date(format))
-        }),
+        "date" => operands
+            .iter()
+            .all(|arg| arg.strip_prefix('+').is_some_and(plain_date)),
         "stat" => {
             split
                 .all(&["-f", "-c"])

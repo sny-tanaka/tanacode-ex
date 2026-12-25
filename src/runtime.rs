@@ -6602,8 +6602,11 @@ async fn authorize_inner(
     }
     let judged = matches!(route, crate::delegation::Route::AskMaster(_));
     // 同じ操作を何度も断ったら判定にも聞かない（人にも出さない）。
-    if judged && env.refusals().stops(detail) {
-        return Err(ToolResult::error(STOP_REPEATING).into());
+    if judged {
+        let refusals = env.refusals();
+        if refusals.stops(detail) {
+            return Err(ToolResult::error(stop_repeating(&refusals, detail)).into());
+        }
     }
     // 安全の表で通るか、判定（チャンネルマスターか判定役）が答えれば、人には出さない。
     let master_note = match auto_step(env, detail, route, origin).await {
@@ -6628,9 +6631,12 @@ async fn authorize_inner(
             let mut text = by.refusal(&reason);
             // 判定できずに断った分は、次に判定できれば通るかもしれないので数えない。
             let judged = matches!(by, Refuser::Master | Refuser::Judge);
-            if judged && env.refusals().refused(detail) {
-                text.push('\n');
-                text.push_str(STOP_REPEATING);
+            if judged {
+                let mut refusals = env.refusals();
+                if refusals.refused(detail) {
+                    text.push('\n');
+                    text.push_str(&stop_repeating(&refusals, detail));
+                }
             }
             return Err(ToolResult::error(text).into());
         }
@@ -6652,7 +6658,20 @@ async fn authorize_inner(
 }
 
 /// 断り続けたときにモデルに返す文。
-const STOP_REPEATING: &str = "この操作は何度も許可されていません（実行していません）。同じ目的の操作を繰り返さないでください。別の方法で進めるか、できた所までで作業を終えて、できなかったことと理由を報告してください。先に必要な作業（コミットなど）を済ませた場合は、もう一度だけ試せます。";
+const STOP_REPEATING: &str = "この操作は何度も許可されていません（実行していません）。同じ目的の操作を繰り返さないでください。別の方法で進めるか、できた所までで作業を終えて、できなかったことと理由を報告してください。";
+/// 状況が変われば判定に聞き直せる操作に、[`STOP_REPEATING`] の後ろに足す文。
+const RETRY_AFTER_CHANGE: &str =
+    "先に必要な作業（コミットなど）を済ませた場合は、もう一度だけ試せます。";
+
+/// 断り続けた操作 `detail` に返す文。聞き直しを使い切っていれば、もう試せるとは伝えない。
+fn stop_repeating(refusals: &crate::permission::Refusals, detail: &PermissionDetail) -> String {
+    let retry = if refusals.may_reopen(detail) {
+        RETRY_AFTER_CHANGE
+    } else {
+        ""
+    };
+    format!("{STOP_REPEATING}{retry}")
+}
 
 /// 確認のカードを人に出し、答えを待ちます（`authorize_inner` が使う）。
 /// `skill_call` は、このカードを出したスキルの呼び出し（許されたら、画面がその呼び出しに 1 回だけの許しを結ぶ）。
@@ -14565,8 +14584,20 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         assert!(again.unwrap_err().content.contains("force push は断る"));
         assert_eq!(judge.asked(), 4);
         let last = authorize(&env, "solo", None, Some(&reset)).await;
-        assert_eq!(last.unwrap_err().content, STOP_REPEATING);
+        let content = last.unwrap_err().content;
+        assert_eq!(content, format!("{STOP_REPEATING}{RETRY_AFTER_CHANGE}"));
         assert_eq!(judge.asked(), 4);
+        // 聞き直しを使い切ったら、もう試せるとは伝えない。
+        assert!(authorize(&env, "solo", None, Some(&commit)).await.is_ok());
+        let again = authorize(&env, "solo", None, Some(&reset)).await;
+        let content = again.unwrap_err().content;
+        assert!(content.contains("force push は断る"), "{content}");
+        assert!(content.ends_with(STOP_REPEATING), "{content}");
+        assert_eq!(judge.asked(), 5);
+        assert!(authorize(&env, "solo", None, Some(&commit)).await.is_ok());
+        let last = authorize(&env, "solo", None, Some(&reset)).await;
+        assert_eq!(last.unwrap_err().content, STOP_REPEATING);
+        assert_eq!(judge.asked(), 5);
         drop(env);
         assert_eq!(ui.join().unwrap(), []);
     }
@@ -14618,7 +14649,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         }
         let asked = judge.asked();
         let left = leave().await;
-        assert_eq!(refused("blocked").await, STOP_REPEATING);
+        assert!(refused("blocked").await.starts_with(STOP_REPEATING));
         assert_eq!(judge.asked(), asked);
         left.ran();
         refused("blocked").await;

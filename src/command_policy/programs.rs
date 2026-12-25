@@ -899,12 +899,12 @@ impl Checker<'_> {
             )
             .collect();
         let runs = usize::from(matches!(plain.first(), Some(&("run" | "run-script"))));
-        if let Some((task, rest)) = all.get(runs..).and_then(<[String]>::split_first) {
-            if runs == 1 || name != "npm" {
-                self.effect(runner_effect(task));
-                self.irreversible(task, rest);
-                self.effect(tables::argument_effect(task, rest));
-            }
+        if let Some((task, rest)) = all.get(runs..).and_then(<[String]>::split_first)
+            && (runs == 1 || name != "npm")
+        {
+            self.effect(runner_effect(task));
+            self.irreversible(task, rest);
+            self.effect(tables::argument_effect(task, rest));
         }
         match plain.as_slice() {
             ["run" | "run-script", _, ..] => {

@@ -412,6 +412,12 @@ struct Refusal {
     reopened: bool,
 }
 
+impl Refusal {
+    fn reopens(&self) -> bool {
+        self.count < MAX_SAME_REFUSALS + MAX_REOPENED
+    }
+}
+
 impl Refusals {
     /// 同じ操作を断りすぎて、もう判定に聞かないか。
     pub(crate) fn stops(&self, detail: &PermissionDetail) -> bool {
@@ -453,8 +459,16 @@ impl Refusals {
     pub(crate) fn passed(&mut self, detail: &PermissionDetail, changes: bool) {
         self.details.retain(|refusal| refusal.detail != *detail);
         for refusal in &mut self.details {
-            refusal.reopened |= changes && refusal.count < MAX_SAME_REFUSALS + MAX_REOPENED;
+            refusal.reopened |= changes && refusal.reopens();
         }
+    }
+
+    /// 断った操作 `detail` を、状況が変わった後に判定へ聞き直せるか。
+    pub(crate) fn may_reopen(&self, detail: &PermissionDetail) -> bool {
+        self.details
+            .iter()
+            .find(|refusal| refusal.detail == *detail)
+            .is_none_or(Refusal::reopens)
     }
 
     /// 判定が許したので、続けて断った数を数え直します。

@@ -14,6 +14,7 @@
 use crate::attachment;
 use std::{
     fs::{File, OpenOptions},
+    hash::{Hash, Hasher},
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{
@@ -167,6 +168,8 @@ pub(crate) struct Shown {
     pub video: Option<crate::remote_media::Video>,
     /// まだ確かめていない（`info` が無くても「見つかりません」とは出さない）。
     pub checking: bool,
+    /// 中身が変わると変わる値（スマホが、覚えた画像を読み直すかを決める）。
+    pub version: Option<u64>,
 }
 
 impl Shown {
@@ -175,6 +178,7 @@ impl Shown {
         info: None,
         video: None,
         checking: false,
+        version: None,
     };
     /// 種類を調べずに画像として見せる物。
     pub(crate) const PICTURE: Self = Self {
@@ -193,6 +197,12 @@ impl Shown {
 
     /// ファイルの先頭を読んで決めます。`name` は元の名前。
     pub(crate) fn look(path: &Path, name: &str) -> Self {
+        // 先に見る。読んでいる間に変わっても、次に確かめたときに違う値になる。
+        let version = std::fs::metadata(path).ok().map(|meta| {
+            let mut hasher = std::hash::DefaultHasher::new();
+            crate::remote_files::stamp(&meta).hash(&mut hasher);
+            hasher.finish()
+        });
         let Ok(info) = inspect(path, name) else {
             return Self::MISSING;
         };
@@ -209,6 +219,7 @@ impl Shown {
             info: Some(info),
             video,
             checking: false,
+            version,
         }
     }
 }
@@ -225,16 +236,12 @@ fn image_sides(path: &Path) -> Option<(u32, u32)> {
 
 /// macOS の既定のアプリで開く拡張子。開くだけで動く物（アプリ・スクリプト・インストーラー・ターミナルの設定・ショートカット
 /// など）は種類が多く、挙げ切れません。そのため、開いても動かないと分かっている物だけを並べ、ほかは Finder で表示します。
+/// マクロを含められる文書（`doc`・`docm`・`odt` など）と、開くと内容を展開する書庫（`zip` など）も入れません。
 const DEFAULT_APP_EXTENSIONS: &[&str] = &[
-    // 動画・音声
     "mp4", "m4v", "mov", "webm", "mkv", "avi", "mp3", "m4a", "m4b", "wav", "aif", "aiff", "flac",
-    "ogg", // 画像
-    "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "avif", "tif", "tiff", "bmp", "ico",
-    "psd", // 文書・表・スライド
-    "pdf", "doc", "docx", "odt", "rtf", "pages", "epub", "xls", "xlsx", "ods", "numbers", "csv",
-    "tsv", "ppt", "pptx", "odp", "key", // 大きなテキスト
-    "txt", "log", "md", "json", "jsonl", // 圧縮ファイル
-    "zip", "gz", "tgz", "tar", "bz2", "xz", "7z",
+    "ogg", "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "avif", "tif", "tiff", "bmp",
+    "ico", "psd", "pdf", "docx", "rtf", "pages", "epub", "xlsx", "numbers", "csv", "tsv", "pptx",
+    "key", "txt", "log", "md", "json", "jsonl",
 ];
 
 /// 既定のアプリで開いてよいか。`path` は、シンボリックリンクを解決したパス。
@@ -1050,6 +1057,17 @@ pub(crate) mod tests {
             ("setup.pkg", b"xar!rest", false),
             ("app.jar", b"PK\x03\x04rest", false),
             ("page.html", b"<html></html>", false),
+            // マクロを含められる文書と、開くと内容を展開する書庫
+            ("前.doc", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1rest", false),
+            ("前.xls", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1rest", false),
+            ("前.ppt", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1rest", false),
+            ("表.docm", b"PK\x03\x04rest", false),
+            ("表.xlsm", b"PK\x03\x04rest", false),
+            ("表.pptm", b"PK\x03\x04rest", false),
+            ("表.odt", b"PK\x03\x04rest", false),
+            ("表.ods", b"PK\x03\x04rest", false),
+            ("まとめ.zip", b"PK\x03\x04rest", false),
+            ("まとめ.tar.gz", b"\x1f\x8brest", false),
             ("tool", b"\xcf\xfa\xed\xferest", false),
         ];
         for (name, data, open) in cases {

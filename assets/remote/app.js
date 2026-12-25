@@ -2506,10 +2506,17 @@
     }
     loadPictures();
   }, { rootMargin: '300px' });
-  async function fetchPicture(path) {
+  // 覚える鍵。中身が変わると version も変わるので、撮り直した画像と、あとからできた画像を読み直す
+  const pictureKey = ({ path, version }) => `${version || ''} ${path}`;
+  function keepPicture(path, key, url) {
+    // 同じファイルの前の中身は、もう使わない
+    for (const old of [...pictures.keys()]) if (old.slice(old.indexOf(' ') + 1) === path) pictures.delete(old);
+    pictures.set(key, url);
+  }
+  async function fetchPicture(path, key) {
     const data = await call('read_file', { path });
     const url = data.kind === 'image' ? `data:${data.mime};base64,${data.data}` : '';
-    pictures.set(path, url);
+    keepPicture(path, key, url);
     if (pictures.size > IMAGES_KEPT) pictures.delete(pictures.keys().next().value);
     return url;
   }
@@ -2517,14 +2524,14 @@
     if (loadingPicture) return;
     loadingPicture = true;
     for (let node; connected() && (node = wantedPictures.shift());) {
-      const { path } = node.dataset;
+      const { path, picture } = node.dataset;
       if (!node.isConnected || !isPosts(opened())) continue;
-      if (!pictures.has(path)) {
+      if (!pictures.has(picture)) {
         try {
-          await fetchPicture(path);
+          await fetchPicture(path, picture);
         } catch (error) {
           if (error.message === 'offline') { wantedPictures.unshift(node); break; }
-          pictures.set(path, '');
+          keepPicture(path, picture, '');
         }
         await new Promise((resolve) => { setTimeout(resolve, IMAGE_GAP_MS); });
       }
@@ -2533,7 +2540,7 @@
     loadingPicture = false;
   }
   function showPicture(node) {
-    const url = pictures.get(node.dataset.path);
+    const url = pictures.get(node.dataset.picture);
     if (url === undefined) return watcher.observe(node);
     if (!url) return node.replaceChildren(el('span', 'picture-note', M.post_image_missing));
     const image = el('img');
@@ -2546,15 +2553,20 @@
     const images = files.filter((shown) => shown.image);
     if (images.length) {
       const row = el('div', 'pictures');
-      const items = images.map(({ path, name }) => ({ name, path, shown: () => pictures.get(path) || '', load: () => fetchPicture(path) }));
+      const items = images.map((shown) => {
+        const key = pictureKey(shown);
+        return { name: shown.name, path: shown.path, shown: () => pictures.get(key) || '', load: () => fetchPicture(shown.path, key) };
+      });
       for (const [index, shown] of images.entries()) {
         shownNames.set(shown.path, shown.name);
         // 出せない画像は、理由が出るファイルの画面で開く
-        const node = button('picture', undefined, () => (pictures.get(shown.path) === '' ? go({ a: opened(), f: shown.path }) : openViewer(items, index)));
+        const node = button('picture', undefined, () => (pictures.get(node.dataset.picture) === '' ? go({ a: opened(), f: shown.path }) : openViewer(items, index)));
         node.setAttribute('aria-label', M.image_open);
         node.dataset.path = shown.path;
+        node.dataset.picture = pictureKey(shown);
         node.append(icon('image'));
-        showPicture(node);
+        // Mac がファイルを確かめ終えると、version の付いた行が届く
+        if (!shown.checking) showPicture(node);
         row.append(node);
       }
       box.append(row);

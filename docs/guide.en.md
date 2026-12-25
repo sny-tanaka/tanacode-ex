@@ -137,7 +137,7 @@ With Ollama, OpenAI-compatible APIs, models before Gemini 3, and OpenAI models t
 
 A channel shows the posts agents write and the questions and permission requests for you. Output from work in progress stays in each agent's own conversation. Click `@agent-name` to open it. When the channel master allows a member's permission request or answers its question, that is recorded with the reason on the tool row in the member's conversation. Permission to start an MCP server is recorded only in the channel master's conversation.
 
-Agents can attach results such as screenshots, videos and reports to the posts that report them. Images are shown in the post and enlarge when you click them. Text, code and PDFs open in the editor; videos, audio, Office documents and the like open in the default macOS app. Files that might run when opened, such as apps and scripts, are shown in Finder instead. The files are not copied, so if you move or delete the original, the post shows "File not found". Deleting a post keeps the original files.
+Agents can attach results such as screenshots, videos and reports to the posts that report them. Images are shown in the post and enlarge when you click them. Text, code and PDFs open in the editor; videos, audio, Office documents and the like open in the default macOS app. Scripts also open in the editor as text and are not run. Apps, installers, archives, documents that can contain macros and the like are shown in Finder instead. The files are not copied, so if you move or delete the original, the post shows "File not found". Deleting a post keeps the original files.
 
 When work stops because of an error or a usage limit, it is shown under the post that asked for the work, and a notice appears at the bottom right.
 

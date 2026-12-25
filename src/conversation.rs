@@ -556,6 +556,7 @@ pub(super) fn sent_files_card(
                     .color(theme::TEXT_PRIMARY),
             ));
         }
+        let (top, mut waiting) = (ui.cursor().top(), false);
         for path in &sent.paths {
             let file_name = path
                 .file_name()
@@ -572,9 +573,14 @@ pub(super) fn sent_files_card(
             // 断ったカードは絵を出さず、名前の行だけ（tanacode と同じ）。
             if is_image && sent.refusal.is_none() {
                 let mut images = images.borrow_mut();
-                let image = images.entry(path.clone()).or_insert_with(|| {
-                    crate::image_view::ImageFile::open_limited(path, tokens::SENT_IMAGE_DECODE_SIDE)
-                });
+                // 高さを測るだけの行では、まだ読んでいない画像を読み始めない。
+                let image = if ui.is_visible() {
+                    Some(images.entry(path.clone()).or_insert_with(|| {
+                        crate::image_view::ImageFile::open_limited(tokens::SENT_IMAGE_DECODE_SIDE)
+                    }))
+                } else {
+                    images.get_mut(path)
+                };
                 let note = |ui: &mut Ui, key: &str| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = tokens::SP_8;
@@ -587,7 +593,11 @@ pub(super) fn sent_files_card(
                     });
                 };
                 let now = ui.input(|input| input.time);
-                match image.thumbnail(ui.ctx(), path, now) {
+                let shown = image.map_or(crate::image_view::Thumbnail::Loading(None), |image| {
+                    image.thumbnail(ui.ctx(), path, now)
+                });
+                waiting |= matches!(shown, crate::image_view::Thumbnail::Loading(None));
+                match shown {
                     crate::image_view::Thumbnail::Ready(texture) => {
                         let size = fit_size(texture.resolution_vec2());
                         let response = ui
@@ -601,9 +611,11 @@ pub(super) fn sent_files_card(
                             opened = Some(path.clone());
                         }
                     }
-                    // 読み終わったときに高さが跳ねないよう、元の縦横が分かっていれば絵の場所を先に取っておく。
-                    crate::image_view::Thumbnail::Loading(Some(source)) => {
-                        let size = fit_size(decoded_size(source));
+                    // 読み終わったときに高さが跳ねないよう、絵の場所を先に取っておく（縦横がまだ分からなければ仮の大きさ）。
+                    crate::image_view::Thumbnail::Loading(source) => {
+                        let size = source.map_or(Vec2::splat(IMAGE_ROW_HEIGHT), |source| {
+                            fit_size(decoded_size(source))
+                        });
                         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
                         if ui.is_rect_visible(rect) {
                             ui.painter().rect_filled(
@@ -619,9 +631,6 @@ pub(super) fn sent_files_card(
                                 theme::TEXT_SECONDARY,
                             );
                         }
-                    }
-                    crate::image_view::Thumbnail::Loading(None) => {
-                        note(ui, "sent_files_image_loading");
                     }
                     crate::image_view::Thumbnail::Failed => note(ui, "sent_files_image_missing"),
                 }
@@ -647,8 +656,28 @@ pub(super) fn sent_files_card(
                 opened = Some(path.clone());
             }
         }
+        keep_reading_place(ui, ui.scope_id().with("sent_files_height"), top, waiting);
     });
     opened
+}
+
+/// 縦横の分からなかった画像の場所（頭は `top`、終わりは今のカーソル）の高さが、分かって変わったとき、見えている所より上なら、
+/// 変わった分だけスクロールして、読んでいる所を動かしません。`waiting` は、まだ分からない画像があるかです。
+fn keep_reading_place(ui: &Ui, id: egui::Id, top: f32, waiting: bool) {
+    let height = ui.cursor().top() - top;
+    let before: Option<(f32, bool)> = ui.data(|data| data.get_temp(id));
+    ui.data_mut(|data| data.insert_temp(id, (height, waiting)));
+    // 待っていなかった場所の高さは、画像でなく列の幅などで変わる（一覧の側が合わせる）。
+    if let Some((before, true)) = before
+        && before != height
+        && ui.is_visible()
+        && top < ui.clip_rect().top()
+    {
+        ui.scroll_with_delta_animation(
+            Vec2::new(0.0, before - height),
+            egui::style::ScrollAnimation::none(),
+        );
+    }
 }
 
 /// 届いた画像の絵（絶対パスごと）。読み込みは画像の正本 `image_view::ImageFile`（大きさの上限・裏のスレッドでの
@@ -4903,13 +4932,23 @@ const MAX_POST_IMAGES: usize = 64;
 pub(crate) struct PostImages {
     /// 絵と、最後に描いたフレーム（`cumulative_pass_nr`）と、縮めたときの画素比。
     files: HashMap<Attached, (crate::image_view::ImageFile, u64, f32)>,
+    /// 分かった元の縦横。絵を捨てても残し、読み直す間も同じ高さの場所を取る。
+    sizes: HashMap<Attached, Vec2>,
 }
+
+/// 覚えておく元の縦横の数の上限。超えたら全部忘れる。
+const MAX_POST_IMAGE_SIZES: usize = 4096;
 
 impl PostImages {
     pub(crate) fn get(&mut self, ui: &Ui, path: &std::path::Path, name: &Attached) -> PostImage {
         let ctx = ui.ctx();
         let pass = ctx.cumulative_pass_nr();
         let pixels_per_point = ctx.pixels_per_point();
+        let known = self.sizes.get(name).copied();
+        // 高さを測るだけの行では、画像を読み始めない。
+        if !ui.is_visible() {
+            return PostImage::Loading(known);
+        }
         // 画素比が変わったら（窓を Retina の画面へ動かした）、その画素比に足りる大きさで読み直す。
         if self
             .files
@@ -4929,7 +4968,7 @@ impl PostImages {
             {
                 self.files.remove(&oldest);
             }
-            let file = crate::image_view::ImageFile::open_fitted(path, |size| {
+            let file = crate::image_view::ImageFile::open_fitted(move |size| {
                 post_image_decode_side(size, pixels_per_point)
             });
             self.files
@@ -4943,13 +4982,28 @@ impl PostImages {
         let size = |(width, height): (u32, u32)| Vec2::new(width as f32, height as f32);
         let texture = match file.thumbnail(ctx, path, now) {
             crate::image_view::Thumbnail::Loading(source) => {
-                return PostImage::Loading(source.map(size));
+                let source = source.map(size);
+                if let Some(source) = source {
+                    self.remember(name, source);
+                }
+                return PostImage::Loading(source.or(known));
             }
             crate::image_view::Thumbnail::Failed => return PostImage::Failed,
             crate::image_view::Thumbnail::Ready(texture) => texture.clone(),
         };
         let shown = file.size().map_or_else(|| texture.resolution_vec2(), size);
+        self.remember(name, shown);
         PostImage::Ready(texture, shown)
+    }
+
+    fn remember(&mut self, name: &Attached, size: Vec2) {
+        if self.sizes.get(name) == Some(&size) {
+            return;
+        }
+        if self.sizes.len() >= MAX_POST_IMAGE_SIZES {
+            self.sizes.clear();
+        }
+        self.sizes.insert(name.clone(), size);
     }
 
     /// 読み終えた絵の大きさ（画素。試しで、縮めた大きさを確かめる）。
@@ -5030,7 +5084,9 @@ fn post_attachments(ui: &mut Ui, view: &PostsView, post: &Post) -> Option<PostAc
             (item, shown)
         })
         .partition(|(_, shown)| shown.picture);
-    let mut action = post_images(ui, view, post, &pictures);
+    let top = ui.cursor().top();
+    let (mut action, unsized_images) = post_images(ui, view, post, &pictures);
+    let waiting = unsized_images || files.iter().any(|(_, shown)| shown.checking);
     if !files.is_empty() {
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = tokens::SP_8;
@@ -5044,18 +5100,20 @@ fn post_attachments(ui: &mut Ui, view: &PostsView, post: &Post) -> Option<PostAc
             }
         });
     }
+    let id = egui::Id::unique(("post_attachments", view.column as u8, &post.id));
+    keep_reading_place(ui, id, top, waiting);
     action
 }
 
-/// 投稿に添えた物のうち、絵で出す物（`images`）。
+/// 投稿に添えた物のうち、絵で出す物（`images`）。縦横がまだ分からない画像があるかも返します。
 fn post_images(
     ui: &mut Ui,
     view: &PostsView,
     post: &Post,
     images: &[(Attached, attach::Shown)],
-) -> Option<PostAction> {
+) -> (Option<PostAction>, bool) {
     if images.is_empty() {
-        return None;
+        return (None, false);
     }
     let shown = images.len().min(IMAGE_TILES);
     let rest = images.len() - shown;
@@ -5070,6 +5128,9 @@ fn post_images(
             }
         })
         .collect();
+    let waiting = textures
+        .iter()
+        .any(|texture| matches!(texture, PostImage::Loading(None)));
     // 読めない画像（と、縦横の分からないまま読んでいる画像）は、真四角の場所に出す。
     let sizes: Vec<Vec2> = textures
         .iter()
@@ -5158,7 +5219,7 @@ fn post_images(
             }
         }
     });
-    action
+    (action, waiting)
 }
 
 /// スタンプのチップ: 高さ 28・`R_FULL`・内側 左右 8・地 `BG_SURFACE`（枠の線は、自分が付けた物と乗せたときだけ）・

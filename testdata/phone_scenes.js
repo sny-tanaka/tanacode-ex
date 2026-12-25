@@ -420,6 +420,41 @@ const Scenes = (() => {
       seen.reason = Page.find('#view').textContent.includes(M.error_not_found);
       return seen;
     },
+    // 覚えた画像は、中身が変わったら（version が変わったら）読み直す。出せなかった画像も同じ
+    async picture_versions() {
+      const show = (more) => talk('channel:c1', { kind: 'channel', channel: 'c1', items: [{ kind: 'post', row: 'p1', from: { key: 'a1', name: 'a1' }, time: 1, text: '', files: [{ path: '/x/a.png', name: 'a.png', note: '', image: true, ...more }] }] });
+      const look = () => {
+        const node = Page.find('.picture');
+        const image = node.querySelector('img');
+        return [image ? image.src : '', node.textContent.includes(M.post_image_missing), Page.calls('read_file').length];
+      };
+      const load = async (value) => {
+        await press(Page.find('.picture'));
+        await Page.reply(Page.calls('read_file').at(-1), value);
+        window.history.back();
+        await Page.advance(50);
+      };
+      const image = (data) => ({ kind: 'image', mime: 'image/png', data, size: 3 });
+      const seen = [];
+      await start('');
+      await move('#a=channel:c1');
+      await show({ version: '1' });
+      await load(image('AAAA'));
+      await show({ version: '1', note: '同じ中身' });
+      seen.push(look());
+      await show({ version: '2' });
+      seen.push(look());
+      await load(image('BBBB'));
+      await show({ version: '2', note: '同じ中身' });
+      seen.push(look());
+      await show({ version: '3' });
+      await load({ kind: 'binary', size: 3 });
+      await show({ version: '3', note: '同じ中身' });
+      seen.push(look());
+      await show({ version: '4' });
+      seen.push(look());
+      return seen;
+    },
     // ファイルの画面の画像と PDF。帯を押すと、ファイルの画面からも会話へ戻る
     async picture_in_files() {
       const seen = {};

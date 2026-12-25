@@ -7733,6 +7733,20 @@ mod tests {
     }
 
     #[test]
+    fn スマホの画像は_中身が変わったら覚えた物を使わず読み直す() {
+        assert_eq!(
+            run_scene("picture_versions"),
+            json!([
+                ["data:image/png;base64,AAAA", false, 1],
+                ["", false, 1],
+                ["data:image/png;base64,BBBB", false, 2],
+                ["", true, 3],
+                ["", false, 3],
+            ])
+        );
+    }
+
+    #[test]
     fn スマホの動画は_押すまで頼まず_途切れたら続きから開き直し_閉じたら読み込みをやめる() {
         let asked = json!(["a1", "/x/a.mp4"]);
         assert_eq!(

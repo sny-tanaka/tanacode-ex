@@ -4505,7 +4505,8 @@ impl TanacodeApp {
     /// ファイルを読めるか確かめ、読めなければ「開けません」と知らせます（消えた・読めないファイルを、空のタブで
     /// 開かないため）。読めれば真。
     fn openable_or_warn(&mut self, path: &Path) -> bool {
-        match std::fs::File::open(path) {
+        // 名前付きパイプなど、ふつうに開くと戻らない物でも待たない。
+        match crate::post_file::open_file(path) {
             Ok(_) => true,
             Err(error) => {
                 self.notify_warning(
@@ -9395,10 +9396,8 @@ impl TanacodeApp {
             .as_ref()
             .is_none_or(|(shown, _)| shown != item)
         {
-            self.viewing_image_file = Some((
-                item.clone(),
-                crate::image_view::ImageFile::open_unlimited(&path),
-            ));
+            self.viewing_image_file =
+                Some((item.clone(), crate::image_view::ImageFile::open_unlimited()));
         }
         let Some((_, file)) = self.viewing_image_file.as_mut() else {
             return conversation::PostImage::Failed;
@@ -54961,6 +54960,70 @@ mod tests {
     }
 
     #[test]
+    fn 見えている所より上の画像の縦横が分かっても_読んでいる位置は動かない() {
+        let dir = workspace();
+        let mut app = ollama_app(dir.path());
+        app.select_channel(0);
+        let path = dir.path().join("縦長.png");
+        image::RgbImage::new(100, 240).save(&path).unwrap();
+        post_with_files(&mut app, "できました", &[path]);
+        for n in 0..60 {
+            app.publish(0, Member::User, format!("メモ{n}番"), None, 0.0);
+        }
+        let mut harness = harness(app);
+        settle_paths(&mut harness);
+        harness.run_steps(5);
+        // 遠くにある間は、画像を読み始めない。
+        assert_eq!(harness.state().post_image_files.borrow().len(), 0);
+        // 投稿へ移動して留まる。画像はすぐ上の、見えない所に描かれる。
+        let app = harness.state_mut();
+        let target = app.channels[0]
+            .posts
+            .iter()
+            .find(|post| post.text == "メモ20番");
+        app.scroll_to_post = Some(target.unwrap().id.clone());
+        crate::test_wait::until("移動", || {
+            harness.run_steps(10);
+            harness.state().scroll_to_post.is_none()
+        });
+        type Screen<'a> = Harness<'a, TanacodeApp>;
+        let reading = |harness: &Screen<'_>| harness.get_by_label("メモ20番").rect().top();
+        // 行の高さの合計で、画像の場所の高さが変わったことを見る（見えない部品は引けない）。
+        let list = virtual_rows::List::Channel(harness.state().channels[0].id.clone());
+        let total = |harness: &Screen<'_>| harness.state().row_heights.total(&list);
+        // 読み終わる速さによらず、縦横がまだ分からない所から始める。
+        *harness.state_mut().post_image_files.get_mut() = Default::default();
+        harness.step();
+        assert_eq!(harness.state().post_image_files.borrow().len(), 1);
+        let (before, reserved) = (reading(&harness), total(&harness));
+        crate::test_wait::until("画像の縦横", || {
+            harness.step();
+            total(&harness) > reserved + 100.0
+        });
+        harness.run_steps(3);
+        let after = reading(&harness);
+        assert!((after - before).abs() < 1.0, "{before} {after}");
+    }
+
+    #[test]
+    fn 名前付きパイプは_待たずに開けないと知らせる() {
+        let dir = workspace();
+        let mut app = ollama_app(dir.path());
+        let pipe = dir.path().join("a.md");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        // 書く側も開いておく。`File::open` に戻すと、テストが固まらずに「開ける」と答えて落ちる。
+        let _both = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&pipe)
+            .unwrap();
+        assert!(!app.openable_or_warn(&pipe));
+        app.attachment_click(&Attached::Linked(pipe), FileClick::Open);
+        assert!(app.editor.active_path().is_none());
+    }
+
+    #[test]
     fn スマホの投稿にも付いたファイルを出し_画像と動画と見つからない物を分ける() {
         let dir = workspace();
         let mut app = ollama_app(dir.path());
@@ -55002,6 +55065,29 @@ mod tests {
                 "{file}"
             );
         }
+        // 同じ名前で撮り直した画像は、違う値を付けて送る。あとからできた画像も出す。
+        let settle = |app: &mut TanacodeApp| {
+            app.post_files.get_mut().refresh();
+            shown(app);
+            crate::test_wait::until("ファイルの確認", || {
+                app.post_files.get_mut().poll(&ctx, || None);
+                app.post_files.borrow().idle()
+            });
+            shown(app)
+        };
+        let same = settle(&mut app);
+        assert!(files[1]["version"].is_string());
+        assert_eq!(same, files);
+        image::RgbImage::new(40, 30).save(path("表.png")).unwrap();
+        let again = settle(&mut app);
+        assert_ne!(again[1]["version"], files[1]["version"]);
+        assert_eq!(again[2], files[2]);
+        std::fs::remove_file(path("表.png")).unwrap();
+        assert_eq!(settle(&mut app)[1]["image"], false);
+        image::RgbImage::new(20, 10).save(path("表.png")).unwrap();
+        let back = settle(&mut app);
+        assert_eq!(back[1]["image"], true);
+        assert!(back[1]["version"].is_string());
     }
 
     #[test]

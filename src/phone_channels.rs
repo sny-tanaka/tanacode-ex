@@ -396,6 +396,8 @@ impl TanacodeApp {
                         "note": file.note,
                         "image": image,
                         "video": file.video,
+                        "checking": shown.checking,
+                        "version": shown.version.map(|version| format!("{version:x}")),
                     })
                 })
                 .collect();

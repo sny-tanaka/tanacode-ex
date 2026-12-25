@@ -204,8 +204,50 @@ pub(crate) struct ImageFile {
     /// ファイルの大きさ（`MAX_IMAGE_BYTES`）と縦横（`MAX_IMAGE_SIDE`）の上限で断るか。投稿の画像は断らず
     /// （`open_unlimited`。前から出していた物を出なくしない）、テクスチャの上限までは縮めて出す。
     limits: bool,
+    /// ディスクの様子が分かっているか。小さく出す絵と拡大の画像は、最初に描くときに裏のスレッドで確かめる。
+    looked: bool,
+    /// 裏のスレッドが確かめている最中の、ディスクの様子の受け取り口（変わっていなければ `None` が届く）。
+    looking: Option<mpsc::Receiver<Option<Look>>>,
+    /// 元の縦横から、絵の一辺の上限を決める（無ければ `side_limit` のまま）。
+    fit: Option<Fit>,
     sender: mpsc::Sender<Loaded>,
     receiver: mpsc::Receiver<Loaded>,
+}
+
+/// 元の縦横から、絵の一辺の上限を決める関数。
+type Fit = Box<dyn Fn((u32, u32)) -> usize>;
+
+/// ディスクのファイルの様子。
+struct Look {
+    stamp: Option<(u64, SystemTime)>,
+    bytes: u64,
+    state: State,
+    source_size: Option<(u32, u32)>,
+}
+
+impl Look {
+    /// ディスクを見るので、裏のスレッドで呼びます。
+    fn at(path: &Path, limits: bool) -> Self {
+        let (stamp, bytes, state) = first_state(path, limits);
+        // 名前付きパイプなどは、開くと戻らない。
+        if !path.is_file() {
+            return Self {
+                stamp,
+                bytes,
+                state: match state {
+                    State::Failed(_) => state,
+                    _ => State::Failed(ImageError::Unreadable(String::new())),
+                },
+                source_size: None,
+            };
+        }
+        Self {
+            stamp,
+            bytes,
+            state,
+            source_size: source_size(path, bytes, limits),
+        }
+    }
 }
 
 /// 小さく出す絵（届いたファイルのカード）の今の様子。
@@ -246,22 +288,25 @@ fn first_state(path: &Path, limits: bool) -> (Option<(u64, SystemTime)>, u64, St
 impl ImageFile {
     /// 開きます。デコードは描くときに裏で始めます。
     pub(crate) fn open(path: &Path) -> Self {
-        Self::open_with(path, true)
+        let mut file = Self::unlooked(true);
+        (file.stamp, file.bytes, file.state) = first_state(path, true);
+        file.looked = true;
+        file
     }
 
-    /// ファイルの大きさと縦横の上限で断らずに開きます（投稿の画像の拡大の窓）。テクスチャの上限を超える物は、
-    /// 上限まで縮めて出します。
-    pub(crate) fn open_unlimited(path: &Path) -> Self {
-        Self::open_with(path, false)
+    /// ファイルの大きさと縦横の上限で断らずに開きます（投稿の画像の拡大のダイアログ。`thumbnail` で描く）。テクスチャの上限を
+    /// 超える物は、上限まで縮めて出します。
+    pub(crate) fn open_unlimited() -> Self {
+        Self::unlooked(false)
     }
 
-    fn open_with(path: &Path, limits: bool) -> Self {
-        let (stamp, bytes, state) = first_state(path, limits);
+    /// まだディスクを見ていない画像。
+    fn unlooked(limits: bool) -> Self {
         let (sender, receiver) = mpsc::channel();
         Self {
-            stamp,
-            bytes,
-            state,
+            stamp: None,
+            bytes: 0,
+            state: State::Waiting,
             zoom: Zoom::Fit,
             shown_scale: 1.0,
             generation: 0,
@@ -272,6 +317,9 @@ impl ImageFile {
             last_check: None,
             source_size: None,
             limits,
+            looked: false,
+            looking: None,
+            fit: None,
             sender,
             receiver,
         }
@@ -279,44 +327,84 @@ impl ImageFile {
 
     /// 絵の一辺を `side_limit` 画素までに縮めて読む、小さく出す絵として開きます。読み込みの決まり（ファイルと
     /// 縦横の上限・裏のスレッドでのデコード・落ちても止まらない）はエディタのタブと同じで、そのほかに、同時に動く
-    /// デコードの数を抑え、ディスクを確かめるのは `THUMBNAIL_RECHECK_SECS` ごとにし、元の縦横を先に読みます。
-    pub(crate) fn open_limited(path: &Path, side_limit: usize) -> Self {
-        let mut file = Self::open(path);
+    /// デコードの数を抑え、ディスクを確かめるのは `THUMBNAIL_RECHECK_SECS` ごとにし、元の縦横を先に読みます。確かめるのも
+    /// 裏のスレッドです。
+    pub(crate) fn open_limited(side_limit: usize) -> Self {
+        let mut file = Self::unlooked(true);
         file.side_limit = side_limit.max(1);
         file.queued = true;
-        file.source_size = source_size(path, file.bytes, file.limits);
         file
     }
 
     /// 小さく出す絵として開きます（`open_limited` と同じ。ただしファイルの大きさと縦横の上限では断らない。投稿の
     /// 画像）。絵の一辺の上限は、元の縦横（ファイルの頭から読む）から `fit` が決めます（描く大きさに合わせて縮める。
     /// 縦横が読めなければ `MAX_TEXTURE_SIDE`）。
-    pub(crate) fn open_fitted(path: &Path, fit: impl FnOnce((u32, u32)) -> usize) -> Self {
-        let mut file = Self::open_unlimited(path);
+    pub(crate) fn open_fitted(fit: impl Fn((u32, u32)) -> usize + 'static) -> Self {
+        let mut file = Self::open_unlimited();
         file.queued = true;
-        file.source_size = source_size(path, file.bytes, false);
-        if let Some(size) = file.source_size {
-            file.side_limit = fit(size).clamp(1, MAX_TEXTURE_SIDE);
-        }
+        file.fit = Some(Box::new(fit));
         file
     }
 
+    /// 裏のスレッドが確かめたディスクの様子を受け取り、変わっていれば読み直します。`THUMBNAIL_RECHECK_SECS` ごとに、次を
+    /// 確かめ始めます。
+    fn look(&mut self, ctx: &egui::Context, path: &Path, now: f64) {
+        if let Some(looking) = &self.looking {
+            let found = match looking.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return,
+                Ok(found) => found,
+                Err(mpsc::TryRecvError::Disconnected) => None,
+            };
+            self.looking = None;
+            let first = !self.looked;
+            self.looked = true;
+            match found {
+                Some(found) => {
+                    self.stamp = found.stamp;
+                    self.bytes = found.bytes;
+                    self.state = found.state;
+                    self.source_size = found.source_size;
+                    if let (Some(fit), Some(size)) = (&self.fit, self.source_size) {
+                        self.side_limit = fit(size).clamp(1, MAX_TEXTURE_SIDE);
+                    }
+                    self.generation += u64::from(!first);
+                }
+                None if first => self.state = State::Failed(ImageError::Crashed),
+                None => {}
+            }
+        }
+        if self
+            .last_check
+            .is_some_and(|checked| now - checked < THUMBNAIL_RECHECK_SECS)
+        {
+            return;
+        }
+        self.last_check = Some(now);
+        let (sender, receiver) = mpsc::channel();
+        self.looking = Some(receiver);
+        let known = self.looked.then_some(self.stamp);
+        let (ctx, path, limits) = (ctx.clone(), path.to_path_buf(), self.limits);
+        std::thread::spawn(move || {
+            // 変わっていなければ中身は読まず、描き直しも頼まない（描くたびに確かめ続けない）。
+            let changed = known != Some(stamp(&path));
+            let _ = sender.send(changed.then(|| Look::at(&path, limits)));
+            if changed {
+                ctx.request_repaint();
+            }
+        });
+    }
+
     /// 小さく出す絵の今の様子。`now`（画面の時計の秒）が前に確かめてから `THUMBNAIL_RECHECK_SECS` 以上たっていれば、
-    /// ディスクで変わったかを確かめて読み直し（`refresh`）、まだなら裏で読み始めます（空きを待つこともある）。
+    /// ディスクで変わったかを裏のスレッドで確かめて読み直し（`look`）、まだなら裏で読み始めます（空きを待つこともある）。
     pub(crate) fn thumbnail(
         &mut self,
         ctx: &egui::Context,
         path: &Path,
         now: f64,
     ) -> Thumbnail<'_> {
-        if self
-            .last_check
-            .is_none_or(|checked| now - checked >= THUMBNAIL_RECHECK_SECS)
-        {
-            self.last_check = Some(now);
-            if self.refresh(path) {
-                self.source_size = source_size(path, self.bytes, self.limits);
-            }
+        self.look(ctx, path, now);
+        if !self.looked {
+            return Thumbnail::Loading(None);
         }
         self.poll(ctx, path);
         match &self.state {
@@ -748,30 +836,28 @@ mod tests {
         // テクスチャの上限（8192）を超える辺も、決めた上限（480）まで縮める（比は保つ）
         let wide = dir.path().join("wide.png");
         std::fs::write(&wide, png(9_000, 30)).unwrap();
-        let mut file = ImageFile::open_limited(&wide, 480);
+        let mut file = ImageFile::open_limited(480);
         let size = thumbnail_size(&mut file, &ctx, &wide).unwrap();
         assert_eq!(size[0], 480);
         assert!(size[1] <= 2);
         // 縦横の上限（MAX_IMAGE_SIDE）を超える絵は、デコードせずに読めないとする
         let huge = dir.path().join("huge.png");
         std::fs::write(&huge, png(MAX_IMAGE_SIDE + 1, 1)).unwrap();
-        let mut file = ImageFile::open_limited(&huge, 480);
+        let mut file = ImageFile::open_limited(480);
         assert_eq!(thumbnail_size(&mut file, &ctx, &huge), None);
         // 壊れた中身・無いファイルも、落ちずに読めないとする
         let broken = dir.path().join("broken.png");
         std::fs::write(&broken, b"not a png").unwrap();
-        let mut file = ImageFile::open_limited(&broken, 480);
+        let mut file = ImageFile::open_limited(480);
         assert_eq!(thumbnail_size(&mut file, &ctx, &broken), None);
         let gone = dir.path().join("gone.png");
-        let mut file = ImageFile::open_limited(&gone, 480);
+        let mut file = ImageFile::open_limited(480);
         assert_eq!(thumbnail_size(&mut file, &ctx, &gone), None);
         // 描くたびにディスクを見て、変わっていれば読み直す（tanacode は出すたびに読む）
         // ディスクを確かめるのは `THUMBNAIL_RECHECK_SECS` ごと（画面の時計を渡して確かめる。待たない）
         let changing = dir.path().join("changing.png");
         std::fs::write(&changing, png(10, 10)).unwrap();
-        let mut file = ImageFile::open_limited(&changing, 480);
-        // 元の縦横は、読み終わる前に分かる（絵の場所を先に取る）
-        assert_eq!(file.source_size, Some((10, 10)));
+        let mut file = ImageFile::open_limited(480);
         assert_eq!(
             thumbnail_size_at(&mut file, &ctx, &changing, 100.0),
             Some([10, 10])
@@ -783,11 +869,47 @@ mod tests {
             Some([10, 10])
         );
         let later = 100.0 + THUMBNAIL_RECHECK_SECS;
-        assert_eq!(
-            thumbnail_size_at(&mut file, &ctx, &changing, later),
-            Some([20, 5])
-        );
+        // 確かめ終わるまでは前の絵のまま。
+        for _ in crate::test_wait::tries() {
+            if thumbnail_size_at(&mut file, &ctx, &changing, later) == Some([20, 5]) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(file.size(), Some((20, 5)));
         assert_eq!(file.source_size, Some((20, 5)));
+    }
+
+    #[test]
+    fn 小さく出す絵は_ディスクを画面のスレッドで見ず_開くと戻らない物でも止まらない() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pipe.png");
+        let made = std::process::Command::new("mkfifo").arg(&path).status();
+        assert!(made.unwrap().success());
+        for mut file in [
+            ImageFile::open_limited(480),
+            ImageFile::open_fitted(|_| 480),
+            ImageFile::open_unlimited(),
+        ] {
+            assert!(matches!(
+                file.thumbnail(&ctx, &path, 0.0),
+                Thumbnail::Loading(None)
+            ));
+            assert_eq!(thumbnail_size(&mut file, &ctx, &path), None);
+        }
+        // できた画像は、次に確かめたときに出す。
+        let mut file = ImageFile::open_fitted(|(width, _)| width as usize / 2);
+        let made = dir.path().join("made.png");
+        assert_eq!(thumbnail_size_at(&mut file, &ctx, &made, 0.0), None);
+        std::fs::write(&made, png(40, 20)).unwrap();
+        for _ in crate::test_wait::tries() {
+            if thumbnail_size_at(&mut file, &ctx, &made, THUMBNAIL_RECHECK_SECS).is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(file.texture().unwrap().resolution(), [20, 10]);
     }
 
     #[test]

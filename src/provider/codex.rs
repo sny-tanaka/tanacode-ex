@@ -1120,7 +1120,7 @@ pub(super) fn is_usage_limit(error: &Value) -> bool {
 }
 
 /// Codex の失敗の知らせのわけ。型の印（app-server の `codexErrorInfo`。名前だけの字か、`{名前: {httpStatusCode}}`）で
-/// 見分けます。`codex exec --json` の知らせは文だけなので、見分けられない（`Unknown`）とします。
+/// 見分けます。`codex exec --json` の知らせは文だけなので、コンテキストの超過のほかは見分けられない（`Unknown`）とします。
 pub(super) fn cause_of_info(error: &Value) -> Cause {
     let info = &error["codexErrorInfo"];
     let (name, detail) = match info {
@@ -1129,17 +1129,26 @@ pub(super) fn cause_of_info(error: &Value) -> Cause {
             Some((name, detail)) => (name.as_str(), detail),
             None => return Cause::Unknown,
         },
-        _ => return Cause::Unknown,
+        _ => {
+            // Codex の決まった文（「Codex ran out of room in the model's context window. …」）。
+            let full = error["message"]
+                .as_str()
+                .is_some_and(|text| text.contains("ran out of room in the model's context window"));
+            return if full {
+                Cause::ContextFull
+            } else {
+                Cause::Unknown
+            };
+        }
     };
     if let Some(status) = detail["httpStatusCode"].as_u64() {
         return super::cause_of_status(u16::try_from(status).unwrap_or_default());
     }
     match name {
-        "contextWindowExceeded"
-        | "badRequest"
-        | "cyberPolicy"
-        | "bioPolicy"
-        | "misalignmentPolicyViolation" => Cause::Content,
+        "contextWindowExceeded" => Cause::ContextFull,
+        "badRequest" | "cyberPolicy" | "bioPolicy" | "misalignmentPolicyViolation" => {
+            Cause::Content
+        }
         // 応答が無かった（番号が無い）・401・429 と利用枠・混雑（529 にあたる）だけ。
         "httpConnectionFailed"
         | "responseStreamConnectionFailed"
@@ -1152,6 +1161,9 @@ pub(super) fn cause_of_info(error: &Value) -> Cause {
         | "projectSpendLimitExceeded"
         | "organizationSpendLimitExceeded"
         | "gatewaySpendLimitExceeded" => Cause::Elsewhere,
+        "internalServerError" | "responseStreamDisconnected" | "responseTooManyFailedAttempts" => {
+            Cause::LikelyElsewhere
+        }
         _ => Cause::Unknown,
     }
 }
@@ -1342,12 +1354,12 @@ mod tests {
     fn 失敗のわけは_codex_error_info_の型で見分ける() {
         for (info, cause) in [
             (json!("badRequest"), Cause::Content),
-            (json!("contextWindowExceeded"), Cause::Content),
+            (json!("contextWindowExceeded"), Cause::ContextFull),
             (json!("serverOverloaded"), Cause::Elsewhere),
             (json!("modelNotFound"), Cause::Unknown),
             (json!("rateLimitExceeded"), Cause::Elsewhere),
             (json!("unauthorized"), Cause::Elsewhere),
-            (json!("internalServerError"), Cause::Unknown),
+            (json!("internalServerError"), Cause::LikelyElsewhere),
             (json!("brand_new"), Cause::Unknown),
             (Value::Null, Cause::Unknown),
             (
@@ -1362,6 +1374,8 @@ mod tests {
             let error = json!({"message": "badRequest", "codexErrorInfo": info});
             assert_eq!(cause_of_info(&error), cause, "{error}");
         }
+        let exec = json!({ "message": "Codex ran out of room in the model's context window. Start a new thread." });
+        assert_eq!(cause_of_info(&exec), Cause::ContextFull);
     }
 
     #[test]

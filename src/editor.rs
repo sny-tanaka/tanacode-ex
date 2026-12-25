@@ -18,6 +18,7 @@ use crate::{
     widgets::Segment,
 };
 use eframe::egui::{self, FontId, Frame, RichText, Sense, Ui};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -145,6 +146,8 @@ enum Body {
     Binary,
     TooLarge,
     Failed(String),
+    /// まだ読んでいない（作業フォルダを替えて戻したタブ）。見せるときに読む。
+    Unread,
 }
 
 /// 文字のファイル。`saved` は最後に読んだか保存したときのディスクの中身です。
@@ -177,6 +180,8 @@ impl TextFile {
 
 struct OpenFile {
     path: PathBuf,
+    /// 開いたときに見ていた作業フォルダ。ほかのフォルダを見ている間に保存しても、このフォルダのタブとして残す。
+    home: PathBuf,
     /// ワークスペースからの相対パスを、`/` で区切ったもの。
     parts: Vec<String>,
     name: String,
@@ -256,12 +261,18 @@ enum Action {
 pub(crate) struct Editor {
     tabs: Vec<OpenFile>,
     active: usize,
+    /// 見ている作業フォルダ（`switch_root`）。
+    root: Option<PathBuf>,
+    /// ほかの作業フォルダを見ている間、開いていたファイルと選んでいたファイルを覚えておく（作業フォルダごと）。
+    kept: HashMap<PathBuf, (Vec<PathBuf>, Option<PathBuf>)>,
     /// 保存していない変更があるので、閉じてよいか聞いているタブ。
     confirm_close: Option<usize>,
     /// 書いている途中のレビューコメント。
     draft: Option<Draft>,
     /// ウォークスルーで示している範囲（ファイルと行）。
     pub(crate) highlight: Option<(PathBuf, usize, usize)>,
+    /// コメントと質問の場所を、作業フォルダからの相対パスでなくフルパスで書くか（受け手が別のフォルダで働くとき）。
+    pub(crate) full_places: bool,
     /// 空の状態の「⌘P で探す」が押された（呼ぶ側が `take_find_request` で受け取る）。
     find_requested: bool,
     /// PDF のビューアのページを開く口（内蔵ブラウザ。テストでは偽物）。
@@ -280,7 +291,6 @@ pub(crate) struct Ask {
 /// 書いている途中のレビューコメント。
 struct Draft {
     path: PathBuf,
-    relative: String,
     start: usize,
     end: usize,
     text: String,
@@ -293,9 +303,12 @@ impl Default for Editor {
         Self {
             tabs: Vec::new(),
             active: 0,
+            root: None,
+            kept: HashMap::new(),
             confirm_close: None,
             draft: None,
             highlight: None,
+            full_places: false,
             find_requested: false,
             pdf: pdf_view::CEF_BACKEND,
             diagrams: Diagrams::default(),
@@ -328,6 +341,13 @@ impl Editor {
             self.refresh(index);
             return;
         }
+        let body = read_body(path, self.pdf);
+        self.add_tab(root, path, body);
+        self.active = self.tabs.len() - 1;
+    }
+
+    /// タブを後ろに足します（選ぶタブは変えない）。
+    fn add_tab(&mut self, root: &Path, path: &Path, body: Body) {
         let relative = path.strip_prefix(root).unwrap_or(path);
         let parts: Vec<String> = relative
             .components()
@@ -339,16 +359,16 @@ impl Editor {
             .unwrap_or_default();
         self.tabs.push(OpenFile {
             path: path.to_path_buf(),
+            home: self.root.clone().unwrap_or_else(|| root.to_path_buf()),
             parts,
             name,
-            body: read_body(path, self.pdf),
+            body,
             goto: None,
             preview: has_preview(path).then_some(PreviewMode::Preview),
             showing_line: false,
             svg: None,
             git_lines: None,
         });
-        self.active = self.tabs.len() - 1;
     }
 
     /// ファイルを開いて、その行を見せます（検索の結果から開くとき）。
@@ -365,6 +385,8 @@ impl Editor {
         let pdf = self.pdf;
         let tab = &mut self.tabs[index];
         match &mut tab.body {
+            // まだ見せていないタブは、見せるときに読む（`load`）。
+            Body::Unread if index != self.active => {}
             Body::Text(file) if file.dirty() => {
                 if read_text(&tab.path).is_some_and(|disk| disk != file.saved) {
                     file.conflict = true;
@@ -397,7 +419,51 @@ impl Editor {
             .unwrap_or(0);
     }
 
-    /// ワークスペースを替えたときに閉じます。保存していない変更があるタブは残します。
+    /// 選んでいるタブをまだ読んでいなければ、読みます。
+    fn load(&mut self) {
+        if let Some(tab) = self.tabs.get_mut(self.active)
+            && matches!(tab.body, Body::Unread)
+        {
+            tab.body = read_body(&tab.path, self.pdf);
+        }
+    }
+
+    /// 見る作業フォルダを替えます。前のフォルダのタブは覚えて閉じ、`root` で前に開いていたタブを並べ直します。中身は
+    /// 選んでいるタブだけを読みます。保存していない変更があるタブは、どのフォルダを見ている間も残します。
+    pub(crate) fn switch_root(&mut self, root: Option<&Path>) {
+        let active = self.active_path().map(Path::to_path_buf);
+        if let Some(before) = self.root.take() {
+            // ほかのフォルダから残っているタブは、元のフォルダの側で覚えてある。
+            let paths = self
+                .tabs
+                .iter()
+                .filter(|tab| tab.home == before)
+                .map(|tab| tab.path.clone())
+                .collect();
+            self.kept.insert(before, (paths, active));
+        }
+        self.close_all();
+        self.root = root.map(Path::to_path_buf);
+        let Some(root) = root else {
+            return;
+        };
+        let (paths, active) = self.kept.remove(root).unwrap_or_default();
+        let mut unsaved = std::mem::take(&mut self.tabs);
+        for path in &paths {
+            if let Some(at) = unsaved.iter().position(|tab| tab.path == *path) {
+                self.tabs.push(unsaved.remove(at));
+            } else if path.exists() {
+                self.add_tab(root, path, Body::Unread);
+            }
+        }
+        self.tabs.append(&mut unsaved);
+        self.active = active
+            .and_then(|active| self.tabs.iter().position(|tab| tab.path == active))
+            .unwrap_or(0);
+        self.load();
+    }
+
+    /// タブを閉じます。保存していない変更があるタブは残します。
     pub(crate) fn close_all(&mut self) {
         self.tabs.retain(OpenFile::dirty);
         self.active = 0;
@@ -453,6 +519,11 @@ impl Editor {
 
     pub(crate) fn active_path(&self) -> Option<&Path> {
         self.tabs.get(self.active).map(|tab| tab.path.as_path())
+    }
+
+    /// 選んでいるタブを開いたときに見ていた作業フォルダ。
+    pub(crate) fn active_home(&self) -> Option<&Path> {
+        self.tabs.get(self.active).map(|tab| tab.home.as_path())
     }
 
     /// 選んでいる画像のタブが ⌘＋ と ⌘− を使うか。
@@ -537,7 +608,11 @@ impl Editor {
         if index >= self.tabs.len() {
             return;
         }
-        self.tabs.remove(index);
+        let tab = self.tabs.remove(index);
+        // ほかのフォルダのタブを閉じたら、そのフォルダに戻っても開き直さない。
+        if let Some((paths, _)) = self.kept.get_mut(&tab.home) {
+            paths.retain(|path| *path != tab.path);
+        }
         if index < self.active || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1);
         }
@@ -592,6 +667,7 @@ impl Editor {
             return None;
         }
         self.active = self.active.min(self.tabs.len() - 1);
+        self.load();
         let index = self.active;
         let mut save_now = false;
         let mut overwrite = false;
@@ -691,7 +767,11 @@ impl Editor {
                     }
                 });
         }
-        let relative = tab.parts.join("/");
+        let relative = if self.full_places {
+            tab.path.to_string_lossy().into_owned()
+        } else {
+            tab.parts.join("/")
+        };
         let mut asked = None;
         if let Some(draft) = &mut self.draft
             && draft.path == tab.path
@@ -708,7 +788,7 @@ impl Editor {
                 )
                 .show(ui, |ui| {
                     let place = ReviewComment {
-                        path: draft.relative.clone(),
+                        path: relative.clone(),
                         start: draft.start,
                         end: draft.end,
                         quote: String::new(),
@@ -747,6 +827,7 @@ impl Editor {
                                 text_button(ui, Icon::Add, &texts.comment_add, ButtonTone::Normal)
                             })
                             .inner
+                            .tip_keys(&texts.comment_add, "⌘Enter")
                             .clicked();
                         ask |= ui
                             .add_enabled_ui(ready, |ui| {
@@ -760,7 +841,7 @@ impl Editor {
                 });
             if ask && !draft.text.trim().is_empty() {
                 let location = ReviewComment {
-                    path: draft.relative.clone(),
+                    path: relative.clone(),
                     start: draft.start,
                     end: draft.end,
                     quote: String::new(),
@@ -776,7 +857,7 @@ impl Editor {
             }
             if add && !draft.text.trim().is_empty() {
                 comments.push(ReviewComment {
-                    path: draft.relative.clone(),
+                    path: relative.clone(),
                     start: draft.start,
                     end: draft.end,
                     quote: review::quote(&file.text, draft.start, draft.end),
@@ -856,6 +937,8 @@ impl Editor {
                 Body::Binary => notice(ui, &texts.binary),
                 Body::TooLarge => notice(ui, &texts.too_large),
                 Body::Failed(error) => notice(ui, error),
+                // 描く前に `load` で読んである。
+                Body::Unread => {}
             });
         if let Some(gutter) = clicked {
             let (start, end) = match (&self.draft, gutter.selection) {
@@ -874,7 +957,6 @@ impl Editor {
                 .unwrap_or_default();
             self.draft = Some(Draft {
                 path: tab.path.clone(),
-                relative,
                 start,
                 end,
                 text,
@@ -1441,6 +1523,97 @@ fn svg_preview(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 作業フォルダを替えて戻ると_開いていたタブも戻る() {
+        let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let file = |dir: &Path, name: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, "x").unwrap();
+            path
+        };
+        let (a, b, gone) = (
+            file(first.path(), "a.txt"),
+            file(first.path(), "b.txt"),
+            file(first.path(), "gone.txt"),
+        );
+        let mut editor = Editor::default();
+        editor.switch_root(Some(first.path()));
+        for path in [&a, &gone, &b] {
+            editor.open(first.path(), path);
+        }
+        editor.open(first.path(), &a);
+        editor.switch_root(Some(second.path()));
+        assert!(editor.tab_names().is_empty());
+        editor.open(second.path(), &file(second.path(), "c.txt"));
+        std::fs::remove_file(&gone).unwrap();
+        editor.switch_root(Some(first.path()));
+        assert_eq!(editor.tab_names(), ["a.txt", "b.txt"]);
+        assert_eq!(editor.active_path(), Some(a.as_path()));
+        editor.switch_root(Some(second.path()));
+        assert_eq!(editor.tab_names(), ["c.txt"]);
+    }
+
+    #[test]
+    fn 別のフォルダを見ている間に保存したタブも_元のフォルダに残る() {
+        let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let [a, b, c] = [
+            (first.path(), "a.txt"),
+            (first.path(), "b.txt"),
+            (second.path(), "c.txt"),
+        ]
+        .map(|(dir, name)| {
+            std::fs::write(dir.join(name), "x").unwrap();
+            dir.join(name)
+        });
+        let mut editor = Editor::default();
+        editor.switch_root(Some(first.path()));
+        editor.open(first.path(), &a);
+        editor.open(first.path(), &b);
+        editor.replace_text_for_test(0, "y");
+        editor.switch_root(Some(second.path()));
+        editor.open(second.path(), &c);
+        assert_eq!(editor.tab_names(), ["a.txt", "c.txt"]);
+        assert!(editor.save_all());
+        editor.switch_root(Some(first.path()));
+        assert_eq!(editor.tab_names(), ["a.txt", "b.txt"]);
+        editor.switch_root(Some(second.path()));
+        assert_eq!(editor.tab_names(), ["c.txt"]);
+        // 別のフォルダを見ている間に閉じたタブは、戻っても開き直さない。
+        editor.switch_root(Some(first.path()));
+        editor.open(first.path(), &a);
+        editor.replace_text_for_test(0, "z");
+        editor.switch_root(Some(second.path()));
+        let at = editor.tabs.iter().position(|tab| tab.path == a).unwrap();
+        editor.close(at);
+        editor.switch_root(Some(first.path()));
+        assert_eq!(editor.tab_names(), ["b.txt"]);
+    }
+
+    #[test]
+    fn フォルダを戻したら_見えているタブだけを読む() {
+        let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut editor = Editor::default();
+        editor.switch_root(Some(first.path()));
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(first.path().join(name), name).unwrap();
+            editor.open(first.path(), &first.path().join(name));
+        }
+        editor.switch_root(Some(second.path()));
+        editor.switch_root(Some(first.path()));
+        let unread = |editor: &Editor| {
+            let tabs = editor.tabs.iter();
+            tabs.map(|tab| matches!(tab.body, Body::Unread))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(unread(&editor), [true, false]);
+        editor.reload();
+        assert_eq!(unread(&editor), [true, false]);
+        // 選んだら読む。
+        editor.open(first.path(), &first.path().join("a.txt"));
+        assert_eq!(unread(&editor), [false, false]);
+        assert_eq!(editor.active_line_count(), Some(1));
+    }
 
     #[test]
     fn svgを絵にし_外のファイルは読まない() {

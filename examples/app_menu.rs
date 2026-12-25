@@ -1,5 +1,7 @@
 //! macOS のメニューの文言の切り替え。本物のメニューの部品を作り、メニューバーには出さずに確かめます。
 //! `harness = false` なので、`main` がそのままメインスレッドで動きます。
+//! `tests/` ではなく `examples/` に置く理由は `Cargo.toml` にあります。実行は `cargo test`（これだけなら
+//! `cargo test --example app_menu`）です。テスト以外でビルドしたときは何もしません。
 
 #![allow(
     dead_code,
@@ -7,12 +9,14 @@
     reason = "アプリのモジュールを取り込み、一部だけを使うため"
 )]
 
+#[cfg(test)]
 #[path = "../src/app_menu.rs"]
 mod app_menu;
+#[cfg(test)]
 #[path = "../src/shortcuts.rs"]
 mod shortcuts;
 
-#[cfg(target_os = "macos")]
+#[cfg(all(test, target_os = "macos"))]
 fn main() {
     use app_menu::{AppMenu, MenuBar, MenuTexts};
 
@@ -34,6 +38,9 @@ fn main() {
             minimize: t("minimize"),
             zoom: t("zoom"),
             fullscreen: t("fullscreen"),
+            help: t("help"),
+            guide: t("guide"),
+            guide_url: String::new(),
             shortcuts: shortcuts::SHORTCUTS
                 .iter()
                 .map(|def| (def.id, t(def.text)))
@@ -43,7 +50,7 @@ fn main() {
 
     let menu = AppMenu::build(&texts("ja")).expect("メニューを作れる");
     let before = menu.shown();
-    assert_eq!(before.len(), 14 + shortcuts::SHORTCUTS.len());
+    assert_eq!(before.len(), 16 + shortcuts::SHORTCUTS.len());
     assert!(
         before.iter().all(|text| text.starts_with("ja ")),
         "{before:?}"
@@ -68,5 +75,5 @@ fn main() {
     println!("メニューの文言の切り替え: ok");
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(all(test, target_os = "macos")))]
 fn main() {}

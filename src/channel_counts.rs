@@ -620,6 +620,11 @@ impl ChannelCounts {
             .or_else(|| self.base.threads.get(root).map(|fold| &**fold))
     }
 
+    /// チャンネル直下の未読（`UnreadTally::place`）。
+    pub(crate) fn top_unread(&self) -> PlaceUnread {
+        self.tally.place(None)
+    }
+
     /// スレッドの未読（`UnreadTally::place`）。
     pub(crate) fn thread_unread(&self, root: &str) -> PlaceUnread {
         self.tally.place(Some(root))

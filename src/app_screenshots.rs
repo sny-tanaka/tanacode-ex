@@ -432,9 +432,12 @@ fn sample_app(workspace: &std::path::Path) -> TanacodeApp {
                 answer: "税率ごとに分ける".to_owned(),
                 notes: Some("軽減税率を入れたときにも使うため".to_owned()),
                 preview: None,
+                typed: false,
             }],
             declined: false,
             closed: false,
+            delivered: Some(true),
+            reason: None,
         }),
     };
     channel.post_card(
@@ -715,6 +718,36 @@ fn screenshots_typical_request() {
     }
 }
 
+/// スレッドの依頼で作業中・停止を待っている・順番待ちの行。`-en` は英語。
+#[test]
+#[ignore]
+fn screenshots_thread_work() {
+    for (name, is_ja) in [("thread-work", true), ("thread-work-en", false)] {
+        shoot_with(name, |app, _| {
+            app.l = L10n::load(is_ja);
+            let root_post = post_id(app, "`src/tax.ts` を直しました");
+            let at = (app.channels[0].id.clone(), root_post.clone());
+            for (name, stops) in [("coder", false), ("reviewer", true)] {
+                let index = index_of(app, name);
+                let agent = &mut app.agents[index];
+                let (cancel, _) = runtime::cancel_pair();
+                if stops {
+                    cancel.cancel();
+                }
+                agent.busy = true;
+                agent.cancel = Some(cancel);
+                agent.origin_post = Some(at.clone());
+            }
+            let designer = index_of(app, "designer");
+            app.agents[designer].busy = true;
+            let text = "@designer 見本の PDF も更新してください。".to_owned();
+            app.publish(0, Member::User, text, Some(root_post.clone()), 0.0);
+            app.open_thread(root_post);
+            side(app, WorkbenchTab::Overview);
+        });
+    }
+}
+
 /// チャンネルで頼んだ作業が、エラーと利用枠の上限で停止した所。
 #[test]
 #[ignore]
@@ -768,6 +801,7 @@ fn post_id(app: &TanacodeApp, starts: &str) -> String {
 /// coder の会話（読む・書く・差分・確認のカード・作業中）。
 fn coder_conversation(app: &mut TanacodeApp) -> usize {
     let coder = index_of(app, "coder");
+    let root_post = post_id(app, "`src/tax.ts` を直しました");
     app.select_agent(coder);
     let label = "Claude Code · claude-sonnet-5-5".to_owned();
     let agent = &mut app.agents[coder];
@@ -775,6 +809,7 @@ fn coder_conversation(app: &mut TanacodeApp) -> usize {
         header: "#invoice で @master から".to_owned(),
         text: "@coder `src/tax.ts` を、決め打ちの 8% から設定で変えられるようにしてください。"
             .to_owned(),
+        post: Some((app.channels[0].id.clone(), root_post)),
     });
     agent.busy = true;
     agent.run_started = Some(0.0);
@@ -1800,6 +1835,15 @@ fn screenshots() {
     shoot_with("02-channel", |app, root| {
         side(app, WorkbenchTab::Overview);
         open_file(app, root, "README.md");
+    });
+    // 概要の「覚えておくこと」の見出しの ＋ を押して、追加の欄を開いた形。
+    shoot_with("02ad-overview-adding", |app, root| {
+        side(app, WorkbenchTab::Overview);
+        open_file(app, root, "README.md");
+        // 別のチャンネルに移った扱いで欄が閉じないよう、このチャンネルを読み込み済みにしておく（中身は読み直す）。
+        app.overview_view.loaded = Some((app.channels[0].id.clone(), u64::MAX, false));
+        app.overview_view.adding = Some(channel_memo::Section::Remember);
+        app.overview_view.focus_add = true;
     });
     // 古いアーカイブとして消したエージェント（名簿の @reviewer）の投稿。同じチャンネルに同じ名前の今の @reviewer が
     // いるので、消えた方の書き手の名前の横に「退出」の印（Logout）が付く。顔は名簿に残したもの。
@@ -2986,18 +3030,21 @@ fn screenshots_mcp_tools_offered() {
         },
         |h| {
             // サーバーの行を開き、ツールの行が見えるところまで送る。
-            h.query_all_by_label("● github")
+            h.query_all_by_label_contains("github · ")
                 .next()
                 .unwrap()
                 .scroll_to_me();
             for _ in 0..5 {
                 h.step();
             }
-            h.query_all_by_label("● github").next().unwrap().click();
+            h.query_all_by_label_contains("github · ")
+                .next()
+                .unwrap()
+                .click();
             for _ in 0..5 {
                 h.step();
             }
-            h.query_all_by_label("delete_repo  [壊しうる]")
+            h.query_all_by_label("delete_repo")
                 .next()
                 .or_else(|| h.query_all_by_label_contains("delete_repo").next())
                 .unwrap()
@@ -3679,8 +3726,10 @@ fn screenshots_public_notices() {
         }
         let name = format!("01-welcome-connect{language}");
         if wanted(&name) {
-            let app =
+            let mut app =
                 TanacodeApp::with_settings(&egui::Context::default(), Settings::default(), is_ja);
+            // 名前のステップを済ませ、接続のステップを開く。
+            app.profile_step.close();
             let mut h = harness(app);
             h.run_steps(3);
             show(&mut h, &l.t("welcome_connect_help"));
@@ -4870,6 +4919,117 @@ fn screenshots_queue() {
     crop(name, area);
 }
 
+/// 最適化圧縮の失敗。`manual` はボタンで始めた圧縮か（偽なら、返事のあとの自動の圧縮）、`offer` は原因を見分けられず、
+/// どうするかを選んでもらうか。
+fn failed_compaction(app: &mut TanacodeApp, manual: bool, offer: bool) {
+    let coder = coder_conversation(app);
+    app.agents[coder].pending_permission = None;
+    let tx = app.agents[coder].tx.clone();
+    let mut events = Vec::new();
+    if manual {
+        app.agents[coder].items.push(ChatItem::Notice {
+            text: app.l.t("compact_requested"),
+            kind: NoticeKind::Compacted,
+        });
+        events.push(compact::Event::Started(compact::Trigger::Manual));
+    } else {
+        tx.send(UiEvent::Delta(
+            "税率を `src/settings.ts` から読むようにし、テストも通りました。".to_owned(),
+        ))
+        .unwrap();
+        events.push(compact::Event::Started(compact::Trigger::Auto {
+            percent: 82,
+            mid_turn: false,
+        }));
+    }
+    events.push(compact::Event::Failed {
+        error: if offer {
+            "HTTP 400: Invalid request."
+        } else {
+            "HTTP 503: The server is overloaded. Please try again later."
+        }
+        .to_owned(),
+        offer,
+    });
+    for event in events {
+        tx.send(UiEvent::Compact(event)).unwrap();
+    }
+    tx.send(UiEvent::Finished).unwrap();
+    app.handle_events(6.0);
+}
+
+/// 最適化圧縮の失敗: 返事のあとの失敗の 1 行・ボタンで始めて待てば直る失敗のとき（帯なし）・原因を見分けられない
+/// ときの帯（列が狭いときも）・消去して再開する確認。
+#[test]
+#[ignore]
+fn screenshots_compact_failed() {
+    // 切り抜きは、`label` の文字の高さを中心にした 500 点四方（2 倍の画素で 1,000 ピクセル）まで。横は、確認なら文字の
+    // 中心、ほかは会話の列の左端に合わせる。
+    let take = |name: &str,
+                (manual, offer): (bool, bool),
+                label: &str,
+                act: &dyn Fn(&mut Harness<'static, TanacodeApp>)| {
+        if !wanted(name) {
+            return;
+        }
+        let (_dir, root) = sample_workspace();
+        let mut app = sample_app(&root);
+        failed_compaction(&mut app, manual, offer);
+        let label = app.l.t(label);
+        let label = label.split('{').next().unwrap().to_owned();
+        let mut h = harness(app);
+        h.run_steps(3);
+        act(&mut h);
+        shoot(&mut h, name);
+        let center = h
+            .get_all_by_label_contains(&label)
+            .last()
+            .unwrap()
+            .rect()
+            .center();
+        let window = h.ctx.content_rect();
+        let size = egui::Vec2::splat(500.0).min(window.size());
+        let mut min = center - size / 2.0;
+        if h.state().resetting.is_none() {
+            min.x = tokens::COL_LEFT;
+        }
+        let min = min.clamp(window.min, window.max - size);
+        crop(name, egui::Rect::from_min_size(min, size));
+    };
+    let open = |h: &mut Harness<'static, TanacodeApp>| {
+        let label = h.state().l.t("compact_reset_open");
+        h.get_by_label(&label).click();
+        h.run_steps(3);
+    };
+    let nothing = |_: &mut Harness<'static, TanacodeApp>| {};
+    take(
+        "10f-compact-failed-auto",
+        (false, false),
+        "compact_failed",
+        &nothing,
+    );
+    take(
+        "10j-compact-failed-temporary",
+        (true, false),
+        "compact_failed",
+        &nothing,
+    );
+    let offered = "compact_reset_open";
+    take("10g-compact-failed-offer", (true, true), offered, &nothing);
+    take(
+        "10h-compact-failed-offer-narrow",
+        (true, true),
+        offered,
+        &narrow_chat,
+    );
+    take(
+        "10i-compact-reset-confirm",
+        (true, true),
+        "compact_reset_detail",
+        &open,
+    );
+}
+
 /// 会話の列の右の境を引いて、いちばん狭くします。
 fn narrow_chat(h: &mut Harness<'static, TanacodeApp>) {
     let edge = tokens::COL_LEFT + super::CHAT_WIDTH.0;
@@ -4906,6 +5066,7 @@ fn screenshots_update_wait() {
         ));
         // 待つ間に入力欄から送り、アップデートのあとに送るよう取っておいた依頼。
         app.agents[coder].inbox.push_back(Delivery {
+            parts: Default::default(),
             header: app.l.t("update_queued_header"),
             text: "テストも足して".to_owned(),
             prompt: "テストも足して".to_owned(),
@@ -4960,11 +5121,13 @@ fn screenshots_update_wait() {
 /// `open` なら、最初の考えと hooks の結果を開いておく（既定は畳む）。
 fn thinking_conversation(app: &mut TanacodeApp, open: bool) {
     use crate::aside::{Aside, AsideKind};
+    let root_post = post_id(app, "`src/tax.ts` を直しました");
     let coder = index_of(app, "coder");
     app.select_agent(coder);
     app.agents[coder].items.push(ChatItem::Mention {
         header: "#invoice で @master から".to_owned(),
         text: "@coder `src/tax.ts` の税率を設定で変えられるようにしてください。".to_owned(),
+        post: Some((app.channels[0].id.clone(), root_post)),
     });
     app.agents[coder].current_label = "Claude Code · claude-sonnet-5-5".to_owned();
     let tool = |id: &str, name: &str, kind: ToolKind, summary: &str| UiEvent::ToolStarted {
@@ -6008,10 +6171,12 @@ fn screenshots_path_hover() {
 fn screenshots_todo_tray() {
     shoot_with("04i-agent-todo-folded", |app, _| {
         todo_conversation(app);
+        side(app, WorkbenchTab::Memo);
     });
     shoot_with("04j-agent-todo-open", |app, _| {
         let list = todo_conversation(app);
         app.todo_open.insert(list);
+        side(app, WorkbenchTab::Memo);
     });
 }
 
@@ -6252,5 +6417,250 @@ fn screenshots_local_server() {
         shoot_with(&format!("04u-local-server-failed{suffix}"), |app, _| {
             talk(app, true);
         });
+    }
+}
+
+/// 列の幅を見る場面（`w-<大きさ>-<右に出す物>`）。1440×900・1100×600 と、それぞれの 110%。どれもスレッドを開いておく。
+#[test]
+#[ignore]
+fn screenshots_widths() {
+    let sizes = [
+        ("1440", 1440.0, 900.0, 1.0),
+        ("1440-110", 1440.0, 900.0, 1.1),
+        ("1100", 1100.0, 600.0, 1.0),
+        ("1100-110", 1100.0, 600.0, 1.1),
+    ];
+    for (size, width, height, zoom) in sizes {
+        for (place, tab) in [
+            ("panel", WorkbenchTab::Overview),
+            ("editor", WorkbenchTab::Editor),
+        ] {
+            let name = format!("w-{size}-{place}");
+            if !wanted(&name) {
+                continue;
+            }
+            let (_dir, root) = sample_workspace();
+            let mut app = sample_app(&root);
+            let root_post = post_id(&app, "`src/tax.ts` を直しました");
+            app.open_thread(root_post);
+            side(&mut app, WorkbenchTab::Overview);
+            let mut h = harness_wide(app, width);
+            h.set_size(egui::vec2(width, height));
+            h.step();
+            h.ctx.set_zoom_factor(zoom);
+            h.step();
+            let app = h.state_mut();
+            let folder = app.agent().workspace.clone().unwrap();
+            app.editor.open(&folder, &folder.join("src/tax.ts"));
+            app.tab = tab;
+            shoot(&mut h, &name);
+        }
+    }
+}
+
+/// 点検の指摘を直した所: ステータスバーと左の一覧の今の依頼・もう一度の依頼と始められない理由・Tab で選んだ投稿・
+/// 確認しない操作の一覧・作業フォルダのメニュー・「最新へ戻る」と確認のカードのボタン・名前を後で決めた案内・
+/// 英語の MCP と Web の確認カード。
+#[test]
+#[ignore]
+fn screenshots_review_fixes() {
+    let command = |command: &str| PermissionDetail::Command {
+        command: command.to_owned(),
+        timeout_secs: 60,
+        background: false,
+    };
+    let steps = |h: &mut Harness<'static, TanacodeApp>, count: usize| {
+        for _ in 0..count {
+            h.step();
+        }
+    };
+    let wheel = |h: &mut Harness<'static, TanacodeApp>, at: egui::Pos2, up: f32| {
+        h.hover_at(at);
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, up),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+        });
+    };
+    shoot_with("20a-channel-status", |app, _| {
+        coder_conversation(app);
+        let reviewer = index_of(app, "reviewer");
+        let agent = &mut app.agents[reviewer];
+        agent.busy = true;
+        agent.run_started = Some(0.0);
+        let request = "税率の変更をレビューして、端数の扱いを確かめてください。";
+        agent.items.push(ChatItem::User(request.to_owned()));
+        agent.run_item = Some(agent.items.len() - 1);
+        app.select_channel(0);
+        side(app, WorkbenchTab::Overview);
+    });
+    shoot_with("20b-ask-again", |app, _| {
+        // worktree の用意を待たず、すぐ始めようとして断られる形にする。
+        app.preparing_worktrees.clear();
+        app.preparing_notes.clear();
+        let text = "@coder @reviewer 端数の扱いをそろえてください。".to_owned();
+        let root_post = app.channels[0].post(Member::User, text, None, vec![]);
+        let at = (app.channels[0].id.clone(), root_post.clone());
+        let now = store::now_secs();
+        for name in ["coder", "reviewer"] {
+            let index = index_of(app, name);
+            app.agents[index].origin_post = Some(at.clone());
+            assert!(app.fail_in_thread(index, channel::WorkEnd::Failed { at: now }));
+        }
+        let coder = app.agents[index_of(app, "coder")].key.clone();
+        app.settings.connections.clear();
+        app.ask_again(0, &root_post, &coder, 0.0);
+        side(app, WorkbenchTab::Overview);
+    });
+    shoot_acting(
+        "20c-post-focus",
+        |app, _| side(app, WorkbenchTab::Overview),
+        |h| {
+            let post = post_id(h.state(), "メモ: 軽減税率");
+            let id = egui::Id::unique("post_focus").with((PostColumn::Channel, post));
+            h.ctx.memory_mut(|memory| memory.request_focus(id));
+            steps(h, 3);
+        },
+    );
+    for (name, is_ja) in [("20d-allowed", true), ("20d-allowed-en", false)] {
+        shoot_acting(
+            name,
+            |app, _| {
+                app.l = L10n::load(is_ja);
+                let coder = index_of(app, "coder");
+                let permissions = app.agents[coder].permissions.clone();
+                let mut permissions = permissions.lock().unwrap();
+                let long = "set -e\nnpm ci\nnpm run lint -- --max-warnings 0 --report-unused-disable-directives\nnpm test -- src/tax.test.ts\nnpm run build\nls -la dist\ndu -sh dist";
+                for detail in [
+                    command("npm test"),
+                    command(long),
+                    PermissionDetail::McpTool {
+                        server: "github".to_owned(),
+                        tool: "create_issue".to_owned(),
+                        arguments: String::new(),
+                    },
+                    PermissionDetail::McpResource {
+                        server: "github".to_owned(),
+                        uri: "issue://1".to_owned(),
+                    },
+                    PermissionDetail::WebFetch {
+                        host: "www.example.com".to_owned(),
+                        url: "https://www.example.com/tax".to_owned(),
+                    },
+                ] {
+                    permissions.remember(&detail);
+                }
+                drop(permissions);
+                app.select_agent(coder);
+                side(app, WorkbenchTab::AgentSettings);
+            },
+            |h| {
+                let label = h.state().l.t("session_allowed");
+                h.get_by_label(&label).scroll_to_me();
+                steps(h, 10);
+            },
+        );
+    }
+    shoot_acting(
+        "20e-folder-menu",
+        |app, root| {
+            let coder = index_of(app, "coder");
+            let own = root.join("src");
+            app.agents[coder].workspace = Some(own);
+            app.select_channel(0);
+            side(app, WorkbenchTab::Overview);
+        },
+        |h| {
+            let label = h.state().l.t("activity_owner_folder").replace("{path}", "");
+            h.query_all_by_label_contains(&label)
+                .next()
+                .unwrap()
+                .click();
+            steps(h, 5);
+        },
+    );
+    for (name, narrow, up) in [
+        ("20f-latest-card", false, 70.0),
+        ("20f-latest-card-narrow", true, 70.0),
+    ] {
+        shoot_acting(
+            name,
+            |app, _| {
+                // スレッドを開くと列が狭くなり、カードのボタンが縦に積まれる。
+                if narrow {
+                    let root_post = post_id(app, "`src/tax.ts` を直しました");
+                    app.open_thread(root_post);
+                }
+                side(app, WorkbenchTab::Overview);
+            },
+            |h| {
+                wheel(h, egui::pos2(400.0, 300.0), up);
+                steps(h, 10);
+            },
+        );
+    }
+    if wanted("20g-welcome-later") {
+        let app = TanacodeApp::with_settings(&egui::Context::default(), Settings::default(), true);
+        let mut h = harness(app);
+        steps(&mut h, 3);
+        h.get_by_label("後で決める").scroll_to_me();
+        steps(&mut h, 20);
+        h.get_by_label("後で決める").click();
+        steps(&mut h, 3);
+        shoot(&mut h, "20g-welcome-later");
+    }
+    for (name, detail) in [
+        (
+            "20h-mcp-card-en",
+            PermissionDetail::McpTool {
+                server: "github".to_owned(),
+                tool: "create_issue".to_owned(),
+                arguments: "{\n  \"title\": \"Tax rate is fixed\",\n  \"labels\": [\"bug\"]\n}"
+                    .to_owned(),
+            },
+        ),
+        (
+            "20i-web-card-en",
+            PermissionDetail::WebFetch {
+                host: "www.example.com".to_owned(),
+                url: "https://www.example.com/guides/consumption-tax/rounding".to_owned(),
+            },
+        ),
+    ] {
+        shoot_acting(
+            name,
+            |app, _| {
+                app.l = L10n::load(false);
+                let reviewer = index_of(app, "reviewer");
+                app.select_agent(reviewer);
+                let agent = &mut app.agents[reviewer];
+                let request = "Check the tax rules and file an issue.";
+                agent.items.push(ChatItem::User(request.to_owned()));
+                let (answer, answered) = oneshot::channel();
+                let request = PermissionRequest {
+                    master_note: None,
+                    route: crate::delegation::Route::AskMaster(crate::delegation::Risk::Command(
+                        crate::delegation::CommandRisk::Known(
+                            crate::delegation::RiskyCommand::GitPush,
+                        ),
+                    )),
+                    agent: "Codex · gpt-5.5-codex".to_owned(),
+                    description: None,
+                    detail,
+                    skill_call: None,
+                    answer,
+                };
+                agent.tx.send(UiEvent::Permission(request)).unwrap();
+                app.handle_events(0.0);
+                std::mem::forget(answered);
+            },
+            |h| {
+                narrow_chat(h);
+                h.hover_at(egui::pos2(5.0, 5.0));
+                steps(h, 5);
+            },
+        );
     }
 }

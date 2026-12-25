@@ -327,7 +327,9 @@ impl Lease {
                     _ => return error,
                 }
             }
-            None if answered && cause != Cause::Unknown => return error,
+            None if answered && !matches!(cause, Cause::Unknown | Cause::LikelyElsewhere) => {
+                return error;
+            }
             None => crate::locale::text("server_not_ours"),
         };
         refused(cause, format!("{error}\n{note}"))

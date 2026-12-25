@@ -33,10 +33,23 @@ const MAX_ITEMS: usize = 20;
 pub(crate) enum Cause {
     /// 依頼の中身のせいで断られた（形・大きさ・読めない画像など）。同じ物を送り直しても断られる。
     Content,
+    /// 依頼の中身のうち、会話がコンテキストの大きさを超えたと接続先が知らせた。会話を減らすまで断られる。控えの扱いは
+    /// `Content` と同じ。
+    ContextFull,
     /// 中身に関わらないと分かる失敗（応答が無かった・401・429 と利用枠・529）。何度でも持ち越す。
     Elsewhere,
+    /// 中身に関わらない見込みが高いが、言い切れない（サーバーの不調・途中の切断・支払い）。会話を減らしても直らないとみなす。
+    /// 画像を読めないモデルを 5xx で断る接続先もあるので、控えの扱いは `Unknown` と同じ。
+    LikelyElsewhere,
     /// どちらか見分けられない（ほかの番号・わけの分からない失敗）。
     Unknown,
+}
+
+impl Cause {
+    /// 待つかログインし直せば直る見込みで、会話を減らしても直らない失敗か。
+    pub(crate) fn outside_conversation(self) -> bool {
+        matches!(self, Self::Elsewhere | Self::LikelyElsewhere)
+    }
 }
 
 /// 依頼の終わり方。
@@ -544,6 +557,10 @@ struct State {
     request: Option<Undelivered>,
     /// この依頼に添えた画像のうち、まだどこにも保存されていない物。
     unsaved: Vec<Image>,
+    /// Provider 側の会話に、取りやめた最適化圧縮の仕上げの依頼が残っている（`ProviderSession::wrap_up_left`）。
+    wrap_up_left: bool,
+    /// この依頼の文を組んだ（`wrap_up_left` なら、取りやめたと伝える文を添えた）。
+    wrap_up_told: bool,
     /// 接続が依頼を受け取った。
     taken: bool,
     /// モデルに渡った。
@@ -565,6 +582,9 @@ impl State {
     fn deliver(&mut self) {
         if std::mem::replace(&mut self.delivered, true) {
             return;
+        }
+        if self.wrap_up_told {
+            self.wrap_up_left = false;
         }
         let mut read = Vec::new();
         if self.lent {
@@ -611,6 +631,8 @@ impl Handover {
             shortened: Vec::new(),
             request,
             unsaved: Vec::new(),
+            wrap_up_left: false,
+            wrap_up_told: false,
             taken: false,
             delivered: false,
             held: Vec::new(),
@@ -756,6 +778,38 @@ impl Handover {
         prompt
     }
 
+    /// Provider 側の会話に、取りやめた圧縮の仕上げの依頼が残っているか。
+    pub(crate) fn wrap_up_left(&self) -> bool {
+        self.state().is_some_and(|state| state.wrap_up_left)
+    }
+
+    pub(crate) fn set_wrap_up_left(&self, left: bool) {
+        if let Some(mut state) = self.state() {
+            state.wrap_up_left = left;
+        }
+    }
+
+    /// CLI に渡す文を組む。`resumed`（CLI 側の会話の続き）で仕上げの依頼が残っていれば、取りやめたと伝える文を返す。
+    pub(crate) fn tell_wrap_up(&self, resumed: bool) -> Option<&'static str> {
+        let mut state = self.state()?;
+        state.wrap_up_told = true;
+        (resumed && state.wrap_up_left).then_some(crate::compact::WRAP_UP_CANCELLED)
+    }
+
+    /// 会話を置き換えて、この依頼の文と、この依頼で渡す控えの文を、どれも会話の `at` の位置に入れ直した。
+    pub(crate) fn requests_moved(&self, at: usize) {
+        if let Some(mut state) = self.state() {
+            if let Some(request) = state.request.as_mut() {
+                request.at = Some(at);
+            }
+            if state.lent {
+                for item in &mut state.carried.items {
+                    item.at = Some(at);
+                }
+            }
+        }
+    }
+
     /// 圧縮で会話を置き換えた。前に渡らなかった文も会話から消えたので、次に渡すときは文を添え直す。
     pub(crate) fn history_replaced(&self) {
         if let Some(mut state) = self.state() {
@@ -813,13 +867,13 @@ impl Handover {
             End::Failed(Cause::Elsewhere) => {}
             // 控えを添えていたなら、断られたのは控えのせいかもしれないので、控えだけを捨てて、この依頼は残す（この依頼の
             // せいなら、次に断られたときに捨てる）。
-            End::Failed(Cause::Content) if lent => {
+            End::Failed(Cause::Content | Cause::ContextFull) if lent => {
                 let dropped = left.items.drain(..);
                 left.dropped = forget(history, &cut, dropped, &mut left.forgotten);
             }
             // 文は会話に残す（次の依頼で、会話ごとか、会話の写しで渡る。写しから落ちたら `left_out`）。
-            End::Failed(Cause::Content) => request = None,
-            End::Failed(Cause::Unknown) if lent => {
+            End::Failed(Cause::Content | Cause::ContextFull) => request = None,
+            End::Failed(Cause::Unknown | Cause::LikelyElsewhere) if lent => {
                 for item in &mut left.items {
                     item.failures += 1;
                 }
@@ -829,7 +883,7 @@ impl Handover {
                 left.items = kept;
                 left.dropped = forget(history, &cut, dropped, &mut left.forgotten);
             }
-            End::Failed(Cause::Unknown) => {}
+            End::Failed(Cause::Unknown | Cause::LikelyElsewhere) => {}
         }
         if let Some(request) = request {
             left.items.push(request);
@@ -1042,6 +1096,19 @@ mod tests {
         let prompt = handover.lend(history, prompt, &mut Vec::new(), None);
         history.push(Message::User(prompt));
         handover
+    }
+
+    #[test]
+    fn 会話を減らしても直らない失敗を_わけで見分ける() {
+        for (cause, outside) in [
+            (Cause::Elsewhere, true),
+            (Cause::LikelyElsewhere, true),
+            (Cause::Content, false),
+            (Cause::ContextFull, false),
+            (Cause::Unknown, false),
+        ] {
+            assert_eq!(cause.outside_conversation(), outside, "{cause:?}");
+        }
     }
 
     #[test]

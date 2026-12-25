@@ -35,6 +35,9 @@ pub(crate) struct WalkView {
     diff: Option<((String, usize, usize), Option<Patch>)>,
 }
 
+/// 点で並べるステップの数の上限。超えたら点の代わりに「12/34」を出します。
+const MAX_DOTS: usize = 12;
+
 /// 吹き出しでの操作。
 pub(crate) enum Action {
     Go(usize),
@@ -112,10 +115,10 @@ fn header(ui: &mut Ui, title: &str, count: Option<&str>, place: &str, close: &st
                 let room = (ui.available_width() - count_width).max(0.0);
                 ui.scope(|ui| {
                     ui.set_max_width(room);
-                    ui.add(label(title, &caption, theme::IDE).truncate());
+                    ui.add(label(title, &caption, theme::TEXT_SECONDARY).truncate());
                 });
                 if let Some(count) = count {
-                    ui.add(label(count, &caption, theme::IDE).extend());
+                    ui.add(label(count, &caption, theme::TEXT_SECONDARY).extend());
                 }
             });
         });
@@ -166,6 +169,7 @@ impl WalkView {
             .frame(frame)
             .show(ui, |ui| {
                 let top = ui.cursor().top();
+                // 何番目かは、下の点の並び（多くて並べないときだけ文字）で出す。
                 let count = texts
                     .count
                     .replace("{step}", &(current + 1).to_string())
@@ -174,7 +178,7 @@ impl WalkView {
                     (texts.aside.clone(), None)
                 } else {
                     let title = texts.header.replace("{title}", &walkthrough.title);
-                    (title, Some(count.as_str()))
+                    (title, (total > MAX_DOTS).then_some(count.as_str()))
                 };
                 if header(ui, &title, count, &step.location(), &texts.close) {
                     action = Some(Action::Close);
@@ -249,6 +253,7 @@ impl WalkView {
                                     text_button(ui, Icon::Send, &texts.ask, ButtonTone::Primary)
                                 })
                                 .inner
+                                .tip_keys(&texts.ask, "Enter")
                                 .clicked();
                             let id = ui.scope_id().with("walkthrough_question");
                             let response = crate::widgets::TextField::single(&mut self.question)
@@ -299,7 +304,7 @@ impl WalkView {
                         action = Some(Action::Close);
                     }
                     // 見たステップの印。
-                    for index in 0..total {
+                    for index in 0..if total > MAX_DOTS { 0 } else { total } {
                         let color = if index == current {
                             theme::IDE
                         } else if walkthrough.visited.contains(&index) {
@@ -321,7 +326,7 @@ impl WalkView {
 }
 
 /// 帯（エージェントが示している場所を利用者が見ていないとき・閉じたウォークスルー）。案内の Banner
-/// （Walkthrough `IDE`）で、押すと開くかを返します。
+/// （Walkthrough）で、押すと開くかを返します。
 pub(crate) fn band(ui: &mut Ui, text: &str, open: &str) -> bool {
     crate::status_ui::Banner::new(crate::status_ui::BannerMark::Guide(Icon::Walkthrough), text)
         .show(

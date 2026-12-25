@@ -196,7 +196,7 @@ pub(crate) fn render(source: &Source, options: Options, texts: &Texts) -> String
                     markdown(&tilde(text))
                 );
             }
-            Entry::Mention { header, text } => {
+            Entry::Mention { header, text, .. } => {
                 let _ = writeln!(
                     body,
                     "<section class=\"user\"><div class=\"who\">{}</div>{}</section>",

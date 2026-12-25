@@ -66,6 +66,8 @@
 | エラーの文の頭 | AlertCircle | |
 | 情報 | InfoCircle | |
 | 概要・メモ | ListView / Checklist | 概要は ListView、メモは Checklist（右のアイコンバーの実物） |
+| 確認のカードの「このセッションで許可」 | Unlock | 今後の確認も外すので、1 回だけの「許可する」（Check）と分ける |
+| ワークフローの実行中の段階とエージェント | ArrowRight `TEXT_PRIMARY` | 「やること」のいまの行と同じ。回さない |
 | メモの「やること」の進み具合（入力欄の上のトレイ） | Checklist | 右のメモのタブと同じ。カードの印は 済み CheckCircle `OK`・いま ArrowRight `TEXT_PRIMARY`・まだ 空の丸 `TEXT_TERTIARY`。紫 `IDE` は選択とフォーカスだけなので使わず、いまの行は字 `TEXT_PRIMARY`、ほかは `TEXT_SECONDARY` と字の明るさで分ける |
 | 子エージェント・ワークフロー・委任 | Flow | 会話の中（カード・出来事の行・確認） |
 | タスクの一覧の種類の印（入力欄の上のトレイ・タスクのパネル） | コマンドは Terminal、委任は Flow、ワークフローは **TreeView** | 同じ行に並ぶので、ワークフローだけ段が下がる形にして委任と見分ける |

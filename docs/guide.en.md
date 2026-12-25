@@ -143,13 +143,53 @@ The result of work you ask for in a channel is posted in the thread, so finishin
 
 When you return to "Active" from "Busy" or "Away", a notice at the bottom right shows each channel where "For you" in the overview gained items meanwhile.
 
-Mentions of you and things waiting for your answer are collected in the Inbox in the sidebar. Threads lists the threads from every channel, most recent reply first. You can name a thread from its header or by right-clicking it.
+Mentions of you and things waiting for your answer are collected in the Inbox in the sidebar. Threads lists the threads from every channel, most recent reply first. You can name a thread from its header or by right-clicking it. Press ⇧⌘A to open the things waiting for your answer one by one, in the same order as the Inbox.
+
+### Mentions and completion
+
+Type `@` in the input box to pick a member, or a file when you are in an agent's conversation. There, `/` picks a command or skill.
+
+A channel post without a mention notifies no one and stays as a note. Turn on "Respond to posts without a mention" in the members dialog, and your posts without a mention, in the channel and its threads, reach the channel master.
+
+- Agents' posts and posts that mention someone else are not sent.
+- The master replies only when needed. Posts you write while it is working arrive together when it is done.
+- This is a setting of the channel and stays when you change the master.
 
 ### Sending requests in a row
 
 You can send the next request while an agent is working. It waits above the input box under Queued, and queued requests start in the order you sent them once the current work finishes or you stop it. Until a request starts, you can cancel it with ×, which puts its text and attachments back in the input box. If the work fails, the remaining requests are held; click Start or send another request.
 
+Claude Code and Codex agents keep their CLI running and wait for the next request. After the time you set without use, the CLI is closed and the agent goes offline; the next request starts it again and it answers from where the conversation left off. The power button in the conversation header switches it too.
+
+### Tidying long conversations (optimized compaction)
+
+When the context passes the share you set, the agent writes what is left to its memo, clears the conversation and resumes from the memo (no summary is made). If a single turn runs long, it stops 10 points higher (at most 90%), once the running tool finishes.
+
+Usage is measured by the CLI for Claude Code and Codex, and estimated from the text length elsewhere. The context size comes from the connection for each model. A value you enter in Settings becomes the limit, and a size set on an agent takes priority over it.
+
+### Deleting old archives automatically
+
+Choose a number of days in Settings, and archives with no activity for that long are deleted.
+
+- Deleting a channel also deletes its conversations, member agents and memos. After an agent is deleted, its posts in channels keep their name and icon.
+- Worktrees are removed first. Uncommitted changes are backed up, and branches with commits that exist only on this Mac are kept.
+- Channel masters and anything working, waiting for you or scheduled are not deleted.
+
+### Who decides what is allowed
+
+Apart from actions the rules allow, such as edits inside the working folder, an AI decides whether an action is allowed. The channel master decides for channel members. The model you pick under Permissions in Settings decides for one-on-one agents, channel masters themselves and their child agents; it gets no conversation or tools and is asked once.
+
+For tools you turn off, agents don't get the instructions either. Tools for channels, other agents and memos are always available.
+
+### Sites the built-in browser opens without asking
+
+Agents can open and use the sites you list under Permissions in Settings without asking. For other sites an AI decides, and sites it allows open without asking you. Sites with a 1Password item, sites you opened in the same tab and sites already allowed skip that check too.
+
 ### Continuing in a thread
+
+Above the input box, a thread shows the agents working on its requests and the requests that are still queued. Use the stop button at the end of a row to stop that agent. To see the work in progress, open the agent's conversation. Selecting the channel in the sidebar brings back the thread you had open. In the conversation, click the heading of a request to open the thread it came from.
+
+When the window is too narrow to show the side panel next to the editor, only the one you chose last is shown. Click the icon of the open panel again to go back to the editor. The original layout returns when you widen the window.
 
 Once an agent has been mentioned with `@agent-name` in a thread, your later replies there reach it without the `@`. This includes agents mentioned in the thread's original post, and agents mentioned by other agents.
 
@@ -168,6 +208,10 @@ Quoting alone doesn't reach an agent, so write `@agent-name` in your text to ask
 
 Paths of files that exist, such as `src/app.rs:120`, turn purple; click one to open it in the editor on the right.
 
+### Search posts
+
+Press ⌘F to search the posts in the channel you are viewing. To search file contents, press ⇧⌘F.
+
 ### Changing the display size
 
 Choose Zoom In, Zoom Out or Actual Size from the View menu, or press ⌘+, ⌘- or ⌘0. The zoom level is kept the next time you start the app. When it isn't 100%, it appears in the status bar below your channels and conversations; click it to go back to 100%. The setup screen shown before you create your first channel has no status bar, so choose Actual Size from the menu there.
@@ -177,6 +221,8 @@ While an image is open in the editor, ⌘+ and ⌘- zoom the image. To zoom the 
 ### Skills and plugins
 
 tanacode-ex reads skills in the Claude Code format and parts of the plugins installed in Claude Code (skills, commands, agents, workflows and so on). See [Safety and privacy](privacy-and-safety.en.md#what-runs-without-these-checks) for how tools allowed by a skill are handled.
+
+When a workflow script calls another workflow, write the name directly, like `workflow('review')`. The confirmation shows what the called workflow does, so a name passed as a variable or an expression causes an error.
 
 ## Using it from your phone
 
@@ -200,17 +246,21 @@ Switch screens with the tabs at the bottom of the phone.
 
 In channels and threads you can post, reply, mention, attach images and files, and answer confirmation and question cards. Touch and hold a post to add a stamp, reply in a thread, quote it, copy it, save it for later or set a reminder; on your own posts you can also edit and delete. In a conversation with an agent, touch and hold a message or a reply to quote it, copy it or select text. Replies are shown with their headings, lists, tables and diagrams, and return to the original text while you select from them. Replies and posts that are not in Japanese can be translated into Japanese when the app is set to Japanese (translation runs on the Mac). Scroll up to load earlier messages.
 
+Tap an image to open it full screen. Pinch or double-tap to zoom, swipe sideways for the other images in the same post, and pull down to close. Images and PDFs opened in Files and mermaid diagrams zoom the same way.
+
+Tap a video (MP4, MOV or WebM) to play it. Nothing is loaded until you play it. If your device doesn't support the format, use Save to download the file. You are signed out after 30 minutes without any action, even while a video is playing.
+
 In the message box for an agent, type `/` for commands and `@` for files. The to-do progress and running tasks appear above the message box, where you can stop commands.
 
 Use the clock button in the message box to schedule a post or a message to an agent. Scheduled items are listed above the message box, where you can send them now, change the time or cancel them. A cancelled item goes back into the message box. The Mac must be running for it to be sent.
 
 Touch and hold a post that has replies to name its thread. Tap a mention in a post to open the conversation with that agent, or tap the path of a file in the working folder to open it. You can narrow the inbox to unread items.
 
-Unsent text is kept on the phone and can be opened from Drafts in the channel list. Drafts are not shared with the Mac, and logging out deletes them.
+Unsent text is kept on the phone and can be opened from Drafts in the channel list. Drafts are not shared with the Mac. Unsaved file edits and commit messages are also kept on the phone, so you can continue when you open the same screen. Logging out deletes all of them. It also stops notifications to that phone. To get them again after you log in, press the bell button again.
 
-When you deny a confirmation, you can say why. You can also answer requests to act in the browser and questions from MCP servers. Signing in to an MCP server, entering keys, and opening a page that a question needs are done on the Mac.
+When you deny a confirmation, you can say why. You can't allow a long command until its full text has loaded; allow it on the Mac if it is too long to show on the phone. You can also answer requests to act in the browser and questions from MCP servers. Signing in to an MCP server, entering keys, and opening a page that a question needs are done on the Mac.
 
-From the top right of a channel, a thread or a conversation with an agent, you can open the terminal, files, changes and browser (what does not fit is under "…"). In a channel you see the terminals open for that channel on the Mac, and you can open, type in and close them.
+From the top right of a channel, a thread or a conversation with an agent, you can open the terminal, files, changes and browser (what does not fit is under "…"). In a channel you see the terminals open for that channel on the Mac, and you can open them, type in them and end them. "End terminal" asks first, and also stops the running processes.
 
 Tap a channel's title to see its members. From Add agents there, choose an agent definition to add an agent to the channel.
 

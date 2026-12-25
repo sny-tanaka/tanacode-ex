@@ -1537,13 +1537,64 @@ fn scan_mentions(
     found
 }
 
-/// 入力の終わりが書きかけの `@名前` なら、その `@` の位置と書きかけの名前。
-pub(crate) fn partial_mention(text: &str) -> Option<(usize, &str)> {
+/// カーソル（`cursor` 文字目）の直前が書きかけの `@名前` なら、その `@` の位置と書きかけの名前。日本語の文は名前と空白なしで
+/// 続くので、カーソルの後ろの文字では打ち切りません。
+pub(crate) fn partial_mention(text: &str, cursor: usize) -> Option<(usize, &str)> {
+    let end = text
+        .char_indices()
+        .nth(cursor)
+        .map_or(text.len(), |(at, _)| at);
+    let text = &text[..end];
     let at = text.rfind('@')?;
     let partial = &text[at + 1..];
     let before = text[..at].chars().next_back();
     (partial.chars().all(is_name_char) && !before.is_some_and(is_name_char))
         .then_some((at, partial))
+}
+
+/// `at` にある書きかけの `@partial` を、選んだ名前 `chosen` で置き換えます。カーソルが名前の途中にあったときは、
+/// 後ろに残る名前の続きも一緒に置き換えます（`names` は候補の名前すべて）。新しいカーソルの位置（何文字目か）を返します。
+pub(crate) fn complete_mention(
+    text: &mut String,
+    at: usize,
+    partial: &str,
+    chosen: &str,
+    names: &[String],
+) -> usize {
+    let end = at + '@'.len_utf8() + partial.len();
+    let after = &text[end..];
+    // 選んだ名前の続きか、書きかけの所を含む別の候補の名前。長い方を取る。
+    let whole = names
+        .iter()
+        .map(String::as_str)
+        .filter(|_| !partial.is_empty())
+        .chain([chosen])
+        .filter_map(|name| {
+            let head = name.get(..partial.len())?;
+            let rest = &name[partial.len()..];
+            let left = after.strip_prefix(rest)?;
+            // 続きの後ろにも英数字が並ぶなら（`@co|derby`）、別の単語。
+            let ends = rest.is_empty()
+                || !left.starts_with(|char: char| char.is_ascii() && is_name_char(char));
+            (head.eq_ignore_ascii_case(partial) && ends).then_some(rest.len())
+        })
+        .max()
+        .unwrap_or(0);
+    // 名前が途中までしか残っていないとき（`@co|de` から coder）。英数字の並び全体が続きのときだけ置き換える。
+    let word = after
+        .find(|char: char| !(char.is_ascii() && is_name_char(char)))
+        .unwrap_or(after.len());
+    // `@` だけなら、後ろの英単語が名前の続きとは言えない（`@|code を直して`）。
+    let cut = !partial.is_empty()
+        && chosen
+            .get(partial.len()..)
+            .is_some_and(|rest| rest.starts_with(&after[..word]));
+    let end = end + if cut { whole.max(word) } else { whole };
+    // 後ろに空白があれば、重ねない。
+    let end = end + usize::from(text[end..].starts_with(' '));
+    let mention = format!("@{chosen} ");
+    text.replace_range(at..end, &mention);
+    text[..at + mention.len()].chars().count()
 }
 
 /// 書きかけの `@名前` に合う名前の位置を、Slack と同じ順に並べます。
@@ -2195,11 +2246,67 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn メンションを補うと_名前の続きは重ならず_ほかの文は残る() {
+        let names = ["coder", "codex", "田中太郎"].map(str::to_owned);
+        let complete = |text: &str, cursor: usize, chosen: &str| {
+            let mut input = text.to_owned();
+            let (at, partial) = partial_mention(text, cursor).unwrap();
+            let cursor = complete_mention(&mut input, at, partial, chosen, &names);
+            (input, cursor)
+        };
+        let done = |text: &str, cursor: usize| (text.to_owned(), cursor);
+        assert_eq!(
+            complete("@co税率を直して", 3, "coder"),
+            done("@coder 税率を直して", 7)
+        );
+        assert_eq!(complete("@coder", 3, "coder"), done("@coder ", 7));
+        assert_eq!(
+            complete("@coderを直して", 3, "coder"),
+            done("@coder を直して", 7)
+        );
+        // 別の名前に替えても、前の名前の続きは残さない。
+        assert_eq!(
+            complete("@coder お願い", 3, "codex"),
+            done("@codex お願い", 7)
+        );
+        assert_eq!(complete("@code", 3, "coder"), done("@coder ", 7));
+        assert_eq!(
+            complete("@田中太郎さん", 2, "田中太郎"),
+            done("@田中太郎 さん", 6)
+        );
+        // 名前と関係のない英単語は残す。
+        assert_eq!(
+            complete("@coREADMEを直して", 3, "coder"),
+            done("@coder READMEを直して", 7)
+        );
+        assert_eq!(complete("@coderby", 3, "coder"), done("@coder derby", 7));
+        assert_eq!(complete("@design", 1, "coder"), done("@coder design", 7));
+        // `@` だけを入れたなら、後ろの単語が名前の書き出しと同じでも残す。
+        assert_eq!(
+            complete("@code を直して", 1, "coder"),
+            done("@coder code を直して", 7)
+        );
+        assert_eq!(
+            complete("お願い @co", 7, "coder"),
+            done("お願い @coder ", 11)
+        );
+    }
+
+    #[test]
     fn 書きかけのメンションと名前の形を見分ける() {
-        assert_eq!(partial_mention("お願い @cla"), Some((10, "cla")));
-        assert_eq!(partial_mention("@"), Some((0, "")));
-        assert_eq!(partial_mention("@claude できた"), None);
-        assert_eq!(partial_mention("a@b"), None);
+        assert_eq!(
+            partial_mention("お願い @cla", usize::MAX),
+            Some((10, "cla"))
+        );
+        assert_eq!(partial_mention("@", usize::MAX), Some((0, "")));
+        assert_eq!(partial_mention("@claude できた", usize::MAX), None);
+        assert_eq!(partial_mention("a@b", usize::MAX), None);
+        // 本文の途中では、カーソルの前だけを見る。
+        assert_eq!(partial_mention("@cla お願い", 4), Some((0, "cla")));
+        assert_eq!(partial_mention("お願い", 0), None);
+        // 空白なしで日本語が続いていても、名前の途中でも出す。
+        assert_eq!(partial_mention("@co税率を直して", 3), Some((0, "co")));
+        assert_eq!(partial_mention("@coder", 3), Some((0, "co")));
         let names: Vec<String> = ["claude-2", "Claude", "reviewer", "gemini"]
             .map(str::to_owned)
             .into();

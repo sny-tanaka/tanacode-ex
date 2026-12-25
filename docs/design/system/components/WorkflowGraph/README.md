@@ -21,7 +21,7 @@
 
 | 状態 | 印 |
 |---|---|
-| 動いている | ぐるぐる 14（動いている間だけ描き直す） |
+| 動いている | ArrowRight 14 `TEXT_PRIMARY`（回さない） |
 | 完了・前回の結果 | CheckCircle 14 `OK` |
 | 失敗 | ErrorCircle 14 `DANGER` |
 | 止めた | Stop 14 `TEXT_TERTIARY` |

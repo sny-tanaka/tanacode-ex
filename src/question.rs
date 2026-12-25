@@ -38,6 +38,8 @@ pub(crate) struct Answer {
     pub notes: Option<String>,
     /// 選んだ選択肢のプレビュー（1 つだけ選んだとき）。
     pub preview: Option<String>,
+    /// `answer` を人が打ったか（偽なら選択肢の名前で、エージェントの文）。
+    pub typed: bool,
 }
 
 /// 質問への画面の返事。画面は、カードを出したら `Pending`（答えはあとで別の依頼として届く）か、
@@ -191,7 +193,8 @@ impl Draft {
             .map(|option| option.label.as_str())
             .collect::<Vec<_>>()
             .join(", ");
-        let (answer, notes) = if labels.is_empty() {
+        let by_hand = labels.is_empty();
+        let (answer, notes) = if by_hand {
             (typed.to_owned(), None)
         } else {
             (labels, (!typed.is_empty()).then(|| typed.to_owned()))
@@ -204,6 +207,7 @@ impl Draft {
                 [only] => only.preview.clone(),
                 _ => None,
             },
+            typed: by_hand,
         }
     }
 }
@@ -257,6 +261,7 @@ mod tests {
             answer: "切り捨て".to_owned(),
             notes: Some("今と同じ".to_owned()),
             preview: None,
+            typed: false,
         }];
         let part = "\"端数は？\"=\"切り捨て\" user notes: 今と同じ";
         let user = reply_text(&answers);

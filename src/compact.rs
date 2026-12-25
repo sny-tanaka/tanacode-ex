@@ -7,7 +7,8 @@
 //!    ターンの途中で止めたなら止めた場所）を最初の発言として、エージェントを動かす。続けるか待つかは、メモで決めさせる。
 //!
 //! 仕上げでメモを 1 度も書き換えなかったら、会話は消しません（tanacode の not-used）。
-//! 仕上げのターン自体が失敗したら（多くはコンテキストがいっぱい）、メモが古いかもしれないと書き添えて、切り替えます。
+//! 仕上げのターンがコンテキストの超過で断られたら、メモが古いかもしれないと書き添えて切り替えます。ほかの失敗では会話を
+//! 残します。ボタンで始めたときは、最終更新なしで切り替えるかをユーザーに選んでもらいます（`runtime::Request::Reset`）。
 //!
 //! 自動で始める大きさは、コンテキストの割合で選びます（40 / 60 / 80%、既定 80%、切ることもできる）。
 //! ターンの終わりに超えていれば仕上げを始め、1 つのターンが長いときは、ツールの切れ目で 10 ポイント上（90% まで）を超えたら止めます。
@@ -17,7 +18,11 @@ use crate::memo::{self, Kind, List};
 use crate::runtime::Message;
 use std::{
     fmt::Write as _,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 pub(crate) const HANDOFF_TAG: &str = "tanacode-handoff";
@@ -80,6 +85,62 @@ pub(crate) fn default_window(kind: crate::ProviderKind) -> usize {
     }
 }
 
+/// 圧縮の仕上げに失敗したあとも続ける CLI の会話に、次の依頼と一緒に渡す文（仕上げの依頼が CLI 側に残っているため）。
+pub(crate) const WRAP_UP_CANCELLED: &str = "<tanacode-compact-cancelled>\ntanacode-ex cancelled the optimized compaction and did not reset the conversation. Every earlier <tanacode-handoff> message is void: do not follow its instructions to only update the memo, to avoid other tools or to stop working. Work normally on the user's message below.\n</tanacode-compact-cancelled>";
+
+/// 自動の圧縮が続けて失敗したときに空ける間。エージェントごとに持ち、依頼をまたいで覚えます（アプリを閉じるまで）。
+/// 1 回目の失敗は次のターンの終わりにやり直し、2 回目からは間を倍ずつ空けます。ボタンで始める圧縮は待ちません。
+#[derive(Clone, Default)]
+pub(crate) struct AutoRetry(Arc<Mutex<Failures>>);
+
+#[derive(Default)]
+struct Failures {
+    count: u32,
+    /// この時刻までは自動で始めない。
+    until: Option<Instant>,
+}
+
+/// 2 回続けて失敗したあとに空ける間と、その上限。
+const RETRY_WAIT: Duration = Duration::from_secs(5 * 60);
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(60 * 60);
+
+/// `count` 回続けて失敗したあとに空ける間。
+fn retry_wait(count: u32) -> Duration {
+    match count {
+        0 | 1 => Duration::ZERO,
+        _ => RETRY_WAIT
+            .saturating_mul(2_u32.saturating_pow(count - 2))
+            .min(MAX_RETRY_WAIT),
+    }
+}
+
+impl AutoRetry {
+    fn failures(&self) -> std::sync::MutexGuard<'_, Failures> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 自動の圧縮を今始めてよいか。
+    pub(crate) fn ready(&self) -> bool {
+        self.failures()
+            .until
+            .is_none_or(|until| Instant::now() >= until)
+    }
+
+    /// 失敗を数え、続けて失敗した数を返します。仕上げをしてもメモが書き換わらなかったときも数えます。
+    pub(crate) fn failed(&self) -> u32 {
+        let mut failures = self.failures();
+        failures.count = failures.count.saturating_add(1);
+        failures.until = Some(Instant::now() + retry_wait(failures.count));
+        failures.count
+    }
+
+    pub(crate) fn succeeded(&self) {
+        *self.failures() = Failures::default();
+    }
+}
+
 /// 1 人のエージェントの依頼を動かす間の、圧縮の状態（`AgentEnv` に入れます）。
 /// 子エージェントへ写すときは、その時点の値を持つ別のものになります（子は使いません）。
 pub(crate) struct Compaction {
@@ -97,6 +158,8 @@ pub(crate) struct Compaction {
     pub overhead: AtomicUsize,
     /// 頼み 1 回に添える物のバイト数の目安（無ければ見ない）。
     attached_budget: Option<u64>,
+    /// 続けて失敗したときに空ける間。
+    pub retry: AutoRetry,
 }
 
 impl Clone for Compaction {
@@ -109,6 +172,7 @@ impl Clone for Compaction {
             handoff: AtomicBool::new(self.in_handoff()),
             overhead: AtomicUsize::new(self.overhead.load(Ordering::Relaxed)),
             attached_budget: self.attached_budget,
+            retry: self.retry.clone(),
         }
     }
 }
@@ -123,7 +187,14 @@ impl Compaction {
             handoff: AtomicBool::new(false),
             overhead: AtomicUsize::new(0),
             attached_budget: None,
+            retry: AutoRetry::default(),
         }
+    }
+
+    /// 前の依頼までに続けて失敗した数を引き継ぎます。
+    pub(crate) fn with_retry(mut self, retry: AutoRetry) -> Self {
+        self.retry = retry;
+        self
     }
 
     pub(crate) fn in_handoff(&self) -> bool {
@@ -216,17 +287,22 @@ impl std::fmt::Display for Paused {
 impl std::error::Error for Paused {}
 
 /// 画面に知らせる、圧縮の段階。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Event {
     /// 仕上げを始めた。
     Started(Trigger),
     /// 仕上げでメモが書き換わらなかったので、会話を消さなかった。
     NotUsed,
+    /// 仕上げが失敗したので、会話を消さなかった。`offer` は、もう一度圧縮するか会話を消去して再開するかを選んでもらうか
+    /// （ボタンで始めた圧縮で、待つかログインし直せば直ると見分けられなかったときと、続けて失敗したとき）。
+    Failed { error: String, offer: bool },
     /// 会話を消して、メモから再開した。`before`・`after` は切り替えの前後のトークンの見積もり。
     Resumed {
         before: usize,
         after: usize,
         skipped: bool,
+        /// 仕上げをせず、依頼がコンテキストの超過で断られたので再開した。
+        overflow: bool,
     },
 }
 
@@ -619,7 +695,7 @@ pub(crate) fn resume_text(
     }
     intro.push_str("- Write to the user in the language the user is using: the language of the memo. If that does not tell you, use the language of this message.");
     if skipped {
-        intro.push_str("\n- The wrap-up before this reset could not run (the request failed, most likely because the context was full). So the memo was NOT brought up to date: it is as it was before, and may be out of date or incomplete. Check against the files, and ask the user when something that matters is missing.");
+        intro.push_str("\n- The wrap-up before this reset could not run (the request failed). So the memo was NOT brought up to date: it is as it was before, and may be out of date or incomplete. Check against the files, and ask the user when something that matters is missing.");
     }
     let parts = [
         intro,
@@ -651,6 +727,22 @@ mod tests {
     use crate::memo::MemoStore;
     use crate::runtime::ToolCall;
     use serde_json::json;
+
+    #[test]
+    fn 続けて失敗したら間を空け_成功したら戻す() {
+        assert_eq!(retry_wait(1), Duration::ZERO);
+        assert_eq!(retry_wait(2), RETRY_WAIT);
+        assert_eq!(retry_wait(3), RETRY_WAIT * 2);
+        assert_eq!(retry_wait(u32::MAX), MAX_RETRY_WAIT);
+        let retry = AutoRetry::default();
+        retry.failed();
+        assert!(retry.ready());
+        retry.failed();
+        // 次の依頼が持つコピーにも効く。
+        assert!(!retry.clone().ready());
+        retry.succeeded();
+        assert!(retry.ready());
+    }
 
     #[test]
     fn limits_follow_the_percent() {

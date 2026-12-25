@@ -49,6 +49,7 @@ button:focus-visible { outline: 2px solid var(--ide); outline-offset: 2px; }
 .primary { display: block; width: 100%; min-height: 44px; margin-top: 4px; padding: 8px 16px; color: var(--send-fg); background: var(--send-bg); border: 1px solid var(--send-border); border-radius: var(--r-sm); font-size: 15px; font-weight: 700; }
 .primary:active:not(:disabled) { background: linear-gradient(var(--ide-a16), var(--ide-a16)) var(--send-bg); }
 .primary:disabled { opacity: 0.4; cursor: default; }
+.install-code { margin: 12px 0 0; font-variant-numeric: tabular-nums; }
 .steps { margin: 0; padding: 0; list-style: none; counter-reset: step; }
 .steps li { position: relative; min-height: 28px; margin: 0 0 12px; padding-left: 40px; color: var(--text-primary); counter-increment: step; }
 .steps li::before { content: counter(step); position: absolute; left: 0; top: -1px; width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center;

@@ -60,7 +60,7 @@ body.app main { flex: 1; width: 100%; box-sizing: border-box; max-width: 760px; 
   .code-text, .diff, .term-screen, .tool-pre, .ask-body { -webkit-user-select: text; user-select: text; -webkit-touch-callout: default; }
   .msg:has(.row-button) .ask-body { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
   body.app.selecting .msg, body.app.selecting .msg .ask-body { -webkit-user-select: text; user-select: text; }
-  .md-link, .image-view { -webkit-touch-callout: default; }
+  .md-link, .image-view, .viewer-image { -webkit-touch-callout: default; }
 }
 /* 会話の行の操作。.pressing は指を置いた間だけ（app.js の guardRow。マウスが主の端末を指で触ったとき）、.held はメニューを開いている行、.flash は箱から飛んで着いた行 */
 .msg.pressing { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
@@ -146,6 +146,8 @@ body.app button:disabled { opacity: 0.4; cursor: default; }
 .ask-dot { justify-self: center; width: 8px; height: 8px; background: var(--warn); border-radius: var(--r-full); animation: ask-pulse 1.6s linear infinite; }
 @keyframes ask-pulse { from { box-shadow: 0 0 0 0 #d3ae5e80; } to { box-shadow: 0 0 0 6px transparent; } }
 .ask-agent { margin-bottom: 8px; color: var(--text-secondary); font-size: 12px; }
+.ask-long { margin: 0 0 12px; color: var(--warn); font-size: 13px; }
+.ask-again { display: inline-flex; align-items: center; gap: 8px; margin-bottom: 12px; }
 .ask-body { max-height: 40vh; margin: 0 0 12px; padding: 8px; overflow: auto; color: var(--text-primary); background: var(--bg-input); border-radius: var(--r-md);
   font: 13px/20px var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .actions { display: flex; flex-direction: column; gap: 8px; }
@@ -156,8 +158,13 @@ body.app button:disabled { opacity: 0.4; cursor: default; }
 .question { margin-bottom: 12px; }
 .question-header { color: var(--text-secondary); font-size: 12px; }
 .question-text { margin: 2px 0 8px; color: var(--text-heading); }
-.choice { display: block; width: 100%; margin-bottom: 8px; padding: 12px; text-align: left; color: var(--text-primary); background: none; border: 1px solid var(--border-strong); border-radius: var(--r-sm); }
-.choice.chosen { border-color: var(--ide-a40); background: #29272f; color: var(--text-heading); }
+.choice { display: flex; align-items: flex-start; gap: 12px; width: 100%; margin-bottom: 8px; padding: 12px; text-align: left; color: var(--text-primary); background: none; border: 1px solid var(--border-strong); border-radius: var(--r-sm); }
+.choice.chosen { border-color: var(--ide); background: #29272f; color: var(--text-heading); }
+.choice-mark { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 20px; height: 20px; border: 1px solid var(--text-tertiary); border-radius: var(--r-full); }
+.choice-mark.multi { border-radius: var(--r-xs); }
+.choice.chosen .choice-mark { color: var(--bg-chrome); background: var(--ide); border-color: var(--ide); }
+.choice-mark .icon { width: 14px; height: 14px; stroke-width: 3; }
+.choice-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .choice-label { display: block; font-weight: 700; }
 .choice-description { display: block; color: var(--text-secondary); font-size: 13px; }
 /* 添付。入力欄の上の札（名前と ×）と、下の段（添付・送る） */
@@ -236,14 +243,14 @@ body.app button:disabled { opacity: 0.4; cursor: default; }
 .line-mark { position: absolute; left: 0; right: 0; top: calc(var(--code-pad) + var(--line) * var(--code-font) * var(--code-line));
   height: calc(var(--rows, 1) * var(--code-font) * var(--code-line)); background: var(--ide-a16); pointer-events: none; }
 .gutter { flex: none; position: sticky; left: 0; padding: var(--code-pad) var(--gutter-pad-right) var(--code-pad) var(--gutter-pad-left) !important; color: var(--text-secondary); background: var(--bg-input); border-right: 1px solid var(--border-subtle); text-align: right; user-select: none; -webkit-user-select: none; }
-.code-text { flex: 1; padding: var(--code-pad) var(--code-pad-x) !important; color: var(--text-heading); white-space: pre; }
+.code-text { flex: 1; padding: var(--code-pad) var(--code-pad-x) !important; color: var(--text-heading); white-space: pre; tab-size: 4; }
 /* 長いファイル（app.js の fillLines）: 行を全部置いたまま、まとまり（.line-chunk）ごとに画面の外の描画を省く。まとまりの高さは
    行の数（--lines）と行の高さから決まる（行は折り返さないので、描く前と描いたあとで同じ。行の印の位置も変わらない）。描いて
    いないまとまりは幅を持たないので、横の幅はいちばん長い行の字の数（--code-cols）と行の番号の桁の数（--gutter-cols）で取っておく */
 .code.long .line-chunk { display: block; content-visibility: auto; contain-intrinsic-block-size: calc(var(--lines) * var(--code-font) * var(--code-line)); }
 .code.long .code-text { min-width: calc(var(--code-cols, 0) * 1ch + 2 * var(--code-pad-x)); }
 .code.long .gutter { min-width: calc(var(--gutter-cols) * 1ch + var(--gutter-pad-left) + var(--gutter-pad-right)); }
-.file-editor { width: 100%; min-height: 60vh; padding: 8px 12px; color: var(--text-heading); background: var(--bg-input); border: 1px solid var(--border-focus); border-radius: var(--r-md); outline: none; font: 13px/20px var(--font-mono); white-space: pre; overflow-wrap: normal; overflow-x: auto; resize: vertical; tab-size: 4; }
+.file-editor { width: 100%; min-height: 60vh; padding: 8px 12px; color: var(--text-heading); background: var(--bg-input); border: 1px solid var(--border-focus); border-radius: var(--r-md); outline: none; font: 16px/24px var(--font-mono); white-space: pre; overflow-wrap: normal; overflow-x: auto; resize: vertical; tab-size: 4; }
 .tool-button.danger-tool { color: var(--danger); background: var(--danger-tint); border-color: var(--danger-a40); }
 /* 画像（幅に収まるように縮める。元より大きくはしない） */
 .image-view { display: block; max-width: 100%; height: auto; margin: 0 auto; background: var(--bg-input); border: 1px solid var(--border-subtle); border-radius: var(--r-md); image-rendering: auto; }
@@ -297,7 +304,7 @@ p.notice { color: var(--text-secondary); background: var(--bg-surface); }
 .term-line { display: flex; gap: 8px; margin-bottom: 8px; }
 .term-input { flex: 1; min-width: 0; font-family: var(--font-mono); }
 /* 画面に直に打つための隠れた欄（字は 16px にして、押したときに iOS が拡大しないようにする） */
-.term-direct { position: absolute; left: -9999px; width: 1px; height: 1px; opacity: 0; font-size: 15px; }
+.term-direct { position: absolute; left: -9999px; width: 1px; height: 1px; opacity: 0; font: 16px/24px var(--font-mono); }
 /* カーソル（Mac の画面と同じく、字の色で塗ったます目。ます目の色より前に出す）。濃さは Mac と同じ値
    （terminal::CURSOR_ALPHA）を app.js が --term-cursor-opacity（数）と --term-cursor-alpha（%）で入れる。
    color-mix() を読めない古いブラウザ（iOS 16.2 より前など）でも見えるよう、先に地を字の色で塗って全体を薄くする形を置き、
@@ -309,7 +316,11 @@ p.notice { color: var(--text-secondary); background: var(--bg-surface); }
 /* Ctrl のトグルが入っているとき（選択状態は紫） */
 .tool-button.chosen { color: var(--send-fg); background: var(--send-bg); border-color: var(--send-border); }
 /* ブラウザの映し（押すとタップ、なぞるとスクロール。ページのスクロールにしない） */
-.mirror-image { display: block; width: 100%; height: auto; margin: 0 0 8px; background: var(--bg-input); border: 1px solid var(--border-strong); border-radius: var(--r-md); touch-action: none; user-select: none; -webkit-user-select: none; }
+/* 縦長のタブは、上のバーと下の入力欄（.mirror-foot）の間に収まる高さにする。--ratio は絵の幅÷高さ（app.js が入れる） */
+.mirror-image { display: block; width: min(100%, max(200px, 100dvh - 184px) * var(--ratio, 1)); height: auto; margin: 0 auto 8px; background: var(--bg-input); border: 1px solid var(--border-strong); border-radius: var(--r-md); touch-action: none; user-select: none; -webkit-user-select: none; }
+.mirror-foot { position: sticky; bottom: 0; z-index: 1; margin: auto 0 0; padding: 8px 0 max(8px, env(safe-area-inset-bottom)); background: var(--bg-chrome); }
+.mirror-foot .term-keys { flex-wrap: nowrap; overflow-x: auto; }
+.mirror-foot .term-keys > * { flex: none; }
 .mirror-url, .mirror-text { flex: 1; min-width: 0; }
 .entry.current { background: #29272f; }
 .entry.current .icon { color: var(--ide); }
@@ -472,6 +483,9 @@ label.field > .picker, label.field > .name-box { margin: 0; }
 .field-note { margin: -8px 0 16px; color: var(--text-secondary); font-size: 13px; line-height: 18px; }
 .field-error { margin: -8px 0 16px; color: var(--danger); font-size: 13px; line-height: 18px; }
 .card.ask > .other { margin-bottom: 12px; }
+textarea.other { display: block; width: 100%; min-height: 44px; max-height: 40vh; padding: 9px 12px; color: var(--text-heading); background: var(--bg-input); border: 1px solid var(--border-strong); border-radius: var(--r-sm); outline: none; font: 16px/24px var(--font-ui); resize: none; }
+textarea.other:focus { border-color: var(--border-focus); }
+textarea.other::placeholder { color: var(--text-secondary); }
 .waits > .card.ask + .card.ask { margin-top: 8px; }
 .card.ask > .field-note.first, .card.ask > .field-error.first { margin: 0 0 12px; }
 .def-foot > .field-error, .field > .field-error { margin: 8px 0 0; }
@@ -576,6 +590,7 @@ span.md-path { color: var(--blue); }
 .card-done-head { display: flex; align-items: center; gap: 8px; color: var(--ok); }
 .card-done-head span { color: var(--text-primary); }
 .card-done.declined .card-done-head { color: var(--danger); }
+.card-done.undelivered .card-done-head { color: var(--text-secondary); }
 .card-done-text { margin-top: 2px; padding-left: 26px; color: var(--text-secondary); overflow-wrap: anywhere; }
 .card-done-row { padding-left: 26px; overflow: hidden; color: var(--text-secondary); font: 13px/20px var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
 /* 集めた一覧（スレッド・受信箱・後で見る・検索） */
@@ -650,6 +665,11 @@ body.app.typing .composer { padding-bottom: max(8px, env(safe-area-inset-bottom)
 .row, .news, .quick, .entry, .file-open, .suggest-row, .bar-menu-row, .section-head, .stamp-pick, .stamp-chip, .replies, .choice, .secondary, .tool-button, .icon-button, .bar-button, .row-action, .queue-remove, .quote-remove, .quote-box, .attached-remove, .tool-detail-toggle, .tool.opens, .latest, .picture, .stop-run, .look, .primary { transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out), opacity var(--dur-fast) var(--ease-out); }
 .row:active, .news:active, .entry:active, .section-head:active, .quick:active, .file-open:active, .suggest-row:active, .stamp-pick:active, .replies:active, .choice:active, .secondary:active, .tool-button:active, .bar-button:active, .row-action:active, .queue-remove:active, .quote-remove:active, .quote-box:active, .attached-remove:active, .tool-detail-toggle:active, .tool.opens:active, .stop-run:active { background-color: var(--white-a08); transition-duration: var(--dur-instant); }
 .stamp-chip:active, .latest:active, .picture:active { border-color: var(--ide-a40); transition-duration: var(--dur-instant); }
+/* 全画面の画像: 出るときは薄い所から、離したあとと前後への移動は滑らせる */
+.viewer[open] { animation: viewer-in var(--dur-base) var(--ease-out); }
+.viewer .viewer-head { transition: opacity var(--dur-fast) var(--ease-out); }
+.viewer-pane.moving, .viewer-image.moving { transition: transform var(--dur-slow) var(--ease-out); }
+@keyframes viewer-in { from { opacity: 0; } }
 /* 付けた瞬間のスタンプは、軽く弾む（app.js の react） */
 .stamp-chip.pop .stamp { animation: stamp-pop var(--dur-slow) var(--ease-out); }
 @keyframes stamp-pop { from { transform: scale(0.6); } 55% { transform: scale(1.25); } to { transform: none; } }
@@ -684,6 +704,33 @@ body.app.typing .composer { padding-bottom: max(8px, env(safe-area-inset-bottom)
   /* 飛んだ先の行の点滅は、場所を知らせる物なので残す */
   *:not(.flash), *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+/* 画像を全画面で見る（app.js の openViewer）。--shade は、下へ引いている間に後ろを透かす濃さ */
+.zoomable { display: block; width: 100%; padding: 0; color: inherit; background: none; border: none; }
+.viewer { --shade: 1; box-sizing: border-box; position: fixed; inset: 0; width: 100%; max-width: none; height: 100%; max-height: none; margin: 0; padding: 0; overflow: hidden; color: var(--text-primary); background: rgb(0 0 0 / var(--shade)); border: none; overscroll-behavior: none; }
+.viewer:focus { outline: none; }
+.viewer::backdrop { background: none; }
+.viewer-stage { position: absolute; inset: 0; overflow: hidden; touch-action: none; }
+.viewer-pane { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--text-secondary); }
+.viewer-image { position: absolute; top: 50%; left: 50%; max-width: none; height: auto; -webkit-user-drag: none; }
+.viewer-note { margin: 0; padding: 0 16px; text-align: center; }
+.viewer-head { position: absolute; inset: 0 0 auto; background: linear-gradient(var(--scrim), transparent); }
+.viewer-bar { display: flex; align-items: center; justify-content: space-between; gap: 4px; min-height: 48px; padding: max(8px, env(safe-area-inset-top)) max(8px, env(safe-area-inset-right)) 8px max(8px, env(safe-area-inset-left)); }
+.viewer-bar .icon-button { flex: none; width: 44px; height: 44px; padding: 0; color: var(--text-heading); background: var(--float); border: 1px solid var(--border-strong); border-radius: var(--r-full); }
+.viewer-bar .icon-button:disabled { opacity: 0.4; }
+.viewer-bar .tool-button { background: var(--float); border-radius: var(--r-full); }
+.viewer-pager { display: flex; align-items: center; gap: 4px; }
+.viewer-pager[hidden] { display: none; }
+.viewer-count { min-width: 48px; padding: 4px 8px; background: var(--float); border-radius: var(--r-full); font-size: 13px; line-height: 18px; text-align: center; font-variant-numeric: tabular-nums; }
+.viewer-keep { display: flex; justify-content: flex-end; min-width: 44px; }
+.viewer .awaiting { padding-right: max(12px, env(safe-area-inset-right)); padding-left: max(12px, env(safe-area-inset-left)); }
+/* 動画。ブラウザの再生バーのボタンに重ならないよう、バーの下に置く */
+.viewer.playing[open] { display: flex; flex-direction: column-reverse; }
+.viewer.playing .viewer-head { position: static; flex: none; background: none; }
+.viewer.playing .viewer-stage { position: static; display: flex; flex: 1; align-items: center; justify-content: center; min-height: 0; padding: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); touch-action: manipulation; }
+.viewer-video { width: 100%; height: 100%; object-fit: contain; }
+/* 画像だけを見る間も、キーボードで移ってきたらバーを出す */
+.viewer.bare .viewer-head:not(:focus-within) { opacity: 0; pointer-events: none; }
 
 /* 下から出るシート（予約・リマインダーの時刻と、行の操作） */
 .sheet-dialog { box-sizing: border-box; inset: auto 0 0; width: 100%; max-width: 560px; max-height: calc(100dvh - 16px); overflow-y: auto; margin: 0 auto; padding: 12px 8px max(12px, env(safe-area-inset-bottom)); color: var(--text-primary); background: var(--bg-surface); border: 1px solid var(--border-subtle); border-width: 1px 0 0; border-radius: var(--r-md) var(--r-md) 0 0; }
@@ -829,6 +876,8 @@ body.app.typing .composer { padding-bottom: max(8px, env(safe-area-inset-bottom)
 .search-filters > .filters { width: 100%; margin: 0; }
 /* PDF と図 */
 .pdf-bar { display: flex; align-items: center; justify-content: center; gap: 12px; margin-bottom: 8px; color: var(--text-secondary); font-size: 13px; font-variant-numeric: tabular-nums; }
+.pdf-bar .icon-button { width: 44px; height: 44px; padding: 0; color: var(--text-primary); background: none; border: 1px solid var(--border-strong); border-radius: var(--r-sm); }
+.pdf-bar .icon-button:disabled { opacity: 0.4; }
 .pdf-page.busy { opacity: 0.5; }
 .diagram { margin: 8px 0; background: none; border: none; }
 .diagram-wait > .field-note, .diagram-wait > .field-error { margin: 4px 0 8px; }

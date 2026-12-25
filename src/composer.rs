@@ -619,8 +619,8 @@ fn thumbnail(ui: &mut Ui, l: &L10n, image: &Image) -> bool {
     chip_close(ui, l, rect, "attach_remove")
 }
 
-/// 添えたファイルのチップ: 上の段に種類のアイコン 14＋種類と大きさ（写している間は「写しています n%」と下の辺の棒）、
-/// 下の段に名前。× が押されたら `true`。
+/// 添えたファイルのチップ: 上の段に名前、下の段に種類のアイコン 14＋種類と大きさ（コピー中は「コピー中 n%」と下の辺の
+/// 棒）。並びは投稿のファイルのカードとそろえます。× が押されたら `true`。
 fn file_chip(ui: &mut Ui, l: &L10n, file: &Copying) -> bool {
     let copying = file.state() == State::Copying;
     // 見分けるのも裏の糸なので、添えた直後はまだ種類が分からない。
@@ -654,7 +654,7 @@ fn file_chip(ui: &mut Ui, l: &L10n, file: &Copying) -> bool {
     chip_close(ui, l, rect, "attach_remove")
 }
 
-/// 貼り付けのチップ: 上の段に File 14＋「n 行」、下の段に冒頭の 1 行。
+/// 貼り付けのチップ: 上の段に冒頭の 1 行、下の段に File 14＋「n 行」。
 /// 乗せると中身の頭を出します。× が押されたら `true`。
 fn paste_chip(ui: &mut Ui, l: &L10n, text: &str) -> bool {
     let lines = l
@@ -669,7 +669,7 @@ fn paste_chip(ui: &mut Ui, l: &L10n, text: &str) -> bool {
     chip_close(ui, l, rect, "paste_chip_remove")
 }
 
-/// 字のチップの骨組み（200×56・地 `BG_SURFACE`）: 上の段にアイコン 14＋補足、下の段に `head`（使える幅を渡す）。
+/// 字のチップの骨組み（200×56・地 `BG_SURFACE`）: 上の段に `head`（使える幅を渡す）、下の段にアイコン 14＋補足。
 fn text_chip(
     ui: &mut Ui,
     icon: Icon,
@@ -693,7 +693,10 @@ fn text_chip(
             ),
     );
     let icon_size = IconSize::Small;
-    let icon_center = inner.left_top() + Vec2::splat(icon_size.px() / 2.0);
+    let icon_center = egui::pos2(
+        inner.left() + icon_size.px() / 2.0,
+        inner.bottom() - icon_size.px() / 2.0,
+    );
     icon.paint(ui, icon_center, icon_size, theme::TEXT_SECONDARY);
     let caption = one_line(
         ui,
@@ -710,11 +713,8 @@ fn text_chip(
         theme::TEXT_SECONDARY,
     );
     let head = head(ui, inner.width());
-    ui.painter().galley(
-        egui::pos2(inner.left(), inner.bottom() - head.size().y),
-        head,
-        theme::TEXT_PRIMARY,
-    );
+    ui.painter()
+        .galley(inner.left_top(), head, theme::TEXT_PRIMARY);
     (rect, response)
 }
 

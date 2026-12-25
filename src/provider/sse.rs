@@ -15,7 +15,7 @@ where
         images: Vec::new(),
     };
     while let Some(bytes) = stream.next().await {
-        pending.extend_from_slice(&bytes?);
+        pending.extend_from_slice(&bytes.map_err(super::http::failed)?);
         while let Some((position, separator_length)) = find_separator(&pending) {
             let block = String::from_utf8(pending[..position].to_vec())?;
             pending.drain(..position + separator_length);

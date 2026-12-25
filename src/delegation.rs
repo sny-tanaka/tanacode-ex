@@ -128,6 +128,9 @@ pub(crate) enum CommandRisk {
     /// 安全の表にある名前でも、リポジトリから来たプラグインの `bin/` に同じ名前の物がある（手元に無ければ、そちらが動く。
     /// `delegation_facts::from_repository_bin` が見る）。
     RepositoryProgram,
+    /// 読むだけの git のコマンドでも、作業フォルダの直下に git のディレクトリ（`.git`）が無い。git は作業フォルダの中の
+    /// ファイルを設定として読むことがあり、設定に書かれたコマンドが動く（`Facts::git_dir`）。
+    NoGitDir,
 }
 
 /// 表で危ないと分かっているコマンド。
@@ -250,6 +253,9 @@ pub(crate) struct Facts {
     /// コマンドなら、引数のパスをシンボリックリンクまで解いて、作業フォルダの外を指すものがあるか。
     /// 分からない（`None`）ときは、安全なコマンドでも安全とみなさない。
     pub args: Option<ArgPaths>,
+    /// 作業フォルダの直下に、git が必ず先に読むディレクトリ（`.git`）があるか（`delegation_facts::has_git_dir`）。
+    /// 無いか分からなければ偽で、git のコマンドを安全とみなさない。
+    pub git_dir: bool,
     /// ホームフォルダ（シンボリックリンクを解いたもの）。ホームの下の機微な場所（`~/.ssh`・シェルの設定など）を、
     /// 根がどこでも見分けるのに使う。分からない（`None`）ときは、ファイルの書き換えを安全とみなさない。
     pub home: Option<PathBuf>,
@@ -366,6 +372,10 @@ pub(crate) fn classify(detail: &PermissionDetail, facts: &Facts) -> Route {
                 Route::Safe(SafeKind::CheckCommand(_)) if facts.worktree.is_none() => {
                     Route::AskMaster(Risk::NoWorktree)
                 }
+                // つないだコマンドは、どれか 1 つでも git なら当てる。
+                Route::Safe(_) if !facts.git_dir && runs_git(command) => {
+                    Route::AskMaster(Risk::Command(CommandRisk::NoGitDir))
+                }
                 route => route,
             }
         }
@@ -419,7 +429,7 @@ fn classify_file(facts: &Facts) -> Route {
     if leaves_root(&file.relative) {
         return Route::AskMaster(Risk::OutsideWorktree);
     }
-    match sensitive_target(file, facts.home.as_deref()) {
+    match sensitive_target(file, facts.home.as_deref(), facts.git_dir) {
         Some(kind) => Route::AskMaster(Risk::SensitivePath(kind)),
         None => Route::Safe(SafeKind::RootEdit),
     }
@@ -427,7 +437,7 @@ fn classify_file(facts: &Facts) -> Route {
 
 /// 書く先が機微な場所か。根からの相対パスだけでなく、根そのもの（絶対パス）とホームフォルダからの位置も見る
 /// （根が `~/.ssh` やホームフォルダそのものなら、根からの相対パスはふつうの名前に見えるため）。
-fn sensitive_target(file: &FileFacts, home: Option<&Path>) -> Option<SensitivePath> {
+fn sensitive_target(file: &FileFacts, home: Option<&Path>, git_dir: bool) -> Option<SensitivePath> {
     if let Some(kind) = sensitive_path(&file.relative) {
         return Some(kind);
     }
@@ -440,6 +450,10 @@ fn sensitive_target(file: &FileFacts, home: Option<&Path>) -> Option<SensitivePa
     let target = file.root_dir.join(&file.relative);
     if let Some(kind) = target.strip_prefix(home).ok().and_then(sensitive_in_home) {
         return Some(kind);
+    }
+    // 根に git のディレクトリがあれば git はそちらを先に読むので、同じ名前でもふつうのファイル。
+    if !git_dir && git_layout_at_root(&file.relative) {
+        return Some(SensitivePath::GitDir);
     }
     // 根がホームフォルダそのものか、その上（`/Users` や `/`）なら、ホームの直下のドットファイルにも書けてしまう。
     home.starts_with(&file.root_dir)
@@ -499,7 +513,53 @@ pub(crate) fn outside_read_guard(path: &Path, home: &Path) -> Option<SensitivePa
 }
 
 /// git の動きを変える物を置くフォルダ。
-const GIT_FOLDERS: [&str; 3] = [".git", ".husky", ".githooks"];
+const GIT_FOLDERS: [&str; 4] = [".git", ".husky", ".githooks", ".git-hooks"];
+/// 根の直下にあると、git がその根を git のディレクトリとして読む材料になるファイル（小文字）。
+const GIT_LAYOUT_FILES: [&str; 3] = ["head", "config", "commondir"];
+/// 同じく、根の直下のフォルダ（小文字）。
+const GIT_LAYOUT_FOLDERS: [&str; 3] = ["objects", "refs", "hooks"];
+/// git が手元の操作の途中で動かすフックの名前。`core.hooksPath` で場所を変えられるので、どのフォルダでも見る。
+const GIT_HOOK_NAMES: [&str; 17] = [
+    "applypatch-msg",
+    "pre-applypatch",
+    "post-applypatch",
+    "pre-commit",
+    "pre-merge-commit",
+    "prepare-commit-msg",
+    "commit-msg",
+    "post-commit",
+    "pre-rebase",
+    "post-checkout",
+    "post-merge",
+    "pre-push",
+    "post-rewrite",
+    "pre-auto-gc",
+    "post-index-change",
+    "fsmonitor-watchman",
+    "reference-transaction",
+];
+/// フックで動かす物を書く設定の、ファイルの名前（小文字。先頭の点は外して比べる）。名前は各ツールの文書による
+/// （pre-commit・prek・Overcommit・lint-staged・Husky）。
+const HOOK_CONFIG_FILES: [&str; 7] = [
+    "pre-commit-config.yaml",
+    "pre-commit-config.yml",
+    "prek.toml",
+    "overcommit.yml",
+    "local-overcommit.yml",
+    "lintstagedrc",
+    "huskyrc",
+];
+/// 同じく、拡張子を外した名前（lefthook・lint-staged・simple-git-hooks・Husky。拡張子は yml・toml・json・js など、
+/// ツールごとにいくつもある）。
+const HOOK_CONFIG_STEMS: [&str; 7] = [
+    "lefthook",
+    "lefthook-local",
+    "lintstagedrc",
+    "lint-staged.config",
+    "simple-git-hooks",
+    "huskyrc",
+    "husky.config",
+];
 /// 秘密を置くフォルダ。
 const SECRET_FOLDERS: [&str; 5] = [".ssh", ".aws", ".gnupg", ".docker", ".kube"];
 /// エージェントやエディタの設定のフォルダ。
@@ -680,6 +740,15 @@ fn sensitive_in_home(in_home: &Path) -> Option<SensitivePath> {
     None
 }
 
+/// 根からの相対パスが、根の直下の、git のディレクトリを形作る物（`HEAD`・`config`・`objects/` など）か。
+fn git_layout_at_root(relative: &Path) -> bool {
+    let parts = lowercase_parts(relative);
+    let Some(first) = parts.first().map(String::as_str) else {
+        return false;
+    };
+    GIT_LAYOUT_FOLDERS.contains(&first) || (parts.len() == 1 && GIT_LAYOUT_FILES.contains(&first))
+}
+
 /// 根の外を指しうるパスか（絶対パス・`..` を含む・名前が 1 つも無い）。
 fn leaves_root(path: &Path) -> bool {
     !path
@@ -712,9 +781,22 @@ fn sensitive_path(relative: &Path) -> Option<SensitivePath> {
     // 順は重い物から。同じパスが 2 つに当たるときは前の物を理由にする。
     if in_folder(&GIT_FOLDERS)
         || GIT_FOLDERS.contains(&name)
+        || GIT_HOOK_NAMES.contains(&name)
         || matches!(name, ".gitmodules" | ".gitattributes")
     {
         return Some(SensitivePath::GitDir);
+    }
+    let plain = name.trim_start_matches('.');
+    if HOOK_CONFIG_FILES.contains(&plain)
+        || plain
+            .rsplit_once('.')
+            .is_some_and(|(stem, _)| HOOK_CONFIG_STEMS.contains(&stem))
+    {
+        return Some(SensitivePath::GitDir);
+    }
+    // リポジトリの設定が `include.path` で作業フォルダの中の物を読むことがある（`.gitconfig.local` なども）。
+    if name.starts_with(GIT_CONFIG_FILE) {
+        return Some(SensitivePath::GitConfig);
     }
     if name.starts_with(".env")
         || SECRET_FILE_NAMES.contains(&name)
@@ -769,6 +851,8 @@ fn sensitive_path(relative: &Path) -> Option<SensitivePath> {
                 | "makefile"
                 | "gnumakefile"
                 | "package.json"
+                | "package.yaml"
+                | "pyproject.toml"
                 | "package-lock.json"
                 | "npm-shrinkwrap.json"
                 | "yarn.lock"
@@ -1679,6 +1763,13 @@ fn starts_with(words: &[String], prefix: &[&str]) -> bool {
     words.len() >= prefix.len() && prefix.iter().zip(words).all(|(want, word)| want == word)
 }
 
+/// コマンド（つないだ物なら、そのどれか）が git を動かすか。
+fn runs_git(command: &str) -> bool {
+    joined_commands(command).into_iter().any(|part| {
+        command_words(part).is_some_and(|words| words.first().is_some_and(|word| word == "git"))
+    })
+}
+
 /// コマンドを表で分けます。`own` は確認を出したエージェント自身の worktree（worktree・ブランチを消すコマンドが自身の物かを
 /// 見分けるのにだけ使う。無ければ自身の物とみなさない）。ビルド・テストを worktree の中だけに限るのは `classify` が見ます。
 ///
@@ -1859,6 +1950,7 @@ mod tests {
             worktree: Some(own("member")),
             file: None,
             args: Some(ArgPaths::Inside),
+            git_dir: true,
             home: Some(PathBuf::from(HOME)),
         }
     }
@@ -1982,6 +2074,7 @@ mod tests {
         classify(
             &detail,
             &Facts {
+                git_dir: true,
                 worktree: Some(own("member")),
                 file: Some(file_in(FileRoot::Workspace, PROJECT, path)),
                 args: None,
@@ -2724,6 +2817,7 @@ mod tests {
             occurrences: 1,
         };
         let facts = Facts {
+            git_dir: true,
             worktree: Some(own("member")),
             file: Some(file_in(FileRoot::Workspace, PROJECT, "src/a.rs")),
             args: None,
@@ -2742,6 +2836,7 @@ mod tests {
         classify(
             &detail,
             &Facts {
+                git_dir: true,
                 worktree: None,
                 file: Some(file_in(FileRoot::Added, root_dir, relative)),
                 args: None,
@@ -2883,6 +2978,7 @@ mod tests {
             overwrites: true,
         };
         let facts = Facts {
+            git_dir: true,
             worktree: Some(own("member")),
             file: Some(file_in(FileRoot::Workspace, PROJECT, "src/a.rs")),
             args: None,
@@ -2950,6 +3046,7 @@ mod tests {
             overwrites: false,
         };
         let facts = |worktree: bool, root, relative: &str| Facts {
+            git_dir: true,
             worktree: worktree.then(|| own("member")),
             file: Some(file_in(root, PROJECT, relative)),
             args: None,
@@ -2962,6 +3059,7 @@ mod tests {
             facts(true, FileRoot::Workspace, "."),
             facts(false, FileRoot::Added, "../a.txt"),
             Facts {
+                git_dir: true,
                 worktree: Some(own("member")),
                 file: None,
                 args: None,
@@ -2985,6 +3083,7 @@ mod tests {
         };
         // 1 対 1 のエージェントやチャンネルマスター（専用の worktree が無い）。
         let facts = |root, relative: &str| Facts {
+            git_dir: true,
             worktree: None,
             file: Some(file_in(root, PROJECT, relative)),
             args: None,
@@ -3219,6 +3318,7 @@ mod tests {
                     overwrites: false,
                 },
                 &Facts {
+                    git_dir: true,
                     worktree: Some(own("member")),
                     file: Some(FileTarget::Outside(target)),
                     args: None,
@@ -3505,5 +3605,110 @@ mod tests {
             outside_read_place(&outside("/srv/Library/Keychains/x"), Some(home), false),
             None
         );
+    }
+
+    #[test]
+    fn 作業フォルダに_git_のディレクトリが無ければ_git_のコマンドを安全とみなさない() {
+        let facts = Facts {
+            git_dir: false,
+            ..in_worktree()
+        };
+        for text in [
+            "git status",
+            "git diff --stat",
+            "git log --oneline",
+            "git show HEAD",
+            "cat a.txt; git status",
+            "'git' status | head -n 5",
+        ] {
+            assert_eq!(
+                classify(&command(text), &facts),
+                Route::AskMaster(Risk::Command(CommandRisk::NoGitDir)),
+                "{text}"
+            );
+            assert!(
+                matches!(classify(&command(text), &in_worktree()), Route::Safe(_)),
+                "{text}"
+            );
+        }
+        // git を動かさない物は変わらない。
+        for text in ["ls", "rg git src", "cargo test"] {
+            assert!(
+                matches!(classify(&command(text), &facts), Route::Safe(_)),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn 根の直下で_git_のディレクトリを形作る物とフックと_git_の設定は安全とみなさない() {
+        let route = |relative: &str, git_dir: bool| {
+            let facts = Facts {
+                file: Some(file_in(FileRoot::Workspace, PROJECT, relative)),
+                git_dir,
+                ..in_worktree()
+            };
+            let write = PermissionDetail::Write {
+                path: relative.to_owned(),
+                content: String::new(),
+                overwrites: false,
+            };
+            classify(&write, &facts)
+        };
+        for (relative, kind) in [
+            ("HEAD", SensitivePath::GitDir),
+            ("head", SensitivePath::GitDir),
+            ("config", SensitivePath::GitDir),
+            ("commondir", SensitivePath::GitDir),
+            ("objects/info/keep", SensitivePath::GitDir),
+            ("refs/heads/.keep", SensitivePath::GitDir),
+            ("hooks/anything", SensitivePath::GitDir),
+            ("tools/git/post-index-change", SensitivePath::GitDir),
+            ("scripts/pre-commit", SensitivePath::GitDir),
+            (".gitconfig", SensitivePath::GitConfig),
+            ("tools/.gitconfig.local", SensitivePath::GitConfig),
+            (".pre-commit-config.yaml", SensitivePath::GitDir),
+            (".pre-commit-config.yml", SensitivePath::GitDir),
+            ("tools/prek.toml", SensitivePath::GitDir),
+            ("tools/lefthook.yml", SensitivePath::GitDir),
+            (".lefthook.toml", SensitivePath::GitDir),
+            (".config/lefthook-local.json", SensitivePath::GitDir),
+            (".lintstagedrc", SensitivePath::GitDir),
+            (".lintstagedrc.json", SensitivePath::GitDir),
+            ("tools/lint-staged.config.mjs", SensitivePath::GitDir),
+            (".simple-git-hooks.cjs", SensitivePath::GitDir),
+            (".huskyrc.js", SensitivePath::GitDir),
+            (".local-overcommit.yml", SensitivePath::GitDir),
+            (".git-hooks/pre_commit/x.rb", SensitivePath::GitDir),
+        ] {
+            let ask = Route::AskMaster(Risk::SensitivePath(kind));
+            assert_eq!(route(relative, false), ask, "{relative}");
+            // `.git` があれば、根の直下の形だけで判定に回さない。フックの名前と git の設定は変わらない。
+            let layout = !relative.contains("tools/")
+                && !relative.contains("scripts/")
+                && !relative.starts_with('.');
+            let expected = if layout {
+                Route::Safe(SafeKind::RootEdit)
+            } else {
+                ask
+            };
+            assert_eq!(route(relative, true), expected, "{relative}");
+        }
+        for relative in [
+            "config/app.yml",
+            "src/config",
+            "src/hooks/use_state.ts",
+            "src/objects/a.rs",
+            "head.txt",
+            "docs/lefthook.md/a.txt",
+            "src/lint_staged.rs",
+            ".gitignore",
+        ] {
+            assert_eq!(
+                route(relative, false),
+                Route::Safe(SafeKind::RootEdit),
+                "{relative}"
+            );
+        }
     }
 }

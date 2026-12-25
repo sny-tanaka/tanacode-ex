@@ -22,6 +22,9 @@ use tokio::sync::watch;
 
 /// スマホへ出す 1 つの文の長さの上限（字）。
 pub(crate) const MAX_TEXT: usize = 4000;
+
+/// 確認の全文をスマホに送る上限（文字数）。これより長い確認は、スマホでは許可できず Mac で答えます。
+pub(crate) const MAX_WHOLE_PERMISSION: usize = 200_000;
 /// ツールのまとまりで出す行の数の上限（終わりから）。
 pub(crate) const MAX_TOOL_ROWS: usize = 20;
 /// スマホが示すエージェントの鍵の長さの上限（バイト。頼み・会話を開く・中身の頼みで共有する）。
@@ -362,6 +365,8 @@ pub(crate) struct PhoneFile {
 pub(crate) const SEND_CALL: &str = "send";
 /// 送る物の印の長さの上限（バイト）。
 const MAX_TOKEN: usize = 64;
+/// 依頼の文に入っている、人が打っていない部分の数の上限。
+const MAX_INSERTED: usize = 200;
 /// フォルダのパスの長さ（バイト。macOS の `PATH_MAX`）。
 const MAX_FOLDER_PATH: usize = 1024;
 
@@ -374,6 +379,8 @@ pub(crate) struct PhoneRequest {
     pub files: Vec<PhoneFile>,
     /// 引用した会話の行。
     pub quote: Option<crate::channel::PostQuote>,
+    /// `text` のうち、人が打っていない文（取り消して戻した依頼に入っていた物。分けられない文なら `None`）。
+    pub inserted: crate::judge::InsertedText,
     /// 送る物ごとの印（スマホが作る。前の版の画面からの依頼には無い）。
     pub token: Option<String>,
     /// つながりが切れたあとの確かめ（受け取っていたかだけを答え、受け取っていなければ始めない）。
@@ -382,6 +389,14 @@ pub(crate) struct PhoneRequest {
 }
 
 impl PhoneRequest {
+    /// `text` を、書いた人ごとに分けた物。
+    pub(crate) fn parts(&self) -> crate::judge::UserText {
+        match &self.inserted {
+            Some(inserted) => crate::judge::UserText::split(&self.text, inserted),
+            None => crate::judge::UserText::Unknown,
+        }
+    }
+
     /// 依頼に添えたファイルを、置き場 `store` から開いて見分けます。中身を読むので、裏の糸で呼びます（Mac の画面を
     /// 待たせない）。
     pub(crate) fn open_files(mut self, store: Option<&std::path::Path>) -> Self {
@@ -608,8 +623,14 @@ pub(crate) enum PostDeed {
     Done { on: bool },
     /// スレッドの名前を変える（空なら名前を消す）。
     ThreadName { name: String },
-    /// カードの実行許可に答える（`id` は見えていたカードの印）。
-    Permission { id: String, reply: PermissionReply },
+    /// カードの実行許可に答える（`id` は見えていたカードの印、`whole` は、切っていない中身を画面に出したか）。
+    Permission {
+        id: String,
+        reply: PermissionReply,
+        whole: bool,
+    },
+    /// カードの実行許可の、切っていない説明と中身をもらう。
+    CardText { id: String },
     /// カードの質問に答える（`answers` が `None` なら、答えずに閉じる）。
     Question {
         id: String,
@@ -688,7 +709,9 @@ pub(crate) fn parse_post_request(message: &Value) -> Option<PostRequest> {
         "permission" => PostDeed::Permission {
             id: short("card")?,
             reply: permission_reply(message)?,
+            whole: message["whole"] == true,
         },
+        "card_text" => PostDeed::CardText { id: short("card")? },
         "question" => PostDeed::Question {
             id: short("card")?,
             answers: question_answers(message)?,
@@ -1814,8 +1837,10 @@ pub(crate) enum AskDeed {
     Browser { done: bool, reason: String },
     /// MCP サーバーの質問に答える。
     Elicitation(ElicitationReply),
-    /// 確認（許可・拒否）に答える。
-    Permission(PermissionReply),
+    /// 確認（許可・拒否）に答える。`whole` は、切っていない中身を画面に出したか。
+    Permission { reply: PermissionReply, whole: bool },
+    /// 確認の、切っていない説明と中身をもらう。
+    PermissionText,
     /// 質問に答える（`None` なら答えずに閉じる）。
     Question(Option<Vec<QuestionDraft>>),
 }
@@ -1855,7 +1880,11 @@ pub(crate) fn parse_ask_request(message: &Value) -> Option<AskRequest> {
             "cancel" => ElicitationReply::Cancel,
             _ => return None,
         }),
-        "permission" => AskDeed::Permission(permission_reply(message)?),
+        "permission" => AskDeed::Permission {
+            reply: permission_reply(message)?,
+            whole: message["whole"] == true,
+        },
+        "text" => AskDeed::PermissionText,
         "question" => AskDeed::Question(question_answers(message)?),
         _ => return None,
     };
@@ -1921,6 +1950,8 @@ fn question_answers(message: &Value) -> Option<Option<Vec<QuestionDraft>>> {
 /// スマホからの頼み。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Command {
+    /// 会話を見ているはずの端末に、回答待ちの知らせが届いていなかった。
+    Missed(crate::remote_push::Notice),
     Send(PhoneRequest),
     Queue(QueueRequest),
     Post(PostRequest),
@@ -1999,6 +2030,23 @@ pub(crate) struct Seen {
     pub visible: bool,
     /// 会話の代わりに、ファイルやターミナルなどの画面を出しているか。会話の確認や質問は見えていない。
     pub panel: bool,
+    /// 端末から応答が無く、接続が切れているかもしれないか。見ているとはみなさない。
+    pub silent: bool,
+    /// 会話を見ているとみなして送らなかった、回答待ちの知らせと、その順番（`next_order`）。
+    pub missed: Option<(crate::remote_push::Notice, u64)>,
+}
+
+/// 知らせを控えたのと、スマホから何かが届いたのと、どちらが先かを比べる番号（あとの物ほど大きい）。
+pub(crate) fn next_order() -> u64 {
+    static ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    ORDER.fetch_add(1, Ordering::SeqCst)
+}
+
+impl Seen {
+    /// その会話を前に出して見ているか（会話のファイルなどの画面を出している・応答の無い端末は、見ていない）。
+    fn watches(&self, agent: &str) -> bool {
+        self.visible && !self.panel && !self.silent && self.agent.as_deref() == Some(agent)
+    }
 }
 
 impl Viewing {
@@ -2009,20 +2057,37 @@ impl Viewing {
     }
 
     /// 接続 `connection` の様子を変える。
-    pub(crate) fn update(&self, connection: u64, change: impl FnOnce(&mut Seen)) {
-        change(self.lock().entry(connection).or_default());
+    pub(crate) fn update<T>(&self, connection: u64, change: impl FnOnce(&mut Seen) -> T) -> T {
+        change(self.lock().entry(connection).or_default())
     }
 
     /// 接続が切れた。
-    pub(crate) fn remove(&self, connection: u64) {
-        self.lock().remove(&connection);
+    pub(crate) fn remove(&self, connection: u64) -> Option<Seen> {
+        self.lock().remove(&connection)
     }
 
-    /// その会話を前に出して見ている端末（会話のファイルなどの画面を出している端末は入れない）。
+    /// 知らせ `notice` の会話を前に出して見ている端末。回答待ちの知らせは、本当は届いていなかったときのために控えます。
+    pub(crate) fn watching(
+        &self,
+        notice: &crate::remote_push::Notice,
+    ) -> std::collections::HashSet<String> {
+        self.lock()
+            .values_mut()
+            .filter(|seen| seen.watches(&notice.agent))
+            .map(|seen| {
+                if notice.waits.is_some() {
+                    seen.missed = Some((notice.clone(), next_order()));
+                }
+                seen.device.clone()
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
     pub(crate) fn devices_on(&self, agent: &str) -> std::collections::HashSet<String> {
         self.lock()
             .values()
-            .filter(|seen| seen.visible && !seen.panel && seen.agent.as_deref() == Some(agent))
+            .filter(|seen| seen.watches(agent))
             .map(|seen| seen.device.clone())
             .collect()
     }
@@ -2196,6 +2261,9 @@ pub(crate) fn parse_request(message: &Value) -> Option<PhoneRequest> {
         }
         _ => return None,
     };
+    // 以前のバージョンの画面（戻した文の分け方を返さない）と、形の違う物は、分けられない文とする。
+    let inserted = crate::judge::TextPart::list_from(&message["inserted"])
+        .filter(|inserted| inserted.len() <= MAX_INSERTED);
     // 行へのコメントだけを送る依頼（コメントは Mac の側で添える）は、文が無くてもよい。
     let empty = text.is_empty() && files.is_empty() && message["reviews"] != true;
     (!empty && text.chars().count() <= MAX_REQUEST).then(|| PhoneRequest {
@@ -2203,6 +2271,7 @@ pub(crate) fn parse_request(message: &Value) -> Option<PhoneRequest> {
         text: text.to_owned(),
         files,
         quote,
+        inserted,
         token,
         ask: message["ask"] == true,
         answer: Answer::default(),
@@ -2270,6 +2339,8 @@ pub(crate) struct FileShown {
     pub path: String,
     pub name: String,
     pub note: String,
+    /// 押すと再生する動画か。
+    pub video: bool,
 }
 
 /// 届いた・添えたファイルのカード（押すとファイルの画面で開き、保存もできる）。
@@ -2280,7 +2351,7 @@ pub(crate) fn files_item(title: &str, caption: &str, files: &[FileShown]) -> Val
         "caption": clip(caption),
         "files": files
             .iter()
-            .map(|file| json!({ "path": file.path, "name": file.name, "note": file.note }))
+            .map(|file| json!({ "path": file.path, "name": file.name, "note": file.note, "video": file.video }))
             .collect::<Vec<_>>(),
     })
 }
@@ -2888,7 +2959,27 @@ mod tests {
         };
         assert_eq!(
             parse(ask("ask_permission", json!({ "reply": "allow" }))),
-            Some(AskDeed::Permission(PermissionReply::Allow))
+            Some(AskDeed::Permission {
+                reply: PermissionReply::Allow,
+                whole: false
+            })
+        );
+        // 全文を出したかは、真のときだけ受ける
+        for (whole, expected) in [(json!(true), true), (json!("true"), false)] {
+            assert_eq!(
+                parse(ask(
+                    "ask_permission",
+                    json!({ "reply": "allow", "whole": whole })
+                )),
+                Some(AskDeed::Permission {
+                    reply: PermissionReply::Allow,
+                    whole: expected
+                })
+            );
+        }
+        assert_eq!(
+            parse(ask("ask_text", json!({}))),
+            Some(AskDeed::PermissionText)
         );
         assert_eq!(
             parse(ask("ask_question", json!({ "answers": null }))),

@@ -50,10 +50,12 @@ fn spinner_14(ui: &mut Ui) {
 /// カードの色の印。完了・失敗は答えたあとの畳んだ行（`answered_card`）、エージェントの作業は `tool_card` が受け持ちます。
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum CardMark {
-    /// 人の対応待ち（許可・計画・質問・MCP・ブラウザの頼み）。枠 `WARN`、右に脈打つ点と「返事を待っています」。
+    /// 人の対応待ち（許可・計画・質問・MCP・ブラウザの頼み）。枠 `WARN`、右に脈打つ点と「確認待ち」。
     Await,
     /// 情報（メンションで届いた依頼）。枠 `BORDER_STRONG`、見出しのアイコンは `TEXT_SECONDARY`。
     Info,
+    /// `Info` と同じ見た目で、見出しを押すと元の場所を開ける（右端に山形）。
+    Link,
 }
 
 /// カードの見出しの行。
@@ -81,7 +83,7 @@ pub(super) fn card<R>(
 ) -> R {
     let (border, icon_color) = match mark {
         CardMark::Await => (theme::WARN, theme::WARN),
-        CardMark::Info => (theme::BORDER_STRONG, theme::TEXT_SECONDARY),
+        CardMark::Info | CardMark::Link => (theme::BORDER_STRONG, theme::TEXT_SECONDARY),
     };
     Frame::new()
         .fill(theme::BG_SURFACE)
@@ -120,8 +122,9 @@ fn card_head(ui: &mut Ui, l: &L10n, mark: CardMark, head: &CardHead, icon_color:
         })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            // 押せないカード（止めている間など）は返事を待っていないので、「返事を待っています」を出さない。
-            let waiting = (mark == CardMark::Await && ui.is_enabled()).then(|| l.t("card_waiting"));
+            // 押せないカード（停止している間など）は回答を待っていないので、「確認待ち」を出さない。
+            let waiting =
+                (mark == CardMark::Await && ui.is_enabled()).then(|| l.t("agent_waiting"));
             // 題と状態（点 8・間 6・文）が 1 行に入るか。
             let title_width = text_width(ui, head.title, TextRole::Title);
             let waiting_width = waiting.as_deref().map_or(0.0, |waiting| {
@@ -144,6 +147,16 @@ fn card_head(ui: &mut Ui, l: &L10n, mark: CardMark, head: &CardHead, icon_color:
                     job.wrap.max_rows = TITLE_WRAP_ROWS;
                     job.wrap.overflow_character = Some('…');
                     ui.add(Prose::new(job).selectable(false));
+                } else if mark == CardMark::Link {
+                    // 山形の場所を先に取り、長い題は山形の手前で切る。
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        Icon::ChevronRight.show(ui, IconSize::Small, theme::TEXT_SECONDARY);
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(
+                                text(TextRole::Title, head.title, theme::TEXT_HEADING).truncate(),
+                            );
+                        });
+                    });
                 } else {
                     ui.add(text(TextRole::Title, head.title, theme::TEXT_HEADING).truncate());
                 }
@@ -186,17 +199,11 @@ fn card_head(ui: &mut Ui, l: &L10n, mark: CardMark, head: &CardHead, icon_color:
         });
 }
 
-/// 会話の中のボタン（中の大きさの Button）。置き場所の幅（`max_rect`）より長い字は「…」で切ります。
-/// カードの下の操作は狭い列で折り返すが、1 つで列より広いボタンは折り返しても左へはみ出すため。
-/// 字を切ったときも全文はツールチップで読めます。
+/// 会話の中のボタン（中の大きさの Button）。置き場所の幅（`max_rect`）より長い文字は、ボタンの中で折り返します。
+/// 許可の範囲などが読めないまま選ぶことにならないよう、「…」で切りません。
 fn text_button(ui: &mut Ui, icon: Icon, label: &str, tone: ButtonTone) -> egui::Response {
     let max = ui.max_rect().width();
-    let response = Button::new(icon, label, tone).max_width(max).show(ui);
-    if crate::icons::text_button_width(ui.ctx(), label) > max {
-        response.tip(label)
-    } else {
-        response
-    }
+    Button::new(icon, label, tone).wrap_width(max).show(ui)
 }
 
 /// 1 行で描いたときの文の幅。
@@ -236,7 +243,7 @@ pub(super) fn card_footer(
     }
     if stacked {
         let height = footer_probe(ui, "stack", Layout::top_down(Align::Max), &mut buttons).y;
-        ui.allocate_ui_with_layout(
+        let row = ui.allocate_ui_with_layout(
             Vec2::new(width, height),
             Layout::bottom_up(Align::Max),
             |ui| {
@@ -244,8 +251,9 @@ pub(super) fn card_footer(
                 buttons(ui);
             },
         );
+        crate::jump_latest::keep_out(ui, row.response.rect);
     } else {
-        ui.allocate_ui_with_layout(
+        let row = ui.allocate_ui_with_layout(
             Vec2::new(width, tokens::CTL_MD),
             Layout::right_to_left(Align::Center),
             |ui| {
@@ -257,6 +265,7 @@ pub(super) fn card_footer(
                 }
             },
         );
+        crate::jump_latest::keep_out(ui, row.response.rect);
     }
 }
 
@@ -293,11 +302,16 @@ const ANSWERED_TITLE_MIN: f32 = 80.0;
 
 /// 答えたあとのカード（畳んだ 1 行）の中身。
 pub(super) struct Answered<'a> {
-    /// 断った・取り下げたなら真（ErrorCircle `DANGER`）。答えたなら CheckCircle `OK`。
-    pub declined: bool,
+    /// 左の印（`answered_parts`）。
+    pub mark: (Icon, Color32),
+    /// 種類のアイコン（何のカードだったかは、文字ではなくこれで表す）。
+    pub kind: Icon,
+    /// カードの題（読み上げとツールチップに出す）。
     pub title: &'a str,
-    /// 要約（コマンド・選んだ答え・断った理由）。
+    /// 主に出す中身（選んだ答え・許可したコマンドやパス）。
     pub summary: &'a str,
+    /// 主の後ろの補足（拒否した理由など。無ければ空）。
+    pub note: &'a str,
     /// 右の「17:09 · あなた」。
     pub right: &'a str,
 }
@@ -321,7 +335,16 @@ pub(super) fn answered_card(
                 Vec2::new(ui.available_width(), tokens::ROW_MD),
                 Sense::click(),
             );
-            let label = format!("{} {}", answered.title, answered.summary);
+            let label = [answered.title, answered.summary, answered.note]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            // 種類の名前はどのカードも同じなので、答えやコマンドのほうを主にする。
+            let main = match first_line(answered.summary) {
+                "" => answered.title,
+                summary => summary,
+            };
             response.widget_info(|| WidgetInfo::selected(Role::Button, true, open, &label));
             let half = IconSize::Small.px() / 2.0;
             let right = ui.painter().layout_no_wrap(
@@ -329,32 +352,31 @@ pub(super) fn answered_card(
                 TextRole::Caption.font(),
                 theme::TEXT_SECONDARY,
             );
-            let title_left = rect.left() + tokens::SP_12 + IconSize::Medium.px() + tokens::SP_8;
+            let mark_left = rect.left() + tokens::SP_12 + IconSize::Medium.px() + tokens::SP_8;
+            let title_left = mark_left + IconSize::Medium.px() + tokens::SP_8;
             let chevron = Pos2::new(rect.right() - tokens::SP_8 - half, rect.center().y);
             let right_end = chevron.x - half - tokens::SP_8;
             // 題が読めないほど狭い列では、右の「時刻 · 答えた人」を省いてツールチップに回す。
-            let title_min = text_width(ui, answered.title, TextRole::Body).min(ANSWERED_TITLE_MIN);
+            let title_min = text_width(ui, main, TextRole::Body).min(ANSWERED_TITLE_MIN);
             let right_fits = right_end - right.size().x - tokens::SP_8 - title_left >= title_min;
             if ui.is_rect_visible(rect) {
                 if response.hovered() {
                     ui.painter()
                         .rect_filled(rect, tokens::radius(tokens::R_MD), tokens::WHITE_A04);
                 }
-                let (icon, color) = if answered.declined {
-                    (Icon::ErrorCircle, theme::DANGER)
-                } else {
-                    (Icon::CheckCircle, theme::OK)
-                };
+                let (icon, color) = answered.mark;
                 let mut x = title_left;
-                icon.paint(
-                    ui,
-                    Pos2::new(
-                        x - tokens::SP_8 - IconSize::Medium.px() / 2.0,
-                        rect.center().y,
-                    ),
-                    IconSize::Medium,
-                    color,
-                );
+                for (left, icon, color) in [
+                    (rect.left() + tokens::SP_12, icon, color),
+                    (mark_left, answered.kind, theme::TEXT_SECONDARY),
+                ] {
+                    icon.paint(
+                        ui,
+                        Pos2::new(left + IconSize::Medium.px() / 2.0, rect.center().y),
+                        IconSize::Medium,
+                        color,
+                    );
+                }
                 // 右から: 開閉の山形 → 「17:09 · あなた」。
                 fx::paint_disclosure(ui, chevron, open_id, open, theme::TEXT_SECONDARY);
                 let right_left = if right_fits {
@@ -370,7 +392,7 @@ pub(super) fn answered_card(
                 };
                 let title = truncated(
                     ui,
-                    answered.title,
+                    main,
                     TextRole::Body.font(),
                     theme::TEXT_PRIMARY,
                     right_left - tokens::SP_8 - x,
@@ -382,11 +404,11 @@ pub(super) fn answered_card(
                     theme::TEXT_PRIMARY,
                 );
                 x += title_width + tokens::SP_8;
-                if !answered.summary.is_empty() && x < right_left - tokens::SP_8 {
+                if !answered.note.is_empty() && x < right_left - tokens::SP_8 {
                     let summary = truncated(
                         ui,
-                        first_line(answered.summary),
-                        TextRole::Mono.font(),
+                        first_line(answered.note),
+                        TextRole::Label.font(),
                         theme::TEXT_SECONDARY,
                         right_left - tokens::SP_8 - x,
                     );
@@ -398,9 +420,9 @@ pub(super) fn answered_card(
                 }
             }
             let response = if right_fits {
-                response
+                response.tip(answered.title)
             } else {
-                response.tip(answered.right)
+                response.tip(format!("{}\n{}", answered.title, answered.right))
             };
             if response
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -427,30 +449,68 @@ pub(super) fn answered_card(
         });
 }
 
-/// メンションで届いた依頼（Card の情報）。`header` はどこで誰から届いたか。押されたメンションを返します。
+/// `mention_card` で押された物。
+pub(super) enum MentionClick {
+    /// 本文の中のメンション。
+    Body(markdown::Click),
+    /// 見出し（依頼した投稿のスレッドを開く）。
+    Place,
+}
+
+/// メンションで届いた依頼（Card の情報）。`header` はどこで誰から届いたか。`opens` が真なら見出しを押せます。
 pub(super) fn mention_card(
     ui: &mut Ui,
     l: &L10n,
     header: &str,
     body: &str,
     mention: Option<markdown::MentionOf>,
-) -> Option<markdown::Click> {
+    opens: bool,
+) -> Option<MentionClick> {
     let mut clicked = None;
+    let top = ui.cursor().min;
+    let width = ui.available_width();
+    let mark = if opens {
+        CardMark::Link
+    } else {
+        CardMark::Info
+    };
     let head = CardHead {
         icon: Icon::At,
         title: header,
         from: None,
         wrap_title: false,
     };
-    card(ui, l, CardMark::Info, head, |ui| {
+    card(ui, l, mark, head, |ui| {
         clicked = markdown::plain_view(
             ui,
             RichText::new(body)
                 .font(TextRole::Chat.font())
                 .color(theme::TEXT_PRIMARY),
             mention,
-        );
+        )
+        .map(MentionClick::Body);
     });
+    if opens {
+        let rect = Rect::from_min_size(top, Vec2::new(width, tokens::ROW_LG));
+        let tip = l.t("mention_open_thread");
+        let response = ui
+            .interact(
+                rect,
+                ui.next_auto_id().with("mention_place"),
+                Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .tip(&tip);
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{header} {tip}")));
+        if response.hovered() {
+            ui.painter()
+                .rect_filled(rect, tokens::radius(tokens::R_MD), tokens::WHITE_A04);
+        }
+        fx::focus_ring_if_focused(ui, &response, f32::from(tokens::R_MD));
+        if response.clicked() {
+            clicked = Some(MentionClick::Place);
+        }
+    }
     clicked
 }
 
@@ -641,6 +701,42 @@ fn permission_icon(detail: &PermissionDetail) -> Icon {
     }
 }
 
+/// 何の許可か（答えたあとの 1 行に出す、確認の中身の短い名前）。
+fn permission_subject(detail: &PermissionDetail) -> &str {
+    match detail {
+        PermissionDetail::Command { command, .. } => command,
+        PermissionDetail::Write { path, .. }
+        | PermissionDetail::Edit { path, .. }
+        | PermissionDetail::ReadOutside { path, .. } => path,
+        PermissionDetail::Delegate { task, .. } => task,
+        PermissionDetail::Workflow { name, .. }
+        | PermissionDetail::McpServer { name, .. }
+        | PermissionDetail::Skill { name, .. }
+        | PermissionDetail::LanguageServer { name, .. } => name,
+        PermissionDetail::McpTool { tool, .. } => tool,
+        PermissionDetail::McpResource { uri, .. } => uri,
+        PermissionDetail::Terminal { typed, .. } => typed,
+        PermissionDetail::PostComment { target, .. } => target,
+        PermissionDetail::Browser { url, .. }
+        | PermissionDetail::BrowserLeave { url }
+        | PermissionDetail::BrowserScript { url, .. }
+        | PermissionDetail::BrowserUpload { url, .. }
+        | PermissionDetail::WebFetch { url, .. } => url,
+        PermissionDetail::Setting { change, .. } => change,
+        // 追加するサーバーの名前は変更の中にあるので、題のほうを出す。
+        PermissionDetail::McpSetup { .. } => "",
+    }
+}
+
+/// ツールのまとまりの数（「6 件の操作」）。
+fn operations_text(l: &L10n, count: usize) -> String {
+    if count == 1 {
+        l.t("operations_one")
+    } else {
+        l.tn("operations", count)
+    }
+}
+
 /// 質問のカードで押されたもの。
 pub(super) enum QuestionReply {
     Send(Vec<question::Answer>),
@@ -782,7 +878,7 @@ fn question_view(
     });
     TextField::multi(&mut draft.text, 1)
         .id_salt(("question_text", index))
-        .hint(l.t("question_other"))
+        .hint(l.t("question_other_field"))
         .show(ui);
     // 単一選択で書いてから選んだときは、書いた文を補足として一緒に送る。
     chosen
@@ -800,7 +896,8 @@ pub(super) fn tag(ui: &mut Ui, value: &str) {
 }
 
 /// 許可の確認のカード。中身を見ずに許すことにならないよう、コマンドや変更をそのまま出します。
-/// 下に 理由の欄 · 断る（控えめ）· このセッションは聞かない（ふつう）· 許可する（主）。押されたら答えを返します。
+/// 下に 理由の欄 · 拒否（控えめ）· このセッションで許可（ふつう）· 許可する（主）。押されたら答えを返します。
+/// 「このセッションで許可」がカードに出している中身より広く効くときは、ボタンの上に範囲を書きます。
 pub(super) fn permission_form(
     ui: &mut Ui,
     l: &L10n,
@@ -810,7 +907,9 @@ pub(super) fn permission_form(
     deny_reason: &mut String,
 ) -> Option<PermissionAnswer> {
     let title = l.t(permission_title_key(detail));
-    let remember_label = permission_remember_key(detail).map(|key| l.t(key));
+    // ボタンは短くし、何を確認しなくなるかはツールチップに全文で出す。
+    let remember_tip = permission_remember_key(detail).map(|key| l.t(key));
+    let remember_label = l.t("allow_for_session");
     let mut answer = None;
     let head = CardHead {
         icon: permission_icon(detail),
@@ -832,10 +931,15 @@ pub(super) fn permission_form(
             ui.spacing_mut().item_spacing.y = tokens::SP_8;
             permission_detail(ui, l, detail);
         });
+        if remember_tip.is_some()
+            && let Some(key) = remember_scope_key(detail)
+        {
+            ui.add(wrapped(TextRole::Label, l.t(key), theme::TEXT_SECONDARY));
+        }
         let mut entered = false;
         let mut field = |ui: &mut Ui, width: f32| {
             let reason = TextField::single(deny_reason)
-                .hint(l.t("deny_reason"))
+                .hint(l.t("deny_reason_field"))
                 .width(width)
                 .show(ui);
             entered = reason.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
@@ -845,8 +949,10 @@ pub(super) fn permission_form(
             if text_button(ui, Icon::Check, &l.t("allow"), ButtonTone::Primary).clicked() {
                 answer = Some(PermissionAnswer::Allow);
             }
-            if let Some(label) = &remember_label
-                && text_button(ui, Icon::Check, label, ButtonTone::Normal).clicked()
+            if let Some(tip) = &remember_tip
+                && text_button(ui, Icon::Unlock, &remember_label, ButtonTone::Normal)
+                    .tip(tip)
+                    .clicked()
             {
                 answer = Some(PermissionAnswer::AllowForSession);
             }
@@ -862,6 +968,17 @@ pub(super) fn permission_form(
     answer
 }
 
+/// 「このセッションで許可」が、カードに出している中身より広く効くときの説明の文言のキー（同じ引数・URL でなくても
+/// 確認しなくなる物）。コマンドとスキルは、カードに出している物だけに効くので書きません。
+fn remember_scope_key(detail: &PermissionDetail) -> Option<&'static str> {
+    match detail {
+        PermissionDetail::McpTool { .. } => Some("permission_mcp_tool_scope"),
+        PermissionDetail::McpResource { .. } => Some("permission_mcp_resource_scope"),
+        PermissionDetail::WebFetch { .. } => Some("permission_web_fetch_scope"),
+        _ => None,
+    }
+}
+
 /// MCP サーバーが聞く入力の欄（elicitation）の高さの上限（超えたらスクロール）。
 const FORM_MAX_HEIGHT: f32 = 380.0;
 /// 差分の高さの上限。
@@ -872,7 +989,7 @@ const OUTPUT_MAX_HEIGHT: f32 = 260.0;
 /// 会話や投稿の並びの中に置く、中を送る欄。中身が短ければ全部を見せ、`limit` を超えたら欄の中で送ります。
 /// 外の並びもスクロールなので、下の方では使える高さが残っておらず、`max_height` だけだと egui の既定の下限（64）まで
 /// 縮みます。下限も `limit` にして、置く場所と窓の高さによらず、上限までは中身の高さを取らせます。
-fn capped_scroll(id: impl egui::AsIdSalt, limit: f32) -> egui::ScrollArea {
+pub(super) fn capped_scroll(id: impl egui::AsIdSalt, limit: f32) -> egui::ScrollArea {
     egui::ScrollArea::vertical()
         .id_salt(id)
         .max_height(limit)
@@ -1215,8 +1332,6 @@ pub(super) fn permission_detail(ui: &mut Ui, l: &L10n, detail: &PermissionDetail
         PermissionDetail::McpResource { server, uri } => {
             heading(ui, server);
             path(ui, uri);
-            // 「今後は聞かない」は、このサーバーのどの resource にも効くことを書いておく。
-            note(ui, l.t("permission_mcp_resource_scope"));
         }
     }
 }
@@ -1479,8 +1594,8 @@ pub(super) enum RecommendAction {
     DisableAll,
 }
 
-/// 言語サーバーのおすすめのカード。下の操作は右に寄せて 今はしない（控えめ）・全部出さない・このプラグインは出さない
-/// （ふつう）· 入れる（主）。入れている途中は、操作を出さない。
+/// 言語サーバーのおすすめのカード。だれも待っていないので情報のカードにします。下の操作は右に寄せて …（今後表示しない・
+/// すべて表示しない）・後で（控えめ）・インストール（主）。インストールの途中は、操作を出しません。
 pub(super) fn lsp_recommendation_card(
     ui: &mut Ui,
     l: &L10n,
@@ -1496,7 +1611,7 @@ pub(super) fn lsp_recommendation_card(
         wrap_title: false,
     };
     let mut action = None;
-    card(ui, l, CardMark::Await, head, |ui| {
+    card(ui, l, CardMark::Info, head, |ui| {
         let file = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -1535,26 +1650,6 @@ pub(super) fn lsp_recommendation_card(
             }
             if text_button(
                 ui,
-                Icon::Minus,
-                &l.t("lsp_recommend_never"),
-                ButtonTone::Normal,
-            )
-            .clicked()
-            {
-                action = Some(RecommendAction::Never);
-            }
-            if text_button(
-                ui,
-                Icon::Stop,
-                &l.t("lsp_recommend_disable_all"),
-                ButtonTone::Normal,
-            )
-            .clicked()
-            {
-                action = Some(RecommendAction::DisableAll);
-            }
-            if text_button(
-                ui,
                 Icon::Close,
                 &l.t("lsp_recommend_not_now"),
                 ButtonTone::Quiet,
@@ -1563,6 +1658,27 @@ pub(super) fn lsp_recommendation_card(
             {
                 action = Some(RecommendAction::NotNow);
             }
+            let more = crate::icons::opener_button(
+                ui,
+                Icon::More,
+                crate::icons::ButtonStyle::Ghost,
+                &l.t("lsp_recommend_more"),
+                true,
+            );
+            overlay::menu(&more, |ui| {
+                if MenuRow::new(Icon::Close, &l.t("lsp_recommend_never"))
+                    .show(ui)
+                    .clicked()
+                {
+                    action = Some(RecommendAction::Never);
+                }
+                if MenuRow::new(Icon::Puzzle, &l.t("lsp_recommend_disable_all"))
+                    .show(ui)
+                    .clicked()
+                {
+                    action = Some(RecommendAction::DisableAll);
+                }
+            });
         });
     });
     ui.add_space(tokens::SP_8);
@@ -1702,6 +1818,64 @@ pub(super) fn declines(reply: &CardReply) -> bool {
     )
 }
 
+/// 畳んだ 1 行の中身。
+struct AnsweredParts {
+    mark: (Icon, Color32),
+    kind: Icon,
+    summary: String,
+    note: String,
+}
+
+/// 答えたカードの畳んだ 1 行に出す物を決めます。
+///
+/// 主に出す中身は、質問なら選んだ答え、許可なら何の許可か（コマンド・パス・サイトなど）、ほかは答えの文。拒否したときは
+/// 人が書いた理由だけを後ろに添えます。依頼したエージェントが既にいなければ、実行されたように見えないよう、届いていない
+/// ことを主にして、完了のチェックを使いません。
+fn answered_parts(
+    l: &L10n,
+    card: &crate::card::Card,
+    answered: &crate::card::CardAnswer,
+) -> AnsweredParts {
+    let (kind, summary) = match &card.kind {
+        // 届いたかを記録していない以前のバージョンの許可は、実行されたか分からないので、答えの文をそのまま出す。
+        crate::card::CardKind::Permission { detail, .. } if answered.delivered.is_none() => {
+            (permission_icon(detail), answered.text.clone())
+        }
+        crate::card::CardKind::Permission { detail, .. } => (
+            permission_icon(detail),
+            permission_subject(detail).to_owned(),
+        ),
+        _ if answered.answers.is_empty() => (Icon::Question, answered.text.clone()),
+        _ => (
+            Icon::Question,
+            answered
+                .answers
+                .iter()
+                .map(|item| item.answer.as_str())
+                .collect::<Vec<_>>()
+                .join(" · "),
+        ),
+    };
+    if answered.delivered == Some(false) {
+        return AnsweredParts {
+            mark: (Icon::AlertCircle, theme::TEXT_SECONDARY),
+            kind,
+            summary: l.t("card_agent_gone"),
+            note: summary,
+        };
+    }
+    AnsweredParts {
+        mark: if answered.declined {
+            (Icon::ErrorCircle, theme::DANGER)
+        } else {
+            (Icon::CheckCircle, theme::OK)
+        },
+        kind,
+        summary,
+        note: answered.reason.clone().unwrap_or_default(),
+    }
+}
+
 /// チャンネルの投稿のカード（答えたあと）: 畳んだ 1 行。開くと、許可なら元の中身、質問なら質問ごとの答え。
 pub(super) fn answered_post_card(ui: &mut Ui, l: &L10n, post: &Post, card: &crate::card::Card) {
     // 前の版の計画のカードで、まだ閉じていない物（読み戻して閉じる前）も、閉じた記録として出す。
@@ -1715,6 +1889,8 @@ pub(super) fn answered_post_card(ui: &mut Ui, l: &L10n, post: &Post, card: &crat
                 answers: Vec::new(),
                 declined: true,
                 closed: true,
+                delivered: None,
+                reason: None,
             };
             &not_closed_yet
         }
@@ -1734,17 +1910,12 @@ pub(super) fn answered_post_card(ui: &mut Ui, l: &L10n, post: &Post, card: &crat
         | crate::card::CardKind::Unknown(_)
         | crate::card::CardKind::MasterLog { .. } => &[],
     };
-    // 要約: 質問なら選んだ答え、ほかは答えの文（「許可しました」・断った理由など）。
-    let summary = if answered.answers.is_empty() {
-        answered.text.clone()
-    } else {
-        answered
-            .answers
-            .iter()
-            .map(|item| item.answer.as_str())
-            .collect::<Vec<_>>()
-            .join(" · ")
-    };
+    let AnsweredParts {
+        mark,
+        kind,
+        summary,
+        note,
+    } = answered_parts(l, card, answered);
     // アプリが閉じたカードは、人が答えたのではないので「あなた」と出さない。
     let right = if answered.closed {
         String::new()
@@ -1753,9 +1924,11 @@ pub(super) fn answered_post_card(ui: &mut Ui, l: &L10n, post: &Post, card: &crat
             .replace("{time}", &post_clock(answered.at, store::now_secs()))
     };
     let row = Answered {
-        declined: answered.declined,
+        mark,
+        kind,
         title: &title,
         summary: &summary,
+        note: &note,
         right: &right,
     };
     answered_card(ui, ui.scope_id().with(("answered", &post.id)), &row, |ui| {
@@ -2270,7 +2443,7 @@ fn kind_label(l: &L10n, kind: ToolKind) -> String {
 
 /// まとまりの読み上げの名前（例: `6件の操作 · 編集 3 · 読込 3`）。
 pub(super) fn group_summary(l: &L10n, rows: &[ToolRow]) -> String {
-    let count = l.tn("operations", rows.len());
+    let count = operations_text(l, rows.len());
     let breakdown = group_breakdown(l, rows);
     if breakdown.is_empty() {
         count
@@ -2310,7 +2483,7 @@ pub(super) fn tool_group(
     now: f64,
 ) {
     let open = open_groups.contains(&key.1);
-    let count = l.tn("operations", rows.len());
+    let count = operations_text(l, rows.len());
     let breakdown = group_breakdown(l, rows);
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = tokens::SP_4;
@@ -2415,9 +2588,9 @@ fn clipped_text(l: &L10n, text: &str, max: usize) -> String {
     }
 }
 
-/// ツール 1 件のカード（エージェントの作業の記録）: 地 `BG_HOVER`・`R_MD`（枠は動いている間のグラデーションだけ）。
+/// ツール 1 件のカード（エージェントの作業の記録）: 地 `BG_HOVER`・`R_MD`・枠なし。
 /// 見出しの行 36 に 状態 18 → 名前 15 太字 → 要約（等幅 13）→ 差分の数（等幅 12）→ 状態の文 13 → 開閉の山形 14。
-/// 動いている間は枠にグラデーションが流れ（3 秒）、終わると 0.6 秒で消えます。
+/// 動いている間に動かすのは状態のスピナーだけです（流れるグラデーションは会話の下の「作業中…」の行だけ）。
 pub(super) fn tool_card(
     ui: &mut Ui,
     l: &L10n,
@@ -2426,14 +2599,12 @@ pub(super) fn tool_card(
     workflow: Option<&WorkflowView>,
     now: f64,
 ) {
-    let running = row.state == ToolState::Running;
     let elapsed = row.finished_at.map(|finished| (now - finished) as f32);
     let patch = row.patch.as_deref();
     let has_detail = !row.output.is_empty() || patch.is_some_and(|patch| !patch.lines.is_empty());
     let open = has_detail && open_tools.contains(&row.id);
     let mut toggle = false;
     let title = tool_title(l, &row.name);
-    // 枠は、動いている間のグラデーションだけ。止まっているカードは薄い地だけで分ける。
     let frame = Frame::new()
         .fill(theme::BG_HOVER)
         .corner_radius(tokens::radius(tokens::R_MD))
@@ -2491,19 +2662,13 @@ pub(super) fn tool_card(
                         theme::TEXT_SECONDARY,
                     );
                 }
-                // 状態の文: 実行中は流れる「実行中 0:12」、完了は差分の数があればそれだけ、失敗は `DANGER`。
+                // 状態の文: 実行中は「実行中 0:12」、失敗は `DANGER`。
                 if let Some(status) = tool_status(l, row, now) {
-                    match row.state {
-                        ToolState::Running => {
-                            fx::flow_text(ui, &status, TextRole::Label.size());
-                        }
-                        ToolState::Failed => {
-                            ui.add(text(TextRole::Label, status, theme::DANGER));
-                        }
-                        ToolState::Done => {
-                            ui.add(text(TextRole::Label, status, theme::TEXT_SECONDARY));
-                        }
-                    }
+                    let color = match row.state {
+                        ToolState::Failed => theme::DANGER,
+                        ToolState::Running | ToolState::Done => theme::TEXT_SECONDARY,
+                    };
+                    ui.add(text(TextRole::Label, status, color));
                 }
                 // 書いたファイルの、足した行と消した行の数。
                 if let Some(patch) = patch {
@@ -2595,15 +2760,6 @@ pub(super) fn tool_card(
                     }
                 });
         });
-    // 枠のグラデーション。動いている間は流れ、終わると 0.6 秒で消える。
-    let border = fx::Border::Flowing(fx::FLOW_SECS);
-    let radius = f32::from(tokens::R_MD);
-    if running {
-        fx::gradient_border(ui, frame.response.rect, radius, border, 1.0);
-    } else if let Some(elapsed) = elapsed.filter(|elapsed| *elapsed < CARD_FADE_SECS) {
-        let left = 1.0 - elapsed / CARD_FADE_SECS;
-        fx::gradient_border(ui, frame.response.rect, radius, border, left * left);
-    }
     if toggle {
         // 見出しはカードの頭にある。
         crate::jump_latest::toggled(ui, frame.response.rect);
@@ -2613,7 +2769,7 @@ pub(super) fn tool_card(
     }
 }
 
-/// ツールの見出しの右に出す状態の文（完了で差分の数があれば、数だけにして出さない）。
+/// ツールの見出しの右に出す状態の文（完了は左のチェックで分かるので出さない）。
 fn tool_status(l: &L10n, row: &ToolRow, now: f64) -> Option<String> {
     match row.state {
         ToolState::Running => {
@@ -2624,7 +2780,8 @@ fn tool_status(l: &L10n, row: &ToolRow, now: f64) -> Option<String> {
             })
         }
         ToolState::Failed => Some(l.t("tool_failed")),
-        ToolState::Done => row.patch.is_none().then(|| l.t("tool_done")),
+        // 緑のチェックで分かるので、文字は出さない。
+        ToolState::Done => None,
     }
 }
 
@@ -2683,11 +2840,13 @@ pub(super) fn flow_state(view: &WorkflowView, row: &ToolRow) -> RunState {
     RunState::of(&view.status, row.state == ToolState::Running)
 }
 
-/// 状態の印（18）: 動いていればぐるぐる、終わったら CheckCircle `OK`、失敗は ErrorCircle `DANGER`、
+/// 状態のアイコン（18）: 動いていれば右向きの矢印（動かさない。動きはカードの見出しのスピナーが示す）、終わったら CheckCircle `OK`、失敗は ErrorCircle `DANGER`、
 /// 止めた・まだなら空の丸 `TEXT_SECONDARY`。
 fn state_mark(ui: &mut Ui, state: AgentRun) {
     match state {
-        AgentRun::Running => spinner_14(ui),
+        AgentRun::Running => {
+            Icon::ArrowRight.show(ui, IconSize::Medium, theme::TEXT_PRIMARY);
+        }
         AgentRun::Done | AgentRun::Cached => {
             Icon::CheckCircle.show(ui, IconSize::Medium, theme::OK);
         }
@@ -2725,20 +2884,15 @@ fn workflow_body(
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = tokens::SP_8;
         ui.add(text(TextRole::BodyStrong, &view.name, theme::TEXT_PRIMARY));
-        let status = l.t(flow_key(state));
-        match state {
-            RunState::Running => {
-                fx::flow_text(ui, &status, TextRole::Label.size());
-            }
-            RunState::Completed => {
-                ui.add(text(TextRole::Label, status, theme::OK));
-            }
-            RunState::Failed => {
-                ui.add(text(TextRole::Label, status, theme::DANGER));
-            }
-            RunState::Stopped => {
-                ui.add(text(TextRole::Label, status, theme::TEXT_SECONDARY));
-            }
+        // 動いている間は、すぐ上の見出しに「実行中 5:18」がある。
+        let color = match state {
+            RunState::Running => None,
+            RunState::Completed => Some(theme::OK),
+            RunState::Failed => Some(theme::DANGER),
+            RunState::Stopped => Some(theme::TEXT_SECONDARY),
+        };
+        if let Some(color) = color {
+            ui.add(text(TextRole::Label, l.t(flow_key(state)), color));
         }
         ui.add(text(
             TextRole::Label,
@@ -2957,6 +3111,12 @@ pub(super) enum ChannelEvent<'a> {
     Left { name: &'a str },
     /// 作業を始めた（いま作業している）。
     Started { name: &'a str },
+    /// いま作業している（スレッドの入力欄の上の行）。
+    Working { name: &'a str },
+    /// 人が止めて、止まるのを待っている。
+    Stopping { name: &'a str },
+    /// 届いた依頼が順番を待っている。
+    Queued { name: &'a str },
     /// 作業を終えた。
     Finished { name: &'a str },
     /// 子エージェントを動かした。
@@ -2994,6 +3154,13 @@ impl<'a> ChannelEvent<'a> {
             ),
             Self::Left { name } => (quiet(Icon::Logout), "event_left", Some(name)),
             Self::Started { name } => (EventMark::Spinner, "event_started", Some(name)),
+            Self::Working { name } => (EventMark::Spinner, "event_working", Some(name)),
+            Self::Stopping { name } => (
+                EventMark::Icon(Icon::Stop, theme::WARN),
+                "event_stopping",
+                Some(name),
+            ),
+            Self::Queued { name } => (quiet(Icon::ListView), "event_queued", Some(name)),
             Self::Finished { name } => (
                 EventMark::Icon(Icon::CheckCircle, theme::OK),
                 "event_finished",
@@ -3166,6 +3333,34 @@ pub(super) fn event_row(ui: &mut Ui, row: &EventRow) {
                 });
             });
         });
+}
+
+/// `stoppable_event_row` の右端のボタン。
+pub(super) enum StopButton<'a> {
+    /// 停止する。`tip` はツールチップ。
+    Stop { tip: &'a str },
+    /// 停止を待たずに、すぐ止める。最初の停止と見分けられるよう文字で出す。
+    Force { label: &'a str, tip: &'a str },
+}
+
+/// `event_row` の右端に停止のボタンを置いた行。押されたら真を返します。
+pub(super) fn stoppable_event_row(ui: &mut Ui, row: &EventRow, stop: &StopButton) -> bool {
+    ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+        ui.spacing_mut().item_spacing.x = tokens::SP_8;
+        let clicked = match stop {
+            StopButton::Stop { tip } => {
+                icon_button(ui, Icon::Stop, ButtonStyle::Stop, tip, true).clicked()
+            }
+            StopButton::Force { label, tip } => Button::new(Icon::Stop, label, ButtonTone::Quiet)
+                .small()
+                .show(ui)
+                .tip(*tip)
+                .clicked(),
+        };
+        ui.vertical(|ui| event_row(ui, row));
+        clicked
+    })
+    .inner
 }
 
 // ==================== 考えと補足の行（EventRow を畳める形に広げたもの） ====================
@@ -3805,7 +4000,7 @@ pub(super) fn stopping_row(ui: &mut Ui, l: &L10n) {
     );
 }
 
-/// 確認待ちの行（28）: 脈打つ点 → 「許可の確認を待っています」`WARN`。
+/// 待機の行（28）: 脈打つ点 → 「ブラウザの操作待ち」`WARN`。
 pub(super) fn waiting_row(ui: &mut Ui, label: &str) {
     ui.allocate_ui_with_layout(
         Vec2::new(ui.available_width(), tokens::ROW_SM),
@@ -3818,83 +4013,6 @@ pub(super) fn waiting_row(ui: &mut Ui, label: &str) {
             ui.add(text(TextRole::Body, label, theme::WARN));
         },
     );
-}
-
-/// 始めの画面の部品を、順に遅らせて出す間（秒）。
-const START_STEP: f32 = 0.08;
-/// 最後の部品が出終わるまで描き直す、動きの長さに足す時間（秒。遅らせた分より長く）。
-const START_LAST_DELAY: f32 = 0.3;
-/// 中身を置いた残りの高さのうち、上に空ける割合（真ん中より少し上に置く）。
-const START_ABOVE: f32 = 0.4;
-/// ロゴの後ろの光の濃さ（橙と青。tanacode の始めの画面と同じ）。
-const GLOW_AGENT: f32 = 0.2;
-const GLOW_BLUE: f32 = 0.22;
-
-/// まだ何も頼んでいない会話の始めの画面。列の真ん中より少し上に、ロゴ 48（光付き）→ `display` 22 の見出し →
-/// 説明 12 `TEXT_SECONDARY` を、順に少し下から（rise）出します。
-pub(super) fn start_screen(ui: &mut Ui, l: &L10n, logo: egui::TextureId, shown: f32, height: f32) {
-    if shown < fx::RISE_SECS + START_LAST_DELAY {
-        ui.ctx().request_repaint();
-    }
-    // 1 つ分の動き。少し下から、透明から出す（前後の余白を足し引きして、全体の高さは変えない）。
-    let risen = |ui: &mut Ui, delay: f32, add: &mut dyn FnMut(&mut Ui)| {
-        let progress = fx::rise(shown, delay);
-        ui.add_space(fx::RISE_DISTANCE * (1.0 - progress));
-        ui.scope(|ui| {
-            ui.set_opacity(progress);
-            add(ui);
-        });
-        ui.add_space(fx::RISE_DISTANCE * progress);
-    };
-    let size = START_LOGO_SIZE;
-    ui.spacing_mut().item_spacing = Vec2::ZERO;
-    // 真ん中より少し上（中身の高さを引いた残りの 4 割を上に）。
-    let content = size + tokens::SP_16 + TextRole::Display.line_height() + tokens::SP_32 * 2.0;
-    ui.add_space(((height - content) * START_ABOVE).max(tokens::SP_32));
-    ui.vertical_centered(|ui| {
-        risen(ui, 0.0, &mut |ui| {
-            let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-            // ロゴの後ろに、アプリの配色（橙と青）のほのかな光を敷く。大きさはロゴに合わせる。
-            let opacity = ui.opacity();
-            let scale = size / tokens::AV_64;
-            let center = rect.center() + Vec2::new(0.0, tokens::SP_12 * scale);
-            let shift = Vec2::new(tokens::SP_16 * scale, 0.0);
-            let reach = (tokens::AV_64 - tokens::SP_8) * scale;
-            fx::glow(
-                ui,
-                center - shift,
-                reach,
-                theme::AGENT,
-                GLOW_AGENT * opacity,
-            );
-            fx::glow(ui, center + shift, reach, theme::BLUE, GLOW_BLUE * opacity);
-            egui::Image::from_texture((logo, Vec2::splat(size)))
-                .tint(Color32::WHITE.gamma_multiply(opacity))
-                .paint_at(ui, rect);
-        });
-        ui.add_space(tokens::SP_16);
-        risen(ui, START_STEP, &mut |ui| {
-            ui.add(wrapped(
-                TextRole::Display,
-                l.t("start_heading"),
-                theme::TEXT_HEADING,
-            ));
-        });
-        ui.add_space(tokens::SP_8);
-        risen(ui, START_STEP * 2.0, &mut |ui| {
-            ui.spacing_mut().item_spacing.y = tokens::SP_4;
-            for key in ["start_about_folder", "start_about_model"] {
-                ui.add(
-                    Prose::new(
-                        RichText::new(l.t(key))
-                            .font(TextRole::Label.font())
-                            .color(theme::TEXT_SECONDARY),
-                    )
-                    .selectable(false),
-                );
-            }
-        });
-    });
 }
 
 // ==================== Post ====================
@@ -4114,9 +4232,68 @@ pub(super) fn post_row(
         ui.painter().set(flash, shape);
     }
     // 投稿せずに終えた・失敗した・利用枠の上限で停止した作業は、投稿の下に出来事の行で出す。
-    for (name, end) in &row.quiet {
+    for ((name, end, refused), mark) in row.quiet.iter().zip(&post.quiet) {
         event_row(ui, &work_end_row(l, name, *end, view.now));
+        if matches!(end, crate::channel::WorkEnd::Failed { .. }) {
+            ui.horizontal(|ui| {
+                // 上の行の文の頭にそろえる。
+                ui.add_space(tokens::SP_16 + tokens::AV_36 + tokens::SP_12);
+                let again = Button::new(Icon::Reload, &l.t("ask_again"), ButtonTone::Quiet)
+                    .small()
+                    .show(ui);
+                if again.clicked() {
+                    action = Some(PostAction::AskAgain {
+                        post: post.id.clone(),
+                        agent: mark.agent.clone(),
+                    });
+                }
+            });
+            if let Some(refused) = refused {
+                Frame::new()
+                    .inner_margin(Margin {
+                        left: (tokens::SP_16 + tokens::AV_36 + tokens::SP_12) as i8,
+                        right: tokens::SP_16 as i8,
+                        ..Margin::ZERO
+                    })
+                    .show(ui, |ui| {
+                        ui.add(Prose::new(
+                            RichText::new(refused)
+                                .font(TextRole::Label.font())
+                                .color(theme::DANGER),
+                        ));
+                    });
+            }
+        }
     }
+    // Tab で行を選べるようにし、選んでいる間（帯のボタンに移っている間も）は帯を出す。
+    let row_id = egui::Id::unique("post_focus").with(view.spot(post));
+    let keyboard = if deleted {
+        false
+    } else {
+        let response = ui.interact(rect, row_id, Sense::focusable_noninteractive());
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::ListItem, true, format!("@{}", row.author))
+        });
+        if response.has_focus() {
+            ui.painter().rect_stroke(
+                rect,
+                tokens::R_SM,
+                Stroke::new(tokens::FOCUS_RING_WIDTH, tokens::FOCUS_RING),
+                egui::StrokeKind::Inside,
+            );
+            if row.thread.is_some()
+                && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+            {
+                action = Some(PostAction::OpenThread(post.id.clone()));
+            }
+        }
+        // キーを渡すフレームでも帯のボタンが受け取れるよう、直前の描画まで選んでいた行も含める。
+        let pass = ui.ctx().cumulative_pass_nr();
+        let kept = ui
+            .data(|data| data.get_temp::<u64>(row_id))
+            .is_some_and(|drawn| pass.saturating_sub(drawn) <= 1);
+        response.has_focus() || kept
+    };
     // 重なっているか: 帯の上なら帯の持ち主、そうでなければ行の上。メニューを開いている間も出し続ける。
     // スレッドの根は 2 つの列に並ぶので、どちらも列と組で覚える。
     // 覚えた帯は、直前のフレーム（か、このフレーム）に出していた物だけを使う（消えたあとの場所で、別の投稿を横取りしない）。
@@ -4132,13 +4309,13 @@ pub(super) fn post_row(
     let menu_open = ui
         .data(|data| data.get_temp::<PostSpot>(open_post_menu_id()))
         .is_some_and(|spot| spot == view.spot(post));
-    let is_hovered = menu_open
+    let pointed = menu_open
         || match over_bar {
             Some((spot, _)) => *spot == view.spot(post),
             None => ui.rect_contains_pointer(rect),
         };
     let editing = view.editing == Some(post.id.as_str());
-    if !is_hovered || deleted || editing {
+    if !(pointed || keyboard) || deleted || editing {
         if mentions_me {
             ui.painter().set(
                 background,
@@ -4190,7 +4367,10 @@ pub(super) fn post_row(
     let width = bar_width(if folded { 1 } else { buttons });
     let bar = Rect::from_min_size(Pos2::new(left, top), Vec2::new(width, height));
     let hovered: HoveredBar = (view.spot(post), bar, pass);
-    ui.data_mut(|data| data.insert_temp(hovered_post_id(), hovered));
+    // キーで出した帯は、ポインタの下の投稿の帯の場所を上書きしない。
+    if pointed {
+        ui.data_mut(|data| data.insert_temp(hovered_post_id(), hovered));
+    }
     let mut child = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(bar)
@@ -4268,6 +4448,18 @@ pub(super) fn post_row(
             let id = remind_custom_id(view.column, &post.id);
             opened |= custom_open || egui::Popup::is_id_open(ui.ctx(), id);
         });
+    // 行か帯のボタンにキーがあれば、次の描画でも帯を出しておく。
+    let focused = ui.ctx().memory(|memory| memory.focused());
+    let inside = focused.is_some_and(|id| {
+        id == row_id
+            || ui
+                .ctx()
+                .read_response(id)
+                .is_some_and(|response| bar.contains_rect(response.rect))
+    });
+    if inside {
+        ui.data_mut(|data| data.insert_temp(row_id, pass));
+    }
     ui.data_mut(|data| {
         if opened {
             data.insert_temp(open_post_menu_id(), view.spot(post));
@@ -5451,7 +5643,7 @@ mod tests {
         harness.set_size(Vec2::new(width, 700.0));
         harness.run_steps(4);
         let title = harness.get_by_label(&l.t("permission_command")).rect();
-        let waiting = harness.get_by_label(&l.t("card_waiting")).rect();
+        let waiting = harness.get_by_label(&l.t("agent_waiting")).rect();
         assert!(!title.intersects(waiting), "{title:?} {waiting:?}");
         assert!(waiting.top() >= title.bottom() - 1.0);
         let note = harness.get_by_label(&l.tn("timeout", 120)).rect();
@@ -5461,7 +5653,7 @@ mod tests {
             note.bottom() <= field.top() - tokens::SP_4,
             "{note:?} {field:?}"
         );
-        let buttons: Vec<egui::Rect> = [l.t("allow"), l.t("allow_session_command"), l.t("deny")]
+        let buttons: Vec<egui::Rect> = [l.t("allow"), l.t("allow_for_session"), l.t("deny")]
             .iter()
             .map(|label| {
                 harness
@@ -5478,6 +5670,11 @@ mod tests {
                 assert!(!rect.intersects(*other), "{rect:?} {other:?}");
             }
         }
+        // 長いボタンは文字を切らずに折り返す（ほかのボタンより高い）。
+        assert!(
+            buttons[1].height() > buttons[0].height() + 1.0,
+            "{buttons:?}"
+        );
         // 決定（許可する）がいちばん下で、右に寄せる。
         let allow = buttons[0];
         assert!(buttons[1..].iter().all(|rect| rect.bottom() <= allow.top()));
@@ -5486,6 +5683,48 @@ mod tests {
                 .iter()
                 .all(|rect| (rect.right() - allow.right()).abs() < 1.0)
         );
+    }
+
+    #[test]
+    fn 確認のカードのボタンは_会話の列の既定の幅では_日本語でも英語でも_1_行に並ぶ() {
+        use egui_kittest::kittest::Queryable;
+        // チャンネルの投稿のカードの幅: 列から、左右の余白・アバターとその右の余白を引いた残り。
+        let width =
+            super::super::CHAT_WIDTH.0 - 2.0 * tokens::SP_16 - tokens::AV_36 - tokens::SP_12;
+        for is_ja in [true, false] {
+            let l = L10n::load(is_ja);
+            let card_l = l.clone();
+            let mut reason = String::new();
+            let mut harness = narrow_harness(600.0, move |ui| {
+                ui.set_max_width(width);
+                permission_form(
+                    ui,
+                    &card_l,
+                    "@coder · Claude Code · claude-sonnet-5-5",
+                    None,
+                    &PermissionDetail::WebFetch {
+                        host: "example.com".to_owned(),
+                        url: "https://example.com/a".to_owned(),
+                    },
+                    &mut reason,
+                );
+            });
+            harness.run_steps(3);
+            let rects: Vec<Rect> = ["deny", "allow_for_session", "allow"]
+                .iter()
+                .map(|key| {
+                    harness
+                        .get_by_role_and_label(egui::accesskit::Role::Button, &l.t(key))
+                        .rect()
+                })
+                .collect();
+            for pair in rects.windows(2) {
+                assert_eq!(pair[0].center().y, pair[1].center().y, "{is_ja} {rects:?}");
+                assert!(pair[0].right() < pair[1].left(), "{is_ja} {rects:?}");
+            }
+            // 出している URL より広く許可することは、カードの中に書いてある。
+            harness.get_by_label(&l.t("permission_web_fetch_scope"));
+        }
     }
 
     /// 開いたカードを置く、外の会話の形。カードは、窓より長い話の下（使える高さが残っていない所）に置く。
@@ -5570,12 +5809,75 @@ mod tests {
                 answers: Vec::new(),
                 declined: false,
                 closed: false,
+                delivered: None,
+                reason: None,
             }),
         };
         move |ui| {
             let id = ui.scope_id().with(("answered", &post.id)).with("open");
             ui.data_mut(|data| data.insert_temp(id, true));
             answered_post_card(ui, &l, &post, &card);
+        }
+    }
+
+    #[test]
+    fn 答えた許可の行は_届いていなければそう書いてチェックを使わず_拒否には理由だけを添える() {
+        use egui_kittest::kittest::Queryable;
+        let mut channel = crate::channel::Channel::new("general".to_owned(), "m".to_owned());
+        channel.post(Member::User, String::new(), None, vec![]);
+        let post = channel.posts.iter().next().unwrap().clone();
+        for is_ja in [true, false] {
+            let l = L10n::load(is_ja);
+            let card =
+                |declined: bool, delivered: Option<bool>, reason: Option<&str>| crate::card::Card {
+                    agent: "a".to_owned(),
+                    label: "Claude Code".to_owned(),
+                    origin: None,
+                    kind: crate::card::CardKind::Permission {
+                        description: None,
+                        detail: PermissionDetail::Command {
+                            command: "npm test".to_owned(),
+                            timeout_secs: 60,
+                            background: false,
+                        },
+                        skill_call: None,
+                    },
+                    answered: Some(crate::card::CardAnswer {
+                        at: 0,
+                        text: "TEXT npm test".to_owned(),
+                        answers: Vec::new(),
+                        declined,
+                        closed: false,
+                        delivered,
+                        reason: reason.map(str::to_owned),
+                    }),
+                };
+            let parts = |card: &crate::card::Card| {
+                let parts = answered_parts(&l, card, card.answered.as_ref().unwrap());
+                (parts.mark, parts.summary, parts.note)
+            };
+            let done = (Icon::CheckCircle, theme::OK);
+            let command = "npm test".to_owned();
+            let allowed = card(false, Some(true), None);
+            assert_eq!(parts(&allowed), (done, command.clone(), String::new()));
+            // エージェントが既にいない: 届いていないことを主にし、チェックと緑を使わない。
+            let gone = card(false, Some(false), None);
+            let (mark, summary, note) = parts(&gone);
+            assert!(mark.0 != done.0 && mark.1 != done.1);
+            assert_eq!((summary, note), (l.t("card_agent_gone"), command.clone()));
+            // 拒否: 後ろは理由だけ（コマンドを繰り返さない）。
+            let denied = card(true, Some(true), Some("too early"));
+            let danger = (Icon::ErrorCircle, theme::DANGER);
+            assert_eq!(parts(&denied), (danger, command, "too early".to_owned()));
+            // 以前のバージョンの記録は、答えの文をそのまま出す。
+            assert_eq!(parts(&card(false, None, None)).1, "TEXT npm test");
+            // 画面の行（読み上げの名前）にも、届いていないことが出る。
+            let (post, row_l) = (post.clone(), l.clone());
+            let mut harness = narrow_harness(480.0, move |ui| {
+                answered_post_card(ui, &row_l, &post, &gone);
+            });
+            harness.run_steps(2);
+            harness.get_by_label_contains(&l.t("card_agent_gone"));
         }
     }
 
@@ -5746,6 +6048,7 @@ mod tests {
         let attached = |_: &str| attach::Shown {
             picture: true,
             info: None,
+            video: None,
         };
         let card = |_: &mut Ui, _: &Post| None;
         let tag = |_: &Member| AuthorTag::default();

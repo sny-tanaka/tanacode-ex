@@ -75,8 +75,11 @@ impl TanacodeApp {
                     *at,
                     now,
                 );
-                match added {
-                    Ok(_) => shown_once.iter().for_each(|file| file.discard()),
+                match &added {
+                    Ok(post) => {
+                        self.scheduled.set_post_parts(&post.id, &request.parts());
+                        shown_once.iter().for_each(|file| file.discard());
+                    }
                     Err(_) => self.take_back(&placed),
                 }
                 self.schedule_result(added.map(|_| ()))
@@ -104,10 +107,13 @@ impl TanacodeApp {
                     let view = self.quote_view(index, quote, now);
                     entry_quote::for_phone(&self.l, (&quote.post, quote.part), &view)
                 });
+                let parts = self.scheduled.post_parts(id).inserted();
+                let inserted = crate::judge::TextPart::list_value(&parts);
                 let (files, lost) = self.drafts_for_phone(&post.images, &[]);
                 json!({
                     "state": "ready",
                     "text": post.text,
+                    "inserted": inserted,
                     "files": files,
                     "lost": lost,
                     "quote": quote,
@@ -142,6 +148,7 @@ impl TanacodeApp {
                 let resources = self.typed_resource_mentions(index, &request.text);
                 match self.scheduled.add(&key, &request.text, *at, By::User, now) {
                     Ok(message) => {
+                        self.scheduled.set_parts(&message.id, &request.parts());
                         if !resources.is_empty() {
                             self.scheduled.set_resources(&message.id, &resources);
                         }
@@ -173,6 +180,8 @@ impl TanacodeApp {
                 let Some(message) = mine(self, id).filter(|message| message.by == By::User) else {
                     return gone;
                 };
+                let parts = self.scheduled.parts(id).inserted();
+                let inserted = crate::judge::TextPart::list_value(&parts);
                 let quote = message.quote.as_ref().map(|quote| {
                     let view = self.entry_quote_view(index, quote);
                     entry_quote::for_phone(&self.l, (&quote.post, quote.part), &view)
@@ -180,6 +189,8 @@ impl TanacodeApp {
                 json!({
                     "state": "ready",
                     "text": message.text,
+                    // 人が打っていない部分（スマホは送り直すときに返す。分けられない文なら null）。
+                    "inserted": inserted,
                     "files": [],
                     "lost": [],
                     "quote": quote,

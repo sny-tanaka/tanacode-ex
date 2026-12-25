@@ -1,18 +1,19 @@
-use super::{ensure_success, sse::parse};
+use super::{ensure_accepted, ensure_success, http, sse::parse};
 use crate::attachment::ToolFile;
 use crate::runtime::UiSender;
 use crate::runtime::{Handover, Message, ToolCall, Turn, UiEvent};
 use anyhow::{Result, anyhow};
-use reqwest::Client;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 pub(super) async fn list_models(key: &str) -> Result<Vec<String>> {
-    let response = Client::new()
+    let response = http::client()?
         .get("https://generativelanguage.googleapis.com/v1beta/models")
         .header("x-goog-api-key", key)
+        .timeout(http::LOOKUP_TIMEOUT)
         .send()
-        .await?;
+        .await
+        .map_err(http::failed)?;
     let body: Value = ensure_success(response).await?.json().await?;
     Ok(body["models"]
         .as_array()
@@ -34,13 +35,15 @@ pub(super) async fn context_length(key: &str, model: &str) -> Result<Option<usiz
     } else {
         format!("models/{model}")
     };
-    let response = Client::new()
+    let response = http::client()?
         .get(format!(
             "https://generativelanguage.googleapis.com/v1beta/{name}"
         ))
         .header("x-goog-api-key", key)
+        .timeout(http::LOOKUP_TIMEOUT)
         .send()
-        .await?;
+        .await
+        .map_err(http::failed)?;
     let body: Value = ensure_success(response).await?.json().await?;
     Ok(body["inputTokenLimit"]
         .as_u64()
@@ -66,6 +69,14 @@ fn with_thinking_level(body: &mut Value, effort: Option<&str>) {
     if let Some(effort) = effort {
         body["generationConfig"]["thinkingConfig"]["thinkingLevel"] = json!(effort);
     }
+}
+
+/// コンテキストの超過か。Gemini は超過もほかの誤りと同じ `INVALID_ARGUMENT` で返すので、文で見分ける。
+fn context_full(error: &Value) -> bool {
+    let text = error["message"].as_str().unwrap_or_default();
+    error["status"] == "INVALID_ARGUMENT"
+        && text.contains("input token count")
+        && text.contains("exceeds the maximum number of tokens")
 }
 
 pub(super) async fn stream(
@@ -102,13 +113,14 @@ pub(super) async fn stream(
             with_google_search(&mut body);
         }
         with_thinking_level(&mut body, effort);
-        let response = Client::new()
+        let response = http::client()?
             .post(&url)
             .header("x-goog-api-key", key)
             .json(&body)
             .send()
-            .await?;
-        match ensure_success(response).await {
+            .await
+            .map_err(http::failed)?;
+        match ensure_accepted(response, context_full).await {
             Ok(response) => break response,
             Err(error) if search && rejects_search(&error.to_string()) => search = false,
             Err(error) => return Err(error),
@@ -125,12 +137,11 @@ pub(super) async fn stream(
             calls: Vec::new(),
             images: Vec::new(),
         };
-        if event["error"]["message"].as_str().is_some() {
-            return Err(anyhow!(
-                event["error"]["message"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned()
+        if let Some(message) = event["error"]["message"].as_str() {
+            return Err(super::failed_midway(
+                &event["error"],
+                context_full(&event["error"]),
+                message,
             ));
         }
         let finish_reason = event["candidates"][0]["finishReason"]
@@ -793,5 +804,17 @@ mod tests {
         assert!(
             matches!(&events[..], [UiEvent::Thinking(a), UiEvent::Delta(b)] if a == "考え" && b == "答え")
         );
+    }
+
+    #[test]
+    fn 超過は_invalid_argument_の入力の量の文だけで見分ける() {
+        let error = |status: &str, message: &str| json!({ "status": status, "message": message });
+        let full = "The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).";
+        assert!(context_full(&error("INVALID_ARGUMENT", full)));
+        assert!(!context_full(&error("RESOURCE_EXHAUSTED", full)));
+        assert!(!context_full(&error(
+            "INVALID_ARGUMENT",
+            "Unknown name \"thinkingLevel\""
+        )));
     }
 }

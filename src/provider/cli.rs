@@ -138,7 +138,12 @@ pub(super) fn compose(
     if !resumed {
         handover.left_out(earlier, &base);
     }
-    handover::with_missed(&texts, &base)
+    let text = handover::with_missed(&texts, &base);
+    // アプリ側の会話には残さず、CLI に渡す文にだけ添える。
+    match handover.tell_wrap_up(resumed) {
+        Some(note) => format!("{note}\n\n{text}"),
+        None => text,
+    }
 }
 
 /// これまでの記録を、`limit` 字に収めて依頼の前に付けます。返すのは、写しに残した最初の会話の位置・写しの字の数・文。

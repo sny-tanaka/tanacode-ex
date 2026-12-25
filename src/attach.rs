@@ -123,6 +123,8 @@ pub(super) struct Outgoing {
     pub prompt: String,
     /// 会話の題のもと。
     pub title: String,
+    /// `text` を、書いた人ごとに分けた物（送る側が決める。決めなければ分けられない文）。
+    pub parts: crate::judge::UserText,
     pub request: Request,
     pub placed: Placed,
 }
@@ -134,6 +136,8 @@ pub(super) struct Shown {
     pub picture: bool,
     /// 種類と大きさ。読めない（消えた）なら `None`。
     pub info: Option<post_file::Info>,
+    /// スマホで再生できる動画なら、その様子。
+    pub video: Option<crate::remote_media::Video>,
 }
 
 impl Shown {
@@ -143,6 +147,7 @@ impl Shown {
             return Self {
                 picture: true,
                 info: None,
+                video: None,
             };
         }
         let info = post_file::inspect(path, post_file::display_name(stored)).ok();
@@ -153,7 +158,14 @@ impl Shown {
                     width.max(height) <= crate::image_view::MAX_IMAGE_SIDE
                 })
         });
-        Self { picture, info }
+        let video = info
+            .filter(|info| info.kind == post_file::Kind::Video)
+            .and_then(|_| crate::remote_media::Video::look(path));
+        Self {
+            picture,
+            info,
+            video,
+        }
     }
 }
 
@@ -290,10 +302,13 @@ impl TanacodeApp {
                 files.push(Incoming::Path(path.clone()));
             }
         }
-        if !folders.is_empty()
-            && let Some(input) = self.composer_text(&key)
-        {
-            append_draft(input, &folders.join("\n"));
+        if !folders.is_empty() {
+            let text = folders.join("\n");
+            self.append_input(
+                &key,
+                &text,
+                Some(vec![crate::judge::TextPart::quote(&text)]),
+            );
         }
         self.attach_each(key, files);
     }
@@ -357,7 +372,7 @@ impl TanacodeApp {
     }
 
     /// 入力欄（`key`）の文。
-    fn composer_text(&mut self, key: &ComposerKey) -> Option<&mut String> {
+    pub(super) fn composer_text(&mut self, key: &ComposerKey) -> Option<&mut String> {
         match key {
             ComposerKey::Agent(key) => {
                 let index = self.agent_index(key)?;
@@ -386,6 +401,7 @@ impl TanacodeApp {
         }
         self.pastes.remove(key);
         self.quotes.remove(key);
+        self.inserted_text.remove(key);
     }
 
     /// 裏の糸が終えた物を片付けます。依頼に中身を添えられる画像だった物は画像にし、読めなかった・写せなかった物は入力欄から
@@ -650,6 +666,7 @@ impl TanacodeApp {
             shown,
             prompt,
             title,
+            parts: Default::default(),
             request,
             placed,
         })
@@ -727,14 +744,28 @@ impl TanacodeApp {
         Ok((items, shown_once))
     }
 
-    /// スマホの画面からの依頼を送り、どうなったかを返します。小さな画像は、Mac の入力欄で添えたときと同じく中身を見せます。
-    /// 作業中・アップデートや worktree の用意を待つ間・先に待っている依頼があるときは、Mac の入力欄と同じく受け箱に積みます
-    /// （わけは `Hold`）。始められなければ、写しを送る前の
-    /// 形に戻してわけを返します（スマホは文と添付を入力欄に残し、そのまま送り直せる）。
+    /// [`Self::send_from_phone_quoting`] を、全部を人が打った文で呼びます（テスト用）。
+    #[cfg(test)]
     pub(super) fn send_from_phone(
         &mut self,
         index: usize,
         (text, quote): (&str, Option<PostQuote>),
+        files: &[PhoneFile],
+        now: f64,
+    ) -> SendOutcome {
+        self.send_from_phone_quoting(index, (text, quote), Some(&[]), files, now)
+    }
+
+    /// スマホの画面からの依頼を送り、どうなったかを返します。`inserted` は `text` の中の、人が打っていない部分です
+    /// （分けられない文なら `None`）。小さな画像は、Mac の入力欄で添えたときと同じく中身を見せます。
+    /// 作業中・アップデートや worktree の用意を待つ間・先に待っている依頼があるときは、Mac の入力欄と同じく受け箱に積みます
+    /// （理由は `Hold`）。始められなければ、コピーを送る前の形に戻して理由を返します（スマホは文と添付を入力欄に残し、
+    /// そのまま送り直せる）。
+    pub(super) fn send_from_phone_quoting(
+        &mut self,
+        index: usize,
+        (text, quote): (&str, Option<PostQuote>),
+        inserted: Option<&[crate::judge::TextPart]>,
         files: &[PhoneFile],
         now: f64,
     ) -> SendOutcome {
@@ -757,9 +788,18 @@ impl TanacodeApp {
             return SendOutcome::refused(self.l.t("phone_comments_gone"));
         }
         let body = crate::review::compose(text, &comments, &self.l.t("review_prompt"));
+        let code = comments.iter().map(crate::review::ReviewComment::part);
+        let parts = match inserted {
+            Some(inserted) => {
+                let inserted: Vec<_> = inserted.iter().cloned().chain(code).collect();
+                crate::judge::UserText::split(&body, &inserted)
+            }
+            None => crate::judge::UserText::Unknown,
+        };
         let Some(mut out) = self.outgoing(body.clone(), body, items) else {
             return SendOutcome::refused(self.l.t("post_images_failed"));
         };
+        out.parts = parts;
         // スマホの画面で人が打った文の `@サーバー:URI` も、入力欄と同じく拾って構造で渡す（確認なしで読む）。置けなかった
         // 依頼の物を、別の依頼に残さないよう、置いたあとに拾う。
         let resources = self.typed_resource_mentions(index, text);
@@ -785,7 +825,8 @@ impl TanacodeApp {
         self.open_request(index, &mut out.request, entry_quote::closed(quote.as_ref()));
         self.agents[index].mentioned_resources = resources;
         let item = ChatItem::User(out.shown);
-        if let Err(key) = self.start_run(index, item, out.request, &out.title, now) {
+        let task = crate::judge::Task::User(out.parts);
+        if let Err(key) = self.start_run(index, item, out.request, &out.title, task, now) {
             self.take_back(&out.placed);
             return SendOutcome::refused(self.l.t(key));
         }
@@ -810,13 +851,22 @@ impl TanacodeApp {
         let dir = self.post_images_dir.clone().unwrap_or_default();
         names
             .iter()
-            .map(|name| crate::remote_app::FileShown {
-                path: dir.join(name).display().to_string(),
-                name: post_file::display_name(name).to_owned(),
-                note: self.attached(name).info.map_or_else(
+            .map(|name| {
+                let shown = self.attached(name);
+                let length = shown.video.and_then(|video| video.seconds);
+                let mut note = shown.info.map_or_else(
                     || self.l.t("attached_missing"),
                     |info| info_line(&self.l, &info),
-                ),
+                );
+                if let Some(seconds) = length {
+                    note = format!("{note} · {}", crate::remote_media::length_text(seconds));
+                }
+                crate::remote_app::FileShown {
+                    path: dir.join(name).display().to_string(),
+                    name: post_file::display_name(name).to_owned(),
+                    note,
+                    video: shown.video.is_some(),
+                }
             })
             .collect()
     }
@@ -920,6 +970,7 @@ pub(super) fn shown_in(
         _ => Shown {
             picture: !post_file::is_file(stored),
             info: None,
+            video: None,
         },
     };
     seen.borrow_mut().insert(stored.to_owned(), shown);

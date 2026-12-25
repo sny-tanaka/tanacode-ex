@@ -139,6 +139,56 @@ pub(crate) fn toggled(ui: &Ui, header: Rect) {
     ui.data_mut(|data| data.insert_temp(toggled_id(), header.top()));
 }
 
+/// 「最新へ戻る」のボタンを重ねない場所（確認のカードの下の操作）と、置いた描画の番号。
+type KeptOut = (u64, Vec<Rect>);
+
+fn kept_out_id() -> Id {
+    Id::unique("jump_latest_keep_out")
+}
+
+/// カードの下の操作の場所を伝えます。どちらも列の右下に置く決まりなので、重なるときはボタンのほうを上へずらします。
+pub(crate) fn keep_out(ui: &Ui, rect: Rect) {
+    let rect = rect.intersect(ui.clip_rect());
+    if !rect.is_positive() {
+        return;
+    }
+    let pass = ui.ctx().cumulative_pass_nr();
+    ui.data_mut(|data| {
+        let kept: &mut KeptOut = data.get_temp_mut_or_default(kept_out_id());
+        if kept.0 != pass {
+            *kept = (pass, Vec::new());
+        }
+        kept.1.push(rect);
+    });
+}
+
+/// この描画で伝えられた場所。
+fn kept_out(ui: &Ui) -> Vec<Rect> {
+    let pass = ui.ctx().cumulative_pass_nr();
+    ui.data(|data| data.get_temp::<KeptOut>(kept_out_id()))
+        .filter(|kept| kept.0 == pass)
+        .map(|kept| kept.1)
+        .unwrap_or_default()
+}
+
+/// `kept` のどれとも重ならない所まで、`button` を上へずらします。上端（`top`）を越えるなら元の場所のままにします。
+fn clear_of(button: Rect, top: f32, kept: &[Rect]) -> Rect {
+    let mut rect = button;
+    // ずらした先で別のカードに当たることがあるので、当たらなくなるまで上のカードへ順にずらす。
+    while let Some(hit) = kept
+        .iter()
+        .filter(|kept| kept.intersects(rect))
+        .min_by(|a, b| a.top().total_cmp(&b.top()))
+    {
+        let moved = hit.top() - tokens::SP_8 - rect.height();
+        if moved < top {
+            return button;
+        }
+        rect = Rect::from_min_size(egui::pos2(rect.left(), moved), rect.size());
+    }
+    rect
+}
+
 /// 1 つの一覧の「最新へ戻る」。描くたびに作り直します。
 pub(crate) struct JumpToLatest {
     key: Id,
@@ -316,6 +366,7 @@ impl JumpToLatest {
             inner.right_bottom() - Vec2::new(bar + tokens::SP_16 + side, tokens::SP_16 + side),
             Vec2::splat(side),
         );
+        let rect = clear_of(rect, inner.top(), &kept_out(ui));
         let mut child = ui.new_child(UiBuilder::new().max_rect(rect));
         let response = icon_button(
             &mut child,
@@ -451,6 +502,22 @@ mod tests {
             assert_eq!(shown.unseen, 0);
             assert!(harness.query_by_label(LABEL).is_none());
         }
+    }
+
+    #[test]
+    fn カードの下の操作に重なるときだけ上へずらし_入る所が無ければ元の場所に置く() {
+        let at = |top: f32, height: f32| {
+            Rect::from_min_size(egui::pos2(0.0, top), Vec2::new(100.0, height))
+        };
+        let button = Rect::from_min_size(egui::pos2(60.0, 200.0), Vec2::splat(36.0));
+        assert_eq!(clear_of(button, 0.0, &[]), button);
+        assert_eq!(clear_of(button, 0.0, &[at(20.0, 32.0)]), button);
+        let moved = clear_of(button, 0.0, &[at(210.0, 32.0)]);
+        assert_eq!(moved.bottom(), 210.0 - tokens::SP_8);
+        // ずらした先のカードにも重ねない。
+        let kept = [at(150.0, 32.0), at(210.0, 32.0)];
+        assert_eq!(clear_of(button, 0.0, &kept).bottom(), 150.0 - tokens::SP_8);
+        assert_eq!(clear_of(button, 180.0, &kept), button);
     }
 
     #[test]

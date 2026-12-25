@@ -58,7 +58,20 @@ impl ProfileStep {
 pub(super) struct ProfileStepAction {
     input: ProfileInput,
     decide: bool,
-    reopen: bool,
+    /// 名前を決めずに先へ進む（既定の名前のまま）。
+    skip: bool,
+    pub(super) reopen: bool,
+}
+
+/// 名前とアイコンの欄に添える説明。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProfileNotes<'a> {
+    /// 初めての起動の案内。欄だけにし、使えない名前の理由だけを出す。
+    Welcome,
+    /// プロフィールのダイアログ（使える文字の説明と投稿の見本）。
+    Dialog,
+    /// 設定のページ。上に加えて、名前がいつ保存されるかの説明。
+    Settings(&'a str),
 }
 
 /// 名前とアイコンの欄で起きたこと。
@@ -181,14 +194,13 @@ impl TanacodeApp {
         Ok(name.to_owned())
     }
 
-    /// アイコンと名前の欄。自分のときは、使えない名前の理由と、投稿の見本も出します。`saved_when` は、決定のボタンが無い
-    /// 所で、名前がいつ保存されるかの説明（欄の下に出す）。
+    /// アイコンと名前の欄。自分のときは、使えない名前の理由も出します。欄の下の説明と投稿の見本は `notes` で選びます。
     pub(super) fn profile_fields(
         &self,
         ui: &mut Ui,
         member: &Member,
         draft: &mut String,
-        saved_when: Option<&str>,
+        notes: ProfileNotes<'_>,
     ) -> ProfileInput {
         let mut input = ProfileInput::default();
         let (current, _) = self.avatar_of(member);
@@ -228,6 +240,7 @@ impl TanacodeApp {
         input.escaped = edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Escape));
         match error {
             Some(error) => widgets::form_error(ui, &error),
+            None if notes == ProfileNotes::Welcome => {}
             None if is_user => widgets::form_help(
                 ui,
                 &self
@@ -237,10 +250,10 @@ impl TanacodeApp {
             ),
             None => widgets::form_help(ui, &self.l.t("profile_name_note")),
         }
-        if let Some(saved_when) = saved_when {
+        if let ProfileNotes::Settings(saved_when) = notes {
             widgets::form_help(ui, saved_when);
         }
-        if is_user {
+        if is_user && notes != ProfileNotes::Welcome {
             widgets::form_label(ui, &self.l.t("profile_preview"), None);
             self.profile_preview(ui, draft);
         }
@@ -376,21 +389,11 @@ impl TanacodeApp {
         ui: &mut Ui,
         step: &mut ProfileStep,
     ) -> ProfileStepAction {
-        let mut action = ProfileStepAction::default();
-        if !step.open {
-            self.profile_preview(ui, self.user_name());
-            action.reopen =
-                icon_text_button(ui, Icon::Edit, &self.l.t("welcome_profile_change")).clicked();
-            return action;
-        }
-        widgets::form_help(
-            ui,
-            &self
-                .l
-                .t("welcome_profile_help")
-                .replace("{name}", self.user_name()),
-        );
-        action.input = self.profile_fields(ui, &Member::User, &mut step.draft, None);
+        let input = self.profile_fields(ui, &Member::User, &mut step.draft, ProfileNotes::Welcome);
+        let mut action = ProfileStepAction {
+            input,
+            ..ProfileStepAction::default()
+        };
         ui.add_space(tokens::SP_8);
         let ready = self.check_user_name(&step.draft).is_ok();
         ui.allocate_ui_with_layout(
@@ -408,6 +411,13 @@ impl TanacodeApp {
                     })
                     .inner
                     .clicked();
+                action.skip = text_button(
+                    ui,
+                    Icon::ArrowRight,
+                    &self.l.t("welcome_profile_skip"),
+                    ButtonTone::Quiet,
+                )
+                .clicked();
             },
         );
         action.decide |= ready && action.input.entered;
@@ -418,6 +428,9 @@ impl TanacodeApp {
         self.apply_profile_avatar(&Member::User, &action.input);
         if action.decide {
             self.decide_profile_step();
+        }
+        if action.skip {
+            self.profile_step.close();
         }
         if action.reopen {
             self.profile_step.draft = self.user_name().to_owned();
@@ -452,7 +465,12 @@ impl TanacodeApp {
         ui.add_space(tokens::SP_4);
         section_title(ui, self.l.t("profile_title"));
         let saved_when = self.l.t("profile_saved_when");
-        let input = self.profile_fields(ui, &Member::User, &mut draft, Some(&saved_when));
+        let input = self.profile_fields(
+            ui,
+            &Member::User,
+            &mut draft,
+            ProfileNotes::Settings(&saved_when),
+        );
         self.apply_profile_avatar(&Member::User, &input);
         if input.escaped {
             // 打ちかけだけを捨てる。同じ Esc で窓まで閉じないよう、ここで使い切る。

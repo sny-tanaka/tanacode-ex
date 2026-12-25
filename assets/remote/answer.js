@@ -5,6 +5,7 @@
 // カード: { key: 出している会話, id: カードの ID, post: 投稿のカードか,
 //           busy: 押せなくしているか, done: Mac が受け取ったか, reason: 失敗の理由, offline: 接続が無くて失敗したか,
 //           problems: 項目ごとの誤り, rev: 作り直すフラグ,
+//           whole: 切って届いた確認の全文（まだなら null）, loading: 全文を頼んでいるか, missed: 全文をもらえなかった理由,
 //           answers: 質問の答えかけ, values: MCP サーバーの質問の項目の値, note: 拒否する・できない理由の書きかけ }
 // ID は確認や質問の中身から作られるので、会話が違っても同じになる。必ず会話の鍵と組にして見分ける
 const Answer = (() => {
@@ -17,7 +18,7 @@ const Answer = (() => {
 
   // 書きかけの、何も入力していない形（answers と values は、カードを作るときに画面が中身に合わせて作る）
   const blank = () => ({ answers: null, values: null, note: '' });
-  const create = (key, id, post = false) => ({ key, id, post, busy: false, done: false, reason: '', offline: false, problems: [], rev: 0, ...blank() });
+  const create = (key, id, post = false) => ({ key, id, post, busy: false, done: false, reason: '', offline: false, problems: [], rev: 0, whole: null, loading: false, missed: '', ...blank() });
   const change = (state, next) => Object.assign(state, next, { rev: state.rev + 1 });
 
   // 送り始める。送っている途中なら偽
@@ -35,13 +36,28 @@ const Answer = (() => {
   };
   const failed = (state, reason, offline) => change(state, { busy: false, reason, offline });
   // 接続できたら「接続していません」を消す
-  const joined = (state) => { if (state.offline) change(state, { reason: '', offline: false }); };
+  const joined = (state) => {
+    if (state.offline) change(state, { reason: '', offline: false });
+    // もらえなかった全文は、頼み直す
+    if (state.missed) change(state, { missed: '' });
+  };
   // 受け取られたのに残っているカードを、また押せるようにする。変えたら真
   const reopen = (state) => {
     if (!state.done) return false;
     change(state, { busy: false, done: false });
     return true;
   };
+
+  // 切って届いた確認（p.cut）は、全文を画面に出すまで許可させない（Mac も受けない。phone_channels.rs の accepts）
+  const allowable = (p, card) => !p.cut || (!p.too_long && Boolean(card.whole));
+  // 全文を頼む。頼まなくてよいなら偽
+  const fetch = (p, card) => {
+    if (!p.cut || p.too_long || card.whole || card.loading || card.missed) return false;
+    card.loading = true;
+    return true;
+  };
+  const fetched = (card, whole, missed = '') => change(card, { loading: false, whole, missed });
+  const refetch = (card) => change(card, { missed: '' });
 
   // 画面のカードの一覧
   const cards = () => {
@@ -85,5 +101,8 @@ const Answer = (() => {
     return (conversation.asks || []).length > 0 || (conversation.items || []).some(({ card }) => Boolean(card) && ['permission', 'question'].includes(card.state));
   };
 
-  return { REOPEN_MS, cards, begin, settled, failed, awaited };
+  // Mac が受け取るまで待つ上限。過ぎたら理由を出し、もう一度押せるようにする（受け取っていれば、次は「終了しています」と返る）
+  const REPLY_MS = 30000;
+
+  return { REOPEN_MS, REPLY_MS, cards, allowable, fetch, fetched, refetch, begin, settled, failed, awaited };
 })();

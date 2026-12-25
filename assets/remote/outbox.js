@@ -2,14 +2,18 @@
 // 画面のスクリプト（app.js）は、何か起きるたびに step を聞き、その答えどおりにだけ動く。待ち受けが app.js の頭につないで渡し、
 // `cargo test`（remote_server.rs）がアプリに入っている JS の部品（rquickjs）で動かして確かめる。
 //
-// 依頼: { token: 送る物ごとの印, text, downAt: つながらなくなった時刻（つながっていれば null）, sent: Mac に向けて送ったか, flying: 返事を待っているか }
+// 依頼: { token: 送る物ごとの印, text, downAt: つながらなくなった時刻（つながっていれば null）, sent: Mac に向けて送ったか, flying: 返事を待っているか,
+//         flownAt: 返事を待ち始めた時刻 }
 const Outbox = (() => {
   // つながらないまま待つ上限（tanacode の QUEUE_MS と同じ。長く切れていたあとに、古い依頼を走らせない）。つながっている間は
   // 数えないので、大きな添付を送るのに時間がかかっても、短く切れただけなら続きから送る
   const QUEUE_MS = 30000;
 
+  // 返事がこれだけ来なければ、待たずに手放せるようにする（つながったまま Mac が応答しないことがある）
+  const REPLY_MS = 15000;
+
   // 押したときにもう切れていれば、押した時刻から数える
-  const create = (token, text, now, connected) => ({ token, text, downAt: connected ? null : now, sent: false, flying: false });
+  const create = (token, text, now, connected) => ({ token, text, downAt: connected ? null : now, sent: false, flying: false, flownAt: 0 });
 
   const old = (request, now) => request.downAt !== null && now - request.downAt >= QUEUE_MS;
 
@@ -25,11 +29,14 @@ const Outbox = (() => {
     return connected && uploaded ? 'send' : 'wait';
   };
 
-  // 'expire' になるまでの時間（ミリ秒。時間では終わらない依頼なら null）
-  const timeLeft = (request, now) => (request.downAt !== null && !request.sent ? Math.max(0, QUEUE_MS - (now - request.downAt)) : null);
+  // 'expire' になるか、待っている返事を手放せるようになるまでの時間（ミリ秒。時間では変わらない依頼なら null）
+  const timeLeft = (request, now) => {
+    if (request.flying) return now - request.flownAt < REPLY_MS ? REPLY_MS - (now - request.flownAt) : null;
+    return request.downAt !== null && !request.sent ? Math.max(0, QUEUE_MS - (now - request.downAt)) : null;
+  };
 
   // Mac に向けて送った（聞いた）
-  const transmitted = (request) => { request.sent = true; request.flying = true; };
+  const transmitted = (request, now) => { Object.assign(request, { sent: true, flying: true, flownAt: now }); };
 
   // つながりが切れた。返事を待っていた物は、受け取られたか分からない
   const cut = (request, now) => {
@@ -51,9 +58,9 @@ const Outbox = (() => {
     return connected ? 'uploading' : 'waiting';
   };
 
-  // 人がやめられるか: 'cancel'（まだ送っていない）・'let_go'（送りかけたので、断ってから手放す）・null（返事待ち）
-  const release = (request) => {
-    if (request.flying) return null;
+  // 人がやめられるか: 'cancel'（まだ送っていない）・'let_go'（送りかけたので、断ってから手放す）・null（返事を待ち始めたばかり）
+  const release = (request, now) => {
+    if (request.flying && now - request.flownAt < REPLY_MS) return null;
     return request.sent ? 'let_go' : 'cancel';
   };
 

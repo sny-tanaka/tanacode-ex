@@ -38,15 +38,18 @@
   let resyncing = false;
   // 回答を待つカード（書きかけと、送った回答の様子）・書きかけの依頼（会話ごと）・開いているツールのまとまり（会話の中の位置）
   const cards = Answer.cards();
+  // 書きかけの文に入っている、人が打っていない部分（取り消して戻した依頼の物。会話ごとの配列で、分けられない文なら null。無ければ
+  // 持たない）。送るときに Mac へ返す。書きかけと一緒に控え、書きかけが空になったら捨てる
+  const carried = new Map();
+  const carriedOf = (key) => (carried.has(key) ? carried.get(key) : []);
   // 書きかけは、アプリを閉じても残るよう端末に控える（ログアウトしたら消す）。空になった物は持たない
-  const DRAFTS_KEY = 'tanacode-ex-drafts';
   let draftsTimer = null;
   function keepDrafts() {
     clearTimeout(draftsTimer);
     draftsTimer = null;
     try {
-      if (composing.size) localStorage.setItem(DRAFTS_KEY, JSON.stringify([...composing]));
-      else localStorage.removeItem(DRAFTS_KEY);
+      if (composing.size) localStorage.setItem(Kept.DRAFTS, JSON.stringify([...composing].map(([key, text]) => [key, text, carriedOf(key)])));
+      else localStorage.removeItem(Kept.DRAFTS);
     } catch { /* 使えない・いっぱい */ }
   }
   class Drafts extends Map {
@@ -58,19 +61,35 @@
     }
     delete(key) {
       const had = super.delete(key);
+      carried.delete(key);
       if (had) this.later();
       return had;
     }
     later() { if (draftsTimer === null) draftsTimer = setTimeout(keepDrafts, 400); }
     read() {
       try {
-        for (const [key, text] of JSON.parse(localStorage.getItem(DRAFTS_KEY)) || []) if (typeof key === 'string' && typeof text === 'string') super.set(key, text);
+        for (const entry of JSON.parse(localStorage.getItem(Kept.DRAFTS)) || []) {
+          const draft = Queue.drafted(entry);
+          if (!draft) continue;
+          super.set(draft.key, draft.text);
+          carried.set(draft.key, draft.inserted);
+        }
       } catch { /* 使えない・読めない */ }
     }
   }
   const composing = new Drafts();
   composing.read();
   window.addEventListener('pagehide', () => { if (draftsTimer !== null) keepDrafts(); });
+  // 保存していないファイルの編集とコミットメッセージ（edits.js）
+  const edits = Edits.open(localStorage, Kept.EDITS);
+  let editsTimer = null;
+  const keepEdits = () => { clearTimeout(editsTimer); editsTimer = null; edits.write(); };
+  const keepEdit = (id, edit) => {
+    if (edit) edits.put(id, edit);
+    else edits.drop(id);
+    if (editsTimer === null) editsTimer = setTimeout(keepEdits, 400);
+  };
+  window.addEventListener('pagehide', () => { if (editsTimer !== null) keepEdits(); });
   const openTools = new Set();
   // 中身を開いているツールの行（呼び出しの ID ごとに、頼んだ中身か失敗の文と、頼んだときの行の様子。会話を移ると捨てる）
   const toolDetails = new Map();
@@ -123,13 +142,20 @@
 
   async function post(path, body) {
     const res = await fetch(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), credentials: 'same-origin' });
-    if (res.status === 401) throw new Error('signed-out');
+    if (res.status === 401) {
+      const { error } = await res.json().catch(() => ({}));
+      throw new Error(error === 'unregistered' ? error : 'signed-out');
+    }
     if (!res.ok) throw new Error(String(res.status));
     return res.json();
   }
 
   // ログインの画面へ移る。hash: ログインしたあとに開く場所
-  const signedOut = (hash = location.hash) => location.replace(Place.login(hash));
+  const signedOut = (hash = location.hash) => {
+    // 編集を端末に残せなければ、移る前に確認する
+    if (hash && unsaved() && !edits.write() && !window.confirm(M.file_unsaved)) return;
+    location.replace(Place.login(hash));
+  };
 
   async function ticket() {
     const key = await bindingKey();
@@ -159,8 +185,10 @@
   // ファイルやターミナルなどの画面を開いている間に、その会話が人の回答を待っていることを知らせる帯。押すと会話へ戻る
   function drawAwaiting() {
     const row = list && agentsOf().find(({ agent }) => agent.key === opened());
-    const shown = inPanel() && Boolean(opened()) && Answer.awaited(row && row.agent, conversation);
+    const waiting = Boolean(opened()) && Answer.awaited(row && row.agent, conversation);
+    const shown = inPanel() && waiting;
     if ($('awaiting').hidden === shown) resizeTop(() => { $('awaiting').hidden = !shown; });
+    if (viewer) viewer.await(waiting);
   }
 
   let connecting = false;
@@ -174,17 +202,26 @@
     } catch (failure) {
       connecting = false;
       if (failure.message === 'signed-out') return signedOut();
+      // Mac で端末の登録が解除された。編集の続きもできないので、書きかけは確認せずに消す
+      if (failure.message === 'unregistered') {
+        forgetTexts();
+        if (file) file.editing = false;
+        return signedOut('');
+      }
       return retry();
     }
     connecting = false;
     const ws = new WebSocket(`wss://${location.host}/ws`);
     socket = ws;
+    link = Link.create(performance.now());
     ws.onopen = () => {
-      // patch: 会話の差分（conversation_patch）を当てられる（示さない前の版の画面には、待ち受けは毎回全部を送る）
-      ws.send(JSON.stringify({ type: 'hello', ticket: issued, patch: true }));
+      // patch: 会話の差分（conversation_patch）を当てられる（示さない以前のバージョンの画面には、待ち受けは毎回全部を送る）。
+      // parts: 分けた伝文をつなげる（link.js）
+      ws.send(JSON.stringify({ type: 'hello', ticket: issued, patch: true, parts: true }));
       sendVisible();
       sendOpen();
       cards.joined();
+      if (viewer) viewer.joined();
       // つなぎ直したら、見張りを頼み直し（見張りは接続ごと）、切れていた間の変更を読み直す
       if (inFiles()) resync();
       // 変更の一覧は、つなぎ直したら見張りを頼み直し（見張りは接続ごと）、読み直す（切れていた間の変更も出す）
@@ -214,9 +251,12 @@
     };
     ws.onmessage = (event) => {
       retries = 0;
+      Link.heard(link, performance.now());
       connection('');
+      const text = Link.join(link, event.data);
+      if (text === null) return;
       let message;
-      try { message = JSON.parse(event.data); } catch { return; }
+      try { message = JSON.parse(text); } catch { return; }
       if (message.type === 'reply') return settle(message);
       if (message.type === 'changed') { if (inFiles()) changed(message.path); return; }
       if (message.type === 'scm_changed') { if (inScm()) refreshScm(); return; }
@@ -259,18 +299,31 @@
         else render();
       }
     };
-    ws.onclose = () => {
-      if (socket === ws) socket = null;
-      // 番号は接続ごと。つなぎ直すと待ち受けが全部を送る
-      conversationSeq = null;
-      resyncing = false;
-      for (const pending of calls.values()) pending.reject(new Error('offline'));
-      calls.clear();
-      cutRequests();
-      connection(M.disconnected);
-      retry();
-    };
+    ws.onclose = () => closed(ws);
   }
+  // 接続が切れた（ブラウザが知らせたか、応答が無いので切った）
+  function closed(ws) {
+    if (socket !== ws) return;
+    socket = null;
+    // 番号は接続ごと。つなぎ直すと待ち受けが全部を送る
+    conversationSeq = null;
+    resyncing = false;
+    for (const pending of calls.values()) pending.reject(new Error('offline'));
+    calls.clear();
+    cutRequests();
+    connection(M.disconnected);
+    retry();
+  }
+  // 応答の無い接続は、ブラウザが切断に気づくのを待たずに切ってつなぎ直す（決まりは link.js）
+  let link = Link.create(performance.now());
+  setInterval(() => {
+    const ws = socket;
+    if (!ws || document.visibilityState !== 'visible') return;
+    if (!Link.lost(link, performance.now())) return;
+    ws.onmessage = null;
+    ws.close();
+    closed(ws);
+  }, Link.TICK_MS);
 
   // 会話の差分を当てる（届いた差分の元の番号 base が、手元の会話の番号と同じときだけ）。件の位置は会話の中の位置
   // （省いた数＋窓の中の位置）で、差分に無い件は手元の同じ位置の件を使う。伸びた文（append）は手元の文に足す。
@@ -311,10 +364,11 @@
   const opened = () => route().get('a');
   // depth: 出してほしい投稿の数（チャンネルなどの場所だけ。上へ送ると増やす）
   const depths = new Map();
-  // panel: 会話の代わりにファイルなどの画面を出しているか（その間は確認が見えないので、この端末にもプッシュ通知を送ってもらう）
+  // panel: 会話の代わりにファイルなどの画面や画像を出しているか（その間は確認が見えないので、この端末にもプッシュ通知を送ってもらう）
   let sentPanel = false;
+  const covered = () => inPanel() || Boolean(viewer);
   const sendOpen = () => {
-    sentPanel = inPanel();
+    sentPanel = covered();
     send({ type: 'open', agent: opened(), depth: depths.get(opened()) || 0, panel: sentPanel });
   };
   // 開いている物の種類。チャンネルなどの場所（投稿が並ぶ）と、集めた一覧（上から読む）
@@ -363,12 +417,17 @@
   let place = history.state && Number.isInteger(history.state.i) ? history.state.i : 0;
   if (!history.state || !Number.isInteger(history.state.i)) history.replaceState({ i: place, trail: [] }, '');
   // 開いて来た道（戻るボタンで戻る先。会話・場所を移るごとに、前にいた所の URL を足す。同じ会話の中の画面の行き来では変えない）
+  // 開いている画像か動画（viewerFrame）と、今の履歴がそのために増やした物か
+  let viewer = null;
+  let onViewer = Boolean(history.state.viewer);
   const trailNow = () => (history.state && Array.isArray(history.state.trail) ? history.state.trail : []);
   // stay: 履歴を増やさずに、今の URL を替える。way: 画面の動き（'forward' は開く、'back' は戻る、空なら動かさない）
   const go = (params, trail = null, stay = false, way = 'forward') => {
     const hash = new URLSearchParams(params).toString();
     // 続けて押した 2 回目で、同じ画面を 2 つ重ねない
     if (landSlide() && hash === location.hash.slice(1)) return;
+    // 後ろの画面へ移るなら、画像や動画を閉じるだけでよい
+    if (viewer && hash === route().toString()) { viewer.leave(); return; }
     if (!leaving(hash)) return;
     slide(stay ? '' : way, () => move(hash, params, trail, stay));
   };
@@ -377,8 +436,12 @@
     const moved = (params.a || null) !== from.get('a');
     const next = trail || (moved ? [...trailNow(), from.has('a') ? `a=${encodeURIComponent(from.get('a'))}` : from.toString()].slice(-20) : trailNow());
     scrolls.set(location.hash.slice(1), window.scrollY);
-    if (!stay) place += 1;
-    history[stay ? 'replaceState' : 'pushState']({ i: place, trail: next }, '', hash ? `#${hash}` : location.pathname);
+    // 画像を開いたまま移るときは、画像のために増やした履歴を移る先に替える
+    const over = stay || onViewer;
+    if (viewer) viewer.remove();
+    onViewer = false;
+    if (!over) place += 1;
+    history[over ? 'replaceState' : 'pushState']({ i: place, trail: next }, '', hash ? `#${hash}` : location.pathname);
     routed();
   };
   // ---- 画面の動き ----
@@ -433,13 +496,19 @@
   const parentOf = (path) => (path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '');
   const join = (dir, name) => (dir ? `${dir}/${name}` : name);
 
-  // 頼みを送り、返事を待つ。失敗は理由の id を持つ Error で返す
-  function call(kind, args) {
+  const IDLE_MS = 60000;
+  let touchedAt = performance.now();
+  for (const name of ['pointerdown', 'click', 'keydown', 'input']) document.addEventListener(name, () => { touchedAt = performance.now(); }, { passive: true, capture: true });
+
+  // 頼みを送り、返事を待つ。失敗は理由の id を持つ Error で返す。limit: 待つ上限（ミリ秒。無ければ、つながっている間は待つ）
+  // idle: 人がしばらく触っていない（画面がひとりでに送る頼みは、Mac が使わない時間を数え直さない）
+  function call(kind, args, limit = 0) {
     if (!socket || socket.readyState !== WebSocket.OPEN) return Promise.reject(new Error('offline'));
     const id = nextCall++;
     return new Promise((resolve, reject) => {
       calls.set(id, { resolve, reject });
-      socket.send(JSON.stringify({ type: 'call', id, kind, agent: opened(), ...args }));
+      if (limit) setTimeout(() => { if (calls.delete(id)) reject(new Error('timeout')); }, limit);
+      socket.send(JSON.stringify({ type: 'call', id, kind, agent: opened(), idle: performance.now() - touchedAt > IDLE_MS, ...args }));
     });
   }
   function settle(message) {
@@ -2437,6 +2506,13 @@
     }
     loadPictures();
   }, { rootMargin: '300px' });
+  async function fetchPicture(path) {
+    const data = await call('read_file', { path });
+    const url = data.kind === 'image' ? `data:${data.mime};base64,${data.data}` : '';
+    pictures.set(path, url);
+    if (pictures.size > IMAGES_KEPT) pictures.delete(pictures.keys().next().value);
+    return url;
+  }
   async function loadPictures() {
     if (loadingPicture) return;
     loadingPicture = true;
@@ -2445,9 +2521,7 @@
       if (!node.isConnected || !isPosts(opened())) continue;
       if (!pictures.has(path)) {
         try {
-          const data = await call('read_file', { path });
-          pictures.set(path, data.kind === 'image' ? `data:${data.mime};base64,${data.data}` : '');
-          if (pictures.size > IMAGES_KEPT) pictures.delete(pictures.keys().next().value);
+          await fetchPicture(path);
         } catch (error) {
           if (error.message === 'offline') { wantedPictures.unshift(node); break; }
           pictures.set(path, '');
@@ -2472,9 +2546,11 @@
     const images = files.filter((shown) => shown.image);
     if (images.length) {
       const row = el('div', 'pictures');
-      for (const shown of images) {
+      const items = images.map(({ path, name }) => ({ name, path, shown: () => pictures.get(path) || '', load: () => fetchPicture(path) }));
+      for (const [index, shown] of images.entries()) {
         shownNames.set(shown.path, shown.name);
-        const node = button('picture', undefined, () => go({ a: opened(), f: shown.path }));
+        // 出せない画像は、理由が出るファイルの画面で開く
+        const node = button('picture', undefined, () => (pictures.get(shown.path) === '' ? go({ a: opened(), f: shown.path }) : openViewer(items, index)));
         node.setAttribute('aria-label', M.image_open);
         node.dataset.path = shown.path;
         node.append(icon('image'));
@@ -2493,7 +2569,7 @@
     const key = opened();
     let reason = M.post_gone;
     try {
-      const value = await call(`post_${kind}`, { agent: key, ...args });
+      const value = await call(`post_${kind}`, { agent: key, ...args }, args.card ? Answer.REPLY_MS : 0);
       if (value.state === 'done' || value.state === 'text') return value;
       if (value.state === 'refused') reason = value.reason;
     } catch (error) {
@@ -2529,13 +2605,13 @@
         redraw();
       };
       const node = card.state === 'permission'
-        ? permissionCard(card, one, (value, reason) => reply('permission', { reply: value, reason }))
+        ? permissionCard(card, one, (answer) => reply('permission', answer), () => call('post_card_text', { agent: opened(), post: entry.row, card: card.id }, Answer.REPLY_MS))
         : questionCard(card, one, (answers) => reply('question', { answers }));
       return showAnswer(node, one);
     }
-    const node = el('div', `card-done${card.declined ? ' declined' : ''}`);
+    const node = el('div', `card-done${card.undelivered ? ' undelivered' : card.declined ? ' declined' : ''}`);
     const head = el('div', 'card-done-head');
-    head.append(icon(card.state === 'log' ? 'crown' : card.declined ? 'error_circle' : 'check_circle'), el('span', '', card.title));
+    head.append(icon(card.state === 'log' ? 'crown' : card.undelivered ? 'warning' : card.declined ? 'error_circle' : 'check_circle'), el('span', '', card.title));
     node.append(head);
     if (card.text) node.append(el('div', 'card-done-text', card.text));
     for (const row of card.rows || []) node.append(el('div', 'card-done-row', row));
@@ -2982,18 +3058,40 @@
   // 会話のカードに、送った回答の様子（失敗の理由・送っている間は押せない）を出す
   function showAnswer(card, state) {
     if (state.reason) card.insertBefore(el('p', 'field-error first', state.reason), card.querySelector('.actions'));
-    if (state.busy) for (const control of card.querySelectorAll('button, input, select')) control.disabled = true;
+    if (state.busy) for (const control of card.querySelectorAll('button, input, textarea, select')) control.disabled = true;
     return card;
   }
-  function permissionCard(p, one, reply) {
+  // 切って届いた確認の全文をもらう
+  async function loadWhole(p, one, ask) {
+    if (!Answer.fetch(p, one)) return;
+    try {
+      const value = await ask();
+      if (value.state === 'text') Answer.fetched(one, value);
+      else Answer.fetched(one, null, M.ask_gone);
+    } catch (error) {
+      Answer.fetched(one, null, failure(error));
+    }
+    redraw();
+  }
+  // ask: 全文を Mac に頼む
+  function permissionCard(p, one, reply, ask) {
     const card = askSection(one);
+    loadWhole(p, one, ask);
+    const shown = one.whole || p;
     card.append(askHead('lock', p.title), el('div', 'ask-agent', p.agent));
-    if (p.description) card.append(el('p', 'lead', p.description));
-    card.append(el('pre', 'ask-body', p.body), reasonField(one, M.deny_reason));
+    if (shown.description) card.append(el('p', 'lead', shown.description));
+    card.append(el('pre', 'ask-body', shown.body));
+    if (one.whole) card.append(el('p', 'ask-long', M.permission_long.replace('{n}', [...one.whole.body].length.toLocaleString())));
+    else if (p.too_long) card.append(el('p', 'ask-long', M.permission_too_long));
+    else if (one.missed) card.append(el('p', 'field-error first', M.permission_missed.replace('{reason}', one.missed)), iconButton('secondary ask-again', 'reload', M.permission_reload, () => { Answer.refetch(one); redraw(); }));
+    else if (p.cut) card.append(el('p', 'ask-long', M.permission_loading));
+    card.append(reasonField(one, M.deny_reason));
     const row = el('div', 'actions');
-    row.append(iconButton('primary', 'check', M.allow, () => reply('allow')));
-    if (p.session) row.append(iconButton('secondary', 'check', p.session, () => reply('session')));
-    row.append(iconButton('secondary quiet', 'close', M.deny, () => reply('deny', reasonOf(one))));
+    const answer = (value) => reply({ reply: value, whole: Boolean(one.whole) });
+    const allows = [iconButton('primary', 'check', M.allow, () => answer('allow'))];
+    if (p.session) allows.push(iconButton('secondary', 'check', p.session, () => answer('session')));
+    for (const node of allows) node.disabled = !Answer.allowable(p, one);
+    row.append(...allows, iconButton('secondary quiet', 'close', M.deny, () => reply({ reply: 'deny', reason: reasonOf(one) })));
     card.append(row);
     return card;
   }
@@ -3002,6 +3100,16 @@
   function draftOf(q, one) {
     one.answers ??= q.questions.map(() => ({ picked: [], text: '' }));
     return one.answers;
+  }
+
+  // 選択肢のボタン。選んだ物は、枠の色と、左のチェックで示す（複数選べる物は四角、1 つだけの物は丸）。名前は最後の要素に入れる
+  function choiceButton(chosen, multi, onClick) {
+    const choice = button(chosen ? 'choice chosen' : 'choice', undefined, onClick);
+    choice.setAttribute('aria-pressed', String(chosen));
+    const mark = el('span', multi ? 'choice-mark multi' : 'choice-mark');
+    if (chosen) mark.append(icon('check'));
+    choice.append(mark, el('span', 'choice-text'));
+    return choice;
   }
 
   function questionCard(q, one, reply) {
@@ -3017,19 +3125,27 @@
       block.append(el('div', 'question-header', question.header), el('p', 'question-text', question.question));
       for (const option of question.options) {
         const chosen = answer.picked.includes(option.label);
-        const choice = button(chosen ? 'choice chosen' : 'choice', undefined, () => {
+        const choice = choiceButton(chosen, question.multi, () => {
           if (question.multi) answer.picked = chosen ? answer.picked.filter((label) => label !== option.label) : [...answer.picked, option.label];
           else answer.picked = chosen ? [] : [option.label];
           render();
         });
-        choice.append(el('span', 'choice-label', option.label));
-        if (option.description) choice.append(el('span', 'choice-description', option.description));
+        choice.lastChild.append(el('span', 'choice-label', option.label));
+        if (option.description) choice.lastChild.append(el('span', 'choice-description', option.description));
         block.append(choice);
       }
-      const other = el('input', `other other-${index}`);
+      const other = el('textarea', `other other-${index}`);
+      other.rows = 1;
+      // 文に合わせて伸ばす
+      const fit = () => {
+        if (!other.offsetHeight) return;
+        other.style.height = 'auto';
+        other.style.height = `${other.scrollHeight + 2}px`;
+      };
+      requestAnimationFrame(fit);
       other.placeholder = M.question_other;
       other.value = answer.text;
-      other.addEventListener('input', () => { answer.text = other.value; update(); });
+      other.addEventListener('input', () => { answer.text = other.value; update(); fit(); });
       block.append(other);
       card.append(block);
     });
@@ -3377,18 +3493,21 @@
 
   // 受け取ったが、まだ欄に戻していない取り消しを控える（ページが消えても、開き直したら続ける）。ログアウトしたら消す。控えられなくても
   // 取り消しは続ける
-  const BACKS_KEY = 'tanacode-ex-backs';
   function keepBacks() {
     const list = [...[...backs.values()].filter((back) => back.phase === 'confirm'), ...[...restoring.values()].flat()];
-    try { Queue.write(localStorage, BACKS_KEY, list); } catch { /* 使えない・いっぱい */ }
+    try { Queue.write(localStorage, Kept.BACKS, list); } catch { /* 使えない・いっぱい */ }
   }
   function readBacks() {
     try {
-      for (const back of Queue.read(localStorage, BACKS_KEY)) backs.set(back.id, back);
+      for (const back of Queue.read(localStorage, Kept.BACKS)) backs.set(back.id, back);
     } catch { /* 使えない */ }
   }
-  function forgetBacks() {
-    try { localStorage.removeItem(BACKS_KEY); } catch { /* 使えない */ }
+  // 端末に残した書きかけを全部消す。メモリの物も捨て、あとから書き戻さない
+  function forgetTexts() {
+    for (const kept of [backs, restoring, composing, carried]) kept.clear();
+    keepDrafts();
+    edits.clear();
+    Kept.forget(localStorage);
   }
 
   // 押したことを覚えて頼む。届かなければ、また押せるように戻す
@@ -3472,13 +3591,16 @@
     const showing = shell && shell.key === key;
     let text = showing ? shell.input.value : composing.get(key) || '';
     const lost = [];
+    let inserted = carriedOf(key);
     for (const back of waiting) {
+      inserted = Queue.carry(text, inserted, back.inserted);
       text = Queue.merge(text, back.text);
       attached.set(key, [...attachedOf(key), ...back.files.map(({ name, file: stored }) => ({ name, blob: null, file: stored, dropped: false }))]);
       lost.push(...back.lost);
       // 欄に別の引用が付いていれば、そちらを残す（Mac と同じ）
       if (back.quote && !quoted.has(key)) quoted.set(key, Queue.restored(back.quote));
     }
+    if (text) carried.set(key, inserted);
     composing.set(key, text);
     keepBacks();
     if (showing) {
@@ -3606,7 +3728,7 @@
     const request = outbox.get(key);
     if (!window.confirm(M.send_let_go_confirm)) return;
     // 聞いている間につながって、もう済んでいるかもしれない
-    if (outbox.get(key) === request && Outbox.release(request) === 'let_go') releaseRequest(key, M.send_let_go_done);
+    if (outbox.get(key) === request && Outbox.release(request, Date.now()) === 'let_go') releaseRequest(key, M.send_let_go_done);
   }
 
   // 依頼を次へ進める。押したとき・添付を送り終えたとき・つながったとき・切れたとき・時間がたったときに呼ぶ
@@ -3626,11 +3748,13 @@
 
   // Mac に向けて送り、返事を待つ（advanceRequest だけが呼ぶ）。ask: 受け取っていたかだけを聞く
   async function transmitRequest(key, request, ask) {
-    Outbox.transmitted(request);
+    Outbox.transmitted(request, Date.now());
+    // 返事が来ないまま時間がたったら、手放せるようにする
+    expiries.set(key, setTimeout(advanceRequest, Outbox.timeLeft(request, Date.now()), key));
     drawComposer();
     let value;
     try {
-      value = await call('send', { agent: key, token: request.token, text: request.text, files: attachedOf(key).map((entry) => entry.file), quote: quoted.has(key) ? quoted.get(key).id : null, quote_part: (quoted.get(key) || {}).part || null, reviews: Boolean(conversation && conversation.key === key && (conversation.reviews || []).length), ask });
+      value = await call('send', { agent: key, token: request.token, text: request.text, inserted: carriedOf(key), files: attachedOf(key).map((entry) => entry.file), quote: quoted.has(key) ? quoted.get(key).id : null, quote_part: (quoted.get(key) || {}).part || null, reviews: Boolean(conversation && conversation.key === key && (conversation.reviews || []).length), ask });
     } catch (error) {
       // 切れたときは onclose が進める。待つ間に手放した依頼の返事は見ない
       if (error.message !== 'offline' && outbox.get(key) === request) releaseRequest(key, failure(error));
@@ -3999,7 +4123,7 @@
     const already = !chosen.isCollapsed && shell.items.contains(chosen.anchorNode);
     // 投稿の一部に見える物（画像・引用・返信のまとめ）の上では、押せる物でも長押しでメニューを出す（離したときの押しは touchend が止める）
     const pressed = event.target.closest('button, a, input, summary');
-    const control = Boolean(pressed) && !pressed.matches('.picture, .quote-box, .replies');
+    const control = Boolean(pressed) && !pressed.matches('.picture, .zoomable, .quote-box, .replies');
     const at = { x: event.clientX, y: event.clientY };
     // ダブルタップで単語を選べるのは、OS の選択を止めていない端末だけ
     const again = !byTouch.matches && Press.again(lastTouch, at, performance.now());
@@ -4167,6 +4291,428 @@
     const name = window.prompt(M.thread_name_hint, entry.thread_name || '');
     if (name === null) return;
     postCall('thread_name', { agent: `channel:${key.split(':')[1]}`, post: entry.row, name });
+  }
+
+  // ---- 画像と動画を全画面で見る ----
+  // 開くと履歴を 1 つ増やし、戻ると閉じる（× と下へ引く操作も、戻るのと同じ道を通す）。画像の計算は zoom.js。
+  // item: { name, path: 保存するファイル（無ければ空）, shown(): 届いている画像の URL, load(): 届いていなければ頼む, failed, waiting }
+  const VIEWER_TAP_MS = 300;
+  function zoomable(image, open) {
+    const node = button('zoomable', undefined, open);
+    node.setAttribute('aria-label', [M.image_open, image.classList.contains('diagram') ? '' : image.alt].filter(Boolean).join(': '));
+    node.append(image);
+    return node;
+  }
+  const roundButton = (name, label, run) => {
+    const made = button('icon-button', undefined, run);
+    made.append(icon(name));
+    made.setAttribute('aria-label', label);
+    return made;
+  };
+  // 全画面の土台: バーと、中身を置く所。kind: 見た目の組、cleared: 片付けるときに 1 度呼ぶ。
+  // open() で開くと viewer になり、履歴を戻すか、ほかの画面へ移ると remove() で片付く
+  function viewerFrame(kind, cleared) {
+    const node = el('dialog', kind);
+    const stage = el('div', 'viewer-stage');
+    const pager = el('div', 'viewer-pager');
+    const keep = el('div', 'viewer-keep');
+    let leaving = false;
+    // 閉じる。履歴を戻すと popstate が片付ける（続けて押しても 1 つだけ戻る）
+    const leave = () => {
+      if (leaving) return;
+      leaving = true;
+      history.back();
+    };
+    const waits = button('awaiting', undefined, (event) => {
+      markTap(event);
+      if (inPanel()) go({ a: opened() }, null, false, '');
+      else leave();
+    });
+    waits.append(icon('warning'), el('span', '', M.waiting), icon('chevron'));
+    waits.hidden = true;
+    const bar = el('div', 'viewer-bar');
+    bar.append(roundButton('close', M.close, leave), pager, keep);
+    const head = el('div', 'viewer-head');
+    head.append(bar, waits);
+    node.append(stage, head);
+    // Esc や Android の戻る操作は、ブラウザが先にダイアログを閉じることがある
+    node.addEventListener('cancel', (event) => { event.preventDefault(); leave(); });
+    const frame = {
+      node, head, stage, pager, waits, leave,
+      leaving: () => leaving,
+      // つなぎ直した
+      joined() {},
+      // 保存のボタン（path が空なら出さない）
+      keep(path) {
+        if (keep.dataset.path === path) return;
+        keep.dataset.path = path;
+        keep.replaceChildren(...(path ? [downloadButton(path)] : []));
+      },
+      await(waiting) {
+        waits.hidden = !waiting;
+        if (waiting) node.classList.remove('bare');
+      },
+      open() {
+        viewer = frame;
+        onViewer = true;
+        place += 1;
+        history.pushState({ i: place, trail: trailNow(), viewer: true }, '', location.hash || location.pathname);
+        document.body.append(node);
+        node.tabIndex = -1;
+        node.showModal();
+        node.focus();
+        drawAwaiting();
+        sendOpen();
+      },
+      remove() {
+        viewer = null;
+        if (node.open) node.close();
+        node.remove();
+        cleared();
+      },
+    };
+    node.addEventListener('close', () => { if (viewer === frame) leave(); });
+    return frame;
+  }
+  function openViewer(items, first, closed = () => {}) {
+    if (viewer) return;
+    const frame = viewerFrame('viewer', () => {
+      clearTimeout(tapTimer);
+      window.removeEventListener('resize', resized);
+      closed(index);
+    });
+    const { node, stage, pager, waits, leave, leaving } = frame;
+    const count = el('span', 'viewer-count');
+    const before = roundButton('back', M.image_previous, () => show(index - 1));
+    const after = roundButton('forward', M.image_next, () => show(index + 1));
+    pager.hidden = items.length < 2;
+    pager.append(before, count, after);
+
+    let index = first;
+    let at = Zoom.WHOLE;
+    // 出している画像と、その前後（番号ごと。{ box, image }）
+    const panes = new Map();
+    const viewSize = () => ({ width: stage.clientWidth, height: stage.clientHeight });
+    const naturalSize = () => {
+      const pane = panes.get(index);
+      return pane && pane.image && pane.image.naturalWidth ? { width: pane.image.naturalWidth, height: pane.image.naturalHeight } : null;
+    };
+    // 計算に使う大きさ。画像がまだ無ければ null
+    const sizes = () => {
+      const image = naturalSize();
+      const view = viewSize();
+      if (!image || !view.width || !view.height) return null;
+      const size = Zoom.fit(image, view);
+      return { size, view, limit: Zoom.most(image, size, window.devicePixelRatio || 1) };
+    };
+    const pose = (number, image) => {
+      const view = viewSize();
+      const { s, x, y } = number === index ? at : Zoom.WHOLE;
+      image.style.transform = `translate(-50%, -50%) translate(${x}px, ${y}px) scale(${s})`;
+      if (image.naturalWidth && view.width) image.style.width = `${Zoom.fit({ width: image.naturalWidth, height: image.naturalHeight }, view).width}px`;
+    };
+    // 画像と前後の並びを置く。shift: 指で動かしている分、smooth: 動かして見せるか
+    const lay = (smooth, shift = { x: 0, y: 0 }) => {
+      const view = viewSize();
+      for (const [number, { box, image }] of panes) {
+        const near = number === index;
+        box.classList.toggle('moving', smooth);
+        box.style.transform = `translate3d(calc(${(number - index) * 100}% + ${(number - index) * 16 + shift.x}px), ${near ? shift.y : 0}px, 0)`;
+        if (!image) continue;
+        image.classList.toggle('moving', smooth);
+        pose(number, image);
+      }
+      node.style.setProperty('--shade', String(shift.y > 0 && view.height ? Math.max(0.4, 1 - shift.y / view.height) : 1));
+    };
+    const fill = (number, url) => {
+      const pane = panes.get(number);
+      if (!pane) return;
+      const image = el('img', 'viewer-image');
+      image.alt = items[number].name;
+      image.draggable = false;
+      image.addEventListener('load', () => pose(number, image));
+      image.addEventListener('error', () => { if (panes.get(number) === pane) say(number, M.post_image_missing); });
+      image.src = url;
+      pose(number, image);
+      pane.image = image;
+      pane.box.replaceChildren(image);
+    };
+    const say = (number, text) => {
+      const pane = panes.get(number);
+      if (!pane) return;
+      pane.image = null;
+      pane.box.replaceChildren(el('p', 'viewer-note', text));
+    };
+    // 今の画像と前後を用意する。前後は、もう届いている物だけ出す
+    const prepare = () => {
+      for (const [number, { box }] of [...panes]) {
+        if (Math.abs(number - index) <= 1) continue;
+        box.remove();
+        panes.delete(number);
+      }
+      for (const number of [index - 1, index, index + 1]) {
+        const item = items[number];
+        if (!item) continue;
+        if (!panes.has(number)) {
+          const box = el('div', 'viewer-pane');
+          panes.set(number, { box, image: null, asked: false });
+          stage.append(box);
+        }
+        const pane = panes.get(number);
+        pane.box.setAttribute('aria-hidden', String(number !== index));
+        if (!pane.image && item.shown()) fill(number, item.shown());
+        else if (!pane.image && number === index && !pane.asked) ask(number, pane);
+      }
+    };
+    const ask = async (number, pane) => {
+      pane.asked = true;
+      if (items[number].waiting) say(number, items[number].waiting);
+      else pane.box.replaceChildren(icon('image'));
+      try {
+        const url = await items[number].load();
+        if (url) fill(number, url);
+        else say(number, items[number].failed || M.post_image_missing);
+      } catch (error) {
+        // 前後へ移って戻れば、もう一度頼む
+        pane.asked = false;
+        say(number, items[number].waiting ? pdfFailure(error) : failure(error));
+      }
+    };
+    const show = (next, smooth = true) => {
+      if (!items[next] || leaving()) return;
+      index = next;
+      at = Zoom.WHOLE;
+      const { name, path } = items[index];
+      const title = M.image_viewer_title.replace('{i}', index + 1).replace('{n}', items.length);
+      node.setAttribute('aria-label', items.length > 1 ? `${title} ${name}` : name);
+      count.textContent = `${index + 1} / ${items.length}`;
+      before.disabled = index === 0;
+      after.disabled = index === items.length - 1;
+      frame.keep(path);
+      prepare();
+      lay(smooth);
+    };
+    const zoom = (next) => { at = next; lay(true); };
+
+    // ---- 指の操作 ----
+    const fingers = new Map();
+    // 今の動き: { from: 始めの指の所, at: 始めの倍率と位置, means, moved, began, trail: 最近の指の所 }
+    let act = null;
+    let tapped = null;
+    let tapTimer = null;
+    const pointOf = (event) => {
+      const box = stage.getBoundingClientRect();
+      return { x: event.clientX - box.left - box.width / 2, y: event.clientY - box.top - box.height / 2 };
+    };
+    const grip = () => {
+      const [one, two = one] = [...fingers.values()];
+      return { x: (one.x + two.x) / 2, y: (one.y + two.y) / 2, gap: Math.hypot(one.x - two.x, one.y - two.y) };
+    };
+    // 指の数が変わるたびに、そこから測り直す
+    const begin = (now, moved) => {
+      const from = grip();
+      act = { from, at, means: fingers.size > 1 ? 'pinch' : '', moved, began: now, trail: [{ ...from, now }] };
+    };
+    const speedOf = (trail, now) => {
+      const [old] = trail;
+      const last = trail[trail.length - 1];
+      const time = now - old.now;
+      return time > 0 ? { x: (last.x - old.x) / time, y: (last.y - old.y) / time } : { x: 0, y: 0 };
+    };
+    stage.addEventListener('pointerdown', (event) => {
+      if (leaving() || fingers.size > 1 || (event.pointerType === 'mouse' && event.button !== 0)) return;
+      stage.setPointerCapture(event.pointerId);
+      fingers.set(event.pointerId, pointOf(event));
+      // 横や下へ動かしている途中で 2 本目が触れたら、動かした分は戻す
+      begin(event.timeStamp, fingers.size > 1);
+    });
+    stage.addEventListener('pointermove', (event) => {
+      if (!fingers.has(event.pointerId) || !act) return;
+      fingers.set(event.pointerId, pointOf(event));
+      const to = grip();
+      const move = { x: to.x - act.from.x, y: to.y - act.from.y };
+      if (!act.moved && !Press.moved(act.from, to)) return;
+      act.moved = true;
+      act.trail = [...act.trail.filter(({ now }) => event.timeStamp - now < 100), { ...to, now: event.timeStamp }];
+      if (!act.means) act.means = Zoom.meaning(act.at, move);
+      const now = sizes();
+      if (act.means === 'pinch' && now) {
+        at = Zoom.pinched(act.at, act.from, to, now.limit);
+        lay(false);
+      } else if (act.means === 'pan' && now) {
+        at = Zoom.dragged(act.at, move, now.size, now.view);
+        lay(false);
+      } else if (act.means === 'turn') {
+        lay(false, { x: Zoom.turning(move.x, index > 0, index < items.length - 1), y: 0 });
+      } else if (act.means === 'drop') {
+        lay(false, { x: move.x, y: Math.max(0, move.y) });
+      }
+    });
+    const lift = (event, cancelled) => {
+      if (!fingers.has(event.pointerId)) return;
+      const to = grip();
+      fingers.delete(event.pointerId);
+      const done = act;
+      act = null;
+      if (leaving() || !done) return;
+      const now = sizes();
+      if (fingers.size) {
+        // 1 本を離しても、残りの指で動かし続けられる
+        begin(event.timeStamp, true);
+        if (at.s <= 1) act.means = 'none';
+        return;
+      }
+      if (!done.moved) {
+        if (cancelled || event.timeStamp - done.began >= Press.HOLD_MS) return;
+        tap(to, event.timeStamp);
+        return;
+      }
+      const move = { x: to.x - done.from.x, y: to.y - done.from.y };
+      const speed = cancelled ? { x: 0, y: 0 } : speedOf(done.trail, event.timeStamp);
+      const { width, height } = viewSize();
+      if (done.means === 'turn' && !cancelled) {
+        const way = Zoom.turned(move.x, speed.x, width, index > 0, index < items.length - 1);
+        if (way) { show(index + way); return; }
+      }
+      if (done.means === 'drop' && !cancelled && Zoom.dropped(move.y, speed.y, height)) {
+        lay(true, { x: move.x, y: height });
+        leave();
+        return;
+      }
+      if (!now) at = Zoom.WHOLE;
+      else if (done.means === 'pan') at = Zoom.settled(Zoom.glided(at, speed, now.size, now.view), now.size, now.view, now.limit);
+      else at = Zoom.settled(at, now.size, now.view, now.limit, to);
+      lay(true);
+    };
+    stage.addEventListener('pointerup', (event) => lift(event, false));
+    stage.addEventListener('pointercancel', (event) => lift(event, true));
+    // iOS がページ全体を拡大しないようにする（拡大はこちらで行う）
+    for (const name of ['gesturestart', 'gesturechange']) node.addEventListener(name, (event) => event.preventDefault());
+    // 1 回のタップはバーの出し入れ、続けて 2 回は拡大
+    const tap = (point, now) => {
+      clearTimeout(tapTimer);
+      if (Press.again(tapped, point, now)) {
+        tapped = null;
+        const known = sizes();
+        if (known) zoom(Zoom.doubled(at, point, known.size, known.view, known.limit));
+        return;
+      }
+      tapped = { ...point, at: now };
+      tapTimer = setTimeout(() => node.classList.toggle('bare', waits.hidden && !node.classList.contains('bare')), VIEWER_TAP_MS);
+    };
+    node.addEventListener('keydown', (event) => {
+      if (event.key === 'ArrowLeft') show(index - 1);
+      else if (event.key === 'ArrowRight') show(index + 1);
+      else if (event.key === '+' || event.key === '-') {
+        const known = sizes();
+        if (known) zoom(event.key === '-' ? Zoom.WHOLE : Zoom.doubled(Zoom.WHOLE, Zoom.WHOLE, known.size, known.view, known.limit));
+      } else return;
+      event.preventDefault();
+    });
+    const resized = () => {
+      const now = sizes();
+      if (now) at = Zoom.settled(at, now.size, now.view, now.limit);
+      lay(false);
+    };
+    window.addEventListener('resize', resized);
+
+    frame.open();
+    show(index, false);
+  }
+
+  // ---- 動画を再生する ----
+  // 中身は、Mac が発行した URL から、ブラウザが必要な所だけを読む（remote_media.rs）。押すまで何も頼まない。
+  const MEDIA_TOUCH_MS = 10000;
+  // 一時停止中の失敗を、Mac が送るのをやめたため（60 秒受け取られないとき。remote_media.rs の STALL）とみなす、開いてからの時間。
+  // 再生できない動画は開いてすぐ失敗する
+  const MEDIA_IDLE_MS = 30000;
+  function openVideo(path, name) {
+    if (viewer) return;
+    const agent = opened();
+    // 今の動画の ID（まだ無ければ空）と、読み直しを始めた再生位置
+    let media = '';
+    let retried = -1;
+    // 最後に操作を知らせた時刻（開いた時も含む）
+    let touched = 0;
+    let openedAt = 0;
+    // つながるのを待っている間の、続きの位置と、再生していたか
+    let waiting = null;
+    const cut = el('p', 'connection', M.disconnected);
+    cut.setAttribute('role', 'status');
+    const release = () => {
+      if (media) call('media_close', { agent, media }).catch(() => {});
+      media = '';
+    };
+    const video = el('video', 'viewer-video');
+    const frame = viewerFrame('viewer playing', () => {
+      // 続きの読み込みも止める
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
+      release();
+    });
+    const { node, stage, pager } = frame;
+    node.setAttribute('aria-label', name);
+    pager.hidden = true;
+    frame.keep(path);
+    video.controls = true;
+    video.preload = 'none';
+    video.setAttribute('playsinline', '');
+    // 映す先の機器は、この URL を読めない
+    video.disableRemotePlayback = true;
+    const say = (text) => stage.replaceChildren(el('p', 'viewer-note', text));
+    // 開いて再生する。from: 続きから始める位置
+    const start = async (from, playing = true) => {
+      waiting = null;
+      cut.remove();
+      try {
+        const made = await call('media_open', { agent, path });
+        media = made.id;
+        openedAt = touched = performance.now();
+        // 待つ間に閉じた
+        if (viewer !== frame) return release();
+        video.src = made.url;
+        if (from > 0) video.currentTime = from;
+        // 拒否されたら、再生バーのボタンで始めてもらう
+        if (playing) video.play().catch(() => {});
+      } catch (error) {
+        if (viewer !== frame) return undefined;
+        if (error.message !== 'offline') say(error.message === 'wrong_kind' ? M.video_failed : failure(error));
+        else {
+          // つながったら、続きから開く
+          waiting = { from, playing };
+          retried = -1;
+          frame.head.append(cut);
+        }
+      }
+      return undefined;
+    };
+    frame.joined = () => { if (waiting) start(waiting.from, waiting.playing); };
+    // 通信が切れた・ファイルが変わったときも同じ知らせなので、1 度は開き直す。同じ所でまた止まれば、再生できない形式とみなす
+    video.addEventListener('error', () => {
+      if (viewer !== frame || !media) return;
+      release();
+      const at = video.currentTime || 0;
+      // 一時停止している間に Mac が送るのをやめた。続きを読むのは、再生を始めてから
+      if (video.paused && performance.now() - openedAt >= MEDIA_IDLE_MS) { start(at, false); return; }
+      if (retried >= 0 && at - retried < 1) { say(M.video_failed); return; }
+      retried = at;
+      start(at, !video.paused);
+    });
+    // 再生・一時停止・シークは人の操作なので、使わない時間を数え直してもらう。再生が進むだけでは数えない
+    for (const kind of ['play', 'pause', 'seeked']) {
+      video.addEventListener(kind, () => {
+        const now = performance.now();
+        // 最後まで再生して止まったのは、人の操作ではない
+        if (!media || video.ended || now - touched < MEDIA_TOUCH_MS) return;
+        touched = now;
+        // 再生バーに触れても、画面には触れた知らせが届かないので、人の操作だと添える
+        call('media_touch', { agent, idle: false }).catch(() => {});
+      });
+    }
+    stage.append(video);
+    frame.open();
+    start(0);
   }
 
   // ---- 下から出るシート（予約・リマインダーの時刻と、行の操作） ----
@@ -4383,7 +4929,7 @@
     drawComposer();
     let reason = null;
     try {
-      const value = await call('schedule_add', { agent: key, text, files: attachedOf(key).map((entry) => entry.file), quote: quote.id || null, quote_part: quote.part || null, at });
+      const value = await call('schedule_add', { agent: key, text, inserted: carriedOf(key), files: attachedOf(key).map((entry) => entry.file), quote: quote.id || null, quote_part: quote.part || null, at });
       if (value.state !== 'done') reason = value.reason || M.not_found;
     } catch (error) {
       reason = error.message === 'offline' ? M.schedule_unsure : failure(error);
@@ -4422,7 +4968,7 @@
     if (gone) notices.delete(key);
     drawComposer();
     if (!taken || !gone) return;
-    restoring.set(key, [...(restoring.get(key) || []), { key, id: entry.id, token: entry.id, text: taken.text, files: taken.files, lost: taken.lost, quote: taken.quote, phase: 'confirm', flying: false }]);
+    restoring.set(key, [...(restoring.get(key) || []), { key, id: entry.id, token: entry.id, text: taken.text, files: taken.files, lost: taken.lost, quote: taken.quote, inserted: taken.inserted || null, phase: 'confirm', flying: false }]);
     restoreBacks(key);
   }
   function scheduleCard(c) {
@@ -4733,7 +5279,7 @@
     if (request) {
       const phases = { replying: M.send_replying, checking: M.send_checking, uploading: M.send_uploading, waiting: M.send_waiting };
       shell.note.append(el('span', '', phases[Outbox.phase(request, connected())]));
-      const release = Outbox.release(request);
+      const release = Outbox.release(request, Date.now());
       if (release === 'cancel') shell.note.append(button('tool-button', M.send_cancel, () => releaseRequest(key)));
       if (release === 'let_go') shell.note.append(button('tool-button', M.send_let_go, () => letGoRequest(key)));
     }
@@ -4816,7 +5362,8 @@
 
   // 分けて受け取り、全部をメモリに集めてから端末に保存する（保存できる大きさは、端末のメモリで決まる。iPhone では共有の
   // 一覧から「ファイルに保存」や、ほかのアプリを選べる）。stamp は始めの回の印で、途中で元が変わったら Mac が断る
-  async function download(path, node) {
+  // node: 進み具合を出す要素（最後の子の文字を替える）、after: 終わったあとの文字
+  async function download(path, node, after = M.file_download) {
     if (downloading.has(path)) return;
     downloading.add(path);
     const label = node.lastChild;
@@ -4837,7 +5384,7 @@
       window.alert(`${nameOf(path)}: ${failure(error)}`);
     }
     downloading.delete(path);
-    label.textContent = M.file_download;
+    label.textContent = after;
   }
   const downloadButton = (path) => {
     const node = iconButton('tool-button', 'download', M.file_download, () => download(path, node));
@@ -4847,11 +5394,12 @@
   function fileCard(shown) {
     shownNames.set(shown.path, shown.name);
     const row = el('div', 'file-card');
-    const open = button('file-open', undefined, () => go({ a: opened(), f: shown.path }));
+    const open = button('file-open', undefined, () => (shown.video ? openVideo(shown.path, shown.name) : go({ a: opened(), f: shown.path })));
+    if (shown.video) open.setAttribute('aria-label', [M.video_play, shown.name, shown.note].filter(Boolean).join(' '));
     const text = el('span', 'file-card-text');
     text.append(el('span', 'file-card-name', shown.name));
     if (shown.note) text.append(el('span', 'file-card-note', shown.note));
-    open.append(icon('file'), text);
+    open.append(icon(shown.video ? 'play' : 'file'), text);
     row.append(open, downloadButton(shown.path));
     return row;
   }
@@ -4870,7 +5418,7 @@
     if (!Answer.begin(state)) return;
     redraw();
     try {
-      const value = await call(`ask_${ask.kind}`, { agent: ask.agent, card: ask.id, ...args });
+      const value = await call(`ask_${ask.kind}`, { agent: ask.agent, card: ask.id, ...args }, Answer.REPLY_MS);
       if (Answer.settled(state, value, M.ask_gone)) {
         setTimeout(() => { if (cards.again(state)) redraw(); }, Answer.REOPEN_MS);
       }
@@ -5120,7 +5668,7 @@
     }
     if (c.kind && !items.length) shell.omitted.textContent = isSearch(c.key) ? M.find_none : { 'view:threads': M.threads_empty, 'view:inbox': unreadOnly ? M.inbox_empty_unread : M.inbox_empty, 'view:later': M.saved_empty }[c.key] || M.channel_empty;
     if (c.kind) shell.omitted.hidden = items.length > 0;
-    const working = (c.working || []).length ? M.event_started.replace('{name}', c.working.length > 1 ? `${c.working[0]} +${c.working.length - 1}` : c.working[0]) : '';
+    const working = (c.working || []).length ? M.working_now.replace('{name}', c.working.length > 1 ? `${c.working[0]} +${c.working.length - 1}` : c.working[0]) : '';
     if (shell.working.textContent !== working) shell.working.textContent = working;
     if (fresh) landing = c.key;
     // 会話の確認と質問に答える
@@ -5129,7 +5677,7 @@
       return { rev: state.rev, state, reply: (args) => answerAsk({ kind, id: card.id, agent: c.key }, state, args) };
     };
     const permission = c.permission ? asking('permission', c.permission) : null;
-    setAsk('permission', permission ? JSON.stringify([c.permission, permission.rev]) : null, () => showAnswer(permissionCard(c.permission, permission.state, (reply, reason) => permission.reply({ reply, reason })), permission.state));
+    setAsk('permission', permission ? JSON.stringify([c.permission, permission.rev]) : null, () => showAnswer(permissionCard(c.permission, permission.state, permission.reply, () => call('ask_text', { agent: c.key, card: c.permission.id }, Answer.REPLY_MS)), permission.state));
     // 質問のカードは、カードと同じ答えかけを見て、選んだ選択肢が変わった・答えかけが替わったときも作り直す
     // （書いた文は欄が持つので、打っている間は作り直さない）
     const question = c.question ? asking('question', c.question) : null;
@@ -5158,6 +5706,13 @@
     landing = null;
     const target = route().get('m');
     if (target && rowNamed(target)) return openQuoted(target);
+    // 回答を待つカードが画面より高ければ、頭から読めるようにする
+    const ask = ['permission', 'question', 'waits'].map((name) => shell.asks[name]).find(Boolean);
+    const above = ask ? ask.node.getBoundingClientRect().top - openRoom().top - 8 : 0;
+    if (above < 0) {
+      window.scrollBy(0, above);
+      return keepPlace();
+    }
     const line = shell.items.querySelector('.divider.fresh');
     if (!line || readsDown()) return;
     // 線から下が画面に収まるなら、一番下のまま
@@ -5195,7 +5750,11 @@
       render();
       try {
         const data = await call('read_file', { path });
-        if (file && file.key === key && file.path === path) file.data = data;
+        if (file && file.key === key && file.path === path) {
+          file.data = data;
+          const restored = Edits.restore(data, edits.get(Edits.file(key, path)));
+          if (restored) Object.assign(file, restored, { note: restored.stale ? M.file_changed : M.file_restored });
+        }
       } catch (error) {
         // つながっていないときは、つないだときに読み直す（つながりの様子は上の帯に出る）
         if (file && file.key === key && file.path === path && error.message !== 'offline') file.error = failure(error);
@@ -5263,6 +5822,7 @@
   // URL を置き換える（名前を変えた・ゴミ箱に入れたあと。戻るで、もう無いパスに戻らないように）
   const replaceRoute = (params) => {
     const hash = new URLSearchParams(params).toString();
+    onViewer = false;
     history.replaceState({ i: place }, '', hash ? `#${hash}` : location.pathname);
     routed();
   };
@@ -5308,7 +5868,7 @@
     const key = opened();
     try {
       await call('trash_entry', { path });
-      if (file) file.editing = false;
+      if (file) { file.editing = false; dropEdit(); }
       replaceRoute({ a: key, d: parentOf(path) });
     } catch (error) {
       const target = isDir ? folder : file;
@@ -5322,19 +5882,13 @@
     if (!folder.entries) return;
     if (folder.dir) view.append(el('div', 'file-path', folder.dir));
     const tools = el('div', 'file-tools');
-    if (!folder.dir) tools.append(iconButton('tool-button', 'search', M.tab_search, () => go({ a: folder.key, find: '' })));
+    tools.append(iconButton('tool-button', 'search', M.tab_search, () => go({ a: folder.key, find: '' })));
     tools.append(
       iconButton('tool-button', 'file', M.file_new_file, () => createEntry(false)),
       iconButton('tool-button', 'folder', M.file_new_folder, () => createEntry(true)),
     );
     // 作業フォルダそのものは、名前を変えたりゴミ箱に入れたりしない（Mac のエクスプローラーと同じ）
-    if (folder.dir) {
-      tools.append(
-        iconButton('tool-button', 'rename', M.file_rename, () => renameEntry(folder.dir, true)),
-        iconButton('tool-button danger-tool', 'trash', M.file_trash, () => trashEntry(folder.dir, true)),
-      );
-    }
-    copyTools(tools, folder.paths);
+    moreTools(tools, folder.dir, true, folder.paths, !folder.dir);
     if (folder.note) tools.append(el('span', 'file-note', folder.note));
     view.append(tools);
     if (!folder.entries.length) return view.append(el('p', 'lead', M.files_empty));
@@ -5367,43 +5921,74 @@
     if (count >= LONG_LIST) ul.classList.add('long');
   }
 
+  // 開いているファイルの、端末に残した編集を消す（保存した・破棄した）
+  const keepFile = () => keepEdit(Edits.file(file.key, file.path), unsaved() ? { text: file.draft, version: file.data.version } : null);
+  const dropEdit = () => edits.drop(Edits.file(file.key, file.path));
+
   async function save(force) {
-    file.saving = true;
-    file.note = M.file_saving;
+    // 待つ間に別のファイルを開いたり、入力を続けたりすることがある
+    const saved = file;
+    const sent = saved.draft;
+    Object.assign(saved, { saving: true, note: M.file_saving });
     render();
     try {
-      const value = await call('write_file', { path: file.path, text: file.draft, base: force ? null : file.data.version, eol: file.data.eol });
-      file.data = { ...file.data, text: file.draft, version: value.version };
-      Object.assign(file, { editing: false, conflict: false, stale: null, note: M.file_saved });
+      const value = await call('write_file', { path: saved.path, text: sent, base: force ? null : saved.data.version, eol: saved.data.eol });
+      saved.data = { ...saved.data, text: sent, version: value.version };
+      Object.assign(saved, { conflict: false, stale: null });
+      if (saved.editing && saved.draft !== sent) {
+        saved.note = M.file_saved_typing;
+        if (file === saved) keepFile();
+      } else {
+        Object.assign(saved, { editing: false, note: M.file_saved });
+        edits.drop(Edits.file(saved.key, saved.path));
+      }
     } catch (error) {
-      if (error.message === 'conflict') Object.assign(file, { conflict: true, note: '' });
-      else file.note = failure(error);
+      if (error.message === 'conflict') Object.assign(saved, { conflict: true, note: '' });
+      else saved.note = failure(error);
     }
-    file.saving = false;
-    render();
+    saved.saving = false;
+    if (file === saved) render();
   }
 
   // 名前を変える・ゴミ箱に入れる・パスをコピーするボタン
   const entryTools = (tools) => {
-    tools.append(downloadButton(file.path));
+    const { path } = file;
+    const progress = el('span', 'file-note');
+    progress.append(el('span'));
+    // 表示できないファイルは、端末に保存して開くことが多いので、メニューに入れない
+    const hidden = file.data && !['text', 'image', 'pdf'].includes(file.data.kind);
+    if (hidden) tools.append(downloadButton(path));
+    // 編集中に出すと、編集の「保存」と取り違える
+    const save = file.editing || hidden ? [] : [sheetRow('download', M.file_download, () => download(path, progress, ''))];
     // 添えたファイルの写し（読むだけ）は、名前もゴミ箱も変えられない
-    if (!(file.data && file.data.readonly)) {
-      tools.append(
-        iconButton('tool-button', 'rename', M.file_rename, () => renameEntry(file.path, false)),
-        iconButton('tool-button danger-tool', 'trash', M.file_trash, () => trashEntry(file.path, false)),
-      );
-    }
-    copyTools(tools, file.data && file.data.paths);
+    moreTools(tools, path, false, file.data && file.data.paths, Boolean(file.data && file.data.readonly), save);
+    tools.append(progress);
   };
 
-  // パスをコピーするボタン（tanacode のエクスプローラーのメニューの「パスをコピー」「相対パスをコピー」と同じ写し方。
+  // 名前の変更・ゴミ箱・パスのコピー（と、first の行）は、読む物が下へ押されないよう「…」にまとめる
+  function moreTools(tools, path, isDir, paths, readonly, first = []) {
+    const trash = sheetRow('trash', M.file_trash, () => trashEntry(path, isDir));
+    trash.classList.add('danger');
+    const change = readonly ? [] : [sheetRow('rename', M.file_rename, () => renameEntry(path, isDir)), trash];
+    const rows = [...first, ...change, ...copyRows(paths)];
+    if (!rows.length) return;
+    const more = button('row-action', undefined, () => openSheet(nameOf(path) || M.files, rows));
+    more.append(icon('more'));
+    more.setAttribute('aria-label', M.file_more);
+    more.title = M.file_more;
+    tools.append(more);
+  }
+
+  // パスをコピーする行（tanacode のエクスプローラーのメニューの「パスをコピー」「相対パスをコピー」と同じ写し方。
   // paths は待ち受けが返す { abs, rel }。作業フォルダそのものと作業フォルダの外のファイルは、相対パスが無いので出さない）。
   // tanacode と同じく、写せなかったときも知らせない
-  function copyTools(tools, paths) {
-    if (!paths) return;
+  function copyRows(paths) {
+    if (!paths) return [];
     const copy = (text) => () => { if (navigator.clipboard) navigator.clipboard.writeText(text).catch(() => {}); };
-    tools.append(iconButton('tool-button', 'copy', M.explorer_copy_path, copy(paths.abs)));
-    if (paths.rel) tools.append(iconButton('tool-button', 'copy', M.explorer_copy_relative_path, copy(paths.rel)));
+    return [
+      sheetRow('copy', M.explorer_copy_path, copy(paths.abs)),
+      ...(paths.rel ? [sheetRow('copy', M.explorer_copy_relative_path, copy(paths.rel))] : []),
+    ];
   }
 
   function renderFile(view) {
@@ -5419,12 +6004,18 @@
       view.append(tools);
       if (data.kind === 'image') {
         // 画像は data URL で見せる（MIME は待ち受けが拡張子の表から決めた物）
+        const url = `data:${data.mime};base64,${data.data}`;
         const image = el('img', 'image-view');
         image.alt = nameOf(file.path);
-        image.src = `data:${data.mime};base64,${data.data}`;
-        return view.append(image);
+        image.src = url;
+        return view.append(zoomable(image, () => openViewer([{ name: image.alt, path: file.path, shown: () => url }], 0)));
       }
       if (data.kind === 'pdf') return pdfPages(view);
+      if (data.kind === 'video') {
+        const row = el('div', 'file-tools');
+        row.append(iconButton('tool-button primary-tool', 'play', M.video_play, () => openVideo(file.path, nameOf(file.path))), el('span', 'file-note', data.note));
+        return view.append(row);
+      }
       const why = { binary: M.file_binary, too_large: M.file_too_large, image_too_large: M.file_image_too_large }[data.kind] || M.error_failed;
       return view.append(el('p', 'lead', why));
     }
@@ -5435,6 +6026,7 @@
         // 編集中にディスクが変わっていたら、その中身に替える
         if (file.stale) Object.assign(file, { data: file.stale, stale: null });
         Object.assign(file, { editing: false, conflict: false, note: '' });
+        dropEdit();
         render();
       }));
     } else if (!data.readonly) {
@@ -5465,6 +6057,7 @@
       const row = el('div', 'actions');
       row.append(button('secondary', M.file_overwrite, () => save(true)), button('secondary', M.file_revert, () => {
         file.editing = false;
+        dropEdit();
         load();
       }));
       card.append(row);
@@ -5476,7 +6069,10 @@
       editor.spellcheck = false;
       editor.autocapitalize = 'off';
       editor.setAttribute('autocorrect', 'off');
-      editor.addEventListener('input', () => { file.draft = editor.value; });
+      editor.addEventListener('input', () => {
+        file.draft = editor.value;
+        keepFile();
+      });
       view.append(editor);
       return;
     }
@@ -5541,21 +6137,52 @@
       const node = el('img', `image-view pdf-page${busy ? ' busy' : ''}`);
       node.alt = `${nameOf(file.path)} ${page}`;
       node.src = image;
-      view.append(node);
+      view.append(zoomable(node, () => openPdf(page)));
     }
     return undefined;
   }
+  // PDF のページを全画面で見る。閉じたら、最後に見たページを出す
+  const PDF_KEPT = 3;
+  function openPdf(page) {
+    const mine = file;
+    const { pdf } = mine;
+    const drawn = new Map([[page, pdf]]);
+    const items = Array.from({ length: pdf.pages }, (_, index) => ({
+      name: `${nameOf(mine.path)} ${index + 1}`,
+      path: mine.path,
+      shown: () => (drawn.has(index + 1) ? drawn.get(index + 1).image : ''),
+      load: async () => {
+        const made = await drawPdf(mine, index + 1);
+        drawn.set(index + 1, made);
+        // 長い PDF でメモリを使い切らないよう、離れたページは捨てる
+        for (const kept of [...drawn.keys()]) if (Math.abs(kept - index - 1) > PDF_KEPT) drawn.delete(kept);
+        return made.image;
+      },
+      failed: M.editor_pdf_failed,
+      waiting: M.editor_pdf_loading,
+    }));
+    openViewer(items, page - 1, (index) => {
+      const last = drawn.get(index + 1);
+      if (file !== mine || index + 1 === pdf.page || !last) return;
+      Object.assign(pdf, { page: last.page, pages: last.pages, image: last.image, partial: last.partial, error: '' });
+      render();
+    });
+  }
+  async function drawPdf(mine, page) {
+    const value = await call('pdf_page', { agent: mine.key, path: mine.path, page });
+    if (value.state !== 'ready') throw new Error('not_ready');
+    return { page: value.page, pages: value.pages, image: `data:image/png;base64,${value.data}`, partial: value.warning };
+  }
+  const pdfFailure = (error) => ({ failed: M.editor_pdf_failed, not_ready: M.editor_pdf_not_ready }[error.message] || failure(error));
   async function loadPdf(page) {
     const mine = file;
     const { pdf } = mine;
     Object.assign(pdf, { busy: true, error: '' });
     if (file === mine) render();
     try {
-      const value = await call('pdf_page', { path: mine.path, page });
-      if (value.state === 'ready') Object.assign(pdf, { page: value.page, pages: value.pages, image: `data:image/png;base64,${value.data}`, partial: value.warning });
-      else pdf.error = M.editor_pdf_not_ready;
+      Object.assign(pdf, await drawPdf(mine, page));
     } catch (error) {
-      pdf.error = error.message === 'failed' ? M.editor_pdf_failed : failure(error);
+      pdf.error = pdfFailure(error);
     }
     pdf.busy = false;
     if (file === mine) render();
@@ -5587,7 +6214,7 @@
     const shown = el('img', 'image-view diagram');
     shown.alt = source;
     shown.src = image;
-    return box.replaceChildren(shown);
+    return box.replaceChildren(zoomable(shown, () => openViewer([{ name: M.image_open, path: '', shown: () => image }], 0)));
   }
   const waitingFor = (source) => [...document.querySelectorAll('.diagram-wait')].filter((box) => box.dataset.source === source);
   async function loadDiagram(key, source) {
@@ -6155,7 +6782,11 @@
     // 絵（押すとタップ、なぞるとスクロール）
     const image = el('img', 'mirror-image');
     image.alt = tab ? (tab.title || tab.url) : '';
-    image.addEventListener('load', () => send({ type: 'mirror_done' }));
+    image.addEventListener('load', () => {
+      // 縦長のタブも画面に収まる高さにする（app.css）
+      image.style.setProperty('--ratio', String(image.naturalWidth / image.naturalHeight));
+      send({ type: 'mirror_done' });
+    });
     // 描き直して作り直したときは、最後に届いた絵を入れ直す（白いままにしない）
     if (web.image) image.src = web.image;
     const at = (clientX, clientY) => {
@@ -6198,11 +6829,11 @@
     image.addEventListener('pointercancel', () => { drag = null; });
     view.append(image);
     // 文字と、決まったキー
+    const foot = el('div', 'mirror-foot');
     const keys = el('div', 'term-keys');
     for (const item of (web.list && web.list.keys) || []) {
       keys.append(button('tool-button', item.label, () => mirrorInput({ type: 'key', key: item.key })));
     }
-    view.append(keys);
     const textRow = el('div', 'term-line');
     const text = el('input', 'mirror-text');
     text.placeholder = M.terminal_placeholder;
@@ -6216,7 +6847,9 @@
     };
     text.addEventListener('keydown', (event) => { if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); sendText(); } });
     textRow.append(text, iconButton('tool-button', 'send', M.terminal_send, sendText));
-    view.append(textRow);
+    // 絵をどこまで見ていても、キーと文字を入力できるように、画面の下に固定する
+    foot.append(keys, textRow);
+    view.append(foot);
   }
 
   // ---- ターミナル ----
@@ -6412,7 +7045,11 @@
     return direct;
   }
 
+  // ターミナルを終了する。中のプロセスも終わるので確認する（tab: 一覧の行。もう終わっていれば聞かない）
   async function closeTerm(id) {
+    const tab = ((term.list && term.list.tabs) || []).find((one) => one.id === id);
+    const exited = tab && tab.exit_code !== null && tab.exit_code !== undefined;
+    if (!exited && !window.confirm(M.terminal_end_confirm.replace('{name}', tab ? tab.title : M.terminal))) return;
     if (await termCall('term_close', { terminal: id })) {
       if (term.id === id) replaceRoute({ a: term.key, t: '' });
       else enterTerm();
@@ -6424,7 +7061,7 @@
     if (term.error) return view.append(el('p', 'lead', term.error));
     if (!term.list) return;
     const tools = el('div', 'file-tools');
-    term.list.places.forEach((place, index) => tools.append(iconButton('tool-button', 'terminal', place.label, () => openTerm(index))));
+    term.list.places.forEach((place, index) => tools.append(iconButton('tool-button', 'add', M.terminal_new.replace('{place}', place.label), () => openTerm(index))));
     if (term.note) tools.append(el('span', 'file-note', term.note));
     view.append(tools);
     if (!term.list.tabs.length) return view.append(el('p', 'lead', M.terminal_empty));
@@ -6437,8 +7074,8 @@
       if (tab.exit_code !== null && tab.exit_code !== undefined) open.append(el('span', 'entry-dir', `${M.terminal_exited} (${tab.exit_code})`));
       const close = button('row-action', undefined, () => closeTerm(tab.id));
       close.append(icon('close'));
-      close.setAttribute('aria-label', M.close);
-      close.title = M.close;
+      close.setAttribute('aria-label', M.terminal_end);
+      close.title = M.terminal_end;
       li.append(open, close);
       ul.append(li);
     }
@@ -6462,7 +7099,7 @@
     if (term.closed) return view.append(el('p', 'lead', M.terminal_closed));
     const tools = el('div', 'file-tools');
     tools.append(el('span', 'term-state', ''));
-    const close = iconButton('tool-button danger-tool', 'close', M.close, () => closeTerm(term.id));
+    const close = iconButton('tool-button danger-tool', 'stop', M.terminal_end, () => closeTerm(term.id));
     tools.append(close);
     if (term.note) tools.append(el('span', 'file-note', term.note));
     view.append(tools);
@@ -6526,7 +7163,7 @@
   function enterScm() {
     const key = opened();
     if (!scm || scm.key !== key) {
-      scm = { key, state: null, stateText: '', error: '', note: '', busy: false, message: '', amend: false, branches: null, picking: false, newBranch: '', diff: null, diffText: '' };
+      scm = { key, state: null, stateText: '', error: '', note: '', busy: false, running: '', done: '', message: (edits.get(Edits.commit(key)) || { text: '' }).text, amend: false, branches: null, picking: false, newBranch: '', diff: null, diffText: '' };
     }
     const params = route();
     scm.diff = params.has('p') ? { path: params.get('p'), side: params.get('s'), base: params.get('b') || '', data: null, error: '' } : null;
@@ -6604,9 +7241,10 @@
   }
 
   // 操作（ステージなど）。終わったら読み直す。失敗は Mac と同じ文を出す
-  async function runGit(action, args = {}) {
+  // name: 実行中と完了を知らせる操作の名前（ほかの操作は、一覧が変わるので分かる）
+  async function runGit(action, args = {}, name = '') {
     if (scm.busy) return false;
-    Object.assign(scm, { busy: true, note: '' });
+    Object.assign(scm, { busy: true, note: '', done: '', running: name });
     render();
     let ok = true;
     try {
@@ -6615,7 +7253,7 @@
       ok = false;
       scm.note = failure(error);
     }
-    scm.busy = false;
+    Object.assign(scm, { busy: false, running: '', done: ok ? name : '' });
     render();
     await refreshScm();
     return ok;
@@ -6627,9 +7265,21 @@
     if (window.confirm(text)) runGit('discard', { paths });
   };
 
+  function push() {
+    const { branch, upstream, ahead } = scm.state;
+    const text = upstream ? M.scm_push_confirm.replace('{n}', ahead).replace('{upstream}', upstream) : M.scm_push_new_confirm;
+    if (window.confirm(text.replace('{branch}', branch || M.scm_detached))) runGit('push', {}, M.scm_push);
+  }
+
   async function commit() {
-    if (await runGit('commit', { message: scm.message, amend: scm.amend })) {
-      Object.assign(scm, { message: '', amend: false });
+    const { key, message } = scm;
+    if (await runGit('commit', { message, amend: scm.amend }, M.scm_commit)) {
+      // 待つ間に書き換えたメッセージは、次のコミットのために残す
+      if (scm.key === key && scm.message === message) {
+        scm.message = '';
+        edits.drop(Edits.commit(key));
+      }
+      scm.amend = false;
       render();
     }
   }
@@ -6647,7 +7297,7 @@
   }
 
   async function checkout(branch, mode) {
-    if (await runGit('checkout', { branch, mode })) {
+    if (await runGit('checkout', { branch, mode }, M.scm_switch_branch)) {
       Object.assign(scm, { picking: false, newBranch: '' });
       render();
     }
@@ -6747,9 +7397,9 @@
       box.append(el('div', 'question-header', title));
       for (const name of names) {
         const current = mode === 'local' && name === scm.state.branch;
-        const choice = button(current ? 'choice chosen' : 'choice', undefined, () => { if (!current) checkout(name, mode); });
+        const choice = choiceButton(current, false, () => { if (!current && window.confirm(M.scm_checkout_confirm.replace('{branch}', name))) checkout(name, mode); });
         choice.disabled = scm.busy;
-        choice.append(el('span', 'choice-label', name));
+        choice.lastChild.append(el('span', 'choice-label', name));
         box.append(choice);
       }
     };
@@ -6783,10 +7433,10 @@
     bar.append(branch);
     for (const [name, label, onClick] of [
       ['branch', M.scm_switch_branch, pickBranch],
-      ['fetch', M.scm_fetch, () => runGit('fetch')],
-      ['pull', M.scm_pull, () => runGit('pull')],
-      ['push', M.scm_push, () => runGit('push')],
-      ['default_branch', M.scm_latest_default, () => runGit('switch_default')],
+      ['fetch', M.scm_fetch, () => runGit('fetch', {}, M.scm_fetch)],
+      ['pull', M.scm_pull, () => runGit('pull', {}, M.scm_pull)],
+      ['push', M.scm_push, push],
+      ['default_branch', M.scm_latest_default, () => { if (window.confirm(M.scm_default_confirm)) runGit('switch_default', {}, M.scm_latest_default); }],
     ]) {
       const action = iconButton('tool-button', name, label, onClick);
       action.disabled = scm.busy;
@@ -6795,13 +7445,21 @@
     view.append(bar);
     if (scm.picking) renderBranchPicker(view);
     if (scm.note) view.append(el('p', 'danger-note', scm.note));
+    if (scm.running || scm.done) {
+      const status = el('p', 'scm-status', scm.running ? M.scm_running.replace('{action}', scm.running) : M.scm_done.replace('{action}', scm.done));
+      status.setAttribute('role', 'status');
+      view.append(status);
+    }
     // コミット
     const box = el('div', 'composer-inline');
     const message = el('textarea', 'commit-message');
     message.rows = 2;
     message.placeholder = M.scm_message_placeholder;
     message.value = scm.message;
-    message.addEventListener('input', () => { scm.message = message.value; });
+    message.addEventListener('input', () => {
+      scm.message = message.value;
+      keepEdit(Edits.commit(scm.key), scm.message.trim() ? { text: scm.message } : null);
+    });
     const amend = el('label', 'check-row');
     const check = el('input', 'amend');
     check.type = 'checkbox';
@@ -7211,8 +7869,7 @@
     drawSave();
   }
 
-  const lf = (text) => text.replace(/\r\n/g, '\n');
-  const unsaved = () => Boolean(file && file.editing && file.data && lf(file.draft) !== lf(file.data.text));
+  const unsaved = () => Boolean(file && file.editing && file.data && Edits.lf(file.draft) !== Edits.lf(file.data.text));
 
   // 日本語の変換の途中は描き直さない（欄を作り直すと変換が切れる）。変換が終わったら描き直す
   let converting = false;
@@ -7429,7 +8086,10 @@
     // 作業フォルダを選ぶ一覧との行き来では、書きかけを保つ
     if (roomUnsaved() && !(next.get('v') === 'channel' || (next.get('i') === 'edit' && next.get('a') === opened()))) return window.confirm(M.file_unsaved);
     const stays = file && next.get('a') === file.key && next.get('f') === file.path;
-    return stays || !unsaved() || window.confirm(M.file_unsaved);
+    if (stays || !unsaved()) return true;
+    if (!window.confirm(M.file_unsaved)) return false;
+    dropEdit();
+    return true;
   }
 
   // URL が変わったあとに、画面をそれに合わせる
@@ -7455,7 +8115,7 @@
       openTools.clear();
       toolDetails.clear();
       sendOpen();
-    } else if (inPanel() !== sentPanel) sendOpen();
+    } else if (covered() !== sentPanel) sendOpen();
     // 変更の一覧を離れたら、見張りをやめてもらう
     if (!inScm()) watchScm(false);
     // ターミナルの画面を離れたら、見るのをやめる（送り続けさせない）
@@ -7503,8 +8163,17 @@
   let undoing = false;
   window.addEventListener('popstate', (event) => {
     if (undoing) { undoing = false; return; }
-    sliding = onFilled = null;
     const to = event.state && Number.isInteger(event.state.i) ? event.state.i : null;
+    // 画像を開いた・閉じただけなら、後ろの画面には触らない（書きかけと読んでいる所を保つ）
+    const wasViewer = onViewer;
+    onViewer = Boolean(event.state && event.state.viewer);
+    if (viewer) viewer.remove();
+    if (to !== null && (wasViewer || onViewer) && Math.abs(to - place) === 1) {
+      place = to;
+      if (covered() !== sentPanel) sendOpen();
+      return;
+    }
+    sliding = onFilled = null;
     if (!leaving(location.hash)) {
       undoing = true;
       if (to === null) history.back();
@@ -7522,6 +8191,7 @@
   document.addEventListener('visibilitychange', () => {
     sendVisible();
     settled();
+    if (document.visibilityState === 'visible') Link.resumed(link, performance.now());
     if (document.visibilityState === 'visible' && !socket) { retries = 0; connect(); }
     // 変更の一覧は、戻ったらすぐ読み直す（裏の間は待ち受けが見張りを外し、戻ったら付け直す）
     if (document.visibilityState === 'visible' && inScm()) refreshScm();
@@ -7613,13 +8283,18 @@
       setPush('off');
     }
   }
+  // この端末のプッシュ通知の購読を解除する
+  async function dropSubscription() {
+    if (!pushSupported) return;
+    const registration = await workerRegistration();
+    const subscription = registration ? await registration.pushManager.getSubscription() : null;
+    if (subscription) await subscription.unsubscribe();
+  }
   async function turnPushOff() {
     setPush('busy');
     try {
       await call('push_unsubscribe');
-      const registration = await workerRegistration();
-      const subscription = registration ? await registration.pushManager.getSubscription() : null;
-      if (subscription) await subscription.unsubscribe();
+      await dropSubscription();
     } catch {
       /* Mac に届かなければ、この端末の購読は外さずに「切」と出す（tanacode と同じ）。次に開いたとき、残った購読を送り直して「入」に戻る */
     } finally {
@@ -7637,7 +8312,7 @@
     navigator.serviceWorker.addEventListener('message', (event) => {
       const data = event.data || {};
       if (data.type !== OPEN_AGENT || typeof data.agent !== 'string') return;
-      if (Place.leads({ key: opened(), panel: inPanel() }, data.agent)) go({ a: data.agent });
+      if (Place.leads({ key: opened(), panel: covered() }, data.agent)) go({ a: data.agent });
     });
   }
 
@@ -7695,11 +8370,19 @@
   $('me').append(icon('user'), el('span', '', M.me_title));
   $('me').addEventListener('click', () => go({ v: 'me' }));
   $('logout').append(icon('logout'), el('span', '', M.logout));
+  const LOGOUT_MS = 10000;
   $('logout').addEventListener('click', async () => {
-    forgetBacks();
-    composing.clear();
     keepDrafts();
-    try { await post('/api/logout', {}); } catch { /* もう切れていても、ログインの画面へ戻す */ }
+    if ((unsaved() || Kept.any(localStorage)) && !window.confirm(M.logout_confirm)) return;
+    forgetTexts();
+    // 端末の購読は、Mac に届かなくても解除する（Mac に残った購読へ送っても、この端末には出ない）
+    const dropped = dropSubscription().catch(() => {});
+    const told = await Promise.race([
+      post('/api/logout', {}).then(() => true, () => false),
+      new Promise((resolve) => { setTimeout(resolve, LOGOUT_MS, false); }),
+    ]);
+    await Promise.race([dropped, new Promise((resolve) => { setTimeout(resolve, LOGOUT_MS); })]);
+    if (!told) window.alert(M.logout_offline);
     signedOut('');
   });
   // 絵と名前がそろってから、バーに割り当てる
@@ -7716,4 +8399,6 @@
   // 前のページが取り消しの途中で消えていれば、つながったら続ける
   readBacks();
   connect();
+  // 画像を開いたまま読み込み直した。画像のために増やした履歴を戻す
+  if (onViewer) history.back();
 })();

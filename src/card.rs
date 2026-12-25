@@ -272,6 +272,11 @@ pub(crate) struct CardAnswer {
     /// 人が答えたのでなく、アプリが閉じた（プランモードを外した版が、答えを待っていた計画のカードを読んだとき）。
     /// 真のときだけ保存します（前の版の記録と、人が答えたカードの形は変えない。前の版はこの鍵を読まない）。
     pub closed: bool,
+    /// 答えが依頼したエージェントに届いたか。答えたときにエージェントが既にいなければ `Some(false)`（実行されていない）。
+    /// 以前のバージョンの記録には無く、`None` として読みます。
+    pub delivered: Option<bool>,
+    /// 実行許可を拒否したときに人が書いた理由。
+    pub reason: Option<String>,
 }
 
 /// 前の版の計画の承認の、実行許可の中身の種類。
@@ -279,6 +284,9 @@ const PAST_PLAN_TYPE: &str = "plan";
 
 /// `CardAnswer::closed` の保存の鍵。
 const CLOSED_KEY: &str = "closed";
+/// `CardAnswer::delivered`・`reason` の保存のキー。
+const DELIVERED_KEY: &str = "delivered";
+const REASON_KEY: &str = "reason";
 
 impl Card {
     /// まだ答えを待っているか。知らない種類・記録・前の版の計画は、答えるものではないので待っていない扱いにします。
@@ -302,6 +310,8 @@ impl Card {
             answers: Vec::new(),
             declined: true,
             closed: true,
+            delivered: None,
+            reason: None,
         });
         true
     }
@@ -352,6 +362,12 @@ pub(crate) fn to_value(card: &Card) -> Value {
             });
             if answer.closed {
                 value[CLOSED_KEY] = json!(true);
+            }
+            if let Some(delivered) = answer.delivered {
+                value[DELIVERED_KEY] = json!(delivered);
+            }
+            if let Some(reason) = &answer.reason {
+                value[REASON_KEY] = json!(reason);
             }
             value
         }),
@@ -419,6 +435,8 @@ pub(crate) fn from_value(value: &Value) -> Option<Card> {
                         answer: text(item, "answer")?,
                         notes: text(item, "notes"),
                         preview: None,
+                        // 画面に出すだけで、判定には渡さない。
+                        typed: false,
                     })
                 })
                 .collect(),
@@ -430,6 +448,8 @@ pub(crate) fn from_value(value: &Value) -> Option<Card> {
                 .get(CLOSED_KEY)
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            delivered: answer.get(DELIVERED_KEY).and_then(Value::as_bool),
+            reason: text(answer, REASON_KEY),
         })
     });
     Some(Card {
@@ -932,6 +952,8 @@ mod tests {
                 answers: Vec::new(),
                 declined: false,
                 closed: false,
+                delivered: None,
+                reason: None,
             });
             assert_eq!(from_value(&to_value(&card)).as_ref(), Some(&card));
             card.answered = Some(CardAnswer {
@@ -940,6 +962,8 @@ mod tests {
                 answers: Vec::new(),
                 declined: true,
                 closed: false,
+                delivered: Some(false),
+                reason: Some("まだ早い".to_owned()),
             });
             assert_eq!(from_value(&to_value(&card)), Some(card));
         }
@@ -973,9 +997,12 @@ mod tests {
                 answer: "A, B".to_owned(),
                 notes: Some("急ぎで".to_owned()),
                 preview: None,
+                typed: false,
             }],
             declined: false,
             closed: false,
+            delivered: None,
+            reason: None,
         });
         assert_eq!(from_value(&to_value(&card)), Some(card.clone()));
         // 人が答えたカードは、閉じた印の鍵を書かない（前の版と同じ形）。

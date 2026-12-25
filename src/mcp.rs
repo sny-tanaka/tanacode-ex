@@ -1854,6 +1854,14 @@ struct Inner {
     replies: tokio::sync::mpsc::Sender<Value>,
     /// サーバーからの知らせを受ける GET の流れ（`listen`）を、やめたら鳴らす合図。
     listen_done: tokio::sync::Notify,
+    /// 答えを受け取れなくなった（プロセスが終了した・旧来の SSE の流れが閉じた）。hub が見て、つながりを外す。
+    closed: std::sync::atomic::AtomicBool,
+    /// GET の知らせの流れを受ける仕事と、その待ちの長さ（セッションを作り直したら開き直す）。
+    listener: Mutex<Option<(tokio::task::AbortHandle, ListenLimits)>>,
+    /// 切れたセッションを作り直す順番のロック（同時に断られた依頼が、重ねて作り直さない）。
+    renewing: tokio::sync::Mutex<()>,
+    /// 最後の initialize の応答に付いていたセッションの ID（`Client::initialize` が、成功してから今の物と入れ替える）。
+    offered_session: Mutex<Option<String>>,
     /// 捨てた物の数（ping の答え・大きすぎた知らせ）。
     dropped: DroppedCounts,
     /// `roots/list` に答える、触ってよいフォルダ（`{uri, name}` の並び）。起動のときに入れます。`None` なら答えない
@@ -1919,6 +1927,10 @@ impl Inner {
             resources_seq: AtomicU64::new(0),
             replies,
             listen_done: tokio::sync::Notify::new(),
+            closed: Default::default(),
+            listener: Mutex::default(),
+            renewing: tokio::sync::Mutex::default(),
+            offered_session: Mutex::default(),
             dropped: DroppedCounts::default(),
             roots: Mutex::default(),
             timeouts: Mutex::default(),
@@ -1960,6 +1972,22 @@ impl Inner {
     /// 人が答えた物など、捨ててはいけない答えを、送る口に空きが出るまで待って並べます。
     async fn reply_answer(&self, reply: Value) {
         let _ = self.replies.send(reply).await;
+    }
+
+    /// もう答えを受け取れない。待っている依頼をすべて失敗にします（送り手を落とす）。
+    fn close(&self) {
+        // 失敗を受けた側がすぐ hub を見ても外れているよう、先に立てる。
+        self.closed.store(true, Ordering::Release);
+        lock(&self.pending).clear();
+    }
+
+    /// GET の知らせの流れを開きます。前の流れがあれば止めます。
+    fn start_listening(self: &Arc<Self>, limits: ListenLimits) {
+        let task = tokio::spawn(listen(self.clone(), limits));
+        if let Some((before, _)) = lock(&self.listener).replace((task.abort_handle(), limits)) {
+            before.abort();
+        }
+        self.keep(task);
     }
 
     fn keep(&self, task: JoinHandle<()>) {
@@ -2018,14 +2046,14 @@ impl Inner {
                 let mut line = message.to_string();
                 line.push('\n');
                 let mut stdin = stdin.lock().await;
-                stdin
-                    .write_all(line.as_bytes())
-                    .await
-                    .map_err(|error| format!("MCP サーバーに送信できません: {error}"))?;
-                stdin
-                    .flush()
-                    .await
-                    .map_err(|error| format!("MCP サーバーに送信できません: {error}"))?;
+                let written = match stdin.write_all(line.as_bytes()).await {
+                    Ok(()) => stdin.flush().await,
+                    Err(error) => Err(error),
+                };
+                written.map_err(|error| {
+                    self.close();
+                    format!("MCP サーバーに送信できません: {error}")
+                })?;
                 Ok(None)
             }
             Link::Http {
@@ -2036,29 +2064,44 @@ impl Inner {
                 protocol,
                 auth,
             } => {
+                // initialize は新しいセッションを始めるので、前のセッションの ID とバージョンを付けない。
+                let starts = message["method"] == "initialize";
+                let used = lock(session).clone().filter(|_| !starts);
                 let build = |client: &reqwest::Client| {
                     let mut request = client
                         .post(url)
                         .headers(lock(headers).clone())
                         .header("accept", "application/json, text/event-stream")
                         .json(message);
-                    if let Some(id) = lock(session).clone() {
+                    if let Some(id) = &used {
                         request = request.header(SESSION_HEADER, id);
                     }
-                    if let Some(version) = lock(protocol).clone() {
+                    if let Some(version) = lock(protocol).clone().filter(|_| !starts) {
                         request = request.header(PROTOCOL_HEADER, version);
                     }
                     request
                 };
                 let sent = send_authorized(http, auth, build).await?;
-                // 会話の ID は、断られた答えにも付きうるので、先に覚える。
-                if let Sent::Response(response) = &sent
-                    && let Some(id) = response
+                // サーバーがセッションを忘れた（再起動など）。MCP の仕様のとおり initialize からやり直す（`request_with`）。
+                if let (Sent::Response(response), Some(session)) = (&sent, &used)
+                    && response.status() == StatusCode::NOT_FOUND
+                {
+                    return Err(CallError::SessionLost {
+                        session: session.clone(),
+                    });
+                }
+                if let Sent::Response(response) = &sent {
+                    let id = response
                         .headers()
                         .get(SESSION_HEADER)
                         .and_then(|id| id.to_str().ok())
-                {
-                    *lock(session) = Some(id.to_owned());
+                        .map(str::to_owned);
+                    if starts {
+                        *lock(&self.offered_session) = id;
+                    } else if id.is_some() {
+                        // 会話の ID は、断られた答えにも付きうるので、先に覚える。
+                        *lock(session) = id;
+                    }
                 }
                 let response = self.received(sent).await?;
                 let response = check_status(response).await?;
@@ -2856,6 +2899,8 @@ fn bearer_may_follow(from: &reqwest::Url, to: &reqwest::Url) -> bool {
 pub(crate) struct Client {
     inner: Arc<Inner>,
     _child: Option<(Child, ProcessGroupGuard)>,
+    /// つないだ時刻（続けて終了したかを見る）。
+    started: Instant,
 }
 
 impl Drop for Client {
@@ -2944,16 +2989,19 @@ impl Client {
                 );
                 let reader = inner.clone();
                 inner.keep(tokio::spawn(async move {
-                    let mut lines = BufReader::new(stdout).lines();
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        reader.dispatch_text(&line);
+                    let mut stdout = BufReader::new(stdout);
+                    let mut line = Vec::new();
+                    // UTF-8 でない行が混ざっても、続きを読む。
+                    while let Ok(1..) = stdout.read_until(b'\n', &mut line).await {
+                        reader.dispatch_text(&String::from_utf8_lossy(&line));
+                        line.clear();
                     }
-                    // 終わったら、待っている依頼をすべて失敗にする（送り手を落とす）。
-                    lock(&reader.pending).clear();
+                    reader.close();
                 }));
                 Self {
                     inner,
                     _child: Some((child, group)),
+                    started: Instant::now(),
                 }
             }
             Transport::Http { url, .. } => Self {
@@ -2970,6 +3018,7 @@ impl Client {
                     asker.clone(),
                 ),
                 _child: None,
+                started: Instant::now(),
             },
             Transport::Sse { url, .. } => {
                 Self::open_sse(
@@ -3023,8 +3072,7 @@ impl Client {
         };
         // Streamable HTTP では、依頼が無いときのサーバーからの知らせ（list_changed など）を受ける GET の流れを開く。
         if matches!(client.inner.link, Link::Http { .. }) {
-            let inner = client.inner.clone();
-            client.inner.keep(tokio::spawn(listen(inner, limits)));
+            client.inner.start_listening(limits);
         }
         Ok(client)
     }
@@ -3043,15 +3091,33 @@ impl Client {
                 startup,
             )
             .await?;
-        if let Link::Http { protocol, .. } = &self.inner.link {
+        // 済んだ知らせから新しいセッションを使う。知らせまで終わらなければ、前のセッションに戻す（次の依頼がまた 404 を受けて
+        // やり直せる）。
+        let mut swap = None;
+        if let Link::Http {
+            session, protocol, ..
+        } = &self.inner.link
+        {
             let version = result["protocolVersion"]
                 .as_str()
                 .unwrap_or(PROTOCOL_VERSION);
-            *lock(protocol) = Some(version.to_owned());
+            let id = lock(&self.inner.offered_session).take();
+            swap = Some(SessionSwap {
+                before: Some((
+                    std::mem::replace(&mut *lock(session), id),
+                    lock(protocol).replace(version.to_owned()),
+                )),
+                session,
+                protocol,
+            });
         }
         // サーバーのできること（resources を出すか など）を覚える。
         *lock(&self.inner.server_capabilities) = result["capabilities"].clone();
-        self.notify("notifications/initialized").await
+        self.notify("notifications/initialized").await?;
+        if let Some(swap) = &mut swap {
+            swap.before = None;
+        }
+        Ok(())
     }
 
     /// サーバーが resources を出すか（initialize の答えの `capabilities.resources`）。
@@ -3136,7 +3202,7 @@ impl Client {
         self.tool_result(answer).await
     }
 
-    /// `headersHelper` を動かし直し、ヘッダーを入れ直して、つなぎ直します（Streamable HTTP は会話の ID を捨てて
+    /// `headersHelper` を動かし直し、ヘッダーを入れ直して、つなぎ直します（Streamable HTTP は
     /// initialize からやり直す。旧来の SSE は、開いている流れのまま、ヘッダーだけを入れ直す）。
     /// `headersHelper` を使わないつながりなら `false`。
     async fn reconnect_with_helper(&self) -> Result<bool, String> {
@@ -3154,15 +3220,9 @@ impl Client {
         self.remember_headers(&produced);
         let headers = header_map(&merge_headers(&written, &produced))?;
         match &self.inner.link {
-            Link::Http {
-                headers: sent,
-                session,
-                protocol,
-                ..
-            } => {
+            Link::Http { headers: sent, .. } => {
                 *lock(sent) = headers;
-                *lock(session) = None;
-                *lock(protocol) = None;
+                let _renewing = self.inner.renewing.lock().await;
                 let startup = lock(&self.inner.timeouts).startup;
                 self.initialize(startup).await?;
             }
@@ -3170,6 +3230,40 @@ impl Client {
             Link::Stdio(_) => return Ok(false),
         }
         Ok(true)
+    }
+
+    /// 答えを受け取れなくなったか。
+    fn is_closed(&self) -> bool {
+        self.inner.closed.load(Ordering::Acquire)
+    }
+
+    /// 切れたセッション `lost` の代わりを、initialize からやり直して作ります。待つ間にほかの依頼が作り直していたら、
+    /// それを使います。
+    async fn renew_session(&self, lost: &str) -> Result<(), String> {
+        let _renewing = self.inner.renewing.lock().await;
+        let Link::Http { session, .. } = &self.inner.link else {
+            return Ok(());
+        };
+        if lock(session).as_deref() != Some(lost) {
+            return Ok(());
+        }
+        let startup = lock(&self.inner.timeouts).startup;
+        self.initialize(startup).await?;
+        // 再起動で一覧が変わったかもしれないので、次のモデルへの依頼の前に取り直す。
+        for seq in [
+            &self.inner.tools_seq,
+            &self.inner.prompts_seq,
+            &self.inner.resources_seq,
+        ] {
+            seq.fetch_add(1, Ordering::Relaxed);
+        }
+        let limits = lock(&self.inner.listener)
+            .as_ref()
+            .map(|(_, limits)| *limits);
+        if let Some(limits) = limits {
+            self.inner.start_listening(limits);
+        }
+        Ok(())
     }
 
     /// 送るヘッダーの秘密らしい値を、うまくいかなかった文から伏せる物に足します。
@@ -3262,11 +3356,12 @@ impl Client {
             while let Some(data) = event_rx.recv().await {
                 dispatcher.dispatch_text(&data);
             }
-            lock(&dispatcher.pending).clear();
+            dispatcher.close();
         }));
         Ok(Self {
             inner,
             _child: None,
+            started: Instant::now(),
         })
     }
 
@@ -3463,25 +3558,35 @@ impl Client {
     }
 
     /// 依頼を送り、答えを待ちます（[`Client::request_unhidden`]）。うまくいかなかった訳にはサーバーが返した字が入るので、
-    /// どの依頼でも、ここでサーバーに渡した値を伏せます。
+    /// どの依頼でも、ここでサーバーに渡した値を伏せます。セッションが切れていたら、作り直して 1 回だけやり直します
+    /// （404 で断られた依頼は実行されていないので、ツールの呼び出しも送り直せる）。
     async fn request_with(
         &self,
         method: &str,
         params: Value,
         wait: RequestWait<'_>,
     ) -> Result<Value, CallError> {
-        self.request_unhidden(method, params, wait)
-            .await
-            .map_err(|error| match error {
-                CallError::Send(text) => CallError::Send(self.hide_values(&text)),
-                CallError::Rejected { status, detail } => CallError::Rejected {
-                    status,
-                    detail: self.hide_values(&detail),
-                },
-                CallError::Server(text) => CallError::Server(self.hide_values(&text)),
-                CallError::Helper(text) => CallError::Helper(self.hide_values(&text)),
-                CallError::Exited | CallError::TimedOut(_) | CallError::Idle(_) => error,
-            })
+        let mut answer = self.request_unhidden(method, params.clone(), wait).await;
+        if let Err(CallError::SessionLost { session }) = &answer {
+            // initialize もここを通るので、型が入れ子にならないよう箱に入れる。
+            answer = match Box::pin(self.renew_session(session)).await {
+                Ok(()) => self.request_unhidden(method, params, wait).await,
+                Err(error) => Err(CallError::Send(error)),
+            };
+        }
+        answer.map_err(|error| match error {
+            CallError::Send(text) => CallError::Send(self.hide_values(&text)),
+            CallError::Rejected { status, detail } => CallError::Rejected {
+                status,
+                detail: self.hide_values(&detail),
+            },
+            CallError::Server(text) => CallError::Server(self.hide_values(&text)),
+            CallError::Helper(text) => CallError::Helper(self.hide_values(&text)),
+            CallError::SessionLost { .. }
+            | CallError::Exited
+            | CallError::TimedOut(_)
+            | CallError::Idle(_) => error,
+        })
     }
 
     /// 依頼を送り、答えを待ちます（`wait` の上限まで）。答えを待つ間に止めた（上限・無応答の時計・この future を
@@ -3592,6 +3697,23 @@ impl Client {
     }
 }
 
+/// 新しいセッションへの入れ替え。`before` を残したまま落とすと（失敗した・途中で止めた）、前のセッションに戻します。
+struct SessionSwap<'a> {
+    session: &'a Mutex<Option<String>>,
+    protocol: &'a Mutex<Option<String>>,
+    /// 前のセッションの ID と、取り決めたバージョン。
+    before: Option<(Option<String>, Option<String>)>,
+}
+
+impl Drop for SessionSwap<'_> {
+    fn drop(&mut self) {
+        if let Some((session, protocol)) = self.before.take() {
+            *lock(self.session) = session;
+            *lock(self.protocol) = protocol;
+        }
+    }
+}
+
 /// `headersHelper` を使うつながりの、動かし直しに要る物。
 struct HelperLink {
     helper: HeadersHelper,
@@ -3614,6 +3736,8 @@ pub(crate) enum CallError {
     Rejected { status: u16, detail: String },
     /// サーバーが JSON-RPC の誤りで答えた（訳の文）。
     Server(String),
+    /// Streamable HTTP のサーバーが、付けたセッションの ID を知らないと答えた（404）。
+    SessionLost { session: String },
     /// 答える前にサーバーが終わった。
     Exited,
     /// 全体の上限まで答えなかった。
@@ -3648,6 +3772,9 @@ impl std::fmt::Display for CallError {
                     f.write_str(detail)
                 }
             }
+            Self::SessionLost { .. } => {
+                f.write_str("MCP サーバーがセッションを終了しました（404）")
+            }
             Self::Exited => f.write_str("MCP サーバーが終了しました"),
             Self::TimedOut(timeout) => write!(
                 f,
@@ -3665,6 +3792,7 @@ impl std::fmt::Display for CallError {
 }
 
 /// 依頼の待ち方。
+#[derive(Clone, Copy)]
 struct RequestWait<'a> {
     /// 全体の上限（進み具合が届いても延ばさない）。
     timeout: Duration,
@@ -4728,9 +4856,25 @@ struct Running {
     resources_seen: u64,
 }
 
+/// 動いている間に終了したサーバー。
+struct Crash {
+    config: ServerConfig,
+    /// 続けて終了した数。
+    count: u32,
+    /// 渡していたツールの名前（終了したあとに呼ばれたとき、わけを返す）。
+    tools: Vec<String>,
+}
+
+/// 続けてこの回数終了したサーバーは、人が接続し直すまで起動しません。
+const MAX_CRASHES: u32 = 3;
+/// この長さ動いていたサーバーの終了は、続けて終了したと数えません。
+const STABLE_RUN: Duration = Duration::from_secs(60);
+
 #[derive(Default)]
 struct HubState {
     running: Vec<Running>,
+    /// 動いている間に終了したサーバー（`HubState::drop_closed`）。
+    crashes: Vec<Crash>,
     /// CLI の側に登録してあるサーバー（`set_codex_servers`）。設定のファイルの物と並べて使い、使えない物は訳を持つ。
     codex: Vec<(ServerConfig, Option<String>)>,
     /// CLI の側の一覧を読めなかった訳（`codex_failed`）。
@@ -4776,6 +4920,71 @@ struct HubState {
     search_on: bool,
     /// 探して読むたびに増える数（ループが、次のモデルへの頼みの前に一覧を作り直す合図）。
     loaded_seq: u64,
+}
+
+impl HubState {
+    /// 答えを受け取れなくなったサーバーを外します。次の依頼の `sync` で起動し直します（続けて `MAX_CRASHES` 回
+    /// 終了したら起動しない）。
+    fn drop_closed(&mut self) {
+        if !self
+            .running
+            .iter()
+            .any(|running| running.client.is_closed())
+        {
+            return;
+        }
+        let (closed, running) = std::mem::take(&mut self.running)
+            .into_iter()
+            .partition(|running| running.client.is_closed());
+        self.running = running;
+        for Running {
+            config,
+            client,
+            tools,
+            ..
+        } in closed
+        {
+            let before = self
+                .crashes
+                .iter()
+                .find(|crash| crash.config == config)
+                .map_or(0, |crash| crash.count);
+            let count = crash_count(before, client.started.elapsed());
+            self.forget_crashes(&config.name);
+            self.failed.retain(|(failed, _)| failed.name != config.name);
+            let why = if count < MAX_CRASHES {
+                "mcp_stopped"
+            } else {
+                "mcp_gave_up"
+            };
+            self.failed.push((config.clone(), crate::locale::text(why)));
+            self.crashes.push(Crash {
+                count,
+                tools: tools
+                    .iter()
+                    .filter_map(|tool| Some(base_name(&config.name, tool["name"].as_str()?)))
+                    .collect(),
+                config,
+            });
+            // ツールが減ったので、次のモデルへの依頼の前に一覧を作り直す。
+            self.loaded_seq += 1;
+        }
+    }
+
+    fn forget_crashes(&mut self, name: &str) {
+        self.crashes.retain(|crash| crash.config.name != name);
+    }
+
+    fn gave_up(&self, server: &ServerConfig) -> bool {
+        self.crashes
+            .iter()
+            .any(|crash| crash.count >= MAX_CRASHES && &crash.config == server)
+    }
+}
+
+/// `lived` の間動いて終了したサーバーの、続けて終了した数。
+fn crash_count(before: u32, lived: Duration) -> u32 {
+    if lived >= STABLE_RUN { 1 } else { before + 1 }
 }
 
 /// ログアウトの、番号と結果（終わるまで `None`）。番号が今の物でない結果は捨てます（古いログアウトの結果）。
@@ -4896,13 +5105,14 @@ pub(crate) struct McpHub {
 }
 
 impl McpHub {
-    /// 状態を取ります。取るたびに、ほかのエージェント（ほかの hub）で同じ URL のログインが済んだ待ちを外します
+    /// 状態を取ります。取るたびに、終了したサーバーを外し（`HubState::drop_closed`）、ほかのエージェント（ほかの hub）で同じ URL のログインが済んだ待ちを外します
     /// （1 回のログインで、同じサーバーを待つエージェントがみな使えるようにする）。
     fn state(&self) -> std::sync::MutexGuard<'_, HubState> {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.drop_closed();
         let HubState {
             needs_login,
             signed_in,
@@ -4948,6 +5158,9 @@ impl McpHub {
         state.awaiting.retain(|waiting| servers.contains(waiting));
         state.failed.retain(|(failed, _)| servers.contains(failed));
         state
+            .crashes
+            .retain(|crash| servers.contains(&crash.config));
+        state
             .auth_failed
             .retain(|(failed, _)| servers.contains(failed));
         state
@@ -4988,6 +5201,7 @@ impl McpHub {
                     .iter()
                     .any(|running| &running.config == *server)
                     && !state.denied.contains(server)
+                    && !state.gave_up(server)
                     && !state.needs_login.iter().any(|wait| &wait.config == *server)
             })
             .cloned()
@@ -5168,6 +5382,7 @@ impl McpHub {
         let mut state = self.state();
         state.denied.retain(|denied| denied.name != name);
         state.awaiting.retain(|waiting| waiting.name != name);
+        state.forget_crashes(name);
         state.failed.retain(|(failed, _)| failed.name != name);
         state.signed_in.retain(|signed| signed != name);
         state.needs_login.retain(|wait| wait.config.name != name);
@@ -5262,6 +5477,7 @@ impl McpHub {
             .collect();
         state.running.retain(|running| running.config.name != name);
         state.approved.retain(|(approved, _)| approved.name != name);
+        state.forget_crashes(name);
         AnsweredLaunch::forget(&stopped);
     }
 
@@ -6027,6 +6243,25 @@ impl McpHub {
             .collect()
     }
 
+    /// 続けて終了したため、もう起動し直さないサーバーの名前。
+    pub(crate) fn given_up(&self) -> Vec<String> {
+        self.state()
+            .crashes
+            .iter()
+            .filter(|crash| crash.count >= MAX_CRASHES)
+            .map(|crash| crash.config.name.clone())
+            .collect()
+    }
+
+    /// 終了したサーバーが渡していたツールの名前なら、そのサーバーの名前。
+    pub(crate) fn stopped_server_of(&self, tool: &str) -> Option<String> {
+        self.state()
+            .crashes
+            .iter()
+            .find(|crash| crash.tools.iter().any(|name| name == tool))
+            .map(|crash| crash.config.name.clone())
+    }
+
     /// モデルが呼んだ名前から、サーバーとツールを探します。
     pub(crate) fn find(&self, name: &str) -> Option<(McpTool, Arc<Client>)> {
         let tool = self.tools().into_iter().find(|tool| tool.name == name)?;
@@ -6186,6 +6421,7 @@ impl McpHub {
             client: Arc::new(Client {
                 inner,
                 _child: None,
+                started: Instant::now(),
             }),
             tools,
             tools_seen: 0,
@@ -10532,5 +10768,204 @@ for line in sys.stdin:
         assert!(!end.too_large);
         assert!(end.clean);
         assert_eq!(events, 1);
+    }
+
+    /// `die` で終了し、`bytes` で UTF-8 でない行を出してから答える、手元のサーバーの設定。
+    fn dying_config(dir: &Path) -> Config {
+        require_python();
+        const DYING_SERVER: &str = r#"
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    method = msg.get("method")
+    if method == "initialize":
+        result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "dying", "version": "0"}}
+    elif method == "tools/list":
+        result = {"tools": [{"name": "echo", "inputSchema": {"type": "object"}}]}
+    elif method == "tools/call":
+        if msg["params"].get("arguments", {}).get("text") == "die":
+            sys.exit(1)
+        if msg["params"].get("arguments", {}).get("text") == "bytes":
+            sys.stdout.buffer.write(b"\xff\xfe\n")
+            sys.stdout.buffer.flush()
+        result = {"content": [{"type": "text", "text": "ok"}]}
+    else:
+        result = {}
+    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+"#;
+        std::fs::write(dir.join("dying_mcp.py"), DYING_SERVER).unwrap();
+        std::fs::write(
+            dir.join(".mcp.json"),
+            r#"{"mcpServers":{"dying":{"command":"python3","args":["dying_mcp.py"]}}}"#,
+        )
+        .unwrap();
+        load(dir)
+    }
+
+    #[tokio::test]
+    async fn 落ちた_stdio_のサーバーは外れ_次の依頼で起動し直し_続けて落ちたらやめる() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dying_config(dir.path());
+        let hub = McpHub::default();
+        for crash in 1..=MAX_CRASHES {
+            let start = hub.sync(&config);
+            assert_eq!(start.len(), 1, "{crash} 回目");
+            assert_eq!(hub.start(&start[0], dir.path(), None).await, Ok(1));
+            let (tool, client) = hub.find("mcp__dying__echo").unwrap();
+            let alive = client
+                .call_tool(&tool.tool, &json!({ "text": "bytes" }))
+                .await;
+            assert!(!alive.is_error, "{}", alive.content);
+            let seen = hub.loaded_seq();
+            let died = client
+                .call_tool(&tool.tool, &json!({ "text": "die" }))
+                .await;
+            assert!(died.is_error);
+            // 接続済みに見せず、ツールも渡さない。
+            assert!(matches!(
+                hub.status(&config)[0].state,
+                ServerState::Failed(_)
+            ));
+            assert!(hub.tools().is_empty());
+            assert_ne!(hub.loaded_seq(), seen);
+            assert_eq!(
+                hub.stopped_server_of("mcp__dying__echo").as_deref(),
+                Some("dying")
+            );
+        }
+        assert!(hub.sync(&config).is_empty());
+        assert_eq!(hub.given_up(), ["dying"]);
+        // 人が接続し直すと、また起動する。
+        hub.retry("dying");
+        assert_eq!(hub.sync(&config).len(), 1);
+    }
+
+    #[test]
+    fn しばらく動いたサーバーの終了は_続けて終了したと数えない() {
+        assert_eq!(crash_count(0, Duration::ZERO), 1);
+        assert_eq!(crash_count(2, Duration::ZERO), 3);
+        assert_eq!(crash_count(2, STABLE_RUN), 1);
+    }
+
+    #[tokio::test]
+    async fn http_のセッションが切れたら_initialize_し直して呼び出しをやり直す() {
+        use axum::{http::HeaderMap as Headers, response::IntoResponse};
+        let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let initialized = Arc::new(AtomicU64::new(0));
+        let (flag, count) = (expired.clone(), initialized.clone());
+        let router = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(move |headers: Headers, body: String| {
+                let (flag, count) = (flag.clone(), count.clone());
+                async move {
+                    let message: Value = serde_json::from_str(&body).unwrap();
+                    let method = message["method"].as_str().unwrap_or_default().to_owned();
+                    let session = headers
+                        .get(SESSION_HEADER)
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_owned);
+                    // 再起動したサーバーは、前の ID の依頼に 404 を返す（MCP の仕様のとおり）。
+                    if flag.load(Ordering::SeqCst) && session.as_deref() == Some("s-old") {
+                        return axum::http::StatusCode::NOT_FOUND.into_response();
+                    }
+                    let Some(answer) = fake_answer(&message) else {
+                        return axum::http::StatusCode::ACCEPTED.into_response();
+                    };
+                    if method == "initialize" {
+                        let id = if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                            "s-old"
+                        } else {
+                            "s-new"
+                        };
+                        return ([(SESSION_HEADER, id)], axum::Json(answer)).into_response();
+                    }
+                    axum::Json(answer).into_response()
+                }
+            }),
+        );
+        let server = remote(format!("{}/mcp", serve(router).await));
+        let dir = tempfile::tempdir().unwrap();
+        let hub = McpHub::default();
+        assert_eq!(hub.start(&server, dir.path(), None).await, Ok(1));
+        let (tool, client) = hub.find("mcp__web__echo").unwrap();
+        expired.store(true, Ordering::SeqCst);
+        // 同時に断られても、作り直すのは 1 回だけ。
+        let arguments = json!({ "text": "hi" });
+        let (first, second) = tokio::join!(
+            client.call_tool(&tool.tool, &arguments),
+            client.call_tool(&tool.tool, &arguments)
+        );
+        assert!(!first.is_error, "{}", first.content);
+        assert!(!second.is_error, "{}", second.content);
+        assert_eq!(initialized.load(Ordering::SeqCst), 2);
+        // 再起動で変わったかもしれないツールの一覧も取り直す。
+        assert!(hub.refresh_changed_tools().await);
+    }
+
+    #[tokio::test]
+    async fn http_のセッションの作り直しが断られても_前の_id_を残し_次の呼び出しで復帰する() {
+        use axum::{http::HeaderMap as Headers, response::IntoResponse};
+        // 1 回目の作り直しは initialize を、2 回目は初期化が済んだ知らせを断る。
+        let refusals = Arc::new(Mutex::new(vec!["notifications/initialized", "initialize"]));
+        let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let initialized = Arc::new(AtomicU64::new(0));
+        let (flag, count, refuse) = (expired.clone(), initialized.clone(), refusals.clone());
+        let router = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(move |headers: Headers, body: String| {
+                let (flag, count, refuse) = (flag.clone(), count.clone(), refuse.clone());
+                async move {
+                    let message: Value = serde_json::from_str(&body).unwrap();
+                    let method = message["method"].as_str().unwrap_or_default().to_owned();
+                    let session = headers
+                        .get(SESSION_HEADER)
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_owned);
+                    // 再起動したサーバーは、前の ID の依頼に 404 を返す（MCP の仕様のとおり）。
+                    if flag.load(Ordering::SeqCst) && session.as_deref() == Some("s-old") {
+                        return axum::http::StatusCode::NOT_FOUND.into_response();
+                    }
+                    if flag.load(Ordering::SeqCst) {
+                        let mut refuse = lock(&refuse);
+                        if refuse.last() == Some(&method.as_str()) {
+                            refuse.pop();
+                            return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        }
+                    }
+                    // 初期化の済んでいないセッション（ID なし）の依頼は断る。
+                    if session.is_none() && method != "initialize" {
+                        return axum::http::StatusCode::BAD_REQUEST.into_response();
+                    }
+                    let Some(answer) = fake_answer(&message) else {
+                        return axum::http::StatusCode::ACCEPTED.into_response();
+                    };
+                    if method == "initialize" {
+                        let id = if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                            "s-old"
+                        } else {
+                            "s-new"
+                        };
+                        return ([(SESSION_HEADER, id)], axum::Json(answer)).into_response();
+                    }
+                    axum::Json(answer).into_response()
+                }
+            }),
+        );
+        let server = remote(format!("{}/mcp", serve(router).await));
+        let dir = tempfile::tempdir().unwrap();
+        let hub = McpHub::default();
+        assert_eq!(hub.start(&server, dir.path(), None).await, Ok(1));
+        let (tool, client) = hub.find("mcp__web__echo").unwrap();
+        expired.store(true, Ordering::SeqCst);
+        let arguments = json!({ "text": "hi" });
+        for _ in 0..2 {
+            assert!(client.call_tool(&tool.tool, &arguments).await.is_error);
+        }
+        assert!(lock(&refusals).is_empty());
+        let recovered = client.call_tool(&tool.tool, &arguments).await;
+        assert!(!recovered.is_error, "{}", recovered.content);
+        assert_eq!(initialized.load(Ordering::SeqCst), 3);
     }
 }

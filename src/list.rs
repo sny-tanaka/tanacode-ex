@@ -98,14 +98,10 @@ pub(crate) enum Lead<'a> {
 pub(crate) enum Sub<'a> {
     None,
     Text(&'a str),
-    /// 「作業中 · …」。言葉は流れる文字にします（選んでいる行の上でも同じ）。
-    Working(&'a str, &'a str),
     /// 「確認待ち · …」。言葉は `WARN`。
     Waiting(&'a str, &'a str),
-    /// 「裏の作業 1 件待ち · …」。言葉は動かない `TEXT_SECONDARY`（長く続くので描き直しを増やさない）。
+    /// 「作業中 · …」「バックグラウンド処理 1 件を待機中 · …」。`TEXT_SECONDARY` で、動かしません（作業中の動きは右のスピナーだけ）。
     Note(&'a str, &'a str),
-    /// 本文の中の語（空白で区切った探した語）を、太字（`CaptionStrong`）と `TEXT_HEADING` で強調する（投稿の検索）。
-    Highlight(&'a str, &'a [String]),
 }
 
 /// 読み上げの名前で、題と補足、補足どうしを区切る字（行・見出しの読み上げはみなこれでつなぐ）。
@@ -226,11 +222,8 @@ impl Mark {
                 Self::Count(mentions, MENTION_TONE)
             }
             Activity::Idle | Activity::Offline if unread => Self::Dot(theme::BLUE, DOT),
-            Activity::Idle => clock.map_or(Self::None, Self::Clock),
-            // オフラインは、色だけで分けず電源のアイコンで出す（未読と再開待ちの時計を先に出す）。
-            Activity::Offline => {
-                clock.map_or(Self::Icon(Icon::Power, theme::TEXT_SECONDARY), Self::Clock)
-            }
+            // オフラインは使わない間の普通の状態なので、行の文字だけで伝え、印は出さない。
+            Activity::Idle | Activity::Offline => clock.map_or(Self::None, Self::Clock),
         }
     }
 }
@@ -721,6 +714,18 @@ impl<'a> ListRow<'a> {
     }
 }
 
+/// 題の中の `terms`（検索した語）を太字と `TEXT_HEADING` で強調した文（投稿の検索の行。色だけで分けない）。
+pub(crate) fn highlighted(text: &str, terms: &[String]) -> LayoutJob {
+    let plain = TextFormat::simple(TextRole::Body.font(), theme::TEXT_PRIMARY);
+    let strong = TextFormat::simple(TextRole::BodyStrong.font(), theme::TEXT_HEADING);
+    let mut job = LayoutJob::default();
+    for (part, hit) in highlight_parts(text, terms) {
+        let format = if hit { strong.clone() } else { plain.clone() };
+        job.append(part, 0.0, format);
+    }
+    job
+}
+
 /// 2 段の行の副題を組みます。
 fn sub_galley(ui: &Ui, sub: Sub<'_>, width: f32) -> Arc<egui::Galley> {
     let font = TextRole::Caption.font();
@@ -728,7 +733,6 @@ fn sub_galley(ui: &Ui, sub: Sub<'_>, width: f32) -> Arc<egui::Galley> {
     let (mut job, rest) = match sub {
         Sub::None => (LayoutJob::default(), ""),
         Sub::Text(text) => (LayoutJob::default(), text),
-        Sub::Working(label, rest) => (fx::flow_job(ui, label, font.clone()), rest),
         Sub::Note(label, rest) => (
             LayoutJob::simple_singleline(label.to_owned(), font.clone(), theme::TEXT_SECONDARY),
             rest,
@@ -737,15 +741,6 @@ fn sub_galley(ui: &Ui, sub: Sub<'_>, width: f32) -> Arc<egui::Galley> {
             LayoutJob::simple_singleline(label.to_owned(), font.clone(), theme::WARN),
             rest,
         ),
-        Sub::Highlight(text, terms) => {
-            let strong = TextFormat::simple(TextRole::CaptionStrong.font(), theme::TEXT_HEADING);
-            let mut job = LayoutJob::default();
-            for (part, hit) in highlight_parts(text, terms) {
-                let format = if hit { strong.clone() } else { plain.clone() };
-                job.append(part, 0.0, format);
-            }
-            (job, "")
-        }
     };
     if !rest.is_empty() {
         let text = if job.is_empty() {
@@ -1820,20 +1815,31 @@ const ACTIVITY_BADGE_RIGHT: f32 = 6.0;
 /// アイコンバーの数の印の周りを地の色で抜く幅。
 const ACTIVITY_BADGE_CUT: f32 = 1.0;
 
-/// 縦のバーのボタン（44×40）。ショートカットはボタンに書かず、ツールチップに出します（`keys`）。
+/// 低いウィンドウで詰めるときの、ボタンの高さの下限（アイコン 24 と、数の印が重ならない高さ）。
+const ACTIVITY_BUTTON_MIN: f32 = 28.0;
+
+/// アイコンバーのボタンの高さ。`room` の高さに、3 つのまとまりの印と間の線と `count` 個のボタンが入れば 40、
+/// 入らなければ入る高さまで詰めます。
+pub(crate) fn activity_button_height(room: f32, count: usize) -> f32 {
+    let owners = 3.0 * ACTIVITY_OWNER_HEIGHT;
+    let separators = 2.0 * (LINE + 2.0 * tokens::SP_8);
+    ((room - tokens::SP_8 - owners - separators) / count as f32)
+        .floor()
+        .clamp(ACTIVITY_BUTTON_MIN, tokens::ACTIVITY_BUTTON_HEIGHT)
+}
+
+/// 縦のバーのボタン（44×40。低いウィンドウでは `activity_button_height`）。ショートカットはボタンに書かず、ツールチップに出します（`keys`）。
 pub(crate) fn activity_button(
     ui: &mut Ui,
     icon: Icon,
     label: &str,
     keys: Option<&str>,
-    on: bool,
+    (on, height): (bool, f32),
     kind: ActivityKind,
     badge: ActivityBadge,
 ) -> bool {
-    let (rect, response) = ui.allocate_exact_size(
-        Vec2::new(tokens::COL_ACTIVITY, tokens::ACTIVITY_BUTTON_HEIGHT),
-        Sense::click(),
-    );
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(tokens::COL_ACTIVITY, height), Sense::click());
     response.widget_info(|| WidgetInfo::selected(Role::Tab, true, on, label));
     if ui.is_rect_visible(rect) {
         let hovered = response.hovered();
@@ -1903,17 +1909,36 @@ pub(crate) const ACTIVITY_OWNER_SIZE: f32 = tokens::AV_24;
 /// アイコンバーの、まとまりの頭の持ち主の印（高さ 28・押せない。乗せると誰のものかを出す）。
 /// `paint` には `ACTIVITY_OWNER_SIZE` の四角を渡します。
 pub(crate) fn activity_owner(ui: &mut Ui, tip: &str, paint: impl FnOnce(&Ui, Rect)) {
+    activity_owner_with(ui, tip, Sense::hover(), paint);
+}
+
+/// `activity_owner` を、押せる形にもできる物（`sense` がクリックなら、乗せたときと開いている間は面を敷く）。
+pub(crate) fn activity_owner_with(
+    ui: &mut Ui,
+    tip: &str,
+    sense: Sense,
+    paint: impl FnOnce(&Ui, Rect),
+) -> Response {
     let (rect, response) = ui.allocate_exact_size(
         Vec2::new(tokens::COL_ACTIVITY, ACTIVITY_OWNER_HEIGHT),
-        Sense::hover(),
+        sense,
     );
+    if sense.senses_click() {
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, true, tip));
+    }
     if ui.is_rect_visible(rect) {
+        if sense.senses_click() && (response.hovered() || response.has_focus()) {
+            let face = Rect::from_center_size(rect.center(), Vec2::splat(ACTIVITY_OWNER_HEIGHT));
+            ui.painter()
+                .rect_filled(face, tokens::R_SM, theme::BG_HOVER);
+        }
         paint(
             ui,
             Rect::from_center_size(rect.center(), Vec2::splat(ACTIVITY_OWNER_SIZE)),
         );
     }
-    response.tip(tip);
+    response.clone().tip(tip);
+    response
 }
 
 /// アイコンバーの、まとまりの間の線（幅 20・`BORDER_STRONG`・上下 8）。
@@ -2068,7 +2093,7 @@ mod tests {
             Activity::Background(2)
         );
         assert_eq!(Activity::of(Signals::default()), Activity::Idle);
-        // オフラインは、何もしていないときだけ出す（印は電源のアイコン。メンションの数・未読・時計を先に出す）。
+        // オフラインは、何もしていないときだけ出す（文字だけで伝え、印は出さない。メンションの数・未読・時計は出す）。
         let offline = Activity::of(Signals {
             offline: true,
             ..Signals::default()
@@ -2082,10 +2107,7 @@ mod tests {
         });
         assert_eq!(connecting, Activity::Connecting);
         assert_eq!(Mark::pick(connecting, 0, false, None), Mark::Spinner);
-        assert_eq!(
-            Mark::pick(offline, 0, false, None),
-            Mark::Icon(Icon::Power, theme::TEXT_SECONDARY)
-        );
+        assert_eq!(Mark::pick(offline, 0, false, None), Mark::None);
         assert_eq!(
             Mark::pick(offline, 2, false, None),
             Mark::Count(2, CountTone::Blue)

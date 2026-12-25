@@ -196,8 +196,8 @@ pub(crate) const ACTIVITY_BUTTON_HEIGHT: f32 = 40.0;
 pub(crate) const COL_SIDE: f32 = 280.0;
 pub(crate) const COL_SIDE_MIN: f32 = 240.0;
 pub(crate) const COL_SIDE_MAX: f32 = 520.0;
-/// 中央の広い所の最小の幅。これより狭くなるときは中央を閉じる。
-pub(crate) const COL_CENTER_MIN: f32 = 360.0;
+/// 右のパネルと並べて出すときの、中央の広い所の最小の幅。これより狭くなるなら、後から選んだ方だけを出す（`columns`）。
+pub(crate) const COL_CENTER_MIN: f32 = 100.0;
 /// エディタの Markdown のプレビューの本文の、読みやすい幅の上限（列がこれより狭ければ、列の幅に合わせる）。
 pub(crate) const PREVIEW_TEXT_MAX: f32 = 760.0;
 /// 内蔵ブラウザのアドレス欄の最小の幅（「http://localhost:3000/」が読める幅）。右の操作を並べるとこれより
@@ -562,6 +562,40 @@ mod tests {
                 assert!(!code.contains(".wrap()"), "{name}:{}: {line}", at + 1);
             }
         }
+    }
+
+    /// 流れるグラデーションは、1 つの場所に 1 つだけにします。文字は会話の「作業中…」の行と、内蔵ブラウザの操作中のバナー、
+    /// 枠は入力欄だけです（ツールのカード・ステータスバー・一覧に足すと、同じ「作業中」が何重にも動く）。
+    #[test]
+    fn 流れるグラデーションは決めた場所だけに使う() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(root).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if !name.ends_with(".rs")
+                || ["tokens.rs", "fx.rs", "app_screenshots.rs"].contains(&name.as_str())
+            {
+                continue;
+            }
+            for line in std::fs::read_to_string(&path).unwrap().lines() {
+                let code = line.split("//").next().unwrap();
+                for part in ["flow_text(", "flow_job(", "Border::Flowing("] {
+                    if code.contains(part) {
+                        found.push(format!("{name}: {part}"));
+                    }
+                }
+            }
+        }
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                "composer.rs: Border::Flowing(",
+                "conversation.rs: flow_text(",
+                "status_ui.rs: flow_text(",
+            ]
+        );
     }
 
     #[test]

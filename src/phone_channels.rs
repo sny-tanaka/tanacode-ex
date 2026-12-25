@@ -288,11 +288,7 @@ impl TanacodeApp {
             .agents
             .iter()
             .filter(|agent| agent.busy && !agent.archived && agent.channel == channel.id)
-            .filter(|agent| match (root, &agent.origin_post) {
-                (None, _) => true,
-                (Some(root), Some((_, post))) => channel.root_of(post).as_deref() == Some(root),
-                (Some(_), None) => false,
-            })
+            .filter(|agent| root.is_none_or(|root| Self::started_in_thread(agent, channel, root)))
             .map(|agent| agent.name.as_str())
             .collect();
         // スレッドでは、Mac のスレッドの入力欄の上に出すカード（MCP の質問・ブラウザの操作の頼み）も出す。
@@ -399,6 +395,7 @@ impl TanacodeApp {
                         "name": file.name,
                         "note": file.note,
                         "image": image,
+                        "video": file.video,
                     })
                 })
                 .collect();
@@ -417,7 +414,7 @@ impl TanacodeApp {
         if !quiet.is_empty() {
             item["quiet"] = quiet
                 .iter()
-                .map(|(name, end)| {
+                .map(|(name, end, _)| {
                     let row = conversation::work_end_row(&self.l, name, *end, now);
                     let text: String = row.parts.iter().map(|(text, _)| text.as_str()).collect();
                     match row.time {
@@ -477,10 +474,19 @@ impl TanacodeApp {
                     .collect::<Vec<_>>()
                     .join(" · ")
             };
+            // 頼んだエージェントがもういなければ、答えは届いていない（Mac のカードと同じ文を先に出す）。
+            let undelivered = answered.is_some_and(|answered| answered.delivered == Some(false));
+            let gone = l.t("card_agent_gone");
+            let text = if undelivered && text != gone {
+                format!("{gone} · {text}")
+            } else {
+                text
+            };
             return Some(json!({
                 "state": "answered",
                 "title": title,
                 "text": ra::clip(&text),
+                "undelivered": undelivered,
                 "declined": answered.is_none_or(|answered| answered.declined),
             }));
         }
@@ -490,15 +496,15 @@ impl TanacodeApp {
                 description,
                 detail,
                 ..
-            } => Some(json!({
-                "state": "permission",
-                "id": id,
-                "title": title,
-                "agent": card.label,
-                "description": description.as_deref().map(ra::clip),
-                "body": ra::clip(&permission_plain(detail)),
-                "session": permission_remember_key(detail).map(|key| l.t(key)),
-            })),
+            } => {
+                let mut shown = PhonePermission::of(description.as_deref(), detail).card();
+                shown["state"] = json!("permission");
+                shown["id"] = json!(id);
+                shown["title"] = json!(title);
+                shown["agent"] = json!(card.label);
+                shown["session"] = json!(permission_remember_key(detail).map(|key| l.t(key)));
+                Some(shown)
+            }
             CardKind::Question { questions } => Some(json!({
                 "state": "question",
                 "id": id,
@@ -839,6 +845,7 @@ impl TanacodeApp {
             Member::User,
             NewPost {
                 text: request.text.clone(),
+                parts: request.parts(),
                 parent: root.map(str::to_owned),
                 images: PostImages::Saved(placed.names),
                 quote: request.quote.clone(),
@@ -977,13 +984,37 @@ impl TanacodeApp {
                     refused(self.l.t("save_failed"))
                 }
             }
-            PostDeed::Permission { id, reply } => {
+            PostDeed::CardText { id } => {
                 let Some(card) = self.waiting_card(index, post, id) else {
                     return gone();
                 };
-                let crate::card::CardKind::Permission { detail, .. } = &card.kind else {
+                let crate::card::CardKind::Permission {
+                    description,
+                    detail,
+                    ..
+                } = &card.kind
+                else {
                     return gone();
                 };
+                PhonePermission::of(description.as_deref(), detail)
+                    .whole()
+                    .unwrap_or_else(gone)
+            }
+            PostDeed::Permission { id, reply, whole } => {
+                let Some(card) = self.waiting_card(index, post, id) else {
+                    return gone();
+                };
+                let crate::card::CardKind::Permission {
+                    description,
+                    detail,
+                    ..
+                } = &card.kind
+                else {
+                    return gone();
+                };
+                if !PhonePermission::of(description.as_deref(), detail).accepts(reply, *whole) {
+                    return refused(self.l.t("remote_app_permission_unread"));
+                }
                 let Some(answer) = phone_permission(detail, reply) else {
                     return gone();
                 };
@@ -1078,6 +1109,49 @@ pub(super) fn phone_questions(questions: &[question::Question]) -> Value {
             })
         })
         .collect()
+}
+
+/// スマホに出す確認の、切っていない説明と中身。会話の確認と投稿のカードで同じ物を使います。
+pub(super) struct PhonePermission {
+    description: Option<String>,
+    body: String,
+}
+
+impl PhonePermission {
+    pub(super) fn of(description: Option<&str>, detail: &PermissionDetail) -> Self {
+        Self {
+            description: description.map(str::to_owned),
+            body: permission_plain(detail),
+        }
+    }
+
+    fn chars(&self) -> usize {
+        let description = self.description.as_deref().unwrap_or_default();
+        description.chars().count().max(self.body.chars().count())
+    }
+
+    /// カードに出す形。長ければ切り、`cut` を真にします。`too_long` は、全文も送らないことを表します。
+    pub(super) fn card(&self) -> Value {
+        json!({
+            "description": self.description.as_deref().map(ra::clip),
+            "body": ra::clip(&self.body),
+            "cut": self.chars() > ra::MAX_TEXT,
+            "too_long": self.chars() > ra::MAX_WHOLE_PERMISSION,
+        })
+    }
+
+    /// 全文（長すぎれば `None`）。
+    pub(super) fn whole(&self) -> Option<Value> {
+        (self.chars() <= ra::MAX_WHOLE_PERMISSION)
+            .then(|| json!({ "state": "text", "description": self.description, "body": self.body }))
+    }
+
+    /// この回答を受けてよいか。切って出した確認への許可は、全文を画面に出してからだけ受けます（`whole`）。
+    pub(super) fn accepts(&self, reply: &ra::PermissionReply, whole: bool) -> bool {
+        matches!(reply, ra::PermissionReply::Deny(_))
+            || self.chars() <= ra::MAX_TEXT
+            || (whole && self.chars() <= ra::MAX_WHOLE_PERMISSION)
+    }
 }
 
 /// スマホの確認への答えを、Mac の答えにします（「今後は聞かない」を出していない確認への、その答えは受けない）。

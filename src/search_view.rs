@@ -305,6 +305,12 @@ impl QuickOpen {
         self.root = Some(root.to_path_buf());
     }
 
+    /// ファイルを並べているフォルダ。
+    #[cfg(test)]
+    pub(crate) fn root(&self) -> Option<&Path> {
+        self.root.as_deref()
+    }
+
     /// 選んだファイルの絶対パスを返します。
     pub(crate) fn show(&mut self, ctx: &egui::Context, texts: &Texts) -> Option<PathBuf> {
         if !self.open {

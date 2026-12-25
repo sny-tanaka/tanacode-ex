@@ -5,6 +5,7 @@
 
 use crate::judge::{InsertedText, Task, TaskSource, TextPart, UserText};
 use crate::jump_latest::JumpToLatest;
+use crate::remote_push::Waiting;
 use crate::review::ReviewComment;
 use crate::scheduled::By;
 use crate::virtual_rows::{self, VirtualRows};
@@ -1341,8 +1342,18 @@ struct MentionNotice {
     text: String,
     /// スタンプなら、付いた投稿の ID（同じ投稿・同じ付け手のスタンプを 1 つにまとめる）。
     post: Option<String>,
+    /// 確認待ちなら、待っている物。
+    waits: Option<Waiting>,
     /// 届いた時刻（UNIX 秒）。
     at: u64,
+}
+
+/// 人に頼む投稿（`post_card`）が、何の回答を待つか。
+enum Asked {
+    /// 投稿に付けるカード。
+    Card(crate::card::Card),
+    /// 会話で待っている物（投稿にはカードを付けない）。
+    Open(Waiting),
 }
 
 /// エージェントがメンションに使う、人の名前。
@@ -12388,14 +12399,26 @@ impl TanacodeApp {
 
     /// エージェントとチャンネルの知らせを、OS の通知と、スマホへのプッシュ通知で出します（同じ文。tanacode と同じ）。
     /// 遠隔操作の知らせ（ログインなど）は、スマホへは送らないので `os_notify` だけを使います。
-    fn notify_out(&mut self, subtitle: String, body: String, target: NoticeTarget) {
-        self.push_notify(&subtitle, &body, &target);
+    fn notify_out(
+        &mut self,
+        subtitle: String,
+        body: String,
+        target: NoticeTarget,
+        waits: Option<Waiting>,
+    ) {
+        self.push_notify(&subtitle, &body, &target, waits);
         self.os_notify(subtitle, body, target);
     }
 
     /// スマホへのプッシュ通知の知らせを、送る係へ渡します（送るのを待たない。詰まっていたら捨てる）。
     /// 通知を切っていれば送らず、取り込み中は送らず、離席は送ります（`UserStatus::pushes`）。
-    fn push_notify(&mut self, title: &str, body: &str, target: &NoticeTarget) {
+    fn push_notify(
+        &mut self,
+        title: &str,
+        body: &str,
+        target: &NoticeTarget,
+        waits: Option<Waiting>,
+    ) {
         if !self.settings.notifications || !self.presence.status().pushes() {
             return;
         }
@@ -12407,11 +12430,78 @@ impl TanacodeApp {
             }
             NoticeTarget::Remote => return,
         };
-        let notice = crate::remote_push::Notice {
+        self.send_push(crate::remote_push::Notice {
             agent,
             title: title.to_owned(),
             body: body.to_owned(),
+            waits,
+            only: None,
+        });
+    }
+
+    /// 知らせた物の回答を、まだ待っているか。
+    fn still_waits(&self, waits: &Waiting) -> bool {
+        let agent = |key: &str| {
+            self.agents
+                .iter()
+                .find(|agent| agent.key == key && !agent.archived)
         };
+        match waits {
+            Waiting::Card(id) => self
+                .channels
+                .iter()
+                .filter(|channel| !channel.archived)
+                .filter_map(|channel| channel.find(id))
+                .any(|post| post.card.as_ref().is_some_and(|card| card.waiting())),
+            Waiting::Permission { agent: key, id } => agent(key)
+                .and_then(|agent| agent.pending_permission.as_ref())
+                .is_some_and(|pending| remote_permission_id(pending) == *id),
+            Waiting::Question { agent: key, id } => agent(key)
+                .and_then(|agent| agent.pending_question.as_ref())
+                .is_some_and(|pending| remote_question_id(&pending.request) == *id),
+            Waiting::Elicitation { agent: key, id } => agent(key)
+                .and_then(|agent| agent.pending_elicitation.as_ref())
+                .is_some_and(|pending| phone_asks::elicitation_id(&pending.request) == *id),
+            Waiting::Browser { agent: key, id } => {
+                agent(key).is_some_and(|agent| agent.browser_ask == Some(*id))
+            }
+        }
+    }
+
+    /// 回答待ちの知らせが、見ているはずのスマホに届いていなかった。まだ待っていれば、その端末へ送ります。送らない条件は、
+    /// はじめに知らせるとき（`notify_agent`・`push_notice`・`push_notify`）と同じです。
+    fn push_missed(&mut self, notice: crate::remote_push::Notice) {
+        let target = match crate::remote_app::PhonePlace::parse(&notice.agent) {
+            Some(crate::remote_app::PhonePlace::Channel(channel)) => {
+                NoticeTarget::Place(channel, None)
+            }
+            Some(crate::remote_app::PhonePlace::Thread { channel, root }) => {
+                NoticeTarget::Place(channel, Some(root))
+            }
+            Some(_) => return,
+            None => NoticeTarget::Agent(notice.agent.clone()),
+        };
+        let seen_on_mac = self.window_focused
+            && match &target {
+                NoticeTarget::Agent(key) => {
+                    matches!(self.view, View::Agent(index) if self.agents[index].key == *key)
+                }
+                _ => true,
+            };
+        if seen_on_mac
+            || !self.settings.notifications
+            || !self.presence.status().pushes()
+            || !notice
+                .waits
+                .as_ref()
+                .is_some_and(|waits| self.still_waits(waits))
+        {
+            return;
+        }
+        self.send_push(notice);
+    }
+
+    fn send_push(&mut self, notice: crate::remote_push::Notice) {
         #[cfg(test)]
         self.push_notices.push(notice.clone());
         let Some(sender) = &self.push_sender else {
@@ -12466,9 +12556,13 @@ impl TanacodeApp {
                     truncate_chars(first_line(&ask.message), 200)
                 );
                 let origin = self.agents[index].origin_post.clone();
-                match self.post_card(index, origin, &body, None) {
+                let waits = Waiting::Browser {
+                    agent: self.agents[index].key.clone(),
+                    id: ask.id,
+                };
+                match self.post_card(index, origin, &body, Asked::Open(waits.clone())) {
                     Some((card, _)) => self.agents[index].browser_post = Some((ask.id, card)),
-                    None => self.notify_ask(index, body),
+                    None => self.notify_ask(index, body, Some(waits)),
                 }
             }
         }
@@ -12477,7 +12571,7 @@ impl TanacodeApp {
     /// エージェントの出来事（ターンの終わり・許可の確認・質問）を OS の通知で知らせます。
     /// その会話を前に出して見ているときは出しません。
     /// 知らせたら真を返します。
-    fn notify_agent(&mut self, index: usize, body: String) -> bool {
+    fn notify_agent(&mut self, index: usize, body: String, waits: Option<Waiting>) -> bool {
         if self.window_focused && self.view == View::Agent(index) {
             return false;
         }
@@ -12488,20 +12582,19 @@ impl TanacodeApp {
             .map(|title| format!("@{} · {title}", agent.name))
             .unwrap_or_else(|| format!("@{}", agent.name));
         let target = NoticeTarget::Agent(agent.key.clone());
-        self.notify_out(subtitle, body, target);
+        self.notify_out(subtitle, body, target, waits);
         true
     }
 
     /// 会話のカードで人に頼んだことを知らせ、知らせたことを覚えます（`turn_ended` が、同じターンの終わりを重ねて
     /// 知らせないため）。
-    fn notify_ask(&mut self, index: usize, body: String) {
-        if self.notify_agent(index, body) {
+    fn notify_ask(&mut self, index: usize, body: String, waits: Option<Waiting>) {
+        if self.notify_agent(index, body, waits) {
             self.agents[index].asked_human = true;
         }
     }
 
     /// 人へのメンションに、未読の印と知らせを付けます。その場所を見ているときは付けません。
-    /// 確認待ちのカードは `NotificationKind::Await` で知らせます。
     fn notify_user(
         &mut self,
         index: usize,
@@ -12659,6 +12752,7 @@ impl TanacodeApp {
             from: from.clone(),
             text: truncate_chars(first_line(text), NOTICE_TEXT_CHARS),
             post: None,
+            waits: None,
             at: store::now_secs(),
         }
     }
@@ -12681,7 +12775,7 @@ impl TanacodeApp {
         if !self.window_focused && !stamp {
             let body = format!("{}: {}", self.member_name(&notice.from), notice.text);
             let target = NoticeTarget::Place(notice.channel.clone(), notice.root.clone());
-            self.notify_out(notice.place.clone(), body, target);
+            self.notify_out(notice.place.clone(), body, target, notice.waits.clone());
         }
         self.notices.insert(0, notice);
         while self.notices.len() > MAX_NOTICES {
@@ -12931,7 +13025,7 @@ impl TanacodeApp {
             let end = limit.unwrap_or(channel::WorkEnd::Failed { at: now });
             let body = report.unwrap_or_else(|| self.l.t("notify_failed"));
             if !self.fail_in_thread(index, end) {
-                self.notify_agent(index, body);
+                self.notify_agent(index, body, None);
             }
             return;
         }
@@ -12945,7 +13039,7 @@ impl TanacodeApp {
         let waits_login = !agent.login_cards.is_empty() || !agent.secret_cards.is_empty();
         if agent.asked_login && waits_login && !agent.mentioned_user && !agent.ends_for_user() {
             let body = self.await_summary(&self.agents[index]);
-            self.notify_agent(index, body);
+            self.notify_agent(index, body, None);
             return;
         }
         // このターンで答えを頼む通知を出し、まだ答えを待っているなら、続けて「完了しました」と出さない。
@@ -12953,13 +13047,13 @@ impl TanacodeApp {
             return;
         }
         if let Some(report) = report {
-            self.notify_agent(index, report);
+            self.notify_agent(index, report, None);
             return;
         }
         // エージェントが自分で入れた予約を待つなら、まだ終わっていない。
         self.refresh_schedule_cache();
         if self.settings.plain_notices && !self.scheduled_ahead(index, &[By::Agent]) {
-            self.notify_agent(index, self.l.t("notify_finished"));
+            self.notify_agent(index, self.l.t("notify_finished"), None);
         }
     }
 
@@ -13531,7 +13625,7 @@ impl TanacodeApp {
         index: usize,
         origin: Option<(String, String)>,
         body: &str,
-        card: Option<crate::card::Card>,
+        asked: Asked,
     ) -> Option<(CardPost, String)> {
         let (channel, post) = origin?;
         let target = self.channels.iter().position(|c| c.id == channel)?;
@@ -13542,25 +13636,26 @@ impl TanacodeApp {
         let author = Member::Agent(key);
         let mentions = vec![Member::User];
         let from = author.clone();
-        let id = match card {
-            Some(card) => self.channels[target].post_card(
-                author,
-                text.clone(),
-                Some(root.clone()),
-                mentions,
-                card,
-            ),
-            None => self.channels[target].post(author, text.clone(), Some(root.clone()), mentions),
+        let parent = Some(root.clone());
+        let (id, waits) = match asked {
+            Asked::Card(card) => {
+                let id = self.channels[target].post_card(author, text, parent, mentions, card);
+                (id.clone(), Waiting::Card(id))
+            }
+            Asked::Open(waits) => {
+                let id = self.channels[target].post(author, text, parent, mentions);
+                (id, waits)
+            }
         };
         self.save_channel(target);
         let place = self.place_of(target, Some(&root));
-        self.notify_user(
-            target,
-            (Some(root.clone()), place),
-            &from,
-            body,
-            status_ui::NotificationKind::Await,
-        );
+        if !self.viewing_place(target, Some(&root)) {
+            let kind = status_ui::NotificationKind::Await;
+            let mut notice =
+                self.new_notice(target, (Some(root.clone()), place), &from, body, kind);
+            notice.waits = Some(waits);
+            self.push_notice(notice);
+        }
         Some((CardPost { channel, root }, id))
     }
 
@@ -13635,7 +13730,7 @@ impl TanacodeApp {
                 },
                 answered: None,
             };
-            self.post_card(index, origin, &text, Some(card));
+            self.post_card(index, origin, &text, Asked::Card(card));
         }
         let _ = answer.send(PermissionAnswer::Pending);
         None
@@ -13680,7 +13775,7 @@ impl TanacodeApp {
             kind: crate::card::CardKind::Question { questions },
             answered: None,
         };
-        self.post_card(index, origin, &text, Some(card));
+        self.post_card(index, origin, &text, Asked::Card(card));
         let _ = answer.send(question::Reply::Pending);
         None
     }
@@ -15946,7 +16041,14 @@ impl TanacodeApp {
                         );
                         let body = self.l.t("notify_permission").replace("{detail}", &detail);
                         if self.agents[index].offer_permission(request, &self.l) {
-                            self.notify_ask(index, body);
+                            let agent = &self.agents[index];
+                            let waits = agent.pending_permission.as_ref().map(|pending| {
+                                Waiting::Permission {
+                                    agent: agent.key.clone(),
+                                    id: remote_permission_id(pending),
+                                }
+                            });
+                            self.notify_ask(index, body, waits);
                         }
                         continue;
                     }
@@ -16034,7 +16136,16 @@ impl TanacodeApp {
                             continue;
                         };
                         if self.agents[index].offer_question(request, &self.l) {
-                            self.notify_ask(index, self.l.t("notify_question"));
+                            let agent = &self.agents[index];
+                            let waits =
+                                agent
+                                    .pending_question
+                                    .as_ref()
+                                    .map(|pending| Waiting::Question {
+                                        agent: agent.key.clone(),
+                                        id: remote_question_id(&pending.request),
+                                    });
+                            self.notify_ask(index, self.l.t("notify_question"), waits);
                         }
                         continue;
                     }
@@ -16082,11 +16193,20 @@ impl TanacodeApp {
                         .unwrap_or_default();
                     let origin = agent.origin_post.clone();
                     let text = format!("{}: {message}", self.l.t("card_elicitation"));
-                    let card = self
-                        .post_card(index, origin, &text, None)
-                        .map(|(card, _)| card);
+                    let waits =
+                        agent
+                            .pending_elicitation
+                            .as_ref()
+                            .map(|pending| Waiting::Elicitation {
+                                agent: agent.key.clone(),
+                                id: phone_asks::elicitation_id(&pending.request),
+                            });
+                    let card = waits.clone().and_then(|waits| {
+                        self.post_card(index, origin, &text, Asked::Open(waits))
+                            .map(|(card, _)| card)
+                    });
                     if card.is_none() {
-                        self.notify_ask(index, body);
+                        self.notify_ask(index, body, waits);
                     }
                     self.agents[index].elicitation_post = card;
                 }
@@ -25926,6 +26046,7 @@ impl TanacodeApp {
                 .position(|agent| agent.key == key && !agent.archived)
         };
         match command {
+            Command::Missed(notice) => self.push_missed(notice),
             Command::Send(request) => {
                 let index = find(&self.agents, &request.agent);
                 self.answer_phone_request(index, &request, now);
@@ -25961,7 +26082,10 @@ impl TanacodeApp {
                 self.answer_ask_request(&crate::remote_app::AskRequest {
                     agent,
                     id,
-                    deed: crate::remote_app::AskDeed::Permission(reply),
+                    deed: crate::remote_app::AskDeed::Permission {
+                        reply,
+                        whole: false,
+                    },
                     answer: crate::remote_app::Answer::default(),
                 });
             }
@@ -26280,6 +26404,7 @@ impl TanacodeApp {
                         path: path.display().to_string(),
                         name: crate::post_file::file_name(path),
                         note: String::new(),
+                        video: crate::remote_media::named_like_video(path),
                     })
                     .collect();
                 ra::files_item(
@@ -26340,14 +26465,16 @@ impl TanacodeApp {
         }
         items.reverse();
         let permission = agent.pending_permission.as_ref().map(|request| {
-            json!({
-                "id": remote_permission_id(request),
-                "title": l.t(permission_title_key(&request.detail)),
-                "agent": request.agent,
-                "description": request.description.as_deref().map(ra::clip),
-                "body": ra::clip(&permission_plain(&request.detail)),
-                "session": permission_remember_key(&request.detail).map(|key| l.t(key)),
-            })
+            let mut card = phone_channels::PhonePermission::of(
+                request.description.as_deref(),
+                &request.detail,
+            )
+            .card();
+            card["id"] = json!(remote_permission_id(request));
+            card["title"] = json!(l.t(permission_title_key(&request.detail)));
+            card["agent"] = json!(request.agent);
+            card["session"] = json!(permission_remember_key(&request.detail).map(|key| l.t(key)));
+            card
         });
         let question = agent.pending_question.as_ref().map(|pending| {
             json!({
@@ -40487,8 +40614,13 @@ mod tests {
                 app.agents[1].origin_post = Some(at.clone());
                 assert!(app.fail_in_thread(1, end));
             }
-            app.post_card(1, Some(at.clone()), "確認してください", None)
-                .unwrap();
+            app.post_card(
+                1,
+                Some(at.clone()),
+                "確認してください",
+                Asked::Open(Waiting::Card(String::new())),
+            )
+            .unwrap();
         };
         notify(&mut app);
         assert!(app.notices.is_empty() && app.os_notices.is_empty());
@@ -41639,6 +41771,108 @@ mod tests {
         assert!(app.agents[0].pending_question.is_some());
         assert_eq!(phone_ask(&mut app, reply("Safe"))["state"], "done");
         assert!(app.agents[0].pending_question.is_none());
+    }
+
+    #[test]
+    fn スマホの長い確認は_全文を出してからでないと許可できない() {
+        use crate::remote_app::{Command, MAX_TEXT, MAX_WHOLE_PERMISSION, PermissionReply};
+        use serde_json::json;
+        let dir = workspace();
+        let mut app = empty_app(false, dir.path());
+        let link = app.remote_app.link();
+        app.agent_mut().busy = true;
+        let key = app.agents[0].key.clone();
+        phone_opens(&app, &key);
+        let ask = |app: &mut TanacodeApp, command: String, at: f64| {
+            let (answer, answered) = oneshot::channel();
+            app.agent()
+                .tx
+                .send(UiEvent::Permission(PermissionRequest {
+                    agent: "Claude Code".to_owned(),
+                    description: None,
+                    detail: PermissionDetail::Command {
+                        command,
+                        timeout_secs: 60,
+                        background: false,
+                    },
+                    route: crate::delegation::Route::AskMaster(crate::delegation::Risk::NoWorktree),
+                    skill_call: None,
+                    master_note: None,
+                    answer,
+                }))
+                .unwrap();
+            app.handle_events(at);
+            (
+                remote_conversation_json(app, &key)["permission"].clone(),
+                answered,
+            )
+        };
+        let call = |kind: &str, card: &serde_json::Value, more: serde_json::Value| {
+            let mut message = more;
+            message["kind"] = json!(kind);
+            message["agent"] = json!(key);
+            message["card"] = card["id"].clone();
+            message
+        };
+        let long = format!("echo {}; rm -rf ./dist", "長".repeat(MAX_TEXT));
+        let (card, mut answered) = ask(&mut app, long.clone(), 0.0);
+        assert_eq!(card["cut"], true);
+        assert!(!card["body"].as_str().unwrap().contains("rm -rf"));
+        // 全文を出していない許可は受けず、カードを残す。以前のバージョンの画面からの許可も同じ
+        for reply in ["allow", "session"] {
+            let refused = phone_ask(
+                &mut app,
+                call("ask_permission", &card, json!({ "reply": reply })),
+            );
+            assert_eq!(refused["state"], "refused");
+        }
+        link.commands
+            .send(Command::Permission {
+                agent: key.clone(),
+                id: card["id"].as_str().unwrap().to_owned(),
+                reply: PermissionReply::Allow,
+            })
+            .unwrap();
+        app.handle_events(1.0);
+        assert!(app.agents[0].pending_permission.is_some());
+        // 全文をもらえば許可できる
+        let whole = phone_ask(&mut app, call("ask_text", &card, json!({})));
+        assert_eq!(whole["body"], long.as_str());
+        let allow = json!({ "reply": "allow", "whole": true });
+        assert_eq!(
+            phone_ask(&mut app, call("ask_permission", &card, allow.clone()))["state"],
+            "done"
+        );
+        app.handle_events(2.0);
+        assert!(answered.try_recv().is_ok());
+        // 長すぎて送らない確認は、許可を受けない。拒否はできる
+        let (card, _answered) = ask(&mut app, "長".repeat(MAX_WHOLE_PERMISSION + 1), 3.0);
+        assert_eq!(card["too_long"], true);
+        assert_eq!(
+            phone_ask(&mut app, call("ask_text", &card, json!({})))["state"],
+            "gone"
+        );
+        assert_eq!(
+            phone_ask(&mut app, call("ask_permission", &card, allow))["state"],
+            "refused"
+        );
+        assert_eq!(
+            phone_ask(
+                &mut app,
+                call("ask_permission", &card, json!({ "reply": "deny" }))
+            )["state"],
+            "done"
+        );
+        // 短い確認は、これまでどおり
+        let (card, _answered) = ask(&mut app, "git push".to_owned(), 5.0);
+        assert_eq!(card["cut"], false);
+        assert_eq!(
+            phone_ask(
+                &mut app,
+                call("ask_permission", &card, json!({ "reply": "allow" }))
+            )["state"],
+            "done"
+        );
     }
 
     /// スマホからの、投稿への操作 1 つ。返事を返します。
@@ -53420,7 +53654,7 @@ mod tests {
         assert_eq!(app.push_notices.len(), 2);
         // 遠隔操作の知らせ（ログインなど）は、スマホへは送らない
         app.settings.notifications = true;
-        app.push_notify("t", "b", &NoticeTarget::Remote);
+        app.push_notify("t", "b", &NoticeTarget::Remote, None);
         assert_eq!(app.push_notices.len(), 2);
         // Mac でその会話を前に出して見ているときは、Mac の通知と同じく送らない
         app.window_focused = true;
@@ -53434,11 +53668,139 @@ mod tests {
             "#general".to_owned(),
             "you: 見て".to_owned(),
             NoticeTarget::Place(channel, None),
+            None,
         );
         assert_eq!(app.push_notices.len(), 3);
         assert_eq!(app.push_notices[2].agent, place);
         assert_eq!(app.push_notices[2].title, "#general");
         assert_eq!(app.push_notices[2].body, "you: 見て");
+    }
+
+    #[test]
+    fn 届いていなかった回答待ちの知らせは_まだ待っていて_知らせる条件を満たすときだけ送る() {
+        let dir = workspace();
+        let mut app = empty_app(false, dir.path());
+        app.window_focused = false;
+        app.agent_mut().busy = true;
+        let key = app.agents[0].key.clone();
+        let (answer, _answered) = oneshot::channel();
+        app.agent()
+            .tx
+            .send(UiEvent::Permission(PermissionRequest {
+                agent: "Claude Code".to_owned(),
+                description: None,
+                detail: PermissionDetail::Command {
+                    command: "git push".to_owned(),
+                    timeout_secs: 60,
+                    background: false,
+                },
+                route: crate::delegation::Route::AskMaster(crate::delegation::Risk::NoWorktree),
+                skill_call: None,
+                master_note: None,
+                answer,
+            }))
+            .unwrap();
+        app.handle_events(0.0);
+        // はじめの知らせは、回答待ちとして送る
+        let first = app.push_notices.last().unwrap().clone();
+        assert!(matches!(first.waits, Some(Waiting::Permission { .. })));
+        assert_eq!(first.agent, key);
+        let missed = crate::remote_push::Notice {
+            only: Some("phone".to_owned()),
+            ..first
+        };
+        let mut sent = |change: &dyn Fn(&mut TanacodeApp)| {
+            change(&mut app);
+            let before = app.push_notices.len();
+            app.apply_remote_command(crate::remote_app::Command::Missed(missed.clone()), 1.0);
+            assert!(
+                app.push_notices[before..]
+                    .iter()
+                    .all(|notice| *notice == missed)
+            );
+            app.push_notices.len() - before
+        };
+        assert_eq!(sent(&|_| {}), 1);
+        assert_eq!(sent(&|app| app.presence.set(UserStatus::Busy, None)), 0);
+        assert_eq!(sent(&|app| app.presence.set(UserStatus::Away, None)), 1);
+        assert_eq!(sent(&|app| app.settings.notifications = false), 0);
+        assert_eq!(
+            sent(&|app| {
+                app.settings.notifications = true;
+                app.window_focused = true;
+                app.view = View::Agent(0);
+            }),
+            0,
+            "Mac でその会話を見ている"
+        );
+        assert_eq!(
+            sent(&|app| {
+                app.window_focused = false;
+                app.agents[0].pending_permission = None;
+            }),
+            0,
+            "もう答えた"
+        );
+    }
+
+    #[test]
+    fn 届いていなかった知らせは_同じ会話で別の確認が待っていても送らない() {
+        let dir = workspace();
+        let mut app = empty_app(false, dir.path());
+        app.window_focused = false;
+        app.agent_mut().busy = true;
+        let ask = |app: &mut TanacodeApp, command: &str, at: f64| {
+            let (answer, _answered) = oneshot::channel();
+            app.agent()
+                .tx
+                .send(UiEvent::Permission(PermissionRequest {
+                    agent: "Claude Code".to_owned(),
+                    description: None,
+                    detail: PermissionDetail::Command {
+                        command: command.to_owned(),
+                        timeout_secs: 60,
+                        background: false,
+                    },
+                    route: crate::delegation::Route::AskMaster(crate::delegation::Risk::NoWorktree),
+                    skill_call: None,
+                    master_note: None,
+                    answer,
+                }))
+                .unwrap();
+            app.handle_events(at);
+            app.push_notices.last().unwrap().clone()
+        };
+        let missed = |app: &mut TanacodeApp, notice: &crate::remote_push::Notice| {
+            let before = app.push_notices.len();
+            let command = crate::remote_app::Command::Missed(notice.clone());
+            app.apply_remote_command(command, 5.0);
+            app.push_notices.len() - before
+        };
+        let first = ask(&mut app, "git push", 0.0);
+        app.agents[0].pending_permission = None;
+        let second = ask(&mut app, "git status", 1.0);
+        assert!(second.body.contains("git status"));
+        assert_eq!(missed(&mut app, &first), 0, "もう答えた確認");
+        assert_eq!(missed(&mut app, &second), 1);
+        // 投稿のカードも、同じスレッドの別のカードとは区別する
+        let origin = |app: &mut TanacodeApp| {
+            let root = app.channels[0].post(Member::User, "頼む".to_owned(), None, vec![]);
+            Some((app.channels[0].id.clone(), root))
+        };
+        let at = origin(&mut app);
+        let browser = |id| Waiting::Browser {
+            agent: app.agents[0].key.clone(),
+            id,
+        };
+        let (old, now) = (browser(1), browser(2));
+        app.post_card(0, at.clone(), "一つ目", Asked::Open(old));
+        let old = app.push_notices.last().unwrap().clone();
+        app.post_card(0, at, "二つ目", Asked::Open(now));
+        let now = app.push_notices.last().unwrap().clone();
+        app.agents[0].browser_ask = Some(2);
+        assert_eq!(old.agent, now.agent, "同じスレッド");
+        assert_eq!(missed(&mut app, &old), 0);
+        assert_eq!(missed(&mut app, &now), 1);
     }
 
     #[test]
@@ -61028,7 +61390,7 @@ mod tests {
                 0,
                 Some((channel.clone(), root.clone())),
                 "確かめてください",
-                None
+                Asked::Open(Waiting::Card(String::new()))
             )
             .is_some()
         );
@@ -61051,8 +61413,13 @@ mod tests {
         }
         assert_eq!(app.notices.len(), MAX_NOTICES);
         assert!(
-            app.post_card(0, Some((channel, root)), "もう一つ", None)
-                .is_some()
+            app.post_card(
+                0,
+                Some((channel, root)),
+                "もう一つ",
+                Asked::Open(Waiting::Card(String::new()))
+            )
+            .is_some()
         );
         let kinds: Vec<_> = app.notices.iter().map(|notice| notice.kind).collect();
         assert_eq!(
@@ -61072,8 +61439,13 @@ mod tests {
                 app.channels[0].posts[0].id.clone(),
             );
             assert!(
-                app.post_card(0, Some((channel, root)), text, None)
-                    .is_some()
+                app.post_card(
+                    0,
+                    Some((channel, root)),
+                    text,
+                    Asked::Open(Waiting::Card(String::new()))
+                )
+                .is_some()
             );
         }
         assert!(

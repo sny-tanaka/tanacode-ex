@@ -202,17 +202,21 @@ Switch screens with the tabs at the bottom of the phone.
 
 In channels and threads you can post, reply, mention, attach images and files, and answer confirmation and question cards. Touch and hold a post to add a stamp, reply in a thread, quote it, copy it, save it for later or set a reminder; on your own posts you can also edit and delete. In a conversation with an agent, touch and hold a message or a reply to quote it, copy it or select text. Replies are shown with their headings, lists, tables and diagrams, and return to the original text while you select from them. Replies and posts that are not in Japanese can be translated into Japanese when the app is set to Japanese (translation runs on the Mac). Scroll up to load earlier messages.
 
+Tap an image to open it full screen. Pinch or double-tap to zoom, swipe sideways for the other images in the same post, and pull down to close. Images and PDFs opened in Files and mermaid diagrams zoom the same way.
+
+Tap a video (MP4, MOV or WebM) to play it. Nothing is loaded until you play it. If your device doesn't support the format, use Save to download the file. You are signed out after 30 minutes without any action, even while a video is playing.
+
 In the message box for an agent, type `/` for commands and `@` for files. The to-do progress and running tasks appear above the message box, where you can stop commands.
 
 Use the clock button in the message box to schedule a post or a message to an agent. Scheduled items are listed above the message box, where you can send them now, change the time or cancel them. A cancelled item goes back into the message box. The Mac must be running for it to be sent.
 
 Touch and hold a post that has replies to name its thread. Tap a mention in a post to open the conversation with that agent, or tap the path of a file in the working folder to open it. You can narrow the inbox to unread items.
 
-Unsent text is kept on the phone and can be opened from Drafts in the channel list. Drafts are not shared with the Mac, and logging out deletes them.
+Unsent text is kept on the phone and can be opened from Drafts in the channel list. Drafts are not shared with the Mac. Unsaved file edits and commit messages are also kept on the phone, so you can continue when you open the same screen. Logging out deletes all of them. It also stops notifications to that phone. To get them again after you log in, press the bell button again.
 
-When you deny a confirmation, you can say why. You can also answer requests to act in the browser and questions from MCP servers. Signing in to an MCP server, entering keys, and opening a page that a question needs are done on the Mac.
+When you deny a confirmation, you can say why. You can't allow a long command until its full text has loaded; allow it on the Mac if it is too long to show on the phone. You can also answer requests to act in the browser and questions from MCP servers. Signing in to an MCP server, entering keys, and opening a page that a question needs are done on the Mac.
 
-From the top right of a channel, a thread or a conversation with an agent, you can open the terminal, files, changes and browser (what does not fit is under "…"). In a channel you see the terminals open for that channel on the Mac, and you can open, type in and close them.
+From the top right of a channel, a thread or a conversation with an agent, you can open the terminal, files, changes and browser (what does not fit is under "…"). In a channel you see the terminals open for that channel on the Mac, and you can open them, type in them and end them. "End terminal" asks first, and also stops the running processes.
 
 Tap a channel's title to see its members. From Add agents there, choose an agent definition to add an agent to the channel.
 

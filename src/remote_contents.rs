@@ -616,6 +616,9 @@ fn read_file(path: &Path) -> Result<Done, Failure> {
     } else if meta.len() <= pdf_view::MAX_PDF_BYTES && pdf_view::is_pdf(path) {
         // 中身は送らず、ページごとに絵を頼んでもらう（`pdf_page`）。
         json!({ "kind": "pdf", "size": meta.len() })
+    } else if let Some(video) = crate::remote_media::Video::look(path) {
+        // 中身は送らず、再生するときに頼んでもらう（`media_open`）。
+        json!({ "kind": "video", "note": video.note() })
     } else if meta.len() > editor::MAX_FILE_BYTES {
         json!({ "kind": "too_large", "size": meta.len() })
     } else {

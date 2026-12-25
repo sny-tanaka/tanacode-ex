@@ -250,6 +250,8 @@ pub(crate) enum Refusal {
     BadSignature,
     UnknownChallenge,
     UnknownDevice,
+    /// 端末の登録を読めなかった（登録が無いとは限らない）。
+    Unreadable,
     UnknownSession,
     /// 続けて失敗したので待たせている（秒）。
     Wait(i64),
@@ -302,10 +304,14 @@ pub(crate) struct AuthState {
     challenge_key: hmac::Key,
     used_challenges: HashMap<String, i64>,
     sessions: HashMap<String, Session>,
+    /// 登録を解除した端末のセッション（Cookie の秘密のハッシュと期限）。その端末に、解除されたことを伝えるために残す。
+    removed: HashMap<[u8; 32], i64>,
     tickets: Vec<Ticket>,
     ticket_failures: HashMap<String, Vec<i64>>,
     login_failures: HashMap<String, (u32, i64)>,
     notices: Vec<Notice>,
+    /// セッションを捨てたことの知らせ（開いている動画を閉じる）。
+    dropped: tokio::sync::watch::Sender<()>,
     now: fn() -> i64,
 }
 
@@ -343,10 +349,12 @@ impl RemoteAuth {
             challenge_key: hmac::Key::new(hmac::HMAC_SHA256, &key),
             used_challenges: HashMap::new(),
             sessions: HashMap::new(),
+            removed: HashMap::new(),
             tickets: Vec::new(),
             ticket_failures: HashMap::new(),
             login_failures: HashMap::new(),
             notices: Vec::new(),
+            dropped: tokio::sync::watch::Sender::new(()),
             now,
         })))
     }
@@ -531,14 +539,35 @@ impl AuthState {
         let _ = self
             .conn
             .execute("DELETE FROM remote_devices WHERE id = ?1", [id]);
+        let now = self.now();
+        self.removed.retain(|_, until| *until > now);
+        self.removed.extend(
+            self.sessions
+                .values()
+                .filter(|session| session.device_id == id)
+                .map(|session| (session.token_hash, session.expires_at)),
+        );
         self.drop_sessions(|session| session.device_id == id);
         self.notify(Notice::DeviceRemoved(stored.device.name));
+    }
+
+    /// Cookie の秘密が、登録を解除した端末のものだったか。
+    pub(crate) fn was_removed(&self, token: &str) -> bool {
+        let hash = sha256(token.as_bytes());
+        self.removed
+            .get(&hash)
+            .is_some_and(|until| *until > self.now())
     }
 
     /// Mac の「切断」。セッションと券を全部捨てる（登録は残す）。
     pub(crate) fn disconnect_all(&mut self) {
         self.drop_sessions(|_| true);
         self.notify(Notice::DisconnectAll);
+    }
+
+    /// セッションを捨てると起きる知らせ。期限で切れたときは起きないので、待つ側が見直します。
+    pub(crate) fn dropped(&self) -> tokio::sync::watch::Receiver<()> {
+        self.dropped.subscribe()
     }
 
     fn drop_sessions(&mut self, which: impl Fn(&Session) -> bool) {
@@ -553,6 +582,7 @@ impl AuthState {
         }
         self.tickets
             .retain(|ticket| !dropped.contains(&ticket.session_id));
+        self.dropped.send_replace(());
     }
 
     /// 知らせることを取り出す（Mac の画面が毎回読む）。
@@ -768,8 +798,17 @@ impl AuthState {
         if !self.valid_challenge(proof.challenge, Purpose::Login) {
             return Err(Refusal::UnknownChallenge);
         }
-        let Some(stored) = self.stored_by(|s| s.credential_id == proof.credential_id) else {
-            return Err(Refusal::UnknownDevice);
+        let (devices, complete) = self.read_devices();
+        let found = devices
+            .into_iter()
+            .find(|s| s.credential_id == proof.credential_id);
+        let Some(stored) = found else {
+            // `UnknownDevice` を受けたスマホは書きかけを消すので、登録が無いと確かめられたときだけ返す
+            return Err(if complete {
+                Refusal::UnknownDevice
+            } else {
+                Refusal::Unreadable
+            });
         };
         let counter = verify_assertion(
             rp,
@@ -856,7 +895,10 @@ impl AuthState {
     /// ログアウト。
     pub(crate) fn logout(&mut self, token: &str) {
         if let Some(id) = self.session(token, false) {
+            // 端末にはログアウトしたあとも通知の内容が出るので、届けるのをやめる（端末の側の購読は、画面が解除する）
+            self.remove_push(&id);
             self.sessions.remove(&id);
+            self.dropped.send_replace(());
             self.tickets.retain(|ticket| ticket.session_id != id);
         }
     }
@@ -948,13 +990,18 @@ impl AuthState {
     }
 
     fn stored(&self) -> Vec<Stored> {
+        self.read_devices().0
+    }
+
+    /// 登録した端末と、全部を読めたか。読めない行があっても、ほかの端末は使えるように残りを返します。
+    fn read_devices(&self) -> (Vec<Stored>, bool) {
         let Ok(mut stmt) = self.conn.prepare(
             "SELECT id, name, created_at, last_used_at, credential_id, public_key, counter, binding_key
              FROM remote_devices ORDER BY created_at DESC, id",
         ) else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
-        stmt.query_map([], |row| {
+        let rows = stmt.query_map([], |row| {
             Ok(Stored {
                 device: Device {
                     id: row.get(0)?,
@@ -967,9 +1014,18 @@ impl AuthState {
                 counter: row.get(6)?,
                 binding_key: row.get(7)?,
             })
-        })
-        .map(|rows| rows.flatten().collect())
-        .unwrap_or_default()
+        });
+        let Ok(rows) = rows else {
+            return (Vec::new(), false);
+        };
+        let mut complete = true;
+        let devices = rows
+            .filter_map(|row| {
+                complete &= row.is_ok();
+                row.ok()
+            })
+            .collect();
+        (devices, complete)
     }
 
     fn stored_by(&self, which: impl Fn(&Stored) -> bool) -> Option<Stored> {
@@ -1939,6 +1995,48 @@ pub(crate) mod tests {
                 |row| row.get(0),
             )
             .unwrap()
+    }
+
+    #[test]
+    fn 端末の登録を読めないときは_登録が無いとは返さない() {
+        let auth = RemoteAuth::memory();
+        let rp = rp();
+        let mut phone = Phone::new();
+        phone.pair(&auth, &rp);
+        let run = |sql: &str| auth.lock().conn.execute(sql, []).unwrap();
+        // 表を読めない
+        run("ALTER TABLE remote_devices RENAME TO hidden");
+        assert_eq!(phone.login(&auth, &rp).err(), Some(Refusal::Unreadable));
+        run("ALTER TABLE hidden RENAME TO remote_devices");
+        assert!(phone.login(&auth, &rp).is_ok());
+        // その端末の行だけを読めない
+        run("UPDATE remote_devices SET public_key = 5");
+        assert_eq!(phone.login(&auth, &rp).err(), Some(Refusal::Unreadable));
+        // 登録が無いとわかった
+        run("DELETE FROM remote_devices");
+        assert_eq!(phone.login(&auth, &rp).err(), Some(Refusal::UnknownDevice));
+    }
+
+    #[test]
+    fn ログアウトすると_その端末へのプッシュ通知を止める() {
+        let auth = RemoteAuth::memory();
+        let rp = rp();
+        let mut phone = Phone::new();
+        phone.pair(&auth, &rp);
+        let subscribe = |phone: &mut Phone| {
+            let token = phone.login(&auth, &rp).unwrap().token;
+            let session = auth.lock().session(&token, false).unwrap();
+            let subscription = push_subscription("https://web.push.apple.com/a");
+            assert!(auth.lock().set_push(&session, &subscription));
+            token
+        };
+        let token = subscribe(&mut phone);
+        auth.lock().logout(&token);
+        assert!(auth.lock().push_subscriptions().is_empty());
+        // Mac からの切断とセッション切れでは止めない
+        subscribe(&mut phone);
+        auth.lock().disconnect_all();
+        assert_eq!(auth.lock().push_subscriptions().len(), 1);
     }
 
     #[test]

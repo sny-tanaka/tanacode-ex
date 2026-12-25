@@ -5746,6 +5746,7 @@ mod tests {
         let attached = |_: &str| attach::Shown {
             picture: true,
             info: None,
+            video: None,
         };
         let card = |_: &mut Ui, _: &Post| None;
         let tag = |_: &Member| AuthorTag::default();

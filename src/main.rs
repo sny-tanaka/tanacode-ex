@@ -105,6 +105,7 @@ mod remote_contents;
 mod remote_files;
 mod remote_folders;
 mod remote_git;
+mod remote_media;
 mod remote_push;
 mod remote_search;
 mod remote_server;

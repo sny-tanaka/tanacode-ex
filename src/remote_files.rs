@@ -106,7 +106,7 @@ pub(crate) fn run(
 }
 
 /// ファイルの中身が変わったかを見分ける印（実体・大きさ・更新時刻。入れ替えられた物も、書き足された物も変わる）。
-fn stamp(meta: &std::fs::Metadata) -> String {
+pub(crate) fn stamp(meta: &std::fs::Metadata) -> String {
     use std::os::unix::fs::MetadataExt as _;
     format!(
         "{}-{}-{}.{}",

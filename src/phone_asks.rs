@@ -106,11 +106,32 @@ impl TanacodeApp {
                 let pending = self.agents[index].pending_elicitation.take()?;
                 let _ = pending.request.answer.send(reply);
             }
-            AskDeed::Permission(reply) => {
+            AskDeed::PermissionText => {
+                let pending = self.agents[index].pending_permission.as_ref()?;
+                if remote_permission_id(pending) != request.id {
+                    return None;
+                }
+                return phone_channels::PhonePermission::of(
+                    pending.description.as_deref(),
+                    &pending.detail,
+                )
+                .whole();
+            }
+            AskDeed::Permission { reply, whole } => {
                 let target = &mut self.agents[index];
                 let pending = target.pending_permission.as_ref()?;
                 if remote_permission_id(pending) != request.id {
                     return None;
+                }
+                let shown = phone_channels::PhonePermission::of(
+                    pending.description.as_deref(),
+                    &pending.detail,
+                );
+                if !shown.accepts(reply, *whole) {
+                    return Some(json!({
+                        "state": "refused",
+                        "reason": self.l.t("remote_app_permission_unread"),
+                    }));
                 }
                 let answer = phone_channels::phone_permission(&pending.detail, reply)?;
                 target.answer_permission(answer);
@@ -142,7 +163,7 @@ impl TanacodeApp {
 }
 
 /// スマホで MCP サーバーの質問に答えるときの印。
-fn elicitation_id(request: &elicitation::ElicitationRequest) -> String {
+pub(super) fn elicitation_id(request: &elicitation::ElicitationRequest) -> String {
     ra::fingerprint(&[
         &request.server,
         &request.message,

@@ -4132,6 +4132,35 @@ pub(super) fn post_row(
             });
         }
     }
+    // Tab で行を選べるようにし、選んでいる間（帯のボタンに移っている間も）は帯を出す。
+    let row_id = egui::Id::unique("post_focus").with(view.spot(post));
+    let keyboard = if deleted {
+        false
+    } else {
+        let response = ui.interact(rect, row_id, Sense::focusable_noninteractive());
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::ListItem, true, format!("@{}", row.author))
+        });
+        if response.has_focus() {
+            ui.painter().rect_stroke(
+                rect,
+                tokens::R_SM,
+                Stroke::new(tokens::FOCUS_RING_WIDTH, tokens::FOCUS_RING),
+                egui::StrokeKind::Inside,
+            );
+            if row.thread.is_some()
+                && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+            {
+                action = Some(PostAction::OpenThread(post.id.clone()));
+            }
+        }
+        // キーを渡すフレームでも帯のボタンが受け取れるよう、直前の描画まで選んでいた行も含める。
+        let pass = ui.ctx().cumulative_pass_nr();
+        let kept = ui
+            .data(|data| data.get_temp::<u64>(row_id))
+            .is_some_and(|drawn| pass.saturating_sub(drawn) <= 1);
+        response.has_focus() || kept
+    };
     // 重なっているか: 帯の上なら帯の持ち主、そうでなければ行の上。メニューを開いている間も出し続ける。
     // スレッドの根は 2 つの列に並ぶので、どちらも列と組で覚える。
     // 覚えた帯は、直前のフレーム（か、このフレーム）に出していた物だけを使う（消えたあとの場所で、別の投稿を横取りしない）。
@@ -4147,13 +4176,13 @@ pub(super) fn post_row(
     let menu_open = ui
         .data(|data| data.get_temp::<PostSpot>(open_post_menu_id()))
         .is_some_and(|spot| spot == view.spot(post));
-    let is_hovered = menu_open
+    let pointed = menu_open
         || match over_bar {
             Some((spot, _)) => *spot == view.spot(post),
             None => ui.rect_contains_pointer(rect),
         };
     let editing = view.editing == Some(post.id.as_str());
-    if !is_hovered || deleted || editing {
+    if !(pointed || keyboard) || deleted || editing {
         if mentions_me {
             ui.painter().set(
                 background,
@@ -4205,7 +4234,10 @@ pub(super) fn post_row(
     let width = bar_width(if folded { 1 } else { buttons });
     let bar = Rect::from_min_size(Pos2::new(left, top), Vec2::new(width, height));
     let hovered: HoveredBar = (view.spot(post), bar, pass);
-    ui.data_mut(|data| data.insert_temp(hovered_post_id(), hovered));
+    // キーで出した帯は、ポインタの下の投稿の帯の場所を上書きしない。
+    if pointed {
+        ui.data_mut(|data| data.insert_temp(hovered_post_id(), hovered));
+    }
     let mut child = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(bar)
@@ -4283,6 +4315,18 @@ pub(super) fn post_row(
             let id = remind_custom_id(view.column, &post.id);
             opened |= custom_open || egui::Popup::is_id_open(ui.ctx(), id);
         });
+    // 行か帯のボタンにキーがあれば、次の描画でも帯を出しておく。
+    let focused = ui.ctx().memory(|memory| memory.focused());
+    let inside = focused.is_some_and(|id| {
+        id == row_id
+            || ui
+                .ctx()
+                .read_response(id)
+                .is_some_and(|response| bar.contains_rect(response.rect))
+    });
+    if inside {
+        ui.data_mut(|data| data.insert_temp(row_id, pass));
+    }
     ui.data_mut(|data| {
         if opened {
             data.insert_temp(open_post_menu_id(), view.spot(post));

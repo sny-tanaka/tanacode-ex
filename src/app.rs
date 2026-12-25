@@ -49286,6 +49286,26 @@ mod tests {
     }
 
     #[test]
+    fn 投稿の行を_キーボードで選んでスレッドを開ける() {
+        let dir = workspace();
+        let mut app = ollama_app(dir.path());
+        let root = app.channels[0].post(Member::User, "頼みます".to_owned(), None, vec![]);
+        app.select_channel(0);
+        let reply = app.l.t("reply_in_thread");
+        let mut harness = harness(app);
+        harness.run_steps(3);
+        assert!(harness.query_by_label(&reply).is_none());
+        let id = egui::Id::unique("post_focus").with((PostColumn::Channel, root.clone()));
+        harness.ctx.memory_mut(|memory| memory.request_focus(id));
+        harness.run_steps(2);
+        // 選んでいる間は、操作の帯が出る。
+        assert!(harness.query_by_label(&reply).is_some());
+        harness.key_press(egui::Key::Enter);
+        harness.run_steps(3);
+        assert_eq!(harness.state().open_thread, Some(root));
+    }
+
+    #[test]
     fn チャンネルを見ている間のステータスバーは_メンバー全員の状態を数える() {
         let dir = workspace();
         let mut app = ollama_app(dir.path());

@@ -1,7 +1,7 @@
 //! 読むだけのコマンドの表。
 
 use super::Role;
-use super::options::{NONE, Options, short};
+use super::options::{NONE, Options, Split, short};
 
 /// 表の 1 行。
 pub(super) struct Reader {
@@ -339,6 +339,101 @@ pub(super) const NAMES_ONLY: [&str; 5] = [
     "--files-with-matches",
     "--files-without-match",
 ];
-/// 入力の行を選ぶか並べ替えて、そのまま出すコマンド。
-pub(super) const FILTERS: [&str; 8] =
-    ["sort", "uniq", "head", "tail", "grep", "egrep", "rg", "cat"];
+
+/// 入力の行を選ぶか並べ替えて、そのまま出すか。行の一部や番号を出すオプションがあれば偽。
+pub(super) fn passes_lines(name: &str, split: &Split) -> bool {
+    let allowed: &[&str] = match name {
+        "cat" => &[],
+        "sort" => &[
+            "-r",
+            "-n",
+            "-u",
+            "-V",
+            "-h",
+            "-f",
+            "-g",
+            "-k",
+            "-t",
+            "--reverse",
+            "--unique",
+            "--numeric-sort",
+            "--version-sort",
+        ],
+        "uniq" => &["-u", "-d", "-i"],
+        "head" | "tail" => &["-n", "-q", "-r", "--lines"],
+        "grep" | "egrep" | "fgrep" | "rg" => &[
+            "-v",
+            "-i",
+            "-E",
+            "-F",
+            "-w",
+            "-x",
+            "-m",
+            "-e",
+            "-P",
+            "-S",
+            "-s",
+            "--invert-match",
+            "--ignore-case",
+            "--smart-case",
+            "--extended-regexp",
+            "--fixed-strings",
+            "--word-regexp",
+            "--line-regexp",
+            "--max-count",
+            "--regexp",
+        ],
+        _ => return false,
+    };
+    split.only(allowed)
+}
+
+/// 数や日付のような、パスにもオプションにもならない物だけを出すか。
+pub(super) fn prints_number(name: &str, split: &Split, operands: &[String]) -> bool {
+    const FORMATS: [&str; 9] = ["%z", "%s", "%m", "%a", "%i", "%l", "%p", "%Lp", "%OLp"];
+    match name {
+        // ファイルを渡すと名前も出す。
+        "wc" => operands.is_empty(),
+        "grep" | "egrep" => {
+            operands.len() <= 1
+                && split.has_any(&["-c", "--count"])
+                && split.only(&["-c", "--count", "-i", "-v", "-E", "-F", "-w", "-x", "-e"])
+        }
+        "seq" => {
+            split.only(&["-w"])
+                && operands
+                    .iter()
+                    .all(|arg| arg.chars().all(|c| c.is_ascii_digit() || "-.".contains(c)))
+        }
+        "date" => operands.iter().all(|arg| {
+            arg.strip_prefix('+')
+                .is_some_and(|format| plain_date(format))
+        }),
+        "stat" => {
+            split
+                .all(&["-f", "-c"])
+                .iter()
+                .all(|format| FORMATS.contains(&format.as_str()))
+                && split.has_value(&["-f", "-c"])
+        }
+        "whoami" | "uname" | "nproc" => true,
+        "id" => split.only(&["-u", "-n", "-g", "-r"]),
+        _ => false,
+    }
+}
+
+/// 日付の書式が、`%` の記号と数と区切りだけか。
+fn plain_date(format: &str) -> bool {
+    let mut chars = format.chars();
+    while let Some(c) = chars.next() {
+        let ok = if c == '%' {
+            chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        } else {
+            c.is_ascii_digit() || "-_:.,+TZ ".contains(c)
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}

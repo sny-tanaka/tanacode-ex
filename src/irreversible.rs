@@ -111,7 +111,7 @@ const READING_WORDS: [&str; 14] = [
 ];
 
 /// 名前を、区切りと大文字への変わり目で分けた小文字の語。
-fn words(name: &str) -> Vec<String> {
+pub(crate) fn words(name: &str) -> Vec<String> {
     let mut words = vec![String::new()];
     let mut lower = false;
     for c in name.chars() {

@@ -6,9 +6,27 @@ use crate::irreversible::Irreversible::{
 };
 
 /// 引数の値が分からなくても何も変えないコマンド。
-pub(super) const TOLERANT: [&str; 20] = [
-    "echo", "printf", "test", "[", "true", "false", ":", "exit", "return", "break", "continue",
-    "shift", "sleep", "wait", "read", "export", "local", "declare", "typeset", "readonly",
+pub(super) const TOLERANT: [&str; 21] = [
+    "echo", "printf", "test", "[", "[[", "true", "false", ":", "exit", "return", "break",
+    "continue", "shift", "sleep", "wait", "read", "export", "local", "declare", "typeset",
+    "readonly",
+];
+
+/// 今のシェルの中で動き、前に付けた代入が後ろまで残るシェルのある組み込みのコマンド。
+pub(super) const BUILTINS: [&str; 21] = [
+    "eval", "source", ".", "builtin", "command", "exec", "read", "export", "local", "declare",
+    "typeset", "readonly", "unset", "set", "trap", "cd", "pushd", "popd", ":", "shift", "noglob",
+];
+
+/// 後ろのコマンドを今のシェルの中で動かすコマンド。
+pub(super) const IN_SHELL: [&str; 2] = ["time", "builtin"];
+
+/// フォルダを消すことも移すことも無いコマンド（読むだけのコマンドは `readers`、git は `git` で決める）。
+pub(super) const KEEPS_FOLDERS: [&str; 44] = [
+    "echo", "printf", "test", "[", "[[", "true", "false", ":", "exit", "return", "break",
+    "continue", "shift", "read", "export", "local", "declare", "typeset", "readonly", "cd",
+    "pushd", "popd", "pwd", "set", "unset", "shopt", "eval", "awk", "jq", "sed", "mktemp", "mkdir",
+    "touch", "tee", "chmod", "cp", "curl", "gh", "ps", "env", "printenv", "git", "xargs", "find",
 ];
 
 /// リポジトリのコードを動かす普段の開発の道具。
@@ -119,6 +137,9 @@ pub(super) const IRREVERSIBLE: &[(&str, &[&str], Irreversible)] = &[
     ("bun", &["publish"], Publish),
     ("deno", &["publish"], Publish),
     ("cargo", &["publish"], Publish),
+    ("flutter", &["pub", "publish"], Publish),
+    ("dart", &["pub", "publish"], Publish),
+    ("swift", &["package-registry", "publish"], Publish),
     ("cargo", &["yank"], Publish),
     ("cargo", &["owner"], Publish),
     ("cargo", &["release"], Publish),
@@ -199,6 +220,8 @@ pub(super) const IRREVERSIBLE: &[(&str, &[&str], Irreversible)] = &[
     ("fastlane", &[], Deploy),
     ("xcrun", &["altool"], Publish),
     ("xcrun", &["notarytool", "submit"], SendFile),
+    ("aws", &["s3", "rm"], Deploy),
+    ("aws", &["s3", "rb"], Deploy),
     ("stripe", &["create"], Payment),
     ("stripe", &["update"], Payment),
     ("stripe", &["cancel"], Payment),
@@ -250,7 +273,7 @@ const fn wrapper(
     }
 }
 
-pub(super) const WRAPPERS: [Wrapper; 13] = [
+pub(super) const WRAPPERS: [Wrapper; 12] = [
     wrapper("time", "p", "", 0),
     wrapper("nohup", "", "", 0),
     wrapper("nice", "#", "n", 0),
@@ -259,7 +282,6 @@ pub(super) const WRAPPERS: [Wrapper; 13] = [
     wrapper("exec", "c", "a", 0),
     wrapper("caffeinate", "dimsu", "t", 0),
     wrapper("stdbuf", "", "ioe", 0),
-    wrapper("lockf", "knsw", "t", 1),
     wrapper("timeout", "v", "ks", 1),
     wrapper("gtimeout", "v", "ks", 1),
     wrapper("noglob", "", "", 0),
@@ -373,14 +395,12 @@ pub(super) fn changes_programs(name: &str, value: Option<&str>, exported: bool) 
 
 /// タスクやスクリプトの名前が反映や公開を指すか（`make deploy`・`npm run release` など）。
 pub(super) fn task_effect(name: &str) -> Option<Irreversible> {
-    let words: Vec<String> = name
-        .split(|c: char| !c.is_alphanumeric())
-        .map(str::to_lowercase)
-        .collect();
+    let words = crate::irreversible::words(name);
     let has = |list: &[&str]| words.iter().any(|word| list.contains(&word.as_str()));
     // `build-release`・`check-deploy` のような、作るか調べるだけの物。
     if has(&[
         "build", "test", "tests", "check", "lint", "assemble", "bundle", "dry", "plan", "preview",
+        "local",
     ]) {
         None
     } else if has(&["publish", "release"]) {

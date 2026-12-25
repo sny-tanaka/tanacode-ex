@@ -23,6 +23,22 @@ pub(super) fn harmless_sed(script: &str) -> bool {
             match *c {
                 '\\' => at += 2,
                 c if c == end => return Some(at + 1),
+                '[' => {
+                    // `[…]` の中の区切りを文字として読むかは、sed によって違う。
+                    let first = match chars.get(at + 1) {
+                        Some('^') => at + 2,
+                        _ => at + 1,
+                    };
+                    let close = chars
+                        .iter()
+                        .skip(first + 1)
+                        .position(|c| *c == ']')
+                        .map(|ahead| first + 1 + ahead)?;
+                    if chars[at..close].contains(&end) {
+                        return None;
+                    }
+                    at = close + 1;
+                }
                 _ => at += 1,
             }
         }
@@ -56,7 +72,24 @@ pub(super) fn harmless_sed(script: &str) -> bool {
                 if end.is_alphanumeric() || end == '\\' || end == '\n' {
                     return false;
                 }
-                let Some(next) = skip(at + 2, end).and_then(|next| skip(next, end)) else {
+                // 置き換える文の `[` は普通の文字。
+                let plain = |from: usize| {
+                    let mut at = from;
+                    while let Some(c) = chars.get(at) {
+                        match *c {
+                            '\\' => at += 2,
+                            c if c == end => return Some(at + 1),
+                            _ => at += 1,
+                        }
+                    }
+                    None
+                };
+                let pattern = if chars[at] == 's' {
+                    skip(at + 2, end)
+                } else {
+                    plain(at + 2)
+                };
+                let Some(next) = pattern.and_then(plain) else {
                     return false;
                 };
                 at = next;
@@ -93,6 +126,18 @@ pub(super) fn harmless_awk(program: &str) -> bool {
             '\\' => at += 1,
             '"' => quoted = !quoted,
             _ if quoted => {}
+            // コメントの中の引用符は数えられない。
+            '#' => return false,
+            // 正規表現か割り算か分からないので、次の `/` までに引用符があれば安全としない。
+            '/' => {
+                let mut ahead = at;
+                while let Some(c) = chars.get(ahead).filter(|c| !matches!(c, '/' | '\n')) {
+                    if *c == '"' && chars[ahead..].iter().any(|c| *c == '/') {
+                        return false;
+                    }
+                    ahead += if *c == '\\' { 2 } else { 1 };
+                }
+            }
             '|' if next == Some('|') => at += 1,
             // コマンドへ渡す。
             '|' => return false,
@@ -119,7 +164,7 @@ pub(super) fn harmless_awk(program: &str) -> bool {
 
 /// 埋め込んだ Python の文が計算と標準入出力だけか。使うモジュールと名前を一覧で確かめる。
 pub(super) fn harmless_python(code: &str) -> bool {
-    const MODULES: [&str; 12] = [
+    const MODULES: [&str; 11] = [
         "json",
         "sys",
         "re",
@@ -130,11 +175,10 @@ pub(super) fn harmless_python(code: &str) -> bool {
         "datetime",
         "textwrap",
         "statistics",
-        "string",
         "html",
     ];
     // ファイル・コマンド・ほかのモジュールへ届く名前。
-    const REFUSED: [&str; 29] = [
+    const REFUSED: [&str; 33] = [
         "open",
         "exec",
         "eval",
@@ -164,6 +208,11 @@ pub(super) fn harmless_python(code: &str) -> bool {
         "tool",
         "excepthook",
         "operator",
+        // 文字列の名前から属性をたどる物と、ファイルを開くクラスに届く物。
+        "Formatter",
+        "raw",
+        "detach",
+        "attrgetter",
     ];
     // Python は英字に形の似た文字を英字と同じ名前として読むことがある。日本語の文字だけを通す。
     let odd = |c: char| {
@@ -171,7 +220,7 @@ pub(super) fn harmless_python(code: &str) -> bool {
             || ('\u{3000}'..='\u{30ff}').contains(&c)
             || ('\u{4e00}'..='\u{9fff}').contains(&c))
     };
-    if too_long(code) || code.contains(UNKNOWN) || code.chars().any(odd) {
+    if too_long(code) || code.contains(UNKNOWN) || code.chars().any(odd) || hides_letters(code) {
         return false;
     }
     let mut words = code
@@ -195,6 +244,21 @@ pub(super) fn harmless_python(code: &str) -> bool {
     })
 }
 
+/// 文字の番号で書いた文字（`\x5f`）か、行をまたぐ `\` があるか。名前の検査から隠れる。
+fn hides_letters(code: &str) -> bool {
+    let mut chars = code.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\'
+            && chars
+                .next()
+                .is_none_or(|next| next.is_ascii_digit() || "xuUN\r\n".contains(next))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,6 +273,8 @@ mod tests {
             "s|/x|/y|",
             "/^$/d; s/ *$//",
             "10q",
+            "s/[a-z]*/x/g",
+            "s/x/[y]/",
         ] {
             assert!(harmless_sed(script), "{script}");
         }
@@ -221,6 +287,8 @@ mod tests {
             "1r x",
             "s/a/b",
             "1p w x",
+            "s|[|]x|y|w out",
+            "/[/]x/w out",
         ] {
             assert!(!harmless_sed(script), "{script}");
         }
@@ -243,6 +311,8 @@ mod tests {
             "BEGIN{system(\"x\")}",
             "{\"date\" | getline d}",
             "{print >> f}",
+            "BEGIN{x=/\"/; print \"x\" | \"sh\"}",
+            "# \"\nBEGIN{print \"x\" | \"sh\"}",
         ] {
             assert!(!harmless_awk(program), "{program}");
         }
@@ -267,6 +337,10 @@ mod tests {
             "import sys; sys.modules['x']",
             "from pathlib import Path",
             "\u{ff4f}pen('x')",
+            "import json; print('\\x5f')",
+            "import string; string.Formatter()",
+            "import sys; type(sys.stdin.buffer.raw)('x', 'w')",
+            "import\\\nshutil",
         ] {
             assert!(!harmless_python(code), "{code}");
         }

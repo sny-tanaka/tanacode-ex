@@ -43,6 +43,10 @@ const DEVICES: [&str; 7] = [
 
 /// 1 つのワイルドカードで調べる数の上限。
 const MAX_MATCHES: usize = 2_000;
+/// リンクを探して見る数の上限。
+const MAX_VISITS: usize = 3_000;
+/// git の小さなファイルを読む長さの上限（バイト）。
+const MAX_SMALL_FILE: u64 = 4_096;
 /// ワイルドカードを含む 1 つの名前の長さの上限。
 const MAX_NAME: usize = 1_000;
 
@@ -142,15 +146,27 @@ impl Surroundings {
     /// ワイルドカードを含む絶対パスに当たる物。多すぎるか読めなければ `None`。
     pub(crate) fn matches(&self, pattern: &Path) -> Option<Vec<PathBuf>> {
         let mut found = vec![PathBuf::new()];
+        let mut expanded = false;
+        // 最後の `/` は、フォルダだけに当たり、リンクの先を指す。
+        let folders_only = pattern.to_str()?.ends_with('/');
         for part in pattern.components() {
             let name = part.as_os_str().to_str()?;
             if !name.contains(['*', '?', '[']) {
+                // まだ無い名前も残す（繰り返しの変数に入ったワイルドカードの下へ書くことがある）。
+                if expanded {
+                    found.retain(|path| path.is_dir());
+                }
                 for path in &mut found {
                     path.push(name);
                 }
                 continue;
             }
-            // `**` はシェルによって下のフォルダまで当たる。長すぎる名前も調べない。
+            expanded = true;
+            if name == "**" {
+                found = all_folders(found)?;
+                continue;
+            }
+            // `a**` はシェルによって当たり方が違う。長すぎる名前も調べない。
             if name.contains("**") || name.len() > MAX_NAME {
                 return None;
             }
@@ -159,6 +175,10 @@ impl Surroundings {
                 let Ok(entries) = std::fs::read_dir(&folder) else {
                     continue;
                 };
+                // macOS の bash の `.*` は `..` にも当たる。
+                if name.starts_with('.') && wildcard(name, "..") {
+                    next.push(folder.join(".."));
+                }
                 for entry in entries.flatten() {
                     let entry_name = entry.file_name();
                     if entry_name
@@ -174,8 +194,34 @@ impl Surroundings {
             }
             found = next;
         }
-        found.retain(|path| path.symlink_metadata().is_ok());
+        if folders_only {
+            found.retain(|path| path.is_dir());
+            for path in &mut found {
+                // 終わりに `/` を付ける。
+                path.push("");
+            }
+        }
         Some(found)
+    }
+
+    /// `path` がシンボリックリンクか、下にリンクを含むか（調べきれなければ真）。無ければ偽。
+    pub(crate) fn has_links(&self, path: &Path) -> bool {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return false;
+        };
+        meta.is_symlink() || (meta.is_dir() && any_below(path, |_, kind| kind.is_symlink()))
+    }
+
+    /// フォルダ `source` の中身を `target` へ写すと、`target` の下のリンクを通るか（調べきれなければ真）。
+    pub(crate) fn meets_links(&self, source: &Path, target: &Path) -> bool {
+        source.is_dir()
+            && std::fs::symlink_metadata(target).is_ok()
+            && any_below(source, |path, _| {
+                path.strip_prefix(source).is_ok_and(|inside| {
+                    std::fs::symlink_metadata(target.join(inside))
+                        .is_ok_and(|meta| meta.is_symlink())
+                })
+            })
     }
 
     /// `folder` で git を動かすとき、git が作業フォルダの中のファイルを設定として読まないか。上へたどって最初に見つかるのが
@@ -208,16 +254,75 @@ impl Surroundings {
         let head = if git.is_dir() {
             git.join("HEAD")
         } else {
-            let pointer = std::fs::read_to_string(&git).ok()?;
+            let pointer = small_file(&git)?;
             let target = pointer.trim().strip_prefix("gitdir:")?.trim();
             git.parent()?.join(target).join("HEAD")
         };
-        std::fs::read_to_string(head)
-            .ok()?
+        small_file(&head)?
             .trim()
             .strip_prefix("ref: refs/heads/")
             .map(str::to_owned)
     }
+}
+
+/// 普通の小さなファイルの中身。終わりの無いデバイスと、書く側を待つパイプは読まない。
+fn small_file(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.is_file() && meta.len() <= MAX_SMALL_FILE {
+        std::fs::read_to_string(path).ok()
+    } else {
+        None
+    }
+}
+
+/// `folder` の下に `hit` に当たる物があるか。リンクの先へは入らず、数が多すぎるか読めなければ真。
+fn any_below(folder: &Path, hit: impl Fn(&Path, std::fs::FileType) -> bool) -> bool {
+    let mut visits = 0;
+    let mut rest = vec![folder.to_path_buf()];
+    while let Some(folder) = rest.pop() {
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            return true;
+        };
+        for entry in entries.flatten() {
+            visits += 1;
+            let Ok(kind) = entry.file_type() else {
+                return true;
+            };
+            if visits > MAX_VISITS || hit(&entry.path(), kind) {
+                return true;
+            }
+            if kind.is_dir() {
+                rest.push(entry.path());
+            }
+        }
+    }
+    false
+}
+
+/// `**` に当たるフォルダ（始めのフォルダと、下の全部のフォルダ）。macOS の bash では `*` と同じ意味になるので、直下の
+/// フォルダを指すリンクも含める。多すぎれば `None`。
+fn all_folders(starts: Vec<PathBuf>) -> Option<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    let mut visits = 0;
+    for start in starts {
+        let mut rest = vec![(start, true)];
+        while let Some((folder, first)) = rest.pop() {
+            for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+                visits += 1;
+                if visits > MAX_VISITS {
+                    return None;
+                }
+                let kind = entry.file_type().ok()?;
+                if kind.is_dir() {
+                    rest.push((entry.path(), false));
+                } else if first && kind.is_symlink() && entry.path().is_dir() {
+                    found.push(entry.path());
+                }
+            }
+            found.push(folder);
+        }
+    }
+    Some(found)
 }
 
 /// `text` が `pattern` に当たるか。`[…]` はどの 1 文字にも当たるとみなす（広く当てて、確かめる物を増やす側に倒す）。

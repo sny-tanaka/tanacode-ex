@@ -27,8 +27,14 @@ impl Checker<'_> {
                 return printed(name, args);
             }
             "true" | ":" => self.certain = true,
-            "false" | "test" | "[" | "exit" | "return" | "break" | "continue" | "shift"
-            | "disown" | "clear" => {}
+            "false" | "test" | "[" | "[[" | "exit" | "return" | "shift" | "disown" | "clear" => {}
+            "break" | "continue" => {
+                // 外側の繰り返しまで抜ける `break 2` は追わない。
+                if !args.is_empty() {
+                    self.unreadable();
+                }
+                super::merge_into(&mut self.left, Some(state.clone()));
+            }
             "pwd" => {
                 return state.cwds.as_ref().map_or_else(Stream::data, |cwds| {
                     Stream::items(
@@ -38,14 +44,13 @@ impl Checker<'_> {
                     )
                 });
             }
+            // 引数の無い `pushd` は、前にいたフォルダと入れ替える。
+            "pushd" if args.is_empty() => state.cwds = None,
             "cd" | "pushd" => self.change_folder(state, args),
             "popd" => state.cwds = None,
             "set" => {
                 self.certain = true;
-                // 引数が無ければ全部の変数を出す。
-                if args.is_empty() {
-                    self.ask_judge(CommandRisk::Unknown);
-                }
+                self.shell_options(args);
             }
             "shopt" => {
                 const HARMLESS: [&str; 8] = [
@@ -63,7 +68,7 @@ impl Checker<'_> {
                 }
             }
             "unset" => {
-                for arg in args {
+                for arg in args.iter().filter(|arg| *arg != "-v") {
                     self.set(state, arg, Some(vec![String::new()]), false);
                 }
             }
@@ -83,15 +88,15 @@ impl Checker<'_> {
                     self.set(state, name, values, false);
                 }
             }
-            "trap" => {
-                if let Some(text) = args.first().filter(|arg| !arg.starts_with('-')) {
-                    self.text(&mut state.clone(), text, &Stream::data());
-                }
-            }
+            "trap" => self.trap(state, args),
             "eval" => return self.text(state, &args.join(" "), stdin),
             "source" | "." => self.source(state, args),
             "sh" | "bash" | "zsh" | "dash" | "ksh" => return self.shell(state, args, stdin),
-            "env" => return self.environment(state, args, stdin),
+            "env" => {
+                return self.apart(state, |checker, state| {
+                    checker.environment(state, args, stdin)
+                });
+            }
             "printenv" => {
                 if args.iter().any(|arg| crate::masking::secret_name(arg)) {
                     self.ask_human(Irreversible::ReadSecret);
@@ -125,20 +130,29 @@ impl Checker<'_> {
                     ..stdin.clone()
                 };
             }
-            "mkdir" | "touch" | "chmod" | "chown" | "gzip" | "gunzip" | "truncate" => {
+            "mkdir" | "touch" | "chmod" | "chown" | "truncate" => {
                 self.create(state, name, args);
             }
-            "dd" => self.block_copy(state, args),
+            "gzip" | "gunzip" => {
+                self.create(state, name, args);
+                return Stream::data();
+            }
+            "dd" => {
+                self.block_copy(state, args);
+                return Stream::data();
+            }
             "cp" | "mv" | "ln" | "rsync" | "scp" | "sftp" | "ditto" => {
                 self.copy(state, name, args);
+                return Stream::data();
             }
             "tar" | "zip" | "unzip" => return self.archive(state, name, args),
             "git" => return self.git(state, args),
             "kill" => {
-                // この文の中で始めた物（`$!`・`%1`）だけ。
-                let own = args
+                // この文の中で始めた物（`$!`・`%1`）だけ。シグナルの後ろの `-1` は全部のプロセスを指す。
+                let signal = usize::from(args.first().is_some_and(|arg| arg.starts_with('-')));
+                let own = args[signal..]
                     .iter()
-                    .all(|arg| arg == NUMBER || arg.starts_with(['%', '-']) || !known(arg));
+                    .all(|arg| arg == NUMBER || arg.starts_with('%'));
                 if !own {
                     self.ask_judge(CommandRisk::Unknown);
                 }
@@ -163,6 +177,64 @@ impl Checker<'_> {
             }
         }
         Stream::empty()
+    }
+
+    /// `set` の引数。決まった働きの物だけを通す。
+    fn shell_options(&mut self, args: &[String]) {
+        const NAMES: [&str; 7] = [
+            "pipefail",
+            "errexit",
+            "nounset",
+            "xtrace",
+            "noclobber",
+            "noglob",
+            "verbose",
+        ];
+        // 引数が無ければ全部の変数を出す。
+        if args.is_empty() {
+            return self.ask_judge(CommandRisk::Unknown);
+        }
+        for arg in args {
+            if arg == "--" {
+                return;
+            }
+            let letters = arg.strip_prefix(['-', '+']);
+            let harmless = NAMES.contains(&arg.as_str())
+                || letters.is_some_and(|letters| {
+                    !letters.is_empty() && letters.chars().all(|c| "euxofvC".contains(c))
+                });
+            // zsh の `set -A` は配列を作る。
+            if !harmless {
+                return self.unreadable();
+            }
+        }
+    }
+
+    /// `trap` に渡した文は後で動く。フォルダは分からない物とし、中で使う変数が後で変わったら安全としない。
+    fn trap(&mut self, state: &State, args: &[String]) {
+        let args = match args {
+            [first, rest @ ..] if first == "--" => rest,
+            _ => args,
+        };
+        let Some(text) = args.first() else {
+            return;
+        };
+        if text.starts_with('-') {
+            if !["-", "-l", "-p"].contains(&text.as_str()) {
+                self.unreadable();
+            }
+            return;
+        }
+        let mut later = State {
+            vars: state.vars.clone(),
+            cwds: None,
+        };
+        let certain = self.certain;
+        self.text(&mut later, text, &Stream::data());
+        self.failure = None;
+        self.certain = certain;
+        let used = state.vars.keys().filter(|name| text.contains(*name));
+        self.trapped.extend(used.cloned());
     }
 
     /// 出力を追わないコマンド。
@@ -209,11 +281,15 @@ impl Checker<'_> {
 
     fn declare(&mut self, state: &mut State, name: &str, args: &[String]) {
         self.certain = true;
+        // 関数の外の `local` は、シェルによって失敗する。書き換えられない変数への代入も失敗する。
+        if name == "local" || name == "readonly" {
+            self.unreadable();
+        }
         let exported = name == "export" || args.iter().any(|arg| arg == "-x");
         let mut named = false;
         for arg in args {
             if let Some(option) = arg.strip_prefix(['-', '+']) {
-                if !option.chars().all(|c| "xrgiau".contains(c)) {
+                if !option.chars().all(|c| "xg".contains(c)) {
                     self.ask_judge(CommandRisk::UnsafeOption);
                 }
                 continue;
@@ -238,6 +314,9 @@ impl Checker<'_> {
         };
         self.run_file(state, file, args);
         // 中で変数もフォルダも変えられる。
+        if !self.trapped.is_empty() {
+            self.unreadable();
+        }
         for values in state.vars.values_mut() {
             *values = None;
         }
@@ -304,6 +383,7 @@ impl Checker<'_> {
                         if changes_programs(name, Some(value), true) {
                             self.ask_judge(CommandRisk::Environment);
                         }
+                        state.vars.insert(name.to_owned(), None);
                     }
                     None => return self.command(state, &args[at..], stdin),
                 },
@@ -350,7 +430,24 @@ impl Checker<'_> {
             }
         }
         match args.get(at + wrapper.skip..) {
-            Some(inner) if !inner.is_empty() => self.command(state, inner, stdin),
+            Some(inner) if !inner.is_empty() => {
+                if tables::IN_SHELL.contains(&wrapper.name) {
+                    return self.command(state, inner, stdin);
+                }
+                let mut after = state.clone();
+                let out = self.command(&mut after, inner, stdin);
+                state.carry(&after);
+                let failure = self.failure.take();
+                // シェルによっては別のプログラムとして動くので、変わる前と後のどちらもありうるとする。
+                if ["command", "noglob"].contains(&wrapper.name) {
+                    state.merge(&after);
+                    if let Some(failure) = failure {
+                        state.merge(&failure);
+                    }
+                }
+                self.certain = false;
+                out
+            }
             _ => Stream::default(),
         }
     }
@@ -359,6 +456,24 @@ impl Checker<'_> {
     pub(super) fn dev_tool(&mut self, state: &State, name: &str, args: &[String]) {
         self.at_work(state);
         self.outside_args(state, args);
+        // `cmake -E env …` のように、後ろのコマンドを動かす物がある。
+        self.tail(state, args);
+        // 標準入力から読む設定やプログラムは、中身を見ていない。
+        let input = |arg: &String| {
+            arg.contains("/dev/stdin")
+                || arg.contains("/dev/fd/")
+                || (tables::TASK_RUNNERS.contains(&name)
+                    && (["-", "-f-"].contains(&arg.as_str())
+                        || arg.ends_with("=-")
+                        || arg.starts_with("--eval")
+                        || arg.contains("$(")
+                        || arg.contains("${")
+                        || arg.contains('`')))
+                || (name == "cmake" && arg == "-E")
+        };
+        if args.iter().any(input) {
+            self.ask_judge(CommandRisk::InlineCode);
+        }
         if !tables::TASK_RUNNERS.contains(&name) {
             return;
         }
@@ -399,10 +514,13 @@ impl Checker<'_> {
             self.unreadable();
         }
         let name = file.rsplit('/').next().unwrap_or_default();
-        let task = args
-            .first()
+        // `./gradlew clean publish` はどの引数もタスクの名前。
+        let runner = tables::TASK_RUNNERS.contains(&name);
+        let tasks = args
+            .iter()
+            .take(if runner { args.len() } else { 1 })
             .filter(|arg| !arg.starts_with('-') && !arg.contains('/'));
-        for text in std::iter::once(name).chain(task.map(String::as_str)) {
+        for text in std::iter::once(name).chain(tasks.map(String::as_str)) {
             if let Some(kind) = task_effect(text) {
                 self.ask_human(kind);
             }
@@ -622,9 +740,16 @@ impl Checker<'_> {
             return self.ask_judge(INSTALL);
         };
         // `tsc@5` のバージョンを外す（`@scope/name` は残す）。
-        if let Some((name, _)) = first.clone().split_once('@')
+        if let Some((name, version)) = first.clone().split_once('@')
             && !name.is_empty()
         {
+            // `tsc@https://…` は別の場所から取ってくる。
+            if !version
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || ".^~-".contains(c))
+            {
+                self.ask_judge(INSTALL);
+            }
             name.clone_into(first);
         }
         if first.starts_with('-') || first.contains('/') {
@@ -665,7 +790,7 @@ impl Checker<'_> {
     }
 
     fn cargo(&mut self, state: &State, args: &[String]) {
-        const SAFE: [&str; 33] = [
+        const SAFE: [&str; 32] = [
             "build",
             "b",
             "check",
@@ -691,7 +816,6 @@ impl Checker<'_> {
             "llvm-cov",
             "insta",
             "xtask",
-            "add",
             "remove",
             "generate-lockfile",
             "locate-project",
@@ -709,7 +833,7 @@ impl Checker<'_> {
         };
         self.kind = format!("cargo {sub}");
         if !SAFE.contains(&sub.as_str()) {
-            return self.ask_judge(if sub == "install" {
+            return self.ask_judge(if sub == "install" || sub == "add" {
                 INSTALL
             } else {
                 CommandRisk::Unknown
@@ -740,7 +864,12 @@ impl Checker<'_> {
                         .and_then(|value| value.strip_prefix('='))
                 };
                 if let Some(value) = value {
-                    self.path(state, value, Role::Make);
+                    let role = if sub == "clean" {
+                        Role::Delete
+                    } else {
+                        Role::Make
+                    };
+                    self.path(state, value, role);
                 }
             }
         }
@@ -784,7 +913,6 @@ impl Checker<'_> {
             .filter(|arg| !arg.starts_with('-'))
             .map(String::as_str)
             .collect();
-        let has = |options: &[&str]| args.iter().any(|arg| options.contains(&arg.as_str()));
         let reading = match plain.as_slice() {
             [
                 "pr" | "issue" | "run" | "workflow" | "repo" | "release" | "label" | "gist"
@@ -794,10 +922,15 @@ impl Checker<'_> {
             ]
             | ["search", ..]
             | ["auth", "status", ..] => true,
-            ["api", path, ..] => self.github_api(args, path),
+            ["api", ..] => self.github_api(args),
             _ => false,
         };
-        if plain.first() == Some(&"auth") && has(&["-t", "--show-token"]) {
+        // `-at` のようにまとめた物も見る。
+        let shows = args.iter().any(|arg| {
+            arg.starts_with("--show-token")
+                || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('t'))
+        });
+        if plain.first() == Some(&"auth") && shows {
             self.ask_human(Irreversible::ReadSecret);
         }
         if !reading {
@@ -815,28 +948,48 @@ impl Checker<'_> {
     }
 
     /// `gh api` が読むだけか。
-    fn github_api(&mut self, args: &[String], path: &str) -> bool {
-        const FIELDS: [&str; 5] = ["-f", "-F", "--field", "--raw-field", "--input"];
-        let method = args.iter().enumerate().find_map(|(at, arg)| {
-            if arg == "-X" || arg == "--method" {
-                args.get(at + 1).cloned()
-            } else {
-                arg.strip_prefix("-X")
-                    .or_else(|| arg.strip_prefix("--method="))
-                    .map(str::to_owned)
-            }
-        });
-        let sends = args
-            .iter()
-            .any(|arg| FIELDS.iter().any(|option| arg.starts_with(option)));
-        match method {
-            Some(method) if method.eq_ignore_ascii_case("DELETE") => {
-                self.ask_human(Irreversible::RewriteRemote);
-                false
-            }
-            Some(method) => method.eq_ignore_ascii_case("GET"),
-            None => !sends && !path.contains("://"),
+    fn github_api(&mut self, args: &[String]) -> bool {
+        let split = Options {
+            long: &[
+                "--include",
+                "--paginate",
+                "--silent",
+                "--slurp",
+                "--verbose",
+            ],
+            long_valued: &[
+                "--method",
+                "--field",
+                "--raw-field",
+                "--input",
+                "--header",
+                "--jq",
+                "--template",
+                "--cache",
+            ],
+            ..short("i", "XfFHqt")
         }
+        .split(args);
+        // 2 つ以上あれば後の物が効くが、どれか 1 つでも消す物なら人に聞く。
+        let methods: Vec<String> = split
+            .all(&["-X", "--method"])
+            .into_iter()
+            .map(|method| method.trim_start_matches('=').to_uppercase())
+            .collect();
+        if methods.iter().any(|method| method == "DELETE") {
+            self.ask_human(Irreversible::RewriteRemote);
+        }
+        // `Accept` のほかのヘッダーは、メソッドを差し替えられる。
+        let plain_headers = split
+            .all(&["-H", "--header"])
+            .iter()
+            .all(|header| header.to_lowercase().starts_with("accept:"));
+        let sends = split.has_value(&["-f", "-F", "--field", "--raw-field", "--input"]);
+        !split.strange
+            && plain_headers
+            && methods.iter().all(|method| method == "GET")
+            && (!sends || !methods.is_empty())
+            && !split.rest.iter().any(|path| path.contains("://"))
     }
 
     /// 別のコンピュータにつなぐ。
@@ -887,7 +1040,7 @@ impl Checker<'_> {
         let sites: Vec<Site> = split
             .rest
             .iter()
-            .chain(split.value(&["--url"]))
+            .chain(split.all(&["--url"]))
             .map(|url| site(url))
             .collect();
         let local = !sites.is_empty() && sites.iter().all(|site| *site == Site::Local);
@@ -902,7 +1055,20 @@ impl Checker<'_> {
             match option.as_str() {
                 "-o" | "--output" | "--output-document" | "-O" if value != "-" => {
                     saves = true;
+                    // curl の `#1` は URL の一部に置き換わる。
+                    if curl && value.contains('#') {
+                        self.ask_judge(CommandRisk::UnsafeOption);
+                    }
                     self.path(state, value, Role::Write);
+                }
+                "-w" | "--write-out" => {
+                    if let Some(file) = value.strip_prefix('@') {
+                        self.path(state, file, Role::Read);
+                    }
+                    // `%output{…}` はファイルへ書き出す。
+                    if value.contains("%output") {
+                        self.ask_judge(CommandRisk::UnsafeOption);
+                    }
                 }
                 "-P" | "--directory-prefix" => self.path(state, value, Role::Make),
                 "-T" if !curl => {}
@@ -1044,11 +1210,13 @@ fn printed(name: &str, args: &[String]) -> Stream {
     if !args.iter().all(|arg| known(arg)) {
         return Stream::data();
     }
-    let words: Vec<String> = args
-        .iter()
-        .filter(|arg| !["-n", "-e", "-E"].contains(&arg.as_str()))
-        .cloned()
-        .collect();
+    // 始めに並ぶオプション（`-ne` のようにまとめた物を含む）だけを外す。
+    let is_option = |arg: &&String| {
+        arg.strip_prefix('-').is_some_and(|letters| {
+            !letters.is_empty() && letters.chars().all(|c| "neE".contains(c))
+        })
+    };
+    let words: Vec<String> = args.iter().skip_while(is_option).cloned().collect();
     let text = words.join(" ");
     // エスケープと書式は開かない。
     if name == "printf" || text.contains('\\') {

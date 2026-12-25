@@ -47,6 +47,29 @@ impl Split {
         flags.iter().any(|flag| self.has(flag))
     }
 
+    /// 付いたオプションが `allowed` の中だけか（数の `-20` は数えない）。
+    pub fn only(&self, allowed: &[&str]) -> bool {
+        !self.strange
+            && self
+                .flags
+                .iter()
+                .chain(self.values.iter().map(|(name, _)| name))
+                .all(|name| allowed.contains(&name.as_str()))
+    }
+
+    /// 同じ働きのオプションの値を全部。
+    pub fn all(&self, options: &[&str]) -> Vec<&String> {
+        self.values
+            .iter()
+            .filter(|(name, _)| options.contains(&name.as_str()))
+            .map(|(_, value)| value)
+            .collect()
+    }
+
+    pub fn has_value(&self, options: &[&str]) -> bool {
+        self.value(options).is_some()
+    }
+
     pub fn value(&self, options: &[&str]) -> Option<&String> {
         self.values
             .iter()

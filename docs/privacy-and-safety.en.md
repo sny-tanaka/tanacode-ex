@@ -36,7 +36,7 @@ You are asked only about actions that cannot be undone:
 - Sending files on this Mac to an outside service
 - Setting up or starting an MCP server or language server that sends keys or passwords to a new destination
 
-Even these run without asking if the request you typed clearly asks for them. An AI decides whether it does. Pasted text, files, web pages and other agents' messages are not treated as your request.
+Even these run without asking if the request you typed clearly asks for them. An AI decides whether it does. Pasted text, files, web pages and other agents' messages are not treated as your request. Tools you set to always allow in the settings also run without asking, including for actions that cannot be undone.
 
 If the AI cannot give a judgment (a timeout, an error or no model for judging), it is tried once more. If that also fails, actions that can be undone are allowed. Actions that would lose uncommitted changes or a branch, and pushes to a shared branch, are denied. You are asked only about ones that may contain an action that cannot be undone (such as commands that cannot be read).
 

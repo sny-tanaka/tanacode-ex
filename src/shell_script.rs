@@ -18,8 +18,10 @@ pub(crate) enum Atom {
     Var(String, bool),
     /// 埋め込んだコマンド（`$(…)`・`` `…` ``）。
     Sub(Script, bool),
-    /// 数になる物（`$((…))`・`$?`・`$!`・`${#x}`）。
+    /// 数になる物（`$?`・`$!`・`${#x}`）。
     Number,
+    /// `$((…))` と `((…))`。中に書いた変数の名前を残す（値によってはシェルが値の中のコマンドを動かす）。
+    Math(Vec<String>),
     /// `<(…)`・`>(…)`。
     Process(Script),
     /// 値の分からない展開（`$1`・`${x%.rs}` など）。
@@ -39,7 +41,7 @@ pub(crate) struct Item {
 /// 前の文とのつなぎ。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Join {
-    /// `;`・改行・`&`。いつも動く。
+    /// `;`・改行。いつも動く。`&` を付けた文は、別のシェルで動く 1 つの文にまとめる。
     Always,
     /// `&&`。
     And,
@@ -81,7 +83,8 @@ pub(crate) enum Kind {
     },
     Case {
         word: Word,
-        arms: Vec<Script>,
+        /// パターンの語と中身の組。
+        arms: Vec<(Vec<Word>, Script)>,
     },
 }
 
@@ -151,7 +154,7 @@ const RESERVED: &[&str] = &[
     "in", "function", "select", "coproc", "repeat", "foreach", "end", "{", "}", "!", "[[",
 ];
 
-fn is_name(text: &str) -> bool {
+pub(crate) fn is_name(text: &str) -> bool {
     !text.is_empty()
         && !text.starts_with(|c: char| c.is_ascii_digit())
         && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -336,7 +339,19 @@ impl Parser {
             }
             match self.peek() {
                 Some(';') if self.peek_at(1) != Some(';') => self.at += 1,
-                Some('&') => self.at += 1,
+                Some('&') => {
+                    self.at += 1;
+                    // `a && b &` は全体が別のシェルで動く。
+                    let start = items
+                        .iter()
+                        .rposition(|item: &Item| item.join == Join::Always)
+                        .unwrap_or_default();
+                    let body = items.split_off(start);
+                    items.push(Item {
+                        stages: vec![group(body, true)],
+                        join: Join::Always,
+                    });
+                }
                 Some('\n' | '#' | ';' | ')') | None => {}
                 Some(_) => return Err(Unreadable),
             }
@@ -350,11 +365,11 @@ impl Parser {
         if self.peek() == Some('(') {
             if self.peek_at(1) == Some('(') {
                 self.at += 2;
-                self.arithmetic(true)?;
+                let names = self.arithmetic(true)?;
                 return Ok(Node {
                     kind: Kind::Simple {
                         assigns: Vec::new(),
-                        words: vec![vec![Atom::Char(':', false)]],
+                        words: vec![vec![Atom::Char(':', false)], vec![Atom::Math(names)]],
                     },
                     redirects: self.redirects()?,
                 });
@@ -383,7 +398,15 @@ impl Parser {
                 if self.reserved() == Some("!") {
                     return Err(Unreadable);
                 }
-                return self.command();
+                // 中が失敗したときに後ろの `&&` が動くので、成功した状態だけを続けないように包む。
+                let inner = self.command()?;
+                return Ok(group(
+                    vec![Item {
+                        stages: vec![inner],
+                        join: Join::Always,
+                    }],
+                    false,
+                ));
             }
             "[[" => {
                 self.eat("[[");
@@ -468,9 +491,10 @@ impl Parser {
                         break;
                     }
                     let _ = self.eat("(");
+                    let mut patterns = Vec::new();
                     loop {
                         self.blanks();
-                        self.word()?;
+                        patterns.push(self.word()?);
                         self.blanks();
                         if self.eat(")") {
                             break;
@@ -479,7 +503,7 @@ impl Parser {
                             return Err(Unreadable);
                         }
                     }
-                    arms.push(self.script(&["esac"])?);
+                    arms.push((patterns, self.script(&["esac"])?));
                     self.gaps()?;
                     if !self.eat(";;") && self.reserved() != Some("esac") {
                         return Err(Unreadable);
@@ -496,9 +520,9 @@ impl Parser {
         })
     }
 
-    /// `[[` の後ろ。比べる語だけを `test` の引数として残す。
+    /// `[[` の後ろ。比べる語だけを引数として残す。
     fn test(&mut self) -> Read<Node> {
-        let mut words = vec!["test".chars().map(|c| Atom::Char(c, false)).collect()];
+        let mut words: Vec<Word> = vec!["[[".chars().map(|c| Atom::Char(c, true)).collect()];
         self.in_test = true;
         loop {
             self.blanks();
@@ -510,7 +534,8 @@ impl Parser {
                     if bare(&word).as_deref() == Some("]]") {
                         break;
                     }
-                    words.push(word);
+                    // ここでは変数の中の空白で語が分かれない。
+                    words.push(word.into_iter().map(quoted).collect());
                 }
             }
         }
@@ -741,8 +766,9 @@ impl Parser {
         }
     }
 
-    /// 計算の `))` まで。中でコマンドを動かす物は読まない。文の始めの `((` なら `command`。
-    fn arithmetic(&mut self, command: bool) -> Read<()> {
+    /// 計算の `))` まで。中でコマンドを動かす物は読まない。文の始めの `((` なら `command`。中に書いた変数の名前を返す。
+    fn arithmetic(&mut self, command: bool) -> Read<Vec<String>> {
+        let start = self.at;
         let mut depth = 2;
         // 空白だけで並ぶ 2 つの語は計算ではない（入れ子の括弧とコマンドとして読むシェルがある）。
         let mut after_word = false;
@@ -774,7 +800,12 @@ impl Parser {
             }
             self.at += 1;
         }
-        Ok(())
+        let text: String = self.chars[start..self.at].iter().collect();
+        Ok(text
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .filter(|name| is_name(name))
+            .map(str::to_owned)
+            .collect())
     }
 
     fn dollar(&mut self, quoted: bool) -> Read<Atom> {
@@ -785,8 +816,7 @@ impl Parser {
         match next {
             '(' if self.peek_at(1) == Some('(') => {
                 self.at += 2;
-                self.arithmetic(false)?;
-                Ok(Atom::Number)
+                Ok(Atom::Math(self.arithmetic(false)?))
             }
             '(' => {
                 self.at += 1;
@@ -821,6 +851,8 @@ impl Parser {
                     Ok(Atom::Var(inner, quoted))
                 } else if inner.strip_prefix('#').is_some_and(is_name) {
                     Ok(Atom::Number)
+                } else if changes_or_runs(&inner) {
+                    Err(Unreadable)
                 } else {
                     Ok(Atom::Opaque)
                 }
@@ -834,7 +866,27 @@ impl Parser {
                     name.push(c);
                     self.at += 1;
                 }
-                Ok(Atom::Var(name, quoted))
+                // zsh は `$x:h` で親フォルダ、`$x[1,3]` で値の一部にする（引用符の中でも）。
+                let modified = self.peek() == Some(':')
+                    && self
+                        .peek_at(1)
+                        .is_some_and(|c| c.is_ascii_alphabetic() || c == '&');
+                if self.peek() == Some('[') {
+                    let subscript: String = self.chars[self.at + 1..]
+                        .iter()
+                        .take_while(|c| **c != ']')
+                        .collect();
+                    return if plain_subscript(&subscript) {
+                        Ok(Atom::Opaque)
+                    } else {
+                        Err(Unreadable)
+                    };
+                }
+                Ok(if modified {
+                    Atom::Opaque
+                } else {
+                    Atom::Var(name, quoted)
+                })
             }
             '?' | '#' | '$' | '!' => {
                 self.at += 1;
@@ -887,6 +939,57 @@ impl Parser {
         self.documents = parser.documents;
         Ok(Atom::Sub(script, quoted))
     }
+}
+
+fn group(body: Script, subshell: bool) -> Node {
+    Node {
+        kind: Kind::Group { body, subshell },
+        redirects: Vec::new(),
+    }
+}
+
+/// 引用符の中にあるとみなした一部。
+fn quoted(atom: Atom) -> Atom {
+    match atom {
+        Atom::Var(name, _) => Atom::Var(name, true),
+        Atom::Sub(script, _) => Atom::Sub(script, true),
+        other => other,
+    }
+}
+
+/// 添え字が数か全部を指す記号だけか。ほかは計算として読まれ、変数の値の中のコマンドが動くことがある。
+fn plain_subscript(text: &str) -> bool {
+    text.chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '-' | ',' | '@' | '*'))
+}
+
+/// `${…}` の中が、変数を書き換えるか、変数の値の中のコマンドを動かしうるか。
+fn changes_or_runs(inner: &str) -> bool {
+    let name: String = inner
+        .trim_start_matches(['#', '!'])
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    let rest = &inner[inner.find(name.as_str()).unwrap_or_default() + name.len()..];
+    let nested = rest.contains('$');
+    // `${x:=…}`・`${x=…}`・`${x::=…}`。
+    if rest.starts_with('=') || inner.contains(":=") || (nested && rest.contains('=')) {
+        return true;
+    }
+    // `${x@P}` は値をプロンプトとして開く。
+    if rest.starts_with('@') {
+        return true;
+    }
+    if let Some(subscript) = rest.strip_prefix('[') {
+        return !plain_subscript(subscript.split(']').next().unwrap_or_default());
+    }
+    // `${x:位置:長さ}` は計算として読まれる。`${x:-…}` などの代わりの値は計算ではない。
+    rest.strip_prefix(':').is_some_and(|offset| {
+        !offset.starts_with(['-', '+', '?'])
+            && !offset
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, ':' | ' ' | '-'))
+    })
 }
 
 /// `名前=値` の形なら、名前と値。`名前+=値` は、値が分からない物として読む。
@@ -1009,6 +1112,7 @@ mod tests {
             "echo $((1 + (2 * 3))) # コメント",
             "{ a; b; } > out 2>/dev/null",
             "echo a \\\n  b",
+            "echo ${x%.rs} ${x:-a} ${x:0:3} ${x[1]} ${x##*/} ${x%=*}",
         ] {
             assert!(parse(text).is_ok(), "{text:?}");
         }
@@ -1031,6 +1135,12 @@ mod tests {
             "echo $'\\x41'",
             "ls\r\nrm x",
             "if a; then b",
+            ": ${D:=x}",
+            ": ${D=x}",
+            "echo ${x@P}",
+            "echo ${x[y]}",
+            "echo ${x:y}",
+            "echo $x[y]",
         ] {
             assert!(parse(text).is_err(), "{text:?}");
         }

@@ -4,7 +4,7 @@
 //! ブランチの削除は人に聞きます。git は長いオプションの省略（`--forc`）を受け付けるため、先頭の一致でも見ます。
 
 use super::options::{Options, short};
-use super::{Checker, ITEM, NUMBER, Role, State, Stream, known};
+use super::{CURRENT_BRANCH, Checker, ITEM, NUMBER, Role, State, Stream, known};
 use crate::delegation::{self, CommandRisk, RiskyCommand, SensitivePath};
 use crate::irreversible::Irreversible;
 
@@ -175,8 +175,8 @@ const HARMLESS_SETTINGS: [&str; 6] = [
     "init.defaultBranch",
 ];
 
-/// 文の途中で切り替えたブランチを覚える名前（変数の名前には来ない文字を使う）。
-const CURRENT_BRANCH: &str = "@branch";
+/// フォルダを消さず、リンクも増やさない git のコマンド。
+const KEEPS_FILES: [&str; 7] = ["add", "commit", "push", "fetch", "branch", "tag", "remote"];
 
 impl Checker<'_> {
     pub(super) fn git(&mut self, outer: &mut State, args: &[String]) -> Stream {
@@ -189,6 +189,8 @@ impl Checker<'_> {
                     let folder = args.get(at).cloned().unwrap_or_default();
                     at += 1;
                     self.change_folder(&mut state, std::slice::from_ref(&folder));
+                    // 移れなければ git は何もしない。
+                    self.failure = None;
                 }
                 "-c" => {
                     let setting = args.get(at).map_or("", String::as_str);
@@ -220,15 +222,48 @@ impl Checker<'_> {
             return self.git_read(&state, &sub, args);
         }
         self.git_change(&state, &sub, args);
+        if !KEEPS_FILES.contains(&sub.as_str()) {
+            self.touched = true;
+            let creates = args
+                .iter()
+                .any(|arg| ["-b", "-c", "--create"].contains(&arg.as_str()));
+            self.updated |= !creates;
+        }
+        let elsewhere = state.cwds != outer.cwds;
         match sub.as_str() {
             "branch" if args.iter().any(|arg| arg == "--show-current") => {
                 self.current_branch(&state)
             }
             // 後ろの部分で今いるブランチ。
             "checkout" | "switch" => {
-                let named = args.iter().find(|arg| !arg.starts_with('-'));
-                let values = named.map(|name| vec![name.clone()]);
+                let created = args
+                    .iter()
+                    .position(|arg| {
+                        ["-b", "-c", "-B", "-C", "--create", "--orphan"].contains(&arg.as_str())
+                    })
+                    .and_then(|at| args.get(at + 1));
+                let named = created.or_else(|| args.iter().find(|arg| !arg.starts_with('-')));
+                let values = named
+                    .filter(|name| known(name) && !elsewhere)
+                    .map(|name| vec![name.clone()]);
+                // 切り替えに失敗すると、今のブランチに残る。
+                if !outer.vars.contains_key(CURRENT_BRANCH) {
+                    let current = self.current_branch(&state).items;
+                    outer.vars.insert(CURRENT_BRANCH.to_owned(), current);
+                }
+                self.failure = Some(outer.clone());
                 outer.vars.insert(CURRENT_BRANCH.to_owned(), values);
+                Stream::data()
+            }
+            // 今のブランチの名前を変えるか、別のブランチへ移る。
+            "branch" | "rebase"
+                if args.iter().any(|arg| {
+                    arg == "--move"
+                        || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('m'))
+                }) || (sub == "rebase"
+                    && args.iter().filter(|arg| !arg.starts_with('-')).count() > 1) =>
+            {
+                outer.vars.insert(CURRENT_BRANCH.to_owned(), None);
                 Stream::data()
             }
             _ => Stream::data(),
@@ -245,16 +280,55 @@ impl Checker<'_> {
     fn git_read(&mut self, state: &State, sub: &str, args: &[String]) -> Stream {
         let split = READING.split(args);
         self.check_split(&split);
-        let cwd = state.cwds.as_ref().and_then(|cwds| cwds.first());
-        let text = |path: std::path::PathBuf| path.to_string_lossy().into_owned();
+        // 外のファイルどうしも比べて中身を出す。
+        if sub == "diff" {
+            for path in &split.rest {
+                self.path(state, path, Role::Read);
+            }
+        }
+        // 引数をそのまま出すことと、パスを出すオプションがあるので、決まった形だけを追う。
+        let head = matches!(split.rest.as_slice(), [only] if only == "HEAD");
+        let no_message = split
+            .value(&["--format", "--pretty"])
+            .is_some_and(|format| ["", "format:"].contains(&format.as_str()));
         match sub {
-            "rev-parse" if split.has("--show-toplevel") => cwd
-                .and_then(|cwd| self.around.git_top(cwd))
-                .map_or_else(Stream::data, |top| Stream::items(vec![text(top)])),
-            "rev-parse" if split.has("--abbrev-ref") => self.current_branch(state),
-            "rev-parse" | "merge-base" | "rev-list" | "describe" => Stream::token(),
+            "rev-parse" if split.only(&["--show-toplevel"]) && split.rest.is_empty() => {
+                let tops: Option<Vec<String>> = state.cwds.as_ref().and_then(|cwds| {
+                    cwds.iter()
+                        .map(|cwd| {
+                            let real = std::fs::canonicalize(cwd).ok()?;
+                            let top = self.around.git_top(&real)?;
+                            Some(top.to_string_lossy().into_owned())
+                        })
+                        .collect()
+                });
+                tops.map_or_else(Stream::data, Stream::items)
+            }
+            "rev-parse" if split.only(&["--abbrev-ref"]) && head => self.current_branch(state),
+            "rev-parse"
+                if (head || split.has("--verify"))
+                    && split.only(&["--short", "--verify", "--quiet", "-q"]) =>
+            {
+                Stream::token()
+            }
+            "merge-base" | "describe" => Stream::token(),
+            "rev-list"
+                if split.only(&[
+                    "--count",
+                    "--all",
+                    "--max-count",
+                    "-n",
+                    "--reverse",
+                    "--first-parent",
+                    "--no-merges",
+                    "--merges",
+                ]) =>
+            {
+                Stream::token()
+            }
             "ls-files" => Stream::items(vec![ITEM.to_owned()]),
-            "diff" | "show" | "log" if split.has("--name-only") => {
+            "diff" if split.has("--name-only") => Stream::items(vec![ITEM.to_owned()]),
+            "show" | "log" if split.has("--name-only") && no_message => {
                 Stream::items(vec![ITEM.to_owned()])
             }
             _ => Stream::data(),
@@ -262,6 +336,9 @@ impl Checker<'_> {
     }
 
     fn current_branch(&self, state: &State) -> Stream {
+        if self.branch_lost {
+            return Stream::data();
+        }
         if let Some(values) = state.vars.get(CURRENT_BRANCH) {
             return values.clone().map_or_else(Stream::data, Stream::items);
         }
@@ -312,7 +389,7 @@ impl Checker<'_> {
                 }
                 .split(args);
                 self.check_split(&split);
-                if let Some(file) = split.value(&["-F", "--file"]) {
+                for file in split.all(&["-F", "--file"]) {
                     self.path(state, file, Role::Read);
                 }
             }
@@ -437,7 +514,8 @@ impl Checker<'_> {
                 }
             }
             "remote" => {
-                if !["", "-v", "--verbose", "show", "get-url"].contains(&first) {
+                let action = args.iter().find(|arg| !arg.starts_with('-'));
+                if action.is_some_and(|action| !["show", "get-url"].contains(&action.as_str())) {
                     self.ask_judge(rewrite);
                 }
             }
@@ -448,8 +526,13 @@ impl Checker<'_> {
             }
             "config" => {
                 let split = READING.split(args);
-                let reads = split.has_any(&["--get", "--get-all", "--get-regexp", "--list", "-l"])
-                    || (split.rest.len() == 1 && !split.strange);
+                let reads = !split.strange
+                    && (split.has_any(&["--get", "--get-all", "--get-regexp", "--list", "-l"])
+                        || split.rest.len() == 1);
+                // `-f` で別のファイルを設定として読める。
+                for path in &split.rest {
+                    self.path(state, path, Role::Read);
+                }
                 if !reads {
                     self.ask_judge(CommandRisk::SensitivePath(SensitivePath::GitConfig));
                 } else if args.iter().any(|arg| arg.to_lowercase().contains("token")) {
@@ -490,6 +573,7 @@ impl Checker<'_> {
                 let folder = split.rest.get(1).map_or(ITEM, String::as_str);
                 self.path(state, folder, Role::Write);
                 self.fetched = true;
+                self.moved = true;
             }
             "apply" => {
                 let split = Options {
@@ -604,20 +688,18 @@ impl Checker<'_> {
             ..short("uqv", "")
         }
         .split(args);
-        let rehearsal = split.has_any(&["--dry-run", "-n"]);
+        let rehearsal = split.has_any(&["--dry-run", "-n"])
+            && !split.flags.iter().any(|flag| flag.starts_with("--no-d"));
         // 省略した長いオプションも同じ物として見る。
         let rewrites = split.flags.iter().any(|flag| {
             flag == "-f"
                 || flag == "-d"
                 || (flag.starts_with("--fo") && !flag.starts_with("--fol"))
                 || flag.starts_with("--de")
-                || flag.starts_with("--mi")
+                || flag.starts_with("--m")
                 || flag.starts_with("--pru")
-        }) || split
-            .rest
-            .iter()
-            .skip(1)
-            .any(|spec| spec.starts_with(['+', ':']));
+        }) || split.rest.iter().any(|spec| spec.starts_with('+'))
+            || split.rest.iter().skip(1).any(|spec| spec.starts_with(':'));
         if rewrites && !rehearsal {
             self.ask_human(Irreversible::RewriteRemote);
         }

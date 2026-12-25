@@ -94,6 +94,10 @@ const MAX_COMBINATIONS: usize = 256;
 const MAX_PARTS: usize = 4_000;
 /// 入れ子の深さの上限。
 const MAX_DEPTH: usize = 24;
+/// 制御の入れ子の深さの上限（`eval` などで読み直した文の分も数える）。
+const MAX_NESTED: usize = 48;
+/// 文の途中で切り替えたブランチを覚える名前（変数の名前には来ない文字を使う）。
+const CURRENT_BRANCH: &str = "@branch";
 /// 1 回に調べるパスの数の上限。
 const MAX_PATHS: usize = 10_000;
 /// 1 つのコマンドの、値の組み合わせの数と引数の数を掛けた物の上限。
@@ -125,10 +129,18 @@ impl State {
     fn merge(&mut self, other: &State) {
         let names: BTreeSet<String> = self.vars.keys().chain(other.vars.keys()).cloned().collect();
         for name in names {
-            // 片方だけで決めた変数は、もう片方では空。
-            let empty = || Some(vec![String::new()]);
-            let mine = self.vars.get(&name).cloned().unwrap_or_else(empty);
-            let theirs = other.vars.get(&name).cloned().unwrap_or_else(empty);
+            // 片方だけで決めた変数は、もう片方では空か、外から来た値。
+            let missing = || {
+                if name == CURRENT_BRANCH {
+                    None
+                } else if inherited(&name) {
+                    Some(vec![String::new(), UNKNOWN.to_string()])
+                } else {
+                    Some(vec![String::new()])
+                }
+            };
+            let mine = self.vars.get(&name).cloned().unwrap_or_else(missing);
+            let theirs = other.vars.get(&name).cloned().unwrap_or_else(missing);
             let both = mine.zip(theirs).map(|(mut mine, theirs)| {
                 mine.extend(theirs);
                 mine.sort();
@@ -149,6 +161,42 @@ impl State {
                 mine
             })
             .filter(|cwds| cwds.len() <= 8);
+    }
+
+    /// 別のシェルで動いた文が切り替えたブランチを引き継ぐ（変数とフォルダは戻るが、ブランチは戻らない）。
+    fn carry(&mut self, inner: &State) {
+        let switched = inner.vars.get(CURRENT_BRANCH);
+        if switched == self.vars.get(CURRENT_BRANCH) {
+            return;
+        }
+        let both = self
+            .vars
+            .get(CURRENT_BRANCH)
+            .cloned()
+            .flatten()
+            .zip(switched.cloned().flatten())
+            .map(|(mut mine, theirs)| {
+                mine.extend(theirs);
+                mine
+            });
+        self.vars.insert(CURRENT_BRANCH.to_owned(), both);
+    }
+}
+
+/// 文の外から値が来る変数か。
+fn inherited(name: &str) -> bool {
+    [
+        "HOME", "PWD", "OLDPWD", "TMPDIR", "RANDOM", "SECONDS", "LINENO", "UID", "PPID",
+    ]
+    .contains(&name)
+        || std::env::var_os(name).is_some()
+}
+
+fn merge_into(all: &mut Option<State>, more: Option<State>) {
+    match (all.as_mut(), more) {
+        (Some(all), Some(more)) => all.merge(&more),
+        (None, more) => *all = more,
+        (Some(_), None) => {}
     }
 }
 
@@ -223,6 +271,23 @@ struct Checker<'a> {
     secret_used: bool,
     /// 今の文は失敗しない（後ろの `&&` は必ず動く）。
     certain: bool,
+    /// 今の文が失敗したときの状態（`cd` と、ブランチの切り替え）。
+    failure: Option<State>,
+    /// `break` と `continue` で抜けたときの状態。
+    left: Option<State>,
+    /// `trap` の中で使う変数。後で変えると、調べたときと違う値で動く。
+    trapped: BTreeSet<String>,
+    /// 埋め込んだ文の中でブランチを切り替えた。
+    branch_lost: bool,
+    /// ここまでにフォルダを消すか移したかもしれない（今あるフォルダへの `cd` も失敗しうる）。
+    touched: bool,
+    /// この文の中でリンクを作った。調べた時点と違う所を指しうるので、後ろの読み書きを安全としない。
+    linked: bool,
+    /// リンクを含みうる物を移したか写した。今は無い名前の読み書きを安全としない。
+    moved: bool,
+    /// ブランチを切り替えたか取り込んだ。今は無いフォルダの中の読み書きを安全としない。
+    updated: bool,
+    nested: usize,
     depth: usize,
     parts: usize,
     paths: usize,
@@ -243,6 +308,15 @@ impl<'a> Checker<'a> {
             fetched: false,
             secret_used: false,
             certain: false,
+            failure: None,
+            left: None,
+            trapped: BTreeSet::new(),
+            branch_lost: false,
+            touched: false,
+            linked: false,
+            moved: false,
+            updated: false,
+            nested: 0,
             depth: 0,
             parts: 0,
             paths: 0,
@@ -315,18 +389,32 @@ impl<'a> Checker<'a> {
     }
 
     fn script(&mut self, state: &mut State, script: &Script, stdin: &Stream) -> Stream {
+        self.nested += 1;
+        let out = if self.nested > MAX_NESTED {
+            self.unreadable();
+            Stream::data()
+        } else {
+            self.items(state, script, stdin)
+        };
+        self.nested -= 1;
+        out
+    }
+
+    fn items(&mut self, state: &mut State, script: &Script, stdin: &Stream) -> Stream {
         let mut out = Stream::empty();
         // 前の文が失敗して後ろの `&&` が動かなかったときの状態。
-        let mut stopped: Vec<State> = Vec::new();
+        let mut stopped: Option<State> = None;
         let mut before = state.clone();
         for item in script {
             if self.is_over() {
                 self.unreadable();
                 return Stream::data();
             }
+            let failure = self.failure.take();
             let found = match item.join {
                 Join::Always => {
-                    for other in stopped.drain(..) {
+                    merge_into(&mut stopped, failure);
+                    if let Some(other) = stopped.take() {
                         state.merge(&other);
                     }
                     before = state.clone();
@@ -334,22 +422,26 @@ impl<'a> Checker<'a> {
                 }
                 Join::And => {
                     if !self.certain {
-                        stopped.push(state.clone());
+                        merge_into(&mut stopped, Some(state.clone()));
                     }
+                    merge_into(&mut stopped, failure);
                     self.item(state, item, stdin)
                 }
                 Join::Or => {
                     let mut failed = before.clone();
                     failed.merge(state);
-                    for other in &stopped {
+                    merge_into(&mut stopped, failure);
+                    if let Some(other) = &stopped {
                         failed.merge(other);
                     }
                     let found = self.item(&mut failed, item, stdin);
-                    if leaves(item) {
+                    if exits(item) {
                         // 失敗した道はここで終わる。
-                        stopped.clear();
+                        stopped = None;
                     } else {
                         state.merge(&failed);
+                        let failure = self.failure.take();
+                        merge_into(&mut stopped, failure);
                     }
                     self.certain = false;
                     found
@@ -364,8 +456,11 @@ impl<'a> Checker<'a> {
                 }
             };
         }
-        for other in stopped {
+        let failure = self.failure.take();
+        merge_into(&mut stopped, failure);
+        if let Some(other) = stopped {
             state.merge(&other);
+            self.certain = false;
         }
         out
     }
@@ -379,6 +474,8 @@ impl<'a> Checker<'a> {
         for (at, stage) in item.stages.iter().enumerate() {
             let mut inner = state.clone();
             input = self.node(&mut inner, stage, &input);
+            self.failure = None;
+            state.carry(&inner);
             // zsh ではパイプの最後のコマンドが今のシェルで動く。
             if at + 1 == item.stages.len() && inner != *state {
                 state.merge(&inner);
@@ -390,11 +487,17 @@ impl<'a> Checker<'a> {
 
     /// 繰り返しの中身を、状態が変わらなくなるまで調べる。
     fn repeat(&mut self, state: &mut State, mut body: impl FnMut(&mut Self, &mut State)) {
+        let outer = self.left.take();
         for round in 0.. {
             let before = state.clone();
             body(self, state);
             state.merge(&before);
+            // `break` と `continue` で抜けた所から後ろへ続く。
+            if let Some(left) = self.left.take() {
+                state.merge(&left);
+            }
             if *state == before {
+                self.left = outer;
                 return;
             }
             if round >= 4 {
@@ -410,6 +513,7 @@ impl<'a> Checker<'a> {
             }
             if round > 12 || self.is_over() {
                 self.unreadable();
+                self.left = outer;
                 return;
             }
         }
@@ -426,13 +530,25 @@ impl<'a> Checker<'a> {
         for redirect in &node.redirects {
             input = self.redirect(state, redirect, input);
         }
-        match &node.kind {
-            Kind::Simple { assigns, words } => self.simple(state, assigns, words, &input),
+        let out = self.kind_of_node(state, &node.kind, &input);
+        // 書き出しは失敗しうる。制御の文は中の最後の文と成否が違うことがある。
+        if !node.redirects.is_empty() || !matches!(node.kind, Kind::Simple { .. }) {
+            self.certain = false;
+        }
+        out
+    }
+
+    fn kind_of_node(&mut self, state: &mut State, kind: &Kind, input: &Stream) -> Stream {
+        match kind {
+            Kind::Simple { assigns, words } => self.simple(state, assigns, words, input),
             Kind::Group { body, subshell } => {
                 if *subshell {
-                    self.script(&mut state.clone(), body, &input)
+                    let mut inner = state.clone();
+                    let out = self.script(&mut inner, body, input);
+                    state.carry(&inner);
+                    out
                 } else {
-                    self.script(state, body, &input)
+                    self.script(state, body, input)
                 }
             }
             Kind::For { name, words, body } => {
@@ -447,30 +563,30 @@ impl<'a> Checker<'a> {
                 });
                 self.set(state, name, values, false);
                 self.repeat(state, |checker, state| {
-                    checker.script(state, body, &input);
+                    checker.script(state, body, input);
                 });
                 Stream::data()
             }
             Kind::Loop { condition, body } => {
                 self.repeat(state, |checker, state| {
-                    checker.script(state, condition, &input);
-                    checker.script(state, body, &input);
+                    checker.script(state, condition, input);
+                    checker.script(state, body, input);
                 });
                 Stream::data()
             }
             Kind::If { arms, otherwise } => {
                 let mut ends = Vec::new();
                 for (condition, body) in arms {
-                    self.script(state, condition, &input);
+                    self.script(state, condition, input);
                     let mut inner = state.clone();
-                    self.script(&mut inner, body, &input);
-                    if !body.last().is_some_and(leaves) {
+                    self.script(&mut inner, body, input);
+                    if !always_exits(body) {
                         ends.push(inner);
                     }
                 }
                 let mut inner = state.clone();
-                self.script(&mut inner, otherwise, &input);
-                if !otherwise.last().is_some_and(leaves) {
+                self.script(&mut inner, otherwise, input);
+                if !always_exits(otherwise) {
                     ends.push(inner);
                 }
                 if let Some(first) = ends.pop() {
@@ -484,9 +600,12 @@ impl<'a> Checker<'a> {
             Kind::Case { word, arms } => {
                 let _ = self.word(state, word);
                 let start = state.clone();
-                for arm in arms {
+                for (patterns, body) in arms {
+                    for pattern in patterns {
+                        let _ = self.word(&start, pattern);
+                    }
                     let mut inner = start.clone();
-                    self.script(&mut inner, arm, &input);
+                    self.script(&mut inner, body, input);
                     state.merge(&inner);
                 }
                 Stream::data()
@@ -525,7 +644,7 @@ impl<'a> Checker<'a> {
         }
         match texts.as_slice() {
             [only] if known(only) => {
-                let line = only.trim_end();
+                let line = only.trim_end_matches('\n');
                 Stream {
                     items: (!line.contains('\n')).then(|| vec![line.to_owned()]),
                     data: false,
@@ -540,16 +659,31 @@ impl<'a> Checker<'a> {
     fn word(&mut self, state: &State, word: &Word) -> Vec<Vec<String>> {
         let mut lists: Vec<Vec<String>> = vec![Vec::new()];
         for word in shell_script::braces(word) {
-            let whole = matches!(word.as_slice(), [Atom::Var(_, false) | Atom::Sub(_, false)]);
+            // zsh は `=cargo` を cargo の場所に置き換える。
+            if let [Atom::Char('=', false), second, ..] = word.as_slice()
+                && !matches!(second, Atom::Char('=' | '~', _))
+            {
+                self.unreadable();
+            }
+            // 引用符の無い変数と埋め込みは、中の空白で語が分かれる。
+            let exposed = word
+                .iter()
+                .any(|atom| matches!(atom, Atom::Var(_, false) | Atom::Sub(_, false)));
+            let written = word
+                .iter()
+                .filter(|atom| matches!(atom, Atom::Char(c, _) if c.is_whitespace()))
+                .count();
             let mut next = Vec::new();
             for text in self.texts(state, &word) {
-                let parts: Vec<String> = if whole {
+                let blanks = text.chars().filter(|c| c.is_whitespace()).count();
+                let splits = exposed && (blanks > written || text.is_empty());
+                let parts: Vec<String> = if splits {
                     text.split_whitespace().map(str::to_owned).collect()
                 } else {
                     vec![text]
                 };
                 // 空白で分けるかは sh と zsh で違う。
-                if whole && parts.len() > 1 {
+                if parts.len() > 1 {
                     self.unreadable();
                 }
                 for list in &lists {
@@ -575,6 +709,10 @@ impl<'a> Checker<'a> {
                     continue;
                 }
                 Atom::Number => vec![NUMBER.to_owned()],
+                Atom::Math(names) => {
+                    self.calculated(state, names);
+                    vec![NUMBER.to_owned()]
+                }
                 Atom::Opaque => vec![UNKNOWN.to_string()],
                 Atom::Process(script) => {
                     self.embedded(state, script);
@@ -583,7 +721,7 @@ impl<'a> Checker<'a> {
                 Atom::Sub(script, _) => {
                     let out = self.embedded(state, script);
                     out.text
-                        .map(|text| vec![text.trim_end().to_owned()])
+                        .map(|text| vec![text.trim_end_matches('\n').to_owned()])
                         .or(out.items)
                         .filter(|items| !items.is_empty())
                         .unwrap_or_else(|| vec![UNKNOWN.to_string()])
@@ -602,12 +740,28 @@ impl<'a> Checker<'a> {
         found
     }
 
+    /// 計算に使う変数。値に添え字があれば、シェルはその中のコマンドを動かす。
+    fn calculated(&mut self, state: &State, names: &[String]) {
+        let risky = names.iter().any(|name| match state.vars.get(name) {
+            None => false,
+            Some(None) => true,
+            Some(Some(values)) => values
+                .iter()
+                .any(|value| !known(value) || value.contains('[')),
+        });
+        if risky {
+            self.unreadable();
+        }
+    }
+
     /// 埋め込んだコマンドを、外側の調べ方を変えずに調べる。
     fn embedded(&mut self, state: &State, script: &Script) -> Stream {
         let kind = std::mem::take(&mut self.kind);
         let certain = self.certain;
         let used = self.secret_used;
-        let out = self.script(&mut state.clone(), script, &Stream::default());
+        let mut inner = state.clone();
+        let out = self.script(&mut inner, script, &Stream::default());
+        self.branch_lost |= inner.vars.get(CURRENT_BRANCH) != state.vars.get(CURRENT_BRANCH);
         self.kind = kind;
         self.certain = certain;
         self.secret_used = used;
@@ -652,6 +806,14 @@ impl<'a> Checker<'a> {
             self.ask_judge(CommandRisk::Environment);
             self.exact_only = true;
         }
+        // zsh の `read 'x?…'` や `export 'x[1]=…'` は別の変数を変える。
+        let indexed = values
+            .iter()
+            .flatten()
+            .any(|value| value.contains('[') && (value.contains("$(") || value.contains('`')));
+        if !shell_script::is_name(name) || self.trapped.contains(name) || indexed {
+            self.unreadable();
+        }
         if state.vars.len() >= MAX_VARIABLES && !state.vars.contains_key(name) {
             return self.unreadable();
         }
@@ -679,7 +841,11 @@ impl<'a> Checker<'a> {
                 let values = self.assigned(state, word);
                 self.set(state, name, values, false);
             }
-            self.certain = true;
+            // 埋め込んだコマンドが失敗すると、代入の文も失敗する。
+            self.certain = assigns
+                .iter()
+                .flat_map(|(_, word)| word)
+                .all(|atom| !matches!(atom, Atom::Sub(..)));
             return Stream::empty();
         };
         self.secret_used = false;
@@ -688,11 +854,14 @@ impl<'a> Checker<'a> {
             .first()
             .and_then(|list| list.first())
             .is_some_and(|name| name == "read");
+        // コマンドの前の代入は、動かすコマンドの中で使われる。値は追わない。
+        let mut given: Vec<&String> = Vec::new();
         for (name, word) in assigns {
             let values = self.assigned(state, word);
             // `IFS= read` は `read` の分け方だけを変える。
             if !(reads && name == "IFS") {
                 self.set(&mut state.clone(), name, values, true);
+                given.push(name);
             }
         }
         for word in others {
@@ -718,7 +887,12 @@ impl<'a> Checker<'a> {
             combinations.truncate(1);
         }
         let secret = self.secret_used;
-        let start = state.clone();
+        let original = state.clone();
+        let mut start = state.clone();
+        for name in &given {
+            start.vars.insert((*name).clone(), None);
+        }
+        let mut failure: Option<State> = None;
         let mut out: Option<Stream> = None;
         let mut certain = true;
         for (at, words) in combinations.iter().enumerate() {
@@ -726,6 +900,8 @@ impl<'a> Checker<'a> {
             self.certain = false;
             let found = self.command(&mut inner, words, stdin);
             certain &= self.certain;
+            let failed = self.failure.take();
+            merge_into(&mut failure, failed);
             if at == 0 {
                 *state = inner;
             } else {
@@ -751,6 +927,20 @@ impl<'a> Checker<'a> {
                 self.ask_human(Irreversible::ReadSecret);
             }
         }
+        // 組み込みのコマンドの前の代入は、後ろまで残るシェルがある。
+        let builtin = combinations
+            .first()
+            .and_then(|list| list.first())
+            .is_some_and(|name| tables::BUILTINS.contains(&name.as_str()));
+        if !builtin {
+            for name in given {
+                match original.vars.get(name) {
+                    Some(values) => state.vars.insert(name.clone(), values.clone()),
+                    None => state.vars.remove(name),
+                };
+            }
+        }
+        self.failure = failure;
         self.certain = certain;
         out.unwrap_or_default()
     }
@@ -780,20 +970,41 @@ impl<'a> Checker<'a> {
         }
         // macOS のファイルシステムは大文字と小文字を区別しないので、`RM` も `rm` として見る。
         let lower = program.to_lowercase();
-        let name = match lower.rsplit_once('/') {
+        match lower.rsplit_once('/') {
             None => {
                 self.programs.insert(program.clone());
-                lower.as_str()
+                self.named(state, &lower, args, stdin)
             }
-            Some((folder, name)) if self.is_system_folder(folder) => name,
+            // `/usr/bin/cd` のような別のプログラムは、今のシェルの状態を変えない。
+            Some((folder, name)) if self.is_system_folder(folder) => self
+                .apart(state, |checker, state| {
+                    checker.named(state, name, args, stdin)
+                }),
             Some((_, name)) => {
                 self.kind = program.clone();
                 // `node_modules/.bin/wrangler deploy` のような道具の名前でも見る。
                 self.irreversible(name, args);
                 self.run_file(state, program, args);
-                return Stream::data();
+                Stream::data()
             }
-        };
+        }
+    }
+
+    /// 別のプログラムとして動かす。フォルダと変数の変化は今のシェルに残らない。
+    fn apart(
+        &mut self,
+        state: &mut State,
+        run: impl FnOnce(&mut Self, &mut State) -> Stream,
+    ) -> Stream {
+        let mut inner = state.clone();
+        let out = run(self, &mut inner);
+        state.carry(&inner);
+        self.failure = None;
+        out
+    }
+
+    /// 名前で決まるコマンド。
+    fn named(&mut self, state: &mut State, name: &str, args: &[String], stdin: &Stream) -> Stream {
         self.kind = tables::kind_of(name, args);
         self.irreversible(name, args);
         if !args.iter().all(|arg| known(arg)) && !tables::TOLERANT.contains(&name) {
@@ -801,7 +1012,7 @@ impl<'a> Checker<'a> {
         }
         // 引用符の中に残った `$(…)` を、これらの組み込みが配列の添え字として動かすシェルがある。
         let expands = [
-            "test", "[", "read", "unset", "export", "local", "declare", "typeset", "readonly",
+            "test", "[", "[[", "read", "unset", "export", "local", "declare", "typeset", "readonly",
         ];
         if (expands.contains(&name)
             && args
@@ -810,6 +1021,9 @@ impl<'a> Checker<'a> {
             || (name == "printf" && args.first().is_some_and(|arg| arg.starts_with("-v")))
         {
             self.unreadable();
+        }
+        if name == "[[" {
+            self.compared(state, args);
         }
         if matches!(args, [only] if only == "--version" || only == "--help") {
             return Stream::default();
@@ -820,11 +1034,26 @@ impl<'a> Checker<'a> {
         if let Some(wrapper) = tables::WRAPPERS.iter().find(|wrapper| wrapper.name == name) {
             return self.wrapper(state, wrapper, args, stdin);
         }
+        self.touched |= !tables::KEEPS_FOLDERS.contains(&name);
         if tables::DEV_TOOLS.contains(&name) {
             self.dev_tool(state, name, args);
             return Stream::data();
         }
         self.special(state, name, args, stdin)
+    }
+
+    /// `[[ … -eq … ]]` は両側を計算として読む。
+    fn compared(&mut self, state: &State, args: &[String]) {
+        const NUMERIC: [&str; 6] = ["-eq", "-ne", "-lt", "-le", "-gt", "-ge"];
+        if !args.iter().any(|arg| NUMERIC.contains(&arg.as_str())) {
+            return;
+        }
+        for arg in args {
+            if !known(arg) || (arg.contains('[') && arg.contains(']')) {
+                self.unreadable();
+            }
+            self.calculated(state, std::slice::from_ref(arg));
+        }
     }
 
     fn is_system_folder(&self, folder: &str) -> bool {
@@ -856,7 +1085,7 @@ impl<'a> Checker<'a> {
         let plain: Vec<String> = args
             .iter()
             .filter(|arg| !arg.starts_with('-') || *arg == "--export-secret-keys")
-            .take(5)
+            .take(40)
             .map(|arg| arg.to_lowercase())
             .collect();
         let hit = tables::IRREVERSIBLE.iter().find(|(program, sub, _)| {
@@ -872,6 +1101,19 @@ impl<'a> Checker<'a> {
             } else {
                 self.ask_human(*kind);
             }
+        }
+        // この Mac のファイルを S3 へ写す。
+        if name == "aws"
+            && let [service, "cp" | "mv" | "sync", paths @ ..] = plain
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .as_slice()
+            && *service == "s3"
+            && paths.first().is_some_and(|path| !path.starts_with("s3://"))
+            && paths.iter().any(|path| path.starts_with("s3://"))
+        {
+            self.ask_human(Irreversible::SendFile);
         }
         // 引数なしの `vercel` は反映する。
         if name == "vercel" && (plain.is_empty() || args.iter().any(|arg| arg == "--prod")) {
@@ -892,6 +1134,7 @@ impl<'a> Checker<'a> {
             inner.parts = self.parts;
             inner.paths = self.paths;
             inner.started = self.started;
+            inner.nested = self.nested;
             let mut words = args[at..].to_vec();
             words[0] = name.to_owned();
             inner.command(&mut state.clone(), &words, &Stream::data());
@@ -959,21 +1202,29 @@ impl<'a> Checker<'a> {
         }
         let names_only = readers::SEARCHERS.contains(&name) && split.has_any(&readers::NAMES_ONLY);
         if names_only || readers::LISTERS.contains(&name) {
-            return listing(operands, name == "ls");
+            // `ls -l` のように名前のほかも出す物は追わない。
+            if name == "ls" && !split.only(&["-1", "-a", "-A", "-t", "-r", "-S", "-d"]) {
+                return Stream::data();
+            }
+            let mut out = listing(operands, name == "ls");
+            if name == "ls"
+                && split.has("-a")
+                && let Some(items) = &mut out.items
+            {
+                items.push("..".to_owned());
+            }
+            return out;
         }
-        if operands.is_empty() && name == "cat" {
-            return stdin.clone();
-        }
-        if operands.is_empty() && readers::FILTERS.contains(&name) {
+        if operands.is_empty() && readers::passes_lines(name, &split) {
             return Stream {
-                text: None,
+                text: stdin.text.clone().filter(|_| name == "cat"),
                 ..stdin.clone()
             };
         }
+        if readers::prints_number(name, &split, operands) {
+            return Stream::token();
+        }
         match name {
-            "wc" | "seq" | "date" | "id" | "whoami" | "uname" | "nproc" | "stat" | "du" => {
-                Stream::token()
-            }
             "tr" | "cut" | "column" | "rev" => Stream {
                 data: stdin.data || !operands.is_empty(),
                 ..Stream::default()
@@ -1007,28 +1258,41 @@ fn below(folder: &str) -> String {
     format!("{}/{ITEM}", folder.trim_end_matches('/'))
 }
 
-/// 後ろの文へ進まない文か。
-fn leaves(item: &Item) -> bool {
-    let Some(node) = item.stages.last() else {
+/// 必ず `exit` で終わる文の並びか。
+fn always_exits(script: &Script) -> bool {
+    script
+        .last()
+        .is_some_and(|item| item.join == Join::Always && exits(item))
+}
+
+/// 動けばシェルを終える文か。
+fn exits(item: &Item) -> bool {
+    // パイプの中の `exit` は別のシェルを終えるだけ。
+    let [node] = item.stages.as_slice() else {
         return false;
     };
+    if !node.redirects.is_empty() {
+        return false;
+    }
     match &node.kind {
-        Kind::Simple { words, .. } => words.first().is_some_and(|word| {
-            let name: Option<String> = word
-                .iter()
-                .map(|atom| match atom {
-                    Atom::Char(c, _) => Some(*c),
-                    _ => None,
+        // 引数が多いと終わらないシェルがある。
+        Kind::Simple { words, .. } => {
+            words.len() <= 2
+                && words.first().is_some_and(|word| {
+                    let name: Option<String> = word
+                        .iter()
+                        .map(|atom| match atom {
+                            Atom::Char(c, _) => Some(*c),
+                            _ => None,
+                        })
+                        .collect();
+                    name.as_deref() == Some("exit")
                 })
-                .collect();
-            name.is_some_and(|name| {
-                ["exit", "return", "continue", "break"].contains(&name.as_str())
-            })
-        }),
+        }
         Kind::Group {
             body,
             subshell: false,
-        } => body.last().is_some_and(leaves),
+        } => always_exits(body),
         _ => false,
     }
 }

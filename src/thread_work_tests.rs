@@ -114,8 +114,33 @@ fn スレッドには_そのスレッドの依頼で作業中のエージェン�
     harness.run_steps(2);
     let app = harness.state();
     assert!(app.agents[1].stopping() && !app.agents[2].stopping());
-    // 止まるのを待っている間は、待たずに止めるボタンに替わる。
-    harness.get_by_label("@a をすぐに停止");
+    // 2 回目の停止が効かない接続（CLI を使わない）では、止まるのを待つ間のボタンを出さない。
+    assert!(harness.query_by_label("すぐに停止").is_none());
+    // CLI の接続では、すぐに止めるボタンだとわかる文字に替わる。
+    let app = harness.state_mut();
+    for profile in &mut app.settings.connections {
+        profile.kind = ProviderKind::Claude;
+    }
+    harness.run_steps(2);
+    harness.get_by_label("すぐに停止");
+}
+
+#[test]
+fn 開いているスレッドの作業は_チャンネルの末尾に出さず_閉じると出す() {
+    let (mut app, [first, second], _dir) = app();
+    work(&mut app, 1, &first);
+    work(&mut app, 2, &second);
+    app.open_thread(first);
+    let mut harness = harness(app);
+    let started = |harness: &Harness<'static, TanacodeApp>, name: &str| {
+        harness
+            .query_by_label_contains(&format!("{name} が作業を開始しました"))
+            .is_some()
+    };
+    assert!(!started(&harness, "@a") && started(&harness, "@b"));
+    harness.state_mut().close_thread();
+    harness.run_steps(2);
+    assert!(started(&harness, "@a") && started(&harness, "@b"));
 }
 
 #[test]

@@ -6956,13 +6956,21 @@ impl TanacodeApp {
     }
 
     /// チャンネルの終わりの出来事: いま作業しているメンバー（作業を始めた）と、アーカイブしたこと。
+    /// 開いているスレッドの作業は、スレッドの入力欄の上に出すので（`thread_work_rows`）、ここには出しません。
     fn channel_end_events(&self, ui: &mut Ui, channel: &Channel) {
-        for agent in self
+        let in_thread: Vec<usize> = self
+            .shown_thread()
+            .filter(|(index, _)| self.channels[*index].id == channel.id)
+            .map(|(index, root)| self.thread_workers(index, &root).collect())
+            .unwrap_or_default();
+        for (_, agent) in self
             .agents
             .iter()
-            .filter(|agent| agent.busy && agent.channel == channel.id)
+            .enumerate()
+            .filter(|(index, _)| !in_thread.contains(index))
+            .filter(|(_, agent)| agent.busy && agent.channel == channel.id)
             // マスターがメンバーの確認に答える短いターンは出さない（答えるたびに行が出て消える）。
-            .filter(|agent| agent.turn != TurnKind::Answering)
+            .filter(|(_, agent)| agent.turn != TurnKind::Answering)
         {
             let name = format!("@{}", agent.name);
             let event = conversation::ChannelEvent::Started { name: &name };
@@ -7052,10 +7060,11 @@ impl TanacodeApp {
                 let name = format!("@{}", agent.name);
                 match &row.state {
                     ThreadWorkState::Working { run, stopping } => {
+                        let force = l.t("thread_stop_now");
                         let (event, tip) = if *stopping {
                             (
                                 conversation::ChannelEvent::Stopping { name: &name },
-                                "thread_stop_now",
+                                "thread_stop_now_tip",
                             )
                         } else if agent.inbox.is_empty() {
                             (
@@ -7071,10 +7080,23 @@ impl TanacodeApp {
                         let mut event = event.row(l, None);
                         event.indent = false;
                         let tip = l.t(tip).replace("{name}", &name);
+                        // 止まるのを待っている間の停止は、立ち上げたままの CLI を止めるときだけ効く。
+                        if *stopping && !self.supports_live(at) {
+                            conversation::event_row(ui, &event);
+                            continue;
+                        }
+                        let button = if *stopping {
+                            conversation::StopButton::Force {
+                                label: &force,
+                                tip: &tip,
+                            }
+                        } else {
+                            conversation::StopButton::Stop { tip: &tip }
+                        };
                         // 押している間に上の行が消えても、押し始めた行の作業だけを止める。
                         let pressed = ui
                             .push_id(("thread_stop", run), |ui| {
-                                conversation::stoppable_event_row(ui, &event, &tip)
+                                conversation::stoppable_event_row(ui, &event, &button)
                             })
                             .inner;
                         if pressed && now - since >= CLICK_SHIELD_SECS {

@@ -3231,17 +3231,30 @@ pub(super) fn event_row(ui: &mut Ui, row: &EventRow) {
         });
 }
 
-/// `event_row` の右端に停止のボタンを置いた行。`stop` はボタンのツールチップ。押されたら真を返します。
-pub(super) fn stoppable_event_row(ui: &mut Ui, row: &EventRow, stop: &str) -> bool {
-    let button = ButtonStyle::Stop;
-    ui.horizontal_top(|ui| {
+/// `stoppable_event_row` の右端のボタン。
+pub(super) enum StopButton<'a> {
+    /// 停止する。`tip` はツールチップ。
+    Stop { tip: &'a str },
+    /// 停止を待たずに、すぐ止める。最初の停止と見分けられるよう文字で出す。
+    Force { label: &'a str, tip: &'a str },
+}
+
+/// `event_row` の右端に停止のボタンを置いた行。押されたら真を返します。
+pub(super) fn stoppable_event_row(ui: &mut Ui, row: &EventRow, stop: &StopButton) -> bool {
+    ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
         ui.spacing_mut().item_spacing.x = tokens::SP_8;
-        let width = ui.available_width() - button.side() - tokens::SP_8;
-        ui.vertical(|ui| {
-            ui.set_width(width);
-            event_row(ui, row);
-        });
-        icon_button(ui, Icon::Stop, button, stop, true).clicked()
+        let clicked = match stop {
+            StopButton::Stop { tip } => {
+                icon_button(ui, Icon::Stop, ButtonStyle::Stop, tip, true).clicked()
+            }
+            StopButton::Force { label, tip } => Button::new(Icon::Stop, label, ButtonTone::Quiet)
+                .small()
+                .show(ui)
+                .tip(*tip)
+                .clicked(),
+        };
+        ui.vertical(|ui| event_row(ui, row));
+        clicked
     })
     .inner
 }

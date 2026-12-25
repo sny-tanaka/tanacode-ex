@@ -5498,8 +5498,11 @@
     const { path } = file;
     const progress = el('span', 'file-note');
     progress.append(el('span'));
+    // 表示できないファイルは、端末に保存して開くことが多いので、メニューに入れない
+    const hidden = file.data && !['text', 'image', 'pdf'].includes(file.data.kind);
+    if (hidden) tools.append(downloadButton(path));
     // 編集中に出すと、編集の「保存」と取り違える
-    const save = file.editing ? [] : [sheetRow('download', M.file_download, () => download(path, progress, ''))];
+    const save = file.editing || hidden ? [] : [sheetRow('download', M.file_download, () => download(path, progress, ''))];
     // 添えたファイルの写し（読むだけ）は、名前もゴミ箱も変えられない
     moreTools(tools, path, false, file.data && file.data.paths, Boolean(file.data && file.data.readonly), save);
     tools.append(progress);
@@ -7777,13 +7780,18 @@
       setPush('off');
     }
   }
+  // この端末のプッシュ通知の購読を解除する
+  async function dropSubscription() {
+    if (!pushSupported) return;
+    const registration = await workerRegistration();
+    const subscription = registration ? await registration.pushManager.getSubscription() : null;
+    if (subscription) await subscription.unsubscribe();
+  }
   async function turnPushOff() {
     setPush('busy');
     try {
       await call('push_unsubscribe');
-      const registration = await workerRegistration();
-      const subscription = registration ? await registration.pushManager.getSubscription() : null;
-      if (subscription) await subscription.unsubscribe();
+      await dropSubscription();
     } catch {
       /* Mac に届かなければ、この端末の購読は外さずに「切」と出す（tanacode と同じ）。次に開いたとき、残った購読を送り直して「入」に戻る */
     } finally {
@@ -7859,11 +7867,19 @@
   $('me').append(icon('user'), el('span', '', M.me_title));
   $('me').addEventListener('click', () => go({ v: 'me' }));
   $('logout').append(icon('logout'), el('span', '', M.logout));
+  const LOGOUT_MS = 10000;
   $('logout').addEventListener('click', async () => {
     keepDrafts();
     if ((unsaved() || Kept.any(localStorage)) && !window.confirm(M.logout_confirm)) return;
     forgetTexts();
-    try { await post('/api/logout', {}); } catch { /* もう切れていても、ログインの画面へ戻す */ }
+    // 端末の購読は、Mac に届かなくても解除する（Mac に残った購読へ送っても、この端末には出ない）
+    const dropped = dropSubscription().catch(() => {});
+    const told = await Promise.race([
+      post('/api/logout', {}).then(() => true, () => false),
+      new Promise((resolve) => { setTimeout(resolve, LOGOUT_MS, false); }),
+    ]);
+    await Promise.race([dropped, new Promise((resolve) => { setTimeout(resolve, LOGOUT_MS); })]);
+    if (!told) window.alert(M.logout_offline);
     signedOut('');
   });
   // 絵と名前がそろってから、バーに割り当てる

@@ -94,7 +94,8 @@ const APP_CSS: &str = include_str!("../assets/remote/app.css");
 const APP_SERVICE_WORKER: &str = include_str!("../assets/remote/sw.js");
 
 /// スマホの画面の文言の鍵（ロケールの `remote_app_` の後ろ）。画面のスクリプトでも同じ名前で引く。
-const APP_MESSAGE_KEYS: [&str; 278] = [
+const APP_MESSAGE_KEYS: [&str; 279] = [
+    "logout_offline",
     "working_now",
     "terminal_new",
     "file_more",
@@ -886,7 +887,7 @@ pub(crate) fn start(
         };
         let port = listener.local_addr().map_or(port, |addr| addr.port());
         set(ServerStatus::Listening(port));
-        if let Err(error) = listen(listener, router).await {
+        if let Err(error) = listen(listener, router, Clock::default()).await {
             set(ServerStatus::Failed(error.to_string()));
         }
     });
@@ -904,7 +905,7 @@ fn router(
 }
 
 /// 応答の無い接続の扱い。スマホが電波の届かない所へ入ると、切れた知らせが届かないまま接続だけが残ります。
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Pulse {
     /// ping と `beat` を送る間隔。ping にはブラウザが自動で応答し、`beat` はスマホの画面が接続を確かめるのに使います。
     every: Duration,
@@ -912,6 +913,10 @@ struct Pulse {
     silent: Duration,
     /// この時間なにも届かなければ、接続を切ります。
     lost: Duration,
+    /// 何も起きなくても応答の無い時間を見直す間隔の上限（時計を差し替えるテストだけが短くする）。
+    look: Duration,
+    /// 応答の無い時間を測る時計。
+    clock: Clock,
 }
 
 impl Default for Pulse {
@@ -920,7 +925,58 @@ impl Default for Pulse {
             every: Duration::from_secs(20),
             silent: Duration::from_secs(45),
             lost: Duration::from_secs(180),
+            look: Duration::from_secs(180),
+            clock: Clock::default(),
         }
+    }
+}
+
+impl Pulse {
+    /// 応答の無い時間が `quiet` のとき、次に見直すまでの時間。
+    fn next_look(&self, quiet: Duration) -> Duration {
+        let limit = if quiet < self.silent {
+            self.silent
+        } else {
+            self.lost
+        };
+        limit
+            .saturating_sub(quiet)
+            .clamp(Duration::from_millis(10), self.look)
+    }
+}
+
+/// 応答の無い時間を測る時計。テストでは、手で進める時計に差し替えます（混んだ Mac で結果が変わらないように）。
+#[derive(Clone, Default)]
+struct Clock {
+    #[cfg(test)]
+    manual: Option<Arc<Mutex<ManualClock>>>,
+}
+
+#[cfg(test)]
+struct ManualClock {
+    now: std::time::Instant,
+    /// 応答があったと数えた回数。
+    marks: usize,
+}
+
+impl Clock {
+    fn now(&self) -> std::time::Instant {
+        #[cfg(test)]
+        if let Some(manual) = &self.manual {
+            return manual.lock().unwrap().now;
+        }
+        std::time::Instant::now()
+    }
+
+    /// 応答があったと数える時刻。
+    fn mark(&self) -> std::time::Instant {
+        #[cfg(test)]
+        if let Some(manual) = &self.manual {
+            let mut manual = manual.lock().unwrap();
+            manual.marks += 1;
+            return manual.now;
+        }
+        self.now()
     }
 }
 
@@ -1353,12 +1409,9 @@ impl ViewingGuard {
 
     /// 見ているとみなして送らなかった回答待ちの知らせのあとに、スマホから何も届いていなければ、画面にも届いていない。
     /// Mac の画面に渡し、まだ待っていればプッシュ通知を送らせる。
-    fn tell_missed(
-        &self,
-        missed: Option<(String, (crate::remote_push::Notice, std::time::Instant))>,
-    ) {
-        if let Some((device, (notice, at))) = missed
-            && at > self.heard.at()
+    fn tell_missed(&self, missed: Option<(String, (crate::remote_push::Notice, u64))>) {
+        if let Some((device, (notice, order))) = missed
+            && order > self.heard.last().1
         {
             let _ = self
                 .commands
@@ -1383,30 +1436,39 @@ impl Drop for ViewingGuard {
 
 /// スマホから最後に何かが届いた時刻。伝文ではなく TCP で届いたバイトで数えるので、大きな添付を受け取っている途中も進みます。
 #[derive(Clone)]
-struct Heard(Arc<Mutex<std::time::Instant>>);
+struct Heard {
+    clock: Clock,
+    /// 時刻と、順番（`remote_app::next_order`）。
+    last: Arc<Mutex<(std::time::Instant, u64)>>,
+}
 
 impl Heard {
-    fn new() -> Self {
-        Self(Arc::new(Mutex::new(std::time::Instant::now())))
+    fn new(clock: Clock) -> Self {
+        let last = Arc::new(Mutex::new((clock.now(), crate::remote_app::next_order())));
+        Self { clock, last }
     }
 
-    fn at(&self) -> std::time::Instant {
+    fn last(&self) -> (std::time::Instant, u64) {
         *self
-            .0
+            .last
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn mark(&self) {
         *self
-            .0
+            .last
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = std::time::Instant::now();
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            (self.clock.mark(), crate::remote_app::next_order());
     }
 }
 
 /// 届いたバイトの時刻を控える待ち受け。
-struct HeardListener(tokio::net::TcpListener);
+struct HeardListener {
+    listener: tokio::net::TcpListener,
+    clock: Clock,
+}
 
 struct HeardStream {
     stream: tokio::net::TcpStream,
@@ -1418,13 +1480,13 @@ impl axum::serve::Listener for HeardListener {
     type Addr = std::net::SocketAddr;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        let (stream, address) = axum::serve::Listener::accept(&mut self.0).await;
-        let heard = Heard::new();
+        let (stream, address) = axum::serve::Listener::accept(&mut self.listener).await;
+        let heard = Heard::new(self.clock.clone());
         (HeardStream { stream, heard }, address)
     }
 
     fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        self.0.local_addr()
+        self.listener.local_addr()
     }
 }
 
@@ -1487,9 +1549,13 @@ impl tokio::io::AsyncWrite for HeardStream {
     }
 }
 
-async fn listen(listener: tokio::net::TcpListener, router: Router) -> std::io::Result<()> {
+async fn listen(
+    listener: tokio::net::TcpListener,
+    router: Router,
+    clock: Clock,
+) -> std::io::Result<()> {
     axum::serve(
-        HeardListener(listener),
+        HeardListener { listener, clock },
         router.into_make_service_with_connect_info::<Heard>(),
     )
     .await
@@ -1516,7 +1582,7 @@ struct Wire {
 
 impl Wire {
     fn quiet(&self) -> Duration {
-        self.viewing.heard.at().max(self.moved).elapsed()
+        quiet(&self.viewing, &self.pulse, self.moved)
     }
 
     /// 応答の無い時間を見る。長ければ会話を見ていないとみなし、切るべきなら偽。
@@ -1530,13 +1596,7 @@ impl Wire {
 
     /// 次に `alive` を見るまでの時間。
     fn next_check(&self) -> Duration {
-        let quiet = self.quiet();
-        let limit = if quiet < self.pulse.silent {
-            self.pulse.silent
-        } else {
-            self.pulse.lost
-        };
-        limit.saturating_sub(quiet).max(Duration::from_millis(10))
+        self.pulse.next_look(self.quiet())
     }
 
     async fn send(&mut self, text: String) -> bool {
@@ -1565,7 +1625,7 @@ impl Wire {
 
     /// 送れたか。応答の無いスマホへの書き込みは止まったままになるので、待つ間も生存を確かめる。
     async fn push(&mut self, message: Message) -> bool {
-        let (viewing, pulse, moved) = (&self.viewing, self.pulse, self.moved);
+        let (viewing, pulse, moved) = (&self.viewing, &self.pulse, self.moved);
         let mut sending = std::pin::pin!(self.socket.send(message));
         // すぐ書けたのは手元のバッファに入っただけなので、進んだとは数えない
         tokio::select! {
@@ -1574,27 +1634,28 @@ impl Wire {
             () = std::future::ready(()) => {}
         }
         loop {
-            let quiet = viewing.heard.at().max(moved).elapsed();
+            let quiet = quiet(viewing, pulse, moved);
             if quiet >= pulse.silent {
                 viewing.silent();
             }
             if quiet >= pulse.lost {
                 return false;
             }
-            let limit = if quiet < pulse.silent {
-                pulse.silent
-            } else {
-                pulse.lost
-            };
             tokio::select! {
                 sent = &mut sending => {
-                    self.moved = std::time::Instant::now();
+                    self.moved = pulse.clock.mark();
                     return sent.is_ok();
                 }
-                () = tokio::time::sleep(limit - quiet) => {}
+                () = tokio::time::sleep(pulse.next_look(quiet)) => {}
             }
         }
     }
+}
+
+/// スマホから何も届かず、詰まっていた書き込みも進んでいない時間。
+fn quiet(viewing: &ViewingGuard, pulse: &Pulse, moved: std::time::Instant) -> Duration {
+    let last = viewing.heard.last().0.max(moved);
+    pulse.clock.now().saturating_duration_since(last)
 }
 
 /// つないでいる数を、接続が終わったら戻す。
@@ -1643,13 +1704,15 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String,
         .session_device(&session_id)
         .unwrap_or_default();
     let viewing = ViewingGuard::start(&shared.link, device, heard);
-    let pulse = shared.watchers.pulse;
+    let pulse = shared.watchers.pulse.clone();
+    let mut beat = tokio::time::interval(pulse.every);
+    beat.reset();
     let mut wire = Wire {
         socket,
         viewing,
         pulse,
         parts: hello.as_ref().is_some_and(|hello| hello["parts"] == true),
-        moved: std::time::Instant::now(),
+        moved: shared.watchers.pulse.clock.now(),
     };
     let mut snapshot = shared.link.snapshot.clone();
     let mut opened: Option<String> = None;
@@ -1700,8 +1763,6 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String,
     // 見張り（開いているファイル・変更の一覧）を付けられなかったときの付け直し（`AttachRetry`）
     let mut attach = AttachRetry::new();
     let watchers = shared.watchers.clone();
-    let mut beat = tokio::time::interval(pulse.every);
-    beat.reset();
     // 別のタスクで済んだ頼みの返事の伝文（Mac への知らせはタスクの中で送る）
     let (answered_tx, mut answered_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     // この接続で同時に動かす頼みの数
@@ -3337,13 +3398,14 @@ mod tests {
         repaint: Option<eframe::egui::Context>,
         watchers: Watchers,
     ) -> String {
+        let clock = watchers.pulse.clock.clone();
         let router = router_with(auth, rp(), link, &|key| key.to_owned(), repaint, watchers);
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
-            let _ = listen(listener, router).await;
+            let _ = listen(listener, router, clock).await;
         });
         format!("http://127.0.0.1:{port}")
     }
@@ -6122,7 +6184,11 @@ mod tests {
     {
         assert_eq!(
             run_scene("logout"),
-            json!({ "refused": [1, true, []], "agreed": [2, false, ["/"]], "empty": 0 })
+            json!({
+                "refused": [1, true, [], 1],
+                "agreed": [2, false, ["/"], 0],
+                "offline": [1, true, ["/", "/"], 0],
+            })
         );
         assert_eq!(run_scene("idle_calls"), json!([false, true, false]));
     }
@@ -6142,6 +6208,11 @@ mod tests {
             ])
         );
         assert_eq!(shown["editing"], json!(["保存", "キャンセル", ""]));
+        // 表示できないファイルでは、端末への保存を外に出す
+        assert_eq!(
+            shown["binary"],
+            json!([["端末に保存", ""], ["名前を変更", "ゴミ箱に入れる"]])
+        );
     }
 
     #[test]
@@ -6151,6 +6222,65 @@ mod tests {
             json!([["tanacode-ex-edits", "tanacode-ex-backs"], [], ["/"], 0])
         );
         assert_eq!(run_scene("unregistered_at_login"), json!([true, false]));
+    }
+
+    impl Clock {
+        fn manual() -> Self {
+            let clock = ManualClock {
+                now: std::time::Instant::now(),
+                marks: 0,
+            };
+            Self {
+                manual: Some(Arc::new(Mutex::new(clock))),
+            }
+        }
+
+        fn advance(&self, by: Duration) {
+            self.manual.as_ref().unwrap().lock().unwrap().now += by;
+        }
+
+        fn marks(&self) -> usize {
+            self.manual.as_ref().unwrap().lock().unwrap().marks
+        }
+
+        /// 応答が `before` 回より多く数えられるまで待つ。
+        async fn marked(&self, before: usize) {
+            until(|| self.marks() > before).await;
+        }
+
+        /// 何も届かなくなった接続の時計を、本番と同じ「見ていないとみなす時間」だけ進め、見ていないとみなされるのを待つ。
+        /// 読むのをやめる前に送られた物の応答が、進めたあとに届くことがあるので、そのときは数え直す。それでも、最後の
+        /// 応答からこの時間より長くかかるなら、いつまでも終わらない。
+        async fn silence(&self, viewing: &crate::remote_app::Viewing) {
+            loop {
+                let marks = self.marks();
+                self.advance(Pulse::default().silent);
+                until(|| viewing.devices_on("a1").is_empty() || self.marks() > marks).await;
+                if viewing.devices_on("a1").is_empty() {
+                    return;
+                }
+            }
+        }
+
+        /// さらに進めて、切れるのを待つ。
+        async fn cut(&self, viewing: &crate::remote_app::Viewing) {
+            assert!(viewing.opened().contains("a1"), "まだつながっている");
+            let pulse = Pulse::default();
+            self.advance(pulse.lost - pulse.silent);
+            until(|| !viewing.opened().contains("a1")).await;
+        }
+    }
+
+    /// 時間の決まりは本番と同じで、時計だけを手で進める。
+    fn by_hand() -> (Pulse, Clock) {
+        let clock = Clock::manual();
+        let pulse = Pulse {
+            every: Duration::from_millis(50),
+            look: Duration::from_millis(10),
+            clock: clock.clone(),
+            ..Pulse::default()
+        };
+        (pulse, clock)
     }
 
     /// `pulse` で生存を確かめる待ち受けにつなぎ、会話 a1 を開いた接続。
@@ -6204,27 +6334,26 @@ mod tests {
     #[tokio::test]
     async fn 遅い回線で大きな伝文を受け取っている途中は_切らない() {
         use tokio::io::AsyncWriteExt;
-        let (app, mut stream) = opened_with(Pulse {
-            every: Duration::from_millis(100),
-            silent: Duration::from_millis(500),
-            lost: Duration::from_millis(1000),
-        })
-        .await;
+        let (pulse, clock) = by_hand();
+        let (app, mut stream) = opened_with(pulse).await;
+        let viewing = app.link().viewing;
         // 1 つの伝文を、切る時間より長くかけて少しずつ送る（ブラウザと同じく、途中に ping の応答は挟まらない）
-        let body = json!({ "type": "visible", "visible": true, "pad": "x".repeat(200_000) });
+        let body = json!({ "type": "open", "agent": "a1", "depth": 7, "pad": "x".repeat(200_000) });
         let body = body.to_string();
         let mut frame = vec![0x81, 0x80 | 127];
         frame.extend((body.len() as u64).to_be_bytes());
         frame.extend([0; 4]);
         frame.extend(body.as_bytes());
-        for part in frame.chunks(frame.len() / 25 + 1) {
+        for part in frame.chunks(frame.len() / 14 + 1) {
+            let marks = clock.marks();
             stream.get_mut().write_all(part).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            assert_eq!(app.link().viewing.devices_on("a1").len(), 1);
+            clock.marked(marks).await;
+            clock.advance(Duration::from_secs(20));
+            assert_eq!(viewing.devices_on("a1").len(), 1);
         }
-        // 途中で止まれば、これまでどおり切る
-        let viewing = app.link().viewing;
-        until(|| !viewing.opened().contains("a1")).await;
+        // 止まれば、これまでどおり切る
+        clock.silence(&viewing).await;
+        clock.cut(&viewing).await;
     }
 
     /// 分けた伝文を 1 つ受け取る（分けていない伝文は頭の文字が `{`）。
@@ -6269,40 +6398,34 @@ mod tests {
 
     #[tokio::test]
     async fn 圏外になったら_大きな伝文の後や途中でも_決めた時間で見ていないとみなす() {
-        let pulse = Pulse {
-            every: Duration::from_millis(200),
-            silent: Duration::from_millis(1000),
-            lost: Duration::from_millis(2000),
-        };
         // 大きな伝文を全部受け取ってから・途中まで受け取ってから、読むのをやめる
         let list = json!({ "pad": "x".repeat(12 * 1024 * 1024) }).to_string();
         for whole in [true, false] {
+            let (pulse, clock) = by_hand();
             let (app, mut stream) = opened_with(pulse).await;
+            let viewing = app.link().viewing;
             publish_list(&app, &list);
             let mut parts = 0;
+            let mut marks = clock.marks();
             loop {
                 let part = next_part(&mut stream).await;
-                if !part.starts_with('{') {
-                    parts += 1;
+                if part.starts_with('{') {
+                    continue;
                 }
+                parts += 1;
                 if part.starts_with(PART_LAST) || (!whole && parts == 20) {
                     break;
                 }
-                // 遅い回線。全部で `lost` より長くかかっても、読んでいる間は見ているまま
-                if whole {
-                    tokio::time::sleep(Duration::from_millis(13)).await;
-                    assert_eq!(app.link().viewing.devices_on("a1").len(), 1);
+                // 遅い回線。全部で切る時間より長くかかっても、読んでいる間は見ているまま
+                if parts % 10 == 0 {
+                    clock.marked(marks).await;
+                    clock.advance(Duration::from_secs(20));
+                    marks = clock.marks();
+                    assert_eq!(viewing.devices_on("a1").len(), 1);
                 }
             }
-            let gone = std::time::Instant::now();
-            let viewing = app.link().viewing;
-            until(|| viewing.devices_on("a1").is_empty()).await;
-            let took = gone.elapsed();
-            assert!(
-                took < pulse.silent + Duration::from_secs(3),
-                "{whole}: {took:?}"
-            );
-            until(|| !viewing.opened().contains("a1")).await;
+            clock.silence(&viewing).await;
+            clock.cut(&viewing).await;
             drop(stream);
         }
     }
@@ -6310,11 +6433,6 @@ mod tests {
     #[tokio::test]
     async fn 見ているはずのスマホに届いていない回答待ちは_応答が無くなったときに_1_回だけ知らせる()
     {
-        let quick = Pulse {
-            every: Duration::from_millis(100),
-            silent: Duration::from_millis(500),
-            lost: Duration::from_millis(1200),
-        };
         let notice = crate::remote_push::Notice {
             agent: "a1".to_owned(),
             title: "@a1".to_owned(),
@@ -6332,26 +6450,28 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         // 読むのをやめた端末（ping にも応答しない）
-        let (app, stream) = opened_with(quick).await;
+        let (pulse, clock) = by_hand();
+        let (app, stream) = opened_with(pulse).await;
         let viewing = app.link().viewing;
         assert_eq!(viewing.watching(&notice).len(), 1);
-        until(|| viewing.devices_on("a1").is_empty()).await;
+        clock.silence(&viewing).await;
         let told = missed(&app);
         assert_eq!(told.len(), 1);
         assert!(told[0].only.is_some());
         assert_eq!(told[0].body, notice.body);
         // 切るときに、もう一度は知らせない
-        until(|| !viewing.opened().contains("a1")).await;
+        clock.cut(&viewing).await;
         assert_eq!(missed(&app), []);
         drop(stream);
         // 知らせのあとに応答した端末には届いているので、そのあと切れても知らせない
-        let (app, mut stream) = opened_with(quick).await;
+        let (pulse, clock) = by_hand();
+        let (app, mut stream) = opened_with(pulse).await;
         let viewing = app.link().viewing;
         viewing.watching(&notice);
-        for _ in 0..4 {
+        let marks = clock.marks();
+        while clock.marks() == marks {
             next_text(&mut stream).await;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
         drop(stream);
         until(|| !viewing.opened().contains("a1")).await;
         assert_eq!(missed(&app), []);
@@ -7964,61 +8084,22 @@ mod tests {
 
     #[tokio::test]
     async fn 応答の無い接続は_会話を見ていないとみなしてから切り_応答のある接続は残す() {
-        use futures_util::SinkExt;
-        use tokio_tungstenite::tungstenite::Message as Ws;
-        let auth = RemoteAuth::memory();
-        let app = crate::remote_app::AppSide::default();
-        let watchers = Watchers {
-            pulse: Pulse {
-                every: Duration::from_millis(100),
-                silent: Duration::from_millis(600),
-                lost: Duration::from_millis(2500),
-            },
-            ..Watchers::default()
-        };
-        let base = serve_watching(auth.clone(), app.link(), None, watchers).await;
-        let mut phone = Phone::new();
-        phone.pair(&auth, &rp());
-        let token = phone.login(&auth, &rp()).unwrap().token;
-        let cookie = format!("{SESSION_COOKIE}={token}");
-        let challenge = auth.lock().challenge(Purpose::Ticket);
-        let ticket = auth
-            .lock()
-            .ticket(&token, &challenge, &phone.binding_sign(&challenge))
-            .unwrap();
-        let mut stream = ws_connect(&base, Some(&cookie), Some("https://mac.example.ts.net"))
-            .await
-            .unwrap();
-        for message in [
-            json!({ "type": "hello", "ticket": ticket, "patch": true }),
-            json!({ "type": "open", "agent": "a1" }),
-        ] {
-            stream.send(Ws::text(message.to_string())).await.unwrap();
-        }
+        let (pulse, clock) = by_hand();
+        let (app, mut stream) = opened_with(pulse).await;
         let viewing = app.link().viewing;
         // 読んでいる間は、ping に自動で応答する。画面のスクリプトには `beat` が届く
-        let until = tokio::time::Instant::now() + Duration::from_millis(1500);
-        let mut beats = 0;
-        while tokio::time::Instant::now() < until {
-            if next_text(&mut stream).await == Some(json!({ "type": "beat" })) {
-                beats += 1;
+        for _ in 0..12 {
+            let marks = clock.marks();
+            while clock.marks() == marks {
+                let message = next_text(&mut stream).await;
+                assert_eq!(message, Some(json!({ "type": "beat" })));
             }
+            clock.advance(Duration::from_secs(20));
         }
-        assert!(beats >= 3, "{beats}");
         assert_eq!(viewing.devices_on("a1").len(), 1);
         // 読むのをやめると応答も返らない。先に見ていないとみなし、そのあとで切る
-        let wait = async |done: &dyn Fn() -> bool| {
-            for _ in crate::test_wait::tries() {
-                if done() {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            panic!("変わらない");
-        };
-        wait(&|| viewing.devices_on("a1").is_empty()).await;
-        assert!(viewing.opened().contains("a1"), "まだつながっている");
-        wait(&|| !viewing.opened().contains("a1")).await;
+        clock.silence(&viewing).await;
+        clock.cut(&viewing).await;
         drop(stream);
     }
 

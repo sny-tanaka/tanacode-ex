@@ -886,7 +886,7 @@ impl AuthState {
     /// ログアウト。
     pub(crate) fn logout(&mut self, token: &str) {
         if let Some(id) = self.session(token, false) {
-            // 端末にはログアウトしたあとも通知の内容が出るので、届けるのをやめる（ログインすると、画面が購読を送り直す）
+            // 端末にはログアウトしたあとも通知の内容が出るので、届けるのをやめる（端末の側の購読は、画面が解除する）
             self.remove_push(&id);
             self.sessions.remove(&id);
             self.tickets.retain(|ticket| ticket.session_id != id);

@@ -1459,6 +1459,7 @@
   "remote_app_working_now": "{name} is working",
   "remote_app_terminal_new": "New terminal ({place})",
   "remote_app_file_more": "More actions",
+  "remote_app_logout_offline": "Your Mac couldn't be told about the logout. Drafts and notifications were removed from this phone, but the login is still active on the Mac (it ends after 30 minutes without use). To end it now, press Disconnect under Remote access in Settings on the Mac.",
   "remote_app_logout_confirm": "Logging out deletes drafts and unsaved edits from this phone. Log out?",
   "remote_app_error_offline": "Not connected to the Mac.",
   "remote_app_changes": "Changes",

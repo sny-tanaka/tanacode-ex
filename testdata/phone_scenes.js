@@ -203,18 +203,27 @@ const Scenes = (() => {
       const seen = {};
       const localStorage = Page.storage();
       const kept = () => localStorage.getItem('tanacode-ex-drafts') !== null;
+      let subscribed = 1;
+      const subscription = { unsubscribe: async () => { subscribed -= 1; } };
       localStorage.setItem('tanacode-ex-drafts', '[["a1","書きかけ"]]');
       await start('#a=a1', { localStorage });
+      navigator.serviceWorker.getRegistration = async () => ({ pushManager: { getSubscription: async () => (subscribed ? subscription : null) } });
+      const now = () => [Page.asked.length, kept(), [...Page.left], subscribed];
       Page.agree = false;
       await press(Page.find('#logout'));
-      seen.refused = [Page.asked.length, kept(), [...Page.left]];
+      seen.refused = now();
       Page.agree = true;
       await press(Page.find('#logout'));
       await Page.advance(10);
-      seen.agreed = [Page.asked.length, kept(), [...Page.left]];
+      seen.agreed = now();
+      // 書きかけが無ければ聞かない。Mac に届かなくても端末の購読は解除し、届かなかったことを知らせる
       Page.asked.length = 0;
+      subscribed = 1;
+      globalThis.fetch = () => new Promise(() => {});
       await press(Page.find('#logout'));
-      seen.empty = Page.asked.length;
+      await Page.advance(11000);
+      seen.offline = now();
+      seen.offline[1] = Page.asked[0] === M.logout_offline;
       return seen;
     },
     // 人が触っていない間に画面がひとりでに送る頼みには、印が付く
@@ -244,6 +253,12 @@ const Scenes = (() => {
       Page.find('.sheet-dialog').close();
       await press(button(M.file_edit));
       seen.editing = tools();
+      Page.agree = true;
+      await move('#a=a1&f=a.zip');
+      await Page.reply(Page.calls('read_file').pop(), { kind: 'binary', name: 'a.zip' });
+      const outside = tools();
+      await press(Page.find('.file-tools').querySelector('.row-action'));
+      seen.binary = [outside, labels(Page.all('.bar-menu-row').filter((node) => node.closest('.sheet-dialog')))];
       return seen;
     },
     // Mac で端末の登録が解除された: 端末に残した書きかけを、確認せずに全部消す

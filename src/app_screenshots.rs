@@ -6492,11 +6492,16 @@ fn screenshots_review_fixes() {
         agent.run_started = Some(0.0);
         let request = "税率の変更をレビューして、端数の扱いを確かめてください。";
         agent.items.push(ChatItem::User(request.to_owned()));
+        agent.run_item = Some(agent.items.len() - 1);
         app.select_channel(0);
         side(app, WorkbenchTab::Overview);
     });
     shoot_with("20b-ask-again", |app, _| {
-        let root_post = post_id(app, "`src/tax.ts` を直しました");
+        // worktree の用意を待たず、すぐ始めようとして断られる形にする。
+        app.preparing_worktrees.clear();
+        app.preparing_notes.clear();
+        let text = "@coder @reviewer 端数の扱いをそろえてください。".to_owned();
+        let root_post = app.channels[0].post(Member::User, text, None, vec![]);
         let at = (app.channels[0].id.clone(), root_post.clone());
         let now = store::now_secs();
         for name in ["coder", "reviewer"] {
@@ -6507,7 +6512,6 @@ fn screenshots_review_fixes() {
         let coder = app.agents[index_of(app, "coder")].key.clone();
         app.settings.connections.clear();
         app.ask_again(0, &root_post, &coder, 0.0);
-        app.open_thread(root_post);
         side(app, WorkbenchTab::Overview);
     });
     shoot_acting(
@@ -6579,16 +6583,20 @@ fn screenshots_review_fixes() {
     );
     for (name, narrow, up) in [
         ("20f-latest-card", false, 70.0),
-        ("20f-latest-card-narrow", true, 110.0),
+        ("20f-latest-card-narrow", true, 70.0),
     ] {
         shoot_acting(
             name,
-            |app, _| side(app, WorkbenchTab::Overview),
-            |h| {
+            |app, _| {
+                // スレッドを開くと列が狭くなり、カードのボタンが縦に積まれる。
                 if narrow {
-                    narrow_chat(h);
+                    let root_post = post_id(app, "`src/tax.ts` を直しました");
+                    app.open_thread(root_post);
                 }
-                wheel(h, egui::pos2(500.0, 300.0), up);
+                side(app, WorkbenchTab::Overview);
+            },
+            |h| {
+                wheel(h, egui::pos2(400.0, 300.0), up);
                 steps(h, 10);
             },
         );
@@ -6597,6 +6605,8 @@ fn screenshots_review_fixes() {
         let app = TanacodeApp::with_settings(&egui::Context::default(), Settings::default(), true);
         let mut h = harness(app);
         steps(&mut h, 3);
+        h.get_by_label("後で決める").scroll_to_me();
+        steps(&mut h, 20);
         h.get_by_label("後で決める").click();
         steps(&mut h, 3);
         shoot(&mut h, "20g-welcome-later");
@@ -6648,6 +6658,7 @@ fn screenshots_review_fixes() {
             },
             |h| {
                 narrow_chat(h);
+                h.hover_at(egui::pos2(5.0, 5.0));
                 steps(h, 5);
             },
         );

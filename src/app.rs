@@ -20783,16 +20783,18 @@ impl TanacodeApp {
             };
             // コマンドは文字列が完全に同じ物だけを許しているので、全文を出して見分けられるようにする。
             let command = matches!(item, Remembered::Command(_));
-            let align = if command { Align::Min } else { Align::Center };
             ui.horizontal(|ui| {
                 ui.set_width(width);
-                ui.with_layout(Layout::right_to_left(align), |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                     let label = self.l.t("session_allowed_remove");
                     if icon_button(ui, Icon::Close, ButtonStyle::Small, &label, true).clicked() {
                         permissions.forget(item);
                     }
-                    ui.with_layout(Layout::left_to_right(align), |ui| {
-                        icon.show(ui, IconSize::Small, theme::TEXT_SECONDARY);
+                    ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
+                        // 何行になっても、アイコンは × と同じ高さに置く。
+                        let size = Vec2::new(IconSize::Small.px(), tokens::CTL_SM);
+                        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                        icon.paint(ui, rect.center(), IconSize::Small, theme::TEXT_SECONDARY);
                         if command {
                             ui.vertical(|ui| {
                                 let id = ("session_allowed", &text);
@@ -20803,10 +20805,8 @@ impl TanacodeApp {
                             });
                             return;
                         }
-                        ui.add(
-                            egui::Label::new(RichText::new(text).color(theme::TEXT_PRIMARY))
-                                .truncate(),
-                        );
+                        // 終わりに効く範囲を書いてあるので、切らずに折り返す。
+                        ui.vertical(|ui| ui.prose(RichText::new(text).color(theme::TEXT_PRIMARY)));
                     });
                 });
             });

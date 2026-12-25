@@ -963,9 +963,18 @@ pub(crate) fn notification(
                     |ui| {
                         let (icon, color) = view.kind.icon();
                         icon.show(ui, IconSize::Small, color);
-                        ui.add(
-                            text(TextRole::Caption, view.place, theme::TEXT_SECONDARY).truncate(),
-                        );
+                        // 長い場所の文が、右の時刻と × の幅まで使わないようにする。
+                        let time = view.time.to_owned();
+                        let font = TextRole::Caption.font();
+                        let time = ui
+                            .painter()
+                            .layout_no_wrap(time, font, theme::TEXT_SECONDARY);
+                        let right = time.size().x + tokens::CTL_SM + tokens::SP_8 * 2.0;
+                        ui.scope(|ui| {
+                            ui.set_max_width((ui.available_width() - right).max(0.0));
+                            let place = text(TextRole::Caption, view.place, theme::TEXT_SECONDARY);
+                            ui.add(place.truncate());
+                        });
                         ui.add(text(TextRole::Caption, view.time, theme::TEXT_SECONDARY));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if icon_button(ui, Icon::Close, ButtonStyle::Small, dismiss_label, true)
@@ -1024,4 +1033,33 @@ pub(crate) fn notification(
         action = Some(NotificationAction::Open);
     }
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 通知の場所が長くても_時刻と閉じるボタンは重ならない() {
+        use egui_kittest::kittest::Queryable;
+        let place = "#invoice › スレッド「とても長い呼び名のスレッドの最初の投稿の文」".repeat(2);
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(Vec2::new(600.0, 200.0))
+            .with_context_setup(theme::apply)
+            .build_ui(move |ui| {
+                let view = NotificationView {
+                    kind: NotificationKind::Mention,
+                    place: &place,
+                    time: "23:12",
+                    name: "@coder",
+                    text: "終わりました",
+                    avatar: &|_, _| {},
+                };
+                notification(ui, "test", &view, "閉じる");
+            });
+        harness.run_steps(3);
+        let time = harness.get_by_label("23:12").rect();
+        let close = harness.get_by_label("閉じる").rect();
+        assert!(time.right() <= close.left(), "{time:?} {close:?}");
+    }
 }

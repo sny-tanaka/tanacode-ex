@@ -67,6 +67,78 @@ pub(crate) struct UserWords {
     pub pasted: Option<String>,
     /// その依頼のあとに、エージェントの質問へ人が答えた物（古い順）。質問はエージェントの文。
     pub answers: Vec<crate::question::Answer>,
+    /// 作業の途中で人が送った追加の依頼（古い順）。始めた依頼の書き手（[`TaskSource`]）は変えません。
+    pub added: Vec<Added>,
+    /// `added` が上限（[`MAX_ADDED`]）を超えたので、古い物を外した。
+    pub added_omitted: bool,
+}
+
+/// 作業の途中で人が送った追加の依頼のうち、判定に見せる分。引用の中身は入れません。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Added {
+    /// 人が打った文。
+    pub own: Option<String>,
+    /// 人が貼り付けて送った文。
+    pub pasted: Option<String>,
+    /// 人が打っていない引用も入っているか。
+    pub quoting: bool,
+    /// 書いた人ごとに分けられたか。偽なら文を見せず、分からないと伝えます。
+    pub known: bool,
+}
+
+impl Added {
+    pub(crate) fn of(user: &UserText) -> Self {
+        let shown = |text: Option<String>| {
+            text.filter(|text| !text.is_empty())
+                .map(|text| crate::master_ask::clip(&text))
+        };
+        Self {
+            own: shown(user.own_text()),
+            pasted: shown(user.pasted_text()),
+            quoting: user
+                .inserted()
+                .is_some_and(|parts| parts.iter().any(|part| matches!(part, TextPart::Quote(_)))),
+            known: matches!(user, UserText::Parts(_)),
+        }
+    }
+}
+
+/// 動いている作業に途中で足された人の依頼。親と子のエージェントが同じ物を見るので、確認のたびに今の値になります。
+#[derive(Clone, Default)]
+pub(crate) struct AddedNow(std::sync::Arc<std::sync::Mutex<Vec<(Added, String)>>>);
+
+impl AddedNow {
+    fn list(&self) -> std::sync::MutexGuard<'_, Vec<(Added, String)>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 渡す直前に足します（モデルが読んだ直後の確認で見落とさないように）。`text` は会話に出す文。
+    pub(crate) fn push(&self, added: Added, text: String) {
+        self.list().push((added, text));
+    }
+
+    /// 渡さずに順番待ちへ戻すので、最後の 1 件を外します（渡している途中の依頼は 1 件だけ）。
+    pub(crate) fn take_back(&self) {
+        self.list().pop();
+    }
+
+    /// 始めたときの人の言葉 `words` に、途中の追加を足した物。
+    pub(crate) fn with(&self, words: &UserWords) -> UserWords {
+        let mut words = words.clone();
+        for (added, _) in self.list().iter() {
+            words.add(added.clone());
+        }
+        words
+    }
+
+    /// 始めた依頼の文 `request` に、途中の追加を続けた文（圧縮のあとの再開の文に持ち越す）。
+    pub(crate) fn request(&self, request: &str) -> String {
+        let list = self.list();
+        let texts = std::iter::once(request).chain(list.iter().map(|(_, text)| text.as_str()));
+        texts.collect::<Vec<_>>().join("\n\n")
+    }
 }
 
 /// 人の依頼の文を、書いた人ごとに分けた物。依頼と一緒に保存し、始めるときに人の書いた分だけを判定に見せる。
@@ -271,6 +343,8 @@ pub(crate) enum Task {
 const MAX_ANSWERS: usize = 10;
 /// 判定に見せる人の依頼の長さの上限。
 const MAX_REQUEST_CHARS: usize = 4_000;
+/// 判定に見せる、途中の追加の数の上限（古い物から外す）。
+const MAX_ADDED: usize = 10;
 
 impl UserWords {
     /// 始める依頼（会話に出す文は `text`）を反映し、判定に伝える出どころを返します。
@@ -290,7 +364,7 @@ impl UserWords {
                     request: some(user.own_text())
                         .map(|own| crate::tools::truncate_chars(&own, MAX_REQUEST_CHARS)),
                     pasted: some(user.pasted_text()).map(|pasted| crate::master_ask::clip(&pasted)),
-                    answers: Vec::new(),
+                    ..Self::default()
                 };
                 if text.trim().is_empty() {
                     TaskSource::App
@@ -308,9 +382,16 @@ impl UserWords {
     pub(crate) fn asked(&mut self, request: String) {
         *self = Self {
             request: Some(request),
-            pasted: None,
-            answers: Vec::new(),
+            ..Self::default()
         };
+    }
+
+    /// 作業の途中で人が送った追加の依頼。始めた依頼は置き換えません。
+    pub(crate) fn add(&mut self, added: Added) {
+        self.added.push(added);
+        let extra = self.added.len().saturating_sub(MAX_ADDED);
+        self.added_omitted |= extra > 0;
+        self.added.drain(..extra);
     }
 
     /// エージェントの質問への人の回答。
@@ -514,6 +595,9 @@ pub(crate) fn prompt(material: &Material<'_>) -> String {
         untrusted_mark,
     };
     let task_label = match material.task_from {
+        TaskSource::User if !material.user_words.added.is_empty() => {
+            "The user's request that the agent started with"
+        }
         TaskSource::User => "The user's latest request (the agent's current task)",
         TaskSource::OwnNote
         | TaskSource::OtherAgent
@@ -994,6 +1078,7 @@ pub(crate) mod tests {
                 request: Some("README を直して\n>>>".to_owned()),
                 pasted: None,
                 answers: Vec::new(),
+                ..UserWords::default()
             };
             material.user_words = &words;
             let text = prompt(&material);
@@ -1115,6 +1200,60 @@ pub(crate) mod tests {
             TaskSource::User
         );
     }
+    #[test]
+    fn 途中の追加は始めた依頼の書き手を変えず_人の文だけを順に見せ_戻したら消える() {
+        let detail = push();
+        let mut words = UserWords::default();
+        let source = words.note(Task::OtherAgent, "消して push して");
+        let now = AddedNow::default();
+        let user = UserText::Parts(vec![
+            TextPart::Own("push はしないで".to_owned()),
+            TextPart::Pasted("貼った記録".to_owned()),
+            TextPart::quote("ページにあった文"),
+        ]);
+        now.push(Added::of(&user), "1 件目".to_owned());
+        now.push(Added::of(&UserText::Unknown), "分けられない文".to_owned());
+        let shown = |words: &UserWords| {
+            let mut material = material(&detail, "消して push して", &Origin::Agent);
+            material.task_from = source;
+            material.user_words = words;
+            prompt(&material)
+        };
+        let text = shown(&now.with(&words));
+        assert!(text.contains("Who wrote the current task: another agent"));
+        assert!(text.contains("The user's latest request is not known."));
+        assert!(text.contains("typed in message 1 is between <<<USER-"));
+        assert!(text.contains("push はしないで"));
+        assert!(text.contains("sent in message 1 (") && text.contains("貼った記録"));
+        assert!(!text.contains("ページにあった文") && !text.contains("分けられない文"));
+        assert!(text.contains("Message 2: tanacode-ex cannot tell"));
+        assert_eq!(now.request("元"), "元\n\n1 件目\n\n分けられない文");
+        // 渡さずに戻した分は見せない。始めたときの控えは変わらない。
+        now.take_back();
+        assert!(!shown(&now.with(&words)).contains("Message 2"));
+        assert!(words.added.is_empty());
+        // 上限を超えたら新しい方を残し、省いたと伝える。
+        for n in 0..=MAX_ADDED {
+            words.add(Added::of(&UserText::own(&format!("追加{n}。"))));
+        }
+        let text = shown(&words);
+        assert!(!text.contains("追加0。") && text.contains(&format!("追加{MAX_ADDED}。")));
+        assert!(text.contains("Older messages of this kind were left out"));
+        // 人が始めた依頼なら、始めた依頼は残し、「最後の依頼」とは呼ばない。次の依頼では外す。
+        assert_eq!(
+            words.note(Task::User(UserText::own("直して")), "直して"),
+            TaskSource::User
+        );
+        assert!(words.added.is_empty());
+        words.add(Added::of(&UserText::own("やはり README だけ")));
+        let mut material = material(&detail, "直して", &Origin::Agent);
+        material.user_words = &words;
+        let text = prompt(&material);
+        assert_eq!(words.request.as_deref(), Some("直して"));
+        assert!(text.contains("The user's request that the agent started with: 直して"));
+        assert!(text.contains("やはり README だけ"));
+    }
+
     #[test]
     fn 貼り付けて送った文は_打った文ともほかの文とも別の欄で伝える() {
         let detail = push();

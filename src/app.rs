@@ -16298,6 +16298,7 @@ impl TanacodeApp {
             // 依頼を始めるとき（`start_run`）に決める。
             request_from: TaskSource::default(),
             user_words: Default::default(),
+            added: Default::default(),
             // ターミナルはチャンネルの持ち物なので、同じチャンネルのターミナルを読み書きできる。
             terminals: Some((self.terminals.clone(), terminal_owner)),
             browser: Some((self.browsers.clone(), agent.key.clone())),

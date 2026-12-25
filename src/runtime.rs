@@ -689,6 +689,8 @@ pub(crate) struct AgentEnv {
     pub request_from: crate::judge::TaskSource,
     /// 人が書いた物だけを集めた物（`request` が人の文でないとき、判定に別に見せる）。
     pub user_words: crate::judge::UserWords,
+    /// 作業の途中で人が送った追加の依頼。子エージェントの確認にも反映するので、子と分け合います。
+    pub added: crate::judge::AddedNow,
     /// 裏で動かすコマンドと、その持ち主のエージェント。
     pub background: Option<(crate::background::Background, String)>,
     /// 利用者のターミナルと、このエージェントの ID。
@@ -1485,7 +1487,7 @@ fn resume_from_memo(
     let lists = store.lists(agent, false).unwrap_or_default();
     let channel = channel_memo(env).map(|(store, channel)| crate::compact::ChannelResume {
         memo: crate::channel_memo::resume_section(store, channel),
-        request: env.request.clone(),
+        request: env.added.request(&env.request),
     });
     let mut resume =
         crate::compact::resume_text(&lists, trigger, stopped.as_ref(), skipped, channel.as_ref());
@@ -5880,10 +5882,11 @@ async fn judge_step(
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let user_words = env.added.with(&env.user_words);
     let material = crate::judge::Material {
         task: &env.request,
         task_from: env.request_from,
-        user_words: &env.user_words,
+        user_words: &user_words,
         folder: &folder,
         detail,
         risk,
@@ -5956,7 +5959,7 @@ async fn ask_master(
         from_master: env.master.is_some(),
         task: env.request.clone(),
         task_from: env.request_from,
-        user_words: env.user_words.clone(),
+        user_words: env.added.with(&env.user_words),
         channel: answers.channel.clone(),
         purpose: answers.purpose.clone(),
         subject,
@@ -7250,6 +7253,7 @@ mod tests {
             request: String::new(),
             request_from: Default::default(),
             user_words: Default::default(),
+            added: Default::default(),
             background: None,
             compact: None,
             workflows: None,
@@ -7660,6 +7664,7 @@ mod tests {
             request: String::new(),
             request_from: Default::default(),
             user_words: Default::default(),
+            added: Default::default(),
             background: None,
             compact: None,
             workflows: None,
@@ -14754,6 +14759,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             request: String::new(),
             request_from: Default::default(),
             user_words: Default::default(),
+            added: Default::default(),
             background: None,
             compact: None,
             workflows: None,
@@ -15314,6 +15320,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"見まし�
             request: String::new(),
             request_from: Default::default(),
             user_words: Default::default(),
+            added: Default::default(),
             background: None,
             compact: None,
             workflows: Some((crate::workflow::WorkflowStore::memory(), "me".to_owned())),
@@ -15829,6 +15836,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"見まし�
             request: String::new(),
             request_from: Default::default(),
             user_words: Default::default(),
+            added: Default::default(),
             background: None,
             compact: None,
             workflows: None,
@@ -19893,6 +19901,7 @@ sleep 30
             request: String::new(),
             request_from: Default::default(),
             user_words: Default::default(),
+            added: Default::default(),
             background: None,
             compact: None,
             workflows: None,

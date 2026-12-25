@@ -16,52 +16,17 @@
 # - 公開されるログに、普段のユーザー名と Mac の名前を出さない。
 set -eu
 
-REPO=sny-tanaka/tanacode-ex
 LABEL=tanacode-ex-release
 CI_USER=tanacodeci
 CI_HOME="/Users/$CI_USER"
 # Homebrew の cmake と ninja は、CI 専用のユーザーからも使える。
 CI_PATH="$CI_HOME/.cargo/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-# ログインシェルでないターミナル（アプリの中のターミナルなど）でも、Homebrew の gh・cmake・ninja を見つける。
-PATH="$PATH:/opt/homebrew/bin"
-export PATH
+SCRIPTS="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+. "$SCRIPTS/own-mac-common.sh"
 
-stop() {
-  printf '%s\n' "$1" >&2
-  exit 1
-}
-
-# CI 専用のユーザーで動かす。普段のユーザーの環境変数（トークンやパス）は渡さない。
+# CI 専用のユーザーで動かす。
 as_ci() {
-  sudo -H -u "$CI_USER" /usr/bin/env -i HOME="$CI_HOME" USER="$CI_USER" LOGNAME="$CI_USER" SHELL=/bin/zsh \
-    PATH="$CI_PATH" LANG=en_US.UTF-8 "$@"
-}
-
-need_tools() {
-  [ "$(uname -s) $(uname -m)" = 'Darwin arm64' ] || stop 'Apple silicon の Mac で実行してください'
-  [ "$(id -u)" != 0 ] || stop 'sudo を付けずに、普段のユーザーで実行してください'
-  for TOOL in gh cmake ninja; do
-    command -v "$TOOL" >/dev/null || stop "$TOOL がありません。brew install $TOOL でインストールしてください"
-  done
-  xcrun --find clang >/dev/null 2>&1 || stop 'Xcode Command Line Tools がありません。xcode-select --install を実行してください'
-}
-
-user_exists() {
-  id "$CI_USER" >/dev/null 2>&1
-}
-
-# 作成が途中で止まると、UID のないユーザーが残ることがある。そのときも true になる。
-record_exists() {
-  dscl . -read "/Users/$CI_USER" >/dev/null 2>&1
-}
-
-# CI 専用のユーザーの設定を、指定した値にする。すでに同じなら何もしない。
-set_user() {
-  [ "$(dscl . -read "/Users/$CI_USER" "$1" 2>/dev/null)" = "$1: $2" ] || sudo dscl . -create "/Users/$CI_USER" "$1" "$2"
-}
-
-tell_dialog() {
-  echo 'Mac の画面に、コンピュータの管理を求める確認が出たら、許可してください。答えるまで先へ進みません（スマホからは見えません）。'
+  as_user "$CI_USER" PATH="$CI_PATH" "$@"
 }
 
 # 依存ライブラリのビルド結果を、CI 専用のユーザーのフォルダに最新の 1 つだけ残す（$CACHE/saved）。
@@ -104,7 +69,7 @@ save_cache() {
 }
 
 clear_cache() {
-  user_exists || stop "$CI_USER はありません"
+  user_exists "$CI_USER" || stop "$CI_USER はありません"
   ! pgrep -u "$CI_USER" -f 'Runner\.Listener' >/dev/null || stop 'CI の実行中です。終わってから実行してください'
   sudo rm -rf "/Users/$CI_USER/build-cache"
   echo '残したビルド結果を削除しました。'
@@ -114,40 +79,17 @@ setup() {
   need_tools
   echo "CI 専用のユーザー ${CI_USER}（管理者権限なし）を作成し、そのユーザーに Rust をインストールします。"
   sudo -v
-  if record_exists && ! user_exists; then
-    stop "作成の途中で止まったユーザー $CI_USER が残っています。./scripts/ci-on-own-mac.sh remove で削除してから、もう一度実行してください"
-  fi
   tell_dialog
-  # グループも専用にする。既定の staff のままだと、普段のユーザーと同じグループになり、読めるファイルが増えるため。
-  dscl . -read "/Groups/$CI_USER" >/dev/null 2>&1 || sudo dseditgroup -o create -r 'tanacode CI' "$CI_USER"
-  GROUP_ID="$(dscl . -read "/Groups/$CI_USER" PrimaryGroupID | awk '{ print $2 }')"
-  [ -n "$GROUP_ID" ] || stop "グループ $CI_USER を作成できませんでした"
-  if ! user_exists; then
-    # パスワードは、その場で作る使い捨ての長い値にする（画面からはログインせず、sudo で切り替えて使うため）。
-    # sysadminctl は失敗しても 0 で終わることがあるので、作成できたかは下で確かめる。
-    sudo sysadminctl -addUser "$CI_USER" -fullName 'tanacode CI' -GID "$GROUP_ID" -home "$CI_HOME" \
-      -shell /bin/zsh -password "$(openssl rand -hex 24)" || true
-    user_exists || stop "ユーザー $CI_USER を作成できませんでした。確認を許可しなかったときは、macOS のターミナル.app から実行し直してください"
-  fi
-  # 前の setup が途中で止まっていても、ここで残りの設定をそろえる。IsHidden はログイン画面に出さないため。
-  set_user PrimaryGroupID "$GROUP_ID"
-  set_user UserShell /bin/zsh
-  set_user NFSHomeDirectory "$CI_HOME"
-  set_user IsHidden 1
+  create_user "$CI_USER" 'tanacode CI' './scripts/ci-on-own-mac.sh remove'
   [ -d "$CI_HOME" ] || sudo createhomedir -c -u "$CI_USER" >/dev/null || true
   [ -d "$CI_HOME" ] || stop "$CI_HOME を作成できませんでした"
   sudo chown "$CI_USER:$CI_USER" "$CI_HOME"
   sudo chmod 700 "$CI_HOME"
-  if id -Gn "$CI_USER" | tr ' ' '\n' | grep -qx admin; then
-    stop "$CI_USER に管理者権限があります。使わずに、システム設定で確かめてください"
-  fi
   as_ci sh -c 'cd && { [ -x .cargo/bin/rustup ] ||
     { curl -fsSL https://sh.rustup.rs -o rustup-init.sh &&
       sh rustup-init.sh -y --profile minimal -c clippy -c rustfmt && rm rustup-init.sh; }; }'
   as_ci sh -c 'cd && rustc --version && cargo clippy --version && cmake --version | head -n 1 && ninja --version'
-  if as_ci ls "$HOME" >/dev/null 2>&1; then
-    echo "注意: $CI_USER から、あなたのホームフォルダの一覧が見えます。見えなくするには chmod 750 ~ を実行します。"
-  fi
+  warn_visible_home "$CI_USER"
   echo '準備ができました。'
 }
 
@@ -183,7 +125,7 @@ run() {
   PR="$1"
   printf '%s' "$PR" | grep -Eq '^[0-9]+$' || stop 'PR の番号を指定してください（例: ./scripts/ci-on-own-mac.sh run 44）'
   need_tools
-  user_exists || stop '先に ./scripts/ci-on-own-mac.sh setup を実行してください'
+  user_exists "$CI_USER" || stop '先に ./scripts/ci-on-own-mac.sh setup を実行してください'
 
   # 1. PR と、待っているジョブを確かめる。
   STATE="$(gh api "repos/$REPO/pulls/$PR" --jq '"\(.state) \(.base.ref) \(.head.repo.full_name) \(.head.sha)"')"
@@ -196,16 +138,10 @@ run() {
     --jq ".jobs[] | select(.name == \"check\" and .status == \"queued\" and .labels == [\"$LABEL\"]) | .id")"
   [ -n "$WAITING" ] || stop "この PR に、自分の Mac を待っている check がありません: https://github.com/$REPO/actions/runs/$RUN"
 
-  HOST="$(hostname)"
-  HOST="${HOST%%.*}"
   gh api "repos/$REPO/pulls/$PR" --jq '"PR #\(.number) \(.title)（\(.user.login)、\(.head.sha[0:7])）"'
   echo "この PR のコードを、この Mac の $CI_USER で実行します。"
-  echo "公開されるログの最初に、この Mac の名前「${HOST}」が 1 回だけ出ます（ランナーの仕様で消せません）。"
-  echo '出したくないときは Ctrl+C で中止し、sudo scutil --set HostName ci-mac で一時的に変えてください（戻すには sudo scutil --set HostName ""）。'
-  sudo -v
-  # 終わるまで sudo の期限を延ばす（片付けのときに、パスワードの入力で止まらないように）。
-  (while sleep 60 && sudo -n -v; do :; done) >/dev/null 2>&1 &
-  KEEP=$!
+  tell_host ' 1 回だけ'
+  keep_sudo
 
   # 2. ランナーを取得し、SHA-256 を確かめて、CI 専用のユーザーの新しいフォルダに展開する。
   RESULT=''
@@ -214,24 +150,15 @@ run() {
   WORK="$CI_HOME/runner-$NAME"
   trap finish EXIT
   trap 'exit 130' INT TERM HUP
-  gh api repos/actions/runner/releases/latest \
-    --jq '.assets[] | select(.name | test("^actions-runner-osx-arm64-[0-9.]+[.]tar[.]gz$")) | "\(.digest) \(.browser_download_url)"' \
-    >"$DOWNLOAD/asset"
-  read -r DIGEST URL <"$DOWNLOAD/asset"
-  curl -fsSL "$URL" -o "$DOWNLOAD/runner.tar.gz"
-  [ "sha256:$(shasum -a 256 "$DOWNLOAD/runner.tar.gz" | cut -d ' ' -f 1)" = "$DIGEST" ] ||
-    stop 'ランナーの SHA-256 が GitHub の公開している値と一致しません'
+  fetch_runner "$DOWNLOAD"
   as_ci mkdir -m 700 "$WORK"
   as_ci tar -xzf - -C "$WORK" <"$DOWNLOAD/runner.tar.gz"
   write_guard "$WORK/guard.sh"
   as_ci sh -c 'cd && rustup update stable --no-self-update'
   prepare_cache
 
-  # 3. 登録する。トークンは標準入力で渡す（引数に書くと、同じ Mac のほかのプロセスから見えるため）。
-  gh api -X POST "repos/$REPO/actions/runners/registration-token" --jq .token |
-    as_ci sh -c 'cd "$1" && read -r ACTIONS_RUNNER_INPUT_TOKEN && export ACTIONS_RUNNER_INPUT_TOKEN &&
-      ./config.sh --unattended --ephemeral --disableupdate --no-default-labels --labels "$2" --name "$3" --url "$4"' \
-      sh "$WORK" "$LABEL" "$NAME" "https://github.com/$REPO"
+  # 3. 登録する。
+  register_runner "$CI_USER" "$WORK" "$NAME" "$LABEL"
 
   # 4. 1 つのジョブを実行する。終わるまで Mac をスリープさせない。
   echo "実行します。経過: https://github.com/$REPO/actions/runs/$RUN"
@@ -255,8 +182,7 @@ finish() {
   set +e
   echo '片付けています'
   sudo pkill -KILL -u "$CI_USER"
-  gh api --paginate "repos/$REPO/actions/runners" --jq ".runners[] | select(.name == \"$NAME\") | .id" |
-    while read -r ID; do gh api -X DELETE "repos/$REPO/actions/runners/$ID" >/dev/null; done
+  unregister_runner "$NAME"
   case "$RESULT" in success | failure) save_cache ;; esac
   sudo rm -rf "/Users/$CI_USER/runner-$NAME" "/Users/$CI_USER/build-cache/live"
   rm -rf "$DOWNLOAD"
@@ -265,18 +191,12 @@ finish() {
 }
 
 remove() {
-  record_exists || stop "$CI_USER はありません"
+  record_exists "$CI_USER" || stop "$CI_USER はありません"
   printf '%s' "$CI_USER とそのホームフォルダ（${CI_HOME}）を削除します。続けますか？ [y/N] "
   read -r ANSWER
   [ "$ANSWER" = y ] || stop '中止しました'
   tell_dialog
-  ! user_exists || sudo pkill -KILL -u "$CI_USER" || true
-  sudo sysadminctl -deleteUser "$CI_USER" || true
-  # 作成の途中で止まったユーザーは、sysadminctl で削除できないことがある。
-  ! record_exists || sudo dscl . -delete "/Users/$CI_USER" || true
-  ! record_exists || stop "$CI_USER を削除できませんでした。システム設定の「ユーザとグループ」から削除してください"
-  ! dscl . -read "/Groups/$CI_USER" >/dev/null 2>&1 || sudo dseditgroup -o delete "$CI_USER"
-  [ ! -d "$CI_HOME" ] || echo "$CI_HOME が残っています。中を確かめてから削除してください。"
+  delete_user "$CI_USER"
 }
 
 # CI 専用のユーザーから見えないフォルダにいると、切り替えたあとのコマンドが止まるため。

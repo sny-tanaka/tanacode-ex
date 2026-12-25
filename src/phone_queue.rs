@@ -207,10 +207,14 @@ impl TanacodeApp {
         typed.leaving = Some(token.to_owned());
         let (stored, names) = (delivery.images.clone(), typed.image_names.clone());
         let text = delivery.text.clone();
+        // 人が打っていない部分も渡す（スマホは送り直すときに返す。分けられない文なら null）。
+        let inserted = crate::judge::TextPart::list_value(&delivery.parts.inserted());
         let quote = entry_quote::of_delivery(delivery);
         self.save_agent(index);
         let (files, lost) = self.drafts_for_phone(&stored, &names);
-        let mut value = json!({ "state": "returning", "text": text, "files": files, "lost": lost });
+        let mut value = json!({
+            "state": "returning", "text": text, "inserted": inserted, "files": files, "lost": lost
+        });
         // 引用は ID と、札に出す中身で渡し、送り直すときに ID が戻って来る。
         if let Some(quote) = quote {
             let view = self.entry_quote_view(index, &quote);

@@ -362,6 +362,8 @@ pub(crate) struct PhoneFile {
 pub(crate) const SEND_CALL: &str = "send";
 /// 送る物の印の長さの上限（バイト）。
 const MAX_TOKEN: usize = 64;
+/// 依頼の文に入っている、人が打っていない部分の数の上限。
+const MAX_INSERTED: usize = 200;
 /// フォルダのパスの長さ（バイト。macOS の `PATH_MAX`）。
 const MAX_FOLDER_PATH: usize = 1024;
 
@@ -374,6 +376,8 @@ pub(crate) struct PhoneRequest {
     pub files: Vec<PhoneFile>,
     /// 引用した会話の行。
     pub quote: Option<crate::channel::PostQuote>,
+    /// `text` のうち、人が打っていない文（取り消して戻した依頼に入っていた物。分けられない文なら `None`）。
+    pub inserted: crate::judge::InsertedText,
     /// 送る物ごとの印（スマホが作る。前の版の画面からの依頼には無い）。
     pub token: Option<String>,
     /// つながりが切れたあとの確かめ（受け取っていたかだけを答え、受け取っていなければ始めない）。
@@ -382,6 +386,14 @@ pub(crate) struct PhoneRequest {
 }
 
 impl PhoneRequest {
+    /// `text` を、書いた人ごとに分けた物。
+    pub(crate) fn parts(&self) -> crate::judge::UserText {
+        match &self.inserted {
+            Some(inserted) => crate::judge::UserText::split(&self.text, inserted),
+            None => crate::judge::UserText::Unknown,
+        }
+    }
+
     /// 依頼に添えたファイルを、置き場 `store` から開いて見分けます。中身を読むので、裏の糸で呼びます（Mac の画面を
     /// 待たせない）。
     pub(crate) fn open_files(mut self, store: Option<&std::path::Path>) -> Self {
@@ -2196,6 +2208,9 @@ pub(crate) fn parse_request(message: &Value) -> Option<PhoneRequest> {
         }
         _ => return None,
     };
+    // 以前のバージョンの画面（戻した文の分け方を返さない）と、形の違う物は、分けられない文とする。
+    let inserted = crate::judge::TextPart::list_from(&message["inserted"])
+        .filter(|inserted| inserted.len() <= MAX_INSERTED);
     // 行へのコメントだけを送る依頼（コメントは Mac の側で添える）は、文が無くてもよい。
     let empty = text.is_empty() && files.is_empty() && message["reviews"] != true;
     (!empty && text.chars().count() <= MAX_REQUEST).then(|| PhoneRequest {
@@ -2203,6 +2218,7 @@ pub(crate) fn parse_request(message: &Value) -> Option<PhoneRequest> {
         text: text.to_owned(),
         files,
         quote,
+        inserted,
         token,
         ask: message["ask"] == true,
         answer: Answer::default(),

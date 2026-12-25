@@ -123,6 +123,8 @@ pub(super) struct Outgoing {
     pub prompt: String,
     /// 会話の題のもと。
     pub title: String,
+    /// `text` を、書いた人ごとに分けた物（送る側が決める。決めなければ分けられない文）。
+    pub parts: crate::judge::UserText,
     pub request: Request,
     pub placed: Placed,
 }
@@ -290,10 +292,13 @@ impl TanacodeApp {
                 files.push(Incoming::Path(path.clone()));
             }
         }
-        if !folders.is_empty()
-            && let Some(input) = self.composer_text(&key)
-        {
-            append_draft(input, &folders.join("\n"));
+        if !folders.is_empty() {
+            let text = folders.join("\n");
+            self.append_input(
+                &key,
+                &text,
+                Some(vec![crate::judge::TextPart::quote(&text)]),
+            );
         }
         self.attach_each(key, files);
     }
@@ -357,7 +362,7 @@ impl TanacodeApp {
     }
 
     /// 入力欄（`key`）の文。
-    fn composer_text(&mut self, key: &ComposerKey) -> Option<&mut String> {
+    pub(super) fn composer_text(&mut self, key: &ComposerKey) -> Option<&mut String> {
         match key {
             ComposerKey::Agent(key) => {
                 let index = self.agent_index(key)?;
@@ -386,6 +391,7 @@ impl TanacodeApp {
         }
         self.pastes.remove(key);
         self.quotes.remove(key);
+        self.inserted_text.remove(key);
     }
 
     /// 裏の糸が終えた物を片付けます。依頼に中身を添えられる画像だった物は画像にし、読めなかった・写せなかった物は入力欄から
@@ -650,6 +656,7 @@ impl TanacodeApp {
             shown,
             prompt,
             title,
+            parts: Default::default(),
             request,
             placed,
         })
@@ -738,6 +745,19 @@ impl TanacodeApp {
         files: &[PhoneFile],
         now: f64,
     ) -> SendOutcome {
+        self.send_from_phone_quoting(index, (text, quote), Some(&[]), files, now)
+    }
+
+    /// [`Self::send_from_phone`] と同じですが、`text` に人が打っていない部分 `inserted` が入っています
+    /// （分けられない文なら `None`）。
+    pub(super) fn send_from_phone_quoting(
+        &mut self,
+        index: usize,
+        (text, quote): (&str, Option<PostQuote>),
+        inserted: Option<&[crate::judge::TextPart]>,
+        files: &[PhoneFile],
+        now: f64,
+    ) -> SendOutcome {
         // 作業中の `/compact` などは、Mac の入力欄と同じく積まずに断る（スマホは文を入力欄に残す）。
         let command = self.expand_command(index, text);
         if let Some(key) = self.command_refusal(index, command.as_ref()) {
@@ -757,9 +777,18 @@ impl TanacodeApp {
             return SendOutcome::refused(self.l.t("phone_comments_gone"));
         }
         let body = crate::review::compose(text, &comments, &self.l.t("review_prompt"));
+        let code = comments.iter().map(crate::review::ReviewComment::part);
+        let parts = match inserted {
+            Some(inserted) => {
+                let inserted: Vec<_> = inserted.iter().cloned().chain(code).collect();
+                crate::judge::UserText::split(&body, &inserted)
+            }
+            None => crate::judge::UserText::Unknown,
+        };
         let Some(mut out) = self.outgoing(body.clone(), body, items) else {
             return SendOutcome::refused(self.l.t("post_images_failed"));
         };
+        out.parts = parts;
         // スマホの画面で人が打った文の `@サーバー:URI` も、入力欄と同じく拾って構造で渡す（確認なしで読む）。置けなかった
         // 依頼の物を、別の依頼に残さないよう、置いたあとに拾う。
         let resources = self.typed_resource_mentions(index, text);
@@ -785,7 +814,8 @@ impl TanacodeApp {
         self.open_request(index, &mut out.request, entry_quote::closed(quote.as_ref()));
         self.agents[index].mentioned_resources = resources;
         let item = ChatItem::User(out.shown);
-        if let Err(key) = self.start_run(index, item, out.request, &out.title, now) {
+        let task = crate::judge::Task::User(out.parts);
+        if let Err(key) = self.start_run(index, item, out.request, &out.title, task, now) {
             self.take_back(&out.placed);
             return SendOutcome::refused(self.l.t(key));
         }

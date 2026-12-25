@@ -419,6 +419,8 @@ pub(crate) fn from_value(value: &Value) -> Option<Card> {
                         answer: text(item, "answer")?,
                         notes: text(item, "notes"),
                         preview: None,
+                        // 画面に出すだけで、判定には渡さない。
+                        typed: false,
                     })
                 })
                 .collect(),
@@ -973,6 +975,7 @@ mod tests {
                 answer: "A, B".to_owned(),
                 notes: Some("急ぎで".to_owned()),
                 preview: None,
+                typed: false,
             }],
             declined: false,
             closed: false,

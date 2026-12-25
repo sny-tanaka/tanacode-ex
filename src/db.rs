@@ -85,7 +85,21 @@ pub(crate) struct StoredDraft {
     pub images: Vec<String>,
     pub pastes: Vec<String>,
     pub quote: Option<PostQuote>,
+    /// `text` のうち、人が打っていない部分。
+    pub inserted: crate::judge::InsertedText,
 }
+
+/// 下書きの文のうち、人が打っていない部分（`judge::TextPart` の JSON の配列。分けられない文なら null）。`SCHEMA_VERSION` には数えず、開くたびに無ければ
+/// 作ります（`prepare`）。以前のバージョンが下書きを書き換えると行が古くなるので、同じ文（`text`）の下書きにだけ使います。
+const DRAFT_QUOTES: &str = "
+CREATE TABLE IF NOT EXISTS draft_quotes (
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    text TEXT NOT NULL,
+    quotes TEXT NOT NULL,
+    PRIMARY KEY (kind, id)
+);
+";
 
 /// tanacode-ex が受け取った Claude Code の会話 ID（1 つ 1 行）。既存の会話の取り込みの候補から、tanacode-ex が自分で
 /// 動かした会話と、もう取り込んだ会話を外すのに使います。控えるのは取り込める種類（`ConversationSource::importable`）
@@ -804,6 +818,8 @@ impl Db {
         db.migrate()?;
         // 版を上げずに足した表。前の版は知らない表に触れないので、同じ版のまま行き来できる。
         db.conn.execute_batch(PAST_USER_NAMES)?;
+        db.conn.execute_batch(DRAFT_QUOTES)?;
+        db.conn.execute_batch(crate::scheduled::PARTS_SCHEMA)?;
         Ok(db)
     }
 
@@ -2423,7 +2439,11 @@ impl Db {
     pub(crate) fn save_drafts(&mut self, drafts: &[StoredDraft]) -> rusqlite::Result<()> {
         let tx = self.write_transaction()?;
         tx.execute("DELETE FROM drafts", [])?;
+        tx.execute("DELETE FROM draft_quotes", [])?;
         {
+            let mut quotes = tx.prepare(
+                "INSERT INTO draft_quotes (kind, id, text, quotes) VALUES (?1, ?2, ?3, ?4)",
+            )?;
             let mut insert = tx.prepare(
                 "INSERT INTO drafts (kind, id, channel, text, images, pastes, updated_at, quote)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -2440,6 +2460,12 @@ impl Db {
                     now,
                     draft.quote.as_ref().map(PostQuote::encode)
                 ])?;
+                quotes.execute(params![
+                    draft.kind,
+                    draft.id,
+                    draft.text,
+                    crate::judge::TextPart::list_value(&draft.inserted).to_string()
+                ])?;
             }
         }
         tx.commit()
@@ -2452,8 +2478,11 @@ impl Db {
         };
         self.conn
             .prepare(
-                "SELECT kind, id, channel, text, images, pastes, quote FROM drafts
-                 ORDER BY kind, id",
+                "SELECT d.kind, d.id, d.channel, d.text, d.images, d.pastes, d.quote, q.quotes
+                 FROM drafts d
+                 LEFT JOIN draft_quotes q
+                     ON q.kind = d.kind AND q.id = d.id AND q.text = d.text
+                 ORDER BY d.kind, d.id",
             )?
             .query_map([], |row| {
                 Ok(StoredDraft {
@@ -2464,6 +2493,11 @@ impl Db {
                     images: list(row.get(4)?),
                     pastes: list(row.get(5)?),
                     quote: quote_from_column(row.get(6)?),
+                    // 行が無ければ（以前のバージョンの下書き）、分けられない文。
+                    inserted: row
+                        .get::<_, Option<String>>(7)?
+                        .and_then(|inserted| serde_json::from_str(&inserted).ok())
+                        .and_then(|inserted| crate::judge::TextPart::list_from(&inserted)),
                 })
             })?
             .collect()
@@ -6314,6 +6348,7 @@ mod tests {
         let path = path_in(dir.path());
         let draft =
             |kind: &str, id: &str, text: &str, images: &[&str], pastes: &[&str]| StoredDraft {
+                inserted: Some(Vec::new()),
                 kind: kind.to_owned(),
                 id: id.to_owned(),
                 channel: "c-1".to_owned(),
@@ -6433,6 +6468,7 @@ mod tests {
                 quote_of(&first),
             );
             let draft = StoredDraft {
+                inserted: Some(Vec::new()),
                 kind: "channel".to_owned(),
                 id: "c-1".to_owned(),
                 channel: "c-1".to_owned(),

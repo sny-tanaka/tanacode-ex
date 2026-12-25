@@ -540,6 +540,32 @@ pub(crate) fn is_walkthrough_tool(name: &str) -> bool {
     matches!(name, START_TOOL | SHOW_TOOL | STATUS_TOOL)
 }
 
+/// 画面から送る質問。どこを見ての質問かの文（題はエージェントが付け、コードはファイルから来る）と、人が書いた文を分けて持つ。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Asked {
+    /// 質問の前に添える文（空なら無い）。
+    pub head: String,
+    /// 人が書いた質問。
+    pub question: String,
+}
+
+impl Asked {
+    /// 質問の前に添える文（人が打っていない）。
+    pub(crate) fn quote(&self) -> crate::judge::TextPart {
+        crate::judge::TextPart::quote(&self.head)
+    }
+
+    /// 書いた人ごとに分けた文。
+    pub(crate) fn parts(&self) -> crate::judge::UserText {
+        crate::judge::UserText::split(&self.prompt(), &[self.quote()])
+    }
+
+    /// エージェントに送る文。
+    pub(crate) fn prompt(&self) -> String {
+        format!("{}{}", self.head, self.question)
+    }
+}
+
 /// 画面の「質問する」から送る発言。どこを見ての質問かを添えます。`templates` は
 /// (ステップ: `{walkthrough}` `{step}` `{total}` `{title}` `{location}`、寄り道: `{walkthrough}` `{location}`)。
 pub(crate) fn step_question(
@@ -547,9 +573,13 @@ pub(crate) fn step_question(
     question: &str,
     step_template: &str,
     aside_template: &str,
-) -> String {
+) -> Asked {
+    let question = question.trim().to_owned();
     let Some(step) = walkthrough.shown_step() else {
-        return question.trim().to_owned();
+        return Asked {
+            head: String::new(),
+            question,
+        };
     };
     let location = step.location();
     let head = if walkthrough.aside.is_some() {
@@ -564,22 +594,22 @@ pub(crate) fn step_question(
             .replace("{title}", &step.title)
             .replace("{location}", &location)
     };
-    format!("{head}\n\n{}", question.trim())
+    Asked {
+        head: format!("{head}\n\n"),
+        question,
+    }
 }
 
 /// エディタで範囲を選んで「ここを聞く」から送る発言。選んだコードを添えます。
-pub(crate) fn range_question(
-    location: &str,
-    quote: &str,
-    question: &str,
-    template: &str,
-) -> String {
+pub(crate) fn range_question(location: &str, quote: &str, question: &str, template: &str) -> Asked {
     let fence = if quote.contains("```") { "````" } else { "```" };
-    format!(
-        "{}\n{fence}\n{quote}\n{fence}\n\n{}",
-        template.replace("{location}", location),
-        question.trim()
-    )
+    Asked {
+        head: format!(
+            "{}\n{fence}\n{quote}\n{fence}\n\n",
+            template.replace("{location}", location)
+        ),
+        question: question.trim().to_owned(),
+    }
 }
 
 const PATH: &str = "File path (relative to your working folder, or absolute). Files outside the folder can be shown too";
@@ -715,8 +745,9 @@ mod tests {
             "{walkthrough} の {step}/{total}「{title}」（{location}）",
             "{location}",
         );
+        assert_eq!(question.question, "どうして？");
         assert_eq!(
-            question,
+            question.prompt(),
             "税率 の 2/2「本体」（src/a.rs:2-3）\n\nどうして？"
         );
     }

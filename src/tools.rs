@@ -778,6 +778,14 @@ impl Prepared {
         }
     }
 
+    /// ファイルを読む呼び出しなら、確かめた読む先（この Mac のファイルとして開けない先なら `None`）。
+    pub(crate) fn read_path(&self) -> Option<&Path> {
+        match &self.action {
+            Action::Read { path, .. } => Some(path),
+            _ => None,
+        }
+    }
+
     /// 結果を受け取る接続が受け取れるファイルを決めます（PDF を受け取れる接続には、ページの画像を作らない）。
     pub(crate) fn for_connection(mut self, accepts: crate::attachment::Accepts) -> Self {
         if let Action::Read { accepts: read, .. } = &mut self.action {
@@ -1492,15 +1500,28 @@ fn display_path(workspace: &Path, path: &Path) -> String {
         .into_owned()
 }
 
-fn read_text_file(path: &Path) -> Result<String, String> {
-    let meta = std::fs::metadata(path).map_err(|error| error.to_string())?;
+/// 通常のファイルの文字を `MAX_FILE_BYTES` まで読みます。FIFO やデバイスは、開いて待つことなく断ります（確かめてから
+/// 開くまでに入れ替えられても待たないよう、待たない形で開いてから種類を見る）。
+pub(crate) fn read_text_file(path: &Path) -> Result<String, String> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|error| error.to_string())?;
+    let meta = file.metadata().map_err(|error| error.to_string())?;
     if !meta.is_file() {
         return Err("通常のファイルではありません。".to_owned());
     }
-    if meta.len() > MAX_FILE_BYTES {
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err("5 MB を超えるファイルは扱えません。".to_owned());
     }
-    std::fs::read_to_string(path).map_err(|_| NOT_TEXT.to_owned())
+    String::from_utf8(bytes).map_err(|_| NOT_TEXT.to_owned())
 }
 
 /// ファイルを、形（文字・画像・PDF・ノートブック。`read_media::Kind`）に合わせて読みます。

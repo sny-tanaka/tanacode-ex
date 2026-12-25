@@ -406,6 +406,8 @@ pub(crate) struct StoredTemplate {
 pub(crate) struct Delivery {
     pub header: String,
     pub text: String,
+    /// 人が書いた依頼なら、`text` を書いた人ごとに分けた物（ほかの依頼と、以前のバージョンで積んだ依頼は `Unknown`）。
+    pub parts: crate::judge::UserText,
     /// モデルに渡す依頼（見出しと、スレッドなら根の投稿を添えたもの）。
     pub prompt: String,
     /// メンションした投稿（チャンネルの ID と投稿の ID）。投稿せずに終えたら、その投稿に印を付けます。
@@ -455,6 +457,8 @@ pub(crate) enum DeliveryReason {
         /// スレッドで前にメンションされたので届いたか。偽なら、メンション以外にも反応するマスターとして届いた。
         thread: bool,
     },
+    /// エージェントの質問に人が答えた。中身は質問ごとの回答（`Delivery::text` には質問の文も混ざるので、別に持つ）。
+    Answered(Vec<crate::question::Answer>),
     /// 人が 1 対 1 の会話で送り、始まる順番を待っている依頼（Mac の入力欄とスマホの画面）。始めるときは、すぐ送ったときと
     /// 同じ人の発言として会話に出します。
     Typed(Typed),
@@ -492,6 +496,7 @@ impl DeliveryReason {
         match self {
             Self::Mention => "mention",
             Self::Unmentioned { .. } => "unmentioned",
+            Self::Answered(_) => "answered",
             Self::Typed(_) => "typed",
         }
     }
@@ -506,6 +511,16 @@ impl DeliveryReason {
                 // 前の版の受け箱には無い（どれもマスターに届いた物）。
                 thread: value[IN_THREAD_KEY].as_bool().unwrap_or(false),
             },
+            Some("answered") => Self::Answered(list(&value[ANSWERS_KEY], |item| {
+                let text = |key: &str| item[key].as_str().map(str::to_owned);
+                Some(crate::question::Answer {
+                    question: text("question")?,
+                    answer: text("answer")?,
+                    notes: text("notes"),
+                    preview: text("preview"),
+                    typed: item["typed"].as_bool().unwrap_or(false),
+                })
+            })),
             Some("typed") => {
                 let mut typed = Typed::new(ids(IMAGE_NAMES_KEY));
                 if let Some(id) = value[TYPED_ID_KEY].as_str().filter(|id| valid_id(id)) {
@@ -526,8 +541,12 @@ impl DeliveryReason {
 
 /// メンションの無い投稿が、スレッドの参加者として届いたかの鍵。
 const IN_THREAD_KEY: &str = "in_thread";
+/// 質問ごとの回答の鍵。
+const ANSWERS_KEY: &str = "answers";
 /// 人が送った依頼の ID・止めている印・スマホに渡している途中の印・添えた画像の元の名前の鍵。
 const TYPED_LEAVING_KEY: &str = "typed_leaving";
+/// 依頼の文を書いた人ごとに分けた物の鍵。
+const TEXT_PARTS_KEY: &str = "text_parts";
 const TYPED_ID_KEY: &str = "typed_id";
 const TYPED_HELD_KEY: &str = "typed_held";
 const IMAGE_NAMES_KEY: &str = "image_names";
@@ -576,9 +595,27 @@ pub(crate) fn delivery_to_value(delivery: &Delivery) -> Value {
             DeliveryReason::Unmentioned { thread, .. } => Some(thread),
             _ => None,
         },
+        ANSWERS_KEY: match &delivery.reason {
+            DeliveryReason::Answered(answers) => Some(
+                answers
+                    .iter()
+                    .map(|answer| {
+                        json!({
+                            "question": answer.question,
+                            "answer": answer.answer,
+                            "notes": answer.notes,
+                            "preview": answer.preview,
+                            "typed": answer.typed,
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            _ => None,
+        },
         TYPED_ID_KEY: delivery.typed().map(|typed| &typed.id),
         TYPED_HELD_KEY: delivery.typed().map(|typed| typed.held),
         TYPED_LEAVING_KEY: delivery.typed().and_then(|typed| typed.leaving.as_ref()),
+        TEXT_PARTS_KEY: delivery.parts.to_value(),
         IMAGE_NAMES_KEY: delivery.typed().map(|typed| &typed.image_names),
     });
     crate::handover::add_quotes(&mut value, &delivery.quotes);
@@ -596,7 +633,10 @@ pub(crate) fn delivery_from_value(value: &Value) -> Option<Delivery> {
     let read_posts = match (value.get(READ_POSTS_KEY), &reason) {
         (Some(posts), _) => list(posts, |id| id.as_str().map(str::to_owned)),
         (None, DeliveryReason::Unmentioned { posts, .. }) => posts.clone(),
-        (None, DeliveryReason::Mention | DeliveryReason::Typed(_)) => field("post")
+        (
+            None,
+            DeliveryReason::Mention | DeliveryReason::Answered(_) | DeliveryReason::Typed(_),
+        ) => field("post")
             .filter(|id| !id.is_empty())
             .into_iter()
             .collect(),
@@ -604,6 +644,7 @@ pub(crate) fn delivery_from_value(value: &Value) -> Option<Delivery> {
     Some(Delivery {
         header: field("header")?,
         text: field("text")?,
+        parts: crate::judge::UserText::from_value(&value[TEXT_PARTS_KEY]),
         prompt: field("prompt")?,
         channel: field("channel")?,
         post: field("post")?,
@@ -1040,6 +1081,7 @@ pub(crate) mod tests {
             interrupted: false,
             conversation: Held::Full,
             inbox: vec![Delivery {
+                parts: Default::default(),
                 header: "#general で @user が あなたにメンションしました".to_owned(),
                 text: "@claude 見て".to_owned(),
                 prompt: "見て".to_owned(),
@@ -1144,6 +1186,7 @@ pub(crate) mod tests {
     #[test]
     fn 受け箱の_名前_の依頼は引数ごと読み戻し_前の版の物は引数なしの前の扱いで読む() {
         let delivery = Delivery {
+            parts: Default::default(),
             header: "許したので始めます".to_owned(),
             text: "/deploy staging".to_owned(),
             prompt: "レビューのコメント".to_owned(),
@@ -1198,6 +1241,7 @@ pub(crate) mod tests {
     #[test]
     fn 受け箱の_mcp_の_prompt_の依頼は呼んだ物ごと読み戻し_前の版の物は_prompt_なしで読む() {
         let delivery = |mcp_prompt| Delivery {
+            parts: Default::default(),
             header: "アップデートのあとに送ります".to_owned(),
             text: "/mcp__github__pr_review 456".to_owned(),
             prompt: String::new(),

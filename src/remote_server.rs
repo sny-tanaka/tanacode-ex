@@ -5986,6 +5986,31 @@ mod tests {
     }
 
     #[test]
+    fn スマホに戻した文は_どこを打っていないかを持ったまま送り直す() {
+        assert_eq!(
+            run_queue(
+                "Queue.answered(back, { ...given, inserted: ['題'] }); back.key = 'a1';
+                 const kept = Queue.kept(Queue.keep([back]))[0].inserted;
+                 const old = Queue.kept(JSON.stringify([{ ...back, inserted: undefined }]))[0].inserted;
+                 return [kept, old, Queue.carry('', null, ['題']), Queue.carry('前', ['x'], ['題']), Queue.carry('前', [], null), Queue.carry('前', null, ['題'])];"
+            ),
+            // 分けられない文（null）が混ざれば、全体も分けられない。空の欄に戻すなら、前の文の分は見ない。
+            json!([["題"], null, ["題"], ["x", "題"], null, null])
+        );
+        // 送るときと予約するときに Mac へ返し、書きかけが空になったら捨てる。
+        assert_eq!(APP_JS.matches("inserted: carriedOf(key)").count(), 2);
+        assert!(APP_JS.contains("carried.delete(key);"));
+        // 書きかけの控えに部分が無い（以前のバージョン）か読めなければ、「無し」ではなく分けられない文とする。
+        assert_eq!(
+            run_queue(
+                "return [['a1', '文', []], ['a1', '文', ['題']], ['a1', '文'], ['a1', '文', 'x'], ['a1', 3], null].map(Queue.drafted).map((draft) => draft && [draft.inserted]);"
+            ),
+            json!([[[]], [["題"]], [null], [null], null, null])
+        );
+        assert!(APP_JS.contains("carried.set(draft.key, draft.inserted);"));
+    }
+
+    #[test]
     fn スマホの取り消しの控えは_読んだらすぐ_引用した字の無い形で書き直す() {
         assert_eq!(
             run_queue(

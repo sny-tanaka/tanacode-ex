@@ -296,6 +296,8 @@ OpenAI・Gemini・Ollama・OpenAI 互換 API の接続は、同じツールの�
 | `run_workflow` | ワークフローのスクリプトを動かし、`agent()` ごとに子エージェントを走らせる | `script`、`script_path`、`name`、`args`、`resume_from_run_id` | 毎回 |
 | `get_workflow` | ワークフローの実行の状態を返す。`run_id` を省くと一覧 | `run_id`、`max_result_chars` | なし |
 
+`run_workflow` の確認には、スクリプトに続けて `args` と `workflow()` で呼ぶスクリプトの中身も表示します。中身を確認の前に読み込むため、名前は `workflow('review')` のように文字列で直接書きます。変数や式で渡した名前は実行されず、エラーになります。
+
 ## MCP を通さないもの
 
 `web_search`（Web 検索）は Tool Registry のツールではなく、各社の内蔵のものを使います。Claude Code では `--tools` の `WebSearch`、Codex では `web_search` の設定で、エージェントの設定に合わせて切ります。この MCP サーバーには並びません。各社の検索を持たない接続（Ollama・OpenAI 互換・Gemini 3 より前のモデル・OpenAI で Web 検索を断ったモデル）だけは、同じ名前の共通のツール（`query*`、`allowed_domains`、`blocked_domains`。確認なし。見えない CEF のページで Google の結果のページを読む。`src/web_search.rs`）を API の tools として渡します。

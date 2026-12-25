@@ -40,12 +40,16 @@
   const cards = Answer.cards();
   // 書きかけは、アプリを閉じても残るよう端末に控える（ログアウトしたら消す）。空になった物は持たない
   const DRAFTS_KEY = 'tanacode-ex-drafts';
+  // 書きかけの文に入っている、人が打っていない部分（取り消して戻した依頼の物。会話ごとの配列で、分けられない文なら null。無ければ
+  // 持たない）。送るときに Mac へ返す。書きかけと一緒に控え、書きかけが空になったら捨てる
+  const carried = new Map();
+  const carriedOf = (key) => (carried.has(key) ? carried.get(key) : []);
   let draftsTimer = null;
   function keepDrafts() {
     clearTimeout(draftsTimer);
     draftsTimer = null;
     try {
-      if (composing.size) localStorage.setItem(DRAFTS_KEY, JSON.stringify([...composing]));
+      if (composing.size) localStorage.setItem(DRAFTS_KEY, JSON.stringify([...composing].map(([key, text]) => [key, text, carriedOf(key)])));
       else localStorage.removeItem(DRAFTS_KEY);
     } catch { /* 使えない・いっぱい */ }
   }
@@ -58,13 +62,19 @@
     }
     delete(key) {
       const had = super.delete(key);
+      carried.delete(key);
       if (had) this.later();
       return had;
     }
     later() { if (draftsTimer === null) draftsTimer = setTimeout(keepDrafts, 400); }
     read() {
       try {
-        for (const [key, text] of JSON.parse(localStorage.getItem(DRAFTS_KEY)) || []) if (typeof key === 'string' && typeof text === 'string') super.set(key, text);
+        for (const entry of JSON.parse(localStorage.getItem(DRAFTS_KEY)) || []) {
+          const draft = Queue.drafted(entry);
+          if (!draft) continue;
+          super.set(draft.key, draft.text);
+          carried.set(draft.key, draft.inserted);
+        }
       } catch { /* 使えない・読めない */ }
     }
   }
@@ -3472,13 +3482,16 @@
     const showing = shell && shell.key === key;
     let text = showing ? shell.input.value : composing.get(key) || '';
     const lost = [];
+    let inserted = carriedOf(key);
     for (const back of waiting) {
+      inserted = Queue.carry(text, inserted, back.inserted);
       text = Queue.merge(text, back.text);
       attached.set(key, [...attachedOf(key), ...back.files.map(({ name, file: stored }) => ({ name, blob: null, file: stored, dropped: false }))]);
       lost.push(...back.lost);
       // 欄に別の引用が付いていれば、そちらを残す（Mac と同じ）
       if (back.quote && !quoted.has(key)) quoted.set(key, Queue.restored(back.quote));
     }
+    if (text) carried.set(key, inserted);
     composing.set(key, text);
     keepBacks();
     if (showing) {
@@ -3630,7 +3643,7 @@
     drawComposer();
     let value;
     try {
-      value = await call('send', { agent: key, token: request.token, text: request.text, files: attachedOf(key).map((entry) => entry.file), quote: quoted.has(key) ? quoted.get(key).id : null, quote_part: (quoted.get(key) || {}).part || null, reviews: Boolean(conversation && conversation.key === key && (conversation.reviews || []).length), ask });
+      value = await call('send', { agent: key, token: request.token, text: request.text, inserted: carriedOf(key), files: attachedOf(key).map((entry) => entry.file), quote: quoted.has(key) ? quoted.get(key).id : null, quote_part: (quoted.get(key) || {}).part || null, reviews: Boolean(conversation && conversation.key === key && (conversation.reviews || []).length), ask });
     } catch (error) {
       // 切れたときは onclose が進める。待つ間に手放した依頼の返事は見ない
       if (error.message !== 'offline' && outbox.get(key) === request) releaseRequest(key, failure(error));
@@ -4383,7 +4396,7 @@
     drawComposer();
     let reason = null;
     try {
-      const value = await call('schedule_add', { agent: key, text, files: attachedOf(key).map((entry) => entry.file), quote: quote.id || null, quote_part: quote.part || null, at });
+      const value = await call('schedule_add', { agent: key, text, inserted: carriedOf(key), files: attachedOf(key).map((entry) => entry.file), quote: quote.id || null, quote_part: quote.part || null, at });
       if (value.state !== 'done') reason = value.reason || M.not_found;
     } catch (error) {
       reason = error.message === 'offline' ? M.schedule_unsure : failure(error);
@@ -4422,7 +4435,7 @@
     if (gone) notices.delete(key);
     drawComposer();
     if (!taken || !gone) return;
-    restoring.set(key, [...(restoring.get(key) || []), { key, id: entry.id, token: entry.id, text: taken.text, files: taken.files, lost: taken.lost, quote: taken.quote, phase: 'confirm', flying: false }]);
+    restoring.set(key, [...(restoring.get(key) || []), { key, id: entry.id, token: entry.id, text: taken.text, files: taken.files, lost: taken.lost, quote: taken.quote, inserted: taken.inserted || null, phase: 'confirm', flying: false }]);
     restoreBacks(key);
   }
   function scheduleCard(c) {
@@ -7698,6 +7711,7 @@
   $('logout').addEventListener('click', async () => {
     forgetBacks();
     composing.clear();
+    carried.clear();
     keepDrafts();
     try { await post('/api/logout', {}); } catch { /* もう切れていても、ログインの画面へ戻す */ }
     signedOut('');

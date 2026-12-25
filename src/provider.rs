@@ -1440,7 +1440,7 @@ pub(crate) async fn stream(
     model: &str,
     system: &str,
     history: &[Message],
-    images: &[crate::attachment::Image],
+    images: crate::attachment::RequestImages<'_>,
     tools: &[Value],
     search_fallback: Option<&Value>,
     // 出来事の送り先と、会話が渡ったかの控え。
@@ -1516,7 +1516,7 @@ pub(crate) async fn stream(
 /// - API の接続（Ollama・OpenAI・Gemini・OpenAI 互換）: 利用者の発言 1 つだけの頼みを、ツールも各社の側で動くツール
 ///   （Web 検索・画像の生成）も渡さずに送る（ふだんの `stream` と同じアダプター。流れる字は画面に出さない）。
 /// - Claude Code: 内蔵のツールも MCP も切った `claude -p` を 1 回動かす（`claude_code::judge_once`）。
-/// - Codex: CLI の内蔵のシェルを切れず「ツールを渡さない」依頼にならないので、できない（`Unsupported`。人に回る）。
+/// - Codex: 内蔵のツールを切り、読み取り専用で MCP もつながない `codex exec` を 1 回動かす（`codex::judge_once`）。
 ///
 /// 待つ長さは呼ぶ側（`judge::JUDGE_TIMEOUT`）が決めます（手放すと CLI も止まる）。
 pub(crate) async fn judge_once(
@@ -1543,7 +1543,7 @@ pub(crate) async fn judge_once(
                 model,
                 system,
                 &[Message::User(user.to_owned())],
-                &[],
+                Default::default(),
                 &[],
                 None,
                 (&tx, &Handover::default()),
@@ -1555,7 +1555,9 @@ pub(crate) async fn judge_once(
         ProviderKind::Claude => claude_code::judge_once(connection, model, system, user)
             .await
             .map_err(OneShotError::Failed),
-        ProviderKind::Codex => Err(OneShotError::Unsupported),
+        ProviderKind::Codex => codex::judge_once(connection, model, system, user)
+            .await
+            .map_err(OneShotError::Failed),
     }
 }
 
@@ -1720,6 +1722,34 @@ fn error_message(status: u16, body: &str) -> String {
 /// 渡せないエージェントは投稿のツールも使えないので、アプリが返事と作った画像をそのまま投稿します。
 pub(crate) fn accepts_tools(kind: ProviderKind, model: &str) -> bool {
     !(kind == ProviderKind::Gemini && gemini::image_model(model))
+}
+
+/// 作業の途中の依頼を断った接続（ID）とモデル。アプリを閉じるまで、作業の後に届ける。
+static REFUSED_STEERS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// 作業の切れ目で依頼を届けられるか。会話を毎回丸ごと送る接続だけで、ツールを使えないモデルには切れ目がありません。
+pub(crate) fn steers(connection: &str, kind: ProviderKind, model: &str) -> bool {
+    let sends_all = match kind {
+        ProviderKind::OpenAI
+        | ProviderKind::Gemini
+        | ProviderKind::Ollama
+        | ProviderKind::Compatible => true,
+        ProviderKind::Claude | ProviderKind::Codex => false,
+    };
+    sends_all
+        && accepts_tools(kind, model)
+        && !REFUSED_STEERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .any(|(id, name)| id == connection && name == model)
+}
+
+/// ツールの結果の直後の依頼を断った接続とモデルを覚えます（Mistral の API など、並びを決めている接続先がある）。
+pub(crate) fn mark_steer_refused(connection: &str, model: &str) {
+    if let Ok(mut refused) = REFUSED_STEERS.lock() {
+        refused.push((connection.to_owned(), model.to_owned()));
+    }
 }
 
 /// Provider 側の会話の ID が分かったことを画面に知らせます（`UiEvent::ProviderConversation`）。各アダプターは、CLI の
@@ -1992,15 +2022,6 @@ mod tests {
                 {"role": "user", "content": "REQUEST"},
             ])
         );
-    }
-
-    #[tokio::test]
-    async fn codex_の接続は_1_回きりの依頼ができない() {
-        let connection = Connection::of_kind(ProviderKind::Codex);
-        assert!(matches!(
-            judge_once(&connection, "gpt-5", "S", "U").await,
-            Err(crate::judge::OneShotError::Unsupported)
-        ));
     }
 
     #[test]

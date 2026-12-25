@@ -460,8 +460,11 @@ pub(crate) enum DeliveryReason {
         /// スレッドで前にメンションされたので届いたか。偽なら、メンション以外にも反応するマスターとして届いた。
         thread: bool,
     },
+    /// 確認のカードに人が許可で答えた。カードを出した作業（`work_words::Work` の ID）の続きとして始めます。
+    Allowed(String),
     /// エージェントの質問に人が答えた。中身は質問ごとの回答（`Delivery::text` には質問の文も混ざるので、別に持つ）。
-    Answered(Vec<crate::question::Answer>),
+    /// 2 つ目は、質問した作業の ID。
+    Answered(Vec<crate::question::Answer>, String),
     /// 人が 1 対 1 の会話で送り、始まる順番を待っている依頼（Mac の入力欄とスマホの画面）。始めるときは、すぐ送ったときと
     /// 同じ人の発言として会話に出します。
     Typed(Typed),
@@ -499,7 +502,8 @@ impl DeliveryReason {
         match self {
             Self::Mention => "mention",
             Self::Unmentioned { .. } => "unmentioned",
-            Self::Answered(_) => "answered",
+            Self::Allowed(_) => "allowed",
+            Self::Answered(..) => "answered",
             Self::Typed(_) => "typed",
         }
     }
@@ -507,6 +511,7 @@ impl DeliveryReason {
     /// 保存した値から戻します。前の版の受け箱（値が無い）と知らない値はメンションとして読みます。
     fn from_value(value: &Value) -> Self {
         let ids = |key: &str| list(&value[key], |id| id.as_str().map(str::to_owned));
+        let work = || value[WORK_KEY].as_str().unwrap_or_default().to_owned();
         match value["reason"].as_str() {
             Some("unmentioned") => Self::Unmentioned {
                 posts: ids("posts"),
@@ -514,16 +519,20 @@ impl DeliveryReason {
                 // 前の版の受け箱には無い（どれもマスターに届いた物）。
                 thread: value[IN_THREAD_KEY].as_bool().unwrap_or(false),
             },
-            Some("answered") => Self::Answered(list(&value[ANSWERS_KEY], |item| {
-                let text = |key: &str| item[key].as_str().map(str::to_owned);
-                Some(crate::question::Answer {
-                    question: text("question")?,
-                    answer: text("answer")?,
-                    notes: text("notes"),
-                    preview: text("preview"),
-                    typed: item["typed"].as_bool().unwrap_or(false),
-                })
-            })),
+            Some("allowed") => Self::Allowed(work()),
+            Some("answered") => Self::Answered(
+                list(&value[ANSWERS_KEY], |item| {
+                    let text = |key: &str| item[key].as_str().map(str::to_owned);
+                    Some(crate::question::Answer {
+                        question: text("question")?,
+                        answer: text("answer")?,
+                        notes: text("notes"),
+                        preview: text("preview"),
+                        typed: item["typed"].as_bool().unwrap_or(false),
+                    })
+                }),
+                work(),
+            ),
             Some("typed") => {
                 let mut typed = Typed::new(ids(IMAGE_NAMES_KEY));
                 if let Some(id) = value[TYPED_ID_KEY].as_str().filter(|id| valid_id(id)) {
@@ -544,6 +553,8 @@ impl DeliveryReason {
 
 /// メンションの無い投稿が、スレッドの参加者として届いたかの鍵。
 const IN_THREAD_KEY: &str = "in_thread";
+/// 答えた質問か確認を出した作業の ID の鍵。
+const WORK_KEY: &str = "work";
 /// 質問ごとの回答の鍵。
 const ANSWERS_KEY: &str = "answers";
 /// 人が送った依頼の ID・止めている印・スマホに渡している途中の印・添えた画像の元の名前の鍵。
@@ -599,7 +610,7 @@ pub(crate) fn delivery_to_value(delivery: &Delivery) -> Value {
             _ => None,
         },
         ANSWERS_KEY: match &delivery.reason {
-            DeliveryReason::Answered(answers) => Some(
+            DeliveryReason::Answered(answers, _) => Some(
                 answers
                     .iter()
                     .map(|answer| {
@@ -613,6 +624,10 @@ pub(crate) fn delivery_to_value(delivery: &Delivery) -> Value {
                     })
                     .collect::<Vec<_>>(),
             ),
+            _ => None,
+        },
+        WORK_KEY: match &delivery.reason {
+            DeliveryReason::Allowed(work) | DeliveryReason::Answered(_, work) => Some(work),
             _ => None,
         },
         TYPED_ID_KEY: delivery.typed().map(|typed| &typed.id),
@@ -638,7 +653,10 @@ pub(crate) fn delivery_from_value(value: &Value) -> Option<Delivery> {
         (None, DeliveryReason::Unmentioned { posts, .. }) => posts.clone(),
         (
             None,
-            DeliveryReason::Mention | DeliveryReason::Answered(_) | DeliveryReason::Typed(_),
+            DeliveryReason::Mention
+            | DeliveryReason::Allowed(_)
+            | DeliveryReason::Answered(..)
+            | DeliveryReason::Typed(_),
         ) => field("post")
             .filter(|id| !id.is_empty())
             .into_iter()

@@ -163,6 +163,7 @@ impl<'a> Gate<'a> {
             by_cli: Some(CliTool::Builtin(BuiltinRun {
                 also: also.to_vec(),
                 own_outputs: None,
+                judging: crate::runtime::Judging::Ours,
                 decided,
                 finished: wait,
             })),

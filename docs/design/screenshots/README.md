@@ -194,6 +194,8 @@
 | `15d-part-quote-thread-1100.png`・`15e-part-quote-lost-1100.png` | 幅 1100 のウィンドウの、狭いスレッドの列（15e は引用した所が無くなったとき） |
 | `15f-part-quote-narrow.png` | 幅 260 の列（スレッドを開いたチャンネルの側） |
 | `15g-part-quote-direct.png` | エージェントとの 1 対 1 の会話 |
+| `17a-post-files.png` | エージェントが投稿に付けたファイル（画像・動画・Markdown・見つからないファイル）。17a〜17c は `cargo test screenshots_post_files -- --ignored` |
+| `17b-post-files-thread.png`・`17c-post-files-thread-en.png` | 同じ投稿を、スレッドの狭い列に出したとき（17c は英語） |
 
 ## 撮っていないもの
 

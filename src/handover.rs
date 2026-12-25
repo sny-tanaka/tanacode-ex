@@ -569,6 +569,8 @@ struct State {
     held: Vec<ShownPost>,
     /// 結果が会話に入り、モデルの次の答えを待っている投稿。
     recorded: Vec<ShownPost>,
+    /// 作業の切れ目で会話に足し、まだモデルに届いていない依頼（会話の中の位置と中身。1 件だけ）。
+    steered: Option<(usize, Undelivered)>,
 }
 
 impl State {
@@ -637,6 +639,7 @@ impl Handover {
             delivered: false,
             held: Vec::new(),
             recorded: Vec::new(),
+            steered: None,
         }))))
     }
 
@@ -826,8 +829,31 @@ impl Handover {
         }
     }
 
+    /// 作業の切れ目で届ける依頼を、会話の終わりに足します。
+    pub(crate) fn steer(&self, request: Undelivered, history: &mut Vec<Message>) {
+        if let Some(mut state) = self.state() {
+            let at = history.len();
+            history.push(Message::User(request.prompt.clone()));
+            state.steered = Some((at, request));
+        }
+    }
+
+    /// 切れ目で足した依頼がまだ届いていなければ、会話から外します。外したかを返します。
+    pub(crate) fn unsteer(&self, history: &mut Vec<Message>) -> bool {
+        let steered = self.state().and_then(|mut state| state.steered.take());
+        let Some((at, request)) = steered else {
+            return false;
+        };
+        if history.get(at).and_then(Message::user_text) == Some(request.prompt.as_str()) {
+            history.remove(at);
+        }
+        true
+    }
+
     /// 依頼が終わった。渡らずに残った物を返す。止めたのに会話にまだ入っていない依頼の文は、`history` に足す。
     pub(crate) fn finish(&self, end: End, history: &mut Vec<Message>) -> Left {
+        // 届く前に終わった途中の依頼は、順番待ちに残っている（画面が戻す）ので、会話には残さない。
+        self.unsteer(history);
         let Some(mut state) = self.state() else {
             return Left::default();
         };
@@ -1036,6 +1062,10 @@ impl Handover {
         if let Some(mut state) = self.state() {
             state.deliver();
             state.flush_tools();
+            if let Some((_, request)) = state.steered.take() {
+                let _ = state.tx.send(UiEvent::Steer(crate::steer::News::Arrived));
+                state.tell(request.read());
+            }
         }
     }
 

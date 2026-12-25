@@ -10,14 +10,19 @@
 //!   作業フォルダがあるのにファイルが無いときは、代わりを探しません（消した・まだ取り込んでいないファイルなので）。
 //! - ファイルが変わったと分かる出来事（`TanacodeApp` の、エクスプローラーを読み直す所と窓に戻ったとき）と、押したら
 //!   無かったときに `refresh` を呼び、次に画面に出たときに確かめ直します。確かめ直す間は前の結果のままにします。
+//! - エージェントが投稿に付けたファイル（`Store::linked`）も、同じ仕組みで種類と大きさを確かめます。
 
+use crate::disk_gate::{Gate, STALL, Ticket};
 use crate::file_links::{Files, Hit, Resolver};
+use crate::post_file::Shown;
 use eframe::egui;
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
-    path::PathBuf,
-    sync::mpsc,
+    collections::{HashMap, HashSet, VecDeque},
+    hash::Hash,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, mpsc},
+    time::Duration,
 };
 
 /// 覚えておく結果の数の上限。超えたら全部忘れて確かめ直します（画面に出ている物は少ないので、すぐ埋まり直す）。
@@ -78,18 +83,160 @@ pub(crate) struct Notes {
 /// 確かめるパスと、探す所。
 type Question = (Place, String);
 
-/// 裏の糸で確かめている物。
-struct Checking {
-    questions: HashSet<Question>,
-    /// 頼んだときの `Store::round`。
-    round: u64,
-    /// 結果を受け取る口（`questions` を回す順）。
-    done: mpsc::Receiver<Vec<Option<Found>>>,
+/// 同時に確かめる数。
+const CHECKS: usize = 2;
+/// 応答しないドライブで止まった物も含めた、確かめるスレッドの数の上限。
+const MAX_CHECK_THREADS: usize = 8;
+
+/// 確かめる物と、頼んだときの `Store::round`。
+type Job<Q> = (Q, u64);
+
+/// 確かめる物が、どこのファイルか（止まったドライブを見分ける。`disk_gate`）。
+trait OnDisk {
+    fn place(&self) -> &Path;
+}
+
+impl OnDisk for Question {
+    fn place(&self) -> &Path {
+        let (place, path) = self;
+        match &place.own {
+            Some(own) if !path.starts_with('/') => own,
+            _ => Path::new(path),
+        }
+    }
+}
+
+impl OnDisk for PathBuf {
+    fn place(&self) -> &Path {
+        self
+    }
+}
+
+/// 頼まれた物（`Q`）を、バックグラウンドの数本のスレッドで 1 つずつ確かめる仕組み。応答しないドライブの物があっても、ほかの物は
+/// 進めます。結果を覚えるのは呼ぶ側です。
+struct Checker<Q, A> {
+    /// これから確かめる物。
+    asked: HashSet<Q>,
+    /// 順番を待っているか、確かめている物。
+    pending: HashSet<Q>,
+    /// 順番を待っている物（スレッドが手の空いた順に取る）。
+    waiting: Arc<Mutex<VecDeque<Job<Q>>>>,
+    gate: Arc<Gate>,
+    sender: mpsc::Sender<(Q, Known<A>)>,
+    done: mpsc::Receiver<(Q, Known<A>)>,
+}
+
+impl<Q, A> Default for Checker<Q, A> {
+    fn default() -> Self {
+        let (sender, done) = mpsc::channel();
+        Self {
+            asked: HashSet::new(),
+            pending: HashSet::new(),
+            waiting: Arc::default(),
+            gate: Gate::new(CHECKS, MAX_CHECK_THREADS, STALL),
+            sender,
+            done,
+        }
+    }
+}
+
+/// 順番を待っている物から、今始めてよい最初の物を取ります。待っているのに始められなければ、次に見直すまでの時間を返します。
+fn next_job<Q: OnDisk>(
+    waiting: &Mutex<VecDeque<Job<Q>>>,
+    gate: &Arc<Gate>,
+) -> Result<(Job<Q>, Ticket), Option<Duration>> {
+    let mut waiting = waiting.lock().unwrap_or_else(|error| error.into_inner());
+    let mut retry: Option<Duration> = None;
+    for at in 0..waiting.len() {
+        match gate.start(waiting[at].0.place()) {
+            Ok(ticket) => return waiting.remove(at).map(|job| (job, ticket)).ok_or(None),
+            Err(wait) => retry = Some(retry.map_or(wait, |known| known.min(wait))),
+        }
+    }
+    Err(retry)
+}
+
+impl<Q, A> Checker<Q, A>
+where
+    Q: OnDisk + Clone + Eq + Hash + Send + 'static,
+    A: Send + 'static,
+{
+    /// 確かめるように頼みます。既に頼んであれば何もしません。
+    fn ask(&mut self, ctx: &egui::Context, question: Q) {
+        if !self.pending.contains(&question) && self.asked.insert(question) {
+            ctx.request_repaint();
+        }
+    }
+
+    /// 終わった結果（と、頼んだときの `round`）を返し、頼まれた物があれば確かめ始めます。
+    fn poll<C>(
+        &mut self,
+        ctx: &egui::Context,
+        round: u64,
+        check: impl FnOnce() -> C,
+    ) -> Vec<(Q, Known<A>)>
+    where
+        C: Fn(&Q) -> Option<A> + Send + Sync + 'static,
+    {
+        let finished: Vec<_> = self.done.try_iter().collect();
+        for (question, _) in &finished {
+            self.pending.remove(question);
+        }
+        if self.pending.is_empty() && self.asked.is_empty() {
+            return finished;
+        }
+        self.waiting
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .extend(self.asked.iter().cloned().map(|question| (question, round)));
+        self.pending.extend(self.asked.drain());
+        let mut first = match next_job(&self.waiting, &self.gate) {
+            Ok(first) => first,
+            Err(retry) => {
+                if let Some(retry) = retry {
+                    ctx.request_repaint_after(retry);
+                }
+                return finished;
+            }
+        };
+        let check = Arc::new(check());
+        let retry = loop {
+            let (check, ctx) = (check.clone(), ctx.clone());
+            let (waiting, gate) = (self.waiting.clone(), self.gate.clone());
+            let sender = self.sender.clone();
+            std::thread::spawn(move || {
+                let mut next = Ok(first);
+                while let Ok(((question, round), ticket)) = next {
+                    // 途中で落ちたら、見つからなかったことにする（頼み直し続けない）。
+                    let look = std::panic::AssertUnwindSafe(|| check(&question));
+                    let found = std::panic::catch_unwind(look).ok().flatten();
+                    drop(ticket);
+                    let _ = sender.send((question, Known { found, round }));
+                    ctx.request_repaint();
+                    next = next_job(&waiting, &gate);
+                }
+            });
+            match next_job(&self.waiting, &self.gate) {
+                Ok(next) => first = next,
+                Err(retry) => break retry,
+            }
+        };
+        // 動いている物が止まったら、その分のスレッドを足せるように見直す。
+        if retry.is_some() {
+            ctx.request_repaint_after(STALL);
+        }
+        finished
+    }
+
+    #[cfg(test)]
+    fn idle(&self) -> bool {
+        self.asked.is_empty() && self.pending.is_empty()
+    }
 }
 
 /// 覚えた結果。
-struct Known {
-    found: Option<Found>,
+struct Known<A> {
+    found: Option<A>,
     /// 頼んだときの `Store::round`。
     round: u64,
 }
@@ -98,13 +245,13 @@ struct Known {
 #[derive(Default)]
 pub(crate) struct Store {
     /// 確かめた結果。
-    known: HashMap<Place, HashMap<String, Known>>,
+    known: HashMap<Place, HashMap<String, Known<Found>>>,
     /// 覚えている結果の数。
     kept: usize,
-    /// これから確かめる物。
-    asked: HashSet<Question>,
-    /// 確かめている物（裏の糸は 1 本だけ）。
-    checking: Option<Checking>,
+    checker: Checker<Question, Found>,
+    /// 投稿に付いたファイル（`channel::Attached::Linked`）の、カードに出す中身。
+    linked: HashMap<PathBuf, Known<Shown>>,
+    linked_checker: Checker<PathBuf, Shown>,
     /// `refresh` のたびに進む数。これより前に頼んだ結果は、次に画面に出たときに確かめ直す。
     round: u64,
     /// ディスクを確かめに行った回数（テスト用）。
@@ -120,52 +267,48 @@ impl Store {
 
     /// 確かめ終えた物を受け取り、頼まれた物があれば裏で確かめ始めます（描き始めに 1 回呼ぶ）。
     pub(crate) fn poll(&mut self, ctx: &egui::Context, home: impl FnOnce() -> Option<PathBuf>) {
-        if let Some(checking) = &self.checking {
-            let results = match checking.done.try_recv() {
-                Ok(results) => results,
-                Err(mpsc::TryRecvError::Empty) => return,
-                // 糸が途中で落ちた。結果は無いので、見つからなかったことにする（頼み直し続けない）。
-                Err(mpsc::TryRecvError::Disconnected) => Vec::new(),
-            };
-            if let Some(Checking {
-                questions, round, ..
-            }) = self.checking.take()
-            {
-                let mut results = results.into_iter();
-                for question in questions {
-                    let found = results.next().flatten();
-                    self.keep(question, Known { found, round });
-                }
-            }
-        }
-        if self.asked.is_empty() {
-            return;
-        }
-        let questions = std::mem::take(&mut self.asked);
+        let finished = self.checker.poll(ctx, self.round, || {
+            let home = home();
+            move |(place, path): &Question| check(place, home.clone(), path)
+        });
         #[cfg(test)]
         {
-            self.checked += questions.len();
+            self.checked += finished.len();
         }
-        // 渡す写しと取っておく元は、同じ集まりを同じ順で回す。
-        let list: Vec<Question> = questions.iter().cloned().collect();
-        let (home, ctx) = (home(), ctx.clone());
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let results = list
-                .iter()
-                .map(|(place, path)| check(place, home.clone(), path))
-                .collect();
-            let _ = tx.send(results);
+        for (question, known) in finished {
+            self.keep(question, known);
+        }
+        let finished = self.linked_checker.poll(ctx, self.round, || {
+            |path: &PathBuf| Some(Shown::look(path, &crate::post_file::file_name(path)))
+        });
+        #[cfg(test)]
+        {
+            self.checked += finished.len();
+        }
+        if self.linked.len() + finished.len() > KEPT_LIMIT {
+            self.linked.clear();
+        }
+        // スマホに出す中身は、描き直したフレームで作り直す。
+        if !finished.is_empty() {
             ctx.request_repaint();
-        });
-        self.checking = Some(Checking {
-            questions,
-            round: self.round,
-            done: rx,
-        });
+        }
+        self.linked.extend(finished);
     }
 
-    fn keep(&mut self, (place, path): Question, known: Known) {
+    /// 投稿に付いたファイルの、カードに出す中身。覚えた結果だけを返し、無いか古ければバックグラウンドで確かめます。
+    pub(crate) fn linked(&mut self, ctx: &egui::Context, path: &Path) -> Shown {
+        let known = self.linked.get(path);
+        let shown = known.map_or_else(
+            || Shown::unchecked(path),
+            |known| known.found.unwrap_or(Shown::MISSING),
+        );
+        if known.is_none_or(|known| known.round != self.round) {
+            self.linked_checker.ask(ctx, path.to_path_buf());
+        }
+        shown
+    }
+
+    fn keep(&mut self, (place, path): Question, known: Known<Found>) {
         if self.kept >= KEPT_LIMIT {
             self.known.clear();
             self.kept = 0;
@@ -179,7 +322,7 @@ impl Store {
     /// 確かめを頼んだ物も、確かめている物も無いか（テストで、終わるまで待つ）。
     #[cfg(test)]
     pub(crate) fn idle(&self) -> bool {
-        self.asked.is_empty() && self.checking.is_none()
+        self.checker.idle() && self.linked_checker.idle()
     }
 }
 
@@ -210,14 +353,7 @@ impl<'a> PostFiles<'a> {
         }
         let mut store = self.store.borrow_mut();
         for path in wanted {
-            let question = (self.place.clone(), path);
-            let checking = store
-                .checking
-                .as_ref()
-                .is_some_and(|checking| checking.questions.contains(&question));
-            if !checking && store.asked.insert(question) {
-                ctx.request_repaint();
-            }
+            store.checker.ask(ctx, (self.place.clone(), path));
         }
     }
 }
@@ -374,5 +510,80 @@ mod tests {
         settle();
         assert_eq!(look(true), None);
         assert_eq!(store.borrow().checked, 3);
+    }
+
+    #[test]
+    fn 付いたファイルは_1_回だけ確かめ_消えて戻ったら確かめ直す() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut store = Store::default();
+        let settle = |store: &mut Store| {
+            let limit = std::time::Instant::now() + crate::test_wait::LIMIT;
+            while {
+                store.poll(&ctx, || None);
+                !store.idle()
+            } {
+                assert!(std::time::Instant::now() < limit);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        let path = file(dir.path(), "まとめ.md");
+        // 確かめ終わるまでは「見つかりません」と出さない。
+        assert!(store.linked(&ctx, &path).checking);
+        settle(&mut store);
+        for _ in 0..3 {
+            let shown = store.linked(&ctx, &path);
+            assert!(!shown.checking && shown.info.is_some());
+            settle(&mut store);
+        }
+        assert_eq!(store.checked, 1, "描くたびにディスクを見ない");
+        std::fs::remove_file(&path).unwrap();
+        store.refresh();
+        store.linked(&ctx, &path);
+        settle(&mut store);
+        assert_eq!(store.linked(&ctx, &path), Shown::MISSING);
+        file(dir.path(), "まとめ.md");
+        store.refresh();
+        store.linked(&ctx, &path);
+        settle(&mut store);
+        assert!(store.linked(&ctx, &path).info.is_some());
+    }
+
+    #[test]
+    fn 戻ってこないファイルがあっても_ほかのファイルは確かめ終える() {
+        let ctx = egui::Context::default();
+        let mut checker = Checker::<PathBuf, bool>::default();
+        let (release, held) = mpsc::channel::<()>();
+        let held = Arc::new(Mutex::new(held));
+        let stuck = |n: usize| PathBuf::from(format!("/Volumes/dead/{n}"));
+        // 同時に確かめる数だけ、戻ってこない物で埋める。
+        for n in 0..CHECKS {
+            checker.ask(&ctx, stuck(n));
+        }
+        let mut finished = Vec::new();
+        let mut poll = |checker: &mut Checker<PathBuf, bool>| {
+            let held = held.clone();
+            let check = move |path: &PathBuf| {
+                if path.starts_with("/Volumes/dead") {
+                    let _ = held.lock().unwrap().recv();
+                }
+                Some(true)
+            };
+            let done = checker.poll(&ctx, 0, || check);
+            finished.extend(done.into_iter().map(|(path, _)| path));
+            finished.len()
+        };
+        poll(&mut checker);
+        for n in 0..50 {
+            checker.ask(&ctx, stuck(CHECKS + n));
+            checker.ask(&ctx, PathBuf::from(format!("/work/{n}")));
+        }
+        crate::test_wait::until("ほかのファイル", || poll(&mut checker) == 50);
+        assert!(checker.gate.running() <= MAX_CHECK_THREADS);
+        // ドライブが戻れば、残りも確かめる。
+        drop(release);
+        crate::test_wait::until("戻ったドライブ", || {
+            poll(&mut checker) == 100 + CHECKS && checker.idle()
+        });
     }
 }

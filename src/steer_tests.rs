@@ -1,0 +1,338 @@
+//! 作業の切れ目で届ける依頼の、順番待ち・会話・保存・見出しのテスト（どれを届けるかは `steer`、会話への足し方は `runtime`）。
+
+use super::thread_work_tests::app;
+use super::*;
+use crate::steer::{News, Order, Place, tests::typed};
+
+/// `@a`（1）が、投稿 `post` のスレッドの依頼で作業している様子にする。
+fn work(app: &mut TanacodeApp, post: &str) {
+    let channel = app.channels[0].id.clone();
+    let agent = &mut app.agents[1];
+    agent.busy = true;
+    agent.run_id = store::new_id();
+    agent.run_started = Some(0.0);
+    agent.cancel = Some(runtime::cancel_pair().0);
+    agent.origin_post = Some((channel.clone(), post.to_owned()));
+    agent.steer_on = Some(running(ProviderKind::Compatible));
+    agent.steer_place = Some(Place::Thread {
+        channel,
+        root: post.to_owned(),
+    });
+}
+
+/// `kind` の接続で動いている作業。
+fn running(kind: ProviderKind) -> (String, ProviderKind, String) {
+    ("running".to_owned(), kind, "example-model".to_owned())
+}
+
+fn reply(app: &mut TanacodeApp, root: &str, text: &str) -> String {
+    app.publish(0, Member::User, text.to_owned(), Some(root.to_owned()), 1.0)
+        .0
+}
+
+/// 切れ目に来たと知らせ、渡された依頼を受け取る。
+fn next(app: &mut TanacodeApp) -> Option<Order> {
+    let (answer, mut order) = tokio::sync::oneshot::channel();
+    app.steer_news(1, News::Next(answer));
+    order.try_recv().ok()
+}
+
+/// 順番待ちの文（保存する形から読む）。
+fn saved(app: &TanacodeApp) -> Vec<String> {
+    let stored = app.agents[1].to_stored();
+    stored.inbox.iter().map(|d| d.text.clone()).collect()
+}
+
+/// 会話に出ている、人の依頼の文。
+fn shown(app: &TanacodeApp) -> Vec<&str> {
+    let items = app.agents[1].items.iter();
+    items
+        .filter_map(|item| match item {
+            ChatItem::User(text) | ChatItem::Mention { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn 届くまで順番待ちに残って保存され_届いたら会話に出て_投稿も通知も増えない() {
+    let (mut app, [first, second], _dir) = app();
+    work(&mut app, &first);
+    app.window_focused = false;
+    let elsewhere = reply(&mut app, &second, "@a 別の件");
+    let post = reply(&mut app, &first, "@a 端数は切り捨てて");
+    let delivery = typed("テストも足して");
+    let id = delivery.typed().unwrap().id.clone();
+    app.agents[1].inbox.push_back(delivery);
+    let posts = app.channels[0].posts.len();
+    let notices = (
+        app.notices.len(),
+        app.os_notices.len(),
+        app.push_notices.len(),
+    );
+
+    let order = next(&mut app).expect("同じスレッドの返信が渡されていない");
+    assert!(order.text.contains("端数は切り捨てて"));
+    assert!(order.request.prompt.contains("while you were working"));
+    // 既読を付ける投稿には、この返信と、文に添えたスレッドの前の投稿が入る。
+    assert!(order.request.posts.unwrap().posts.contains(&post));
+    assert_eq!(order.added.own.as_deref(), Some("@a 端数は切り捨てて"));
+    // 届いたと分かるまでは、順番待ちとして保存し、会話には出さない。2 件目は渡さない。
+    assert_eq!(saved(&app).len(), 3);
+    assert!(shown(&app).is_empty());
+    assert!(next(&mut app).is_none());
+
+    app.steer_news(1, News::Arrived);
+    assert_eq!(saved(&app).len(), 2);
+    assert_eq!(shown(&app), ["@a 端数は切り捨てて"]);
+    assert_eq!(app.agents[1].waiting_post.as_ref().unwrap().1, post);
+
+    // 次の切れ目で、会話の入力欄から送った依頼を渡す。渡している間は、Mac でもスマホでも取り消せない。
+    assert!(next(&mut app).is_some());
+    app.agents[1]
+        .inbox
+        .retain(|delivery| delivery.post != elsewhere);
+    // ほかに待つ依頼が無くても、渡している途中の依頼は、止めれば次に始まる。
+    assert!(app.next_waits(1));
+    app.cancel_queued(1, &id);
+    let taken = crate::remote_app::QueueAction::Take {
+        id: id.clone(),
+        token: "t".to_owned(),
+    };
+    assert_eq!(app.answer_queue_request(1, &taken)["state"], "started");
+    assert_eq!(app.queue_for_phone(1)["queue"]["rows"][0]["handing"], true);
+    app.steer_news(1, News::Arrived);
+    assert_eq!(shown(&app), ["@a 端数は切り捨てて", "テストも足して"]);
+    assert_eq!(app.queue_for_phone(1)["queue"], serde_json::Value::Null);
+    assert_eq!(app.agents[1].user_words.added.len(), 2);
+
+    assert!(!app.next_waits(1));
+    // 別のスレッドの依頼は渡さない。
+    let elsewhere = reply(&mut app, &second, "@a もう 1 件");
+    assert!(next(&mut app).is_none());
+    assert_eq!(app.agents[1].inbox[0].post, elsewhere);
+    // 増えた投稿は、いま人が書いた 1 件だけ。
+    assert_eq!(app.channels[0].posts.len(), posts + 1);
+    let after = (
+        app.notices.len(),
+        app.os_notices.len(),
+        app.push_notices.len(),
+    );
+    assert_eq!(after, notices);
+}
+
+#[test]
+fn 返信に添えたスレッドの投稿のファイルは_パスをモデルに伝え_判定に見せる人の文には入れない() {
+    let (mut app, [first, _], dir) = app();
+    let file = dir.path().join("結果.md");
+    std::fs::write(&file, "x").unwrap();
+    work(&mut app, &first);
+    let channel = app.channels[0].name.clone();
+    let attached = AgentAttached {
+        images: Vec::new(),
+        files: vec![file.clone()],
+    };
+    let place = (Some(first.clone()), None);
+    let posted = app.agent_post_quoting(0, &channel, place, "できました".to_owned(), attached, 1.0);
+    assert!(!posted.is_error, "{}", posted.content);
+    reply(&mut app, &first, "@a この結果に合わせて");
+    let order = next(&mut app).expect("返信が渡されていない");
+    let line = serde_json::json!({ "path": file.to_string_lossy() }).to_string();
+    assert!(
+        order.request.prompt.contains(&line),
+        "{}",
+        order.request.prompt
+    );
+    assert_eq!(order.added.own.as_deref(), Some("@a この結果に合わせて"));
+    assert!(order.added.pasted.is_none());
+    assert!(!order.text.contains("結果.md"));
+}
+
+#[test]
+fn 届かなかった依頼は元の位置に戻り_断った接続では作業の後に回す() {
+    let (mut app, [first, second], _dir) = app();
+    work(&mut app, &first);
+    app.window_focused = false;
+    app.toasts = Toasts::default();
+    reply(&mut app, &second, "@a 別の件");
+    reply(&mut app, &first, "@a 追加");
+    app.agents[1].inbox.push_back(typed("最後"));
+    let before = saved(&app);
+    // 受け取る側が待つのをやめていた。
+    let (answer, order) = tokio::sync::oneshot::channel();
+    drop(order);
+    app.steer_news(1, News::Next(answer));
+    assert!(app.agents[1].handing.is_none());
+    assert_eq!(saved(&app), before);
+    // 応答が始まる前に失敗した。次の切れ目でまた渡せる。
+    assert!(next(&mut app).is_some());
+    app.steer_news(1, News::Returned { refused: false });
+    assert_eq!(saved(&app), before);
+    assert!(next(&mut app).is_some());
+    app.steer_news(1, News::Returned { refused: true });
+    assert_eq!(saved(&app), before);
+    assert!(next(&mut app).is_none());
+    assert!(shown(&app).is_empty());
+    // 戻ったことは行の表示だけで伝え、通知は出さない。
+    assert!(app.notices.is_empty() && app.os_notices.is_empty() && app.push_notices.is_empty());
+    assert!(app.toasts.texts().is_empty(), "{:?}", app.toasts.texts());
+}
+
+#[test]
+fn 収まらなかった依頼は_会話が圧縮されるまで渡さず_作業の後に始まると出す() {
+    let (mut app, [first, _], _dir) = app();
+    work(&mut app, &first);
+    let long = typed("長い追加");
+    let id = long.typed().unwrap().id.clone();
+    app.agents[1].inbox.push_back(long);
+    app.agents[1].inbox.push_back(typed("次"));
+    let before = saved(&app);
+    assert!(next(&mut app).is_some());
+    app.steer_news(1, News::TooLong);
+    assert_eq!(saved(&app), before);
+    // 次の切れ目でも渡さず、後ろの依頼も追い越さない。
+    assert!(next(&mut app).is_none());
+    assert!(app.agents[1].handing.is_none());
+    let note = |app: &TanacodeApp| app.queue_head(1).note;
+    assert_eq!(note(&app), Some(app.l.t("queue_note_busy")));
+    let resumed = compact::Event::Resumed {
+        before: 100,
+        after: 10,
+        skipped: false,
+        overflow: false,
+    };
+    let l = app.l.clone();
+    app.agents[1].apply(UiEvent::Compact(resumed), 1.0, &l);
+    assert_eq!(note(&app), Some(app.l.t("queue_note_step")));
+    assert_eq!(next(&mut app).unwrap().text, "長い追加");
+    // 取り消せば、後ろの依頼を届ける。
+    app.steer_news(1, News::TooLong);
+    app.cancel_queued(1, &id);
+    assert_eq!(next(&mut app).unwrap().text, "次");
+}
+
+#[test]
+fn 届く前に作業が終わった依頼は_次の作業として1回だけ始まる() {
+    let (mut app, [first, _], _dir) = app();
+    work(&mut app, &first);
+    app.agents[1].inbox.push_back(typed("追加"));
+    assert!(next(&mut app).is_some());
+    app.agents[1].tx.send(UiEvent::Finished).unwrap();
+    app.handle_events(1.0);
+    assert!(app.agents[1].handing.is_none() && app.agents[1].inbox.is_empty());
+    assert!(app.agents[1].busy);
+    assert_eq!(shown(&app), ["追加"]);
+    // 始まった作業は会話の依頼なので、同じ会話の依頼を途中で受ける。
+    assert_eq!(app.agents[1].steer_place, Some(Place::Conversation));
+}
+
+#[test]
+fn 作業の場所は始めた依頼で決まり_アプリの知らせや予約で始めた作業には届けない() {
+    let (mut app, [first, _], _dir) = app();
+    let root = reply(&mut app, &first, "@a 直して");
+    assert!(app.agents[1].busy, "始まっていない: {root}");
+    let place = Place::Thread {
+        channel: app.channels[0].id.clone(),
+        root: first,
+    };
+    assert_eq!(app.agents[1].steer_place, Some(place));
+    app.agents[2].steer_place = Some(Place::Conversation);
+    app.start_run(
+        2,
+        ChatItem::User("続き".to_owned()),
+        Request::Prompt("続き".to_owned()),
+        "",
+        Task::App,
+        1.0,
+    )
+    .unwrap();
+    assert_eq!(app.agents[2].steer_place, None);
+}
+
+#[test]
+fn ほかのエージェントの投稿と_止めている間の依頼は渡さない() {
+    let (mut app, [first, _], _dir) = app();
+    work(&mut app, &first);
+    let master = Member::Agent(app.agents[0].key.clone());
+    app.publish(0, master, "@a 消して".to_owned(), Some(first.clone()), 1.0);
+    assert_eq!(app.agents[1].inbox.len(), 1);
+    assert!(next(&mut app).is_none());
+    app.agents[1].inbox.clear();
+    reply(&mut app, &first, "@a 追加");
+    app.agents[1].cancel.as_ref().unwrap().cancel();
+    assert!(next(&mut app).is_none());
+    assert_eq!(app.agents[1].inbox.len(), 1);
+}
+
+#[test]
+fn スレッドの参加者に届く返信は_同じスレッドの物だけを1つにまとめる() {
+    let (mut app, [first, second], _dir) = app();
+    // `@a` と `@b` を両方のスレッドの参加者にする。
+    for index in [1, 2] {
+        app.agents[index].busy = true;
+    }
+    for root in [&first, &second] {
+        reply(&mut app, root, "@a @b 見て");
+    }
+    app.agents[1].inbox.clear();
+    work(&mut app, &first);
+    reply(&mut app, &second, "そちらの続き");
+    reply(&mut app, &first, "こちらの続き");
+    reply(&mut app, &first, "もう 1 つ");
+    assert_eq!(app.agents[1].inbox.len(), 2);
+    let order = next(&mut app).expect("今のスレッドの返信が渡されていない");
+    assert!(order.text.contains("こちらの続き") && order.text.contains("もう 1 つ"));
+    assert!(!order.text.contains("そちらの続き"));
+}
+
+#[test]
+fn 作業中に設定の接続を変えても_動いている作業の接続で決める() {
+    let (mut app, [first, _], _dir) = app();
+    reply(&mut app, &first, "@a 直して");
+    let on = app.agents[1].steer_on.clone().unwrap();
+    assert_eq!(
+        (on.0.as_str(), on.1),
+        ("compatible", ProviderKind::Compatible)
+    );
+    app.agents[1].inbox.push_back(typed("追加"));
+    for profile in &mut app.settings.connections {
+        profile.kind = ProviderKind::Claude;
+    }
+    assert!(next(&mut app).is_some());
+}
+
+#[test]
+fn 会話を読めない間に届いた知らせは_会話に行を足すので先に処理しない() {
+    let (answer, _order) = tokio::sync::oneshot::channel();
+    assert!(answers_without_conversation(&UiEvent::Steer(News::Next(
+        answer
+    ))));
+    let returned = News::Returned { refused: false };
+    assert!(answers_without_conversation(&UiEvent::Steer(returned)));
+    assert!(!answers_without_conversation(&UiEvent::Steer(
+        News::Arrived
+    )));
+}
+
+#[test]
+fn 途中で届けられる接続のときだけ_切れ目で届くと出す() {
+    let (mut app, [first, second], _dir) = app();
+    work(&mut app, &first);
+    app.agents[1].inbox.push_back(typed("追加"));
+    let step = app.l.t("queue_note_step");
+    let busy = app.l.t("queue_note_busy");
+    assert_eq!(app.queue_head(1).note.as_deref(), Some(step.as_str()));
+    app.agents[1].inbox.clear();
+    reply(&mut app, &first, "@a こちら");
+    reply(&mut app, &second, "@a あちら");
+    assert_eq!(app.queue_note(1, &first), Some("queue_note_step"));
+    assert_eq!(app.queue_note(1, &second), Some("queue_note_busy"));
+    for kind in [ProviderKind::Claude, ProviderKind::Codex] {
+        app.agents[1].steer_on = Some(running(kind));
+        assert_eq!(app.queue_note(1, &first), Some("queue_note_busy"));
+        assert!(next(&mut app).is_none());
+        app.agents[1].inbox.push_front(typed("追加"));
+        assert_eq!(app.queue_head(1).note.as_deref(), Some(busy.as_str()));
+        app.agents[1].inbox.pop_front();
+    }
+}

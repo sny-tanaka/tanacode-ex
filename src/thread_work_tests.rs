@@ -184,7 +184,7 @@ fn 別の作業の後ろで待つ依頼は_頼んだスレッドにだけ順番�
     }];
     assert_eq!(app.thread_work(0, &second), queued);
     // 質問への回答も、質問したスレッドで順番を待つ。
-    app.agents[1].inbox[0].reason = DeliveryReason::Answered(Vec::new());
+    app.agents[1].inbox[0].reason = DeliveryReason::Answered(Vec::new(), String::new());
     assert_eq!(app.thread_work(0, &second), queued);
     assert!(matches!(
         app.thread_work(0, &first)[..],
@@ -367,7 +367,7 @@ fn 次に始まる依頼が無ければ_停止のあとに続けて始めると�
         Some(second.clone()),
         1.0,
     );
-    assert_eq!(app.queue_note(1), Some("queue_note_busy"));
+    assert_eq!(app.queue_note(1, &second), Some("queue_note_busy"));
     harness.run_steps(2);
     harness.get_by_label("@a を停止（続けて、順番待ちの次の依頼を開始します）");
 }

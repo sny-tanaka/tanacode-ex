@@ -76,7 +76,7 @@ Charges, usage limits and terms follow your own agreement with each company. Ter
 - tanacode-ex runs **the CLI that you installed and logged in to yourself**. It does not bundle either one.
 - tanacode-ex does not read, store or relay the CLI's login credentials. "Log in" under Connections in Settings only runs the company's own CLI login command in a terminal.
 - When an agent stops at a usage limit, it resumes automatically after the limit resets (on by default; you can turn it off in Settings).
-- Files are read and changed and commands are run with the CLI's own built-in tools. Each one goes through tanacode-ex's approval before it runs. As with other connections, edits inside the working folder go through without asking and diffs are shown. Tools the CLI does not have (channels, notes, questions, the browser and so on) come from tanacode-ex.
+- Files are read and changed and commands are run with the CLI's own built-in tools. Each one goes through tanacode-ex's approval before it runs. When Claude Code's auto mode is available, the AI judgment of commands and MCP tools is left to Claude Code. As with other connections, edits inside the working folder go through without asking and diffs are shown. Tools the CLI does not have (channels, notes, questions, the browser and so on) come from tanacode-ex.
 
 The terms for Claude Code are in the official [Legal and compliance](https://code.claude.com/docs/en/legal-and-compliance) page. Among other things, it says:
 
@@ -137,11 +137,11 @@ With Ollama, OpenAI-compatible APIs, models before Gemini 3, and OpenAI models t
 
 A channel shows the posts agents write and the questions and permission requests for you. Output from work in progress stays in each agent's own conversation. Click `@agent-name` to open it. When the channel master allows a member's permission request or answers its question, that is recorded with the reason on the tool row in the member's conversation. Permission to start an MCP server is recorded only in the channel master's conversation.
 
-When work stops because of an error or a usage limit, it is shown under the post that asked for the work, and a notice appears at the bottom right.
+Agents can attach results such as screenshots, videos and reports to the posts that report them. Images are shown in the post and enlarge when you click them. Text, code and PDFs open in the editor; videos, audio, Office documents and the like open in the default macOS app. Scripts also open in the editor as text and are not run. Apps, installers, archives, documents that can contain macros and the like are shown in Finder instead. The files are not copied, so if you move or delete the original, the post shows "File not found". Deleting a post keeps the original files.
 
-The result of work you ask for in a channel is posted in the thread, so finishing alone sends no notification to your Mac or phone. You are notified of mentions of you, questions and permission requests, and work that stopped. For work you ask for one to one, you are also notified when it finishes.
+When work stops because of an error or a usage limit, it is shown under the post that asked for the work.
 
-When you return to "Active" from "Busy" or "Away", a notice at the bottom right shows each channel where "For you" in the overview gained items meanwhile.
+You are notified on your Mac, on your phone and at the bottom right of the app when you are mentioned in a channel or thread. This includes questions and permission requests addressed to you there. Reminders you set on a post with "Remind me" also notify you when their time comes. Finished work, errors, usage limits and requests in one-to-one conversations do not notify you, so check the sidebar and the Inbox for them. The same goes for an agent that waits for you to log in to an MCP server or enter a key, even during work in a channel: it is shown in the sidebar and the Inbox without a notification.
 
 Mentions of you and things waiting for your answer are collected in the Inbox in the sidebar. Threads lists the threads from every channel, most recent reply first. You can name a thread from its header or by right-clicking it. Press ⇧⌘A to open the things waiting for your answer one by one, in the same order as the Inbox.
 
@@ -158,6 +158,14 @@ A channel post without a mention notifies no one and stays as a note. Turn on "R
 ### Sending requests in a row
 
 You can send the next request while an agent is working. It waits above the input box under Queued, and queued requests start in the order you sent them once the current work finishes or you stop it. Until a request starts, you can cancel it with ×, which puts its text and attachments back in the input box. If the work fails, the remaining requests are held; click Start or send another request.
+
+Agents that use OpenAI, Gemini, Ollama or an OpenAI-compatible API do not wait for the work to end: requests reach them one at a time at the next break in the work, when a tool finishes. The queue says "These reach the agent at the next break in the current work", and a request moves into the conversation once it has arrived. This covers requests you send from the agent's own input box and replies in the thread the agent is working on. These still start after the work:
+
+- Requests from other threads or channels, scheduled requests, and requests from other agents
+- Requests with attachments, and requests that start with `/`
+- Requests sent during work that uses no tools, or to a service that does not accept messages in the middle of work
+
+To interrupt right away, use the stop button. For Claude Code and Codex agents, every request starts after the work.
 
 Claude Code and Codex agents keep their CLI running and wait for the next request. After the time you set without use, the CLI is closed and the agent goes offline; the next request starts it again and it answers from where the conversation left off. The power button in the conversation header switches it too.
 
@@ -177,7 +185,11 @@ Choose a number of days in Settings, and archives with no activity for that long
 
 ### Who decides what is allowed
 
-Apart from actions the rules allow, such as edits inside the working folder, an AI decides whether an action is allowed. The channel master decides for channel members. The model you pick under Permissions in Settings decides for one-on-one agents, channel masters themselves and their child agents; it gets no conversation or tools and is asked once.
+Work inside the working folder and the temporary folder, read-only actions, development commands and pushes to the agent's own branch are allowed by the rules and simply run. Joined commands are split into parts and checked too.
+
+For actions the rules do not settle, an AI allows or denies them. The channel master decides for channel members. The model you pick under "Model for judging" in Settings decides for one-on-one agents, channel masters themselves and their child agents; it gets no conversation or tools.
+
+You are asked **only about actions that cannot be undone**, such as force pushing, deploying to production, publishing, paying, changing files outside the working folder, reading keys and sending files to an outside service. Actions you clearly asked for in your request run without asking. For the full list, see [Privacy and safety](privacy-and-safety.en.md#what-you-are-asked-about).
 
 For tools you turn off, agents don't get the instructions either. Tools for channels, other agents and memos are always available.
 
@@ -247,6 +259,8 @@ Switch screens with the tabs at the bottom of the phone.
 In channels and threads you can post, reply, mention, attach images and files, and answer confirmation and question cards. Touch and hold a post to add a stamp, reply in a thread, quote it, copy it, save it for later or set a reminder; on your own posts you can also edit and delete. In a conversation with an agent, touch and hold a message or a reply to quote it, copy it or select text. Replies are shown with their headings, lists, tables and diagrams, and return to the original text while you select from them. Replies and posts that are not in Japanese can be translated into Japanese when the app is set to Japanese (translation runs on the Mac). Scroll up to load earlier messages.
 
 Tap an image to open it full screen. Pinch or double-tap to zoom, swipe sideways for the other images in the same post, and pull down to close. Images and PDFs opened in Files and mermaid diagrams zoom the same way.
+
+Images and videos that agents attach to posts can also be viewed and played on the phone. If a file can't be opened there, tapping it shows the reason.
 
 Tap a video (MP4, MOV or WebM) to play it. Nothing is loaded until you play it. If your device doesn't support the format, use Save to download the file. You are signed out after 30 minutes without any action, even while a video is playing.
 

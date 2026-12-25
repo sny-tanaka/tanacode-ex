@@ -306,6 +306,30 @@ pub(crate) fn reveal(path: &Path, how: RevealHow) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// テストではアプリを起動せず、頼んだ物をここに残します。
+    static OPENED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// テストで、これまでに頼んだ「既定のアプリで開く」を取り出します。
+#[cfg(test)]
+pub(crate) fn take_opened() -> Vec<PathBuf> {
+    OPENED.with(|opened| std::mem::take(&mut *opened.borrow_mut()))
+}
+
+/// 既定のアプリで開きます。開いてよい物かは、先に `post_file::opens_in_default_app` で確かめます。
+pub(crate) fn open_in_default_app(path: &Path) {
+    #[cfg(test)]
+    OPENED.with(|opened| opened.borrow_mut().push(path.to_path_buf()));
+    #[cfg(not(test))]
+    {
+        // Finder でフォルダを開くときと同じコマンド。ファイルを渡すと、既定のアプリで開く。
+        let (program, args) = reveal_command(path, RevealHow::Open);
+        let _ = std::process::Command::new(program).args(args).spawn();
+    }
+}
+
 /// フォルダがあるかを覚えておく長さ（秒）。毎フレームディスクを見に行かないように。
 const EXISTS_TTL: f64 = 1.0;
 

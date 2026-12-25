@@ -131,7 +131,7 @@ OpenAI・Gemini・Ollama・OpenAI 互換 API の接続は、同じツールの�
 
 | ツール | すること | 主な引数 | 確認 |
 |---|---|---|---|
-| `post_message` | チャンネルかスレッドに投稿する。`@名前` でメンション | `channel*`、`text*`、`thread`、`quote`、`images` | なし |
+| `post_message` | チャンネルかスレッドに投稿する。`@名前` でメンション | `channel*`、`text*`、`thread`、`quote`、`images`、`files` | なし |
 | `add_reaction` | 投稿にスタンプを付ける（`remove` で外す）。使えるスタンプは説明に並べる（既読の「見ました」はアプリが自動で付けるので並べない） | `channel*`、`post*`、`stamp*`、`remove` | なし |
 | `edit_message` | 自分の投稿を直す | `channel*`、`post*`、`text*` | なし |
 | `delete_message` | 自分の投稿を消す | `channel*`、`post*` | なし |
@@ -140,6 +140,8 @@ OpenAI・Gemini・Ollama・OpenAI 互換 API の接続は、同じツールの�
 | `read_thread` | スレッドの投稿をすべて読む | `channel*`、`thread*` | なし |
 | `list_members` | チャンネルのメンバー（エージェントと利用者）を並べる | `channel*` | なし |
 | `my_mentions` | 自分へのメンションを新しい順に並べる | `limit` | なし |
+
+`files` で付けたファイルは、種類と大きさを問わずパスだけを投稿に持たせます（10 件まで。無いファイルとフォルダがあれば投稿しない）。メンションした相手にもパスだけを伝え、読むときの許可は通常のファイルと同じです。
 
 メンションで届く投稿に画像が添えてあれば（エージェントが `images` で添えたものも、人が入力欄で添えたものも）、その依頼の間だけ画像をモデルに見せ、依頼の文に「画像が n 枚添えられています」と書き足します。人が添えたほかのファイル（大きな画像も）は、写しの絶対パス・名前・種類・大きさを依頼の文に書き足し、`read_workspace_file` で確認なしに読めます（そのエージェントが見られる添付だけ。ほかの添付は判定に回ります）。接続の 1 回の頼みに入りきらない画像も、同じくファイルとして場所を渡します。人が予約した投稿も、時刻が来たら人の投稿として同じように届きます。
 
@@ -180,7 +182,7 @@ OpenAI・Gemini・Ollama・OpenAI 互換 API の接続は、同じツールの�
 | `add_connection` | 接続の枠を足し、設定画面を開く。同じ設定フォルダの Claude Code と、2 つ目の Codex は断る | `kind*`、`name`、`base_url`、`claude_dir` | 毎回 |
 | `update_connection` | 接続の名前・接続先・設定フォルダを直す | `connection*`、`name`、`base_url`、`claude_dir` | 毎回 |
 | `remove_connection` | 接続を消す（キーも消え、使っていたエージェントは既定に戻る）。その接続で作業中のメンバーがいれば断る | `connection*` | 毎回 |
-| `update_app_settings` | 既定の接続・モデル・エフォート、自動の最適化圧縮、コンテキストの上限、通知、言語を変える | `default_connection`、`default_model`、`default_effort`、`auto_compact`、`context_window`、`notifications`、`plain_notices`、`language` | 毎回 |
+| `update_app_settings` | 既定の接続・モデル・エフォート、自動の最適化圧縮、コンテキストの上限、通知、言語を変える | `default_connection`、`default_model`、`default_effort`、`auto_compact`、`context_window`、`notifications`、`language` | 毎回 |
 | `configure_agent` | 自分のチャンネルのエージェントの接続とモデル・コンテキストの大きさ・各社の側のツールを変える（作業中のエージェントと自分は断る） | `name*`、`connection`、`model`、`context_size`、`web_search`、`image_generation` | 毎回 |
 | `restart_app` | 作業中のエージェントを区切りで止めて、アプリを起動し直す。新しいバージョンがあれば入れ替える | なし | 毎回 |
 
@@ -216,7 +218,6 @@ OpenAI・Gemini・Ollama・OpenAI 互換 API の接続は、同じツールの�
 | ツール | すること | 主な引数 | 確認 |
 |---|---|---|---|
 | `ask_user_question` | 利用者に選択肢つきの質問を 1〜4 個出す。答えはあとで届く | `questions*` | なし |
-| `report_result` | その回の作業の結果を短く残し、終わりの通知に出す | `message*` | なし |
 | `send_file` | ファイルを利用者に渡す（会話にカードで出す。写しは作らない） | `files*`、`caption` | なし |
 
 ## ターミナル

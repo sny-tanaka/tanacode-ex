@@ -56,6 +56,8 @@ struct Hand {
     down: bool,
     /// 押している（つまみを引いていれば、位置が下がる）。
     pressed: bool,
+    /// 一覧の上でホイールを回した。
+    wheel: bool,
 }
 
 impl Hand {
@@ -68,6 +70,7 @@ impl Hand {
                     || input.key_pressed(egui::Key::PageDown)
                     || input.key_pressed(egui::Key::End)),
             pressed: input.pointer.primary_down(),
+            wheel: over && input.smooth_scroll_delta.y != 0.0,
         })
     }
 }
@@ -126,6 +129,21 @@ struct Memo {
     near: bool,
     /// 最後に描いたフレーム（`cumulative_pass_nr`）。
     drawn: u64,
+    /// 一覧の中の物へ動かしている間の、始めた時刻と、最後に狙ったフレーム（`JumpToLatest::aim`）。
+    aim: Option<(f64, u64)>,
+    /// 次に描く位置（見えている所より上が伸びた分を足した物）。
+    place: Option<f32>,
+}
+
+/// いま描いている一覧で、見えている所より上の物が伸びた高さの合計を置く所。
+fn grown_id() -> Id {
+    Id::unique("jump_to_latest_grown")
+}
+
+/// 一覧の中の、見えている所より上の物が `height` だけ伸びた（負なら縮んだ）とき、一覧の中身を描く間に呼びます。描き終えたときに
+/// 同じ分だけスクロールするので、読んでいる所は動きません。
+pub(crate) fn grew_above(ui: &Ui, height: f32) {
+    ui.data_mut(|data| *data.get_temp_mut_or_default::<f32>(grown_id()) += height);
 }
 
 /// いま描いている一覧の中で開け閉めされた物の、見出しの上の端（画面の位置）を置く所。
@@ -171,6 +189,13 @@ fn kept_out(ui: &Ui) -> Vec<Rect> {
         .unwrap_or_default()
 }
 
+/// 一覧の縦のスクロールバーを、いま押しているか（押した最初のフレームから真）。
+fn bar_grabbed<R>(ui: &Ui, output: &ScrollAreaOutput<R>) -> bool {
+    ui.ctx()
+        .read_response(output.id.with(1_usize))
+        .is_some_and(|bar| bar.is_pointer_button_down_on())
+}
+
 /// `kept` のどれとも重ならない所まで、`button` を上へずらします。上端（`top`）を越えるなら元の場所のままにします。
 fn clear_of(button: Rect, top: f32, kept: &[Rect]) -> Rect {
     let mut rect = button;
@@ -197,6 +222,8 @@ pub(crate) struct JumpToLatest {
     toggled: Option<f32>,
     /// 飛んだ先に留まっている（`Follow::parked`）。下に付けない。
     parked: bool,
+    /// この描画の位置（`Memo::place`）。
+    place: Option<f32>,
     hand: Hand,
 }
 
@@ -216,23 +243,27 @@ impl JumpToLatest {
     pub(crate) fn new(ui: &Ui, salt: impl Hash + std::fmt::Debug) -> Self {
         let key = ui.make_persistent_id(("jump_to_latest", salt));
         let pass = ui.ctx().cumulative_pass_nr();
-        let (jump, toggled, parked) = ui.data_mut(|data| {
+        let (jump, toggled, parked, place) = ui.data_mut(|data| {
             // この一覧の外（入力欄の上のカードなど）で開け閉めした物は、この一覧では見ない。
             data.remove_temp::<f32>(toggled_id());
+            data.remove_temp::<f32>(grown_id());
             let memo = data.get_temp_mut_or_default::<Memo>(key);
             // ほかの一覧を見て戻って来たら、前に飛んだことは忘れる。
             if pass.saturating_sub(memo.drawn) > 1 {
                 memo.follow.parked = false;
+                memo.place = None;
             }
             memo.drawn = pass;
             let jump = std::mem::take(&mut memo.jump);
-            (jump, memo.toggled.take(), memo.follow.parked)
+            let place = memo.place.take();
+            (jump, memo.toggled.take(), memo.follow.parked, place)
         });
         Self {
             key,
             jump: jump && toggled.is_none(),
             toggled,
             parked,
+            place,
             hand: Hand::of(ui),
         }
     }
@@ -301,6 +332,44 @@ impl JumpToLatest {
         });
     }
 
+    /// 見えている所より上が伸びた分だけ動かした位置から、一覧を描き始めます。
+    pub(crate) fn placed(&self, area: egui::ScrollArea) -> egui::ScrollArea {
+        match self.place {
+            Some(offset) => area.vertical_scroll_offset(offset),
+            None => area,
+        }
+    }
+
+    /// 一覧の中の `rect` へ、動きを付けて移ります。着くまで（`arrived`）、描くたびに呼び直します。途中で画像の縦横が分かるなどして
+    /// 目的の物の場所が変わっても、新しい場所へ着きます。
+    pub(crate) fn aim(&self, ui: &Ui, rect: Rect, align: Align) {
+        ui.scroll_to_rect(rect, Some(align));
+        let pass = ui.ctx().cumulative_pass_nr();
+        let now = ui.input(|input| input.time);
+        ui.data_mut(|data| {
+            let memo = data.get_temp_mut_or_default::<Memo>(self.key);
+            let since = memo
+                .aim
+                .filter(|(_, last)| pass.saturating_sub(*last) <= 1)
+                .map_or(now, |(since, _)| since);
+            memo.aim = Some((since, pass));
+        });
+        ui.ctx().request_repaint();
+    }
+
+    /// `aim` で動かし終えたか（`ScrollArea` を描いたあとで呼ぶ）。途中で人がホイールを回すか、スクロールバーをつかんだら、そこで
+    /// やめるので真です。
+    pub(crate) fn arrived<R>(&self, ui: &Ui, output: &ScrollAreaOutput<R>) -> bool {
+        let grabbed = bar_grabbed(ui, output);
+        let longest = f64::from(ui.style().scroll_animation.duration.max);
+        let now = ui.input(|input| input.time);
+        ui.data(|data| data.get_temp::<Memo>(self.key))
+            .and_then(|memo| memo.aim)
+            .is_none_or(|(since, _)| {
+                now - since >= longest || ((self.hand.wheel || grabbed) && now > since)
+            })
+    }
+
     /// この描画で一番下へ動かすか（押された直後・追いかける間）。動かすフレームの見えている所は、まだ動かす前の
     /// 位置なので、見えている物で決める事（窓より前を読み足すなど）はしない。
     pub(crate) fn jumping(&self) -> bool {
@@ -326,8 +395,10 @@ impl JumpToLatest {
     ) -> Shown {
         let max = output.content_size.y - output.inner_rect.height();
         let offset = output.state.clamped_offset().y;
-        let (at_bottom, unseen, chase) = ui.data_mut(|data| {
+        let dragging = bar_grabbed(ui, output);
+        let (at_bottom, unseen, chase, grown) = ui.data_mut(|data| {
             let pressed = data.remove_temp::<f32>(toggled_id());
+            let grown = data.remove_temp::<f32>(grown_id()).unwrap_or_default();
             let memo = data.get_temp_mut_or_default::<Memo>(self.key);
             // 押したフレームの中身はまだ開く前の形なので、伸び縮みは次の描画で見る。
             memo.toggled = pressed.map(|top| top - output.inner_rect.top() + offset);
@@ -344,8 +415,23 @@ impl JumpToLatest {
             if at_bottom || count < *seen {
                 *seen = count;
             }
-            (at_bottom, count - *seen, chase)
+            // 一番下を追いかけている間は、そのまま追いかける。つまみを引いている間は、つまみの場所で決まる。
+            let grown = if memo.follow.following || dragging {
+                0.0
+            } else {
+                grown
+            };
+            if let Some(last) = &mut memo.follow.last_offset {
+                *last += grown;
+            }
+            (at_bottom, count - *seen, chase, grown)
         });
+        if grown != 0.0 {
+            // 描いている間に頼むと、同じフレームのホイールで取り消される。描き終えた位置に足して、次に描く位置として渡す。
+            let to = output.state.unclamped_offset().y + grown;
+            ui.data_mut(|data| data.get_temp_mut_or_default::<Memo>(self.key).place = Some(to));
+            ui.ctx().request_repaint();
+        }
         if chase {
             ui.ctx().request_repaint();
         }
@@ -491,6 +577,82 @@ mod tests {
             source: egui::MouseWheelSource::Wheel,
         });
         harness.run_steps(10);
+    }
+
+    #[test]
+    fn 投稿へ移る途中でスクロールバーをつかんだら_引き戻さない() {
+        let target = Rc::new(Cell::new(None::<usize>));
+        // 一覧の位置と、見えている所。
+        let at = Rc::new(Cell::new((0.0_f32, Rect::ZERO)));
+        let (aiming, seen) = (target.clone(), at.clone());
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(Vec2::new(320.0, 240.0))
+            .with_step_dt(1.0 / 60.0)
+            .allow_missing_glyphs()
+            .with_accessibility_check(false)
+            .with_context_setup(crate::theme::apply)
+            .build_ui(move |ui| {
+                let mut latest = JumpToLatest::new(ui, "a");
+                if aiming.get().is_some() {
+                    latest.park(ui);
+                }
+                let output = egui::ScrollArea::vertical()
+                    .id_salt("a")
+                    .auto_shrink(false)
+                    .stick_to_bottom(latest.sticks())
+                    .show(ui, |ui| {
+                        for index in 0..200 {
+                            let row = ui.add_sized(
+                                Vec2::new(ui.available_width(), tokens::ROW_SM),
+                                egui::Label::new(format!("row {index}")),
+                            );
+                            if aiming.get() == Some(index) {
+                                latest.aim(ui, row.rect, Align::TOP);
+                            }
+                        }
+                    });
+                if latest.arrived(ui, &output) {
+                    aiming.set(None);
+                }
+                seen.set((output.state.clamped_offset().y, output.inner_rect));
+                latest.show(ui, &output, 200, |_| LABEL.to_owned());
+            });
+        // テストの画面では切ってある、移るときの動きを付ける。
+        harness.ctx.all_styles_mut(|style| {
+            style.scroll_animation = egui::style::ScrollAnimation::default();
+        });
+        harness.run_steps(3);
+        let (_, inner) = at.get();
+        let scroll = harness.ctx.global_style().spacing.scroll;
+        let bar = inner.right() - scroll.bar_outer_margin - scroll.bar_width / 2.0;
+        let bar = egui::pos2(bar, inner.top() + inner.height() * 0.6);
+        harness.hover_at(bar);
+        harness.run_steps(20);
+        target.set(Some(5));
+        harness.run_steps(3);
+        assert_eq!(
+            target.get(),
+            Some(5),
+            "移り終えるのが早すぎて、途中を試せない"
+        );
+        let press = |pressed| egui::Event::PointerButton {
+            pos: bar,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        harness.event(press(true));
+        harness.run_steps(2);
+        let (grabbed, _) = at.get();
+        // 目的の行（5 行目）ではなく、つかんだ所にいる。
+        assert!(grabbed > 20.0 * tokens::ROW_SM, "{grabbed}");
+        harness.event(press(false));
+        harness.run_steps(40);
+        assert!(
+            (at.get().0 - grabbed).abs() < 1.0,
+            "引き戻された: {}",
+            at.get().0
+        );
     }
 
     /// `steps` 回描き、そのたびにボタンを出していない（下に付いている）ことを確かめる。

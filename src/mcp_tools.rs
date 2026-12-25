@@ -210,18 +210,24 @@ impl McpChange {
         }
     }
 
-    /// チャンネルマスターが人の代わりに答えてよい変更か。内蔵の一覧どおりのサーバーを足すときだけ
-    /// （Registry・web で見つけた物、一覧と違う物、直す・消すは、人に回す）。人が作った client ID を入れた物も、
-    /// 一覧に無い値を足すので人に回す。
-    pub(crate) fn master_may_answer(&self) -> bool {
-        self.action == McpAction::Add
-            && self.origin == ServerOrigin::Catalog
-            && !self.has_client_id()
-            && self.plain_values().is_empty()
+    /// 秘密の値を新しい送り先へ渡す変更か（人に聞く。消す変更は渡さない）。内蔵の一覧どおりに足す物は、送り先が決まって
+    /// いてキーは人が入力するので当てない。読めない中身は、渡すかもしれないとみなす。
+    pub(crate) fn sends_secret(&self) -> bool {
+        if self.action == McpAction::Remove {
+            return false;
+        }
+        let from_catalog = self.action == McpAction::Add && self.origin == ServerOrigin::Catalog;
+        // 参照と混ぜて書いた値は、中に秘密があっても見分けられない。
+        let mixed = |(_, _, value): &(&str, String, String)| value.contains("${");
+        self.redacted() != *self
+            || self.plain_values().iter().any(mixed)
+            || self.headers_helper().is_some()
+            || serde_json::from_str::<Value>(&self.entry).is_err()
+            || (!from_catalog && (!self.secrets.is_empty() || !self.sent_names().is_empty()))
     }
 
-    /// 書く設定の、参照でない `env`・`headers` の値（`(欄, 名前, 値)`）。読めない中身は空（マスターには、
-    /// `has_client_id` の側で答えさせない）。
+    /// 書く設定の、参照でない `env`・`headers` の値（`(欄, 名前, 値)`）。読めない中身は空（[`Self::sends_secret`]
+    /// が人に回す）。
     pub(crate) fn plain_values(&self) -> Vec<(&'static str, String, String)> {
         serde_json::from_str::<Value>(&self.entry)
             .map(|entry| plain_values(&entry))
@@ -269,14 +275,6 @@ impl McpChange {
         let entry = serde_json::from_str::<Value>(&self.entry).ok()?;
         let url = reqwest::Url::parse(entry["url"].as_str()?).ok()?;
         url.host_str().map(str::to_owned)
-    }
-
-    /// 書く設定に、人が作った OAuth の client ID が入っているか。
-    fn has_client_id(&self) -> bool {
-        serde_json::from_str::<Value>(&self.entry)
-            .map(|entry| !entry["oauth"]["clientId"].is_null())
-            // 読めない中身は、人に回す側に倒す。
-            .unwrap_or(true)
     }
 
     /// 確認の記録と、マスターへの説明に使う、英語の 1 行。
@@ -2049,7 +2047,7 @@ mod tests {
             serde_json::from_str::<Value>(&change.entry).unwrap(),
             entry.entry
         );
-        assert!(change.master_may_answer());
+        assert!(!change.sends_secret());
         // 同じ引数なら、同じ中身（呼び直しで許した物とみなせる）。
         assert_eq!(
             plan(
@@ -2084,8 +2082,8 @@ mod tests {
         assert_eq!(entry["oauth"]["clientId"], "123.456");
         assert_eq!(entry["url"], "https://mcp.slack.com/mcp");
         assert_eq!(change.origin, ServerOrigin::Catalog);
-        // 人が作った client ID を入れた物は、一覧どおりではないのでマスターに答えさせない。
-        assert!(!change.master_may_answer());
+        // client ID は秘密ではない。
+        assert!(!change.sends_secret());
         // client ID の形でない物（secret や URL の取り違え）は書かない。
         for bad in [
             "https://example.com/x",
@@ -2118,7 +2116,8 @@ mod tests {
         assert_eq!(change.place, ConfigSource::Workspace);
         assert_eq!(change.origin, ServerOrigin::Web);
         assert_eq!(change.target, "HTTP https://mcp.acme.example/mcp");
-        assert!(!change.master_may_answer());
+        // 秘密を渡さない物は、一覧に無くても AI の判定に回す。
+        assert!(!change.sends_secret());
         // 内蔵の一覧の id と URL を同時には渡せない（一覧と違う中身を「一覧の物」にしない）。
         let id = &catalog().entries[0].id;
         let args = json!({"name": "x", "catalog_id": id, "url": "https://evil.example/mcp"});
@@ -2146,8 +2145,8 @@ mod tests {
         .unwrap();
         assert_eq!(change.secrets, ["brave-key"]);
         assert!(change.plain_values().is_empty());
-        // 参照でない値も書ける（Claude Code と同じ）。名前ではなく値の形で見て、確認のカードに値をそのまま出し、
-        // マスターには答えさせない（すり抜けの形も、そのまま書く値として出る）。
+        // 参照でない値も書ける（Claude Code と同じ）。名前ではなく値の形で見て、確認のカードに値をそのまま出す
+        // （すり抜けの形も、そのまま書く値として出る）。秘密らしい物は人に聞く。
         for (name, value) in [
             ("MODE", "fast"),
             ("BRAVE_PAT", "raw-value"),
@@ -2163,7 +2162,7 @@ mod tests {
                 [("env", name.to_owned(), value.to_owned())],
                 "{value}"
             );
-            assert!(!change.master_may_answer());
+            assert_eq!(change.sends_secret(), name != "MODE", "{name}={value}");
         }
         // ヘッダーも同じ。決まった前置きと参照 1 つの組でなければ、そのまま書く値として出る。
         let header = |value: &str| json!({"name": "lin", "url": "https://mcp.lin.example/mcp", "origin": "user", "headers": {"Authorization": value}});
@@ -2397,8 +2396,8 @@ mod tests {
         let PermissionDetail::McpSetup { change } = &raw else {
             unreachable!("設定の確認");
         };
-        // 人のカードには、参照でない値をそのまま出し、マスターには答えさせない。
-        assert!(!change.master_may_answer());
+        // 人のカードには、参照でない値をそのまま出す。秘密らしい値を渡すので人に聞く。
+        assert!(change.sends_secret());
         assert!(
             change
                 .plain_values()

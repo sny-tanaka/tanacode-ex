@@ -703,7 +703,7 @@ fn screenshots_typical_request() {
         }
         // git のフォルダだと、招いたエージェントが worktree の用意を待って動き出さないので、ただのフォルダにする。
         let dir = tempfile::tempdir().unwrap();
-        let (mut app, thread) = super::tests::typical_request(dir.path(), true, true, |app, _| {
+        let (mut app, thread) = super::tests::typical_request(dir.path(), true, |app, _| {
             for (index, icon) in [1, 5, 3].into_iter().enumerate() {
                 app.agents[index].icon = Some(Avatar::Template(icon));
             }
@@ -716,6 +716,71 @@ fn screenshots_typical_request() {
         h.set_size(egui::vec2(WIDTH, height));
         shoot(&mut h, name);
     }
+}
+
+/// 作業の切れ目で届く依頼: 待っている・渡している（× を押せない）・届いた（会話に出る）と、スレッドの行。
+#[test]
+#[ignore]
+fn screenshots_steer() {
+    use crate::steer::{News, Place};
+    fn scene(app: &mut TanacodeApp) -> usize {
+        let queued = ["端数は切り捨てにして", "終わったら README の説明も直して"];
+        let coder = coder_conversation(app);
+        app.agents[coder].pending_permission = None;
+        app.agents[coder].steer_place = Some(Place::Conversation);
+        // 途中で届けられる接続で作業している形にする。
+        app.agents[coder].steer_on = Some((
+            "example".to_owned(),
+            ProviderKind::Compatible,
+            "example-model".to_owned(),
+        ));
+        for text in queued {
+            app.agents[coder].input = text.to_owned();
+            app.send(0.0);
+        }
+        coder
+    }
+    fn hand_over(app: &mut TanacodeApp, coder: usize) {
+        let (answer, mut order) = oneshot::channel();
+        app.steer_news(coder, News::Next(answer));
+        assert!(order.try_recv().is_ok());
+    }
+    for (name, is_ja) in [("steer-waiting", true), ("steer-waiting-en", false)] {
+        shoot_with(name, |app, _| {
+            app.l = L10n::load(is_ja);
+            scene(app);
+        });
+    }
+    shoot_with("steer-handing", |app, _| {
+        let coder = scene(app);
+        hand_over(app, coder);
+    });
+    shoot_with("steer-too-long", |app, _| {
+        let coder = scene(app);
+        hand_over(app, coder);
+        app.steer_news(coder, News::TooLong);
+    });
+    shoot_with("steer-arrived", |app, _| {
+        let coder = scene(app);
+        hand_over(app, coder);
+        app.steer_news(coder, News::Arrived);
+    });
+    shoot_with("steer-thread", |app, _| {
+        let coder = scene(app);
+        app.agents[coder].inbox.clear();
+        let root = post_id(app, "`src/tax.ts` を直しました");
+        let channel = app.channels[0].id.clone();
+        app.agents[coder].origin_post = Some((channel.clone(), root.clone()));
+        app.agents[coder].steer_place = Some(Place::Thread {
+            channel,
+            root: root.clone(),
+        });
+        let text = "@coder 端数は切り捨てにしてください。".to_owned();
+        app.publish(0, Member::User, text, Some(root.clone()), 0.0);
+        app.select_channel(0);
+        app.open_thread(root);
+        side(app, WorkbenchTab::Overview);
+    });
 }
 
 /// スレッドの依頼で作業中・停止を待っている・順番待ちの行。`-en` は英語。
@@ -758,14 +823,14 @@ fn screenshots_failed_in_thread() {
         let at = (app.channels[0].id.clone(), root_post.clone());
         let coder = index_of(app, "coder");
         app.agents[coder].origin_post = Some(at.clone());
-        assert!(app.fail_in_thread(coder, channel::WorkEnd::Failed { at: now }));
+        app.fail_in_thread(coder, channel::WorkEnd::Failed { at: now });
         let reviewer = index_of(app, "reviewer");
         app.agents[reviewer].origin_post = Some(at);
         let end = channel::WorkEnd::UsageLimit {
             at: now,
             resume_at: Some(now + 3600),
         };
-        assert!(app.fail_in_thread(reviewer, end));
+        app.fail_in_thread(reviewer, end);
         app.open_thread(root_post);
         side(app, WorkbenchTab::Overview);
     });
@@ -978,6 +1043,52 @@ fn image_posts(app: &mut TanacodeApp, root: &std::path::Path) {
         vec![],
     );
     channel.posts.last_mut().unwrap().created_at = t - 10;
+}
+
+/// エージェントが投稿に付けたファイルの場面: 画像・動画・レポートと、見つからないファイル。`thread` ならスレッドの中に投稿する。
+fn post_files_scene(app: &mut TanacodeApp, root: &std::path::Path, thread: bool) {
+    let write = |name: &str, data: &[u8]| {
+        let path = root.join("out").join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, data).unwrap();
+        path
+    };
+    let mut movie = b"\0\0\0\x18ftypmp42".to_vec();
+    movie.resize(3_400_000, 0);
+    let files = vec![
+        write("請求書の画面.png", &sample_png(640, 400, 0)),
+        write("税率を変えて PDF に書き出すまでの操作.mp4", &movie),
+        write("税率の確認.md", "# 税率の確認\n\n問題なし\n".as_bytes()),
+        root.join("out/以前の結果.csv"),
+    ];
+    let t = now();
+    let coder = Member::Agent(app.agents[index_of(app, "coder")].key.clone());
+    let parent = thread.then(|| post_id(app, "`src/tax.ts` を直しました"));
+    if let Some(parent) = &parent {
+        app.open_thread(parent.clone());
+    }
+    let text = "税率ごとの小計を直しました。画面と操作の動画、確認の結果を付けます。";
+    let channel = &mut app.channels[0];
+    channel.post(coder, text.to_owned(), parent, vec![]);
+    let post = channel.posts.last_mut().unwrap();
+    post.files = files;
+    post.created_at = t - 10;
+}
+
+/// 投稿に付いたファイルのカード（チャンネルと、スレッドの狭い列）。
+#[test]
+#[ignore]
+fn screenshots_post_files() {
+    for (name, thread, ja) in [
+        ("17a-post-files", false, true),
+        ("17b-post-files-thread", true, true),
+        ("17c-post-files-thread-en", true, false),
+    ] {
+        shoot_with(name, |app, root| {
+            app.l = L10n::load(ja);
+            post_files_scene(app, root, thread);
+        });
+    }
 }
 
 /// 引用返信の場面: 質問の投稿に、引用して返した投稿を足し、次の返信の札を欄に付ける。`thread` なら、同じことをスレッドの
@@ -3064,7 +3175,7 @@ fn screenshots_mcp_tools_offered() {
 fn screenshots_judge() {
     use crate::judge::JudgeNote;
     use crate::master_ask::MasterNote;
-    fn judged_card(app: &mut TanacodeApp, ask: &str, note: JudgeNote, detail: PermissionDetail) {
+    fn judged_card(app: &mut TanacodeApp, ask: &str, note: MasterNote, detail: PermissionDetail) {
         let reviewer = index_of(app, "reviewer");
         app.select_agent(reviewer);
         app.agents[reviewer]
@@ -3074,7 +3185,7 @@ fn screenshots_judge() {
         app.agents[reviewer]
             .tx
             .send(UiEvent::Permission(PermissionRequest {
-                master_note: Some(MasterNote::Judge(note)),
+                master_note: Some(note),
                 route: crate::delegation::Route::AskMaster(crate::delegation::Risk::Command(
                     crate::delegation::CommandRisk::Known(crate::delegation::RiskyCommand::GitPush),
                 )),
@@ -3089,27 +3200,34 @@ fn screenshots_judge() {
         std::mem::forget(answered);
     }
     shoot_with("05aa-judge-asked-human", |app, _| {
-        judged_card(
-            app,
-            "税率の変更を main に入れて",
-            JudgeNote::AskedHuman {
-                reason: "main への force push は取り消しにくく、頼みからは言い切れません"
-                    .to_owned(),
-            },
-            PermissionDetail::Command {
-                command: "git push --force-with-lease origin main".to_owned(),
-                timeout_secs: 120,
-                background: false,
-            },
-        );
+        let detail = PermissionDetail::Command {
+            command: "git push --force-with-lease origin main".to_owned(),
+            timeout_secs: 120,
+            background: false,
+        };
+        crate::permission::note_asked(&detail, true, Vec::new());
+        let note = MasterNote::Irreversible(crate::irreversible::Irreversible::RewriteRemote);
+        judged_card(app, "税率の変更を main に入れて", note, detail);
+    });
+    // 「このセッションで許可」が効く範囲の文。
+    shoot_with("05ae-permission-scope", |app, _| {
+        let detail = PermissionDetail::Command {
+            command: "docker build -t invoice . && npm publish --dry-run".to_owned(),
+            timeout_secs: 600,
+            background: false,
+        };
+        let kinds = vec!["docker build".to_owned(), "npm publish".to_owned()];
+        crate::permission::note_asked(&detail, false, kinds);
+        let note = MasterNote::Judge(JudgeNote::Failed(crate::judge::JudgeFailure::TimedOut));
+        judged_card(app, "イメージを作って", note, detail);
     });
     shoot_with("05ab-judge-language-server", |app, _| {
         judged_card(
             app,
             "型の定義を探して",
-            JudgeNote::Unreachable {
+            MasterNote::Judge(JudgeNote::Unreachable {
                 error: "HTTP 401: invalid x-api-key".to_owned(),
-            },
+            }),
             PermissionDetail::LanguageServer {
                 plugin: "tax-lsp@team-market".to_owned(),
                 name: "tax-ls".to_owned(),
@@ -3121,16 +3239,12 @@ fn screenshots_judge() {
             },
         );
     });
-    // 作業フォルダの外の機微な場所を読む確認（判定役が人に回した）。
+    // 作業フォルダの外の鍵の場所を読む確認。
     shoot_with("05ad-judge-read-outside", |app, _| {
         judged_card(
             app,
             "ssh の設定を見て、つながらないわけを調べて",
-            JudgeNote::AskedHuman {
-                reason:
-                    "~/.ssh の下は鍵が入りうる場所で、頼みは設定を見ることだけなので言い切れません"
-                        .to_owned(),
-            },
+            MasterNote::Irreversible(crate::irreversible::Irreversible::ReadSecret),
             PermissionDetail::ReadOutside {
                 tool: crate::permission::ReadTool::Read,
                 path: "/Users/me/.ssh/config".to_owned(),
@@ -3685,6 +3799,14 @@ fn screenshots_public_notices() {
                 app.settings_page = Some(SettingsPage::General);
             },
             |h| show(h, &l.t("about_unofficial")),
+        );
+        shoot_acting(
+            &format!("08w-settings-notifications{language}"),
+            |app, _| {
+                app.l = L10n::load(is_ja);
+                app.settings_page = Some(SettingsPage::General);
+            },
+            |h| show(h, &l.t("notifications_on")),
         );
         for (name, pairing) in [("08t-remote-add", false), ("08u-remote-pairing", true)] {
             shoot_acting(
@@ -6507,7 +6629,7 @@ fn screenshots_review_fixes() {
         for name in ["coder", "reviewer"] {
             let index = index_of(app, name);
             app.agents[index].origin_post = Some(at.clone());
-            assert!(app.fail_in_thread(index, channel::WorkEnd::Failed { at: now }));
+            app.fail_in_thread(index, channel::WorkEnd::Failed { at: now });
         }
         let coder = app.agents[index_of(app, "coder")].key.clone();
         app.settings.connections.clear();

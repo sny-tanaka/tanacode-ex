@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 
 /// データベースの形の版（`PRAGMA user_version`）。形を変えたら上げます。`ADDITIVE_FROM` から後の版は、
 /// 順に今の形へ移し、中身を引き継ぎます（`Db::migrate`）。それより古い版は、消さずに退けて新しく作ります（`Db::open`）。
-const SCHEMA_VERSION: i64 = 62;
+const SCHEMA_VERSION: i64 = 63;
 
 /// `channels.master_answers` の列に書く値。チャンネルマスターはいつもチャンネル内の実行許可に答える（切り替えは
 /// 無い）ので、この列は読みません。列は前の版のために残し、前の版がオンとして読むよう真を書きます。
@@ -301,7 +301,9 @@ CREATE TABLE posts (
     -- 人に頼むカード（JSON。実行許可・質問・記録と、答えたかどうか）。ふつうの投稿なら NULL。
     card TEXT,
     -- 引用した投稿（channel::PostQuote の JSON。版 59 で足した列）。元の中身は写さない。引用が無ければ NULL。
-    quote TEXT
+    quote TEXT,
+    -- エージェントが付けたファイルの絶対パス（JSON の配列。バージョン 63 で追加した列）。ファイルはコピーしない。
+    files TEXT NOT NULL DEFAULT '[]'
 );
 CREATE INDEX posts_channel ON posts(channel, position);
 CREATE INDEX posts_parent ON posts(parent);
@@ -353,7 +355,7 @@ CREATE TABLE app_settings (
     -- 自動の最適化圧縮を始めるコンテキストの割合（0 は切る）と、コンテキストの大きさ（空なら接続先ごとの既定）。
     auto_compact INTEGER NOT NULL DEFAULT 80,
     context_window INTEGER,
-    -- OS の通知を出すか、報告の無い完了の通知も出すか。
+    -- 通知を出すか。plain_notices は以前のバージョンの設定で、読み書きしない。
     notifications INTEGER NOT NULL DEFAULT 1,
     plain_notices INTEGER NOT NULL DEFAULT 1,
     -- 画面の言語（system・ja・en）。
@@ -820,6 +822,7 @@ impl Db {
         db.conn.execute_batch(PAST_USER_NAMES)?;
         db.conn.execute_batch(DRAFT_QUOTES)?;
         db.conn.execute_batch(crate::scheduled::PARTS_SCHEMA)?;
+        db.conn.execute_batch(crate::scheduled::ORIGIN_SCHEMA)?;
         Ok(db)
     }
 
@@ -1276,6 +1279,10 @@ impl Db {
             if version < 62 {
                 // 61 → 62: CLI の側の MCP サーバーも使うかの列を足す（前の版の接続は切のまま）。
                 add_column(&tx, "connections", "cli_mcp", "INTEGER NOT NULL DEFAULT 0")?;
+            }
+            if version < 63 {
+                // 62 → 63: 投稿に付けたファイルのパスの列を追加する（以前のバージョンの投稿には無い）。
+                add_column(&tx, "posts", "files", "TEXT NOT NULL DEFAULT '[]'")?;
             }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             return tx.commit();
@@ -1851,20 +1858,21 @@ impl Db {
             }
             let mut post = tx.prepare(
                 "INSERT INTO posts (id, channel, parent, author, text, created_at, position,
-                    mentions, quiet, reactions, edited_at, deleted_at, images, card, quote)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                    mentions, quiet, reactions, edited_at, deleted_at, images, card, quote, files)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
                  ON CONFLICT(id) DO UPDATE SET text = excluded.text, position = excluded.position,
                     mentions = excluded.mentions, quiet = excluded.quiet,
                     reactions = excluded.reactions, edited_at = excluded.edited_at,
                     deleted_at = excluded.deleted_at, images = excluded.images,
-                    card = excluded.card
+                    card = excluded.card, files = excluded.files
                  WHERE posts.text IS NOT excluded.text OR posts.position IS NOT excluded.position
                     OR posts.mentions IS NOT excluded.mentions OR posts.quiet IS NOT excluded.quiet
                     OR posts.reactions IS NOT excluded.reactions
                     OR posts.edited_at IS NOT excluded.edited_at
                     OR posts.deleted_at IS NOT excluded.deleted_at
                     OR posts.images IS NOT excluded.images
-                    OR posts.card IS NOT excluded.card",
+                    OR posts.card IS NOT excluded.card
+                    OR posts.files IS NOT excluded.files",
             )?;
             // 位置は、チャンネル全体の中の位置（手元に持つ窓の頭の位置から数える）。窓より前の投稿には触れない。
             let first = channel.posts.first();
@@ -1895,6 +1903,7 @@ impl Db {
                         .map(|card| crate::card::to_value(card).to_string()),
                     // 引用は投稿したあとに変わらないので、上の書き直す列には入れない（書いた人・親と同じ）。
                     item.quote.as_ref().map(PostQuote::encode),
+                    json!(item.files).to_string(),
                 ])?;
                 // 前から消してあって変わらない投稿は、書かれない（0 行）。
                 if written > 0 && item.deleted() {
@@ -2647,7 +2656,7 @@ impl Db {
         for post in posts {
             tx.prepare_cached(
                 "UPDATE posts SET text = ?3, mentions = ?4, quiet = ?5, reactions = ?6,
-                    edited_at = ?7, deleted_at = ?8, images = ?9, card = ?10
+                    edited_at = ?7, deleted_at = ?8, images = ?9, card = ?10, files = ?11
                  WHERE channel = ?1 AND id = ?2",
             )?
             .execute(params![
@@ -2669,6 +2678,7 @@ impl Db {
                 post.card
                     .as_ref()
                     .map(|card| crate::card::to_value(card).to_string()),
+                json!(post.files).to_string(),
             ])?;
             if post.deleted() {
                 forget_quoted_parts(&tx, &post.id)?;
@@ -2908,9 +2918,9 @@ impl Db {
         let mut settings = self
             .conn
             .query_row(
-                // 4 番目の欄は前の版の権限のモードの場所（読まない。ほかの欄の番号を変えないよう NULL を置く）。
+                // NULL は、以前のバージョンの権限のモードと完了の通知の場所（読まない。ほかの列の番号を変えないように置く）。
                 "SELECT provider, model, workspace, NULL, compatible_base_url, claude_path,
-                    auto_compact, context_window, notifications, plain_notices, language,
+                    auto_compact, context_window, notifications, NULL, language,
                     remote_enabled, remote_port, remote_url, update_on_quit, effort,
                     auto_translate, usage_resume, scm_layout, archive_retention
                  FROM app_settings WHERE id = 1",
@@ -2928,7 +2938,6 @@ impl Db {
                             .filter(|window| *window > 0)
                             .map(|window| window as usize),
                         notifications: row.get(8)?,
-                        plain_notices: row.get(9)?,
                         language: row.get(10)?,
                         remote_enabled: row.get(11)?,
                         remote_port: u16::try_from(row.get::<_, i64>(12)?)
@@ -3132,22 +3141,22 @@ impl Db {
         tx.execute(
             "INSERT INTO app_settings (id, provider, model, workspace, permission_mode,
                 compatible_base_url, claude_path, auto_compact, context_window, notifications,
-                plain_notices, language, remote_enabled, remote_port, remote_url, update_on_quit,
+                language, remote_enabled, remote_port, remote_url, update_on_quit,
                 effort, auto_translate, usage_resume, scm_layout, archive_retention)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                ?18, COALESCE(?19, 'list'), COALESCE(?20, 'never'))
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+                ?17, COALESCE(?18, 'list'), COALESCE(?19, 'never'))
              ON CONFLICT(id) DO UPDATE SET provider = excluded.provider, model = excluded.model,
                 workspace = excluded.workspace, permission_mode = excluded.permission_mode,
                 compatible_base_url = excluded.compatible_base_url,
                 claude_path = excluded.claude_path, auto_compact = excluded.auto_compact,
                 context_window = excluded.context_window,
-                notifications = excluded.notifications, plain_notices = excluded.plain_notices,
+                notifications = excluded.notifications,
                 language = excluded.language, remote_enabled = excluded.remote_enabled,
                 remote_port = excluded.remote_port, remote_url = excluded.remote_url,
                 update_on_quit = excluded.update_on_quit, effort = excluded.effort,
                 auto_translate = excluded.auto_translate,
-                usage_resume = excluded.usage_resume, scm_layout = COALESCE(?19, app_settings.scm_layout),
-                archive_retention = COALESCE(?20, app_settings.archive_retention)",
+                usage_resume = excluded.usage_resume, scm_layout = COALESCE(?18, app_settings.scm_layout),
+                archive_retention = COALESCE(?19, app_settings.archive_retention)",
             params![
                 settings.provider,
                 settings.model,
@@ -3161,7 +3170,6 @@ impl Db {
                 settings.auto_compact as i64,
                 settings.context_window.map(|window| window as i64),
                 settings.notifications,
-                settings.plain_notices,
                 settings.language,
                 settings.remote_enabled,
                 settings.remote_port as i64,
@@ -3640,13 +3648,14 @@ pub(crate) struct TopLevelPage {
     pub more: bool,
 }
 
-const POST_COLUMNS: &str = "id, parent, author, text, created_at, mentions, quiet, reactions, edited_at, deleted_at, images, card, quote";
-const POST_COLUMN_COUNT: usize = 13;
+const POST_COLUMNS: &str = "id, parent, author, text, created_at, mentions, quiet, reactions, edited_at, deleted_at, images, card, quote, files";
+const POST_COLUMN_COUNT: usize = 14;
 
 /// 版 46 に移すとき、チャンネルごとに最初の既読の位置を作って書きます（`ReadMarks::initial`）。
 fn fill_read_marks(tx: &Transaction) -> rusqlite::Result<()> {
     // 下で投稿を今の列（`POST_COLUMNS`）で読むので、あとの版で足す列を先に足しておく（足してあれば何もしない）。
     add_column(tx, "posts", "quote", "TEXT")?;
+    add_column(tx, "posts", "files", "TEXT NOT NULL DEFAULT '[]'")?;
     // 印の列の無い形（版 47 の形で版だけを戻した DB など）では、未読の印は無いものとする。
     let query = if has_column(tx, "channels", "unread")? {
         "SELECT id, unread, unread_threads FROM channels"
@@ -3720,6 +3729,11 @@ fn post_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Post> {
             .and_then(|text| serde_json::from_str(&text).ok())
             .and_then(|value| crate::card::from_value(&value)),
         quote: quote_from_column(row.get(12)?),
+        files: store::list(&json(13)?, |path| {
+            path.as_str()
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+        }),
     })
 }
 
@@ -4371,6 +4385,42 @@ mod tests {
         channel.posts[0].images = vec![format!("{}-1.png", channel.posts[0].id)];
         db.save_channel(&channel).unwrap();
         assert_eq!(db.load_channels().unwrap()[0].posts, channel.posts);
+    }
+
+    #[test]
+    fn バージョン62のデータベースは投稿のファイルの列を追加し_パスを保存して読み戻す() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = path_in(dir.path());
+        let mut channel = channel_with_id("c-1", "s-1");
+        channel.post(Member::User, "メモ".to_owned(), None, Vec::new());
+        {
+            let mut db = Db::open(&path).unwrap();
+            db.save_channel(&channel).unwrap();
+            db.conn
+                .execute_batch(
+                    "ALTER TABLE posts DROP COLUMN files;
+                     PRAGMA user_version = 62;",
+                )
+                .unwrap();
+        }
+        let mut db = Db::open(&path).unwrap();
+        assert_eq!(user_version(&db.conn).unwrap(), SCHEMA_VERSION);
+        let loaded = |db: &Db| db.load_channels().unwrap()[0].posts[0].clone();
+        assert_eq!(loaded(&db), channel.posts[0]);
+        let files = |names: &[&str]| -> Vec<PathBuf> { names.iter().map(PathBuf::from).collect() };
+        // チャンネルごとの保存でも、読み込んでいない投稿 1 件の保存でも残る。
+        channel.posts[0].files = files(&["/work/結果.mp4", "/work/a.md"]);
+        db.save_channel(&channel).unwrap();
+        assert_eq!(loaded(&db).files, channel.posts[0].files);
+        let mut post = loaded(&db);
+        post.files = files(&["/work/b.md"]);
+        db.save_posts("c-1", [&post], 1).unwrap();
+        assert_eq!(loaded(&db), post);
+        // 絶対パスでない物は読まない。
+        db.conn
+            .execute("UPDATE posts SET files = '[\"a.md\", 1, \"/b.md\"]'", [])
+            .unwrap();
+        assert_eq!(loaded(&db).files, files(&["/b.md"]));
     }
 
     #[test]

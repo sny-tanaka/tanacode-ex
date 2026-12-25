@@ -600,7 +600,7 @@ pub(super) async fn run(
     }
     // 立ち上げたままの CLI は、依頼の間だけ受け口を通すので、閉じた受け口で始める（`ToolGate`）。
     let server = start_server(
-        connection,
+        (connection, &cli),
         tools,
         workspace,
         if live.is_some() {
@@ -694,7 +694,7 @@ pub(super) async fn warm_up(
     let fingerprint = LaunchFingerprint::of(&cli, model, workspace, system, tools, connection);
     ticket.slot().set_remote_control(connection.remote_control);
     // ツールの受け口は、依頼の間だけ通す（それまでの受け口は何も受けない）。
-    let server = start_server(connection, tools, workspace, closed_requests()).await?;
+    let server = start_server((connection, &cli), tools, workspace, closed_requests()).await?;
     let files = Arc::new(RunFiles::create(&server, system, workspace)?);
     let job = Job {
         cli: &cli,
@@ -737,7 +737,7 @@ pub(super) async fn warm_up(
 /// CLI にツールを渡す手元の MCP サーバーを起動します。CLI が自分で動かすツール（組み込みと、CLI の側の MCP サーバーの物）を
 /// 使わせるなら、その確認の口も付けます。
 async fn start_server(
-    connection: &Connection,
+    (connection, cli): (&Connection, &Path),
     tools: &[Value],
     workspace: &Path,
     requests: tokio::sync::mpsc::Sender<ToolRequest>,
@@ -751,8 +751,47 @@ async fn start_server(
         builtin: offer.builtin,
         mcp: connection.cli_mcp,
         workspace: workspace.to_path_buf(),
+        config_dir: connection.claude_dir.clone(),
+        // フックが来ないと、取り消せない操作を分類器より先に見られない。そのときは全部を tanacode-ex が判定する。
+        auto: (starts_auto(connection, workspace) && !auto_rejected(cli) && knows_auto(cli).await)
+            .then(|| connection.id.clone()),
     };
     mcp_server::start_for_claude(&offer.tools, requests, accepts, allowed).await
+}
+
+/// 設定から見て、auto モードで起こしてよいか。
+fn starts_auto(connection: &Connection, workspace: &Path) -> bool {
+    !cli_mcp::missed_hooks(&connection.id, workspace)
+        && cli_mcp::may_use_auto(workspace, connection.claude_dir.as_deref())
+}
+
+/// auto モードで起こせるバージョンの CLI か。CLI ごとに 1 回だけ確かめます。
+async fn knows_auto(cli: &Path) -> bool {
+    static KNOWN: LazyLock<Mutex<std::collections::HashMap<CliIdentity, bool>>> =
+        LazyLock::new(Mutex::default);
+    // テストの CLI のふりは `--version` に答えない。
+    if cfg!(test) {
+        return true;
+    }
+    let identity = cli_identity(cli);
+    let known = KNOWN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&identity)
+        .copied();
+    if let Some(known) = known {
+        return known;
+    }
+    // 読めなかったときは覚えず、次の起動で確かめ直す。
+    let Some(version) = version_of(cli).await else {
+        return false;
+    };
+    let known = cli_mcp::knows_auto(&version);
+    KNOWN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(identity, known);
+    known
 }
 
 /// 使えなくなった立ち上げたままの CLI を止め、終わるまで待ちます（待つ間、ほかの仕事を止めないよう別の糸で）。
@@ -788,6 +827,8 @@ impl LaunchFingerprint {
         connection.claude_dir.hash(&mut hasher);
         connection.builtins.web_search.hash(&mut hasher);
         connection.cli_mcp.hash(&mut hasher);
+        // auto モードで起こすかは、設定の中身で変わる。
+        starts_auto(connection, workspace).hash(&mut hasher);
         if connection.cli_mcp {
             // CLI に起こさせない `.mcp.json` のサーバーの名前は、起動の設定に書く。増えたら起こし直す。
             cli_mcp::project_servers(workspace).hash(&mut hasher);
@@ -1093,6 +1134,44 @@ fn remember_hook_events_rejected(cli: &Path) {
         .insert(cli_identity(cli));
 }
 
+/// auto モードを知らないと分かった CLI。このアプリの間は、その CLI を default で起こします（フックの出来事が auto で
+/// なくなるので、全部を tanacode-ex が判定する）。
+static AUTO_REJECTED: LazyLock<Mutex<HashSet<CliIdentity>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+fn auto_rejected(cli: &Path) -> bool {
+    AUTO_REJECTED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(&cli_identity(cli))
+}
+
+fn remember_auto_rejected(cli: &Path) {
+    AUTO_REJECTED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(cli_identity(cli));
+}
+
+/// CLI が auto モードを知らないと言って終わった（default で起動し直す合図）。
+#[derive(Debug)]
+struct AutoRejected;
+
+impl std::fmt::Display for AutoRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Claude Code CLI が --permission-mode auto を受け付けませんでした。")
+    }
+}
+
+impl std::error::Error for AutoRejected {}
+
+/// 標準エラーが、`--permission-mode` の値として `auto` を断っているか（CLI の引数の読み手の決まった形）。
+fn rejects_auto(stderr: &str) -> bool {
+    stderr.lines().any(|line| {
+        line.contains("--permission-mode") && line.contains("'auto'") && line.contains("invalid")
+    })
+}
+
 /// CLI が `HOOK_EVENTS_FLAG` を知らないと言って終わった（付けずに起動し直す合図）。
 #[derive(Debug)]
 struct HookEventsRejected;
@@ -1134,6 +1213,8 @@ struct RunFiles {
 struct GateFiles {
     /// `--settings` に渡すファイル（フックの合言葉が入るので、引数には書かない）。
     settings: PathBuf,
+    /// auto モードを使えない CLI に渡すファイル。使わせるツールを全部、許可を聞くツールへ回す。
+    asking: PathBuf,
     approvals: Arc<cli_mcp::Approvals>,
 }
 
@@ -1154,6 +1235,7 @@ impl RunFiles {
             system_prompt: dir.join("system-prompt.txt"),
             gate: server.approvals.clone().map(|approvals| GateFiles {
                 settings: dir.join("settings.json"),
+                asking: dir.join("settings-asking.json"),
                 approvals,
             }),
             dir,
@@ -1174,14 +1256,20 @@ impl RunFiles {
             config["mcpServers"][mcp_server::SERVER_NAME]["alwaysLoad"] = json!(true);
         }
         if let Some(gate) = &files.gate {
-            let mut settings: Value = serde_json::from_str(CLI_SETTINGS)?;
-            cli_mcp::add_settings(
-                &mut settings,
-                (&server.hook_url, &server.token),
-                &gate.approvals.allowed,
-                &cli_mcp::project_servers(workspace),
-            );
-            write_private(&gate.settings, settings.to_string().as_bytes())?;
+            let servers = cli_mcp::project_servers(workspace);
+            let asking = cli_mcp::Allowed {
+                auto: None,
+                ..gate.approvals.allowed.clone()
+            };
+            for (path, allowed) in [
+                (&gate.settings, &gate.approvals.allowed),
+                (&gate.asking, &asking),
+            ] {
+                let mut settings: Value = serde_json::from_str(CLI_SETTINGS)?;
+                let hook = (server.hook_url.as_str(), server.token.as_str());
+                cli_mcp::add_settings(&mut settings, hook, allowed, &servers);
+                write_private(path, settings.to_string().as_bytes())?;
+            }
         }
         write_private(
             &files.mcp_config,
@@ -1394,19 +1482,29 @@ impl Job<'_> {
             .arg("--disable-slash-commands")
             .arg("--append-system-prompt-file")
             .arg(&self.files.system_prompt);
+        // モデルや管理の設定で auto を使えないときは、CLI が default に直して動く。
+        let auto = self
+            .files
+            .gate
+            .as_ref()
+            .is_some_and(|gate| gate.approvals.allowed.auto.is_some())
+            && !auto_rejected(self.cli);
         match &self.files.gate {
             // CLI が自分で動かすツールは、動かす前に必ず tanacode-ex の確認を通す（`cli_mcp`）。利用者の既定のモードに
             // よらず、いつも同じ決まりで聞かせる。
             Some(gate) => command
                 .arg("--settings")
-                .arg(&gate.settings)
+                .arg(if auto { &gate.settings } else { &gate.asking })
                 .arg("--permission-prompt-tool")
                 .arg(format!(
                     "mcp__{}__{}",
                     mcp_server::SERVER_NAME,
                     cli_mcp::PROMPT_TOOL
                 ))
-                .args(["--permission-mode", "default"]),
+                .args([
+                    "--permission-mode",
+                    if auto { cli_mcp::AUTO_MODE } else { "default" },
+                ]),
             // 出力のスタイルは tanacode-ex が親のシステムプロンプトに入れる（`-p` で CLI が設定の `outputStyle` を効かせるかは
             // 公開の文書で確かめられないため）。CLI の側では Default にして、二重に効かせない。
             None => command.args(["--settings", CLI_SETTINGS]),
@@ -1491,30 +1589,34 @@ impl Job<'_> {
         (tx, seen): (&crate::runtime::UiSender, &Seen),
         mut found: Option<&mut Option<String>>,
     ) -> Result<(Done, Option<Io>), Failure> {
-        let hook_events = !hook_events_rejected(self.cli);
         // 始める前の控え（再開する会話の ID か、無し）。やり直すときはここに戻す。
         let before = found.as_deref().cloned().flatten();
-        match self
-            .attempt_once(
-                prompt,
-                resume,
-                history,
-                (tx, seen),
-                (hook_events, found.as_deref_mut()),
-            )
-            .await
-        {
-            Err(failure) if failure.error.is::<HookEventsRejected>() => {
-                remember_hook_events_rejected(self.cli);
-                // 断られた 1 回目の会話の ID を控えに残さない（2 回目が ID を出す前に区切りで止まったとき、
-                // 断られた会話を --resume しないように）。
-                if let Some(slot) = found.as_deref_mut() {
-                    *slot = before;
+        loop {
+            let hook_events = !hook_events_rejected(self.cli);
+            let result = self
+                .attempt_once(
+                    prompt,
+                    resume,
+                    history,
+                    (tx, seen),
+                    (hook_events, found.as_deref_mut()),
+                )
+                .await;
+            // どちらも覚えるので、断られるのは 1 回ずつ。
+            match &result {
+                Err(failure) if failure.error.is::<HookEventsRejected>() => {
+                    remember_hook_events_rejected(self.cli);
                 }
-                self.attempt_once(prompt, resume, history, (tx, seen), (false, found))
-                    .await
+                Err(failure) if failure.error.is::<AutoRejected>() => {
+                    remember_auto_rejected(self.cli);
+                }
+                _ => return result,
             }
-            other => other,
+            // 断られた会話の ID を控えに残さない（次が ID を出す前に区切りで止まったとき、断られた会話を --resume
+            // しないように）。
+            if let Some(slot) = found.as_deref_mut() {
+                (*slot).clone_from(&before);
+            }
         }
     }
 
@@ -1943,6 +2045,12 @@ impl Job<'_> {
                 )
                 .trim()
                 .to_owned();
+                if !started && rejects_auto(&detail) && !auto_rejected(self.cli) {
+                    return Err(Failure {
+                        error: anyhow::Error::new(AutoRejected),
+                        started,
+                    });
+                }
                 // 何も出ないうちに、hooks の出来事を出させるオプションを知らないと言って終わった。
                 if hook_events && !started && rejects_hook_events(&detail) {
                     return Err(Failure {
@@ -2609,7 +2717,11 @@ impl<'a> StreamState<'a> {
             && !is_error
             && !approvals.passed(id)
         {
+            approvals.missed();
             let _ = tx.send(UiEvent::Aside(Aside::keyed(AsideKind::Warning, key, name)));
+        }
+        if let Some(approvals) = &self.approvals {
+            approvals.settle(id);
         }
     }
 
@@ -3516,7 +3628,8 @@ mod tests {
         .unwrap();
         let mut connection = Connection::of_kind(crate::ProviderKind::Claude);
         connection.cli_mcp = true;
-        let server = start_server(&connection, &[], dir.path(), closed_requests())
+        let cli = Path::new("/opt/tools/claude");
+        let server = start_server((&connection, cli), &[], dir.path(), closed_requests())
             .await
             .unwrap();
         let files = RunFiles::create(&server, "SYSTEM", dir.path()).unwrap();
@@ -3558,13 +3671,17 @@ mod tests {
             after("--permission-prompt-tool"),
             "mcp__tanacode__approve_cli_mcp_tool"
         );
-        assert_eq!(after("--permission-mode"), "default");
+        assert_eq!(after("--permission-mode"), "auto");
         // 合言葉は、引数には出さない。
         assert!(args.iter().all(|arg| !arg.contains(&server.token)));
         let settings: Value =
             serde_json::from_slice(&std::fs::read(after("--settings")).unwrap()).unwrap();
         assert_eq!(settings["outputStyle"], "default");
-        assert_eq!(settings["permissions"]["ask"], json!(["mcp__*"]));
+        // 全部に当たる聞く決まりを渡すと、auto モードの分類器に進まない。
+        let asks = settings["permissions"]["ask"].as_array().unwrap();
+        assert!(!asks.contains(&json!("mcp__*")));
+        assert!(asks.contains(&json!("mcp__*publish*")));
+        assert!(settings["hooks"]["PermissionDenied"].is_array());
         assert_eq!(settings["disabledMcpjsonServers"], json!(["repo"]));
         let hook = &settings["hooks"]["PreToolUse"][0];
         assert_eq!(hook["matcher"], "^mcp__(?!tanacode__)");
@@ -3610,7 +3727,7 @@ mod tests {
         })) else {
             panic!("CLI の側のツールとして読めない");
         };
-        approvals.keep(*call, Ok(()));
+        approvals.keep(*call, cli_mcp::Answer::Allowed);
         let long = format!("mcp__slack__{}", "x".repeat(100));
         let tool_use = |id: &str, name: &str| {
             json!({"type":"assistant","parent_tool_use_id":null,"message":{"id":id,"content":[
@@ -3622,8 +3739,8 @@ mod tests {
         };
         let hook = json!({"type":"system","subtype":"hook_response","hook_event":"PreToolUse",
             "hook_name":"PreToolUse:mcp__slack__post","outcome":"success","exit_code":200,
-            "output":cli_mcp::hook_answer(&Ok(())).to_string(),
-            "stdout":cli_mcp::hook_answer(&Ok(())).to_string()});
+            "output":cli_mcp::hook_answer(&cli_mcp::Answer::Allowed).to_string(),
+            "stdout":cli_mcp::hook_answer(&cli_mcp::Answer::Allowed).to_string()});
         let events = [
             tool_use("s1", "ToolSearch"),
             result("s1", "", false),
@@ -3990,6 +4107,11 @@ mod tests {
             "--include-hook-events requires --verbose"
         ));
         assert!(!rejects_hook_events("Invalid API key"));
+        // auto モードを知らない CLI の断り方。
+        assert!(rejects_auto(
+            "error: option '--permission-mode <mode>' argument 'auto' is invalid. Allowed choices are default, plan."
+        ));
+        assert!(!rejects_auto("error: unknown option '--effort'"));
     }
 
     #[test]

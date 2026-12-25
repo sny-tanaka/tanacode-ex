@@ -617,7 +617,7 @@ async fn 本物のサーバーで起動から止まるまでを確かめる() {
         (&var("LOCAL_SERVER_MODEL"), None),
         "Answer in one word.",
         &[crate::runtime::Message::User("Say hello.".to_owned())],
-        &[],
+        Default::default(),
         &[],
         (&tx, &Default::default()),
     )
@@ -652,7 +652,7 @@ async fn 判定役が起動を待つ間も_待っているエージェントの�
         task: "t",
         folder: "f",
         detail: &detail,
-        risk: crate::delegation::Risk::NoWorktree,
+        risk: crate::delegation::Risk::OutsideWorktree,
         origin: &judge::Origin::Agent,
     };
     // 待つ間に止めたら、待つのをやめた行にする。

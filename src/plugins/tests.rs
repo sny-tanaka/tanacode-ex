@@ -630,11 +630,11 @@ fn 作業フォルダのプラグインからも_bin_とワークフローを読
     assert_eq!(bin_dirs(&place.roots), [project.join("bin")]);
     assert_eq!(repository_bin_dirs(&place.roots), [project.join("bin")]);
     assert!(crate::delegation_facts::from_repository_bin(
-        "tool --x",
+        &["tool".to_owned()].into(),
         &repository_bin_dirs(&place.roots)
     ));
     assert!(!crate::delegation_facts::from_repository_bin(
-        "ls",
+        &["ls".to_owned()].into(),
         &repository_bin_dirs(&place.roots)
     ));
     assert_eq!(workflow_sources(&place.roots).len(), 1);

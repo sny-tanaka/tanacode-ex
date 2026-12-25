@@ -95,14 +95,17 @@ fn messages(system: &str, history: &[Message]) -> Vec<Value> {
         }
     };
     for message in history {
-        if !matches!(message, Message::Tool { .. }) {
-            flush(&mut result, &mut pending);
-        }
         match message {
+            // ツールの結果の画像のすぐ後ろの依頼は、画像と 1 つの発言にまとめる（user が続くのを断る接続先がある）。
+            Message::User(text) | Message::Skill { prompt: text, .. } if !pending.is_empty() => {
+                pending.push(json!({"type": "text", "text": text}));
+                flush(&mut result, &mut pending);
+            }
             Message::User(text) | Message::Skill { prompt: text, .. } => {
                 result.push(json!({"role":"user","content":text}))
             }
             Message::Assistant { content, calls } => {
+                flush(&mut result, &mut pending);
                 let mut assistant = json!({"role":"assistant","content":content});
                 if !calls.is_empty() {
                     if content.is_empty() {
@@ -144,6 +147,44 @@ fn messages(system: &str, history: &[Message]) -> Vec<Value> {
     }
     flush(&mut result, &mut pending);
     result
+}
+
+/// ツールの結果のすぐ後ろの依頼を断った接続先（URL とモデル）。
+static BRIDGED: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+/// ツールの結果と依頼の間に挟む応答。
+const BRIDGE: &str = "OK.";
+
+fn needs_bridge(base_url: &str, model: &str) -> bool {
+    BRIDGED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .any(|(url, name)| url == base_url && name == model)
+}
+
+fn remember_bridge(base_url: &str, model: &str) {
+    if !needs_bridge(base_url, model)
+        && let Ok(mut bridged) = BRIDGED.lock()
+    {
+        bridged.push((base_url.to_owned(), model.to_owned()));
+    }
+}
+
+/// `messages` の、ツールの結果のすぐ後ろに依頼がある所すべてに、短い応答を挟みます。挟んだかを返します。
+fn bridge(messages: &mut Value) -> bool {
+    let Some(list) = messages.as_array_mut() else {
+        return false;
+    };
+    let before = list.len();
+    let mut last_was_tool = false;
+    for message in std::mem::take(list) {
+        if last_was_tool && message["role"] == "user" {
+            list.push(json!({"role":"assistant","content":BRIDGE}));
+        }
+        last_was_tool = message["role"] == "tool";
+        list.push(message);
+    }
+    list.len() > before
 }
 
 /// コンテキストの超過か。接続先によって知らせ方が違うので、`code`・`type` の決まった値を先に見る。どちらも理由を
@@ -252,12 +293,13 @@ pub(super) async fn stream(
     (model, effort): (&str, Option<&str>),
     system: &str,
     history: &[Message],
-    images: &[crate::attachment::Image],
+    images: crate::attachment::RequestImages<'_>,
     tools: &[Value],
     (tx, handover): (&UiSender, &Handover),
 ) -> Result<Turn> {
+    let at = images.place(history, |upto| messages(system, upto).len());
     let mut messages = messages(system, history);
-    crate::attachment::attach_chat(&mut messages, images);
+    crate::attachment::attach_chat(&mut messages, at, images.images);
     let mut body = json!({"model":model,"messages":messages,"stream":true});
     if !tools.is_empty() {
         body["tools"] = json!(tools);
@@ -266,17 +308,41 @@ pub(super) async fn stream(
     if let Some(effort) = effort {
         body["reasoning_effort"] = json!(effort);
     }
-    let response = request(
-        &http::client()?,
-        reqwest::Method::POST,
-        format!("{base_url}/chat/completions"),
-        key,
-    )
-    .json(&body)
-    .send()
-    .await
-    .map_err(http::failed)?;
-    let response = ensure_accepted(response, context_full).await?;
+    // ツールの結果のすぐ後ろの依頼を断る接続先（Mistral の API など）には、間に短い応答を挟んで送る。断られて初めて分かるので、
+    // 1 回だけやり直し、通ったらアプリを閉じるまで覚える。
+    let mut bridged = needs_bridge(base_url, model);
+    if bridged {
+        bridge(&mut body["messages"]);
+    }
+    let response = loop {
+        let response = request(
+            &http::client()?,
+            reqwest::Method::POST,
+            format!("{base_url}/chat/completions"),
+            key,
+        )
+        .json(&body)
+        .send()
+        .await
+        .map_err(http::failed)?;
+        match ensure_accepted(response, context_full).await {
+            Ok(response) => {
+                if bridged {
+                    remember_bridge(base_url, model);
+                }
+                break response;
+            }
+            Err(error) => {
+                if bridged
+                    || super::cause_of(&error) != Cause::Content
+                    || !bridge(&mut body["messages"])
+                {
+                    return Err(error);
+                }
+                bridged = true;
+            }
+        }
+    };
     handover.accepted(history);
     let mut accumulator = Accumulator::default();
     let mut turn = parse(response, |event| {
@@ -339,7 +405,7 @@ mod tests {
             arguments: json!({}),
             metadata: None,
         };
-        let history = vec![
+        let mut history = vec![
             Message::User("撮って".to_owned()),
             Message::Assistant {
                 content: String::new(),
@@ -363,7 +429,8 @@ mod tests {
                 attachments: Vec::new(),
             },
         ];
-        let messages = messages("sys", &history);
+        let shape = |history: &[Message]| super::messages("sys", history);
+        let messages = shape(&history);
         let roles: Vec<_> = messages
             .iter()
             .map(|m| m["role"].as_str().unwrap())
@@ -379,6 +446,28 @@ mod tests {
                 .unwrap()
                 .starts_with("data:image/png;base64,")
         );
+        // すぐ後ろに依頼が続けば、user を 2 つ並べず 1 つの発言にまとめる。その依頼に添えた画像も同じ発言に付ける。
+        history.push(Message::User("途中の追加".to_owned()));
+        let image = crate::attachment::Image {
+            name: "b.png".to_owned(),
+            media_type: "image/png",
+            data: b"\x89PNG\r\n\x1a\n".to_vec(),
+        };
+        let images = crate::attachment::RequestImages {
+            images: std::slice::from_ref(&image),
+            at: Some(history.len() - 1),
+        };
+        let mut joined = shape(&history);
+        assert_eq!(joined.len(), 6);
+        let at = images.place(&history, |upto| shape(upto).len());
+        crate::attachment::attach_chat(&mut joined, at, images.images);
+        let parts = joined[5]["content"].as_array().unwrap();
+        let kinds: Vec<_> = parts
+            .iter()
+            .map(|part| part["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, ["text", "image_url", "text", "image_url"]);
+        assert_eq!(parts[2]["text"], "途中の追加");
     }
 
     #[test]
@@ -564,7 +653,7 @@ mod tests {
             ("model", None),
             "system",
             &[Message::User("こんにちは".to_owned())],
-            &[],
+            Default::default(),
             &[],
             (&tx, &Handover::default()),
         )

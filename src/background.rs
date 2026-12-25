@@ -430,6 +430,8 @@ struct Job {
     kind: JobKind,
     command: String,
     description: Option<String>,
+    /// この作業を始めた、エージェントの作業の ID（`work_words::Work`）。分からなければ空。
+    work: String,
     state: JobState,
     started: Instant,
     ended: Option<Instant>,
@@ -474,6 +476,7 @@ impl Job {
             kind,
             command: command.to_owned(),
             description: None,
+            work: String::new(),
             state: JobState::Running,
             started: Instant::now(),
             ended: None,
@@ -1020,6 +1023,28 @@ impl Background {
             workspace,
             limit: None,
         })
+    }
+
+    /// コマンド `id` を、エージェントの作業 `work` が始めた。
+    pub(crate) fn belongs_to(&self, id: &str, work: &str) {
+        if let Some(job) = self.lock().jobs.iter_mut().find(|job| job.id == id) {
+            work.clone_into(&mut job.work);
+        }
+    }
+
+    /// 知らせが全部、エージェントの 1 つの作業が始めたコマンドの終わりなら、その作業の ID。monitor の知らせや、
+    /// ほかの作業のコマンドが混ざっていれば `None`。
+    pub(crate) fn work_of(&self, news: &[News]) -> Option<String> {
+        let inner = self.lock();
+        let work = |news: &News| {
+            let job = inner.jobs.iter().find(|job| job.id == news.id)?;
+            let ended = job.kind == JobKind::Command && news.end.is_some();
+            (ended && !job.work.is_empty()).then_some(&job.work)
+        };
+        let first = work(news.first()?)?;
+        news.iter()
+            .all(|news| work(news) == Some(first))
+            .then(|| first.clone())
     }
 
     /// monitor を起動して ID を返します。`limit` は締め切り（無ければ止めるまで動く。`persistent` とプラグインの monitor）。

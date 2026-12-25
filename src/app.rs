@@ -13,7 +13,7 @@ use crate::virtual_rows::{self, VirtualRows};
 use crate::{
     ProviderKind,
     avatar::{self, Avatar},
-    channel::{self, Channel, Member, Post, PostQuote},
+    channel::{self, Attached, Channel, Member, Post, PostQuote},
     channel_memo, compact, context_window,
     db::{self, Db},
     dialog::{Confirm, ConfirmChoice, Dialog, DialogSize},
@@ -401,12 +401,6 @@ struct ConversationLinks<'a> {
     mention: &'a dyn Fn(u64, &str, &str) -> Option<markdown::MentionLink>,
     /// 開けるチャンネルか（届いた依頼の見出しから元のスレッドを開くとき）。
     opens: &'a dyn Fn(&str) -> bool,
-}
-
-/// エージェントが予約を入れたときの、作業のきっかけの投稿（`Agent::origin_post` と `Agent::origin_bundle`）。
-struct WakeupOrigin {
-    post: (String, String),
-    bundle: Vec<String>,
 }
 
 /// スレッドの入力欄の上に最後に出した行（`TanacodeApp::thread_work_rows`）。
@@ -1134,15 +1128,19 @@ struct Agent {
     /// 人が書いた物だけを集めた物。人の文でない依頼（予約・ほかのエージェントの投稿など）で動くとき、判定に別に見せる。
     /// 保存しない。
     user_words: crate::judge::UserWords,
+    /// 今の（終わっていれば最後の）作業の ID（`TanacodeApp::works`）。答えと再開で続けた作業は同じ ID になる。
+    work: String,
+    /// 次に始める依頼の出どころ（`start_run` の頭で取り出す）。
+    starting: crate::work_words::Starting,
+    /// 会話の質問のカードを出した作業。
+    question_work: String,
+    /// 会話の確認のカードを出した作業。
+    permission_work: String,
+    /// 前回途中で止まった作業（`resume_offer` の間だけ使う）。
+    stopped: Option<crate::scheduled::Origin>,
     /// 最後に始めた依頼で判定に渡した出どころと人の最後の依頼（テストで見る）。
     #[cfg(test)]
     started_with: (TaskSource, crate::judge::UserWords),
-    /// このターンで、答えを頼む通知（許可・質問・ブラウザの操作）を出した。
-    asked_human: bool,
-    /// このターンで、MCP のログインかキーのカードを出した。
-    asked_login: bool,
-    /// このターンで、人にメンションして投稿した。
-    mentioned_user: bool,
     /// いまの（終わっていれば最後の）ターンの種類。
     turn: TurnKind,
     /// 利用枠の上限で停止した時刻と、自動で再開する時刻（`usage_limit_hit` が入れ、ターンの終わりに投稿の下の行にする）。
@@ -1297,6 +1295,16 @@ struct Agent {
     last_active: u64,
     /// 動いている間に届いたメンション。今の作業が終わったら、届いた順に始めます（保存はしません）。
     inbox: VecDeque<Delivery>,
+    /// 作業の切れ目で渡し、まだ届いたと分かっていない依頼（`steer`）。保存では順番待ちの先頭に入れます。
+    handing: Option<crate::steer::Handing>,
+    /// いまの作業に途中で届けてよい依頼の場所。無ければ、どの依頼も作業の後に届けます。
+    steer_place: Option<crate::steer::Place>,
+    /// いまの作業を動かしている接続（ID と種類）とモデル。作業中に設定を変えても、動いている作業には効かない。
+    steer_on: Option<(String, ProviderKind, String)>,
+    /// いまの作業では足すと収まらなかった依頼。会話が圧縮されるまで途中では届けない（切れ目ごとに渡しては戻さない）。
+    steer_too_long: Option<Delivery>,
+    /// 途中で届ける依頼が待っているか（動いている Runtime と分け合う）。
+    steer_waiting: crate::steer::Waiting,
     /// メンションで始めた依頼で、まだ投稿していない場所（チャンネルの ID と、メンションした投稿の ID）。
     waiting_post: Option<(String, String)>,
     /// いまの依頼のモデルがツールを使えない（Gemini の画像のモデルなど）。
@@ -1317,8 +1325,6 @@ struct Agent {
     stepped_out: bool,
     /// 人がアクティブに戻った。手が空いたら、その間のことを報告させる。
     report_pending: bool,
-    /// このターンの人への報告（report_result）。ターンの終わりの通知の本文にします。
-    report: Option<String>,
     /// 進まないまま続けて利用枠の上限に当たった回数（戻る時刻が分からないときの待ち時間を延ばす）。保存しません。
     limit_retries: u32,
     /// 会話（`items`・`history`）を DB から読んであるか。`Held::Header` の間は、どちらも DB にだけあり、ここに足した
@@ -1350,12 +1356,18 @@ fn read_retry_wait(tries: u32) -> f64 {
 }
 
 /// 会話の中身を使わずに答えられる頼み（答えの口を持ち、会話の行にも履歴にも触れない）。会話を読めない間も先に答える。
+/// 途中の依頼が届いた知らせは会話に行を足すので、入らない。
 fn answers_without_conversation(event: &UiEvent) -> bool {
     matches!(
         event,
         UiEvent::React(_)
             | UiEvent::PostsRead(_)
             | UiEvent::Undelivered(..)
+            | UiEvent::Steer(
+                crate::steer::News::Next(_)
+                    | crate::steer::News::Returned { .. }
+                    | crate::steer::News::TooLong
+            )
             | UiEvent::Change(_)
             | UiEvent::Read(_)
             | UiEvent::Manage(_)
@@ -1363,17 +1375,17 @@ fn answers_without_conversation(event: &UiEvent) -> bool {
     )
 }
 
-/// 人への右下の知らせ（メンション・スタンプ・確認待ち）。押すと、その場所へ移ります。
+/// 人への右下の知らせ（メンション・確認待ち・リマインダー・予約の遅れ）。押すと、その場所へ移ります。
 struct MentionNotice {
     kind: status_ui::NotificationKind,
     channel: String,
     /// スレッドの返信なら、その根の投稿の ID。
     root: Option<String>,
     place: String,
-    /// 書き手（スタンプなら付けた人）と、文の 1 行目。
+    /// 書き手と、文の 1 行目。
     from: Member,
     text: String,
-    /// スタンプなら、付いた投稿の ID（同じ投稿・同じ付け手のスタンプを 1 つにまとめる）。
+    /// リマインダーなら、その投稿の ID（押すとその投稿まで移る）。
     post: Option<String>,
     /// 確認待ちなら、待っている物。
     waits: Option<Waiting>,
@@ -1403,8 +1415,6 @@ const MAX_QUOTE_CHARS: usize = 4_000;
 const MAX_NOTICES: usize = 4;
 /// 知らせの文の長さの上限（字）。
 const NOTICE_TEXT_CHARS: usize = 80;
-/// スタンプの知らせに引く、投稿の頭の長さ（字）。
-const STAMP_QUOTE_CHARS: usize = 40;
 
 impl Agent {
     /// 履歴を入れ替え、版を進めます（画面の側で履歴を変えるのはここだけ）。
@@ -1436,11 +1446,13 @@ impl Agent {
             passing: false,
             answering_member: false,
             user_words: Default::default(),
+            work: String::new(),
+            starting: Default::default(),
+            question_work: String::new(),
+            permission_work: String::new(),
+            stopped: None,
             #[cfg(test)]
             started_with: Default::default(),
-            asked_human: false,
-            asked_login: false,
-            mentioned_user: false,
             turn: TurnKind::Work,
             limit_resume: None,
             undelivered: Vec::new(),
@@ -1517,6 +1529,11 @@ impl Agent {
             live: crate::provider::LiveSlot::default(),
             last_active: 0,
             inbox: VecDeque::new(),
+            handing: None,
+            steer_place: None,
+            steer_on: None,
+            steer_too_long: None,
+            steer_waiting: Default::default(),
             waiting_post: None,
             replies_as_post: false,
             origin_post: None,
@@ -1527,7 +1544,6 @@ impl Agent {
             stepped_out: false,
             report_pending: false,
             limit_retries: 0,
-            report: None,
             held: store::Held::Full,
             needed_at: None,
             saved_header: None,
@@ -1708,7 +1724,7 @@ impl Agent {
             },
             history: self.history.clone(),
             provider_session: self.provider_session.clone(),
-            inbox: self.inbox.iter().cloned().collect(),
+            inbox: self.waiting().cloned().collect(),
             connection_id: self.connection.as_ref().map(|(id, _)| id.clone()),
             model: self.connection.as_ref().map(|(_, model)| model.clone()),
             builtins_off: self.builtins.off(),
@@ -1863,6 +1879,7 @@ impl Agent {
             return false;
         }
         self.deny_reason.clear();
+        self.permission_work.clone_from(&self.work);
         self.pending_permission = Some(PendingPermission {
             agent,
             description,
@@ -1888,6 +1905,7 @@ impl Agent {
             let _ = answer.send(question::Reply::Busy);
             return false;
         }
+        self.question_work.clone_from(&self.work);
         self.pending_question = Some(PendingQuestion {
             note: master_note.as_ref().map(|note| master_note_text(note, l)),
             drafts: vec![question::Draft::default(); questions.len()],
@@ -1972,7 +1990,6 @@ impl Agent {
                 });
                 self.scroll_to_bottom = true;
             }
-            UiEvent::Report(text) => self.report = Some(text),
             UiEvent::Delta(delta) => {
                 match self.items.last_mut() {
                     Some(ChatItem::Assistant { text, .. }) => text.push_str(&delta),
@@ -2135,7 +2152,7 @@ impl Agent {
                     .answer
                     .send(ToolResult::error("スタンプを付けられませんでした。"));
             }
-            UiEvent::PostsRead(_) | UiEvent::Undelivered(..) => {}
+            UiEvent::PostsRead(_) | UiEvent::Undelivered(..) | UiEvent::Steer(_) => {}
             UiEvent::Change(request) => {
                 let _ = request
                     .answer
@@ -2177,7 +2194,6 @@ impl Agent {
                     .wait(&server, crate::mcp_tools::WaitKind::Login);
                 if !self.login_cards.contains(&server) {
                     self.login_cards.push(server);
-                    self.asked_login = true;
                 }
                 self.scroll_to_bottom = true;
             }
@@ -2199,7 +2215,6 @@ impl Agent {
                     None if dismissed => {}
                     None => {
                         self.secret_cards.push(SecretCard::new(server, names));
-                        self.asked_login = true;
                         self.scroll_to_bottom = true;
                     }
                 }
@@ -2210,6 +2225,9 @@ impl Agent {
             UiEvent::Window(window) => self.context_window = Some(window),
             UiEvent::Compact(event) => {
                 self.compacting = matches!(event, compact::Event::Started(_));
+                if matches!(event, compact::Event::Resumed { .. }) {
+                    self.steer_too_long = None;
+                }
                 let (text, kind) = match event {
                     compact::Event::Started(compact::Trigger::Manual) => {
                         (l.t("compact_started"), NoticeKind::Compacted)
@@ -2688,8 +2706,8 @@ enum PostAction {
     Card { post: String, reply: CardReply },
     /// 投稿の画像を拡大の窓で開く（投稿の ID、絵で出す物の何枚目か）。
     OpenImage { post: String, image: usize },
-    /// 投稿のファイルのカードを押した（置き場の名前と、開くか保存するか）。
-    File { stored: String, click: FileClick },
+    /// 投稿のファイルのカードを押した（開くか保存するか）。
+    File { item: Attached, click: FileClick },
     /// 投稿に「後で見る」の印を付ける（`on` が偽なら外す）。
     Save { post: String, on: bool },
     /// 投稿を `at`（UNIX 秒）に知らせる（`None` なら知らせを取り消す）。
@@ -3292,13 +3310,13 @@ pub(crate) struct TanacodeApp {
     presence: crate::status::Presence,
     /// 前に見たステータス。変わったら、報告を頼むかを決めます。
     last_status: UserStatus,
-    /// アクティブでなくなった時刻（UNIX 秒）。
-    left_at: u64,
     /// 予約を最後に見回った時刻（秒）。
     schedule_checked: u64,
     /// エージェントが自分で予約した起こしの、予約したときのきっかけの投稿（予約の ID ごと）。
     /// 起きた作業のカードを、そのスレッドに出すのに使います。保存はしません。
-    wakeup_origins: HashMap<String, WakeupOrigin>,
+    wakeup_origins: HashMap<String, crate::scheduled::Origin>,
+    /// 作業ごとの、元になった人の依頼の記録。
+    works: crate::work_words::Works,
     /// 予約で起こす依頼を始められず、わけを会話に出した、エージェント（キー）とわけ（文言の鍵）の組。わけごとに 1 回
     /// 出し、始められたらそのエージェントの組を外します（`note_start_refused`）。
     schedule_refused: HashSet<(String, &'static str)>,
@@ -3344,7 +3362,7 @@ pub(crate) struct TanacodeApp {
     /// 投稿の画像を描く大きさに縮めて裏で読んだ絵（ファイルの名前ごと。`PostImages`）。
     post_image_files: std::cell::RefCell<conversation::PostImages>,
     /// 拡大の窓で見ている画像の、元の大きさの絵（ファイルの名前と、裏で読む絵。窓を閉じたら捨てる）。
-    viewing_image_file: Option<(String, crate::image_view::ImageFile)>,
+    viewing_image_file: Option<(Attached, crate::image_view::ImageFile)>,
     /// エクスプローラーの読んだ・直した印と、作ったときの鍵（エージェント・履歴の版・フォルダ）。鍵が変わったときだけ作り直す。
     explorer_marks: (Option<ExplorerMarksKey>, ExplorerMarks),
     /// エージェントが `send_file` で渡した画像の絵（絶対パスごと。`conversation::SentImages`）。
@@ -3996,11 +4014,11 @@ impl TanacodeApp {
             scheduled,
             presence: Default::default(),
             last_status: UserStatus::Active,
-            left_at: 0,
             schedule_checked: 0,
             card_forms: Default::default(),
             plan_mode_notes: HashSet::new(),
             wakeup_origins: HashMap::new(),
+            works: Default::default(),
             schedule_refused: HashSet::new(),
             usage_resume_bases: HashMap::new(),
             usage_resume_seq: 0,
@@ -4137,6 +4155,7 @@ impl TanacodeApp {
                 .unwrap_or_default();
             app.select_channel(latest);
         }
+        app.read_stopped_works();
         app
     }
 
@@ -4505,7 +4524,8 @@ impl TanacodeApp {
     /// ファイルを読めるか確かめ、読めなければ「開けません」と知らせます（消えた・読めないファイルを、空のタブで
     /// 開かないため）。読めれば真。
     fn openable_or_warn(&mut self, path: &Path) -> bool {
-        match std::fs::File::open(path) {
+        // 名前付きパイプなど、ふつうに開くと戻らない物でも待たない。
+        match crate::post_file::open_file(path) {
             Ok(_) => true,
             Err(error) => {
                 self.notify_warning(
@@ -4628,17 +4648,11 @@ impl TanacodeApp {
     }
 
     /// 投稿に添えた画像の絵（描く大きさに縮めて、裏の糸で読む）。
-    fn post_image(&self, ui: &Ui, name: &str) -> conversation::PostImage {
-        let Some(dir) = self
-            .post_images_dir
-            .as_deref()
-            .filter(|_| crate::post_image::valid_name(name))
-        else {
+    fn post_image(&self, ui: &Ui, item: &Attached) -> conversation::PostImage {
+        let Some(path) = self.attached_path(item) else {
             return conversation::PostImage::Failed;
         };
-        self.post_image_files
-            .borrow_mut()
-            .get(ui, &dir.join(name), name)
+        self.post_image_files.borrow_mut().get(ui, &path, item)
     }
 
     /// 同梱と自作を合わせたスタンプ。
@@ -4714,7 +4728,6 @@ impl TanacodeApp {
             self.save_channel(index);
             if on {
                 self.deliver_reaction(index, post, &stamp, &by, now);
-                self.notify_stamp(index, post, &stamp, &by);
             }
         }
         Ok(changed)
@@ -4745,7 +4758,12 @@ impl TanacodeApp {
             forgotten,
         } = left;
         // 受け箱で待つ依頼が「もう会話にある」と省いた投稿も、外したので読まれない（受け箱は、ターンの終わりに保存する）。
-        for delivery in &mut self.agents[index].inbox {
+        let agent = &mut self.agents[index];
+        let handing = agent
+            .handing
+            .iter_mut()
+            .map(|handing| &mut handing.delivery);
+        for delivery in handing.chain(&mut agent.inbox) {
             crate::handover::unread(&mut delivery.read_posts, &delivery.prompt, &forgotten);
         }
         for (key, labels) in [
@@ -6162,9 +6180,6 @@ impl TanacodeApp {
                 if let Some(on) = change.notifications {
                     self.settings.notifications = on;
                 }
-                if let Some(on) = change.plain_notices {
-                    self.settings.plain_notices = on;
-                }
                 self.save_settings();
                 if let Some(language) = change.language {
                     self.set_language(language);
@@ -6381,6 +6396,7 @@ impl TanacodeApp {
                 quoted.text = part.chars().take(MAX_QUOTE_CHARS).collect();
                 // 添えた画像とファイルは、引用した所には入らない。
                 quoted.images.clear();
+                quoted.files.clear();
                 text.push_str(&self.post_for_agent(channel, &quoted));
                 if part.chars().count() > MAX_QUOTE_CHARS {
                     text.push_str(&format!("{}\n", self.l.t("quote_part_for_agent_cut")));
@@ -6474,10 +6490,14 @@ impl TanacodeApp {
         text.push('\n');
         text.push_str(&crate::handover::quoted(&post.text));
         // 添えたファイルの場所も出し、あとからスレッドを読んだエージェントも中身を読めるようにする。
-        let files = self.files_for_agent(&post.images);
-        if !files.is_empty() {
-            text.push_str(files.trim_start());
-            text.push('\n');
+        for files in [
+            self.files_for_agent(&post.images),
+            self.linked_for_agent(&post.files),
+        ] {
+            if !files.is_empty() {
+                text.push_str(files.trim_start());
+                text.push('\n');
+            }
         }
         text
     }
@@ -7143,12 +7163,12 @@ impl TanacodeApp {
             .iter()
             .filter(|agent| {
                 !agent.archived
-                    && agent.inbox.iter().any(|delivery| {
+                    && agent.waiting().any(|delivery| {
                         delivery.channel == channel.id
                             && match &delivery.reason {
-                                DeliveryReason::Mention | DeliveryReason::Answered(_) => {
-                                    here(&delivery.post)
-                                }
+                                DeliveryReason::Mention
+                                | DeliveryReason::Allowed(_)
+                                | DeliveryReason::Answered(..) => here(&delivery.post),
                                 DeliveryReason::Unmentioned { posts, .. } => {
                                     posts.iter().any(|post| here(post))
                                 }
@@ -7252,7 +7272,7 @@ impl TanacodeApp {
                         }
                     }
                     ThreadWorkState::Queued => {
-                        let note = self.queue_note(at).map(|key| l.t(key));
+                        let note = self.queue_note(at, root).map(|key| l.t(key));
                         let mut event =
                             conversation::ChannelEvent::Queued { name: &name }.row(l, note);
                         event.indent = false;
@@ -9272,21 +9292,14 @@ impl TanacodeApp {
                     self.notify_error(self.l.t("edit_empty"));
                     return;
                 }
-                let before = self.channels[index]
-                    .find(&post)
-                    .map(|post| post.text.clone());
-                match self.channels[index].edit(&post, &Member::User, text) {
-                    Ok(changed) => {
-                        self.editing_post = None;
-                        if changed {
-                            self.save_channel(index);
-                            // 前の本文の訳は、消したときと同じく忘れる（新しい本文は別の文として訳す）。
-                            if let Some(before) = before {
-                                self.forget_translation(&before);
-                            }
-                        }
+                match self.edit_own_post(index, &post, text) {
+                    Ok(Some(Ok(_))) => self.editing_post = None,
+                    Ok(Some(Err(error))) => self.notify_error(error),
+                    Ok(None) => {
+                        self.notify_error(format!("投稿 {post} が見つかりません。"));
                     }
-                    Err(error) => self.notify_error(error),
+                    // わけは `change_post` が知らせた。
+                    Err(_) => {}
                 }
             }
             PostAction::Delete(post) => {
@@ -9296,7 +9309,7 @@ impl TanacodeApp {
             PostAction::OpenImage { post, image } => {
                 self.viewing_image = Some((self.channels[index].id.clone(), post, image));
             }
-            PostAction::File { stored, click } => self.attached_click(&stored, click),
+            PostAction::File { item, click } => self.attachment_click(&item, click),
             PostAction::Save { post, on } => {
                 let channel = self.channels[index].id.clone();
                 if on {
@@ -9387,24 +9400,17 @@ impl TanacodeApp {
 
     /// 拡大の窓に出す画像。元の画像をファイルから裏の糸で読み直し（投稿に出す絵は縮めてあるので）、読み終わるまでは
     /// 投稿に出す縮めた絵を使います。
-    fn viewer_image(&mut self, ui: &Ui, name: &str) -> conversation::PostImage {
-        let Some(path) = self
-            .post_images_dir
-            .as_deref()
-            .filter(|_| crate::post_image::valid_name(name))
-            .map(|dir| dir.join(name))
-        else {
+    fn viewer_image(&mut self, ui: &Ui, item: &Attached) -> conversation::PostImage {
+        let Some(path) = self.attached_path(item) else {
             return conversation::PostImage::Failed;
         };
         if self
             .viewing_image_file
             .as_ref()
-            .is_none_or(|(shown, _)| shown != name)
+            .is_none_or(|(shown, _)| shown != item)
         {
-            self.viewing_image_file = Some((
-                name.to_owned(),
-                crate::image_view::ImageFile::open_unlimited(&path),
-            ));
+            self.viewing_image_file =
+                Some((item.clone(), crate::image_view::ImageFile::open_unlimited()));
         }
         let Some((_, file)) = self.viewing_image_file.as_mut() else {
             return conversation::PostImage::Failed;
@@ -9424,7 +9430,7 @@ impl TanacodeApp {
                 conversation::PostImage::Ready(texture, size)
             }
             Some(None) => conversation::PostImage::Failed,
-            None => self.post_image(ui, name),
+            None => self.post_image(ui, item),
         }
     }
 
@@ -9443,9 +9449,9 @@ impl TanacodeApp {
             .find(|channel| channel.id == channel_id)
             .and_then(|channel| channel.find(&post_id))
             .filter(|post| !post.deleted())
-            .map(|post| post.images.clone())
+            .map(|post| post.attached().collect::<Vec<_>>())
             .unwrap_or_default();
-        images.retain(|name| self.attached(name).picture);
+        images.retain(|item| self.shown(item).picture);
         if images.is_empty() {
             self.viewing_image = None;
             return;
@@ -9990,6 +9996,34 @@ impl TanacodeApp {
         }
     }
 
+    /// 人が自分の投稿を書き直します（Mac とスマホで同じ。どの古さの投稿でも）。本文が変わったら真。投稿が無ければ
+    /// `None`、直せないわけは中の `Err` で返します。
+    fn edit_own_post(
+        &mut self,
+        index: usize,
+        post: &str,
+        text: String,
+    ) -> Result<Option<Result<bool, String>>, PostChangeError> {
+        let now = store::now_secs();
+        let changed = self.change_post(index, post, |post| {
+            let before = post.text.clone();
+            let edited = channel::edit_post(post, &Member::User, text.clone(), now);
+            let modified = edited == Ok(true);
+            ((edited, before), modified)
+        })?;
+        let Some((edited, before)) = changed else {
+            return Ok(None);
+        };
+        if edited == Ok(true) {
+            self.works.log.edited(post, &before, &text);
+            self.channels[index].updated_at = now;
+            self.save_channel(index);
+            // 前の本文の訳は、消したときと同じく忘れる（新しい本文は別の文として訳す）。
+            self.forget_translation(&before);
+        }
+        Ok(Some(edited))
+    }
+
     /// 投稿を消します。人が消すときも、エージェントが自分の投稿を消すときも、どの古さの投稿でも、ここを通ります。引用した側の
     /// 場所と指紋・訳・「後で見る」の印も、一緒に片付けます。消せないわけ（無い・書き手でない）は、中の `Err` で返します。
     fn delete_post(
@@ -10033,6 +10067,9 @@ impl TanacodeApp {
             Some(Err(error)) => return Ok(Err(error)),
             None => return Ok(Err(format!("投稿 {post} が見つかりません。"))),
         };
+        if *by == Member::User {
+            self.works.log.deleted(post);
+        }
         if self.editing_post.as_deref() == Some(post) {
             self.editing_post = None;
         }
@@ -10056,7 +10093,13 @@ impl TanacodeApp {
             crate::part::drop_gone(&quote.post, &mut quote.part, gone);
         }
         for agent in &mut self.agents {
-            let waiting = agent.inbox.iter_mut().map(|delivery| &mut delivery.quotes);
+            let handing = agent
+                .handing
+                .iter_mut()
+                .map(|handing| &mut handing.delivery);
+            let waiting = handing
+                .chain(&mut agent.inbox)
+                .map(|delivery| &mut delivery.quotes);
             let kept = agent.undelivered.iter_mut().map(|item| &mut item.quotes);
             for quote in waiting.chain(kept).flatten() {
                 crate::part::drop_gone(&quote.post, &mut quote.part, gone);
@@ -11864,11 +11907,13 @@ impl TanacodeApp {
             let code = post.text.trim_start().starts_with("```");
             return (code.then_some(Icon::Code), text);
         }
-        let files: Vec<&str> = post
-            .images
-            .iter()
-            .filter(|name| crate::post_file::is_file(name))
-            .map(|name| crate::post_file::display_name(name))
+        let files: Vec<String> = post
+            .attached()
+            .filter(|item| match item {
+                Attached::Stored(name) => crate::post_file::is_file(name),
+                Attached::Linked(_) => true,
+            })
+            .map(|item| item.name())
             .collect();
         match (inline_images(&post.images), files.is_empty()) {
             (0, true) => (None, String::new()),
@@ -12064,10 +12109,6 @@ impl TanacodeApp {
                     root: notice.root,
                     post,
                 });
-            }
-            (status_ui::NotificationKind::Requests, _) => {
-                self.go_to(&notice.channel, None);
-                self.tab = WorkbenchTab::Overview;
             }
             _ => self.go_to(&notice.channel, notice.root),
         }
@@ -12361,6 +12402,7 @@ impl TanacodeApp {
                 parts,
                 parent,
                 images: PostImages::Saved(placed.names),
+                files: Vec::new(),
                 quote,
             },
             now,
@@ -12521,6 +12563,7 @@ impl TanacodeApp {
                     parts,
                     parent,
                     images: PostImages::Saved(post.images),
+                    files: Vec::new(),
                     quote: post.quote,
                 },
                 now,
@@ -12577,6 +12620,7 @@ impl TanacodeApp {
                 text,
                 parent,
                 images: PostImages::New(Vec::new()),
+                files: Vec::new(),
                 quote: None,
             },
             now,
@@ -12598,6 +12642,7 @@ impl TanacodeApp {
             parts,
             parent,
             images,
+            files,
             quote,
         } = post;
         let mut quote =
@@ -12627,6 +12672,23 @@ impl TanacodeApp {
             mentions.clone(),
             quote.clone(),
         );
+        // この投稿で始まる作業が、元の人の依頼をたどれるようにする（届けるより先に）。人の投稿は、前の依頼の取り消しかも
+        // しれないので、だれにも届かない物も記録する。
+        let place = crate::work_words::Place::Thread {
+            channel: self.channels[index].id.clone(),
+            root: parent.clone().unwrap_or_else(|| id.clone()),
+        };
+        match &author {
+            Member::User => {
+                let said = crate::work_words::Said::text(&parts, &text);
+                self.works.log.say(Some(&id), vec![place], said);
+            }
+            Member::Agent(key) => {
+                if let Some(writer) = self.agent_index(key) {
+                    self.works.posted(&id, &self.agents[writer].work, place);
+                }
+            }
+        }
         let saved = match (&self.post_images_dir, images) {
             (_, PostImages::Saved(names)) => names,
             (Some(dir), PostImages::New(images)) if !images.is_empty() => {
@@ -12637,9 +12699,10 @@ impl TanacodeApp {
         self.channels[index].posts.update(
             |post| post.id == id,
             |post| {
-                let changed = post.images != saved;
+                let changed = post.images != saved || post.files != files;
                 if changed {
                     post.images = saved.clone();
+                    post.files = files.clone();
                 }
                 changed
             },
@@ -12670,7 +12733,7 @@ impl TanacodeApp {
                 })
                 .collect()
         };
-        let prompt = self.mention_prompt(index, &id, parent.as_deref(), &text, &saved);
+        let prompt = self.mention_prompt(index, &id, parent.as_deref(), &text, (&saved, &files));
         let head = format!("[{header}]\n");
         let delivery = Delivery {
             parts,
@@ -12718,13 +12781,9 @@ impl TanacodeApp {
                         self.deliver(target, delivery, now);
                     }
                 }
-                Member::User => self.notify_user(
-                    index,
-                    (parent.clone(), place.clone()),
-                    &author,
-                    &text,
-                    status_ui::NotificationKind::Mention,
-                ),
+                Member::User => {
+                    self.notify_user(index, (parent.clone(), place.clone()), &author, &text)
+                }
             }
         }
         // 何人もいるスレッドの参加者と、「メンション以外にも反応する」チャンネルのマスターには、メンションの無い投稿として
@@ -12799,7 +12858,7 @@ impl TanacodeApp {
         post: &str,
         parent: Option<&str>,
         text: &str,
-        images: &[String],
+        (images, files): (&[String], &[PathBuf]),
     ) -> String {
         let mut prompt = text.to_owned();
         let count = inline_images(images);
@@ -12812,6 +12871,7 @@ impl TanacodeApp {
             ));
         }
         prompt.push_str(&self.files_for_agent(images));
+        prompt.push_str(&self.linked_for_agent(files));
         // 返す場所をモデルに伝える。チャンネル直下の投稿には、その投稿のスレッドで返すよう案内する。
         let thread = parent.unwrap_or(post);
         prompt.push_str(&format!(
@@ -12879,7 +12939,7 @@ impl TanacodeApp {
             &post.id,
             post.parent.as_deref(),
             &post.text,
-            &post.images,
+            (&post.images, &post.files),
         );
         let quotes = post
             .quote
@@ -12983,7 +13043,7 @@ impl TanacodeApp {
             .filter(|&master| !self.agents[master].archived)
     }
 
-    /// エージェントとチャンネルの知らせを、OS の通知と、スマホへのプッシュ通知で出します（同じ文。tanacode と同じ）。
+    /// チャンネルの知らせを、OS の通知とスマホへのプッシュ通知で出します（同じ文）。
     /// 遠隔操作の知らせ（ログインなど）は、スマホへは送らないので `os_notify` だけを使います。
     fn notify_out(
         &mut self,
@@ -13009,7 +13069,6 @@ impl TanacodeApp {
             return;
         }
         let agent = match target {
-            NoticeTarget::Agent(key) => key.clone(),
             // チャンネルの知らせは、押したらスマホでその場所（チャンネルかスレッド）を開く
             NoticeTarget::Place(channel, root) => {
                 crate::remote_app::PhonePlace::of(channel, root.as_deref()).key()
@@ -13039,12 +13098,6 @@ impl TanacodeApp {
                 .filter(|channel| !channel.archived)
                 .filter_map(|channel| channel.find(id))
                 .any(|post| post.card.as_ref().is_some_and(|card| card.waiting())),
-            Waiting::Permission { agent: key, id } => agent(key)
-                .and_then(|agent| agent.pending_permission.as_ref())
-                .is_some_and(|pending| remote_permission_id(pending) == *id),
-            Waiting::Question { agent: key, id } => agent(key)
-                .and_then(|agent| agent.pending_question.as_ref())
-                .is_some_and(|pending| remote_question_id(&pending.request) == *id),
             Waiting::Elicitation { agent: key, id } => agent(key)
                 .and_then(|agent| agent.pending_elicitation.as_ref())
                 .is_some_and(|pending| phone_asks::elicitation_id(&pending.request) == *id),
@@ -13055,26 +13108,9 @@ impl TanacodeApp {
     }
 
     /// 回答待ちの知らせが、見ているはずのスマホに届いていなかった。まだ待っていれば、その端末へ送ります。送らない条件は、
-    /// はじめに知らせるとき（`notify_agent`・`push_notice`・`push_notify`）と同じです。
+    /// はじめに知らせるとき（`push_notice`・`push_notify`）と同じです。
     fn push_missed(&mut self, notice: crate::remote_push::Notice) {
-        let target = match crate::remote_app::PhonePlace::parse(&notice.agent) {
-            Some(crate::remote_app::PhonePlace::Channel(channel)) => {
-                NoticeTarget::Place(channel, None)
-            }
-            Some(crate::remote_app::PhonePlace::Thread { channel, root }) => {
-                NoticeTarget::Place(channel, Some(root))
-            }
-            Some(_) => return,
-            None => NoticeTarget::Agent(notice.agent.clone()),
-        };
-        let seen_on_mac = self.window_focused
-            && match &target {
-                NoticeTarget::Agent(key) => {
-                    matches!(self.view, View::Agent(index) if self.agents[index].key == *key)
-                }
-                _ => true,
-            };
-        if seen_on_mac
+        if self.window_focused
             || !self.settings.notifications
             || !self.presence.status().pushes()
             || !notice
@@ -13121,7 +13157,7 @@ impl TanacodeApp {
     }
 
     /// エージェントが内蔵ブラウザで人に頼んでいる操作を、一覧の印に写します。新しく頼まれたら、
-    /// 見ている会話ならブラウザのタブを開き、そうでなければ通知で知らせます。
+    /// 見ている会話ならブラウザのタブを開き、チャンネルの作業ならスレッドに投稿して知らせます。
     fn sync_browser_asks(&mut self) {
         for index in 0..self.agents.len() {
             let ask = self.browsers.ask(&self.agents[index].key);
@@ -13146,37 +13182,10 @@ impl TanacodeApp {
                     agent: self.agents[index].key.clone(),
                     id: ask.id,
                 };
-                match self.post_card(index, origin, &body, Asked::Open(waits.clone())) {
-                    Some((card, _)) => self.agents[index].browser_post = Some((ask.id, card)),
-                    None => self.notify_ask(index, body, Some(waits)),
+                if let Some((card, _)) = self.post_card(index, origin, &body, Asked::Open(waits)) {
+                    self.agents[index].browser_post = Some((ask.id, card));
                 }
             }
-        }
-    }
-
-    /// エージェントの出来事（ターンの終わり・許可の確認・質問）を OS の通知で知らせます。
-    /// その会話を前に出して見ているときは出しません。
-    /// 知らせたら真を返します。
-    fn notify_agent(&mut self, index: usize, body: String, waits: Option<Waiting>) -> bool {
-        if self.window_focused && self.view == View::Agent(index) {
-            return false;
-        }
-        let agent = &self.agents[index];
-        let subtitle = agent
-            .title
-            .clone()
-            .map(|title| format!("@{} · {title}", agent.name))
-            .unwrap_or_else(|| format!("@{}", agent.name));
-        let target = NoticeTarget::Agent(agent.key.clone());
-        self.notify_out(subtitle, body, target, waits);
-        true
-    }
-
-    /// 会話のカードで人に頼んだことを知らせ、知らせたことを覚えます（`turn_ended` が、同じターンの終わりを重ねて
-    /// 知らせないため）。
-    fn notify_ask(&mut self, index: usize, body: String, waits: Option<Waiting>) {
-        if self.notify_agent(index, body, waits) {
-            self.agents[index].asked_human = true;
         }
     }
 
@@ -13187,55 +13196,12 @@ impl TanacodeApp {
         (root, place): (Option<String>, String),
         from: &Member,
         text: &str,
-        kind: status_ui::NotificationKind,
     ) {
         if self.viewing_place(index, root.as_deref()) {
             return;
         }
+        let kind = status_ui::NotificationKind::Mention;
         let notice = self.new_notice(index, (root, place), from, text, kind);
-        self.push_notice(notice);
-    }
-
-    /// エージェントが人の投稿に付けたスタンプを、右下の知らせにします（未読の印は付けません）。
-    /// 同じ投稿に同じ付け手が付けたスタンプは 1 つにまとめ、文と時刻だけ新しくします（外して付け直しても増やさず、
-    /// OS の通知も出し直しません）。
-    fn notify_stamp(&mut self, index: usize, post: &str, stamp: &Stamp, by: &Member) {
-        let Some(target) = self.channels[index].find_any(post) else {
-            return;
-        };
-        // 既読は知らせない（前からの癖でエージェントがツールで押したときも同じ）。
-        if target.author != Member::User || by == &Member::User || stamp.name == stamp::SEEN {
-            return;
-        }
-        let root = target.parent.clone();
-        let quoted = truncate_chars(first_line(&target.text), STAMP_QUOTE_CHARS);
-        if self.viewing_place(index, root.as_deref()) {
-            return;
-        }
-        let place = self.place_of(index, root.as_deref());
-        let text = self
-            .l
-            .t("notice_stamp")
-            .replace("{stamp}", &stamp.label(&self.l))
-            .replace("{post}", &quoted);
-        let mut notice = self.new_notice(
-            index,
-            (root, place),
-            by,
-            &text,
-            status_ui::NotificationKind::Stamp,
-        );
-        notice.post = Some(post.to_owned());
-        if let Some(same) = self.notices.iter_mut().find(|other| {
-            other.kind == status_ui::NotificationKind::Stamp
-                && other.channel == notice.channel
-                && other.post == notice.post
-                && other.from == notice.from
-        }) {
-            same.text = notice.text;
-            same.at = notice.at;
-            return;
-        }
         self.push_notice(notice);
     }
 
@@ -13312,8 +13278,8 @@ impl TanacodeApp {
         notices.retain(|notice| {
             use status_ui::NotificationKind as Kind;
             let about_post = match notice.kind {
-                Kind::Mention | Kind::Stamp | Kind::Await | Kind::Failed | Kind::UsageLimit => true,
-                Kind::ScheduleMissed | Kind::Reminder | Kind::Requests => false,
+                Kind::Mention | Kind::Await => true,
+                Kind::ScheduleMissed | Kind::Reminder => false,
             };
             let place = self.channels.iter().position(|c| c.id == notice.channel);
             !(about_post && place.is_some_and(|at| self.viewing_place(at, notice.root.as_deref())))
@@ -13343,36 +13309,18 @@ impl TanacodeApp {
         }
     }
 
-    /// 右下に知らせを積みます（新しいものを先頭に、`MAX_NOTICES` まで）。あふれたら、スタンプの古いものから落とし、
-    /// 確認待ちとメンションを残します。ほかのアプリを見ているときは、OS の通知でも知らせます（押すとその場所へ移る）。
+    /// 右下に知らせを積みます（新しいものを先頭に、`MAX_NOTICES` まで。あふれたら古いものから落とす）。ほかのアプリを
+    /// 見ているときは、OS の通知とスマホへのプッシュでも知らせます（押すとその場所へ移る）。予約の遅れは右下だけです。
     fn push_notice(&mut self, notice: MentionNotice) {
-        // 上限まで確認待ちとメンションで埋まっているときのスタンプは、積んでもすぐ落ちるので知らせない。
-        if notice.kind == status_ui::NotificationKind::Stamp
-            && self.notices.len() >= MAX_NOTICES
-            && self
-                .notices
-                .iter()
-                .all(|other| other.kind != status_ui::NotificationKind::Stamp)
-        {
-            return;
-        }
-        // スタンプは読めば済む反応なので、アプリの中の知らせだけにする（OS の通知・プッシュ・Dock の合図は出さない）。
-        let stamp = notice.kind == status_ui::NotificationKind::Stamp;
-        if !self.window_focused && !stamp {
+        let in_app_only = notice.kind == status_ui::NotificationKind::ScheduleMissed;
+        if !self.window_focused && !in_app_only {
             let body = format!("{}: {}", self.member_name(&notice.from), notice.text);
             let target = NoticeTarget::Place(notice.channel.clone(), notice.root.clone());
             self.notify_out(notice.place.clone(), body, target, notice.waits.clone());
         }
         self.notices.insert(0, notice);
-        while self.notices.len() > MAX_NOTICES {
-            let drop = self
-                .notices
-                .iter()
-                .rposition(|notice| notice.kind == status_ui::NotificationKind::Stamp)
-                .unwrap_or(self.notices.len() - 1);
-            self.notices.remove(drop);
-        }
-        self.attention |= !stamp;
+        self.notices.truncate(MAX_NOTICES);
+        self.attention |= !in_app_only;
     }
 
     /// エージェントが指した引用を付けられるか。付けられなければ、わけと直し方を返します（引用を落として投稿すると、
@@ -13427,9 +13375,10 @@ impl TanacodeApp {
         channel: &str,
         (thread, quote): (Option<String>, Option<String>),
         text: String,
-        images: Vec<crate::attachment::Image>,
+        attached: impl Into<AgentAttached>,
         now: f64,
     ) -> ToolResult {
+        let AgentAttached { images, files } = attached.into();
         let key = self.agents[index].key.clone();
         let target = match self.joined_channel(index, channel) {
             Ok(target) => target,
@@ -13453,7 +13402,7 @@ impl TanacodeApp {
         {
             return ToolResult::error(format!("{reason}投稿はしていません。"));
         }
-        let wanted = images.len();
+        let (wanted, linked) = (images.len(), files.len());
         let (id, mentions) = self.publish_with_images(
             target,
             Member::Agent(key),
@@ -13463,6 +13412,7 @@ impl TanacodeApp {
                 text,
                 parent: parent.clone(),
                 images: PostImages::New(images),
+                files,
                 quote,
             },
             now,
@@ -13472,7 +13422,6 @@ impl TanacodeApp {
             .map_or(0, |post| post.images.len());
         let channel_id = self.channels[target].id.clone();
         let agent = &mut self.agents[index];
-        agent.mentioned_user |= mentions.contains(&Member::User);
         if agent
             .waiting_post
             .as_ref()
@@ -13502,14 +13451,18 @@ impl TanacodeApp {
                 format!("。画像は {wanted} 枚のうち {attached} 枚しか添付できませんでした")
             }
         };
+        let files = if linked == 0 {
+            String::new()
+        } else {
+            format!("。ファイル {linked} 件を添付しました")
+        };
         ToolResult::ok(format!(
-            "{place} に投稿しました。投稿の ID: {id}。送信先: {delivered}{images}"
+            "{place} に投稿しました。投稿の ID: {id}。送信先: {delivered}{images}{files}"
         ))
     }
 
     /// ツールを使えないエージェント（Gemini の画像のモデルなど）の返事と作った画像を、
-    /// メンションした投稿のスレッドに投稿します。メンションで始めた依頼でなければ何もしません。人の依頼への返事は、
-    /// 自分で人にメンションできないので、メンションと同じに知らせます。
+    /// メンションした投稿のスレッドに投稿します。メンションで始めた依頼でなければ何もしません。
     fn post_reply(&mut self, index: usize, now: f64) {
         let Some((channel_id, post)) = self.agents[index].waiting_post.clone() else {
             return;
@@ -13529,35 +13482,7 @@ impl TanacodeApp {
         let result = self.agent_post(index, &channel, Some(post.clone()), text, images, now);
         if result.is_error {
             self.notify_error(result.content);
-            return;
         }
-        let Some(target) = self.channels.iter().position(|c| c.id == channel_id) else {
-            return;
-        };
-        let held = &self.channels[target];
-        let asked_by_user = held
-            .find_any(&post)
-            .is_some_and(|asked| asked.author == Member::User);
-        let Some(reply) = held.posts.last().cloned() else {
-            return;
-        };
-        // 本文にたまたま人へのメンションがあれば、投稿したときに知らせてある。
-        if !asked_by_user || reply.mentions.contains(&Member::User) {
-            return;
-        }
-        let text = if reply.text.trim().is_empty() {
-            self.l.t("notify_finished")
-        } else {
-            reply.text
-        };
-        let place = self.place_of(target, reply.parent.as_deref());
-        self.notify_user(
-            target,
-            (reply.parent, place),
-            &reply.author,
-            &text,
-            status_ui::NotificationKind::Mention,
-        );
     }
 
     /// メンションで始めた依頼を、どこにも投稿せずに終えたら、メンションした投稿に印を付けます。
@@ -13601,90 +13526,16 @@ impl TanacodeApp {
         Some(target)
     }
 
-    /// ターンが終わった（`finished`）か失敗したことを、必要なら人に知らせます。
-    /// - 失敗: チャンネルで始まった作業は、きっかけの投稿の下に残して、そのスレッドの知らせにします。ほかは会話の通知。
-    /// - 終わり: 1 対 1 で頼まれた作業だけ。チャンネルの作業の結果は投稿とメンションで伝わります。
-    fn turn_ended(&mut self, index: usize, finished: bool, now: u64) {
-        let report = self.agents[index].report.take();
-        let limit = self.agents[index].limit_resume.take();
-        if !finished {
-            let end = limit.unwrap_or(channel::WorkEnd::Failed { at: now });
-            let body = report.unwrap_or_else(|| self.l.t("notify_failed"));
-            if !self.fail_in_thread(index, end) {
-                self.notify_agent(index, body, None);
-            }
-            return;
-        }
-        if self.agents[index].compact_failed {
-            self.tell_compact_failure(index);
-            return;
-        }
-        let agent = &self.agents[index];
-        // MCP のログインとキーのカードは会話にだけ出て、出たときには知らせない。チャンネルの作業でも、カードがまだ残っていれば
-        // 待っていることを知らせる（このターンで人にメンションしていれば、その知らせに重ねない）。
-        let waits_login = !agent.login_cards.is_empty() || !agent.secret_cards.is_empty();
-        if agent.asked_login && waits_login && !agent.mentioned_user && !agent.ends_for_user() {
-            let body = self.await_summary(&self.agents[index]);
-            self.notify_agent(index, body, None);
-            return;
-        }
-        // このターンで答えを頼む通知を出し、まだ答えを待っているなら、続けて「完了しました」と出さない。
-        if !agent.ends_for_user() || (agent.asked_human && agent.waits_for_human()) {
-            return;
-        }
-        if let Some(report) = report {
-            self.notify_agent(index, report, None);
-            return;
-        }
-        // エージェントが自分で入れた予約を待つなら、まだ終わっていない。
-        self.refresh_schedule_cache();
-        if self.settings.plain_notices && !self.scheduled_ahead(index, &[By::Agent]) {
-            self.notify_agent(index, self.l.t("notify_finished"), None);
-        }
-    }
-
-    /// ユーザーがボタンで始めた圧縮の失敗を、その会話を見ていないときに右下へ 1 回知らせます（ほかのアプリを見ていれば OS の
-    /// 通知とプッシュ）。
-    fn tell_compact_failure(&mut self, index: usize) {
-        let text = self
-            .l
-            .t("compact_failed_notice")
-            .replace("{name}", &self.agents[index].name);
-        if !self.window_focused {
-            self.notify_agent(index, text, None);
-        } else if self.view != View::Agent(index) {
-            self.toasts.error(text);
-        }
-    }
-
-    /// チャンネルで始まった作業の失敗を、きっかけの投稿の下に残して、右下の知らせ（ほかのアプリを見ていれば OS の
-    /// 通知とプッシュも）にします。チャンネルで始まっていないか、投稿がもう無ければ偽を返します。
-    fn fail_in_thread(&mut self, index: usize, end: channel::WorkEnd) -> bool {
+    /// チャンネルで始まった作業の失敗を、きっかけの投稿の下に残します（通知は出さない）。チャンネルで始まっていないか、
+    /// 投稿がもう無ければ何もしません。
+    fn fail_in_thread(&mut self, index: usize, end: channel::WorkEnd) {
         let Some(at) = self.agents[index].origin_post.clone() else {
-            return false;
+            return;
         };
-        let Some(target) = self.mark_end(index, &at, end) else {
-            return false;
-        };
-        // 「投稿せずに作業を終えました」を重ねて付けない。
-        self.agents[index].waiting_post = None;
-        let Some(root) = self.channels[target].root_of(&at.1) else {
-            return false;
-        };
-        let from = Member::Agent(self.agents[index].key.clone());
-        let (kind, text) = match end {
-            channel::WorkEnd::UsageLimit { at, resume_at } => (
-                status_ui::NotificationKind::UsageLimit,
-                usage_limit_notice(&self.l, resume_at, None, at),
-            ),
-            channel::WorkEnd::Failed { .. } | channel::WorkEnd::Quiet => (
-                status_ui::NotificationKind::Failed,
-                self.l.t("notify_failed"),
-            ),
-        };
-        let place = self.place_of(target, Some(&root));
-        self.notify_user(target, (Some(root), place), &from, &text, kind);
-        true
+        if self.mark_end(index, &at, end).is_some() {
+            // 「投稿せずに作業を終えました」を重ねて付けない。
+            self.agents[index].waiting_post = None;
+        }
     }
 
     /// 前に閉じたとき残っていたメンションを、エージェントごとに届いた順に始めます（1 つ目を始め、残りは終わるたびに）。
@@ -13805,6 +13656,9 @@ impl TanacodeApp {
     /// （確認の届け直しを待つ間など）は、受け箱の後ろに積みます（先に届いた依頼を追い越さない）。
     /// 始められず、受け箱にも残さなかったときだけ、その理由を返します。
     fn deliver(&mut self, index: usize, delivery: Delivery, now: f64) -> Option<String> {
+        self.works
+            .log
+            .reach(&delivery.post, self.agents[index].chat_place());
         let held = self.queues_delivery(index);
         self.deliver_unless(index, delivery, now, held)
     }
@@ -13830,7 +13684,8 @@ impl TanacodeApp {
         }
         let posts = match &delivery.reason {
             DeliveryReason::Unmentioned { posts, .. } => posts.as_slice(),
-            DeliveryReason::Answered(answers) => return Task::Answers(answers.clone()),
+            DeliveryReason::Answered(answers, _) => return Task::Answers(answers.clone()),
+            DeliveryReason::Allowed(_) => return Task::Resume,
             DeliveryReason::Mention | DeliveryReason::Typed(_) => {
                 std::slice::from_ref(&delivery.post)
             }
@@ -13849,7 +13704,13 @@ impl TanacodeApp {
             Some(authors) if authors.iter().all(|author| *author == Member::User) => {
                 Task::User(delivery.parts.clone())
             }
-            Some(_) => Task::OtherAgent,
+            Some(_) => {
+                let words = match &delivery.reason {
+                    DeliveryReason::Mention => self.works.writer(&delivery.post),
+                    _ => Default::default(),
+                };
+                Task::OtherAgent(Box::new(words))
+            }
         }
     }
 
@@ -13877,6 +13738,8 @@ impl TanacodeApp {
         let unstarted = delivery.typed().is_some().then(|| delivery.clone());
         let waiting = (delivery.channel.clone(), delivery.post.clone());
         let task = self.delivery_task(&delivery);
+        self.agents[index].starting = self.starting(&delivery);
+        let steer_place = self.steer_place(&delivery, &task);
         let reason = delivery.reason.clone();
         let mut delivery = delivery;
         if let DeliveryReason::Unmentioned { thread, .. } = reason {
@@ -14025,16 +13888,20 @@ impl TanacodeApp {
         if started.is_ok() {
             let agent = &mut self.agents[index];
             agent.origin_post = (!waiting.0.is_empty()).then(|| waiting.clone());
+            agent.steer_place = steer_place;
             // メンションの無い投稿は、返さないのが普通なので、投稿せずに終えても印を付けない。ツールを使えないモデルの
             // 返事を自動で投稿することもしない（返すまでもないときも毎回投稿してしまうため）。
             agent.waiting_post = match reason {
-                DeliveryReason::Mention | DeliveryReason::Answered(_) => Some(waiting),
+                DeliveryReason::Mention
+                | DeliveryReason::Allowed(_)
+                | DeliveryReason::Answered(..) => Some(waiting),
                 DeliveryReason::Unmentioned { posts, .. } => {
                     agent.origin_bundle = posts;
                     None
                 }
                 DeliveryReason::Typed(_) => None,
             };
+            self.save_origin(index);
         }
         if let Err(key) = started {
             // 始められなかったことを、そのセッションの会話にも残す。
@@ -14063,10 +13930,15 @@ impl TanacodeApp {
     /// いつも同じチャンネルの物です（チャンネルの一致も念のため見る）。
     fn enqueue(&mut self, index: usize, delivery: Delivery) {
         let bundle_header = self.l.t("unmentioned_bundle_header");
+        // スレッドの参加者に届く返信は、同じスレッドの物だけをまとめる（別のスレッドの返信が混ざると、途中で届けられない）。
+        let same_place = self.agents[index]
+            .inbox
+            .back()
+            .is_some_and(|queued| self.same_thread(queued, &delivery));
         let inbox = &mut self.agents[index].inbox;
         let target = inbox
             .back_mut()
-            .filter(|queued| bundle_fits(queued, &delivery));
+            .filter(|queued| same_place && bundle_fits(queued, &delivery));
         match (target, delivery.reason) {
             (
                 Some(queued),
@@ -14242,6 +14114,7 @@ impl TanacodeApp {
         let (id, waits) = match asked {
             Asked::Card(card) => {
                 let id = self.channels[target].post_card(author, text, parent, mentions, *card);
+                self.works.asked(&id, &self.agents[index].work);
                 (id.clone(), Waiting::Card(id))
             }
             Asked::Open(waits) => {
@@ -14675,11 +14548,9 @@ impl TanacodeApp {
             let call = waiting.invoked.skill_call();
             match answer {
                 PermissionAnswer::Allow => {
-                    engine.human_approved();
                     engine.grant_for_skill(&call, pending.detail.clone());
                 }
                 PermissionAnswer::AllowForSession => {
-                    engine.human_approved();
                     engine.remember(&pending.detail);
                     engine.grant_for_skill(&call, pending.detail.clone());
                 }
@@ -14851,8 +14722,13 @@ impl TanacodeApp {
     /// 答え 1 つを反映し、届ける依頼を作ります。
     fn answer_delivery(&mut self, index: usize, answered: Answered) -> Delivery {
         let is_question = matches!(answered, Answered::Question { .. });
+        let work = self.answered_work(index, &answered);
         let reason = match &answered {
-            Answered::Question { answers, .. } => DeliveryReason::Answered(answers.clone()),
+            Answered::Question { answers, .. } => DeliveryReason::Answered(answers.clone(), work),
+            Answered::Permission(
+                _,
+                PermissionAnswer::Allow | PermissionAnswer::AllowForSession,
+            ) => DeliveryReason::Allowed(work),
             Answered::Permission(..) => DeliveryReason::Mention,
         };
         let mut grant = None;
@@ -14961,7 +14837,6 @@ impl TanacodeApp {
                     if !pending.detail.needs_another_look() {
                         engine.grant_answered(pending.skill_call.as_ref(), pending.detail.clone());
                     }
-                    engine.human_approved();
                     if launch {
                         crate::ask::PermissionOutcome::AllowLaunch
                     } else {
@@ -14971,7 +14846,6 @@ impl TanacodeApp {
                 // 「今後は聞かない」は決まりとして覚え、スキルの呼び出しのカードなら、その呼び出しにも 1 回の許しを結ぶ
                 // （覚えた決まりを見ない道でも、答えが効くように）。
                 PermissionAnswer::AllowForSession => {
-                    engine.human_approved();
                     engine.remember(&pending.detail);
                     if let Some(call) = &pending.skill_call {
                         engine.grant_for_skill(call, pending.detail.clone());
@@ -15263,6 +15137,10 @@ impl TanacodeApp {
             quotes: entry_quote::closed(called.quote.as_ref()),
             reason: DeliveryReason::Typed(store::Typed::new(image_names)),
         };
+        let id = delivery.typed().map(|typed| typed.id.as_str());
+        let said = crate::work_words::Said::text(&delivery.parts, &delivery.text);
+        let place = self.agents[index].chat_place();
+        self.works.log.say(id, vec![place], said);
         self.agents[index].inbox.push_back(delivery);
         self.agents[index].queue_seq += 1;
         self.save_agent(index);
@@ -15798,6 +15676,7 @@ impl TanacodeApp {
         let reading_quotes = self.agents[index].reading_quotes.take();
         let passing = std::mem::take(&mut self.agents[index].passing);
         let answering_member = std::mem::take(&mut self.agents[index].answering_member);
+        let starting = std::mem::take(&mut self.agents[index].starting);
         // worktree の node_modules を用意している間は始めない（入力欄の字は残るので、終わってから送り直せる）。
         if self.preparing_worktrees.contains(&self.agents[index].key) {
             return Err("worktree_preparing");
@@ -15822,6 +15701,9 @@ impl TanacodeApp {
         let (workspace, connection, model) = self.launch_connection(index)?;
         let kind = connection.kind;
         let label = runtime::agent_label(kind, &model);
+        // 人が会話で頼んだ作業。投稿で始めた作業は `deliver_unless` が、予約で始めた作業は送った側が決め直す。
+        let steer_place =
+            matches!(task, Task::User(_)).then_some(crate::steer::Place::Conversation);
         let stepped_out = self.presence.status() != UserStatus::Active;
         let own_worktree = self.own_worktree(index);
         let agent = &mut self.agents[index];
@@ -15861,13 +15743,12 @@ impl TanacodeApp {
         agent.resume_offer &= agent.inbox.iter().any(|queued| queued.typed().is_some());
         agent.reset_offer = false;
         agent.compact_failed = false;
-        agent.report = None;
         agent.origin_post = None;
         agent.origin_bundle.clear();
+        agent.steer_place = steer_place;
+        agent.steer_on = Some((connection.id.clone(), kind, model.clone()));
+        agent.steer_too_long = None;
         agent.limit_resume = None;
-        agent.asked_human = false;
-        agent.asked_login = false;
-        agent.mentioned_user = false;
         agent.run_started = Some(now);
         agent.run_id = store::new_id();
         agent.follows_stop = std::mem::take(&mut agent.stop_pressed);
@@ -15885,6 +15766,10 @@ impl TanacodeApp {
             own_worktree,
             title_from,
         );
+        let agent = &mut self.agents[index];
+        let here = agent.chat_place();
+        env.work_words = self.works.start(&task, here, starting, title_from);
+        agent.work.clone_from(&env.work_words.work.id);
         env.request_from = self.agents[index].user_words.note(task, title_from);
         env.user_words = self.agents[index].user_words.clone();
         #[cfg(test)]
@@ -15903,6 +15788,8 @@ impl TanacodeApp {
         // 途中でアプリを閉じても依頼が残るよう、送った時点で保存する（動いている印つき）。
         // メモの行はエージェントの行を指すので、動かす前に書いておく。
         self.save_agent(index);
+        // 前の作業のきっかけを残さない。投稿で始めた作業なら、呼んだ側がこのあと書く。
+        self.save_origin(index);
         let key = self.agents[index].key.clone();
         // 始められたので、予約で始められなかったときの知らせを次はまた出す。
         self.schedule_refused.retain(|(agent, _)| *agent != key);
@@ -16298,6 +16185,9 @@ impl TanacodeApp {
             // 依頼を始めるとき（`start_run`）に決める。
             request_from: TaskSource::default(),
             user_words: Default::default(),
+            work_words: Default::default(),
+            added: Default::default(),
+            steer_waiting: agent.steer_waiting.clone(),
             // ターミナルはチャンネルの持ち物なので、同じチャンネルのターミナルを読み書きできる。
             terminals: Some((self.terminals.clone(), terminal_owner)),
             browser: Some((self.browsers.clone(), agent.key.clone())),
@@ -16393,6 +16283,7 @@ impl TanacodeApp {
             self.resume_inboxes(now);
         }
         self.start_idle_inboxes(now);
+        self.sync_steering();
         self.retry_marks();
         self.refresh_pr_link(now);
         self.finish_worktree_prepares();
@@ -16407,11 +16298,6 @@ impl TanacodeApp {
                     self.notices
                         .retain(|notice| notice.channel != channel || notice.root != root);
                     self.go_to(&channel, root);
-                }
-                NoticeTarget::Agent(key) => {
-                    if let Some(index) = self.agents.iter().position(|agent| agent.key == key) {
-                        self.show_view(View::Agent(index));
-                    }
                 }
                 NoticeTarget::Remote => self.open_settings(SettingsPage::Remote),
             }
@@ -16549,7 +16435,10 @@ impl TanacodeApp {
                             &request.channel,
                             (request.thread, request.quote),
                             request.text,
-                            request.images,
+                            AgentAttached {
+                                images: request.images,
+                                files: request.files,
+                            },
                             now,
                         );
                         let _ = request.answer.send(result);
@@ -16566,6 +16455,10 @@ impl TanacodeApp {
                     }
                     UiEvent::Undelivered(left) => {
                         self.keep_undelivered(index, left);
+                        continue;
+                    }
+                    UiEvent::Steer(news) => {
+                        self.steer_news(index, news);
                         continue;
                     }
                     UiEvent::Change(request) => {
@@ -16649,26 +16542,7 @@ impl TanacodeApp {
                         let Some(request) = self.post_permission_card(index, request) else {
                             continue;
                         };
-                        let detail = truncate_chars(
-                            first_line(
-                                request
-                                    .description
-                                    .as_deref()
-                                    .unwrap_or(&permission_summary(&request.detail, &self.l)),
-                            ),
-                            80,
-                        );
-                        let body = self.l.t("notify_permission").replace("{detail}", &detail);
-                        if self.agents[index].offer_permission(request, &self.l) {
-                            let agent = &self.agents[index];
-                            let waits = agent.pending_permission.as_ref().map(|pending| {
-                                Waiting::Permission {
-                                    agent: agent.key.clone(),
-                                    id: remote_permission_id(pending),
-                                }
-                            });
-                            self.notify_ask(index, body, waits);
-                        }
+                        self.agents[index].offer_permission(request, &self.l);
                         continue;
                     }
                     UiEvent::UsageLimit(hit) => {
@@ -16718,8 +16592,17 @@ impl TanacodeApp {
                     // スマホ・claude.ai から依頼が来た。手が空いていれば、この会話の依頼として引き取る（作業中なら、
                     // 作業が終わったときに引き取る）。
                     UiEvent::RemoteRequest => {
+                        if self.agents[index].busy
+                            && let Some(prompt) = self.agents[index].live.waiting_remote()
+                        {
+                            self.log_remote(index, &prompt);
+                        }
                         self.adopt_remote_request(index, now);
                         continue;
+                    }
+                    UiEvent::RemoteSection(prompt) => {
+                        self.log_remote(index, &prompt);
+                        UiEvent::RemoteSection(prompt)
                     }
                     UiEvent::Finished => {
                         self.agents[index].requeued_skill = false;
@@ -16754,18 +16637,7 @@ impl TanacodeApp {
                         let Some(request) = self.post_question_card(index, request) else {
                             continue;
                         };
-                        if self.agents[index].offer_question(request, &self.l) {
-                            let agent = &self.agents[index];
-                            let waits =
-                                agent
-                                    .pending_question
-                                    .as_ref()
-                                    .map(|pending| Waiting::Question {
-                                        agent: agent.key.clone(),
-                                        id: remote_question_id(&pending.request),
-                                    });
-                            self.notify_ask(index, self.l.t("notify_question"), waits);
-                        }
+                        self.agents[index].offer_question(request, &self.l);
                         continue;
                     }
                     UiEvent::OutsideFile {
@@ -16786,10 +16658,7 @@ impl TanacodeApp {
                     }
                     other => other,
                 };
-                let ask = match &event {
-                    UiEvent::Elicitation(_) => Some(self.l.t("notify_question")),
-                    _ => None,
-                };
+                let asks = matches!(event, UiEvent::Elicitation(_));
                 let ended = match &event {
                     UiEvent::Finished => Some(true),
                     UiEvent::Failed(_) => Some(false),
@@ -16803,7 +16672,7 @@ impl TanacodeApp {
                 {
                     requeued.images = requeued_images;
                 }
-                if let Some(body) = ask {
+                if asks {
                     let agent = &self.agents[index];
                     let message = agent
                         .pending_elicitation
@@ -16820,21 +16689,22 @@ impl TanacodeApp {
                                 agent: agent.key.clone(),
                                 id: phone_asks::elicitation_id(&pending.request),
                             });
-                    let card = waits.clone().and_then(|waits| {
+                    let card = waits.and_then(|waits| {
                         self.post_card(index, origin, &text, Asked::Open(waits))
                             .map(|(card, _)| card)
                     });
-                    if card.is_none() {
-                        self.notify_ask(index, body, waits);
-                    }
                     self.agents[index].elicitation_post = card;
                 }
-                if let Some(finished) = ended {
-                    self.turn_ended(index, finished, store::now_secs());
+                if ended == Some(false) {
+                    let at = store::now_secs();
+                    let limit = self.agents[index].limit_resume.take();
+                    self.fail_in_thread(index, limit.unwrap_or(channel::WorkEnd::Failed { at }));
                 }
                 let agent = &mut self.agents[index];
                 if was_busy && !agent.busy {
                     files_changed = true;
+                    // 届いたと知らせる前に終わったので、順番待ちに戻す。
+                    agent.take_back_handing();
                     // チャンネルの作業の結果はスレッドに出るので、会話を読む必要があるのは、1 対 1 の作業と失敗だけ。
                     agent.unread = visible != Some(index)
                         && (agent.unread
@@ -19104,8 +18974,8 @@ impl TanacodeApp {
         let paint_stamp = |ui: &Ui, rect: Rect, stamp: &Stamp| self.paint_stamp(ui, rect, stamp);
         let avatar = |ui: &Ui, rect: Rect, member: &Member| self.paint_avatar(ui, rect, member);
         let name_of = |member: &Member| self.member_name(member);
-        let post_image = |ui: &Ui, name: &str| self.post_image(ui, name);
-        let attached = |name: &str| self.attached(name);
+        let post_image = |ui: &Ui, item: &Attached| self.post_image(ui, item);
+        let attached = |item: &Attached| self.shown(item);
         let card = |ui: &mut Ui, post: &Post| self.card_view(ui, post);
         let master = self.channels[index].master.clone();
         let tag = |member: &Member| self.author_tag(member, &master);
@@ -19147,6 +19017,8 @@ impl TanacodeApp {
         let mut open_add = false;
         let mut top_bottom = None;
         let mut post_scrolled = false;
+        // 動かし終えたか。終えるまでは、描くたびに狙い直す（途中で行の高さが変わっても、目的の投稿に着く）。
+        let mut arrived = true;
         let mut rows_settled = true;
         // 窓より前の空け場所が見えたか・見えている一番上の投稿・合わせ直す投稿を描いたか。
         let mut spacer_seen = false;
@@ -19211,6 +19083,7 @@ impl TanacodeApp {
                     .id_salt(("channel_posts", &channel.id))
                     .auto_shrink(false)
                     .stick_to_bottom(latest.sticks());
+                let area = latest.placed(area);
                 #[cfg(test)]
                 let area = match scroll_to {
                     Some(offset) => area.vertical_scroll_offset(offset),
@@ -19449,12 +19322,12 @@ impl TanacodeApp {
                                         // 線を描けたときだけ、一番下ではなく線の所を出す
                                         // （下に付いて追いかけるのをやめる）。
                                         latest.release(ui);
-                                        ui.scroll_to_rect(line_rect, Some(Align::TOP));
+                                        latest.aim(ui, line_rect, Align::TOP);
                                     }
                                     if target {
                                         // 受信箱から押した投稿まで送り、そこに留まる。
                                         latest.park(ui);
-                                        ui.scroll_to_rect(rect, Some(Align::Center));
+                                        latest.aim(ui, rect, Align::Center);
                                         post_scrolled = true;
                                     }
                                 }
@@ -19468,6 +19341,7 @@ impl TanacodeApp {
                     latest.scroll_if_asked(ui);
                 });
                 let count = channel_latest_count(channel);
+                arrived = latest.arrived(ui, &output);
                 let shown = latest.show(ui, &output, count, |n| jump_to_latest_label(&self.l, n));
                 // 合わせる投稿をまだ描けていない（窓を広げて待っている）間は、一番下に見えても一番下としない
                 // （既読を進めない。戻る先へ合わせる前の、仮の位置なので）。
@@ -19546,11 +19420,12 @@ impl TanacodeApp {
         }
         // 送る先の上の行の高さを測り終えるまでは、次のフレームでも送り直す（見積もりの高さが測った高さに
         // 置き換わると、送る先の位置が動くため）。
-        if post_scrolled && rows_settled {
+        if post_scrolled && rows_settled && arrived {
             self.flash = self.scroll_to_post.take().map(|post| (post, now));
         }
         if scroll_line
             && rows_settled
+            && arrived
             && let Some(line) = &mut self.top_line
         {
             line.scroll = false;
@@ -19675,8 +19550,8 @@ impl TanacodeApp {
         let paint_stamp = |ui: &Ui, rect: Rect, stamp: &Stamp| self.paint_stamp(ui, rect, stamp);
         let avatar = |ui: &Ui, rect: Rect, member: &Member| self.paint_avatar(ui, rect, member);
         let name_of = |member: &Member| self.member_name(member);
-        let post_image = |ui: &Ui, name: &str| self.post_image(ui, name);
-        let attached = |name: &str| self.attached(name);
+        let post_image = |ui: &Ui, item: &Attached| self.post_image(ui, item);
+        let attached = |item: &Attached| self.shown(item);
         let card = |ui: &mut Ui, post: &Post| self.card_view(ui, post);
         let master = self.channels[index].master.clone();
         let tag = |member: &Member| self.author_tag(member, &master);
@@ -19717,6 +19592,8 @@ impl TanacodeApp {
         };
         let mut thread_bottom = None;
         let mut post_scrolled = false;
+        // 動かし終えたか。終えるまでは、描くたびに狙い直す（途中で行の高さが変わっても、目的の投稿に着く）。
+        let mut arrived = true;
         let mut root_scrolled = false;
         let mut rows_settled = true;
         let line_label = self.l.t("unread_line");
@@ -19729,7 +19606,8 @@ impl TanacodeApp {
                 if own_post {
                     latest.unpark(ui);
                 }
-                let output = egui::ScrollArea::vertical()
+                let output = latest
+                    .placed(egui::ScrollArea::vertical())
                     .id_salt(("thread_posts", root))
                     .auto_shrink(false)
                     .stick_to_bottom(latest.sticks())
@@ -19757,7 +19635,7 @@ impl TanacodeApp {
                                     if self.scroll_to_root {
                                         latest.park(ui);
                                         let rect = posted_rect(ui, top);
-                                        ui.scroll_to_rect(rect, Some(Align::TOP));
+                                        latest.aim(ui, rect, Align::TOP);
                                         root_scrolled = true;
                                     }
                                 }
@@ -19840,11 +19718,11 @@ impl TanacodeApp {
                                         {
                                             // 線を描けたときだけ、線の所を出す。
                                             latest.release(ui);
-                                            ui.scroll_to_rect(line_rect, Some(Align::TOP));
+                                            latest.aim(ui, line_rect, Align::TOP);
                                         }
                                         if target {
                                             latest.park(ui);
-                                            ui.scroll_to_rect(rect, Some(Align::Center));
+                                            latest.aim(ui, rect, Align::Center);
                                             post_scrolled = true;
                                         }
                                     }
@@ -19855,6 +19733,7 @@ impl TanacodeApp {
                             });
                         latest.scroll_if_asked(ui);
                     });
+                arrived = latest.arrived(ui, &output);
                 let shown = latest.show(ui, &output, latest_count(channel.replies(root)), |n| {
                     jump_to_latest_label(&self.l, n)
                 });
@@ -19868,16 +19747,17 @@ impl TanacodeApp {
             self.read_bottom.thread = thread_bottom;
         }
         // 測り終えるまでは送り直す（`channel_view` と同じ）。
-        if post_scrolled && rows_settled {
+        if post_scrolled && rows_settled && arrived {
             self.flash = self.scroll_to_post.take().map(|post| (post, now));
         }
         if scroll_line
             && rows_settled
+            && arrived
             && let Some(line) = &mut self.thread_line
         {
             line.scroll = false;
         }
-        if root_scrolled {
+        if root_scrolled && arrived {
             self.scroll_to_root = false;
             self.flash = Some((root.to_owned(), now));
         }
@@ -20780,6 +20660,21 @@ impl TanacodeApp {
                     (Icon::Globe, all.replace("{host}", host))
                 }
                 Remembered::Skill(name) => (Icon::Unlock, format!("/{name}")),
+                Remembered::CommandKind(kind) => {
+                    let all = self.l.t("session_allowed_kind");
+                    (Icon::Terminal, all.replace("{kind}", kind))
+                }
+                Remembered::File(path) => (Icon::File, path.clone()),
+                Remembered::Delegate(name) | Remembered::Workflow(name) => {
+                    (Icon::Users, name.clone())
+                }
+                Remembered::Terminal => (Icon::Terminal, self.l.t("always_allow_terminal")),
+                Remembered::PostComment => (Icon::Chat, self.l.t("always_allow_post_comment")),
+                Remembered::Site(origin) => {
+                    let all = self.l.t("session_allowed_pages");
+                    (Icon::Globe, all.replace("{host}", origin))
+                }
+                Remembered::Setting(tool) => (Icon::Gear, tool.clone()),
             };
             // コマンドは文字列が完全に同じ物だけを許しているので、全文を出して見分けられるようにする。
             let command = matches!(item, Remembered::Command(_));
@@ -20850,15 +20745,11 @@ impl TanacodeApp {
             return;
         }
         if status != UserStatus::Active {
-            if previous == UserStatus::Active {
-                self.left_at = secs;
-            }
             for agent in &mut self.agents {
                 agent.stepped_out |= agent.busy;
             }
             return;
         }
-        self.notify_requests(self.left_at);
         for index in 0..self.agents.len() {
             if !std::mem::take(&mut self.agents[index].stepped_out) {
                 continue;
@@ -20872,43 +20763,6 @@ impl TanacodeApp {
             } else {
                 self.report_back(index, now);
             }
-        }
-    }
-
-    /// `since`（UNIX 秒）より後に概要の「あなたへの依頼」へエージェントが追加した物を、チャンネルごとに 1 回知らせます。
-    fn notify_requests(&mut self, since: u64) {
-        for index in 0..self.channels.len() {
-            let channel = &self.channels[index];
-            if channel.archived {
-                continue;
-            }
-            let added = crate::channel_memo::cards(&self.memo, &channel.id, false)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|card| {
-                    card.section == crate::channel_memo::Section::ForUser
-                        && !card.checked
-                        && card.author != crate::channel_memo::USER
-                        && card.created_at >= since as i64
-                })
-                .count();
-            if added == 0 {
-                continue;
-            }
-            let from = Member::Agent(channel.master.clone());
-            let place = self.place_of(index, None);
-            let text = self
-                .l
-                .t("status_back_requests")
-                .replace("{count}", &added.to_string());
-            let notice = self.new_notice(
-                index,
-                (None, place),
-                &from,
-                &text,
-                status_ui::NotificationKind::Requests,
-            );
-            self.push_notice(notice);
         }
     }
 
@@ -21086,12 +20940,20 @@ impl TanacodeApp {
             let task = match message.by {
                 By::User => Task::User(self.scheduled.parts(&message.id)),
                 By::Agent => Task::OwnNote,
-                By::UsageLimit | By::Update | By::Resume | By::Background => Task::App,
+                By::UsageLimit | By::Update | By::Resume => Task::Resume,
+                By::Background => Task::App,
             };
+            if task == Task::Resume
+                && let Some(origin) = self.wakeup_origins.get(&message.id)
+            {
+                self.agents[index].starting.work.clone_from(&origin.work);
+            }
             let started = self.start_run(index, item, request, &message.text, task, now);
             match started {
                 Ok(()) => {
                     self.mark_run_quote(index, message.quote.clone());
+                    // 予約した依頼は 1 つの作業として進め、途中では何も届けない。
+                    self.agents[index].steer_place = None;
                     // 始められたので予約から消す（始める前に消すと、始められなかったときに本文を失う）。
                     self.scheduled.remove(&message.id);
                     if matches!(message.by, By::UsageLimit | By::Update | By::Resume) {
@@ -21209,7 +21071,7 @@ impl TanacodeApp {
     }
 
     /// 利用枠の上限で止まった（アダプターが型で知らせた）。設定が入なら、枠が戻る時刻に再開の予約を入れ、
-    /// 会話に「何時に再開するか」の知らせを出します。ターンの終わりの通知の本文にも使います。
+    /// 会話に「何時に再開するか」の知らせを出します。
     /// `now` はいまの時刻（UNIX 秒。テストでは決めた時刻を渡す）。
     fn usage_limit_hit(&mut self, index: usize, hit: &crate::usage_limit::LimitHit, now: u64) {
         let retries = self.agents[index].limit_retries;
@@ -21228,6 +21090,7 @@ impl TanacodeApp {
                 .scheduled
                 .add(&key, &prompt, base, By::UsageLimit, now)
                 .ok()?;
+            self.bind_resume(&message.id, Self::work_origin(&self.agents[index]));
             self.usage_resume_seq += 1;
             self.usage_resume_bases
                 .insert(message.id.clone(), (base, self.usage_resume_seq));
@@ -21241,14 +21104,13 @@ impl TanacodeApp {
         let text = usage_limit_notice(&self.l, at, hit.resets_at, now);
         let agent = &mut self.agents[index];
         agent.items.push(ChatItem::Notice {
-            text: text.clone(),
+            text,
             kind: NoticeKind::UsageLimit,
         });
         agent.limit_resume = Some(channel::WorkEnd::UsageLimit {
             at: now,
             resume_at: at,
         });
-        agent.report = Some(text);
         self.schedule_checked = 0;
     }
 
@@ -21406,8 +21268,20 @@ impl TanacodeApp {
             item,
             prompt,
             title,
+            work,
         } = wake;
-        match self.start_run(index, item, Request::Prompt(prompt), &title, Task::App, now) {
+        // コマンドを始めた作業の続きなら、その作業の元の依頼と、カードを出すスレッドを引き継ぐ。
+        let task = match work {
+            Some(work) => {
+                if let Some(origin) = self.works.origin(&work).cloned() {
+                    self.wakeup_origins.insert(id.to_owned(), origin);
+                }
+                self.agents[index].starting.work = work;
+                Task::Resume
+            }
+            None => Task::App,
+        };
+        match self.start_run(index, item, Request::Prompt(prompt), &title, task, now) {
             Ok(()) => {
                 for message in &left {
                     self.scheduled.remove(message);
@@ -21445,7 +21319,12 @@ impl TanacodeApp {
         let mut items: Vec<Stored> = taken.iter().cloned().map(Stored::News).collect();
         items.extend(left.iter().map(|message| Stored::decode(&message.text)));
         let title = background_news_text(&self.l, &items);
+        let work = left
+            .is_empty()
+            .then(|| self.background.work_of(&taken))
+            .flatten();
         Some(BackgroundWake {
+            work,
             taken,
             left: left.into_iter().map(|message| message.id).collect(),
             item: ChatItem::Mention {
@@ -21474,14 +21353,64 @@ impl TanacodeApp {
         }
     }
 
-    /// 予約 `id` で始めた作業に、予約したときのきっかけの投稿を引き継がせます。
+    /// いまの作業と、そのきっかけの投稿。
+    fn work_origin(agent: &Agent) -> crate::scheduled::Origin {
+        crate::scheduled::Origin {
+            work: agent.work.clone(),
+            post: agent.origin_post.clone().unwrap_or_default(),
+            bundle: agent.origin_bundle.clone(),
+        }
+    }
+
+    /// 再開の予約 `id` が続ける作業を、予約を入れたときに決めます。始まる前に別の作業が動いても変わりません。
+    fn bind_resume(&mut self, id: &str, origin: crate::scheduled::Origin) {
+        self.scheduled
+            .set_origin(crate::scheduled::OriginOf::Message, id, Some(&origin));
+        self.wakeup_origins.insert(id.to_owned(), origin);
+    }
+
+    /// 開いた直後、まだ何も始めないうちに、前回止まった作業を読みます。
+    fn read_stopped_works(&mut self) {
+        for agent in &mut self.agents {
+            if agent.resume_offer {
+                agent.stopped = self
+                    .scheduled
+                    .origin(crate::scheduled::OriginOf::Agent, &agent.key);
+            }
+        }
+        self.note_wakeup_origins();
+    }
+
+    /// いまの作業のきっかけの投稿を保存します（途中で閉じても、続きのカードを同じスレッドに出せるように）。
+    fn save_origin(&mut self, index: usize) {
+        let agent = &self.agents[index];
+        self.works.set_origin(Self::work_origin(agent));
+        // 前回止まった作業を続けるか聞いている間は、もう一度開き直しても続けられるよう、その作業の記録を残す。
+        if agent.resume_offer {
+            return;
+        }
+        self.scheduled.set_origin(
+            crate::scheduled::OriginOf::Agent,
+            &agent.key,
+            Some(&Self::work_origin(agent)),
+        );
+    }
+
+    /// 予約 `id` で始めた作業に、予約したときのきっかけの投稿を引き継がせます。投稿かチャンネルがもう無ければ引き継がず、
+    /// 1 対 1 の作業と同じく会話にカードを出します。
     fn take_wakeup_origin(&mut self, index: usize, id: &str) {
-        let origin = self.wakeup_origins.remove(id);
+        let origin = self.wakeup_origins.remove(id).filter(|origin| {
+            let (channel, post) = &origin.post;
+            self.channels
+                .iter()
+                .any(|held| held.id == *channel && held.root_of(post).is_some())
+        });
         let agent = &mut self.agents[index];
         (agent.origin_post, agent.origin_bundle) = match origin {
             Some(origin) => (Some(origin.post), origin.bundle),
             None => (None, Vec::new()),
         };
+        self.save_origin(index);
     }
 
     /// エージェントが新しく予約した起こしに、そのときのきっかけの投稿を覚えます（予約が変わったときだけ見る）。
@@ -21519,17 +21448,26 @@ impl TanacodeApp {
             if self.wakeup_origins.contains_key(&message.id) {
                 continue;
             }
-            if let Some(origin) = self
-                .agents
-                .iter()
-                .find(|agent| agent.key == message.agent)
-                .and_then(|agent| {
-                    Some(WakeupOrigin {
-                        post: agent.origin_post.clone()?,
-                        bundle: agent.origin_bundle.clone(),
-                    })
-                })
-            {
+            use crate::scheduled::OriginOf;
+            // 前の起動が保存した物を先に見る。止まった作業の続きは、その作業のきっかけを引き継ぐ（予約に書く前に閉じたときも、
+            // 開き直したあとに人が「再開」を押したときも）。
+            let saved = self
+                .scheduled
+                .origin(OriginOf::Message, &message.id)
+                .or_else(|| {
+                    matches!(message.by, By::Update | By::Resume)
+                        .then(|| self.scheduled.origin(OriginOf::Agent, &message.agent))
+                        .flatten()
+                });
+            let running = || {
+                self.agents
+                    .iter()
+                    .find(|agent| agent.key == message.agent)
+                    .map(Self::work_origin)
+            };
+            if let Some(origin) = saved.or_else(running) {
+                self.scheduled
+                    .set_origin(OriginOf::Message, &message.id, Some(&origin));
                 self.wakeup_origins.insert(message.id.clone(), origin);
             }
         }
@@ -21754,13 +21692,17 @@ impl TanacodeApp {
         });
         if !waiting {
             let now = store::now_secs();
-            let _ = self.scheduled.add(
+            let added = self.scheduled.add(
                 &key,
                 &self.l.t("interrupted_resume_prompt"),
                 now + crate::update_wait::RESUME_AFTER_SECS,
                 By::Resume,
                 now,
             );
+            if let Ok(message) = added {
+                let stopped = self.agents[index].stopped.clone().unwrap_or_default();
+                self.bind_resume(&message.id, stopped);
+            }
             self.schedule_checked = 0;
         }
         // 続きは少しあとに始まるので、押したときに一番下へ動かしておく（始まれば、そのまま付いていく）。
@@ -21778,11 +21720,11 @@ impl TanacodeApp {
             tip: String,
             icon: Option<Icon>,
             leaving: bool,
+            handing: bool,
         }
         let queued: Vec<Queued> = self
             .agent()
-            .inbox
-            .iter()
+            .waiting()
             .filter_map(|delivery| {
                 let typed = delivery.typed()?;
                 let text = self.queued_text(delivery);
@@ -21805,6 +21747,7 @@ impl TanacodeApp {
                     tip,
                     icon,
                     leaving: typed.leaving.is_some(),
+                    handing: self.agent().hands_over(&typed.id),
                 })
             })
             .collect();
@@ -21827,7 +21770,8 @@ impl TanacodeApp {
                     id: QueuedButton::Cancel,
                     icon: Icon::Close,
                     label: l.t("update_queue_cancel"),
-                    enabled: true,
+                    // 接続に渡したあとは取り消せない。
+                    enabled: !row.handing,
                     opens_schedule: false,
                     danger: false,
                 }],
@@ -24187,6 +24131,9 @@ impl TanacodeApp {
                 now,
             )
             .ok()?;
+        if let Some(index) = self.agent_index(key) {
+            self.bind_resume(&message.id, Self::work_origin(&self.agents[index]));
+        }
         self.schedule_checked = 0;
         Some(message.id)
     }
@@ -27436,7 +27383,7 @@ impl TanacodeApp {
             card["id"] = json!(remote_permission_id(request));
             card["title"] = json!(l.t(permission_title_key(&request.detail)));
             card["agent"] = json!(request.agent);
-            card["session"] = json!(permission_remember_key(&request.detail).map(|key| l.t(key)));
+            card["session"] = json!(crate::session_scope::label(&request.detail, l));
             card
         });
         let question = agent.pending_question.as_ref().map(|pending| {
@@ -30864,19 +30811,14 @@ impl TanacodeApp {
         }
     }
 
-    /// 通知の設定: OS の通知を出すか、報告の無い完了の通知も出すか。
+    /// 通知の設定: OS の通知とスマホへのプッシュを出すか。
     fn notification_section(&mut self, ui: &mut Ui) {
         ui.add_space(tokens::SP_8);
         section_title(ui, self.l.t("notifications"));
         let mut on = self.settings.notifications;
-        let mut plain = self.settings.plain_notices;
         check(ui, &mut on, self.l.t("notifications_on"));
-        ui.add_enabled_ui(on, |ui| {
-            check(ui, &mut plain, self.l.t("notifications_plain"));
-        });
-        if on != self.settings.notifications || plain != self.settings.plain_notices {
+        if on != self.settings.notifications {
             self.settings.notifications = on;
-            self.settings.plain_notices = plain;
             self.save_settings();
         }
     }
@@ -32473,7 +32415,13 @@ fn post_row_key(
     });
     crate::virtual_rows::key((
         (&post.id, &post.text, post.edited_at, post.deleted_at),
-        (&reactions, &post.images, card, ends, &post.mentions),
+        (
+            &reactions,
+            (&post.images, &post.files),
+            card,
+            ends,
+            &post.mentions,
+        ),
         // 引用の箱の高さは列の幅だけで決まるので、元の投稿の中身は入れない（`quote::quote_box`）。
         (new_day, line, continued, thread, post.quote.is_some()),
         translation,
@@ -32905,7 +32853,8 @@ impl Agent {
             marks: &*item_marks,
             times: item_times.as_slice(),
         };
-        let output = egui::ScrollArea::vertical()
+        let output = latest
+            .placed(egui::ScrollArea::vertical())
             .id_salt(("conversation", *id))
             .auto_shrink(false)
             .stick_to_bottom(latest.sticks())
@@ -33073,8 +33022,9 @@ impl Agent {
                                 ChatItem::AttachedFiles(names) => {
                                     ui.spacing_mut().item_spacing.y = tokens::SP_8;
                                     for name in names {
+                                        let item = Attached::Stored(name.clone());
                                         if let Some(click) =
-                                            attach::file_card(ui, l, name, &attached(name))
+                                            attach::file_card(ui, l, &item, &attached(name))
                                         {
                                             clicked = Some(ConversationClick::AttachedFile(
                                                 name.clone(),
@@ -33326,7 +33276,7 @@ impl Agent {
     // 人を待つものは 3 つ: 許可のカード（`pending_permission`）・質問（エージェントか MCP サーバーから。
     // `waits_for_question`）・ブラウザでの操作の頼み（`browser_ask`）。それぞれを見るのは下の関数の中で 1 回だけです。
 
-    /// 終わったことを会話の通知と未読で知らせるターンか（1 対 1 で頼まれた作業。チャンネルで始まった作業と、確認への
+    /// 終わったことを会話の未読で知らせるターンか（1 対 1 で頼まれた作業。チャンネルで始まった作業と、確認への
     /// 答え・圧縮は違う）。
     fn ends_for_user(&self) -> bool {
         self.turn == TurnKind::Work && self.origin_post.is_none()
@@ -34102,7 +34052,26 @@ struct NewPost {
     /// スレッドの根の投稿の ID（チャンネル直下なら `None`）。
     parent: Option<String>,
     images: PostImages,
+    /// エージェントが付けたファイルの絶対パス（`Post::files`）。
+    files: Vec<PathBuf>,
     quote: Option<PostQuote>,
+}
+
+/// エージェントが投稿に付けた物。
+struct AgentAttached {
+    /// 内容を保存先にコピーし、メンションした相手のモデルにも見せる画像。
+    images: Vec<crate::attachment::Image>,
+    /// パスだけを持つファイル。
+    files: Vec<PathBuf>,
+}
+
+impl From<Vec<crate::attachment::Image>> for AgentAttached {
+    fn from(images: Vec<crate::attachment::Image>) -> Self {
+        Self {
+            images,
+            files: Vec::new(),
+        }
+    }
 }
 
 /// 投稿に添える画像。
@@ -34425,10 +34394,10 @@ struct PostsView<'a> {
     paint_stamp: &'a dyn Fn(&Ui, Rect, &Stamp),
     avatar: &'a dyn Fn(&Ui, Rect, &Member),
     name_of: &'a dyn Fn(&Member) -> String,
-    /// 投稿に添えた画像（置き場のファイルの名前）の絵（裏で読んでいる・読めないも返す）。
-    post_image: &'a dyn Fn(&Ui, &str) -> conversation::PostImage,
-    /// 投稿に添えた物（置き場のファイルの名前）を、絵で出すかカードで出すかと、カードの中身。
-    attached: &'a dyn Fn(&str) -> attach::Shown,
+    /// 投稿に添えた画像の絵（裏で読んでいる・読めないも返す）。
+    post_image: &'a dyn Fn(&Ui, &Attached) -> conversation::PostImage,
+    /// 投稿に添えた物を、絵で出すかカードで出すかと、カードの中身。
+    attached: &'a dyn Fn(&Attached) -> attach::Shown,
     /// 今の時刻（UNIX 秒）。今日の投稿は時刻だけ、ほかの日は日付も出します。
     now: u64,
     /// 直している投稿の ID。
@@ -34785,6 +34754,8 @@ fn usage_limit_notice(l: &L10n, resume: Option<u64>, resets_at: Option<u64>, now
 
 /// 裏のコマンドの知らせで起こす依頼（`TanacodeApp::background_wake` が組む）。
 struct BackgroundWake {
+    /// 知らせが全部、1 つの作業が始めたコマンドの終わりなら、その作業の ID。
+    work: Option<String>,
     /// この起動の作業から取り出した知らせ（始められなかったら `Background::put_back` で戻す）。
     taken: Vec<crate::background::News>,
     /// まとめて届ける、前の起動が残した知らせ（予約の ID。始められたら消す）。
@@ -34924,8 +34895,6 @@ struct ExportDialog {
 enum NoticeTarget {
     /// チャンネルの ID と、スレッドの根の ID。
     Place(String, Option<String>),
-    /// エージェント（保存用の ID）の会話。
-    Agent(String),
     /// 遠隔操作の設定（接続のタブ）。
     Remote,
 }
@@ -35046,34 +35015,6 @@ fn elicitation_field(
         None if !boolean && !description.is_empty() => widgets::form_help(ui, description),
         None => {}
     }
-}
-
-/// 確認で「このセッションでは聞かない」を出すなら、そのボタンの文言のキー。
-fn permission_remember_key(detail: &PermissionDetail) -> Option<&'static str> {
-    let key = match detail {
-        PermissionDetail::Command { .. } => "allow_session_command",
-        PermissionDetail::McpTool { .. } => "allow_session_mcp_tool",
-        PermissionDetail::McpResource { .. } => "allow_session_mcp_resource",
-        PermissionDetail::WebFetch { .. } => "allow_session_web_fetch",
-        PermissionDetail::Skill { .. } => "allow_session_skill",
-        // ファイルの変更は覚えない（表で通らない書き換えは毎回確かめる）。外の機微な場所を読むのも覚えない。
-        PermissionDetail::Write { .. }
-        | PermissionDetail::Edit { .. }
-        | PermissionDetail::ReadOutside { .. }
-        | PermissionDetail::Delegate { .. }
-        | PermissionDetail::Workflow { .. }
-        | PermissionDetail::McpServer { .. }
-        | PermissionDetail::Terminal { .. }
-        | PermissionDetail::PostComment { .. }
-        | PermissionDetail::Browser { .. }
-        | PermissionDetail::BrowserScript { .. }
-        | PermissionDetail::BrowserUpload { .. }
-        | PermissionDetail::BrowserLeave { .. }
-        | PermissionDetail::Setting { .. }
-        | PermissionDetail::McpSetup { .. }
-        | PermissionDetail::LanguageServer { .. } => return None,
-    };
-    PermissionEngine::can_remember(detail).then_some(key)
 }
 
 /// 「判定に使うモデル」の欄で選んだ物を、どう扱うか。
@@ -35299,12 +35240,9 @@ fn permission_title_key(detail: &PermissionDetail) -> &'static str {
 
 /// マスターか判定役が人に回した（か、答えを使えなかった）ことを、画面の言語の 1 行にします。
 fn master_note_text(note: &crate::master_ask::MasterNote, l: &L10n) -> String {
-    use crate::judge::{DenyLimit, JudgeFailure, JudgeNote};
+    use crate::judge::{JudgeFailure, JudgeNote};
     use crate::master_ask::{Fallback, MasterNote};
     match note {
-        MasterNote::Judge(JudgeNote::AskedHuman { reason }) => {
-            l.t("judge_note_asked_human").replace("{reason}", reason)
-        }
         MasterNote::Judge(JudgeNote::Unreachable { error }) => {
             l.t("judge_note_connection").replace("{error}", error)
         }
@@ -35312,7 +35250,6 @@ fn master_note_text(note: &crate::master_ask::MasterNote, l: &L10n) -> String {
             .t(match failure {
                 JudgeFailure::TimedOut => "judge_note_timed_out",
                 JudgeFailure::Malformed => "judge_note_malformed",
-                JudgeFailure::Unsupported => "judge_note_unsupported",
                 JudgeFailure::NoModel => "judge_note_no_model",
             })
             // 待つ長さの正本は `judge::JUDGE_TIMEOUT`。
@@ -35320,14 +35257,9 @@ fn master_note_text(note: &crate::master_ask::MasterNote, l: &L10n) -> String {
                 "{minutes}",
                 &(crate::judge::JUDGE_TIMEOUT.as_secs() / 60).to_string(),
             ),
-        MasterNote::DenyLimit(limit) => match limit {
-            DenyLimit::Streak => l
-                .t("judge_note_deny_streak")
-                .replace("{count}", &crate::judge::DENY_STREAK_LIMIT.to_string()),
-            DenyLimit::Total => l
-                .t("judge_note_deny_total")
-                .replace("{count}", &crate::judge::DENY_TOTAL_LIMIT.to_string()),
-        },
+        MasterNote::Irreversible(kind) => l
+            .t("irreversible_note")
+            .replace("{kind}", &l.t(kind.label_key())),
         MasterNote::AskedHuman { reason } => {
             l.t("master_note_asked_human").replace("{reason}", reason)
         }
@@ -38081,7 +38013,9 @@ mod tests {
             },
             UiEvent::Permission(PermissionRequest {
                 master_note: None,
-                route: crate::delegation::Route::AskMaster(crate::delegation::Risk::NoWorktree),
+                route: crate::delegation::Route::AskMaster(
+                    crate::delegation::Risk::OutsideWorktree,
+                ),
                 agent: label,
                 description: None,
                 detail: PermissionDetail::Edit {
@@ -41548,12 +41482,11 @@ mod tests {
     }
 
     /// 典型的な依頼 1 件（人 → `@lead` → `@coder` → `@reviewer` → 直しを 1 往復 → `@lead` → 人）を、投稿・メンションの
-    /// 配送・マスターへの確認・ターンの終わりの本物の経路で進めたアプリと、スレッドの根。`reports` なら、エージェントは
-    /// どのターンの終わりにも `report_result` を呼びます。メンバーの確認は、マスターに 4 回届きます。
+    /// 配送・マスターへの確認・ターンの終わりの本物の経路で進めたアプリと、スレッドの根。メンバーの確認は、マスターに
+    /// 4 回届きます。
     pub(super) fn typical_request(
         dir: &std::path::Path,
         is_ja: bool,
-        reports: bool,
         look: impl FnOnce(&mut TanacodeApp, &str),
     ) -> (TanacodeApp, String) {
         const LEAD: usize = 0;
@@ -41587,9 +41520,6 @@ mod tests {
                 assert!(!posted.is_error, "{}", posted.content);
             }
             let tx = app.agents[agent].tx.clone();
-            if reports {
-                tx.send(UiEvent::Report("終えました。".to_owned())).unwrap();
-            }
             tx.send(UiEvent::Finished).unwrap();
             app.handle_events(tick());
         };
@@ -41661,22 +41591,16 @@ mod tests {
     /// 点検（2026-12-25）で数えた場面。以前はスレッドの返信が 10 件、OS の通知とプッシュが 11 件ずつだった。
     #[test]
     fn 典型的な依頼_1_件で_スレッドの返信は_6_件_通知は最後のメンションの_1_件だけ() {
-        for (reports, focused, opened) in [
-            (true, false, false),
-            (false, false, false),
-            (true, false, true),
-            (true, true, false),
-            (true, true, true),
-        ] {
+        for (focused, opened) in [(false, false), (false, true), (true, false), (true, true)] {
             let dir = workspace();
-            let (mut app, root) = typical_request(dir.path(), true, reports, |app, root| {
+            let (mut app, root) = typical_request(dir.path(), true, |app, root| {
                 app.window_focused = focused;
                 app.select_channel(0);
                 if opened {
                     app.open_thread(root.to_owned());
                 }
             });
-            let case = format!("reports={reports} focused={focused} opened={opened}");
+            let case = format!("focused={focused} opened={opened}");
             assert_eq!(app.channels[0].top_level().count(), 1, "{case}");
             assert_eq!(app.channels[0].replies(&root).count(), 6, "{case}");
             let counts = app.channels[0].counts();
@@ -41761,18 +41685,7 @@ mod tests {
         app.select_channel(0);
         app.open_thread(root.clone());
         let at = (app.channels[0].id.clone(), root);
-        let ends = [
-            channel::WorkEnd::Failed { at: 1 },
-            channel::WorkEnd::UsageLimit {
-                at: 1,
-                resume_at: None,
-            },
-        ];
         let notify = |app: &mut TanacodeApp| {
-            for end in ends {
-                app.agents[1].origin_post = Some(at.clone());
-                assert!(app.fail_in_thread(1, end));
-            }
             app.post_card(
                 1,
                 Some(at.clone()),
@@ -41785,109 +41698,129 @@ mod tests {
         assert!(app.notices.is_empty() && app.os_notices.is_empty());
         app.focus_changed(false);
         notify(&mut app);
-        assert_eq!((app.notices.len(), app.os_notices.len()), (3, 3));
-        assert_eq!(app.push_notices.len(), 3);
+        assert_eq!((app.notices.len(), app.os_notices.len()), (1, 1));
+        assert_eq!(app.push_notices.len(), 1);
         app.focus_changed(true);
         assert!(app.notices.is_empty());
     }
 
+    /// 右下・Mac・スマホ・トーストのどれにも出していない。
+    fn assert_silent(app: &TanacodeApp, case: &str) {
+        assert!(app.notices.is_empty(), "{case}");
+        assert_eq!(app.os_notices, [], "{case}");
+        assert!(app.push_notices.is_empty(), "{case}");
+        assert!(app.toasts.texts().is_empty(), "{case}");
+        assert!(!app.attention, "{case}");
+    }
+
     #[test]
-    fn mcp_のログインやキーを待って終えたターンは知らせ_先に知らせた待ちだけを重ねない() {
-        for in_channel in [false, true] {
-            for wait in [
-                UiEvent::McpLogin("github".to_owned()),
-                UiEvent::McpSecret {
-                    server: "github".to_owned(),
-                    names: vec!["KEY".to_owned()],
+    fn 一対一の会話の完了と確認待ちと質問とエラーは通知せず_会話を未読にする() {
+        let permission = || {
+            UiEvent::Permission(PermissionRequest {
+                agent: "a".to_owned(),
+                description: None,
+                detail: PermissionDetail::Command {
+                    command: "git push".to_owned(),
+                    timeout_secs: 60,
+                    background: false,
                 },
+                route: crate::delegation::Route::AskMaster(
+                    crate::delegation::Risk::OutsideWorktree,
+                ),
+                skill_call: None,
+                master_note: None,
+                answer: oneshot::channel().0,
+            })
+        };
+        let question = || {
+            UiEvent::Question(question::QuestionRequest {
+                master_note: None,
+                agent: "a".to_owned(),
+                questions: vec![question::Question {
+                    question: "どちら".to_owned(),
+                    header: String::new(),
+                    multi_select: false,
+                    options: Vec::new(),
+                }],
+                answer: oneshot::channel().0,
+            })
+        };
+        let secret = || UiEvent::McpSecret {
+            server: "github".to_owned(),
+            names: vec!["KEY".to_owned()],
+        };
+        let failed = || UiEvent::Failed("x".to_owned());
+        for focused in [true, false] {
+            for (name, events, waits) in [
+                ("完了", vec![UiEvent::Finished], false),
+                ("確認待ち", vec![permission(), UiEvent::Finished], true),
+                ("質問", vec![question(), UiEvent::Finished], true),
+                ("キー", vec![secret(), UiEvent::Finished], true),
+                ("エラー", vec![failed()], false),
             ] {
+                let case = format!("{name} focused={focused}");
                 let dir = workspace();
                 let mut app = empty_app(true, dir.path());
-                channel_request(&mut app, "つないで");
-                if !in_channel {
-                    app.agents[1].origin_post = None;
+                channel_request(&mut app, "調べて");
+                // 1 対 1 で依頼した作業にする。
+                app.agents[1].origin_post = None;
+                app.agents[1].waiting_post = None;
+                app.select_agent(0);
+                app.toasts = Toasts::default();
+                app.attention = false;
+                app.window_focused = focused;
+                for event in events {
+                    app.agents[1].tx.send(event).unwrap();
                 }
-                app.window_focused = false;
-                let tx = app.agents[1].tx.clone();
-                tx.send(wait).unwrap();
-                tx.send(UiEvent::Finished).unwrap();
                 app.handle_events(1.0);
-                assert_eq!(app.os_notices.len(), 1, "in_channel={in_channel}");
-                assert_eq!(app.push_notices.len(), 1);
+                assert!(!app.agents[1].busy, "{case}");
+                assert_silent(&app, &case);
+                assert!(app.agents[1].unread, "{case}");
+                assert_eq!(app.agents[1].waits_for_human(), waits, "{case}");
             }
         }
-        // 質問のカードを出して終えたターンは、質問の通知だけ。
-        let dir = workspace();
-        let mut app = empty_app(true, dir.path());
-        channel_request(&mut app, "聞いて");
-        app.agents[1].origin_post = None;
-        app.window_focused = false;
-        let (answer, _answered) = oneshot::channel();
-        let tx = app.agents[1].tx.clone();
-        tx.send(UiEvent::Question(question::QuestionRequest {
-            master_note: None,
-            agent: "a".to_owned(),
-            questions: vec![question::Question {
-                question: "どちら".to_owned(),
-                header: String::new(),
-                multi_select: false,
-                options: Vec::new(),
-            }],
-            answer,
-        }))
-        .unwrap();
-        tx.send(UiEvent::Finished).unwrap();
-        app.handle_events(1.0);
-        let bodies: Vec<&str> = app
-            .os_notices
-            .iter()
-            .map(|(_, body)| body.as_str())
-            .collect();
-        assert_eq!(bodies, [app.l.t("notify_question")]);
     }
 
     #[test]
-    fn ログイン待ちのカードが消えていれば_チャンネルの作業の終わりに知らせない() {
-        let dir = workspace();
-        let mut app = empty_app(true, dir.path());
-        channel_request(&mut app, "つないで");
-        app.window_focused = false;
-        let tx = app.agents[1].tx.clone();
-        tx.send(UiEvent::McpLogin("github".to_owned())).unwrap();
-        app.handle_events(1.0);
-        app.agents[1].login_cards.clear();
-        tx.send(UiEvent::Finished).unwrap();
-        app.handle_events(2.0);
-        assert_eq!(app.os_notices, []);
-    }
-
-    #[test]
-    fn 人にメンションして終えたら_ログイン待ちを重ねて知らせない() {
-        let dir = workspace();
-        let mut app = empty_app(true, dir.path());
-        let root = channel_request(&mut app, "つないで");
-        app.window_focused = false;
-        let channel = app.channels[0].name.clone();
-        let text = format!("@{} ログインしてください", app.user_name());
-        let posted = app.agent_post(1, &channel, Some(root), text, Vec::new(), 1.0);
-        assert!(!posted.is_error, "{}", posted.content);
-        // カードが残ったまま終わる。
-        app.agents[1].login_cards.push("github".to_owned());
-        app.agents[1].asked_login = true;
-        app.turn_ended(1, true, 2);
-        assert_eq!(app.os_notices.len(), 1, "{:?}", app.os_notices);
-        assert!(app.os_notices[0].1.contains("ログインしてください"));
-        // 次のターンでメンションしなければ知らせる。
-        app.agents[1].tx.send(UiEvent::Finished).unwrap();
-        app.handle_events(3.0);
-        let again = format!("@{} もう一度", app.agents[1].name);
-        app.publish(0, Member::User, again, None, 4.0);
-        app.agents[1].login_cards = vec!["github".to_owned()];
-        app.agents[1].asked_login = true;
-        app.os_notices.clear();
-        app.turn_ended(1, true, 5);
-        assert_eq!(app.os_notices.len(), 1, "{:?}", app.os_notices);
-        assert!(app.os_notices[0].1.contains("github"));
+    fn チャンネルの投稿は_人へのメンションが付いたときだけ通知する() {
+        for (mention, card) in [(true, false), (false, false), (true, true)] {
+            let dir = workspace();
+            let mut app = empty_app(true, dir.path());
+            let root = channel_request(&mut app, "直して");
+            app.select_agent(0);
+            app.toasts = Toasts::default();
+            app.attention = false;
+            app.window_focused = false;
+            if card {
+                let origin = app.agents[1].origin_post.clone();
+                let waits = Asked::Open(Waiting::Card(String::new()));
+                app.post_card(1, origin, "確認してください", waits).unwrap();
+            } else {
+                let to = if mention {
+                    format!("@{} ", app.user_name())
+                } else {
+                    String::new()
+                };
+                let channel = app.channels[0].name.clone();
+                let text = format!("{to}直しました");
+                let posted = app.agent_post(1, &channel, Some(root), text, Vec::new(), 1.0);
+                assert!(!posted.is_error, "{}", posted.content);
+            }
+            app.agents[1].tx.send(UiEvent::Finished).unwrap();
+            app.handle_events(2.0);
+            let case = format!("mention={mention} card={card}");
+            if mention {
+                let counts = (
+                    app.notices.len(),
+                    app.os_notices.len(),
+                    app.push_notices.len(),
+                );
+                assert_eq!(counts, (1, 1, 1), "{case}");
+                assert!(app.attention, "{case}");
+            } else {
+                assert_silent(&app, &case);
+            }
+        }
     }
 
     #[test]
@@ -41938,7 +41871,7 @@ mod tests {
                 background: false,
             },
             answer,
-            route: crate::delegation::Route::AskMaster(crate::delegation::Risk::NoWorktree),
+            route: crate::delegation::Route::AskMaster(crate::delegation::Risk::OutsideWorktree),
         };
         app.agents[1].tx.send(UiEvent::Permission(request)).unwrap();
         app.handle_events(1.0);
@@ -41959,15 +41892,19 @@ mod tests {
     }
 
     #[test]
-    fn チャンネルで頼んだ作業の失敗は_投稿の下に残り_取り込み中でも右下に出る() {
-        for status in [UserStatus::Active, UserStatus::Busy] {
+    fn チャンネルで頼んだ作業の失敗と利用枠の上限は_投稿の下に残し_通知しない() {
+        let limit = channel::WorkEnd::UsageLimit {
+            at: 1,
+            resume_at: None,
+        };
+        for limit in [None, Some(limit)] {
             let dir = workspace();
             let data = tempfile::tempdir().unwrap();
             let mut app = open_store(dir.path(), data.path());
             let root = channel_request(&mut app, "直して");
             app.select_agent(0);
             app.window_focused = false;
-            app.set_status(status, None, 0.0);
+            app.agents[1].limit_resume = limit;
             // 途中経過を投稿したあとで失敗しても残す。
             let channel = app.channels[0].name.clone();
             let thread = Some(root.clone());
@@ -41976,19 +41913,14 @@ mod tests {
             app.agents[1].tx.send(failed).unwrap();
             app.handle_events(2.0);
             let post = app.channels[0].find(&root).unwrap().clone();
-            assert!(matches!(
-                post.quiet[..],
-                [channel::EndMark {
-                    end: channel::WorkEnd::Failed { .. },
-                    ..
-                }]
-            ));
-            assert_eq!(app.notices.len(), 1);
-            assert_eq!(app.notices[0].kind, status_ui::NotificationKind::Failed);
-            assert_eq!(app.notices[0].root.as_deref(), Some(root.as_str()));
-            let sent = usize::from(status == UserStatus::Active);
-            assert_eq!(app.os_notices.len(), sent);
-            assert_eq!(app.push_notices.len(), sent);
+            assert_eq!(post.quiet.len(), 1);
+            match limit {
+                Some(limit) => assert_eq!(post.quiet[0].end, limit),
+                None => assert!(matches!(post.quiet[0].end, channel::WorkEnd::Failed { .. })),
+            }
+            assert!(app.notices.is_empty());
+            assert_eq!(app.os_notices, []);
+            assert!(app.push_notices.is_empty());
             assert!(app.agents[1].unread);
             // 開き直しても残る。
             app.save_channel(0);
@@ -42418,13 +42350,13 @@ mod tests {
     }
 
     #[test]
-    fn アクティブに戻ると_概要の依頼が増えたチャンネルを_1_回だけ知らせる() {
+    fn アクティブに戻っても_概要の依頼が増えたことは通知しない() {
         let dir = workspace();
         let mut app = empty_app(true, dir.path());
         app.invite_new_agent(0, None, None);
         app.set_status(UserStatus::Away, None, 0.0);
         app.agents[1].stepped_out = true;
-        // 増えていなければ何も知らせず、チャンネルのエージェントに報告もさせない。
+        // チャンネルのエージェントには報告させない。
         app.set_status(UserStatus::Active, None, 1.0);
         assert!(app.notices.is_empty() && !app.agents[1].busy);
         app.set_status(UserStatus::Away, None, 2.0);
@@ -42436,16 +42368,9 @@ mod tests {
             &serde_json::json!({"section": "for_user", "cards": [{"title": "本番の鍵を入れる"}]}),
         );
         assert!(!added.is_error, "{}", added.content);
+        app.toasts = Toasts::default();
         app.set_status(UserStatus::Active, None, 3.0);
-        assert_eq!(app.notices.len(), 1);
-        assert_eq!(app.notices[0].kind, status_ui::NotificationKind::Requests);
-        assert_eq!(
-            app.notices[0].text,
-            "「あなたへの依頼」に 1 件追加されました"
-        );
-        app.open_notice(0);
-        assert_eq!(app.view, View::Channel(0));
-        assert_eq!(app.tab, WorkbenchTab::Overview);
+        assert_silent(&app, "概要の依頼");
     }
 
     #[test]
@@ -42461,7 +42386,9 @@ mod tests {
                 let (answer, _answered) = oneshot::channel();
                 PermissionRequest {
                     master_note: None,
-                    route: crate::delegation::Route::AskMaster(crate::delegation::Risk::NoWorktree),
+                    route: crate::delegation::Route::AskMaster(
+                        crate::delegation::Risk::OutsideWorktree,
+                    ),
                     agent: "Ollama".to_owned(),
                     description: None,
                     detail: PermissionDetail::Command {
@@ -42521,7 +42448,9 @@ mod tests {
             let (answer, _answered) = oneshot::channel();
             PermissionRequest {
                 master_note: None,
-                route: crate::delegation::Route::AskMaster(crate::delegation::Risk::NoWorktree),
+                route: crate::delegation::Route::AskMaster(
+                    crate::delegation::Risk::OutsideWorktree,
+                ),
                 agent: "Ollama".to_owned(),
                 description: None,
                 detail: PermissionDetail::McpServer {
@@ -42723,7 +42652,9 @@ mod tests {
             .tx
             .send(UiEvent::Permission(PermissionRequest {
                 master_note: None,
-                route: crate::delegation::Route::AskMaster(crate::delegation::Risk::NoWorktree),
+                route: crate::delegation::Route::AskMaster(
+                    crate::delegation::Risk::OutsideWorktree,
+                ),
                 agent: ProviderKind::Compatible.label().to_owned(),
                 description: None,
                 detail: PermissionDetail::Command {
@@ -42759,7 +42690,9 @@ mod tests {
             .tx
             .send(UiEvent::Permission(PermissionRequest {
                 master_note: None,
-                route: crate::delegation::Route::AskMaster(crate::delegation::Risk::NoWorktree),
+                route: crate::delegation::Route::AskMaster(
+                    crate::delegation::Risk::OutsideWorktree,
+                ),
                 agent: ProviderKind::Compatible.label().to_owned(),
                 description: None,
                 detail: PermissionDetail::Command {
@@ -42944,7 +42877,9 @@ mod tests {
             .tx
             .send(UiEvent::Permission(PermissionRequest {
                 master_note: None,
-                route: crate::delegation::Route::AskMaster(crate::delegation::Risk::NoWorktree),
+                route: crate::delegation::Route::AskMaster(
+                    crate::delegation::Risk::OutsideWorktree,
+                ),
                 agent: ProviderKind::Compatible.label().to_owned(),
                 description: None,
                 detail: PermissionDetail::Command {
@@ -42959,6 +42894,115 @@ mod tests {
         app.handle_events(3.0);
         assert!(app.agents[0].pending_permission.is_some());
         assert_eq!(app.channels[0].posts.len(), posts);
+    }
+
+    #[test]
+    fn 開き直して再開したチャンネルの作業は_確認のカードを同じスレッドに出す() {
+        #[derive(Debug, PartialEq)]
+        enum Case {
+            Resume,
+            Update,
+            /// 再開を押す前に、別の作業が始まり、もう一度閉じた。
+            Between,
+            /// きっかけの投稿がもう無い。
+            Gone,
+            /// きっかけを保存しない以前のバージョンのデータ。
+            Old,
+        }
+        for case in [
+            Case::Resume,
+            Case::Update,
+            Case::Between,
+            Case::Gone,
+            Case::Old,
+        ] {
+            let dir = workspace();
+            let data = tempfile::tempdir().unwrap();
+            let mut app = open_store(dir.path(), data.path());
+            let root = channel_request(&mut app, "公開して");
+            let key = app.agents[1].key.clone();
+            let secs = store::now_secs();
+            if case == Case::Update {
+                // 区切りで止めて予約を入れた直後に閉じた。
+                app.scheduled
+                    .add(&key, "続き", secs + 1, By::Update, secs)
+                    .unwrap();
+            }
+            if case == Case::Gone {
+                let mut origin = app
+                    .scheduled
+                    .origin(crate::scheduled::OriginOf::Agent, &key)
+                    .unwrap();
+                origin.post.1 = "p-none".to_owned();
+                app.scheduled
+                    .set_origin(crate::scheduled::OriginOf::Agent, &key, Some(&origin));
+            }
+            app.flush_posts(&[0]);
+            drop(app);
+            if case == Case::Old {
+                rusqlite::Connection::open(db::path_in(data.path()))
+                    .unwrap()
+                    .execute_batch("DROP TABLE scheduled_origins; DROP TABLE agent_origins;")
+                    .unwrap();
+            }
+
+            let mut app = open_store(dir.path(), data.path());
+            let index = app.agent_index(&key).unwrap();
+            assert_eq!(app.agents[index].origin_post, None);
+            if case == Case::Between {
+                let waiting = crate::steer::tests::typed("あとで");
+                app.agents[index].inbox.push_back(waiting);
+                app.start_run(
+                    index,
+                    ChatItem::User("別の件".to_owned()),
+                    Request::Prompt("別の件".to_owned()),
+                    "別の件",
+                    Task::User(UserText::own("別の件")),
+                    0.5,
+                )
+                .unwrap();
+                drop(app);
+                app = open_store(dir.path(), data.path());
+            }
+            if case != Case::Update {
+                app.resume_interrupted(index);
+            }
+            // ほかの予約の見回りが先にあっても、きっかけは変わらない。
+            app.schedule_checked = 0;
+            app.schedule_tick(1.0);
+            app.scheduled.tick(store::now_secs() + 5);
+            app.schedule_checked = 0;
+            app.schedule_tick(2.0);
+            assert!(app.agents[index].busy, "{case:?}");
+            let (answer, _answered) = oneshot::channel();
+            app.agents[index]
+                .tx
+                .send(UiEvent::Permission(PermissionRequest {
+                    master_note: None,
+                    route: crate::delegation::Route::AskMaster(
+                        crate::delegation::Risk::OutsideWorktree,
+                    ),
+                    agent: "a".to_owned(),
+                    description: None,
+                    detail: PermissionDetail::Command {
+                        command: "git push".to_owned(),
+                        timeout_secs: 60,
+                        background: false,
+                    },
+                    skill_call: None,
+                    answer,
+                }))
+                .unwrap();
+            app.handle_events(3.0);
+            let threads = matches!(case, Case::Resume | Case::Update | Case::Between);
+            let cards = |app: &TanacodeApp| {
+                let waiting = |post: &&Post| post.card.as_ref().is_some_and(|card| card.waiting());
+                app.channels[0].replies(&root).filter(waiting).count()
+            };
+            assert_eq!(cards(&app), usize::from(threads), "{case:?}");
+            let talks = app.agents[index].pending_permission.is_some();
+            assert_eq!(talks, !threads, "{case:?}");
+        }
     }
 
     #[test]
@@ -43000,7 +43044,9 @@ mod tests {
             .tx
             .send(UiEvent::Permission(PermissionRequest {
                 master_note: None,
-                route: crate::delegation::Route::AskMaster(crate::delegation::Risk::NoWorktree),
+                route: crate::delegation::Route::AskMaster(
+                    crate::delegation::Risk::OutsideWorktree,
+                ),
                 agent: "Claude Code".to_owned(),
                 description: None,
                 detail: PermissionDetail::Command {
@@ -43218,7 +43264,9 @@ mod tests {
                     timeout_secs: 60,
                     background: false,
                 },
-                route: crate::delegation::Route::AskMaster(crate::delegation::Risk::NoWorktree),
+                route: crate::delegation::Route::AskMaster(
+                    crate::delegation::Risk::OutsideWorktree,
+                ),
                 skill_call: None,
                 master_note: None,
                 answer,
@@ -43295,7 +43343,9 @@ mod tests {
                         timeout_secs: 60,
                         background: false,
                     },
-                    route: crate::delegation::Route::AskMaster(crate::delegation::Risk::NoWorktree),
+                    route: crate::delegation::Route::AskMaster(
+                        crate::delegation::Risk::OutsideWorktree,
+                    ),
                     skill_call: None,
                     master_note: None,
                     answer,
@@ -43401,7 +43451,9 @@ mod tests {
             .tx
             .send(UiEvent::Permission(PermissionRequest {
                 master_note: None,
-                route: crate::delegation::Route::AskMaster(crate::delegation::Risk::NoWorktree),
+                route: crate::delegation::Route::AskMaster(
+                    crate::delegation::Risk::OutsideWorktree,
+                ),
                 agent: ProviderKind::Compatible.label().to_owned(),
                 description: None,
                 detail: PermissionDetail::Command {
@@ -44660,13 +44712,12 @@ mod tests {
                 ..
             })
         ));
-        // 会話の知らせとターンの終わりの通知の本文は、再開の時刻の文。
+        // 会話の知らせは、再開の時刻の文。
         let expected = usage_limit_notice(&app.l, Some(waiting[0].at), Some(resets), now);
         assert!(matches!(
             app.agent().items.last(),
             Some(ChatItem::Notice { text, .. }) if *text == expected
         ));
-        assert_eq!(app.agent().report.as_deref(), Some(expected.as_str()));
         // 左の一覧の印（時計と時刻）。
         assert_eq!(app.usage_resume_times().get(&key), Some(&waiting[0].at));
         // 続けて当たっても、予約は 1 つだけ。
@@ -51736,9 +51787,11 @@ mod tests {
         // まだ時刻が来ていない
         app.saved_tick(now);
         assert!(app.notices.is_empty());
-        // 時刻が来た: 1 回だけ知らせる
+        // 時刻が来た: 1 回だけ、Mac とスマホにも知らせる
+        app.window_focused = false;
         app.saved_tick(now + 60);
         assert_eq!(app.notices.len(), 1);
+        assert_eq!((app.os_notices.len(), app.push_notices.len()), (1, 1));
         assert_eq!(app.notices[0].kind, status_ui::NotificationKind::Reminder);
         assert_eq!(app.notices[0].post.as_deref(), Some(post.as_str()));
         app.saved_tick(now + 120);
@@ -54709,6 +54762,441 @@ mod tests {
         );
     }
 
+    /// エージェントが `files` を付けて投稿する。投稿の ID を返す。
+    fn post_with_files(app: &mut TanacodeApp, text: &str, files: &[PathBuf]) -> String {
+        let attached = AgentAttached {
+            images: Vec::new(),
+            files: files.to_vec(),
+        };
+        let result =
+            app.agent_post_quoting(0, "general", (None, None), text.to_owned(), attached, 0.0);
+        assert!(!result.is_error, "{}", result.content);
+        let count = format!("ファイル {} 件を添付しました", files.len());
+        assert!(result.content.contains(&count), "{}", result.content);
+        app.channels[0].posts.last().unwrap().id.clone()
+    }
+
+    #[test]
+    fn エージェントが投稿に付けたファイルは_パスだけを保存して相手に伝え_投稿を消しても元を残す() {
+        let dir = workspace();
+        let data = tempfile::tempdir().unwrap();
+        let mut app = open_store(dir.path(), data.path());
+        app.invite_new_agent(0, None, None);
+        app.agents[1].busy = true;
+        let (author, target) = (app.agents[0].key.clone(), app.agents[1].name.clone());
+        let video = dir.path().join("画面.mp4");
+        std::fs::write(&video, b"\0\0\0\x18ftypmp42secret").unwrap();
+        let line = serde_json::json!({ "path": video.to_string_lossy() }).to_string();
+        let id = post_with_files(
+            &mut app,
+            &format!("@{target} 見てください"),
+            std::slice::from_ref(&video),
+        );
+        // メンションした相手にはパスだけを伝える。
+        let delivery = app.agents[1].inbox.back().unwrap().clone();
+        assert!(delivery.prompt.contains(&line), "{}", delivery.prompt);
+        assert!(!delivery.prompt.contains("secret"));
+        assert!(delivery.images.is_empty());
+        let post = |app: &TanacodeApp| app.channels[0].find(&id).unwrap().clone();
+        let seen = |app: &TanacodeApp| app.post_for_agent(&app.channels[0], &post(app));
+        assert!(seen(&app).contains(&line));
+        // 引用した投稿と一緒に渡す。一部だけの引用には付けない。
+        let quoted = |app: &TanacodeApp, part| {
+            let quote = crate::handover::Quoted::new(id.clone(), false, 0).of_part(part);
+            let channel = app.channels[0].id.clone();
+            app.quote_for_agent(&channel, &quote).0
+        };
+        assert!(quoted(&app, None).contains(&line));
+        let text = post(&app).text;
+        let part = crate::part::Part::find(&text, "見て");
+        assert!(part.is_some());
+        assert!(!quoted(&app, part).contains(&line));
+        // もう一度依頼するときも伝える。
+        let member = app.agents[1].key.clone();
+        app.channels[0].posts.update(
+            |post| post.id == id,
+            |post| {
+                post.quiet.push(channel::EndMark {
+                    agent: member.clone(),
+                    end: channel::WorkEnd::Failed { at: 1 },
+                });
+                true
+            },
+        );
+        app.ask_again(0, &id, &member, 1.0);
+        assert_eq!(app.agents[1].inbox.len(), 2);
+        assert!(app.agents[1].inbox.back().unwrap().prompt.contains(&line));
+        // 編集しても、開き直しても残る。
+        let change = |app: &mut TanacodeApp, text: Option<&str>| {
+            let (answer, _wait) = oneshot::channel();
+            let request = runtime::ChangeRequest {
+                channel: "general".to_owned(),
+                post: id.clone(),
+                text: text.map(str::to_owned),
+                answer,
+            };
+            // 開き直すとエージェントの並びは変わることがあるので、書き手は ID で探す。
+            let index = app.agent_index(&author).unwrap();
+            let result = app.agent_change(index, &request);
+            assert!(!result.is_error, "{}", result.content);
+        };
+        change(&mut app, Some("直しました"));
+        assert_eq!(post(&app).files, std::slice::from_ref(&video));
+        drop(app);
+        let mut app = open_store(dir.path(), data.path());
+        assert_eq!(post(&app).files, std::slice::from_ref(&video));
+        // 投稿を消すと相手には見えなくなり、元のファイルは残る。
+        change(&mut app, None);
+        assert!(!seen(&app).contains("画面.mp4"));
+        assert!(video.is_file());
+        let copies = crate::post_image::dir_in(data.path());
+        assert!(std::fs::read_dir(copies).map_or(true, |list| list.count() == 0));
+    }
+
+    #[test]
+    fn 投稿に付いたファイルを押すと_エディタか既定のアプリで開き_動く物は_finder_で見せる() {
+        let dir = workspace();
+        let mut app = ollama_app(dir.path());
+        app.select_channel(0);
+        let path = |name: &str| dir.path().join(name);
+        let mp4 = b"\0\0\0\x18ftypmp42rest";
+        std::fs::write(path("まとめ.md"), "# 結果\n").unwrap();
+        std::fs::write(path("画面.mp4"), mp4).unwrap();
+        std::fs::write(path("動く.command"), mp4).unwrap();
+        std::fs::write(path("リンク.mp4"), "").unwrap();
+        std::fs::remove_file(path("リンク.mp4")).unwrap();
+        std::os::unix::fs::symlink(path("動く.command"), path("リンク.mp4")).unwrap();
+        image::RgbImage::new(20, 10).save(path("表.png")).unwrap();
+        let names = [
+            "まとめ.md",
+            "画面.mp4",
+            "動く.command",
+            "リンク.mp4",
+            "表.png",
+            "無い.md",
+        ];
+        post_with_files(&mut app, "できました", &names.map(path));
+        crate::explorer::take_revealed();
+        crate::explorer::take_opened();
+        let l = app.l.clone();
+        let label = |key: &str, name: &str| l.t(key).replace("{name}", name);
+        let mut harness = harness(app);
+        settle_paths(&mut harness);
+        harness.get_by_label(&label("attached_missing_name", "無い.md"));
+        // 元の場所にあるので、保存のボタンは出さない。
+        assert!(
+            harness
+                .query_by_label(&label("attached_save", "画面.mp4"))
+                .is_none()
+        );
+        // 描くだけなら、もうディスクを確かめない。
+        let checked = harness.state().post_files.borrow().checked;
+        assert_eq!(checked, names.len());
+        harness.run_steps(5);
+        assert_eq!(harness.state().post_files.borrow().checked, checked);
+
+        let mut press = |key: &str, name: &str| {
+            harness.get_by_label(&label(key, name)).click();
+            harness.run_steps(3);
+            let opened = crate::explorer::take_opened();
+            let revealed = crate::explorer::take_revealed();
+            (
+                opened,
+                revealed
+                    .into_iter()
+                    .map(|(path, _)| path)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let real = std::fs::canonicalize(path("画面.mp4")).unwrap();
+        assert_eq!(press("attached_open", "画面.mp4"), (vec![real], vec![]));
+        for name in ["動く.command", "リンク.mp4"] {
+            assert_eq!(press("attached_open", name), (vec![], vec![path(name)]));
+        }
+        assert_eq!(press("attached_open", "まとめ.md"), (vec![], vec![]));
+        assert_eq!(press("post_image_open", "表.png"), (vec![], vec![]));
+        assert!(harness.state().viewing_image.is_some());
+        harness.state_mut().viewing_image = None;
+        assert_eq!(
+            harness.state().editor.active_path(),
+            Some(path("まとめ.md").as_path())
+        );
+        // 出したあとに消えたファイルは、開かずに見つからないと出す。
+        std::fs::remove_file(path("画面.mp4")).unwrap();
+        harness.run_steps(2);
+        harness
+            .get_by_label(&label("attached_open", "画面.mp4"))
+            .click();
+        settle_paths(&mut harness);
+        assert!(crate::explorer::take_opened().is_empty());
+        harness.get_by_label(&label("attached_missing_name", "画面.mp4"));
+    }
+
+    #[test]
+    fn スレッドの狭い列でも_付いた画像とカードは列からはみ出さない() {
+        let dir = workspace();
+        let mut app = ollama_app(dir.path());
+        app.select_channel(0);
+        let path = |name: &str| dir.path().join(name);
+        image::RgbImage::new(640, 400).save(path("表.png")).unwrap();
+        std::fs::write(path("まとめ.md"), "# 結果\n").unwrap();
+        let (root, _) = app.publish(0, Member::User, "見て".to_owned(), None, 0.0);
+        let id = post_with_files(&mut app, "できました", &["表.png", "まとめ.md"].map(path));
+        app.channels[0].posts.update(
+            |post| post.id == id,
+            |post| {
+                post.parent = Some(root.clone());
+                true
+            },
+        );
+        app.open_thread(root);
+        let l = app.l.clone();
+        let mut harness = harness_sized(app, egui::vec2(1100.0, 900.0));
+        settle_paths(&mut harness);
+        let ready = |app: &TanacodeApp| app.post_image_files.borrow().len() == 1;
+        assert!(ready(harness.state()));
+        for _ in 0..20 {
+            harness.step();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // スレッドの見出しの「閉じる」は、列の右端の内側にある。
+        let edge = harness.get_by_label(&l.t("close_thread")).rect().right();
+        for (key, name) in [
+            ("post_image_open", "表.png"),
+            ("attached_open", "まとめ.md"),
+        ] {
+            let rect = harness
+                .get_by_label(&l.t(key).replace("{name}", name))
+                .rect();
+            assert!(
+                rect.width() > 100.0 && rect.right() <= edge + 1.0,
+                "{name}: {rect:?} {edge}"
+            );
+        }
+    }
+
+    type Screen = Harness<'static, TanacodeApp>;
+
+    /// 縦長の画像を付けた投稿と、その下に `memos` 件の短い投稿があるチャンネル。画像の縦横は、`learn_size` で教えるまで
+    /// 分からないままにする。
+    fn tall_image_channel(dir: &std::path::Path, memos: usize) -> Screen {
+        let mut app = ollama_app(dir);
+        app.select_channel(0);
+        app.post_image_files.get_mut().held = true;
+        let path = dir.join("縦長.png");
+        image::RgbImage::new(100, 240).save(&path).unwrap();
+        post_with_files(&mut app, "できました", &[path]);
+        for n in 0..memos {
+            app.publish(0, Member::User, format!("メモ{n}番"), None, 0.0);
+        }
+        let mut harness = harness(app);
+        settle_paths(&mut harness);
+        harness.run_steps(5);
+        harness
+    }
+
+    /// 次のフレームで、画像の縦横が分かるようにする（場所の高さが 128 から 240 に変わる）。
+    fn learn_size(harness: &mut Screen) {
+        let app = harness.state_mut();
+        let item = app.channels[0]
+            .posts
+            .iter()
+            .find_map(|post| post.attached().next());
+        let images = app.post_image_files.get_mut();
+        images.remember(&item.unwrap(), Vec2::new(100.0, 240.0));
+    }
+
+    fn memo_top(harness: &Screen, n: usize) -> f32 {
+        harness.get_by_label(&format!("メモ{n}番")).rect().top()
+    }
+
+    fn rows_height(harness: &Screen) -> f32 {
+        let list = virtual_rows::List::Channel(harness.state().channels[0].id.clone());
+        harness.state().row_heights.total(&list)
+    }
+
+    fn aim_memo(harness: &mut Screen, n: usize) {
+        let app = harness.state_mut();
+        let text = format!("メモ{n}番");
+        let post = app.channels[0].posts.iter().find(|post| post.text == text);
+        app.scroll_to_post = Some(post.unwrap().id.clone());
+    }
+
+    /// 投稿まで移って留まる。画像はすぐ上の、見えない所に描かれる。
+    fn move_to_memo(harness: &mut Screen, n: usize) {
+        aim_memo(harness, n);
+        harness.run_steps(20);
+        assert!(harness.state().scroll_to_post.is_none());
+    }
+
+    #[test]
+    fn 見えている所より上の画像の縦横が分かっても_読んでいる位置は動かない() {
+        let dir = workspace();
+        let mut harness = tall_image_channel(dir.path(), 60);
+        move_to_memo(&mut harness, 20);
+        let (before, height) = (memo_top(&harness, 20), rows_height(&harness));
+        learn_size(&mut harness);
+        harness.run_steps(3);
+        assert!(rows_height(&harness) > height + 100.0);
+        let after = memo_top(&harness, 20);
+        assert!((after - before).abs() < 1.0, "{before} {after}");
+    }
+
+    #[test]
+    fn ホイールで動かしている間に縦横が分かっても_回した分だけ動く() {
+        // 回している途中で縦横が分かったときと、分からないままのときで、動いた量を比べる。
+        let moved = |learn: bool| {
+            let dir = workspace();
+            let mut harness = tall_image_channel(dir.path(), 60);
+            move_to_memo(&mut harness, 20);
+            let (before, height) = (memo_top(&harness, 20), rows_height(&harness));
+            harness.hover_at(harness.get_by_label("メモ20番").rect().center());
+            for step in 0..6 {
+                harness.event(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, 5.0),
+                    modifiers: egui::Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
+                });
+                if learn && step == 3 {
+                    learn_size(&mut harness);
+                }
+                harness.step();
+            }
+            harness.run_steps(10);
+            assert_eq!(rows_height(&harness) > height + 100.0, learn);
+            memo_top(&harness, 20) - before
+        };
+        let (plain, learned) = (moved(false), moved(true));
+        assert!(plain > 10.0, "{plain}");
+        assert!((plain - learned).abs() < 1.0, "{plain} {learned}");
+    }
+
+    #[test]
+    fn 投稿へ移る途中で縦横が分かっても_目的の投稿に着く() {
+        let landed = |learn: bool| {
+            let dir = workspace();
+            let mut harness = tall_image_channel(dir.path(), 60);
+            move_to_memo(&mut harness, 15);
+            let height = rows_height(&harness);
+            // テストの画面では切ってある、移るときの動きを付ける。
+            harness.ctx.all_styles_mut(|style| {
+                style.scroll_animation = egui::style::ScrollAnimation::default();
+            });
+            aim_memo(&mut harness, 30);
+            harness.step();
+            assert!(harness.state().scroll_to_post.is_some(), "まだ着いていない");
+            if learn {
+                learn_size(&mut harness);
+            }
+            harness.run_steps(20);
+            assert!(harness.state().scroll_to_post.is_none());
+            assert_eq!(rows_height(&harness) > height + 100.0, learn);
+            memo_top(&harness, 30)
+        };
+        let (plain, learned) = (landed(false), landed(true));
+        assert!((plain - learned).abs() < 1.0, "{plain} {learned}");
+    }
+
+    #[test]
+    fn 一番下を追いかけている間に縦横が分かっても_一番下のまま() {
+        let dir = workspace();
+        let mut harness = tall_image_channel(dir.path(), 35);
+        let (before, height) = (memo_top(&harness, 34), rows_height(&harness));
+        learn_size(&mut harness);
+        harness.run_steps(5);
+        assert!(rows_height(&harness) > height + 100.0);
+        let after = memo_top(&harness, 34);
+        assert!((after - before).abs() < 1.0, "{before} {after}");
+        assert!(matches!(harness.state().read_bottom.top, Some((_, true))));
+    }
+
+    #[test]
+    fn 名前付きパイプは_待たずに開けないと知らせる() {
+        let dir = workspace();
+        let mut app = ollama_app(dir.path());
+        let pipe = dir.path().join("a.md");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        // 書く側も開いておく。`File::open` に戻すと、テストが固まらずに「開ける」と答えて落ちる。
+        let _both = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&pipe)
+            .unwrap();
+        assert!(!app.openable_or_warn(&pipe));
+        app.attachment_click(&Attached::Linked(pipe), FileClick::Open);
+        assert!(app.editor.active_path().is_none());
+    }
+
+    #[test]
+    fn スマホの投稿にも付いたファイルを出し_画像と動画と見つからない物を分ける() {
+        let dir = workspace();
+        let mut app = ollama_app(dir.path());
+        app.select_channel(0);
+        let path = |name: &str| dir.path().join(name);
+        std::fs::write(path("画面.mp4"), b"\0\0\0\x18ftypmp42rest").unwrap();
+        image::RgbImage::new(20, 10).save(path("表.png")).unwrap();
+        std::fs::write(path("まとめ.md"), "# 結果\n").unwrap();
+        let names = ["画面.mp4", "表.png", "まとめ.md", "無い.md"];
+        post_with_files(&mut app, "できました", &names.map(path));
+        let place = crate::remote_app::PhonePlace::Channel(app.channels[0].id.clone());
+        let missing = app.l.t("attached_missing");
+        let shown = |app: &TanacodeApp| -> Vec<serde_json::Value> {
+            let shown = app.phone_place(&place).unwrap();
+            let item = shown.items.last().unwrap();
+            let item: serde_json::Value = serde_json::from_str(item).unwrap();
+            item["files"].as_array().unwrap().clone()
+        };
+        // 確かめ終わるまでは「見つかりません」と出さない。
+        assert!(shown(&app).iter().all(|file| file["note"] == ""));
+        let ctx = app.ctx.clone();
+        let limit = std::time::Instant::now() + crate::test_wait::LIMIT;
+        while {
+            app.post_files.get_mut().poll(&ctx, || None);
+            !app.post_files.borrow().idle()
+        } {
+            assert!(std::time::Instant::now() < limit);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let files = shown(&app);
+        for (file, name) in files.iter().zip(names) {
+            assert_eq!(file["name"], name);
+            assert_eq!(file["path"], path(name).display().to_string());
+            assert_eq!(file["image"], name == "表.png");
+            assert_eq!(file["video"], name == "画面.mp4");
+            assert_eq!(
+                file["note"] == missing.as_str(),
+                name == "無い.md",
+                "{file}"
+            );
+        }
+        // 同じ名前で撮り直した画像は、違う値を付けて送る。あとからできた画像も出す。
+        let settle = |app: &mut TanacodeApp| {
+            app.post_files.get_mut().refresh();
+            shown(app);
+            crate::test_wait::until("ファイルの確認", || {
+                app.post_files.get_mut().poll(&ctx, || None);
+                app.post_files.borrow().idle()
+            });
+            shown(app)
+        };
+        let same = settle(&mut app);
+        assert!(files[1]["version"].is_string());
+        assert_eq!(same, files);
+        image::RgbImage::new(40, 30).save(path("表.png")).unwrap();
+        let again = settle(&mut app);
+        assert_ne!(again[1]["version"], files[1]["version"]);
+        assert_eq!(again[2], files[2]);
+        std::fs::remove_file(path("表.png")).unwrap();
+        assert_eq!(settle(&mut app)[1]["image"], false);
+        image::RgbImage::new(20, 10).save(path("表.png")).unwrap();
+        let back = settle(&mut app);
+        assert_eq!(back[1]["image"], true);
+        assert!(back[1]["version"].is_string());
+    }
+
     #[test]
     fn ファイルのカードを押すと_読める物はエディタで開き_ほかは_finder_で見せる() {
         let dir = workspace();
@@ -54899,13 +55387,17 @@ mod tests {
             .unwrap();
         let posts = app.channels[0].posts.len();
         app.schedule_checked = 0;
+        app.window_focused = false;
         app.schedule_tick(1.0);
+        app.window_focused = true;
         assert_eq!(app.channels[0].posts.len(), posts);
         assert_eq!(
             app.scheduled.get_post(&scheduled.id).unwrap().state,
             crate::scheduled::State::Missed
         );
-        // 右下の知らせ（Notification）で知らせる。
+        // 右下の知らせ（Notification）だけで知らせる。
+        assert_eq!(app.os_notices, []);
+        assert!(app.push_notices.is_empty() && !app.attention);
         assert_eq!(
             app.notices[0].kind,
             status_ui::NotificationKind::ScheduleMissed
@@ -55466,71 +55958,50 @@ mod tests {
         assert_eq!(reply.images.len(), 1);
         // 投稿したので、投稿せずに終えた印は付かない。
         assert!(app.channels[0].posts[0].quiet.is_empty());
-        // 自分で人にメンションできないので、依頼した人に知らせる。
-        assert_eq!(app.notices.len(), 1);
-        assert_eq!(app.notices[0].text, "描きました。");
-        assert_eq!(app.notices[0].root.as_deref(), Some(post.as_str()));
+        // メンションの無い返信なので通知しない。
+        assert!(app.notices.is_empty());
     }
 
     #[test]
     fn スマホへのプッシュ通知は_mac_の通知と同じ文で_取り込み中は送らず離席は送る() {
         let dir = workspace();
         let mut app = empty_app(false, dir.path());
-        app.invite_new_agent(0, None, None);
         app.window_focused = false;
-        let key = app.agents[1].key.clone();
-        let finish = |app: &mut TanacodeApp, at: f64| {
-            app.agents[1].busy = true;
-            app.agents[1]
-                .tx
-                .send(UiEvent::Report("調べ終えました。".to_owned()))
-                .unwrap();
-            app.agents[1].tx.send(UiEvent::Finished).unwrap();
-            app.handle_events(at);
+        let mention = |app: &mut TanacodeApp| {
+            let from = Member::Agent(app.agents[0].key.clone());
+            let text = format!("@{} 見て", app.user_name());
+            app.publish(0, from, text, None, 1.0);
         };
-        // いる: Mac の通知と同じ題と本文で、その会話を開く知らせを送る
-        finish(&mut app, 1.0);
+        // いる: Mac の通知と同じ題と本文で、押すとスマホでそのチャンネルを開く
+        mention(&mut app);
         assert_eq!(app.os_notices.len(), 1);
         assert_eq!(app.push_notices.len(), 1);
         assert_eq!(app.push_notices[0].title, app.os_notices[0].0);
         assert_eq!(app.push_notices[0].body, app.os_notices[0].1);
-        assert_eq!(app.push_notices[0].agent, key);
+        let place = format!("channel:{}", app.channels[0].id);
+        assert_eq!(app.push_notices[0].agent, place);
         // 離席: Mac の通知は出さず、スマホへは送る
         app.presence.set(UserStatus::Away, None);
-        finish(&mut app, 2.0);
+        mention(&mut app);
         assert_eq!(app.os_notices.len(), 1);
         assert_eq!(app.push_notices.len(), 2);
         // 取り込み中: どちらも出さない
         app.presence.set(UserStatus::Busy, None);
-        finish(&mut app, 3.0);
-        assert_eq!(app.push_notices.len(), 2);
-        // 通知を切っていれば送らない
+        mention(&mut app);
+        assert_eq!((app.os_notices.len(), app.push_notices.len()), (1, 2));
+        // 通知をオフにしていれば送らない
         app.presence.set(UserStatus::Active, None);
         app.settings.notifications = false;
-        finish(&mut app, 4.0);
-        assert_eq!(app.push_notices.len(), 2);
-        // 遠隔操作の知らせ（ログインなど）は、スマホへは送らない
+        mention(&mut app);
+        assert_eq!((app.os_notices.len(), app.push_notices.len()), (1, 2));
+        // リモート操作の知らせ（ログインなど）は、スマホへは送らない
         app.settings.notifications = true;
         app.push_notify("t", "b", &NoticeTarget::Remote, None);
         assert_eq!(app.push_notices.len(), 2);
-        // Mac でその会話を前に出して見ているときは、Mac の通知と同じく送らない
+        // Mac でアプリを前に出しているときは、どちらも出さない
         app.window_focused = true;
-        app.view = View::Agent(1);
-        finish(&mut app, 5.0);
-        assert_eq!(app.push_notices.len(), 2);
-        // チャンネルの知らせ（`push_notice` が渡す形）は、押すとスマホでそのチャンネルを開く
-        let channel = app.channels[0].id.clone();
-        let place = format!("channel:{channel}");
-        app.notify_out(
-            "#general".to_owned(),
-            "you: 見て".to_owned(),
-            NoticeTarget::Place(channel, None),
-            None,
-        );
-        assert_eq!(app.push_notices.len(), 3);
-        assert_eq!(app.push_notices[2].agent, place);
-        assert_eq!(app.push_notices[2].title, "#general");
-        assert_eq!(app.push_notices[2].body, "you: 見て");
+        mention(&mut app);
+        assert_eq!((app.os_notices.len(), app.push_notices.len()), (1, 2));
     }
 
     #[test]
@@ -55538,30 +56009,17 @@ mod tests {
         let dir = workspace();
         let mut app = empty_app(false, dir.path());
         app.window_focused = false;
-        app.agent_mut().busy = true;
-        let key = app.agents[0].key.clone();
-        let (answer, _answered) = oneshot::channel();
-        app.agent()
-            .tx
-            .send(UiEvent::Permission(PermissionRequest {
-                agent: "Claude Code".to_owned(),
-                description: None,
-                detail: PermissionDetail::Command {
-                    command: "git push".to_owned(),
-                    timeout_secs: 60,
-                    background: false,
-                },
-                route: crate::delegation::Route::AskMaster(crate::delegation::Risk::NoWorktree),
-                skill_call: None,
-                master_note: None,
-                answer,
-            }))
-            .unwrap();
-        app.handle_events(0.0);
+        let root = app.channels[0].post(Member::User, "頼む".to_owned(), None, vec![]);
+        let origin = Some((app.channels[0].id.clone(), root));
+        let waits = Waiting::Browser {
+            agent: app.agents[0].key.clone(),
+            id: 1,
+        };
+        app.agents[0].browser_ask = Some(1);
+        app.post_card(0, origin, "操作してください", Asked::Open(waits.clone()));
         // はじめの知らせは、回答待ちとして送る
         let first = app.push_notices.last().unwrap().clone();
-        assert!(matches!(first.waits, Some(Waiting::Permission { .. })));
-        assert_eq!(first.agent, key);
+        assert_eq!(first.waits, Some(waits));
         let missed = crate::remote_push::Notice {
             only: Some("phone".to_owned()),
             ..first
@@ -55585,15 +56043,14 @@ mod tests {
             sent(&|app| {
                 app.settings.notifications = true;
                 app.window_focused = true;
-                app.view = View::Agent(0);
             }),
             0,
-            "Mac でその会話を見ている"
+            "Mac でアプリを見ている"
         );
         assert_eq!(
             sent(&|app| {
                 app.window_focused = false;
-                app.agents[0].pending_permission = None;
+                app.agents[0].browser_ask = None;
             }),
             0,
             "もう答えた"
@@ -55601,50 +56058,18 @@ mod tests {
     }
 
     #[test]
-    fn 届いていなかった知らせは_同じ会話で別の確認が待っていても送らない() {
+    fn 届いていなかった知らせは_同じスレッドで別の確認が待っていても送らない() {
         let dir = workspace();
         let mut app = empty_app(false, dir.path());
         app.window_focused = false;
-        app.agent_mut().busy = true;
-        let ask = |app: &mut TanacodeApp, command: &str, at: f64| {
-            let (answer, _answered) = oneshot::channel();
-            app.agent()
-                .tx
-                .send(UiEvent::Permission(PermissionRequest {
-                    agent: "Claude Code".to_owned(),
-                    description: None,
-                    detail: PermissionDetail::Command {
-                        command: command.to_owned(),
-                        timeout_secs: 60,
-                        background: false,
-                    },
-                    route: crate::delegation::Route::AskMaster(crate::delegation::Risk::NoWorktree),
-                    skill_call: None,
-                    master_note: None,
-                    answer,
-                }))
-                .unwrap();
-            app.handle_events(at);
-            app.push_notices.last().unwrap().clone()
-        };
         let missed = |app: &mut TanacodeApp, notice: &crate::remote_push::Notice| {
             let before = app.push_notices.len();
             let command = crate::remote_app::Command::Missed(notice.clone());
             app.apply_remote_command(command, 5.0);
             app.push_notices.len() - before
         };
-        let first = ask(&mut app, "git push", 0.0);
-        app.agents[0].pending_permission = None;
-        let second = ask(&mut app, "git status", 1.0);
-        assert!(second.body.contains("git status"));
-        assert_eq!(missed(&mut app, &first), 0, "もう答えた確認");
-        assert_eq!(missed(&mut app, &second), 1);
-        // 投稿のカードも、同じスレッドの別のカードとは区別する
-        let origin = |app: &mut TanacodeApp| {
-            let root = app.channels[0].post(Member::User, "頼む".to_owned(), None, vec![]);
-            Some((app.channels[0].id.clone(), root))
-        };
-        let at = origin(&mut app);
+        let root = app.channels[0].post(Member::User, "頼む".to_owned(), None, vec![]);
+        let at = Some((app.channels[0].id.clone(), root));
         let browser = |id| Waiting::Browser {
             agent: app.agents[0].key.clone(),
             id,
@@ -55661,61 +56086,10 @@ mod tests {
     }
 
     #[test]
-    fn 見ていない会話の終わりと確認を_os_の通知で知らせる() {
+    fn 取り込み中と離席からアクティブに戻ると_動いたエージェントに報告させる() {
         let dir = workspace();
         let mut app = empty_app(false, dir.path());
         app.invite_new_agent(0, None, None);
-        app.channel_input = "@claude-2 調べて".to_owned();
-        app.post(false, 0.0);
-        // 1 対 1 で頼んだ作業にする（チャンネルで始まった作業は、終わっただけでは知らせない）。
-        app.agents[1].origin_post = None;
-        // チャンネルを見ている（その会話は見ていない）。報告があれば、それを本文にする。
-        app.agents[1]
-            .tx
-            .send(UiEvent::Report("調べ終えました。".to_owned()))
-            .unwrap();
-        app.agents[1].tx.send(UiEvent::Finished).unwrap();
-        app.handle_events(1.0);
-        assert_eq!(app.os_notices.len(), 1);
-        assert!(app.os_notices[0].0.starts_with("@claude-2"));
-        assert_eq!(app.os_notices[0].1, "調べ終えました。");
-        // 押すと、その会話へ移る。
-        let key = app.agents[1].key.clone();
-        app.notice_clicks.0.send(NoticeTarget::Agent(key)).unwrap();
-        app.handle_events(2.0);
-        assert_eq!(app.view, View::Agent(1));
-        // 見ている会話は、ウィンドウが前なら知らせない。
-        app.agents[1].busy = true;
-        app.agents[1].tx.send(UiEvent::Finished).unwrap();
-        app.handle_events(3.0);
-        assert_eq!(app.os_notices.len(), 1);
-        // ほかのアプリを見ていれば、報告の無い終わりも知らせる。切れば出さない。
-        app.window_focused = false;
-        app.agents[1].busy = true;
-        app.agents[1].tx.send(UiEvent::Finished).unwrap();
-        app.handle_events(4.0);
-        assert_eq!(app.os_notices[1].1, "Finished the work");
-        app.settings.plain_notices = false;
-        app.agents[1].busy = true;
-        app.agents[1].tx.send(UiEvent::Finished).unwrap();
-        app.handle_events(5.0);
-        assert_eq!(app.os_notices.len(), 2);
-        app.settings.notifications = false;
-        app.agents[1].busy = true;
-        app.agents[1]
-            .tx
-            .send(UiEvent::Failed("x".to_owned()))
-            .unwrap();
-        app.handle_events(6.0);
-        assert_eq!(app.os_notices.len(), 2);
-    }
-
-    #[test]
-    fn 取り込み中と離席は通知を止め_アクティブに戻ると動いたエージェントに報告させる() {
-        let dir = workspace();
-        let mut app = empty_app(false, dir.path());
-        app.invite_new_agent(0, None, None);
-        app.window_focused = false;
         app.set_status(UserStatus::Busy, Some(store::now_secs() + 600), 0.0);
         app.channel_input = "@claude-2 調べて".to_owned();
         app.post(false, 0.0);
@@ -55725,10 +56099,6 @@ mod tests {
         app.channels[0].master = "gone".to_owned();
         app.agents[1].tx.send(UiEvent::Finished).unwrap();
         app.handle_events(1.0);
-        assert!(
-            app.os_notices.is_empty(),
-            "取り込み中は OS の通知を出さない"
-        );
         // アクティブに戻すと、取り込み中に動いたエージェントだけが報告を始める。
         app.set_status(UserStatus::Active, None, 2.0);
         assert!(app.agents[1].busy);
@@ -55740,7 +56110,6 @@ mod tests {
         assert!(!app.agents[1].stepped_out);
         app.agents[1].tx.send(UiEvent::Finished).unwrap();
         app.handle_events(3.0);
-        assert_eq!(app.os_notices.len(), 1, "アクティブなら通知を出す");
         // 離席にしたときに動いていたエージェントは、戻ったときに手が空くのを待って報告する。
         app.agents[0].busy = true;
         app.set_status(UserStatus::Away, None, 4.0);
@@ -59885,6 +60254,7 @@ mod tests {
                 edited_at: None,
                 deleted_at: [8, 12, 13, 21].contains(&n).then_some(2_000),
                 images: Vec::new(),
+                files: Vec::new(),
                 card: None,
                 // 直下の投稿が、前の直下の投稿（消した物もある）を引用した物を混ぜる。
                 quote: (n % 4 == 2 && n > 4).then(|| PostQuote::whole(format!("p-{}", n - 2))),
@@ -62363,6 +62733,7 @@ mod tests {
                 edited_at: None,
                 deleted_at: None,
                 images: Vec::new(),
+                files: Vec::new(),
                 card: None,
                 quote: None,
             });
@@ -63185,6 +63556,7 @@ mod tests {
             .map(|reaction| (reaction.stamp.as_str(), reaction.by.len()))
             .collect();
         assert_eq!(stamps, [("No", 1), ("見ました", 1)]);
+        app.toasts = Toasts::default();
         // 人の投稿に付けても、だれにも届かない。
         let (mine, _) = app.publish(0, Member::User, "メモ".to_owned(), None, 0.0);
         app.react(
@@ -63197,46 +63569,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(app.agents[1].inbox.len(), 2);
-        // 人の投稿にエージェントが付けたスタンプは、右下の知らせ（スタンプ）になる。
-        assert_eq!(app.notices.len(), 1);
-        assert_eq!(app.notices[0].kind, status_ui::NotificationKind::Stamp);
-        assert_eq!(
-            app.notices[0].from,
-            Member::Agent(app.agents[1].key.clone())
-        );
-        assert_eq!(app.notices[0].text, "Reacted LGTM to: メモ");
-        // 外して付け直しても、同じ投稿・同じ付け手のスタンプは 1 つにまとめ、知らせ直さない。
-        app.attention = false;
-        for on in [false, true] {
-            app.react(
-                0,
-                &mine,
-                "LGTM",
-                Member::Agent(app.agents[1].key.clone()),
-                on,
-                0.0,
-            )
-            .unwrap();
-        }
-        assert_eq!(app.notices.len(), 1);
-        assert!(!app.attention);
-        // そのチャンネルを見ているときは知らせない。
-        app.select_channel(0);
-        app.notices.clear();
-        app.react(
-            0,
-            &mine,
-            "No",
-            Member::Agent(app.agents[1].key.clone()),
-            true,
-            0.0,
-        )
-        .unwrap();
-        assert!(app.notices.is_empty());
+        // 人の投稿にエージェントが付けたスタンプは通知しない。
+        assert_silent(&app, "スタンプ");
     }
 
     #[test]
-    fn 人に頼むカードは確認待ちの知らせになり_あふれたらスタンプから落とす() {
+    fn 人に頼むカードは確認待ちの知らせになり_あふれたら古いものから落とす() {
         let dir = workspace();
         let mut app = ollama_app(dir.path());
         app.invite_new_agent(0, None, None);
@@ -63260,71 +63598,14 @@ mod tests {
         );
         assert_eq!(app.notices[0].text, "確かめてください");
         assert_eq!(app.notices[0].root.as_deref(), Some(root.as_str()));
-        // スタンプで上限まで埋めてから確認待ちが届いても、確認待ちは残し、古いスタンプから落とす。
-        let agent = Member::Agent(app.agents[1].key.clone());
-        let mut posts = Vec::new();
-        for text in ["a", "b", "c"] {
-            let (post, _) = app.publish(0, Member::User, text.to_owned(), None, 0.0);
-            app.react(0, &post, "LGTM", agent.clone(), true, 0.0)
-                .unwrap();
-            posts.push(post);
+        // 上限を超えたら、古いものから落とす。
+        for text in ["2", "3", "4", "5"] {
+            let origin = Some((channel.clone(), root.clone()));
+            let waits = Asked::Open(Waiting::Card(String::new()));
+            app.post_card(0, origin, text, waits).unwrap();
         }
-        assert_eq!(app.notices.len(), MAX_NOTICES);
-        assert!(
-            app.post_card(
-                0,
-                Some((channel, root)),
-                "もう一つ",
-                Asked::Open(Waiting::Card(String::new()))
-            )
-            .is_some()
-        );
-        let kinds: Vec<_> = app.notices.iter().map(|notice| notice.kind).collect();
-        assert_eq!(
-            kinds,
-            [
-                status_ui::NotificationKind::Await,
-                status_ui::NotificationKind::Stamp,
-                status_ui::NotificationKind::Stamp,
-                status_ui::NotificationKind::Await,
-            ]
-        );
-        assert_eq!(app.notices[2].post.as_deref(), Some(posts[1].as_str()));
-        // 確認待ちとメンションで埋まっているときのスタンプは、積まず、OS の通知も attention も出さない。
-        for text in ["三つ目", "四つ目"] {
-            let (channel, root) = (
-                app.channels[0].id.clone(),
-                app.channels[0].posts[0].id.clone(),
-            );
-            assert!(
-                app.post_card(
-                    0,
-                    Some((channel, root)),
-                    text,
-                    Asked::Open(Waiting::Card(String::new()))
-                )
-                .is_some()
-            );
-        }
-        assert!(
-            app.notices
-                .iter()
-                .all(|notice| notice.kind == status_ui::NotificationKind::Await)
-        );
-        assert_eq!(app.notices.len(), MAX_NOTICES);
-        app.window_focused = false;
-        app.attention = false;
-        app.os_notices.clear();
-        let (post, _) = app.publish(0, Member::User, "d".to_owned(), None, 0.0);
-        app.react(0, &post, "LGTM", agent, true, 0.0).unwrap();
-        assert_eq!(app.notices.len(), MAX_NOTICES);
-        assert!(
-            app.notices
-                .iter()
-                .all(|notice| notice.kind == status_ui::NotificationKind::Await)
-        );
-        assert!(app.os_notices.is_empty());
-        assert!(!app.attention);
+        let texts: Vec<_> = app.notices.iter().map(|notice| &notice.text).collect();
+        assert_eq!(texts, ["5", "4", "3", "2"]);
     }
 
     #[test]
@@ -63682,6 +63963,7 @@ mod tests {
             edited_at: None,
             deleted_at: None,
             images: Vec::new(),
+            files: Vec::new(),
             card: None,
             quote: None,
         };
@@ -67377,7 +67659,8 @@ mod tests {
             .map(|queued| match &queued.reason {
                 DeliveryReason::Unmentioned { posts, .. } => Some(posts.len()),
                 DeliveryReason::Mention
-                | DeliveryReason::Answered(_)
+                | DeliveryReason::Allowed(_)
+                | DeliveryReason::Answered(..)
                 | DeliveryReason::Typed(_) => None,
             })
             .collect()
@@ -67458,6 +67741,7 @@ mod tests {
                 text: String::new(),
                 parent: None,
                 images: PostImages::Saved(vec!["shot.png".to_owned()]),
+                files: Vec::new(),
                 quote: None,
             },
             0.0,
@@ -68102,10 +68386,10 @@ mod tests {
                 .all(|item| item.kind != crate::inbox::Kind::Stamp)
         );
         assert!(app.agents.iter().all(|agent| agent.inbox.is_empty()));
-        // エージェントが自分で押したほかのスタンプは、今のまま知らせて受信箱に並ぶ。
+        // エージェントが自分で押したほかのスタンプは、通知せずに受信箱に並ぶ。
         app.react(0, &mine, "LGTM", keys[1].clone(), true, 0.0)
             .unwrap();
-        assert_eq!(app.notices.len(), 1);
+        assert!(app.notices.is_empty());
         let stamps: Vec<Option<String>> = inbox_items(&app)
             .into_iter()
             .filter(|item| item.kind == crate::inbox::Kind::Stamp)
@@ -68480,6 +68764,7 @@ mod tests {
                     text: format!("{lead}\n青にして"),
                     parent: None,
                     images: PostImages::New(images),
+                    files: Vec::new(),
                     quote: None,
                 },
                 0.0,
@@ -69097,7 +69382,7 @@ mod tests {
         harness.get_by_label(&submit).click();
         harness.run_steps(3);
         assert!(harness.state().agent().busy && !harness.state().agent().reset_offer);
-        // 圧縮と同じく、終わっても「完了しました」と知らせない。
+        // 圧縮と同じく、終わっても未読にしない。
         assert!(!harness.state().agent().ends_for_user());
         assert!(harness.state().resetting.is_none());
         let requested = harness.state().l.t("compact_reset_requested");
@@ -69112,12 +69397,12 @@ mod tests {
     }
 
     #[test]
-    fn ボタンで始めた圧縮の失敗だけ_見ていないエージェントを未読にして_1_回知らせる() {
-        // ターンの種類・見ている会話・ウィンドウが手前か・未読・右下の知らせ・OS の通知。
-        for (turn, viewing, focused, unread, toasts, notices) in [
-            (TurnKind::Compact, false, true, true, 1, 0),
-            (TurnKind::Compact, false, false, true, 0, 1),
-            (TurnKind::Compact, true, true, false, 0, 0),
+    fn ボタンで始めた圧縮の失敗は_見ていないエージェントを未読にするだけで_通知しない() {
+        // 見ている会話・ウィンドウが手前か・未読。
+        for (viewing, focused, unread) in [
+            (false, true, true),
+            (false, false, true),
+            (true, true, false),
         ] {
             let dir = workspace();
             let mut app = ollama_app(dir.path());
@@ -69128,7 +69413,7 @@ mod tests {
                 app.select_channel(0);
             }
             app.agents[0].busy = true;
-            app.agents[0].turn = turn;
+            app.agents[0].turn = TurnKind::Compact;
             app.toasts = Toasts::default();
             let failed = compact::Event::Failed {
                 error: "x".to_owned(),
@@ -69139,8 +69424,7 @@ mod tests {
             tx.send(UiEvent::Finished).unwrap();
             app.handle_events(1.0);
             assert_eq!(app.agents[0].unread, unread);
-            assert_eq!(app.toasts.texts().len(), toasts);
-            assert_eq!(app.os_notices.len(), notices);
+            assert_silent(&app, "圧縮の失敗");
         }
     }
 
@@ -69267,7 +69551,9 @@ mod tests {
                         timeout_secs: 120,
                         background: false,
                     },
-                    route: crate::delegation::Route::AskMaster(crate::delegation::Risk::NoWorktree),
+                    route: crate::delegation::Route::AskMaster(
+                        crate::delegation::Risk::OutsideWorktree,
+                    ),
                     skill_call: None,
                     master_note: Some(note),
                     answer,
@@ -73579,9 +73865,12 @@ mod tests {
         let delivery = app.answer_delivery(0, answered);
         assert_eq!(app.delivery_task(&delivery), Task::Answers(answers.clone()));
         // 受け箱に積んで保存しても残る。
+        let DeliveryReason::Answered(_, work) = delivery.reason.clone() else {
+            panic!("{:?}", delivery.reason);
+        };
         let saved = store::delivery_to_value(&delivery);
         let back = store::delivery_from_value(&saved).unwrap();
-        assert_eq!(back.reason, DeliveryReason::Answered(answers.clone()));
+        assert_eq!(back.reason, DeliveryReason::Answered(answers.clone(), work));
         app.start_now(0, back, 1.0);
         let (source, words) = app.agents[0].started_with.clone();
         assert_eq!((source, words.answers), (TaskSource::Answer, answers));
@@ -73742,13 +74031,14 @@ mod tests {
             thread: false,
         };
         let mention = || DeliveryReason::Mention;
+        let other = || Task::OtherAgent(Box::default());
         let typed = DeliveryReason::Typed(store::Typed::new(Vec::new()));
         for (delivery, task) in [
             (
                 delivery(user, &[user], mention()),
                 Task::User(UserText::own("直して")),
             ),
-            (delivery(agent, &[agent], mention()), Task::OtherAgent),
+            (delivery(agent, &[agent], mention()), other()),
             // 確認への答えは、人の投稿がきっかけでも、文はアプリが作る。
             (delivery(user, &[], mention()), Task::App),
             (delivery("none", &["none"], mention()), Task::App),
@@ -73758,7 +74048,7 @@ mod tests {
             ),
             (
                 delivery(user, &[user, agent], bundle(&[agent, user])),
-                Task::OtherAgent,
+                other(),
             ),
             (
                 delivery("", &[], typed),
@@ -73794,8 +74084,14 @@ mod columns_tests;
 #[path = "perf_bench.rs"]
 mod perf_bench;
 #[cfg(test)]
+#[path = "steer_tests.rs"]
+mod steer_tests;
+#[cfg(test)]
 #[path = "thread_work_tests.rs"]
 mod thread_work_tests;
+#[cfg(test)]
+#[path = "work_words_tests.rs"]
+mod work_words_tests;
 
 #[cfg(test)]
 #[path = "app_view_tests.rs"]
@@ -73836,6 +74132,14 @@ mod composer;
 /// 人が添えるファイル（入力欄で持つ形・添える道・送るときの置き方・カード）。
 #[path = "attach.rs"]
 mod attach;
+
+/// 作業の切れ目で依頼を届けるときの、順番待ちと会話の書き換え。
+#[path = "app_steer.rs"]
+mod app_steer;
+
+/// 人の文と、カード・依頼の作業を、作業の記録につなぐ所。
+#[path = "app_words.rs"]
+mod app_words;
 
 /// 順番待ちの見出しと、スマホからの操作。
 #[path = "phone_queue.rs"]

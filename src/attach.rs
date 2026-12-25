@@ -10,6 +10,8 @@
 use super::composer::ComposerKey;
 use super::*;
 use crate::attachment::Image;
+use crate::channel::Attached;
+pub(super) use crate::post_file::Shown;
 use crate::post_file::{self, Copying, State};
 use crate::remote_app::{PhoneFile, SendOutcome};
 
@@ -129,56 +131,6 @@ pub(super) struct Outgoing {
     pub placed: Placed,
 }
 
-/// 置き場のファイルの、画面に出す中身。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Shown {
-    /// 絵として出すか（偽ならカード）。
-    pub picture: bool,
-    /// 種類と大きさ。読めない（消えた）なら `None`。
-    pub info: Option<post_file::Info>,
-    /// スマホで再生できる動画なら、その様子。
-    pub video: Option<crate::remote_media::Video>,
-}
-
-impl Shown {
-    fn read(path: &Path, stored: &str) -> Self {
-        // 前からの画像（中身を添えられる大きさの物）は、読めなくても絵の場所に「読み込めません」と出す。
-        if !post_file::is_file(stored) {
-            return Self {
-                picture: true,
-                info: None,
-                video: None,
-            };
-        }
-        let info = post_file::inspect(path, post_file::display_name(stored)).ok();
-        let picture = info.is_some_and(|info| {
-            info.kind == post_file::Kind::Image
-                && info.size <= crate::image_view::MAX_IMAGE_BYTES
-                && image_sides(path).is_some_and(|(width, height)| {
-                    width.max(height) <= crate::image_view::MAX_IMAGE_SIDE
-                })
-        });
-        let video = info
-            .filter(|info| info.kind == post_file::Kind::Video)
-            .and_then(|_| crate::remote_media::Video::look(path));
-        Self {
-            picture,
-            info,
-            video,
-        }
-    }
-}
-
-/// 画像の縦横（頭だけを読む。形式は中身で見分ける）。
-fn image_sides(path: &Path) -> Option<(u32, u32)> {
-    image::ImageReader::open(path)
-        .ok()?
-        .with_guessed_format()
-        .ok()?
-        .into_dimensions()
-        .ok()
-}
-
 /// ファイルのカードで押されたこと。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FileClick {
@@ -197,10 +149,29 @@ pub(super) fn info_line(l: &L10n, info: &post_file::Info) -> String {
     )
 }
 
-/// 添えたファイルのカード（幅 `FILE_CARD_W` まで・高さ 56・地 `BG_SURFACE`・枠 `BORDER_STRONG`・`R_MD`）: 種類のアイコン 20・
-/// 名前（真ん中を省いて拡張子を残す）・種類と大きさ・右に保存（Download）。どこを押しても開きます。
-pub(super) fn file_card(ui: &mut Ui, l: &L10n, stored: &str, shown: &Shown) -> Option<FileClick> {
-    let name = post_file::display_name(stored);
+/// カードの名前の下の 1 行。まだ確かめていなければ空です。
+fn card_line(l: &L10n, shown: &Shown) -> String {
+    match shown.info {
+        Some(info) => info_line(l, &info),
+        None if shown.checking => String::new(),
+        None => l.t("attached_missing"),
+    }
+}
+
+/// ファイルのカード（幅 `FILE_CARD_W` まで・高さ 56・地 `BG_SURFACE`・枠 `BORDER_STRONG`・`R_MD`）: 種類のアイコン 20・
+/// 名前（真ん中を省いて拡張子を残す）・種類と大きさ・右に保存（Download）。どこを押しても開きます。元の場所にあるファイルには
+/// 保存を出さず、乗せると場所を出します。
+pub(super) fn file_card(
+    ui: &mut Ui,
+    l: &L10n,
+    item: &Attached,
+    shown: &Shown,
+) -> Option<FileClick> {
+    let name = &*item.name();
+    let place = match item {
+        Attached::Stored(_) => None,
+        Attached::Linked(path) => Some(path.display().to_string()),
+    };
     let width = ui.available_width().min(tokens::FILE_CARD_W);
     let sense = if shown.info.is_some() {
         Sense::click()
@@ -236,18 +207,22 @@ pub(super) fn file_card(ui: &mut Ui, l: &L10n, stored: &str, shown: &Shown) -> O
         Vec2::splat(tokens::CTL_MD),
     );
     let left = icon_center.x + icon_size.px() / 2.0 + tokens::SP_12;
-    let room = save.left() - tokens::SP_8 - left;
-    let line = shown
-        .info
-        .map_or_else(|| l.t("attached_missing"), |info| info_line(l, &info));
+    let right = if place.is_none() {
+        save.left() - tokens::SP_8
+    } else {
+        rect.right() - tokens::SP_12
+    };
+    let room = right - left;
+    let line = card_line(l, shown);
     paint_two_lines(ui, (left, rect.center().y), room, name, &line);
     let label = match shown.info {
         Some(_) => l.t("attached_open").replace("{name}", name),
+        None if shown.checking => name.to_owned(),
         None => l.t("attached_missing_name").replace("{name}", name),
     };
     response.widget_info(|| WidgetInfo::labeled(Role::Button, shown.info.is_some(), &label));
     let mut click = None;
-    if shown.info.is_some() {
+    if shown.info.is_some() && place.is_none() {
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(save));
         if icon_button(
             &mut child,
@@ -267,7 +242,7 @@ pub(super) fn file_card(ui: &mut Ui, l: &L10n, stored: &str, shown: &Shown) -> O
         response
     };
     let clicked = response.clicked();
-    response.tip(&label);
+    response.tip(place.as_ref().unwrap_or(&label));
     click.or(clicked.then_some(FileClick::Open))
 }
 
@@ -848,27 +823,27 @@ impl TanacodeApp {
 
     /// スマホの会話に出す、添えたファイルのカードの中身。
     pub(super) fn files_for_phone(&self, names: &[String]) -> Vec<crate::remote_app::FileShown> {
-        let dir = self.post_images_dir.clone().unwrap_or_default();
-        names
-            .iter()
-            .map(|name| {
-                let shown = self.attached(name);
-                let length = shown.video.and_then(|video| video.seconds);
-                let mut note = shown.info.map_or_else(
-                    || self.l.t("attached_missing"),
-                    |info| info_line(&self.l, &info),
-                );
-                if let Some(seconds) = length {
-                    note = format!("{note} · {}", crate::remote_media::length_text(seconds));
-                }
-                crate::remote_app::FileShown {
-                    path: dir.join(name).display().to_string(),
-                    name: post_file::display_name(name).to_owned(),
-                    note,
-                    video: shown.video.is_some(),
-                }
-            })
-            .collect()
+        let shown = |name: &String| self.file_for_phone(&Attached::Stored(name.clone()));
+        names.iter().map(shown).collect()
+    }
+
+    /// スマホに出す、付いた物 1 つのカードの中身。
+    pub(super) fn file_for_phone(&self, item: &Attached) -> crate::remote_app::FileShown {
+        let shown = self.shown(item);
+        let mut note = card_line(&self.l, &shown);
+        if let Some(seconds) = shown.video.and_then(|video| video.seconds) {
+            note = format!("{note} · {}", crate::remote_media::length_text(seconds));
+        }
+        let path = match item {
+            Attached::Stored(name) => self.post_images_dir.clone().unwrap_or_default().join(name),
+            Attached::Linked(path) => path.clone(),
+        };
+        crate::remote_app::FileShown {
+            path: path.display().to_string(),
+            name: item.name(),
+            note,
+            video: shown.video.is_some(),
+        }
     }
 
     /// エージェントに渡す、添えたファイルの案内（前に空行を挟む）。ファイルが無ければ空。
@@ -887,6 +862,20 @@ impl TanacodeApp {
                 )
             })
             .unwrap_or_default()
+    }
+
+    /// エージェントに渡す、エージェントが付けたファイルの案内（前に空行を挟む）。渡すのはパスだけです。無ければ空。
+    pub(super) fn linked_for_agent(&self, files: &[PathBuf]) -> String {
+        if files.is_empty() {
+            return String::new();
+        }
+        format!(
+            "\n\n[{}]\n{}",
+            self.l
+                .t("linked_files_for_agent")
+                .replace("{count}", &files.len().to_string()),
+            post_file::path_lines(files)
+        )
     }
 
     /// 会話に出す依頼の文の一言（添えたファイルの名前）。
@@ -909,15 +898,57 @@ impl TanacodeApp {
         )
     }
 
+    /// 投稿に付いた物の、画面に出す中身。元の場所にあるファイルは、描く間はディスクを見ません（`post_files`）。
+    pub(super) fn shown(&self, item: &Attached) -> Shown {
+        match item {
+            Attached::Stored(name) => self.attached(name),
+            Attached::Linked(path) => self.post_files.borrow_mut().linked(&self.ctx, path),
+        }
+    }
+
+    /// 投稿に付いた物の場所。
+    pub(super) fn attached_path(&self, item: &Attached) -> Option<PathBuf> {
+        match item {
+            Attached::Stored(name) => self
+                .post_images_dir
+                .as_deref()
+                .filter(|_| crate::post_image::valid_name(name))
+                .map(|dir| dir.join(name)),
+            Attached::Linked(path) => Some(path.clone()),
+        }
+    }
+
+    /// 投稿に付いた物のカードを押したとき。
+    pub(super) fn attachment_click(&mut self, item: &Attached, click: FileClick) {
+        match item {
+            Attached::Stored(name) => self.attached_click(name, click),
+            Attached::Linked(path) => self.open_linked(path),
+        }
+    }
+
+    /// 元の場所にあるファイルを開きます。アプリで見られる物はエディタか PDF のタブ、ほかは macOS の既定のアプリで開きます。
+    /// 開くだけで動くかもしれない物は起動せず Finder で表示します。カードを出したあとに変わっていることがあるので、
+    /// 種類は押したときに調べ直します。
+    fn open_linked(&mut self, path: &Path) {
+        if !self.openable_or_warn(path) {
+            self.post_files.get_mut().refresh();
+            return;
+        }
+        // リンクの名前でなく、開かれるファイルそのもので決める。
+        let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if opens_in_app(post_file::inspect(&real, &post_file::file_name(&real)).ok()) {
+            self.open_file_link(path, None);
+        } else if post_file::opens_in_default_app(&real) {
+            crate::explorer::open_in_default_app(&real);
+        } else {
+            crate::explorer::reveal(path, crate::explorer::RevealHow::Select);
+        }
+    }
+
     /// 添えたファイルを押したとき。アプリのエディタ・PDF のタブで見られる物は開き、ほかは Finder で見せます
     /// （ほかのアプリで開いたり、動かしたりはしない）。消えていれば知らせます。
     pub(super) fn attached_click(&mut self, stored: &str, click: FileClick) {
-        let Some(path) = self
-            .post_images_dir
-            .as_ref()
-            .filter(|_| crate::post_image::valid_name(stored))
-            .map(|dir| dir.join(stored))
-        else {
+        let Some(path) = self.attached_path(&Attached::Stored(stored.to_owned())) else {
             return;
         };
         if !self.openable_or_warn(&path) {
@@ -965,13 +996,16 @@ pub(super) fn shown_in(
     }
     let shown = match dir {
         Some(dir) if crate::post_image::valid_name(stored) => {
-            Shown::read(&dir.join(stored), stored)
+            let path = dir.join(stored);
+            // 以前からの画像（内容を添付できる大きさの物）は、読めなくても画像の場所に「読み込めません」と出す。
+            if post_file::is_file(stored) {
+                Shown::look(&path, post_file::display_name(stored))
+            } else {
+                Shown::PICTURE
+            }
         }
-        _ => Shown {
-            picture: !post_file::is_file(stored),
-            info: None,
-            video: None,
-        },
+        _ if post_file::is_file(stored) => Shown::MISSING,
+        _ => Shown::PICTURE,
     };
     seen.borrow_mut().insert(stored.to_owned(), shown);
     shown

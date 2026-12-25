@@ -146,6 +146,8 @@ enum Body {
     Binary,
     TooLarge,
     Failed(String),
+    /// まだ読んでいない（作業フォルダを替えて戻したタブ）。見せるときに読む。
+    Unread,
 }
 
 /// 文字のファイル。`saved` は最後に読んだか保存したときのディスクの中身です。
@@ -178,6 +180,8 @@ impl TextFile {
 
 struct OpenFile {
     path: PathBuf,
+    /// 開いたときに見ていた作業フォルダ。ほかのフォルダを見ている間に保存しても、このフォルダのタブとして残す。
+    home: PathBuf,
     /// ワークスペースからの相対パスを、`/` で区切ったもの。
     parts: Vec<String>,
     name: String,
@@ -335,6 +339,13 @@ impl Editor {
             self.refresh(index);
             return;
         }
+        let body = read_body(path, self.pdf);
+        self.add_tab(root, path, body);
+        self.active = self.tabs.len() - 1;
+    }
+
+    /// タブを後ろに足します（選ぶタブは変えない）。
+    fn add_tab(&mut self, root: &Path, path: &Path, body: Body) {
         let relative = path.strip_prefix(root).unwrap_or(path);
         let parts: Vec<String> = relative
             .components()
@@ -346,16 +357,16 @@ impl Editor {
             .unwrap_or_default();
         self.tabs.push(OpenFile {
             path: path.to_path_buf(),
+            home: self.root.clone().unwrap_or_else(|| root.to_path_buf()),
             parts,
             name,
-            body: read_body(path, self.pdf),
+            body,
             goto: None,
             preview: has_preview(path).then_some(PreviewMode::Preview),
             showing_line: false,
             svg: None,
             git_lines: None,
         });
-        self.active = self.tabs.len() - 1;
     }
 
     /// ファイルを開いて、その行を見せます（検索の結果から開くとき）。
@@ -372,6 +383,8 @@ impl Editor {
         let pdf = self.pdf;
         let tab = &mut self.tabs[index];
         match &mut tab.body {
+            // まだ見せていないタブは、見せるときに読む（`load`）。
+            Body::Unread if index != self.active => {}
             Body::Text(file) if file.dirty() => {
                 if read_text(&tab.path).is_some_and(|disk| disk != file.saved) {
                     file.conflict = true;
@@ -404,15 +417,25 @@ impl Editor {
             .unwrap_or(0);
     }
 
-    /// 見る作業フォルダを替えます。前のフォルダのタブは覚えて閉じ（保存していない変更があるものは残す）、`root` で前に
-    /// 開いていたタブを開き直します。
+    /// 選んでいるタブをまだ読んでいなければ、読みます。
+    fn load(&mut self) {
+        if let Some(tab) = self.tabs.get_mut(self.active)
+            && matches!(tab.body, Body::Unread)
+        {
+            tab.body = read_body(&tab.path, self.pdf);
+        }
+    }
+
+    /// 見る作業フォルダを替えます。前のフォルダのタブは覚えて閉じ、`root` で前に開いていたタブを並べ直します。中身は
+    /// 選んでいるタブだけを読みます。保存していない変更があるタブは、どのフォルダを見ている間も残します。
     pub(crate) fn switch_root(&mut self, root: Option<&Path>) {
         let active = self.active_path().map(Path::to_path_buf);
         if let Some(before) = self.root.take() {
+            // ほかのフォルダから残っているタブは、元のフォルダの側で覚えてある。
             let paths = self
                 .tabs
                 .iter()
-                .filter(|tab| !tab.dirty())
+                .filter(|tab| tab.home == before)
                 .map(|tab| tab.path.clone())
                 .collect();
             self.kept.insert(before, (paths, active));
@@ -423,12 +446,19 @@ impl Editor {
             return;
         };
         let (paths, active) = self.kept.remove(root).unwrap_or_default();
-        for path in paths.iter().filter(|path| path.exists()) {
-            self.open(root, path);
+        let mut unsaved = std::mem::take(&mut self.tabs);
+        for path in &paths {
+            if let Some(at) = unsaved.iter().position(|tab| tab.path == *path) {
+                self.tabs.push(unsaved.remove(at));
+            } else if path.exists() {
+                self.add_tab(root, path, Body::Unread);
+            }
         }
+        self.tabs.append(&mut unsaved);
         self.active = active
             .and_then(|active| self.tabs.iter().position(|tab| tab.path == active))
             .unwrap_or(0);
+        self.load();
     }
 
     /// タブを閉じます。保存していない変更があるタブは残します。
@@ -571,7 +601,11 @@ impl Editor {
         if index >= self.tabs.len() {
             return;
         }
-        self.tabs.remove(index);
+        let tab = self.tabs.remove(index);
+        // ほかのフォルダのタブを閉じたら、そのフォルダに戻っても開き直さない。
+        if let Some((paths, _)) = self.kept.get_mut(&tab.home) {
+            paths.retain(|path| *path != tab.path);
+        }
         if index < self.active || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1);
         }
@@ -626,6 +660,7 @@ impl Editor {
             return None;
         }
         self.active = self.active.min(self.tabs.len() - 1);
+        self.load();
         let index = self.active;
         let mut save_now = false;
         let mut overwrite = false;
@@ -890,6 +925,8 @@ impl Editor {
                 Body::Binary => notice(ui, &texts.binary),
                 Body::TooLarge => notice(ui, &texts.too_large),
                 Body::Failed(error) => notice(ui, error),
+                // 描く前に `load` で読んである。
+                Body::Unread => {}
             });
         if let Some(gutter) = clicked {
             let (start, end) = match (&self.draft, gutter.selection) {
@@ -1504,6 +1541,67 @@ mod tests {
         assert_eq!(editor.active_path(), Some(a.as_path()));
         editor.switch_root(Some(second.path()));
         assert_eq!(editor.tab_names(), ["c.txt"]);
+    }
+
+    #[test]
+    fn 別のフォルダを見ている間に保存したタブも_元のフォルダに残る() {
+        let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let [a, b, c] = [
+            (first.path(), "a.txt"),
+            (first.path(), "b.txt"),
+            (second.path(), "c.txt"),
+        ]
+        .map(|(dir, name)| {
+            std::fs::write(dir.join(name), "x").unwrap();
+            dir.join(name)
+        });
+        let mut editor = Editor::default();
+        editor.switch_root(Some(first.path()));
+        editor.open(first.path(), &a);
+        editor.open(first.path(), &b);
+        editor.replace_text_for_test(0, "y");
+        editor.switch_root(Some(second.path()));
+        editor.open(second.path(), &c);
+        assert_eq!(editor.tab_names(), ["a.txt", "c.txt"]);
+        assert!(editor.save_all());
+        editor.switch_root(Some(first.path()));
+        assert_eq!(editor.tab_names(), ["a.txt", "b.txt"]);
+        editor.switch_root(Some(second.path()));
+        assert_eq!(editor.tab_names(), ["c.txt"]);
+        // 別のフォルダを見ている間に閉じたタブは、戻っても開き直さない。
+        editor.switch_root(Some(first.path()));
+        editor.open(first.path(), &a);
+        editor.replace_text_for_test(0, "z");
+        editor.switch_root(Some(second.path()));
+        let at = editor.tabs.iter().position(|tab| tab.path == a).unwrap();
+        editor.close(at);
+        editor.switch_root(Some(first.path()));
+        assert_eq!(editor.tab_names(), ["b.txt"]);
+    }
+
+    #[test]
+    fn フォルダを戻したら_見えているタブだけを読む() {
+        let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut editor = Editor::default();
+        editor.switch_root(Some(first.path()));
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(first.path().join(name), name).unwrap();
+            editor.open(first.path(), &first.path().join(name));
+        }
+        editor.switch_root(Some(second.path()));
+        editor.switch_root(Some(first.path()));
+        let unread = |editor: &Editor| {
+            let tabs = editor.tabs.iter();
+            tabs.map(|tab| matches!(tab.body, Body::Unread))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(unread(&editor), [true, false]);
+        editor.reload();
+        assert_eq!(unread(&editor), [true, false]);
+        // 選んだら読む。
+        editor.open(first.path(), &first.path().join("a.txt"));
+        assert_eq!(unread(&editor), [false, false]);
+        assert_eq!(editor.active_line_count(), Some(1));
     }
 
     #[test]

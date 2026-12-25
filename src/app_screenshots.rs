@@ -715,6 +715,36 @@ fn screenshots_typical_request() {
     }
 }
 
+/// スレッドの依頼で作業中・停止を待っている・順番待ちの行。`-en` は英語。
+#[test]
+#[ignore]
+fn screenshots_thread_work() {
+    for (name, is_ja) in [("thread-work", true), ("thread-work-en", false)] {
+        shoot_with(name, |app, _| {
+            app.l = L10n::load(is_ja);
+            let root_post = post_id(app, "`src/tax.ts` を直しました");
+            let at = (app.channels[0].id.clone(), root_post.clone());
+            for (name, stops) in [("coder", false), ("reviewer", true)] {
+                let index = index_of(app, name);
+                let agent = &mut app.agents[index];
+                let (cancel, _) = runtime::cancel_pair();
+                if stops {
+                    cancel.cancel();
+                }
+                agent.busy = true;
+                agent.cancel = Some(cancel);
+                agent.origin_post = Some(at.clone());
+            }
+            let designer = index_of(app, "designer");
+            app.agents[designer].busy = true;
+            let text = "@designer 見本の PDF も更新してください。".to_owned();
+            app.publish(0, Member::User, text, Some(root_post.clone()), 0.0);
+            app.open_thread(root_post);
+            side(app, WorkbenchTab::Overview);
+        });
+    }
+}
+
 /// チャンネルで頼んだ作業が、エラーと利用枠の上限で停止した所。
 #[test]
 #[ignore]
@@ -768,6 +798,7 @@ fn post_id(app: &TanacodeApp, starts: &str) -> String {
 /// coder の会話（読む・書く・差分・確認のカード・作業中）。
 fn coder_conversation(app: &mut TanacodeApp) -> usize {
     let coder = index_of(app, "coder");
+    let root_post = post_id(app, "`src/tax.ts` を直しました");
     app.select_agent(coder);
     let label = "Claude Code · claude-sonnet-5-5".to_owned();
     let agent = &mut app.agents[coder];
@@ -775,6 +806,7 @@ fn coder_conversation(app: &mut TanacodeApp) -> usize {
         header: "#invoice で @master から".to_owned(),
         text: "@coder `src/tax.ts` を、決め打ちの 8% から設定で変えられるようにしてください。"
             .to_owned(),
+        post: Some((app.channels[0].id.clone(), root_post)),
     });
     agent.busy = true;
     agent.run_started = Some(0.0);
@@ -4960,11 +4992,13 @@ fn screenshots_update_wait() {
 /// `open` なら、最初の考えと hooks の結果を開いておく（既定は畳む）。
 fn thinking_conversation(app: &mut TanacodeApp, open: bool) {
     use crate::aside::{Aside, AsideKind};
+    let root_post = post_id(app, "`src/tax.ts` を直しました");
     let coder = index_of(app, "coder");
     app.select_agent(coder);
     app.agents[coder].items.push(ChatItem::Mention {
         header: "#invoice で @master から".to_owned(),
         text: "@coder `src/tax.ts` の税率を設定で変えられるようにしてください。".to_owned(),
+        post: Some((app.channels[0].id.clone(), root_post)),
     });
     app.agents[coder].current_label = "Claude Code · claude-sonnet-5-5".to_owned();
     let tool = |id: &str, name: &str, kind: ToolKind, summary: &str| UiEvent::ToolStarted {

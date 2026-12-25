@@ -143,13 +143,15 @@ The result of work you ask for in a channel is posted in the thread, so finishin
 
 When you return to "Active" from "Busy" or "Away", a notice at the bottom right shows each channel where "For you" in the overview gained items meanwhile.
 
-Mentions of you and things waiting for your answer are collected in the Inbox in the sidebar. Threads lists the threads from every channel, most recent reply first. You can name a thread from its header or by right-clicking it.
+Mentions of you and things waiting for your answer are collected in the Inbox in the sidebar. Threads lists the threads from every channel, most recent reply first. You can name a thread from its header or by right-clicking it. Press ⇧⌘A to open the things waiting for your answer one by one, in the same order as the Inbox.
 
 ### Sending requests in a row
 
 You can send the next request while an agent is working. It waits above the input box under Queued, and queued requests start in the order you sent them once the current work finishes or you stop it. Until a request starts, you can cancel it with ×, which puts its text and attachments back in the input box. If the work fails, the remaining requests are held; click Start or send another request.
 
 ### Continuing in a thread
+
+Above the input box, a thread shows the agents working on its requests and the requests that are still queued. Use the stop button at the end of a row to stop that agent. To see the work in progress, open the agent's conversation. Selecting the channel in the sidebar brings back the thread you had open. In the conversation, click the heading of a request to open the thread it came from.
 
 Once an agent has been mentioned with `@agent-name` in a thread, your later replies there reach it without the `@`. This includes agents mentioned in the thread's original post, and agents mentioned by other agents.
 

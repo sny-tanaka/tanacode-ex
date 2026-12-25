@@ -429,6 +429,8 @@ fn 内蔵ブラウザのページは_通知では縮み_トーストでは動か
         "browser_navigate",
         &serde_json::json!({ "url": "http://localhost:3000/" }),
     ));
+    // 「操作中」の帯は実際の時間で消えて、ビューの高さを変える。
+    app.browsers.forget_activity_for_test();
     view_avoids_overlays(app);
 }
 

@@ -64,7 +64,10 @@ const PLACE_WAIT: Duration = Duration::from_secs(3);
 /// セッションが生きているかを確かめる間隔。
 const ALIVE_CHECK: Duration = Duration::from_secs(10);
 
-const LOGIN_JS: &str = include_str!("../assets/remote/login.js");
+const LOGIN_JS: &str = concat!(
+    include_str!("../assets/remote/place.js"),
+    include_str!("../assets/remote/login.js"),
+);
 /// 前半は日本語の書体の読み込みの決まり（`scripts/phone_fonts.py` が作る）。
 const LOGIN_CSS: &str = concat!(
     include_str!("../assets/remote/noto.css"),
@@ -73,6 +76,8 @@ const LOGIN_CSS: &str = concat!(
 /// スマホの画面のスクリプト。頭に、画面に触らない部分（依頼を送る順・順番待ちから取り消す順の決まりと、上のバーの割り当て、長押しの
 /// 決まり、投稿の見せ方の決まり。テストで動かして確かめる）をつなぐ。
 const APP_JS: &str = concat!(
+    include_str!("../assets/remote/place.js"),
+    include_str!("../assets/remote/answer.js"),
     include_str!("../assets/remote/outbox.js"),
     include_str!("../assets/remote/queue.js"),
     include_str!("../assets/remote/bar.js"),
@@ -1977,9 +1982,12 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String)
                     }
                     let agent = opened.clone();
                     let depth = message["depth"].as_u64().unwrap_or_default().min(crate::remote_app::MAX_POSTS as u64) as usize;
+                    // 以前のバージョンの画面は `panel` を送らない（会話を見ているとみなす）
+                    let panel = message["panel"] == true;
                     viewing.update(|seen| {
                         seen.agent = agent;
                         seen.depth = depth;
+                        seen.panel = panel;
                     });
                     // Mac がまだ読んでいない会話なら、Mac の画面を起こして読ませる（定期の描き直しを待たない）
                     repaint(&shared);
@@ -2836,6 +2844,7 @@ fn app_html(messages: &dyn Fn(&str) -> String) -> String {
 <title>tanacode-ex</title>
 </head>
 <body class="app">
+<div class="top" id="top">
 <header class="bar">
   <button class="bar-button" id="back" hidden></button>
   <span class="bar-where" id="bar-where" aria-hidden="true" hidden></span>
@@ -2854,6 +2863,8 @@ fn app_html(messages: &dyn Fn(&str) -> String) -> String {
   <div class="bar-menu" id="bar-menu" role="menu" hidden></div>
 </header>
 <p class="connection" id="connection" role="status"></p>
+<button class="awaiting" id="awaiting" hidden></button>
+</div>
 <main id="view"></main>
 <nav class="tabs" id="tabs" hidden>
   <button class="tab" id="tab-channels"></button>
@@ -5627,6 +5638,234 @@ mod tests {
         assert!(APP_CSS.contains(".bar.narrow { --tap: 44px;"));
     }
 
+    /// 回答を待つカードの決まり（`answer.js`）を動かし、`script`（関数の中身）が返した物を JSON で返します。
+    fn run_answer(script: &str) -> Value {
+        run_js(format!(
+            "{}\nJSON.stringify((() => {{
+                const cards = Answer.cards();
+                const state = cards.of('a1', 'p');
+                const seen = () => [state.busy, state.done, state.reason];
+                {script}
+            }})())",
+            include_str!("../assets/remote/answer.js")
+        ))
+    }
+
+    #[test]
+    fn スマホの回答は_mac_が受け取るまで残し_届かなければ理由を出してまた押せるようにする() {
+        // 返事を待つ間は 2 回送らない。受け取られたら、カードが消えるまで押せないまま
+        assert_eq!(
+            run_answer(
+                "const steps = [Answer.begin(state), Answer.begin(state), seen()];
+                 steps.push(Answer.settled(state, { state: 'done' }, '終了'), seen(), Answer.begin(state));
+                 return steps;"
+            ),
+            json!([true, false, [true, false, ""], true, [true, true, ""], false])
+        );
+        // 切れていたら理由を出して押せる形に戻し、接続できたら理由を消す。ほかの失敗の理由は消さない
+        assert_eq!(
+            run_answer(
+                "Answer.begin(state); Answer.failed(state, '接続なし', true); const steps = [seen()];
+                 cards.joined(); steps.push(seen(), Answer.begin(state));
+                 Answer.failed(state, '失敗', false); cards.joined(); steps.push(seen());
+                 return steps;"
+            ),
+            json!([[false, false, "接続なし"], [false, false, ""], true, [false, false, "失敗"]])
+        );
+        // 受け取られなかった理由と、項目ごとの誤り
+        assert_eq!(
+            run_answer(
+                "const steps = [];
+                 for (const value of [{ state: 'gone' }, { state: 'refused', reason: '形式' }, { state: 'invalid', problems: ['数字'] }]) {
+                     Answer.begin(state); steps.push(Answer.settled(state, value, '終了'), seen(), state.problems);
+                 }
+                 return steps;"
+            ),
+            json!([
+                false, [false, false, "終了"], [],
+                false, [false, false, "形式"], [],
+                false, [false, false, ""], ["数字"]
+            ])
+        );
+        // 受け取られたのに同じカードが残っていれば（同じ中身の確認が続けて届いた）、また押せる。送っている途中は変えない
+        assert_eq!(
+            run_answer(
+                "Answer.begin(state); const steps = [cards.again(state), seen()];
+                 Answer.settled(state, { state: 'done' }, ''); steps.push(cards.again(state), seen(), Answer.begin(state));
+                 return steps;"
+            ),
+            json!([false, [true, false, ""], true, [false, false, ""], true])
+        );
+        // 会話の確認と質問も返事を待って送る（返事を待たない伝文では送らない）
+        assert!(APP_JS.contains("asking('permission', c.permission)"));
+        assert!(APP_JS.contains("asking('question', c.question)"));
+        assert!(!APP_JS.contains("type: 'permission'") && !APP_JS.contains("type: 'question'"));
+    }
+
+    #[test]
+    fn スマホの回答を待つカードは_画面に出直すたびに_出た直後の押しを受けない() {
+        assert_eq!(
+            run_answer(
+                "cards.opened(); cards.show(state, 100);
+                 return [0, 450, 799, 800, 5000].map((after) => cards.ready(state, 100 + after));"
+            ),
+            json!([false, false, false, true, true])
+        );
+        // 選び直して部品を作り直しただけなら、時刻は変えない
+        assert_eq!(
+            run_answer(
+                "cards.show(state, 100); cards.show(state, 850); return cards.ready(state, 950);"
+            ),
+            json!(true)
+        );
+        // 同じ中身の確認を別の会話で開いたときと、一覧から同じ会話へ戻ったときは、出た時刻から数え直す
+        for key in ["a2", "a1"] {
+            assert_eq!(
+                run_answer(&format!(
+                    "cards.opened(); cards.show(state, 100); cards.follow('a1', ['p'], []);
+                     cards.opened(); const next = cards.of('{key}', 'p'); cards.show(next, 9000);
+                     return [cards.ready(next, 9100), cards.ready(next, 9800)];"
+                )),
+                json!([false, true]),
+                "{key}"
+            );
+        }
+        // 画面を開いたまま、消えて同じ中身でまた出たカードと、受け取られたあとも残っていて押せる形に戻したカードも同じ
+        for again in [
+            "cards.follow('a1', [], []);",
+            "Answer.begin(state); Answer.settled(state, { state: 'done' }, ''); cards.again(state);",
+        ] {
+            assert_eq!(
+                run_answer(&format!(
+                    "cards.show(state, 100); {again} const next = cards.of('a1', 'p'); cards.show(next, 9000);
+                     return [cards.ready(next, 9100), cards.ready(next, 9800)];"
+                )),
+                json!([false, true]),
+                "{again}"
+            );
+        }
+    }
+
+    #[test]
+    fn スマホの回答の書きかけは_会話ごとに持ち_受け取られるか消えたら捨てる() {
+        let fill = "state.answers = ['沖縄']; state.values = ['値']; state.note = '理由';
+                    const typed = (card) => [card.answers, card.values, card.note];";
+        let kept = json!([["沖縄"], ["値"], "理由"]);
+        let blank = json!([null, null, ""]);
+        for (steps, card, expected) in [
+            // 同じ中身の質問でも、別の会話には出ない
+            ("", "cards.of('a2', 'p')", &blank),
+            ("", "cards.of('a1', 'p')", &kept),
+            // 届かなかった・受け取られなかったなら残す
+            (
+                "Answer.begin(state); Answer.failed(state, '接続なし', true);",
+                "state",
+                &kept,
+            ),
+            (
+                "Answer.begin(state); Answer.settled(state, { state: 'refused' }, '');",
+                "state",
+                &kept,
+            ),
+            // 受け取られたら捨てる（同じ中身の質問が、間を空けずに続いても残らない）
+            (
+                "Answer.begin(state); Answer.settled(state, { state: 'done' }, '');",
+                "cards.of('a1', 'p')",
+                &blank,
+            ),
+            // Mac で答えるなどして消えたら捨てる。ほかの会話の知らせでは捨てない
+            (
+                "cards.follow('a1', ['q'], []);",
+                "cards.of('a1', 'p')",
+                &blank,
+            ),
+            ("cards.follow('a2', [], []);", "cards.of('a1', 'p')", &kept),
+        ] {
+            assert_eq!(
+                run_answer(&format!("{fill} {steps} return typed({card});")),
+                *expected,
+                "{steps} {card}"
+            );
+        }
+        // 投稿のカードは、画面に出ていない間も残し、受け取られて消えたら捨てる
+        assert_eq!(
+            run_answer(
+                "const post = cards.of('c1', 'x', true); post.note = '理由';
+                 cards.follow('c1', [], []); const steps = [cards.of('c1', 'x', true) === post];
+                 Answer.begin(post); Answer.settled(post, { state: 'done' }, '');
+                 cards.follow('c1', [], ['x']); steps.push(cards.of('c1', 'x', true).busy);
+                 cards.follow('c1', [], []); steps.push(cards.of('c1', 'x', true).busy);
+                 return steps;"
+            ),
+            json!([true, true, false])
+        );
+        // ボタンのあるカードは、どれも同じ決まりを通る askSection で作る（ほかは、Mac だけで入力するカード）
+        assert_eq!(APP_JS.matches("'card ask'").count(), 2);
+    }
+
+    #[test]
+    fn スマホで通知を押すと_同じ会話のターミナルなどの画面からも会話へ移る() {
+        let leads = |key: Value, panel: bool| {
+            run_js(format!(
+                "{}\nJSON.stringify(Place.leads({{ key: {key}, panel: {panel} }}, 'a1'))",
+                include_str!("../assets/remote/place.js")
+            ))
+        };
+        assert_eq!(leads(json!("a1"), true), json!(true));
+        assert_eq!(
+            leads(json!("a1"), false),
+            json!(false),
+            "既に会話を見ている"
+        );
+        assert_eq!(leads(json!("a2"), false), json!(true));
+        assert_eq!(leads(Value::Null, false), json!(true));
+    }
+
+    #[test]
+    fn スマホの画面は_会話の外の画面を開いている間も回答待ちが分かる() {
+        assert_eq!(
+            run_answer(
+                "const card = (state) => ({ items: [{ kind: 'post' }, { card: { state } }] });
+                 return [
+                     Answer.awaited({ waiting: true }, null), Answer.awaited({ waiting: false }, { asks: [{}] }),
+                     Answer.awaited(null, null), Answer.awaited(null, card('permission')), Answer.awaited(null, card('question')),
+                     Answer.awaited(null, card('answered')), Answer.awaited(null, { asks: [{}], items: [] }),
+                 ];"
+            ),
+            json!([true, false, false, true, true, false, true])
+        );
+        // 会話とほかの画面を行き来したら、どちらを出しているかを知らせ直す
+        assert!(APP_JS.contains("else if (inPanel() !== sentPanel) sendOpen();"));
+        assert!(APP_JS.contains("panel: sentPanel });"));
+    }
+
+    #[test]
+    fn セッションが切れても_ログインのあとに開いていた場所へ戻り_登録のコードは引き継がない() {
+        let place = |expression: &str| {
+            run_js(format!(
+                "{}\nJSON.stringify({expression})",
+                include_str!("../assets/remote/place.js")
+            ))
+        };
+        for hash in ["#a=a-qa", "#a=channel%3Ac1&m=p1", "#v=me"] {
+            assert_eq!(
+                place(&format!("[Place.login('{hash}'), Place.app('{hash}')]")),
+                json!([format!("/{hash}"), format!("/app/{hash}")])
+            );
+        }
+        for hash in ["", "#", "#pair=12345678", "#a=a1&pair=12345678"] {
+            assert_eq!(
+                place(&format!("[Place.login('{hash}'), Place.app('{hash}')]")),
+                json!(["/", "/app/"]),
+                "{hash}"
+            );
+        }
+        assert!(LOGIN_JS.contains("location.replace(Place.app(location.hash))"));
+        assert!(APP_JS.contains("location.replace(Place.login(hash))"));
+        // ログアウトでは引き継がない
+        assert!(APP_JS.contains("signedOut('');"));
+    }
+
     /// 順番待ちから取り消す順の決まり（`queue.js`）を動かし、`script`（関数の中身）が返した物を JSON で返します。
     fn run_queue(script: &str) -> Value {
         run_js(format!(
@@ -6071,12 +6310,16 @@ mod tests {
         };
         let html = page(include_str!("../assets/locales/ja.json"));
         let english = page(include_str!("../assets/locales/en.json"));
+        let texts: Value = serde_json::from_str(include_str!("../assets/locales/ja.json")).unwrap();
+        let login = login_html(&|key| texts[key].as_str().unwrap().to_owned());
         for (name, text) in [
             ("app.html", html.as_str()),
             ("app.en.html", english.as_str()),
             ("app.js", APP_JS),
             ("app.css", APP_CSS),
             ("login.css", LOGIN_CSS),
+            ("login.html", login.as_str()),
+            ("login.js", LOGIN_JS),
         ] {
             std::fs::write(dir.join(name), text).unwrap();
         }
@@ -6858,6 +7101,13 @@ mod tests {
         settle(json!({ "type": "visible" }), 11).await;
         assert!(viewing.devices_on("a1").is_empty());
         settle(json!({ "type": "visible", "visible": true }), 12).await;
+        assert_eq!(viewing.devices_on("a1"), [device.clone()].into());
+        // 会話のファイルなどの画面を出している間は、会話を開いたままでも見ていない
+        let panel = |panel: bool| json!({ "type": "open", "agent": "a1", "panel": panel });
+        settle(panel(true), 13).await;
+        assert!(viewing.devices_on("a1").is_empty());
+        assert!(viewing.opened().contains("a1"));
+        settle(panel(false), 14).await;
         assert_eq!(viewing.devices_on("a1"), [device.clone()].into());
         // 切れたら控えも消す
         drop(stream);

@@ -1814,6 +1814,10 @@ pub(crate) enum AskDeed {
     Browser { done: bool, reason: String },
     /// MCP サーバーの質問に答える。
     Elicitation(ElicitationReply),
+    /// 確認（許可・拒否）に答える。
+    Permission(PermissionReply),
+    /// 質問に答える（`None` なら答えずに閉じる）。
+    Question(Option<Vec<QuestionDraft>>),
 }
 
 /// MCP サーバーの質問への答え。項目の値は、Mac の側で項目の形に直して確かめる。
@@ -1851,6 +1855,8 @@ pub(crate) fn parse_ask_request(message: &Value) -> Option<AskRequest> {
             "cancel" => ElicitationReply::Cancel,
             _ => return None,
         }),
+        "permission" => AskDeed::Permission(permission_reply(message)?),
+        "question" => AskDeed::Question(question_answers(message)?),
         _ => return None,
     };
     Some(AskRequest {
@@ -1991,6 +1997,8 @@ pub(crate) struct Seen {
     pub depth: usize,
     /// 画面が前に出ているか（裏に回っていれば、会話を開いていても見ていない）。
     pub visible: bool,
+    /// 会話の代わりに、ファイルやターミナルなどの画面を出しているか。会話の確認や質問は見えていない。
+    pub panel: bool,
 }
 
 impl Viewing {
@@ -2010,11 +2018,11 @@ impl Viewing {
         self.lock().remove(&connection);
     }
 
-    /// その会話を前に出して見ている端末。
+    /// その会話を前に出して見ている端末（会話のファイルなどの画面を出している端末は入れない）。
     pub(crate) fn devices_on(&self, agent: &str) -> std::collections::HashSet<String> {
         self.lock()
             .values()
-            .filter(|seen| seen.visible && seen.agent.as_deref() == Some(agent))
+            .filter(|seen| seen.visible && !seen.panel && seen.agent.as_deref() == Some(agent))
             .map(|seen| seen.device.clone())
             .collect()
     }
@@ -2210,6 +2218,7 @@ pub(crate) fn parse_command(message: &Value) -> Option<Command> {
         "send" => parse_request(message)
             .filter(|request| request.files.is_empty())
             .map(Command::Send),
+        // 確認と質問への回答も、以前のバージョンの画面だけが送る（今の画面は、返事を待つ `ask_permission`・`ask_question`）。
         "permission" => Some(Command::Permission {
             agent,
             id: text("id")?,
@@ -2870,7 +2879,25 @@ mod tests {
                 json!(["b"])
             ])))
         );
+        // 確認と質問への回答
+        let ask = |kind: &str, mut message: Value| {
+            message["kind"] = json!(kind);
+            message["agent"] = json!("a1");
+            message["card"] = json!("p");
+            message
+        };
+        assert_eq!(
+            parse(ask("ask_permission", json!({ "reply": "allow" }))),
+            Some(AskDeed::Permission(PermissionReply::Allow))
+        );
+        assert_eq!(
+            parse(ask("ask_question", json!({ "answers": null }))),
+            Some(AskDeed::Question(None))
+        );
         for bad in [
+            ask("ask_permission", json!({ "reply": "always" })),
+            ask("ask_permission", json!({})),
+            ask("ask_question", json!({ "answers": "はい" })),
             browser(json!({})),
             browser(json!({ "done": false, "reason": "あ".repeat(MAX_REQUEST + 1) })),
             json!({ "kind": "ask_browser", "agent": "a1", "done": true }),

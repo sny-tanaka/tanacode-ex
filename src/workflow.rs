@@ -827,21 +827,34 @@ fn script_files(place: &Path) -> Vec<PathBuf> {
 }
 
 /// `places`（フォルダかファイル）から、`meta.name` が `name` のスクリプトを探します。
-fn script_named(places: &[&Path], name: &str) -> Option<(PathBuf, Script)> {
-    places
-        .iter()
-        .flat_map(|place| script_files(place))
-        .find_map(|path| {
-            let source = crate::tools::read_text_file(&path).ok()?;
-            let script = parse_script(&source).ok()?;
-            (script.meta.name == name).then_some((path, script))
-        })
+/// 無ければ、読み込めなかったファイルと理由を返します（そのどれかが探している物かもしれない）。
+fn script_named(places: &[&Path], name: &str) -> Result<(PathBuf, Script), Vec<String>> {
+    let mut unread = Vec::new();
+    for path in places.iter().flat_map(|place| script_files(place)) {
+        match crate::tools::read_text_file(&path).and_then(|source| parse_script(&source)) {
+            Ok(script) if script.meta.name == name => return Ok((path, script)),
+            Ok(_) => {}
+            Err(error) => unread.push(format!("{}: {error}", path.display())),
+        }
+    }
+    Err(unread)
+}
+
+/// スクリプトが見つからないときの文。読み込めなかったファイルがあれば理由も書きます。
+fn not_found(name: &str, unread: &[String]) -> String {
+    const MAX_LISTED: usize = 5;
+    let mut text = format!("No workflow script named {name} was found (the name is meta.name).");
+    if !unread.is_empty() {
+        let listed = unread[..unread.len().min(MAX_LISTED)].join("; ");
+        text.push_str(&format!(" These files could not be read: {listed}"));
+    }
+    text
 }
 
 /// `meta.name` が `name` のスクリプトを探します。
 pub(crate) fn find_script(dirs: &[PathBuf], name: &str) -> Result<(PathBuf, Script), String> {
     let places: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
-    script_named(&places, name).ok_or_else(|| format!("No workflow script named {name} was found."))
+    script_named(&places, name).map_err(|unread| not_found(name, &unread))
 }
 
 /// 入れてあるプラグインのワークフロー（プラグインの名前と、`workflows/` か plugin.json の `workflows` に書いた場所）。
@@ -866,19 +879,17 @@ pub(crate) fn find_saved(
             .filter(|(owner, _)| owner == plugin)
             .map(|(_, place)| place.as_path())
             .collect();
-        if let Some(found) = script_named(&places, bare) {
-            return Ok(found);
-        }
+        return script_named(&places, bare).map_err(|unread| not_found(name, &unread));
     }
     saved
 }
 
 /// スクリプトが `workflow('名前')` で呼ぶスクリプト（名前と、確認の前に読んだ中身）。確認に見せた物だけを動かすため、
 /// 動かすときはファイルを読み直さずにこれを使う。
-pub(crate) type Nested = std::collections::BTreeMap<String, Script>;
+/// 読めなかった名前は、その理由を持つ。
+pub(crate) type Nested = std::collections::BTreeMap<String, Result<Script, String>>;
 
-/// 本体から、文字列で書いた `workflow('名前')` の名前を拾い、`find` で中身を読みます。見つからない名前は入れません
-/// （動かしたときに断る）。入れ子は 1 段だけなので、読んだスクリプトの中までは見ません。
+/// 本体から、文字列で書いた `workflow('名前')` の名前を拾い、`find` で中身を読みます。入れ子は 1 段だけなので、読んだスクリプトの中までは見ません。
 pub(crate) fn nested_scripts(
     script: &Script,
     find: impl Fn(&str) -> Result<Script, String>,
@@ -892,10 +903,8 @@ pub(crate) fn nested_scripts(
         let Some(name) = name.map(|name| name.as_str()) else {
             continue;
         };
-        if !nested.contains_key(name)
-            && let Ok(child) = find(name)
-        {
-            nested.insert(name.to_owned(), child);
+        if !nested.contains_key(name) {
+            nested.insert(name.to_owned(), find(name));
         }
     }
     nested
@@ -903,12 +912,14 @@ pub(crate) fn nested_scripts(
 
 /// 確認に見せた入れ子のスクリプトだけを返す `Loader`。
 pub(crate) fn approved_loader(nested: Nested) -> Loader {
-    Arc::new(move |name: &str| {
-        nested.get(name).cloned().ok_or_else(|| {
-            format!(
-                "workflow() can only run a saved script whose name is written as a string literal in the script, so that it can be shown before the run is approved: {name} was not found or was not shown."
-            )
-        })
+    Arc::new(move |name: &str| match nested.get(name) {
+        Some(Ok(script)) => Ok(script.clone()),
+        Some(Err(error)) => Err(format!(
+            "workflow('{name}') did not run: {error} Fix the name or the file and run the workflow again (files are read before the run is approved)."
+        )),
+        None => Err(format!(
+            "workflow() did not run {name}: its name is not written directly in the call, so it was not shown when the run was approved. Write the name as a string literal, like workflow('{name}'), not as a variable or an expression, and run the workflow again."
+        )),
     })
 }
 
@@ -920,10 +931,11 @@ pub(crate) fn approval_text(source: &str, args: &Value, nested: &Nested) -> Stri
         text.push_str(&format!("\n\n// ==== args ====\n{args}"));
     }
     for (name, script) in nested {
-        text.push_str(&format!(
-            "\n\n// ==== workflow('{name}') ====\n{}",
-            script.body.trim()
-        ));
+        let body = match script {
+            Ok(script) => script.body.trim().to_owned(),
+            Err(error) => format!("// not run: {}", error.replace('\n', " ")),
+        };
+        text.push_str(&format!("\n\n// ==== workflow('{name}') ====\n{body}"));
     }
     text
 }
@@ -1542,18 +1554,35 @@ return { found, total };
             body: format!("return '{name}';"),
         };
         let nested = nested_scripts(&script, |name| match name {
-            "missing" => Err("無い".to_owned()),
+            "missing" => Err("壊れている。".to_owned()),
             _ => Ok(child(name)),
         });
         let names: Vec<&str> = nested.keys().map(String::as_str).collect();
-        assert_eq!(names, ["a", "b", "c"]);
+        assert_eq!(names, ["a", "b", "c", "missing"]);
         let text = approval_text("src", &json!({"n": 1}), &nested);
         assert!(text.starts_with("src\n") && text.contains("\"n\": 1"));
         assert!(text.contains("workflow('b')") && text.contains("return 'b';"));
+        assert!(text.contains("// not run: 壊れている。"));
         // 入れ子も引数も無ければ、スクリプトのまま。
         assert_eq!(approval_text("src", &Value::Null, &Nested::new()), "src");
         let load = approved_loader(nested);
         assert_eq!(load("a").unwrap().body, "return 'a';");
-        assert!(load("missing").is_err() && load("other").is_err());
+        // 読めなかった理由と、名前を直接書いていないことを分けて伝える。
+        let missing = load("missing").unwrap_err();
+        assert!(missing.contains("壊れている。") && !missing.contains("string literal"));
+        let other = load("other").unwrap_err();
+        assert!(other.contains("workflow('other')") && other.contains("string literal"));
+    }
+
+    #[test]
+    fn 見つからないときは読み込めなかったファイルと理由を返す() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("broken.js"), "return 1;").unwrap();
+        let error = find_script(&[dir.path().to_path_buf()], "child").unwrap_err();
+        assert!(error.contains("child was found"), "{error}");
+        assert!(
+            error.contains("broken.js: The script must begin"),
+            "{error}"
+        );
     }
 }

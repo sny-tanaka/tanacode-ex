@@ -513,7 +513,7 @@ pub(crate) fn outside_read_guard(path: &Path, home: &Path) -> Option<SensitivePa
 }
 
 /// git の動きを変える物を置くフォルダ。
-const GIT_FOLDERS: [&str; 3] = [".git", ".husky", ".githooks"];
+const GIT_FOLDERS: [&str; 4] = [".git", ".husky", ".githooks", ".git-hooks"];
 /// 根の直下にあると、git がその根を git のディレクトリとして読む材料になるファイル（小文字）。
 const GIT_LAYOUT_FILES: [&str; 3] = ["head", "config", "commondir"];
 /// 同じく、根の直下のフォルダ（小文字）。
@@ -537,6 +537,28 @@ const GIT_HOOK_NAMES: [&str; 17] = [
     "post-index-change",
     "fsmonitor-watchman",
     "reference-transaction",
+];
+/// フックで動かす物を書く設定の、ファイルの名前（小文字。先頭の点は外して比べる）。名前は各ツールの文書による
+/// （pre-commit・prek・Overcommit・lint-staged・Husky）。
+const HOOK_CONFIG_FILES: [&str; 7] = [
+    "pre-commit-config.yaml",
+    "pre-commit-config.yml",
+    "prek.toml",
+    "overcommit.yml",
+    "local-overcommit.yml",
+    "lintstagedrc",
+    "huskyrc",
+];
+/// 同じく、拡張子を外した名前（lefthook・lint-staged・simple-git-hooks・Husky。拡張子は yml・toml・json・js など、
+/// ツールごとにいくつもある）。
+const HOOK_CONFIG_STEMS: [&str; 7] = [
+    "lefthook",
+    "lefthook-local",
+    "lintstagedrc",
+    "lint-staged.config",
+    "simple-git-hooks",
+    "huskyrc",
+    "husky.config",
 ];
 /// 秘密を置くフォルダ。
 const SECRET_FOLDERS: [&str; 5] = [".ssh", ".aws", ".gnupg", ".docker", ".kube"];
@@ -764,6 +786,14 @@ fn sensitive_path(relative: &Path) -> Option<SensitivePath> {
     {
         return Some(SensitivePath::GitDir);
     }
+    let plain = name.trim_start_matches('.');
+    if HOOK_CONFIG_FILES.contains(&plain)
+        || plain
+            .rsplit_once('.')
+            .is_some_and(|(stem, _)| HOOK_CONFIG_STEMS.contains(&stem))
+    {
+        return Some(SensitivePath::GitDir);
+    }
     // リポジトリの設定が `include.path` で作業フォルダの中の物を読むことがある（`.gitconfig.local` なども）。
     if name.starts_with(GIT_CONFIG_FILE) {
         return Some(SensitivePath::GitConfig);
@@ -821,6 +851,8 @@ fn sensitive_path(relative: &Path) -> Option<SensitivePath> {
                 | "makefile"
                 | "gnumakefile"
                 | "package.json"
+                | "package.yaml"
+                | "pyproject.toml"
                 | "package-lock.json"
                 | "npm-shrinkwrap.json"
                 | "yarn.lock"
@@ -3635,6 +3667,19 @@ mod tests {
             ("scripts/pre-commit", SensitivePath::GitDir),
             (".gitconfig", SensitivePath::GitConfig),
             ("tools/.gitconfig.local", SensitivePath::GitConfig),
+            (".pre-commit-config.yaml", SensitivePath::GitDir),
+            (".pre-commit-config.yml", SensitivePath::GitDir),
+            ("tools/prek.toml", SensitivePath::GitDir),
+            ("tools/lefthook.yml", SensitivePath::GitDir),
+            (".lefthook.toml", SensitivePath::GitDir),
+            (".config/lefthook-local.json", SensitivePath::GitDir),
+            (".lintstagedrc", SensitivePath::GitDir),
+            (".lintstagedrc.json", SensitivePath::GitDir),
+            ("tools/lint-staged.config.mjs", SensitivePath::GitDir),
+            (".simple-git-hooks.cjs", SensitivePath::GitDir),
+            (".huskyrc.js", SensitivePath::GitDir),
+            (".local-overcommit.yml", SensitivePath::GitDir),
+            (".git-hooks/pre_commit/x.rb", SensitivePath::GitDir),
         ] {
             let ask = Route::AskMaster(Risk::SensitivePath(kind));
             assert_eq!(route(relative, false), ask, "{relative}");
@@ -3655,6 +3700,8 @@ mod tests {
             "src/hooks/use_state.ts",
             "src/objects/a.rs",
             "head.txt",
+            "docs/lefthook.md/a.txt",
+            "src/lint_staged.rs",
             ".gitignore",
         ] {
             assert_eq!(

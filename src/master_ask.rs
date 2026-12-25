@@ -321,6 +321,8 @@ fn parse_question(args: &Value, questions: &[crate::question::Question]) -> Opti
                             .filter(|notes| !notes.is_empty())
                             .map(str::to_owned),
                         preview,
+                        // マスターの回答は人の文ではない。
+                        typed: false,
                     })
                 })
                 .collect::<Option<Vec<_>>>()?;
@@ -813,7 +815,7 @@ pub(crate) fn source_text(
             "tanacode-ex (a notice, which may quote agents, commands or files), {NOT_USER}"
         ),
         TaskSource::Quoting => "the user, but it also quotes titles written by an agent or code from files. Only the words shown separately below are the user's.".to_owned(),
-        TaskSource::Answer => "tanacode-ex, to deliver the user's answers to questions that the agent asked. The questions are the agent's words. Only the answers shown separately below are the user's.".to_owned(),
+        TaskSource::Answer => "tanacode-ex, to deliver the user's answers to questions that the agent asked. The questions are the agent's words. Which options the user picked and what the user typed are shown separately below.".to_owned(),
     };
     let mut text = format!("Who wrote the current task: {who}\n");
     let request = words.request.as_deref().unwrap_or_default();
@@ -823,31 +825,54 @@ pub(crate) fn source_text(
         text.push_str(&own_block("USER", "The user's latest request", request));
     }
     if !words.answers.is_empty() {
-        let numbered = |line: &dyn Fn(&crate::question::Answer) -> String| {
-            let lines = words.answers.iter().enumerate();
-            let lines: Vec<String> = lines
-                .map(|(at, answer)| format!("{}. {}", at + 1, clip(&line(answer))))
-                .collect();
-            lines.join("\n")
-        };
+        let line = |text: &str| crate::tools::truncate_chars(&one_line(text), ANSWER_LINE_CHARS);
+        let (mut asked, mut own) = (Vec::new(), Vec::new());
+        for (at, answer) in words.answers.iter().enumerate() {
+            let number = at + 1;
+            asked.push(format!("{number}. Question: {}", line(&answer.question)));
+            if answer.typed {
+                own.push(format!("{number}. {}", line(&answer.answer)));
+            } else {
+                asked.push(format!(
+                    "{number}. The user picked: {}",
+                    line(&answer.answer)
+                ));
+            }
+            if let Some(preview) = &answer.preview {
+                asked.push(format!(
+                    "{number}. Preview of the picked option: {}",
+                    line(preview)
+                ));
+            }
+            if let Some(notes) = &answer.notes {
+                own.push(format!("{number}. {}", line(notes)));
+            }
+        }
         text.push_str(&own_block(
             "AGENT",
-            "What the agent asked the user after that (the agent's words, not the user's)",
-            &numbered(&|answer| match &answer.preview {
-                Some(preview) => format!("{}\nPreview: {preview}", answer.question),
-                None => answer.question.clone(),
-            }),
+            "What the agent asked the user after that, and which options the user picked (all of it is the agent's wording; picking an option answers only that question)",
+            &asked.join("\n"),
         ));
-        text.push_str(&own_block(
-            "USER",
-            "What the user chose or typed for each question, by number (it answers only that question)",
-            &numbered(&|answer| match &answer.notes {
-                Some(notes) => format!("{}\nNotes: {notes}", answer.answer),
-                None => answer.answer.clone(),
-            }),
-        ));
+        if !own.is_empty() {
+            text.push_str(&own_block(
+                "USER",
+                "What the user typed as an answer, by question number",
+                &own.join("\n"),
+            ));
+        }
     }
     text
+}
+
+/// 質問と回答の 1 行の長さの上限。
+const ANSWER_LINE_CHARS: usize = 500;
+
+/// 改行と続いた空白をたたんで 1 行にします（番号の付いた行に見せかけられないように）。
+fn one_line(text: &str) -> String {
+    text.split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// 書いた人が 1 人の文を、毎回変わる印の間に入れます。
@@ -1189,7 +1214,7 @@ fn action_text(action: ActionKind) -> &'static str {
 fn sensitive_text(path: SensitivePath) -> &'static str {
     match path {
         SensitivePath::GitDir => {
-            "a file that changes how git behaves (.git, hooks, submodules, or HEAD, config, objects, refs or hooks at the top of the folder)"
+            "a file that changes how git behaves (.git, hooks and the settings of hook managers, submodules, or HEAD, config, objects, refs or hooks at the top of the folder)"
         }
         SensitivePath::Secrets => "a file that may hold secrets (.env, keys, credentials)",
         SensitivePath::AgentConfig => {

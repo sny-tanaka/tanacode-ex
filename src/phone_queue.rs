@@ -206,7 +206,13 @@ impl TanacodeApp {
         };
         typed.leaving = Some(token.to_owned());
         let (stored, names) = (delivery.images.clone(), typed.image_names.clone());
-        let text = delivery.text.clone();
+        // 送り直した文は、どこが引用かをスマホが持たないので、人の書いた分だけを戻す。
+        let quoted = typed
+            .parts
+            .quotes()
+            .is_some_and(|quotes| !quotes.is_empty());
+        let own = typed.parts.own_text().filter(|_| quoted);
+        let text = own.unwrap_or_else(|| delivery.text.clone());
         let quote = entry_quote::of_delivery(delivery);
         self.save_agent(index);
         let (files, lost) = self.drafts_for_phone(&stored, &names);

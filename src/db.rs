@@ -804,6 +804,7 @@ impl Db {
         db.migrate()?;
         // 版を上げずに足した表。前の版は知らない表に触れないので、同じ版のまま行き来できる。
         db.conn.execute_batch(PAST_USER_NAMES)?;
+        db.conn.execute_batch(crate::scheduled::PARTS_SCHEMA)?;
         Ok(db)
     }
 

@@ -123,6 +123,8 @@ pub(super) struct Outgoing {
     pub prompt: String,
     /// 会話の題のもと。
     pub title: String,
+    /// `text` を、書いた人ごとに分けた物（送る側が決める。決めなければ分けられない文）。
+    pub parts: crate::judge::UserText,
     pub request: Request,
     pub placed: Placed,
 }
@@ -650,6 +652,7 @@ impl TanacodeApp {
             shown,
             prompt,
             title,
+            parts: Default::default(),
             request,
             placed,
         })
@@ -738,6 +741,18 @@ impl TanacodeApp {
         files: &[PhoneFile],
         now: f64,
     ) -> SendOutcome {
+        self.send_from_phone_quoting(index, (text, quote), &[], files, now)
+    }
+
+    /// [`Self::send_from_phone`] と同じですが、`text` にアプリが添えた引用 `quotes` が入っています。
+    pub(super) fn send_from_phone_quoting(
+        &mut self,
+        index: usize,
+        (text, quote): (&str, Option<PostQuote>),
+        quotes: &[String],
+        files: &[PhoneFile],
+        now: f64,
+    ) -> SendOutcome {
         // 作業中の `/compact` などは、Mac の入力欄と同じく積まずに断る（スマホは文を入力欄に残す）。
         let command = self.expand_command(index, text);
         if let Some(key) = self.command_refusal(index, command.as_ref()) {
@@ -757,10 +772,13 @@ impl TanacodeApp {
             return SendOutcome::refused(self.l.t("phone_comments_gone"));
         }
         let body = crate::review::compose(text, &comments, &self.l.t("review_prompt"));
-        self.agents[index].note_quoted_code(&comments);
+        let code = comments.iter().map(crate::review::ReviewComment::quoted);
+        let quotes: Vec<String> = quotes.iter().cloned().chain(code).collect();
+        let parts = crate::judge::UserText::split(&body, &quotes);
         let Some(mut out) = self.outgoing(body.clone(), body, items) else {
             return SendOutcome::refused(self.l.t("post_images_failed"));
         };
+        out.parts = parts;
         // スマホの画面で人が打った文の `@サーバー:URI` も、入力欄と同じく拾って構造で渡す（確認なしで読む）。置けなかった
         // 依頼の物を、別の依頼に残さないよう、置いたあとに拾う。
         let resources = self.typed_resource_mentions(index, text);
@@ -786,8 +804,8 @@ impl TanacodeApp {
         self.open_request(index, &mut out.request, entry_quote::closed(quote.as_ref()));
         self.agents[index].mentioned_resources = resources;
         let item = ChatItem::User(out.shown);
-        let source = crate::judge::TaskSource::User;
-        if let Err(key) = self.start_run(index, item, out.request, &out.title, source, now) {
+        let task = crate::judge::Task::User(out.parts);
+        if let Err(key) = self.start_run(index, item, out.request, &out.title, task, now) {
             self.take_back(&out.placed);
             return SendOutcome::refused(self.l.t(key));
         }

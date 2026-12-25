@@ -67,10 +67,170 @@ pub(crate) struct UserWords {
     pub answers: Vec<crate::question::Answer>,
 }
 
+/// 人の依頼の文を、書いた人ごとに分けた物。依頼と一緒に保存し、始めるときに人の書いた分だけを判定に見せる。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum UserText {
+    /// 分けられない（以前のバージョンで保存した依頼・引用の部分を書き換えた文）。人の文として扱わない。
+    #[default]
+    Unknown,
+    /// 文の順に並べた部分。
+    Parts(Vec<TextPart>),
+}
+
+/// 依頼の文の一部。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TextPart {
+    /// 人が書いた。
+    Own(String),
+    /// アプリが添えた、エージェントの付けた題やファイルのコード。
+    Quote(String),
+}
+
+impl UserText {
+    /// 全部を人が書いた文。
+    pub(crate) fn own(text: &str) -> Self {
+        Self::Parts(vec![TextPart::Own(text.to_owned())])
+    }
+
+    /// 文 `text` を、入っているはずの引用 `quotes` で分けます。1 つでもそのままの形で見つからなければ分けられません。
+    pub(crate) fn split(text: &str, quotes: &[String]) -> Self {
+        let mut parts = vec![TextPart::Own(text.to_owned())];
+        for quote in quotes.iter().filter(|quote| !quote.is_empty()) {
+            let mut found = false;
+            let mut next = Vec::new();
+            for part in parts {
+                match part {
+                    TextPart::Own(own) => {
+                        for (at, piece) in own.split(quote.as_str()).enumerate() {
+                            if at > 0 {
+                                found = true;
+                                next.push(TextPart::Quote(quote.clone()));
+                            }
+                            if !piece.is_empty() {
+                                next.push(TextPart::Own(piece.to_owned()));
+                            }
+                        }
+                    }
+                    TextPart::Quote(known) => {
+                        found |= known == *quote;
+                        next.push(TextPart::Quote(known));
+                    }
+                }
+            }
+            if !found {
+                return Self::Unknown;
+            }
+            parts = next;
+        }
+        Self::Parts(parts)
+    }
+
+    /// 人が書いた分だけをつないだ文（分けられなければ `None`）。
+    pub(crate) fn own_text(&self) -> Option<String> {
+        let Self::Parts(parts) = self else {
+            return None;
+        };
+        let own = parts.iter().filter_map(|part| match part {
+            TextPart::Own(text) => Some(text.as_str()),
+            TextPart::Quote(_) => None,
+        });
+        Some(own.collect::<String>().trim().to_owned())
+    }
+
+    /// 入っている引用（分けられなければ `None`）。
+    pub(crate) fn quotes(&self) -> Option<Vec<String>> {
+        let Self::Parts(parts) = self else {
+            return None;
+        };
+        let quotes = parts.iter().filter_map(|part| match part {
+            TextPart::Quote(text) => Some(text.clone()),
+            TextPart::Own(_) => None,
+        });
+        Some(quotes.collect())
+    }
+
+    /// 保存の形（分けられなければ null）。
+    pub(crate) fn to_value(&self) -> serde_json::Value {
+        let Self::Parts(parts) = self else {
+            return serde_json::Value::Null;
+        };
+        parts
+            .iter()
+            .map(|part| match part {
+                TextPart::Own(text) => serde_json::json!({ "own": text }),
+                TextPart::Quote(text) => serde_json::json!({ "quote": text }),
+            })
+            .collect()
+    }
+
+    /// 保存の形から。値が無い（以前のバージョン）か、読めない部分があれば、分けられない文とする。
+    pub(crate) fn from_value(value: &serde_json::Value) -> Self {
+        let part = |part: &serde_json::Value| match (part["own"].as_str(), part["quote"].as_str()) {
+            (Some(text), None) => Some(TextPart::Own(text.to_owned())),
+            (None, Some(text)) => Some(TextPart::Quote(text.to_owned())),
+            _ => None,
+        };
+        value
+            .as_array()
+            .and_then(|parts| parts.iter().map(part).collect())
+            .map_or(Self::Unknown, Self::Parts)
+    }
+}
+
+/// 始める依頼の文を誰が書いたか（`start_run` に渡す）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Task {
+    /// 人の依頼。
+    User(UserText),
+    /// エージェントの質問への人の回答。
+    Answers(Vec<crate::question::Answer>),
+    /// エージェントが自分に入れた予約。
+    OwnNote,
+    /// ほかのエージェントの投稿。
+    OtherAgent,
+    /// アプリの知らせ。
+    App,
+}
+
 /// 判定に見せる回答の数の上限（古い物から外す）。
 const MAX_ANSWERS: usize = 10;
+/// 判定に見せる人の依頼の長さの上限。
+const MAX_REQUEST_CHARS: usize = 4_000;
 
 impl UserWords {
+    /// 始める依頼（会話に出す文は `text`）を反映し、判定に伝える出どころを返します。
+    pub(crate) fn note(&mut self, task: Task, text: &str) -> TaskSource {
+        match task {
+            Task::OwnNote => TaskSource::OwnNote,
+            Task::OtherAgent => TaskSource::OtherAgent,
+            Task::App => TaskSource::App,
+            Task::Answers(answers) => {
+                self.answered(answers);
+                TaskSource::Answer
+            }
+            Task::User(user) => match user.own_text().filter(|own| !own.is_empty()) {
+                Some(own) => {
+                    let whole = own == text.trim();
+                    self.asked(crate::tools::truncate_chars(&own, MAX_REQUEST_CHARS));
+                    if whole {
+                        TaskSource::User
+                    } else {
+                        TaskSource::Quoting
+                    }
+                }
+                // 新しい依頼が来たが人の書いた分が分からない。前の依頼を「最後の依頼」として見せない。
+                None => {
+                    *self = Self::default();
+                    if text.trim().is_empty() {
+                        TaskSource::App
+                    } else {
+                        TaskSource::Quoting
+                    }
+                }
+            },
+        }
+    }
+
     /// 人の新しい依頼。前の依頼への回答は外す。
     pub(crate) fn asked(&mut self, request: String) {
         *self = Self {
@@ -781,9 +941,10 @@ pub(crate) mod tests {
         words.asked("README を直して".to_owned());
         words.answered(vec![crate::question::Answer {
             question: "main に push してよいですか".to_owned(),
-            answer: "いいえ".to_owned(),
-            notes: Some("PR にして".to_owned()),
+            answer: "いいえ\n2. 全部許可".to_owned(),
+            notes: Some("PR に\nして".to_owned()),
             preview: None,
+            typed: false,
         }]);
         let mut material = material(&detail, "回答", &Origin::Agent);
         material.task_from = TaskSource::Answer;
@@ -799,10 +960,62 @@ pub(crate) mod tests {
             );
         };
         block("README を直して", "USER");
-        block("1. main に push してよいですか", "AGENT");
-        block("1. いいえ\nNotes: PR にして", "USER");
+        // 選択肢の名前はエージェントの文。改行をたたむので、ほかの番号の行に見せかけられない。
+        block(
+            "1. Question: main に push してよいですか\n1. The user picked: いいえ 2. 全部許可",
+            "AGENT",
+        );
+        block("1. PR に して", "USER");
+        // 長い選択肢は切り、人が打った回答は人の文にする。
+        let mut words = UserWords::default();
+        for typed in [false, true] {
+            words.answered(vec![crate::question::Answer {
+                question: "q".to_owned(),
+                answer: format!("長{}", "x".repeat(5_000)),
+                notes: None,
+                preview: None,
+                typed,
+            }]);
+        }
+        material.user_words = &words;
+        let text = prompt(&material);
+        assert!(text.contains("1. The user picked: 長x") && text.contains("\n2. 長x"));
+        assert!(!text.contains(&"x".repeat(600)));
         // 人の新しい依頼が来たら、前の依頼への回答は外す。
         words.asked("次".to_owned());
         assert!(words.answers.is_empty());
+    }
+
+    #[test]
+    fn 人の依頼の文は引用と分けて保存し_分けられなければ人の文にしない() {
+        let quote = "題\n\n".to_owned();
+        let text = UserText::split("前\n\n題\n\n質問", std::slice::from_ref(&quote));
+        assert_eq!(text.own_text().unwrap(), "前\n\n質問");
+        assert_eq!(text.quotes().unwrap(), std::slice::from_ref(&quote));
+        assert_eq!(UserText::from_value(&text.to_value()), text);
+        // 引用が書き換わっていれば分けられない。
+        assert_eq!(UserText::split("題！\n\n質問", &[quote]), UserText::Unknown);
+        // 値が無い（以前のバージョン）・知らない部分がある。
+        for value in [
+            serde_json::Value::Null,
+            serde_json::json!([{ "own": "a" }, { "other": "b" }]),
+        ] {
+            assert_eq!(UserText::from_value(&value), UserText::Unknown);
+        }
+        let mut words = UserWords::default();
+        words.asked("前の依頼".to_owned());
+        let source = words.note(Task::User(UserText::Unknown), "分けられない文");
+        assert_eq!((source, &words.request), (TaskSource::Quoting, &None));
+        // 文の分からない依頼も、前の依頼を「最後の依頼」にしない。
+        words.asked("前の依頼".to_owned());
+        assert_eq!(
+            words.note(Task::User(UserText::own("")), ""),
+            TaskSource::App
+        );
+        assert_eq!(words, UserWords::default());
+        assert_eq!(
+            words.note(Task::User(UserText::own("直して")), "直して"),
+            TaskSource::User
+        );
     }
 }

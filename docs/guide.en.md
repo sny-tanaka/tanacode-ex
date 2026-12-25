@@ -178,6 +178,8 @@ While an image is open in the editor, ⌘+ and ⌘- zoom the image. To zoom the 
 
 tanacode-ex reads skills in the Claude Code format and parts of the plugins installed in Claude Code (skills, commands, agents, workflows and so on). See [Safety and privacy](privacy-and-safety.en.md#what-runs-without-these-checks) for how tools allowed by a skill are handled.
 
+When a workflow script calls another workflow, write the name directly, like `workflow('review')`. The confirmation shows what the called workflow does, so a name passed as a variable or an expression causes an error.
+
 ## Using it from your phone
 
 ### Remote access

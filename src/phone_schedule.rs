@@ -142,6 +142,8 @@ impl TanacodeApp {
                 let resources = self.typed_resource_mentions(index, &request.text);
                 match self.scheduled.add(&key, &request.text, *at, By::User, now) {
                     Ok(message) => {
+                        let parts = crate::judge::UserText::own(&request.text);
+                        self.scheduled.set_parts(&message.id, &parts);
                         if !resources.is_empty() {
                             self.scheduled.set_resources(&message.id, &resources);
                         }
@@ -173,13 +175,18 @@ impl TanacodeApp {
                 let Some(message) = mine(self, id).filter(|message| message.by == By::User) else {
                     return gone;
                 };
+                // 送り直した文は、どこが引用かをスマホが持たないので、人の書いた分だけを戻す。
+                let parts = self.scheduled.parts(id);
+                let quoted = parts.quotes().is_some_and(|quotes| !quotes.is_empty());
+                let own = parts.own_text().filter(|_| quoted);
+                let text = own.unwrap_or_else(|| message.text.clone());
                 let quote = message.quote.as_ref().map(|quote| {
                     let view = self.entry_quote_view(index, quote);
                     entry_quote::for_phone(&self.l, (&quote.post, quote.part), &view)
                 });
                 json!({
                     "state": "ready",
-                    "text": message.text,
+                    "text": text,
                     "files": [],
                     "lost": [],
                     "quote": quote,

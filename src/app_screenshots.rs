@@ -432,6 +432,7 @@ fn sample_app(workspace: &std::path::Path) -> TanacodeApp {
                 answer: "税率ごとに分ける".to_owned(),
                 notes: Some("軽減税率を入れたときにも使うため".to_owned()),
                 preview: None,
+                typed: false,
             }],
             declined: false,
             closed: false,

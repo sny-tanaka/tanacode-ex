@@ -3,7 +3,7 @@
 //!
 //! 画面は Runtime の出来事（`UiEvent`）を受けて描くだけで、会話の進行やツールの実行は持ちません。
 
-use crate::judge::TaskSource;
+use crate::judge::{Task, TaskSource, UserText};
 use crate::jump_latest::JumpToLatest;
 use crate::review::ReviewComment;
 use crate::scheduled::By;
@@ -961,6 +961,8 @@ struct WaitingSkill {
     invoked: crate::skills::Invoked,
     /// 会話に出した文。
     shown: String,
+    /// `shown` を、書いた人ごとに分けた物。
+    parts: UserText,
     /// モデルに渡す、本文の後ろに足す文（レビューのコメントなど。スキルの本文は Runtime が依頼の始めに作る）。
     prompt: String,
     /// `prompt` に入れる引用（ID だけの形。始め直すときに、今の中身を入れる）。
@@ -1099,10 +1101,9 @@ struct Agent {
     /// 人が書いた物だけを集めた物。人の文でない依頼（予約・ほかのエージェントの投稿など）で動くとき、判定に別に見せる。
     /// 保存しない。
     user_words: crate::judge::UserWords,
-    /// 次に始める依頼が届ける、質問への人の回答（`start_run` の頭で取り出す）。
-    delivering_answers: Vec<question::Answer>,
-    /// ウォークスルーなどの質問に添えた、人の書いていない文（題・コード）。人の依頼の文から除くために持つ。
-    quoted_heads: Vec<String>,
+    /// 入力欄の文に、アプリが入れた引用（ウォークスルーの題・コード）。送るときに人の書いた分と分ける。分けられない文が
+    /// 入っていれば `None`。入力欄と同じく保存しない。
+    input_quotes: Option<Vec<String>>,
     /// 最後に始めた依頼で判定に渡した出どころと人の最後の依頼（テストで見る）。
     #[cfg(test)]
     started_with: (TaskSource, crate::judge::UserWords),
@@ -1354,59 +1355,36 @@ const MAX_NOTICES: usize = 4;
 const NOTICE_TEXT_CHARS: usize = 80;
 /// スタンプの知らせに引く、投稿の頭の長さ（字）。
 const STAMP_QUOTE_CHARS: usize = 40;
-/// 人の書いていない文（`Agent::quoted_heads`）を覚える数の上限。
-const MAX_QUOTED_HEADS: usize = 200;
 
 impl Agent {
-    /// ウォークスルーなどの質問に添えた、人の書いていない文を覚えます。
-    fn note_quoted(&mut self, asked: &crate::walkthrough::Asked) {
-        self.note_heads(std::iter::once(asked.head.clone()));
-    }
-
-    /// レビューのコメントに引用したコードを、人の書いていない文として覚えます。
-    fn note_quoted_code(&mut self, comments: &[ReviewComment]) {
-        self.note_heads(comments.iter().map(ReviewComment::quoted));
-    }
-
-    fn note_heads(&mut self, heads: impl Iterator<Item = String>) {
-        for head in heads.filter(|head| !head.is_empty()) {
-            self.quoted_heads.retain(|known| *known != head);
-            self.quoted_heads.push(head);
-        }
-        let extra = self.quoted_heads.len().saturating_sub(MAX_QUOTED_HEADS);
-        self.quoted_heads.drain(..extra);
-    }
-
-    /// 始める依頼の文 `text` から、人の書いた物（`user_words`）を更新し、判定に伝える出どころを決めます。
-    fn note_task(
-        &mut self,
-        source: TaskSource,
-        text: &str,
-        answers: Vec<question::Answer>,
-    ) -> TaskSource {
-        match source {
-            TaskSource::User => {}
-            TaskSource::Answer => {
-                self.user_words.answered(answers);
-                return source;
+    /// 入力欄の後ろに、引用の入った文を足します。`quotes` はその引用（分けられない文なら `None`）。
+    fn append_input(&mut self, text: &str, quotes: Option<Vec<String>>) {
+        self.forget_empty_input();
+        append_draft(&mut self.input, text);
+        self.input_quotes = match (self.input_quotes.take(), quotes) {
+            (Some(mut known), Some(quotes)) => {
+                known.extend(quotes);
+                Some(known)
             }
-            _ => return source,
+            _ => None,
+        };
+    }
+
+    /// 入力欄が空なら、前の文に入っていた引用を忘れます。
+    fn forget_empty_input(&mut self) {
+        if self.input.trim().is_empty() {
+            self.input_quotes = Some(Vec::new());
         }
-        // 人の依頼が来たが文が分からない。前の依頼を「最後の依頼」として見せないよう、分からないことにする。
-        if text.trim().is_empty() {
-            self.user_words = Default::default();
-            return TaskSource::App;
-        }
-        let mut words = text.to_owned();
-        for head in &self.quoted_heads {
-            words = words.replace(head.as_str(), "");
-        }
-        let quoting = words != text;
-        self.user_words.asked(truncate_chars(words.trim(), 4_000));
-        if quoting {
-            TaskSource::Quoting
-        } else {
-            TaskSource::User
+    }
+
+    /// 入力欄の文に、レビューのコメント `comments` を添えた文 `text` を、書いた人ごとに分けます。
+    fn split_input(&self, text: &str, comments: &[ReviewComment]) -> UserText {
+        match &self.input_quotes {
+            Some(known) => {
+                let code = comments.iter().map(ReviewComment::quoted);
+                UserText::split(text, &known.iter().cloned().chain(code).collect::<Vec<_>>())
+            }
+            None => UserText::Unknown,
         }
     }
 
@@ -1439,8 +1417,7 @@ impl Agent {
             passing: false,
             answering_member: false,
             user_words: Default::default(),
-            delivering_answers: Vec::new(),
-            quoted_heads: Vec::new(),
+            input_quotes: Some(Vec::new()),
             #[cfg(test)]
             started_with: Default::default(),
             asked_human: false,
@@ -8842,7 +8819,7 @@ impl TanacodeApp {
             item,
             Request::Remote(prompt),
             &title,
-            TaskSource::User,
+            Task::User(UserText::own(&title)),
             now,
         ) {
             Ok(()) => true,
@@ -13096,16 +13073,20 @@ impl TanacodeApp {
         self.deliver_unless(index, delivery, now, held);
     }
 
-    /// 届いた依頼の文（`Delivery::text`）を誰が書いたか。人が打った依頼と `/名前` の依頼は人の文で、投稿は書いた人で
+    /// 届いた依頼の文（`Delivery::text`）を誰が書いたか。人が打った依頼は分けて持った文で、投稿は書いた人で
     /// 決めます。確認への答え・スタンプ・マスターへの確認は、きっかけの投稿があっても本文を渡さない（`read_posts` に
     /// 入らない）ので、アプリの知らせです。
-    fn delivery_source(&self, delivery: &Delivery) -> TaskSource {
-        if delivery.typed().is_some() || delivery.skill.is_some() {
-            return TaskSource::User;
+    fn delivery_task(&self, delivery: &Delivery) -> Task {
+        if let Some(typed) = delivery.typed() {
+            return Task::User(typed.parts.clone());
+        }
+        // 確認のあとに積み直したスキルの依頼は、書いた人ごとに分けた文を持たない。
+        if delivery.skill.is_some() {
+            return Task::User(UserText::Unknown);
         }
         let posts = match &delivery.reason {
             DeliveryReason::Unmentioned { posts, .. } => posts.as_slice(),
-            DeliveryReason::Answered(_) => return TaskSource::Answer,
+            DeliveryReason::Answered(answers) => return Task::Answers(answers.clone()),
             DeliveryReason::Mention | DeliveryReason::Typed(_) => {
                 std::slice::from_ref(&delivery.post)
             }
@@ -13120,11 +13101,11 @@ impl TanacodeApp {
             .map(|post| Some(channel?.find_any(post)?.author.clone()))
             .collect();
         match authors.as_deref() {
-            None | Some([]) => TaskSource::App,
+            None | Some([]) => Task::App,
             Some(authors) if authors.iter().all(|author| *author == Member::User) => {
-                TaskSource::User
+                Task::User(UserText::own(&delivery.text))
             }
-            Some(_) => TaskSource::OtherAgent,
+            Some(_) => Task::OtherAgent,
         }
     }
 
@@ -13144,7 +13125,7 @@ impl TanacodeApp {
         // 始められなかったら、受け箱へそのまま戻す（呼んだスキルなどを取り出す前に写す）。
         let unstarted = delivery.typed().is_some().then(|| delivery.clone());
         let waiting = (delivery.channel.clone(), delivery.post.clone());
-        let source = self.delivery_source(&delivery);
+        let task = self.delivery_task(&delivery);
         let reason = delivery.reason.clone();
         let mut delivery = delivery;
         if let DeliveryReason::Unmentioned { thread, .. } = reason {
@@ -13233,6 +13214,10 @@ impl TanacodeApp {
             self.agents[index].sent_skill = Some(WaitingSkill {
                 invoked,
                 shown: shown.clone().unwrap_or_else(|| delivery.text.clone()),
+                parts: match &task {
+                    Task::User(parts) => parts.clone(),
+                    _ => UserText::Unknown,
+                },
                 prompt: closed.0,
                 quotes: closed.1,
                 images: images.clone(),
@@ -13260,10 +13245,7 @@ impl TanacodeApp {
             Some(shown) if delivery.text.trim().is_empty() => self.with_files_note(shown, &files),
             _ => delivery.text.clone(),
         };
-        if let DeliveryReason::Answered(answers) = &reason {
-            self.agents[index].delivering_answers = answers.clone();
-        }
-        let started = self.start_run(index, item, request, &title, source, now);
+        let started = self.start_run(index, item, request, &title, task, now);
         if let (Err(key), Some(unstarted)) = (started, unstarted) {
             // 始められなかった人の依頼は、受け箱の先頭に戻して止める（行も写しも残る。1 対 1 の入力欄は保存されないので、
             // そこへは移さない）。
@@ -13987,9 +13969,14 @@ impl TanacodeApp {
                 .replace("{name}", name),
             kind: NoticeKind::Info,
         };
-        if let Err(key) =
-            self.start_run(index, item, request, &waiting.shown, TaskSource::User, now)
-        {
+        if let Err(key) = self.start_run(
+            index,
+            item,
+            request,
+            &waiting.shown,
+            Task::User(waiting.parts.clone()),
+            now,
+        ) {
             self.agents[index].invoked_skill = None;
             self.agents[index].sent_skill = None;
             self.notify_error(self.l.t(key));
@@ -14360,10 +14347,11 @@ impl TanacodeApp {
         let review = self.l.t("review_prompt");
         let shown = crate::review::compose(&typed, &comments, &review);
         let prompt = crate::review::compose(&model_text, &comments, &review);
-        self.agents[current].note_quoted_code(&comments);
-        let Some(outgoing) = self.outgoing(shown, prompt, items) else {
+        let parts = self.agents[current].split_input(&shown, &comments);
+        let Some(mut outgoing) = self.outgoing(shown, prompt, items) else {
             return;
         };
+        outgoing.parts = parts.clone();
         let quote = self.quotes.get(&attached).cloned();
         // すぐ始められない間は、断らずに受け箱に取っておく。
         if let Some(hold) = self.hold_of(current) {
@@ -14400,6 +14388,7 @@ impl TanacodeApp {
             self.agents[current].sent_skill = Some(WaitingSkill {
                 invoked: invoked.clone(),
                 shown: shown.clone(),
+                parts: parts.clone(),
                 prompt: prompt.clone(),
                 quotes,
                 images: match &request {
@@ -14419,7 +14408,7 @@ impl TanacodeApp {
             ChatItem::User(shown),
             request,
             &title,
-            TaskSource::User,
+            Task::User(parts),
             now,
         ) {
             Ok(()) => {
@@ -14496,7 +14485,10 @@ impl TanacodeApp {
             mcp_resources: called.resources,
             read_posts: Vec::new(),
             quotes: entry_quote::closed(called.quote.as_ref()),
-            reason: DeliveryReason::Typed(store::Typed::new(image_names)),
+            reason: DeliveryReason::Typed(store::Typed {
+                parts: outgoing.parts,
+                ..store::Typed::new(image_names)
+            }),
         };
         self.agents[index].inbox.push_back(delivery);
         self.agents[index].queue_seq += 1;
@@ -14862,13 +14854,8 @@ impl TanacodeApp {
     fn send_prompt(&mut self, asked: &crate::walkthrough::Asked, now: f64) {
         let current = self.current();
         let prompt = asked.prompt();
-        self.agents[current].note_quoted(asked);
         if self.agent().busy || !self.agent().inbox.is_empty() {
-            let input = &mut self.agents[current].input;
-            if !input.trim().is_empty() {
-                input.push_str("\n\n");
-            }
-            input.push_str(&prompt);
+            self.agents[current].append_input(&prompt, asked.parts().quotes());
             self.toasts.info(self.l.t("prompt_moved_to_input"));
             return;
         }
@@ -14877,7 +14864,7 @@ impl TanacodeApp {
             ChatItem::User(prompt.clone()),
             Request::Prompt(prompt.clone()),
             &prompt,
-            TaskSource::User,
+            Task::User(asked.parts()),
             now,
         ) {
             Ok(()) => self.agents[current].to_latest = true,
@@ -14948,7 +14935,7 @@ impl TanacodeApp {
             text: self.l.t("compact_requested"),
             kind: NoticeKind::Compacted,
         };
-        self.start_run(index, item, Request::Compact, "", TaskSource::App, now)?;
+        self.start_run(index, item, Request::Compact, "", Task::App, now)?;
         self.agents[index].to_latest = true;
         Ok(())
     }
@@ -14996,7 +14983,7 @@ impl TanacodeApp {
     }
 
     /// セッションで依頼を始めます。会話には `item` を出し、モデルには `prompt` を渡します。
-    /// `source` は `title_from`（判定に今の依頼として見せる文）を誰が書いたか。
+    /// `task` は `title_from`（判定に今の依頼として見せる文）を誰が書いたか。
     /// 始められないときは、理由の文言のキーを返します。
     fn start_run(
         &mut self,
@@ -15004,7 +14991,7 @@ impl TanacodeApp {
         item: ChatItem,
         prompt: Request,
         title_from: &str,
-        source: TaskSource,
+        task: Task,
         now: f64,
     ) -> Result<(), &'static str> {
         // `/mcp__サーバー__プロンプト` で呼んだ prompt は、この依頼にだけ渡す。始められなかったときも残さない（残すと、
@@ -15018,7 +15005,6 @@ impl TanacodeApp {
         let reading_quotes = self.agents[index].reading_quotes.take();
         let passing = std::mem::take(&mut self.agents[index].passing);
         let answering_member = std::mem::take(&mut self.agents[index].answering_member);
-        let answers = std::mem::take(&mut self.agents[index].delivering_answers);
         // worktree の node_modules を用意している間は始めない（入力欄の字は残るので、終わってから送り直せる）。
         if self.preparing_worktrees.contains(&self.agents[index].key) {
             return Err("worktree_preparing");
@@ -15103,7 +15089,7 @@ impl TanacodeApp {
             own_worktree,
             title_from,
         );
-        env.request_from = self.agents[index].note_task(source, title_from, answers);
+        env.request_from = self.agents[index].user_words.note(task, title_from);
         env.user_words = self.agents[index].user_words.clone();
         #[cfg(test)]
         {
@@ -19629,6 +19615,7 @@ impl TanacodeApp {
         .show(ui, &mut input, &l, &mut custom);
         self.schedule_custom = custom;
         self.agents[current].input = input;
+        self.agents[current].forget_empty_input();
         if let (Some(list), Some(chosen)) = (&suggestions, events.chosen) {
             self.apply_suggestion(&list.action, chosen);
             focus_input_end(ui, input_id, &self.agent().input);
@@ -19953,14 +19940,7 @@ impl TanacodeApp {
             text: self.l.t("status_back_text"),
         };
         let prompt = crate::status::ENDED.to_owned();
-        if let Err(key) = self.start_run(
-            index,
-            item,
-            Request::Prompt(prompt),
-            "",
-            TaskSource::App,
-            now,
-        ) {
+        if let Err(key) = self.start_run(index, item, Request::Prompt(prompt), "", Task::App, now) {
             self.notify_error(self.l.t(key));
         }
         self.save_agent(index);
@@ -19979,6 +19959,8 @@ impl TanacodeApp {
         let now = store::now_secs();
         match self.scheduled.add(&key, &text, at, By::User, now) {
             Ok(message) => {
+                let parts = self.agents[current].split_input(&text, &[]);
+                self.scheduled.set_parts(&message.id, &parts);
                 if !resources.is_empty() {
                     self.scheduled.set_resources(&message.id, &resources);
                 }
@@ -20115,12 +20097,12 @@ impl TanacodeApp {
             let mut request = Request::Prompt(message.prompt());
             let quotes = entry_quote::closed(message.quote.as_ref());
             self.open_request(index, &mut request, quotes);
-            let source = match message.by {
-                By::User => TaskSource::User,
-                By::Agent => TaskSource::OwnNote,
-                By::UsageLimit | By::Update | By::Resume | By::Background => TaskSource::App,
+            let task = match message.by {
+                By::User => Task::User(self.scheduled.parts(&message.id)),
+                By::Agent => Task::OwnNote,
+                By::UsageLimit | By::Update | By::Resume | By::Background => Task::App,
             };
-            let started = self.start_run(index, item, request, &message.text, source, now);
+            let started = self.start_run(index, item, request, &message.text, task, now);
             match started {
                 Ok(()) => {
                     self.mark_run_quote(index, message.quote.clone());
@@ -20439,14 +20421,7 @@ impl TanacodeApp {
             prompt,
             title,
         } = wake;
-        match self.start_run(
-            index,
-            item,
-            Request::Prompt(prompt),
-            &title,
-            TaskSource::App,
-            now,
-        ) {
+        match self.start_run(index, item, Request::Prompt(prompt), &title, Task::App, now) {
             Ok(()) => {
                 for message in &left {
                     self.scheduled.remove(message);
@@ -20643,6 +20618,7 @@ impl TanacodeApp {
                 }
             }
             Some(composer::TrayAction::Button(index, ScheduleButton::Cancel)) => {
+                let parts = self.scheduled.parts(&messages[index].id);
                 let removed = self.scheduled.remove(&messages[index].id);
                 if removed
                     .as_ref()
@@ -20656,7 +20632,7 @@ impl TanacodeApp {
                 {
                     // 人の予約は入力欄に戻す（書き直して送れるように）。書きかけがあれば改行で後ろに足す。
                     let current = self.current();
-                    append_draft(&mut self.agents[current].input, &message.text);
+                    self.agents[current].append_input(&message.text, parts.quotes());
                     self.restore_entry_quote(current, message.quote);
                 }
             }
@@ -20909,7 +20885,8 @@ impl TanacodeApp {
             let names = delivery
                 .typed()
                 .map_or_else(Vec::new, |typed| typed.image_names.clone());
-            append_draft(&mut self.agents[index].input, &delivery.text);
+            let quotes = delivery.typed().and_then(|typed| typed.parts.quotes());
+            self.agents[index].append_input(&delivery.text, quotes);
             self.restore_attachments(key, &delivery.images, &names);
             self.restore_entry_quote(index, entry_quote::of_delivery(&delivery));
             self.note_queue_end(id.to_owned(), phone_queue::QueueEnd::Cancelled);
@@ -27149,7 +27126,7 @@ impl TanacodeApp {
             item(text.clone()),
             Request::Prompt(prompt),
             "",
-            TaskSource::App,
+            Task::App,
             now,
         ) {
             // 起こせた（`start_run` が印の止めを解く）。
@@ -37761,7 +37738,7 @@ mod tests {
             ChatItem::User("見て".to_owned()),
             Request::Prompt("見て".to_owned()),
             "見て",
-            TaskSource::User,
+            Task::User(UserText::own("見て")),
             0.0,
         )
         .unwrap();
@@ -40886,6 +40863,7 @@ mod tests {
                 answer: "B".to_owned(),
                 notes: None,
                 preview: None,
+                typed: false,
             }]
         };
         app.answer_card(0, &posted.id, CardReply::Question(answers()));
@@ -43620,6 +43598,7 @@ mod tests {
         };
         let invoked = crate::skills::Invoked::new("deploy", Some("now".to_owned()));
         app.agent_mut().sent_skill = Some(WaitingSkill {
+            parts: UserText::Unknown,
             invoked: invoked.clone(),
             shown: "/deploy now @github:issue://123".to_owned(),
             prompt: "Use the skill \"deploy\".\n\n出す: now".to_owned(),
@@ -43813,6 +43792,7 @@ mod tests {
         });
         let invoked = crate::skills::Invoked::new("deploy", Some("now".to_owned()));
         app.agent_mut().sent_skill = Some(WaitingSkill {
+            parts: UserText::Unknown,
             invoked: invoked.clone(),
             shown: "/deploy now".to_owned(),
             prompt: "Use the skill \"deploy\".\n\n出す: now".to_owned(),
@@ -43923,6 +43903,7 @@ mod tests {
             .unwrap()
             .grant_for_skill(&invoked.skill_call(), git_push_detail());
         app.agents[1].waiting_skill = Some(WaitingSkill {
+            parts: UserText::Unknown,
             invoked,
             shown: "/deploy".to_owned(),
             prompt: "Use the skill \"deploy\".".to_owned(),
@@ -44013,6 +43994,7 @@ mod tests {
         };
         let invoked_call = invoked.skill_call();
         app.agent_mut().sent_skill = Some(WaitingSkill {
+            parts: UserText::Unknown,
             invoked: invoked.clone(),
             shown: "/status".to_owned(),
             prompt: String::new(),
@@ -44063,6 +44045,7 @@ mod tests {
             background: false,
         };
         app.agent_mut().sent_skill = Some(WaitingSkill {
+            parts: UserText::Unknown,
             invoked: invoked.clone(),
             shown: "/status".to_owned(),
             prompt: String::new(),
@@ -55323,14 +55306,22 @@ mod tests {
         let invoked = crate::skills::Invoked::new("deploy", None);
         app.agents[0].invoked_skill = Some(invoked.clone());
         let item = ChatItem::User("/deploy".to_owned());
-        app.start_run(0, item, request, "/deploy", TaskSource::User, 5.0)
-            .unwrap();
+        app.start_run(
+            0,
+            item,
+            request,
+            "/deploy",
+            Task::User(UserText::own("/deploy")),
+            5.0,
+        )
+        .unwrap();
         settle_first(&mut app);
         for left in &app.agents[0].undelivered {
             assert!(!left.prompt.contains("前半の返事"), "{}", left.prompt);
         }
         // 確認を待ってから始め直す依頼も、ID だけの形で持つ。
         let waiting = WaitingSkill {
+            parts: UserText::Unknown,
             invoked,
             shown: "/deploy".to_owned(),
             prompt: String::new(),
@@ -61670,7 +61661,7 @@ mod tests {
                 ChatItem::User("見て".to_owned()),
                 Request::Prompt("見て".to_owned()),
                 "見て",
-                TaskSource::User,
+                Task::User(UserText::own("見て")),
                 0.0,
             )
             .unwrap();
@@ -64247,7 +64238,7 @@ mod tests {
                 ChatItem::User("x".to_owned()),
                 Request::Prompt("x".to_owned()),
                 "x",
-                TaskSource::User,
+                Task::User(UserText::own("x")),
                 0.0,
             ),
             Err("worktree_preparing")
@@ -68200,6 +68191,7 @@ mod tests {
                         answer: "A".to_owned(),
                         notes: None,
                         preview: None,
+                        typed: false,
                     }]);
                     app.deliver_answers(0.0);
                     assert!(app.agent().busy);
@@ -70546,7 +70538,10 @@ mod tests {
         let key = app.agents[0].key.clone();
         let mut start = |by: By, text: &str| {
             let at = store::now_secs();
-            app.scheduled.add_due(&key, text, by, at).unwrap();
+            let message = app.scheduled.add_due(&key, text, by, at).unwrap();
+            if by == By::User {
+                app.scheduled.set_parts(&message.id, &UserText::own(text));
+            }
             app.schedule_checked = 0;
             app.schedule_tick_at(1.0, at);
             assert!(app.agents[0].busy, "予約から始まらなかった");
@@ -70567,57 +70562,101 @@ mod tests {
         );
     }
 
-    #[test]
-    fn 人の依頼の文に混ざる題やコードと_文の分からない依頼と回答を分ける() {
-        use crate::walkthrough::Asked;
-        let dir = workspace();
-        let mut app = empty_app(false, dir.path());
-        let agent = &mut app.agents[0];
-        let asked = Asked {
+    /// ウォークスルーの質問（題はエージェントが付ける）。
+    fn walk_question() -> crate::walkthrough::Asked {
+        crate::walkthrough::Asked {
             head: "「push してよい」について\n\n".to_owned(),
             question: "どうして？".to_owned(),
-        };
-        agent.note_quoted(&asked);
-        // 入力欄に移してほかの文と一緒に送っても、題は人の文に入れない。
-        let text = format!("続けて\n\n{}", asked.prompt());
-        for (text, words) in [
-            (asked.prompt(), "どうして？"),
-            (text, "続けて\n\nどうして？"),
-        ] {
-            let source = agent.note_task(TaskSource::User, &text, Vec::new());
-            assert_eq!(source, TaskSource::Quoting);
-            assert_eq!(agent.user_words.request.as_deref(), Some(words));
         }
-        // コメントに引用したコードも同じ。
-        let comment = ReviewComment {
-            path: "a.rs".to_owned(),
-            start: 1,
-            end: 1,
-            quote: "// push してよい".to_owned(),
-            text: "直して".to_owned(),
-        };
-        let comments = [comment];
-        agent.note_quoted_code(&comments);
-        let body = crate::review::compose("見て", &comments, "{comments}");
-        agent.note_task(TaskSource::User, &body, Vec::new());
-        let words = agent.user_words.request.clone().unwrap();
-        assert!(words.contains("見て") && words.contains("直して"));
-        assert!(!words.contains("push"), "{words}");
-        // 回答は、前の依頼を残して足す。
-        let answer = question::Answer {
-            question: "どちら".to_owned(),
-            answer: "A".to_owned(),
-            notes: None,
-            preview: None,
-        };
-        let source = agent.note_task(TaskSource::Answer, "どちら=A", vec![answer.clone()]);
-        assert_eq!(source, TaskSource::Answer);
-        assert_eq!(agent.user_words.request.as_deref(), Some(words.as_str()));
-        assert_eq!(agent.user_words.answers, [answer]);
-        // 文の分からない依頼は人の文として扱わず、前の依頼も「最後の依頼」にしない。
-        let source = agent.note_task(TaskSource::User, " ", Vec::new());
-        assert_eq!(source, TaskSource::App);
-        assert_eq!(agent.user_words, Default::default());
+    }
+
+    /// 始めた依頼で判定に渡した、出どころと人の最後の依頼。
+    fn started(app: &TanacodeApp) -> (TaskSource, Option<String>) {
+        let (source, words) = app.agents[0].started_with.clone();
+        (source, words.request)
+    }
+
+    #[test]
+    fn 入力欄に移した質問の題は_送っても人の依頼の文に入らない() {
+        let dir = workspace();
+        // そのまま送る・人の文と一緒に送る・題を書き換えて送る・消してから別の文を打つ。
+        let asked = walk_question();
+        let edited = "「push してよい！」について\n\nどうして？".to_owned();
+        for (input, expected) in [
+            (asked.prompt(), (TaskSource::Quoting, Some("どうして？"))),
+            (
+                format!("続けて\n\n{}", asked.prompt()),
+                (TaskSource::Quoting, Some("続けて\n\nどうして？")),
+            ),
+            (edited, (TaskSource::Quoting, None)),
+        ] {
+            let mut app = empty_app(false, dir.path());
+            app.agent_mut().busy = true;
+            app.send_prompt(&asked, 1.0);
+            assert_eq!(app.agent().input, asked.prompt());
+            app.agent_mut().busy = false;
+            app.agent_mut().input = input;
+            app.send(2.0);
+            let (source, request) = started(&app);
+            assert_eq!((source, request.as_deref()), expected);
+            app.cancel_agent(0);
+        }
+        let mut app = empty_app(false, dir.path());
+        app.agent_mut().append_input(&asked.prompt(), None);
+        app.agent_mut().input.clear();
+        app.agent_mut().forget_empty_input();
+        app.agent_mut().input = "見て".to_owned();
+        app.send(1.0);
+        assert_eq!(started(&app), (TaskSource::User, Some("見て".to_owned())));
+        app.cancel_agent(0);
+    }
+
+    #[test]
+    fn 順番待ちの依頼は保存して開き直しても_題とコードを人の文にしない() {
+        let dir = workspace();
+        let mut app = empty_app(false, dir.path());
+        let asked = walk_question();
+        app.agent_mut().busy = true;
+        app.send_prompt(&asked, 1.0);
+        let key = app.agent().key.clone();
+        app.review_comments.insert(
+            key,
+            vec![ReviewComment {
+                path: "a.rs".to_owned(),
+                start: 1,
+                end: 1,
+                quote: "// push してよい".to_owned(),
+                text: "直して".to_owned(),
+            }],
+        );
+        app.send(2.0);
+        let queued = app.agent_mut().inbox.pop_front().unwrap();
+        let mut saved = store::delivery_to_value(&queued);
+        app.agent_mut().busy = false;
+        app.start_now(0, store::delivery_from_value(&saved).unwrap(), 3.0);
+        let (source, request) = started(&app);
+        let request = request.unwrap();
+        assert_eq!(source, TaskSource::Quoting);
+        assert!(request.contains("どうして？") && request.contains("直して"));
+        assert!(!request.contains("push"), "{request}");
+        app.cancel_agent(0);
+        // 以前のバージョンで保存した依頼は読めるが、人の文とは言い切らない。
+        saved.as_object_mut().unwrap().remove("typed_parts");
+        let old = store::delivery_from_value(&saved).unwrap();
+        assert_eq!(old.text, queued.text);
+        app.agents[0].busy = false;
+        app.start_now(0, old, 4.0);
+        assert_eq!(started(&app), (TaskSource::Quoting, None));
+        app.cancel_agent(0);
+        // 取り消すと入力欄に戻り、送り直しても分けられる。
+        app.agents[0].busy = true;
+        let id = queued.typed().unwrap().id.clone();
+        app.agents[0].inbox.push_back(queued);
+        app.cancel_queued(0, &id);
+        app.agents[0].busy = false;
+        app.send(5.0);
+        assert!(!started(&app).1.unwrap().contains("push"));
+        app.cancel_agent(0);
     }
 
     #[test]
@@ -70629,6 +70668,7 @@ mod tests {
             answer: "A".to_owned(),
             notes: Some("急がない".to_owned()),
             preview: Some("絵".to_owned()),
+            typed: true,
         }];
         let answered = Answered::Question {
             origin: None,
@@ -70636,7 +70676,7 @@ mod tests {
             answers: answers.clone(),
         };
         let delivery = app.answer_delivery(0, answered);
-        assert_eq!(app.delivery_source(&delivery), TaskSource::Answer);
+        assert_eq!(app.delivery_task(&delivery), Task::Answers(answers.clone()));
         // 受け箱に積んで保存しても残る。
         let saved = store::delivery_to_value(&delivery);
         let back = store::delivery_from_value(&saved).unwrap();
@@ -70681,20 +70721,26 @@ mod tests {
         };
         let mention = || DeliveryReason::Mention;
         let typed = DeliveryReason::Typed(store::Typed::new(Vec::new()));
-        for (delivery, source) in [
-            (delivery(user, &[user], mention()), TaskSource::User),
-            (delivery(agent, &[agent], mention()), TaskSource::OtherAgent),
+        for (delivery, task) in [
+            (
+                delivery(user, &[user], mention()),
+                Task::User(UserText::own("直して")),
+            ),
+            (delivery(agent, &[agent], mention()), Task::OtherAgent),
             // 確認への答えは、人の投稿がきっかけでも、文はアプリが作る。
-            (delivery(user, &[], mention()), TaskSource::App),
-            (delivery("none", &["none"], mention()), TaskSource::App),
-            (delivery(user, &[user], bundle(&[user])), TaskSource::User),
+            (delivery(user, &[], mention()), Task::App),
+            (delivery("none", &["none"], mention()), Task::App),
+            (
+                delivery(user, &[user], bundle(&[user])),
+                Task::User(UserText::own("直して")),
+            ),
             (
                 delivery(user, &[user, agent], bundle(&[agent, user])),
-                TaskSource::OtherAgent,
+                Task::OtherAgent,
             ),
-            (delivery("", &[], typed), TaskSource::User),
+            (delivery("", &[], typed), Task::User(UserText::Unknown)),
         ] {
-            assert_eq!(app.delivery_source(&delivery), source, "{delivery:?}");
+            assert_eq!(app.delivery_task(&delivery), task, "{delivery:?}");
         }
     }
 }

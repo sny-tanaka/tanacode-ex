@@ -49,6 +49,15 @@ CREATE TABLE scheduled_messages (
 CREATE INDEX scheduled_messages_agent ON scheduled_messages(agent, at);
 ";
 
+/// 人が入れた予約の文を、書いた人ごとに分けた物（`judge::UserText` の JSON）の表。データベースのバージョンには数えず、
+/// 開くたびに無ければ作ります（`db::prepare`。以前のバージョンはこの表に触れない）。
+pub(crate) const PARTS_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS scheduled_parts (
+    id TEXT PRIMARY KEY REFERENCES scheduled_messages(id) ON DELETE CASCADE,
+    parts TEXT NOT NULL
+);
+";
+
 /// 予約した投稿（人がチャンネルとスレッドに時刻を決めて投稿する）の表。`db.rs` のスキーマに入れて作ります。
 /// 版 30 で足した表で、前の版のデータベースにも足せるよう `IF NOT EXISTS` にしています。
 pub(crate) const POST_SCHEMA: &str = "
@@ -303,6 +312,8 @@ impl Scheduled {
         conn.pragma_update(None, "foreign_keys", "OFF")
             .expect("外部キーを切れる");
         conn.execute_batch(SCHEMA).expect("予約の表は作れる");
+        conn.execute_batch(PARTS_SCHEMA)
+            .expect("予約の文の表は作れる");
         conn.execute_batch(POST_SCHEMA)
             .expect("予約した投稿の表は作れる");
         Self::new(conn)
@@ -592,6 +603,31 @@ impl Scheduled {
             .flatten()
             .filter_map(|value| crate::mcp::ResourceMention::from_value(&value))
             .collect()
+    }
+
+    /// 人が入れた予約（`By::User`）の文を、書いた人ごとに分けて持たせます。
+    pub(crate) fn set_parts(&self, id: &str, parts: &crate::judge::UserText) {
+        let _ = self.with(|conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO scheduled_parts (id, parts) VALUES (?1, ?2)",
+                params![id, parts.to_value().to_string()],
+            )
+        });
+    }
+
+    /// 人が入れた予約の、書いた人ごとに分けた文。以前のバージョンの予約や読めない物は、分けられない文。
+    pub(crate) fn parts(&self, id: &str) -> crate::judge::UserText {
+        let text = self
+            .with(|conn| {
+                conn.query_row(
+                    "SELECT parts FROM scheduled_parts WHERE id = ?1",
+                    params![id],
+                    |row| row.get::<_, String>(0),
+                )
+            })
+            .unwrap_or_default();
+        let value = serde_json::from_str(&text).unwrap_or_default();
+        crate::judge::UserText::from_value(&value)
     }
 
     /// 予約に添えた、持ち越す 1 回だけの許可（JSON の配列）。無ければ空の配列。
@@ -1510,5 +1546,16 @@ mod tests {
         let later = parse_local("23:59", now).unwrap();
         assert!(later > now && later - now <= 86_400);
         assert!(parse_local("25:00", now).is_none());
+    }
+
+    #[test]
+    fn 人の予約は書いた人ごとに分けた文を持ち_無ければ分けられない文になる() {
+        use crate::judge::UserText;
+        let store = Scheduled::memory();
+        let message = store.add_due("a", "題 質問", By::User, 1).unwrap();
+        assert_eq!(store.parts(&message.id), UserText::Unknown);
+        let parts = UserText::split("題 質問", &["題 ".to_owned()]);
+        store.set_parts(&message.id, &parts);
+        assert_eq!(store.parts(&message.id), parts);
     }
 }

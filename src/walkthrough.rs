@@ -550,6 +550,11 @@ pub(crate) struct Asked {
 }
 
 impl Asked {
+    /// 書いた人ごとに分けた文。
+    pub(crate) fn parts(&self) -> crate::judge::UserText {
+        crate::judge::UserText::split(&self.prompt(), std::slice::from_ref(&self.head))
+    }
+
     /// エージェントに送る文。
     pub(crate) fn prompt(&self) -> String {
         format!("{}{}", self.head, self.question)

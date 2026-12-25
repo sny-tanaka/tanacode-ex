@@ -1129,9 +1129,13 @@ struct Agent {
     /// 保存しない。
     user_words: crate::judge::UserWords,
     /// 今の（終わっていれば最後の）作業の元になった人の文。取り消せない操作を頼まれたかは、これだけで判定する。保存しない。
-    work_words: crate::judge::UserWords,
+    work_words: crate::work_words::Work,
+    /// 次に始める依頼の、人の文の記録での ID と届いた場所（`start_run` の頭で取り出す）。
+    arrived: Option<crate::work_words::Arrival>,
     /// 会話の質問のカードを出した作業（`run_id`）。
     asked_run: String,
+    /// 会話の確認のカードを出した作業（`run_id`）。
+    permission_run: String,
     /// 最後に始めた依頼で判定に渡した出どころと人の最後の依頼（テストで見る）。
     #[cfg(test)]
     started_with: (TaskSource, crate::judge::UserWords),
@@ -1441,7 +1445,9 @@ impl Agent {
             answering_member: false,
             user_words: Default::default(),
             work_words: Default::default(),
+            arrived: None,
             asked_run: String::new(),
+            permission_run: String::new(),
             #[cfg(test)]
             started_with: Default::default(),
             turn: TurnKind::Work,
@@ -1833,11 +1839,12 @@ impl Agent {
         }
     }
 
-    /// きっかけの投稿が `origin`（会話の質問なら空）の質問を、最後に始めた作業で出したか。
-    fn asked_in_last_work(&self, origin: &(String, String)) -> bool {
+    /// きっかけの投稿が `origin`（会話のカードなら空）の質問か確認を、最後に始めた作業で出したか。
+    /// `run` は会話のカードを出した作業。
+    fn asked_in_last_work(&self, origin: &(String, String), run: &str) -> bool {
         match &self.origin_post {
             Some(post) => post == origin,
-            None => origin.0.is_empty() && self.asked_run == self.run_id,
+            None => origin.0.is_empty() && run == self.run_id,
         }
     }
 
@@ -1878,6 +1885,7 @@ impl Agent {
             return false;
         }
         self.deny_reason.clear();
+        self.permission_run.clone_from(&self.run_id);
         self.pending_permission = Some(PendingPermission {
             agent,
             description,
@@ -3314,7 +3322,9 @@ pub(crate) struct TanacodeApp {
     /// 起きた作業のカードを、そのスレッドに出すのに使います。保存はしません。
     wakeup_origins: HashMap<String, crate::scheduled::Origin>,
     /// エージェントの投稿から、元になった人の依頼へたどる記録。
-    posted_words: crate::judge::PostedWords,
+    posted_words: crate::work_words::PostedWords,
+    /// 人の文を届いた順に置いた記録（動いている Runtime と分け合う）。
+    human_log: crate::work_words::HumanLog,
     /// 予約で起こす依頼を始められず、わけを会話に出した、エージェント（キー）とわけ（文言の鍵）の組。わけごとに 1 回
     /// 出し、始められたらそのエージェントの組を外します（`note_start_refused`）。
     schedule_refused: HashSet<(String, &'static str)>,
@@ -4017,6 +4027,7 @@ impl TanacodeApp {
             plan_mode_notes: HashSet::new(),
             wakeup_origins: HashMap::new(),
             posted_words: Default::default(),
+            human_log: Default::default(),
             schedule_refused: HashSet::new(),
             usage_resume_bases: HashMap::new(),
             usage_resume_seq: 0,
@@ -7163,9 +7174,9 @@ impl TanacodeApp {
                     && agent.waiting().any(|delivery| {
                         delivery.channel == channel.id
                             && match &delivery.reason {
-                                DeliveryReason::Mention | DeliveryReason::Answered(_) => {
-                                    here(&delivery.post)
-                                }
+                                DeliveryReason::Mention
+                                | DeliveryReason::Allowed
+                                | DeliveryReason::Answered(_) => here(&delivery.post),
                                 DeliveryReason::Unmentioned { posts, .. } => {
                                     posts.iter().any(|post| here(post))
                                 }
@@ -12645,11 +12656,23 @@ impl TanacodeApp {
             mentions.clone(),
             quote.clone(),
         );
-        // この投稿で始まる作業が、元の人の依頼をたどれるようにする（届けるより先に）。
-        if let Member::Agent(key) = &author
-            && let Some(writer) = self.agent_index(key)
-        {
-            self.posted_words.note(&id, &self.agents[writer].work_words);
+        // この投稿で始まる作業が、元の人の依頼をたどれるようにする（届けるより先に）。人の投稿は、前の依頼の取り消しかも
+        // しれないので、だれにも届かない物も記録する。
+        let place = crate::work_words::Place::Thread {
+            channel: self.channels[index].id.clone(),
+            root: parent.clone().unwrap_or_else(|| id.clone()),
+        };
+        match &author {
+            Member::User => {
+                let said = crate::work_words::Said::text(&parts);
+                self.human_log.say(Some(&id), vec![place], said);
+            }
+            Member::Agent(key) => {
+                if let Some(writer) = self.agent_index(key) {
+                    let work = &self.agents[writer].work_words;
+                    self.posted_words.note(&id, work, place, &self.human_log);
+                }
+            }
         }
         let saved = match (&self.post_images_dir, images) {
             (_, PostImages::Saved(names)) => names,
@@ -13618,6 +13641,8 @@ impl TanacodeApp {
     /// （確認の届け直しを待つ間など）は、受け箱の後ろに積みます（先に届いた依頼を追い越さない）。
     /// 始められず、受け箱にも残さなかったときだけ、その理由を返します。
     fn deliver(&mut self, index: usize, delivery: Delivery, now: f64) -> Option<String> {
+        self.human_log
+            .reach(&delivery.post, self.agents[index].conversation());
         let held = self.queues_delivery(index);
         self.deliver_unless(index, delivery, now, held)
     }
@@ -13644,6 +13669,7 @@ impl TanacodeApp {
         let posts = match &delivery.reason {
             DeliveryReason::Unmentioned { posts, .. } => posts.as_slice(),
             DeliveryReason::Answered(answers) => return Task::Answers(answers.clone()),
+            DeliveryReason::Allowed => return Task::Resume,
             DeliveryReason::Mention | DeliveryReason::Typed(_) => {
                 std::slice::from_ref(&delivery.post)
             }
@@ -13696,9 +13722,16 @@ impl TanacodeApp {
         let unstarted = delivery.typed().is_some().then(|| delivery.clone());
         let waiting = (delivery.channel.clone(), delivery.post.clone());
         let task = self.delivery_task(&delivery);
-        if matches!(task, Task::Answers(_)) && !self.agents[index].asked_in_last_work(&waiting) {
-            self.agents[index].work_words = Default::default();
+        let agent = &mut self.agents[index];
+        let continues = match &delivery.reason {
+            DeliveryReason::Answered(_) => agent.asked_in_last_work(&waiting, &agent.asked_run),
+            DeliveryReason::Allowed => agent.asked_in_last_work(&waiting, &agent.permission_run),
+            _ => true,
+        };
+        if !continues {
+            agent.work_words = Default::default();
         }
+        self.agents[index].arrived = self.arrival(&delivery);
         let steer_place = self.steer_place(&delivery, &task);
         let reason = delivery.reason.clone();
         let mut delivery = delivery;
@@ -13852,7 +13885,9 @@ impl TanacodeApp {
             // メンションの無い投稿は、返さないのが普通なので、投稿せずに終えても印を付けない。ツールを使えないモデルの
             // 返事を自動で投稿することもしない（返すまでもないときも毎回投稿してしまうため）。
             agent.waiting_post = match reason {
-                DeliveryReason::Mention | DeliveryReason::Answered(_) => Some(waiting),
+                DeliveryReason::Mention | DeliveryReason::Allowed | DeliveryReason::Answered(_) => {
+                    Some(waiting)
+                }
                 DeliveryReason::Unmentioned { posts, .. } => {
                     agent.origin_bundle = posts;
                     None
@@ -14437,6 +14472,7 @@ impl TanacodeApp {
         for index in 0..self.agents.len() {
             let answered = std::mem::take(&mut self.agents[index].answered);
             for answer in answered {
+                self.log_answer(index, &answer);
                 // `/名前` で呼んだスキルの確認への答えなら、待っていた依頼を始め直すか、始めずに知らせる。
                 let answer = match self.answer_waiting_skill(index, answer, now) {
                     Some(answer) => answer,
@@ -14681,6 +14717,10 @@ impl TanacodeApp {
         let is_question = matches!(answered, Answered::Question { .. });
         let reason = match &answered {
             Answered::Question { answers, .. } => DeliveryReason::Answered(answers.clone()),
+            Answered::Permission(
+                _,
+                PermissionAnswer::Allow | PermissionAnswer::AllowForSession,
+            ) => DeliveryReason::Allowed,
             Answered::Permission(..) => DeliveryReason::Mention,
         };
         let mut grant = None;
@@ -15089,6 +15129,10 @@ impl TanacodeApp {
             quotes: entry_quote::closed(called.quote.as_ref()),
             reason: DeliveryReason::Typed(store::Typed::new(image_names)),
         };
+        let id = delivery.typed().map(|typed| typed.id.as_str());
+        let said = crate::work_words::Said::text(&delivery.parts);
+        let place = self.agents[index].conversation();
+        self.human_log.say(id, vec![place], said);
         self.agents[index].inbox.push_back(delivery);
         self.agents[index].queue_seq += 1;
         self.save_agent(index);
@@ -15624,6 +15668,7 @@ impl TanacodeApp {
         let reading_quotes = self.agents[index].reading_quotes.take();
         let passing = std::mem::take(&mut self.agents[index].passing);
         let answering_member = std::mem::take(&mut self.agents[index].answering_member);
+        let arrived = self.agents[index].arrived.take();
         // worktree の node_modules を用意している間は始めない（入力欄の字は残るので、終わってから送り直せる）。
         if self.preparing_worktrees.contains(&self.agents[index].key) {
             return Err("worktree_preparing");
@@ -15713,8 +15758,15 @@ impl TanacodeApp {
             own_worktree,
             title_from,
         );
-        self.agents[index].work_words.start_work(&task);
-        env.work_words = self.agents[index].work_words.clone();
+        let agent = &mut self.agents[index];
+        let here = agent.conversation();
+        agent
+            .work_words
+            .start(&task, here, arrived, &self.human_log);
+        env.work_words = crate::work_words::LiveWork {
+            work: agent.work_words.clone(),
+            log: self.human_log.clone(),
+        };
         env.request_from = self.agents[index].user_words.note(task, title_from);
         env.user_words = self.agents[index].user_words.clone();
         #[cfg(test)]
@@ -16537,8 +16589,17 @@ impl TanacodeApp {
                     // スマホ・claude.ai から依頼が来た。手が空いていれば、この会話の依頼として引き取る（作業中なら、
                     // 作業が終わったときに引き取る）。
                     UiEvent::RemoteRequest => {
+                        if self.agents[index].busy
+                            && let Some(prompt) = self.agents[index].live.waiting_remote()
+                        {
+                            self.log_remote(index, &prompt);
+                        }
                         self.adopt_remote_request(index, now);
                         continue;
+                    }
+                    UiEvent::RemoteSection(prompt) => {
+                        self.log_remote(index, &prompt);
+                        UiEvent::RemoteSection(prompt)
                     }
                     UiEvent::Finished => {
                         self.agents[index].requeued_skill = false;
@@ -67516,6 +67577,7 @@ mod tests {
             .map(|queued| match &queued.reason {
                 DeliveryReason::Unmentioned { posts, .. } => Some(posts.len()),
                 DeliveryReason::Mention
+                | DeliveryReason::Allowed
                 | DeliveryReason::Answered(_)
                 | DeliveryReason::Typed(_) => None,
             })
@@ -73989,6 +74051,10 @@ mod attach;
 /// 作業の切れ目で依頼を届けるときの、順番待ちと会話の書き換え。
 #[path = "app_steer.rs"]
 mod app_steer;
+
+/// 人の文を、届いた順の記録に置く所。
+#[path = "app_words.rs"]
+mod app_words;
 
 /// 順番待ちの見出しと、スマホからの操作。
 #[path = "phone_queue.rs"]

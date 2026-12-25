@@ -163,6 +163,7 @@ mod walkthrough_view;
 mod web_fetch;
 mod web_search;
 mod widgets;
+mod work_words;
 mod workflow;
 mod worktree;
 

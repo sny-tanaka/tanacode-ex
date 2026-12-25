@@ -40,7 +40,7 @@ impl TanacodeApp {
             .flatten()
     }
 
-    fn steer_root(&self, channel: &str, post: &str) -> Option<String> {
+    pub(super) fn steer_root(&self, channel: &str, post: &str) -> Option<String> {
         self.channels
             .iter()
             .find(|candidate| candidate.id == channel)?
@@ -188,7 +188,7 @@ impl TanacodeApp {
         };
         let added = crate::judge::Added::of(&delivery.parts);
         agent.user_words.add(added.clone());
-        agent.work_words.add(added);
+        agent.work_words.words.add(added);
         let typed = delivery.typed().map(|typed| typed.id.clone());
         let quote = entry_quote::of_delivery(&delivery);
         let at = (delivery.channel, delivery.post);

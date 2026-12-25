@@ -722,7 +722,7 @@ pub(crate) struct AgentEnv {
     /// 人が書いた物だけを集めた物（`request` が人の文でないとき、判定に別に見せる）。
     pub user_words: crate::judge::UserWords,
     /// 今の作業の元になった人の文（取り消せない操作を頼まれたかの判定には、これと `added` だけを見せる）。
-    pub work_words: crate::judge::UserWords,
+    pub work_words: crate::work_words::LiveWork,
     /// 作業の途中で人が送った追加の依頼。子エージェントの確認にも反映するので、子と分け合います。
     pub added: crate::judge::AddedNow,
     /// 作業の切れ目で届ける依頼が、順番待ちにあるか。親のエージェントだけが見ます。
@@ -5960,12 +5960,12 @@ async fn auto_step(
                     detail,
                     PermissionDetail::McpServer { .. } | PermissionDetail::LanguageServer { .. }
                 ) {
-                // 途中で届いた人の文も見る（「push はしないで」が前の依頼より勝つ）。
-                let words = env.added.with(&env.work_words);
+                // 途中と、依頼を渡したあとに届いた人の文も見る（「push はしないで」が前の依頼より勝つ）。
+                let words = env.work_words.words(&env.added);
                 crate::judge::asked_by_user(&env.judge, detail, kind, &words, &env.tx)
                     .await
                     // 判定を待つ間に人の文が増えたら、見せた文では決めない。
-                    .filter(|_| env.added.with(&env.work_words) == words)
+                    .filter(|_| env.work_words.words(&env.added) == words)
             } else {
                 None
             };
@@ -13235,6 +13235,8 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         assert_eq!(judge.asked(), 0);
         // 今の作業の元の依頼で頼んでいれば、判定役がそれを確かめて通す。
         env.work_words
+            .work
+            .words
             .asked("このブランチを強制 push して".to_owned());
         assert!(authorize(&env, "a", None, Some(&forced)).await.is_ok());
         assert_eq!(judge.asked(), 1);

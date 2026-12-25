@@ -460,6 +460,8 @@ pub(crate) enum DeliveryReason {
         /// スレッドで前にメンションされたので届いたか。偽なら、メンション以外にも反応するマスターとして届いた。
         thread: bool,
     },
+    /// 確認のカードに人が許可で答えた。許可を待っていた作業の続きとして始めます。
+    Allowed,
     /// エージェントの質問に人が答えた。中身は質問ごとの回答（`Delivery::text` には質問の文も混ざるので、別に持つ）。
     Answered(Vec<crate::question::Answer>),
     /// 人が 1 対 1 の会話で送り、始まる順番を待っている依頼（Mac の入力欄とスマホの画面）。始めるときは、すぐ送ったときと
@@ -499,6 +501,7 @@ impl DeliveryReason {
         match self {
             Self::Mention => "mention",
             Self::Unmentioned { .. } => "unmentioned",
+            Self::Allowed => "allowed",
             Self::Answered(_) => "answered",
             Self::Typed(_) => "typed",
         }
@@ -514,6 +517,7 @@ impl DeliveryReason {
                 // 前の版の受け箱には無い（どれもマスターに届いた物）。
                 thread: value[IN_THREAD_KEY].as_bool().unwrap_or(false),
             },
+            Some("allowed") => Self::Allowed,
             Some("answered") => Self::Answered(list(&value[ANSWERS_KEY], |item| {
                 let text = |key: &str| item[key].as_str().map(str::to_owned);
                 Some(crate::question::Answer {
@@ -638,7 +642,10 @@ pub(crate) fn delivery_from_value(value: &Value) -> Option<Delivery> {
         (None, DeliveryReason::Unmentioned { posts, .. }) => posts.clone(),
         (
             None,
-            DeliveryReason::Mention | DeliveryReason::Answered(_) | DeliveryReason::Typed(_),
+            DeliveryReason::Mention
+            | DeliveryReason::Allowed
+            | DeliveryReason::Answered(_)
+            | DeliveryReason::Typed(_),
         ) => field("post")
             .filter(|id| !id.is_empty())
             .into_iter()

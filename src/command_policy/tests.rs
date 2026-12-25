@@ -365,7 +365,7 @@ const JUDGED: &[&str] = &[
     "env",
     "grep -r x ~",
     "cat ~/.zshrc",
-    "",
+    "git switch main && git push",
 ];
 
 #[test]

@@ -79,10 +79,10 @@ impl Risk {
                 | ActionKind::Browser
                 | ActionKind::BrowserLeave
                 | ActionKind::WebFetch
-                | ActionKind::Setting
-                | ActionKind::Skill => true,
-                // 中で何でも動かせる。
-                ActionKind::McpServer
+                | ActionKind::Setting => true,
+                // 中で何でも動かせるか、判定なしに通すツールを増やす。
+                ActionKind::Skill
+                | ActionKind::McpServer
                 | ActionKind::McpSetup
                 | ActionKind::Terminal
                 | ActionKind::BrowserScript

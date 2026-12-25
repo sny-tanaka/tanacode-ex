@@ -133,6 +133,7 @@ impl Checker<'_> {
                 self.copy(state, name, args);
             }
             "tar" | "zip" | "unzip" => return self.archive(state, name, args),
+            "git" => return self.git(state, args),
             "kill" => {
                 // この文の中で始めた物（`$!`・`%1`）だけ。
                 let own = args
@@ -190,9 +191,6 @@ impl Checker<'_> {
             "cargo" => self.cargo(state, args),
             "go" => self.go(state, args),
             "gh" => self.github(state, args),
-            "git" => {
-                self.git(state, args, stdin);
-            }
             _ => {
                 self.unknown(state, args);
             }

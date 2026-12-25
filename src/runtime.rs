@@ -7947,7 +7947,7 @@ mod tests {
         // 中を読む・追加フォルダを読む
         for (id, name, path) in [
             ("1", "read_workspace_file", outside_text.as_str()),
-            ("2", "write_workspace_file", "../secret.txt"),
+            ("2", "write_workspace_file", "../new.txt"),
             ("3", "read_workspace_file", "link/hosts"),
             ("4", "read_workspace_file", "../work/inside.txt"),
             ("5", "read_workspace_file", "inside.txt"),
@@ -7982,9 +7982,9 @@ mod tests {
             sent,
             vec![
                 // 読めた（断った印は無い）
-                (outside.clone(), Access::Read, false),
+                (outside, Access::Read, false),
                 // 判定役が断った
-                (outside, Access::Write, true),
+                (dir.join("new.txt"), Access::Write, true),
                 // リンクはたどった先
                 (dir.join("etc/hosts"), Access::Read, false),
                 // `..` で中に戻ったのは中なので載せない
@@ -9459,19 +9459,13 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         assert!(outputs[0].0.contains("docs://readme"), "{outputs:?}");
         assert!(!outputs[0].0.contains("fake"), "{outputs:?}");
         assert_eq!(outputs[1], ("README: hello", false));
-        // 読む確認は、ツールとは別の種類（McpResource）で聞く（ほかはサーバーの起動の確認だけ）。
+        // 読むだけなので、判定できなくても人に聞かない（聞くのはサーバーの起動だけ）。
         let asked: Vec<&PermissionDetail> = outcome
             .asked
             .iter()
             .filter(|detail| !matches!(detail, PermissionDetail::McpServer { .. }))
             .collect();
-        assert_eq!(
-            asked,
-            [&PermissionDetail::McpResource {
-                server: "docs".to_owned(),
-                uri: "docs://readme".to_owned(),
-            }],
-        );
+        assert!(asked.is_empty(), "{asked:?}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -10295,7 +10289,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
 
     #[tokio::test(flavor = "multi_thread")]
     async fn ブラウザの許可の確認はツールの名前の正本で決まり_断れば動かさない() {
-        let (env, rx) = ask_env(None);
+        let (mut env, rx) = ask_env(None);
         // 人の代わり: どの確認も断る。
         let answered = answer_permissions(rx, || PermissionAnswer::Deny(None));
         let dir = tempfile::tempdir().unwrap();
@@ -10318,6 +10312,8 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             )
             .await;
         assert!(!opened.is_error, "{}", opened.content);
+        // 判定役はどれも断る。
+        env.judge = crate::judge::tests::FakeJudge::answering(JUDGE_DENY).seat();
         let run = |name: &'static str, args: Value| {
             let (env, browsers) = (&env, &browsers);
             async move { browser_tool(env, "agent", browsers, "a", name, &args).await }
@@ -10346,13 +10342,9 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         let asked = answered.join().unwrap();
         assert!(
             matches!(
+                // 人に聞くのは、この Mac のファイルを外へ送る物だけ。
                 asked.as_slice(),
-                [
-                    PermissionDetail::BrowserScript { .. },
-                    PermissionDetail::BrowserUpload { .. },
-                    PermissionDetail::BrowserLeave { .. },
-                    PermissionDetail::Browser { .. },
-                ]
+                [PermissionDetail::BrowserUpload { .. }]
             ),
             "{asked:?}"
         );
@@ -10896,16 +10888,20 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         assert!(text.ends_with("探す: "), "{text}");
         assert!(!text.contains("```!"), "{text}");
         // 許されていないコマンド（1 段目の表にも無い物）は、断らずに `run_command` と同じ確認のカードに回す（答えを待つ）。
-        let skill = write_added_skill(&env, "list", "description: 一覧", "!`uname -s`");
+        let skill = write_added_skill(&env, "list", "description: 一覧", "!`uname -s $UNSET_MARK`");
         match skill_text(&env, &ollama, "agent", &skill, "", &tool_call(&skill)).await {
             Err(SkillTextFailure::Waiting { wait, detail, .. }) => {
                 assert_eq!(wait, Waiting::Card);
-                assert_eq!(*detail, command_detail("uname -s"));
+                assert_eq!(*detail, command_detail("uname -s $UNSET_MARK"));
             }
             _ => panic!("確認を待つはず"),
         }
         // 人が 1 回だけ許したら（画面はカードを出した呼び出しに結ぶ）、次は通る。
-        allow_on_card(&env, &tool_call(&skill), command_detail("uname -s"));
+        allow_on_card(
+            &env,
+            &tool_call(&skill),
+            command_detail("uname -s $UNSET_MARK"),
+        );
         assert!(
             skill_text(&env, &ollama, "agent", &skill, "", &tool_call(&skill))
                 .await
@@ -10967,7 +10963,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         assert!(text.ends_with(crate::skills::SHELL_DISABLED_TEXT), "{text}");
         drop(env);
         // 確認に出たのは、許されていなかった 1 つだけ。
-        assert_eq!(ui.join().unwrap(), [command_detail("uname -s")]);
+        assert_eq!(ui.join().unwrap(), [command_detail("uname -s $UNSET_MARK")]);
     }
 
     #[cfg(unix)]
@@ -11063,10 +11059,10 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             &env,
             "two",
             "description: 2 つ",
-            "!`touch first.mark`\n!`touch second.mark`",
+            "!`touch first.mark $UNSET_MARK`\n!`touch second.mark $UNSET_MARK`",
         );
-        let first = command_detail("touch first.mark");
-        let second = command_detail("touch second.mark");
+        let first = command_detail("touch first.mark $UNSET_MARK");
+        let second = command_detail("touch second.mark $UNSET_MARK");
         let ran = |name: &str| dir.path().join(name).exists();
         // 1 つ目の確認を待つ。どれも動かさない。
         assert!(matches!(
@@ -11127,9 +11123,14 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         env.added_folders = vec![added.path().to_path_buf()];
         let ui = pending_ui_with_calls(rx);
         // 前処理を終えたあと: スキルの中で 1 回だけ許したコマンドを、モデルが `run_command` で打つと、もう一度聞く。
-        let skill = write_added_skill(&env, "mark", "description: 印", "!`touch ok.mark`");
+        let skill = write_added_skill(
+            &env,
+            "mark",
+            "description: 印",
+            "!`touch ok.mark $UNSET_MARK`",
+        );
         let call = crate::skills::Invoked::new("mark", Some(String::new())).skill_call();
-        let ok = command_detail("touch ok.mark");
+        let ok = command_detail("touch ok.mark $UNSET_MARK");
         assert!(matches!(
             skill_text(&env, &ollama, "agent", &skill, "", &call).await,
             Err(SkillTextFailure::Waiting { .. })
@@ -11157,10 +11158,10 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             &env,
             "half",
             "description: 半分\ndisallowed-tools: Bash(rm *)",
-            "!`touch half.mark`\n!`rm -f half.mark`",
+            "!`touch half.mark $UNSET_MARK`\n!`rm -f half.mark`",
         );
         let call = crate::skills::Invoked::new("half", Some(String::new())).skill_call();
-        let half = command_detail("touch half.mark");
+        let half = command_detail("touch half.mark $UNSET_MARK");
         assert!(matches!(
             skill_text(&env, &ollama, "agent", &skill, "", &call).await,
             Err(SkillTextFailure::Waiting { detail, .. }) if *detail == half
@@ -11186,8 +11187,13 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         assert!(!env.permissions.lock().unwrap().has_grant(&half));
         assert!(authorize(&env, "agent", None, Some(&half)).await.is_err());
         // 逆向き: モデルの `run_command` に許した 1 回だけの許しは、スキルの前処理では使わない（カードを出す）。
-        let skill = write_added_skill(&env, "rev", "description: 逆", "!`touch rev.mark`");
-        let rev = command_detail("touch rev.mark");
+        let skill = write_added_skill(
+            &env,
+            "rev",
+            "description: 逆",
+            "!`touch rev.mark $UNSET_MARK`",
+        );
+        let rev = command_detail("touch rev.mark $UNSET_MARK");
         env.permissions.lock().unwrap().grant(rev.clone());
         assert!(matches!(
             skill_text(&env, &ollama, "agent", &skill, "", &tool_call(&skill)).await,
@@ -11349,8 +11355,8 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         let skill = write_skill(
             &env,
             "repo",
-            "description: リポジトリ\nallowed-tools: Bash(echo *)",
-            "!`echo hi`",
+            "description: リポジトリ\nallowed-tools: Bash(expr *)",
+            "!`expr 1 + 1 $UNSET_MARK`",
         );
         assert!(skill.is_from_repository());
         assert!(matches!(
@@ -11358,17 +11364,21 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             Err(SkillTextFailure::Waiting { .. })
         ));
         // 人が 1 回だけ許したら（カードを出した呼び出しに結ぶ）通る。
-        allow_on_card(&env, &tool_call(&skill), command_detail("echo hi"));
+        allow_on_card(
+            &env,
+            &tool_call(&skill),
+            command_detail("expr 1 + 1 $UNSET_MARK"),
+        );
         let text = skill_text(&env, &ollama, "agent", &skill, "", &tool_call(&skill))
             .await
             .ok()
             .unwrap();
-        assert!(text.ends_with("hi"), "{text}");
+        assert!(text.ends_with('2'), "{text}");
         // モデルの `run_command` に許した 1 回だけの許しは使わない（逆向きの道を閉じる）。
         env.permissions
             .lock()
             .unwrap()
-            .grant(command_detail("echo hi"));
+            .grant(command_detail("expr 1 + 1 $UNSET_MARK"));
         assert!(matches!(
             skill_text(&env, &ollama, "agent", &skill, "", &tool_call(&skill)).await,
             Err(SkillTextFailure::Waiting { .. })
@@ -11377,16 +11387,19 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         env.permissions
             .lock()
             .unwrap()
-            .remember(&command_detail("echo hi"));
+            .remember(&command_detail("expr 1 + 1 $UNSET_MARK"));
         let text = skill_text(&env, &ollama, "agent", &skill, "", &tool_call(&skill))
             .await
             .ok()
             .unwrap();
-        assert!(text.ends_with("hi"), "{text}");
+        assert!(text.ends_with('2'), "{text}");
         drop(env);
         assert_eq!(
             ui.join().unwrap(),
-            [command_detail("echo hi"), command_detail("echo hi")]
+            [
+                command_detail("expr 1 + 1 $UNSET_MARK"),
+                command_detail("expr 1 + 1 $UNSET_MARK")
+            ]
         );
         // 判定役がいれば判定役が答え、許したらカードを出さずに動かす。判定への文には、リポジトリから来たスキルだと書く。
         let (mut env, rx) = ask_env(None);
@@ -11396,12 +11409,17 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             crate::judge::tests::FakeJudge::answering(r#"{"decision":"allow","reason":"よい"}"#);
         env.judge = judge.seat();
         let ui = pending_ui(rx);
-        let skill = write_skill(&env, "repo", "description: リポジトリ", "!`echo hi`");
+        let skill = write_skill(
+            &env,
+            "repo",
+            "description: リポジトリ",
+            "!`expr 1 + 1 $UNSET_MARK`",
+        );
         let text = skill_text(&env, &ollama, "agent", &skill, "", &tool_call(&skill))
             .await
             .ok()
             .unwrap();
-        assert!(text.ends_with("hi"), "{text}");
+        assert!(text.ends_with('2'), "{text}");
         drop(env);
         assert!(ui.join().unwrap().is_empty(), "カードを出さない");
         let prompts = judge.prompts.lock().unwrap().clone();
@@ -11419,7 +11437,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         std::fs::create_dir_all(&skill_dir).unwrap();
         std::fs::write(
             skill_dir.join("SKILL.md"),
-            "---\ndescription: リポジトリ\n---\n!`echo hi`\n",
+            "---\ndescription: リポジトリ\n---\n!`expr 1 + 1 $UNSET_MARK`\n",
         )
         .unwrap();
         crate::skills::forget(&skill_roots(&env));
@@ -11431,7 +11449,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             .await
             .ok()
             .unwrap();
-        assert!(text.ends_with("hi"), "{text}");
+        assert!(text.ends_with('2'), "{text}");
         drop(env);
         let seen = ui.join().unwrap();
         assert!(seen.contains(&Seen::Asked), "マスターに聞く");
@@ -12878,10 +12896,9 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             assert!(read(agent, false, "post-2~thread.csv").await);
         }
         assert_eq!(judge.asked(), 0, "見られる添付は、判定役に聞かない");
-        // 別のチャンネルの人には、ふつうの名前でも判定に回る
+        // 別のチャンネルの人には、ふつうの名前でも通さない（判定役が断るか、鍵の場所なら人に聞く）
         assert!(!read("c", false, "post-2~thread.csv").await);
         assert!(!read("c", false, "post-1~.env").await);
-        assert_eq!(judge.asked(), 2);
         // 1 対 1 の添付は、その人だけ
         assert!(read("a", false, "chat-1~a.csv").await);
         assert!(!read("b", false, "chat-1~a.csv").await);
@@ -14537,7 +14554,6 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
     async fn 設定を変えるツールは画面の文で確かめ_許されたら同じ文を添えて変える() {
         let (mut env, rx) = ask_env(None);
         env.master = Some("general".to_owned());
-        let permissions = env.permissions.clone();
         let screen = std::thread::spawn(move || {
             let mut applied = Vec::new();
             while let Ok(event) = rx.recv() {
@@ -14561,15 +14577,12 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             applied
         });
         let args = json!({"kind":"codex"});
-        let pending = configure(&env, "agent", "add_connection", &args).await;
-        assert!(pending.is_error && pending.content.contains("did not run"));
-        permissions
-            .lock()
-            .unwrap()
-            .grant(PermissionDetail::Setting {
-                tool: "add_connection".to_owned(),
-                change: "接続「Codex」を足します".to_owned(),
-            });
+        // 判定役が断れば変えない。
+        env.judge = crate::judge::tests::FakeJudge::answering(JUDGE_DENY).seat();
+        let refused = configure(&env, "agent", "add_connection", &args).await;
+        assert!(refused.is_error);
+        // 取り消せる操作なので、判定できなければ人に聞かずに通す。
+        env.judge = Default::default();
         let done = configure(&env, "agent", "add_connection", &args).await;
         assert_eq!(done.content, "足しました");
         // 読むツールは確かめずに答える。
@@ -14592,7 +14605,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             timeout_secs: 60,
             background: false,
         };
-        let detail = command("rm -rf build");
+        let detail = command("git push --force");
         let pending = authorize(&env, "agent", None, Some(&detail))
             .await
             .unwrap_err();
@@ -14622,7 +14635,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         let (env, rx) = ask_env(None);
         let screen = answer_permissions(rx, || PermissionAnswer::Busy);
         let detail = PermissionDetail::Command {
-            command: "cargo test".to_owned(),
+            command: "git push --force".to_owned(),
             timeout_secs: 60,
             background: false,
         };
@@ -14641,7 +14654,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         let (env, rx) = ask_env(Some(presence));
         let screen = answer_permissions(rx, || PermissionAnswer::Pending);
         let detail = PermissionDetail::Command {
-            command: "rm -rf build".to_owned(),
+            command: "git push --force".to_owned(),
             timeout_secs: 60,
             background: false,
         };
@@ -14965,7 +14978,11 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         let dir = tempfile::tempdir().unwrap();
         // 表に無いコマンドなので確認が出る（その間に裏のコマンドが終わる）。
         let (base_url, requests) = fake_endpoint(vec![
-            call_reply("call-1", "run_command", json!({ "command": "touch c.txt" })),
+            call_reply(
+                "call-1",
+                "run_command",
+                json!({ "command": "touch -f c.txt" }),
+            ),
             text_reply("見ました。"),
         ])
         .await;
@@ -15018,8 +15035,8 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             cli.path(),
             r##"
 init sess-1
-emit '{"type":"assistant","parent_tool_use_id":null,"message":{"id":"m1","content":[{"type":"tool_use","id":"t1","name":"mcp__tanacode__run_command","input":{"command":"touch c.txt"}}]}}'
-tool t1 run_command '{"command":"touch c.txt"}'
+emit '{"type":"assistant","parent_tool_use_id":null,"message":{"id":"m1","content":[{"type":"tool_use","id":"t1","name":"mcp__tanacode__run_command","input":{"command":"touch -f c.txt"}}]}}'
+tool t1 run_command '{"command":"touch -f c.txt"}'
 emit '{"type":"assistant","parent_tool_use_id":null,"message":{"id":"m2","content":[{"type":"text","text":"見ました。"}]}}'
 emit '{"type":"result","subtype":"success","is_error":false,"result":"見ました。","session_id":"sess-1"}'
 "##,
@@ -15071,7 +15088,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"見まし�
         let result = run_tool(&env, "solo", &call, true, (&connection, "m")).await;
         assert!(result.is_error, "{}", result.content);
         assert!(background.jobs("me").is_empty());
-        // 裏で動かす物は、字の上で安全でも 1 段目の表では通さない（run_in_background と同じ）。許されたら monitor として動く。
+        // 安全な物は、バックグラウンドでも聞かずに monitor として動く。
         let call = ToolCall {
             id: "m2".to_owned(),
             name: crate::background::MONITOR_TOOL.to_owned(),
@@ -15088,10 +15105,8 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"見まし�
         assert!(
             matches!(
                 asked.as_slice(),
-                [
-                    PermissionDetail::Command { command: denied, background: true, .. },
-                    PermissionDetail::Command { command: allowed, background: true, .. },
-                ] if denied.contains("install.sh") && allowed == "echo ready"
+                [PermissionDetail::Command { command, background: true, .. }]
+                    if command.contains("install.sh")
             ),
             "{asked:?}"
         );
@@ -15115,8 +15130,8 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"見まし�
         std::fs::write(
             plugin.join("monitors/monitors.json"),
             r#"[
-                {"name": "up", "command": "echo up", "description": "起動の知らせ"},
-                {"name": "deploy", "command": "echo deployed", "description": "配備", "when": "on-skill-invoke:deploy"}
+                {"name": "up", "command": "echo up | cat $UNSET_MARK", "description": "起動の知らせ"},
+                {"name": "deploy", "command": "echo deployed | cat $UNSET_MARK", "description": "配備", "when": "on-skill-invoke:deploy"}
             ]"#,
         )
         .unwrap();
@@ -15157,7 +15172,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"見まし�
         start_monitors_of(&env, "solo", true, None, specs()).await;
         let jobs = background.jobs("me");
         assert_eq!(jobs.len(), 1, "{jobs:?}");
-        assert_eq!(jobs[0].command, "echo up");
+        assert_eq!(jobs[0].command, "echo up | cat $UNSET_MARK");
         assert!(jobs[0].description.as_deref().unwrap().contains("watch:up"));
         background.wait_done(&jobs[0].id).await;
         let news: Vec<_> = scheduled
@@ -15173,7 +15188,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"見まし�
         start_monitors_of(&env, "solo", true, Some(deploy), specs()).await;
         let jobs = background.jobs("me");
         assert_eq!(jobs.len(), 2);
-        assert_eq!(jobs[1].command, "echo deployed");
+        assert_eq!(jobs[1].command, "echo deployed | cat $UNSET_MARK");
         background.wait_done(&jobs[1].id).await;
         drop(env);
         assert!(ui.join().unwrap().is_empty());
@@ -15191,7 +15206,10 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"見まし�
             assert!(prompt.contains(&crate::master_ask::origin_name(&origin)));
         }
         // run_command の裏で動かす形で確かめた（新しい抜け道を作らない）。
-        assert!(prompts[0].contains("echo up") && prompts[1].contains("echo deployed"));
+        assert!(
+            prompts[0].contains("echo up | cat $UNSET_MARK")
+                && prompts[1].contains("echo deployed | cat $UNSET_MARK")
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -15583,10 +15601,8 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"見まし�
         .await;
         let outcome = drive(dir.path(), base_url, |_| PermissionAnswer::Allow, false).await;
         assert!(matches!(outcome.events.last(), Some(UiEvent::Finished)));
-        assert!(matches!(
-            &outcome.asked[0],
-            PermissionDetail::Workflow { name, .. } if name == "sum"
-        ));
+        // 取り消せる操作なので、判定できなくても人に聞かない。
+        assert!(outcome.asked.is_empty(), "{:?}", outcome.asked);
         let (output, is_error) = tool_outputs(&outcome)[0];
         assert!(!is_error, "{output}");
         let value: Value = serde_json::from_str(output).unwrap();
@@ -15908,12 +15924,12 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"見まし�
     #[tokio::test(flavor = "multi_thread")]
     async fn 断られた変更は行わず理由をモデルに返す() {
         let dir = tempfile::tempdir().unwrap();
-        // 機微なパス（秘密が入りうる `.env`）の書き換えは、1 段目の表で通らず人に聞く。
+        // git の設定（`.gitconfig`）の書き換えは、判定できなければ人に聞く。
         let (base_url, requests) = fake_endpoint(vec![
             call_reply(
                 "call-1",
                 "write_workspace_file",
-                json!({ "path": ".env", "content": "x" }),
+                json!({ "path": ".gitconfig", "content": "x" }),
             ),
             text_reply("わかりました。作らずに終えます。"),
         ])
@@ -15927,7 +15943,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"見まし�
         .await;
 
         assert!(matches!(outcome.events.last(), Some(UiEvent::Finished)));
-        assert!(!dir.path().join(".env").exists());
+        assert!(!dir.path().join(".gitconfig").exists());
         let outputs = tool_outputs(&outcome);
         assert!(outputs[0].1 && outputs[0].0.contains("まだ作らないで"));
         let requests = requests.lock().unwrap();
@@ -15948,7 +15964,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"見まし�
             call_reply(
                 "call-3",
                 "run_command",
-                json!({ "command": "touch a/c.txt" }),
+                json!({ "command": "touch -f a/c.txt" }),
             ),
             text_reply("終わりました。"),
         ])
@@ -15959,7 +15975,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"見まし�
         assert_eq!(outcome.asked.len(), 1);
         assert!(matches!(
             &outcome.asked[0],
-            PermissionDetail::Command { command, .. } if command == "touch a/c.txt"
+            PermissionDetail::Command { command, .. } if command == "touch -f a/c.txt"
         ));
         assert!(dir.path().join("a/b.txt").exists());
     }
@@ -16031,8 +16047,8 @@ init() { emit "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"$1\",\
     const FAKE_CLI_WRITES: &str = r##"
 init sess-1
 emit '{"type":"assistant","parent_tool_use_id":null,"message":{"id":"m1","content":[{"type":"text","text":"作ります。"}]}}'
-emit '{"type":"assistant","parent_tool_use_id":null,"message":{"id":"m1","content":[{"type":"tool_use","id":"t1","name":"mcp__tanacode__write_workspace_file","input":{"path":".env","content":"hi\n"}}]}}'
-tool t1 write_workspace_file '{"path":".env","content":"hi\n"}'
+emit '{"type":"assistant","parent_tool_use_id":null,"message":{"id":"m1","content":[{"type":"tool_use","id":"t1","name":"mcp__tanacode__write_workspace_file","input":{"path":".gitconfig","content":"hi\n"}}]}}'
+tool t1 write_workspace_file '{"path":".gitconfig","content":"hi\n"}'
 emit '{"type":"assistant","parent_tool_use_id":null,"message":{"id":"m2","content":[{"type":"text","text":"終わりました。"}]}}'
 emit '{"type":"result","subtype":"success","is_error":false,"result":"終わりました。","session_id":"sess-1"}'
 "##;
@@ -16092,7 +16108,7 @@ builtin() {
   emit "{\"type\":\"user\",\"parent_tool_use_id\":null,\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"$id\",\"content\":\"$text\",\"is_error\":$err}]}}"
 }
 builtin e1 Edit '{"file_path":"a.txt","old_string":"one","new_string":"two"}' 'echo two > a.txt'
-builtin b1 Bash '{"command":"touch ran"}' 'touch ran'
+builtin b1 Bash '{"command":"touch -f ran"}' 'touch -f ran'
 emit '{"type":"assistant","parent_tool_use_id":null,"message":{"id":"m2","content":[{"type":"text","text":"終わりました。"}]}}'
 emit '{"type":"result","subtype":"success","is_error":false,"result":"終わりました。","session_id":"sess-1"}'
 "##;
@@ -16287,7 +16303,7 @@ done
             assert_eq!(outcome.asked.len(), 1, "{:?}", outcome.asked);
             assert!(matches!(
                 &outcome.asked[0],
-                PermissionDetail::Command { command, .. } if command == "touch ran"
+                PermissionDetail::Command { command, .. } if command == "touch -f ran"
             ));
             assert_eq!(dir.path().join("ran").exists(), allow);
             // 行と会話は、このアプリのツールの名前で残る。編集の行には差分が出る。
@@ -16295,7 +16311,7 @@ done
                 tool_rows(&outcome),
                 [
                     row("edit_workspace_file", "a.txt", false, true),
-                    row("run_command", "touch ran", !allow, false),
+                    row("run_command", "touch -f ran", !allow, false),
                 ]
             );
             let names: Vec<&str> = final_history(&outcome)
@@ -16368,7 +16384,7 @@ done
             assert_eq!(outcome.asked.len(), 1, "{:?}", outcome.asked);
             assert!(matches!(
                 &outcome.asked[0],
-                PermissionDetail::Command { command, .. } if command == "touch ran"
+                PermissionDetail::Command { command, .. } if command == "touch -f ran"
             ));
             assert_eq!(work.join("ran").exists(), allow);
             assert_eq!(
@@ -16378,7 +16394,7 @@ done
             assert_eq!(
                 tool_rows(&outcome),
                 [
-                    row("run_command", "touch ran", !allow, false),
+                    row("run_command", "touch -f ran", !allow, false),
                     row("edit_workspace_file", "a.txt", false, true),
                     row("write_workspace_file", "new.txt", false, true),
                 ]
@@ -16450,7 +16466,7 @@ done
         assert_eq!(runs(), 2);
         assert!(!recorded(cli.path(), "args.txt").contains("--include-hook-events"));
         assert_eq!(
-            std::fs::read_to_string(dir.path().join(".env")).unwrap(),
+            std::fs::read_to_string(dir.path().join(".gitconfig")).unwrap(),
             "hi\n"
         );
         // 2 回目の依頼: 覚えているので、初めから付けずに 1 回で起動する。
@@ -16534,10 +16550,10 @@ fi
         assert!(matches!(
             &outcome.asked[0],
             PermissionDetail::Write { path, content, overwrites: false }
-                if path == ".env" && content == "hi\n"
+                if path == ".gitconfig" && content == "hi\n"
         ));
         assert_eq!(
-            std::fs::read_to_string(dir.path().join(".env")).unwrap(),
+            std::fs::read_to_string(dir.path().join(".gitconfig")).unwrap(),
             "hi\n"
         );
         let outputs = tool_outputs(&outcome);
@@ -16683,7 +16699,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"続けま�
         .await;
 
         assert!(matches!(outcome.events.last(), Some(UiEvent::Finished)));
-        assert!(!dir.path().join(".env").exists());
+        assert!(!dir.path().join(".gitconfig").exists());
         assert!(tool_outputs(&outcome)[0].1);
         assert!(matches!(
             &final_history(&outcome)[2],
@@ -18118,15 +18134,15 @@ while IFS= read -r line; do
       if [ -f "$dir/builtin-tools" ]; then
         # 組み込みのコマンドとパッチ。確認の答えが許しのときだけ動かす（本物の app-server と同じ）。
         work=$(cat "$dir/builtin-tools")
-        cmd="\"type\":\"commandExecution\",\"id\":\"c1\",\"command\":\"/bin/sh -lc 'touch ran'\",\"cwd\":\"$work\""
+        cmd="\"type\":\"commandExecution\",\"id\":\"c1\",\"command\":\"/bin/sh -lc 'touch -f ran'\",\"cwd\":\"$work\""
         emit "{\"method\":\"item/started\",\"params\":{\"item\":{$cmd,\"status\":\"inProgress\"}}}"
-        emit "{\"id\":900,\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"kind\":\"command\",\"itemId\":\"c1\",\"command\":\"/bin/sh -lc 'touch ran'\",\"cwd\":\"$work\"}}"
+        emit "{\"id\":900,\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"kind\":\"command\",\"itemId\":\"c1\",\"command\":\"/bin/sh -lc 'touch -f ran'\",\"cwd\":\"$work\"}}"
         while IFS= read -r answer; do
           printf '%s\n' "$answer" >> "$dir/answers.txt"
           case "$answer" in *'"id":900'*) break ;; esac
         done
         case "$answer" in
-          *'"accept"'*) (cd "$work" && touch ran); end='"status":"completed","exitCode":0,"aggregatedOutput":"done"' ;;
+          *'"accept"'*) (cd "$work" && touch -f ran); end='"status":"completed","exitCode":0,"aggregatedOutput":"done"' ;;
           *) end='"status":"declined"' ;;
         esac
         emit "{\"method\":\"item/completed\",\"params\":{\"item\":{$cmd,$end}}}"
@@ -19993,7 +20009,7 @@ sleep 30
         let (base_url, _requests) = fake_endpoint(vec![call_reply(
             "call-1",
             "run_command",
-            json!({ "command": "touch pushed.txt" }),
+            json!({ "command": "touch -f pushed.txt" }),
         )])
         .await;
         let events = run_to_end(dir.path(), base_url, LONG_LIMITS, |env| {
@@ -20789,20 +20805,27 @@ emit "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\"
             text_reply("終わりました。"),
         ])
         .await;
-        // 確認を許す直前にファイルが変わっても、見せた中身が動く。
+        // 判定が許す直前にファイルが変わっても、見せた中身が動く。
         let changed = child("return 'after';");
-        let answer = move |_: &PermissionDetail| {
+        let judge = crate::judge::tests::FakeJudge::with(move || {
             std::fs::write(&file, &changed).unwrap();
-            PermissionAnswer::Allow
-        };
-        let outcome = drive(dir.path(), base_url, answer, false).await;
-        let PermissionDetail::Workflow { script: shown, .. } = &outcome.asked[0] else {
-            panic!("ワークフローの確認が出ていない");
-        };
-        assert!(shown.starts_with(script));
+            Ok(JUDGE_ALLOW.to_owned())
+        });
+        let events = run_to_end(dir.path(), base_url, LONG_LIMITS, |env| {
+            env.judge = judge.seat();
+        })
+        .await;
+        let shown = judge.prompts.lock().unwrap()[0].clone();
+        assert!(shown.contains(script));
         assert!(shown.contains("return 'before ' + args;"), "{shown}");
         assert!(shown.contains("\"x\": 5"), "{shown}");
-        let (output, is_error) = tool_outputs(&outcome)[0];
+        let finished = events.iter().find_map(|event| match event {
+            UiEvent::ToolFinished {
+                output, is_error, ..
+            } => Some((output.as_str(), *is_error)),
+            _ => None,
+        });
+        let (output, is_error) = finished.expect("ツールの結果");
         assert!(!is_error, "{output}");
         let value: Value = serde_json::from_str(output).unwrap();
         assert_eq!(value["result"], "before 5");

@@ -523,6 +523,10 @@ impl Parser {
             {
                 return Ok(found);
             }
+            // `<(…)` と `>(…)` は書き出しではなく語。
+            if digits == 0 && self.peek_at(1) == Some('(') {
+                return Ok(found);
+            }
             self.at += digits;
             self.redirect(&mut found)?;
         }

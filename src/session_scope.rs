@@ -67,6 +67,7 @@ mod tests {
         let source = include_str!("session_scope.rs");
         let keys = source
             .split('"')
+            .filter(|text| text.len() > 14 && !text.contains([' ', '\n']))
             .filter(|text| text.starts_with("allow_session_") || text.ends_with("_scope"));
         let mut count = 0;
         for key in keys {

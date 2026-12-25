@@ -908,6 +908,9 @@ impl<'a> Checker<'a> {
         if names_only || readers::LISTERS.contains(&name) {
             return listing(operands, name == "ls");
         }
+        if operands.is_empty() && name == "cat" {
+            return stdin.clone();
+        }
         if operands.is_empty() && readers::FILTERS.contains(&name) {
             return Stream {
                 text: None,

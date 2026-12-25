@@ -175,9 +175,12 @@ const HARMLESS_SETTINGS: [&str; 6] = [
     "init.defaultBranch",
 ];
 
+/// 文の途中で切り替えたブランチを覚える名前（変数の名前には来ない文字を使う）。
+const CURRENT_BRANCH: &str = "@branch";
+
 impl Checker<'_> {
-    pub(super) fn git(&mut self, state: &State, args: &[String], stdin: &Stream) -> Stream {
-        let mut state = state.clone();
+    pub(super) fn git(&mut self, outer: &mut State, args: &[String]) -> Stream {
+        let mut state = outer.clone();
         let mut at = 0;
         while let Some(option) = args.get(at).filter(|arg| arg.starts_with('-')) {
             at += 1;
@@ -216,8 +219,20 @@ impl Checker<'_> {
         if READERS.contains(&sub.as_str()) {
             return self.git_read(&state, &sub, args);
         }
-        self.git_change(&state, &sub, args, stdin);
-        Stream::data()
+        self.git_change(&state, &sub, args);
+        match sub.as_str() {
+            "branch" if args.iter().any(|arg| arg == "--show-current") => {
+                self.current_branch(&state)
+            }
+            // 後ろの部分で今いるブランチ。
+            "checkout" | "switch" => {
+                let named = args.iter().find(|arg| !arg.starts_with('-'));
+                let values = named.map(|name| vec![name.clone()]);
+                outer.vars.insert(CURRENT_BRANCH.to_owned(), values);
+                Stream::data()
+            }
+            _ => Stream::data(),
+        }
     }
 
     fn git_ready(&self, state: &State) -> bool {
@@ -247,6 +262,9 @@ impl Checker<'_> {
     }
 
     fn current_branch(&self, state: &State) -> Stream {
+        if let Some(values) = state.vars.get(CURRENT_BRANCH) {
+            return values.clone().map_or_else(Stream::data, Stream::items);
+        }
         let branches: Option<Vec<String>> = state.cwds.as_ref().and_then(|cwds| {
             cwds.iter()
                 .map(|cwd| self.around.branch(cwd))
@@ -255,7 +273,7 @@ impl Checker<'_> {
         branches.map_or_else(Stream::data, Stream::items)
     }
 
-    fn git_change(&mut self, state: &State, sub: &str, args: &[String], stdin: &Stream) {
+    fn git_change(&mut self, state: &State, sub: &str, args: &[String]) {
         let rewrite = CommandRisk::Known(RiskyCommand::GitRewrite);
         let first = args.first().map_or("", String::as_str);
         match sub {
@@ -297,7 +315,6 @@ impl Checker<'_> {
                 if let Some(file) = split.value(&["-F", "--file"]) {
                     self.path(state, file, Role::Read);
                 }
-                let _ = stdin;
             }
             "branch" => self.branch(args),
             "checkout" | "switch" => self.switch(state, args),

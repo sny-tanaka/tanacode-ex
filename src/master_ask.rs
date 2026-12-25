@@ -2033,7 +2033,7 @@ mod tests {
             "Answer allow when it fits the member's current task",
             "Do not deny it because it is long",
             "Channel purpose: tanacode-ex の開発",
-            "pushes to a remote",
+            "pushes to a shared branch",
         ] {
             assert!(text.contains(part), "{part:?} が無い: {text}");
         }

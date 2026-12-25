@@ -284,6 +284,24 @@ pub(super) const IRREVERSIBLE: &[(&str, &[&str], Irreversible)] = &[
     ("gpg", &["--export-secret-keys"], ReadSecret),
 ];
 
+/// 取り消せない操作の表に当たりうるコマンドの、Claude Code の許可の決まりでの書き方（`git *push*` など）。引数の順と
+/// 間のオプションによらず当たるよう、広めに書きます。
+pub(crate) fn irreversible_patterns() -> std::collections::BTreeSet<String> {
+    // 表の外で見分ける物（強制 push・フォルダの外の削除・ファイルの送信）。
+    let others = ["git *push*", "rm *", "scp *", "rsync *", "curl *@*"];
+    IRREVERSIBLE
+        .iter()
+        .flat_map(|(program, words, _)| {
+            if words.is_empty() {
+                vec![(*program).to_owned(), format!("{program} *")]
+            } else {
+                vec![format!("{program} *{}*", words.join("*"))]
+            }
+        })
+        .chain(others.map(str::to_owned))
+        .collect()
+}
+
 /// 後ろのコマンドを動かすコマンド。
 pub(super) struct Wrapper {
     pub name: &'static str,

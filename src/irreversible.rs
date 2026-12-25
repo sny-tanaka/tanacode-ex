@@ -110,6 +110,11 @@ const READING_WORDS: [&str; 14] = [
     "status", "count", "lookup",
 ];
 
+/// 取り消せない働きを表す、MCP のツールの名前の語。
+pub(crate) fn tool_words() -> impl Iterator<Item = &'static str> {
+    TOOL_WORDS.iter().map(|(word, _)| *word)
+}
+
 /// 名前を、区切りと大文字への変わり目で分けた小文字の語。
 pub(crate) fn words(name: &str) -> Vec<String> {
     let mut words = vec![String::new()];

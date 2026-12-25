@@ -600,7 +600,7 @@ pub(super) async fn run(
     }
     // 立ち上げたままの CLI は、依頼の間だけ受け口を通すので、閉じた受け口で始める（`ToolGate`）。
     let server = start_server(
-        connection,
+        (connection, &cli),
         tools,
         workspace,
         if live.is_some() {
@@ -694,7 +694,7 @@ pub(super) async fn warm_up(
     let fingerprint = LaunchFingerprint::of(&cli, model, workspace, system, tools, connection);
     ticket.slot().set_remote_control(connection.remote_control);
     // ツールの受け口は、依頼の間だけ通す（それまでの受け口は何も受けない）。
-    let server = start_server(connection, tools, workspace, closed_requests()).await?;
+    let server = start_server((connection, &cli), tools, workspace, closed_requests()).await?;
     let files = Arc::new(RunFiles::create(&server, system, workspace)?);
     let job = Job {
         cli: &cli,
@@ -737,7 +737,7 @@ pub(super) async fn warm_up(
 /// CLI にツールを渡す手元の MCP サーバーを起動します。CLI が自分で動かすツール（組み込みと、CLI の側の MCP サーバーの物）を
 /// 使わせるなら、その確認の口も付けます。
 async fn start_server(
-    connection: &Connection,
+    (connection, cli): (&Connection, &Path),
     tools: &[Value],
     workspace: &Path,
     requests: tokio::sync::mpsc::Sender<ToolRequest>,
@@ -751,11 +751,47 @@ async fn start_server(
         builtin: offer.builtin,
         mcp: connection.cli_mcp,
         workspace: workspace.to_path_buf(),
+        config_dir: connection.claude_dir.clone(),
         // フックが来ないと、取り消せない操作を分類器より先に見られない。そのときは全部を tanacode-ex が判定する。
-        auto: cli_mcp::may_use_auto(workspace, connection.claude_dir.as_deref())
+        auto: (starts_auto(connection, workspace) && !auto_rejected(cli) && knows_auto(cli).await)
             .then(|| connection.id.clone()),
     };
     mcp_server::start_for_claude(&offer.tools, requests, accepts, allowed).await
+}
+
+/// 設定から見て、auto モードで起こしてよいか。
+fn starts_auto(connection: &Connection, workspace: &Path) -> bool {
+    !cli_mcp::missed_hooks(&connection.id, workspace)
+        && cli_mcp::may_use_auto(workspace, connection.claude_dir.as_deref())
+}
+
+/// auto モードで起こせるバージョンの CLI か。CLI ごとに 1 回だけ確かめます。
+async fn knows_auto(cli: &Path) -> bool {
+    static KNOWN: LazyLock<Mutex<std::collections::HashMap<CliIdentity, bool>>> =
+        LazyLock::new(Mutex::default);
+    // テストの CLI のふりは `--version` に答えない。
+    if cfg!(test) {
+        return true;
+    }
+    let identity = cli_identity(cli);
+    let known = KNOWN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&identity)
+        .copied();
+    if let Some(known) = known {
+        return known;
+    }
+    // 読めなかったときは覚えず、次の起動で確かめ直す。
+    let Some(version) = version_of(cli).await else {
+        return false;
+    };
+    let known = cli_mcp::knows_auto(&version);
+    KNOWN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(identity, known);
+    known
 }
 
 /// 使えなくなった立ち上げたままの CLI を止め、終わるまで待ちます（待つ間、ほかの仕事を止めないよう別の糸で）。
@@ -792,7 +828,7 @@ impl LaunchFingerprint {
         connection.builtins.web_search.hash(&mut hasher);
         connection.cli_mcp.hash(&mut hasher);
         // auto モードで起こすかは、設定の中身で変わる。
-        cli_mcp::may_use_auto(workspace, connection.claude_dir.as_deref()).hash(&mut hasher);
+        starts_auto(connection, workspace).hash(&mut hasher);
         if connection.cli_mcp {
             // CLI に起こさせない `.mcp.json` のサーバーの名前は、起動の設定に書く。増えたら起こし直す。
             cli_mcp::project_servers(workspace).hash(&mut hasher);
@@ -1177,6 +1213,8 @@ struct RunFiles {
 struct GateFiles {
     /// `--settings` に渡すファイル（フックの合言葉が入るので、引数には書かない）。
     settings: PathBuf,
+    /// auto モードを使えない CLI に渡すファイル。使わせるツールを全部、許可を聞くツールへ回す。
+    asking: PathBuf,
     approvals: Arc<cli_mcp::Approvals>,
 }
 
@@ -1197,6 +1235,7 @@ impl RunFiles {
             system_prompt: dir.join("system-prompt.txt"),
             gate: server.approvals.clone().map(|approvals| GateFiles {
                 settings: dir.join("settings.json"),
+                asking: dir.join("settings-asking.json"),
                 approvals,
             }),
             dir,
@@ -1217,14 +1256,20 @@ impl RunFiles {
             config["mcpServers"][mcp_server::SERVER_NAME]["alwaysLoad"] = json!(true);
         }
         if let Some(gate) = &files.gate {
-            let mut settings: Value = serde_json::from_str(CLI_SETTINGS)?;
-            cli_mcp::add_settings(
-                &mut settings,
-                (&server.hook_url, &server.token),
-                &gate.approvals.allowed,
-                &cli_mcp::project_servers(workspace),
-            );
-            write_private(&gate.settings, settings.to_string().as_bytes())?;
+            let servers = cli_mcp::project_servers(workspace);
+            let asking = cli_mcp::Allowed {
+                auto: None,
+                ..gate.approvals.allowed.clone()
+            };
+            for (path, allowed) in [
+                (&gate.settings, &gate.approvals.allowed),
+                (&gate.asking, &asking),
+            ] {
+                let mut settings: Value = serde_json::from_str(CLI_SETTINGS)?;
+                let hook = (server.hook_url.as_str(), server.token.as_str());
+                cli_mcp::add_settings(&mut settings, hook, allowed, &servers);
+                write_private(path, settings.to_string().as_bytes())?;
+            }
         }
         write_private(
             &files.mcp_config,
@@ -1437,12 +1482,19 @@ impl Job<'_> {
             .arg("--disable-slash-commands")
             .arg("--append-system-prompt-file")
             .arg(&self.files.system_prompt);
+        // モデルや管理の設定で auto を使えないときは、CLI が default に直して動く。
+        let auto = self
+            .files
+            .gate
+            .as_ref()
+            .is_some_and(|gate| gate.approvals.allowed.auto.is_some())
+            && !auto_rejected(self.cli);
         match &self.files.gate {
             // CLI が自分で動かすツールは、動かす前に必ず tanacode-ex の確認を通す（`cli_mcp`）。利用者の既定のモードに
             // よらず、いつも同じ決まりで聞かせる。
             Some(gate) => command
                 .arg("--settings")
-                .arg(&gate.settings)
+                .arg(if auto { &gate.settings } else { &gate.asking })
                 .arg("--permission-prompt-tool")
                 .arg(format!(
                     "mcp__{}__{}",
@@ -1451,12 +1503,7 @@ impl Job<'_> {
                 ))
                 .args([
                     "--permission-mode",
-                    // モデルや管理の設定で auto を使えないときは、CLI が default に直して動く。
-                    if gate.approvals.allowed.auto.is_some() && !auto_rejected(self.cli) {
-                        cli_mcp::AUTO_MODE
-                    } else {
-                        "default"
-                    },
+                    if auto { cli_mcp::AUTO_MODE } else { "default" },
                 ]),
             // 出力のスタイルは tanacode-ex が親のシステムプロンプトに入れる（`-p` で CLI が設定の `outputStyle` を効かせるかは
             // 公開の文書で確かめられないため）。CLI の側では Default にして、二重に効かせない。
@@ -2670,6 +2717,7 @@ impl<'a> StreamState<'a> {
             && !is_error
             && !approvals.passed(id)
         {
+            approvals.missed();
             let _ = tx.send(UiEvent::Aside(Aside::keyed(AsideKind::Warning, key, name)));
         }
     }
@@ -3577,7 +3625,8 @@ mod tests {
         .unwrap();
         let mut connection = Connection::of_kind(crate::ProviderKind::Claude);
         connection.cli_mcp = true;
-        let server = start_server(&connection, &[], dir.path(), closed_requests())
+        let cli = Path::new("/opt/tools/claude");
+        let server = start_server((&connection, cli), &[], dir.path(), closed_requests())
             .await
             .unwrap();
         let files = RunFiles::create(&server, "SYSTEM", dir.path()).unwrap();
@@ -3625,8 +3674,10 @@ mod tests {
         let settings: Value =
             serde_json::from_slice(&std::fs::read(after("--settings")).unwrap()).unwrap();
         assert_eq!(settings["outputStyle"], "default");
-        // 聞く決まりを渡すと、auto モードの分類器に進まない。
-        assert!(settings["permissions"].is_null());
+        // 全部に当たる聞く決まりを渡すと、auto モードの分類器に進まない。
+        let asks = settings["permissions"]["ask"].as_array().unwrap();
+        assert!(!asks.contains(&json!("mcp__*")));
+        assert!(asks.contains(&json!("mcp__*publish*")));
         assert!(settings["hooks"]["PermissionDenied"].is_array());
         assert_eq!(settings["disabledMcpjsonServers"], json!(["repo"]));
         let hook = &settings["hooks"]["PreToolUse"][0];

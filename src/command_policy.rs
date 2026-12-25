@@ -31,7 +31,7 @@ mod tables;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use tables::{Site, site};
+pub(crate) use tables::{Site, irreversible_patterns, site};
 
 use crate::command_places::Surroundings;
 use crate::delegation::CommandRisk;

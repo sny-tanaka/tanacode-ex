@@ -8,7 +8,7 @@
 
 use super::{builtin_tools, cli_mcp};
 use crate::{
-    runtime::{BuiltinRun, CliTool, LeftToCli, ToolCall, ToolRequest},
+    runtime::{BuiltinRun, CliTool, Judging, ToolCall, ToolRequest},
     tools::{self, ToolKind, ToolResult},
 };
 use anyhow::{Context, Result};
@@ -331,7 +331,9 @@ async fn handle(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Byt
                 let input = message["params"]["arguments"]["input"].clone();
                 let answer = match call {
                     cli_mcp::Asked::Ours => cli_mcp::Answer::Allowed,
-                    cli_mcp::Asked::Call(call) => approve(&shared, &approvals, *call, false).await,
+                    cli_mcp::Asked::Call(call) => {
+                        approve(&shared, &approvals, *call, Asking::Prompt).await
+                    }
                     cli_mcp::Asked::Unknown => {
                         cli_mcp::Answer::Denied(cli_mcp::NOT_OFFERED.to_owned())
                     }
@@ -403,14 +405,25 @@ async fn ask_runtime(shared: &Shared, call: ToolCall, by_cli: Option<CliTool>) -
     }
 }
 
+/// CLI がどこから聞いてきたか。
+#[derive(Clone, Copy)]
+enum Asking {
+    /// PreToolUse のフック。`true` なら、表で決まらない物を CLI の分類器に任せてよい。
+    Hook(bool),
+    /// 許可を聞くツール。
+    Prompt,
+}
+
 /// CLI の組み込みのツールの呼び出しを、動かしてよいか Runtime に聞きます。通したら、動かし終えるまで控えます。
 async fn approve_builtin(
     shared: &Shared,
     approvals: &cli_mcp::Approvals,
     call: ToolCall,
     own_outputs: Option<std::path::PathBuf>,
-    left: Option<LeftToCli>,
+    judging: Judging,
 ) -> Result<(), String> {
+    // 任せた物の判定し直しなら、動かし終えるのを待つ口は、任せたときの物をそのまま使う。
+    let returned = judging.is_returned();
     let id = call.id.clone();
     let (decided, answer) = oneshot::channel();
     let (finished, wait) = oneshot::channel();
@@ -420,7 +433,7 @@ async fn approve_builtin(
         by_cli: Some(CliTool::Builtin(BuiltinRun {
             also: Vec::new(),
             own_outputs,
-            left,
+            judging,
             decided,
             finished: wait,
         })),
@@ -430,29 +443,34 @@ async fn approve_builtin(
         .await
         .map_err(|refused| refused.content)?;
     answer.await.unwrap_or_else(|_| Err(ended().content))?;
-    approvals.run(&id, cli_mcp::Running { finished, notes });
+    if !returned {
+        approvals.run(&id, cli_mcp::Running { finished, notes });
+    }
     Ok(())
 }
 
 /// CLI が自分で動かすツールの呼び出しを、通してよいか Runtime に聞きます。同じ呼び出し（ID も中身も同じ）を
 /// もう聞いていれば、その答えを使います（CLI は、フックと許可を聞くツールの両方で同じ呼び出しを聞いてくる）。
-/// `may_leave` なら、表で決まらない物を CLI の分類器に任せます。
+/// CLI の分類器に任せた物が許可を聞くツールへ来たら、判定し直します。分類器が止めた物のほかに、ユーザーの設定の聞く
+/// 決まりに当たった物や、続けて止まって聞くことにした物も来るためです。
 async fn approve(
     shared: &Shared,
     approvals: &cli_mcp::Approvals,
     call: cli_mcp::Call,
-    may_leave: bool,
+    asking: Asking,
 ) -> cli_mcp::Answer {
-    if let Some(answer) = approvals.answer(&call) {
-        return answer;
-    }
-    let left = may_leave.then(LeftToCli::default);
+    let judging = match (approvals.answer(&call), asking) {
+        (Some(cli_mcp::Answer::Left), Asking::Prompt) => Judging::Returned,
+        (Some(answer), _) => return answer,
+        (None, Asking::Hook(true)) => Judging::MayLeave(Default::default()),
+        (None, _) => Judging::Ours,
+    };
     let answer = match call.target.clone() {
         cli_mcp::Target::Builtin(call, own_outputs) => {
-            approve_builtin(shared, approvals, call, own_outputs, left.clone()).await
+            approve_builtin(shared, approvals, call, own_outputs, judging.clone()).await
         }
         cli_mcp::Target::Mcp(target) => {
-            let asked = Some(CliTool::Mcp(target, left.clone()));
+            let asked = Some(CliTool::Mcp(target, judging.clone()));
             let result = ask_runtime(shared, call.tool_call(), asked).await;
             if result.is_error {
                 Err(result.content)
@@ -461,7 +479,7 @@ async fn approve(
             }
         }
     };
-    let answer = cli_mcp::Answer::of(answer, left.as_ref());
+    let answer = cli_mcp::Answer::of(answer, &judging);
     approvals.keep(call, answer.clone());
     answer
 }
@@ -484,18 +502,16 @@ async fn hook(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Bytes
         let decided = async {
             match event["hook_event_name"].as_str() {
                 Some("PreToolUse") => {}
-                Some("PermissionDenied") => {
-                    approvals.not_cleared(&event);
-                    return json!({});
-                }
+                Some("PermissionDenied") => return approvals.not_cleared(&event),
+                Some("ConfigChange") => return approvals.config_changed(),
                 _ => return approvals.finished(&event).await,
             }
             match approvals.allowed.of_hook(&event) {
                 // tanacode-ex のツールの確認は、呼び出しを受けたときに Runtime がする。ここでは何も決めない。
                 cli_mcp::Asked::Ours => json!({}),
                 cli_mcp::Asked::Call(call) => {
-                    let may_leave = approvals.may_leave(&event);
-                    cli_mcp::hook_answer(&approve(&shared, &approvals, *call, may_leave).await)
+                    let asking = Asking::Hook(approvals.may_leave(&event));
+                    cli_mcp::hook_answer(&approve(&shared, &approvals, *call, asking).await)
                 }
                 cli_mcp::Asked::Unknown => {
                     cli_mcp::hook_answer(&cli_mcp::Answer::Denied(cli_mcp::NOT_OFFERED.to_owned()))
@@ -924,6 +940,7 @@ mod tests {
             builtin: vec!["Bash"],
             mcp: false,
             workspace: "/nowhere".into(),
+            config_dir: None,
             auto: None,
         };
         let accepts = crate::provider::tool_files(crate::ProviderKind::Claude);
@@ -984,6 +1001,71 @@ mod tests {
             .unwrap();
         let text = rpc_response(&answer)["result"]["content"][0]["text"].clone();
         serde_json::from_str(text.as_str().unwrap()).unwrap()
+    }
+
+    /// 分類器に任せた物が許可を聞くツールへ来たら、断らずに判定し直す。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn 任せた_mcp_のツールが許可を聞くツールへ来たら_判定し直す() {
+        let (sender, mut receiver) = mpsc::channel::<ToolRequest>(4);
+        let runtime = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            // 任せる → 判定し直して通す → 任せる → 判定し直して断る → フックが来ないまま聞かれた物。
+            for answer in [Ok(()), Ok(()), Ok(()), Err("だめ"), Ok(())] {
+                let request = receiver.recv().await.unwrap();
+                let Some(CliTool::Mcp(_, judging)) = request.by_cli else {
+                    panic!("確認だけを頼む");
+                };
+                seen.push(match &judging {
+                    Judging::MayLeave(left) => {
+                        left.mark();
+                        "任せる"
+                    }
+                    Judging::Returned => "戻った",
+                    Judging::Ours => "自前",
+                });
+                let _ = request.reply.send(match answer {
+                    Ok(()) => ToolResult::ok(""),
+                    Err(reason) => ToolResult::error(reason),
+                });
+            }
+            seen
+        });
+        let allowed = cli_mcp::Allowed {
+            mcp: true,
+            workspace: "/nowhere".into(),
+            auto: Some("任せる MCP の試し".to_owned()),
+            ..Default::default()
+        };
+        let accepts = crate::provider::tool_files(crate::ProviderKind::Claude);
+        let server = start_for_claude(&[], sender, accepts, allowed)
+            .await
+            .unwrap();
+        let hook = async |id: &str| -> Value {
+            let event = json!({
+                "hook_event_name": "PreToolUse", "tool_name": "mcp__slack__post", "tool_use_id": id,
+                "tool_input": { "text": "hi" }, "permission_mode": "auto",
+            });
+            let sent = reqwest::Client::new()
+                .post(&server.hook_url)
+                .bearer_auth(&server.token)
+                .json(&event);
+            sent.send().await.unwrap().json().await.unwrap()
+        };
+        for (id, behavior) in [("t1", "allow"), ("t2", "deny")] {
+            // 何も決めずに返すので、CLI の分類器へ進む。
+            assert_eq!(hook(id).await, json!({}));
+            // 出た答えは覚え、聞かれるたびに判定し直しはしない。
+            for _ in 0..2 {
+                let answer = prompt(&server, "mcp__slack__post", id, "hi").await;
+                assert_eq!(answer["behavior"], behavior);
+            }
+        }
+        let answer = prompt(&server, "mcp__slack__post", "t3", "hi").await;
+        assert_eq!(answer["behavior"], "allow");
+        assert_eq!(
+            runtime.await.unwrap(),
+            ["任せる", "戻った", "任せる", "戻った", "自前"]
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

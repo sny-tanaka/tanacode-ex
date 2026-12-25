@@ -394,6 +394,56 @@ enum ConversationClick {
     Quote(usize),
     /// 引用の箱（元の行の ID）。
     OpenQuoted(String),
+    /// 届いた依頼の見出し（依頼した投稿のチャンネルの ID と投稿の ID）。そのスレッドを開く。
+    OpenPost((String, String)),
+}
+
+/// 会話の中から移れる先を決める関数。
+#[derive(Clone, Copy)]
+struct ConversationLinks<'a> {
+    /// 会話の行を書いた時刻とその中の `@名前`（名前と、すぐ後の文字）から、飛び先を返す。
+    mention: &'a dyn Fn(u64, &str, &str) -> Option<markdown::MentionLink>,
+    /// 開けるチャンネルか（届いた依頼の見出しから元のスレッドを開くとき）。
+    opens: &'a dyn Fn(&str) -> bool,
+}
+
+/// エージェントが予約を入れたときの、作業のきっかけの投稿（`Agent::origin_post` と `Agent::origin_bundle`）。
+struct WakeupOrigin {
+    post: (String, String),
+    bundle: Vec<String>,
+}
+
+/// スレッドの入力欄の上に最後に出した行（`TanacodeApp::thread_work_rows`）。
+#[derive(Default)]
+struct ThreadWorkShown {
+    /// スレッドの根の投稿の ID。
+    root: String,
+    rows: Vec<ThreadWork>,
+    /// この並びで出し始めた時刻。
+    since: f64,
+    /// 最後に描いた回（`cumulative_pass_nr`）。間が空いたら、出し直したとみなす。
+    pass: u64,
+}
+
+/// スレッドの依頼の今の様子（入力欄の上の 1 行）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ThreadWork {
+    /// エージェントの保存用 ID。
+    agent: String,
+    state: ThreadWorkState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ThreadWorkState {
+    /// 作業中。`run` は作業の ID（止めるのは、押した行の作業だけ）、`stopping` は止まるのを待っているか。
+    /// `shared` は、同じ作業にまとめた、ほかのスレッドの数（停止するとそちらの依頼も止まる）。
+    Working {
+        run: String,
+        stopping: bool,
+        shared: usize,
+    },
+    /// 受け箱で順番を待っている。
+    Queued,
 }
 
 /// チャットに並ぶ 1 件。
@@ -414,6 +464,8 @@ enum ChatItem {
     Mention {
         header: String,
         text: String,
+        /// 依頼した投稿（`Entry::Mention` の `post`）。
+        post: Option<(String, String)>,
     },
     /// エージェントの考え（thinking）。既定で畳んだ行で出し、押すと開きます（開いた行は `open_groups` に覚える）。
     Thinking(String),
@@ -816,7 +868,7 @@ fn chat_item(entry: Entry) -> ChatItem {
                 })
                 .collect(),
         ),
-        Entry::Mention { header, text } => ChatItem::Mention { header, text },
+        Entry::Mention { header, text, post } => ChatItem::Mention { header, text, post },
         Entry::Notice { text, kind } => ChatItem::Notice { text, kind },
         Entry::Thinking(text) => ChatItem::Thinking(text),
         Entry::Aside(aside) => ChatItem::Aside(aside),
@@ -852,9 +904,10 @@ fn entry(item: &ChatItem) -> Entry {
                 })
                 .collect(),
         ),
-        ChatItem::Mention { header, text } => Entry::Mention {
+        ChatItem::Mention { header, text, post } => Entry::Mention {
             header: header.clone(),
             text: text.clone(),
+            post: post.clone(),
         },
         ChatItem::Notice { text, kind } => Entry::Notice {
             text: text.clone(),
@@ -1274,6 +1327,9 @@ struct Agent {
     replies_as_post: bool,
     /// いまの依頼を始めた投稿（チャンネルの ID と投稿の ID）。投稿しても消さず、質問や確認の答えを返す場所に使います。
     origin_post: Option<(String, String)>,
+    /// いまの依頼にまとめた、メンションの無い投稿の ID（`origin_post` と同じチャンネル。別のスレッドの物もある）。
+    /// 1 件だけの依頼とメンションの依頼では空。
+    origin_bundle: Vec<String>,
     /// カードで出た人の答え。`deliver_answers` が届けます。
     answered: Vec<Answered>,
     /// MCP の入力の頼みのカードを投稿したスレッド。
@@ -1488,6 +1544,7 @@ impl Agent {
             waiting_post: None,
             replies_as_post: false,
             origin_post: None,
+            origin_bundle: Vec::new(),
             answered: Vec::new(),
             elicitation_post: None,
             browser_post: None,
@@ -2985,6 +3042,12 @@ pub(crate) struct TanacodeApp {
     own_post: Option<ComposerKey>,
     /// 次に描くとき、キーを移す入力欄（引用したとき）。
     focus_composer: Option<ComposerKey>,
+    /// チャンネルごとの、最後に開いていたスレッドの根（× で閉じたら外す。`return_to_channel` が開き直す）。
+    last_threads: HashMap<String, String>,
+    /// ⇧⌘A で最後に移った確認待ちと、そのとき受信箱の並びで後ろにあった物。続けて押すと、その次へ移る。
+    last_await: Option<(crate::inbox::Place, Vec<crate::inbox::Place>)>,
+    /// スレッドの入力欄の上に出している作業の行（`thread_work_rows`）。
+    thread_work_shown: ThreadWorkShown,
     /// チャンネル直下とスレッドの「ここから未読」の線。
     top_line: Option<UnreadLine>,
     thread_line: Option<UnreadLine>,
@@ -3237,7 +3300,7 @@ pub(crate) struct TanacodeApp {
     schedule_checked: u64,
     /// エージェントが自分で予約した起こしの、予約したときのきっかけの投稿（予約の ID ごと）。
     /// 起きた作業のカードを、そのスレッドに出すのに使います。保存はしません。
-    wakeup_origins: HashMap<String, (String, String)>,
+    wakeup_origins: HashMap<String, WakeupOrigin>,
     /// 予約で起こす依頼を始められず、わけを会話に出した、エージェント（キー）とわけ（文言の鍵）の組。わけごとに 1 回
     /// 出し、始められたらそのエージェントの組を外します（`note_start_refused`）。
     schedule_refused: HashSet<(String, &'static str)>,
@@ -3347,6 +3410,8 @@ pub(crate) struct TanacodeApp {
     side: WorkbenchTab,
     /// いちばん右の広い所に出しているもの（エディタ・ターミナル・ブラウザ）。
     center: WorkbenchTab,
+    /// 右のパネル（`side`）と広い所（`center`）を並べる幅が無いか（最後に描いたときの幅。`columns`）。
+    workbench_single: bool,
     /// コンテキストの一覧を大きい順に並べる（偽なら会話の順）。
     context_by_size: bool,
     /// タスクのパネルで開いているカード（入力欄の上のトレイから開いたものも）。
@@ -3786,6 +3851,9 @@ impl TanacodeApp {
             flash: None,
             own_post: None,
             focus_composer: None,
+            last_threads: HashMap::new(),
+            last_await: None,
+            thread_work_shown: ThreadWorkShown::default(),
             top_line: None,
             thread_line: None,
             notice_clicks: mpsc::channel(),
@@ -3973,6 +4041,7 @@ impl TanacodeApp {
             tab: WorkbenchTab::Explorer,
             side: WorkbenchTab::Explorer,
             center: WorkbenchTab::Editor,
+            workbench_single: false,
             context_by_size: true,
             task_open: None,
             todo_cache: None,
@@ -6484,7 +6553,7 @@ impl TanacodeApp {
                     request: self.asked_text(&agent.items, at, request),
                     ..Default::default()
                 }),
-                ChatItem::Mention { header, text } => list.push(crate::peers::Turn {
+                ChatItem::Mention { header, text, .. } => list.push(crate::peers::Turn {
                     from: header.clone(),
                     request: self.asked_text(&agent.items, at, text),
                     ..Default::default()
@@ -6988,13 +7057,21 @@ impl TanacodeApp {
     }
 
     /// チャンネルの終わりの出来事: いま作業しているメンバー（作業を始めた）と、アーカイブしたこと。
+    /// 開いているスレッドの作業は、スレッドの入力欄の上に出すので（`thread_work_rows`）、ここには出しません。
     fn channel_end_events(&self, ui: &mut Ui, channel: &Channel) {
-        for agent in self
+        let in_thread: Vec<usize> = self
+            .shown_thread()
+            .filter(|(index, _)| self.channels[*index].id == channel.id)
+            .map(|(index, root)| self.thread_workers(index, &root).collect())
+            .unwrap_or_default();
+        for (_, agent) in self
             .agents
             .iter()
-            .filter(|agent| agent.busy && agent.channel == channel.id)
+            .enumerate()
+            .filter(|(index, _)| !in_thread.contains(index))
+            .filter(|(_, agent)| agent.busy && agent.channel == channel.id)
             // マスターがメンバーの確認に答える短いターンは出さない（答えるたびに行が出て消える）。
-            .filter(|agent| agent.turn != TurnKind::Answering)
+            .filter(|(_, agent)| agent.turn != TurnKind::Answering)
         {
             let name = format!("@{}", agent.name);
             let event = conversation::ChannelEvent::Started { name: &name };
@@ -7002,6 +7079,183 @@ impl TanacodeApp {
         }
         if channel.archived {
             conversation::event_row(ui, &conversation::ChannelEvent::Archived.row(&self.l, None));
+        }
+    }
+
+    /// エージェントのいまの依頼が、`channel` のスレッド `root` の投稿から始まったか。まとめた依頼では、まとめた投稿の
+    /// どれかがそのスレッドにあれば真です。
+    fn started_in_thread(agent: &Agent, channel: &Channel, root: &str) -> bool {
+        agent.origin_post.as_ref().is_some_and(|(id, post)| {
+            *id == channel.id
+                && std::iter::once(post)
+                    .chain(&agent.origin_bundle)
+                    .any(|post| channel.root_of(post).as_deref() == Some(root))
+        })
+    }
+
+    /// チャンネル（位置）のスレッド `root` の依頼で、いま作業しているエージェント（位置）。
+    fn thread_workers<'a>(
+        &'a self,
+        channel: usize,
+        root: &'a str,
+    ) -> impl Iterator<Item = usize> + 'a {
+        let channel = &self.channels[channel];
+        (0..self.agents.len()).filter(move |&index| {
+            let agent = &self.agents[index];
+            agent.busy
+                && agent.turn == TurnKind::Work
+                && Self::started_in_thread(agent, channel, root)
+        })
+    }
+
+    /// スレッドの依頼の今の様子。作業中のエージェントを先に、受け箱で待っている依頼を後に並べます。
+    fn thread_work(&self, index: usize, root: &str) -> Vec<ThreadWork> {
+        let channel = &self.channels[index];
+        let working = self.thread_workers(index, root).map(|at| {
+            let agent = &self.agents[at];
+            let others: HashSet<String> = agent
+                .origin_bundle
+                .iter()
+                .filter_map(|post| channel.root_of(post))
+                .filter(|other| other != root)
+                .collect();
+            ThreadWork {
+                agent: agent.key.clone(),
+                state: ThreadWorkState::Working {
+                    shared: others.len(),
+                    run: agent.run_id.clone(),
+                    stopping: agent.stopping(),
+                },
+            }
+        });
+        let here = |post: &str| channel.root_of(post).as_deref() == Some(root);
+        let queued = self
+            .agents
+            .iter()
+            .filter(|agent| {
+                !agent.archived
+                    && agent.inbox.iter().any(|delivery| {
+                        delivery.channel == channel.id
+                            && match &delivery.reason {
+                                DeliveryReason::Mention => here(&delivery.post),
+                                DeliveryReason::Unmentioned { posts, .. } => {
+                                    posts.iter().any(|post| here(post))
+                                }
+                                DeliveryReason::Typed(_) => false,
+                            }
+                    })
+            })
+            .map(|agent| ThreadWork {
+                agent: agent.key.clone(),
+                state: ThreadWorkState::Queued,
+            });
+        working.chain(queued).collect()
+    }
+
+    /// スレッドの入力欄の上の、作業中と順番待ちの行（チャンネルの終わりの行と同じ `event_row`）。作業中の行の右端で
+    /// 停止できます。行が出た・並びが変わった直後（`CLICK_SHIELD_SECS`）の停止は、別の物を押そうとしたクリックが
+    /// 動いた行に当たったものとして受けません。
+    fn thread_work_rows(&mut self, ui: &mut Ui, index: usize, root: &str, now: f64) {
+        let work = self.thread_work(index, root);
+        if !work.is_empty() {
+            // 順番待ちの理由（`queue_note`）と、続けて始まる依頼（`next_waits`）が見る。
+            self.refresh_schedule_cache();
+        }
+        let pass = ui.ctx().cumulative_pass_nr();
+        let shown = &mut self.thread_work_shown;
+        if shown.root != root || shown.rows != work || pass > shown.pass + 1 {
+            *shown = ThreadWorkShown {
+                root: root.to_owned(),
+                rows: work,
+                since: now,
+                pass,
+            };
+        }
+        shown.pass = pass;
+        let ThreadWorkShown {
+            rows: work, since, ..
+        } = &self.thread_work_shown;
+        if work.is_empty() {
+            return;
+        }
+        let l = &self.l;
+        let mut stop = None;
+        let rows = ui.vertical(|ui| {
+            // 停止のボタンが縦に接しないよう、行の間を空ける。
+            ui.spacing_mut().item_spacing.y = tokens::SP_4;
+            for row in work {
+                let Some(at) = self.agent_index(&row.agent) else {
+                    continue;
+                };
+                let agent = &self.agents[at];
+                let name = format!("@{}", agent.name);
+                match &row.state {
+                    ThreadWorkState::Working {
+                        run,
+                        stopping,
+                        shared,
+                    } => {
+                        let force = l.t("thread_stop_now");
+                        let (event, tip) = if *stopping {
+                            (
+                                conversation::ChannelEvent::Stopping { name: &name },
+                                "thread_stop_now_tip",
+                            )
+                        } else if !self.next_waits(at) {
+                            (
+                                conversation::ChannelEvent::Working { name: &name },
+                                "thread_stop",
+                            )
+                        } else {
+                            (
+                                conversation::ChannelEvent::Working { name: &name },
+                                "thread_stop_then_next",
+                            )
+                        };
+                        // まとめた作業を止めると、ほかのスレッドの依頼も止まることを、押す前に見せる。
+                        let note = (*shared > 0).then(|| l.tn("thread_stop_shared", *shared));
+                        let mut event = event.row(l, note);
+                        event.indent = false;
+                        let tip = l.t(tip).replace("{name}", &name);
+                        // 止まるのを待っている間の停止は、立ち上げたままの CLI を止めるときだけ効く。
+                        if *stopping && !self.supports_live(at) {
+                            conversation::event_row(ui, &event);
+                            continue;
+                        }
+                        let button = if *stopping {
+                            conversation::StopButton::Force {
+                                label: &force,
+                                tip: &tip,
+                            }
+                        } else {
+                            conversation::StopButton::Stop { tip: &tip }
+                        };
+                        // 押している間に上の行が消えても、押し始めた行の作業だけを止める。
+                        let pressed = ui
+                            .push_id(("thread_stop", run), |ui| {
+                                conversation::stoppable_event_row(ui, &event, &button)
+                            })
+                            .inner;
+                        if pressed && now - since >= CLICK_SHIELD_SECS {
+                            stop = Some(at);
+                        }
+                    }
+                    ThreadWorkState::Queued => {
+                        let note = self.queue_note(at).map(|key| l.t(key));
+                        let mut event =
+                            conversation::ChannelEvent::Queued { name: &name }.row(l, note);
+                        event.indent = false;
+                        conversation::event_row(ui, &event);
+                    }
+                }
+            }
+        });
+        // 停止のボタンにトーストを重ねない。
+        crate::toast::keep_out(ui.ctx(), rows.response.rect);
+        if let Some(at) = stop {
+            self.agents[at].stop_pressed = true;
+            self.cancel_agent(at);
+            ui.ctx().request_repaint();
         }
     }
 
@@ -11259,6 +11513,77 @@ impl TanacodeApp {
         }
     }
 
+    /// エージェントの会話に届いた依頼の見出しを押した: 依頼した投稿のスレッドを開きます。返信なら、その返信まで送ります。
+    fn open_requested_post(&mut self, channel: &str, post: &str) {
+        let Some(index) = self.channel_index(channel) else {
+            return;
+        };
+        let Some(root) = self.channels[index].root_of(post) else {
+            // 投稿が消えていたら、チャンネルだけを開く。
+            self.select_channel(index);
+            return;
+        };
+        self.go_to(channel, Some(root.clone()));
+        if post != root {
+            self.scroll_to(index, post);
+        }
+    }
+
+    /// ⇧⌘A: 受信箱の「対応待ち」を、受信箱と同じ並びで順に開きます。いま見ている物の次から探し、一巡します。
+    fn next_await(&mut self, ctx: &egui::Context) {
+        let places: Vec<crate::inbox::Place> = crate::inbox::collect_all(
+            &self.channels,
+            &|key: &str| self.agent_live(key),
+            self.agent_awaits(),
+        )
+        .items
+        .into_iter()
+        .filter(|item| item.kind == crate::inbox::Kind::Await)
+        .map(|item| item.place)
+        .collect();
+        let position = |place: &crate::inbox::Place| places.iter().position(|one| one == place);
+        let shown = || places.iter().position(|place| self.shows_place(place));
+        let after = |at: Option<usize>| at.map_or(0, |at| (at + 1) % places.len());
+        // 最後に開いた物をまだ見ていれば、その次へ。答えて並びから無くなっていれば、開いたときに後ろにあった物へ進む。
+        let next = match &self.last_await {
+            Some((last, rest)) if self.shows_place(last) => match position(last) {
+                Some(at) => after(Some(at)),
+                None => rest.iter().find_map(position).unwrap_or(0),
+            },
+            _ => after(shown()),
+        };
+        let Some(place) = places.get(next).cloned() else {
+            self.last_await = None;
+            self.toasts.info(self.l.t("shortcut_no_question"));
+            return;
+        };
+        let rest = places[next + 1..].to_vec();
+        self.open_place(&place);
+        match &place {
+            crate::inbox::Place::Agent(_) => {
+                ctx.data_mut(|data| data.insert_temp(focus_input_id(), true));
+            }
+            crate::inbox::Place::Post { channel, root, .. } => {
+                self.focus_composer(match root {
+                    Some(root) => ComposerKey::Thread(root.clone()),
+                    None => ComposerKey::Channel(channel.clone()),
+                });
+            }
+        }
+        self.last_await = Some((place, rest));
+    }
+
+    /// 受信箱の行の場所（エージェントの会話か、投稿のあるチャンネルとスレッド）を、いま中央に出しているか。
+    fn shows_place(&self, place: &crate::inbox::Place) -> bool {
+        match (place, self.view) {
+            (crate::inbox::Place::Agent(key), View::Agent(index)) => self.agents[index].key == *key,
+            (crate::inbox::Place::Post { channel, root, .. }, View::Channel(index)) => {
+                self.channels[index].id == *channel && (root.is_none() || self.open_thread == *root)
+            }
+            _ => false,
+        }
+    }
+
     /// 開いているチャンネル（`index`）か、そのスレッドの中の投稿まで送ります（「ここから未読」の線へは送らない）。
     fn scroll_to(&mut self, index: usize, post: &str) {
         for line in [&mut self.top_line, &mut self.thread_line]
@@ -11502,6 +11827,25 @@ impl TanacodeApp {
         self.show_channel(index, self.view != View::Channel(index));
     }
 
+    /// 人がチャンネルへ戻ったとき（左の一覧・⌃⌘↑↓・⌘K）。ほかの場所から戻ったなら、最後に開いていたスレッドも
+    /// 開き直します。チャンネル直下の投稿へ移る道は、スレッドを開かない `select_channel` を使います。
+    fn return_to_channel(&mut self, index: usize) {
+        let moved = self.view != View::Channel(index);
+        self.select_channel(index);
+        let id = self.channels[index].id.clone();
+        if !moved {
+            return;
+        }
+        if let Some(root) = self.last_threads.get(&id).cloned() {
+            self.open_thread(root);
+            // 消えた・読めないスレッドは、次からも開かない。
+            if self.shown_thread().is_none() {
+                self.last_threads.remove(&id);
+                self.close_thread();
+            }
+        }
+    }
+
     /// `select_channel` の中身。`moved` は、今まで見ていた所と違うチャンネルへ移るか。一覧の出し入れ（アーカイブと
     /// 「元に戻す」）のあとは、同じ位置に違うチャンネルが来るので、位置では決めず、呼ぶ側が渡します。
     fn show_channel(&mut self, index: usize, moved: bool) {
@@ -11577,6 +11921,7 @@ impl TanacodeApp {
             self.notices.retain(|notice| {
                 notice.channel != id || notice.root.as_deref() != Some(root.as_str())
             });
+            self.last_threads.insert(id, root.clone());
         }
         self.open_thread = Some(root);
         self.sync_drafts();
@@ -13317,6 +13662,8 @@ impl TanacodeApp {
             _ => ChatItem::Mention {
                 header: delivery.header,
                 text: delivery.text.clone(),
+                post: (!delivery.channel.is_empty())
+                    .then(|| (delivery.channel.clone(), delivery.post.clone())),
             },
         };
         let resumes_skill = skill.is_some();
@@ -13433,7 +13780,11 @@ impl TanacodeApp {
             // 返事を自動で投稿することもしない（返すまでもないときも毎回投稿してしまうため）。
             agent.waiting_post = match reason {
                 DeliveryReason::Mention | DeliveryReason::Answered(_) => Some(waiting),
-                DeliveryReason::Unmentioned { .. } | DeliveryReason::Typed(_) => None,
+                DeliveryReason::Unmentioned { posts, .. } => {
+                    agent.origin_bundle = posts;
+                    None
+                }
+                DeliveryReason::Typed(_) => None,
             };
         }
         if let Err(key) = started {
@@ -14690,7 +15041,8 @@ impl TanacodeApp {
     fn open_dropped_files(&mut self, ctx: &egui::Context) {
         let workspace = self.workbench_folder();
         // ターミナル・ブラウザを出しているときと、作業フォルダが無いときは、エディタは受けない。
-        let editor_shown = workspace.is_some() && self.center_view() == CenterView::Editor;
+        let editor_shown =
+            workspace.is_some() && self.center_shown() && self.center_view() == CenterView::Editor;
         let files = crate::file_drop::decide(ctx, editor_shown);
         let Some(root) = workspace else {
             return;
@@ -14907,7 +15259,7 @@ impl TanacodeApp {
                     }
                     crate::walkthrough::Shown::Unseen
                 } else if self.walk_view.following
-                    || self.center != WorkbenchTab::Editor
+                    || !self.shows_center(WorkbenchTab::Editor)
                     || self.editor.active_path().is_none()
                 {
                     // エディタが見えていないか、何も開いていなければ、示された場所へそのまま動かす。
@@ -14930,7 +15282,7 @@ impl TanacodeApp {
             .and_then(|walk| walk.shown_step().cloned())
             .zip(self.agent().workspace.clone())
             .map(|(step, root)| (root.join(&step.path), step.start, step.end));
-        self.walk_view.following = self.center == WorkbenchTab::Editor
+        self.walk_view.following = self.shows_center(WorkbenchTab::Editor)
             && shown
                 .as_ref()
                 .is_some_and(|(path, ..)| self.editor.active_path() == Some(path.as_path()));
@@ -15245,6 +15597,7 @@ impl TanacodeApp {
         agent.compact_failed = false;
         agent.report = None;
         agent.origin_post = None;
+        agent.origin_bundle.clear();
         agent.limit_resume = None;
         agent.asked_human = false;
         agent.asked_login = false;
@@ -17161,7 +17514,7 @@ impl TanacodeApp {
     /// 左の一覧で押されたもの（行・行の操作・右クリック）を行います。
     fn apply_list_action(&mut self, action: Option<ListAction>, now: f64) {
         match action {
-            Some(ListAction::SelectChannel(index)) => self.select_channel(index),
+            Some(ListAction::SelectChannel(index)) => self.return_to_channel(index),
             Some(ListAction::SelectAgent(index)) => self.select_agent(index),
             Some(ListAction::ArchiveChannel(index)) => self.archive_channel_with_undo(index),
             Some(ListAction::ArchiveAgent(index)) => {
@@ -17395,7 +17748,18 @@ impl TanacodeApp {
             new_posts: summary.new_replies > 0,
         };
         let has_unread = unread.mentions > 0 || unread.new_posts;
-        let note = list::speak_join([unread_speak(l, unread), reply.clone(), Some(foot.clone())]);
+        // 未読があれば、作業中より先に未読の印を出す。
+        let activity = if !has_unread && self.thread_workers(index, &row.root).next().is_some() {
+            list::Activity::Working
+        } else {
+            list::Activity::Idle
+        };
+        let note = list::speak_join([
+            unread_speak(l, unread),
+            activity_label(activity, l),
+            reply.clone(),
+            Some(foot.clone()),
+        ]);
         let author = last.as_ref().map(|post| post.author.clone());
         let avatar = |ui: &Ui, rect: Rect| {
             if let Some(author) = &author {
@@ -17415,7 +17779,7 @@ impl TanacodeApp {
             .speak_note(note.as_deref())
             .unread(has_unread)
             .mark(list::Mark::pick(
-                list::Activity::Idle,
+                activity,
                 unread.mentions,
                 unread.new_posts,
                 None,
@@ -18019,7 +18383,10 @@ impl TanacodeApp {
                         name: &me,
                         past: &past_me,
                     },
-                    &mention,
+                    ConversationLinks {
+                        mention: &mention,
+                        opens: &|channel| self.channels.iter().any(|c| c.id == channel),
+                    },
                 ) {
                     Some(ConversationClick::Body(markdown::Click::Mention(key))) => {
                         self.open_mentioned(&key);
@@ -18043,6 +18410,9 @@ impl TanacodeApp {
                     Some(ConversationClick::Quote(at)) => self.quote_entry(ui, index, at),
                     Some(ConversationClick::OpenQuoted(id)) => {
                         self.open_quoted_entry(ui, index, id);
+                    }
+                    Some(ConversationClick::OpenPost((channel, post))) => {
+                        self.open_requested_post(&channel, &post);
                     }
                     Some(ConversationClick::SentFile(_)) | None => {}
                 }
@@ -19195,6 +19565,8 @@ impl TanacodeApp {
             Some(action) => self.post_action(index, action, now),
         }
         if close_clicked {
+            // 人が閉じたスレッドは、チャンネルに戻っても開き直さない。
+            self.last_threads.remove(&self.channels[index].id);
             self.close_thread();
         }
     }
@@ -19225,6 +19597,9 @@ impl TanacodeApp {
             .scope_id()
             .with(("post_composer", place == composer::Place::Thread));
         composer::tray(ui, ("post", &key), input_id, column, |ui| {
+            if let Some(root) = thread {
+                self.thread_work_rows(ui, index, root, now);
+            }
             self.scheduled_posts_list(ui, index, thread);
         });
         let hint = match thread {
@@ -20156,6 +20531,7 @@ impl TanacodeApp {
         let item = ChatItem::Mention {
             header: self.l.t("status_back_header"),
             text: self.l.t("status_back_text"),
+            post: None,
         };
         let prompt = crate::status::ENDED.to_owned();
         if let Err(key) = self.start_run(index, item, Request::Prompt(prompt), "", Task::App, now) {
@@ -20287,18 +20663,22 @@ impl TanacodeApp {
                 By::Agent => ChatItem::Mention {
                     header: self.l.t("schedule_wakeup_header"),
                     text: message.text.clone(),
+                    post: None,
                 },
                 By::UsageLimit => ChatItem::Mention {
                     header: self.l.t("usage_resume_header"),
                     text: message.text.clone(),
+                    post: None,
                 },
                 By::Resume => ChatItem::Mention {
                     header: self.l.t("interrupted_resume_header"),
                     text: message.text.clone(),
+                    post: None,
                 },
                 By::Update => ChatItem::Mention {
                     header: self.l.t("update_resume_header"),
                     text: message.text.clone(),
+                    post: None,
                 },
                 // 上の `wake_for_background` が受け持つので、ここへは来ない（来ても同じ見え方にする）。
                 By::Background => ChatItem::Mention {
@@ -20307,6 +20687,7 @@ impl TanacodeApp {
                         &self.l,
                         &[crate::background::Stored::decode(&message.text)],
                     ),
+                    post: None,
                 },
                 By::User => ChatItem::User(message.text.clone()),
             };
@@ -20335,7 +20716,7 @@ impl TanacodeApp {
                     }
                     if message.by != By::User {
                         // 起こしと利用枠からの再開は、予約したときのきっかけの投稿を引き継ぐ（カードをそのスレッドに出す）。
-                        self.agents[index].origin_post = self.wakeup_origins.remove(&message.id);
+                        self.take_wakeup_origin(index, &message.id);
                     }
                 }
                 Err(reason) if matches!(message.by, By::UsageLimit | By::Update | By::Resume) => {
@@ -20645,7 +21026,7 @@ impl TanacodeApp {
                 for message in &left {
                     self.scheduled.remove(message);
                 }
-                self.agents[index].origin_post = self.wakeup_origins.remove(id);
+                self.take_wakeup_origin(index, id);
                 self.save_agent(index);
                 true
             }
@@ -20684,6 +21065,7 @@ impl TanacodeApp {
             item: ChatItem::Mention {
                 header: self.l.t("background_wake_header"),
                 text: title.clone(),
+                post: None,
             },
             prompt: crate::scheduled::background_text(&crate::background::model_items(&items)),
             title,
@@ -20704,6 +21086,16 @@ impl TanacodeApp {
             });
             self.save_agent(index);
         }
+    }
+
+    /// 予約 `id` で始めた作業に、予約したときのきっかけの投稿を引き継がせます。
+    fn take_wakeup_origin(&mut self, index: usize, id: &str) {
+        let origin = self.wakeup_origins.remove(id);
+        let agent = &mut self.agents[index];
+        (agent.origin_post, agent.origin_bundle) = match origin {
+            Some(origin) => (Some(origin.post), origin.bundle),
+            None => (None, Vec::new()),
+        };
     }
 
     /// エージェントが新しく予約した起こしに、そのときのきっかけの投稿を覚えます（予約が変わったときだけ見る）。
@@ -20745,7 +21137,12 @@ impl TanacodeApp {
                 .agents
                 .iter()
                 .find(|agent| agent.key == message.agent)
-                .and_then(|agent| agent.origin_post.clone())
+                .and_then(|agent| {
+                    Some(WakeupOrigin {
+                        post: agent.origin_post.clone()?,
+                        bundle: agent.origin_bundle.clone(),
+                    })
+                })
             {
                 self.wakeup_origins.insert(message.id.clone(), origin);
             }
@@ -21272,7 +21669,7 @@ impl TanacodeApp {
             .terminal(crate::terminal_view::has_focus(ui.ctx()))
             .modal(ui.ctx().memory(|memory| memory.top_modal_layer().is_some()))
             .image_zoom(
-                self.center == WorkbenchTab::Editor && self.editor.image_takes_zoom(ui.ctx()),
+                self.shows_center(WorkbenchTab::Editor) && self.editor.image_takes_zoom(ui.ctx()),
             );
         if let Some(menu) = self.app_menu.as_mut() {
             menu.set_scene(scene);
@@ -21335,9 +21732,17 @@ impl TanacodeApp {
             }
             Shortcut::FocusSide => {
                 self.take_keys_from_page();
+                self.sync_tabs();
+                if !self.side_shown() {
+                    self.tab = self.side;
+                }
                 self.focus_pane = Some(FocusPane::Side);
             }
             Shortcut::FocusContent => {
+                self.sync_tabs();
+                if !self.center_shown() {
+                    self.tab = self.center;
+                }
                 if self.center == WorkbenchTab::Browser {
                     // ブラウザはページ（CEF のビュー）にキーを移す。ページが無ければ何もしない
                     // （egui の部品のアドレス欄には入らない）。
@@ -21371,7 +21776,7 @@ impl TanacodeApp {
             Shortcut::ZoomReset => ctx.set_zoom_factor(1.0),
             Shortcut::ToggleTerminal => {
                 self.sync_tabs();
-                self.tab = if self.center == WorkbenchTab::Terminal {
+                self.tab = if self.shows_center(WorkbenchTab::Terminal) {
                     WorkbenchTab::Editor
                 } else {
                     WorkbenchTab::Terminal
@@ -21401,36 +21806,17 @@ impl TanacodeApp {
             }
             Shortcut::CloseTab => {
                 self.sync_tabs();
-                if self.center == WorkbenchTab::Editor {
+                if self.shows_center(WorkbenchTab::Editor) {
                     self.editor.close_active();
                 }
             }
-            Shortcut::FocusQuestion => {
-                // いま見ている会話の次から順に、答えを待っているものを探す。
-                let order = self.conversation_order();
-                let at = order
-                    .iter()
-                    .position(|&view| view == self.view)
-                    .unwrap_or(0);
-                let found = (1..=order.len())
-                    .map(|step| order[(at + step) % order.len()])
-                    .find(|&view| match view {
-                        View::Agent(index) => self.agents[index].waits_for_answer(),
-                        View::Channel(_) | View::Inbox | View::Threads | View::Drafts => false,
-                    });
-                if let Some(view) = found {
-                    self.show_view(view);
-                    ctx.data_mut(|data| data.insert_temp(focus_input_id(), true));
-                } else {
-                    self.toasts.info(self.l.t("shortcut_no_question"));
-                }
-            }
+            Shortcut::FocusQuestion => self.next_await(ctx),
         }
     }
 
     fn show_view(&mut self, view: View) {
         match view {
-            View::Channel(index) => self.select_channel(index),
+            View::Channel(index) => self.return_to_channel(index),
             View::Agent(index) => self.select_agent(index),
             View::Inbox => self.select_inbox(),
             View::Threads => self.select_threads(),
@@ -21448,20 +21834,64 @@ impl TanacodeApp {
         }
     }
 
+    /// いちばん右の広い所を出しているか。右のパネルと並べられない幅では、後から選んだ方だけを出す。
+    fn center_shown(&self) -> bool {
+        !self.workbench_single
+            || matches!(
+                self.tab,
+                WorkbenchTab::Editor | WorkbenchTab::Terminal | WorkbenchTab::Browser
+            )
+    }
+
+    /// 右のパネルを出しているか（`center_shown` と同じ決まり）。
+    fn side_shown(&self) -> bool {
+        !self.workbench_single || !self.center_shown()
+    }
+
+    /// `tab`（エディタ・ターミナル・ブラウザ）が、いちばん右の広い所に見えているか。
+    fn shows_center(&self, tab: WorkbenchTab) -> bool {
+        self.center == tab && self.center_shown()
+    }
+
     /// 3 列目から右: 縦のアイコンのバー、その右のパネル（エクスプローラー・検索など）、いちばん右の広い所
     /// （エディタ。ターミナルとブラウザもここに開く）。tanacode と同じ並び。エクスプローラーとエディタは、
     /// 選んでいるセッション（チャンネルならチャンネルマスター）の作業フォルダを見ます。
     fn workbench(&mut self, ui: &mut Ui, now: f64) {
         self.sync_tabs();
+        let room = ui.available_width() - ACTIVITY_WIDTH;
+        let side = columns::saved_width(ui, "side_panel", SIDE_WIDTH.0);
+        self.workbench_single = !columns::fits_both(room, side);
         egui::Panel::left("activity_bar")
             .exact_size(ACTIVITY_WIDTH)
             .resizable(false)
             .frame(Frame::new().fill(theme::BG_CHROME))
             .show(ui, |ui| self.activity_bar(ui));
+        if self.side_shown() {
+            // 並べられないときは、右のパネルを残りの幅いっぱいに出す（その幅は覚えさせない）。
+            let (min, max) = if self.workbench_single {
+                (room, room)
+            } else {
+                (
+                    SIDE_WIDTH.1,
+                    SIDE_WIDTH.2.min(room - tokens::COL_CENTER_MIN),
+                )
+            };
+            columns::keep_saved(ui, "side_panel", self.workbench_single, |ui| {
+                self.side_panel(ui, (min, max));
+            });
+        }
+        if self.center_shown() {
+            self.center_panel(ui, now);
+        }
+    }
+
+    /// 縦のバーの右のパネル（エクスプローラー・検索など）。`range` は幅の最小と最大。
+    fn side_panel(&mut self, ui: &mut Ui, range: (f32, f32)) {
         egui::Panel::left("side_panel")
             .default_size(SIDE_WIDTH.0)
-            .min_size(SIDE_WIDTH.1)
-            .max_size(SIDE_WIDTH.2)
+            .min_size(range.0)
+            .max_size(range.1)
+            .resizable(!self.workbench_single)
             .frame(Frame::new().fill(theme::BG_CHROME))
             .show(ui, |ui| {
                 let area = ui.max_rect();
@@ -21496,6 +21926,10 @@ impl TanacodeApp {
                 });
                 self.focus_pane_in(ui, FocusPane::Side, area);
             });
+    }
+
+    /// いちばん右の広い所（エディタ・ターミナル・ブラウザ）。
+    fn center_panel(&mut self, ui: &mut Ui, now: f64) {
         let fill = match self.center_view() {
             CenterView::Terminal | CenterView::Browser => theme::BG_CHROME,
             CenterView::Editor => theme::BG_PANEL,
@@ -21557,6 +21991,9 @@ impl TanacodeApp {
         let l = self.l.clone();
         // 隣の列との線は、列のパネル（egui の区切り線）が 1 本ずつ引く。ここで重ねて引かない。
         ui.spacing_mut().item_spacing.y = 0.0;
+        // ボタンになるのは、エディタのほかのタブ。低いウィンドウでは詰めて、下の項目を切らない。
+        let height =
+            list::activity_button_height(ui.available_height(), self.workbench_tabs().len() - 1);
         ui.add_space(tokens::SP_8);
         let mut chosen = None;
         // サイドに開く項目は右の辺の線、中央に開く項目（ブラウザ・ターミナル）は内側の面で選択を見せる。
@@ -21569,15 +22006,26 @@ impl TanacodeApp {
                     list::ActivityKind::Side
                 };
                 let on = match kind {
-                    list::ActivityKind::Center => app.center == *tab,
-                    list::ActivityKind::Side => app.side == *tab,
+                    list::ActivityKind::Center => app.shows_center(*tab),
+                    list::ActivityKind::Side => app.side == *tab && app.side_shown(),
                 };
                 // ターミナルは ⌘J で開け閉めできるので、その印をツールチップに出す。
                 let keys = (*tab == WorkbenchTab::Terminal)
                     .then(|| crate::shortcuts::label(crate::shortcuts::Shortcut::ToggleTerminal));
-                if list::activity_button(ui, *icon, label, keys.as_deref(), on, kind, *badge) {
+                if list::activity_button(
+                    ui,
+                    *icon,
+                    label,
+                    keys.as_deref(),
+                    (on, height),
+                    kind,
+                    *badge,
+                ) {
                     chosen = Some(if kind == list::ActivityKind::Center && on {
                         WorkbenchTab::Editor
+                    } else if on && app.workbench_single {
+                        // 並べられない幅では、出しているパネルをもう一度押すとエディタなどに戻る。
+                        app.center
                     } else {
                         *tab
                     });
@@ -22537,7 +22985,7 @@ impl TanacodeApp {
             Some(crate::quick_switch::Target::Threads) => self.select_threads(),
             Some(crate::quick_switch::Target::Channel(id)) => {
                 if let Some(index) = self.channels.iter().position(|c| c.id == id) {
-                    self.select_channel(index);
+                    self.return_to_channel(index);
                 }
             }
             Some(crate::quick_switch::Target::Thread { channel, root }) => {
@@ -26370,7 +26818,7 @@ impl TanacodeApp {
                 marked(at, item, ra::assistant_item(label, text))
             }
             ChatItem::Notice { text, kind } => ra::notice_item(text, kind.is_error()),
-            ChatItem::Mention { header, text } => ra::mention_item(header, text),
+            ChatItem::Mention { header, text, .. } => ra::mention_item(header, text),
             ChatItem::Tools(rows) => {
                 let rows: Vec<ra::ToolLine> = rows
                     .iter()
@@ -30379,40 +30827,52 @@ impl TanacodeApp {
             .exact_size(STATUSBAR_HEIGHT)
             .frame(chrome(tokens::pad(tokens::SP_16, 0.0)))
             .show(ui, |ui| self.statusbar(ui));
-        egui::Panel::left("agents")
-            .default_size(SESSIONS_WIDTH.0)
-            .min_size(SESSIONS_WIDTH.1)
-            .max_size(SESSIONS_WIDTH.2)
-            .frame(chrome(Margin::ZERO))
-            .show(ui, |ui| {
-                let area = ui.max_rect();
-                self.agents_column(ui, now);
-                // 選んでいる行が畳んだ中などで見えなければ、列の最初の部品へ。
-                self.focus_pane_in(ui, FocusPane::List, area);
-            });
+        // 収まらないときだけ縮める（`columns`）。
+        let sessions = columns::saved_width(ui, "agents", SESSIONS_WIDTH.0);
+        let chat = columns::saved_width(ui, "chat", CHAT_WIDTH.0);
+        let sessions_max = columns::sessions_max(ui.available_width(), sessions, chat);
+        columns::keep_saved(ui, "agents", sessions > sessions_max, |ui| {
+            egui::Panel::left("agents")
+                .default_size(SESSIONS_WIDTH.0)
+                .min_size(SESSIONS_WIDTH.1)
+                .max_size(sessions_max)
+                .frame(chrome(Margin::ZERO))
+                .show(ui, |ui| {
+                    let area = ui.max_rect();
+                    self.agents_column(ui, now);
+                    // 選んでいる行が畳んだ中などで見えなければ、列の最初の部品へ。
+                    self.focus_pane_in(ui, FocusPane::List, area);
+                });
+        });
         // 左の一覧で相手を替えたフレームから効くよう、一覧のあと、会話の列の前に見る。
         self.drop_selection_on_switch(ui);
-        // 会話の列は既定 520・最小 480・最大 1600。スレッドを開いても、この列の幅は変えない
-        // （中央を閉じる動きが入るまで、右の幅を守る）。
-        egui::Panel::left("chat")
-            .default_size(CHAT_WIDTH.0)
-            .min_size(tokens::COL_CHAT_MIN)
-            .max_size(CHAT_WIDTH.1)
-            .frame(Frame::new().fill(theme::BG_PANEL))
-            .show(ui, |ui| {
-                // スレッドはチャンネルの一部なので、会話の列の中を分けて、その右側に開く。
-                // 幅はスレッドの側だけで決める（`thread_width_range`）。
-                if let Some((index, root)) = self.shown_thread() {
-                    let (thread_min, thread_max) = thread_width_range(ui.available_width());
-                    egui::Panel::right("thread_pane")
-                        .default_size(tokens::COL_THREAD.min(thread_max))
-                        .min_size(thread_min)
-                        .max_size(thread_max)
-                        .frame(Frame::new().fill(theme::BG_PANEL))
-                        .show(ui, |ui| self.thread_view(ui, index, &root, now));
-                }
-                self.center_column(ui, now);
-            });
+        // 会話の列は既定 520・最小 480・最大 1600。スレッドを開いても、この列の幅は変えない。
+        let chat_max = columns::chat_max(ui.available_width());
+        let shrunk = chat > chat_max;
+        columns::keep_saved(ui, "chat", shrunk, |ui| {
+            egui::Panel::left("chat")
+                .default_size(CHAT_WIDTH.0)
+                .min_size(tokens::COL_CHAT_MIN)
+                .max_size(chat_max)
+                .frame(Frame::new().fill(theme::BG_PANEL))
+                .show(ui, |ui| {
+                    // スレッドはチャンネルの一部なので、会話の列の中を分けて、その右側に開く。
+                    // 幅はスレッドの側だけで決める（`thread_width_range`）。
+                    if let Some((index, root)) = self.shown_thread() {
+                        let (thread_min, thread_max) = thread_width_range(ui.available_width());
+                        // 列を縮めた分だけ狭くなったスレッドの幅も、覚えさせない。
+                        columns::keep_saved(ui, "thread_pane", shrunk, |ui| {
+                            egui::Panel::right("thread_pane")
+                                .default_size(tokens::COL_THREAD.min(thread_max))
+                                .min_size(thread_min)
+                                .max_size(thread_max)
+                                .frame(Frame::new().fill(theme::BG_PANEL))
+                                .show(ui, |ui| self.thread_view(ui, index, &root, now));
+                        });
+                    }
+                    self.center_column(ui, now);
+                });
+        });
         egui::CentralPanel::default()
             .frame(Frame::new().fill(theme::BG_PANEL))
             .show(ui, |ui| self.workbench(ui, now));
@@ -31509,7 +31969,7 @@ fn chat_item_key(
             (3u8, text, format!("{kind:?}")).hash(&mut hasher);
             false
         }
-        ChatItem::Mention { header, text } => {
+        ChatItem::Mention { header, text, .. } => {
             (4u8, header, body(text)).hash(&mut hasher);
             false
         }
@@ -31806,7 +32266,7 @@ impl TanacodeApp {
         }
         // ブラウザのタブを見ていない間は、ブラウザのビューを出さない。
         self.sync_tabs();
-        if self.center != WorkbenchTab::Browser {
+        if !self.shows_center(WorkbenchTab::Browser) {
             self.browsers.unwatch(self.rt.handle());
         }
         let focused = ui.input(|input| input.viewport().focused.unwrap_or(true));
@@ -31889,8 +32349,7 @@ impl Agent {
         ),
         // 返事の中の、自分へのメンションに色を付けるための名前。
         me: markdown::Me<'_>,
-        // 会話の行を書いた時刻と、その中の `@名前`（名前と、すぐ後の字）から、飛び先を返す口。
-        mention: &dyn Fn(u64, &str, &str) -> Option<markdown::MentionLink>,
+        ConversationLinks { mention, opens }: ConversationLinks<'_>,
     ) -> Option<ConversationClick> {
         self.stamp_items();
         // シェルのコードブロックの「実行」（アーカイブしたエージェントには付けません）。
@@ -32148,15 +32607,25 @@ impl Agent {
                                         now,
                                     );
                                 }
-                                ChatItem::Mention { header, text } => {
-                                    if let Some(click) = conversation::mention_card(
+                                ChatItem::Mention { header, text, post } => {
+                                    // 元の投稿を開けるときだけ、見出しを押せるようにする。
+                                    let place = post.as_ref().filter(|(channel, _)| opens(channel));
+                                    match conversation::mention_card(
                                         ui,
                                         l,
                                         header,
                                         text,
                                         options.mention,
+                                        place.is_some(),
                                     ) {
-                                        clicked = Some(ConversationClick::Body(click));
+                                        Some(conversation::MentionClick::Body(click)) => {
+                                            clicked = Some(ConversationClick::Body(click));
+                                        }
+                                        Some(conversation::MentionClick::Place) => {
+                                            clicked =
+                                                place.cloned().map(ConversationClick::OpenPost);
+                                        }
+                                        None => {}
                                     }
                                 }
                                 ChatItem::SentFiles(sent) => {
@@ -38541,6 +39010,7 @@ mod tests {
         items.push(ChatItem::Mention {
             header: "#c".to_owned(),
             text: "次".to_owned(),
+            post: None,
         });
         items.push(ChatItem::Assistant {
             label,
@@ -39082,6 +39552,7 @@ mod tests {
                 ChatItem::Mention {
                     header: shown,
                     text,
+                    ..
                 } if *shown == header => Some(text.clone()),
                 _ => None,
             })
@@ -39947,7 +40418,14 @@ mod tests {
         harness.key_press_modifiers(ctrl | egui::Modifiers::ALT, egui::Key::ArrowUp);
         harness.run_steps(1);
         assert_eq!(harness.state().view, order[at.saturating_sub(1)]);
-        // 答えを待つ会話が無ければ、そう知らせる。
+        // 許可を待つ会話があれば、そこへ移る。
+        harness.state_mut().select_inbox();
+        harness.key_press_modifiers(ctrl | egui::Modifiers::SHIFT, egui::Key::A);
+        harness.run_steps(1);
+        let app = harness.state_mut();
+        assert!(matches!(app.view, View::Agent(index) if app.agents[index].waits_for_human()));
+        // 確認待ちが無ければ、そう知らせる。
+        app.agent_mut().pending_permission = None;
         harness.key_press_modifiers(ctrl | egui::Modifiers::SHIFT, egui::Key::A);
         harness.run_steps(1);
         let expected = harness.state().l.t("shortcut_no_question");
@@ -47956,6 +48434,10 @@ mod tests {
             Some(Entry::Mention {
                 header: "From @user in #general".to_owned(),
                 text: "@claude-2 ログインのフォームをお願い".to_owned(),
+                post: Some((
+                    app.channels[0].id.clone(),
+                    app.channels[0].posts[2].id.clone()
+                )),
             })
         );
         assert_eq!(
@@ -48788,6 +49270,7 @@ mod tests {
             ChatItem::Mention {
                 header: "from".to_owned(),
                 text: texts[0].to_owned(),
+                post: None,
             },
             ChatItem::User(texts[1].to_owned()),
             ChatItem::Assistant {
@@ -51354,6 +51837,10 @@ mod tests {
             Some(Entry::Mention {
                 header: "From @claude in #general › thread \"ログイン画面を作りたい\"".to_owned(),
                 text: "@claude-2 フォームを @user 確認を".to_owned(),
+                post: Some((
+                    app.channels[0].id.clone(),
+                    app.channels[0].posts.last().unwrap().id.clone()
+                )),
             })
         );
         // 人には、見ていない場所なら未読の印と知らせが付き、押すとそのスレッドへ移る。
@@ -71879,11 +72366,22 @@ mod readme {
 }
 
 #[cfg(test)]
+#[path = "columns_tests.rs"]
+mod columns_tests;
+#[cfg(test)]
 #[path = "perf_bench.rs"]
 mod perf_bench;
 #[cfg(test)]
+#[path = "thread_work_tests.rs"]
+mod thread_work_tests;
+
+#[cfg(test)]
 #[path = "app_view_tests.rs"]
 mod view_tests;
+
+/// 列の幅を、画面の外に出ないように決める。
+#[path = "columns.rs"]
+mod columns;
 
 /// 会話の部品（Card・AwaitCard・ToolCard・Post・EventRow・AgentTurn）。
 #[path = "conversation.rs"]

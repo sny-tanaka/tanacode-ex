@@ -93,6 +93,9 @@ pub(crate) enum Entry {
     Mention {
         header: String,
         text: String,
+        /// 依頼した投稿（チャンネルの ID と投稿の ID）。カードの見出しから元のスレッドを開くのに使う。
+        /// 投稿から始まっていない依頼と、この項目が無いバージョンで保存した依頼では `None`。
+        post: Option<(String, String)>,
     },
     /// エージェントの考え（thinking）。会話の中では畳んだ行で出し、押すと開きます。
     Thinking(String),
@@ -814,8 +817,14 @@ pub(crate) fn entry_to_value(entry: &Entry) -> Value {
         Entry::Notice { text, kind } => {
             json!({ "type": "notice", "text": text, "kind": kind.id(), "isError": kind.is_error() })
         }
-        Entry::Mention { header, text } => {
-            json!({ "type": "mention", "header": header, "text": text })
+        // 投稿の場所は後から足した項目。以前のバージョンは読み飛ばす。
+        Entry::Mention { header, text, post } => {
+            let mut value = json!({ "type": "mention", "header": header, "text": text });
+            if let Some((channel, post)) = post {
+                value["channel"] = json!(channel);
+                value["post"] = json!(post);
+            }
+            value
         }
         // 前の版は知らない `type` の項目を読み飛ばすので、足しても前の版で開ける。
         Entry::Thinking(text) => json!({ "type": "thinking", "text": text }),
@@ -872,6 +881,10 @@ pub(crate) fn entry_from_value(value: &Value) -> Option<Entry> {
         "mention" => Entry::Mention {
             header: string(&value["header"]),
             text: string(&value["text"]),
+            post: value["channel"]
+                .as_str()
+                .zip(value["post"].as_str())
+                .map(|(channel, post)| (channel.to_owned(), post.to_owned())),
         },
         "notice" => Entry::Notice {
             text: string(&value["text"]),
@@ -1146,6 +1159,12 @@ pub(crate) mod tests {
                 Entry::Mention {
                     header: "#general で あなた から".to_owned(),
                     text: "@claude お願い".to_owned(),
+                    post: None,
+                },
+                Entry::Mention {
+                    header: "#general で あなた から".to_owned(),
+                    text: "@claude お願い".to_owned(),
+                    post: Some(("c-1".to_owned(), "p-1".to_owned())),
                 },
                 Entry::Thinking("README の構成を先に見る。".to_owned()),
                 Entry::Aside(Aside::new(

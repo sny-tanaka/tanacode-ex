@@ -54,6 +54,8 @@ pub(super) enum CardMark {
     Await,
     /// 情報（メンションで届いた依頼）。枠 `BORDER_STRONG`、見出しのアイコンは `TEXT_SECONDARY`。
     Info,
+    /// `Info` と同じ見た目で、見出しを押すと元の場所を開ける（右端に山形）。
+    Link,
 }
 
 /// カードの見出しの行。
@@ -81,7 +83,7 @@ pub(super) fn card<R>(
 ) -> R {
     let (border, icon_color) = match mark {
         CardMark::Await => (theme::WARN, theme::WARN),
-        CardMark::Info => (theme::BORDER_STRONG, theme::TEXT_SECONDARY),
+        CardMark::Info | CardMark::Link => (theme::BORDER_STRONG, theme::TEXT_SECONDARY),
     };
     Frame::new()
         .fill(theme::BG_SURFACE)
@@ -144,6 +146,16 @@ fn card_head(ui: &mut Ui, l: &L10n, mark: CardMark, head: &CardHead, icon_color:
                     job.wrap.max_rows = TITLE_WRAP_ROWS;
                     job.wrap.overflow_character = Some('…');
                     ui.add(Prose::new(job).selectable(false));
+                } else if mark == CardMark::Link {
+                    // 山形の場所を先に取り、長い題は山形の手前で切る。
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        Icon::ChevronRight.show(ui, IconSize::Small, theme::TEXT_SECONDARY);
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(
+                                text(TextRole::Title, head.title, theme::TEXT_HEADING).truncate(),
+                            );
+                        });
+                    });
                 } else {
                     ui.add(text(TextRole::Title, head.title, theme::TEXT_HEADING).truncate());
                 }
@@ -427,30 +439,68 @@ pub(super) fn answered_card(
         });
 }
 
-/// メンションで届いた依頼（Card の情報）。`header` はどこで誰から届いたか。押されたメンションを返します。
+/// `mention_card` で押された物。
+pub(super) enum MentionClick {
+    /// 本文の中のメンション。
+    Body(markdown::Click),
+    /// 見出し（依頼した投稿のスレッドを開く）。
+    Place,
+}
+
+/// メンションで届いた依頼（Card の情報）。`header` はどこで誰から届いたか。`opens` が真なら見出しを押せます。
 pub(super) fn mention_card(
     ui: &mut Ui,
     l: &L10n,
     header: &str,
     body: &str,
     mention: Option<markdown::MentionOf>,
-) -> Option<markdown::Click> {
+    opens: bool,
+) -> Option<MentionClick> {
     let mut clicked = None;
+    let top = ui.cursor().min;
+    let width = ui.available_width();
+    let mark = if opens {
+        CardMark::Link
+    } else {
+        CardMark::Info
+    };
     let head = CardHead {
         icon: Icon::At,
         title: header,
         from: None,
         wrap_title: false,
     };
-    card(ui, l, CardMark::Info, head, |ui| {
+    card(ui, l, mark, head, |ui| {
         clicked = markdown::plain_view(
             ui,
             RichText::new(body)
                 .font(TextRole::Chat.font())
                 .color(theme::TEXT_PRIMARY),
             mention,
-        );
+        )
+        .map(MentionClick::Body);
     });
+    if opens {
+        let rect = Rect::from_min_size(top, Vec2::new(width, tokens::ROW_LG));
+        let tip = l.t("mention_open_thread");
+        let response = ui
+            .interact(
+                rect,
+                ui.next_auto_id().with("mention_place"),
+                Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .tip(&tip);
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{header} {tip}")));
+        if response.hovered() {
+            ui.painter()
+                .rect_filled(rect, tokens::radius(tokens::R_MD), tokens::WHITE_A04);
+        }
+        fx::focus_ring_if_focused(ui, &response, f32::from(tokens::R_MD));
+        if response.clicked() {
+            clicked = Some(MentionClick::Place);
+        }
+    }
     clicked
 }
 
@@ -2957,6 +3007,12 @@ pub(super) enum ChannelEvent<'a> {
     Left { name: &'a str },
     /// 作業を始めた（いま作業している）。
     Started { name: &'a str },
+    /// いま作業している（スレッドの入力欄の上の行）。
+    Working { name: &'a str },
+    /// 人が止めて、止まるのを待っている。
+    Stopping { name: &'a str },
+    /// 届いた依頼が順番を待っている。
+    Queued { name: &'a str },
     /// 作業を終えた。
     Finished { name: &'a str },
     /// 子エージェントを動かした。
@@ -2994,6 +3050,13 @@ impl<'a> ChannelEvent<'a> {
             ),
             Self::Left { name } => (quiet(Icon::Logout), "event_left", Some(name)),
             Self::Started { name } => (EventMark::Spinner, "event_started", Some(name)),
+            Self::Working { name } => (EventMark::Spinner, "event_working", Some(name)),
+            Self::Stopping { name } => (
+                EventMark::Icon(Icon::Stop, theme::WARN),
+                "event_stopping",
+                Some(name),
+            ),
+            Self::Queued { name } => (quiet(Icon::ListView), "event_queued", Some(name)),
             Self::Finished { name } => (
                 EventMark::Icon(Icon::CheckCircle, theme::OK),
                 "event_finished",
@@ -3166,6 +3229,34 @@ pub(super) fn event_row(ui: &mut Ui, row: &EventRow) {
                 });
             });
         });
+}
+
+/// `stoppable_event_row` の右端のボタン。
+pub(super) enum StopButton<'a> {
+    /// 停止する。`tip` はツールチップ。
+    Stop { tip: &'a str },
+    /// 停止を待たずに、すぐ止める。最初の停止と見分けられるよう文字で出す。
+    Force { label: &'a str, tip: &'a str },
+}
+
+/// `event_row` の右端に停止のボタンを置いた行。押されたら真を返します。
+pub(super) fn stoppable_event_row(ui: &mut Ui, row: &EventRow, stop: &StopButton) -> bool {
+    ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+        ui.spacing_mut().item_spacing.x = tokens::SP_8;
+        let clicked = match stop {
+            StopButton::Stop { tip } => {
+                icon_button(ui, Icon::Stop, ButtonStyle::Stop, tip, true).clicked()
+            }
+            StopButton::Force { label, tip } => Button::new(Icon::Stop, label, ButtonTone::Quiet)
+                .small()
+                .show(ui)
+                .tip(*tip)
+                .clicked(),
+        };
+        ui.vertical(|ui| event_row(ui, row));
+        clicked
+    })
+    .inner
 }
 
 // ==================== 考えと補足の行（EventRow を畳める形に広げたもの） ====================

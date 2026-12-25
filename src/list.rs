@@ -1820,20 +1820,31 @@ const ACTIVITY_BADGE_RIGHT: f32 = 6.0;
 /// アイコンバーの数の印の周りを地の色で抜く幅。
 const ACTIVITY_BADGE_CUT: f32 = 1.0;
 
-/// 縦のバーのボタン（44×40）。ショートカットはボタンに書かず、ツールチップに出します（`keys`）。
+/// 低いウィンドウで詰めるときの、ボタンの高さの下限（アイコン 24 と、数の印が重ならない高さ）。
+const ACTIVITY_BUTTON_MIN: f32 = 28.0;
+
+/// アイコンバーのボタンの高さ。`room` の高さに、3 つのまとまりの印と間の線と `count` 個のボタンが入れば 40、
+/// 入らなければ入る高さまで詰めます。
+pub(crate) fn activity_button_height(room: f32, count: usize) -> f32 {
+    let owners = 3.0 * ACTIVITY_OWNER_HEIGHT;
+    let separators = 2.0 * (LINE + 2.0 * tokens::SP_8);
+    ((room - tokens::SP_8 - owners - separators) / count as f32)
+        .floor()
+        .clamp(ACTIVITY_BUTTON_MIN, tokens::ACTIVITY_BUTTON_HEIGHT)
+}
+
+/// 縦のバーのボタン（44×40。低いウィンドウでは `activity_button_height`）。ショートカットはボタンに書かず、ツールチップに出します（`keys`）。
 pub(crate) fn activity_button(
     ui: &mut Ui,
     icon: Icon,
     label: &str,
     keys: Option<&str>,
-    on: bool,
+    (on, height): (bool, f32),
     kind: ActivityKind,
     badge: ActivityBadge,
 ) -> bool {
-    let (rect, response) = ui.allocate_exact_size(
-        Vec2::new(tokens::COL_ACTIVITY, tokens::ACTIVITY_BUTTON_HEIGHT),
-        Sense::click(),
-    );
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(tokens::COL_ACTIVITY, height), Sense::click());
     response.widget_info(|| WidgetInfo::selected(Role::Tab, true, on, label));
     if ui.is_rect_visible(rect) {
         let hovered = response.hovered();

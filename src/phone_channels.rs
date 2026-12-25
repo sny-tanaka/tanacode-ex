@@ -288,11 +288,7 @@ impl TanacodeApp {
             .agents
             .iter()
             .filter(|agent| agent.busy && !agent.archived && agent.channel == channel.id)
-            .filter(|agent| match (root, &agent.origin_post) {
-                (None, _) => true,
-                (Some(root), Some((_, post))) => channel.root_of(post).as_deref() == Some(root),
-                (Some(_), None) => false,
-            })
+            .filter(|agent| root.is_none_or(|root| Self::started_in_thread(agent, channel, root)))
             .map(|agent| agent.name.as_str())
             .collect();
         // スレッドでは、Mac のスレッドの入力欄の上に出すカード（MCP の質問・ブラウザの操作の頼み）も出す。

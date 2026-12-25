@@ -3,7 +3,7 @@
 //! 表は macOS の書き方（⌘・⌃）で持ち、ほかの OS では ⌘ を Ctrl、⌃⌘ を Ctrl+Alt に読み替えます。
 //! 修飾キーは表のものと過不足なく同じときだけ当たります（⌥ を足したものなどは、ほかの操作に残します）。
 //! キーは英字・数字・矢印・Tab だけにします（記号のキーは配列で場所が違うため）。ただし設定の ⌘, は
-//! macOS の決まりなので、どの配列でも同じ場所にあるカンマを使います。
+//! macOS の決まりなので、どの配列でも同じ場所にあるカンマを使います。表示の倍率の ⌘+・⌘-・⌘0 も macOS の決まりです。
 //! どれも ⌘ か ⌃ と組み合わせ、字の欄の標準のキー（⌘C・⌘Z・⌘←・⌃A など）とは重ねません。
 //! 入力欄の「文字のまま貼り付け」（⌘⇧V）も、メニューに並べるためここに置きます。
 //! 表はメニューバー（`app_menu`）の正本でもあり、各行がどのメニューに、どの文言で並ぶかも持ちます。
@@ -44,6 +44,12 @@ pub(crate) enum Shortcut {
     OpenSettings,
     /// 入力欄に、クリップボードの文を文字のまま貼る（長くてもチップにしない）。
     PastePlain,
+    /// 画面全体の表示の倍率を上げる。
+    ZoomIn,
+    /// 画面全体の表示の倍率を下げる。
+    ZoomOut,
+    /// 画面全体の表示の倍率を 100% に戻す。
+    ZoomReset,
 }
 
 /// メニューバーのどこに置くか。
@@ -55,6 +61,8 @@ pub(crate) enum MenuPlace {
     File,
     /// 「編集」のメニュー。
     Edit,
+    /// 「表示」のメニュー。
+    View,
     /// 「移動」のメニュー。違う組の間に区切り線を引きます。
     Go(GoGroup),
 }
@@ -119,7 +127,7 @@ const fn def(id: Shortcut, key: Key, mods: Mods, text: &'static str, place: Menu
 }
 
 use GoGroup::{Conversations, Panes, Question, Tabs, Terminal};
-use MenuPlace::{App, Edit, File, Go};
+use MenuPlace::{App, Edit, File, Go, View};
 
 /// ショートカットの正本。キーの判定・画面の書き方・メニューバーの項目は、みなこの表から作ります。
 /// 並びはメニューに並べる順です（「移動」の同じ組は続けて並べます）。
@@ -230,6 +238,21 @@ pub(crate) const SHORTCUTS: &[Def] = &[
         Edit,
     ),
     def(
+        Shortcut::ZoomReset,
+        Key::Num0,
+        CMD,
+        "shortcut_zoom_reset",
+        View,
+    ),
+    def(Shortcut::ZoomIn, Key::Plus, CMD, "shortcut_zoom_in", View),
+    def(
+        Shortcut::ZoomOut,
+        Key::Minus,
+        CMD,
+        "shortcut_zoom_out",
+        View,
+    ),
+    def(
         Shortcut::OpenSettings,
         Key::Comma,
         CMD,
@@ -251,6 +274,8 @@ pub(crate) fn repeats(id: Shortcut) -> bool {
             | Shortcut::PreviousTab
             | Shortcut::PreviousConversation
             | Shortcut::NextConversation
+            | Shortcut::ZoomIn
+            | Shortcut::ZoomOut
     )
 }
 
@@ -314,6 +339,8 @@ pub(crate) struct Scene {
     pub in_terminal: bool,
     /// 窓（egui のモーダル。ダイアログ・設定・⌘P・⌘K の窓など）が開いているか。
     pub modal: bool,
+    /// エディタの画像のタブが ⌘+ と ⌘- を画像の拡大・縮小に使うか。
+    pub image_zoom: bool,
 }
 
 impl Scene {
@@ -325,6 +352,7 @@ impl Scene {
             in_composer: composer_focused && !page_has_keys,
             in_terminal: false,
             modal: false,
+            image_zoom: false,
         }
     }
 
@@ -339,6 +367,12 @@ impl Scene {
         self.modal = open;
         self
     }
+
+    /// 画像のタブが ⌘+ と ⌘- を使うか（`Editor::image_takes_zoom`）を足します。
+    pub(crate) fn image_zoom(mut self, takes: bool) -> Self {
+        self.image_zoom = takes;
+        self
+    }
 }
 
 /// 入力欄にキーがあるときだけ効くもの（ほかの欄・ターミナル・ページでは、キーをそのまま残す）。
@@ -349,6 +383,11 @@ pub(crate) fn needs_composer(id: Shortcut) -> bool {
 /// ターミナルにキーがあるときは、ターミナルに譲るもの（⌘K はターミナルの「画面を消す」と同じキー）。
 pub(crate) fn yields_to_terminal(id: Shortcut) -> bool {
     matches!(id, Shortcut::QuickSwitch)
+}
+
+/// 画像のタブに譲るもの（画像の拡大・縮小と同じキー）。
+fn yields_to_image(id: Shortcut) -> bool {
+    matches!(id, Shortcut::ZoomIn | Shortcut::ZoomOut)
 }
 
 /// IME で変換している間は動かさないもの（変換中の字を置いて欄から出ない・変換中の字に貼り付けを混ぜない）。
@@ -362,7 +401,7 @@ pub(crate) fn blocked_by_modal(id: Shortcut) -> bool {
     matches!(id, Shortcut::QuickSwitch | Shortcut::NextUnread)
 }
 
-/// この画面で効くショートカットか。案内の画面では、チャンネルを作るのと設定だけ。
+/// この画面で効くショートカットか。案内の画面では、チャンネルを作るのと設定と表示の倍率だけ。
 /// 入力欄で使うもの（⌘⇧V）は、入力欄にキーがあるときだけ。
 pub(crate) fn available(id: Shortcut, scene: Scene) -> bool {
     if needs_composer(id) && !scene.in_composer {
@@ -374,9 +413,19 @@ pub(crate) fn available(id: Shortcut, scene: Scene) -> bool {
     if blocked_by_modal(id) && scene.modal {
         return false;
     }
+    if yields_to_image(id) && scene.image_zoom {
+        return false;
+    }
     match scene.screen {
         Screen::Main => true,
-        Screen::Welcome => matches!(id, Shortcut::NewChannel | Shortcut::OpenSettings),
+        Screen::Welcome => matches!(
+            id,
+            Shortcut::NewChannel
+                | Shortcut::OpenSettings
+                | Shortcut::ZoomIn
+                | Shortcut::ZoomOut
+                | Shortcut::ZoomReset
+        ),
     }
 }
 
@@ -414,6 +463,8 @@ pub(crate) fn label(id: Shortcut) -> String {
         Key::ArrowUp => "↑",
         Key::ArrowDown => "↓",
         Key::Comma => ",",
+        Key::Plus => "+",
+        Key::Minus => "-",
         key => key.name(),
     };
     [
@@ -624,11 +675,16 @@ mod tests {
                 "{group:?}"
             );
         }
-        // 設定はアプリのメニュー、新規チャンネルはファイルのメニュー、文字のまま貼るは「編集」、ほかは「移動」。
+        // 設定はアプリのメニュー、新規チャンネルはファイルのメニュー、文字のまま貼るは「編集」、倍率は「表示」、ほかは「移動」。
         for def in SHORTCUTS {
             let expected_go = !matches!(
                 def.id,
-                Shortcut::OpenSettings | Shortcut::NewChannel | Shortcut::PastePlain
+                Shortcut::OpenSettings
+                    | Shortcut::NewChannel
+                    | Shortcut::PastePlain
+                    | Shortcut::ZoomIn
+                    | Shortcut::ZoomOut
+                    | Shortcut::ZoomReset
             );
             assert_eq!(
                 matches!(def.place, MenuPlace::Go(_)),
@@ -650,6 +706,7 @@ mod tests {
             in_composer,
             in_terminal: false,
             modal: false,
+            image_zoom: false,
         };
         assert!(available(Shortcut::PastePlain, main(true)));
         // ページがキーを持っていれば、egui の入力欄にフォーカスが残っていても入力欄の外とみなす。
@@ -744,18 +801,42 @@ mod tests {
     }
 
     #[test]
-    fn 案内の画面ではチャンネルを作るのと設定だけ効く() {
+    fn 表示の倍率はメニューと同じキーで変わり_画像のタブには拡大と縮小を譲る() {
+        let cmd = mods(true, false, false, false);
+        for (key, id, text) in [
+            (Key::Plus, Shortcut::ZoomIn, "⌘+"),
+            (Key::Minus, Shortcut::ZoomOut, "⌘-"),
+            (Key::Num0, Shortcut::ZoomReset, "⌘0"),
+        ] {
+            assert_eq!(matching(key, cmd, true), Some(id));
+            assert_eq!(label(id), text);
+            assert_eq!(def_of(id).unwrap().place, MenuPlace::View);
+        }
+        let main = Scene::new(Screen::Main, false, false);
+        let image = main.image_zoom(true);
+        for id in [Shortcut::ZoomIn, Shortcut::ZoomOut] {
+            assert!(available(id, main) && repeats(id));
+            assert!(!available(id, image), "{id:?}");
+        }
+        assert!(available(Shortcut::ZoomReset, image));
+        assert!(!repeats(Shortcut::ZoomReset));
+    }
+
+    #[test]
+    fn 案内の画面ではチャンネルを作るのと設定と表示の倍率だけ効く() {
         let scene = |screen| Scene {
             screen,
             in_composer: true,
             in_terminal: false,
             modal: false,
+            image_zoom: false,
         };
         for def in SHORTCUTS {
             assert!(available(def.id, scene(Screen::Main)));
             assert_eq!(
                 available(def.id, scene(Screen::Welcome)),
-                matches!(def.id, Shortcut::NewChannel | Shortcut::OpenSettings),
+                matches!(def.id, Shortcut::NewChannel | Shortcut::OpenSettings)
+                    || def.place == MenuPlace::View,
                 "{:?}",
                 def.id
             );
@@ -811,10 +892,11 @@ mod tests {
             ("en", include_str!("../assets/locales/en.json")),
         ] {
             let texts: serde_json::Value = serde_json::from_str(json).unwrap();
-            for key in SHORTCUTS
-                .iter()
-                .map(|def| def.text)
-                .chain(["menu_file", "menu_go"])
+            for key in
+                SHORTCUTS
+                    .iter()
+                    .map(|def| def.text)
+                    .chain(["menu_file", "menu_view", "menu_go"])
             {
                 assert!(
                     texts[key].as_str().is_some_and(|text| !text.is_empty()),

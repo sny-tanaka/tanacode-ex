@@ -7,6 +7,7 @@
 use crate::fx;
 use crate::icons::{ButtonStyle, Icon, IconSize, icon_button};
 use crate::overlay::Tip;
+use crate::prose::{self, Prose};
 use crate::theme;
 use crate::tokens::{self, TextRole};
 use eframe::egui::{
@@ -252,11 +253,14 @@ impl<'a> TextField<'a> {
             .text_color(theme::TEXT_PRIMARY)
             .password(self.password);
         if let Some(hint) = &self.hint {
-            edit = edit.hint_text(
-                RichText::new(hint.clone())
-                    .font(role.font())
-                    .color(theme::TEXT_SECONDARY),
-            );
+            let hint = RichText::new(hint.clone())
+                .font(role.font())
+                .color(theme::TEXT_SECONDARY);
+            edit = edit.hint_text(if multiline {
+                hint.line_height(Some(role.line_height()))
+            } else {
+                hint
+            });
         }
         if let Some(salt) = self.id_salt {
             edit = edit.id_salt(salt);
@@ -363,12 +367,15 @@ impl<'a> TextField<'a> {
             .inner_margin(margin)
             .show(ui, |ui| {
                 ui.visuals_mut().text_cursor.stroke.color = theme::TEXT_HEADING;
-                ui.add(
-                    self.edit(true)
-                        .desired_width(inner_width)
-                        .desired_rows(rows.max(1))
-                        .min_size(Vec2::new(inner_width, MIN_HEIGHT - margin.sum().y)),
-                )
+                let role = self.edit_role();
+                prose::with_line_spacing(ui, role, |ui| {
+                    ui.add(
+                        self.edit(true)
+                            .desired_width(inner_width)
+                            .desired_rows(rows.max(1))
+                            .min_size(Vec2::new(inner_width, MIN_HEIGHT - margin.sum().y)),
+                    )
+                })
             });
         let rect = shown.response.rect;
         let response = shown.inner;
@@ -440,19 +447,16 @@ pub(crate) fn form_label(ui: &mut Ui, text: &str, note: Option<&str>) {
     if let Some(note) = note {
         job.append(note, 0.0, format(theme::TEXT_SECONDARY));
     }
-    ui.add(egui::Label::new(job).selectable(false).wrap());
+    ui.add(Prose::new(job).selectable(false));
 }
 
 /// 欄の下の補足（13 `TEXT_SECONDARY`）。エラーが出ているときは出さず、`form_error` に替えます。
 pub(crate) fn form_help(ui: &mut Ui, text: &str) {
-    ui.add(
-        egui::Label::new(
-            RichText::new(text)
-                .font(TextRole::Label.font())
-                .color(theme::TEXT_SECONDARY),
-        )
-        .wrap(),
-    );
+    ui.add(Prose::new(
+        RichText::new(text)
+            .font(TextRole::Label.font())
+            .color(theme::TEXT_SECONDARY),
+    ));
 }
 
 /// 欄の下のエラー（13 `DANGER`・左に AlertCircle 14）。直し方を書きます。
@@ -463,14 +467,11 @@ pub(crate) fn form_error(ui: &mut Ui, text: &str) {
         let (rect, _) =
             ui.allocate_exact_size(Vec2::new(IconSize::Small.px(), line), Sense::hover());
         Icon::AlertCircle.paint(ui, rect.center(), IconSize::Small, theme::DANGER);
-        ui.add(
-            egui::Label::new(
-                RichText::new(text)
-                    .font(TextRole::Label.font())
-                    .color(theme::DANGER),
-            )
-            .wrap(),
-        );
+        ui.add(Prose::new(
+            RichText::new(text)
+                .font(TextRole::Label.font())
+                .color(theme::DANGER),
+        ));
     });
 }
 
@@ -1516,14 +1517,11 @@ fn column_note(ui: &mut Ui, text: &str, color: Color32, spinner: bool) {
                 if spinner {
                     crate::status_ui::spinner(ui, crate::status_ui::SpinnerSize::Small);
                 }
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(text)
-                            .font(TextRole::Label.font())
-                            .color(color),
-                    )
-                    .wrap(),
-                );
+                ui.add(Prose::new(
+                    RichText::new(text)
+                        .font(TextRole::Label.font())
+                        .color(color),
+                ));
             });
         });
 }
@@ -1638,7 +1636,7 @@ pub(crate) fn row_dot(ui: &mut Ui, color: Color32) {
         .circle_filled(rect.center(), tokens::SP_4 / 2.0, color);
 }
 
-/// チェックかラジオの 1 行。印と文字の間 `SP_8`、説明は 2 行目に 12 `TEXT_SECONDARY`。行全体を押せます。
+/// チェックかラジオの 1 行。印と文字の間 `SP_8`、説明は `SP_2` 空けて下に 13 `TEXT_SECONDARY`。行全体を押せます。
 /// 押されたら `clicked()` が立ちます（値の切り替えは呼ぶ側か `check`）。
 pub(crate) fn choice(
     ui: &mut Ui,
@@ -1658,13 +1656,17 @@ pub(crate) fn choice(
             text_width,
         );
         job.wrap.break_anywhere = false;
+        prose::space_lines(&mut job);
         ui.painter().layout_job(job)
     };
     let title = wrapped(label, TextRole::Body);
     let detail = detail
         .filter(|text| !text.is_empty())
         .map(|text| wrapped(text, TextRole::Label));
-    let text_height = title.size().y + detail.as_ref().map_or(0.0, |galley| galley.size().y);
+    let text_height = title.size().y
+        + detail
+            .as_ref()
+            .map_or(0.0, |galley| tokens::SP_2 + galley.size().y);
     let text_size = title
         .size()
         .x
@@ -1698,7 +1700,7 @@ pub(crate) fn choice(
             .galley(Pos2::new(left, rect.top()), title, dim(color, enabled));
         if let Some(detail) = detail {
             ui.painter().galley(
-                Pos2::new(left, rect.top() + title_height),
+                Pos2::new(left, rect.top() + title_height + tokens::SP_2),
                 detail,
                 dim(theme::TEXT_SECONDARY, enabled),
             );
@@ -1783,23 +1785,21 @@ pub(crate) fn choice_row(
                         theme::TEXT_PRIMARY
                     };
                     ui.add(
-                        egui::Label::new(
+                        Prose::new(
                             RichText::new(title)
                                 .font(TextRole::Body.font())
                                 .color(color),
                         )
-                        .selectable(false)
-                        .wrap(),
+                        .selectable(false),
                     );
                     if !detail.is_empty() {
                         ui.add(
-                            egui::Label::new(
+                            Prose::new(
                                 RichText::new(detail)
                                     .font(TextRole::Label.font())
                                     .color(theme::TEXT_SECONDARY),
                             )
-                            .selectable(false)
-                            .wrap(),
+                            .selectable(false),
                         );
                     }
                     extra(ui);

@@ -4,6 +4,7 @@
 use crate::{
     icons::{ButtonStyle, ButtonTone, Icon, icon_button},
     overlay::Tip,
+    prose::ProseUi,
     terminal::Terminals,
     terminal_input::{InputMode, Mouse, input_bytes, mouse_bytes, wheel_bytes},
     theme, tokens,
@@ -246,7 +247,7 @@ pub(crate) fn show(
         ) {
             Ok(id) => *active = Some(id),
             Err(error) => {
-                ui.label(RichText::new(error).color(theme::DANGER));
+                ui.prose(RichText::new(error).color(theme::DANGER));
             }
         }
     }
@@ -266,7 +267,7 @@ pub(crate) fn show(
             ) {
                 Ok(id) => *active = Some(id),
                 Err(error) => {
-                    ui.label(RichText::new(error).color(theme::DANGER));
+                    ui.prose(RichText::new(error).color(theme::DANGER));
                 }
             }
         }
@@ -500,7 +501,7 @@ pub(crate) fn jobs(
         .fill(theme::BG_CHROME)
         .inner_margin(tokens::pad(tokens::SP_12, tokens::SP_8))
         .show(ui, |ui| {
-            ui.label(
+            ui.prose(
                 RichText::new(format!("{} · {who}", texts.title))
                     .size(tokens::TextRole::Caption.size())
                     .color(theme::TEXT_SECONDARY),
@@ -579,7 +580,7 @@ pub(crate) fn jobs(
                         .id_salt(("background_job", &job.id))
                         .show(ui, |ui| {
                             if job.description.is_some() {
-                                ui.label(
+                                ui.prose(
                                     RichText::new(&job.command)
                                         .font(tokens::TextRole::MonoSmall.font())
                                         .color(theme::TEXT_SECONDARY),
@@ -589,7 +590,7 @@ pub(crate) fn jobs(
                                 .output_text_tail(&job.id, JOB_OUTPUT_LINES)
                                 .unwrap_or_default();
                             if text.trim().is_empty() {
-                                ui.label(
+                                ui.prose(
                                     RichText::new(&texts.no_output)
                                         .size(tokens::TextRole::Caption.size())
                                         .color(theme::TEXT_SECONDARY),
@@ -600,7 +601,7 @@ pub(crate) fn jobs(
                                     .max_height(160.0)
                                     .stick_to_bottom(true)
                                     .show(ui, |ui| {
-                                        ui.label(
+                                        ui.prose(
                                             RichText::new(text)
                                                 .font(tokens::TextRole::MonoSmall.font())
                                                 .color(theme::TEXT_PRIMARY),

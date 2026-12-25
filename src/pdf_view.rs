@@ -353,7 +353,7 @@ pub(crate) fn show(ui: &mut Ui, path: &Path, file: &mut PdfFile, texts: &PdfText
     match file.view() {
         View::Ready(page) => {
             let id = ui.scope_id().with(("pdf_view", page));
-            let rect = ui.available_rect_before_wrap();
+            let rect = crate::overlay::clear_of_lasting(ui.ctx(), ui.available_rect_before_wrap());
             ui.put(rect, egui::EmbeddedView::new(id).above());
             (file.backend.place)(page, id);
             return;

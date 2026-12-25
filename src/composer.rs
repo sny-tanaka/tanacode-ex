@@ -46,8 +46,10 @@ impl Place {
 pub(super) struct AgentTools<'a> {
     /// 追加フォルダ（Folder のメニュー）。
     pub folders: &'a [PathBuf],
-    /// 作業中なら、枠を流れるグラデーションにし、中断を出す（Esc でも中断）。
+    /// 作業中なら枠を流れるグラデーションにして中断を出す（Esc の行き先は `escape` で決まる）。
     pub busy: bool,
+    /// Esc を中断として受けてよいか。
+    pub escape: EscapeOwner,
     /// 中断すると、続けて始まる依頼が待っているか（中断のツールチップに書く）。
     pub next_waits: bool,
 }
@@ -80,6 +82,40 @@ pub(super) struct Composer<'a> {
     pub drop_area: Option<Rect>,
     /// 引用した投稿の札（本文と添付のチップの上に出す）。
     pub quote: Option<quote::Strip<'a>>,
+}
+
+/// このフレームの Esc を受け取る相手。中断に使うのは、ほかに Esc を使う物が無いときだけです。
+///
+/// フレームの始めに決めます。描いている途中で調べると、同じ Esc で既に閉じたメニューや、egui が Esc で外したフォーカスを
+/// 見落とすためです。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EscapeOwner {
+    /// ダイアログ・メニュー・日本語入力の変換が使う。
+    Taken,
+    /// 前のフレームの終わりにフォーカスがあった部品が使う（この入力欄か、フォーカスが無ければ中断）。
+    Focused(Option<egui::Id>),
+}
+
+impl EscapeOwner {
+    /// `focused` は前のフレームの終わりにフォーカスがあった部品です。`composing` は、このフレームの始めか終わりに
+    /// 日本語入力の変換中だったかです。何も描かないうちに呼びます。
+    pub(super) fn of(ctx: &egui::Context, focused: Option<egui::Id>, composing: bool) -> Self {
+        let covered = ctx.memory(|memory| memory.top_modal_layer().is_some())
+            || egui::Popup::is_any_open(ctx);
+        if covered || composing {
+            Self::Taken
+        } else {
+            Self::Focused(focused)
+        }
+    }
+
+    /// 入力欄 `input` の横の「中断」として受けてよいか。
+    pub(super) fn stops(self, input: egui::Id) -> bool {
+        match self {
+            Self::Taken => false,
+            Self::Focused(focused) => focused.is_none_or(|focused| focused == input),
+        }
+    }
 }
 
 /// 中断の押し方。
@@ -297,8 +333,12 @@ impl Composer<'_> {
             };
             events.chosen = keys.chosen.or(clicked);
         }
-        // Esc で中断（入力中の変換を取り消す Esc とぶつからないよう、動いている間だけ）。
-        if busy && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+        if self
+            .agent
+            .as_ref()
+            .is_some_and(|agent| agent.busy && agent.escape.stops(input_id))
+            && ui.input(|input| input.key_pressed(egui::Key::Escape))
+        {
             events.stop = Some(StopPress::of(ui));
         }
         events

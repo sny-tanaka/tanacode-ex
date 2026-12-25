@@ -8,7 +8,8 @@
 //! - まだ測っていない行は、1 フレームに [`MEASURE_PER_FRAME`] 行まで、見えない所（描かない ui）で測ります。
 //!   測り終えるまでは見積もりの高さで場所を空け、描き直しを頼み続けます（[`VirtualRows::settled`]）。
 //!   遠い投稿へ飛ぶ・「ここから未読」の線へ送るときは、測り終えるまで送り直します（呼ぶ側）。
-//! - 一覧の幅が変わったら、高さを全部忘れて測り直します。
+//! - 一覧の幅が変わったときと、どの行の見た目も変わったとき（[`Registry::clear`]）は全部の行を測り直します。測り直すまでは
+//!   前の高さを見積もりに使います。一覧の長さが大きく縮むと、スクロールの位置が一番下へ詰められるためです。
 //! - 覚えは画面が持つ [`Registry`] に一覧（[`List`]）ごとに置くので、チャンネルを行き来しても残ります
 //!   （スクロールの戻りが同じ）。一覧を閉じたり消したりしたら、画面が [`Registry::retain`] で外します。
 //! - 送る先の行（`force`）は、見えていなくても描きます（`scroll_to_rect` で送れるように）。
@@ -53,6 +54,17 @@ struct Heights {
     /// 測ったときの一覧の幅（変わったら測り直す）。
     width: f32,
     rows: HashMap<u64, f32>,
+    /// 測り直す前の高さ。まだ測り直していない行の見積もりに使う。
+    stale: HashMap<u64, f32>,
+    /// 全部の行を測り直す（[`Registry::clear`]）。
+    reset: bool,
+}
+
+impl Heights {
+    /// 測った高さを、見積もりに下げます。
+    fn expire(&mut self) {
+        self.stale.extend(self.rows.drain());
+    }
 }
 
 /// 画面が持つ、一覧ごとの高さの覚え。
@@ -67,9 +79,12 @@ impl Registry {
         self.lists.borrow_mut().retain(|list, _| keep(list));
     }
 
-    /// 全部の覚えを外します（言語など、どの行の見た目も変わるとき）。
+    /// 全部の一覧を測り直します（言語など、どの行の見た目も変わるとき）。前の高さは、測り直すまでの見積もりに残します。
     pub(crate) fn clear(&self) {
-        self.lists.borrow_mut().clear();
+        for heights in self.lists.borrow_mut().values_mut() {
+            heights.expire();
+            heights.reset = true;
+        }
     }
 
     /// 一覧の、測った行の平均の高さ（まだ測っていなければ見積もりの高さ）。窓より前の空け場所の高さに使います。
@@ -98,7 +113,7 @@ impl Registry {
         self.lists
             .borrow()
             .get(list)
-            .is_some_and(|heights| (heights.width - width).abs() <= WIDTH_SLACK)
+            .is_some_and(|heights| !heights.reset && (heights.width - width).abs() <= WIDTH_SLACK)
     }
 
     /// 覚えている一覧（テスト用）。
@@ -142,6 +157,10 @@ pub(crate) struct VirtualRows<'a> {
     width: f32,
     /// 前のフレームまでに覚えた高さ。
     known: HashMap<u64, f32>,
+    /// 測り直す前の高さ（見積もりに使う）。
+    stale: HashMap<u64, f32>,
+    /// このフレームから全部の行を測り直しているか。
+    restarted: bool,
     /// このフレームで通った行の高さ（`end` で覚え直す。通らなかった行の覚えは捨てる）。
     seen: HashMap<u64, f32>,
     /// 本当に描く範囲（見えている所と、その上下に見えている高さぶん）。
@@ -161,11 +180,10 @@ impl<'a> VirtualRows<'a> {
             .remove(&list)
             .unwrap_or_default();
         if (heights.width - width).abs() > WIDTH_SLACK {
-            heights = Heights {
-                width,
-                ..Heights::default()
-            };
+            heights.expire();
+            heights.reset = true;
         }
+        let restarted = heights.reset && !heights.stale.is_empty();
         let clip = ui.clip_rect();
         let margin = clip.height().max(ESTIMATE);
         Self {
@@ -173,6 +191,8 @@ impl<'a> VirtualRows<'a> {
             list,
             width,
             known: heights.rows,
+            stale: heights.stale,
+            restarted,
             seen: HashMap::new(),
             view: Rangef::new(clip.top() - margin, clip.bottom() + margin),
             budget: MEASURE_PER_FRAME,
@@ -195,7 +215,8 @@ impl<'a> VirtualRows<'a> {
         let builder = UiBuilder::new().scope_id(ui.scope_id().with(("row", &self.list, id)));
         let top = ui.cursor().min.y;
         let known = self.known.get(&key).copied();
-        let height = known.unwrap_or(ESTIMATE);
+        let estimate = self.stale.get(&key).copied().unwrap_or(ESTIMATE);
+        let height = known.unwrap_or(estimate);
         let visible = force || (top <= self.view.max && top + height >= self.view.min);
         if visible {
             let result = framed(ui, builder, add);
@@ -215,7 +236,7 @@ impl<'a> VirtualRows<'a> {
                 self.seen.insert(key, ui.cursor().min.y - top);
             }
             None => {
-                ui.add_space(ESTIMATE);
+                ui.add_space(estimate);
                 ui.skip_ahead_auto_ids(ROW_IDS);
                 self.estimated = true;
             }
@@ -228,6 +249,11 @@ impl<'a> VirtualRows<'a> {
         !self.estimated
     }
 
+    /// 幅や全部の行の見た目が変わり、このフレームから測り直しているか（見ている行の位置がずれる）。
+    pub(crate) fn restarted(&self) -> bool {
+        self.restarted
+    }
+
     /// 高さを覚え直します。測り終えていなければ、続きを測るために描き直しを頼みます。
     pub(crate) fn end(self, ui: &Ui) {
         if self.estimated {
@@ -236,6 +262,13 @@ impl<'a> VirtualRows<'a> {
         let heights = Heights {
             width: self.width,
             rows: self.seen,
+            // 測り終えたら、前の高さはもう使わない。
+            stale: if self.estimated {
+                self.stale
+            } else {
+                HashMap::new()
+            },
+            reset: false,
         };
         self.registry.lists.borrow_mut().insert(self.list, heights);
     }
@@ -327,6 +360,19 @@ mod tests {
         // 戻せば、また前と同じ長さ
         let again = wrapped(&ctx, &registry, 300.0);
         assert!((again - wide).abs() < 0.5, "{wide} {again}");
+    }
+
+    #[test]
+    fn 全部を測り直す間も_前の高さで一覧の長さを保つ() {
+        let ctx = egui::Context::default();
+        let registry = Registry::default();
+        let heights = [120.0; 2_000];
+        while !frame(&ctx, &registry, &heights, 400.0, 0.0, None).1 {}
+        registry.clear();
+        assert!(!registry.measured_at(&List::Test("list"), 0.0));
+        let (_, settled, content) = frame(&ctx, &registry, &heights, 400.0, 0.0, None);
+        assert!(!settled);
+        assert!((content - 2_000.0 * 120.0).abs() < 1.0, "{content}");
     }
 
     #[test]

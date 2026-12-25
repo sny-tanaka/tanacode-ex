@@ -643,7 +643,13 @@ impl<U: Clone> Toasts<U> {
                             });
                         });
                 });
-            y -= area.response.rect.height() + tokens::SP_8;
+            // 出入りの動きの途中の位置ではなく、止まる位置を知らせる（内蔵ブラウザのビューを何度も置き直さない）。
+            let size = area.response.rect.size();
+            crate::overlay::report_lasting(
+                ctx,
+                Rect::from_min_size(Pos2::new(center_x - size.x / 2.0, y - size.y), size),
+            );
+            y -= size.y + tokens::SP_8;
             if toast.leaving.is_some() {
                 ctx.request_repaint();
                 continue;

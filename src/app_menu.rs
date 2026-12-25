@@ -110,9 +110,20 @@ mod imp {
         Some(Accelerator::new(modifiers, code))
     }
 
+    /// 文言を書き換えられる物。
+    enum Label {
+        Menu(Submenu),
+        Item(PredefinedMenuItem),
+    }
+
+    /// 文言のうち、その物に出す物。
+    type TextOf = fn(&MenuTexts) -> &str;
+
     pub(crate) struct AppMenu {
         // 消すとメニューも消えるので持っておく。
         _menu: Menu,
+        /// 表に無い項目とメニューの名前（言語を変えたときに書き換える）。
+        labels: Vec<(Label, TextOf)>,
         /// 表から作った項目（画面に合わせて押せる・押せないを切り替える）。
         items: Vec<(Shortcut, MenuItem)>,
         /// 押せる・押せないを最後に合わせた画面。
@@ -152,8 +163,16 @@ mod imp {
             };
             let separator = PredefinedMenuItem::separator;
             let app = Submenu::new("tanacode-ex", true);
-            app.append(&PredefinedMenuItem::about(Some(&texts.about), None))
-                .ok()?;
+            let mut labels: Vec<(Label, TextOf)> = Vec::new();
+            let mut keep = |item: PredefinedMenuItem, text: TextOf| {
+                labels.push((Label::Item(item.clone()), text));
+                item
+            };
+            app.append(&keep(
+                PredefinedMenuItem::about(Some(&texts.about), None),
+                |texts| &texts.about,
+            ))
+            .ok()?;
             app.append(&separator()).ok()?;
             let file = Submenu::new(&texts.file, true);
             let edit = Submenu::new(&texts.edit, true);
@@ -176,26 +195,49 @@ mod imp {
                 }
             }
             app.append(&separator()).ok()?;
-            app.append(&PredefinedMenuItem::services(Some(&texts.services)))
-                .ok()?;
+            app.append(&keep(
+                PredefinedMenuItem::services(Some(&texts.services)),
+                |texts| &texts.services,
+            ))
+            .ok()?;
             app.append(&separator()).ok()?;
-            app.append(&PredefinedMenuItem::hide(Some(&texts.hide)))
-                .ok()?;
-            app.append(&PredefinedMenuItem::hide_others(Some(&texts.hide_others)))
-                .ok()?;
-            app.append(&PredefinedMenuItem::show_all(Some(&texts.show_all)))
-                .ok()?;
+            app.append(&keep(
+                PredefinedMenuItem::hide(Some(&texts.hide)),
+                |texts| &texts.hide,
+            ))
+            .ok()?;
+            app.append(&keep(
+                PredefinedMenuItem::hide_others(Some(&texts.hide_others)),
+                |texts| &texts.hide_others,
+            ))
+            .ok()?;
+            app.append(&keep(
+                PredefinedMenuItem::show_all(Some(&texts.show_all)),
+                |texts| &texts.show_all,
+            ))
+            .ok()?;
             app.append(&separator()).ok()?;
-            app.append(&PredefinedMenuItem::quit(Some(&texts.quit)))
-                .ok()?;
+            app.append(&keep(
+                PredefinedMenuItem::quit(Some(&texts.quit)),
+                |texts| &texts.quit,
+            ))
+            .ok()?;
             let window = Submenu::with_items(
                 &texts.window,
                 true,
                 &[
-                    &PredefinedMenuItem::minimize(Some(&texts.minimize)),
-                    &PredefinedMenuItem::maximize(Some(&texts.zoom)),
+                    &keep(
+                        PredefinedMenuItem::minimize(Some(&texts.minimize)),
+                        |texts| &texts.minimize,
+                    ),
+                    &keep(PredefinedMenuItem::maximize(Some(&texts.zoom)), |texts| {
+                        &texts.zoom
+                    }),
                     &separator(),
-                    &PredefinedMenuItem::fullscreen(Some(&texts.fullscreen)),
+                    &keep(
+                        PredefinedMenuItem::fullscreen(Some(&texts.fullscreen)),
+                        |texts| &texts.fullscreen,
+                    ),
                 ],
             )
             .ok()?;
@@ -215,11 +257,31 @@ mod imp {
                     ctx.request_repaint();
                 }
             })));
+            labels.extend([
+                (Label::Menu(file), (|texts| &texts.file) as TextOf),
+                (Label::Menu(edit), |texts| &texts.edit),
+                (Label::Menu(go), |texts| &texts.go),
+                (Label::Menu(window), |texts| &texts.window),
+            ]);
             Some(Self {
                 _menu: menu,
+                labels,
                 items,
                 scene: None,
             })
+        }
+
+        /// メニューの文言を差し替えます（画面の言語を変えたとき）。
+        pub(crate) fn set_texts(&self, texts: &MenuTexts) {
+            for (label, text) in &self.labels {
+                match label {
+                    Label::Menu(menu) => menu.set_text(text(texts)),
+                    Label::Item(item) => item.set_text(text(texts)),
+                }
+            }
+            for (id, item) in &self.items {
+                item.set_text(texts.shortcut(*id));
+            }
         }
 
         /// 画面とキーのある所に合わせて、行き先の無い項目を押せなくします（押せない項目はキーでも選ばれず、
@@ -252,6 +314,8 @@ mod imp {
         ) -> Option<Self> {
             None
         }
+
+        pub(crate) fn set_texts(&self, _texts: &MenuTexts) {}
 
         pub(crate) fn set_scene(&mut self, _scene: Scene) {}
     }

@@ -101,7 +101,7 @@ impl TanacodeApp {
             .cloned()
             .collect();
         if let Err(reason) = stamp::check_name(&kept, name, None) {
-            return refused("name", reason);
+            return refused("name", reason.text(&self.l));
         }
         let image = match self.import_for_phone(data, self.stamps_dir.clone()) {
             Ok(image) => image,

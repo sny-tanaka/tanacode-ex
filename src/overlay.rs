@@ -35,6 +35,69 @@ const KEY_BOX: f32 = 16.0;
 /// ツールチップの幅の上限（超えたら折り返す）。
 pub(crate) const TIP_MAX_WIDTH: f32 = 240.0;
 
+// ---- 長く残る面 ----
+
+/// 閉じるまで残る面（右下の通知・トースト）の、このフレームと前のフレームの場所。
+#[derive(Clone, Default)]
+struct Lasting {
+    now: Vec<Rect>,
+    before: Vec<Rect>,
+}
+
+fn lasting_id() -> Id {
+    Id::unique("lasting_overlays")
+}
+
+/// 閉じるまで残る面を `rect` に描いたことを知らせます。
+pub(crate) fn report_lasting(ctx: &egui::Context, rect: Rect) {
+    ctx.data_mut(|data| {
+        data.get_temp_mut_or_default::<Lasting>(lasting_id())
+            .now
+            .push(rect);
+    });
+}
+
+/// 画面を全部描いたあとに呼びます。残る面の場所が変わっていれば、内蔵ブラウザのビューを置き直すために描き直しを頼みます。
+pub(crate) fn settle_lasting(ctx: &egui::Context) {
+    let moved = ctx.data_mut(|data| {
+        let lasting = data.get_temp_mut_or_default::<Lasting>(lasting_id());
+        let now = std::mem::take(&mut lasting.now);
+        let moved = now != lasting.before;
+        lasting.before = now;
+        moved
+    });
+    if moved {
+        ctx.request_repaint();
+    }
+}
+
+/// `area` のうち、残る面と重ならない一番広い所。
+///
+/// 内蔵ブラウザと PDF のビューは egui の絵より手前にあり、上に何かを描くとビュー全体を隠すことになります
+/// （`cef_host::end_frame`）。すぐ閉じるメニューやダイアログはそれでよいものの、残る面では閉じるまでページが見えなくなるので、
+/// ビューの方を縮めます。
+pub(crate) fn clear_of_lasting(ctx: &egui::Context, area: Rect) -> Rect {
+    let lasting = ctx
+        .data(|data| data.get_temp::<Lasting>(lasting_id()))
+        .unwrap_or_default();
+    lasting.before.iter().fold(area, |area, cover| {
+        let cover = cover.expand(tokens::SP_8);
+        if !area.intersects(cover) {
+            return area;
+        }
+        [
+            area.with_max_y(cover.top()),
+            area.with_min_y(cover.bottom()),
+            area.with_max_x(cover.left()),
+            area.with_min_x(cover.right()),
+        ]
+        .into_iter()
+        .filter(Rect::is_positive)
+        .max_by(|a, b| a.area().total_cmp(&b.area()))
+        .unwrap_or(area)
+    })
+}
+
 // ---- 面 ----
 
 /// メニュー・補完の面（内側 `SP_4`）。

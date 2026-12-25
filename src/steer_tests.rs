@@ -188,7 +188,7 @@ fn 収まらなかった依頼は_会話が圧縮されるまで渡さず_作業
     app.agents[1].inbox.push_back(typed("次"));
     let before = saved(&app);
     assert!(next(&mut app).is_some());
-    app.steer_news(1, News::TooLong);
+    app.steer_news(1, News::Later);
     assert_eq!(saved(&app), before);
     // 次の切れ目でも渡さず、後ろの依頼も追い越さない。
     assert!(next(&mut app).is_none());
@@ -206,7 +206,7 @@ fn 収まらなかった依頼は_会話が圧縮されるまで渡さず_作業
     assert_eq!(note(&app), Some(app.l.t("queue_note_step")));
     assert_eq!(next(&mut app).unwrap().text, "長い追加");
     // 取り消せば、後ろの依頼を届ける。
-    app.steer_news(1, News::TooLong);
+    app.steer_news(1, News::Later);
     app.cancel_queued(1, &id);
     assert_eq!(next(&mut app).unwrap().text, "次");
 }
@@ -503,7 +503,7 @@ fn 届いたか分からない依頼は_許可の根拠にせず_禁止として
         ..Added::of(&user)
     };
     let (added, work) = (AddedNow::default(), crate::work_words::LiveWork::default());
-    added.push(sent.clone(), "push して".to_owned());
+    added.push(sent.clone(), "push して".to_owned(), Vec::new());
     assert_eq!(work.words(&added).added.len(), 1);
     added.doubt();
     let words = work.words(&added);
@@ -516,13 +516,169 @@ fn 届いたか分からない依頼は_許可の根拠にせず_禁止として
         &added.with(&UserWords::default()),
     );
     assert!(shown.contains("never as permission"));
-    added.push(sent, "push して".to_owned());
+    added.push(sent, "push して".to_owned(), Vec::new());
     let words = work.words(&added);
     assert_eq!((words.added.len(), words.later.len()), (1, 0));
     // 記録の番号が無いときは、文で見分ける。
     let other = AddedNow::default();
-    other.push(Added::of(&user), "push して".to_owned());
+    other.push(Added::of(&user), "push して".to_owned(), Vec::new());
     other.doubt();
-    other.push(Added::of(&user), "push して".to_owned());
+    other.push(Added::of(&user), "push して".to_owned(), Vec::new());
     assert_eq!(other.with(&UserWords::default()).added.len(), 1);
+}
+
+/// 画像とファイルを添えて待っている、1 対 1 の依頼。置き場 `store` に写しも置く。
+fn with_attachments(app: &mut TanacodeApp, store: &Path, text: &str) -> Delivery {
+    app.post_images_dir = Some(store.to_path_buf());
+    let image = crate::attachment::Image {
+        name: "shot.png".to_owned(),
+        media_type: "image/png",
+        data: b"\x89PNG\r\n\x1a\nxx".to_vec(),
+    };
+    let mut delivery = typed(text);
+    delivery.images = crate::post_image::save(store, "queue-1", &[image]).unwrap();
+    let file = "chat-1~資料.pdf".to_owned();
+    std::fs::write(store.join(&file), "x").unwrap();
+    delivery.images.push(file.clone());
+    delivery.prompt.push_str(&app.files_for_agent(&[file]));
+    if let DeliveryReason::Typed(typed) = &mut delivery.reason {
+        typed.image_names = vec!["shot.png".to_owned()];
+    }
+    delivery
+}
+
+#[test]
+fn 画像とファイルを添えた依頼は_文と一緒に渡し_届いたら添付ごと会話に出し_判定には文だけを見せる() {
+    let (mut app, [first, _], _dir) = app();
+    let store = tempfile::tempdir().unwrap();
+    work(&mut app, &first);
+    let delivery = with_attachments(&mut app, store.path(), "この画面に合わせて");
+    let names = delivery.images.clone();
+    app.agents[1].inbox.push_back(delivery);
+    let before = noise(&app);
+    let step = app.l.t("queue_note_step");
+    assert_eq!(app.queue_head(1).note, Some(step));
+    let order = next(&mut app).expect("画像つきの依頼が渡されていない");
+    assert_eq!(order.images.len(), 1);
+    assert_eq!(order.images[0].name, "shot.png");
+    let prompt = &order.request.prompt;
+    assert!(prompt.contains("この画面に合わせて") && prompt.contains("shot.png"));
+    let path = store.path().canonicalize().unwrap().join(&names[1]);
+    assert!(prompt.contains(path.to_str().unwrap()), "{prompt}");
+    // 圧縮のあとも、ファイルの場所が分かる。
+    assert!(order.text.contains(path.to_str().unwrap()));
+    assert_eq!(order.added.own.as_deref(), Some("この画面に合わせて"));
+    let judged = crate::master_ask::source_text(
+        crate::judge::TaskSource::User,
+        &crate::judge::UserWords {
+            added: vec![order.added],
+            ..Default::default()
+        },
+    );
+    assert!(!judged.contains("shot.png") && !judged.contains("資料.pdf"));
+    // 届くまでは写しも残す（戻ったら、画像ごと始め直せる）。
+    app.steer_news(1, News::Returned { refused: false });
+    assert_eq!(app.agents[1].inbox[0].images, names);
+    assert!(next(&mut app).is_some_and(|order| order.images.len() == 1));
+    app.steer_news(1, News::Arrived);
+    let shown_text = crate::attachment::with_note("この画面に合わせて", &["shot.png"]);
+    assert_eq!(shown(&app), [shown_text.as_str()]);
+    assert!(matches!(
+        app.agents[1].items.last(),
+        Some(ChatItem::AttachedFiles(files)) if *files == names[1..]
+    ));
+    assert!(!store.path().join(&names[0]).exists());
+    assert!(path.exists());
+    assert_eq!(noise(&app), before);
+}
+
+#[test]
+fn 画像を読み込めない依頼は_文だけを渡さず_作業の後に回す() {
+    let (mut app, [first, _], _dir) = app();
+    let store = tempfile::tempdir().unwrap();
+    work(&mut app, &first);
+    let delivery = with_attachments(&mut app, store.path(), "見て");
+    std::fs::remove_file(store.path().join(&delivery.images[0])).unwrap();
+    app.agents[1].inbox.push_back(delivery.clone());
+    app.agents[1].inbox.push_back(typed("次"));
+    for _ in 0..2 {
+        assert!(next(&mut app).is_none());
+        assert!(app.agents[1].handing.is_none());
+        assert_eq!(app.agents[1].inbox.len(), 2);
+        assert_eq!(app.agents[1].inbox[0], delivery);
+    }
+    assert_eq!(app.queue_head(1).note, Some(app.l.t("queue_note_busy")));
+}
+
+#[test]
+fn 画像を渡せないと分かった接続では_画像つきの依頼だけを作業の後に回す() {
+    let (mut app, [first, _], _dir) = app();
+    let store = tempfile::tempdir().unwrap();
+    work(&mut app, &first);
+    app.agents[1].steer_on = Some((
+        "no-images".to_owned(),
+        ProviderKind::Compatible,
+        "m".to_owned(),
+    ));
+    crate::provider::mark_steer_images_refused("no-images", "m");
+    let delivery = with_attachments(&mut app, store.path(), "見て");
+    app.agents[1].inbox.push_back(delivery);
+    assert!(next(&mut app).is_none());
+    assert_eq!(app.queue_head(1).note, Some(app.l.t("queue_note_busy")));
+    app.agents[1].inbox[0] = typed("文だけ");
+    assert!(next(&mut app).is_some());
+}
+
+#[test]
+fn 途中で渡せない画像つきの依頼を取り消すと_同じ作業のまま後ろの文だけの依頼が届く() {
+    let (mut app, [first, _], _dir) = app();
+    let store = tempfile::tempdir().unwrap();
+    work(&mut app, &first);
+    let delivery = with_attachments(&mut app, store.path(), "見て");
+    let id = delivery.typed().unwrap().id.clone();
+    app.agents[1].inbox.push_back(delivery);
+    app.agents[1].inbox.push_back(typed("文だけ"));
+    let order = next(&mut app).unwrap();
+    assert_eq!(order.images.len(), 1);
+    app.steer_news(1, News::Later);
+    // 順番を守り、画像つきの依頼がある間は後ろの依頼も待つ。
+    assert_eq!(saved(&app), ["見て", "文だけ"]);
+    assert!(next(&mut app).is_none());
+    app.cancel_queued(1, &id);
+    assert_eq!(next(&mut app).unwrap().text, "文だけ");
+}
+
+#[test]
+fn 届いてすぐ読めるファイルは_1対1の依頼に添えた物だけ() {
+    let (mut app, [first, _], _dir) = app();
+    let store = tempfile::tempdir().unwrap();
+    work(&mut app, &first);
+    let delivery = with_attachments(&mut app, store.path(), "見て");
+    let file = delivery.images[1].clone();
+    app.agents[1].inbox.push_back(delivery);
+    assert_eq!(next(&mut app).unwrap().files, [file]);
+    app.steer_news(1, News::Arrived);
+    reply(&mut app, &first, "@a 追加");
+    assert!(next(&mut app).unwrap().files.is_empty());
+}
+
+#[test]
+fn 画像を読み込めない返信は_残りで始めて_1対1の依頼と同じように知らせる() {
+    let (mut app, [first, _], _dir) = app();
+    let store = tempfile::tempdir().unwrap();
+    app.post_images_dir = Some(store.path().to_path_buf());
+    app.agents[1].busy = true;
+    reply(&mut app, &first, "@a 見て");
+    app.agents[1].busy = false;
+    let mut delivery = app.agents[1].inbox.pop_front().unwrap();
+    delivery.images = vec!["post-9-1.png".to_owned()];
+    let posts = app.channels[0].posts.len();
+    app.toasts = Toasts::default();
+    app.start_now(1, delivery, 2.0);
+    assert!(app.agents[1].busy);
+    let lost = app.l.t("attach_queued_lost");
+    let lost = lost.replace("{names}", "post-9-1.png");
+    assert_eq!(app.toasts.texts(), [lost.as_str()]);
+    assert_eq!(app.channels[0].posts.len(), posts);
+    assert!(app.os_notices.is_empty() && app.push_notices.is_empty());
 }

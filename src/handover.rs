@@ -574,11 +574,14 @@ struct State {
     steered: Option<(usize, Undelivered)>,
     /// 作業の途中で、会話を自分で持つ接続（CLI）に渡し、届いたとまだ分からない依頼（1 件だけ）。
     passed: Option<Passed>,
+    /// 渡した途中の依頼のうち、届いた物に添えてあった画像。
+    arrived_images: Vec<Image>,
 }
 
 /// CLI に渡した途中の依頼。
 struct Passed {
     request: Undelivered,
+    images: Vec<Image>,
     /// 判定に見せる途中の追加。届かずに戻すときに外す。
     added: crate::judge::AddedNow,
     /// CLI に書いた。書く前に終わったなら、届いていないと分かる。
@@ -653,6 +656,7 @@ impl Handover {
             recorded: Vec::new(),
             steered: None,
             passed: None,
+            arrived_images: Vec::new(),
         }))))
     }
 
@@ -864,14 +868,27 @@ impl Handover {
     }
 
     /// 作業の切れ目で、CLI に渡す依頼を控えます。このあとの行方は、アダプターが下の `passed_*` で知らせます。
-    pub(crate) fn pass(&self, request: Undelivered, added: crate::judge::AddedNow) {
+    pub(crate) fn pass(
+        &self,
+        request: Undelivered,
+        images: Vec<Image>,
+        added: crate::judge::AddedNow,
+    ) {
         if let Some(mut state) = self.state() {
             state.passed = Some(Passed {
                 request,
+                images,
                 added,
                 written: false,
             });
         }
+    }
+
+    /// CLI に届いた途中の依頼の画像を取り出します（会話を圧縮して続けるとき、始めた依頼の画像と一緒に渡し直す）。
+    pub(crate) fn take_arrived_images(&self) -> Vec<Image> {
+        self.state()
+            .map(|mut state| std::mem::take(&mut state.arrived_images))
+            .unwrap_or_default()
     }
 
     /// 依頼が終わった。渡らずに残った物を返す。止めたのに会話にまだ入っていない依頼の文は、`history` に足す。
@@ -1119,7 +1136,11 @@ impl Handover {
         let Some(mut state) = self.state() else {
             return;
         };
-        if let Some(Passed { request, .. }) = state.passed.take() {
+        if let Some(Passed {
+            request, images, ..
+        }) = state.passed.take()
+        {
+            state.arrived_images.extend(images);
             history.push(Message::User(request.prompt.clone()));
             let _ = state.tx.send(UiEvent::Steer(News::Arrived));
             state.tell(request.read());
@@ -1128,12 +1149,21 @@ impl Handover {
 
     /// 途中の依頼は CLI の会話に入らなかった。順番待ちに戻します。`refused` なら、この作業ではもう渡しません。
     pub(crate) fn passed_back(&self, refused: bool) {
+        self.passed_ends(News::Returned { refused });
+    }
+
+    /// 途中の依頼は、今の作業には届けられない。順番待ちに戻し、作業の後に回します。
+    pub(crate) fn passed_later(&self) {
+        self.passed_ends(News::Later);
+    }
+
+    fn passed_ends(&self, news: News) {
         let Some(mut state) = self.state() else {
             return;
         };
         if let Some(passed) = state.passed.take() {
             passed.added.take_back();
-            let _ = state.tx.send(UiEvent::Steer(News::Returned { refused }));
+            let _ = state.tx.send(UiEvent::Steer(news));
         }
     }
 

@@ -1442,7 +1442,7 @@ pub(crate) async fn stream(
     model: &str,
     system: &str,
     history: &[Message],
-    images: crate::attachment::RequestImages<'_>,
+    images: &crate::attachment::RequestImages,
     tools: &[Value],
     search_fallback: Option<&Value>,
     // 出来事の送り先と、会話が渡ったかの控え。
@@ -1545,7 +1545,7 @@ pub(crate) async fn judge_once(
                 model,
                 system,
                 &[Message::User(user.to_owned())],
-                Default::default(),
+                &Default::default(),
                 &[],
                 None,
                 (&tx, &Handover::default()),
@@ -1740,6 +1740,52 @@ pub(crate) fn steers(connection: &str, kind: ProviderKind, model: &str) -> bool 
             .any(|(id, name)| id == connection && name == model)
 }
 
+/// 画像を添えた途中の依頼を渡せないと分かった接続（ID）とモデル。文だけの依頼は届けられます。
+static REFUSED_STEER_IMAGES: std::sync::Mutex<Vec<(String, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// 画像を添えた依頼も、作業の切れ目で届けられるか。渡せなかった接続とモデルでは、作業の後に始めます。
+pub(crate) fn steers_images(connection: &str, model: &str) -> bool {
+    !REFUSED_STEER_IMAGES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .any(|(id, name)| id == connection && name == model)
+}
+
+/// 画像を添えた途中の依頼を渡せない接続とモデルを覚えます。
+pub(crate) fn mark_steer_images_refused(connection: &str, model: &str) {
+    if steers_images(connection, model)
+        && let Ok(mut refused) = REFUSED_STEER_IMAGES.lock()
+    {
+        refused.push((connection.to_owned(), model.to_owned()));
+    }
+}
+
+/// 会話を丸ごと送る接続のモデルが、画像を読めるか。読めないモデルに渡すと、接続先が画像だけを捨てることがあります。
+/// 聞いても答えが無ければ `None`。調べられない接続では読めるとみなします（断られたら外してやり直す）。
+pub(crate) async fn reads_images(kind: ProviderKind, model: &str) -> Option<bool> {
+    match kind {
+        ProviderKind::Ollama => ollama::reads_images(model).await,
+        ProviderKind::Claude
+        | ProviderKind::Codex
+        | ProviderKind::OpenAI
+        | ProviderKind::Gemini
+        | ProviderKind::Compatible => Some(true),
+    }
+}
+
+/// 試しで、モデル `model` の説明を聞く Ollama を `url` に替えます。
+#[cfg(test)]
+pub(crate) fn fake_ollama(model: &str, url: &str) {
+    let mut fakes = ollama::FAKES.lock().unwrap();
+    fakes.push((model.to_owned(), url.to_owned()));
+}
+
+/// モデルが画像を読めるかの答えを待つ上限。ツールの結果を返すのを待たせているので、短くします。過ぎたら、画像を添えた依頼は
+/// 作業の後に回します。
+const IMAGE_CHECK_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// 途中の依頼をモデルに渡す文。Claude Code は自分で案内を添えるので、そのまま渡します。
 pub(crate) fn steer_prompt(kind: ProviderKind, prompt: &str) -> String {
     match kind {
@@ -1755,6 +1801,8 @@ pub(crate) fn steer_prompt(kind: ProviderKind, prompt: &str) -> String {
 /// 作業の途中で CLI に渡す依頼（`OwnLoop::steers`）。
 pub(crate) struct Steer {
     pub prompt: String,
+    /// 添えた画像。文と必ず一緒に渡します。
+    pub images: Vec<crate::attachment::Image>,
     /// 受けたかの返事。この返事のあとに、ツールの結果を CLI へ返します。
     pub answer: tokio::sync::oneshot::Sender<Taken>,
 }
@@ -1768,6 +1816,10 @@ pub(crate) enum Taken {
     NotNow,
     /// この CLI では、作業の途中に渡せない。CLI の答えで分かったときだけ返す（覚えて、もう渡さない）。
     Unsupported,
+    /// このモデルは画像を読めないので、画像を添えた依頼だけは渡せない。
+    NoImages,
+    /// モデルが画像を読めるか分からないので、画像を添えた依頼は作業の後に回す。覚えない。
+    Later,
 }
 
 /// CLI に書き、会話に入ったとまだ分からない途中の依頼。

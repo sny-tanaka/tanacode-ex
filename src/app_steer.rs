@@ -127,9 +127,10 @@ impl TanacodeApp {
             &agent.inbox,
             |delivery| Writer::of(&self.delivery_task(delivery)),
             |channel, post| self.steer_root(channel, post),
+            crate::provider::steers_images(connection, model),
         )?;
-        // 収まらなかった依頼が先頭にある間は、後ろの依頼も追い越さないよう待つ。
-        (agent.inbox.get(position) != agent.steer_too_long.as_ref()).then_some(position)
+        // 途中では渡せなかった依頼が先頭にある間は、後ろの依頼も追い越さないよう待つ。
+        (agent.inbox.get(position) != agent.steer_later.as_ref()).then_some(position)
     }
 
     /// 1 対 1 の会話の順番待ち（`root` があれば、そのスレッドの順番待ち）の先頭が、次の切れ目で届くか。
@@ -174,9 +175,9 @@ impl TanacodeApp {
                 self.settle_unsure(index);
                 self.save_agent(index);
             }
-            News::TooLong => {
+            News::Later => {
                 let agent = &mut self.agents[index];
-                agent.steer_too_long = agent.handing.as_ref().map(|held| held.delivery.clone());
+                agent.steer_later = agent.handing.as_ref().map(|held| held.delivery.clone());
                 agent.take_back_handing();
                 self.save_agent(index);
             }
@@ -238,7 +239,13 @@ impl TanacodeApp {
         let Some(delivery) = self.agents[index].inbox.remove(position) else {
             return;
         };
-        let order = self.steer_order(index, &delivery);
+        let Some(order) = self.steer_order(index, &delivery) else {
+            // 画像を読み込めない。文だけを渡さず、作業の後に始める（読み込めなかったことは、始めるときに知らせる）。
+            let agent = &mut self.agents[index];
+            agent.steer_later = Some(delivery.clone());
+            agent.inbox.insert(position, delivery);
+            return;
+        };
         self.agents[index].handing = Some(Handing { delivery, position });
         self.save_agent(index);
         if answer.send(order).is_err() {
@@ -248,11 +255,34 @@ impl TanacodeApp {
         }
     }
 
-    /// 切れ目で会話に足す文を作ります（引用は、始めるときと同じく今の中身を入れる）。
-    fn steer_order(&self, index: usize, delivery: &Delivery) -> Order {
+    /// 途中で渡す依頼の画像を、送ったときの名前で読みます。1 枚でも読み込めなければ `None`。
+    fn steer_images(&self, delivery: &Delivery) -> Option<Vec<crate::attachment::Image>> {
+        let names: Vec<String> = steer::shown_images(delivery).cloned().collect();
+        if names.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut images = crate::post_image::load_saved(self.post_images_dir.as_deref()?, &names);
+        if images.len() != names.len() {
+            return None;
+        }
+        if let Some(typed) = delivery.typed() {
+            for (image, name) in images.iter_mut().zip(&typed.image_names) {
+                image.name.clone_from(name);
+            }
+        }
+        Some(images)
+    }
+
+    /// 切れ目で会話に足す文を作ります（引用は、始めるときと同じく今の中身を入れる）。添えた画像を読み込めなければ `None`。
+    fn steer_order(&self, index: usize, delivery: &Delivery) -> Option<Order> {
+        let images = self.steer_images(delivery)?;
         let mut prompt = delivery.prompt.clone();
         if let DeliveryReason::Unmentioned { thread, .. } = delivery.reason {
             prompt.push_str(unmentioned_note(thread));
+        }
+        if !images.is_empty() {
+            // 画像は会話の記録に残らないので、始めた依頼と同じく名前の一言を残す。
+            prompt = format!("{prompt}\n\n{}", crate::attachment::note(&images));
         }
         let mut quotes = delivery.quotes.clone();
         crate::handover::open_quotes(&mut prompt, &mut quotes, |quote| {
@@ -270,11 +300,26 @@ impl TanacodeApp {
             ..runtime::Undelivered::default()
         };
         request.place_quotes(&prompt, quotes);
-        Order {
+        let names: Vec<&str> = images.iter().map(|image| image.name.as_str()).collect();
+        let text = crate::attachment::with_note(&delivery.text, &names)
+            + &self.files_for_agent(&delivery.images);
+        let files = match delivery.typed() {
+            Some(_) => delivery
+                .images
+                .iter()
+                .filter(|name| crate::post_file::is_file(name))
+                .cloned()
+                .collect(),
+            // 投稿の添付は、投稿の記録で読める。
+            None => Vec::new(),
+        };
+        Some(Order {
             request,
+            images,
+            files,
             added: self.added_of(delivery),
-            text: delivery.text.clone(),
-        }
+            text,
+        })
     }
 
     /// 渡した依頼が届いた。順番待ちから外し、会話のその位置に出します（1 回の保存で行う）。
@@ -286,7 +331,15 @@ impl TanacodeApp {
         let agent = &mut self.agents[index];
         self.works.add(&agent.work, added.clone());
         agent.user_words.add(added);
-        let typed = delivery.typed().map(|typed| typed.id.clone());
+        let typed = delivery
+            .typed()
+            .map(|typed| (typed.id.clone(), typed.image_names.clone()));
+        // 1 対 1 の依頼の画像は、順番待ちのための写しなので役目が終わる。ファイルは会話のカードから開くので残す。
+        let (files, copies): (Vec<_>, Vec<_>) = delivery
+            .images
+            .iter()
+            .cloned()
+            .partition(|name| crate::post_file::is_file(name));
         let quote = entry_quote::of_delivery(&delivery);
         let at = (delivery.channel, delivery.post);
         if delivery.reason == DeliveryReason::Mention {
@@ -294,7 +347,10 @@ impl TanacodeApp {
             agent.waiting_post = Some(at.clone());
         }
         agent.items.push(match &typed {
-            Some(_) => ChatItem::User(delivery.text),
+            Some((_, names)) => {
+                let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                ChatItem::User(crate::attachment::with_note(&delivery.text, &names))
+            }
             None => ChatItem::Mention {
                 header: delivery.header,
                 text: delivery.text,
@@ -307,9 +363,15 @@ impl TanacodeApp {
             mark.part = quote.part;
         }
         agent.scroll_to_bottom = true;
-        if let Some(id) = typed {
-            self.note_queue_end(id, phone_queue::QueueEnd::Started);
+        if typed.is_some() && !files.is_empty() {
+            agent.items.push(ChatItem::AttachedFiles(files));
         }
         self.save_agent(index);
+        if let Some((id, _)) = typed {
+            self.note_queue_end(id, phone_queue::QueueEnd::Started);
+            if let Some(dir) = &self.post_images_dir {
+                crate::post_image::remove(dir, &copies);
+            }
+        }
     }
 }

@@ -682,7 +682,12 @@ struct Turn<'a, 'b> {
     gate: Option<&'b mut Gate<'a>>,
     /// 作業の途中の依頼。
     steers: &'b mut Option<tokio::sync::mpsc::Receiver<super::Steer>>,
+    /// 途中の依頼に添えた画像を置くフォルダ。
+    files: &'b PrivateDir,
 }
+
+/// `model/list` で 1 回に受け取るモデルの数。
+const MODEL_LIST_LIMIT: u32 = 1_000;
 
 /// `turn/steer` で渡し、会話に入ったとまだ分からない途中の依頼。
 struct Steering {
@@ -691,6 +696,79 @@ struct Steering {
     /// 受け付けの答えが来た。
     accepted: bool,
     written: super::Written,
+}
+
+/// `model/list` の答えから、モデルが画像を読めるか。失敗の答えなら `None`。一覧に無いモデルは、始めた依頼の画像と同じく
+/// 読めるとみなします。
+fn reads_images(reply: &Value, model: &str) -> Option<bool> {
+    let models = reply["result"]["data"].as_array()?;
+    let known = models
+        .iter()
+        .find(|item| item["model"] == model || item["id"] == model)
+        .and_then(|item| item["inputModalities"].as_array());
+    Some(known.is_none_or(|kinds| kinds.iter().any(|kind| kind == "image")))
+}
+
+/// 途中の依頼を渡せないと答えます。Runtime が待つのをやめていたら、順番待ちに戻します。
+fn turn_down(steer: super::Steer, reason: super::Taken, handover: &Handover) {
+    match steer.answer.send(reason) {
+        Ok(()) => {}
+        Err(super::Taken::NoImages | super::Taken::Later) => handover.passed_later(),
+        Err(_) => handover.passed_back(false),
+    }
+}
+
+/// モデルが画像を読めるかの確かめ（1 つのターンで 1 回だけ聞く）。読めないモデルに渡すと、Codex は画像だけを捨てて文を渡す。
+#[derive(Default)]
+struct ImageCheck {
+    /// `model/list` を送った頼みの番号。
+    rpc: Option<Value>,
+    /// 答え。
+    reads: Option<bool>,
+    /// 答えを待っている依頼と、待つ期限。
+    held: Option<(super::Steer, tokio::time::Instant)>,
+}
+
+impl ImageCheck {
+    /// 待っている依頼の期限まで待ちます。待っていなければ終わりません。
+    async fn expired(&self) {
+        match &self.held {
+            Some((_, until)) => tokio::time::sleep_until(*until).await,
+            None => std::future::pending().await,
+        }
+    }
+}
+
+/// 途中の依頼を、動いているターン `turn` に足します。画像をファイルに置けなければ、文だけを渡さずに戻します。
+async fn pass_steer(
+    io: &mut Io,
+    (thread_id, turn): (&str, &str),
+    files: &PrivateDir,
+    steer: super::Steer,
+    handover: &Handover,
+) -> Result<Option<Steering>> {
+    let id = uuid::Uuid::new_v4().to_string();
+    // 画像の場所はモデルにも伝わるので、ほかの依頼の画像で上書きしない名前にする。
+    let Ok(images) = write_images(files, &format!("steer-{id}"), &steer.images) else {
+        turn_down(steer, super::Taken::NotNow, handover);
+        return Ok(None);
+    };
+    let params = json!({
+        "threadId": thread_id,
+        "expectedTurnId": turn,
+        "clientUserMessageId": id,
+        "input": turn_input(&steer.prompt, &images),
+    });
+    handover.passed_written();
+    let rpc = io.start_request("turn/steer", params).await?;
+    Ok(Some(Steering {
+        rpc: json!(rpc),
+        accepted: false,
+        written: super::Written {
+            id,
+            answer: Some(steer.answer),
+        },
+    }))
 }
 
 /// 会話に入った人の発言の項目なら、こちらで付けた ID（付けていない・知らない CLI なら空）。
@@ -751,6 +829,7 @@ impl Turn<'_, '_> {
             handover,
             mut gate,
             steers,
+            files,
         } = self;
         let fail = |error: anyhow::Error, started: bool| Failure { error, started };
         let own_id = uuid::Uuid::new_v4().to_string();
@@ -770,6 +849,7 @@ impl Turn<'_, '_> {
         // 確かめられない。
         let mut echoes: Option<bool> = None;
         let mut steering: Option<Steering> = None;
+        let mut check = ImageCheck::default();
         loop {
             if interrupted
                 && !interrupt_sent
@@ -796,32 +876,40 @@ impl Turn<'_, '_> {
                     }
                     continue;
                 }
-                steer = super::next_steer(steers), if steering.is_none() => {
+                steer = super::next_steer(steers), if steering.is_none() && check.held.is_none() => {
                     let refused = match turn_id.as_deref() {
                         _ if echoes == Some(false) => super::Taken::Unsupported,
                         Some(turn) if echoes.is_some() && !interrupted => {
-                            let id = uuid::Uuid::new_v4().to_string();
-                            let params = json!({
-                                "threadId": thread_id,
-                                "expectedTurnId": turn,
-                                "clientUserMessageId": id,
-                                "input": [{"type": "text", "text": steer.prompt}],
-                            });
-                            handover.passed_written();
-                            let rpc = io
-                                .start_request("turn/steer", params)
-                                .await
-                                .map_err(|error| fail(error, stream.started))?;
-                            steering = Some(Steering {
-                                rpc: json!(rpc),
-                                accepted: false,
-                                written: super::Written { id, answer: Some(steer.answer) },
-                            });
+                            if steer.images.is_empty() || check.reads == Some(true) {
+                                steering = pass_steer(io, (thread_id, turn), files, steer, handover)
+                                    .await
+                                    .map_err(|error| fail(error, stream.started))?;
+                            } else if check.reads == Some(false) {
+                                turn_down(steer, super::Taken::NoImages, handover);
+                            } else if check.rpc.is_some() {
+                                // もう聞いたが答えが無い。同じ作業の中では待ち直さない。
+                                turn_down(steer, super::Taken::Later, handover);
+                            } else {
+                                let params = json!({"includeHidden": true, "limit": MODEL_LIST_LIMIT});
+                                let rpc = io
+                                    .start_request("model/list", params)
+                                    .await
+                                    .map_err(|error| fail(error, stream.started))?;
+                                check.rpc = Some(json!(rpc));
+                                let until = tokio::time::Instant::now() + super::IMAGE_CHECK_WAIT;
+                                check.held = Some((steer, until));
+                            }
                             continue;
                         }
                         _ => super::Taken::NotNow,
                     };
                     let _ = steer.answer.send(refused);
+                    continue;
+                }
+                () = check.expired() => {
+                    if let Some((steer, _)) = check.held.take() {
+                        turn_down(steer, super::Taken::Later, handover);
+                    }
                     continue;
                 }
                 next = async {
@@ -888,6 +976,25 @@ impl Turn<'_, '_> {
                         // app-server が依頼を受け付けた。
                         handover.taken();
                         turn_id = message["result"]["turn"]["id"].as_str().map(str::to_owned);
+                    } else if check.rpc.as_ref() == Some(id) {
+                        check.reads = reads_images(&message, model);
+                        if let Some((steer, _)) = check.held.take() {
+                            match (check.reads, turn_id.as_deref()) {
+                                _ if interrupted => {
+                                    turn_down(steer, super::Taken::NotNow, handover);
+                                }
+                                (Some(true), Some(turn)) => {
+                                    steering =
+                                        pass_steer(io, (thread_id, turn), files, steer, handover)
+                                            .await
+                                            .map_err(|error| fail(error, stream.started))?;
+                                }
+                                (Some(false), _) => {
+                                    turn_down(steer, super::Taken::NoImages, handover);
+                                }
+                                _ => turn_down(steer, super::Taken::Later, handover),
+                            }
+                        }
                     } else if let Some(mut sent) = steering.take_if(|sent| sent.rpc == *id) {
                         // ターンが先に終わっていた（足せないターンだった）なら、入っていない。
                         if message.get("error").is_some() {
@@ -1137,7 +1244,7 @@ pub(super) async fn run(connection: &Connection, model: &str, run: OwnLoop<'_>) 
         if let Some(aside) = process.note.take() {
             let _ = tx.send(UiEvent::Aside(aside));
         }
-        let image_paths = write_images(&process.files, images)?;
+        let image_paths = write_images(&process.files, "image", images)?;
         // 手でオンラインにして新しく始めた空の会話なら、これまでの記録を添える。
         let first = compose(handover, &history[..earlier], &prompt, !process.blank);
         let thread = process.thread_id.clone().unwrap_or_default();
@@ -1146,6 +1253,7 @@ pub(super) async fn run(connection: &Connection, model: &str, run: OwnLoop<'_>) 
             .then(|| Gate::new(requests.clone(), workspace));
         let turn = Turn {
             io: &mut process.io,
+            files: &process.files,
             thread_id: &thread,
             label,
             model,
@@ -1185,7 +1293,7 @@ pub(super) async fn run(connection: &Connection, model: &str, run: OwnLoop<'_>) 
     )
     .await?;
     let files = PrivateDir::create()?;
-    let image_paths = write_images(&files, images)?;
+    let image_paths = write_images(&files, "image", images)?;
     let settings = ThreadSettings {
         workspace,
         model,
@@ -1264,6 +1372,7 @@ pub(super) async fn run(connection: &Connection, model: &str, run: OwnLoop<'_>) 
         let mut gate = builtin.then(|| Gate::new(requests.clone(), workspace));
         let turn = Turn {
             io: &mut io,
+            files: &files,
             thread_id: &thread,
             label,
             model,

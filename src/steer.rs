@@ -81,9 +81,18 @@ pub(crate) fn place(
         })
 }
 
-/// 始めるときの処理（スキル・MCP の prompt と resource・画像の読み込み・アップデートの待ち）が不要な依頼か。
-fn plain(delivery: &Delivery) -> bool {
-    delivery.images.is_empty()
+/// 中身をモデルに見せる画像の、置き場での名前。ほかのファイルは、場所が依頼の文に入っています。
+pub(crate) fn shown_images(delivery: &Delivery) -> impl Iterator<Item = &String> {
+    delivery
+        .images
+        .iter()
+        .filter(|name| !crate::post_file::is_file(name))
+}
+
+/// 始めるときの処理（スキル・MCP の prompt と resource・アップデートの待ち）が不要な依頼か。`images` は、画像を添えた依頼も
+/// 途中で届けられる接続とモデルか。
+fn plain(delivery: &Delivery, images: bool) -> bool {
+    (images || shown_images(delivery).next().is_none())
         && delivery.skill.is_none()
         && delivery.mcp_prompt.is_none()
         && delivery.mcp_resources.is_empty()
@@ -92,7 +101,7 @@ fn plain(delivery: &Delivery) -> bool {
         && delivery.typed().is_none_or(|typed| typed.leaving.is_none())
 }
 
-fn fit(work: &Place, at: Option<&Place>, writer: Writer, delivery: &Delivery) -> Fit {
+fn fit(work: &Place, at: Option<&Place>, writer: Writer, delivery: &Delivery, images: bool) -> Fit {
     if writer == Writer::Notice {
         return Fit::Notice;
     }
@@ -100,17 +109,19 @@ fn fit(work: &Place, at: Option<&Place>, writer: Writer, delivery: &Delivery) ->
     let here = at == Some(work) || at == Some(&Place::Conversation);
     match (here, writer) {
         (false, _) => Fit::Elsewhere,
-        (true, Writer::User) if plain(delivery) => Fit::Steers,
+        (true, Writer::User) if plain(delivery, images) => Fit::Steers,
         (true, _) => Fit::Blocks,
     }
 }
 
-/// 場所が `work` の作業に、次の切れ目で届ける依頼の位置。同じ場所の依頼は追い越しません。
+/// 場所が `work` の作業に、次の切れ目で届ける依頼の位置。同じ場所の依頼は追い越しません。`images` は、画像を添えた依頼も
+/// 途中で届けられる接続とモデルか。
 pub(crate) fn pick<'a>(
     work: &Place,
     waiting: impl IntoIterator<Item = &'a Delivery>,
     writer: impl Fn(&Delivery) -> Writer,
     root_of: impl Fn(&str, &str) -> Option<String>,
+    images: bool,
 ) -> Option<usize> {
     let mut found = None;
     let mut blocked = false;
@@ -120,7 +131,7 @@ pub(crate) fn pick<'a>(
             return None;
         }
         let at = place(delivery, &root_of);
-        match fit(work, at.as_ref(), writer(delivery), delivery) {
+        match fit(work, at.as_ref(), writer(delivery), delivery, images) {
             Fit::Notice => return None,
             Fit::Blocks => blocked = true,
             Fit::Steers if !blocked && found.is_none() => found = Some(position),
@@ -142,9 +153,13 @@ pub(crate) struct Handing {
 pub(crate) struct Order {
     /// モデルに渡す文と、入っている投稿。案内（[`message`]）は、接続に必要なら付いている。
     pub request: Undelivered,
+    /// 添えた画像。文と必ず一緒に渡す。
+    pub images: Vec<crate::attachment::Image>,
     /// 判定に見せる人の文。
     pub added: Added,
-    /// 会話に出す文。
+    /// 1 対 1 の依頼に添えたファイル（置き場での名前）。届いてすぐ読めるよう、渡す前から見せてよい物にする。
+    pub files: Vec<String>,
+    /// 圧縮のあとの再開の文に残す文（添えた物の案内つき）。判定には見せない。
     pub text: String,
 }
 
@@ -158,8 +173,9 @@ pub(crate) enum News {
     Returned { refused: bool },
     /// 渡した依頼が届いたか分からない。
     Unknown,
-    /// 渡した依頼は、足すとコンテキストに収まらない。会話が圧縮されるまでは選ばない。
-    TooLong,
+    /// 渡した依頼は、今の作業には届けられない（足すとコンテキストに収まらない・モデルが画像を読めない）。会話が圧縮される
+    /// までは選ばない。ほかの依頼は、この依頼が無くなれば届けられる。
+    Later,
 }
 
 /// 途中で届ける依頼が待っているかの印。画面が毎フレーム合わせ、Runtime は立っているときだけ画面に聞きます。
@@ -256,7 +272,27 @@ pub(crate) mod tests {
                 Writer::User
             }
         };
-        pick(work, waiting, writer, root_of)
+        pick(work, waiting, writer, root_of, true)
+    }
+
+    #[test]
+    fn 画像つきの依頼は_画像を渡せない接続とモデルでだけ作業の後に回し_ほかのファイルは止めない() {
+        let with = |name: &str| Delivery {
+            images: vec![name.to_owned()],
+            ..typed("見て")
+        };
+        let file = "chat-1~a.pdf".to_owned();
+        for (name, images, found) in [
+            ("a.png", true, Some(0)),
+            // 文だけを先に届けず、後ろの依頼も追い越さない。
+            ("a.png", false, None),
+            (file.as_str(), false, Some(0)),
+        ] {
+            let waiting = [with(name), typed("次")];
+            let place = Place::Conversation;
+            let picked = pick(&place, &waiting, |_| Writer::User, root_of, images);
+            assert_eq!(picked, found, "{name} {images}");
+        }
     }
 
     #[test]
@@ -308,7 +344,6 @@ pub(crate) mod tests {
             }
         }
         for delivery in [
-            with(|d| d.images = vec!["a.png".to_owned()]),
             with(|d| d.after_update = true),
             with(|d| d.text = "/review".to_owned()),
             with(|d| d.skill = Some(crate::skills::Invoked::new("review".to_owned(), None))),

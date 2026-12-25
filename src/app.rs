@@ -1304,8 +1304,9 @@ struct Agent {
     steer_place: Option<crate::steer::Place>,
     /// いまの作業を動かしている接続（ID と種類）とモデル。作業中に設定を変えても、動いている作業には効かない。
     steer_on: Option<(String, ProviderKind, String)>,
-    /// いまの作業では足すと収まらなかった依頼。会話が圧縮されるまで途中では届けない（切れ目ごとに渡しては戻さない）。
-    steer_too_long: Option<Delivery>,
+    /// いまの作業では途中で渡せなかった依頼（足すと収まらない・画像を読み込めない・モデルが画像を読めない）。会話が圧縮されるまで途中では届けない
+    /// （切れ目ごとに渡しては戻さない）。
+    steer_later: Option<Delivery>,
     /// 途中で届ける依頼が待っているか（動いている Runtime と分け合う）。
     steer_waiting: crate::steer::Waiting,
     /// メンションで始めた依頼で、まだ投稿していない場所（チャンネルの ID と、メンションした投稿の ID）。
@@ -1369,7 +1370,7 @@ fn answers_without_conversation(event: &UiEvent) -> bool {
             | UiEvent::Steer(
                 crate::steer::News::Next(_)
                     | crate::steer::News::Returned { .. }
-                    | crate::steer::News::TooLong
+                    | crate::steer::News::Later
             )
             | UiEvent::Change(_)
             | UiEvent::Read(_)
@@ -1536,7 +1537,7 @@ impl Agent {
             unsure: Vec::new(),
             steer_place: None,
             steer_on: None,
-            steer_too_long: None,
+            steer_later: None,
             steer_waiting: Default::default(),
             waiting_post: None,
             replies_as_post: false,
@@ -2232,7 +2233,7 @@ impl Agent {
             UiEvent::Compact(event) => {
                 self.compacting = matches!(event, compact::Event::Started(_));
                 if matches!(event, compact::Event::Resumed { .. }) {
-                    self.steer_too_long = None;
+                    self.steer_later = None;
                 }
                 let (text, kind) = match event {
                     compact::Event::Started(compact::Trigger::Manual) => {
@@ -13827,6 +13828,12 @@ impl TanacodeApp {
                         }
                     }
                 } else if !resumes_skill {
+                    if matches!(task, Task::User(_)) {
+                        let missing = delivery.images.iter().filter(|name| {
+                            !crate::post_file::is_file(name) && !names.contains(name)
+                        });
+                        lost.extend(missing.cloned());
+                    }
                     self.agents[index].reading_images = names;
                 }
                 images
@@ -15755,7 +15762,7 @@ impl TanacodeApp {
         agent.origin_bundle.clear();
         agent.steer_place = steer_place;
         agent.steer_on = Some((connection.id.clone(), kind, model.clone()));
-        agent.steer_too_long = None;
+        agent.steer_later = None;
         agent.limit_resume = None;
         agent.run_started = Some(now);
         agent.run_id = store::new_id();

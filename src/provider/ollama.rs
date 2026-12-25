@@ -26,15 +26,51 @@ pub(super) async fn list_models() -> Result<Vec<String>> {
 
 /// モデルのコンテキストの大きさ（`/api/show` の `model_info` の `<アーキテクチャ>.context_length`）。
 pub(super) async fn context_length(model: &str) -> Result<Option<usize>> {
+    Ok(context_length_of(&show(model).await?))
+}
+
+/// 画像を読めるモデルか。答えが無ければ `None`。
+pub(super) async fn reads_images(model: &str) -> Option<bool> {
+    let show = tokio::time::timeout(super::IMAGE_CHECK_WAIT, show(model)).await;
+    show.ok()?.ok().map(|show| !lacks_vision(&show))
+}
+
+/// Ollama のふりをするサーバーの URL（モデルの名前ごと）。
+#[cfg(test)]
+pub(super) static FAKES: std::sync::Mutex<Vec<(String, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// `/api/show` を聞く先。
+fn show_url(_model: &str) -> String {
+    #[cfg(test)]
+    if let Some((_, url)) = FAKES
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(model, _)| model == _model)
+    {
+        return format!("{url}/api/show");
+    }
+    format!("{OLLAMA_URL}/api/show")
+}
+
+/// `/api/show` の `capabilities` に、画像（`vision`）が無いか。
+fn lacks_vision(show: &Value) -> bool {
+    show["capabilities"]
+        .as_array()
+        .is_some_and(|known| known.iter().all(|name| name != "vision"))
+}
+
+/// モデルの説明（`/api/show`）。
+async fn show(model: &str) -> Result<Value> {
     let response = http::client()?
-        .post(format!("{OLLAMA_URL}/api/show"))
+        .post(show_url(model))
         .json(&json!({"model": model}))
         .timeout(http::LOOKUP_TIMEOUT)
         .send()
         .await
         .map_err(http::failed)?;
-    let body: Value = ensure_success(response).await?.json().await?;
-    Ok(context_length_of(&body))
+    Ok(ensure_success(response).await?.json().await?)
 }
 
 fn context_length_of(show: &Value) -> Option<usize> {
@@ -61,7 +97,7 @@ pub(super) async fn stream(
     (model, effort, num_ctx): (&str, Option<&str>, Option<usize>),
     system: &str,
     history: &[Message],
-    images: crate::attachment::RequestImages<'_>,
+    images: &crate::attachment::RequestImages,
     tools: &[Value],
     (tx, handover): (&UiSender, &Handover),
 ) -> Result<Turn> {
@@ -90,8 +126,10 @@ pub(super) async fn stream(
     }
     }
     // 1 つの `Message` が 1 つの発言になり、頭に system が付く。
-    let at = images.place(history, |upto| upto.len() + 1);
-    crate::attachment::attach_ollama(&mut messages, at, images.images);
+    let placed = images.placed(history, |upto| upto.len() + 1);
+    for (at, images) in placed {
+        crate::attachment::attach_ollama(&mut messages, Some(at), images);
+    }
     let mut body = json!({"model":model,"messages":messages,"tools":tools,"stream":true});
     if let Some(effort) = effort {
         body["think"] = think(effort);
@@ -185,6 +223,17 @@ mod tests {
         assert_eq!(context_length_of(&show), Some(40_960));
         assert_eq!(context_length_of(&json!({"model_info":{}})), None);
         assert_eq!(context_length_of(&json!({})), None);
+    }
+
+    #[test]
+    fn 画像を読めないモデルは_capabilities_で見分け_無ければ読めるとみなす() {
+        assert!(lacks_vision(
+            &json!({"capabilities": ["completion", "tools"]})
+        ));
+        assert!(!lacks_vision(
+            &json!({"capabilities": ["completion", "vision"]})
+        ));
+        assert!(!lacks_vision(&json!({})));
     }
 
     #[test]

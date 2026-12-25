@@ -758,7 +758,7 @@ fn screenshots_steer() {
     shoot_with("steer-too-long", |app, _| {
         let coder = scene(app);
         hand_over(app, coder);
-        app.steer_news(coder, News::TooLong);
+        app.steer_news(coder, News::Later);
     });
     shoot_with("steer-arrived", |app, _| {
         let coder = scene(app);
@@ -770,6 +770,50 @@ fn screenshots_steer() {
         hand_over(app, coder);
         app.steer_news(coder, News::Unknown);
     });
+    // 画像とファイルを添えた依頼: 待っている・渡している・届いた・作業の後に回した。
+    let data = tempfile::tempdir().unwrap();
+    let with_files = |app: &mut TanacodeApp| {
+        let store = data.path().join(crate::post_image::DIR);
+        std::fs::create_dir_all(&store).unwrap();
+        let file = "draft-1~請求書の税率ごとの小計_2026年12月分_確認用.pdf";
+        std::fs::write(store.join(file), b"%PDF-1.7\n").unwrap();
+        let coder = scene(app);
+        app.agents[coder].inbox.clear();
+        app.post_images_dir = Some(store.clone());
+        let key = ComposerKey::Agent(app.agents[coder].key.clone());
+        let image = crate::attachment::Image {
+            name: "税率の画面.png".to_owned(),
+            media_type: "image/png",
+            data: sample_png(96, 96, 1),
+        };
+        let file = crate::post_file::Copying::stored(&store, file).unwrap();
+        let items = vec![Attachment::Image(image), Attachment::File(file)];
+        app.attachments.insert(key, items);
+        for text in [
+            "この画面と請求書に合わせて",
+            "終わったら README の説明も直して",
+        ] {
+            app.agents[coder].input = text.to_owned();
+            app.send(0.0);
+        }
+        coder
+    };
+    shoot_with("steer-files-waiting", |app, _| {
+        with_files(app);
+    });
+    for (name, news) in [
+        ("steer-files-handing", None),
+        ("steer-files-arrived", Some(News::Arrived)),
+        ("steer-files-later", Some(News::Later)),
+    ] {
+        shoot_with(name, |app, _| {
+            let coder = with_files(app);
+            hand_over(app, coder);
+            if let Some(news) = news {
+                app.steer_news(coder, news);
+            }
+        });
+    }
     shoot_with("steer-unsure-thread", |app, _| {
         let coder = scene(app);
         let root = post_id(app, "`src/tax.ts` を直しました");

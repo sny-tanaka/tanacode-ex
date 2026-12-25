@@ -519,6 +519,8 @@ pub(crate) struct Access {
     db: PathBuf,
     /// 見る人（委任した子は、親の分をそのまま使う）。
     agent: String,
+    /// 途中の依頼で渡したばかりで、まだ会話の記録に無いかもしれない添付（置き場での名前）。
+    handed: Vec<String>,
 }
 
 /// 指した先が、置き場から見てどこか。
@@ -539,7 +541,14 @@ impl Access {
             dir: dir.to_path_buf(),
             db: crate::db::path_in(dir.parent().unwrap_or(dir)),
             agent: agent.to_owned(),
+            handed: Vec::new(),
         }
+    }
+
+    /// 途中の依頼で渡した添付 `names` も、見られる物にします。
+    pub(crate) fn with_handed(mut self, names: Vec<String>) -> Self {
+        self.handed = names;
+        self
     }
 
     /// 指した先（シンボリックリンクを解いたパス）を見分けます。`walks` は、その下をたどって探すか（置き場より上から
@@ -573,8 +582,9 @@ impl Access {
         // 読めなければ、見られない側に倒す。
         match name {
             Some(name)
-                if crate::db::agent_sees_attachment(&self.db, &self.agent, name)
-                    .unwrap_or(false) =>
+                if self.handed.iter().any(|handed| handed == name)
+                    || crate::db::agent_sees_attachment(&self.db, &self.agent, name)
+                        .unwrap_or(false) =>
             {
                 Reach::Visible
             }

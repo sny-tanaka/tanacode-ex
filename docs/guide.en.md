@@ -200,6 +200,8 @@ Switch screens with the tabs at the bottom of the phone.
 
 In channels and threads you can post, reply, mention, attach images and files, and answer confirmation and question cards. Touch and hold a post to add a stamp, reply in a thread, quote it, copy it, save it for later or set a reminder; on your own posts you can also edit and delete. In a conversation with an agent, touch and hold a message or a reply to quote it, copy it or select text. Replies are shown with their headings, lists, tables and diagrams, and return to the original text while you select from them. Replies and posts that are not in Japanese can be translated into Japanese when the app is set to Japanese (translation runs on the Mac). Scroll up to load earlier messages.
 
+Tap an image to open it full screen. Pinch or double-tap to zoom, swipe sideways for the other images in the same post, and pull down to close. Images and PDFs opened in Files and mermaid diagrams zoom the same way.
+
 In the message box for an agent, type `/` for commands and `@` for files. The to-do progress and running tasks appear above the message box, where you can stop commands.
 
 Use the clock button in the message box to schedule a post or a message to an agent. Scheduled items are listed above the message box, where you can send them now, change the time or cancel them. A cancelled item goes back into the message box. The Mac must be running for it to be sent.

@@ -229,6 +229,127 @@ const Scenes = (() => {
       }
       return left;
     },
+    // 投稿の画像を全画面で開いて閉じる。後ろの画面と書きかけには触らない
+    async picture() {
+      const seen = {};
+      const images = ['1.png', '2.png'].map((name) => ({ path: `/x/${name}`, name, note: '', image: true }));
+      const post = (row, more = {}) => ({ kind: 'post', row, from: { key: 'a1', name: 'a1' }, time: 1, text: '', ...more });
+      const room = (...more) => talk('channel:c1', { kind: 'channel', channel: 'c1', items: [post('p1', { files: images }), ...more] });
+      const viewer = () => Page.find('.viewer');
+      const opens = () => Page.sockets.flatMap((one) => one.sent).filter(({ type }) => type === 'open').map(({ agent, panel }) => [agent, panel]);
+      const look = () => [Boolean(viewer()), window.location.hash, Boolean(window.history.state.viewer), Page.find('.request') && Page.find('.request').value];
+      const image = () => viewer().querySelectorAll('.viewer-pane').find((pane) => pane.getAttribute('aria-hidden') === 'false').querySelector('.viewer-image');
+      // 前の画面がある所から始める（戻りすぎたら気づけるように）
+      await start('');
+      await move('#a=channel:c1');
+      await room();
+      await Page.type(Page.find('.request'), '書きかけ');
+      const composer = Page.find('.request');
+      const before = opens().length;
+
+      await press(Page.all('.picture')[0]);
+      const first = Page.calls('read_file');
+      await Page.reply(first[0], { kind: 'image', mime: 'image/png', data: 'AAAA', size: 3 });
+      seen.opened = [...look(), first.map(({ path }) => path), viewer().querySelector('.viewer-count').textContent, image().src];
+      // 開いている間は会話が見えないと知らせる（プッシュ通知が届く）
+      seen.covered = opens().slice(before);
+      seen.waits = [!viewer().querySelector('.awaiting').hidden];
+      // 会話が変わっても閉じず、確認が来たら帯を出す
+      await room(post('p2', { card: { ...PERMISSION, state: 'permission' } }));
+      seen.waits.push(!viewer().querySelector('.awaiting').hidden, Boolean(viewer()));
+      // × を続けて 2 回押しても、戻るのは 1 つだけ
+      const close = viewer().querySelectorAll('.icon-button')[0];
+      close.click();
+      close.click();
+      await Page.advance(50);
+      seen.closed = [...look(), Page.find('.request') === composer, opens().slice(before + 1)];
+
+      // ブラウザの戻る操作
+      await press(Page.all('.picture')[1]);
+      seen.again = [look()[0], viewer().querySelector('.viewer-count').textContent];
+      window.history.back();
+      await Page.advance(50);
+      seen.back = [...look(), Page.find('.request') === composer];
+
+      // ブラウザが先にダイアログを閉じたときも、履歴を戻す
+      await press(Page.all('.picture')[0]);
+      viewer().close();
+      await Page.advance(50);
+      seen.dismissed = look();
+
+      // 帯を押すと、会話に戻る
+      await press(Page.all('.picture')[0]);
+      await press(viewer().querySelector('.awaiting'));
+      await Page.advance(50);
+      seen.band = look();
+
+      // 開いたまま通知から別の会話へ移っても、戻ると元の会話に着く
+      await press(Page.all('.picture')[0]);
+      window.navigator.serviceWorker.dispatchEvent(new Event('message', { data: { type: 'tanacode-ex:open-agent', agent: 'a2' } }));
+      await Page.advance(500);
+      seen.moved = look();
+      window.history.back();
+      await Page.advance(50);
+      seen.home = look();
+      seen.asked = Page.asked.length;
+      return seen;
+    },
+    // ファイルの画面の画像と PDF。帯を押すと、ファイルの画面からも会話へ戻る
+    async picture_in_files() {
+      const seen = {};
+      const viewer = () => Page.find('.viewer');
+      await start('#a=a1&f=a.pdf');
+      await talk('a1');
+      await Page.reply(Page.calls('read_file')[0], { kind: 'pdf', size: 1 });
+      const page = (number) => ({ state: 'ready', page: number, pages: 3, data: `P${number}`, warning: false });
+      await Page.reply(Page.calls('pdf_page')[0], page(1));
+      await press(Page.find('.zoomable'));
+      const next = viewer().querySelectorAll('.icon-button')[2];
+      await press(next);
+      await Page.reply(Page.calls('pdf_page')[1], page(2));
+      seen.pages = [Page.calls('pdf_page').map((call) => [call.agent, call.page]), viewer().querySelector('.viewer-count').textContent];
+      window.history.back();
+      await Page.advance(50);
+      seen.left = [Boolean(viewer()), window.location.hash, Page.find('.pdf-bar').textContent, Page.calls('read_file').length];
+      await press(Page.find('.zoomable'));
+      await Page.tell({ type: 'list', data: { ...LIST, channels: [{ ...LIST.channels[0], agents: [{ key: 'a1', name: 'a1', title: '', waiting: true }] }] } });
+      await talk('a1', { permission: PERMISSION });
+      seen.band = !viewer().querySelector('.awaiting').hidden;
+      await press(viewer().querySelector('.awaiting'));
+      await Page.advance(500);
+      seen.talk = [Boolean(viewer()), window.location.hash, Boolean(card())];
+      return seen;
+    },
+    // 指の動き（大きさは 0 のページなので、どの操作とみなすかと、閉じるかだけを見る）
+    async picture_by_finger() {
+      const seen = [];
+      const images = ['1.png', '2.png'].map((name) => ({ path: `/x/${name}`, name, note: '', image: true }));
+      await start('#a=channel:c1');
+      await talk('channel:c1', { kind: 'channel', channel: 'c1', items: [{ kind: 'post', row: 'p1', from: { key: 'a1', name: 'a1' }, time: 1, text: '', files: images }] });
+      await press(Page.all('.picture')[0]);
+      const stage = Page.find('.viewer-stage');
+      const touch = async (type, x, y, wait = 10) => {
+        stage.dispatchEvent(new Event(type, { pointerId: 1, pointerType: 'touch', clientX: x, clientY: y }));
+        await Page.advance(wait);
+      };
+      const drag = async (x, y) => {
+        await touch('pointerdown', 0, 0);
+        for (const part of [0.3, 0.6, 1]) await touch('pointermove', x * part, y * part);
+        await touch('pointerup', x, y, 50);
+      };
+      const look = () => { const node = Page.find('.viewer'); return node ? [node.querySelector('.viewer-count').textContent, node.classList.contains('bare')] : null; };
+      await drag(-100, 0); seen.push(look());
+      await drag(-100, 0); seen.push(look());
+      await drag(100, 0); seen.push(look());
+      // 1 回のタップはバーを隠し、続けて 2 回なら隠さない
+      await touch('pointerdown', 0, 0); await touch('pointerup', 0, 0, 400); seen.push(look());
+      await touch('pointerdown', 0, 0); await touch('pointerup', 0, 0, 400); seen.push(look());
+      for (let i = 0; i < 2; i += 1) { await touch('pointerdown', 0, 0); await touch('pointerup', 0, 0, 60); }
+      await Page.advance(400); seen.push(look());
+      await drag(0, -100); seen.push(look());
+      await drag(0, 100); seen.push(look());
+      return seen;
+    },
     // 遅い回線で大きな一覧を受け取っている間は切らない
     async slow_download() {
       await start('#a=a1');

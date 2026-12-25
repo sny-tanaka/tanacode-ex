@@ -175,6 +175,9 @@ const Page = (() => {
       return copy;
     }
     setPointerCapture() {}
+    // ダイアログ
+    showModal() { this.open = true; }
+    close() { if (this.open) { this.open = false; addTimer(() => this.dispatchEvent(new Event('close')), 0, 0); } }
     scrollIntoView() {}
     animate() { return { finished: Promise.resolve(), cancel() {} }; }
   }
@@ -229,6 +232,16 @@ const Page = (() => {
   const history = {
     get state() { return entries[entries.length - 1].state; },
     pushState(state, _, url) { entries.push(enter(state, url)); },
+    // 1 つ戻る。ブラウザと同じく、少しあとで知らせる
+    back() {
+      addTimer(() => {
+        if (entries.length < 2) return;
+        entries.pop();
+        const now = entries[entries.length - 1];
+        location.hash = now.hash;
+        window.dispatchEvent(new Event('popstate', { state: now.state }));
+      }, 0, 0);
+    },
     replaceState(state, _, url) { entries[entries.length - 1] = url ? enter(state, url) : { state, hash: location.hash }; },
   };
   class WebSocket {

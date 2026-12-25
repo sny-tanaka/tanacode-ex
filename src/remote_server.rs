@@ -75,7 +75,7 @@ const LOGIN_CSS: &str = concat!(
     include_str!("../assets/remote/login.css"),
 );
 /// スマホの画面のスクリプト。頭に、画面に触らない部分（依頼を送る順・順番待ちから取り消す順の決まりと、上のバーの割り当て、長押しの
-/// 決まり、投稿の見せ方の決まり。テストで動かして確かめる）をつなぐ。
+/// 決まり、画像の拡大の計算、投稿の見せ方の決まり。テストで動かして確かめる）をつなぐ。
 const APP_JS: &str = concat!(
     include_str!("../assets/remote/place.js"),
     include_str!("../assets/remote/kept.js"),
@@ -86,6 +86,7 @@ const APP_JS: &str = concat!(
     include_str!("../assets/remote/queue.js"),
     include_str!("../assets/remote/bar.js"),
     include_str!("../assets/remote/press.js"),
+    include_str!("../assets/remote/zoom.js"),
     include_str!("../assets/remote/chat.js"),
     include_str!("../assets/remote/app.js")
 );
@@ -448,7 +449,10 @@ const APP_ICONS: [(&str, Icon); 65] = [
 const APP_ICON_SIZE: IconSize = IconSize::Medium;
 
 /// スマホの画面で、Mac の画面と同じ文をそのまま使う文言の鍵（ロケールの鍵のまま。画面のスクリプトでも同じ名前で引く）。
-const APP_SHARED_KEYS: [&str; 301] = [
+const APP_SHARED_KEYS: [&str; 304] = [
+    "image_viewer_title",
+    "image_previous",
+    "image_next",
     // エージェント定義の欄（Mac のダイアログと同じ文）
     "profile_icon",
     "avatar_template",
@@ -6534,7 +6538,7 @@ mod tests {
             json!([true, false, false, true, true, false, true])
         );
         // 会話とほかの画面を行き来したら、どちらを出しているかを知らせ直す
-        assert!(APP_JS.contains("else if (inPanel() !== sentPanel) sendOpen();"));
+        assert!(APP_JS.contains("else if (covered() !== sentPanel) sendOpen();"));
         assert!(APP_JS.contains("panel: sentPanel });"));
     }
 
@@ -7309,6 +7313,145 @@ mod tests {
         );
     }
 
+    /// 画像の拡大の計算（`zoom.js`）を動かし、式の値を JSON で返します。画面は 400×800、画像は 1600×800（画面では 400×200）です。
+    fn run_zoom(expression: &str) -> Value {
+        run_js(format!(
+            "{}
+             const image = {{ width: 1600, height: 800 }}; const view = {{ width: 400, height: 800 }};
+             const size = Zoom.fit(image, view); const limit = Zoom.most(image, size, 1);
+             const at = (s, x, y) => ({{ s, x, y }});
+             JSON.stringify({expression})",
+            include_str!("../assets/remote/zoom.js")
+        ))
+    }
+
+    #[test]
+    fn スマホの画像は画面に収め_小さい画像は引き伸ばさず_細かい画像ほど大きく拡大できる() {
+        assert_eq!(
+            run_zoom(
+                "[size, Zoom.fit({ width: 40, height: 30 }, view), limit,
+                  Zoom.most({ width: 8000, height: 4000 }, size, 2), Zoom.most(image, size, 3)]"
+            ),
+            json!([{ "width": 400, "height": 200 }, { "width": 40, "height": 30 }, 4, 10, 4])
+        );
+    }
+
+    #[test]
+    fn スマホの画像の拡大は_指の下の所を動かさず_上限と画面の端に収める() {
+        // 指の中心（100, 50）の下にあった所は、拡大しても指の中心（120, 40）に付いてくる
+        assert_eq!(
+            run_zoom(
+                "Zoom.pinched(at(1, 0, 0), { x: 100, y: 50, gap: 100 }, { x: 120, y: 40, gap: 200 }, limit)"
+            ),
+            json!({ "s": 2, "x": -80, "y": -60 })
+        );
+        // 縮めすぎと拡大しすぎは重くなり、離すと収まる。上限へ戻すときも、中心にした所は動かさない
+        assert_eq!(
+            run_zoom(
+                "[Zoom.pinched(at(1, 0, 0), { x: 0, y: 0, gap: 100 }, { x: 0, y: 0, gap: 50 }, limit).s > 0.5,
+                  Zoom.pinched(at(1, 0, 0), { x: 0, y: 0, gap: 100 }, { x: 0, y: 0, gap: 800 }, limit).s < 8,
+                  Zoom.settled(at(0.8, 9, 9), size, view, limit), Zoom.settled(at(8, -100, 0), size, view, limit, { x: 100, y: 0 })]"
+            ),
+            json!([true, true, { "s": 1, "x": 0, "y": 0 }, { "s": 4, "x": 0, "y": 0 }])
+        );
+        // ダブルタップは押した所を中心に拡大し、拡大中なら戻す。画面より低い画像は上下の真ん中のまま
+        assert_eq!(
+            run_zoom(
+                "[Zoom.doubled(Zoom.WHOLE, { x: 100, y: 50 }, size, view, limit), Zoom.doubled(Zoom.WHOLE, { x: 200, y: 0 }, size, view, limit),
+                  Zoom.doubled(at(1.2, 3, 0), { x: 0, y: 0 }, size, view, limit)]"
+            ),
+            json!([{ "s": 2.5, "x": -150, "y": 0 }, { "s": 2.5, "x": -300, "y": 0 }, { "s": 1, "x": 0, "y": 0 }])
+        );
+        // 動かせるのは画像がはみ出した分だけ。指で越えた分は重く、滑っても端で止まる
+        assert_eq!(
+            run_zoom(
+                "[Zoom.inside(at(2, 500, 500), size, view), Zoom.dragged(at(2, 0, 0), { x: 300, y: 0 }, size, view).x < 300,
+                  Zoom.glided(at(2, 0, 0), { x: -9, y: 0 }, size, view)]"
+            ),
+            json!([{ "s": 2, "x": 200, "y": 0 }, true, { "s": 2, "x": -200, "y": 0 }])
+        );
+    }
+
+    #[test]
+    fn スマホの画像の_1_本指の動きは_拡大中は移動_横は前後_下は閉じる() {
+        assert_eq!(
+            run_zoom(
+                "[[2, 0, 90], [1, 50, 20], [1, 20, 50], [1, 20, -50]].map(([s, x, y]) => Zoom.meaning(at(s, 0, 0), { x, y }))"
+            ),
+            json!(["pan", "turn", "drop", "none"])
+        );
+        // 動かした長さか速さで移る。前後が無い・途中で戻す向きに払った・少しだけ動かしたときは移らない
+        assert_eq!(
+            run_zoom(
+                "[[-120, 0], [120, 0], [-20, -1], [-60, 0], [-120, 1], [0, 0]].map(([x, speed]) => Zoom.turned(x, speed, 400, true, true))
+                    .concat(Zoom.turned(120, 0, 400, false, true), Zoom.turned(-120, 0, 400, true, false))"
+            ),
+            json!([1, -1, 1, 0, 0, 0, 0, 0])
+        );
+        assert_eq!(
+            run_zoom(
+                "[[250, 0], [30, 1], [30, 0], [250, -1], [-250, 1]].map(([y, speed]) => Zoom.dropped(y, speed, 800))"
+            ),
+            json!([true, true, false, false, false])
+        );
+    }
+
+    #[test]
+    fn スマホで画像を開いて閉じても_書きかけと会話は動かず_開いている間の確認待ちが分かる() {
+        let shut = json!([false, "#a=channel:c1", false, "書きかけ"]);
+        let with = |more: Value| {
+            let mut all = shut.as_array().unwrap().clone();
+            all.extend(more.as_array().unwrap().clone());
+            Value::Array(all)
+        };
+        assert_eq!(
+            run_scene("picture"),
+            json!({
+                "opened": [true, "#a=channel:c1", true, "書きかけ", ["/x/1.png"], "1 / 2", "data:image/png;base64,AAAA"],
+                "covered": [["channel:c1", true]],
+                "waits": [false, true, true],
+                "closed": with(json!([true, [["channel:c1", false]]])),
+                "again": [true, "2 / 2"],
+                "back": with(json!([true])),
+                "dismissed": shut,
+                "band": shut,
+                "moved": [false, "#a=a2", false, null],
+                "home": [false, "#a=channel:c1", false, null],
+                "asked": 0,
+            })
+        );
+    }
+
+    #[test]
+    fn スマホの_pdf_は全画面でもページを移れて_閉じたらそのページを出し_帯から会話へ戻れる() {
+        assert_eq!(
+            run_scene("picture_in_files"),
+            json!({
+                "pages": [[["a1", 1], ["a1", 2]], "2 / 3"],
+                "left": [false, "#a=a1&f=a.pdf", "2 / 3", 1],
+                "band": true,
+                "talk": [false, "#a=a1", true],
+            })
+        );
+    }
+
+    #[test]
+    fn スマホの画像は_横で前後へ移り_タップでバーを隠し_下へ引くと閉じる() {
+        assert_eq!(
+            run_scene("picture_by_finger"),
+            json!([
+                ["2 / 2", false],
+                ["2 / 2", false],
+                ["1 / 2", false],
+                ["1 / 2", true],
+                ["1 / 2", false],
+                ["1 / 2", false],
+                ["1 / 2", false],
+                null
+            ])
+        );
+    }
+
     /// 長押しの決まり（`press.js`）を動かし、式の値を JSON で返します。
     fn run_press(expression: &str) -> Value {
         run_js(format!(
@@ -7378,7 +7521,7 @@ mod tests {
         assert_eq!(APP_JS.matches("setPicking(false)").count(), 2);
         assert_eq!(APP_JS.matches("picking = true;").count(), 0);
         // 投稿の一部に見える画像・引用・返信のまとめの上でも、長押しでメニューを出す
-        assert!(APP_JS.contains("!pressed.matches('.picture, .quote-box, .replies')"));
+        assert!(APP_JS.contains("!pressed.matches('.picture, .zoomable, .quote-box, .replies')"));
         // タップのすぐ後の長押しを OS に任せるのは、選択を止めていない端末だけ
         assert!(APP_JS.contains("!byTouch.matches && Press.again("));
     }

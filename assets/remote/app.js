@@ -175,8 +175,10 @@
   // ファイルやターミナルなどの画面を開いている間に、その会話が人の回答を待っていることを知らせる帯。押すと会話へ戻る
   function drawAwaiting() {
     const row = list && agentsOf().find(({ agent }) => agent.key === opened());
-    const shown = inPanel() && Boolean(opened()) && Answer.awaited(row && row.agent, conversation);
+    const waiting = Boolean(opened()) && Answer.awaited(row && row.agent, conversation);
+    const shown = inPanel() && waiting;
     if ($('awaiting').hidden === shown) resizeTop(() => { $('awaiting').hidden = !shown; });
+    if (viewer) viewer.await(waiting);
   }
 
   let connecting = false;
@@ -349,10 +351,11 @@
   const opened = () => route().get('a');
   // depth: 出してほしい投稿の数（チャンネルなどの場所だけ。上へ送ると増やす）
   const depths = new Map();
-  // panel: 会話の代わりにファイルなどの画面を出しているか（その間は確認が見えないので、この端末にもプッシュ通知を送ってもらう）
+  // panel: 会話の代わりにファイルなどの画面や画像を出しているか（その間は確認が見えないので、この端末にもプッシュ通知を送ってもらう）
   let sentPanel = false;
+  const covered = () => inPanel() || Boolean(viewer);
   const sendOpen = () => {
-    sentPanel = inPanel();
+    sentPanel = covered();
     send({ type: 'open', agent: opened(), depth: depths.get(opened()) || 0, panel: sentPanel });
   };
   // 開いている物の種類。チャンネルなどの場所（投稿が並ぶ）と、集めた一覧（上から読む）
@@ -401,6 +404,9 @@
   let place = history.state && Number.isInteger(history.state.i) ? history.state.i : 0;
   if (!history.state || !Number.isInteger(history.state.i)) history.replaceState({ i: place, trail: [] }, '');
   // 開いて来た道（戻るボタンで戻る先。会話・場所を移るごとに、前にいた所の URL を足す。同じ会話の中の画面の行き来では変えない）
+  // 開いている画像（openViewer）と、今の履歴が画像のために増やした物か
+  let viewer = null;
+  let onViewer = Boolean(history.state.viewer);
   const trailNow = () => (history.state && Array.isArray(history.state.trail) ? history.state.trail : []);
   // stay: 履歴を増やさずに、今の URL を替える。way: 画面の動き（'forward' は開く、'back' は戻る、空なら動かさない）
   const go = (params, trail = null, stay = false, way = 'forward') => {
@@ -415,8 +421,12 @@
     const moved = (params.a || null) !== from.get('a');
     const next = trail || (moved ? [...trailNow(), from.has('a') ? `a=${encodeURIComponent(from.get('a'))}` : from.toString()].slice(-20) : trailNow());
     scrolls.set(location.hash.slice(1), window.scrollY);
-    if (!stay) place += 1;
-    history[stay ? 'replaceState' : 'pushState']({ i: place, trail: next }, '', hash ? `#${hash}` : location.pathname);
+    // 画像を開いたまま移るときは、画像のために増やした履歴を移る先に替える
+    const over = stay || onViewer;
+    if (viewer) viewer.remove();
+    onViewer = false;
+    if (!over) place += 1;
+    history[over ? 'replaceState' : 'pushState']({ i: place, trail: next }, '', hash ? `#${hash}` : location.pathname);
     routed();
   };
   // ---- 画面の動き ----
@@ -2476,6 +2486,13 @@
     }
     loadPictures();
   }, { rootMargin: '300px' });
+  async function fetchPicture(path) {
+    const data = await call('read_file', { path });
+    const url = data.kind === 'image' ? `data:${data.mime};base64,${data.data}` : '';
+    pictures.set(path, url);
+    if (pictures.size > IMAGES_KEPT) pictures.delete(pictures.keys().next().value);
+    return url;
+  }
   async function loadPictures() {
     if (loadingPicture) return;
     loadingPicture = true;
@@ -2484,9 +2501,7 @@
       if (!node.isConnected || !isPosts(opened())) continue;
       if (!pictures.has(path)) {
         try {
-          const data = await call('read_file', { path });
-          pictures.set(path, data.kind === 'image' ? `data:${data.mime};base64,${data.data}` : '');
-          if (pictures.size > IMAGES_KEPT) pictures.delete(pictures.keys().next().value);
+          await fetchPicture(path);
         } catch (error) {
           if (error.message === 'offline') { wantedPictures.unshift(node); break; }
           pictures.set(path, '');
@@ -2511,9 +2526,11 @@
     const images = files.filter((shown) => shown.image);
     if (images.length) {
       const row = el('div', 'pictures');
-      for (const shown of images) {
+      const items = images.map(({ path, name }) => ({ name, path, shown: () => pictures.get(path) || '', load: () => fetchPicture(path) }));
+      for (const [index, shown] of images.entries()) {
         shownNames.set(shown.path, shown.name);
-        const node = button('picture', undefined, () => go({ a: opened(), f: shown.path }));
+        // 出せない画像は、理由が出るファイルの画面で開く
+        const node = button('picture', undefined, () => (pictures.get(shown.path) === '' ? go({ a: opened(), f: shown.path }) : openViewer(items, index)));
         node.setAttribute('aria-label', M.image_open);
         node.dataset.path = shown.path;
         node.append(icon('image'));
@@ -4075,7 +4092,7 @@
     const already = !chosen.isCollapsed && shell.items.contains(chosen.anchorNode);
     // 投稿の一部に見える物（画像・引用・返信のまとめ）の上では、押せる物でも長押しでメニューを出す（離したときの押しは touchend が止める）
     const pressed = event.target.closest('button, a, input, summary');
-    const control = Boolean(pressed) && !pressed.matches('.picture, .quote-box, .replies');
+    const control = Boolean(pressed) && !pressed.matches('.picture, .zoomable, .quote-box, .replies');
     const at = { x: event.clientX, y: event.clientY };
     // ダブルタップで単語を選べるのは、OS の選択を止めていない端末だけ
     const again = !byTouch.matches && Press.again(lastTouch, at, performance.now());
@@ -4243,6 +4260,316 @@
     const name = window.prompt(M.thread_name_hint, entry.thread_name || '');
     if (name === null) return;
     postCall('thread_name', { agent: `channel:${key.split(':')[1]}`, post: entry.row, name });
+  }
+
+  // ---- 画像を全画面で見る ----
+  // 計算は zoom.js。開くと履歴を 1 つ増やし、戻ると閉じる（× と下へ引く操作も、戻るのと同じ道を通す）。
+  // item: { name, path: 保存するファイル（無ければ空）, shown(): 届いている画像の URL, load(): 届いていなければ頼む, failed, waiting }
+  const VIEWER_TAP_MS = 300;
+  function zoomable(image, open) {
+    const node = button('zoomable', undefined, open);
+    node.setAttribute('aria-label', [M.image_open, image.classList.contains('diagram') ? '' : image.alt].filter(Boolean).join(': '));
+    node.append(image);
+    return node;
+  }
+  function openViewer(items, first, closed = () => {}) {
+    if (viewer) return;
+    const node = el('dialog', 'viewer');
+    const bar = el('div', 'viewer-bar');
+    const stage = el('div', 'viewer-stage');
+    const count = el('span', 'viewer-count');
+    const keep = el('div', 'viewer-keep');
+    const waits = button('awaiting', undefined, (event) => {
+      markTap(event);
+      if (inPanel()) go({ a: opened() }, null, false, '');
+      else leave();
+    });
+    waits.append(icon('warning'), el('span', '', M.waiting), icon('chevron'));
+    waits.hidden = true;
+    const round = (name, label, run) => {
+      const made = button('icon-button', undefined, run);
+      made.append(icon(name));
+      made.setAttribute('aria-label', label);
+      return made;
+    };
+    const before = round('back', M.image_previous, () => show(index - 1));
+    const after = round('forward', M.image_next, () => show(index + 1));
+    const pager = el('div', 'viewer-pager');
+    pager.hidden = items.length < 2;
+    pager.append(before, count, after);
+    bar.append(round('close', M.close, () => leave()), pager, keep);
+    const head = el('div', 'viewer-head');
+    head.append(bar, waits);
+    node.append(stage, head);
+
+    let index = first;
+    let at = Zoom.WHOLE;
+    let leaving = false;
+    // 出している画像と、その前後（番号ごと。{ box, image }）
+    const panes = new Map();
+    const viewSize = () => ({ width: stage.clientWidth, height: stage.clientHeight });
+    const naturalSize = () => {
+      const pane = panes.get(index);
+      return pane && pane.image && pane.image.naturalWidth ? { width: pane.image.naturalWidth, height: pane.image.naturalHeight } : null;
+    };
+    // 計算に使う大きさ。画像がまだ無ければ null
+    const sizes = () => {
+      const image = naturalSize();
+      const view = viewSize();
+      if (!image || !view.width || !view.height) return null;
+      const size = Zoom.fit(image, view);
+      return { size, view, limit: Zoom.most(image, size, window.devicePixelRatio || 1) };
+    };
+    const pose = (number, image) => {
+      const view = viewSize();
+      const { s, x, y } = number === index ? at : Zoom.WHOLE;
+      image.style.transform = `translate(-50%, -50%) translate(${x}px, ${y}px) scale(${s})`;
+      if (image.naturalWidth && view.width) image.style.width = `${Zoom.fit({ width: image.naturalWidth, height: image.naturalHeight }, view).width}px`;
+    };
+    // 画像と前後の並びを置く。shift: 指で動かしている分、smooth: 動かして見せるか
+    const lay = (smooth, shift = { x: 0, y: 0 }) => {
+      const view = viewSize();
+      for (const [number, { box, image }] of panes) {
+        const near = number === index;
+        box.classList.toggle('moving', smooth);
+        box.style.transform = `translate3d(calc(${(number - index) * 100}% + ${(number - index) * 16 + shift.x}px), ${near ? shift.y : 0}px, 0)`;
+        if (!image) continue;
+        image.classList.toggle('moving', smooth);
+        pose(number, image);
+      }
+      node.style.setProperty('--shade', String(shift.y > 0 && view.height ? Math.max(0.4, 1 - shift.y / view.height) : 1));
+    };
+    const fill = (number, url) => {
+      const pane = panes.get(number);
+      if (!pane) return;
+      const image = el('img', 'viewer-image');
+      image.alt = items[number].name;
+      image.draggable = false;
+      image.addEventListener('load', () => pose(number, image));
+      image.addEventListener('error', () => { if (panes.get(number) === pane) say(number, M.post_image_missing); });
+      image.src = url;
+      pose(number, image);
+      pane.image = image;
+      pane.box.replaceChildren(image);
+    };
+    const say = (number, text) => {
+      const pane = panes.get(number);
+      if (!pane) return;
+      pane.image = null;
+      pane.box.replaceChildren(el('p', 'viewer-note', text));
+    };
+    // 今の画像と前後を用意する。前後は、もう届いている物だけ出す
+    const prepare = () => {
+      for (const [number, { box }] of [...panes]) {
+        if (Math.abs(number - index) <= 1) continue;
+        box.remove();
+        panes.delete(number);
+      }
+      for (const number of [index - 1, index, index + 1]) {
+        const item = items[number];
+        if (!item) continue;
+        if (!panes.has(number)) {
+          const box = el('div', 'viewer-pane');
+          panes.set(number, { box, image: null, asked: false });
+          stage.append(box);
+        }
+        const pane = panes.get(number);
+        pane.box.setAttribute('aria-hidden', String(number !== index));
+        if (!pane.image && item.shown()) fill(number, item.shown());
+        else if (!pane.image && number === index && !pane.asked) ask(number, pane);
+      }
+    };
+    const ask = async (number, pane) => {
+      pane.asked = true;
+      if (items[number].waiting) say(number, items[number].waiting);
+      else pane.box.replaceChildren(icon('image'));
+      try {
+        const url = await items[number].load();
+        if (url) fill(number, url);
+        else say(number, items[number].failed || M.post_image_missing);
+      } catch (error) {
+        // 前後へ移って戻れば、もう一度頼む
+        pane.asked = false;
+        say(number, items[number].waiting ? pdfFailure(error) : failure(error));
+      }
+    };
+    const show = (next, smooth = true) => {
+      if (!items[next] || leaving) return;
+      index = next;
+      at = Zoom.WHOLE;
+      const { name, path } = items[index];
+      const title = M.image_viewer_title.replace('{i}', index + 1).replace('{n}', items.length);
+      node.setAttribute('aria-label', items.length > 1 ? `${title} ${name}` : name);
+      count.textContent = `${index + 1} / ${items.length}`;
+      before.disabled = index === 0;
+      after.disabled = index === items.length - 1;
+      if (keep.dataset.path !== path) {
+        keep.dataset.path = path;
+        keep.replaceChildren(...(path ? [downloadButton(path)] : []));
+      }
+      prepare();
+      lay(smooth);
+    };
+    const zoom = (next) => { at = next; lay(true); };
+
+    // 閉じる。履歴を戻すと popstate が片付ける（続けて押しても 1 つだけ戻る）
+    const leave = () => {
+      if (leaving) return;
+      leaving = true;
+      history.back();
+    };
+
+    // ---- 指の操作 ----
+    const fingers = new Map();
+    // 今の動き: { from: 始めの指の所, at: 始めの倍率と位置, means, moved, began, trail: 最近の指の所 }
+    let act = null;
+    let tapped = null;
+    let tapTimer = null;
+    const pointOf = (event) => {
+      const box = stage.getBoundingClientRect();
+      return { x: event.clientX - box.left - box.width / 2, y: event.clientY - box.top - box.height / 2 };
+    };
+    const grip = () => {
+      const [one, two = one] = [...fingers.values()];
+      return { x: (one.x + two.x) / 2, y: (one.y + two.y) / 2, gap: Math.hypot(one.x - two.x, one.y - two.y) };
+    };
+    // 指の数が変わるたびに、そこから測り直す
+    const begin = (now, moved) => {
+      const from = grip();
+      act = { from, at, means: fingers.size > 1 ? 'pinch' : '', moved, began: now, trail: [{ ...from, now }] };
+    };
+    const speedOf = (trail, now) => {
+      const [old] = trail;
+      const last = trail[trail.length - 1];
+      const time = now - old.now;
+      return time > 0 ? { x: (last.x - old.x) / time, y: (last.y - old.y) / time } : { x: 0, y: 0 };
+    };
+    stage.addEventListener('pointerdown', (event) => {
+      if (leaving || fingers.size > 1 || (event.pointerType === 'mouse' && event.button !== 0)) return;
+      stage.setPointerCapture(event.pointerId);
+      fingers.set(event.pointerId, pointOf(event));
+      // 横や下へ動かしている途中で 2 本目が触れたら、動かした分は戻す
+      begin(event.timeStamp, fingers.size > 1);
+    });
+    stage.addEventListener('pointermove', (event) => {
+      if (!fingers.has(event.pointerId) || !act) return;
+      fingers.set(event.pointerId, pointOf(event));
+      const to = grip();
+      const move = { x: to.x - act.from.x, y: to.y - act.from.y };
+      if (!act.moved && !Press.moved(act.from, to)) return;
+      act.moved = true;
+      act.trail = [...act.trail.filter(({ now }) => event.timeStamp - now < 100), { ...to, now: event.timeStamp }];
+      if (!act.means) act.means = Zoom.meaning(act.at, move);
+      const now = sizes();
+      if (act.means === 'pinch' && now) {
+        at = Zoom.pinched(act.at, act.from, to, now.limit);
+        lay(false);
+      } else if (act.means === 'pan' && now) {
+        at = Zoom.dragged(act.at, move, now.size, now.view);
+        lay(false);
+      } else if (act.means === 'turn') {
+        lay(false, { x: Zoom.turning(move.x, index > 0, index < items.length - 1), y: 0 });
+      } else if (act.means === 'drop') {
+        lay(false, { x: move.x, y: Math.max(0, move.y) });
+      }
+    });
+    const lift = (event, cancelled) => {
+      if (!fingers.has(event.pointerId)) return;
+      const to = grip();
+      fingers.delete(event.pointerId);
+      const done = act;
+      act = null;
+      if (leaving || !done) return;
+      const now = sizes();
+      if (fingers.size) {
+        // 1 本を離しても、残りの指で動かし続けられる
+        begin(event.timeStamp, true);
+        if (at.s <= 1) act.means = 'none';
+        return;
+      }
+      if (!done.moved) {
+        if (cancelled || event.timeStamp - done.began >= Press.HOLD_MS) return;
+        tap(to, event.timeStamp);
+        return;
+      }
+      const move = { x: to.x - done.from.x, y: to.y - done.from.y };
+      const speed = cancelled ? { x: 0, y: 0 } : speedOf(done.trail, event.timeStamp);
+      const { width, height } = viewSize();
+      if (done.means === 'turn' && !cancelled) {
+        const way = Zoom.turned(move.x, speed.x, width, index > 0, index < items.length - 1);
+        if (way) { show(index + way); return; }
+      }
+      if (done.means === 'drop' && !cancelled && Zoom.dropped(move.y, speed.y, height)) {
+        lay(true, { x: move.x, y: height });
+        leave();
+        return;
+      }
+      if (!now) at = Zoom.WHOLE;
+      else if (done.means === 'pan') at = Zoom.settled(Zoom.glided(at, speed, now.size, now.view), now.size, now.view, now.limit);
+      else at = Zoom.settled(at, now.size, now.view, now.limit, to);
+      lay(true);
+    };
+    stage.addEventListener('pointerup', (event) => lift(event, false));
+    stage.addEventListener('pointercancel', (event) => lift(event, true));
+    // iOS がページ全体を拡大しないようにする（拡大はこちらで行う）
+    for (const name of ['gesturestart', 'gesturechange']) node.addEventListener(name, (event) => event.preventDefault());
+    // 1 回のタップはバーの出し入れ、続けて 2 回は拡大
+    const tap = (point, now) => {
+      clearTimeout(tapTimer);
+      if (Press.again(tapped, point, now)) {
+        tapped = null;
+        const known = sizes();
+        if (known) zoom(Zoom.doubled(at, point, known.size, known.view, known.limit));
+        return;
+      }
+      tapped = { ...point, at: now };
+      tapTimer = setTimeout(() => node.classList.toggle('bare', waits.hidden && !node.classList.contains('bare')), VIEWER_TAP_MS);
+    };
+    node.addEventListener('keydown', (event) => {
+      if (event.key === 'ArrowLeft') show(index - 1);
+      else if (event.key === 'ArrowRight') show(index + 1);
+      else if (event.key === '+' || event.key === '-') {
+        const known = sizes();
+        if (known) zoom(event.key === '-' ? Zoom.WHOLE : Zoom.doubled(Zoom.WHOLE, Zoom.WHOLE, known.size, known.view, known.limit));
+      } else return;
+      event.preventDefault();
+    });
+    // Esc や Android の戻る操作は、ブラウザが先にダイアログを閉じることがある
+    node.addEventListener('cancel', (event) => { event.preventDefault(); leave(); });
+    node.addEventListener('close', () => { if (viewer === self) leave(); });
+    const resized = () => {
+      const now = sizes();
+      if (now) at = Zoom.settled(at, now.size, now.view, now.limit);
+      lay(false);
+    };
+    window.addEventListener('resize', resized);
+
+    const self = {
+      await(waiting) {
+        waits.hidden = !waiting;
+        if (waiting) node.classList.remove('bare');
+      },
+      // 履歴を戻した・ほかの画面へ移ったときに片付ける
+      remove() {
+        viewer = null;
+        clearTimeout(tapTimer);
+        window.removeEventListener('resize', resized);
+        if (node.open) node.close();
+        node.remove();
+        closed(index);
+      },
+    };
+    viewer = self;
+    onViewer = true;
+    place += 1;
+    history.pushState({ i: place, trail: trailNow(), viewer: true }, '', location.hash || location.pathname);
+    document.body.append(node);
+    node.tabIndex = -1;
+    node.showModal();
+    node.focus();
+    show(index, false);
+    drawAwaiting();
+    sendOpen();
   }
 
   // ---- 下から出るシート（予約・リマインダーの時刻と、行の操作） ----
@@ -5343,6 +5670,7 @@
   // URL を置き換える（名前を変えた・ゴミ箱に入れたあと。戻るで、もう無いパスに戻らないように）
   const replaceRoute = (params) => {
     const hash = new URLSearchParams(params).toString();
+    onViewer = false;
     history.replaceState({ i: place }, '', hash ? `#${hash}` : location.pathname);
     routed();
   };
@@ -5512,10 +5840,11 @@
       view.append(tools);
       if (data.kind === 'image') {
         // 画像は data URL で見せる（MIME は待ち受けが拡張子の表から決めた物）
+        const url = `data:${data.mime};base64,${data.data}`;
         const image = el('img', 'image-view');
         image.alt = nameOf(file.path);
-        image.src = `data:${data.mime};base64,${data.data}`;
-        return view.append(image);
+        image.src = url;
+        return view.append(zoomable(image, () => openViewer([{ name: image.alt, path: file.path, shown: () => url }], 0)));
       }
       if (data.kind === 'pdf') return pdfPages(view);
       const why = { binary: M.file_binary, too_large: M.file_too_large, image_too_large: M.file_image_too_large }[data.kind] || M.error_failed;
@@ -5639,21 +5968,52 @@
       const node = el('img', `image-view pdf-page${busy ? ' busy' : ''}`);
       node.alt = `${nameOf(file.path)} ${page}`;
       node.src = image;
-      view.append(node);
+      view.append(zoomable(node, () => openPdf(page)));
     }
     return undefined;
   }
+  // PDF のページを全画面で見る。閉じたら、最後に見たページを出す
+  const PDF_KEPT = 3;
+  function openPdf(page) {
+    const mine = file;
+    const { pdf } = mine;
+    const drawn = new Map([[page, pdf]]);
+    const items = Array.from({ length: pdf.pages }, (_, index) => ({
+      name: `${nameOf(mine.path)} ${index + 1}`,
+      path: mine.path,
+      shown: () => (drawn.has(index + 1) ? drawn.get(index + 1).image : ''),
+      load: async () => {
+        const made = await drawPdf(mine, index + 1);
+        drawn.set(index + 1, made);
+        // 長い PDF でメモリを使い切らないよう、離れたページは捨てる
+        for (const kept of [...drawn.keys()]) if (Math.abs(kept - index - 1) > PDF_KEPT) drawn.delete(kept);
+        return made.image;
+      },
+      failed: M.editor_pdf_failed,
+      waiting: M.editor_pdf_loading,
+    }));
+    openViewer(items, page - 1, (index) => {
+      const last = drawn.get(index + 1);
+      if (file !== mine || index + 1 === pdf.page || !last) return;
+      Object.assign(pdf, { page: last.page, pages: last.pages, image: last.image, partial: last.partial, error: '' });
+      render();
+    });
+  }
+  async function drawPdf(mine, page) {
+    const value = await call('pdf_page', { agent: mine.key, path: mine.path, page });
+    if (value.state !== 'ready') throw new Error('not_ready');
+    return { page: value.page, pages: value.pages, image: `data:image/png;base64,${value.data}`, partial: value.warning };
+  }
+  const pdfFailure = (error) => ({ failed: M.editor_pdf_failed, not_ready: M.editor_pdf_not_ready }[error.message] || failure(error));
   async function loadPdf(page) {
     const mine = file;
     const { pdf } = mine;
     Object.assign(pdf, { busy: true, error: '' });
     if (file === mine) render();
     try {
-      const value = await call('pdf_page', { path: mine.path, page });
-      if (value.state === 'ready') Object.assign(pdf, { page: value.page, pages: value.pages, image: `data:image/png;base64,${value.data}`, partial: value.warning });
-      else pdf.error = M.editor_pdf_not_ready;
+      Object.assign(pdf, await drawPdf(mine, page));
     } catch (error) {
-      pdf.error = error.message === 'failed' ? M.editor_pdf_failed : failure(error);
+      pdf.error = pdfFailure(error);
     }
     pdf.busy = false;
     if (file === mine) render();
@@ -5685,7 +6045,7 @@
     const shown = el('img', 'image-view diagram');
     shown.alt = source;
     shown.src = image;
-    return box.replaceChildren(shown);
+    return box.replaceChildren(zoomable(shown, () => openViewer([{ name: M.image_open, path: '', shown: () => image }], 0)));
   }
   const waitingFor = (source) => [...document.querySelectorAll('.diagram-wait')].filter((box) => box.dataset.source === source);
   async function loadDiagram(key, source) {
@@ -7586,7 +7946,7 @@
       openTools.clear();
       toolDetails.clear();
       sendOpen();
-    } else if (inPanel() !== sentPanel) sendOpen();
+    } else if (covered() !== sentPanel) sendOpen();
     // 変更の一覧を離れたら、見張りをやめてもらう
     if (!inScm()) watchScm(false);
     // ターミナルの画面を離れたら、見るのをやめる（送り続けさせない）
@@ -7634,8 +7994,17 @@
   let undoing = false;
   window.addEventListener('popstate', (event) => {
     if (undoing) { undoing = false; return; }
-    sliding = onFilled = null;
     const to = event.state && Number.isInteger(event.state.i) ? event.state.i : null;
+    // 画像を開いた・閉じただけなら、後ろの画面には触らない（書きかけと読んでいる所を保つ）
+    const wasViewer = onViewer;
+    onViewer = Boolean(event.state && event.state.viewer);
+    if (viewer) viewer.remove();
+    if (to !== null && (wasViewer || onViewer) && Math.abs(to - place) === 1) {
+      place = to;
+      if (covered() !== sentPanel) sendOpen();
+      return;
+    }
+    sliding = onFilled = null;
     if (!leaving(location.hash)) {
       undoing = true;
       if (to === null) history.back();
@@ -7846,4 +8215,6 @@
   // 前のページが取り消しの途中で消えていれば、つながったら続ける
   readBacks();
   connect();
+  // 画像を開いたまま読み込み直した。画像のために増やした履歴を戻す
+  if (onViewer) history.back();
 })();

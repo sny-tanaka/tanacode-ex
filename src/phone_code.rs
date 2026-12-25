@@ -127,13 +127,14 @@ impl TanacodeApp {
                 let Some(walk) = self.walkthroughs.get(&key) else {
                     return gone;
                 };
-                let prompt = walkthrough::step_question(
+                let asked = walkthrough::step_question(
                     &walk,
                     text,
                     &self.l.t("walkthrough_step_question"),
                     &self.l.t("walkthrough_aside_question"),
                 );
-                match self.send_from_phone(index, (&prompt, None), &[], now) {
+                self.agents[index].note_quoted(&asked);
+                match self.send_from_phone(index, (&asked.prompt(), None), &[], now) {
                     SendOutcome::Refused { reason, .. } => {
                         json!({ "state": "refused", "reason": reason })
                     }

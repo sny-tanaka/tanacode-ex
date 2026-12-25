@@ -69,8 +69,8 @@ fn worktree_shape(workspace: &Path, branch: &str) -> Option<OwnWorktree> {
     })
 }
 
-/// `workspace` の直下に、git が必ず先に読む置き場があるか（`.git` のファイルか、`HEAD`・`objects`・`refs` のそろった
-/// `.git` のフォルダ）。git は、中身のそろわない `.git` のフォルダを飛ばして `workspace` そのものを置き場として読むことが
+/// `workspace` の直下に、git が必ず先に読むディレクトリがあるか（`.git` のファイルか、`HEAD`・`objects`・`refs` のそろった
+/// `.git` のフォルダ）。git は、中身のそろわない `.git` のフォルダを飛ばして `workspace` そのものを git のディレクトリとして読むことが
 /// あるので、フォルダがあるだけでは真にしない。
 pub(crate) fn has_git_dir(workspace: &Path) -> bool {
     let git = workspace.join(".git");
@@ -404,7 +404,7 @@ mod tests {
     }
 
     #[test]
-    fn git_の置き場は_ファイルか中身のそろったフォルダだけ() {
+    fn git_のディレクトリは_ファイルか中身のそろったフォルダだけ() {
         let dir = tempfile::tempdir().unwrap();
         let git = dir.path().join(".git");
         assert!(!has_git_dir(dir.path()));

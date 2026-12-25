@@ -128,7 +128,7 @@ pub(crate) enum CommandRisk {
     /// 安全の表にある名前でも、リポジトリから来たプラグインの `bin/` に同じ名前の物がある（手元に無ければ、そちらが動く。
     /// `delegation_facts::from_repository_bin` が見る）。
     RepositoryProgram,
-    /// 読むだけの git のコマンドでも、作業フォルダの直下に git の置き場（`.git`）が無い。git は作業フォルダの中の
+    /// 読むだけの git のコマンドでも、作業フォルダの直下に git のディレクトリ（`.git`）が無い。git は作業フォルダの中の
     /// ファイルを設定として読むことがあり、設定に書かれたコマンドが動く（`Facts::git_dir`）。
     NoGitDir,
 }
@@ -253,7 +253,7 @@ pub(crate) struct Facts {
     /// コマンドなら、引数のパスをシンボリックリンクまで解いて、作業フォルダの外を指すものがあるか。
     /// 分からない（`None`）ときは、安全なコマンドでも安全とみなさない。
     pub args: Option<ArgPaths>,
-    /// 作業フォルダの直下に、git が必ず先に読む置き場（`.git`）があるか（`delegation_facts::has_git_dir`）。
+    /// 作業フォルダの直下に、git が必ず先に読むディレクトリ（`.git`）があるか（`delegation_facts::has_git_dir`）。
     /// 無いか分からなければ偽で、git のコマンドを安全とみなさない。
     pub git_dir: bool,
     /// ホームフォルダ（シンボリックリンクを解いたもの）。ホームの下の機微な場所（`~/.ssh`・シェルの設定など）を、
@@ -429,7 +429,7 @@ fn classify_file(facts: &Facts) -> Route {
     if leaves_root(&file.relative) {
         return Route::AskMaster(Risk::OutsideWorktree);
     }
-    match sensitive_target(file, facts.home.as_deref()) {
+    match sensitive_target(file, facts.home.as_deref(), facts.git_dir) {
         Some(kind) => Route::AskMaster(Risk::SensitivePath(kind)),
         None => Route::Safe(SafeKind::RootEdit),
     }
@@ -437,7 +437,7 @@ fn classify_file(facts: &Facts) -> Route {
 
 /// 書く先が機微な場所か。根からの相対パスだけでなく、根そのもの（絶対パス）とホームフォルダからの位置も見る
 /// （根が `~/.ssh` やホームフォルダそのものなら、根からの相対パスはふつうの名前に見えるため）。
-fn sensitive_target(file: &FileFacts, home: Option<&Path>) -> Option<SensitivePath> {
+fn sensitive_target(file: &FileFacts, home: Option<&Path>, git_dir: bool) -> Option<SensitivePath> {
     if let Some(kind) = sensitive_path(&file.relative) {
         return Some(kind);
     }
@@ -451,7 +451,8 @@ fn sensitive_target(file: &FileFacts, home: Option<&Path>) -> Option<SensitivePa
     if let Some(kind) = target.strip_prefix(home).ok().and_then(sensitive_in_home) {
         return Some(kind);
     }
-    if git_layout_at_root(&file.relative) {
+    // 根に git のディレクトリがあれば git はそちらを先に読むので、同じ名前でもふつうのファイル。
+    if !git_dir && git_layout_at_root(&file.relative) {
         return Some(SensitivePath::GitDir);
     }
     // 根がホームフォルダそのものか、その上（`/Users` や `/`）なら、ホームの直下のドットファイルにも書けてしまう。
@@ -513,11 +514,11 @@ pub(crate) fn outside_read_guard(path: &Path, home: &Path) -> Option<SensitivePa
 
 /// git の動きを変える物を置くフォルダ。
 const GIT_FOLDERS: [&str; 3] = [".git", ".husky", ".githooks"];
-/// 根の直下にあると、git がその根を置き場として読む材料になるファイル（小文字）。
+/// 根の直下にあると、git がその根を git のディレクトリとして読む材料になるファイル（小文字）。
 const GIT_LAYOUT_FILES: [&str; 3] = ["head", "config", "commondir"];
 /// 同じく、根の直下のフォルダ（小文字）。
 const GIT_LAYOUT_FOLDERS: [&str; 3] = ["objects", "refs", "hooks"];
-/// git が手元の操作の途中で動かすフックの名前。`core.hooksPath` で置き場所を変えられるので、どのフォルダでも見る。
+/// git が手元の操作の途中で動かすフックの名前。`core.hooksPath` で場所を変えられるので、どのフォルダでも見る。
 const GIT_HOOK_NAMES: [&str; 17] = [
     "applypatch-msg",
     "pre-applypatch",
@@ -717,7 +718,7 @@ fn sensitive_in_home(in_home: &Path) -> Option<SensitivePath> {
     None
 }
 
-/// 根からの相対パスが、根の直下の、git の置き場を形作る物（`HEAD`・`config`・`objects/` など）か。
+/// 根からの相対パスが、根の直下の、git のディレクトリを形作る物（`HEAD`・`config`・`objects/` など）か。
 fn git_layout_at_root(relative: &Path) -> bool {
     let parts = lowercase_parts(relative);
     let Some(first) = parts.first().map(String::as_str) else {
@@ -3575,7 +3576,7 @@ mod tests {
     }
 
     #[test]
-    fn 作業フォルダに_git_の置き場が無ければ_git_のコマンドを安全とみなさない() {
+    fn 作業フォルダに_git_のディレクトリが無ければ_git_のコマンドを安全とみなさない() {
         let facts = Facts {
             git_dir: false,
             ..in_worktree()
@@ -3608,10 +3609,11 @@ mod tests {
     }
 
     #[test]
-    fn 根の直下で_git_の置き場を形作る物とフックと_git_の設定は安全とみなさない() {
-        let route = |relative: &str| {
+    fn 根の直下で_git_のディレクトリを形作る物とフックと_git_の設定は安全とみなさない() {
+        let route = |relative: &str, git_dir: bool| {
             let facts = Facts {
                 file: Some(file_in(FileRoot::Workspace, PROJECT, relative)),
+                git_dir,
                 ..in_worktree()
             };
             let write = PermissionDetail::Write {
@@ -3634,11 +3636,18 @@ mod tests {
             (".gitconfig", SensitivePath::GitConfig),
             ("tools/.gitconfig.local", SensitivePath::GitConfig),
         ] {
-            assert_eq!(
-                route(relative),
-                Route::AskMaster(Risk::SensitivePath(kind)),
-                "{relative}"
-            );
+            let ask = Route::AskMaster(Risk::SensitivePath(kind));
+            assert_eq!(route(relative, false), ask, "{relative}");
+            // `.git` があれば、根の直下の形だけで判定に回さない。フックの名前と git の設定は変わらない。
+            let layout = !relative.contains("tools/")
+                && !relative.contains("scripts/")
+                && !relative.starts_with('.');
+            let expected = if layout {
+                Route::Safe(SafeKind::RootEdit)
+            } else {
+                ask
+            };
+            assert_eq!(route(relative, true), expected, "{relative}");
         }
         for relative in [
             "config/app.yml",
@@ -3649,7 +3658,7 @@ mod tests {
             ".gitignore",
         ] {
             assert_eq!(
-                route(relative),
+                route(relative, false),
                 Route::Safe(SafeKind::RootEdit),
                 "{relative}"
             );

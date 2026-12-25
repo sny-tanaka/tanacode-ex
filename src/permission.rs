@@ -207,8 +207,8 @@ impl PermissionDetail {
 
     /// 判定（マスターと判定役）に出す形と、伏せた値の数。判定に見せられない物があり、人に聞くなら `None`
     /// （`masking::judged_launch`・`judged_url` の決まり）。動く物（コマンド・スクリプト・起動・ツールの引数など）と外へ
-    /// 送る物が判定への文の上限を超えるときも、省いた所が見えないので人に聞く。ファイルの中身と子への依頼の文は長いのが
-    /// 普通なので判定に回し、先頭と末尾を見せる（`master_ask::clip`）。
+    /// 送る物が判定への文の上限を超えるときも、省いた所が見えないので人に聞く。子への依頼の文は長いのが普通なので
+    /// 判定に回す（`master_ask::clip`）。ファイルの中身は書く先で扱いが変わるので [`Self::hides_file_content`] で見る。
     pub(crate) fn judged(&self) -> Option<(Self, HiddenCounts)> {
         let fits = |texts: &[&str]| {
             texts
@@ -270,6 +270,16 @@ impl PermissionDetail {
         };
         let hidden = hidden.into_iter().filter(|(_, count)| *count > 0);
         Some((detail, hidden.collect()))
+    }
+
+    /// ファイルに書く中身が、判定への文に全部は入らないか。
+    pub(crate) fn hides_file_content(&self) -> bool {
+        let cut = |text: &str| text.chars().count() > crate::master_ask::MAX_CONTENT_CHARS;
+        match self {
+            Self::Write { content, .. } => cut(content),
+            Self::Edit { old, new, .. } => cut(old) || cut(new),
+            _ => false,
+        }
     }
 
     /// 同じ呼び出しの確認か（許しの照らし合わせ）。片方が保存から読んだ、値を伏せた物でも、指紋で値まで比べる。

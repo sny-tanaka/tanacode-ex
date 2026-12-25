@@ -757,6 +757,7 @@ impl TanacodeApp {
             return SendOutcome::refused(self.l.t("phone_comments_gone"));
         }
         let body = crate::review::compose(text, &comments, &self.l.t("review_prompt"));
+        self.agents[index].note_quoted_code(&comments);
         let Some(mut out) = self.outgoing(body.clone(), body, items) else {
             return SendOutcome::refused(self.l.t("post_images_failed"));
         };

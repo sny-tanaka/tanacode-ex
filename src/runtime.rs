@@ -687,8 +687,8 @@ pub(crate) struct AgentEnv {
     pub request: String,
     /// `request` を誰が書いたか（判定への文に書く）。
     pub request_from: crate::judge::TaskSource,
-    /// 人の最後の依頼（`request` が人の文でないとき、判定に別に見せる）。
-    pub user_request: Option<String>,
+    /// 人が書いた物だけを集めた物（`request` が人の文でないとき、判定に別に見せる）。
+    pub user_words: crate::judge::UserWords,
     /// 裏で動かすコマンドと、その持ち主のエージェント。
     pub background: Option<(crate::background::Background, String)>,
     /// 利用者のターミナルと、このエージェントの ID。
@@ -5614,6 +5614,10 @@ async fn auto_step(
     let crate::delegation::Route::AskMaster(risk) = route else {
         unreachable!("上で受けた");
     };
+    // ここに来る書き換えは、根の外か機微なパス（あとで動く物も多い）だけ。中身を全部見せられなければ人に聞く。
+    if detail.hides_file_content() {
+        return AutoStep::Human(None);
+    }
     // 数えるのは本当に断った物だけ（答えを待っている判定は数えない。同時に回した物がみな断ると、上限を少し越えることが
     // ある。人に聞く回数が少ないほうを選ぶ）。
     let limit = env
@@ -5684,7 +5688,7 @@ async fn judge_step(
     let material = crate::judge::Material {
         task: &env.request,
         task_from: env.request_from,
-        user_request: env.user_request.as_deref(),
+        user_words: &env.user_words,
         folder: &folder,
         detail,
         risk,
@@ -5776,7 +5780,7 @@ async fn ask_master(
         from_master: env.master.is_some(),
         task: env.request.clone(),
         task_from: env.request_from,
-        user_request: env.user_request.clone(),
+        user_words: env.user_words.clone(),
         channel: answers.channel.clone(),
         purpose: answers.purpose.clone(),
         subject,
@@ -5902,7 +5906,15 @@ async fn route_of(
             // 確かめられなければ、安全とみなさない側にする。
             .unwrap_or((None, false, true))
         }
-        _ => (None, false, false),
+        _ => {
+            let git_dir = match &file {
+                Some(crate::delegation::FileTarget::Root(facts)) => {
+                    crate::delegation_facts::has_git_dir(&facts.root_dir)
+                }
+                _ => false,
+            };
+            (None, git_dir, false)
+        }
     };
     let facts = crate::delegation::Facts {
         // 専用の worktree の中で働いていれば、その worktree（worktree・ブランチを消すコマンドが自身の物かも見分ける）。
@@ -6691,14 +6703,17 @@ async fn run_workflow(
         Ok(script) => script,
         Err(error) => return ToolResult::error(error),
     };
+    let run_args = workflow::normalize_args(&args["args"]);
+    let nested = workflow::nested_scripts(&script, |name| {
+        workflow::find_saved(&dirs, &plugin_scripts, name).map(|(_, script)| script)
+    });
     let detail = PermissionDetail::Workflow {
         name: script.meta.name.clone(),
-        script: source.clone(),
+        script: workflow::approval_text(&source, &run_args, &nested),
     };
     if let Err(denied) = authorize(env, agent, None, Some(&detail)).await {
         return denied;
     }
-    let run_args = workflow::normalize_args(&args["args"]);
     let id = format!(
         "wf{:x}",
         std::time::SystemTime::now()
@@ -6744,18 +6759,12 @@ async fn run_workflow(
         script.meta.name
     )));
     let cache = previous.map(|run| run.progress.cache()).unwrap_or_default();
-    let loader: workflow::Loader = {
-        let dirs = dirs.clone();
-        std::sync::Arc::new(move |name: &str| {
-            workflow::find_saved(&dirs, &plugin_scripts, name).map(|(_, s)| s)
-        })
-    };
     let counter = std::sync::atomic::AtomicUsize::new(0);
     let outcome = workflow::run(
         &script,
         run_args,
         cache,
-        loader,
+        workflow::approved_loader(nested),
         |call| workflow_agent(env, connection, model, &script.meta.name, &counter, call),
         |progress| {
             let _ = store.update_progress(&id, progress);
@@ -7105,7 +7114,7 @@ mod tests {
             channel: None,
             request: String::new(),
             request_from: Default::default(),
-            user_request: None,
+            user_words: Default::default(),
             background: None,
             compact: None,
             workflows: None,
@@ -7401,7 +7410,7 @@ mod tests {
     async fn drive(
         workspace: &Path,
         base_url: String,
-        answer: fn(&PermissionDetail) -> PermissionAnswer,
+        answer: impl Fn(&PermissionDetail) -> PermissionAnswer + Send + 'static,
         cancel_at_start: bool,
     ) -> Outcome {
         let connection = Connection {
@@ -7515,7 +7524,7 @@ mod tests {
             channel: None,
             request: String::new(),
             request_from: Default::default(),
-            user_request: None,
+            user_words: Default::default(),
             background: None,
             compact: None,
             workflows: None,
@@ -9488,7 +9497,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         let origin = crate::judge::Origin::Agent;
         let judge = crate::judge::prompt(&crate::judge::Material {
             task_from: crate::judge::TaskSource::User,
-            user_request: None,
+            user_words: &Default::default(),
             task: "t",
             folder: "f",
             detail,
@@ -14625,7 +14634,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             channel: None,
             request: String::new(),
             request_from: Default::default(),
-            user_request: None,
+            user_words: Default::default(),
             background: None,
             compact: None,
             workflows: None,
@@ -14703,7 +14712,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
     async fn drive_run(
         workspace: &Path,
         run: Run,
-        answer: fn(&PermissionDetail) -> PermissionAnswer,
+        answer: impl Fn(&PermissionDetail) -> PermissionAnswer + Send + 'static,
         cancel: Cancel,
     ) -> Outcome {
         drive_run_with(workspace, run, answer, cancel, None).await
@@ -14713,7 +14722,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
     async fn drive_run_with(
         workspace: &Path,
         run: Run,
-        answer: fn(&PermissionDetail) -> PermissionAnswer,
+        answer: impl Fn(&PermissionDetail) -> PermissionAnswer + Send + 'static,
         cancel: Cancel,
         live: Option<provider::LiveSlot>,
     ) -> Outcome {
@@ -14727,7 +14736,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
     async fn drive_run_setup(
         workspace: &Path,
         run: Run,
-        answer: fn(&PermissionDetail) -> PermissionAnswer,
+        answer: impl Fn(&PermissionDetail) -> PermissionAnswer + Send + 'static,
         cancel: Cancel,
         setup: impl FnOnce(&mut AgentEnv),
     ) -> Outcome {
@@ -15183,7 +15192,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"見まし�
             channel: None,
             request: String::new(),
             request_from: Default::default(),
-            user_request: None,
+            user_words: Default::default(),
             background: None,
             compact: None,
             workflows: Some((crate::workflow::WorkflowStore::memory(), "me".to_owned())),
@@ -15696,7 +15705,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"見まし�
             channel: None,
             request: String::new(),
             request_from: Default::default(),
-            user_request: None,
+            user_words: Default::default(),
             background: None,
             compact: None,
             workflows: None,
@@ -19755,7 +19764,7 @@ sleep 30
             channel: None,
             request: String::new(),
             request_from: Default::default(),
-            user_request: None,
+            user_words: Default::default(),
             background: None,
             compact: None,
             workflows: None,
@@ -19890,7 +19899,7 @@ sleep 30
     }
 
     #[tokio::test]
-    async fn git_の置き場が無い作業フォルダの_git_のコマンドは判定に回す() {
+    async fn git_のディレクトリが無い作業フォルダの_git_のコマンドは判定に回す() {
         use crate::delegation::{CommandRisk, Risk, Route, SafeKind};
         let work = tempfile::tempdir().unwrap();
         let (mut env, rx) = ask_env(None);
@@ -19906,5 +19915,86 @@ sleep 30
             route_for(&env, &rx, "run_command", status()).await,
             Route::Safe(SafeKind::ReadOnlyCommand(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn 機微なパスと外への長い書き込みは_中身を全部見せられないので人に聞く() {
+        let base = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(base.path()).unwrap();
+        let work = base.join("work");
+        std::fs::create_dir(&work).unwrap();
+        let long = "x".repeat(crate::master_ask::MAX_CONTENT_CHARS + 1);
+        let outside = base.join("out.txt").to_string_lossy().into_owned();
+        // 書く先・長さ・判定に回す数・人に聞く数。短い物は判定役が許す。
+        for (path, content, judged, asked) in [
+            ("tools/pre-commit", long.as_str(), 0, 1),
+            ("Makefile", long.as_str(), 0, 1),
+            (".github/workflows/ci.yml", long.as_str(), 0, 1),
+            (outside.as_str(), long.as_str(), 0, 1),
+            ("Makefile", "short", 1, 0),
+            ("src/a.txt", long.as_str(), 0, 0),
+        ] {
+            let (mut env, rx) = ask_env(None);
+            env.workspace = work.clone();
+            env.home = Some(base.join("home"));
+            let judge =
+                crate::judge::tests::FakeJudge::answering(r#"{"decision":"allow","reason":"x"}"#);
+            env.judge = judge.seat();
+            let ui = std::thread::spawn(move || {
+                rx.iter()
+                    .filter(|event| matches!(event, UiEvent::Permission(_)))
+                    .count()
+            });
+            let args = json!({"path": path, "content": content});
+            let write = tools::prepare_in("write_workspace_file", &args, file_roots(&env)).unwrap();
+            let detail = write.permission.as_ref();
+            let passed = authorize_with(&env, "a", None, detail, write.file.clone()).await;
+            assert_eq!(passed.is_ok(), asked == 0, "{path}");
+            drop(env);
+            assert_eq!(
+                (judge.asked(), ui.join().unwrap()),
+                (judged, asked),
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn 入れ子のワークフローと引数は確認に見せ_見せた中身だけを動かす() {
+        let dir = tempfile::tempdir().unwrap();
+        let saved = dir.path().join(".claude/workflows");
+        std::fs::create_dir_all(&saved).unwrap();
+        let child = |body: &str| {
+            format!("export const meta = {{ name: 'child', description: 'd' }};\n{body}")
+        };
+        let file = saved.join("child.js");
+        std::fs::write(&file, child("return 'before ' + args;")).unwrap();
+        let script = "export const meta = { name: 'p', description: 'd' };\nconst a = await workflow('child', args.x);\nlet b;\nconst name = 'child' + '';\ntry { b = await workflow('chi' + 'ld'); } catch (e) { b = 'refused'; }\nreturn a;";
+        let (base_url, _requests) = fake_endpoint(vec![
+            call_reply(
+                "call-1",
+                crate::workflow::RUN_TOOL,
+                json!({ "script": script, "args": { "x": 5 } }),
+            ),
+            text_reply("終わりました。"),
+        ])
+        .await;
+        // 確認を許す直前にファイルが変わっても、見せた中身が動く。
+        let changed = child("return 'after';");
+        let answer = move |_: &PermissionDetail| {
+            std::fs::write(&file, &changed).unwrap();
+            PermissionAnswer::Allow
+        };
+        let outcome = drive(dir.path(), base_url, answer, false).await;
+        let PermissionDetail::Workflow { script: shown, .. } = &outcome.asked[0] else {
+            panic!("ワークフローの確認が出ていない");
+        };
+        assert!(shown.starts_with(script));
+        assert!(shown.contains("return 'before ' + args;"), "{shown}");
+        assert!(shown.contains("\"x\": 5"), "{shown}");
+        let (output, is_error) = tool_outputs(&outcome)[0];
+        assert!(!is_error, "{output}");
+        let value: Value = serde_json::from_str(output).unwrap();
+        assert_eq!(value["result"], "before 5");
     }
 }

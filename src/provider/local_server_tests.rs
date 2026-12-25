@@ -648,7 +648,7 @@ async fn 判定役が起動を待つ間も_待っているエージェントの�
     };
     let material = judge::Material {
         task_from: judge::TaskSource::User,
-        user_request: None,
+        user_words: &Default::default(),
         task: "t",
         folder: "f",
         detail: &detail,

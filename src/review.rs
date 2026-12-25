@@ -26,6 +26,11 @@ impl ReviewComment {
             format!("{}:{}-{}", self.path, self.start, self.end)
         }
     }
+
+    /// 送る本文のうち、引用したコードの分（人が書いた文ではない）。
+    pub(crate) fn quoted(&self) -> String {
+        format!("```\n{}\n```\n", self.quote)
+    }
 }
 
 /// 文の、`start` 行目から `end` 行目まで（多ければ先頭の 12 行と、省いた印）。
@@ -54,10 +59,10 @@ pub(crate) fn format(comments: &[ReviewComment], template: &str) -> String {
         .enumerate()
         .map(|(index, comment)| {
             format!(
-                "[{}] {}\n```\n{}\n```\n{}",
+                "[{}] {}\n{}{}",
                 index + 1,
                 comment.place(),
-                comment.quote,
+                comment.quoted(),
                 comment.text.trim()
             )
         })

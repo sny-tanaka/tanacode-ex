@@ -873,12 +873,67 @@ pub(crate) fn find_saved(
     saved
 }
 
+/// スクリプトが `workflow('名前')` で呼ぶスクリプト（名前と、確認の前に読んだ中身）。確認に見せた物だけを動かすため、
+/// 動かすときはファイルを読み直さずにこれを使う。
+pub(crate) type Nested = std::collections::BTreeMap<String, Script>;
+
+/// 本体から、文字列で書いた `workflow('名前')` の名前を拾い、`find` で中身を読みます。見つからない名前は入れません
+/// （動かしたときに断る）。入れ子は 1 段だけなので、読んだスクリプトの中までは見ません。
+pub(crate) fn nested_scripts(
+    script: &Script,
+    find: impl Fn(&str) -> Result<Script, String>,
+) -> Nested {
+    let call =
+        regex::Regex::new(r#"\bworkflow\s*\(\s*(?:'([^'\\\n]*)'|"([^"\\\n]*)"|`([^`\\$\n]*)`)"#)
+            .expect("正しい正規表現");
+    let mut nested = Nested::new();
+    for found in call.captures_iter(&script.body) {
+        let name = found.iter().skip(1).flatten().next();
+        let Some(name) = name.map(|name| name.as_str()) else {
+            continue;
+        };
+        if !nested.contains_key(name)
+            && let Ok(child) = find(name)
+        {
+            nested.insert(name.to_owned(), child);
+        }
+    }
+    nested
+}
+
+/// 確認に見せた入れ子のスクリプトだけを返す `Loader`。
+pub(crate) fn approved_loader(nested: Nested) -> Loader {
+    Arc::new(move |name: &str| {
+        nested.get(name).cloned().ok_or_else(|| {
+            format!(
+                "workflow() can only run a saved script whose name is written as a string literal in the script, so that it can be shown before the run is approved: {name} was not found or was not shown."
+            )
+        })
+    })
+}
+
+/// 確認に見せる文（スクリプトの後ろに、渡す `args` と、入れ子で動くスクリプトの本体を足す）。
+pub(crate) fn approval_text(source: &str, args: &Value, nested: &Nested) -> String {
+    let mut text = source.to_owned();
+    if !args.is_null() {
+        let args = serde_json::to_string_pretty(args).unwrap_or_default();
+        text.push_str(&format!("\n\n// ==== args ====\n{args}"));
+    }
+    for (name, script) in nested {
+        text.push_str(&format!(
+            "\n\n// ==== workflow('{name}') ====\n{}",
+            script.body.trim()
+        ));
+    }
+    text
+}
+
 /// ツールの定義。
 pub(crate) fn definitions() -> Vec<Value> {
     vec![
         crate::tools::function(
             RUN_TOOL,
-            "Runs a workflow script (the same script format as Claude Code's Workflow tool and tanacode: export const meta = {...} and a body using agent(), parallel(), pipeline(), phase(), log(), args and workflow()). Each agent() call runs as a child agent in this folder with its own context and returns its final reply (or, with schema, a JSON object that matches it); a failed agent returns null. model overrides the model of this connection; agentType gives it a persona from .tanacode/agents or .claude/agents, or an agent of an installed Claude Code plugin as <plugin>:<name>. Use it to split large work into many small, isolated tasks so that only their results come back into your context. Choose the script with script (the full source), script_path (an absolute path) or name (meta.name of a script in .claude/workflows/ of this folder or of ~/.claude, or <plugin>:<meta.name> for a workflow of an installed Claude Code plugin). Pass args as a JSON value. The call returns when the script ends, with run_id and the value the script returned. To resume a run that stopped or failed, pass resume_from_run_id with the same script and updated args: unchanged agent() calls at the start return their earlier results without running again. Date.now(), new Date() and Math.random() are not available in scripts.",
+            "Runs a workflow script (the same script format as Claude Code's Workflow tool and tanacode: export const meta = {...} and a body using agent(), parallel(), pipeline(), phase(), log(), args and workflow()). Each agent() call runs as a child agent in this folder with its own context and returns its final reply (or, with schema, a JSON object that matches it); a failed agent returns null. model overrides the model of this connection; agentType gives it a persona from .tanacode/agents or .claude/agents, or an agent of an installed Claude Code plugin as <plugin>:<name>. Use it to split large work into many small, isolated tasks so that only their results come back into your context. Choose the script with script (the full source), script_path (an absolute path) or name (meta.name of a script in .claude/workflows/ of this folder or of ~/.claude, or <plugin>:<meta.name> for a workflow of an installed Claude Code plugin). Pass args as a JSON value. In workflow(), write the name as a string literal: only scripts shown before the run is approved can run. The call returns when the script ends, with run_id and the value the script returned. To resume a run that stopped or failed, pass resume_from_run_id with the same script and updated args: unchanged agent() calls at the start return their earlier results without running again. Date.now(), new Date() and Math.random() are not available in scripts.",
             json!({
                 "script":{"type":"string","description":"The full source of the workflow script."},
                 "script_path":{"type":"string","description":"Absolute path of the workflow script."},
@@ -1474,5 +1529,31 @@ return { found, total };
         let described = describe(&saved, 100);
         assert_eq!(described["result"], json!({"ok": true}));
         assert_eq!(described["agents"][1]["state"], "failed");
+    }
+
+    #[test]
+    fn 入れ子は文字列で書いた名前だけを拾い_見せていない名前は動かさない() {
+        let script = parse_script(
+            "export const meta = { name: 'p', description: 'd' };\nawait workflow('a'); await workflow( \"b\", 1); await workflow(`c`); await workflow('missing'); await workflow(name); await workflow(`x${1}`);",
+        )
+        .unwrap();
+        let child = |name: &str| Script {
+            meta: script.meta.clone(),
+            body: format!("return '{name}';"),
+        };
+        let nested = nested_scripts(&script, |name| match name {
+            "missing" => Err("無い".to_owned()),
+            _ => Ok(child(name)),
+        });
+        let names: Vec<&str> = nested.keys().map(String::as_str).collect();
+        assert_eq!(names, ["a", "b", "c"]);
+        let text = approval_text("src", &json!({"n": 1}), &nested);
+        assert!(text.starts_with("src\n") && text.contains("\"n\": 1"));
+        assert!(text.contains("workflow('b')") && text.contains("return 'b';"));
+        // 入れ子も引数も無ければ、スクリプトのまま。
+        assert_eq!(approval_text("src", &Value::Null, &Nested::new()), "src");
+        let load = approved_loader(nested);
+        assert_eq!(load("a").unwrap().body, "return 'a';");
+        assert!(load("missing").is_err() && load("other").is_err());
     }
 }

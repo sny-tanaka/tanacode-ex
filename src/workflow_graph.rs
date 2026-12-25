@@ -3,7 +3,7 @@
 //!
 //! 段の並べ方は会話のカードと同じ `workflow_groups`（出てきた順）、段とエージェントの状態はワークフローの正本
 //! （`workflow::Progress::phase_state`・`AgentState::run`）から引き、印はタスクのパネルと同じ `tasks::paint_state`
-//! で描きます。図は動きを持たず、動いているエージェントのぐるぐるだけが描き直しを頼みます（動いている間だけ）。
+//! で描きます。図は動きを持たず、動いているエージェントも回さずに ArrowRight で示します。
 
 use super::*;
 use crate::workflow::{AgentRun, RunState};

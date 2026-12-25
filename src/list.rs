@@ -98,14 +98,10 @@ pub(crate) enum Lead<'a> {
 pub(crate) enum Sub<'a> {
     None,
     Text(&'a str),
-    /// 「作業中 · …」。言葉は流れる文字にします（選んでいる行の上でも同じ）。
-    Working(&'a str, &'a str),
     /// 「確認待ち · …」。言葉は `WARN`。
     Waiting(&'a str, &'a str),
-    /// 「裏の作業 1 件待ち · …」。言葉は動かない `TEXT_SECONDARY`（長く続くので描き直しを増やさない）。
+    /// 「作業中 · …」「バックグラウンド処理 1 件を待機中 · …」。`TEXT_SECONDARY` で、動かしません（作業中の動きは右のスピナーだけ）。
     Note(&'a str, &'a str),
-    /// 本文の中の語（空白で区切った探した語）を、太字（`CaptionStrong`）と `TEXT_HEADING` で強調する（投稿の検索）。
-    Highlight(&'a str, &'a [String]),
 }
 
 /// 読み上げの名前で、題と補足、補足どうしを区切る字（行・見出しの読み上げはみなこれでつなぐ）。
@@ -226,11 +222,8 @@ impl Mark {
                 Self::Count(mentions, MENTION_TONE)
             }
             Activity::Idle | Activity::Offline if unread => Self::Dot(theme::BLUE, DOT),
-            Activity::Idle => clock.map_or(Self::None, Self::Clock),
-            // オフラインは、色だけで分けず電源のアイコンで出す（未読と再開待ちの時計を先に出す）。
-            Activity::Offline => {
-                clock.map_or(Self::Icon(Icon::Power, theme::TEXT_SECONDARY), Self::Clock)
-            }
+            // オフラインは使わない間の普通の状態なので、行の文字だけで伝え、印は出さない。
+            Activity::Idle | Activity::Offline => clock.map_or(Self::None, Self::Clock),
         }
     }
 }
@@ -721,6 +714,18 @@ impl<'a> ListRow<'a> {
     }
 }
 
+/// 題の中の `terms`（検索した語）を太字と `TEXT_HEADING` で強調した文（投稿の検索の行。色だけで分けない）。
+pub(crate) fn highlighted(text: &str, terms: &[String]) -> LayoutJob {
+    let plain = TextFormat::simple(TextRole::Body.font(), theme::TEXT_PRIMARY);
+    let strong = TextFormat::simple(TextRole::BodyStrong.font(), theme::TEXT_HEADING);
+    let mut job = LayoutJob::default();
+    for (part, hit) in highlight_parts(text, terms) {
+        let format = if hit { strong.clone() } else { plain.clone() };
+        job.append(part, 0.0, format);
+    }
+    job
+}
+
 /// 2 段の行の副題を組みます。
 fn sub_galley(ui: &Ui, sub: Sub<'_>, width: f32) -> Arc<egui::Galley> {
     let font = TextRole::Caption.font();
@@ -728,7 +733,6 @@ fn sub_galley(ui: &Ui, sub: Sub<'_>, width: f32) -> Arc<egui::Galley> {
     let (mut job, rest) = match sub {
         Sub::None => (LayoutJob::default(), ""),
         Sub::Text(text) => (LayoutJob::default(), text),
-        Sub::Working(label, rest) => (fx::flow_job(ui, label, font.clone()), rest),
         Sub::Note(label, rest) => (
             LayoutJob::simple_singleline(label.to_owned(), font.clone(), theme::TEXT_SECONDARY),
             rest,
@@ -737,15 +741,6 @@ fn sub_galley(ui: &Ui, sub: Sub<'_>, width: f32) -> Arc<egui::Galley> {
             LayoutJob::simple_singleline(label.to_owned(), font.clone(), theme::WARN),
             rest,
         ),
-        Sub::Highlight(text, terms) => {
-            let strong = TextFormat::simple(TextRole::CaptionStrong.font(), theme::TEXT_HEADING);
-            let mut job = LayoutJob::default();
-            for (part, hit) in highlight_parts(text, terms) {
-                let format = if hit { strong.clone() } else { plain.clone() };
-                job.append(part, 0.0, format);
-            }
-            (job, "")
-        }
     };
     if !rest.is_empty() {
         let text = if job.is_empty() {
@@ -2079,7 +2074,7 @@ mod tests {
             Activity::Background(2)
         );
         assert_eq!(Activity::of(Signals::default()), Activity::Idle);
-        // オフラインは、何もしていないときだけ出す（印は電源のアイコン。メンションの数・未読・時計を先に出す）。
+        // オフラインは、何もしていないときだけ出す（文字だけで伝え、印は出さない。メンションの数・未読・時計は出す）。
         let offline = Activity::of(Signals {
             offline: true,
             ..Signals::default()
@@ -2093,10 +2088,7 @@ mod tests {
         });
         assert_eq!(connecting, Activity::Connecting);
         assert_eq!(Mark::pick(connecting, 0, false, None), Mark::Spinner);
-        assert_eq!(
-            Mark::pick(offline, 0, false, None),
-            Mark::Icon(Icon::Power, theme::TEXT_SECONDARY)
-        );
+        assert_eq!(Mark::pick(offline, 0, false, None), Mark::None);
         assert_eq!(
             Mark::pick(offline, 2, false, None),
             Mark::Count(2, CountTone::Blue)

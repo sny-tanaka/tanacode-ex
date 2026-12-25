@@ -145,9 +145,45 @@ When you return to "Active" from "Busy" or "Away", a notice at the bottom right 
 
 Mentions of you and things waiting for your answer are collected in the Inbox in the sidebar. Threads lists the threads from every channel, most recent reply first. You can name a thread from its header or by right-clicking it. Press ⇧⌘A to open the things waiting for your answer one by one, in the same order as the Inbox.
 
+### Mentions and completion
+
+Type `@` in the input box to pick a member, or a file when you are in an agent's conversation. There, `/` picks a command or skill.
+
+A channel post without a mention notifies no one and stays as a note. Turn on "Respond to posts without a mention" in the members dialog, and your posts without a mention, in the channel and its threads, reach the channel master.
+
+- Agents' posts and posts that mention someone else are not sent.
+- The master replies only when needed. Posts you write while it is working arrive together when it is done.
+- This is a setting of the channel and stays when you change the master.
+
 ### Sending requests in a row
 
 You can send the next request while an agent is working. It waits above the input box under Queued, and queued requests start in the order you sent them once the current work finishes or you stop it. Until a request starts, you can cancel it with ×, which puts its text and attachments back in the input box. If the work fails, the remaining requests are held; click Start or send another request.
+
+Claude Code and Codex agents keep their CLI running and wait for the next request. After the time you set without use, the CLI is closed and the agent goes offline; the next request starts it again and it answers from where the conversation left off. The power button in the conversation header switches it too.
+
+### Tidying long conversations (optimized compaction)
+
+When the context passes the share you set, the agent writes what is left to its memo, clears the conversation and resumes from the memo (no summary is made). If a single turn runs long, it stops 10 points higher (at most 90%), once the running tool finishes.
+
+Usage is measured by the CLI for Claude Code and Codex, and estimated from the text length elsewhere. The context size comes from the connection for each model. A value you enter in Settings becomes the limit, and a size set on an agent takes priority over it.
+
+### Deleting old archives automatically
+
+Choose a number of days in Settings, and archives with no activity for that long are deleted.
+
+- Deleting a channel also deletes its conversations, member agents and memos. After an agent is deleted, its posts in channels keep their name and icon.
+- Worktrees are removed first. Uncommitted changes are backed up, and branches with commits that exist only on this Mac are kept.
+- Channel masters and anything working, waiting for you or scheduled are not deleted.
+
+### Who decides what is allowed
+
+Apart from actions the rules allow, such as edits inside the working folder, an AI decides whether an action is allowed. The channel master decides for channel members. The model you pick under Permissions in Settings decides for one-on-one agents, channel masters themselves and their child agents; it gets no conversation or tools and is asked once.
+
+For tools you turn off, agents don't get the instructions either. Tools for channels, other agents and memos are always available.
+
+### Sites the built-in browser opens without asking
+
+Agents can open and use the sites you list under Permissions in Settings without asking. For other sites an AI decides, and sites it allows open without asking you. Sites with a 1Password item, sites you opened in the same tab and sites already allowed skip that check too.
 
 ### Continuing in a thread
 

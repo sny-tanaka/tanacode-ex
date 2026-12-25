@@ -1834,6 +1834,15 @@ fn screenshots() {
         side(app, WorkbenchTab::Overview);
         open_file(app, root, "README.md");
     });
+    // 概要の「覚えておくこと」の見出しの ＋ を押して、追加の欄を開いた形。
+    shoot_with("02ad-overview-adding", |app, root| {
+        side(app, WorkbenchTab::Overview);
+        open_file(app, root, "README.md");
+        // 別のチャンネルに移った扱いで欄が閉じないよう、このチャンネルを読み込み済みにしておく（中身は読み直す）。
+        app.overview_view.loaded = Some((app.channels[0].id.clone(), u64::MAX, false));
+        app.overview_view.adding = Some(channel_memo::Section::Remember);
+        app.overview_view.focus_add = true;
+    });
     // 古いアーカイブとして消したエージェント（名簿の @reviewer）の投稿。同じチャンネルに同じ名前の今の @reviewer が
     // いるので、消えた方の書き手の名前の横に「退出」の印（Logout）が付く。顔は名簿に残したもの。
     shoot_with("02g-channel-departed-author", |app, _| {
@@ -3019,18 +3028,18 @@ fn screenshots_mcp_tools_offered() {
         },
         |h| {
             // サーバーの行を開き、ツールの行が見えるところまで送る。
-            h.query_all_by_label("● github")
+            h.query_all_by_label("github")
                 .next()
                 .unwrap()
                 .scroll_to_me();
             for _ in 0..5 {
                 h.step();
             }
-            h.query_all_by_label("● github").next().unwrap().click();
+            h.query_all_by_label("github").next().unwrap().click();
             for _ in 0..5 {
                 h.step();
             }
-            h.query_all_by_label("delete_repo  [壊しうる]")
+            h.query_all_by_label("delete_repo")
                 .next()
                 .or_else(|| h.query_all_by_label_contains("delete_repo").next())
                 .unwrap()
@@ -3712,8 +3721,10 @@ fn screenshots_public_notices() {
         }
         let name = format!("01-welcome-connect{language}");
         if wanted(&name) {
-            let app =
+            let mut app =
                 TanacodeApp::with_settings(&egui::Context::default(), Settings::default(), is_ja);
+            // 名前のステップを済ませ、接続のステップを開く。
+            app.profile_step.close();
             let mut h = harness(app);
             h.run_steps(3);
             show(&mut h, &l.t("welcome_connect_help"));
@@ -6155,10 +6166,12 @@ fn screenshots_path_hover() {
 fn screenshots_todo_tray() {
     shoot_with("04i-agent-todo-folded", |app, _| {
         todo_conversation(app);
+        side(app, WorkbenchTab::Memo);
     });
     shoot_with("04j-agent-todo-open", |app, _| {
         let list = todo_conversation(app);
         app.todo_open.insert(list);
+        side(app, WorkbenchTab::Memo);
     });
 }
 

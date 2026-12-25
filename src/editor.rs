@@ -747,6 +747,7 @@ impl Editor {
                                 text_button(ui, Icon::Add, &texts.comment_add, ButtonTone::Normal)
                             })
                             .inner
+                            .tip_keys(&texts.comment_add, "⌘Enter")
                             .clicked();
                         ask |= ui
                             .add_enabled_ui(ready, |ui| {

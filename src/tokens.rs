@@ -564,6 +564,40 @@ mod tests {
         }
     }
 
+    /// 流れるグラデーションは、1 つの場所に 1 つだけにします。文字は会話の「作業中…」の行と、内蔵ブラウザの操作中のバナー、
+    /// 枠は入力欄だけです（ツールのカード・ステータスバー・一覧に足すと、同じ「作業中」が何重にも動く）。
+    #[test]
+    fn 流れるグラデーションは決めた場所だけに使う() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(root).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if !name.ends_with(".rs")
+                || ["tokens.rs", "fx.rs", "app_screenshots.rs"].contains(&name.as_str())
+            {
+                continue;
+            }
+            for line in std::fs::read_to_string(&path).unwrap().lines() {
+                let code = line.split("//").next().unwrap();
+                for part in ["flow_text(", "flow_job(", "Border::Flowing("] {
+                    if code.contains(part) {
+                        found.push(format!("{name}: {part}"));
+                    }
+                }
+            }
+        }
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                "composer.rs: Border::Flowing(",
+                "conversation.rs: flow_text(",
+                "status_ui.rs: flow_text(",
+            ]
+        );
+    }
+
     #[test]
     fn 余白は2のほかは4の倍数だけ() {
         for sp in [SP_4, SP_8, SP_12, SP_16, SP_20, SP_24, SP_32, SP_48] {

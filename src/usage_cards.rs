@@ -43,7 +43,6 @@ fn cell_height() -> f32 {
 /// 1 つのアカウントの、左下に出すもの。
 pub(super) struct UsageAccount {
     pub name: String,
-    pub kind: ProviderKind,
     /// 接続の色の点（Claude の接続が 2 つ以上のときだけ）。
     pub dot: Option<Color32>,
     pub limits: Option<Limits>,
@@ -179,26 +178,6 @@ fn level_icon(level: status_ui::GaugeLevel) -> Option<Icon> {
     }
 }
 
-/// 接続の種類ごとの輪の色の組。
-fn ring_hue(kind: ProviderKind) -> fx::RingHue {
-    match kind {
-        ProviderKind::Claude => fx::RingHue::CLAUDE,
-        ProviderKind::Codex => fx::RingHue::CODEX,
-        ProviderKind::Ollama
-        | ProviderKind::OpenAI
-        | ProviderKind::Gemini
-        | ProviderKind::Compatible => fx::RingHue::OTHER,
-    }
-}
-
-/// 輪の中の割合の字の色。ふつうは輪の色、手前と達したときは黄と赤。
-fn percent_color(level: status_ui::GaugeLevel, hue: fx::RingHue) -> Color32 {
-    match level {
-        status_ui::GaugeLevel::Normal => hue.text,
-        other => other.text(),
-    }
-}
-
 /// 割合を `center` の真ん中に太字で書く。値が変わっても字が左右に動かないよう、どの数字も同じ幅の枠に置く。
 fn paint_percent(ui: &Ui, center: Pos2, percent: f32, color: Color32) {
     let font = TextRole::CaptionStrong.font();
@@ -225,7 +204,6 @@ fn paint_percent(ui: &Ui, center: Pos2, percent: f32, color: Color32) {
 
 /// 字を並べ終えた輪 1 つ。
 struct Cell {
-    hue: fx::RingHue,
     percent: f32,
     level: status_ui::GaugeLevel,
     label: Arc<egui::Galley>,
@@ -233,11 +211,10 @@ struct Cell {
 }
 
 impl Cell {
-    fn new(ui: &Ui, l: &L10n, kind: ProviderKind, limit: &Limit, now: u64) -> Self {
+    fn new(ui: &Ui, l: &L10n, limit: &Limit, now: u64) -> Self {
         let percent = limit.percent_at(now);
         let font = TextRole::Caption.font();
         Self {
-            hue: ring_hue(kind),
             percent,
             level: usage_level(percent),
             label: truncated(
@@ -271,8 +248,8 @@ impl Cell {
         let painter = ui.painter();
         let middle = rect.center().x;
         let ring = Pos2::new(middle, rect.top() + status_ui::GAUGE_RING / 2.0);
-        status_ui::paint_gauge_ring(ui, ring, self.percent / 100.0, self.level, self.hue);
-        paint_percent(ui, ring, self.percent, percent_color(self.level, self.hue));
+        status_ui::paint_gauge_ring(ui, ring, self.percent / 100.0, self.level);
+        paint_percent(ui, ring, self.percent, self.level.text());
         let label_y = rect.top() + status_ui::GAUGE_RING + LABEL_GAP + line() / 2.0;
         let mut x = middle - self.label_width() / 2.0;
         if let Some(icon) = level_icon(self.level) {
@@ -354,7 +331,6 @@ impl TanacodeApp {
                 let key = crate::provider::usage_key(profile)?;
                 seen.insert(key.clone()).then(|| UsageAccount {
                     name: profile.name.clone(),
-                    kind: profile.kind,
                     dot: self.profile_dot(profile).map(|(color, _)| color),
                     limits: crate::usage_limit::get(&key),
                 })
@@ -378,10 +354,10 @@ impl TanacodeApp {
         let width = ui.available_width() - 2.0 * OUTER;
         let cells: Vec<Vec<Cell>> = accounts
             .iter()
-            .map(|(account, limits)| {
+            .map(|(_, limits)| {
                 let rings = limits.limits.iter();
                 rings
-                    .map(|limit| Cell::new(ui, &self.l, account.kind, limit, now))
+                    .map(|limit| Cell::new(ui, &self.l, limit, now))
                     .collect()
             })
             .collect();
@@ -601,32 +577,13 @@ mod tests {
     #[test]
     fn カードの字はどれも地との差が_4_5_以上() {
         use status_ui::GaugeLevel;
-        for kind in ProviderKind::ALL {
-            for level in [GaugeLevel::Normal, GaugeLevel::Near, GaugeLevel::Full] {
-                let color = percent_color(level, ring_hue(kind));
-                assert!(contrast(color, CARD_FILL) >= 4.5, "{kind:?} {level:?}");
-            }
+        for level in [GaugeLevel::Normal, GaugeLevel::Near, GaugeLevel::Full] {
+            assert!(contrast(level.text(), CARD_FILL) >= 4.5, "{level:?}");
         }
+        // 余裕のある間は補足の色にし、色は手前と達したときだけに使う。
+        assert_eq!(GaugeLevel::Normal.text(), theme::TEXT_SECONDARY);
         for color in [theme::TEXT_PRIMARY, theme::TEXT_SECONDARY] {
             assert!(contrast(color, CARD_FILL) >= 4.5);
-        }
-    }
-
-    #[test]
-    fn 輪の色は接続の種類で変わり_手前と達したときの色とは紛れない() {
-        assert_ne!(
-            ring_hue(ProviderKind::Claude),
-            ring_hue(ProviderKind::Codex)
-        );
-        // 輪の色はどの位置でも青の成分が 8 割以上で、黄（`WARN`）と赤（`DANGER`）は 8 割に届かない。
-        for hue in ProviderKind::ALL.map(ring_hue) {
-            for step in 0..=10 {
-                let [r, g, b, _] = hue.at(step as f32 / 10.0).to_array();
-                assert!(b >= 0xcc && b >= g.min(r), "{r} {g} {b}");
-            }
-        }
-        for level in [theme::WARN, theme::DANGER] {
-            assert!(level.b() < 0xcc);
         }
     }
 

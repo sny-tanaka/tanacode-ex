@@ -207,7 +207,7 @@ const TAG_HEIGHT: f32 = tokens::COUNT_H;
 /// タグの色合い。色付きの枠はその色の 40%。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TagTone {
-    /// マスター（`IDE`）。
+    /// マスター（役割なので選択の紫は使わず、王冠と `TEXT_SECONDARY` の文字だけ）。
     Master,
     /// ただの印（枠なし・地 `BG_PANEL`・字 `TEXT_SECONDARY`。デザインシステムの「読むだけ」の形。設定の「既定」）。
     Plain,
@@ -217,7 +217,11 @@ impl TagTone {
     /// 地・枠・字の色。
     fn colors(self) -> (Color32, Color32, Color32) {
         match self {
-            Self::Master => (Color32::TRANSPARENT, tokens::IDE_A40, theme::IDE),
+            Self::Master => (
+                Color32::TRANSPARENT,
+                Color32::TRANSPARENT,
+                theme::TEXT_SECONDARY,
+            ),
             Self::Plain => (theme::BG_PANEL, Color32::TRANSPARENT, theme::TEXT_SECONDARY),
         }
     }
@@ -318,7 +322,7 @@ pub(crate) fn paint_corner(ui: &Ui, face: Rect, corner: Corner, ground: Color32)
             );
         }
         Corner::Master => {
-            painter.circle_filled(center, radius, theme::IDE);
+            painter.circle_filled(center, radius, theme::TEXT_SECONDARY);
             Icon::Crown
                 .image(IconSize::Small, theme::BG_CHROME)
                 .paint_at(
@@ -448,25 +452,13 @@ pub(crate) fn paint_gauge(ui: &Ui, rect: Rect, ratio: f32, level: GaugeLevel) {
 }
 
 /// ゲージの輪（左下の利用枠）を `center` に描きます。外の直径は `GAUGE_RING`、太さは棒と同じ `GAUGE_HEIGHT`、地は
-/// `BORDER_STRONG` です。真上から時計回りに満ち、ふつうは `hue` のグラデーション、手前と達したときは
-/// 棒と同じ単色（意味の色を混ぜない）。動かしません。
-pub(crate) fn paint_gauge_ring(
-    ui: &Ui,
-    center: Pos2,
-    ratio: f32,
-    level: GaugeLevel,
-    hue: fx::RingHue,
-) {
+/// `BORDER_STRONG` です。真上から時計回りに満ちます。いつも見えている所なので、ふつうは中の数と同じ補足の色にし、
+/// 色は手前（`WARN`）と達したとき（`DANGER`）だけに使います。動かしません。
+pub(crate) fn paint_gauge_ring(ui: &Ui, center: Pos2, ratio: f32, level: GaugeLevel) {
     let radius = (GAUGE_RING - GAUGE_HEIGHT) / 2.0;
     // 地も同じ描き方にして、満ちた所と縁をそろえる。
-    fx::paint_arc(ui, center, radius, GAUGE_HEIGHT, 1.0, |_| {
-        theme::BORDER_STRONG
-    });
-    let color = move |along: f32| match level {
-        GaugeLevel::Normal => hue.at(along),
-        other => other.fill(),
-    };
-    fx::paint_arc(ui, center, radius, GAUGE_HEIGHT, ratio, color);
+    fx::paint_arc(ui, center, radius, GAUGE_HEIGHT, 1.0, theme::BORDER_STRONG);
+    fx::paint_arc(ui, center, radius, GAUGE_HEIGHT, ratio, level.text());
 }
 
 /// 文字の並びの中に置くゲージ（幅 `width`・高さ 4）。
@@ -497,7 +489,7 @@ pub(crate) enum BannerMark {
     Pulse,
     /// 人の対応待ち（アイコン 18 `WARN`）。
     Await(Icon),
-    /// 案内（アイコン 18 `IDE`）。
+    /// 案内（アイコン 18 `TEXT_SECONDARY`）。
     Guide(Icon),
     /// 注意（Warning `WARN`）。
     Caution,
@@ -514,7 +506,9 @@ impl BannerMark {
         match self {
             Self::Pulse => paint_dot(ui, center, Dot::Waiting),
             Self::Await(icon) => icon.paint(ui, center, IconSize::Medium, theme::WARN),
-            Self::Guide(icon) => icon.paint(ui, center, IconSize::Medium, theme::IDE),
+            Self::Guide(icon) => {
+                icon.paint(ui, center, IconSize::Medium, theme::TEXT_SECONDARY);
+            }
             Self::Caution => Icon::Warning.paint(ui, center, IconSize::Medium, theme::WARN),
             Self::Error => Icon::ErrorCircle.paint(ui, center, IconSize::Medium, theme::DANGER),
             Self::Working => paint_spinner(ui, center, SpinnerSize::Medium),
@@ -666,9 +660,6 @@ impl<'a> Banner<'a> {
 
 /// 空の状態の最大の幅。
 const EMPTY_MAX_WIDTH: f32 = 320.0;
-/// アイコンの枠の大きさ（ふつう・小さい形）。
-const EMPTY_ICON_BOX: f32 = 40.0;
-const EMPTY_ICON_BOX_SMALL: f32 = 32.0;
 
 /// 空の状態を置く場所。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -677,7 +668,7 @@ pub(crate) enum EmptyPlace {
     Center,
     /// パネルの上から 1/3。
     Panel,
-    /// パネルの中の区切りの空（小さい形: 内側 16×12・アイコンの枠 32・説明なし）。
+    /// パネルの中の区切りの空（小さい形: 内側 16×12・説明なし）。
     Section,
 }
 
@@ -703,7 +694,7 @@ impl<'a> EmptyState<'a> {
         }
     }
 
-    /// エラーの形（`DANGER` の枠のアイコン。説明は生のメッセージを等幅 12 で出す）。
+    /// エラーの形（`DANGER` のアイコン。説明は生のメッセージを等幅 12 で出す）。
     pub(crate) fn error(icon: Icon, title: &'a str, message: &'a str) -> Self {
         Self {
             error: true,
@@ -712,7 +703,7 @@ impl<'a> EmptyState<'a> {
         }
     }
 
-    /// 説明（13 `TEXT_SECONDARY`・2 行まで）。どうすれば埋まるか。
+    /// 説明（13 `TEXT_SECONDARY`・2 行まで）。次にする操作だけを、2 行で切れない長さで書きます。
     pub(crate) fn body(mut self, body: &'a str) -> Self {
         self.body = Some(body);
         self
@@ -759,10 +750,16 @@ impl<'a> EmptyState<'a> {
                         .inner_margin(Margin::symmetric(margin_x as i8, margin_y as i8))
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 0.0;
-                            self.paint_icon(ui, small);
-                            ui.add_space(tokens::SP_12);
+                            // 押せないので枠で囲まず、「何も無い」ことを列でいちばん目立たせない。
+                            let (icon, title) = if self.error {
+                                (theme::DANGER, theme::TEXT_HEADING)
+                            } else {
+                                (theme::TEXT_SECONDARY, theme::TEXT_SECONDARY)
+                            };
+                            self.icon.show(ui, IconSize::Large, icon);
+                            ui.add_space(tokens::SP_8);
                             ui.add(
-                                text(TextRole::Title, self.title, theme::TEXT_HEADING)
+                                text(TextRole::Title, self.title, title)
                                     .wrap_mode(egui::TextWrapMode::Truncate),
                             );
                             if let (Some(body), false) = (self.body, small) {
@@ -818,27 +815,6 @@ impl<'a> EmptyState<'a> {
         let height = response.response.rect.height();
         ui.data_mut(|data| data.insert_temp(id, height));
         clicked
-    }
-
-    fn paint_icon(&self, ui: &mut Ui, small: bool) {
-        let side = if small {
-            EMPTY_ICON_BOX_SMALL
-        } else {
-            EMPTY_ICON_BOX
-        };
-        let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
-        let (border, color) = if self.error {
-            (tokens::DANGER_A40, theme::DANGER)
-        } else {
-            (theme::BORDER_STRONG, theme::TEXT_SECONDARY)
-        };
-        ui.painter().rect_stroke(
-            rect,
-            tokens::radius(tokens::R_MD),
-            Stroke::new(1.0, border),
-            egui::StrokeKind::Inside,
-        );
-        self.icon.paint(ui, rect.center(), IconSize::Large, color);
     }
 }
 

@@ -95,9 +95,6 @@ const WINDOW_BUTTONS_WIDTH: f32 = 72.0;
 const LOGO_TEXT_HEIGHT: f32 = 18.0;
 /// 上の帯のロゴの絵の大きさ。
 const LOGO_SIZE: f32 = 22.0;
-/// はじめの画面のロゴの絵の大きさ。
-/// 会話の始めの画面のロゴ（空の状態の部品と大きさをそろえる）。
-const START_LOGO_SIZE: f32 = tokens::AV_48;
 /// 初めての起動の画面のロゴ。
 const WELCOME_LOGO_SIZE: f32 = tokens::AV_64;
 const STATUSBAR_HEIGHT: f32 = tokens::BAR_STATUS;
@@ -117,8 +114,6 @@ enum AgentHeaderAction {
 const AGENT_HEADER_GAUGE: f32 = 104.0;
 /// エージェントの見出しで、操作をしまってでも題に残す幅。
 const AGENT_HEADER_TITLE_MIN: f32 = 120.0;
-/// 実行が終わったツールカードの枠のグラデーションが消えるまでの秒数。
-const CARD_FADE_SECS: f32 = 0.6;
 
 /// 画面の文言。
 #[derive(Clone)]
@@ -814,23 +809,6 @@ fn until_next_second(seconds: f64) -> Duration {
     Duration::from_secs_f64(left.clamp(0.001, 1.0))
 }
 
-/// 経過時間の表記（5秒・1分5秒・1時間2分。Claude Code の画面と同じ刻み）。
-fn elapsed_text(seconds: f64, l: &L10n) -> String {
-    let total = seconds as usize;
-    let (hours, minutes, seconds) = (total / 3600, total % 3600 / 60, total % 60);
-    if hours > 0 {
-        l.t("elapsed_hours")
-            .replace("{h}", &hours.to_string())
-            .replace("{m}", &minutes.to_string())
-    } else if minutes > 0 {
-        l.t("elapsed_minutes")
-            .replace("{m}", &minutes.to_string())
-            .replace("{s}", &seconds.to_string())
-    } else {
-        l.tn("seconds", seconds)
-    }
-}
-
 /// 読み込んだツールの「終わった時刻」。ずっと前に終わったものとして描きます。
 const LOADED_AT: f64 = -1.0e6;
 /// 1 MB のバイト数（取り込めない会話ログの大きさを MB で出すとき）。
@@ -1310,8 +1288,6 @@ struct Agent {
     /// `run_workflow` の呼び出し（id）ごとの進み具合と、DB から読もうとした呼び出し。
     workflows: HashMap<String, WorkflowView>,
     workflows_loaded: HashSet<String>,
-    /// 何も頼んでいない画面を出し始めた時刻（ふわっと出す動きに使います）。
-    opened_at: Option<f64>,
     /// Provider 側で続いている会話（Claude Code の会話の ID など）。次の依頼を続きから始めるのに使います。
     provider_session: Option<ProviderSession>,
     /// 立ち上げたままの CLI の置き場（CLI で動く接続のとき）。閉じるのは `provider::close_live` だけ（保存はしません）。
@@ -1536,7 +1512,6 @@ impl Agent {
             open_tools: HashSet::new(),
             workflows: HashMap::new(),
             workflows_loaded: HashSet::new(),
-            opened_at: None,
             provider_session: None,
             live: crate::provider::LiveSlot::default(),
             last_active: 0,
@@ -2583,8 +2558,12 @@ struct OverviewView {
     open: HashMap<i64, Vec<channel_memo::Note>>,
     /// 閉じたカードも見る。
     show_closed: bool,
-    /// 区切りごとの、足すカードの題名。
-    drafts: HashMap<&'static str, String>,
+    /// チャンネル（ID）と区切りごとの、追加するカードの題名の書きかけ。書きかけがある区切りの欄は開いたままにします。
+    drafts: HashMap<(String, &'static str), String>,
+    /// 追加の欄を開いている区切り。
+    adding: Option<channel_memo::Section>,
+    /// 追加の欄にフォーカスを移す（開いたときと、続けて追加するとき）。
+    focus_add: bool,
     /// 書き換えているカード（ID・題名・本文）。
     editing: Option<(i64, String, String)>,
 }
@@ -9361,10 +9340,8 @@ impl TanacodeApp {
         let index = index.min(images.len() - 1);
         let count = images.len();
         let l = self.l.clone();
-        let title = l
-            .t("image_viewer_title")
-            .replace("{i}", &(index + 1).to_string())
-            .replace("{n}", &count.to_string());
+        // 何枚目かは、下の操作の間に出す。
+        let title = l.t("image_viewer_title");
         let close_label = l.t("close");
         let texture = self.viewer_image(ui, &images[index]);
         let mut step: Option<usize> = None;
@@ -11238,7 +11215,6 @@ impl TanacodeApp {
         let agent = &mut self.agents[index];
         agent.unread = false;
         agent.to_latest = true;
-        agent.opened_at = None;
         // 場所を変えたその場で下書きをしまう（同じ描画の中で、違う場所の欄に文が入らないように）。
         self.sync_drafts();
     }
@@ -16854,7 +16830,7 @@ impl TanacodeApp {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = tokens::SP_8;
             let size = tokens::TextRole::Caption.size();
-            if let Some(key) = agent.waiting_key(WaitingPlace::StatusBar) {
+            if let Some(key) = agent.waiting_key() {
                 if agent.waits_only_for_login() {
                     // ログインを待つときは、鍵のアイコンで「ログイン」と分かるようにする。
                     Icon::Key.show(ui, IconSize::Small, theme::WARN);
@@ -16864,17 +16840,17 @@ impl TanacodeApp {
                 ui.label(RichText::new(self.l.t(key)).size(size).color(theme::WARN));
             } else if agent.busy {
                 status_ui::spinner(ui, SpinnerSize::Small);
-                // 中断の合図を出したあとは、止まるまで「止めています」にする。
-                let text = if agent
-                    .cancel
-                    .as_ref()
-                    .is_some_and(|handle| handle.is_cancelled())
-                {
-                    self.l.t("cancelling")
+                // 中断の合図を出したあとは、止まるまで「停止しています」にする。接続とモデルは右に出している。
+                let key = if agent.stopping() {
+                    "cancelling"
                 } else {
-                    format!("{} {}", agent.current_label, self.l.t("agent_running"))
+                    "agent_running"
                 };
-                fx::flow_text(ui, &text, size);
+                ui.label(
+                    RichText::new(self.l.t(key))
+                        .size(size)
+                        .color(theme::TEXT_SECONDARY),
+                );
             } else {
                 // 成功と失敗の知らせはトーストに出し、ここは今の状態（待機）だけにする。
                 status_ui::dot(ui, Dot::Idle);
@@ -17362,7 +17338,7 @@ impl TanacodeApp {
                             | list::Activity::Waiting
                             | list::Activity::Browser => list::Sub::Waiting(&label, &detail),
                             list::Activity::Working | list::Activity::Connecting => {
-                                list::Sub::Working(&label, &detail)
+                                list::Sub::Note(&label, &detail)
                             }
                             list::Activity::Background(_) | list::Activity::Offline => {
                                 list::Sub::Note(&label, &detail)
@@ -18331,7 +18307,6 @@ impl TanacodeApp {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(theme::BG_PANEL))
             .show(ui, |ui| {
-                let logo = self.logo_at(ui.ctx(), START_LOGO_SIZE);
                 let index = self.current();
                 // 見る会話が変わったら、前の会話で読んだ届いた画像を捨てる（覚えたまま増やさない）。
                 if self.sent_file_agent != Some(index) {
@@ -18373,14 +18348,7 @@ impl TanacodeApp {
                     ui,
                     &l,
                     now,
-                    (
-                        logo,
-                        translations,
-                        sent_textures,
-                        row_heights,
-                        &attached,
-                        look,
-                    ),
+                    (translations, sent_textures, row_heights, &attached, look),
                     markdown::Me {
                         name: &me,
                         past: &past_me,
@@ -19607,11 +19575,7 @@ impl TanacodeApp {
         let hint = match thread {
             Some(_) => l.t("thread_composer"),
             None => l
-                .t(if self.channels[index].master_hears_all {
-                    "channel_composer_heard"
-                } else {
-                    "channel_composer"
-                })
+                .t("channel_composer")
                 .replace("{channel}", &self.channels[index].name),
         };
         let candidates = self.mention_candidates(index);
@@ -22321,7 +22285,11 @@ impl TanacodeApp {
 
     /// 入力欄の上のタスクのトレイ（ComposerTray の一覧の箱）。動いているものだけを並べ、無ければ出さない。
     /// 行を押すと「タスク」のパネルでそのカードを開き、裏のコマンドは右の ■ で止める。
+    /// 右の「タスク」のパネルを開いている間は、同じ物を 2 か所に並べないよう出さない（止めるのもパネルでできる）。
     fn task_tray(&mut self, ui: &mut Ui) {
+        if self.side == WorkbenchTab::Tasks {
+            return;
+        }
         let running: Vec<tasks::Task> = self
             .agent_tasks(ui)
             .iter()
@@ -22827,12 +22795,15 @@ impl TanacodeApp {
                         let line = first_line(&hit.post.text).to_owned();
                         let avatar =
                             |ui: &Ui, rect: Rect| self.paint_avatar(ui, rect, &hit.post.author);
-                        let clicked = list::ListRow::new(list::RowKind::Double, &title)
+                        // 受信箱と同じく本文を主にし、書いた人と場所は補足にする。
+                        let clicked = list::ListRow::new(list::RowKind::Double, &line)
+                            .speak(&title)
+                            .title_job(list::highlighted(&line, &terms))
                             .id(egui::Id::unique(("post_search_row", &hit.post.id)))
                             .no_gap()
                             .lead(list::Lead::Avatar(&avatar))
                             // 打った語は太字と強い色で強調する（色だけで分けない）。
-                            .sub(list::Sub::Highlight(&line, &terms))
+                            .sub(list::Sub::Text(&title))
                             .speak_note(Some(&line))
                             .mark(list::Mark::Text(
                                 post_clock(hit.post.created_at, clock),
@@ -24967,6 +24938,7 @@ impl TanacodeApp {
             } else {
                 self.overview_view.open.clear();
                 self.overview_view.editing = None;
+                self.overview_view.adding = None;
             }
             self.overview_view.loaded = Some((channel.clone(), revision, show_closed));
         }
@@ -25067,7 +25039,7 @@ impl TanacodeApp {
                 let title = self
                     .overview_view
                     .drafts
-                    .remove(section.as_str())
+                    .remove(&(channel.clone(), section.as_str()))
                     .unwrap_or_default();
                 channel_memo::add_by_user(&self.memo, &channel, section, &title)
             }
@@ -25128,7 +25100,6 @@ impl TanacodeApp {
         if folder.is_none() {
             let choose_label = self.l.t("choose_workspace_ellipsis");
             choose |= status_ui::EmptyState::new(Icon::Folder, &self.l.t("workspace_none_title"))
-                .body(&self.l.t("welcome"))
                 .action(Icon::Folder, &choose_label, ButtonTone::Primary)
                 .show(ui)
                 .is_some();
@@ -25592,7 +25563,7 @@ impl TanacodeApp {
     fn connections_page(&mut self, ui: &mut Ui, width: f32) {
         let note = |ui: &mut Ui, text: String| widgets::form_help(ui, &text);
         ui.add_space(tokens::SP_4);
-        section_title(ui, self.l.t("connections"));
+        section_title(ui, self.l.t("settings_connections"));
         note(ui, self.l.t("connections_help"));
         ui.add_space(tokens::SP_4);
         let default_id = self.default_connection().map(|profile| profile.id.clone());
@@ -25600,7 +25571,9 @@ impl TanacodeApp {
         let mut remove = None;
         let mut login = None;
         if self.settings.connections.is_empty() {
-            note(ui, self.l.t("connections_empty"));
+            status_ui::EmptyState::new(Icon::Plug, &self.l.t("connections_empty_title"))
+                .body(&self.l.t("connections_empty"))
+                .show(ui);
         }
         for profile in &self.settings.connections {
             let state = if self.models_pending.contains(&profile.id) {
@@ -25863,7 +25836,9 @@ impl TanacodeApp {
         kind: Option<ProviderKind>,
         first: String,
     ) -> Vec<SelectItem<'static, Option<String>>> {
-        let mut items = vec![SelectItem::new(None, Mark::Effort(0), first)];
+        let mut items = vec![
+            SelectItem::new(None, Mark::Effort(0), first).short(self.l.t("effort_default_short")),
+        ];
         if let Some(kind) = kind {
             let efforts = provider::efforts(kind);
             items.extend(efforts.iter().enumerate().map(|(index, effort)| {
@@ -25872,6 +25847,7 @@ impl TanacodeApp {
                     Mark::Effort(widgets::effort_level(index, efforts.len())),
                     self.effort_label(effort),
                 )
+                .short(*effort)
             }));
         }
         items
@@ -25965,9 +25941,7 @@ impl TanacodeApp {
                     };
                     let items = provider::SERVER_IDLE_CHOICES
                         .into_iter()
-                        .map(|minutes| {
-                            SelectItem::new(minutes, Mark::Icon(Icon::Power), label(minutes))
-                        })
+                        .map(|minutes| SelectItem::new(minutes, Mark::None, label(minutes)))
                         .collect();
                     let current = label(form.server.idle_minutes);
                     Select::new("server_idle", items)
@@ -26097,7 +26071,8 @@ impl TanacodeApp {
     /// エフォートを決めていないときの表示（「設定の既定に合わせる（high）」のように、今の既定を添える）。
     fn effort_follow_label(&self, kind: Option<ProviderKind>) -> String {
         let value = match kind.and_then(|kind| self.default_effort(kind)) {
-            Some(effort) => self.effort_label(&effort),
+            // 括弧の中なので、値だけを出す（「high（高）」のように括弧を重ねない）。
+            Some(effort) => effort,
             None => self.l.t("effort_default"),
         };
         self.l
@@ -27413,9 +27388,8 @@ impl TanacodeApp {
                 mcp::ServerState::NeedsLogin { .. } => (theme::WARN, self.l.t("mcp_needs_login")),
                 mcp::ServerState::AuthFailed(_) => (theme::DANGER, self.l.t("mcp_auth_failed")),
             };
-            egui::CollapsingHeader::new(RichText::new(format!("● {}", server.name)).color(color))
-                .id_salt(("mcp_server", &server.name))
-                .show(ui, |ui| {
+            if mcp_server_row(ui, &server.name, color) {
+                ui.indent(("mcp_server_body", &server.name), |ui| {
                     ui.prose(RichText::new(&state).small().color(color));
                     // どの置き場に書いてあるか（全体の設定か、この作業フォルダか）。
                     if let Some(source) = server.source {
@@ -27599,19 +27573,24 @@ impl TanacodeApp {
                         }
                         mcp::ServerState::Connected(tools) => {
                             for tool in tools {
-                                let mut line = tool.name.clone();
-                                if tool.read_only {
-                                    line.push_str(&format!("  [{}]", self.l.t("mcp_read_only")));
-                                }
-                                if tool.destructive {
-                                    line.push_str(&format!("  [{}]", self.l.t("mcp_destructive")));
-                                }
                                 let id = permission::mcp_tool_id(&server.name, &tool.name);
                                 let mut on = self.settings.always_allow.contains(&id);
                                 // 「渡す」の印（外すと、モデルに渡さず、探しても出さず、呼べない）。
                                 let mut offered = !self.settings.mcp_tools_off.contains(&id);
                                 // 名前の行の下に、印を並べる（狭い欄でも、名前と印の文字が重ならない）。
-                                ui.prose(RichText::new(line).small().monospace());
+                                ui.prose(RichText::new(&tool.name).small().monospace());
+                                let tags = [
+                                    (tool.read_only, "mcp_read_only"),
+                                    (tool.destructive, "mcp_destructive"),
+                                ];
+                                if tags.iter().any(|(on, _)| *on) {
+                                    ui.horizontal(|ui| {
+                                        for (_, key) in tags.iter().filter(|(on, _)| *on) {
+                                            let tone = status_ui::TagTone::Plain;
+                                            status_ui::tag(ui, None, &self.l.t(key), tone);
+                                        }
+                                    });
+                                }
                                 ui.horizontal_wrapped(|ui| {
                                     if check(ui, &mut offered, self.l.t("mcp_tool_offered"))
                                         .changed()
@@ -27690,6 +27669,7 @@ impl TanacodeApp {
                         }
                     }
                 });
+            }
         }
         if let Some(name) = retry {
             hub.retry(&name);
@@ -28571,14 +28551,7 @@ impl TanacodeApp {
                     let (rect, _) =
                         ui.allocate_exact_size(Vec2::splat(tokens::AV_48), Sense::hover());
                     self.paint_avatar(ui, rect, &member);
-                    ui.vertical(|ui| {
-                        heading_label(ui, format!("@{}", draft.name));
-                        ui.label(
-                            RichText::new(self.l.t("agents"))
-                                .font(tokens::TextRole::Caption.font())
-                                .color(theme::TEXT_SECONDARY),
-                        );
-                    });
+                    heading_label(ui, format!("@{}", draft.name));
                 });
                 ui.add_space(tokens::SP_8);
                 (edited, _, name_ok) = self.template_editor(ui, &draft, false, Some(index));
@@ -29788,7 +29761,7 @@ impl TanacodeApp {
             self.save_settings();
         }
         ui.prose(
-            RichText::new(self.l.t("tool_groups_help"))
+            RichText::new(self.l.t("tool_groups_note"))
                 .small()
                 .color(theme::TEXT_SECONDARY),
         );
@@ -29866,7 +29839,7 @@ impl TanacodeApp {
             // モデルが決まるまでは保存しない（保存してある値は変えない）。
             JudgeChoice::Pending(connection) => self.judge_connection_pending = Some(connection),
         }
-        widgets::form_help(ui, &self.l.t("judge_model_help"));
+        widgets::form_help(ui, &self.l.t("judge_model_note"));
     }
 
     fn always_allow_section(&mut self, ui: &mut Ui) {
@@ -29886,7 +29859,7 @@ impl TanacodeApp {
             self.set_always_allow(tool, on);
         }
         ui.prose(
-            RichText::new(self.l.t("always_allow_help"))
+            RichText::new(self.l.t("always_allow_note"))
                 .small()
                 .color(theme::TEXT_SECONDARY),
         );
@@ -29930,7 +29903,7 @@ impl TanacodeApp {
             &done,
             ButtonTone::Primary,
         ));
-        let reason_hint = self.l.t("browser_ask_reason");
+        let reason_hint = self.l.t("browser_ask_reason_field");
         let reason = &mut self.browser_ask_reason;
         let mut fields = |ui: &mut Ui| {
             TextField::single(reason)
@@ -30040,7 +30013,7 @@ impl TanacodeApp {
     fn browser_hosts_section(&mut self, ui: &mut Ui, width: f32) {
         ui.add_space(tokens::SP_8);
         section_title(ui, self.l.t("browser_hosts"));
-        widgets::form_help(ui, &self.l.t("browser_hosts_help"));
+        widgets::form_help(ui, &self.l.t("browser_hosts_note"));
         let default_tag = self.l.t("browser_hosts_default");
         for host in crate::browser_hosts::defaults() {
             ui.horizontal(|ui| {
@@ -30437,13 +30410,8 @@ impl TanacodeApp {
         let items = Retention::ALL
             .iter()
             .map(|&retention| {
-                let icon = if retention.days().is_some() {
-                    Icon::Trash
-                } else {
-                    Icon::Archive
-                };
                 let text = self.retention_label(retention, &preview);
-                SelectItem::new(Some(retention), Mark::Icon(icon), text)
+                SelectItem::new(Some(retention), Mark::None, text)
             })
             .collect();
         let mut chosen = self.settings.archive_retention;
@@ -30496,13 +30464,7 @@ impl TanacodeApp {
         };
         let items = compact::AUTO_PERCENTS
             .iter()
-            .map(|percent| {
-                SelectItem::new(
-                    *percent,
-                    Mark::Icon(Icon::Compress),
-                    label(*percent, &self.l),
-                )
-            })
+            .map(|percent| SelectItem::new(*percent, Mark::None, label(*percent, &self.l)))
             .collect();
         Select::new("auto_compact", items)
             .width(width)
@@ -30515,7 +30477,7 @@ impl TanacodeApp {
             .width(width)
             .show(ui);
         ui.prose(
-            RichText::new(self.l.t("auto_compact_help"))
+            RichText::new(self.l.t("auto_compact_note"))
                 .small()
                 .color(theme::TEXT_SECONDARY),
         );
@@ -30553,9 +30515,7 @@ impl TanacodeApp {
         };
         let items = crate::provider::LIVE_IDLE_CHOICES
             .iter()
-            .map(|minutes| {
-                SelectItem::new(*minutes, Mark::Icon(Icon::Power), label(*minutes, &self.l))
-            })
+            .map(|minutes| SelectItem::new(*minutes, Mark::None, label(*minutes, &self.l)))
             .collect();
         Select::new("live_idle", items)
             .width(width)
@@ -30942,7 +30902,7 @@ impl TanacodeApp {
                     .replace("{name}", &channel_name),
             )
         } else {
-            (Icon::Chat, l.t("channel_create_title"))
+            (Icon::Hash, l.t("channel_create_title"))
         };
         let close_label = l.t("close");
         let step = usize::from(draft.adding);
@@ -30991,6 +30951,11 @@ impl TanacodeApp {
                                 ui.horizontal(|ui| {
                                     // 高さを先に決め、名前を右の部品の真ん中にそろえる。
                                     ui.set_min_height(tokens::CTL_MD);
+                                    let (face, _) = ui.allocate_exact_size(
+                                        Vec2::splat(tokens::AV_24),
+                                        Sense::hover(),
+                                    );
+                                    self.paint_template_avatar(ui, face, template);
                                     ui.label(
                                         RichText::new(format!("@{}", template.name))
                                             .font(tokens::TextRole::Body.font()),
@@ -31069,61 +31034,39 @@ impl TanacodeApp {
                 choose_folder =
                     folder_row(ui, l, draft.workspace.as_deref(), "choose_folder", true);
                 ui.add_space(tokens::SP_8);
-                // チャンネルマスター（必須）と、ほかの参加者は枠を分ける。
                 caption(ui, l.t("channel_create_master"));
-                Frame::new()
-                    .stroke(Stroke::new(1.0, theme::BORDER_FOCUS))
-                    .corner_radius(tokens::radius(tokens::R_SM))
-                    .inner_margin(tokens::pad(tokens::SP_8, tokens::SP_8))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            // 行の高さを先に取り、札と選ぶ欄の上下の真ん中をそろえる。
-                            ui.set_min_height(tokens::CTL_MD);
-                            status_ui::tag(
-                                ui,
-                                Some(Icon::Crown),
-                                &l.t("post_master_tag"),
-                                status_ui::TagTone::Master,
-                            );
-                            // 選べるテンプレが無ければ、欄の代わりに、作る入口を出す。
-                            if self.templates.is_empty() {
-                                return;
-                            }
-                            let app: &Self = self;
-                            let painters: Vec<widgets::MarkPainter<'_>> = app
-                                .templates
-                                .iter()
-                                .map(|template| {
-                                    Box::new(move |ui: &Ui, rect: Rect| {
-                                        app.paint_template_avatar(ui, rect, template);
-                                    })
-                                        as Box<dyn Fn(&Ui, Rect) + '_>
-                                })
-                                .collect();
-                            let items = app
-                                .templates
-                                .iter()
-                                .zip(&painters)
-                                .map(|(template, paint)| {
-                                    SelectItem::new(
-                                        Some(template.id.clone()),
-                                        Mark::Paint(paint.as_ref()),
-                                        format!("@{}", template.name),
-                                    )
-                                })
-                                .collect();
-                            Select::new("channel_master", items)
-                                .width(240.0)
-                                .placeholder(l.t("channel_master_pick"))
-                                .filter_hint(l.t("select_filter"))
-                                .show(ui, &mut draft.master);
-                        });
-                        if self.templates.is_empty() {
-                            ui.add_space(tokens::SP_4);
-                            new_template = no_templates(ui, l);
-                        }
-                    });
+                // 選べるエージェント定義が無ければ、欄の代わりに、作成する入口を出す。
+                if self.templates.is_empty() {
+                    new_template = no_templates(ui, l);
+                } else {
+                    let app: &Self = self;
+                    let painters: Vec<widgets::MarkPainter<'_>> = app
+                        .templates
+                        .iter()
+                        .map(|template| {
+                            Box::new(move |ui: &Ui, rect: Rect| {
+                                app.paint_template_avatar(ui, rect, template);
+                            }) as Box<dyn Fn(&Ui, Rect) + '_>
+                        })
+                        .collect();
+                    let items = app
+                        .templates
+                        .iter()
+                        .zip(&painters)
+                        .map(|(template, paint)| {
+                            SelectItem::new(
+                                Some(template.id.clone()),
+                                Mark::Paint(paint.as_ref()),
+                                format!("@{}", template.name),
+                            )
+                        })
+                        .collect();
+                    Select::new("channel_master", items)
+                        .width(width)
+                        .placeholder(l.t("channel_master_pick"))
+                        .filter_hint(l.t("select_filter"))
+                        .show(ui, &mut draft.master);
+                }
                 if let Some(problem) = draft.problem {
                     ui.prose(
                         RichText::new(l.t(problem))
@@ -31214,214 +31157,131 @@ impl TanacodeApp {
                         ui.add_space(((height - content) / 2.0).max(tokens::SP_24));
                         let top = ui.cursor().top();
                         ui.vertical_centered(|ui| {
-                            ui.set_max_width(520.0);
-                            let (rect, _) =
-                                ui.allocate_exact_size(Vec2::splat(64.0), Sense::hover());
-                            egui::Image::from_texture((logo, Vec2::splat(64.0))).paint_at(ui, rect);
+                            let size = Vec2::splat(WELCOME_LOGO_SIZE);
+                            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                            egui::Image::from_texture((logo, size)).paint_at(ui, rect);
                             ui.add_space(tokens::SP_16);
                             ui.prose(
                                 RichText::new(self.l.t("welcome_heading"))
-                                    .size(tokens::TextRole::Display.size())
+                                    .font(tokens::TextRole::Display.font())
                                     .color(theme::TEXT_HEADING),
                             );
-                            ui.add_space(tokens::SP_8);
-                            ui.add(Prose::new(
-                                RichText::new(self.l.t("welcome_lead"))
-                                    .size(tokens::TextRole::Body.size())
-                                    .color(theme::TEXT_SECONDARY),
-                            ));
                         });
                         ui.add_space(tokens::SP_20);
                         let connected = self.default_connection().cloned();
                         let workspace = settings_workspace(&self.settings);
+                        // 今のステップ（済んでいない最初の物）だけを開く。済んだ物と先の物は 1 行にする。
+                        let done = [
+                            !profile_step.is_open(),
+                            connected.is_some(),
+                            !self.templates.is_empty(),
+                            false,
+                        ];
+                        let current = done.iter().position(|done| !done).unwrap_or(3);
+                        let state = |index: usize| {
+                            if done[index] {
+                                WelcomeStep::Done
+                            } else if index == current {
+                                WelcomeStep::Current
+                            } else {
+                                WelcomeStep::Later
+                            }
+                        };
                         ui.vertical_centered(|ui| {
-                            ui.set_max_width(520.0);
-                            let step =
-                                |ui: &mut Ui,
-                                 number: &str,
-                                 title: String,
-                                 done: bool,
-                                 body: &mut dyn FnMut(&mut Ui)| {
-                                    Frame::new()
-                                        .fill(theme::BG_CHROME)
-                                        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
-                                        .corner_radius(tokens::radius(tokens::R_MD))
-                                        .inner_margin(tokens::pad(tokens::SP_16, tokens::SP_12))
-                                        .show(ui, |ui| {
-                                            ui.set_width(488.0);
-                                            ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                                                ui.spacing_mut().item_spacing.y = tokens::SP_8;
-                                                ui.horizontal(|ui| {
-                                                    let mark = if done { "✓" } else { number };
-                                                    let color = if done {
-                                                        theme::OK
-                                                    } else {
-                                                        theme::TEXT_SECONDARY
-                                                    };
-                                                    ui.label(
-                                                        RichText::new(mark)
-                                                            .size(tokens::TextRole::Chat.size())
-                                                            .color(color),
-                                                    );
-                                                    ui.label(
-                                                        RichText::new(title)
-                                                            .size(tokens::TextRole::Chat.size())
-                                                            .color(theme::TEXT_HEADING),
-                                                    );
-                                                });
-                                                body(ui);
-                                            });
-                                        });
-                                };
+                            ui.set_max_width(tokens::DLG_LG);
+                            ui.spacing_mut().item_spacing.y = tokens::SP_8;
                             let note = |ui: &mut Ui, text: String| {
-                                ui.add(Prose::new(
-                                    RichText::new(text)
-                                        .size(tokens::TextRole::Label.size())
-                                        .color(theme::TEXT_SECONDARY),
-                                ));
+                                ui.add(wrapped_label(text));
                             };
                             let l = &self.l;
-                            step(
+                            let change = l.t("welcome_profile_change");
+                            // 1. 名前とアイコン。
+                            let name = format!("@{}", self.user_name());
+                            let avatar = |ui: &Ui, rect: Rect| {
+                                self.paint_avatar(ui, rect, &Member::User);
+                            };
+                            profile_action.reopen = welcome_step(
                                 ui,
-                                "1",
-                                l.t("welcome_profile"),
-                                !profile_step.is_open(),
+                                (1, state(0), &l.t("welcome_profile")),
+                                (Some(&avatar), &name, Some(&change)),
                                 &mut |ui| {
                                     profile_action = self.profile_step_body(ui, &mut profile_step);
                                 },
                             );
-                            ui.add_space(tokens::SP_12);
-                            step(
+                            // 2. 接続。
+                            let name = connected
+                                .as_ref()
+                                .map(|profile| profile.name.clone())
+                                .unwrap_or_default();
+                            open_settings |= welcome_step(
                                 ui,
-                                "2",
-                                l.t("welcome_connect"),
-                                connected.is_some(),
-                                &mut |ui| match &connected {
-                                    Some(profile) => {
-                                        note(
-                                            ui,
-                                            l.t("welcome_connected")
-                                                .replace("{name}", &profile.name),
-                                        );
-                                        if icon_text_button(
-                                            ui,
-                                            Icon::Add,
-                                            &l.t("welcome_more_connections"),
-                                        )
-                                        .clicked()
-                                        {
-                                            open_settings = true;
-                                        }
-                                    }
-                                    None => {
-                                        note(ui, l.t("welcome_connect_help"));
-                                        if icon_text_button(ui, Icon::Gear, &l.t("settings_open"))
-                                            .clicked()
-                                        {
-                                            open_settings = true;
-                                        }
-                                    }
-                                },
-                            );
-                            ui.add_space(tokens::SP_12);
-                            // テンプレを 1 つ、人が作る。どの接続とモデルで動くかを、ここで見て選ぶ。
-                            step(
-                                ui,
-                                "3",
-                                l.t("welcome_template"),
-                                !self.templates.is_empty(),
-                                &mut |ui| match self.templates.as_slice() {
-                                    [] => {
-                                        note(ui, l.t("welcome_template_help"));
-                                        if ui
-                                            .add_enabled_ui(connected.is_some(), |ui| {
-                                                icon_text_button(
-                                                    ui,
-                                                    Icon::Add,
-                                                    &l.t("no_templates_new"),
-                                                )
-                                            })
-                                            .inner
-                                            .clicked()
-                                        {
-                                            new_template = true;
-                                        }
-                                        if connected.is_none() {
-                                            note(ui, l.t("welcome_channel_wait"));
-                                        }
-                                    }
-                                    [only] => {
-                                        note(
-                                            ui,
-                                            format!(
-                                                "@{} · {}",
-                                                only.name,
-                                                self.template_uses(only)
-                                            ),
-                                        );
-                                        if icon_text_button(
-                                            ui,
-                                            Icon::Edit,
-                                            &l.t("welcome_profile_change"),
-                                        )
-                                        .clicked()
-                                        {
-                                            edit_template = Some(only.id.clone());
-                                        }
-                                    }
-                                    many => note(
+                                (2, state(1), &l.t("welcome_connect")),
+                                (None, &name, Some(&l.t("welcome_more_connections"))),
+                                &mut |ui| {
+                                    note(ui, l.t("welcome_connect_help"));
+                                    open_settings |= text_button(
                                         ui,
-                                        many.iter()
-                                            .map(|template| format!("@{}", template.name))
-                                            .collect::<Vec<_>>()
-                                            .join(" "),
-                                    ),
+                                        Icon::Plug,
+                                        &l.t("welcome_connect_open"),
+                                        ButtonTone::Primary,
+                                    )
+                                    .clicked();
                                 },
                             );
-                            ui.add_space(tokens::SP_12);
-                            step(ui, "4", l.t("welcome_channel"), false, &mut |ui| {
-                                note(ui, l.t("welcome_channel_help"));
-                                let folder = workspace
-                                    .as_ref()
-                                    .map(|path| path.to_string_lossy().into_owned())
-                                    .unwrap_or_else(|| l.t("agent_workspace_none"));
-                                ui.horizontal(|ui| {
-                                    if icon_text_button(ui, Icon::Folder, &l.t("choose_folder"))
-                                        .clicked()
-                                    {
-                                        choose = true;
-                                    }
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(folder)
-                                                .size(tokens::TextRole::Label.size())
-                                                .color(theme::TEXT_PRIMARY),
-                                        )
-                                        .truncate(),
+                            // 3. エージェント定義を 1 つ、人が作る。どの接続とモデルで動くかを、ここで見て選ぶ。
+                            let (made, only) = match self.templates.as_slice() {
+                                [only] => (
+                                    format!("@{} · {}", only.name, self.template_uses(only)),
+                                    Some(only.id.clone()),
+                                ),
+                                many => (
+                                    many.iter()
+                                        .map(|template| format!("@{}", template.name))
+                                        .collect::<Vec<_>>()
+                                        .join(" "),
+                                    None,
+                                ),
+                            };
+                            let edit = welcome_step(
+                                ui,
+                                (3, state(2), &l.t("welcome_template")),
+                                (None, &made, only.is_some().then_some(change.as_str())),
+                                &mut |ui| {
+                                    note(ui, l.t("welcome_template_help"));
+                                    new_template |= text_button(
+                                        ui,
+                                        Icon::Add,
+                                        &l.t("no_templates_new"),
+                                        ButtonTone::Primary,
+                                    )
+                                    .clicked();
+                                },
+                            );
+                            if edit {
+                                edit_template = only;
+                            }
+                            // 4. 最初のチャンネル。
+                            welcome_step(
+                                ui,
+                                (4, state(3), &l.t("welcome_channel")),
+                                (None, "", None),
+                                &mut |ui| {
+                                    choose |= folder_row(
+                                        ui,
+                                        l,
+                                        workspace.as_deref(),
+                                        "choose_folder",
+                                        true,
                                     );
-                                });
-                                let ready = connected.is_some() && !self.templates.is_empty();
-                                if ui
-                                    .add_enabled_ui(ready, |ui| {
-                                        text_button(
-                                            ui,
-                                            Icon::Chat,
-                                            &l.t("welcome_create_channel"),
-                                            ButtonTone::Primary,
-                                        )
-                                    })
-                                    .inner
-                                    .clicked()
-                                {
-                                    create = true;
-                                }
-                                // すぐ前の手順で足りない物だけを言う（接続が無いことは、テンプレの手順に出ている）。
-                                if self.templates.is_empty() {
-                                    note(ui, l.t("welcome_template_wait"));
-                                } else if !ready {
-                                    note(ui, l.t("welcome_channel_wait"));
-                                }
-                            });
+                                    create |= text_button(
+                                        ui,
+                                        Icon::Hash,
+                                        &l.t("welcome_create_channel"),
+                                        ButtonTone::Primary,
+                                    )
+                                    .clicked();
+                                },
+                            );
                         });
                         measured = ui.cursor().top() - top;
                     });
@@ -31519,7 +31379,10 @@ impl TanacodeApp {
         )
         .dirty(draft != original)
         .show(ui.ctx(), |parts| {
-            parts.body(|ui| input = self.profile_fields(ui, &member, &mut draft, None));
+            parts.body(|ui| {
+                input =
+                    self.profile_fields(ui, &member, &mut draft, user_profile::ProfileNotes::Dialog)
+            });
             let save_label = self.l.t("save");
             parts.footer(DialogFooter::new().confirm(DialogButton::new(
                 Icon::Check,
@@ -31734,6 +31597,7 @@ impl TanacodeApp {
                 // 片付けている間（`cleaning`）は、どちらも出さずに「片付けています」とだけ出す（戻すと、消している最中の
                 // フォルダで動き出すため）。
                 let row = |ui: &mut Ui,
+                           member: Option<Member>,
                            title: String,
                            cleanable: bool,
                            cleaning: bool,
@@ -31742,6 +31606,11 @@ impl TanacodeApp {
                     ui.horizontal(|ui| {
                         // 高さを先に決め、名前を右のボタンの真ん中にそろえる。
                         ui.set_min_height(tokens::CTL_MD);
+                        if let Some(member) = &member {
+                            let (face, _) =
+                                ui.allocate_exact_size(Vec2::splat(tokens::AV_24), Sense::hover());
+                            self.paint_avatar(ui, face, member);
+                        }
                         ui.label(
                             RichText::new(&title)
                                 .font(tokens::TextRole::Body.font())
@@ -31795,7 +31664,7 @@ impl TanacodeApp {
                 }
                 if kind == ArchiveKind::Channels {
                     for (id, name) in &list.channels {
-                        if row(ui, format!("# {name}"), false, false, false).is_some() {
+                        if row(ui, None, format!("# {name}"), false, false, false).is_some() {
                             restore_channel = Some(id.clone());
                         }
                     }
@@ -31803,6 +31672,7 @@ impl TanacodeApp {
                     for (key, name) in &list.agents {
                         match row(
                             ui,
+                            Some(Member::Agent(key.clone())),
                             format!("@{name}"),
                             list.worktrees.contains(key),
                             cleaning.contains(key),
@@ -32341,8 +32211,7 @@ impl Agent {
         ui: &mut Ui,
         l: &L10n,
         now: f64,
-        (logo, translations, sent_textures, row_heights, attached, quoting): (
-            egui::TextureId,
+        (translations, sent_textures, row_heights, attached, quoting): (
             &std::cell::RefCell<crate::translate::Translations>,
             &conversation::SentImages,
             &virtual_rows::Registry,
@@ -32419,7 +32288,6 @@ impl Agent {
             compacting,
             scroll_to_bottom,
             to_latest,
-            opened_at,
             file_links,
             name,
             reading_spot: reading,
@@ -32442,7 +32310,6 @@ impl Agent {
             streaming: false,
             on_surface: false,
         };
-        let viewport_height = ui.available_height();
         let mut latest = JumpToLatest::new(ui, ("conversation", *id));
         if std::mem::take(to_latest) {
             latest.follow(ui);
@@ -32477,16 +32344,6 @@ impl Agent {
                         ui.set_width(ui.available_width());
                         // 部品の間は `SP_12`（AgentTurn）。
                         ui.spacing_mut().item_spacing = Vec2::new(tokens::SP_8, tokens::SP_12);
-                        if items.is_empty() {
-                            let shown = (now - *opened_at.get_or_insert(now)) as f32;
-                            conversation::start_screen(
-                                ui,
-                                l,
-                                logo,
-                                shown,
-                                viewport_height - tokens::SP_32,
-                            );
-                        }
                         // 見えている所の項目だけを描く（`virtual_rows`）。動いている項目（実行中のツール・書いている
                         // 途中の考え）は、高さが変わり続けるので、見えていなくても描く。
                         let mut rows = VirtualRows::begin(
@@ -32762,12 +32619,13 @@ impl Agent {
                             conversation::stopping_row(ui, l);
                         // 質問と確認のカードは待たないので、ほかの作業をしている間は作業中と出す。
                         } else if *busy && pending_elicitation.is_none() {
-                            // 「作業中… モデル名 · 応答を書いています · 120 トークン · 1分5秒」（tanacode の WorkingNote）。
+                            // 「作業中… モデル名 · 応答を書いています · 120 トークン · 1:05」（tanacode の WorkingNote）。
                             let mut parts = vec![current_label.clone()];
                             parts.extend(working_phase(items, *compacting, l));
                             if let Some(started) = run_started {
                                 let elapsed = (now - *started).max(0.0);
-                                parts.push(elapsed_text(elapsed, l));
+                                // 経過時間は、ツールのカードと同じ形（5:18）にする。
+                                parts.push(conversation::clock_text(elapsed));
                                 // 秒が 1 つ飛んで見えないよう、次の秒の境目で描き直す（見回りの 1 秒に任せると、
                                 // フレームの揺れで境目をまたいで 2 秒進んで見えることがある）。
                                 ui.ctx().request_repaint_after(until_next_second(elapsed));
@@ -32812,9 +32670,11 @@ impl Agent {
         clicked
     }
 
-    /// 確認待ちの行の文（入力欄の上のカードで人の答えを待っているとき）。待っていなければ `None`。
+    /// 会話の中の待機の行の文。確認・質問・ログイン・キーを待つ間は、入力欄の上のカードの見出しが「確認待ち」を出すので
+    /// 出しません。出すのは、この画面にカードが無いブラウザの操作待ちだけです。
     fn waiting_label(&self, l: &L10n) -> Option<String> {
-        self.waiting_key(WaitingPlace::Conversation)
+        self.waiting_key()
+            .filter(|_| !self.waits_for_reply())
             .map(|key| l.t(key))
     }
 
@@ -32833,29 +32693,15 @@ impl Agent {
         })
     }
 
-    /// 人を待っているときの文言の鍵（下の帯か会話の中）。待つものは一覧の印と同じ様子で分けます
-    /// （確認待ちは許可か質問か、ブラウザ待ちはブラウザでの操作）。待っていなければ `None`。
-    fn waiting_key(&self, place: WaitingPlace) -> Option<&'static str> {
+    /// 人を待っているときの文言のキー（ステータスバーと会話の中）。言葉は左の一覧と同じ「確認待ち」「ブラウザの操作待ち」に
+    /// そろえ、ログインとキーの入力だけを待つときはそれと分かる言葉にします。待っていなければ `None`。
+    fn waiting_key(&self) -> Option<&'static str> {
         // 人を待つかだけを見るので、オンラインかどうかは見ない。
         match self.activity(0, false) {
-            list::Activity::Waiting if self.pending_permission.is_some() => {
-                Some("waiting_permission")
-            }
-            // 待っているのがログインのカードだけなら、下の帯は「ログインを待っています」にする。
-            list::Activity::Waiting if self.waits_only_for_login() => Some(match place {
-                WaitingPlace::StatusBar => "waiting_login",
-                WaitingPlace::Conversation => "card_waiting",
-            }),
-            // 待っているのがキーのカードだけなら、下の帯は「キーの入力を待っています」にする。
-            list::Activity::Waiting if self.waits_only_for_secret() => Some(match place {
-                WaitingPlace::StatusBar => "waiting_secret",
-                WaitingPlace::Conversation => "card_waiting",
-            }),
-            list::Activity::Waiting => Some(match place {
-                WaitingPlace::StatusBar => "waiting_question",
-                WaitingPlace::Conversation => "card_waiting",
-            }),
-            list::Activity::Browser => Some("waiting_browser"),
+            list::Activity::Waiting if self.waits_only_for_login() => Some("waiting_login"),
+            list::Activity::Waiting if self.waits_only_for_secret() => Some("waiting_secret"),
+            list::Activity::Waiting => Some("agent_waiting"),
+            list::Activity::Browser => Some("agent_browser_waiting"),
             // 止めている間は、下の帯と会話のそれぞれが「止めています」を出す（人を待つ物ではない）。
             list::Activity::Stopping
             | list::Activity::Working
@@ -33004,7 +32850,7 @@ impl Agent {
 // ---- 部品 ----
 
 /// 答えを待つカード（確認・質問）を描きます。止めている間（`stopping`）は、カードのボタンを押せなくし、見出しの
-/// 「返事を待っています」も出しません（答えると、止めている途中のツールが動き出すため）。「止めています…」は会話の行に
+/// 「確認待ち」も出しません（答えると、止めている途中のツールが動き出すため）。「止めています…」は会話の行に
 /// 1 回だけ出します（`conversation::stopping_row`）。
 fn stopping_guard<R>(
     ui: &mut Ui,
@@ -35216,7 +35062,7 @@ fn stamp_menu(
                 on: !mine(stamp),
             });
         }
-        // 乗せたスタンプの名前と意味（乗せていなければ、そのことを書く）。高さは変えない。
+        // 乗せたスタンプの名前と意味（乗せていなければ空ける）。高さは変えない。
         let (footer, _) =
             ui.allocate_exact_size(Vec2::new(width, STAMP_HOVER_HEIGHT), Sense::hover());
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(footer));
@@ -35244,13 +35090,7 @@ fn stamp_menu(
                     });
                 });
             }
-            None => {
-                child.label(
-                    RichText::new(view.l.t("stamp_pick_hint"))
-                        .font(tokens::TextRole::Caption.font())
-                        .color(theme::TEXT_SECONDARY),
-                );
-            }
+            None => {}
         }
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -35486,7 +35326,15 @@ fn member_list(
             (&sections.1, Some(add_label))
         };
         let plus: Vec<(Icon, &str)> = plus.map(|label| (Icon::Add, label)).into_iter().collect();
-        add |= list::section_header(ui, None, title, Some(group.len()), &plus).is_some();
+        add |= list::section_header(
+            ui,
+            None,
+            title,
+            // マスターはいつも 1 人なので数えない。
+            (!is_master).then_some(group.len()),
+            &plus,
+        )
+        .is_some();
         for (member, name, note) in group {
             let paint = |ui: &Ui, rect: Rect| {
                 avatar(ui, rect, member);
@@ -36375,13 +36223,6 @@ fn paint_status_mark(ui: &Ui, center: Pos2, status: UserStatus) {
     status_ui::paint_dot(ui, center, dot);
 }
 
-/// 人を待っている文を出す場所（下の帯と会話の中で、質問待ちの言い方を変える）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WaitingPlace {
-    StatusBar,
-    Conversation,
-}
-
 /// 一覧の行の 2 段目の頭に出す、様子の言葉（何もしていなければ `None`）。
 fn activity_label(activity: list::Activity, l: &L10n) -> Option<String> {
     match activity {
@@ -36440,6 +36281,154 @@ fn folder_row(
         });
     });
     clicked
+}
+
+/// 初めての起動の案内の、ステップの様子。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WelcomeStep {
+    /// 済んだ（1 行。右に変更の操作）。
+    Done,
+    /// 今のステップ（面を敷いて中身を開く）。
+    Current,
+    /// 先のステップ（番号と見出しだけ）。
+    Later,
+}
+
+/// 済んだステップの右に出す物: 顔（あれば）・決めた中身・変更のボタンの文言（あれば）。
+type WelcomeDone<'a> = (Option<PaintAvatar<'a>>, &'a str, Option<&'a str>);
+
+/// 案内の補足の文（13 `TEXT_SECONDARY`）。
+fn wrapped_label(text: String) -> Prose {
+    Prose::new(
+        RichText::new(text)
+            .font(tokens::TextRole::Label.font())
+            .color(theme::TEXT_SECONDARY),
+    )
+}
+
+/// 案内のステップ 1 つ（番号・様子・見出し）。`body` は今のステップにだけ描きます。済んだステップの変更のボタンが
+/// 押されたら真を返します。
+fn welcome_step(
+    ui: &mut Ui,
+    (number, state, title): (usize, WelcomeStep, &str),
+    (avatar, note, change): WelcomeDone<'_>,
+    body: &mut dyn FnMut(&mut Ui),
+) -> bool {
+    let current = state == WelcomeStep::Current;
+    let mut clicked = false;
+    let mut frame = Frame::new().inner_margin(if current {
+        tokens::pad(tokens::SP_16, tokens::SP_16)
+    } else {
+        tokens::pad(tokens::SP_16, tokens::SP_2)
+    });
+    if current {
+        frame = frame
+            .fill(theme::BG_SURFACE)
+            .corner_radius(tokens::radius(tokens::R_MD));
+    }
+    frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+            ui.spacing_mut().item_spacing.y = tokens::SP_12;
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), tokens::CTL_MD),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = tokens::SP_8;
+                    let (role, color) = if current {
+                        (tokens::TextRole::Title, theme::TEXT_HEADING)
+                    } else {
+                        (tokens::TextRole::Body, theme::TEXT_SECONDARY)
+                    };
+                    let text = |text: String| RichText::new(text).font(role.font()).color(color);
+                    // 番号とチェックは同じ幅に置き、見出しの頭をそろえる。
+                    let (slot, _) =
+                        ui.allocate_exact_size(Vec2::splat(IconSize::Medium.px()), Sense::hover());
+                    if state == WelcomeStep::Done {
+                        Icon::CheckCircle.paint(ui, slot.center(), IconSize::Medium, theme::OK);
+                    } else {
+                        ui.painter().text(
+                            slot.center(),
+                            egui::Align2::CENTER_CENTER,
+                            number,
+                            role.font(),
+                            color,
+                        );
+                    }
+                    ui.label(text(title.to_owned()));
+                    if state != WelcomeStep::Done {
+                        return;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if let Some(change) = change {
+                            clicked =
+                                text_button(ui, Icon::Edit, change, ButtonTone::Quiet).clicked();
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(note)
+                                    .font(tokens::TextRole::Body.font())
+                                    .color(theme::TEXT_PRIMARY),
+                            )
+                            .truncate(),
+                        );
+                        if let Some(avatar) = avatar {
+                            let (rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(tokens::AV_24), Sense::hover());
+                            avatar(ui, rect);
+                        }
+                    });
+                },
+            );
+            if current {
+                body(ui);
+            }
+        });
+    });
+    clicked
+}
+
+/// MCP サーバーの一覧の 1 行（山形・状態の点・名前）。押すと開け閉めし、開いているかを返します。
+fn mcp_server_row(ui: &mut Ui, name: &str, color: Color32) -> bool {
+    let open_id = ui.scope_id().with(("mcp_server_open", name));
+    let mut open = ui.data(|data| data.get_temp::<bool>(open_id).unwrap_or(false));
+    let size = Vec2::new(ui.available_width(), tokens::ROW_SM);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open, name));
+    if ui.is_rect_visible(rect) {
+        if response.hovered() {
+            ui.painter()
+                .rect_filled(rect, tokens::radius(tokens::R_SM), theme::BG_HOVER);
+        }
+        let half = IconSize::Small.px() / 2.0;
+        let y = rect.center().y;
+        let chevron = Pos2::new(rect.left() + tokens::SP_4 + half, y);
+        fx::paint_disclosure(ui, chevron, open_id, open, theme::TEXT_SECONDARY);
+        let dot = Pos2::new(chevron.x + half + tokens::SP_8 + tokens::SP_4, y);
+        ui.painter().circle_filled(dot, status_ui::DOT / 2.0, color);
+        let left = dot.x + tokens::SP_4 + tokens::SP_8;
+        let name = truncated(
+            ui,
+            name,
+            tokens::TextRole::Body.font(),
+            theme::TEXT_PRIMARY,
+            rect.right() - left,
+        );
+        ui.painter().galley(
+            Pos2::new(left, y - name.size().y / 2.0),
+            name,
+            theme::TEXT_PRIMARY,
+        );
+        fx::focus_ring_if_focused(ui, &response, f32::from(tokens::R_SM));
+    }
+    if response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+    {
+        open = !open;
+        ui.data_mut(|data| data.insert_temp(open_id, open));
+    }
+    open
 }
 
 /// 選べるテンプレが 1 つも無いときの、説明と「作る」ボタン。押されたら真を返します。
@@ -36723,7 +36712,7 @@ fn holds_mention(text: &str, post: &Post) -> bool {
     })
 }
 
-/// 概要のタブの区切り 1 つ。見出し・カード・足す欄。
+/// 概要のタブの区切り 1 つ。見出し（右に追加の ＋）・カード・＋ を押した区切りにだけ追加の欄。
 fn overview_section(
     ui: &mut Ui,
     l: &L10n,
@@ -36752,12 +36741,31 @@ fn overview_section(
             .count()
     });
     ui.add_space(tokens::SP_8);
-    list::section_header(ui, Some(icon), &l.t(key), open, &[]);
+    // 進み具合はエージェントが自分のカードを書くので、人が追加する ＋ は出さない。
+    let add = l.t("overview_add");
+    let actions: &[(Icon, &str)] = if section == Section::Progress {
+        &[]
+    } else {
+        &[(Icon::Add, &add)]
+    };
+    let channel = view.loaded.as_ref().map(|(channel, ..)| channel.clone());
+    let draft_key = (channel.unwrap_or_default(), section.as_str());
+    let written = |view: &OverviewView| {
+        view.drafts
+            .get(&draft_key)
+            .is_some_and(|draft| !draft.trim().is_empty())
+    };
+    if list::section_header(ui, Some(icon), &l.t(key), open, actions).is_some() {
+        // 書きかけがある欄は閉じず、そこへ移る。
+        let opens = view.adding != Some(section) || written(view);
+        view.adding = opens.then_some(section);
+        view.focus_add = opens;
+    }
     let name = |id: &str| names.get(id).cloned().unwrap_or_else(|| id.to_owned());
     for card in &cards {
         let closed = card.closed.is_some();
         let editing = view.editing.as_ref().is_some_and(|(id, ..)| *id == card.id);
-        card_row(ui, |ui| {
+        hover_row(ui, ("overview_card", card.id), |ui, active| {
             let color = if closed {
                 theme::TEXT_TERTIARY
             } else if card.checked {
@@ -36784,17 +36792,20 @@ fn overview_section(
             if closed {
                 text = text.strikethrough();
             }
-            // 右の小さいボタン（スレッドを開く・外す）と、その前の間の分を空ける。
+            // 右の小さいボタン（スレッドを開く・外す）は、行に乗せている間だけ出す。その前の間の分も空ける。
             let one = tokens::CTL_SM + ui.spacing().item_spacing.x;
-            let buttons = if card.thread.is_some() {
-                one * 2.0
-            } else {
-                one
+            let buttons = match (active, &card.thread) {
+                (false, _) => 0.0,
+                (true, Some(_)) => one * 2.0,
+                (true, None) => one,
             };
             let width = (ui.available_width() - buttons).max(40.0);
             let response = card_title(ui, width, text);
             if response.clicked() {
                 *action = Some(OverviewAction::Toggle(card.id));
+            }
+            if !active {
+                return;
             }
             if let Some(root) = &card.thread
                 && icon_button(
@@ -36912,7 +36923,6 @@ fn overview_section(
         }
     }
     if cards.is_empty() {
-        // 区切りの空は小さい形（足す欄はそのまま下に出す）。
         let title = l.t(match section {
             Section::Progress => "overview_progress_empty",
             _ => "memo_no_cards",
@@ -36921,31 +36931,35 @@ fn overview_section(
             .place(status_ui::EmptyPlace::Section)
             .show(ui);
     }
-    // 進み具合はエージェントが自分のカードを書くので、人が足す欄は出さない。
-    if section != Section::Progress {
-        let draft = view.drafts.entry(section.as_str()).or_default();
+    if view.adding == Some(section) || written(view) {
+        let draft = view.drafts.entry(draft_key).or_default();
         ui.add_space(tokens::SP_2);
-        ui.horizontal(|ui| {
-            let one = tokens::CTL_SM + ui.spacing().item_spacing.x;
-            let width = (ui.available_width() - one).max(40.0);
-            let response = TextField::single(draft)
-                .width(width)
-                .hint(l.t("overview_add_hint"))
-                .show(ui);
-            let enter =
-                response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-            let clicked = icon_button(
-                ui,
-                Icon::Add,
-                ButtonStyle::Small,
-                &l.t("overview_add"),
-                !draft.trim().is_empty(),
-            )
-            .clicked();
-            if (enter || clicked) && !draft.trim().is_empty() {
-                *action = Some(OverviewAction::Add(section));
+        let response = TextField::single(draft)
+            .id_salt(("overview_add", section.as_str()))
+            .hint(l.t("overview_add_hint"))
+            .show(ui);
+        if view.focus_add && view.adding == Some(section) {
+            // ＋ を押したフレームでは、egui が「欄の外を押した」と見てフォーカスを外すので、次のフレームで移す。
+            if ui.input(|input| input.pointer.any_click()) {
+                ui.ctx().request_repaint();
+            } else {
+                response.request_focus();
+                // カードが多いと欄が画面の外に出るので、見える所まで動かす。
+                response.scroll_to_me(None);
+                view.focus_add = false;
             }
-        });
+        }
+        if response.lost_focus() {
+            let empty = draft.trim().is_empty();
+            if ui.input(|input| input.key_pressed(egui::Key::Enter)) && !empty {
+                // 続けて追加できるよう、欄は開いたままにする。
+                *action = Some(OverviewAction::Add(section));
+                view.adding = Some(section);
+                view.focus_add = true;
+            } else if empty && view.adding == Some(section) {
+                view.adding = None;
+            }
+        }
     }
 }
 
@@ -37011,7 +37025,7 @@ fn memo_list_view(
     for card in &list.cards {
         any = true;
         let closed = card.closed.is_some();
-        card_row(ui, |ui| {
+        hover_row(ui, ("memo_card", card.id), |ui, active| {
             let color = if closed {
                 theme::TEXT_TERTIARY
             } else if card.checked {
@@ -37032,11 +37046,18 @@ fn memo_list_view(
             if closed {
                 text = text.strikethrough();
             }
-            let one = tokens::CTL_SM + ui.spacing().item_spacing.x;
+            let one = if active {
+                tokens::CTL_SM + ui.spacing().item_spacing.x
+            } else {
+                0.0
+            };
             let width = (ui.available_width() - one).max(40.0);
             let response = card_title(ui, width, text);
             if response.clicked() {
                 *toggle = Some(card.id);
+            }
+            if !active {
+                return;
             }
             let (icon, label) = if closed {
                 (Icon::Unarchive, l.t("memo_restore"))
@@ -37101,6 +37122,27 @@ fn card_row<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
         add,
     )
     .inner
+}
+
+/// [`card_row`] のうち、右の操作を「行に乗せている間」か「行の中にフォーカスがある間」だけ出す行。
+/// `add` には出すかが渡ります。乗せているかは行の全幅で見ます（操作の上に動かしても消えない）。
+fn hover_row(ui: &mut Ui, id: impl egui::AsIdSalt, add: impl FnOnce(&mut Ui, bool)) {
+    let rect = Rect::from_min_size(
+        ui.cursor().min,
+        Vec2::new(ui.available_width(), tokens::CTL_SM),
+    );
+    let focus_id = ui.scope_id().with(("hover_row", &id));
+    let focused = ui.data(|data| data.get_temp::<bool>(focus_id).unwrap_or(false));
+    let active = ui.is_enabled() && (ui.rect_contains_pointer(rect) || focused);
+    let row = ui.scope(|ui| card_row(ui, |ui| add(ui, active))).response;
+    let inside = ui
+        .memory(|memory| memory.focused())
+        .and_then(|id| ui.ctx().read_response(id))
+        .is_some_and(|focus| row.rect.contains(focus.rect.center()));
+    if inside != focused {
+        ui.data_mut(|data| data.insert_temp(focus_id, inside));
+        ui.ctx().request_repaint();
+    }
 }
 
 /// 概要とメモのカードの題（幅 `width` の左寄せ。入りきらなければ「…」で切る）。
@@ -37353,10 +37395,10 @@ mod tests {
         assert!(app.agent().pending_permission.is_some());
         app.handle_events(1.0);
         assert!(!matches!(answered.try_recv(), Ok(PermissionAnswer::Allow)));
-        // 許可のボタンは押せず、見出しの「返事を待っています」も出さない。「止めています…」は会話の行に出る。
+        // 許可のボタンは押せず、見出しの「確認待ち」も出さない。「止めています…」は会話の行に出る。
         let allow = app.l.t("allow");
         let stopping = app.l.t("agent_stopping");
-        let waiting = app.l.t("card_waiting");
+        let waiting = app.l.t("agent_waiting");
         let mut harness = harness(app);
         harness.run_steps(2);
         assert!(harness.query_all_by_label(&stopping).count() >= 1);
@@ -39489,19 +39531,23 @@ mod tests {
         assert!(harness.get_all_by_label("cargo test").next().is_some());
         // 開いたカードには出力の終わりが出る。
         assert!(harness.get_all_by_label("compiling").next().is_some());
-        // トレイの ■ で止める。パネルのカードにも同じボタンがあるので、名前の付いたトレイの箱（題「タスク」の領域）の
-        // 中に絞って押す（アイコンバーのボタンとパネルの見出しも「タスク」だが、中に止めるボタンを持つのは箱だけ）。
-        let stop = harness
-            .get_all_by_label("タスク")
-            .find_map(|region| region.query_by_label("停止"))
-            .expect("トレイの箱の中の止めるボタン");
-        stop.click();
+        // パネルを開いている間は、同じ物を並べるトレイを出さない（停止のボタンはパネルのカードの 1 つだけ）。
+        assert!(harness.query_by_label("タスク 1").is_none());
+        assert_eq!(harness.query_all_by_label("停止").count(), 1);
+        // ほかのパネルに切り替えるとトレイに戻る。その ■ で停止する。
+        harness.state_mut().tab = WorkbenchTab::Memo;
+        harness.run_steps(2);
+        harness.get_by_label("タスク 1");
+        harness.get_by_label("停止").click();
         harness.run_steps(2);
         assert!(stopped.try_recv().is_ok());
         // 終わるまでは「止めている途中」: 止めるボタンは押せず、もう一度送らない（「もう終わっていました」も出さない）。
         assert!(harness.query_by_label("停止").is_none());
-        // トレイの行の様子と押せないボタン、パネルのカードの状態と押せないボタン。
-        assert_eq!(harness.get_all_by_label("停止しています").count(), 4);
+        // トレイの行の様子と押せないボタン。パネルを開くと、カードの状態と押せないボタン。
+        assert_eq!(harness.get_all_by_label("停止しています").count(), 2);
+        harness.state_mut().tab = WorkbenchTab::Tasks;
+        harness.run_steps(2);
+        assert_eq!(harness.get_all_by_label("停止しています").count(), 2);
         assert!(harness.state().task_stopping.contains(&id));
         assert!(
             harness
@@ -40180,30 +40226,32 @@ mod tests {
         });
         assert_eq!(harness.state().agent_state(0), Activity::Waiting);
         assert_eq!(
-            harness.state().agents[0].waiting_key(WaitingPlace::Conversation),
-            Some("waiting_permission")
+            harness.state().agents[0].waiting_key(),
+            Some("agent_waiting")
+        );
+        // カードが「確認待ち」を出すので、会話の中の待機の行は出さない。
+        assert_eq!(
+            harness.state().agents[0].waiting_label(&harness.state().l),
+            None
         );
         harness.state_mut().agents[0].pending_permission = None;
         // ブラウザ待ちの間は、下の帯も会話の中も「ブラウザでの操作」を待つ文にする（質問の文にしない）。
         let l = harness.state().l.clone();
         assert_eq!(
-            harness.state().agents[0].waiting_key(WaitingPlace::StatusBar),
-            Some("waiting_browser")
+            harness.state().agents[0].waiting_key(),
+            Some("agent_browser_waiting")
         );
         assert_eq!(
             harness.state().agents[0].waiting_label(&l).as_deref(),
-            Some("ブラウザの操作を待っています")
+            Some("ブラウザの操作待ち")
         );
         assert!(
             harness
-                .query_by_label_contains("ブラウザの操作を待っています")
+                .query_all_by_label("ブラウザの操作待ち")
+                .next()
                 .is_some()
         );
-        assert!(
-            harness
-                .query_by_label_contains("質問への回答を待っています")
-                .is_none()
-        );
+        assert!(harness.query_all_by_label("確認待ち").next().is_none());
         // 「終わった」と答えると、頼みが消えてブラウザ待ちは外れる（作業中に戻る）。
         harness.state().browsers.answer_ask(&key, 7, true, "");
         harness.state_mut().handle_events(0.0);
@@ -40377,10 +40425,13 @@ mod tests {
             finished_at: None,
             judged: Vec::new(),
         }]));
-        app.tab = WorkbenchTab::Tasks;
+        app.tab = WorkbenchTab::Memo;
         let mut harness = harness(app);
         harness.run_steps(2);
         harness.get_by_label("タスク 1");
+        assert!(harness.query_by_label("停止").is_none());
+        harness.state_mut().tab = WorkbenchTab::Tasks;
+        harness.run_steps(2);
         harness
             .get_all_by_label("請求書の税率を調べる")
             .next()
@@ -40742,7 +40793,7 @@ mod tests {
         };
         assert_eq!(
             conversation::group_summary(&app.l, rows),
-            "2件の操作 · 編集 1 · 読み取り 1"
+            "2 件の操作 · 編集 1 · 読み取り 1"
         );
         assert!(rows[0].state == ToolState::Done && rows[1].state == ToolState::Running);
         assert_eq!(rows[0].finished_at, Some(0.0));
@@ -41395,6 +41446,108 @@ mod tests {
             text,
             format!("{name} は利用枠の上限に達しました。{time} に再開します")
         );
+    }
+
+    /// 空の状態の説明は 2 行で切るので、それに収まる長さで書く（幅 272・13 の文字で、日本語は 1 行 20 文字ほど）。
+    #[test]
+    fn 空の状態の説明は_2_行で切れない長さにする() {
+        for (is_ja, limit) in [(true, 40), (false, 84)] {
+            let l = L10n::load(is_ja);
+            for key in [
+                "channel_empty",
+                "channel_empty_heard",
+                "inbox_empty_unread_body",
+                "inbox_empty_body",
+                "saved_empty_body",
+                "threads_empty_body",
+                "drafts_empty_body",
+                "post_search_empty_body",
+                "browser_empty",
+                "memo_empty",
+                "overview_no_channel",
+                "connections_empty",
+                "task_empty_hint",
+            ] {
+                let text = l.t(key);
+                assert_ne!(text, key);
+                assert!(text.chars().count() <= limit, "{key}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn 概要の追加の欄は_見出しの追加を押した区切りにだけ出し_カードの操作は乗せたときだけ出す() {
+        use egui::accesskit::Role;
+        let dir = workspace();
+        let mut app = empty_app(true, dir.path());
+        app.invite_new_agent(0, None, None);
+        let channel = app.channels[0].id.clone();
+        let remember = channel_memo::Section::Remember;
+        channel_memo::add_by_user(&app.memo, &channel, remember, "端数は切り捨て").unwrap();
+        app.view = View::Channel(0);
+        app.tab = WorkbenchTab::Overview;
+        let hint = app.l.t("overview_add_hint");
+        let add = app.l.t("overview_add");
+        let remove = app.l.t("memo_remove_card");
+        let mut harness = harness(app);
+        harness.run_steps(3);
+        // 開いただけでは、欄もカードの × も出ない。追加は進捗のほかの 4 つの見出しにある。
+        assert!(harness.query_by_label(&hint).is_none());
+        assert!(harness.query_by_label(&remove).is_none());
+        let buttons = harness.query_all_by_role_and_label(Role::Button, &add);
+        assert_eq!(buttons.count(), 4);
+        // カードに乗せると × が出て、離すと消える。
+        harness.get_by_label("#1 端数は切り捨て").hover();
+        harness.run_steps(3);
+        assert!(harness.query_by_label(&remove).is_some());
+        harness.hover_at(Pos2::ZERO);
+        harness.run_steps(3);
+        assert!(harness.query_by_label(&remove).is_none());
+        // 「目的」（いちばん上）の追加を押すと、その区切りに 1 つだけ欄が出てフォーカスが入る。
+        let first = harness
+            .query_all_by_role_and_label(Role::Button, &add)
+            .min_by(|a, b| a.rect().top().total_cmp(&b.rect().top()))
+            .unwrap();
+        first.click();
+        harness.run_steps(3);
+        assert_eq!(
+            harness.state().overview_view.adding,
+            Some(channel_memo::Section::Purpose)
+        );
+        for title in ["税率を設定にする", "テストを足す"] {
+            // Enter で追加しても欄は開いたままで、続けて書ける。
+            harness.event(egui::Event::Text(title.to_owned()));
+            harness.run_steps(2);
+            assert_eq!(
+                harness.state().overview_view.drafts[&(channel.clone(), "purpose")],
+                title
+            );
+            harness.key_press(egui::Key::Enter);
+            harness.run_steps(3);
+        }
+        let cards = channel_memo::cards(&harness.state().memo, &channel, false).unwrap();
+        let purpose = cards
+            .iter()
+            .filter(|card| card.section == channel_memo::Section::Purpose);
+        assert_eq!(purpose.count(), 2);
+        // 書きかけのまま Esc を押しても欄は残る。別のチャンネルの欄には出ない。
+        harness.event(egui::Event::Text("書きかけ".to_owned()));
+        harness.run_steps(2);
+        harness.key_press(egui::Key::Escape);
+        harness.run_steps(3);
+        let fields = |harness: &Harness<'static, TanacodeApp>| {
+            harness
+                .get_all_by_role(Role::TextInput)
+                .filter(|node| node.value().as_deref() == Some("書きかけ"))
+                .count()
+        };
+        assert_eq!(fields(&harness), 1);
+        let view = &mut harness.state_mut().overview_view;
+        let draft = view.drafts.remove(&(channel.clone(), "purpose")).unwrap();
+        view.drafts.insert(("other".to_owned(), "purpose"), draft);
+        view.adding = None;
+        harness.run_steps(3);
+        assert_eq!(fields(&harness), 0);
     }
 
     #[test]
@@ -43051,7 +43204,7 @@ mod tests {
         assert_eq!(harness.state().tab, WorkbenchTab::Browser);
         // 何も開いていなければ、空の状態で、開き方を出す。
         harness.get_by_label("No page open");
-        harness.get_by_label("Type a URL above to open it in the selected agent's tab.");
+        harness.get_by_label("Enter a URL above.");
         // 人もアドレス欄から開ける。タブが無ければ、チャンネルの人のタブで開く（エージェントのタブは動かさない）。
         harness
             .get_by_role(egui::accesskit::Role::TextInput)
@@ -43378,22 +43531,10 @@ mod tests {
             .unwrap();
         app.handle_events(0.0);
         app.select_agent(0);
-        assert_eq!(
-            app.agent().waiting_key(WaitingPlace::StatusBar),
-            Some("waiting_login")
-        );
+        assert_eq!(app.agent().waiting_key(), Some("waiting_login"));
         let mut harness = harness(app);
         harness.run_steps(3);
-        assert!(
-            harness
-                .query_by_label_contains("Waiting for sign-in")
-                .is_some()
-        );
-        assert!(
-            harness
-                .query_by_label_contains("Waiting for your answer")
-                .is_none()
-        );
+        assert!(harness.query_all_by_label("Needs sign-in").next().is_some());
     }
 
     #[test]
@@ -43418,7 +43559,7 @@ mod tests {
         app.select_agent(0);
         let mut harness = harness(app);
         harness.run_steps(3);
-        harness.get_by_label("Please sign in");
+        harness.get_by_label("Sign in to an MCP server");
         harness.get_by_label("Later").click();
         harness.run_steps(3);
         assert!(harness.state().agent().login_cards.is_empty());
@@ -43935,9 +44076,7 @@ mod tests {
             .click();
         harness.run_steps(2);
         harness
-            .get_by(|node| {
-                node.placeholder() == Some("What to fix or what concerns you (⌘Enter to add)")
-            })
+            .get_by(|node| node.placeholder() == Some("What to fix or what concerns you"))
             .type_text("rename");
         harness.run_steps(1);
         harness
@@ -48217,13 +48356,13 @@ mod tests {
         let (app, _answered, _dir) = sample_app(false);
         let mut harness = harness(app);
         harness.run_steps(3);
-        assert!(harness.query_by_label("Done").is_none());
+        let detail = "Show details README.md";
+        assert!(harness.query_by_label(detail).is_none());
         harness
             .get_by_label("2 operations · Edit 1 · Read 1")
             .click();
         harness.run_steps(3);
-        harness.get_by_label("Done");
-        harness.get_by_label("Show details README.md").click();
+        harness.get_by_label(detail).click();
         harness.run_steps(3);
         harness.get_by_label("# tanacode-ex\n");
     }
@@ -55583,7 +55722,7 @@ mod tests {
                 match key {
                     "add_reaction" => {
                         // スタンプ選びが開き、選ぶと付く。
-                        let hint = harness.state().l.t("stamp_pick_hint");
+                        let hint = harness.state().l.t("stamp_add_menu");
                         assert_eq!(harness.query_all_by_label(&hint).count(), 1);
                         let name = harness.state().stamps()[0].name.clone();
                         let stamp = harness.get_by_label(&name).rect().center();
@@ -55624,7 +55763,7 @@ mod tests {
         }
         harness.run_steps(4);
         let key = if stamps {
-            "stamp_pick_hint"
+            "stamp_add_menu"
         } else {
             "copy_text"
         };
@@ -58315,18 +58454,17 @@ mod tests {
         // 境目のすぐ手前でも、0 にはしない（すぐ描き直し続けない）
         assert!(until_next_second(6.9999999).as_secs_f64() >= 0.001);
         // 表記が変わるのは、まさにその境目
-        let l = L10n::load(true);
         let at = 5.25 + until_next_second(5.25).as_secs_f64();
-        assert_eq!(elapsed_text(at - 1e-6, &l), "5秒");
-        assert_eq!(elapsed_text(at, &l), "6秒");
+        assert_eq!(conversation::clock_text(at - 1e-6), "0:05");
+        assert_eq!(conversation::clock_text(at), "0:06");
     }
 
     #[test]
     fn 作業中の行に段階とトークンと経過時間を出す() {
         let l = L10n::load(true);
-        assert_eq!(elapsed_text(5.4, &l), "5秒");
-        assert_eq!(elapsed_text(65.0, &l), "1分5秒");
-        assert_eq!(elapsed_text(3720.0, &l), "1時間2分");
+        assert_eq!(conversation::clock_text(5.4), "0:05");
+        assert_eq!(conversation::clock_text(65.0), "1:05");
+        assert_eq!(conversation::clock_text(3720.0), "1:02:00");
         assert_eq!(working_phase(&[], false, &l), vec!["応答を待っています"]);
         let writing = [ChatItem::Assistant {
             label: String::new(),
@@ -62369,8 +62507,7 @@ mod tests {
         let dir = workspace();
         let mut harness = harness(welcome_app(dir.path()));
         harness.run_steps(3);
-        // 見本は候補の名前で出るが、決めるまで設定は変わらない。
-        harness.get_by_label("@hanako");
+        // 欄には候補の名前が入るが、決めるまで設定は変わらない。
         assert_eq!(harness.state().user_name(), "user");
         harness.get_by_label("Icon 4").click();
         harness.run_steps(3);
@@ -65030,12 +65167,12 @@ mod tests {
         let dir = workspace();
         let mut harness = harness_sized(welcome_app(dir.path()), egui::vec2(1280.0, 1200.0));
         harness.run_steps(6);
-        harness.get_by_label("Create an agent definition first.");
-        // ボタンも ⌘N も効かない。
-        harness.get_by_label("Create channel").scroll_to_me();
-        harness.run_steps(3);
-        harness.get_by_label("Create channel").click();
-        harness.run_steps(3);
+        // 名前は後回しにできる。今のステップだけが開き、チャンネルを作るボタンはまだ無い。
+        harness.get_by_label("Decide later").click();
+        harness.run_steps(6);
+        assert_eq!(harness.state().user_name(), "user");
+        assert!(harness.query_by_label("Create channel").is_none());
+        // ⌘N も効かない。
         harness.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::N);
         harness.run_steps(3);
         assert!(harness.state().channel_draft.is_none());
@@ -65063,11 +65200,6 @@ mod tests {
         harness.run_steps(6);
         // できた物と、使う接続・モデルが手順に出て、チャンネルを作れるようになる。
         harness.get_by_label("@agent · Ollama · example-model");
-        assert!(
-            harness
-                .query_by_label("Create an agent definition first.")
-                .is_none()
-        );
         harness.get_by_label("Create channel").scroll_to_me();
         harness.run_steps(3);
         harness.get_by_label("Create channel").click();
@@ -71102,7 +71234,7 @@ mod tests {
         assert!(harness.query_by_label("Connection").is_none());
         // エディタは縦のバーのパネルと並んで、いつも真ん中に出ている。
         assert_eq!(harness.state().center, WorkbenchTab::Editor);
-        harness.get_by_label("Select a file to view it here");
+        harness.get_by_label("No file open");
         // 左下の「設定」で、設定の窓が接続のページで開く。
         harness.get_by_label("Settings").click();
         harness.run_steps(3);
@@ -71138,15 +71270,13 @@ mod tests {
         let mut harness = harness(app);
         harness.run_steps(3);
         harness.get_by_label("Welcome to tanacode-ex");
-        harness.get_by_label("Register a connection first.");
-        // 接続が無いうちは、チャンネルを作るボタンを押しても何も起きない（窓の下に続くので、送ってから押す）。
-        harness.get_by_label("Create channel").scroll_to_me();
+        // 開いているのは今のステップだけ。名前を後回しにすると、接続の登録に進む。
+        assert!(harness.query_by_label("Register a connection…").is_none());
+        harness.get_by_label("Decide later").click();
         harness.run_steps(3);
-        harness.get_by_label("Create channel").click();
-        harness.run_steps(3);
-        assert!(harness.state().channels.is_empty());
-        // 設定の窓は、どのページを開いても案内の上で動く。
-        harness.get_by_label("Settings…").click();
+        assert!(harness.query_by_label("Create channel").is_none());
+        // 設定のダイアログは、どのページを開いても案内の上で動く。
+        harness.get_by_label("Register a connection…").click();
         harness.run_steps(3);
         assert_eq!(
             harness.state().settings_page,
@@ -71174,9 +71304,9 @@ mod tests {
         };
         assert!(harness.state_mut().save_connection(&form).is_ok());
         harness.run_steps(3);
-        harness.get_by_label("Ollama is your default connection.");
-        // テンプレを作るまでは、まだ作れない。
-        harness.get_by_label("Create an agent definition first.");
+        assert!(harness.query_by_label("Register a connection…").is_none());
+        // エージェント定義を作るまでは、まだ作れない。
+        assert!(harness.query_by_label("Create channel").is_none());
         harness.state_mut().store_template(reviewer_template());
         harness.run_steps(3);
         // 作るボタンでダイアログが開き、名前・作業フォルダ・チャンネルマスターを選んで作る。

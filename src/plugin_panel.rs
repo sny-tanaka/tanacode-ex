@@ -799,18 +799,11 @@ impl TanacodeApp {
         let l = self.l.clone();
         let busy = self.plugin_panel.busy();
         let mut reload = false;
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(l.t("plugins_title")).color(theme::TEXT_SECONDARY));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                reload = icon_button(
-                    ui,
-                    Icon::Reload,
-                    ButtonStyle::Small,
-                    &l.t("plugins_reload"),
-                    !busy,
-                )
-                .clicked();
-            });
+        ui.add_enabled_ui(!busy, |ui| {
+            let label = l.t("plugins_reload");
+            let actions = [(Icon::Reload, label.as_str())];
+            reload =
+                list::section_header(ui, None, &l.t("plugins_title"), None, &actions).is_some();
         });
         widgets::form_help(ui, &l.t("plugins_in_terminal"));
         if reload {

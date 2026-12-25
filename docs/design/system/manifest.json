@@ -194,7 +194,7 @@
     {
       "name": "AwaitCard",
       "group": "会話",
-      "summary": "人の答えを待つカード 5 種。骨格は Card、枠は WARN、右上に脈打つ点と「返事を待っています」。"
+      "summary": "人の答えを待つカード 5 種。骨格は Card、枠は WARN、右上に脈打つ点と「確認待ち」。"
     },
     {
       "name": "MasterLogCard",

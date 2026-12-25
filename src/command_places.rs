@@ -1,0 +1,267 @@
+//! コマンドが触るパスと、コマンドを動かす場所を調べます（ファイルシステムを見るのはここだけ）。
+//!
+//! 中か外かは、ファイルのツールと同じ `place` で決めます。一時フォルダは作業フォルダと同じに扱います。
+
+use crate::delegation::{FileFacts, FileTarget, OutsideFacts, OwnWorktree};
+use std::path::{Path, PathBuf};
+
+/// コマンドを動かす周り。
+#[derive(Clone, Debug)]
+pub(crate) struct Surroundings {
+    /// 作業フォルダ（シンボリックリンクを解いたもの）。
+    pub workspace: PathBuf,
+    pub added: Vec<PathBuf>,
+    pub home: Option<PathBuf>,
+    /// 一時フォルダ（シンボリックリンクを解いたもの。先頭が `mktemp` の作る所）。
+    pub temps: Vec<PathBuf>,
+    /// 確認を出したエージェント自身の worktree。
+    pub own: Option<OwnWorktree>,
+}
+
+/// パスの指す場所。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Spot {
+    /// 作業フォルダか追加フォルダの中。
+    Work(FileFacts),
+    /// 一時フォルダの中（一時フォルダからの相対パス。空なら一時フォルダそのもの）。
+    Temp(PathBuf),
+    Outside(OutsideFacts),
+    /// `/dev/null` など、読み書きしても何も残らない物。
+    Device,
+}
+
+/// 読み書きしても何も残らない場所。
+const DEVICES: [&str; 7] = [
+    "/dev/null",
+    "/dev/stdin",
+    "/dev/stdout",
+    "/dev/stderr",
+    "/dev/tty",
+    "/dev/zero",
+    "/dev/urandom",
+];
+
+/// 1 つのワイルドカードで調べる数の上限。
+const MAX_MATCHES: usize = 2_000;
+
+impl Surroundings {
+    pub(crate) fn new(
+        workspace: &Path,
+        added: &[PathBuf],
+        home: Option<&Path>,
+        own: Option<OwnWorktree>,
+    ) -> Option<Self> {
+        let mut temps: Vec<PathBuf> = Vec::new();
+        for temp in [
+            std::env::temp_dir(),
+            PathBuf::from("/tmp"),
+            PathBuf::from("/private/tmp"),
+        ] {
+            if let Ok(temp) = std::fs::canonicalize(temp)
+                // 一時フォルダが `/` やホームフォルダを指していたら、一時フォルダとして扱わない。
+                && temp.components().count() > 1
+                && home.is_none_or(|home| !home.starts_with(&temp))
+                && !temps.contains(&temp)
+            {
+                temps.push(temp);
+            }
+        }
+        Some(Self {
+            workspace: std::fs::canonicalize(workspace).ok()?,
+            added: added.to_vec(),
+            home: home.map(Path::to_path_buf),
+            temps,
+            own,
+        })
+    }
+
+    /// `cwd` から見た `text` の絶対パス（`~` を開き、`..` は残す）。
+    pub(crate) fn absolute(&self, cwd: &Path, text: &str) -> Option<PathBuf> {
+        if text == "~" {
+            return self.home.clone();
+        }
+        if let Some(rest) = text.strip_prefix("~/") {
+            return Some(self.home.as_ref()?.join(rest));
+        }
+        if text.starts_with('~') {
+            return None;
+        }
+        Some(cwd.join(text))
+    }
+
+    /// 絶対パス `path` の指す場所（シンボリックリンクと `..` を解く）。決められなければ `None`。
+    pub(crate) fn spot(&self, path: &Path) -> Option<Spot> {
+        let text = path.to_str()?;
+        if DEVICES.contains(&text) || text.starts_with("/dev/fd/") {
+            return Some(Spot::Device);
+        }
+        let roots = crate::place::Roots {
+            workspace: &self.workspace,
+            added: &self.added,
+            home: self.home.as_deref(),
+        };
+        let located = crate::place::for_write(roots, text).ok()?;
+        Some(match located.target {
+            FileTarget::Root(facts) => Spot::Work(facts),
+            FileTarget::Outside(outside) => match self
+                .temps
+                .iter()
+                .find_map(|temp| outside.path.strip_prefix(temp).ok())
+            {
+                Some(inside) if !outside.network => Spot::Temp(inside.to_path_buf()),
+                _ => Spot::Outside(outside),
+            },
+        })
+    }
+
+    /// 消す・移す物の場所。最後の名前がシンボリックリンクなら、指す先でなくリンクそのもの。
+    pub(crate) fn entry_spot(&self, path: &Path) -> Option<Spot> {
+        let text = path.to_str()?;
+        let is_link = !text.ends_with('/')
+            && std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink());
+        if !is_link {
+            return self.spot(path);
+        }
+        let name = path.file_name()?;
+        Some(match self.spot(path.parent()?)? {
+            Spot::Work(facts) => Spot::Work(FileFacts {
+                relative: facts.relative.join(name),
+                ..facts
+            }),
+            Spot::Temp(inside) => Spot::Temp(inside.join(name)),
+            Spot::Outside(outside) => Spot::Outside(OutsideFacts {
+                path: outside.path.join(name),
+                ..outside
+            }),
+            Spot::Device => Spot::Device,
+        })
+    }
+
+    /// ワイルドカードを含む絶対パスに当たる物。多すぎるか読めなければ `None`。
+    pub(crate) fn matches(&self, pattern: &Path) -> Option<Vec<PathBuf>> {
+        let mut found = vec![PathBuf::new()];
+        for part in pattern.components() {
+            let name = part.as_os_str().to_str()?;
+            if !name.contains(['*', '?', '[']) {
+                for path in &mut found {
+                    path.push(name);
+                }
+                continue;
+            }
+            // `**` は、シェルによって下のフォルダまで当たる。
+            if name.contains("**") {
+                return None;
+            }
+            let mut next = Vec::new();
+            for folder in found {
+                let Ok(entries) = std::fs::read_dir(&folder) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let entry_name = entry.file_name();
+                    if entry_name
+                        .to_str()
+                        .is_none_or(|entry| wildcard(name, entry))
+                    {
+                        next.push(folder.join(entry_name));
+                    }
+                    if next.len() > MAX_MATCHES {
+                        return None;
+                    }
+                }
+            }
+            found = next;
+        }
+        found.retain(|path| path.symlink_metadata().is_ok());
+        Some(found)
+    }
+
+    /// `folder` で git を動かすとき、git が作業フォルダの中のファイルを設定として読まないか。上へたどって最初に見つかるのが
+    /// ふつうの `.git` なら真で、git のディレクトリの形をした物が先にあれば偽。
+    pub(crate) fn git_ready(&self, folder: &Path) -> bool {
+        for folder in folder.ancestors() {
+            if crate::delegation_facts::has_git_dir(folder) {
+                return true;
+            }
+            if folder.join("HEAD").symlink_metadata().is_ok()
+                || folder.join(".git").symlink_metadata().is_ok()
+            {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// `folder` の git の最上位。
+    pub(crate) fn git_top(&self, folder: &Path) -> Option<PathBuf> {
+        folder
+            .ancestors()
+            .find(|folder| folder.join(".git").symlink_metadata().is_ok())
+            .map(Path::to_path_buf)
+    }
+
+    /// `folder` で今いるブランチ。
+    pub(crate) fn branch(&self, folder: &Path) -> Option<String> {
+        let git = self.git_top(folder)?.join(".git");
+        let head = if git.is_dir() {
+            git.join("HEAD")
+        } else {
+            let pointer = std::fs::read_to_string(&git).ok()?;
+            let target = pointer.trim().strip_prefix("gitdir:")?.trim();
+            git.parent()?.join(target).join("HEAD")
+        };
+        std::fs::read_to_string(head)
+            .ok()?
+            .trim()
+            .strip_prefix("ref: refs/heads/")
+            .map(str::to_owned)
+    }
+}
+
+/// `text` が `pattern` に当たるか。`[…]` はどの 1 文字にも当たるとみなす（広く当てて、確かめる物を増やす側に倒す）。
+fn wildcard(pattern: &str, text: &str) -> bool {
+    let mut parts: Vec<char> = Vec::new();
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        if c == '[' && chars.clone().any(|c| c == ']') {
+            let _ = chars.by_ref().find(|c| *c == ']');
+            parts.push('?');
+        } else {
+            parts.push(c);
+        }
+    }
+    let text: Vec<char> = text.chars().collect();
+    // `at[i]` は、文字列の先頭 i 文字まで当たったか。
+    let mut at = vec![false; text.len() + 1];
+    at[0] = true;
+    for part in parts {
+        let mut next = vec![false; text.len() + 1];
+        for i in 0..=text.len() {
+            next[i] = match part {
+                '*' => at[i] || (i > 0 && next[i - 1]),
+                '?' => i > 0 && at[i - 1],
+                c => i > 0 && at[i - 1] && c.eq_ignore_ascii_case(&text[i - 1]),
+            };
+        }
+        at = next;
+    }
+    at[text.len()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ワイルドカードは大文字と小文字を分けずに当てる() {
+        for (pattern, text, hit) in [
+            ("*.rs", "a.rs", true),
+            ("*.rs", "a.rsx", false),
+            ("a?c", "ABC", true),
+            ("[ab]*", "zz", true),
+            ("*", "", true),
+        ] {
+            assert_eq!(wildcard(pattern, text), hit, "{pattern} {text}");
+        }
+    }
+}

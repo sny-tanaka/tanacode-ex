@@ -90,9 +90,20 @@ pub(crate) struct Added {
     pub cut: bool,
     /// 人の文の記録（`work_words::HumanLog`）での番号。
     pub said: Vec<u64>,
+    /// エージェントに届いたか分からない。取り消し・禁止・条件の追加としてだけ使い、許可の根拠にはしません。
+    pub unsure: bool,
 }
 
 impl Added {
+    /// `other` と同じ依頼か（もう一度送った物を、二重に数えないため）。
+    fn same(&self, other: &Self) -> bool {
+        if self.said.is_empty() || other.said.is_empty() {
+            (&self.own, &self.pasted) == (&other.own, &other.pasted)
+        } else {
+            self.said == other.said
+        }
+    }
+
     /// 判定に全部は見せられないか（分けられない・貼り付けがある・長くて省いた）。
     pub(crate) fn hidden(&self) -> bool {
         !self.known || self.cut || self.pasted.is_some()
@@ -113,6 +124,7 @@ impl Added {
                 .is_some_and(|parts| parts.iter().any(|part| matches!(part, TextPart::Quote(_)))),
             known: matches!(user, UserText::Parts(_)),
             said: Vec::new(),
+            unsure: false,
         }
     }
 }
@@ -129,8 +141,18 @@ impl AddedNow {
     }
 
     /// 渡す直前に足します（モデルが読んだ直後の確認で見落とさないように）。`text` は会話に出す文。
+    /// 届いたか分からなかった依頼をもう一度送ったなら、前の物と入れ替えます。
     pub(crate) fn push(&self, added: Added, text: String) {
-        self.list().push((added, text));
+        let mut list = self.list();
+        list.retain(|(before, _)| !(before.unsure && before.same(&added)));
+        list.push((added, text));
+    }
+
+    /// 最後の 1 件が届いたか分からなくなりました。
+    pub(crate) fn doubt(&self) {
+        if let Some((added, _)) = self.list().last_mut() {
+            added.unsure = true;
+        }
     }
 
     /// 渡さずに順番待ちへ戻すので、最後の 1 件を外します（渡している途中の依頼は 1 件だけ）。
@@ -147,9 +169,13 @@ impl AddedNow {
         words
     }
 
-    /// 途中の追加の文（古い順。圧縮のあとの再開の文に持ち越す）。
+    /// 届いた途中の追加の文（古い順。圧縮のあとの再開の文に持ち越す）。
     pub(crate) fn texts(&self) -> Vec<String> {
-        self.list().iter().map(|(_, text)| text.clone()).collect()
+        self.list()
+            .iter()
+            .filter(|(added, _)| !added.unsure)
+            .map(|(_, text)| text.clone())
+            .collect()
     }
 }
 

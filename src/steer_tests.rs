@@ -493,3 +493,36 @@ fn 渡している途中で落ちたら_api_は順番待ちに_cli_は分から�
         assert!(app.agents[1].queue_rows().all(|(_, unsure)| !unsure));
     }
 }
+
+#[test]
+fn 届いたか分からない依頼は_許可の根拠にせず_禁止としては残し_もう一度送っても2回数えない() {
+    use crate::judge::{Added, AddedNow, UserWords};
+    let user = UserText::own("push して");
+    let sent = Added {
+        said: vec![7],
+        ..Added::of(&user)
+    };
+    let (added, work) = (AddedNow::default(), crate::work_words::LiveWork::default());
+    added.push(sent.clone(), "push して".to_owned());
+    assert_eq!(work.words(&added).added.len(), 1);
+    added.doubt();
+    let words = work.words(&added);
+    assert!(words.added.is_empty());
+    assert_eq!(words.later, ["push して"]);
+    assert!(added.texts().is_empty());
+    // 普段の判定にも、許可にはならないと伝えて見せる。
+    let shown = crate::master_ask::source_text(
+        crate::judge::TaskSource::User,
+        &added.with(&UserWords::default()),
+    );
+    assert!(shown.contains("never as permission"));
+    added.push(sent, "push して".to_owned());
+    let words = work.words(&added);
+    assert_eq!((words.added.len(), words.later.len()), (1, 0));
+    // 記録の番号が無いときは、文で見分ける。
+    let other = AddedNow::default();
+    other.push(Added::of(&user), "push して".to_owned());
+    other.doubt();
+    other.push(Added::of(&user), "push して".to_owned());
+    assert_eq!(other.with(&UserWords::default()).added.len(), 1);
+}

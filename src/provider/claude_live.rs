@@ -274,6 +274,7 @@ impl Shared {
                     }
                     state.active = true;
                     state.answered = false;
+                    state.silent = false;
                     state.steered = None;
                     state.awaiting = echo;
                     state.held.clear();
@@ -360,9 +361,12 @@ impl Steers {
         if !state.active || state.answered || state.inline || state.steered.is_some() {
             return Err(Closed::NotNow);
         }
-        // 写しを返す CLI なら、ツールの切れ目までに、この依頼の写しが必ず出ている。
-        if !state.echoes || state.awaiting.is_some() {
-            return Err(Closed::NoEcho);
+        if state.awaiting.is_some() {
+            return Err(if state.silent {
+                Closed::NoEcho
+            } else {
+                Closed::NotNow
+            });
         }
         state.steered = Some(uuid.to_owned());
         Ok(())
@@ -430,6 +434,8 @@ struct GateState {
     steered: Option<String>,
     /// 依頼のターンの答えが出た（このあとに書いた依頼は、別のターンになる）。
     answered: bool,
+    /// 依頼の写しが出ないまま、そのターンの中身が出た（写しを返さない CLI）。
+    silent: bool,
     /// この CLI が、依頼の写しを返すと分かった（写しを返さない版では、写しを待たずに依頼の行を渡す）。
     echoes: bool,
     /// 依頼の写しより前に来て、どちらのターンのものか分かるまで取っておく行。
@@ -690,6 +696,9 @@ fn classify(event: &Value, state: &mut GateState, remote: &RemoteState) -> Route
             state.inline = false;
         }
         return Route::Request;
+    }
+    if state.active && !state.echoes && state.awaiting.is_some() && is_turn_line(kind) {
+        state.silent = true;
     }
     // 写しを返す CLI で、この依頼の写しより前に来たターンの行は、まだどちらのものか分からないので取っておく
     // （写しが来たら、ほかの依頼のターン。写しが来ないまま答えが来たら、この依頼の答えとして渡し、待ち続けない）。

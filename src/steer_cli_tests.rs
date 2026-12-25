@@ -31,6 +31,19 @@ life() { emit "{\"type\":\"command_lifecycle\",\"command_uuid\":\"$1\",\"state\"
 echo_of() { emit "{\"type\":\"user\",\"isReplay\":true,\"uuid\":\"$1\",\"parent_tool_use_id\":null,\"message\":{\"role\":\"user\",\"content\":\"x\"}}"; }
 say() { emit "{\"type\":\"assistant\",\"parent_tool_use_id\":null,\"message\":{\"id\":\"$1\",\"content\":[{\"type\":\"text\",\"text\":\"$2\"}]}}"; }
 result() { emit "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"$1\",\"session_id\":\"sess-1\"}"; }
+failed() {
+  emit '{"type":"result","subtype":"success","terminal_reason":"api_error","is_error":true,"result":"API Error: 400 bad","session_id":"sess-1"}'
+  life "$one" cancelled
+}
+stopped() { emit '{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"sess-1"}'; }
+answer() { emit "{\"type\":\"control_response\",\"response\":{\"subtype\":\"$2\",\"request_id\":\"$1\",\"response\":$3}}"; }
+# 次の取り下げか止める要求を読んで、記録する。
+asked() {
+  while IFS= read -r stop; do
+    case "$stop" in *'"tanacode-withdraw"'* | *'"tanacode-interrupt"'*) break ;; esac
+  done
+  printf '%s\n' "$stop" >> "$dir/stop.txt"
+}
 call() {
   curl -s -X POST "$url" -H "Authorization: $auth" -H 'content-type: application/json' \
     -H 'accept: application/json, text/event-stream' \
@@ -51,6 +64,14 @@ user() {
 }
 user
 one=$(uuid "$line")
+life "$one" started
+if [ "$mode" = phone-first ]; then
+  emit '{"type":"user","isReplay":true,"uuid":"p","origin":{"kind":"human"},"parent_tool_use_id":null,"message":{"role":"user","content":"スマホの依頼"}}'
+  init; call; wait_line
+  result "スマホへ"
+  init; echo_of "$one"; say m2 "1 つ目"; result "1 つ目"; life "$one" completed
+  user
+fi
 init
 echo_of "$one"
 emit '{"type":"assistant","parent_tool_use_id":null,"message":{"id":"m1","content":[{"type":"tool_use","id":"t1","name":"mcp__tanacode__list_workspace_files","input":{}}]}}'
@@ -67,10 +88,10 @@ emit '{"type":"user","parent_tool_use_id":null,"message":{"role":"user","content
 case "$mode" in
   step)
     echo_of "$two"; life "$two" started
-    say m2 "両方しました"; life "$two" completed; result "両方しました"
+    say m2 "両方しました"; life "$two" completed; result "両方しました"; life "$one" completed
     ;;
   after | after-stop)
-    say m2 "1 つ目"; result "1 つ目"; life "$two" started; init; echo_of "$two"
+    say m2 "1 つ目"; result "1 つ目"; life "$one" completed; life "$two" started; init; echo_of "$two"
     if [ "$mode" = after-stop ]; then
       touch "$dir/waiting"
       while IFS= read -r stop; do case "$stop" in *'"interrupt"'*) break ;; esac; done
@@ -79,24 +100,45 @@ case "$mode" in
       say m3 "2 つ目"; result "2 つ目"
     fi
     ;;
+  failed)
+    failed; life "$two" started; init; echo_of "$two"; say m3 "2 つ目"; result "2 つ目"; life "$two" completed
+    ;;
+  failed-hook)
+    failed; life "$two" started; life "$two" completed
+    ;;
   phone)
-    say m2 "1 つ目"; result "1 つ目"
+    say m2 "1 つ目"; result "1 つ目"; life "$one" completed
     emit '{"type":"user","isReplay":true,"uuid":"p","origin":{"kind":"human"},"parent_tool_use_id":null,"message":{"role":"user","content":"スマホの依頼"}}'
     say p1 "スマホへ"; result "スマホへ"
     init; echo_of "$two"; say m3 "2 つ目"; result "2 つ目"
     ;;
   stop)
     touch "$dir/waiting"
-    while IFS= read -r stop; do case "$stop" in *'"interrupt"'*) break ;; esac; done
-    printf '%s\n' "$stop" > "$dir/stop.txt"
-    life "$two" cancelled
-    emit "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"tanacode-interrupt\",\"response\":{\"still_queued\":[],\"cancelled\":[\"$two\"]}}}"
-    emit '{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"sess-1"}'
+    asked; life "$two" cancelled; answer tanacode-withdraw success '{"cancelled":true}'
+    asked; answer tanacode-interrupt success '{"still_queued":["phone"]}'
+    stopped; life "$one" cancelled
+    ;;
+  stop-late)
+    # 取り下げが間に合わず、止めたターンのあとに途中の依頼のターンが始まる。
+    touch "$dir/waiting"
+    asked; answer tanacode-withdraw success '{"cancelled":false}'
+    asked; answer tanacode-interrupt success '{"still_queued":[]}'
+    stopped; life "$one" cancelled; life "$two" started; init; echo_of "$two"
+    asked; stopped; life "$two" cancelled
+    ;;
+  stop-all)
+    # 1 件だけの取り下げを知らない。
+    touch "$dir/waiting"
+    asked; answer tanacode-withdraw error '{}'
+    asked; answer tanacode-interrupt success "{\"still_queued\":[\"$two\"]}"
+    asked; life "$two" cancelled
+    answer tanacode-interrupt success "{\"still_queued\":[],\"cancelled\":[\"$two\"]}"
+    stopped; life "$one" cancelled
     ;;
   hook)
-    life "$two" started; life "$two" completed; say m2 "1 つ目"; result "1 つ目"
+    life "$two" started; life "$two" completed; say m2 "1 つ目"; result "1 つ目"; life "$one" completed
     ;;
-  silent | old) say m2 "1 つ目"; result "1 つ目" ;;
+  silent | old) say m2 "1 つ目"; result "1 つ目"; life "$one" completed ;;
   crash) exit 3 ;;
 esac
 user
@@ -141,6 +183,15 @@ while IFS= read -r line; do
     turn/start)
       emit "{\"id\":$id,\"result\":{\"turn\":{\"id\":\"turn-1\",\"status\":\"inProgress\"}}}"
       said "$(field "$line" clientUserMessageId)"
+      if [ "$mode" = builtin-crash ]; then
+        # 組み込みのコマンドを動かしている間に落ちる。
+        cmd='"type":"commandExecution","id":"c1","command":"/bin/sh -lc '"'"'ls'"'"'"'
+        emit "{\"method\":\"item/started\",\"params\":{\"item\":{$cmd,\"status\":\"inProgress\"}}}"
+        emit "{\"id\":900,\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"kind\":\"command\",\"itemId\":\"c1\",\"command\":\"ls\"}}"
+        IFS= read -r allowed
+        printf '%s\n' "$allowed" > "$dir/allowed.txt"
+        exit 3
+      fi
       call &
       if wait_line; then
         [ -f "$dir/returned" ] && echo late-after-result >> "$dir/order.txt"
@@ -181,6 +232,8 @@ struct Steered {
     outcome: Outcome,
     /// 終わったときの判定に見せる、途中の追加の数。
     added: usize,
+    /// 届いたか分からず、取り消しとしてだけ見せる物の数。
+    unsure: usize,
     slot: provider::LiveSlot,
     cli: tempfile::TempDir,
 }
@@ -288,10 +341,15 @@ async fn steer(kind: ProviderKind, mode: &str, stop: bool) -> Steered {
         Cancel::Never
     };
     let outcome = drive_env_run(env, rx, run, |_| PermissionAnswer::Allow, cancel).await;
-    let added = added.with(&crate::judge::UserWords::default()).added.len();
+    let (unsure, added): (Vec<_>, Vec<_>) = added
+        .with(&crate::judge::UserWords::default())
+        .added
+        .into_iter()
+        .partition(|added| added.unsure);
     Steered {
         outcome,
-        added,
+        added: added.len(),
+        unsure: unsure.len(),
         slot,
         cli,
     }
@@ -364,11 +422,96 @@ async fn 途中の依頼より先にスマホのターンが始まっても_取�
 #[tokio::test(flavor = "multi_thread")]
 async fn claude_code_を止めたら_待っている依頼も取り消させて順番待ちに戻す() {
     let run = steer(ProviderKind::Claude, "stop", true).await;
-    assert!(run.recorded("stop.txt").contains(r#""cancel_queued":true"#));
+    // 自分の依頼だけを取り下げ、スマホから来て待っている依頼は取り消さない。
+    let asked = run.recorded("stop.txt");
+    assert!(asked.contains("cancel_async_message") && !asked.contains("cancel_queued"));
+    assert_eq!(asked.lines().count(), 2);
     assert_eq!(run.fates(), ["returned"]);
     assert!(!run.talk().contains(&late()));
-    assert!(!run.read() && run.added == 0);
+    assert!(!run.read() && run.added + run.unsure == 0);
     assert!(run.slot.is_open());
+    close(&run);
+    // 1 件だけの取り下げを知らない CLI では、待っている依頼を全部取り消させる。
+    let run = steer(ProviderKind::Claude, "stop-all", true).await;
+    let asked = run.recorded("stop.txt");
+    assert!(
+        asked
+            .lines()
+            .last()
+            .unwrap()
+            .contains(r#""cancel_queued":true"#)
+    );
+    assert_eq!(run.fates(), ["returned"]);
+    assert!(run.slot.is_open());
+    close(&run);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 取り下げが間に合わずに始まったターンも_止める() {
+    let run = steer(ProviderKind::Claude, "stop-late", true).await;
+    assert!(matches!(
+        run.outcome.events.last(),
+        Some(UiEvent::Cancelled)
+    ));
+    assert_eq!(run.fates(), ["arrived"]);
+    let asked = run.recorded("stop.txt");
+    assert_eq!(asked.lines().count(), 3, "{asked}");
+    assert!(run.slot.is_open());
+    close(&run);
+}
+
+/// 会話に出た警告。
+fn warnings(run: &Steered) -> Vec<&str> {
+    let events = run.outcome.events.iter();
+    events
+        .filter_map(|event| match event {
+            UiEvent::Aside(aside) if aside.kind == crate::aside::AsideKind::Warning => {
+                Some(aside.name.as_str())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 元のターンが失敗しても_続けて始まる途中の依頼のターンを読み_元のエラーも見せる() {
+    let run = steer(ProviderKind::Claude, "failed", false).await;
+    assert!(finished(&run));
+    assert_eq!(run.fates(), ["arrived"]);
+    assert_eq!(run.talk(), ["> 一覧を見て", &late(), "2 つ目"]);
+    assert_eq!(warnings(&run), ["API Error: 400 bad"]);
+    assert_eq!((run.added, run.unsure), (1, 0));
+    close(&run);
+    // 続くターンが始まらなければ、元のエラーで終わる。
+    let run = steer(ProviderKind::Claude, "failed-hook", false).await;
+    assert_eq!(run.fates(), ["unknown"]);
+    let Some(UiEvent::Failed(error)) = run.outcome.events.last() else {
+        panic!("失敗で終わっていない");
+    };
+    assert!(error.contains("API Error: 400 bad"), "{error}");
+    close(&run);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 渡せなかっただけの_cli_を_対応していないと覚えない() {
+    // スマホのターンを先に読んでいる間にツールが終わった。
+    let run = steer(ProviderKind::Claude, "phone-first", false).await;
+    assert!(finished(&run));
+    assert_eq!(run.fates(), ["returned"]);
+    assert!(provider::steers(
+        &format!("{}-phone-first", ProviderKind::Claude.id()),
+        ProviderKind::Claude,
+        "example-model"
+    ));
+    close(&run);
+    // 組み込みのツールを動かしている間に CLI が落ちた。
+    let run = steer(ProviderKind::Codex, "builtin-crash", false).await;
+    assert!(run.recorded("allowed.txt").contains("accept"));
+    assert!(!finished(&run));
+    assert!(!run.fates().contains(&"refused"), "{:?}", run.fates());
+    assert_eq!((run.added, run.unsure), (0, 0));
+    let id = format!("{}-builtin-crash", ProviderKind::Codex.id());
+    assert!(provider::steers(&id, ProviderKind::Codex, "example-model"));
     close(&run);
 }
 
@@ -378,6 +521,8 @@ async fn 届いたか分からない依頼は_順番待ちに戻さず分から�
     for (mode, open) in [("hook", true), ("silent", false), ("crash", false)] {
         let run = steer(ProviderKind::Claude, mode, false).await;
         assert_eq!(run.fates(), ["unknown"], "{mode}");
+        // 許可の根拠からは外し、取り消しとしてだけ残す。
+        assert_eq!((run.added, run.unsure), (0, 1), "{mode}");
         assert!(!run.talk().contains(&late()), "{mode}");
         assert_eq!(finished(&run), mode != "crash", "{mode}");
         if open {

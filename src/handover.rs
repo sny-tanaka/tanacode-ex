@@ -1129,7 +1129,7 @@ impl Handover {
         }
     }
 
-    /// 途中の依頼が届いたか、もう分からない。人が選ぶまで送り直しません。書く前なら順番待ちに戻します。
+    /// 途中の依頼が届いたか、もう分からない。人が選ぶまで送り直さず、許可の根拠からも外します。書く前なら順番待ちに戻します。
     pub(crate) fn passed_unknown(&self) {
         let written = match self
             .state()
@@ -1143,7 +1143,9 @@ impl Handover {
             return self.passed_back(false);
         }
         if let Some(mut state) = self.state() {
-            state.passed = None;
+            if let Some(passed) = state.passed.take() {
+                passed.added.doubt();
+            }
             let _ = state.tx.send(UiEvent::Steer(News::Unknown));
         }
     }

@@ -1766,7 +1766,7 @@ pub(crate) enum Taken {
     Passed,
     /// 今は渡せない（止めている途中・ターンの終わり・スマホから来たターン）。
     NotNow,
-    /// この CLI では、作業の途中に渡せない。
+    /// この CLI では、作業の途中に渡せない。CLI の答えで分かったときだけ返す（覚えて、もう渡さない）。
     Unsupported,
 }
 
@@ -1804,7 +1804,10 @@ const STEER_SETTLE: std::time::Duration =
 /// 途中の依頼を断った接続とモデルを覚えます（Mistral の API など、並びを決めている接続先と、対応していない CLI）。
 pub(crate) fn mark_steer_refused(connection: &str, model: &str) {
     if let Ok(mut refused) = REFUSED_STEERS.lock() {
-        refused.push((connection.to_owned(), model.to_owned()));
+        let entry = (connection.to_owned(), model.to_owned());
+        if !refused.contains(&entry) {
+            refused.push(entry);
+        }
     }
 }
 

@@ -1067,8 +1067,8 @@ fn context_request() -> String {
 }
 
 /// 人が止めたときに送る、今のターンを止める制御の頼み（tanacode の `interrupt` と同じ）。CLI はターンを終えて `result` を出し、
-/// 次の依頼を待つ。途中で書いた依頼がまだ待っていれば（`cancel_queued`）、それも取り消す。付けないと、止めたあとに CLI が
-/// その依頼を始める。待っていないときに付けないのは、スマホから来て待っている依頼まで取り消さないため。
+/// 次の依頼を待つ。`cancel_queued` は待っている依頼を全部（スマホから来た物も）取り消すので、途中で書いた依頼だけを
+/// 取り下げられない CLI（[`withdraw_request`]）にだけ付ける。
 const INTERRUPT_REQUEST_ID: &str = "tanacode-interrupt";
 
 fn interrupt_request(cancel_queued: bool) -> String {
@@ -1084,17 +1084,43 @@ fn interrupt_request(cancel_queued: bool) -> String {
     format!("{line}\n")
 }
 
+/// 途中で書いてまだ待っている依頼 `id` だけを取り下げる頼み。止める前に書く。取り下げないと、止めたあとに CLI がその依頼を
+/// 始める。もう始まっていれば取り下げられず、続けて書いた止める要求がそのターンに効く。
+const WITHDRAW_REQUEST_ID: &str = "tanacode-withdraw";
+
+fn withdraw_request(id: &str) -> String {
+    let line = json!({
+        "type": "control_request",
+        "request_id": WITHDRAW_REQUEST_ID,
+        "request": {"subtype": "cancel_async_message", "message_uuid": id},
+    });
+    format!("{line}\n")
+}
+
+/// 1 件だけの取り下げを知らない CLI の答えか。
+fn cannot_withdraw(event: &Value) -> bool {
+    let response = &event["response"];
+    event["type"] == "control_response"
+        && response["request_id"] == WITHDRAW_REQUEST_ID
+        && response["subtype"] == "error"
+}
+
 /// 止める要求で、待っている依頼も取り消せる CLI の印（`init` の `capabilities`）。無い CLI には、途中の依頼を書かない。
 const CANCELS_QUEUED: &str = "interrupt_cancel_queued_v1";
 
-/// 止める要求の答えで、書いた依頼 `id` が取り消されたと分かったか。
-fn cancelled_by_interrupt(event: &Value, id: &str) -> bool {
+/// 取り下げか止める要求の答えで、書いた依頼 `id` が取り消されたと分かったか。
+fn withdrawn(event: &Value, id: &str) -> bool {
     let response = &event["response"];
+    let cancelled = &response["response"]["cancelled"];
     event["type"] == "control_response"
-        && response["request_id"] == INTERRUPT_REQUEST_ID
-        && response["response"]["cancelled"]
-            .as_array()
-            .is_some_and(|ids| ids.iter().any(|cancelled| cancelled == id))
+        && if response["request_id"] == WITHDRAW_REQUEST_ID {
+            *cancelled == true
+        } else {
+            response["request_id"] == INTERRUPT_REQUEST_ID
+                && cancelled
+                    .as_array()
+                    .is_some_and(|ids| ids.iter().any(|cancelled| cancelled == id))
+        }
 }
 
 /// `get_context_usage` の答えから、CLI が測っているコンテキストの大きさと、その時点の量を読みます。
@@ -1763,25 +1789,24 @@ impl Job<'_> {
         result
     }
 
-    /// 先のターンの答え `outcome` を会話に足し、次のターンを読む状態に替えます。
+    /// 先のターンの答えを会話に足し、次のターンを読む状態に替えます。先のターンの状態を返します。
     fn next_turn<'s>(
         &'s self,
         stream: &mut StreamState<'s>,
-        outcome: &Outcome,
         history: &mut Vec<Message>,
-    ) {
-        if !outcome.is_error {
+    ) -> StreamState<'s> {
+        if let Some(outcome) = stream.result.as_ref().filter(|outcome| !outcome.is_error) {
             push_answer(history, &outcome.text);
         }
         let mut next =
             StreamState::new(self.label, self.usage_key()).with_approvals(self.approvals());
         next.unknown = stream.unknown.clone();
-        next.session_id = stream.session_id.take();
+        next.session_id = stream.session_id.clone();
         // 使った量（コンテキストの大きさ・量・キャッシュの読み書き）は、先に読んだターンの分も持ち越す。
-        next.usage = std::mem::take(&mut stream.usage);
+        next.usage = stream.usage;
         // CLI の会話はもう進んだ（何も出ないうちの失敗として起こし直さない）。
         next.started = true;
-        *stream = next;
+        std::mem::replace(stream, next)
     }
 
     /// `turn` の中身。
@@ -1900,15 +1925,23 @@ impl Job<'_> {
         let mut nobody = None;
         let steers = held.as_deref_mut().unwrap_or(&mut nobody);
         let mut pending: Option<super::Written> = None;
-        let mut cancels_queued = false;
-        // この依頼のターンの答え。途中の依頼の行方を待つ間に、スマホのターンが先に始まったときだけ、ここに取っておく。
-        let mut answered: Option<Outcome> = None;
+        // CLI が `init` で答えるまでは分からない。
+        let mut cancels_queued: Option<bool> = None;
+        // この依頼のターンの答えが出た。
+        let mut own_ended = false;
+        // 答えの出た、この依頼のターン。途中の依頼の行方を待つ間に、スマホのターンが先に始まったときだけ、ここに取っておく。
+        let mut answered: Option<StreamState<'_>> = None;
         let mut settle_until: Option<tokio::time::Instant> = None;
         loop {
             // 答えが出ても、届いていない途中の依頼があれば、CLI がそこから次のターンを始めるので読み続ける。
             if (stream.result.is_some() || answered.is_some()) && !ahead {
+                own_ended = true;
                 if pending.is_none() {
-                    stream.result = stream.result.take().or(answered);
+                    if let Some(mut own) = answered {
+                        own.session_id = stream.session_id.take().or(own.session_id);
+                        own.usage = stream.usage;
+                        stream = own;
+                    }
                     break;
                 }
                 settle_until.get_or_insert_with(|| tokio::time::Instant::now() + STEER_SETTLE);
@@ -1921,12 +1954,13 @@ impl Job<'_> {
                     let id = uuid::Uuid::new_v4().to_string();
                     let refused = match &gate {
                         _ if interrupted => Some(super::Taken::NotNow),
-                        Some(gate) if cancels_queued => match gate.expect(&id) {
+                        _ if cancels_queued == Some(false) => Some(super::Taken::Unsupported),
+                        Some(gate) if cancels_queued.is_some() => match gate.expect(&id) {
                             Ok(()) => None,
                             Err(claude_live::Closed::NotNow) => Some(super::Taken::NotNow),
                             Err(claude_live::Closed::NoEcho) => Some(super::Taken::Unsupported),
                         },
-                        _ => Some(super::Taken::Unsupported),
+                        _ => Some(super::Taken::NotNow),
                     };
                     if let Some(refused) = refused {
                         let _ = steer.answer.send(refused);
@@ -1963,7 +1997,10 @@ impl Job<'_> {
                     }
                     // 止める要求を、依頼のあとに書く（書き手が来た順に書く）。
                     if let Some(Stdin::Live(sender)) = stdin {
-                        let _ = sender.send(interrupt_request(pending.is_some()));
+                        if let Some(written) = &pending {
+                            let _ = sender.send(withdraw_request(&written.id));
+                        }
+                        let _ = sender.send(interrupt_request(false));
                     }
                     continue;
                 }
@@ -1987,10 +2024,9 @@ impl Job<'_> {
             if let Some(remote_prompt) = claude_live::remote_turn(&event) {
                 // 人の依頼は会話から取り出さない（途中で手放されても、会話の記録から消えない）。位置だけ控え、
                 // そのターンの答えのあとで終わりへ動かす。
-                if let Some(outcome) = stream.result.take() {
+                if stream.result.is_some() {
                     // この依頼の答えはもう出ている。途中の依頼より先に、スマホのターンが始まった。
-                    self.next_turn(&mut stream, &outcome, history);
-                    answered = Some(outcome);
+                    answered = Some(self.next_turn(&mut stream, history));
                 } else if own.is_none() && answered.is_none() {
                     own = history
                         .last()
@@ -2011,8 +2047,21 @@ impl Job<'_> {
                 };
                 match steered {
                     claude_live::Steered::Arrived => {
-                        if let Some(outcome) = stream.result.take() {
-                            self.next_turn(&mut stream, &outcome, history);
+                        let own = if stream.result.is_some() {
+                            Some(self.next_turn(&mut stream, history))
+                        } else {
+                            answered.take()
+                        };
+                        // 続くターンの答えで終わるので、この依頼のターンの失敗はここで見せる。
+                        if let Some(failed) = own
+                            .and_then(|own| own.result)
+                            .filter(|outcome| outcome.is_error && !interrupted)
+                        {
+                            let _ = tx.send(UiEvent::Aside(Aside::new(
+                                AsideKind::Warning,
+                                &failed.describe(),
+                                "",
+                            )));
                         }
                         // 先のターンに送った止める要求は、ここから始まるターンには効かない。
                         if interrupted
@@ -2021,7 +2070,6 @@ impl Job<'_> {
                         {
                             let _ = sender.send(interrupt_request(false));
                         }
-                        answered = None;
                         self.handover.passed_arrived(history);
                     }
                     claude_live::Steered::Dropped => self.handover.passed_unknown(),
@@ -2030,13 +2078,18 @@ impl Job<'_> {
                 continue;
             }
             if let Some(written) = pending.as_mut() {
-                if cancelled_by_interrupt(&event, &written.id) {
+                if withdrawn(&event, &written.id) {
                     self.handover.passed_back(false);
                     written.received();
                     pending = None;
+                } else if cannot_withdraw(&event) {
+                    if let Some(Stdin::Live(sender)) = stdin {
+                        let _ = sender.send(interrupt_request(true));
+                    }
+                    continue;
                 } else if event["type"] == LIFECYCLE && event["command_uuid"] == written.id.as_str()
                 {
-                    // 止めて取り消した物は、止める要求の答えを待つ。
+                    // 止めて取り消した物は、取り下げか止める要求の答えを待つ。
                     if event["state"] == LIFECYCLE_CANCELLED && !interrupted {
                         self.handover.passed_unknown();
                         written.received();
@@ -2062,8 +2115,9 @@ impl Job<'_> {
                         }
                     }
                     // CLI が人の依頼を取り込まずに捨てた（止めたときなど）。人の依頼の答えは来ないので、待ち続けず
-                    // 「止めた」で終える（先に読んでいるターンの途中なら、その答えまで読んでから）。
-                    Some(LIFECYCLE_CANCELLED | LIFECYCLE_DISCARDED) => dropped = true,
+                    // 「止めた」で終える（先に読んでいるターンの途中なら、その答えまで読んでから）。答えが失敗か中断で
+                    // 出たあとにも `cancelled` が来るが、それは捨てたのではない。
+                    Some(LIFECYCLE_CANCELLED | LIFECYCLE_DISCARDED) if !own_ended => dropped = true,
                     Some(LIFECYCLE_STARTED) => self.handover.taken(),
                     _ => {}
                 }
@@ -2095,13 +2149,16 @@ impl Job<'_> {
                 && stream.fatal.is_none()
             {
                 self.handover.taken();
-                cancels_queued = event["capabilities"]
-                    .as_array()
-                    .is_some_and(|all| all.iter().any(|capability| capability == CANCELS_QUEUED));
+            }
+            // スマホのターンを先に読んでいる間の `init` でも、同じ CLI なので分かる。
+            if event["type"] == "system" && event["subtype"] == "init" {
+                let known = event["capabilities"].as_array();
+                cancels_queued =
+                    Some(known.is_some_and(|all| all.iter().any(|it| it == CANCELS_QUEUED)));
             }
             // 先に読んだスマホのターンの答え。会話に足し、人の依頼を終わりへ動かして、人の依頼のターンを読み続ける。
-            if ahead && let Some(outcome) = stream.result.take() {
-                self.next_turn(&mut stream, &outcome, history);
+            if ahead && stream.result.is_some() {
+                self.next_turn(&mut stream, history);
                 if let Some(at) = own.take().filter(|at| *at < history.len()) {
                     let message = history.remove(at);
                     history.push(message);

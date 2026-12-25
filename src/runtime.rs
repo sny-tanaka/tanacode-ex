@@ -2400,6 +2400,10 @@ async fn pass_steer(
     steers: &tokio::sync::mpsc::Sender<provider::Steer>,
     (connection, model): (&Connection, &str),
 ) {
+    // CLI が終わったあとに、残ったツールの行を閉じている。
+    if steers.is_closed() {
+        return;
+    }
     let Some(order) = next_order(env).await else {
         return;
     };
@@ -2409,8 +2413,7 @@ async fn pass_steer(
     let (answer, taken) = tokio::sync::oneshot::channel();
     let taken = match steers.send(provider::Steer { prompt, answer }).await {
         Ok(()) => tokio::time::timeout(STEER_TAKEN_WAIT, taken).await,
-        // 途中の依頼を受けない道で動いている。
-        Err(_) => Ok(Ok(provider::Taken::Unsupported)),
+        Err(_) => Ok(Ok(provider::Taken::NotNow)),
     };
     match taken {
         // 返事が遅いだけなら、行方はアダプターが知らせる。

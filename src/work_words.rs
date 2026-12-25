@@ -508,6 +508,11 @@ impl LiveWork {
             hidden |= added.hidden();
             words.later.extend(added.own.map(|text| gone(&text)));
         }
+        // 届いたか分からない依頼も、頼まれたとはみなさず、取り消しの側にだけ見せる。
+        for added in words.added.extract_if(.., |added| added.unsure) {
+            hidden |= added.hidden();
+            words.later.extend(added.own);
+        }
         for (_, said) in said.iter().filter(|(at, _)| !shown.contains(at)) {
             match said.shown(&shown) {
                 Some(text) => words.later.push(text),

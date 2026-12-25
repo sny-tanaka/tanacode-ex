@@ -766,8 +766,9 @@ impl Turn<'_, '_> {
         // 人が止めた。ターンの番号が分かったら（分かっていれば すぐ）CLI に止める頼みを送る。
         let mut interrupted = false;
         let mut interrupt_sent = false;
-        // 発言に付けた ID を項目に付けて返す CLI か。返さなければ、途中の依頼が届いたかを確かめられない。
-        let mut echoes = false;
+        // 発言に付けた ID を項目に付けて返す CLI か（この依頼の発言の項目で分かる）。返さなければ、途中の依頼が届いたかを
+        // 確かめられない。
+        let mut echoes: Option<bool> = None;
         let mut steering: Option<Steering> = None;
         loop {
             if interrupted
@@ -797,8 +798,8 @@ impl Turn<'_, '_> {
                 }
                 steer = super::next_steer(steers), if steering.is_none() => {
                     let refused = match turn_id.as_deref() {
-                        _ if !echoes => super::Taken::Unsupported,
-                        Some(turn) if !interrupted => {
+                        _ if echoes == Some(false) => super::Taken::Unsupported,
+                        Some(turn) if echoes.is_some() && !interrupted => {
                             let id = uuid::Uuid::new_v4().to_string();
                             let params = json!({
                                 "threadId": thread_id,
@@ -909,7 +910,7 @@ impl Turn<'_, '_> {
                         "item/started" | "item/completed" => {
                             let done = method == "item/completed";
                             if let Some(id) = user_message(&params["item"]) {
-                                echoes |= id == own_id;
+                                echoes.get_or_insert(id == own_id);
                                 if done
                                     && let Some(mut sent) =
                                         steering.take_if(|sent| sent.written.id == id)
@@ -1226,7 +1227,6 @@ pub(super) async fn run(connection: &Connection, model: &str, run: OwnLoop<'_>) 
             Err(StartError::Server(error)) => {
                 mark_unavailable(&cli);
                 let _ = tx.send(UiEvent::Aside(fallback_aside(&error)));
-                // `codex exec` には、途中で入力を足す方法が無い。
                 drop((server, steers));
                 // exec の依頼では止める見張りを持たない（持ったままだと、止めたときに Runtime が CLI の中で止まるのを待つ）。
                 drop(interrupts);
@@ -1407,8 +1407,9 @@ fn blocked_aside(blocked: &[&str]) -> Option<Aside> {
 /// この依頼を `codex exec` の道で動かします（app-server を使えない CLI のとき）。立ち上げたままにはしない。
 async fn exec(connection: &Connection, model: &str, mut run: OwnLoop<'_>) -> Result<LoopEnd> {
     run.live = None;
-    // 受け口を手放し、渡す側に受けられないと知らせる。
+    // 途中で入力を足す方法が無い。
     run.steers = None;
+    super::mark_steer_refused(&connection.id, model);
     super::codex::run(connection, model, run)
         .await
         .map(LoopEnd::Answered)

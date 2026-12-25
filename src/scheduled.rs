@@ -49,11 +49,15 @@ CREATE TABLE scheduled_messages (
 CREATE INDEX scheduled_messages_agent ON scheduled_messages(agent, at);
 ";
 
-/// 人が入れた予約の文を、書いた人ごとに分けた物（`judge::UserText` の JSON）の表。データベースのバージョンには数えず、
+/// 人が入れた予約（依頼と投稿）の文を、書いた人ごとに分けた物（`judge::UserText` の JSON）の表。データベースのバージョンには数えず、
 /// 開くたびに無ければ作ります（`db::prepare`。以前のバージョンはこの表に触れない）。
 pub(crate) const PARTS_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS scheduled_parts (
     id TEXT PRIMARY KEY REFERENCES scheduled_messages(id) ON DELETE CASCADE,
+    parts TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS scheduled_post_parts (
+    id TEXT PRIMARY KEY REFERENCES scheduled_posts(id) ON DELETE CASCADE,
     parts TEXT NOT NULL
 );
 ";
@@ -312,10 +316,10 @@ impl Scheduled {
         conn.pragma_update(None, "foreign_keys", "OFF")
             .expect("外部キーを切れる");
         conn.execute_batch(SCHEMA).expect("予約の表は作れる");
-        conn.execute_batch(PARTS_SCHEMA)
-            .expect("予約の文の表は作れる");
         conn.execute_batch(POST_SCHEMA)
             .expect("予約した投稿の表は作れる");
+        conn.execute_batch(PARTS_SCHEMA)
+            .expect("予約の文の表は作れる");
         Self::new(conn)
     }
 
@@ -607,20 +611,38 @@ impl Scheduled {
 
     /// 人が入れた予約（`By::User`）の文を、書いた人ごとに分けて持たせます。
     pub(crate) fn set_parts(&self, id: &str, parts: &crate::judge::UserText) {
+        self.write_parts("scheduled_parts", id, parts);
+    }
+
+    /// 人が入れた予約の、書いた人ごとに分けた文。以前のバージョンの予約や読めない物は、分けられない文。
+    pub(crate) fn parts(&self, id: &str) -> crate::judge::UserText {
+        self.read_parts("scheduled_parts", id)
+    }
+
+    /// 予約した投稿の文を、書いた人ごとに分けて持たせます。
+    pub(crate) fn set_post_parts(&self, id: &str, parts: &crate::judge::UserText) {
+        self.write_parts("scheduled_post_parts", id, parts);
+    }
+
+    /// 予約した投稿の、書いた人ごとに分けた文（無ければ、分けられない文）。
+    pub(crate) fn post_parts(&self, id: &str) -> crate::judge::UserText {
+        self.read_parts("scheduled_post_parts", id)
+    }
+
+    fn write_parts(&self, table: &'static str, id: &str, parts: &crate::judge::UserText) {
         let _ = self.with(|conn| {
             conn.execute(
-                "INSERT OR REPLACE INTO scheduled_parts (id, parts) VALUES (?1, ?2)",
+                &format!("INSERT OR REPLACE INTO {table} (id, parts) VALUES (?1, ?2)"),
                 params![id, parts.to_value().to_string()],
             )
         });
     }
 
-    /// 人が入れた予約の、書いた人ごとに分けた文。以前のバージョンの予約や読めない物は、分けられない文。
-    pub(crate) fn parts(&self, id: &str) -> crate::judge::UserText {
+    fn read_parts(&self, table: &'static str, id: &str) -> crate::judge::UserText {
         let text = self
             .with(|conn| {
                 conn.query_row(
-                    "SELECT parts FROM scheduled_parts WHERE id = ?1",
+                    &format!("SELECT parts FROM {table} WHERE id = ?1"),
                     params![id],
                     |row| row.get::<_, String>(0),
                 )

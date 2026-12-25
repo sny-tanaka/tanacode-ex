@@ -77,6 +77,9 @@ pub(crate) enum UserText {
     Parts(Vec<TextPart>),
 }
 
+/// 入力欄の文に、アプリが入れた引用（人が打っていない文）。分けられない文が入っていれば `None`。
+pub(crate) type InputQuotes = Option<Vec<String>>;
+
 /// 依頼の文の一部。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TextPart {
@@ -92,32 +95,36 @@ impl UserText {
         Self::Parts(vec![TextPart::Own(text.to_owned())])
     }
 
-    /// 文 `text` を、入っているはずの引用 `quotes` で分けます。1 つでもそのままの形で見つからなければ分けられません。
+    /// 文 `text` を、入っているはずの引用 `quotes` で分けます。同じ引用が 2 つ入っていれば `quotes` にも 2 つ入れます。
+    /// 1 つでもそのままの形で見つからなければ分けられません。引用の前後の空白は、入力欄で足りなくなることがあるので見ません。
     pub(crate) fn split(text: &str, quotes: &[String]) -> Self {
+        let mut wanted: Vec<&str> = quotes
+            .iter()
+            .map(|quote| quote.trim())
+            .filter(|quote| !quote.is_empty())
+            .collect();
+        // 長い引用の中に短い引用と同じ文があっても、長い方から分ければ数え違えない。
+        wanted.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
         let mut parts = vec![TextPart::Own(text.to_owned())];
-        for quote in quotes.iter().filter(|quote| !quote.is_empty()) {
-            let mut found = false;
+        for same in wanted.chunk_by(|a, b| a == b) {
+            let mut found = 0;
             let mut next = Vec::new();
             for part in parts {
-                match part {
-                    TextPart::Own(own) => {
-                        for (at, piece) in own.split(quote.as_str()).enumerate() {
-                            if at > 0 {
-                                found = true;
-                                next.push(TextPart::Quote(quote.clone()));
-                            }
-                            if !piece.is_empty() {
-                                next.push(TextPart::Own(piece.to_owned()));
-                            }
-                        }
+                let TextPart::Own(own) = part else {
+                    next.push(part);
+                    continue;
+                };
+                for (at, piece) in own.split(same[0]).enumerate() {
+                    if at > 0 {
+                        found += 1;
+                        next.push(TextPart::Quote(same[0].to_owned()));
                     }
-                    TextPart::Quote(known) => {
-                        found |= known == *quote;
-                        next.push(TextPart::Quote(known));
+                    if !piece.is_empty() {
+                        next.push(TextPart::Own(piece.to_owned()));
                     }
                 }
             }
-            if !found {
+            if found < same.len() {
                 return Self::Unknown;
             }
             parts = next;
@@ -125,16 +132,26 @@ impl UserText {
         Self::Parts(parts)
     }
 
-    /// 人が書いた分だけをつないだ文（分けられなければ `None`）。
+    /// 後ろに、アプリが付けた見出し `head` と別の文 `next` を足します（投稿の束）。どちらかが分けられなければ分けられません。
+    pub(crate) fn join(self, head: &str, next: Self) -> Self {
+        let (Self::Parts(mut parts), Self::Parts(more)) = (self, next) else {
+            return Self::Unknown;
+        };
+        parts.push(TextPart::Quote(head.to_owned()));
+        parts.extend(more);
+        Self::Parts(parts)
+    }
+
+    /// 人が書いた分だけを、間に空行を入れてつないだ文（分けられなければ `None`）。
     pub(crate) fn own_text(&self) -> Option<String> {
         let Self::Parts(parts) = self else {
             return None;
         };
         let own = parts.iter().filter_map(|part| match part {
-            TextPart::Own(text) => Some(text.as_str()),
+            TextPart::Own(text) => Some(text.trim()).filter(|text| !text.is_empty()),
             TextPart::Quote(_) => None,
         });
-        Some(own.collect::<String>().trim().to_owned())
+        Some(own.collect::<Vec<_>>().join("\n\n"))
     }
 
     /// 入っている引用（分けられなければ `None`）。
@@ -991,10 +1008,28 @@ pub(crate) mod tests {
         let quote = "題\n\n".to_owned();
         let text = UserText::split("前\n\n題\n\n質問", std::slice::from_ref(&quote));
         assert_eq!(text.own_text().unwrap(), "前\n\n質問");
-        assert_eq!(text.quotes().unwrap(), std::slice::from_ref(&quote));
+        assert_eq!(text.quotes().unwrap(), ["題"]);
         assert_eq!(UserText::from_value(&text.to_value()), text);
+        // 同じ引用が 2 つあれば、片方が書き換わっても気付く。短い引用が長い引用に含まれていても数え違えない。
+        let twice = [quote.clone(), quote.clone(), "題".to_owned()];
+        assert_eq!(
+            UserText::split("題\n\n題\n\n質問 題", &twice)
+                .own_text()
+                .unwrap(),
+            "質問"
+        );
+        assert_eq!(
+            UserText::split(
+                "題\n\n題！質問",
+                &["題！質問".to_owned(), "題".to_owned(), "題".to_owned()]
+            ),
+            UserText::Unknown
+        );
         // 引用が書き換わっていれば分けられない。
-        assert_eq!(UserText::split("題！\n\n質問", &[quote]), UserText::Unknown);
+        assert_eq!(
+            UserText::split("別の題目\n\n質問", &["題！".to_owned()]),
+            UserText::Unknown
+        );
         // 値が無い（以前のバージョン）・知らない部分がある。
         for value in [
             serde_json::Value::Null,

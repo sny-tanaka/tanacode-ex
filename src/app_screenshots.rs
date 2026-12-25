@@ -4907,6 +4907,7 @@ fn screenshots_update_wait() {
         ));
         // 待つ間に入力欄から送り、アップデートのあとに送るよう取っておいた依頼。
         app.agents[coder].inbox.push_back(Delivery {
+            parts: Default::default(),
             header: app.l.t("update_queued_header"),
             text: "テストも足して".to_owned(),
             prompt: "テストも足して".to_owned(),

@@ -292,10 +292,9 @@ impl TanacodeApp {
                 files.push(Incoming::Path(path.clone()));
             }
         }
-        if !folders.is_empty()
-            && let Some(input) = self.composer_text(&key)
-        {
-            append_draft(input, &folders.join("\n"));
+        if !folders.is_empty() {
+            let text = folders.join("\n");
+            self.append_input(&key, &text, Some(vec![text.clone()]));
         }
         self.attach_each(key, files);
     }
@@ -359,7 +358,7 @@ impl TanacodeApp {
     }
 
     /// 入力欄（`key`）の文。
-    fn composer_text(&mut self, key: &ComposerKey) -> Option<&mut String> {
+    pub(super) fn composer_text(&mut self, key: &ComposerKey) -> Option<&mut String> {
         match key {
             ComposerKey::Agent(key) => {
                 let index = self.agent_index(key)?;
@@ -388,6 +387,7 @@ impl TanacodeApp {
         }
         self.pastes.remove(key);
         self.quotes.remove(key);
+        self.input_quotes.remove(key);
     }
 
     /// 裏の糸が終えた物を片付けます。依頼に中身を添えられる画像だった物は画像にし、読めなかった・写せなかった物は入力欄から
@@ -741,15 +741,16 @@ impl TanacodeApp {
         files: &[PhoneFile],
         now: f64,
     ) -> SendOutcome {
-        self.send_from_phone_quoting(index, (text, quote), &[], files, now)
+        self.send_from_phone_quoting(index, (text, quote), Some(&[]), files, now)
     }
 
-    /// [`Self::send_from_phone`] と同じですが、`text` にアプリが添えた引用 `quotes` が入っています。
+    /// [`Self::send_from_phone`] と同じですが、`text` にアプリが添えた引用 `quotes` が入っています
+    /// （分けられない文なら `None`）。
     pub(super) fn send_from_phone_quoting(
         &mut self,
         index: usize,
         (text, quote): (&str, Option<PostQuote>),
-        quotes: &[String],
+        quotes: Option<&[String]>,
         files: &[PhoneFile],
         now: f64,
     ) -> SendOutcome {
@@ -773,8 +774,13 @@ impl TanacodeApp {
         }
         let body = crate::review::compose(text, &comments, &self.l.t("review_prompt"));
         let code = comments.iter().map(crate::review::ReviewComment::quoted);
-        let quotes: Vec<String> = quotes.iter().cloned().chain(code).collect();
-        let parts = crate::judge::UserText::split(&body, &quotes);
+        let parts = match quotes {
+            Some(quotes) => {
+                let quotes: Vec<String> = quotes.iter().cloned().chain(code).collect();
+                crate::judge::UserText::split(&body, &quotes)
+            }
+            None => crate::judge::UserText::Unknown,
+        };
         let Some(mut out) = self.outgoing(body.clone(), body, items) else {
             return SendOutcome::refused(self.l.t("post_images_failed"));
         };

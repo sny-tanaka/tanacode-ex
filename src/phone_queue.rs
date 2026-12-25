@@ -206,17 +206,15 @@ impl TanacodeApp {
         };
         typed.leaving = Some(token.to_owned());
         let (stored, names) = (delivery.images.clone(), typed.image_names.clone());
-        // 送り直した文は、どこが引用かをスマホが持たないので、人の書いた分だけを戻す。
-        let quoted = typed
-            .parts
-            .quotes()
-            .is_some_and(|quotes| !quotes.is_empty());
-        let own = typed.parts.own_text().filter(|_| quoted);
-        let text = own.unwrap_or_else(|| delivery.text.clone());
+        let text = delivery.text.clone();
+        // どこが引用かも渡す（スマホは送り直すときに返す。分けられない文なら null）。
+        let quotes = delivery.parts.quotes();
         let quote = entry_quote::of_delivery(delivery);
         self.save_agent(index);
         let (files, lost) = self.drafts_for_phone(&stored, &names);
-        let mut value = json!({ "state": "returning", "text": text, "files": files, "lost": lost });
+        let mut value = json!({
+            "state": "returning", "text": text, "quotes": quotes, "files": files, "lost": lost
+        });
         // 引用は ID と、札に出す中身で渡し、送り直すときに ID が戻って来る。
         if let Some(quote) = quote {
             let view = self.entry_quote_view(index, &quote);

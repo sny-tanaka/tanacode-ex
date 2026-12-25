@@ -839,6 +839,7 @@ impl TanacodeApp {
             Member::User,
             NewPost {
                 text: request.text.clone(),
+                parts: request.parts(),
                 parent: root.map(str::to_owned),
                 images: PostImages::Saved(placed.names),
                 quote: request.quote.clone(),

@@ -6,9 +6,10 @@
 // ときに同じ印で同じ段から頼み直すので、間のどこで切れても、文は Mac の順番待ちか、ここのどちらかに必ずある
 //
 // 取り消し: { id: 依頼の ID, token: 取り消すごとの印, phase, flying: 返事を待っているか, text, files, lost,
-//            quote: 引用した行（Mac が渡す形。id と、札に出す中身。無ければ null） }
+//            quote: 引用した行（Mac が渡す形。id と、札に出す中身。無ければ null）,
+//            quotes: 文のうち人が打っていない分（送り直すときに Mac へ返す。分けられない文なら null） }
 const Queue = (() => {
-  const create = (id, token) => ({ id, token, phase: 'ask', flying: false, text: '', files: [], lost: [], quote: null });
+  const create = (id, token) => ({ id, token, phase: 'ask', flying: false, text: '', files: [], lost: [], quote: null, quotes: null });
 
   // 次にすること: 'wait'（返事かつながりを待つ）・'ask'・'confirm'
   const step = (back, connected) => (back.flying || !connected ? 'wait' : back.phase);
@@ -24,7 +25,7 @@ const Queue = (() => {
     const state = value ? value.state : 'failed';
     if (back.phase === 'ask') {
       if (state !== 'returning') return { restore: false, note: state === 'returned' ? 'gone' : state };
-      Object.assign(back, { phase: 'confirm', text: value.text, files: value.files, lost: value.lost, quote: value.quote || null });
+      Object.assign(back, { phase: 'confirm', text: value.text, files: value.files, lost: value.lost, quote: value.quote || null, quotes: value.quotes || null });
       return null;
     }
     // ほかの画面が先に取り消したときだけ捨てる。わけの分からない失敗では、文を失うより 2 か所に出る方を選ぶ
@@ -33,6 +34,12 @@ const Queue = (() => {
 
   // 書きかけの後ろに、戻した文を足す（Mac の入力欄と同じ形）
   const merge = (current, text) => (current.trim() ? `${current}\n${text}` : text);
+
+  // 書きかけ current に入っている引用 before に、戻した文の引用 more を足す（分けられない文が混ざれば null）
+  const carry = (current, before, more) => {
+    const kept = current.trim() ? before : [];
+    return kept && more ? [...kept, ...more] : null;
+  };
 
   // 送った依頼の行のうち、まだ Mac の一覧に届いていない物（seq: 会話の queue_seq。ここまでに積んだ物は、もう一覧に入っている）
   const unseen = (locals, seq) => locals.filter((row) => row.seq > seq);
@@ -57,12 +64,12 @@ const Queue = (() => {
   const named = (quote) => (quote && typeof quote.id === 'string' ? { id: quote.id, part: quote.part || null } : null);
 
   // 受け取ったが、まだ欄に戻していない取り消しの控え（ページが消えても、開き直したら 2 段目から続ける）。読めない控えは捨てる
-  const keep = (backs) => JSON.stringify(backs.map(({ key, id, token, text, files, lost, quote }) => ({ key, id, token, text, files, lost, quote: named(quote) })));
+  const keep = (backs) => JSON.stringify(backs.map(({ key, id, token, text, files, lost, quote, quotes }) => ({ key, id, token, text, files, lost, quote: named(quote), quotes: quotes || null })));
   const kept = (stored) => {
     try {
       const list = JSON.parse(stored) || [];
       return list.filter((back) => [back.key, back.id, back.token, back.text].every((value) => typeof value === 'string') && Array.isArray(back.files) && Array.isArray(back.lost))
-        .map((back) => ({ ...back, quote: named(back.quote), phase: 'confirm', flying: false }));
+        .map((back) => ({ ...back, quote: named(back.quote), quotes: Array.isArray(back.quotes) ? back.quotes : null, phase: 'confirm', flying: false }));
     } catch {
       return [];
     }
@@ -81,5 +88,5 @@ const Queue = (() => {
   // 引用した行を Mac に確かめてもらう頼みの欄。at: 「字を選ぶ」で選んだ所、part: 前に Mac が渡した所
   const asking = (quote) => ({ row: quote.id, picked: quote.at || null, part: quote.part || null });
 
-  return { create, step, sent, cut, answered, merge, unseen, repeated, stopping, follow, justBegan, keep, kept, write, read, restored, asking };
+  return { create, step, sent, cut, answered, merge, carry, unseen, repeated, stopping, follow, justBegan, keep, kept, write, read, restored, asking };
 })();

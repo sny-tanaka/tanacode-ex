@@ -406,6 +406,8 @@ pub(crate) struct StoredTemplate {
 pub(crate) struct Delivery {
     pub header: String,
     pub text: String,
+    /// 人が書いた依頼なら、`text` を書いた人ごとに分けた物（ほかの依頼と、以前のバージョンで積んだ依頼は `Unknown`）。
+    pub parts: crate::judge::UserText,
     /// モデルに渡す依頼（見出しと、スレッドなら根の投稿を添えたもの）。
     pub prompt: String,
     /// メンションした投稿（チャンネルの ID と投稿の ID）。投稿せずに終えたら、その投稿に印を付けます。
@@ -475,8 +477,6 @@ pub(crate) struct Typed {
     pub held: bool,
     /// スマホが取り消し、文と添付を渡している途中なら、その頼みの印（`phone_queue`）。始めず、スマホが受け取ったと返したら外します。
     pub leaving: Option<String>,
-    /// 依頼の文（`Delivery::text`）を、書いた人ごとに分けた物。
-    pub parts: crate::judge::UserText,
 }
 
 impl Typed {
@@ -486,7 +486,6 @@ impl Typed {
             image_names,
             held: false,
             leaving: None,
-            parts: Default::default(),
         }
     }
 }
@@ -529,7 +528,6 @@ impl DeliveryReason {
                 }
                 typed.held = value[TYPED_HELD_KEY].as_bool().unwrap_or(false);
                 typed.leaving = value[TYPED_LEAVING_KEY].as_str().map(str::to_owned);
-                typed.parts = crate::judge::UserText::from_value(&value[TYPED_PARTS_KEY]);
                 Self::Typed(typed)
             }
             // 前の版で、アップデートの区切りを待つ間に人が送った依頼（印が無い。画像は積めなかった）。
@@ -547,7 +545,8 @@ const IN_THREAD_KEY: &str = "in_thread";
 const ANSWERS_KEY: &str = "answers";
 /// 人が送った依頼の ID・止めている印・スマホに渡している途中の印・添えた画像の元の名前の鍵。
 const TYPED_LEAVING_KEY: &str = "typed_leaving";
-const TYPED_PARTS_KEY: &str = "typed_parts";
+/// 依頼の文を書いた人ごとに分けた物の鍵。
+const TEXT_PARTS_KEY: &str = "text_parts";
 const TYPED_ID_KEY: &str = "typed_id";
 const TYPED_HELD_KEY: &str = "typed_held";
 const IMAGE_NAMES_KEY: &str = "image_names";
@@ -616,7 +615,7 @@ pub(crate) fn delivery_to_value(delivery: &Delivery) -> Value {
         TYPED_ID_KEY: delivery.typed().map(|typed| &typed.id),
         TYPED_HELD_KEY: delivery.typed().map(|typed| typed.held),
         TYPED_LEAVING_KEY: delivery.typed().and_then(|typed| typed.leaving.as_ref()),
-        TYPED_PARTS_KEY: delivery.typed().map(|typed| typed.parts.to_value()),
+        TEXT_PARTS_KEY: delivery.parts.to_value(),
         IMAGE_NAMES_KEY: delivery.typed().map(|typed| &typed.image_names),
     });
     crate::handover::add_quotes(&mut value, &delivery.quotes);
@@ -645,6 +644,7 @@ pub(crate) fn delivery_from_value(value: &Value) -> Option<Delivery> {
     Some(Delivery {
         header: field("header")?,
         text: field("text")?,
+        parts: crate::judge::UserText::from_value(&value[TEXT_PARTS_KEY]),
         prompt: field("prompt")?,
         channel: field("channel")?,
         post: field("post")?,
@@ -1078,6 +1078,7 @@ pub(crate) mod tests {
             interrupted: false,
             conversation: Held::Full,
             inbox: vec![Delivery {
+                parts: Default::default(),
                 header: "#general で @user が あなたにメンションしました".to_owned(),
                 text: "@claude 見て".to_owned(),
                 prompt: "見て".to_owned(),
@@ -1181,6 +1182,7 @@ pub(crate) mod tests {
     #[test]
     fn 受け箱の_名前_の依頼は引数ごと読み戻し_前の版の物は引数なしの前の扱いで読む() {
         let delivery = Delivery {
+            parts: Default::default(),
             header: "許したので始めます".to_owned(),
             text: "/deploy staging".to_owned(),
             prompt: "レビューのコメント".to_owned(),
@@ -1235,6 +1237,7 @@ pub(crate) mod tests {
     #[test]
     fn 受け箱の_mcp_の_prompt_の依頼は呼んだ物ごと読み戻し_前の版の物は_prompt_なしで読む() {
         let delivery = |mcp_prompt| Delivery {
+            parts: Default::default(),
             header: "アップデートのあとに送ります".to_owned(),
             text: "/mcp__github__pr_review 456".to_owned(),
             prompt: String::new(),

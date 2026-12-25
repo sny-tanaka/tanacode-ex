@@ -497,28 +497,66 @@ pub(crate) fn images_for_mcp(attachments: &[Attached], accepts: Accepts) -> Vec<
         .collect()
 }
 
-/// 依頼に添えた画像と、その依頼が会話（`Message` の列）のどこにあるか。
+/// 依頼に添えた画像と、その依頼が会話（`Message` の列）のどこにあるか。始めた依頼と、途中で届いた依頼の分を持ちます。
 ///
 /// 依頼の後ろには、作った画像の保存先の知らせや途中で届いた依頼など、別の user の発言が続くことがあるので、
 /// 「最後の user の発言」ではなく位置で決めます。
-#[derive(Clone, Copy, Default)]
-pub(crate) struct RequestImages<'a> {
-    pub images: &'a [Image],
-    pub at: Option<usize>,
-}
+#[derive(Default)]
+pub(crate) struct RequestImages(Vec<(usize, Vec<Image>)>);
 
-impl RequestImages<'_> {
-    /// 接続の形に直した会話の中で、依頼の発言がある位置。`count` は、会話の頭から依頼までを直したときの発言の数（依頼は、
-    /// その最後の発言に入っている）。
-    /// 画像が無ければ数えません。
-    pub(crate) fn place(
+impl RequestImages {
+    pub(crate) fn new(at: usize, images: Vec<Image>) -> Self {
+        let mut all = Self::default();
+        all.add(at, images);
+        all
+    }
+
+    /// 会話の位置 `at` の依頼に添えた画像を足します。
+    pub(crate) fn add(&mut self, at: usize, images: Vec<Image>) {
+        if !images.is_empty() {
+            self.0.push((at, images));
+        }
+    }
+
+    /// 会話が `len` 件までに戻ったので、その後ろにあった依頼の画像を外します。外したかを返します。
+    pub(crate) fn trim(&mut self, len: usize) -> bool {
+        let before = self.0.len();
+        self.0.retain(|(at, _)| *at < len);
+        self.0.len() != before
+    }
+
+    /// 会話を作り直して依頼が `at` の 1 つの発言になったので、画像もそこにまとめます。
+    pub(crate) fn gather(&mut self, at: usize) {
+        let images = self.0.drain(..).flat_map(|(_, images)| images).collect();
+        self.add(at, images);
+    }
+
+    /// 1 つの依頼で渡す接続（CLI）に添える画像の全部。
+    pub(crate) fn merged(&mut self) -> &[Image] {
+        if self.0.len() > 1 {
+            self.gather(self.0[self.0.len() - 1].0);
+        }
+        self.0.first().map_or(&[], |(_, images)| images)
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &Image> {
+        self.0.iter().flat_map(|(_, images)| images)
+    }
+
+    /// 依頼ごとの画像と、接続の形に直した会話の中で依頼の発言がある位置。`count` は、会話の頭から依頼までを直したときの
+    /// 発言の数（依頼は、その最後の発言に入っている）。
+    pub(crate) fn placed(
         &self,
         history: &[crate::runtime::Message],
         count: impl Fn(&[crate::runtime::Message]) -> usize,
-    ) -> Option<usize> {
-        self.at
-            .filter(|at| !self.images.is_empty() && *at < history.len())
-            .and_then(|at| count(&history[..=at]).checked_sub(1))
+    ) -> Vec<(usize, &[Image])> {
+        self.0
+            .iter()
+            .filter(|(at, _)| *at < history.len())
+            .filter_map(|(at, images)| {
+                Some((count(&history[..=*at]).checked_sub(1)?, images.as_slice()))
+            })
+            .collect()
     }
 }
 
@@ -590,10 +628,7 @@ pub(crate) fn attach_gemini(contents: &mut [Value], at: Option<usize>, images: &
 
 /// Claude Code CLI の `--input-format stream-json` に渡す、依頼の 1 行。
 pub(crate) fn claude_code_input(prompt: &str, images: &[Image], uuid: Option<&str>) -> String {
-    let mut content = vec![json!({"type": "text", "text": prompt})];
-    content.extend(images.iter().map(|image| {
-        json!({"type": "image", "source": {"type": "base64", "media_type": image.media_type, "data": image.base64()}})
-    }));
+    let content = claude_code_content(prompt, images);
     let mut line = json!({"type": "user", "message": {"role": "user", "content": content}});
     // 写し（`--replay-user-messages`）でこの依頼を見分けるための印。印を付けるのは立ち上げたままの CLI だけで、その
     // CLI はスマホ・claude.ai から来たターンを進めている途中かもしれない。印の無い発言は、作業中なら今のターンに
@@ -606,11 +641,20 @@ pub(crate) fn claude_code_input(prompt: &str, images: &[Image], uuid: Option<&st
     format!("{line}\n")
 }
 
+/// Claude Code の発言の中身（文と画像）。
+fn claude_code_content(prompt: &str, images: &[Image]) -> Vec<Value> {
+    let mut content = vec![json!({"type": "text", "text": prompt})];
+    content.extend(images.iter().map(|image| {
+        json!({"type": "image", "source": {"type": "base64", "media_type": image.media_type, "data": image.base64()}})
+    }));
+    content
+}
+
 /// 作業の途中で書く依頼の 1 行。今のターンのツールの切れ目で読ませます。`origin` は、スマホから来た発言と見分けるため付けません。
-pub(crate) fn claude_code_steer(prompt: &str, uuid: &str) -> String {
+pub(crate) fn claude_code_steer(prompt: &str, images: &[Image], uuid: &str) -> String {
     let line = json!({
         "type": "user",
-        "message": {"role": "user", "content": [{"type": "text", "text": prompt}]},
+        "message": {"role": "user", "content": claude_code_content(prompt, images)},
         "uuid": uuid,
         "priority": "next",
     });
@@ -813,6 +857,34 @@ mod tests {
             let text = problem.to_string();
             assert!(!text.contains('_') && !text.contains('{'), "{text}");
         }
+    }
+
+    #[test]
+    fn 依頼ごとの画像は位置で分けて持ち_戻した依頼の分だけ外し_作り直した会話ではまとめる() {
+        use crate::runtime::Message;
+        let named = |name: &str| Image {
+            name: name.to_owned(),
+            ..png()
+        };
+        let names = |sets: Vec<(usize, &[Image])>| -> Vec<(usize, Vec<String>)> {
+            sets.into_iter()
+                .map(|(at, images)| (at, images.iter().map(|i| i.name.clone()).collect()))
+                .collect()
+        };
+        let history = vec![Message::User(String::new()); 3];
+        let mut images = RequestImages::new(0, vec![named("a")]);
+        images.add(1, Vec::new());
+        images.add(2, vec![named("b")]);
+        // 頭に system が付く接続。
+        let placed = names(images.placed(&history, |upto| upto.len() + 1));
+        assert_eq!(placed, [(1, vec!["a".into()]), (3, vec!["b".into()])]);
+        images.gather(0);
+        let placed = names(images.placed(&history, <[Message]>::len));
+        assert_eq!(placed, [(0, vec!["a".into(), "b".into()])]);
+        images.add(2, vec![named("c")]);
+        assert!(images.trim(2) && !images.trim(2));
+        assert_eq!(images.iter().count(), 2);
+        assert_eq!(images.merged().len(), 2);
     }
 
     #[test]

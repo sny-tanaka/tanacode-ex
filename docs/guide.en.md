@@ -159,10 +159,11 @@ A channel post without a mention notifies no one and stays as a note. Turn on "R
 
 You can send the next request while an agent is working. It waits above the input box under Queued, and queued requests start in the order you sent them once the current work finishes or you stop it. Until a request starts, you can cancel it with ×, which puts its text and attachments back in the input box. If the work fails, the remaining requests are held; click Start or send another request.
 
-Requests you send during work do not wait for the work to end: they reach the agent one at a time at the next break in the work, when a tool finishes. The queue says "These reach the agent at the next break in the current work", and a request moves into the conversation once it has arrived. This covers requests you send from the agent's own input box and replies in the thread the agent is working on. These still start after the work:
+Requests you send during work do not wait for the work to end: they reach the agent one at a time at the next break in the work, when a tool finishes. The queue says "These reach the agent at the next break in the current work", and a request moves into the conversation once it has arrived, together with its images and files. This covers requests you send from the agent's own input box and replies in the thread the agent is working on. These still start after the work:
 
 - Requests from other threads or channels, scheduled requests, and requests from other agents
-- Requests with attachments, and requests that start with `/`
+- Requests that start with `/`, such as skills
+- Requests with images, when the model at work cannot read images (the text never arrives without them)
 - Requests sent during work that uses no tools, or to a service or an older CLI version that does not accept messages in the middle of work
 
 To interrupt right away, use the stop button.

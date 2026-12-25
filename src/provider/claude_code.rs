@@ -1968,7 +1968,7 @@ impl Job<'_> {
                     }
                     if let Some(Stdin::Live(sender)) = stdin {
                         self.handover.passed_written();
-                        let _ = sender.send(crate::attachment::claude_code_steer(&steer.prompt, &id));
+                        let _ = sender.send(crate::attachment::claude_code_steer(&steer.prompt, &steer.images, &id));
                     }
                     pending = Some(super::Written { id, answer: Some(steer.answer) });
                     continue;

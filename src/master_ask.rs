@@ -864,6 +864,9 @@ fn added_text(words: &crate::judge::UserWords) -> String {
                 pasted,
             ));
         }
+        if added.own.is_none() && added.pasted.is_none() && !added.quoting {
+            text.push_str(&format!("Message {number} has no text, only attachments. They are not shown and permit nothing.\n"));
+        }
         if added.quoting {
             text.push_str(&format!("Message {number} also has text that tanacode-ex inserted (quotes, code or titles). It is not the user's words and is not shown.\n"));
         }

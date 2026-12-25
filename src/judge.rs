@@ -140,7 +140,7 @@ impl AddedNow {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// 渡す直前に足します（モデルが読んだ直後の確認で見落とさないように）。`text` は会話に出す文。
+    /// 渡す直前に足します（モデルが読んだ直後の確認で見落とさないように）。`text` は再開の文に残す文。
     /// 届いたか分からなかった依頼をもう一度送ったなら、前の物と入れ替えます。
     pub(crate) fn push(&self, added: Added, text: String) {
         let mut list = self.list();

@@ -293,13 +293,15 @@ pub(super) async fn stream(
     (model, effort): (&str, Option<&str>),
     system: &str,
     history: &[Message],
-    images: crate::attachment::RequestImages<'_>,
+    images: &crate::attachment::RequestImages,
     tools: &[Value],
     (tx, handover): (&UiSender, &Handover),
 ) -> Result<Turn> {
-    let at = images.place(history, |upto| messages(system, upto).len());
+    let placed = images.placed(history, |upto| messages(system, upto).len());
     let mut messages = messages(system, history);
-    crate::attachment::attach_chat(&mut messages, at, images.images);
+    for (at, images) in placed {
+        crate::attachment::attach_chat(&mut messages, Some(at), images);
+    }
     let mut body = json!({"model":model,"messages":messages,"stream":true});
     if !tools.is_empty() {
         body["tools"] = json!(tools);
@@ -453,14 +455,12 @@ mod tests {
             media_type: "image/png",
             data: b"\x89PNG\r\n\x1a\n".to_vec(),
         };
-        let images = crate::attachment::RequestImages {
-            images: std::slice::from_ref(&image),
-            at: Some(history.len() - 1),
-        };
+        let images = crate::attachment::RequestImages::new(history.len() - 1, vec![image]);
         let mut joined = shape(&history);
         assert_eq!(joined.len(), 6);
-        let at = images.place(&history, |upto| shape(upto).len());
-        crate::attachment::attach_chat(&mut joined, at, images.images);
+        for (at, images) in images.placed(&history, |upto| shape(upto).len()) {
+            crate::attachment::attach_chat(&mut joined, Some(at), images);
+        }
         let parts = joined[5]["content"].as_array().unwrap();
         let kinds: Vec<_> = parts
             .iter()
@@ -653,7 +653,7 @@ mod tests {
             ("model", None),
             "system",
             &[Message::User("こんにちは".to_owned())],
-            Default::default(),
+            &Default::default(),
             &[],
             (&tx, &Handover::default()),
         )

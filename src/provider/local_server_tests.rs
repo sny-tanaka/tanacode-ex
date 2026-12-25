@@ -617,7 +617,7 @@ async fn 本物のサーバーで起動から止まるまでを確かめる() {
         (&var("LOCAL_SERVER_MODEL"), None),
         "Answer in one word.",
         &[crate::runtime::Message::User("Say hello.".to_owned())],
-        Default::default(),
+        &Default::default(),
         &[],
         (&tx, &Default::default()),
     )

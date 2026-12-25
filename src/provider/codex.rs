@@ -298,7 +298,7 @@ pub(super) async fn run(connection: &Connection, model: &str, run: OwnLoop<'_>) 
     )
     .await?;
     let files = PrivateDir::create()?;
-    let image_paths = write_images(&files, images)?;
+    let image_paths = write_images(&files, "image", images)?;
     let job = Job {
         cli: &cli,
         model,
@@ -347,9 +347,10 @@ pub(super) async fn run(connection: &Connection, model: &str, run: OwnLoop<'_>) 
     }
 }
 
-/// 添付の画像を、CLI に渡すファイルにします（`-i` はファイルの場所を受け取る）。
+/// 添付の画像を、CLI に渡すファイルにします（`-i` はファイルの場所を受け取る）。`stem` は名前の頭。
 pub(super) fn write_images(
     dir: &PrivateDir,
+    stem: &str,
     images: &[crate::attachment::Image],
 ) -> Result<Vec<PathBuf>> {
     images
@@ -362,7 +363,7 @@ pub(super) fn write_images(
                 "image/webp" => "webp",
                 _ => "png",
             };
-            let path = dir.path.join(format!("image-{index}.{extension}"));
+            let path = dir.path.join(format!("{stem}-{index}.{extension}"));
             write_private(&path, &image.data)?;
             Ok(path)
         })

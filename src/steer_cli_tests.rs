@@ -194,8 +194,18 @@ while IFS= read -r line; do
       fi
       call &
       if wait_line; then
+        # 画像を添えた依頼の前に、モデルが画像を読めるかを聞かれる。
+        if [ "$(field "$late" method)" = model/list ]; then
+          printf '%s\n' "$late" >> "$dir/models.txt"
+          kinds='"text","image"'
+          [ "$mode" = blind ] && kinds='"text"'
+          emit "{\"id\":$(number "$late"),\"result\":{\"data\":[{\"model\":\"other\",\"inputModalities\":[\"text\"]},{\"model\":\"example-model\",\"inputModalities\":[$kinds]}]}}"
+          late=""
+          wait_line
+        fi
+        [ -n "$late" ] && cp "$(field "$late" path)" "$dir/got.png" 2> /dev/null
         [ -f "$dir/returned" ] && echo late-after-result >> "$dir/order.txt"
-        printf '%s\n' "$late" >> "$dir/late.txt"
+        [ -n "$late" ] && printf '%s\n' "$late" >> "$dir/late.txt"
         two=$(field "$late" clientUserMessageId)
         rpc=$(number "$late")
         if [ "$mode" = refused ]; then
@@ -280,6 +290,26 @@ impl Steered {
 
 /// `kind` の CLI のふりを `mode` で動かし、ツールの切れ目で途中の依頼を 1 件渡す。`stop` なら、CLI が待ち始めたら止める。
 async fn steer(kind: ProviderKind, mode: &str, stop: bool) -> Steered {
+    steer_with(kind, mode, stop, Vec::new()).await
+}
+
+fn image(size: usize) -> crate::attachment::Image {
+    let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+    data.resize(size, 1);
+    crate::attachment::Image {
+        name: "shot.png".to_owned(),
+        media_type: "image/png",
+        data,
+    }
+}
+
+/// `steer` の、途中の依頼に画像を添える形。
+async fn steer_with(
+    kind: ProviderKind,
+    mode: &str,
+    stop: bool,
+    images: Vec<crate::attachment::Image>,
+) -> Steered {
     use std::os::unix::fs::PermissionsExt;
     let cli = tempfile::tempdir().unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -331,6 +361,7 @@ async fn steer(kind: ProviderKind, mode: &str, stop: bool) -> Steered {
             let own = crate::judge::UserText::own(LATE);
             let _ = answer.send(crate::steer::Order {
                 request,
+                images: images.clone(),
                 added: crate::judge::Added::of(&own),
                 text: LATE.to_owned(),
             });
@@ -393,6 +424,73 @@ async fn claude_code_にはツールの結果より先に書き_写しが出た�
     assert_eq!(line["message"]["content"][0]["text"], LATE);
     assert!(line.get("origin").is_none());
     assert!(run.slot.is_open());
+    close(&run);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 画像を添えた途中の依頼は_文と画像を1つの発言で_cli_に渡す() {
+    let sent = image(64);
+    let run = steer_with(ProviderKind::Claude, "step", false, vec![sent.clone()]).await;
+    assert_eq!(run.fates(), ["arrived"]);
+    let line: serde_json::Value = serde_json::from_str(run.recorded("late.txt").trim()).unwrap();
+    let content = &line["message"]["content"];
+    assert_eq!(content[0]["text"], LATE);
+    assert_eq!(content[1]["source"]["data"], sent.base64());
+    assert_eq!(run.recorded("order.txt"), "");
+    close(&run);
+
+    let run = steer_with(ProviderKind::Codex, "step", false, vec![sent.clone()]).await;
+    assert!(finished(&run));
+    assert_eq!(run.fates(), ["arrived"]);
+    assert_eq!(run.recorded("models.txt").lines().count(), 1);
+    let line: serde_json::Value = serde_json::from_str(run.recorded("late.txt").trim()).unwrap();
+    let input = line["params"]["input"].as_array().unwrap();
+    assert_eq!(input.len(), 2);
+    assert!(input[0]["text"].as_str().unwrap().contains(LATE));
+    assert_eq!(input[1]["type"], "localImage");
+    assert_eq!(
+        std::fs::read(run.cli.path().join("got.png")).unwrap(),
+        sent.data
+    );
+    assert_eq!(run.recorded("order.txt"), "");
+    close(&run);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 画像を読めないモデルには_文も渡さず_画像つきの依頼だけを作業の後に回す() {
+    let run = steer_with(ProviderKind::Codex, "blind", false, vec![image(64)]).await;
+    assert!(finished(&run));
+    assert_eq!(run.fates(), ["refused"]);
+    assert_eq!(run.recorded("late.txt"), "");
+    assert_eq!((run.added, run.unsure), (0, 0));
+    assert!(!run.talk().iter().any(|text| text.contains(LATE)));
+    let id = format!("{}-blind", ProviderKind::Codex.id());
+    assert!(!provider::steers_images(&id, "example-model"));
+    assert!(provider::steers(&id, ProviderKind::Codex, "example-model"));
+    close(&run);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 止めて戻した画像つきの依頼は_文も画像も会話に残さない() {
+    for kind in [ProviderKind::Claude, ProviderKind::Codex] {
+        let run = steer_with(kind, "stop", true, vec![image(64)]).await;
+        assert_eq!(run.fates(), ["returned"], "{}", kind.id());
+        assert!(!run.talk().iter().any(|text| text.contains(LATE)));
+        close(&run);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 頼みの上限に収まらない画像は_cli_に渡さず戻す() {
+    // Claude の API の上限（128 MB）の半分を、base64 にしたあとの大きさで超える。
+    let images = vec![image(9 * 1024 * 1024); 6];
+    let run = steer_with(ProviderKind::Claude, "silent", false, images).await;
+    assert!(finished(&run));
+    assert!(run.fates().is_empty(), "{:?}", run.fates());
+    let too_long = |event: &UiEvent| matches!(event, UiEvent::Steer(News::TooLong));
+    assert!(run.outcome.events.iter().any(too_long));
+    assert_eq!(run.recorded("late.txt"), "");
+    assert_eq!((run.added, run.unsure), (0, 0));
     close(&run);
 }
 

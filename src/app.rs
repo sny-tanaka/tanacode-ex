@@ -2757,6 +2757,17 @@ struct AgentEdit {
     original: StoredTemplate,
 }
 
+/// Esc で閉じたダイアログの書きかけ。同じダイアログをまた開いたら戻します（× で閉じたら捨てる）。
+#[derive(Default)]
+struct KeptDrafts {
+    agent: Option<AgentEdit>,
+    /// 直していたエージェント定義と、そのときの保存してある中身。
+    profile: Option<(AgentProfile, StoredTemplate)>,
+    /// 作る前のエージェント定義。
+    new_profile: Option<StoredTemplate>,
+    channel: Option<ChannelDraft>,
+}
+
 /// エージェントの下書きに取り込める、ファイルの定義 1 つ。
 #[derive(Clone, Debug)]
 struct PersonaImport {
@@ -2906,6 +2917,7 @@ pub(crate) struct TanacodeApp {
     agent_profile: Option<AgentProfile>,
     /// チャンネルのエージェントを直すダイアログ（エージェントの追加と同じ欄）。
     agent_edit: Option<AgentEdit>,
+    kept_drafts: KeptDrafts,
     /// チャンネルの名前と作業フォルダを直すダイアログ。
     channel_edit: Option<ChannelEdit>,
     /// 開いているチャンネルのメンバーの窓（チャンネルの ID。並びが変わっても同じチャンネルを指す）。
@@ -3733,6 +3745,7 @@ impl TanacodeApp {
             channel_draft: None,
             agent_profile: None,
             agent_edit: None,
+            kept_drafts: KeptDrafts::default(),
             channel_edit: None,
             members_open: None,
             add_agents: None,
@@ -7035,6 +7048,10 @@ impl TanacodeApp {
             [only] => Some(only.id.clone()),
             _ => None,
         };
+        if let Some(kept) = self.kept_drafts.channel.take() {
+            self.channel_draft = Some(kept);
+            return;
+        }
         self.channel_draft = Some(ChannelDraft {
             name: self.next_channel_name(),
             workspace,
@@ -27425,7 +27442,8 @@ impl TanacodeApp {
     /// 一覧の「＋ エージェント定義を追加」: 空いている名前の下書きでプロフィールの窓を開きます。
     /// 作成を押すまで保存しないので、閉じればなにも残りません。
     fn new_template(&mut self) {
-        let draft = self.blank_template(store::new_id());
+        let kept = self.kept_drafts.new_profile.take();
+        let draft = kept.unwrap_or_else(|| self.blank_template(store::new_id()));
         let imports = self.persona_imports();
         self.open_agent_profile(&draft.id);
         if let Some(profile) = &mut self.agent_profile {
@@ -27569,10 +27587,18 @@ impl TanacodeApp {
             _ => self.channels.first(),
         }
         .map(|channel| channel.id.clone());
+        let editing = self
+            .kept_drafts
+            .profile
+            .take()
+            .filter(|(kept, saved)| {
+                kept.template == template && self.template(template) == Some(saved)
+            })
+            .and_then(|(kept, _)| kept.editing);
         self.agent_profile = Some(AgentProfile {
             template: template.to_owned(),
             channel,
-            editing: None,
+            editing,
             confirm_delete: false,
             draft: None,
             imports: Vec::new(),
@@ -27892,11 +27918,17 @@ impl TanacodeApp {
             id: format!("agent:{}", agent.key),
             ..agent_settings(agent)
         };
-        self.agent_edit = Some(AgentEdit {
+        // 開いていない間に設定が変わっていれば、古い書きかけは戻さない。
+        let kept = self
+            .kept_drafts
+            .agent
+            .take()
+            .filter(|kept| kept.key == agent.key && kept.original == draft);
+        self.agent_edit = Some(kept.unwrap_or_else(|| AgentEdit {
             key: agent.key.clone(),
             original: draft.clone(),
             draft,
-        });
+        }));
     }
 
     /// チャンネルのエージェントを直すダイアログ。欄はエージェントの追加と同じで、保存を押すとエージェントに写します。
@@ -27946,6 +27978,10 @@ impl TanacodeApp {
         });
         let save = response.inner == Some(DialogChoice::Confirm);
         if response.close {
+            editing.draft = edited;
+            if response.escaped && editing.draft != editing.original {
+                self.kept_drafts.agent = Some(editing);
+            }
             return;
         }
         if save && name_ok {
@@ -28151,6 +28187,12 @@ impl TanacodeApp {
         });
         let confirmed = response.inner == Some(DialogChoice::Confirm) && name_ok;
         if response.close {
+            if response.escaped && drafting {
+                self.kept_drafts.new_profile = Some(edited);
+            } else if response.escaped && edited != template {
+                profile.editing = Some(edited);
+                self.kept_drafts.profile = Some((profile, template));
+            }
             return;
         }
         if import_icon
@@ -30492,6 +30534,11 @@ impl TanacodeApp {
         });
         if response.close {
             cancel = true;
+            let written = draft.adding || draft.name != self.next_channel_name();
+            if response.escaped && written {
+                draft.problem = None;
+                self.kept_drafts.channel = Some(draft.clone());
+            }
         }
         if choose_folder && let Some(path) = rfd::FileDialog::new().pick_folder() {
             draft.workspace = Some(path);
@@ -48994,6 +49041,41 @@ mod tests {
         LastPlace::Agent("gone".to_owned()).save(data.path());
         app.restore_last_place();
         assert_eq!(app.view, View::Channel(0));
+    }
+
+    #[test]
+    fn ダイアログは最初の欄にすぐ書け_esc_の書きかけは戻り_enter_で決定する() {
+        let dir = workspace();
+        let app = ollama_app(dir.path());
+        let mut harness = harness(app);
+        harness.run_steps(3);
+        harness.state_mut().open_agent_edit(0);
+        let name = harness.state().agents[0].name.clone();
+        harness.run_steps(3);
+        harness.event(egui::Event::Text("x".to_owned()));
+        harness.run_steps(2);
+        let written = harness
+            .state()
+            .agent_edit
+            .as_ref()
+            .map(|edit| edit.draft.name.clone())
+            .unwrap();
+        assert_ne!(written, name);
+        harness.key_press(egui::Key::Escape);
+        harness.run_steps(3);
+        assert!(harness.state().agent_edit.is_none());
+        assert_eq!(harness.state().agents[0].name, name);
+        // 開き直すと、書きかけのまま。
+        harness.state_mut().open_agent_edit(0);
+        harness.run_steps(3);
+        // 指示の欄は複数行なので、決定は ⌘Enter。
+        harness.key_press(egui::Key::Enter);
+        harness.run_steps(3);
+        assert!(harness.state().agent_edit.is_some());
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+        harness.run_steps(3);
+        assert!(harness.state().agent_edit.is_none());
+        assert_eq!(harness.state().agents[0].name, written);
     }
 
     #[test]

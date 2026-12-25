@@ -6,7 +6,7 @@
 #   ./scripts/check-macos-signing.sh [--release] [アプリ]
 #
 # --release を付けたら（配布する物）、Developer ID の署名とタイムスタンプも求め、ビルドした Mac のフォルダの名前が
-# 残っていないことも確かめます。
+# 残っていないことも確かめます。別のユーザーがビルドした物なら、そのホームフォルダを環境変数 BUILD_HOME で渡します。
 # 付けなければ、ad-hoc や Apple Development で署名した手元のビルドも、その証明書なりの形かを確かめます。
 set -eu
 
@@ -236,6 +236,7 @@ if [ "$RELEASE" = 1 ]; then
     printf '%s\n' "$HOME" "$ROOT_DIR" "${CARGO_HOME:-$HOME/.cargo}"
     (CDPATH= cd -- "$HOME" && pwd -P)
     (CDPATH= cd -- "$ROOT_DIR" && pwd -P)
+    [ -z "${BUILD_HOME:-}" ] || printf '%s\n' "$BUILD_HOME"
   } | sort -u >"$WORK/folders"
   while IFS= read -r FILE; do
     COUNT="$(LC_ALL=C grep -aoF -f "$WORK/folders" -- "$FILE" | wc -l | tr -d ' ')"

@@ -6,7 +6,7 @@
 # このファイル自身も入る。
 /.github/ @sny-tanaka
 
-# ビルド・組み立て・署名・公証（release.yml の package）
+# ビルド・組み立て・署名・公証（release.yml の build と sign）
 /scripts/package-macos.sh @sny-tanaka
 /scripts/build-translate-helper.sh @sny-tanaka
 /scripts/unpack_build.py @sny-tanaka
@@ -22,5 +22,7 @@
 /scripts/update-cask.sh @sny-tanaka
 /scripts/push-cask.sh @sny-tanaka
 
-# 作者の Mac で CI を動かす台本（ci.yml の check が待つ）
+# 作者の Mac で CI とリリースのジョブを動かすスクリプト（ci.yml の check と、release.yml の build・sign が待つ）
 /scripts/ci-on-own-mac.sh @sny-tanaka
+/scripts/release-on-own-mac.sh @sny-tanaka
+/scripts/own-mac-common.sh @sny-tanaka

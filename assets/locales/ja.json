@@ -2046,6 +2046,7 @@
   "event_finished": "{name} が作業を完了しました",
   "event_delegated": "{name} が子エージェントを起動しました",
   "event_failed": "{name} はエラーで停止しました",
+  "ask_again": "もう一度依頼",
   "event_usage_limit_resume": "{name} は利用枠の上限に達しました。{time} に再開します",
   "event_usage_limit": "{name} は利用枠の上限に達しました",
   "event_channel_archived": "このチャンネルはアーカイブされています",

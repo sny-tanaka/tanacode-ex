@@ -2616,6 +2616,8 @@ enum PostAction {
     CancelEdit,
     /// 自分の投稿を消す（確かめる窓を出す）。
     Delete(String),
+    /// エラーで停止した作業を、同じ投稿からもう一度依頼する（エージェントの保存用 ID）。
+    AskAgain { post: String, agent: String },
     /// 投稿のカードに答える。
     Card { post: String, reply: CardReply },
     /// 投稿の画像を拡大の窓で開く（投稿の ID、絵で出す物の何枚目か）。
@@ -8873,6 +8875,7 @@ impl TanacodeApp {
                 self.open_thread(root);
                 self.focus_shown_composer();
             }
+            PostAction::AskAgain { post, agent } => self.ask_again(index, &post, &agent, now),
             // どちらの列で押したかで行き先が変わるので、列の側で受ける（`quote_action`）。
             PostAction::Quote(_) | PostAction::OpenQuoted(_) => {}
             PostAction::OpenAgent(key) => self.open_mentioned(&key),
@@ -12202,26 +12205,7 @@ impl TanacodeApp {
                 })
                 .collect()
         };
-        let mut prompt = String::new();
-        prompt.push_str(&text);
-        let images = inline_images(&saved);
-        if images > 0 {
-            prompt.push_str(&format!(
-                "\n\n[{}]",
-                self.l
-                    .t("post_images_attached")
-                    .replace("{count}", &images.to_string())
-            ));
-        }
-        prompt.push_str(&self.files_for_agent(&saved));
-        // 返す場所をモデルに伝える。チャンネル直下の投稿には、その投稿のスレッドで返すよう案内する。
-        let thread = parent.clone().unwrap_or_else(|| id.clone());
-        prompt.push_str(&format!(
-            "{MENTION_GUIDE}\"{}\" and thread \"{thread}\". Your normal reply stays in your own chat and is not posted. {}. To see who is here, call list_members. For background, look back with read_channel (the channel's recent top-level posts, newest first), read_thread (a whole thread) or search_posts (search by words). The user is @{}.]",
-            channel.name,
-            crate::handover::mention_mark(&id),
-            self.user_name()
-        ));
+        let prompt = self.mention_prompt(index, &id, parent.as_deref(), &text, &saved);
         let head = format!("[{header}]\n");
         let delivery = Delivery {
             header,
@@ -12340,6 +12324,99 @@ impl TanacodeApp {
             self.deliver(listener, delivery, now);
         }
         (id, mentions)
+    }
+
+    /// メンションした相手に渡す、投稿の本文と案内（返す場所・読み方）。
+    fn mention_prompt(
+        &self,
+        index: usize,
+        post: &str,
+        parent: Option<&str>,
+        text: &str,
+        images: &[String],
+    ) -> String {
+        let mut prompt = text.to_owned();
+        let count = inline_images(images);
+        if count > 0 {
+            prompt.push_str(&format!(
+                "\n\n[{}]",
+                self.l
+                    .t("post_images_attached")
+                    .replace("{count}", &count.to_string())
+            ));
+        }
+        prompt.push_str(&self.files_for_agent(images));
+        // 返す場所をモデルに伝える。チャンネル直下の投稿には、その投稿のスレッドで返すよう案内する。
+        let thread = parent.unwrap_or(post);
+        prompt.push_str(&format!(
+            "{MENTION_GUIDE}\"{}\" and thread \"{thread}\". Your normal reply stays in your own chat and is not posted. {}. To see who is here, call list_members. For background, look back with read_channel (the channel's recent top-level posts, newest first), read_thread (a whole thread) or search_posts (search by words). The user is @{}.]",
+            self.channels[index].name,
+            crate::handover::mention_mark(post),
+            self.user_name()
+        ));
+        prompt
+    }
+
+    /// エラーで停止した作業を、同じ投稿からもう一度依頼します。投稿の下の「エラーで停止しました」は消します。
+    fn ask_again(&mut self, index: usize, post: &str, agent: &str, now: f64) {
+        let Some(target) = self
+            .agent_index(agent)
+            .filter(|&target| !self.agents[target].archived)
+        else {
+            return;
+        };
+        let cleared = self.change_post(index, post, |post| {
+            let count = post.quiet.len();
+            post.quiet.retain(|mark| mark.agent != agent);
+            (post.clone(), post.quiet.len() != count)
+        });
+        let Ok(Some(post)) = cleared else {
+            return;
+        };
+        self.save_channel(index);
+        if post.deleted() {
+            return;
+        }
+        let header = self
+            .l
+            .t("mention_header")
+            .replace("{place}", &self.place_of(index, post.parent.as_deref()))
+            .replace("{from}", &self.member_name(&post.author));
+        let head = format!("[{header}]\n");
+        let prompt = self.mention_prompt(
+            index,
+            &post.id,
+            post.parent.as_deref(),
+            &post.text,
+            &post.images,
+        );
+        let quotes = post
+            .quote
+            .iter()
+            .map(|quote| {
+                crate::handover::Quoted::new(quote.post.clone(), post.parent.is_some(), head.len())
+                    .of_part(quote.part)
+            })
+            .collect();
+        // スレッドのここまでの投稿は、前に依頼したときに会話へ入っているので添えない。
+        let delivery = Delivery {
+            header,
+            text: post.text.clone(),
+            prompt: format!("{head}{prompt}"),
+            channel: self.channels[index].id.clone(),
+            post: post.id.clone(),
+            images: post.images.clone(),
+            after_update: false,
+            grant: None,
+            skill: None,
+            typed_shown: false,
+            mcp_prompt: None,
+            mcp_resources: Vec::new(),
+            read_posts: vec![post.id.clone()],
+            quotes,
+            reason: DeliveryReason::Mention,
+        };
+        self.deliver(target, delivery, now);
     }
 
     /// スレッドの中の、人のメンションの無い投稿を届けるエージェント。`earlier` はそのスレッドのここまでの投稿で、だれかが
@@ -40790,6 +40867,35 @@ mod tests {
         // 失敗したことは、エージェントの会話の行に残る。
         assert!(app.agents[1].items.iter().any(
             |item| matches!(item, ChatItem::Notice { text, .. } if text.contains("HTTP 503"))
+        ));
+    }
+
+    #[test]
+    fn エラーで停止した作業を_同じ投稿からもう一度依頼できる() {
+        let dir = workspace();
+        let mut app = empty_app(true, dir.path());
+        let root = channel_request(&mut app, "直して");
+        let agent = app.agents[1].key.clone();
+        app.agents[1]
+            .tx
+            .send(UiEvent::Failed("x".to_owned()))
+            .unwrap();
+        app.handle_events(1.0);
+        assert_eq!(app.channels[0].find(&root).unwrap().quiet.len(), 1);
+        assert!(!app.agents[1].busy);
+        let posts = app.channels[0].posts.len();
+        app.ask_again(0, &root, &agent, 2.0);
+        assert!(app.agents[1].busy);
+        assert!(app.channels[0].find(&root).unwrap().quiet.is_empty());
+        // 投稿は増やさず、同じ投稿への依頼として始める。
+        assert_eq!(app.channels[0].posts.len(), posts);
+        assert_eq!(
+            app.agents[1].origin_post,
+            Some((app.channels[0].id.clone(), root))
+        );
+        assert!(matches!(
+            app.agents[1].items.last(),
+            Some(ChatItem::Mention { text, .. }) if text.contains("直して")
         ));
     }
 

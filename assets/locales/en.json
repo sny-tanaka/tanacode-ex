@@ -2046,6 +2046,7 @@
   "event_finished": "{name} finished working",
   "event_delegated": "{name} started a sub-agent",
   "event_failed": "{name} stopped with an error",
+  "ask_again": "Ask again",
   "event_usage_limit_resume": "{name} reached the usage limit and resumes at {time}",
   "event_usage_limit": "{name} reached the usage limit",
   "event_channel_archived": "This channel is archived",

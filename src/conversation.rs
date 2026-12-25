@@ -4114,8 +4114,23 @@ pub(super) fn post_row(
         ui.painter().set(flash, shape);
     }
     // 投稿せずに終えた・失敗した・利用枠の上限で停止した作業は、投稿の下に出来事の行で出す。
-    for (name, end) in &row.quiet {
+    for ((name, end), mark) in row.quiet.iter().zip(&post.quiet) {
         event_row(ui, &work_end_row(l, name, *end, view.now));
+        if matches!(end, crate::channel::WorkEnd::Failed { .. }) {
+            ui.horizontal(|ui| {
+                // 上の行の文の頭にそろえる。
+                ui.add_space(tokens::SP_16 + tokens::AV_36 + tokens::SP_12);
+                let again = Button::new(Icon::Reload, &l.t("ask_again"), ButtonTone::Quiet)
+                    .small()
+                    .show(ui);
+                if again.clicked() {
+                    action = Some(PostAction::AskAgain {
+                        post: post.id.clone(),
+                        agent: mark.agent.clone(),
+                    });
+                }
+            });
+        }
     }
     // 重なっているか: 帯の上なら帯の持ち主、そうでなければ行の上。メニューを開いている間も出し続ける。
     // スレッドの根は 2 つの列に並ぶので、どちらも列と組で覚える。

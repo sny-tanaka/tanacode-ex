@@ -715,7 +715,7 @@ impl Editor {
                         text: String::new(),
                     }
                     .place();
-                    ui.label(
+                    ui.prose(
                         RichText::new(texts.comment_title.replace("{place}", &place))
                             .small()
                             .color(theme::TEXT_SECONDARY),
@@ -1026,7 +1026,7 @@ fn breadcrumb(ui: &mut Ui, parts: &[String]) {
 
 fn notice(ui: &mut Ui, text: &str) {
     ui.centered_and_justified(|ui| {
-        ui.label(RichText::new(text).color(theme::TEXT_SECONDARY));
+        ui.prose(RichText::new(text).color(theme::TEXT_SECONDARY));
     });
 }
 

@@ -454,7 +454,7 @@ fn system_stat_view(ui: &mut Ui, stats: &crate::system_stats::Stats, l: &L10n, s
     let detail = |response: egui::Response, (title, rows): &(String, Vec<String>)| {
         response.tip_detail(title, |ui| {
             for row in rows {
-                ui.label(
+                ui.prose(
                     RichText::new(row)
                         .font(tokens::TextRole::Mono.font())
                         .color(theme::TEXT_PRIMARY),
@@ -17526,6 +17526,7 @@ impl TanacodeApp {
             .exact_size(HEADER_HEIGHT)
             .frame(header_frame())
             .show(ui, |ui| header(self, ui));
+        let column = ui.available_height();
         egui::Panel::bottom(("chat_input", salt))
             // 入力欄の上に出るもの（フォルダ、候補、添付など）が増えても、重ならず広がるよう、高さは中身に合わせる。
             .resizable(false)
@@ -17533,7 +17534,7 @@ impl TanacodeApp {
             .frame(input_frame())
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                self.agent_tray(ui);
+                self.agent_tray(ui, column);
                 self.composer(ui, now);
             });
         self.load_workflow_views();
@@ -17967,12 +17968,15 @@ impl TanacodeApp {
                 }
             });
         }
+        let column = ui.available_height();
         egui::Panel::bottom("channel_input")
             // 入力欄の上に出るもの（予約、候補、添付など）が増えても、重ならず広がるよう、高さは中身に合わせる。
             .resizable(false)
             .show_separator_line(false)
             .frame(input_frame())
-            .show(ui, |ui| self.post_composer(ui, index, None, drop_area, now));
+            .show(ui, |ui| {
+                self.post_composer(ui, index, None, (drop_area, column), now)
+            });
         let own_post = self.take_own_post(&ComposerKey::Channel(self.channels[index].id.clone()));
         #[cfg(test)]
         let scroll_to = self.channel_scroll_to.take();
@@ -18532,13 +18536,14 @@ impl TanacodeApp {
         if let Some(chosen) = name_action {
             self.post_action(index, chosen, now);
         }
+        let column = ui.available_height();
         egui::Panel::bottom("thread_input")
             // 入力欄の上に出るもの（予約、候補、添付など）が増えても、重ならず広がるよう、高さは中身に合わせる。
             .resizable(false)
             .show_separator_line(false)
             .frame(input_frame())
             .show(ui, |ui| {
-                self.post_composer(ui, index, Some(root), drop_area, now)
+                self.post_composer(ui, index, Some(root), (drop_area, column), now)
             });
         self.thread_cards(ui, index, root);
         let own_post = self.take_own_post(&ComposerKey::Thread(root.to_owned()));
@@ -18769,7 +18774,7 @@ impl TanacodeApp {
         ui: &mut Ui,
         index: usize,
         thread: Option<&str>,
-        drop_area: Rect,
+        (drop_area, column): (Rect, f32),
         now: f64,
     ) {
         let l = self.l.clone();
@@ -18784,7 +18789,10 @@ impl TanacodeApp {
                 ComposerKey::Channel(self.channels[index].id.clone()),
             ),
         };
-        composer::tray(ui, ("post", &key), |ui| {
+        let input_id = ui
+            .scope_id()
+            .with(("post_composer", place == composer::Place::Thread));
+        composer::tray(ui, ("post", &key), input_id, column, |ui| {
             self.scheduled_posts_list(ui, index, thread);
         });
         let hint = match thread {
@@ -18822,9 +18830,6 @@ impl TanacodeApp {
             (!input.trim().is_empty() || !attachments.is_empty() || !pastes.is_empty())
                 && !self.attachments_copying(&key);
         let title = l.t("suggest_members");
-        let input_id = ui
-            .scope_id()
-            .with(("post_composer", place == composer::Place::Thread));
         self.give_focus(ui, &key, input_id);
         // 引用した投稿の札。「スレッドで返す」はチャンネルの欄だけに出し、もう返信があればその数も書く。
         let quote = self.quotes.get(&key).map(|quote| {
@@ -19282,11 +19287,12 @@ impl TanacodeApp {
 
     /// エージェントの入力欄の上に積むもの（ComposerTray）: 答えを待つカード → 予約 → 行へのコメント → やること →
     /// タスク → 順番待ちの依頼 → フォルダのチップ。
-    fn agent_tray(&mut self, ui: &mut Ui) {
+    fn agent_tray(&mut self, ui: &mut Ui, column: f32) {
         let l = self.l.clone();
         let id = self.agent().id;
         let mut choose_workspace = false;
-        composer::tray(ui, ("agent", id), |ui| {
+        let input_id = agent_input_id(ui, id);
+        composer::tray(ui, ("agent", id), input_id, column, |ui| {
             self.agent_mut().permission_card(ui, &l);
             self.agent_mut().question_card(ui, &l);
             if let Some(url) = self.agent_mut().elicitation_card(ui, &l, None) {
@@ -19332,7 +19338,7 @@ impl TanacodeApp {
         let l = self.l.clone();
         let busy = self.agent().busy;
         let key = ComposerKey::Agent(self.agent().key.clone());
-        let input_id = ui.scope_id().with(("composer", self.agent().id));
+        let input_id = agent_input_id(ui, self.agent().id);
         let has_comments = self
             .review_comments
             .get(&self.agent().key)
@@ -19571,7 +19577,7 @@ impl TanacodeApp {
             .branch
             .clone()
             .unwrap_or_else(|| self.l.t("agent_branch_none"));
-        ui.label(RichText::new(branch).color(theme::TEXT_PRIMARY));
+        ui.prose(RichText::new(branch).color(theme::TEXT_PRIMARY));
         // 追加フォルダ。
         ui.add_space(tokens::SP_8);
         ui.label(secondary(self.l.t("added_folders")));
@@ -21770,7 +21776,7 @@ impl TanacodeApp {
                 } else {
                     l.tn("post_search_summary", hits.len())
                 };
-                ui.label(
+                ui.prose(
                     RichText::new(summary)
                         .font(tokens::TextRole::Caption.font())
                         .color(theme::TEXT_SECONDARY),
@@ -23280,7 +23286,7 @@ impl TanacodeApp {
             ui.add_space(tokens::SP_2);
             ui.horizontal_wrapped(|ui| {
                 ui.add_space(tokens::SP_12);
-                ui.label(
+                ui.prose(
                     RichText::new(note)
                         .size(tokens::TextRole::Caption.size())
                         .color(theme::DANGER),
@@ -23695,7 +23701,7 @@ impl TanacodeApp {
         Frame::new()
             .inner_margin(tokens::pad(tokens::SP_12, tokens::SP_12))
             .show(ui, |ui| {
-                ui.label(
+                ui.prose(
                     RichText::new(total)
                         .size(tokens::TextRole::Caption.size())
                         .color(theme::TEXT_SECONDARY),
@@ -26033,7 +26039,7 @@ impl TanacodeApp {
             .request_repaint_after(std::time::Duration::from_secs(1));
         let link = format!("{}/#pair={}", self.settings.remote_url, view.code);
         self.remote_qr(ui, &link);
-        ui.add(egui::Label::new(RichText::new(&link).monospace().small()).selectable(true));
+        ui.add(Prose::new(RichText::new(&link).monospace().small()).selectable(true));
         ui.prose(
             RichText::new(self.l.t("remote_pairing_hint"))
                 .small()
@@ -26446,7 +26452,7 @@ impl TanacodeApp {
                             signing_in, error, ..
                         } => {
                             if let Some(error) = error {
-                                ui.label(
+                                ui.prose(
                                     RichText::new(localized_text(&self.l, error))
                                         .small()
                                         .color(theme::DANGER),
@@ -26532,7 +26538,7 @@ impl TanacodeApp {
                                 // 「渡す」の印（外すと、モデルに渡さず、探しても出さず、呼べない）。
                                 let mut offered = !self.settings.mcp_tools_off.contains(&id);
                                 // 名前の行の下に、印を並べる（狭い欄でも、名前と印の文字が重ならない）。
-                                ui.label(RichText::new(line).small().monospace());
+                                ui.prose(RichText::new(line).small().monospace());
                                 ui.horizontal_wrapped(|ui| {
                                     if check(ui, &mut offered, self.l.t("mcp_tool_offered"))
                                         .changed()
@@ -27193,7 +27199,7 @@ impl TanacodeApp {
                 edited.name = input.clone();
             } else {
                 name_ok = false;
-                ui.label(
+                ui.prose(
                     RichText::new(self.l.t(if agent.is_some() {
                         "name_invalid_or_taken_agent"
                     } else {
@@ -32173,6 +32179,11 @@ fn header_frame() -> Frame {
         top: 0,
         bottom: 0,
     })
+}
+
+/// エージェントの入力欄の ID。
+fn agent_input_id(ui: &Ui, agent: u64) -> egui::Id {
+    ui.scope_id().with(("composer", agent))
 }
 
 /// 入力欄の帯の枠。
@@ -39285,6 +39296,21 @@ mod tests {
         assert!(queue.push(Shortcut::NewChannel, false));
         harness.run_steps(1);
         assert!(harness.state().channel_draft.is_some());
+    }
+
+    #[test]
+    fn 最小のウィンドウでも_カードと添付のある入力欄がステータスバーに隠れない() {
+        let (mut app, _answered, _dir) = sample_app(false);
+        app.agent_mut().input = "1\n2\n3".to_owned();
+        let key = ComposerKey::Agent(app.agent().key.clone());
+        let paste = "FAIL src/tax.test.ts\n".repeat(20);
+        app.pastes.insert(key, vec![paste; 4]);
+        let mut harness = harness_sized(app, egui::vec2(1100.0, 600.0));
+        harness.run_steps(8);
+        let attach = harness.state().l.t("attach_button");
+        let bottom = harness.get_by_label(&attach).rect().bottom();
+        let limit = 600.0 - STATUSBAR_HEIGHT - tokens::SP_16;
+        assert!(bottom <= limit, "{bottom} > {limit}");
     }
 
     #[test]

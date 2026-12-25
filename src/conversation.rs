@@ -745,7 +745,7 @@ fn question_view(
         ));
     });
     if question.multi_select {
-        ui.add(text(
+        ui.add(wrapped(
             TextRole::Label,
             l.t("question_multi"),
             theme::TEXT_SECONDARY,
@@ -1350,7 +1350,7 @@ pub(super) fn mcp_login_card(
         };
         ui.add(wrapped(TextRole::Body, body, theme::TEXT_PRIMARY));
         if view.signing_in {
-            ui.add(text(
+            ui.add(wrapped(
                 TextRole::Caption,
                 l.t("mcp_signing_in"),
                 theme::TEXT_SECONDARY,
@@ -1515,7 +1515,7 @@ pub(super) fn lsp_recommendation_card(
             ));
         }
         if installing {
-            ui.add(text(
+            ui.add(wrapped(
                 TextRole::Caption,
                 l.t("plugin_working"),
                 theme::TEXT_SECONDARY,
@@ -3830,7 +3830,7 @@ pub(super) fn start_screen(ui: &mut Ui, l: &L10n, logo: egui::TextureId, shown: 
         });
         ui.add_space(tokens::SP_16);
         risen(ui, START_STEP, &mut |ui| {
-            ui.add(text(
+            ui.add(wrapped(
                 TextRole::Display,
                 l.t("start_heading"),
                 theme::TEXT_HEADING,
@@ -3967,7 +3967,7 @@ pub(super) fn post_row(
                                 |ui| {
                                     ui.spacing_mut().item_spacing.x = tokens::SP_8;
                                     Icon::Trash.show(ui, IconSize::Small, theme::TEXT_SECONDARY);
-                                    ui.add(text(
+                                    ui.add(wrapped(
                                         TextRole::Body,
                                         l.t("post_deleted"),
                                         theme::TEXT_SECONDARY,

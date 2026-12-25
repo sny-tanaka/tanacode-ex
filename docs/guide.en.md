@@ -164,7 +164,7 @@ Paths of files that exist, such as `src/app.rs:120`, turn purple; click one to o
 
 ### Changing the display size
 
-Choose Zoom In, Zoom Out or Actual Size from the View menu, or press ⌘+, ⌘- or ⌘0. The zoom level is kept the next time you start the app. When it isn't 100%, it appears in the status bar; click it to go back to 100%.
+Choose Zoom In, Zoom Out or Actual Size from the View menu, or press ⌘+, ⌘- or ⌘0. The zoom level is kept the next time you start the app. When it isn't 100%, it appears in the status bar below your channels and conversations; click it to go back to 100%. The setup screen shown before you create your first channel has no status bar, so choose Actual Size from the menu there.
 
 While an image is open in the editor, ⌘+ and ⌘- zoom the image. To zoom the whole window instead, click the message box first.
 

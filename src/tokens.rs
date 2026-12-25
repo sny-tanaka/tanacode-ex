@@ -544,6 +544,10 @@ mod tests {
     }
 
     /// `egui::Label::wrap` で折り返すと、行の高さの段が当たりません。`prose` に直してください。
+    ///
+    /// 見つけるのは `.wrap()` の直書きだけです。`ui.label` と `.wrap()` を付けない `egui::Label` も、縦に並べる所では
+    /// 幅で折り返しますが、1 行だけのラベルと文字の並びからは見分けられないため、ここでは止めません。説明・エラー・
+    /// 名前や URL のように長さの決まらない文を縦の並びに置くときは、点検で見て `ui.prose` にします。
     #[test]
     fn 折り返す文は_prose_で描く() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");

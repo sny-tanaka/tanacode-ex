@@ -2208,7 +2208,7 @@ pub(crate) fn parse_request(message: &Value) -> Option<PhoneRequest> {
         }
         _ => return None,
     };
-    // 前の版の画面（戻した文の引用を返さない）と、形の違う物は、分けられない文とする。
+    // 以前のバージョンの画面（戻した文の引用を返さない）と、形の違う物は、分けられない文とする。
     let quotes = message["quotes"]
         .as_array()
         .filter(|quotes| quotes.len() <= MAX_QUOTES)

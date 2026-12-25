@@ -22325,9 +22325,27 @@ impl TanacodeApp {
             .or_else(|| unread.iter().find(|(_, unread)| unread.new_posts))
             .map(|(index, _)| *index);
         match found {
-            Some(index) => self.select_channel(index),
+            Some(index) => {
+                let root = self.unread_mention_thread(index);
+                let channel = self.channels[index].id.clone();
+                self.go_to(&channel, root);
+            }
             None => self.toasts.info(self.l.t("next_unread_none")),
         }
+    }
+
+    /// 未読のメンションがスレッドの中にだけあるチャンネル（位置）の、最後の返信がいちばん新しいそのスレッド。
+    fn unread_mention_thread(&self, index: usize) -> Option<String> {
+        let channel = &self.channels[index];
+        if channel.unread_mentions(channel::ReadPlace::Top) > 0 {
+            return None;
+        }
+        let counts = channel.counts();
+        counts
+            .threads()
+            .filter(|(root, _)| counts.thread_unread(root).mentions > 0)
+            .max_by_key(|(_, fold)| fold.last_at)
+            .map(|(root, _)| root.to_owned())
     }
 
     /// 左の列を「未読だけ」にしているとき、チャンネル（位置）の行を残すか。未読のある物に加えて、次の物は隠さない
@@ -48803,6 +48821,28 @@ mod tests {
         app.select_agent(0);
         app.next_unread();
         assert_eq!(app.view, View::Channel(0));
+    }
+
+    #[test]
+    fn 次の未読へは_メンションがスレッドにだけあれば_そのスレッドまで開く() {
+        let dir = workspace();
+        let mut app = ollama_app(dir.path());
+        let second = two_read_channels(&mut app);
+        let other = app.channels[1].name.clone();
+        let root = app.channels[1].post(Member::User, "頼みます".to_owned(), None, vec![]);
+        app.channels[1].mark_read(channel::ReadPlace::Top);
+        let mention = |app: &mut TanacodeApp, thread: Option<String>| {
+            app.agent_post(second, &other, thread, "@user 見て".to_owned(), vec![], 0.0);
+        };
+        mention(&mut app, Some(root.clone()));
+        app.next_unread();
+        assert_eq!(app.view, View::Channel(1));
+        assert_eq!(app.open_thread, Some(root));
+        // 直下にもあれば、チャンネルを開くだけ。
+        app.select_agent(0);
+        mention(&mut app, None);
+        app.next_unread();
+        assert_eq!(app.open_thread, None);
     }
 
     #[test]

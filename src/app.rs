@@ -7130,6 +7130,15 @@ impl TanacodeApp {
             .then_some(member)
     }
 
+    /// 右の作業台に映しているフォルダの持ち主。行コメントと「ここを聞く」は、ここへ届けます。
+    fn workbench_owner(&self) -> usize {
+        match self.view {
+            View::Channel(index) if self.focus.is_none() => self.shown_member(index),
+            _ => None,
+        }
+        .unwrap_or_else(|| self.current())
+    }
+
     /// チャンネル（位置）のフォルダとは別のフォルダ（専用の worktree）で働くメンバー。
     fn members_with_folder(&self, index: usize) -> Vec<usize> {
         let channel = &self.channels[index];
@@ -14664,8 +14673,7 @@ impl TanacodeApp {
         let texts = EditorTexts {
             empty: self.l.t("editor_empty"),
             find: self
-                .agent()
-                .workspace
+                .workbench_folder()
                 .is_some()
                 .then(|| self.l.t("editor_find")),
             binary: self.l.t("editor_binary"),
@@ -14748,7 +14756,12 @@ impl TanacodeApp {
             crate::file_drop::register_editor(ui.ctx(), area);
         }
         let hovering = droppable && crate::file_drop::hovering(ui.ctx(), area);
-        let comments = self.review_comments.entry(key.clone()).or_default();
+        // 場所は相対パスで書くので、映しているフォルダの持ち主に届ける（別の worktree の同じ名前のファイルと取り違えない）。
+        let owner = self.workbench_owner();
+        let comments = self
+            .review_comments
+            .entry(self.agents[owner].key.clone())
+            .or_default();
         let asked = self.editor.show(ui, &texts, comments, &mut self.git_marks);
         // 落とせる間は、エディタを紫の線で囲む（本文の上の層に描く。tanacode の .editor.dropping と同じ）。
         if hovering {
@@ -14766,7 +14779,7 @@ impl TanacodeApp {
         }
         // 空の状態の「⌘P で探す」は、⌘P と同じ窓を開く。
         if self.editor.take_find_request()
-            && let Some(root) = root.as_deref()
+            && let Some(root) = workspace.as_deref()
         {
             self.quick_open.show_for(root);
         }
@@ -14802,7 +14815,7 @@ impl TanacodeApp {
                 &ask.text,
                 &self.l.t("walkthrough_range_question"),
             );
-            self.send_prompt(prompt, now);
+            self.with_focus(owner, |app| app.send_prompt(prompt, now));
         }
     }
 
@@ -49399,6 +49412,57 @@ mod tests {
         // アーカイブしたら、チャンネルのフォルダに戻る。
         app.agents[1].archived = true;
         assert_eq!(app.workbench_folder(), shared);
+    }
+
+    #[test]
+    fn メンバーのフォルダを映している間のコメントと質問は_持ち主に届く() {
+        let dir = workspace();
+        let own = tempfile::tempdir().unwrap();
+        for folder in [dir.path(), own.path()] {
+            std::fs::write(folder.join("notes.txt"), "one\ntwo\n").unwrap();
+        }
+        std::fs::write(own.path().join("only.txt"), "x").unwrap();
+        let mut app = empty_app(false, dir.path());
+        app.invite_new_agent(0, None, None);
+        app.toasts = Toasts::default();
+        app.agents[1].workspace = Some(own.path().to_path_buf());
+        // 作業中なら、質問はすぐ始めずに入力欄に入る。
+        app.agents[0].busy = true;
+        app.agents[1].busy = true;
+        app.select_channel(0);
+        app.tab = WorkbenchTab::Editor;
+        let keys = [app.agents[0].key.clone(), app.agents[1].key.clone()];
+        let channel = app.channels[0].id.clone();
+        app.member_folders.insert(channel, keys[1].clone());
+        let mut harness = harness(app);
+        harness.run_steps(2);
+        // 空のエディタの「検索」は、映しているフォルダのファイルを並べる。
+        let find = harness.state().l.t("editor_find");
+        harness.get_by_role_and_label(Role::Button, &find).click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().quick_open.root(), Some(own.path()));
+        harness.state_mut().quick_open = Default::default();
+        let file = own.path().join("notes.txt");
+        harness.state_mut().editor.open(own.path(), &file);
+        harness.run_steps(2);
+        for button in ["review_add_button", "walkthrough_ask_here"] {
+            let button = harness.state().l.t(button);
+            let gutter = harness.state().l.t("review_add");
+            harness.get_by_role_and_label(Role::Button, &gutter).click();
+            harness.run_steps(2);
+            let hint = harness.state().l.t("review_placeholder");
+            harness
+                .get_by(|node| node.placeholder() == Some(hint.as_str()))
+                .type_text("rename");
+            harness.run_steps(1);
+            harness.get_by_role_and_label(Role::Button, &button).click();
+            harness.run_steps(2);
+        }
+        let app = harness.state();
+        assert_eq!(app.review_comments[&keys[1]].len(), 1);
+        assert!(!app.review_comments.contains_key(&keys[0]));
+        assert!(app.agents[1].input.contains("rename"));
+        assert_eq!(app.agents[0].input, "");
     }
 
     #[test]

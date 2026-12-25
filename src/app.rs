@@ -395,6 +395,15 @@ enum ConversationClick {
     OpenPost((String, String)),
 }
 
+/// 会話の中から移れる先を決める関数。
+#[derive(Clone, Copy)]
+struct ConversationLinks<'a> {
+    /// 会話の行を書いた時刻とその中の `@名前`（名前と、すぐ後の文字）から、飛び先を返す。
+    mention: &'a dyn Fn(u64, &str, &str) -> Option<markdown::MentionLink>,
+    /// 開けるチャンネルか（届いた依頼の見出しから元のスレッドを開くとき）。
+    opens: &'a dyn Fn(&str) -> bool,
+}
+
 /// スレッドの依頼の今の様子（入力欄の上の 1 行）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ThreadWork {
@@ -7033,7 +7042,8 @@ impl TanacodeApp {
         let l = &self.l;
         let mut stop = None;
         let rows = ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
+            // 停止のボタンが縦に接しないよう、行の間を空ける。
+            ui.spacing_mut().item_spacing.y = tokens::SP_4;
             for row in work {
                 let Some(at) = self.agent_index(&row.agent) else {
                     continue;
@@ -17964,9 +17974,10 @@ impl TanacodeApp {
                         name: &me,
                         past: &past_me,
                     },
-                    (&mention, &|channel| {
-                        self.channels.iter().any(|c| c.id == channel)
-                    }),
+                    ConversationLinks {
+                        mention: &mention,
+                        opens: &|channel| self.channels.iter().any(|c| c.id == channel),
+                    },
                 ) {
                     Some(ConversationClick::Body(markdown::Click::Mention(key))) => {
                         self.open_mentioned(&key);
@@ -31666,12 +31677,7 @@ impl Agent {
         ),
         // 返事の中の、自分へのメンションに色を付けるための名前。
         me: markdown::Me<'_>,
-        // `mention` は、会話の行を書いた時刻とその中の `@名前`（名前と、すぐ後の字）から飛び先を返す関数。
-        // `opens` は、開けるチャンネルか（届いた依頼の見出しから元のスレッドを開くとき）。
-        (mention, opens): (
-            &dyn Fn(u64, &str, &str) -> Option<markdown::MentionLink>,
-            &dyn Fn(&str) -> bool,
-        ),
+        ConversationLinks { mention, opens }: ConversationLinks<'_>,
     ) -> Option<ConversationClick> {
         self.stamp_items();
         // シェルのコードブロックの「実行」（アーカイブしたエージェントには付けません）。
@@ -39719,7 +39725,14 @@ mod tests {
         harness.key_press_modifiers(ctrl | egui::Modifiers::ALT, egui::Key::ArrowUp);
         harness.run_steps(1);
         assert_eq!(harness.state().view, order[at.saturating_sub(1)]);
-        // 答えを待つ会話が無ければ、そう知らせる。
+        // 許可を待つ会話があれば、そこへ移る。
+        harness.state_mut().select_inbox();
+        harness.key_press_modifiers(ctrl | egui::Modifiers::SHIFT, egui::Key::A);
+        harness.run_steps(1);
+        let app = harness.state_mut();
+        assert!(matches!(app.view, View::Agent(index) if app.agents[index].waits_for_human()));
+        // 確認待ちが無ければ、そう知らせる。
+        app.agent_mut().pending_permission = None;
         harness.key_press_modifiers(ctrl | egui::Modifiers::SHIFT, egui::Key::A);
         harness.run_steps(1);
         let expected = harness.state().l.t("shortcut_no_question");

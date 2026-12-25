@@ -17,6 +17,8 @@ pub(super) fn harmless_sed(script: &str) -> bool {
         return false;
     }
     let chars: Vec<char> = script.chars().collect();
+    // ファイルとコマンドを使う命令になりうる文字が 1 つも無ければ、どう読まれても害が無い。
+    let calm = !script.contains(['w', 'W', 'e', 'r', 'R']);
     // `at` から次の区切りの後ろまで進む。
     let skip = |mut at: usize, end: char| -> Option<usize> {
         while let Some(c) = chars.get(at) {
@@ -29,12 +31,12 @@ pub(super) fn harmless_sed(script: &str) -> bool {
                         Some('^') => at + 2,
                         _ => at + 1,
                     };
-                    let close = chars
-                        .iter()
-                        .skip(first + 1)
-                        .position(|c| *c == ']')
-                        .map(|ahead| first + 1 + ahead)?;
-                    if chars[at..close].contains(&end) {
+                    // 始めの `]` は文字で、`[:alpha:]` の中の `]` では閉じない。
+                    let mut close = first + 1;
+                    while *chars.get(close)? != ']' || opens_class(&chars, first, close) {
+                        close += 1;
+                    }
+                    if chars[at..close].contains(&end) && !calm {
                         return None;
                     }
                     at = close + 1;
@@ -107,6 +109,26 @@ pub(super) fn harmless_sed(script: &str) -> bool {
     true
 }
 
+/// `at` の `]` が、`first` から後ろの `[:alpha:]` のような組の終わりか。
+fn opens_class(chars: &[char], first: usize, at: usize) -> bool {
+    let mut from = first;
+    while from < at {
+        let mark = chars.get(from + 1).copied().unwrap_or_default();
+        if chars[from] != '[' || !":.=".contains(mark) {
+            from += 1;
+            continue;
+        }
+        let end = (from + 2..chars.len())
+            .find(|end| chars[*end] == mark && chars.get(end + 1) == Some(&']'));
+        match end {
+            Some(end) if end + 1 < at => from = end + 2,
+            // 閉じない組は読み違えのもとなので、閉じたとみなさない。
+            _ => return true,
+        }
+    }
+    false
+}
+
 /// `awk` の式がコマンドの起動とファイルへの書き出しをしないか。
 pub(super) fn harmless_awk(program: &str) -> bool {
     const REFUSED: [&str; 6] = ["system", "getline", "@", "ENVIRON", "ARGV", "close"];
@@ -139,8 +161,12 @@ pub(super) fn harmless_awk(program: &str) -> bool {
                 }
             }
             '|' if next == Some('|') => at += 1,
-            // コマンドへ渡す。
-            '|' => return false,
+            // コマンドへ渡すのは `print` の後ろだけ。ほかは正規表現の中。
+            '|' => {
+                if chars[..at].iter().collect::<String>().contains("print") {
+                    return false;
+                }
+            }
             '>' if next == Some('=') => {}
             '>' => {
                 let number = chars[at..]
@@ -275,6 +301,7 @@ mod tests {
             "10q",
             "s/[a-z]*/x/g",
             "s/x/[y]/",
+            "s/[^/]*$//",
         ] {
             assert!(harmless_sed(script), "{script}");
         }
@@ -289,6 +316,7 @@ mod tests {
             "1p w x",
             "s|[|]x|y|w out",
             "/[/]x/w out",
+            "s|[[:space:]|]|p;s|w out\n#|x|",
         ] {
             assert!(!harmless_sed(script), "{script}");
         }
@@ -301,6 +329,7 @@ mod tests {
             "$3 > 100 {print $1}",
             "NR==1 || $2>=5",
             "{s+=$1} END {print s \" > a | b\"}",
+            "/foo|bar/ {print $1}",
         ] {
             assert!(harmless_awk(program), "{program}");
         }

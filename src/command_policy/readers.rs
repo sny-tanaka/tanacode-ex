@@ -424,6 +424,9 @@ pub(super) fn prints_number(name: &str, split: &Split, operands: &[String]) -> b
 
 /// 日付の書式が、`%` の記号と数と区切りだけか。
 fn plain_date(format: &str) -> bool {
+    if format.contains("..") {
+        return false;
+    }
     let mut chars = format.chars();
     while let Some(c) = chars.next() {
         let ok = if c == '%' {

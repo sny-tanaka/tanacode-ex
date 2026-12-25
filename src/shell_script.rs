@@ -18,8 +18,10 @@ pub(crate) enum Atom {
     Var(String, bool),
     /// 埋め込んだコマンド（`$(…)`・`` `…` ``）。
     Sub(Script, bool),
-    /// 数になる物（`$?`・`$!`・`${#x}`）。
+    /// 数になる物（`$?`・`$$`・`${#x}`）。
     Number,
+    /// `$!`（この文の中で始めたプロセスの番号）。
+    Job,
     /// `$((…))` と `((…))`。中に書いた変数の名前を残す（値によってはシェルが値の中のコマンドを動かす）。
     Math(Vec<String>),
     /// `<(…)`・`>(…)`。
@@ -111,6 +113,8 @@ const MAX_DEPTH: usize = 24;
 const MAX_TEXT: usize = 200_000;
 /// 1 つの語の波括弧の数の上限。
 const MAX_BRACES: usize = 8;
+/// `{1..n}` を開く数の上限。
+const MAX_RANGE: usize = 8;
 /// 1 つの語を開いた語の数の上限。
 const MAX_OPENED: usize = 256;
 
@@ -575,6 +579,9 @@ impl Parser {
         let both = self.eat("&>");
         if both {
             let _ = self.eat(">");
+            if self.peek() == Some('!') {
+                return Err(Unreadable);
+            }
         } else if self.eat("<<<") {
             self.blanks();
             found.push(Redirect::Text(self.word()?));
@@ -604,6 +611,9 @@ impl Parser {
             return Ok(());
         } else if self.eat("<>") {
         } else if self.eat("<&") || self.eat(">&") {
+            if self.peek() == Some('!') {
+                return Err(Unreadable);
+            }
             self.blanks();
             let word = self.word()?;
             let descriptor = bare(&word)
@@ -669,11 +679,7 @@ impl Parser {
             match c {
                 '<' | '>' if self.at == start && self.peek_at(1) == Some('(') => {
                     self.at += 2;
-                    let inner = self.script(&[])?;
-                    if !self.eat(")") {
-                        return Err(Unreadable);
-                    }
-                    word.push(Atom::Process(inner));
+                    word.push(Atom::Process(self.embedded()?));
                 }
                 ' ' | '\t' | '\n' | ';' | '&' | '|' | '<' | '>' | ')' => break,
                 '(' if self.in_test => break,
@@ -808,6 +814,20 @@ impl Parser {
             .collect())
     }
 
+    /// 埋め込んだ文と閉じる括弧。ヒアドキュメントの本文が括弧をまたぐと、シェルが本文をコマンドとして動かすことがあるので
+    /// 読まない。
+    fn embedded(&mut self) -> Read<Script> {
+        if !self.pending.is_empty() {
+            return Err(Unreadable);
+        }
+        let inner = self.script(&[])?;
+        if self.pending.is_empty() && self.eat(")") {
+            Ok(inner)
+        } else {
+            Err(Unreadable)
+        }
+    }
+
     fn dollar(&mut self, quoted: bool) -> Read<Atom> {
         self.at += 1;
         let Some(next) = self.peek() else {
@@ -821,11 +841,8 @@ impl Parser {
             '(' => {
                 self.at += 1;
                 let in_test = std::mem::take(&mut self.in_test);
-                let inner = self.script(&[])?;
+                let inner = self.embedded()?;
                 self.in_test = in_test;
-                if !self.eat(")") {
-                    return Err(Unreadable);
-                }
                 Ok(Atom::Sub(inner, quoted))
             }
             '{' => {
@@ -847,7 +864,15 @@ impl Parser {
                     }
                     inner.push(c);
                 }
-                if is_name(&inner) {
+                // `${x:?文}` は値が無ければ止まり、あればそのままの値になる。
+                let required = inner
+                    .split_once('?')
+                    .filter(|(_, message)| !message.contains('$'))
+                    .map(|(name, _)| name.strip_suffix(':').unwrap_or(name))
+                    .filter(|name| is_name(name));
+                if let Some(name) = required {
+                    Ok(Atom::Var(name.to_owned(), quoted))
+                } else if is_name(&inner) {
                     Ok(Atom::Var(inner, quoted))
                 } else if inner.strip_prefix('#').is_some_and(is_name) {
                     Ok(Atom::Number)
@@ -888,7 +913,11 @@ impl Parser {
                     Atom::Var(name, quoted)
                 })
             }
-            '?' | '#' | '$' | '!' => {
+            '!' => {
+                self.at += 1;
+                Ok(Atom::Job)
+            }
+            '?' | '#' | '$' => {
                 self.at += 1;
                 Ok(Atom::Number)
             }
@@ -1023,6 +1052,14 @@ pub(crate) fn braces(word: &[Atom]) -> Vec<Word> {
 fn opened_count(word: &[Atom]) -> usize {
     let mut groups: Vec<usize> = Vec::new();
     let mut total: usize = 1;
+    // `{1..5}` も選択肢と同じに増える。
+    let ranges = word
+        .windows(2)
+        .filter(|pair| *pair == [Atom::Char('.', false), Atom::Char('.', false)])
+        .count();
+    for _ in 0..ranges {
+        total = total.saturating_mul(MAX_RANGE);
+    }
     for atom in word {
         match atom {
             Atom::Char('{', false) => groups.push(1),
@@ -1038,6 +1075,30 @@ fn opened_count(word: &[Atom]) -> usize {
         }
     }
     total
+}
+
+/// `1..3` のような短い数の並び。
+fn numbers(range: &[Atom]) -> Option<Vec<Word>> {
+    let text = bare(range)?;
+    let (from, to) = text.split_once("..")?;
+    // `01` は桁をそろえるシェルがある。
+    let number = |text: &str| -> Option<usize> {
+        let plain =
+            text.chars().all(|c| c.is_ascii_digit()) && (text == "0" || !text.starts_with('0'));
+        text.parse().ok().filter(|_| plain)
+    };
+    let (from, to) = (number(from)?, number(to)?);
+    (from <= to && to - from < MAX_RANGE).then(|| {
+        (from..=to)
+            .map(|number| {
+                number
+                    .to_string()
+                    .chars()
+                    .map(|c| Atom::Char(c, false))
+                    .collect()
+            })
+            .collect()
+    })
 }
 
 fn open_braces(word: &[Atom]) -> Vec<Word> {
@@ -1075,7 +1136,7 @@ fn open_braces(word: &[Atom]) -> Vec<Word> {
             .flat_map(|pair| open_braces(&word[pair[0] + 1..pair[1]]))
             .collect()
     } else if range {
-        vec![vec![Atom::Opaque]]
+        numbers(inner).unwrap_or_else(|| vec![vec![Atom::Opaque]])
     } else {
         vec![word[open..=close].to_vec()]
     };
@@ -1141,6 +1202,11 @@ mod tests {
             "echo ${x[y]}",
             "echo ${x:y}",
             "echo $x[y]",
+            "x=$(cat <<'E')\nls\nE",
+            "cat <(cat <<'E')\nls\nE",
+            "echo <<'A' $(echo x\nls\nA\n)",
+            "echo x &>! y",
+            "echo x >&! y",
         ] {
             assert!(parse(text).is_err(), "{text:?}");
         }
@@ -1163,6 +1229,9 @@ mod tests {
             words("mkdir a/{b,c{d,e}}/f"),
             ["mkdir", "a/b/f", "a/cd/f", "a/ce/f"]
         );
-        assert_eq!(words("echo {} {x} a{1..3}"), ["echo", "{}", "{x}", "?"]);
+        assert_eq!(
+            words("echo {} {x} a{1..3} {a..c} {1..99}"),
+            ["echo", "{}", "{x}", "a1", "a2", "a3", "?", "?"]
+        );
     }
 }

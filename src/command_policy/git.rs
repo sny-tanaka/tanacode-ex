@@ -11,7 +11,7 @@ use crate::irreversible::Irreversible;
 /// 読むだけの git のコマンドで許す長いオプション。書き出す `--output` と、ほかの道具を動かす `--ext-diff`・
 /// `--textconv`・`--open-files-in-pager` は入れない。
 const READING: Options = Options {
-    short: "0123456789abcdefghiklmnpqrstuvwzABCDEFGHILMNPRSTUVWXYZ",
+    short: "0123456789abcdefghiklmnopqrstuvwzABCDEFGHILMNPRSTUVWXYZ",
     valued: "",
     long: &[
         "--abbrev-commit",
@@ -33,7 +33,12 @@ const READING: Options = Options {
         "--cherry-pick",
         "--color=",
         "--contains=",
-        "--count",
+        "--count=",
+        "--color-words",
+        "--dirty",
+        "--exit-code",
+        "--no-index",
+        "--remotes",
         "--date-order",
         "--date=",
         "--decorate=",
@@ -221,6 +226,11 @@ impl Checker<'_> {
         if READERS.contains(&sub.as_str()) {
             return self.git_read(&state, &sub, args);
         }
+        // ほかのリポジトリのファイルと履歴を変えない。
+        const LOOKS: [&str; 6] = ["branch", "remote", "config", "tag", "reflog", "worktree"];
+        if !LOOKS.contains(&sub.as_str()) {
+            self.at_work(&state);
+        }
         self.git_change(&state, &sub, args);
         if !KEEPS_FILES.contains(&sub.as_str()) {
             self.touched = true;
@@ -283,7 +293,17 @@ impl Checker<'_> {
         // 外のファイルどうしも比べて中身を出す。
         if sub == "diff" {
             for path in &split.rest {
-                self.path(state, path, Role::Read);
+                // `origin/main` のようなブランチの名前はパスではない。
+                let is_path = path.starts_with(['/', '~'])
+                    || path.split('/').any(|part| part == "..")
+                    || !known(path)
+                    || state.cwds.as_ref().is_none_or(|cwds| {
+                        cwds.iter()
+                            .any(|cwd| cwd.join(path).symlink_metadata().is_ok())
+                    });
+                if is_path {
+                    self.path(state, path, Role::Read);
+                }
             }
         }
         // 引数をそのまま出すことと、パスを出すオプションがあるので、決まった形だけを追う。
@@ -326,9 +346,16 @@ impl Checker<'_> {
             {
                 Stream::token()
             }
-            "ls-files" => Stream::items(vec![ITEM.to_owned()]),
+            "ls-files" if !split.has("--format") && !split.has_value(&["--format"]) => {
+                Stream::items(vec![ITEM.to_owned()])
+            }
             "diff" if split.has("--name-only") => Stream::items(vec![ITEM.to_owned()]),
-            "show" | "log" if split.has("--name-only") && no_message => {
+            // `HEAD:ファイル` は中身を出す。
+            "show" | "log"
+                if split.has("--name-only")
+                    && no_message
+                    && !split.rest.iter().any(|arg| arg.contains(':')) =>
+            {
                 Stream::items(vec![ITEM.to_owned()])
             }
             _ => Stream::data(),
@@ -594,6 +621,13 @@ impl Checker<'_> {
                     self.path(state, path, Role::Read);
                 }
             }
+            // 消す物の一覧を出すだけ。
+            "clean"
+                if args.iter().all(|arg| {
+                    ["-n", "--dry-run", "-d", "-x", "-nd", "-ndx"].contains(&arg.as_str())
+                }) && args
+                    .iter()
+                    .any(|arg| arg == "--dry-run" || arg.starts_with("-n")) => {}
             // 作業中の変更・履歴・参照を捨てられる物。
             "clean" | "gc" | "prune" | "filter-branch" | "filter-repo" | "update-ref"
             | "symbolic-ref" | "read-tree" | "checkout-index" | "replace" => {
@@ -662,6 +696,10 @@ impl Checker<'_> {
         .split(args);
         // ファイルの名前なら、作業中の変更を捨てて元に戻す。
         let restores = args.iter().any(|arg| arg == "--")
+            || split
+                .rest
+                .iter()
+                .any(|name| name.starts_with(':') || name.contains(['*', '?', '[']))
             || split.rest.len() > 1 && split.value(&["-b", "-c"]).is_none()
             || split.rest.iter().any(|name| {
                 state
@@ -684,8 +722,9 @@ impl Checker<'_> {
                 "--progress",
                 "--no-progress",
                 "--porcelain",
+                "--dry-run",
             ],
-            ..short("uqv", "")
+            ..short("uqvn", "")
         }
         .split(args);
         let rehearsal = split.has_any(&["--dry-run", "-n"])
@@ -704,6 +743,9 @@ impl Checker<'_> {
             self.ask_human(Irreversible::RewriteRemote);
         }
         self.check_split(&split);
+        if rehearsal {
+            return;
+        }
         let ordinary = CommandRisk::Known(RiskyCommand::GitPush);
         // 名前でなく場所を書いた送り先は、いつものリモートではない。
         if split

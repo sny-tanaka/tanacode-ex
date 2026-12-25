@@ -3,7 +3,7 @@
 use super::inline::harmless_python;
 use super::options::{Options, short};
 use super::tables::{self, Site, changes_programs, site, task_effect};
-use super::{Checker, ITEM, NUMBER, Role, State, Stream, known};
+use super::{Checker, ITEM, JOB, Role, State, Stream, known};
 use crate::command_places::Spot;
 use crate::delegation::{CommandRisk, RiskyCommand};
 use crate::irreversible::Irreversible;
@@ -78,13 +78,26 @@ impl Checker<'_> {
             "read" => {
                 let split = short("rs", "pdntu").split(args);
                 self.check_split(&split);
-                for name in &split.rest {
-                    // 2 つ以上の名前には、行を空白で分けた物が入る。
-                    let whole = split.rest.len() == 1;
-                    let values = stdin.items.clone().filter(|items| {
-                        !items.is_empty()
-                            && (whole || items.iter().all(|item| !item.contains([' ', '\t'])))
-                    });
+                // 行がそのまま入るのは、分けることもエスケープを外すことも無いときだけ。
+                let plain = |item: &String| {
+                    item.trim() == item && (split.has("-r") || !item.contains('\\'))
+                };
+                let whole = split.rest.len() == 1;
+                let values = stdin.items.clone().filter(|items| {
+                    !items.is_empty()
+                        && !self.splits_input
+                        && split.values.iter().all(|(option, _)| option == "-p")
+                        && items.iter().all(plain)
+                        && (whole || items.iter().all(|item| !item.contains([' ', '\t'])))
+                });
+                for (at, name) in split.rest.iter().enumerate() {
+                    let mut values = values.clone();
+                    // 2 つ目からの名前は空になる。
+                    if at > 0
+                        && let Some(values) = &mut values
+                    {
+                        values.push(String::new());
+                    }
                     self.set(state, name, values, false);
                 }
             }
@@ -143,6 +156,10 @@ impl Checker<'_> {
             }
             "cp" | "mv" | "ln" | "rsync" | "scp" | "sftp" | "ditto" => {
                 self.copy(state, name, args);
+                // 今いるフォルダを移すと、`..` の指す所が変わる。
+                if self.cwd_lost {
+                    state.cwds = None;
+                }
                 return Stream::data();
             }
             "tar" | "zip" | "unzip" => return self.archive(state, name, args),
@@ -152,7 +169,7 @@ impl Checker<'_> {
                 let signal = usize::from(args.first().is_some_and(|arg| arg.starts_with('-')));
                 let own = args[signal..]
                     .iter()
-                    .all(|arg| arg == NUMBER || arg.starts_with('%'));
+                    .all(|arg| arg == JOB || arg.starts_with('%'));
                 if !own {
                     self.ask_judge(CommandRisk::Unknown);
                 }
@@ -160,12 +177,14 @@ impl Checker<'_> {
             "ps" => {
                 // `e` の付く指定は、ほかのプログラムの環境変数まで出すことがある。
                 const LISTING: [&str; 4] = ["-e", "-ef", "-efl", "-Ao"];
-                let shows = |arg: &String| {
-                    arg.contains(['e', 'E']) && !arg.contains('=') && !arg.contains(',')
-                };
-                let names = ["time", "etime", "pid,etime", "command"];
+                let shows = |arg: &String| arg.contains(['e', 'E']) && !arg.contains('=');
+                const COLUMNS: [&str; 16] = [
+                    "pid", "ppid", "pgid", "comm", "command", "args", "etime", "time", "rss",
+                    "vsz", "user", "stat", "pcpu", "pmem", "tty", "state",
+                ];
+                let columns = |arg: &str| arg.split(',').all(|name| COLUMNS.contains(&name));
                 if args.iter().any(|arg| {
-                    shows(arg) && !LISTING.contains(&arg.as_str()) && !names.contains(&arg.as_str())
+                    shows(arg) && !LISTING.contains(&arg.as_str()) && arg != "-eo" && !columns(arg)
                 }) {
                     self.ask_judge(CommandRisk::UnsafeOption);
                 }
@@ -231,6 +250,17 @@ impl Checker<'_> {
         };
         let certain = self.certain;
         self.text(&mut later, text, &Stream::data());
+        // 終わるとき以外にも動く物は、変えたフォルダと変数が後ろの文に効く。
+        if !args[1..]
+            .iter()
+            .all(|signal| ["EXIT", "0"].contains(&signal.as_str()))
+        {
+            let mut now = state.clone();
+            self.text(&mut now, text, &Stream::data());
+            if now != *state {
+                self.unreadable();
+            }
+        }
         self.failure = None;
         self.certain = certain;
         let used = state.vars.keys().filter(|name| text.contains(*name));
@@ -296,6 +326,10 @@ impl Checker<'_> {
             }
             named = true;
             if let Some((name, value)) = arg.split_once('=') {
+                // zsh は `=cargo` を cargo の場所に置き換える。
+                if (value.starts_with('=') && value.len() > 1) || value.contains(":=") {
+                    self.unreadable();
+                }
                 let values = known(value).then(|| vec![value.to_owned()]);
                 self.set(state, name, values, exported);
             } else if exported && let Some(values) = state.vars.get(arg).cloned() {
@@ -431,7 +465,7 @@ impl Checker<'_> {
         }
         match args.get(at + wrapper.skip..) {
             Some(inner) if !inner.is_empty() => {
-                if tables::IN_SHELL.contains(&wrapper.name) {
+                if tables::IN_SHELL.contains(&wrapper.name) && at == 0 {
                     return self.command(state, inner, stdin);
                 }
                 let mut after = state.clone();
@@ -439,7 +473,7 @@ impl Checker<'_> {
                 state.carry(&after);
                 let failure = self.failure.take();
                 // シェルによっては別のプログラムとして動くので、変わる前と後のどちらもありうるとする。
-                if ["command", "noglob"].contains(&wrapper.name) {
+                if ["command", "noglob", "time", "builtin"].contains(&wrapper.name) {
                     state.merge(&after);
                     if let Some(failure) = failure {
                         state.merge(&failure);
@@ -458,12 +492,19 @@ impl Checker<'_> {
         self.outside_args(state, args);
         // `cmake -E env …` のように、後ろのコマンドを動かす物がある。
         self.tail(state, args);
+        // 引数に書いたプログラムも動かす道具。
+        let runs_code = ["tsx", "ts-node", "swift", "rake"].contains(&name);
         // 標準入力から読む設定やプログラムは、中身を見ていない。
         let input = |arg: &String| {
             arg.contains("/dev/stdin")
                 || arg.contains("/dev/fd/")
+                || (runs_code
+                    && !arg.starts_with("--")
+                    && (arg == "-" || arg.starts_with("-e") || arg.starts_with("-p")))
+                || (runs_code && (arg.starts_with("--eval") || arg.starts_with("--print")))
                 || (tables::TASK_RUNNERS.contains(&name)
-                    && (["-", "-f-"].contains(&arg.as_str())
+                    && (arg == "-"
+                        || (arg.starts_with('-') && arg.ends_with("f-"))
                         || arg.ends_with("=-")
                         || arg.starts_with("--eval")
                         || arg.contains("$(")
@@ -471,13 +512,28 @@ impl Checker<'_> {
                         || arg.contains('`')))
                 || (name == "cmake" && arg == "-E")
         };
-        if args.iter().any(input) {
+        let waits = args.is_empty() && ["tsx", "ts-node"].contains(&name);
+        if waits || args.iter().any(input) {
             self.ask_judge(CommandRisk::InlineCode);
         }
-        if !tables::TASK_RUNNERS.contains(&name) {
+        if name == "cmake" {
+            for pair in args.windows(2) {
+                if ["-t", "--target"].contains(&pair[0].as_str())
+                    && let Some(kind) = task_effect(&pair[1])
+                {
+                    self.ask_human(kind);
+                }
+            }
+        }
+        if !tables::TASK_RUNNERS.contains(&name) && !["tox", "nox", "ninja"].contains(&name) {
             return;
         }
-        for arg in args.iter().filter(|arg| !arg.starts_with('-')) {
+        for (at, arg) in args.iter().enumerate() {
+            // フォルダとファイルの名前はタスクではない。
+            let is_place = at > 0 && ["-C", "-f", "-j"].contains(&args[at - 1].as_str());
+            if arg.starts_with('-') || is_place {
+                continue;
+            }
             if let Some((variable, value)) = arg.split_once('=') {
                 if changes_programs(variable, Some(value), true) {
                     self.ask_judge(CommandRisk::Environment);
@@ -518,8 +574,8 @@ impl Checker<'_> {
         let runner = tables::TASK_RUNNERS.contains(&name);
         let tasks = args
             .iter()
-            .take(if runner { args.len() } else { 1 })
-            .filter(|arg| !arg.starts_with('-') && !arg.contains('/'));
+            .filter(|arg| !arg.starts_with('-') && !arg.contains('/'))
+            .take(if runner { args.len() } else { 1 });
         for text in std::iter::once(name).chain(tasks.map(String::as_str)) {
             if let Some(kind) = task_effect(text) {
                 self.ask_human(kind);
@@ -622,6 +678,13 @@ impl Checker<'_> {
             (_, option) if option.starts_with('-') || name == "osascript" => {
                 self.ask_judge(CommandRisk::InlineCode);
             }
+            // `deno eval` や `bun exec` は引数のプログラムを動かす。
+            ("deno" | "bun", word) if !word.contains(['.', '/']) => {
+                self.ask_judge(CommandRisk::Unknown);
+                if let Some(kind) = task_effect(word) {
+                    self.ask_human(kind);
+                }
+            }
             _ => self.run_file(state, first, rest),
         }
     }
@@ -655,7 +718,11 @@ impl Checker<'_> {
             "help", "search", "ping", "prefix",
         ];
         // `pnpm lint` のようにスクリプトの名前だけで動かせる物。
-        const SCRIPTS: [&str; 14] = [
+        const SCRIPTS: [&str; 18] = [
+            "test",
+            "start",
+            "serve",
+            "watch",
             "build",
             "lint",
             "typecheck",
@@ -678,16 +745,46 @@ impl Checker<'_> {
             .iter()
             .position(|arg| arg == "--")
             .map_or(args, |at| &args[..at]);
-        let plain: Vec<&str> = own
+        // 動かすパッケージを選ぶオプション（pnpm の `-w` は値を取らない）。
+        let selects: &[&str] = match name {
+            "npm" => &["-w", "--workspace", "--prefix"],
+            "yarn" => &["--cwd"],
+            _ => &["-F", "--filter", "-C", "--dir", "--cwd"],
+        };
+        let mut words: Vec<&str> = Vec::new();
+        let mut rest = own.iter();
+        while let Some(arg) = rest.next() {
+            if selects.contains(&arg.as_str()) {
+                let _ = rest.next();
+            } else {
+                words.push(arg);
+            }
+        }
+        // `yarn workspace web build`。
+        if name == "yarn" && matches!(words.as_slice(), ["workspace", _, ..]) {
+            words.drain(..2);
+        }
+        let plain: Vec<&str> = words
             .iter()
+            .copied()
             .filter(|arg| !arg.starts_with('-'))
-            .map(String::as_str)
             .collect();
-        let strange = own.iter().any(|arg| {
+        let strange = words.iter().any(|arg| {
             arg.starts_with('-')
-                && !FLAGS.contains(&arg.as_str())
+                && !FLAGS.contains(arg)
                 && !arg.starts_with("--workspace=")
+                && !arg.starts_with("--filter=")
         });
+        // `npm run -- deploy` のタスクは `--` の後ろにある。
+        if matches!(plain.as_slice(), ["run" | "run-script"])
+            && let Some(kind) = args
+                .iter()
+                .skip(own.len())
+                .find(|arg| !arg.starts_with('-'))
+                .and_then(|task| task_effect(task))
+        {
+            self.ask_human(kind);
+        }
         match plain.as_slice() {
             ["run" | "run-script", task, ..] => {
                 if let Some(kind) = task_effect(task) {
@@ -776,7 +873,12 @@ impl Checker<'_> {
                     .iter()
                     .take_while(|arg| FLAGS.contains(&arg.as_str()))
                     .count();
-                self.command(state, &rest[at..], stdin);
+                match rest[at..].split_first() {
+                    Some((file, args)) if file.ends_with(".py") => self.run_file(state, file, args),
+                    _ => {
+                        self.command(state, &rest[at..], stdin);
+                    }
+                }
             }
             "sync" | "lock" | "install" | "tree" | "show" | "check" | "list" => {
                 if rest.iter().any(|arg| !arg.starts_with('-')) {
@@ -846,13 +948,23 @@ impl Checker<'_> {
             .position(|arg| arg == "--")
             .map_or(args, |at| &args[..at]);
         // ビルドで動かすコマンドを差し込める。
-        let injects = |arg: &String| {
-            arg.starts_with("--config")
-                || arg.starts_with("-Z")
-                || arg == "--target"
-                || arg.starts_with("--target=")
+        let injects = |arg: &String| arg.starts_with("--config") || arg.starts_with("-Z");
+        // `aarch64-apple-darwin` のような名前だけを通す（設定のファイルも指せる）。
+        let is_triple = |value: &str| {
+            !value.is_empty()
+                && value
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         };
-        if own.iter().any(injects) {
+        let odd_target = own.iter().enumerate().any(|(at, arg)| {
+            let value = if arg == "--target" {
+                Some(own.get(at + 1).map_or("", String::as_str))
+            } else {
+                arg.strip_prefix("--target=")
+            };
+            value.is_some_and(|value| !is_triple(value))
+        });
+        if odd_target || own.iter().any(injects) {
             self.ask_judge(CommandRisk::UnsafeOption);
         }
         for (at, arg) in own.iter().enumerate() {
@@ -1062,11 +1174,12 @@ impl Checker<'_> {
                     self.path(state, value, Role::Write);
                 }
                 "-w" | "--write-out" => {
-                    if let Some(file) = value.strip_prefix('@') {
+                    let file = value.strip_prefix('@');
+                    if let Some(file) = file {
                         self.path(state, file, Role::Read);
                     }
-                    // `%output{…}` はファイルへ書き出す。
-                    if value.contains("%output") {
+                    // `%output{…}` はファイルへ書き出す。ファイルに書いた書式は見ていない。
+                    if file.is_some() || value.contains("%output") {
                         self.ask_judge(CommandRisk::UnsafeOption);
                     }
                 }
@@ -1219,7 +1332,8 @@ fn printed(name: &str, args: &[String]) -> Stream {
     let words: Vec<String> = args.iter().skip_while(is_option).cloned().collect();
     let text = words.join(" ");
     // エスケープと書式は開かない。
-    if name == "printf" || text.contains('\\') {
+    // zsh の `echo -` は `-` を出さない。
+    if name == "printf" || text.contains('\\') || words.first().is_some_and(|word| word == "-") {
         return Stream::default();
     }
     Stream {

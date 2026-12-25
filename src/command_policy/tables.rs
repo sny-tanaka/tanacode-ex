@@ -12,6 +12,36 @@ pub(super) const TOLERANT: [&str; 21] = [
     "readonly",
 ];
 
+/// シェルが自分で書き換えるか代入を受け付けない変数。代入した値のままとは限らない。
+pub(super) const SHELL_VARIABLES: [&str; 26] = [
+    "_",
+    "PWD",
+    "OLDPWD",
+    "REPLY",
+    "MATCH",
+    "MBEGIN",
+    "MEND",
+    "match",
+    "RANDOM",
+    "SRANDOM",
+    "SECONDS",
+    "LINENO",
+    "UID",
+    "EUID",
+    "GID",
+    "EGID",
+    "PPID",
+    "BASHPID",
+    "OPTARG",
+    "OPTIND",
+    "HISTCMD",
+    "FUNCNAME",
+    "EPOCHSECONDS",
+    "status",
+    "path",
+    "argv",
+];
+
 /// 今のシェルの中で動き、前に付けた代入が後ろまで残るシェルのある組み込みのコマンド。
 pub(super) const BUILTINS: [&str; 21] = [
     "eval", "source", ".", "builtin", "command", "exec", "read", "export", "local", "declare",
@@ -22,11 +52,11 @@ pub(super) const BUILTINS: [&str; 21] = [
 pub(super) const IN_SHELL: [&str; 2] = ["time", "builtin"];
 
 /// フォルダを消すことも移すことも無いコマンド（読むだけのコマンドは `readers`、git は `git` で決める）。
-pub(super) const KEEPS_FOLDERS: [&str; 44] = [
+pub(super) const KEEPS_FOLDERS: [&str; 43] = [
     "echo", "printf", "test", "[", "[[", "true", "false", ":", "exit", "return", "break",
     "continue", "shift", "read", "export", "local", "declare", "typeset", "readonly", "cd",
     "pushd", "popd", "pwd", "set", "unset", "shopt", "eval", "awk", "jq", "sed", "mktemp", "mkdir",
-    "touch", "tee", "chmod", "cp", "curl", "gh", "ps", "env", "printenv", "git", "xargs", "find",
+    "touch", "tee", "cp", "curl", "gh", "ps", "env", "printenv", "git", "xargs", "find",
 ];
 
 /// リポジトリのコードを動かす普段の開発の道具。
@@ -108,6 +138,11 @@ pub(super) const DEV_TOOLS: &[&str] = &[
     "hadolint",
     "taplo",
     "typos",
+    "vue-tsc",
+    "svelte-check",
+    "astro",
+    "lint-staged",
+    "knip",
     "cspell",
     "flutter",
     "javac",
@@ -399,21 +434,21 @@ pub(super) fn task_effect(name: &str) -> Option<Irreversible> {
     let has = |list: &[&str]| words.iter().any(|word| list.contains(&word.as_str()));
     // `build-release`・`check-deploy` のような、作るか調べるだけの物。
     if has(&[
+        "check", "lint", "dry", "plan", "preview", "local", "verify", "status",
+    ]) {
+        None
+    } else if has(&["publish"]) {
+        Some(Publish)
+    } else if has(&["deploy", "destroy", "rollout", "rollback", "ship"]) {
+        Some(Deploy)
+    } else if has(&[
         "build", "test", "tests", "check", "lint", "assemble", "bundle", "dry", "plan", "preview",
         "local",
     ]) {
         None
-    } else if has(&["publish", "release"]) {
+    } else if has(&["release"]) {
         Some(Publish)
-    } else if has(&[
-        "deploy",
-        "destroy",
-        "rollout",
-        "rollback",
-        "ship",
-        "production",
-        "prod",
-    ]) {
+    } else if has(&["production", "prod"]) {
         Some(Deploy)
     } else {
         None

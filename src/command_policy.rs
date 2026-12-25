@@ -86,6 +86,8 @@ const UNKNOWN: char = '\0';
 const ITEM: &str = "tanacode-item";
 /// 数になる展開の代わりに使う値。
 const NUMBER: &str = "7777777";
+/// `$!` の代わりに使う値。
+const JOB: &str = "7777778";
 /// 1 つの語が取りうる値の数の上限。
 const MAX_VALUES: usize = 64;
 /// 語の値の組み合わせの数の上限。
@@ -281,10 +283,18 @@ struct Checker<'a> {
     branch_lost: bool,
     /// ここまでにフォルダを消すか移したかもしれない（今あるフォルダへの `cd` も失敗しうる）。
     touched: bool,
-    /// この文の中でリンクを作った。調べた時点と違う所を指しうるので、後ろの読み書きを安全としない。
-    linked: bool,
-    /// リンクを含みうる物を移したか写した。今は無い名前の読み書きを安全としない。
+    /// この文の中で作るか移すか写したリンクがありうる場所。調べた時点と違う所を指しうるので、下の読み書きを安全としない。
+    suspects: BTreeSet<PathBuf>,
+    /// この文の中で消した物。同じ場所に別の物を置ける。
+    removed: BTreeSet<PathBuf>,
+    /// 外から来た物を展開した。今は無い名前の読み書きを安全としない。
     moved: bool,
+    /// 今いるフォルダを移した。
+    cwd_lost: bool,
+    /// 空白を含む名前を作った。一覧の出力を分けて渡すと別の名前になる。
+    spaced: bool,
+    /// `read` の前に `IFS` を空でない値にした。
+    splits_input: bool,
     /// ブランチを切り替えたか取り込んだ。今は無いフォルダの中の読み書きを安全としない。
     updated: bool,
     nested: usize,
@@ -313,8 +323,12 @@ impl<'a> Checker<'a> {
             trapped: BTreeSet::new(),
             branch_lost: false,
             touched: false,
-            linked: false,
+            suspects: BTreeSet::new(),
+            removed: BTreeSet::new(),
             moved: false,
+            cwd_lost: false,
+            spaced: false,
+            splits_input: false,
             updated: false,
             nested: 0,
             depth: 0,
@@ -490,13 +504,14 @@ impl<'a> Checker<'a> {
         let outer = self.left.take();
         for round in 0.. {
             let before = state.clone();
+            let marks = self.marks();
             body(self, state);
             state.merge(&before);
             // `break` と `continue` で抜けた所から後ろへ続く。
             if let Some(left) = self.left.take() {
                 state.merge(&left);
             }
-            if *state == before {
+            if *state == before && self.marks() == marks {
                 self.left = outer;
                 return;
             }
@@ -517,6 +532,22 @@ impl<'a> Checker<'a> {
                 return;
             }
         }
+    }
+
+    /// 前の部分がした事の覚え。繰り返しの 2 周目の結果を変える。
+    fn marks(&self) -> ([bool; 7], usize) {
+        (
+            [
+                self.touched,
+                self.moved,
+                self.updated,
+                self.fetched,
+                self.spaced,
+                self.branch_lost,
+                self.cwd_lost,
+            ],
+            self.suspects.len() + self.removed.len(),
+        )
     }
 
     fn node(&mut self, state: &mut State, node: &Node, stdin: &Stream) -> Stream {
@@ -709,6 +740,7 @@ impl<'a> Checker<'a> {
                     continue;
                 }
                 Atom::Number => vec![NUMBER.to_owned()],
+                Atom::Job => vec![JOB.to_owned()],
                 Atom::Math(names) => {
                     self.calculated(state, names);
                     vec![NUMBER.to_owned()]
@@ -723,7 +755,7 @@ impl<'a> Checker<'a> {
                     out.text
                         .map(|text| vec![text.trim_end_matches('\n').to_owned()])
                         .or(out.items)
-                        .filter(|items| !items.is_empty())
+                        .filter(|items| !items.is_empty() && !self.may_split(items))
                         .unwrap_or_else(|| vec![UNKNOWN.to_string()])
                 }
                 Atom::Var(name, _) => self.variable(state, name),
@@ -738,6 +770,11 @@ impl<'a> Checker<'a> {
             }
         }
         found
+    }
+
+    /// 一覧の名前に空白があり、分けると別の名前になるかもしれないか。
+    fn may_split(&self, items: &[String]) -> bool {
+        self.spaced && items.iter().any(|item| item.contains(ITEM))
     }
 
     /// 計算に使う変数。値に添え字があれば、シェルはその中のコマンドを動かす。
@@ -811,8 +848,16 @@ impl<'a> Checker<'a> {
             .iter()
             .flatten()
             .any(|value| value.contains('[') && (value.contains("$(") || value.contains('`')));
-        if !shell_script::is_name(name) || self.trapped.contains(name) || indexed {
+        if !shell_script::is_name(name)
+            || self.trapped.contains(name)
+            || indexed
+            || tables::SHELL_VARIABLES.contains(&name)
+        {
             self.unreadable();
+        }
+        // ビルドの出力先。`cargo clean` が消す。
+        if ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"].contains(&name) {
+            self.outside_args(state, values.as_deref().unwrap_or_default());
         }
         if state.vars.len() >= MAX_VARIABLES && !state.vars.contains_key(name) {
             return self.unreadable();
@@ -825,6 +870,15 @@ impl<'a> Checker<'a> {
     }
 
     fn assigned(&mut self, state: &State, word: &Word) -> Option<Vec<String>> {
+        // zsh は値の始めと `:` の後ろの `=cargo` を cargo の場所に置き換える。
+        let equals = Atom::Char('=', false);
+        let replaced = word.len() > 1 && word[0] == equals
+            || word
+                .windows(2)
+                .any(|pair| matches!(pair[0], Atom::Char(':', _)) && pair[1] == equals);
+        if replaced {
+            self.unreadable();
+        }
         let values = self.texts(state, word);
         values.iter().all(|value| known(value)).then_some(values)
     }
@@ -856,10 +910,13 @@ impl<'a> Checker<'a> {
             .is_some_and(|name| name == "read");
         // コマンドの前の代入は、動かすコマンドの中で使われる。値は追わない。
         let mut given: Vec<&String> = Vec::new();
+        self.splits_input = false;
         for (name, word) in assigns {
             let values = self.assigned(state, word);
             // `IFS= read` は `read` の分け方だけを変える。
-            if !(reads && name == "IFS") {
+            if reads && name == "IFS" {
+                self.splits_input = values.is_none_or(|values| values != [""]);
+            } else {
                 self.set(&mut state.clone(), name, values, true);
                 given.push(name);
             }
@@ -1114,6 +1171,17 @@ impl<'a> Checker<'a> {
             && paths.iter().any(|path| path.starts_with("s3://"))
         {
             self.ask_human(Irreversible::SendFile);
+        }
+        // `gh release -R o/r delete v1` のように、間に値付きのオプションが入る。
+        if name == "gh"
+            && let Some(at) = args
+                .iter()
+                .position(|arg| ["-R", "--repo"].contains(&arg.as_str()))
+            && at + 1 < args.len()
+        {
+            let mut rest = args.to_vec();
+            rest.drain(at..at + 2);
+            self.irreversible(name, &rest);
         }
         // 引数なしの `vercel` は反映する。
         if name == "vercel" && (plain.is_empty() || args.iter().any(|arg| arg == "--prod")) {

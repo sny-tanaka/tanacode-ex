@@ -13,6 +13,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
 const WILDCARDS: [char; 3] = ['*', '?', '['];
+/// 覚えておくリンクの場所の数の上限。
+const MAX_SUSPECTS: usize = 500;
 
 impl Checker<'_> {
     /// 1 つのパスを、今いるかもしれないフォルダのどれから見ても調べる。
@@ -51,6 +53,17 @@ impl Checker<'_> {
             .file_name()
             .is_some_and(|name| name.to_string_lossy().chars().all(|c| c == '*'));
         self.place(&folder.join(ITEM), role, everything);
+        // この文の中で作ったリンクは、当たる物を探してもまだ見つからない。最後の名前を消すだけなら先へは入らない。
+        let inner = path
+            .parent()
+            .is_some_and(|parent| parent.to_string_lossy().contains(WILDCARDS));
+        let enters = role != Role::Delete || inner || path.to_string_lossy().ends_with('/');
+        if enters && role != Role::Meta {
+            let folder = self.resolved(&folder);
+            if self.suspects.iter().any(|link| link.starts_with(&folder)) {
+                self.ask_judge(CommandRisk::OutsidePathArgument);
+            }
+        }
         match self.around.matches(path) {
             Some(found) => {
                 for path in found {
@@ -67,6 +80,10 @@ impl Checker<'_> {
         self.paths += 1;
         if self.is_over() {
             return self.unreadable();
+        }
+        if role == Role::Delete && self.removed.len() <= MAX_SUSPECTS {
+            let removed = self.resolved(path);
+            self.removed.insert(removed);
         }
         let spot = if role == Role::Delete {
             self.around.entry_spot(path)
@@ -97,9 +114,75 @@ impl Checker<'_> {
         let folder_is_here = path.parent().is_none_or(is_here);
         // リンクそのものを消すときは、指す先に触らない。
         let entry = role == Role::Delete && !path.to_string_lossy().ends_with('/');
-        self.linked
+        let reads = matches!(role, Role::Read | Role::Walk);
+        self.under_suspect(path, entry)
             || (self.moved && !(if entry { folder_is_here } else { is_here(path) }))
-            || (self.updated && !folder_is_here)
+            || (self.updated && !reads && !folder_is_here)
+    }
+
+    /// `path` が、この文の中で作ったリンクの下か。`entry` ならリンクそのものは含めない。
+    fn under_suspect(&self, path: &Path, entry: bool) -> bool {
+        if self.suspects.is_empty() {
+            return false;
+        }
+        [self.resolved(path), small(&lexical(path))]
+            .iter()
+            .any(|path| {
+                self.suspects
+                    .iter()
+                    .any(|link| path.starts_with(link) && !(entry && path == link))
+            })
+    }
+
+    /// 今ある所までリンクを解いたパス（大文字と小文字を区別しないため小文字にする）。最後の名前がリンクなら解かない。
+    fn resolved(&self, path: &Path) -> PathBuf {
+        let path = lexical(path);
+        let mut rest: Vec<std::ffi::OsString> = Vec::new();
+        let mut at = path.as_path();
+        while let (Some(parent), Some(name)) = (at.parent(), at.file_name()) {
+            rest.push(name.to_owned());
+            if let Ok(real) = std::fs::canonicalize(parent) {
+                return small(&rest.iter().rev().fold(real, |path, name| path.join(name)));
+            }
+            at = parent;
+        }
+        small(&path)
+    }
+
+    /// リンクが来たかもしれない場所を覚える。
+    fn suspect(&mut self, state: &State, target: &str, sources: &[String]) {
+        let Some(cwds) = &state.cwds else {
+            return self.unreadable();
+        };
+        let mut found = Vec::new();
+        for cwd in cwds {
+            let Some(path) = self.around.absolute(cwd, target) else {
+                return self.unreadable();
+            };
+            // 先がフォルダなら、中に元と同じ名前でできる。中身だけを写す書き方もある。
+            let here = self.resolved(&path);
+            let whole = !path.is_dir()
+                || self.removed.len() > MAX_SUSPECTS
+                || self.removed.iter().any(|removed| here.starts_with(removed))
+                || sources
+                    .iter()
+                    .any(|source| source.ends_with(['/', '.']) || source.contains(WILDCARDS));
+            if whole {
+                found.push(path.clone());
+            }
+            for source in sources {
+                if let Some(name) = Path::new(source).file_name() {
+                    found.push(path.join(name));
+                }
+            }
+        }
+        for path in found {
+            self.suspects.insert(small(&lexical(&path)));
+            self.suspects.insert(self.resolved(&path));
+        }
+        if self.suspects.len() > MAX_SUSPECTS {
+            self.unreadable();
+        }
     }
 
     fn reading(&mut self, spot: &Spot, role: Role) {
@@ -126,6 +209,9 @@ impl Checker<'_> {
     }
 
     fn changing(&mut self, path: &Path, spot: &Spot, role: Role, everything: bool) {
+        if role != Role::Delete {
+            self.spaced |= path.to_string_lossy().contains([' ', '\t', '\n']);
+        }
         let home = self.around.home.as_deref();
         match spot {
             Spot::Device => {}
@@ -234,7 +320,8 @@ impl Checker<'_> {
             None => return,
         };
         let mut next = Vec::new();
-        let mut certain = true;
+        // オプションを付けた `cd` は、失敗するシェルがある。
+        let mut certain = args.iter().all(|arg| arg == "--" || !arg.starts_with('-'));
         for cwd in cwds {
             let Some(path) = self.around.absolute(&cwd, text) else {
                 return;
@@ -455,6 +542,7 @@ impl Checker<'_> {
         for source in sources.iter().filter(|source| !remote(source)) {
             match name {
                 "mv" => {
+                    self.cwd_lost |= self.holds_cwd(state, source);
                     self.path(state, source, Role::Delete);
                     self.path(state, source, Role::Read);
                 }
@@ -470,14 +558,38 @@ impl Checker<'_> {
                 self.path(state, &target, Role::Delete);
             }
         }
-        if name == "ln" {
-            self.linked = true;
-        } else {
-            self.moved |= sources
-                .iter()
-                .filter(|source| !remote(source))
-                .any(|source| self.brings_links(state, source));
+        let local: Vec<String> = sources
+            .iter()
+            .filter(|source| !remote(source))
+            .cloned()
+            .collect();
+        if name == "ln" || local.iter().any(|source| self.brings_links(state, source)) {
+            let target = split_target(&split, name);
+            self.suspect(state, &target, &local);
         }
+    }
+
+    /// `source` が今いるフォルダか、その上のフォルダか。
+    fn holds_cwd(&self, state: &State, source: &str) -> bool {
+        state.cwds.iter().flatten().any(|cwd| {
+            let Some(path) = self.around.absolute(cwd, source) else {
+                return true;
+            };
+            let found = if source.contains(WILDCARDS) {
+                match self.around.matches(&path) {
+                    Some(found) => found,
+                    None => return true,
+                }
+            } else {
+                vec![path]
+            };
+            let here = [small(cwd), self.resolved(cwd)];
+            found.iter().any(|path| {
+                let moved = [small(&lexical(path)), self.resolved(path)];
+                here.iter()
+                    .any(|cwd| moved.iter().any(|path| cwd.starts_with(path)))
+            })
+        })
     }
 
     /// シンボリックリンクの指す先。リンクを置くフォルダから解く。
@@ -515,7 +627,12 @@ impl Checker<'_> {
             let Some(path) = self.around.absolute(cwd, source) else {
                 return true;
             };
-            if self.is_over() {
+            // 前の部分で作ったリンクか、それを含むフォルダ。
+            let inside = self.resolved(&path);
+            if self.is_over()
+                || self.under_suspect(&path, false)
+                || self.suspects.iter().any(|link| link.starts_with(&inside))
+            {
                 return true;
             }
             if source.contains(WILDCARDS) {
@@ -539,6 +656,9 @@ impl Checker<'_> {
             return self.path(state, target, Role::Write);
         }
         for source in sources {
+            if self.is_over() {
+                return self.unreadable();
+            }
             // フォルダの中身を写すと、写す先の同じ名前のリンクを通ることがある。
             let meets = state.cwds.iter().flatten().any(|cwd| {
                 let paths = self
@@ -683,7 +803,9 @@ impl Checker<'_> {
                     .map(str::to_owned)
                     .collect()
             })
-            .filter(|items| !items.is_empty() && items.len() <= MAX_VALUES)
+            .filter(|items| {
+                !items.is_empty() && items.len() <= MAX_VALUES && !self.may_split(items)
+            })
             .unwrap_or_else(|| vec![UNKNOWN.to_string()]);
         for item in items {
             let words: Vec<String> = match &replace {
@@ -764,7 +886,9 @@ impl Checker<'_> {
         let mut negated = false;
         let mut deletes = false;
         let mut prints = false;
-        let mut commands: Vec<Vec<String>> = Vec::new();
+        // 絞る条件より前の働きは全部に当たる。
+        let mut early = false;
+        let mut commands: Vec<(bool, Vec<String>)> = Vec::new();
         while let Some(arg) = rest.next() {
             let arg = arg.as_str();
             prints |= arg == "-ls" || arg == "-printf";
@@ -780,6 +904,7 @@ impl Checker<'_> {
                     && value.chars().any(char::is_alphanumeric);
             } else if arg == "-delete" {
                 deletes = true;
+                early |= !narrowed;
             } else if ["-exec", "-execdir", "-ok", "-okdir"].contains(&arg) {
                 let mut command = Vec::new();
                 let mut closed = false;
@@ -793,7 +918,8 @@ impl Checker<'_> {
                 if !closed {
                     self.unreadable();
                 }
-                commands.push(command);
+                early |= !narrowed;
+                commands.push((arg.ends_with("dir"), command));
             } else {
                 // `-fprint` などは次の引数へ書き出す。
                 self.ask_judge(CommandRisk::UnsafeOption);
@@ -802,6 +928,8 @@ impl Checker<'_> {
                 }
             }
         }
+        narrowed &= !early;
+        self.touched |= deletes;
         // リンクの先へ入る物と、ワイルドカードに当たるリンクは追わない。
         if (deletes || !commands.is_empty())
             && (follows || starts.iter().any(|start| start.contains(WILDCARDS)))
@@ -819,16 +947,24 @@ impl Checker<'_> {
             if deletes {
                 self.path(state, &found, Role::Delete);
             }
-            for command in &commands {
+            for (beside, command) in &commands {
                 if self.is_over() {
                     break;
                 }
                 self.path(state, start, Role::Walk);
+                let mut inner = state.clone();
+                let mut found = found.clone();
+                // `-execdir` は見つけた物のあるフォルダで動く。
+                if *beside {
+                    self.change_folder(&mut inner, std::slice::from_ref(start));
+                    self.failure = None;
+                    found = ITEM.to_owned();
+                }
                 let words: Vec<String> = command
                     .iter()
                     .map(|arg| arg.replace("{}", &found))
                     .collect();
-                self.command(&mut state.clone(), &words, &Stream::default());
+                self.command(&mut inner, &words, &Stream::default());
             }
         }
         // 名前のほかも出す。
@@ -850,7 +986,7 @@ impl Checker<'_> {
         while let Some(arg) = rest.next() {
             match arg.as_str() {
                 "-n" | "-E" | "-r" | "-u" | "-l" | "-nE" | "-En" | "-nr" => {}
-                "-e" | "--expression" => scripts.extend(rest.next().cloned()),
+                "-e" | "-ne" | "--expression" => scripts.extend(rest.next().cloned()),
                 "-i" => {
                     in_place = true;
                     // macOS では次の語が必ず拡張子になり、Linux では式になる。
@@ -940,9 +1076,8 @@ impl Checker<'_> {
             let reaches = filter
                 .split(|c: char| !c.is_alphanumeric() && c != '_')
                 .any(|word| {
-                    ["import", "include"].contains(&word)
+                    ["import", "include", "env", "ENV", "strenv", "envsubst"].contains(&word)
                         || word.starts_with("load")
-                        || word.to_lowercase().contains("env")
                 });
             if reaches {
                 self.ask_judge(CommandRisk::InlineCode);
@@ -974,6 +1109,22 @@ fn holds_settings(path: &Path, home: &Path) -> bool {
                 .strip_prefix(APPS)
                 .is_some_and(|app| app.split('/').count() <= 2)
     })
+}
+
+/// 小文字にしたパス（macOS のファイルシステムは大文字と小文字を区別しない）。
+fn small(path: &Path) -> PathBuf {
+    PathBuf::from(path.to_string_lossy().to_lowercase())
+}
+
+/// 写すか移すコマンドの先。`ln` は省くと今のフォルダになる。
+fn split_target(split: &Split, name: &str) -> String {
+    let given = split.value(&["-t", "--target-directory"]).cloned();
+    match (given, split.rest.as_slice()) {
+        (Some(target), _) => target,
+        (None, [_, .., last]) => last.clone(),
+        (None, _) if name == "ln" => ".".to_owned(),
+        (None, _) => ITEM.to_owned(),
+    }
 }
 
 /// シンボリックリンクを解かずに `..` を畳んだパス。

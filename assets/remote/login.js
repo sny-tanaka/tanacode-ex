@@ -122,7 +122,7 @@
 
   function done() {
     show('done');
-    setTimeout(() => location.replace('/app/'), 700);
+    setTimeout(() => location.replace(Place.app(location.hash)), 700);
   }
 
   async function loginWith(key) {

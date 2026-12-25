@@ -16250,6 +16250,22 @@ impl TanacodeApp {
         }
     }
 
+    /// エージェントが今取り組んでいる依頼の呼び名。チャンネルの作業ならきっかけのスレッドの呼び名、1 対 1 なら依頼の 1 行目。
+    fn current_work(&self, index: usize) -> Option<String> {
+        let agent = &self.agents[index];
+        if let Some((channel, post)) = &agent.origin_post {
+            let at = self.channels.iter().position(|c| &c.id == channel)?;
+            let root = self.channels[at].root_of(post)?;
+            return self.thread_label(at, &root, MAX_TITLE_CHARS);
+        }
+        match agent.items.get(agent.run_item?)? {
+            ChatItem::User(text) | ChatItem::Mention { text, .. } => {
+                Some(truncate_chars(first_line(text), MAX_TITLE_CHARS))
+            }
+            _ => None,
+        }
+    }
+
     /// 見ている場所の、確認待ちと作業中のエージェントの数。チャンネルならそのメンバー、受信箱などなら全部のエージェント。
     fn shown_activity(&self) -> (usize, usize) {
         let members = match self.view {
@@ -16789,12 +16805,12 @@ impl TanacodeApp {
                     for agent_index in members {
                         let agent = &self.agents[agent_index];
                         let title = format!("@{}", agent.name);
-                        let detail = agent
-                            .title
-                            .clone()
-                            .or_else(|| agent.branch.clone())
-                            .unwrap_or_default();
                         let state = self.agent_state(agent_index);
+                        let detail = match state {
+                            list::Activity::Idle | list::Activity::Offline => None,
+                            _ => self.current_work(agent_index),
+                        }
+                        .unwrap_or_default();
                         let clock = resumes.get(&agent.key).map(|at| post_clock(*at, clock_now));
                         let label = activity_label(state, &self.l).unwrap_or_default();
                         // 人を待つもの（確認・ブラウザ）は WARN の言葉、作業中は流れる言葉、裏の作業待ちは
@@ -48847,6 +48863,28 @@ mod tests {
             channel.read = channel::ReadMarks::initial(&channel.posts, false, &[]);
         }
         master
+    }
+
+    #[test]
+    fn 一覧の行には_最初の依頼でなく_今の依頼を出す() {
+        let dir = workspace();
+        let mut app = empty_app(true, dir.path());
+        let root = channel_request(&mut app, "税率を直して");
+        app.agents[1].title = Some("最初の依頼".to_owned());
+        assert!(app.current_work(1).unwrap().contains("税率を直して"));
+        // 名前を付けたスレッドなら、その名前。
+        let channel = app.channels[0].id.clone();
+        app.thread_names
+            .set(&channel, &root, Some("税率".to_owned()));
+        assert_eq!(app.current_work(1).as_deref(), Some("税率"));
+        // 1 対 1 の依頼は、その依頼の 1 行目。
+        let agent = &mut app.agents[1];
+        agent.origin_post = None;
+        agent
+            .items
+            .push(ChatItem::User("端数も\n直して".to_owned()));
+        agent.run_item = Some(agent.items.len() - 1);
+        assert_eq!(app.current_work(1).as_deref(), Some("端数も"));
     }
 
     #[test]

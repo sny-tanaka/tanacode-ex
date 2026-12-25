@@ -6288,3 +6288,41 @@ fn screenshots_local_server() {
         });
     }
 }
+
+/// 列の幅を見る場面（`w-<大きさ>-<右に出す物>`）。1440×900・1100×600 と、それぞれの 110%。どれもスレッドを開いておく。
+#[test]
+#[ignore]
+fn screenshots_widths() {
+    let sizes = [
+        ("1440", 1440.0, 900.0, 1.0),
+        ("1440-110", 1440.0, 900.0, 1.1),
+        ("1100", 1100.0, 600.0, 1.0),
+        ("1100-110", 1100.0, 600.0, 1.1),
+    ];
+    for (size, width, height, zoom) in sizes {
+        for (place, tab) in [
+            ("panel", WorkbenchTab::Overview),
+            ("editor", WorkbenchTab::Editor),
+        ] {
+            let name = format!("w-{size}-{place}");
+            if !wanted(&name) {
+                continue;
+            }
+            let (_dir, root) = sample_workspace();
+            let mut app = sample_app(&root);
+            let root_post = post_id(&app, "`src/tax.ts` を直しました");
+            app.open_thread(root_post);
+            side(&mut app, WorkbenchTab::Overview);
+            let mut h = harness_wide(app, width);
+            h.set_size(egui::vec2(width, height));
+            h.step();
+            h.ctx.set_zoom_factor(zoom);
+            h.step();
+            let app = h.state_mut();
+            let folder = app.agent().workspace.clone().unwrap();
+            app.editor.open(&folder, &folder.join("src/tax.ts"));
+            app.tab = tab;
+            shoot(&mut h, &name);
+        }
+    }
+}

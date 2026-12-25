@@ -196,8 +196,8 @@ pub(crate) const ACTIVITY_BUTTON_HEIGHT: f32 = 40.0;
 pub(crate) const COL_SIDE: f32 = 280.0;
 pub(crate) const COL_SIDE_MIN: f32 = 240.0;
 pub(crate) const COL_SIDE_MAX: f32 = 520.0;
-/// 中央の広い所の最小の幅。これより狭くなるときは中央を閉じる。
-pub(crate) const COL_CENTER_MIN: f32 = 360.0;
+/// 右のパネルと並べて出すときの、中央の広い所の最小の幅。これより狭くなるなら、後から選んだ方だけを出す（`columns`）。
+pub(crate) const COL_CENTER_MIN: f32 = 100.0;
 /// エディタの Markdown のプレビューの本文の、読みやすい幅の上限（列がこれより狭ければ、列の幅に合わせる）。
 pub(crate) const PREVIEW_TEXT_MAX: f32 = 760.0;
 /// 内蔵ブラウザのアドレス欄の最小の幅（「http://localhost:3000/」が読める幅）。右の操作を並べるとこれより

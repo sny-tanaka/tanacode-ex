@@ -153,6 +153,8 @@ You can send the next request while an agent is working. It waits above the inpu
 
 Above the input box, a thread shows the agents working on its requests and the requests that are still queued. Use the stop button at the end of a row to stop that agent. To see the work in progress, open the agent's conversation. Selecting the channel in the sidebar brings back the thread you had open. In the conversation, click the heading of a request to open the thread it came from.
 
+When the window is too narrow to show the side panel next to the editor, only the one you chose last is shown. Click the icon of the open panel again to go back to the editor. The original layout returns when you widen the window.
+
 Once an agent has been mentioned with `@agent-name` in a thread, your later replies there reach it without the `@`. This includes agents mentioned in the thread's original post, and agents mentioned by other agents.
 
 - If several agents have been mentioned in the thread, your reply reaches all of them. Each agent is told to stay quiet if the reply isn't meant for it.

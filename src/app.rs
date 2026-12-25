@@ -3347,6 +3347,8 @@ pub(crate) struct TanacodeApp {
     side: WorkbenchTab,
     /// いちばん右の広い所に出しているもの（エディタ・ターミナル・ブラウザ）。
     center: WorkbenchTab,
+    /// 右のパネル（`side`）と広い所（`center`）を並べる幅が無いか（最後に描いたときの幅。`columns`）。
+    workbench_single: bool,
     /// コンテキストの一覧を大きい順に並べる（偽なら会話の順）。
     context_by_size: bool,
     /// タスクのパネルで開いているカード（入力欄の上のトレイから開いたものも）。
@@ -3972,6 +3974,7 @@ impl TanacodeApp {
             tab: WorkbenchTab::Explorer,
             side: WorkbenchTab::Explorer,
             center: WorkbenchTab::Editor,
+            workbench_single: false,
             context_by_size: true,
             task_open: None,
             todo_cache: None,
@@ -14771,7 +14774,8 @@ impl TanacodeApp {
     fn open_dropped_files(&mut self, ctx: &egui::Context) {
         let workspace = self.workbench_folder();
         // ターミナル・ブラウザを出しているときと、作業フォルダが無いときは、エディタは受けない。
-        let editor_shown = workspace.is_some() && self.center_view() == CenterView::Editor;
+        let editor_shown =
+            workspace.is_some() && self.center_shown() && self.center_view() == CenterView::Editor;
         let files = crate::file_drop::decide(ctx, editor_shown);
         let Some(root) = workspace else {
             return;
@@ -21264,7 +21268,7 @@ impl TanacodeApp {
             .terminal(crate::terminal_view::has_focus(ui.ctx()))
             .modal(ui.ctx().memory(|memory| memory.top_modal_layer().is_some()))
             .image_zoom(
-                self.center == WorkbenchTab::Editor && self.editor.image_takes_zoom(ui.ctx()),
+                self.shows_center(WorkbenchTab::Editor) && self.editor.image_takes_zoom(ui.ctx()),
             );
         if let Some(menu) = self.app_menu.as_mut() {
             menu.set_scene(scene);
@@ -21327,9 +21331,17 @@ impl TanacodeApp {
             }
             Shortcut::FocusSide => {
                 self.take_keys_from_page();
+                self.sync_tabs();
+                if !self.side_shown() {
+                    self.tab = self.side;
+                }
                 self.focus_pane = Some(FocusPane::Side);
             }
             Shortcut::FocusContent => {
+                self.sync_tabs();
+                if !self.center_shown() {
+                    self.tab = self.center;
+                }
                 if self.center == WorkbenchTab::Browser {
                     // ブラウザはページ（CEF のビュー）にキーを移す。ページが無ければ何もしない
                     // （egui の部品のアドレス欄には入らない）。
@@ -21363,7 +21375,7 @@ impl TanacodeApp {
             Shortcut::ZoomReset => ctx.set_zoom_factor(1.0),
             Shortcut::ToggleTerminal => {
                 self.sync_tabs();
-                self.tab = if self.center == WorkbenchTab::Terminal {
+                self.tab = if self.shows_center(WorkbenchTab::Terminal) {
                     WorkbenchTab::Editor
                 } else {
                     WorkbenchTab::Terminal
@@ -21393,7 +21405,7 @@ impl TanacodeApp {
             }
             Shortcut::CloseTab => {
                 self.sync_tabs();
-                if self.center == WorkbenchTab::Editor {
+                if self.shows_center(WorkbenchTab::Editor) {
                     self.editor.close_active();
                 }
             }
@@ -21421,20 +21433,64 @@ impl TanacodeApp {
         }
     }
 
+    /// いちばん右の広い所を出しているか。右のパネルと並べられない幅では、後から選んだ方だけを出す。
+    fn center_shown(&self) -> bool {
+        !self.workbench_single
+            || matches!(
+                self.tab,
+                WorkbenchTab::Editor | WorkbenchTab::Terminal | WorkbenchTab::Browser
+            )
+    }
+
+    /// 右のパネルを出しているか（`center_shown` と同じ決まり）。
+    fn side_shown(&self) -> bool {
+        !self.workbench_single || !self.center_shown()
+    }
+
+    /// `tab`（エディタ・ターミナル・ブラウザ）が、いちばん右の広い所に見えているか。
+    fn shows_center(&self, tab: WorkbenchTab) -> bool {
+        self.center == tab && self.center_shown()
+    }
+
     /// 3 列目から右: 縦のアイコンのバー、その右のパネル（エクスプローラー・検索など）、いちばん右の広い所
     /// （エディタ。ターミナルとブラウザもここに開く）。tanacode と同じ並び。エクスプローラーとエディタは、
     /// 選んでいるセッション（チャンネルならチャンネルマスター）の作業フォルダを見ます。
     fn workbench(&mut self, ui: &mut Ui, now: f64) {
         self.sync_tabs();
+        let room = ui.available_width() - ACTIVITY_WIDTH;
+        let side = columns::saved_width(ui, "side_panel", SIDE_WIDTH.0);
+        self.workbench_single = !columns::fits_both(room, side);
         egui::Panel::left("activity_bar")
             .exact_size(ACTIVITY_WIDTH)
             .resizable(false)
             .frame(Frame::new().fill(theme::BG_CHROME))
             .show(ui, |ui| self.activity_bar(ui));
+        if self.side_shown() {
+            // 並べられないときは、右のパネルを残りの幅いっぱいに出す（その幅は覚えさせない）。
+            let (min, max) = if self.workbench_single {
+                (room, room)
+            } else {
+                (
+                    SIDE_WIDTH.1,
+                    SIDE_WIDTH.2.min(room - tokens::COL_CENTER_MIN),
+                )
+            };
+            columns::keep_saved(ui, "side_panel", self.workbench_single, |ui| {
+                self.side_panel(ui, (min, max));
+            });
+        }
+        if self.center_shown() {
+            self.center_panel(ui, now);
+        }
+    }
+
+    /// 縦のバーの右のパネル（エクスプローラー・検索など）。`range` は幅の最小と最大。
+    fn side_panel(&mut self, ui: &mut Ui, range: (f32, f32)) {
         egui::Panel::left("side_panel")
             .default_size(SIDE_WIDTH.0)
-            .min_size(SIDE_WIDTH.1)
-            .max_size(SIDE_WIDTH.2)
+            .min_size(range.0)
+            .max_size(range.1)
+            .resizable(!self.workbench_single)
             .frame(Frame::new().fill(theme::BG_CHROME))
             .show(ui, |ui| {
                 let area = ui.max_rect();
@@ -21469,6 +21525,10 @@ impl TanacodeApp {
                 });
                 self.focus_pane_in(ui, FocusPane::Side, area);
             });
+    }
+
+    /// いちばん右の広い所（エディタ・ターミナル・ブラウザ）。
+    fn center_panel(&mut self, ui: &mut Ui, now: f64) {
         let fill = match self.center_view() {
             CenterView::Terminal | CenterView::Browser => theme::BG_CHROME,
             CenterView::Editor => theme::BG_PANEL,
@@ -21530,6 +21590,9 @@ impl TanacodeApp {
         let l = self.l.clone();
         // 隣の列との線は、列のパネル（egui の区切り線）が 1 本ずつ引く。ここで重ねて引かない。
         ui.spacing_mut().item_spacing.y = 0.0;
+        // ボタンになるのは、エディタのほかのタブ。低いウィンドウでは詰めて、下の項目を切らない。
+        let height =
+            list::activity_button_height(ui.available_height(), self.workbench_tabs().len() - 1);
         ui.add_space(tokens::SP_8);
         let mut chosen = None;
         // サイドに開く項目は右の辺の線、中央に開く項目（ブラウザ・ターミナル）は内側の面で選択を見せる。
@@ -21542,15 +21605,26 @@ impl TanacodeApp {
                     list::ActivityKind::Side
                 };
                 let on = match kind {
-                    list::ActivityKind::Center => app.center == *tab,
-                    list::ActivityKind::Side => app.side == *tab,
+                    list::ActivityKind::Center => app.shows_center(*tab),
+                    list::ActivityKind::Side => app.side == *tab && app.side_shown(),
                 };
                 // ターミナルは ⌘J で開け閉めできるので、その印をツールチップに出す。
                 let keys = (*tab == WorkbenchTab::Terminal)
                     .then(|| crate::shortcuts::label(crate::shortcuts::Shortcut::ToggleTerminal));
-                if list::activity_button(ui, *icon, label, keys.as_deref(), on, kind, *badge) {
+                if list::activity_button(
+                    ui,
+                    *icon,
+                    label,
+                    keys.as_deref(),
+                    (on, height),
+                    kind,
+                    *badge,
+                ) {
                     chosen = Some(if kind == list::ActivityKind::Center && on {
                         WorkbenchTab::Editor
+                    } else if on && app.workbench_single {
+                        // 並べられない幅では、出しているパネルをもう一度押すとエディタなどに戻る。
+                        app.center
                     } else {
                         *tab
                     });
@@ -30268,40 +30342,52 @@ impl TanacodeApp {
             .exact_size(STATUSBAR_HEIGHT)
             .frame(chrome(tokens::pad(tokens::SP_16, 0.0)))
             .show(ui, |ui| self.statusbar(ui));
-        egui::Panel::left("agents")
-            .default_size(SESSIONS_WIDTH.0)
-            .min_size(SESSIONS_WIDTH.1)
-            .max_size(SESSIONS_WIDTH.2)
-            .frame(chrome(Margin::ZERO))
-            .show(ui, |ui| {
-                let area = ui.max_rect();
-                self.agents_column(ui, now);
-                // 選んでいる行が畳んだ中などで見えなければ、列の最初の部品へ。
-                self.focus_pane_in(ui, FocusPane::List, area);
-            });
+        // 収まらないときだけ縮める（`columns`）。
+        let sessions = columns::saved_width(ui, "agents", SESSIONS_WIDTH.0);
+        let chat = columns::saved_width(ui, "chat", CHAT_WIDTH.0);
+        let sessions_max = columns::sessions_max(ui.available_width(), sessions, chat);
+        columns::keep_saved(ui, "agents", sessions > sessions_max, |ui| {
+            egui::Panel::left("agents")
+                .default_size(SESSIONS_WIDTH.0)
+                .min_size(SESSIONS_WIDTH.1)
+                .max_size(sessions_max)
+                .frame(chrome(Margin::ZERO))
+                .show(ui, |ui| {
+                    let area = ui.max_rect();
+                    self.agents_column(ui, now);
+                    // 選んでいる行が畳んだ中などで見えなければ、列の最初の部品へ。
+                    self.focus_pane_in(ui, FocusPane::List, area);
+                });
+        });
         // 左の一覧で相手を替えたフレームから効くよう、一覧のあと、会話の列の前に見る。
         self.drop_selection_on_switch(ui);
-        // 会話の列は既定 520・最小 480・最大 1600。スレッドを開いても、この列の幅は変えない
-        // （中央を閉じる動きが入るまで、右の幅を守る）。
-        egui::Panel::left("chat")
-            .default_size(CHAT_WIDTH.0)
-            .min_size(tokens::COL_CHAT_MIN)
-            .max_size(CHAT_WIDTH.1)
-            .frame(Frame::new().fill(theme::BG_PANEL))
-            .show(ui, |ui| {
-                // スレッドはチャンネルの一部なので、会話の列の中を分けて、その右側に開く。
-                // 幅はスレッドの側だけで決める（`thread_width_range`）。
-                if let Some((index, root)) = self.shown_thread() {
-                    let (thread_min, thread_max) = thread_width_range(ui.available_width());
-                    egui::Panel::right("thread_pane")
-                        .default_size(tokens::COL_THREAD.min(thread_max))
-                        .min_size(thread_min)
-                        .max_size(thread_max)
-                        .frame(Frame::new().fill(theme::BG_PANEL))
-                        .show(ui, |ui| self.thread_view(ui, index, &root, now));
-                }
-                self.center_column(ui, now);
-            });
+        // 会話の列は既定 520・最小 480・最大 1600。スレッドを開いても、この列の幅は変えない。
+        let chat_max = columns::chat_max(ui.available_width());
+        let shrunk = chat > chat_max;
+        columns::keep_saved(ui, "chat", shrunk, |ui| {
+            egui::Panel::left("chat")
+                .default_size(CHAT_WIDTH.0)
+                .min_size(tokens::COL_CHAT_MIN)
+                .max_size(chat_max)
+                .frame(Frame::new().fill(theme::BG_PANEL))
+                .show(ui, |ui| {
+                    // スレッドはチャンネルの一部なので、会話の列の中を分けて、その右側に開く。
+                    // 幅はスレッドの側だけで決める（`thread_width_range`）。
+                    if let Some((index, root)) = self.shown_thread() {
+                        let (thread_min, thread_max) = thread_width_range(ui.available_width());
+                        // 列を縮めた分だけ狭くなったスレッドの幅も、覚えさせない。
+                        columns::keep_saved(ui, "thread_pane", shrunk, |ui| {
+                            egui::Panel::right("thread_pane")
+                                .default_size(tokens::COL_THREAD.min(thread_max))
+                                .min_size(thread_min)
+                                .max_size(thread_max)
+                                .frame(Frame::new().fill(theme::BG_PANEL))
+                                .show(ui, |ui| self.thread_view(ui, index, &root, now));
+                        });
+                    }
+                    self.center_column(ui, now);
+                });
+        });
         egui::CentralPanel::default()
             .frame(Frame::new().fill(theme::BG_PANEL))
             .show(ui, |ui| self.workbench(ui, now));
@@ -31695,7 +31781,7 @@ impl TanacodeApp {
         }
         // ブラウザのタブを見ていない間は、ブラウザのビューを出さない。
         self.sync_tabs();
-        if self.center != WorkbenchTab::Browser {
+        if !self.shows_center(WorkbenchTab::Browser) {
             self.browsers.unwatch(self.rt.handle());
         }
         let focused = ui.input(|input| input.viewport().focused.unwrap_or(true));
@@ -70939,6 +71025,9 @@ mod readme {
 }
 
 #[cfg(test)]
+#[path = "columns_tests.rs"]
+mod columns_tests;
+#[cfg(test)]
 #[path = "perf_bench.rs"]
 mod perf_bench;
 #[cfg(test)]
@@ -70948,6 +71037,10 @@ mod thread_work_tests;
 #[cfg(test)]
 #[path = "app_view_tests.rs"]
 mod view_tests;
+
+/// 列の幅を、画面の外に出ないように決める。
+#[path = "columns.rs"]
+mod columns;
 
 /// 会話の部品（Card・AwaitCard・ToolCard・Post・EventRow・AgentTurn）。
 #[path = "conversation.rs"]

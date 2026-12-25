@@ -2,7 +2,9 @@
 
 use super::inline::{harmless_python, stays_local};
 use super::options::{Options, short};
-use super::tables::{self, Site, changes_programs, runner_effect, site, task_effect};
+use super::tables::{
+    self, Effect, Site, Words, changes_programs, runner_effect, site, task_effect,
+};
 use super::{Checker, ITEM, JOB, Role, State, Stream, fetched_files, known};
 use crate::command_places::Spot;
 use crate::delegation::{CommandRisk, RiskyCommand};
@@ -292,10 +294,16 @@ impl Checker<'_> {
             "npm" | "pnpm" | "yarn" => self.packages(state, name, args, stdin),
             "npx" | "bunx" | "uvx" | "pipx" => self.run_package(state, args, stdin),
             "uv" | "poetry" | "bundle" | "pipenv" | "rye" => self.project_tool(state, args, stdin),
-            "pip" | "pip3" => self.listed(state, args, PIP),
-            "brew" => self.listed(state, args, BREW),
-            "docker" | "podman" => self.listed(state, args, DOCKER),
-            "rustup" => self.listed(state, args, &["show", "which"]),
+            "pip" | "pip3" => self.listed(state, (name, args), PIP),
+            "brew" => self.listed(state, (name, args), BREW),
+            "docker" | "podman" | "nerdctl" | "kubectl" if runs_inside(name, args) => {
+                // コンテナの中で動くコマンドも調べる。
+                self.ask_judge(CommandRisk::Unknown);
+                self.outside_args(state, args);
+                self.scan(state, args, true);
+            }
+            "docker" | "podman" => self.listed(state, (name, args), DOCKER),
+            "rustup" => self.listed(state, (name, args), &["show", "which"]),
             "cargo" => self.cargo(state, args),
             "go" => self.go(state, args),
             "gh" => self.github(state, args),
@@ -327,13 +335,27 @@ impl Checker<'_> {
         }
     }
 
-    /// 最初の引数が `reading` のどれかなら安全。
-    fn listed(&mut self, state: &State, args: &[String], reading: &[&str]) {
-        if !args
+    /// 最初のサブコマンドが `reading` のどれかなら安全。
+    fn listed(&mut self, state: &State, (name, args): (&str, &[String]), reading: &[&str]) {
+        let words = Words::of(name, args);
+        // `brew --prefix` のように、オプションの形の物もある。
+        let first = args.first().map(String::as_str);
+        if !(words
+            .sure()
             .first()
-            .is_some_and(|arg| reading.contains(&arg.as_str()))
+            .is_some_and(|word| reading.contains(word))
+            || first.is_some_and(|arg| reading.contains(&arg)))
         {
             self.unknown(state, args);
+        }
+    }
+
+    /// 名前から分かるタスクの働き。
+    fn effect(&mut self, effect: Option<Effect>) {
+        match effect {
+            Some(Effect::Human(kind)) => self.ask_human(kind),
+            Some(Effect::Judge) => self.ask_judge(CommandRisk::Unknown),
+            None => {}
         }
     }
 
@@ -566,12 +588,12 @@ impl Checker<'_> {
                 if changes_programs(variable, Some(value), true) {
                     self.ask_judge(CommandRisk::Environment);
                 }
-            } else if let Some(kind) = runner_effect(arg) {
-                self.ask_human(kind);
             } else if arg == "install" && ["make", "gmake", "ninja", "just", "task"].contains(&name)
             {
                 // 作業フォルダの外に入れることが多い。
                 self.ask_judge(INSTALL);
+            } else {
+                self.effect(runner_effect(arg));
             }
         }
     }
@@ -662,9 +684,12 @@ impl Checker<'_> {
         if let Some(kind) = task_effect(name) {
             self.ask_human(kind);
         }
-        let effect = if runner { runner_effect } else { task_effect };
-        if let Some(kind) = tasks.filter_map(|task| effect(task)).next() {
-            self.ask_human(kind);
+        for task in tasks {
+            self.effect(if runner {
+                runner_effect(task)
+            } else {
+                task_effect(task).map(Effect::Human)
+            });
         }
         self.outside_args(state, args);
         self.tail(state, args);
@@ -874,16 +899,10 @@ impl Checker<'_> {
             .collect();
         let runs = usize::from(matches!(plain.first(), Some(&("run" | "run-script"))));
         if let Some((task, rest)) = all.get(runs..).and_then(<[String]>::split_first) {
-            if runs == 1
-                && let Some(kind) = runner_effect(task)
-            {
-                self.ask_human(kind);
-            }
             if runs == 1 || name != "npm" {
+                self.effect(runner_effect(task));
                 self.irreversible(task, rest);
-                if let Some(kind) = tables::argument_effect(task, rest) {
-                    self.ask_human(kind);
-                }
+                self.effect(tables::argument_effect(task, rest));
             }
         }
         match plain.as_slice() {
@@ -1118,11 +1137,8 @@ impl Checker<'_> {
     }
 
     fn github(&mut self, state: &State, args: &[String]) {
-        let plain: Vec<&str> = args
-            .iter()
-            .filter(|arg| !arg.starts_with('-'))
-            .map(String::as_str)
-            .collect();
+        let words = Words::of("gh", args);
+        let plain = words.sure();
         let reading = match plain.as_slice() {
             [
                 "pr" | "issue" | "run" | "workflow" | "repo" | "release" | "label" | "gist"
@@ -1146,7 +1162,7 @@ impl Checker<'_> {
         match plain.as_slice() {
             _ if reading => {}
             // 共有のブランチに取り込む。
-            ["pr", "merge", ..] => {
+            _ if words.has(&["pr", "merge"]) => {
                 self.ask_judge(CommandRisk::Known(RiskyCommand::GitPush));
             }
             ["issue", "delete" | "transfer", ..] => self.ask_judge(NETWORK),
@@ -1469,6 +1485,13 @@ const WGET: Options = Options {
     ],
     ..short("qSncN", "OPTtU")
 };
+
+/// コンテナの中でコマンドを動かすか（`docker exec`・`docker compose run`・`kubectl exec`）。
+fn runs_inside(name: &str, args: &[String]) -> bool {
+    let words = Words::of(name, args);
+    let mut leading = words.sure().into_iter().take(2);
+    leading.any(|word| word == "exec" || (word == "run" && name != "kubectl"))
+}
 
 /// URL の相手の名前。
 fn host_of(url: &str) -> Option<String> {

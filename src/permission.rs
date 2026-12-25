@@ -393,15 +393,71 @@ pub(crate) enum Decision {
     Ask,
 }
 
-/// AI の判定が断った操作の控え。人の新しい依頼が来たら数え直します。
+/// AI の判定が断った操作の控え。依頼ごとに 1 つ作ります（`AgentEnv::refusals`。子エージェントは同じ物を使う）。判定できずに
+/// 断った分は数えません。
 #[derive(Default)]
-struct Refused {
-    /// 今の依頼。
-    request: String,
-    /// 操作と断った回数。
-    details: Vec<(PermissionDetail, usize)>,
-    /// 通さないまま断り続けた回数（操作が違っても数える）。
+pub(crate) struct Refusals {
+    details: Vec<Refusal>,
+    /// 判定が通さないまま断り続けた回数（操作が違っても数える）。
     in_a_row: usize,
+}
+
+/// 断った操作。
+struct Refusal {
+    detail: PermissionDetail,
+    count: usize,
+    /// 断った後にほかの操作が通った。理由が解けたかもしれないので、もう 1 回だけ判定に聞く。
+    reopened: bool,
+}
+
+impl Refusals {
+    /// 同じ操作を断りすぎて、もう判定に聞かないか。
+    pub(crate) fn stops(&self, detail: &PermissionDetail) -> bool {
+        self.details.iter().any(|refusal| {
+            refusal.detail == *detail && refusal.count >= MAX_SAME_REFUSALS && !refusal.reopened
+        })
+    }
+
+    /// AI の判定が断ったことを数え、断り続けているか（繰り返さずに終えるよう伝えるか）を返します。
+    pub(crate) fn refused(&mut self, detail: &PermissionDetail) -> bool {
+        self.in_a_row += 1;
+        let known = self
+            .details
+            .iter_mut()
+            .find(|refusal| refusal.detail == *detail);
+        let count = match known {
+            Some(refusal) => {
+                refusal.count += 1;
+                refusal.reopened = false;
+                refusal.count
+            }
+            None => {
+                if self.details.len() >= MAX_REFUSED {
+                    self.details.remove(0);
+                }
+                self.details.push(Refusal {
+                    detail: detail.clone(),
+                    count: 1,
+                    reopened: false,
+                });
+                1
+            }
+        };
+        count >= MAX_SAME_REFUSALS || self.in_a_row >= MAX_REFUSALS_IN_A_ROW
+    }
+
+    /// 操作 `detail` が通った（誰が通したかによらない）。
+    pub(crate) fn passed(&mut self, detail: &PermissionDetail) {
+        self.details.retain(|refusal| refusal.detail != *detail);
+        for refusal in &mut self.details {
+            refusal.reopened = true;
+        }
+    }
+
+    /// 判定が許したので、続けて断った数を数え直します。
+    pub(crate) fn allowed(&mut self) {
+        self.in_a_row = 0;
+    }
 }
 
 /// 同じ操作をこの回数だけ断ったら、判定に聞かずに断る。
@@ -570,8 +626,6 @@ impl Remembered {
 pub(crate) struct PermissionEngine {
     /// このセッションで「今後は聞かない」とした物。
     session: std::collections::BTreeSet<Remembered>,
-    /// AI の判定が続けて断った操作。
-    refused: Refused,
     /// 設定で「常に許可」にしたツール（`tool_id` の形）。セッションによらず通します。
     standing: std::collections::BTreeSet<String>,
     /// 確認で許された、1 回だけ使える許可（中身と、許した時刻）。
@@ -847,51 +901,6 @@ impl PermissionEngine {
         self.session.iter().any(|item| item.covers(detail))
     }
 
-    /// 依頼 `request` の間に同じ操作を断りすぎて、もう判定に聞かないか。
-    pub(crate) fn refused_enough(&self, request: &str, detail: &PermissionDetail) -> bool {
-        self.refused.request == request
-            && self
-                .refused
-                .details
-                .iter()
-                .any(|(known, count)| known == detail && *count >= MAX_SAME_REFUSALS)
-    }
-
-    /// AI の判定が断ったことを数え、断り続けているか（繰り返さずに終えるよう伝えるか）を返します。
-    pub(crate) fn note_refused(&mut self, request: &str, detail: &PermissionDetail) -> bool {
-        if self.refused.request != request {
-            self.refused = Refused {
-                request: request.to_owned(),
-                ..Refused::default()
-            };
-        }
-        let refused = &mut self.refused;
-        refused.in_a_row += 1;
-        let same = match refused
-            .details
-            .iter_mut()
-            .find(|(known, _)| known == detail)
-        {
-            Some((_, count)) => {
-                *count += 1;
-                *count
-            }
-            None => {
-                if refused.details.len() >= MAX_REFUSED {
-                    refused.details.remove(0);
-                }
-                refused.details.push((detail.clone(), 1));
-                1
-            }
-        };
-        same >= MAX_SAME_REFUSALS || refused.in_a_row >= MAX_REFUSALS_IN_A_ROW
-    }
-
-    /// AI の判定が通したので、続けて断った数を数え直します。
-    pub(crate) fn note_passed(&mut self) {
-        self.refused.in_a_row = 0;
-    }
-
     /// 判定が必要だったコマンドの種類が、どれもこのセッションで許した物か。
     pub(crate) fn allows_kinds(&self, kinds: &std::collections::BTreeSet<String>) -> bool {
         !kinds.is_empty()
@@ -941,25 +950,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 断り続けた操作は判定に聞くのをやめ_新しい依頼で数え直す() {
-        let mut engine = PermissionEngine::new();
+    fn 断り続けた操作は判定に聞くのをやめ_ほかの操作が通れば_1_回だけ聞き直す() {
+        let mut refusals = Refusals::default();
         let detail = command("docker build .");
         for _ in 0..2 {
-            assert!(!engine.note_refused("依頼", &detail));
-            assert!(!engine.refused_enough("依頼", &detail));
+            assert!(!refusals.refused(&detail));
+            assert!(!refusals.stops(&detail));
         }
-        assert!(engine.note_refused("依頼", &detail));
-        assert!(engine.refused_enough("依頼", &detail));
-        assert!(!engine.refused_enough("依頼", &command("docker build x")));
-        assert!(!engine.refused_enough("次の依頼", &detail));
-        // 操作が違っても続けて断れば伝える。1 つでも通れば数え直す。
-        assert!(!engine.note_refused("次の依頼", &detail));
-        for at in 0..4 {
-            assert!(!engine.note_refused("次の依頼", &command(&format!("x {at}"))));
+        assert!(refusals.refused(&detail));
+        assert!(refusals.stops(&detail));
+        assert!(!refusals.stops(&command("docker build x")));
+        // コミットなどで理由が解けたかもしれない。
+        refusals.passed(&command("git commit -m x"));
+        assert!(!refusals.stops(&detail));
+        assert!(refusals.refused(&detail));
+        assert!(refusals.stops(&detail));
+        // 通った操作は数え直す。
+        refusals.passed(&detail);
+        assert!(!refusals.refused(&detail));
+    }
+
+    #[test]
+    fn 操作が違っても続けて断れば伝え_許したら数え直す() {
+        let mut refusals = Refusals::default();
+        for at in 0..5 {
+            assert!(!refusals.refused(&command(&format!("x {at}"))));
         }
-        assert!(engine.note_refused("次の依頼", &command("y")));
-        engine.note_passed();
-        assert!(!engine.note_refused("次の依頼", &command("z")));
+        // 安全な操作が通っただけでは数え直さない。
+        refusals.passed(&command("ls"));
+        assert!(refusals.refused(&command("y")));
+        refusals.allowed();
+        assert!(!refusals.refused(&command("z")));
     }
 
     fn command(text: &str) -> PermissionDetail {

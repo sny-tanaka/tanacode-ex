@@ -757,6 +757,8 @@ pub(crate) struct AgentEnv {
     pub request: String,
     /// `request` を誰が書いたか（判定への文に書く）。
     pub request_from: crate::judge::TaskSource,
+    /// この依頼の間に、AI の判定が断った操作。
+    pub refusals: Arc<std::sync::Mutex<crate::permission::Refusals>>,
     /// 人が書いた物だけを集めた物（`request` が人の文でないとき、判定に別に見せる）。
     pub user_words: crate::judge::UserWords,
     /// 裏で動かすコマンドと、その持ち主のエージェント。
@@ -802,6 +804,12 @@ pub(crate) struct AgentEnv {
 }
 
 impl AgentEnv {
+    fn refusals(&self) -> std::sync::MutexGuard<'_, crate::permission::Refusals> {
+        self.refusals
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// 子エージェント（委譲・ワークフローの子）が動く場所。スキルの許しは、エージェントごと・そのターンだけなので、
     /// 子には親の許しを渡さず、子の許しも親に返さない（空の許しから始める）。
     pub(crate) fn for_child(&self) -> Self {
@@ -5810,6 +5818,8 @@ impl crate::lsp::StartGate for LspGate<'_> {
 enum AutoStep {
     /// 通す（明らかに安全か、判定が許した）。
     Proceed,
+    /// CLI の判定に任せた。
+    Left,
     /// 判定が断った（誰が断ったかと理由をモデルに返す）。
     Refuse(Refuser, String),
     /// 人の確認に出す（取り消せない操作か、判定できず取り消せないかもしれない操作）。
@@ -5906,7 +5916,7 @@ async fn auto_step(
         && let Ok(left) = CLI_JUDGES.try_with(Clone::clone)
     {
         left.mark();
-        return AutoStep::Proceed;
+        return AutoStep::Left;
     }
     if detail.too_long() {
         return AutoStep::Refuse(Refuser::TooLong, String::new());
@@ -6300,6 +6310,9 @@ async fn authorize_checked_for(
     if decided.is_ok() && env.boundary.stopped() {
         return Err(stopped());
     }
+    if let (Ok(()), Some(detail)) = (&decided, detail) {
+        env.refusals().passed(detail);
+    }
     decided
 }
 
@@ -6361,26 +6374,25 @@ async fn authorize_inner(
         }
     }
     let judged = matches!(route, crate::delegation::Route::AskMaster(_));
-    let engine = || {
-        env.permissions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    };
     // 同じ操作を何度も断ったら判定にも聞かない（人にも出さない）。
-    if judged && engine().refused_enough(&env.request, detail) {
+    if judged && env.refusals().stops(detail) {
         return Err(ToolResult::error(STOP_REPEATING).into());
     }
     // 安全の表で通るか、判定（チャンネルマスターか判定役）が答えれば、人には出さない。
     let master_note = match auto_step(env, detail, route, origin).await {
         AutoStep::Proceed => {
             if judged {
-                engine().note_passed();
+                env.refusals().allowed();
             }
             return Ok(());
         }
+        // 通るかはまだ決まっていないので、続けて断った数は変えない。
+        AutoStep::Left => return Ok(()),
         AutoStep::Refuse(by, reason) => {
             let mut text = by.refusal(&reason);
-            if engine().note_refused(&env.request, detail) {
+            // 判定できずに断った分は、次に判定できれば通るかもしれないので数えない。
+            let judged = matches!(by, Refuser::Master | Refuser::Judge);
+            if judged && env.refusals().refused(detail) {
                 text.push('\n');
                 text.push_str(STOP_REPEATING);
             }
@@ -6403,7 +6415,7 @@ async fn authorize_inner(
 }
 
 /// 断り続けたときにモデルに返す文。
-const STOP_REPEATING: &str = "この操作は何度も許可されていません（実行していません）。同じ目的の操作を繰り返さないでください。別の方法で進めるか、できた所までで作業を終えて、できなかったことと理由を報告してください。";
+const STOP_REPEATING: &str = "この操作は何度も許可されていません（実行していません）。同じ目的の操作を繰り返さないでください。別の方法で進めるか、できた所までで作業を終えて、できなかったことと理由を報告してください。先に必要な作業（コミットなど）を済ませた場合は、もう一度だけ試せます。";
 
 /// 確認のカードを人に出し、答えを待ちます（`authorize_inner` が使う）。
 /// `skill_call` は、このカードを出したスキルの呼び出し（許されたら、画面がその呼び出しに 1 回だけの許しを結ぶ）。
@@ -7416,6 +7428,7 @@ mod tests {
             channel: None,
             request: String::new(),
             request_from: Default::default(),
+            refusals: Default::default(),
             user_words: Default::default(),
             background: None,
             compact: None,
@@ -7826,6 +7839,7 @@ mod tests {
             channel: None,
             request: String::new(),
             request_from: Default::default(),
+            refusals: Default::default(),
             user_words: Default::default(),
             background: None,
             compact: None,
@@ -13714,6 +13728,117 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         assert_eq!(judge.asked(), 0);
     }
 
+    /// git のリポジトリの中の、判定役が答える 1 対 1 のエージェント。
+    fn judged_repo(
+        judge: &Arc<crate::judge::tests::FakeJudge>,
+    ) -> (
+        AgentEnv,
+        std::thread::JoinHandle<Vec<Seen>>,
+        tempfile::TempDir,
+    ) {
+        let (env, ui, workspace) = judged_env(judge);
+        crate::worktree::tests::init_repo(workspace.path());
+        (env, ui, workspace)
+    }
+
+    #[tokio::test]
+    async fn 判定できずに断った分は数えず_判定役が戻れば通る() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let works = Arc::new(AtomicBool::new(false));
+        let state = works.clone();
+        let judge = crate::judge::tests::FakeJudge::with(move || {
+            if state.load(Ordering::SeqCst) {
+                Ok(JUDGE_ALLOW.to_owned())
+            } else {
+                Err(crate::judge::OneShotError::Failed(anyhow::anyhow!(
+                    "時間切れ"
+                )))
+            }
+        });
+        let (env, ui, _workspace) = judged_repo(&judge);
+        let reset = command_detail("git reset --hard");
+        for _ in 0..8 {
+            let refused = authorize(&env, "solo", None, Some(&reset)).await;
+            let content = refused.unwrap_err().content;
+            assert!(content.contains("判定を完了できず"), "{content}");
+            assert!(!content.contains(STOP_REPEATING), "{content}");
+        }
+        works.store(true, Ordering::SeqCst);
+        assert!(authorize(&env, "solo", None, Some(&reset)).await.is_ok());
+        drop(env);
+        assert_eq!(ui.join().unwrap(), []);
+    }
+
+    #[tokio::test]
+    async fn 断り続けた操作もコミットした後なら_1_回だけ判定に聞き直す() {
+        let judge = crate::judge::tests::FakeJudge::answering(JUDGE_DENY);
+        let (env, ui, _workspace) = judged_repo(&judge);
+        let reset = command_detail("git reset --hard");
+        for _ in 0..5 {
+            let refused = authorize(&env, "solo", None, Some(&reset)).await;
+            assert!(refused.is_err());
+        }
+        assert_eq!(judge.asked(), 3);
+        let commit = command_detail("git commit -qam x");
+        assert!(authorize(&env, "solo", None, Some(&commit)).await.is_ok());
+        let again = authorize(&env, "solo", None, Some(&reset)).await;
+        assert!(again.unwrap_err().content.contains("force push は断る"));
+        assert_eq!(judge.asked(), 4);
+        let last = authorize(&env, "solo", None, Some(&reset)).await;
+        assert_eq!(last.unwrap_err().content, STOP_REPEATING);
+        assert_eq!(judge.asked(), 4);
+        drop(env);
+        assert_eq!(ui.join().unwrap(), []);
+    }
+
+    #[tokio::test]
+    async fn cli_に任せただけでは_続けて断った数を数え直さない() {
+        let judge = crate::judge::tests::FakeJudge::answering(JUDGE_DENY);
+        let (env, ui, _workspace) = judged_repo(&judge);
+        for at in 0..6 {
+            let detail = command_detail(&format!("frobnicate {at}"));
+            let refused = authorize(&env, "solo", None, Some(&detail)).await;
+            let content = refused.unwrap_err().content;
+            assert_eq!(content.contains(STOP_REPEATING), at == 5, "{content}");
+            let left = LeftToCli::default();
+            let other = command_detail(&format!("other {at}"));
+            let asking = authorize(&env, "solo", None, Some(&other));
+            let passed = with_cli_judge(Judging::MayLeave(left.clone()), asking).await;
+            assert!(passed.is_ok() && left.is_left());
+        }
+        drop(env);
+        assert_eq!(ui.join().unwrap(), []);
+    }
+
+    /// 時刻を止めて動かすので、本当には待たない。
+    #[tokio::test(start_paused = true)]
+    async fn マスターと判定役の待ち時間は合わせて_3_分に収まる() {
+        struct Silent;
+        impl crate::judge::JudgeAsk for Silent {
+            fn ask<'a>(&'a self, _system: &'a str, _user: &'a str) -> crate::judge::Asking<'a> {
+                Box::pin(std::future::pending())
+            }
+        }
+        let limit = crate::master_ask::ASK_TIMEOUT;
+        let (mut env, rx, desk, _workspace) = member_env();
+        env.master_answers.as_mut().unwrap().timeout = limit;
+        env.judge = crate::judge::JudgeSeat {
+            asker: Some(Arc::new(Silent)),
+            timeout: crate::judge::JUDGE_TIMEOUT,
+        };
+        let ui = fake_master_ui(rx, desk, FakeMaster::Silent);
+        let started = tokio::time::Instant::now();
+        let detail = command_detail("ffmpeg -i a b");
+        assert!(authorize(&env, "alice", None, Some(&detail)).await.is_ok());
+        let took = started.elapsed();
+        assert!(
+            took <= limit + std::time::Duration::from_secs(5),
+            "{took:?}"
+        );
+        drop(env);
+        ui.join().unwrap();
+    }
+
     #[tokio::test]
     async fn 判定が何度断っても人に回さず_理由をエージェントに返す() {
         let judge = crate::judge::tests::FakeJudge::answering(JUDGE_DENY);
@@ -14905,6 +15030,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             channel: None,
             request: String::new(),
             request_from: Default::default(),
+            refusals: Default::default(),
             user_words: Default::default(),
             background: None,
             compact: None,
@@ -15470,6 +15596,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"見まし�
             channel: None,
             request: String::new(),
             request_from: Default::default(),
+            refusals: Default::default(),
             user_words: Default::default(),
             background: None,
             compact: None,
@@ -15983,6 +16110,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"見まし�
             channel: None,
             request: String::new(),
             request_from: Default::default(),
+            refusals: Default::default(),
             user_words: Default::default(),
             background: None,
             compact: None,
@@ -20203,6 +20331,7 @@ sleep 30
             channel: None,
             request: String::new(),
             request_from: Default::default(),
+            refusals: Default::default(),
             user_words: Default::default(),
             background: None,
             compact: None,

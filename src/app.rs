@@ -16293,6 +16293,7 @@ impl TanacodeApp {
             request: truncate_chars(title_from, 4_000),
             // 依頼を始めるとき（`start_run`）に決める。
             request_from: TaskSource::default(),
+            refusals: Default::default(),
             user_words: Default::default(),
             // ターミナルはチャンネルの持ち物なので、同じチャンネルのターミナルを読み書きできる。
             terminals: Some((self.terminals.clone(), terminal_owner)),
@@ -42602,6 +42603,32 @@ mod tests {
             assert_eq!(has(&detail), carried, "{grants:?}");
             assert!(has(&command), "{grants:?}");
         }
+    }
+
+    #[test]
+    fn 断り続けた操作の数は_同じ文の依頼でも依頼ごとに数え直す() {
+        let dir = workspace();
+        let mut app = empty_app(true, dir.path());
+        app.invite_new_agent(0, None, None);
+        let detail = PermissionDetail::Command {
+            command: "frobnicate".to_owned(),
+            timeout_secs: 120,
+            background: false,
+        };
+        let launch = |app: &mut TanacodeApp| {
+            let (folder, connection, model) = app.launch_connection(1).unwrap();
+            let (mut env, _) = app.launch_env(1, folder, &connection, model, None, "続けて");
+            env.request = "続けて".to_owned();
+            env
+        };
+        let first = launch(&mut app);
+        for _ in 0..3 {
+            first.refusals.lock().unwrap().refused(&detail);
+        }
+        // 子エージェントは同じ依頼の中なので引き継ぐ。
+        assert!(first.for_child().refusals.lock().unwrap().stops(&detail));
+        let second = launch(&mut app);
+        assert!(!second.refusals.lock().unwrap().stops(&detail));
     }
 
     #[test]

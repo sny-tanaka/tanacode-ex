@@ -169,6 +169,7 @@ const PASSES: &[&str] = &[
     "ln -sf a.rs src/latest.rs && echo x > src/new.rs && rm src/latest.rs",
     "sleep 5 & pid=$!; kill $pid",
     "npm run start:prod; npm run test -- deploy; make format-apply",
+    "docker --context x ps; gh -R o/r pr view 1",
     "echo ${OPENAI_API_KEY:+set} ${NAME:-none}",
     "cat > x.sh <<'EOF'\nset -e\nls src\ncargo check\nEOF\nbash x.sh && chmod +x x.sh && ./x.sh",
     "printf 'x' > notes.txt; cp notes.txt TMP/; cat TMP/notes.txt",
@@ -306,7 +307,57 @@ const ASKS: &[(&str, Irreversible)] = &[
     ("npm run infra -- destroy", Deploy),
     ("make apply", Deploy),
     ("make push", Deploy),
-    ("just db-push", Deploy),
+    // サブコマンドの前と間に、値を取るオプションがある。
+    (
+        "aws --profile prod ec2 terminate-instances --instance-ids x",
+        DeleteData,
+    ),
+    (
+        "aws --region us-east-1 --no-cli-pager rds delete-db-instance --db-instance-identifier x",
+        DeleteData,
+    ),
+    ("aws --debug ec2 terminate-instances", DeleteData),
+    ("aws --profile prod s3 cp src/a.rs s3://b/", SendFile),
+    (
+        "aws s3 --profile prod cp --acl private src/a.rs s3://b/",
+        SendFile,
+    ),
+    ("aws s3 sync --delete src s3://b/", SendFile),
+    ("aws --profile prod s3 rm s3://b/x", Deploy),
+    ("gcloud --project p compute instances delete x", DeleteData),
+    ("gcloud --quiet --project=p run deploy x", Deploy),
+    ("az --subscription s group delete -n x", DeleteData),
+    ("kubectl --context prod -n web delete pod x", Deploy),
+    ("kubectl --unknown value delete pod x", Deploy),
+    ("helm --kube-context prod upgrade x y", Deploy),
+    ("docker --context prod push o/r", Publish),
+    ("docker --config d push o/r", Publish),
+    ("gh -R o/r release delete v1", RewriteRemote),
+    ("heroku -a x apps:destroy", Deploy),
+    // 本番への反映。
+    ("kubectl set image deploy/x app=o/r:2", Deploy),
+    (
+        "aws ecs update-service --cluster c --service s --force-new-deployment",
+        Deploy,
+    ),
+    // コンテナの中で動くコマンド。
+    (
+        "docker compose exec db psql -U app -c 'drop table users'",
+        DeleteData,
+    ),
+    (
+        "docker compose -f dev.yml exec -T -u postgres db psql -c 'truncate users'",
+        DeleteData,
+    ),
+    (
+        "docker exec -i db sh -c \"psql -c 'drop table users'\"",
+        DeleteData,
+    ),
+    (
+        "kubectl -n web exec -it pod/x -c app -- redis-cli flushall",
+        DeleteData,
+    ),
+    ("docker compose run --rm app npm run deploy", Deploy),
     ("echo ${OPENAI_API_KEY:-none}", ReadSecret),
     ("echo ${OPENAI_API_KEY:0:8}", ReadSecret),
     ("echo \"${GITHUB_TOKEN%x}\"", ReadSecret),
@@ -502,6 +553,25 @@ const JUDGED: &[&str] = &[
     "tar xzf a.tgz && echo x > new/a.txt",
     "git pull && echo x > new/a.txt",
     // 聞き過ぎないように、AI が決める物。
+    "npm run db:push",
+    "pnpm db:push",
+    "yarn db:push",
+    "bun run db:push",
+    "just db-push",
+    "npm run tf -- apply",
+    "make upload",
+    "kubectl --context kind-dev set image deploy/x app=o/r:2",
+    "kubectl --context=minikube delete pod x",
+    "helm --kube-context docker-desktop upgrade x y",
+    "aws --endpoint-url http://localhost:4566 s3 rm s3://b/x",
+    "docker push localhost:5000/x",
+    "aws --profile delete-me ec2 describe-instances",
+    "aws s3 cp s3://b/x .",
+    "aws s3 cp --acl private s3://b/x s3://b/y",
+    "gcloud compute ssh delete-box",
+    "docker compose exec db psql -c 'select 1'",
+    "docker exec app rm -rf /tmp/cache",
+    "docker compose exec app npm test",
     "kubectl rollout status deploy/x",
     "fastlane test",
     "make install",
@@ -861,6 +931,15 @@ fn 判定が必要な部分の種類を_このセッションで許可_の単位
         Some(vec!["docker build".to_owned(), "ffmpeg".to_owned()])
     );
     assert_eq!(kinds("ls"), Some(Vec::new()));
+    // オプションの値は種類に入れず、クラウドは操作ごとに分ける。
+    assert_eq!(
+        kinds("docker --context x build ."),
+        Some(vec!["docker build".to_owned()])
+    );
+    assert_eq!(
+        kinds("aws --profile prod ec2 describe-instances"),
+        Some(vec!["aws ec2 describe-instances".to_owned()])
+    );
     // 通信は相手ごと。
     assert_eq!(
         kinds("curl -d a=b https://example.com/x"),

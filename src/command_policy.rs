@@ -1249,25 +1249,15 @@ impl<'a> Checker<'a> {
             "--dry-run=client",
             "--dry-run=server",
         ];
-        let plain: Vec<String> = args
-            .iter()
-            .filter(|arg| !arg.starts_with('-') || *arg == "--export-secret-keys")
-            .take(40)
-            .map(|arg| arg.to_lowercase())
-            .collect();
-        let has = |sub: &[&str]| {
-            plain
-                .windows(sub.len())
-                .any(|found| found.iter().zip(sub).all(|(a, b)| a == b))
-        };
+        let words = tables::Words::of(name, args);
         // `kubectl rollout status` は様子を見るだけ。
-        let looks =
-            name == "kubectl" && (has(&["rollout", "status"]) || has(&["rollout", "history"]));
+        let looks = name == "kubectl"
+            && (words.has(&["rollout", "status"]) || words.has(&["rollout", "history"]));
         let hit = tables::IRREVERSIBLE
             .iter()
-            .find(|(program, sub, _)| *program == name && (sub.is_empty() || has(sub)))
+            .find(|(program, sub, _)| *program == name && (sub.is_empty() || words.has(sub)))
             .map(|(_, _, kind)| *kind)
-            .or_else(|| tables::deletes_cloud(name, &plain).then_some(Irreversible::DeleteData))
+            .or_else(|| tables::deletes_cloud(name, &words).then_some(Irreversible::DeleteData))
             .or_else(|| {
                 // `docker buildx build --push`。
                 (["docker", "podman", "nerdctl", "buildah"].contains(&name)
@@ -1277,53 +1267,51 @@ impl<'a> Checker<'a> {
                 .then_some(Irreversible::Publish)
             })
             .or_else(|| {
-                (name == "fastlane" && !tables::harmless_lane(&plain))
+                (name == "fastlane" && !tables::harmless_lane(&words))
                     .then_some(Irreversible::Deploy)
             })
+            .or_else(|| {
+                (name == "aws" && tables::sends_to_s3(&words)).then_some(Irreversible::SendFile)
+            })
+            .or_else(|| {
+                // 引数なしの `vercel` は反映する。
+                (name == "vercel"
+                    && (words.sure().is_empty() || args.iter().any(|arg| arg == "--prod")))
+                .then_some(Irreversible::Deploy)
+            })
             .filter(|_| !looks);
-        if let Some(kind) = hit {
-            if args.iter().any(|arg| REHEARSALS.contains(&arg.as_str())) {
-                self.ask_judge(CommandRisk::Unknown);
-            } else {
-                self.ask_human(kind);
-            }
-        }
-        // この Mac のファイルを S3 へ写す。
-        if name == "aws"
-            && let [service, "cp" | "mv" | "sync", paths @ ..] = plain
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .as_slice()
-            && *service == "s3"
-            && paths.first().is_some_and(|path| !path.starts_with("s3://"))
-            && paths.iter().any(|path| path.starts_with("s3://"))
-        {
-            self.ask_human(Irreversible::SendFile);
-        }
-        // `gh release -R o/r delete v1` のように、間に値付きのオプションが入る。
-        if name == "gh"
-            && let Some(at) = args
-                .iter()
-                .position(|arg| ["-R", "--repo"].contains(&arg.as_str()))
-            && at + 1 < args.len()
-        {
-            let mut rest = args.to_vec();
-            rest.drain(at..at + 2);
-            self.irreversible(name, &rest);
-        }
-        // 引数なしの `vercel` は反映する。
-        if name == "vercel" && (plain.is_empty() || args.iter().any(|arg| arg == "--prod")) {
-            self.ask_human(Irreversible::Deploy);
+        let Some(kind) = hit else {
+            return;
+        };
+        let rehearses = args.iter().any(|arg| REHEARSALS.contains(&arg.as_str()));
+        if rehearses || (kind != Irreversible::ReadSecret && tables::targets_local(name, args)) {
+            self.ask_judge(CommandRisk::Unknown);
+        } else {
+            self.ask_human(kind);
         }
     }
 
     /// 知らないコマンドの引数が別のコマンドになっているとき、その取り消せない操作を見る（`run.sh cargo publish` など）。
     fn tail(&mut self, state: &State, args: &[String]) {
-        for at in 0..args.len().min(8) {
+        self.scan(state, args, false);
+    }
+
+    /// [`Self::tail`] の中身。`contained` なら、コンテナの中で動くコマンド（`docker compose exec db psql …`）。中のファイルは
+    /// この Mac の物ではないので、データの削除・反映・公開などだけを見る。
+    fn scan(&mut self, state: &State, args: &[String], contained: bool) {
+        let limit = if contained { 16 } else { 8 };
+        for at in 0..args.len().min(limit) {
+            if self.is_over() {
+                return self.unreadable();
+            }
             let lower = args[at].to_lowercase();
             let name = lower.rsplit('/').next().unwrap_or_default();
-            if !tables::COMMAND_STARTS.contains(&name) {
+            let starts = if contained {
+                tables::may_be_irreversible(name)
+            } else {
+                tables::COMMAND_STARTS.contains(&name)
+            };
+            if !starts {
                 continue;
             }
             let mut inner = Checker::new(self.around);
@@ -1337,8 +1325,20 @@ impl<'a> Checker<'a> {
             inner.command(&mut state.clone(), &words, &Stream::data());
             self.parts = inner.parts;
             self.paths = inner.paths;
-            if let Some(kind) = inner.human {
+            let reaches = |kind: &Irreversible| {
+                use Irreversible::{DeleteData, Deploy, Payment, Publish, RewriteRemote};
+                !contained
+                    || matches!(
+                        kind,
+                        DeleteData | Deploy | Payment | Publish | RewriteRemote
+                    )
+            };
+            if let Some(kind) = inner.human.filter(reaches) {
                 self.ask_human(kind);
+            }
+            // コンテナの名前がコマンドの名前と同じこともあるので、後ろも見る。
+            if contained {
+                continue;
             }
             return;
         }

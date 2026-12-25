@@ -255,13 +255,14 @@ fn rule_covers(rule: &str, tool: &str) -> bool {
     }
 }
 
-/// フォルダ `folder` の `settings.local.json` が、git で管理していない本人の物か。確かめられなければ偽（リポジトリの物と
-/// みなす）。
+/// フォルダ `folder` の `settings.local.json` が、git で管理していない本人の物か。git が「管理していないファイル」として
+/// このパスだけを挙げたときに限り真で、ほかはどれも偽です（リポジトリの物とみなす）。管理している物・サブモジュールや別の
+/// リポジトリの中の物・git で確かめられない物は、挙がらないか別の形で挙がります。
 ///
-/// - 途中がシンボリックリンクなら、リンクかその先をリポジトリが決めているかもしれないので偽。
-/// - macOS のファイルシステムは大文字と小文字を区別しないので、違う書き方で管理しているファイルも同じ物とみなす。
+/// 途中がシンボリックリンクなら、git の挙げるパスと CLI の読むファイルが違うので偽にします。大文字と小文字だけが違う名前は
+/// 同じ物として比べます（macOS のファイルシステムは区別しない）。
 fn is_personal(folder: &Path) -> bool {
-    let found = || {
+    let confirmed = || {
         let folder = std::fs::canonicalize(folder).ok()?;
         let path = folder.join(LOCAL_SETTINGS);
         let real = std::fs::canonicalize(&path).ok()?;
@@ -276,9 +277,13 @@ fn is_personal(folder: &Path) -> bool {
         // 濁点などの文字は、git とファイルシステムで表し方が違うことがある。
         let inside = inside.to_str().filter(|path| path.is_ascii())?;
         let spec = format!(":(top,icase,literal){inside}");
-        crate::git::read(top, &["ls-files", "-z", "--", &spec]).ok()
+        let args = ["ls-files", "-z", "-t", "--cached", "--others", "--", &spec];
+        let listed = crate::git::read(top, &args).ok()?;
+        // 管理していないファイルは `? パス` の形で出る。
+        let only = listed.strip_suffix('\0')?.strip_prefix("? ")?;
+        Some(only.eq_ignore_ascii_case(inside))
     };
-    found().is_some_and(|listed| listed.is_empty())
+    confirmed() == Some(true)
 }
 
 /// この接続と作業フォルダで、フックが来ないままツールが動いたことがあるか。
@@ -983,6 +988,26 @@ mod tests {
         ] {
             assert_eq!(rule_covers(rule, tool), want, "{rule} {tool}");
         }
+    }
+
+    /// `.claude` がサブモジュールか別のリポジトリなら、親の git は中のファイルを挙げない。
+    #[test]
+    fn 別のリポジトリの中の_local_は本人の物とみなさない() {
+        let rules = r#"{"permissions":{"allow":["Bash(curl:*)"]}}"#;
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join(".claude");
+        std::fs::create_dir(&claude).unwrap();
+        crate::worktree::tests::init_repo(dir.path());
+        std::fs::write(claude.join("settings.local.json"), rules).unwrap();
+        assert!(!repository_allows(dir.path(), "Bash"));
+        // 中に別のリポジトリがある。
+        crate::worktree::tests::init_repo(&claude);
+        assert!(repository_allows(dir.path(), "Bash"));
+        // サブモジュールとして管理している。中の `.git` が無くても同じ。
+        crate::git::user(dir.path(), &["add", "-f", ".claude"], None).unwrap();
+        assert!(repository_allows(dir.path(), "Bash"));
+        std::fs::remove_dir_all(claude.join(".git")).unwrap();
+        assert!(repository_allows(dir.path(), "Bash"));
     }
 
     /// リンクの先と、大文字と小文字の違う名前で管理しているファイルを、本人の物と間違えない。

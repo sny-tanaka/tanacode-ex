@@ -12,6 +12,7 @@ use crate::status_ui::{Banner, BannerAction, BannerMark};
 use crate::{
     dialog::{Confirm, ConfirmChoice},
     icons::{ButtonTone, DialogButton, Icon, IconSize, text_button},
+    prose::ProseUi,
     review::{self, ReviewComment},
     theme, tokens,
     widgets::Segment,
@@ -454,6 +455,14 @@ impl Editor {
         self.tabs.get(self.active).map(|tab| tab.path.as_path())
     }
 
+    /// 選んでいる画像のタブが ⌘＋ と ⌘− を使うか。
+    pub(crate) fn image_takes_zoom(&self, ctx: &egui::Context) -> bool {
+        matches!(
+            self.tabs.get(self.active).map(|tab| &tab.body),
+            Some(Body::Image(image)) if image_view::takes_zoom(ctx, image)
+        )
+    }
+
     /// ステータスバーに出す、選んでいるファイルの行数。
     pub(crate) fn active_line_count(&self) -> Option<usize> {
         match &self.tabs.get(self.active)?.body {
@@ -706,7 +715,7 @@ impl Editor {
                         text: String::new(),
                     }
                     .place();
-                    ui.label(
+                    ui.prose(
                         RichText::new(texts.comment_title.replace("{place}", &place))
                             .small()
                             .color(theme::TEXT_SECONDARY),
@@ -1017,7 +1026,7 @@ fn breadcrumb(ui: &mut Ui, parts: &[String]) {
 
 fn notice(ui: &mut Ui, text: &str) {
     ui.centered_and_justified(|ui| {
-        ui.label(RichText::new(text).color(theme::TEXT_SECONDARY));
+        ui.prose(RichText::new(text).color(theme::TEXT_SECONDARY));
     });
 }
 
@@ -1419,7 +1428,7 @@ fn svg_preview(
                             ui.add(egui::Image::new((texture.id(), size)));
                         }
                         _ => {
-                            ui.label(
+                            ui.prose(
                                 egui::RichText::new(&texts.svg_invalid)
                                     .color(theme::TEXT_SECONDARY),
                             );

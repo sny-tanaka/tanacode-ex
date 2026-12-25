@@ -39291,6 +39291,31 @@ mod tests {
     }
 
     #[test]
+    fn 最小のウィンドウで下書きが長くても_カードのボタンと送信のボタンが見える() {
+        let (mut app, _answered, _dir) = sample_app(false);
+        app.agent_mut().input = (1..=10).map(|n| format!("{n}\n")).collect();
+        let key = ComposerKey::Agent(app.agent().key.clone());
+        let paste = "FAIL src/tax.test.ts\n".repeat(20);
+        app.pastes.insert(key, vec![paste; 3]);
+        let mut harness = harness_sized(app, egui::vec2(1100.0, 600.0));
+        harness.run_steps(8);
+        let text = |key: &str| harness.state().l.t(key);
+        let bottom = |label: String| harness.get_by_label(&label).rect().bottom();
+        // 入力欄の道具の段（送信のボタンと添付のボタン）は、ステータスバーより上にある。
+        let tools = bottom(text("attach_button"));
+        assert!(tools <= 600.0 - STATUSBAR_HEIGHT - tokens::SP_16, "{tools}");
+        // カードのボタンは、入力欄（いちばん上は貼り付けのチップ）より上にある。
+        let chips = harness
+            .get_all_by_label(&text("paste_chip_remove"))
+            .map(|node| node.rect().top())
+            .fold(f32::INFINITY, f32::min);
+        for key in ["allow", "deny"] {
+            let button = bottom(text(key));
+            assert!(button < chips - tokens::SP_8, "{key}: {button} {chips}");
+        }
+    }
+
+    #[test]
     fn 表示の倍率はキーとメニューで変わり_ステータスバーから戻せる() {
         use crate::shortcuts::Shortcut;
         let (app, _answered, _dir) = sample_app(false);

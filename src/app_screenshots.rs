@@ -4721,10 +4721,25 @@ fn screenshots_attached_files() {
 #[test]
 #[ignore]
 fn screenshots_paste_chips() {
-    shoot_with("04c-agent-composer-paste", |app, root| {
+    let short = "このテストの失敗を直して。ログを貼ります".to_owned();
+    // 長い下書き。低いウィンドウ（`SHOTS_HEIGHT=600`）でも、確認のカードのボタンと送信のボタンが見える。
+    let long = (1..=10)
+        .map(|n| format!("{n}. 失敗したテストを直す"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for (name, draft) in [
+        ("04c-agent-composer-paste", short),
+        ("04ca-agent-composer-long-draft", long),
+    ] {
+        shoot_paste_chips(name, draft);
+    }
+}
+
+fn shoot_paste_chips(name: &str, draft: String) {
+    shoot_with(name, |app, root| {
         let coder = coder_conversation(app);
         app.agents[coder].busy = false;
-        app.agents[coder].input = "このテストの失敗を直して。ログを貼ります".to_owned();
+        app.agents[coder].input = draft;
         let key = ComposerKey::Agent(app.agents[coder].key.clone());
         app.attachments.insert(
             key.clone(),

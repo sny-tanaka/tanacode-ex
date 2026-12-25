@@ -249,8 +249,21 @@ impl Composer<'_> {
                     })
                     .desired_rows(self.place.min_rows())
                     .desired_width(ui.available_width());
-                let response =
-                    prose::with_line_spacing(ui, tokens::TextRole::Chat, |ui| ui.add(edit));
+                // 下書きが長いときは欄の中でスクロールさせ、上に積んだカードと下の道具を押し出さない。
+                let above = ui.cursor().top() - ui.max_rect().top() + tokens::SP_8;
+                let room = ui
+                    .data(|data| data.get_temp::<f32>(room_id(input_id)))
+                    .map_or(f32::INFINITY, |room| room - above - TOOLBAR_HEIGHT);
+                let limit = draft_height(room, self.place.min_rows());
+                let response = egui::ScrollArea::vertical()
+                    .id_salt(input_id.with("draft"))
+                    .max_height(limit)
+                    .min_scrolled_height(limit)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        prose::with_line_spacing(ui, tokens::TextRole::Chat, |ui| ui.add(edit))
+                    })
+                    .inner;
                 hold_suggestion_keys(ui, input_id, keys.open);
                 if response.has_focus() {
                     remember_focus(ui.ctx(), input_id);
@@ -836,6 +849,7 @@ pub(super) fn forget_thumbnails<'a>(
 ///
 /// `column` は会話と入力欄で分け合う高さ、`input_id` は下に続く入力欄の ID です。低いウィンドウで入力欄が下に
 /// はみ出さないよう、入力欄の高さ（前のフレームで描いた高さ）を引いた残りも上限にします。
+/// 積んだ物の高さを引いた残りは、入力欄が使ってよい高さとして渡します（長い下書きは欄の中でスクロールする）。
 pub(super) fn tray<R>(
     ui: &mut Ui,
     id: impl egui::AsIdSalt,
@@ -847,9 +861,8 @@ pub(super) fn tray<R>(
         .data(|data| data.get_temp(height_id(input_id)))
         .unwrap_or(0.0);
     let room = column - input_frame().total_margin().sum().y - input - tokens::SP_8;
-    let limit = (ui.ctx().content_rect().height() * TRAY_MAX_SHARE)
-        .min(room)
-        .max(TRAY_MIN);
+    let share = ui.ctx().content_rect().height() * TRAY_MAX_SHARE;
+    let limit = share.min(room).max(TRAY_MIN);
     let output = egui::ScrollArea::vertical()
         .id_salt(id)
         // 下の枠の中では使える高さが前のフレームの高さになるので、溢れたときは上限まで取らせて切れないようにする。
@@ -860,15 +873,30 @@ pub(super) fn tray<R>(
             ui.spacing_mut().item_spacing.y = tokens::SP_8;
             add(ui)
         });
-    if output.content_size.y > 0.0 {
+    let mut stacked = output.content_size.y.min(share);
+    if stacked > 0.0 {
         ui.add_space(tokens::SP_8);
+        stacked += tokens::SP_8;
     }
+    let left = column - input_frame().total_margin().sum().y - stacked;
+    ui.data_mut(|data| data.insert_temp(room_id(input_id), left));
     output.inner
 }
 
 /// 入力欄の高さを覚える所の ID（`tray` が次のフレームで引く）。
 fn height_id(input_id: egui::Id) -> egui::Id {
     input_id.with("height")
+}
+
+/// 入力欄が使ってよい高さを渡す所の ID（`tray` が書き、同じフレームの入力欄が読む）。
+fn room_id(input_id: egui::Id) -> egui::Id {
+    input_id.with("room")
+}
+
+/// 下書きを見せる高さの上限。`room` に収まる行数ぶんで、最小の行数は必ず見せます。
+fn draft_height(room: f32, min_rows: usize) -> f32 {
+    let line = tokens::TextRole::Chat.line_height();
+    (room / line).floor().max(min_rows as f32) * line
 }
 
 /// やることのトレイの見出しで、リストの名前に使ってよい幅の割合（数といまのカードを押し出さないため）。

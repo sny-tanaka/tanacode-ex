@@ -175,20 +175,20 @@ impl TanacodeApp {
         request.place_quotes(&prompt, quotes);
         Order {
             request,
-            added: crate::judge::Added::of(&delivery.parts),
+            added: self.added_of(delivery),
             text: delivery.text.clone(),
         }
     }
 
     /// 渡した依頼が届いた。順番待ちから外し、会話のその位置に出します（1 回の保存で行う）。
     fn steer_arrived(&mut self, index: usize) {
-        let agent = &mut self.agents[index];
-        let Some(Handing { delivery, .. }) = agent.handing.take() else {
+        let Some(Handing { delivery, .. }) = self.agents[index].handing.take() else {
             return;
         };
-        let added = crate::judge::Added::of(&delivery.parts);
-        agent.user_words.add(added.clone());
-        agent.work_words.words.add(added);
+        let added = self.added_of(&delivery);
+        let agent = &mut self.agents[index];
+        self.works.add(&agent.work, added.clone());
+        agent.user_words.add(added);
         let typed = delivery.typed().map(|typed| typed.id.clone());
         let quote = entry_quote::of_delivery(&delivery);
         let at = (delivery.channel, delivery.post);

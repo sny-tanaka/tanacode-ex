@@ -198,10 +198,12 @@ pub(crate) struct Message {
     pub quote: Option<PostQuote>,
 }
 
-/// 作業のきっかけの投稿。確認と質問のカードを出すスレッドを決めます。
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// 作業と、そのきっかけの投稿。確認と質問のカードを出すスレッドと、再開が続ける作業を決めます。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Origin {
-    /// チャンネルの ID と投稿の ID。
+    /// 作業の ID（`work_words::Work`）。
+    pub work: String,
+    /// チャンネルの ID と投稿の ID。会話で始めた作業なら、どちらも空。
     pub post: (String, String),
     /// まとめて始めた、メンションの無い投稿の ID。
     pub bundle: Vec<String>,
@@ -209,7 +211,13 @@ pub(crate) struct Origin {
 
 impl Origin {
     fn encode(&self) -> String {
-        json!({ "channel": self.post.0, "post": self.post.1, "bundle": self.bundle }).to_string()
+        json!({
+            "work": self.work,
+            "channel": self.post.0,
+            "post": self.post.1,
+            "bundle": self.bundle,
+        })
+        .to_string()
     }
 
     /// 読めなければ `None`（きっかけの投稿が無い作業として扱う）。
@@ -217,6 +225,7 @@ impl Origin {
         let value: Value = serde_json::from_str(text).ok()?;
         let id = |value: &Value| value.as_str().map(str::to_owned);
         Some(Self {
+            work: id(&value["work"]).unwrap_or_default(),
             post: (id(&value["channel"])?, id(&value["post"])?),
             bundle: crate::store::list(&value["bundle"], id),
         })

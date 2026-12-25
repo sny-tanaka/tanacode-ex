@@ -1,22 +1,26 @@
 //! 今の作業の元になった人の文と、依頼を渡したあとに届いた人の文。取り消せない操作を頼まれたかの判定
 //! （`judge::asked_by_user`）に見せます。
 //!
-//! - 根拠にする文（[`Work::words`]）は、今の作業を始めた依頼と、その作業の途中で届いた依頼だけです。ほかのエージェントの
-//!   投稿で始まった作業は、投稿の ID から元の依頼をたどります（[`PostedWords`]）。
+//! - 作業には ID が 1 つあり、元の依頼と見始める番号を [`Works`] が ID ごとに持ちます。質問・確認のカードと再開の予約は
+//!   その ID を覚え、答えや再開はその作業だけを続けます。間に別の作業が始まっても混ざりません。
+//! - 根拠にする文（[`Work::words`]）は、作業を始めた依頼と、その作業の途中で届いた依頼だけです。ほかのエージェントの投稿で
+//!   始まった作業は、投稿の ID から元の依頼をたどります。
 //! - 依頼が通ってきた会話とスレッドに、そのあと届いた人の文は、取り消し・禁止・条件の追加としてだけ使います
 //!   （`UserWords::later`）。人の文は届いた順に [`HumanLog`] へ置き、確認のたびに読みます。
 //!
 //! どれも保存しません。開き直したあとは「たどれない」になり、取り消せない操作は人に聞きます。
 
-use crate::judge::{Added, AddedNow, MAX_ADDED, Task, UserText, UserWords};
+use crate::judge::{AddedNow, Task, TextPart, UserText, UserWords};
 use crate::question::Answer;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-/// 覚えておくエージェントの投稿の数の上限（古い物から忘れる）。
-const MAX_POSTED: usize = 200;
+/// 覚えておく作業・エージェントの投稿・カードの数の上限（それぞれ、古い物から忘れる）。
+const MAX_KEPT: usize = 500;
 /// 覚えておく人の文の数の上限（古い物から忘れる）。
 const MAX_SAID: usize = 1_000;
+/// 判定に見せる、依頼のあとに届いた文の合計の長さの上限。超えたら人に聞く。
+const MAX_LATER_CHARS: usize = 24_000;
 
 /// 人の文が届いた場所。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,15 +36,64 @@ pub(crate) enum Place {
 /// 人の文。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Said {
-    Text(Added),
+    /// 依頼か投稿。長すぎるか届いていなくて、見せられなければ `None`。
+    Text(Option<String>),
     Answers(Vec<Answer>),
     /// 確認を断った（操作と理由）。
     Denied(String),
+    /// 前の投稿を書き直した（今の文）。
+    Edited(String),
 }
 
 impl Said {
-    pub(crate) fn text(user: &UserText) -> Self {
-        Self::Text(Added::of(user))
+    /// 許可の根拠にはしないので、貼り付けた文も見せます。人の文か分けられなければ、届いた文 `raw` をそのまま見せます。
+    pub(crate) fn text(user: &UserText, raw: &str) -> Self {
+        let text = match user {
+            UserText::Unknown => raw.trim().to_owned(),
+            UserText::Parts(parts) => {
+                let shown: Vec<String> = parts
+                    .iter()
+                    .map(|part| match part {
+                        TextPart::Own(text) => text.clone(),
+                        TextPart::Pasted(text) => format!("[pasted text: {text}]"),
+                        TextPart::Quote(_) => "[quoted text]".to_owned(),
+                    })
+                    .collect();
+                let shown = shown.join("\n").trim().to_owned();
+                if shown.is_empty() {
+                    "[no text]".to_owned()
+                } else {
+                    shown
+                }
+            }
+        };
+        let fits = !text.is_empty() && text.chars().count() <= MAX_LATER_CHARS;
+        Self::Text(fits.then_some(text))
+    }
+
+    /// 判定に見せる文。見せられなければ `None`。
+    fn shown(&self) -> Option<String> {
+        Some(match self {
+            Self::Text(text) => text.clone()?,
+            Self::Answers(answers) => {
+                let shown: Vec<String> = answers
+                    .iter()
+                    .map(|answer| {
+                        format!(
+                            "(answer to the agent's question \"{}\") {} {}",
+                            answer.question,
+                            answer.answer,
+                            answer.notes.as_deref().unwrap_or_default()
+                        )
+                    })
+                    .collect();
+                shown.join("\n")
+            }
+            Self::Denied(text) => format!("(the user denied this action) {text}"),
+            Self::Edited(text) => {
+                format!("(the user edited an earlier message; it now reads) {text}")
+            }
+        })
     }
 }
 
@@ -50,6 +103,8 @@ struct Entry {
     id: Option<String>,
     places: Vec<Place>,
     said: Said,
+    /// 人が投稿を削除した。
+    deleted: bool,
 }
 
 #[derive(Default)]
@@ -59,6 +114,15 @@ struct Entries {
     /// これより前の番号の文は忘れた。
     kept_from: u64,
     list: VecDeque<Entry>,
+}
+
+impl Entries {
+    fn find(&mut self, id: &str) -> Option<&mut Entry> {
+        self.list
+            .iter_mut()
+            .rev()
+            .find(|entry| entry.id.as_deref() == Some(id))
+    }
 }
 
 /// 人の文を届いた順に置いた記録。画面が書き、動いている作業が確認のたびに読みます。
@@ -72,7 +136,8 @@ impl HumanLog {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    pub(crate) fn say(&self, id: Option<&str>, places: Vec<Place>, said: Said) {
+    /// 人の文を置き、その番号を返します。
+    pub(crate) fn say(&self, id: Option<&str>, places: Vec<Place>, said: Said) -> u64 {
         let mut entries = self.entries();
         let at = entries.next;
         entries.next += 1;
@@ -81,44 +146,61 @@ impl HumanLog {
             id: id.map(str::to_owned),
             places,
             said,
+            deleted: false,
         });
         if entries.list.len() > MAX_SAID
             && let Some(gone) = entries.list.pop_front()
         {
             entries.kept_from = gone.at + 1;
         }
+        at
     }
 
     /// 人の文 `id` が、`place` にも届いた。
     pub(crate) fn reach(&self, id: &str, place: Place) {
-        let mut entries = self.entries();
-        if let Some(entry) = entries
-            .list
-            .iter_mut()
-            .rev()
-            .find(|entry| entry.id.as_deref() == Some(id))
+        if let Some(entry) = self.entries().find(id)
             && !entry.places.contains(&place)
         {
             entry.places.push(place);
         }
     }
 
+    /// 人が投稿 `id` を書き直した。前の文は根拠のまま残し、今の文は取り消し・条件の追加としてだけ見せます。
+    pub(crate) fn edited(&self, id: &str, text: &str) {
+        let places = self.entries().find(id).map(|entry| entry.places.clone());
+        if let Some(places) = places {
+            self.say(None, places, Said::Edited(text.to_owned()));
+        }
+    }
+
+    /// 人が投稿 `id` を削除した。許可の根拠から外します。
+    pub(crate) fn deleted(&self, id: &str) {
+        if let Some(entry) = self.entries().find(id) {
+            entry.deleted = true;
+        }
+    }
+
+    /// 人の文 `ids` の番号。記録に無い物があれば `None`。
+    pub(crate) fn numbers(&self, ids: &[String]) -> Option<Vec<u64>> {
+        let mut entries = self.entries();
+        ids.iter()
+            .map(|id| entries.find(id).map(|entry| entry.at))
+            .collect()
+    }
+
     fn now(&self) -> u64 {
         self.entries().next
     }
 
-    /// 人の文 `id` のすぐ後ろの番号。記録に無ければ `None`。
-    fn after(&self, id: &str) -> Option<u64> {
+    fn any_deleted(&self, numbers: &[u64]) -> bool {
         self.entries()
             .list
             .iter()
-            .rev()
-            .find(|entry| entry.id.as_deref() == Some(id))
-            .map(|entry| entry.at + 1)
+            .any(|entry| entry.deleted && numbers.contains(&entry.at))
     }
 
-    /// `watch` のどれかの場所に、その番号から後に届いた文（届いた順）。忘れた文があるかもしれなければ `None`。
-    fn since(&self, watch: &[(Place, u64)]) -> Option<Vec<Said>> {
+    /// `watch` のどれかの場所に、その番号から後に届いた文と番号（届いた順）。忘れた文があるかもしれなければ `None`。
+    fn since(&self, watch: &[(Place, u64)]) -> Option<Vec<(u64, Said)>> {
         let entries = self.entries();
         if watch.iter().any(|(_, from)| *from < entries.kept_from) {
             return None;
@@ -131,66 +213,42 @@ impl HumanLog {
                     .iter()
                     .any(|(place, from)| entry.at >= *from && entry.places.contains(place))
             })
-            .map(|entry| entry.said.clone());
+            .map(|entry| (entry.at, entry.said.clone()));
         Some(said.collect())
     }
 }
 
-/// 始める依頼の、[`HumanLog`] での ID と届いたスレッド。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Arrival {
-    pub id: String,
+/// 始める依頼の出どころ。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Starting {
+    /// 依頼の文の、[`HumanLog`] での ID。空なら、始めるときに記録します。
+    pub said: Vec<String>,
+    /// 依頼が届いたスレッド。
     pub threads: Vec<Place>,
+    /// 続ける作業の ID（答えと再開）。
+    pub work: String,
 }
 
-/// 今の作業の元になった人の文と、そのあとの人の文を見る場所。
+/// 1 つの作業の元になった人の文と、そのあとの人の文を見る場所。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Work {
+    pub id: String,
     pub words: UserWords,
+    /// `words` の依頼と回答の、[`HumanLog`] での番号（途中の依頼は `Added::said` が持つ）。
+    said: Vec<u64>,
     /// 依頼が通ってきた場所と、見始める番号。
     watch: Vec<(Place, u64)>,
     /// ほかのエージェントに渡したときの番号。
     handed: Option<u64>,
-    /// 始めた依頼が記録に無く、そのあとの文が分からない（開き直す前に積んだ依頼）。
+    /// そのあとの人の文が分からない（開き直す前に積んだ依頼・答え・再開）。
     lost: bool,
 }
 
 impl Work {
-    /// 始める依頼に合わせます。前の作業の文は残しません。`here` は始めるエージェントの会話。
-    /// 質問への回答と再開は、直前の作業の続きとして引き継ぎます（別の作業が間に入っていれば、呼ぶ側が先に空にする）。
-    pub(crate) fn start(
-        &mut self,
-        task: &Task,
-        here: Place,
-        arrived: Option<Arrival>,
-        log: &HumanLog,
-    ) {
-        let mut from = None;
-        match task {
-            Task::User(user) => {
-                *self = Self::default();
-                self.words.note(task.clone(), "");
-                match &arrived {
-                    Some(arrived) => {
-                        from = log.after(&arrived.id);
-                        self.lost = from.is_none();
-                    }
-                    // すぐ始まった依頼は、ここで記録する（この会話を通った前の依頼の取り消しかもしれない）。
-                    None => log.say(None, vec![here.clone()], Said::text(user)),
-                }
-            }
-            Task::Answers(answers) => self.words.answered(answers.clone()),
-            Task::OtherAgent(work) => {
-                self.clone_from(work);
-                from = self.handed;
-            }
-            Task::Resume => {}
-            Task::OwnNote | Task::App => *self = Self::default(),
-        }
-        let from = from.unwrap_or_else(|| log.now());
-        let threads = arrived.into_iter().flat_map(|arrived| arrived.threads);
-        for place in std::iter::once(here).chain(threads) {
-            self.watch(place, from);
+    fn new() -> Self {
+        Self {
+            id: crate::store::new_id(),
+            ..Self::default()
         }
     }
 
@@ -201,31 +259,160 @@ impl Work {
     }
 }
 
-/// エージェントの投稿の ID と、その投稿を書いた作業。投稿で頼まれた作業から、人の依頼へたどるのに使います。
-#[derive(Default)]
-pub(crate) struct PostedWords(VecDeque<(String, Work)>);
+/// ID と中身の組を、新しい順に [`MAX_KEPT`] 件まで覚えます。
+struct Kept<T>(VecDeque<(String, T)>);
 
-impl PostedWords {
-    /// `work` の作業が、スレッド `place` に投稿 `post` を書いた。
-    pub(crate) fn note(&mut self, post: &str, work: &Work, place: Place, log: &HumanLog) {
-        if work.words == UserWords::default() {
-            return;
-        }
-        let mut work = work.clone();
-        let now = log.now();
-        work.handed = Some(now);
-        work.watch(place, now);
-        self.0.push_back((post.to_owned(), work));
-        let extra = self.0.len().saturating_sub(MAX_POSTED);
+impl<T> Default for Kept<T> {
+    fn default() -> Self {
+        Self(VecDeque::new())
+    }
+}
+
+impl<T> Kept<T> {
+    fn put(&mut self, id: &str, value: T) {
+        self.0.retain(|(kept, _)| kept != id);
+        self.0.push_back((id.to_owned(), value));
+        let extra = self.0.len().saturating_sub(MAX_KEPT);
         self.0.drain(..extra);
     }
 
-    pub(crate) fn of(&self, post: &str) -> Work {
-        self.0
-            .iter()
-            .find(|(id, _)| id == post)
-            .map(|(_, work)| work.clone())
-            .unwrap_or_default()
+    fn get(&self, id: &str) -> Option<&T> {
+        let (_, value) = self.0.iter().find(|(kept, _)| kept == id)?;
+        Some(value)
+    }
+
+    fn get_mut(&mut self, id: &str) -> Option<&mut T> {
+        let (_, value) = self.0.iter_mut().find(|(kept, _)| kept == id)?;
+        Some(value)
+    }
+}
+
+/// 作業の記録。
+#[derive(Default)]
+pub(crate) struct Works {
+    works: Kept<Work>,
+    /// エージェントの投稿の ID と、書いたときの作業。
+    posted: Kept<Work>,
+    /// カードの投稿の ID と、カードを出した作業の ID。
+    cards: Kept<String>,
+    pub log: HumanLog,
+}
+
+impl Works {
+    pub(crate) fn get(&self, id: &str) -> Option<&Work> {
+        self.works.get(id)
+    }
+
+    /// 作業 `id` の途中で人の依頼が届いた。
+    pub(crate) fn add(&mut self, id: &str, added: crate::judge::Added) {
+        if let Some(work) = self.works.get_mut(id) {
+            work.words.add(added);
+        }
+    }
+
+    /// 依頼を始め、その作業を返します。`here` は始めるエージェントの会話、`text` は依頼の文。
+    /// 答えと再開は `starting.work` の作業を続け、ほかは新しい作業になります。
+    pub(crate) fn start(
+        &mut self,
+        task: &Task,
+        here: Place,
+        starting: Starting,
+        text: &str,
+    ) -> Work {
+        let mut from = self.log.now();
+        let mut work = Work::new();
+        match task {
+            Task::User(user) => {
+                work.words.note(task.clone(), "");
+                let said = if starting.said.is_empty() {
+                    // すぐ始まった依頼は、ここで記録する（この会話を通った前の依頼の取り消しかもしれない）。
+                    let said = Said::text(user, text);
+                    Some(vec![self.log.say(None, vec![here.clone()], said)])
+                } else {
+                    self.log.numbers(&starting.said)
+                };
+                work.lost = said.is_none();
+                work.said = said.unwrap_or_default();
+                from = work.said.iter().min().map_or(from, |first| first + 1);
+            }
+            Task::Answers(_) | Task::Resume => match self.works.get(&starting.work) {
+                // 答えは、答えたときに足してある。
+                Some(found) => work = found.clone(),
+                None => {
+                    work.lost = true;
+                    if let Task::Answers(answers) = task {
+                        work.words.answered(answers.clone());
+                    }
+                }
+            },
+            Task::OtherAgent(handed) => {
+                let id = std::mem::take(&mut work.id);
+                work = Work {
+                    id,
+                    ..(**handed).clone()
+                };
+                from = work.handed.unwrap_or(from);
+            }
+            Task::OwnNote | Task::App => {}
+        }
+        for place in std::iter::once(here).chain(starting.threads) {
+            work.watch(place, from);
+        }
+        self.works.put(&work.id, work.clone());
+        work
+    }
+
+    /// 作業 `work` の質問に人が答えた。回答を足した作業の ID を返します。作業を忘れていれば、答えたときに始まった
+    /// 新しい作業にします。
+    pub(crate) fn answered(
+        &mut self,
+        work: &str,
+        places: Vec<Place>,
+        answers: Vec<Answer>,
+    ) -> String {
+        let said = Said::Answers(answers.clone());
+        let at = self.log.say(None, places.clone(), said);
+        let mut work = self.works.get(work).cloned().unwrap_or_else(|| {
+            let mut work = Work::new();
+            for place in places {
+                work.watch(place, at);
+            }
+            work
+        });
+        work.words.answered(answers);
+        work.said.push(at);
+        let id = work.id.clone();
+        self.works.put(&id, work);
+        id
+    }
+
+    /// 作業 `work` が、スレッド `place` に投稿 `post` を書いた。
+    pub(crate) fn posted(&mut self, post: &str, work: &str, place: Place) {
+        let Some(mut work) = self.works.get(work).cloned() else {
+            return;
+        };
+        if work.words == UserWords::default() {
+            return;
+        }
+        let now = self.log.now();
+        work.handed = Some(now);
+        work.watch(place, now);
+        self.posted.put(post, work);
+    }
+
+    /// 投稿 `post` を書いた作業。たどれなければ空。
+    pub(crate) fn writer(&self, post: &str) -> Work {
+        self.posted.get(post).cloned().unwrap_or_default()
+    }
+
+    /// 作業 `work` が、投稿 `post` のカードを出した。
+    pub(crate) fn asked(&mut self, post: &str, work: &str) {
+        self.cards.put(post, work.to_owned());
+    }
+
+    /// 投稿 `post` のカードを出した作業の ID。分からなければ空。
+    pub(crate) fn asker(&self, post: &str) -> String {
+        self.cards.get(post).cloned().unwrap_or_default()
     }
 }
 
@@ -245,38 +432,37 @@ impl LiveWork {
             return words;
         };
         let mut hidden = self.work.lost;
-        for said in said {
-            match said {
-                // この作業に届いた依頼と回答は、根拠の側にもう入っている。
-                Said::Text(added) if words.added.contains(&added) => {}
-                Said::Answers(answers)
-                    if answers.iter().all(|answer| words.answers.contains(answer)) => {}
-                Said::Text(added) => {
-                    hidden |= added.hidden();
-                    words.later.extend(added.own);
-                }
-                Said::Answers(answers) => {
-                    for answer in answers {
-                        let notes = answer.notes.unwrap_or_default();
-                        let text = format!(
-                            "(answer to the agent's question \"{}\") {} {notes}",
-                            answer.question, answer.answer
-                        );
-                        let shown = crate::master_ask::clip(&text);
-                        hidden |= shown != text;
-                        words.later.push(shown);
-                    }
-                }
-                Said::Denied(text) => {
-                    let shown = crate::master_ask::clip(&text);
-                    hidden |= shown != text;
-                    words
-                        .later
-                        .push(format!("(the user denied this action) {shown}"));
-                }
+        // 根拠の側にもう入っている文。
+        let shown: Vec<u64> = words
+            .added
+            .iter()
+            .flat_map(|added| &added.said)
+            .chain(&self.work.said)
+            .copied()
+            .collect();
+        // 削除された依頼は根拠から外す。禁止の文だったかもしれないので、取り消しの側には残す。
+        let gone = |text: &str| format!("(the user deleted this earlier message) {text}");
+        if self.log.any_deleted(&self.work.said) {
+            words
+                .later
+                .extend(words.request.take().map(|text| gone(&text)));
+        }
+        let (deleted, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut words.added)
+            .into_iter()
+            .partition(|added| self.log.any_deleted(&added.said));
+        words.added = kept;
+        for added in deleted {
+            hidden |= added.hidden();
+            words.later.extend(added.own.map(|text| gone(&text)));
+        }
+        for (_, said) in said.iter().filter(|(at, _)| !shown.contains(at)) {
+            match said.shown() {
+                Some(text) => words.later.push(text),
+                None => hidden = true,
             }
         }
-        words.later_hidden = hidden || words.later.len() > MAX_ADDED;
+        let length: usize = words.later.iter().map(|text| text.chars().count()).sum();
+        words.later_hidden = hidden || length > MAX_LATER_CHARS;
         words
     }
 }

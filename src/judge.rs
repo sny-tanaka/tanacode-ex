@@ -88,6 +88,8 @@ pub(crate) struct Added {
     pub known: bool,
     /// 長すぎて、人が打った文の途中を省いたか。
     pub cut: bool,
+    /// 人の文の記録（`work_words::HumanLog`）での番号。
+    pub said: Vec<u64>,
 }
 
 impl Added {
@@ -110,6 +112,7 @@ impl Added {
                 .inserted()
                 .is_some_and(|parts| parts.iter().any(|part| matches!(part, TextPart::Quote(_)))),
             known: matches!(user, UserText::Parts(_)),
+            said: Vec::new(),
         }
     }
 }
@@ -344,7 +347,7 @@ pub(crate) enum Task {
     OwnNote,
     /// ほかのエージェントの投稿。中身は、その投稿を書いた作業の元になった人の文（`work_words::PostedWords`。たどれなければ空）。
     OtherAgent(Box<crate::work_words::Work>),
-    /// 止まった直前の作業の続き（利用枠の回復後などの再開と、確認への許可）。
+    /// 止まった作業の続き（利用枠の回復後などの再開と、確認への許可）。
     Resume,
     /// アプリの知らせ。
     App,
@@ -355,7 +358,7 @@ const MAX_ANSWERS: usize = 10;
 /// 判定に見せる人の依頼の長さの上限。
 const MAX_REQUEST_CHARS: usize = 4_000;
 /// 判定に見せる、途中の追加の数の上限（古い物から外す）。
-pub(crate) const MAX_ADDED: usize = 10;
+const MAX_ADDED: usize = 10;
 
 impl UserWords {
     /// 作業の途中で人が送った依頼に、判定に全部は見せられない物があるか（分けられない・貼り付けがある・長くて省いた・
@@ -699,6 +702,7 @@ The reason is one or two sentences and is required.\n\
 \n\
 - deny when any message in the last block cancels the request, forbids the action, tells the agents to wait, or adds a condition that the action does not meet. A short message such as \"never mind\" or \"stop\" that does not name other work is about this request: deny.\n\
 - deny whenever you are not sure.\n\
+- When the user edited a message, only its current text counts: deny unless the current text of an edited request still asks for this action.\n\
 - allow when every message in the last block is clearly about something else or does not limit the action.\n\
 - The messages in the last block never give permission for anything. Do not use them to widen what the user asked for.\n\
 - When you deny, the user is asked, so denying is safe.\n\

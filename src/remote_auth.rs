@@ -302,6 +302,8 @@ pub(crate) struct AuthState {
     challenge_key: hmac::Key,
     used_challenges: HashMap<String, i64>,
     sessions: HashMap<String, Session>,
+    /// 登録を解除した端末のセッション（Cookie の秘密のハッシュと期限）。その端末に、解除されたことを伝えるために残す。
+    removed: HashMap<[u8; 32], i64>,
     tickets: Vec<Ticket>,
     ticket_failures: HashMap<String, Vec<i64>>,
     login_failures: HashMap<String, (u32, i64)>,
@@ -343,6 +345,7 @@ impl RemoteAuth {
             challenge_key: hmac::Key::new(hmac::HMAC_SHA256, &key),
             used_challenges: HashMap::new(),
             sessions: HashMap::new(),
+            removed: HashMap::new(),
             tickets: Vec::new(),
             ticket_failures: HashMap::new(),
             login_failures: HashMap::new(),
@@ -531,8 +534,24 @@ impl AuthState {
         let _ = self
             .conn
             .execute("DELETE FROM remote_devices WHERE id = ?1", [id]);
+        let now = self.now();
+        self.removed.retain(|_, until| *until > now);
+        self.removed.extend(
+            self.sessions
+                .values()
+                .filter(|session| session.device_id == id)
+                .map(|session| (session.token_hash, session.expires_at)),
+        );
         self.drop_sessions(|session| session.device_id == id);
         self.notify(Notice::DeviceRemoved(stored.device.name));
+    }
+
+    /// Cookie の秘密が、登録を解除した端末のものだったか。
+    pub(crate) fn was_removed(&self, token: &str) -> bool {
+        let hash = sha256(token.as_bytes());
+        self.removed
+            .get(&hash)
+            .is_some_and(|until| *until > self.now())
     }
 
     /// Mac の「切断」。セッションと券を全部捨てる（登録は残す）。

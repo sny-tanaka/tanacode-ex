@@ -647,6 +647,10 @@ pub(crate) struct Notice {
     pub agent: String,
     pub title: String,
     pub body: String,
+    /// 人の回答を待っていることの知らせか。見ているはずの端末に届いていなかったら、あとからその端末へ送ります。
+    pub waits: bool,
+    /// この端末にだけ送る（`None` なら全部の端末）。
+    pub only: Option<String>,
 }
 
 /// 送った返事の HTTP の状態。届かなかった（つながらない・時間切れ）なら `None`。
@@ -733,11 +737,13 @@ pub(crate) async fn deliver(
 ) -> Vec<(String, PushResult)> {
     // 送る端末を選ぶ（その会話を前に出して見ている端末を除く）
     let targets = || -> Vec<(String, Subscription)> {
-        let watching = viewing.devices_on(&notice.agent);
+        let watching = viewing.watching(notice);
         auth.lock()
             .push_subscriptions()
             .into_iter()
-            .filter(|(device, _)| !watching.contains(device))
+            .filter(|(device, _)| {
+                !watching.contains(device) && notice.only.as_ref().is_none_or(|only| only == device)
+            })
             .collect()
     };
     // 送る相手が無ければ、鍵を読まない（キーチェーンに触らない・作らない。tanacode と同じ）
@@ -1269,6 +1275,8 @@ mod tests {
             agent: "a1".to_owned(),
             title: "@claude · 調べもの".to_owned(),
             body: "質問しています".to_owned(),
+            waits: true,
+            only: None,
         }
     }
 
@@ -1351,6 +1359,27 @@ mod tests {
         let results = deliver(&auth, &viewing, &transport, key_loader(&auth), &notice(), 1).await;
         assert_eq!(results.len(), 2);
         viewing.update(1, |seen| seen.panel = false);
+        // 応答が無くなった端末には、その端末にだけ送り直す
+        let missed = viewing
+            .update(1, |seen| {
+                seen.silent = true;
+                seen.missed.take()
+            })
+            .expect("見ているはずの端末への知らせを控える");
+        let again = Notice {
+            only: Some("watching".to_owned()),
+            ..missed.0
+        };
+        let results = deliver(&auth, &viewing, &transport, key_loader(&auth), &again, 1).await;
+        assert_eq!(results, vec![("watching".to_owned(), PushResult::Ok)]);
+        viewing.update(1, |seen| seen.silent = false);
+        // 回答を待っていない知らせは控えない
+        let finished = Notice {
+            waits: false,
+            ..notice()
+        };
+        deliver(&auth, &viewing, &transport, key_loader(&auth), &finished, 1).await;
+        assert_eq!(viewing.update(1, |seen| seen.missed.take()), None);
         // 別の会話の知らせなら、見ている端末にも送る
         let other = Notice {
             agent: "a2".to_owned(),

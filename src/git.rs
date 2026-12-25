@@ -779,7 +779,7 @@ fn show_spec(rev: &str, path: &str) -> Option<String> {
     })
 }
 
-/// 差分の片側。その場所に無いファイルは空です。`Err` はテキストとして読めない（UTF-8 でないか、NUL を含む）ことを表します。
+/// 差分の片側。その場所に無いファイルは `None` です。`Err` は、テキストとして比べられない（NUL を含むか、読めない）ことを表します。
 type Side = Result<Option<String>, NotText>;
 
 struct NotText;
@@ -788,10 +788,11 @@ fn text_side(bytes: Option<Vec<u8>>) -> Side {
     let Some(bytes) = bytes else {
         return Ok(None);
     };
-    match String::from_utf8(bytes) {
-        Ok(text) if !text.contains('\0') => Ok(Some(text)),
-        _ => Err(NotText),
+    if bytes.contains(&0) {
+        return Err(NotText);
     }
+    // UTF-8 でない文書も、読める行（ASCII など）は比べられるように出す
+    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
 }
 
 /// あるコミットかインデックス（`rev` が空）での側。
@@ -803,7 +804,12 @@ fn side_at(cwd: &Path, rev: &str, path: &str) -> Side {
 }
 
 fn worktree_side(cwd: &Path, path: &str) -> Side {
-    text_side(std::fs::read(cwd.join(path)).ok())
+    match std::fs::read(cwd.join(path)) {
+        Ok(bytes) => text_side(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        // 読めないファイルを、削除したように見せない
+        Err(_) => Err(NotText),
+    }
 }
 
 /// 差分の左右。どちらかがテキストとして読めなければ、両方を空にします（片側だけを空にすると、全部を削除したように見える）。
@@ -1070,13 +1076,10 @@ mod tests {
     fn テキストとして読めないファイルの差分は_全部を削除したように見せず_空にする() {
         let dir = repo();
         let cwd = dir.path();
-        let shift_jis: &[u8] = b"\x93\xfa\x96{\n";
         for (name, before, after) in [
             ("data.bin", &b"a\0b\n"[..], &b"a\0c\n"[..]),
-            ("sjis.txt", shift_jis, &b"\x8c\xea\n"[..]),
-            // 片側だけが読めない
-            ("saved.txt", &b"plain\n"[..], shift_jis),
-            ("utf8.txt", shift_jis, &b"plain\n"[..]),
+            // 片側だけがバイナリ
+            ("half.bin", &b"plain\n"[..], &b"a\0c\n"[..]),
         ] {
             std::fs::write(cwd.join(name), before).unwrap();
             sh(cwd, &["add", name]);
@@ -1089,6 +1092,15 @@ mod tests {
             sh(cwd, &["add", name]);
             assert_eq!(diff_sides(cwd, name, true), empty, "{name}");
         }
+        // Shift_JIS の文書は、読めない文字は化けても、ASCII の行の変更を読める
+        std::fs::write(cwd.join("sjis.txt"), b"\x93\xfa\x96{\nfee = 550\n").unwrap();
+        sh(cwd, &["add", "sjis.txt"]);
+        sh(cwd, &["commit", "-q", "-m", "sjis"]);
+        std::fs::write(cwd.join("sjis.txt"), b"\x93\xfa\x96{\nfee = 600\n").unwrap();
+        let (before, after) = diff_sides(cwd, "sjis.txt", false);
+        let patch = crate::diff::unified(&before, &after);
+        assert_eq!((patch.added, patch.removed), (1, 1));
+        assert!(patch.lines.contains(&"+fee = 600".to_owned()));
         // 読めるファイルの追加と削除は、これまでどおり片側が空
         std::fs::write(cwd.join("new.txt"), "x\n").unwrap();
         assert_eq!(diff_sides(cwd, "new.txt", false).1, "x\n");

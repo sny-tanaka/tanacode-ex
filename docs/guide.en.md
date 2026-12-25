@@ -210,7 +210,7 @@ Unsent text is kept on the phone and can be opened from Drafts in the channel li
 
 When you deny a confirmation, you can say why. You can't allow a long command until its full text has loaded; allow it on the Mac if it is too long to show on the phone. You can also answer requests to act in the browser and questions from MCP servers. Signing in to an MCP server, entering keys, and opening a page that a question needs are done on the Mac.
 
-From the top right of a channel, a thread or a conversation with an agent, you can open the terminal, files, changes and browser (what does not fit is under "…"). In a channel you see the terminals open for that channel on the Mac, and you can open, type in and close them.
+From the top right of a channel, a thread or a conversation with an agent, you can open the terminal, files, changes and browser (what does not fit is under "…"). In a channel you see the terminals open for that channel on the Mac, and you can open them, type in them and end them. "End terminal" asks first, and also stops the running processes.
 
 Tap a channel's title to see its members. From Add agents there, choose an agent definition to add an agent to the channel.
 

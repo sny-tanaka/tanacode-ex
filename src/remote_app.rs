@@ -1938,6 +1938,8 @@ fn question_answers(message: &Value) -> Option<Option<Vec<QuestionDraft>>> {
 /// スマホからの頼み。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Command {
+    /// 会話を見ているはずの端末に、回答待ちの知らせが届いていなかった。
+    Missed(crate::remote_push::Notice),
     Send(PhoneRequest),
     Queue(QueueRequest),
     Post(PostRequest),
@@ -2018,6 +2020,15 @@ pub(crate) struct Seen {
     pub panel: bool,
     /// 端末から応答が無く、接続が切れているかもしれないか。見ているとはみなさない。
     pub silent: bool,
+    /// 会話を見ているとみなして送らなかった、回答待ちの知らせと、その時刻。
+    pub missed: Option<(crate::remote_push::Notice, std::time::Instant)>,
+}
+
+impl Seen {
+    /// その会話を前に出して見ているか（会話のファイルなどの画面を出している・応答の無い端末は、見ていない）。
+    fn watches(&self, agent: &str) -> bool {
+        self.visible && !self.panel && !self.silent && self.agent.as_deref() == Some(agent)
+    }
 }
 
 impl Viewing {
@@ -2028,22 +2039,37 @@ impl Viewing {
     }
 
     /// 接続 `connection` の様子を変える。
-    pub(crate) fn update(&self, connection: u64, change: impl FnOnce(&mut Seen)) {
-        change(self.lock().entry(connection).or_default());
+    pub(crate) fn update<T>(&self, connection: u64, change: impl FnOnce(&mut Seen) -> T) -> T {
+        change(self.lock().entry(connection).or_default())
     }
 
     /// 接続が切れた。
-    pub(crate) fn remove(&self, connection: u64) {
-        self.lock().remove(&connection);
+    pub(crate) fn remove(&self, connection: u64) -> Option<Seen> {
+        self.lock().remove(&connection)
     }
 
-    /// その会話を前に出して見ている端末（会話のファイルなどの画面を出している端末は入れない）。
+    /// 知らせ `notice` の会話を前に出して見ている端末。回答待ちの知らせは、本当は届いていなかったときのために控えます。
+    pub(crate) fn watching(
+        &self,
+        notice: &crate::remote_push::Notice,
+    ) -> std::collections::HashSet<String> {
+        self.lock()
+            .values_mut()
+            .filter(|seen| seen.watches(&notice.agent))
+            .map(|seen| {
+                if notice.waits {
+                    seen.missed = Some((notice.clone(), std::time::Instant::now()));
+                }
+                seen.device.clone()
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
     pub(crate) fn devices_on(&self, agent: &str) -> std::collections::HashSet<String> {
         self.lock()
             .values()
-            .filter(|seen| {
-                seen.visible && !seen.panel && !seen.silent && seen.agent.as_deref() == Some(agent)
-            })
+            .filter(|seen| seen.watches(agent))
             .map(|seen| seen.device.clone())
             .collect()
     }

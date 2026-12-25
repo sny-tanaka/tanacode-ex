@@ -27,9 +27,14 @@
 
   async function post(path, body) {
     const res = await fetch(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), credentials: 'same-origin' });
-    if (!res.ok) throw new Error(String(res.status));
+    if (!res.ok) {
+      const { error } = await res.json().catch(() => ({}));
+      throw Object.assign(new Error(String(res.status)), { unregistered: error === 'unregistered' });
+    }
     return res.json();
   }
+  // Mac で登録が解除された端末なら、端末に残した書きかけを消す
+  const forgetIf = (failure) => { if (failure.unregistered) Kept.forget(localStorage); };
 
   function store(mode, act) {
     return new Promise((resolve, reject) => {
@@ -84,6 +89,8 @@
       bindingSignature: await sign(key, begun.challenge),
       name,
     });
+    // 前の登録のときの書きかけは引き継がない
+    Kept.forget(localStorage);
     // 画面を閉じても、開き直したら続きから待てるように残す
     Object.assign(key, { requestId: finished.requestId, number: finished.number, credentialId: b64u(cred.rawId) });
     await store('readwrite', (s) => s.put(key, 'pending'));
@@ -172,6 +179,10 @@
       authenticatorData: b64u(r.authenticatorData),
       signature: b64u(r.signature),
       bindingSignature: await sign(key, begun.challenge),
+    }).catch((failure) => {
+      // ほかの端末のパスキーを選んだだけかもしれないので、この端末のものとわかっているときだけ
+      if (key.credentialId) forgetIf(failure);
+      throw failure;
     });
     return credentialId;
   }
@@ -214,6 +225,8 @@
   $('pair').addEventListener('click', run(pair));
   $('to-pair').addEventListener('click', () => { notice(''); error(''); show('pair'); });
   $('to-login').addEventListener('click', () => { notice(''); error(''); show('login'); });
+  // ログインの画面に移された理由が、登録の解除かもしれない
+  if (Kept.any(localStorage)) post('/api/ticket/begin', {}).catch(forgetIf);
   if (blocked) show('install');
   else {
     showStart().then(async () => {

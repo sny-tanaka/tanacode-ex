@@ -6,22 +6,24 @@
 const Link = (() => {
   const TICK_MS = 5000;
   const QUIET_MS = 50000;
-  // 大きなファイルは 1 つの伝文で届き、届き終わるまでほかの物は届かない
-  const BULK_QUIET_MS = 180000;
-  // 画面が前に出たときは、Mac がすぐ一覧を送り直すので、短く待つ
-  const RESUME_MS = 10000;
-  const BULK = new Set(['read_file', 'download_file', 'pdf_page', 'tool_detail', 'git_diff', 'talk_export', 'code_diagram']);
+  // 大きな伝文は届き終わるまで画面に渡らず、`beat` も後ろに並ぶ。Mac が前もって知らせる大きさ（`bulk`）と、遅い回線の速さ
+  // （1 ミリ秒あたりのバイト数。remote_server.rs の SLOW_BYTES_PER_SEC）から、待つ時間を延ばす
+  const SLOW_BYTES_PER_MS = 8.192;
+  // 画面が前に出たときは、短く待つ（次の `beat` は 20 秒以内に届く）
+  const RESUME_MS = 25000;
 
-  const create = (now) => ({ heardAt: now, tickAt: now });
-  const heard = (link, now) => { link.heardAt = now; };
+  const create = (now) => ({ heardAt: now, tickAt: now, busyUntil: 0 });
+  const heard = (link, now) => { Object.assign(link, { heardAt: now, busyUntil: 0 }); };
+  // 次に届く伝文の大きさがわかった
+  const bulk = (link, now, size) => { link.busyUntil = now + size / SLOW_BYTES_PER_MS; };
   const resumed = (link, now) => { link.heardAt = now - QUIET_MS + RESUME_MS; };
-  // TICK_MS ごとに呼ぶ。kinds: 返事を待っている頼みの種類。切れているとみなすなら真
-  const lost = (link, now, kinds) => {
+  // TICK_MS ごとに呼ぶ。切れているとみなすなら真
+  const lost = (link, now) => {
     // 端末が眠っていた間は、届いた物も処理していない
     if (now - link.tickAt > TICK_MS * 3) resumed(link, now);
     link.tickAt = now;
-    return now - link.heardAt >= (kinds.some((kind) => BULK.has(kind)) ? BULK_QUIET_MS : QUIET_MS);
+    return now - Math.max(link.heardAt, link.busyUntil) >= QUIET_MS;
   };
 
-  return { TICK_MS, create, heard, resumed, lost };
+  return { TICK_MS, create, heard, bulk, resumed, lost };
 })();

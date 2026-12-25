@@ -66,6 +66,7 @@ const ALIVE_CHECK: Duration = Duration::from_secs(10);
 
 const LOGIN_JS: &str = concat!(
     include_str!("../assets/remote/place.js"),
+    include_str!("../assets/remote/kept.js"),
     include_str!("../assets/remote/login.js"),
 );
 /// 前半は日本語の書体の読み込みの決まり（`scripts/phone_fonts.py` が作る）。
@@ -77,6 +78,7 @@ const LOGIN_CSS: &str = concat!(
 /// 決まり、投稿の見せ方の決まり。テストで動かして確かめる）をつなぐ。
 const APP_JS: &str = concat!(
     include_str!("../assets/remote/place.js"),
+    include_str!("../assets/remote/kept.js"),
     include_str!("../assets/remote/answer.js"),
     include_str!("../assets/remote/edits.js"),
     include_str!("../assets/remote/link.js"),
@@ -92,7 +94,7 @@ const APP_CSS: &str = include_str!("../assets/remote/app.css");
 const APP_SERVICE_WORKER: &str = include_str!("../assets/remote/sw.js");
 
 /// スマホの画面の文言の鍵（ロケールの `remote_app_` の後ろ）。画面のスクリプトでも同じ名前で引く。
-const APP_MESSAGE_KEYS: [&str; 273] = [
+const APP_MESSAGE_KEYS: [&str; 274] = [
     "permission_long",
     "permission_loading",
     "permission_missed",
@@ -101,6 +103,7 @@ const APP_MESSAGE_KEYS: [&str; 273] = [
     "permission_unread",
     "error_timeout",
     "file_restored",
+    "file_saved_typing",
     "terminal_end",
     "terminal_end_confirm",
     "scm_running",
@@ -879,7 +882,7 @@ pub(crate) fn start(
         };
         let port = listener.local_addr().map_or(port, |addr| addr.port());
         set(ServerStatus::Listening(port));
-        if let Err(error) = axum::serve(listener, router).await {
+        if let Err(error) = listen(listener, router).await {
             set(ServerStatus::Failed(error.to_string()));
         }
     });
@@ -903,8 +906,7 @@ struct Pulse {
     every: Duration,
     /// この時間なにも届かなければ、その端末は会話を見ていないとみなします（プッシュ通知を送る）。
     silent: Duration,
-    /// この時間なにも届かなければ、接続を切ります。大きな添付は 1 つの伝文で届き、送り終わるまで ping の応答も
-    /// 届かないので、遅い回線でも送り終わる長さにします。
+    /// この時間なにも届かなければ、接続を切ります。
     lost: Duration,
 }
 
@@ -1108,8 +1110,12 @@ fn reply(status: StatusCode, body: Value) -> Response {
     )
 }
 
+/// 登録が解除されている端末への返事。スマホの画面は、端末に残した書きかけを消します（`kept.js`）。
+const UNREGISTERED: &str = "unregistered";
+
 fn refused(refusal: &Refusal) -> Response {
     match refusal {
+        Refusal::UnknownDevice => reply(StatusCode::BAD_REQUEST, json!({ "error": UNREGISTERED })),
         Refusal::Wait(_) => reply(
             StatusCode::TOO_MANY_REQUESTS,
             json!({ "error": "too many requests" }),
@@ -1247,6 +1253,7 @@ async fn app_service_worker(State(shared): State<Arc<Shared>>, headers: HeaderMa
 async fn ws_upgrade(
     State(shared): State<Arc<Shared>>,
     headers: HeaderMap,
+    axum::extract::ConnectInfo(heard): axum::extract::ConnectInfo<Heard>,
     upgrade: WebSocketUpgrade,
 ) -> Response {
     let origin_ok = headers
@@ -1277,7 +1284,7 @@ async fn ws_upgrade(
         .max_frame_size(MAX_MESSAGE)
         .on_upgrade(move |socket| async move {
             let _guard = guard;
-            serve_client(shared, socket, token).await;
+            serve_client(shared, socket, token, heard).await;
         })
 }
 
@@ -1300,30 +1307,247 @@ static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
 /// 接続が見ている会話の控え。接続が終わったら消す。
 struct ViewingGuard {
     viewing: crate::remote_app::Viewing,
+    commands: std::sync::mpsc::Sender<Command>,
     connection: u64,
+    heard: Heard,
 }
 
 impl ViewingGuard {
-    fn start(viewing: crate::remote_app::Viewing, device: String) -> Self {
+    fn start(link: &Link, device: String, heard: Heard) -> Self {
         let connection = NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed);
-        viewing.update(connection, |seen| {
+        link.viewing.update(connection, |seen| {
             seen.device = device;
             seen.visible = true;
         });
         Self {
-            viewing,
+            viewing: link.viewing.clone(),
+            commands: link.commands.clone(),
             connection,
+            heard,
         }
     }
 
     fn update(&self, change: impl FnOnce(&mut crate::remote_app::Seen)) {
         self.viewing.update(self.connection, change);
     }
+
+    /// 応答が無くなった。会話を見ていないとみなす。
+    fn silent(&self) {
+        let missed = self.viewing.update(self.connection, |seen| {
+            seen.silent = true;
+            seen.missed
+                .take()
+                .map(|missed| (seen.device.clone(), missed))
+        });
+        self.tell_missed(missed);
+    }
+
+    /// 伝文か ping の応答が届いた。
+    fn answered(&self) {
+        self.update(|seen| seen.silent = false);
+    }
+
+    /// 見ているとみなして送らなかった回答待ちの知らせのあとに、スマホから何も届いていなければ、画面にも届いていない。
+    /// Mac の画面に渡し、まだ待っていればプッシュ通知を送らせる。
+    fn tell_missed(
+        &self,
+        missed: Option<(String, (crate::remote_push::Notice, std::time::Instant))>,
+    ) {
+        if let Some((device, (notice, at))) = missed
+            && at > self.heard.at()
+        {
+            let _ = self
+                .commands
+                .send(Command::Missed(crate::remote_push::Notice {
+                    only: Some(device),
+                    ..notice
+                }));
+            crate::wake::wake();
+        }
+    }
 }
 
 impl Drop for ViewingGuard {
     fn drop(&mut self) {
-        self.viewing.remove(self.connection);
+        let missed = self
+            .viewing
+            .remove(self.connection)
+            .and_then(|seen| seen.missed.map(|missed| (seen.device, missed)));
+        self.tell_missed(missed);
+    }
+}
+
+/// スマホから最後に何かが届いた時刻。伝文ではなく TCP で届いたバイトで数えるので、大きな添付を受け取っている途中も進みます。
+#[derive(Clone)]
+struct Heard(Arc<Mutex<std::time::Instant>>);
+
+impl Heard {
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(std::time::Instant::now())))
+    }
+
+    fn at(&self) -> std::time::Instant {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn mark(&self) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = std::time::Instant::now();
+    }
+}
+
+/// 届いたバイトの時刻を控える待ち受け。
+struct HeardListener(tokio::net::TcpListener);
+
+struct HeardStream {
+    stream: tokio::net::TcpStream,
+    heard: Heard,
+}
+
+impl axum::serve::Listener for HeardListener {
+    type Io = HeardStream;
+    type Addr = std::net::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let (stream, address) = axum::serve::Listener::accept(&mut self.0).await;
+        let heard = Heard::new();
+        (HeardStream { stream, heard }, address)
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.0.local_addr()
+    }
+}
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, HeardListener>>
+    for Heard
+{
+    fn connect_info(stream: axum::serve::IncomingStream<'_, HeardListener>) -> Self {
+        stream.io().heard.clone()
+    }
+}
+
+impl tokio::io::AsyncRead for HeardStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buffer.filled().len();
+        let polled = std::pin::Pin::new(&mut self.stream).poll_read(cx, buffer);
+        if buffer.filled().len() > before {
+            self.heard.mark();
+        }
+        polled
+    }
+}
+
+impl tokio::io::AsyncWrite for HeardStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        data: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.stream).poll_write(cx, data)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        data: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.stream).poll_write_vectored(cx, data)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+async fn listen(listener: tokio::net::TcpListener, router: Router) -> std::io::Result<()> {
+    axum::serve(
+        HeardListener(listener),
+        router.into_make_service_with_connect_info::<Heard>(),
+    )
+    .await
+}
+
+/// これより大きい伝文は、送る前に大きさを `bulk` で知らせます。届き終わるまで画面のスクリプトには何も届かず、`beat` も後ろに
+/// 並ぶので、スマホは大きさに応じて待つ時間を延ばします（`link.js`）。
+const BULK_BYTES: usize = 64 * 1024;
+/// 待つ時間を決めるときに見込む、遅い回線の速さ（1 秒あたりのバイト数）。`link.js` と同じ値です。
+const SLOW_BYTES_PER_SEC: usize = 8 * 1024;
+
+/// 1 つのスマホへの接続の、送る側と生存確認。
+struct Wire {
+    socket: WebSocket,
+    viewing: ViewingGuard,
+    pulse: Pulse,
+    /// 送った大きな伝文を、遅い回線のスマホが受け取り終わる見込みの時刻。それまで ping の応答も遅れます。
+    busy_until: std::time::Instant,
+}
+
+impl Wire {
+    /// 応答の無い時間を見る。長ければ会話を見ていないとみなし、切るべきなら偽。
+    fn alive(&self) -> bool {
+        let quiet = self.viewing.heard.at().max(self.busy_until).elapsed();
+        if quiet >= self.pulse.silent {
+            self.viewing.silent();
+        }
+        quiet < self.pulse.lost
+    }
+
+    async fn send(&mut self, text: String) -> bool {
+        let size = text.len();
+        if size > BULK_BYTES {
+            let note = json!({ "type": "bulk", "size": size }).to_string();
+            if !self.push(Message::Text(note.into())).await {
+                return false;
+            }
+            let wait = Duration::from_secs((size / SLOW_BYTES_PER_SEC) as u64);
+            self.busy_until = self.busy_until.max(std::time::Instant::now() + wait);
+        }
+        self.push(Message::Text(text.into())).await
+    }
+
+    /// 送れたか。応答の無いスマホへの書き込みは止まったままになるので、待つ間も生存を確かめる。
+    async fn push(&mut self, message: Message) -> bool {
+        let quiet_from = self.busy_until;
+        let (viewing, pulse) = (&self.viewing, self.pulse);
+        let mut sending = std::pin::pin!(self.socket.send(message));
+        loop {
+            tokio::select! {
+                sent = &mut sending => return sent.is_ok(),
+                () = tokio::time::sleep(pulse.every) => {
+                    let quiet = viewing.heard.at().max(quiet_from).elapsed();
+                    if quiet >= pulse.silent {
+                        viewing.silent();
+                    }
+                    if quiet >= pulse.lost {
+                        return false;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1346,7 +1570,7 @@ async fn close(socket: &mut WebSocket, code: u16) {
 }
 
 /// 1 つのスマホの画面とのやりとり。最初の伝文で券を示させ、あとは一覧と開いている会話を出し、頼みを Mac の画面へ渡す。
-async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String) {
+async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String, heard: Heard) {
     let hello = tokio::time::timeout(HELLO_TIMEOUT, socket.recv()).await;
     let hello = match hello {
         Ok(Some(Ok(Message::Text(text)))) => {
@@ -1372,7 +1596,14 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String)
         .lock()
         .session_device(&session_id)
         .unwrap_or_default();
-    let viewing = ViewingGuard::start(shared.link.viewing.clone(), device);
+    let viewing = ViewingGuard::start(&shared.link, device, heard);
+    let pulse = shared.watchers.pulse;
+    let mut wire = Wire {
+        socket,
+        viewing,
+        pulse,
+        busy_until: std::time::Instant::now(),
+    };
     let mut snapshot = shared.link.snapshot.clone();
     let mut opened: Option<String> = None;
     let mut sent_list: Option<Arc<str>> = None;
@@ -1422,12 +1653,8 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String)
     // 見張り（開いているファイル・変更の一覧）を付けられなかったときの付け直し（`AttachRetry`）
     let mut attach = AttachRetry::new();
     let watchers = shared.watchers.clone();
-    let pulse = watchers.pulse;
     let mut beat = tokio::time::interval(pulse.every);
     beat.reset();
-    // 最後にスマホから何か（ping の応答も含む）が届いた時刻
-    let mut heard = tokio::time::Instant::now();
-    let mut silent = false;
     // 別のタスクで済んだ頼みの返事の伝文（Mac への知らせはタスクの中で送る）
     let (answered_tx, mut answered_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     // この接続で同時に動かす頼みの数
@@ -1514,21 +1741,21 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String)
         let scm_wanted = scm_rules.as_ref().map(crate::remote_watch::Rules::wanted);
         if visible && sent_icon != current.user_icon {
             let message = json!({ "type": "user_icon", "data": &*current.user_icon }).to_string();
-            if socket.send(Message::Text(message.into())).await.is_err() {
+            if !wire.send(message).await {
                 return;
             }
             sent_icon = current.user_icon.clone();
         }
         if visible && sent_faces != current.faces {
             let message = format!("{{\"type\":\"faces\",\"data\":{}}}", current.faces);
-            if socket.send(Message::Text(message.into())).await.is_err() {
+            if !wire.send(message).await {
                 return;
             }
             sent_faces = current.faces.clone();
         }
         if visible && sent_list.as_ref() != Some(&current.list) && !current.list.is_empty() {
             let message = format!("{{\"type\":\"list\",\"data\":{}}}", current.list);
-            if socket.send(Message::Text(message.into())).await.is_err() {
+            if !wire.send(message).await {
                 return;
             }
             sent_list = Some(current.list.clone());
@@ -1539,7 +1766,7 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String)
             file_resync = current.resync;
             if visible
                 && let Some(message) = restamp(&mut watching, false).await
-                && socket.send(Message::Text(message.into())).await.is_err()
+                && !wire.send(message).await
             {
                 return;
             }
@@ -1592,7 +1819,7 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String)
                 patches,
                 &mut conversation_seq,
             ) {
-                if socket.send(Message::Text(message.into())).await.is_err() {
+                if !wire.send(message).await {
                     return;
                 }
                 sent_conversation = Some((key.clone(), conversation));
@@ -1608,13 +1835,13 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String)
         tokio::select! {
             changed = snapshot.changed() => {
                 if changed.is_err() {
-                    return close(&mut socket, 1001).await;
+                    return close(&mut wire.socket, 1001).await;
                 }
             }
             // 期限が来たら、写しに無いまま受け取りを再開する（上で判定し直す）
             _ = tokio::time::sleep_until(place_deadline), if place_missing => {}
             Some(reply) = answered_rx.recv() => {
-                if socket.send(Message::Text(reply.into())).await.is_err() {
+                if !wire.send(reply).await {
                     return;
                 }
             }
@@ -1626,7 +1853,7 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String)
                     Some(mirror) => mirroring.install(mirror),
                     None if turn == mirror_turn => {
                         let message = json!({ "type": "mirror_stopped" }).to_string();
-                        if socket.send(Message::Text(message.into())).await.is_err() {
+                        if !wire.send(message).await {
                             return;
                         }
                     }
@@ -1678,7 +1905,7 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String)
                     frame = Some(message.to_string());
                 }
                 if let Some(message) = frame
-                    && socket.send(Message::Text(message.into())).await.is_err()
+                    && !wire.send(message).await
                 {
                     return;
                 }
@@ -1708,7 +1935,7 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String)
                         }
                     };
                     if let Some(message) = message
-                        && socket.send(Message::Text(message.into())).await.is_err()
+                        && !wire.send(message).await
                     {
                         return;
                     }
@@ -1771,7 +1998,7 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String)
                 scm_sent = tokio::time::Instant::now();
                 if visible && scm_agent.is_some() {
                     let message = json!({ "type": "scm_changed" }).to_string();
-                    if socket.send(Message::Text(message.into())).await.is_err() {
+                    if !wire.send(message).await {
                         return;
                     }
                 }
@@ -1793,42 +2020,29 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String)
                     .await;
                 }
                 if let Some(message) = restamp(&mut watching, false).await
-                    && socket.send(Message::Text(message.into())).await.is_err()
+                    && !wire.send(message).await
                 {
                     return;
                 }
             }
             _ = alive.tick() => {
                 if !shared.auth.lock().session_alive(&session_id) {
-                    return close(&mut socket, 4401).await;
+                    return close(&mut wire.socket, 4401).await;
                 }
             }
             _ = beat.tick() => {
-                if heard.elapsed() >= pulse.lost {
-                    return;
-                }
-                if !silent && heard.elapsed() >= pulse.silent {
-                    silent = true;
-                    viewing.update(|seen| seen.silent = true);
-                }
                 let message = json!({ "type": "beat" }).to_string();
-                if socket.send(Message::Ping(Vec::new().into())).await.is_err()
-                    || socket.send(Message::Text(message.into())).await.is_err()
-                {
+                if !wire.alive() || !wire.push(Message::Ping(Vec::new().into())).await || !wire.send(message).await {
                     return;
                 }
             }
-            message = socket.recv(), if !place_missing => {
-                heard = tokio::time::Instant::now();
-                if silent {
-                    silent = false;
-                    viewing.update(|seen| seen.silent = false);
-                }
+            message = wire.socket.recv(), if !place_missing => {
+                wire.viewing.answered();
                 let message = match message {
                     Some(Ok(message)) => message,
                     // 伝文が上限より大きければ、閉じる印（1009）を送ってから切る。ほかの読めなさ（切れた）は、そのまま終える
                     Some(Err(error)) if too_big(&error) => {
-                        return close(&mut socket, CLOSE_TOO_BIG).await;
+                        return close(&mut wire.socket, CLOSE_TOO_BIG).await;
                     }
                     _ => return,
                 };
@@ -1862,11 +2076,11 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String)
                     }
                     received += 1;
                     if received > MAX_MESSAGES_PER_10S {
-                        return close(&mut socket, 1008).await;
+                        return close(&mut wire.socket, 1008).await;
                     }
                 }
                 if !shared.auth.lock().session_alive(&session_id) {
-                    return close(&mut socket, 4401).await;
+                    return close(&mut wire.socket, 4401).await;
                 }
                 let Some(message) = parsed else { continue };
                 if message["type"] == "call" {
@@ -1883,7 +2097,7 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String)
                         // 並べる列があふれたら、切らずに断る（打った字は落ちるので、スマホに知らせる）
                         if typing.try_send((id, message, current)).is_err() {
                             let reply = crate::remote_contents::reply_error(id, crate::remote_contents::Failure::Busy, None);
-                            if socket.send(Message::Text(reply.into())).await.is_err() {
+                            if !wire.send(reply).await {
                                 return;
                             }
                         }
@@ -1892,7 +2106,7 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String)
                     // 同時に動かす数を超えたら、待たせずに断る（スマホは操作中のボタンを押せないので、ふつうは超えない）
                     let Ok(permit) = running.clone().try_acquire_owned() else {
                         let reply = crate::remote_contents::reply_error(id, crate::remote_contents::Failure::Busy, None);
-                        if socket.send(Message::Text(reply.into())).await.is_err() {
+                        if !wire.send(reply).await {
                             return;
                         }
                         continue;
@@ -1965,7 +2179,7 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String)
                         let (cdp, session, page) = mirror.input_target();
                         if mirror_inputs.try_send((cdp, session, page, input)).is_err() {
                             let message = json!({ "type": "mirror_busy" }).to_string();
-                            if socket.send(Message::Text(message.into())).await.is_err() {
+                            if !wire.send(message).await {
                                 return;
                             }
                         }
@@ -2053,7 +2267,7 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String)
                     let depth = message["depth"].as_u64().unwrap_or_default().min(crate::remote_app::MAX_POSTS as u64) as usize;
                     // 以前のバージョンの画面は `panel` を送らない（会話を見ているとみなす）
                     let panel = message["panel"] == true;
-                    viewing.update(|seen| {
+                    wire.viewing.update(|seen| {
                         seen.agent = agent;
                         seen.depth = depth;
                         seen.panel = panel;
@@ -2067,7 +2281,7 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String)
                     // 真のときだけ前に出ているとみなす（真偽でない値・欄が無いときは見ていない。tanacode と同じ）
                     let shown = message["visible"].as_bool() == Some(true);
                     attach = AttachRetry::new();
-                    viewing.update(|seen| seen.visible = shown);
+                    wire.viewing.update(|seen| seen.visible = shown);
                     // 裏に回ったら、映すのもやめる（tanacode と同じ。前に出たらスマホが映し直す）
                     if !shown {
                         mirror_turn += 1;
@@ -2087,7 +2301,7 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String)
                     } else if !visible && let Some((path, _, _)) = &watching {
                         file_watch = crate::remote_watch::FileWatch::start_blocking(path.clone(), watch_bounds.clone(), file_changed.clone()).await;
                         if let Some(message) = restamp(&mut watching, true).await
-                            && socket.send(Message::Text(message.into())).await.is_err()
+                            && !wire.send(message).await
                         {
                             return;
                         }
@@ -2108,7 +2322,7 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String)
                     // 人の操作なので、使わない時間を数え直す
                     shared.auth.lock().touch(&session_id);
                     if shared.link.commands.send(command).is_err() {
-                        return close(&mut socket, 1001).await;
+                        return close(&mut wire.socket, 1001).await;
                     }
                     repaint(&shared);
                 }
@@ -2777,6 +2991,12 @@ async fn logout(State(shared): State<Arc<Shared>>, headers: HeaderMap) -> Respon
 /// 券の口の始め: セッションの Cookie があれば、券用の乱数を返す。
 async fn ticket_begin(State(shared): State<Arc<Shared>>, headers: HeaderMap) -> Response {
     if session_of(&shared, &headers, false).is_none() {
+        // 登録を解除した端末には、端末に残した書きかけを消させる
+        if cookie(&headers, SESSION_COOKIE)
+            .is_some_and(|token| shared.auth.lock().was_removed(&token))
+        {
+            return reply(StatusCode::UNAUTHORIZED, json!({ "error": UNREGISTERED }));
+        }
         return reply(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" }));
     }
     let challenge = shared.auth.lock().challenge(Purpose::Ticket);
@@ -3068,7 +3288,7 @@ mod tests {
             .unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
-            let _ = axum::serve(listener, router).await;
+            let _ = listen(listener, router).await;
         });
         format!("http://127.0.0.1:{port}")
     }
@@ -3405,7 +3625,17 @@ mod tests {
     /// 確かめる）。
     const MESSAGE_WAIT: Duration = Duration::from_secs(30);
 
-    async fn next_text(
+    async fn next_text(stream: &mut WsStream) -> Option<Value> {
+        // 大きな伝文の前の知らせは、次の伝文を待つテストには関わらない
+        loop {
+            let message = next_message(stream).await?;
+            if message["type"] != "bulk" {
+                return Some(message);
+            }
+        }
+    }
+
+    async fn next_message(
         stream: &mut tokio_tungstenite::WebSocketStream<
             tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
         >,
@@ -5800,23 +6030,229 @@ mod tests {
             run_scene("silence"),
             json!({ "sent": 1, "release": [false, true], "alive": 1, "reconnected": true })
         );
-        // 大きなファイルを待つ間と、端末が眠っていた直後は、すぐには切らない
+        // 大きな伝文が届いている途中は切らない。届いたあとは、また 50 秒で切る
+        assert_eq!(run_scene("slow_download"), json!([1, true]));
+        // 端末が眠っていた直後も、すぐには切らない
         let lost = |script: &str| {
             run_js(format!(
-                "{}\nJSON.stringify((() => {{ const link = Link.create(0); const tick = (until, kinds) => {{ let lost = false; for (let at = link.tickAt + Link.TICK_MS; at <= until; at += Link.TICK_MS) lost = Link.lost(link, at, kinds); return lost; }}; {script} }})())",
+                "{}\nJSON.stringify((() => {{ const link = Link.create(0); const tick = (until) => {{ let lost = false; for (let at = link.tickAt + Link.TICK_MS; at <= until; at += Link.TICK_MS) lost = Link.lost(link, at); return lost; }}; {script} }})())",
                 include_str!("../assets/remote/link.js")
             ))
         };
         assert_eq!(
-            lost(
-                "return [tick(45000, []), tick(50000, []), tick(60000, ['send']), tick(60000 + 5000, ['read_file']), tick(180000, ['read_file'])];"
-            ),
-            json!([false, true, true, false, true])
+            lost("return [tick(45000), tick(50000)];"),
+            json!([false, true])
         );
         assert_eq!(
-            lost("return [Link.lost(link, 3600000, []), tick(3605000, []), tick(3610000, [])];"),
+            lost("return [Link.lost(link, 3600000), tick(3620000), tick(3625000)];"),
             json!([false, false, true])
         );
+        // 1 MB は 128 秒と見込み、そのあと 50 秒待つ。見込む速さは Mac と同じ
+        assert_eq!(
+            lost("Link.bulk(link, 0, 1048576); return [tick(175000), tick(180000)];"),
+            json!([false, true])
+        );
+        assert_eq!(SLOW_BYTES_PER_SEC, 8192);
+        assert!(include_str!("../assets/remote/link.js").contains("SLOW_BYTES_PER_MS = 8.192;"));
+    }
+
+    #[test]
+    fn スマホのページは_保存を待つ間の入力を残す() {
+        assert_eq!(
+            run_scene("typed_while_saving"),
+            json!({
+                "typed": ["一二", [{ "text": "一二", "version": "v2" }]],
+                "next": [["一二", "v2"]],
+                "saved": [false, []],
+            })
+        );
+    }
+
+    #[test]
+    fn 登録を解除した端末では_残した書きかけを全部消す() {
+        assert_eq!(
+            run_scene("unregistered"),
+            json!([["tanacode-ex-edits", "tanacode-ex-backs"], [], ["/"], 0])
+        );
+        assert_eq!(run_scene("unregistered_at_login"), json!([true, false]));
+    }
+
+    /// `pulse` で生存を確かめる待ち受けにつなぎ、会話 a1 を開いた接続。
+    async fn opened_with(pulse: Pulse) -> (crate::remote_app::AppSide, WsStream) {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message as Ws;
+        let auth = RemoteAuth::memory();
+        let app = crate::remote_app::AppSide::default();
+        let watchers = Watchers {
+            pulse,
+            ..Watchers::default()
+        };
+        let base = serve_watching(auth.clone(), app.link(), None, watchers).await;
+        let mut phone = Phone::new();
+        phone.pair(&auth, &rp());
+        let token = phone.login(&auth, &rp()).unwrap().token;
+        let cookie = format!("{SESSION_COOKIE}={token}");
+        let challenge = auth.lock().challenge(Purpose::Ticket);
+        let ticket = auth
+            .lock()
+            .ticket(&token, &challenge, &phone.binding_sign(&challenge))
+            .unwrap();
+        let mut stream = ws_connect(&base, Some(&cookie), Some("https://mac.example.ts.net"))
+            .await
+            .unwrap();
+        for message in [
+            json!({ "type": "hello", "ticket": ticket, "patch": true }),
+            json!({ "type": "open", "agent": "a1" }),
+        ] {
+            stream.send(Ws::text(message.to_string())).await.unwrap();
+        }
+        let viewing = app.link().viewing;
+        until(|| !viewing.devices_on("a1").is_empty()).await;
+        (app, stream)
+    }
+
+    type WsStream = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    async fn until(done: impl Fn() -> bool) {
+        for _ in crate::test_wait::tries() {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("変わらない");
+    }
+
+    #[tokio::test]
+    async fn 遅い回線で大きな伝文を受け取っている途中は_切らない() {
+        use tokio::io::AsyncWriteExt;
+        let (app, mut stream) = opened_with(Pulse {
+            every: Duration::from_millis(100),
+            silent: Duration::from_millis(500),
+            lost: Duration::from_millis(1000),
+        })
+        .await;
+        // 1 つの伝文を、切る時間より長くかけて少しずつ送る（ブラウザと同じく、途中に ping の応答は挟まらない）
+        let body = json!({ "type": "visible", "visible": true, "pad": "x".repeat(200_000) });
+        let body = body.to_string();
+        let mut frame = vec![0x81, 0x80 | 127];
+        frame.extend((body.len() as u64).to_be_bytes());
+        frame.extend([0; 4]);
+        frame.extend(body.as_bytes());
+        for part in frame.chunks(frame.len() / 25 + 1) {
+            stream.get_mut().write_all(part).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(app.link().viewing.devices_on("a1").len(), 1);
+        }
+        // 途中で止まれば、これまでどおり切る
+        let viewing = app.link().viewing;
+        until(|| !viewing.opened().contains("a1")).await;
+    }
+
+    #[tokio::test]
+    async fn 大きな伝文の前に_大きさを知らせる() {
+        let (app, mut stream) = opened_with(Pulse::default()).await;
+        let list = json!({ "pad": "x".repeat(BULK_BYTES) }).to_string();
+        app.publish(Snapshot {
+            list: list.as_str().into(),
+            ..Snapshot::default()
+        });
+        let mut before = Value::Null;
+        loop {
+            let message = next_message(&mut stream).await.unwrap();
+            if message["type"] == "list" {
+                break;
+            }
+            before = message;
+        }
+        assert_eq!(before["type"], "bulk");
+        assert!(before["size"].as_u64().unwrap() > BULK_BYTES as u64);
+    }
+
+    #[tokio::test]
+    async fn 見ているはずのスマホに届いていない回答待ちは_応答が無くなったときに_1_回だけ知らせる()
+    {
+        let quick = Pulse {
+            every: Duration::from_millis(100),
+            silent: Duration::from_millis(500),
+            lost: Duration::from_millis(1200),
+        };
+        let notice = crate::remote_push::Notice {
+            agent: "a1".to_owned(),
+            title: "@a1".to_owned(),
+            body: "確認".to_owned(),
+            waits: true,
+            only: None,
+        };
+        let missed = |app: &crate::remote_app::AppSide| {
+            app.take_commands()
+                .into_iter()
+                .filter_map(|command| match command {
+                    Command::Missed(notice) => Some(notice),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        // 読むのをやめた端末（ping にも応答しない）
+        let (app, stream) = opened_with(quick).await;
+        let viewing = app.link().viewing;
+        assert_eq!(viewing.watching(&notice).len(), 1);
+        until(|| viewing.devices_on("a1").is_empty()).await;
+        let told = missed(&app);
+        assert_eq!(told.len(), 1);
+        assert!(told[0].only.is_some());
+        assert_eq!(told[0].body, notice.body);
+        // 切るときに、もう一度は知らせない
+        until(|| !viewing.opened().contains("a1")).await;
+        assert_eq!(missed(&app), []);
+        drop(stream);
+        // 知らせのあとに応答した端末には届いているので、そのあと切れても知らせない
+        let (app, mut stream) = opened_with(quick).await;
+        let viewing = app.link().viewing;
+        viewing.watching(&notice);
+        for _ in 0..4 {
+            next_text(&mut stream).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(stream);
+        until(|| !viewing.opened().contains("a1")).await;
+        assert_eq!(missed(&app), []);
+    }
+
+    #[tokio::test]
+    async fn 登録を解除した端末にだけ_解除されたと返す() {
+        let auth = RemoteAuth::memory();
+        let base = serve(auth.clone()).await;
+        let client = client();
+        let mut phone = Phone::new();
+        phone.pair(&auth, &rp());
+        let token = phone.login(&auth, &rp()).unwrap().token;
+        let begin = async |token: &str| -> (u16, Value) {
+            let response = post(&client, &base, "/api/ticket/begin")
+                .header("cookie", format!("{SESSION_COOKIE}={token}"))
+                .body("{}")
+                .send()
+                .await
+                .unwrap();
+            (response.status().as_u16(), response.json().await.unwrap())
+        };
+        assert_eq!(begin(&token).await.0, 200);
+        assert_eq!(
+            begin("unknown").await,
+            (401, json!({ "error": "unauthorized" }))
+        );
+        // 切断は登録を残すので、解除とは違う
+        auth.lock().disconnect_all();
+        assert_eq!(
+            begin(&token).await,
+            (401, json!({ "error": "unauthorized" }))
+        );
+        let token = phone.login(&auth, &rp()).unwrap().token;
+        let id = auth.lock().devices()[0].id.clone();
+        auth.lock().remove_device(&id);
+        assert_eq!(begin(&token).await, (401, json!({ "error": UNREGISTERED })));
     }
 
     #[test]
@@ -5890,6 +6326,7 @@ mod tests {
                 "allowed": [1],
                 "offline": [["number"], "482913", 3],
                 "kept": true,
+                "forgotten": true,
                 "approved": [["login"], false, true],
                 "left": ["/app/"],
             })

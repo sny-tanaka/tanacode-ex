@@ -39,14 +39,13 @@
   // 回答を待つカード（書きかけと、送った回答の様子）・書きかけの依頼（会話ごと）・開いているツールのまとまり（会話の中の位置）
   const cards = Answer.cards();
   // 書きかけは、アプリを閉じても残るよう端末に控える（ログアウトしたら消す）。空になった物は持たない
-  const DRAFTS_KEY = 'tanacode-ex-drafts';
   let draftsTimer = null;
   function keepDrafts() {
     clearTimeout(draftsTimer);
     draftsTimer = null;
     try {
-      if (composing.size) localStorage.setItem(DRAFTS_KEY, JSON.stringify([...composing]));
-      else localStorage.removeItem(DRAFTS_KEY);
+      if (composing.size) localStorage.setItem(Kept.DRAFTS, JSON.stringify([...composing]));
+      else localStorage.removeItem(Kept.DRAFTS);
     } catch { /* 使えない・いっぱい */ }
   }
   class Drafts extends Map {
@@ -64,7 +63,7 @@
     later() { if (draftsTimer === null) draftsTimer = setTimeout(keepDrafts, 400); }
     read() {
       try {
-        for (const [key, text] of JSON.parse(localStorage.getItem(DRAFTS_KEY)) || []) if (typeof key === 'string' && typeof text === 'string') super.set(key, text);
+        for (const [key, text] of JSON.parse(localStorage.getItem(Kept.DRAFTS)) || []) if (typeof key === 'string' && typeof text === 'string') super.set(key, text);
       } catch { /* 使えない・読めない */ }
     }
   }
@@ -72,7 +71,7 @@
   composing.read();
   window.addEventListener('pagehide', () => { if (draftsTimer !== null) keepDrafts(); });
   // 保存していないファイルの編集とコミットメッセージ（edits.js）
-  const edits = Edits.open(localStorage, 'tanacode-ex-edits');
+  const edits = Edits.open(localStorage, Kept.EDITS);
   let editsTimer = null;
   const keepEdits = () => { clearTimeout(editsTimer); editsTimer = null; edits.write(); };
   const keepEdit = (id, edit) => {
@@ -133,7 +132,10 @@
 
   async function post(path, body) {
     const res = await fetch(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), credentials: 'same-origin' });
-    if (res.status === 401) throw new Error('signed-out');
+    if (res.status === 401) {
+      const { error } = await res.json().catch(() => ({}));
+      throw new Error(error === 'unregistered' ? error : 'signed-out');
+    }
     if (!res.ok) throw new Error(String(res.status));
     return res.json();
   }
@@ -188,6 +190,12 @@
     } catch (failure) {
       connecting = false;
       if (failure.message === 'signed-out') return signedOut();
+      // Mac で端末の登録が解除された。編集の続きもできないので、書きかけは確認せずに消す
+      if (failure.message === 'unregistered') {
+        forgetTexts();
+        if (file) file.editing = false;
+        return signedOut('');
+      }
       return retry();
     }
     connecting = false;
@@ -233,6 +241,7 @@
       connection('');
       let message;
       try { message = JSON.parse(event.data); } catch { return; }
+      if (message.type === 'bulk') return Link.bulk(link, performance.now(), message.size);
       if (message.type === 'reply') return settle(message);
       if (message.type === 'changed') { if (inFiles()) changed(message.path); return; }
       if (message.type === 'scm_changed') { if (inScm()) refreshScm(); return; }
@@ -295,7 +304,7 @@
   setInterval(() => {
     const ws = socket;
     if (!ws || document.visibilityState !== 'visible') return;
-    if (!Link.lost(link, performance.now(), [...calls.values()].map(({ kind }) => kind))) return;
+    if (!Link.lost(link, performance.now())) return;
     ws.onmessage = null;
     ws.close();
     closed(ws);
@@ -467,7 +476,7 @@
     if (!socket || socket.readyState !== WebSocket.OPEN) return Promise.reject(new Error('offline'));
     const id = nextCall++;
     return new Promise((resolve, reject) => {
-      calls.set(id, { kind, resolve, reject });
+      calls.set(id, { resolve, reject });
       if (limit) setTimeout(() => { if (calls.delete(id)) reject(new Error('timeout')); }, limit);
       socket.send(JSON.stringify({ type: 'call', id, kind, agent: opened(), ...args }));
     });
@@ -3437,18 +3446,21 @@
 
   // 受け取ったが、まだ欄に戻していない取り消しを控える（ページが消えても、開き直したら続ける）。ログアウトしたら消す。控えられなくても
   // 取り消しは続ける
-  const BACKS_KEY = 'tanacode-ex-backs';
   function keepBacks() {
     const list = [...[...backs.values()].filter((back) => back.phase === 'confirm'), ...[...restoring.values()].flat()];
-    try { Queue.write(localStorage, BACKS_KEY, list); } catch { /* 使えない・いっぱい */ }
+    try { Queue.write(localStorage, Kept.BACKS, list); } catch { /* 使えない・いっぱい */ }
   }
   function readBacks() {
     try {
-      for (const back of Queue.read(localStorage, BACKS_KEY)) backs.set(back.id, back);
+      for (const back of Queue.read(localStorage, Kept.BACKS)) backs.set(back.id, back);
     } catch { /* 使えない */ }
   }
-  function forgetBacks() {
-    try { localStorage.removeItem(BACKS_KEY); } catch { /* 使えない */ }
+  // 端末に残した書きかけを全部消す。メモリの物も捨て、あとから書き戻さない
+  function forgetTexts() {
+    for (const kept of [backs, restoring, composing]) kept.clear();
+    keepDrafts();
+    edits.clear();
+    Kept.forget(localStorage);
   }
 
   // 押したことを覚えて頼む。届かなければ、また押せるように戻す
@@ -5434,23 +5446,32 @@
   }
 
   // 開いているファイルの、端末に残した編集を消す（保存した・破棄した）
+  const keepFile = () => keepEdit(Edits.file(file.key, file.path), unsaved() ? { text: file.draft, version: file.data.version } : null);
   const dropEdit = () => edits.drop(Edits.file(file.key, file.path));
 
   async function save(force) {
-    file.saving = true;
-    file.note = M.file_saving;
+    // 待つ間に別のファイルを開いたり、入力を続けたりすることがある
+    const saved = file;
+    const sent = saved.draft;
+    Object.assign(saved, { saving: true, note: M.file_saving });
     render();
     try {
-      const value = await call('write_file', { path: file.path, text: file.draft, base: force ? null : file.data.version, eol: file.data.eol });
-      file.data = { ...file.data, text: file.draft, version: value.version };
-      Object.assign(file, { editing: false, conflict: false, stale: null, note: M.file_saved });
-      dropEdit();
+      const value = await call('write_file', { path: saved.path, text: sent, base: force ? null : saved.data.version, eol: saved.data.eol });
+      saved.data = { ...saved.data, text: sent, version: value.version };
+      Object.assign(saved, { conflict: false, stale: null });
+      if (saved.editing && saved.draft !== sent) {
+        saved.note = M.file_saved_typing;
+        if (file === saved) keepFile();
+      } else {
+        Object.assign(saved, { editing: false, note: M.file_saved });
+        edits.drop(Edits.file(saved.key, saved.path));
+      }
     } catch (error) {
-      if (error.message === 'conflict') Object.assign(file, { conflict: true, note: '' });
-      else file.note = failure(error);
+      if (error.message === 'conflict') Object.assign(saved, { conflict: true, note: '' });
+      else saved.note = failure(error);
     }
-    file.saving = false;
-    render();
+    saved.saving = false;
+    if (file === saved) render();
   }
 
   // 名前を変える・ゴミ箱に入れる・パスをコピーするボタン
@@ -5550,7 +5571,7 @@
       editor.setAttribute('autocorrect', 'off');
       editor.addEventListener('input', () => {
         file.draft = editor.value;
-        keepEdit(Edits.file(file.key, file.path), unsaved() ? { text: file.draft, version: file.data.version } : null);
+        keepFile();
       });
       view.append(editor);
       return;
@@ -6720,9 +6741,14 @@
   }
 
   async function commit() {
-    if (await runGit('commit', { message: scm.message, amend: scm.amend }, M.scm_commit)) {
-      Object.assign(scm, { message: '', amend: false });
-      edits.drop(Edits.commit(scm.key));
+    const { key, message } = scm;
+    if (await runGit('commit', { message, amend: scm.amend }, M.scm_commit)) {
+      // 待つ間に書き換えたメッセージは、次のコミットのために残す
+      if (scm.key === key && scm.message === message) {
+        scm.message = '';
+        edits.drop(Edits.commit(key));
+      }
+      scm.amend = false;
       render();
     }
   }
@@ -7800,10 +7826,7 @@
   $('me').addEventListener('click', () => go({ v: 'me' }));
   $('logout').append(icon('logout'), el('span', '', M.logout));
   $('logout').addEventListener('click', async () => {
-    forgetBacks();
-    composing.clear();
-    keepDrafts();
-    edits.clear();
+    forgetTexts();
     try { await post('/api/logout', {}); } catch { /* もう切れていても、ログインの画面へ戻す */ }
     signedOut('');
   });

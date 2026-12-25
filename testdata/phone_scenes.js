@@ -167,7 +167,7 @@ const Scenes = (() => {
       seen.kept = JSON.parse(localStorage.getItem('tanacode-ex-edits')).map(([, edit]) => edit);
       // 入力した直後にセッションが切れた
       await Page.type(Page.find('.file-editor'), '元と追記 2');
-      globalThis.fetch = async () => ({ ok: false, status: 401 });
+      globalThis.fetch = async () => ({ ok: false, status: 401, json: async () => ({ error: 'unauthorized' }) });
       Page.socket().onclose();
       await Page.advance(3000);
       seen.signed_out = [Page.left, Page.asked.length, JSON.parse(localStorage.getItem('tanacode-ex-edits'))[0][1].text];
@@ -175,6 +175,69 @@ const Scenes = (() => {
       await move('#a=a1&d=');
       seen.discarded = [Page.asked.length, localStorage.getItem('tanacode-ex-edits')];
       return seen;
+    },
+    // 保存の返事を待つ間に入力を続けた
+    async typed_while_saving() {
+      const seen = {};
+      const localStorage = Page.storage();
+      const kept = () => (JSON.parse(localStorage.getItem('tanacode-ex-edits')) || []).map(([, edit]) => edit);
+      await start('#a=a1&f=a.txt', { localStorage });
+      await Page.reply(Page.calls('read_file')[0], { kind: 'text', text: '元', version: 'v1', eol: 'lf', name: 'a.txt' });
+      await press(button(M.file_edit));
+      await Page.type(Page.find('.file-editor'), '一');
+      await press(button(M.file_save));
+      await Page.type(Page.find('.file-editor'), '一二');
+      await Page.reply(Page.calls('write_file')[0], { version: 'v2' });
+      await Page.advance(500);
+      seen.typed = [Page.find('.file-editor') && Page.find('.file-editor').value, kept()];
+      if (!Page.find('.file-editor')) return seen;
+      // 続きも、新しいバージョンをもとに保存できる
+      await press(button(M.file_save));
+      seen.next = Page.calls('write_file').slice(1).map((call) => [call.text, call.base]);
+      await Page.reply(Page.calls('write_file')[1], { version: 'v3' });
+      seen.saved = [Boolean(Page.find('.file-editor')), kept()];
+      return seen;
+    },
+    // Mac で端末の登録が解除された: 端末に残した書きかけを、確認せずに全部消す
+    async unregistered() {
+      const localStorage = Page.storage();
+      await start('#a=a1&f=a.txt', { localStorage });
+      await Page.reply(Page.calls('read_file')[0], { kind: 'text', text: '元', version: 'v1', eol: 'lf', name: 'a.txt' });
+      await press(button(M.file_edit));
+      await Page.type(Page.find('.file-editor'), '秘密');
+      await Page.advance(500);
+      localStorage.setItem('tanacode-ex-backs', '[]');
+      const names = () => ['tanacode-ex-drafts', 'tanacode-ex-edits', 'tanacode-ex-backs'].filter((name) => localStorage.getItem(name) !== null);
+      const before = names();
+      globalThis.fetch = async () => ({ ok: false, status: 401, json: async () => ({ error: 'unregistered' }) });
+      Page.socket().onclose();
+      await Page.advance(3000);
+      window.dispatchEvent(new Event('pagehide'));
+      return [before, names(), Page.left, Page.asked.length];
+    },
+    // ログインの画面でも、登録の解除がわかったら消す。ただのセッション切れでは消さない
+    async unregistered_at_login() {
+      const localStorage = Page.storage();
+      localStorage.setItem('tanacode-ex-drafts', '[["a1","書きかけ"]]');
+      let error = 'unauthorized';
+      Page.open(LOGIN_HTML, '', { localStorage, fetch: async () => ({ ok: false, status: 401, json: async () => ({ error }) }) });
+      const left = [];
+      for (error of ['unauthorized', 'unregistered']) {
+        (0, eval)(LOGIN);
+        await Page.advance(100);
+        left.push(localStorage.getItem('tanacode-ex-drafts') !== null);
+      }
+      return left;
+    },
+    // 遅い回線で大きな一覧を受け取っている間は切らない
+    async slow_download() {
+      await start('#a=a1');
+      await Page.tell({ type: 'bulk', size: 1024 * 1024 });
+      await Page.advance(120000);
+      const during = Page.sockets.length;
+      await Page.tell({ type: 'list', data: LIST });
+      await Page.advance(60000);
+      return [during, Page.sockets.length > 1];
     },
     // 開き直した（Mac でファイルが変わっている）
     async restored_edit() {
@@ -239,6 +302,8 @@ const Scenes = (() => {
         },
       };
       Page.keys.clear();
+      more.localStorage = Page.storage();
+      more.localStorage.setItem('tanacode-ex-edits', '[]');
       Page.open(LOGIN_HTML, '#pair=12345678', more);
       Object.assign(crypto.subtle, { generateKey: async () => ({ privateKey: {}, publicKey: {} }), exportKey: async () => ({ x: 'x', y: 'y' }) });
       const response = { clientDataJSON: [], attestationObject: [], authenticatorData: [], signature: [] };
@@ -256,6 +321,7 @@ const Scenes = (() => {
       await Page.advance(6000);
       seen.offline = [step(), Page.find('#number').textContent, seen.statuses];
       seen.kept = Page.keys.has('pending');
+      seen.forgotten = more.localStorage.getItem('tanacode-ex-edits') === null;
       next = () => answer(200, { state: 'approved' });
       await Page.advance(2100);
       seen.approved = [step(), Page.keys.has('pending'), Page.keys.has('binding')];

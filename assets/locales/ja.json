@@ -1445,6 +1445,7 @@
   "remote_app_permission_too_long": "スマホで表示するには長すぎます。許可するには Mac で確認してください。",
   "remote_app_permission_unread": "全文を表示していないため許可できません。ページを再読み込みして全文を確認してください。",
   "remote_app_error_timeout": "Mac の応答がありません。もう一度お試しください。",
+  "remote_app_file_saved_typing": "保存しました。保存中に入力した内容はまだ保存していません。",
   "remote_app_file_restored": "保存していない編集を復元しました。",
   "remote_app_terminal_end": "ターミナルを終了",
   "remote_app_terminal_end_confirm": "「{name}」を終了しますか？実行中のプロセスも終了します。",

@@ -1445,6 +1445,7 @@
   "remote_app_permission_too_long": "This is too long to show on your phone. Review it on your Mac to allow it.",
   "remote_app_permission_unread": "You can't allow this without viewing the full text. Reload the page and review it.",
   "remote_app_error_timeout": "Your Mac isn't responding. Try again.",
+  "remote_app_file_saved_typing": "Saved. What you typed while saving isn't saved yet.",
   "remote_app_file_restored": "Your unsaved edits were restored.",
   "remote_app_terminal_end": "End terminal",
   "remote_app_terminal_end_confirm": "End “{name}”? Any running processes will also stop.",

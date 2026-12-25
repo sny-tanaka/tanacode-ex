@@ -297,6 +297,44 @@ fn perf_bench_frames() {
     }
 }
 
+/// 長い 1 対 1 の会話（ツールを `turns` 回使い、出力は `chars` 文字ずつ）を開いたときの 1 フレーム。
+#[test]
+#[ignore = "測り（cargo test --release perf_bench_conversation -- --ignored --nocapture）"]
+fn perf_bench_conversation() {
+    for (turns, chars) in [(20, 6_000), (1_000, 6_000), (3_000, 6_000), (3_000, 60)] {
+        let dir = workspace();
+        let mut app = bench_app(dir.path());
+        app.select_agent(0);
+        for n in 0..turns {
+            let agent = app.agent_mut();
+            agent.items.push(ChatItem::User(format!("{n} を調べて")));
+            agent.items.push(ChatItem::Tools(vec![ToolRow {
+                id: format!("t{n}"),
+                name: "read_workspace_file".to_owned(),
+                kind: ToolKind::Read,
+                summary: "README.md".to_owned(),
+                state: ToolState::Done,
+                output: Arc::from("x".repeat(chars)),
+                patch: None,
+                file: None,
+                arguments: Default::default(),
+                started_at: None,
+                finished_at: None,
+                judged: Vec::new(),
+            }]));
+        }
+        let mut harness = harness(app);
+        // 行の高さを測り終えるまで回す。
+        for _ in 0..turns / 100 {
+            harness.step();
+        }
+        let (median, max) = frame_ms(&mut harness, 20);
+        println!(
+            "PERFCONV turns={turns} chars={chars} frame_median={median:.2}ms frame_max={max:.2}ms"
+        );
+    }
+}
+
 /// この測りのプロセスの、いまの物理メモリ（MB。自分の pid を ps で読むだけ）。
 fn rss_mb() -> f64 {
     let out = std::process::Command::new("/bin/ps")

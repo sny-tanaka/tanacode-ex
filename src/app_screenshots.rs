@@ -2732,7 +2732,7 @@ fn screenshots() {
         |h| {
             use egui_kittest::kittest::Queryable;
             scroll_settings(h);
-            h.query_all_by_label_contains("30 日動かなかったら")
+            h.query_all_by_label_contains("30 日間動きがない場合")
                 .next()
                 .unwrap()
                 .click();

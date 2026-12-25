@@ -32,6 +32,10 @@ pub(crate) const MAX_CHARS: usize = 100_000;
 pub(crate) const MAX_CACHED: usize = 1000;
 /// 「訳すか」を覚えておく本文の数（描くたびに判定し直さないため。超えたら全部忘れて判定し直します）。
 const MAX_JUDGED: usize = 5000;
+/// 覚えておく `layout_key` の数の上限。
+const MAX_LAYOUTS: usize = 100_000;
+/// `layout_key` を作り直すかを決める物（訳せるか・自動か・訳の様子と「原文を見る」を変えた回数）。
+type LayoutsAt = (bool, bool, u64, u64);
 
 /// 訳せないわけ。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -374,6 +378,8 @@ struct Bounded<V> {
     map: HashMap<String, V>,
     order: VecDeque<String>,
     limit: usize,
+    /// 中身を変えた回数。
+    revision: u64,
 }
 
 impl<V> Bounded<V> {
@@ -382,6 +388,7 @@ impl<V> Bounded<V> {
             map: HashMap::new(),
             order: VecDeque::new(),
             limit,
+            revision: 0,
         }
     }
 
@@ -395,6 +402,7 @@ impl<V> Bounded<V> {
 
     /// 入れます。前からあるものは中身だけ替え、順は変えません。
     fn insert(&mut self, key: &str, value: V) {
+        self.revision += 1;
         if self.map.insert(key.to_owned(), value).is_none() {
             self.order.push_back(key.to_owned());
         }
@@ -407,11 +415,13 @@ impl<V> Bounded<V> {
 
     fn remove(&mut self, key: &str) -> Option<V> {
         let value = self.map.remove(key)?;
+        self.revision += 1;
         self.order.retain(|old| old != key);
         Some(value)
     }
 
     fn retain(&mut self, mut keep: impl FnMut(&V) -> bool) {
+        self.revision += 1;
         self.map.retain(|_, value| keep(value));
         let map = &self.map;
         self.order.retain(|key| map.contains_key(key));
@@ -446,6 +456,8 @@ pub(crate) struct Translations {
     frame: u64,
     /// 訳すか（日本語でない文か）を判定した結果（キーは原文）。
     judged: HashMap<String, bool>,
+    /// 本文ごとの `layout_key`（キーは本文の見分け）と、作ったときの訳の様子。
+    layouts: (LayoutsAt, HashMap<u64, u64>),
     /// 訳し終わって、まだデータベースに残していないもの（原文と訳）。
     fresh: Vec<(String, String)>,
 }
@@ -478,6 +490,7 @@ impl Translations {
             seen: HashMap::new(),
             frame: 0,
             judged: HashMap::new(),
+            layouts: Default::default(),
             fresh: Vec::new(),
         }
     }
@@ -530,7 +543,29 @@ impl Translations {
 
     /// 本文 `text` の出し方に効く訳の様子（訳せるか・自動か・訳す操作を出すか・訳の様子と訳文・原文を見ているか）。
     /// 画面の行の高さの覚えの鍵に入れます（`virtual_rows`。見えない所で訳が届いても、鍵が変わって測り直す）。
+    ///
+    /// 表は本文全体をキーに引くので、毎フレーム全部の行で引くと会話が長いほど重くなります。訳の様子がどれも変わって
+    /// いない間は、前に作った鍵を軽い見分け（`virtual_rows::body_mark`）で引きます。
     pub(crate) fn layout_key(&mut self, text: &str) -> u64 {
+        let now = (
+            self.runner.is_some(),
+            self.auto,
+            self.states.revision,
+            self.originals.revision,
+        );
+        if self.layouts.0 != now || self.layouts.1.len() >= MAX_LAYOUTS {
+            self.layouts = (now, HashMap::new());
+        }
+        let mark = crate::virtual_rows::key(crate::virtual_rows::body_mark(text));
+        if let Some(&known) = self.layouts.1.get(&mark) {
+            return known;
+        }
+        let key = self.make_layout_key(text);
+        self.layouts.1.insert(mark, key);
+        key
+    }
+
+    fn make_layout_key(&mut self, text: &str) -> u64 {
         use std::hash::{Hash, Hasher};
         let offers = self.offers(text);
         let mut hasher = std::collections::hash_map::DefaultHasher::new();

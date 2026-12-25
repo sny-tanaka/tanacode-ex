@@ -762,38 +762,57 @@ fn sub_galley(ui: &Ui, sub: Sub<'_>, width: f32) -> Arc<egui::Galley> {
 /// `text` を、`terms` のどれかに当たる所（大文字と小文字は区別しない）とそれ以外に分けます（並びの順、当たりは真）。
 /// 当たりが重なるときは、先に始まる方（同じなら長い方）を取ります。
 pub(crate) fn highlight_parts<'t>(text: &'t str, terms: &[String]) -> Vec<(&'t str, bool)> {
-    let lower = text.to_lowercase();
-    // 小文字にして字の長さが変わる字があると位置がずれるので、そのときは強調しない。
-    if lower.len() != text.len() {
-        return vec![(text, false)];
-    }
+    let (folded, origins) = fold_case(text);
     let terms: Vec<String> = terms
         .iter()
-        .map(|term| term.to_lowercase())
+        .map(|term| fold_case(term).0)
         .filter(|term| !term.is_empty())
         .collect();
     let mut parts = Vec::new();
+    // `at` は `text` の中、`from` は `folded` の中の、まだ分けていない所の頭。
     let mut at = 0;
+    let mut from = 0;
     while at < text.len() {
         let found = terms
             .iter()
             .filter_map(|term| {
-                lower[at..]
+                folded[from..]
                     .find(term.as_str())
-                    .map(|start| (at + start, term.len()))
+                    .map(|start| (from + start, term.len()))
             })
             .min_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
         let Some((start, len)) = found else {
             parts.push((&text[at..], false));
             break;
         };
-        if start > at {
-            parts.push((&text[at..start], false));
+        let hit = origins[start].start..origins[start + len - 1].end;
+        if hit.start > at {
+            parts.push((&text[at..hit.start], false));
         }
-        parts.push((&text[start..start + len], true));
-        at = start + len;
+        parts.push((&text[hit.clone()], true));
+        at = hit.end;
+        // 1 文字が 2 文字に変わるとき、その途中からは探さない。
+        from = start + len;
+        while origins.get(from).is_some_and(|origin| origin.start < at) {
+            from += 1;
+        }
     }
     parts
+}
+
+/// 大文字と小文字の区別を無くした文字列と、その各バイトの元になった文字の `text` の中の範囲。
+/// 小文字にするとバイト数が変わる文字（İ・Ω など）があるので、位置は必ずこの範囲で元に戻します。
+fn fold_case(text: &str) -> (String, Vec<std::ops::Range<usize>>) {
+    let mut folded = String::with_capacity(text.len());
+    let mut origins = Vec::with_capacity(text.len());
+    for (start, c) in text.char_indices() {
+        for lower in c.to_lowercase() {
+            // ギリシャ文字の語末の ς は、大文字にすると σ と同じ Σ になる。
+            folded.push(if lower == 'ς' { 'σ' } else { lower });
+        }
+        origins.resize(folded.len(), start..start + c.len_utf8());
+    }
+    (folded, origins)
 }
 
 /// 右の印の幅（印が無ければ 0）。
@@ -1952,6 +1971,22 @@ mod tests {
             highlight_parts("", &terms(&["税"])),
             Vec::<(&str, bool)>::new()
         );
+    }
+
+    #[test]
+    fn 小文字にするとバイト数が変わる文字があっても_正しい所を強調する() {
+        let parts = |text: &'static str, term: &str| highlight_parts(text, &[term.to_owned()]);
+        // İ は 2 → 3 バイト、オームの記号は 3 → 2 バイトになり、合計は変わらない。
+        assert_eq!(
+            parts("İ日本語\u{2126}", "日本"),
+            [("İ", false), ("日本", true), ("語\u{2126}", false)]
+        );
+        assert_eq!(
+            parts("İstanbul 5 \u{2126}", "stanbul"),
+            [("İ", false), ("stanbul", true), (" 5 \u{2126}", false)]
+        );
+        assert_eq!(parts("aİİ", "i"), [("a", false), ("İ", true), ("İ", true)]);
+        assert_eq!(parts("ΟΔΟΣ", "οδος"), [("ΟΔΟΣ", true)]);
     }
 
     #[test]

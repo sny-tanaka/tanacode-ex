@@ -69,6 +69,11 @@ raw-window-handle = "0.6"
 name = "tanacode-ex-helper"
 path = "src/bin/cef_helper.rs"
 
+# メニューはメインスレッドでしか作れないので、Rust のテストの仕組み（別のスレッドで動かす）を使わない。
+[[test]]
+name = "app_menu"
+harness = false
+
 [dev-dependencies]
 # wgpu: 画面の写真を撮るテスト（`cargo test screenshots -- --ignored`）で、画面の外に描くため。
 egui_kittest = { version = "0.38", features = ["wgpu"] }

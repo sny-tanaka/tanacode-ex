@@ -69,6 +69,20 @@ fn worktree_shape(workspace: &Path, branch: &str) -> Option<OwnWorktree> {
     })
 }
 
+/// `workspace` の直下に、git が必ず先に読む置き場があるか（`.git` のファイルか、`HEAD`・`objects`・`refs` のそろった
+/// `.git` のフォルダ）。git は、中身のそろわない `.git` のフォルダを飛ばして `workspace` そのものを置き場として読むことが
+/// あるので、フォルダがあるだけでは真にしない。
+pub(crate) fn has_git_dir(workspace: &Path) -> bool {
+    let git = workspace.join(".git");
+    let Ok(meta) = std::fs::metadata(&git) else {
+        return false;
+    };
+    meta.is_file()
+        || (git.join("HEAD").symlink_metadata().is_ok()
+            && git.join("objects").is_dir()
+            && git.join("refs").is_dir())
+}
+
 /// ホームフォルダ（`HOME`。シンボリックリンクを解いたもの）。分からなければ `None`（そのときファイルの書き換えは
 /// 安全とみなされない）。
 pub(crate) fn home_dir() -> Option<PathBuf> {
@@ -387,5 +401,28 @@ mod tests {
                 network: false,
             })
         );
+    }
+
+    #[test]
+    fn git_の置き場は_ファイルか中身のそろったフォルダだけ() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = dir.path().join(".git");
+        assert!(!has_git_dir(dir.path()));
+        // git は中身のそろわないフォルダを飛ばすので、あるとみなさない。
+        std::fs::create_dir(&git).unwrap();
+        assert!(!has_git_dir(dir.path()));
+        std::fs::create_dir(git.join("objects")).unwrap();
+        std::fs::create_dir(git.join("refs")).unwrap();
+        assert!(!has_git_dir(dir.path()));
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/main").unwrap();
+        assert!(has_git_dir(dir.path()));
+        // worktree の `.git` はファイル。
+        let tree = tempfile::tempdir().unwrap();
+        std::fs::write(tree.path().join(".git"), "gitdir: /x").unwrap();
+        assert!(has_git_dir(tree.path()));
+        // 作業フォルダの上のフォルダにあるだけでは、あるとみなさない。
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        assert!(!has_git_dir(&sub));
     }
 }

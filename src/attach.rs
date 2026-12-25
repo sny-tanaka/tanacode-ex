@@ -785,7 +785,8 @@ impl TanacodeApp {
         self.open_request(index, &mut out.request, entry_quote::closed(quote.as_ref()));
         self.agents[index].mentioned_resources = resources;
         let item = ChatItem::User(out.shown);
-        if let Err(key) = self.start_run(index, item, out.request, &out.title, now) {
+        let source = crate::judge::TaskSource::User;
+        if let Err(key) = self.start_run(index, item, out.request, &out.title, source, now) {
             self.take_back(&out.placed);
             return SendOutcome::refused(self.l.t(key));
         }

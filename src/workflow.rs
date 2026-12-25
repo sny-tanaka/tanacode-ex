@@ -832,7 +832,7 @@ fn script_named(places: &[&Path], name: &str) -> Option<(PathBuf, Script)> {
         .iter()
         .flat_map(|place| script_files(place))
         .find_map(|path| {
-            let source = std::fs::read_to_string(&path).ok()?;
+            let source = crate::tools::read_text_file(&path).ok()?;
             let script = parse_script(&source).ok()?;
             (script.meta.name == name).then_some((path, script))
         })

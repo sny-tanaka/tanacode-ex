@@ -685,6 +685,10 @@ pub(crate) struct AgentEnv {
     pub channel: Option<crate::channel_memo::ChannelEnv>,
     /// 今の作業のきっかけ（メンションされた投稿や、人の依頼の言葉）。最適化圧縮のあとの再開の文に 1 つだけ持ち越します。
     pub request: String,
+    /// `request` を誰が書いたか（判定への文に書く）。
+    pub request_from: crate::judge::TaskSource,
+    /// 人の最後の依頼（`request` が人の文でないとき、判定に別に見せる）。
+    pub user_request: Option<String>,
     /// 裏で動かすコマンドと、その持ち主のエージェント。
     pub background: Option<(crate::background::Background, String)>,
     /// 利用者のターミナルと、このエージェントの ID。
@@ -5530,8 +5534,7 @@ impl Refuser {
 /// - MCP の設定: 内蔵の一覧どおりのサーバーを足すとき以外。
 /// - MCP サーバーの起動: キーチェーンのキー・環境変数・値をそのまま書いたヘッダーを送るとき（送り先を人が確かめる）と、
 ///   `headersHelper` のコマンドを動かすとき。
-/// - MCP と言語サーバーで、判定に見せられない物があるとき（`PermissionDetail::judged`。伏せた所に動かす物を隠して、判定を
-///   通させない）。
+/// - 判定に全部を見せられないとき（`PermissionDetail::judged`。伏せた所や上限で省いた所に動く物を隠して判定を通させない）。
 fn human_only(detail: &PermissionDetail) -> bool {
     if detail.judged().is_none() {
         return true;
@@ -5680,6 +5683,8 @@ async fn judge_step(
         .unwrap_or_default();
     let material = crate::judge::Material {
         task: &env.request,
+        task_from: env.request_from,
+        user_request: env.user_request.as_deref(),
         folder: &folder,
         detail,
         risk,
@@ -5770,6 +5775,8 @@ async fn ask_master(
         member: answers.member.clone(),
         from_master: env.master.is_some(),
         task: env.request.clone(),
+        task_from: env.request_from,
+        user_request: env.user_request.clone(),
         channel: answers.channel.clone(),
         purpose: answers.purpose.clone(),
         subject,
@@ -5876,7 +5883,7 @@ async fn route_of(
     detail: &PermissionDetail,
     file: Option<crate::delegation::FileTarget>,
 ) -> crate::delegation::Route {
-    let (args, repository_program) = match detail {
+    let (args, git_dir, repository_program) = match detail {
         PermissionDetail::Command { command, .. } => {
             // シンボリックリンクを解く・プラグインを読む（ファイルシステムを待つ）ので、非同期の流れを止めないよう別の
             // スレッドで。
@@ -5887,14 +5894,15 @@ async fn route_of(
                 let bins = crate::plugins::repository_bin_dirs(&roots);
                 (
                     crate::delegation_facts::arg_paths(&workspace, &command),
+                    crate::delegation_facts::has_git_dir(&workspace),
                     crate::delegation_facts::from_repository_bin(&command, &bins),
                 )
             })
             .await
             // 確かめられなければ、安全とみなさない側にする。
-            .unwrap_or((None, true))
+            .unwrap_or((None, false, true))
         }
-        _ => (None, false),
+        _ => (None, false, false),
     };
     let facts = crate::delegation::Facts {
         // 専用の worktree の中で働いていれば、その worktree（worktree・ブランチを消すコマンドが自身の物かも見分ける）。
@@ -5903,6 +5911,7 @@ async fn route_of(
         home: file.as_ref().and(env.home.clone()),
         file,
         args,
+        git_dir,
     };
     crate::delegation::unless_repository_program(
         crate::delegation::classify(detail, &facts),
@@ -6602,6 +6611,35 @@ async fn delegate_task(
     }
 }
 
+/// `script_path` のスクリプトを、`read_workspace_file` と同じ決まり（読む先の確かめ・大きさの上限・通常のファイルだけ）で
+/// 読みます。読めないか、読む確認が通らなければ、モデルに返すエラー。
+async fn read_script(env: &AgentEnv, agent: &str, path: &str) -> Result<String, ToolResult> {
+    let failed = |error: String| ToolResult::error(format!("{path}: {error}"));
+    let prepared = tools::prepare_in(tools::READ_FILE, &json!({ "path": path }), file_roots(env))
+        .map_err(ToolResult::error)?;
+    let prepared = guard_attached(env, prepared)
+        .await
+        .map_err(ToolResult::error)?;
+    authorize_with(
+        env,
+        agent,
+        None,
+        prepared.permission.as_ref(),
+        prepared.file.clone(),
+    )
+    .await?;
+    let Some(file) = prepared.read_path().map(Path::to_path_buf) else {
+        return Err(failed(
+            "この Mac のファイルではないため、読み込めません。".to_owned(),
+        ));
+    };
+    // ファイルシステムを待つので、非同期の流れを止めないよう別のスレッドで。
+    tokio::task::spawn_blocking(move || tools::read_text_file(&file))
+        .await
+        .map_err(|error| failed(error.to_string()))?
+        .map_err(failed)
+}
+
 /// run_workflow: スクリプトを読み、確かめてから動かし、終わったら戻り値を返します。
 async fn run_workflow(
     env: &AgentEnv,
@@ -6632,13 +6670,13 @@ async fn run_workflow(
     {
         script.to_owned()
     } else if let Some(path) = args["script_path"].as_str().filter(|text| !text.is_empty()) {
-        match std::fs::read_to_string(path) {
+        match read_script(env, agent, path).await {
             Ok(text) => text,
-            Err(error) => return ToolResult::error(format!("{path}: {error}")),
+            Err(refused) => return refused,
         }
     } else if let Some(name) = args["name"].as_str().filter(|text| !text.is_empty()) {
         match workflow::find_saved(&dirs, &plugin_scripts, name) {
-            Ok((path, _)) => match std::fs::read_to_string(&path) {
+            Ok((path, _)) => match tools::read_text_file(&path) {
                 Ok(text) => text,
                 Err(error) => return ToolResult::error(format!("{}: {error}", path.display())),
             },
@@ -7066,6 +7104,8 @@ mod tests {
             memo: None,
             channel: None,
             request: String::new(),
+            request_from: Default::default(),
+            user_request: None,
             background: None,
             compact: None,
             workflows: None,
@@ -7474,6 +7514,8 @@ mod tests {
             memo: None,
             channel: None,
             request: String::new(),
+            request_from: Default::default(),
+            user_request: None,
             background: None,
             compact: None,
             workflows: None,
@@ -9445,6 +9487,8 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
     fn leaves_as(detail: &PermissionDetail) -> String {
         let origin = crate::judge::Origin::Agent;
         let judge = crate::judge::prompt(&crate::judge::Material {
+            task_from: crate::judge::TaskSource::User,
+            user_request: None,
             task: "t",
             folder: "f",
             detail,
@@ -14580,6 +14624,8 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             memo: None,
             channel: None,
             request: String::new(),
+            request_from: Default::default(),
+            user_request: None,
             background: None,
             compact: None,
             workflows: None,
@@ -15136,6 +15182,8 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"見まし�
             memo: None,
             channel: None,
             request: String::new(),
+            request_from: Default::default(),
+            user_request: None,
             background: None,
             compact: None,
             workflows: Some((crate::workflow::WorkflowStore::memory(), "me".to_owned())),
@@ -15647,6 +15695,8 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"見まし�
             memo: None,
             channel: None,
             request: String::new(),
+            request_from: Default::default(),
+            user_request: None,
             background: None,
             compact: None,
             workflows: None,
@@ -19704,6 +19754,8 @@ sleep 30
             memo: None,
             channel: None,
             request: String::new(),
+            request_from: Default::default(),
+            user_request: None,
             background: None,
             compact: None,
             workflows: None,
@@ -19750,5 +19802,109 @@ sleep 30
         ));
         assert!(result.is_error);
         assert!(result.content.contains("使用が許可されていないツール"));
+    }
+
+    #[tokio::test]
+    async fn 判定に全部を見せられない長さのコマンドは_判定に回さず人に聞く() {
+        let (mut env, rx) = ask_env(None);
+        let judge = crate::judge::tests::FakeJudge::answering(
+            r#"{"decision":"allow","reason":"見えた所は問題ない"}"#,
+        );
+        env.judge = judge.seat();
+        // 届いた確認を受けて答えずに閉じる画面。
+        let ui = std::thread::spawn(move || {
+            rx.iter()
+                .any(|event| matches!(event, UiEvent::Permission(_)))
+        });
+        let padding = "a".repeat(crate::master_ask::MAX_CONTENT_CHARS + 100);
+        let detail = PermissionDetail::Command {
+            command: format!("echo {padding} ; touch after.txt"),
+            timeout_secs: 120,
+            background: false,
+        };
+        let asked = authorize(&env, "agent", None, Some(&detail)).await;
+        assert!(asked.is_err());
+        drop(env);
+        assert!(ui.join().unwrap(), "人に確認が出ていない");
+        assert_eq!(judge.asked(), 0);
+    }
+
+    #[tokio::test]
+    async fn run_workflow_のスクリプトは通常のファイルだけを待たずに読む() {
+        let work = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let (mut env, _rx) = ask_env(None);
+        env.workspace = work.path().to_path_buf();
+        std::fs::write(work.path().join("flow.js"), "return 1;").unwrap();
+        // 相対パスは作業フォルダから読む。機微でない外のファイルは確認なしで読む。
+        let read = read_script(&env, "a", "flow.js").await;
+        assert_eq!(read.ok().as_deref(), Some("return 1;"));
+        let plain = outside.path().join("plain.js");
+        std::fs::write(&plain, "return 2;").unwrap();
+        let read = read_script(&env, "a", &plain.to_string_lossy()).await;
+        assert_eq!(read.ok().as_deref(), Some("return 2;"));
+        std::fs::write(work.path().join("big.js"), vec![b'x'; 5 * 1024 * 1024 + 1]).unwrap();
+        assert!(read_script(&env, "a", "big.js").await.is_err());
+        // FIFO は書き手を待たずに断る。開いて待つとテストが終わらないので別のスレッドが時間を見て書き手をつなぐ。
+        let fifo = outside.path().join("pipe.js");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(made.unwrap().success());
+        let (done, waiting) = mpsc::channel::<()>();
+        let writer = fifo.clone();
+        let guard = std::thread::spawn(move || {
+            let limit = std::time::Duration::from_secs(10);
+            let stuck = waiting.recv_timeout(limit).is_err();
+            if stuck {
+                drop(std::fs::OpenOptions::new().write(true).open(writer));
+            }
+            stuck
+        });
+        let refused = read_script(&env, "a", &fifo.to_string_lossy()).await;
+        let _ = done.send(());
+        assert!(!guard.join().unwrap(), "FIFO を開いて待った");
+        assert!(refused.unwrap_err().content.contains("通常のファイル"));
+    }
+
+    #[tokio::test]
+    async fn run_workflow_のスクリプトも外の機微な場所なら確かめる() {
+        let base = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(base.path()).unwrap();
+        for dir in ["work", "home/.ssh"] {
+            std::fs::create_dir_all(base.join(dir)).unwrap();
+        }
+        let secret = base.join("home/.ssh/flow.js");
+        std::fs::write(&secret, "return 1;").unwrap();
+        let (mut env, rx) = ask_env(None);
+        env.workspace = base.join("work");
+        env.home = Some(base.join("home"));
+        let ui = std::thread::spawn(move || {
+            rx.iter().any(|event| {
+                matches!(event, UiEvent::Permission(request)
+                    if matches!(request.detail, PermissionDetail::ReadOutside { .. }))
+            })
+        });
+        let read = read_script(&env, "a", &secret.to_string_lossy()).await;
+        assert!(read.is_err());
+        drop(env);
+        assert!(ui.join().unwrap(), "確認が出ていない");
+    }
+
+    #[tokio::test]
+    async fn git_の置き場が無い作業フォルダの_git_のコマンドは判定に回す() {
+        use crate::delegation::{CommandRisk, Risk, Route, SafeKind};
+        let work = tempfile::tempdir().unwrap();
+        let (mut env, rx) = ask_env(None);
+        env.workspace = work.path().to_path_buf();
+        let status = || json!({"command": "git status"});
+        assert_eq!(
+            route_for(&env, &rx, "run_command", status()).await,
+            Route::AskMaster(Risk::Command(CommandRisk::NoGitDir))
+        );
+        assert!(crate::worktree::tests::git_available());
+        crate::worktree::tests::init_repo(work.path());
+        assert!(matches!(
+            route_for(&env, &rx, "run_command", status()).await,
+            Route::Safe(SafeKind::ReadOnlyCommand(_))
+        ));
     }
 }

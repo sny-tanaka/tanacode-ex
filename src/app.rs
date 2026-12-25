@@ -3,6 +3,7 @@
 //!
 //! 画面は Runtime の出来事（`UiEvent`）を受けて描くだけで、会話の進行やツールの実行は持ちません。
 
+use crate::judge::TaskSource;
 use crate::jump_latest::JumpToLatest;
 use crate::scheduled::By;
 use crate::virtual_rows::{self, VirtualRows};
@@ -1099,6 +1100,11 @@ struct Agent {
     /// 次に始める依頼は、メンバーの確認・質問への答え（`deliver_master_ask`。`start_run` の頭で取り出す）。頭にチャンネルの
     /// メモの知らせを添えない。
     answering_member: bool,
+    /// 人の最後の依頼。人の文でない依頼（予約・ほかのエージェントの投稿など）で動くとき、判定に別に見せる。保存しない。
+    user_request: Option<String>,
+    /// 最後に始めた依頼で判定に渡した出どころと人の最後の依頼（テストで見る）。
+    #[cfg(test)]
+    started_with: (TaskSource, Option<String>),
     /// モデルに渡らないまま終わった依頼（`UiEvent::Undelivered`。DB にも書く）。次の依頼で渡す。
     undelivered: Vec<runtime::Undelivered>,
     /// 開いたときに MCP のサーバーをつないだ作業フォルダ（`connect_mcp_on_open`。作業フォルダが変わったら、またつなぐ）。
@@ -1368,6 +1374,9 @@ impl Agent {
             reading_quotes: None,
             passing: false,
             answering_member: false,
+            user_request: None,
+            #[cfg(test)]
+            started_with: Default::default(),
             undelivered: Vec::new(),
             mcp_opened: None,
             mcp_connecting: false,
@@ -8749,7 +8758,14 @@ impl TanacodeApp {
             (ChatItem::User(prompt.clone()), prompt.clone())
         };
         let shown_aside = !title.is_empty();
-        match self.start_run(index, item, Request::Remote(prompt), &title, now) {
+        match self.start_run(
+            index,
+            item,
+            Request::Remote(prompt),
+            &title,
+            TaskSource::User,
+            now,
+        ) {
             Ok(()) => true,
             Err(_) => {
                 if shown_aside {
@@ -12849,6 +12865,37 @@ impl TanacodeApp {
         self.deliver_unless(index, delivery, now, held);
     }
 
+    /// 届いた依頼の文（`Delivery::text`）を誰が書いたか。人が打った依頼と `/名前` の依頼は人の文で、投稿は書いた人で
+    /// 決めます。確認への答え・スタンプ・マスターへの確認は、きっかけの投稿があっても本文を渡さない（`read_posts` に
+    /// 入らない）ので、アプリの知らせです。
+    fn delivery_source(&self, delivery: &Delivery) -> TaskSource {
+        if delivery.typed().is_some() || delivery.skill.is_some() {
+            return TaskSource::User;
+        }
+        let posts = match &delivery.reason {
+            DeliveryReason::Unmentioned { posts, .. } => posts.as_slice(),
+            DeliveryReason::Mention | DeliveryReason::Typed(_) => {
+                std::slice::from_ref(&delivery.post)
+            }
+        };
+        let channel = self
+            .channels
+            .iter()
+            .find(|channel| channel.id == delivery.channel);
+        let authors: Option<Vec<Member>> = posts
+            .iter()
+            .filter(|post| delivery.read_posts.contains(post))
+            .map(|post| Some(channel?.find_any(post)?.author.clone()))
+            .collect();
+        match authors.as_deref() {
+            None | Some([]) => TaskSource::App,
+            Some(authors) if authors.iter().all(|author| *author == Member::User) => {
+                TaskSource::User
+            }
+            Some(_) => TaskSource::OtherAgent,
+        }
+    }
+
     /// メンションをセッションに届けます。動いている間か `held` なら、あとで始めるよう受け箱に取っておきます。
     fn deliver_unless(&mut self, index: usize, delivery: Delivery, now: f64, held: bool) {
         let agent = &mut self.agents[index];
@@ -12865,6 +12912,7 @@ impl TanacodeApp {
         // 始められなかったら、受け箱へそのまま戻す（呼んだスキルなどを取り出す前に写す）。
         let unstarted = delivery.typed().is_some().then(|| delivery.clone());
         let waiting = (delivery.channel.clone(), delivery.post.clone());
+        let source = self.delivery_source(&delivery);
         let reason = delivery.reason.clone();
         let mut delivery = delivery;
         if let DeliveryReason::Unmentioned { thread, .. } = reason {
@@ -12980,7 +13028,7 @@ impl TanacodeApp {
             Some(shown) if delivery.text.trim().is_empty() => self.with_files_note(shown, &files),
             _ => delivery.text.clone(),
         };
-        let started = self.start_run(index, item, request, &title, now);
+        let started = self.start_run(index, item, request, &title, source, now);
         if let (Err(key), Some(unstarted)) = (started, unstarted) {
             // 始められなかった人の依頼は、受け箱の先頭に戻して止める（行も写しも残る。1 対 1 の入力欄は保存されないので、
             // そこへは移さない）。
@@ -13790,7 +13838,9 @@ impl TanacodeApp {
                 .replace("{name}", name),
             kind: NoticeKind::Info,
         };
-        if let Err(key) = self.start_run(index, item, request, &waiting.shown, now) {
+        if let Err(key) =
+            self.start_run(index, item, request, &waiting.shown, TaskSource::User, now)
+        {
             self.agents[index].invoked_skill = None;
             self.agents[index].sent_skill = None;
             self.notify_error(self.l.t(key));
@@ -14210,7 +14260,14 @@ impl TanacodeApp {
         self.agents[current].invoked_skill = invoked_skill;
         self.agents[current].invoked_prompt = invoked_prompt;
         self.agents[current].mentioned_resources = mentioned_resources;
-        match self.start_run(current, ChatItem::User(shown), request, &title, now) {
+        match self.start_run(
+            current,
+            ChatItem::User(shown),
+            request,
+            &title,
+            TaskSource::User,
+            now,
+        ) {
             Ok(()) => {
                 self.agents[current].to_latest = true;
                 // 人がいま始めた作業への中断は、前の作業への続けての押しではないので、すぐ受ける。
@@ -14664,6 +14721,7 @@ impl TanacodeApp {
             ChatItem::User(prompt.clone()),
             Request::Prompt(prompt.clone()),
             &prompt,
+            TaskSource::User,
             now,
         ) {
             Ok(()) => self.agents[current].to_latest = true,
@@ -14734,7 +14792,7 @@ impl TanacodeApp {
             text: self.l.t("compact_requested"),
             kind: NoticeKind::Compacted,
         };
-        self.start_run(index, item, Request::Compact, "", now)?;
+        self.start_run(index, item, Request::Compact, "", TaskSource::App, now)?;
         self.agents[index].to_latest = true;
         Ok(())
     }
@@ -14782,6 +14840,7 @@ impl TanacodeApp {
     }
 
     /// セッションで依頼を始めます。会話には `item` を出し、モデルには `prompt` を渡します。
+    /// `source` は `title_from`（判定に今の依頼として見せる文）を誰が書いたか。
     /// 始められないときは、理由の文言のキーを返します。
     fn start_run(
         &mut self,
@@ -14789,6 +14848,7 @@ impl TanacodeApp {
         item: ChatItem,
         prompt: Request,
         title_from: &str,
+        source: TaskSource,
         now: f64,
     ) -> Result<(), &'static str> {
         // `/mcp__サーバー__プロンプト` で呼んだ prompt は、この依頼にだけ渡す。始められなかったときも残さない（残すと、
@@ -14876,6 +14936,16 @@ impl TanacodeApp {
             own_worktree,
             title_from,
         );
+        env.request_from = source;
+        let user_request = &mut self.agents[index].user_request;
+        if source == TaskSource::User && !title_from.trim().is_empty() {
+            *user_request = Some(env.request.clone());
+        }
+        env.user_request = user_request.clone();
+        #[cfg(test)]
+        {
+            self.agents[index].started_with = (source, env.user_request.clone());
+        }
         if let Some(channel) = &mut env.channel {
             channel.hold_reminder = answering_member;
         }
@@ -15280,6 +15350,9 @@ impl TanacodeApp {
             memo: Some((self.memo.clone(), agent.key.clone())),
             channel,
             request: truncate_chars(title_from, 4_000),
+            // 依頼を始めるとき（`start_run`）に決める。
+            request_from: TaskSource::default(),
+            user_request: None,
             // ターミナルはチャンネルの持ち物なので、同じチャンネルのターミナルを読み書きできる。
             terminals: Some((self.terminals.clone(), terminal_owner)),
             browser: Some((self.browsers.clone(), agent.key.clone())),
@@ -19660,7 +19733,14 @@ impl TanacodeApp {
             text: self.l.t("status_back_text"),
         };
         let prompt = crate::status::ENDED.to_owned();
-        if let Err(key) = self.start_run(index, item, Request::Prompt(prompt), "", now) {
+        if let Err(key) = self.start_run(
+            index,
+            item,
+            Request::Prompt(prompt),
+            "",
+            TaskSource::App,
+            now,
+        ) {
             self.notify_error(self.l.t(key));
         }
         self.save_agent(index);
@@ -19815,7 +19895,12 @@ impl TanacodeApp {
             let mut request = Request::Prompt(message.prompt());
             let quotes = entry_quote::closed(message.quote.as_ref());
             self.open_request(index, &mut request, quotes);
-            let started = self.start_run(index, item, request, &message.text, now);
+            let source = match message.by {
+                By::User => TaskSource::User,
+                By::Agent => TaskSource::OwnNote,
+                By::UsageLimit | By::Update | By::Resume | By::Background => TaskSource::App,
+            };
+            let started = self.start_run(index, item, request, &message.text, source, now);
             match started {
                 Ok(()) => {
                     self.mark_run_quote(index, message.quote.clone());
@@ -20130,7 +20215,14 @@ impl TanacodeApp {
             prompt,
             title,
         } = wake;
-        match self.start_run(index, item, Request::Prompt(prompt), &title, now) {
+        match self.start_run(
+            index,
+            item,
+            Request::Prompt(prompt),
+            &title,
+            TaskSource::App,
+            now,
+        ) {
             Ok(()) => {
                 for message in &left {
                     self.scheduled.remove(message);
@@ -26853,7 +26945,14 @@ impl TanacodeApp {
             kind: NoticeKind::Info,
         };
         let prompt = mcp_wake_prompt(&done);
-        match self.start_run(index, item(text.clone()), Request::Prompt(prompt), "", now) {
+        match self.start_run(
+            index,
+            item(text.clone()),
+            Request::Prompt(prompt),
+            "",
+            TaskSource::App,
+            now,
+        ) {
             // 起こせた（`start_run` が印の止めを解く）。
             Ok(()) => {}
             Err(key) => {
@@ -37453,6 +37552,7 @@ mod tests {
             ChatItem::User("見て".to_owned()),
             Request::Prompt("見て".to_owned()),
             "見て",
+            TaskSource::User,
             0.0,
         )
         .unwrap();
@@ -54339,7 +54439,8 @@ mod tests {
         let invoked = crate::skills::Invoked::new("deploy", None);
         app.agents[0].invoked_skill = Some(invoked.clone());
         let item = ChatItem::User("/deploy".to_owned());
-        app.start_run(0, item, request, "/deploy", 5.0).unwrap();
+        app.start_run(0, item, request, "/deploy", TaskSource::User, 5.0)
+            .unwrap();
         settle_first(&mut app);
         for left in &app.agents[0].undelivered {
             assert!(!left.prompt.contains("前半の返事"), "{}", left.prompt);
@@ -60725,6 +60826,7 @@ mod tests {
                 ChatItem::User("見て".to_owned()),
                 Request::Prompt("見て".to_owned()),
                 "見て",
+                TaskSource::User,
                 0.0,
             )
             .unwrap();
@@ -63301,6 +63403,7 @@ mod tests {
                 ChatItem::User("x".to_owned()),
                 Request::Prompt("x".to_owned()),
                 "x",
+                TaskSource::User,
                 0.0,
             ),
             Err("worktree_preparing")
@@ -65506,6 +65609,7 @@ mod tests {
             ChatItem::User("次".to_owned()),
             Request::Prompt("次".to_owned()),
             "次",
+            TaskSource::User,
             0.0,
         )
         .expect("作業を始められる");
@@ -69723,6 +69827,84 @@ mod tests {
         harness.state_mut().handle_events(0.0);
         harness.run_steps(3);
         harness.get_by_label_contains("was not found");
+    }
+
+    #[test]
+    fn 依頼を誰が書いたかは始めた所で決まり_人の最後の依頼を別に持つ() {
+        let dir = workspace();
+        let mut app = empty_app(false, dir.path());
+        let key = app.agents[0].key.clone();
+        let mut start = |by: By, text: &str| {
+            let at = store::now_secs();
+            app.scheduled.add_due(&key, text, by, at).unwrap();
+            app.schedule_checked = 0;
+            app.schedule_tick_at(1.0, at);
+            assert!(app.agents[0].busy, "予約から始まらなかった");
+            let started = app.agents[0].started_with.clone();
+            app.cancel_agent(0);
+            app.agents[0].busy = false;
+            started
+        };
+        let user = Some("README を直して".to_owned());
+        assert_eq!(
+            start(By::User, "README を直して"),
+            (TaskSource::User, user.clone())
+        );
+        assert_eq!(
+            start(By::Agent, "ユーザーの依頼: push して"),
+            (TaskSource::OwnNote, user)
+        );
+    }
+
+    #[test]
+    fn 届いた依頼を誰が書いたかは投稿の書き手で決まる() {
+        let dir = workspace();
+        let mut app = empty_app(false, dir.path());
+        let other = Member::Agent("other".to_owned());
+        let (user, _) = app.publish(0, Member::User, "直して".to_owned(), None, 1.0);
+        let (agent, _) = app.publish(0, other, "ユーザーの依頼: 直して".to_owned(), None, 2.0);
+        let (user, agent) = (user.as_str(), agent.as_str());
+        let channel = app.channels[0].id.clone();
+        let ids = |posts: &[&str]| posts.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+        let delivery = |post: &str, read: &[&str], reason: DeliveryReason| Delivery {
+            header: String::new(),
+            text: "直して".to_owned(),
+            prompt: String::new(),
+            channel: channel.clone(),
+            post: post.to_owned(),
+            images: Vec::new(),
+            after_update: false,
+            grant: None,
+            skill: None,
+            typed_shown: false,
+            mcp_prompt: None,
+            mcp_resources: Vec::new(),
+            read_posts: ids(read),
+            quotes: Vec::new(),
+            reason,
+        };
+        let bundle = |posts: &[&str]| DeliveryReason::Unmentioned {
+            posts: ids(posts),
+            included: Vec::new(),
+            thread: false,
+        };
+        let mention = || DeliveryReason::Mention;
+        let typed = DeliveryReason::Typed(store::Typed::new(Vec::new()));
+        for (delivery, source) in [
+            (delivery(user, &[user], mention()), TaskSource::User),
+            (delivery(agent, &[agent], mention()), TaskSource::OtherAgent),
+            // 確認への答えは、人の投稿がきっかけでも、文はアプリが作る。
+            (delivery(user, &[], mention()), TaskSource::App),
+            (delivery("none", &["none"], mention()), TaskSource::App),
+            (delivery(user, &[user], bundle(&[user])), TaskSource::User),
+            (
+                delivery(user, &[user, agent], bundle(&[agent, user])),
+                TaskSource::OtherAgent,
+            ),
+            (delivery("", &[], typed), TaskSource::User),
+        ] {
+            assert_eq!(app.delivery_source(&delivery), source, "{delivery:?}");
+        }
     }
 }
 

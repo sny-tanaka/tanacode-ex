@@ -1346,6 +1346,11 @@ mod tests {
         });
         let results = deliver(&auth, &viewing, &transport, key_loader(&auth), &notice(), 1).await;
         assert_eq!(results, vec![("other".to_owned(), PushResult::Ok)]);
+        // その会話のファイルなどの画面を出している間は、確認が見えないので送る
+        viewing.update(1, |seen| seen.panel = true);
+        let results = deliver(&auth, &viewing, &transport, key_loader(&auth), &notice(), 1).await;
+        assert_eq!(results.len(), 2);
+        viewing.update(1, |seen| seen.panel = false);
         // 別の会話の知らせなら、見ている端末にも送る
         let other = Notice {
             agent: "a2".to_owned(),

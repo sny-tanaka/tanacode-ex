@@ -25582,45 +25582,22 @@ impl TanacodeApp {
             Command::Code(request) => self.answer_code_request(&request, now),
             Command::Settings(request) => self.answer_settings_request(&request, now),
             Command::Import(request) => self.answer_import_request(&request),
+            // 以前のバージョンの画面からの回答。返事は待っていない。
             Command::Permission { agent, id, reply } => {
-                let Some(index) = find(&self.agents, &agent) else {
-                    return;
-                };
-                let target = &mut self.agents[index];
-                let Some(request) = &target.pending_permission else {
-                    return;
-                };
-                if remote_permission_id(request) != id {
-                    return;
-                }
-                let Some(answer) = phone_channels::phone_permission(&request.detail, &reply) else {
-                    return;
-                };
-                target.answer_permission(answer);
+                self.answer_ask_request(&crate::remote_app::AskRequest {
+                    agent,
+                    id,
+                    deed: crate::remote_app::AskDeed::Permission(reply),
+                    answer: crate::remote_app::Answer::default(),
+                });
             }
             Command::Question { agent, id, answers } => {
-                let Some(index) = find(&self.agents, &agent) else {
-                    return;
-                };
-                let target = &mut self.agents[index];
-                let Some(pending) = &target.pending_question else {
-                    return;
-                };
-                if remote_question_id(&pending.request) != id {
-                    return;
-                }
-                let questions = &pending.request.questions;
-                let reply = match answers {
-                    None => None,
-                    Some(answers) => match phone_channels::phone_answers(questions, &answers) {
-                        Some(answers) => Some(answers),
-                        None => return,
-                    },
-                };
-                match reply {
-                    Some(answers) => self.agents[index].answer_question(answers),
-                    None => self.agents[index].dismiss_question(&self.l),
-                }
+                self.answer_ask_request(&crate::remote_app::AskRequest {
+                    agent,
+                    id,
+                    deed: crate::remote_app::AskDeed::Question(answers),
+                    answer: crate::remote_app::Answer::default(),
+                });
             }
             Command::FilesChanged { agent, change } => {
                 use crate::remote_contents::Change;
@@ -40456,6 +40433,80 @@ mod tests {
                 .any(|item| matches!(item, ChatItem::User(text) if text == "続けて"))
         );
         assert!(app.agents[0].busy);
+    }
+
+    #[test]
+    fn スマホの確認と質問への回答は_受け取ったかを返し_受け取れなければカードを残す() {
+        use serde_json::json;
+        let dir = workspace();
+        let mut app = empty_app(false, dir.path());
+        app.agent_mut().busy = true;
+        let key = app.agents[0].key.clone();
+        phone_opens(&app, &key);
+        let (answer, mut answered) = oneshot::channel();
+        app.agent()
+            .tx
+            .send(UiEvent::Permission(PermissionRequest {
+                agent: "Claude Code".to_owned(),
+                description: None,
+                detail: PermissionDetail::Command {
+                    command: "git push".to_owned(),
+                    timeout_secs: 60,
+                    background: false,
+                },
+                route: crate::delegation::Route::AskMaster(crate::delegation::Risk::NoWorktree),
+                skill_call: None,
+                master_note: None,
+                answer,
+            }))
+            .unwrap();
+        app.handle_events(0.0);
+        let id = remote_conversation_json(&app, &key)["permission"]["id"].clone();
+        let allow = |id: &serde_json::Value| json!({ "kind": "ask_permission", "agent": key, "card": id, "reply": "allow" });
+        // 違う確認への回答と、アーカイブした会話への回答は受けない
+        assert_eq!(phone_ask(&mut app, allow(&json!("old")))["state"], "gone");
+        app.agents[0].archived = true;
+        assert_eq!(phone_ask(&mut app, allow(&id))["state"], "gone");
+        app.agents[0].archived = false;
+        // 停止の途中は受け取れないと返す
+        let (cancel, _cancelled) = runtime::cancel_pair();
+        cancel.cancel();
+        app.agents[0].cancel = Some(cancel);
+        assert_eq!(phone_ask(&mut app, allow(&id))["state"], "gone");
+        assert!(app.agents[0].pending_permission.is_some());
+        app.agents[0].cancel = None;
+        assert_eq!(phone_ask(&mut app, allow(&id))["state"], "done");
+        assert!(app.agents[0].pending_permission.is_none());
+        app.handle_events(1.0);
+        assert!(answered.try_recv().is_ok());
+        // 同じ回答がもう一度届いても、次へは効かない
+        assert_eq!(phone_ask(&mut app, allow(&id))["state"], "gone");
+
+        let questions = question::parse(&json!({"questions":[
+            {"question":"Which approach?","header":"Approach","options":[
+                {"label":"Fast","description":""}, {"label":"Safe","description":""}
+            ]}
+        ]}))
+        .unwrap();
+        let (answer, _answered) = oneshot::channel();
+        app.agent()
+            .tx
+            .send(UiEvent::Question(question::QuestionRequest {
+                master_note: None,
+                agent: "Claude Code".to_owned(),
+                questions,
+                answer,
+            }))
+            .unwrap();
+        app.handle_events(2.0);
+        let id = remote_conversation_json(&app, &key)["question"]["id"].clone();
+        let reply = |picked: &str| json!({ "kind": "ask_question", "agent": key, "card": id, "answers": [{ "picked": [picked], "text": "" }] });
+        let refused = phone_ask(&mut app, reply("Nope"));
+        assert_eq!(refused["state"], "refused");
+        assert!(!refused["reason"].as_str().unwrap().is_empty());
+        assert!(app.agents[0].pending_question.is_some());
+        assert_eq!(phone_ask(&mut app, reply("Safe"))["state"], "done");
+        assert!(app.agents[0].pending_question.is_none());
     }
 
     /// スマホからの、投稿への操作 1 つ。返事を返します。

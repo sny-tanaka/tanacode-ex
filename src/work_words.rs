@@ -322,8 +322,12 @@ impl Works {
         self.works.get(id)
     }
 
+    /// 作業のきっかけの投稿を覚えます。続きを始めるときに投稿が無ければ、前の記録を残します。
     pub(crate) fn set_origin(&mut self, origin: Origin) {
         let work = origin.work.clone();
+        if origin.post.1.is_empty() && self.origins.get(&work).is_some() {
+            return;
+        }
         self.origins.put(&work, origin);
     }
 

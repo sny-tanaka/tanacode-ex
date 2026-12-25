@@ -282,6 +282,30 @@ fn バックグラウンドのコマンドの終了は_始めた作業とその�
 }
 
 #[test]
+fn 会話のカードに答えて続けた作業も_きっかけのスレッドを忘れない() {
+    let (mut app, _, _dir) = app();
+    post(&mut app, None, "@a 強制 push して");
+    let origin = app.agents[1].origin_post.clone();
+    let first = app.agents[1].work.clone();
+    // スレッドに出せず、会話に出たカード。
+    app.agents[1].origin_post = None;
+    ask_permission(&mut app, 1);
+    let allowed = reply(&mut app, 1, |agent| {
+        agent.answer_permission(PermissionAnswer::Allow);
+    });
+    finish(&mut app, 1);
+    start_answer(&mut app, 1, &allowed);
+    assert_eq!(app.agents[1].work, first);
+    assert_eq!(app.agents[1].origin_post, None);
+    finish(&mut app, 1);
+    command_ends(&mut app, &first);
+    wake(&mut app);
+    assert!(origin.is_some());
+    assert_eq!(app.agents[1].origin_post, origin);
+    finish(&mut app, 1);
+}
+
+#[test]
 fn 投稿のカードへの答えも_カードを出した作業を続ける() {
     let (mut app, _, _dir) = app();
     let root = post(&mut app, None, "@a 強制 push して");

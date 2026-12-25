@@ -721,6 +721,8 @@ pub(crate) struct AgentEnv {
     pub request_from: crate::judge::TaskSource,
     /// 人が書いた物だけを集めた物（`request` が人の文でないとき、判定に別に見せる）。
     pub user_words: crate::judge::UserWords,
+    /// 今の作業の元になった人の文（取り消せない操作を頼まれたかの判定には、これと `added` だけを見せる）。
+    pub work_words: crate::judge::UserWords,
     /// 作業の途中で人が送った追加の依頼。子エージェントの確認にも反映するので、子と分け合います。
     pub added: crate::judge::AddedNow,
     /// 作業の切れ目で届ける依頼が、順番待ちにあるか。親のエージェントだけが見ます。
@@ -5959,11 +5961,11 @@ async fn auto_step(
                     PermissionDetail::McpServer { .. } | PermissionDetail::LanguageServer { .. }
                 ) {
                 // 途中で届いた人の文も見る（「push はしないで」が前の依頼より勝つ）。
-                let words = env.added.with(&env.user_words);
+                let words = env.added.with(&env.work_words);
                 crate::judge::asked_by_user(&env.judge, detail, kind, &words, &env.tx)
                     .await
                     // 判定を待つ間に人の文が増えたら、見せた文では決めない。
-                    .filter(|_| env.added.with(&env.user_words) == words)
+                    .filter(|_| env.added.with(&env.work_words) == words)
             } else {
                 None
             };
@@ -7493,6 +7495,7 @@ mod tests {
             request: String::new(),
             request_from: Default::default(),
             user_words: Default::default(),
+            work_words: Default::default(),
             added: Default::default(),
             steer_waiting: Default::default(),
             background: None,
@@ -8320,6 +8323,7 @@ mod tests {
             request: String::new(),
             request_from: Default::default(),
             user_words: Default::default(),
+            work_words: Default::default(),
             added: Default::default(),
             steer_waiting: Default::default(),
             background: None,
@@ -13224,8 +13228,13 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         let ui = fake_master_ui(rx, desk, FakeMaster::Answer("allow", "x"));
         assert!(authorize(&env, "a", None, Some(&forced)).await.is_err());
         assert_eq!(judge.asked(), 0);
-        // 人が打った文で頼んでいれば、判定役がそれを確かめて通す。
+        // 終わった別の作業で人が頼んでいても、今の作業の元の依頼でなければ、判定に聞かず人に聞く。
         env.user_words
+            .asked("このブランチを強制 push して".to_owned());
+        assert!(authorize(&env, "a", None, Some(&forced)).await.is_err());
+        assert_eq!(judge.asked(), 0);
+        // 今の作業の元の依頼で頼んでいれば、判定役がそれを確かめて通す。
+        env.work_words
             .asked("このブランチを強制 push して".to_owned());
         assert!(authorize(&env, "a", None, Some(&forced)).await.is_ok());
         assert_eq!(judge.asked(), 1);
@@ -13247,11 +13256,11 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         assert!(from_repository.is_err());
         // 人が今のカードで許した 1 回は通る。
         env.permissions.lock().unwrap().grant(forced.clone());
-        env.user_words = Default::default();
+        env.work_words = Default::default();
         assert!(authorize(&env, "a", None, Some(&forced)).await.is_ok());
         assert!(authorize(&env, "a", None, Some(&forced)).await.is_err());
         drop(env);
-        assert_eq!(ui.join().unwrap(), [card(), card(), card()]);
+        assert_eq!(ui.join().unwrap(), [card(), card(), card(), card()]);
     }
 
     #[tokio::test]
@@ -15449,6 +15458,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             request: String::new(),
             request_from: Default::default(),
             user_words: Default::default(),
+            work_words: Default::default(),
             added: Default::default(),
             steer_waiting: Default::default(),
             background: None,
@@ -16016,6 +16026,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"見まし�
             request: String::new(),
             request_from: Default::default(),
             user_words: Default::default(),
+            work_words: Default::default(),
             added: Default::default(),
             steer_waiting: Default::default(),
             background: None,
@@ -16531,6 +16542,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"見まし�
             request: String::new(),
             request_from: Default::default(),
             user_words: Default::default(),
+            work_words: Default::default(),
             added: Default::default(),
             steer_waiting: Default::default(),
             background: None,
@@ -20643,6 +20655,7 @@ sleep 30
             request: String::new(),
             request_from: Default::default(),
             user_words: Default::default(),
+            work_words: Default::default(),
             added: Default::default(),
             steer_waiting: Default::default(),
             background: None,

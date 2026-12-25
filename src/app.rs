@@ -1128,6 +1128,10 @@ struct Agent {
     /// 人が書いた物だけを集めた物。人の文でない依頼（予約・ほかのエージェントの投稿など）で動くとき、判定に別に見せる。
     /// 保存しない。
     user_words: crate::judge::UserWords,
+    /// 今の（終わっていれば最後の）作業の元になった人の文。取り消せない操作を頼まれたかは、これだけで判定する。保存しない。
+    work_words: crate::judge::UserWords,
+    /// 会話の質問のカードを出した作業（`run_id`）。
+    asked_run: String,
     /// 最後に始めた依頼で判定に渡した出どころと人の最後の依頼（テストで見る）。
     #[cfg(test)]
     started_with: (TaskSource, crate::judge::UserWords),
@@ -1436,6 +1440,8 @@ impl Agent {
             passing: false,
             answering_member: false,
             user_words: Default::default(),
+            work_words: Default::default(),
+            asked_run: String::new(),
             #[cfg(test)]
             started_with: Default::default(),
             turn: TurnKind::Work,
@@ -1827,6 +1833,14 @@ impl Agent {
         }
     }
 
+    /// きっかけの投稿が `origin`（会話の質問なら空）の質問を、最後に始めた作業で出したか。
+    fn asked_in_last_work(&self, origin: &(String, String)) -> bool {
+        match &self.origin_post {
+            Some(post) => post == origin,
+            None => origin.0.is_empty() && self.asked_run == self.run_id,
+        }
+    }
+
     /// 質問を、答えずに取り下げます（エージェントには何も届けない）。
     fn dismiss_question(&mut self, l: &L10n) {
         if self.pending_question.take().is_some() {
@@ -1889,6 +1903,7 @@ impl Agent {
             let _ = answer.send(question::Reply::Busy);
             return false;
         }
+        self.asked_run.clone_from(&self.run_id);
         self.pending_question = Some(PendingQuestion {
             note: master_note.as_ref().map(|note| master_note_text(note, l)),
             drafts: vec![question::Draft::default(); questions.len()],
@@ -3298,6 +3313,8 @@ pub(crate) struct TanacodeApp {
     /// エージェントが自分で予約した起こしの、予約したときのきっかけの投稿（予約の ID ごと）。
     /// 起きた作業のカードを、そのスレッドに出すのに使います。保存はしません。
     wakeup_origins: HashMap<String, crate::scheduled::Origin>,
+    /// エージェントの投稿から、元になった人の依頼へたどる記録。
+    posted_words: crate::judge::PostedWords,
     /// 予約で起こす依頼を始められず、わけを会話に出した、エージェント（キー）とわけ（文言の鍵）の組。わけごとに 1 回
     /// 出し、始められたらそのエージェントの組を外します（`note_start_refused`）。
     schedule_refused: HashSet<(String, &'static str)>,
@@ -3999,6 +4016,7 @@ impl TanacodeApp {
             card_forms: Default::default(),
             plan_mode_notes: HashSet::new(),
             wakeup_origins: HashMap::new(),
+            posted_words: Default::default(),
             schedule_refused: HashSet::new(),
             usage_resume_bases: HashMap::new(),
             usage_resume_seq: 0,
@@ -12627,6 +12645,12 @@ impl TanacodeApp {
             mentions.clone(),
             quote.clone(),
         );
+        // この投稿で始まる作業が、元の人の依頼をたどれるようにする（届けるより先に）。
+        if let Member::Agent(key) = &author
+            && let Some(writer) = self.agent_index(key)
+        {
+            self.posted_words.note(&id, &self.agents[writer].work_words);
+        }
         let saved = match (&self.post_images_dir, images) {
             (_, PostImages::Saved(names)) => names,
             (Some(dir), PostImages::New(images)) if !images.is_empty() => {
@@ -13638,7 +13662,13 @@ impl TanacodeApp {
             Some(authors) if authors.iter().all(|author| *author == Member::User) => {
                 Task::User(delivery.parts.clone())
             }
-            Some(_) => Task::OtherAgent,
+            Some(_) => {
+                let words = match &delivery.reason {
+                    DeliveryReason::Mention => self.posted_words.of(&delivery.post),
+                    _ => Default::default(),
+                };
+                Task::OtherAgent(Box::new(words))
+            }
         }
     }
 
@@ -13666,6 +13696,9 @@ impl TanacodeApp {
         let unstarted = delivery.typed().is_some().then(|| delivery.clone());
         let waiting = (delivery.channel.clone(), delivery.post.clone());
         let task = self.delivery_task(&delivery);
+        if matches!(task, Task::Answers(_)) && !self.agents[index].asked_in_last_work(&waiting) {
+            self.agents[index].work_words = Default::default();
+        }
         let steer_place = self.steer_place(&delivery, &task);
         let reason = delivery.reason.clone();
         let mut delivery = delivery;
@@ -15680,6 +15713,8 @@ impl TanacodeApp {
             own_worktree,
             title_from,
         );
+        self.agents[index].work_words.start_work(&task);
+        env.work_words = self.agents[index].work_words.clone();
         env.request_from = self.agents[index].user_words.note(task, title_from);
         env.user_words = self.agents[index].user_words.clone();
         #[cfg(test)]
@@ -16095,6 +16130,7 @@ impl TanacodeApp {
             // 依頼を始めるとき（`start_run`）に決める。
             request_from: TaskSource::default(),
             user_words: Default::default(),
+            work_words: Default::default(),
             added: Default::default(),
             steer_waiting: agent.steer_waiting.clone(),
             // ターミナルはチャンネルの持ち物なので、同じチャンネルのターミナルを読み書きできる。
@@ -20840,7 +20876,8 @@ impl TanacodeApp {
             let task = match message.by {
                 By::User => Task::User(self.scheduled.parts(&message.id)),
                 By::Agent => Task::OwnNote,
-                By::UsageLimit | By::Update | By::Resume | By::Background => Task::App,
+                By::UsageLimit | By::Update | By::Resume => Task::Resume,
+                By::Background => Task::App,
             };
             let started = self.start_run(index, item, request, &message.text, task, now);
             match started {
@@ -73847,13 +73884,14 @@ mod tests {
             thread: false,
         };
         let mention = || DeliveryReason::Mention;
+        let other = || Task::OtherAgent(Box::default());
         let typed = DeliveryReason::Typed(store::Typed::new(Vec::new()));
         for (delivery, task) in [
             (
                 delivery(user, &[user], mention()),
                 Task::User(UserText::own("直して")),
             ),
-            (delivery(agent, &[agent], mention()), Task::OtherAgent),
+            (delivery(agent, &[agent], mention()), other()),
             // 確認への答えは、人の投稿がきっかけでも、文はアプリが作る。
             (delivery(user, &[], mention()), Task::App),
             (delivery("none", &["none"], mention()), Task::App),
@@ -73863,7 +73901,7 @@ mod tests {
             ),
             (
                 delivery(user, &[user, agent], bundle(&[agent, user])),
-                Task::OtherAgent,
+                other(),
             ),
             (
                 delivery("", &[], typed),
@@ -73904,6 +73942,9 @@ mod steer_tests;
 #[cfg(test)]
 #[path = "thread_work_tests.rs"]
 mod thread_work_tests;
+#[cfg(test)]
+#[path = "work_words_tests.rs"]
+mod work_words_tests;
 
 #[cfg(test)]
 #[path = "app_view_tests.rs"]

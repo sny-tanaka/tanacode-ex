@@ -52,8 +52,8 @@ impl Writer {
         use crate::judge::Task;
         match task {
             Task::User(_) => Self::User,
-            Task::OtherAgent | Task::OwnNote => Self::Agent,
-            Task::App | Task::Answers(_) => Self::Notice,
+            Task::OtherAgent(_) | Task::OwnNote => Self::Agent,
+            Task::App | Task::Resume | Task::Answers(_) => Self::Notice,
         }
     }
 }

@@ -35,7 +35,7 @@ impl TanacodeApp {
     /// 依頼 `delivery` で始める作業の、途中の依頼を受ける場所。人の依頼・質問への回答・ほかのエージェントの投稿で始めた
     /// 作業だけです（アプリの知らせで始めた作業には、何も届けない）。
     pub(super) fn steer_place(&self, delivery: &Delivery, task: &Task) -> Option<Place> {
-        (!matches!(task, Task::App | Task::OwnNote))
+        (!matches!(task, Task::App | Task::Resume | Task::OwnNote))
             .then(|| steer::place(delivery, |channel, post| self.steer_root(channel, post)))
             .flatten()
     }
@@ -186,9 +186,9 @@ impl TanacodeApp {
         let Some(Handing { delivery, .. }) = agent.handing.take() else {
             return;
         };
-        agent
-            .user_words
-            .add(crate::judge::Added::of(&delivery.parts));
+        let added = crate::judge::Added::of(&delivery.parts);
+        agent.user_words.add(added.clone());
+        agent.work_words.add(added);
         let typed = delivery.typed().map(|typed| typed.id.clone());
         let quote = entry_quote::of_delivery(&delivery);
         let at = (delivery.channel, delivery.post);

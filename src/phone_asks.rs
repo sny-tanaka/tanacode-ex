@@ -163,7 +163,7 @@ impl TanacodeApp {
 }
 
 /// スマホで MCP サーバーの質問に答えるときの印。
-fn elicitation_id(request: &elicitation::ElicitationRequest) -> String {
+pub(super) fn elicitation_id(request: &elicitation::ElicitationRequest) -> String {
     ra::fingerprint(&[
         &request.server,
         &request.message,

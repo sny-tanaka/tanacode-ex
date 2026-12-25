@@ -1491,61 +1491,103 @@ async fn listen(listener: tokio::net::TcpListener, router: Router) -> std::io::R
     .await
 }
 
-/// これより大きい伝文は、送る前に大きさを `bulk` で知らせます。届き終わるまで画面のスクリプトには何も届かず、`beat` も後ろに
-/// 並ぶので、スマホは大きさに応じて待つ時間を延ばします（`link.js`）。
-const BULK_BYTES: usize = 64 * 1024;
-/// 待つ時間を決めるときに見込む、遅い回線の速さ（1 秒あたりのバイト数）。`link.js` と同じ値です。
-const SLOW_BYTES_PER_SEC: usize = 8 * 1024;
+/// 1 つの伝文で送る大きさの上限（バイト）。これより長い物は分けて送ります。分けた物が届くたびに、スマホの画面は接続が
+/// 生きているとわかり、Mac には 1 つごとの ping への応答が届くので、遅い回線でも時間の見積もりをせずに済みます。
+/// この大きさが `Pulse::silent` の間に届かない回線（毎秒 1.5 KB 未満）は、切れているとみなします。
+const PART_BYTES: usize = 64 * 1024;
+/// 分けた伝文の頭の文字（続きがある・最後）。分けない伝文は JSON なので `{` で始まります（`link.js` の `join`）。
+const PART_MORE: char = '+';
+const PART_LAST: char = '=';
 
 /// 1 つのスマホへの接続の、送る側と生存確認。
 struct Wire {
     socket: WebSocket,
     viewing: ViewingGuard,
     pulse: Pulse,
-    /// 送った大きな伝文を、遅い回線のスマホが受け取り終わる見込みの時刻。それまで ping の応答も遅れます。
-    busy_until: std::time::Instant,
+    /// 分けた伝文を読める画面か（画面が `hello` で示す）。
+    parts: bool,
+    /// 詰まっていた書き込みが最後に進んだ時刻。長い伝文を送っている間は受け取りをしないので、応答の代わりに見ます。
+    moved: std::time::Instant,
 }
 
 impl Wire {
+    fn quiet(&self) -> Duration {
+        self.viewing.heard.at().max(self.moved).elapsed()
+    }
+
     /// 応答の無い時間を見る。長ければ会話を見ていないとみなし、切るべきなら偽。
     fn alive(&self) -> bool {
-        let quiet = self.viewing.heard.at().max(self.busy_until).elapsed();
+        let quiet = self.quiet();
         if quiet >= self.pulse.silent {
             self.viewing.silent();
         }
         quiet < self.pulse.lost
     }
 
+    /// 次に `alive` を見るまでの時間。
+    fn next_check(&self) -> Duration {
+        let quiet = self.quiet();
+        let limit = if quiet < self.pulse.silent {
+            self.pulse.silent
+        } else {
+            self.pulse.lost
+        };
+        limit.saturating_sub(quiet).max(Duration::from_millis(10))
+    }
+
     async fn send(&mut self, text: String) -> bool {
-        let size = text.len();
-        if size > BULK_BYTES {
-            let note = json!({ "type": "bulk", "size": size }).to_string();
-            if !self.push(Message::Text(note.into())).await {
+        if !self.parts || text.len() <= PART_BYTES {
+            return self.push(Message::Text(text.into())).await;
+        }
+        let mut rest = text.as_str();
+        while !rest.is_empty() {
+            let (part, next) = rest.split_at(rest.floor_char_boundary(PART_BYTES));
+            let mark = if next.is_empty() {
+                PART_LAST
+            } else {
+                PART_MORE
+            };
+            if !self
+                .push(Message::Text(format!("{mark}{part}").into()))
+                .await
+                || !self.push(Message::Ping(Vec::new().into())).await
+            {
                 return false;
             }
-            let wait = Duration::from_secs((size / SLOW_BYTES_PER_SEC) as u64);
-            self.busy_until = self.busy_until.max(std::time::Instant::now() + wait);
+            rest = next;
         }
-        self.push(Message::Text(text.into())).await
+        true
     }
 
     /// 送れたか。応答の無いスマホへの書き込みは止まったままになるので、待つ間も生存を確かめる。
     async fn push(&mut self, message: Message) -> bool {
-        let quiet_from = self.busy_until;
-        let (viewing, pulse) = (&self.viewing, self.pulse);
+        let (viewing, pulse, moved) = (&self.viewing, self.pulse, self.moved);
         let mut sending = std::pin::pin!(self.socket.send(message));
+        // すぐ書けたのは手元のバッファに入っただけなので、進んだとは数えない
+        tokio::select! {
+            biased;
+            sent = &mut sending => return sent.is_ok(),
+            () = std::future::ready(()) => {}
+        }
         loop {
+            let quiet = viewing.heard.at().max(moved).elapsed();
+            if quiet >= pulse.silent {
+                viewing.silent();
+            }
+            if quiet >= pulse.lost {
+                return false;
+            }
+            let limit = if quiet < pulse.silent {
+                pulse.silent
+            } else {
+                pulse.lost
+            };
             tokio::select! {
-                sent = &mut sending => return sent.is_ok(),
-                () = tokio::time::sleep(pulse.every) => {
-                    let quiet = viewing.heard.at().max(quiet_from).elapsed();
-                    if quiet >= pulse.silent {
-                        viewing.silent();
-                    }
-                    if quiet >= pulse.lost {
-                        return false;
-                    }
+                sent = &mut sending => {
+                    self.moved = std::time::Instant::now();
+                    return sent.is_ok();
                 }
+                () = tokio::time::sleep(limit - quiet) => {}
             }
         }
     }
@@ -1602,7 +1644,8 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String,
         socket,
         viewing,
         pulse,
-        busy_until: std::time::Instant::now(),
+        parts: hello.as_ref().is_some_and(|hello| hello["parts"] == true),
+        moved: std::time::Instant::now(),
     };
     let mut snapshot = shared.link.snapshot.clone();
     let mut opened: Option<String> = None;
@@ -2030,9 +2073,14 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String,
                     return close(&mut wire.socket, 4401).await;
                 }
             }
+            () = tokio::time::sleep(wire.next_check()) => {
+                if !wire.alive() {
+                    return;
+                }
+            }
             _ = beat.tick() => {
                 let message = json!({ "type": "beat" }).to_string();
-                if !wire.alive() || !wire.push(Message::Ping(Vec::new().into())).await || !wire.send(message).await {
+                if !wire.push(Message::Ping(Vec::new().into())).await || !wire.send(message).await {
                     return;
                 }
             }
@@ -3625,17 +3673,7 @@ mod tests {
     /// 確かめる）。
     const MESSAGE_WAIT: Duration = Duration::from_secs(30);
 
-    async fn next_text(stream: &mut WsStream) -> Option<Value> {
-        // 大きな伝文の前の知らせは、次の伝文を待つテストには関わらない
-        loop {
-            let message = next_message(stream).await?;
-            if message["type"] != "bulk" {
-                return Some(message);
-            }
-        }
-    }
-
-    async fn next_message(
+    async fn next_text(
         stream: &mut tokio_tungstenite::WebSocketStream<
             tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
         >,
@@ -6030,8 +6068,11 @@ mod tests {
             run_scene("silence"),
             json!({ "sent": 1, "release": [false, true], "alive": 1, "reconnected": true })
         );
-        // 大きな伝文が届いている途中は切らない。届いたあとは、また 50 秒で切る
-        assert_eq!(run_scene("slow_download"), json!([1, true]));
+        // 大きな伝文が少しずつ届いている間は切らない。途中で届かなくなったら、大きさによらず 50 秒でつなぎ直す
+        assert_eq!(
+            run_scene("slow_download"),
+            json!({ "during": 1, "whole": ["a1", "a2"], "stalled": [1, 2] })
+        );
         // 端末が眠っていた直後も、すぐには切らない
         let lost = |script: &str| {
             run_js(format!(
@@ -6047,13 +6088,6 @@ mod tests {
             lost("return [Link.lost(link, 3600000), tick(3620000), tick(3625000)];"),
             json!([false, false, true])
         );
-        // 1 MB は 128 秒と見込み、そのあと 50 秒待つ。見込む速さは Mac と同じ
-        assert_eq!(
-            lost("Link.bulk(link, 0, 1048576); return [tick(175000), tick(180000)];"),
-            json!([false, true])
-        );
-        assert_eq!(SLOW_BYTES_PER_SEC, 8192);
-        assert!(include_str!("../assets/remote/link.js").contains("SLOW_BYTES_PER_MS = 8.192;"));
     }
 
     #[test]
@@ -6101,7 +6135,7 @@ mod tests {
             .await
             .unwrap();
         for message in [
-            json!({ "type": "hello", "ticket": ticket, "patch": true }),
+            json!({ "type": "hello", "ticket": ticket, "patch": true, "parts": true }),
             json!({ "type": "open", "agent": "a1" }),
         ] {
             stream.send(Ws::text(message.to_string())).await.unwrap();
@@ -6151,24 +6185,84 @@ mod tests {
         until(|| !viewing.opened().contains("a1")).await;
     }
 
-    #[tokio::test]
-    async fn 大きな伝文の前に_大きさを知らせる() {
-        let (app, mut stream) = opened_with(Pulse::default()).await;
-        let list = json!({ "pad": "x".repeat(BULK_BYTES) }).to_string();
+    /// 分けた伝文を 1 つ受け取る（分けていない伝文は頭の文字が `{`）。
+    async fn next_part(stream: &mut WsStream) -> String {
+        use futures_util::StreamExt;
+        loop {
+            let message = tokio::time::timeout(MESSAGE_WAIT, stream.next()).await;
+            if let tokio_tungstenite::tungstenite::Message::Text(text) =
+                message.unwrap().unwrap().unwrap()
+            {
+                return text.to_string();
+            }
+        }
+    }
+
+    fn publish_list(app: &crate::remote_app::AppSide, list: &str) {
         app.publish(Snapshot {
-            list: list.as_str().into(),
+            list: list.into(),
             ..Snapshot::default()
         });
-        let mut before = Value::Null;
+    }
+
+    #[tokio::test]
+    async fn 大きな伝文は分けて送り_つなぐと元に戻る() {
+        let (app, mut stream) = opened_with(Pulse::default()).await;
+        let list = json!({ "pad": "あ".repeat(PART_BYTES) }).to_string();
+        publish_list(&app, &list);
+        let mut joined = String::new();
         loop {
-            let message = next_message(&mut stream).await.unwrap();
-            if message["type"] == "list" {
+            let part = next_part(&mut stream).await;
+            if part.starts_with('{') {
+                continue;
+            }
+            assert!(part.len() <= PART_BYTES + 1);
+            joined.push_str(&part[1..]);
+            if part.starts_with(PART_LAST) {
                 break;
             }
-            before = message;
         }
-        assert_eq!(before["type"], "bulk");
-        assert!(before["size"].as_u64().unwrap() > BULK_BYTES as u64);
+        assert_eq!(joined, format!("{{\"type\":\"list\",\"data\":{list}}}"));
+    }
+
+    #[tokio::test]
+    async fn 圏外になったら_大きな伝文の後や途中でも_決めた時間で見ていないとみなす() {
+        let pulse = Pulse {
+            every: Duration::from_millis(200),
+            silent: Duration::from_millis(1000),
+            lost: Duration::from_millis(2000),
+        };
+        // 大きな伝文を全部受け取ってから・途中まで受け取ってから、読むのをやめる
+        let list = json!({ "pad": "x".repeat(12 * 1024 * 1024) }).to_string();
+        for whole in [true, false] {
+            let (app, mut stream) = opened_with(pulse).await;
+            publish_list(&app, &list);
+            let mut parts = 0;
+            loop {
+                let part = next_part(&mut stream).await;
+                if !part.starts_with('{') {
+                    parts += 1;
+                }
+                if part.starts_with(PART_LAST) || (!whole && parts == 20) {
+                    break;
+                }
+                // 遅い回線。全部で `lost` より長くかかっても、読んでいる間は見ているまま
+                if whole {
+                    tokio::time::sleep(Duration::from_millis(13)).await;
+                    assert_eq!(app.link().viewing.devices_on("a1").len(), 1);
+                }
+            }
+            let gone = std::time::Instant::now();
+            let viewing = app.link().viewing;
+            until(|| viewing.devices_on("a1").is_empty()).await;
+            let took = gone.elapsed();
+            assert!(
+                took < pulse.silent + Duration::from_secs(3),
+                "{whole}: {took:?}"
+            );
+            until(|| !viewing.opened().contains("a1")).await;
+            drop(stream);
+        }
     }
 
     #[tokio::test]
@@ -6183,7 +6277,7 @@ mod tests {
             agent: "a1".to_owned(),
             title: "@a1".to_owned(),
             body: "確認".to_owned(),
-            waits: true,
+            waits: Some(crate::remote_push::Waiting::Card("p1".to_owned())),
             only: None,
         };
         let missed = |app: &crate::remote_app::AppSide| {
@@ -6253,6 +6347,13 @@ mod tests {
         let id = auth.lock().devices()[0].id.clone();
         auth.lock().remove_device(&id);
         assert_eq!(begin(&token).await, (401, json!({ "error": UNREGISTERED })));
+        // ログインで伝えるのは、登録が無いと確かめられたときだけ
+        let told = async |refusal: Refusal| {
+            let body = axum::body::to_bytes(refused(&refusal).into_body(), 1024).await;
+            serde_json::from_slice::<Value>(&body.unwrap()).unwrap()["error"].clone()
+        };
+        assert_eq!(told(Refusal::UnknownDevice).await, UNREGISTERED);
+        assert_eq!(told(Refusal::Unreadable).await, "bad request");
     }
 
     #[test]

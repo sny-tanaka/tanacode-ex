@@ -229,15 +229,23 @@ const Scenes = (() => {
       }
       return left;
     },
-    // 遅い回線で大きな一覧を受け取っている間は切らない
+    // 遅い回線で大きな一覧を受け取る。途中で圏外に出たら、大きさによらず同じ時間でつなぎ直す
     async slow_download() {
-      await start('#a=a1');
-      await Page.tell({ type: 'bulk', size: 1024 * 1024 });
-      await Page.advance(120000);
-      const during = Page.sockets.length;
-      await Page.tell({ type: 'list', data: LIST });
-      await Page.advance(60000);
-      return [during, Page.sockets.length > 1];
+      const seen = {};
+      await start('#v=agents');
+      const text = JSON.stringify({ type: 'list', data: LIST });
+      const part = (mark, from, to) => Page.socket().onmessage({ data: mark + text.slice(from, to) });
+      for (let i = 0; i < 9; i += 1) { part('+', i * 10, i * 10 + 10); await Page.advance(40000); }
+      seen.during = Page.sockets.length;
+      part('=', 90);
+      await Page.advance(10);
+      seen.whole = ['a1', 'a2'].filter((name) => Page.find('#view').textContent.includes(name));
+      part('+', 0, 10);
+      await Page.advance(45000);
+      seen.stalled = [Page.sockets.length];
+      await Page.advance(12000);
+      seen.stalled.push(Page.sockets.length);
+      return seen;
     },
     // 開き直した（Mac でファイルが変わっている）
     async restored_edit() {

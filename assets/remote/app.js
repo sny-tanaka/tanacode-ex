@@ -203,8 +203,9 @@
     socket = ws;
     link = Link.create(performance.now());
     ws.onopen = () => {
-      // patch: 会話の差分（conversation_patch）を当てられる（示さない前の版の画面には、待ち受けは毎回全部を送る）
-      ws.send(JSON.stringify({ type: 'hello', ticket: issued, patch: true }));
+      // patch: 会話の差分（conversation_patch）を当てられる（示さない以前のバージョンの画面には、待ち受けは毎回全部を送る）。
+      // parts: 分けた伝文をつなげる（link.js）
+      ws.send(JSON.stringify({ type: 'hello', ticket: issued, patch: true, parts: true }));
       sendVisible();
       sendOpen();
       cards.joined();
@@ -239,9 +240,10 @@
       retries = 0;
       Link.heard(link, performance.now());
       connection('');
+      const text = Link.join(link, event.data);
+      if (text === null) return;
       let message;
-      try { message = JSON.parse(event.data); } catch { return; }
-      if (message.type === 'bulk') return Link.bulk(link, performance.now(), message.size);
+      try { message = JSON.parse(text); } catch { return; }
       if (message.type === 'reply') return settle(message);
       if (message.type === 'changed') { if (inFiles()) changed(message.path); return; }
       if (message.type === 'scm_changed') { if (inScm()) refreshScm(); return; }

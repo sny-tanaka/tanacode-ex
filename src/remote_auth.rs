@@ -250,6 +250,8 @@ pub(crate) enum Refusal {
     BadSignature,
     UnknownChallenge,
     UnknownDevice,
+    /// 端末の登録を読めなかった（登録が無いとは限らない）。
+    Unreadable,
     UnknownSession,
     /// 続けて失敗したので待たせている（秒）。
     Wait(i64),
@@ -787,8 +789,17 @@ impl AuthState {
         if !self.valid_challenge(proof.challenge, Purpose::Login) {
             return Err(Refusal::UnknownChallenge);
         }
-        let Some(stored) = self.stored_by(|s| s.credential_id == proof.credential_id) else {
-            return Err(Refusal::UnknownDevice);
+        let (devices, complete) = self.read_devices();
+        let found = devices
+            .into_iter()
+            .find(|s| s.credential_id == proof.credential_id);
+        let Some(stored) = found else {
+            // `UnknownDevice` を受けたスマホは書きかけを消すので、登録が無いと確かめられたときだけ返す
+            return Err(if complete {
+                Refusal::UnknownDevice
+            } else {
+                Refusal::Unreadable
+            });
         };
         let counter = verify_assertion(
             rp,
@@ -967,13 +978,18 @@ impl AuthState {
     }
 
     fn stored(&self) -> Vec<Stored> {
+        self.read_devices().0
+    }
+
+    /// 登録した端末と、全部を読めたか。読めない行があっても、ほかの端末は使えるように残りを返します。
+    fn read_devices(&self) -> (Vec<Stored>, bool) {
         let Ok(mut stmt) = self.conn.prepare(
             "SELECT id, name, created_at, last_used_at, credential_id, public_key, counter, binding_key
              FROM remote_devices ORDER BY created_at DESC, id",
         ) else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
-        stmt.query_map([], |row| {
+        let rows = stmt.query_map([], |row| {
             Ok(Stored {
                 device: Device {
                     id: row.get(0)?,
@@ -986,9 +1002,18 @@ impl AuthState {
                 counter: row.get(6)?,
                 binding_key: row.get(7)?,
             })
-        })
-        .map(|rows| rows.flatten().collect())
-        .unwrap_or_default()
+        });
+        let Ok(rows) = rows else {
+            return (Vec::new(), false);
+        };
+        let mut complete = true;
+        let devices = rows
+            .filter_map(|row| {
+                complete &= row.is_ok();
+                row.ok()
+            })
+            .collect();
+        (devices, complete)
     }
 
     fn stored_by(&self, which: impl Fn(&Stored) -> bool) -> Option<Stored> {
@@ -1958,6 +1983,26 @@ pub(crate) mod tests {
                 |row| row.get(0),
             )
             .unwrap()
+    }
+
+    #[test]
+    fn 端末の登録を読めないときは_登録が無いとは返さない() {
+        let auth = RemoteAuth::memory();
+        let rp = rp();
+        let mut phone = Phone::new();
+        phone.pair(&auth, &rp);
+        let run = |sql: &str| auth.lock().conn.execute(sql, []).unwrap();
+        // 表を読めない
+        run("ALTER TABLE remote_devices RENAME TO hidden");
+        assert_eq!(phone.login(&auth, &rp).err(), Some(Refusal::Unreadable));
+        run("ALTER TABLE hidden RENAME TO remote_devices");
+        assert!(phone.login(&auth, &rp).is_ok());
+        // その端末の行だけを読めない
+        run("UPDATE remote_devices SET public_key = 5");
+        assert_eq!(phone.login(&auth, &rp).err(), Some(Refusal::Unreadable));
+        // 登録が無いとわかった
+        run("DELETE FROM remote_devices");
+        assert_eq!(phone.login(&auth, &rp).err(), Some(Refusal::UnknownDevice));
     }
 
     #[test]

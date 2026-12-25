@@ -2057,7 +2057,7 @@ impl Viewing {
             .values_mut()
             .filter(|seen| seen.watches(&notice.agent))
             .map(|seen| {
-                if notice.waits {
+                if notice.waits.is_some() {
                     seen.missed = Some((notice.clone(), std::time::Instant::now()));
                 }
                 seen.device.clone()

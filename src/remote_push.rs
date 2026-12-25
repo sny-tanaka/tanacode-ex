@@ -641,14 +641,38 @@ pub(crate) const PUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 /// （Mac の画面を止めない）。
 pub(crate) const PUSH_QUEUE: usize = 64;
 
+/// 人の回答を待っている物。知らせを送り直す前に、同じ物をまだ待っているかを確かめます。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Waiting {
+    /// 投稿のカード（投稿の ID）。
+    Card(String),
+    /// エージェントの会話の確認・質問・MCP サーバーの質問（スマホのカードの ID）と、ブラウザの操作。
+    Permission {
+        agent: String,
+        id: String,
+    },
+    Question {
+        agent: String,
+        id: String,
+    },
+    Elicitation {
+        agent: String,
+        id: String,
+    },
+    Browser {
+        agent: String,
+        id: u64,
+    },
+}
+
 /// スマホへ送る知らせ（Mac の通知と同じ文）。`agent` は押したときに開く会話（チャンネルの知らせなら空で、一覧を開く）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Notice {
     pub agent: String,
     pub title: String,
     pub body: String,
-    /// 人の回答を待っていることの知らせか。見ているはずの端末に届いていなかったら、あとからその端末へ送ります。
-    pub waits: bool,
+    /// 人の回答を待っていることの知らせなら、その相手。見ているはずの端末に届いていなかったら、あとからその端末へ送ります。
+    pub waits: Option<Waiting>,
     /// この端末にだけ送る（`None` なら全部の端末）。
     pub only: Option<String>,
 }
@@ -1275,7 +1299,7 @@ mod tests {
             agent: "a1".to_owned(),
             title: "@claude · 調べもの".to_owned(),
             body: "質問しています".to_owned(),
-            waits: true,
+            waits: Some(Waiting::Card("p1".to_owned())),
             only: None,
         }
     }
@@ -1375,7 +1399,7 @@ mod tests {
         viewing.update(1, |seen| seen.silent = false);
         // 回答を待っていない知らせは控えない
         let finished = Notice {
-            waits: false,
+            waits: None,
             ..notice()
         };
         deliver(&auth, &viewing, &transport, key_loader(&auth), &finished, 1).await;

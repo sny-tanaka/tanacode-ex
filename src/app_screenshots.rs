@@ -718,7 +718,7 @@ fn screenshots_typical_request() {
     }
 }
 
-/// 作業の切れ目で届く依頼: 待っている・渡している（× を押せない）・届いた（会話に出る）と、スレッドの行。
+/// 作業の切れ目で届く依頼: 待っている・渡している（× を押せない）・届いた（会話に出る）・届いたか分からないと、スレッドの行。
 #[test]
 #[ignore]
 fn screenshots_steer() {
@@ -764,6 +764,21 @@ fn screenshots_steer() {
         let coder = scene(app);
         hand_over(app, coder);
         app.steer_news(coder, News::Arrived);
+    });
+    shoot_with("steer-unsure", |app, _| {
+        let coder = scene(app);
+        hand_over(app, coder);
+        app.steer_news(coder, News::Unknown);
+    });
+    shoot_with("steer-unsure-thread", |app, _| {
+        let coder = scene(app);
+        let root = post_id(app, "`src/tax.ts` を直しました");
+        let at = (app.channels[0].id.clone(), root.clone());
+        let now = store::now_secs();
+        app.mark_end(coder, &at, channel::WorkEnd::Unsure { at: now });
+        app.select_channel(0);
+        app.open_thread(root);
+        side(app, WorkbenchTab::Overview);
     });
     shoot_with("steer-thread", |app, _| {
         let coder = scene(app);

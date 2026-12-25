@@ -509,6 +509,8 @@ pub(crate) enum QueueAction {
     Taken { id: String, token: String },
     /// 失敗して止めている依頼を始める（`id` は先頭の依頼）。
     Start { id: String },
+    /// 届いたか分からない依頼を、もう一度送る。
+    Resend { id: String },
     /// 途中で止まった作業の「続ける」の帯に答える。
     Offer { resume: bool },
     /// 作業 `run` を中断する。
@@ -555,6 +557,7 @@ pub(crate) fn is_queue_call(kind: &str) -> bool {
         "queue_take"
             | "queue_taken"
             | "queue_start"
+            | "queue_resend"
             | "resume_offer"
             | "stop_run"
             | "quote_row"
@@ -580,6 +583,9 @@ pub(crate) fn parse_queue_request(message: &Value) -> Option<QueueRequest> {
             token: text("token")?,
         },
         "queue_start" => QueueAction::Start {
+            id: text("queued")?,
+        },
+        "queue_resend" => QueueAction::Resend {
             id: text("queued")?,
         },
         "resume_offer" => QueueAction::Offer {

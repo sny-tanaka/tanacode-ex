@@ -779,6 +779,9 @@ fn migrate_templates(tx: &rusqlite::Transaction) -> rusqlite::Result<()> {
     )
 }
 
+/// 受け箱の行の、届いたか分からない依頼の鍵（`StoredAgent::unsure`）。
+const UNSURE_KEY: &str = "unsure";
+
 impl Db {
     /// データベースを開きます。無ければ作り、前の版（`ADDITIVE_FROM` から後）なら、中身を引き継いで今の形へ移します。
     /// それより古い版は、移し替えを持たないので、`tanacode.db.v{版}.bak` へ退け（消さない）、新しく作ります。
@@ -1505,11 +1508,14 @@ impl Db {
                 append_rows(&tx, Rows::MESSAGES, &agent.id, messages, now)?;
             }
         }
-        let inbox = agent.inbox.iter().map(|delivery| {
-            (
-                String::new(),
-                store::delivery_to_value(delivery).to_string(),
-            )
+        let unsure = agent.unsure.iter().map(|delivery| (delivery, true));
+        let waiting = agent.inbox.iter().map(|delivery| (delivery, false));
+        let inbox = unsure.chain(waiting).map(|(delivery, unsure)| {
+            let mut value = store::delivery_to_value(delivery);
+            if unsure {
+                value[UNSURE_KEY] = Value::Bool(true);
+            }
+            (String::new(), value.to_string())
         });
         save_rows(&tx, Rows::INBOX, &agent.id, inbox, now)?;
         tx.commit()
@@ -1688,6 +1694,7 @@ impl Db {
                     history: Vec::new(),
                     provider_session: store::provider_from_value(&provider),
                     inbox: Vec::new(),
+                    unsure: Vec::new(),
                     connection_id: row.get(17)?,
                     model: row.get(18)?,
                     builtins_off: serde_json::from_str(&row.get::<_, String>(19)?)
@@ -1704,7 +1711,19 @@ impl Db {
                 (agent.entries, agent.marks, agent.history) =
                     (read.entries, read.marks, read.history);
             }
-            (agent.inbox, _) = self.rows(Rows::INBOX, &agent.id, store::delivery_from_value)?;
+            let (inbox, _) = self.rows(Rows::INBOX, &agent.id, |value| {
+                Some((
+                    value[UNSURE_KEY] == true,
+                    store::delivery_from_value(value)?,
+                ))
+            })?;
+            for (unsure, delivery) in inbox {
+                if unsure {
+                    agent.unsure.push(delivery);
+                } else {
+                    agent.inbox.push(delivery);
+                }
+            }
         }
         Ok(agents)
     }

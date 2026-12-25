@@ -685,6 +685,8 @@ pub(crate) struct OwnLoop<'a> {
     pub tx: &'a UiSender,
     /// ツールの呼び出しを Runtime に渡す口。
     pub requests: tokio::sync::mpsc::Sender<ToolRequest>,
+    /// 作業の途中の依頼。親の会話でだけ渡します。途中で渡せない道では、受け口をすぐ手放します。
+    pub steers: Option<tokio::sync::mpsc::Receiver<Steer>>,
     /// Provider 側の会話の ID。親の会話でだけ渡し、続きから再開するのに使います。
     pub session: Option<&'a mut Option<String>>,
     /// CLI にコンテキストの大きさと量を聞いて、ここへ書きます。親の会話でだけ渡します。
@@ -1727,17 +1729,10 @@ pub(crate) fn accepts_tools(kind: ProviderKind, model: &str) -> bool {
 /// 作業の途中の依頼を断った接続（ID）とモデル。アプリを閉じるまで、作業の後に届ける。
 static REFUSED_STEERS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
 
-/// 作業の切れ目で依頼を届けられるか。会話を毎回丸ごと送る接続だけで、ツールを使えないモデルには切れ目がありません。
+/// 作業の切れ目で依頼を届けられるか。ツールを使えないモデルには切れ目がありません。CLI のバージョンが途中の依頼に対応して
+/// いるかは動かすまで分からないので、断られてから覚えます。
 pub(crate) fn steers(connection: &str, kind: ProviderKind, model: &str) -> bool {
-    let sends_all = match kind {
-        ProviderKind::OpenAI
-        | ProviderKind::Gemini
-        | ProviderKind::Ollama
-        | ProviderKind::Compatible => true,
-        ProviderKind::Claude | ProviderKind::Codex => false,
-    };
-    sends_all
-        && accepts_tools(kind, model)
+    accepts_tools(kind, model)
         && !REFUSED_STEERS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1745,7 +1740,68 @@ pub(crate) fn steers(connection: &str, kind: ProviderKind, model: &str) -> bool 
             .any(|(id, name)| id == connection && name == model)
 }
 
-/// ツールの結果の直後の依頼を断った接続とモデルを覚えます（Mistral の API など、並びを決めている接続先がある）。
+/// 途中の依頼をモデルに渡す文。Claude Code は自分で案内を添えるので、そのまま渡します。
+pub(crate) fn steer_prompt(kind: ProviderKind, prompt: &str) -> String {
+    match kind {
+        ProviderKind::Claude => prompt.to_owned(),
+        ProviderKind::Codex
+        | ProviderKind::OpenAI
+        | ProviderKind::Gemini
+        | ProviderKind::Ollama
+        | ProviderKind::Compatible => crate::steer::message(prompt),
+    }
+}
+
+/// 作業の途中で CLI に渡す依頼（`OwnLoop::steers`）。
+pub(crate) struct Steer {
+    pub prompt: String,
+    /// 受けたかの返事。この返事のあとに、ツールの結果を CLI へ返します。
+    pub answer: tokio::sync::oneshot::Sender<Taken>,
+}
+
+/// 途中の依頼 [`Steer`] への返事。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Taken {
+    /// CLI に書いた。届いたかは、アダプターが `Handover::passed_*` で知らせる。
+    Passed,
+    /// 今は渡せない（止めている途中・ターンの終わり・スマホから来たターン）。
+    NotNow,
+    /// この CLI では、作業の途中に渡せない。
+    Unsupported,
+}
+
+/// CLI に書き、会話に入ったとまだ分からない途中の依頼。
+struct Written {
+    /// 書くときに付けた ID。CLI は会話に入れたとき、同じ ID を付けて知らせる。
+    id: String,
+    answer: Option<tokio::sync::oneshot::Sender<Taken>>,
+}
+
+impl Written {
+    /// CLI が受け取った。待っているツールの結果を返させます。
+    fn received(&mut self) {
+        if let Some(answer) = self.answer.take() {
+            let _ = answer.send(Taken::Passed);
+        }
+    }
+}
+
+/// 次の途中の依頼を待ちます。渡す側がいなければ待ち続けます。
+async fn next_steer(steers: &mut Option<tokio::sync::mpsc::Receiver<Steer>>) -> Steer {
+    if let Some(receiver) = steers {
+        if let Some(steer) = receiver.recv().await {
+            return steer;
+        }
+        *steers = None;
+    }
+    std::future::pending().await
+}
+
+/// ターンが自分で終わったあと、渡した依頼の行方が分かるのを待つ上限。人が止めたときに Runtime が待つ長さより短くします。
+const STEER_SETTLE: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+
+/// 途中の依頼を断った接続とモデルを覚えます（Mistral の API など、並びを決めている接続先と、対応していない CLI）。
 pub(crate) fn mark_steer_refused(connection: &str, model: &str) {
     if let Ok(mut refused) = REFUSED_STEERS.lock() {
         refused.push((connection.to_owned(), model.to_owned()));

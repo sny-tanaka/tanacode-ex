@@ -2344,18 +2344,7 @@ async fn take_steer(
     overhead: usize,
     window: Option<usize>,
 ) {
-    if !env.steer_waiting.get()
-        || env.boundary.stopped()
-        || env.boundary.pausing()
-        || in_handoff(env, true)
-    {
-        return;
-    }
-    let (answer, order) = tokio::sync::oneshot::channel();
-    if env.tx.send(UiEvent::Steer(News::Next(answer))).is_err() {
-        return;
-    }
-    if let Ok(Ok(order)) = tokio::time::timeout(STEER_WAIT, order).await {
+    if let Some(order) = next_order(env).await {
         let prompt = &order.request.prompt;
         // 途中で圧縮を始める量があればそこまで。超えると、届いたとたんに会話が作り直される。
         let (used, limit) = match &env.compact {
@@ -2375,11 +2364,64 @@ async fn take_steer(
             return;
         }
         env.request_room.add(bytes);
-        // モデルが読んだ直後の確認で見落とさないよう、渡す前に判定へ反映する。
-        env.added.push(order.added, order.text);
-        // 人が頼み直したので、断った回数を数え直す。
-        *env.refusals() = Default::default();
+        note_order(env, order.added, order.text);
         env.handover.steer(order.request, history);
+    }
+}
+
+/// 切れ目で届ける依頼を画面に聞きます。止める途中・区切りで止める途中・最適化圧縮の仕上げの間は聞きません。
+async fn next_order(env: &AgentEnv) -> Option<crate::steer::Order> {
+    if !env.steer_waiting.get()
+        || env.boundary.stopped()
+        || env.boundary.pausing()
+        || in_handoff(env, true)
+    {
+        return None;
+    }
+    let (answer, order) = tokio::sync::oneshot::channel();
+    env.tx.send(UiEvent::Steer(News::Next(answer))).ok()?;
+    tokio::time::timeout(STEER_WAIT, order).await.ok()?.ok()
+}
+
+/// 途中で渡す依頼を判定に反映します。モデルが読んだ直後の確認で見落とさないよう、渡す前に呼びます。
+fn note_order(env: &AgentEnv, added: crate::judge::Added, text: String) {
+    env.added.push(added, text);
+    // 人が頼み直したので、断った回数を数え直す。
+    *env.refusals() = Default::default();
+}
+
+/// CLI が途中の依頼を受け取るのを待つ上限。過ぎたらツールの結果を先に返す（依頼は次の切れ目で届く）。
+const STEER_TAKEN_WAIT: Duration = Duration::from_secs(2);
+
+/// 自分でループを回す Provider の、作業の切れ目。ツールの結果を返す前に呼び、順番待ちに届ける依頼があれば 1 件渡します。
+/// 届いたかは、アダプターが `Handover` で知らせます。CLI は会話がいっぱいになると自分で圧縮するので、大きさは見ません。
+async fn pass_steer(
+    env: &AgentEnv,
+    steers: &tokio::sync::mpsc::Sender<provider::Steer>,
+    (connection, model): (&Connection, &str),
+) {
+    let Some(order) = next_order(env).await else {
+        return;
+    };
+    let prompt = order.request.prompt.clone();
+    note_order(env, order.added, order.text);
+    env.handover.pass(order.request, env.added.clone());
+    let (answer, taken) = tokio::sync::oneshot::channel();
+    let taken = match steers.send(provider::Steer { prompt, answer }).await {
+        Ok(()) => tokio::time::timeout(STEER_TAKEN_WAIT, taken).await,
+        // 途中の依頼を受けない道で動いている。
+        Err(_) => Ok(Ok(provider::Taken::Unsupported)),
+    };
+    match taken {
+        // 返事が遅いだけなら、行方はアダプターが知らせる。
+        Err(_) | Ok(Ok(provider::Taken::Passed)) => {}
+        Ok(Ok(provider::Taken::NotNow)) => env.handover.passed_back(false),
+        // 返事の前に CLI が終わった。
+        Ok(Err(_)) => env.handover.passed_unknown(),
+        Ok(Ok(provider::Taken::Unsupported)) => {
+            provider::mark_steer_refused(&connection.id, model);
+            env.handover.passed_back(true);
+        }
     }
 }
 
@@ -4665,6 +4707,7 @@ async fn run_provider_loop(
     let definitions = definitions(env, connection, model, is_root);
     begin_request_room(env, connection, (system, &definitions), history, images);
     let (requests, mut pending) = tokio::sync::mpsc::channel::<ToolRequest>(16);
+    let (steers, steered) = tokio::sync::mpsc::channel(1);
     let report = provider::ContextReport::default();
     let run = provider::run_own_loop(
         connection,
@@ -4678,6 +4721,7 @@ async fn run_provider_loop(
             tools: &definitions,
             tx: &env.tx,
             requests,
+            steers: is_root.then_some(steered),
             context: is_root.then_some(&report),
             live: env.live.as_ref().filter(|_| is_root),
             session: provider_session,
@@ -4704,14 +4748,17 @@ async fn run_provider_loop(
             by_cli,
             reply,
         } = request;
-        let gate = &gate;
-        let finish = move |mut result: ToolResult, news: bool| {
+        let (gate, steers) = (&gate, &steers);
+        let finish = move |mut result: ToolResult, news: bool| async move {
             // 作業中に届いた裏のコマンドの知らせは、このツールの区切りで結果に添える（Claude Code と同じく今のターンで
             // 届ける。届けた物は起こしの予約から消えるので、ターンのあとに二重に起こさない）。
             if is_root && news {
                 add_background_news(env, &mut result);
             }
             env.handover.hold(result.posts.take());
+            if is_root && news {
+                pass_steer(env, steers, (connection, model)).await;
+            }
             let _ = reply.send(result);
         };
         match by_cli {
@@ -4719,7 +4766,7 @@ async fn run_provider_loop(
                 // 判定し直しの答えは CLI にだけ返る。モデルへの知らせは添えない。
                 let returned = run.judging.is_returned();
                 let result = run_builtin(env, label, &call, run, is_root, gate).await;
-                finish(result, !returned);
+                finish(result, !returned).await;
             }),
             by_cli => serving.push(async move {
                 let _turn = gate.lock().await;
@@ -4727,12 +4774,13 @@ async fn run_provider_loop(
                     // CLI のツールの確認の答えはモデルに渡らないので、知らせは添えない。
                     Some(CliTool::Mcp(target, judging)) => {
                         let asking = approve_cli_mcp(env, label, &call, &target, is_root);
-                        finish(with_cli_judge(judging, asking).await, false);
+                        finish(with_cli_judge(judging, asking).await, false).await;
                     }
-                    _ => finish(
-                        run_tool(env, label, &call, is_root, (connection, model)).await,
-                        true,
-                    ),
+                    _ => {
+                        let result =
+                            run_tool(env, label, &call, is_root, (connection, model)).await;
+                        finish(result, true).await;
+                    }
                 }
             }),
         }
@@ -7550,6 +7598,10 @@ fn get_workflow(store: &crate::workflow::WorkflowStore, key: &str, args: &Value)
     }
 }
 
+#[cfg(all(test, unix))]
+#[path = "steer_cli_tests.rs"]
+mod steer_cli_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8026,7 +8078,7 @@ mod tests {
     }
 
     /// 切れ目で足す依頼（投稿 `p-late` の返信）。
-    const LATE: &str = "push はしないで";
+    pub(super) const LATE: &str = "push はしないで";
 
     /// 画面の代わりに、最初の切れ目で途中の依頼を 1 件渡しながら、依頼を 1 つ動かす。渡したら `mark` を置く。返すのは、
     /// 出来事と、終わったときの判定に見せる途中の追加。
@@ -8435,11 +8487,11 @@ mod tests {
         ]
     }
 
-    struct Outcome {
-        events: Vec<UiEvent>,
-        asked: Vec<PermissionDetail>,
+    pub(super) struct Outcome {
+        pub(super) events: Vec<UiEvent>,
+        pub(super) asked: Vec<PermissionDetail>,
         /// 投稿の依頼（チャンネル・スレッド・本文）。
-        posts: Vec<(String, Option<String>, String)>,
+        pub(super) posts: Vec<(String, Option<String>, String)>,
     }
 
     /// 終わるまで出来事を集める。確認には `answer` で答え、`cancel_at_start` なら応答を待つ間に中止する。
@@ -9638,7 +9690,7 @@ mod tests {
         }
     }
 
-    fn posts_read(posts: &[&str]) -> PostsRead {
+    pub(super) fn posts_read(posts: &[&str]) -> PostsRead {
         PostsRead {
             channel: "c".to_owned(),
             posts: posts.iter().map(|id| (*id).to_owned()).collect(),
@@ -15928,16 +15980,16 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
     }
 
     /// 1 回の依頼の材料。
-    struct Run {
-        connection: Connection,
-        model: &'static str,
-        prompt: &'static str,
-        history: Vec<Message>,
-        provider_session: Option<ProviderSession>,
+    pub(super) struct Run {
+        pub(super) connection: Connection,
+        pub(super) model: &'static str,
+        pub(super) prompt: &'static str,
+        pub(super) history: Vec<Message>,
+        pub(super) provider_session: Option<ProviderSession>,
         /// スマホ・claude.ai から来た依頼として引き取る（`Request::Remote`）。
-        remote: bool,
+        pub(super) remote: bool,
         /// 依頼に添える画像。
-        images: Vec<crate::attachment::Image>,
+        pub(super) images: Vec<crate::attachment::Image>,
     }
 
     /// `Run::prompt` がこれなら、最終更新なしでメモから再開する依頼（`Request::Reset`）にする。
@@ -15946,7 +15998,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
     const COMPACT_RUN: &str = "<圧縮>";
 
     /// `drive_run` で、走っている会話をいつ中止するか。
-    enum Cancel {
+    pub(super) enum Cancel {
         /// 中止しない。
         Never,
         /// 走り出して少ししたら中止する（応答を返さない相手なので、いつ止めても同じ）。
@@ -16439,7 +16491,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"見まし�
     }
 
     /// `drive_run` が使うエージェントの材料（手でオンラインにするテストでも、同じ中身で起こすのに使う）。
-    fn drive_env(workspace: &Path, tx: UiSender) -> AgentEnv {
+    pub(super) fn drive_env(workspace: &Path, tx: UiSender) -> AgentEnv {
         AgentEnv {
             master_answers: None,
             judge: Default::default(),
@@ -16489,7 +16541,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"見まし�
     }
 
     /// 組んだ材料で依頼を動かし、終わるまで出来事を集める。
-    async fn drive_env_run(
+    pub(super) async fn drive_env_run(
         env: AgentEnv,
         rx: mpsc::Receiver<UiEvent>,
         run: Run,
@@ -16633,7 +16685,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"見まし�
         outcome
     }
 
-    fn final_history(outcome: &Outcome) -> &[Message] {
+    pub(super) fn final_history(outcome: &Outcome) -> &[Message] {
         outcome
             .events
             .iter()
@@ -17309,7 +17361,7 @@ done
 "##;
 
     #[cfg(unix)]
-    fn fake_cli(dir: &Path, body: &str) -> Connection {
+    pub(super) fn fake_cli(dir: &Path, body: &str) -> Connection {
         use std::os::unix::fs::PermissionsExt;
         let path = dir.join("claude");
         std::fs::write(&path, format!("{FAKE_CLI_HEAD}{body}")).unwrap();

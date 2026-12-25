@@ -1297,6 +1297,9 @@ struct Agent {
     inbox: VecDeque<Delivery>,
     /// 作業の切れ目で渡し、まだ届いたと分かっていない依頼（`steer`）。保存では順番待ちの先頭に入れます。
     handing: Option<crate::steer::Handing>,
+    /// 作業の途中で CLI に渡したが、届いたか分からない依頼。人が「もう一度送信」か × を選ぶまで始めません。投稿の依頼は
+    /// ここに残さず、投稿の下に出します（`TanacodeApp::settle_unsure`）。
+    unsure: Vec<Delivery>,
     /// いまの作業に途中で届けてよい依頼の場所。無ければ、どの依頼も作業の後に届けます。
     steer_place: Option<crate::steer::Place>,
     /// いまの作業を動かしている接続（ID と種類）とモデル。作業中に設定を変えても、動いている作業には効かない。
@@ -1530,6 +1533,7 @@ impl Agent {
             last_active: 0,
             inbox: VecDeque::new(),
             handing: None,
+            unsure: Vec::new(),
             steer_place: None,
             steer_on: None,
             steer_too_long: None,
@@ -1576,6 +1580,7 @@ impl Agent {
         agent.archived = stored.archived;
         agent.provider_session = stored.provider_session;
         agent.inbox = stored.inbox.into();
+        agent.unsure = stored.unsure;
         agent.held = stored.conversation;
         agent.resume_offer = stored.interrupted;
         if agent.held == store::Held::Header {
@@ -1724,7 +1729,8 @@ impl Agent {
             },
             history: self.history.clone(),
             provider_session: self.provider_session.clone(),
-            inbox: self.waiting().cloned().collect(),
+            inbox: self.waiting_to_save(),
+            unsure: self.unsure_to_save(),
             connection_id: self.connection.as_ref().map(|(id, _)| id.clone()),
             model: self.connection.as_ref().map(|(_, model)| model.clone()),
             builtins_off: self.builtins.off(),
@@ -4763,7 +4769,7 @@ impl TanacodeApp {
             .handing
             .iter_mut()
             .map(|handing| &mut handing.delivery);
-        for delivery in handing.chain(&mut agent.inbox) {
+        for delivery in handing.chain(&mut agent.unsure).chain(&mut agent.inbox) {
             crate::handover::unread(&mut delivery.read_posts, &delivery.prompt, &forgotten);
         }
         for (key, labels) in [
@@ -10098,6 +10104,7 @@ impl TanacodeApp {
                 .iter_mut()
                 .map(|handing| &mut handing.delivery);
             let waiting = handing
+                .chain(&mut agent.unsure)
                 .chain(&mut agent.inbox)
                 .map(|delivery| &mut delivery.quotes);
             let kept = agent.undelivered.iter_mut().map(|item| &mut item.quotes);
@@ -13541,6 +13548,7 @@ impl TanacodeApp {
     /// 前に閉じたとき残っていたメンションを、エージェントごとに届いた順に始めます（1 つ目を始め、残りは終わるたびに）。
     fn resume_inboxes(&mut self, now: f64) {
         for index in 0..self.agents.len() {
+            self.settle_unsure(index);
             if self.agents[index].archived || self.agents[index].busy || self.inbox_held(index) {
                 continue;
             }
@@ -16703,7 +16711,7 @@ impl TanacodeApp {
                 let agent = &mut self.agents[index];
                 if was_busy && !agent.busy {
                     files_changed = true;
-                    // 届いたと知らせる前に終わったので、順番待ちに戻す。
+                    // 行方の知らせが無いまま終わったので、順番待ちに戻す。
                     agent.take_back_handing();
                     // チャンネルの作業の結果はスレッドに出るので、会話を読む必要があるのは、1 対 1 の作業と失敗だけ。
                     agent.unread = visible != Some(index)
@@ -21721,11 +21729,12 @@ impl TanacodeApp {
             icon: Option<Icon>,
             leaving: bool,
             handing: bool,
+            unsure: bool,
         }
         let queued: Vec<Queued> = self
             .agent()
-            .waiting()
-            .filter_map(|delivery| {
+            .queue_rows()
+            .filter_map(|(delivery, unsure)| {
                 let typed = delivery.typed()?;
                 let text = self.queued_text(delivery);
                 let quote = entry_quote::of_delivery(delivery);
@@ -21748,6 +21757,7 @@ impl TanacodeApp {
                     icon,
                     leaving: typed.leaving.is_some(),
                     handing: self.agent().hands_over(&typed.id),
+                    unsure,
                 })
             })
             .collect();
@@ -21761,20 +21771,36 @@ impl TanacodeApp {
                 id: Some(egui::Id::unique(("queued_row", &row.id))),
                 icon: row.icon,
                 // スマホが取り消して、受け取るのを待っている物は始めない（スマホが戻らなければ、ここで取り消せる）。
-                lead: row.leaving.then(|| l.t("queue_leaving")),
+                lead: if row.unsure {
+                    Some(l.t("queue_unsure"))
+                } else {
+                    row.leaving.then(|| l.t("queue_leaving"))
+                },
                 missed: false,
                 status: None,
                 text: row.text.clone(),
                 tip: row.tip.clone(),
-                buttons: vec![composer::TrayButton {
-                    id: QueuedButton::Cancel,
-                    icon: Icon::Close,
-                    label: l.t("update_queue_cancel"),
-                    // 接続に渡したあとは取り消せない。
-                    enabled: !row.handing,
-                    opens_schedule: false,
-                    danger: false,
-                }],
+                buttons: row
+                    .unsure
+                    .then(|| composer::TrayButton {
+                        id: QueuedButton::Resend,
+                        icon: Icon::Reload,
+                        label: l.t("queue_send_again"),
+                        enabled: true,
+                        opens_schedule: false,
+                        danger: false,
+                    })
+                    .into_iter()
+                    .chain([composer::TrayButton {
+                        id: QueuedButton::Cancel,
+                        icon: Icon::Close,
+                        label: l.t("update_queue_cancel"),
+                        // 接続に渡したあとは取り消せない。
+                        enabled: !row.handing,
+                        opens_schedule: false,
+                        danger: false,
+                    }])
+                    .collect(),
             })
             .collect();
         // 見出しに、何を待っているかを出す。
@@ -21799,9 +21825,15 @@ impl TanacodeApp {
             self.release_typed(current);
             ui.ctx().request_repaint();
         }
-        if let Some(composer::TrayAction::Button(row, QueuedButton::Cancel)) = action {
+        if let Some(composer::TrayAction::Button(row, button)) = action {
             self.shield_click(ui);
-            self.cancel_queued(self.current(), &queued[row].id);
+            match button {
+                QueuedButton::Cancel => self.cancel_queued(current, &queued[row].id),
+                QueuedButton::Resend => {
+                    self.resend_unsure(current, &queued[row].id);
+                    ui.ctx().request_repaint();
+                }
+            }
         }
     }
 
@@ -21900,6 +21932,7 @@ impl TanacodeApp {
     /// 入力欄にもう文や添付があれば捨てずに、後ろに足します。添えられる数を超えるときは、予約の取り消しと同じく、取り消さずに
     /// 知らせます。もう始まった・取り消したあとの依頼には何もしません（文が 2 か所に出ない）。
     fn cancel_queued(&mut self, index: usize, id: &str) {
+        self.agents[index].requeue_unsure(id);
         let Some(position) = self.agents[index]
             .inbox
             .iter()
@@ -34690,6 +34723,8 @@ enum UpdateWaitAction {
 enum QueuedButton {
     /// 取り消して、文を入力欄に戻す。
     Cancel,
+    /// 届いたか分からない依頼を、もう一度送る。
+    Resend,
 }
 
 /// エージェントの `restart_app` の結果（エージェントに返す文は `text`）。

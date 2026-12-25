@@ -13,7 +13,7 @@
 //! CLI とのやり取りは、公開されている引数と `stream-json` の出力だけを使います。
 
 use super::{
-    CliStatus, Connection, ContextReport, OwnLoop,
+    CliStatus, Connection, ContextReport, OwnLoop, STEER_SETTLE,
     builtin_tools::{self, Cli, Offer},
     claude_live,
     cli::{
@@ -445,11 +445,14 @@ pub(super) async fn run(
         tools,
         tx,
         requests,
+        steers,
         mut session,
         context,
         live,
         handover,
     } = run;
+    // 依頼ごとに起こす CLI は、依頼を書いたら標準入力を閉じるので、途中の依頼を受けない。
+    let steers = tokio::sync::Mutex::new(steers.filter(|_| live.is_some()));
     let cli = resolve(connection).await?;
     // スマホ・claude.ai から来た依頼（`Request::Remote`）なら、依頼を書かずに、CLI が始めているターンを引き取る
     // （文が届いていない依頼は、会話の最後が人の発言でないこともある）。
@@ -500,6 +503,7 @@ pub(super) async fn run(
                 // 置き場の CLI を使い回すときは、その CLI の扱いを読み手が持っている（ここでは使わない）。
                 admit: super::Admit::default(),
                 handover: handover.clone(),
+                steers: Some(&steers),
             }
         };
     }
@@ -715,6 +719,7 @@ pub(super) async fn warm_up(
         adopt: false,
         admit: super::Admit::default(),
         handover: Handover::default(),
+        steers: None,
     };
     // ツールの呼び出しは、依頼のターンの間だけ通し、引き取りを待つ間は待たせる（この CLI の読み手が書く扱い）。
     server.admit_by(job.admit.watch());
@@ -854,6 +859,8 @@ struct Io {
     lines: claude_live::Output,
     stderr: Arc<Mutex<Vec<u8>>>,
     stderr_reader: Option<tokio::task::JoinHandle<()>>,
+    /// 書いた依頼の行方が分からないままターンを終えた。CLI があとから始めるかもしれないので、使い回さずに止める。
+    broken: bool,
 }
 
 /// CLI の標準入力の口。
@@ -1044,10 +1051,11 @@ const CONTEXT_REQUEST_ID: &str = "tanacode-context";
 
 /// 送った発言の行方の知らせ（公開の型に無い。tanacode の `CommandLifecycleMessage`）と、その状態。`command_uuid` は
 /// 発言に付けた印。`started` はターンに取り込まれた、`cancelled`・`discarded` は取り込まれずに終わった。
-const LIFECYCLE: &str = "command_lifecycle";
+pub(super) const LIFECYCLE: &str = "command_lifecycle";
 const LIFECYCLE_STARTED: &str = "started";
-const LIFECYCLE_CANCELLED: &str = "cancelled";
-const LIFECYCLE_DISCARDED: &str = "discarded";
+pub(super) const LIFECYCLE_COMPLETED: &str = "completed";
+pub(super) const LIFECYCLE_CANCELLED: &str = "cancelled";
+pub(super) const LIFECYCLE_DISCARDED: &str = "discarded";
 
 fn context_request() -> String {
     let line = json!({
@@ -1059,16 +1067,34 @@ fn context_request() -> String {
 }
 
 /// 人が止めたときに送る、今のターンを止める制御の頼み（tanacode の `interrupt` と同じ）。CLI はターンを終えて `result` を出し、
-/// 次の依頼を待つ。答え（`control_response`）は使わない。
+/// 次の依頼を待つ。途中で書いた依頼がまだ待っていれば（`cancel_queued`）、それも取り消す。付けないと、止めたあとに CLI が
+/// その依頼を始める。待っていないときに付けないのは、スマホから来て待っている依頼まで取り消さないため。
 const INTERRUPT_REQUEST_ID: &str = "tanacode-interrupt";
 
-fn interrupt_request() -> String {
+fn interrupt_request(cancel_queued: bool) -> String {
+    let mut request = json!({"subtype": "interrupt"});
+    if cancel_queued {
+        request["cancel_queued"] = json!(true);
+    }
     let line = json!({
         "type": "control_request",
         "request_id": INTERRUPT_REQUEST_ID,
-        "request": {"subtype": "interrupt"},
+        "request": request,
     });
     format!("{line}\n")
+}
+
+/// 止める要求で、待っている依頼も取り消せる CLI の印（`init` の `capabilities`）。無い CLI には、途中の依頼を書かない。
+const CANCELS_QUEUED: &str = "interrupt_cancel_queued_v1";
+
+/// 止める要求の答えで、書いた依頼 `id` が取り消されたと分かったか。
+fn cancelled_by_interrupt(event: &Value, id: &str) -> bool {
+    let response = &event["response"];
+    event["type"] == "control_response"
+        && response["request_id"] == INTERRUPT_REQUEST_ID
+        && response["response"]["cancelled"]
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(|cancelled| cancelled == id))
 }
 
 /// `get_context_usage` の答えから、CLI が測っているコンテキストの大きさと、その時点の量を読みます。
@@ -1361,6 +1387,8 @@ struct Job<'a> {
     admit: super::Admit,
     /// 依頼とツールの結果が CLI に渡ったかの控え。
     handover: Handover,
+    /// 作業の途中の依頼。ターンの間だけ受ける。
+    steers: Option<&'a tokio::sync::Mutex<Option<tokio::sync::mpsc::Receiver<super::Steer>>>>,
 }
 
 /// 立ち上げたままの CLI の手元の MCP サーバーと、この依頼のツールの受け口。依頼の間（`claude_live::Active`）だけ
@@ -1677,6 +1705,7 @@ impl Job<'_> {
             lines,
             stderr,
             stderr_reader,
+            broken: false,
         })
     }
 
@@ -1717,6 +1746,46 @@ impl Job<'_> {
     /// 動いている CLI に依頼を 1 つ書き、結果（`result`）が出るまで出力を追います。立ち上げたままでないときは、
     /// 書いたら標準入力を閉じます（CLI はその依頼を終えると止まる）。`found` には、CLI 側の会話の ID が分かった時点で入れます。
     async fn turn(
+        &self,
+        io: &mut Io,
+        prompt: &str,
+        resume: Option<&str>,
+        history: &mut Vec<Message>,
+        out: (&crate::runtime::UiSender, &Seen),
+        found: (bool, Option<&mut Option<String>>),
+    ) -> Result<Done, Failure> {
+        let result = self
+            .read_turn(io, prompt, resume, history, out, found)
+            .await;
+        if io.broken {
+            drop(io.close());
+        }
+        result
+    }
+
+    /// 先のターンの答え `outcome` を会話に足し、次のターンを読む状態に替えます。
+    fn next_turn<'s>(
+        &'s self,
+        stream: &mut StreamState<'s>,
+        outcome: &Outcome,
+        history: &mut Vec<Message>,
+    ) {
+        if !outcome.is_error {
+            push_answer(history, &outcome.text);
+        }
+        let mut next =
+            StreamState::new(self.label, self.usage_key()).with_approvals(self.approvals());
+        next.unknown = stream.unknown.clone();
+        next.session_id = stream.session_id.take();
+        // 使った量（コンテキストの大きさ・量・キャッシュの読み書き）は、先に読んだターンの分も持ち越す。
+        next.usage = std::mem::take(&mut stream.usage);
+        // CLI の会話はもう進んだ（何も出ないうちの失敗として起こし直さない）。
+        next.started = true;
+        *stream = next;
+    }
+
+    /// `turn` の中身。
+    async fn read_turn(
         &self,
         io: &mut Io,
         prompt: &str,
@@ -1794,6 +1863,10 @@ impl Job<'_> {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
+        let gate = match &io.lines {
+            claude_live::Output::Shared(shared) => Some(shared.steers()),
+            claude_live::Output::Direct(_) => None,
+        };
         let lines = &mut io.lines;
         // ほかの欄と同時に借りるので、メソッド（`Io::child`）でなく欄から取る。
         let child = &mut io
@@ -1819,9 +1892,64 @@ impl Job<'_> {
         let mut own: Option<usize> = None;
         // CLI が人の依頼を取り込まずに捨てた（`command_lifecycle` の cancelled・discarded）。
         let mut dropped = false;
+        // 作業の途中で書き、まだ行方が分からない依頼。
+        let mut held = match self.steers {
+            Some(steers) => Some(steers.lock().await),
+            None => None,
+        };
+        let mut nobody = None;
+        let steers = held.as_deref_mut().unwrap_or(&mut nobody);
+        let mut pending: Option<super::Written> = None;
+        let mut cancels_queued = false;
+        // この依頼のターンの答え。途中の依頼の行方を待つ間に、スマホのターンが先に始まったときだけ、ここに取っておく。
+        let mut answered: Option<Outcome> = None;
+        let mut settle_until: Option<tokio::time::Instant> = None;
         loop {
+            // 答えが出ても、届いていない途中の依頼があれば、CLI がそこから次のターンを始めるので読み続ける。
+            if (stream.result.is_some() || answered.is_some()) && !ahead {
+                if pending.is_none() {
+                    stream.result = stream.result.take().or(answered);
+                    break;
+                }
+                settle_until.get_or_insert_with(|| tokio::time::Instant::now() + STEER_SETTLE);
+            } else {
+                settle_until = None;
+            }
             let next = tokio::select! {
                 next = lines.next_line() => next,
+                steer = super::next_steer(steers), if pending.is_none() => {
+                    let id = uuid::Uuid::new_v4().to_string();
+                    let refused = match &gate {
+                        _ if interrupted => Some(super::Taken::NotNow),
+                        Some(gate) if cancels_queued => match gate.expect(&id) {
+                            Ok(()) => None,
+                            Err(claude_live::Closed::NotNow) => Some(super::Taken::NotNow),
+                            Err(claude_live::Closed::NoEcho) => Some(super::Taken::Unsupported),
+                        },
+                        _ => Some(super::Taken::Unsupported),
+                    };
+                    if let Some(refused) = refused {
+                        let _ = steer.answer.send(refused);
+                        continue;
+                    }
+                    if let Some(Stdin::Live(sender)) = stdin {
+                        self.handover.passed_written();
+                        let _ = sender.send(crate::attachment::claude_code_steer(&steer.prompt, &id));
+                    }
+                    pending = Some(super::Written { id, answer: Some(steer.answer) });
+                    continue;
+                }
+                () = async {
+                    match settle_until {
+                        Some(until) => tokio::time::sleep_until(until).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    self.handover.passed_unknown();
+                    pending = None;
+                    io.broken = true;
+                    continue;
+                }
                 changed = async {
                     match interrupts.as_mut() {
                         Some(receiver) => receiver.changed().await,
@@ -1835,7 +1963,7 @@ impl Job<'_> {
                     }
                     // 止める要求を、依頼のあとに書く（書き手が来た順に書く）。
                     if let Some(Stdin::Live(sender)) = stdin {
-                        let _ = sender.send(interrupt_request());
+                        let _ = sender.send(interrupt_request(pending.is_some()));
                     }
                     continue;
                 }
@@ -1859,7 +1987,11 @@ impl Job<'_> {
             if let Some(remote_prompt) = claude_live::remote_turn(&event) {
                 // 人の依頼は会話から取り出さない（途中で手放されても、会話の記録から消えない）。位置だけ控え、
                 // そのターンの答えのあとで終わりへ動かす。
-                if own.is_none() {
+                if let Some(outcome) = stream.result.take() {
+                    // この依頼の答えはもう出ている。途中の依頼より先に、スマホのターンが始まった。
+                    self.next_turn(&mut stream, &outcome, history);
+                    answered = Some(outcome);
+                } else if own.is_none() && answered.is_none() {
                     own = history
                         .last()
                         .filter(|message| message.user_text().is_some())
@@ -1872,6 +2004,49 @@ impl Job<'_> {
                 let _ = tx.send(UiEvent::RemoteSection(remote_prompt));
                 continue;
             }
+            // 途中で書いた依頼の行方（読み手の印）。
+            if let Some(steered) = claude_live::steered(&event) {
+                let Some(mut written) = pending.take() else {
+                    continue;
+                };
+                match steered {
+                    claude_live::Steered::Arrived => {
+                        if let Some(outcome) = stream.result.take() {
+                            self.next_turn(&mut stream, &outcome, history);
+                        }
+                        // 先のターンに送った止める要求は、ここから始まるターンには効かない。
+                        if interrupted
+                            && settle_until.is_some()
+                            && let Some(Stdin::Live(sender)) = stdin
+                        {
+                            let _ = sender.send(interrupt_request(false));
+                        }
+                        answered = None;
+                        self.handover.passed_arrived(history);
+                    }
+                    claude_live::Steered::Dropped => self.handover.passed_unknown(),
+                }
+                written.received();
+                continue;
+            }
+            if let Some(written) = pending.as_mut() {
+                if cancelled_by_interrupt(&event, &written.id) {
+                    self.handover.passed_back(false);
+                    written.received();
+                    pending = None;
+                } else if event["type"] == LIFECYCLE && event["command_uuid"] == written.id.as_str()
+                {
+                    // 止めて取り消した物は、止める要求の答えを待つ。
+                    if event["state"] == LIFECYCLE_CANCELLED && !interrupted {
+                        self.handover.passed_unknown();
+                        written.received();
+                        pending = None;
+                    } else {
+                        written.received();
+                    }
+                    continue;
+                }
+            }
             // 人の依頼（順番待ちの発言）の行方（`command_lifecycle`。tanacode と同じく、写しの印で見分ける）。
             if event["type"] == LIFECYCLE
                 && uuid.is_some()
@@ -1883,7 +2058,7 @@ impl Job<'_> {
                     Some(LIFECYCLE_STARTED) if interrupted => {
                         self.handover.taken();
                         if let Some(Stdin::Live(sender)) = stdin {
-                            let _ = sender.send(interrupt_request());
+                            let _ = sender.send(interrupt_request(false));
                         }
                     }
                     // CLI が人の依頼を取り込まずに捨てた（止めたときなど）。人の依頼の答えは来ないので、待ち続けず
@@ -1895,6 +2070,9 @@ impl Job<'_> {
                 if dropped && !ahead {
                     break;
                 }
+                continue;
+            }
+            if event["type"] == LIFECYCLE {
                 continue;
             }
             let before = history.len();
@@ -1917,12 +2095,13 @@ impl Job<'_> {
                 && stream.fatal.is_none()
             {
                 self.handover.taken();
+                cancels_queued = event["capabilities"]
+                    .as_array()
+                    .is_some_and(|all| all.iter().any(|capability| capability == CANCELS_QUEUED));
             }
             // 先に読んだスマホのターンの答え。会話に足し、人の依頼を終わりへ動かして、人の依頼のターンを読み続ける。
             if ahead && let Some(outcome) = stream.result.take() {
-                if !outcome.is_error {
-                    push_answer(history, &outcome.text);
-                }
+                self.next_turn(&mut stream, &outcome, history);
                 if let Some(at) = own.take().filter(|at| *at < history.len()) {
                     let message = history.remove(at);
                     history.push(message);
@@ -1934,15 +2113,6 @@ impl Job<'_> {
                     break;
                 }
                 let _ = tx.send(UiEvent::RemoteSectionEnded);
-                let mut next =
-                    StreamState::new(self.label, self.usage_key()).with_approvals(self.approvals());
-                next.unknown = seen.clone();
-                next.session_id = stream.session_id.take();
-                // 使った量（コンテキストの大きさ・量・キャッシュの読み書き）は、先に読んだターンの分も持ち越す。
-                next.usage = std::mem::take(&mut stream.usage);
-                // CLI の会話はもう進んだ（何も出ないうちの失敗として起こし直さない）。
-                next.started = true;
-                stream = next;
                 continue;
             }
             // CLI 側の会話の ID が分かったら（変わったら）、画面にも知らせて控えさせる。中止や失敗で再開できなく
@@ -1962,9 +2132,13 @@ impl Job<'_> {
             {
                 *slot = Some(id.clone());
             }
-            if stream.fatal.is_some() || stream.result.is_some() {
+            if stream.fatal.is_some() {
                 break;
             }
+        }
+        // 出力が途切れた・ツールにつながらなかった。
+        if pending.is_some() {
+            self.handover.passed_unknown();
         }
         // 先に読んでいたスマホのターンの途中で終わったときも、人の依頼は会話の元の位置に残っている（落とさない）。
         // CLI が人の依頼を捨てた。人の依頼の答えは来ないので、「止めた」で終える（会話の ID は残す）。
@@ -2865,6 +3039,7 @@ mod tests {
                 adopt: false,
                 admit: super::super::Admit::default(),
                 handover: Handover::default(),
+                steers: None,
             };
             job.command_with(None, true)
                 .as_std()
@@ -2940,6 +3115,7 @@ mod tests {
             adopt: false,
             admit: super::super::Admit::default(),
             handover: Handover::default(),
+            steers: None,
         };
         let command = job.command(None);
         let args: Vec<String> = command
@@ -3534,6 +3710,7 @@ mod tests {
             adopt: false,
             admit: super::super::Admit::default(),
             handover: Handover::default(),
+            steers: None,
         };
         let args = |command: tokio::process::Command| -> Vec<String> {
             command
@@ -3652,6 +3829,7 @@ mod tests {
             adopt: false,
             admit: super::super::Admit::default(),
             handover: Handover::default(),
+            steers: None,
         };
         let command = job.command(None);
         let args: Vec<String> = command
@@ -3835,6 +4013,7 @@ mod tests {
             adopt: false,
             admit: super::super::Admit::default(),
             handover: Handover::default(),
+            steers: None,
         };
         let args = |command: tokio::process::Command| -> Vec<String> {
             command
@@ -3933,6 +4112,7 @@ mod tests {
             adopt: false,
             admit: super::super::Admit::default(),
             handover: Handover::default(),
+            steers: None,
         };
         let command = job.command(None);
         let changed: Vec<String> = command

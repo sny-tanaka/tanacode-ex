@@ -71,8 +71,11 @@ impl TanacodeApp {
         } else if held.is_some() {
             start = held;
             Some("queue_note_failed")
-        } else {
+        } else if agent.waiting().any(|delivery| delivery.typed().is_some()) {
             self.queue_note_last(index, None)
+        } else {
+            // 届いたか分からない依頼だけなら、待っている物は無い。
+            None
         };
         QueueHead {
             icon: Icon::ListView,
@@ -145,8 +148,8 @@ impl TanacodeApp {
     pub(super) fn queue_for_phone(&self, index: usize) -> Value {
         let agent = &self.agents[index];
         let rows: Vec<Value> = agent
-            .waiting()
-            .filter_map(|delivery| {
+            .queue_rows()
+            .filter_map(|(delivery, unsure)| {
                 let typed = delivery.typed()?;
                 let quote = entry_quote::of_delivery(delivery)
                     .map(|quote| self.entry_quote_view(index, &quote));
@@ -161,6 +164,8 @@ impl TanacodeApp {
                     "leaving": typed.leaving.is_some(),
                     // 接続に渡したので、もう取り消せない。
                     "handing": agent.hands_over(&typed.id),
+                    // 届いたか分からない。もう一度送るか取り消すかを人が選ぶ。
+                    "unsure": unsure,
                 }))
             })
             .collect();
@@ -199,6 +204,7 @@ impl TanacodeApp {
                     self.release_typed(index);
                 }
             }
+            QueueAction::Resend { id } => self.resend_unsure(index, id),
             QueueAction::Offer { resume } => {
                 if self.agents[index].resume_offer && !self.agents[index].busy {
                     if *resume {
@@ -226,6 +232,8 @@ impl TanacodeApp {
 
     /// 取り消しの 1 段目。何度頼まれても、同じ依頼の文と添付を返します（あとから頼んだスマホの物になる）。
     fn take_queued(&mut self, index: usize, id: &str, token: &str) -> Value {
+        // 届いたか分からない依頼も、取り消す途中の印を付けて受け箱に入れる（印がある間は始まらない）。
+        self.agents[index].requeue_unsure(id);
         let Some(position) = self.queued_position(index, id) else {
             let started = self
                 .queue_ends

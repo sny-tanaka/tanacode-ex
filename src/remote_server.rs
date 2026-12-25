@@ -456,7 +456,7 @@ const APP_ICONS: [(&str, Icon); 65] = [
 const APP_ICON_SIZE: IconSize = IconSize::Medium;
 
 /// スマホの画面で、Mac の画面と同じ文をそのまま使う文言の鍵（ロケールの鍵のまま。画面のスクリプトでも同じ名前で引く）。
-const APP_SHARED_KEYS: [&str; 303] = [
+const APP_SHARED_KEYS: [&str; 305] = [
     "image_viewer_title",
     "image_previous",
     "image_next",
@@ -551,6 +551,8 @@ const APP_SHARED_KEYS: [&str; 303] = [
     "queue_title",
     "queue_start",
     "queue_leaving",
+    "queue_unsure",
+    "queue_send_again",
     "update_queue_cancel",
     "cancel_then_next",
     "attach_restore_lost",
@@ -7355,6 +7357,12 @@ mod tests {
             Some(QueueAction::Take {
                 id: "q1".to_owned(),
                 token: "t1".to_owned()
+            })
+        );
+        assert_eq!(
+            parse(json!({ "kind": "queue_resend", "agent": "a1", "queued": "q1" })),
+            Some(QueueAction::Resend {
+                id: "q1".to_owned()
             })
         );
         assert_eq!(

@@ -3355,6 +3355,9 @@ pub(crate) struct TanacodeApp {
     /// CEF のビューがあることにする（テストで、ビューの置き場所を確かめるため）。
     #[cfg(test)]
     fake_page_view: bool,
+    /// ページのキーをウィンドウに戻した回数（テストで確かめるため）。
+    #[cfg(test)]
+    page_releases: std::cell::Cell<usize>,
     /// ブラウザの枠に映しているタブ（持ち主と、そのタブの targetId）。無ければ見ているエージェントの今のタブ。
     /// 位置でなく targetId で持つので、ほかのタブが閉じて位置がずれても、映すタブは入れ替わらない。
     browser_pick: Option<(String, String)>,
@@ -3974,6 +3977,8 @@ impl TanacodeApp {
             screenshot_page: None,
             #[cfg(test)]
             fake_page_view: false,
+            #[cfg(test)]
+            page_releases: Default::default(),
             browser_pick: None,
             browser_pick_at: None,
             focus: None,
@@ -21196,6 +21201,8 @@ impl TanacodeApp {
 
     /// 人が場所を移ったあと、その場所の入力欄にキーを移します（すぐ書き始められるように）。入力欄の無い場所では何もしません。
     fn focus_shown_composer(&mut self) {
+        // ページにキーが残ると、移ったあとに打った文字がページに入る。
+        self.take_keys_from_page();
         let key = match (self.view, &self.open_thread) {
             (View::Channel(_), Some(root)) => ComposerKey::Thread(root.clone()),
             (View::Channel(index), None) => ComposerKey::Channel(self.channels[index].id.clone()),
@@ -21418,8 +21425,10 @@ impl TanacodeApp {
         }
     }
 
-    /// ⌘1〜⌘4 で egui の欄へ移る前に、ページ（内蔵ブラウザ）が持っているキーを窓に戻します。
+    /// egui の欄へ移る前に、ページ（内蔵ブラウザ）が持っているキーをウィンドウに戻します。
     fn take_keys_from_page(&self) {
+        #[cfg(test)]
+        self.page_releases.set(self.page_releases.get() + 1);
         #[cfg(target_os = "macos")]
         crate::cef_host::release_page_focus();
     }
@@ -49423,6 +49432,20 @@ mod tests {
             .push(ChatItem::User("端数も\n直して".to_owned()));
         agent.run_item = Some(agent.items.len() - 1);
         assert_eq!(app.current_work(1).as_deref(), Some("端数も"));
+    }
+
+    #[test]
+    fn 会話の行き来のショートカットは_ページのキーをウィンドウに戻す() {
+        use crate::shortcuts::Shortcut;
+        let dir = workspace();
+        let mut app = ollama_app(dir.path());
+        app.select_channel(0);
+        let ctx = egui::Context::default();
+        for shortcut in [Shortcut::NextConversation, Shortcut::PreviousConversation] {
+            app.page_releases.set(0);
+            app.run_shortcut(&ctx, shortcut);
+            assert!(app.page_releases.get() > 0, "{shortcut:?}");
+        }
     }
 
     #[test]

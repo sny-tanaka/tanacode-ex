@@ -4,6 +4,7 @@
 //! 画面は Runtime の出来事（`UiEvent`）を受けて描くだけで、会話の進行やツールの実行は持ちません。
 
 use crate::jump_latest::JumpToLatest;
+use crate::last_place::LastPlace;
 use crate::scheduled::By;
 use crate::virtual_rows::{self, VirtualRows};
 use crate::{
@@ -3384,6 +3385,9 @@ impl TanacodeApp {
         }
         let mut app = Self::build(&cc.egui_ctx, settings, is_ja, data_dir.clone());
         app.licenses_page = crate::licenses::page();
+        if !app.channels.is_empty() {
+            app.restore_last_place();
+        }
         // 案内を出すときだけ、OS の氏名を名前の欄のはじめの値にする（人が決めるまで保存しない）。
         if app.channels.is_empty()
             && let Some(name) = user_profile::suggested_name()
@@ -10727,6 +10731,41 @@ impl TanacodeApp {
         }
         // 欄に出している書きかけも、下書きとして残す。
         self.save_drafts();
+        if let (Some(dir), Some(place)) = (&self.data_dir, self.last_place()) {
+            place.save(dir);
+        }
+    }
+
+    /// 今見ている場所（次に起動したときに開く）。チャンネルをまだ作っていなければ `None`。
+    fn last_place(&self) -> Option<LastPlace> {
+        Some(match self.view {
+            View::Channel(index) => LastPlace::Channel {
+                channel: self.channels.get(index)?.id.clone(),
+                thread: self.open_thread.clone(),
+            },
+            View::Agent(index) => LastPlace::Agent(self.agents.get(index)?.key.clone()),
+            View::Inbox => LastPlace::Inbox,
+            View::Threads => LastPlace::Threads,
+            View::Drafts => LastPlace::Drafts,
+        })
+    }
+
+    /// 前に閉じたときに見ていた場所を開きます。無くなった・アーカイブした場所なら、いつもの最初のチャンネルのままにします。
+    fn restore_last_place(&mut self) {
+        let Some(place) = self.data_dir.as_deref().and_then(LastPlace::load) else {
+            return;
+        };
+        match place {
+            LastPlace::Channel { channel, thread } => {
+                if self.channels.iter().any(|c| c.id == channel && !c.archived) {
+                    self.go_to(&channel, thread);
+                }
+            }
+            LastPlace::Agent(key) => self.open_mentioned(&key),
+            LastPlace::Inbox => self.show_view(View::Inbox),
+            LastPlace::Threads => self.show_view(View::Threads),
+            LastPlace::Drafts => self.show_view(View::Drafts),
+        }
     }
 
     /// 見ている場所（チャンネル直下の欄とスレッドの欄）が変わったら、欄の文を前の場所の下書きとしてしまい、
@@ -48930,6 +48969,31 @@ mod tests {
         typed(&mut harness, "c");
         assert_eq!(harness.state().thread_input, "c");
         assert_eq!(harness.state().channel_input, "b");
+    }
+
+    #[test]
+    fn 起動すると_前に閉じたときに見ていた場所を開く() {
+        let dir = workspace();
+        let data = tempfile::tempdir().unwrap();
+        let mut app = open_store(dir.path(), data.path());
+        app.create_channel();
+        let channel = app.channels[1].id.clone();
+        let root = app.channels[1].post(Member::User, "頼みます".to_owned(), None, vec![]);
+        app.go_to(&channel, Some(root.clone()));
+        app.save_all();
+        drop(app);
+        let mut app = open_store(dir.path(), data.path());
+        app.restore_last_place();
+        let View::Channel(index) = app.view else {
+            panic!("チャンネルを開いていない");
+        };
+        assert_eq!(app.channels[index].id, channel);
+        assert_eq!(app.open_thread, Some(root));
+        // 無くなった場所なら、最初のチャンネルのまま。
+        app.select_channel(0);
+        LastPlace::Agent("gone".to_owned()).save(data.path());
+        app.restore_last_place();
+        assert_eq!(app.view, View::Channel(0));
     }
 
     #[test]

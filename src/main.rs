@@ -54,6 +54,7 @@ mod import;
 mod inbox;
 mod judge;
 mod jump_latest;
+mod last_place;
 mod leftover;
 mod licenses;
 mod list;

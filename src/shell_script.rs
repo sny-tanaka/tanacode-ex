@@ -104,8 +104,17 @@ pub(crate) struct Parsed {
 
 /// 入れ子の深さの上限。
 const MAX_DEPTH: usize = 24;
+/// 読む文の長さの上限（文字）。
+const MAX_TEXT: usize = 200_000;
+/// 1 つの語の波括弧の数の上限。
+const MAX_BRACES: usize = 8;
+/// 1 つの語を開いた語の数の上限。
+const MAX_OPENED: usize = 256;
 
 pub(crate) fn parse(text: &str) -> Read<Parsed> {
+    if text.chars().nth(MAX_TEXT).is_some() {
+        return Err(Unreadable);
+    }
     let mut parser = Parser::new(text, 0);
     let script = parser.script(&[])?;
     if parser.peek().is_some() || !parser.pending.is_empty() {
@@ -341,7 +350,7 @@ impl Parser {
         if self.peek() == Some('(') {
             if self.peek_at(1) == Some('(') {
                 self.at += 2;
-                self.arithmetic()?;
+                self.arithmetic(true)?;
                 return Ok(Node {
                     kind: Kind::Simple {
                         assigns: Vec::new(),
@@ -367,8 +376,13 @@ impl Parser {
             return self.simple();
         };
         let kind = match word {
+            // `! !` のように重ねる書き方は読まない。
             "!" => {
                 self.eat("!");
+                self.blanks();
+                if self.reserved() == Some("!") {
+                    return Err(Unreadable);
+                }
                 return self.command();
             }
             "[[" => {
@@ -727,11 +741,26 @@ impl Parser {
         }
     }
 
-    /// 計算の `))` まで。中でコマンドを動かす物は読まない。
-    fn arithmetic(&mut self) -> Read<()> {
+    /// 計算の `))` まで。中でコマンドを動かす物は読まない。文の始めの `((` なら `command`。
+    fn arithmetic(&mut self, command: bool) -> Read<()> {
         let mut depth = 2;
+        // 空白だけで並ぶ 2 つの語は計算ではない（入れ子の括弧とコマンドとして読むシェルがある）。
+        let mut after_word = false;
+        let mut after_blank = false;
         while depth > 0 {
-            match self.peek().ok_or(Unreadable)? {
+            let c = self.peek().ok_or(Unreadable)?;
+            let is_word = c.is_ascii_alphanumeric() || matches!(c, '_' | '$');
+            if (is_word && after_word && after_blank)
+                || matches!(c, ';' | '\n' | '\\')
+                || (command && c == '/')
+            {
+                return Err(Unreadable);
+            }
+            if !c.is_whitespace() {
+                after_word = is_word;
+            }
+            after_blank = c.is_whitespace();
+            match c {
                 '(' => depth += 1,
                 ')' => {
                     depth -= 1;
@@ -756,7 +785,7 @@ impl Parser {
         match next {
             '(' if self.peek_at(1) == Some('(') => {
                 self.at += 2;
-                self.arithmetic()?;
+                self.arithmetic(false)?;
                 Ok(Atom::Number)
             }
             '(' => {
@@ -872,8 +901,43 @@ fn assignment(word: &[Atom]) -> Option<(String, Word)> {
     is_name(&name).then(|| (name, word[equals + 1..].to_vec()))
 }
 
-/// 引用符の外の `{a,b}` を開いた語の並び（無ければ、そのまま 1 つ）。`{1..5}` は値の分からない物にする。
+/// 引用符の外の `{a,b}` を開いた語の並び（無ければそのまま 1 つ）。`{1..5}` と、開くと多すぎる語は値の分からない物にする。
 pub(crate) fn braces(word: &[Atom]) -> Vec<Word> {
+    let opens = word
+        .iter()
+        .filter(|atom| **atom == Atom::Char('{', false))
+        .count();
+    if opens == 0 {
+        vec![word.to_vec()]
+    } else if opens > MAX_BRACES || opened_count(word) > MAX_OPENED {
+        vec![vec![Atom::Opaque]]
+    } else {
+        open_braces(word)
+    }
+}
+
+/// 開いた語の数の見積もり。波括弧ごとの選択肢の数を掛けて多めに数える。
+fn opened_count(word: &[Atom]) -> usize {
+    let mut groups: Vec<usize> = Vec::new();
+    let mut total: usize = 1;
+    for atom in word {
+        match atom {
+            Atom::Char('{', false) => groups.push(1),
+            Atom::Char(',', false) => {
+                if let Some(choices) = groups.last_mut() {
+                    *choices += 1;
+                }
+            }
+            Atom::Char('}', false) => {
+                total = total.saturating_mul(groups.pop().unwrap_or(1));
+            }
+            _ => {}
+        }
+    }
+    total
+}
+
+fn open_braces(word: &[Atom]) -> Vec<Word> {
     let is = |atom: &Atom, c: char| *atom == Atom::Char(c, false);
     let Some(open) = word.iter().position(|atom| is(atom, '{')) else {
         return vec![word.to_vec()];
@@ -897,7 +961,7 @@ pub(crate) fn braces(word: &[Atom]) -> Vec<Word> {
     let Some(close) = close else {
         return vec![word.to_vec()];
     };
-    let tails = braces(&word[close + 1..]);
+    let tails = open_braces(&word[close + 1..]);
     let inner = &word[open + 1..close];
     let range = inner
         .windows(2)
@@ -905,7 +969,7 @@ pub(crate) fn braces(word: &[Atom]) -> Vec<Word> {
     let middles: Vec<Word> = if cuts.len() > 1 {
         cuts.push(close);
         cuts.windows(2)
-            .flat_map(|pair| braces(&word[pair[0] + 1..pair[1]]))
+            .flat_map(|pair| open_braces(&word[pair[0] + 1..pair[1]]))
             .collect()
     } else if range {
         vec![vec![Atom::Opaque]]

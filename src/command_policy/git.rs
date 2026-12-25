@@ -510,6 +510,11 @@ impl Checker<'_> {
                     self.path(state, path, Role::Read);
                 }
             }
+            // 作業中の変更・履歴・参照を捨てられる物。
+            "clean" | "gc" | "prune" | "filter-branch" | "filter-repo" | "update-ref"
+            | "symbolic-ref" | "read-tree" | "checkout-index" | "replace" => {
+                self.ask_judge(rewrite);
+            }
             "submodule" if first == "status" => {}
             "lfs" if ["ls-files", "status", "env"].contains(&first) => {}
             _ => self.ask_judge(CommandRisk::Unknown),

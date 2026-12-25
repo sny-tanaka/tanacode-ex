@@ -53,14 +53,19 @@ impl Checker<'_> {
                     self.place(&path, role, false);
                 }
             }
-            // 全部は調べられない。
-            None if matches!(role, Role::Delete | Role::Write) => self.unreadable(),
-            None => {}
+            // 読むだけの `**` は始めのフォルダだけで決める。ほかは全部を調べられないので安全としない。
+            None if matches!(role, Role::Meta | Role::Read | Role::Walk)
+                && path.to_string_lossy().contains("**") => {}
+            None => self.unreadable(),
         }
     }
 
     /// `everything` はフォルダの中の全部（`*`）を指すか。
     fn place(&mut self, path: &Path, role: Role, everything: bool) {
+        self.paths += 1;
+        if self.is_over() {
+            return self.unreadable();
+        }
         let spot = if role == Role::Delete {
             self.around.entry_spot(path)
         } else {
@@ -650,6 +655,9 @@ impl Checker<'_> {
                 self.path(state, &found, Role::Delete);
             }
             for command in &commands {
+                if self.is_over() {
+                    break;
+                }
                 self.path(state, start, Role::Walk);
                 let words: Vec<String> = command
                     .iter()

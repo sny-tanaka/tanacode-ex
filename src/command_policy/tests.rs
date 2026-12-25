@@ -271,6 +271,10 @@ const JUDGED: &[&str] = &[
     "rm -rf $X",
     "rm -rf \"$1\"",
     "$CMD x",
+    "[ -v 'a[$(x)]' ] && ls",
+    "[[ 1 -eq 'a[$(x)]' ]]",
+    "printf -v PATH . && ls",
+    "read PATH < list.txt; ls",
     "eval \"$X\"",
     "bash -c \"$X\"",
     "cat x | sh",
@@ -321,6 +325,7 @@ const JUDGED: &[&str] = &[
     "git commit --no-verify -m x",
     "git reset --hard",
     "git clean -fd",
+    "((git push --force))",
     "git checkout -- .",
     "git checkout src/a.rs",
     "git branch -D old",
@@ -444,6 +449,107 @@ fn 長いコマンドも部分に分けて調べる() {
     let body = "x\n".repeat(20_000);
     let write = format!("cat > src/new.txt <<'EOF'\n{body}EOF\n");
     assert_eq!(place.outcome(&write), Outcome::Safe);
+}
+
+/// 調べる量が増えすぎる文でも短い時間で終わり、調べきれない物を安全としない。
+#[test]
+fn 量の増えすぎる文は短い時間で終わり安全としない() {
+    let place = Place::new();
+    let nested = |open: &str, close: &str, depth: usize| {
+        format!("{}ls{}", open.repeat(depth), close.repeat(depth))
+    };
+    let many = |count: usize, part: &dyn Fn(usize) -> String| -> String {
+        (0..count).map(part).collect::<Vec<_>>().join("; ")
+    };
+    let cases = [
+        // 長い文。
+        ("長い文", format!("ls {}", "a ".repeat(200_000))),
+        ("多い部分", "ls; ".repeat(20_000)),
+        ("多い &&", format!("{}ls", "ls && ".repeat(20_000))),
+        ("多い ||", format!("{}ls", "ls || ".repeat(20_000))),
+        ("長いパイプ", format!("{}ls", "ls | ".repeat(20_000))),
+        // 深い入れ子。
+        ("括弧", nested("( ", " )", 5_000)),
+        ("埋め込み", nested("echo $(", ")", 5_000)),
+        ("二重引用符の埋め込み", nested("echo \"$(", ")\"", 5_000)),
+        ("否定", format!("{}ls", "! ".repeat(50_000))),
+        ("sudo", format!("{}ls", "sudo ".repeat(5_000))),
+        (
+            "繰り返し",
+            nested("for i in 1 2; do a=$a$i; ", "; done", 23),
+        ),
+        (
+            "増え続ける繰り返し",
+            format!(
+                "a=x; {}",
+                nested("for i in 1 2; do a=$a/y; cat $a; ", "; done", 20)
+            ),
+        ),
+        ("条件", nested("if ls; then ", "; fi", 2_000)),
+        // 値の組み合わせ。
+        ("波括弧", format!("rm {}", "{a,b}".repeat(2_000))),
+        (
+            "波括弧の入れ子",
+            format!("rm {}{}", "{a,".repeat(2_000), "}".repeat(2_000)),
+        ),
+        (
+            "倍になる変数",
+            format!(
+                "a=xxxxxxxx; {}; cat $a",
+                many(200, &|_| "a=$a$a".to_owned())
+            ),
+        ),
+        (
+            "多い変数",
+            format!("{}; rm $v1", many(10_000, &|at| format!("v{at}=src"))),
+        ),
+        (
+            "変数の組み合わせ",
+            format!(
+                "{}; rm {}",
+                many(8, &|at| format!("for v{at} in 1 2 3 4 5 6 7 8; do :; done")),
+                (0..8).map(|at| format!("$v{at}")).collect::<String>()
+            ),
+        ),
+        ("多い cd", many(3_000, &|at| format!("ls && cd d{at}"))),
+        ("ワイルドカード", format!("rm {}", "*/".repeat(3_000))),
+        ("長いワイルドカード", format!("rm {}", "*a".repeat(50_000))),
+        (
+            "find の組み合わせ",
+            format!(
+                "find {} {}",
+                "src ".repeat(3_000),
+                "-exec ls {} \\; ".repeat(3_000)
+            ),
+        ),
+        ("awk", format!("awk '{}' x", "$1>1;".repeat(30_000))),
+        // 閉じていない物。
+        ("閉じない引用", format!("echo '{}", "a".repeat(100_000))),
+        (
+            "閉じない二重引用符",
+            format!("echo \"{}", "$(".repeat(50_000)),
+        ),
+        ("閉じない埋め込み", "$(".repeat(50_000)),
+        ("閉じない波括弧", format!("rm {}", "{a,".repeat(50_000))),
+        ("閉じないバッククォート", "`".repeat(50_001)),
+        (
+            "閉じないヒアドキュメント",
+            format!("cat <<E\n{}", "x\n".repeat(50_000)),
+        ),
+    ];
+    for (name, text) in cases {
+        let started = std::time::Instant::now();
+        let outcome = place.outcome(&text);
+        let took = started.elapsed();
+        // 上限の時間と、最後の 1 つを終えるまでの余裕。
+        assert!(took < std::time::Duration::from_secs(8), "{name}: {took:?}");
+        // 当たる物が無いワイルドカードと、値の落ち着く繰り返しは、上限の前に全部を調べ終える。
+        let finished = ["ワイルドカード", "繰り返し"].contains(&name) && outcome == Outcome::Safe;
+        assert!(
+            finished || matches!(outcome, Outcome::Judge(_)),
+            "{name}: {outcome:?}"
+        );
+    }
 }
 
 #[test]

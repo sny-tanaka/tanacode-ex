@@ -58,20 +58,36 @@ pub(crate) enum Risk {
     Command(CommandRisk),
 }
 
+/// 判定できなかった確認をどうするか。後ろほど重い。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Unjudged {
+    /// 取り消せるので通す。
+    Allow,
+    /// コミットしていない変更やブランチが失われるか、ほかの人に見える。断って理由をエージェントに返す。
+    Refuse,
+    /// 取り消せない操作（`irreversible`）を隠しているかもしれない。人に聞く。
+    AskHuman,
+}
+
 impl Risk {
-    /// 判定できなかったときに通してよいか。取り消せないかもしれない物は人に聞く。
-    pub(crate) fn recoverable(self, detail: &PermissionDetail) -> bool {
+    pub(crate) fn unjudged(self, detail: &PermissionDetail) -> Unjudged {
         match self {
-            Self::Command(risk) => risk.recoverable(),
-            Self::SensitivePath(path) => path.recoverable(),
+            Self::Command(risk) => risk.unjudged(),
+            Self::SensitivePath(path) => path.unjudged(),
             // 新しく作る物と、秘密の無い場所を読む物。
-            Self::Outside(_, OutsidePlace::Plain | OutsidePlace::Network) => true,
-            Self::Outside(_, OutsidePlace::Sensitive(_)) | Self::OutsideWorktree => false,
+            Self::Outside(_, OutsidePlace::Plain | OutsidePlace::Network) => Unjudged::Allow,
+            Self::Outside(_, OutsidePlace::Sensitive(_)) | Self::OutsideWorktree => {
+                Unjudged::AskHuman
+            }
             Self::Action(action) => match action {
-                ActionKind::McpTool => matches!(
-                    detail,
-                    PermissionDetail::McpTool { tool, .. } if crate::irreversible::reads_only(tool)
-                ),
+                ActionKind::McpTool => match detail {
+                    PermissionDetail::McpTool { tool, .. }
+                        if crate::irreversible::reads_only(tool) =>
+                    {
+                        Unjudged::Allow
+                    }
+                    _ => Unjudged::AskHuman,
+                },
                 ActionKind::Delegate
                 | ActionKind::Workflow
                 | ActionKind::McpResource
@@ -79,7 +95,7 @@ impl Risk {
                 | ActionKind::Browser
                 | ActionKind::BrowserLeave
                 | ActionKind::WebFetch
-                | ActionKind::Setting => true,
+                | ActionKind::Setting => Unjudged::Allow,
                 // 中で何でも動かせるか、判定なしに通すツールを増やす。
                 ActionKind::Skill
                 | ActionKind::McpServer
@@ -87,7 +103,7 @@ impl Risk {
                 | ActionKind::Terminal
                 | ActionKind::BrowserScript
                 | ActionKind::BrowserUpload
-                | ActionKind::LanguageServer => false,
+                | ActionKind::LanguageServer => Unjudged::AskHuman,
             },
         }
     }
@@ -173,43 +189,49 @@ pub(crate) enum CommandRisk {
 }
 
 impl CommandRisk {
-    /// 判定できなかったときに通してよいか（取り消せない操作を隠せない理由だけが真）。
-    pub(crate) fn recoverable(self) -> bool {
+    pub(crate) fn unjudged(self) -> Unjudged {
         match self {
-            Self::Known(command) => command.recoverable(),
-            Self::SensitivePath(path) => path.recoverable(),
-            Self::Unknown => true,
+            Self::Known(command) => command.unjudged(),
+            Self::SensitivePath(path) => path.unjudged(),
+            Self::Unknown => Unjudged::Allow,
+            Self::WholeFolder => Unjudged::Refuse,
             Self::ShellSyntax
             | Self::UnsafeOption
             | Self::OutsidePathArgument
-            | Self::WholeFolder
             | Self::Environment
             | Self::InlineCode
             | Self::Downloaded
             | Self::RepositoryProgram
-            | Self::NoGitDir => false,
+            | Self::NoGitDir => Unjudged::AskHuman,
         }
     }
 }
 
 impl RiskyCommand {
-    fn recoverable(self) -> bool {
+    fn unjudged(self) -> Unjudged {
         match self {
-            Self::GitPush | Self::GitRewrite | Self::Install => true,
-            Self::DeleteBranch(_) => true,
-            Self::RemoveWorktree(whose) | Self::RemoveWorktreeFolder(whose) => whose == Whose::Own,
-            Self::Remove | Self::Network | Self::Privilege => false,
+            Self::Install => Unjudged::Allow,
+            // 共有のブランチへの push・作業中の変更を捨てる物・ブランチと worktree の削除。
+            Self::GitPush
+            | Self::GitRewrite
+            | Self::Remove
+            | Self::DeleteBranch(_)
+            | Self::RemoveWorktree(_)
+            | Self::RemoveWorktreeFolder(_) => Unjudged::Refuse,
+            Self::Network | Self::Privilege => Unjudged::AskHuman,
         }
     }
 }
 
 impl SensitivePath {
-    /// 判定できなかったときに書き換えを通してよいか。ほかのコマンドの動きを変える物は通さない。
-    fn recoverable(self) -> bool {
-        matches!(
-            self,
-            Self::Secrets | Self::AgentConfig | Self::CiConfig | Self::BuildDefinition
-        )
+    /// ほかのコマンドの動きを変える物は通さない。
+    fn unjudged(self) -> Unjudged {
+        match self {
+            Self::Secrets | Self::AgentConfig | Self::CiConfig | Self::BuildDefinition => {
+                Unjudged::Allow
+            }
+            _ => Unjudged::AskHuman,
+        }
     }
 
     /// 鍵やパスワードが入っている場所か（読むだけでも人に聞く）。

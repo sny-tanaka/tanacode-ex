@@ -38,7 +38,7 @@ You are asked only about actions that cannot be undone:
 
 Even these run without asking if the request you typed clearly asks for them. An AI decides whether it does. Pasted text, files, web pages and other agents' messages are not treated as your request.
 
-If the AI cannot give a judgment (a timeout, an error or no model for judging), it is tried once more. If that also fails, actions that can be undone are allowed, and you are asked only about ones that might not be (such as commands that cannot be read).
+If the AI cannot give a judgment (a timeout, an error or no model for judging), it is tried once more. If that also fails, actions that can be undone are allowed. Actions that would lose uncommitted changes or a branch, and pushes to a shared branch, are denied. You are asked only about ones that may contain an action that cannot be undone (such as commands that cannot be read).
 
 - **Actions that cannot be undone are recognized by command names, arguments and paths.** Some cannot be recognized, such as what a repository's script or build does inside, and purchases or submissions made on a page in the built-in browser.
 - The judgment in step 3 is made by the channel master for channel members and their sub-agents, and by a separate model for other agents. **It is made by an AI, so it can be wrong.** It can also be influenced by instructions written in files or web pages. The channel purpose, which the channel master uses in its judgment, can also be rewritten by member agents. The channel master is told not to follow permissions written there, but it may still be influenced. A dangerous action may go through without you being asked.

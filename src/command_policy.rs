@@ -94,6 +94,18 @@ const MAX_COMBINATIONS: usize = 256;
 const MAX_PARTS: usize = 4_000;
 /// 入れ子の深さの上限。
 const MAX_DEPTH: usize = 24;
+/// 1 回に調べるパスの数の上限。
+const MAX_PATHS: usize = 10_000;
+/// 1 つのコマンドの、値の組み合わせの数と引数の数を掛けた物の上限。
+const MAX_WORDS: usize = 20_000;
+/// 変数の数の上限。
+const MAX_VARIABLES: usize = 200;
+/// 1 つの変数の値の長さの合計の上限。
+const MAX_VARIABLE_BYTES: usize = 16_000;
+/// 1 つの語の値の長さの合計の上限。
+const MAX_WORD_BYTES: usize = 1_000_000;
+/// 調べる時間の上限。遅いファイルシステムでもエージェントを待たせ続けない。
+const MAX_TIME: std::time::Duration = std::time::Duration::from_secs(3);
 
 fn known(text: &str) -> bool {
     !text.contains(UNKNOWN)
@@ -213,6 +225,8 @@ struct Checker<'a> {
     certain: bool,
     depth: usize,
     parts: usize,
+    paths: usize,
+    started: std::time::Instant,
 }
 
 impl<'a> Checker<'a> {
@@ -231,7 +245,14 @@ impl<'a> Checker<'a> {
             certain: false,
             depth: 0,
             parts: 0,
+            paths: 0,
+            started: std::time::Instant::now(),
         }
+    }
+
+    /// 上限を超えたか。超えたら調べるのをやめ、安全とせずに判定に回す。
+    fn is_over(&self) -> bool {
+        self.parts > MAX_PARTS || self.paths > MAX_PATHS || self.started.elapsed() > MAX_TIME
     }
 
     fn finish(self) -> Checked {
@@ -251,11 +272,11 @@ impl<'a> Checker<'a> {
         self.human.get_or_insert(kind);
     }
 
-    /// 判定に回す。取り消せないかもしれない理由を、取り消せる理由より優先して残す。
+    /// 判定に回す。判定できなかったときの扱いが重い理由を優先して残す。
     fn ask_judge(&mut self, risk: CommandRisk) {
         if self
             .judge
-            .is_none_or(|known| known.recoverable() && !risk.recoverable())
+            .is_none_or(|known| known.unjudged() < risk.unjudged())
         {
             self.judge = Some(risk);
         }
@@ -299,6 +320,10 @@ impl<'a> Checker<'a> {
         let mut stopped: Vec<State> = Vec::new();
         let mut before = state.clone();
         for item in script {
+            if self.is_over() {
+                self.unreadable();
+                return Stream::data();
+            }
             let found = match item.join {
                 Join::Always => {
                     for other in stopped.drain(..) {
@@ -383,7 +408,7 @@ impl<'a> Checker<'a> {
                     state.cwds = None;
                 }
             }
-            if round > 12 {
+            if round > 12 || self.is_over() {
                 self.unreadable();
                 return;
             }
@@ -392,7 +417,7 @@ impl<'a> Checker<'a> {
 
     fn node(&mut self, state: &mut State, node: &Node, stdin: &Stream) -> Stream {
         self.parts += 1;
-        if self.parts > MAX_PARTS {
+        if self.is_over() {
             self.unreadable();
             return Stream::data();
         }
@@ -569,7 +594,8 @@ impl<'a> Checker<'a> {
                 .iter()
                 .flat_map(|text| values.iter().map(move |value| format!("{text}{value}")))
                 .collect();
-            if found.len() > MAX_VALUES {
+            let length: usize = found.iter().map(String::len).sum();
+            if found.len() > MAX_VALUES || length > MAX_WORD_BYTES {
                 found = vec![UNKNOWN.to_string()];
             }
         }
@@ -626,6 +652,13 @@ impl<'a> Checker<'a> {
             self.ask_judge(CommandRisk::Environment);
             self.exact_only = true;
         }
+        if state.vars.len() >= MAX_VARIABLES && !state.vars.contains_key(name) {
+            return self.unreadable();
+        }
+        let values = values.filter(|values| {
+            values.len() <= MAX_VALUES
+                && values.iter().map(String::len).sum::<usize>() <= MAX_VARIABLE_BYTES
+        });
         state.vars.insert(name.to_owned(), values);
     }
 
@@ -679,6 +712,11 @@ impl<'a> Checker<'a> {
                 })
                 .collect();
         }
+        let longest = combinations.iter().map(Vec::len).max().unwrap_or_default();
+        if combinations.len() * longest > MAX_WORDS {
+            self.unreadable();
+            combinations.truncate(1);
+        }
         let secret = self.secret_used;
         let start = state.clone();
         let mut out: Option<Stream> = None;
@@ -720,7 +758,7 @@ impl<'a> Checker<'a> {
     fn command(&mut self, state: &mut State, words: &[String], stdin: &Stream) -> Stream {
         self.parts += 1;
         self.depth += 1;
-        let out = if self.depth > MAX_DEPTH || self.parts > MAX_PARTS {
+        let out = if self.depth > MAX_DEPTH || self.is_over() {
             self.unreadable();
             Stream::data()
         } else {
@@ -759,6 +797,18 @@ impl<'a> Checker<'a> {
         self.kind = tables::kind_of(name, args);
         self.irreversible(name, args);
         if !args.iter().all(|arg| known(arg)) && !tables::TOLERANT.contains(&name) {
+            self.unreadable();
+        }
+        // 引用符の中に残った `$(…)` を、これらの組み込みが配列の添え字として動かすシェルがある。
+        let expands = [
+            "test", "[", "read", "unset", "export", "local", "declare", "typeset", "readonly",
+        ];
+        if (expands.contains(&name)
+            && args
+                .iter()
+                .any(|arg| arg.contains("$(") || arg.contains('`')))
+            || (name == "printf" && args.first().is_some_and(|arg| arg.starts_with("-v")))
+        {
             self.unreadable();
         }
         if matches!(args, [only] if only == "--version" || only == "--help") {
@@ -840,10 +890,13 @@ impl<'a> Checker<'a> {
             let mut inner = Checker::new(self.around);
             inner.depth = self.depth;
             inner.parts = self.parts;
+            inner.paths = self.paths;
+            inner.started = self.started;
             let mut words = args[at..].to_vec();
             words[0] = name.to_owned();
             inner.command(&mut state.clone(), &words, &Stream::data());
             self.parts = inner.parts;
+            self.paths = inner.paths;
             if let Some(kind) = inner.human {
                 self.ask_human(kind);
             }

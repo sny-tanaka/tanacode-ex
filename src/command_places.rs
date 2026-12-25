@@ -43,6 +43,8 @@ const DEVICES: [&str; 7] = [
 
 /// 1 つのワイルドカードで調べる数の上限。
 const MAX_MATCHES: usize = 2_000;
+/// ワイルドカードを含む 1 つの名前の長さの上限。
+const MAX_NAME: usize = 1_000;
 
 impl Surroundings {
     pub(crate) fn new(
@@ -148,8 +150,8 @@ impl Surroundings {
                 }
                 continue;
             }
-            // `**` は、シェルによって下のフォルダまで当たる。
-            if name.contains("**") {
+            // `**` はシェルによって下のフォルダまで当たる。長すぎる名前も調べない。
+            if name.contains("**") || name.len() > MAX_NAME {
                 return None;
             }
             let mut next = Vec::new();

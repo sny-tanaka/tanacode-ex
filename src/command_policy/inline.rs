@@ -4,8 +4,18 @@
 
 use super::UNKNOWN;
 
+/// 調べる式の長さの上限（文字）。
+const MAX_PROGRAM: usize = 10_000;
+
+fn too_long(program: &str) -> bool {
+    program.chars().nth(MAX_PROGRAM).is_some()
+}
+
 /// `sed` の式が出す行を選ぶか直すだけか（ファイルに書く `w`・読む `r`・コマンドを動かす `e` が無い）。
 pub(super) fn harmless_sed(script: &str) -> bool {
+    if too_long(script) {
+        return false;
+    }
     let chars: Vec<char> = script.chars().collect();
     // `at` から次の区切りの後ろまで進む。
     let skip = |mut at: usize, end: char| -> Option<usize> {
@@ -67,7 +77,10 @@ pub(super) fn harmless_sed(script: &str) -> bool {
 /// `awk` の式がコマンドの起動とファイルへの書き出しをしないか。
 pub(super) fn harmless_awk(program: &str) -> bool {
     const REFUSED: [&str; 6] = ["system", "getline", "@", "ENVIRON", "ARGV", "close"];
-    if REFUSED.iter().any(|word| program.contains(word)) || program.contains(UNKNOWN) {
+    if too_long(program)
+        || program.contains(UNKNOWN)
+        || REFUSED.iter().any(|word| program.contains(word))
+    {
         return false;
     }
     let chars: Vec<char> = program.chars().collect();
@@ -158,7 +171,7 @@ pub(super) fn harmless_python(code: &str) -> bool {
             || ('\u{3000}'..='\u{30ff}').contains(&c)
             || ('\u{4e00}'..='\u{9fff}').contains(&c))
     };
-    if code.contains(UNKNOWN) || code.chars().any(odd) {
+    if too_long(code) || code.contains(UNKNOWN) || code.chars().any(odd) {
         return false;
     }
     let mut words = code

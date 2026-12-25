@@ -64,7 +64,7 @@ impl Checker<'_> {
             }
             "unset" => {
                 for arg in args {
-                    state.vars.insert(arg.clone(), Some(vec![String::new()]));
+                    self.set(state, arg, Some(vec![String::new()]), false);
                 }
             }
             "export" | "local" | "declare" | "typeset" | "readonly" => {

@@ -5737,6 +5737,8 @@ enum Refuser {
     Judge,
     /// 判定への文に入らない長さ。
     TooLong,
+    /// 判定できなかった。作業が失われるかもしれないので通さない。
+    Unjudged,
 }
 
 impl Refuser {
@@ -5749,6 +5751,7 @@ impl Refuser {
             Self::Judge => format!(
                 "AI の判定で許可されませんでした（実行していません）。理由: {reason} 同じ操作を繰り返さず、別の方法を検討してください。どうしても必要ならユーザーに質問してください。"
             ),
+            Self::Unjudged => "AI の判定を完了できず、コミットしていない変更やブランチが失われるか、共有のブランチに影響する操作のため許可しませんでした（実行していません）。先に変更をコミットするか、自分のブランチで作業するなど、別の方法を検討してください。".to_owned(),
             Self::TooLong => format!(
                 "操作が長すぎて判定できません（{} 文字まで。実行していません）。小さく分けるか、内容を作業フォルダのファイルに書いてから実行してください。",
                 crate::master_ask::MAX_JUDGED_CHARS
@@ -5768,7 +5771,8 @@ fn human_only(detail: &PermissionDetail) -> bool {
 /// 3. 判定への文に入らない長さなら、分けるよう伝えて断る。
 /// 4. チャンネルのメンバー（とその子）はチャンネルマスターに、ほか（1 対 1 のエージェント・マスター自身と、その子）は
 ///    判定役（`judge`）に聞く。マスターが答えられなければ判定役がやり直す。答えは許すか断るかだけ。
-/// 5. 判定できなければ、取り消せる操作は通し、取り消せないかもしれない操作だけを人に出す（`Risk::recoverable`）。
+/// 5. 判定できなければ、取り消せる操作は通し、コミットしていない変更が消えるような操作は断り、取り消せない操作を隠して
+///    いるかもしれない物だけを人に出す（`Risk::unjudged`）。
 ///
 /// 表で通した物は記録しません（ツールの行がそのまま記録になる）。判定が通した物はツールの行に理由を添えます。
 async fn auto_step(
@@ -5882,18 +5886,22 @@ async fn judge_step(
     }
 }
 
-/// 判定できなかった確認。取り消せる操作は通し、取り消せないかもしれない操作だけを人に出します。
+/// 判定できなかった確認。取り消せる操作は通し、コミットしていない変更が消えるような操作は断り、取り消せない操作を隠して
+/// いるかもしれない物だけを人に出します（`delegation::Unjudged`）。
 fn unjudged(
     env: &AgentEnv,
     detail: &PermissionDetail,
     risk: crate::delegation::Risk,
     note: Option<crate::master_ask::MasterNote>,
 ) -> AutoStep {
-    if risk.recoverable(detail) {
-        note_judged(env, crate::store::JudgedBy::Judge, UNJUDGED_ALLOWED);
-        AutoStep::Proceed
-    } else {
-        AutoStep::Human(note)
+    use crate::delegation::Unjudged;
+    match risk.unjudged(detail) {
+        Unjudged::Allow => {
+            note_judged(env, crate::store::JudgedBy::Judge, UNJUDGED_ALLOWED);
+            AutoStep::Proceed
+        }
+        Unjudged::Refuse => AutoStep::Refuse(Refuser::Unjudged, String::new()),
+        Unjudged::AskHuman => AutoStep::Human(note),
     }
 }
 
@@ -12483,6 +12491,27 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             ask_through_master("ffmpeg -i a b", true, false, FakeMaster::Silent).await;
         assert!(result.is_ok());
         assert!(!seen.iter().any(|seen| matches!(seen, Seen::Card(_))));
+        // 作業が失われる操作は、判定できなければ断って理由を返す（人にも聞かない）。
+        let (env, rx, desk, workspace) = member_env();
+        crate::worktree::tests::init_repo(workspace.path());
+        let ui = fake_master_ui(rx, desk, FakeMaster::Unavailable(Unavailable::NoMaster));
+        for command in [
+            "git reset --hard",
+            "git checkout -- src",
+            "git restore src",
+            "git clean -fd",
+            "git stash drop",
+            "git branch -D old",
+            "git push origin main",
+        ] {
+            let detail = command_detail(command);
+            let refused = authorize(&env, "alice", None, Some(&detail)).await;
+            let content = refused.unwrap_err().content;
+            assert!(content.contains("判定を完了できず"), "{command}: {content}");
+        }
+        drop(env);
+        let seen = ui.join().unwrap();
+        assert!(!seen.iter().any(|seen| matches!(seen, Seen::Card(_))));
         // 判定役が答えられれば、その答えを使う。
         let judge = crate::judge::tests::FakeJudge::answering(JUDGE_DENY);
         let (mut env, rx, desk, _workspace) = member_env();
@@ -14269,8 +14298,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         let route = route_of(env, detail, prepared.file.clone()).await.route;
         let safe = matches!(route, crate::delegation::Route::Safe(_));
         // 取り消せる操作は、判定役が無くても通る。
-        let undone =
-            matches!(route, crate::delegation::Route::AskMaster(risk) if risk.recoverable(detail));
+        let undone = matches!(route, crate::delegation::Route::AskMaster(risk) if risk.unjudged(detail) == crate::delegation::Unjudged::Allow);
         // 確認を画面へ送るところまで進める（画面は答えないので、答えを待つところで止まる）。
         let mut authorize = std::pin::pin!(authorize_with(
             env,

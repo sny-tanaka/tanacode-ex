@@ -135,7 +135,13 @@ With Ollama, OpenAI-compatible APIs, models before Gemini 3, and OpenAI models t
 
 ### Reports and the work behind them
 
-A channel shows the posts agents write and the questions and permission requests for you. Threads also show cards that record how the channel master or the table of rules answered members' permission requests. Output from work in progress stays in each agent's own conversation. Click `@agent-name` to open it.
+A channel shows the posts agents write and the questions and permission requests for you. Output from work in progress stays in each agent's own conversation. Click `@agent-name` to open it. When the channel master allows a member's permission request or answers its question, that is recorded with the reason on the tool row in the member's conversation. Permission to start an MCP server is recorded only in the channel master's conversation.
+
+When work stops because of an error or a usage limit, it is shown under the post that asked for the work, and a notice appears at the bottom right.
+
+The result of work you ask for in a channel is posted in the thread, so finishing alone sends no notification to your Mac or phone. You are notified of mentions of you, questions and permission requests, and work that stopped. For work you ask for one to one, you are also notified when it finishes.
+
+When you return to "Active" from "Busy" or "Away", a notice at the bottom right shows each channel where "For you" in the overview gained items meanwhile.
 
 Mentions of you and things waiting for your answer are collected in the Inbox in the sidebar. Threads lists the threads from every channel, most recent reply first. You can name a thread from its header or by right-clicking it.
 
@@ -161,6 +167,12 @@ Quoting alone doesn't reach an agent, so write `@agent-name` in your text to ask
 ### Opening files
 
 Paths of files that exist, such as `src/app.rs:120`, turn purple; click one to open it in the editor on the right.
+
+### Changing the display size
+
+Choose Zoom In, Zoom Out or Actual Size from the View menu, or press ⌘+, ⌘- or ⌘0. The zoom level is kept the next time you start the app. When it isn't 100%, it appears in the status bar below your channels and conversations; click it to go back to 100%. The setup screen shown before you create your first channel has no status bar, so choose Actual Size from the menu there.
+
+While an image is open in the editor, ⌘+ and ⌘- zoom the image. To zoom the whole window instead, click the message box first.
 
 ### Skills and plugins
 

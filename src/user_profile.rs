@@ -348,14 +348,11 @@ impl TanacodeApp {
                                 theme::TEXT_SECONDARY,
                             ));
                         });
-                        ui.add(
-                            label(
-                                TextRole::Chat,
-                                self.l.t("profile_preview_body"),
-                                theme::TEXT_PRIMARY,
-                            )
-                            .wrap(),
-                        );
+                        ui.add(wrapped(
+                            TextRole::Chat,
+                            self.l.t("profile_preview_body"),
+                            theme::TEXT_PRIMARY,
+                        ));
                     });
                 });
             });

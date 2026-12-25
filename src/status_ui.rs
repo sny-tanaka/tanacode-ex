@@ -8,6 +8,7 @@
 use crate::avatar::Shape;
 use crate::fx;
 use crate::icons::{Button, ButtonStyle, ButtonTone, Icon, IconSize, icon_button};
+use crate::prose::{Prose, wrapped};
 use crate::theme;
 use crate::tokens::{self, TextRole};
 use eframe::egui::{
@@ -629,14 +630,10 @@ impl<'a> Banner<'a> {
                                 if self.flowing {
                                     crate::fx::flow_text(ui, self.text, TextRole::Body.size());
                                 } else {
-                                    ui.add(
-                                        text(TextRole::Body, self.text, theme::TEXT_PRIMARY).wrap(),
-                                    );
+                                    ui.add(wrapped(TextRole::Body, self.text, theme::TEXT_PRIMARY));
                                 }
                                 if let Some(note) = self.note {
-                                    ui.add(
-                                        text(TextRole::Body, note, theme::TEXT_SECONDARY).wrap(),
-                                    );
+                                    ui.add(wrapped(TextRole::Body, note, theme::TEXT_SECONDARY));
                                 }
                             });
                         });
@@ -783,7 +780,7 @@ impl<'a> EmptyState<'a> {
                                 );
                                 job.halign = Align::Center;
                                 job.wrap.max_rows = 2;
-                                ui.add(egui::Label::new(job).selectable(self.error));
+                                ui.add(Prose::new(job).selectable(self.error));
                             }
                             if !self.actions.is_empty() {
                                 ui.add_space(tokens::SP_12);
@@ -911,12 +908,21 @@ pub(crate) enum NotificationKind {
     ScheduleMissed,
     /// 「後で見る」の投稿の、知らせる時刻が来た（Bell・`BLUE`）。
     Reminder,
+    /// チャンネルで頼んだ作業がエラーで停止した（ErrorCircle・`DANGER`）。
+    Failed,
+    /// チャンネルで頼んだ作業が利用枠の上限で停止した（Warning・`WARN`）。
+    UsageLimit,
+    /// 取り込み中か離席の間に、概要の「あなたへの依頼」が増えた（Checklist・`BLUE`）。
+    Requests,
 }
 
 impl NotificationKind {
     fn icon(self) -> (Icon, Color32) {
         match self {
             Self::Reminder => (Icon::Bell, theme::BLUE),
+            Self::Failed => (Icon::ErrorCircle, theme::DANGER),
+            Self::UsageLimit => (Icon::Warning, theme::WARN),
+            Self::Requests => (Icon::Checklist, theme::BLUE),
             Self::Mention => (Icon::At, theme::MENTION),
             Self::Stamp => (Icon::AddStamp, theme::TEXT_SECONDARY),
             Self::Await => (Icon::Warning, theme::WARN),
@@ -1011,7 +1017,7 @@ pub(crate) fn notification(
                             ui.available_width() - tokens::SP_8,
                         );
                         job.wrap.max_rows = 2;
-                        ui.add(egui::Label::new(job).selectable(false));
+                        ui.add(Prose::new(job).selectable(false));
                     });
                 });
             },

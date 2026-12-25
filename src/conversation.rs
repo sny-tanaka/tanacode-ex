@@ -143,7 +143,7 @@ fn card_head(ui: &mut Ui, l: &L10n, mark: CardMark, head: &CardHead, icon_color:
                     );
                     job.wrap.max_rows = TITLE_WRAP_ROWS;
                     job.wrap.overflow_character = Some('…');
-                    ui.add(egui::Label::new(job).wrap().selectable(false));
+                    ui.add(Prose::new(job).selectable(false));
                 } else {
                     ui.add(text(TextRole::Title, head.title, theme::TEXT_HEADING).truncate());
                 }
@@ -489,14 +489,11 @@ pub(super) fn sent_files_card(
             });
         }
         if let Some(caption) = &sent.caption {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(caption)
-                        .font(TextRole::Chat.font())
-                        .color(theme::TEXT_PRIMARY),
-                )
-                .wrap(),
-            );
+            ui.add(Prose::new(
+                RichText::new(caption)
+                    .font(TextRole::Chat.font())
+                    .color(theme::TEXT_PRIMARY),
+            ));
         }
         for path in &sent.paths {
             let file_name = path
@@ -675,7 +672,7 @@ pub(super) fn question_form(
     card(ui, l, CardMark::Await, head, |ui| {
         // チャンネルマスターに聞いたが人に回ったときは、そのわけを 1 行添える（確認のカードと同じ言葉）。
         if let Some(note) = note {
-            ui.add(text(TextRole::Caption, note, theme::TEXT_SECONDARY).wrap());
+            ui.add(wrapped(TextRole::Caption, note, theme::TEXT_SECONDARY));
         }
         // 中にスクロールの枠を置かず、選択肢の数だけ縦に伸ばす。投稿の一覧の中では、枠の高さが
         // 「今見えている残り」までに縮み、選択肢が隠れてしまうため。長ければ投稿の一覧ごとスクロールする。
@@ -741,17 +738,14 @@ fn question_view(
         if !question.header.is_empty() {
             tag(ui, &question.header);
         }
-        ui.add(
-            egui::Label::new(
-                RichText::new(&question.question)
-                    .font(TextRole::Body.font())
-                    .color(theme::TEXT_HEADING),
-            )
-            .wrap(),
-        );
+        ui.add(Prose::new(
+            RichText::new(&question.question)
+                .font(TextRole::Body.font())
+                .color(theme::TEXT_HEADING),
+        ));
     });
     if question.multi_select {
-        ui.add(text(
+        ui.add(wrapped(
             TextRole::Label,
             l.t("question_multi"),
             theme::TEXT_SECONDARY,
@@ -826,14 +820,11 @@ pub(super) fn permission_form(
     };
     card(ui, l, CardMark::Await, head, |ui| {
         if let Some(description) = description {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(description)
-                        .font(TextRole::Body.font())
-                        .color(theme::TEXT_PRIMARY),
-                )
-                .wrap(),
-            );
+            ui.add(Prose::new(
+                RichText::new(description)
+                    .font(TextRole::Body.font())
+                    .color(theme::TEXT_PRIMARY),
+            ));
         }
         // 差分は最大 320（超えたらスクロール）。
         capped_scroll("permission_detail", DIFF_MAX_HEIGHT).show(ui, |ui| {
@@ -891,45 +882,33 @@ fn capped_scroll(id: impl egui::AsIdSalt, limit: f32) -> egui::ScrollArea {
 /// 許可の確認の中身（種類ごと）。
 pub(super) fn permission_detail(ui: &mut Ui, l: &L10n, detail: &PermissionDetail) {
     let heading = |ui: &mut Ui, value: &str| {
-        ui.add(
-            egui::Label::new(
-                RichText::new(value)
-                    .font(TextRole::BodyStrong.font())
-                    .color(theme::TEXT_HEADING),
-            )
-            .wrap(),
-        );
+        ui.add(Prose::new(
+            RichText::new(value)
+                .font(TextRole::BodyStrong.font())
+                .color(theme::TEXT_HEADING),
+        ));
     };
     let path = |ui: &mut Ui, value: &str| {
-        ui.add(
-            egui::Label::new(
-                RichText::new(value)
-                    .font(TextRole::Mono.font())
-                    .color(theme::TEXT_HEADING),
-            )
-            .wrap(),
-        );
+        ui.add(Prose::new(
+            RichText::new(value)
+                .font(TextRole::Mono.font())
+                .color(theme::TEXT_HEADING),
+        ));
     };
     let note = |ui: &mut Ui, value: String| {
-        ui.add(
-            egui::Label::new(
-                RichText::new(value)
-                    .font(TextRole::Label.font())
-                    .color(theme::TEXT_SECONDARY),
-            )
-            .wrap(),
-        );
+        ui.add(Prose::new(
+            RichText::new(value)
+                .font(TextRole::Label.font())
+                .color(theme::TEXT_SECONDARY),
+        ));
     };
     // 見落とすと困る注意（注意の色で出す）。
     let caution = |ui: &mut Ui, value: String| {
-        ui.add(
-            egui::Label::new(
-                RichText::new(value)
-                    .font(TextRole::Label.font())
-                    .color(theme::WARN),
-            )
-            .wrap(),
-        );
+        ui.add(Prose::new(
+            RichText::new(value)
+                .font(TextRole::Label.font())
+                .color(theme::WARN),
+        ));
     };
     // 人が見て決める値を、保存で伏せてある（許してももう一度聞く）。
     if detail.needs_another_look() {
@@ -998,14 +977,11 @@ pub(super) fn permission_detail(ui: &mut Ui, l: &L10n, detail: &PermissionDetail
             task,
         } => {
             heading(ui, &runtime::agent_label(*provider, model));
-            ui.add(
-                egui::Label::new(
-                    RichText::new(task)
-                        .font(TextRole::Body.font())
-                        .color(theme::TEXT_PRIMARY),
-                )
-                .wrap(),
-            );
+            ui.add(Prose::new(
+                RichText::new(task)
+                    .font(TextRole::Body.font())
+                    .color(theme::TEXT_PRIMARY),
+            ));
         }
         PermissionDetail::Workflow { name, script } => {
             heading(ui, name);
@@ -1271,14 +1247,11 @@ pub(super) fn mcp_secret_card(
     };
     let mut action = None;
     card(ui, l, CardMark::Await, head, |ui| {
-        ui.add(
-            text(
-                TextRole::Body,
-                l.t("mcp_secret_card_body"),
-                theme::TEXT_PRIMARY,
-            )
-            .wrap(),
-        );
+        ui.add(wrapped(
+            TextRole::Body,
+            l.t("mcp_secret_card_body"),
+            theme::TEXT_PRIMARY,
+        ));
         let super::SecretCard {
             names,
             inputs,
@@ -1298,7 +1271,7 @@ pub(super) fn mcp_secret_card(
             });
         }
         if let Some(error) = error {
-            ui.add(text(TextRole::Caption, error.clone(), theme::DANGER).wrap());
+            ui.add(wrapped(TextRole::Caption, error.clone(), theme::DANGER));
         }
         let filled = inputs.iter().all(|input| !input.trim().is_empty());
         let mut pressed = None;
@@ -1375,16 +1348,20 @@ pub(super) fn mcp_login_card(
             }
             (crate::mcp::LoginReason::MoreScope, None) => l.t("mcp_login_card_scope_none"),
         };
-        ui.add(text(TextRole::Body, body, theme::TEXT_PRIMARY).wrap());
+        ui.add(wrapped(TextRole::Body, body, theme::TEXT_PRIMARY));
         if view.signing_in {
-            ui.add(text(
+            ui.add(wrapped(
                 TextRole::Caption,
                 l.t("mcp_signing_in"),
                 theme::TEXT_SECONDARY,
             ));
         }
         if let Some(error) = &view.error {
-            ui.add(text(TextRole::Caption, localized_text(l, error), theme::DANGER).wrap());
+            ui.add(wrapped(
+                TextRole::Caption,
+                localized_text(l, error),
+                theme::DANGER,
+            ));
         }
         // 右から 主・控えめ を 1 行に並べる（控えめのボタンを左の欄に置くと、狭い列でそれだけが上の行に残る）。
         card_footer(ui, None, |ui| {
@@ -1439,13 +1416,13 @@ pub(super) fn plugin_command_card(
                 let body = l
                     .t("plugin_command_confirm")
                     .replace("{plugin}", &pending.action.plugin);
-                ui.add(text(TextRole::Body, body, theme::TEXT_PRIMARY).wrap());
+                ui.add(wrapped(TextRole::Body, body, theme::TEXT_PRIMARY));
                 // CLI が動くのは作業フォルダ（追加フォルダは並べない）。
                 let place = l
                     .t("plugin_command_place")
                     .replace("{agent}", &format!("@{agent}"))
                     .replace("{folder}", &pending.target.workspace.display().to_string());
-                ui.add(text(TextRole::Caption, place, theme::TEXT_SECONDARY).wrap());
+                ui.add(wrapped(TextRole::Caption, place, theme::TEXT_SECONDARY));
                 for (key, value) in &pending.shown.details {
                     // 知っている欄は文言の見出しにし、知らない欄は名前のまま出す。
                     let heading = match key.as_str() {
@@ -1453,15 +1430,12 @@ pub(super) fn plugin_command_card(
                         "plugin" => l.t("plugin_command_field_plugin"),
                         _ => key.clone(),
                     };
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("{heading}: {value}"))
-                                .monospace()
-                                .small()
-                                .color(theme::TEXT_SECONDARY),
-                        )
-                        .wrap(),
-                    );
+                    ui.add(Prose::new(
+                        RichText::new(format!("{heading}: {value}"))
+                            .monospace()
+                            .small()
+                            .color(theme::TEXT_SECONDARY),
+                    ));
                 }
                 card_footer(ui, None, |ui| {
                     if text_button(
@@ -1532,19 +1506,16 @@ pub(super) fn lsp_recommendation_card(
             .replace("{plugin}", &offer.id)
             .replace("{file}", &file)
             .replace("{command}", &offer.commands.join(", "));
-        ui.add(text(TextRole::Body, body, theme::TEXT_PRIMARY).wrap());
+        ui.add(wrapped(TextRole::Body, body, theme::TEXT_PRIMARY));
         if let Some(description) = &offer.description {
-            ui.add(
-                text(
-                    TextRole::Caption,
-                    description.clone(),
-                    theme::TEXT_SECONDARY,
-                )
-                .wrap(),
-            );
+            ui.add(wrapped(
+                TextRole::Caption,
+                description.clone(),
+                theme::TEXT_SECONDARY,
+            ));
         }
         if installing {
-            ui.add(text(
+            ui.add(wrapped(
                 TextRole::Caption,
                 l.t("plugin_working"),
                 theme::TEXT_SECONDARY,
@@ -1622,31 +1593,25 @@ pub(super) fn elicitation_form(
     };
     card(ui, l, CardMark::Await, head, |ui| {
         if !pending.request.message.is_empty() {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(&pending.request.message)
-                        .font(TextRole::Body.font())
-                        .color(theme::TEXT_PRIMARY),
-                )
-                .wrap(),
-            );
+            ui.add(Prose::new(
+                RichText::new(&pending.request.message)
+                    .font(TextRole::Body.font())
+                    .color(theme::TEXT_PRIMARY),
+            ));
         }
         // 主の操作（送る・ページを開く）。押せないときは `None`。
         let mut primary: Option<(Icon, String)> = None;
         match &pending.request.mode {
             elicitation::Mode::Url { url, openable } => {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(url)
-                            .font(TextRole::Mono.font())
-                            .color(theme::TEXT_SECONDARY),
-                    )
-                    .wrap(),
-                );
+                ui.add(Prose::new(
+                    RichText::new(url)
+                        .font(TextRole::Mono.font())
+                        .color(theme::TEXT_SECONDARY),
+                ));
                 if *openable {
                     primary = Some((Icon::ExternalLink, l.t("elicitation_open")));
                 } else {
-                    ui.add(text(
+                    ui.add(wrapped(
                         TextRole::Caption,
                         l.t("elicitation_url_unsafe"),
                         theme::DANGER,
@@ -1671,17 +1636,14 @@ pub(super) fn elicitation_form(
                 if unsupported.is_empty() {
                     primary = Some((Icon::Send, l.t("elicitation_send")));
                 } else {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(
-                                l.t("elicitation_unsupported")
-                                    .replace("{names}", &unsupported.join(", ")),
-                            )
-                            .font(TextRole::Caption.font())
-                            .color(theme::WARN),
+                    ui.add(Prose::new(
+                        RichText::new(
+                            l.t("elicitation_unsupported")
+                                .replace("{names}", &unsupported.join(", ")),
                         )
-                        .wrap(),
-                    );
+                        .font(TextRole::Caption.font())
+                        .color(theme::WARN),
+                    ));
                 }
             }
         }
@@ -1817,14 +1779,11 @@ pub(super) fn answered_post_card(ui: &mut Ui, l: &L10n, post: &Post, card: &crat
         {
             ui.add(text(TextRole::Label, &card.label, theme::TEXT_SECONDARY));
             if let Some(description) = description {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(description)
-                            .font(TextRole::Body.font())
-                            .color(theme::TEXT_PRIMARY),
-                    )
-                    .wrap(),
-                );
+                ui.add(Prose::new(
+                    RichText::new(description)
+                        .font(TextRole::Body.font())
+                        .color(theme::TEXT_PRIMARY),
+                ));
             }
             capped_scroll(("answered_detail", &post.id), DIFF_MAX_HEIGHT).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -1833,14 +1792,11 @@ pub(super) fn answered_post_card(ui: &mut Ui, l: &L10n, post: &Post, card: &crat
         }
         if answered.answers.is_empty() {
             // 実行許可・取り下げ・前の版の記録は、答えの文をそのまま出す。
-            ui.add(
-                egui::Label::new(
-                    RichText::new(&answered.text)
-                        .font(TextRole::Body.font())
-                        .color(theme::TEXT_PRIMARY),
-                )
-                .wrap(),
-            );
+            ui.add(Prose::new(
+                RichText::new(&answered.text)
+                    .font(TextRole::Body.font())
+                    .color(theme::TEXT_PRIMARY),
+            ));
             return;
         }
         // 質問ごとに、札・質問・答え（と補足）を並べる。
@@ -1855,29 +1811,23 @@ pub(super) fn answered_post_card(ui: &mut Ui, l: &L10n, post: &Post, card: &crat
                 if let Some(header) = header {
                     tag(ui, header);
                 }
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(&item.question)
-                            .font(TextRole::Body.font())
-                            .color(theme::TEXT_SECONDARY),
-                    )
-                    .wrap(),
-                );
+                ui.add(Prose::new(
+                    RichText::new(&item.question)
+                        .font(TextRole::Body.font())
+                        .color(theme::TEXT_SECONDARY),
+                ));
             });
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = tokens::SP_8;
                 Icon::ArrowRight.show(ui, IconSize::Medium, theme::OK);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(&item.answer)
-                            .font(TextRole::BodyStrong.font())
-                            .color(theme::TEXT_PRIMARY),
-                    )
-                    .wrap(),
-                );
+                ui.add(Prose::new(
+                    RichText::new(&item.answer)
+                        .font(TextRole::BodyStrong.font())
+                        .color(theme::TEXT_PRIMARY),
+                ));
             });
             if let Some(notes) = &item.notes {
-                ui.add(text(
+                ui.add(wrapped(
                     TextRole::Caption,
                     l.t("card_answer_notes").replace("{notes}", notes),
                     theme::TEXT_SECONDARY,
@@ -1984,7 +1934,7 @@ fn master_log_line(ui: &mut Ui, l: &L10n, row: &MasterLogRow) {
                 job.wrap.max_rows = LOG_TARGET_ROWS;
                 job.wrap.break_anywhere = true;
                 job.wrap.overflow_character = Some('…');
-                ui.add(egui::Label::new(job).wrap()).tip(&row.target);
+                ui.add(Prose::new(job)).tip(&row.target);
             },
         );
         ui.add(text(TextRole::Caption, &row.time, theme::TEXT_SECONDARY));
@@ -2026,7 +1976,7 @@ fn master_log_line(ui: &mut Ui, l: &L10n, row: &MasterLogRow) {
                         Layout::top_down(Align::Min),
                         |ui| {
                             ui.set_width(width);
-                            ui.add(egui::Label::new(job).wrap())
+                            ui.add(Prose::new(job))
                         },
                     )
                     .inner;
@@ -2131,7 +2081,7 @@ pub(super) fn code_block(ui: &mut Ui, value: &str, color: Color32) {
         .inner_margin(Margin::symmetric(tokens::SP_12 as i8, tokens::SP_8 as i8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.add(egui::Label::new(mono_job(value, color)).wrap());
+            ui.add(Prose::new(mono_job(value, color)));
         });
 }
 
@@ -2196,7 +2146,7 @@ fn diff_rows<'a>(ui: &mut Ui, lines: impl Iterator<Item = (DiffLine, &'a str)>) 
                     })
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.add(egui::Label::new(mono_job(body, color)).wrap());
+                        ui.add(Prose::new(mono_job(body, color)));
                     })
                     .response;
                 if !sign.is_empty() {
@@ -2584,8 +2534,8 @@ pub(super) fn tool_card(
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked();
             }
-            // 判定役が許した呼び出しは、見出しの下に小さく理由を添える（閉じていても出す）。
-            if let Some(reason) = &row.judge_allowed {
+            // 判定役かチャンネルマスターが人の代わりに答えた呼び出しは、見出しの下に小さく理由を添える（閉じていても出す）。
+            if !row.judged.is_empty() {
                 Frame::new()
                     .inner_margin(Margin {
                         left: tokens::SP_12 as i8,
@@ -2595,14 +2545,10 @@ pub(super) fn tool_card(
                     })
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.add(
-                            text(
-                                TextRole::Caption,
-                                judge_allowed_text(l, reason),
-                                theme::TEXT_SECONDARY,
-                            )
-                            .truncate(),
-                        );
+                        for judged in &row.judged {
+                            let line = judged_text(l, judged);
+                            ui.add(text(TextRole::Caption, line, theme::TEXT_SECONDARY).truncate());
+                        }
                     });
             }
             if workflow.is_none() && !open {
@@ -2702,11 +2648,21 @@ fn tool_status_width(ui: &Ui, l: &L10n, row: &ToolRow, has_detail: bool, now: f6
 /// ツールの行に添える判定役の理由の長さの上限（字。越えたら「…」で切る。決めた値）。
 const JUDGE_REASON_MAX_CHARS: usize = 120;
 
-/// ツールの行に添える、判定役が許したことの 1 行（「判定役が許可: 理由」）。理由は描くときに 1 行にそろえ（改行・
+/// ツールの行に添える、人の代わりに答えたことの 1 行（「チャンネルマスターが許可: 理由」）。理由は描くときに 1 行にそろえ（改行・
 /// 空白の続きを 1 つの空白に）、[`JUDGE_REASON_MAX_CHARS`] 字で切る（覚えた理由は変えない）。
-pub(super) fn judge_allowed_text(l: &L10n, reason: &str) -> String {
-    let line = reason.split_whitespace().collect::<Vec<_>>().join(" ");
-    l.t("judge_allowed_tool").replace(
+pub(super) fn judged_text(l: &L10n, judged: &crate::store::Judged) -> String {
+    use crate::store::JudgedBy;
+    let key = match judged.by {
+        JudgedBy::Judge => "judge_allowed_tool",
+        JudgedBy::Master => "master_allowed_tool",
+        JudgedBy::MasterAnswer => "master_answered_tool",
+    };
+    let line = judged
+        .reason
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    l.t(key).replace(
         "{reason}",
         &crate::tools::truncate_chars(&line, JUDGE_REASON_MAX_CHARS),
     )
@@ -2987,7 +2943,7 @@ impl EventRow<'_> {
 }
 
 /// チャンネルでの出来事（EventRow の表）。種類から印と文を決めます。
-// 外れた・作業を終えた・子エージェント・利用枠の上限は、起きた時刻をチャンネルに保存していないので、まだ出す所が無い。
+// 外れた・作業を終えた・子エージェントは、起きた時刻をチャンネルに保存していないので、まだ出す所が無い。
 // 保存の形（チャンネルの出来事の記録）を足したら出す。
 #[allow(dead_code)]
 pub(super) enum ChannelEvent<'a> {
@@ -3007,8 +2963,13 @@ pub(super) enum ChannelEvent<'a> {
     Delegated { name: &'a str },
     /// 投稿せずに終えた。
     Quiet { name: &'a str },
-    /// 利用枠の上限に来た。
-    UsageLimit { name: &'a str },
+    /// エラーで停止した。
+    Failed { name: &'a str },
+    /// 利用枠の上限で停止した。`resume` は自動で再開する時刻（表示する形）。
+    UsageLimit {
+        name: &'a str,
+        resume: Option<String>,
+    },
     /// チャンネルをアーカイブした。
     Archived,
 }
@@ -3040,14 +3001,29 @@ impl<'a> ChannelEvent<'a> {
             ),
             Self::Delegated { name } => (quiet(Icon::Flow), "event_delegated", Some(name)),
             Self::Quiet { name } => (quiet(Icon::Chat), "ended_without_post", Some(name)),
-            Self::UsageLimit { name } => (
+            Self::Failed { name } => (
+                EventMark::Icon(Icon::ErrorCircle, theme::DANGER),
+                "event_failed",
+                Some(name),
+            ),
+            Self::UsageLimit { name, ref resume } => (
                 EventMark::Icon(Icon::Warning, theme::WARN),
-                "event_usage_limit",
+                if resume.is_some() {
+                    "event_usage_limit_resume"
+                } else {
+                    "event_usage_limit"
+                },
                 Some(name),
             ),
             Self::Archived => (quiet(Icon::Archive), "event_channel_archived", None),
         };
-        let template = l.t(key);
+        let mut template = l.t(key);
+        if let Self::UsageLimit {
+            resume: Some(time), ..
+        } = self
+        {
+            template = template.replace("{time}", time);
+        }
         EventRow {
             mark,
             parts: match name {
@@ -3058,6 +3034,24 @@ impl<'a> ChannelEvent<'a> {
             time,
             indent: true,
             fold: None,
+        }
+    }
+}
+
+/// 投稿の下に出す、作業の終わり方の行。失敗と利用枠の上限には、起きた時刻を付けます。
+pub(super) fn work_end_row<'a>(
+    l: &L10n,
+    name: &'a str,
+    end: crate::channel::WorkEnd,
+    now: u64,
+) -> EventRow<'a> {
+    use crate::channel::WorkEnd;
+    match end {
+        WorkEnd::Quiet => ChannelEvent::Quiet { name }.row(l, None),
+        WorkEnd::Failed { at } => ChannelEvent::Failed { name }.row(l, Some(post_clock(at, now))),
+        WorkEnd::UsageLimit { at, resume_at } => {
+            let resume = resume_at.map(|at| post_clock(at, now));
+            ChannelEvent::UsageLimit { name, resume }.row(l, Some(post_clock(at, now)))
         }
     }
 }
@@ -3142,14 +3136,14 @@ pub(super) fn event_row(ui: &mut Ui, row: &EventRow) {
                     match row.fold {
                         None => {
                             job.wrap.max_width = ui.available_width();
-                            ui.add(egui::Label::new(job).wrap());
+                            ui.add(Prose::new(job));
                         }
                         Some(open) => {
                             ui.horizontal_top(|ui| {
                                 ui.spacing_mut().item_spacing.x = tokens::SP_4;
                                 let chevron = IconSize::Small.px();
                                 job.wrap.max_width = ui.available_width() - chevron - tokens::SP_4;
-                                ui.add(egui::Label::new(job).wrap().selectable(false));
+                                ui.add(Prose::new(job).selectable(false));
                                 let (rect, _) = ui.allocate_exact_size(
                                     Vec2::new(chevron, TextRole::Body.line_height()),
                                     Sense::hover(),
@@ -3268,14 +3262,11 @@ pub(super) fn thinking_row(ui: &mut Ui, l: &L10n, text: &str, open: bool, live: 
         EventMark::Icon(Icon::Chat, theme::TEXT_SECONDARY)
     };
     let body = (!text.trim().is_empty()).then_some(|ui: &mut Ui| {
-        ui.add(
-            egui::Label::new(
-                RichText::new(text.trim())
-                    .font(TextRole::Body.font())
-                    .color(theme::TEXT_SECONDARY),
-            )
-            .wrap(),
-        );
+        ui.add(Prose::new(
+            RichText::new(text.trim())
+                .font(TextRole::Body.font())
+                .color(theme::TEXT_SECONDARY),
+        ));
     });
     fold_row(ui, l, (mark, title, open), body)
 }
@@ -3748,14 +3739,11 @@ pub(super) fn translation_panel(
             }
             State::Failed(outcome @ Outcome::Failed { error, .. }) => {
                 let reason = failure_reason(l, outcome).unwrap_or_default();
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(reason)
-                            .font(TextRole::Label.font())
-                            .color(theme::DANGER),
-                    )
-                    .wrap(),
-                );
+                ui.add(Prose::new(
+                    RichText::new(reason)
+                        .font(TextRole::Label.font())
+                        .color(theme::DANGER),
+                ));
                 if *error == Error::NotInstalled
                     && text_button(
                         ui,
@@ -3886,7 +3874,7 @@ pub(super) fn start_screen(ui: &mut Ui, l: &L10n, logo: egui::TextureId, shown: 
         });
         ui.add_space(tokens::SP_16);
         risen(ui, START_STEP, &mut |ui| {
-            ui.add(text(
+            ui.add(wrapped(
                 TextRole::Display,
                 l.t("start_heading"),
                 theme::TEXT_HEADING,
@@ -3897,13 +3885,12 @@ pub(super) fn start_screen(ui: &mut Ui, l: &L10n, logo: egui::TextureId, shown: 
             ui.spacing_mut().item_spacing.y = tokens::SP_4;
             for key in ["start_about_folder", "start_about_model"] {
                 ui.add(
-                    egui::Label::new(
+                    Prose::new(
                         RichText::new(l.t(key))
                             .font(TextRole::Label.font())
                             .color(theme::TEXT_SECONDARY),
                     )
-                    .selectable(false)
-                    .wrap(),
+                    .selectable(false),
                 );
             }
         });
@@ -4024,7 +4011,7 @@ pub(super) fn post_row(
                                 |ui| {
                                     ui.spacing_mut().item_spacing.x = tokens::SP_8;
                                     Icon::Trash.show(ui, IconSize::Small, theme::TEXT_SECONDARY);
-                                    ui.add(text(
+                                    ui.add(wrapped(
                                         TextRole::Body,
                                         l.t("post_deleted"),
                                         theme::TEXT_SECONDARY,
@@ -4126,9 +4113,9 @@ pub(super) fn post_row(
         let shape = egui::Shape::rect_filled(rect, CornerRadius::ZERO, color);
         ui.painter().set(flash, shape);
     }
-    // 投稿せずに終えたエージェントは、投稿の下に出来事の行で出す。
-    for name in &row.quiet {
-        event_row(ui, &ChannelEvent::Quiet { name }.row(l, None));
+    // 投稿せずに終えた・失敗した・利用枠の上限で停止した作業は、投稿の下に出来事の行で出す。
+    for (name, end) in &row.quiet {
+        event_row(ui, &work_end_row(l, name, *end, view.now));
     }
     // 重なっているか: 帯の上なら帯の持ち主、そうでなければ行の上。メニューを開いている間も出し続ける。
     // スレッドの根は 2 つの列に並ぶので、どちらも列と組で覚える。
@@ -5048,7 +5035,7 @@ fn reaction_chips(ui: &mut Ui, view: &PostsView, post: &Post) -> Option<PostActi
                     if !stamp.meaning.is_empty() {
                         widgets::form_help(ui, &stamp.meaning);
                     }
-                    ui.label(
+                    ui.prose(
                         RichText::new(who.join(", "))
                             .font(TextRole::Label.font())
                             .color(theme::TEXT_PRIMARY),
@@ -5371,10 +5358,23 @@ mod tests {
     #[test]
     fn 判定役の理由は_1_行にそろえて長ければ切る() {
         let l = L10n::load(true);
-        let shown = judge_allowed_text(&l, "頼まれた push で\n\n  取り消せる\tから");
+        let judged = |by, reason: &str| {
+            let reason = reason.to_owned();
+            judged_text(&l, &crate::store::Judged { by, reason })
+        };
+        use crate::store::JudgedBy;
+        let shown = judged(JudgedBy::Judge, "頼まれた push で\n\n  取り消せる\tから");
         assert_eq!(shown, "AI の判定で許可: 頼まれた push で 取り消せる から");
         let long = "あ".repeat(JUDGE_REASON_MAX_CHARS * 2);
-        let shown = judge_allowed_text(&l, &long);
+        assert_eq!(
+            judged(JudgedBy::Master, "README だけ"),
+            "チャンネルマスターが許可: README だけ"
+        );
+        assert_eq!(
+            judged(JudgedBy::MasterAnswer, "今の画面と同じ"),
+            "チャンネルマスターが回答: 今の画面と同じ"
+        );
+        let shown = judged(JudgedBy::Judge, &long);
         let reason = shown.strip_prefix("AI の判定で許可: ").unwrap();
         assert_eq!(reason.chars().count(), JUDGE_REASON_MAX_CHARS);
         assert!(reason.ends_with('…'));
@@ -5541,7 +5541,7 @@ mod tests {
             arguments: Default::default(),
             started_at: None,
             finished_at: None,
-            judge_allowed: None,
+            judged: Vec::new(),
         }
     }
 

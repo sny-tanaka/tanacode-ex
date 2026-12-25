@@ -363,7 +363,7 @@ pub(super) fn panel(
                         }
                         list::section_header(ui, None, &title, Some(group.len()), &[]);
                         if group.is_empty() {
-                            ui.label(
+                            ui.prose(
                                 RichText::new(l.t("task_none_running"))
                                     .font(tokens::TextRole::Caption.font())
                                     .color(theme::TEXT_TERTIARY),
@@ -616,7 +616,7 @@ mod tests {
             arguments: Default::default(),
             started_at: Some(10.0),
             finished_at: (state != ToolState::Running).then_some(15.0),
-            judge_allowed: None,
+            judged: Vec::new(),
         }
     }
 

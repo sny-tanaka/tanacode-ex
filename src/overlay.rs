@@ -6,6 +6,7 @@
 
 use crate::fx;
 use crate::icons::{Icon, IconSize};
+use crate::prose::{self, ProseUi};
 use crate::theme;
 use crate::tokens::{self, TextRole};
 use eframe::egui::{
@@ -678,6 +679,7 @@ impl Tip for Response {
         self.on_hover_text(
             RichText::new(text.into())
                 .font(TextRole::Label.font())
+                .line_height(Some(TextRole::Label.line_height()))
                 .color(theme::TEXT_PRIMARY),
         )
     }
@@ -694,6 +696,7 @@ impl Tip for Response {
             tokens::SP_8,
             egui::TextFormat::simple(TextRole::MonoSmall.font(), theme::TEXT_SECONDARY),
         );
+        prose::space_lines(&mut job);
         self.on_hover_text(job)
     }
 
@@ -706,7 +709,7 @@ impl Tip for Response {
         tooltip.show(|ui| {
             ui.set_width(TIP_DETAIL_WIDTH - tokens::SP_12 * 2.0);
             ui.spacing_mut().item_spacing.y = tokens::SP_4;
-            ui.label(
+            ui.prose(
                 RichText::new(title)
                     .font(TextRole::Title.font())
                     .color(theme::TEXT_HEADING),

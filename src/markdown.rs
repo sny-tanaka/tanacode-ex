@@ -8,6 +8,7 @@ use crate::{
     channel,
     file_links::Files,
     icons::{ButtonTone, Icon},
+    prose::Prose,
     theme,
     tokens::{self, TextRole},
 };
@@ -1516,14 +1517,11 @@ pub(crate) fn show_with(ui: &mut Ui, text: &str, size: f32, options: &Options) -
                             code_block(ui, index, lang, code, options.copy, None);
                             ui.add_space(tokens::SP_4);
                             // わけは長いことがあるので、幅で折り返す。
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(reason)
-                                        .font(tokens::TextRole::Caption.font())
-                                        .color(theme::DANGER),
-                                )
-                                .wrap(),
-                            );
+                            ui.add(Prose::new(
+                                egui::RichText::new(reason)
+                                    .font(tokens::TextRole::Caption.font())
+                                    .color(theme::DANGER),
+                            ));
                         }
                         _ => {
                             code_block(ui, index, lang, code, options.copy, None);

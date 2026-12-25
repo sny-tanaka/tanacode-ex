@@ -515,9 +515,14 @@ pub(crate) fn file_size_text(bytes: u64) -> String {
     }
 }
 
-/// ⌘＋／⌘−で拡大・縮小します。字を打つ欄にフォーカスがあるときは、アプリ全体の拡大に任せます。
+/// ⌘＋／⌘−を画像の拡大・縮小に使うか。文字を打つ欄にフォーカスがあるときは、アプリ全体の拡大に任せます。
+pub(crate) fn takes_zoom(ctx: &egui::Context, file: &ImageFile) -> bool {
+    file.size().is_some() && ctx.memory(|memory| memory.focused().is_none())
+}
+
+/// ⌘＋／⌘−で拡大・縮小します。
 pub(crate) fn shortcuts(ui: &Ui, file: &mut ImageFile) {
-    if file.size().is_none() || ui.memory(|memory| memory.focused().is_some()) {
+    if !takes_zoom(ui.ctx(), file) {
         return;
     }
     use egui::gui_zoom::kb_shortcuts::{ZOOM_IN, ZOOM_IN_SECONDARY, ZOOM_OUT};

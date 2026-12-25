@@ -796,12 +796,17 @@ impl Handover {
         (resumed && state.wrap_up_left).then_some(crate::compact::WRAP_UP_CANCELLED)
     }
 
-    /// 会話を置き換えて、この依頼の文の位置が `at` に変わった。
-    pub(crate) fn request_moved(&self, at: usize) {
-        if let Some(mut state) = self.state()
-            && let Some(request) = state.request.as_mut()
-        {
-            request.at = Some(at);
+    /// 会話を置き換えて、この依頼の文と、この依頼で渡す控えの文を、どれも会話の `at` の位置に入れ直した。
+    pub(crate) fn requests_moved(&self, at: usize) {
+        if let Some(mut state) = self.state() {
+            if let Some(request) = state.request.as_mut() {
+                request.at = Some(at);
+            }
+            if state.lent {
+                for item in &mut state.carried.items {
+                    item.at = Some(at);
+                }
+            }
         }
     }
 

@@ -2179,7 +2179,7 @@ impl Agent {
                             })
                             .replace("{before}", &short_tokens(before))
                             .replace("{after}", &short_tokens(after));
-                        if skipped && !overflow {
+                        if skipped {
                             text.push(' ');
                             text.push_str(&l.t("compact_skipped"));
                         }

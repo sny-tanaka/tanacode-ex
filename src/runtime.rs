@@ -1179,15 +1179,25 @@ async fn drive(
     loop {
         let result = run_agent(env, connection, model, history, &images, Some(session_id)).await;
         let paused = matches!(&result, Err(error) if error.is::<crate::compact::Paused>());
-        if let Err(error) = &result
-            && !overflowed
-            && provider::cause_of(error) == Cause::ContextFull
-            && resume_after_overflow(env, history, session_id, (asked, &request))?
-        {
-            // 仕上げを待たずに再開した。それでも超過するなら、依頼の失敗にする。
-            overflowed = true;
-            continue;
-        }
+        let result = match result {
+            Err(error) if !overflowed && provider::cause_of(&error) == Cause::ContextFull => {
+                let request = (asked, request.as_str(), images.as_slice());
+                match resume_after_overflow(env, history, session_id, request)? {
+                    // 仕上げを待たずに再開した。それでも超過するなら、依頼の失敗にする。
+                    Overflow::Resumed => {
+                        overflowed = true;
+                        continue;
+                    }
+                    Overflow::Hopeless => {
+                        let reason = crate::locale::text("overflow_hopeless");
+                        let text = format!("{error}\n{reason}");
+                        Err(error.context(text))
+                    }
+                    Overflow::Off => Err(error),
+                }
+            }
+            result => result,
+        };
         if !paused {
             result?;
         }
@@ -1392,38 +1402,57 @@ fn compaction(
     }
 }
 
-/// 依頼がコンテキストの超過で断られた会話を、仕上げをせずにメモから再開します。依頼（会話の中の位置と文）は、再開の文の後ろに
-/// そのまま添えます。再開しなければ `false`（メモが無い・自動の圧縮を切っている・依頼の文そのものが大きく、会話を減らしても
-/// 収まる見込みが無い）。
+/// 依頼がコンテキストの超過で断られたあとの扱い。
+enum Overflow {
+    /// 会話をメモからの再開に置き換えた。
+    Resumed,
+    /// 会話を減らしても収まる見込みが無いので、残した。
+    Hopeless,
+    /// メモが無いか、自動の圧縮を切っている。
+    Off,
+}
+
+/// 依頼がコンテキストの超過で断られた会話を、仕上げをせずにメモから再開します。依頼（会話の中の位置・文・画像）と、まだ
+/// モデルに渡っていない前の依頼は、再開の文の後ろにそのまま添えます。
 fn resume_after_overflow(
     env: &AgentEnv,
     history: &mut Vec<Message>,
     session_id: &mut Option<String>,
-    (asked, request): (usize, &str),
-) -> Result<bool> {
+    (asked, request, images): (usize, &str, &[crate::attachment::Image]),
+) -> Result<Overflow> {
     let Ok((_, _, compact)) = compaction(env) else {
-        return Ok(false);
+        return Ok(Overflow::Off);
     };
-    let own = crate::compact::estimate_text(request);
-    if compact.config().turn_end_limit().is_none()
-        || crate::compact::estimate_history(history).saturating_sub(own) <= own
-    {
-        return Ok(false);
+    let config = compact.config();
+    if config.turn_end_limit().is_none() {
+        return Ok(Overflow::Off);
+    }
+    let text = crate::compact::estimate_text(request);
+    let own = text + images.len() * crate::attachment::IMAGE_TOKENS;
+    // 会話を消しても残る分（依頼と、システムプロンプト・ツールの定義）。
+    let fixed = own + compact.overhead.load(std::sync::atomic::Ordering::Relaxed);
+    let rest = crate::compact::estimate_history(history).saturating_sub(text);
+    if fixed >= config.window || rest <= own {
+        return Ok(Overflow::Hopeless);
     }
     let trigger = Trigger::Auto {
-        percent: compact.config().percent_of(compact.tokens(history)),
+        percent: config.percent_of(compact.tokens(history)),
         mid_turn: history.len() > asked + 1,
     };
     let stopped = trigger
         .mid_turn()
         .then(|| crate::compact::stopped_at(history));
+    // まだ渡っていない前の依頼は、会話と一緒に消えるので添え直す。
+    let (missed, cut) =
+        crate::handover::fit(env.handover.missed(asked), crate::handover::CARRY_LIMIT);
+    env.handover.mark_cut(cut);
     resume_from_memo(env, history, session_id, trigger, stopped, WrapUp::Overflow)?;
     if let Some(Message::User(resume)) = history.first_mut() {
         resume.push_str("\n\nThe request that was in progress when the context overflowed, word for word. It is not finished: work on it now.\n\n");
-        resume.push_str(request);
+        resume.push_str(&crate::handover::with_missed(&missed, request));
     }
-    env.handover.request_moved(0);
-    Ok(true)
+    env.handover.requests_moved(0);
+    Ok(Overflow::Resumed)
 }
 
 /// 再開の前に、メモの最終更新ができたか。
@@ -20379,58 +20408,78 @@ emit "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\"
         }
     }
 
+    /// 前の依頼 `earlier` のある会話で、超過で断られる依頼を動かします。
+    async fn overflowing_run(
+        earlier: Vec<Message>,
+        (window, percent): (usize, u8),
+        setup: impl FnOnce(&mut AgentEnv),
+    ) -> Outcome {
+        let dir = tempfile::tempdir().unwrap();
+        drive_run_setup(
+            dir.path(),
+            Run {
+                connection: Connection {
+                    base_url: Some(overflow_once().await),
+                    context_fixed: Some(window),
+                    ..api_connection(ProviderKind::Compatible)
+                },
+                model: "example-model",
+                prompt: "次の依頼",
+                history: earlier,
+                provider_session: None,
+                remote: false,
+                images: Vec::new(),
+            },
+            |_| PermissionAnswer::Allow,
+            Cancel::Never,
+            |env| {
+                with_compaction(env);
+                env.compact = Some(crate::compact::Compaction::new(crate::compact::Config {
+                    window,
+                    auto_percent: percent,
+                }));
+                setup(env);
+            },
+        )
+        .await
+    }
+
     /// 自動圧縮の間を空けている間でも、依頼が超過で断られたらメモから再開し、依頼はそのまま渡す。
     #[tokio::test(flavor = "multi_thread")]
     async fn 依頼がコンテキストの超過で断られたら_間を空けていてもメモから再開する() {
-        for (percent, resumes) in [(50, true), (0, false)] {
-            let dir = tempfile::tempdir().unwrap();
-            let base_url = overflow_once().await;
-            let retry = crate::compact::AutoRetry::default();
-            retry.failed();
-            retry.failed();
-            assert!(!retry.ready());
-            let outcome = drive_run_setup(
-                dir.path(),
-                Run {
-                    connection: Connection {
-                        base_url: Some(base_url),
-                        context_fixed: Some(2_000),
-                        ..api_connection(ProviderKind::Compatible)
-                    },
-                    model: "example-model",
-                    prompt: "次の依頼",
-                    history: vec![
-                        Message::User("大事な前の依頼".repeat(1_000)),
-                        Message::Assistant {
-                            content: "前の返事".to_owned(),
-                            calls: Vec::new(),
-                        },
-                    ],
-                    provider_session: None,
-                    remote: false,
-                    images: Vec::new(),
+        const LARGE: usize = 200_000;
+        // 自動の圧縮を切っているときと、ツールの定義だけで小さなコンテキストを超えるときは、会話を捨てない。
+        for (window, percent, resumes, hopeless) in [
+            (LARGE, 50, true, false),
+            (LARGE, 0, false, false),
+            (100, 50, false, true),
+        ] {
+            let earlier = vec![
+                Message::User("大事な前の依頼".repeat(1_000)),
+                Message::Assistant {
+                    content: "前の返事".to_owned(),
+                    calls: Vec::new(),
                 },
-                |_| PermissionAnswer::Allow,
-                Cancel::Never,
-                |env| {
-                    with_compaction(env);
-                    env.compact = Some(
-                        crate::compact::Compaction::new(crate::compact::Config {
-                            window: 2_000,
-                            auto_percent: percent,
-                        })
-                        .with_retry(retry),
-                    );
-                },
-            )
+            ];
+            let outcome = overflowing_run(earlier, (window, percent), |env| {
+                let retry = crate::compact::AutoRetry::default();
+                retry.failed();
+                retry.failed();
+                assert!(!retry.ready());
+                env.compact = env.compact.take().map(|compact| compact.with_retry(retry));
+            })
             .await;
             let resumed = outcome.events.iter().any(|event| {
                 matches!(
                     event,
-                    UiEvent::Compact(CompactEvent::Resumed { overflow: true, .. })
+                    UiEvent::Compact(CompactEvent::Resumed {
+                        overflow: true,
+                        skipped: true,
+                        ..
+                    })
                 )
             });
-            assert_eq!(resumed, resumes);
+            assert_eq!(resumed, resumes, "{window} {percent}");
             let history = final_history(&outcome);
             let first = history[0].user_text().unwrap();
             if resumes {
@@ -20438,11 +20487,46 @@ emit "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\"
                 assert!(first.contains(crate::compact::RESUME_TAG) && first.ends_with("次の依頼"));
                 assert!(!first.contains("大事な前の依頼"));
             } else {
-                // 自動の圧縮を切っているなら、会話を捨てない。
-                assert!(matches!(outcome.events.last(), Some(UiEvent::Failed(_))));
                 assert!(first.contains("大事な前の依頼"));
+                let Some(UiEvent::Failed(error)) = outcome.events.last() else {
+                    panic!("失敗で終わっていない: {window} {percent}");
+                };
+                let reason = crate::locale::text("overflow_hopeless");
+                assert_eq!(error.contains(&reason), hopeless, "{error}");
             }
         }
+    }
+
+    /// 止めたまま渡っていない前の依頼も、超過でメモから再開したときに一緒に渡す。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn 超過でメモから再開するとき_渡っていない前の依頼も添える() {
+        let item = Undelivered {
+            prompt: "止めた依頼".to_owned(),
+            at: Some(2),
+            ..Undelivered::default()
+        };
+        let earlier = vec![
+            Message::User("大事な前の依頼".repeat(1_000)),
+            Message::Assistant {
+                content: "前の返事".to_owned(),
+                calls: Vec::new(),
+            },
+            Message::User("止めた依頼".to_owned()),
+            Message::Assistant {
+                content: "中断".to_owned(),
+                calls: Vec::new(),
+            },
+        ];
+        let outcome = overflowing_run(earlier, (200_000, 50), |env| {
+            env.handover = Handover::new(env.tx.clone(), Carried::load(vec![item], None), None);
+        })
+        .await;
+        assert!(matches!(outcome.events.last(), Some(UiEvent::Finished)));
+        let history = final_history(&outcome);
+        let first = history[0].user_text().unwrap();
+        assert_eq!(first.matches("止めた依頼").count(), 1);
+        assert!(first.ends_with("次の依頼"));
+        assert!(left_over(&outcome).is_empty());
     }
 
     /// 1 回目の依頼を超過で断り、2 回目からは応答する接続先。

@@ -509,7 +509,7 @@ mod tests {
                 patch: Some(crate::diff::unified("a\n", "b\n")),
                 file: Some("src/a.rs".to_owned()),
                 arguments: Default::default(),
-                judge_allowed: None,
+                judged: Vec::new(),
             }]),
             Entry::User("2 つ目".to_owned()),
             Entry::Assistant {

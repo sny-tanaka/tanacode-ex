@@ -911,12 +911,21 @@ pub(crate) enum NotificationKind {
     ScheduleMissed,
     /// 「後で見る」の投稿の、知らせる時刻が来た（Bell・`BLUE`）。
     Reminder,
+    /// チャンネルで頼んだ作業がエラーで停止した（ErrorCircle・`DANGER`）。
+    Failed,
+    /// チャンネルで頼んだ作業が利用枠の上限で停止した（Warning・`WARN`）。
+    UsageLimit,
+    /// 取り込み中か離席の間に、概要の「あなたへの依頼」が増えた（Checklist・`BLUE`）。
+    Requests,
 }
 
 impl NotificationKind {
     fn icon(self) -> (Icon, Color32) {
         match self {
             Self::Reminder => (Icon::Bell, theme::BLUE),
+            Self::Failed => (Icon::ErrorCircle, theme::DANGER),
+            Self::UsageLimit => (Icon::Warning, theme::WARN),
+            Self::Requests => (Icon::Checklist, theme::BLUE),
             Self::Mention => (Icon::At, theme::MENTION),
             Self::Stamp => (Icon::AddStamp, theme::TEXT_SECONDARY),
             Self::Await => (Icon::Warning, theme::WARN),

@@ -33,8 +33,9 @@ pub(crate) struct Post {
     /// スレッドの返信なら、根の投稿の ID。チャンネル直下の投稿なら `None`。
     pub parent: Option<String>,
     pub mentions: Vec<Member>,
-    /// この投稿のメンションで動き始め、どこにも投稿せずに終えたセッション（保存用 ID、終えた順）。
-    pub quiet: Vec<String>,
+    /// この投稿で始めた作業の、投稿からはわからない終わり方（投稿せずに終えた・失敗した・利用枠の上限で停止した。
+    /// 終えた順で、エージェントごとに最後の 1 つ）。投稿の下に出します。
+    pub quiet: Vec<EndMark>,
     /// 付いたスタンプ（最初に付いた順）。
     pub reactions: Vec<Reaction>,
     /// 書き手が最後に本文を直した時刻。直していなければ `None`。
@@ -48,6 +49,65 @@ pub(crate) struct Post {
     pub card: Option<crate::card::Card>,
     /// 引用した投稿（引用返信）。投稿したあとは変わりません。
     pub quote: Option<PostQuote>,
+}
+
+/// 投稿で始めた作業の、投稿からはわからない終わり方。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct EndMark {
+    /// 作業したエージェント（保存用 ID）。
+    pub agent: String,
+    pub end: WorkEnd,
+}
+
+/// 作業の終わり方。時刻は UNIX 秒です。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum WorkEnd {
+    /// どこにも投稿せずに終えた。
+    Quiet,
+    /// エラーで停止した。
+    Failed { at: u64 },
+    /// 利用枠の上限で停止した。自動で再開するなら、その時刻も持つ。
+    UsageLimit { at: u64, resume_at: Option<u64> },
+}
+
+impl EndMark {
+    /// 投稿せずに終えた物は、以前のバージョンと同じくエージェントの ID だけの文字列で保存します。ほかの終わり方は、
+    /// 以前のバージョンが読み飛ばすオブジェクトにします。
+    pub(crate) fn to_value(&self) -> Value {
+        match self.end {
+            WorkEnd::Quiet => json!(self.agent),
+            WorkEnd::Failed { at } => json!({"agent": self.agent, "end": "failed", "at": at}),
+            WorkEnd::UsageLimit { at, resume_at } => json!({
+                "agent": self.agent,
+                "end": "usage_limit",
+                "at": at,
+                "resume_at": resume_at,
+            }),
+        }
+    }
+
+    /// 保存した形から戻します。知らない終わり方と、読めない物は `None`。
+    pub(crate) fn from_value(value: &Value) -> Option<Self> {
+        let id = |value: &Value| value.as_str().filter(|id| valid_id(id)).map(str::to_owned);
+        if value.is_string() {
+            return Some(Self {
+                agent: id(value)?,
+                end: WorkEnd::Quiet,
+            });
+        }
+        let at = value["at"].as_u64()?;
+        Some(Self {
+            agent: id(&value["agent"])?,
+            end: match value["end"].as_str()? {
+                "failed" => WorkEnd::Failed { at },
+                "usage_limit" => WorkEnd::UsageLimit {
+                    at,
+                    resume_at: value["resume_at"].as_u64(),
+                },
+                _ => return None,
+            },
+        })
+    }
 }
 
 /// 引用した投稿。正本は元の投稿の ID で、中身の写しは持ちません（元を直せば引用にも出て、消せばどこにも残らない）。
@@ -116,11 +176,26 @@ impl Post {
         self.deleted_at.is_some()
     }
 
-    /// 未読に数え得る投稿か（人以外が書いた、消していない投稿）。未読の決まりの正本で、手元で数える
+    /// 以前のバージョンが残した、チャンネルマスターの記録のカードの投稿か。会話ではないので、未読・返信の数・最後の返信・
+    /// 参加者のどれにも数えません（読むことはできる）。
+    pub(crate) fn is_record(&self) -> bool {
+        self.card
+            .as_ref()
+            .is_some_and(|card| matches!(card.kind, crate::card::CardKind::MasterLog { .. }))
+    }
+
+    /// 人が既に答えたカードの投稿か。答えた人には読む物が残っていないので、未読とメンションに数えません。
+    pub(crate) fn is_answered(&self) -> bool {
+        self.card
+            .as_ref()
+            .is_some_and(|card| card.answered.is_some())
+    }
+
+    /// 未読に数え得る投稿か（人以外が書いた、消していない投稿。記録のカードと答えたカードを除く）。未読の決まりの正本で、手元で数える
     /// （`UnreadTally`・`Channel::unread_posts`）・要約（`ChunkCounts`）・窓の頭を決める（`post_window::build`・
     /// 遠い所を捨てる）のどれもが使います。
     pub(crate) fn may_be_unread(&self) -> bool {
-        self.author != Member::User && !self.deleted()
+        self.author != Member::User && !self.deleted() && !self.is_record() && !self.is_answered()
     }
 }
 
@@ -1641,7 +1716,10 @@ pub(crate) mod tests {
             vec![Member::User],
         );
         channel.post(Member::User, "メモ".to_owned(), None, vec![]);
-        channel.posts[1].quiet.push("s-a".to_owned());
+        channel.posts[1].quiet.push(EndMark {
+            agent: "s-a".to_owned(),
+            end: WorkEnd::Quiet,
+        });
         let reply = channel.posts[2].id.clone();
         channel.react(&reply, "LGTM", &Member::User, true);
         channel.react(&reply, "LGTM", &Member::Agent("s-master".to_owned()), true);
@@ -2206,5 +2284,27 @@ pub(crate) mod tests {
         assert_eq!(channel.react(&reply, "No", &user, false), Some(false));
         assert_eq!(channel.posts[2].reactions.len(), 1);
         assert_eq!(channel.react("none", "LGTM", &user, true), None);
+    }
+
+    #[test]
+    fn 作業の終わり方は読み戻せて_投稿せずに終えた物は以前と同じ形で保存する() {
+        for end in [
+            WorkEnd::Quiet,
+            WorkEnd::Failed { at: 5 },
+            WorkEnd::UsageLimit {
+                at: 5,
+                resume_at: Some(9),
+            },
+            WorkEnd::UsageLimit {
+                at: 5,
+                resume_at: None,
+            },
+        ] {
+            let agent = "s-a".to_owned();
+            let mark = EndMark { agent, end };
+            assert_eq!(EndMark::from_value(&mark.to_value()), Some(mark));
+        }
+        let old = json!("s-a");
+        assert_eq!(EndMark::from_value(&old).unwrap().to_value(), old);
     }
 }

@@ -762,7 +762,7 @@ impl Writer {
             file: None,
             arguments: crate::tools::KeptArguments::of(&call.name, &call.arguments),
             // CLI の会話ログには、判定役の答えは残らない。
-            judge_allowed: None,
+            judged: Vec::new(),
         };
         let last = self.rows.len().checked_sub(1);
         if let Some(open) = &self.open

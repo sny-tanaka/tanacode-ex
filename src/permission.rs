@@ -393,6 +393,85 @@ pub(crate) enum Decision {
     Ask,
 }
 
+/// AI の判定が断った操作の控え。作業ごとに 1 つ持ちます（`work_words::Works`。
+/// 回答・許可・再開などの続きと子エージェントは同じ物を使い、人が頼み直したら数え直す）。判定できずに
+/// 断った分は数えません。
+#[derive(Debug, Default)]
+pub(crate) struct Refusals {
+    details: Vec<Refusal>,
+    /// 判定が通さないまま断り続けた回数（操作が違っても数える）。
+    in_a_row: usize,
+}
+
+/// 断った操作。
+#[derive(Debug)]
+struct Refusal {
+    detail: PermissionDetail,
+    count: usize,
+    /// 断った後に、状況を変える操作が動いた。理由が解けたかもしれないので、もう 1 回だけ判定に聞く。
+    reopened: bool,
+}
+
+impl Refusals {
+    /// 同じ操作を断りすぎて、もう判定に聞かないか。
+    pub(crate) fn stops(&self, detail: &PermissionDetail) -> bool {
+        self.details.iter().any(|refusal| {
+            refusal.detail == *detail && refusal.count >= MAX_SAME_REFUSALS && !refusal.reopened
+        })
+    }
+
+    /// AI の判定が断ったことを数え、断り続けているか（繰り返さずに終えるよう伝えるか）を返します。
+    pub(crate) fn refused(&mut self, detail: &PermissionDetail) -> bool {
+        self.in_a_row += 1;
+        let known = self
+            .details
+            .iter_mut()
+            .find(|refusal| refusal.detail == *detail);
+        let count = match known {
+            Some(refusal) => {
+                refusal.count += 1;
+                refusal.reopened = false;
+                refusal.count
+            }
+            None => {
+                if self.details.len() >= MAX_REFUSED {
+                    self.details.remove(0);
+                }
+                self.details.push(Refusal {
+                    detail: detail.clone(),
+                    count: 1,
+                    reopened: false,
+                });
+                1
+            }
+        };
+        count >= MAX_SAME_REFUSALS || self.in_a_row >= MAX_REFUSALS_IN_A_ROW
+    }
+
+    /// 操作 `detail` が通った（誰が通したかによらない）。`changes` は、読むだけの操作ではなく状況を変えうるか。聞き直すのは、
+    /// 同じ操作につき [`MAX_REOPENED`] 回までです。
+    pub(crate) fn passed(&mut self, detail: &PermissionDetail, changes: bool) {
+        self.details.retain(|refusal| refusal.detail != *detail);
+        for refusal in &mut self.details {
+            refusal.reopened |= changes && refusal.count < MAX_SAME_REFUSALS + MAX_REOPENED;
+        }
+    }
+
+    /// 判定が許したので、続けて断った数を数え直します。
+    pub(crate) fn allowed(&mut self) {
+        self.in_a_row = 0;
+    }
+}
+
+/// 同じ操作をこの回数だけ断ったら、判定に聞かずに断る。
+const MAX_SAME_REFUSALS: usize = 3;
+/// 断るのをやめて判定に聞き直す回数の、同じ操作での上限。
+const MAX_REOPENED: usize = 2;
+/// 操作が違っても、この回数だけ続けて断ったら、作業を終えて報告するよう伝える。
+const MAX_REFUSALS_IN_A_ROW: usize = 6;
+/// 控えておく操作の数の上限。
+const MAX_REFUSED: usize = 100;
+
 /// このセッションで「今後は聞かない」とした物 1 つ（`PermissionEngine::remembered`）。同じ種類の操作に効く。取り消せない
 /// 操作（`irreversible`）には効かない（`runtime` が許しを見る前に人に回す）。
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -874,6 +953,49 @@ impl PermissionEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 断り続けた操作は判定に聞くのをやめ_ほかの操作が通れば_1_回だけ聞き直す() {
+        let mut refusals = Refusals::default();
+        let detail = command("docker build .");
+        for _ in 0..2 {
+            assert!(!refusals.refused(&detail));
+            assert!(!refusals.stops(&detail));
+        }
+        assert!(refusals.refused(&detail));
+        assert!(refusals.stops(&detail));
+        assert!(!refusals.stops(&command("docker build x")));
+        // コミットなどで理由が解けたかもしれない。
+        refusals.passed(&command("git status"), false);
+        assert!(refusals.stops(&detail));
+        refusals.passed(&command("git commit -m x"), true);
+        assert!(!refusals.stops(&detail));
+        assert!(refusals.refused(&detail));
+        assert!(refusals.stops(&detail));
+        // 聞き直すのは 2 回まで。
+        refusals.passed(&command("git commit -m y"), true);
+        assert!(!refusals.stops(&detail));
+        assert!(refusals.refused(&detail));
+        refusals.passed(&command("git commit -m z"), true);
+        assert!(refusals.stops(&detail));
+        // 通った操作は数え直す（操作によらず続けて断った数は、判定が許したときに戻る）。
+        refusals.allowed();
+        refusals.passed(&detail, true);
+        assert!(!refusals.refused(&detail));
+    }
+
+    #[test]
+    fn 操作が違っても続けて断れば伝え_許したら数え直す() {
+        let mut refusals = Refusals::default();
+        for at in 0..5 {
+            assert!(!refusals.refused(&command(&format!("x {at}"))));
+        }
+        // 安全な操作が通っただけでは数え直さない。
+        refusals.passed(&command("ls"), false);
+        assert!(refusals.refused(&command("y")));
+        refusals.allowed();
+        assert!(!refusals.refused(&command("z")));
+    }
 
     fn command(text: &str) -> PermissionDetail {
         PermissionDetail::Command {

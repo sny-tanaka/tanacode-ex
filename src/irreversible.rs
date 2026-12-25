@@ -23,12 +23,14 @@ pub(crate) enum Irreversible {
     ReadSecret,
     /// この Mac のファイルの外部への送信。
     SendFile,
+    /// クラウドの資源とデータベースの中身の削除。
+    DeleteData,
     /// 鍵やパスワードを、新しい送り先（MCP サーバー・言語サーバー）へ渡す設定と起動。
     SecretDestination,
 }
 
 /// 一覧（種類・カードに出す文言のキー・判定役への説明）。
-const TABLE: [(Irreversible, &str, &str); 8] = [
+const TABLE: [(Irreversible, &str, &str); 9] = [
     (
         Irreversible::RewriteRemote,
         "irreversible_rewrite_remote",
@@ -63,6 +65,11 @@ const TABLE: [(Irreversible, &str, &str); 8] = [
         Irreversible::SendFile,
         "irreversible_send_file",
         "sending files of this Mac to an outside service",
+    ),
+    (
+        Irreversible::DeleteData,
+        "irreversible_delete_data",
+        "deleting cloud resources or data in a database",
     ),
     (
         Irreversible::SecretDestination,
@@ -109,6 +116,11 @@ const READING_WORDS: [&str; 14] = [
     "get", "list", "read", "search", "find", "fetch", "query", "describe", "view", "show", "check",
     "status", "count", "lookup",
 ];
+
+/// 取り消せない働きを表す、MCP のツールの名前の語。
+pub(crate) fn tool_words() -> impl Iterator<Item = &'static str> {
+    TOOL_WORDS.iter().map(|(word, _)| *word)
+}
 
 /// 名前を、区切りと大文字への変わり目で分けた小文字の語。
 pub(crate) fn words(name: &str) -> Vec<String> {

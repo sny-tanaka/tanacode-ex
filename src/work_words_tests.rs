@@ -422,6 +422,7 @@ fn asked(app: &TanacodeApp, index: usize, judge: impl Fn(&str) -> bool) -> bool 
     let live = crate::work_words::LiveWork {
         work: work(app, index).clone(),
         log: app.works.log.clone(),
+        ..Default::default()
     };
     let words = live.words(&Default::default());
     let detail = PermissionDetail::Command {
@@ -501,7 +502,7 @@ fn 渡したあとの別の依頼は_許可の根拠にならず_長くて見せ
     }
     let say = |app: &TanacodeApp, text: String| {
         let user = UserText::Parts(vec![TextPart::Pasted(text)]);
-        let place = app.agents[0].conversation();
+        let place = app.agents[0].chat_place();
         let said = crate::work_words::Said::text(&user, "");
         app.works.log.say(None, vec![place], said);
     };
@@ -532,6 +533,7 @@ fn 途中で届いた依頼は根拠にだけ見せ_同じ文がもう一度届�
         let live = crate::work_words::LiveWork {
             work: work(app, 1).clone(),
             log: app.works.log.clone(),
+            ..Default::default()
         };
         let words = live.words(&Default::default());
         (words.added.len(), words.later.len())
@@ -547,6 +549,7 @@ fn later(app: &TanacodeApp, index: usize) -> Vec<String> {
     let live = crate::work_words::LiveWork {
         work: work(app, index).clone(),
         log: app.works.log.clone(),
+        ..Default::default()
     };
     live.words(&Default::default()).later
 }
@@ -623,4 +626,40 @@ fn 渡した側で断った確認と質問への回答も_渡された側に見�
         app.answer_delivery(0, answered);
         assert!(!asked(&app, 1, stands));
     }
+}
+
+#[test]
+fn 断った回数は_作業の続きでは引き継ぎ_頼み直したら同じ文でも数え直す() {
+    let (mut app, _, _dir) = app();
+    let detail = PermissionDetail::Command {
+        command: "frobnicate".to_owned(),
+        timeout_secs: 120,
+        background: false,
+    };
+    let stops = |app: &TanacodeApp| {
+        let refusals = app.works.refusals(&app.agents[1].work);
+        let stops = refusals.lock().unwrap().stops(&detail);
+        stops
+    };
+    start(&mut app, 1, own("続けて"));
+    let refusals = app.works.refusals(&app.agents[1].work);
+    for _ in 0..3 {
+        refusals.lock().unwrap().refused(&detail);
+    }
+    assert!(stops(&app));
+    ask_permission(&mut app, 1);
+    let allowed = reply(&mut app, 1, |agent| {
+        agent.answer_permission(PermissionAnswer::Allow);
+    });
+    finish(&mut app, 1);
+    start_answer(&mut app, 1, &allowed);
+    assert!(stops(&app));
+    // ほかのエージェントに渡した作業は、別の作業として数える。
+    post(&mut app, Some(1), "@b お願いします");
+    let handed = app.works.refusals(&app.agents[2].work);
+    assert!(!handed.lock().unwrap().stops(&detail));
+    finish(&mut app, 1);
+    start(&mut app, 1, own("続けて"));
+    assert!(!stops(&app));
+    finish(&mut app, 1);
 }

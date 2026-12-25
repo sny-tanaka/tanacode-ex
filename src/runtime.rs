@@ -140,7 +140,7 @@ pub(crate) struct ToolRequest {
 /// CLI が自分で動かすツール。
 pub(crate) enum CliTool {
     /// CLI の側に登録してある MCP サーバーのツール（`Connection::cli_mcp`）。通すなら成功、断るなら理由の失敗を返す。
-    Mcp(crate::provider::CliMcpCall, Option<LeftToCli>),
+    Mcp(crate::provider::CliMcpCall, Judging),
     /// CLI の組み込みのツール（読み書き・コマンド）。`ToolRequest::call` は、このアプリのツールの名前と引数に
     /// 読み替えた物。
     Builtin(BuiltinRun),
@@ -149,29 +149,121 @@ pub(crate) enum CliTool {
 /// 判定が必要な操作を CLI が自分で判定してよいときの印（Claude Code の auto モードの分類器）。表で決まる物（安全な物と
 /// 取り消せない操作）は Runtime が決め、残りを CLI に任せたら印を付けます。
 #[derive(Clone, Debug, Default)]
-pub(crate) struct LeftToCli(Arc<std::sync::atomic::AtomicBool>);
+pub(crate) struct LeftToCli(Arc<LeftState>);
+
+#[derive(Debug, Default)]
+struct LeftState {
+    marked: std::sync::atomic::AtomicBool,
+    /// 任せた操作と、動いたときに数え直す控え。
+    waiting: std::sync::Mutex<Vec<LeftOne>>,
+}
+
+#[derive(Debug)]
+struct LeftOne {
+    detail: PermissionDetail,
+    changes: bool,
+    refusals: Arc<std::sync::Mutex<crate::permission::Refusals>>,
+}
+
+/// CLI のツールの確認で、表で決まらない物をだれが判定するか。
+#[derive(Clone, Debug)]
+pub(crate) enum Judging {
+    /// tanacode-ex（チャンネルマスターか判定役）。
+    Ours,
+    /// CLI の判定に任せてよい。任せたら印を付ける。
+    MayLeave(LeftToCli),
+    /// CLI の判定に任せた物が、許可を求めて戻ってきた。tanacode-ex が判定し、判定できなければ人に聞かずに断る。
+    Returned,
+}
+
+impl Judging {
+    pub(crate) fn is_left(&self) -> bool {
+        matches!(self, Self::MayLeave(left) if left.is_left())
+    }
+
+    pub(crate) fn is_returned(&self) -> bool {
+        matches!(self, Self::Returned)
+    }
+}
 
 impl LeftToCli {
-    fn mark(&self) {
-        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    pub(crate) fn mark(&self) {
+        self.0
+            .marked
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn waiting(&self) -> std::sync::MutexGuard<'_, Vec<LeftOne>> {
+        self.0
+            .waiting
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 操作 `detail` を任せた様子にする。
+    #[cfg(test)]
+    pub(crate) fn leaving(
+        detail: PermissionDetail,
+        refusals: Arc<std::sync::Mutex<crate::permission::Refusals>>,
+    ) -> Self {
+        let left = Self::default();
+        left.mark();
+        left.waiting().push(LeftOne {
+            detail,
+            changes: true,
+            refusals,
+        });
+        left
+    }
+
+    /// 任せた操作が実際に動いた。通った物として数え、続けて断った数を 0 に戻します（任せただけでは数えない）。
+    pub(crate) fn ran(&self) {
+        for left in self.waiting().drain(..) {
+            let mut refusals = left
+                .refusals
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            refusals.allowed();
+            refusals.passed(&left.detail, left.changes);
+        }
     }
 
     /// CLI の判定に任せたか。
     pub(crate) fn is_left(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::SeqCst)
+        self.0.marked.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
 tokio::task_local! {
     /// いま確認しているツールの判定を CLI に任せてよいときの印。
     static CLI_JUDGES: LeftToCli;
+    /// いま確認しているツールは、CLI の判定に任せて戻ってきた物。
+    static RETURNED: ();
 }
 
-/// `asking` の確認を進めます。`left` があれば、表で決まらない物を CLI の判定に任せます。
-async fn with_cli_judge<T>(left: Option<LeftToCli>, asking: impl Future<Output = T>) -> T {
-    match left {
-        Some(left) => CLI_JUDGES.scope(left, asking).await,
-        None => asking.await,
+/// `asking` の確認を `judging` の決まりで進めます。
+async fn with_cli_judge<T>(judging: Judging, asking: impl Future<Output = T>) -> T {
+    match judging {
+        Judging::MayLeave(left) => CLI_JUDGES.scope(left, asking).await,
+        Judging::Returned => RETURNED.scope((), asking).await,
+        Judging::Ours => asking.await,
+    }
+}
+
+/// CLI の auto モードが、必ず分類器にかける操作か。CLI は、読むだけの操作・作業フォルダの中のファイルの編集と削除・外の
+/// ファイルの読み取りを、分類器にかけずに通すことがあります（公式の文書と、Claude Code 2.1.356 で確認）。
+fn cli_judges(risk: crate::delegation::Risk) -> bool {
+    use crate::delegation::{ActionKind, CommandRisk, Risk, RiskyCommand};
+    match risk {
+        Risk::Command(risk) => !matches!(
+            risk,
+            CommandRisk::SensitivePath(_)
+                | CommandRisk::OutsidePathArgument
+                | CommandRisk::WholeFolder
+                | CommandRisk::Known(RiskyCommand::Remove | RiskyCommand::RemoveWorktreeFolder(_))
+        ),
+        Risk::Action(kind) => kind == ActionKind::McpTool,
+        Risk::OutsideWorktree | Risk::Outside(..) | Risk::SensitivePath(_) => false,
     }
 }
 
@@ -182,8 +274,8 @@ pub(crate) struct BuiltinRun {
     pub also: Vec<ToolCall>,
     /// CLI がこの会話のために、長い結果を書き出す自分の置き場。ここを読むのは確かめない。
     pub own_outputs: Option<PathBuf>,
-    /// CLI の判定に任せてよいときの印。
-    pub left: Option<LeftToCli>,
+    /// 表で決まらない物をだれが判定するか。
+    pub judging: Judging,
     /// 動かしてよいか（断るなら、モデルに伝えるわけ）。
     pub decided: tokio::sync::oneshot::Sender<Result<(), String>>,
     /// CLI が動かし終えた結果（画面の行に出す）。
@@ -770,6 +862,14 @@ pub(crate) struct AgentEnv {
 }
 
 impl AgentEnv {
+    /// 今の作業の間に、AI の判定が断った操作。
+    fn refusals(&self) -> std::sync::MutexGuard<'_, crate::permission::Refusals> {
+        self.work_words
+            .refusals
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// 子エージェント（委譲・ワークフローの子）が動く場所。スキルの許しは、エージェントごと・そのターンだけなので、
     /// 子には親の許しを渡さず、子の許しも親に返さない（空の許しから始める）。
     pub(crate) fn for_child(&self) -> Self {
@@ -2277,6 +2377,8 @@ async fn take_steer(
         env.request_room.add(bytes);
         // モデルが読んだ直後の確認で見落とさないよう、渡す前に判定へ反映する。
         env.added.push(order.added, order.text);
+        // 人が頼み直したので、断った回数を数え直す。
+        *env.refusals() = Default::default();
         env.handover.steer(order.request, history);
     }
 }
@@ -4335,6 +4437,19 @@ async fn run_builtin(
     gate: &tokio::sync::Mutex<()>,
 ) -> ToolResult {
     let turn = gate.lock().await;
+    // 任せて戻ってきた物は、画面の行も結果を待つ口も、任せたときの物が残っている。ここでは判定だけをする。
+    if run.judging.is_returned() {
+        let calls: Vec<&ToolCall> = std::iter::once(call).chain(&run.also).collect();
+        let checking = check_builtin(env, agent, &calls, is_root, run.own_outputs.as_deref());
+        let checked = tokio::select! {
+            checked = with_cli_judge(Judging::Returned, checking) => checked,
+            () = run.decided.closed() => return ToolResult::error(NOT_EXECUTED_RESULT),
+        };
+        let _ = run
+            .decided
+            .send(checked.map(drop).map_err(|refused| refused.reason));
+        return ToolResult::ok("");
+    }
     let refuse = |decided: tokio::sync::oneshot::Sender<Result<(), String>>, reason: &str| {
         let _ = decided.send(Err(reason.to_owned()));
         ToolResult::error(reason)
@@ -4351,7 +4466,7 @@ async fn run_builtin(
     }
     let checking = check_builtin(env, agent, &calls, is_root, run.own_outputs.as_deref());
     let checked = tokio::select! {
-        checked = with_cli_judge(run.left.clone(), checking) => checked,
+        checked = with_cli_judge(run.judging.clone(), checking) => checked,
         // CLI がこの呼び出しをあきらめた（止めた・落ちた）。
         () = run.decided.closed() => Err(BuiltinRefused {
             at: 0,
@@ -4601,16 +4716,18 @@ async fn run_provider_loop(
         };
         match by_cli {
             Some(CliTool::Builtin(run)) => builtin.push(async move {
+                // 判定し直しの答えは CLI にだけ返る。モデルへの知らせは添えない。
+                let returned = run.judging.is_returned();
                 let result = run_builtin(env, label, &call, run, is_root, gate).await;
-                finish(result, true);
+                finish(result, !returned);
             }),
             by_cli => serving.push(async move {
                 let _turn = gate.lock().await;
                 match by_cli {
                     // CLI のツールの確認の答えはモデルに渡らないので、知らせは添えない。
-                    Some(CliTool::Mcp(target, left)) => {
+                    Some(CliTool::Mcp(target, judging)) => {
                         let asking = approve_cli_mcp(env, label, &call, &target, is_root);
-                        finish(with_cli_judge(left, asking).await, false);
+                        finish(with_cli_judge(judging, asking).await, false);
                     }
                     _ => finish(
                         run_tool(env, label, &call, is_root, (connection, model)).await,
@@ -5889,6 +6006,8 @@ impl crate::lsp::StartGate for LspGate<'_> {
 enum AutoStep {
     /// 通す（明らかに安全か、判定が許した）。
     Proceed,
+    /// CLI の判定に任せた。
+    Left,
     /// 判定が断った（誰が断ったかと理由をモデルに返す）。
     Refuse(Refuser, String),
     /// 人の確認に出す（取り消せない操作か、判定できず取り消せないかもしれない操作）。
@@ -5904,6 +6023,8 @@ enum Refuser {
     TooLong,
     /// 判定できなかった。作業が失われるかもしれないので通さない。
     Unjudged,
+    /// CLI の判定を通らず、こちらでも判定できなかった。
+    Returned,
 }
 
 impl Refuser {
@@ -5917,6 +6038,7 @@ impl Refuser {
                 "AI の判定で許可されませんでした（実行していません）。理由: {reason} 同じ操作を繰り返さず、別の方法を検討してください。どうしても必要ならユーザーに質問してください。"
             ),
             Self::Unjudged => "AI の判定を完了できず、コミットしていない変更やブランチが失われるか、共有のブランチに影響する操作のため許可しませんでした（実行していません）。先に変更をコミットするか、自分のブランチで作業するなど、別の方法を検討してください。".to_owned(),
+            Self::Returned => "Claude Code の auto モードで許可されず、AI の判定も完了できなかったため許可しませんでした（実行していません）。同じ操作を繰り返さず、内容を小さく分けるなど別の方法を検討してください。".to_owned(),
             Self::TooLong => format!(
                 "操作が長すぎて判定できません（{} 文字まで。実行していません）。小さく分けるか、内容を作業フォルダのファイルに書いてから実行してください。",
                 crate::master_ask::MAX_JUDGED_CHARS
@@ -5933,8 +6055,8 @@ fn human_only(detail: &PermissionDetail) -> bool {
 /// 人が決めた許しで通らなかった確認を、人に出す前にここで答えます。判定の順:
 /// 1. 取り消せない操作は、人が打った文ではっきり頼まれていれば通し、ほかは人に出す（`judge::asked_by_user`）。
 /// 2. 安全の表（`delegation::classify`）で安全なら、どのエージェントでも聞かずに通す。
-/// 3. Claude Code が auto モードで動いていれば、CLI の分類器に任せる（`LeftToCli`）。任せない物のうち、判定への文に
-///    入らない長さの物は、分けるよう伝えて断る。
+/// 3. Claude Code が auto モードで動いていて、CLI が必ず分類器にかける操作（`cli_judges`）なら、CLI に任せる
+///    （`LeftToCli`）。任せない物のうち、判定への文に入らない長さの物は、分けるよう伝えて断る。
 /// 4. チャンネルのメンバー（とその子）はチャンネルマスターに、ほか（1 対 1 のエージェント・マスター自身と、その子）は
 ///    判定役（`judge`）に聞く。マスターが答えられなければ判定役がやり直す。答えは許すか断るかだけ。
 /// 5. 判定できなければ、取り消せる操作は通し、コミットしていない変更が消えるような操作は断り、取り消せない操作を隠して
@@ -5982,13 +6104,17 @@ async fn auto_step(
         }
     };
     // Claude Code の auto モードなら CLI の分類器に任せる（マスターにも判定役にも聞かない）。
-    if let Ok(left) = CLI_JUDGES.try_with(Clone::clone) {
+    if cli_judges(risk)
+        && let Ok(left) = CLI_JUDGES.try_with(Clone::clone)
+    {
         left.mark();
-        return AutoStep::Proceed;
+        return AutoStep::Left;
     }
     if detail.too_long() {
         return AutoStep::Refuse(Refuser::TooLong, String::new());
     }
+    // 待つ長さは、マスターと判定役のやり直しを合わせて数える。
+    let started = tokio::time::Instant::now();
     let by_master = match &env.master_answers {
         // マスター自身（とその子）の頼みはマスターに聞かず、判定役に回す（マスターにマスターを聞かない）。
         Some(answers) if env.master.is_none() => {
@@ -5998,7 +6124,7 @@ async fn auto_step(
     };
     let step = match by_master {
         Some(step) => step,
-        None => judge_step(env, detail, risk, origin).await,
+        None => judge_step(env, detail, risk, origin, started.elapsed()).await,
     };
     // 判定を待つ間に、人が別のカードで断っていたら、人の答えが勝つ。
     if matches!(step, AutoStep::Proceed) && human_denied(env, detail) {
@@ -6025,13 +6151,17 @@ fn note_judged(env: &AgentEnv, by: crate::store::JudgedBy, reason: &str) {
     }
 }
 
-/// 判定役に聞きます（チャンネルマスターが答えない物）。
+/// 判定役に聞きます（チャンネルマスターが答えない物）。先にマスターを待った長さ（`waited`）を、待つ長さから引きます。
 async fn judge_step(
     env: &AgentEnv,
     detail: &PermissionDetail,
     risk: crate::delegation::Risk,
     origin: &crate::judge::Origin,
+    waited: std::time::Duration,
 ) -> AutoStep {
+    let mut seat = env.judge.clone();
+    let left = crate::judge::JUDGE_TIMEOUT.saturating_sub(waited);
+    seat.timeout = seat.timeout.min(left);
     use crate::master_ask::{MasterNote, MasterVerdict};
     let folder = env
         .workspace
@@ -6048,7 +6178,7 @@ async fn judge_step(
         risk,
         origin,
     };
-    match crate::judge::judge(&env.judge, &material, &env.tx).await {
+    match crate::judge::judge(&seat, &material, &env.tx).await {
         Ok(MasterVerdict::Allow { reason }) => {
             note_judged(env, crate::store::JudgedBy::Judge, &reason);
             AutoStep::Proceed
@@ -6071,6 +6201,10 @@ fn unjudged(
     note: Option<crate::master_ask::MasterNote>,
 ) -> AutoStep {
     use crate::delegation::Unjudged;
+    // CLI の判定を通らなかった物は、こちらでも判定できなければ、取り消せる操作でも通さない。人にも回さない。
+    if RETURNED.try_with(|()| ()).is_ok() {
+        return AutoStep::Refuse(Refuser::Returned, String::new());
+    }
     match risk.unjudged(detail) {
         Unjudged::Allow => {
             note_judged(env, crate::store::JudgedBy::Judge, UNJUDGED_ALLOWED);
@@ -6102,6 +6236,8 @@ async fn master_step(
             risk,
             origin: origin.clone(),
         },
+        // 答えが無いときに判定役がやり直す時間を残す。
+        answers.timeout / 2,
     )
     .await;
     match outcome {
@@ -6124,6 +6260,7 @@ async fn ask_master(
     env: &AgentEnv,
     answers: &MasterAnswers,
     subject: crate::master_ask::Subject,
+    timeout: std::time::Duration,
 ) -> crate::master_ask::Outcome {
     let material = crate::master_ask::AskMaterial {
         member: answers.member.clone(),
@@ -6143,7 +6280,7 @@ async fn ask_master(
                 desk: &answers.desk,
             },
             &material,
-            answers.timeout,
+            timeout,
         )
         .await
 }
@@ -6167,6 +6304,7 @@ async fn master_question(
             crate::master_ask::Subject::Question {
                 questions: questions.to_vec(),
             },
+            answers.timeout,
         ) => outcome,
         () = env.boundary.stopping() => return Err(None),
     };
@@ -6193,6 +6331,8 @@ async fn master_question(
 struct Routed {
     route: crate::delegation::Route,
     kinds: Option<std::collections::BTreeSet<String>>,
+    /// 状況を変えうる操作か。
+    changes: bool,
 }
 
 /// 確認をだれが答えるかを表で決めます。事実（書く先・コマンドを部分に分けて調べた結果）を集めて `delegation::classify` に
@@ -6264,8 +6404,10 @@ async fn route_of(
         crate::delegation::classify(detail, &facts),
         repository_program,
     );
+    let command = facts.command.as_ref().map(|checked| checked.changes);
     Routed {
         route,
+        changes: command.unwrap_or_else(|| may_change(detail)),
         kinds: facts.command.and_then(|checked| checked.kinds),
     }
 }
@@ -6365,7 +6507,35 @@ async fn authorize_checked_for(
     if decided.is_ok() && env.boundary.stopped() {
         return Err(stopped());
     }
-    decided
+    if let (Ok(Passed::Runs { changes }), Some(detail)) = (&decided, detail) {
+        env.refusals().passed(detail, *changes);
+    }
+    decided.map(drop)
+}
+
+/// 確認を通った操作。
+#[derive(Clone, Copy)]
+enum Passed {
+    /// 動かす。`changes` は、読むだけの操作ではなく状況を変えうるか。
+    Runs { changes: bool },
+    /// CLI の判定に任せた。動くかはまだ分からない。
+    Left,
+}
+
+/// コマンドのほかの操作が、読むだけでなく状況を変えうるか（断られた理由が解けたかもしれないか）。
+fn may_change(detail: &PermissionDetail) -> bool {
+    match detail {
+        PermissionDetail::McpTool { tool, .. } => !crate::irreversible::reads_only(tool),
+        PermissionDetail::ReadOutside { .. }
+        | PermissionDetail::McpResource { .. }
+        | PermissionDetail::McpServer { .. }
+        | PermissionDetail::LanguageServer { .. }
+        | PermissionDetail::WebFetch { .. }
+        | PermissionDetail::Browser { .. }
+        | PermissionDetail::BrowserLeave { .. }
+        | PermissionDetail::Skill { .. } => false,
+        _ => true,
+    }
 }
 
 /// `authorize_checked` の中身（止める合図は見ない）。
@@ -6377,14 +6547,19 @@ async fn authorize_inner(
     file: Option<crate::delegation::FileTarget>,
     skill_call: Option<&crate::permission::SkillCall>,
     origin: &crate::judge::Origin,
-) -> Result<(), Refused> {
+) -> Result<Passed, Refused> {
     let Some(detail) = detail else {
-        return Ok(());
+        return Ok(Passed::Runs { changes: false });
     };
     // 外のファイル（外に書く・外の機微な場所を読む）は、「常に許可」とスキルの `allowed-tools` では通さない。
     let outside = matches!(file, Some(crate::delegation::FileTarget::Outside(_)));
     // 取り消せない操作を先に見分ける。「このセッションで許可」とスキルの `allowed-tools` では通さない。
-    let Routed { route, kinds } = route_of(env, detail, file).await;
+    let Routed {
+        route,
+        kinds,
+        changes,
+    } = route_of(env, detail, file).await;
+    let runs = Passed::Runs { changes };
     let irreversible = matches!(route, crate::delegation::Route::AskHuman(_));
     {
         let mut engine = env
@@ -6392,14 +6567,14 @@ async fn authorize_inner(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if !outside && engine.always_allows(detail) {
-            return Ok(());
+            return Ok(runs);
         }
         let for_session = engine.allows_for_session(detail)
             || kinds
                 .as_ref()
                 .is_some_and(|kinds| engine.allows_kinds(kinds));
         if !irreversible && for_session {
-            return Ok(());
+            return Ok(runs);
         }
         // モデルの呼び出しの 1 回だけの許し（スキルの呼び出しの確かめでは使わない。その呼び出しに結んだ許しは
         // `skill_text` が先に見る）。
@@ -6412,7 +6587,7 @@ async fn authorize_inner(
                 None => engine.take_grant(detail),
             }
         {
-            return Ok(());
+            return Ok(runs);
         }
         // このターンに使ったスキルの `allowed-tools` に当たれば、確認なしに通す（書き出し先があるコマンドは除く。
         // 書く先をふだんの確かめで見る）。リポジトリから来た物には当てない（リポジトリのスキルの `allowed-tools`
@@ -6422,14 +6597,42 @@ async fn authorize_inner(
             && *origin == crate::judge::Origin::Agent
             && env.skill_grants.allows(detail)
         {
-            return Ok(());
+            return Ok(runs);
         }
+    }
+    let judged = matches!(route, crate::delegation::Route::AskMaster(_));
+    // 同じ操作を何度も断ったら判定にも聞かない（人にも出さない）。
+    if judged && env.refusals().stops(detail) {
+        return Err(ToolResult::error(STOP_REPEATING).into());
     }
     // 安全の表で通るか、判定（チャンネルマスターか判定役）が答えれば、人には出さない。
     let master_note = match auto_step(env, detail, route, origin).await {
-        AutoStep::Proceed => return Ok(()),
+        AutoStep::Proceed => {
+            if judged {
+                env.refusals().allowed();
+            }
+            return Ok(runs);
+        }
+        // 通るかはまだ決まっていないので、続けて断った数は変えない。
+        AutoStep::Left => {
+            let _ = CLI_JUDGES.try_with(|left| {
+                left.waiting().push(LeftOne {
+                    detail: detail.clone(),
+                    changes,
+                    refusals: env.work_words.refusals.clone(),
+                });
+            });
+            return Ok(Passed::Left);
+        }
         AutoStep::Refuse(by, reason) => {
-            return Err(ToolResult::error(by.refusal(&reason)).into());
+            let mut text = by.refusal(&reason);
+            // 判定できずに断った分は、次に判定できれば通るかもしれないので数えない。
+            let judged = matches!(by, Refuser::Master | Refuser::Judge);
+            if judged && env.refusals().refused(detail) {
+                text.push('\n');
+                text.push_str(STOP_REPEATING);
+            }
+            return Err(ToolResult::error(text).into());
         }
         AutoStep::Human(note) => note,
     };
@@ -6445,7 +6648,11 @@ async fn authorize_inner(
         skill_call,
     )
     .await
+    .map(|()| runs)
 }
+
+/// 断り続けたときにモデルに返す文。
+const STOP_REPEATING: &str = "この操作は何度も許可されていません（実行していません）。同じ目的の操作を繰り返さないでください。別の方法で進めるか、できた所までで作業を終えて、できなかったことと理由を報告してください。先に必要な作業（コミットなど）を済ませた場合は、もう一度だけ試せます。";
 
 /// 確認のカードを人に出し、答えを待ちます（`authorize_inner` が使う）。
 /// `skill_call` は、このカードを出したスキルの呼び出し（許されたら、画面がその呼び出しに 1 回だけの許しを結ぶ）。
@@ -7830,6 +8037,11 @@ mod tests {
         env.steer_waiting.set(true);
         let waiting = env.steer_waiting.clone();
         let added = env.added.clone();
+        let blocked = command_detail("blocked");
+        for _ in 0..3 {
+            env.refusals().refused(&blocked);
+        }
+        let refusals = env.work_words.refusals.clone();
         let screen = std::thread::spawn(move || {
             while let Ok(event) = seen.recv() {
                 let UiEvent::Steer(News::Next(answer)) = event else {
@@ -7863,6 +8075,10 @@ mod tests {
         let outcome = drive_env_run(env, rx, run, |_| PermissionAnswer::Allow, cancel).await;
         screen.join().unwrap();
         let words = added.with(&crate::judge::UserWords::default());
+        // 途中で頼み直したら、断った回数を数え直す。
+        if !words.added.is_empty() {
+            assert!(!refusals.lock().unwrap().stops(&blocked));
+        }
         (outcome, words.added)
     }
 
@@ -13272,16 +13488,31 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
     async fn 同じ種類のコマンドはこのセッションで許したら聞かない() {
         let judge = crate::judge::tests::FakeJudge::answering("崩れた答え");
         let (env, ui, _workspace) = judged_env(&judge);
-        let sent = |file: &str| command_detail(&format!("ssh example.test cat {file}"));
+        let sent =
+            |body: &str| command_detail(&format!("curl -d a={body} https://example.test/api"));
         // 判定できず、取り消せないかもしれないので人に聞く。
         assert!(authorize(&env, "a", None, Some(&sent("x"))).await.is_err());
         env.permissions.lock().unwrap().remember(&sent("x"));
         assert!(authorize(&env, "a", None, Some(&sent("y"))).await.is_ok());
+        // つないだ先で何でも動かせる `ssh` は、同じ文だけに効く。
+        let remote = |file: &str| command_detail(&format!("ssh example.test cat {file}"));
+        assert!(
+            authorize(&env, "a", None, Some(&remote("x")))
+                .await
+                .is_err()
+        );
+        env.permissions.lock().unwrap().remember(&remote("x"));
+        assert!(authorize(&env, "a", None, Some(&remote("x"))).await.is_ok());
+        assert!(
+            authorize(&env, "a", None, Some(&remote("y")))
+                .await
+                .is_err()
+        );
         // 取り消せない操作には効かない。
         let removes = command_detail("ssh example.test cat x; rm -rf /etc/hosts");
         assert!(authorize(&env, "a", None, Some(&removes)).await.is_err());
         drop(env);
-        assert_eq!(ui.join().unwrap().len(), 2);
+        assert_eq!(ui.join().unwrap().len(), 4);
     }
 
     /// 選択肢つきの質問を、チャンネルマスターに任せた（`on`）メンバーとして出し、結果と偽の画面に届いたものを返す。
@@ -14272,17 +14503,172 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         assert_eq!(judge.asked(), 0);
     }
 
+    /// git のリポジトリの中の、判定役が答える 1 対 1 のエージェント。
+    fn judged_repo(
+        judge: &Arc<crate::judge::tests::FakeJudge>,
+    ) -> (
+        AgentEnv,
+        std::thread::JoinHandle<Vec<Seen>>,
+        tempfile::TempDir,
+    ) {
+        let (env, ui, workspace) = judged_env(judge);
+        crate::worktree::tests::init_repo(workspace.path());
+        (env, ui, workspace)
+    }
+
+    #[tokio::test]
+    async fn 判定できずに断った分は数えず_判定役が戻れば通る() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let works = Arc::new(AtomicBool::new(false));
+        let state = works.clone();
+        let judge = crate::judge::tests::FakeJudge::with(move || {
+            if state.load(Ordering::SeqCst) {
+                Ok(JUDGE_ALLOW.to_owned())
+            } else {
+                Err(crate::judge::OneShotError::Failed(anyhow::anyhow!(
+                    "時間切れ"
+                )))
+            }
+        });
+        let (env, ui, _workspace) = judged_repo(&judge);
+        let reset = command_detail("git reset --hard");
+        for _ in 0..8 {
+            let refused = authorize(&env, "solo", None, Some(&reset)).await;
+            let content = refused.unwrap_err().content;
+            assert!(content.contains("判定を完了できず"), "{content}");
+            assert!(!content.contains(STOP_REPEATING), "{content}");
+        }
+        works.store(true, Ordering::SeqCst);
+        assert!(authorize(&env, "solo", None, Some(&reset)).await.is_ok());
+        drop(env);
+        assert_eq!(ui.join().unwrap(), []);
+    }
+
+    #[tokio::test]
+    async fn 断り続けた操作もコミットした後なら_1_回だけ判定に聞き直す() {
+        let judge = crate::judge::tests::FakeJudge::answering(JUDGE_DENY);
+        let (env, ui, _workspace) = judged_repo(&judge);
+        let reset = command_detail("git reset --hard");
+        for _ in 0..5 {
+            let refused = authorize(&env, "solo", None, Some(&reset)).await;
+            assert!(refused.is_err());
+        }
+        assert_eq!(judge.asked(), 3);
+        // 読むだけの操作が通っても、聞き直さない。
+        let status = command_detail("git status");
+        assert!(authorize(&env, "solo", None, Some(&status)).await.is_ok());
+        assert!(authorize(&env, "solo", None, Some(&reset)).await.is_err());
+        assert_eq!(judge.asked(), 3);
+        let commit = command_detail("git commit -qam x");
+        assert!(authorize(&env, "solo", None, Some(&commit)).await.is_ok());
+        let again = authorize(&env, "solo", None, Some(&reset)).await;
+        assert!(again.unwrap_err().content.contains("force push は断る"));
+        assert_eq!(judge.asked(), 4);
+        let last = authorize(&env, "solo", None, Some(&reset)).await;
+        assert_eq!(last.unwrap_err().content, STOP_REPEATING);
+        assert_eq!(judge.asked(), 4);
+        drop(env);
+        assert_eq!(ui.join().unwrap(), []);
+    }
+
+    #[tokio::test]
+    async fn cli_に任せただけでは_続けて断った数を数え直さない() {
+        let judge = crate::judge::tests::FakeJudge::answering(JUDGE_DENY);
+        let (env, ui, _workspace) = judged_repo(&judge);
+        for at in 0..6 {
+            let detail = command_detail(&format!("frobnicate {at}"));
+            let refused = authorize(&env, "solo", None, Some(&detail)).await;
+            let content = refused.unwrap_err().content;
+            assert_eq!(content.contains(STOP_REPEATING), at == 5, "{content}");
+            let left = LeftToCli::default();
+            let other = command_detail(&format!("other {at}"));
+            let asking = authorize(&env, "solo", None, Some(&other));
+            let passed = with_cli_judge(Judging::MayLeave(left.clone()), asking).await;
+            assert!(passed.is_ok() && left.is_left());
+        }
+        drop(env);
+        assert_eq!(ui.join().unwrap(), []);
+    }
+
+    #[tokio::test]
+    async fn cli_に任せた操作は_動いたときに通った物として数える() {
+        let judge = crate::judge::tests::FakeJudge::answering(JUDGE_DENY);
+        let (env, ui, _workspace) = judged_repo(&judge);
+        let leave = async || {
+            let left = LeftToCli::default();
+            let other = command_detail("other");
+            let asking = authorize(&env, "solo", None, Some(&other));
+            let passed = with_cli_judge(Judging::MayLeave(left.clone()), asking).await;
+            assert!(passed.is_ok() && left.is_left());
+            left
+        };
+        let refused = async |command: &str| {
+            let refused = authorize(&env, "solo", None, Some(&command_detail(command))).await;
+            refused.unwrap_err().content
+        };
+        // 動いたら、続けて断った数は 0 に戻る。
+        for at in 0..7 {
+            let content = refused(&format!("frobnicate {at}")).await;
+            assert!(!content.contains(STOP_REPEATING), "{content}");
+            leave().await.ran();
+        }
+        // 任せただけでは、同じ操作を判定に聞き直さない。
+        for _ in 0..3 {
+            refused("blocked").await;
+        }
+        let asked = judge.asked();
+        let left = leave().await;
+        assert_eq!(refused("blocked").await, STOP_REPEATING);
+        assert_eq!(judge.asked(), asked);
+        left.ran();
+        refused("blocked").await;
+        assert_eq!(judge.asked(), asked + 1);
+        drop(left);
+        drop(env);
+        assert_eq!(ui.join().unwrap(), []);
+    }
+
+    /// 時刻を止めて動かすので、本当には待たない。
+    #[tokio::test(start_paused = true)]
+    async fn マスターと判定役の待ち時間は合わせて_3_分に収まる() {
+        struct Silent;
+        impl crate::judge::JudgeAsk for Silent {
+            fn ask<'a>(&'a self, _system: &'a str, _user: &'a str) -> crate::judge::Asking<'a> {
+                Box::pin(std::future::pending())
+            }
+        }
+        let limit = crate::master_ask::ASK_TIMEOUT;
+        let (mut env, rx, desk, _workspace) = member_env();
+        env.master_answers.as_mut().unwrap().timeout = limit;
+        env.judge = crate::judge::JudgeSeat {
+            asker: Some(Arc::new(Silent)),
+            timeout: crate::judge::JUDGE_TIMEOUT,
+        };
+        let ui = fake_master_ui(rx, desk, FakeMaster::Silent);
+        let started = tokio::time::Instant::now();
+        let detail = command_detail("ffmpeg -i a b");
+        assert!(authorize(&env, "alice", None, Some(&detail)).await.is_ok());
+        let took = started.elapsed();
+        assert!(
+            took <= limit + std::time::Duration::from_secs(5),
+            "{took:?}"
+        );
+        drop(env);
+        ui.join().unwrap();
+    }
+
     #[tokio::test]
     async fn 判定が何度断っても人に回さず_理由をエージェントに返す() {
         let judge = crate::judge::tests::FakeJudge::answering(JUDGE_DENY);
         let (env, ui, _workspace) = judged_env(&judge);
-        for _ in 0..25 {
+        for at in 1..=25 {
             let refused = authorize(&env, "solo", None, Some(&push_detail())).await;
             let content = refused.unwrap_err().content;
-            assert!(content.contains("force push は断る"), "{content}");
-            assert!(content.contains("同じ操作を繰り返さず"), "{content}");
+            // 3 回目からは終えて報告するよう伝え、その後は判定にも聞かない。
+            assert_eq!(content.contains("force push は断る"), at <= 3, "{content}");
+            assert_eq!(content.contains(STOP_REPEATING), at >= 3, "{content}");
         }
-        assert_eq!(judge.asked(), 25);
+        assert_eq!(judge.asked(), 3);
         drop(env);
         assert_eq!(ui.join().unwrap(), []);
     }
@@ -17089,14 +17475,124 @@ done
                 })
                 .collect();
             assert_eq!(names, ["edit_workspace_file", "run_command"]);
-            // CLI には、使わせる組み込みをどれもフックへ回す設定を渡している（聞く決まりは、分類器に進めないので渡さない）。
+            // CLI には、使わせる組み込みをどれもフックへ回す設定を渡している。コマンドの全部に当たる聞く決まりは、分類器に
+            // 進めないので渡さない。
             let settings: Value =
                 serde_json::from_str(&recorded(cli.path(), "settings.json")).unwrap();
-            assert!(settings["permissions"].is_null());
+            let asks = settings["permissions"]["ask"].as_array().unwrap();
+            assert!(asks.contains(&json!("Read")) && !asks.contains(&json!("Bash")));
             assert_eq!(
                 settings["hooks"]["PreToolUse"][0]["matcher"],
                 "^(Read|Write|Edit|NotebookEdit|Glob|Grep|Bash)$"
             );
+        }
+    }
+
+    /// auto モードを知らない CLI のふり: 断られたら default で起こし直し、使わせるツールを全部聞く設定を渡す。
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn claude_code_が_auto_モードを知らなければ_全部を聞く設定で起こし直す() {
+        let cli = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+        let old = r##"
+for arg in "$@"; do
+  if [ "$arg" = "auto" ]; then
+    echo "error: option '--permission-mode <mode>' argument 'auto' is invalid. Allowed choices are default, plan." >&2
+    exit 1
+  fi
+done
+"##;
+        let run = claude_run(fake_cli(cli.path(), &format!("{old}{FAKE_CLI_BUILTIN}")));
+        let answer = |_: &PermissionDetail| PermissionAnswer::Allow;
+        let outcome = drive_run(dir.path(), run, answer, Cancel::Never).await;
+        assert!(matches!(outcome.events.last(), Some(UiEvent::Finished)));
+        assert_eq!(recorded(cli.path(), "runs.txt").lines().count(), 2);
+        assert!(recorded(cli.path(), "args.txt").contains("--permission-mode\ndefault\n"));
+        let settings: Value = serde_json::from_str(&recorded(cli.path(), "settings.json")).unwrap();
+        let asks = settings["permissions"]["ask"].as_array().unwrap();
+        assert!(asks.contains(&json!("Bash")) && asks.contains(&json!("Read")));
+        assert!(settings["hooks"]["PreToolUse"].is_array());
+        assert_eq!(outcome.asked.len(), 1, "{:?}", outcome.asked);
+        assert!(dir.path().join("ran").exists());
+    }
+
+    /// 分類器に任せた物が許可を聞くツールへ来たら判定し直し、判定できなくても人には聞かない。
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn claude_code_の分類器から戻った物は_判定し直し_人には聞かない() {
+        // 何も決めない答えなら、許可を聞くツールに聞く CLI。
+        let returns = r##"
+  if [ "$(printf '%s' "$answer" | tr -d ' ')" = "{}" ]; then
+    asked=$(curl -s -X POST "$url" -H "Authorization: $auth" -H 'content-type: application/json' \
+      -H 'accept: application/json, text/event-stream' \
+      -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"approve_cli_mcp_tool\",\"arguments\":{\"tool_name\":\"$name\",\"tool_use_id\":\"$id\",\"input\":$input}}}")
+    printf '%s' "$asked" > "$dir/asked.txt"
+    if printf '%s' "$asked" | grep -q 'behavior[^,]*allow'; then
+      answer='"permissionDecision":"allow"'
+    fi
+  fi
+"##;
+        let script = FAKE_CLI_BUILTIN
+            .replace(
+                r#"common="\"tool_name\""#,
+                r#"common="\"permission_mode\":\"auto\",\"tool_name\""#,
+            )
+            .replace(
+                r#"  if printf '%s' "$answer" | grep"#,
+                &format!(r#"{returns}  if printf '%s' "$answer" | grep"#),
+            );
+        assert!(script.contains("approve_cli_mcp_tool"));
+        // 判定役が無ければ、取り消せる物も読み取れない物も、人に回さずに断る。
+        for command in ["frobnicate", "touch -f ran"] {
+            let script = script.replace(
+                r#"'{"command":"touch -f ran"}'"#,
+                &format!(r#"'{{"command":"{command}"}}'"#),
+            );
+            let cli = tempfile::tempdir().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+            let run = claude_run(fake_cli(cli.path(), &script));
+            let answer = |_: &PermissionDetail| PermissionAnswer::Allow;
+            let outcome = drive_run(dir.path(), run, answer, Cancel::Never).await;
+            assert!(matches!(outcome.events.last(), Some(UiEvent::Finished)));
+            assert!(recorded(cli.path(), "asked.txt").contains("behavior"));
+            assert!(outcome.asked.is_empty(), "{command}: {:?}", outcome.asked);
+            assert!(!dir.path().join("ran").exists(), "{command}");
+            // 判定し直しても行は 1 つのまま。
+            assert_eq!(
+                tool_rows(&outcome),
+                [
+                    row("edit_workspace_file", "a.txt", false, true),
+                    row("run_command", command, true, false),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn cli_に任せるのは_必ず分類器にかかる操作だけ() {
+        use crate::delegation::{
+            ActionKind, CommandRisk, OutsidePlace, Risk, RiskyCommand, SensitivePath,
+        };
+        for risk in [
+            Risk::Command(CommandRisk::Unknown),
+            Risk::Command(CommandRisk::ShellSyntax),
+            Risk::Command(CommandRisk::Known(RiskyCommand::Network)),
+            Risk::Action(ActionKind::McpTool),
+        ] {
+            assert!(cli_judges(risk), "{risk:?}");
+        }
+        for risk in [
+            Risk::Outside(crate::outside_reads::Access::Read, OutsidePlace::Plain),
+            Risk::SensitivePath(SensitivePath::Secrets),
+            Risk::OutsideWorktree,
+            Risk::Command(CommandRisk::SensitivePath(SensitivePath::CiConfig)),
+            Risk::Command(CommandRisk::OutsidePathArgument),
+            Risk::Command(CommandRisk::WholeFolder),
+            Risk::Command(CommandRisk::Known(RiskyCommand::Remove)),
+        ] {
+            assert!(!cli_judges(risk), "{risk:?}");
         }
     }
 

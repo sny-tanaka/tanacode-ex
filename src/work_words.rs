@@ -8,9 +8,12 @@
 //! - 依頼が通ってきた会話とスレッドに、そのあと届いた人の文は、取り消し・禁止・条件の追加としてだけ使います
 //!   （`UserWords::later`）。人の文は届いた順に [`HumanLog`] へ置き、確認のたびに読みます。
 //!
+//! AI の判定が断った操作の数（`permission::Refusals`）も、作業の ID ごとに持ちます。
+//!
 //! どれも保存しません。開き直したあとは「たどれない」になり、取り消せない操作は人に聞きます。
 
 use crate::judge::{AddedNow, Task, TextPart, UserText, UserWords};
+use crate::permission::Refusals;
 use crate::question::Answer;
 use crate::scheduled::Origin;
 use std::collections::VecDeque;
@@ -314,6 +317,8 @@ pub(crate) struct Works {
     cards: Kept<String>,
     /// 作業の ID と、きっかけの投稿。
     origins: Kept<Origin>,
+    /// 作業の ID と、AI の判定が断った操作。
+    refusals: Kept<Arc<Mutex<Refusals>>>,
     pub log: HumanLog,
 }
 
@@ -351,7 +356,7 @@ impl Works {
         here: Place,
         starting: Starting,
         text: &str,
-    ) -> Work {
+    ) -> LiveWork {
         let mut from = self.log.now();
         let mut work = Work::new();
         match task {
@@ -392,7 +397,19 @@ impl Works {
             work.watch(place, from);
         }
         self.works.put(&work.id, work.clone());
-        work
+        let refusals = self.refusals.get(&work.id).cloned().unwrap_or_default();
+        self.refusals.put(&work.id, refusals.clone());
+        LiveWork {
+            work,
+            log: self.log.clone(),
+            refusals,
+        }
+    }
+
+    /// 作業 `id` で、AI の判定が断った操作。
+    #[cfg(test)]
+    pub(crate) fn refusals(&self, id: &str) -> Arc<Mutex<Refusals>> {
+        self.refusals.get(id).cloned().unwrap_or_default()
     }
 
     /// 作業 `work` の質問に人が答えた。回答を足した作業の ID を返します。作業を忘れていれば、答えたときに始まった
@@ -454,6 +471,8 @@ impl Works {
 pub(crate) struct LiveWork {
     pub work: Work,
     pub log: HumanLog,
+    /// この作業で AI の判定が断った操作。
+    pub refusals: Arc<Mutex<Refusals>>,
 }
 
 impl LiveWork {

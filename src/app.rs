@@ -13658,7 +13658,7 @@ impl TanacodeApp {
     fn deliver(&mut self, index: usize, delivery: Delivery, now: f64) -> Option<String> {
         self.works
             .log
-            .reach(&delivery.post, self.agents[index].conversation());
+            .reach(&delivery.post, self.agents[index].chat_place());
         let held = self.queues_delivery(index);
         self.deliver_unless(index, delivery, now, held)
     }
@@ -15139,7 +15139,7 @@ impl TanacodeApp {
         };
         let id = delivery.typed().map(|typed| typed.id.as_str());
         let said = crate::work_words::Said::text(&delivery.parts, &delivery.text);
-        let place = self.agents[index].conversation();
+        let place = self.agents[index].chat_place();
         self.works.log.say(id, vec![place], said);
         self.agents[index].inbox.push_back(delivery);
         self.agents[index].queue_seq += 1;
@@ -15767,13 +15767,9 @@ impl TanacodeApp {
             title_from,
         );
         let agent = &mut self.agents[index];
-        let here = agent.conversation();
-        let work = self.works.start(&task, here, starting, title_from);
-        agent.work.clone_from(&work.id);
-        env.work_words = crate::work_words::LiveWork {
-            work,
-            log: self.works.log.clone(),
-        };
+        let here = agent.chat_place();
+        env.work_words = self.works.start(&task, here, starting, title_from);
+        agent.work.clone_from(&env.work_words.work.id);
         env.request_from = self.agents[index].user_words.note(task, title_from);
         env.user_words = self.agents[index].user_words.clone();
         #[cfg(test)]
@@ -35254,7 +35250,6 @@ fn master_note_text(note: &crate::master_ask::MasterNote, l: &L10n) -> String {
             .t(match failure {
                 JudgeFailure::TimedOut => "judge_note_timed_out",
                 JudgeFailure::Malformed => "judge_note_malformed",
-                JudgeFailure::Unsupported => "judge_note_unsupported",
                 JudgeFailure::NoModel => "judge_note_no_model",
             })
             // 待つ長さの正本は `judge::JUDGE_TIMEOUT`。

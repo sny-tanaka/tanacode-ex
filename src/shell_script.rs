@@ -26,8 +26,10 @@ pub(crate) enum Atom {
     Math(Vec<String>),
     /// `<(…)`・`>(…)`。
     Process(Script),
-    /// 値の分からない展開（`$1`・`${x%.rs}` など）。
+    /// 値の分からない展開（`$1`・`${!x}` など）。
     Opaque,
+    /// 変数の値の一部か、値があればその値になる展開（`${x%.rs}`・`${x:-a}`・`${x:0:8}`）。
+    Part(String),
 }
 
 pub(crate) type Word = Vec<Atom>;
@@ -879,7 +881,7 @@ impl Parser {
                 } else if changes_or_runs(&inner) {
                     Err(Unreadable)
                 } else {
-                    Ok(Atom::Opaque)
+                    Ok(part_of(&inner))
                 }
             }
             c if c.is_ascii_alphabetic() || c == '_' => {
@@ -902,13 +904,13 @@ impl Parser {
                         .take_while(|c| **c != ']')
                         .collect();
                     return if plain_subscript(&subscript) {
-                        Ok(Atom::Opaque)
+                        Ok(Atom::Part(name))
                     } else {
                         Err(Unreadable)
                     };
                 }
                 Ok(if modified {
-                    Atom::Opaque
+                    Atom::Part(name)
                 } else {
                     Atom::Var(name, quoted)
                 })
@@ -983,6 +985,20 @@ fn quoted(atom: Atom) -> Atom {
         Atom::Var(name, _) => Atom::Var(name, true),
         Atom::Sub(script, _) => Atom::Sub(script, true),
         other => other,
+    }
+}
+
+/// `${名前…}` の展開。`${x:+文}` は値を出さない。
+fn part_of(inner: &str) -> Atom {
+    let name: String = inner
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    let rest = &inner[name.len()..];
+    if is_name(&name) && !rest.starts_with('+') && !rest.starts_with(":+") {
+        Atom::Part(name)
+    } else {
+        Atom::Opaque
     }
 }
 

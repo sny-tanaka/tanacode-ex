@@ -2,7 +2,7 @@
 
 use super::UNKNOWN;
 use crate::irreversible::Irreversible::{
-    self, Deploy, Payment, Publish, ReadSecret, RewriteRemote, SendFile,
+    self, DeleteData, Deploy, Payment, Publish, ReadSecret, RewriteRemote, SendFile,
 };
 
 /// 引数の値が分からなくても何も変えないコマンド。
@@ -187,6 +187,16 @@ pub(super) const IRREVERSIBLE: &[(&str, &[&str], Irreversible)] = &[
     ("hatch", &["publish"], Publish),
     ("docker", &["push"], Publish),
     ("podman", &["push"], Publish),
+    ("nerdctl", &["push"], Publish),
+    ("buildah", &["push"], Publish),
+    ("crane", &["push"], Publish),
+    ("oras", &["push"], Publish),
+    ("skopeo", &["copy"], Publish),
+    ("dropdb", &[], DeleteData),
+    ("mysqladmin", &["drop"], DeleteData),
+    ("prisma", &["migrate", "reset"], DeleteData),
+    ("rails", &["db:drop"], DeleteData),
+    ("rake", &["db:drop"], DeleteData),
     ("helm", &["push"], Publish),
     ("mvn", &["deploy"], Publish),
     ("mvnw", &["deploy"], Publish),
@@ -228,6 +238,20 @@ pub(super) const IRREVERSIBLE: &[(&str, &[&str], Irreversible)] = &[
     ("kubectl", &["patch"], Deploy),
     ("kubectl", &["scale"], Deploy),
     ("kubectl", &["rollout"], Deploy),
+    ("kubectl", &["set"], Deploy),
+    ("kubectl", &["edit"], Deploy),
+    ("kubectl", &["autoscale"], Deploy),
+    ("kubectl", &["drain"], Deploy),
+    ("aws", &["update-service"], Deploy),
+    ("aws", &["create-deployment"], Deploy),
+    ("aws", &["start-deployment"], Deploy),
+    ("aws", &["update-function-code"], Deploy),
+    ("aws", &["update-stack"], Deploy),
+    ("aws", &["create-stack"], Deploy),
+    ("aws", &["execute-change-set"], Deploy),
+    ("aws", &["cloudformation", "deploy"], Deploy),
+    ("gcloud", &["deploy"], Deploy),
+    ("az", &["deploy"], Deploy),
     ("kubectl", &["get", "secret"], ReadSecret),
     ("kubectl", &["get", "secrets"], ReadSecret),
     ("helm", &["install"], Deploy),
@@ -252,7 +276,6 @@ pub(super) const IRREVERSIBLE: &[(&str, &[&str], Irreversible)] = &[
     ("prisma", &["migrate", "deploy"], Deploy),
     ("eas", &["submit"], Publish),
     ("eas", &["update"], Deploy),
-    ("fastlane", &[], Deploy),
     ("xcrun", &["altool"], Publish),
     ("xcrun", &["notarytool", "submit"], SendFile),
     ("aws", &["s3", "rm"], Deploy),
@@ -283,6 +306,408 @@ pub(super) const IRREVERSIBLE: &[(&str, &[&str], Irreversible)] = &[
     ("git", &["credential", "fill"], ReadSecret),
     ("gpg", &["--export-secret-keys"], ReadSecret),
 ];
+
+/// コマンドの引数から、オプションとその値を除いた語。サブコマンドを見る所はどれもこれを使います。
+///
+/// 値を取ると分かっているオプション（[`valued_options`]）の値は除きます。知らないオプションの次の語は、値かもしれない語と
+/// して残し、[`Words::has`] では飛ばしても当てても数えます。
+pub(super) struct Words(Vec<(String, bool)>);
+
+/// 見る語の数の上限。
+const MAX_SUBCOMMANDS: usize = 40;
+
+impl Words {
+    pub fn of(name: &str, args: &[String]) -> Self {
+        let valued = valued_options(name);
+        let mut words = Vec::new();
+        let mut maybe = false;
+        let mut rest = args.iter();
+        while let Some(arg) = rest.next() {
+            if words.len() >= MAX_SUBCOMMANDS {
+                break;
+            }
+            if arg == "--export-secret-keys" || !arg.starts_with('-') || arg == "-" {
+                words.push((arg.clone(), std::mem::take(&mut maybe)));
+            } else if valued.contains(&arg.as_str()) {
+                let _ = rest.next();
+                maybe = false;
+            } else {
+                maybe = arg != "--" && !arg.contains('=');
+            }
+        }
+        Self(words)
+    }
+
+    /// `sub` の語が、間に値かもしれない語だけを挟んで順に現れるか。
+    pub fn has(&self, sub: &[&str]) -> bool {
+        (0..self.0.len()).any(|start| {
+            let mut at = start;
+            sub.iter().enumerate().all(|(nth, wanted)| {
+                while nth > 0
+                    && self
+                        .0
+                        .get(at)
+                        .is_some_and(|(word, maybe)| *maybe && !word.eq_ignore_ascii_case(wanted))
+                {
+                    at += 1;
+                }
+                let found = self
+                    .0
+                    .get(at)
+                    .is_some_and(|(word, _)| word.eq_ignore_ascii_case(wanted));
+                at += 1;
+                found
+            })
+        })
+    }
+
+    /// 値かもしれない語を除いた語。
+    pub fn sure(&self) -> Vec<&str> {
+        self.0
+            .iter()
+            .filter(|(_, maybe)| !maybe)
+            .map(|(word, _)| word.as_str())
+            .collect()
+    }
+
+    pub fn all(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(|(word, _)| word.as_str())
+    }
+
+    /// 確かな語が `depth` 個になるまでの語。後ろは資源の名前。
+    fn leading(&self, depth: usize) -> impl Iterator<Item = &str> {
+        let mut sure = 0;
+        self.0
+            .iter()
+            .take_while(move |(_, maybe)| {
+                let within = sure < depth;
+                sure += usize::from(!maybe);
+                within
+            })
+            .map(|(word, _)| word.as_str())
+    }
+}
+
+/// サブコマンドの前に来ることのある、値を取るオプション。
+fn valued_options(name: &str) -> &'static [&'static str] {
+    match name {
+        "aws" => &[
+            "--profile",
+            "--region",
+            "--output",
+            "--endpoint-url",
+            "--ca-bundle",
+            "--color",
+            "--query",
+            "--cli-read-timeout",
+            "--cli-connect-timeout",
+            "--cli-binary-format",
+        ],
+        "gcloud" | "gsutil" | "bq" => &[
+            "--project",
+            "--account",
+            "--configuration",
+            "--format",
+            "--verbosity",
+            "--impersonate-service-account",
+            "--region",
+            "--zone",
+            "--billing-project",
+        ],
+        "az" => &[
+            "--subscription",
+            "--output",
+            "-o",
+            "--query",
+            "--resource-group",
+            "-g",
+            "--name",
+            "-n",
+        ],
+        "kubectl" => &[
+            "-n",
+            "--namespace",
+            "--context",
+            "--cluster",
+            "--user",
+            "--kubeconfig",
+            "-s",
+            "--server",
+            "--token",
+            "--as",
+            "--as-group",
+            "--request-timeout",
+            "--cache-dir",
+            "-f",
+            "--filename",
+            "-l",
+            "--selector",
+            "-o",
+            "--output",
+            "-c",
+            "--container",
+        ],
+        "helm" => &[
+            "-n",
+            "--namespace",
+            "--kube-context",
+            "--kubeconfig",
+            "-f",
+            "--values",
+            "--set",
+            "--version",
+        ],
+        "docker" | "podman" | "nerdctl" => &[
+            "-H",
+            "--host",
+            "--context",
+            "--config",
+            "--log-level",
+            "-f",
+            "--file",
+            "-p",
+            "--project-name",
+            "--profile",
+            "--env-file",
+            "--project-directory",
+        ],
+        "gh" => &["-R", "--repo", "--hostname"],
+        "git" => &[
+            "-C",
+            "-c",
+            "--git-dir",
+            "--work-tree",
+            "--namespace",
+            "--super-prefix",
+        ],
+        "npm" => &["--prefix", "-w", "--workspace", "--registry"],
+        "pnpm" => &["-C", "--dir", "-F", "--filter"],
+        "yarn" => &["--cwd"],
+        "cargo" => &["--manifest-path", "--config", "-Z", "--color", "-C"],
+        "vercel" => &["--token", "-t", "--scope", "-S", "--cwd"],
+        "netlify" => &["--auth", "--site", "-s"],
+        "firebase" => &["-P", "--project", "--token"],
+        "heroku" | "fly" | "flyctl" => &["-a", "--app", "-c", "--config", "-r", "--remote"],
+        "wrangler" => &["-c", "--config", "-e", "--env", "--cwd"],
+        "doctl" => &["-t", "--access-token", "-c", "--config", "--context", "-o"],
+        "stripe" => &["--api-key", "-p", "--project-name", "--config"],
+        _ => &[],
+    }
+}
+
+/// 接続先が、コマンドの文から手元の物だと分かるか（kind・minikube・LocalStack・手元のレジストリなど）。
+pub(super) fn targets_local(name: &str, args: &[String]) -> bool {
+    let value_of = |options: &[&str]| {
+        args.iter().enumerate().find_map(|(at, arg)| {
+            if options.contains(&arg.as_str()) {
+                return args.get(at + 1).map(String::as_str);
+            }
+            let (option, value) = arg.split_once('=')?;
+            options.contains(&option).then_some(value)
+        })
+    };
+    let local_url = |text: &str| site(text) == Site::Local;
+    match name {
+        "kubectl" | "helm" => {
+            value_of(&["--context", "--kube-context"]).is_some_and(is_local_cluster)
+                || value_of(&["-s", "--server"]).is_some_and(local_url)
+        }
+        "aws" => value_of(&["--endpoint-url"]).is_some_and(local_url),
+        "docker" | "podman" | "nerdctl" => {
+            let words = Words::of(name, args);
+            let images: Vec<&str> = words
+                .sure()
+                .into_iter()
+                .filter(|word| word.contains('/'))
+                .collect();
+            !images.is_empty() && images.iter().all(|image| local_url(image))
+        }
+        _ => false,
+    }
+}
+
+/// 手元で動く Kubernetes の、決まった名前の context か。
+fn is_local_cluster(context: &str) -> bool {
+    const NAMES: [&str; 8] = [
+        "minikube",
+        "docker-desktop",
+        "docker-for-desktop",
+        "rancher-desktop",
+        "orbstack",
+        "colima",
+        "microk8s",
+        "kind",
+    ];
+    NAMES.contains(&context) || context.starts_with("kind-") || context.starts_with("k3d-")
+}
+
+/// 取り消せない操作の表に当たりうるコマンドか（コンテナの中で動くコマンドを探すとき）。
+pub(super) fn may_be_irreversible(name: &str) -> bool {
+    COMMAND_STARTS.contains(&name)
+        || DATABASES.contains(&name)
+        || CLOUDS.contains(&name)
+        || IRREVERSIBLE.iter().any(|(program, _, _)| *program == name)
+}
+
+/// 取り消せない操作の表に当たりうるコマンドの、Claude Code の許可の決まりでの書き方（`git *push*` など）。引数の順と
+/// 間のオプションによらず当たるよう、広めに書きます。
+pub(crate) fn irreversible_patterns() -> std::collections::BTreeSet<String> {
+    // 表の外で見分ける物（強制 push・フォルダの外の削除・ファイルの送信）。
+    let others = ["git *push*", "rm *", "scp *", "rsync *", "curl *@*"];
+    IRREVERSIBLE
+        .iter()
+        .flat_map(|(program, words, _)| {
+            if words.is_empty() {
+                vec![(*program).to_owned(), format!("{program} *")]
+            } else {
+                vec![format!("{program} *{}*", words.join("*"))]
+            }
+        })
+        .chain(others.map(str::to_owned))
+        .chain(CLOUDS.iter().flat_map(|name| {
+            ["delete", "destroy", "terminate"].map(|word| format!("{name} *{word}*"))
+        }))
+        .chain(DATABASES.iter().map(|name| format!("{name} *")))
+        .collect()
+}
+
+/// クラウドの資源を扱うコマンド。
+const CLOUDS: [&str; 16] = [
+    "aws",
+    "gcloud",
+    "gsutil",
+    "az",
+    "doctl",
+    "hcloud",
+    "oci",
+    "eksctl",
+    "firebase",
+    "heroku",
+    "fly",
+    "flyctl",
+    "supabase",
+    "netlify",
+    "vercel",
+    "linode-cli",
+];
+
+/// クラウドの資源を消すコマンドか（`aws rds delete-db-instance`・`gcloud sql instances delete` など）。
+pub(super) fn deletes_cloud(name: &str, words: &Words) -> bool {
+    const DELETES: [&str; 8] = [
+        "delete",
+        "destroy",
+        "terminate",
+        "purge",
+        "drop",
+        "deregister",
+        "rm",
+        "rb",
+    ];
+    if !CLOUDS.contains(&name) {
+        return false;
+    }
+    // aws の操作は `delete-…` の形で、ほかは `apps:destroy` か 1 つの語。
+    let (depth, cut) = if name == "aws" { (2, '-') } else { (5, ':') };
+    words.leading(depth).any(|word| {
+        word.split(cut).any(|part| {
+            DELETES
+                .iter()
+                .any(|delete| part.eq_ignore_ascii_case(delete))
+        })
+    })
+}
+
+/// `aws s3 cp` などが、この Mac のファイルを S3 へ写すか。
+pub(super) fn sends_to_s3(words: &Words) -> bool {
+    let copies = ["cp", "mv", "sync"]
+        .iter()
+        .any(|action| words.has(&["s3", action]));
+    let paths = |all: Vec<&str>| -> Vec<String> {
+        all.into_iter()
+            .skip_while(|word| !["cp", "mv", "sync"].contains(word))
+            .skip(1)
+            .map(str::to_owned)
+            .collect()
+    };
+    // 知らないオプションの後ろの語は、確かなパスが足りないときだけパスとみなす。
+    let sure = paths(words.sure());
+    let paths = if sure.len() >= 2 {
+        sure
+    } else {
+        paths(words.all().collect())
+    };
+    let remote = |path: &String| path.starts_with("s3://");
+    copies && paths.first().is_some_and(|path| !remote(path)) && paths.iter().any(remote)
+}
+
+/// データベースにつなぐコマンド。
+pub(super) const DATABASES: [&str; 12] = [
+    "psql",
+    "mysql",
+    "mariadb",
+    "mongosh",
+    "mongo",
+    "redis-cli",
+    "valkey-cli",
+    "cockroach",
+    "clickhouse-client",
+    "sqlcmd",
+    "bq",
+    "snowsql",
+];
+
+/// データベースの中身を消す文が入っているか。
+pub(super) fn deletes_rows(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    let starts = |pair: &[&str]| {
+        let first = pair[0].trim_start_matches(|c: char| !c.is_alphanumeric());
+        first == "drop"
+            || first == "truncate"
+            || (first == "delete" && pair.get(1) == Some(&"from"))
+    };
+    (0..words.len()).any(|at| starts(&words[at..words.len().min(at + 2)]))
+        || [
+            "flushall",
+            "flushdb",
+            ".drop(",
+            "dropdatabase",
+            "deletemany",
+            ".remove(",
+        ]
+        .iter()
+        .any(|word| lower.contains(word))
+}
+
+/// fastlane のレーンが、テストやビルドだけの物か。
+pub(super) fn harmless_lane(words: &Words) -> bool {
+    const HARMLESS: [&str; 11] = [
+        "test",
+        "tests",
+        "lint",
+        "build",
+        "scan",
+        "gym",
+        "check",
+        "snapshot",
+        "screenshots",
+        "lanes",
+        "list",
+    ];
+    const SENDS: [&str; 5] = ["deploy", "release", "upload", "submit", "publish"];
+    let has = |list: &[&str]| {
+        words.all().any(|arg| {
+            crate::irreversible::words(arg)
+                .iter()
+                .any(|word| list.contains(&word.as_str()))
+        })
+    };
+    has(&HARMLESS) && !has(&SENDS)
+}
+
+/// `heroku` のように、push するとそのまま反映されるリモートの名前。
+pub(super) const LIVE_REMOTES: [&str; 6] =
+    ["heroku", "dokku", "production", "prod", "live", "deploy"];
 
 /// 後ろのコマンドを動かすコマンド。
 pub(super) struct Wrapper {
@@ -360,14 +785,22 @@ const GROUPED: [&str; 26] = [
 
 /// 「このセッションで許可」の単位になるコマンドの種類。
 pub(super) fn kind_of(name: &str, args: &[String]) -> String {
-    let sub = args
-        .iter()
-        .find(|arg| !arg.starts_with('-') && !arg.contains(UNKNOWN))
-        .filter(|_| GROUPED.contains(&name));
-    match sub {
-        Some(sub) => format!("{name} {sub}"),
-        None => name.to_owned(),
+    if !GROUPED.contains(&name) {
+        return name.to_owned();
     }
+    // クラウドはサービスの名前と操作の 2 つで決まる。
+    let depth = if CLOUDS.contains(&name) { 2 } else { 1 };
+    let words = Words::of(name, args);
+    std::iter::once(name)
+        .chain(
+            words
+                .sure()
+                .into_iter()
+                .filter(|word| !word.contains(UNKNOWN))
+                .take(depth),
+        )
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// コマンドの動き方やコマンドを探す場所を変える変数か。動かすコマンドに渡るなら `exported`。
@@ -442,8 +875,7 @@ pub(super) fn task_effect(name: &str) -> Option<Irreversible> {
     } else if has(&["deploy", "destroy", "rollout", "rollback", "ship"]) {
         Some(Deploy)
     } else if has(&[
-        "build", "test", "tests", "check", "lint", "assemble", "bundle", "dry", "plan", "preview",
-        "local",
+        "build", "test", "tests", "assemble", "bundle", "start", "serve", "dev", "watch",
     ]) {
         None
     } else if has(&["release"]) {
@@ -453,6 +885,75 @@ pub(super) fn task_effect(name: &str) -> Option<Irreversible> {
     } else {
         None
     }
+}
+
+/// タスクの働き。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Effect {
+    /// 取り消せない。
+    Human(Irreversible),
+    /// 名前だけでは決まらない。
+    Judge,
+}
+
+/// `make`・`npm run` などのタスクの名前が、反映や公開を指すか。スクリプトのファイルの名前には使わない。
+pub(super) fn runner_effect(name: &str) -> Option<Effect> {
+    // 整形やパッチを当てる物と、手元の準備。
+    const LOCAL: [&str; 12] = [
+        "check", "lint", "dry", "plan", "preview", "local", "patch", "patches", "format", "fmt",
+        "fix", "hooks",
+    ];
+    // 開発用のデータベースに当てることが多い物。
+    const SCHEMA: [&str; 9] = [
+        "db",
+        "database",
+        "schema",
+        "migration",
+        "migrations",
+        "migrate",
+        "prisma",
+        "drizzle",
+        "sql",
+    ];
+    if let Some(kind) = task_effect(name) {
+        return Some(Effect::Human(kind));
+    }
+    let words = crate::irreversible::words(name);
+    let has = |list: &[&str]| words.iter().any(|word| list.contains(&word.as_str()));
+    let changes = has(&["apply", "push"]);
+    if has(&LOCAL) {
+        None
+    } else if (changes && has(&SCHEMA)) || has(&["upload", "submit", "promote"]) {
+        Some(Effect::Judge)
+    } else {
+        changes.then_some(Effect::Human(Deploy))
+    }
+}
+
+/// タスクの後ろの引数が反映や公開を指すか（`npm run infra -- deploy`）。テストの名前を絞る引数などでは見ない。
+pub(super) fn argument_effect(task: &str, args: &[String]) -> Option<Effect> {
+    const LOCAL: [&str; 8] = [
+        "test",
+        "tests",
+        "lint",
+        "check",
+        "e2e",
+        "unit",
+        "format",
+        "typecheck",
+    ];
+    let words = crate::irreversible::words(task);
+    if words.iter().any(|word| LOCAL.contains(&word.as_str())) {
+        return None;
+    }
+    let is = |list: &[&str]| {
+        args.iter()
+            .find(|arg| list.contains(&arg.to_lowercase().as_str()))
+    };
+    if let Some(arg) = is(&["deploy", "publish", "destroy"]) {
+        return task_effect(arg).map(Effect::Human);
+    }
+    is(&["apply", "push", "upload", "submit", "promote"]).map(|_| Effect::Judge)
 }
 
 /// つなぐ先。

@@ -5,7 +5,7 @@ use crate::work_words::{Place, Said, Starting};
 
 impl Agent {
     /// このエージェントとの会話。
-    pub(super) fn conversation(&self) -> Place {
+    pub(super) fn chat_place(&self) -> Place {
         Place::Conversation(self.key.clone())
     }
 }
@@ -75,9 +75,7 @@ impl TanacodeApp {
         let thread = origin
             .as_ref()
             .and_then(|(channel, post)| self.thread_place(channel, post));
-        let places: Vec<Place> = std::iter::once(agent.conversation())
-            .chain(thread)
-            .collect();
+        let places: Vec<Place> = std::iter::once(agent.chat_place()).chain(thread).collect();
         match answered {
             Answered::Question { answers, .. } => {
                 self.works.answered(&work, places, answers.clone())
@@ -101,7 +99,7 @@ impl TanacodeApp {
 
     /// 作業中に、スマホの Claude アプリか claude.ai から来た依頼（文が届いていなければ空）を記録します。
     pub(super) fn log_remote(&self, index: usize, prompt: &str) {
-        let place = self.agents[index].conversation();
+        let place = self.agents[index].chat_place();
         let said = Said::text(&UserText::Unknown, prompt);
         self.works.log.say(None, vec![place], said);
     }

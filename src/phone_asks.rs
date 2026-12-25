@@ -1,6 +1,6 @@
 //! スマホに出す、エージェントが人を待っている頼みと、その答え。
 //!
-//! - MCP サーバーの質問（elicitation）とブラウザの操作の頼みは、スマホから答えられます。項目の値は Mac の側で確かめ、
+//! - 確認（許可・拒否）と質問、MCP サーバーの質問（elicitation）、ブラウザの操作の頼みは、スマホから答えられます。項目の値は Mac の側で確かめ、
 //!   誤りがあれば項目ごとの理由を返します。
 //! - MCP のログインとキーの入力は Mac だけで行います。スマホには、待っていることとサーバーの名前だけを出します。
 //! - ページを開く質問は、URL に一時的な鍵が入ることがあるため、スマホにはホスト名だけを出し、開くのは Mac で行います。
@@ -72,6 +72,9 @@ impl TanacodeApp {
     /// 答えを渡します。もう待っていない（ほかで答えた・止めている）頼みなら `None`。
     fn take_ask_answer(&mut self, request: &AskRequest) -> Option<Value> {
         let index = self.agent_index(&request.agent)?;
+        if self.agents[index].archived {
+            return None;
+        }
         // 止めている間は答えを渡さない（Mac でもボタンを押せない）。
         if self.agents[index].stopping() {
             return None;
@@ -102,6 +105,36 @@ impl TanacodeApp {
                 };
                 let pending = self.agents[index].pending_elicitation.take()?;
                 let _ = pending.request.answer.send(reply);
+            }
+            AskDeed::Permission(reply) => {
+                let target = &mut self.agents[index];
+                let pending = target.pending_permission.as_ref()?;
+                if remote_permission_id(pending) != request.id {
+                    return None;
+                }
+                let answer = phone_channels::phone_permission(&pending.detail, reply)?;
+                target.answer_permission(answer);
+            }
+            AskDeed::Question(answers) => {
+                let target = &mut self.agents[index];
+                let pending = target.pending_question.as_ref()?;
+                if remote_question_id(&pending.request) != request.id {
+                    return None;
+                }
+                match answers {
+                    None => target.dismiss_question(&self.l),
+                    Some(answers) => {
+                        let questions = &pending.request.questions;
+                        let Some(answers) = phone_channels::phone_answers(questions, answers)
+                        else {
+                            return Some(json!({
+                                "state": "refused",
+                                "reason": self.l.t("remote_app_error_bad_request"),
+                            }));
+                        };
+                        target.answer_question(answers);
+                    }
+                }
             }
         }
         Some(json!({ "state": "done" }))

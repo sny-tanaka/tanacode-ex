@@ -323,7 +323,7 @@ impl TanacodeApp {
         };
         let before = agent_settings(&self.core.agents[index]);
         let home = &self.core.agents[index].channel;
-        let name = |name: &str| self.check_name(name, home, Some(index));
+        let name = |name: &str| self.core.check_name(name, home, Some(index));
         let after = match self.checked_definition(Some(&before), draft, name) {
             Ok(after) => after,
             Err(Refusal { field, reason }) => {

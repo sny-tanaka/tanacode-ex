@@ -17,6 +17,7 @@ mod events;
 mod mcp_wakes;
 mod members;
 mod notices;
+mod online;
 mod posts;
 mod publish;
 mod remote_control;
@@ -59,7 +60,7 @@ pub(crate) use events::Handed;
 #[cfg(test)]
 pub(crate) use events::answers_without_conversation;
 pub(crate) use members::{
-    Invited, MasterSwapBlock, RestoreRefusal, close_past_plans, later_failure, settings_workspace,
+    Invited, MasterSwapBlock, RestoreRefusal, later_failure, settings_workspace,
 };
 pub(crate) use notices::NOTICE_TEXT_CHARS;
 pub(crate) use posts::{AddedPost, PostChangeError, PostImages, PrefixEdit};
@@ -154,6 +155,8 @@ pub(crate) enum Effect {
     TranslationForgotten(String),
     /// 予約が変わったので、予約から作った文を捨てる。
     ScheduleChanged(ScheduleChange),
+    /// エージェント（キー）をアーカイブしたので、付いているプラグインのコマンドの確認を捨てて知らせる。
+    PluginCommandsDropped(String),
     /// アーカイブしたチャンネルを削除したので、その中の下書きを捨てる。
     ChannelDeleted(String),
     /// アーカイブしたチャンネルが変わったので、投稿の検索が覚えている物を読み直す。
@@ -545,6 +548,11 @@ impl Core {
     /// たまっている依頼を、頼んだ順に取り出します。
     pub(crate) fn take_effects(&mut self) -> Vec<Effect> {
         std::mem::take(&mut self.effects)
+    }
+
+    /// 行えない理由を、画面に頼んで知らせます。
+    fn refuse(&mut self, text: String) {
+        self.effects.push(Effect::Error(text));
     }
 
     /// 知っておいてほしいことを、画面に頼んで知らせます。

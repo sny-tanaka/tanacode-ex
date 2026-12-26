@@ -1071,6 +1071,8 @@ pub(crate) fn parse_channel_request(message: &Value) -> Option<ChannelRequest> {
 pub(crate) enum MeDeed {
     /// 画面に出す中身をもらう。
     Open,
+    /// 「残高」の画面に出す利用枠をもらう。
+    Usage,
     Rename {
         name: String,
     },
@@ -1120,6 +1122,7 @@ pub(crate) fn parse_me_request(message: &Value) -> Option<MeRequest> {
     };
     let deed = match message["kind"].as_str()?.strip_prefix(ME_CALL)? {
         "open" => MeDeed::Open,
+        "usage" => MeDeed::Usage,
         "rename" => MeDeed::Rename {
             name: text("name", MAX_DEFINITION_FIELD)?,
         },

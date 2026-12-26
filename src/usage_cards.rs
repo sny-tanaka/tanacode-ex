@@ -153,7 +153,7 @@ fn place(need: &Need, min: Pos2, width: f32) -> Placed {
 
 /// 輪の下の、枠が戻る日時（今日なら時刻だけ）。いつまでも同じ字で済むよう、「あと n 分」はツールチップにだけ出す。
 /// 先の日時しか出さず、いちばん長い枠でも 1 年より短いので、年は書かない。
-fn ring_time(l: &L10n, limit: &Limit, now: u64) -> String {
+pub(super) fn ring_time(l: &L10n, limit: &Limit, now: u64) -> String {
     let Some(at) = limit.resets_at else {
         return String::new();
     };

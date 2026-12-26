@@ -98,7 +98,7 @@ const APP_CSS: &str = include_str!("../assets/remote/app.css");
 const APP_SERVICE_WORKER: &str = include_str!("../assets/remote/sw.js");
 
 /// スマホの画面の文言の鍵（ロケールの `remote_app_` の後ろ）。画面のスクリプトでも同じ名前で引く。
-const APP_MESSAGE_KEYS: [&str; 282] = [
+const APP_MESSAGE_KEYS: [&str; 286] = [
     "loading",
     "logout_offline",
     "working_now",
@@ -355,6 +355,10 @@ const APP_MESSAGE_KEYS: [&str; 282] = [
     "me_picture_failed",
     "me_stamp_add",
     "me_stamp_confirm",
+    "usage_title",
+    "usage_lead",
+    "usage_used",
+    "usage_empty",
     "memo_section",
     "memo_context_more",
     "memo_remove_list_confirm",
@@ -460,7 +464,7 @@ const APP_ICONS: [(&str, Icon); 65] = [
 const APP_ICON_SIZE: IconSize = IconSize::Medium;
 
 /// スマホの画面で、Mac の画面と同じ文をそのまま使う文言の鍵（ロケールの鍵のまま。画面のスクリプトでも同じ名前で引く）。
-const APP_SHARED_KEYS: [&str; 305] = [
+const APP_SHARED_KEYS: [&str; 304] = [
     "image_viewer_title",
     "image_previous",
     "image_next",
@@ -657,7 +661,6 @@ const APP_SHARED_KEYS: [&str; 305] = [
     "profile_name",
     "profile_name_note_user",
     "avatar_reset",
-    "usage_resume_section",
     "stamps_title",
     "stamps_note",
     "stamp_image",
@@ -968,8 +971,9 @@ struct Clock {
 #[cfg(test)]
 struct ManualClock {
     now: std::time::Instant,
-    /// 応答があったと数えた回数。
+    /// 応答があったと数えた回数と、最後に数えた時刻。
     marks: usize,
+    marked: std::time::Instant,
 }
 
 impl Clock {
@@ -987,6 +991,7 @@ impl Clock {
         if let Some(manual) = &self.manual {
             let mut manual = manual.lock().unwrap();
             manual.marks += 1;
+            manual.marked = manual.now;
             return manual.now;
         }
         self.now()
@@ -3426,6 +3431,7 @@ fn app_html(messages: &dyn Fn(&str) -> String) -> String {
   <button class="bar-button icon-button" id="web" hidden></button>
   <button class="bar-button icon-button" id="push" hidden></button>
   <button class="bar-button" id="me"></button>
+  <button class="bar-button" id="usage"></button>
   <button class="bar-button" id="logout"></button>
   <button class="bar-button" id="more" aria-haspopup="menu" aria-expanded="false" aria-controls="bar-menu" hidden></button>
   </div>
@@ -3563,11 +3569,21 @@ mod tests {
         repaint: Option<eframe::egui::Context>,
         watchers: Watchers,
     ) -> String {
-        let clock = watchers.pulse.clock.clone();
-        let router = router_with(auth, rp(), link, &|key| key.to_owned(), repaint, watchers);
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap();
+        serve_on(listener, auth, link, repaint, watchers)
+    }
+
+    fn serve_on(
+        listener: tokio::net::TcpListener,
+        auth: RemoteAuth,
+        link: Link,
+        repaint: Option<eframe::egui::Context>,
+        watchers: Watchers,
+    ) -> String {
+        let clock = watchers.pulse.clock.clone();
+        let router = router_with(auth, rp(), link, &|key| key.to_owned(), repaint, watchers);
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
             let _ = listen(listener, router, clock).await;
@@ -3872,6 +3888,16 @@ mod tests {
         >,
         tokio_tungstenite::tungstenite::Error,
     > {
+        tokio_tungstenite::connect_async(ws_request(base, cookie, origin))
+            .await
+            .map(|(stream, _)| stream)
+    }
+
+    fn ws_request(
+        base: &str,
+        cookie: Option<&str>,
+        origin: Option<&str>,
+    ) -> tokio_tungstenite::tungstenite::handshake::client::Request {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
         let mut request = format!("{}/ws", base.replace("http://", "ws://"))
             .into_client_request()
@@ -3884,9 +3910,7 @@ mod tests {
         if let Some(cookie) = cookie {
             headers.insert(header::COOKIE, HeaderValue::from_str(cookie).unwrap());
         }
-        tokio_tungstenite::connect_async(request)
-            .await
-            .map(|(stream, _)| stream)
+        request
     }
 
     /// ターミナルの中身の 1 行の字（字だけの行か、見た目のひと続きの並び）。
@@ -6457,6 +6481,30 @@ mod tests {
     }
 
     #[test]
+    fn スマホの残高の画面は_メニューから開いて使った割合を出し_接続が無ければ空の案内を出す() {
+        assert_eq!(
+            run_scene("usage"),
+            json!({
+                "menu": ["push", "me", "usage", "logout"],
+                "wide": [false, false, false],
+                "opened": ["#v=usage", "残高"],
+                "lead": ["使用した割合"],
+                "shown": ["Claude Code", "12:00 時点"],
+                "cells": [
+                    ["usage-cell normal", "62%", "62 100", "5h", 0, "13:00", "5 時間枠 · 62% 使用 · あと 1 時間 でリセット"],
+                    ["usage-cell near", "80%", "80 100", "週", 1, "12/29 9:00", "週間の枠 · 80% 使用 · 12/29 9:00 にリセット"],
+                    ["usage-cell full", "100%", "100 100", "30日", 1, "", "30 日の枠 · 100% 使用"],
+                ],
+                "failed": ["Mac の応答がありません。もう一度お試しください。", 0],
+                "refreshed": ["70%"],
+                "rejoined": ["71%"],
+                "empty": ["利用枠を確認できる接続はありません。", 0],
+                "back": "",
+            })
+        );
+    }
+
+    #[test]
     fn スマホのファイルの画面は_使う操作だけを並べ_編集中に端末への保存を出さない() {
         let shown = run_scene("file_tools");
         assert_eq!(shown["reading"], json!(["編集", "行にコメント", ""]));
@@ -6489,9 +6537,11 @@ mod tests {
 
     impl Clock {
         fn manual() -> Self {
+            let now = std::time::Instant::now();
             let clock = ManualClock {
-                now: std::time::Instant::now(),
+                now,
                 marks: 0,
+                marked: now,
             };
             Self {
                 manual: Some(Arc::new(Mutex::new(clock))),
@@ -6525,12 +6575,21 @@ mod tests {
             }
         }
 
-        /// さらに進めて、切れるのを待つ。
+        /// 時計を、最後の応答から本番と同じ「切る時間」が過ぎた所まで進め、切れるのを待つ。`silence` と同じく、読むのを
+        /// やめる前の分の応答が遅れて数えられたら、そこから測り直す。
         async fn cut(&self, viewing: &crate::remote_app::Viewing) {
             assert!(viewing.opened().contains("a1"), "まだつながっている");
-            let pulse = Pulse::default();
-            self.advance(pulse.lost - pulse.silent);
-            until(|| !viewing.opened().contains("a1")).await;
+            loop {
+                let marks = {
+                    let mut manual = self.manual.as_ref().unwrap().lock().unwrap();
+                    manual.now = manual.marked + Pulse::default().lost;
+                    manual.marks
+                };
+                until(|| !viewing.opened().contains("a1") || self.marks() > marks).await;
+                if !viewing.opened().contains("a1") {
+                    return;
+                }
+            }
         }
     }
 
@@ -6548,6 +6607,14 @@ mod tests {
 
     /// `pulse` で生存を確かめる待ち受けにつなぎ、会話 a1 を開いた接続。
     async fn opened_with(pulse: Pulse) -> (crate::remote_app::AppSide, WsStream) {
+        opened_through(pulse, None).await
+    }
+
+    /// `opened_with` の、OS の送受信のバッファを `buffer` バイトにした接続。
+    async fn opened_through(
+        pulse: Pulse,
+        buffer: Option<u32>,
+    ) -> (crate::remote_app::AppSide, WsStream) {
         use futures_util::SinkExt;
         use tokio_tungstenite::tungstenite::Message as Ws;
         let auth = RemoteAuth::memory();
@@ -6556,7 +6623,14 @@ mod tests {
             pulse,
             ..Watchers::default()
         };
-        let base = serve_watching(auth.clone(), app.link(), None, watchers).await;
+        let listening = tokio::net::TcpSocket::new_v4().unwrap();
+        if let Some(buffer) = buffer {
+            listening.set_send_buffer_size(buffer).unwrap();
+        }
+        listening.bind(([127, 0, 0, 1], 0).into()).unwrap();
+        let listener = listening.listen(1024).unwrap();
+        let address = listener.local_addr().unwrap();
+        let base = serve_on(listener, auth.clone(), app.link(), None, watchers);
         let mut phone = Phone::new();
         phone.pair(&auth, &rp());
         let token = phone.login(&auth, &rp()).unwrap().token;
@@ -6566,9 +6640,17 @@ mod tests {
             .lock()
             .ticket(&token, &challenge, &phone.binding_sign(&challenge))
             .unwrap();
-        let mut stream = ws_connect(&base, Some(&cookie), Some("https://mac.example.ts.net"))
-            .await
-            .unwrap();
+        let connecting = tokio::net::TcpSocket::new_v4().unwrap();
+        if let Some(buffer) = buffer {
+            connecting.set_recv_buffer_size(buffer).unwrap();
+        }
+        let socket = connecting.connect(address).await.unwrap();
+        let (mut stream, _) = tokio_tungstenite::client_async(
+            ws_request(&base, Some(&cookie), Some("https://mac.example.ts.net")),
+            tokio_tungstenite::MaybeTlsStream::Plain(socket),
+        )
+        .await
+        .unwrap();
         for message in [
             json!({ "type": "hello", "ticket": ticket, "patch": true, "parts": true }),
             json!({ "type": "open", "agent": "a1" }),
@@ -6663,9 +6745,12 @@ mod tests {
     async fn 圏外になったら_大きな伝文の後や途中でも_決めた時間で見ていないとみなす() {
         // 大きな伝文を全部受け取ってから・途中まで受け取ってから、読むのをやめる
         let list = json!({ "pad": "x".repeat(12 * 1024 * 1024) }).to_string();
+        // 分けた伝文 1 つ（64 KB）が収まらないバッファにする。どの書き込みも詰まり、受け取るまで進まないので、待ち受けの
+        // 速さによらず、読んだ分だけ応答が数えられる。余裕があると、待ち受けが遅いときに詰まらず、数えられないことがある
+        const BUFFER: u32 = 8 * 1024;
         for whole in [true, false] {
             let (pulse, clock) = by_hand();
-            let (app, mut stream) = opened_with(pulse).await;
+            let (app, mut stream) = opened_through(pulse, Some(BUFFER)).await;
             let viewing = app.link().viewing;
             publish_list(&app, &list);
             let mut parts = 0;
@@ -6681,7 +6766,7 @@ mod tests {
                 }
                 // 遅い回線。全部で切る時間より長くかかっても、読んでいる間は見ているまま
                 if parts % 10 == 0 {
-                    clock.marked(marks).await;
+                    assert!(clock.marks() > marks, "読んでいるのに数えられていない");
                     clock.advance(Duration::from_secs(20));
                     marks = clock.marks();
                     assert_eq!(viewing.devices_on("a1").len(), 1);
@@ -8675,8 +8760,8 @@ mod tests {
         assert_eq!(
             run_bar("[Bar.rows(['web', 'push']), Bar.rows([])]"),
             json!([
-                ["web", "push", "me", "line", "logout"],
-                ["me", "line", "logout"]
+                ["web", "push", "me", "usage", "line", "logout"],
+                ["me", "usage", "line", "logout"]
             ])
         );
         // 同じ行が残っていればそこに、消えたら「…」のボタンへ（ログアウトには移さない）

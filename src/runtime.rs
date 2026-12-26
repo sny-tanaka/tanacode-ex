@@ -15003,9 +15003,10 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         .unwrap();
         env.skill_grants = invoking_deploy();
         let ollama = Connection::of_kind(ProviderKind::Ollama);
-        let skill = crate::skills::find(&available_skills(&env), "deploy").unwrap();
+        let skills = available_skills(&env);
+        let skill = crate::skills::find(&skills, "deploy").unwrap();
         env.skill_grants
-            .add(&skill, &skill_vars(&env, &ollama), &skill_read_roots(&env));
+            .add(skill, &skill_vars(&env, &ollama), &skill_read_roots(&env));
         let typed = |typed: &str| PermissionDetail::Terminal {
             terminal: "zsh (1)".to_owned(),
             typed: typed.to_owned(),

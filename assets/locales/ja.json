@@ -1377,6 +1377,7 @@
   "remote_app_busy": "作業中",
   "remote_app_waiting": "確認を待っています",
   "remote_app_unread": "新着",
+  "remote_app_loading": "読み込んでいます…",
   "remote_app_connecting": "Mac に接続しています…",
   "remote_app_disconnected": "Mac との接続が切れました。再接続しています…",
   "remote_app_logout": "ログアウト",

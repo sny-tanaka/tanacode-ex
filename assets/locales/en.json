@@ -1377,6 +1377,7 @@
   "remote_app_busy": "Working",
   "remote_app_waiting": "Waiting for you",
   "remote_app_unread": "New",
+  "remote_app_loading": "Loading…",
   "remote_app_connecting": "Connecting to the Mac…",
   "remote_app_disconnected": "Lost the connection to the Mac. Reconnecting…",
   "remote_app_more": "More actions",

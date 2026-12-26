@@ -2460,6 +2460,52 @@ fn until_next_day(now: u64) -> Option<std::time::Duration> {
     (next > now).then(|| std::time::Duration::from_secs(next - now))
 }
 
+/// 画面の時刻（egui の `input.time`。秒）を、ウィンドウが隠れている間も進める時計。
+///
+/// eframe はウィンドウが隠れている間 egui のフレームを回さないので、`input.time` は最後に表示したフレームのまま
+/// 止まります。その間は、最後のフレームを見てから過ぎた時間を足します。`input.time` も eframe が起動からの時間を
+/// 入れているので、また表示したときの時刻と連続します。
+struct ScreenClock {
+    /// 最後に見た `input.time`。
+    frame: f64,
+    /// `frame` を見た時刻。
+    since: std::time::Instant,
+    /// 最後に進めた時刻。
+    now: f64,
+}
+
+impl Default for ScreenClock {
+    fn default() -> Self {
+        Self {
+            // どの時刻とも等しくないので、最初の `advance` で必ず合わせる。
+            frame: f64::NAN,
+            since: std::time::Instant::now(),
+            now: 0.0,
+        }
+    }
+}
+
+impl ScreenClock {
+    /// 時刻を進めます。`frame` は今の `input.time`。
+    fn advance(&mut self, frame: f64) -> f64 {
+        if frame == self.frame {
+            self.now = frame + self.since.elapsed().as_secs_f64();
+        } else {
+            *self = Self {
+                frame,
+                since: std::time::Instant::now(),
+                now: frame,
+            };
+        }
+        self.now
+    }
+
+    /// 最後に進めた時刻。そのあとに表示したフレームがあれば、その時刻。
+    fn at(&self, frame: f64) -> f64 {
+        if frame == self.frame { self.now } else { frame }
+    }
+}
+
 /// 壁の時計で `left` 秒あとの時刻を待つ描き直しの間（1 秒から `WALL_CLOCK_CHECK` まで）。
 fn wall_clock_wait(left: u64) -> std::time::Duration {
     std::time::Duration::from_secs(left.clamp(1, WALL_CLOCK_CHECK))
@@ -3051,6 +3097,10 @@ pub(crate) struct TanacodeApp {
     resume_inbox: bool,
     /// ウィンドウが前に出ているか（出ていなければ、人へのメンションを OS の通知でも知らせます）。
     window_focused: bool,
+    /// 画面の時刻。ウィンドウが隠れている間も進める。
+    clock: ScreenClock,
+    /// スマホの接続中とエージェントの作業中に、App Nap を防ぐ。
+    awake: crate::app_nap::Awake,
     /// チャンネルとスレッドの投稿の一覧が、前の描画で一番下まで出ていたか（既読を進めてよいか）。
     read_bottom: ReadBottom,
     /// 受信箱の見せ方（「未読だけ」か「すべて」。保存しない）。
@@ -3876,6 +3926,8 @@ impl TanacodeApp {
             attention: false,
             resume_inbox: true,
             window_focused: true,
+            clock: ScreenClock::default(),
+            awake: Default::default(),
             read_bottom: ReadBottom::default(),
             inbox_filter: crate::inbox::Filter::default(),
             scroll_to_post: None,
@@ -11151,7 +11203,7 @@ impl TanacodeApp {
             View::Agent(index) => Some(index),
             View::Channel(_) | View::Inbox | View::Threads | View::Drafts => None,
         };
-        let now = self.ctx.input(|input| input.time);
+        let now = self.screen_now();
         for index in 0..self.agents.len() {
             if !self.agents[index].unapplied.is_empty() {
                 self.apply_agent_events(index, now, visible, true);
@@ -23700,7 +23752,7 @@ impl TanacodeApp {
         if let Some(wait) = &self.update_wait {
             return RestartReply::AlreadyWaiting(wait.after);
         }
-        let now = self.ctx.input(|input| input.time);
+        let now = self.screen_now();
         let after = if update {
             crate::update_wait::AfterWait::Relaunch
         } else {
@@ -31288,14 +31340,9 @@ impl TanacodeApp {
             });
         self.escape = composer::EscapeOwner::of(ui.ctx(), self.last_focused, composing);
         self.draw_click_shield(ui.ctx());
+        // 訳は、描いた回数で見えなくなった物を取り消すので、描くときだけ進める。
         self.poll_translations();
-        if self.scm.take_files_changed() {
-            self.post_files.get_mut().refresh();
-        }
-        self.post_files.get_mut().poll(ui.ctx(), home_dir);
         self.forget_row_heights(ui);
-        self.recheck_claude_version(now);
-        self.prune_archives_when_due(now);
         self.sync_tabs();
         if self.channels.is_empty() {
             self.welcome(ui);
@@ -31305,20 +31352,9 @@ impl TanacodeApp {
             self.remember_focus(ui);
             return;
         }
-        // エクスプローラーとエディタは、見ているチャンネルかセッションのフォルダを見る（`workbench_folder`）。
-        let workspace = self.workbench_folder();
-        if self.explorer.set_root(workspace.as_deref()) {
-            self.editor.switch_root(workspace.as_deref());
-        }
         self.app_shortcuts(ui, crate::shortcuts::Screen::Main);
         self.search_shortcuts(ui);
         self.quick_switch_window(ui);
-        self.walkthrough_sync();
-        self.schedule_tick(now);
-        self.close_idle_lives(store::now_secs());
-        if self.update_wait.is_some() {
-            self.update_wait_tick(ui.ctx(), now);
-        }
         let chrome = |margin: Margin| Frame::new().fill(theme::BG_CHROME).inner_margin(margin);
         egui::Panel::top("titlebar")
             .exact_size(TITLEBAR_HEIGHT)
@@ -32674,25 +32710,58 @@ impl eframe::App for TanacodeApp {
         crate::cef_host::quit();
     }
 
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.advance(ctx);
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        self.frame(ui);
+        self.show(ui);
     }
 }
 
 impl TanacodeApp {
-    /// 1 フレーム分の仕事（届いた物を受け取り、描き、次に描く時刻を頼む）。`eframe::Frame` を使わないので、
-    /// テストでも本物の窓と同じ道を回せます。
+    /// 表示中の 1 フレーム。eframe が続けて呼ぶ `logic` と `ui` の中身を、テストで同じ順に進めます。
+    #[cfg(test)]
     fn frame(&mut self, ui: &mut Ui) {
-        let now = ui.input(|input| input.time);
+        self.advance(ui.ctx());
+        self.show(ui);
+    }
+
+    /// 画面の時刻（秒）。ウィンドウが隠れている間も進みます。
+    fn screen_now(&self) -> f64 {
+        self.clock.at(self.ctx.input(|input| input.time))
+    }
+
+    /// 描かずに進める仕事（届いた物の受け取り・スマホへの応答・予約・保存・終了）と、次に進める時刻の依頼。
+    ///
+    /// eframe は、表示中は毎フレーム `ui` の直前に 1 回、ウィンドウが最小化されたか完全に覆われている間はこれだけを
+    /// 呼びます。隠れている間の `ctx.input` は、ウィンドウの状態（`viewport`）のほかは最後に表示したフレームのままなので、
+    /// 時刻は `clock` から取り、キーやドロップなどのイベントはここで読みません。
+    fn advance(&mut self, ctx: &egui::Context) {
+        let (frame, focused, hidden, close_requested) = ctx.input(|input| {
+            let viewport = input.viewport();
+            let hidden = viewport.visible() == Some(false);
+            (
+                input.time,
+                // 隠れたウィンドウにフォーカスが残っていても、ユーザーは見ていない。
+                viewport.focused.unwrap_or(true) && !hidden,
+                hidden,
+                viewport.close_requested(),
+            )
+        });
+        let now = self.clock.advance(frame);
+        // 見えなくなったことは、届いた物を通知や既読に反映する前に伝える。戻ったことは下の `focus_changed` で伝える。
+        if !focused {
+            self.focus_changed(false);
+        }
         self.handle_events(now);
         self.release_conversations(now);
-        self.open_dropped_files(ui.ctx());
         self.settle_attachments();
         self.refresh_usage_files(now);
-        // エディタの裏の仕事（mermaid の図のページ）を、エディタやプレビューを出していないフレームでも進める
-        // （描き終えたページを閉じ、終わらないページを片付ける）。
-        self.editor.tick(ui.ctx(), now);
-        // ターミナルの URL から新しいタブに開いたら、そのタブを映す（ブラウザの枠を描くかに関わらず受け取る）。
+        // エディタの mermaid の図のページを、エディタやプレビューを出していない間も進める（描き終えたページを閉じ、
+        // 終わらないページを片付ける）。
+        self.editor.tick(ctx, now);
+        // ターミナルの URL から新しいタブに開いたら、そのタブを映す（ブラウザを表示中かに関わらず受け取る）。
         if let Some(opened) = self.browsers.take_opened() {
             self.browser_pick = Some(opened);
         }
@@ -32701,53 +32770,99 @@ impl TanacodeApp {
         if !self.shows_center(WorkbenchTab::Browser) {
             self.browsers.unwatch(self.rt.handle());
         }
-        let focused = ui.input(|input| input.viewport().focused.unwrap_or(true));
-        // ほかのアプリで作った・消したファイルは、窓に戻ったときに投稿のリンクへ映す。
+        // ほかのアプリで作成・削除したファイルは、ウィンドウに戻ったときに投稿のリンクへ反映する。
         if focused && !self.window_focused {
             self.post_files.get_mut().refresh();
         }
         self.focus_changed(focused);
         self.sync_read_marks();
         self.sync_drafts_at(Some(now));
+        // 最小化したウィンドウは `Focus` だけでは戻らない。
         if std::mem::take(&mut self.focus_window) {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
+            if hidden {
+                crate::single_instance::bring_to_front(ctx);
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
         }
         if self.activation.take() {
-            crate::single_instance::bring_to_front(ui.ctx());
+            crate::single_instance::bring_to_front(ctx);
         }
         // 人へのメンションが届いたら、ほかのアプリを見ているときにウィンドウで知らせる。
         if std::mem::take(&mut self.attention) && !self.window_focused {
-            ui.ctx()
-                .send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
-                    egui::UserAttentionType::Informational,
-                ));
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Informational,
+            ));
         }
         // 閉じる前に、動いている会話も含めて残す。
-        if ui.input(|input| input.viewport().close_requested()) {
-            let now = ui.input(|input| input.time);
-            self.on_close_requested(ui.ctx(), now);
+        if close_requested {
+            self.on_close_requested(ctx, now);
+            // 閉じてよいかを確認するダイアログは、隠れたままでは見えない。
+            if hidden && (self.quit_dialog || self.quit_busy_dialog) {
+                crate::single_instance::bring_to_front(ctx);
+            }
         }
-        self.close_after_cleanup(ui.ctx(), ui.input(|input| input.time));
+        self.close_after_cleanup(ctx, now);
+        self.tick(ctx, now);
+        // スマホの接続中とエージェントの作業中（スマホや claude.ai からのターンを含む）は、App Nap で遅らせない。
+        self.awake
+            .set(self.remote_app.watched() || self.update_waits_for_any());
         // 届いた物は届けた側が画面を起こし（`crate::wake`）、時刻で変わる物と動きのある部品は自分で次の時刻を頼む。
         // ここで頼むのは、ずれの備えの見直しだけ（`SYNC_TICK`。何もしていなければ 5 分に 1 回）。
-        // 動きの間隔は `fx.rs` の決め: 窓に焦点があれば、流れるグラデーションは `FLOW_FRAME`（毎秒 20 回）、
+        // 動きの間隔は `fx.rs` の決め: ウィンドウに焦点があれば、流れるグラデーションは `FLOW_FRAME`（毎秒 20 回）、
         // ぐるぐるは `SPIN_FRAME`（毎秒 30 回）、確認待ちの点の輪は `PULSE_FRAME`（毎秒 15 回）ごと、焦点が無ければ
-        // `UNFOCUSED_FRAME` ごとに進め、最小化・隠れた・印が見えていないときは止める。
-        ui.ctx().request_repaint_after(SYNC_TICK);
+        // `UNFOCUSED_FRAME` ごとに進め、最小化・隠れた・見えていないときは止める。
+        ctx.request_repaint_after(SYNC_TICK);
         // 投稿の時刻・日付の区切り（「今日」かどうかで出し方が変わる）のため、日付が変わる時刻には描き直す。
         if let Some(wait) = until_next_day((self.day_clock)()).filter(|wait| *wait < SYNC_TICK) {
-            ui.ctx().request_repaint_after(wait);
+            ctx.request_repaint_after(wait);
         }
-        self.draw(ui);
-        // 窓より前の投稿を読めなかったら、読み直してよくなる時刻に描き直しを頼む（毎フレーム読み直さず、何も起きなくても
-        // その時刻に読み直す）。
+        self.request_retries(ctx, now);
+    }
+
+    /// 時刻と、ほかのスレッドの結果で進む仕事のうち、画面の部品に関わる物と予約（`advance` から毎回呼ぶ）。
+    pub(crate) fn tick(&mut self, ctx: &egui::Context, now: f64) {
+        if self.scm.take_files_changed() {
+            self.post_files.get_mut().refresh();
+        }
+        self.post_files.get_mut().poll(ctx, home_dir);
+        self.recheck_claude_version(now);
+        self.prune_archives_when_due(now);
+        // 最初のチャンネルを作るまでは、エージェントも予約も無い。
+        if self.channels.is_empty() {
+            return;
+        }
+        // エクスプローラーとエディタは、見ているチャンネルかセッションのフォルダを見る（`workbench_folder`）。
+        let workspace = self.workbench_folder();
+        if self.explorer.set_root(workspace.as_deref()) {
+            self.editor.switch_root(workspace.as_deref());
+        }
+        self.walkthrough_sync();
+        self.schedule_tick(now);
+        self.close_idle_lives(store::now_secs());
+        if self.update_wait.is_some() {
+            self.update_wait_tick(ctx, now);
+        }
+    }
+
+    /// 読めなかった投稿と会話を、読み直してよくなる時刻に進めるよう頼みます。頼んだ時刻は次に進めると消えるので、
+    /// 待つ間は毎回頼みます。
+    fn request_retries(&mut self, ctx: &egui::Context, now: f64) {
         if let Some(wait) = self.post_archive.retry_in() {
-            ui.ctx().request_repaint_after(wait);
+            ctx.request_repaint_after(wait);
         }
-        // 会話を読めずに待っている出来事・受け箱も同じ（頼んだ時刻は次に描くと消えるので、待つ間は描くたびに頼む）。
         if let Some(wait) = self.read_retry_in(now) {
-            ui.ctx().request_repaint_after(wait);
+            ctx.request_repaint_after(wait);
         }
+    }
+
+    /// 表示中のフレームを描きます。`advance` のあとに呼ばれます。
+    fn show(&mut self, ui: &mut Ui) {
+        self.open_dropped_files(ui.ctx());
+        self.draw(ui);
+        // 描いている間に読めなかった物の分。
+        let now = self.screen_now();
+        self.request_retries(ui.ctx(), now);
         self.toasts_area(ui.ctx());
     }
 }
@@ -38095,6 +38210,7 @@ mod tests {
             // アプリの `ui` と同じく、画面のあとにトーストを重ねる。
             .build_ui_state(
                 |ui, app: &mut TanacodeApp| {
+                    app.tick(ui.ctx(), ui.input(|input| input.time));
                     app.draw(ui);
                     app.toasts_area(ui.ctx());
                 },
@@ -70730,6 +70846,131 @@ mod tests {
             seen.agent = Some(key.to_owned());
             seen.visible = true;
         });
+    }
+
+    /// ウィンドウが完全に覆われたときに eframe がすること（`ui` を呼ばず `logic` だけを呼ぶ）を 1 回行い、
+    /// ウィンドウへの指示を返す。フォーカスは残っていることにする。
+    fn hidden_logic(app: &mut TanacodeApp, close: bool) -> Vec<egui::ViewportCommand> {
+        let ctx = app.ctx.clone();
+        let mut input = egui::RawInput::default();
+        let root = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+        root.minimized = Some(false);
+        root.occluded = Some(true);
+        root.focused = Some(true);
+        if close {
+            root.events.push(egui::ViewportEvent::Close);
+        }
+        let mut output = ctx.run_logic(&input, |ctx| app.advance(ctx));
+        output
+            .viewport_commands
+            .remove(&egui::ViewportId::ROOT)
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn ウィンドウが隠れていても_スマホが開いたスレッド一覧が届く() {
+        let dir = workspace();
+        let mut app = empty_app(false, dir.path());
+        app.invite_new_agent(0, None, None);
+        let agent = Member::Agent(app.agents[1].key.clone());
+        let (root, _) = app.publish(0, Member::User, "調べて".to_owned(), None, 0.0);
+        app.publish(0, agent, "調べました".to_owned(), Some(root), 1.0);
+        hidden_logic(&mut app, false);
+        phone_opens(&app, "view:threads");
+        assert!(published(&app).waits_for("view:threads"));
+        hidden_logic(&mut app, false);
+        assert!(!published(&app).waits_for("view:threads"));
+        let threads = remote_conversation_json(&app, "view:threads");
+        assert_eq!(threads["items"][0]["count"], 1);
+    }
+
+    #[test]
+    fn ウィンドウが隠れていても_出来事と予約が進み_見ていることにしない() {
+        let dir = workspace();
+        let mut app = background_app(dir.path());
+        let key = app.agents[0].key.clone();
+        closed_by_previous_launch(&app, &key, "dev server");
+        app.scheduled.tick(store::now_secs() + 5);
+        app.schedule_checked = 0;
+        app.window_focused = true;
+        app.agents[0]
+            .tx
+            .send(UiEvent::Delta("途中まで".to_owned()))
+            .unwrap();
+        hidden_logic(&mut app, false);
+        assert!(!app.window_focused);
+        assert!(app.agents[0].unapplied.is_empty());
+        assert!(app.agents[0].items.iter().any(
+            |item| matches!(item, ChatItem::Assistant { text, .. } if text.contains("途中まで"))
+        ));
+        // 予約していた知らせで動き出した。
+        assert!(app.agents[0].busy);
+        // 作業中は App Nap を防ぎ、終わったら解除する。
+        #[cfg(target_os = "macos")]
+        {
+            assert!(app.awake.is_on());
+            app.agents[0].busy = false;
+            hidden_logic(&mut app, false);
+            assert!(!app.awake.is_on());
+        }
+    }
+
+    #[test]
+    fn ウィンドウが隠れている間も時刻が進み_間引いた分もスマホへ届く() {
+        let dir = workspace();
+        let mut app = empty_app(false, dir.path());
+        phone_opens(&app, "view:threads");
+        hidden_logic(&mut app, false);
+        let before = app.screen_now();
+        assert_eq!(app.remote_published, before);
+        app.agents[0].name = "renamed".to_owned();
+        // 間引きの間（`REMOTE_PUBLISH_GAP`）が過ぎた。
+        app.clock.since -= Duration::from_secs(2);
+        hidden_logic(&mut app, false);
+        assert!(app.screen_now() >= before + 2.0);
+        assert_eq!(app.remote_published, app.screen_now());
+        assert!(published(&app).list.contains("renamed"));
+        // また表示したら、egui の時刻に戻る。
+        let ctx = app.ctx.clone();
+        let input = egui::RawInput {
+            time: Some(500.0),
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| app.advance(ui.ctx()))
+            .textures_delta
+            .clear();
+        assert_eq!(app.screen_now(), 500.0);
+    }
+
+    #[test]
+    fn 表示中の描画では_スマホへの応答を繰り返さない() {
+        let dir = workspace();
+        let mut app = empty_app(false, dir.path());
+        phone_opens(&app, "view:threads");
+        app.remote_published = f64::NEG_INFINITY;
+        let ctx = app.ctx.clone();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.advance(ui.ctx());
+            // 描く側が同じ処理をすると、これらが書き換わる。
+            app.remote_published = f64::NEG_INFINITY;
+            app.schedule_checked = 0;
+            app.show(ui);
+        })
+        .textures_delta
+        .clear();
+        assert_eq!(app.remote_published, f64::NEG_INFINITY);
+        assert_eq!(app.schedule_checked, 0);
+    }
+
+    #[test]
+    fn 隠れている間に閉じる要求が来たら_作業中の確認をウィンドウを戻して出す() {
+        let dir = workspace();
+        let mut app = empty_app(false, dir.path());
+        app.agents[0].busy = true;
+        let commands = hidden_logic(&mut app, true);
+        assert!(app.quit_busy_dialog);
+        assert!(commands.contains(&egui::ViewportCommand::CancelClose));
+        assert!(commands.contains(&egui::ViewportCommand::Minimized(false)));
     }
 
     /// 待ち受けへ出した、いまの写し。

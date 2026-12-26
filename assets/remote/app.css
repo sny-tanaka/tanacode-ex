@@ -426,6 +426,15 @@ body.app.tabbed.typing .tabs { display: none; }
 .section-head.folded + .rows > .fold { grid-template-rows: 0fr; visibility: hidden; opacity: 0; transition-duration: calc(var(--dur-base) * 0.8); transition-timing-function: var(--ease-in); }
 .section-title { margin: 16px 8px 4px; color: var(--text-secondary); font-size: 13px; font-weight: 700; }
 .lead.empty { margin: 24px 8px; text-align: center; }
+/* 読み込み中（app.js の showLoading）: ぐるぐると文の下に棒を 3 本 */
+.loading { padding: 12px; color: var(--text-secondary); font-size: 13px; }
+.loading:empty { display: none; }
+.loading-head { display: flex; align-items: center; gap: 8px; }
+.loading-bar { width: 80%; height: 10px; margin-top: 8px; background: var(--bg-surface); border-radius: var(--r-full); }
+.loading-bar:nth-child(3) { width: 60%; }
+.loading-bar:nth-child(4) { width: 45%; }
+.spinner { box-sizing: border-box; flex: none; width: 18px; height: 18px; border: 2px solid var(--border-strong); border-top-color: var(--agent); border-radius: 50%; animation: spin 1s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
 .count { flex: none; min-width: 18px; height: 18px; padding: 0 4px; color: var(--bg-chrome); background: var(--blue); border-radius: var(--r-full); font-size: 12px; font-weight: 700; line-height: 18px; text-align: center; }
 .count.quiet { color: var(--text-secondary); background: none; border: 1px solid var(--border-strong); line-height: 16px; }
 .badge { flex: none; padding: 0 4px; color: var(--text-secondary); border: 1px solid var(--border-strong); border-radius: var(--r-xs); font-size: 12px; font-weight: 700; line-height: 16px; }

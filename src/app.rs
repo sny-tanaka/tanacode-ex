@@ -10,6 +10,7 @@ use crate::core::{
 };
 use crate::judge::{InsertedText, Task, TaskSource, TextPart, UserText};
 use crate::jump_latest::JumpToLatest;
+use crate::l10n::L10n;
 use crate::last_place::LastPlace;
 use crate::remote_push::Waiting;
 use crate::review::ReviewComment;
@@ -120,37 +121,6 @@ enum AgentHeaderAction {
 const AGENT_HEADER_GAUGE: f32 = 104.0;
 /// エージェントの見出しで、操作をしまってでも題に残す幅。
 const AGENT_HEADER_TITLE_MIN: f32 = 120.0;
-
-/// 画面の文言。
-#[derive(Clone)]
-pub(crate) struct L10n(Arc<HashMap<String, String>>);
-
-impl L10n {
-    pub(crate) fn load(is_ja: bool) -> Self {
-        Self(Arc::new(
-            serde_json::from_str(if is_ja {
-                include_str!("../assets/locales/ja.json")
-            } else {
-                include_str!("../assets/locales/en.json")
-            })
-            .unwrap_or_default(),
-        ))
-    }
-
-    pub(crate) fn t(&self, key: &str) -> String {
-        self.0.get(key).cloned().unwrap_or_else(|| key.to_owned())
-    }
-
-    /// `{n}` を数に置き換えた文言。
-    fn tn(&self, key: &str, n: usize) -> String {
-        self.t(key).replace("{n}", &n.to_string())
-    }
-
-    /// 返信の数の文言（「3 件の返信」）。1 件のときだけ別の文言にする（英語の「1 reply」）。
-    fn replies(&self, n: usize) -> String {
-        self.tn(if n == 1 { "replies_one" } else { "replies" }, n)
-    }
-}
 
 /// 「最新へ戻る ↓」のツールチップと読み上げの名前（下にいない間に届いた件数があれば、それも入れる）。
 fn jump_to_latest_label(l: &L10n, unseen: usize) -> String {
@@ -1193,7 +1163,7 @@ fn answers_without_conversation(event: &UiEvent) -> bool {
 
 /// 人への右下の知らせ（メンション・確認待ち・リマインダー・予約の遅れ）。押すと、その場所へ移ります。
 struct MentionNotice {
-    kind: status_ui::NotificationKind,
+    kind: crate::notice::NotificationKind,
     channel: String,
     /// スレッドの返信なら、その根の投稿の ID。
     root: Option<String>,
@@ -3294,12 +3264,12 @@ impl TanacodeApp {
             });
         // メモは、データベースを開けたときだけファイルに置く（開けなければ、この起動の間だけ）。
         let terminals = crate::terminal::Terminals::default();
-        terminals.set_repaint(ctx.clone());
+        terminals.set_repaint(repaint_of(ctx));
         let browsers = crate::browser::Browsers::new(data_dir.clone());
         browsers.set_credential_links(&settings.credential_links);
         browsers.set_hosts(&settings.browser_hosts);
         let background = crate::background::Background::default();
-        background.set_repaint(ctx.clone());
+        background.set_repaint(repaint_of(ctx));
         // 裏の作業の出力は、データ領域の一時の置き場のファイルに書く（メモリには終わりだけ。前の起動の物は片付ける）。
         if let Some(dir) = data_dir.as_deref() {
             background.set_output_dir(crate::background::output_dir_in(dir));
@@ -4314,7 +4284,7 @@ impl TanacodeApp {
     }
 
     fn paint_stamp(&self, ui: &Ui, rect: Rect, stamp: &Stamp) {
-        stamp::paint(
+        crate::stamp_view::paint(
             ui,
             rect,
             stamp,
@@ -8819,7 +8789,7 @@ impl TanacodeApp {
                 (root, place),
                 &post.author,
                 &post.text,
-                status_ui::NotificationKind::Reminder,
+                crate::notice::NotificationKind::Reminder,
             );
             notice.post = Some(post.id.clone());
             self.push_notice(notice);
@@ -10826,7 +10796,7 @@ impl TanacodeApp {
         let notice = self.notices.remove(notice);
         match (notice.kind, notice.post) {
             // 後で見るの知らせは、その投稿まで送る（受信箱の行を押したときと同じ）。
-            (status_ui::NotificationKind::Reminder, Some(post)) => {
+            (crate::notice::NotificationKind::Reminder, Some(post)) => {
                 self.open_place(&crate::inbox::Place::Post {
                     channel: notice.channel,
                     root: notice.root,
@@ -11262,7 +11232,7 @@ impl TanacodeApp {
                 (root, place),
                 &Member::User,
                 &text,
-                status_ui::NotificationKind::ScheduleMissed,
+                crate::notice::NotificationKind::ScheduleMissed,
             );
             self.push_notice(notice);
         }
@@ -11901,7 +11871,7 @@ impl TanacodeApp {
         if self.viewing_place(index, root.as_deref()) {
             return;
         }
-        let kind = status_ui::NotificationKind::Mention;
+        let kind = crate::notice::NotificationKind::Mention;
         let notice = self.new_notice(index, (root, place), from, text, kind);
         self.push_notice(notice);
     }
@@ -11936,7 +11906,7 @@ impl TanacodeApp {
         }
         let mut notices = std::mem::take(&mut self.notices);
         notices.retain(|notice| {
-            use status_ui::NotificationKind as Kind;
+            use crate::notice::NotificationKind as Kind;
             let about_post = match notice.kind {
                 Kind::Mention | Kind::Await => true,
                 Kind::ScheduleMissed | Kind::Reminder => false,
@@ -11958,7 +11928,7 @@ impl TanacodeApp {
         (root, place): (Option<String>, String),
         from: &Member,
         text: &str,
-        kind: status_ui::NotificationKind,
+        kind: crate::notice::NotificationKind,
     ) -> MentionNotice {
         MentionNotice {
             kind,
@@ -11976,7 +11946,7 @@ impl TanacodeApp {
     /// 右下に知らせを積みます（新しいものを先頭に、`MAX_NOTICES` まで。あふれたら古いものから落とす）。ほかのアプリを
     /// 見ているときは、OS の通知とスマホへのプッシュでも知らせます（押すとその場所へ移る）。予約の遅れは右下だけです。
     fn push_notice(&mut self, notice: MentionNotice) {
-        let in_app_only = notice.kind == status_ui::NotificationKind::ScheduleMissed;
+        let in_app_only = notice.kind == crate::notice::NotificationKind::ScheduleMissed;
         if !self.core.viewing.focused && !in_app_only {
             let body = format!("{}: {}", self.member_name(&notice.from), notice.text);
             let target = NoticeTarget::Place(notice.channel.clone(), notice.root.clone());
@@ -12801,7 +12771,7 @@ impl TanacodeApp {
         self.save_channel(target);
         let place = self.place_of(target, Some(&root));
         if !self.viewing_place(target, Some(&root)) {
-            let kind = status_ui::NotificationKind::Await;
+            let kind = crate::notice::NotificationKind::Await;
             let mut notice =
                 self.new_notice(target, (Some(root.clone()), place), &from, body, kind);
             notice.waits = Some(waits);
@@ -23123,7 +23093,7 @@ impl TanacodeApp {
         let handle = self.rt.handle().clone();
         let watching = self
             .browsers
-            .watch(&handle, &agent, index, Some(ui.ctx().clone()));
+            .watch(&handle, &agent, index, Some(repaint_of(ui.ctx())));
         let url = self.browsers.url();
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         // タブの帯（エディタ・ターミナルと同じ型）: 開いたメンバーのアバター 16 と名前。同じ人に 2 つ以上あれば
@@ -31233,18 +31203,18 @@ thread_local! {
     static PREVIEWS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// 受信箱とスレッドの一覧の行、スレッドの呼び名に出す、本文の頭。Markdown の記号を外し（`markdown::plain_head`）、
+/// 受信箱とスレッドの一覧の行、スレッドの呼び名に出す、本文の頭。Markdown の記号を外し（`crate::markdown_text::plain_head`）、
 /// 改行と続く空白を 1 つの空白にして、つなげて出します（1 行目が宛先の「@user」だけの投稿でも、中身が見えるように）。
 /// 長い本文でも頭だけを読み、1 度作った物は覚えて使います。
 fn body_preview(text: &str) -> String {
     // 覚えの鍵は、解く分に 1 字足した頭（ちょうどの長さの本文と、もっと長い本文を取り違えない）。
-    let head = crate::markdown::plain_source(text);
+    let head = crate::markdown_text::plain_source(text);
     if let Some(made) = PREVIEWS.with(|made| made.borrow().get(head).cloned()) {
         return made;
     }
     #[cfg(test)]
     PREVIEWS_MADE.with(|made| made.set(made.get() + 1));
-    let (plain, cut) = crate::markdown::plain_head(head);
+    let (plain, cut) = crate::markdown_text::plain_head(head);
     let mut preview = one_line(&plain);
     // 本文の続きがあるのに、記号を外すと上限より短くなった。
     if cut && !preview.is_empty() && !preview.ends_with('…') {
@@ -31284,6 +31254,15 @@ fn one_line(text: &str) -> String {
         count += added;
     }
     preview
+}
+
+/// 画面 `ctx` の描き直しを頼む口。
+fn repaint_of(ctx: &egui::Context) -> crate::wake::Repaint {
+    let ctx = ctx.clone();
+    crate::wake::Repaint::new(move |wait| match wait {
+        Some(wait) => ctx.request_repaint_after(wait),
+        None => ctx.request_repaint(),
+    })
 }
 
 /// 失敗を、エージェントなどへの返事に入れる 1 行にします。
@@ -40457,7 +40436,7 @@ mod tests {
             assert!(
                 app.notices
                     .iter()
-                    .all(|notice| notice.kind == status_ui::NotificationKind::Mention)
+                    .all(|notice| notice.kind == crate::notice::NotificationKind::Mention)
             );
             // 会話を読む必要は無いので、エージェントの行は 1 つも未読にならない。
             assert!(app.agents.iter().all(|agent| !agent.unread), "{case}");
@@ -50762,7 +50741,10 @@ mod tests {
         app.saved_tick(now + 60);
         assert_eq!(app.notices.len(), 1);
         assert_eq!((app.os_notices.len(), app.push_notices.len()), (1, 1));
-        assert_eq!(app.notices[0].kind, status_ui::NotificationKind::Reminder);
+        assert_eq!(
+            app.notices[0].kind,
+            crate::notice::NotificationKind::Reminder
+        );
         assert_eq!(app.notices[0].post.as_deref(), Some(post.as_str()));
         app.saved_tick(now + 120);
         assert_eq!(app.notices.len(), 1);
@@ -50841,7 +50823,10 @@ mod tests {
         app.notices.clear();
         app.saved_tick(now + 30);
         assert_eq!(app.notices.len(), 1);
-        assert_eq!(app.notices[0].kind, status_ui::NotificationKind::Reminder);
+        assert_eq!(
+            app.notices[0].kind,
+            crate::notice::NotificationKind::Reminder
+        );
         app.saved_tick(now + 40);
         assert_eq!(app.notices.len(), 1);
     }
@@ -52273,7 +52258,10 @@ mod tests {
             Member::Agent(app.agents[0].key.clone())
         );
         assert_eq!(app.notices[0].text, "@claude-2 フォームを @user 確認を");
-        assert_eq!(app.notices[0].kind, status_ui::NotificationKind::Mention);
+        assert_eq!(
+            app.notices[0].kind,
+            crate::notice::NotificationKind::Mention
+        );
         assert!(app.attention);
         app.open_notice(0);
         assert_eq!(app.view(), View::Channel(0));
@@ -54412,7 +54400,7 @@ mod tests {
         assert!(app.push_notices.is_empty() && !app.attention);
         assert_eq!(
             app.notices[0].kind,
-            status_ui::NotificationKind::ScheduleMissed
+            crate::notice::NotificationKind::ScheduleMissed
         );
         assert_eq!(app.notices[0].root.as_deref(), Some(root.as_str()));
         // 添付が上限を超えるなら、何も失わないよう取り消さない。
@@ -57810,7 +57798,7 @@ mod tests {
         let [picked] = texts[..] else {
             panic!("選んだ字が届かない: {texts:?}");
         };
-        let shown = crate::markdown::shown_text(body);
+        let shown = crate::markdown_text::shown_text(body);
         let part = Part::find(&shown, picked).expect("描いた字と切り出す字が違う");
         let Cited::Part(cut) = crate::part::cited(body, false, Some(part)) else {
             panic!("切り出せない");
@@ -58217,7 +58205,7 @@ mod tests {
         app.agents[1].busy = true;
         let text = "丸めは **税率ごと** に行う。\n\nテストも足した。";
         let source = app.core.channels[0].post(Member::User, text.to_owned(), None, vec![]);
-        let part = Part::find(&crate::markdown::shown_text(text), "税率ごと に行う");
+        let part = Part::find(&crate::markdown_text::shown_text(text), "税率ごと に行う");
         assert!(part.is_some());
         let quote = PostQuote {
             post: source.clone(),
@@ -62802,7 +62790,7 @@ mod tests {
             .is_some()
         );
         assert_eq!(app.notices.len(), 1);
-        assert_eq!(app.notices[0].kind, status_ui::NotificationKind::Await);
+        assert_eq!(app.notices[0].kind, crate::notice::NotificationKind::Await);
         assert_eq!(
             app.notices[0].from,
             Member::Agent(app.agents[0].key.clone())

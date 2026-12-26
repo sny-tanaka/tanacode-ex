@@ -152,7 +152,7 @@ pub(crate) struct Note {
 }
 
 /// カードの履歴を画面に出す文。人の操作の記録は画面の言語に置き換えます。
-pub(crate) fn shown_note(author: &str, text: &str, l: &crate::app::L10n) -> String {
+pub(crate) fn shown_note(author: &str, text: &str, l: &crate::l10n::L10n) -> String {
     UserNote::ALL
         .into_iter()
         .find(|note| {

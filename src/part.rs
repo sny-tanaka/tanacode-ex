@@ -1,7 +1,7 @@
 //! 一部だけの引用で選んだ所。字の写しは持たず、元の文の中の場所と指紋（[`Part`]）だけを
 //! 持ち、出すとき・エージェントに渡すときに、今の元の文から切り出します。
 //!
-//! - 場所は「画面に出る字」（`markdown::shown_text`。`**` などの印を外した物）から空白を除いた並びの中で数えます。選んだ字は
+//! - 場所は「画面に出る字」（`crate::markdown_text::shown_text`。`**` などの印を外した物）から空白を除いた並びの中で数えます。選んだ字は
 //!   egui から届き、部品の間の空白と改行は egui が足した物なので、空白は比べません。
 //! - 元の文を直して場所がずれたら、同じ長さの所を指紋で探し直します。見つからなければ、引用した所はもう無い（[`Cited::Lost`]）。
 //!   前の字は、どこにも持っていないので出せません。
@@ -159,7 +159,7 @@ pub(crate) fn shown(text: &str, plain: bool) -> String {
     if plain {
         text.to_owned()
     } else {
-        crate::markdown::shown_text(text)
+        crate::markdown_text::shown_text(text)
     }
 }
 

@@ -560,8 +560,8 @@ enum Mark {
 }
 
 /// CDP の色（`Overlay.highlightRect` の RGBA。a は 0〜1）。
-fn cdp_color(color: eframe::egui::Color32, alpha: f64) -> Value {
-    json!({ "r": color.r(), "g": color.g(), "b": color.b(), "a": alpha })
+fn cdp_color([r, g, b]: [u8; 3], alpha: f64) -> Value {
+    json!({ "r": r, "g": g, "b": b, "a": alpha })
 }
 
 /// 印を描く `Overlay.highlightRect` の中身（ページの DOM には何も足さない、ブラウザの重ね描き）。色はエージェントが
@@ -576,8 +576,8 @@ fn highlight_params(rect: BoxRect, mark: Mark) -> Value {
         "y": rect.y.round() as i64,
         "width": rect.width.round().max(1.0) as i64,
         "height": rect.height.round().max(1.0) as i64,
-        "color": cdp_color(crate::theme::AGENT, fill),
-        "outlineColor": cdp_color(crate::theme::AGENT, 1.0),
+        "color": cdp_color(crate::theme::AGENT_RGB, fill),
+        "outlineColor": cdp_color(crate::theme::AGENT_RGB, 1.0),
     })
 }
 
@@ -1141,7 +1141,7 @@ struct View {
     /// 出しているタブの控え（ツールバーの「エラー N 件」の印に使う）。
     log: Option<Arc<std::sync::Mutex<TabLog>>>,
     /// 画面の描き直しを頼む先（ブラウザのタブを描いたときに控える。「操作中」の帯の出し入れに使う）。
-    repaint: Option<eframe::egui::Context>,
+    repaint: Option<crate::wake::Repaint>,
     /// 人がツールバーの「要素を選ぶ」で、出しているタブの要素を選んでいる途中なら、その回の番号。
     pick: Option<u64>,
     /// 「要素を選ぶ」を押すごとに増やす番号（前の回の返事を見分ける）。
@@ -1219,7 +1219,7 @@ async fn follow_url(
     session: String,
     generation: u64,
     view: Arc<std::sync::Mutex<View>>,
-    repaint: Option<eframe::egui::Context>,
+    repaint: Option<crate::wake::Repaint>,
 ) {
     let mut events = cdp.events();
     if let Ok((_, url)) = page_info(&cdp, &session).await {
@@ -1627,7 +1627,7 @@ impl BrowserTool {
 struct ActivityGuard {
     activity: Arc<std::sync::Mutex<HashMap<String, Activity>>>,
     owner: String,
-    repaint: Option<eframe::egui::Context>,
+    repaint: Option<crate::wake::Repaint>,
 }
 
 impl Drop for ActivityGuard {
@@ -2727,7 +2727,7 @@ impl Browsers {
         rt: &tokio::runtime::Handle,
         agent: &str,
         index: Option<usize>,
-        repaint: Option<eframe::egui::Context>,
+        repaint: Option<crate::wake::Repaint>,
     ) -> bool {
         if let Some(ctx) = &repaint {
             lock(&self.view).repaint.get_or_insert_with(|| ctx.clone());

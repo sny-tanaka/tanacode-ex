@@ -186,7 +186,7 @@ struct Inner {
     list: Vec<Terminal>,
     next: usize,
     /// 出力が来たら描き直してもらう画面。
-    repaint: Option<eframe::egui::Context>,
+    repaint: Option<crate::wake::Repaint>,
 }
 
 impl Terminals {
@@ -196,7 +196,7 @@ impl Terminals {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    pub(crate) fn set_repaint(&self, context: eframe::egui::Context) {
+    pub(crate) fn set_repaint(&self, context: crate::wake::Repaint) {
         self.lock().repaint = Some(context);
     }
 

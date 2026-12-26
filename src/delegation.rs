@@ -31,6 +31,17 @@ pub(crate) enum Route {
     AskHuman(Irreversible),
 }
 
+impl Route {
+    /// 「このセッションで許可」とスキルの `allowed-tools` では通さず、毎回確認する物か。取り消せない操作と、
+    /// 引数の名前から公開や反映かもしれないスクリプト。
+    pub(crate) fn always_asks(self) -> bool {
+        matches!(
+            self,
+            Self::AskHuman(_) | Self::AskMaster(Risk::Command(CommandRisk::ScriptArgument))
+        )
+    }
+}
+
 /// 明らかに安全な物の種類。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SafeKind {

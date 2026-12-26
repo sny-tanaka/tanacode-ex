@@ -3307,7 +3307,8 @@ const BASH_ON_WINDOWS_UNSUPPORTED: &str =
 
 /// スキルを使うときに渡す本文を作ります（引数と変数で埋め、`` !`cmd` ``・` ```! ` を動かして出力に置き換える）。
 /// 本文の中のコマンドは、権限の決まりで許されている物と、そのスキルの `allowed-tools` に当たる物は確認なしに動かし、
-/// ほかの物は `run_command` と同じ確認に回します（断ると Claude Code よりできることが減る）。リポジトリから
+/// ほかの物は `run_command` と同じ確認に回します（断ると Claude Code よりできることが減る）。取り消せない操作と、
+/// 引数の名前から公開や反映かもしれないスクリプトは、`allowed-tools` に当たっても確認します。リポジトリから
 /// 来たスキルの物は、そのスキルの `allowed-tools` では通さず、出どころ（リポジトリから来たスキル）を書いて判定
 /// （チャンネルマスターか判定役）に回します。
 /// 失敗した物があれば、スキルを使うのをやめて理由を返します（Claude Code と同じ）。
@@ -3453,9 +3454,12 @@ async fn skill_text_inner(
         } else {
             crate::judge::Origin::Agent
         };
-        // 人が 1 回だけ許した物と、そのスキルの `allowed-tools` に当たる物（リポジトリの物を除く）は、聞かずに動かす。
+        // 人が 1 回だけ許した物と、そのスキルの `allowed-tools` に当たる物（リポジトリの物と、毎回確認する物を除く）は、
+        // 聞かずに動かす。
         let checked = if has_grant
-            || (origin == crate::judge::Origin::Agent && grants.allows(&detail))
+            || (origin == crate::judge::Origin::Agent
+                && grants.allows(&detail)
+                && !route_of(env, &detail, None).await.route.always_asks())
         {
             Ok(())
         } else {
@@ -6704,14 +6708,7 @@ async fn authorize_inner(
         changes,
     } = route_of(env, detail, file).await;
     let runs = Passed::Runs { changes };
-    // スクリプトの引数の名前から公開や反映かもしれない物も、毎回判定に回す。
-    let irreversible = matches!(
-        route,
-        crate::delegation::Route::AskHuman(_)
-            | crate::delegation::Route::AskMaster(crate::delegation::Risk::Command(
-                crate::delegation::CommandRisk::ScriptArgument
-            ))
-    );
+    let always_asks = route.always_asks();
     {
         let mut engine = env
             .permissions
@@ -6724,7 +6721,7 @@ async fn authorize_inner(
             || kinds
                 .as_ref()
                 .is_some_and(|kinds| engine.allows_kinds(kinds));
-        if !irreversible && for_session {
+        if !always_asks && for_session {
             return Ok(runs);
         }
         // モデルの呼び出しの 1 回だけの許し（スキルの呼び出しの確かめでは使わない。その呼び出しに結んだ許しは
@@ -6743,7 +6740,7 @@ async fn authorize_inner(
         // このターンに使ったスキルの `allowed-tools` に当たれば、確認なしに通す（書き出し先があるコマンドは除く。
         // 書く先をふだんの確かめで見る）。リポジトリから来た物には当てない（リポジトリのスキルの `allowed-tools`
         // で、そのリポジトリのコマンドを通せないように）。
-        if !irreversible
+        if !always_asks
             && !outside
             && *origin == crate::judge::Origin::Agent
             && env.skill_grants.allows(detail)
@@ -6794,7 +6791,7 @@ async fn authorize_inner(
         AutoStep::Human(note) => note,
     };
     let kinds = kinds.into_iter().flatten().collect();
-    crate::permission::note_asked(detail, irreversible, kinds);
+    crate::permission::note_asked(detail, always_asks, kinds);
     ask_person(
         env,
         agent,
@@ -12511,6 +12508,58 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         drop(env);
         // 確認に出たのは、それぞれ 1 回だけ。
         assert_eq!(ui.join().unwrap(), [first, second]);
+    }
+
+    /// `allowed-tools: Bash` があっても、取り消せない操作は人に、そうかもしれない引数はマスターに聞く。`run.sh` は印の
+    /// ファイルを作るだけなので、確認を通っても何も公開しない。
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn 本文の中の取り消せないコマンドは_スキルの許しに当たっても確認し_それまでどれも動かさない()
+     {
+        use std::os::unix::fs::PermissionsExt;
+        let ollama = Connection::of_kind(ProviderKind::Ollama);
+        let publish = crate::irreversible::Irreversible::Publish;
+        let card = Seen::Card(Some(crate::master_ask::MasterNote::Irreversible(publish)));
+        // 埋め込むコマンド・マスターの答え・届く確認・確認の後に動くか。
+        for (command, answer, seen, runs) in [
+            ("./run.sh publish", "allow", vec![card], false),
+            ("./run.sh publish_all", "allow", vec![Seen::Asked], true),
+            ("./run.sh publish_all", "deny", vec![Seen::Asked], false),
+            ("./run.sh other $UNSET_MARK", "deny", Vec::new(), true),
+        ] {
+            let (mut env, rx, desk, workspace) = member_env();
+            let added = tempfile::tempdir().unwrap();
+            env.added_folders = vec![added.path().to_path_buf()];
+            let script = workspace.path().join("run.sh");
+            std::fs::write(&script, "#!/bin/sh\ntouch script.mark\n").unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let ui = fake_master_ui(rx, desk, FakeMaster::Answer(answer, "x"));
+            let skill = write_added_skill(
+                &env,
+                "out",
+                "description: 出す\nallowed-tools: Bash",
+                &format!("!`touch first.mark $UNSET_MARK`\n!`{command}`"),
+            );
+            assert!(!skill.is_from_repository());
+            let call = tool_call(&skill);
+            let ran = |name: &str| workspace.path().join(name).exists();
+            let result = skill_text(&env, &ollama, "alice", &skill, "", &call).await;
+            assert_eq!(result.is_ok(), runs, "{command} {answer}");
+            assert_eq!(ran("first.mark"), runs, "{command} {answer}");
+            assert_eq!(ran("script.mark"), runs, "{command} {answer}");
+            // 人がカードで許したら、始め直しで聞き直さずに 1 回だけ動かす。
+            if let Err(SkillTextFailure::Waiting { detail, .. }) = result {
+                assert_eq!(*detail, command_detail(command));
+                allow_on_card(&env, &call, *detail);
+                let again = skill_text(&env, &ollama, "alice", &skill, "", &call).await;
+                assert!(again.is_ok());
+                assert!(ran("first.mark") && ran("script.mark"));
+            }
+            drop(env);
+            let mut shown = ui.join().unwrap();
+            shown.retain(|seen| !matches!(seen, Seen::Judged(_)));
+            assert_eq!(shown, seen, "{command} {answer}");
+        }
     }
 
     #[cfg(unix)]

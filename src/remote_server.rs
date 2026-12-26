@@ -1426,7 +1426,7 @@ async fn ws_upgrade(
             json!({ "error": "too many clients" }),
         );
     }
-    let guard = ClientGuard(clients);
+    let guard = ClientGuard(shared.clone());
     // つながった数が増えたので、画面を起こして一覧と会話を作らせる（画面は見回りで待たない）。
     repaint(&shared);
     upgrade
@@ -1457,7 +1457,7 @@ static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
 /// 接続が見ている会話の控え。接続が終わったら消す。
 struct ViewingGuard {
     viewing: crate::remote_app::Viewing,
-    commands: std::sync::mpsc::Sender<Command>,
+    commands: crate::remote_app::Commands,
     connection: u64,
     heard: Heard,
 }
@@ -1749,11 +1749,16 @@ fn quiet(viewing: &ViewingGuard, pulse: &Pulse, moved: std::time::Instant) -> Du
 }
 
 /// つないでいる数を、接続が終わったら戻す。
-struct ClientGuard(Arc<std::sync::atomic::AtomicUsize>);
+struct ClientGuard(Arc<Shared>);
 
 impl Drop for ClientGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        let link = &self.0.link;
+        if link.clients.fetch_sub(1, Ordering::SeqCst) == 1 {
+            link.stall.disconnected();
+            // 先に作っておいた一覧を捨てさせる。
+            repaint(&self.0);
+        }
     }
 }
 
@@ -1768,8 +1773,8 @@ async fn close(socket: &mut WebSocket, code: u16) {
 
 /// 次に扱う伝文。
 enum Incoming {
-    /// 開いた場所が写しに入るのを待つ間に受け取っておいた物。
-    Held(Value),
+    /// 開いた場所が写しに入るのを待つ間に受け取っておいた物と、届いた時刻。
+    Held(Value, std::time::Instant),
     /// 今届いた物。
     Received(Option<Result<Message, axum::Error>>),
 }
@@ -1777,11 +1782,11 @@ enum Incoming {
 /// 取っておいた伝文 `held` があれば先に返し、無ければ届くのを待つ。`place_missing` の間は `held` を扱わない。
 async fn next_message(
     socket: &mut WebSocket,
-    held: &mut std::collections::VecDeque<Value>,
+    held: &mut std::collections::VecDeque<(Value, std::time::Instant)>,
     place_missing: bool,
 ) -> Incoming {
-    if !place_missing && let Some(message) = held.pop_front() {
-        return Incoming::Held(message);
+    if !place_missing && let Some((message, at)) = held.pop_front() {
+        return Incoming::Held(message, at);
     }
     Incoming::Received(socket.recv().await)
 }
@@ -1826,6 +1831,9 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String,
     };
     let mut snapshot = shared.link.snapshot.clone();
     let mut opened: Option<String> = None;
+    // スマホが頼んだ件数と、開いてから中身を送り始めるまでの計測（種類と、開いた伝文が届いた時刻）
+    let mut opened_depth = 0;
+    let mut opening: Option<(crate::stall::Wait, std::time::Instant)> = None;
     let mut sent_list: Option<Arc<str>> = None;
     // 送った自分のアイコン（画像なので、前に出たときにも送り直さず、変わったときだけ送る。画面は接続の間、持ち続ける）
     let mut sent_icon: Arc<str> = Arc::default();
@@ -2021,10 +2029,9 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String,
         }
         // Mac がまだ作っていない会話（読んでいない・前に出たばかりで作られていない）は、作られるまで待つ（null を出すと、
         // スマホが無い会話として閉じるため）
-        if let Some(key) = opened
-            .as_ref()
-            .filter(|key| visible && !current.waits_for(key))
-        {
+        if let Some(key) = opened.as_ref().filter(|key| {
+            visible && !current.waits_for(key) && !current.is_short(key, opened_depth)
+        }) {
             // ずれの備えの番号が進んだら、差分でなく全部を送り直す
             if current.resync != resync {
                 resync = current.resync;
@@ -2039,6 +2046,9 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String,
                 patches,
                 &mut conversation_seq,
             ) {
+                if let Some((wait, since)) = opening.take() {
+                    shared.link.stall.record(wait, since.elapsed());
+                }
                 if !wire.send(message).await {
                     return;
                 }
@@ -2265,9 +2275,10 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String,
                 if !shared.auth.lock().session_alive(&session_id) {
                     return close(&mut wire.socket, 4401).await;
                 }
-                let message = match incoming {
-                    Incoming::Held(message) => message,
+                let (message, heard_at) = match incoming {
+                    Incoming::Held(message, at) => (message, at),
                     Incoming::Received(message) => {
+                        let heard_at = std::time::Instant::now();
                         wire.viewing.answered();
                         let message = match message {
                             Some(Ok(message)) => message,
@@ -2319,10 +2330,10 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String,
                             continue;
                         }
                         if place_missing {
-                            held.push_back(message);
+                            held.push_back((message, heard_at));
                             continue;
                         }
-                        message
+                        (message, heard_at)
                     }
                 };
                 if message["type"] == "call" {
@@ -2507,11 +2518,17 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String,
                     if opened != before {
                         sent_conversation = None;
                         place_deadline = tokio::time::Instant::now() + PLACE_WAIT;
+                        opening = opened
+                            .as_deref()
+                            .filter(|_| visible)
+                            .and_then(crate::remote_app::open_wait)
+                            .map(|wait| (wait, heard_at));
                     }
                     let agent = opened.clone();
                     let depth = message["depth"].as_u64().unwrap_or_default().min(crate::remote_app::MAX_POSTS as u64) as usize;
                     // 以前のバージョンの画面は `panel` を送らない（会話を見ているとみなす）
                     let panel = message["panel"] == true;
+                    opened_depth = depth;
                     wire.viewing.update(|seen| {
                         seen.agent = agent;
                         seen.depth = depth;
@@ -2529,6 +2546,8 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String,
                     wire.viewing.update(|seen| seen.visible = shown);
                     // 裏に回ったら、映すのもやめる（tanacode と同じ。前に出たらスマホが映し直す）
                     if !shown {
+                        // 前に出るまで送らないので、待ち時間に数えない
+                        opening = None;
                         mirror_turn += 1;
                         mirroring.clear();
                     }
@@ -3154,6 +3173,7 @@ fn text<'a>(body: &'a Value, key: &str) -> &'a str {
 
 fn repaint(shared: &Shared) {
     if let Some(ctx) = &shared.repaint {
+        shared.link.stall.asked();
         ctx.request_repaint();
     }
 }
@@ -5813,6 +5833,57 @@ mod tests {
         seen.retain(|kind| kind != "reply" && kind != "a1");
         assert_eq!(seen, ["alive", "a2"]);
         assert_eq!(app.link().viewing.devices_on("a2").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn 先に作った一覧は_画面が動かなくても届き_作り直すと新しくなる() {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message as Ws;
+        let (app, mut stream) = opened_with(Pulse::default()).await;
+        let keys = crate::remote_app::LISTS.map(|place| place.key());
+        let snapshot = |made: &str, depth: usize| Snapshot {
+            places: keys.iter().cloned().collect(),
+            list_depths: keys.iter().map(|key| (key.clone(), depth)).collect(),
+            conversations: keys
+                .iter()
+                .map(|key| {
+                    let text = json!({ "key": key, "made": made, "items": [] }).to_string();
+                    let list = crate::remote_app::Conversation::parse(&text);
+                    (key.clone(), Arc::new(list))
+                })
+                .collect(),
+            ..Default::default()
+        };
+        async fn list(stream: &mut WsStream) -> Value {
+            loop {
+                let message = next_text(stream).await.unwrap();
+                let kind = message["type"].as_str().unwrap_or_default();
+                if kind.starts_with("conversation") && message["agent"] != "a1" {
+                    return message;
+                }
+            }
+        }
+        let open = |key: &str, depth: usize| {
+            Ws::text(json!({ "type": "open", "agent": key, "depth": depth }).to_string())
+        };
+        app.publish(snapshot("before", crate::remote_app::FIRST_POSTS));
+        for key in &keys {
+            stream.send(open(key, 0)).await.unwrap();
+            let message = list(&mut stream).await;
+            assert_eq!(
+                (&message["agent"], &message["data"]["made"]),
+                (&json!(key), &json!("before"))
+            );
+        }
+        app.publish(snapshot("after", crate::remote_app::FIRST_POSTS));
+        let message = list(&mut stream).await;
+        assert!(message.to_string().contains("after"), "{message}");
+        // 先に作った件数より多く頼まれたら、足りる物ができるまで待つ。
+        stream.send(open(&keys[0], 200)).await.unwrap();
+        let early = tokio::time::timeout(Duration::from_millis(300), list(&mut stream)).await;
+        assert!(early.is_err(), "足りない件数で届いた: {early:?}");
+        app.publish(snapshot("deep", 200));
+        assert_eq!(list(&mut stream).await["data"]["made"], "deep");
     }
 
     #[tokio::test]

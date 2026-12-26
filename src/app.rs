@@ -4016,7 +4016,13 @@ impl TanacodeApp {
             remote_server: None,
             push_sender: None,
             remote_form: RemoteForm::default(),
-            remote_app: crate::remote_app::AppSide::new(terminals.clone(), browsers.clone()),
+            remote_app: {
+                let side = crate::remote_app::AppSide::new(terminals.clone(), browsers.clone());
+                if let Some(dir) = data_dir.as_deref() {
+                    side.stall().save_to(crate::stall::path_in(dir));
+                }
+                side
+            },
             phone: phone_channels::PhoneChannels::default(),
             phone_talk: phone_talk::PhoneTalk::default(),
             phone_tools: phone_tools::PhoneTools::default(),
@@ -10892,14 +10898,16 @@ impl TanacodeApp {
             let Some(index) = self.channel_index(&channel) else {
                 continue;
             };
-            let forgets = self.channels[index].archive.forgets();
-            self.window.send(crate::post_window::Job::Prefetch(
-                crate::post_window::PrefetchJob {
-                    channel,
-                    ids,
-                    forgets,
-                },
-            ));
+            let mut job = crate::post_window::PrefetchJob {
+                channel,
+                ids,
+                forgets: self.channels[index].archive.forgets(),
+            };
+            // 頼んだあとに一部をほかの所で読むと ID の並びが変わるので、頼みごとではなく ID ごとに重なりを除く。
+            self.window.drop_requested(&mut job);
+            if !job.ids.is_empty() {
+                self.window.send(crate::post_window::Job::Prefetch(job));
+            }
         }
     }
 
@@ -26928,13 +26936,20 @@ impl TanacodeApp {
     /// スマホの画面からの頼みを受け、つながっている間は一覧と会話を出します。
     fn sync_remote_app(&mut self, now: f64) {
         self.pump_phone_diagrams(now);
-        for command in self.remote_app.take_commands() {
+        for (sent, command) in self.remote_app.take_timed_commands() {
             self.apply_remote_command(command, now);
+            self.remote_app
+                .stall()
+                .record(crate::stall::Wait::Command, sent.elapsed());
             self.remote_published = f64::NEG_INFINITY;
         }
         // スマホの画面で答えた質問と確認も、すぐ届ける。
         self.deliver_answers(now);
         if !self.remote_app.watched() {
+            if self.forget_phone_lists() {
+                self.remote_app.forget_lists();
+                self.remote_published = f64::NEG_INFINITY;
+            }
             return;
         }
         // アーカイブしたチャンネルの数は、数えていなければここで数えておく（`remote_snapshot` が一覧に入れる）。
@@ -26977,6 +26992,7 @@ impl TanacodeApp {
             self.remote_resync += 1;
             self.remote_resynced_at = now;
         }
+        let started = std::time::Instant::now();
         self.refresh_schedule_cache();
         self.prepare_phone_places(now);
         self.prepare_phone_talk(now);
@@ -26987,6 +27003,9 @@ impl TanacodeApp {
             }
         }
         let snapshot = self.remote_snapshot();
+        self.remote_app
+            .stall()
+            .record(crate::stall::Wait::Snapshot, started.elapsed());
         self.remote_app.publish(snapshot);
     }
 
@@ -27251,8 +27270,14 @@ impl TanacodeApp {
         // チャンネルなどの場所も、スマホが開いている物だけ作る。無い場所は、見たこと（`places`）だけを残す。
         let mut places = std::collections::HashSet::new();
         let mut place_workspaces = Vec::new();
+        let mut list_depths = HashMap::new();
+        for (key, list, depth) in self.phone_lists() {
+            conversations.insert(key.clone(), list);
+            places.insert(key.clone());
+            list_depths.insert(key, depth);
+        }
         for place in self.remote_app.opened_places() {
-            if self.phone_preparing(&place) {
+            if ra::LISTS.contains(&place) || self.phone_preparing(&place) {
                 continue;
             }
             let key = place.key();
@@ -27324,6 +27349,7 @@ impl TanacodeApp {
             user_icon: self.remote_user_icon(),
             faces: self.phone_faces(&self.phone_authors()),
             places,
+            list_depths,
             list: std::sync::Arc::from(list),
             conversations,
             resync: self.remote_resync,
@@ -32680,6 +32706,7 @@ impl eframe::App for TanacodeApp {
     }
 
     fn on_exit(&mut self) {
+        let recorded = self.remote_app.stall().finish();
         self.save_profile_on_exit();
         // 裏で片付けている worktree を、上限つきで待つ（半端に消えたフォルダを残さない）。
         // 閉じる前に画面で待った（`quit_after_cleanup`）ときは、もう待たない（上限を 2 度待たない）。
@@ -32706,6 +32733,8 @@ impl eframe::App for TanacodeApp {
         // 動いている CLI（と、それが起動したコマンド）・MCP サーバー・裏のコマンドと monitor（孫まで）を、閉じたあとに
         // 残さないよう止める。どれも見張りに入っているので、ここでまとめて 1 回（最大 `TERM_GRACE`）待って止める。
         tools::stop_all_groups();
+        // ここまでに書き終えていなければ、少しだけ待つ。
+        let _ = recorded.recv_timeout(std::time::Duration::from_millis(200));
         #[cfg(target_os = "macos")]
         crate::cef_host::quit();
     }
@@ -32749,6 +32778,7 @@ impl TanacodeApp {
                 viewport.close_requested(),
             )
         });
+        let _span = self.remote_app.stall().advance(hidden);
         let now = self.clock.advance(frame);
         // 見えなくなったことは、届いた物を通知や既読に反映する前に伝える。戻ったことは下の `focus_changed` で伝える。
         if !focused {
@@ -32858,6 +32888,7 @@ impl TanacodeApp {
 
     /// 表示中のフレームを描きます。`advance` のあとに呼ばれます。
     fn show(&mut self, ui: &mut Ui) {
+        let _span = self.remote_app.stall().show();
         self.open_dropped_files(ui.ctx());
         self.draw(ui);
         // 描いている間に読めなかった物の分。
@@ -70960,6 +70991,152 @@ mod tests {
         .clear();
         assert_eq!(app.remote_published, f64::NEG_INFINITY);
         assert_eq!(app.schedule_checked, 0);
+    }
+
+    #[test]
+    fn スマホがつながると_開く前から_3_つの一覧を作り_切れたら捨てる() {
+        use crate::remote_app::LISTS;
+        let dir = workspace();
+        let mut app = empty_app(false, dir.path());
+        app.invite_new_agent(0, None, None);
+        let agent = Member::Agent(app.agents[1].key.clone());
+        let user = Member::User;
+        let (root, _) = app.publish(0, user.clone(), "調べて".to_owned(), None, 0.0);
+        let channel = app.channels[0].id.clone();
+        app.channels[0].post(
+            agent,
+            "@user 返信".to_owned(),
+            Some(root.clone()),
+            vec![user],
+        );
+        app.saved.save(&root, &channel, 1);
+        let has = |app: &TanacodeApp| {
+            let snapshot = published(app);
+            LISTS.map(|place| !snapshot.waits_for(&place.key()))
+        };
+        app.sync_remote_app(10.0);
+        assert_eq!(has(&app), [false; 3]);
+
+        let unread = app.phone_unread();
+        assert_eq!(unread["mentions"], 1);
+        let clients = app.remote_app.link().clients;
+        clients.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        app.sync_remote_app(10.0);
+        assert_eq!(has(&app), [true; 3]);
+        for place in LISTS {
+            let items = remote_conversation_json(&app, &place.key())["items"].clone();
+            assert_eq!(items.as_array().unwrap().len(), 1, "{place:?}");
+        }
+        // 作っただけでは、読んだことにしない。
+        assert_eq!(app.phone_unread(), unread);
+
+        // 開いていない間は、間隔が過ぎるまで前の物を使い回す。
+        let title = |app: &TanacodeApp| {
+            remote_conversation_json(app, "view:threads")["items"][0]["title"].clone()
+        };
+        let kept = published(&app).conversations["view:threads"].clone();
+        app.thread_names
+            .set(&channel, &root, Some("名前を付けた".to_owned()));
+        app.sync_remote_app(11.0);
+        assert!(Arc::ptr_eq(
+            &kept,
+            &published(&app).conversations["view:threads"]
+        ));
+        assert_ne!(title(&app), "名前を付けた");
+        // 開くと、間隔を待たずに作り直す。
+        app.remote_app.link().viewing.update(1, |seen| {
+            seen.agent = Some("view:threads".to_owned());
+        });
+        app.sync_remote_app(11.1);
+        assert_eq!(title(&app), "名前を付けた");
+        app.remote_app.link().viewing.remove(1);
+        // 開いていなくても、間隔が過ぎれば作り直す。
+        app.saved.remove(&root);
+        app.sync_remote_app(12.0);
+        let later = |app: &TanacodeApp| {
+            let list = remote_conversation_json(app, "view:later");
+            list["items"].as_array().unwrap().len()
+        };
+        assert_eq!(later(&app), 1);
+        app.sync_remote_app(1_000.0);
+        assert_eq!(later(&app), 0);
+
+        clients.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        app.sync_remote_app(1_001.0);
+        assert_eq!(has(&app), [false; 3]);
+        assert!(published(&app).list_depths.is_empty());
+    }
+
+    #[test]
+    fn 受信箱を先に作っても_同じ本文を重ねて読まない() {
+        let dir = workspace();
+        let data = tempfile::tempdir().unwrap();
+        let mut app = store_with_mixed(dir.path(), data.path(), 900);
+        shrink_app(&mut app, 800);
+        let clients = app.remote_app.link().clients;
+        clients.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let loading = |app: &TanacodeApp| {
+            let text = app.l.t("posts_loading");
+            let list = remote_conversation_json(app, "view:inbox");
+            let items = list["items"].as_array().unwrap().clone();
+            assert!(!items.is_empty());
+            items.iter().filter(|item| item["text"] == text).count()
+        };
+        app.sync_remote_app(10.0);
+        assert!(app.window.prefetching());
+        let before = loading(&app);
+        // 答えを受け取る前に作り直しても、頼みは 1 つのまま。
+        app.make_phone_list(crate::remote_app::PhonePlace::Inbox, 11.0);
+        let answers = app.window.finished();
+        let read = |done: &&crate::post_window::Done| {
+            matches!(done, crate::post_window::Done::Prefetch(..))
+        };
+        assert_eq!(answers.iter().filter(read).count(), 1);
+        assert!(!app.window.prefetching());
+        // 上では答えを捨てたので、もう一度読んで受け取る。
+        app.make_phone_list(crate::remote_app::PhonePlace::Inbox, 12.0);
+        app.finish_window_jobs();
+        app.sync_remote_app(1_000.0);
+        assert!(loading(&app) <= before);
+        assert!(!app.window.prefetching());
+        assert!(crate::inbox::far_wanted(&app.channels).is_empty());
+    }
+
+    #[test]
+    fn 待ち時間の記録に_投稿や名前やパスや_id_を入れない() {
+        const MARK: &str = "himitsu-mark";
+        let outer = tempfile::tempdir().unwrap();
+        let dir = outer.path().join(MARK);
+        std::fs::create_dir(&dir).unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let mut app = open_store(&dir, data.path());
+        app.invite_new_agent(0, None, None);
+        for agent in &mut app.agents {
+            agent.name = format!("{MARK}-agent");
+        }
+        app.channels[0].name = format!("{MARK}-channel");
+        let channel = app.channels[0].id.clone();
+        app.publish(0, Member::User, format!("{MARK} 本文"), None, 0.0);
+        phone_opens(&app, &format!("search:{MARK}"));
+        let link = app.remote_app.link();
+        link.commands
+            .send(crate::remote_app::Command::FilesChanged {
+                agent: format!("channel:{channel}"),
+                change: crate::remote_contents::Change::Wrote(dir.join(MARK)),
+            })
+            .unwrap();
+        link.stall.asked();
+        hidden_logic(&mut app, false);
+        link.stall.finish().recv().unwrap();
+        let text = std::fs::read_to_string(crate::stall::path_in(data.path())).unwrap();
+        for id in ["loop_wait", "command", "advance", "snapshot", "lists"] {
+            assert!(text.contains(id), "{id}: {text}");
+        }
+        assert!(!text.contains(MARK), "{text}");
+        assert!(!text.contains(&channel), "{text}");
+        for agent in &app.agents {
+            assert!(!text.contains(&agent.key), "{text}");
+        }
     }
 
     #[test]

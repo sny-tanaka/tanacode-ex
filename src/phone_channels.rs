@@ -22,18 +22,38 @@ use serde_json::{Value, json};
 /// 窓を広げる読みを、同じ所でもう一度頼むまでの間（秒。読めなかったときに、描くたびに頼み直さない）。
 const WIDEN_RETRY_SECS: f64 = 30.0;
 
+/// スマホが開いていない一覧を作り直す、いちばん短い間隔（秒）。
+const LIST_EVERY: f64 = 5.0;
+/// 開いていない一覧を作り直す間隔を、3 つの一覧にかかった時間のこの倍より短くしない（画面のスレッドを使う割合を
+/// 1% 以下に抑える）。
+const LIST_COST_RATIO: f64 = 100.0;
+
 /// スマホに出す物のうち、フレームをまたいで覚えておく物。
 #[derive(Default)]
 pub(super) struct PhoneChannels {
     /// スレッドの一覧の並び（Mac の一覧の並びとは別に持つ。Mac の一覧は、並びが動いたかで見ている所を合わせるため）。
     threads: crate::thread_list::ThreadList,
-    /// 自分に向いた物の一覧（開いている間だけ、出す前に集める）。
+    /// 自分に向いた物の一覧（受信箱を作る間だけ入れる）。
     inbox: Vec<crate::inbox::Item>,
+    /// 作ってある受信箱に出した投稿を書いた人の鍵。
+    inbox_authors: std::collections::BTreeSet<String>,
+    /// 作っておいた一覧（`remote_app::LISTS`）。スマホの接続中だけ持つ。
+    lists: HashMap<PhonePlace, KeptList>,
     /// 投稿を探した結果（開いている語ごと）。
     pub(super) searches: HashMap<SearchFor, crate::post_search::PostSearch>,
     /// 窓を広げる読みを頼んだチャンネル（頼んだときの窓の頭と、時刻）。
     widening: HashMap<String, (usize, f64)>,
     faces: std::cell::RefCell<Faces>,
+}
+
+/// 作っておいた一覧。
+struct KeptList {
+    shown: Arc<Conversation>,
+    /// 作った件数の上限。全部が入っていれば `usize::MAX`。
+    depth: usize,
+    /// 作った時刻（画面の時刻）と、かかった時間（どちらも秒）。
+    at: f64,
+    cost: f64,
 }
 
 /// 顔とスタンプの絵の覚え。
@@ -49,20 +69,7 @@ impl TanacodeApp {
     /// スマホが開いている場所を出す用意: スレッドの並びと受信箱を集め、上へ送って足りなくなった投稿を読み足す。
     pub(super) fn prepare_phone_places(&mut self, now: f64) {
         let places = self.remote_app.opened_places();
-        if places.contains(&PhonePlace::Threads) {
-            self.phone.threads.refresh(&self.channels);
-        }
-        self.phone.inbox = if places.contains(&PhonePlace::Inbox) {
-            let collected = crate::inbox::collect_all(
-                &self.channels,
-                &|key: &str| self.agent_live(key),
-                self.agent_awaits(),
-            );
-            self.send_inbox_bodies(collected.wanted);
-            collected.items
-        } else {
-            Vec::new()
-        };
+        self.prepare_phone_lists(&places, now);
         self.search_for_phone(&places);
         for place in &places {
             let PhonePlace::Channel(id) = place else {
@@ -82,6 +89,84 @@ impl TanacodeApp {
             self.phone.widening.insert(id.clone(), (first, now));
             self.widen_for_spacer(index);
         }
+    }
+
+    /// 一覧を作っておく。開いている物は毎回、開いていない物は間隔をあけて作り直す。作り直すための再描画は頼まない
+    /// （スマホが開くと画面が起きて、必ずここで作り直す）。
+    fn prepare_phone_lists(&mut self, places: &[PhonePlace], now: f64) {
+        let started = std::time::Instant::now();
+        let cost: f64 = self.phone.lists.values().map(|list| list.cost).sum();
+        let every = LIST_EVERY.max(cost * LIST_COST_RATIO);
+        let mut made = false;
+        for place in ra::LISTS {
+            let kept = self.phone.lists.get(&place);
+            if places.contains(&place) || kept.is_none_or(|list| now - list.at >= every) {
+                self.make_phone_list(place, now);
+                made = true;
+            }
+        }
+        if made {
+            self.remote_app
+                .stall()
+                .record(crate::stall::Wait::Lists, started.elapsed());
+        }
+    }
+
+    /// 一覧を 1 つ作り直す。
+    pub(super) fn make_phone_list(&mut self, place: PhonePlace, now: f64) {
+        let started = std::time::Instant::now();
+        let depth = self.remote_app.depth(&place.key());
+        let total = match place {
+            PhonePlace::Threads => {
+                self.phone.threads.refresh(&self.channels);
+                self.phone.threads.rows().len()
+            }
+            PhonePlace::Inbox => {
+                let collected = crate::inbox::collect_all(
+                    &self.channels,
+                    &|key: &str| self.agent_live(key),
+                    self.agent_awaits(),
+                );
+                self.send_inbox_bodies(collected.wanted);
+                self.phone.inbox = collected.items;
+                self.phone.inbox_authors = self
+                    .phone
+                    .inbox
+                    .iter()
+                    .take(depth)
+                    .map(|item| member_key(&item.from).to_owned())
+                    .collect();
+                self.phone.inbox.len()
+            }
+            _ => self.saved.all().len(),
+        };
+        let shown = self.phone_place(&place);
+        self.phone.inbox = Vec::new();
+        if let Some(shown) = shown {
+            let list = KeptList {
+                shown: Arc::new(shown),
+                depth: if total > depth { depth } else { usize::MAX },
+                at: now,
+                cost: started.elapsed().as_secs_f64(),
+            };
+            self.phone.lists.insert(place, list);
+        }
+    }
+
+    /// 作ってある一覧（鍵・中身・作った件数の上限）。
+    pub(super) fn phone_lists(
+        &self,
+    ) -> impl Iterator<Item = (String, Arc<Conversation>, usize)> + '_ {
+        self.phone
+            .lists
+            .iter()
+            .map(|(place, list)| (place.key(), list.shown.clone(), list.depth))
+    }
+
+    /// 作っておいた一覧を捨てる（スマホの接続が無くなった）。捨てる物があれば真。
+    pub(super) fn forget_phone_lists(&mut self) -> bool {
+        self.phone.inbox_authors.clear();
+        !std::mem::take(&mut self.phone.lists).is_empty()
     }
 
     /// スマホが開いている語で投稿を探す（語を開いたときに 1 回だけ。裏の糸で探し、届いたら次に出すときに受ける）。
@@ -714,31 +799,21 @@ impl TanacodeApp {
         }
     }
 
-    /// 開いている場所に出す投稿を書いた人（アーカイブした・消えたエージェントの顔も出すため）。
+    /// 開いている場所と、作ってある受信箱に出す投稿を書いた人（アーカイブした・消えたエージェントの顔も出すため）。
     pub(super) fn phone_authors(&self) -> std::collections::BTreeSet<String> {
-        let mut authors = std::collections::BTreeSet::new();
+        let mut authors = self.phone.inbox_authors.clone();
         for place in self.remote_app.opened_places() {
-            match place.posts() {
-                Some((channel, _)) => {
-                    if let Some(index) = self.phone_channel(channel) {
-                        let posts = self.channels[index].posts.iter();
-                        authors.extend(posts.map(|post| member_key(&post.author).to_owned()));
-                    }
-                }
-                None => {
-                    let hits = self.phone.searches.values();
-                    let hits = hits.filter_map(|search| search.hits.as_ref()).flatten();
-                    authors.extend(
-                        self.phone
-                            .inbox
-                            .iter()
-                            .map(|item| &item.from)
-                            .chain(hits.map(|hit| &hit.post.author))
-                            .map(|author| member_key(author).to_owned()),
-                    );
-                }
+            if let Some((channel, _)) = place.posts()
+                && let Some(index) = self.phone_channel(channel)
+            {
+                let posts = self.channels[index].posts.iter();
+                authors.extend(posts.map(|post| member_key(&post.author).to_owned()));
             }
         }
+        // 検索の結果は、開いている語の分だけを持っている。
+        let hits = self.phone.searches.values();
+        let hits = hits.filter_map(|search| search.hits.as_ref()).flatten();
+        authors.extend(hits.map(|hit| member_key(&hit.post.author).to_owned()));
         authors
     }
 

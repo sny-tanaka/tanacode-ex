@@ -134,6 +134,7 @@ mod shell_script;
 mod shortcuts;
 mod single_instance;
 mod skills;
+mod stall;
 mod stamp;
 mod status;
 mod status_ui;

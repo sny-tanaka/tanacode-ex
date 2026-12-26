@@ -417,6 +417,7 @@ fn perf_bench_idle() {
         harness.state().agents[waiting].name
     );
     harness.state_mut().agents[waiting].pending_permission = Some(PendingPermission {
+        number: 1,
         agent: "x".to_owned(),
         description: None,
         detail: PermissionDetail::Command {

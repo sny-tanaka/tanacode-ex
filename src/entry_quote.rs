@@ -240,19 +240,20 @@ impl Agent {
     /// 右クリックのメニュー（引用して返信・本文をコピー）。開いたときの行の ID に結ぶので、開いている間に並びが動いても
     /// 別の行には効かず、その行（今の位置は `at`）が会話から無くなれば閉じます。引用を選んだら、その行の位置を返します。
     pub(super) fn row_menu(
-        &mut self,
+        &self,
+        view: &mut AgentView,
         ui: &Ui,
         l: &L10n,
         at: Option<usize>,
         picked: &picked::Picked,
     ) -> Option<usize> {
-        let (_, opening) = self.menu_item.as_mut()?;
+        let (_, opening) = view.menu_item.as_mut()?;
         let opening = std::mem::take(opening);
         let menu = egui::Id::unique("entry_context").with(self.id);
         let row = at.and_then(|at| Some((at, quotable(self.items.get(at)?)?)));
         let Some((at, text)) = row else {
             egui::Popup::close_id(ui.ctx(), menu);
-            self.menu_item = None;
+            view.menu_item = None;
             return None;
         };
         let mut quoted = None;
@@ -270,7 +271,7 @@ impl Agent {
             }
         });
         if shown.is_none() {
-            self.menu_item = None;
+            view.menu_item = None;
         }
         quoted
     }
@@ -392,9 +393,10 @@ impl TanacodeApp {
     /// 引用の箱を押した: 元の行へ送ります。
     pub(super) fn open_quoted_entry(&mut self, ui: &Ui, index: usize, id: String) {
         self.shield_click(ui);
-        let agent = &mut self.agents[index];
-        agent.to_latest = false;
-        agent.scroll_to_item = Some(id);
+        let latest = self.agents[index].latest;
+        let view = self.agent_view_mut(index);
+        view.seen_latest = latest;
+        view.scroll_to_item = Some(id);
     }
 
     /// 依頼を始める直前に文へ入れる、引用の中身（`handover::open_quotes`）。

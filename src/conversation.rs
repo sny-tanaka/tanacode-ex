@@ -1364,7 +1364,8 @@ pub(super) enum SecretAction {
 pub(super) fn mcp_secret_card(
     ui: &mut Ui,
     l: &L10n,
-    secret: &mut super::SecretCard,
+    secret: &super::SecretCard,
+    draft: &mut super::SecretDraft,
 ) -> Option<SecretAction> {
     let title = l.t("mcp_secret_card_title");
     let server = secret.server.clone();
@@ -1381,12 +1382,8 @@ pub(super) fn mcp_secret_card(
             l.t("mcp_secret_card_body"),
             theme::TEXT_PRIMARY,
         ));
-        let super::SecretCard {
-            names,
-            inputs,
-            error,
-            ..
-        } = secret;
+        let super::SecretDraft { inputs, error } = draft;
+        let names = &secret.names;
         for (name, input) in names.iter().zip(inputs.iter_mut()) {
             ui.horizontal(|ui| {
                 ui.add(text(TextRole::Mono, name.clone(), theme::TEXT_SECONDARY));
@@ -1706,14 +1703,15 @@ pub(super) fn lsp_recommendation_card(
 pub(super) fn elicitation_form(
     ui: &mut Ui,
     l: &L10n,
-    pending: &mut PendingElicitation,
+    request: &elicitation::ElicitationRequest,
+    draft: &mut super::ElicitationDraft,
     who: Option<&str>,
 ) -> Option<elicitation::Reply> {
     let mut reply = None;
     let title = l.t("elicitation_title");
     let from = match who {
-        Some(who) => format!("{who} · {}", pending.request.server),
-        None => pending.request.server.clone(),
+        Some(who) => format!("{who} · {}", request.server),
+        None => request.server.clone(),
     };
     let head = CardHead {
         icon: Icon::Mcp,
@@ -1722,16 +1720,16 @@ pub(super) fn elicitation_form(
         wrap_title: false,
     };
     card(ui, l, CardMark::Await, head, |ui| {
-        if !pending.request.message.is_empty() {
+        if !request.message.is_empty() {
             ui.add(Prose::new(
-                RichText::new(&pending.request.message)
+                RichText::new(&request.message)
                     .font(TextRole::Body.font())
                     .color(theme::TEXT_PRIMARY),
             ));
         }
         // 主の操作（送る・ページを開く）。押せないときは `None`。
         let mut primary: Option<(Icon, String)> = None;
-        match &pending.request.mode {
+        match &request.mode {
             elicitation::Mode::Url { url, openable } => {
                 ui.add(Prose::new(
                     RichText::new(url)
@@ -1758,8 +1756,8 @@ pub(super) fn elicitation_form(
                             ui,
                             l,
                             field,
-                            &mut pending.inputs[index],
-                            pending.problems[index].as_ref(),
+                            &mut draft.inputs[index],
+                            draft.problems[index].as_ref(),
                         );
                     }
                 });
@@ -1807,15 +1805,15 @@ pub(super) fn elicitation_form(
                 pressed = Some(false);
             }
         });
-        match (pressed, &pending.request.mode) {
+        match (pressed, &request.mode) {
             (Some(false), _) => reply = Some(elicitation::Reply::Decline),
             (Some(true), elicitation::Mode::Url { .. }) => {
                 reply = Some(elicitation::Reply::Accept(serde_json::Value::Null));
             }
             (Some(true), elicitation::Mode::Form { fields, .. }) => {
-                match elicitation::content(fields, &pending.inputs) {
+                match elicitation::content(fields, &draft.inputs) {
                     Ok(content) => reply = Some(elicitation::Reply::Accept(content)),
-                    Err(problems) => pending.problems = problems,
+                    Err(problems) => draft.problems = problems,
                 }
             }
             (None, _) => {}
@@ -5984,15 +5982,15 @@ mod tests {
             "requestedSchema": {"type": "object", "properties": properties},
         }));
         let (answer, _) = tokio::sync::oneshot::channel();
-        let pending = PendingElicitation::new(elicitation::ElicitationRequest {
+        let request = elicitation::ElicitationRequest {
             server: "server".to_owned(),
             message,
             mode,
             answer,
-        });
-        let pending = std::cell::RefCell::new(pending);
+        };
+        let draft = std::cell::RefCell::new(super::super::ElicitationDraft::new(&request));
         move |ui| {
-            elicitation_form(ui, &l, &mut pending.borrow_mut(), None);
+            elicitation_form(ui, &l, &request, &mut draft.borrow_mut(), None);
         }
     }
 

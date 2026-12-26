@@ -315,7 +315,7 @@ fn 添付は_別の場所を表示していても選び始めた入力欄に入�
     answer(&mut app, &[file.clone(), folder.clone()]);
     assert_eq!(app.attachments[&channel].len(), 1);
     // フォルダのパスは下書きに入り、表示中の入力欄には入らない。
-    assert!(app.agents[1].input.is_empty());
+    assert!(app.agent_view_mut(1).input.is_empty());
     assert!(app.channel_input.is_empty());
     app.select_channel(0);
     app.sync_drafts();

@@ -226,7 +226,7 @@ impl TanacodeApp {
         if !self.agents[index].requeue_unsure(id) {
             return;
         }
-        self.agents[index].to_latest = true;
+        self.agents[index].latest += 1;
         // 次の依頼を送ったときと同じく、止めていた依頼も始められるようにする。
         self.release_typed(index);
         self.save_agent(index);
@@ -364,7 +364,7 @@ impl TanacodeApp {
             mark.quote = Some(quote.post);
             mark.part = quote.part;
         }
-        agent.scroll_to_bottom = true;
+        agent.news += 1;
         if typed.is_some() && !files.is_empty() {
             agent.items.push(ChatItem::AttachedFiles(files));
         }

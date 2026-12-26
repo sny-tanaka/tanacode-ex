@@ -103,8 +103,8 @@ impl TanacodeApp {
                         }
                     }
                 };
-                let pending = self.agents[index].pending_elicitation.take()?;
-                let _ = pending.request.answer.send(reply);
+                let card = pending.number;
+                self.agents[index].answer_elicitation(card, reply)?;
             }
             AskDeed::PermissionText => {
                 let pending = self.agents[index].pending_permission.as_ref()?;
@@ -134,7 +134,8 @@ impl TanacodeApp {
                     }));
                 }
                 let answer = phone_channels::phone_permission(&pending.detail, reply)?;
-                target.answer_permission(answer);
+                let card = pending.number;
+                target.answer_permission(card, answer);
             }
             AskDeed::Question(answers) => {
                 let target = &mut self.agents[index];
@@ -142,8 +143,9 @@ impl TanacodeApp {
                 if remote_question_id(&pending.request) != request.id {
                     return None;
                 }
+                let card = pending.number;
                 match answers {
-                    None => target.dismiss_question(&self.l),
+                    None => target.dismiss_question(card, &self.l),
                     Some(answers) => {
                         let questions = &pending.request.questions;
                         let Some(answers) = phone_channels::phone_answers(questions, answers)
@@ -153,7 +155,7 @@ impl TanacodeApp {
                                 "reason": self.l.t("remote_app_error_bad_request"),
                             }));
                         };
-                        target.answer_question(answers);
+                        target.answer_question(card, answers);
                     }
                 }
             }

@@ -272,6 +272,19 @@ async fn cli_は作業フォルダで動かし_claude_code_の中の印を渡さ
 
 #[cfg(unix)]
 #[tokio::test]
+async fn cli_から_ユーザーの_path_のコマンドが見つかる() {
+    use crate::shell_path::tests::{FixedPath, script};
+    let dir = tempfile::tempdir().unwrap();
+    script(&dir.path().join("tools/tanacode-ex-test-tool"), "echo '[]'");
+    let cli = dir.path().join("cli/claude");
+    script(&cli, "exec tanacode-ex-test-tool");
+    assert!(list(&cli, dir.path()).await.is_err());
+    let _path = FixedPath::before_current(&dir.path().join("tools"));
+    assert!(list(&cli, dir.path()).await.is_ok());
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn 答えの行が無ければ_stderr_をわけにし_一覧は_json_を読む() {
     let dir = tempfile::tempdir().unwrap();
     let cli = fake_cli(dir.path(), "", 1);

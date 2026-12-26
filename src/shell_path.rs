@@ -4,7 +4,10 @@
 //! 1 回だけ起動して PATH を取得し、CLI やコマンドを起動するときに渡します。取得するのは PATH だけで、
 //! アプリ自身の環境変数は書き換えません。
 
-use std::ffi::{OsStr, OsString};
+use std::{
+    ffi::{OsStr, OsString},
+    sync::OnceLock,
+};
 
 #[cfg(unix)]
 use std::{
@@ -27,18 +30,44 @@ const BEGIN: &str = "__TANACODE_EX_PATH_BEGIN__";
 #[cfg(unix)]
 const END: &str = "__TANACODE_EX_PATH_END__";
 
+/// 1 回だけ取得して使い回す PATH。
+struct Cache(OnceLock<Option<OsString>>);
+
+impl Cache {
+    const fn new() -> Self {
+        Self(OnceLock::new())
+    }
+
+    /// まだなら `resolve` で取得します。ほかのスレッドが取得中なら終わるまで待ちます。
+    fn wait(&self, resolve: impl FnOnce() -> Option<OsString>) -> Option<&OsStr> {
+        self.0.get_or_init(resolve).as_deref()
+    }
+
+    /// 取得済みの PATH。取得前と取得中は、待たずに `None` を返します。
+    fn ready(&self) -> Option<&OsStr> {
+        self.0.get()?.as_deref()
+    }
+}
+
+#[cfg(all(unix, not(test)))]
+static PATH: Cache = Cache::new();
+
 /// ユーザーのシェルの PATH の後ろに今の PATH を加えたもの。取得できなければ `None`（今の PATH のまま使う）。
-/// 最初の呼び出しはシェルが答えるまで待つので、画面のスレッドから呼ばない。起動時に [`warm_up`] で先に取得する。
+/// 最初の呼び出しはシェルが答えるまで待つので、画面のスレッドでは [`ready_path`] を使う。起動時に [`warm_up`] で
+/// 先に取得する。
 pub(crate) fn user_path() -> Option<&'static OsStr> {
     // テストはユーザーのシェルの設定を読まない。
-    #[cfg(any(test, not(unix)))]
+    #[cfg(test)]
+    {
+        tests::fixed_path()
+    }
+    #[cfg(all(not(unix), not(test)))]
     {
         None
     }
     #[cfg(all(unix, not(test)))]
     {
-        static PATH: std::sync::OnceLock<Option<OsString>> = std::sync::OnceLock::new();
-        PATH.get_or_init(|| {
+        PATH.wait(|| {
             resolve(
                 &crate::tools::user_shell(),
                 &std::env::var_os("PATH").unwrap_or_default(),
@@ -46,7 +75,22 @@ pub(crate) fn user_path() -> Option<&'static OsStr> {
                 LOGIN_LIMIT,
             )
         })
-        .as_deref()
+    }
+}
+
+/// 取得済みの [`user_path`]。まだ取得していなければ待たずに `None` を返すので、画面のスレッドからも呼べる。
+pub(crate) fn ready_path() -> Option<&'static OsStr> {
+    #[cfg(test)]
+    {
+        tests::fixed_path()
+    }
+    #[cfg(all(not(unix), not(test)))]
+    {
+        None
+    }
+    #[cfg(all(unix, not(test)))]
+    {
+        PATH.ready()
     }
 }
 
@@ -55,9 +99,24 @@ pub(crate) fn warm_up() {
     std::thread::spawn(user_path);
 }
 
-/// `command` にユーザーの PATH を渡します。
+/// アプリが名前で起動する `command` に、ユーザーの PATH を渡します。取得していなければ待ちます。
 pub(crate) fn apply(command: &mut std::process::Command) {
-    if let Some(path) = user_path() {
+    set_path(command, user_path());
+}
+
+/// [`apply`] と同じですが、まだ取得していなければ待たずに今の PATH のままにします。
+pub(crate) fn apply_ready(command: &mut std::process::Command) {
+    set_path(command, ready_path());
+}
+
+/// 相対パスの要素（`./node_modules/.bin` など）は除きます。`command` は作業フォルダで動くため、残すとリポジトリに
+/// 置かれた `git` や `gh` をアプリが起動してしまいます。
+fn set_path(command: &mut std::process::Command, path: Option<&OsStr>) {
+    let Some(path) = path else { return };
+    let dirs = std::env::split_paths(path).filter(|dir| dir.is_absolute());
+    if let Ok(path) = std::env::join_paths(dirs)
+        && !path.is_empty()
+    {
         command.env("PATH", path);
     }
 }
@@ -237,6 +296,76 @@ pub(crate) mod tests {
 
     pub(crate) const MINIMAL: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
     const LONG: Duration = Duration::from_secs(20);
+
+    thread_local! {
+        static FIXED: std::cell::Cell<Option<&'static OsStr>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn fixed_path() -> Option<&'static OsStr> {
+        FIXED.get()
+    }
+
+    /// 落とすまで、このスレッドの [`user_path`] と [`ready_path`] を決めた値にする。
+    pub(crate) struct FixedPath;
+
+    impl FixedPath {
+        /// 先頭が `dir` で、後ろにテストを実行した環境の PATH が続く。
+        pub(crate) fn before_current(dir: &Path) -> Self {
+            let current = std::env::var_os("PATH").unwrap_or_default();
+            Self::set(merge(dir.as_os_str(), &current).unwrap())
+        }
+
+        fn set(path: OsString) -> Self {
+            FIXED.set(Some(Box::leak(path.into_boxed_os_str())));
+            Self
+        }
+    }
+
+    impl Drop for FixedPath {
+        fn drop(&mut self) {
+            FIXED.set(None);
+        }
+    }
+
+    #[test]
+    fn 取得が終わるまで待たずに今の_path_を使う() {
+        let cache = Cache::new();
+        assert_eq!(cache.ready(), None);
+        std::thread::scope(|scope| {
+            let (started, wait_started) = std::sync::mpsc::channel();
+            let (finish, wait_finish) = std::sync::mpsc::channel::<()>();
+            let cache = &cache;
+            scope.spawn(move || {
+                cache.wait(|| {
+                    started.send(()).unwrap();
+                    wait_finish.recv().unwrap();
+                    Some("/tools/bin".into())
+                });
+            });
+            wait_started.recv().unwrap();
+            // 取得中。ここで待つと、finish を送れずテストが終わらない。
+            assert_eq!(cache.ready(), None);
+            finish.send(()).unwrap();
+        });
+        assert_eq!(cache.ready(), Some(OsStr::new("/tools/bin")));
+    }
+
+    #[test]
+    fn アプリが起動するコマンドには絶対パスの要素だけを渡す() {
+        let path_of = |path: &str| {
+            let mut command = Command::new("git");
+            set_path(&mut command, Some(OsStr::new(path)));
+            command
+                .get_envs()
+                .find(|(key, _)| *key == "PATH")
+                .and_then(|(_, value)| value.map(OsStr::to_owned))
+        };
+        assert_eq!(
+            path_of("./node_modules/.bin:/tools/bin:bin:/usr/bin"),
+            Some("/tools/bin:/usr/bin".into())
+        );
+        assert_eq!(path_of("bin"), None);
+    }
 
     pub(crate) fn script(path: &Path, body: &str) {
         use std::os::unix::fs::PermissionsExt;

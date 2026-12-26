@@ -3447,6 +3447,10 @@ pub(crate) struct TanacodeApp {
     viewing_image: Option<(String, String, usize)>,
     /// 作業の書き出しの窓（開いていれば）。
     exporting: Option<ExportDialog>,
+    /// ファイルやフォルダの選択。
+    picker: picker::Picker,
+    /// エージェント定義のダイアログに入れる、選んで取り込んだアイコン（次に描くときに欄へ入れる）。
+    definition_icon: Option<String>,
     /// MCP のパネルで読んだ設定（エージェントとワークスペースごと。再読み込みで読み直します）。
     mcp_config: Option<(String, Option<PathBuf>, mcp::Config)>,
     /// MCP サーバーごとの、入力中のクライアントの secret（保存したら消します。保存はキーチェーンへ）。
@@ -4116,6 +4120,8 @@ impl TanacodeApp {
             reset_drawn: false,
             viewing_image: None,
             exporting: None,
+            picker: picker::Picker::default(),
+            definition_icon: None,
             mcp_config: None,
             mcp_secret_input: HashMap::new(),
             mcp_key_input: HashMap::new(),
@@ -4468,13 +4474,14 @@ impl TanacodeApp {
     }
 
     fn select_workspace(&mut self) {
-        if self.agent().busy {
+        let agent = self.agent();
+        if agent.busy {
             return;
         }
-        if let Some(path) = rfd::FileDialog::new().pick_folder() {
-            let index = self.current();
-            self.set_agent_folder(index, path);
-        }
+        self.pick(picker::Purpose::AgentFolder {
+            agent: agent.key.clone(),
+            run: agent.run_id.clone(),
+        });
     }
 
     /// エージェント自身の作業フォルダだけを変えます。チャンネルの作業フォルダは、マスターのフォルダを変えても
@@ -4488,15 +4495,13 @@ impl TanacodeApp {
 
     /// 追加フォルダを選んで足します（入力欄の下のフォルダのボタン）。
     fn add_folder(&mut self) {
-        let Some(workspace) = self.agent().workspace.clone() else {
+        if self.agent().workspace.is_none() {
             self.notify_error(self.l.t("added_folder_no_workspace"));
             return;
-        };
-        let Some(path) = rfd::FileDialog::new().pick_folder() else {
-            return;
-        };
-        let added = self.add_folder_path(self.current(), &workspace, &path);
-        self.tell_folder_failure(added);
+        }
+        self.pick(picker::Purpose::AddedFolder {
+            agent: self.agent().key.clone(),
+        });
     }
 
     /// エージェント `index` に追加フォルダ `path` を足します（手で選んだとき・「フォルダの外」の一覧から足すとき）。
@@ -6174,6 +6179,7 @@ impl TanacodeApp {
                 // 利用者がキーを入れるかログインできるよう、設定の窓でその接続を開いておく。
                 self.open_settings(SettingsPage::Connections);
                 if kind.accepts_key() {
+                    self.picker.opened(picker::Form::Connection);
                     self.connection_form = Some(ConnectionForm {
                         editing: Some(id.clone()),
                         name: profile.name.clone(),
@@ -7420,9 +7426,11 @@ impl TanacodeApp {
             _ => None,
         };
         if let Some(kept) = self.kept_drafts.channel.take() {
+            self.picker.opened(picker::Form::ChannelDraft);
             self.channel_draft = Some(kept);
             return;
         }
+        self.picker.opened(picker::Form::ChannelDraft);
         self.channel_draft = Some(ChannelDraft {
             name: self.next_channel_name(),
             workspace,
@@ -9347,7 +9355,10 @@ impl TanacodeApp {
                 }
             }
             PostAction::OpenStamps => {
-                self.stamp_window.get_or_insert_with(StampDraft::default);
+                if self.stamp_window.is_none() {
+                    self.picker.opened(picker::Form::Stamp);
+                    self.stamp_window = Some(StampDraft::default());
+                }
             }
             PostAction::StartEdit(post) => self.editing_post = Some(post),
             PostAction::CancelEdit => self.editing_post = None,
@@ -9743,18 +9754,11 @@ impl TanacodeApp {
                 ButtonTone::Primary,
             )))
         });
-        let mut close = response.close;
         if response.inner == Some(DialogChoice::Confirm) {
-            match self.save_export(&dialog, &entries) {
-                Ok(Some(path)) => {
-                    self.notify_ok(l.t("export_saved").replace("{path}", &path));
-                    close = true;
-                }
-                Ok(None) => {}
-                Err(error) => self.notify_failure("save_failed", error),
-            }
+            let (name, html) = self.export_html(&dialog, &entries);
+            self.pick_export(name, html);
         }
-        if !close {
+        if !response.close {
             self.exporting = Some(dialog);
         }
     }
@@ -9906,33 +9910,13 @@ impl TanacodeApp {
 
     /// 書き出しの窓を開きます（範囲は会話の全部）。
     fn open_export(&mut self, agent: usize) {
+        self.picker.opened(picker::Form::Export);
         self.exporting = Some(ExportDialog {
             agent,
             from: 0,
             to: usize::MAX,
             options: crate::export::Options::default(),
         });
-    }
-
-    /// 書き出す HTML を作り、保存のダイアログで選んだ場所に保存します。選ばなければ `None`。
-    fn save_export(
-        &self,
-        dialog: &ExportDialog,
-        entries: &[Entry],
-    ) -> std::io::Result<Option<String>> {
-        let (name, html) = self.export_html(dialog, entries);
-        let mut picker = rfd::FileDialog::new()
-            .set_title(self.l.t("export_title"))
-            .set_file_name(&name)
-            .add_filter("HTML", &["html"]);
-        if let Ok(home) = std::env::var("HOME") {
-            picker = picker.set_directory(PathBuf::from(home).join("Downloads"));
-        }
-        let Some(path) = picker.save_file() else {
-            return Ok(None);
-        };
-        crate::export::save(&path, &html)?;
-        Ok(Some(path.to_string_lossy().into_owned()))
     }
 
     /// 書き出す HTML と、そのファイルの名前。
@@ -17806,6 +17790,7 @@ impl TanacodeApp {
             }
             Some(ListAction::Stamps) => {
                 if self.stamp_window.is_none() {
+                    self.picker.opened(picker::Form::Stamp);
                     self.stamp_window = Some(StampDraft::default());
                 } else {
                     self.stamp_window = None;
@@ -19963,7 +19948,9 @@ impl TanacodeApp {
             focus_input_at(ui, input_id, cursor);
         }
         *self.post_input(is_thread) = input;
-        self.attach_files(key.clone(), &events.picked_files);
+        if events.pick_files {
+            self.pick_attachments(key.clone());
+        }
         self.attach_files(key.clone(), &events.dropped_files);
         self.attach_files(key.clone(), &events.pasted_files);
         self.attach_loaded(key.clone(), events.pasted);
@@ -20493,7 +20480,9 @@ impl TanacodeApp {
             focus_input_end(ui, input_id, &self.agent().input);
         }
         // 動いている間も添える（次の依頼に添えるだけなので。黙って捨てない）。
-        self.attach_files(key.clone(), &events.picked_files);
+        if events.pick_files {
+            self.pick_attachments(key.clone());
+        }
         self.attach_files(key.clone(), &events.dropped_files);
         self.attach_files(key.clone(), &events.pasted_files);
         self.attach_loaded(key.clone(), events.pasted);
@@ -22111,6 +22100,7 @@ impl TanacodeApp {
         let scene = shortcuts::Scene::new(screen, composer::has_focus(ui.ctx()), page_has_keys())
             .terminal(crate::terminal_view::has_focus(ui.ctx()))
             .modal(ui.ctx().memory(|memory| memory.top_modal_layer().is_some()))
+            .picking(self.picker.active())
             .image_zoom(
                 self.shows_center(WorkbenchTab::Editor) && self.editor.image_takes_zoom(ui.ctx()),
             );
@@ -25170,6 +25160,11 @@ impl TanacodeApp {
         };
         let fresh = input.trim().is_empty();
         append_draft(input, text);
+        self.note_inserted(key, fresh, quotes);
+    }
+
+    /// 入力欄（`key`）に足した文のうち、人が打っていない分を記録します。`fresh` は、足す前の欄が空だったか。
+    fn note_inserted(&mut self, key: &ComposerKey, fresh: bool, quotes: InsertedText) {
         let before = match self.inserted_text.remove(key) {
             Some(before) if !fresh => before,
             _ => Some(Vec::new()),
@@ -26269,6 +26264,7 @@ impl TanacodeApp {
                 });
         }
         if let Some(profile) = edit {
+            self.picker.opened(picker::Form::Connection);
             self.connection_form = Some(ConnectionForm {
                 editing: Some(profile.id.clone()),
                 name: profile.name.clone(),
@@ -26293,6 +26289,7 @@ impl TanacodeApp {
         if self.connection_form.is_none() {
             ui.add_space(tokens::SP_4);
             if icon_text_button(ui, Icon::Add, &self.l.t("connection_add")).clicked() {
+                self.picker.opened(picker::Form::Connection);
                 self.connection_form = Some(ConnectionForm {
                     editing: None,
                     name: String::new(),
@@ -26560,10 +26557,8 @@ impl TanacodeApp {
                             .hint("~/.claude")
                             .width(room.max(80.0))
                             .show(ui);
-                        if icon_text_button(ui, Icon::Folder, &pick).clicked()
-                            && let Some(path) = rfd::FileDialog::new().pick_folder()
-                        {
-                            form.claude_dir = path.to_string_lossy().into_owned();
+                        if icon_text_button(ui, Icon::Folder, &pick).clicked() {
+                            self.pick_field(picker::Form::Connection);
                         }
                     });
                     note(ui, self.l.t("claude_dir_help"));
@@ -28805,6 +28800,8 @@ impl TanacodeApp {
                 kept.template == template && self.template(template) == Some(saved)
             })
             .and_then(|(kept, _)| kept.editing);
+        self.picker.opened(picker::Form::Definition);
+        self.definition_icon = None;
         self.agent_profile = Some(AgentProfile {
             template: template.to_owned(),
             channel,
@@ -29006,6 +29003,7 @@ impl TanacodeApp {
         let Some(channel) = self.channels.get(index) else {
             return;
         };
+        self.picker.opened(picker::Form::ChannelEdit);
         self.channel_edit = Some(ChannelEdit {
             id: channel.id.clone(),
             name: channel.name.clone(),
@@ -29074,8 +29072,8 @@ impl TanacodeApp {
         if response.close {
             return;
         }
-        if choose_folder && let Some(path) = rfd::FileDialog::new().pick_folder() {
-            editing.workspace = Some(path);
+        if choose_folder {
+            self.pick_field(picker::Form::ChannelEdit);
         }
         if save {
             match self.apply_channel_edit(index, &editing.name, editing.workspace.clone()) {
@@ -29398,11 +29396,11 @@ impl TanacodeApp {
             }
             return;
         }
-        if import_icon
-            && let Some(path) = self.pick_avatar_file()
-            && let Some(avatar) = self.import_avatar_image(&path)
-        {
-            icon = Some(avatar.id());
+        if import_icon {
+            self.pick_field(picker::Form::Definition);
+        }
+        if let Some(picked) = self.definition_icon.take() {
+            icon = Some(picked);
         }
         if icon != current.icon {
             edited.icon = icon;
@@ -29627,8 +29625,10 @@ impl TanacodeApp {
         if let Some(agent) = make_master.and_then(|key| self.agent_index(&key)) {
             self.make_master_with_undo(index, agent);
         }
-        if change_folder && let Some(path) = rfd::FileDialog::new().pick_folder() {
-            self.set_channel_folder(index, path);
+        if change_folder {
+            self.pick(picker::Purpose::ChannelFolder {
+                channel: self.channels[index].id.clone(),
+            });
         }
         match picked {
             Some(Member::User) => {
@@ -29816,13 +29816,10 @@ impl TanacodeApp {
             });
         });
         let close = response.close;
-        if choose_folder && let Some(path) = rfd::FileDialog::new().pick_folder() {
-            self.set_channel_folder(channel_index, path);
-            // 新しいフォルダの人格を読み直す。
-            if let Some(workspace) = self.channel_workspace(&self.channels[channel_index]) {
-                adding.personas = persona::load(&workspace);
-            }
-            adding.error = None;
+        if choose_folder {
+            self.pick(picker::Purpose::ChannelFolder {
+                channel: adding.channel.clone(),
+            });
         }
         if let Some(choice) = chosen {
             // 作れなかった理由はダイアログの中だけに出す（トーストには出さない）。
@@ -31704,8 +31701,8 @@ impl TanacodeApp {
                 self.kept_drafts.channel = Some(draft.clone());
             }
         }
-        if choose_folder && let Some(path) = rfd::FileDialog::new().pick_folder() {
-            draft.workspace = Some(path);
+        if choose_folder {
+            self.pick_field(picker::Form::ChannelDraft);
         }
         if cancel {
             return;
@@ -31912,9 +31909,8 @@ impl TanacodeApp {
         if open_settings {
             self.open_settings(SettingsPage::Connections);
         }
-        if choose && let Some(path) = rfd::FileDialog::new().pick_folder() {
-            self.settings.workspace = Some(path);
-            self.save_settings();
+        if choose {
+            self.pick(picker::Purpose::WelcomeFolder);
         }
         if new_template {
             self.new_template();
@@ -31957,6 +31953,7 @@ impl TanacodeApp {
                 None => return,
             },
         };
+        self.picker.opened(picker::Form::ProfileDialog);
         self.profile = Some((member, name));
     }
 
@@ -32004,7 +32001,7 @@ impl TanacodeApp {
         });
         let save = input.entered || response.inner == Some(DialogChoice::Confirm);
         let open = !response.close;
-        self.apply_profile_avatar(&member, &input);
+        self.apply_profile_avatar(&member, &input, picker::Form::ProfileDialog);
         if save {
             let renamed = match index {
                 None => self.rename_user(&draft),
@@ -32142,12 +32139,8 @@ impl TanacodeApp {
         if let Some(name) = removed {
             self.remove_stamp(&name);
         }
-        if import
-            && let Some(path) = rfd::FileDialog::new()
-                .add_filter(self.l.t("avatar_images"), &avatar::EXTENSIONS)
-                .pick_file()
-        {
-            self.import_stamp_image(&mut draft, &path);
+        if import {
+            self.pick_field(picker::Form::Stamp);
         }
         if add && self.add_stamp(&draft) {
             let text = self.l.t("stamp_added").replace("{name}", draft.name.trim());
@@ -32743,8 +32736,9 @@ impl eframe::App for TanacodeApp {
         self.advance(ctx);
     }
 
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         self.show(ui);
+        self.open_picker(frame);
     }
 }
 
@@ -32807,6 +32801,8 @@ impl TanacodeApp {
         self.focus_changed(focused);
         self.sync_read_marks();
         self.sync_drafts_at(Some(now));
+        // 入力欄に出している場所が決まったあとに反映する（別の場所の欄に入れない）。
+        self.settle_picker();
         // 最小化したウィンドウは `Focus` だけでは戻らない。
         if std::mem::take(&mut self.focus_window) {
             if hidden {
@@ -74633,6 +74629,13 @@ mod composer;
 /// 人が添えるファイル（入力欄で持つ形・添える道・送るときの置き方・カード）。
 #[path = "attach.rs"]
 mod attach;
+
+/// ファイルやフォルダの選択（画面のスレッドを止めないシート）。
+#[path = "picker.rs"]
+mod picker;
+#[cfg(test)]
+#[path = "picker_tests.rs"]
+mod picker_tests;
 
 /// 作業の切れ目で依頼を届けるときの、順番待ちと会話の書き換え。
 #[path = "app_steer.rs"]

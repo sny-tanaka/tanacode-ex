@@ -166,8 +166,8 @@ pub(super) struct ComposerEvents {
     pub stop: Option<StopPress>,
     /// 予約のメニューで選んだ時刻。
     pub schedule_at: Option<u64>,
-    /// クリップのボタンで選んだファイル。
-    pub picked_files: Vec<PathBuf>,
+    /// 添えるファイルを選ぶ（クリップのボタン）。
+    pub pick_files: bool,
     /// 入力欄の列に落としたファイル。
     pub dropped_files: Vec<PathBuf>,
     /// 貼ったファイル（Finder でコピーした物）。
@@ -396,18 +396,14 @@ impl Composer<'_> {
         );
         ui.spacing_mut().item_spacing.x = tokens::SP_4;
         // 添付（どこでも）。
-        if icon_button(
+        events.pick_files |= icon_button(
             ui,
             Icon::Paperclip,
             ButtonStyle::Ghost,
             &l.t("attach_button"),
             true,
         )
-        .clicked()
-            && let Some(paths) = rfd::FileDialog::new().pick_files()
-        {
-            events.picked_files.extend(paths);
-        }
+        .clicked();
         if let Some(agent) = &self.agent {
             let tip = if agent.folders.is_empty() {
                 l.t("added_folders_tip")

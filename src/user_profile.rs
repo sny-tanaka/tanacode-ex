@@ -318,13 +318,6 @@ impl TanacodeApp {
         import
     }
 
-    /// アイコンにする画像のファイルを選んでもらいます。
-    pub(super) fn pick_avatar_file(&self) -> Option<PathBuf> {
-        rfd::FileDialog::new()
-            .add_filter(self.l.t("avatar_images"), &avatar::EXTENSIONS)
-            .pick_file()
-    }
-
     /// 自分の投稿の見え方の見本（投稿の行と同じ、アバター 36・名前・時刻・本文）。使えない名前の間は、今の名前で出します。
     fn profile_preview(&self, ui: &mut Ui, draft: &str) {
         let name = self
@@ -371,15 +364,18 @@ impl TanacodeApp {
             });
     }
 
-    /// 欄で選んだアイコンを保存します（選んだらすぐ）。
-    pub(super) fn apply_profile_avatar(&mut self, member: &Member, input: &ProfileInput) {
+    /// 欄で選んだアイコンを保存します（選んだらすぐ）。画像のファイルは、欄のある `form` に結び付けて選びます。
+    pub(super) fn apply_profile_avatar(
+        &mut self,
+        member: &Member,
+        input: &ProfileInput,
+        form: picker::Form,
+    ) {
         if let Some(avatar) = input.avatar.clone() {
             self.set_avatar(member, avatar);
         }
-        if input.import
-            && let Some(path) = self.pick_avatar_file()
-        {
-            self.import_avatar(member, &path);
+        if input.import {
+            self.pick_field(form);
         }
     }
 
@@ -425,7 +421,7 @@ impl TanacodeApp {
     }
 
     pub(super) fn apply_profile_step(&mut self, action: &ProfileStepAction) {
-        self.apply_profile_avatar(&Member::User, &action.input);
+        self.apply_profile_avatar(&Member::User, &action.input, picker::Form::ProfileStep);
         if action.decide {
             self.decide_profile_step();
         }
@@ -436,6 +432,7 @@ impl TanacodeApp {
             self.profile_step.draft = self.user_name().to_owned();
             self.profile_step.suggested = self.profile_step.draft.clone();
             self.profile_step.open = true;
+            self.picker.opened(picker::Form::ProfileStep);
         }
     }
 
@@ -458,10 +455,13 @@ impl TanacodeApp {
 
     /// 設定の「プロフィール」。アイコンは選んだら、名前は欄を離れたら保存します。
     pub(super) fn profile_page(&mut self, ui: &mut Ui) {
-        let mut draft = self
-            .settings_profile
-            .take()
-            .unwrap_or_else(|| self.user_name().to_owned());
+        let mut draft = match self.settings_profile.take() {
+            Some(draft) => draft,
+            None => {
+                self.picker.opened(picker::Form::ProfilePage);
+                self.user_name().to_owned()
+            }
+        };
         ui.add_space(tokens::SP_4);
         section_title(ui, self.l.t("profile_title"));
         let saved_when = self.l.t("profile_saved_when");
@@ -471,7 +471,7 @@ impl TanacodeApp {
             &mut draft,
             ProfileNotes::Settings(&saved_when),
         );
-        self.apply_profile_avatar(&Member::User, &input);
+        self.apply_profile_avatar(&Member::User, &input, picker::Form::ProfilePage);
         if input.escaped {
             // 打ちかけだけを捨てる。同じ Esc で窓まで閉じないよう、ここで使い切る。
             draft = self.user_name().to_owned();

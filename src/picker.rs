@@ -329,7 +329,7 @@ impl TanacodeApp {
                 Some(index) => {
                     self.set_channel_folder(index, path);
                     // 「エージェントを追加」を開いていれば、新しいフォルダの定義を読み直す。
-                    let workspace = self.channel_workspace(&self.channels[index]);
+                    let workspace = self.channel_workspace(&self.core.channels[index]);
                     if let Some(adding) = &mut self.add_agents
                         && adding.channel == channel
                     {
@@ -341,7 +341,7 @@ impl TanacodeApp {
                 }
             },
             Purpose::WelcomeFolder => {
-                if self.channels.is_empty() {
+                if self.core.channels.is_empty() {
                     self.core.settings.workspace = Some(path);
                     self.save_settings();
                 }
@@ -412,7 +412,7 @@ impl TanacodeApp {
                 }
             }
             Form::ProfileStep => {
-                if self.channels.is_empty() && self.profile_step.is_open() {
+                if self.core.channels.is_empty() && self.profile_step.is_open() {
                     self.import_avatar(&Member::User, &path);
                 }
             }
@@ -429,7 +429,7 @@ impl TanacodeApp {
             ComposerKey::Thread(root) => channel
                 .as_deref()
                 .and_then(|id| self.present_channel(id))
-                .is_some_and(|index| self.channels[index].find_any(root).is_some()),
+                .is_some_and(|index| self.core.channels[index].find_any(root).is_some()),
         };
         if !present {
             self.notify_error(self.l.t("picker_place_gone"));
@@ -467,8 +467,9 @@ impl TanacodeApp {
 
     /// アーカイブしていないチャンネル（ID）の、いまの位置。
     fn present_channel(&self, id: &str) -> Option<usize> {
-        self.channel_position(id)
-            .filter(|&index| !self.channels[index].archived)
+        self.core
+            .channel_index(id)
+            .filter(|&index| !self.core.channels[index].archived)
     }
 }
 

@@ -31,7 +31,7 @@ impl TanacodeApp {
 
     /// チャンネルの作業フォルダにある定義のファイル（`.claude/agents` など）。
     fn channel_personas(&self, channel: usize) -> Vec<Persona> {
-        self.channel_workspace(&self.channels[channel])
+        self.channel_workspace(&self.core.channels[channel])
             .map(|workspace| persona::load(&workspace))
             .unwrap_or_default()
     }
@@ -40,7 +40,10 @@ impl TanacodeApp {
     fn member_choices(&self, channel: usize) -> Value {
         let mut value = self.definition_list();
         value["state"] = json!("ready");
-        value["folder"] = json!(self.channel_workspace(&self.channels[channel]).is_some());
+        value["folder"] = json!(
+            self.channel_workspace(&self.core.channels[channel])
+                .is_some()
+        );
         value["personas"] = self
             .channel_personas(channel)
             .iter()
@@ -56,7 +59,10 @@ impl TanacodeApp {
 
     fn add_member_from_phone(&mut self, channel: usize, source: &MemberSource) -> Value {
         let refused = |reason: String| json!({ "state": "refused", "reason": reason });
-        if self.channel_workspace(&self.channels[channel]).is_none() {
+        if self
+            .channel_workspace(&self.core.channels[channel])
+            .is_none()
+        {
             return refused(self.l.t("remote_app_member_no_folder"));
         }
         let mut personas = Vec::new();

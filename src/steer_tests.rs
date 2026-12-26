@@ -6,7 +6,7 @@ use crate::steer::{News, Order, Place, tests::typed};
 
 /// `@a`（1）が、投稿 `post` のスレッドの依頼で作業している様子にする。
 fn work(app: &mut TanacodeApp, post: &str) {
-    let channel = app.channels[0].id.clone();
+    let channel = app.core.channels[0].id.clone();
     let agent = &mut app.agents[1];
     agent.busy = true;
     agent.run_id = store::new_id();
@@ -64,7 +64,7 @@ fn 届くまで順番待ちに残って保存され_届いたら会話に出て_
     let delivery = typed("テストも足して");
     let id = delivery.typed().unwrap().id.clone();
     app.agents[1].inbox.push_back(delivery);
-    let posts = app.channels[0].posts.len();
+    let posts = app.core.channels[0].posts.len();
     let notices = (
         app.notices.len(),
         app.os_notices.len(),
@@ -112,7 +112,7 @@ fn 届くまで順番待ちに残って保存され_届いたら会話に出て_
     assert!(next(&mut app).is_none());
     assert_eq!(app.agents[1].inbox[0].post, elsewhere);
     // 増えた投稿は、いま人が書いた 1 件だけ。
-    assert_eq!(app.channels[0].posts.len(), posts + 1);
+    assert_eq!(app.core.channels[0].posts.len(), posts + 1);
     let after = (
         app.notices.len(),
         app.os_notices.len(),
@@ -127,7 +127,7 @@ fn 返信に添えたスレッドの投稿のファイルは_パスをモデル�
     let file = dir.path().join("結果.md");
     std::fs::write(&file, "x").unwrap();
     work(&mut app, &first);
-    let channel = app.channels[0].name.clone();
+    let channel = app.core.channels[0].name.clone();
     let attached = AgentAttached {
         images: Vec::new(),
         files: vec![file.clone()],
@@ -232,7 +232,7 @@ fn 作業の場所は始めた依頼で決まり_アプリの知らせや予約�
     let root = reply(&mut app, &first, "@a 直して");
     assert!(app.agents[1].busy, "始まっていない: {root}");
     let place = Place::Thread {
-        channel: app.channels[0].id.clone(),
+        channel: app.core.channels[0].id.clone(),
         root: first,
     };
     assert_eq!(app.agents[1].steer_place, Some(place));
@@ -352,7 +352,7 @@ fn noise(app: &TanacodeApp) -> (usize, usize, usize, usize, usize) {
         app.os_notices.len(),
         app.push_notices.len(),
         app.toasts.texts().len(),
-        app.channels[0].posts.len(),
+        app.core.channels[0].posts.len(),
     )
 }
 
@@ -445,7 +445,7 @@ fn 届いたか分からない返信は_投稿の下に出し_もう一度依頼
     app.steer_news(1, News::Unknown);
     assert_eq!(noise(&app), before);
     assert!(app.agents[1].unsure.is_empty() && app.agents[1].inbox.is_empty());
-    let ends = |app: &TanacodeApp| app.channels[0].find(&post).unwrap().quiet.clone();
+    let ends = |app: &TanacodeApp| app.core.channels[0].find(&post).unwrap().quiet.clone();
     assert!(matches!(
         ends(&app)[..],
         [channel::EndMark {
@@ -475,7 +475,7 @@ fn 渡している途中で落ちたら_api_は順番待ちに_cli_は分から�
         assert!(next(&mut app).is_some());
         let stored = app.agents[1].to_stored();
         let mut db = crate::db::Db::open(&dir.path().join(format!("{}.db", kind.id()))).unwrap();
-        db.save_channel(&app.channels[0]).unwrap();
+        db.save_channel(&app.core.channels[0]).unwrap();
         db.save_agent(&stored).unwrap();
         let read = db.load_agents().unwrap().remove(0);
         let texts = |list: &[Delivery]| -> Vec<String> {
@@ -672,13 +672,13 @@ fn 画像を読み込めない返信は_残りで始めて_1対1の依頼と同�
     app.agents[1].busy = false;
     let mut delivery = app.agents[1].inbox.pop_front().unwrap();
     delivery.images = vec!["post-9-1.png".to_owned()];
-    let posts = app.channels[0].posts.len();
+    let posts = app.core.channels[0].posts.len();
     app.toasts = Toasts::default();
     app.start_now(1, delivery, 2.0);
     assert!(app.agents[1].busy);
     let lost = app.l.t("attach_queued_lost");
     let lost = lost.replace("{names}", "post-9-1.png");
     assert_eq!(app.toasts.texts(), [lost.as_str()]);
-    assert_eq!(app.channels[0].posts.len(), posts);
+    assert_eq!(app.core.channels[0].posts.len(), posts);
     assert!(app.os_notices.is_empty() && app.push_notices.is_empty());
 }

@@ -1,6 +1,7 @@
 //! 画面（egui の `Context`）を作らずに、コアだけを動かすテスト。
 
 use super::*;
+use crate::channel::{self, Member};
 use crate::scheduled::{By, State};
 
 fn core(db: Option<Db>) -> Core {
@@ -12,6 +13,10 @@ fn core(db: Option<Db>) -> Core {
         memo: MemoStore::memory(),
         workflows: WorkflowStore::memory(),
         scheduled: Scheduled::memory(),
+        channels: Vec::new(),
+        saved: Saved::default(),
+        thread_names: ThreadNames::default(),
+        post_archive: PostArchive::default(),
     })
 }
 
@@ -188,9 +193,11 @@ fn 予約はすぐ送れて_次の見回りを待たない() {
 #[test]
 fn 利用枠からの再開は親を先に並べ_取り消した物があるときだけ真を返す() {
     let mut core = core(None);
-    let depth = |agent: &str| u32::from(agent != "master");
+    let mut channel = Channel::new("general".to_owned(), "master".to_owned());
+    channel.members = vec!["master".to_owned(), "member".to_owned()];
+    core.channels.push(channel);
     for agent in ["member", "master"] {
-        core.add_usage_resume(agent, "続き", 1_000, Origin::default(), 100, depth)
+        core.add_usage_resume(agent, "続き", 1_000, Origin::default(), 100)
             .unwrap();
     }
     let times = resumes(&mut core);
@@ -215,4 +222,122 @@ fn 取り込み中の終わりを過ぎたら_ステータスの変化を_1_度�
     assert_eq!(core.status_changed(60), None);
     assert_eq!(core.status_changed(100), Some(UserStatus::Active));
     assert_eq!(core.status_changed(101), None);
+}
+
+/// ファイルの DB を持ち、チャンネルが 1 つあるコア。
+fn core_with_channel(dir: &std::path::Path) -> (Core, String) {
+    let mut core = core(Some(Db::open(&db::path_in(dir)).unwrap()));
+    let channel = Channel::new("general".to_owned(), "master".to_owned());
+    let id = channel.id.clone();
+    core.channels.push(channel);
+    core.save_channel(0);
+    assert_eq!(core.take_effects(), []);
+    (core, id)
+}
+
+fn post(author: Member, text: &str, parent: Option<&str>) -> AddedPost {
+    AddedPost {
+        author,
+        text: text.to_owned(),
+        parent: parent.map(str::to_owned),
+        mentions: vec![Member::User],
+        images: PostImages::New(Vec::new()),
+        files: Vec::new(),
+        quote: None,
+    }
+}
+
+/// 別の接続で読んだ、保存済みのチャンネル。
+fn stored(dir: &std::path::Path) -> Channel {
+    let db = Db::open(&db::path_in(dir)).unwrap();
+    db.open_channels().unwrap().remove(0)
+}
+
+#[test]
+fn 投稿は_加えて保存すると_db_に残り_書けなければ画面に知らせる() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, _) = core_with_channel(dir.path());
+    let agent = Member::Agent("a".to_owned());
+    let (root, _) = core.add_post(0, post(agent.clone(), "できました", None));
+    // 加えただけでは書かない（配達する文を作ってから、呼ぶ側が書く）。
+    assert!(stored(dir.path()).posts.is_empty());
+    core.save_channel(0);
+    let saved = stored(dir.path());
+    assert_eq!(saved.posts.len(), 1);
+    assert_eq!(saved.posts[0].id, root);
+    assert_eq!(saved.posts[0].text, "できました");
+    assert_eq!(saved.posts[0].mentions, [Member::User]);
+    assert_eq!(core.take_effects(), []);
+    // 書けなければ知らせ、書けるようになったら次の保存でまとめて残る。
+    core.db.as_ref().unwrap().set_read_only_for_test(true);
+    core.add_post(0, post(agent, "続き", Some(&root)));
+    core.save_channel(0);
+    assert!(matches!(
+        core.take_effects().as_slice(),
+        [Effect::Failure(Failure {
+            key: "save_failed",
+            ..
+        })]
+    ));
+    assert_eq!(stored(dir.path()).posts.len(), 1);
+    core.db.as_ref().unwrap().set_read_only_for_test(false);
+    core.save_channel(0);
+    assert_eq!(stored(dir.path()).posts[1].parent, Some(root));
+}
+
+#[test]
+fn 既読は_見ている場所を一番下まで出しているときだけ進み_db_に残る() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, id) = core_with_channel(dir.path());
+    let agent = Member::Agent("a".to_owned());
+    let (root, _) = core.add_post(0, post(agent.clone(), "報告", None));
+    let (reply, _) = core.add_post(0, post(agent, "詳細", Some(&root)));
+    core.save_channel(0);
+    let top = channel::ReadPlace::Top;
+    let thread = channel::ReadPlace::Thread(&root);
+    let marks =
+        |channel: &Channel| [top, thread].map(|place| channel.read.get(place).map(str::to_owned));
+    let before = marks(&core.channels[0]);
+    let viewed = |thread: Option<&str>| ViewedPlace {
+        channel: id.clone(),
+        thread: thread.map(str::to_owned),
+    };
+    // 一番下まで出していても、見ている場所が無ければ進めない。
+    core.viewing.bottom.top = Some((id.clone(), true));
+    core.viewing.bottom.thread = Some((root.clone(), true));
+    core.sync_read_marks(None);
+    assert_eq!(marks(&core.channels[0]), before);
+    // 途中までしか出していない場所と、ほかの場所の値では進めない。
+    core.viewing.bottom.top = Some((id.clone(), false));
+    core.viewing.bottom.thread = Some(("other".to_owned(), true));
+    core.sync_read_marks(Some(&viewed(Some(&root))));
+    assert_eq!(marks(&core.channels[0]), before);
+    // チャンネル直下だけを見ていれば、直下だけを進める。
+    core.viewing.bottom.top = Some((id.clone(), true));
+    core.viewing.bottom.thread = Some((root.clone(), true));
+    core.sync_read_marks(Some(&viewed(None)));
+    assert_eq!(
+        marks(&core.channels[0]),
+        [Some(root.clone()), before[1].clone()]
+    );
+    // スレッドも開いていれば、返信まで進める。
+    core.sync_read_marks(Some(&viewed(Some(&root))));
+    let read = [Some(root.clone()), Some(reply)];
+    assert_eq!(marks(&core.channels[0]), read);
+    assert_eq!(marks(&stored(dir.path())), read);
+    assert_eq!(core.take_effects(), []);
+}
+
+#[test]
+fn 見ている場所は_開いているスレッドだけを見ているとみなす() {
+    let mut viewed = ViewedPlace {
+        channel: "c".to_owned(),
+        thread: None,
+    };
+    assert!(viewed.shows("c", None));
+    assert!(!viewed.shows("c", Some("r")));
+    viewed.thread = Some("r".to_owned());
+    // スレッドを開いていても、チャンネル直下は見えている。
+    assert!(viewed.shows("c", None) && viewed.shows("c", Some("r")));
+    assert!(!viewed.shows("c", Some("other")) && !viewed.shows("d", Some("r")));
 }

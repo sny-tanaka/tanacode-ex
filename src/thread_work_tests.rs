@@ -28,13 +28,13 @@ pub(super) fn app() -> (TanacodeApp, [String; 2], tempfile::TempDir) {
     app.invite_new_agent(0, None, Some("b".to_owned()));
     app.select_channel(0);
     let posts = ["1 つ目", "2 つ目"]
-        .map(|text| app.channels[0].post(Member::User, text.to_owned(), None, vec![]));
+        .map(|text| app.core.channels[0].post(Member::User, text.to_owned(), None, vec![]));
     (app, posts, dir)
 }
 
 /// `agent` が投稿 `post` の依頼で作業している様子にする。
 fn work(app: &mut TanacodeApp, agent: usize, post: &str) {
-    let channel = app.channels[0].id.clone();
+    let channel = app.core.channels[0].id.clone();
     let agent = &mut app.agents[agent];
     agent.busy = true;
     agent.run_id = store::new_id();
@@ -61,7 +61,7 @@ fn ask(app: &mut TanacodeApp, agent: usize, parent: Option<String>) -> String {
         },
         answered: None,
     };
-    app.channels[0].post_card(
+    app.core.channels[0].post_card(
         Member::Agent(key),
         "許可してください".to_owned(),
         parent,
@@ -214,7 +214,7 @@ fn マスターが確認に答えるターンと_1_対_1_の作業は_スレッ�
 #[test]
 fn 左の一覧とショートカットと名前の検索のどれで戻っても_開いていたスレッドを開く() {
     let (mut app, [first, _], _dir) = app();
-    let name = app.channels[0].name.clone();
+    let name = app.core.channels[0].name.clone();
     app.open_thread(first.clone());
     app.select_agent(0);
     let mut harness = harness(app);
@@ -251,7 +251,7 @@ fn 左の一覧とショートカットと名前の検索のどれで戻って�
 #[test]
 fn 見出しの_x_で閉じたスレッドは_チャンネルに戻っても開かない() {
     let (mut app, [first, _], _dir) = app();
-    let name = app.channels[0].name.clone();
+    let name = app.core.channels[0].name.clone();
     app.open_thread(first);
     let mut harness = harness(app);
     harness.get_by_label("スレッドを閉じる").click();
@@ -272,10 +272,10 @@ fn 見出しの_x_で閉じたスレッドは_チャンネルに戻っても開�
 fn まとめた依頼の作業は_どのスレッドにも出し_ほかのスレッドも止まることを見せる() {
     let (mut app, [first, second], _dir) = app();
     // メンションの無い返信が 2 つのスレッドから届き、1 つの依頼にまとまって始まる。
-    let channel = app.channels[0].id.clone();
+    let channel = app.core.channels[0].id.clone();
     let posts: Vec<String> = [&first, &second]
         .map(|root| {
-            app.channels[0].post(
+            app.core.channels[0].post(
                 Member::User,
                 "続きもお願いします".to_owned(),
                 Some(root.clone()),
@@ -320,7 +320,7 @@ fn まとめた依頼の作業は_どのスレッドにも出し_ほかのスレ
             app.thread_work(0, root)
         );
         // スマホのスレッドの「作業中」も同じ。
-        let place = crate::remote_app::PhonePlace::of(&app.channels[0].id, Some(root));
+        let place = crate::remote_app::PhonePlace::of(&app.core.channels[0].id, Some(root));
         let shown = app.phone_place(&place).unwrap();
         let head: serde_json::Value = serde_json::from_str(&shown.head).unwrap();
         assert_eq!(head["working"], serde_json::json!(["a"]));
@@ -399,7 +399,7 @@ fn 離れている間に消えたスレッドは_開き直さない() {
     app.open_thread(first);
     app.select_agent(1);
     app.last_threads
-        .insert(app.channels[0].id.clone(), "無い投稿".to_owned());
+        .insert(app.core.channels[0].id.clone(), "無い投稿".to_owned());
     app.return_to_channel(0);
     assert_eq!(app.open_thread, None);
     assert!(app.last_threads.is_empty());
@@ -415,8 +415,8 @@ fn 届いた依頼の見出しを押すと_依頼したスレッドを開く() {
         Some(first.clone()),
         1.0,
     );
-    let channel = app.channels[0].id.clone();
-    let reply = app.channels[0].posts.last().unwrap().id.clone();
+    let channel = app.core.channels[0].id.clone();
+    let reply = app.core.channels[0].posts.last().unwrap().id.clone();
     assert!(app.agents[1].items.iter().any(|item| matches!(
         item,
         ChatItem::Mention { post: Some(at), .. } if *at == (channel.clone(), reply.clone())
@@ -438,7 +438,10 @@ fn awaits(app: &mut TanacodeApp, [first, second]: &[String; 2]) -> [String; 3] {
     let new = ask(app, 2, Some(second.clone()));
     let now = store::now_secs();
     for (id, ago) in [(&old, 30), (&middle, 20), (&new, 10)] {
-        let post = app.channels[0].posts.iter_mut().find(|post| post.id == *id);
+        let post = app.core.channels[0]
+            .posts
+            .iter_mut()
+            .find(|post| post.id == *id);
         post.unwrap().created_at = now - ago;
     }
     app.agents[0].pending_permission = Some(PendingPermission {
@@ -485,7 +488,7 @@ fn 確認待ちに答えたあとも_並びの続きへ進む() {
     let [new, middle, old] = awaits(&mut app, &posts);
     let mut harness = harness(app);
     let answered = |harness: &mut Harness<'static, TanacodeApp>, id: &str| {
-        let posts = &mut harness.state_mut().channels[0].posts;
+        let posts = &mut harness.state_mut().core.channels[0].posts;
         let post = posts.iter_mut().find(|post| post.id == id).unwrap();
         post.card.as_mut().unwrap().answered = Some(crate::card::CardAnswer {
             at: store::now_secs(),

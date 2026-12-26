@@ -38,7 +38,7 @@ impl TanacodeApp {
         let talk = self.talk_info(index, now);
         let agent = &self.agents[index];
         let master = self.mastered_channel(index).is_some();
-        let channel = self.channel_position(&agent.channel);
+        let channel = self.core.channel_index(&agent.channel);
         let swap = channel.and_then(|channel| self.master_swap_check(channel, index));
         let definition = template_base_name(&agent.name);
         json!({
@@ -78,7 +78,8 @@ impl TanacodeApp {
             Some(self.l.t("archive_busy"))
         } else {
             let key = &self.agents[index].key;
-            self.channels
+            self.core
+                .channels
                 .iter()
                 .any(|channel| &channel.master == key)
                 .then(|| self.l.t("archive_master"))
@@ -94,7 +95,7 @@ impl TanacodeApp {
     }
 
     fn make_master_from_phone(&mut self, index: usize) -> Value {
-        let channel = self.channel_position(&self.agents[index].channel);
+        let channel = self.core.channel_index(&self.agents[index].channel);
         match channel.and_then(|channel| Some((channel, self.master_swap_check(channel, index)?))) {
             None => json!({ "state": "gone" }),
             Some((_, Err(block))) => {
@@ -109,7 +110,7 @@ impl TanacodeApp {
 
     /// チャンネルのアーカイブしたエージェント（新しくアーカイブした順）と、その顔。
     pub(super) fn archived_members(&self, channel: usize) -> Value {
-        let archived = self.archived(&ArchiveKind::Agents(self.channels[channel].id.clone()));
+        let archived = self.archived(&ArchiveKind::Agents(self.core.channels[channel].id.clone()));
         let mut faces = serde_json::Map::new();
         let agents: Vec<Value> = archived
             .agents
@@ -139,7 +140,7 @@ impl TanacodeApp {
 
     /// アーカイブしたエージェントの worktree の削除を始めます（終わったかは、一覧を読み直して見る）。
     pub(super) fn clean_member_worktree(&mut self, channel: usize, key: &str) -> Value {
-        let id = self.channels[channel].id.clone();
+        let id = self.core.channels[channel].id.clone();
         if !self
             .archived(&ArchiveKind::Agents(id))
             .worktrees
@@ -158,7 +159,7 @@ impl TanacodeApp {
 
     /// アーカイブしたエージェントを、属していたチャンネルに戻します。
     pub(super) fn restore_member(&mut self, channel: usize, key: &str) -> Value {
-        let id = self.channels[channel].id.clone();
+        let id = self.core.channels[channel].id.clone();
         let listed = self
             .archived(&ArchiveKind::Agents(id))
             .agents

@@ -56,7 +56,7 @@ fn filled(dir: &std::path::Path, channels: usize, posts: usize) -> TanacodeApp {
         app.add_member(index, None, None);
     }
     let per = posts / channels.max(1);
-    for channel in app.channels.iter_mut() {
+    for channel in app.core.channels.iter_mut() {
         let master = channel.master.clone();
         let mut root = String::new();
         for n in 0..per {
@@ -150,24 +150,25 @@ fn perf_bench_threads() {
         let data = tempfile::tempdir().unwrap();
         let mut app = filled(dir.path(), 1, posts);
         // `filled` は始めからあるチャンネルにも同じ数を置くので、1 つ目だけに残す。
-        for channel in app.channels.iter_mut().skip(1) {
+        for channel in app.core.channels.iter_mut().skip(1) {
             channel.posts.clear();
         }
         if windowed {
             let path = data.path().join("tanacode.db");
             app.core.db = Some(Db::open(&path).unwrap());
             app.save_channel(0);
-            app.channels[0].archive = channel::PostArchive::new(Db::open_reader(&path).unwrap());
+            app.core.channels[0].archive =
+                channel::PostArchive::new(Db::open_reader(&path).unwrap());
             let chunk = crate::channel_summary::SUMMARY_CHUNK;
             let first = (posts - 400) / chunk * chunk;
-            let chunks = app.channels[0].posts[..first]
+            let chunks = app.core.channels[0].posts[..first]
                 .chunks(chunk)
                 .enumerate()
                 .map(|(index, posts)| {
                     crate::channel_summary::ChunkCounts::scan(index * chunk, posts)
                 })
                 .collect();
-            app.channels[0].shrink(first, chunks);
+            app.core.channels[0].shrink(first, chunks);
         }
         let step = |harness: &mut Harness<'static, TanacodeApp>| {
             let start = Instant::now();
@@ -183,13 +184,13 @@ fn perf_bench_threads() {
         let threads = harness.state().thread_list.rows().len();
         let reply = {
             let app = harness.state_mut();
-            let root = app.channels[0]
+            let root = app.core.channels[0]
                 .posts
                 .iter()
                 .rev()
                 .find(|post| post.parent.is_none());
             let root = root.unwrap().id.clone();
-            app.channels[0].post(
+            app.core.channels[0].post(
                 Member::User,
                 "新しい返信".to_owned(),
                 Some(root),
@@ -199,7 +200,7 @@ fn perf_bench_threads() {
         };
         // 窓の中の返信を 1 つ消したフレーム（数え直しも入る）と、そのうち並びの差し替えだけの時間。
         let delete = |app: &mut TanacodeApp| {
-            let posts = &mut app.channels[0].posts;
+            let posts = &mut app.core.channels[0].posts;
             let id = posts
                 .iter()
                 .rev()
@@ -216,28 +217,28 @@ fn perf_bench_threads() {
         delete(harness.state_mut());
         let removed = step(&mut harness);
         delete(harness.state_mut());
-        harness.state().channels[0].counts();
+        harness.state().core.channels[0].counts();
         let start = Instant::now();
         let app = harness.state_mut();
-        app.thread_list.refresh(&app.channels);
+        app.thread_list.refresh(&app.core.channels);
         let splice = start.elapsed().as_secs_f64() * 1000.0;
         // 既読のスタンプが 20 回続けて付いたフレーム（アプリの付け方と同じ道。窓の中と、窓より前）。並びは変わらない。
         let agent = harness
             .state()
-            .agent_index(&harness.state().channels[0].master);
+            .agent_index(&harness.state().core.channels[0].master);
         let stamp = |harness: &mut Harness<'static, TanacodeApp>, from: usize| {
             let mut frames = Vec::new();
             for n in 0..20 {
                 let app = harness.state_mut();
-                let id = format!("{}-{}", app.channels[0].id, from + n * 6);
+                let id = format!("{}-{}", app.core.channels[0].id, from + n * 6);
                 let read = runtime::PostsRead {
-                    channel: app.channels[0].id.clone(),
+                    channel: app.core.channels[0].id.clone(),
                     posts: [id].into_iter().collect(),
                 };
                 app.mark_posts_read(agent.unwrap(), &read);
-                app.channels[0].counts();
+                app.core.channels[0].counts();
                 let start = Instant::now();
-                app.thread_list.refresh(&app.channels);
+                app.thread_list.refresh(&app.core.channels);
                 frames.push(start.elapsed().as_secs_f64() * 1000.0);
             }
             frames.iter().copied().fold(0.0, f64::max)
@@ -261,7 +262,7 @@ fn perf_bench_threads() {
         let jump = jumps.iter().copied().fold(0.0, f64::max);
         println!(
             "PERFTHREADS posts={posts} windowed={windowed} threads={threads} channel_frame={channel:.2}ms open={open:.2}ms frame_median={median:.2}ms frame_max={max:.2}ms new_reply={reply:.2}ms delete={removed:.2}ms splice={splice:.3}ms seen_near={seen_near:.3}ms seen_far={seen_far:.3}ms scroll_max={jump:.2}ms reads={}",
-            harness.state().channels[0].archive.reads()
+            harness.state().core.channels[0].archive.reads()
         );
     }
 }
@@ -528,22 +529,22 @@ fn perf_bench_phone_lists() {
         let data = tempfile::tempdir().unwrap();
         let mut app = filled(dir.path(), channels, posts);
         // `filled` は始めからあるチャンネルにも同じ数を置くので、頼んだ数だけに残す。
-        for channel in app.channels.iter_mut().skip(channels) {
+        for channel in app.core.channels.iter_mut().skip(channels) {
             channel.posts.clear();
         }
         for n in 0..crate::remote_app::FIRST_POSTS {
-            let channel = &app.channels[n % channels];
+            let channel = &app.core.channels[n % channels];
             let post = channel.posts[n * 7].id.clone();
             let id = channel.id.clone();
-            app.saved.save(&post, &id, n as u64);
+            app.core.saved.save(&post, &id, n as u64);
         }
         if windowed {
             let path = data.path().join("tanacode.db");
             app.core.db = Some(Db::open(&path).unwrap());
-            app.window = crate::post_window::Worker::new(Some(path.clone()));
+            app.core.window = crate::post_window::Worker::new(Some(path.clone()));
             for index in 0..channels {
                 app.save_channel(index);
-                let channel = &mut app.channels[index];
+                let channel = &mut app.core.channels[index];
                 channel.archive = channel::PostArchive::new(Db::open_reader(&path).unwrap());
                 let chunk = crate::channel_summary::SUMMARY_CHUNK;
                 let first = channel.posts.len().saturating_sub(400) / chunk * chunk;
@@ -580,14 +581,14 @@ fn perf_bench_phone_lists() {
         let mut rounds: Vec<[f64; 3]> = Vec::new();
         for round in 0..40 {
             let index = round % channels;
-            let root = app.channels[index]
+            let root = app.core.channels[index]
                 .posts
                 .iter()
                 .rev()
                 .find(|post| post.parent.is_none())
                 .map(|post| post.id.clone());
-            let from = Member::Agent(app.channels[index].master.clone());
-            app.channels[index].post(from, BODY.to_owned(), root, vec![Member::User]);
+            let from = Member::Agent(app.core.channels[index].master.clone());
+            app.core.channels[index].post(from, BODY.to_owned(), root, vec![Member::User]);
             rounds.push(build(&mut app, round));
         }
         let stat = |mut times: Vec<f64>| {

@@ -53,7 +53,7 @@ impl TanacodeApp {
                 if *at <= now {
                     return self.schedule_result(Err(String::new()));
                 }
-                if root.is_some_and(|root| self.channels[index].find_any(root).is_none()) {
+                if root.is_some_and(|root| self.core.channels[index].find_any(root).is_none()) {
                     return gone;
                 }
                 let (items, shown_once) = match self.phone_attachments(&request.files) {
@@ -67,7 +67,7 @@ impl TanacodeApp {
                     let reason = self.l.t("post_images_failed");
                     return json!({ "state": "refused", "reason": reason });
                 };
-                let channel = self.channels[index].id.clone();
+                let channel = self.core.channels[index].id.clone();
                 let added = self.core.scheduled.add_post_quoting(
                     &channel,
                     root,
@@ -219,7 +219,7 @@ impl TanacodeApp {
 
     /// チャンネル（`root` があればそのスレッド）の予約した投稿の行。
     pub(super) fn phone_scheduled_posts(&self, index: usize, root: Option<&str>) -> Vec<Value> {
-        let channel = &self.channels[index].id;
+        let channel = &self.core.channels[index].id;
         self.core
             .schedule_post_cache
             .1

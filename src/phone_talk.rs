@@ -387,7 +387,7 @@ impl TanacodeApp {
             Some(place) => place
                 .posts()
                 .and_then(|(id, _)| self.phone_channel(id))
-                .and_then(|index| self.channels[index].find_any(row))
+                .and_then(|index| self.core.channels[index].find_any(row))
                 .filter(|post| !post.deleted())
                 .map(|post| post.text.clone()),
             None => self.live_agent(place).and_then(|index| {

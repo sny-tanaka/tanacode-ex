@@ -93,7 +93,7 @@ fn 選択中もスマホの一覧とエージェントの出来事と投稿が�
     let snapshot = (**link.snapshot.borrow()).clone();
     assert!(snapshot.list.contains("renamed"));
     assert!(!snapshot.waits_for("view:threads"));
-    assert!(app.channels[0].find(&post).is_some());
+    assert!(app.core.channels[0].find(&post).is_some());
     assert!(
         app.agents[2].items.iter().any(
             |item| matches!(item, ChatItem::Assistant { text, .. } if text.contains("途中まで"))
@@ -195,7 +195,7 @@ fn 追加フォルダは作業中でも入り_エージェントがいなけれ�
 #[test]
 fn チャンネルの作業フォルダは_選び始めたチャンネルに入り_追加のダイアログの定義も読み直す() {
     let (mut app, _, dir) = app();
-    let before = app.channels[0].workspace.clone();
+    let before = app.core.channels[0].workspace.clone();
     let folder = dir.path().join("picked");
     std::fs::create_dir_all(folder.join(".claude/agents")).unwrap();
     std::fs::write(
@@ -203,24 +203,24 @@ fn チャンネルの作業フォルダは_選び始めたチャンネルに入�
         "---\nname: reviewer\ndescription: test\n---\nReview.\n",
     )
     .unwrap();
-    let channel = app.channels[0].id.clone();
+    let channel = app.core.channels[0].id.clone();
     let purpose = Purpose::ChannelFolder {
         channel: channel.clone(),
     };
     app.pick(purpose.clone());
     answer(&mut app, &[]);
-    assert_eq!(app.channels[0].workspace, before);
+    assert_eq!(app.core.channels[0].workspace, before);
     app.open_add_agents(0);
     app.pick(purpose.clone());
     answer(&mut app, std::slice::from_ref(&folder));
-    assert_eq!(app.channels[0].workspace, Some(folder.clone()));
+    assert_eq!(app.core.channels[0].workspace, Some(folder.clone()));
     let adding = app.add_agents.as_ref().unwrap();
     assert!(adding.personas.iter().any(|one| one.name == "reviewer"));
     // アーカイブ済みなら変えない。
     app.pick(purpose);
-    app.channels[0].archived = true;
+    app.core.channels[0].archived = true;
     answer(&mut app, &[dir.path().to_path_buf()]);
-    assert_eq!(app.channels[0].workspace, Some(folder));
+    assert_eq!(app.core.channels[0].workspace, Some(folder));
     assert_eq!(app.last_error, app.l.t("picker_channel_gone"));
 }
 
@@ -228,7 +228,7 @@ fn チャンネルの作業フォルダは_選び始めたチャンネルに入�
 fn 編集中の欄は_同じダイアログが開いている時だけ入る() {
     let (mut app, _, dir) = app();
     let folder = dir.path().join("picked");
-    let before = app.channels[0].workspace.clone();
+    let before = app.core.channels[0].workspace.clone();
     let shown = |app: &TanacodeApp| app.channel_edit.as_ref().unwrap().workspace.clone();
     app.open_channel_edit(0);
     app.pick_field(Form::ChannelEdit);
@@ -238,7 +238,7 @@ fn 編集中の欄は_同じダイアログが開いている時だけ入る() {
     answer(&mut app, std::slice::from_ref(&folder));
     assert_eq!(shown(&app), Some(folder.clone()));
     // 保存を押すまで、チャンネルは変わらない。
-    assert_eq!(app.channels[0].workspace, before);
+    assert_eq!(app.core.channels[0].workspace, before);
     // 閉じて開き直したダイアログには入れない。
     app.pick_field(Form::ChannelEdit);
     app.open_channel_edit(0);
@@ -305,7 +305,7 @@ fn 添付は_別の場所を表示していても選び始めた入力欄に入�
     let folder = dir.path().join("docs");
     std::fs::create_dir(&folder).unwrap();
     app.sync_drafts();
-    let channel = ComposerKey::Channel(app.channels[0].id.clone());
+    let channel = ComposerKey::Channel(app.core.channels[0].id.clone());
     app.pick_attachments(channel.clone());
     answer(&mut app, &[]);
     assert!(!app.attachments.contains_key(&channel));
@@ -386,7 +386,7 @@ fn 案内の作業フォルダは_最初のチャンネルを作る前だけ入�
     app.pick(Purpose::WelcomeFolder);
     answer(&mut app, std::slice::from_ref(&folder));
     assert_eq!(app.core.settings.workspace, before);
-    app.channels.clear();
+    app.core.channels.clear();
     app.pick(Purpose::WelcomeFolder);
     answer(&mut app, std::slice::from_ref(&folder));
     assert_eq!(app.core.settings.workspace, Some(folder));
@@ -409,8 +409,8 @@ fn 添付のボタンは選択を始める() {
     assert_eq!(
         app.picker.purpose_for_test(),
         Some(&Purpose::Attach {
-            key: ComposerKey::Channel(app.channels[0].id.clone()),
-            channel: Some(app.channels[0].id.clone()),
+            key: ComposerKey::Channel(app.core.channels[0].id.clone()),
+            channel: Some(app.core.channels[0].id.clone()),
         })
     );
 }

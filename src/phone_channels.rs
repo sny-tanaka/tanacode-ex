@@ -136,7 +136,7 @@ impl TanacodeApp {
                     &|key: &str| self.agent_live(key),
                     self.agent_awaits(),
                 );
-                self.send_inbox_bodies(collected.wanted);
+                self.core.send_inbox_bodies(collected.wanted);
                 self.phone.inbox = collected.items;
                 self.phone.inbox_authors = self
                     .phone

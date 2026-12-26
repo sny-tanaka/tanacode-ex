@@ -4,9 +4,9 @@
 //! 画面は Runtime の出来事（`UiEvent`）を受けて描くだけで、会話の進行やツールの実行は持ちません。
 
 use crate::core::{
-    AddedPost, ArchiveDeleted, CandidateFacts, Command, Core, DeleteJob, Effect, Failure,
-    PostChangeError, PostImages, PrefixEdit, PruneWait, SYNC_TICK, ScheduleChange, Stored,
-    ViewedPlace, build_candidates, gate_allows_delete,
+    AddedPost, CandidateFacts, Command, Core, DeleteJob, Effect, Failure, KeptPosts,
+    PostChangeError, PostImages, PruneWait, SYNC_TICK, ScheduleChange, Stored, ViewedPlace,
+    WantError, Widening, build_candidates, gate_allows_delete, head_hidden,
 };
 use crate::judge::{InsertedText, Task, TaskSource, TextPart, UserText};
 use crate::jump_latest::JumpToLatest;
@@ -193,33 +193,6 @@ struct Spacer {
     rows: usize,
     /// その幅で測った行の平均から決めたか（偽なら仮の高さで、次のフレームに決め直す）。
     measured: bool,
-}
-
-/// 窓を 1 度なめた答え（`TanacodeApp::scan_window`）。
-struct WindowScan<'a> {
-    /// 縮めてよい頭の上限（区切りの頭）。
-    limit: usize,
-    /// 直下の印の投稿と、その全体の位置（窓の中にあれば）。
-    mark: Option<(usize, &'a Post)>,
-    /// 窓の中の、直下の最初の未読に数え得る投稿の全体の位置。
-    first_unread: Option<usize>,
-}
-
-/// 裏の糸で読んだ投稿 `post` に、頼んだとき（`since`）より後の直しを当てます（一番新しい物）。
-fn patched_post(edits: &[PrefixEdit], channel: &str, since: u64, post: &mut Post) {
-    if let Some(edit) = edits
-        .iter()
-        .rev()
-        .find(|edit| edit.channel == channel && edit.seq > since && edit.post.id == post.id)
-    {
-        *post = edit.post.clone();
-    }
-}
-
-/// 覚えた「窓の頭の 1 つ前に描く直下の投稿」が、もう直下に出ない（消して、返信も無い）か。そのときは、その前の
-/// 投稿を裏の糸で読み直す（`TanacodeApp::refresh_heads`。全部を持つときと同じ投稿と比べるため）。
-fn head_hidden(post: &Post, counts: &crate::channel_counts::ChannelCounts) -> bool {
-    post.deleted() && !counts.thread(&post.id).is_some_and(|fold| fold.count > 0)
 }
 
 /// 窓の頭の行の 1 つ前に描く、直下の投稿（窓より前で直下に出る最後の投稿。窓の頭が 0 なら無い）。覚えた投稿が
@@ -9854,71 +9827,23 @@ impl TanacodeApp {
         }
     }
 
-    /// チャンネル `channel` の投稿 `id` を窓に入れたい（飛ぶ先・開くスレッドの根）。窓の中なら何もせず真。窓より前
-    /// なら、その投稿の `WINDOW_MARGIN` 前まで窓を広げる読みを裏の糸で始め、偽（読み終えたら、次のフレームで窓に入る）。
-    /// 無い投稿は真（前と同じく、送らない・開かない）。読めなければ知らせて偽（呼んだ側が送る先を外す）。
+    /// チャンネル `channel` の投稿 `id` を範囲に入れます（`Core::want_post`）。読めない・依頼できないときは、知らせて `Err`
+    /// （呼んだ側が送る先を外す）。
     fn want_post(&mut self, channel: usize, id: &str) -> Result<bool, ()> {
-        let held = &self.core.channels[channel];
-        if held.posts.first() == 0 || held.find(id).is_some() {
-            return Ok(true);
-        }
-        match held.archive.place(&held.id, id) {
-            crate::channel_counts::MarkPlace::At(at, _) if at < held.posts.first() => {
-                self.core.window_wants.push((held.id.clone(), at));
-                // 頼めなければ（保存しない・裏の糸を立てられない）、知らせて外した（`widen_failed`）。
-                if self.request_widen(channel) {
-                    Ok(false)
-                } else {
-                    Err(())
-                }
+        self.core.want_post(channel, id).map_err(|error| {
+            let detail = self.l.t("posts_unreadable");
+            match error {
+                WantError::Unreadable => self.notify_failure("post_read_failed", detail),
+                WantError::NotSent => self.widen_failed(channel, detail),
             }
-            crate::channel_counts::MarkPlace::Unreadable(_) => {
-                self.notify_failure("post_read_failed", self.l.t("posts_unreadable"));
-                Err(())
-            }
-            _ => Ok(true),
-        }
-    }
-
-    /// チャンネル `channel` に、窓に入れたい投稿（`window_wants`）があれば、一番古い物まで窓を広げる読みを頼みます
-    /// （同じ頼みは重ねない）。届いた物は外します。頼めなければ、知らせて待ちを外し（`widen_failed`）、偽。
-    fn request_widen(&mut self, channel: usize) -> bool {
-        let held = &self.core.channels[channel];
-        let first = held.posts.first();
-        let id = held.id.clone();
-        self.core
-            .window_wants
-            .retain(|(want, at)| *want != id || *at < first);
-        let Some(at) = self
-            .core
-            .window_wants
-            .iter()
-            .filter(|(want, _)| *want == id)
-            .map(|(_, at)| *at)
-            .min()
-        else {
-            return true;
-        };
-        let from = crate::post_window::head_for(at);
-        let job = crate::post_window::Job::Widen(crate::post_window::WidenJob {
-            channel: id.clone(),
-            from,
-            to: first,
-            since: self.core.edit_seq,
-            generation: self.core.window_generation,
-        });
-        if self.core.window.send(job) {
-            return true;
-        }
-        self.widen_failed(channel, self.l.t("posts_unreadable"));
-        false
+        })
     }
 
     /// 窓を広げられなかった（頼めなかった・読めなかった）: 知らせ、そのチャンネルの待ちと、送る先と、開こうとした
     /// スレッドを外します（窓の外のまま、読み込み中で残さない）。
     fn widen_failed(&mut self, channel: usize, error: impl std::fmt::Display) {
         let id = self.core.channels[channel].id.clone();
-        self.core.window_wants.retain(|(want, _)| *want != id);
+        self.core.forget_wants(&id);
         if self.view() == View::Channel(channel) {
             if self
                 .scroll_to_post
@@ -9936,95 +9861,18 @@ impl TanacodeApp {
         self.notify_failure("post_read_failed", error);
     }
 
-    /// 窓を縮めたいチャンネル（`shrink_wanted`）の要約を、裏の糸で作るよう頼みます（チャンネルごとに 1 つまで）。
-    /// DB は手元と同じでなければならないので、先に手元の変えた所を書きます（書けなければ、このフレームは頼まない）。
-    /// 作っている間の手元の直しは控え（`Posts::track`）、受け取るときにその区切りだけ手元から作り直します。
-    fn request_builds(&mut self) {
-        let wanted: Vec<String> = self.core.shrink_wanted.iter().cloned().collect();
-        for id in wanted {
-            let Some(index) = self.core.channel_index(&id) else {
-                self.core.shrink_wanted.remove(&id);
-                continue;
-            };
-            if self.core.channels[index].posts.first() > 0 || self.core.channels[index].archived {
-                self.core.shrink_wanted.remove(&id);
-                continue;
-            }
-            if self.core.window.building(&id) || !self.flushed_for_window(index) {
-                continue;
-            }
-            let held = &mut self.core.channels[index];
-            let job = crate::post_window::BuildJob {
-                channel: id.clone(),
-                from: 0,
-                to: None,
-                total: held.posts.total(),
-                mark: held.read.get(channel::ReadPlace::Top).map(str::to_owned),
-                base: crate::post_window::BasePrefix(held.prefix.clone()),
-            };
-            held.posts.track();
-            if !self.core.window.send(crate::post_window::Job::Build(job)) {
-                self.core.shrink_wanted.remove(&id);
-            }
-        }
-    }
-
-    /// 読み足して広がったチャンネル（`widened`）のうち、遠い所を捨てられるか見る物を `trim_wanted` に移し
-    /// ます。見なくなったチャンネルは、すぐに見ます。見ているチャンネルは、一番下に戻ったとき（`channel_view`）か、
-    /// 読み足してから `TRIM_AFTER` が経ったときに見ます。要約を作れなかった・頼めなかったチャンネルは、見ている・
-    /// 見ていないによらず、頼み直してよい時刻（`trim_retry`。`TRIM_RETRY` 後）まで見ず、その時刻に見ます。
-    ///
-    /// 時刻を待つ間は、毎フレーム残りの時間で描き直しを頼みます（egui は、頼んだ待ちをフレームごとに捨てて頼み
-    /// 直させるため。下書きの `SAVE_DELAY` と同じ形）。待つ物が無ければ頼まないので、見回りにはなりません。
+    /// 遠い所を捨てられるか見るチャンネルを集め（`Core::collect_trims`）、次に見る時刻の描き直しを頼みます。
     fn collect_trims(&mut self) {
-        let viewed = match self.view() {
-            View::Channel(index) => self
-                .core
-                .channels
-                .get(index)
-                .map(|channel| channel.id.clone()),
-            _ => None,
-        };
-        let now = std::time::Instant::now();
-        let mut wait: Option<std::time::Duration> = None;
-        let mut wait_until = |at: std::time::Instant| {
-            let left = at - now;
-            wait = Some(wait.map_or(left, |wait| wait.min(left)));
-        };
-        let due = match self.core.trim_due {
-            Some(at) if now >= at => {
-                self.core.trim_due = None;
-                true
-            }
-            Some(at) => {
-                wait_until(at);
-                false
-            }
-            None => false,
-        };
-        // 頼み直してよい時刻が来たチャンネルは、見ているチャンネルでもここで見る（もう広がっていなければ外すだけ）。
-        let mut retried = HashSet::new();
-        let widened = &self.core.widened;
-        self.core.trim_retry.retain(|id, at| {
-            if now < *at && widened.contains(id) {
-                return true;
-            }
-            retried.insert(id.clone());
-            false
-        });
-        for at in self.core.trim_retry.values() {
-            wait_until(*at);
-        }
-        for id in &self.core.widened {
-            // スマホが開いている間は捨てない（捨てると、また読み足すことになる）。
-            if self.core.trim_retry.contains_key(id) || self.phone_reads(id) {
-                continue;
-            }
-            if due || retried.contains(id) || viewed.as_ref() != Some(id) {
-                self.core.trim_wanted.insert(id.clone());
-            }
-        }
-        if let Some(wait) = wait {
+        // スマホが開いているかは、読み足したチャンネルがあるときだけ調べる。
+        let phone: HashSet<String> = self
+            .core
+            .widened
+            .iter()
+            .filter(|id| self.phone_reads(id))
+            .cloned()
+            .collect();
+        let shown = self.shown_channel_id();
+        if let Some(wait) = self.core.collect_trims(shown.as_deref(), &phone) {
             self.trim_repaint_after(wait);
         }
     }
@@ -10040,102 +9888,30 @@ impl TanacodeApp {
         }
     }
 
-    /// チャンネル `id` の遠い所を捨てる頼みが失敗した: 広がった印を戻し、`TRIM_RETRY` 後まで頼み直しません。
-    fn trim_failed(&mut self, id: &str) {
-        self.core.widened.insert(id.to_owned());
-        self.core.trim_retry.insert(
-            id.to_owned(),
-            std::time::Instant::now() + crate::post_window::TRIM_RETRY,
-        );
-    }
-
-    /// 遠い所を捨てたいチャンネル（`trim_wanted`）の、外す範囲の要約を裏の糸で作るよう頼みます（DB から読む。
-    /// 外す投稿は手元にもあるが、画面の糸ではなめない）。窓を広げている・要約を作っている間は待ちます。書けない
-    /// チャンネルは、書けるまで頼みません（`flushed_for_window`）。外せる所が無ければ、見ていないチャンネルは
-    /// 広がった印も外します（見ているチャンネルは、一番下に戻ったときなどにまた見る）。
+    /// 遠い所を捨てる要約の作成を依頼します（`Core::request_trim`）。残す投稿は、チャンネルごとにここで集めます。
     fn request_trims(&mut self) {
         let wanted: Vec<String> = self.core.trim_wanted.iter().cloned().collect();
         for id in wanted {
-            let Some(index) = self.core.channel_index(&id) else {
-                self.core.trim_wanted.remove(&id);
-                self.core.widened.remove(&id);
+            let Some(index) = self.on_core(|core| core.trim_ready(&id)) else {
                 continue;
             };
-            // 頼み直してよい時刻の前（一番下に戻ったなど、ほかの出来事で入った）: 頼まず、時刻に `collect_trims` が見る。
-            if self.core.trim_retry.contains_key(&id) {
-                self.core.trim_wanted.remove(&id);
-                continue;
-            }
-            if self.core.window.building(&id)
-                || self.core.window.widening(&id)
-                || !self.flushed_for_window(index)
-            {
-                continue;
-            }
-            self.core.trim_wanted.remove(&id);
-            let Some(to) = self.trim_target(index) else {
-                if self.view() != View::Channel(index) {
-                    self.core.widened.remove(&id);
-                }
-                continue;
-            };
-            self.core.widened.remove(&id);
-            let held = &mut self.core.channels[index];
-            let job = crate::post_window::BuildJob {
-                channel: id.clone(),
-                from: held.posts.first(),
-                to: Some(to),
-                total: held.posts.total(),
-                mark: None,
-                base: crate::post_window::BasePrefix(held.prefix.clone()),
-            };
-            held.posts.track();
-            // 頼めなければ（裏の糸が止まった。知らせは `Worker` が出す）、広がった印を戻し、`TRIM_RETRY` 後まで頼み
-            // 直さない（描くたびに糸を立て直さない）。
-            if !self.core.window.send(crate::post_window::Job::Build(job)) {
-                self.trim_failed(&id);
-            }
+            let kept = self.kept_posts(index, true);
+            let shown = self.view() == View::Channel(index);
+            self.core.request_trim(index, &kept, shown);
         }
     }
 
-    /// 遠い所を捨てるときの新しい窓の頭（区切りの頭）。起動時と同じ決まり（`head_of`。直下の既読の印・最初の未読・
-    /// 末尾から `WINDOW_MIN`）で決めた頭と、捨てない物（`shrink_limit`）より前で、今の窓の頭から `TRIM_MIN` 以上
-    /// 外せるときだけ返します。印の位置・最初の未読が手元で決められないとき（印が窓より前・窓より前に未読がある）は
-    /// 捨てません。
-    fn trim_target(&self, index: usize) -> Option<usize> {
-        use crate::post_window::{TRIM_MIN, TopMark, window_head};
-        let held = &self.core.channels[index];
-        let first = held.posts.first();
-        let total = held.posts.total();
-        if held.archived || first + TRIM_MIN > total {
-            return None;
-        }
-        let mark_id = held.read.get(channel::ReadPlace::Top);
-        // 印が無く、窓より前に未読がある: 最初の未読は窓より前なので、捨てられる所は無い。
-        if mark_id.is_none() && held.prefix.unread_after(None, None).posts > 0 {
-            return None;
-        }
-        let scan = self.scan_window(index, true, mark_id);
-        let mark = match mark_id {
-            None => TopMark::None,
-            // 印が窓の中に無い: 窓より前か、無い投稿か（手元では見分けられない）。捨てない。
-            Some(_) => TopMark::of(Some(scan.mark?)),
-        };
-        let to = window_head(mark, scan.first_unread, total).min(scan.limit);
-        (to >= first + TRIM_MIN).then_some(to)
-    }
-
-    /// 窓を 1 度だけなめて、縮めてよい頭の上限（`shrink_limit`）と、直下の印 `mark` の位置と投稿・最初の未読の
-    /// 位置（遠い所を捨てるときの窓の頭）を出します（残す投稿ごとに窓をなめ直さない）。
-    fn scan_window<'a>(&'a self, index: usize, trim: bool, mark: Option<&str>) -> WindowScan<'a> {
+    /// 範囲を縮めても残す投稿（`Core::shrink_limit`）: 見ている一番上の行・開いているスレッドの根・移動する先・編集中の
+    /// 投稿・画像の拡大と削除の確認のダイアログの投稿。遠い所を捨てるとき（`trim`）は、下書きのあるスレッドの根も残します。
+    fn kept_posts(&self, index: usize, trim: bool) -> KeptPosts {
         let channel = &self.core.channels[index];
         let viewed = self.view() == View::Channel(index);
-        let mut keep: HashSet<&str> = HashSet::new();
+        let mut keep: HashSet<String> = HashSet::new();
         if viewed {
-            keep.extend(self.open_thread.as_deref());
-            keep.extend(self.scroll_to_post.as_deref());
+            keep.extend(self.open_thread.clone());
+            keep.extend(self.scroll_to_post.clone());
         }
-        keep.extend(self.editing_post.as_deref());
+        keep.extend(self.editing_post.clone());
         for (channel_id, post) in [
             self.viewing_image
                 .as_ref()
@@ -10148,11 +9924,16 @@ impl TanacodeApp {
         .flatten()
         {
             if *channel_id == channel.id {
-                keep.insert(post);
+                keep.insert(post.clone());
             }
         }
         if trim {
-            keep.extend(self.drafts.thread_roots(&channel.id));
+            keep.extend(
+                self.drafts
+                    .thread_roots(&channel.id)
+                    .into_iter()
+                    .map(str::to_owned),
+            );
         }
         // 遠い所を捨てるとき、一番下に付いていれば起動したときと同じ（見えている一番上は見ない。少し上へ戻せば、
         // 起動したあとと同じに空け場所から読み足す）。見ていないチャンネルも見ない。
@@ -10160,46 +9941,16 @@ impl TanacodeApp {
             .channel_tops
             .get(&channel.id)
             .filter(|top| !trim || (viewed && !top.bottom))
-            .map(|top| top.post.as_str());
-        let keep_above = if trim {
-            crate::post_window::TRIM_KEEP_ABOVE
-        } else {
-            0
-        };
-        let first = channel.posts.first();
-        let mut limit = channel.posts.total();
-        let mut scan = WindowScan {
-            limit: 0,
-            mark: None,
-            first_unread: None,
-        };
-        for (offset, post) in channel.posts.iter().enumerate() {
-            let at = first + offset;
-            if keep.contains(post.id.as_str()) {
-                limit = limit.min(at);
-            }
-            if top == Some(post.id.as_str()) {
-                limit = limit.min(at.saturating_sub(keep_above));
-            }
-            if mark == Some(post.id.as_str()) {
-                scan.mark = Some((at, post));
-            }
-            if scan.first_unread.is_none() && crate::post_window::top_unread(post) {
-                scan.first_unread = Some(at);
-            }
-        }
-        let chunk = crate::channel_summary::SUMMARY_CHUNK;
-        scan.limit = limit / chunk * chunk;
-        scan
+            .map(|top| top.post.clone());
+        KeptPosts { posts: keep, top }
     }
 
-    /// 窓を縮めてよい頭の上限（全体の位置。区切りの頭）。見ている一番上の行・開いているスレッドの根・飛んでいる
-    /// 先・直している投稿・画像の拡大の窓と消す確かめの窓の投稿より前だけを縮めます（見ている物を手元から外さない）。
-    /// 遠い所を捨てるとき（`trim`）は、見ているチャンネルでは見えている一番上から `TRIM_KEEP_ABOVE` 前までを残し、
-    /// 見ていないチャンネルでは見えていた一番上を見ません（戻ったら、窓より前なら広げてから合わせる。
-    /// `select_channel`）。下書きのあるスレッドの根より前だけにします。
-    fn shrink_limit(&self, index: usize, trim: bool) -> usize {
-        self.scan_window(index, trim, None).limit
+    /// 表示中のチャンネルの ID（フォーカスによらない）。
+    fn shown_channel_id(&self) -> Option<String> {
+        let View::Channel(index) = self.view() else {
+            return None;
+        };
+        Some(self.core.channels.get(index)?.id.clone())
     }
 
     /// 見ているチャンネルの窓を広げる・縮める前に、見えている一番上の投稿とずれを、合わせ直す投稿にします（足した・
@@ -10222,124 +9973,27 @@ impl TanacodeApp {
         self.spacer_heights.remove(&id);
     }
 
-    /// 窓より前の空け場所が見えた: 窓の頭から `WINDOW_PREPEND_CHUNKS` 区切りまで広げる読みを頼みます（空け場所が
-    /// 見えている間は、読み終えるたびに次を頼む）。
+    /// 範囲より前の空いた場所が見えたので、範囲を広げます（`Core::widen_for_spacer`）。
     fn widen_for_spacer(&mut self, index: usize) {
-        let held = &self.core.channels[index];
-        let first = held.posts.first();
-        if first == 0 || self.core.window.widening(&held.id) {
-            return;
+        if !self.core.widen_for_spacer(index) {
+            self.widen_failed(index, self.l.t("posts_unreadable"));
         }
-        let chunk = crate::channel_summary::SUMMARY_CHUNK;
-        let from = first.saturating_sub(crate::post_window::WINDOW_PREPEND_CHUNKS * chunk);
-        // `head_for` は WINDOW_MARGIN 前の区切りまで広げるので、その分だけ先を頼む。
-        let at = (from + crate::post_window::WINDOW_MARGIN).min(first - 1);
-        self.core.window_wants.push((held.id.clone(), at));
-        self.request_widen(index);
     }
 
-    /// 窓を縮めるための要約の答え（`request_builds`・`request_trims`）。作っている間に手元で直した区切りは、その
-    /// 区切りだけ手元から作り直し、縮めてよい所（`shrink_limit`。受け取るときの見ている所で決め直す）までで縮めます。
-    /// 頼んだときと窓の頭が違えば（読み足した・ほかに縮めた）、捨てます。
+    /// 範囲を縮めるための要約の答えを反映し（`Core::window_built`）、縮めたら、見ている投稿に合わせ直します。
     fn window_built(
         &mut self,
         job: &crate::post_window::BuildJob,
         read: Result<crate::post_window::Built, crate::post_window::ReadError>,
     ) {
-        let trim = job.to.is_some();
-        let Some(index) = self.core.channel_index(&job.channel) else {
-            self.core.shrink_wanted.remove(&job.channel);
-            return;
-        };
-        let held = &mut self.core.channels[index];
-        let edits = held.posts.take_edits();
-        if held.posts.first() != job.from {
-            self.core.shrink_wanted.remove(&job.channel);
-            return;
-        }
-        let crate::post_window::Built {
-            head,
-            mut chunks,
-            ready,
-        } = match read {
-            Ok(built) => built,
-            // 作れなければ、縮めずに全部を持ち続ける（前と同じ）。遠い所を捨てるときは、広がった印を戻し、見ている・
-            // 見ていないによらず `TRIM_RETRY` 後まで頼み直さない（`trim_failed`・`collect_trims`）。
-            Err(_) => {
-                self.core.shrink_wanted.remove(&job.channel);
-                if trim {
-                    self.trim_failed(&job.channel);
-                }
-                return;
-            }
-        };
-        // 位置の分からない変え方をした（まれ）: 作り直す（次のフレームでまた頼む）。
-        let Some(edits) = edits else {
-            if trim {
-                self.core.trim_wanted.insert(job.channel.clone());
-                self.core.widened.insert(job.channel.clone());
-            }
-            return;
-        };
-        let chunk = crate::channel_summary::SUMMARY_CHUNK;
-        let mut dirty: Vec<usize> = edits
-            .into_iter()
-            .filter_map(|at| at.checked_sub(job.from))
-            .map(|at| at / chunk)
-            .filter(|&index| index < chunks.len())
-            .collect();
-        dirty.sort_unstable();
-        dirty.dedup();
-        // 裏の糸が重ねた答えまで作った要約は、作り直す区切りが無く、窓より前の要約が頼んだときと同じ版のときだけ
-        // 使う（遅れて届いた答えで、間に要約が替わっていれば捨てる）。
-        let mut ready =
-            (dirty.is_empty() && held.prefix.rev() == job.base.0.rev()).then_some(ready);
-        for at in dirty {
-            chunks[at] = crate::channel_summary::ChunkCounts::scan(
-                job.from + at * chunk,
-                &held.posts[at * chunk..(at + 1) * chunk],
-            );
-        }
-        // 手元の変えた所が DB に書けていなければ、縮めない（書けていない変更が手元から消えるため）。次のフレームで
-        // 作り直しを頼む。
-        if !self.flushed_for_window(index) {
-            if trim {
-                self.core.trim_wanted.insert(job.channel.clone());
-                self.core.widened.insert(job.channel.clone());
-            }
-            return;
-        }
-        self.core.shrink_wanted.remove(&job.channel);
-        let first = head.min(self.shrink_limit(index, trim));
-        // 遠い所を捨てるときは、受け取るときの見ている所で決め直しても `TRIM_MIN` 以上外せるときだけ（頼んでから上へ
-        // 戻した: 少しだけ捨てて、すぐ読み直すことはしない）。広がった印は残し、次の出来事でまた見る。
-        if trim && first < job.from + crate::post_window::TRIM_MIN {
-            self.core.widened.insert(job.channel.clone());
-            return;
-        }
-        if first <= job.from {
-            return;
-        }
-        // 見ている所などで、作った区切りの一部だけを使うときも、裏の糸の要約は使わない（区切りが違う）。
-        if first != head {
-            ready = None;
-        }
-        chunks.truncate((first - job.from) / chunk);
-        let saved =
-            self.core.saved_posts.get(&job.channel) == Some(&self.core.channels[index].posts.rev());
-        self.window_shrink_anchor(index);
-        self.window_changed(index);
-        let held = &mut self.core.channels[index];
-        // 裏の糸の要約を使えなければ、今の形のとおり画面の糸で区切りを足して重ねる（答えは同じ）。
-        match ready {
-            Some(prefix) => held.shrink_to(first, prefix),
-            None => held.shrink(first, chunks),
-        }
-        // 外したのは DB にある投稿なので、書き直さない（書いた版も合わせる）。
-        if saved {
-            self.core
-                .saved_posts
-                .insert(job.channel.clone(), held.posts.rev());
+        let index = self.core.channel_index(&job.channel);
+        let kept = index
+            .map(|index| self.kept_posts(index, job.to.is_some()))
+            .unwrap_or_default();
+        let shrunk = self.on_core(|core| core.window_built(job, read, &kept));
+        if let Some(index) = index.filter(|_| shrunk) {
+            self.window_shrink_anchor(index);
+            self.window_changed(index);
         }
     }
 
@@ -10347,28 +10001,7 @@ impl TanacodeApp {
     #[cfg(test)]
     fn request_inbox_bodies(&mut self) {
         let wanted = crate::inbox::far_wanted(&self.core.channels);
-        self.send_inbox_bodies(wanted);
-    }
-
-    /// 受信箱の行の本文 `wanted`（チャンネルの ID と投稿の ID）を、裏の糸で読むよう頼みます。
-    fn send_inbox_bodies(&mut self, wanted: Vec<(String, Vec<String>)>) {
-        for (channel, ids) in wanted {
-            let Some(index) = self.core.channel_index(&channel) else {
-                continue;
-            };
-            let mut job = crate::post_window::PrefetchJob {
-                channel,
-                ids,
-                forgets: self.core.channels[index].archive.forgets(),
-            };
-            // 頼んだあとに一部をほかの所で読むと ID の並びが変わるので、頼みごとではなく ID ごとに重なりを除く。
-            self.core.window.drop_requested(&mut job);
-            if !job.ids.is_empty() {
-                self.core
-                    .window
-                    .send(crate::post_window::Job::Prefetch(job));
-            }
-        }
+        self.core.send_inbox_bodies(wanted);
     }
 
     /// 裏の糸の答えを受け取ります（毎フレーム。答えが無ければ何もしない）。窓を広げた答えは、読み始めたときから
@@ -10377,7 +10010,7 @@ impl TanacodeApp {
     fn finish_window_jobs(&mut self) {
         self.forget_unseen_wants();
         self.refresh_heads();
-        self.request_builds();
+        self.on_core(Core::request_builds);
         // 捨てる道（集める・頼む・答えを受け取る）が頼んだ描き直しは、このフレームの分だけを控える（テスト用）。
         #[cfg(test)]
         {
@@ -10390,244 +10023,74 @@ impl TanacodeApp {
             match done {
                 Done::Widen(job, read) => self.window_widened(&job, *read),
                 Done::Build(job, read) => self.window_built(&job, read),
-                Done::Summarize(
-                    crate::post_window::SummarizeJob {
-                        channel,
-                        index,
-                        rev,
-                    },
-                    read,
-                ) => {
-                    let Some(at) = self.core.channel_index(&channel) else {
-                        continue;
-                    };
-                    match read {
-                        Ok(counts) => {
-                            let held = &mut self.core.channels[at];
-                            if let Some(prefix) = held.prefix.replaced(index, rev, *counts) {
-                                held.prefix = prefix;
-                            }
-                        }
-                        // 作り直せなければ、1 件分を先に直した要約のまま使う（数は合っている。スレッドの最後の
-                        // 時刻と加わった人だけが前のまま）。次にその区切りを直したときに、また作り直す。
-                        Err(error) => {
-                            let held = &mut self.core.channels[at];
-                            if let Some(prefix) = held.prefix.settled(index, rev) {
-                                held.prefix = prefix;
-                            }
-                            let detail = error.detail(|key| self.l.t(key));
-                            self.notify_failure("post_read_failed", detail);
-                        }
+                Done::Summarize(job, read) => {
+                    if let Some(error) = self.core.summarized(&job, read) {
+                        let detail = error.detail(|key| self.l.t(key));
+                        self.notify_failure("post_read_failed", detail);
                     }
-                    self.core.request_summaries(at);
                 }
                 Done::Head(job, read) => {
-                    let Some(at) = self.core.channel_index(&job.channel) else {
-                        continue;
-                    };
-                    match read {
-                        // 窓の頭が頼んだときと同じときだけ替える（動いていれば、広げた・縮めた方が覚え直して
-                        // いる）。読んでいる間に直した投稿なら、直した形に差し替える（もう直下に出ない形なら、次の
-                        // フレームでその前を読み直す）。替えた答えがまだ直下に出ない形なら、同じ頼みは続けない
-                        // （`head_settled`）。
-                        Ok(head) => {
-                            let head = head.map(|post| {
-                                let mut post = *post;
-                                patched_post(
-                                    &self.core.prefix_edits,
-                                    &job.channel,
-                                    job.since,
-                                    &mut post,
-                                );
-                                post
-                            });
-                            let held = &mut self.core.channels[at];
-                            if held.posts.first() == job.before {
-                                held.before_head = head;
-                                let counts = held.counts();
-                                if held
-                                    .before_head
-                                    .as_ref()
-                                    .is_some_and(|post| head_hidden(post, &counts))
-                                {
-                                    self.core.head_settled = Some(job);
-                                }
-                            }
-                        }
-                        // 読めなければ、しばらく頼み直さない（見た目だけなので知らせない）。読む口の待ちとは
-                        // 分け（受信箱の行を消さない）、読み直してよくなる時刻に描き直しを頼む。
-                        Err(_) => {
-                            self.core.head_retry_at =
-                                Some(std::time::Instant::now() + crate::channel::ARCHIVE_RETRY);
-                            self.ctx
-                                .request_repaint_after(crate::channel::ARCHIVE_RETRY);
-                        }
+                    if let Some(wait) = self.core.head_read(job, read) {
+                        self.ctx.request_repaint_after(wait);
                     }
                 }
-                Done::Prefetch(
-                    crate::post_window::PrefetchJob {
-                        channel,
-                        ids,
-                        forgets,
-                    },
-                    read,
-                ) => {
-                    let Some(at) = self.core.channel_index(&channel) else {
-                        continue;
-                    };
-                    match read {
-                        // 読んでいる間に覚えを捨てていれば（直した）、覚えない。次に描くときに読み直しを頼む。
-                        Ok(found) => {
-                            self.core.inbox_read_failed = false;
-                            self.core.channels[at]
-                                .archive
-                                .remember(&channel, forgets, &ids, found);
-                        }
-                        // 読めなければ、しばらく頼み直さない（毎フレーム読み直さない。読み直しの時刻に描き直す）。
-                        // 知らせは、続けて読めない間は初めの 1 度だけ。
-                        Err(error) => {
-                            self.core.channels[at].archive.fail();
-                            if !std::mem::replace(&mut self.core.inbox_read_failed, true) {
-                                let detail = error.detail(|key| self.l.t(key));
-                                self.notify_failure("post_read_failed", detail);
-                            }
-                        }
+                Done::Prefetch(job, read) => {
+                    if let Some(error) = self.core.bodies_read(&job, read) {
+                        let detail = error.detail(|key| self.l.t(key));
+                        self.notify_failure("post_read_failed", detail);
                     }
                 }
             }
         }
-        // 待っている頼みが使わない直しの控えは捨てる（頼みが無くなれば空になる。増える一方にならない）。
-        let window = &self.core.window;
-        self.core.prefix_edits.retain(|edit| {
-            window
-                .oldest_since(&edit.channel)
-                .is_some_and(|since| edit.seq > since)
-        });
+        self.core.drop_prefix_edits();
     }
 
-    /// 見ているチャンネルの、覚えた「窓の頭の 1 つ前に描く直下の投稿」がもう直下に出ない（消した）なら、その前の
-    /// 投稿を裏の糸で読み直すよう頼みます（同じ頼みは重ねない。読み直しを待っている間は頼まない）。
     fn refresh_heads(&mut self) {
-        let View::Channel(index) = self.view() else {
-            return;
-        };
-        let Some(held) = self.core.channels.get(index) else {
-            return;
-        };
-        if held.posts.first() == 0
-            || self
-                .core
-                .head_retry_at
-                .is_some_and(|at| std::time::Instant::now() < at)
-        {
-            return;
+        if let View::Channel(index) = self.view() {
+            self.on_core(|core| core.refresh_head(index));
         }
-        let Some(head) = held.before_head.as_ref() else {
-            return;
-        };
-        if !head_hidden(head, &held.counts()) {
-            return;
-        }
-        // 裏の糸は DB を読むので、手元の窓の変えた所（返信を消したなど）を先に書く。書けない間は、DB が手元より
-        // 古く、答えもまだ出ない形のままなので頼まない（書けないことは `flush_posts` が 1 度だけ知らせる。書けたら
-        // 次のフレームで頼む）。
-        let id = held.id.clone();
-        if !self.flushed_for_window(index) {
-            return;
-        }
-        let held = &self.core.channels[index];
-        let job = crate::post_window::HeadJob {
-            channel: id,
-            before: held.posts.first(),
-            since: self.core.edit_seq,
-        };
-        // 同じ窓の頭と直しの番号で読んだ答えが、まだ直下に出ない形だった: 何かが変わるまで続けて頼まない（読む→起こす→
-        // 頼むを回し続けない）。
-        if self.core.head_settled.as_ref() == Some(&job) {
-            return;
-        }
-        self.core.head_retry_at = None;
-        self.core.window.send(crate::post_window::Job::Head(job));
     }
 
-    /// 見ていないチャンネルの、窓に入れたい投稿と、開こうとしたスレッドの線の待ちを外します（別の所へ移ったら、
-    /// 見ていないチャンネルを広げない）。
+    /// 見ていないチャンネルの待ち（`Core::forget_unseen_wants`）と、開こうとしたスレッドの未読の線の待ちを外します。
     fn forget_unseen_wants(&mut self) {
-        let viewed = match self.view() {
-            View::Channel(index) => self
-                .core
-                .channels
-                .get(index)
-                .map(|channel| channel.id.clone()),
-            _ => None,
-        };
-        let before = self.core.window_wants.len();
-        self.core
-            .window_wants
-            .retain(|(want, _)| viewed.as_ref() == Some(want));
-        if viewed.is_none() || self.open_thread != self.pending_thread_line {
+        let shown = self.shown_channel_id();
+        self.core.forget_unseen_wants(shown.as_deref());
+        if shown.is_none() || self.open_thread != self.pending_thread_line {
             self.pending_thread_line = None;
         }
-        // 待ちを外したら世代を進める（外した待ちのために頼んだ読みの答えは、戻ってきても使わない）。
-        if self.core.window_wants.len() != before {
-            self.core.window_generation += 1;
-        }
     }
 
-    /// 窓を広げる読みの答え（`finish_window_jobs`）。
+    /// 範囲を広げる読み込みの答えを反映し（`Core::window_widened`）、画面を合わせ直します。
     fn window_widened(
         &mut self,
         job: &crate::post_window::WidenJob,
         read: Result<crate::post_window::Widened, crate::post_window::ReadError>,
     ) {
-        let channel = job.channel.as_str();
-        let Some(index) = self.core.channel_index(channel) else {
-            // チャンネルが無くなった: 待ちも外す。
-            self.core.window_wants.retain(|(want, _)| want != channel);
+        let shown = self.shown_channel_id();
+        let phone = self.phone_reads(&job.channel);
+        let widening = self.core.window_widened(job, read, shown.as_deref(), phone);
+        let Some(index) = self.core.channel_index(&job.channel) else {
             return;
         };
-        // 読んでいる間に別の所へ移った（戻ってきた後も）: 外した待ちの答えは使わない（世代が違う）。見ていない
-        // チャンネルも広げない。戻ったら、そのときの位置から頼み直す。
-        // スマホが開いているチャンネルは、Mac で見ていなくても広げる。
-        if !self.phone_reads(channel)
-            && (job.generation != self.core.window_generation
-                || self.view() != View::Channel(index))
-        {
-            return;
-        }
-        let held = &self.core.channels[index];
-        if held.posts.first() != job.to {
-            // 窓が動いた: 捨てて、まだ要る分を読み直す（窓が動くのは、広げた・縮めたときだけなので終わる）。
-            self.request_widen(index);
-            return;
-        }
-        match read {
-            Ok((mut posts, mut before)) => {
-                // 読んでいる間に直した投稿は、直した形に差し替える（捨てて読み直さない。続けて直されても終わる）。
-                for post in posts.iter_mut().chain(before.as_mut()) {
-                    patched_post(&self.core.prefix_edits, channel, job.since, post);
-                }
-                let saved = self.core.saved_posts.get(channel) == Some(&held.posts.rev());
+        match widening {
+            Widening::Unchanged => {}
+            Widening::NotSent => self.widen_failed(index, self.l.t("posts_unreadable")),
+            // 読めなければ知らせ、送る先と、開こうとしたスレッドを外す（範囲の外のまま残さない）。
+            Widening::Unreadable(error) => {
+                let detail = error.detail(|key| self.l.t(key));
+                self.widen_failed(index, detail);
+            }
+            Widening::Widened { next } => {
                 // 足した行の高さの分だけ、見ている物が動かないように合わせ直す（飛ぶ先へ送るときは送る道が決める）。
+                // 下の `widen_failed` は送る先を外すことがあるので、必ずその前に決める。
                 if self.scroll_to_post.is_none() {
                     self.window_shrink_anchor(index);
                 }
                 self.window_changed(index);
-                let held = &mut self.core.channels[index];
-                held.widen(posts, before);
-                // 足した投稿は DB から読んだ物なので、書き直さない（書いた版も合わせる）。
-                if saved {
-                    self.core
-                        .saved_posts
-                        .insert(channel.to_owned(), held.posts.rev());
+                if !next {
+                    self.widen_failed(index, self.l.t("posts_unreadable"));
                 }
-                // 広がった窓は、見なくなった・一番下に戻った・`TRIM_AFTER` が経ったときに遠い所を捨てる（時間は、
-                // その時刻に画面を起こして見る。`collect_trims`）。読み足すたびに、時刻を先へ送る。
-                self.core.widened.insert(channel.to_owned());
-                self.core.trim_due =
-                    Some(std::time::Instant::now() + crate::post_window::TRIM_AFTER);
-                self.request_widen(index);
-                // 根が窓より前だったスレッドの未読の線は、広げたあとに決める。
+                // 根が範囲より前だったスレッドの未読の線は、広げたあとに決める。
                 if let (View::Channel(view), Some(root)) =
                     (self.view(), self.pending_thread_line.clone())
                     && view == index
@@ -10639,11 +10102,6 @@ impl TanacodeApp {
                         UnreadLine::at(&root, held.first_unread(channel::ReadPlace::Thread(&root)));
                     self.pending_thread_line = None;
                 }
-            }
-            // 読めなければ知らせ、送る先と、開こうとしたスレッドを外す（窓の外のまま残さない）。
-            Err(error) => {
-                let detail = error.detail(|key| self.l.t(key));
-                self.widen_failed(index, detail);
             }
         }
     }
@@ -17560,7 +17018,7 @@ impl TanacodeApp {
             .filter(|item| filter.shows(item))
             .collect();
         // 窓より前の本文が多ければ、裏の糸で読む（読み終えたら画面を起こす。それまでその行は読み込み中で出す）。
-        self.send_inbox_bodies(collected.wanted);
+        self.core.send_inbox_bodies(collected.wanted);
         let now = store::now_secs();
         let mut opened = None;
         egui::CentralPanel::default()
@@ -60981,7 +60439,7 @@ mod tests {
         let mut app = open_store(dir.path(), data.path());
         app.select_channel(0);
         // 裏の糸に頼んだ（答えは、直す前の DB から作った物）あとで、窓より前になる p-302 を消す（手元だけ）。
-        app.request_builds();
+        app.on_core(Core::request_builds);
         let changed = app.change_post(0, "p-302", |post| {
             post.deleted_at = Some(9_000);
             ((), true)

@@ -11,6 +11,7 @@ mod posts;
 mod schedule;
 mod settings;
 mod viewing;
+mod window;
 
 pub(crate) use archive::{
     ArchiveDeleted, CandidateFacts, DeleteJob, PruneWait, build_candidates, gate_allows_delete,
@@ -19,6 +20,7 @@ pub(crate) use clock::{Clock, SYNC_TICK};
 pub(crate) use posts::{AddedPost, PostChangeError, PostImages, PrefixEdit};
 pub(crate) use schedule::ScheduleChange;
 pub(crate) use viewing::{ViewedPlace, Viewing};
+pub(crate) use window::{KeptPosts, WantError, Widening, head_hidden};
 
 use crate::{
     archive_retention,

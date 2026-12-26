@@ -58,8 +58,11 @@ const CLOSE_TOO_BIG: u16 = 1009;
 /// つないでから券を示すまでの時間。
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// スマホが開いたチャンネルやスレッドが Mac の写しに入るのを待つ時間の上限。ふつうは次のフレームで入る。
-/// Mac の画面が止まっていても、伝文を受け取れないままにしないための上限（決めた値）。
+/// Mac の画面が止まっていても、伝文を扱えないままにしないための上限（決めた値）。
 const PLACE_WAIT: Duration = Duration::from_secs(3);
+
+/// `PLACE_WAIT` の間に受け取って、あとで扱うために取っておく伝文の数の上限（決めた値。超えたら、扱えるようになるまで受け取らない）。
+const MAX_HELD: usize = 64;
 
 /// セッションが生きているかを確かめる間隔。
 const ALIVE_CHECK: Duration = Duration::from_secs(10);
@@ -95,7 +98,8 @@ const APP_CSS: &str = include_str!("../assets/remote/app.css");
 const APP_SERVICE_WORKER: &str = include_str!("../assets/remote/sw.js");
 
 /// スマホの画面の文言の鍵（ロケールの `remote_app_` の後ろ）。画面のスクリプトでも同じ名前で引く。
-const APP_MESSAGE_KEYS: [&str; 281] = [
+const APP_MESSAGE_KEYS: [&str; 282] = [
+    "loading",
     "logout_offline",
     "working_now",
     "terminal_new",
@@ -1757,6 +1761,26 @@ async fn close(socket: &mut WebSocket, code: u16) {
         .await;
 }
 
+/// 次に扱う伝文。
+enum Incoming {
+    /// 開いた場所が写しに入るのを待つ間に受け取っておいた物。
+    Held(Value),
+    /// 今届いた物。
+    Received(Option<Result<Message, axum::Error>>),
+}
+
+/// 取っておいた伝文 `held` があれば先に返し、無ければ届くのを待つ。`place_missing` の間は `held` を扱わない。
+async fn next_message(
+    socket: &mut WebSocket,
+    held: &mut std::collections::VecDeque<Value>,
+    place_missing: bool,
+) -> Incoming {
+    if !place_missing && let Some(message) = held.pop_front() {
+        return Incoming::Held(message);
+    }
+    Incoming::Received(socket.recv().await)
+}
+
 /// 1 つのスマホの画面とのやりとり。最初の伝文で券を示させ、あとは一覧と開いている会話を出し、頼みを Mac の画面へ渡す。
 async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String, heard: Heard) {
     let hello = tokio::time::timeout(HELLO_TIMEOUT, socket.recv()).await;
@@ -1905,8 +1929,10 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String,
     });
     let mut window = tokio::time::Instant::now();
     let mut received = 0u32;
-    // 開いたチャンネルやスレッドが Mac の写し（`Snapshot`）に入るまで、続きの伝文を受け取らずに待つ期限
+    // 開いたチャンネルやスレッドが Mac の写し（`Snapshot`）に入るまで、続きの伝文を扱わずに待つ期限
     let mut place_deadline = tokio::time::Instant::now();
+    // その間に届いた伝文（数え終えて、まだ扱っていない物。届いた順）
+    let mut held = std::collections::VecDeque::new();
     loop {
         // 見張りが要るのに付いていなければ、付け直しを決める（付いていれば試した回数を戻す）
         let missing = visible
@@ -2016,7 +2042,7 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String,
         }
         // チャンネルとスレッドの作業フォルダやターミナルは、スマホが開いている間だけ写しに入る。つなぎ直した直後は
         // まだ入っていないので、入る前に続きの伝文（ターミナルを見る・ファイルを読むなど）を扱うと、場所が無い物として
-        // 捨ててしまう。伝文は届いた順に扱うので、受け取るのを待てば順番も変わらない
+        // 捨ててしまう。届いた順のまま `held` に取っておき、接続の確認（`check`）にだけすぐ答える
         let place_missing = opened
             .as_deref()
             .is_some_and(|key| current.lacks_posts(key))
@@ -2027,7 +2053,7 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String,
                     return close(&mut wire.socket, 1001).await;
                 }
             }
-            // 期限が来たら、写しに無いまま受け取りを再開する（上で判定し直す）
+            // 期限が来たら、写しに無いまま続きを扱う（上で判定し直す）
             _ = tokio::time::sleep_until(place_deadline), if place_missing => {}
             Some(reply) = answered_rx.recv() => {
                 if !wire.send(reply).await {
@@ -2230,53 +2256,70 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String,
                     return;
                 }
             }
-            message = wire.socket.recv(), if !place_missing => {
-                wire.viewing.answered();
-                let message = match message {
-                    Some(Ok(message)) => message,
-                    // 伝文が上限より大きければ、閉じる印（1009）を送ってから切る。ほかの読めなさ（切れた）は、そのまま終える
-                    Some(Err(error)) if too_big(&error) => {
-                        return close(&mut wire.socket, CLOSE_TOO_BIG).await;
-                    }
-                    _ => return,
-                };
-                let text = match message {
-                    Message::Text(text) => text,
-                    Message::Close(_) => return,
-                    _ => continue,
-                };
-                let parsed = body(text.as_str());
-                // ターミナルに打つ頼みは、伝文の数の上限に数えない（直に打つと 1 字で 1 通になるため）。
-                // 打つ頼みは、ターミナルごとの書き込みの列のバイトの上限（`terminal::MAX_PENDING_INPUT`）で守る
-                // 映しているタブへの操作と描き終えた知らせも数えない（描き終えた知らせは絵ごとに 1 通、操作はなぞると続く。
-                // 操作は並べておける数、知らせは送った絵の数で溜まる量が決まる）
-                // ファイルの添付と保存の頼みも数えない（小さなファイルをたくさん添える・大きなファイルを分けて頼むと続く。
-                // 前の返事を待って次を頼み、同時に動く数は `MAX_RUNNING_CALLS` で決まる）
-                let is_typing = parsed.as_ref().is_some_and(|message| {
-                    (message["type"] == "call"
-                        && (is_term_write(message)
-                            || message["kind"]
-                                .as_str()
-                                .and_then(crate::remote_files::FileCall::from_id)
-                                .is_some()))
-                        || message["type"] == "mirror_input"
-                        || message["type"] == "mirror_done"
-                });
-                if !is_typing {
-                    let now = tokio::time::Instant::now();
-                    if now.duration_since(window) > Duration::from_secs(10) {
-                        window = now;
-                        received = 0;
-                    }
-                    received += 1;
-                    if received > MAX_MESSAGES_PER_10S {
-                        return close(&mut wire.socket, 1008).await;
-                    }
-                }
+            incoming = next_message(&mut wire.socket, &mut held, place_missing), if !place_missing || held.len() < MAX_HELD => {
                 if !shared.auth.lock().session_alive(&session_id) {
                     return close(&mut wire.socket, 4401).await;
                 }
-                let Some(message) = parsed else { continue };
+                let message = match incoming {
+                    Incoming::Held(message) => message,
+                    Incoming::Received(message) => {
+                        wire.viewing.answered();
+                        let message = match message {
+                            Some(Ok(message)) => message,
+                            // 伝文が上限より大きければ、閉じる印（1009）を送ってから切る。ほかの読めなさ（切れた）は、そのまま終える
+                            Some(Err(error)) if too_big(&error) => {
+                                return close(&mut wire.socket, CLOSE_TOO_BIG).await;
+                            }
+                            _ => return,
+                        };
+                        let text = match message {
+                            Message::Text(text) => text,
+                            Message::Close(_) => return,
+                            _ => continue,
+                        };
+                        let parsed = body(text.as_str());
+                        // ターミナルに打つ頼みは、伝文の数の上限に数えない（直に打つと 1 字で 1 通になるため）。
+                        // 打つ頼みは、ターミナルごとの書き込みの列のバイトの上限（`terminal::MAX_PENDING_INPUT`）で守る
+                        // 映しているタブへの操作と描き終えた知らせも数えない（描き終えた知らせは絵ごとに 1 通、操作はなぞると続く。
+                        // 操作は並べておける数、知らせは送った絵の数で溜まる量が決まる）
+                        // ファイルの添付と保存の頼みも数えない（小さなファイルをたくさん添える・大きなファイルを分けて頼むと続く。
+                        // 前の返事を待って次を頼み、同時に動く数は `MAX_RUNNING_CALLS` で決まる）
+                        let is_typing = parsed.as_ref().is_some_and(|message| {
+                            (message["type"] == "call"
+                                && (is_term_write(message)
+                                    || message["kind"]
+                                        .as_str()
+                                        .and_then(crate::remote_files::FileCall::from_id)
+                                        .is_some()))
+                                || message["type"] == "mirror_input"
+                                || message["type"] == "mirror_done"
+                        });
+                        if !is_typing {
+                            let now = tokio::time::Instant::now();
+                            if now.duration_since(window) > Duration::from_secs(10) {
+                                window = now;
+                                received = 0;
+                            }
+                            received += 1;
+                            if received > MAX_MESSAGES_PER_10S {
+                                return close(&mut wire.socket, 1008).await;
+                            }
+                        }
+                        let Some(message) = parsed else { continue };
+                        // 接続が生きているかの確認（`link.js`）。Mac の画面を待たずに、ここだけで答える
+                        if message["type"] == "check" {
+                            if !wire.send(json!({ "type": "alive" }).to_string()).await {
+                                return;
+                            }
+                            continue;
+                        }
+                        if place_missing {
+                            held.push_back(message);
+                            continue;
+                        }
+                        message
+                    }
+                };
                 if message["type"] == "call" {
                     // 人の操作なので、使わない時間を数え直す（人が触っていない間に、画面がひとりでに送る頼みは数えない）
                     if message["idle"] != true {
@@ -5720,6 +5763,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn 接続の確認には_開いた場所を待つ間もすぐ答え_ほかの伝文は届いた順に扱う() {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message as Ws;
+        let (app, mut stream) = opened_with(Pulse::default()).await;
+        // Mac の画面は `channel:c1` を作らない（待つ上限まで、続きの頼みは扱われない）
+        for message in [
+            json!({ "type": "open", "agent": "channel:c1" }),
+            json!({ "type": "call", "id": 1, "kind": "list_dir", "agent": "channel:c1", "path": "" }),
+            json!({ "type": "open", "agent": "a2" }),
+            json!({ "type": "check" }),
+        ] {
+            stream.send(Ws::text(message.to_string())).await.unwrap();
+        }
+        let mut seen = Vec::new();
+        while !seen.contains(&"a2".to_owned()) {
+            let message = next_text(&mut stream).await.unwrap();
+            match message["type"].as_str().unwrap() {
+                "conversation" => seen.push(message["agent"].as_str().unwrap().to_owned()),
+                "beat" => {}
+                other => seen.push(other.to_owned()),
+            }
+        }
+        // 返事は別のタスクが作るので、次の会話との順は決まらない
+        seen.retain(|kind| kind != "reply" && kind != "a1");
+        assert_eq!(seen, ["alive", "a2"]);
+        assert_eq!(app.link().viewing.devices_on("a2").len(), 1);
+    }
+
+    #[tokio::test]
     async fn チャンネルからつなぎ直した直後の依頼は_場所が写しに入るまで待ってから扱う() {
         use futures_util::SinkExt;
         use tokio_tungstenite::tungstenite::Message as Ws;
@@ -6287,6 +6359,74 @@ mod tests {
         assert_eq!(
             lost("return [Link.lost(link, 3600000), tick(3620000), tick(3625000)];"),
             json!([false, false, true])
+        );
+    }
+
+    #[test]
+    fn スマホのページは_待っている間だけ読み込み中を出し_切れている間と届いた後は出さない() {
+        let loading = "読み込んでいます…";
+        assert_eq!(
+            run_scene("loading"),
+            json!({
+                "early": "", "shown": [loading, 3, "status"], "redrawn": loading, "arrived": [0, true],
+                "quick": 0, "agent": [loading, false], "gone": [0, true],
+                "offline": ["", true], "rejoined": ["", loading],
+                "files": loading, "failed": [0, true], "terminal": [loading, 0],
+            })
+        );
+    }
+
+    #[test]
+    fn スマホのページは_応答の無い接続を数秒で見つけてつなぎ直し_開いた一覧が届く() {
+        assert_eq!(
+            run_scene("dead_link"),
+            json!({
+                "checks": 1, "answered": 1, "before": 1, "after": true,
+                "reopened": ["view:threads"], "shown": true, "resumed": [1, true], "old_mac": [1, 1],
+            })
+        );
+    }
+
+    #[test]
+    fn スマホの接続の確認は_何か届けば切らず_切るたびに長く待ち_答えない_mac_では使わない() {
+        let link = |script: &str| {
+            run_js(format!(
+                "{}\nJSON.stringify((() => {{ const link = Link.create(0); Link.answered(link, 0); {script} }})())",
+                include_str!("../assets/remote/link.js")
+            ))
+        };
+        // 数秒なにも届かなければ切れている。続けて画面を開いても、送り直さず期限も延びない
+        assert_eq!(
+            link(
+                "return [Link.check(link, 1000, false), Link.check(link, 4000, false), Link.lost(link, 4999), Link.lost(link, 5000)];"
+            ),
+            json!([4000, 0, false, true])
+        );
+        // 確認の返事でなくても、何か届けば切らない。そのまま途絶えたら 25 秒で切る
+        assert_eq!(
+            link(
+                "Link.check(link, 0, false); Link.heard(link, 3000); return [5000, 15000, 27000, 28000].map((at) => Link.lost(link, at));"
+            ),
+            json!([false, false, false, true])
+        );
+        // 切るたびに待つ長さが倍になり（上限 25 秒）、すぐ返事が来たら戻る。遅い返事では戻らない
+        assert_eq!(
+            link(
+                "let now = 0; let at = link; const waits = [];
+                 const cut = () => { waits.push(Link.check(at, now, true)); now += 30000; at.tickAt = now; Link.lost(at, now); at = Link.create(now, at); at.answers = true; };
+                 cut(); cut(); cut(); cut();
+                 waits.push(Link.check(at, now, true)); Link.answered(at, now + 6000);
+                 waits.push(Link.check(at, now, true)); Link.answered(at, now + 100);
+                 waits.push(Link.check(at, now, true)); return waits;"
+            ),
+            json!([4000, 8000, 16000, 25000, 25000, 25000, 4000])
+        );
+        // 答えたことの無い Mac には確認を使わず、前に出たときは今までどおり 25 秒待つ
+        assert_eq!(
+            link(
+                "const old = Link.create(0); return [Link.check(old, 0, false), Link.check(old, 0, true), Link.lost(old, 15000), Link.lost(old, 24999), Link.lost(old, 25000)];"
+            ),
+            json!([0, 0, false, false, true])
         );
     }
 

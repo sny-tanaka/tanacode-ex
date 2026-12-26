@@ -154,6 +154,103 @@ const Scenes = (() => {
       seen.reconnected = Page.sockets.length > 1 && Page.sockets[0].readyState === 3;
       return seen;
     },
+    // 中身を待っている間の表示。1 秒より短い待ちでは出さず、届くか失敗したら消え、切れている間は出さない
+    async loading() {
+      const seen = {};
+      const text = () => Page.all('.loading').map((node) => node.textContent).join();
+      const count = () => Page.all('.loading').length;
+      const view = (words) => Page.find('#view').textContent.includes(words);
+      await start('#v=agents');
+      await move('#a=view%3Athreads');
+      await Page.advance(900);
+      seen.early = text();
+      await Page.advance(100);
+      seen.shown = [text(), Page.all('.loading-bar').length, Page.find('.loading').getAttribute('role')];
+      // 待つ間に一覧が変わって描き直しても、数え直さない
+      await Page.tell({ type: 'list', data: LIST });
+      seen.redrawn = text();
+      await talk('view:threads', { kind: 'view' });
+      seen.arrived = [count(), view(M.threads_empty)];
+      // すぐ届けば出さない
+      await move('#a=channel%3Ac1');
+      await talk('channel:c1', { kind: 'channel' });
+      await Page.advance(2000);
+      seen.quick = count();
+      // 会話も、届くまでは無い会話とみなさない
+      await move('#a=a1');
+      await Page.advance(1000);
+      seen.agent = [text(), view(M.not_found)];
+      await Page.tell({ type: 'conversation', agent: 'a1', seq: 900, data: null });
+      seen.gone = [count(), view(M.not_found)];
+      // 切れている間は、上の帯が様子を伝える
+      await move('#a=a2');
+      await Page.advance(1000);
+      Page.socket().onclose();
+      await Page.advance(3000);
+      seen.offline = [text(), Boolean(Page.find('#connection').textContent)];
+      await Page.accept();
+      await Page.tell({ type: 'list', data: LIST });
+      seen.rejoined = [text()];
+      await Page.advance(1000);
+      seen.rejoined.push(text());
+      // ファイルの画面。失敗したら理由だけを出す
+      await move('#a=a2&d=');
+      await Page.advance(1000);
+      seen.files = text();
+      const lists = Page.calls('list_dir');
+      await Page.tell({ type: 'reply', id: lists[lists.length - 1].id, ok: false, error: 'failed' });
+      seen.failed = [count(), view(M.error_failed)];
+      // ターミナルは、中身だけが後から届く
+      await move('#a=a2&t=t1');
+      await Page.advance(1000);
+      seen.terminal = [text()];
+      await Page.tell({ type: 'term_screen', terminal: 't1', drop: 0, keep: 0, lines: ['$'], exit_code: null, cols: 80 });
+      seen.terminal.push(count());
+      return seen;
+    },
+    // 開いたままに見えて応答の無い接続は、画面を開いたときと前に出たときに数秒で見つけ、つなぎ直して中身を受け取る
+    async dead_link() {
+      const seen = {};
+      const checks = () => Page.socket().sent.filter((message) => message.type === 'check').length;
+      const show = async (state) => { document.visibilityState = state; document.dispatchEvent(new Event('visibilitychange')); await Page.advance(0); };
+      const alive = () => Page.tell({ type: 'alive' });
+      await start('#v=agents');
+      seen.checks = checks();
+      await alive();
+      // 答える Mac なら切らない
+      await move('#a=a1');
+      await alive();
+      await Page.advance(10000);
+      seen.answered = Page.sockets.length;
+      // 画面を開いたのに、何も届かない
+      await move('#a=view%3Athreads');
+      await Page.advance(3900);
+      seen.before = Page.sockets.length;
+      await Page.accept();
+      seen.after = Page.sockets.length === 2 && Page.sockets[0].readyState === 3;
+      seen.reopened = Page.socket().sent.filter((message) => message.type === 'open').map((message) => message.agent);
+      await alive();
+      await Page.tell({ type: 'list', data: LIST });
+      await talk('view:threads', { kind: 'view' });
+      seen.shown = Page.find('#view').textContent.includes(M.threads_empty);
+      // 裏に回っている間に切れていた
+      await show('hidden');
+      await Page.advance(120000);
+      await show('visible');
+      await Page.advance(3900);
+      seen.resumed = [Page.sockets.length - 1];
+      await Page.advance(3000);
+      seen.resumed.push(Page.sockets.length === 3);
+      // 確認に答えない以前のバージョンの Mac は、画面を開いても切らない
+      await Page.accept();
+      await Page.tell({ type: 'list', data: LIST });
+      const before = Page.sockets.length;
+      seen.old_mac = [checks()];
+      await move('#a=a2');
+      await Page.advance(20000);
+      seen.old_mac.push(Page.sockets.length - before + 1);
+      return seen;
+    },
     // 保存していない編集は、セッションが切れても端末に残り、開き直すと戻る
     async unsaved_edit() {
       const seen = {};

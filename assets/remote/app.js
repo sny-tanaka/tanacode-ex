@@ -170,6 +170,7 @@
   function connection(text) {
     if ($('connection').textContent === text) return;
     resizeTop(() => { $('connection').textContent = text; });
+    countLoading();
   }
   // 上のバーの下の帯の高さを変える。スクロールしているときは、読んでいる所と押そうとしている所を動かさない
   function resizeTop(change) {
@@ -191,6 +192,8 @@
     if (viewer) viewer.await(waiting);
   }
 
+  // 券をもらうのを待つ上限（切れた回線に出した頼みは、ブラウザがなかなか失敗にしない）
+  const TICKET_MS = 15000;
   let connecting = false;
   async function connect() {
     if (socket || connecting) return;
@@ -198,7 +201,7 @@
     connection(M.connecting);
     let issued;
     try {
-      issued = await ticket();
+      issued = await Promise.race([ticket(), new Promise((_, reject) => { setTimeout(() => reject(new Error('timeout')), TICKET_MS); })]);
     } catch (failure) {
       connecting = false;
       if (failure.message === 'signed-out') return signedOut();
@@ -213,11 +216,14 @@
     connecting = false;
     const ws = new WebSocket(`wss://${location.host}/ws`);
     socket = ws;
-    link = Link.create(performance.now());
+    link = Link.create(performance.now(), link);
     ws.onopen = () => {
       // patch: 会話の差分（conversation_patch）を当てられる（示さない以前のバージョンの画面には、待ち受けは毎回全部を送る）。
       // parts: 分けた伝文をつなげる（link.js）
       ws.send(JSON.stringify({ type: 'hello', ticket: issued, patch: true, parts: true }));
+      // Mac が確認に答えるかを見る（link.js）
+      link.sentAt = performance.now();
+      send({ type: 'check' });
       sendVisible();
       sendOpen();
       cards.joined();
@@ -257,6 +263,7 @@
       if (text === null) return;
       let message;
       try { message = JSON.parse(text); } catch { return; }
+      if (message.type === 'alive') { Link.answered(link, performance.now()); return; }
       if (message.type === 'reply') return settle(message);
       if (message.type === 'changed') { if (inFiles()) changed(message.path); return; }
       if (message.type === 'scm_changed') { if (inScm()) refreshScm(); return; }
@@ -316,14 +323,26 @@
   }
   // 応答の無い接続は、ブラウザが切断に気づくのを待たずに切ってつなぎ直す（決まりは link.js）
   let link = Link.create(performance.now());
-  setInterval(() => {
+  function dropLost() {
     const ws = socket;
     if (!ws || document.visibilityState !== 'visible') return;
     if (!Link.lost(link, performance.now())) return;
     ws.onmessage = null;
     ws.close();
     closed(ws);
-  }, Link.TICK_MS);
+  }
+  setInterval(dropLost, Link.TICK_MS);
+  // 画面が前に出たとき（resuming）と画面を開いたときに、接続が生きているかを Mac に確かめる
+  function checkLink(resuming) {
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      if (resuming) Link.resumed(link, performance.now());
+      return;
+    }
+    const wait = Link.check(link, performance.now(), resuming);
+    if (!wait) return;
+    send({ type: 'check' });
+    setTimeout(dropLost, wait);
+  }
 
   // 会話の差分を当てる（届いた差分の元の番号 base が、手元の会話の番号と同じときだけ）。件の位置は会話の中の位置
   // （省いた数＋窓の中の位置）で、差分に無い件は手元の同じ位置の件を使う。伸びた文（append）は手元の文に足す。
@@ -444,6 +463,40 @@
     history[over ? 'replaceState' : 'pushState']({ i: place, trail: next }, '', hash ? `#${hash}` : location.pathname);
     routed();
   };
+  // ---- 読み込み中 ----
+  // 中身が届くのを待っている間の表示（形は app.css の .loading。Mac の status_ui::loading と同じ）。LOADING_MS より短い待ちでは出さず、
+  // 同じ画面を描き直しても数え直さない。Mac とつながっていない間は上の帯が様子を伝えるので出さず、つながったら数え直す
+  const LOADING_MS = 1000;
+  let loader = null;
+  function showLoading(view, label = M.loading) {
+    const at = location.hash;
+    if (!loader || loader.at !== at || loader.label !== label) {
+      stopLoading();
+      loader = { at, label, node: el('div', 'loading'), timer: null };
+      loader.node.setAttribute('role', 'status');
+    }
+    view.append(loader.node);
+    countLoading();
+  }
+  function countLoading() {
+    if (!loader) return;
+    if ($('connection').textContent) {
+      clearTimeout(loader.timer);
+      loader.timer = null;
+      loader.node.replaceChildren();
+    } else if (loader.timer === null) loader.timer = setTimeout(fillLoading, LOADING_MS, loader);
+  }
+  function fillLoading({ node, label }) {
+    const head = el('div', 'loading-head');
+    head.append(el('span', 'spinner'), el('span', '', label));
+    node.replaceChildren(head, ...[0, 1, 2].map(() => el('div', 'loading-bar')));
+  }
+  function stopLoading() {
+    if (!loader) return;
+    clearTimeout(loader.timer);
+    loader.node.remove();
+    loader = null;
+  }
   // ---- 画面の動き ----
   // 開くと右から重なり、戻ると右へ抜ける（形と時間は app.css の「動き」）。前の画面の絵を残せるブラウザ（iOS 18 から）では
   // View Transitions で両方を動かし、無ければ新しい画面をふわっと出す。下のタブの切り替え・ブラウザの戻ると進む（iPhone は、端から
@@ -464,7 +517,7 @@
     change();
     return true;
   }
-  const filled = () => (opened() && !inPanel() ? Boolean(conversation) || missing : $('view').hasChildNodes());
+  const filled = () => (opened() && !inPanel() ? Boolean(conversation) || missing : [...$('view').childNodes].some((node) => !loader || node !== loader.node));
   function slide(way, change) {
     if (!way || still.matches || document.visibilityState !== 'visible') return change();
     if (!document.startViewTransition) {
@@ -678,7 +731,7 @@
   }
   function renderHome(view) {
     setTitle('tanacode-ex');
-    if (!list) return;
+    if (!list) return showLoading(view);
     const { threads, awaits, later } = list.unread;
     const some = (count) => M.quick_count.replace('{n}', count);
     const fresh = threads.new || threads.mentions > 0;
@@ -708,7 +761,7 @@
   }
   function renderDrafts(view) {
     setTitle(M.drafts);
-    if (!list) return;
+    if (!list) return showLoading(view);
     const places = draftPlaces();
     view.append(el('p', 'lead defs-lead', places.length ? M.drafts_lead : M.drafts_empty));
     const box = el('div', 'rows');
@@ -731,7 +784,7 @@
   // チャンネルごとの見出しに分けて並べる。返事を待っている相手だけは、どのチャンネルの物も一番上に集める
   function renderAgents(view) {
     setTitle(M.agents);
-    if (!list) return;
+    if (!list) return showLoading(view);
     finder(view);
     const seeking = wanted.trim();
     if (!seeking) view.append(listRow({ lead: icon('user'), name: M.defs, to: { v: 'defs' }, tag: icon('chevron'), className: 'channel-row defs-row' }), listRow({ lead: icon('download'), name: M.import_title, to: { v: 'import' }, tag: icon('chevron'), className: 'channel-row defs-row' }));
@@ -878,7 +931,7 @@
     const key = opened().split(':')[1];
     const channel = list && list.channels.find((other) => other.id === key);
     setTitle(channel ? `# ${channel.name}` : '');
-    if (!channel) return;
+    if (!channel) return list ? undefined : showLoading(view);
     const people = [listRow({ lead: face('user', list.me.name, 'face small'), name: list.me.name, sub: M.you, to: { a: channel.key }, className: 'agent-row' })];
     const master = channel.agents.find((agent) => agent.key === channel.master);
     const agents = membersOf(channel);
@@ -998,7 +1051,10 @@
   function renderAgentInfo(view) {
     const key = opened();
     const row = list && agentsOf().find(({ agent }) => agent.key === key);
-    if (!row) return setTitle('');
+    if (!row) {
+      setTitle('');
+      return list ? undefined : showLoading(view);
+    }
     const { agent, channel } = row;
     setTitle(agent.name, channel.name ? `#${channel.name}` : '');
     const info = agentInfo && agentInfo.value;
@@ -1009,7 +1065,7 @@
     top.append(face(key, agent.name, 'face large'), about);
     view.append(top);
     if (agentInfo && agentInfo.error) return view.append(el('p', 'lead', agentInfo.error));
-    if (!info) return undefined;
+    if (!info) return showLoading(view);
     if (agentInfo.note) {
       const note = el('p', 'field-note add-note', agentInfo.note);
       note.setAttribute('role', 'status');
@@ -1191,7 +1247,7 @@
     if (route().has('at')) return renderFolders(view);
     setTitle(room.key ? M.channel_edit : M.channel_create_title);
     if (room.error) return view.append(el('p', 'lead', room.error));
-    if (!room.draft) return;
+    if (!room.draft) return showLoading(view);
     const { draft, form, refused } = room;
     const box = el('div', 'def-form');
     view.append(box);
@@ -1300,7 +1356,7 @@
     setTitle((picking && picking.value && picking.value.name) || M.room_folder);
     if (!picking) return;
     if (picking.error) view.append(el('p', 'field-error add-note', picking.error));
-    if (!picking.value) return;
+    if (!picking.value) return picking.error ? undefined : showLoading(view);
     const { path, up, folders, roots, more } = picking.value;
     const to = (at) => roomRoute({ at });
     view.append(el('p', 'lead folder-here', path));
@@ -1383,7 +1439,7 @@
       note.setAttribute('role', 'status');
       view.append(note);
     }
-    if (!archived.value) return;
+    if (!archived.value) return showLoading(view);
     const { agents, channels, faces: looks } = archived.value;
     const items = agents
       ? agents.map((agent) => ({ worktree: agent.worktree, cleaning: agent.cleaning, failed: agent.failed, key: agent.key, name: `@${agent.name}`, lead: lookFace(agent.face, looks, agent.name, 'face small') }))
@@ -1469,7 +1525,7 @@
     setTitle(M.invite, channel ? `#${channel.name}` : '');
     if (!adding) return;
     if (adding.error) return view.append(el('p', 'lead', adding.error));
-    if (!adding.value) return;
+    if (!adding.value) return showLoading(view);
     const { definitions, personas, faces: looks, folder: ready } = adding.value;
     view.append(el('p', 'lead defs-lead', M.member_add_lead.replace('{name}', channel ? channel.name : '')));
     if (!ready) view.append(el('p', 'field-error add-note', M.member_no_folder));
@@ -1558,7 +1614,7 @@
     setTitle(memo.page === 'context' ? M.tab_context : posts ? M.tab_overview : M.tab_memo, of);
     if (memo.error) return view.append(el('p', 'lead', memo.error));
     const { value } = memo;
-    if (!value) return;
+    if (!value) return showLoading(view);
     if (memo.page === 'context') return renderContext(view, value);
     view.append(filters([[M.memo_show_closed, memo.closed, () => memoSet({ closed: !memo.closed })]]));
     if (memo.note) {
@@ -1805,7 +1861,7 @@
     setTitle(M.me_title);
     if (!me) return;
     if (me.error) return view.append(el('p', 'lead', me.error));
-    if (!me.value) return;
+    if (!me.value) return showLoading(view);
     const { value } = me;
     const top = el('div', 'agent-top');
     const about = el('div', 'agent-about');
@@ -1948,7 +2004,7 @@
     setTitle(M.tools_title, row ? `@${row.agent.name}` : '');
     if (!tools) return;
     if (tools.error) return view.append(el('p', 'lead', tools.error));
-    if (!tools.value) return;
+    if (!tools.value) return showLoading(view);
     const { builtins, servers, empty, warnings } = tools.value;
     const page = el('div', 'def-form settings-form');
     page.append(el('h3', 'section-title', M.agent_builtins));
@@ -2101,6 +2157,7 @@
       }
     }
     if (taking.error) page.append(el('p', 'field-error', taking.error));
+    else if (!form) showLoading(page);
     if (!form || !taking.rows || !taking.rows.length) return undefined;
     const foot = el('div', 'import-foot');
     const take = iconButton('primary', 'download', taking.busy ? M.import_reading : M.import_confirm, takeImport);
@@ -2172,7 +2229,7 @@
     setTitle(shown ? shown.title : M.settings);
     if (!settings) return;
     if (settings.error) return view.append(el('p', 'lead', settings.error));
-    if (!settings.sections) return;
+    if (!settings.sections) return showLoading(view);
     if (!shown) {
       settings.saved = '';
       const box = el('div', 'rows');
@@ -5653,7 +5710,9 @@
       // 場所は、開いてから届くまでの間がある（無い物は null が届く）
       titleFor(opened(), null);
       if (isSearch(opened())) view.append(searchNames(), el('h3', 'section-title', M.search_found), searchFilters());
-      if (list && ((!isPosts(opened()) && !isView(opened())) || missing)) view.append(el('p', 'lead', M.not_found));
+      const listed = isPosts(opened()) || isView(opened()) || !list || agentsOf().some(({ agent }) => agent.key === opened());
+      if (list && (missing || !listed)) view.append(el('p', 'lead', M.not_found));
+      else if (!missing) showLoading(view);
       return;
     }
     titleFor(c.key, c);
@@ -5900,7 +5959,7 @@
   function renderFolder(view) {
     setTitle(folder.dir ? nameOf(folder.dir) : M.files);
     if (folder.error) return view.append(el('p', 'lead', folder.error));
-    if (!folder.entries) return;
+    if (!folder.entries) return showLoading(view);
     if (folder.dir) view.append(el('div', 'file-path', folder.dir));
     const tools = el('div', 'file-tools');
     tools.append(iconButton('tool-button', 'search', M.tab_search, () => go({ a: folder.key, find: '' })));
@@ -6016,7 +6075,7 @@
     setTitle(nameOf(file.path));
     if (file.error) return view.append(el('p', 'lead', file.error));
     const data = file.data;
-    if (!data) return;
+    if (!data) return showLoading(view);
     view.append(el('div', 'file-path', file.path));
     const tools = el('div', 'file-tools');
     if (data.kind !== 'text') {
@@ -6461,7 +6520,7 @@
     if (!walk) return;
     if (walk.error) return view.append(el('p', 'lead', walk.error));
     const { value } = walk;
-    if (!value) return;
+    if (!value) return showLoading(view);
     const { step, current, steps, aside } = value;
     const total = steps.length;
     const count = (template, at) => template.replace('{step}', at + 1).replace('{total}', total);
@@ -6641,6 +6700,7 @@
     const image = document.querySelector('.mirror-image');
     // 絵の置き場がまだ無ければ描き直す（描き直すときに最後の絵を入れる）
     if (!image) return render();
+    stopLoading();
     image.src = web.image;
   }
 
@@ -6684,7 +6744,7 @@
   function renderWebList(view) {
     setTitle(M.browser);
     if (web.error) return view.append(el('p', 'lead', web.error));
-    if (!web.list) return;
+    if (!web.list) return showLoading(view);
     openWebRow(view);
     let count = 0;
     for (const group of web.list.owners) {
@@ -6800,6 +6860,7 @@
       view.append(iconButton('tool-button primary-tool', 'play', M.browser_restart, () => { web.stopped = false; render(); startMirror(); }));
       return;
     }
+    if (!web.image) showLoading(view);
     // 絵（押すとタップ、なぞるとスクロール）
     const image = el('img', 'mirror-image');
     image.alt = tab ? (tab.title || tab.url) : '';
@@ -6904,6 +6965,7 @@
     if (!term || term.id !== message.terminal) return;
     term.lines = term.lines.slice(message.drop, message.drop + message.keep).concat(message.lines);
     Object.assign(term, { exitCode: message.exit_code, cols: message.cols, loaded: true });
+    stopLoading();
     drawTermScreen();
   }
 
@@ -7080,7 +7142,7 @@
   function renderTermList(view) {
     setTitle(M.terminal);
     if (term.error) return view.append(el('p', 'lead', term.error));
-    if (!term.list) return;
+    if (!term.list) return showLoading(view);
     const tools = el('div', 'file-tools');
     term.list.places.forEach((place, index) => tools.append(iconButton('tool-button', 'add', M.terminal_new.replace('{place}', place.label), () => openTerm(index))));
     if (term.note) tools.append(el('span', 'file-note', term.note));
@@ -7124,6 +7186,7 @@
     tools.append(close);
     if (term.note) tools.append(el('span', 'file-note', term.note));
     view.append(tools);
+    if (!term.loaded) showLoading(view);
     // 桁数は Mac のまま（はみ出す分は横に送る）。画面を押すと、隠れた欄に入って直に打てる
     const screen = el('pre', 'term-screen');
     const direct = directInput();
@@ -7444,7 +7507,7 @@
     setTitle(M.changes);
     if (scm.error) view.append(el('p', 'lead', scm.error));
     const state = scm.state;
-    if (!state) return view.append(el('p', 'lead', M.scm_loading));
+    if (!state) return scm.error ? undefined : showLoading(view, M.scm_loading);
     if (!state.repo) return view.append(el('p', 'lead', M.scm_not_repo));
     // ブランチと同期
     const bar = el('div', 'file-tools');
@@ -7551,7 +7614,7 @@
     if (scm.note) tools.append(el('span', 'file-note', scm.note));
     if (actions.length || scm.note) view.append(tools);
     if (diff.error) return view.append(el('p', 'lead', diff.error));
-    if (!diff.data) return view.append(el('p', 'lead', M.scm_loading));
+    if (!diff.data) return showLoading(view, M.scm_loading);
     if (!diff.data.lines.length) return view.append(el('p', 'lead', M.scm_no_text_diff));
     appendDiff(view, diff.data);
   }
@@ -7706,7 +7769,7 @@
     setTitle(M.defs);
     if (!defs) return;
     if (defs.error) return view.append(el('p', 'lead', defs.error));
-    if (!defs.value) return;
+    if (!defs.value) return showLoading(view);
     const { definitions, faces } = defs.value;
     view.append(el('p', 'lead defs-lead', M.defs_lead));
     const box = el('div', 'rows');
@@ -7824,7 +7887,7 @@
     setTitle(def && def.member ? M.agent_edit : def && def.at ? M.def_edit : M.def_new);
     if (!def) return;
     if (def.error) return view.append(el('p', 'lead', def.error));
-    if (!def.form) return;
+    if (!def.form) return showLoading(view);
     const { draft } = def;
     const form = el('div', 'def-form');
     view.append(form);
@@ -7955,6 +8018,7 @@
     else if (params.get('v') === 'agents') renderAgents(view);
     else if (params.get('v') === 'search') renderSearch(view);
     else renderHome(view);
+    if (loader && !loader.node.isConnected) stopLoading();
     // バーは幅を測るので、中身を入れ終えてから（空のまま測ると、ページが縮んだとみなされてスクロールが先頭へ飛ぶ）
     layoutBar();
     drawAwaiting();
@@ -8116,6 +8180,7 @@
   // URL が変わったあとに、画面をそれに合わせる
   let shownAgent = opened();
   function routed() {
+    checkLink(false);
     wanted = '';
     comeBack = readsDown() ? scrolls.get(location.hash.slice(1)) || 0 : null;
     // 前の画面のメニューを開いたままにしない
@@ -8212,7 +8277,7 @@
   document.addEventListener('visibilitychange', () => {
     sendVisible();
     settled();
-    if (document.visibilityState === 'visible') Link.resumed(link, performance.now());
+    if (document.visibilityState === 'visible') checkLink(true);
     if (document.visibilityState === 'visible' && !socket) { retries = 0; connect(); }
     // 変更の一覧は、戻ったらすぐ読み直す（裏の間は待ち受けが見張りを外し、戻ったら付け直す）
     if (document.visibilityState === 'visible' && inScm()) refreshScm();

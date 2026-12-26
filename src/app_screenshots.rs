@@ -94,6 +94,7 @@ fn draw_full(ui: &mut Ui, app: &mut TanacodeApp) {
     // 片付ける。進めないと、図が描く前のまま写る）。
     let now = child.input(|input| input.time);
     app.editor.tick(child.ctx(), now);
+    app.tick(child.ctx(), now);
     app.draw(&mut child);
 }
 

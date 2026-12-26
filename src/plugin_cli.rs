@@ -216,7 +216,7 @@ async fn run_cli(
     folder: &Path,
     timeout: Duration,
 ) -> Result<Ran, Failure> {
-    let mut command = tokio::process::Command::new(cli);
+    let mut command = crate::provider::cli_command(cli);
     command
         .args(args)
         .current_dir(folder)

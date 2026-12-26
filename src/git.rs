@@ -79,6 +79,14 @@ pub(crate) fn ignored(
     }
 }
 
+/// アプリが動かす git。フックの `node`、`git-lfs`、認証の `gh` なども見つかるよう、ユーザーの PATH を渡します。
+/// 画面のスレッドからも呼ばれるため、PATH を取得し終えるのは待ちません。
+pub(crate) fn command() -> Command {
+    let mut command = Command::new("git");
+    crate::shell_path::apply_ready(&mut command);
+    command
+}
+
 /// git を動かして、終わりの数と出力をそのまま返す（`run` の中身）。
 fn run_output(
     cwd: &Path,
@@ -86,7 +94,7 @@ fn run_output(
     input: Option<&str>,
     env: &[(String, String)],
 ) -> Result<std::process::Output, String> {
-    let mut command = Command::new("git");
+    let mut command = command();
     command
         .args(args)
         .current_dir(cwd)
@@ -1037,6 +1045,42 @@ mod tests {
         sh(dir.path(), &["add", "a.txt"]);
         sh(dir.path(), &["commit", "-q", "-m", "first"]);
         dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn フックからユーザーの_path_のコマンドが見つかり_呼び出し側の_path_を優先する() {
+        use crate::shell_path::tests::{FixedPath, script};
+        let dir = repo();
+        let cwd = dir.path();
+        let tools = tempfile::tempdir().unwrap();
+        script(
+            &tools.path().join("tanacode-ex-test-hook-tool"),
+            "echo ran > hook-ran",
+        );
+        script(
+            &cwd.join(".git/hooks/pre-commit"),
+            "tanacode-ex-test-hook-tool",
+        );
+        // ユーザーの設定にある core.hooksPath の影響を受けないようにする。
+        sh(cwd, &["config", "core.hooksPath", ".git/hooks"]);
+        std::fs::write(cwd.join("a.txt"), "two\n").unwrap();
+        stage(cwd, &["a.txt".to_owned()]).unwrap();
+        assert!(commit(cwd, "second", false, "required").is_err());
+
+        let _path = FixedPath::before_current(tools.path());
+        commit(cwd, "second", false, "required").unwrap();
+        assert!(cwd.join("hook-ran").exists());
+
+        let own = std::env::var("PATH").unwrap();
+        sh(cwd, &["config", "alias.show-path", "!echo \"$PATH\""]);
+        let shown = |env: &[(String, String)]| {
+            let output = run_output(cwd, &["show-path"], None, env).unwrap();
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let tools = tools.path().to_str().unwrap();
+        assert!(shown(&[]).contains(tools));
+        assert!(!shown(&[("PATH".to_owned(), own)]).contains(tools));
     }
 
     #[test]

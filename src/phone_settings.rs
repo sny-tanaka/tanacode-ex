@@ -481,7 +481,7 @@ impl TanacodeApp {
         model.clone_into(&mut self.core.model);
         self.persist();
         if changed {
-            self.refresh_models();
+            self.core.refresh_models();
         }
         done
     }

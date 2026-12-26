@@ -7,11 +7,11 @@ use crate::core::{
     Agent, ArchivedAgent, BODY_PREVIEW_CHARS, CardPost, CardReply, ChatItem, CleanupOutcome,
     Command, Core, Effect, Failure, Followers, Handed, Invited, KeptPosts, LOADED_AT,
     MAX_TITLE_CHARS, MasterSwapBlock, NewPost, NoticeTarget, OpenConversations, PendingElicitation,
-    PendingPermission, PendingQuestion, PostChangeError, PostImages, QueueEnd, RestartReply,
-    RestoreRefusal, SYNC_TICK, ScheduleChange, SecretCard, Shown, Stored, ToolRow, ToolState,
-    TurnKind, ViewedPlace, WaitingSkill, WantError, Widening, WorkflowView, background_news_text,
+    PendingPermission, PendingQuestion, PostChangeError, PostImages, QueueEnd, RestoreRefusal,
+    SYNC_TICK, ScheduleChange, SecretCard, Shown, Stored, ToolRow, ToolState, TurnKind,
+    ViewedPlace, WaitingSkill, WantError, Widening, WorkflowView, background_news_text,
     body_preview, chat_item, elicitation_id, entry, find_persona, first_line, head_hidden,
-    inline_images, later_failure, local_parts, master_note_text, one_line, permission_plain,
+    inline_images, local_parts, master_note_text, one_line, os_locales, permission_plain,
     permission_summary, permission_title_key, post_clock, remote_card_id, settings_workspace,
     short_tokens, this_run,
 };
@@ -47,7 +47,7 @@ use crate::{
     permission::{self, PermissionAnswer, PermissionDetail, PermissionEngine},
     persona::{self, Persona},
     prose::{self, Prose, ProseUi, wrapped},
-    provider::{self, CliStatus, Connection},
+    provider::{self, CliStatus},
     question,
     runtime::{self, Request, UiEvent},
     settings::ConnectionProfile,
@@ -1525,7 +1525,7 @@ impl TanacodeApp {
             app.menu_queue.clone(),
         )
         .map(|menu| Box::new(menu) as Box<dyn crate::app_menu::MenuBar>);
-        app.refresh_models();
+        app.core.refresh_models();
         if let Some(dir) = data_dir.as_deref()
             && crate::app_update::take_failed_upgrade(dir).is_some()
         {
@@ -2120,35 +2120,10 @@ impl TanacodeApp {
         result
     }
 
-    fn any_busy(&self) -> bool {
-        self.core.agents.iter().any(|agent| agent.busy)
-    }
-
-    /// アップデートの区切りを待つ相手がいるか。作業中のエージェントに加え、スマホ・claude.ai から来た依頼のターンの途中も
-    /// 数える（そのターンは止められないので、終わるのを待つ）。アプリを閉じるだけのときは数えない（今までどおり、CLI を
-    /// 標準入力を閉じて待つ止め方で閉じる）。
-    fn update_waits_for_any(&self) -> bool {
-        self.any_busy()
-            || self
-                .core
-                .agents
-                .iter()
-                .any(|agent| agent.live.in_foreign_turn())
-    }
-
     /// 前回の続きから始められるよう、選んでいるものを設定に残します。
     fn persist(&mut self) {
-        let _ = self.try_persist();
-    }
-
-    /// `persist` と同じ。失敗は知らせたうえで、その文を返します（`try_` で始まる保存の関数はどれも同じ）。
-    fn try_persist(&mut self) -> Result<(), String> {
-        self.core.settings.model = Some(self.core.model.clone()).filter(|model| !model.is_empty());
-        // 初めての案内の間は、まだエージェントがいない。
-        if let Some(agent) = self.core.agents.get(self.current()) {
-            self.core.settings.workspace = agent.workspace.clone();
-        }
-        self.try_save_settings()
+        let shown = self.shown_now();
+        self.on_core(|core| core.persist(&shown).ok());
     }
 
     fn set_agent_connection(&mut self, index: usize, connection: Option<(String, String)>) {
@@ -2169,17 +2144,6 @@ impl TanacodeApp {
         self.core
             .agent_connection(self.current())
             .map_or(ProviderKind::Ollama, |(profile, _)| profile.kind)
-    }
-
-    /// 既定の接続のモデルの一覧を読み直します。
-    fn refresh_models(&mut self) {
-        if let Some(id) = self
-            .core
-            .default_connection()
-            .map(|profile| profile.id.clone())
-        {
-            self.refresh_models_for(id.as_str());
-        }
     }
 
     /// エクスプローラーの末尾に出す、今のエージェントの Claude Code が読み込む設定ファイル（強い順）。
@@ -2224,68 +2188,9 @@ impl TanacodeApp {
             .to_vec()
     }
 
-    /// Claude Code CLI の版を、`claude_version::RECHECK_SECS` ごとに確かめ直します（版の印のため）。
-    /// Claude Code の接続があるときだけ、`--version` だけを動かします（ログインの状態は聞かず、ほかの CLI も起こさない）。
-    /// 前の版は届くまで残すので、確かめている間も印は消えません。
-    fn recheck_claude_version(&mut self, now: f64) {
-        let has_claude = self
-            .core
-            .settings
-            .connections
-            .iter()
-            .any(|profile| profile.kind == ProviderKind::Claude);
-        if !has_claude {
-            return;
-        }
-        let Some(ticket) = self.core.claude_version.start_due(now) else {
-            return;
-        };
-        let tx = self.core.tx.clone();
-        self.core.rt.spawn(async move {
-            let version = provider::claude_version().await;
-            let _ = tx.send(UiEvent::ClaudeVersion(ticket, version));
-        });
-    }
-
-    /// 接続のモデルの一覧を読み直します（届いたら `models_by_connection` に入れる）。
-    /// 起動コマンドのある接続のサーバーが止まっていれば、起動せずに「止まっている」と出します。
-    fn refresh_models_for(&mut self, id: &str) {
-        self.load_models(id, false);
-    }
-
     /// 人が一覧の読み直しを押したとき。起動コマンドのある接続のサーバーが止まっていれば、起動して読みます。
     fn reload_models_for(&mut self, id: &str) {
-        self.load_models(id, true);
-    }
-
-    fn load_models(&mut self, id: &str, start_server: bool) {
-        let Some(profile) = self.core.connection_profile(id).cloned() else {
-            return;
-        };
-        let connection = Connection::of(&profile, None);
-        let tx = self.core.tx.clone();
-        self.core.servers_asleep.remove(id);
-        self.core.models_by_connection.remove(id);
-        self.core.models_pending.insert(id.to_owned());
-        if connection.kind.uses_cli() {
-            self.core.cli_status.remove(id);
-        }
-        self.core.rt.spawn(async move {
-            let kind = connection.kind;
-            if kind.uses_cli() {
-                // CLI の場所・版・ログインの状態を調べる。場所が分かると、この後の一覧も通る。
-                let status = provider::cli_status(kind, connection.claude_dir.as_deref()).await;
-                let _ = tx.send(UiEvent::CliStatus(connection.id.clone(), status));
-            }
-            let event = match provider::list_models_for_screen(&connection, start_server).await {
-                Ok(provider::Listed::Models(models)) => {
-                    UiEvent::Models(connection.id.clone(), models)
-                }
-                Ok(provider::Listed::Asleep) => UiEvent::ModelsAsleep(connection.id.clone()),
-                Err(error) => UiEvent::ModelsFailed(connection.id.clone(), error.to_string()),
-            };
-            let _ = tx.send(event);
-        });
+        self.core.load_models(id, true);
     }
 
     /// チャンネルの作業フォルダを決めます（チャンネルのフォルダを変える入口はここだけ）。チャンネルマスターに
@@ -2438,7 +2343,7 @@ impl TanacodeApp {
         self.claude_path = self.claude_path.trim().to_owned();
         self.core.settings.claude_path = self.claude_path.clone();
         self.persist();
-        self.refresh_models();
+        self.core.refresh_models();
     }
 
     /// メンバーのアイコンと、画像が読めないときに代わりに使うテンプレート。
@@ -2586,264 +2491,6 @@ impl TanacodeApp {
         }
     }
 
-    /// チャンネルマスターからの、アプリの設定を読むか変える依頼に答えます。変えるのは、利用者が許した文と
-    /// 今の状態から作った文が同じときだけです。
-    fn agent_configure(
-        &mut self,
-        index: usize,
-        request: &crate::config_tools::ConfigRequest,
-    ) -> ToolResult {
-        use crate::config_tools::{Outcome, plan};
-        let Some(channel) = self.core.mastered_channel(index) else {
-            return ToolResult::error(
-                "アプリの設定を確認・変更できるのは、チャンネルマスターだけです。",
-            );
-        };
-        let snapshot = self.config_snapshot(index, channel);
-        let l = self.core.l.clone();
-        let t = move |key: &str| l.t(key);
-        let outcome = plan(&request.tool, &request.args, &snapshot, &t);
-        drop(snapshot);
-        match outcome {
-            Err(error) => ToolResult::error(error),
-            Ok(Outcome::Read(text)) => ToolResult::ok(text),
-            Ok(Outcome::Change { summary, .. }) if request.approved.is_none() => {
-                ToolResult::ok(summary)
-            }
-            Ok(Outcome::Change { change, summary }) => {
-                if request.approved.as_deref() != Some(summary.as_str()) {
-                    return ToolResult::error(
-                        "確認の後に設定が変わったため、変更しませんでした。もう一度呼び出し、新しい確認を表示してください。",
-                    );
-                }
-                ToolResult::ok(self.apply_config_change(*change))
-            }
-        }
-    }
-
-    /// 設定のツールに見せる、今の状態の写し（秘密は入れません）。
-    fn config_snapshot(&self, index: usize, channel: usize) -> crate::config_tools::Snapshot<'_> {
-        use crate::config_tools::{ConnectionState, MemberView, Snapshot};
-        let members = self.core.channels[channel]
-            .members
-            .iter()
-            .filter_map(|key| self.core.agent_index(key))
-            .map(|found| {
-                let agent = &self.core.agents[found];
-                MemberView {
-                    key: agent.key.clone(),
-                    name: agent.name.clone(),
-                    busy: agent.busy,
-                    connection: agent.connection.clone(),
-                    context_size: agent.context_size,
-                    builtins_off: agent.builtins.off(),
-                }
-            })
-            .collect();
-        let states = self
-            .core
-            .settings
-            .connections
-            .iter()
-            .map(|profile| {
-                let state = ConnectionState {
-                    ready: provider::ready(profile),
-                    logged_in: self
-                        .core
-                        .cli_status
-                        .get(&profile.id)
-                        .and_then(|status| status.logged_in),
-                    models: self.core.models_by_connection.get(&profile.id).cloned(),
-                };
-                (profile.id.clone(), state)
-            })
-            .collect();
-        let personas = self
-            .core
-            .agent_channel_folder(index)
-            .as_deref()
-            .map(persona::load)
-            .unwrap_or_default();
-        Snapshot {
-            settings: &self.core.settings,
-            default_model: self.core.model.trim(),
-            templates: &self.core.templates,
-            members,
-            states,
-            personas,
-            update: crate::config_tools::UpdateView {
-                current: env!("CARGO_PKG_VERSION").to_owned(),
-                status: self.core.updater.as_ref().map(|updater| updater.status()),
-            },
-            new_id: store::new_id(),
-            now: store::now_secs(),
-        }
-    }
-
-    /// 設定のツールで許された変更を行い、エージェントに返す文を作ります。
-    fn apply_config_change(&mut self, change: crate::config_tools::Change) -> String {
-        use crate::config_tools::Change;
-        // 途中で失敗しても残りは続け、最後の失敗だけを返事に添える。
-        let mut written = Ok(());
-        let mut text = match change {
-            Change::RestartApp { update } => self.restart_app(update.is_some()).text(),
-            Change::CreateTemplate(template) => {
-                let name = template.name.clone();
-                written = self.try_store_template(template);
-                format!(
-                    "エージェント定義 {name} を作成しました。チャンネルでは create_agent の template で使えます。"
-                )
-            }
-            Change::UpdateTemplate(template) => {
-                let name = template.name.clone();
-                written = self.try_store_template(template);
-                format!(
-                    "エージェント定義 {name} を変更しました。既に作成したエージェントは変わりません。"
-                )
-            }
-            Change::DeleteTemplate { id } => {
-                let name = self
-                    .core
-                    .template(&id)
-                    .map(|template| template.name.clone())
-                    .unwrap_or_default();
-                if self
-                    .agent_profile
-                    .as_ref()
-                    .is_some_and(|profile| profile.template == id)
-                {
-                    self.agent_profile = None;
-                }
-                written = self.try_delete_template(&id);
-                format!(
-                    "エージェント定義 {name} を削除しました。この定義から作成したエージェントはそのまま残ります。"
-                )
-            }
-            Change::AddConnection(profile) => {
-                let id = profile.id.clone();
-                let name = profile.name.clone();
-                let kind = profile.kind;
-                self.core.settings.connections.push(profile.clone());
-                if self.core.default_connection().is_none() || self.core.settings.provider.is_none()
-                {
-                    self.core.settings.provider = Some(id.clone());
-                }
-                written = self.try_save_settings();
-                self.refresh_models_for(&id);
-                // 利用者がキーを入れるかログインできるよう、設定の窓でその接続を開いておく。
-                self.open_settings(SettingsPage::Connections);
-                if kind.accepts_key() {
-                    self.picker.opened(picker::Form::Connection);
-                    self.connection_form = Some(ConnectionForm {
-                        editing: Some(id.clone()),
-                        name: profile.name.clone(),
-                        kind,
-                        base_url: profile.base_url.clone(),
-                        key: String::new(),
-                        claude_dir: profile.claude_dir.clone(),
-                        color: profile.color,
-                        remote_control: profile.remote_control,
-                        cli_mcp: profile.cli_mcp,
-                        server: profile.server.clone(),
-                        error: None,
-                    });
-                }
-                let next = if kind.uses_cli() {
-                    "ユーザーが、開いた設定ウインドウ（接続）のログインボタンで CLI にログインします。ログインが完了するまで、この接続は使えません。"
-                } else if kind.accepts_key() {
-                    "ユーザーが、開いた設定ウインドウ（接続）で API キーを入力します（キーはキーチェーンに保存されます）。キーが入力されるまで、この接続は使えません。"
-                } else {
-                    "このまま使えます。"
-                };
-                format!(
-                    "接続 {name}（id={id}）を追加しました。{next}キーを尋ねたり受け取ったりしないでください。準備ができたかどうかは list_connections で確認できます。"
-                )
-            }
-            Change::UpdateConnection(mut profile) => {
-                let id = profile.id.clone();
-                let name = profile.name.clone();
-                if let Some(existing) = self.core.connection_profile(&id) {
-                    // 起動コマンドは人が設定の画面でだけ変える（頼みを確かめている間に人が変えた物も、戻さない）。
-                    profile.server = existing.server.clone();
-                    self.put_connection(profile);
-                }
-                written = self.try_save_settings();
-                self.refresh_models_for(&id);
-                format!("接続 {name} を変更しました。")
-            }
-            Change::RemoveConnection { id } => {
-                let name = self
-                    .core
-                    .connection_profile(&id)
-                    .map(|profile| profile.name.clone())
-                    .unwrap_or_default();
-                written = self.try_remove_connection(&id);
-                format!(
-                    "接続 {name} を削除しました。この接続を使っていたエージェントは既定の接続に戻りました。"
-                )
-            }
-            Change::AppSettings(change) => {
-                if let Some((id, model)) = change.default {
-                    let switched = self.core.settings.provider.as_deref() != Some(id.as_str());
-                    self.core.settings.provider = Some(id);
-                    self.core.model = model;
-                    written = self.try_persist();
-                    if switched {
-                        self.refresh_models();
-                    }
-                }
-                if let Some(effort) = change.effort {
-                    self.core.settings.effort = effort;
-                }
-                if let Some(percent) = change.auto_compact {
-                    self.core.settings.auto_compact = percent;
-                }
-                if let Some(window) = change.context_window {
-                    self.core.settings.context_window = window;
-                    self.context_window_input =
-                        window.map(|size| size.to_string()).unwrap_or_default();
-                }
-                if let Some(on) = change.notifications {
-                    self.core.settings.notifications = on;
-                }
-                written = later_failure(written, self.try_save_settings());
-                if let Some(language) = change.language {
-                    written = later_failure(written, self.try_set_language(language));
-                }
-                "アプリの設定を変更しました。".to_owned()
-            }
-            Change::ConfigureAgent {
-                key,
-                connection,
-                context_size,
-                builtins_off,
-            } => {
-                let Some(target) = self.core.agent_index(&key) else {
-                    return "そのエージェントが見つかりませんでした。".to_owned();
-                };
-                if let Some(connection) = connection {
-                    written = self.try_set_agent_connection(target, connection);
-                }
-                if let Some(size) = context_size {
-                    self.core.agents[target].context_size = size;
-                }
-                if let Some(off) = builtins_off {
-                    self.core.agents[target].builtins = crate::provider::Builtins::from_off(&off);
-                }
-                let saved = self.try_store_agent(target).map(|_| ());
-                written = later_failure(written, saved);
-                format!(
-                    "@{} の設定を変更しました。次の依頼から適用されます。",
-                    self.core.agents[target].name
-                )
-            }
-        };
-        if let Err(reason) = written {
-            text.push_str(&format!("（{reason}）"));
-        }
-        text
-    }
-
     /// 自作のスタンプを追加します。追加できなければ、理由を知らせたうえで同じ文を返します。
     fn add_stamp(&mut self, draft: &StampDraft) -> Result<(), String> {
         let Some(image) = draft.image.clone() else {
@@ -2938,6 +2585,11 @@ impl TanacodeApp {
                 View::Agent(index) => Some(self.core.agents[index].key.clone()),
                 _ => None,
             },
+            selected: self
+                .core
+                .agents
+                .get(self.current())
+                .map(|agent| agent.key.clone()),
             removing_stamps: self
                 .toasts
                 .pending()
@@ -2982,13 +2634,6 @@ impl TanacodeApp {
 
     fn save_agent(&mut self, index: usize) {
         self.on_core(|core| core.save_agent(index));
-    }
-
-    /// `Core::try_store_agent` と同じ。書き込みに失敗したときは、知らせた文を返します。
-    fn try_store_agent(&mut self, index: usize) -> Result<bool, String> {
-        let result = self.core.try_store_agent(index);
-        self.show_effects();
-        result.map_err(|failure| failure_line(&self.core.l.t(failure.key), &failure.detail))
     }
 
     fn read_conversation(&mut self, index: usize) -> bool {
@@ -3170,6 +2815,28 @@ impl TanacodeApp {
                 Effect::Warning(text) => self.notify_warning(text),
                 Effect::Success(text) => self.notify_ok(text),
                 Effect::Info(text) => self.toasts.info(text),
+                Effect::ConnectionAdded(id) => self.show_added_connection(&id),
+                Effect::ConnectionRemoved(id) => {
+                    let form = self.connection_form.as_ref();
+                    if form.and_then(|form| form.editing.as_ref()) == Some(&id) {
+                        self.connection_form = None;
+                    }
+                }
+                Effect::TemplateDeleted(id) => {
+                    let profile = self.agent_profile.as_ref();
+                    if profile.is_some_and(|profile| profile.template == id) {
+                        self.agent_profile = None;
+                    }
+                }
+                Effect::ContextWindowChanged => {
+                    let window = self.core.settings.context_window;
+                    self.context_window_input =
+                        window.map(|size| size.to_string()).unwrap_or_default();
+                }
+                Effect::LanguageChanged => self.language_changed(),
+                Effect::CloseWindow => {
+                    self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
                 Effect::PluginCommandsDropped(key) => {
                     if let Some(index) = self.core.agent_index(&key) {
                         self.drop_plugin_commands(index);
@@ -3214,6 +2881,15 @@ impl TanacodeApp {
     /// `index` のエージェントをアーカイブします。閉じたエージェントを見ていたら、属するチャンネルへ移ります。
     fn archive_agent(&mut self, index: usize) {
         self.leaving_archived(|core| core.archive_agent(index));
+    }
+
+    fn agent_configure(
+        &mut self,
+        index: usize,
+        request: &crate::config_tools::ConfigRequest,
+    ) -> ToolResult {
+        let shown = self.shown_now();
+        self.on_core(|core| core.agent_configure(index, request, &shown))
     }
 
     fn agent_manage(&mut self, index: usize, kind: &runtime::ManageKind) -> ToolResult {
@@ -3342,6 +3018,35 @@ impl TanacodeApp {
 
     fn close_idle_lives(&mut self, secs: u64) {
         self.on_core(|core| core.close_idle_lives(secs));
+    }
+
+    /// エージェントが接続を追加した。ユーザーがキーを入れるかログインできるよう、設定の画面でその接続を開いておきます。
+    fn show_added_connection(&mut self, id: &str) {
+        self.open_settings(SettingsPage::Connections);
+        let Some(profile) = self.core.connection_profile(id).cloned() else {
+            return;
+        };
+        let kind = profile.kind;
+        if kind.accepts_key() {
+            self.picker.opened(picker::Form::Connection);
+            self.connection_form = Some(ConnectionForm {
+                editing: Some(profile.id.clone()),
+                name: profile.name.clone(),
+                kind,
+                base_url: profile.base_url.clone(),
+                key: String::new(),
+                claude_dir: profile.claude_dir.clone(),
+                color: profile.color,
+                remote_control: profile.remote_control,
+                cli_mcp: profile.cli_mcp,
+                server: profile.server.clone(),
+                error: None,
+            });
+        }
+    }
+
+    fn begin_update_wait(&mut self, now: f64, after: crate::update_wait::AfterWait) {
+        self.on_core(|core| core.begin_update_wait(now, after));
     }
 
     /// コアの処理を行い、画面に頼んだことを続けて行います。
@@ -14480,44 +14185,10 @@ impl TanacodeApp {
         }
     }
 
-    /// エージェントの `restart_app`（利用者が確認のカードで許したもの）。「再起動して更新」と同じく、作業中のエージェント
-    /// （頼んだエージェントも）は区切りで止め、起動し直したら続きから再開する。`update` は新しい版を入れ替えるか。
-    /// すでに待ち合わせの途中なら、それに任せる（二重に始めない）。エージェントに返す文を返します。
-    fn restart_app(&mut self, update: bool) -> RestartReply {
-        if let Some(wait) = &self.core.update_wait {
-            return RestartReply::AlreadyWaiting(wait.after);
-        }
-        let now = self.screen_now();
-        let after = if update {
-            crate::update_wait::AfterWait::Relaunch
-        } else {
-            crate::update_wait::AfterWait::Restart
-        };
-        // 区切りで止めるのはアプリ全体の作業中のエージェント（チャンネルの外も、頼んだエージェント自身も）。
-        let busy = self.core.agents.iter().filter(|agent| agent.busy).count();
-        self.begin_update_wait(now, after);
-        RestartReply::Started { busy, update }
-    }
-
     /// 「再起動して更新」を押した。作業中のエージェントがいなければすぐ閉じて入れ替え、いれば全員に区切りで止める合図を出して
     /// 待ち合わせを始めます（`update_wait`）。`now` は画面の時刻（秒）。
     fn begin_update(&mut self, now: f64) {
         self.begin_update_wait(now, crate::update_wait::AfterWait::Relaunch);
-    }
-
-    /// 区切りの待ち合わせを始めます（作業中のエージェントがいなければ、すぐ閉じる）。`after` は待ち終わったあとにすること。
-    fn begin_update_wait(&mut self, now: f64, after: crate::update_wait::AfterWait) {
-        if self.core.update_wait.is_some() {
-            return;
-        }
-        self.core.wait_after = after;
-        if !self.update_waits_for_any() {
-            self.core.update_relaunch = after.relaunches();
-            self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            return;
-        }
-        self.core.update_wait = Some(crate::update_wait::UpdateWait::new(now, after));
-        self.pause_busy_for_update();
     }
 
     /// 閉じるときに更新する設定で、用意できた新しいバージョンがあるか（作業中のエージェントがいれば、閉じる前に区切りを待つ）。
@@ -14526,21 +14197,6 @@ impl TanacodeApp {
             && self.core.updater.as_ref().is_some_and(|updater| {
                 matches!(updater.status(), crate::app_update::Status::Ready(_))
             })
-    }
-
-    /// 作業中で、まだ合図を出していないエージェントに、区切りで止める合図を出します（待つ間に動き出したものにも）。
-    fn pause_busy_for_update(&mut self) {
-        let Some(wait) = &mut self.core.update_wait else {
-            return;
-        };
-        for agent in self.core.agents.iter().filter(|agent| agent.busy) {
-            if let Some(handle) = &agent.cancel
-                && !handle.is_cancelled()
-            {
-                wait.ask(&agent.key);
-                handle.pause();
-            }
-        }
     }
 
     /// 待つ間と、待ち終わって閉じるまでの間の、待ち合わせの種類（入力欄の文や印を選ぶ）。
@@ -14554,8 +14210,8 @@ impl TanacodeApp {
     /// 待ち合わせの見回り（毎フレーム）。待つ間に動き出したエージェントにも合図を出し、全員の手が空いたら、
     /// 続けるエージェントを控えて閉じます。上限を過ぎたら 1 度だけウインドウで知らせます。
     fn update_wait_tick(&mut self, ctx: &egui::Context, now: f64) {
-        self.pause_busy_for_update();
-        if !self.update_waits_for_any() {
+        self.core.pause_busy_for_update();
+        if !self.core.update_waits_for_any() {
             if let Some(wait) = self.core.update_wait.take() {
                 // 「閉じるときに更新」で閉じたなら、入れ替えて閉じる（起動し直さない。`prepare_quit` が入れ替える）。
                 self.core.update_relaunch = wait.after.relaunches();
@@ -14646,7 +14302,7 @@ impl TanacodeApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.quit_after_cleanup = Some(now + CLEANUP_EXIT_WAIT.as_secs_f64());
             self.toasts.info(self.core.l.t("worktree_cleaning_quit"));
-        } else if self.any_busy()
+        } else if self.core.any_busy()
             && !self.quit_busy_ok
             && self.core.update_wait.is_none()
             && self.updates_on_quit()
@@ -14654,7 +14310,7 @@ impl TanacodeApp {
             // 閉じるときに更新するなら、「再起動して更新」と同じく区切りで止めて続きの予約を入れ、入れ替えて閉じる。
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.begin_update_wait(now, crate::update_wait::AfterWait::Quit);
-        } else if self.any_busy() && !self.quit_busy_ok {
+        } else if self.core.any_busy() && !self.quit_busy_ok {
             // 作業中のエージェントは、閉じると止まる（CLI はアプリの子なので、閉じたあとは続けられない）。
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.quit_busy_dialog = true;
@@ -16481,7 +16137,7 @@ impl TanacodeApp {
                 .collect();
             for id in ids {
                 if !self.core.models_pending.contains(&id) {
-                    self.refresh_models_for(&id);
+                    self.core.refresh_models_for(&id);
                 }
             }
         }
@@ -16716,7 +16372,7 @@ impl TanacodeApp {
                 Ok(()) => self.notify_ok(self.core.l.t("key_removed")),
                 Err(error) => self.notify_failure("save_failed", error),
             }
-            self.refresh_models_for(&id);
+            self.core.refresh_models_for(&id);
         }
     }
 
@@ -16977,7 +16633,7 @@ impl TanacodeApp {
             self.core.settings.effort = None;
             self.core.model.clear();
             self.persist();
-            self.refresh_models();
+            self.core.refresh_models();
         } else {
             if output.model_changed {
                 self.core.model = model.unwrap_or_default();
@@ -17386,12 +17042,12 @@ impl TanacodeApp {
                 Default::default()
             },
         };
-        self.put_connection(profile);
+        self.core.put_connection(profile);
         if self.core.default_connection().is_none() || self.core.settings.provider.is_none() {
             self.core.settings.provider = Some(id.clone());
         }
         self.save_settings();
-        self.refresh_models_for(&id);
+        self.core.refresh_models_for(&id);
         self.apply_remote_control(&id);
         Ok(())
     }
@@ -17410,58 +17066,15 @@ impl TanacodeApp {
         }
     }
 
-    /// 接続を設定に入れます（同じ ID があれば置き換える。保存は呼ぶ側）。設定の画面とエージェントのツールのどちらの変更も
-    /// ここを通し、前のサーバーから読んだ物と、動かしているサーバーを今の設定に合わせます。
-    fn put_connection(&mut self, profile: ConnectionProfile) {
-        let before = match self
-            .core
-            .settings
-            .connections
-            .iter_mut()
-            .find(|existing| existing.id == profile.id)
-        {
-            Some(existing) => {
-                // 別のサーバーになったら、前のサーバーから読んだ一覧は使わない。
-                if existing.base_url != profile.base_url
-                    || existing.server.command != profile.server.command
-                {
-                    self.core.models_by_connection.remove(&profile.id);
-                    self.core.models_known.remove(&profile.id);
-                }
-                Some(std::mem::replace(existing, profile))
-            }
-            None => {
-                self.core.settings.connections.push(profile);
-                None
-            }
-        };
-        provider::server_settings_changed(before.as_ref(), &self.core.settings.connections);
-    }
-
     /// 接続を消します（キーチェーンのキーも消す）。その接続を選んでいたエージェントは既定に戻ります。
     fn remove_connection(&mut self, id: &str) {
         let _ = self.try_remove_connection(id);
     }
 
     fn try_remove_connection(&mut self, id: &str) -> Result<(), String> {
-        let Some((was_default, written)) = self.core.remove_connection(id) else {
-            return Ok(());
-        };
-        let written = self.settle(written);
-        self.core.models_by_connection.remove(id);
-        self.core.models_known.remove(id);
-        if was_default {
-            self.refresh_models();
-        }
-        if self
-            .connection_form
-            .as_ref()
-            .and_then(|form| form.editing.as_deref())
-            == Some(id)
-        {
-            self.connection_form = None;
-        }
-        later_failure(written, self.try_persist())
+        let shown = self.shown_now();
+        let written = self.core.drop_connection(id, &shown);
+        self.settle(written)
     }
 
     /// Homebrew で入れたときだけ: 終了するときに新しいバージョンを入れるか。
@@ -19539,7 +19152,7 @@ impl TanacodeApp {
                 Some(Ok(list)) if edited.model.is_none() => {
                     edited.model = list.first().cloned();
                 }
-                None if !self.core.models_pending.contains(id) => self.refresh_models_for(id),
+                None if !self.core.models_pending.contains(id) => self.core.refresh_models_for(id),
                 _ => {}
             }
         }
@@ -21057,7 +20670,7 @@ impl TanacodeApp {
             match self.core.models_by_connection.get(id) {
                 // 一覧が届いていて、まだ選んでいなければ先頭を選んでおく。
                 Some(Ok(list)) if model.is_none() => model = list.first().cloned(),
-                None if !self.core.models_pending.contains(id) => self.refresh_models_for(id),
+                None if !self.core.models_pending.contains(id) => self.core.refresh_models_for(id),
                 _ => {}
             }
         }
@@ -21472,26 +21085,22 @@ impl TanacodeApp {
     }
 
     fn set_language(&mut self, language: String) {
-        let _ = self.try_set_language(language);
+        self.on_core(|core| core.set_language(language).ok());
     }
 
-    fn try_set_language(&mut self, language: String) -> Result<(), String> {
-        self.core.settings.language = language;
-        let written = self.try_save_settings();
-        let is_ja = settings::resolve_japanese(&self.core.settings.language, &os_locales());
-        self.core.l = L10n::load(is_ja);
-        crate::locale::set_japanese(is_ja);
+    /// 画面の言葉が変わったので、前の言葉で作った物を捨てます。
+    fn language_changed(&mut self) {
         // 文言が変わると行の高さも変わるので、覚えた高さを全部捨てる（`virtual_rows`）。
         self.row_heights.clear();
         // 前の言葉で組んだ予約の行の文も捨てる。
         self.schedule_texts.clear();
         // 訳すのは画面が日本語のときだけ（訳す先は日本語）。
+        let is_ja = settings::resolve_japanese(&self.core.settings.language, &os_locales());
         self.translations.get_mut().set_enabled(is_ja);
         let texts = self.menu_texts();
         if let Some(menu) = self.app_menu.as_mut() {
             menu.set_texts(&texts);
         }
-        written
     }
 
     /// 前に訳して残した文と、自動で訳すかの設定を読み込みます（起動したとき）。
@@ -23414,7 +23023,7 @@ impl TanacodeApp {
         self.tick(ctx, now);
         // スマホの接続中とエージェントの作業中（スマホや claude.ai からのターンを含む）は、App Nap で遅らせない。
         self.awake
-            .set(self.remote_app.watched() || self.update_waits_for_any());
+            .set(self.remote_app.watched() || self.core.update_waits_for_any());
         // 届いた物は届けた側が画面を起こし（`crate::wake`）、時刻で変わる物と動きのある部品は自分で次の時刻を頼む。
         // ここで頼むのは、ずれの備えの見直しだけ（`SYNC_TICK`。何もしていなければ 5 分に 1 回）。
         // 動きの間隔は `fx.rs` の決め: ウィンドウに焦点があれば、流れるグラデーションは `FLOW_FRAME`（毎秒 20 回）、
@@ -23434,7 +23043,7 @@ impl TanacodeApp {
             self.post_files.get_mut().refresh();
         }
         self.post_files.get_mut().poll(ctx, home_dir);
-        self.recheck_claude_version(now);
+        self.core.recheck_claude_version(now);
         self.prune_archives_when_due(now);
         // 最初のチャンネルを作るまでは、エージェントも予約も無い。
         if self.core.channels.is_empty() {
@@ -24514,11 +24123,6 @@ fn heading_label(ui: &mut Ui, text: String) {
         .selectable(false)
         .truncate(),
     );
-}
-
-/// OS の優先する言語（先頭が最優先）。
-fn os_locales() -> Vec<String> {
-    sys_locale::get_locales().collect()
 }
 
 /// ⌘1 で選んでいる行に移ります（一覧の外に出ていれば、見える所まで送ります）。
@@ -27657,6 +27261,16 @@ fn localized_text(l: &L10n, reason: &dyn crate::mcp_auth::Localized) -> String {
 /// テストがコアの処理を直接呼ぶための、今の画面の様子を添えて知らせまで行う関数。
 #[cfg(test)]
 impl TanacodeApp {
+    fn restart_app(&mut self, update: bool) -> crate::core::RestartReply {
+        let now = self.screen_now();
+        self.on_core(|core| core.restart_app(update, now))
+    }
+
+    fn apply_config_change(&mut self, change: crate::config_tools::Change) -> String {
+        let shown = self.shown_now();
+        self.on_core(|core| core.apply_config_change(change, &shown))
+    }
+
     fn report_back(&mut self, index: usize, now: f64) {
         let shown = self.shown_at(now);
         self.on_core(|core| core.report_back(index, &shown));
@@ -27856,8 +27470,9 @@ mod tests {
         IdleFacts, IdleStep, InUseCheck, MAX_BUNDLE_CHARS, MAX_BUNDLED_POSTS, MAX_QUOTE_CHARS,
         NOTICE_TEXT_CHARS, PLACE_THREAD_CHARS, PLAN_MODE_REMOVED_NOTE, PREVIEWS_MADE, PrepareEvent,
         Preparing, PruneWait, READ_RETRY_FIRST, READ_RETRY_MAX, RELEASE_CONVERSATION_AFTER,
-        SetupBlock, UNMENTIONED_NOTE, UNMENTIONED_SEPARATOR, WALL_CLOCK_CHECK, fit_notice,
-        idle_deadline, idle_step, post_in_history, read_retry_wait, with_plan_mode_note,
+        RestartReply, SetupBlock, UNMENTIONED_NOTE, UNMENTIONED_SEPARATOR, WALL_CLOCK_CHECK,
+        fit_notice, idle_deadline, idle_step, later_failure, post_in_history, read_retry_wait,
+        with_plan_mode_note,
     };
     use crate::judge::TaskSource;
     use crate::part::Cited;
@@ -35998,7 +35613,7 @@ mod tests {
         assert!(app.agent().busy);
         assert!(app.agent().inbox.is_empty());
         // 届いたエージェントにも合図を出し、区切りで止める。
-        app.pause_busy_for_update();
+        app.core.pause_busy_for_update();
         assert!(
             app.core
                 .update_wait
@@ -38558,7 +38173,7 @@ mod tests {
         );
         // 終わったら閉じに行く。
         app.agent().live.fake_remote(true, false);
-        assert!(!app.update_waits_for_any());
+        assert!(!app.core.update_waits_for_any());
         // ターンの終わりの知らせで、使った時刻を進める（使わない時間で閉じるまでを数え直す）。
         app.agent_mut().last_active = 0;
         app.agent().tx.send(UiEvent::RemoteTurnEnded).unwrap();

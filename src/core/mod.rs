@@ -49,7 +49,9 @@ pub(crate) use answers::declines;
 pub(crate) use archive::{PruneWait, gate_allows_delete};
 pub(crate) use asks::{elicitation_id, remote_card_id, this_run};
 pub(crate) use clock::{Clock, SYNC_TICK};
+#[cfg(test)]
 pub(crate) use config::RestartReply;
+pub(crate) use config::os_locales;
 #[cfg(test)]
 pub(crate) use conversations::{
     READ_RETRY_FIRST, READ_RETRY_MAX, RELEASE_CONVERSATION_AFTER, read_retry_wait,
@@ -163,6 +165,18 @@ pub(crate) enum Effect {
     TranslationForgotten(String),
     /// 予約が変わったので、予約から作った文を捨てる。
     ScheduleChanged(ScheduleChange),
+    /// エージェントが接続（ID）を追加したので、設定の画面で開く。
+    ConnectionAdded(String),
+    /// 接続（ID）を削除したので、その接続を変更する欄を閉じる。
+    ConnectionRemoved(String),
+    /// エージェント定義（ID）を削除したので、その定義を変更する欄を閉じる。
+    TemplateDeleted(String),
+    /// コンテキストの大きさの設定が変わったので、設定の画面の欄を合わせる。
+    ContextWindowChanged,
+    /// 画面の言葉が変わったので、前の言葉で作った物を捨てる。
+    LanguageChanged,
+    /// ウィンドウを閉じる（更新か再起動を始める）。
+    CloseWindow,
     /// エージェント（キー）をアーカイブしたので、付いているプラグインのコマンドの確認を捨てて知らせる。
     PluginCommandsDropped(String),
     /// アーカイブしたチャンネルを削除したので、その中の下書きを捨てる。

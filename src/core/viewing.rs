@@ -35,6 +35,8 @@ pub(crate) struct Shown {
     pub place: Option<ViewedPlace>,
     /// 中央に出している会話（エージェントの ID）。未読の印を付けるかを決める。フォーカスは条件にしない。
     pub conversation: Option<String>,
+    /// 選んでいるエージェント（ID）。チャンネルを出している間は、そのマスター。
+    pub selected: Option<String>,
     /// 削除を待っている（まだ元に戻せる）自作のスタンプの名前。エージェントには見せない。
     pub removing_stamps: Vec<String>,
 }

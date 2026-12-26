@@ -262,7 +262,7 @@ impl TanacodeApp {
                     let asleep = self.core.servers_asleep.contains(connection);
                     return json!({ "state": if asleep { "asleep" } else { "failed" } });
                 }
-                _ => self.load_models(connection, reload),
+                _ => self.core.load_models(connection, reload),
             }
         }
         json!({ "state": "loading" })

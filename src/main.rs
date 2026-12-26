@@ -128,6 +128,7 @@ mod search;
 mod search_view;
 mod session_scope;
 mod settings;
+mod shell_path;
 mod shell_script;
 mod shortcuts;
 mod single_instance;
@@ -267,6 +268,8 @@ fn main() -> eframe::Result {
         }
         None => None,
     };
+    // CLI やコマンドを最初に起動するときに待たせないよう、先に取得しておく。
+    shell_path::warm_up();
     #[cfg(target_os = "macos")]
     repeat_held_keys();
     let viewport = egui::ViewportBuilder::default()

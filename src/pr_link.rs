@@ -50,7 +50,9 @@ pub(crate) fn lookup(cwd: &Path) -> Lookup {
         .map(|out| out.trim().to_owned())
         .filter(|out| !out.is_empty());
     let pr = branch.as_deref().and_then(|branch| {
-        let output = Command::new("gh")
+        let mut command = Command::new("gh");
+        crate::shell_path::apply(&mut command);
+        let output = command
             .args([
                 "pr",
                 "list",

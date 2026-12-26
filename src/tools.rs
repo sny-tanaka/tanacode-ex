@@ -2205,8 +2205,16 @@ pub(crate) fn stop_groups(groups: Vec<i32>) {
     let _ = groups;
 }
 
+/// ユーザーのログインシェルで `command` を動かすもの（MCP サーバーなど、設定で PATH を渡せるもの向け）。
 pub(crate) fn shell_command(command: &str) -> tokio::process::Command {
-    shell_command_with_path(command, &[])
+    #[cfg(unix)]
+    {
+        shell_command_in(&user_shell(), command, &[])
+    }
+    #[cfg(not(unix))]
+    {
+        shell_command_with_path(command, &[])
+    }
 }
 
 /// コマンドを動かす、利用者のシェル（絶対パス）。`SHELL` が絶対パスならそれ、ほかは `/bin/sh`。
@@ -2262,13 +2270,37 @@ pub(crate) fn with_path_suffix(command: &str, extra: &[PathBuf], shell: &str) ->
     )
 }
 
-/// [`shell_command`] に、PATH の後ろへ足すフォルダ（入れてあるプラグインの `bin/`）を付けた物。
+/// `command` の前に、ユーザーの PATH を先頭に置く文を付けます。環境変数で渡すだけでは、macOS の `/etc/zprofile` が
+/// システムのフォルダーを先頭に並べ替え、`python3` などがターミナルと違うものになるためです。
+#[cfg(unix)]
+fn with_user_path(command: &str, user_path: Option<&std::ffi::OsStr>, shell: &str) -> String {
+    let Some(path) = user_path.and_then(std::ffi::OsStr::to_str) else {
+        return command.to_owned();
+    };
+    if shell == "fish" {
+        let quoted: Vec<String> = path
+            .split(':')
+            .map(|dir| format!("'{}'", dir.replace('\\', "\\\\").replace('\'', "\\'")))
+            .collect();
+        return format!("set -gx PATH {} $PATH; {command}", quoted.join(" "));
+    }
+    if !prefixable_shell(shell) {
+        return command.to_owned();
+    }
+    format!(
+        "PATH='{}':\"$PATH\"; export PATH; {command}",
+        path.replace('\'', "'\\''")
+    )
+}
+
+/// `run_command` のコマンドを動かすもの。ユーザーの PATH をターミナルと同じ順で使い、後ろにプラグインの `bin/`
+/// （`extra`）を加えます。
 pub(crate) fn shell_command_with_path(command: &str, extra: &[PathBuf]) -> tokio::process::Command {
     #[cfg(unix)]
     {
-        // Finder から起動したアプリの PATH は最小限なので、ログインシェルとして動かし、
-        // 利用者がシェルに設定した PATH（Homebrew など）を使えるようにする。
-        shell_command_in(&user_shell(), command, extra)
+        let shell = user_shell();
+        let command = with_user_path(command, crate::shell_path::user_path(), shell_name(&shell));
+        shell_command_in(&shell, &command, extra)
     }
     #[cfg(not(unix))]
     {
@@ -2286,7 +2318,8 @@ pub(crate) fn shell_command_with_path(command: &str, extra: &[PathBuf]) -> tokio
     }
 }
 
-/// シェル `shell`（絶対パス）で `command` を動かす物（[`shell_command_with_path`] の中身。テストはシェルを渡す）。
+/// シェル `shell`（絶対パス）で `command` を動かすもの。Finder から起動したアプリの PATH は最小限なので、
+/// ユーザーのシェルの PATH を環境変数で渡します。テストはシェルを指定して呼びます。
 #[cfg(unix)]
 pub(crate) fn shell_command_in(
     shell: &str,
@@ -2302,10 +2335,17 @@ pub(crate) fn shell_command_in(
         process
             .arg("-c")
             .arg(with_path_suffix(command, extra, name));
+        let user_path = crate::shell_path::user_path();
+        if let Some(path) = user_path {
+            process.env("PATH", path);
+        }
         // 前置きで足せないシェルは、ログインシェルとして起こさないので（`-l` は決まったシェルだけ）、起こす前の環境の
         // PATH の後ろに足しておけば使える。
         if !extra.is_empty() && !prefixable_shell(name) {
-            let mut path = std::env::var_os("PATH").unwrap_or_default();
+            let mut path = user_path
+                .map(std::ffi::OsStr::to_owned)
+                .or_else(|| std::env::var_os("PATH"))
+                .unwrap_or_default();
             for dir in extra {
                 path.push(":");
                 path.push(dir);
@@ -2547,6 +2587,30 @@ mod tests {
     use super::*;
     use crate::ProviderKind;
     use std::fs;
+
+    #[cfg(unix)]
+    #[test]
+    fn ユーザーの_path_はログインシェルが並べ替えた後も先頭になる() {
+        let path = std::ffi::OsStr::new("/it's/bin:/usr/bin");
+        // `/bin/sh` を使い、ユーザーのシェルの設定を読まない。
+        let command = with_user_path("echo \"$PATH\"", Some(path), "sh");
+        let command = with_path_suffix(&command, &[PathBuf::from("/plugin/bin")], "sh");
+        let output = std::process::Command::new("/bin/sh")
+            .args(["-c", &command])
+            .env("PATH", "/bin")
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "/it's/bin:/usr/bin:/bin:/plugin/bin"
+        );
+        assert_eq!(
+            with_user_path("ls", Some(path), "fish"),
+            "set -gx PATH '/it\\'s/bin' '/usr/bin' $PATH; ls"
+        );
+        assert_eq!(with_user_path("ls", Some(path), "nu"), "ls");
+        assert_eq!(with_user_path("ls", None, "zsh"), "ls");
+    }
 
     /// 作業フォルダ・追加フォルダ・偽のホームを根にする（本物のホームに触らない）。
     fn roots<'a>(

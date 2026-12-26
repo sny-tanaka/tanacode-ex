@@ -9,7 +9,10 @@ mod agent;
 mod archive;
 mod clock;
 mod conversations;
+mod delivery;
+mod notices;
 mod posts;
+mod publish;
 mod schedule;
 mod settings;
 mod start;
@@ -31,7 +34,16 @@ pub(crate) use clock::{Clock, SYNC_TICK};
 pub(crate) use conversations::{
     READ_RETRY_FIRST, READ_RETRY_MAX, RELEASE_CONVERSATION_AFTER, read_retry_wait,
 };
+#[cfg(test)]
+pub(crate) use delivery::{
+    MAX_BUNDLE_CHARS, MAX_BUNDLED_POSTS, UNMENTIONED_NOTE, UNMENTIONED_SEPARATOR,
+};
+pub(crate) use delivery::{of_delivery, unmentioned_note};
+pub(crate) use notices::NOTICE_TEXT_CHARS;
 pub(crate) use posts::{AddedPost, PostChangeError, PostImages, PrefixEdit};
+pub(crate) use publish::{BODY_PREVIEW_CHARS, Followers, NewPost, body_preview, one_line};
+#[cfg(test)]
+pub(crate) use publish::{PLACE_THREAD_CHARS, PREVIEWS_MADE, post_in_history};
 pub(crate) use schedule::ScheduleChange;
 pub(crate) use start::{MAX_TITLE_CHARS, find_persona};
 #[cfg(test)]
@@ -90,6 +102,16 @@ pub(crate) enum Command {
 pub(crate) enum Effect {
     /// 失敗をトーストで知らせる。
     Failure(Failure),
+    /// 失敗ではないが、知っておいてほしいことをトーストで知らせる。
+    Warning(String),
+    /// OS の通知を出し、押されたら `target` へ移る。
+    OsNotice {
+        subtitle: String,
+        body: String,
+        target: NoticeTarget,
+    },
+    /// 予約が変わったので、予約から作った文を捨てる。
+    ScheduleChanged(ScheduleChange),
 }
 
 /// 失敗の内容。文にするのは、画面の言語を知っている側です。

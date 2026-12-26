@@ -1602,6 +1602,7 @@ pub(crate) struct ArchivedAgent {
 }
 
 /// OS の通知を押したときに移る先。
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum NoticeTarget {
     /// チャンネルの ID と、スレッドの根の ID。
     Place(String, Option<String>),

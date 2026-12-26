@@ -10,7 +10,7 @@
 //!   そのまま行の ID になって保存されます。どの画面から引用しても同じ行は同じ ID で、見ただけの行は保存の形が変わりません。
 
 use super::*;
-pub(super) use crate::core::{place, quotable};
+pub(super) use crate::core::{of_delivery, place, quotable};
 use crate::handover::Quoted;
 use crate::part::Fit;
 use crate::store::EntryMarks;
@@ -383,17 +383,6 @@ impl TanacodeApp {
         self.core.agents[index].reading_quotes = Some((prompt.clone(), quotes));
     }
 
-    /// 始めたばかりの依頼の発言に、引用した行を記録します（箱に出す）。
-    pub(super) fn mark_run_quote(&mut self, index: usize, quote: Option<PostQuote>) {
-        let agent = &mut self.core.agents[index];
-        if let (Some(quote), Some(at)) = (quote, agent.run_item) {
-            let mark = agent.item_marks.entry(at).or_default();
-            mark.quote = Some(quote.post);
-            mark.part = quote.part;
-            self.save_agent(index);
-        }
-    }
-
     /// 取り消した依頼・予約の引用を、入力欄に戻します。欄に別の引用が付いていれば、そちらを残します。
     pub(super) fn restore_entry_quote(&mut self, index: usize, quote: Option<PostQuote>) {
         if let Some(quote) = quote {
@@ -409,16 +398,4 @@ pub(super) fn closed(quote: Option<&PostQuote>) -> Vec<Quoted> {
         .map(|quote| Quoted::entry(quote.post.clone(), 0).of_part(quote.part))
         .into_iter()
         .collect()
-}
-
-/// 待っていた 1 対 1 の依頼の引用。
-pub(super) fn of_delivery(delivery: &Delivery) -> Option<PostQuote> {
-    delivery
-        .quotes
-        .iter()
-        .find(|quote| quote.direct)
-        .map(|quote| PostQuote {
-            post: quote.post.clone(),
-            part: quote.part,
-        })
 }

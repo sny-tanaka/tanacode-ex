@@ -4,14 +4,14 @@
 //! 画面は Runtime の出来事（`UiEvent`）を受けて描くだけで、会話の進行やツールの実行は持ちません。
 
 use crate::core::{
-    AddedPost, Agent, AgentFacts, Answered, ArchivedAgent, Asked, CardPost, CardRef, ChatItem,
-    Command, Core, Effect, Failure, KeptPosts, LOADED_AT, MAX_QUOTE_CHARS, MAX_TITLE_CHARS,
-    MentionNotice, NoticeTarget, OpenConversations, PendingElicitation, PendingPermission,
-    PendingQuestion, PostChangeError, PostImages, PruneDue, PruneWait, QueueEnd, SYNC_TICK,
-    ScheduleChange, SecretCard, Shown, Stall, Stored, ToolRow, ToolState, TurnKind, ViewedPlace,
-    WaitingSkill, WantError, Widening, WorkflowView, WorktreesDone, chat_item, entry, find_persona,
-    first_line, head_hidden, inline_images, master_note_text, remote_note, short_tokens,
-    with_master_note,
+    Agent, AgentFacts, Answered, ArchivedAgent, Asked, BODY_PREVIEW_CHARS, CardPost, CardRef,
+    ChatItem, Command, Core, Effect, Failure, Followers, KeptPosts, LOADED_AT, MAX_TITLE_CHARS,
+    MentionNotice, NOTICE_TEXT_CHARS, NewPost, NoticeTarget, OpenConversations, PendingElicitation,
+    PendingPermission, PendingQuestion, PostChangeError, PostImages, PruneDue, PruneWait, QueueEnd,
+    SYNC_TICK, ScheduleChange, SecretCard, Shown, Stored, ToolRow, ToolState, TurnKind,
+    ViewedPlace, WaitingSkill, WantError, Widening, WorkflowView, WorktreesDone, body_preview,
+    chat_item, entry, find_persona, first_line, head_hidden, inline_images, master_note_text,
+    one_line, remote_note, short_tokens, unmentioned_note, with_master_note,
 };
 use crate::judge::{InsertedText, Task, TextPart, UserText};
 use crate::jump_latest::JumpToLatest;
@@ -737,14 +737,6 @@ fn answers_without_conversation(event: &UiEvent) -> bool {
 /// エージェントがメンションに使う、人の名前。
 /// 一覧で、チャンネルの下に並べるエージェントの字下げ。
 const AGENT_INDENT: f32 = 16.0;
-
-/// メンションで渡す、スレッドのここまでの投稿の数の上限（超えた分は古いものから省き、read_thread で読めます）。
-const MAX_THREAD_POSTS: usize = 50;
-
-/// 画面に残しておく知らせの数。
-const MAX_NOTICES: usize = 4;
-/// 知らせの文の長さの上限（字）。
-const NOTICE_TEXT_CHARS: usize = 80;
 
 /// 中央の列に出すもの（`TanacodeApp::center_view` で決める）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2931,43 +2923,6 @@ impl TanacodeApp {
         }
     }
 
-    /// スレッド（根の ID）の呼び名の正本。人が付けた名前があればそれ（投稿は読まない）、無ければ根の投稿の書き出しを
-    /// `max` 字まで。根を消していれば「削除されました」、文が無ければ（画像だけなど）「スレッド」。
-    /// 名前も無く、根の投稿も見つからなければ `None`。
-    fn thread_label(&self, index: usize, root: &str, max: usize) -> Option<String> {
-        if let Some(name) = self.core.thread_names.get(root) {
-            return Some(name.to_owned());
-        }
-        let channel = &self.core.channels[index];
-        let counts = channel.counts();
-        // 返信があれば、その位置から前へ探す（毎フレームの一覧が、行ごとに全部の投稿を頭から探さない）。
-        let post = match counts.thread(root).and_then(|fold| fold.last.as_ref()) {
-            Some(last) => channel.find_back(root, last.at),
-            None => channel.find_any(root),
-        }?;
-        if post.deleted() {
-            return Some(self.core.l.t("post_deleted"));
-        }
-        Some(match body_preview(&post.text) {
-            text if text.is_empty() => self.core.l.t("tab_thread"),
-            text => truncate_chars(&text, max),
-        })
-    }
-
-    /// チャンネルの中の場所の名前（スレッドならその呼び名 `thread_label` を添えます）。
-    fn place_of(&self, index: usize, root: Option<&str>) -> String {
-        let channel = &self.core.channels[index].name;
-        match root.and_then(|root| self.thread_label(index, root, PLACE_THREAD_CHARS)) {
-            Some(thread) => self
-                .core
-                .l
-                .t("thread_place")
-                .replace("{channel}", channel)
-                .replace("{root}", &thread),
-            None => format!("#{channel}"),
-        }
-    }
-
     /// スレッドの名前を変え始めます: スレッドを開き、見出しを名前の欄にします（今の名前から）。
     fn start_naming_thread(&mut self, root: String) {
         self.open_thread(root.clone());
@@ -3012,7 +2967,7 @@ impl TanacodeApp {
             .collect();
         let channel_name = channel.name.clone();
         let channel_id = channel.id.clone();
-        let place = self.place_of(index, parent.as_deref());
+        let place = self.core.place_of(index, parent.as_deref());
         let header = self
             .core
             .l
@@ -3696,7 +3651,7 @@ impl TanacodeApp {
             return Err(Unavailable::Stopped);
         }
         // 会話を読めないマスターにも届けない（受け箱に残すと、人に回したあとで古い確認が届く）。
-        if self.unread_stall(master, now).is_some() {
+        if self.core.unread_stall(master, now).is_some() {
             return Err(Unavailable::Stopped);
         }
         let header = self
@@ -4238,53 +4193,6 @@ impl TanacodeApp {
         }
     }
 
-    /// メンションに添える、スレッドのここまでの投稿。受け取るエージェントの会話にもう入っている投稿
-    /// （前に渡した投稿・read_thread で読んだ投稿・自分で投稿したもの）は省き、新しい投稿だけを渡します。
-    /// 最適化圧縮で会話を消したあとは、会話に何も無いので、また全部（上限まで）を渡します。
-    /// 文と、この依頼が渡ればモデルが読んだことになる投稿の ID（文に入れた投稿と、もう会話にあるので省いた投稿。上限で
-    /// 省いた投稿は入れない）を返します。
-    fn thread_for_agent(
-        &self,
-        index: usize,
-        channel: &Channel,
-        earlier: &[Post],
-    ) -> (String, Vec<String>) {
-        let agent = &self.core.agents[index];
-        let known = |post: &Post| post_in_history(&agent.history, post, &agent.key);
-        let (old, new): (Vec<&Post>, Vec<&Post>) = earlier.iter().partition(|post| known(post));
-        let omitted = old.len();
-        let skipped = new.len().saturating_sub(MAX_THREAD_POSTS);
-        let mut text = format!("{}\n", self.core.l.t("thread_posts"));
-        if omitted > 0 {
-            text.push_str(&format!(
-                "{}\n",
-                self.core
-                    .l
-                    .t("thread_posts_known")
-                    .replace("{count}", &omitted.to_string())
-            ));
-        }
-        if skipped > 0 {
-            text.push_str(&format!(
-                "{}\n",
-                self.core
-                    .l
-                    .t("thread_posts_skipped")
-                    .replace("{count}", &skipped.to_string())
-            ));
-        }
-        for post in &new[skipped..] {
-            text.push_str(&self.core.post_for_agent(channel, post));
-        }
-        text.push_str(&format!("\n{}\n", self.core.l.t("thread_new_post")));
-        let read = old
-            .iter()
-            .chain(&new[skipped..])
-            .map(|post| post.id.clone())
-            .collect();
-        (text, read)
-    }
-
     /// 同じチャンネルにいるエージェントを名前で探します（アーカイブしたものも含めます）。
     fn visible_agent(&self, index: usize, name: &str) -> Result<usize, ToolResult> {
         let me = &self.core.agents[index].key;
@@ -4524,6 +4432,11 @@ impl TanacodeApp {
     fn shown_at(&self, now: f64) -> Shown {
         Shown {
             now,
+            place: self.viewed_place(),
+            conversation: match self.view() {
+                View::Agent(index) => Some(self.core.agents[index].key.clone()),
+                _ => None,
+            },
             removing_stamps: self
                 .toasts
                 .pending()
@@ -4554,6 +4467,18 @@ impl TanacodeApp {
         }
     }
 
+    /// OS の通知を出します。押されたら `target` へ移ります。
+    fn show_os_notice(&mut self, subtitle: String, body: String, target: NoticeTarget) {
+        #[cfg(test)]
+        self.os_notices.push((subtitle.clone(), body.clone()));
+        let clicks = self.notice_clicks.0.clone();
+        let ctx = self.ctx.clone();
+        notify::show(subtitle, body, move || {
+            let _ = clicks.send(target);
+            ctx.request_repaint();
+        });
+    }
+
     fn save_agent(&mut self, index: usize) {
         self.on_core(|core| core.save_agent(index));
     }
@@ -4576,6 +4501,99 @@ impl TanacodeApp {
         }
     }
 
+    fn deliver(&mut self, index: usize, delivery: Delivery, now: f64) -> Option<String> {
+        let shown = self.shown_at(now);
+        self.on_core(|core| core.deliver(index, delivery, &shown))
+    }
+
+    fn deliver_unless(
+        &mut self,
+        index: usize,
+        delivery: Delivery,
+        now: f64,
+        held: bool,
+    ) -> Option<String> {
+        let shown = self.shown_at(now);
+        self.on_core(|core| core.deliver_unless(index, delivery, &shown, held))
+    }
+
+    fn viewing_place(&self, index: usize, root: Option<&str>) -> bool {
+        self.core
+            .viewing_place(index, root, self.viewed_place().as_ref())
+    }
+
+    fn os_notify(&mut self, subtitle: String, body: String, target: NoticeTarget) {
+        self.on_core(|core| core.os_notify(subtitle, body, target));
+    }
+
+    fn start_now(&mut self, index: usize, delivery: Delivery, now: f64) {
+        let shown = self.shown_at(now);
+        self.on_core(|core| core.start_now(index, delivery, &shown));
+    }
+
+    fn start_from_inbox(&mut self, index: usize, now: f64) {
+        let shown = self.shown_at(now);
+        self.on_core(|core| core.start_from_inbox(index, &shown));
+    }
+
+    fn start_idle_inboxes(&mut self, now: f64) {
+        let shown = self.shown_at(now);
+        self.on_core(|core| core.start_idle_inboxes(&shown));
+    }
+
+    fn resume_inboxes(&mut self, now: f64) {
+        let shown = self.shown_at(now);
+        self.on_core(|core| core.resume_inboxes(&shown));
+    }
+
+    fn publish_with_images(
+        &mut self,
+        index: usize,
+        author: Member,
+        post: NewPost,
+        now: f64,
+    ) -> (String, Vec<Member>) {
+        let shown = self.shown_at(now);
+        self.on_core(|core| core.publish_with_images(index, author, post, &shown))
+    }
+
+    fn inbox_held(&mut self, index: usize) -> bool {
+        self.on_core(|core| core.inbox_held(index))
+    }
+
+    fn read_retry_in(&mut self, now: f64) -> Option<Duration> {
+        self.on_core(|core| core.read_retry_in(now))
+    }
+
+    fn push_notice(&mut self, notice: MentionNotice) {
+        self.on_core(|core| core.push_notice(notice));
+    }
+
+    fn show_attached(&mut self, index: usize, names: Vec<String>) {
+        self.on_core(|core| core.show_attached(index, names));
+    }
+
+    fn mark_run_quote(&mut self, index: usize, quote: Option<PostQuote>) {
+        self.on_core(|core| core.mark_run_quote(index, quote));
+    }
+
+    fn notify_lost(&mut self, key: &str, names: &[String]) {
+        self.on_core(|core| core.notify_lost(key, names));
+    }
+
+    fn mark_end(
+        &mut self,
+        index: usize,
+        at: &(String, String),
+        end: channel::WorkEnd,
+    ) -> Option<usize> {
+        self.on_core(|core| core.mark_end(index, at, end))
+    }
+
+    fn settle_unsure(&mut self, index: usize) {
+        self.on_core(|core| core.settle_unsure(index));
+    }
+
     fn start_run(
         &mut self,
         index: usize,
@@ -4594,6 +4612,17 @@ impl TanacodeApp {
         for effect in self.core.take_effects() {
             match effect {
                 Effect::Failure(Failure { key, detail }) => self.notify_failure(key, detail),
+                Effect::Warning(text) => self.notify_warning(text),
+                Effect::OsNotice {
+                    subtitle,
+                    body,
+                    target,
+                } => self.show_os_notice(subtitle, body, target),
+                Effect::ScheduleChanged(ScheduleChange::None) => {}
+                Effect::ScheduleChanged(ScheduleChange::All) => self.schedule_texts.clear(),
+                Effect::ScheduleChanged(ScheduleChange::Ids(ids)) => {
+                    self.schedule_texts.retain(|id, _| !ids.contains(id));
+                }
             }
         }
     }
@@ -6610,28 +6639,6 @@ impl TanacodeApp {
         }
     }
 
-    /// 会話の読み直しを待つ仕事（当てていない出来事・会話を読めずに止めた受け箱）があれば、いちばん早い読み直しまでの時間。
-    /// ほかのわけでも止めている受け箱（アップデートの区切りを待つ間など）は、そのわけが無くなった出来事で動くので数えません。
-    fn read_retry_in(&mut self, now: f64) -> Option<std::time::Duration> {
-        let mut next: Option<f64> = None;
-        for index in 0..self.core.agents.len() {
-            let agent = &self.core.agents[index];
-            let Some((at, _)) = agent.read_retry else {
-                continue;
-            };
-            let events = !agent.unapplied.is_empty();
-            let stalled = !agent.archived
-                && !agent.busy
-                && !agent.inbox.is_empty()
-                && self.core.stalled_inboxes.contains_key(&agent.key)
-                && self.core.setup_block(index).is_none();
-            if events || (stalled && !self.inbox_held(index)) {
-                next = Some(next.map_or(at, |next| next.min(at)));
-            }
-        }
-        next.map(|at| std::time::Duration::from_secs_f64((at - now).max(0.0)))
-    }
-
     /// Remote Control でつないだセッションの ID を、エージェントごとに保存します（アプリを起こし直しても付け直す）。
     /// `None` なら消す。
     fn save_remote_session(&mut self, index: usize, id: Option<&str>) {
@@ -6879,8 +6886,8 @@ impl TanacodeApp {
                 continue;
             };
             let root = post.parent.clone();
-            let place = self.place_of(index, root.as_deref());
-            let mut notice = self.new_notice(
+            let place = self.core.place_of(index, root.as_deref());
+            let mut notice = self.core.new_notice(
                 index,
                 (root, place),
                 &post.author,
@@ -9331,7 +9338,7 @@ impl TanacodeApp {
                 continue;
             };
             let root = self.scheduled_post_root(index, &post);
-            let place = self.place_of(index, root.as_deref());
+            let place = self.core.place_of(index, root.as_deref());
             let text = fit_notice(
                 &self
                     .core
@@ -9340,7 +9347,7 @@ impl TanacodeApp {
                     .replace("{time}", &post_clock(post.at, secs)),
                 &post.text,
             );
-            let notice = self.new_notice(
+            let notice = self.core.new_notice(
                 index,
                 (root, place),
                 &Member::User,
@@ -9421,256 +9428,6 @@ impl TanacodeApp {
         )
     }
 
-    /// 画像を添えて投稿します。画像はデータ領域の置き場に写し、メンションした相手にはその依頼の間だけ見せます。
-    /// 置き場に書けなかった画像は添えません。引用した投稿は、届ける相手（本文でメンションした相手と、メンションの無い
-    /// 投稿を聞くスレッドの参加者・マスター）への文に添えます。引用しただけでは、だれにも届けません。別の場所の投稿の引用は付けません。
-    fn publish_with_images(
-        &mut self,
-        index: usize,
-        author: Member,
-        post: NewPost,
-        now: f64,
-    ) -> (String, Vec<Member>) {
-        let NewPost {
-            text,
-            parts,
-            parent,
-            images,
-            files,
-            quote,
-        } = post;
-        let mut quote =
-            quote.filter(|quote| self.core.channels[index].can_quote(quote, parent.as_deref()));
-        // 予約した投稿など、しばらく手元に無かった引用の元が、その間に消えていることもある。
-        if let Some(quote) = &mut quote {
-            crate::part::drop_gone(&quote.post, &mut quote.part, |post| {
-                self.core.post_gone(post)
-            });
-        }
-        let mut candidates = self.core.mention_candidates(index);
-        if author != Member::User {
-            // エージェントは自分以外のメンバーと、人にメンションできる。
-            candidates.retain(|(_, member)| member != &author);
-            candidates.push((self.core.user_name().to_owned(), Member::User));
-        }
-        let mut mentions = channel::parse_mentions(&text, &candidates);
-        // 人は前に使った名前でも拾う（前の名前を覚えているエージェントがいる）。
-        if author != Member::User
-            && !mentions.contains(&Member::User)
-            && channel::mentions_past_name(&text, &self.core.free_user_names(index))
-        {
-            mentions.push(Member::User);
-        }
-        let (id, saved) = self.core.add_post(
-            index,
-            AddedPost {
-                author: author.clone(),
-                text: text.clone(),
-                parent: parent.clone(),
-                mentions: mentions.clone(),
-                images,
-                files: files.clone(),
-                quote: quote.clone(),
-            },
-        );
-        // この投稿で始まる作業が、元の人の依頼をたどれるようにする（届けるより先に）。人の投稿は、前の依頼の取り消しかも
-        // しれないので、だれにも届かない物も記録する。
-        let place = crate::work_words::Place::Thread {
-            channel: self.core.channels[index].id.clone(),
-            root: parent.clone().unwrap_or_else(|| id.clone()),
-        };
-        match &author {
-            Member::User => {
-                let said = crate::work_words::Said::text(&parts, &text);
-                self.core.works.log.say(Some(&id), vec![place], said);
-            }
-            Member::Agent(key) => {
-                if let Some(writer) = self.core.agent_index(key) {
-                    self.core
-                        .works
-                        .posted(&id, &self.core.agents[writer].work, place);
-                }
-            }
-        }
-        let channel = &self.core.channels[index];
-        let root_post = parent.as_deref().and_then(|root| channel.find_any(root));
-        let place = self.place_of(index, parent.as_deref());
-        let header = self
-            .core
-            .l
-            .t("mention_header")
-            .replace("{place}", &place)
-            .replace("{from}", &self.core.member_name(&author));
-        // スレッドの中なら、そのスレッドのここまでの投稿を渡す（ほかのスレッドやチャンネルは渡さない）。
-        // 受け取る人の会話にもう入っている投稿は省くので、ここでは投稿だけ集め、文は受け取る人ごとに作る。
-        let earlier: Option<Vec<Post>> = root_post.map(|root| {
-            let mut posts = channel.thread_any(&root.id);
-            posts.retain(|post| post.id != id);
-            posts
-        });
-        // 引用した投稿は、本文のすぐ前（文の中の位置 `at`）に、始める直前に入れる（`deliver_unless`）。どの投稿への返信かが
-        // 要点なので、もう会話にあっても省かない。
-        let quoted = |at: usize| -> Vec<crate::handover::Quoted> {
-            quote
-                .iter()
-                .map(|quote| {
-                    crate::handover::Quoted::new(quote.post.clone(), parent.is_some(), at)
-                        .of_part(quote.part)
-                })
-                .collect()
-        };
-        let prompt = self.mention_prompt(index, &id, parent.as_deref(), &text, (&saved, &files));
-        let head = format!("[{header}]\n");
-        let delivery = Delivery {
-            parts,
-            header,
-            text: text.clone(),
-            prompt: format!("{head}{prompt}"),
-            channel: channel.id.clone(),
-            post: id.clone(),
-            images: saved,
-            after_update: false,
-            grant: None,
-            skill: None,
-            typed_shown: false,
-            mcp_prompt: None,
-            mcp_resources: Vec::new(),
-            read_posts: vec![id.clone()],
-            quotes: quoted(head.len()),
-            reason: DeliveryReason::Mention,
-        };
-        self.save_channel(index);
-        let earlier_posts = earlier.as_deref().unwrap_or_default();
-        let followers = self.thread_followers(index, &author, &mentions, earlier_posts);
-        // メンションした相手と、メンションが無くてもメンションと同じに届けるスレッドの参加者。
-        let direct: Vec<Member> = match &followers {
-            Followers::Direct(agents) => agents
-                .iter()
-                .map(|&agent| Member::Agent(self.core.agents[agent].key.clone()))
-                .collect(),
-            Followers::Shared(_) => Vec::new(),
-        };
-        for member in mentions.iter().chain(&direct) {
-            match member {
-                Member::Agent(key) => {
-                    if let Some(target) = self.core.agent_index(key) {
-                        let mut delivery = delivery.clone();
-                        if let Some(earlier) = &earlier {
-                            // 履歴にもう入っている投稿を省くので、履歴を読んでから。
-                            self.read_conversation(target);
-                            let (thread, shown) =
-                                self.thread_for_agent(target, &self.core.channels[index], earlier);
-                            delivery.read_posts.extend(shown);
-                            delivery.prompt = format!("{head}{thread}{prompt}");
-                            delivery.quotes = quoted(head.len() + thread.len());
-                        }
-                        self.deliver(target, delivery, now);
-                    }
-                }
-                Member::User => {
-                    self.notify_user(index, (parent.clone(), place.clone()), &author, &text)
-                }
-            }
-        }
-        // 何人もいるスレッドの参加者と、「メンション以外にも反応する」チャンネルのマスターには、メンションの無い投稿として
-        // 届ける（作業中なら、ほかのメンションと同じく受け箱に積む）。マスターがスレッドの参加者なら、届けるのは 1 回だけ。
-        let mut listeners: Vec<(usize, bool)> = match &followers {
-            Followers::Shared(agents) => agents.iter().map(|&agent| (agent, true)).collect(),
-            Followers::Direct(_) => Vec::new(),
-        };
-        if let Some(master) = self.unmentioned_listener(index, &author, &mentions)
-            && !followers.agents().contains(&master)
-        {
-            listeners.push((master, false));
-        }
-        let earlier: Vec<Post> = earlier.unwrap_or_default();
-        for (listener, in_thread) in listeners {
-            let header = self
-                .core
-                .l
-                .t("unmentioned_header")
-                .replace("{place}", &place)
-                .replace("{from}", &self.core.member_name(&author));
-            let head = format!("[{header}]\n");
-            // 受け箱に積むなら（`deliver_unless` と同じ条件）、受け箱の最後の束にもう入っている投稿（まとめた投稿と
-            // 添えた履歴）はスレッドの履歴から省き、同じ履歴を束の中で 1 回だけにする。上限で次の束になったときも、
-            // 省いた履歴はすぐ前の束にあり、その束から順に届くので抜けない。
-            let queues = self.queues_delivery(listener);
-            let bundled: Vec<String> = match self.core.agents[listener].inbox.back() {
-                Some(Delivery {
-                    reason:
-                        DeliveryReason::Unmentioned {
-                            included, thread, ..
-                        },
-                    channel,
-                    ..
-                }) if queues && *channel == delivery.channel && *thread == in_thread => {
-                    included.clone()
-                }
-                _ => Vec::new(),
-            };
-            let fresh: Vec<Post> = earlier
-                .iter()
-                .filter(|post| !bundled.contains(&post.id))
-                .cloned()
-                .collect();
-            let (thread, shown) = if fresh.is_empty() {
-                (String::new(), Vec::new())
-            } else {
-                self.read_conversation(listener);
-                self.thread_for_agent(listener, &self.core.channels[index], &fresh)
-            };
-            let mut included: Vec<String> = earlier.iter().map(|post| post.id.clone()).collect();
-            included.push(id.clone());
-            let mut delivery = delivery.clone();
-            delivery.read_posts.extend(shown);
-            // 案内（`unmentioned_note`）は始めるときに 1 回だけ添える（受け箱でまとめても重ならない）。
-            delivery.prompt = format!("{head}{thread}{prompt}");
-            delivery.quotes = quoted(head.len() + thread.len());
-            delivery.header = header;
-            delivery.reason = DeliveryReason::Unmentioned {
-                posts: vec![id.clone()],
-                included,
-                thread: in_thread,
-            };
-            self.deliver(listener, delivery, now);
-        }
-        (id, mentions)
-    }
-
-    /// メンションした相手に渡す、投稿の本文と案内（返す場所・読み方）。
-    fn mention_prompt(
-        &self,
-        index: usize,
-        post: &str,
-        parent: Option<&str>,
-        text: &str,
-        (images, files): (&[String], &[PathBuf]),
-    ) -> String {
-        let mut prompt = text.to_owned();
-        let count = inline_images(images);
-        if count > 0 {
-            prompt.push_str(&format!(
-                "\n\n[{}]",
-                self.core
-                    .l
-                    .t("post_images_attached")
-                    .replace("{count}", &count.to_string())
-            ));
-        }
-        prompt.push_str(&self.core.files_for_agent(images));
-        prompt.push_str(&self.core.linked_for_agent(files));
-        // 返す場所をモデルに伝える。チャンネル直下の投稿には、その投稿のスレッドで返すよう案内する。
-        let thread = parent.unwrap_or(post);
-        prompt.push_str(&format!(
-            "{MENTION_GUIDE}\"{}\" and thread \"{thread}\". Your normal reply stays in your own chat and is not posted. {}. To see who is here, call list_members. For background, look back with read_channel (the channel's recent top-level posts, newest first), read_thread (a whole thread) or search_posts (search by words). The user is @{}.]",
-            self.core.channels[index].name,
-            crate::handover::mention_mark(post),
-            self.core.user_name()
-        ));
-        prompt
-    }
-
     /// 投稿 `post` をエージェント `target` にもう一度届けるときの、元と同じ届ける理由。
     fn reason_of(&self, index: usize, post: &Post, target: usize) -> DeliveryReason {
         let unmentioned = |thread| DeliveryReason::Unmentioned {
@@ -9686,10 +9443,17 @@ impl TanacodeApp {
         if let Some(at) = earlier.iter().position(|other| other.id == post.id) {
             earlier.truncate(at);
         }
-        match self.thread_followers(index, &post.author, &post.mentions, &earlier) {
+        match self
+            .core
+            .thread_followers(index, &post.author, &post.mentions, &earlier)
+        {
             Followers::Direct(agents) if agents.contains(&target) => DeliveryReason::Mention,
             Followers::Shared(agents) if agents.contains(&target) => unmentioned(true),
-            _ if self.unmentioned_listener(index, &post.author, &post.mentions) == Some(target) => {
+            _ if self
+                .core
+                .unmentioned_listener(index, &post.author, &post.mentions)
+                == Some(target) =>
+            {
                 unmentioned(false)
             }
             _ => DeliveryReason::Mention,
@@ -9721,10 +9485,13 @@ impl TanacodeApp {
                 DeliveryReason::Unmentioned { .. } => "unmentioned_header",
                 _ => "mention_header",
             })
-            .replace("{place}", &self.place_of(index, post.parent.as_deref()))
+            .replace(
+                "{place}",
+                &self.core.place_of(index, post.parent.as_deref()),
+            )
             .replace("{from}", &self.core.member_name(&post.author));
         let head = format!("[{header}]\n");
-        let prompt = self.mention_prompt(
+        let prompt = self.core.mention_prompt(
             index,
             &post.id,
             post.parent.as_deref(),
@@ -9775,108 +9542,6 @@ impl TanacodeApp {
         }
     }
 
-    /// スレッドの中の、人のメンションの無い投稿を届けるエージェント。`earlier` はそのスレッドのここまでの投稿で、だれかが
-    /// 一度でもメンションした相手のうち、今もチャンネルにいる（アーカイブしていない）エージェントです。
-    /// - だれかにメンションした投稿は、今どおりその相手にだけ届けます（何人もいるスレッドで、相手を絞れるように）。
-    /// - エージェントの投稿は届けません（エージェントどうしで反応し続けないため）。
-    /// - ツールを使えないモデルは、返事がいつも自動で投稿され、自分への投稿かを選べないので、ツールを使える参加者がいれば
-    ///   外します（メンションすれば届く）。
-    fn thread_followers(
-        &self,
-        channel: usize,
-        author: &Member,
-        mentions: &[Member],
-        earlier: &[Post],
-    ) -> Followers {
-        if *author != Member::User || !mentions.is_empty() {
-            return Followers::Direct(Vec::new());
-        }
-        let present = self.core.mention_candidates(channel);
-        let agents: Vec<usize> = channel::mentioned_agents(earlier)
-            .into_iter()
-            .filter(|key| {
-                let member = Member::Agent((*key).to_owned());
-                present.iter().any(|(_, candidate)| *candidate == member)
-            })
-            .filter_map(|key| self.core.agent_index(key))
-            .collect();
-        let able: Vec<usize> = agents
-            .iter()
-            .copied()
-            .filter(|&agent| {
-                self.core
-                    .agent_connection(agent)
-                    .is_none_or(|(profile, model)| {
-                        crate::provider::accepts_tools(profile.kind, &model)
-                    })
-            })
-            .collect();
-        if agents.len() == 1 || able.is_empty() {
-            Followers::Direct(agents)
-        } else {
-            Followers::Shared(able)
-        }
-    }
-
-    /// メンションの無い投稿を届けるチャンネルマスター（`agents` の位置）。チャンネルの「メンション以外にも反応する」が
-    /// 入で、人の投稿で、だれにもメンションしていないときだけ。エージェントの投稿は届けません（マスター自身の投稿や、
-    /// エージェントどうしの投稿に反応し続けないため）。
-    fn unmentioned_listener(
-        &self,
-        channel: usize,
-        author: &Member,
-        mentions: &[Member],
-    ) -> Option<usize> {
-        let channel = &self.core.channels[channel];
-        if !channel.master_hears_all || *author != Member::User || !mentions.is_empty() {
-            return None;
-        }
-        self.core
-            .agent_index(&channel.master)
-            .filter(|&master| !self.core.agents[master].archived)
-    }
-
-    /// チャンネルの知らせを、OS の通知とスマホへのプッシュ通知で出します（同じ文）。
-    /// 遠隔操作の知らせ（ログインなど）は、スマホへは送らないので `os_notify` だけを使います。
-    fn notify_out(
-        &mut self,
-        subtitle: String,
-        body: String,
-        target: NoticeTarget,
-        waits: Option<Waiting>,
-    ) {
-        self.push_notify(&subtitle, &body, &target, waits);
-        self.os_notify(subtitle, body, target);
-    }
-
-    /// スマホへのプッシュ通知の知らせを、送る係へ渡します（送るのを待たない。詰まっていたら捨てる）。
-    /// 通知を切っていれば送らず、取り込み中は送らず、離席は送ります（`UserStatus::pushes`）。
-    fn push_notify(
-        &mut self,
-        title: &str,
-        body: &str,
-        target: &NoticeTarget,
-        waits: Option<Waiting>,
-    ) {
-        if !self.core.settings.notifications || !self.core.presence.status().pushes() {
-            return;
-        }
-        let agent = match target {
-            // チャンネルの知らせは、押したらスマホでその場所（チャンネルかスレッド）を開く
-            NoticeTarget::Place(channel, root) => {
-                crate::remote_app::PhonePlace::of(channel, root.as_deref()).key()
-            }
-            NoticeTarget::Remote => return,
-        };
-        self.send_push(crate::remote_push::Notice {
-            agent,
-            title: title.to_owned(),
-            body: body.to_owned(),
-            waits,
-            only: None,
-        });
-    }
-
     /// 知らせた物の回答を、まだ待っているか。
     fn still_waits(&self, waits: &Waiting) -> bool {
         let agent = |key: &str| {
@@ -9915,40 +9580,7 @@ impl TanacodeApp {
         {
             return;
         }
-        self.send_push(notice);
-    }
-
-    fn send_push(&mut self, notice: crate::remote_push::Notice) {
-        #[cfg(test)]
-        self.core.push_notices.push(notice.clone());
-        let Some(sender) = &self.core.push_sender else {
-            return;
-        };
-        match sender.try_send(notice) {
-            Ok(()) => {}
-            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                eprintln!("プッシュ通知が溜まっているため、1 件破棄しました");
-            }
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                eprintln!("プッシュ通知の送信処理が停止しているため、通知を破棄しました");
-            }
-        }
-    }
-
-    /// OS の通知を出します。押されたら `target` へ移ります。通知を切っていれば出しません。
-    fn os_notify(&mut self, subtitle: String, body: String, target: NoticeTarget) {
-        // 取り込み中と離席の間は出さない（一覧の未読の印だけ）。
-        if !self.core.settings.notifications || !self.core.presence.status().notifies() {
-            return;
-        }
-        #[cfg(test)]
-        self.os_notices.push((subtitle.clone(), body.clone()));
-        let clicks = self.notice_clicks.0.clone();
-        let ctx = self.ctx.clone();
-        notify::show(subtitle, body, move || {
-            let _ = clicks.send(target);
-            ctx.request_repaint();
-        });
+        self.core.send_push(notice);
     }
 
     /// エージェントが内蔵ブラウザで人に頼んでいる操作を、一覧の印に写します。新しく頼まれたら、
@@ -9984,22 +9616,6 @@ impl TanacodeApp {
         }
     }
 
-    /// 人へのメンションに、未読の印と知らせを付けます。その場所を見ているときは付けません。
-    fn notify_user(
-        &mut self,
-        index: usize,
-        (root, place): (Option<String>, String),
-        from: &Member,
-        text: &str,
-    ) {
-        if self.viewing_place(index, root.as_deref()) {
-            return;
-        }
-        let kind = crate::notice::NotificationKind::Mention;
-        let notice = self.new_notice(index, (root, place), from, text, kind);
-        self.push_notice(notice);
-    }
-
     /// ユーザーがいま見ているチャンネルと、開いているスレッド。ほかのアプリを使っている間と、チャンネル以外を
     /// 出している間は `None`。コアが既読と通知を決めるのに使うので、控えずに毎回ここで作ります。
     fn viewed_place(&self) -> Option<ViewedPlace> {
@@ -10013,12 +9629,6 @@ impl TanacodeApp {
             channel: self.core.channels.get(index)?.id.clone(),
             thread: self.open_thread.clone(),
         })
-    }
-
-    /// その場所（チャンネルか、開いているスレッド）を見ているか。ほかのアプリを使っている間は、開いていても見ていない。
-    fn viewing_place(&self, index: usize, root: Option<&str>) -> bool {
-        self.viewed_place()
-            .is_some_and(|viewed| viewed.shows(&self.core.channels[index].id, root))
     }
 
     /// ウィンドウのフォーカスが変わったことを反映します。戻ったときに開いている場所の、投稿の知らせは役目が終わる。
@@ -10043,42 +9653,6 @@ impl TanacodeApp {
             !(about_post && place.is_some_and(|at| self.viewing_place(at, notice.root.as_deref())))
         });
         self.core.notices = notices;
-    }
-
-    /// 右下の知らせを 1 つ作ります（文は 1 行目を `NOTICE_TEXT_CHARS` 字まで）。
-    fn new_notice(
-        &self,
-        index: usize,
-        (root, place): (Option<String>, String),
-        from: &Member,
-        text: &str,
-        kind: crate::notice::NotificationKind,
-    ) -> MentionNotice {
-        MentionNotice {
-            kind,
-            channel: self.core.channels[index].id.clone(),
-            root,
-            place,
-            from: from.clone(),
-            text: truncate_chars(first_line(text), NOTICE_TEXT_CHARS),
-            post: None,
-            waits: None,
-            at: store::now_secs(),
-        }
-    }
-
-    /// 右下に知らせを積みます（新しいものを先頭に、`MAX_NOTICES` まで。あふれたら古いものから落とす）。ほかのアプリを
-    /// 見ているときは、OS の通知とスマホへのプッシュでも知らせます（押すとその場所へ移る）。予約の遅れは右下だけです。
-    fn push_notice(&mut self, notice: MentionNotice) {
-        let in_app_only = notice.kind == crate::notice::NotificationKind::ScheduleMissed;
-        if !self.core.viewing.focused && !in_app_only {
-            let body = format!("{}: {}", self.core.member_name(&notice.from), notice.text);
-            let target = NoticeTarget::Place(notice.channel.clone(), notice.root.clone());
-            self.notify_out(notice.place.clone(), body, target, notice.waits.clone());
-        }
-        self.core.notices.insert(0, notice);
-        self.core.notices.truncate(MAX_NOTICES);
-        self.core.attention |= !in_app_only;
     }
 
     /// エージェントが指した引用を付けられるか。付けられなければ、わけと直し方を返します（引用を落として投稿すると、
@@ -10251,40 +9825,6 @@ impl TanacodeApp {
         }
     }
 
-    /// 投稿 `at`（チャンネルと投稿の ID）に、その投稿で始めた作業の終わり方を付けます（エージェントごとに最後の 1 つ）。
-    /// 付けたか、既に同じ物が付いていれば、チャンネルの位置を返します。投稿が無い・読めないなら `None`。
-    fn mark_end(
-        &mut self,
-        index: usize,
-        at: &(String, String),
-        end: channel::WorkEnd,
-    ) -> Option<usize> {
-        let target = self.core.channels.iter().position(|c| c.id == at.0)?;
-        let mark = channel::EndMark {
-            agent: self.core.agents[index].key.clone(),
-            end,
-        };
-        let changed = self
-            .change_post(target, &at.1, |post| {
-                if post.deleted() {
-                    return (None, false);
-                }
-                if post.quiet.contains(&mark) {
-                    return (Some(false), false);
-                }
-                post.quiet.retain(|other| other.agent != mark.agent);
-                post.quiet.push(mark);
-                (Some(true), true)
-            })
-            .ok()
-            .flatten()
-            .flatten()?;
-        if changed {
-            self.save_channel(target);
-        }
-        Some(target)
-    }
-
     /// チャンネルで始まった作業の失敗を、きっかけの投稿の下に残します（通知は出さない）。チャンネルで始まっていないか、
     /// 投稿がもう無ければ何もしません。
     fn fail_in_thread(&mut self, index: usize, end: channel::WorkEnd) {
@@ -10295,484 +9835,6 @@ impl TanacodeApp {
             // 「投稿せずに作業を終えました」を重ねて付けない。
             self.core.agents[index].waiting_post = None;
         }
-    }
-
-    /// 前に閉じたとき残っていたメンションを、エージェントごとに届いた順に始めます（1 つ目を始め、残りは終わるたびに）。
-    fn resume_inboxes(&mut self, now: f64) {
-        for index in 0..self.core.agents.len() {
-            self.settle_unsure(index);
-            if self.core.agents[index].archived
-                || self.core.agents[index].busy
-                || self.inbox_held(index)
-            {
-                continue;
-            }
-            // 止めた受け箱もまた試す（同じ依頼の知らせは重ねない）。
-            self.start_from_inbox(index, now);
-        }
-    }
-
-    /// 受け箱の次の依頼を取り出して始めます（`next_delivery` の順）。始めるときに、もう届ける先でなくなった
-    /// メンションの無い投稿（チャンネルの「メンション以外にも反応する」が切・もうそのチャンネルのマスターでない）は、
-    /// 始めずに受け箱から外し（投稿せずに終えた印も付けない）、次を見ます。設定の不足（作業フォルダ・接続・モデル）で
-    /// 始められないなら、取り出した依頼を受け箱の先頭に戻し、そのエージェントの受け箱を止めます（知らせは 1 回だけ。
-    /// 設定が直ったら `start_idle_inboxes` が、起動し直したら `resume_inboxes` がまた試す）。会話を読めないときも同じに止め、
-    /// 読めたら（読み直しの時刻が来たか、開くなどほかの道で読めた）続きから始めます。どちらも後ろの依頼を先に始めません。
-    fn start_from_inbox(&mut self, index: usize, now: f64) {
-        while let Some((position, delivery)) = self.next_delivery(index) {
-            if matches!(
-                delivery.reason,
-                DeliveryReason::Unmentioned { thread: false, .. }
-            ) && !self.still_listens(index, &delivery.channel)
-            {
-                self.save_agent(index);
-                continue;
-            }
-            if !self.core.agents[index].busy
-                && let Some(stall) = self.inbox_stall(index, now)
-            {
-                self.stall_inbox(index, position, delivery, stall);
-                return;
-            }
-            self.core
-                .stalled_inboxes
-                .remove(&self.core.agents[index].key);
-            self.start_now(index, delivery, now);
-            self.save_agent(index);
-            return;
-        }
-    }
-
-    /// 受け箱の依頼を始められないわけ（設定の不足か、会話を読めない）。始められるなら会話を読んで `None`。読めなかったことは、
-    /// どのエージェントの受け箱を止めたかと一緒に `note_stall` が知らせるので、ここでは知らせません。
-    fn inbox_stall(&mut self, index: usize, now: f64) -> Option<Stall> {
-        if let Some(block) = self.core.setup_block(index) {
-            return Some(("inbox_stalled", self.core.l.t(block.key())));
-        }
-        self.unread_stall(index, now)
-    }
-
-    /// `inbox_stall` のうち、会話を読めないわけ。
-    fn unread_stall(&mut self, index: usize, now: f64) -> Option<Stall> {
-        let read = |core: &mut Core, index| core.load_conversation(index).is_ok();
-        if self.core.read_for_work(index, now, false, read) {
-            return None;
-        }
-        let reason = self.core.failed_reads.get(&self.core.agents[index].key);
-        Some(("inbox_stalled_read", reason.cloned().unwrap_or_default()))
-    }
-
-    /// 始められなかった依頼を受け箱の元の位置（`position`。新しい依頼なら先頭）に戻して止めます。行も添付の写しも残ります。
-    fn stall_inbox(&mut self, index: usize, position: usize, delivery: Delivery, stall: Stall) {
-        self.core.agents[index].inbox.insert(position, delivery);
-        self.save_agent(index);
-        self.note_stall(index, stall);
-    }
-
-    /// 受け箱を止めた印を付けます。知らせるのは、止めたときと、わけが変わったときだけです。
-    fn note_stall(&mut self, index: usize, stall: Stall) {
-        let key = &self.core.agents[index].key;
-        if self.core.stalled_inboxes.get(key) == Some(&stall) {
-            return;
-        }
-        let text = self
-            .core
-            .l
-            .t(stall.0)
-            .replace("{name}", &self.core.agents[index].name)
-            .replace("{reason}", &stall.1);
-        self.core.stalled_inboxes.insert(key.clone(), stall);
-        self.notify_warning(text);
-    }
-
-    /// エージェントが、今もチャンネル（ID）のマスターで、そのチャンネルが「メンション以外にも反応する」か
-    /// （受け箱に積んだメンションの無い投稿を、始めるときに確かめる）。
-    fn still_listens(&self, index: usize, channel: &str) -> bool {
-        self.core.channels.iter().any(|candidate| {
-            candidate.id == channel
-                && !candidate.archived
-                && candidate.master_hears_all
-                && candidate.master == self.core.agents[index].key
-        })
-    }
-
-    /// 新しく届いたメンションをセッションに届けます。動いている間と、受け箱にまだ始めていない依頼があるとき
-    /// （確認の届け直しを待つ間など）は、受け箱の後ろに積みます（先に届いた依頼を追い越さない）。
-    /// 始められず、受け箱にも残さなかったときだけ、その理由を返します。
-    fn deliver(&mut self, index: usize, delivery: Delivery, now: f64) -> Option<String> {
-        self.core
-            .works
-            .log
-            .reach(&delivery.post, self.core.agents[index].chat_place());
-        let held = self.queues_delivery(index);
-        self.deliver_unless(index, delivery, now, held)
-    }
-
-    /// 新しく届いた依頼を、すぐ始めずに受け箱に積むか（`deliver` と、束の履歴を省く `publish` で同じ条件を使う）。
-    fn queues_delivery(&mut self, index: usize) -> bool {
-        self.core.agents[index].busy
-            || self.inbox_held(index)
-            || !self.core.agents[index].inbox.is_empty()
-    }
-
-    /// 受け箱から取り出した依頼と、マスターへの確認を始めます（受け箱に残りがあっても、この依頼は今始める）。
-    /// 動いている間と止めている間（`inbox_held`）は受け箱に積みます。
-    fn start_now(&mut self, index: usize, delivery: Delivery, now: f64) {
-        let held = self.inbox_held(index);
-        self.deliver_unless(index, delivery, now, held);
-    }
-
-    /// 届いた依頼の文（`Delivery::text`）を誰が書いたか。人が打った依頼は分けて持った文で、投稿は書いた人で
-    /// 決めます。確認への答え・スタンプ・マスターへの確認は、きっかけの投稿があっても本文を渡さない（`read_posts` に
-    /// 入らない）ので、アプリの知らせです。
-    fn delivery_task(&self, delivery: &Delivery) -> Task {
-        if delivery.typed().is_some() || delivery.skill.is_some() {
-            return Task::User(delivery.parts.clone());
-        }
-        let posts = match &delivery.reason {
-            DeliveryReason::Unmentioned { posts, .. } => posts.as_slice(),
-            DeliveryReason::Answered(answers, _) => return Task::Answers(answers.clone()),
-            DeliveryReason::Allowed(_) => return Task::Resume,
-            DeliveryReason::Mention | DeliveryReason::Typed(_) => {
-                std::slice::from_ref(&delivery.post)
-            }
-        };
-        let channel = self
-            .core
-            .channels
-            .iter()
-            .find(|channel| channel.id == delivery.channel);
-        let authors: Option<Vec<Member>> = posts
-            .iter()
-            .filter(|post| delivery.read_posts.contains(post))
-            .map(|post| Some(channel?.find_any(post)?.author.clone()))
-            .collect();
-        match authors.as_deref() {
-            None | Some([]) => Task::App,
-            Some(authors) if authors.iter().all(|author| *author == Member::User) => {
-                Task::User(delivery.parts.clone())
-            }
-            Some(_) => {
-                let words = match &delivery.reason {
-                    DeliveryReason::Mention => self.core.works.writer(&delivery.post),
-                    _ => Default::default(),
-                };
-                Task::OtherAgent(Box::new(words))
-            }
-        }
-    }
-
-    /// メンションをセッションに届けます。動いている間か `held` なら、あとで始めるよう受け箱に取っておきます。
-    /// 始められず、受け箱にも残さなかったときだけ、その理由を返します。
-    fn deliver_unless(
-        &mut self,
-        index: usize,
-        delivery: Delivery,
-        now: f64,
-        held: bool,
-    ) -> Option<String> {
-        let agent = &mut self.core.agents[index];
-        if agent.busy || held {
-            self.enqueue(index, delivery);
-            return None;
-        }
-        // 受け箱を通らずに始まる依頼（手の空いたエージェントへのメンション・確認への答え）も、会話を読めなければ受け箱の先頭に
-        // 残し、読めたら始める（ここへ来るのは、受け箱が空か、先に始める依頼なので、順は入れ替わらない）。
-        if let Some(stall) = self.unread_stall(index, now) {
-            self.stall_inbox(index, 0, delivery, stall);
-            return None;
-        }
-        // 始められなかったら、受け箱へそのまま戻す（呼んだスキルなどを取り出す前に写す）。
-        let unstarted = delivery.typed().is_some().then(|| delivery.clone());
-        let waiting = (delivery.channel.clone(), delivery.post.clone());
-        let task = self.delivery_task(&delivery);
-        self.core.agents[index].starting = self.starting(&delivery);
-        let steer_place = self.steer_place(&delivery, &task);
-        let reason = delivery.reason.clone();
-        let mut delivery = delivery;
-        if let DeliveryReason::Unmentioned { thread, .. } = reason {
-            // メンションの無い投稿は、返すまでもなければ何もしないよう、終わりに案内を添える（まとめた分にも 1 回だけ）。
-            delivery.prompt.push_str(unmentioned_note(thread));
-        }
-        // 引用した投稿は、ここで今の中身を文に入れる（待つ間に直した・消した分も、今の形で渡る）。
-        let quoted = entry_quote::of_delivery(&delivery);
-        let closed = (delivery.prompt.clone(), delivery.quotes.clone());
-        if !delivery.quotes.is_empty() {
-            let mut quotes = std::mem::take(&mut delivery.quotes);
-            crate::handover::open_quotes(&mut delivery.prompt, &mut quotes, |quote| {
-                self.core.quoted_for_agent(index, &delivery.channel, quote)
-            });
-            self.core.agents[index].reading_quotes = Some((delivery.prompt.clone(), quotes));
-        }
-        // `/名前` のスキルを許しのあとに始め直す依頼なら、会話にはもう打った文を出してあるので、知らせの行だけを足し、
-        // スキルを Runtime へ渡す（もう一度確かめると、残した許可で通り許しを足す）。
-        let skill = delivery.skill.take();
-        // 人が 1 対 1 で送って待っていた依頼は、すぐ送ったときと同じ人の発言として出す（添えた画像の名前の一言も同じ）。
-        let typed = delivery.typed().cloned();
-        let shown = typed.as_ref().map(|typed| {
-            let names: Vec<&str> = typed.image_names.iter().map(String::as_str).collect();
-            crate::attachment::with_note(&delivery.text, &names)
-        });
-        let item = match &skill {
-            Some(_) if delivery.typed_shown => ChatItem::Notice {
-                text: delivery.header,
-                kind: NoticeKind::Info,
-            },
-            _ if shown.is_some() => ChatItem::User(shown.clone().unwrap_or_default()),
-            _ => ChatItem::Mention {
-                header: delivery.header,
-                text: delivery.text.clone(),
-                post: (!delivery.channel.is_empty())
-                    .then(|| (delivery.channel.clone(), delivery.post.clone())),
-            },
-        };
-        let resumes_skill = skill.is_some();
-        self.core.agents[index].invoked_skill = skill.clone();
-        // 待つ間に積んだ `/mcp__…` の依頼は、呼んだ prompt を Runtime へ渡す（つないでから `prompts/get` で取る）。
-        self.core.agents[index].invoked_prompt = delivery.mcp_prompt.take();
-        // 待つ間に積んだ依頼で、人が入力欄で書いた `@サーバー:URI` も渡す（ほかの道の依頼は空）。
-        self.core.agents[index].mentioned_resources = std::mem::take(&mut delivery.mcp_resources);
-        let posts = std::mem::take(&mut delivery.read_posts);
-        self.core.agents[index].reading = (!posts.is_empty()).then(|| runtime::PostsRead {
-            channel: delivery.channel.clone(),
-            posts,
-        });
-        // 人の依頼とスキルの依頼の画像は、受け箱に積むために書いた写し（投稿の物ではない）で、ほかからは指さない: 会話には名前の
-        // 一言だけを出し、渡らなかったときの控えは中身を別に持って自分の名前で書く（`reading_images` に入れず、
-        // `Handover::attached` の `unsaved` に数えさせる）。始めるときに役目が終わる。人が添えたファイルは、会話のカードから
-        // 開くので残す。
-        let copies: Vec<String> = if typed.is_some() || resumes_skill {
-            delivery
-                .images
-                .iter()
-                .filter(|name| !crate::post_file::is_file(name))
-                .cloned()
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let mut lost = Vec::new();
-        let images = match &self.core.post_images_dir {
-            Some(dir) if !delivery.images.is_empty() => {
-                let (names, mut images): (Vec<String>, Vec<_>) =
-                    crate::post_image::load_named(dir, &delivery.images)
-                        .into_iter()
-                        .unzip();
-                if let Some(typed) = &typed {
-                    // 元の名前に戻す。読めなかった写しは、黙って減らさずに知らせる。
-                    for (copy, original) in copies.iter().zip(&typed.image_names) {
-                        match names.iter().position(|name| name == copy) {
-                            Some(at) => images[at].name.clone_from(original),
-                            None => lost.push(original.clone()),
-                        }
-                    }
-                } else if !resumes_skill {
-                    if matches!(task, Task::User(_)) {
-                        let missing = delivery.images.iter().filter(|name| {
-                            !crate::post_file::is_file(name) && !names.contains(name)
-                        });
-                        lost.extend(missing.cloned());
-                    }
-                    self.core.agents[index].reading_images = names;
-                }
-                images
-            }
-            _ => Vec::new(),
-        };
-        // スキルの依頼は、もう一度確認のカードを出すことになっても始め直せるよう、中身を持っておく（入力欄から送るときと同じ）。
-        if let Some(invoked) = skill {
-            self.core.agents[index].sent_skill = Some(WaitingSkill {
-                invoked,
-                shown: shown.clone().unwrap_or_else(|| delivery.text.clone()),
-                parts: match &task {
-                    Task::User(parts) => parts.clone(),
-                    _ => UserText::Unknown,
-                },
-                prompt: closed.0,
-                quotes: closed.1,
-                images: images.clone(),
-                resources: self.core.agents[index].mentioned_resources.clone(),
-                behind: false,
-                awaiting: None,
-            });
-        }
-        let request = if images.is_empty() {
-            Request::Prompt(delivery.prompt)
-        } else {
-            Request::WithImages {
-                prompt: delivery.prompt,
-                images,
-            }
-        };
-        // 会話の題のもと（文なしで添付だけを送った依頼は、すぐ送ったときと同じく添付の名前の一言）。
-        let files: Vec<String> = delivery
-            .images
-            .iter()
-            .filter(|name| crate::post_file::is_file(name))
-            .cloned()
-            .collect();
-        let title = match &shown {
-            Some(shown) if delivery.text.trim().is_empty() => self.with_files_note(shown, &files),
-            _ => delivery.text.clone(),
-        };
-        let started = self.start_run(index, item, request, &title, task, now);
-        if let (Err(key), Some(unstarted)) = (started, unstarted) {
-            // 始められなかった人の依頼は、受け箱の先頭に戻して止める（行も写しも残る。1 対 1 の入力欄は保存されないので、
-            // そこへは移さない）。
-            let agent = &mut self.core.agents[index];
-            agent.invoked_skill = None;
-            agent.invoked_prompt = None;
-            agent.sent_skill = None;
-            let reason = self.core.l.t(key);
-            self.stall_inbox(index, 0, unstarted, ("inbox_stalled", reason));
-            return None;
-        }
-        self.notify_lost("attach_queued_lost", &lost);
-        if let Some(typed) = typed {
-            self.mark_run_quote(index, quoted);
-            self.note_queue_end(typed.id, QueueEnd::Started);
-        }
-        if let Some(dir) = &self.core.post_images_dir {
-            crate::post_image::remove(dir, &copies);
-        }
-        // 待つ間に積んだ 1 対 1 の依頼に添えたファイル（チャンネルの投稿の物は、投稿の側のカードで出す）。
-        if waiting.0.is_empty() {
-            self.show_attached(index, files);
-        }
-        if started.is_ok() {
-            let agent = &mut self.core.agents[index];
-            agent.origin_post = (!waiting.0.is_empty()).then(|| waiting.clone());
-            agent.steer_place = steer_place;
-            // メンションの無い投稿は、返さないのが普通なので、投稿せずに終えても印を付けない。ツールを使えないモデルの
-            // 返事を自動で投稿することもしない（返すまでもないときも毎回投稿してしまうため）。
-            agent.waiting_post = match reason {
-                DeliveryReason::Mention
-                | DeliveryReason::Allowed(_)
-                | DeliveryReason::Answered(..) => Some(waiting),
-                DeliveryReason::Unmentioned { posts, .. } => {
-                    agent.origin_bundle = posts;
-                    None
-                }
-                DeliveryReason::Typed(_) => None,
-            };
-            self.core.save_origin(index);
-        }
-        if let Err(key) = started {
-            // 始められなかったことを、そのセッションの会話にも残す。
-            let message = self.core.l.t(key);
-            let view = self.view();
-            let agent = &mut self.core.agents[index];
-            agent.invoked_skill = None;
-            // 積んだ prompt も消す（残すと、次に始める別の依頼に付いてしまう）。
-            agent.invoked_prompt = None;
-            agent.sent_skill = None;
-            agent.items.push(ChatItem::Notice {
-                text: message.clone(),
-                kind: NoticeKind::Error,
-            });
-            agent.unread = view != View::Agent(index);
-            self.save_agent(index);
-            return Some(message);
-        }
-        None
-    }
-
-    /// 動いている間に届いた依頼を受け箱に積みます。メンションの無い投稿は、受け箱の最後がメンションの無い投稿の束で、
-    /// 同じチャンネルで、まとめる数と字の長さの上限（`MAX_BUNDLED_POSTS`・`MAX_BUNDLE_CHARS`）に収まるときだけ、
-    /// その束に足して 1 つにまとめます（終わったら 1 回で届ける）。それ以外は後ろに新しく積み、届いた順を保ちます
-    /// （「@master X をして」→「やっぱりやめて」の順を入れ替えない）。メンションの依頼はまとめません。
-    /// 1 人のエージェントは 1 つのチャンネルにしか入らず、マスターを務めるのもそのチャンネルだけなので、受け箱の束は
-    /// いつも同じチャンネルの物です（チャンネルの一致も念のため見る）。
-    fn enqueue(&mut self, index: usize, delivery: Delivery) {
-        let bundle_header = self.core.l.t("unmentioned_bundle_header");
-        // スレッドの参加者に届く返信は、同じスレッドの物だけをまとめる（別のスレッドの返信が混ざると、途中で届けられない）。
-        let same_place = self.core.agents[index]
-            .inbox
-            .back()
-            .is_some_and(|queued| self.same_thread(queued, &delivery));
-        let inbox = &mut self.core.agents[index].inbox;
-        let target = inbox
-            .back_mut()
-            .filter(|queued| same_place && bundle_fits(queued, &delivery));
-        match (target, delivery.reason) {
-            (
-                Some(queued),
-                DeliveryReason::Unmentioned {
-                    posts: new_posts,
-                    included: new_included,
-                    ..
-                },
-            ) => {
-                if let DeliveryReason::Unmentioned {
-                    posts, included, ..
-                } = &mut queued.reason
-                {
-                    // 束の本文は、投稿ごとに場所と書いた人の見出しを付けて並べる（1 つ目は、まとめた時に見出しを足す）。
-                    if posts.len() == 1 {
-                        queued.text = format!("{}\n{}", queued.header, queued.text);
-                        let first = std::mem::take(&mut queued.parts);
-                        queued.parts = UserText::Parts(Vec::new()).join(&queued.header, first);
-                    }
-                    posts.extend(new_posts);
-                    for id in new_included {
-                        if !included.contains(&id) {
-                            included.push(id);
-                        }
-                    }
-                    queued.header = bundle_header.replace("{count}", &posts.len().to_string());
-                }
-                queued.text = format!("{}\n\n{}\n{}", queued.text, delivery.header, delivery.text);
-                queued.parts =
-                    std::mem::take(&mut queued.parts).join(&delivery.header, delivery.parts);
-                let start = queued.prompt.len() + UNMENTIONED_SEPARATOR.len();
-                queued
-                    .quotes
-                    .extend(delivery.quotes.into_iter().map(|mut quote| {
-                        quote.at += start;
-                        quote
-                    }));
-                queued.prompt = format!(
-                    "{}{UNMENTIONED_SEPARATOR}{}",
-                    queued.prompt, delivery.prompt
-                );
-                // 返す場所の既定は、いちばん新しい投稿にする（それぞれの投稿の場所は本文の見出しにある）。
-                queued.post = delivery.post;
-                queued.images.extend(delivery.images);
-                queued.read_posts.extend(delivery.read_posts);
-            }
-            (_, reason) => inbox.push_back(Delivery { reason, ..delivery }),
-        }
-        self.save_agent(index);
-    }
-
-    /// 作業が終わったあとに始める、受け箱の次の依頼を取り出します（いつも先頭から。順を入れ替えない）。
-    /// マスターへの確認（実行許可・質問）をまだ届けられていない間は、先頭がメンションの無い投稿なら
-    /// 何も取り出さずに待ち（確認の届け直しを先に通す）、先頭がメンションの依頼のときだけ取り出します。
-    /// 後ろのメンションの依頼を先に取り出すと「Y は不要」→「@master Y をして」の順が逆になるため、飛ばしません。
-    ///
-    /// 人の依頼を止めている間（`Agent::holds_typed`）は、それだけを残し、メンションなどほかの依頼を今までどおり先頭から始めます
-    /// （人が答えるまで、エージェントがチャンネルに応えなくなるのを防ぐ）。返すのは、受け箱の中の位置と依頼です。
-    fn next_delivery(&mut self, index: usize) -> Option<(usize, Delivery)> {
-        let agent = &mut self.core.agents[index];
-        let held = agent.holds_typed();
-        let position = agent
-            .inbox
-            .iter()
-            // 取り消してスマホに渡している途中の物は飛ばす。
-            .position(|queued| {
-                queued
-                    .typed()
-                    .is_none_or(|typed| !held && typed.leaving.is_none())
-            })?;
-        let waits = agent.desk.has_undelivered()
-            && matches!(
-                agent.inbox[position].reason,
-                DeliveryReason::Unmentioned { .. }
-            );
-        if waits {
-            return None;
-        }
-        Some((position, agent.inbox.remove(position)?))
     }
 
     /// 前の作業が失敗で終わった。次が人の依頼なら、続けて失敗して空にならないよう、待っている人の依頼を止めます（利用枠からの
@@ -10802,37 +9864,6 @@ impl TanacodeApp {
             agent.mark_typed_held(false);
             agent.resume_offer = false;
             self.save_agent(index);
-        }
-    }
-
-    /// 手の空いたエージェントの受け箱に残った依頼を、先頭から始めます（毎フレーム）。確認の届け直しを待つために
-    /// 残したメンションの無い投稿は、確認を届け終えてから始まり（`next_delivery`）、待つ間に後ろへ積んだ依頼も順に続きます。
-    /// 始められずに受け箱が残ったとき（接続が無いなど）も、新しい依頼が後ろで止まり続けないようにする。
-    fn start_idle_inboxes(&mut self, now: f64) {
-        for index in 0..self.core.agents.len() {
-            let agent = &mut self.core.agents[index];
-            if agent.inbox.is_empty() {
-                // 止めていた依頼が無くなった（取り消し・中断など、どの道でも）。次に止まったらまた知らせ、読み直しも待たせない。
-                self.core.stalled_inboxes.remove(&agent.key);
-                if agent.unapplied.is_empty() {
-                    agent.read_retry = None;
-                }
-                continue;
-            }
-            if agent.archived || agent.busy || self.inbox_held(index) {
-                continue;
-            }
-            // 止めた受け箱は、毎フレーム試さず、設定が直り、会話を読めてからまた始める（読み直すのは、決めた時刻だけ）。
-            if self
-                .core
-                .stalled_inboxes
-                .contains_key(&self.core.agents[index].key)
-                && let Some(stall) = self.inbox_stall(index, now)
-            {
-                self.note_stall(index, stall);
-                continue;
-            }
-            self.start_from_inbox(index, now);
         }
     }
 
@@ -10882,11 +9913,12 @@ impl TanacodeApp {
             }
         };
         self.save_channel(target);
-        let place = self.place_of(target, Some(&root));
+        let place = self.core.place_of(target, Some(&root));
         if !self.viewing_place(target, Some(&root)) {
             let kind = crate::notice::NotificationKind::Await;
             let mut notice =
-                self.new_notice(target, (Some(root.clone()), place), &from, body, kind);
+                self.core
+                    .new_notice(target, (Some(root.clone()), place), &from, body, kind);
             notice.waits = Some(waits);
             self.push_notice(notice);
         }
@@ -11352,7 +10384,7 @@ impl TanacodeApp {
         // 積み、今の作業が終わってから始める（2 つめの依頼を同時に始めない）。会話を読めないときも受け箱に残す。
         if self.core.agents[index].busy
             || self.usage_held(index)
-            || self.unread_stall(index, now).is_some()
+            || self.core.unread_stall(index, now).is_some()
         {
             let delivery = self.skill_delivery(&waiting);
             self.deliver_first(index, delivery, now);
@@ -11906,7 +10938,7 @@ impl TanacodeApp {
 
     /// 人の依頼を、今は始めずに受け箱に取っておくわけ（すぐ始められるなら `None`）。
     fn hold_of(&self, index: usize) -> Option<Hold> {
-        if self.update_holds() {
+        if self.core.update_holds() {
             Some(Hold::Update)
         } else if self
             .core
@@ -11977,16 +11009,6 @@ impl TanacodeApp {
             self.cancel_usage_resumes(index);
         }
         true
-    }
-
-    /// 1 対 1 の依頼に添えたファイルのカードを、依頼の行のすぐ後ろに足して保存します。
-    fn show_attached(&mut self, index: usize, names: Vec<String>) {
-        if !names.is_empty() {
-            self.core.agents[index]
-                .items
-                .push(ChatItem::AttachedFiles(names));
-            self.save_agent(index);
-        }
     }
 
     /// 中央の列に出すもの（`self.center` の正本の読み方。描く所と、落としたファイルの受け手を決める所が使う）。
@@ -12405,7 +11427,7 @@ impl TanacodeApp {
 
     /// 会話を今は圧縮できないわけ（文言の鍵）。アップデートの区切りを待つ間は、始めてもすぐ区切りで止まるので始めない。
     fn compact_refusal(&self, index: usize) -> Option<&'static str> {
-        if self.update_holds() {
+        if self.core.update_holds() {
             Some(self.hold_after().texts().compact_later)
         } else {
             self.core.agents[index].busy.then_some("compact_busy")
@@ -13479,7 +12501,7 @@ impl TanacodeApp {
         if let Some((channel, post)) = &agent.origin_post {
             let at = self.core.channels.iter().position(|c| &c.id == channel)?;
             let root = self.core.channels[at].root_of(post)?;
-            return self.thread_label(at, &root, MAX_TITLE_CHARS);
+            return self.core.thread_label(at, &root, MAX_TITLE_CHARS);
         }
         match agent.items.get(agent.run_item?)? {
             ChatItem::User(text) | ChatItem::Mention { text, .. } => {
@@ -14411,6 +13433,7 @@ impl TanacodeApp {
         let summary = ThreadSummary::of(&counts, &row.root)?;
         let named = self.core.thread_names.get(&row.root).is_some();
         let title = self
+            .core
             .thread_label(index, &row.root, BODY_PREVIEW_CHARS + 1)
             .unwrap_or_else(|| l.t("tab_thread"));
         // 最後の返信。消した直後で、まとめの作り直しを待っている間（裏の糸）は、消えた投稿を出さない。
@@ -14628,7 +13651,7 @@ impl TanacodeApp {
                 .channels
                 .iter()
                 .position(|c| &c.id == channel)
-                .map(|index| self.place_of(index, root.as_deref()))
+                .map(|index| self.core.place_of(index, root.as_deref()))
                 .unwrap_or_default(),
             Place::Agent(_) => l.t("inbox_agent_place"),
         };
@@ -14901,7 +13924,7 @@ impl TanacodeApp {
             ComposerKey::Thread(root) => (Icon::Thread, Some(root.as_str())),
             _ => (Icon::Hash, None),
         };
-        let place = self.place_of(index, root);
+        let place = self.core.place_of(index, root);
         let text = self
             .drafts
             .texts(&self.channel_input, &self.thread_input)
@@ -14957,7 +13980,10 @@ impl TanacodeApp {
         let source = l
             .t("inbox_item_title")
             .replace("{who}", &self.core.member_name(&row.from))
-            .replace("{place}", &self.place_of(row.index, row.root.as_deref()));
+            .replace(
+                "{place}",
+                &self.core.place_of(row.index, row.root.as_deref()),
+            );
         // 文が無ければ（画像だけなど）、主の字を空にせず、種類の名前を出す（読み上げの補足では繰り返さない）。
         let line = body_preview(&row.text);
         let kind_title = line.is_empty();
@@ -16870,7 +15896,7 @@ impl TanacodeApp {
             self.queue_list(ui);
             // アップデートの区切りを待つ間（と、閉じるまで）は、送った依頼をアップデートのあとに送ることを入力欄の上に出す
             // （取っておいた依頼があれば、その一覧が見出しで伝える）。
-            if self.update_holds() && !self.agent().inbox.iter().any(|d| d.typed().is_some()) {
+            if self.core.update_holds() && !self.agent().inbox.iter().any(|d| d.typed().is_some()) {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = tokens::SP_8;
                     wait_icon(self.hold_after()).show(ui, IconSize::Small, theme::TEXT_SECONDARY);
@@ -17420,7 +16446,7 @@ impl TanacodeApp {
         let mut refused: HashSet<usize> = HashSet::new();
         for message in self.core.scheduled.sending() {
             // アップデートの区切りを待つ間は、新しい作業を始めない（閉じる前に始めて、また止めることになる）。
-            if self.update_holds() {
+            if self.core.update_holds() {
                 break;
             }
             let Some(index) = self
@@ -17669,23 +16695,13 @@ impl TanacodeApp {
     /// （送ると、また上限に当たって待ちが延びるため）。時刻を過ぎていた（人に任せた）予約は待っているに数えません。
     fn usage_held(&mut self, index: usize) -> bool {
         self.refresh_schedule_cache();
-        self.scheduled_ahead(index, &[By::UsageLimit])
-    }
-
-    /// 受け箱より先に送る予約（種類は `kinds`）が、まだ送られていないか（時刻を過ぎて人に任せたものは数えない）。予約の控えを見るので、
-    /// 呼ぶ側が先に `refresh_schedule_cache` を呼ぶ。
-    fn scheduled_ahead(&self, index: usize, kinds: &[By]) -> bool {
         self.core
-            .scheduled_ahead(&self.core.agents[index].key, kinds)
+            .scheduled_ahead(&self.core.agents[index].key, &[By::UsageLimit])
     }
 
     /// 予約の一覧の控え（予約の版が変わったときだけ、変わった行を読み直す。変わり目の記録が届かないときは全部）。
     fn refresh_schedule_cache(&mut self) {
-        match self.core.refresh_schedule_cache() {
-            ScheduleChange::None => {}
-            ScheduleChange::All => self.schedule_texts.clear(),
-            ScheduleChange::Ids(ids) => self.schedule_texts.retain(|id, _| !ids.contains(id)),
-        }
+        self.on_core(Core::refresh_schedule_cache);
     }
 
     /// 自動の再開の設定を変えます。切ったら待っている再開の予約をすべて取り消し、止めていた受け箱を動かします。
@@ -18339,7 +17355,7 @@ impl TanacodeApp {
             self.append_input(&key, &delivery.text, delivery.parts.inserted());
             self.restore_attachments(key, &delivery.images, &names);
             self.restore_entry_quote(index, entry_quote::of_delivery(&delivery));
-            self.note_queue_end(id.to_owned(), QueueEnd::Cancelled);
+            self.core.note_queue_end(id.to_owned(), QueueEnd::Cancelled);
             self.save_agent(index);
         }
     }
@@ -19688,7 +18704,7 @@ impl TanacodeApp {
                         let hit = hits[index];
                         let place =
                             match self.core.channels.iter().position(|c| c.id == hit.channel) {
-                                Some(at) => self.place_of(at, hit.post.parent.as_deref()),
+                                Some(at) => self.core.place_of(at, hit.post.parent.as_deref()),
                                 None => archived
                                     .iter()
                                     .find(|(id, _)| *id == hit.channel)
@@ -20203,11 +19219,6 @@ impl TanacodeApp {
         }
     }
 
-    /// アップデートの区切りを待つ間か、閉じるのを待っている間。新しい作業（受け箱・予約）を始めません。
-    fn update_holds(&self) -> bool {
-        self.core.update_wait.is_some() || !self.core.update_resumes.is_empty()
-    }
-
     /// 待つ間と、待ち終わって閉じるまでの間の、待ち合わせの種類（入力欄の文や印を選ぶ）。
     fn hold_after(&self) -> crate::update_wait::AfterWait {
         self.core
@@ -20216,29 +19227,12 @@ impl TanacodeApp {
             .map_or(self.wait_after, |wait| wait.after)
     }
 
-    /// 受け箱のメンションを止めておくか（アップデートの区切りを待つ間と、利用枠からの再開を待つ間と、
-    /// アップデートのあとに続ける予約がまだ送られていない間。続きを先に送り、メンションはそのあと）。
-    fn inbox_held(&mut self, index: usize) -> bool {
-        self.refresh_schedule_cache();
-        self.inbox_held_now(index)
-    }
-
-    /// `inbox_held` の中身。予約の控えを見るので、呼ぶ側が先に `refresh_schedule_cache` を呼ぶ。
-    fn inbox_held_now(&self, index: usize) -> bool {
-        // worktree の node_modules を用意している間も、終わるまで取っておく（tanacode と同じ）。
-        self.core.preparing_worktrees.contains(&self.core.agents[index].key)
-            || self.update_holds()
-            || self.scheduled_ahead(index, &[By::UsageLimit, By::Update, By::Resume])
-            // 前に落ちたアプリが残した CLI を止め終えるまでも始めない（続きの予約と同じ。同じ会話の CLI が 2 つ立たないように。
-            // 止め終えたら `leftover::Reaping` が画面を起こす）。
-            || (self.core.reaping)()
-    }
-
     /// アップデートのあとに続ける予約が、まだ送られていないか（時刻を過ぎて人に任せたものは数えない）。
     /// 途中で止まった作業を「続ける」予約も同じく先に送る（メンションは続きのあと）。
     fn update_resume_pending(&mut self, index: usize) -> bool {
         self.refresh_schedule_cache();
-        self.scheduled_ahead(index, &[By::Update, By::Resume])
+        self.core
+            .scheduled_ahead(&self.core.agents[index].key, &[By::Update, By::Resume])
     }
 
     /// エージェントのターンが終わった。区切りで止まったか中止された（`stopped`）なら、アップデートのあとに続けるものとして控え、
@@ -29177,75 +28171,6 @@ fn thread_name_field(
 /// 「確認しない」としたコマンドの全文を出す高さの上限（超えたら中でスクロールする）。
 const ALLOWED_COMMAND_HEIGHT: f32 = 160.0;
 
-/// 1 行の行に出す本文の頭の字数の上限（行の幅で切るので、広い窓でも足りる分だけ）。
-const BODY_PREVIEW_CHARS: usize = 200;
-/// 場所の名前（「#チャンネル › スレッド「…」」）に入れる、名前の無いスレッドの書き出しの字数の上限。
-const PLACE_THREAD_CHARS: usize = 30;
-
-/// 覚えておく書き出しの数（あふれたら全部忘れて覚え直す。描く行は限られるので、すぐ埋まり直す）。
-const PREVIEW_LIMIT: usize = 1_024;
-
-thread_local! {
-    /// 本文の頭（解く分だけ）と、そこから作った書き出し。描くたびに Markdown を解き直さない（画面は 1 本の糸で描く）。
-    static PREVIEWS: std::cell::RefCell<HashMap<String, String>> = Default::default();
-    /// この糸で、書き出しを作った（Markdown を解いた）回数。
-    #[cfg(test)]
-    static PREVIEWS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// 受信箱とスレッドの一覧の行、スレッドの呼び名に出す、本文の頭。Markdown の記号を外し（`crate::markdown_text::plain_head`）、
-/// 改行と続く空白を 1 つの空白にして、つなげて出します（1 行目が宛先の「@user」だけの投稿でも、中身が見えるように）。
-/// 長い本文でも頭だけを読み、1 度作った物は覚えて使います。
-fn body_preview(text: &str) -> String {
-    // 覚えの鍵は、解く分に 1 字足した頭（ちょうどの長さの本文と、もっと長い本文を取り違えない）。
-    let head = crate::markdown_text::plain_source(text);
-    if let Some(made) = PREVIEWS.with(|made| made.borrow().get(head).cloned()) {
-        return made;
-    }
-    #[cfg(test)]
-    PREVIEWS_MADE.with(|made| made.set(made.get() + 1));
-    let (plain, cut) = crate::markdown_text::plain_head(head);
-    let mut preview = one_line(&plain);
-    // 本文の続きがあるのに、記号を外すと上限より短くなった。
-    if cut && !preview.is_empty() && !preview.ends_with('…') {
-        preview.push('…');
-    }
-    PREVIEWS.with(|made| {
-        let mut made = made.borrow_mut();
-        if made.len() >= PREVIEW_LIMIT {
-            made.clear();
-        }
-        made.insert(head.to_owned(), preview.clone());
-    });
-    preview
-}
-
-/// 改行と続く空白を 1 つの空白にして、頭の `BODY_PREVIEW_CHARS` 字までをつなげます（長ければ「…」）。
-fn one_line(text: &str) -> String {
-    let mut preview = String::new();
-    let mut count = 0;
-    let mut gap = false;
-    for c in text.trim_start().chars() {
-        if c.is_whitespace() {
-            gap = true;
-            continue;
-        }
-        // 間の空白も字数に入れる。空白と次の字が入りきらなければ、空白を残さずそこで切る。
-        let gap = std::mem::take(&mut gap);
-        let added = 1 + usize::from(gap);
-        if count + added > BODY_PREVIEW_CHARS {
-            preview.push('…');
-            break;
-        }
-        if gap {
-            preview.push(' ');
-        }
-        preview.push(c);
-        count += added;
-    }
-    preview
-}
-
 /// 画面 `ctx` の描き直しを頼む口。
 fn repaint_of(ctx: &egui::Context) -> crate::wake::Repaint {
     let ctx = ctx.clone();
@@ -30789,19 +29714,6 @@ fn remove_unused_draft_images(dir: &Path, referenced: &HashSet<String>) {
 
 /// 下書きの画像の名前の頭（投稿の画像 `post-`・予約の画像 `scheduled-` と分ける）。
 const DRAFT_IMAGE_PREFIX: &str = "draft-";
-
-/// これから投稿する物（`publish_with_images`）。
-struct NewPost {
-    text: String,
-    /// 人の投稿なら、`text` を書いた人ごとに分けた物。
-    parts: UserText,
-    /// スレッドの根の投稿の ID（チャンネル直下なら `None`）。
-    parent: Option<String>,
-    images: PostImages,
-    /// エージェントが付けたファイルの絶対パス（`Post::files`）。
-    files: Vec<PathBuf>,
-    quote: Option<PostQuote>,
-}
 
 /// エージェントが投稿に付けた物。
 struct AgentAttached {
@@ -32607,72 +31519,6 @@ fn same_folder(a: Option<&std::path::Path>, b: Option<&std::path::Path>) -> bool
     }
 }
 
-/// 受け箱で 1 つの束にまとめるメンションの無い投稿の数の上限。超えたら次の束にする。
-const MAX_BUNDLED_POSTS: usize = 20;
-/// 受け箱で 1 つの束にまとめる依頼の字の長さ（文字数）の上限。超えるなら次の束にする。
-const MAX_BUNDLE_CHARS: usize = 40_000;
-
-/// 受け箱の `queued` に、メンションの無い投稿 `new` を足してまとめられるか。どちらもメンションの無い投稿で、
-/// 届くわけ（スレッドの参加者か、マスターか）とチャンネルが同じで、まとめる数と字の長さが上限に収まるときだけ。
-fn bundle_fits(queued: &Delivery, new: &Delivery) -> bool {
-    let (
-        DeliveryReason::Unmentioned { posts, thread, .. },
-        DeliveryReason::Unmentioned {
-            posts: adding,
-            thread: new_thread,
-            ..
-        },
-    ) = (&queued.reason, &new.reason)
-    else {
-        return false;
-    };
-    // 字の長さは、束にしたときの本文（区切りと、始めるときに 1 回だけ足す案内を含む）で数える。始めるときに入れる引用は、
-    // 入り得る長さで数える。
-    let length = (queued.quotes.len() + new.quotes.len()) * MAX_QUOTE_CHARS
-        + queued.prompt.chars().count()
-        + UNMENTIONED_SEPARATOR.chars().count()
-        + new.prompt.chars().count()
-        + unmentioned_note(*thread).chars().count();
-    queued.channel == new.channel
-        && thread == new_thread
-        && posts.len() + adding.len() <= MAX_BUNDLED_POSTS
-        && length <= MAX_BUNDLE_CHARS
-}
-
-/// 受け箱でまとめたメンションの無い投稿の、投稿どうしの区切り。
-const UNMENTIONED_SEPARATOR: &str = "\n\n---\n\n";
-
-/// メンションの無い投稿をマスターに届けるとき、依頼の終わりに添える案内（モデルに向けた文なので英語）。
-const UNMENTIONED_NOTE: &str = "\n\n[This post did not mention anyone. You receive it because this channel lets its master see every post from the user. Reply or act only when it is useful; otherwise do nothing.]";
-
-/// メンションの無い投稿を、ほかの参加者もいるスレッドの参加者に届けるとき、依頼の終わりに添える案内。
-const THREAD_UNMENTIONED_NOTE: &str = "\n\n[This post did not mention anyone. You and other agents receive it because each of you was mentioned earlier in this thread. If it is meant for you, reply or act. If it is meant for another agent, or you have nothing useful to add, do nothing.]";
-
-/// メンションの無い投稿に添える案内（`thread` は、スレッドの参加者として届いたか）。
-fn unmentioned_note(thread: bool) -> &'static str {
-    if thread {
-        THREAD_UNMENTIONED_NOTE
-    } else {
-        UNMENTIONED_NOTE
-    }
-}
-
-/// スレッドの中のメンションの無い投稿を届ける参加者（`agents` の位置）と、その届け方（`thread_followers`）。
-enum Followers {
-    /// メンションと同じに届ける（相手が 1 人に決まるか、返すかを選べないモデルだけ）。
-    Direct(Vec<usize>),
-    /// メンションの無い投稿として届ける（何人もいるので、自分への投稿でなければ返さなくてよい）。
-    Shared(Vec<usize>),
-}
-
-impl Followers {
-    fn agents(&self) -> &[usize] {
-        match self {
-            Self::Direct(agents) | Self::Shared(agents) => agents,
-        }
-    }
-}
-
 /// 投稿の、前の版の答えを待っていた計画のカードを閉じます（`at` は閉じた時刻、`note` は閉じたわけの文）。閉じたカードを
 /// 出したエージェントを `notes` に足し、1 枚でも閉じたら真（保存し直す）。
 fn close_past_plans(
@@ -33832,55 +32678,6 @@ fn cache_hint(l: &L10n, cache: crate::provider::CacheUsage) -> String {
         .replace("{created}", &short_tokens(cache.created))
 }
 
-/// メモのリスト 1 つ。押したカード・消す（戻す）カード・消す（戻す）リストを返します。
-/// 投稿が、エージェントの会話（モデルに渡す履歴）にもう入っているか。渡した投稿と read_thread などで読んだ投稿は
-/// `[投稿の ID]` の見出しと全文の形で（`handover::holds_post`。ツールで読んだ投稿に既読を付けるかも、同じ所で決める）、
-/// メンションされた投稿は本文とその ID を添えて入り（`holds_mention`）、自分の投稿は post_message の呼び出しの本文として
-/// 入ります。途中で切れた投稿と、渡したあとに直した投稿は、今の全文がまだ入っていないので偽です。
-fn post_in_history(history: &[runtime::Message], post: &Post, me: &str) -> bool {
-    let body = if post.deleted() {
-        String::new()
-    } else {
-        crate::handover::quoted(&post.text)
-    };
-    let holds = |text: &str| crate::handover::holds_post(text, &post.id, &body);
-    let own = post.author == Member::Agent(me.to_owned());
-    history.iter().any(|message| match message {
-        runtime::Message::User(text) | runtime::Message::Skill { prompt: text, .. } => {
-            holds(text) || holds_mention(text, post)
-        }
-        runtime::Message::Tool { content, .. } => holds(content),
-        runtime::Message::Assistant { calls, .. } => {
-            own && calls.iter().any(|call| {
-                call.name == "post_message"
-                    && call.arguments["text"].as_str().map(str::trim) == Some(post.text.trim())
-            })
-        }
-    })
-}
-
-/// メンションで渡した投稿の本文のすぐあとに続く案内の頭（`publish_with_images`）。
-const MENTION_GUIDE: &str = "\n\n[To answer in this place, call post_message with channel ";
-
-/// `text` に、メンションで渡した投稿が今の本文のまま入っているか。本文は、見出しかスレッドの投稿の次の行から始まり、画像の
-/// 一言（あれば）と案内が続く。消した投稿は、本文を比べない。
-fn holds_mention(text: &str, post: &Post) -> bool {
-    let mark = crate::handover::mention_mark(&post.id);
-    text.match_indices(&mark).any(|(at, _)| {
-        // この投稿の案内の手前まで。束なら、前の投稿の分を除く。
-        let Some(end) = text[..at].rfind(MENTION_GUIDE) else {
-            return false;
-        };
-        let own = &text[..end];
-        let start = own
-            .rfind(MENTION_GUIDE)
-            .map_or(0, |previous| previous + MENTION_GUIDE.len());
-        let own = &own[start..];
-        let body = format!("\n{}", post.text);
-        post.deleted() || own.ends_with(&body) || own.contains(&format!("{body}\n\n["))
-    })
-}
-
 /// 概要のタブの区切り 1 つ。見出し（右に追加の ＋）・カード・＋ を押した区切りにだけ追加の欄。
 fn overview_section(
     ui: &mut Ui,
@@ -34405,8 +33202,10 @@ mod tests {
     use super::*;
     use crate::core::gate_allows_delete;
     use crate::core::{
-        PLAN_MODE_REMOVED_NOTE, READ_RETRY_FIRST, READ_RETRY_MAX, RELEASE_CONVERSATION_AFTER,
-        SetupBlock, read_retry_wait, with_plan_mode_note,
+        MAX_BUNDLE_CHARS, MAX_BUNDLED_POSTS, MAX_QUOTE_CHARS, PLACE_THREAD_CHARS,
+        PLAN_MODE_REMOVED_NOTE, PREVIEWS_MADE, READ_RETRY_FIRST, READ_RETRY_MAX,
+        RELEASE_CONVERSATION_AFTER, SetupBlock, UNMENTIONED_NOTE, UNMENTIONED_SEPARATOR,
+        post_in_history, read_retry_wait, with_plan_mode_note,
     };
     use crate::judge::TaskSource;
     use crate::part::Cited;
@@ -46187,7 +44986,7 @@ mod tests {
         app.agent().tx.send(UiEvent::Paused).unwrap();
         app.handle_events(2.0);
         app.cancel_update_wait();
-        assert!(!app.update_holds());
+        assert!(!app.core.update_holds());
         assert!(
             app.core
                 .scheduled
@@ -46904,7 +45703,7 @@ mod tests {
             app.core.l.t("inbox_unread_item"),
             app.core
                 .member_name(&Member::Agent(app.core.agents[0].key.clone())),
-            app.place_of(0, Some(&root)),
+            app.core.place_of(0, Some(&root)),
         );
         let reply = app.core.channels[0].posts.last().unwrap().id.clone();
         let mut harness = harness(app);
@@ -47808,7 +46607,7 @@ mod tests {
         let from = Member::Agent(key.clone());
         let l = app.core.l.clone();
         let who = app.core.member_name(&from);
-        let place = app.place_of(0, None);
+        let place = app.core.place_of(0, None);
         let (kind, unread) = (l.t("inbox_kind_await"), l.t("inbox_unread_item"));
         let post = |text: &str, loading: bool| Item {
             kind: Kind::Await,
@@ -47865,7 +46664,7 @@ mod tests {
         let mut app = ollama_app(dir.path());
         let agent = Member::Agent(app.core.agents[0].key.clone());
         let who = app.core.member_name(&agent);
-        let place = app.place_of(0, None);
+        let place = app.core.place_of(0, None);
         let own =
             app.core.channels[0].post(Member::User, "税率を\n直して".to_owned(), None, Vec::new());
         app.core.channels[0].react(&own, "LGTM", &agent, true);
@@ -49438,7 +48237,7 @@ mod tests {
         app.select_channel(0);
         app.open_thread(root.clone());
         // 名前が無ければ、根の投稿の書き出し
-        assert!(app.place_of(0, Some(&root)).contains("税率の件"));
+        assert!(app.core.place_of(0, Some(&root)).contains("税率の件"));
         let l = app.core.l.clone();
         let stored = |data: &std::path::Path| {
             Db::open(&data.join("tanacode.db"))
@@ -49468,6 +48267,7 @@ mod tests {
         assert!(
             harness
                 .state()
+                .core
                 .place_of(0, Some(&root))
                 .contains("Tax rate")
         );
@@ -49496,6 +48296,7 @@ mod tests {
         assert!(
             harness
                 .state()
+                .core
                 .place_of(0, Some(&root))
                 .contains("税率の件")
         );
@@ -51138,7 +49939,8 @@ mod tests {
         // 一言は文に混ぜず、添付の記録から出す
         assert_eq!(queued.text, "これも見て");
         assert!(
-            app.with_files_note(&queued.text, &queued.images)
+            app.core
+                .with_files_note(&queued.text, &queued.images)
                 .contains("a.csv, b.csv")
         );
         // 欄に足せる数を超えるなら、何も失わないよう取り消さない
@@ -51220,7 +50022,7 @@ mod tests {
         attach_now(&mut app, key, &[source]);
         app.send(0.0);
         let agent = app.agent();
-        let note = app.files_note(&["chat-1~server.log".to_owned()]);
+        let note = app.core.files_note(&["chat-1~server.log".to_owned()]);
         assert_eq!(agent.title.as_deref(), Some(note.as_str()));
         let at = agent.items.len() - 2;
         assert!(matches!(&agent.items[at], ChatItem::User(text) if text.is_empty()));
@@ -53396,7 +52198,7 @@ mod tests {
         assert_eq!((app.os_notices.len(), app.core.push_notices.len()), (1, 2));
         // リモート操作の知らせ（ログインなど）は、スマホへは送らない
         app.core.settings.notifications = true;
-        app.push_notify("t", "b", &NoticeTarget::Remote, None);
+        app.core.push_notify("t", "b", &NoticeTarget::Remote, None);
         assert_eq!(app.core.push_notices.len(), 2);
         // Mac でアプリを前に出しているときは、どちらも出さない
         app.core.viewing.focused = true;
@@ -60437,7 +59239,7 @@ mod tests {
         let archive = app.core.channels[0].archive.clone();
         assert!(app.core.channels[0].find("p-2").is_none());
         let reads = archive.reads();
-        let place = app.place_of(0, Some("p-2"));
+        let place = app.core.place_of(0, Some("p-2"));
         assert!(place.contains("税率の 設定"), "{place}");
         assert_eq!(archive.reads(), reads);
         // ⌘K に出すかは、窓より前の根でも決まる。読むのはまとめて 1 度だけ（毎フレーム読まない）。
@@ -60457,7 +59259,7 @@ mod tests {
         drop(app);
         let app = open_store(dir.path(), data.path());
         assert_eq!(app.core.thread_names.get("p-2"), Some("税率の 設定"));
-        assert_eq!(app.place_of(0, Some("p-2")), place);
+        assert_eq!(app.core.place_of(0, Some("p-2")), place);
     }
 
     #[test]
@@ -60481,9 +59283,9 @@ mod tests {
         assert_eq!(archive.reads(), 1);
         // 知らせの場所の名前・下書きの属するチャンネル・予約の根も、覚えた物か手元で引く。
         let app = harness.state_mut();
-        let place = app.place_of(0, Some("p-2"));
+        let place = app.core.place_of(0, Some("p-2"));
         assert!(place.contains("2 番目"), "{place}");
-        app.place_of(0, Some("p-2"));
+        app.core.place_of(0, Some("p-2"));
         assert_eq!(archive.reads(), 2);
         assert_eq!(
             app.draft_channel(&ComposerKey::Thread("p-2".to_owned())),
@@ -72279,7 +71081,10 @@ mod tests {
             answers: answers.clone(),
         };
         let delivery = app.answer_delivery(0, answered);
-        assert_eq!(app.delivery_task(&delivery), Task::Answers(answers.clone()));
+        assert_eq!(
+            app.core.delivery_task(&delivery),
+            Task::Answers(answers.clone())
+        );
         // 受け箱に積んで保存しても残る。
         let DeliveryReason::Answered(_, work) = delivery.reason.clone() else {
             panic!("{:?}", delivery.reason);
@@ -72365,7 +71170,7 @@ mod tests {
         };
         let delivery = app.skill_delivery(&waiting);
         let back = store::delivery_from_value(&store::delivery_to_value(&delivery)).unwrap();
-        assert_eq!(app.delivery_task(&back), Task::User(parts));
+        assert_eq!(app.core.delivery_task(&back), Task::User(parts));
     }
 
     #[test]
@@ -72471,7 +71276,7 @@ mod tests {
                 Task::User(UserText::own("直して")),
             ),
         ] {
-            assert_eq!(app.delivery_task(&delivery), task, "{delivery:?}");
+            assert_eq!(app.core.delivery_task(&delivery), task, "{delivery:?}");
         }
     }
 }

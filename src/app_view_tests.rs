@@ -394,7 +394,7 @@ fn 見えていない行の鍵を作るのに_ツールの出力を全部は読�
 }
 
 fn notify(app: &mut TanacodeApp) {
-    let notice = app.new_notice(
+    let notice = app.core.new_notice(
         0,
         (None, "#general".to_owned()),
         &Member::User,

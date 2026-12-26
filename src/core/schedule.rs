@@ -1,6 +1,6 @@
 //! 予約のうち、作業を始めずに進められる処理。
 
-use super::Core;
+use super::{Core, Effect};
 use crate::scheduled::{By, Message, Origin, OriginOf, State};
 use std::collections::{HashMap, HashSet};
 
@@ -16,7 +16,15 @@ pub(crate) enum ScheduleChange {
 
 impl Core {
     /// 予約の一覧の控え（予約が変わったときだけ、変わった行を読み直す。変更の記録が残っていないときは全部）。
-    pub(crate) fn refresh_schedule_cache(&mut self) -> ScheduleChange {
+    /// 変わったら、画面に知らせます。
+    pub(crate) fn refresh_schedule_cache(&mut self) {
+        let change = self.read_schedule_changes();
+        if change != ScheduleChange::None {
+            self.effects.push(Effect::ScheduleChanged(change));
+        }
+    }
+
+    fn read_schedule_changes(&mut self) -> ScheduleChange {
         let Some((revision, changed)) = self.scheduled.changes_since(self.schedule_cache.0) else {
             self.schedule_cache = (self.scheduled.revision(), self.scheduled.list(None));
             return ScheduleChange::All;

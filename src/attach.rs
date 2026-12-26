@@ -563,19 +563,11 @@ impl TanacodeApp {
         Some(Attachment::Image(image))
     }
 
-    /// 戻せなかった添付の名前を知らせます（無ければ何もしない）。
-    pub(super) fn notify_lost(&mut self, key: &str, names: &[String]) {
-        if !names.is_empty() {
-            let text = self.core.l.t(key).replace("{names}", &names.join(", "));
-            self.notify_warning(text);
-        }
-    }
-
     /// 1 対 1 の会話の `at` 番目の依頼の文に、すぐ後ろの行に記録した添付（`ChatItem::AttachedFiles`）の名前の一言を足した
     /// 文。会話の画面はカードで出すので、文だけを出す所（ほかのエージェントに見せるやり取り）で使います。
     pub(super) fn asked_text(&self, items: &[ChatItem], at: usize, text: &str) -> String {
         match items.get(at + 1) {
-            Some(ChatItem::AttachedFiles(names)) => self.with_files_note(text, names),
+            Some(ChatItem::AttachedFiles(names)) => self.core.with_files_note(text, names),
             _ => text.to_owned(),
         }
     }
@@ -589,19 +581,10 @@ impl TanacodeApp {
                 Some(Entry::AttachedFiles(names)),
             ) = (before.last_mut(), after.first())
             {
-                *text = self.with_files_note(text, names);
+                *text = self.core.with_files_note(text, names);
             }
         }
         entries
-    }
-
-    /// 文の後ろに、添えたファイルの名前の一言を足します（ファイルが無ければ文のまま）。
-    pub(super) fn with_files_note(&self, text: &str, names: &[String]) -> String {
-        match (names.is_empty(), text.is_empty()) {
-            (true, _) => text.to_owned(),
-            (false, true) => self.files_note(names),
-            (false, false) => format!("{text}\n\n{}", self.files_note(names)),
-        }
     }
 
     /// エージェントへの依頼に添えた物を入れます。画像はこの依頼の間だけ中身を見せ、ほかのファイルは置き場に残して、場所を
@@ -625,7 +608,7 @@ impl TanacodeApp {
         // ファイルの名前の一言は、会話の文には入れない（すぐ後ろの行に添付を記録し、画面ではカードで出す。書き出しなどは
         // その記録から一言を足す）。会話の題は打った文から付け、文が無ければ一言にする（案内の文を題にしない）。
         let title = if prompt.trim().is_empty() {
-            self.with_files_note(&shown, &placed.names)
+            self.core.with_files_note(&shown, &placed.names)
         } else {
             prompt.clone()
         };
@@ -682,7 +665,7 @@ impl TanacodeApp {
             .cloned()
             .collect();
         let text = crate::attachment::with_note(&delivery.text, &images);
-        self.with_files_note(&text, &files)
+        self.core.with_files_note(&text, &files)
     }
 
     /// スマホから届いたファイルを、送る物の形にします（送ったあとに捨てる写しも返す。小さな画像は中身を取り出すので、写しは
@@ -852,18 +835,6 @@ impl TanacodeApp {
             note,
             video: shown.video.is_some(),
         }
-    }
-
-    /// 会話に出す依頼の文の一言（添えたファイルの名前）。
-    pub(super) fn files_note(&self, names: &[String]) -> String {
-        let names: Vec<&str> = names
-            .iter()
-            .map(|name| post_file::display_name(name))
-            .collect();
-        self.core
-            .l
-            .t("attached_files_note")
-            .replace("{names}", &names.join(", "))
     }
 
     /// 置き場のファイルの、画面に出す中身。

@@ -3,36 +3,9 @@
 //! `app` の子のモジュールです。
 
 use super::*;
-use crate::steer::{self, Handing, News, Order, Place, Writer};
+use crate::steer::{self, Handing, News, Order, Writer};
 
 impl TanacodeApp {
-    /// 依頼 `delivery` で始める作業の、途中の依頼を受ける場所。人の依頼・質問への回答・ほかのエージェントの投稿で始めた
-    /// 作業だけです（アプリの知らせで始めた作業には、何も届けない）。
-    pub(super) fn steer_place(&self, delivery: &Delivery, task: &Task) -> Option<Place> {
-        (!matches!(task, Task::App | Task::Resume | Task::OwnNote))
-            .then(|| steer::place(delivery, |channel, post| self.steer_root(channel, post)))
-            .flatten()
-    }
-
-    pub(super) fn steer_root(&self, channel: &str, post: &str) -> Option<String> {
-        self.core
-            .channels
-            .iter()
-            .find(|candidate| candidate.id == channel)?
-            .root_of(post)
-    }
-
-    /// メンションの無い投稿 2 つを、1 つの束にしてよい場所か。チャンネルの直下に届いた物は、それぞれが別のスレッドなので
-    /// 場所では分けません。
-    pub(super) fn same_thread(&self, queued: &Delivery, new: &Delivery) -> bool {
-        if !matches!(new.reason, DeliveryReason::Unmentioned { thread: true, .. }) {
-            return true;
-        }
-        let place =
-            |delivery| steer::place(delivery, |channel, post| self.steer_root(channel, post));
-        place(queued).is_some_and(|at| Some(at) == place(new))
-    }
-
     /// 次の切れ目で届ける依頼の、順番待ちの中の位置。
     fn steer_pick(&self, index: usize) -> Option<usize> {
         let agent = &self.core.agents[index];
@@ -42,7 +15,7 @@ impl TanacodeApp {
                 && agent.handing.is_none()
                 && !agent.stopping()
                 && !agent.resume_offer
-                && !self.update_holds()
+                && !self.core.update_holds()
                 && !agent.inbox.is_empty()
         })?;
         let (connection, kind, model) = agent.steer_on.as_ref()?;
@@ -52,8 +25,8 @@ impl TanacodeApp {
         let position = steer::pick(
             work,
             &agent.inbox,
-            |delivery| Writer::of(&self.delivery_task(delivery)),
-            |channel, post| self.steer_root(channel, post),
+            |delivery| Writer::of(&self.core.delivery_task(delivery)),
+            |channel, post| self.core.steer_root(channel, post),
             crate::provider::steers_images(connection, model),
         )?;
         // 途中では渡せなかった依頼が先頭にある間は、後ろの依頼も追い越さないよう待つ。
@@ -74,6 +47,7 @@ impl TanacodeApp {
             Some(root) => {
                 delivery.typed().is_none()
                     && self
+                        .core
                         .steer_root(&delivery.channel, &delivery.post)
                         .as_deref()
                         == Some(root)
@@ -116,34 +90,6 @@ impl TanacodeApp {
                 }
                 self.save_agent(index);
             }
-        }
-    }
-
-    /// 届いたか分からない依頼のうち、投稿で届いた物を外し、その投稿の下に「もう一度依頼」と一緒に出します。1 対 1 の依頼は、
-    /// 順番待ちの一覧に残します。どちらも通知しません。
-    pub(super) fn settle_unsure(&mut self, index: usize) {
-        let unsure = std::mem::take(&mut self.core.agents[index].unsure);
-        if unsure.is_empty() {
-            return;
-        }
-        let (typed, posted): (Vec<_>, Vec<_>) = unsure
-            .into_iter()
-            .partition(|delivery| delivery.typed().is_some());
-        self.core.agents[index].unsure = typed;
-        let end = channel::WorkEnd::Unsure {
-            at: store::now_secs(),
-        };
-        for delivery in &posted {
-            let posts = match &delivery.reason {
-                DeliveryReason::Unmentioned { posts, .. } => posts.as_slice(),
-                _ => std::slice::from_ref(&delivery.post),
-            };
-            for post in posts {
-                self.mark_end(index, &(delivery.channel.clone(), post.clone()), end);
-            }
-        }
-        if !posted.is_empty() {
-            self.save_agent(index);
         }
     }
 
@@ -296,7 +242,7 @@ impl TanacodeApp {
         }
         self.save_agent(index);
         if let Some((id, _)) = typed {
-            self.note_queue_end(id, QueueEnd::Started);
+            self.core.note_queue_end(id, QueueEnd::Started);
             if let Some(dir) = &self.core.post_images_dir {
                 crate::post_image::remove(dir, &copies);
             }

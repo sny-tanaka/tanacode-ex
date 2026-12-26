@@ -646,7 +646,7 @@ impl TanacodeApp {
                     "open": PhonePlace::of(&channel.id, Some(&row.root)).key(),
                     "where": format!("#{}", channel.name),
                     "title": self
-                        .thread_label(index, &row.root, BODY_PREVIEW_CHARS)
+                        .core.thread_label(index, &row.root, BODY_PREVIEW_CHARS)
                         .unwrap_or_else(|| self.core.l.t("tab_thread")),
                     "count": summary.count,
                     "time": summary.last_at,
@@ -676,7 +676,7 @@ impl TanacodeApp {
                     } => (
                         PhonePlace::of(channel, Some(root.as_deref().unwrap_or(post))).key(),
                         Some(post.as_str()),
-                        self.place_of(self.core.channel_index(channel)?, root.as_deref()),
+                        self.core.place_of(self.core.channel_index(channel)?, root.as_deref()),
                     ),
                     Place::Agent(key) => (key.clone(), None, self.core.l.t("inbox_agent_place")),
                 };
@@ -742,7 +742,7 @@ impl TanacodeApp {
                     "remind": item.pending_remind(),
                     "open": PhonePlace::of(&item.channel, Some(root.unwrap_or(&item.post))).key(),
                     "post": item.post,
-                    "where": self.place_of(index, root),
+                    "where": self.core.place_of(index, root),
                     "from": self.phone_member(&post.author),
                     "text": self.phone_preview(&post),
                     "time": post.created_at,
@@ -777,7 +777,7 @@ impl TanacodeApp {
                 let (open, place) = match self.phone_channel(&hit.channel) {
                     Some(index) => (
                         Some(PhonePlace::of(&hit.channel, Some(root.unwrap_or(&post.id))).key()),
-                        self.place_of(index, root),
+                        self.core.place_of(index, root),
                     ),
                     None => (
                         None,

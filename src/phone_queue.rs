@@ -14,9 +14,6 @@ use super::*;
 use crate::remote_app::QueueAction;
 use serde_json::{Value, json};
 
-/// 受け箱から無くなった人の依頼を覚えておく数（あとから届いた取り消しに、どうなったかを答える）。
-const ENDS_KEPT: usize = 200;
-
 /// 順番待ちの一覧の見出し。
 pub(super) struct QueueHead {
     pub icon: Icon,
@@ -31,7 +28,7 @@ impl TanacodeApp {
     /// エージェントの順番待ちの見出し。予約の控えを見るので、呼ぶ側が先に `refresh_schedule_cache` を呼びます。
     pub(super) fn queue_head(&self, index: usize) -> QueueHead {
         let agent = &self.core.agents[index];
-        if self.update_holds() {
+        if self.core.update_holds() {
             let after = self.hold_after();
             return QueueHead {
                 icon: wait_icon(after),
@@ -78,7 +75,7 @@ impl TanacodeApp {
     /// 投稿の依頼は続けて始まるので、その理由は出しません。`queue_head` と同じく、予約の控えを先に新しくしておきます。
     /// `root` は、順番待ちを出すスレッドの根の投稿。
     pub(super) fn queue_note(&self, index: usize, root: &str) -> Option<&'static str> {
-        if self.update_holds() {
+        if self.core.update_holds() {
             return None;
         }
         self.queue_note_first(index)
@@ -93,9 +90,15 @@ impl TanacodeApp {
             .contains(&self.core.agents[index].key)
         {
             Some("queue_note_worktree")
-        } else if self.scheduled_ahead(index, &[By::UsageLimit]) {
+        } else if self
+            .core
+            .scheduled_ahead(&self.core.agents[index].key, &[By::UsageLimit])
+        {
             Some("queue_note_usage")
-        } else if self.scheduled_ahead(index, &[By::Update, By::Resume]) {
+        } else if self
+            .core
+            .scheduled_ahead(&self.core.agents[index].key, &[By::Update, By::Resume])
+        {
             Some("queue_note_resume")
         } else {
             None
@@ -121,20 +124,12 @@ impl TanacodeApp {
     pub(super) fn next_waits(&self, index: usize) -> bool {
         let agent = &self.core.agents[index];
         let held = agent.holds_typed();
-        !self.inbox_held_now(index)
+        !self.core.inbox_held_now(index)
             // 渡している途中の依頼も、届く前に止めれば次の作業として始まる。
             && agent.waiting().any(|delivery| match delivery.typed() {
                 Some(typed) => !held && typed.leaving.is_none(),
                 None => delivery.skill.is_none(),
             })
-    }
-
-    /// 人の依頼 `id` が受け箱から無くなったわけを覚えます。
-    pub(super) fn note_queue_end(&mut self, id: String, end: QueueEnd) {
-        self.core.queue_ends.push_back((id, end));
-        if self.core.queue_ends.len() > ENDS_KEPT {
-            self.core.queue_ends.pop_front();
-        }
     }
 
     /// スマホの会話に出す、順番待ちまわりの欄（`head` に足す物）。
@@ -310,7 +305,8 @@ impl TanacodeApp {
             return state(false);
         }
         if let Some(delivery) = self.core.agents[index].inbox.remove(position) {
-            self.note_queue_end(id.to_owned(), QueueEnd::Taken(token.to_owned()));
+            self.core
+                .note_queue_end(id.to_owned(), QueueEnd::Taken(token.to_owned()));
             self.save_agent(index);
             // スマホには送る前の写しを別に渡してある。
             if let Some(dir) = &self.core.post_images_dir {

@@ -26,11 +26,15 @@ impl ViewedPlace {
     }
 }
 
-/// 画面の今の様子のうち、作業を始めるときに使う物。画面が、呼ぶたびに作って渡します（コアには控えません）。
+/// 画面の今の様子のうち、投稿、配達、作業の開始に使う物。画面が、呼ぶたびに作って渡します（コアには控えません）。
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Shown {
     /// 画面の時計の、今の時刻。
     pub now: f64,
+    /// 人が見ている場所（既読と、人への通知を決める）。
+    pub place: Option<ViewedPlace>,
+    /// 中央に出している会話（エージェントの ID）。未読の印を付けるかを決める。フォーカスは条件にしない。
+    pub conversation: Option<String>,
     /// 削除を待っている（まだ元に戻せる）自作のスタンプの名前。エージェントには見せない。
     pub removing_stamps: Vec<String>,
 }

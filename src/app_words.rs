@@ -1,53 +1,15 @@
 //! 人の文と、カード・依頼の作業を、作業の記録（`work_words`）につなぐ所。
 
 use super::*;
-use crate::work_words::{Place, Said, Starting};
+use crate::work_words::{Place, Said};
 
 impl TanacodeApp {
-    fn thread_place(&self, channel: &str, post: &str) -> Option<Place> {
-        Some(Place::Thread {
-            channel: channel.to_owned(),
-            root: self.steer_root(channel, post)?,
-        })
-    }
-
-    /// 人の依頼の文の、記録での ID（1 対 1 の依頼か、投稿）。
-    fn said_ids(delivery: &Delivery) -> Vec<String> {
-        match &delivery.reason {
-            DeliveryReason::Typed(typed) => vec![typed.id.clone()],
-            DeliveryReason::Unmentioned { posts, .. } => posts.clone(),
-            _ if delivery.channel.is_empty() => Vec::new(),
-            _ => vec![delivery.post.clone()],
-        }
-    }
-
     /// 作業の途中で届ける依頼の、判定に見せる分。
     pub(super) fn added_of(&self, delivery: &Delivery) -> crate::judge::Added {
-        let said = self.core.works.log.numbers(&Self::said_ids(delivery));
+        let said = self.core.works.log.numbers(&Core::said_ids(delivery));
         crate::judge::Added {
             said: said.unwrap_or_default(),
             ..crate::judge::Added::of(&delivery.parts)
-        }
-    }
-
-    /// 始める依頼の出どころ。
-    pub(super) fn starting(&self, delivery: &Delivery) -> Starting {
-        let said = Self::said_ids(delivery);
-        let threads = if delivery.channel.is_empty() {
-            Vec::new()
-        } else {
-            said.iter()
-                .filter_map(|post| self.thread_place(&delivery.channel, post))
-                .collect()
-        };
-        let work = match &delivery.reason {
-            DeliveryReason::Allowed(work) | DeliveryReason::Answered(_, work) => work.clone(),
-            _ => String::new(),
-        };
-        Starting {
-            said,
-            threads,
-            work,
         }
     }
 
@@ -67,7 +29,7 @@ impl TanacodeApp {
         };
         let thread = origin
             .as_ref()
-            .and_then(|(channel, post)| self.thread_place(channel, post));
+            .and_then(|(channel, post)| self.core.thread_place(channel, post));
         let places: Vec<Place> = std::iter::once(agent.chat_place()).chain(thread).collect();
         match answered {
             Answered::Question { answers, .. } => {

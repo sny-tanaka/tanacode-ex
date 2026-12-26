@@ -6,13 +6,18 @@
 //!   作業を始めるまで（段階 3 の途中）です。開いている場所は画面側にあるので、[`Shown`] などの引数で受け取ります。
 
 mod agent;
+mod agent_tools;
 mod archive;
+mod asks;
 mod clock;
 mod conversations;
 mod delivery;
+mod events;
+mod mcp_wakes;
 mod notices;
 mod posts;
 mod publish;
+mod resumes;
 mod schedule;
 mod settings;
 mod start;
@@ -26,9 +31,11 @@ pub(crate) use agent::{
     Stall, ToolRow, ToolState, TurnKind, WaitingSkill, WorkflowView, chat_item, entry,
     master_note_text, remote_note, short_tokens, with_master_note,
 };
+pub(crate) use agent_tools::{AgentAttached, PostSource, PostSources};
 #[cfg(test)]
 pub(crate) use archive::gate_allows_delete;
 pub(crate) use archive::{AgentFacts, PruneDue, PruneWait, WorktreesDone};
+pub(crate) use asks::{elicitation_id, remote_card_id, this_run};
 pub(crate) use clock::{Clock, SYNC_TICK};
 #[cfg(test)]
 pub(crate) use conversations::{
@@ -38,17 +45,25 @@ pub(crate) use conversations::{
 pub(crate) use delivery::{
     MAX_BUNDLE_CHARS, MAX_BUNDLED_POSTS, UNMENTIONED_NOTE, UNMENTIONED_SEPARATOR,
 };
-pub(crate) use delivery::{of_delivery, unmentioned_note};
+pub(crate) use delivery::{SKILL_HEAD, of_delivery, unmentioned_note};
+pub(crate) use events::answers_without_conversation;
+pub(crate) use mcp_wakes::mcp_wake_prompt;
 pub(crate) use notices::NOTICE_TEXT_CHARS;
 pub(crate) use posts::{AddedPost, PostChangeError, PostImages, PrefixEdit};
 pub(crate) use publish::{BODY_PREVIEW_CHARS, Followers, NewPost, body_preview, one_line};
 #[cfg(test)]
 pub(crate) use publish::{PLACE_THREAD_CHARS, PREVIEWS_MADE, post_in_history};
+pub(crate) use resumes::usage_limit_notice;
 pub(crate) use schedule::ScheduleChange;
 pub(crate) use start::{MAX_TITLE_CHARS, find_persona};
 #[cfg(test)]
 pub(crate) use start::{PLAN_MODE_REMOVED_NOTE, SetupBlock, with_plan_mode_note};
-pub(crate) use texts::{MAX_QUOTE_CHARS, first_line, inline_images, place, quotable};
+#[cfg(test)]
+pub(crate) use texts::utc_parts;
+pub(crate) use texts::{
+    MAX_QUOTE_CHARS, first_line, inline_images, last_reply, local_parts, permission_plain,
+    permission_summary, permission_title_key, place, post_clock, quotable,
+};
 pub(crate) use viewing::{OpenConversations, Shown, ViewedPlace, Viewing};
 pub(crate) use window::{KeptPosts, WantError, Widening, head_hidden};
 
@@ -318,6 +333,11 @@ pub(crate) struct Core {
     pub walkthroughs: crate::walkthrough::Walkthroughs,
     /// 言語サーバー（エージェントが分け合う。ふだんは `lsp::LspManager::shared`。テストで差し替える）。
     pub lsp: Arc<crate::lsp::LspManager>,
+    /// 設定ファイルを探す場所（テストのビルドでは、どこも指さない）。
+    pub claude_settings_roots: crate::claude_settings::Roots,
+    /// 「フォルダの外」の一覧に載せない一時フォルダ（`outside_reads::temp_dirs`。テストは一時フォルダの中のファイルで
+    /// 確かめるので、空に差し替える）。
+    pub outside_temp_dirs: Vec<PathBuf>,
     /// 画面がまだ受け取っていない依頼。
     effects: Vec<Effect>,
 }
@@ -447,6 +467,8 @@ impl Core {
             background,
             walkthroughs: Default::default(),
             lsp: crate::lsp::LspManager::shared(),
+            claude_settings_roots: crate::claude_settings::Roots::system(),
+            outside_temp_dirs: crate::outside_reads::temp_dirs(),
             effects: Vec::new(),
         }
     }

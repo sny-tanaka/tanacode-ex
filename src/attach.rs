@@ -11,6 +11,7 @@ use super::composer::ComposerKey;
 use super::*;
 use crate::attachment::Image;
 use crate::channel::Attached;
+use crate::core::SKILL_HEAD;
 pub(super) use crate::post_file::Shown;
 use crate::post_file::{self, Copying, State};
 use crate::remote_app::{PhoneFile, SendOutcome};
@@ -20,9 +21,6 @@ pub(super) const MAX_FILES: usize = crate::attachment::MAX_IMAGES;
 
 /// 順番を待つ依頼に添えた画像の写しの頭（始めたら消す）。
 const QUEUE_HEAD: &str = "queued";
-
-/// 受け箱に積み直した `/名前` の依頼の画像の写しの頭（始めたら消す）。
-pub(super) const SKILL_HEAD: &str = "skill";
 
 /// 置き場にある、受け箱の依頼の画像の写し（`queued-`・`skill-`）のうち、どこからも指されない物を消します（起動したときの
 /// 片付け）。使っているか（`used`）を 1 つでも確かめられなければ、何も消しません。許しを待って始め直す `/名前` の依頼

@@ -2218,7 +2218,7 @@ fn screenshots() {
         write(root.join(".claude/settings.local.json"));
         write(root.join(".claude/settings.json"));
         write(outside.join("home/.claude/settings.json"));
-        app.claude_settings_roots = crate::claude_settings::Roots {
+        app.core.claude_settings_roots = crate::claude_settings::Roots {
             managed: Some(outside.join("managed")),
             config_env: None,
             home: Some(outside.join("home")),

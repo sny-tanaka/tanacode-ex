@@ -817,3 +817,6 @@ pub(crate) fn of_delivery(delivery: &Delivery) -> Option<PostQuote> {
 
 /// メンションの無い投稿を、ほかの参加者もいるスレッドの参加者に届けるとき、依頼の終わりに添える案内。
 pub(crate) const THREAD_UNMENTIONED_NOTE: &str = "\n\n[This post did not mention anyone. You and other agents receive it because each of you was mentioned earlier in this thread. If it is meant for you, reply or act. If it is meant for another agent, or you have nothing useful to add, do nothing.]";
+
+/// 受け箱に積み直した `/名前` の依頼の画像の写しの頭（始めたら消す）。
+pub(crate) const SKILL_HEAD: &str = "skill";

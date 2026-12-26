@@ -164,17 +164,6 @@ impl TanacodeApp {
     }
 }
 
-/// スマホで MCP サーバーの質問に答えるときの印。
-pub(super) fn elicitation_id(pending: &PendingElicitation) -> String {
-    let request = &pending.request;
-    let content = [
-        request.server.as_str(),
-        &request.message,
-        &format!("{:?}", request.mode),
-    ];
-    remote_card_id(this_run(), pending.number, &content)
-}
-
 fn elicitation_ask(pending: &PendingElicitation) -> Value {
     let request = &pending.request;
     let mut ask = json!({

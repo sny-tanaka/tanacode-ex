@@ -1,14 +1,16 @@
 //! エージェントに渡す文。投稿、引用、名前を、今の内容から作ります。
 
-use super::{ChatItem, Core};
+use super::{ChatItem, Core, ToolState};
 use crate::{
     channel::{Channel, Member, Post},
     handover::Quoted,
+    l10n::L10n,
     part::Cited,
+    permission::PermissionDetail,
     stamp,
     store::EntryMarks,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 impl Core {
     pub(crate) fn agent_index(&self, key: &str) -> Option<usize> {
@@ -329,4 +331,210 @@ pub(crate) fn place(marks: &EntryMarks, id: &str) -> Option<usize> {
         .iter()
         .find(|(_, mark)| mark.id.as_deref() == Some(id))
         .map(|(at, _)| *at)
+}
+
+/// スマホの画面に出す、確認の中身（文だけ）。
+pub(crate) fn permission_plain(detail: &PermissionDetail) -> String {
+    match detail {
+        PermissionDetail::Command { command, .. } => command.clone(),
+        PermissionDetail::Write { path, content, .. } => format!("{path}\n\n{content}"),
+        PermissionDetail::Edit { path, old, new, .. } => {
+            let lines = |text: &str, mark: char| {
+                text.lines()
+                    .map(|line| format!("{mark} {line}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            format!("{path}\n\n{}\n{}", lines(old, '-'), lines(new, '+'))
+        }
+        PermissionDetail::ReadOutside { path, .. } => path.clone(),
+        PermissionDetail::Delegate {
+            provider,
+            model,
+            task,
+        } => format!(
+            "{}\n\n{task}",
+            crate::runtime::agent_label(*provider, model)
+        ),
+        PermissionDetail::Workflow { name, script } => format!("{name}\n\n{script}"),
+        PermissionDetail::McpServer { name, command, .. } => format!("{name}\n\n{command}"),
+        PermissionDetail::McpTool {
+            server,
+            tool,
+            arguments,
+        } => format!("{server} / {tool}\n\n{arguments}"),
+        PermissionDetail::McpResource { server, uri } => format!("{server}\n\n{uri}"),
+        PermissionDetail::Terminal { terminal, typed } => format!("{terminal}\n\n{typed}"),
+        PermissionDetail::PostComment { target, body } => format!("{target}\n\n{body}"),
+        PermissionDetail::Browser { url, .. }
+        | PermissionDetail::BrowserLeave { url }
+        | PermissionDetail::WebFetch { url, .. } => url.clone(),
+        PermissionDetail::BrowserScript { url, expression } => format!("{url}\n\n{expression}"),
+        PermissionDetail::BrowserUpload { url, paths } => {
+            format!("{url}\n\n{}", paths.join("\n"))
+        }
+        PermissionDetail::Skill {
+            name,
+            allowed_tools,
+            disallowed_tools,
+            hooks,
+        } => crate::permission::skill_text(name, allowed_tools, disallowed_tools, *hooks),
+        PermissionDetail::Setting { change, .. } => change.clone(),
+        PermissionDetail::McpSetup { change } => {
+            format!("{}\n\n{}", change.summary(), change.entry)
+        }
+        PermissionDetail::LanguageServer {
+            plugin,
+            name,
+            command,
+            args,
+            env,
+            sent,
+            fingerprint: _,
+        } => {
+            let mut text = format!(
+                "{name} ({plugin})\n\n{}",
+                crate::permission::command_line(command, args)
+            );
+            if !env.is_empty() {
+                text.push_str("\n\n");
+                text.push_str(&crate::permission::env_lines(env));
+            }
+            if !sent.is_empty() {
+                text.push_str("\n\n");
+                text.push_str(&crate::permission::sent_lines(sent));
+            }
+            text
+        }
+    }
+}
+
+/// 通知に出す、許可の確認の中身の短い説明。コマンドならコマンド、ファイルならパス。
+pub(crate) fn permission_summary(detail: &PermissionDetail, l: &L10n) -> String {
+    match detail {
+        PermissionDetail::Command { command, .. } => command.clone(),
+        PermissionDetail::Write { path, .. } | PermissionDetail::Edit { path, .. } => {
+            format!("{} {path}", l.t(permission_title_key(detail)))
+        }
+        _ => l.t(permission_title_key(detail)),
+    }
+}
+
+/// 許可の確認のカードの題（訳語のキー）。
+pub(crate) fn permission_title_key(detail: &PermissionDetail) -> &'static str {
+    match detail {
+        PermissionDetail::Command { .. } => "permission_command",
+        PermissionDetail::Write {
+            overwrites: true, ..
+        } => "permission_overwrite",
+        PermissionDetail::Write { .. } => "permission_create",
+        PermissionDetail::Edit { .. } => "permission_edit",
+        PermissionDetail::ReadOutside { tool, .. } => match tool {
+            crate::permission::ReadTool::Read => "permission_read_outside",
+            crate::permission::ReadTool::List => "permission_list_outside",
+            crate::permission::ReadTool::Find | crate::permission::ReadTool::Search => {
+                "permission_search_outside"
+            }
+        },
+        PermissionDetail::Delegate { .. } => "permission_title",
+        PermissionDetail::Workflow { .. } => "permission_workflow",
+        PermissionDetail::McpServer { remote: true, .. } => "permission_mcp_remote",
+        PermissionDetail::McpServer { .. } => "permission_mcp_server",
+        PermissionDetail::McpTool { .. } => "permission_mcp_tool",
+        PermissionDetail::McpResource { .. } => "permission_mcp_resource",
+        PermissionDetail::Terminal { .. } => "permission_terminal",
+        PermissionDetail::PostComment { .. } => "permission_post_comment",
+        PermissionDetail::Browser { .. } => "permission_browser",
+        PermissionDetail::BrowserScript { .. } => "permission_browser_script",
+        PermissionDetail::BrowserUpload { .. } => "permission_browser_upload",
+        PermissionDetail::BrowserLeave { .. } => "permission_browser_leave",
+        PermissionDetail::WebFetch { .. } => "permission_web_fetch",
+        PermissionDetail::Skill { .. } => "permission_skill",
+        PermissionDetail::Setting { .. } => "permission_setting",
+        PermissionDetail::McpSetup { change } => change.action.label_key(),
+        PermissionDetail::LanguageServer { .. } => "permission_language_server",
+    }
+}
+
+pub(crate) fn post_clock(secs: u64, now: u64) -> String {
+    let (year, month, day, hour, minute) = local_parts(secs);
+    let (this_year, this_month, today, ..) = local_parts(now);
+    if (year, month, day) == (this_year, this_month, today) {
+        format!("{hour}:{minute:02}")
+    } else if year == this_year {
+        format!("{month}/{day} {hour}:{minute:02}")
+    } else {
+        format!("{year}/{month}/{day} {hour}:{minute:02}")
+    }
+}
+
+/// 手元の時刻の年・月・日・時・分。
+#[cfg(unix)]
+pub(crate) fn local_parts(secs: u64) -> (i64, u32, u32, u32, u32) {
+    let time = secs as libc::time_t;
+    // SAFETY: `tm` はただの数の集まりで、0 で埋めてよい。localtime_r は書き込む先を渡すだけで、共有の領域を使わない。
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let filled = unsafe { !libc::localtime_r(&time, &mut tm).is_null() };
+    if !filled {
+        return utc_parts(secs);
+    }
+    (
+        i64::from(tm.tm_year) + 1900,
+        (tm.tm_mon + 1) as u32,
+        tm.tm_mday as u32,
+        tm.tm_hour as u32,
+        tm.tm_min as u32,
+    )
+}
+
+#[cfg(not(unix))]
+pub(crate) fn local_parts(secs: u64) -> (i64, u32, u32, u32, u32) {
+    utc_parts(secs)
+}
+
+/// UTC の年・月・日・時・分（日付の求め方は Howard Hinnant の civil_from_days）。
+pub(crate) fn utc_parts(secs: u64) -> (i64, u32, u32, u32, u32) {
+    let days = (secs / 86_400) as i64;
+    let rest = secs % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (
+        year,
+        month,
+        day,
+        (rest / 3600) as u32,
+        (rest % 3600 / 60) as u32,
+    )
+}
+
+/// いちばん新しいメンションのあとの返事の文と、作った画像（画像の生成の行に出した保存先から読む）。
+pub(crate) fn last_reply(items: &[ChatItem]) -> (String, Vec<crate::attachment::Image>) {
+    let start = items
+        .iter()
+        .rposition(|item| matches!(item, ChatItem::Mention { .. }))
+        .map_or(0, |at| at + 1);
+    let mut texts = Vec::new();
+    let mut images = Vec::new();
+    for item in &items[start..] {
+        match item {
+            ChatItem::Assistant { text, .. } if !text.trim().is_empty() => {
+                texts.push(text.trim().to_owned());
+            }
+            ChatItem::Tools(rows) => images.extend(
+                rows.iter()
+                    .filter(|row| row.name == "image_generation" && row.state == ToolState::Done)
+                    .filter_map(|row| crate::attachment::load(Path::new(&*row.output)).ok()),
+            ),
+            _ => {}
+        }
+    }
+    images.truncate(crate::post_image::MAX_IMAGES);
+    (texts.join("\n\n"), images)
 }

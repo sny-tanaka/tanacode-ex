@@ -4,14 +4,17 @@
 //! 画面は Runtime の出来事（`UiEvent`）を受けて描くだけで、会話の進行やツールの実行は持ちません。
 
 use crate::core::{
-    Agent, AgentFacts, Answered, ArchivedAgent, Asked, BODY_PREVIEW_CHARS, CardPost, CardRef,
-    ChatItem, Command, Core, Effect, Failure, Followers, KeptPosts, LOADED_AT, MAX_TITLE_CHARS,
-    MentionNotice, NOTICE_TEXT_CHARS, NewPost, NoticeTarget, OpenConversations, PendingElicitation,
-    PendingPermission, PendingQuestion, PostChangeError, PostImages, PruneDue, PruneWait, QueueEnd,
-    SYNC_TICK, ScheduleChange, SecretCard, Shown, Stored, ToolRow, ToolState, TurnKind,
-    ViewedPlace, WaitingSkill, WantError, Widening, WorkflowView, WorktreesDone, body_preview,
-    chat_item, entry, find_persona, first_line, head_hidden, inline_images, master_note_text,
-    one_line, remote_note, short_tokens, unmentioned_note, with_master_note,
+    Agent, AgentAttached, AgentFacts, Answered, ArchivedAgent, Asked, BODY_PREVIEW_CHARS, CardPost,
+    CardRef, ChatItem, Command, Core, Effect, Failure, Followers, KeptPosts, LOADED_AT,
+    MAX_TITLE_CHARS, MentionNotice, NOTICE_TEXT_CHARS, NewPost, NoticeTarget, OpenConversations,
+    PendingElicitation, PendingPermission, PendingQuestion, PostChangeError, PostImages,
+    PostSource, PostSources, PruneDue, PruneWait, QueueEnd, SYNC_TICK, ScheduleChange, SecretCard,
+    Shown, Stored, ToolRow, ToolState, TurnKind, ViewedPlace, WaitingSkill, WantError, Widening,
+    WorkflowView, WorktreesDone, answers_without_conversation, body_preview, chat_item,
+    elicitation_id, entry, find_persona, first_line, head_hidden, inline_images, last_reply,
+    local_parts, master_note_text, mcp_wake_prompt, one_line, permission_plain, permission_summary,
+    permission_title_key, post_clock, remote_card_id, remote_note, short_tokens, this_run,
+    unmentioned_note, usage_limit_notice, with_master_note,
 };
 use crate::judge::{InsertedText, Task, TextPart, UserText};
 use crate::jump_latest::JumpToLatest;
@@ -714,26 +717,6 @@ impl AgentViews {
     }
 }
 
-/// 会話の中身を使わずに答えられる頼み（答えの口を持ち、会話の行にも履歴にも触れない）。会話を読めない間も先に答える。
-/// 途中の依頼が届いた知らせは会話に行を足すので、入らない。
-fn answers_without_conversation(event: &UiEvent) -> bool {
-    matches!(
-        event,
-        UiEvent::React(_)
-            | UiEvent::PostsRead(_)
-            | UiEvent::Undelivered(..)
-            | UiEvent::Steer(
-                crate::steer::News::Next(_)
-                    | crate::steer::News::Returned { .. }
-                    | crate::steer::News::Later
-            )
-            | UiEvent::Change(_)
-            | UiEvent::Read(_)
-            | UiEvent::Manage(_)
-            | UiEvent::Configure(_)
-    )
-}
-
 /// エージェントがメンションに使う、人の名前。
 /// 一覧で、チャンネルの下に並べるエージェントの字下げ。
 const AGENT_INDENT: f32 = 16.0;
@@ -942,34 +925,6 @@ enum OverviewAction {
     Cancel,
     Add(channel_memo::Section),
     Thread(String),
-}
-
-/// 窓の外の投稿も読む物（エージェントの履歴のツール）が、投稿をどこから読むか（`TanacodeApp::post_source`）。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum PostSource {
-    /// DB（保存した正本。手元に読んでいない投稿もある）。
-    Saved,
-    /// 手元の投稿（保存しないとき・読む前に書けなかったとき）。窓を縮めていれば、窓の中は手元から、窓より前は DB
-    /// から（縮める前に書いた物なので古くない）合わせて読む。
-    Held,
-}
-
-/// エージェントの投稿を読む依頼の 1 回で、チャンネルごとに投稿をどこから読むか。
-struct PostSources {
-    /// 保存しているか（DB から読めるか）。
-    saved: bool,
-    /// 読む前に書けなかったチャンネル（の位置）。DB の中身が手元より古いので、手元から読む（前と同じ答えにする）。
-    unwritten: HashSet<usize>,
-}
-
-impl PostSources {
-    fn of(&self, channel: usize) -> PostSource {
-        if self.saved && !self.unwritten.contains(&channel) {
-            PostSource::Saved
-        } else {
-            PostSource::Held
-        }
-    }
 }
 
 /// 中央に出しているものの、覚え方。チャンネルとエージェントは、並びが変わっても同じ物を指すよう ID で持ちます。
@@ -1244,11 +1199,6 @@ pub(crate) struct TanacodeApp {
     /// エクスプローラーの末尾に出す Claude の設定ファイル（読んだときのワークスペースと設定のフォルダ・一覧・時刻）。
     /// `claude_settings::RELOAD_SECS` ごとと、エクスプローラーの読み直しで読み直す。
     claude_settings: crate::claude_settings::Loader,
-    /// 設定ファイルを探す場所（テストのビルドでは、どこも指さない）。
-    claude_settings_roots: crate::claude_settings::Roots,
-    /// 「フォルダの外」の一覧に載せない一時フォルダ（`outside_reads::temp_dirs`。テストは一時フォルダの中のファイルで
-    /// 確かめるので、空に差し替える）。
-    outside_temp_dirs: Vec<PathBuf>,
     /// 接続ごと（接続の ID）のモデルの一覧と、読めなかった訳。
     models_by_connection: HashMap<String, Result<Vec<String>, String>>,
     /// 一覧を読みに行っている接続（同じ接続を重ねて読みに行かない）。
@@ -1988,8 +1938,6 @@ impl TanacodeApp {
             cli_status: HashMap::new(),
             claude_version: Default::default(),
             claude_settings: Default::default(),
-            claude_settings_roots: crate::claude_settings::Roots::system(),
-            outside_temp_dirs: crate::outside_reads::temp_dirs(),
             models_by_connection: HashMap::new(),
             models_pending: HashSet::new(),
             servers_asleep: HashSet::new(),
@@ -2417,8 +2365,11 @@ impl TanacodeApp {
         if profile.kind != ProviderKind::Claude {
             return Vec::new();
         }
-        let user = self.claude_settings_roots.user_dir(&profile.claude_dir);
-        let managed = self.claude_settings_roots.managed.clone();
+        let user = self
+            .core
+            .claude_settings_roots
+            .user_dir(&profile.claude_dir);
+        let managed = self.core.claude_settings_roots.managed.clone();
         let handle = self.core.rt.handle().clone();
         let ctx = ctx.clone();
         self.claude_settings
@@ -2596,12 +2547,16 @@ impl TanacodeApp {
             .core
             .agent_connection(index)
             .filter(|(profile, _)| profile.kind == ProviderKind::Claude)
-            .and_then(|(profile, _)| self.claude_settings_roots.user_dir(&profile.claude_dir));
+            .and_then(|(profile, _)| {
+                self.core
+                    .claude_settings_roots
+                    .user_dir(&profile.claude_dir)
+            });
         Some(crate::outside_reads::Rules::new(
             workspace,
-            self.claude_settings_roots.home.clone(),
+            self.core.claude_settings_roots.home.clone(),
             claude_dir,
-            self.outside_temp_dirs.clone(),
+            self.core.outside_temp_dirs.clone(),
         ))
     }
 
@@ -9560,7 +9515,7 @@ impl TanacodeApp {
                 .any(|post| post.card.as_ref().is_some_and(|card| card.waiting())),
             Waiting::Elicitation { agent: key, id } => agent(key)
                 .and_then(|agent| agent.pending_elicitation.as_ref())
-                .is_some_and(|pending| phone_asks::elicitation_id(pending) == *id),
+                .is_some_and(|pending| elicitation_id(pending) == *id),
             Waiting::Browser { agent: key, id } => {
                 agent(key).is_some_and(|agent| agent.browser_ask == Some(*id))
             }
@@ -10489,7 +10444,7 @@ impl TanacodeApp {
         else {
             return Vec::new();
         };
-        let stem = format!("{}-{}", attach::SKILL_HEAD, crate::store::new_id());
+        let stem = format!("{}-{}", crate::core::SKILL_HEAD, crate::store::new_id());
         crate::post_image::save(dir, &stem, images).unwrap_or_else(|error| {
             self.notify_failure("save_failed", error);
             Vec::new()
@@ -12201,7 +12156,7 @@ impl TanacodeApp {
                             .as_ref()
                             .map(|pending| Waiting::Elicitation {
                                 agent: agent.key.clone(),
-                                id: phone_asks::elicitation_id(pending),
+                                id: elicitation_id(pending),
                             });
                     let card = waits.and_then(|waits| {
                         self.post_card(index, origin, &text, Asked::Open(waits))
@@ -25492,7 +25447,10 @@ impl TanacodeApp {
     /// 接続 `connection` の取り込みの元（設定フォルダは、接続の設定のフォルダの読み方の正本 `claude_settings::Roots`）。
     fn import_source(&self, connection: &str) -> Option<provider::ConversationSource> {
         let profile = self.core.connection_profile(connection)?;
-        let config_dir = self.claude_settings_roots.user_dir(&profile.claude_dir);
+        let config_dir = self
+            .core
+            .claude_settings_roots
+            .user_dir(&profile.claude_dir);
         provider::ConversationSource::of(profile.kind, config_dir)
     }
 
@@ -29723,23 +29681,6 @@ fn remove_unused_draft_images(dir: &Path, referenced: &HashSet<String>) {
 /// 下書きの画像の名前の頭（投稿の画像 `post-`・予約の画像 `scheduled-` と分ける）。
 const DRAFT_IMAGE_PREFIX: &str = "draft-";
 
-/// エージェントが投稿に付けた物。
-struct AgentAttached {
-    /// 内容を保存先にコピーし、メンションした相手のモデルにも見せる画像。
-    images: Vec<crate::attachment::Image>,
-    /// パスだけを持つファイル。
-    files: Vec<PathBuf>,
-}
-
-impl From<Vec<crate::attachment::Image>> for AgentAttached {
-    fn from(images: Vec<crate::attachment::Image>) -> Self {
-        Self {
-            images,
-            files: Vec::new(),
-        }
-    }
-}
-
 /// 入力欄の補完の候補 1 つ。
 struct Suggestion {
     /// 主に出す文字（`@claude`、`/review`、`@main.rs`）。
@@ -30239,30 +30180,6 @@ fn continues(previous: Option<&Post>, post: &Post) -> bool {
     })
 }
 
-/// 手元の時刻の年・月・日・時・分。
-#[cfg(unix)]
-fn local_parts(secs: u64) -> (i64, u32, u32, u32, u32) {
-    let time = secs as libc::time_t;
-    // SAFETY: `tm` はただの数の集まりで、0 で埋めてよい。localtime_r は書き込む先を渡すだけで、共有の領域を使わない。
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    let filled = unsafe { !libc::localtime_r(&time, &mut tm).is_null() };
-    if !filled {
-        return utc_parts(secs);
-    }
-    (
-        i64::from(tm.tm_year) + 1900,
-        (tm.tm_mon + 1) as u32,
-        tm.tm_mday as u32,
-        tm.tm_hour as u32,
-        tm.tm_min as u32,
-    )
-}
-
-#[cfg(not(unix))]
-fn local_parts(secs: u64) -> (i64, u32, u32, u32, u32) {
-    utc_parts(secs)
-}
-
 /// 今の時間帯の目印（UTC からのずれ、秒）。時間帯の設定を読み直してから求めます（設定で時間帯を変えたら、
 /// 覚えた手元の日付を捨てるため。`conversation::forget_days_if_timezone_changed`）。
 #[cfg(unix)]
@@ -30283,28 +30200,6 @@ fn timezone_marker() -> i64 {
 #[cfg(not(unix))]
 fn timezone_marker() -> i64 {
     0
-}
-
-/// UTC の年・月・日・時・分（日付の求め方は Howard Hinnant の civil_from_days）。
-fn utc_parts(secs: u64) -> (i64, u32, u32, u32, u32) {
-    let days = (secs / 86_400) as i64;
-    let rest = secs % 86_400;
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    (
-        year,
-        month,
-        day,
-        (rest / 3600) as u32,
-        (rest % 3600 / 60) as u32,
-    )
 }
 
 /// いまの時刻（ミリ秒）。
@@ -30381,18 +30276,6 @@ fn update_wait_text(l: &L10n, waiting: usize) -> String {
         l.t("update_wait_one")
     } else {
         l.tn("update_wait", waiting)
-    }
-}
-
-fn usage_limit_notice(l: &L10n, resume: Option<u64>, resets_at: Option<u64>, now: u64) -> String {
-    match (resume, resets_at.filter(|at| *at > now)) {
-        (Some(at), _) => l
-            .t("usage_limit_resume_at")
-            .replace("{time}", &post_clock(at, now)),
-        (None, Some(at)) => l
-            .t("usage_limit_resets_at")
-            .replace("{time}", &post_clock(at, now)),
-        (None, None) => l.t("usage_limit_stopped"),
     }
 }
 
@@ -30487,18 +30370,6 @@ fn schedule_row_buttons(
         buttons.retain(|button| button.id != ScheduleButton::Move);
     }
     buttons
-}
-
-fn post_clock(secs: u64, now: u64) -> String {
-    let (year, month, day, hour, minute) = local_parts(secs);
-    let (this_year, this_month, today, ..) = local_parts(now);
-    if (year, month, day) == (this_year, this_month, today) {
-        format!("{hour}:{minute:02}")
-    } else if year == this_year {
-        format!("{month}/{day} {hour}:{minute:02}")
-    } else {
-        format!("{year}/{month}/{day} {hour}:{minute:02}")
-    }
 }
 
 /// 投稿の操作の帯の、持ち主・場所・出したフレーム（`cumulative_pass_nr`）。
@@ -30714,116 +30585,6 @@ fn mcp_prompt_detail(prompt: &mcp::McpPrompt, l: &L10n) -> String {
     parts.join(" · ")
 }
 
-/// MCP サーバーのログインが済んで、エージェントを起こすときに渡す依頼の文（モデル向けの英語）。
-fn mcp_wake_prompt(done: &[(String, crate::mcp_tools::WaitKind)]) -> String {
-    use crate::mcp_tools::WaitKind;
-    let lines: Vec<String> = done
-        .iter()
-        .map(|(server, kind)| {
-            let what = match kind {
-                WaitKind::Login => "signed in to",
-                WaitKind::Secret => "entered the keys for",
-            };
-            format!(
-                "The user {what} the MCP server \"{server}\"; it connects on this request and its tools are named mcp__{server}__<tool>."
-            )
-        })
-        .collect();
-    format!(
-        "[tanacode-ex] {} You were waiting for this: continue the user's earlier request.",
-        lines.join(" ")
-    )
-}
-
-/// スマホの画面に出す、確認の中身（文だけ）。
-fn permission_plain(detail: &PermissionDetail) -> String {
-    match detail {
-        PermissionDetail::Command { command, .. } => command.clone(),
-        PermissionDetail::Write { path, content, .. } => format!("{path}\n\n{content}"),
-        PermissionDetail::Edit { path, old, new, .. } => {
-            let lines = |text: &str, mark: char| {
-                text.lines()
-                    .map(|line| format!("{mark} {line}"))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            };
-            format!("{path}\n\n{}\n{}", lines(old, '-'), lines(new, '+'))
-        }
-        PermissionDetail::ReadOutside { path, .. } => path.clone(),
-        PermissionDetail::Delegate {
-            provider,
-            model,
-            task,
-        } => format!("{}\n\n{task}", runtime::agent_label(*provider, model)),
-        PermissionDetail::Workflow { name, script } => format!("{name}\n\n{script}"),
-        PermissionDetail::McpServer { name, command, .. } => format!("{name}\n\n{command}"),
-        PermissionDetail::McpTool {
-            server,
-            tool,
-            arguments,
-        } => format!("{server} / {tool}\n\n{arguments}"),
-        PermissionDetail::McpResource { server, uri } => format!("{server}\n\n{uri}"),
-        PermissionDetail::Terminal { terminal, typed } => format!("{terminal}\n\n{typed}"),
-        PermissionDetail::PostComment { target, body } => format!("{target}\n\n{body}"),
-        PermissionDetail::Browser { url, .. }
-        | PermissionDetail::BrowserLeave { url }
-        | PermissionDetail::WebFetch { url, .. } => url.clone(),
-        PermissionDetail::BrowserScript { url, expression } => format!("{url}\n\n{expression}"),
-        PermissionDetail::BrowserUpload { url, paths } => {
-            format!("{url}\n\n{}", paths.join("\n"))
-        }
-        PermissionDetail::Skill {
-            name,
-            allowed_tools,
-            disallowed_tools,
-            hooks,
-        } => crate::permission::skill_text(name, allowed_tools, disallowed_tools, *hooks),
-        PermissionDetail::Setting { change, .. } => change.clone(),
-        PermissionDetail::McpSetup { change } => {
-            format!("{}\n\n{}", change.summary(), change.entry)
-        }
-        PermissionDetail::LanguageServer {
-            plugin,
-            name,
-            command,
-            args,
-            env,
-            sent,
-            fingerprint: _,
-        } => {
-            let mut text = format!(
-                "{name} ({plugin})\n\n{}",
-                crate::permission::command_line(command, args)
-            );
-            if !env.is_empty() {
-                text.push_str("\n\n");
-                text.push_str(&crate::permission::env_lines(env));
-            }
-            if !sent.is_empty() {
-                text.push_str("\n\n");
-                text.push_str(&crate::permission::sent_lines(sent));
-            }
-            text
-        }
-    }
-}
-
-/// スマホの画面からカードに答えるときの ID。内容だけで作ると、同じ内容のカードが続いたときに、前のカードへ遅れて届いた回答が
-/// 次のカードに効いてしまうので、カードの通し番号も入れます。番号は起動のたびに最初へ戻るので、起動ごとの値 `run` も入れます。
-/// 出している間は変わりません。
-fn remote_card_id(run: &str, number: u64, content: &[&str]) -> String {
-    let number = number.to_string();
-    let mut parts = vec![run, number.as_str()];
-    parts.extend(content);
-    crate::remote_app::fingerprint(&parts)
-}
-
-/// 起動ごとに違う値（`remote_card_id`）。
-fn this_run() -> &'static str {
-    static RUN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    RUN.get_or_init(store::new_id)
-}
-
 /// スマホの画面で確認に答えるときの ID。
 fn remote_permission_id(pending: &PendingPermission) -> String {
     let content = [
@@ -30845,42 +30606,6 @@ fn remote_question_id(pending: &PendingQuestion) -> String {
         }
     }
     remote_card_id(this_run(), pending.number, &content)
-}
-
-/// 許可の確認のカードの題（訳語のキー）。
-fn permission_title_key(detail: &PermissionDetail) -> &'static str {
-    match detail {
-        PermissionDetail::Command { .. } => "permission_command",
-        PermissionDetail::Write {
-            overwrites: true, ..
-        } => "permission_overwrite",
-        PermissionDetail::Write { .. } => "permission_create",
-        PermissionDetail::Edit { .. } => "permission_edit",
-        PermissionDetail::ReadOutside { tool, .. } => match tool {
-            crate::permission::ReadTool::Read => "permission_read_outside",
-            crate::permission::ReadTool::List => "permission_list_outside",
-            crate::permission::ReadTool::Find | crate::permission::ReadTool::Search => {
-                "permission_search_outside"
-            }
-        },
-        PermissionDetail::Delegate { .. } => "permission_title",
-        PermissionDetail::Workflow { .. } => "permission_workflow",
-        PermissionDetail::McpServer { remote: true, .. } => "permission_mcp_remote",
-        PermissionDetail::McpServer { .. } => "permission_mcp_server",
-        PermissionDetail::McpTool { .. } => "permission_mcp_tool",
-        PermissionDetail::McpResource { .. } => "permission_mcp_resource",
-        PermissionDetail::Terminal { .. } => "permission_terminal",
-        PermissionDetail::PostComment { .. } => "permission_post_comment",
-        PermissionDetail::Browser { .. } => "permission_browser",
-        PermissionDetail::BrowserScript { .. } => "permission_browser_script",
-        PermissionDetail::BrowserUpload { .. } => "permission_browser_upload",
-        PermissionDetail::BrowserLeave { .. } => "permission_browser_leave",
-        PermissionDetail::WebFetch { .. } => "permission_web_fetch",
-        PermissionDetail::Skill { .. } => "permission_skill",
-        PermissionDetail::Setting { .. } => "permission_setting",
-        PermissionDetail::McpSetup { change } => change.action.label_key(),
-        PermissionDetail::LanguageServer { .. } => "permission_language_server",
-    }
 }
 
 /// install の終わり方の短い説明（失敗の知らせに添える）。
@@ -30992,17 +30717,6 @@ fn cleanup_text(removal: &worktree::Removal, name: &str, l: &L10n) -> String {
         }
     }
     parts.join("\n")
-}
-
-/// 通知に出す、許可の確認の中身の短い説明。コマンドならコマンド、ファイルならパス。
-fn permission_summary(detail: &PermissionDetail, l: &L10n) -> String {
-    match detail {
-        PermissionDetail::Command { command, .. } => command.clone(),
-        PermissionDetail::Write { path, .. } | PermissionDetail::Edit { path, .. } => {
-            format!("{} {path}", l.t(permission_title_key(detail)))
-        }
-        _ => l.t(permission_title_key(detail)),
-    }
 }
 
 /// 追加フォルダのメニューで選んだこと。
@@ -33164,31 +32878,6 @@ fn workflow_run_id(output: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// いちばん新しいメンションのあとの返事の文と、作った画像（画像の生成の行に出した保存先から読む）。
-fn last_reply(items: &[ChatItem]) -> (String, Vec<crate::attachment::Image>) {
-    let start = items
-        .iter()
-        .rposition(|item| matches!(item, ChatItem::Mention { .. }))
-        .map_or(0, |at| at + 1);
-    let mut texts = Vec::new();
-    let mut images = Vec::new();
-    for item in &items[start..] {
-        match item {
-            ChatItem::Assistant { text, .. } if !text.trim().is_empty() => {
-                texts.push(text.trim().to_owned());
-            }
-            ChatItem::Tools(rows) => images.extend(
-                rows.iter()
-                    .filter(|row| row.name == "image_generation" && row.state == ToolState::Done)
-                    .filter_map(|row| crate::attachment::load(Path::new(&*row.output)).ok()),
-            ),
-            _ => {}
-        }
-    }
-    images.truncate(crate::post_image::MAX_IMAGES);
-    (texts.join("\n\n"), images)
-}
-
 /// ホームフォルダ（ユーザーのコマンドとスキルの置き場を探します）。
 fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
@@ -33209,6 +32898,7 @@ fn localized_text(l: &L10n, reason: &dyn crate::mcp_auth::Localized) -> String {
 mod tests {
     use super::*;
     use crate::core::gate_allows_delete;
+    use crate::core::utc_parts;
     use crate::core::{
         MAX_BUNDLE_CHARS, MAX_BUNDLED_POSTS, MAX_QUOTE_CHARS, PLACE_THREAD_CHARS,
         PLAN_MODE_REMOVED_NOTE, PREVIEWS_MADE, READ_RETRY_FIRST, READ_RETRY_MAX,
@@ -39513,12 +39203,7 @@ mod tests {
                         json!({ "mode": "url", "message": "Sign in", "url": "https://example.com" }),
                     ));
                 },
-                |app| {
-                    app.agent()
-                        .pending_elicitation
-                        .as_ref()
-                        .map(phone_asks::elicitation_id)
-                },
+                |app| app.agent().pending_elicitation.as_ref().map(elicitation_id),
                 json!({ "kind": "ask_elicitation", "reply": "decline" }),
             ),
         ];
@@ -69474,7 +69159,7 @@ mod tests {
         std::fs::write(outside.path().join("notes.txt"), "メモ").unwrap();
         let mut app = open_store(dir.path(), data.path());
         // 外のファイルは一時フォルダの中に作るので、一時フォルダを除かない
-        app.outside_temp_dirs = Vec::new();
+        app.core.outside_temp_dirs = Vec::new();
         let index = app.current();
         let key = app.core.agents[index].key.clone();
         let lib_file = outside.path().join("lib/src/a.rs");

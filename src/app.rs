@@ -64883,6 +64883,47 @@ mod tests {
     }
 
     #[test]
+    fn スマホの利用枠は_自分の画面ではなく残高の画面に返す() {
+        use crate::usage_limit::Window;
+        use serde_json::json;
+        let dir = workspace();
+        let mut app = ollama_app(dir.path());
+        app.settings
+            .connections
+            .retain(|profile| crate::provider::usage_key(profile).is_none());
+        let ask = |app: &mut TanacodeApp, kind: &str| phone_screen(app, json!({ "kind": kind }));
+        assert_eq!(
+            ask(&mut app, "me_usage"),
+            json!({ "state": "ready", "accounts": [] })
+        );
+        add_usage_account(&mut app, dir.path(), "Work", Some(vec![Window::FiveHour]));
+        add_usage_account(&mut app, dir.path(), "Home", None);
+        let accounts = ask(&mut app, "me_usage")["accounts"].clone();
+        assert_eq!(
+            (&accounts[0]["name"], &accounts[0]["limits"]),
+            (
+                &json!("Work"),
+                &json!([{
+                    "name": app.l.t("usage_five_hour"),
+                    "short": app.l.t("usage_five_hour_short"),
+                    "percent": 40.0,
+                    "level": "normal",
+                    "reset": "",
+                    "time": "",
+                }])
+            )
+        );
+        // まだ何も届いていない接続も、案内を添えて並べる
+        assert_eq!(
+            accounts[1],
+            json!({ "name": "Home", "limits": [], "note": app.l.t("usage_none") })
+        );
+        let me = ask(&mut app, "me_open");
+        assert_eq!(me["state"], "ready");
+        assert!(me.get("usage").is_none(), "{me}");
+    }
+
+    #[test]
     fn スマホの概要とメモで_カードを追加し編集し削除できる() {
         use channel_memo::Section;
         use serde_json::json;

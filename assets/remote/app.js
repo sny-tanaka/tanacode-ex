@@ -233,6 +233,7 @@
       // エージェント定義は、切れて届かなかった物を頼み直す（書きかけはそのまま）
       if (inDefs()) enterDefs();
       if (inMe()) enterMe();
+      if (inUsage()) enterUsage();
       if (inSettings()) enterSettings();
       if (inImport() && !(taking && (taking.busy || taking.rows))) enterImport();
       if (inAdd()) enterAdd();
@@ -406,10 +407,12 @@
   const inAgentInfo = () => inInfo() && !inTools() && !inAddFolder() && !inMemo() && !inWalk() && Boolean(opened()) && !isPosts(opened());
   // エージェント定義の一覧と編集の画面（&of=agent なら、チャンネルのエージェントの編集）
   const inDefs = () => ['defs', 'def'].includes(route().get('v'));
-  // 自分の画面（ステータス・名前とアイコン・利用枠・スタンプ）。#v=me
+  // 自分の画面（ステータス・名前とアイコン・スタンプ）。#v=me
   const inMe = () => route().get('v') === 'me';
+  // 残高の画面（接続ごとの利用枠）。#v=usage
+  const inUsage = () => route().get('v') === 'usage';
   const inSettings = () => route().get('v') === 'settings';
-  const inPanel = () => inMe() || inSettings() || inImport() || inFind() || inFiles() || inScm() || inTerm() || inWeb() || inInfo() || inDefs() || inRoomForm() || inRoomArchive();
+  const inPanel = () => inMe() || inUsage() || inSettings() || inImport() || inFind() || inFiles() || inScm() || inTerm() || inWeb() || inInfo() || inDefs() || inRoomForm() || inRoomArchive();
   // 上から読む画面（一覧）か。会話と違い、一番下に付けず、戻ったら前に見ていた所を出す
   const readsDown = () => !opened() || isView(opened());
   // 画面の中の移動は pushState で行い、履歴に何番目かを持たせる（書きかけを聞いて「やめる」を選んだとき、
@@ -1879,27 +1882,74 @@
     meError(form, 'icon');
     view.append(form);
 
-    if (value.usage.length) {
-      view.append(el('h3', 'section-title', M.usage_resume_section));
-      for (const account of value.usage) {
-        const card = el('section', 'card usage-card');
-        card.append(el('div', 'usage-name', account.name));
-        for (const limit of account.limits) {
-          const row = el('div', 'usage-row');
-          const head = el('div', 'usage-head');
-          head.append(el('span', '', limit.name), el('span', '', `${limit.percent}%`));
-          row.append(head, meterOf(limit.percent, limit.name));
-          if (limit.reset) row.append(el('div', 'usage-note', limit.reset));
-          card.append(row);
-        }
-        card.append(el('div', 'usage-note', account.note));
-        view.append(card);
-      }
-    }
     stampSection(view, value);
     const more = el('div', 'rows');
     more.append(listRow({ lead: iconFace('settings'), name: M.settings, sub: M.settings_lead, to: { v: 'settings' }, tag: icon('chevron'), className: 'agent-row' }));
     view.append(el('h3', 'section-title', M.settings), more);
+    return undefined;
+  }
+
+  // ---- 残高の画面 ----
+  // usage: { accounts: 接続ごとの利用枠（まだなら null）, error }
+  let usage = null;
+  async function enterUsage() {
+    if (!usage) usage = { accounts: null, error: '' };
+    const mine = usage;
+    render();
+    try {
+      mine.accounts = (await call('me_usage')).accounts;
+      mine.error = '';
+    } catch (error) {
+      if (error.message !== 'offline') mine.error = failure(error);
+    }
+    if (inUsage()) render();
+  }
+  // Mac の左下と同じ輪（usage_cards.rs）。段階（level）・短い名前・日時は Mac が決めた物をそのまま使う
+  const USAGE_ICONS = { near: 'warning', full: 'error_circle' };
+  function ringOf(percent) {
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 44 44');
+    const arc = (name, share) => {
+      const circle = document.createElementNS(SVG_NS, 'circle');
+      // 1 周を 100 として、真上から時計回りに描く
+      for (const [key, value] of Object.entries({ class: name, cx: 22, cy: 22, r: 20, pathLength: 100, 'stroke-dasharray': `${share} 100`, transform: 'rotate(-90 22 22)' })) circle.setAttribute(key, value);
+      svg.append(circle);
+    };
+    arc('usage-track', 100);
+    if (percent > 0) arc('usage-arc', Math.min(100, percent));
+    const ring = el('div', 'usage-ring');
+    ring.append(svg, el('span', 'usage-percent', `${percent}%`));
+    return ring;
+  }
+  function usageCell(limit) {
+    const cell = el('div', `usage-cell ${limit.level}`);
+    cell.setAttribute('role', 'img');
+    cell.setAttribute('aria-label', [limit.name, M.usage_used.replace('{n}', limit.percent), limit.reset].filter(Boolean).join(' · '));
+    const name = el('div', 'usage-short');
+    if (USAGE_ICONS[limit.level]) name.append(icon(USAGE_ICONS[limit.level]));
+    name.append(el('span', '', limit.short));
+    cell.append(ringOf(limit.percent), name, el('div', 'usage-time', limit.time));
+    return cell;
+  }
+  function renderUsage(view) {
+    setTitle(M.usage_title);
+    if (!usage) return undefined;
+    if (usage.error) return view.append(el('p', 'lead', usage.error));
+    if (!usage.accounts) return undefined;
+    if (!usage.accounts.length) return view.append(el('p', 'lead empty', M.usage_empty));
+    // 残りの割合と読み違えないよう、輪の数字が何かを書く
+    view.append(el('p', 'lead usage-lead', M.usage_lead));
+    for (const account of usage.accounts) {
+      const card = el('section', 'card usage-card');
+      card.append(el('div', 'usage-name', account.name));
+      if (account.limits.length) {
+        const rings = el('div', 'usage-rings');
+        rings.append(...account.limits.map(usageCell));
+        card.append(rings);
+      }
+      card.append(el('div', 'usage-note', account.note));
+      view.append(card);
+    }
     return undefined;
   }
 
@@ -7949,6 +7999,7 @@
     else if (inRoomForm()) renderRoom(view);
     else if (inRoomArchive()) renderArchived(view);
     else if (inMe()) renderMe(view);
+    else if (inUsage()) renderUsage(view);
     else if (inSettings()) renderSettings(view);
     else if (inImport()) renderImport(view);
     else if (params.get('v') === 'drafts') renderDrafts(view);
@@ -8008,8 +8059,7 @@
     const shown = BAR_IDS.filter((id) => !$(id).hidden || (id === 'push' && Bar.pushBlocked(pushState)));
     const { menu } = narrow ? Bar.split(inner, !$('back').hidden, shown, pushState) : { menu: [] };
     for (const id of BAR_IDS) $(id).classList.toggle('over', menu.includes(id));
-    $('me').classList.toggle('over', narrow);
-    $('logout').classList.toggle('over', narrow);
+    for (const id of ['me', 'usage', 'logout']) $(id).classList.toggle('over', narrow);
     $('more').hidden = !narrow;
     // ファイル・変更・ターミナル・ブラウザの画面では、題の頭にその絵を出す（ボタンは出ないので、どの画面にいるかが分かるように）
     const where = inFiles() ? 'files' : inScm() ? 'changes' : inTerm() ? 'terminal' : inWeb() ? 'web' : '';
@@ -8165,6 +8215,7 @@
       else if (inWeb()) enterWeb();
       else if (inDefs()) enterDefs();
       else if (inMe()) enterMe();
+      else if (inUsage()) enterUsage();
       else if (inSettings()) enterSettings();
       else if (inImport()) enterImport();
       else if (inAdd()) enterAdd();
@@ -8358,7 +8409,7 @@
     else if (inDefs()) back({ v: 'agents' });
     else if (inImport()) back({ v: 'agents' }, []);
     else if (inSettings()) back(params.has('s') ? { v: 'settings' } : { v: 'me' });
-    else if (route().get('v') === 'drafts' || inMe()) back({}, []);
+    else if (route().get('v') === 'drafts' || inMe() || inUsage()) back({}, []);
     else goBack(key);
   });
   // 会話・場所から、開いて来た所へ戻る。来た道が分からなければ（通知から開いたなど）、スレッドはそのチャンネル、ほかはホームへ
@@ -8390,6 +8441,8 @@
   $('web').addEventListener('click', () => go({ a: opened(), w: '' }));
   $('me').append(icon('user'), el('span', '', M.me_title));
   $('me').addEventListener('click', () => go({ v: 'me' }));
+  $('usage').append(icon('clock'), el('span', '', M.usage_title));
+  $('usage').addEventListener('click', () => go({ v: 'usage' }));
   $('logout').append(icon('logout'), el('span', '', M.logout));
   const LOGOUT_MS = 10000;
   $('logout').addEventListener('click', async () => {
@@ -8414,6 +8467,7 @@
   else if (inWeb()) enterWeb();
   else if (inDefs()) enterDefs();
   else if (inMe()) enterMe();
+  else if (inUsage()) enterUsage();
   else if (inSettings()) enterSettings();
   else if (inImport()) enterImport();
   else render();

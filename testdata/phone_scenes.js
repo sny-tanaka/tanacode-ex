@@ -226,6 +226,59 @@ const Scenes = (() => {
       seen.offline[1] = Page.asked[0] === M.logout_offline;
       return seen;
     },
+    // 残高の画面。「…」のメニューから開き、開くたびとつなぎ直したときに読み直す
+    async usage() {
+      const seen = {};
+      const FIVE = { name: '5 時間枠', short: '5h', level: 'normal', reset: 'あと 1 時間 でリセット', time: '13:00' };
+      const account = (percent, ...more) => ({ accounts: [{ name: 'Claude Code', limits: [{ ...FIVE, percent }, ...more], note: '12:00 時点' }] });
+      const texts = (selector) => Page.all(selector).map((node) => node.textContent);
+      const used = () => texts('.usage-percent');
+      const last = () => Page.calls('me_usage').pop();
+      await start('');
+      const menu = () => Page.find('#bar-menu').querySelectorAll('button');
+      seen.menu = menu().map((node) => node.dataset.id);
+      window.innerWidth = 1200;
+      window.dispatchEvent(new Event('resize'));
+      seen.wide = ['me', 'usage', 'logout'].map((id) => Page.find(`#${id}`).classList.contains('over'));
+      window.innerWidth = 393;
+      window.dispatchEvent(new Event('resize'));
+      await press(menu().find((node) => node.dataset.id === 'usage'));
+      await Page.advance(10);
+      seen.opened = [location.hash, Page.find('#bar-title').textContent];
+      await Page.reply(last(), account(
+        62,
+        { name: '週間の枠', short: '週', level: 'near', percent: 80, reset: '12/29 9:00 にリセット', time: '12/29 9:00' },
+        { name: '30 日の枠', short: '30日', level: 'full', percent: 100, reset: '', time: '' },
+      ));
+      seen.lead = texts('.usage-lead');
+      seen.shown = [...texts('.usage-name'), ...texts('.usage-note')];
+      seen.cells = Page.all('.usage-cell').map((node) => [
+        node.className, node.querySelector('.usage-percent').textContent, node.querySelector('.usage-arc').getAttribute('stroke-dasharray'),
+        node.querySelector('.usage-short').textContent, node.querySelectorAll('.icon').length, node.querySelector('.usage-time').textContent, node.getAttribute('aria-label'),
+      ]);
+      // 開き直して失敗したら、理由だけを出す
+      await move('');
+      await move('#v=usage');
+      await Page.tell({ type: 'reply', id: last().id, ok: false, error: 'timeout' });
+      seen.failed = [texts('.lead').join(), Page.all('.usage-card').length];
+      await move('');
+      await move('#v=usage');
+      await Page.reply(last(), account(70));
+      seen.refreshed = used();
+      Page.socket().readyState = 3;
+      Page.socket().onclose({});
+      await Page.accept();
+      await Page.reply(last(), account(71));
+      seen.rejoined = used();
+      await move('');
+      await move('#v=usage');
+      await Page.reply(last(), { accounts: [] });
+      seen.empty = [texts('.empty').join(), Page.all('.usage-card').length];
+      await press(Page.find('#back'));
+      await Page.advance(10);
+      seen.back = location.hash;
+      return seen;
+    },
     // 人が触っていない間に画面がひとりでに送る頼みには、印が付く
     async idle_calls() {
       await start('#a=a1&g=');

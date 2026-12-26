@@ -883,7 +883,7 @@ impl Channel {
     }
 
     /// 投稿にスタンプを付ける（`on` が偽なら外す）。変わったら真、投稿が無ければ `None` を返します。製品のコードは、
-    /// 窓の外の投稿にも付けられる `Core::react`（`react_post` を当てる）を使います。
+    /// メモリに持つ範囲の外の投稿にも付けられる `Core::react`（`react_post` を当てる）を使います。
     #[cfg(test)]
     pub(crate) fn react(
         &mut self,

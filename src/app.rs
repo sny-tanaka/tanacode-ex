@@ -11957,7 +11957,7 @@ impl TanacodeApp {
                 .any(|post| post.card.as_ref().is_some_and(|card| card.waiting())),
             Waiting::Elicitation { agent: key, id } => agent(key)
                 .and_then(|agent| agent.pending_elicitation.as_ref())
-                .is_some_and(|pending| phone_asks::elicitation_id(&pending.request) == *id),
+                .is_some_and(|pending| phone_asks::elicitation_id(pending) == *id),
             Waiting::Browser { agent: key, id } => {
                 agent(key).is_some_and(|agent| agent.browser_ask == Some(*id))
             }
@@ -15592,7 +15592,7 @@ impl TanacodeApp {
                             .as_ref()
                             .map(|pending| Waiting::Elicitation {
                                 agent: agent.key.clone(),
-                                id: phone_asks::elicitation_id(&pending.request),
+                                id: phone_asks::elicitation_id(pending),
                             });
                     let card = waits.and_then(|waits| {
                         self.post_card(index, origin, &text, Asked::Open(waits))
@@ -26339,7 +26339,7 @@ impl TanacodeApp {
         });
         let question = agent.pending_question.as_ref().map(|pending| {
             json!({
-                "id": remote_question_id(&pending.request),
+                "id": remote_question_id(pending),
                 "agent": pending.request.agent,
                 "questions": phone_channels::phone_questions(&pending.request.questions),
             })
@@ -34260,25 +34260,43 @@ fn permission_plain(detail: &PermissionDetail) -> String {
     }
 }
 
-/// スマホの画面で確認に答えるときの印（中身から作る）。
-fn remote_permission_id(request: &PendingPermission) -> String {
-    crate::remote_app::fingerprint(&[
-        &request.agent,
-        request.description.as_deref().unwrap_or_default(),
-        &permission_plain(&request.detail),
-    ])
+/// スマホの画面からカードに答えるときの ID。内容だけで作ると、同じ内容のカードが続いたときに、前のカードへ遅れて届いた回答が
+/// 次のカードに効いてしまうので、カードの通し番号も入れます。番号は起動のたびに最初へ戻るので、起動ごとの値 `run` も入れます。
+/// 出している間は変わりません。
+fn remote_card_id(run: &str, number: u64, content: &[&str]) -> String {
+    let number = number.to_string();
+    let mut parts = vec![run, number.as_str()];
+    parts.extend(content);
+    crate::remote_app::fingerprint(&parts)
 }
 
-/// スマホの画面で質問に答えるときの印。
-fn remote_question_id(request: &question::Asked) -> String {
-    let mut parts = vec![request.agent.as_str()];
+/// 起動ごとに違う値（`remote_card_id`）。
+fn this_run() -> &'static str {
+    static RUN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    RUN.get_or_init(store::new_id)
+}
+
+/// スマホの画面で確認に答えるときの ID。
+fn remote_permission_id(pending: &PendingPermission) -> String {
+    let content = [
+        pending.agent.as_str(),
+        pending.description.as_deref().unwrap_or_default(),
+        &permission_plain(&pending.detail),
+    ];
+    remote_card_id(this_run(), pending.number, &content)
+}
+
+/// スマホの画面で質問に答えるときの ID。
+fn remote_question_id(pending: &PendingQuestion) -> String {
+    let request = &pending.request;
+    let mut content = vec![request.agent.as_str()];
     for question in &request.questions {
-        parts.push(&question.question);
+        content.push(&question.question);
         for option in &question.options {
-            parts.push(&option.label);
+            content.push(&option.label);
         }
     }
-    crate::remote_app::fingerprint(&parts)
+    remote_card_id(this_run(), pending.number, &content)
 }
 
 /// 許可の確認のカードの題（訳語のキー）。
@@ -43055,6 +43073,110 @@ mod tests {
             .unwrap();
         app.handle_events(0.0);
         answered
+    }
+
+    #[test]
+    fn スマホのカードの_id_は_起動か番号か内容が違えば変わる() {
+        let id = remote_card_id("run-1", 1, &["git push"]);
+        assert_eq!(id, remote_card_id("run-1", 1, &["git push"]));
+        // 起動し直すと番号は最初に戻るが、前の起動の回答とは一致しない。
+        assert_ne!(id, remote_card_id("run-2", 1, &["git push"]));
+        assert_ne!(id, remote_card_id("run-1", 2, &["git push"]));
+        assert_ne!(id, remote_card_id("run-1", 1, &["git pull"]));
+        assert_eq!(this_run(), this_run());
+    }
+
+    #[test]
+    fn 同じ内容の確認が続いても_前のカードへ遅れて届いたスマホの回答は捨てる() {
+        use serde_json::json;
+        let dir = workspace();
+        let mut app = empty_app(false, dir.path());
+        app.select_agent(0);
+        let key = app.agent().key.clone();
+        type Offer = fn(&mut TanacodeApp);
+        // 出し直すと同じ内容になるカードと、その ID・回答・回答したらカードが無くなること。
+        type Card = (Offer, fn(&TanacodeApp) -> Option<String>, serde_json::Value);
+        let cards: [Card; 3] = [
+            (
+                |app| {
+                    app.agent().tx.send(permission_event("git push")).unwrap();
+                    app.handle_events(0.0);
+                },
+                |app| {
+                    app.agent()
+                        .pending_permission
+                        .as_ref()
+                        .map(remote_permission_id)
+                },
+                json!({ "kind": "ask_permission", "reply": "allow" }),
+            ),
+            (
+                |app| {
+                    app.agent()
+                        .tx
+                        .send(UiEvent::Question(question::QuestionRequest {
+                            master_note: None,
+                            agent: "a".to_owned(),
+                            questions: vec![question::Question {
+                                question: "どちら".to_owned(),
+                                header: String::new(),
+                                multi_select: false,
+                                options: Vec::new(),
+                            }],
+                            answer: oneshot::channel().0,
+                        }))
+                        .unwrap();
+                    app.handle_events(0.0);
+                },
+                |app| {
+                    app.agent()
+                        .pending_question
+                        .as_ref()
+                        .map(remote_question_id)
+                },
+                json!({ "kind": "ask_question", "reply": "cancel" }),
+            ),
+            (
+                |app| {
+                    // 答えを待つ側が閉じるとカードも消えるので、受け口は残す。
+                    std::mem::forget(elicit(
+                        app,
+                        json!({ "mode": "url", "message": "Sign in", "url": "https://example.com" }),
+                    ));
+                },
+                |app| {
+                    app.agent()
+                        .pending_elicitation
+                        .as_ref()
+                        .map(phone_asks::elicitation_id)
+                },
+                json!({ "kind": "ask_elicitation", "reply": "decline" }),
+            ),
+        ];
+        for (offer, id_of, reply) in cards {
+            let send = |app: &mut TanacodeApp, id: &str| {
+                let mut message = reply.clone();
+                message["agent"] = json!(key);
+                message["card"] = json!(id);
+                phone_ask(app, message)["state"].clone()
+            };
+            app.agent_mut().busy = true;
+            offer(&mut app);
+            let first = id_of(&app).unwrap();
+            // 出している間は、公開のたびに変わらない。
+            app.handle_events(1.0);
+            assert_eq!(id_of(&app).as_ref(), Some(&first));
+            assert_eq!(send(&mut app, &first), "done");
+            app.agent_mut().answered.clear();
+            offer(&mut app);
+            let second = id_of(&app).unwrap();
+            assert_eq!(send(&mut app, &first), "gone", "{reply}");
+            assert_eq!(id_of(&app).as_ref(), Some(&second), "{reply}");
+            assert!(app.agent().answered.is_empty());
+            assert_eq!(send(&mut app, &second), "done");
+            assert_eq!(id_of(&app), None);
+            app.agent_mut().answered.clear();
+        }
     }
 
     #[test]

@@ -90,7 +90,7 @@ impl TanacodeApp {
             }
             AskDeed::Elicitation(reply) => {
                 let pending = self.agents[index].pending_elicitation.as_ref()?;
-                if elicitation_id(&pending.request) != request.id {
+                if elicitation_id(pending) != request.id {
                     return None;
                 }
                 let reply = match reply {
@@ -140,7 +140,7 @@ impl TanacodeApp {
             AskDeed::Question(answers) => {
                 let target = &mut self.agents[index];
                 let pending = target.pending_question.as_ref()?;
-                if remote_question_id(&pending.request) != request.id {
+                if remote_question_id(pending) != request.id {
                     return None;
                 }
                 let card = pending.number;
@@ -165,19 +165,21 @@ impl TanacodeApp {
 }
 
 /// スマホで MCP サーバーの質問に答えるときの印。
-pub(super) fn elicitation_id(request: &elicitation::ElicitationRequest) -> String {
-    ra::fingerprint(&[
-        &request.server,
+pub(super) fn elicitation_id(pending: &PendingElicitation) -> String {
+    let request = &pending.request;
+    let content = [
+        request.server.as_str(),
         &request.message,
         &format!("{:?}", request.mode),
-    ])
+    ];
+    remote_card_id(this_run(), pending.number, &content)
 }
 
 fn elicitation_ask(pending: &PendingElicitation) -> Value {
     let request = &pending.request;
     let mut ask = json!({
         "kind": "elicitation",
-        "id": elicitation_id(request),
+        "id": elicitation_id(pending),
         "server": request.server,
         "message": ra::clip(&request.message),
     });

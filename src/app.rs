@@ -4,9 +4,9 @@
 //! 画面は Runtime の出来事（`UiEvent`）を受けて描くだけで、会話の進行やツールの実行は持ちません。
 
 use crate::core::{
-    Agent, AgentFacts, Answered, ArchivedAgent, BODY_PREVIEW_CHARS, CardPost, CardRef, ChatItem,
-    Command, Core, Effect, Failure, Followers, Handed, KeptPosts, LOADED_AT, MAX_TITLE_CHARS,
-    MentionNotice, NOTICE_TEXT_CHARS, NewPost, NoticeTarget, OpenConversations, PendingElicitation,
+    Agent, AgentFacts, ArchivedAgent, BODY_PREVIEW_CHARS, CardPost, CardReply, ChatItem, Command,
+    Core, Effect, Failure, Followers, Handed, KeptPosts, LOADED_AT, MAX_TITLE_CHARS, MentionNotice,
+    NOTICE_TEXT_CHARS, NewPost, NoticeTarget, OpenConversations, PendingElicitation,
     PendingPermission, PendingQuestion, PostChangeError, PostImages, PruneDue, PruneWait, QueueEnd,
     SYNC_TICK, ScheduleChange, SecretCard, Shown, Stored, ToolRow, ToolState, TurnKind,
     ViewedPlace, WaitingSkill, WantError, Widening, WorkflowView, WorktreesDone, body_preview,
@@ -68,7 +68,7 @@ use crate::{
 };
 #[cfg(test)]
 use crate::{
-    core::{AgentAttached, Asked, PostSources, usage_limit_notice},
+    core::{AgentAttached, Answered, Asked, CardRef, PostSources, usage_limit_notice},
     permission::PermissionRequest,
 };
 use eframe::egui::{
@@ -520,14 +520,6 @@ const BYTES_PER_MB: f64 = 1024.0 * 1024.0;
 struct CardForm {
     drafts: Vec<question::Draft>,
     deny_reason: String,
-}
-
-/// 投稿のカードで押されたもの。
-enum CardReply {
-    Permission(PermissionAnswer),
-    Question(Vec<question::Answer>),
-    /// 質問を答えずに取り下げる。
-    Dismiss,
 }
 
 /// 閉じるときに、言語サーバーが止まるのを待つ時間（過ぎたら消す。閉じるのを長く止めないよう決めた値）。
@@ -3543,6 +3535,12 @@ impl TanacodeApp {
 
     fn update_resume_pending(&mut self, index: usize) -> bool {
         self.on_core(|core| core.update_resume_pending(index))
+    }
+
+    fn answer_card(&mut self, index: usize, post: &str, reply: CardReply) {
+        if self.on_core(|core| core.answer_card(index, post, reply)) {
+            self.card_forms.borrow_mut().remove(post);
+        }
     }
 
     fn resend_unsure(&mut self, index: usize, id: &str) {
@@ -8462,98 +8460,6 @@ impl TanacodeApp {
             post: post.id.clone(),
             reply,
         })
-    }
-
-    /// 投稿のカードに答えます。答えたことをすぐ投稿に記録し（二度は答えられない）、頼んだエージェントへ
-    /// 答えを届けます（中身の記録は届けるときに書き直す）。
-    fn answer_card(&mut self, index: usize, post: &str, reply: CardReply) {
-        let channel_id = self.core.channels[index].id.clone();
-        // 答えを待っているカードのときだけ書き換える（触れただけで投稿の並びの版を進めない）。
-        let Some(at_post) = self.core.channels[index]
-            .posts
-            .iter()
-            .position(|p| p.id == post && p.card.as_ref().is_some_and(|card| card.waiting()))
-        else {
-            return;
-        };
-        let Some(card) = self.core.channels[index].posts[at_post].card.as_mut() else {
-            return;
-        };
-        let at = store::now_secs();
-        let agent = self
-            .core
-            .agents
-            .iter()
-            .position(|agent| agent.key == card.agent);
-        let text = match (&reply, agent) {
-            (CardReply::Dismiss, _) => self.core.l.t("question_dismissed"),
-            (_, None) => self.core.l.t("card_agent_gone"),
-            _ => self.core.l.t("card_sent"),
-        };
-        // 質問なら、質問ごとの答えを残し、カードに「質問・答え」を並べて出す。
-        let answers = match &reply {
-            CardReply::Question(answers) => answers.clone(),
-            _ => Vec::new(),
-        };
-        // 断った・取り下げたかは、答えの種類から決める（畳んだカードの印の色）。
-        let declined = conversation::declines(&reply);
-        // 取り下げは届ける物が無いので、エージェントがいなくても「届かなかった」とはしない。
-        let delivered = agent.is_some() || matches!(reply, CardReply::Dismiss);
-        let reason = match &reply {
-            CardReply::Permission(PermissionAnswer::Deny(reason)) => reason.clone(),
-            _ => None,
-        };
-        card.answered = Some(crate::card::CardAnswer {
-            at,
-            text,
-            answers,
-            declined,
-            closed: false,
-            delivered: Some(delivered),
-            reason,
-        });
-        let card = card.clone();
-        self.card_forms.borrow_mut().remove(post);
-        self.save_channel(index);
-        let Some(agent) = agent else {
-            return;
-        };
-        let origin = card.origin.map(|origin| (channel_id.clone(), origin));
-        let card_ref = Some(CardRef {
-            channel: channel_id,
-            post: post.to_owned(),
-        });
-        let answered = match (reply, card.kind) {
-            (
-                CardReply::Permission(answer),
-                crate::card::CardKind::Permission {
-                    description,
-                    detail,
-                    skill_call,
-                },
-            ) => Answered::Permission(
-                Box::new(PendingPermission {
-                    // 投稿のカードから答えるので、会話のカードの番号とは照合しない。
-                    number: 0,
-                    agent: card.label,
-                    description,
-                    detail,
-                    origin,
-                    card: card_ref,
-                    skill_call,
-                }),
-                answer,
-            ),
-            (CardReply::Question(answers), crate::card::CardKind::Question { .. }) => {
-                Answered::Question {
-                    origin,
-                    card: card_ref,
-                    answers,
-                }
-            }
-            _ => return,
-        };
-        self.core.agents[agent].answered.push(answered);
     }
 
     /// 入力欄の依頼を、いま対象にしているセッションに送ります。
@@ -39677,6 +39583,43 @@ mod tests {
             Ok((true, true))
         );
         crate::test_wait::until("起動していたプロセスの終了", || !alive());
+    }
+
+    #[test]
+    fn 画面側で進める出来事は_次の出来事より先に終わらせ_返事は後始末の後に送る() {
+        let dir = workspace();
+        let mut app = empty_app(false, dir.path());
+        app.invite_new_agent(0, None, None);
+        let master = app
+            .core
+            .agent_index(&app.core.channels[0].master.clone())
+            .unwrap();
+        let member = 1 - master;
+        let name = app.core.agents[member].name.clone();
+        app.select_agent(member);
+        let (archive, mut archived) = oneshot::channel();
+        let (members, mut listed) = oneshot::channel();
+        let tx = app.core.agents[master].tx.clone();
+        tx.send(UiEvent::Manage(runtime::ManageRequest {
+            kind: runtime::ManageKind::Archive { name: name.clone() },
+            answer: archive,
+        }))
+        .unwrap();
+        tx.send(UiEvent::Read(runtime::ReadRequest {
+            kind: runtime::ReadKind::Members {
+                channel: app.core.channels[0].name.clone(),
+            },
+            answer: members,
+        }))
+        .unwrap();
+        app.apply_agent_events(master, 0.0, false);
+        // 出していた会話のエージェントを閉じたので、表示もチャンネルに戻っている。
+        assert!(!archived.try_recv().unwrap().is_error);
+        assert!(app.core.agents[member].archived);
+        assert_eq!(app.view(), View::Channel(0));
+        // 次の出来事は、閉じた後の様子で答える。
+        let list = listed.try_recv().unwrap().content;
+        assert!(!list.contains(&format!("@{name}")), "{list}");
     }
 
     #[test]

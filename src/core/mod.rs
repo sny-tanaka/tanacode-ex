@@ -37,6 +37,9 @@ pub(crate) use agent::{
 pub(crate) use agent_tools::AgentAttached;
 #[cfg(test)]
 pub(crate) use agent_tools::PostSources;
+pub(crate) use answers::CardReply;
+#[cfg(test)]
+pub(crate) use answers::declines;
 #[cfg(test)]
 pub(crate) use archive::gate_allows_delete;
 pub(crate) use archive::{AgentFacts, PruneDue, PruneWait, WorktreesDone};

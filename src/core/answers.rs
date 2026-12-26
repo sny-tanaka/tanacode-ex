@@ -12,7 +12,7 @@ use crate::{
     question,
     runtime::Request,
     scheduled::By,
-    store::{Delivery, DeliveryReason, NoticeKind},
+    store::{self, Delivery, DeliveryReason, NoticeKind},
     tools::truncate_chars,
     work_words::{Place, Said},
 };
@@ -517,4 +517,108 @@ impl Core {
         });
         self.agents[index].reading_quotes = Some((prompt.clone(), quotes));
     }
+
+    /// 投稿のカードに答えます。答えたことをすぐ投稿に記録し（二度は答えられない）、頼んだエージェントへ
+    /// 答えを届けます（中身の記録は届けるときに書き直す）。答えを待つカードがあり、記録したら真を返します。
+    pub(crate) fn answer_card(&mut self, index: usize, post: &str, reply: CardReply) -> bool {
+        let channel_id = self.channels[index].id.clone();
+        // 答えを待っているカードのときだけ書き換える（触れただけで投稿の並びの番号を進めない）。
+        let Some(at_post) = self.channels[index]
+            .posts
+            .iter()
+            .position(|p| p.id == post && p.card.as_ref().is_some_and(|card| card.waiting()))
+        else {
+            return false;
+        };
+        let Some(card) = self.channels[index].posts[at_post].card.as_mut() else {
+            return false;
+        };
+        let at = store::now_secs();
+        let agent = self.agents.iter().position(|agent| agent.key == card.agent);
+        let text = match (&reply, agent) {
+            (CardReply::Dismiss, _) => self.l.t("question_dismissed"),
+            (_, None) => self.l.t("card_agent_gone"),
+            _ => self.l.t("card_sent"),
+        };
+        // 質問なら、質問ごとの答えを残し、カードに「質問・答え」を並べて出す。
+        let answers = match &reply {
+            CardReply::Question(answers) => answers.clone(),
+            _ => Vec::new(),
+        };
+        // 断った・取り下げたかは、答えの種類から決める（畳んだカードの印の色）。
+        let declined = declines(&reply);
+        // 取り下げは届ける物が無いので、エージェントがいなくても「届かなかった」とはしない。
+        let delivered = agent.is_some() || matches!(reply, CardReply::Dismiss);
+        let reason = match &reply {
+            CardReply::Permission(PermissionAnswer::Deny(reason)) => reason.clone(),
+            _ => None,
+        };
+        card.answered = Some(crate::card::CardAnswer {
+            at,
+            text,
+            answers,
+            declined,
+            closed: false,
+            delivered: Some(delivered),
+            reason,
+        });
+        let card = card.clone();
+        self.save_channel(index);
+        let Some(agent) = agent else {
+            return true;
+        };
+        let origin = card.origin.map(|origin| (channel_id.clone(), origin));
+        let card_ref = Some(CardRef {
+            channel: channel_id,
+            post: post.to_owned(),
+        });
+        let answered = match (reply, card.kind) {
+            (
+                CardReply::Permission(answer),
+                crate::card::CardKind::Permission {
+                    description,
+                    detail,
+                    skill_call,
+                },
+            ) => Answered::Permission(
+                Box::new(PendingPermission {
+                    // 投稿のカードから答えるので、会話のカードの番号とは照合しない。
+                    number: 0,
+                    agent: card.label,
+                    description,
+                    detail,
+                    origin,
+                    card: card_ref,
+                    skill_call,
+                }),
+                answer,
+            ),
+            (CardReply::Question(answers), crate::card::CardKind::Question { .. }) => {
+                Answered::Question {
+                    origin,
+                    card: card_ref,
+                    answers,
+                }
+            }
+            _ => return true,
+        };
+        self.agents[agent].answered.push(answered);
+        true
+    }
+}
+
+/// 投稿のカードで押されたもの。
+pub(crate) enum CardReply {
+    Permission(PermissionAnswer),
+    Question(Vec<question::Answer>),
+    /// 質問を答えずに取り下げる。
+    Dismiss,
+}
+
+/// 回答が拒否か（実行許可を拒否した・質問を取り下げた）。畳んだカードの印の色に使います。
+pub(crate) fn declines(reply: &CardReply) -> bool {
+    matches!(
+        reply,
+        CardReply::Dismiss | CardReply::Permission(PermissionAnswer::Deny(_))
+    )
 }

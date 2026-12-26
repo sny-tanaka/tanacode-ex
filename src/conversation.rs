@@ -1822,14 +1822,6 @@ pub(super) fn elicitation_form(
     reply
 }
 
-/// 答えが「断った」か（実行許可を断った・質問を取り下げた）。畳んだカードの印の色に使います。
-pub(super) fn declines(reply: &CardReply) -> bool {
-    matches!(
-        reply,
-        CardReply::Dismiss | CardReply::Permission(PermissionAnswer::Deny(_))
-    )
-}
-
 /// 畳んだ 1 行の中身。
 struct AnsweredParts {
     mark: (Icon, Color32),
@@ -6426,6 +6418,7 @@ mod tests {
 
     #[test]
     fn 断ったかは答えの種類で決める() {
+        use crate::core::declines;
         assert!(declines(&CardReply::Dismiss));
         assert!(declines(&CardReply::Permission(PermissionAnswer::Deny(
             None

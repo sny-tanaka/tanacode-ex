@@ -291,7 +291,9 @@ In Files you can search by file name or file contents, and preview Markdown (inc
 
 In Search you can narrow posts by channel and author, and include archived channels.
 
-Under You in the … menu you can change your status, your name and icon, and your custom stamps, and check the usage limits of each account. Pictures for the icon and stamps come from the photos on your phone.
+Under You in the … menu you can change your status, your name and icon, and your custom stamps. Pictures for the icon and stamps come from the photos on your phone.
+
+Usage in the … menu shows how much of each account's usage limits you have used and when they reset.
 
 Settings at the bottom of You lets you change the default connection and model, language, notifications, automatic compaction, automatic deletion of old archives, and permissions, and shows plugins that could not be loaded. Adding connections, signing in, remote control and app updates stay in the settings on your Mac.
 

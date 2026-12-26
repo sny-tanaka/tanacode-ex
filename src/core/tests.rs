@@ -998,3 +998,175 @@ fn 古いアーカイブは_片付けを待つ間に残す設定へ変えたら_
         assert_eq!(left.is_some_and(|agent| agent.archived), keep);
     }
 }
+
+/// 予約をファイルの DB に持つ、マスターが 1 人いるコア。
+fn core_with_schedule(
+    dir: &std::path::Path,
+    replies: Vec<Reply>,
+) -> (Core, Arc<Mutex<Vec<serde_json::Value>>>) {
+    let (mut core, requests) = working_core(dir, replies);
+    core.save_agent(0);
+    core.scheduled = Scheduled::open(&db::path_in(dir)).unwrap();
+    (core, requests)
+}
+
+/// アプリを開き直した形にします。
+fn reopen_schedule(core: &mut Core, dir: &std::path::Path) {
+    core.scheduled = Scheduled::open(&db::path_in(dir)).unwrap();
+    core.schedule_cache = (u64::MAX, Vec::new());
+    core.schedule_checked = 0;
+}
+
+#[test]
+fn 予約は_同じ秒に_2_回進めても_送った後に開き直しても_1_回だけ送る() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, requests) = core_with_schedule(dir.path(), vec![|_| text_reply("見ました")]);
+    let key = core.agents[0].key.clone();
+    let now = crate::store::now_secs();
+    let shown = Shown::default();
+    core.scheduled
+        .add(&key, "見に行く", now + 10, By::Agent, now)
+        .unwrap();
+    core.tick(&shown, now + 9);
+    assert!(!core.agents[0].busy);
+    core.tick(&shown, now + 10);
+    core.tick(&shown, now + 10);
+    assert!(core.agents[0].busy);
+    finish_work(&mut core);
+    core.tick(&shown, now + 10);
+    reopen_schedule(&mut core, dir.path());
+    for secs in [now + 10, now + 11] {
+        core.receive(&mut Shown::default());
+        core.tick(&shown, secs);
+        assert!(!core.agents[0].busy);
+    }
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert!(core.scheduled.list(Some(&key)).is_empty());
+}
+
+#[test]
+fn スリープや開き直しで過ぎた予約は_少しの遅れなら送り_大きく遅れたら_1_度だけ知らせる() {
+    let late = crate::scheduled::LATE_SECS;
+    for (reopened, delay, sent) in [
+        (false, late, true),
+        (true, late, true),
+        (false, late + 1, false),
+        (true, late + 1, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, _requests) =
+            core_with_schedule(dir.path(), vec![|_| text_reply("見ました")]);
+        let key = core.agents[0].key.clone();
+        let now = crate::store::now_secs();
+        let shown = Shown::default();
+        core.scheduled
+            .add(&key, "見に行く", now + 10, By::Agent, now)
+            .unwrap();
+        core.tick(&shown, now);
+        if reopened {
+            reopen_schedule(&mut core, dir.path());
+        }
+        // 間の秒を飛ばして進む。
+        core.tick(&shown, now + 10 + delay);
+        core.tick(&shown, now + 11 + delay);
+        assert_eq!(core.agents[0].busy, sent, "{reopened} {delay}");
+        let missed = core.agents[0].items.iter().filter(|item| {
+            let kind = crate::store::NoticeKind::ScheduleMissed;
+            matches!(item, ChatItem::Notice { kind: found, .. } if *found == kind)
+        });
+        assert_eq!(missed.count(), usize::from(!sent), "{reopened} {delay}");
+    }
+}
+
+#[test]
+fn 始められない予約は残り_始められるようになったら送る() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, _requests) = core_with_schedule(dir.path(), vec![|_| text_reply("見ました")]);
+    let key = core.agents[0].key.clone();
+    let now = crate::store::now_secs();
+    let shown = Shown::default();
+    core.scheduled
+        .add(&key, "見に行く", now + 10, By::Agent, now)
+        .unwrap();
+    let folder = core.agents[0].workspace.take();
+    for secs in [now + 10, now + 11] {
+        core.tick(&shown, secs);
+        assert!(!core.agents[0].busy);
+        assert_eq!(core.scheduled.list(Some(&key)).len(), 1);
+    }
+    core.agents[0].workspace = folder;
+    core.tick(&shown, now + 12);
+    assert!(core.agents[0].busy);
+    assert!(core.scheduled.list(Some(&key)).is_empty());
+}
+
+#[test]
+fn チャンネルが無い間は_予約を進めない() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, _requests) = core_with_schedule(dir.path(), vec![|_| text_reply("見ました")]);
+    let key = core.agents[0].key.clone();
+    let now = crate::store::now_secs();
+    core.scheduled
+        .add(&key, "見に行く", now + 10, By::Agent, now)
+        .unwrap();
+    let channel = core.channels.remove(0);
+    core.tick(&Shown::default(), now + 10);
+    assert!(!core.agents[0].busy);
+    core.channels.push(channel);
+    core.tick(&Shown::default(), now + 10);
+    assert!(core.agents[0].busy);
+}
+
+#[test]
+fn 見ていたエージェントが閉じたら_続く出来事は移った先のチャンネルを見ているとみなす() {
+    use crate::{provider::RemoteEnd, runtime::UiEvent};
+    // 見ていた会話か、ほかの場所（チャンネルを見ていない）か。
+    for viewed in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, channel) = core_with_agent(dir.path());
+        for _ in 0..2 {
+            let index = core.add_agent(Some(dir.path().to_owned()), &channel);
+            core.invite(0, index);
+        }
+        let member = core.agents[1].key.clone();
+        core.agents[1]
+            .tx
+            .send(UiEvent::RemoteEnded(RemoteEnd::Archived))
+            .unwrap();
+        let (answer, mut reply) = tokio::sync::oneshot::channel();
+        let request = crate::runtime::PostRequest {
+            channel: "general".to_owned(),
+            thread: None,
+            quote: None,
+            text: format!("@{} できました", core.user_name()),
+            images: Vec::new(),
+            files: Vec::new(),
+            answer,
+        };
+        core.agents[2].tx.send(UiEvent::Post(request)).unwrap();
+        let mut shown = Shown {
+            conversation: viewed.then(|| member.clone()),
+            ..Shown::default()
+        };
+        core.receive(&mut shown);
+        assert!(core.agents[1].archived);
+        assert!(!reply.try_recv().unwrap().is_error);
+        // 移った先に届いた投稿は、見ているので知らせない。
+        assert_eq!(core.notices.len(), usize::from(!viewed));
+        let effects = core.take_effects();
+        assert_eq!(
+            effects.contains(&Effect::ChannelShown(channel.clone())),
+            viewed
+        );
+        assert_eq!(shown.conversation, None);
+        assert_eq!(
+            shown.place.map(|place| place.channel),
+            viewed.then_some(channel)
+        );
+        // 「元に戻す」には、アーカイブの前の位置を渡す。
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::AgentArchived { agent, position: Some(1), .. } if *agent == member
+        )));
+    }
+}

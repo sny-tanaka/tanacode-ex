@@ -36926,6 +36926,30 @@ mod tests {
     }
 
     #[test]
+    fn つながったときに別の作業が先に始まっていたら_送り直しは受け箱に入り_2_度は送らない() {
+        let dir = workspace();
+        let mut app = ollama_app(dir.path());
+        app.select_agent(0);
+        connect_review_prompt(&mut app);
+        let text = "/mcp__github__pr_review 456".to_owned();
+        app.shown_view_mut().input.clone_from(&text);
+        app.agent_mut().connect_wait = Some(1);
+        app.shown_view_mut().waiting_prompt = Some((1, text));
+        app.agent_mut().mcp_connecting = true;
+        // 届いた投稿の作業が、接続の知らせを反映するより先に始まる。
+        app.publish(0, Member::User, "@claude 先に見て".to_owned(), None, 1.0);
+        assert!(app.agent().busy, "{}", app.last_error);
+        for _ in 0..2 {
+            app.agent().tx.send(UiEvent::McpConnected).unwrap();
+            app.handle_events(2.0);
+            let waiting = &app.agent().inbox;
+            assert_eq!(waiting.len(), 1);
+            assert!(waiting[0].mcp_prompt.is_some());
+            assert!(app.shown_view().input.is_empty());
+        }
+    }
+
+    #[test]
     fn つながったときに_ほかのエージェントに移っていたら送り直さず知らせる() {
         let dir = workspace();
         let mut app = ollama_app(dir.path());

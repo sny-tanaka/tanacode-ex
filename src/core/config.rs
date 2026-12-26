@@ -386,7 +386,7 @@ impl Core {
         self.rt.spawn(async move {
             let kind = connection.kind;
             if kind.uses_cli() {
-                // CLI の場所・版・ログインの状態を調べる。場所が分かると、この後の一覧も通る。
+                // CLI の場所・バージョン・ログインの状態を調べる。場所が分かると、この後の一覧も通る。
                 let status = provider::cli_status(kind, connection.claude_dir.as_deref()).await;
                 let _ = tx.send(UiEvent::CliStatus(connection.id.clone(), status));
             }

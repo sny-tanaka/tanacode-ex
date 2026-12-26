@@ -472,6 +472,11 @@ pub(crate) async fn claude_cli() -> Option<PathBuf> {
     }
 }
 
+/// CLI を起動するコマンド。PATH は会話で CLI を起動するときと同じです。
+pub(crate) fn cli_command(cli: &Path) -> tokio::process::Command {
+    cli::base_command(cli)
+}
+
 /// 登録した接続のうち、いま使えるもの（並べた順）。
 pub(crate) fn usable() -> Vec<ConnectionProfile> {
     crate::settings::load()

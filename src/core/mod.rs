@@ -27,6 +27,7 @@ mod schedule;
 mod settings;
 mod start;
 mod steering;
+mod step;
 mod texts;
 mod timers;
 mod viewing;
@@ -61,11 +62,10 @@ pub(crate) use delivery::{
     MAX_BUNDLE_CHARS, MAX_BUNDLED_POSTS, UNMENTIONED_NOTE, UNMENTIONED_SEPARATOR,
 };
 pub(crate) use delivery::{SKILL_HEAD, of_delivery, unmentioned_note};
-pub(crate) use events::Handed;
 #[cfg(test)]
 pub(crate) use events::answers_without_conversation;
 pub(crate) use members::{
-    Invited, MasterSwapBlock, RestoreRefusal, later_failure, settings_workspace,
+    ArchiveCause, Invited, MasterSwapBlock, RestoreRefusal, later_failure, settings_workspace,
 };
 pub(crate) use notices::NOTICE_TEXT_CHARS;
 pub(crate) use posts::{AddedPost, PostChangeError, PostImages, PrefixEdit};
@@ -175,6 +175,24 @@ pub(crate) enum Effect {
     ContextWindowChanged,
     /// 画面の言葉が変わったので、前の言葉で作った物を捨てる。
     LanguageChanged,
+    /// 見ていたエージェントをアーカイブしたので、チャンネル（ID）を出す。
+    ChannelShown(String),
+    /// エージェントをアーカイブしたことを、「元に戻す」付きのトーストで知らせる。`position` は、チャンネルのメンバーの中の
+    /// 元の位置。
+    AgentArchived {
+        agent: String,
+        position: Option<usize>,
+        cause: ArchiveCause,
+        text: String,
+    },
+    /// エージェントが内蔵ブラウザの操作を頼んだので、選んでいるエージェントならブラウザのタブを出す。
+    BrowserAsked { agent: String },
+    /// エージェントの MCP の接続が終わった。`wait` の番号で待っていた入力欄の文があれば、送り直す。
+    McpConnected { agent: String, wait: Option<u64> },
+    /// 受け持つ言語サーバーの無いファイルをエージェントが書いたので、プラグインを勧めるか確かめる。
+    UnservedFile { agent: String, path: PathBuf },
+    /// 既定のブラウザで URL を開く。
+    OpenUrl(String),
     /// ウィンドウを閉じる（更新か再起動を始める）。
     CloseWindow,
     /// エージェント（キー）をアーカイブしたので、付いているプラグインのコマンドの確認を捨てて知らせる。

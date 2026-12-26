@@ -1,7 +1,7 @@
 //! エージェントが人に頼む確認、質問、入力。きっかけの投稿があればスレッドにカードを出し、無ければ会話に出します。
 
 use super::{
-    Asked, CardPost, Core, PendingElicitation, Shown, first_line, master_note_text,
+    Asked, CardPost, Core, Effect, PendingElicitation, Shown, first_line, master_note_text,
     permission_summary, with_master_note,
 };
 use crate::{
@@ -43,8 +43,7 @@ pub(crate) fn elicitation_id(pending: &PendingElicitation) -> String {
 impl Core {
     /// エージェントが内蔵ブラウザで人に頼んでいる操作を、一覧の印に写します。新しく頼まれたら、チャンネルの作業ならスレッドに
     /// 投稿して知らせます。新しく頼んだエージェントを返します（見ている会話なら、画面がブラウザのタブを開く）。
-    pub(crate) fn sync_browser_asks(&mut self, shown: &Shown) -> Vec<usize> {
-        let mut asking = Vec::new();
+    pub(crate) fn sync_browser_asks(&mut self, shown: &Shown) {
         for index in 0..self.agents.len() {
             let ask = self.browsers.ask(&self.agents[index].key);
             let id = ask.as_ref().map(|ask| ask.id);
@@ -54,7 +53,8 @@ impl Core {
             self.agents[index].browser_ask = id;
             self.agents[index].browser_post = None;
             if let Some(ask) = ask {
-                asking.push(index);
+                let agent = self.agents[index].key.clone();
+                self.effects.push(Effect::BrowserAsked { agent });
                 let body = format!(
                     "{}: {}",
                     self.l.t("browser_ask_notice"),
@@ -72,7 +72,6 @@ impl Core {
                 }
             }
         }
-        asking
     }
 
     /// MCP サーバーが閉じて、待つ側がいなくなった入力の頼みを、黙って片付けます。

@@ -189,7 +189,7 @@ impl Core {
                 }
                 written = self.save_settings();
                 self.refresh_models_for(&id);
-                // 利用者がキーを入れるかログインできるよう、設定の窓でその接続を開いておく。
+                // 利用者がキーを入れるかログインできるよう、設定画面でその接続を開いておく。
                 self.effects.push(Effect::ConnectionAdded(id.clone()));
                 let next = if kind.uses_cli() {
                     "ユーザーが、開いた設定ウインドウ（接続）のログインボタンで CLI にログインします。ログインが完了するまで、この接続は使えません。"
@@ -286,7 +286,7 @@ impl Core {
     }
 
     /// エージェントの `restart_app`（利用者が確認のカードで許したもの）。「再起動して更新」と同じく、作業中のエージェント
-    /// （頼んだエージェントも）は区切りで止め、起動し直したら続きから再開する。`update` は新しい版を入れ替えるか。
+    /// （頼んだエージェントも）は区切りで止め、起動し直したら続きから再開する。`update` は新しいバージョンを入れ替えるか。
     /// すでに待ち合わせの途中なら、それに任せる（二重に始めない）。エージェントに返す文を返します。
     pub(crate) fn restart_app(&mut self, update: bool, now: f64) -> RestartReply {
         if let Some(wait) = &self.update_wait {
@@ -414,9 +414,9 @@ impl Core {
         self.load_models(id, false);
     }
 
-    /// Claude Code CLI の版を、`claude_version::RECHECK_SECS` ごとに確かめ直します（版の印のため）。
+    /// Claude Code CLI のバージョンを、`claude_version::RECHECK_SECS` ごとに確かめ直します（バージョンの印のため）。
     /// Claude Code の接続があるときだけ、`--version` だけを動かします（ログインの状態は聞かず、ほかの CLI も起こさない）。
-    /// 前の版は届くまで残すので、確かめている間も印は消えません。
+    /// 前のバージョンは届くまで残すので、確かめている間も印は消えません。
     pub(crate) fn recheck_claude_version(&mut self, now: f64) {
         let has_claude = self
             .settings

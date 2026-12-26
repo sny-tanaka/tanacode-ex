@@ -595,20 +595,12 @@ fn working_core(
     (core, requests)
 }
 
-/// 画面の代わりに、回答、受け箱、届いた出来事を 1 回ずつ進めます。
+/// 画面を作らずに、届いた物と時刻で進む物を 1 回ずつ進めます。
 fn step(core: &mut Core) {
-    let shown = Shown::default();
-    core.deliver_answers(&shown);
-    core.start_idle_inboxes(&shown);
-    for index in 0..core.agents.len() {
-        for event in core.take_events(index, 0.0, false) {
-            match core.apply_event(index, event, &shown).handed {
-                None => {}
-                Some(Handed::Answer { answer, result }) => drop(answer.send(result)),
-                Some(_) => panic!("画面が必要な出来事が届きました"),
-            }
-        }
-    }
+    let mut shown = Shown::default();
+    core.receive(&mut shown);
+    core.settle(0.0, true, None, &OpenConversations::default());
+    core.tick(&shown, crate::store::now_secs());
     let failures = core.take_effects();
     assert!(
         !failures
@@ -730,7 +722,7 @@ fn 確認を求めた作業は_投稿のカードで許すと_画面なしで続
 }
 
 #[test]
-fn 投稿を消したツールへの返事は_画面の後始末を頼んでから_呼ぶ側が送る() {
+fn 投稿を消したら_ツールに返事をして_画面の後始末を頼む() {
     let dir = tempfile::tempdir().unwrap();
     let (mut core, _) = core_with_agent(dir.path());
     let me = Member::Agent(core.agents[0].key.clone());
@@ -744,7 +736,8 @@ fn 投稿を消したツールへの返事は_画面の後始末を頼んでか�
         answer,
     };
     let event = crate::runtime::UiEvent::Change(request);
-    let applied = core.apply_event(0, event, &Shown::default());
+    core.agents[0].tx.send(event).unwrap();
+    core.apply_agent_events(0, &mut Shown::default(), false);
     assert_eq!(
         core.take_effects(),
         [
@@ -752,13 +745,7 @@ fn 投稿を消したツールへの返事は_画面の後始末を頼んでか�
             Effect::TranslationForgotten("古い報告".to_owned()),
         ]
     );
-    assert!(reply.try_recv().is_err());
-    let Some(Handed::Answer { answer, result }) = applied.handed else {
-        panic!("返事を呼ぶ側に渡していません");
-    };
-    assert!(!result.is_error);
-    answer.send(result).unwrap_or_else(|_| panic!());
-    assert!(reply.try_recv().is_ok());
+    assert!(!reply.try_recv().unwrap().is_error);
 }
 
 /// 期限の無いコマンドの、monitor とバックグラウンドのコマンドを 1 つずつ動かし、CLI と MCP のサーバーがつながった形にします。
@@ -799,13 +786,13 @@ fn アーカイブすると_cli_と_mcp_と_monitor_は止まり_裏のコマン
     assert!(running(&core, &monitor) && running(&core, &command));
     // 作業中と、マスターは閉じない。
     core.agents[index].busy = true;
-    assert!(!core.archive_agent(index));
+    assert!(!core.archive_agent(index, &mut Shown::default()));
     core.agents[index].busy = false;
-    assert!(!core.archive_agent(0));
+    assert!(!core.archive_agent(0, &mut Shown::default()));
     assert!(core.agents[index].live.is_open() && running(&core, &monitor));
     core.take_effects();
 
-    assert!(core.archive_agent(index));
+    assert!(core.archive_agent(index, &mut Shown::default()));
     assert!(!core.agents[index].live.is_open());
     assert_eq!(core.agents[index].mcp.running_count(), 0);
     crate::test_wait::until("monitor の終了", || !running(&core, &monitor));
@@ -935,7 +922,7 @@ fn 失われる作業のある_worktree_は残し_片付けたら控えができ
     let key = core.agents[index].key.clone();
     std::fs::write(path.join("README.md"), "# 書きかけ\n").unwrap();
     // アーカイブだけでは消さない。
-    assert!(core.archive_agent(index));
+    assert!(core.archive_agent(index, &mut Shown::default()));
     assert_eq!(core.archived_worktree(&key), Some(path.clone()));
     // 片付けられない worktree は、書きかけごと残して、わけを知らせる。
     let at = path.to_str().unwrap();
@@ -990,7 +977,7 @@ fn 古いアーカイブは_片付けを待つ間に残す設定へ変えたら_
         let (mut core, _) = core_with_agent(dir.path());
         let (index, path) = invite_with_worktree(&mut core, repo.path());
         let key = core.agents[index].key.clone();
-        assert!(core.archive_agent(index));
+        assert!(core.archive_agent(index, &mut Shown::default()));
         // 画面に読み込んでいるエージェントは消さないので、起動し直した形にする。
         core.agents.remove(index);
         core.settings.archive_retention = Some(Retention::Days30);

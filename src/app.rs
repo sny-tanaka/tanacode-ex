@@ -4,8 +4,8 @@
 //! 画面は Runtime の出来事（`UiEvent`）を受けて描くだけで、会話の進行やツールの実行は持ちません。
 
 use crate::core::{
-    Agent, ArchivedAgent, BODY_PREVIEW_CHARS, CardPost, CardReply, ChatItem, CleanupOutcome,
-    Command, Core, Effect, Failure, Followers, Handed, Invited, KeptPosts, LOADED_AT,
+    Agent, ArchiveCause, ArchivedAgent, BODY_PREVIEW_CHARS, CardPost, CardReply, ChatItem,
+    CleanupOutcome, Command, Core, Effect, Failure, Followers, Invited, KeptPosts, LOADED_AT,
     MAX_TITLE_CHARS, MasterSwapBlock, NewPost, NoticeTarget, OpenConversations, PendingElicitation,
     PendingPermission, PendingQuestion, PostChangeError, PostImages, QueueEnd, RestoreRefusal,
     SYNC_TICK, ScheduleChange, SecretCard, Shown, Stored, ToolRow, ToolState, TurnKind,
@@ -60,7 +60,7 @@ use crate::{
     toast::{ToastEvent, ToastLabels, Toasts},
     tokens,
     tool_groups::{self, ToolGroup},
-    tools::{self, ToolKind, ToolResult, truncate_chars},
+    tools::{self, ToolKind, truncate_chars},
     widgets::{
         self, ChoiceKind, FieldKind, GridKind, Mark, ModelList, ModelPicker, PickerTexts, Segment,
         Select, SelectItem, StepperTexts, TextField, check,
@@ -262,17 +262,6 @@ enum UndoAction {
         comment: crate::review::ReviewComment,
         position: usize,
     },
-}
-
-/// 人の操作でエージェントをアーカイブした理由。トーストの文を分けるためだけに使います。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ArchiveCause {
-    /// 「アーカイブ」を押した。
-    Archive,
-    /// 「チャンネルから外す」を押した（中身はアーカイブと同じ）。
-    RemoveFromChannel,
-    /// Claude アプリ・claude.ai でアーカイブされたので、そろえた（Remote Control）。
-    RemoteArchived,
 }
 
 /// 会話の中で押されたもの。本文のリンク（確かめ済みのファイル・コードの実行）と、届いたファイルのカードを分けます
@@ -2441,7 +2430,7 @@ impl TanacodeApp {
     /// エージェントからの、投稿を探すかスレッドを読む依頼に答えます。参加しているチャンネルだけを読めます。
     /// テストで、書く前の決まりを通さずに読む（製品のコードは `handle_events` の受け口で、書いてから読む）。
     #[cfg(test)]
-    fn agent_read(&self, index: usize, kind: &runtime::ReadKind) -> ToolResult {
+    fn agent_read(&self, index: usize, kind: &runtime::ReadKind) -> tools::ToolResult {
         self.core
             .agent_read_from(index, kind, &self.core.post_sources(HashSet::new()))
     }
@@ -2640,35 +2629,13 @@ impl TanacodeApp {
         self.on_core(|core| core.read_conversation(index))
     }
 
-    fn release_conversations(&mut self, now: f64) {
-        let open = self.open_conversations();
-        if let Some(wait) = self.on_core(|core| core.release_conversations(now, &open)) {
-            self.ctx.request_repaint_after(wait);
-        }
-    }
-
     fn deliver(&mut self, index: usize, delivery: Delivery, now: f64) -> Option<String> {
         let shown = self.shown_at(now);
         self.on_core(|core| core.deliver(index, delivery, &shown))
     }
 
-    fn viewing_place(&self, index: usize, root: Option<&str>) -> bool {
-        self.core
-            .viewing_place(index, root, self.viewed_place().as_ref())
-    }
-
     fn os_notify(&mut self, subtitle: String, body: String, target: NoticeTarget) {
         self.on_core(|core| core.os_notify(subtitle, body, target));
-    }
-
-    fn start_idle_inboxes(&mut self, now: f64) {
-        let shown = self.shown_at(now);
-        self.on_core(|core| core.start_idle_inboxes(&shown));
-    }
-
-    fn resume_inboxes(&mut self, now: f64) {
-        let shown = self.shown_at(now);
-        self.on_core(|core| core.resume_inboxes(&shown));
     }
 
     fn publish_with_images(
@@ -2726,15 +2693,6 @@ impl TanacodeApp {
         }
     }
 
-    fn sync_browser_asks(&mut self) {
-        let shown = self.shown_now();
-        let asking = self.on_core(|core| core.sync_browser_asks(&shown));
-        // 右の枠は、選んでいるセッションのもの。
-        if !asking.is_empty() && asking.contains(&self.current()) {
-            self.tab = WorkbenchTab::Browser;
-        }
-    }
-
     fn react(
         &mut self,
         index: usize,
@@ -2757,22 +2715,8 @@ impl TanacodeApp {
         self.on_core(|core| core.delete_post(index, post, by))
     }
 
-    fn sync_mcp_waits(&mut self, now: f64) {
-        let shown = self.shown_at(now);
-        self.on_core(|core| core.sync_mcp_waits(&shown));
-    }
-
-    fn adopt_waiting_remote(&mut self, now: f64) {
-        let shown = self.shown_at(now);
-        self.on_core(|core| core.adopt_waiting_remote(&shown));
-    }
-
     fn save_outside_files(&mut self, index: usize) {
         self.on_core(|core| core.save_outside_files(index));
-    }
-
-    fn forget_remote_session(&mut self, index: usize) {
-        self.on_core(|core| core.forget_remote_session(index));
     }
 
     fn forget_translation(&mut self, text: &str) {
@@ -2833,6 +2777,37 @@ impl TanacodeApp {
                     self.context_window_input =
                         window.map(|size| size.to_string()).unwrap_or_default();
                 }
+                Effect::ChannelShown(id) => {
+                    if let Some(channel) = self.core.channel_index(&id) {
+                        self.select_channel(channel);
+                    }
+                }
+                Effect::AgentArchived {
+                    agent: key,
+                    position,
+                    cause,
+                    text,
+                } => {
+                    let icon = match cause {
+                        ArchiveCause::Archive | ArchiveCause::RemoteArchived => Icon::Archive,
+                        ArchiveCause::RemoveFromChannel => Icon::Logout,
+                    };
+                    self.toasts
+                        .undoable(icon, text, UndoAction::ArchivedAgent { key, position });
+                }
+                Effect::BrowserAsked { agent } => {
+                    // 右の枠は、選んでいるセッションのもの。
+                    if self.core.agent_index(&agent) == Some(self.current()) {
+                        self.tab = WorkbenchTab::Browser;
+                    }
+                }
+                Effect::McpConnected { agent, wait } => self.mcp_connected(&agent, wait),
+                Effect::UnservedFile { agent, path } => {
+                    if let Some(index) = self.core.agent_index(&agent) {
+                        self.consider_lsp_recommendation(index, &path);
+                    }
+                }
+                Effect::OpenUrl(url) => self.ctx.open_url(egui::OpenUrl::new_tab(url)),
                 Effect::LanguageChanged => self.language_changed(),
                 Effect::CloseWindow => {
                     self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -2878,37 +2853,11 @@ impl TanacodeApp {
         }
     }
 
-    /// `index` のエージェントをアーカイブします。閉じたエージェントを見ていたら、属するチャンネルへ移ります。
-    fn archive_agent(&mut self, index: usize) {
-        self.leaving_archived(|core| core.archive_agent(index));
-    }
-
-    fn agent_configure(
-        &mut self,
-        index: usize,
-        request: &crate::config_tools::ConfigRequest,
-    ) -> ToolResult {
-        let shown = self.shown_now();
-        self.on_core(|core| core.agent_configure(index, request, &shown))
-    }
-
-    fn agent_manage(&mut self, index: usize, kind: &runtime::ManageKind) -> ToolResult {
-        self.leaving_archived(|core| core.agent_manage(index, kind))
-    }
-
-    /// アーカイブすることのある処理を行い、見ているエージェントを閉じたら、属するチャンネルへ移ります。
-    fn leaving_archived<R>(&mut self, work: impl FnOnce(&mut Core) -> R) -> R {
-        let viewed = match self.view() {
-            View::Agent(index) if !self.core.agents[index].archived => Some(index),
-            _ => None,
-        };
-        let result = self.on_core(work);
-        if let Some(index) = viewed.filter(|&index| self.core.agents[index].archived) {
-            let home = &self.core.agents[index].channel;
-            let channel = self.core.channel_index(home).unwrap_or_default();
-            self.select_channel(channel);
-        }
-        result
+    /// 人の操作でエージェントをアーカイブし、「元に戻す」付きのトーストを出します（確認は出さない）。
+    /// 「チャンネルから外す」も同じ操作で、トーストの文だけを変えます。
+    fn archive_agent_with_undo(&mut self, index: usize, cause: ArchiveCause) {
+        let mut shown = self.shown_now();
+        self.on_core(|core| core.archive_with_undo(index, cause, &mut shown));
     }
 
     fn restore_agent(&mut self, key: &str) -> bool {
@@ -2989,18 +2938,6 @@ impl TanacodeApp {
         self.on_core(|core| core.worktree_cleanup_done(key, outcome));
     }
 
-    fn finish_worktree_prepares(&mut self) {
-        self.on_core(Core::finish_worktree_prepares);
-    }
-
-    fn finish_worktree_cleanups(&mut self) {
-        self.on_core(Core::finish_worktree_cleanups);
-    }
-
-    fn prune_archives_when_due(&mut self, now: f64) {
-        self.on_core(|core| core.prune_archives_when_due(now));
-    }
-
     fn finish_archive_deletes(&mut self) {
         self.on_core(Core::finish_archive_deletes);
     }
@@ -3008,16 +2945,6 @@ impl TanacodeApp {
     fn sync_status(&mut self, now: f64) {
         let shown = self.shown_at(now);
         self.on_core(|core| core.sync_status(&shown));
-    }
-
-    /// 予約の見回り（`secs` は今の時刻。テストは時刻を渡して、開き直したときの遅れを確かめる）。
-    fn schedule_tick_at(&mut self, now: f64, secs: u64) {
-        let shown = self.shown_at(now);
-        self.on_core(|core| core.schedule_tick_at(&shown, secs));
-    }
-
-    fn close_idle_lives(&mut self, secs: u64) {
-        self.on_core(|core| core.close_idle_lives(secs));
     }
 
     /// エージェントが接続を追加した。ユーザーがキーを入れるかログインできるよう、設定の画面でその接続を開いておきます。
@@ -3072,15 +2999,6 @@ impl TanacodeApp {
         change: impl FnOnce(&mut Post) -> (R, bool),
     ) -> Result<Option<R>, PostChangeError> {
         self.on_core(|core| core.change_post(channel, id, change))
-    }
-
-    fn retry_marks(&mut self) {
-        self.on_core(Core::retry_marks);
-    }
-
-    fn sync_read_marks(&mut self) {
-        let viewed = self.viewed_place();
-        self.on_core(|core| core.sync_read_marks(viewed.as_ref()));
     }
 
     fn name_thread(&mut self, index: usize, root: &str, input: &str) -> bool {
@@ -3920,64 +3838,6 @@ impl TanacodeApp {
         self.command(Command::DeleteTemplate { id: id.to_owned() })
     }
 
-    /// 人の操作でエージェントをアーカイブし、「元に戻す」付きのトーストを出します（確認は出さない）。
-    /// 「チャンネルから外す」も同じ操作で、トーストの文だけを変えます。
-    fn archive_agent_with_undo(&mut self, index: usize, cause: ArchiveCause) {
-        let key = self.core.agents[index].key.clone();
-        let home = self.core.agents[index].channel.clone();
-        let position = self
-            .core
-            .channels
-            .iter()
-            .find(|channel| channel.id == home)
-            .and_then(|channel| channel.members.iter().position(|member| member == &key));
-        self.archive_agent(index);
-        let agent = &self.core.agents[index];
-        if agent.archived {
-            let (icon, text) = match cause {
-                ArchiveCause::Archive => (
-                    Icon::Archive,
-                    self.core
-                        .l
-                        .t("archived_agent")
-                        .replace("{name}", &agent.name),
-                ),
-                ArchiveCause::RemoteArchived => (
-                    Icon::Archive,
-                    self.core
-                        .l
-                        .t("remote_archived_agent_toast")
-                        .replace("{name}", &agent.name),
-                ),
-                ArchiveCause::RemoveFromChannel => {
-                    let channel = self
-                        .core
-                        .channels
-                        .iter()
-                        .find(|channel| channel.id == home)
-                        .map(|channel| channel.name.as_str())
-                        .unwrap_or_default();
-                    (
-                        Icon::Logout,
-                        self.core
-                            .l
-                            .t("removed_from_channel")
-                            .replace("{name}", &agent.name)
-                            .replace("{channel}", channel),
-                    )
-                }
-            };
-            // worktree はアーカイブでは消さない（戻せる操作にしておく）。片付けられる場所を 1 行で知らせる。
-            let text = if self.core.archived_worktree(&key).is_some() {
-                format!("{text}\n{}", self.core.l.t("archived_worktree_kept"))
-            } else {
-                text
-            };
-            self.toasts
-                .undoable(icon, text, UndoAction::ArchivedAgent { key, position });
-        }
-    }
-
     /// 人の操作でチャンネルをアーカイブし、「元に戻す」付きのトーストを出します（確認は出さない）。
     fn archive_channel_with_undo(&mut self, index: usize) {
         let id = self.core.channels[index].id.clone();
@@ -4128,42 +3988,6 @@ impl TanacodeApp {
         } else if viewed {
             self.show_channel(0, true);
         }
-    }
-
-    /// Remote Control のセッションが、ほかから終えられた。保存した ID を消し、Claude アプリでアーカイブされたと
-    /// 分かればこちらもアーカイブし（決め: アーカイブは両側でそろえる）、分からなければオフラインにします。
-    fn remote_ended(&mut self, index: usize, end: crate::provider::RemoteEnd) {
-        self.forget_remote_session(index);
-        // 作業中・マスターのエージェントはアーカイブできない。誤りは出さず、下のオフラインの知らせ 1 つにまとめる。
-        let key = self.core.agents[index].key.clone();
-        let archivable = !self.core.agents[index].busy
-            && !self
-                .core
-                .channels
-                .iter()
-                .any(|channel| channel.master == key);
-        if end == crate::provider::RemoteEnd::Archived && archivable {
-            self.archive_agent_with_undo(index, ArchiveCause::RemoteArchived);
-            if self.core.agents[index].archived {
-                self.core.push_remote_note(index, "remote_archived_agent");
-                return;
-            }
-        }
-        // アーカイブか分からない（ほかの端末で終えただけかもしれない）・アーカイブできない（作業中・マスター）ときは、
-        // オフラインにする（次の依頼で起こして、新しいセッションへつなぐ）。
-        crate::provider::close_live(
-            &self.core.agents[index].live,
-            crate::provider::CloseCause::RemoteEnded,
-        );
-        // オフラインにしたら、MCP のサーバーも止める（CLI と同じく、次の依頼でまたつなぐ）。
-        self.core.agents[index].stop_mcp();
-        self.core.push_remote_note(index, "remote_ended_offline");
-        let text = self
-            .core
-            .l
-            .t("remote_ended_offline_toast")
-            .replace("{name}", &self.core.agents[index].name);
-        self.toasts.info(text);
     }
 
     /// 投稿の行で選んだ操作（スレッドを開く以外）を行います。
@@ -6525,9 +6349,11 @@ impl TanacodeApp {
     /// ユーザーがいま見ているチャンネルと、開いているスレッド。ほかのアプリを使っている間と、チャンネル以外を
     /// 出している間は `None`。コアが既読と通知を決めるのに使うので、控えずに毎回ここで作ります。
     fn viewed_place(&self) -> Option<ViewedPlace> {
-        if !self.core.viewing.focused {
-            return None;
-        }
+        self.shown_place().filter(|_| self.core.viewing.focused)
+    }
+
+    /// 中央に出しているチャンネルとスレッド（フォーカスに関わらない）。
+    fn shown_place(&self) -> Option<ViewedPlace> {
         let View::Channel(index) = self.view() else {
             return None;
         };
@@ -6535,30 +6361,6 @@ impl TanacodeApp {
             channel: self.core.channels.get(index)?.id.clone(),
             thread: self.open_thread.clone(),
         })
-    }
-
-    /// ウィンドウのフォーカスが変わったことを反映します。戻ったときに開いている場所の、投稿の知らせは役目が終わる。
-    fn focus_changed(&mut self, focused: bool) {
-        let back = focused && !self.core.viewing.focused;
-        self.core.viewing.focused = focused;
-        if !back {
-            return;
-        }
-        let mut notices = std::mem::take(&mut self.core.notices);
-        notices.retain(|notice| {
-            use crate::notice::NotificationKind as Kind;
-            let about_post = match notice.kind {
-                Kind::Mention | Kind::Await => true,
-                Kind::ScheduleMissed | Kind::Reminder => false,
-            };
-            let place = self
-                .core
-                .channels
-                .iter()
-                .position(|c| c.id == notice.channel);
-            !(about_post && place.is_some_and(|at| self.viewing_place(at, notice.root.as_deref())))
-        });
-        self.core.notices = notices;
     }
 
     /// 記録のカードを描きます（`conversation::master_log_card`）。
@@ -7524,12 +7326,13 @@ impl TanacodeApp {
 
     /// MCP のつなぎが終わった。つながるのを待っていた `/mcp__…` があり、入力欄がそのままなら、送り直します（今度は
     /// つないだサーバーの prompts で引数を当てる。無い・必須が足りないときは、送る前に知らせて入力欄に残す）。
-    fn mcp_connected(&mut self, index: usize, now: f64) {
-        let agent = &mut self.core.agents[index];
-        agent.mcp_connecting = false;
-        // 待つ間にサーバーを止めていれば（オフライン・アーカイブ）、番号が無いので送り直さない。
-        let wait = agent.connect_wait.take();
-        let view = self.agent_views.of_mut(&agent.key);
+    /// 接続を待つ間にサーバーを止めていれば（オフライン・アーカイブ）、`wait` が無いので送り直しません。
+    fn mcp_connected(&mut self, agent: &str, wait: Option<u64>) {
+        let Some(index) = self.core.agent_index(agent) else {
+            return;
+        };
+        let now = self.screen_now();
+        let view = self.agent_views.of_mut(agent);
         let Some((_, waiting)) = view
             .waiting_prompt
             .take()
@@ -7601,28 +7404,10 @@ impl TanacodeApp {
 
     /// たまっている出来事を反映します。`now` は画面の時刻（秒）。
     pub(crate) fn handle_events(&mut self, now: f64) {
-        // 受け箱を始める前に、前に用意の途中で止まった worktree を用意中に入れる（半端な node_modules で動き出さない。
-        // tanacode と同じ順）。
-        self.core.resume_interrupted_prepares();
-        self.core.drop_closed_elicitations();
-        self.sync_status(now);
-        // 手が空いたエージェントに、引き取りを待っているスマホ・claude.ai からの依頼があれば、答えの配達・受け箱より先に
-        // 引き取る（CLI はもうそのターンを進めていて、そのツールの呼び出しは引き取るまで待っている）。
-        self.adopt_waiting_remote(now);
-        self.deliver_answers(now);
-        self.sync_browser_asks();
+        // 画面側の物を先に受け取り、残りはコアが順に進める（`Core::receive`）。
         self.sync_remote_notices();
-        if std::mem::take(&mut self.core.resume_inbox) {
-            self.resume_inboxes(now);
-        }
-        self.start_idle_inboxes(now);
-        self.core.sync_steering();
-        self.retry_marks();
         self.refresh_pr_link(now);
-        self.finish_worktree_prepares();
         self.finish_imports();
-        self.finish_worktree_cleanups();
-        self.finish_archive_deletes();
         self.finish_window_jobs();
         self.refresh_system_stats();
         while let Ok(target) = self.notice_clicks.1.try_recv() {
@@ -7637,66 +7422,13 @@ impl TanacodeApp {
             }
             self.focus_window = true;
         }
-        while let Ok(event) = self.core.rx.try_recv() {
-            match event {
-                UiEvent::Models(id, models) => {
-                    self.core.models_pending.remove(&id);
-                    // 既定の接続の一覧が届き、既定のモデルが無ければ、その先頭にする。
-                    if self
-                        .core
-                        .default_connection()
-                        .is_some_and(|profile| profile.id == id)
-                        && !models.contains(&self.core.model)
-                    {
-                        self.core.model = models.first().cloned().unwrap_or_default();
-                        self.persist();
-                    }
-                    self.core.models_known.insert(id.clone(), models.clone());
-                    self.core.models_by_connection.insert(id, Ok(models));
-                }
-                UiEvent::ModelsFailed(id, message) => {
-                    self.core.models_pending.remove(&id);
-                    self.core.models_by_connection.insert(id, Err(message));
-                }
-                UiEvent::ModelsAsleep(id) => {
-                    self.core.models_pending.remove(&id);
-                    // 止まっている間は、前に読めた一覧をそのまま使う。
-                    let models = self.core.models_known.get(&id).cloned();
-                    if models.is_none() {
-                        self.core.servers_asleep.insert(id.clone());
-                    }
-                    let models = models.ok_or_else(|| self.core.l.t("server_asleep"));
-                    self.core.models_by_connection.insert(id, models);
-                }
-                UiEvent::CliStatus(id, status) => {
-                    if self
-                        .core
-                        .connection_profile(&id)
-                        .is_some_and(|profile| profile.kind == ProviderKind::Claude)
-                    {
-                        self.core.claude_version.learn(&status);
-                    }
-                    self.core.cli_status.insert(id, status);
-                }
-                UiEvent::ClaudeVersion(ticket, version) => {
-                    self.core.claude_version.finish(ticket, version);
-                }
-                UiEvent::OpenUrl(url) => self.ctx.open_url(egui::OpenUrl::new_tab(url)),
-                _ => {}
-            }
-        }
-        let mut files_changed = false;
-        for index in 0..self.core.agents.len() {
-            files_changed |= self.apply_agent_events(index, now, false);
-        }
+        let mut shown = self.shown_at(now);
+        let files_changed = self.on_core(|core| core.receive(&mut shown));
         if files_changed {
             self.explorer.refresh();
             self.editor.reload();
             self.post_files.get_mut().refresh();
         }
-        // 出来事（ログイン・キーのカード、ターンの終わり）を受けたあとで、待っていたエージェントを起こす
-        // （受け箱から始めた依頼のほうが先。動いていれば、次のターンの終わりに起こす）。
-        self.sync_mcp_waits(now);
         // 読めなかったプラグイン・言語サーバーを、今のエージェントの作業フォルダが変わったら確かめ直し（右下の知らせ）、
         // プラグインを入れる仕事と、言語サーバーのおすすめの答えを受ける。
         self.ensure_plugin_check();
@@ -7742,42 +7474,8 @@ impl TanacodeApp {
     /// 1 人のエージェントに届いた出来事を、届いた順に反映します（ファイルが変わったら真）。`retry_now` なら、読み直しの時刻を
     /// 待たずに会話を読みます（閉じる前の `save_all`）。
     fn apply_agent_events(&mut self, index: usize, now: f64, retry_now: bool) -> bool {
-        let events = self.on_core(|core| core.take_events(index, now, retry_now));
-        if events.is_empty() {
-            return false;
-        }
         let mut shown = self.shown_at(now);
-        let mut files_changed = false;
-        for event in events {
-            let applied = self.on_core(|core| core.apply_event(index, event, &shown));
-            files_changed |= applied.files_changed;
-            if let Some(handed) = applied.handed {
-                self.finish_handed(index, handed, now);
-                // 表示中の場所などが変わったかもしれない。
-                shown = self.shown_at(now);
-            }
-        }
-        files_changed
-    }
-
-    /// コアだけでは終わらない出来事を進めます。ツールへの返事は、画面側の後始末が済んでから送ります。
-    fn finish_handed(&mut self, index: usize, handed: Handed, now: f64) {
-        match handed {
-            Handed::Answer { answer, result } => {
-                let _ = answer.send(result);
-            }
-            Handed::Manage(request) => {
-                let result = self.agent_manage(index, &request.kind);
-                let _ = request.answer.send(result);
-            }
-            Handed::Configure(request) => {
-                let result = self.agent_configure(index, &request);
-                let _ = request.answer.send(result);
-            }
-            Handed::McpConnected => self.mcp_connected(index, now),
-            Handed::RemoteEnded(end) => self.remote_ended(index, end),
-            Handed::UnservedFile(path) => self.consider_lsp_recommendation(index, &path),
-        }
+        self.on_core(|core| core.apply_agent_events(index, &mut shown, retry_now))
     }
 
     // ---- 描画 ----
@@ -11859,11 +11557,6 @@ impl TanacodeApp {
             }
             Err(_) => self.notify_error(self.core.l.t("schedule_past")),
         }
-    }
-
-    /// 予約の時刻を見回り、時刻になったものを手の空いたエージェントに送ります（1 秒に 1 回）。
-    fn schedule_tick(&mut self, now: f64) {
-        self.schedule_tick_at(now, store::now_secs());
     }
 
     /// 予約の一覧の控え（予約の版が変わったときだけ、変わった行を読み直す。変わり目の記録が届かないときは全部）。
@@ -22967,10 +22660,9 @@ impl TanacodeApp {
         let now = self.core.clock.advance(frame);
         // 見えなくなったことは、届いた物を通知や既読に反映する前に伝える。戻ったことは下の `focus_changed` で伝える。
         if !focused {
-            self.focus_changed(false);
+            self.core.viewing.focused = false;
         }
         self.handle_events(now);
-        self.release_conversations(now);
         self.settle_attachments();
         self.refresh_usage_files(now);
         // エディタの mermaid の図のページを、エディタやプレビューを出していない間も進める（描き終えたページを閉じ、
@@ -22989,8 +22681,8 @@ impl TanacodeApp {
         if focused && !self.core.viewing.focused {
             self.post_files.get_mut().refresh();
         }
-        self.focus_changed(focused);
-        self.sync_read_marks();
+        let (place, open) = (self.shown_place(), self.open_conversations());
+        self.on_core(|core| core.settle(now, focused, place, &open));
         self.sync_drafts_at(Some(now));
         // 入力欄に出している場所が決まったあとに反映する（別の場所の欄に入れない）。
         self.settle_picker();
@@ -23043,21 +22735,17 @@ impl TanacodeApp {
             self.post_files.get_mut().refresh();
         }
         self.post_files.get_mut().poll(ctx, home_dir);
-        self.core.recheck_claude_version(now);
-        self.prune_archives_when_due(now);
-        // 最初のチャンネルを作るまでは、エージェントも予約も無い。
-        if self.core.channels.is_empty() {
-            return;
+        if !self.core.channels.is_empty() {
+            // エクスプローラーとエディタは、見ているチャンネルかセッションのフォルダを見る（`workbench_folder`）。
+            let workspace = self.workbench_folder();
+            if self.explorer.set_root(workspace.as_deref()) {
+                self.editor.switch_root(workspace.as_deref());
+            }
+            self.walkthrough_sync();
         }
-        // エクスプローラーとエディタは、見ているチャンネルかセッションのフォルダを見る（`workbench_folder`）。
-        let workspace = self.workbench_folder();
-        if self.explorer.set_root(workspace.as_deref()) {
-            self.editor.switch_root(workspace.as_deref());
-        }
-        self.walkthrough_sync();
-        self.schedule_tick(now);
-        self.close_idle_lives(store::now_secs());
-        if self.core.update_wait.is_some() {
+        let shown = self.shown_at(now);
+        self.on_core(|core| core.tick(&shown, store::now_secs()));
+        if !self.core.channels.is_empty() && self.core.update_wait.is_some() {
             self.update_wait_tick(ctx, now);
         }
     }
@@ -27261,6 +26949,100 @@ fn localized_text(l: &L10n, reason: &dyn crate::mcp_auth::Localized) -> String {
 /// テストがコアの処理を直接呼ぶための、今の画面の様子を添えて知らせまで行う関数。
 #[cfg(test)]
 impl TanacodeApp {
+    /// 予約の時刻を見回り、時刻になったものを手の空いたエージェントに送ります（1 秒に 1 回）。
+    fn schedule_tick(&mut self, now: f64) {
+        self.schedule_tick_at(now, store::now_secs());
+    }
+
+    fn sync_read_marks(&mut self) {
+        let viewed = self.viewed_place();
+        self.on_core(|core| core.sync_read_marks(viewed.as_ref()));
+    }
+
+    fn retry_marks(&mut self) {
+        self.on_core(Core::retry_marks);
+    }
+
+    fn close_idle_lives(&mut self, secs: u64) {
+        self.on_core(|core| core.close_idle_lives(secs));
+    }
+
+    /// 予約の見回り（`secs` は今の時刻。テストは時刻を渡して、開き直したときの遅れを確かめる）。
+    fn schedule_tick_at(&mut self, now: f64, secs: u64) {
+        let shown = self.shown_at(now);
+        self.on_core(|core| core.schedule_tick_at(&shown, secs));
+    }
+
+    fn prune_archives_when_due(&mut self, now: f64) {
+        self.on_core(|core| core.prune_archives_when_due(now));
+    }
+
+    fn finish_worktree_cleanups(&mut self) {
+        self.on_core(Core::finish_worktree_cleanups);
+    }
+
+    fn finish_worktree_prepares(&mut self) {
+        self.on_core(Core::finish_worktree_prepares);
+    }
+
+    fn agent_manage(&mut self, index: usize, kind: &runtime::ManageKind) -> tools::ToolResult {
+        let mut shown = self.shown_now();
+        self.on_core(|core| core.agent_manage(index, kind, &mut shown))
+    }
+
+    fn agent_configure(
+        &mut self,
+        index: usize,
+        request: &crate::config_tools::ConfigRequest,
+    ) -> tools::ToolResult {
+        let shown = self.shown_now();
+        self.on_core(|core| core.agent_configure(index, request, &shown))
+    }
+
+    /// `index` のエージェントをアーカイブします。閉じたエージェントを見ていたら、属するチャンネルへ移ります。
+    fn archive_agent(&mut self, index: usize) {
+        let mut shown = self.shown_now();
+        self.on_core(|core| core.archive_agent(index, &mut shown));
+    }
+
+    fn adopt_waiting_remote(&mut self, now: f64) {
+        let shown = self.shown_at(now);
+        self.on_core(|core| core.adopt_waiting_remote(&shown));
+    }
+
+    fn resume_inboxes(&mut self, now: f64) {
+        let shown = self.shown_at(now);
+        self.on_core(|core| core.resume_inboxes(&shown));
+    }
+
+    fn start_idle_inboxes(&mut self, now: f64) {
+        let shown = self.shown_at(now);
+        self.on_core(|core| core.start_idle_inboxes(&shown));
+    }
+
+    fn release_conversations(&mut self, now: f64) {
+        let open = self.open_conversations();
+        if let Some(wait) = self.on_core(|core| core.release_conversations(now, &open)) {
+            self.ctx.request_repaint_after(wait);
+        }
+    }
+
+    /// エージェントの MCP の接続が終わった出来事だけを反映します。
+    fn finish_mcp_connect(&mut self, index: usize, now: f64) {
+        let mut shown = self.shown_at(now);
+        self.on_core(|core| core.apply_event(index, UiEvent::McpConnected, &mut shown));
+    }
+
+    fn focus_changed(&mut self, focused: bool) {
+        let place = self.shown_place().filter(|_| focused);
+        self.on_core(|core| core.focus_changed(focused, place.as_ref()));
+    }
+
+    fn sync_browser_asks(&mut self) {
+        let shown = self.shown_now();
+        self.on_core(|core| core.sync_browser_asks(&shown));
+    }
+
     fn restart_app(&mut self, update: bool) -> crate::core::RestartReply {
         let now = self.screen_now();
         self.on_core(|core| core.restart_app(update, now))
@@ -27368,7 +27150,7 @@ impl TanacodeApp {
         text: String,
         images: Vec<crate::attachment::Image>,
         now: f64,
-    ) -> ToolResult {
+    ) -> tools::ToolResult {
         let shown = self.shown_at(now);
         self.on_core(|core| core.agent_post(index, channel, thread, text, images, &shown))
     }
@@ -27381,7 +27163,7 @@ impl TanacodeApp {
         text: String,
         attached: impl Into<AgentAttached>,
         now: f64,
-    ) -> ToolResult {
+    ) -> tools::ToolResult {
         let shown = self.shown_at(now);
         self.on_core(|core| core.agent_post_quoting(index, channel, place, text, attached, &shown))
     }
@@ -27391,12 +27173,16 @@ impl TanacodeApp {
         index: usize,
         request: &runtime::ReactRequest,
         now: f64,
-    ) -> ToolResult {
+    ) -> tools::ToolResult {
         let shown = self.shown_at(now);
         self.on_core(|core| core.agent_react(index, request, &shown))
     }
 
-    fn agent_change(&mut self, index: usize, request: &runtime::ChangeRequest) -> ToolResult {
+    fn agent_change(
+        &mut self,
+        index: usize,
+        request: &runtime::ChangeRequest,
+    ) -> tools::ToolResult {
         self.on_core(|core| core.agent_change(index, request))
     }
 
@@ -37027,7 +36813,7 @@ mod tests {
                 app.agent_mut().stop_mcp();
             }
             app.last_error.clear();
-            app.mcp_connected(0, 2.0);
+            app.finish_mcp_connect(0, 2.0);
             // 止めていなければ送り直し、つないでも無いと知らせる。
             assert_eq!(app.last_error.is_empty(), stopped, "{}", app.last_error);
             assert!(!app.agent().busy);
@@ -37151,7 +36937,7 @@ mod tests {
         app.agent_mut().mcp_connecting = true;
         // つながる前に、ほかのエージェントに移った。
         app.select_agent(1);
-        app.mcp_connected(0, 1.0);
+        app.finish_mcp_connect(0, 1.0);
         assert!(!app.core.agents[0].busy);
         assert!(!app.core.agents[0].mcp_connecting);
         assert_eq!(app.agent_view_mut(0).input, "/mcp__github__pr_review 1");
@@ -37373,7 +37159,7 @@ mod tests {
         assert_eq!(app.shown_view().input, "/mcp__github__pr_review");
         // つながった（そのサーバーに prompt があった）。必須の引数が足りないので、送る前に知らせて入力欄に残す。
         connect_review_prompt(&mut app);
-        app.mcp_connected(0, 2.0);
+        app.finish_mcp_connect(0, 2.0);
         assert!(!app.agent().busy);
         assert!(!app.agent().mcp_connecting);
         assert_eq!(app.shown_view().input, "/mcp__github__pr_review");
@@ -37382,7 +37168,7 @@ mod tests {
         app.shown_view_mut().input = "/mcp__github__nothing".to_owned();
         app.send(3.0);
         assert!(app.shown_view().waiting_prompt.is_some());
-        app.mcp_connected(0, 4.0);
+        app.finish_mcp_connect(0, 4.0);
         assert!(!app.agent().busy);
         assert!(app.shown_view().waiting_prompt.is_none());
         assert!(!app.agent().mcp_connecting);
@@ -51069,7 +50855,7 @@ mod tests {
         app: &mut TanacodeApp,
         agent: usize,
         kind: runtime::ReadKind,
-    ) -> ToolResult {
+    ) -> tools::ToolResult {
         let (answer, mut answered) = tokio::sync::oneshot::channel();
         app.core.agents[agent]
             .tx

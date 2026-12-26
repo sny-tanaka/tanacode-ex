@@ -11,7 +11,6 @@
 
 use super::*;
 pub(super) use crate::core::{of_delivery, place, quotable};
-use crate::handover::Quoted;
 use crate::part::Fit;
 use crate::store::EntryMarks;
 
@@ -369,12 +368,4 @@ impl TanacodeApp {
             self.quotes.entry(key).or_insert(quote);
         }
     }
-}
-
-/// 依頼の文の頭に入れる、会話の行の引用（ID だけの形）。
-pub(super) fn closed(quote: Option<&PostQuote>) -> Vec<Quoted> {
-    quote
-        .map(|quote| Quoted::entry(quote.post.clone(), 0).of_part(quote.part))
-        .into_iter()
-        .collect()
 }

@@ -28,6 +28,7 @@ mod settings;
 mod start;
 mod steering;
 mod texts;
+mod timers;
 mod viewing;
 mod window;
 mod worktrees;
@@ -78,8 +79,13 @@ pub(crate) use start::{PLAN_MODE_REMOVED_NOTE, SetupBlock, with_plan_mode_note};
 #[cfg(test)]
 pub(crate) use texts::utc_parts;
 pub(crate) use texts::{
-    MAX_QUOTE_CHARS, first_line, inline_images, last_reply, local_parts, permission_plain,
-    permission_summary, permission_title_key, place, post_clock, quotable,
+    MAX_QUOTE_CHARS, closed_quote, first_line, inline_images, last_reply, local_parts,
+    permission_plain, permission_summary, permission_title_key, place, post_clock, quotable,
+};
+pub(crate) use timers::background_news_text;
+#[cfg(test)]
+pub(crate) use timers::{
+    IdleFacts, IdleStep, WALL_CLOCK_CHECK, fit_notice, idle_deadline, idle_step,
 };
 pub(crate) use viewing::{OpenConversations, Shown, ViewedPlace, Viewing};
 pub(crate) use window::{KeptPosts, WantError, Widening, head_hidden};
@@ -111,7 +117,7 @@ use std::{
         Arc, Mutex,
         mpsc::{self, Receiver, Sender},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 /// Mac の画面とスマホのどちらからでも頼める操作。
@@ -392,7 +398,7 @@ pub(crate) struct Core {
     pub tx: crate::runtime::UiSender,
     pub rx: Receiver<crate::runtime::UiEvent>,
     pub cli_status: HashMap<String, crate::provider::CliStatus>,
-    /// Claude Code CLI のバージョンの覚えと確かめ直し（版の印の正本。接続を読み直している間も前の版を残す）。
+    /// Claude Code CLI のバージョンの覚えと確かめ直し（バージョンの印の正本。接続を読み直している間も以前のバージョンを残す）。
     pub claude_version: crate::claude_version::Watch,
     /// 接続ごと（接続の ID）のモデルの一覧と、読めなかった訳。
     pub models_by_connection: HashMap<String, Result<Vec<String>, String>>,
@@ -411,6 +417,8 @@ pub(crate) struct Core {
     pub wait_after: crate::update_wait::AfterWait,
     /// 画面がまだ受け取っていない依頼。
     effects: Vec<Effect>,
+    /// 次に進める時刻までの、いちばん短い待ち時間。画面が取り出して描き直しを頼む（`wake_after`）。
+    wait: Option<Duration>,
 }
 
 /// 専用のスレッドへ移せること（段階 6）を、コンパイル時に確かめます。
@@ -559,6 +567,7 @@ impl Core {
             update_relaunch: false,
             wait_after: crate::update_wait::AfterWait::Relaunch,
             effects: Vec::new(),
+            wait: None,
         }
     }
 
@@ -578,6 +587,16 @@ impl Core {
                 Ok(())
             }
         }
+    }
+
+    /// `wait` 後にもう一度進めるよう頼みます。
+    fn wake_after(&mut self, wait: Duration) {
+        self.wait = Some(self.wait.map_or(wait, |sooner| sooner.min(wait)));
+    }
+
+    /// 次に進めるまでの待ち時間を取り出します。
+    pub(crate) fn take_wait(&mut self) -> Option<Duration> {
+        self.wait.take()
     }
 
     /// たまっている依頼を、頼んだ順に取り出します。

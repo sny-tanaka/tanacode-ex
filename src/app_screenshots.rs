@@ -2163,6 +2163,7 @@ fn screenshots() {
             .background
             .finish_for_test(&test, JobState::Exited(Some(0)));
         let wake = app
+            .core
             .background_wake(reviewer)
             .expect("終わった知らせが予約に入っている");
         let agent = &mut app.core.agents[reviewer];

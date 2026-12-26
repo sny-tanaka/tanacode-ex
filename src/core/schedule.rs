@@ -163,8 +163,9 @@ impl Core {
     }
 
     /// エージェントが新しく予約した起こしに、そのときのきっかけの投稿を覚えます（予約が変わったときだけ見る）。
-    /// 控えを見るので、呼ぶ側が先に `refresh_schedule_cache` を呼びます。`running` は、エージェントのいまの作業。
+    /// 控えを見るので、先に読み直します。
     pub(crate) fn note_wakeup_origins(&mut self) {
+        self.refresh_schedule_cache();
         let revision = self.schedule_cache.0;
         if revision == self.wakeup_revision {
             return;

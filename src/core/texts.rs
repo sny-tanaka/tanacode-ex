@@ -538,3 +538,13 @@ pub(crate) fn last_reply(items: &[ChatItem]) -> (String, Vec<crate::attachment::
     images.truncate(crate::post_image::MAX_IMAGES);
     (texts.join("\n\n"), images)
 }
+
+/// 依頼の文の頭に入れる、会話の行の引用（ID だけの形）。
+pub(crate) fn closed_quote(
+    quote: Option<&crate::channel::PostQuote>,
+) -> Vec<crate::handover::Quoted> {
+    quote
+        .map(|quote| crate::handover::Quoted::entry(quote.post.clone(), 0).of_part(quote.part))
+        .into_iter()
+        .collect()
+}

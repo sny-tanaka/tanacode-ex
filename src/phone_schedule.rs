@@ -225,7 +225,8 @@ impl TanacodeApp {
             .1
             .iter()
             .filter(|post| {
-                &post.channel == channel && self.scheduled_post_root(index, post).as_deref() == root
+                &post.channel == channel
+                    && self.core.scheduled_post_root(index, post).as_deref() == root
             })
             .map(|post| {
                 json!({

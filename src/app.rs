@@ -888,7 +888,7 @@ struct AgentView {
     question: CardDraft<Vec<question::Draft>>,
     /// MCP サーバーの質問への入力。
     elicitation: CardDraft<ElicitationDraft>,
-    /// 「キーを入れてください」のカードの入力（カードの番号ごと）。カードが無くなったら消す（`drop_stale_secrets`）。
+    /// 「キーを入れてください」のカードの入力（カードの番号ごと）。
     secrets: HashMap<u64, SecretDraft>,
     /// 候補に無い `/mcp__…` を送ろうとして、つながるのを待っている入力欄の文（`Agent::connect_wait` の番号と組で。
     /// つながったら、そのままなら送り直す）。
@@ -922,7 +922,8 @@ impl AgentView {
     }
 }
 
-/// カードの書きかけ。別のカード（番号が違う）に替わったら、前の書きかけは使いません。
+/// カードの書きかけ。別のカード（番号が違う）に替わったら前の書きかけは使わず、カードが無くなったら消します
+/// （`drop_stale_drafts`）。
 struct CardDraft<T>(Option<(u64, T)>);
 
 impl<T> Default for CardDraft<T> {
@@ -938,6 +939,11 @@ impl<T> CardDraft<T> {
             Some(held) if held.0 == card => &mut self.0.insert(held).1,
             _ => &mut self.0.insert((card, new())).1,
         }
+    }
+
+    /// 出ているカード（`None` なら無い）の物でなければ消します。
+    fn keep(&mut self, card: Option<u64>) {
+        self.0.take_if(|held| Some(held.0) != card);
     }
 }
 
@@ -15261,18 +15267,30 @@ impl TanacodeApp {
         // プラグインを入れる仕事と、言語サーバーのおすすめの答えを受ける。
         self.ensure_plugin_check();
         self.poll_plugin_jobs();
-        self.drop_stale_secrets();
+        self.drop_stale_drafts();
         // スマホの画面の頼みを受け、出来事を反映したあとの様子を出す
         self.sync_remote_app(now);
     }
 
-    /// 無くなったキーのカードの、入力中の値を消します（描いていないエージェントの物も、メモリに残さない）。
-    fn drop_stale_secrets(&mut self) {
+    /// 無くなったカードの書きかけを消します（描いていないエージェントの物も、メモリに残さない）。
+    fn drop_stale_drafts(&mut self) {
         for (key, view) in &mut self.agent_views.held {
-            if view.secrets.is_empty() {
-                continue;
-            }
             let agent = self.agents.iter().find(|agent| agent.key == *key);
+            view.deny_reason.keep(
+                agent
+                    .and_then(|agent| agent.pending_permission.as_ref())
+                    .map(|card| card.number),
+            );
+            view.question.keep(
+                agent
+                    .and_then(|agent| agent.pending_question.as_ref())
+                    .map(|card| card.number),
+            );
+            view.elicitation.keep(
+                agent
+                    .and_then(|agent| agent.pending_elicitation.as_ref())
+                    .map(|card| card.number),
+            );
             let cards = agent.map_or(&[][..], |agent| &agent.secret_cards);
             view.secrets
                 .retain(|number, _| cards.iter().any(|card| card.number == *number));
@@ -46112,6 +46130,62 @@ mod tests {
         agent.cancel = None;
         agent.answer_permission(second, PermissionAnswer::Allow);
         assert_eq!(agent.answered.len(), 1);
+    }
+
+    #[test]
+    fn 無くなったカードの書きかけは_次のカードを待たずに消す() {
+        let dir = workspace();
+        let mut app = empty_app(false, dir.path());
+        app.agent().tx.send(permission_event("git push")).unwrap();
+        app.agent()
+            .tx
+            .send(UiEvent::Question(question::QuestionRequest {
+                master_note: None,
+                agent: "a".to_owned(),
+                questions: Vec::new(),
+                answer: oneshot::channel().0,
+            }))
+            .unwrap();
+        let _answered = elicit(
+            &mut app,
+            serde_json::json!({ "mode": "url", "message": "Sign in", "url": "https://example.com" }),
+        );
+        let (permission, question, form) = {
+            let agent = app.agent();
+            (
+                agent.pending_permission.as_ref().unwrap().number,
+                agent.pending_question.as_ref().unwrap().number,
+                agent.pending_elicitation.as_ref().unwrap().number,
+            )
+        };
+        let key = app.agent().key.clone();
+        let view = app.agent_views.of_mut(&key);
+        view.deny_reason.of(permission, String::new).push('x');
+        view.question.of(question, Vec::new);
+        view.elicitation.of(form, || ElicitationDraft {
+            inputs: Vec::new(),
+            problems: Vec::new(),
+        });
+        let held = |app: &TanacodeApp| {
+            let view = app.agent_views.of(&key);
+            [
+                view.deny_reason.0.is_some(),
+                view.question.0.is_some(),
+                view.elicitation.0.is_some(),
+            ]
+        };
+        // カードが出ている間は残す。
+        app.handle_events(0.0);
+        assert_eq!(held(&app), [true; 3]);
+        // 会話を開いていなくても、答えた次の処理で消える。
+        app.select_channel(0);
+        app.agent_mut().pending_permission = None;
+        app.handle_events(0.0);
+        assert_eq!(held(&app), [false, true, true]);
+        app.agent_mut().pending_question = None;
+        app.agent_mut().pending_elicitation = None;
+        app.handle_events(0.0);
+        assert_eq!(held(&app), [false; 3]);
     }
 
     #[test]

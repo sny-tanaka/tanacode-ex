@@ -61,7 +61,7 @@ cef = { version = "=158.1.1", default-features = false, features = ["sandbox"] }
 dispatch2 = "0.3"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSResponder", "NSView", "NSApplication", "NSEvent", "NSWindow", "NSPasteboard", "NSPasteboardItem"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSGeometry", "NSArray", "NSString", "NSURL"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSGeometry", "NSArray", "NSString", "NSURL", "NSProcessInfo"] }
 raw-window-handle = "0.6"
 
 # CEF の子プロセス（GPU・描画など）。.app の Frameworks に「tanacode-ex Helper*.app」として置きます。

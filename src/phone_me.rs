@@ -1,4 +1,4 @@
-//! スマホの「自分」の画面: ステータス・名前とアイコン・利用枠・自作のスタンプ。
+//! スマホの「自分」の画面（ステータス・名前とアイコン・自作のスタンプ）と「残高」の画面（利用枠）。
 //!
 //! - 返事を待つ依頼（`remote_app::MeRequest`）です。変える道と検証は、Mac の左下のメニューとプロフィールの画面と同じ物を使います。
 //! - 画像はスマホで小さくした物が届き、Mac の取り込み（`avatar::import_bytes`。正方形に切り抜いて PNG で置く）を通します。
@@ -14,6 +14,15 @@ fn refused(field: &str, reason: String) -> Value {
     json!({ "state": "refused", "field": field, "reason": reason })
 }
 
+/// 利用枠の段階の、スマホの画面での名前（`app.css` の `.usage-cell` のクラス）。
+fn level_id(level: status_ui::GaugeLevel) -> &'static str {
+    match level {
+        status_ui::GaugeLevel::Normal => "normal",
+        status_ui::GaugeLevel::Near => "near",
+        status_ui::GaugeLevel::Full => "full",
+    }
+}
+
 /// 届いた画像を `dir` に取り込みます。
 fn import_image(data: &str, dir: &Path) -> Result<String, String> {
     let bytes = base64::engine::general_purpose::STANDARD
@@ -27,6 +36,7 @@ impl TanacodeApp {
         let done = json!({ "state": "done" });
         let value = match &request.deed {
             MeDeed::Open => self.me_for_phone(),
+            MeDeed::Usage => self.usages_for_phone(),
             MeDeed::Rename { name } => match self.check_user_name(name) {
                 Ok(_) => {
                     self.rename_user(name);
@@ -120,7 +130,6 @@ impl TanacodeApp {
     }
 
     fn me_for_phone(&self) -> Value {
-        let now = store::now_secs();
         let status = self.presence.status();
         let statuses: Vec<Value> = [UserStatus::Active, UserStatus::Busy, UserStatus::Away]
             .into_iter()
@@ -138,11 +147,6 @@ impl TanacodeApp {
                 json!({ "id": icon.id(), "face": avatar::data_url(&icon, index, None) })
             })
             .collect();
-        let usage: Vec<Value> = self
-            .usage_accounts()
-            .iter()
-            .map(|account| self.usage_for_phone(account, now))
-            .collect();
         let stamps: Vec<Value> = (self.settings.stamps.iter())
             .filter(|stamp| !self.stamp_pending_removal(&stamp.name))
             .map(|stamp| json!({ "name": stamp.name, "meaning": stamp.meaning }))
@@ -156,9 +160,19 @@ impl TanacodeApp {
             "status": status.id(),
             "until": self.presence.until(),
             "statuses": statuses,
-            "usage": usage,
             "stamps": stamps,
         })
+    }
+
+    /// 「残高」の画面の中身。
+    fn usages_for_phone(&self) -> Value {
+        let now = store::now_secs();
+        let accounts: Vec<Value> = self
+            .usage_accounts()
+            .iter()
+            .map(|account| self.usage_for_phone(account, now))
+            .collect();
+        json!({ "state": "ready", "accounts": accounts })
     }
 
     /// 利用枠のある接続 1 つ。
@@ -171,10 +185,14 @@ impl TanacodeApp {
             .iter()
             .flat_map(|limits| &limits.limits)
             .map(|limit| {
+                let percent = limit.percent_at(now);
                 json!({
                     "name": usage_label(&self.l, &limit.window),
-                    "percent": limit.percent_at(now).round(),
+                    "short": usage_short_label(&self.l, &limit.window),
+                    "percent": percent.round(),
+                    "level": level_id(usage_level(percent)),
                     "reset": usage_reset_text(&self.l, limit, now),
+                    "time": usage_cards::ring_time(&self.l, limit, now),
                 })
             })
             .collect();
@@ -195,5 +213,19 @@ impl TanacodeApp {
             },
         );
         json!({ "name": account.name, "limits": rows, "note": note })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 残高の輪の段階は_80_と_100_で変わる() {
+        let level = |percent| level_id(usage_level(percent));
+        assert_eq!(
+            [0.0, 79.9, 80.0, 99.9, 100.0].map(level),
+            ["normal", "normal", "near", "near", "full"]
+        );
     }
 }

@@ -797,8 +797,22 @@ body.app.typing .composer { padding-bottom: max(8px, env(safe-area-inset-bottom)
 .def-form > .me-tools { margin: 0 0 16px; }
 .usage-card { margin: 0 0 12px; padding: 12px; }
 .usage-name { margin-bottom: 8px; color: var(--text-heading); font-size: 15px; font-weight: 600; }
-.usage-row { margin-bottom: 12px; }
-.usage-head { display: flex; justify-content: space-between; gap: 8px; margin-bottom: 4px; font-size: 13px; font-variant-numeric: tabular-nums; }
+.usage-lead { font-size: 13px; }
+.usage-card > .usage-name, .usage-card > .usage-note { text-align: center; }
+/* 残高の輪。大きさと色は Mac の左下（status_ui.rs の paint_gauge_ring）と同じ */
+.usage-rings { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px 4px; margin-bottom: 12px; }
+.usage-cell { --level: var(--text-secondary); flex: 1 0 76px; max-width: 120px; font-size: 12px; line-height: 16px; text-align: center; overflow-wrap: anywhere; }
+.usage-cell.near { --level: var(--warn); }
+.usage-cell.full { --level: var(--danger); }
+.usage-ring { position: relative; width: 44px; height: 44px; margin: 0 auto 4px; }
+.usage-ring > svg { display: block; width: 100%; height: 100%; }
+.usage-ring circle { fill: none; stroke-width: 4; stroke-linecap: round; }
+.usage-track { stroke: var(--border-strong); }
+.usage-arc { stroke: var(--level); }
+.usage-percent { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--level); font-weight: 700; font-variant-numeric: tabular-nums; }
+.usage-short { color: var(--text-primary); }
+.usage-short > .icon { width: 14px; height: 14px; margin-right: 2px; color: var(--level); vertical-align: -2px; }
+.usage-time { color: var(--text-secondary); font-variant-numeric: tabular-nums; }
 .usage-meter { height: 8px; overflow: hidden; background: var(--bg-input); border-radius: var(--r-full); }
 .usage-meter > span { display: block; height: 100%; background: var(--ide); border-radius: var(--r-full); }
 .usage-meter.high > span { background: var(--warn); }

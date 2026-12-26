@@ -95,7 +95,7 @@ const APP_CSS: &str = include_str!("../assets/remote/app.css");
 const APP_SERVICE_WORKER: &str = include_str!("../assets/remote/sw.js");
 
 /// スマホの画面の文言の鍵（ロケールの `remote_app_` の後ろ）。画面のスクリプトでも同じ名前で引く。
-const APP_MESSAGE_KEYS: [&str; 281] = [
+const APP_MESSAGE_KEYS: [&str; 285] = [
     "logout_offline",
     "working_now",
     "terminal_new",
@@ -351,6 +351,10 @@ const APP_MESSAGE_KEYS: [&str; 281] = [
     "me_picture_failed",
     "me_stamp_add",
     "me_stamp_confirm",
+    "usage_title",
+    "usage_lead",
+    "usage_used",
+    "usage_empty",
     "memo_section",
     "memo_context_more",
     "memo_remove_list_confirm",
@@ -456,7 +460,7 @@ const APP_ICONS: [(&str, Icon); 65] = [
 const APP_ICON_SIZE: IconSize = IconSize::Medium;
 
 /// スマホの画面で、Mac の画面と同じ文をそのまま使う文言の鍵（ロケールの鍵のまま。画面のスクリプトでも同じ名前で引く）。
-const APP_SHARED_KEYS: [&str; 305] = [
+const APP_SHARED_KEYS: [&str; 304] = [
     "image_viewer_title",
     "image_previous",
     "image_next",
@@ -653,7 +657,6 @@ const APP_SHARED_KEYS: [&str; 305] = [
     "profile_name",
     "profile_name_note_user",
     "avatar_reset",
-    "usage_resume_section",
     "stamps_title",
     "stamps_note",
     "stamp_image",
@@ -3383,6 +3386,7 @@ fn app_html(messages: &dyn Fn(&str) -> String) -> String {
   <button class="bar-button icon-button" id="web" hidden></button>
   <button class="bar-button icon-button" id="push" hidden></button>
   <button class="bar-button" id="me"></button>
+  <button class="bar-button" id="usage"></button>
   <button class="bar-button" id="logout"></button>
   <button class="bar-button" id="more" aria-haspopup="menu" aria-expanded="false" aria-controls="bar-menu" hidden></button>
   </div>
@@ -6317,6 +6321,30 @@ mod tests {
     }
 
     #[test]
+    fn スマホの残高の画面は_メニューから開いて使った割合を出し_接続が無ければ空の案内を出す() {
+        assert_eq!(
+            run_scene("usage"),
+            json!({
+                "menu": ["push", "me", "usage", "logout"],
+                "wide": [false, false, false],
+                "opened": ["#v=usage", "残高"],
+                "lead": ["使用した割合"],
+                "shown": ["Claude Code", "12:00 時点"],
+                "cells": [
+                    ["usage-cell normal", "62%", "62 100", "5h", 0, "13:00", "5 時間枠 · 62% 使用 · あと 1 時間 でリセット"],
+                    ["usage-cell near", "80%", "80 100", "週", 1, "12/29 9:00", "週間の枠 · 80% 使用 · 12/29 9:00 にリセット"],
+                    ["usage-cell full", "100%", "100 100", "30日", 1, "", "30 日の枠 · 100% 使用"],
+                ],
+                "failed": ["Mac の応答がありません。もう一度お試しください。", 0],
+                "refreshed": ["70%"],
+                "rejoined": ["71%"],
+                "empty": ["利用枠を確認できる接続はありません。", 0],
+                "back": "",
+            })
+        );
+    }
+
+    #[test]
     fn スマホのファイルの画面は_使う操作だけを並べ_編集中に端末への保存を出さない() {
         let shown = run_scene("file_tools");
         assert_eq!(shown["reading"], json!(["編集", "行にコメント", ""]));
@@ -8535,8 +8563,8 @@ mod tests {
         assert_eq!(
             run_bar("[Bar.rows(['web', 'push']), Bar.rows([])]"),
             json!([
-                ["web", "push", "me", "line", "logout"],
-                ["me", "line", "logout"]
+                ["web", "push", "me", "usage", "line", "logout"],
+                ["me", "usage", "line", "logout"]
             ])
         );
         // 同じ行が残っていればそこに、消えたら「…」のボタンへ（ログアウトには移さない）

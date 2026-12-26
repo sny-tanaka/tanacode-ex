@@ -451,7 +451,7 @@ pub(crate) fn paint_gauge(ui: &Ui, rect: Rect, ratio: f32, level: GaugeLevel) {
     }
 }
 
-/// ゲージの輪（左下の利用枠）を `center` に描きます。外の直径は `GAUGE_RING`、太さは棒と同じ `GAUGE_HEIGHT`、地は
+/// ゲージの輪（左下の利用枠）を `center` に描きます。スマホの「残高」の輪（`app.js` の `ringOf`）も同じ見た目です。外の直径は `GAUGE_RING`、太さは棒と同じ `GAUGE_HEIGHT`、地は
 /// `BORDER_STRONG` です。真上から時計回りに満ちます。いつも見えている所なので、ふつうは中の数と同じ補足の色にし、
 /// 色は手前（`WARN`）と達したとき（`DANGER`）だけに使います。動かしません。
 pub(crate) fn paint_gauge_ring(ui: &Ui, center: Pos2, ratio: f32, level: GaugeLevel) {

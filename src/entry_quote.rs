@@ -362,27 +362,6 @@ impl TanacodeApp {
         view.scroll_to_item = Some(id);
     }
 
-    /// これから始める依頼の文に、引用の中身を入れます（待つ間に変わった分も、今の形で渡る）。渡らなかったときに ID だけの形へ
-    /// 戻せるよう、入れた場所を `start_run` に渡します。
-    pub(super) fn open_request(
-        &mut self,
-        index: usize,
-        request: &mut Request,
-        mut quotes: Vec<Quoted>,
-    ) {
-        let (Request::Prompt(prompt) | Request::WithImages { prompt, .. }) = request else {
-            return;
-        };
-        // 会話を読めなければ依頼も始まらない（`start_run` が同じわけで断る）。
-        if quotes.is_empty() || !self.read_conversation(index) {
-            return;
-        }
-        crate::handover::open_quotes(prompt, &mut quotes, |quote| {
-            self.core.quoted_for_agent(index, "", quote)
-        });
-        self.core.agents[index].reading_quotes = Some((prompt.clone(), quotes));
-    }
-
     /// 取り消した依頼・予約の引用を、入力欄に戻します。欄に別の引用が付いていれば、そちらを残します。
     pub(super) fn restore_entry_quote(&mut self, index: usize, quote: Option<PostQuote>) {
         if let Some(quote) = quote {

@@ -4461,6 +4461,7 @@ impl TanacodeApp {
         self.on_core(|core| core.deliver(index, delivery, &shown))
     }
 
+    #[cfg(test)]
     fn deliver_unless(
         &mut self,
         index: usize,
@@ -4549,6 +4550,34 @@ impl TanacodeApp {
         self.on_core(|core| core.settle_unsure(index));
     }
 
+    fn deliver_answers(&mut self, now: f64) {
+        let shown = self.shown_at(now);
+        self.on_core(|core| core.deliver_answers(&shown));
+    }
+
+    fn drop_waiting_skills(&mut self, index: usize) {
+        self.on_core(|core| core.drop_waiting_skills(index));
+    }
+
+    #[cfg(test)]
+    fn deliver_first(&mut self, index: usize, delivery: Delivery, now: f64) {
+        let shown = self.shown_at(now);
+        self.on_core(|core| core.deliver_first(index, delivery, &shown));
+    }
+
+    fn usage_held(&mut self, index: usize) -> bool {
+        self.on_core(|core| core.usage_held(index))
+    }
+
+    fn open_request(
+        &mut self,
+        index: usize,
+        request: &mut Request,
+        quotes: Vec<crate::handover::Quoted>,
+    ) {
+        self.on_core(|core| core.open_request(index, request, quotes));
+    }
+
     fn start_run(
         &mut self,
         index: usize,
@@ -4567,6 +4596,7 @@ impl TanacodeApp {
         for effect in self.core.take_effects() {
             match effect {
                 Effect::Failure(Failure { key, detail }) => self.notify_failure(key, detail),
+                Effect::Error(text) => self.notify_error(text),
                 Effect::Warning(text) => self.notify_warning(text),
                 Effect::OsNotice {
                     subtitle,
@@ -9822,20 +9852,6 @@ impl TanacodeApp {
         }
     }
 
-    /// 質問や確認の答えを、ほかのメンションより先に届けます（動いている間は受け箱の先頭に入れる）。
-    /// アップデートの区切りを待つ間も、手の空いたエージェントにはすぐ届ける（受け箱に積むと、起動し直したあとに
-    /// 続きの予約のあとで届き、モデルが同じ確認をもう一度出しかねない）。届いたエージェントは、合図が出ているので
-    /// 新しいツールを始めずに区切りで止まる。
-    fn deliver_first(&mut self, index: usize, delivery: Delivery, now: f64) {
-        let held = self.usage_held(index);
-        if self.core.agents[index].busy || held {
-            self.core.agents[index].inbox.push_front(delivery);
-            self.save_agent(index);
-            return;
-        }
-        self.deliver_unless(index, delivery, now, held);
-    }
-
     /// 人に頼むカードを、きっかけの投稿のスレッドに投稿し、人へのメンションとして知らせます。
     /// きっかけの投稿が無い（セッション画面から直接頼まれた）ときは投稿せず `None` を返します。
     fn post_card(
@@ -10205,433 +10221,6 @@ impl TanacodeApp {
             _ => return,
         };
         self.core.agents[agent].answered.push(answered);
-    }
-
-    /// 投稿のカードに、届けた答えの中身を記録します。
-    fn mark_card(&mut self, card: &CardRef, text: &str) {
-        let Some(target) = self.core.channels.iter().position(|c| c.id == card.channel) else {
-            return;
-        };
-        // エージェントの画面から答えたカードは、窓の外の古い投稿のこともある。
-        let marked = self.change_post(target, &card.post, |found| {
-            match found.card.as_mut().and_then(|card| card.answered.as_mut()) {
-                Some(answered) if answered.text != text => {
-                    answered.text = text.to_owned();
-                    (true, true)
-                }
-                _ => (false, false),
-            }
-        });
-        if marked == Ok(Some(true)) {
-            self.save_channel(target);
-        }
-    }
-
-    /// カードで出た人の答えを、エージェントへ新しい依頼として届けます。実行許可なら、許した中身に 1 回だけ
-    /// 使える許可を残します。
-    fn deliver_answers(&mut self, now: f64) {
-        for index in 0..self.core.agents.len() {
-            let answered = std::mem::take(&mut self.core.agents[index].answered);
-            for answer in answered {
-                // `/名前` で呼んだスキルの確認への答えなら、待っていた依頼を始め直すか、始めずに知らせる。
-                let answer = match self.answer_waiting_skill(index, answer, now) {
-                    Some(answer) => answer,
-                    None => continue,
-                };
-                let delivery = self.answer_delivery(index, answer);
-                self.deliver_first(index, delivery, now);
-            }
-            self.retry_skill_behind(index, now);
-        }
-    }
-
-    /// ほかの確認のカードの答えを待っていた `/名前` の依頼を、そのカードが片付いたら、同じ依頼としてもう一度始めます
-    /// （Runtime がもう一度確かめ、今度はスキルの確認のカードを出す）。動いている間は受け箱の先頭に積む。
-    fn retry_skill_behind(&mut self, index: usize, now: f64) {
-        let agent = &self.core.agents[index];
-        if agent.pending_permission.is_some()
-            || agent
-                .waiting_skill
-                .as_ref()
-                .is_none_or(|waiting| !waiting.behind)
-        {
-            return;
-        }
-        let Some(waiting) = self.core.agents[index].waiting_skill.take() else {
-            return;
-        };
-        let mut delivery = self.skill_delivery(&waiting);
-        delivery.header = self
-            .core
-            .l
-            .t("skill_behind_resume")
-            .replace("{name}", &waiting.invoked.name);
-        self.deliver_first(index, delivery, now);
-    }
-
-    /// `/名前` で呼んだスキルの確認（`PermissionDetail::Skill`）への答えを受けます。待っていた依頼が
-    /// あれば、許されたら同じ依頼（スキルの本文）を始め直し（Runtime がもう一度確かめると、残した 1 回だけの許可か
-    /// 「今後は聞かない」で通り、許しを足す）、断られたら依頼を始めずに理由を出します。ほかの答えはそのまま返します。
-    fn answer_waiting_skill(
-        &mut self,
-        index: usize,
-        answered: Answered,
-        now: f64,
-    ) -> Option<Answered> {
-        let Answered::Permission(pending, answer) = &answered else {
-            return Some(answered);
-        };
-        // 待っている確認への答えだけを受ける（スキルの確認か、本文の中のコマンドの確認）。中身に加えて、カードを出した
-        // 呼び出しでも当てる（前のターンから残った同じ中身のカードで始め直さない。カードで振り分けるのとそろえる）。
-        let agent = &mut self.core.agents[index];
-        if agent.waiting_skill.as_ref().is_none_or(|waiting| {
-            waiting.awaiting.as_ref() != Some(&pending.detail)
-                || pending.skill_call != Some(waiting.invoked.skill_call())
-        }) {
-            return Some(answered);
-        }
-        let waiting = agent.waiting_skill.take()?;
-        let name = &waiting.invoked.name;
-        {
-            let mut engine = agent
-                .permissions
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            // 1 回だけの許しは、この呼び出しの前処理にだけ結ぶ（モデルの `run_command` では使えない）。
-            // 「今後は聞かない」は決まりとして覚え、この呼び出しにも 1 回の許しを結ぶ（始め直したら、そのスキルが始まる）。
-            let call = waiting.invoked.skill_call();
-            match answer {
-                PermissionAnswer::Allow => {
-                    engine.grant_for_skill(&call, pending.detail.clone());
-                }
-                PermissionAnswer::AllowForSession => {
-                    engine.remember(&pending.detail);
-                    engine.grant_for_skill(&call, pending.detail.clone());
-                }
-                _ => engine.drop_skill_call(&call),
-            }
-        }
-        let allowed = matches!(
-            answer,
-            PermissionAnswer::Allow | PermissionAnswer::AllowForSession
-        );
-        let text = if allowed {
-            self.core.l.t("card_sent")
-        } else {
-            let declined = self.core.l.t("skill_declined").replace("{name}", name);
-            match answer {
-                PermissionAnswer::Deny(Some(reason)) => format!("{declined} {reason}"),
-                _ => declined,
-            }
-        };
-        if let Some(card) = &pending.card {
-            self.mark_card(card, &text);
-        }
-        if !allowed {
-            self.core.agents[index].items.push(ChatItem::Notice {
-                text,
-                kind: NoticeKind::Error,
-            });
-            self.core.agents[index].news += 1;
-            return None;
-        }
-        // 動いている間と止めている間（利用枠の待ちなど。`deliver_first` と同じ条件）は、始め直す依頼を受け箱の先頭に
-        // 積み、今の作業が終わってから始める（2 つめの依頼を同時に始めない）。会話を読めないときも受け箱に残す。
-        if self.core.agents[index].busy
-            || self.usage_held(index)
-            || self.core.unread_stall(index, now).is_some()
-        {
-            let delivery = self.skill_delivery(&waiting);
-            self.deliver_first(index, delivery, now);
-            return None;
-        }
-        // 許された: 同じ依頼を始め直す（会話にはもう打った文を出してあるので、知らせの行だけを足す）。
-        let mut request = if waiting.images.is_empty() {
-            Request::Prompt(waiting.prompt.clone())
-        } else {
-            Request::WithImages {
-                prompt: waiting.prompt.clone(),
-                images: waiting.images.clone(),
-            }
-        };
-        self.open_request(index, &mut request, waiting.quotes.clone());
-        self.core.agents[index].invoked_skill = Some(waiting.invoked.clone());
-        // 人が `@` で添えた resources も、始め直す依頼に渡す。
-        self.core.agents[index].mentioned_resources = waiting.resources.clone();
-        self.core.agents[index].sent_skill = Some(waiting.clone());
-        let item = ChatItem::Notice {
-            text: self
-                .core
-                .l
-                .t("permission_allowed_resume")
-                .replace("{name}", name),
-            kind: NoticeKind::Info,
-        };
-        if let Err(key) = self.start_run(
-            index,
-            item,
-            request,
-            &waiting.shown,
-            Task::User(waiting.parts.clone()),
-            now,
-        ) {
-            self.core.agents[index].invoked_skill = None;
-            self.core.agents[index].sent_skill = None;
-            self.notify_error(self.core.l.t(key));
-        }
-        None
-    }
-
-    /// `/名前` のスキルの確認を待っていた依頼と、許しのあとに受け箱に積んだスキルの依頼を捨て、会話の補足の行に
-    /// 捨てたと出します（止めたとき・アーカイブしたとき）。まだ始めていない、人が送って順番を待つ `/名前` の依頼は、
-    /// ほかの順番待ちと同じく残します。
-    fn drop_waiting_skills(&mut self, index: usize) {
-        let agent = &mut self.core.agents[index];
-        agent.sent_skill = None;
-        // スキルの本文の中のコマンドのために残した 1 回だけの許しも捨てる。
-        agent
-            .permissions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .drop_skill_calls();
-        let mut dropped: Vec<String> = agent
-            .waiting_skill
-            .take()
-            .map(|waiting| waiting.invoked.name)
-            .into_iter()
-            .collect();
-        let mut images = Vec::new();
-        agent.inbox.retain(|delivery| match &delivery.skill {
-            Some(skill) if delivery.typed().is_none() => {
-                dropped.push(skill.name.clone());
-                images.extend(delivery.images.iter().cloned());
-                false
-            }
-            _ => true,
-        });
-        if dropped.is_empty() {
-            return;
-        }
-        if let Some(dir) = &self.core.post_images_dir {
-            crate::post_image::remove(dir, &images);
-        }
-        for name in dropped {
-            let text = self
-                .core
-                .l
-                .t("skill_waiting_dropped")
-                .replace("{name}", &name);
-            self.core.agents[index]
-                .items
-                .push(ChatItem::Aside(crate::aside::Aside::new(
-                    crate::aside::AsideKind::SkillDropped,
-                    &name,
-                    &text,
-                )));
-        }
-        self.core.agents[index].news += 1;
-        self.save_agent(index);
-    }
-
-    /// 受け箱に積み直す `/名前` の依頼の画像を、投稿の画像の置き場に書き、その名前を返します（始めたら消す）。置き場が無いときは
-    /// 画像を添えずに始め、書けなかったときは知らせます。
-    fn keep_skill_images(&mut self, images: &[crate::attachment::Image]) -> Vec<String> {
-        let Some(dir) = self
-            .core
-            .post_images_dir
-            .as_deref()
-            .filter(|_| !images.is_empty())
-        else {
-            return Vec::new();
-        };
-        let stem = format!("{}-{}", crate::core::SKILL_HEAD, crate::store::new_id());
-        crate::post_image::save(dir, &stem, images).unwrap_or_else(|error| {
-            self.notify_failure("save_failed", error);
-            Vec::new()
-        })
-    }
-
-    /// 許しの届いた `/名前` の依頼を、受け箱に積む形にします。添えた画像は、置き場に書いて名前で持ちます
-    /// （`keep_skill_images`）。
-    fn skill_delivery(&mut self, waiting: &WaitingSkill) -> Delivery {
-        let images = self.keep_skill_images(&waiting.images);
-        Delivery {
-            parts: waiting.parts.clone(),
-            header: self
-                .core
-                .l
-                .t("permission_allowed_resume")
-                .replace("{name}", &waiting.invoked.name),
-            text: waiting.shown.clone(),
-            prompt: waiting.prompt.clone(),
-            channel: String::new(),
-            post: String::new(),
-            images,
-            after_update: false,
-            grant: None,
-            skill: Some(waiting.invoked.clone()),
-            typed_shown: true,
-            mcp_prompt: None,
-            // 人が `@` で添えた resources も持たせ、始め直すときに渡す。
-            mcp_resources: waiting.resources.clone(),
-            read_posts: Vec::new(),
-            quotes: waiting.quotes.clone(),
-            reason: DeliveryReason::Mention,
-        }
-    }
-
-    /// 答え 1 つを反映し、届ける依頼を作ります。
-    fn answer_delivery(&mut self, index: usize, answered: Answered) -> Delivery {
-        let is_question = matches!(answered, Answered::Question { .. });
-        let work = self.answered_work(index, &answered);
-        let reason = match &answered {
-            Answered::Question { answers, .. } => DeliveryReason::Answered(answers.clone(), work),
-            Answered::Permission(
-                _,
-                PermissionAnswer::Allow | PermissionAnswer::AllowForSession,
-            ) => DeliveryReason::Allowed(work),
-            Answered::Permission(..) => DeliveryReason::Mention,
-        };
-        let mut grant = None;
-        let (card, (header, text, prompt, origin)) = match answered {
-            Answered::Question {
-                origin,
-                card,
-                answers,
-            } => {
-                let header = self.core.l.t("answer_question_header");
-                let reply = question::reply_text(&answers);
-                let prompt = crate::ask::answered_question(&header, &reply);
-                (card, (header, reply, prompt, origin))
-            }
-            Answered::Permission(pending, answer) => {
-                let card = pending.card.clone();
-                // 1 回だけの許可を残す答え。どの許可の知らせかを、型で持たせる。
-                if matches!(answer, PermissionAnswer::Allow) && !pending.detail.needs_another_look()
-                {
-                    grant = Some(pending.detail.clone());
-                }
-                (card, self.permission_answer(index, *pending, answer))
-            }
-        };
-        // 投稿から答えたなら、その投稿のカードに答えの中身を記録する（質問は、答えたときに質問ごとの答えを
-        // 残しているので、モデルに渡す英語の文では書き換えない）。
-        if let Some(card) = &card
-            && !is_question
-        {
-            self.mark_card(card, &text);
-        }
-        let mut prompt = prompt;
-        if let Some((channel, post)) = &origin
-            && let Some(target) = self.core.channels.iter().find(|c| &c.id == channel)
-        {
-            let thread = target
-                .find_any(post)
-                .map(|found| found.parent.clone().unwrap_or_else(|| found.id.clone()))
-                .unwrap_or_else(|| post.clone());
-            prompt.push_str(&crate::ask::place_hint(&target.name, &thread));
-        }
-        let (channel, post) = origin.unwrap_or_default();
-        Delivery {
-            // 回答は `reason` に質問ごとに持つ。
-            parts: UserText::Unknown,
-            header,
-            text,
-            prompt,
-            channel,
-            post,
-            images: Vec::new(),
-            after_update: false,
-            grant,
-            skill: None,
-            typed_shown: false,
-            mcp_prompt: None,
-            mcp_resources: Vec::new(),
-            read_posts: Vec::new(),
-            quotes: Vec::new(),
-            reason,
-        }
-    }
-
-    /// 実行許可の答えを反映します。許されたら、その中身に 1 回だけ使える許可を残します（実行はエージェントが
-    /// 同じ呼び出しをし直したとき）。「このセッションでは聞かない」なら、今までどおり覚えます。
-    fn permission_answer(
-        &mut self,
-        index: usize,
-        pending: PendingPermission,
-        answer: PermissionAnswer,
-    ) -> (String, String, String, Option<(String, String)>) {
-        let header = self.core.l.t("answer_permission_header");
-        let summary = permission_summary(&pending.detail, &self.core.l);
-        // 頼んだエージェント（モデル）に渡す文なので、秘密らしい値は伏せる。
-        let plain = truncate_chars(&permission_plain(&pending.detail.redacted()), 800);
-        // MCP の起動は、答えを受けた次の依頼（この答えを届ける依頼）の頭で起こす。断ったら、次から起こさない。
-        let launch = match &pending.detail {
-            PermissionDetail::McpServer { fingerprint, .. } => {
-                let allowed = matches!(answer, PermissionAnswer::Allow);
-                if let Some(fingerprint) = fingerprint {
-                    self.core.agents[index].mcp.answered(fingerprint, allowed);
-                    // 同じチャンネルと作業フォルダでは、いちばん新しい答えが勝つ（断れば、ほかのカードへの前の許しも
-                    // 忘れる）。値を見ずに許したカードは、許しとして覚えない。
-                    if let Some(folder) = &self.core.agents[index].workspace
-                        && !(allowed && pending.detail.needs_another_look())
-                    {
-                        let channel = self.core.channel_memo_env(index);
-                        mcp::AnsweredLaunch::of(channel.as_ref(), folder, fingerprint)
-                            .answer(allowed, std::time::Instant::now());
-                    }
-                }
-                true
-            }
-            _ => false,
-        };
-        let outcome = {
-            let mut engine = self.core.agents[index]
-                .permissions
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match &answer {
-                // 1 回だけの許しは、カードを出した呼び出しに入れる（スキルの呼び出しのカードなら、その呼び出しに結ぶ）。
-                // 人が許したら、判定が続けて断った数を 0 に戻す。
-                PermissionAnswer::Allow => {
-                    // 保存で伏せた値を見ずに許したカードは、許しを残さない（し直した呼び出しで、値を見せて聞き直す）。
-                    if !pending.detail.needs_another_look() {
-                        engine.grant_answered(pending.skill_call.as_ref(), pending.detail.clone());
-                    }
-                    if launch {
-                        crate::ask::PermissionOutcome::AllowLaunch
-                    } else {
-                        crate::ask::PermissionOutcome::Allow
-                    }
-                }
-                // 「今後は聞かない」は決まりとして覚え、スキルの呼び出しのカードなら、その呼び出しにも 1 回の許しを結ぶ
-                // （覚えた決まりを見ない道でも、答えが効くように）。
-                PermissionAnswer::AllowForSession => {
-                    engine.remember(&pending.detail);
-                    if let Some(call) = &pending.skill_call {
-                        engine.grant_for_skill(call, pending.detail.clone());
-                    }
-                    crate::ask::PermissionOutcome::AllowForSession
-                }
-                PermissionAnswer::Deny(reason) => {
-                    crate::ask::PermissionOutcome::Deny(reason.as_deref())
-                }
-                // カードの答えには来ない。来ても許さない。
-                PermissionAnswer::Pending | PermissionAnswer::Busy => {
-                    crate::ask::PermissionOutcome::Deny(None)
-                }
-            }
-        };
-        let key = match &answer {
-            PermissionAnswer::Allow | PermissionAnswer::AllowForSession => "permission_allowed",
-            _ => "permission_denied",
-        };
-        let mut text = self.core.l.t(key).replace("{detail}", &summary);
-        if let PermissionAnswer::Deny(Some(reason)) = &answer {
-            text.push_str(&format!(" ({reason})"));
-        }
-        let prompt = crate::ask::answered_permission(&header, &pending.agent, &plain, outcome);
-        (header, text, prompt, pending.origin)
     }
 
     /// 入力欄の依頼を、いま対象にしているセッションに送ります。
@@ -11890,7 +11479,7 @@ impl TanacodeApp {
                             .filter(|sent| sent.invoked == invoked)
                             .map(|sent| sent.images.clone())
                             .unwrap_or_default();
-                        requeued_images = self.keep_skill_images(&images);
+                        requeued_images = self.on_core(|core| core.keep_skill_images(&images));
                         UiEvent::SkillRequeue {
                             invoked,
                             prompt,
@@ -16652,14 +16241,6 @@ impl TanacodeApp {
             resume_at: at,
         });
         self.core.schedule_checked = 0;
-    }
-
-    /// 利用枠からの再開を待っているか。待っている間は受け箱のメンションを送り出しません
-    /// （送ると、また上限に当たって待ちが延びるため）。時刻を過ぎていた（人に任せた）予約は待っているに数えません。
-    fn usage_held(&mut self, index: usize) -> bool {
-        self.refresh_schedule_cache();
-        self.core
-            .scheduled_ahead(&self.core.agents[index].key, &[By::UsageLimit])
     }
 
     /// 予約の一覧の控え（予約の版が変わったときだけ、変わった行を読み直す。変わり目の記録が届かないときは全部）。
@@ -37722,7 +37303,8 @@ mod tests {
                     card: None,
                     skill_call: None,
                 };
-                app.answer_delivery(0, Answered::Permission(Box::new(pending), answer));
+                app.core
+                    .answer_delivery(0, Answered::Permission(Box::new(pending), answer));
             }
             app.core.agents[0]
                 .permissions
@@ -37817,7 +37399,8 @@ mod tests {
                 card: None,
                 skill_call: None,
             };
-            app.answer_delivery(index, Answered::Permission(Box::new(pending), answer));
+            app.core
+                .answer_delivery(index, Answered::Permission(Box::new(pending), answer));
         };
         // 許したあと、起動する前に、同じエージェントか別のエージェントのカードを断る。
         for denier in [1, 2] {
@@ -41271,7 +40854,7 @@ mod tests {
         let restored = crate::card::detail_from_value(&crate::card::detail_to_value(&raw)).unwrap();
         // 値を見て許したカードは許しを残し、値を伏せたカードは残さない（し直した呼び出しで、値を見せて聞く）。
         for (detail, granted) in [(&raw, true), (&restored, false)] {
-            let delivery = app.answer_delivery(
+            let delivery = app.core.answer_delivery(
                 0,
                 Answered::Permission(
                     Box::new(PendingPermission {
@@ -54348,7 +53931,7 @@ mod tests {
             behind: false,
             awaiting: None,
         };
-        let delivery = app.skill_delivery(&waiting);
+        let delivery = app.core.skill_delivery(&waiting);
         assert_eq!((delivery.prompt.as_str(), delivery.quotes), ("", quotes));
     }
 
@@ -59154,7 +58737,7 @@ mod tests {
             );
             db.save_channel(&channel).unwrap();
         }
-        app.mark_card(
+        app.core.mark_card(
             &CardRef {
                 channel: channel_id.clone(),
                 post: "p-5".to_owned(),
@@ -65619,7 +65202,7 @@ mod tests {
             } else {
                 PermissionAnswer::Deny(None)
             };
-            let delivery = app.answer_delivery(
+            let delivery = app.core.answer_delivery(
                 0,
                 Answered::Permission(
                     Box::new(PendingPermission {
@@ -70833,7 +70416,7 @@ mod tests {
             card: None,
             answers: answers.clone(),
         };
-        let delivery = app.answer_delivery(0, answered);
+        let delivery = app.core.answer_delivery(0, answered);
         assert_eq!(
             app.core.delivery_task(&delivery),
             Task::Answers(answers.clone())
@@ -70921,7 +70504,7 @@ mod tests {
             behind: false,
             awaiting: None,
         };
-        let delivery = app.skill_delivery(&waiting);
+        let delivery = app.core.skill_delivery(&waiting);
         let back = store::delivery_from_value(&store::delivery_to_value(&delivery)).unwrap();
         assert_eq!(app.core.delivery_task(&back), Task::User(parts));
     }

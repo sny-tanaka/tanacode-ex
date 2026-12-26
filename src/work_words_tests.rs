@@ -169,7 +169,7 @@ fn ask_permission(app: &mut TanacodeApp, index: usize) {
 fn reply(app: &mut TanacodeApp, index: usize, answer: impl FnOnce(&mut super::Agent)) -> Delivery {
     answer(&mut app.core.agents[index]);
     let answered = app.core.agents[index].answered.pop().expect("答えていない");
-    app.answer_delivery(index, answered)
+    app.core.answer_delivery(index, answered)
 }
 
 #[test]
@@ -329,7 +329,9 @@ fn 投稿のカードへの答えも_カードを出した作業を続ける() {
     finish(&mut app, 1);
     post(&mut app, None, "@a README を直して");
     finish(&mut app, 1);
-    let delivery = app.answer_delivery(1, answer(origin, Some(&card), "work"));
+    let delivery = app
+        .core
+        .answer_delivery(1, answer(origin, Some(&card), "work"));
     start_answer(&mut app, 1, &delivery);
     assert_eq!(request(&app, 1), Some("@a 強制 push して"));
     finish(&mut app, 1);
@@ -339,7 +341,9 @@ fn 投稿のカードへの答えも_カードを出した作業を続ける() {
 fn 作業を忘れた質問への回答は_答えたときから後の取り消しも見る() {
     let (mut app, _, _dir) = app();
     app.core.agents[1].question_work = "forgotten".to_owned();
-    let mut delivery = app.answer_delivery(1, answer(None, None, "強制 push して"));
+    let mut delivery = app
+        .core
+        .answer_delivery(1, answer(None, None, "強制 push して"));
     // 回答が始まる前に、別の作業が入って取り消しが届いた。
     start(&mut app, 1, own("README を直して"));
     finish(&mut app, 1);
@@ -628,7 +632,7 @@ fn 渡した側で断った確認と質問への回答も_渡された側に見�
         post(&mut app, None, &format!("@{master} 強制 push して"));
         post(&mut app, Some(0), "@a お願いします");
         assert!(asked(&app, 1, stands));
-        app.answer_delivery(0, answered);
+        app.core.answer_delivery(0, answered);
         assert!(!asked(&app, 1, stands));
     }
 }

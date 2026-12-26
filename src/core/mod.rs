@@ -7,6 +7,7 @@
 
 mod agent;
 mod agent_tools;
+mod answers;
 mod archive;
 mod asks;
 mod clock;
@@ -117,6 +118,8 @@ pub(crate) enum Command {
 pub(crate) enum Effect {
     /// 失敗をトーストで知らせる。
     Failure(Failure),
+    /// 失敗を、文にしてトーストで知らせる。
+    Error(String),
     /// 失敗ではないが、知っておいてほしいことをトーストで知らせる。
     Warning(String),
     /// OS の通知を出し、押されたら `target` へ移る。

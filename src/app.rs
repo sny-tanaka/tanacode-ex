@@ -4,8 +4,9 @@
 //! 画面は Runtime の出来事（`UiEvent`）を受けて描くだけで、会話の進行やツールの実行は持ちません。
 
 use crate::core::{
-    AddedPost, Command, Core, Effect, Failure, PostChangeError, PostImages, PrefixEdit, SYNC_TICK,
-    ScheduleChange, Stored, ViewedPlace,
+    AddedPost, ArchiveDeleted, CandidateFacts, Command, Core, DeleteJob, Effect, Failure,
+    PostChangeError, PostImages, PrefixEdit, PruneWait, SYNC_TICK, ScheduleChange, Stored,
+    ViewedPlace, build_candidates, gate_allows_delete,
 };
 use crate::judge::{InsertedText, Task, TaskSource, TextPart, UserText};
 use crate::jump_latest::JumpToLatest;
@@ -601,17 +602,6 @@ struct InUseCheck {
     channel: Option<String>,
 }
 
-/// 古いアーカイブを消す前に、メンバーの worktree の片付けを待っているチャンネル。
-#[derive(Default)]
-struct PruneWait {
-    /// まだ終わっていない片付け（エージェントのキー）。
-    pending: HashSet<String>,
-    /// 片付けられなかったものがある（チャンネルは消さずに残し、次の回にまた試す）。
-    failed: bool,
-    /// 片付けを始めたときの時刻（秒）。片付いたあとに決め直すときに使う。
-    now: u64,
-}
-
 /// アーカイブしたチャンネルを戻せなかったわけ。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RestoreRefusal {
@@ -621,151 +611,6 @@ enum RestoreRefusal {
     Unavailable,
 }
 
-/// 裏の糸でチャンネルを 1 つ消す頼み（データベースの場所・データ領域・チャンネルの ID・メンバーのキー・決めた時刻）。
-struct DeleteJob {
-    db_path: PathBuf,
-    data_dir: Option<PathBuf>,
-    kind: crate::archive_retention::Kind,
-    id: String,
-    members: Vec<String>,
-    /// 消すと決めたときの時刻（秒）。糸が自分の番で決め直すときにも使う。
-    now: u64,
-    /// 前に消し始めて途中で止まったものの続き（消し始めの印がある）。もう戻せないので、決め直さずに消し切る。
-    resume: bool,
-}
-
-/// 消す糸が決め直すのに使う、今の設定と、画面が持っている様子の写し。
-type PruneGate = (crate::archive_retention::Retention, CandidateFacts);
-
-/// 消す糸が自分の番で決め直します: そのときの設定と様子で `decide` して、すぐ消すと決まったときだけ真。
-/// 画面の糸から設定と様子をまだ受け取っていなければ消さない。もうアーカイブしていなければ真を返し、
-/// 消す側で確かめて何もしない（`Outcome::Gone`）。
-fn gate_allows_delete(
-    db: &Db,
-    gate: &std::sync::Mutex<Option<PruneGate>>,
-    kind: crate::archive_retention::Kind,
-    id: &str,
-    now: u64,
-) -> bool {
-    let shared = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let Some((retention, facts)) = shared.as_ref() else {
-        return false;
-    };
-    match build_candidates(db, facts)
-        .into_iter()
-        .find(|candidate| candidate.kind == kind && candidate.id == id)
-    {
-        Some(candidate) => {
-            crate::archive_retention::decide(&candidate, *retention, now)
-                == crate::archive_retention::Decision::Delete
-        }
-        None => true,
-    }
-}
-
-/// 設定の画面に出す、消すものの見通しの覚え。数え直しは裏の糸で動かし（データベースとフォルダを読むため）、
-/// 届くまでは前の見通しを出す（ちらつかせない）。
-#[derive(Default)]
-struct PreviewCache {
-    shown: crate::archive_retention::Preview,
-    /// 今の見通しを数えた時刻（画面の時計）。`None` なら次に描くときに数え直す。
-    at: Option<f64>,
-    /// 裏で数えている最中の結果の受け口。
-    loading: Option<Receiver<crate::archive_retention::Preview>>,
-}
-
-impl PreviewCache {
-    /// 次に描くときに数え直させます（数えている最中の結果は古いので捨てる）。
-    fn forget(&mut self) {
-        self.at = None;
-        self.loading = None;
-    }
-}
-
-/// 消すかを決める材料のうち、画面が持っているもの（裏の糸へ渡せる写し）。
-#[derive(Clone)]
-struct CandidateFacts {
-    /// 開いているチャンネル（アーカイブの候補から外す）。
-    open_channels: HashSet<String>,
-    /// 画面に読み込んだエージェント（キー → 作業中か確認待ちか）。
-    loaded: HashMap<String, bool>,
-    /// worktree を片付けているか、node_modules を用意しているエージェント。
-    preparing: HashSet<String>,
-    scheduled: crate::scheduled::Scheduled,
-}
-
-/// アーカイブしたもの（開いていないチャンネルと、生きているチャンネルの中でアーカイブしたエージェント）の、消すかを
-/// 決める様子を、データベースと画面の材料から作ります。裏の糸からも呼びます。画面に読み込んだメンバーは消さない
-/// （`Hold::Loaded`）ので、worktree は見ません。
-fn build_candidates(db: &Db, facts: &CandidateFacts) -> Vec<crate::archive_retention::Candidate> {
-    use crate::archive_retention::{Candidate, Kind, Member};
-    // `deleting` は一緒に消すエージェント（同じ消す対象のメンバー同士は「ほか」に数えない）、`channel` はチャンネルごと
-    // 消すときのチャンネル。
-    let member = |key: String, deleting: &[String], channel: Option<&str>| {
-        let loaded = facts.loaded.get(&key).copied();
-        let worktree = if loaded.is_some() {
-            None
-        } else {
-            // ほかのエージェントかチャンネルも、この worktree かその下のフォルダを使っているなら、片付けない。
-            db.agent(&key).ok().flatten().and_then(|stored| {
-                stored.branch?;
-                stored.workspace.filter(|path| {
-                    worktree::removable(path) && !db.workspace_in_use(path, deleting, channel)
-                })
-            })
-        };
-        Member {
-            busy: loaded == Some(true),
-            scheduled: !facts.scheduled.list(Some(&key)).is_empty(),
-            inbox: db.has_inbox(&key).unwrap_or(true),
-            preparing: facts.preparing.contains(&key),
-            loaded: loaded.is_some(),
-            worktree,
-            key,
-        }
-    };
-    let channels = db
-        .archived_channels()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|(_, id, _)| !facts.open_channels.contains(id))
-        .map(|(updated_at, id, name)| {
-            let keys = db.channel_agents(&id).unwrap_or_default();
-            let members = keys
-                .iter()
-                .map(|key| member(key.clone(), &keys, Some(&id)))
-                .collect();
-            Candidate {
-                kind: Kind::Channel,
-                scheduled: !facts.scheduled.posts(Some(&id)).is_empty(),
-                id,
-                name: format!("#{name}"),
-                updated_at,
-                members,
-            }
-        });
-    let agents = db
-        .archived_agents_in_open_channels()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(updated_at, id, name, _channel)| Candidate {
-            kind: Kind::Agent,
-            scheduled: false,
-            members: vec![member(id.clone(), std::slice::from_ref(&id), None)],
-            id,
-            name: format!("@{name}"),
-            updated_at,
-        });
-    channels.chain(agents).collect()
-}
-
-/// 裏で消したチャンネルの結果（チャンネルの ID・メンバーのキー・結果。戻されていれば `Ok(None)`）。
-type ArchiveDeleted = (
-    crate::archive_retention::Kind,
-    String,
-    Vec<String>,
-    Result<crate::archive_retention::Outcome, String>,
-);
 /// アプリを閉じるときに、裏で片付けている worktree を待つ上限。
 const CLEANUP_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -2944,8 +2789,6 @@ pub(crate) struct TanacodeApp {
     next_agent_id: u64,
     /// アーカイブした（チャンネルから抜けた）エージェント。過去の投稿の名前と、名前の重なりに使います。
     archived_agents: HashMap<String, ArchivedAgent>,
-    /// アーカイブしたチャンネルの数（`archived_channel_count`）。`None` なら次に描くときに数え直す。
-    archived_channel_count: Option<usize>,
     view: OpenView,
     /// 右ペインに開いているスレッド（中央のチャンネルの、根の投稿の ID）。
     open_thread: Option<String>,
@@ -3052,41 +2895,8 @@ pub(crate) struct TanacodeApp {
     /// 裏で片付けている worktree（エージェントのキー）と、その結果を受け取る口（画面を止めないため）。
     cleaning_worktrees: HashSet<String>,
     worktree_cleanups: (Sender<WorktreeCleanup>, Receiver<WorktreeCleanup>),
-    /// 古いアーカイブを次に片付ける時刻（画面の時計）。まだ決めていなければ `None`（最初の描画で決める）。
-    archive_prune_at: Option<f64>,
-    /// 古いアーカイブを消す前に、メンバーの worktree を片付けているチャンネル（ID → 待っている片付け）。
-    pruning: HashMap<(crate::archive_retention::Kind, String), PruneWait>,
-    /// 今の片付けで消した数と、残した数（待っている片付けが無くなったら知らせる）。
-    prune_round: crate::archive_retention::Round,
-    /// 最後に知らせた片付けの数（知らせた字ではなく数で確かめられるよう残す）。
-    last_prune_report: Option<crate::archive_retention::Round>,
-    /// 裏で消している最中のチャンネル（ID）と、その結果を受け取る口。
-    deleting: HashSet<(crate::archive_retention::Kind, String)>,
-    archive_deletes: (Sender<ArchiveDeleted>, Receiver<ArchiveDeleted>),
-    /// 窓に入れたい投稿（チャンネルの ID と全体の位置）。飛ぶ先と、開くスレッドの根。窓が届いたら外す。
-    window_wants: Vec<(String, usize)>,
     /// 根が窓より前のスレッドを開いたときの、窓を広げ終えてから決めるスレッドの未読の線（根の ID）。
     pending_thread_line: Option<String>,
-    /// 受信箱の本文を裏の糸で読めなかった（続けて読めない間は、知らせを出し直さない）。
-    inbox_read_failed: bool,
-    /// 広げる待ちの世代（見ていないチャンネルの待ちを外すたびに進む。外した待ちの答えを見分けて捨てる）。
-    window_generation: u64,
-    /// 窓の頭の 1 つ前の投稿を読み直せなかったときの、読み直してよくなる時刻（読む口の待ちとは別）。
-    head_retry_at: Option<std::time::Instant>,
-    /// 窓の頭の 1 つ前の投稿を読み直した頼みのうち、答えがまだ直下に出ない形だった物（同じ頼みを続けない）。
-    head_settled: Option<crate::post_window::HeadJob>,
-    /// 窓を縮めたいチャンネル（起動・アーカイブから戻したとき。全部を持ったまま、裏の糸で要約を作ってから縮める）。
-    shrink_wanted: HashSet<String>,
-    /// 読み足して窓が広がったチャンネル（遠い所を捨てるのを、まだ見ていない）。
-    widened: HashSet<String>,
-    /// 遠い所を捨てられるか見たいチャンネル（一番下に戻った・見なくなった・読み足してから `TRIM_AFTER` が経った）。
-    trim_wanted: HashSet<String>,
-    /// 読み足したチャンネルを、時間が経ったので捨てられるか見る時刻（この時刻まで、毎フレーム残りの時間で描き直しを
-    /// 頼む。`collect_trims`）。
-    trim_due: Option<std::time::Instant>,
-    /// 遠い所を捨てる要約を作れなかった・頼めなかったチャンネルの、頼み直してよい時刻（`TRIM_RETRY` 後。見ている・
-    /// 見ていないによらず、この時刻より前は頼まない。読めないまま、描くたびに DB を読み直さないように）。
-    trim_retry: HashMap<String, std::time::Instant>,
     /// 最後のフレームで、捨てる道（集める・頼む・答えを受け取る。`trim_repaint_after`）が頼んだ一番短い描き直しの待ち
     /// （テストで、ほかの物の待ちと切り分けて見る）。
     #[cfg(test)]
@@ -3106,12 +2916,6 @@ pub(crate) struct TanacodeApp {
     /// 頭に足した・縮めた・戻ったあと、見えている一番上に合わせ直す投稿（チャンネルの ID と、その投稿とずれ）。
     /// 行の高さを測り終えるか、利用者がスクロールしたら外す。
     pin: Option<(String, TopRow)>,
-    /// 消す糸への送り口（1 本だけ。初めて消すときに立てる）。
-    delete_jobs: Option<Sender<DeleteJob>>,
-    /// 消す糸が、自分の番で決め直すのに使う今の設定と様子（画面の糸が消している間ずっと渡し直す）。
-    prune_gate: Arc<std::sync::Mutex<Option<PruneGate>>>,
-    /// 設定の画面に出す、消すものの見通しと、数えた時刻（画面の時計）。`None` なら次に描くときに数え直す。
-    prune_preview: PreviewCache,
     /// 閉じる要求を受けたとき、裏の片付けを待っている締め切り（画面の時刻・秒）。終わるか締め切りが来たら閉じる。
     /// 待つ間は「worktree を片付けています」と知らせる（何も出ずに止まって見えないように）。
     quit_after_cleanup: Option<f64>,
@@ -3618,13 +3422,6 @@ impl TanacodeApp {
         for channel in &mut channels {
             channel.archive = post_archive.clone();
         }
-        // 起動時は全部を持ち、最初のフレームから全部で数えた数を出す。窓は、裏の糸で要約を作ってから縮める
-        // （`request_builds`）。保存しないときは縮めない（読む口が無い）。
-        let shrink_wanted: HashSet<String> = channels
-            .iter()
-            .filter(|_| db.is_some() && data_dir.is_some())
-            .map(|channel| channel.id.clone())
-            .collect();
         // チャンネルとスレッドの下書き（前に閉じたときに書きかけていた物）。
         let images_dir = data_dir.as_deref().map(crate::post_image::dir_in);
         let DraftParts {
@@ -3752,7 +3549,6 @@ impl TanacodeApp {
             active: 0,
             next_agent_id,
             archived_agents,
-            archived_channel_count: None,
             view: OpenView::Channel(None),
             open_thread: None,
             member_folders: HashMap::new(),
@@ -3806,23 +3602,7 @@ impl TanacodeApp {
             checked_interrupted_prepares: false,
             cleaning_worktrees: HashSet::new(),
             worktree_cleanups: mpsc::channel(),
-            archive_prune_at: None,
-            pruning: HashMap::new(),
-            prune_round: Default::default(),
-            last_prune_report: None,
-            deleting: HashSet::new(),
-            archive_deletes: mpsc::channel(),
-            window_wants: Vec::new(),
             pending_thread_line: None,
-            inbox_read_failed: false,
-            window_generation: 0,
-            head_retry_at: None,
-            head_settled: None,
-            shrink_wanted,
-            widened: HashSet::new(),
-            trim_wanted: HashSet::new(),
-            trim_due: None,
-            trim_retry: HashMap::new(),
             #[cfg(test)]
             trim_wait: None,
             channel_tops: HashMap::new(),
@@ -3831,9 +3611,6 @@ impl TanacodeApp {
             #[cfg(test)]
             channel_scroll_to: None,
             pin: None,
-            delete_jobs: None,
-            prune_gate: Arc::default(),
-            prune_preview: PreviewCache::default(),
             quit_after_cleanup: None,
             quit_after_cleanup_sent: false,
             system_stats: None,
@@ -7914,11 +7691,11 @@ impl TanacodeApp {
     /// アーカイブしたチャンネルの数（左の一覧の数の印）。数えたものを覚えておき、
     /// チャンネルをアーカイブ・戻すときに数え直します（`archived_channel_count = None`）。
     fn archived_channel_count(&mut self) -> usize {
-        if let Some(count) = self.archived_channel_count {
+        if let Some(count) = self.core.archived_channel_count {
             return count;
         }
         let count = self.closed_archived_channels().len();
-        self.archived_channel_count = Some(count);
+        self.core.archived_channel_count = Some(count);
         count
     }
 
@@ -8020,7 +7797,7 @@ impl TanacodeApp {
 
     /// 裏で worktree を片付けているか、古いアーカイブのチャンネルを消している最中か（閉じるときに待つ）。
     fn background_cleaning(&self) -> bool {
-        !self.cleaning_worktrees.is_empty() || !self.deleting.is_empty()
+        !self.cleaning_worktrees.is_empty() || !self.core.deleting.is_empty()
     }
 
     /// 閉じる要求で片付けを待っている間に、片付けが終わるか締め切りが来たら、もう一度閉じに行きます。
@@ -8094,7 +7871,7 @@ impl TanacodeApp {
     /// 古いアーカイブとして消している最中か: 糸に積んであるか、データベースに消し始めの印がある（途中で止まった
     /// ものは、起動し直しても印で分かる）。消している最中のものは戻せません。
     fn delete_in_progress(&self, kind: crate::archive_retention::Kind, id: &str) -> bool {
-        self.deleting.contains(&(kind, id.to_owned()))
+        self.core.deleting.contains(&(kind, id.to_owned()))
             || self
                 .core
                 .db
@@ -8105,8 +7882,8 @@ impl TanacodeApp {
     /// 古いアーカイブを片付ける頃なら片付けます（起動して `FIRST_DELAY_SECS` のあと、そのあとは `INTERVAL_SECS` ごと）。
     fn prune_archives_when_due(&mut self, now: f64) {
         use crate::archive_retention::{FIRST_DELAY_SECS, INTERVAL_SECS};
-        let Some(at) = self.archive_prune_at else {
-            self.archive_prune_at = Some(now + FIRST_DELAY_SECS);
+        let Some(at) = self.core.archive_prune_at else {
+            self.core.archive_prune_at = Some(now + FIRST_DELAY_SECS);
             // 前に消し始めて途中で止まったものは、最初の片付けを待たずにすぐ消し切る。
             self.resume_started_deletions();
             return;
@@ -8114,7 +7891,7 @@ impl TanacodeApp {
         if now < at {
             return;
         }
-        self.archive_prune_at = Some(now + INTERVAL_SECS);
+        self.core.archive_prune_at = Some(now + INTERVAL_SECS);
         self.prune_archives(store::now_secs());
     }
 
@@ -8164,22 +7941,23 @@ impl TanacodeApp {
     /// （データベースとフォルダを読むため）、届くまでは前の見通しを返す。
     fn prune_preview(&mut self, now: f64) -> crate::archive_retention::Preview {
         use crate::archive_retention::{PREVIEW_REFRESH_SECS, preview};
-        if let Some(receiver) = &self.prune_preview.loading {
+        if let Some(receiver) = &self.core.prune_preview.loading {
             match receiver.try_recv() {
                 Ok(shown) => {
-                    self.prune_preview.shown = shown;
-                    self.prune_preview.at = Some(now);
-                    self.prune_preview.loading = None;
+                    self.core.prune_preview.shown = shown;
+                    self.core.prune_preview.at = Some(now);
+                    self.core.prune_preview.loading = None;
                 }
-                Err(mpsc::TryRecvError::Disconnected) => self.prune_preview.loading = None,
+                Err(mpsc::TryRecvError::Disconnected) => self.core.prune_preview.loading = None,
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
         let fresh = self
+            .core
             .prune_preview
             .at
             .is_some_and(|at| now - at < PREVIEW_REFRESH_SECS);
-        if !fresh && self.prune_preview.loading.is_none() {
+        if !fresh && self.core.prune_preview.loading.is_none() {
             let facts = self.candidate_facts();
             let current = self.archive_retention();
             match self.core.db.as_ref().and_then(Db::file_path) {
@@ -8193,7 +7971,7 @@ impl TanacodeApp {
                         let _ = tx.send(preview(&candidates, current, store::now_secs()));
                         ctx.request_repaint();
                     });
-                    self.prune_preview.loading = Some(rx);
+                    self.core.prune_preview.loading = Some(rx);
                 }
                 // メモリの上のデータベース（ほかのつながりで開けない）は、その場で数える。
                 None => {
@@ -8203,12 +7981,13 @@ impl TanacodeApp {
                         .as_ref()
                         .map(|db| build_candidates(db, &facts))
                         .unwrap_or_default();
-                    self.prune_preview.shown = preview(&candidates, current, store::now_secs());
-                    self.prune_preview.at = Some(now);
+                    self.core.prune_preview.shown =
+                        preview(&candidates, current, store::now_secs());
+                    self.core.prune_preview.at = Some(now);
                 }
             }
         }
-        self.prune_preview.shown.clone()
+        self.core.prune_preview.shown.clone()
     }
 
     /// 設定の日数より前に最後に動いた、アーカイブしたチャンネルを丸ごと消します（`now` は今の時刻・秒）。
@@ -8222,7 +8001,7 @@ impl TanacodeApp {
         }
         for candidate in self.prune_candidates() {
             let target = (candidate.kind, candidate.id.clone());
-            if self.pruning.contains_key(&target) || self.deleting.contains(&target) {
+            if self.core.pruning.contains_key(&target) || self.core.deleting.contains(&target) {
                 continue;
             }
             match decide(&candidate, retention, now) {
@@ -8258,9 +8037,9 @@ impl TanacodeApp {
                     }
                     if wait.pending.is_empty() {
                         // どれも片付けを始められなかった（消さずに残し、次の回にまた試す）。
-                        self.prune_round.worktree_failed += 1;
+                        self.core.prune_round.worktree_failed += 1;
                     } else {
-                        self.pruning.insert(target, wait);
+                        self.core.pruning.insert(target, wait);
                     }
                 }
             }
@@ -8273,6 +8052,7 @@ impl TanacodeApp {
     /// なら消さない）、消すと決まったときだけ消します。片付かないものがあれば消さずに残します（次の回にまた試す）。
     fn prune_worktree_done(&mut self, key: &str, cleaned: bool) {
         let Some(target) = self
+            .core
             .pruning
             .iter()
             .find(|(_, wait)| wait.pending.contains(key))
@@ -8280,7 +8060,7 @@ impl TanacodeApp {
         else {
             return;
         };
-        let Some(wait) = self.pruning.get_mut(&target) else {
+        let Some(wait) = self.core.pruning.get_mut(&target) else {
             return;
         };
         wait.pending.remove(key);
@@ -8290,10 +8070,10 @@ impl TanacodeApp {
         }
         let failed = wait.failed;
         let now = wait.now;
-        self.pruning.remove(&target);
+        self.core.pruning.remove(&target);
         let (kind, id) = target;
         if failed {
-            self.prune_round.worktree_failed += 1;
+            self.core.prune_round.worktree_failed += 1;
         } else {
             let decision = self
                 .prune_candidates()
@@ -8309,7 +8089,7 @@ impl TanacodeApp {
                     self.start_delete(kind, &id, now);
                 }
                 Some(crate::archive_retention::Decision::CleanupThenDelete(_)) => {
-                    self.prune_round.worktree_failed += 1;
+                    self.core.prune_round.worktree_failed += 1;
                 }
                 _ => {}
             }
@@ -8335,7 +8115,7 @@ impl TanacodeApp {
             .and_then(|db| db.started_deletions().ok())
             .unwrap_or_default();
         for (kind, id) in started {
-            if !self.deleting.contains(&(kind, id.clone())) {
+            if !self.core.deleting.contains(&(kind, id.clone())) {
                 self.queue_delete(kind, &id, store::now_secs(), true);
             }
         }
@@ -8374,7 +8154,7 @@ impl TanacodeApp {
             self.archive_deleted(kind, id.to_owned(), members, result);
             return;
         };
-        self.deleting.insert((kind, id.to_owned()));
+        self.core.deleting.insert((kind, id.to_owned()));
         let mut job = DeleteJob {
             db_path: path,
             data_dir,
@@ -8390,7 +8170,7 @@ impl TanacodeApp {
             match self.delete_worker().send(job) {
                 Ok(()) => return,
                 Err(mpsc::SendError(back)) => {
-                    self.delete_jobs = None;
+                    self.core.delete_jobs = None;
                     job = back;
                 }
             }
@@ -8406,13 +8186,13 @@ impl TanacodeApp {
     /// 古いアーカイブのチャンネルを消す、ただ 1 本の裏の糸への送り口（まだ無ければ立てる）。
     /// アプリの非同期の実行器ではなく自前の糸にする（受け口で待ち続けるので、実行器を閉じるときに止めないため）。
     fn delete_worker(&mut self) -> Sender<DeleteJob> {
-        if let Some(jobs) = &self.delete_jobs {
+        if let Some(jobs) = &self.core.delete_jobs {
             return jobs.clone();
         }
         let (jobs, receiver) = mpsc::channel::<DeleteJob>();
-        let results = self.archive_deletes.0.clone();
+        let results = self.core.archive_deletes.0.clone();
         let ctx = self.ctx.clone();
-        let gate = self.prune_gate.clone();
+        let gate = self.core.prune_gate.clone();
         let spawned = std::thread::Builder::new()
             .name("archive-prune".to_owned())
             .spawn(move || {
@@ -8443,17 +8223,17 @@ impl TanacodeApp {
                 }
             });
         if spawned.is_ok() {
-            self.delete_jobs = Some(jobs.clone());
+            self.core.delete_jobs = Some(jobs.clone());
         }
         jobs
     }
 
     /// 裏で消したチャンネルの結果を受け取ります。消している最中は、糸が決め直すのに使う設定と様子を渡し直します。
     fn finish_archive_deletes(&mut self) {
-        while let Ok((kind, id, members, result)) = self.archive_deletes.1.try_recv() {
+        while let Ok((kind, id, members, result)) = self.core.archive_deletes.1.try_recv() {
             self.archive_deleted(kind, id, members, result);
         }
-        if !self.deleting.is_empty() {
+        if !self.core.deleting.is_empty() {
             self.share_prune_gate();
         }
     }
@@ -8462,6 +8242,7 @@ impl TanacodeApp {
     fn share_prune_gate(&self) {
         let shared = (self.archive_retention(), self.candidate_facts());
         *self
+            .core
             .prune_gate
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(shared);
@@ -8478,9 +8259,9 @@ impl TanacodeApp {
         result: Result<crate::archive_retention::Outcome, String>,
     ) {
         use crate::archive_retention::{Kind, Outcome};
-        self.deleting.remove(&(kind, id.clone()));
+        self.core.deleting.remove(&(kind, id.clone()));
         match result {
-            Ok(Outcome::Withdrawn) => self.prune_round.withdrawn += 1,
+            Ok(Outcome::Withdrawn) => self.core.prune_round.withdrawn += 1,
             Ok(Outcome::Deleted(deleted)) => {
                 match kind {
                     Kind::Channel => {
@@ -8519,13 +8300,13 @@ impl TanacodeApp {
                         }
                     }
                 }
-                self.archived_channel_count = None;
+                self.core.archived_channel_count = None;
                 // 古いアーカイブを消す設定の、数と名前も数え直す。
-                self.prune_preview.forget();
+                self.core.prune_preview.forget();
                 // 投稿の検索が覚えているアーカイブしたチャンネルも読み直す。
                 self.post_search.forget_archived();
-                self.prune_round.deleted += 1;
-                self.prune_round.file_failed += deleted.file_failed;
+                self.core.prune_round.deleted += 1;
+                self.core.prune_round.file_failed += deleted.file_failed;
             }
             Ok(Outcome::Gone) => {}
             Err(error) => {
@@ -8534,10 +8315,10 @@ impl TanacodeApp {
                     Kind::Agent => "エージェント",
                 };
                 eprintln!("古いアーカイブの{what}（{id}）を削除できませんでした: {error}");
-                self.prune_round.delete_failed += 1;
+                self.core.prune_round.delete_failed += 1;
             }
         }
-        self.prune_preview.forget();
+        self.core.prune_preview.forget();
         // 投稿の検索が覚えているアーカイブしたチャンネルも読み直す。
         self.post_search.forget_archived();
         self.report_prune_round();
@@ -8545,12 +8326,12 @@ impl TanacodeApp {
 
     /// 待っている片付けと削除が無くなったら、消した数と残した数をわけごとに知らせ、数え直します（黙って消さない）。
     fn report_prune_round(&mut self) {
-        self.prune_round.pending = self.pruning.len() + self.deleting.len();
-        if self.prune_round.waiting() || !self.prune_round.has_news() {
+        self.core.prune_round.pending = self.core.pruning.len() + self.core.deleting.len();
+        if self.core.prune_round.waiting() || !self.core.prune_round.has_news() {
             return;
         }
-        let round = std::mem::take(&mut self.prune_round);
-        self.last_prune_report = Some(round);
+        let round = std::mem::take(&mut self.core.prune_round);
+        self.core.last_prune_report = Some(round);
         let l = self.l.clone();
         let count = |key: &str, count: usize| l.t(key).replace("{count}", &count.to_string());
         if round.deleted > 0 {
@@ -8570,7 +8351,7 @@ impl TanacodeApp {
                 self.notify_warning(count(key, number));
             }
         }
-        self.prune_preview.forget();
+        self.core.prune_preview.forget();
         // 投稿の検索が覚えているアーカイブしたチャンネルも読み直す。
         self.post_search.forget_archived();
         // 開いているアーカイブの一覧を読み直す（消した行を外す）。
@@ -8733,9 +8514,9 @@ impl TanacodeApp {
         if self.delete_in_progress(crate::archive_retention::Kind::Channel, id) {
             return Err(RestoreRefusal::Deleting);
         }
-        self.archived_channel_count = None;
+        self.core.archived_channel_count = None;
         // 古いアーカイブを消す設定の、数と名前も数え直す。
-        self.prune_preview.forget();
+        self.core.prune_preview.forget();
         // 投稿の検索が覚えているアーカイブしたチャンネルも読み直す。
         self.post_search.forget_archived();
         let Some(mut channel) = self
@@ -8768,7 +8549,7 @@ impl TanacodeApp {
         channel.archive = self.core.post_archive.clone();
         // 戻すときも、全部を読んだまま、裏の糸で要約を作ってから窓を縮める（起動時と同じ）。
         if self.core.post_archive.is_open() {
-            self.shrink_wanted.insert(channel.id.clone());
+            self.core.shrink_wanted.insert(channel.id.clone());
         }
         self.core.channels.push(channel);
         let index = self.core.channels.len() - 1;
@@ -8800,9 +8581,9 @@ impl TanacodeApp {
     /// チャンネルを完了として閉じ、そのエージェントも一緒にアーカイブします。
     /// エージェントのだれかが動いている間は閉じません。
     fn archive_channel(&mut self, index: usize) {
-        self.archived_channel_count = None;
+        self.core.archived_channel_count = None;
         // 古いアーカイブを消す設定の、数と名前も数え直す。
-        self.prune_preview.forget();
+        self.core.prune_preview.forget();
         // 投稿の検索が覚えているアーカイブしたチャンネルも読み直す。
         self.post_search.forget_archived();
         let members: Vec<usize> = self.core.channels[index]
@@ -10083,7 +9864,7 @@ impl TanacodeApp {
         }
         match held.archive.place(&held.id, id) {
             crate::channel_counts::MarkPlace::At(at, _) if at < held.posts.first() => {
-                self.window_wants.push((held.id.clone(), at));
+                self.core.window_wants.push((held.id.clone(), at));
                 // 頼めなければ（保存しない・裏の糸を立てられない）、知らせて外した（`widen_failed`）。
                 if self.request_widen(channel) {
                     Ok(false)
@@ -10105,9 +9886,11 @@ impl TanacodeApp {
         let held = &self.core.channels[channel];
         let first = held.posts.first();
         let id = held.id.clone();
-        self.window_wants
+        self.core
+            .window_wants
             .retain(|(want, at)| *want != id || *at < first);
         let Some(at) = self
+            .core
             .window_wants
             .iter()
             .filter(|(want, _)| *want == id)
@@ -10122,7 +9905,7 @@ impl TanacodeApp {
             from,
             to: first,
             since: self.core.edit_seq,
-            generation: self.window_generation,
+            generation: self.core.window_generation,
         });
         if self.core.window.send(job) {
             return true;
@@ -10135,7 +9918,7 @@ impl TanacodeApp {
     /// スレッドを外します（窓の外のまま、読み込み中で残さない）。
     fn widen_failed(&mut self, channel: usize, error: impl std::fmt::Display) {
         let id = self.core.channels[channel].id.clone();
-        self.window_wants.retain(|(want, _)| *want != id);
+        self.core.window_wants.retain(|(want, _)| *want != id);
         if self.view() == View::Channel(channel) {
             if self
                 .scroll_to_post
@@ -10157,14 +9940,14 @@ impl TanacodeApp {
     /// DB は手元と同じでなければならないので、先に手元の変えた所を書きます（書けなければ、このフレームは頼まない）。
     /// 作っている間の手元の直しは控え（`Posts::track`）、受け取るときにその区切りだけ手元から作り直します。
     fn request_builds(&mut self) {
-        let wanted: Vec<String> = self.shrink_wanted.iter().cloned().collect();
+        let wanted: Vec<String> = self.core.shrink_wanted.iter().cloned().collect();
         for id in wanted {
             let Some(index) = self.core.channel_index(&id) else {
-                self.shrink_wanted.remove(&id);
+                self.core.shrink_wanted.remove(&id);
                 continue;
             };
             if self.core.channels[index].posts.first() > 0 || self.core.channels[index].archived {
-                self.shrink_wanted.remove(&id);
+                self.core.shrink_wanted.remove(&id);
                 continue;
             }
             if self.core.window.building(&id) || !self.flushed_for_window(index) {
@@ -10181,7 +9964,7 @@ impl TanacodeApp {
             };
             held.posts.track();
             if !self.core.window.send(crate::post_window::Job::Build(job)) {
-                self.shrink_wanted.remove(&id);
+                self.core.shrink_wanted.remove(&id);
             }
         }
     }
@@ -10208,9 +9991,9 @@ impl TanacodeApp {
             let left = at - now;
             wait = Some(wait.map_or(left, |wait| wait.min(left)));
         };
-        let due = match self.trim_due {
+        let due = match self.core.trim_due {
             Some(at) if now >= at => {
-                self.trim_due = None;
+                self.core.trim_due = None;
                 true
             }
             Some(at) => {
@@ -10221,24 +10004,24 @@ impl TanacodeApp {
         };
         // 頼み直してよい時刻が来たチャンネルは、見ているチャンネルでもここで見る（もう広がっていなければ外すだけ）。
         let mut retried = HashSet::new();
-        let widened = &self.widened;
-        self.trim_retry.retain(|id, at| {
+        let widened = &self.core.widened;
+        self.core.trim_retry.retain(|id, at| {
             if now < *at && widened.contains(id) {
                 return true;
             }
             retried.insert(id.clone());
             false
         });
-        for at in self.trim_retry.values() {
+        for at in self.core.trim_retry.values() {
             wait_until(*at);
         }
-        for id in &self.widened {
+        for id in &self.core.widened {
             // スマホが開いている間は捨てない（捨てると、また読み足すことになる）。
-            if self.trim_retry.contains_key(id) || self.phone_reads(id) {
+            if self.core.trim_retry.contains_key(id) || self.phone_reads(id) {
                 continue;
             }
             if due || retried.contains(id) || viewed.as_ref() != Some(id) {
-                self.trim_wanted.insert(id.clone());
+                self.core.trim_wanted.insert(id.clone());
             }
         }
         if let Some(wait) = wait {
@@ -10259,8 +10042,8 @@ impl TanacodeApp {
 
     /// チャンネル `id` の遠い所を捨てる頼みが失敗した: 広がった印を戻し、`TRIM_RETRY` 後まで頼み直しません。
     fn trim_failed(&mut self, id: &str) {
-        self.widened.insert(id.to_owned());
-        self.trim_retry.insert(
+        self.core.widened.insert(id.to_owned());
+        self.core.trim_retry.insert(
             id.to_owned(),
             std::time::Instant::now() + crate::post_window::TRIM_RETRY,
         );
@@ -10271,16 +10054,16 @@ impl TanacodeApp {
     /// チャンネルは、書けるまで頼みません（`flushed_for_window`）。外せる所が無ければ、見ていないチャンネルは
     /// 広がった印も外します（見ているチャンネルは、一番下に戻ったときなどにまた見る）。
     fn request_trims(&mut self) {
-        let wanted: Vec<String> = self.trim_wanted.iter().cloned().collect();
+        let wanted: Vec<String> = self.core.trim_wanted.iter().cloned().collect();
         for id in wanted {
             let Some(index) = self.core.channel_index(&id) else {
-                self.trim_wanted.remove(&id);
-                self.widened.remove(&id);
+                self.core.trim_wanted.remove(&id);
+                self.core.widened.remove(&id);
                 continue;
             };
             // 頼み直してよい時刻の前（一番下に戻ったなど、ほかの出来事で入った）: 頼まず、時刻に `collect_trims` が見る。
-            if self.trim_retry.contains_key(&id) {
-                self.trim_wanted.remove(&id);
+            if self.core.trim_retry.contains_key(&id) {
+                self.core.trim_wanted.remove(&id);
                 continue;
             }
             if self.core.window.building(&id)
@@ -10289,14 +10072,14 @@ impl TanacodeApp {
             {
                 continue;
             }
-            self.trim_wanted.remove(&id);
+            self.core.trim_wanted.remove(&id);
             let Some(to) = self.trim_target(index) else {
                 if self.view() != View::Channel(index) {
-                    self.widened.remove(&id);
+                    self.core.widened.remove(&id);
                 }
                 continue;
             };
-            self.widened.remove(&id);
+            self.core.widened.remove(&id);
             let held = &mut self.core.channels[index];
             let job = crate::post_window::BuildJob {
                 channel: id.clone(),
@@ -10451,7 +10234,7 @@ impl TanacodeApp {
         let from = first.saturating_sub(crate::post_window::WINDOW_PREPEND_CHUNKS * chunk);
         // `head_for` は WINDOW_MARGIN 前の区切りまで広げるので、その分だけ先を頼む。
         let at = (from + crate::post_window::WINDOW_MARGIN).min(first - 1);
-        self.window_wants.push((held.id.clone(), at));
+        self.core.window_wants.push((held.id.clone(), at));
         self.request_widen(index);
     }
 
@@ -10465,13 +10248,13 @@ impl TanacodeApp {
     ) {
         let trim = job.to.is_some();
         let Some(index) = self.core.channel_index(&job.channel) else {
-            self.shrink_wanted.remove(&job.channel);
+            self.core.shrink_wanted.remove(&job.channel);
             return;
         };
         let held = &mut self.core.channels[index];
         let edits = held.posts.take_edits();
         if held.posts.first() != job.from {
-            self.shrink_wanted.remove(&job.channel);
+            self.core.shrink_wanted.remove(&job.channel);
             return;
         }
         let crate::post_window::Built {
@@ -10483,7 +10266,7 @@ impl TanacodeApp {
             // 作れなければ、縮めずに全部を持ち続ける（前と同じ）。遠い所を捨てるときは、広がった印を戻し、見ている・
             // 見ていないによらず `TRIM_RETRY` 後まで頼み直さない（`trim_failed`・`collect_trims`）。
             Err(_) => {
-                self.shrink_wanted.remove(&job.channel);
+                self.core.shrink_wanted.remove(&job.channel);
                 if trim {
                     self.trim_failed(&job.channel);
                 }
@@ -10493,8 +10276,8 @@ impl TanacodeApp {
         // 位置の分からない変え方をした（まれ）: 作り直す（次のフレームでまた頼む）。
         let Some(edits) = edits else {
             if trim {
-                self.trim_wanted.insert(job.channel.clone());
-                self.widened.insert(job.channel.clone());
+                self.core.trim_wanted.insert(job.channel.clone());
+                self.core.widened.insert(job.channel.clone());
             }
             return;
         };
@@ -10521,17 +10304,17 @@ impl TanacodeApp {
         // 作り直しを頼む。
         if !self.flushed_for_window(index) {
             if trim {
-                self.trim_wanted.insert(job.channel.clone());
-                self.widened.insert(job.channel.clone());
+                self.core.trim_wanted.insert(job.channel.clone());
+                self.core.widened.insert(job.channel.clone());
             }
             return;
         }
-        self.shrink_wanted.remove(&job.channel);
+        self.core.shrink_wanted.remove(&job.channel);
         let first = head.min(self.shrink_limit(index, trim));
         // 遠い所を捨てるときは、受け取るときの見ている所で決め直しても `TRIM_MIN` 以上外せるときだけ（頼んでから上へ
         // 戻した: 少しだけ捨てて、すぐ読み直すことはしない）。広がった印は残し、次の出来事でまた見る。
         if trim && first < job.from + crate::post_window::TRIM_MIN {
-            self.widened.insert(job.channel.clone());
+            self.core.widened.insert(job.channel.clone());
             return;
         }
         if first <= job.from {
@@ -10667,14 +10450,14 @@ impl TanacodeApp {
                                     .as_ref()
                                     .is_some_and(|post| head_hidden(post, &counts))
                                 {
-                                    self.head_settled = Some(job);
+                                    self.core.head_settled = Some(job);
                                 }
                             }
                         }
                         // 読めなければ、しばらく頼み直さない（見た目だけなので知らせない）。読む口の待ちとは
                         // 分け（受信箱の行を消さない）、読み直してよくなる時刻に描き直しを頼む。
                         Err(_) => {
-                            self.head_retry_at =
+                            self.core.head_retry_at =
                                 Some(std::time::Instant::now() + crate::channel::ARCHIVE_RETRY);
                             self.ctx
                                 .request_repaint_after(crate::channel::ARCHIVE_RETRY);
@@ -10695,7 +10478,7 @@ impl TanacodeApp {
                     match read {
                         // 読んでいる間に覚えを捨てていれば（直した）、覚えない。次に描くときに読み直しを頼む。
                         Ok(found) => {
-                            self.inbox_read_failed = false;
+                            self.core.inbox_read_failed = false;
                             self.core.channels[at]
                                 .archive
                                 .remember(&channel, forgets, &ids, found);
@@ -10704,7 +10487,7 @@ impl TanacodeApp {
                         // 知らせは、続けて読めない間は初めの 1 度だけ。
                         Err(error) => {
                             self.core.channels[at].archive.fail();
-                            if !std::mem::replace(&mut self.inbox_read_failed, true) {
+                            if !std::mem::replace(&mut self.core.inbox_read_failed, true) {
                                 let detail = error.detail(|key| self.l.t(key));
                                 self.notify_failure("post_read_failed", detail);
                             }
@@ -10733,6 +10516,7 @@ impl TanacodeApp {
         };
         if held.posts.first() == 0
             || self
+                .core
                 .head_retry_at
                 .is_some_and(|at| std::time::Instant::now() < at)
         {
@@ -10759,10 +10543,10 @@ impl TanacodeApp {
         };
         // 同じ窓の頭と直しの番号で読んだ答えが、まだ直下に出ない形だった: 何かが変わるまで続けて頼まない（読む→起こす→
         // 頼むを回し続けない）。
-        if self.head_settled.as_ref() == Some(&job) {
+        if self.core.head_settled.as_ref() == Some(&job) {
             return;
         }
-        self.head_retry_at = None;
+        self.core.head_retry_at = None;
         self.core.window.send(crate::post_window::Job::Head(job));
     }
 
@@ -10777,15 +10561,16 @@ impl TanacodeApp {
                 .map(|channel| channel.id.clone()),
             _ => None,
         };
-        let before = self.window_wants.len();
-        self.window_wants
+        let before = self.core.window_wants.len();
+        self.core
+            .window_wants
             .retain(|(want, _)| viewed.as_ref() == Some(want));
         if viewed.is_none() || self.open_thread != self.pending_thread_line {
             self.pending_thread_line = None;
         }
         // 待ちを外したら世代を進める（外した待ちのために頼んだ読みの答えは、戻ってきても使わない）。
-        if self.window_wants.len() != before {
-            self.window_generation += 1;
+        if self.core.window_wants.len() != before {
+            self.core.window_generation += 1;
         }
     }
 
@@ -10798,14 +10583,15 @@ impl TanacodeApp {
         let channel = job.channel.as_str();
         let Some(index) = self.core.channel_index(channel) else {
             // チャンネルが無くなった: 待ちも外す。
-            self.window_wants.retain(|(want, _)| want != channel);
+            self.core.window_wants.retain(|(want, _)| want != channel);
             return;
         };
         // 読んでいる間に別の所へ移った（戻ってきた後も）: 外した待ちの答えは使わない（世代が違う）。見ていない
         // チャンネルも広げない。戻ったら、そのときの位置から頼み直す。
         // スマホが開いているチャンネルは、Mac で見ていなくても広げる。
         if !self.phone_reads(channel)
-            && (job.generation != self.window_generation || self.view() != View::Channel(index))
+            && (job.generation != self.core.window_generation
+                || self.view() != View::Channel(index))
         {
             return;
         }
@@ -10837,8 +10623,9 @@ impl TanacodeApp {
                 }
                 // 広がった窓は、見なくなった・一番下に戻った・`TRIM_AFTER` が経ったときに遠い所を捨てる（時間は、
                 // その時刻に画面を起こして見る。`collect_trims`）。読み足すたびに、時刻を先へ送る。
-                self.widened.insert(channel.to_owned());
-                self.trim_due = Some(std::time::Instant::now() + crate::post_window::TRIM_AFTER);
+                self.core.widened.insert(channel.to_owned());
+                self.core.trim_due =
+                    Some(std::time::Instant::now() + crate::post_window::TRIM_AFTER);
                 self.request_widen(index);
                 // 根が窓より前だったスレッドの未読の線は、広げたあとに決める。
                 if let (View::Channel(view), Some(root)) =
@@ -19102,10 +18889,10 @@ impl TanacodeApp {
             // 頼み直してよい時刻を待っている間は見ない（時刻に `collect_trims` が見る）。
             if *bottom
                 && !was_bottom
-                && self.widened.contains(id)
-                && !self.trim_retry.contains_key(id)
+                && self.core.widened.contains(id)
+                && !self.core.trim_retry.contains_key(id)
             {
-                self.trim_wanted.insert(id.clone());
+                self.core.trim_wanted.insert(id.clone());
             }
             self.core.viewing.bottom.top = top_bottom;
         }
@@ -26868,7 +26655,7 @@ impl TanacodeApp {
             "me": { "name": self.user_name(), "status": self.core.presence.status().id() },
             "unread": self.phone_unread(),
             "channels": groups,
-            "archived": self.archived_channel_count.unwrap_or_default(),
+            "archived": self.core.archived_channel_count.unwrap_or_default(),
         })
         .to_string();
         let mut tools = HashMap::new();
@@ -30687,10 +30474,10 @@ impl TanacodeApp {
         }
         self.core.settings.archive_retention = chosen;
         self.save_settings();
-        self.prune_preview.forget();
+        self.core.prune_preview.forget();
         // 投稿の検索が覚えているアーカイブしたチャンネルも読み直す。
         self.post_search.forget_archived();
-        self.archive_prune_at = Some(now + crate::archive_retention::FIRST_DELAY_SECS);
+        self.core.archive_prune_at = Some(now + crate::archive_retention::FIRST_DELAY_SECS);
     }
 
     /// 古いアーカイブを消す設定: 日数（7・30・90・消さない）。消す前に何が消えるか分かるよう、選ぶ一覧の日数ごとに
@@ -61181,7 +60968,7 @@ mod tests {
             app.core.saved_posts.get(&id),
             Some(&app.core.channels[0].posts.rev())
         );
-        assert!(app.shrink_wanted.is_empty());
+        assert!(app.core.shrink_wanted.is_empty());
     }
 
     #[test]
@@ -61603,7 +61390,7 @@ mod tests {
         }
         assert_eq!(harness.state().core.channels[0].posts.first(), 0);
         let id = harness.state().core.channels[0].id.clone();
-        assert!(harness.state().widened.contains(&id));
+        assert!(harness.state().core.widened.contains(&id));
     }
 
     /// `mixed(n)` の直下の根の ID（全部）。
@@ -61635,7 +61422,7 @@ mod tests {
         let app = harness.state();
         assert_eq!(app.core.channels[0].posts.first(), 1600);
         assert_eq!(app.core.channels[0].posts.len(), 400);
-        assert!(app.widened.is_empty() && app.trim_wanted.is_empty());
+        assert!(app.core.widened.is_empty() && app.core.trim_wanted.is_empty());
         assert_eq!(counted(app, &roots), before);
         // 外した投稿は DB にあるので、書き直さない（書いた版も合わせた）。
         assert_eq!(
@@ -61657,7 +61444,7 @@ mod tests {
         assert!(!top.bottom);
         let before = post_top(&harness, &top.post);
         // 読み足してから `TRIM_AFTER` が経った（その時刻に起きたフレーム）。
-        harness.state_mut().trim_due = Some(std::time::Instant::now());
+        harness.state_mut().core.trim_due = Some(std::time::Instant::now());
         harness.run_steps(12);
         // 見えている一番上（p-2795 あたり）から `TRIM_KEEP_ABOVE` 前の区切りの頭まで残す。
         let first = harness.state().core.channels[0].posts.first();
@@ -61692,8 +61479,8 @@ mod tests {
         widen_to_top(&mut harness);
         for (what, keep) in keeps {
             keep(harness.state_mut(), &id);
-            harness.state_mut().widened.insert(id.clone());
-            harness.state_mut().trim_due = Some(std::time::Instant::now());
+            harness.state_mut().core.widened.insert(id.clone());
+            harness.state_mut().core.trim_due = Some(std::time::Instant::now());
             harness.run_steps(6);
             let app = harness.state();
             assert!(
@@ -61713,7 +61500,7 @@ mod tests {
             id.clone(),
             "下書き".to_owned(),
         )]);
-        app.widened.insert(id.clone());
+        app.core.widened.insert(id.clone());
         app.select_channel(other);
         harness.run_steps(6);
         let app = harness.state();
@@ -61722,7 +61509,7 @@ mod tests {
         // 下書きを送った（無くなった）ら、捨てる。
         let app = harness.state_mut();
         app.drafts = draft::Drafts::default();
-        app.widened.insert(id.clone());
+        app.core.widened.insert(id.clone());
         harness.run_steps(6);
         assert_eq!(harness.state().core.channels[0].posts.first(), 2600);
     }
@@ -61765,12 +61552,12 @@ mod tests {
             .read
             .set(channel::ReadPlace::Top, "p-2999".to_owned());
         app.save_channel(0);
-        app.shrink_wanted.clear();
+        app.core.shrink_wanted.clear();
         let id = app.core.channels[0].id.clone();
         let roots = mixed_roots(3000);
         // 1. 頼んだ（その場で読んで答えが待っている）あとに、外す範囲の投稿のメンションを消す。
-        app.widened.insert(id.clone());
-        app.trim_wanted.insert(id.clone());
+        app.core.widened.insert(id.clone());
+        app.core.trim_wanted.insert(id.clone());
         app.request_trims();
         assert!(!app.core.window.idle());
         let changed = app.change_post(0, "p-302", |post| {
@@ -61783,7 +61570,7 @@ mod tests {
         assert_eq!(app.core.channels[0].posts.first(), 2600);
         // DB から全部を読み直したアプリと同じ数。
         let mut reread = open_store(dir.path(), data.path());
-        reread.shrink_wanted.clear();
+        reread.core.shrink_wanted.clear();
         assert_eq!(counted(&app, &roots), counted(&reread, &roots));
         // 2. 頼んだあとに窓が動いた（読み足した）: 答えは捨てる。
         let job = crate::post_window::BuildJob {
@@ -61823,14 +61610,17 @@ mod tests {
                  idle={} widening={} building={} pin={:?} scroll_to={:?} top={:?} bottom={:?} \
                  user_scrolled={} repaint={:?}",
                 app.core.channels[0].posts.first(),
-                app.trim_due.map(|at| at.saturating_duration_since(now)),
+                app.core
+                    .trim_due
+                    .map(|at| at.saturating_duration_since(now)),
                 app.trim_wait,
-                app.trim_retry
+                app.core
+                    .trim_retry
                     .values()
                     .map(|at| at.saturating_duration_since(now))
                     .collect::<Vec<_>>(),
-                app.widened.len(),
-                app.trim_wanted.len(),
+                app.core.widened.len(),
+                app.core.trim_wanted.len(),
                 app.core.window.idle(),
                 app.core.window.widening(&app.core.channels[0].id),
                 app.core.window.building(&app.core.channels[0].id),
@@ -61849,6 +61639,7 @@ mod tests {
         harness.run_steps(12);
         let due = harness
             .state()
+            .core
             .trim_due
             .unwrap_or_else(|| panic!("{}", dump(&harness, "読み足したら捨てる時刻を決める")));
         let left = due - std::time::Instant::now();
@@ -61865,6 +61656,7 @@ mod tests {
         // 今の時刻から残りを出す（頼んだフレームより後に測るので、残りは頼んだ待ちより少しだけ短い）。
         let left = harness
             .state()
+            .core
             .trim_due
             .unwrap_or_else(|| panic!("{}", dump(&harness, step)))
             - std::time::Instant::now();
@@ -61885,7 +61677,8 @@ mod tests {
         );
         assert!(repaint_delay(&harness) <= wait, "{}", dump(&harness, step));
         // 時刻を近くにすると、頼む待ちも短くなる（毎フレーム残りから決める）。
-        harness.state_mut().trim_due = Some(std::time::Instant::now() + Duration::from_secs(5));
+        harness.state_mut().core.trim_due =
+            Some(std::time::Instant::now() + Duration::from_secs(5));
         harness.run_steps(1);
         let step = "時刻を近くしたフレーム";
         let wait = harness
@@ -61907,11 +61700,11 @@ mod tests {
             "{}",
             dump(&harness, "捨てる前")
         );
-        harness.state_mut().trim_due = Some(std::time::Instant::now());
+        harness.state_mut().core.trim_due = Some(std::time::Instant::now());
         harness.run_steps(1);
         let step = "時刻が来たフレーム";
         assert!(
-            harness.state().trim_due.is_none(),
+            harness.state().core.trim_due.is_none(),
             "{}",
             dump(&harness, step)
         );
@@ -61928,7 +61721,7 @@ mod tests {
             let app = harness.state();
             assert_eq!(app.trim_wait, None, "{}", dump(&harness, &step));
             assert!(
-                app.trim_due.is_none() && app.trim_retry.is_empty(),
+                app.core.trim_due.is_none() && app.core.trim_retry.is_empty(),
                 "{}",
                 dump(&harness, &step)
             );
@@ -61945,7 +61738,7 @@ mod tests {
             .read
             .set(channel::ReadPlace::Top, "p-2999".to_owned());
         app.save_channel(0);
-        app.shrink_wanted.clear();
+        app.core.shrink_wanted.clear();
         let id = app.core.channels[0].id.clone();
         let job = |to: usize| crate::post_window::BuildJob {
             channel: id.clone(),
@@ -61958,12 +61751,12 @@ mod tests {
         // 1. 作れなかった: 広がった印を戻し、`TRIM_RETRY` 後に見る。
         app.core.channels[0].posts.track();
         app.window_built(&job(2600), Err(crate::post_window::ReadError::NoDatabase));
-        assert!(app.widened.contains(&id));
-        let due = app.trim_retry[&id];
+        assert!(app.core.widened.contains(&id));
+        let due = app.core.trim_retry[&id];
         assert!(due <= std::time::Instant::now() + crate::post_window::TRIM_RETRY);
         // 2. 受け取るときに、直している投稿で `TRIM_MIN` より少なくしか外せない: 捨てず、印は残す。
-        app.widened.clear();
-        app.trim_retry.clear();
+        app.core.widened.clear();
+        app.core.trim_retry.clear();
         app.editing_post = Some("p-500".to_owned());
         let chunks: Vec<_> = (0..13)
             .map(|index| {
@@ -61986,7 +61779,7 @@ mod tests {
             }),
         );
         assert_eq!(app.core.channels[0].posts.first(), 0);
-        assert!(app.widened.contains(&id));
+        assert!(app.core.widened.contains(&id));
     }
 
     #[test]
@@ -62003,30 +61796,32 @@ mod tests {
         // 見なくなったので捨てようとして、読めずに失敗する。
         harness.state_mut().select_channel(other);
         for _ in 0..40 {
-            if harness.state().trim_retry.contains_key(&id) {
+            if harness.state().core.trim_retry.contains_key(&id) {
                 break;
             }
             harness.run_steps(1);
         }
-        let retry = harness.state().trim_retry[&id];
-        assert!(harness.state().widened.contains(&id));
+        let retry = harness.state().core.trim_retry[&id];
+        assert!(harness.state().core.widened.contains(&id));
         // 頼み直してよい時刻の前は、何フレーム描いても頼み直さない（頼み直して失敗すると、時刻が先へ送られる）。
         for _ in 0..30 {
             harness.run_steps(1);
             let app = harness.state();
-            assert_eq!(app.trim_retry.get(&id), Some(&retry));
+            assert_eq!(app.core.trim_retry.get(&id), Some(&retry));
             assert!(app.core.window.idle());
-            assert!(!app.trim_wanted.contains(&id));
+            assert!(!app.core.trim_wanted.contains(&id));
         }
         assert_eq!(harness.state().core.channels[0].posts.first(), 0);
         // 時刻が来たら 1 度だけ頼み直す（また失敗して、次の時刻が決まる）。
         harness
             .state_mut()
+            .core
             .trim_retry
             .insert(id.clone(), std::time::Instant::now());
         for _ in 0..40 {
             if harness
                 .state()
+                .core
                 .trim_retry
                 .get(&id)
                 .is_some_and(|at| *at > retry)
@@ -62035,26 +61830,31 @@ mod tests {
             }
             harness.run_steps(1);
         }
-        assert!(harness.state().trim_retry[&id] > retry);
+        assert!(harness.state().core.trim_retry[&id] > retry);
         // 頼めない（裏の糸が止まった）ときも、同じ時刻まで頼み直さない。
         harness.state_mut().core.window.stop_thread_for_test();
         harness.state_mut().core.window.inline = false;
         harness
             .state_mut()
+            .core
             .trim_retry
             .insert(id.clone(), std::time::Instant::now());
         harness.run_steps(1);
-        let stopped = harness.state().trim_retry.get(&id).copied();
+        let stopped = harness.state().core.trim_retry.get(&id).copied();
         for _ in 0..30 {
             harness.run_steps(1);
-            assert_eq!(harness.state().trim_retry.get(&id).copied(), stopped);
+            assert_eq!(harness.state().core.trim_retry.get(&id).copied(), stopped);
         }
         // 見ているチャンネルでも: 頼み直してよい時刻の前は、上の方を見てから一番下へ戻しても頼まない（一番下に
         // 戻ったフレームの出来事でも、時刻を待つ）。
         let missing = data.path().join("missing").join("none.db");
         harness.state_mut().core.window = crate::post_window::Worker::new(Some(missing));
         let retry = std::time::Instant::now() + crate::post_window::TRIM_RETRY;
-        harness.state_mut().trim_retry.insert(id.clone(), retry);
+        harness
+            .state_mut()
+            .core
+            .trim_retry
+            .insert(id.clone(), retry);
         harness.state_mut().select_channel(0);
         harness.state_mut().scroll_to_post = Some("p-302".to_owned());
         harness.run_steps(12);
@@ -62070,9 +61870,9 @@ mod tests {
                 .top
                 .as_ref()
                 .is_some_and(|(at, bottom)| *at == id && *bottom);
-            assert_eq!(app.trim_retry.get(&id), Some(&retry));
+            assert_eq!(app.core.trim_retry.get(&id), Some(&retry));
             assert!(app.core.window.idle());
-            assert!(!app.trim_wanted.contains(&id));
+            assert!(!app.core.trim_wanted.contains(&id));
         }
         assert!(reached_bottom, "一番下へ戻っていない");
         assert_eq!(harness.state().core.channels[0].posts.first(), 0);
@@ -62089,7 +61889,7 @@ mod tests {
                 .read
                 .set(channel::ReadPlace::Top, "p-2999".to_owned());
             app.save_channel(0);
-            app.shrink_wanted.clear();
+            app.core.shrink_wanted.clear();
             let chunk = crate::channel_summary::SUMMARY_CHUNK;
             let chunks: Vec<_> = (0..2600 / chunk)
                 .map(|index| {
@@ -62189,7 +61989,7 @@ mod tests {
             .read
             .set(channel::ReadPlace::Top, "p-2999".to_owned());
         app.save_channel(0);
-        app.shrink_wanted.clear();
+        app.core.shrink_wanted.clear();
         let id = app.core.channels[0].id.clone();
         app.core.db.as_ref().unwrap().set_read_only_for_test(true);
         let changed = app.change_post(0, "p-2990", |post| {
@@ -62197,8 +61997,8 @@ mod tests {
             ((), true)
         });
         assert_eq!(changed, Ok(Some(())));
-        app.widened.insert(id.clone());
-        app.trim_wanted.insert(id.clone());
+        app.core.widened.insert(id.clone());
+        app.core.trim_wanted.insert(id.clone());
         for _ in 0..3 {
             app.finish_window_jobs();
         }
@@ -62286,7 +62086,7 @@ mod tests {
         app.select_channel(0);
         app.finish_window_jobs();
         assert_eq!(app.core.channels[0].posts.first(), 800);
-        assert!(app.window_wants.is_empty());
+        assert!(app.core.window_wants.is_empty());
         assert!(!app.core.window.widening(&id));
     }
 
@@ -62438,7 +62238,7 @@ mod tests {
         assert!(app.core.channels[0].find(&fresh).is_none());
         // スレッドの未読は、DB から全部を読み直したアプリと同じ（印の投稿が在るので、印より後ろの 1 件）。
         let mut reread = open_store(dir.path(), data.path());
-        reread.shrink_wanted.clear();
+        reread.core.shrink_wanted.clear();
         reread.core.channels[0]
             .read
             .set(channel::ReadPlace::Thread("p-7"), fresh.clone());
@@ -62531,7 +62331,7 @@ mod tests {
         app.core.window = crate::post_window::Worker::new(Some(data.path().join("none.db")));
         app.finish_window_jobs();
         app.finish_window_jobs();
-        assert!(app.head_retry_at.is_some());
+        assert!(app.core.head_retry_at.is_some());
         assert!(!app.core.channels[0].archive.waiting());
         // 受信箱の窓より前の行は、読み込み中で出たまま（消えない）。
         let items = crate::inbox::collect(&app.core.channels, &|_| true, Vec::new());
@@ -62611,11 +62411,11 @@ mod tests {
             post: "p-508".to_owned(),
         });
         assert_eq!(app.pending_thread_line.as_deref(), Some("p-504"));
-        assert!(!app.window_wants.is_empty());
+        assert!(!app.core.window_wants.is_empty());
         app.select_channel(other);
         app.finish_window_jobs();
         assert_eq!(app.core.channels[0].posts.first(), 800);
-        assert!(app.window_wants.is_empty());
+        assert!(app.core.window_wants.is_empty());
         assert!(app.pending_thread_line.is_none());
         // 戻っても、前の待ちで広げない（そのときの位置から始める）。
         app.select_channel(0);
@@ -62671,7 +62471,7 @@ mod tests {
             post: "p-504".to_owned(),
         });
         assert!(app.scroll_to_post.is_none());
-        assert!(app.window_wants.is_empty());
+        assert!(app.core.window_wants.is_empty());
         assert!(app.last_error.contains(&app.l.t("post_read_failed")));
         // スレッドも、読み込み中のまま残さず、開かない。
         app.open_thread("p-504".to_owned());
@@ -62702,7 +62502,7 @@ mod tests {
                     from: 200,
                     to: 800,
                     since: app.core.edit_seq,
-                    generation: app.window_generation,
+                    generation: app.core.window_generation,
                 },
             ));
         assert!(app.core.window.widening(&id));
@@ -62797,7 +62597,7 @@ mod tests {
         app.core.window = crate::post_window::Worker::new(Some(data.path().join("none.db")));
         app.request_inbox_bodies();
         app.finish_window_jobs();
-        assert!(app.inbox_read_failed);
+        assert!(app.core.inbox_read_failed);
         assert!(app.last_error.contains(&app.l.t("post_read_failed")));
         // 読み直しを待つ間は、裏の糸にも頼み直さない（読み直しの時刻に描き直しを頼む）。
         assert!(crate::inbox::far_wanted(&app.core.channels).is_empty());
@@ -62828,7 +62628,7 @@ mod tests {
         assert_eq!(app.core.channels[0].posts.first(), 800);
         assert!(app.scroll_to_post.is_none());
         assert!(!app.core.window.widening(&id));
-        assert!(app.window_wants.is_empty());
+        assert!(app.core.window_wants.is_empty());
         assert!(
             app.last_error.contains(&app.l.t("post_read_failed")),
             "{}",
@@ -72559,7 +72359,7 @@ mod tests {
     fn settle_deletes(app: &mut TanacodeApp) {
         crate::test_wait::until("裏の削除が終わる", || {
             app.finish_archive_deletes();
-            app.deleting.is_empty()
+            app.core.deleting.is_empty()
         });
     }
 
@@ -72567,7 +72367,7 @@ mod tests {
     fn settle_preview(app: &mut TanacodeApp, now: f64) -> crate::archive_retention::Preview {
         crate::test_wait::until("裏の数え直しが届く", || {
             app.prune_preview(now);
-            app.prune_preview.loading.is_none()
+            app.core.prune_preview.loading.is_none()
         });
         app.prune_preview(now)
     }
@@ -72581,7 +72381,7 @@ mod tests {
         app.core.settings.archive_retention = Some(Retention::Days30);
         app.prune_archives(store::now_secs() + 31 * DAY);
         // 消している最中（裏の糸の結果をまだ受け取っていない）は戻さず、待つよう知らせる
-        assert!(app.deleting.contains(&(Kind::Channel, first.clone())));
+        assert!(app.core.deleting.contains(&(Kind::Channel, first.clone())));
         assert!(!app.restore_channel(&first));
         assert!(app.core.channels.iter().all(|channel| channel.id != first));
         assert_eq!(app.toasts.texts().len(), 1);
@@ -72642,7 +72442,7 @@ mod tests {
         settle_deletes(&mut app);
         assert!(archived_ids(&app).contains(&first));
         assert_eq!(
-            app.last_prune_report,
+            app.core.last_prune_report,
             Some(Round {
                 worktree_failed: 1,
                 ..Round::default()
@@ -72685,10 +72485,10 @@ mod tests {
         assert_eq!(archived_ids(&app).len(), names.len());
         app.core.settings.archive_retention = Some(Retention::Days30);
         app.prune_archives(store::now_secs() + 31 * DAY);
-        assert_eq!(app.deleting.len(), names.len());
+        assert_eq!(app.core.deleting.len(), names.len());
         // 裏で消している間も、画面の糸の保存は失敗しない（描くたびに保存するのと同じくらいの間で、何度も書く）
         let started = std::time::Instant::now();
-        while !app.deleting.is_empty() && started.elapsed() < Duration::from_secs(20) {
+        while !app.core.deleting.is_empty() && started.elapsed() < Duration::from_secs(20) {
             app.core.channels[0].updated_at += 1;
             app.save_channel(0);
             app.save_settings();
@@ -72706,7 +72506,7 @@ mod tests {
         settle_deletes(&mut app);
         assert!(archived_ids(&app).is_empty());
         assert_eq!(
-            app.last_prune_report,
+            app.core.last_prune_report,
             Some(Round {
                 deleted: 4,
                 ..Round::default()
@@ -72743,7 +72543,7 @@ mod tests {
         *gate.lock().unwrap() = Some((Retention::Days30, facts));
         assert!(!gate_allows_delete(db, &gate, Kind::Channel, &first, now));
         // 取りやめた結果は、消さずに数を知らせる
-        app.deleting.insert((Kind::Channel, first.clone()));
+        app.core.deleting.insert((Kind::Channel, first.clone()));
         app.archive_deleted(
             Kind::Channel,
             first.clone(),
@@ -72752,7 +72552,7 @@ mod tests {
         );
         assert!(archived_ids(&app).contains(&first));
         assert_eq!(
-            app.last_prune_report,
+            app.core.last_prune_report,
             Some(Round {
                 withdrawn: 1,
                 ..Round::default()
@@ -72786,11 +72586,11 @@ mod tests {
         app.core.settings.archive_retention = Some(Retention::Days30);
         app.prune_archives(store::now_secs() + 31 * DAY);
         // 消している最中は戻さない
-        assert!(app.deleting.contains(&(Kind::Agent, key.clone())));
+        assert!(app.core.deleting.contains(&(Kind::Agent, key.clone())));
         assert!(!app.restore_agent(&key));
         settle_deletes(&mut app);
         assert_eq!(
-            app.last_prune_report,
+            app.core.last_prune_report,
             Some(Round {
                 deleted: 1,
                 ..Round::default()
@@ -72846,7 +72646,7 @@ mod tests {
             Some(crate::archive_retention::Retention::Never)
         );
         app.prune_archives_when_due(0.0);
-        assert!(app.deleting.contains(&(Kind::Channel, first.clone())));
+        assert!(app.core.deleting.contains(&(Kind::Channel, first.clone())));
         settle_deletes(&mut app);
         assert!(!archived_ids(&app).contains(&first));
         assert!(
@@ -72861,7 +72661,7 @@ mod tests {
         // 投稿は先に消えていたが、印に持たせた画像のファイルも消えている
         assert!(!images.join("left.png").exists());
         assert_eq!(
-            app.last_prune_report,
+            app.core.last_prune_report,
             Some(Round {
                 deleted: 1,
                 ..Round::default()
@@ -72952,7 +72752,7 @@ mod tests {
         settle_deletes(&mut app);
         assert!(app.core.db.as_ref().unwrap().agent(&key).unwrap().is_none());
         assert_eq!(
-            app.last_prune_report,
+            app.core.last_prune_report,
             Some(Round {
                 deleted: 1,
                 ..Round::default()
@@ -73054,7 +72854,7 @@ mod tests {
         assert!(path.is_dir());
         assert!(app.core.db.as_ref().unwrap().agent(&key).unwrap().is_none());
         assert_eq!(
-            app.last_prune_report,
+            app.core.last_prune_report,
             Some(Round {
                 deleted: 1,
                 ..Round::default()
@@ -73158,7 +72958,7 @@ mod tests {
         let (mut app, first, _) = archived_two_channels(dir.path(), data.path());
         app.core.settings.archive_retention = Some(Retention::Days30);
         app.prune_archives(store::now_secs() + 31 * DAY);
-        assert!(app.deleting.contains(&(Kind::Channel, first.clone())));
+        assert!(app.core.deleting.contains(&(Kind::Channel, first.clone())));
         app.undo(UndoAction::ArchivedChannel {
             id: first.clone(),
             position: 0,
@@ -73211,7 +73011,7 @@ mod tests {
 
     /// `wait_cleanup` の、消すものの種類を選べる形。
     fn wait_cleanup_for(app: &mut TanacodeApp, kind: Kind, id: &str, keys: &[String], now: u64) {
-        app.pruning.insert(
+        app.core.pruning.insert(
             (kind, id.to_owned()),
             PruneWait {
                 pending: keys.iter().cloned().collect(),
@@ -73253,7 +73053,7 @@ mod tests {
         assert!(db.channel_agents(&first).unwrap().is_empty());
         assert!(!db.channel_agents(&second).unwrap().is_empty());
         assert_eq!(
-            app.last_prune_report,
+            app.core.last_prune_report,
             Some(Round {
                 deleted: 1,
                 ..Round::default()
@@ -73312,10 +73112,10 @@ mod tests {
         app.prune_worktree_done(&second_members[0], true);
         settle_deletes(&mut app);
         assert_eq!(archived_ids(&app), std::slice::from_ref(&first));
-        assert!(app.pruning.is_empty());
+        assert!(app.core.pruning.is_empty());
         // 消した数と、残した数の両方を知らせる
         assert_eq!(
-            app.last_prune_report,
+            app.core.last_prune_report,
             Some(Round {
                 deleted: 1,
                 worktree_failed: 1,
@@ -73407,8 +73207,8 @@ mod tests {
             .unwrap()
             .set_channel_updated_at(&first, store::now_secs() - 10 * DAY);
         assert_eq!(app.prune_preview(1.0).names, ["#second"]);
-        assert!(app.prune_preview.loading.is_none());
-        app.prune_preview.forget();
+        assert!(app.core.prune_preview.loading.is_none());
+        app.core.prune_preview.forget();
         assert_eq!(app.prune_preview(2.0).names, ["#second"]);
         assert_eq!(settle_preview(&mut app, 2.0).names.len(), 2);
         // 時刻が読めないものは、片付けでも消さない

@@ -4,15 +4,17 @@
 //! 画面は Runtime の出来事（`UiEvent`）を受けて描くだけで、会話の進行やツールの実行は持ちません。
 
 use crate::core::{
-    Agent, AgentFacts, ArchivedAgent, BODY_PREVIEW_CHARS, CardPost, CardReply, ChatItem, Command,
-    Core, Effect, Failure, Followers, Handed, KeptPosts, LOADED_AT, MAX_TITLE_CHARS, MentionNotice,
-    NOTICE_TEXT_CHARS, NewPost, NoticeTarget, OpenConversations, PendingElicitation,
-    PendingPermission, PendingQuestion, PostChangeError, PostImages, PruneDue, PruneWait, QueueEnd,
-    SYNC_TICK, ScheduleChange, SecretCard, Shown, Stored, ToolRow, ToolState, TurnKind,
-    ViewedPlace, WaitingSkill, WantError, Widening, WorkflowView, WorktreesDone, body_preview,
-    chat_item, elicitation_id, entry, find_persona, first_line, head_hidden, inline_images,
-    local_parts, master_note_text, one_line, permission_plain, permission_summary,
-    permission_title_key, post_clock, remote_card_id, short_tokens, this_run,
+    Agent, AgentFacts, ArchivedAgent, BODY_PREVIEW_CHARS, CardPost, CardReply, ChatItem,
+    CleanupOutcome, Command, Core, Effect, Failure, Followers, Handed, InUseCheck, Invited,
+    KeptPosts, LOADED_AT, MAX_TITLE_CHARS, MasterSwapBlock, MentionNotice, NOTICE_TEXT_CHARS,
+    NewPost, NoticeTarget, OpenConversations, PendingElicitation, PendingPermission,
+    PendingQuestion, PostChangeError, PostImages, PrepareEvent, Preparing, PruneDue, PruneWait,
+    QueueEnd, RestoreRefusal, SYNC_TICK, ScheduleChange, SecretCard, Shown, Stored, ToolRow,
+    ToolState, TurnKind, ViewedPlace, WaitingSkill, WantError, Widening, WorkflowView,
+    WorktreesDone, body_preview, chat_item, cleanup_text, close_past_plans, elicitation_id, entry,
+    find_persona, first_line, head_hidden, inline_images, later_failure, local_parts,
+    master_note_text, one_line, permission_plain, permission_summary, permission_title_key,
+    post_clock, prepared_text, remote_card_id, settings_workspace, short_tokens, this_run,
 };
 // テストが、コアの処理を直接確かめるのに使う。
 use crate::judge::{InsertedText, Task, TextPart, UserText};
@@ -226,14 +228,6 @@ const STAMP_LIST_HEIGHT: f32 = 280.0;
 const STAMP_NAME_WIDTH: f32 = 240.0;
 const STAMP_PREVIEW: f32 = 40.0;
 
-/// 作ったエージェントと、知らせておくこと。
-struct Invited {
-    /// 作ったエージェント（`agents` の位置）。
-    index: usize,
-    /// 作業フォルダが git のリポジトリでなく、チャンネルマスターと同じフォルダを共有している。
-    shared: bool,
-}
-
 /// 取り消しできる操作。確認を出さずにすぐ行い、「元に戻す」付きのトーストを出します。
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum UndoAction {
@@ -409,76 +403,6 @@ fn system_stat_view(ui: &mut Ui, stats: &crate::system_stats::Stats, l: &L10n, s
 
 /// 別のスレッドで調べた、フォルダのブランチと PR。
 type PrResult = (PathBuf, crate::pr_link::Lookup);
-/// 裏で node_modules を用意している様子（エージェントのキーと、出来事）。
-type WorktreePrepare = (String, PrepareEvent);
-
-/// node_modules を用意している間の出来事。
-enum PrepareEvent {
-    /// install を流し始めた（worktree からの相対のフォルダとコマンド）。
-    Installing(String, &'static str),
-    /// 用意が終わった。
-    Done(crate::node_modules::Prepared),
-}
-
-/// node_modules を用意している間の様子。文にしないで持ち、一覧の行に出すときに、そのときの言語の文言にします
-/// （用意の途中で言語を変えても、前の言語の文が残らないように）。
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Preparing {
-    /// 元のフォルダから写している。
-    Copying,
-    /// install を流している（worktree からの相対のフォルダとコマンド）。
-    Installing(String, &'static str),
-}
-
-impl Preparing {
-    fn text(&self, l: &L10n) -> String {
-        match self {
-            Self::Copying => l.t("worktree_preparing_row"),
-            Self::Installing(dir, command) => {
-                let at = if dir.is_empty() {
-                    l.t("worktree_top_dir")
-                } else {
-                    dir.clone()
-                };
-                let what = l
-                    .t("worktree_command_at")
-                    .replace("{command}", command)
-                    .replace("{dir}", &at);
-                l.t("worktree_installing").replace("{command}", &what)
-            }
-        }
-    }
-}
-
-/// 裏で片付けた worktree の結果（エージェントのキーと、片付けた結果）。
-type WorktreeCleanup = (String, CleanupOutcome);
-
-/// worktree の片付けの結果。
-enum CleanupOutcome {
-    /// 片付けを流した（片付けた・断った）。
-    Ran(Result<worktree::Removal, worktree::RemoveError>),
-    /// 古いアーカイブを消す前の片付けで、消す直前に確かめ直したら、ほかのものがその worktree を使っていたので
-    /// 片付けずに残した。
-    InUse,
-}
-
-/// 古いアーカイブを消す前の片付けで、worktree を消す直前に確かめ直すための材料（`Db::workspace_in_use` に渡す）。
-struct InUseCheck {
-    db_path: PathBuf,
-    /// 一緒に消すエージェント。
-    deleting: Vec<String>,
-    /// チャンネルごと消すときのチャンネル。
-    channel: Option<String>,
-}
-
-/// アーカイブしたチャンネルを戻せなかったわけ。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RestoreRefusal {
-    /// 古いアーカイブとして裏で消している最中（終わるまで待つ）。
-    Deleting,
-    /// もう無いか、もう開いている。
-    Unavailable,
-}
 
 /// アプリを閉じるときに、裏で片付けている worktree を待つ上限。
 const CLEANUP_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -1319,14 +1243,6 @@ pub(crate) struct TanacodeApp {
     pr_results: (Sender<PrResult>, Receiver<PrResult>),
     /// 作業フォルダが空だと知らせたチャンネル（ID）。知らせるのはチャンネルごとに一度だけ（起動している間）。
     folder_nudged: HashSet<String>,
-    /// 用意している間の様子（エージェントのキー → 一覧の行に出す様子。「… を流しています」など）。用意が終わるまで残す。
-    preparing_notes: HashMap<String, Preparing>,
-    worktree_prepares: (Sender<WorktreePrepare>, Receiver<WorktreePrepare>),
-    /// 前に用意の途中で止まった worktree を、起動してから一度だけ調べたか。
-    checked_interrupted_prepares: bool,
-    /// 裏で片付けている worktree（エージェントのキー）と、その結果を受け取る口（画面を止めないため）。
-    cleaning_worktrees: HashSet<String>,
-    worktree_cleanups: (Sender<WorktreeCleanup>, Receiver<WorktreeCleanup>),
     /// 根が窓より前のスレッドを開いたときの、窓を広げ終えてから決めるスレッドの未読の線（根の ID）。
     pending_thread_line: Option<String>,
     /// 最後のフレームで、捨てる道（集める・頼む・答えを受け取る。`trim_repaint_after`）が頼んだ一番短い描き直しの待ち
@@ -1993,11 +1909,6 @@ impl TanacodeApp {
             pr_links: HashMap::new(),
             pr_results: mpsc::channel(),
             folder_nudged: HashSet::new(),
-            preparing_notes: HashMap::new(),
-            worktree_prepares: mpsc::channel(),
-            checked_interrupted_prepares: false,
-            cleaning_worktrees: HashSet::new(),
-            worktree_cleanups: mpsc::channel(),
             pending_thread_line: None,
             #[cfg(test)]
             trim_wait: None,
@@ -3657,7 +3568,7 @@ impl TanacodeApp {
         match action {
             UndoAction::ArchivedAgent { key, position } => {
                 // worktree を片付けている間は戻さない（`restore_agent` が知らせる）。
-                if self.cleaning_worktrees.contains(&key) {
+                if self.core.cleaning_worktrees.contains(&key) {
                     self.notify_warning(self.cleaning_restore_text(&key));
                     return;
                 }
@@ -4924,10 +4835,10 @@ impl TanacodeApp {
             self.notify_warning(self.core.l.t("worktree_cleanup_preparing"));
             return false;
         }
-        if !self.cleaning_worktrees.insert(key.to_owned()) {
+        if !self.core.cleaning_worktrees.insert(key.to_owned()) {
             return false;
         }
-        let tx = self.worktree_cleanups.0.clone();
+        let tx = self.core.worktree_cleanups.0.clone();
         let ctx = self.ctx.clone();
         let key = key.to_owned();
         // 消す worktree で動いている言語サーバーは、消す前に止める（同じフォルダを使うエージェントがいれば残す）。
@@ -4964,7 +4875,7 @@ impl TanacodeApp {
     /// 裏で片付けた worktree の結果を受け取ります。片付けたら、エージェントの作業フォルダとブランチを外し
     /// （戻すときは、作業するフォルダを選び直す）、何を残したかをトーストで知らせる。断ったときは、わけを知らせる。
     fn finish_worktree_cleanups(&mut self) {
-        while let Ok((key, result)) = self.worktree_cleanups.1.try_recv() {
+        while let Ok((key, result)) = self.core.worktree_cleanups.1.try_recv() {
             self.worktree_cleanup_done(&key, result);
         }
     }
@@ -4976,6 +4887,7 @@ impl TanacodeApp {
         let deadline = std::time::Instant::now() + CLEANUP_EXIT_WAIT;
         while self.background_cleaning() && std::time::Instant::now() < deadline {
             match self
+                .core
                 .worktree_cleanups
                 .1
                 .recv_timeout(Duration::from_millis(50))
@@ -4990,7 +4902,7 @@ impl TanacodeApp {
 
     /// 裏で worktree を片付けているか、古いアーカイブのチャンネルを消している最中か（閉じるときに待つ）。
     fn background_cleaning(&self) -> bool {
-        !self.cleaning_worktrees.is_empty() || !self.core.deleting.is_empty()
+        !self.core.cleaning_worktrees.is_empty() || !self.core.deleting.is_empty()
     }
 
     /// 閉じる要求で片付けを待っている間に、片付けが終わるか締め切りが来たら、もう一度閉じに行きます。
@@ -5013,8 +4925,8 @@ impl TanacodeApp {
 
     /// 片付けの結果を 1 つ反映します。
     fn worktree_cleanup_done(&mut self, key: &str, outcome: CleanupOutcome) {
-        self.cleaning_worktrees.remove(key);
-        self.phone_tools.cleanup_failures.remove(key);
+        self.core.cleaning_worktrees.remove(key);
+        self.core.cleanup_failures.remove(key);
         let result = match outcome {
             CleanupOutcome::Ran(result) => result,
             CleanupOutcome::InUse => {
@@ -5036,7 +4948,9 @@ impl TanacodeApp {
                         .t("worktree_cleanup_locked_reason")
                         .replace("{reason}", &reason)
                 };
-                (self.phone_tools.cleanup_failures).insert(key.to_owned(), reason.clone());
+                self.core
+                    .cleanup_failures
+                    .insert(key.to_owned(), reason.clone());
                 self.notify_warning(reason);
             }
             Err(worktree::RemoveError::SubmoduleChanges(paths)) => {
@@ -5045,12 +4959,14 @@ impl TanacodeApp {
                     .l
                     .t("worktree_cleanup_submodules")
                     .replace("{paths}", &paths.join(", "));
-                (self.phone_tools.cleanup_failures).insert(key.to_owned(), reason.clone());
+                self.core
+                    .cleanup_failures
+                    .insert(key.to_owned(), reason.clone());
                 self.notify_warning(reason);
             }
             Err(error @ worktree::RemoveError::Failed(_)) => {
                 let reason = self.core.l.t("worktree_cleanup_failed");
-                (self.phone_tools.cleanup_failures).insert(key.to_owned(), reason);
+                self.core.cleanup_failures.insert(key.to_owned(), reason);
                 self.notify_failure("worktree_cleanup_failed", error);
             }
         }
@@ -5086,7 +5002,7 @@ impl TanacodeApp {
             preparing: self
                 .core
                 .preparing_worktrees
-                .union(&self.cleaning_worktrees)
+                .union(&self.core.cleaning_worktrees)
                 .cloned()
                 .collect(),
         }
@@ -5354,7 +5270,7 @@ impl TanacodeApp {
     /// 閉じている間も名前は取ってありますが、万一ほかに使われていれば、番号を付けた名前にします。
     fn restore_agent(&mut self, key: &str) -> bool {
         // worktree を片付けている間は戻さない（消している最中のフォルダで動き出し、終わったときに作業フォルダを外してしまう）。
-        if self.cleaning_worktrees.contains(key) {
+        if self.core.cleaning_worktrees.contains(key) {
             self.notify_warning(self.cleaning_restore_text(key));
             return false;
         }
@@ -7802,9 +7718,10 @@ impl TanacodeApp {
         if !self.core.preparing_worktrees.insert(key.to_owned()) {
             return;
         }
-        self.preparing_notes
+        self.core
+            .preparing_notes
             .insert(key.to_owned(), Preparing::Copying);
-        let tx = self.worktree_prepares.0.clone();
+        let tx = self.core.worktree_prepares.0.clone();
         let ctx = self.ctx.clone();
         let key = key.to_owned();
         self.core.rt.spawn(async move {
@@ -7824,7 +7741,7 @@ impl TanacodeApp {
     /// 前に用意の途中で止まった worktree（印が残っている）を、起動してから一度だけ探して、用意し直します
     /// （半端な node_modules は `node_modules::prepare` が作り直す）。
     fn resume_interrupted_prepares(&mut self) {
-        if std::mem::replace(&mut self.checked_interrupted_prepares, true) {
+        if std::mem::replace(&mut self.core.checked_interrupted_prepares, true) {
             return;
         }
         // worktree のフォルダから元のフォルダ（最上位）までの段の数（`{最上位}/.tanacode/worktrees/{名前}`）。
@@ -7854,18 +7771,19 @@ impl TanacodeApp {
     /// 裏で用意した結果を受け取り、そのエージェントに取っておいた指示を始められるようにし、何をしたかを知らせます
     /// （うまくいかなかったことがあれば注意として）。
     fn finish_worktree_prepares(&mut self) {
-        while let Ok((key, event)) = self.worktree_prepares.1.try_recv() {
+        while let Ok((key, event)) = self.core.worktree_prepares.1.try_recv() {
             let prepared = match event {
                 // install は時間がかかるので、流している間は一覧のエージェントの行に様子を残す（tanacode の runInstall にならう）。
                 PrepareEvent::Installing(dir, command) => {
-                    self.preparing_notes
+                    self.core
+                        .preparing_notes
                         .insert(key, Preparing::Installing(dir, command));
                     continue;
                 }
                 PrepareEvent::Done(prepared) => prepared,
             };
             self.core.preparing_worktrees.remove(&key);
-            self.preparing_notes.remove(&key);
+            self.core.preparing_notes.remove(&key);
             self.core.resume_inbox = true;
             // 用意を待って始められなかった予約を、すぐ見回り直す（予約は毎秒は見回らない）。
             if let Some(index) = self.core.agent_index(&key) {
@@ -10512,6 +10430,7 @@ impl TanacodeApp {
                         // 動かない言葉（長く続くので描き直しを増やさない）。
                         // worktree を用意している間は、その様子を行に残す（終わるまで指示を待たせているため）。
                         let preparing = self
+                            .core
                             .preparing_notes
                             .get(&agent.key)
                             .map(|preparing| preparing.text(&self.core.l));
@@ -24920,7 +24839,7 @@ impl TanacodeApp {
         let cleanup = self.core.l.t("worktree_cleanup");
         let cleanup_tip = self.core.l.t("worktree_cleanup_tip");
         // 裏で片付けている行は、終わるまでボタンを出さない（2 度押させない）。
-        let cleaning = self.cleaning_worktrees.clone();
+        let cleaning = self.core.cleaning_worktrees.clone();
         let cleaning_label = self.core.l.t("worktree_cleaning");
         // node_modules を用意している行は、終わるまで片付けのボタンを出さず「用意しています」と出す（作っている最中を消さない）。
         let preparing = self.core.preparing_worktrees.clone();
@@ -25320,12 +25239,6 @@ fn failure_line(text: &str, detail: &str) -> String {
     format!("{text}: {detail}")
 }
 
-/// 続けて行った 2 つの保存の結果をまとめます。両方失敗したら、後の失敗を残します。
-fn later_failure(first: Result<(), String>, second: Result<(), String>) -> Result<(), String> {
-    second.and(first)
-}
-
-/// 設定に残した作業フォルダ（まだあるものだけ）。
 /// テンプレの名前にする、エージェントの名前のもと。番号の付いた名前（`reviewer-2`）なら番号を外します。
 fn template_base_name(name: &str) -> String {
     match name.rsplit_once('-') {
@@ -25338,10 +25251,6 @@ fn template_base_name(name: &str) -> String {
         }
         _ => name.to_owned(),
     }
-}
-
-fn settings_workspace(settings: &Settings) -> Option<PathBuf> {
-    settings.workspace.clone().filter(|path| path.is_dir())
 }
 
 /// エフォートの説明の文言のキー（接続の種類ごと。どこに何を送るかと、モデルで段階が違うこと）。
@@ -27777,117 +27686,6 @@ fn remote_question_id(pending: &PendingQuestion) -> String {
     remote_card_id(this_run(), pending.number, &content)
 }
 
-/// install の終わり方の短い説明（失敗の知らせに添える）。
-fn install_end_text(end: crate::node_modules::InstallEnd, l: &L10n) -> String {
-    use crate::node_modules::InstallEnd;
-    match end {
-        InstallEnd::Exited(code) => l
-            .t("worktree_install_exit")
-            .replace("{code}", &code.to_string()),
-        InstallEnd::TimedOut => l.t("worktree_install_timed_out").replace(
-            "{minutes}",
-            &(crate::node_modules::INSTALL_TIMEOUT.as_secs() / 60).to_string(),
-        ),
-        InstallEnd::NotStarted => l.t("worktree_install_not_started"),
-        InstallEnd::NotMarked => l.t("worktree_install_not_marked"),
-    }
-}
-
-/// worktree に node_modules を用意したことの知らせ（何も写さず install もしなかったら `None`）。
-fn prepared_text(prepared: &crate::node_modules::Prepared, name: &str, l: &L10n) -> Option<String> {
-    let separator = l.t("list_separator");
-    let place = |dir: &str| {
-        if dir.is_empty() {
-            "node_modules".to_owned()
-        } else {
-            format!("{dir}/node_modules")
-        }
-    };
-    let at = |dir: &str| {
-        if dir.is_empty() {
-            l.t("worktree_top_dir")
-        } else {
-            dir.to_owned()
-        }
-    };
-    let mut parts = Vec::new();
-    if !prepared.cloned.is_empty() {
-        let paths: Vec<String> = prepared.cloned.iter().map(|dir| place(dir)).collect();
-        parts.push(
-            l.t("worktree_prepared_cloned")
-                .replace("{paths}", &paths.join(&separator)),
-        );
-    }
-    let not_copied = prepared.not_copied();
-    if !not_copied.is_empty() {
-        let paths: Vec<String> = not_copied.iter().map(|dir| place(dir)).collect();
-        parts.push(
-            l.t("worktree_prepared_not_copied")
-                .replace("{paths}", &paths.join(&separator)),
-        );
-    }
-    let (ok, failed): (Vec<_>, Vec<_>) = prepared.installs.iter().partition(|install| install.ok());
-    if !ok.is_empty() {
-        let commands: Vec<String> = ok
-            .iter()
-            .map(|install| {
-                l.t("worktree_command_at")
-                    .replace("{command}", install.command)
-                    .replace("{dir}", &at(&install.dir))
-            })
-            .collect();
-        parts.push(
-            l.t("worktree_prepared_installed")
-                .replace("{commands}", &commands.join(&separator)),
-        );
-    }
-    if !failed.is_empty() {
-        let commands: Vec<String> = failed
-            .iter()
-            .map(|install| {
-                l.t("worktree_command_failed_at")
-                    .replace("{command}", install.command)
-                    .replace("{dir}", &at(&install.dir))
-                    .replace("{code}", &install_end_text(install.end, l))
-            })
-            .collect();
-        parts.push(
-            l.t("worktree_prepared_install_failed")
-                .replace("{commands}", &commands.join(&separator)),
-        );
-    }
-    if parts.is_empty() {
-        return None;
-    }
-    parts.insert(0, l.t("worktree_prepared").replace("{name}", name));
-    Some(parts.join("\n"))
-}
-
-/// worktree を片付けたことの知らせ。何を残したか（未コミットの変更の控え・手元にしか無いコミットのあるブランチ）を添える。
-fn cleanup_text(removal: &worktree::Removal, name: &str, l: &L10n) -> String {
-    let mut parts = vec![l.t("worktree_cleaned").replace("{name}", name)];
-    if let Some(backup) = &removal.backup {
-        parts.push(l.t("worktree_cleaned_backup").replace("{ref}", backup));
-    }
-    for branch in &removal.branches {
-        match branch {
-            worktree::BranchFate::Kept(branch, count) => parts.push(
-                l.t("worktree_cleaned_kept_branch")
-                    .replace("{branch}", branch)
-                    .replace("{count}", &count.to_string()),
-            ),
-            worktree::BranchFate::InUse(branch) => {
-                parts.push(
-                    l.t("worktree_cleaned_in_use_branch")
-                        .replace("{branch}", branch),
-                );
-            }
-            worktree::BranchFate::Deleted(_) => {}
-        }
-    }
-    parts.join("\n")
-}
-
 /// 追加フォルダのメニューで選んだこと。
 enum FolderAction {
     Add,
@@ -28410,27 +28208,6 @@ fn same_folder(a: Option<&std::path::Path>, b: Option<&std::path::Path>) -> bool
     }
 }
 
-/// 投稿の、前の版の答えを待っていた計画のカードを閉じます（`at` は閉じた時刻、`note` は閉じたわけの文）。閉じたカードを
-/// 出したエージェントを `notes` に足し、1 枚でも閉じたら真（保存し直す）。
-fn close_past_plans(
-    posts: &mut crate::channel_counts::Posts,
-    at: u64,
-    note: &str,
-    notes: &mut HashSet<String>,
-) -> bool {
-    // 閉じたカードがあるときだけ、投稿の並びの版を進める（起動のたびに全部のチャンネルを書き直さない）。
-    posts.update_each(|post| {
-        let Some(card) = post.card.as_mut() else {
-            return false;
-        };
-        let closed = card.close_past_plan(at, note);
-        if closed {
-            notes.insert(card.agent.clone());
-        }
-        closed
-    })
-}
-
 /// メンバーの窓のマスターの行の下に並べる、チャンネルの設定の 1 つの文言。
 struct MasterToggleText {
     /// 何の設定かを表す印（実行許可は Lock、反応は Chat）。
@@ -28518,33 +28295,6 @@ enum MemberPick {
     Remove(String),
     /// 王冠を押した（このエージェント（`Agent::key`）をチャンネルマスターにする）。
     MakeMaster(String),
-}
-
-/// チャンネルマスターを今は交代できない理由。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MasterSwapBlock {
-    /// 前のマスターか新しいマスターが作業中（走っている作業に、前の役目の指示とツールが残る）。
-    Busy,
-    /// 新しいマスターの worktree を用意している途中（終わるまで指示を待たせている）。
-    Preparing,
-}
-
-impl MasterSwapBlock {
-    /// 押せない理由の文言のキー（ツールチップと注意の知らせ）。
-    fn note_key(self) -> &'static str {
-        match self {
-            Self::Busy => "master_swap_busy",
-            Self::Preparing => "master_swap_preparing",
-        }
-    }
-
-    /// 右クリックのメニューの行の右に出す、短い押せない理由のキー。
-    fn menu_note_key(self) -> &'static str {
-        match self {
-            Self::Busy => "menu_note_busy",
-            Self::Preparing => "menu_note_preparing",
-        }
-    }
 }
 
 /// 一覧の終わりに置く、アーカイブを開く控えめな行（Archive・題 `TEXT_SECONDARY`・右に枠だけの数の印）。
@@ -33096,7 +32846,8 @@ mod tests {
         assert!(!app.core.agents[0].busy);
         assert_eq!(app.core.scheduled.sending().len(), 1);
         // 用意ができた知らせを受けると、同じ秒でも見回り直す。
-        app.worktree_prepares
+        app.core
+            .worktree_prepares
             .0
             .send((
                 key.clone(),
@@ -41175,7 +40926,7 @@ mod tests {
     #[test]
     fn 続けて行った保存の失敗は_後の失敗を残す() {
         let failed = |text: &str| Err(text.to_owned());
-        assert_eq!(later_failure(Ok(()), Ok(())), Ok(()));
+        assert_eq!(later_failure::<String>(Ok(()), Ok(())), Ok(()));
         assert_eq!(later_failure(failed("前"), Ok(())), failed("前"));
         assert_eq!(later_failure(Ok(()), failed("後")), failed("後"));
         assert_eq!(later_failure(failed("前"), failed("後")), failed("後"));
@@ -58962,7 +58713,8 @@ mod tests {
             for _ in crate::test_wait::tries() {
                 app.finish_worktree_prepares();
                 app.finish_worktree_cleanups();
-                if app.core.preparing_worktrees.is_empty() && app.cleaning_worktrees.is_empty() {
+                if app.core.preparing_worktrees.is_empty() && app.core.cleaning_worktrees.is_empty()
+                {
                     return;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
@@ -60540,7 +60292,7 @@ mod tests {
         let dir = workspace();
         let mut app = ollama_app(dir.path());
         let ctx = app.ctx.clone();
-        app.cleaning_worktrees.insert("agent".to_owned());
+        app.core.cleaning_worktrees.insert("agent".to_owned());
         app.on_close_requested(&ctx, 1.0);
         // 閉じるのを止めて、待つことを画面に出す。
         assert_eq!(
@@ -60572,7 +60324,7 @@ mod tests {
         app.archive_agent_with_undo(1, ArchiveCause::Archive);
         assert!(app.core.agents[1].archived);
         // 裏で片付けている最中とする。
-        app.cleaning_worktrees.insert(key.clone());
+        app.core.cleaning_worktrees.insert(key.clone());
         let refused = app.cleaning_restore_text(&key);
         assert!(refused.contains(&app.core.agents[1].name));
         assert!(!app.restore_agent(&key));
@@ -60646,7 +60398,7 @@ mod tests {
         harness.run_steps(2);
         // 片付けは裏で動く（画面を止めない）。終わるまで描く。
         for _ in crate::test_wait::tries() {
-            if harness.state().cleaning_worktrees.is_empty() {
+            if harness.state().core.cleaning_worktrees.is_empty() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -60656,7 +60408,7 @@ mod tests {
         }
         let app = harness.state();
         assert!(
-            app.cleaning_worktrees.is_empty(),
+            app.core.cleaning_worktrees.is_empty(),
             "片付けが終わらない: {:?}",
             app.toasts.texts()
         );
@@ -60689,9 +60441,12 @@ mod tests {
         app.invite_new_agent(0, None, None);
         let key = app.core.agents[1].key.clone();
         app.core.preparing_worktrees.insert(key.clone());
-        app.preparing_notes.insert(key.clone(), Preparing::Copying);
+        app.core
+            .preparing_notes
+            .insert(key.clone(), Preparing::Copying);
         // install を流し始めたら、一覧の行の様子をその言葉に替える（トーストでなく、終わるまで残す）。
-        app.worktree_prepares
+        app.core
+            .worktree_prepares
             .0
             .send((
                 key.clone(),
@@ -60699,7 +60454,7 @@ mod tests {
             ))
             .unwrap();
         app.finish_worktree_prepares();
-        let installing = app.preparing_notes[&key].text(&app.core.l);
+        let installing = app.core.preparing_notes[&key].text(&app.core.l);
         assert!(installing.contains("npm install"), "{installing}");
         assert!(app.core.preparing_worktrees.contains(&key));
         // 用意している間は、アーカイブの一覧の片付けのボタンを出さず「用意しています」と出す。
@@ -60723,12 +60478,13 @@ mod tests {
         assert!(harness.query_by_label(&cleanup).is_none());
         // 終わったら様子は外す。
         let app = harness.state_mut();
-        app.worktree_prepares
+        app.core
+            .worktree_prepares
             .0
             .send((key.clone(), PrepareEvent::Done(Default::default())))
             .unwrap();
         app.finish_worktree_prepares();
-        assert!(app.preparing_notes.is_empty());
+        assert!(app.core.preparing_notes.is_empty());
     }
 
     #[test]
@@ -60744,7 +60500,9 @@ mod tests {
         ] {
             let app = harness.state_mut();
             app.core.preparing_worktrees.insert(key.clone());
-            app.preparing_notes.insert(key.clone(), preparing.clone());
+            app.core
+                .preparing_notes
+                .insert(key.clone(), preparing.clone());
             for (language, other) in [(true, false), (false, true)] {
                 harness.state_mut().core.l = L10n::load(language);
                 harness.run_steps(2);
@@ -60823,7 +60581,7 @@ mod tests {
             quotes: Vec::new(),
             reason: DeliveryReason::Mention,
         });
-        app.checked_interrupted_prepares = false;
+        app.core.checked_interrupted_prepares = false;
         app.core.resume_inbox = true;
         app.handle_events(0.0);
         // 受け箱の指示は始めず、用意中に入れる。
@@ -60858,7 +60616,8 @@ mod tests {
             cloned: vec![String::new()],
             ..Default::default()
         };
-        app.worktree_prepares
+        app.core
+            .worktree_prepares
             .0
             .send((key.clone(), PrepareEvent::Done(prepared)))
             .unwrap();
@@ -60906,7 +60665,7 @@ mod tests {
         let gitdir = path.join(text.trim().trim_start_matches("gitdir:").trim());
         std::fs::write(gitdir.join("tanacode-ex-preparing"), "").unwrap();
         assert!(crate::node_modules::interrupted(&path));
-        app.checked_interrupted_prepares = false;
+        app.core.checked_interrupted_prepares = false;
         app.resume_interrupted_prepares();
         assert!(app.core.preparing_worktrees.contains(&key));
         wait(&mut app);
@@ -66601,6 +66360,7 @@ mod tests {
         };
         assert!(app.cleanup_worktree(&key, Some(check)));
         let (done, outcome) = app
+            .core
             .worktree_cleanups
             .1
             .recv_timeout(Duration::from_secs(10))

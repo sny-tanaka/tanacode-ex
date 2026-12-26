@@ -131,8 +131,8 @@ impl TanacodeApp {
                     "face": avatar.id(),
                     // 専用の worktree が残っているか・削除しているところか・削除できなかったわけ。
                     "worktree": archived.worktrees.contains(key),
-                    "cleaning": self.cleaning_worktrees.contains(key),
-                    "failed": self.phone_tools.cleanup_failures.get(key),
+                    "cleaning": self.core.cleaning_worktrees.contains(key),
+                    "failed": self.core.cleanup_failures.get(key),
                 })
             })
             .collect();
@@ -153,7 +153,7 @@ impl TanacodeApp {
             let reason = self.core.l.t("worktree_cleanup_preparing");
             return json!({ "state": "refused", "reason": reason });
         }
-        self.phone_tools.cleanup_failures.remove(key);
+        self.core.cleanup_failures.remove(key);
         self.cleanup_worktree(key, None);
         json!({ "state": "done" })
     }
@@ -170,7 +170,7 @@ impl TanacodeApp {
             return json!({ "state": "gone" });
         }
         let refused = |reason: String| json!({ "state": "refused", "reason": reason });
-        if self.cleaning_worktrees.contains(key) {
+        if self.core.cleaning_worktrees.contains(key) {
             return refused(self.cleaning_restore_text(key));
         }
         if self

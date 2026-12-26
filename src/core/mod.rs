@@ -15,6 +15,7 @@ mod conversations;
 mod delivery;
 mod events;
 mod mcp_wakes;
+mod members;
 mod notices;
 mod posts;
 mod publish;
@@ -27,6 +28,7 @@ mod steering;
 mod texts;
 mod viewing;
 mod window;
+mod worktrees;
 
 pub(crate) use agent::{
     Agent, Answered, ArchivedAgent, Asked, CardPost, CardRef, ChatItem, LOADED_AT, MentionNotice,
@@ -57,6 +59,9 @@ pub(crate) use delivery::{SKILL_HEAD, of_delivery, unmentioned_note};
 pub(crate) use events::Handed;
 #[cfg(test)]
 pub(crate) use events::answers_without_conversation;
+pub(crate) use members::{
+    Invited, MasterSwapBlock, RestoreRefusal, close_past_plans, later_failure, settings_workspace,
+};
 pub(crate) use notices::NOTICE_TEXT_CHARS;
 pub(crate) use posts::{AddedPost, PostChangeError, PostImages, PrefixEdit};
 pub(crate) use publish::{BODY_PREVIEW_CHARS, Followers, NewPost, body_preview, one_line};
@@ -76,6 +81,10 @@ pub(crate) use texts::{
 };
 pub(crate) use viewing::{OpenConversations, Shown, ViewedPlace, Viewing};
 pub(crate) use window::{KeptPosts, WantError, Widening, head_hidden};
+pub(crate) use worktrees::{
+    CleanupOutcome, InUseCheck, PrepareEvent, Preparing, WorktreeCleanup, WorktreePrepare,
+    cleanup_text, prepared_text,
+};
 
 use crate::{
     archive_retention,
@@ -333,6 +342,16 @@ pub(crate) struct Core {
     /// 裏で node_modules を用意している worktree のエージェント（キー）と、その結果を受け取る口。用意が終わるまで、
     /// そのエージェントには指示を送らない（受け箱に取っておく）。
     pub preparing_worktrees: HashSet<String>,
+    /// 用意している間の様子（エージェントのキー → 一覧の行に出す様子。「… を流しています」など）。用意が終わるまで残す。
+    pub preparing_notes: HashMap<String, Preparing>,
+    pub worktree_prepares: (Sender<WorktreePrepare>, Receiver<WorktreePrepare>),
+    /// 前に用意の途中で止まった worktree を、起動してから一度だけ調べたか。
+    pub checked_interrupted_prepares: bool,
+    /// 別のスレッドで片付けている worktree（エージェントのキー）と、その結果を受け取るチャネル（画面を止めないため）。
+    pub cleaning_worktrees: HashSet<String>,
+    pub worktree_cleanups: (Sender<WorktreeCleanup>, Receiver<WorktreeCleanup>),
+    /// アーカイブしたエージェントの worktree を削除できなかったわけ（鍵ごと）。
+    pub cleanup_failures: HashMap<String, String>,
     /// 「再起動して更新」を押したとき作業中のエージェントがいたので、区切りで止まるのを待っている。
     pub update_wait: Option<crate::update_wait::UpdateWait>,
     /// 区切りで止まり、アップデートのあとに続けるエージェント（閉じる直前に予約を入れる）。
@@ -475,6 +494,12 @@ impl Core {
             #[cfg(test)]
             push_notices: Vec::new(),
             preparing_worktrees: HashSet::new(),
+            preparing_notes: HashMap::new(),
+            worktree_prepares: mpsc::channel(),
+            checked_interrupted_prepares: false,
+            cleaning_worktrees: HashSet::new(),
+            worktree_cleanups: mpsc::channel(),
+            cleanup_failures: HashMap::new(),
             update_wait: None,
             update_resumes: Vec::new(),
             reaping: crate::leftover::reaping,

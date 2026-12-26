@@ -3777,7 +3777,7 @@ pub(super) fn readme_pictures() {
         }
         // worktree の用意が済んだ形にする。
         app.core.preparing_worktrees.clear();
-        app.preparing_notes.clear();
+        app.core.preparing_notes.clear();
         app.core.agents[lead].created_at = day;
         app.select_channel(0);
         let member = |app: &TanacodeApp, name: Option<&str>| {
@@ -4284,7 +4284,7 @@ fn shoot_member_swap(name: &str, busy: bool) {
             let coder = index_of(app, "coder");
             let key = app.core.agents[coder].key.clone();
             app.core.preparing_worktrees.remove(&key);
-            app.preparing_notes.remove(&key);
+            app.core.preparing_notes.remove(&key);
             app.core.agents[coder].busy = busy;
             app.members_open = Some(app.core.channels[0].id.clone());
         },
@@ -6735,7 +6735,7 @@ fn screenshots_review_fixes() {
     shoot_with("20b-ask-again", |app, _| {
         // worktree の用意を待たず、すぐ始めようとして断られる形にする。
         app.core.preparing_worktrees.clear();
-        app.preparing_notes.clear();
+        app.core.preparing_notes.clear();
         let text = "@coder @reviewer 端数の扱いをそろえてください。".to_owned();
         let root_post = app.core.channels[0].post(Member::User, text, None, vec![]);
         let at = (app.core.channels[0].id.clone(), root_post.clone());

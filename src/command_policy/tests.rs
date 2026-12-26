@@ -1126,8 +1126,14 @@ fn 前のコマンドで外から取った物を動かすときは判定に回�
 fn ターミナルに打つ文は取り消せない操作だけを見る() {
     let place = Place::new();
     let found = |text: &str| irreversible_in(text, &place.around);
-    assert_eq!(found("git push --force\n"), Some(RewriteRemote));
-    assert_eq!(found("rm -rf ~/other\n"), Some(OutsideChange));
+    let human = |kind| Some(Outcome::Human(kind));
+    assert_eq!(found("git push --force\n"), human(RewriteRemote));
+    assert_eq!(found("rm -rf ~/other\n"), human(OutsideChange));
+    assert_eq!(found("bash ~/x/run.sh publish\n"), human(Publish));
+    assert_eq!(
+        found("bash ~/x/run.sh publish_all\n"),
+        Some(Outcome::Judge(CommandRisk::ScriptArgument))
+    );
     assert_eq!(found("ls\n"), None);
     // 今のフォルダが分からないので、相対パスは判定に任せる。
     assert_eq!(found("rm -rf x\n"), None);

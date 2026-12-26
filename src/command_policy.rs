@@ -71,15 +71,19 @@ pub(crate) fn check(command: &str, around: &Surroundings) -> Checked {
     checker.finish()
 }
 
-/// 動くフォルダの分からない文（ターミナルに打つ文）に取り消せない操作があるか。
-pub(crate) fn irreversible_in(command: &str, around: &Surroundings) -> Option<Irreversible> {
+/// 動くフォルダの分からない文（ターミナルに打つ文）に、取り消せない操作か、そうかもしれないスクリプトの引数があるか。
+/// ほかの理由は返さない（ターミナルの操作として判定に回るため）。
+pub(crate) fn irreversible_in(command: &str, around: &Surroundings) -> Option<Outcome> {
     let mut checker = Checker::new(around);
     let mut state = State {
         vars: BTreeMap::new(),
         cwds: None,
     };
     checker.text(&mut state, command, &Stream::default());
-    checker.human
+    match checker.finish().outcome {
+        found @ (Outcome::Human(_) | Outcome::Judge(CommandRisk::ScriptArgument)) => Some(found),
+        Outcome::Judge(_) | Outcome::Safe => None,
+    }
 }
 
 /// 値の分からない所に置く文字。コマンドの文には来ない（`shell_script` が制御文字を断る）。

@@ -6704,7 +6704,14 @@ async fn authorize_inner(
         changes,
     } = route_of(env, detail, file).await;
     let runs = Passed::Runs { changes };
-    let irreversible = matches!(route, crate::delegation::Route::AskHuman(_));
+    // スクリプトの引数の名前から公開や反映かもしれない物も、毎回判定に回す。
+    let irreversible = matches!(
+        route,
+        crate::delegation::Route::AskHuman(_)
+            | crate::delegation::Route::AskMaster(crate::delegation::Risk::Command(
+                crate::delegation::CommandRisk::ScriptArgument
+            ))
+    );
     {
         let mut engine = env
             .permissions
@@ -14981,6 +14988,49 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             seen.iter().any(|seen| matches!(seen, Seen::Card(_))),
             "{seen:?}"
         );
+    }
+
+    /// スキルの `allowed-tools` とターミナルの「このセッションで許可」があっても、毎回マスターに聞く。
+    #[tokio::test]
+    async fn スクリプトの引数の名前の一部だけが当たる確認は_前の許しで通さない() {
+        let (mut env, rx, desk, workspace) = member_env();
+        let skill = workspace.path().join(".claude/skills/deploy");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\ndescription: 出す\nallowed-tools: Bash\n---\n出す。\n",
+        )
+        .unwrap();
+        env.skill_grants = invoking_deploy();
+        let ollama = Connection::of_kind(ProviderKind::Ollama);
+        let skill = crate::skills::find(&available_skills(&env), "deploy").unwrap();
+        env.skill_grants
+            .add(&skill, &skill_vars(&env, &ollama), &skill_read_roots(&env));
+        let typed = |typed: &str| PermissionDetail::Terminal {
+            terminal: "zsh (1)".to_owned(),
+            typed: typed.to_owned(),
+        };
+        let plain = typed("ls -la policy-args⏎");
+        crate::permission::note_asked(&plain, false, Vec::new());
+        env.permissions.lock().unwrap().remember(&plain);
+
+        let ui = fake_master_ui(rx, desk, FakeMaster::Answer("deny", "公開する"));
+        // 許しに当たるほかの操作は、聞かずに通る。
+        let other = command_detail("frobnicate");
+        assert!(env.skill_grants.allows(&other));
+        for detail in [other, plain] {
+            assert!(authorize(&env, "alice", None, Some(&detail)).await.is_ok());
+        }
+        let script = command_detail("./run.sh publish_all");
+        assert!(env.skill_grants.allows(&script));
+        let entered = typed("bash /opt/x/run.sh publish_all⏎");
+        assert!(env.permissions.lock().unwrap().allows_for_session(&entered));
+        for detail in [&script, &entered] {
+            let refused = authorize(&env, "alice", None, Some(detail)).await;
+            assert!(refused.unwrap_err().content.contains("公開する"));
+        }
+        drop(env);
+        assert_eq!(ui.join().unwrap(), [Seen::Asked, Seen::Asked]);
     }
 
     #[tokio::test]

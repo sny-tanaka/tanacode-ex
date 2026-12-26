@@ -101,7 +101,7 @@ impl TanacodeApp {
             .channel_index(channel)
             .is_some_and(|index| !self.core.channels[index].archived)
         {
-            return json!({ "state": "refused", "reason": self.l.t("import_channel_missing") });
+            return json!({ "state": "refused", "reason": self.core.l.t("import_channel_missing") });
         }
         let Some(mut import) = self.phone_tools.import.take() else {
             return gone;

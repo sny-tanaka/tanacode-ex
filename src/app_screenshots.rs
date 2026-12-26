@@ -273,14 +273,15 @@ fn sample_app(workspace: &std::path::Path) -> TanacodeApp {
     ];
     // チャンネル「invoice」（作ったときのチャンネルの名前を変える）。
     app.core.channels[0].name = "invoice".to_owned();
-    let master = app.agent_index(&app.core.channels[0].master).unwrap();
-    app.agents[master].name = "master".to_owned();
-    app.agents[master].icon = Some(Avatar::Template(1));
+    let master = app.core.agent_index(&app.core.channels[0].master).unwrap();
+    app.core.agents[master].name = "master".to_owned();
+    app.core.agents[master].icon = Some(Avatar::Template(1));
     app.invite_new_agent(0, None, Some("coder".to_owned()));
     app.invite_new_agent(0, None, Some("reviewer".to_owned()));
     app.invite_new_agent(0, None, Some("designer".to_owned()));
     let by_name = |app: &TanacodeApp, name: &str| {
-        app.agents
+        app.core
+            .agents
             .iter()
             .position(|agent| agent.name == name)
             .unwrap_or_else(|| panic!("{name} がいません: {}", app.last_error))
@@ -288,24 +289,27 @@ fn sample_app(workspace: &std::path::Path) -> TanacodeApp {
     let coder = by_name(&app, "coder");
     let reviewer = by_name(&app, "reviewer");
     let designer = by_name(&app, "designer");
-    app.agents[coder].icon = Some(Avatar::Template(5));
-    app.agents[coder].connection = Some(("claude".to_owned(), "claude-sonnet-5-5".to_owned()));
-    app.agents[coder].title = Some("税率を設定から読む".to_owned());
-    app.agents[reviewer].icon = Some(Avatar::Template(3));
-    app.agents[reviewer].connection = Some(("codex".to_owned(), "gpt-5.5-codex".to_owned()));
-    app.agents[reviewer].title = Some("税率の変更を見る".to_owned());
-    app.agents[designer].icon = Some(Avatar::Template(7));
-    app.agents[designer].connection = Some(("gemini".to_owned(), "gemini-3-pro".to_owned()));
+    app.core.agents[coder].icon = Some(Avatar::Template(5));
+    app.core.agents[coder].connection = Some(("claude".to_owned(), "claude-sonnet-5-5".to_owned()));
+    app.core.agents[coder].title = Some("税率を設定から読む".to_owned());
+    app.core.agents[reviewer].icon = Some(Avatar::Template(3));
+    app.core.agents[reviewer].connection = Some(("codex".to_owned(), "gpt-5.5-codex".to_owned()));
+    app.core.agents[reviewer].title = Some("税率の変更を見る".to_owned());
+    app.core.agents[designer].icon = Some(Avatar::Template(7));
+    app.core.agents[designer].connection = Some(("gemini".to_owned(), "gemini-3-pro".to_owned()));
     // 二つめのチャンネル（一覧に並べるだけ）。
     app.create_channel();
     let second = app.core.channels.len() - 1;
     app.core.channels[second].name = "docs".to_owned();
-    let second_master = app.agent_index(&app.core.channels[second].master).unwrap();
-    app.agents[second_master].name = "writer".to_owned();
-    app.agents[second_master].icon = Some(Avatar::Template(8));
+    let second_master = app
+        .core
+        .agent_index(&app.core.channels[second].master)
+        .unwrap();
+    app.core.agents[second_master].name = "writer".to_owned();
+    app.core.agents[second_master].icon = Some(Avatar::Template(8));
     app.select_channel(0);
 
-    let key = |app: &TanacodeApp, index: usize| Member::Agent(app.agents[index].key.clone());
+    let key = |app: &TanacodeApp, index: usize| Member::Agent(app.core.agents[index].key.clone());
     let (m, c, r, d) = (
         key(&app, master),
         key(&app, coder),
@@ -485,7 +489,7 @@ fn sample_app(workspace: &std::path::Path) -> TanacodeApp {
     channel.read = crate::channel::ReadMarks::initial(&channel.posts, false, &[]);
 
     // 概要（チャンネルのメモ）。
-    let env = app.channel_memo_env(master).unwrap();
+    let env = app.core.channel_memo_env(master).unwrap();
     let run = |app: &TanacodeApp,
                env: &crate::channel_memo::ChannelEnv,
                name: &str,
@@ -523,7 +527,7 @@ fn sample_app(workspace: &std::path::Path) -> TanacodeApp {
         "channel_memo_add",
         serde_json::json!({"section":"for_user","cards":[{"title":"テストの実行を許可する"}]}),
     );
-    let coder_env = app.channel_memo_env(coder).unwrap();
+    let coder_env = app.core.channel_memo_env(coder).unwrap();
     run(
         &app,
         &coder_env,
@@ -681,7 +685,7 @@ fn master_log(app: &mut TanacodeApp) {
             Some("今の請求書の画面と同じにそろえる"),
         ),
     ];
-    let member = app.agents[coder].key.clone();
+    let member = app.core.agents[coder].key.clone();
     let card = Card {
         agent: member.clone(),
         label: "coder".to_owned(),
@@ -706,11 +710,11 @@ fn screenshots_typical_request() {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, thread) = super::tests::typical_request(dir.path(), true, |app, _| {
             for (index, icon) in [1, 5, 3].into_iter().enumerate() {
-                app.agents[index].icon = Some(Avatar::Template(icon));
+                app.core.agents[index].icon = Some(Avatar::Template(icon));
             }
             app.select_channel(0);
         });
-        app.notices.clear();
+        app.core.notices.clear();
         app.open_thread(thread);
         side(&mut app, WorkbenchTab::Overview);
         let mut h = harness_wide(app, WIDTH);
@@ -727,10 +731,10 @@ fn screenshots_steer() {
     fn scene(app: &mut TanacodeApp) -> usize {
         let queued = ["端数は切り捨てにして", "終わったら README の説明も直して"];
         let coder = coder_conversation(app);
-        app.agents[coder].pending_permission = None;
-        app.agents[coder].steer_place = Some(Place::Conversation);
+        app.core.agents[coder].pending_permission = None;
+        app.core.agents[coder].steer_place = Some(Place::Conversation);
         // 途中で届けられる接続で作業している形にする。
-        app.agents[coder].steer_on = Some((
+        app.core.agents[coder].steer_on = Some((
             "example".to_owned(),
             ProviderKind::Compatible,
             "example-model".to_owned(),
@@ -748,7 +752,7 @@ fn screenshots_steer() {
     }
     for (name, is_ja) in [("steer-waiting", true), ("steer-waiting-en", false)] {
         shoot_with(name, |app, _| {
-            app.l = L10n::load(is_ja);
+            app.core.l = L10n::load(is_ja);
             scene(app);
         });
     }
@@ -779,9 +783,9 @@ fn screenshots_steer() {
         let file = "draft-1~請求書の税率ごとの小計_2026年12月分_確認用.pdf";
         std::fs::write(store.join(file), b"%PDF-1.7\n").unwrap();
         let coder = scene(app);
-        app.agents[coder].inbox.clear();
+        app.core.agents[coder].inbox.clear();
         app.core.post_images_dir = Some(store.clone());
-        let key = ComposerKey::Agent(app.agents[coder].key.clone());
+        let key = ComposerKey::Agent(app.core.agents[coder].key.clone());
         let image = crate::attachment::Image {
             name: "税率の画面.png".to_owned(),
             media_type: "image/png",
@@ -827,11 +831,11 @@ fn screenshots_steer() {
     });
     shoot_with("steer-thread", |app, _| {
         let coder = scene(app);
-        app.agents[coder].inbox.clear();
+        app.core.agents[coder].inbox.clear();
         let root = post_id(app, "`src/tax.ts` を直しました");
         let channel = app.core.channels[0].id.clone();
-        app.agents[coder].origin_post = Some((channel.clone(), root.clone()));
-        app.agents[coder].steer_place = Some(Place::Thread {
+        app.core.agents[coder].origin_post = Some((channel.clone(), root.clone()));
+        app.core.agents[coder].steer_place = Some(Place::Thread {
             channel,
             root: root.clone(),
         });
@@ -849,12 +853,12 @@ fn screenshots_steer() {
 fn screenshots_thread_work() {
     for (name, is_ja) in [("thread-work", true), ("thread-work-en", false)] {
         shoot_with(name, |app, _| {
-            app.l = L10n::load(is_ja);
+            app.core.l = L10n::load(is_ja);
             let root_post = post_id(app, "`src/tax.ts` を直しました");
             let at = (app.core.channels[0].id.clone(), root_post.clone());
             for (name, stops) in [("coder", false), ("reviewer", true)] {
                 let index = index_of(app, name);
-                let agent = &mut app.agents[index];
+                let agent = &mut app.core.agents[index];
                 let (cancel, _) = runtime::cancel_pair();
                 if stops {
                     cancel.cancel();
@@ -864,7 +868,7 @@ fn screenshots_thread_work() {
                 agent.origin_post = Some(at.clone());
             }
             let designer = index_of(app, "designer");
-            app.agents[designer].busy = true;
+            app.core.agents[designer].busy = true;
             let text = "@designer 見本の PDF も更新してください。".to_owned();
             app.publish(0, Member::User, text, Some(root_post.clone()), 0.0);
             app.open_thread(root_post);
@@ -882,10 +886,10 @@ fn screenshots_failed_in_thread() {
         let root_post = post_id(app, "`src/tax.ts` を直しました");
         let at = (app.core.channels[0].id.clone(), root_post.clone());
         let coder = index_of(app, "coder");
-        app.agents[coder].origin_post = Some(at.clone());
+        app.core.agents[coder].origin_post = Some(at.clone());
         app.fail_in_thread(coder, channel::WorkEnd::Failed { at: now });
         let reviewer = index_of(app, "reviewer");
-        app.agents[reviewer].origin_post = Some(at);
+        app.core.agents[reviewer].origin_post = Some(at);
         let end = channel::WorkEnd::UsageLimit {
             at: now,
             resume_at: Some(now + 3600),
@@ -897,7 +901,8 @@ fn screenshots_failed_in_thread() {
 }
 
 fn index_of(app: &TanacodeApp, name: &str) -> usize {
-    app.agents
+    app.core
+        .agents
         .iter()
         .position(|agent| agent.name == name)
         .unwrap()
@@ -929,7 +934,7 @@ fn coder_conversation(app: &mut TanacodeApp) -> usize {
     let root_post = post_id(app, "`src/tax.ts` を直しました");
     app.select_agent(coder);
     let label = "Claude Code · claude-sonnet-5-5".to_owned();
-    let agent = &mut app.agents[coder];
+    let agent = &mut app.core.agents[coder];
     agent.items.push(ChatItem::Mention {
         header: "#invoice で @master から".to_owned(),
         text: "@coder `src/tax.ts` を、決め打ちの 8% から設定で変えられるようにしてください。"
@@ -1031,11 +1036,11 @@ fn coder_conversation(app: &mut TanacodeApp) -> usize {
         }),
     ];
     for event in events {
-        app.agents[coder].tx.send(event).unwrap();
+        app.core.agents[coder].tx.send(event).unwrap();
     }
     app.handle_events(0.0);
     // 最初のツールのまとまりを開いておく。
-    let agent = &mut app.agents[coder];
+    let agent = &mut app.core.agents[coder];
     let view = app.agent_views.of_mut(&agent.key);
     if let Some(at) = agent
         .items
@@ -1084,8 +1089,8 @@ fn image_posts(app: &mut TanacodeApp, root: &std::path::Path) {
     app.core.post_images_dir = Some(dir);
     let designer = index_of(app, "designer");
     let reviewer = index_of(app, "reviewer");
-    let designer = Member::Agent(app.agents[designer].key.clone());
-    let reviewer = Member::Agent(app.agents[reviewer].key.clone());
+    let designer = Member::Agent(app.core.agents[designer].key.clone());
+    let reviewer = Member::Agent(app.core.agents[reviewer].key.clone());
     let t = now();
     let channel = &mut app.core.channels[0];
     channel.post(
@@ -1123,7 +1128,7 @@ fn post_files_scene(app: &mut TanacodeApp, root: &std::path::Path, thread: bool)
         root.join("out/以前の結果.csv"),
     ];
     let t = now();
-    let coder = Member::Agent(app.agents[index_of(app, "coder")].key.clone());
+    let coder = Member::Agent(app.core.agents[index_of(app, "coder")].key.clone());
     let parent = thread.then(|| post_id(app, "`src/tax.ts` を直しました"));
     if let Some(parent) = &parent {
         app.open_thread(parent.clone());
@@ -1146,7 +1151,7 @@ fn screenshots_post_files() {
         ("17c-post-files-thread-en", true, false),
     ] {
         shoot_with(name, |app, root| {
-            app.l = L10n::load(ja);
+            app.core.l = L10n::load(ja);
             post_files_scene(app, root, thread);
         });
     }
@@ -1156,7 +1161,7 @@ fn screenshots_post_files() {
 /// 中でする。返すのは、引用した投稿の ID。
 fn quote_scene(app: &mut TanacodeApp, thread: bool) -> String {
     let t = now();
-    let coder = Member::Agent(app.agents[index_of(app, "coder")].key.clone());
+    let coder = Member::Agent(app.core.agents[index_of(app, "coder")].key.clone());
     let root = thread.then(|| post_id(app, "`src/tax.ts` を直しました"));
     let channel = &mut app.core.channels[0];
     let asked = "丸めは税率ごとに合計してから 1 回だけ行う形にしました。明細ごとに丸める形にも変えられます。どちらがよいですか？";
@@ -1213,17 +1218,17 @@ fn screenshots_quote() {
     });
     shoot_with("13d-quote-deleted", |app, _| {
         let source = quote_scene(app, false);
-        let key = app.agents[index_of(app, "coder")].key.clone();
+        let key = app.core.agents[index_of(app, "coder")].key.clone();
         app.core.channels[0]
             .delete(&source, &Member::Agent(key))
             .unwrap();
     });
     shoot_with_width("13e-quote-thread-1100-en", 1100.0, |app, _| {
-        app.l = L10n::load(false);
+        app.core.l = L10n::load(false);
         quote_scene(app, true);
     });
     shoot_with("13f-quote-channel-en", |app, _| {
-        app.l = L10n::load(false);
+        app.core.l = L10n::load(false);
         quote_scene(app, false);
     });
     shoot_acting(
@@ -1255,7 +1260,7 @@ fn screenshots_quote() {
     // 自分宛ての行（薄い黄）の中の箱を、コード（オレンジ）と並べる。i は 260 の列（スレッドを開いたチャンネルの側）。
     let marks = |app: &mut TanacodeApp| {
         let source = quote_scene(app, false);
-        let coder = Member::Agent(app.agents[index_of(app, "coder")].key.clone());
+        let coder = Member::Agent(app.core.agents[index_of(app, "coder")].key.clone());
         app.core.channels[0].post_quoting(
             coder,
             "@tanaka 丸めは `Math.floor` の 1 回だけにしました。".to_owned(),
@@ -1272,8 +1277,9 @@ fn screenshots_quote() {
     shoot_with("13j-quote-marks", |app, _| marks(app));
     // 箱の書き出しの中のパスは字のまま（箱を押すと元の投稿へ飛ぶ）、本文の中のパスは紫。
     shoot_with("13k-quote-paths", |app, _| {
-        let key =
-            |app: &TanacodeApp, name| Member::Agent(app.agents[index_of(app, name)].key.clone());
+        let key = |app: &TanacodeApp, name| {
+            Member::Agent(app.core.agents[index_of(app, name)].key.clone())
+        };
         let (coder, reviewer) = (key(app, "coder"), key(app, "reviewer"));
         let channel = &mut app.core.channels[0];
         let source = channel.post(
@@ -1296,7 +1302,7 @@ fn screenshots_quote() {
 /// 一部だけを引用した投稿と札のある場面（`quote_scene` の引用を、選んだ所だけに替える）。`lost` なら、元を直してその字が無い。
 fn part_scene(app: &mut TanacodeApp, thread: bool, lost: bool) {
     let source = quote_scene(app, thread);
-    let coder = Member::Agent(app.agents[index_of(app, "coder")].key.clone());
+    let coder = Member::Agent(app.core.agents[index_of(app, "coder")].key.clone());
     let channel = &mut app.core.channels[0];
     let text = channel.find_any(&source).unwrap().text.clone();
     let part = Part::find(
@@ -1343,7 +1349,7 @@ fn screenshots_part_quote() {
     let body = "丸めは税率ごとに合計してから 1 回だけ行う形にしました。明細ごとに丸める形にも変えられます。どちらがよいですか？";
     for (ja, suffix) in [(true, ""), (false, "-en")] {
         let scene = move |app: &mut TanacodeApp, thread, lost| {
-            app.l = L10n::load(ja);
+            app.core.l = L10n::load(ja);
             part_scene(app, thread, lost);
         };
         shoot_acting(
@@ -1390,11 +1396,11 @@ fn screenshots_part_quote() {
         shoot_acting(
             &format!("15g-part-quote-direct{suffix}"),
             |app, _| {
-                app.l = L10n::load(ja);
+                app.core.l = L10n::load(ja);
                 let coder = direct_quote_scene(app, false);
                 let part = Part::find(&crate::part::shown(DIRECT_REPLY, false), "税率ごと");
                 assert!(part.is_some());
-                let marks = &mut app.agents[coder].item_marks;
+                let marks = &mut app.core.agents[coder].item_marks;
                 for mark in marks.values_mut().filter(|mark| mark.quote.is_some()) {
                     mark.part = part;
                 }
@@ -1437,7 +1443,7 @@ fn screenshots_post_bar() {
         }
         let (_dir, root) = sample_workspace();
         let mut app = sample_app(&root);
-        let coder = Member::Agent(app.agents[index_of(&app, "coder")].key.clone());
+        let coder = Member::Agent(app.core.agents[index_of(&app, "coder")].key.clone());
         let parent = thread.then(|| post_id(&app, "`src/tax.ts` を直しました"));
         let source = post_id(&app, "`src/tax.ts` を直しました");
         let ids: Vec<String> = posts
@@ -1514,7 +1520,7 @@ fn screenshots_post_bar() {
         // 帯のボタンの様子: 乗せた（ツールチップ）・押している・「…」のメニューを開いた。
         let mut sheet = image::RgbaImage::new(1040, 3 * 410);
         let center = |h: &Harness<'static, TanacodeApp>, key: &str| {
-            let label = h.state().l.t(key);
+            let label = h.state().core.l.t(key);
             h.query_all_by_label(&label).next().unwrap().rect().center()
         };
         let button = |h: &mut Harness<'static, TanacodeApp>, pos, pressed| {
@@ -1570,13 +1576,13 @@ fn screenshots_table_links() {
         let coder = index_of(&app, "coder");
         if place == "direct" {
             app.select_agent(coder);
-            app.agents[coder].items = vec![ChatItem::Assistant {
+            app.core.agents[coder].items = vec![ChatItem::Assistant {
                 label: "Claude Code".to_owned(),
                 text: text.to_owned(),
             }];
-            app.agents[coder].stamp_items();
+            app.core.agents[coder].stamp_items();
         } else {
-            let author = Member::Agent(app.agents[coder].key.clone());
+            let author = Member::Agent(app.core.agents[coder].key.clone());
             let thread = (place == "thread").then(|| post_id(&app, "`src/tax.ts` を直しました"));
             app.core.channels[0].post(author, text.to_owned(), thread.clone(), vec![]);
             let channel = &mut app.core.channels[0];
@@ -1618,13 +1624,13 @@ fn screenshots_table_border() {
         let coder = index_of(&app, "coder");
         if direct {
             app.select_agent(coder);
-            app.agents[coder].items = vec![ChatItem::Assistant {
+            app.core.agents[coder].items = vec![ChatItem::Assistant {
                 label: "Claude Code".to_owned(),
                 text: text.clone(),
             }];
-            app.agents[coder].stamp_items();
+            app.core.agents[coder].stamp_items();
         } else {
-            let author = Member::Agent(app.agents[coder].key.clone());
+            let author = Member::Agent(app.core.agents[coder].key.clone());
             app.core.channels[0].post(author, text.clone(), None, vec![]);
             let channel = &mut app.core.channels[0];
             channel.read = crate::channel::ReadMarks::initial(&channel.posts, false, &[]);
@@ -1661,7 +1667,7 @@ fn screenshots_table_scroll() {
     for (at, (text, thread)) in [(wide, false), (short, true)].into_iter().enumerate() {
         let (_dir, root) = sample_workspace();
         let mut app = sample_app(&root);
-        let author = Member::Agent(app.agents[index_of(&app, "coder")].key.clone());
+        let author = Member::Agent(app.core.agents[index_of(&app, "coder")].key.clone());
         let thread = thread.then(|| post_id(&app, "`src/tax.ts` を直しました"));
         app.core.channels[0].post(author, text, thread.clone(), vec![]);
         let channel = &mut app.core.channels[0];
@@ -1693,7 +1699,7 @@ fn screenshots_table_scroll() {
 fn screenshots_post_bar_folded() {
     let (_dir, root) = sample_workspace();
     let mut app = sample_app(&root);
-    let coder = Member::Agent(app.agents[index_of(&app, "coder")].key.clone());
+    let coder = Member::Agent(app.core.agents[index_of(&app, "coder")].key.clone());
     let texts = [
         "税率を直しました。",
         "変更は src/tax.ts です",
@@ -1719,7 +1725,7 @@ fn screenshots_post_bar_folded() {
     for part in 0..3 {
         let key = ["", "more_actions", "add_reaction"][part];
         if part > 0 {
-            let label = h.state().l.t(key);
+            let label = h.state().core.l.t(key);
             // ほかの投稿のチップの横にも同じ名前のボタンがあるので、いちばん幅の広い物（メニューの行）を押す。
             let rects = h.query_all_by_label(&label).map(|node| node.rect());
             let widest = rects.max_by(|a, b| a.width().total_cmp(&b.width()));
@@ -1754,7 +1760,7 @@ fn direct_quote_scene(app: &mut TanacodeApp, queued: bool) -> usize {
     let coder = coder_conversation(app);
     let label = "Claude Code · claude-sonnet-5-5".to_owned();
     let t = now();
-    let agent = &mut app.agents[coder];
+    let agent = &mut app.core.agents[coder];
     agent.pending_permission = None;
     agent.busy = false;
     agent.items.push(ChatItem::Assistant {
@@ -1866,13 +1872,13 @@ fn screenshots_direct_quote() {
     }
     shoot_with("14e-direct-quote-gone", |app, _| {
         let coder = direct_quote_scene(app, false);
-        for mark in app.agents[coder].item_marks.values_mut() {
+        for mark in app.core.agents[coder].item_marks.values_mut() {
             mark.id = None;
         }
     });
     shoot_with("14f-direct-quote-flash", |app, _| {
         let coder = direct_quote_scene(app, false);
-        let at = app.agents[coder].items.len() - 3;
+        let at = app.core.agents[coder].items.len() - 3;
         // 写すまでの間も光っているよう、着いた時刻を先にする。
         app.agent_view_mut(coder).flash_item = Some((at, 1.0e6));
     });
@@ -1887,7 +1893,7 @@ fn screenshots_direct_quote() {
                     }),
                 )));
             let coder = direct_quote_scene(app, false);
-            app.agents[coder].items.push(ChatItem::Assistant {
+            app.core.agents[coder].items.push(ChatItem::Assistant {
                 label: "Claude Code · claude-sonnet-5-5".to_owned(),
                 text: "The rounding now happens once per tax rate, after the subtotal.".to_owned(),
             });
@@ -1901,7 +1907,7 @@ fn screenshots_direct_quote() {
         },
     );
     shoot_with("14h-direct-quote-en", |app, _| {
-        app.l = L10n::load(false);
+        app.core.l = L10n::load(false);
         direct_quote_scene(app, true);
     });
 }
@@ -1953,7 +1959,7 @@ fn press(h: &mut Harness<'static, TanacodeApp>, pos: egui::Pos2) {
 /// エージェントの会話の入力欄の上に、許可と、選択肢が 4 つの質問を重ねます。
 fn permission_and_question(app: &mut TanacodeApp, _root: &std::path::Path) {
     let coder = coder_conversation(app);
-    let agent = &mut app.agents[coder];
+    let agent = &mut app.core.agents[coder];
     assert!(agent.pending_permission.is_some());
     let option = |label: &str, description: &str| question::Choice {
         label: label.to_owned(),
@@ -2023,7 +2029,7 @@ fn screenshots() {
     // いるので、消えた方の書き手の名前の横に「退出」の印（Logout）が付く。顔は名簿に残したもの。
     shoot_with("02g-channel-departed-author", |app, _| {
         let channel = app.core.channels[0].id.clone();
-        app.archived_agents.insert(
+        app.core.archived_agents.insert(
             "gone-reviewer".to_owned(),
             ArchivedAgent {
                 name: "reviewer".to_owned(),
@@ -2056,7 +2062,7 @@ fn screenshots() {
     });
     shoot_with("03c-thread-master-log-en", |app, root| {
         // 英語は長くなりやすいので、英語でも撮る。
-        app.l = L10n::load(false);
+        app.core.l = L10n::load(false);
         master_log(app);
         let root_post = post_id(app, "`src/tax.ts` を直しました");
         app.open_thread(root_post);
@@ -2085,11 +2091,11 @@ fn screenshots() {
     shoot_with("04b-agent-scheduled", |app, _| {
         let reviewer = index_of(app, "reviewer");
         app.select_agent(reviewer);
-        let key = app.agents[reviewer].key.clone();
-        app.agents[reviewer].busy = true;
-        app.agents[reviewer].run_started = Some(0.0);
-        app.agents[reviewer].current_label = "Codex · gpt-5.5-codex".to_owned();
-        app.agents[reviewer].items.push(ChatItem::User(
+        let key = app.core.agents[reviewer].key.clone();
+        app.core.agents[reviewer].busy = true;
+        app.core.agents[reviewer].run_started = Some(0.0);
+        app.core.agents[reviewer].current_label = "Codex · gpt-5.5-codex".to_owned();
+        app.core.agents[reviewer].items.push(ChatItem::User(
             "税率の変更をレビューしてください。".to_owned(),
         ));
         let t = now();
@@ -2133,18 +2139,18 @@ fn screenshots() {
         // 言葉で会話に出す）で作る。依頼を始める所（`start_run`）は CLI を起動するので、写真では始めたときと同じ印
         // （作業中）だけを付ける。起こされて作業している間に次のコマンドが終わり、入力欄の上で手が空くのを待っている。
         use crate::background::JobState;
-        app.background.set_launch_for_test("4f2a9c");
+        app.core.background.set_launch_for_test("4f2a9c");
         let reviewer = index_of(app, "reviewer");
         app.select_agent(reviewer);
-        let key = app.agents[reviewer].key.clone();
-        app.agents[reviewer].items.push(ChatItem::User(
+        let key = app.core.agents[reviewer].key.clone();
+        app.core.agents[reviewer].items.push(ChatItem::User(
             "テストを裏で流して、終わったら結果を見てください。".to_owned(),
         ));
-        app.agents[reviewer].items.push(ChatItem::Assistant {
+        app.core.agents[reviewer].items.push(ChatItem::Assistant {
             label: "Codex · gpt-5.5-codex".to_owned(),
             text: "テストを裏で流しました。終わったら結果を見ます。".to_owned(),
         });
-        let (test, _stop) = app.background.insert_for_test(
+        let (test, _stop) = app.core.background.insert_for_test(
             &key,
             "cargo test",
             Some("テスト"),
@@ -2152,18 +2158,19 @@ fn screenshots() {
             "running 128 tests\ntest tax::rounds_half_up ... ok\ntest result: ok. 128 passed; 0 failed\n",
             std::time::Duration::from_secs(95),
         );
-        app.background
+        app.core
+            .background
             .finish_for_test(&test, JobState::Exited(Some(0)));
         let wake = app
             .background_wake(reviewer)
             .expect("終わった知らせが予約に入っている");
-        let agent = &mut app.agents[reviewer];
+        let agent = &mut app.core.agents[reviewer];
         agent.run_item = Some(agent.items.len());
         agent.items.push(wake.item);
         agent.busy = true;
         agent.run_started = Some(0.0);
         agent.current_label = "Codex · gpt-5.5-codex".to_owned();
-        let (build, _stop) = app.background.insert_for_test(
+        let (build, _stop) = app.core.background.insert_for_test(
             &key,
             "npm run build",
             Some("本番用のビルド"),
@@ -2171,7 +2178,8 @@ fn screenshots() {
             "built in 41s\n",
             std::time::Duration::from_secs(41),
         );
-        app.background
+        app.core
+            .background
             .finish_for_test(&build, JobState::Exited(Some(0)));
         side(app, WorkbenchTab::Explorer);
     });
@@ -2179,7 +2187,7 @@ fn screenshots() {
         // 利用枠の上限で止まり、枠が戻る時刻に再開を待っているエージェント（会話の知らせ・入力欄の上の予約・左の一覧の時計）。
         let reviewer = index_of(app, "reviewer");
         app.select_agent(reviewer);
-        app.agents[reviewer].items.push(ChatItem::User(
+        app.core.agents[reviewer].items.push(ChatItem::User(
             "税率の変更をレビューしてください。".to_owned(),
         ));
         let t = now();
@@ -2188,10 +2196,10 @@ fn screenshots() {
             window: Some(crate::usage_limit::Window::FiveHour),
             message: "You've hit your limit".to_owned(),
         };
-        app.agents[reviewer].busy = true;
+        app.core.agents[reviewer].busy = true;
         app.usage_limit_hit(reviewer, &hit, t);
         // 本当の画面と同じく、上限の知らせのあとにエラーの行も流す（Runtime は UsageLimit のあとに Failed を送る）。
-        app.agents[reviewer]
+        app.core.agents[reviewer]
             .tx
             .send(UiEvent::Failed(hit.message.clone()))
             .unwrap();
@@ -2228,7 +2236,7 @@ fn screenshots() {
         std::fs::write(outside.join("design-system/README.md"), "# tokens\n").unwrap();
         std::fs::write(outside.join("design-system/tokens/color.json"), "{}\n").unwrap();
         let index = app.current();
-        app.agents[index].outside_files = vec![
+        app.core.agents[index].outside_files = vec![
             Entry {
                 path: outside.join("design-system"),
                 unit: Unit::Folder,
@@ -2262,7 +2270,7 @@ fn screenshots() {
     // コード（オレンジ）を 1 つの返事に並べ、下に答え待ちのカード（`WARN`）を置く。
     shoot_with("04v-agent-marks", |app, root| {
         let coder = coder_conversation(app);
-        let agent = &mut app.agents[coder];
+        let agent = &mut app.core.agents[coder];
         let last = agent
             .items
             .iter()
@@ -2292,7 +2300,7 @@ fn screenshots() {
         coder_conversation(app);
         side(app, WorkbenchTab::Explorer);
         let (walks, key, folder) = (
-            app.walkthroughs.clone(),
+            app.core.walkthroughs.clone(),
             app.agent().key.clone(),
             root.to_path_buf(),
         );
@@ -2311,7 +2319,7 @@ fn screenshots() {
             ));
         });
         let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while app.walkthroughs.get(&key).is_none() {
+        while app.core.walkthroughs.get(&key).is_none() {
             assert!(
                 std::time::Instant::now() < limit,
                 "ウォークスルーが始まらない"
@@ -2322,7 +2330,7 @@ fn screenshots() {
     // ツールのカードを開いた形。中の差分と出力の面が、カードの地と見分けられるかを見る。
     shoot_with("04w-agent-tool-open", |app, _| {
         let coder = coder_conversation(app);
-        let agent = &mut app.agents[coder];
+        let agent = &mut app.core.agents[coder];
         let view = app.agent_views.of_mut(&agent.key);
         agent.busy = false;
         agent.pending_permission = None;
@@ -2352,7 +2360,7 @@ fn screenshots() {
         "04wa-agent-tool-open-long",
         |app, _| {
             let coder = coder_conversation(app);
-            let agent = &mut app.agents[coder];
+            let agent = &mut app.core.agents[coder];
             let view = app.agent_views.of_mut(&agent.key);
             agent.busy = false;
             agent.pending_permission = None;
@@ -2417,7 +2425,7 @@ fn screenshots() {
         }
         image.save(&shot).unwrap();
         std::fs::write(root.join("docs/tax-report.md"), "# 税率の確認\n").unwrap();
-        let agent = &mut app.agents[writer];
+        let agent = &mut app.core.agents[writer];
         agent.items.clear();
         agent.items.push(ChatItem::User(
             "税率ごとの小計の表と、確かめた結果を渡してください。".to_owned(),
@@ -2451,7 +2459,7 @@ fn screenshots() {
     shoot_with("05a-agent-question", |app, root| {
         let reviewer = index_of(app, "reviewer");
         app.select_agent(reviewer);
-        let agent = &mut app.agents[reviewer];
+        let agent = &mut app.core.agents[reviewer];
         agent.items.push(ChatItem::User(
             "税率の変更をレビューしてください。".to_owned(),
         ));
@@ -2460,7 +2468,7 @@ fn screenshots() {
             text: "差分を読みました。端数の扱いだけ決めてください。".to_owned(),
         });
         let (answer, answered) = oneshot::channel();
-        app.agents[reviewer]
+        app.core.agents[reviewer]
             .tx
             .send(UiEvent::Question(question::QuestionRequest {
                 // チャンネルマスターに聞いたが、利用者が決めることとして回ってきた質問。
@@ -2534,7 +2542,7 @@ fn screenshots() {
     });
     shoot_with("06c-memo", |app, root| {
         let coder = coder_conversation(app);
-        let key = app.agents[coder].key.clone();
+        let key = app.core.agents[coder].key.clone();
         let add = |list: &str, kind: &str, cards: serde_json::Value| {
             let result = crate::memo::call(
                 &app.core.memo,
@@ -2700,17 +2708,17 @@ fn screenshots() {
     shoot_with("07r-dialog-archived-agents", |app, _| {
         let coder = index_of(app, "coder");
         let reviewer = index_of(app, "reviewer");
-        let channel = app.agents[coder].channel.clone();
+        let channel = app.core.agents[coder].channel.clone();
         let row = |index: usize| {
             (
-                app.agents[index].key.clone(),
-                app.agents[index].name.clone(),
+                app.core.agents[index].key.clone(),
+                app.core.agents[index].name.clone(),
             )
         };
         let list = Archived {
             agents: vec![row(coder), row(reviewer)],
             channels: Vec::new(),
-            worktrees: [app.agents[coder].key.clone()].into_iter().collect(),
+            worktrees: [app.core.agents[coder].key.clone()].into_iter().collect(),
         };
         app.archive_window = Some((ArchiveKind::Agents(channel), list));
     });
@@ -2857,7 +2865,7 @@ fn screenshots() {
     );
     // Claude Code の版の印: 動作を確かめた版より古い CLI のとき。ステータスバーと、乗せて出した理由。
     fn older(app: &mut TanacodeApp) {
-        let (profile, _) = app.agent_connection(app.current()).unwrap();
+        let (profile, _) = app.core.agent_connection(app.current()).unwrap();
         let status = CliStatus {
             path: Some("/usr/local/bin/claude".into()),
             version: Some("2.1.200 (Claude Code)".to_owned()),
@@ -2992,8 +3000,12 @@ fn screenshots_settings_browser_hosts() {
             app.core.settings.browser_hosts =
                 vec!["*.example.test".to_owned(), "myapp.test".to_owned()];
             app.browser_host_input = "*.com".to_owned();
-            app.browser_host_error =
-                Some(app.l.t("browser_hosts_invalid").replace("{input}", "*.com"));
+            app.browser_host_error = Some(
+                app.core
+                    .l
+                    .t("browser_hosts_invalid")
+                    .replace("{input}", "*.com"),
+            );
         },
         // 権限のページは縦に長いので、足す欄まで送る。
         |h| {
@@ -3063,7 +3075,7 @@ fn screenshots_plugins() {
     shoot_with("05w-lsp-recommendation", |app, root| {
         let coder = index_of(app, "coder");
         app.select_agent(coder);
-        let agent = &mut app.agents[coder];
+        let agent = &mut app.core.agents[coder];
         agent.items.push(ChatItem::User(
             "src/parser.py に、空の行を飛ばす処理を足してください。".to_owned(),
         ));
@@ -3071,8 +3083,8 @@ fn screenshots_plugins() {
             label: "Claude Code · claude-opus-5-5".to_owned(),
             text: "src/parser.py に空の行を飛ばす処理を足しました。".to_owned(),
         });
-        agent.lsp_recommendation.shown = true;
-        agent.lsp_recommendation.offer = Some((
+        agent.lsp_shown = true;
+        app.agent_view_mut(coder).lsp_recommendation.offer = Some((
             crate::plugin_cli::LspOffer {
                 id: "pyright-lsp@claude-plugins-official".to_owned(),
                 marketplace: "claude-plugins-official".to_owned(),
@@ -3091,7 +3103,7 @@ fn screenshots_plugins() {
         let coder = index_of(app, "coder");
         app.select_agent(coder);
         let target = app.plugin_target(coder).unwrap();
-        app.agents[coder]
+        app.agent_view_mut(coder)
             .plugin_commands
             .push(plugin_panel::PendingCommand {
                 target,
@@ -3126,7 +3138,7 @@ fn screenshots_mcp_login() {
     ) {
         let reviewer = index_of(app, "reviewer");
         app.select_agent(reviewer);
-        let agent = &mut app.agents[reviewer];
+        let agent = &mut app.core.agents[reviewer];
         agent.items.push(ChatItem::User(
             "議事録を Notion のページにまとめてください。".to_owned(),
         ));
@@ -3181,7 +3193,7 @@ fn screenshots_mcp_tools_offered() {
         "05u-mcp-tools-offered",
         |app, _| {
             let coder = index_of(app, "coder");
-            let root = app.agents[coder].workspace.clone().unwrap();
+            let root = app.core.agents[coder].workspace.clone().unwrap();
             let root = root.as_path();
             std::fs::write(
                 root.join(".mcp.json"),
@@ -3207,7 +3219,7 @@ fn screenshots_mcp_tools_offered() {
                 .always_allow
                 .insert(permission::mcp_tool_id("github", "search_issues"));
             app.select_agent(coder);
-            app.agents[coder].mcp = hub;
+            app.core.agents[coder].mcp = hub;
             side(app, WorkbenchTab::AgentSettings);
         },
         |h| {
@@ -3249,11 +3261,11 @@ fn screenshots_judge() {
     fn judged_card(app: &mut TanacodeApp, ask: &str, note: MasterNote, detail: PermissionDetail) {
         let reviewer = index_of(app, "reviewer");
         app.select_agent(reviewer);
-        app.agents[reviewer]
+        app.core.agents[reviewer]
             .items
             .push(ChatItem::User(ask.to_owned()));
         let (answer, answered) = oneshot::channel();
-        app.agents[reviewer]
+        app.core.agents[reviewer]
             .tx
             .send(UiEvent::Permission(PermissionRequest {
                 master_note: Some(note),
@@ -3326,7 +3338,7 @@ fn screenshots_judge() {
     shoot_with("05ac-judge-allowed-tool", |app, _| {
         let reviewer = index_of(app, "reviewer");
         app.select_agent(reviewer);
-        let agent = &mut app.agents[reviewer];
+        let agent = &mut app.core.agents[reviewer];
         agent
             .items
             .push(ChatItem::User("税率の変更をまとめて push して".to_owned()));
@@ -3374,11 +3386,11 @@ fn screenshots_mcp_setup() {
     fn setup_card(app: &mut TanacodeApp, ask: &str, change: McpChange) {
         let reviewer = index_of(app, "reviewer");
         app.select_agent(reviewer);
-        app.agents[reviewer]
+        app.core.agents[reviewer]
             .items
             .push(ChatItem::User(ask.to_owned()));
         let (answer, answered) = oneshot::channel();
-        app.agents[reviewer]
+        app.core.agents[reviewer]
             .tx
             .send(UiEvent::Permission(PermissionRequest {
                 master_note: None,
@@ -3473,7 +3485,7 @@ fn screenshots_mcp_setup() {
     shoot_with("05t-mcp-secret", |app, _| {
         let reviewer = index_of(app, "reviewer");
         app.select_agent(reviewer);
-        let agent = &mut app.agents[reviewer];
+        let agent = &mut app.core.agents[reviewer];
         agent
             .items
             .push(ChatItem::User("Brave Search の MCP をつないで".to_owned()));
@@ -3725,11 +3737,14 @@ pub(super) fn readme_pictures() {
         app.create_channel();
         for (index, name) in channel_names.into_iter().enumerate() {
             app.core.channels[index].name = name.to_owned();
-            let master = app.agent_index(&app.core.channels[index].master).unwrap();
-            app.agents[master].name = "lead".to_owned();
-            app.agents[master].icon = Some(Avatar::Template(1));
+            let master = app
+                .core
+                .agent_index(&app.core.channels[index].master)
+                .unwrap();
+            app.core.agents[master].name = "lead".to_owned();
+            app.core.agents[master].icon = Some(Avatar::Template(1));
         }
-        let lead = app.agent_index(&app.core.channels[0].master).unwrap();
+        let lead = app.core.agent_index(&app.core.channels[0].master).unwrap();
         for name in ["coder", "reviewer", "designer"] {
             app.invite_new_agent(0, None, Some(name.to_owned()));
         }
@@ -3742,6 +3757,7 @@ pub(super) fn readme_pictures() {
         let home = app.core.channels[0].id.clone();
         for ((name, icon, provider, model), title) in agents.into_iter().zip(titles) {
             let agent = app
+                .core
                 .agents
                 .iter_mut()
                 .find(|agent| agent.name == name && agent.channel == home)
@@ -3752,20 +3768,21 @@ pub(super) fn readme_pictures() {
             // まだ終わっていない 2 つのスレッドの担当は、作業している。
             agent.busy = matches!(name, "coder" | "designer");
         }
-        for agent in &mut app.agents {
+        for agent in &mut app.core.agents {
             // CLI は立ち上げたまま（オンライン）にし、見回りに閉じられないよう、今使ったことにする。
             let (_, epoch) = agent.live.take();
             agent.live.put(crate::provider::LiveProcess::Test, epoch);
             agent.last_active = now();
         }
         // worktree の用意が済んだ形にする。
-        app.preparing_worktrees.clear();
+        app.core.preparing_worktrees.clear();
         app.preparing_notes.clear();
-        app.agents[lead].created_at = day;
+        app.core.agents[lead].created_at = day;
         app.select_channel(0);
         let member = |app: &TanacodeApp, name: Option<&str>| {
             name.map_or(Member::User, |name| {
                 let agent = app
+                    .core
                     .agents
                     .iter()
                     .find(|agent| agent.name == name && agent.channel == home)
@@ -3866,7 +3883,7 @@ fn screenshots_public_notices() {
         shoot_acting(
             &format!("08s-settings-about{language}"),
             |app, _| {
-                app.l = L10n::load(is_ja);
+                app.core.l = L10n::load(is_ja);
                 app.settings_page = Some(SettingsPage::General);
             },
             |h| show(h, &l.t("about_unofficial")),
@@ -3874,7 +3891,7 @@ fn screenshots_public_notices() {
         shoot_acting(
             &format!("08w-settings-notifications{language}"),
             |app, _| {
-                app.l = L10n::load(is_ja);
+                app.core.l = L10n::load(is_ja);
                 app.settings_page = Some(SettingsPage::General);
             },
             |h| show(h, &l.t("notifications_on")),
@@ -3883,7 +3900,7 @@ fn screenshots_public_notices() {
             shoot_acting(
                 &format!("{name}{language}"),
                 |app, _| {
-                    app.l = L10n::load(is_ja);
+                    app.core.l = L10n::load(is_ja);
                     app.settings_page = Some(SettingsPage::Remote);
                     let free = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
                     app.core.settings.remote_port = free.local_addr().unwrap().port();
@@ -4037,7 +4054,7 @@ fn screenshots_menus() {
 fn long_posts(app: &mut TanacodeApp, count: usize) -> Vec<String> {
     let writers: Vec<Member> = ["coder", "reviewer", "designer"]
         .iter()
-        .map(|name| Member::Agent(app.agents[index_of(app, name)].key.clone()))
+        .map(|name| Member::Agent(app.core.agents[index_of(app, name)].key.clone()))
         .collect();
     let base = store::now_secs() - count as u64 * 600;
     let channel = &mut app.core.channels[0];
@@ -4072,7 +4089,11 @@ fn window_harness() -> (
     let data = tempfile::tempdir().unwrap();
     let mut sample = sample_app(&root);
     let ids = long_posts(&mut sample, 2000);
-    let writer = Member::Agent(sample.agents[index_of(&sample, "reviewer")].key.clone());
+    let writer = Member::Agent(
+        sample.core.agents[index_of(&sample, "reviewer")]
+            .key
+            .clone(),
+    );
     sample.core.channels[0].post(
         writer,
         "301 件目への返信: 前の確かめの続きです。".to_owned(),
@@ -4097,7 +4118,7 @@ fn window_harness() -> (
         Some(data.path().to_path_buf()),
     );
     std::mem::swap(&mut store.core.channels, &mut sample.core.channels);
-    std::mem::swap(&mut store.agents, &mut sample.agents);
+    std::mem::swap(&mut store.core.agents, &mut sample.core.agents);
     store.save_all();
     drop(store);
     let mut app = TanacodeApp::with_store(
@@ -4238,7 +4259,7 @@ fn screenshots_jump_to_latest() {
             }
             let app = h.state_mut();
             let reviewer = index_of(app, "reviewer");
-            let reviewer = Member::Agent(app.agents[reviewer].key.clone());
+            let reviewer = Member::Agent(app.core.agents[reviewer].key.clone());
             let channel = &mut app.core.channels[0];
             for text in [
                 "PDF のフッターの注を直しました。",
@@ -4260,10 +4281,10 @@ fn shoot_member_swap(name: &str, busy: bool) {
         |app, _| {
             // 見本では worktree を用意している途中なので、用意を終えた形にする（途中は交代できない）。
             let coder = index_of(app, "coder");
-            let key = app.agents[coder].key.clone();
-            app.preparing_worktrees.remove(&key);
+            let key = app.core.agents[coder].key.clone();
+            app.core.preparing_worktrees.remove(&key);
             app.preparing_notes.remove(&key);
-            app.agents[coder].busy = busy;
+            app.core.agents[coder].busy = busy;
             app.members_open = Some(app.core.channels[0].id.clone());
         },
         |h| {
@@ -4277,7 +4298,10 @@ fn shoot_member_swap(name: &str, busy: bool) {
                 } else {
                     "master_swap"
                 };
-                (format!("@{}", app.agents[coder].name), app.l.t(tip))
+                (
+                    format!("@{}", app.core.agents[coder].name),
+                    app.core.l.t(tip),
+                )
             };
             // 窓の中の行（左の一覧の同じ名前の行より後に描く）。
             h.query_all_by_label(&row).last().unwrap().hover();
@@ -4310,7 +4334,7 @@ fn screenshots_agent_offline() {
         // 同じくオフラインと出る。
         let master = index_of(app, "master");
         app.select_agent(master);
-        app.agents[master].items.push(ChatItem::User(
+        app.core.agents[master].items.push(ChatItem::User(
             "請求書の税率の扱いを見直してください。".to_owned(),
         ));
     });
@@ -4325,11 +4349,11 @@ fn screenshots_agent_connecting() {
         coder_conversation(app);
         let master = index_of(app, "master");
         app.select_agent(master);
-        app.agents[master].items.push(ChatItem::User(
+        app.core.agents[master].items.push(ChatItem::User(
             "請求書の税率の扱いを見直してください。".to_owned(),
         ));
         // 起こしている途中の札を持ったままにする（写真のあいだ、つないでいる形を保つ）。
-        let ticket = app.agents[master].live.begin_warming().unwrap();
+        let ticket = app.core.agents[master].live.begin_warming().unwrap();
         std::mem::forget(ticket);
     });
 }
@@ -4344,7 +4368,7 @@ fn screenshots_settings_live_idle() {
         |h| {
             let label = {
                 let app = h.state();
-                app.l.t("live_idle_minutes").replace("{minutes}", "30")
+                app.core.l.t("live_idle_minutes").replace("{minutes}", "30")
             };
             h.query_all_by_label(&label).next().unwrap().scroll_to_me();
             for _ in 0..10 {
@@ -4369,12 +4393,12 @@ fn screenshots_agent_remote_connected() {
             coder_conversation(app);
             let master = index_of(app, "master");
             // CLI は立ち上げたまま（オンライン）で、Remote Control でつながっている。
-            let live = app.agents[master].live.clone();
+            let live = app.core.agents[master].live.clone();
             let (_, epoch) = live.take();
             live.put(crate::provider::LiveProcess::Test, epoch);
             live.fake_remote(true, false);
             // 使わない時間の見回りに閉じられないよう、今使ったことにする。
-            app.agents[master].last_active = crate::store::now_secs();
+            app.core.agents[master].last_active = crate::store::now_secs();
         },
         |h| {
             h.query_all_by_label("@master").next().unwrap().hover();
@@ -4400,7 +4424,7 @@ fn screenshots_agent_remote_request() {
         );
     });
     shoot_with("04s-agent-remote-request-en", |app, _| {
-        app.l = L10n::load(false);
+        app.core.l = L10n::load(false);
         remote_request_conversation(
             app,
             "Make the invoice tax rate 10% everywhere and add a test",
@@ -4413,12 +4437,12 @@ fn screenshots_agent_remote_request() {
 fn remote_request_conversation(app: &mut TanacodeApp, prompt: &str, answer: &str) {
     let master = index_of(app, "master");
     app.select_agent(master);
-    let live = app.agents[master].live.clone();
+    let live = app.core.agents[master].live.clone();
     let (_, epoch) = live.take();
     live.put(crate::provider::LiveProcess::Test, epoch);
     live.fake_remote(true, false);
-    app.agents[master].last_active = crate::store::now_secs();
-    let agent = &mut app.agents[master];
+    app.core.agents[master].last_active = crate::store::now_secs();
+    let agent = &mut app.core.agents[master];
     // 答えの上に出す送り手の名前（接続とモデル）。
     agent.current_label = "Claude Code · claude-opus-5-5".to_owned();
     agent.items.push(ChatItem::Aside(crate::aside::Aside::keyed(
@@ -4455,11 +4479,11 @@ fn remote_request_conversation(app: &mut TanacodeApp, prompt: &str, answer: &str
         ))
         .chain([UiEvent::Delta(answer.to_owned())]);
     for event in events {
-        app.agents[master].tx.send(event).unwrap();
+        app.core.agents[master].tx.send(event).unwrap();
     }
     app.handle_events(0.0);
     // 確認を通って動いたツールの行が見えるよう、ツールのまとまりを開いておく。
-    let agent = &mut app.agents[master];
+    let agent = &mut app.core.agents[master];
     let view = app.agent_views.of_mut(&agent.key);
     if let Some(at) = agent
         .items
@@ -4495,7 +4519,7 @@ fn screenshots_settings_remote_control() {
             app.settings_page = Some(SettingsPage::Connections);
         },
         |h| {
-            let label = h.state().l.t("remote_control");
+            let label = h.state().core.l.t("remote_control");
             h.query_all_by_label(&label).next().unwrap().scroll_to_me();
             for _ in 0..10 {
                 h.step();
@@ -4517,7 +4541,7 @@ fn screenshots_agent_stopping() {
         let coder = coder_conversation(app);
         let (handle, _token) = runtime::cancel_pair();
         handle.cancel();
-        app.agents[coder].cancel = Some(handle);
+        app.core.agents[coder].cancel = Some(handle);
     });
 }
 
@@ -4535,7 +4559,7 @@ fn screenshots_master_toggles() {
             use egui_kittest::kittest::Queryable;
             // チェックの行（文言のキーから探す）の右端の情報アイコンに乗せる。情報アイコンは、窓の × と同じ列にある。
             let (label, close) = {
-                let l = &h.state().l;
+                let l = &h.state().core.l;
                 (l.t("master_hears_all_toggle"), l.t("close"))
             };
             let row = h.query_all_by_label(&label).next().unwrap().rect();
@@ -4565,19 +4589,19 @@ fn screenshots_browser_mirroring() {
         side(app, WorkbenchTab::Explorer);
         app.center = WorkbenchTab::Browser;
         app.tab = WorkbenchTab::Browser;
-        app.browsers = crate::browser::Browsers::with_launcher(
+        app.core.browsers = crate::browser::Browsers::with_launcher(
             crate::browser::tests::fake_launcher(),
             root.join(".shots"),
         );
         let key = app.agent().key.clone();
-        let handle = app.rt.handle().clone();
-        handle.block_on(app.browsers.call(
+        let handle = app.core.rt.handle().clone();
+        handle.block_on(app.core.browsers.call(
             &key,
             "browser_navigate",
             &serde_json::json!({ "url": "http://localhost:3000/" }),
         ));
         let targets = handle
-            .block_on(app.browsers.mirror_tabs(&key))
+            .block_on(app.core.browsers.mirror_tabs(&key))
             .into_iter()
             .map(|tab| tab.target)
             .collect();
@@ -4616,18 +4640,19 @@ fn screenshots_browser_operating() {
         side(app, WorkbenchTab::Explorer);
         app.center = WorkbenchTab::Browser;
         app.tab = WorkbenchTab::Browser;
-        app.browsers = crate::browser::Browsers::with_launcher(
+        app.core.browsers = crate::browser::Browsers::with_launcher(
             crate::browser::tests::fake_launcher(),
             root.join(".shots"),
         );
         let key = app.agent().key.clone();
-        let handle = app.rt.handle().clone();
-        handle.block_on(app.browsers.call(
+        let handle = app.core.rt.handle().clone();
+        handle.block_on(app.core.browsers.call(
             &key,
             "browser_navigate",
             &serde_json::json!({ "url": "http://localhost:3000/" }),
         ));
-        app.browsers
+        app.core
+            .browsers
             .hold_activity_for_test(&key, crate::browser::BrowserTool::Click);
     });
 }
@@ -4641,21 +4666,21 @@ fn screenshots_browser_pick() {
         side(app, WorkbenchTab::Explorer);
         app.center = WorkbenchTab::Browser;
         app.tab = WorkbenchTab::Browser;
-        app.browsers = crate::browser::Browsers::with_launcher(
+        app.core.browsers = crate::browser::Browsers::with_launcher(
             crate::browser::tests::fake_launcher(),
             root.join(".shots"),
         );
         let key = app.agent().key.clone();
-        let handle = app.rt.handle().clone();
+        let handle = app.core.rt.handle().clone();
         // `hold` のページでは、偽のブラウザは選ぶまで答えないので、選んでいる途中のままになる。
-        handle.block_on(app.browsers.call(
+        handle.block_on(app.core.browsers.call(
             &key,
             "browser_navigate",
             &serde_json::json!({ "url": "http://localhost:3000/hold" }),
         ));
-        app.browsers.watch(&handle, &key, None, None);
+        app.core.browsers.watch(&handle, &key, None, None);
         let script = crate::browser_act::picker_script("#9083cf", "#111111");
-        app.browsers.start_pick(&handle, script);
+        app.core.browsers.start_pick(&handle, script);
         let element = crate::browser_act::PickedElement::from_value(&serde_json::json!({
             "url": "http://localhost:3000/invoice",
             "selector": "main > section.total > button.pay",
@@ -4670,7 +4695,7 @@ fn screenshots_browser_pick() {
             image: Some(sample_png(176, 56, 0)),
         });
         // 撮る前にページを開いたツールの「操作中」は出さず、CEF のビューの代わりに見本のページを描く。
-        app.browsers.forget_activity_for_test();
+        app.core.browsers.forget_activity_for_test();
         app.screenshot_page = Some(paint_sample_page);
     });
 }
@@ -4779,18 +4804,18 @@ fn prepare_browser_width_errors(app: &mut TanacodeApp, root: &std::path::Path) {
         side(app, WorkbenchTab::Explorer);
         app.center = WorkbenchTab::Browser;
         app.tab = WorkbenchTab::Browser;
-        app.browsers = crate::browser::Browsers::with_launcher(
+        app.core.browsers = crate::browser::Browsers::with_launcher(
             crate::browser::tests::fake_launcher(),
             root.join(".shots"),
         );
         let key = app.agent().key.clone();
-        let handle = app.rt.handle().clone();
-        handle.block_on(app.browsers.call(
+        let handle = app.core.rt.handle().clone();
+        handle.block_on(app.core.browsers.call(
             &key,
             "browser_navigate",
             &serde_json::json!({ "url": "http://localhost:3000/" }),
         ));
-        handle.block_on(app.browsers.call(
+        handle.block_on(app.core.browsers.call(
             &key,
             "browser_set_viewport",
             &serde_json::json!({ "width": "mobile" }),
@@ -4800,7 +4825,7 @@ fn prepare_browser_width_errors(app: &mut TanacodeApp, root: &std::path::Path) {
             "Failed to load resource: 404 (http://localhost:3000/missing.js)",
             "Uncaught ReferenceError: withTax is not defined",
         ] {
-            app.browsers.push_console_error_for_test(&key, error);
+            app.core.browsers.push_console_error_for_test(&key, error);
         }
     }
 }
@@ -4812,7 +4837,7 @@ fn prepare_browser_width_errors(app: &mut TanacodeApp, root: &std::path::Path) {
 fn screenshots_mcp_prompts() {
     shoot_with("05v-mcp-prompts-slash", |app, _root| {
         let coder = coder_conversation(app);
-        let root = app.agents[coder].workspace.clone().unwrap();
+        let root = app.core.agents[coder].workspace.clone().unwrap();
         std::fs::write(
             root.join(".mcp.json"),
             r#"{"mcpServers": {"github": {"type": "http", "url": "https://mcp.github.example/mcp"}}}"#,
@@ -4829,8 +4854,8 @@ fn screenshots_mcp_prompts() {
                 serde_json::json!({"name": "triage"}),
             ],
         );
-        app.agents[coder].mcp = hub;
-        app.agents[coder].busy = false;
+        app.core.agents[coder].mcp = hub;
+        app.core.agents[coder].busy = false;
         app.agent_view_mut(coder).input = "/mcp".to_owned();
     });
 }
@@ -4842,7 +4867,7 @@ fn screenshots_mcp_prompts() {
 fn screenshots_mcp_resource_mentions() {
     shoot_with("05z-mcp-resource-mentions", |app, _root| {
         let coder = coder_conversation(app);
-        let root = app.agents[coder].workspace.clone().unwrap();
+        let root = app.core.agents[coder].workspace.clone().unwrap();
         std::fs::write(
             root.join(".mcp.json"),
             r#"{"mcpServers": {"github": {"type": "http", "url": "https://mcp.github.example/mcp"}}}"#,
@@ -4859,9 +4884,9 @@ fn screenshots_mcp_resource_mentions() {
                 serde_json::json!({"uri": "repo://invoice/README.md", "name": "README.md"}),
             ],
         );
-        app.agents[coder].mcp = hub;
-        app.agents[coder].mcp_opened = Some(root);
-        app.agents[coder].busy = false;
+        app.core.agents[coder].mcp = hub;
+        app.core.agents[coder].mcp_opened = Some(root);
+        app.core.agents[coder].busy = false;
         app.agent_view_mut(coder).input = "この不具合を見て @i".to_owned();
     });
 }
@@ -4900,7 +4925,7 @@ fn screenshots_attached_files() {
     ] {
         let (dir, files, csv) = (dir.clone(), files.clone(), csv.clone());
         shoot_with(name, move |app, root| {
-            app.l = L10n::load(japanese);
+            app.core.l = L10n::load(japanese);
             app.core.post_images_dir = Some(dir.clone());
             let channel = &mut app.core.channels[0];
             channel.post(
@@ -4942,7 +4967,7 @@ fn screenshots_attached_files() {
         app.core.post_images_dir = Some(dir.clone());
         let writer = index_of(app, "writer");
         app.select_agent(writer);
-        let agent = &mut app.agents[writer];
+        let agent = &mut app.core.agents[writer];
         agent.items.clear();
         agent.items.push(ChatItem::User(
             "起動が遅い原因を、このログから探してください。".to_owned(),
@@ -5002,9 +5027,9 @@ fn screenshots_paste_chips() {
 fn shoot_paste_chips(name: &str, draft: String) {
     shoot_with(name, |app, root| {
         let coder = coder_conversation(app);
-        app.agents[coder].busy = false;
+        app.core.agents[coder].busy = false;
         app.agent_view_mut(coder).input = draft;
-        let key = ComposerKey::Agent(app.agents[coder].key.clone());
+        let key = ComposerKey::Agent(app.core.agents[coder].key.clone());
         app.attachments.insert(
             key.clone(),
             vec![Attachment::Image(crate::attachment::Image {
@@ -5029,11 +5054,11 @@ fn shoot_paste_chips(name: &str, draft: String) {
 /// 画像を添える。
 fn working_composer(app: &mut TanacodeApp, queued: &[&str], input: &str) {
     let coder = coder_conversation(app);
-    app.agents[coder].pending_permission = None;
+    app.core.agents[coder].pending_permission = None;
     let store = std::env::temp_dir().join("tanacode-ex-queue-screenshots");
     std::fs::create_dir_all(&store).unwrap();
     app.core.post_images_dir = Some(store);
-    let key = ComposerKey::Agent(app.agents[coder].key.clone());
+    let key = ComposerKey::Agent(app.core.agents[coder].key.clone());
     for (index, text) in queued.iter().enumerate() {
         if index == 1 {
             let image = crate::attachment::Image {
@@ -5122,12 +5147,12 @@ fn screenshots_queue() {
 /// どうするかを選んでもらうか。
 fn failed_compaction(app: &mut TanacodeApp, manual: bool, offer: bool) {
     let coder = coder_conversation(app);
-    app.agents[coder].pending_permission = None;
-    let tx = app.agents[coder].tx.clone();
+    app.core.agents[coder].pending_permission = None;
+    let tx = app.core.agents[coder].tx.clone();
     let mut events = Vec::new();
     if manual {
-        app.agents[coder].items.push(ChatItem::Notice {
-            text: app.l.t("compact_requested"),
+        app.core.agents[coder].items.push(ChatItem::Notice {
+            text: app.core.l.t("compact_requested"),
             kind: NoticeKind::Compacted,
         });
         events.push(compact::Event::Started(compact::Trigger::Manual));
@@ -5174,7 +5199,7 @@ fn screenshots_compact_failed() {
         let (_dir, root) = sample_workspace();
         let mut app = sample_app(&root);
         failed_compaction(&mut app, manual, offer);
-        let label = app.l.t(label);
+        let label = app.core.l.t(label);
         let label = label.split('{').next().unwrap().to_owned();
         let mut h = harness(app);
         h.run_steps(3);
@@ -5196,7 +5221,7 @@ fn screenshots_compact_failed() {
         crop(name, egui::Rect::from_min_size(min, size));
     };
     let open = |h: &mut Harness<'static, TanacodeApp>| {
-        let label = h.state().l.t("compact_reset_open");
+        let label = h.state().core.l.t("compact_reset_open");
         h.get_by_label(&label).click();
         h.run_steps(3);
     };
@@ -5259,14 +5284,14 @@ fn narrow_chat(h: &mut Harness<'static, TanacodeApp>) {
 fn screenshots_update_wait() {
     shoot_with("07n-banner-update-wait", |app, _| {
         let coder = coder_conversation(app);
-        app.update_wait = Some(crate::update_wait::UpdateWait::new(
+        app.core.update_wait = Some(crate::update_wait::UpdateWait::new(
             0.0,
             crate::update_wait::AfterWait::Relaunch,
         ));
         // 待つ間に入力欄から送り、アップデートのあとに送るよう取っておいた依頼。
-        app.agents[coder].inbox.push_back(Delivery {
+        app.core.agents[coder].inbox.push_back(Delivery {
             parts: Default::default(),
-            header: app.l.t("update_queued_header"),
+            header: app.core.l.t("update_queued_header"),
             text: "テストも足して".to_owned(),
             prompt: "テストも足して".to_owned(),
             channel: String::new(),
@@ -5286,7 +5311,7 @@ fn screenshots_update_wait() {
     // 閉じるときに更新する設定で閉じた（入れ替えて閉じ、次に開いたら続ける）。
     shoot_with("07p-banner-update-wait-quit", |app, _| {
         coder_conversation(app);
-        app.update_wait = Some(crate::update_wait::UpdateWait::new(
+        app.core.update_wait = Some(crate::update_wait::UpdateWait::new(
             0.0,
             crate::update_wait::AfterWait::Quit,
         ));
@@ -5294,7 +5319,7 @@ fn screenshots_update_wait() {
     // エージェントの restart_app で、入れ替える版が無いまま起動し直す。
     shoot_with("07q-banner-restart-wait", |app, _| {
         coder_conversation(app);
-        app.update_wait = Some(crate::update_wait::UpdateWait::new(
+        app.core.update_wait = Some(crate::update_wait::UpdateWait::new(
             0.0,
             crate::update_wait::AfterWait::Restart,
         ));
@@ -5302,14 +5327,14 @@ fn screenshots_update_wait() {
     // 前回、作業の途中でアプリが閉じた（落ちた）エージェントの、入力欄の上の「続ける」。
     shoot_with("04f-agent-interrupted-resume", |app, _| {
         let coder = coder_conversation(app);
-        let stored = app.agents[coder].to_stored();
-        app.agents[coder] = Agent::from_stored(99, stored, &app.l);
+        let stored = app.core.agents[coder].to_stored();
+        app.core.agents[coder] = Agent::from_stored(99, stored, &app.core.l);
         app.select_agent(coder);
     });
     shoot_with("07o-banner-update-wait-overdue", |app, _| {
         coder_conversation(app);
         let started = -(crate::update_wait::UPDATE_WAIT_LIMIT_SECS + 120.0);
-        app.update_wait = Some(crate::update_wait::UpdateWait::new(
+        app.core.update_wait = Some(crate::update_wait::UpdateWait::new(
             started,
             crate::update_wait::AfterWait::Relaunch,
         ));
@@ -5323,12 +5348,12 @@ fn thinking_conversation(app: &mut TanacodeApp, open: bool) {
     let root_post = post_id(app, "`src/tax.ts` を直しました");
     let coder = index_of(app, "coder");
     app.select_agent(coder);
-    app.agents[coder].items.push(ChatItem::Mention {
+    app.core.agents[coder].items.push(ChatItem::Mention {
         header: "#invoice で @master から".to_owned(),
         text: "@coder `src/tax.ts` の税率を設定で変えられるようにしてください。".to_owned(),
         post: Some((app.core.channels[0].id.clone(), root_post)),
     });
-    app.agents[coder].current_label = "Claude Code · claude-sonnet-5-5".to_owned();
+    app.core.agents[coder].current_label = "Claude Code · claude-sonnet-5-5".to_owned();
     let tool = |id: &str, name: &str, kind: ToolKind, summary: &str| UiEvent::ToolStarted {
         id: id.to_owned(),
         name: name.to_owned(),
@@ -5374,11 +5399,11 @@ fn thinking_conversation(app: &mut TanacodeApp, open: bool) {
         UiEvent::Delta("`withTax` を設定から読むように直しました。".to_owned()),
     ];
     for event in events {
-        app.agents[coder].tx.send(event).unwrap();
+        app.core.agents[coder].tx.send(event).unwrap();
     }
     app.handle_events(0.0);
     if open {
-        let agent = &mut app.agents[coder];
+        let agent = &mut app.core.agents[coder];
         let view = app.agent_views.of_mut(&agent.key);
         for (at, item) in agent.items.iter().enumerate() {
             if matches!(item, ChatItem::Thinking(_)) {
@@ -5412,7 +5437,7 @@ fn tasks_conversation(app: &mut TanacodeApp) {
     use std::time::Duration;
     thinking_conversation(app, false);
     let coder = index_of(app, "coder");
-    let key = app.agents[coder].key.clone();
+    let key = app.core.agents[coder].key.clone();
     let tool = |id: &str, name: &str, kind: ToolKind, summary: &str| UiEvent::ToolStarted {
         id: id.to_owned(),
         name: name.to_owned(),
@@ -5458,11 +5483,11 @@ fn tasks_conversation(app: &mut TanacodeApp) {
         ),
     ];
     for event in events {
-        app.agents[coder].tx.send(event).unwrap();
+        app.core.agents[coder].tx.send(event).unwrap();
     }
     app.handle_events(0.0);
     // 経過時間が出るよう、始めた時刻を前にずらす。
-    for item in &mut app.agents[coder].items {
+    for item in &mut app.core.agents[coder].items {
         if let ChatItem::Tools(rows) = item {
             for row in rows
                 .iter_mut()
@@ -5472,9 +5497,9 @@ fn tasks_conversation(app: &mut TanacodeApp) {
             }
         }
     }
-    app.agents[coder].busy = true;
-    app.agents[coder].run_started = Some(-312.0);
-    let (_, stop) = app.background.insert_for_test(
+    app.core.agents[coder].busy = true;
+    app.core.agents[coder].run_started = Some(-312.0);
+    let (_, stop) = app.core.background.insert_for_test(
         &key,
         "npm run dev",
         Some("開発サーバー"),
@@ -5483,7 +5508,7 @@ fn tasks_conversation(app: &mut TanacodeApp) {
         Duration::from_secs(1260),
     );
     std::mem::forget(stop);
-    app.background.insert_for_test(
+    app.core.background.insert_for_test(
         &key,
         "npm test -- --watch=false",
         Some("テストを流す"),
@@ -5491,7 +5516,7 @@ fn tasks_conversation(app: &mut TanacodeApp) {
         "FAIL src/tax.test.ts\n  ✕ 端数を切り捨てる (4 ms)\n",
         Duration::from_secs(21),
     );
-    app.background.insert_for_test(
+    app.core.background.insert_for_test(
         &key,
         "npm run lint",
         None,
@@ -5522,8 +5547,8 @@ fn list_state_marks(app: &mut TanacodeApp) {
     use std::time::Duration;
     tasks_conversation(app);
     let reviewer = index_of(app, "reviewer");
-    let key = app.agents[reviewer].key.clone();
-    let (_, stop) = app.background.insert_for_test(
+    let key = app.core.agents[reviewer].key.clone();
+    let (_, stop) = app.core.background.insert_for_test(
         &key,
         "npm test -- --watch",
         Some("テストを見張る"),
@@ -5533,14 +5558,16 @@ fn list_state_marks(app: &mut TanacodeApp) {
     );
     std::mem::forget(stop);
     let designer = index_of(app, "designer");
-    let key = app.agents[designer].key.clone();
+    let key = app.core.agents[designer].key.clone();
     // ブラウザで頼むのは依頼の途中（作業中）なので、送るボタンではなく止めるボタンが出る形にする。
-    app.agents[designer].busy = true;
-    app.agents[designer].run_started = Some(-40.0);
-    app.agents[designer].current_label = "Claude Code · claude-sonnet-5-5".to_owned();
-    let answer =
-        app.browsers
-            .insert_ask_for_test(&key, 1, "テスト用のアカウントでログインしてください");
+    app.core.agents[designer].busy = true;
+    app.core.agents[designer].run_started = Some(-40.0);
+    app.core.agents[designer].current_label = "Claude Code · claude-sonnet-5-5".to_owned();
+    let answer = app.core.browsers.insert_ask_for_test(
+        &key,
+        1,
+        "テスト用のアカウントでログインしてください",
+    );
     std::mem::forget(answer);
     app.handle_events(0.0);
     // ブラウザの頼みで右の枠がブラウザに移るので、タスクのパネルに戻す。
@@ -5558,7 +5585,7 @@ fn screenshots_list_state_marks() {
         list_state_marks(app);
     });
     shoot_with("04g-list-state-marks-en", |app, _| {
-        app.l = L10n::load(false);
+        app.core.l = L10n::load(false);
         list_state_marks(app);
     });
     shoot_with("04h-list-browser-selected", |app, _| {
@@ -5574,7 +5601,7 @@ fn screenshots_list_state_marks() {
 fn todo_conversation(app: &mut TanacodeApp) -> i64 {
     tasks_conversation(app);
     let coder = index_of(app, "coder");
-    let key = app.agents[coder].key.clone();
+    let key = app.core.agents[coder].key.clone();
     for (name, args) in [
         (
             "memo_add",
@@ -5608,9 +5635,12 @@ const TAX_POST: usize = 3;
 fn unread_scene(app: &mut TanacodeApp) {
     let agent_of = |app: &TanacodeApp, index: usize| {
         Member::Agent(
-            app.agents[app.agent_index(&app.core.channels[index].master).unwrap()]
-                .key
-                .clone(),
+            app.core.agents[app
+                .core
+                .agent_index(&app.core.channels[index].master)
+                .unwrap()]
+            .key
+            .clone(),
         )
     };
     let docs = DOCS_CHANNEL;
@@ -5678,7 +5708,7 @@ fn screenshots_unread() {
         side(app, WorkbenchTab::Overview);
     });
     shoot_with("02h-channel-unread-en", |app, _| {
-        app.l = L10n::load(false);
+        app.core.l = L10n::load(false);
         unread_scene(app);
         side(app, WorkbenchTab::Overview);
     });
@@ -5703,13 +5733,14 @@ fn inbox_scene(app: &mut TanacodeApp) {
     unread_scene(app);
     // @designer（invoice のメンバーの 4 人目）が、1 対 1 の会話でブラウザでの操作を頼んでいる。
     let designer = app
+        .core
         .agent_index(&app.core.channels[0].members[DESIGNER_MEMBER])
         .unwrap();
-    app.agents[designer].origin_post = None;
-    app.agents[designer].browser_ask = Some(1);
+    app.core.agents[designer].origin_post = None;
+    app.core.agents[designer].browser_ask = Some(1);
     // 返事の受け口は持たない（写真では答えない）。
-    drop(app.browsers.insert_ask_for_test(
-        &app.agents[designer].key,
+    drop(app.core.browsers.insert_ask_for_test(
+        &app.core.agents[designer].key,
         1,
         "Figma にログインしてください",
     ));
@@ -5770,7 +5801,7 @@ fn screenshots_thread_name() {
         side(app, WorkbenchTab::Overview);
     });
     shoot_with("03e-thread-named-en", |app, _| {
-        app.l = L10n::load(false);
+        app.core.l = L10n::load(false);
         let tax = named_threads_scene(app);
         app.open_thread(tax);
         side(app, WorkbenchTab::Overview);
@@ -5853,7 +5884,7 @@ fn screenshots_thread_list() {
     };
     shoot_with("03i-threads", |app, _| scene(app));
     shoot_with("03i-threads-en", |app, _| {
-        app.l = L10n::load(false);
+        app.core.l = L10n::load(false);
         scene(app);
     });
     shoot_with("03j-threads-empty", |app, _| {
@@ -5874,7 +5905,7 @@ fn screenshots_inbox() {
         side(app, WorkbenchTab::Overview);
     });
     shoot_with("02i-inbox-en", |app, _| {
-        app.l = L10n::load(false);
+        app.core.l = L10n::load(false);
         inbox_scene(app);
         side(app, WorkbenchTab::Overview);
     });
@@ -6072,7 +6103,7 @@ fn screenshots_quick_switch() {
         side(app, WorkbenchTab::Overview);
     });
     shoot_with("02k-quick-switch-en", |app, _| {
-        app.l = L10n::load(false);
+        app.core.l = L10n::load(false);
         unread_scene(app);
         app.quick_switch.show_window();
         side(app, WorkbenchTab::Overview);
@@ -6107,7 +6138,7 @@ fn post_search_scene(app: &mut TanacodeApp, query: &str) {
 fn screenshots_post_search() {
     shoot_with("02m-post-search", |app, _| post_search_scene(app, "税率"));
     shoot_with("02m-post-search-en", |app, _| {
-        app.l = L10n::load(false);
+        app.core.l = L10n::load(false);
         post_search_scene(app, "税率");
     });
     shoot_with("02m-post-search-author", |app, _| {
@@ -6136,7 +6167,7 @@ fn screenshots_drafts() {
     };
     shoot_with("02n-list-drafts", |app, _| scene(app));
     shoot_with("02n-list-drafts-en", |app, _| {
-        app.l = L10n::load(false);
+        app.core.l = L10n::load(false);
         scene(app);
     });
     // 下書きの一覧（左の列の「スレッド」のすぐ下の「下書き」）。design と docs のチャンネル直下に書きかけ、invoice の
@@ -6156,7 +6187,7 @@ fn screenshots_drafts() {
     };
     shoot_with("02p-drafts", |app, _| list(app));
     shoot_with("02p-drafts-en", |app, _| {
-        app.l = L10n::load(false);
+        app.core.l = L10n::load(false);
         list(app);
     });
 }
@@ -6213,7 +6244,7 @@ fn screenshots_saved() {
     );
     shoot_with("02o-inbox-saved", |app, _| scene(app));
     shoot_with("02o-inbox-saved-en", |app, _| {
-        app.l = L10n::load(false);
+        app.core.l = L10n::load(false);
         scene(app);
     });
 }
@@ -6228,9 +6259,9 @@ fn screenshots_mention_hover() {
         shoot_acting(
             name,
             |app, _| {
-                app.l = L10n::load(is_ja);
+                app.core.l = L10n::load(is_ja);
                 let key = |app: &TanacodeApp, name| {
-                    Member::Agent(app.agents[index_of(app, name)].key.clone())
+                    Member::Agent(app.core.agents[index_of(app, name)].key.clone())
                 };
                 let mentions = vec![key(app, "coder"), key(app, "reviewer")];
                 let master = key(app, "master");
@@ -6345,12 +6376,12 @@ fn screenshots_path_hover() {
         shoot_acting(
             name,
             |app, _| {
-                app.l = L10n::load(is_ja);
+                app.core.l = L10n::load(is_ja);
                 let coder = index_of(app, "coder");
                 if gone {
-                    app.agents[coder].workspace = None;
+                    app.core.agents[coder].workspace = None;
                 }
-                let author = Member::Agent(app.agents[coder].key.clone());
+                let author = Member::Agent(app.core.agents[coder].key.clone());
                 app.core.channels[0].post(author, text.to_owned(), None, vec![]);
                 app.select_channel(0);
                 side(app, WorkbenchTab::Overview);
@@ -6406,7 +6437,7 @@ fn many_workflow(app: &mut TanacodeApp) {
         agent(format!("verify:finding-{n}"), "Verify", state)
     }));
     agents.push(agent("summary".to_owned(), "Report", "running"));
-    app.agents[coder]
+    app.core.agents[coder]
         .tx
         .send(UiEvent::Workflow {
             tool_id: "wf".to_owned(),
@@ -6556,7 +6587,7 @@ fn screenshots_local_server() {
     use crate::aside::{Aside, AsideKind, SERVER_STARTING};
     for (japanese, suffix) in [(true, ""), (false, "-en")] {
         let speak = move |app: &mut TanacodeApp| {
-            app.l = L10n::load(japanese);
+            app.core.l = L10n::load(japanese);
             crate::locale::set_japanese(japanese);
         };
         shoot_acting(
@@ -6582,7 +6613,7 @@ fn screenshots_local_server() {
                 app.settings_page = Some(SettingsPage::Connections);
             },
             |h| {
-                let label = h.state().l.t("server_idle");
+                let label = h.state().core.l.t("server_idle");
                 h.query_all_by_label(&label).next().unwrap().scroll_to_me();
                 for _ in 0..10 {
                     h.step();
@@ -6600,7 +6631,7 @@ fn screenshots_local_server() {
             } else {
                 "Read the tax rate from the settings"
             };
-            let agent = &mut app.agents[master];
+            let agent = &mut app.core.agents[master];
             agent.items.push(ChatItem::User(prompt.to_owned()));
             agent.busy = !failed;
             agent.tx.send(row(SERVER_STARTING, "")).unwrap();
@@ -6691,7 +6722,7 @@ fn screenshots_review_fixes() {
     shoot_with("20a-channel-status", |app, _| {
         coder_conversation(app);
         let reviewer = index_of(app, "reviewer");
-        let agent = &mut app.agents[reviewer];
+        let agent = &mut app.core.agents[reviewer];
         agent.busy = true;
         agent.run_started = Some(0.0);
         let request = "税率の変更をレビューして、端数の扱いを確かめてください。";
@@ -6702,7 +6733,7 @@ fn screenshots_review_fixes() {
     });
     shoot_with("20b-ask-again", |app, _| {
         // worktree の用意を待たず、すぐ始めようとして断られる形にする。
-        app.preparing_worktrees.clear();
+        app.core.preparing_worktrees.clear();
         app.preparing_notes.clear();
         let text = "@coder @reviewer 端数の扱いをそろえてください。".to_owned();
         let root_post = app.core.channels[0].post(Member::User, text, None, vec![]);
@@ -6710,10 +6741,10 @@ fn screenshots_review_fixes() {
         let now = store::now_secs();
         for name in ["coder", "reviewer"] {
             let index = index_of(app, name);
-            app.agents[index].origin_post = Some(at.clone());
+            app.core.agents[index].origin_post = Some(at.clone());
             app.fail_in_thread(index, channel::WorkEnd::Failed { at: now });
         }
-        let coder = app.agents[index_of(app, "coder")].key.clone();
+        let coder = app.core.agents[index_of(app, "coder")].key.clone();
         app.core.settings.connections.clear();
         app.ask_again(0, &root_post, &coder, 0.0);
         side(app, WorkbenchTab::Overview);
@@ -6732,9 +6763,9 @@ fn screenshots_review_fixes() {
         shoot_acting(
             name,
             |app, _| {
-                app.l = L10n::load(is_ja);
+                app.core.l = L10n::load(is_ja);
                 let coder = index_of(app, "coder");
-                let permissions = app.agents[coder].permissions.clone();
+                let permissions = app.core.agents[coder].permissions.clone();
                 let mut permissions = permissions.lock().unwrap();
                 let long = "set -e\nnpm ci\nnpm run lint -- --max-warnings 0 --report-unused-disable-directives\nnpm test -- src/tax.test.ts\nnpm run build\nls -la dist\ndu -sh dist";
                 for detail in [
@@ -6761,7 +6792,7 @@ fn screenshots_review_fixes() {
                 side(app, WorkbenchTab::AgentSettings);
             },
             |h| {
-                let label = h.state().l.t("session_allowed");
+                let label = h.state().core.l.t("session_allowed");
                 h.get_by_label(&label).scroll_to_me();
                 steps(h, 10);
             },
@@ -6772,12 +6803,17 @@ fn screenshots_review_fixes() {
         |app, root| {
             let coder = index_of(app, "coder");
             let own = root.join("src");
-            app.agents[coder].workspace = Some(own);
+            app.core.agents[coder].workspace = Some(own);
             app.select_channel(0);
             side(app, WorkbenchTab::Overview);
         },
         |h| {
-            let label = h.state().l.t("activity_owner_folder").replace("{path}", "");
+            let label = h
+                .state()
+                .core
+                .l
+                .t("activity_owner_folder")
+                .replace("{path}", "");
             h.query_all_by_label_contains(&label)
                 .next()
                 .unwrap()
@@ -6836,10 +6872,10 @@ fn screenshots_review_fixes() {
         shoot_acting(
             name,
             |app, _| {
-                app.l = L10n::load(false);
+                app.core.l = L10n::load(false);
                 let reviewer = index_of(app, "reviewer");
                 app.select_agent(reviewer);
-                let agent = &mut app.agents[reviewer];
+                let agent = &mut app.core.agents[reviewer];
                 let request = "Check the tax rules and file an issue.";
                 agent.items.push(ChatItem::User(request.to_owned()));
                 let (answer, answered) = oneshot::channel();

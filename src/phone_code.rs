@@ -40,7 +40,7 @@ impl TanacodeApp {
 
     /// 会話の頭に足す物（次の依頼に添えるコメントと、ウォークスルーの今の場所）。
     pub(super) fn phone_code_head(&self, index: usize) -> Value {
-        let key = &self.agents[index].key;
+        let key = &self.core.agents[index].key;
         let comments: Vec<Value> = self
             .review_comments
             .get(key)
@@ -48,7 +48,7 @@ impl TanacodeApp {
             .flatten()
             .map(|comment| json!({ "place": comment.place(), "text": comment.text }))
             .collect();
-        let walk = self.walkthroughs.get(key).and_then(|walk| {
+        let walk = self.core.walkthroughs.get(key).and_then(|walk| {
             let place = walk.shown_step()?.location();
             Some(json!({
                 "title": walk.title,
@@ -66,7 +66,7 @@ impl TanacodeApp {
     fn do_code_deed(&mut self, index: usize, deed: &CodeDeed, now: f64) -> Value {
         let done = json!({ "state": "done" });
         let gone = json!({ "state": "gone" });
-        let key = self.agents[index].key.clone();
+        let key = self.core.agents[index].key.clone();
         match deed {
             CodeDeed::Comment {
                 path,
@@ -74,7 +74,7 @@ impl TanacodeApp {
                 end,
                 text,
             } => {
-                let Some(root) = self.agents[index].workspace.clone() else {
+                let Some(root) = self.core.agents[index].workspace.clone() else {
                     return gone;
                 };
                 let place = crate::remote_contents::Workspace {
@@ -85,7 +85,7 @@ impl TanacodeApp {
                     .ok()
                     .and_then(|path| crate::editor::read_text(&path));
                 let Some(source) = source.filter(|source| *end <= source.lines().count()) else {
-                    return json!({ "state": "refused", "reason": self.l.t("phone_comment_changed") });
+                    return json!({ "state": "refused", "reason": self.core.l.t("phone_comment_changed") });
                 };
                 let path = Path::new(path)
                     .strip_prefix(&root)
@@ -116,22 +116,22 @@ impl TanacodeApp {
             CodeDeed::Diagram { .. } => gone,
             CodeDeed::Walk => self.walk_for_phone(index).unwrap_or(gone),
             CodeDeed::WalkGo { step } => {
-                self.walkthroughs.go(&key, *step);
+                self.core.walkthroughs.go(&key, *step);
                 self.walk_for_phone(index).unwrap_or(gone)
             }
             CodeDeed::WalkClose => {
-                self.walkthroughs.close(&key);
+                self.core.walkthroughs.close(&key);
                 done
             }
             CodeDeed::WalkAsk { text } => {
-                let Some(walk) = self.walkthroughs.get(&key) else {
+                let Some(walk) = self.core.walkthroughs.get(&key) else {
                     return gone;
                 };
                 let asked = walkthrough::step_question(
                     &walk,
                     text,
-                    &self.l.t("walkthrough_step_question"),
-                    &self.l.t("walkthrough_aside_question"),
+                    &self.core.l.t("walkthrough_step_question"),
+                    &self.core.l.t("walkthrough_aside_question"),
                 );
                 match self.send_from_phone_quoting(
                     index,
@@ -166,8 +166,8 @@ impl TanacodeApp {
     }
 
     fn walk_for_phone(&self, index: usize) -> Option<Value> {
-        let agent = &self.agents[index];
-        let walk = self.walkthroughs.get(&agent.key)?;
+        let agent = &self.core.agents[index];
+        let walk = self.core.walkthroughs.get(&agent.key)?;
         let step = walk.shown_step()?;
         let root = agent.workspace.as_deref()?;
         let steps: Vec<Value> = walk

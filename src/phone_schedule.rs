@@ -31,7 +31,7 @@ impl TanacodeApp {
     fn schedule_result(&self, result: Result<(), String>) -> Value {
         match result {
             Ok(()) => json!({ "state": "done" }),
-            Err(_) => json!({ "state": "refused", "reason": self.l.t("schedule_past") }),
+            Err(_) => json!({ "state": "refused", "reason": self.core.l.t("schedule_past") }),
         }
     }
 
@@ -64,7 +64,7 @@ impl TanacodeApp {
                     Err(_) => return gone,
                 };
                 let Some(placed) = self.place_attachments("scheduled", &items) else {
-                    let reason = self.l.t("post_images_failed");
+                    let reason = self.core.l.t("post_images_failed");
                     return json!({ "state": "refused", "reason": reason });
                 };
                 let channel = self.core.channels[index].id.clone();
@@ -106,7 +106,7 @@ impl TanacodeApp {
                 };
                 let quote = post.quote.as_ref().map(|quote| {
                     let view = self.quote_view(index, quote, now);
-                    entry_quote::for_phone(&self.l, (&quote.post, quote.part), &view)
+                    entry_quote::for_phone(&self.core.l, (&quote.post, quote.part), &view)
                 });
                 let parts = self.core.scheduled.post_parts(id).inserted();
                 let inserted = crate::judge::TextPart::list_value(&parts);
@@ -132,7 +132,7 @@ impl TanacodeApp {
 
     fn schedule_agent_deed(&mut self, index: usize, deed: &ScheduleDeed, now: u64) -> Value {
         let gone = json!({ "state": "gone" });
-        let key = self.agents[index].key.clone();
+        let key = self.core.agents[index].key.clone();
         let mine = |app: &Self, id: &str| {
             app.core
                 .scheduled
@@ -144,7 +144,7 @@ impl TanacodeApp {
             ScheduleDeed::Add { request, at } => {
                 // Mac と同じく、エージェントへの予約には添付を付けられない。
                 if !request.files.is_empty() {
-                    let reason = self.l.t("remote_app_schedule_no_files");
+                    let reason = self.core.l.t("remote_app_schedule_no_files");
                     return json!({ "state": "refused", "reason": reason });
                 }
                 let resources = self.typed_resource_mentions(index, &request.text);
@@ -189,7 +189,7 @@ impl TanacodeApp {
                 let inserted = crate::judge::TextPart::list_value(&parts);
                 let quote = message.quote.as_ref().map(|quote| {
                     let view = self.entry_quote_view(index, quote);
-                    entry_quote::for_phone(&self.l, (&quote.post, quote.part), &view)
+                    entry_quote::for_phone(&self.core.l, (&quote.post, quote.part), &view)
                 });
                 json!({
                     "state": "ready",
@@ -210,7 +210,7 @@ impl TanacodeApp {
                 };
                 if matches!(message.by, By::UsageLimit | By::Update | By::Resume) {
                     // 再開を待って止めていた受け箱を動かす。
-                    self.resume_inbox = true;
+                    self.core.resume_inbox = true;
                 }
                 json!({ "state": "done" })
             }
@@ -237,7 +237,7 @@ impl TanacodeApp {
                     "missed": post.state == State::Missed,
                     "mine": true,
                     "status": (post.state == State::Sending)
-                        .then(|| self.l.t("schedule_post_sending")),
+                        .then(|| self.core.l.t("schedule_post_sending")),
                 })
             })
             .collect()
@@ -261,7 +261,7 @@ impl TanacodeApp {
                 };
                 let text = match message.by {
                     By::Background => first_line(&background_news_text(
-                        &self.l,
+                        &self.core.l,
                         &[crate::background::Stored::decode(&message.text)],
                     ))
                     .to_owned(),
@@ -270,14 +270,14 @@ impl TanacodeApp {
                 json!({
                     "id": message.id,
                     "at": message.at,
-                    "by": by.map(|key| self.l.t(key)),
+                    "by": by.map(|key| self.core.l.t(key)),
                     "text": truncate_chars(&text, ROW_CHARS),
                     "files": 0,
                     "quote": message.quote.is_some(),
                     "missed": message.state == State::Missed,
                     "mine": message.by == By::User,
                     "status": (message.state == State::Sending)
-                        .then(|| self.l.t("schedule_sending")),
+                        .then(|| self.core.l.t("schedule_sending")),
                     // 裏のコマンドの知らせは、Mac でも時刻を変えられない。
                     "fixed": message.by == By::Background,
                 })
@@ -305,7 +305,7 @@ impl TanacodeApp {
         let view = self.quote_view(index, &quote, store::now_secs());
         json!({
             "state": "quoted",
-            "quote": entry_quote::for_phone(&self.l, (post, part), &view),
+            "quote": entry_quote::for_phone(&self.core.l, (post, part), &view),
         })
     }
 }

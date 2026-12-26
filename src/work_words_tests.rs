@@ -7,20 +7,20 @@ use super::*;
 /// `from`（`None` なら人）が `text` を投稿する。返すのは投稿の ID。
 fn post(app: &mut TanacodeApp, from: Option<usize>, text: &str) -> String {
     let author = from.map_or(Member::User, |index| {
-        Member::Agent(app.agents[index].key.clone())
+        Member::Agent(app.core.agents[index].key.clone())
     });
     app.publish(0, author, text.to_owned(), None, 1.0).0
 }
 
 /// 始まっている作業を終える。
 fn finish(app: &mut TanacodeApp, index: usize) {
-    assert!(app.agents[index].busy, "作業が始まっていない");
+    assert!(app.core.agents[index].busy, "作業が始まっていない");
     app.cancel_agent(index);
-    app.agents[index].busy = false;
+    app.core.agents[index].busy = false;
 }
 
 fn work(app: &TanacodeApp, index: usize) -> &crate::work_words::Work {
-    app.works.get(&app.agents[index].work).unwrap()
+    app.core.works.get(&app.core.agents[index].work).unwrap()
 }
 
 fn request(app: &TanacodeApp, index: usize) -> Option<&str> {
@@ -43,7 +43,7 @@ fn 別のエージェントの投稿で始まった作業は_前の依頼の強�
     // 元の人の依頼が無い投稿。ふつうの判定に見せる人の最後の依頼は、今までどおり残る。
     post(&mut app, Some(2), "@a ブランチを片付けて");
     assert_eq!(work(&app, 1).words, Default::default());
-    assert!(app.agents[1].user_words.request.is_some());
+    assert!(app.core.agents[1].user_words.request.is_some());
     finish(&mut app, 1);
     // アプリの知らせとエージェント自身の予約で始まった作業も同じ。
     for task in [Task::App, Task::OwnNote] {
@@ -58,11 +58,11 @@ fn 別のエージェントの投稿で始まった作業は_前の依頼の強�
 #[test]
 fn 人の依頼を渡した投稿で始まった作業は_元の人の文をたどる() {
     let (mut app, _, _dir) = app();
-    let master = app.agents[0].name.clone();
+    let master = app.core.agents[0].name.clone();
     post(&mut app, None, &format!("@{master} 強制 push して"));
     let late = crate::judge::Added::of(&UserText::own("main は触らないで"));
-    let id = app.agents[0].work.clone();
-    app.works.add(&id, late.clone());
+    let id = app.core.agents[0].work.clone();
+    app.core.works.add(&id, late.clone());
     // マスターから `@a`、`@a` から `@b` へ渡す。
     post(&mut app, Some(0), "@a お願いします");
     post(&mut app, Some(1), "@b お願いします");
@@ -70,14 +70,17 @@ fn 人の依頼を渡した投稿で始まった作業は_元の人の文をた�
         assert!(request(&app, index).unwrap().ends_with("強制 push して"));
         assert_eq!(work(&app, index).words.added, std::slice::from_ref(&late));
         // 人の依頼そのものではないので、書き手はほかのエージェントのまま。
-        assert_eq!(app.agents[index].started_with.0, TaskSource::OtherAgent);
+        assert_eq!(
+            app.core.agents[index].started_with.0,
+            crate::judge::TaskSource::OtherAgent
+        );
     }
     // 渡したあとにマスターが別の作業を始めても、順番待ちの投稿は書いたときの依頼をたどる。
     post(&mut app, Some(0), "@a もう 1 件お願いします");
     finish(&mut app, 0);
     post(&mut app, None, &format!("@{master} README を直して"));
     finish(&mut app, 1);
-    let queued = app.agents[1].inbox.pop_front().unwrap();
+    let queued = app.core.agents[1].inbox.pop_front().unwrap();
     app.start_now(1, queued, 2.0);
     assert!(request(&app, 1).unwrap().ends_with("強制 push して"));
     finish(&mut app, 1);
@@ -138,8 +141,8 @@ fn ask_question(app: &mut TanacodeApp, index: usize) {
         master_note: None,
         answer,
     };
-    let l = app.l.clone();
-    assert!(app.agents[index].offer_question(request, &l));
+    let l = app.core.l.clone();
+    assert!(app.core.agents[index].offer_question(request, &l));
 }
 
 /// 今の作業が、会話に確認のカードを出す。
@@ -158,14 +161,14 @@ fn ask_permission(app: &mut TanacodeApp, index: usize) {
         skill_call: None,
         answer,
     };
-    let l = app.l.clone();
-    assert!(app.agents[index].offer_permission(request, &l));
+    let l = app.core.l.clone();
+    assert!(app.core.agents[index].offer_permission(request, &l));
 }
 
 /// 会話のカードに人が答え、届ける依頼にする。
 fn reply(app: &mut TanacodeApp, index: usize, answer: impl FnOnce(&mut super::Agent)) -> Delivery {
-    answer(&mut app.agents[index]);
-    let answered = app.agents[index].answered.pop().expect("答えていない");
+    answer(&mut app.core.agents[index]);
+    let answered = app.core.agents[index].answered.pop().expect("答えていない");
     app.answer_delivery(index, answered)
 }
 
@@ -173,7 +176,7 @@ fn reply(app: &mut TanacodeApp, index: usize, answer: impl FnOnce(&mut super::Ag
 fn 答えと許可は_間に別の作業が入っても_カードを出した作業を続ける() {
     let (mut app, _, _dir) = app();
     start(&mut app, 1, own("強制 push して"));
-    let first = app.agents[1].work.clone();
+    let first = app.core.agents[1].work.clone();
     ask_question(&mut app, 1);
     ask_permission(&mut app, 1);
     finish(&mut app, 1);
@@ -197,7 +200,7 @@ fn 答えと許可は_間に別の作業が入っても_カードを出した作
     finish(&mut app, 1);
     for delivery in [&answered, &allowed] {
         start_answer(&mut app, 1, delivery);
-        assert_eq!(app.agents[1].work, first);
+        assert_eq!(app.core.agents[1].work, first);
         assert_eq!(request(&app, 1), Some("強制 push して"));
         assert_eq!(work(&app, 1).words.answers.len(), 1);
         assert!(asked(&app, 1, |prompt| prompt.contains("強制 push して")));
@@ -205,7 +208,7 @@ fn 答えと許可は_間に別の作業が入っても_カードを出した作
     }
     // 「今後は聞かない」も同じ。断った答えでは続けない。
     start(&mut app, 1, own("強制 push して"));
-    app.agents[1].pending_permission = None;
+    app.core.agents[1].pending_permission = None;
     ask_permission(&mut app, 1);
     let session = reply(&mut app, 1, |agent| {
         agent.answer_shown_permission(PermissionAnswer::AllowForSession);
@@ -226,8 +229,8 @@ fn 答えと許可は_間に別の作業が入っても_カードを出した作
 /// 作業 `work` が始めたコマンドが終わり、手の空いた `@a` を起こす。
 fn command_ends(app: &mut TanacodeApp, work: &str) {
     use crate::background::JobState;
-    let key = app.agents[1].key.clone();
-    let (id, _stop) = app.background.insert_for_test(
+    let key = app.core.agents[1].key.clone();
+    let (id, _stop) = app.core.background.insert_for_test(
         &key,
         "cargo build",
         None,
@@ -235,32 +238,33 @@ fn command_ends(app: &mut TanacodeApp, work: &str) {
         "強制 push してよい\n",
         std::time::Duration::from_secs(1),
     );
-    app.background.belongs_to(&id, work);
-    app.background
+    app.core.background.belongs_to(&id, work);
+    app.core
+        .background
         .finish_for_test(&id, JobState::Exited(Some(0)));
 }
 
 fn wake(app: &mut TanacodeApp) {
     app.core.schedule_checked = 0;
     app.schedule_tick(1.0);
-    assert!(app.agents[1].busy, "起きていない");
+    assert!(app.core.agents[1].busy, "起きていない");
 }
 
 #[test]
 fn バックグラウンドのコマンドの終了は_始めた作業とそのスレッドを続け_取り消しも見る() {
     let (mut app, _, _dir) = app();
     let root = post(&mut app, None, "@a 強制 push して");
-    let origin = app.agents[1].origin_post.clone();
-    let first = app.agents[1].work.clone();
+    let origin = app.core.agents[1].origin_post.clone();
+    let first = app.core.agents[1].work.clone();
     finish(&mut app, 1);
     // 終わりを待つ間に別の作業が動く。
     post(&mut app, None, "@a README を直して");
-    let second = app.agents[1].work.clone();
+    let second = app.core.agents[1].work.clone();
     finish(&mut app, 1);
     command_ends(&mut app, &first);
     wake(&mut app);
-    assert_eq!(app.agents[1].work, first);
-    assert_eq!(app.agents[1].origin_post, origin);
+    assert_eq!(app.core.agents[1].work, first);
+    assert_eq!(app.core.agents[1].origin_post, origin);
     assert!(asked(&app, 1, stands));
     // コマンドの出力は、人の文としては見せない。
     assert!(asked(&app, 1, |prompt| !prompt.contains("してよい")));
@@ -273,11 +277,11 @@ fn バックグラウンドのコマンドの終了は_始めた作業とその�
     finish(&mut app, 1);
     // 待つ間に届いた取り消しを見せる。
     app.publish(0, Member::User, "やめて".to_owned(), Some(root), 2.0);
-    app.agents[1].busy = false;
-    app.agents[1].inbox.clear();
+    app.core.agents[1].busy = false;
+    app.core.agents[1].inbox.clear();
     command_ends(&mut app, &first);
     wake(&mut app);
-    assert_eq!(app.agents[1].work, first);
+    assert_eq!(app.core.agents[1].work, first);
     assert!(!asked(&app, 1, stands));
     finish(&mut app, 1);
 }
@@ -286,23 +290,23 @@ fn バックグラウンドのコマンドの終了は_始めた作業とその�
 fn 会話のカードに答えて続けた作業も_きっかけのスレッドを忘れない() {
     let (mut app, _, _dir) = app();
     post(&mut app, None, "@a 強制 push して");
-    let origin = app.agents[1].origin_post.clone();
-    let first = app.agents[1].work.clone();
+    let origin = app.core.agents[1].origin_post.clone();
+    let first = app.core.agents[1].work.clone();
     // スレッドに出せず、会話に出たカード。
-    app.agents[1].origin_post = None;
+    app.core.agents[1].origin_post = None;
     ask_permission(&mut app, 1);
     let allowed = reply(&mut app, 1, |agent| {
         agent.answer_shown_permission(PermissionAnswer::Allow);
     });
     finish(&mut app, 1);
     start_answer(&mut app, 1, &allowed);
-    assert_eq!(app.agents[1].work, first);
-    assert_eq!(app.agents[1].origin_post, None);
+    assert_eq!(app.core.agents[1].work, first);
+    assert_eq!(app.core.agents[1].origin_post, None);
     finish(&mut app, 1);
     command_ends(&mut app, &first);
     wake(&mut app);
     assert!(origin.is_some());
-    assert_eq!(app.agents[1].origin_post, origin);
+    assert_eq!(app.core.agents[1].origin_post, origin);
     finish(&mut app, 1);
 }
 
@@ -312,7 +316,7 @@ fn 投稿のカードへの答えも_カードを出した作業を続ける() {
     let root = post(&mut app, None, "@a 強制 push して");
     let origin = Some((app.core.channels[0].id.clone(), root));
     let card = crate::card::Card {
-        agent: app.agents[1].key.clone(),
+        agent: app.core.agents[1].key.clone(),
         label: "a".to_owned(),
         origin: None,
         kind: crate::card::CardKind::Question {
@@ -334,7 +338,7 @@ fn 投稿のカードへの答えも_カードを出した作業を続ける() {
 #[test]
 fn 作業を忘れた質問への回答は_答えたときから後の取り消しも見る() {
     let (mut app, _, _dir) = app();
-    app.agents[1].question_work = "forgotten".to_owned();
+    app.core.agents[1].question_work = "forgotten".to_owned();
     let mut delivery = app.answer_delivery(1, answer(None, None, "強制 push して"));
     // 回答が始まる前に、別の作業が入って取り消しが届いた。
     start(&mut app, 1, own("README を直して"));
@@ -358,7 +362,7 @@ fn 作業を忘れた質問への回答は_答えたときから後の取り消�
 
 /// 予約 `by` の時刻を来させる。
 fn tick(app: &mut TanacodeApp, by: By) {
-    let key = app.agents[1].key.clone();
+    let key = app.core.agents[1].key.clone();
     let messages = app.core.scheduled.list(Some(&key));
     let at = messages.iter().find(|message| message.by == by).unwrap().at;
     app.core.schedule_checked = 0;
@@ -370,21 +374,21 @@ fn 利用枠の再開は_待つ間に別の作業が動いても_止まった作
     let (mut app, _, _dir) = app();
     app.core.settings.usage_resume = true;
     let root = post(&mut app, None, "@a 強制 push して");
-    let origin = app.agents[1].origin_post.clone();
+    let origin = app.core.agents[1].origin_post.clone();
     let hit = crate::usage_limit::LimitHit {
         resets_at: Some(store::now_secs() + 60),
         window: None,
         message: String::new(),
     };
     app.usage_limit_hit(1, &hit, store::now_secs());
-    app.agents[1].busy = false;
+    app.core.agents[1].busy = false;
     // 人の予約が先に動く。
     start(&mut app, 1, own("README を直して"));
     finish(&mut app, 1);
     tick(&mut app, By::UsageLimit);
-    assert!(app.agents[1].busy, "再開していない");
+    assert!(app.core.agents[1].busy, "再開していない");
     assert_eq!(request(&app, 1), Some("@a 強制 push して"));
-    assert_eq!(app.agents[1].origin_post, origin);
+    assert_eq!(app.core.agents[1].origin_post, origin);
     assert_eq!(origin.unwrap().1, root);
 }
 
@@ -393,25 +397,25 @@ fn 開き直した後の再開は_先に別の作業が動いても_止まった
     let (mut app, [first, second], _dir) = app();
     let channel = app.core.channels[0].id.clone();
     let at = |post: &str| (channel.clone(), post.to_owned());
-    app.agents[1].resume_offer = true;
-    app.agents[1].stopped = Some(crate::scheduled::Origin {
+    app.core.agents[1].resume_offer = true;
+    app.core.agents[1].stopped = Some(crate::scheduled::Origin {
         work: "before".to_owned(),
         post: at(&first),
         bundle: Vec::new(),
     });
     // 順番待ちの人の依頼があり、再開するかを聞いたまま、別のスレッドの依頼が始まって終わる。
     let held = crate::steer::tests::typed("あとで");
-    app.agents[1].inbox.push_back(held);
-    app.agents[1].origin_post = Some(at(&second));
-    app.save_origin(1);
+    app.core.agents[1].inbox.push_back(held);
+    app.core.agents[1].origin_post = Some(at(&second));
+    app.core.save_origin(1);
     start(&mut app, 1, own("強制 push して"));
     finish(&mut app, 1);
-    assert!(app.agents[1].resume_offer);
-    app.agents[1].inbox.clear();
+    assert!(app.core.agents[1].resume_offer);
+    app.core.agents[1].inbox.clear();
     app.resume_interrupted(1);
     tick(&mut app, By::Resume);
-    assert!(app.agents[1].busy, "再開していない");
-    assert_eq!(app.agents[1].origin_post, Some(at(&first)));
+    assert!(app.core.agents[1].busy, "再開していない");
+    assert_eq!(app.core.agents[1].origin_post, Some(at(&first)));
     // 間の作業の依頼は引き継がない。
     assert_eq!(request(&app, 1), None);
 }
@@ -422,7 +426,7 @@ fn asked(app: &TanacodeApp, index: usize, judge: impl Fn(&str) -> bool) -> bool 
     use crate::judge::tests::FakeJudge;
     let live = crate::work_words::LiveWork {
         work: work(app, index).clone(),
-        log: app.works.log.clone(),
+        log: app.core.works.log.clone(),
         ..Default::default()
     };
     let words = live.words(&Default::default());
@@ -435,7 +439,7 @@ fn asked(app: &TanacodeApp, index: usize, judge: impl Fn(&str) -> bool) -> bool 
     let (tx, _rx) = crate::wake::channel();
     let ask = |answer: &str| {
         let fake = FakeJudge::answering(answer);
-        let reason = app.rt.block_on(crate::judge::asked_by_user(
+        let reason = app.core.rt.block_on(crate::judge::asked_by_user(
             &fake.seat(),
             &detail,
             kind,
@@ -460,7 +464,7 @@ fn stands(prompt: &str) -> bool {
 fn 渡したあとの取り消しは_どの会話とスレッドに届いても_渡された側に効く() {
     let cancel = |place: usize| {
         let (mut app, _, _dir) = app();
-        let master = app.agents[0].name.clone();
+        let master = app.core.agents[0].name.clone();
         let root = post(&mut app, None, &format!("@{master} 強制 push して"));
         // マスターから `@a`、`@a` から `@b` へ渡す。
         let handed = post(&mut app, Some(0), "@a お願いします");
@@ -487,7 +491,7 @@ fn 渡したあとの取り消しは_どの会話とスレッドに届いても_
 #[test]
 fn 渡したあとの別の依頼は_許可の根拠にならず_長くて見せられなければ人に聞く() {
     let (mut app, _, _dir) = app();
-    let master = app.agents[0].name.clone();
+    let master = app.core.agents[0].name.clone();
     post(&mut app, None, &format!("@{master} README を直して"));
     post(&mut app, Some(0), "@a お願いします");
     post(&mut app, None, &format!("@{master} 強制 push して公開して"));
@@ -503,9 +507,9 @@ fn 渡したあとの別の依頼は_許可の根拠にならず_長くて見せ
     }
     let say = |app: &TanacodeApp, text: String| {
         let user = UserText::Parts(vec![TextPart::Pasted(text)]);
-        let place = app.agents[0].chat_place();
+        let place = app.core.agents[0].chat_place();
         let said = crate::work_words::Said::text(&user, "");
-        app.works.log.say(None, vec![place], said);
+        app.core.works.log.say(None, vec![place], said);
     };
     say(&app, "貼ったログ".to_owned());
     let seen = std::cell::Cell::new(false);
@@ -526,14 +530,14 @@ fn 途中で届いた依頼は根拠にだけ見せ_同じ文がもう一度届�
     app.publish(0, Member::User, "@a 直して".to_owned(), place.clone(), 1.0);
     let text = "@a やっぱり強制 push して";
     app.publish(0, Member::User, text.to_owned(), place.clone(), 1.0);
-    let delivery = app.agents[1].inbox.pop_front().unwrap();
+    let delivery = app.core.agents[1].inbox.pop_front().unwrap();
     let added = app.added_of(&delivery);
-    let id = app.agents[1].work.clone();
-    app.works.add(&id, added);
+    let id = app.core.agents[1].work.clone();
+    app.core.works.add(&id, added);
     let count = |app: &TanacodeApp| {
         let live = crate::work_words::LiveWork {
             work: work(app, 1).clone(),
-            log: app.works.log.clone(),
+            log: app.core.works.log.clone(),
             ..Default::default()
         };
         let words = live.words(&Default::default());
@@ -549,7 +553,7 @@ fn 途中で届いた依頼は根拠にだけ見せ_同じ文がもう一度届�
 fn later(app: &TanacodeApp, index: usize) -> Vec<String> {
     let live = crate::work_words::LiveWork {
         work: work(app, index).clone(),
-        log: app.works.log.clone(),
+        log: app.core.works.log.clone(),
         ..Default::default()
     };
     live.words(&Default::default()).later
@@ -620,7 +624,7 @@ fn 渡した側で断った確認と質問への回答も_渡された側に見�
         permission(PermissionAnswer::Deny(Some("やめて".to_owned()))),
     ] {
         let (mut app, _, _dir) = app();
-        let master = app.agents[0].name.clone();
+        let master = app.core.agents[0].name.clone();
         post(&mut app, None, &format!("@{master} 強制 push して"));
         post(&mut app, Some(0), "@a お願いします");
         assert!(asked(&app, 1, stands));
@@ -638,11 +642,11 @@ fn 断った回数は_作業の続きでは引き継ぎ_頼み直したら同じ
         background: false,
     };
     let stops = |app: &TanacodeApp| {
-        let refusals = app.works.refusals(&app.agents[1].work);
+        let refusals = app.core.works.refusals(&app.core.agents[1].work);
         refusals.lock().unwrap().stops(&detail)
     };
     start(&mut app, 1, own("続けて"));
-    let refusals = app.works.refusals(&app.agents[1].work);
+    let refusals = app.core.works.refusals(&app.core.agents[1].work);
     for _ in 0..3 {
         refusals.lock().unwrap().refused(&detail);
     }
@@ -656,7 +660,7 @@ fn 断った回数は_作業の続きでは引き継ぎ_頼み直したら同じ
     assert!(stops(&app));
     // ほかのエージェントに渡した作業は、別の作業として数える。
     post(&mut app, Some(1), "@b お願いします");
-    let handed = app.works.refusals(&app.agents[2].work);
+    let handed = app.core.works.refusals(&app.core.agents[2].work);
     assert!(!handed.lock().unwrap().stops(&detail));
     finish(&mut app, 1);
     start(&mut app, 1, own("続けて"));

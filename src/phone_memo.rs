@@ -47,7 +47,7 @@ impl TanacodeApp {
             Ok(()) => json!({ "state": "done" }),
             Err(error) => json!({
                 "state": "refused",
-                "reason": format!("{}: {error}", self.l.t("save_failed")),
+                "reason": format!("{}: {error}", self.core.l.t("save_failed")),
             }),
         }
     }
@@ -111,7 +111,7 @@ impl TanacodeApp {
                     .unwrap_or_default()
                     .iter()
                     .map(
-                        |note| json!({ "who": self.overview_who(&note.author), "text": crate::memo::shown_note(&note.author, &note.text, &self.l) }),
+                        |note| json!({ "who": self.overview_who(&note.author), "text": crate::memo::shown_note(&note.author, &note.text, &self.core.l) }),
                     )
                     .collect();
                 return Some(json!({
@@ -139,7 +139,7 @@ impl TanacodeApp {
         let lists: Vec<Value> = self
             .core
             .memo
-            .lists(&self.agents[index].key, closed)
+            .lists(&self.core.agents[index].key, closed)
             .unwrap_or_default()
             .iter()
             .map(|list| {
@@ -148,8 +148,8 @@ impl TanacodeApp {
                         let (done, total) = list.progress();
                         format!("{done}/{total}")
                     }
-                    memo::Kind::Decisions => self.l.t("memo_kind_decisions"),
-                    memo::Kind::State => self.l.t("memo_kind_state"),
+                    memo::Kind::Decisions => self.core.l.t("memo_kind_decisions"),
+                    memo::Kind::State => self.core.l.t("memo_kind_state"),
                 };
                 let cards: Vec<Value> = list
                     .cards
@@ -181,7 +181,11 @@ impl TanacodeApp {
     }
 
     fn do_memo_deed(&mut self, index: usize, deed: &MemoDeed) -> Option<Value> {
-        let lists = self.core.memo.lists(&self.agents[index].key, true).ok()?;
+        let lists = self
+            .core
+            .memo
+            .lists(&self.core.agents[index].key, true)
+            .ok()?;
         if let MemoDeed::RemoveList { list, on } = deed {
             lists
                 .iter()
@@ -207,7 +211,7 @@ impl TanacodeApp {
                         } else {
                             "memo_by_agent"
                         };
-                        json!({ "who": self.l.t(who), "text": crate::memo::shown_note(&note.author, &note.text, &self.l) })
+                        json!({ "who": self.core.l.t(who), "text": crate::memo::shown_note(&note.author, &note.text, &self.core.l) })
                     })
                     .collect();
                 Some(json!({
@@ -227,7 +231,7 @@ impl TanacodeApp {
 
     fn context_for_phone(&self, index: usize, by_size: bool) -> Value {
         use crate::context_view::Kind;
-        let mut items = crate::context_view::items(&self.agents[index].history);
+        let mut items = crate::context_view::items(&self.core.agents[index].history);
         if by_size {
             items.sort_by(|a, b| b.tokens.cmp(&a.tokens).then(a.order.cmp(&b.order)));
         }
@@ -254,7 +258,7 @@ impl TanacodeApp {
             .collect();
         json!({
             "state": "ready",
-            "total": self.l.t("context_total")
+            "total": self.core.l.t("context_total")
                 .replace("{tokens}", &short_tokens(tokens))
                 .replace("{window}", &short_tokens(window))
                 .replace("{count}", &count.to_string()),

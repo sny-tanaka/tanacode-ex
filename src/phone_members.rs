@@ -31,7 +31,8 @@ impl TanacodeApp {
 
     /// チャンネルの作業フォルダにある定義のファイル（`.claude/agents` など）。
     fn channel_personas(&self, channel: usize) -> Vec<Persona> {
-        self.channel_workspace(&self.core.channels[channel])
+        self.core
+            .channel_workspace(&self.core.channels[channel])
             .map(|workspace| persona::load(&workspace))
             .unwrap_or_default()
     }
@@ -41,7 +42,8 @@ impl TanacodeApp {
         let mut value = self.definition_list();
         value["state"] = json!("ready");
         value["folder"] = json!(
-            self.channel_workspace(&self.core.channels[channel])
+            self.core
+                .channel_workspace(&self.core.channels[channel])
                 .is_some()
         );
         value["personas"] = self
@@ -60,10 +62,11 @@ impl TanacodeApp {
     fn add_member_from_phone(&mut self, channel: usize, source: &MemberSource) -> Value {
         let refused = |reason: String| json!({ "state": "refused", "reason": reason });
         if self
+            .core
             .channel_workspace(&self.core.channels[channel])
             .is_none()
         {
-            return refused(self.l.t("remote_app_member_no_folder"));
+            return refused(self.core.l.t("remote_app_member_no_folder"));
         }
         let mut personas = Vec::new();
         let choice = match source {
@@ -80,13 +83,13 @@ impl TanacodeApp {
             }
         };
         let Some(choice) = choice else {
-            return refused(self.l.t("remote_app_member_choice_gone"));
+            return refused(self.core.l.t("remote_app_member_choice_gone"));
         };
         match self.add_choice(channel, &choice, &personas) {
             Ok(invited) => json!({
                 "state": "added",
-                "name": self.agents[invited.index].name,
-                "note": invited.shared.then(|| self.l.t("worktree_not_repo")),
+                "name": self.core.agents[invited.index].name,
+                "note": invited.shared.then(|| self.core.l.t("worktree_not_repo")),
             }),
             Err(reason) => refused(reason),
         }

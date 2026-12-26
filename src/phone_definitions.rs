@@ -62,7 +62,9 @@ impl TanacodeApp {
                 None => self.definition_form(&self.blank_template(store::new_id()), false),
             },
             DefinitionDeed::OpenAgent { agent } => match self.live_agent(agent) {
-                Some(index) => self.definition_form(&agent_settings(&self.agents[index]), true),
+                Some(index) => {
+                    self.definition_form(&agent_settings(&self.core.agents[index]), true)
+                }
                 None => json!({ "state": "gone" }),
             },
             DefinitionDeed::Models { connection, reload } => {
@@ -176,10 +178,10 @@ impl TanacodeApp {
         let follow = match default {
             Some(profile) => format!(
                 "{} ({})",
-                self.l.t("template_default_connection"),
+                self.core.l.t("template_default_connection"),
                 profile.name
             ),
-            None => self.l.t("template_default_connection"),
+            None => self.core.l.t("template_default_connection"),
         };
         let efforts = |kind: Option<ProviderKind>| -> Vec<Value> {
             let known = kind.map(provider::efforts).unwrap_or_default();
@@ -196,7 +198,7 @@ impl TanacodeApp {
             "label": follow,
             // 既定の接続のままなら、モデルも設定の既定（選べない）。
             "model": self
-                .l
+                .core.l
                 .t("template_default_model")
                 .replace("{model}", self.core.model.trim()),
             "efforts": efforts(default.map(|profile| profile.kind)),
@@ -273,9 +275,9 @@ impl TanacodeApp {
         }
         let name = |name: &str| {
             if !channel::valid_name(name) {
-                Err(self.l.t("name_invalid"))
+                Err(self.core.l.t("name_invalid"))
             } else if self.template_name_taken(&draft.id, name) {
-                Err(self.l.t("name_taken"))
+                Err(self.core.l.t("name_taken"))
             } else {
                 Ok(())
             }
@@ -309,7 +311,7 @@ impl TanacodeApp {
         if self.store_template(after) {
             json!({ "state": "saved" })
         } else {
-            json!({ "state": "refused", "field": "", "reason": self.l.t("remote_app_def_save_failed") })
+            json!({ "state": "refused", "field": "", "reason": self.core.l.t("remote_app_def_save_failed") })
         }
     }
 
@@ -319,8 +321,8 @@ impl TanacodeApp {
         let Some(index) = self.live_agent(&draft.id) else {
             return json!({ "state": "gone" });
         };
-        let before = agent_settings(&self.agents[index]);
-        let home = &self.agents[index].channel;
+        let before = agent_settings(&self.core.agents[index]);
+        let home = &self.core.agents[index].channel;
         let name = |name: &str| self.check_name(name, home, Some(index));
         let after = match self.checked_definition(Some(&before), draft, name) {
             Ok(after) => after,
@@ -352,7 +354,7 @@ impl TanacodeApp {
     ) -> Result<StoredTemplate, Refusal> {
         let refuse = |field: &'static str, key: &str| Refusal {
             field,
-            reason: self.l.t(key),
+            reason: self.core.l.t(key),
         };
         let name = draft.name.trim().trim_start_matches('@');
         check_name(name).map_err(|reason| Refusal {

@@ -259,7 +259,7 @@ impl TanacodeApp {
 
     /// 名前（頭の `@` を付けない）。
     fn phone_name(&self, member: &Member) -> String {
-        let name = self.member_name(member);
+        let name = self.core.member_name(member);
         name.strip_prefix('@').map(str::to_owned).unwrap_or(name)
     }
 
@@ -322,6 +322,7 @@ impl TanacodeApp {
         let index = self.phone_channel(place.posts()?.0)?;
         Some(crate::remote_contents::Workspace {
             root: self
+                .core
                 .channel_workspace(&self.core.channels[index])
                 .or_else(|| self.core.post_images_dir.clone())?,
             added: Vec::new(),
@@ -379,12 +380,14 @@ impl TanacodeApp {
         let channel = &self.core.channels[index];
         let root = place.posts().and_then(|(_, root)| root);
         let members: Vec<Value> = self
+            .core
             .mention_candidates(index)
             .into_iter()
             .map(|(name, member)| json!({ "key": member_key(&member), "name": name }))
             .collect();
         // スレッドでは、そのスレッドの投稿から始めた作業だけを出す。
         let busy: Vec<&str> = self
+            .core
             .agents
             .iter()
             .filter(|agent| agent.busy && !agent.archived && agent.channel == channel.id)
@@ -506,7 +509,7 @@ impl TanacodeApp {
         if let Some(quote) = &post.quote {
             let view = self.quote_view(index, quote, now);
             item["quote"] =
-                entry_quote::for_phone(&self.l, (quote.post.as_str(), quote.part), &view);
+                entry_quote::for_phone(&self.core.l, (quote.post.as_str(), quote.part), &view);
         }
         if let Some(card) = &post.card
             && let Some(card) = self.phone_card(post, card)
@@ -518,7 +521,7 @@ impl TanacodeApp {
             item["quiet"] = quiet
                 .iter()
                 .map(|(name, end, _)| {
-                    let row = conversation::work_end_row(&self.l, name, *end, now);
+                    let row = conversation::work_end_row(&self.core.l, name, *end, now);
                     let text: String = row.parts.iter().map(|(text, _)| text.as_str()).collect();
                     match row.time {
                         Some(time) => format!("{text} {time}"),
@@ -533,15 +536,16 @@ impl TanacodeApp {
     /// 投稿のカード。答えを待っていれば答えるための中身、答えたあとなら題と答え、記録なら題と行。
     fn phone_card(&self, post: &Post, card: &crate::card::Card) -> Option<Value> {
         use crate::card::CardKind;
-        let l = &self.l;
+        let l = &self.core.l;
         let title = match &card.kind {
             CardKind::Permission { detail, .. } => l.t(permission_title_key(detail)),
             CardKind::Question { .. } => l.t("question_title"),
             CardKind::PastPlan { .. } => l.t("permission_plan"),
             CardKind::MasterLog { member, entries } => {
                 let name = self
+                    .core
                     .agent_index(member)
-                    .map_or(card.label.as_str(), |index| &self.agents[index].name);
+                    .map_or(card.label.as_str(), |index| &self.core.agents[index].name);
                 let key = if entries.len() == 1 {
                     "master_log_title_one"
                 } else {
@@ -642,8 +646,8 @@ impl TanacodeApp {
                     "open": PhonePlace::of(&channel.id, Some(&row.root)).key(),
                     "where": format!("#{}", channel.name),
                     "title": self
-                        .thread_label(index, &row.root, BODY_PREVIEW_CHARS)
-                        .unwrap_or_else(|| self.l.t("tab_thread")),
+                        .core.thread_label(index, &row.root, BODY_PREVIEW_CHARS)
+                        .unwrap_or_else(|| self.core.l.t("tab_thread")),
                     "count": summary.count,
                     "time": summary.last_at,
                     "mentions": summary.mentions,
@@ -672,9 +676,9 @@ impl TanacodeApp {
                     } => (
                         PhonePlace::of(channel, Some(root.as_deref().unwrap_or(post))).key(),
                         Some(post.as_str()),
-                        self.place_of(self.core.channel_index(channel)?, root.as_deref()),
+                        self.core.place_of(self.core.channel_index(channel)?, root.as_deref()),
                     ),
-                    Place::Agent(key) => (key.clone(), None, self.l.t("inbox_agent_place")),
+                    Place::Agent(key) => (key.clone(), None, self.core.l.t("inbox_agent_place")),
                 };
                 let kind = match item.kind {
                     Kind::Await => "await",
@@ -682,7 +686,7 @@ impl TanacodeApp {
                     Kind::Stamp => "stamp",
                 };
                 let text = match (&item.place, item.loading) {
-                    (_, true) => self.l.t("posts_loading"),
+                    (_, true) => self.core.l.t("posts_loading"),
                     (Place::Post { .. }, _) => body_preview(&item.text),
                     (Place::Agent(_), _) => one_line(&item.text),
                 };
@@ -738,7 +742,7 @@ impl TanacodeApp {
                     "remind": item.pending_remind(),
                     "open": PhonePlace::of(&item.channel, Some(root.unwrap_or(&item.post))).key(),
                     "post": item.post,
-                    "where": self.place_of(index, root),
+                    "where": self.core.place_of(index, root),
                     "from": self.phone_member(&post.author),
                     "text": self.phone_preview(&post),
                     "time": post.created_at,
@@ -773,11 +777,12 @@ impl TanacodeApp {
                 let (open, place) = match self.phone_channel(&hit.channel) {
                     Some(index) => (
                         Some(PhonePlace::of(&hit.channel, Some(root.unwrap_or(&post.id))).key()),
-                        self.place_of(index, root),
+                        self.core.place_of(index, root),
                     ),
                     None => (
                         None,
-                        self.l
+                        self.core
+                            .l
                             .t("post_search_archived_place")
                             .replace("{channel}", archived.get(&hit.channel)?),
                     ),
@@ -810,7 +815,7 @@ impl TanacodeApp {
     fn phone_preview(&self, post: &Post) -> String {
         match body_preview(&post.text) {
             text if text.is_empty() && !post.images.is_empty() => {
-                self.l.tn("drafts_images", post.images.len())
+                self.core.l.tn("drafts_images", post.images.len())
             }
             text => text,
         }
@@ -839,7 +844,8 @@ impl TanacodeApp {
     pub(super) fn phone_faces(&self, shown: &std::collections::BTreeSet<String>) -> Arc<str> {
         let mut keys = shown.clone();
         keys.extend(
-            self.agents
+            self.core
+                .agents
                 .iter()
                 .filter(|agent| !agent.archived)
                 .map(|agent| agent.key.clone()),
@@ -858,7 +864,7 @@ impl TanacodeApp {
             .map(|(key, avatar, _)| format!("{key} {}", avatar.id()))
             .collect();
         parts.extend(stamps.iter().map(|stamp| {
-            let (label, meaning) = (stamp.label(&self.l), stamp.shown_meaning(&self.l));
+            let (label, meaning) = (stamp.label(&self.core.l), stamp.shown_meaning(&self.core.l));
             format!("{:?} {} {label} {meaning}", stamp.look, stamp.name)
         }));
         let mut faces = self.phone.faces.borrow_mut();
@@ -892,8 +898,8 @@ impl TanacodeApp {
                 json!({
                     // `name` は投稿に付けるときの識別子で、画面には `label` を出す。
                     "name": stamp.name,
-                    "label": stamp.label(&self.l),
-                    "meaning": stamp.shown_meaning(&self.l),
+                    "label": stamp.label(&self.core.l),
+                    "meaning": stamp.shown_meaning(&self.core.l),
                     "image": &*url,
                     // 既読はアプリが付ける物なので、選ぶ一覧には出さない。
                     "auto": stamp.name == stamp::SEEN,
@@ -917,7 +923,7 @@ impl TanacodeApp {
             .posts()
             .and_then(|(channel, root)| Some((self.phone_channel(channel)?, root)));
         let Some((index, root)) = found else {
-            return SendOutcome::refused(self.l.t("remote_app_not_found"));
+            return SendOutcome::refused(self.core.l.t("remote_app_not_found"));
         };
         let gone = |root: &str| {
             self.core.channels[index]
@@ -925,14 +931,14 @@ impl TanacodeApp {
                 .is_none_or(|post| post.parent.is_some())
         };
         if root.is_some_and(gone) {
-            return SendOutcome::refused(self.l.t("remote_app_not_found"));
+            return SendOutcome::refused(self.core.l.t("remote_app_not_found"));
         }
         let (items, shown_once) = match self.phone_attachments(&request.files) {
             Ok(found) => found,
             Err(refused) => return refused,
         };
         let Some(placed) = self.place_attachments("post", &items) else {
-            return SendOutcome::refused(self.l.t("post_images_failed"));
+            return SendOutcome::refused(self.core.l.t("post_images_failed"));
         };
         self.publish_with_images(
             index,
@@ -981,23 +987,23 @@ impl TanacodeApp {
             }
             PostDeed::Edit { text: new } => {
                 if author != Member::User {
-                    return refused(self.l.t("remote_app_not_own"));
+                    return refused(self.core.l.t("remote_app_not_own"));
                 }
                 match self.edit_own_post(index, post, new.clone()) {
                     Ok(Some(Ok(_))) => done(),
                     Ok(Some(Err(reason))) => refused(reason),
                     Ok(None) => gone(),
-                    Err(_) => refused(self.l.t("remote_app_error_failed")),
+                    Err(_) => refused(self.core.l.t("remote_app_error_failed")),
                 }
             }
             PostDeed::Delete => {
                 if author != Member::User {
-                    return refused(self.l.t("remote_app_not_own"));
+                    return refused(self.core.l.t("remote_app_not_own"));
                 }
                 match self.delete_post(index, post, &Member::User) {
                     Ok(Ok(())) => done(),
                     Ok(Err(reason)) => refused(reason),
-                    Err(_) => refused(self.l.t("remote_app_error_failed")),
+                    Err(_) => refused(self.core.l.t("remote_app_error_failed")),
                 }
             }
             PostDeed::Read => {
@@ -1012,7 +1018,8 @@ impl TanacodeApp {
                 if last.is_some_and(|last| last.id == post) {
                     self.on_core(|core| core.read_to_end(index, place));
                     let id = self.core.channels[index].id.clone();
-                    self.notices
+                    self.core
+                        .notices
                         .retain(|notice| notice.channel != id || notice.root.as_deref() != place);
                 }
                 done()
@@ -1032,7 +1039,7 @@ impl TanacodeApp {
             PostDeed::Remind { at } => {
                 let now = store::now_secs();
                 if at.is_some_and(|at| at <= now) {
-                    return refused(self.l.t("schedule_past"));
+                    return refused(self.core.l.t("schedule_past"));
                 }
                 let channel = self.core.channels[index].id.clone();
                 match at {
@@ -1063,7 +1070,7 @@ impl TanacodeApp {
                 if self.name_thread(index, post, name) {
                     done()
                 } else {
-                    refused(self.l.t("save_failed"))
+                    refused(self.core.l.t("save_failed"))
                 }
             }
             PostDeed::CardText { id } => {
@@ -1095,7 +1102,7 @@ impl TanacodeApp {
                     return gone();
                 };
                 if !PhonePermission::of(description.as_deref(), detail).accepts(reply, *whole) {
-                    return refused(self.l.t("remote_app_permission_unread"));
+                    return refused(self.core.l.t("remote_app_permission_unread"));
                 }
                 let Some(answer) = phone_permission(detail, reply) else {
                     return gone();
@@ -1114,7 +1121,7 @@ impl TanacodeApp {
                     None => CardReply::Dismiss,
                     Some(answers) => match phone_answers(questions, answers) {
                         Some(answers) => CardReply::Question(answers),
-                        None => return refused(self.l.t("remote_app_error_bad_request")),
+                        None => return refused(self.core.l.t("remote_app_error_bad_request")),
                     },
                 };
                 self.answer_card(index, post, reply);

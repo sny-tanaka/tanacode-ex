@@ -11,6 +11,7 @@ use super::composer::ComposerKey;
 use super::*;
 use crate::attachment::Image;
 use crate::channel::Attached;
+use crate::core::SKILL_HEAD;
 pub(super) use crate::post_file::Shown;
 use crate::post_file::{self, Copying, State};
 use crate::remote_app::{PhoneFile, SendOutcome};
@@ -20,9 +21,6 @@ pub(super) const MAX_FILES: usize = crate::attachment::MAX_IMAGES;
 
 /// 順番を待つ依頼に添えた画像の写しの頭（始めたら消す）。
 const QUEUE_HEAD: &str = "queued";
-
-/// 受け箱に積み直した `/名前` の依頼の画像の写しの頭（始めたら消す）。
-pub(super) const SKILL_HEAD: &str = "skill";
 
 /// 置き場にある、受け箱の依頼の画像の写し（`queued-`・`skill-`）のうち、どこからも指されない物を消します（起動したときの
 /// 片付け）。使っているか（`used`）を 1 つでも確かめられなければ、何も消しません。許しを待って始め直す `/名前` の依頼
@@ -561,15 +559,6 @@ impl TanacodeApp {
         let image = crate::post_image::load_saved(dir, &one).pop()?;
         crate::post_image::remove(dir, &one);
         Some(Attachment::Image(image))
-    }
-
-    /// 1 対 1 の会話の `at` 番目の依頼の文に、すぐ後ろの行に記録した添付（`ChatItem::AttachedFiles`）の名前の一言を足した
-    /// 文。会話の画面はカードで出すので、文だけを出す所（ほかのエージェントに見せるやり取り）で使います。
-    pub(super) fn asked_text(&self, items: &[ChatItem], at: usize, text: &str) -> String {
-        match items.get(at + 1) {
-            Some(ChatItem::AttachedFiles(names)) => self.core.with_files_note(text, names),
-            _ => text.to_owned(),
-        }
     }
 
     /// 書き出しに渡す行（依頼の文に、すぐ後ろの行に記録した添付の名前の一言を足す）。

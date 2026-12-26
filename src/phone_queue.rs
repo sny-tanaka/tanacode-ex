@@ -112,7 +112,7 @@ impl TanacodeApp {
             Some("queue_note_reaping")
         } else if self.core.stalled_inboxes.contains_key(&agent.key) {
             Some("queue_note_stalled")
-        } else if agent.busy && self.steers_next(index, root) {
+        } else if agent.busy && self.core.steers_next(index, root) {
             Some("queue_note_step")
         } else {
             agent.busy.then_some("queue_note_busy")

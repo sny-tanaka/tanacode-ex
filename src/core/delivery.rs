@@ -750,6 +750,17 @@ impl Core {
             .t("attached_files_note")
             .replace("{names}", &names.join(", "))
     }
+
+    /// 人が「始める」を押した・次の依頼を送った。止めていた人の依頼を、待っている物から順に始められるようにします（始めるのは
+    /// `start_idle_inboxes`）。途中で止まった作業の「続ける」の帯も、答えたことにして消します。
+    pub(crate) fn release_typed(&mut self, index: usize) {
+        let agent = &mut self.agents[index];
+        if agent.holds_typed() {
+            agent.mark_typed_held(false);
+            agent.resume_offer = false;
+            self.save_agent(index);
+        }
+    }
 }
 
 /// 受け箱で 1 つの束にまとめるメンションの無い投稿の数の上限。超えたら次の束にする。
@@ -817,3 +828,6 @@ pub(crate) fn of_delivery(delivery: &Delivery) -> Option<PostQuote> {
 
 /// メンションの無い投稿を、ほかの参加者もいるスレッドの参加者に届けるとき、依頼の終わりに添える案内。
 pub(crate) const THREAD_UNMENTIONED_NOTE: &str = "\n\n[This post did not mention anyone. You and other agents receive it because each of you was mentioned earlier in this thread. If it is meant for you, reply or act. If it is meant for another agent, or you have nothing useful to add, do nothing.]";
+
+/// 受け箱に積み直した `/名前` の依頼の画像の写しの頭（始めたら消す）。
+pub(crate) const SKILL_HEAD: &str = "skill";

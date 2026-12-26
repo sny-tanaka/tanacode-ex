@@ -6,8 +6,8 @@
 //! - 元の文を直して場所がずれたら、同じ長さの所を指紋で探し直します。見つからなければ、引用した所はもう無い（[`Cited::Lost`]）。
 //!   前の字は、どこにも持っていないので出せません。
 //! - 短い字の指紋は、当てずっぽうで確かめられます。元の投稿を消したら、引用した側からこれも落とします。決まりは
-//!   [`drop_gone`] の 1 つで、手元の物（`TanacodeApp::forget_quoted_parts`）・保存した物（`db` の `forget_quoted_parts`。
-//!   投稿を消す書き込みと同じトランザクション）・あとから戻る物（`TanacodeApp::settle_quotes`）のどれもが使います。
+//!   [`drop_gone`] の 1 つで、手元の物（`Core::forget_quoted_parts`）・保存した物（`db` の `forget_quoted_parts`。
+//!   投稿を消す書き込みと同じトランザクション）・あとから戻る物（`Core::settle_quotes`）のどれもが使います。
 
 use serde_json::{Value, json};
 use std::{

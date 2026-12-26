@@ -3,19 +3,27 @@
 //! - ここでは egui と eframe を使いません。画面に出す物は [`Effect`] で頼みます。
 //! - `TanacodeApp` が 1 つだけ持ち、同じ状態を画面側には置きません。
 //! - 移したのは設定、データベース、予約のデータ（段階 1）、チャンネルと投稿（段階 2）、エージェントの状態と、投稿から
-//!   作業を始めるまで（段階 3 の途中）です。開いている場所は画面側にあるので、[`Shown`] などの引数で受け取ります。
+//!   作業、出来事、回答まで（段階 3 の途中）です。開いている場所は画面側にあるので、[`Shown`] などの引数で受け取ります。
 
 mod agent;
+mod agent_tools;
+mod answers;
 mod archive;
+mod asks;
 mod clock;
 mod conversations;
 mod delivery;
+mod events;
+mod mcp_wakes;
 mod notices;
 mod posts;
 mod publish;
+mod remote_control;
+mod resumes;
 mod schedule;
 mod settings;
 mod start;
+mod steering;
 mod texts;
 mod viewing;
 mod window;
@@ -26,9 +34,16 @@ pub(crate) use agent::{
     Stall, ToolRow, ToolState, TurnKind, WaitingSkill, WorkflowView, chat_item, entry,
     master_note_text, remote_note, short_tokens, with_master_note,
 };
+pub(crate) use agent_tools::AgentAttached;
+#[cfg(test)]
+pub(crate) use agent_tools::PostSources;
+pub(crate) use answers::CardReply;
+#[cfg(test)]
+pub(crate) use answers::declines;
 #[cfg(test)]
 pub(crate) use archive::gate_allows_delete;
 pub(crate) use archive::{AgentFacts, PruneDue, PruneWait, WorktreesDone};
+pub(crate) use asks::{elicitation_id, remote_card_id, this_run};
 pub(crate) use clock::{Clock, SYNC_TICK};
 #[cfg(test)]
 pub(crate) use conversations::{
@@ -38,17 +53,27 @@ pub(crate) use conversations::{
 pub(crate) use delivery::{
     MAX_BUNDLE_CHARS, MAX_BUNDLED_POSTS, UNMENTIONED_NOTE, UNMENTIONED_SEPARATOR,
 };
-pub(crate) use delivery::{of_delivery, unmentioned_note};
+pub(crate) use delivery::{SKILL_HEAD, of_delivery, unmentioned_note};
+pub(crate) use events::Handed;
+#[cfg(test)]
+pub(crate) use events::answers_without_conversation;
 pub(crate) use notices::NOTICE_TEXT_CHARS;
 pub(crate) use posts::{AddedPost, PostChangeError, PostImages, PrefixEdit};
 pub(crate) use publish::{BODY_PREVIEW_CHARS, Followers, NewPost, body_preview, one_line};
 #[cfg(test)]
 pub(crate) use publish::{PLACE_THREAD_CHARS, PREVIEWS_MADE, post_in_history};
+#[cfg(test)]
+pub(crate) use resumes::usage_limit_notice;
 pub(crate) use schedule::ScheduleChange;
 pub(crate) use start::{MAX_TITLE_CHARS, find_persona};
 #[cfg(test)]
 pub(crate) use start::{PLAN_MODE_REMOVED_NOTE, SetupBlock, with_plan_mode_note};
-pub(crate) use texts::{MAX_QUOTE_CHARS, first_line, inline_images, place, quotable};
+#[cfg(test)]
+pub(crate) use texts::utc_parts;
+pub(crate) use texts::{
+    MAX_QUOTE_CHARS, first_line, inline_images, last_reply, local_parts, permission_plain,
+    permission_summary, permission_title_key, place, post_clock, quotable,
+};
 pub(crate) use viewing::{OpenConversations, Shown, ViewedPlace, Viewing};
 pub(crate) use window::{KeptPosts, WantError, Widening, head_hidden};
 
@@ -102,6 +127,8 @@ pub(crate) enum Command {
 pub(crate) enum Effect {
     /// 失敗をトーストで知らせる。
     Failure(Failure),
+    /// 失敗を、文にしてトーストで知らせる。
+    Error(String),
     /// 失敗ではないが、知っておいてほしいことをトーストで知らせる。
     Warning(String),
     /// OS の通知を出し、押されたら `target` へ移る。
@@ -110,6 +137,10 @@ pub(crate) enum Effect {
         body: String,
         target: NoticeTarget,
     },
+    /// 投稿を削除したので、その投稿の編集をやめ、入力欄の引用から引用した所を落とす。
+    PostDeleted(String),
+    /// 原文が無くなったので、覚えている訳を忘れる。
+    TranslationForgotten(String),
     /// 予約が変わったので、予約から作った文を捨てる。
     ScheduleChanged(ScheduleChange),
 }
@@ -318,6 +349,11 @@ pub(crate) struct Core {
     pub walkthroughs: crate::walkthrough::Walkthroughs,
     /// 言語サーバー（エージェントが分け合う。ふだんは `lsp::LspManager::shared`。テストで差し替える）。
     pub lsp: Arc<crate::lsp::LspManager>,
+    /// 設定ファイルを探す場所（テストのビルドでは、どこも指さない）。
+    pub claude_settings_roots: crate::claude_settings::Roots,
+    /// 「フォルダの外」の一覧に載せない一時フォルダ（`outside_reads::temp_dirs`。テストは一時フォルダの中のファイルで
+    /// 確かめるので、空に差し替える）。
+    pub outside_temp_dirs: Vec<PathBuf>,
     /// 画面がまだ受け取っていない依頼。
     effects: Vec<Effect>,
 }
@@ -447,6 +483,8 @@ impl Core {
             background,
             walkthroughs: Default::default(),
             lsp: crate::lsp::LspManager::shared(),
+            claude_settings_roots: crate::claude_settings::Roots::system(),
+            outside_temp_dirs: crate::outside_reads::temp_dirs(),
             effects: Vec::new(),
         }
     }

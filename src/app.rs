@@ -4,15 +4,17 @@
 //! 画面は Runtime の出来事（`UiEvent`）を受けて描くだけで、会話の進行やツールの実行は持ちません。
 
 use crate::core::{
-    Agent, AgentFacts, Answered, ArchivedAgent, Asked, BODY_PREVIEW_CHARS, CardPost, CardRef,
-    ChatItem, Command, Core, Effect, Failure, Followers, KeptPosts, LOADED_AT, MAX_TITLE_CHARS,
-    MentionNotice, NOTICE_TEXT_CHARS, NewPost, NoticeTarget, OpenConversations, PendingElicitation,
+    Agent, AgentFacts, ArchivedAgent, BODY_PREVIEW_CHARS, CardPost, CardReply, ChatItem, Command,
+    Core, Effect, Failure, Followers, Handed, KeptPosts, LOADED_AT, MAX_TITLE_CHARS, MentionNotice,
+    NOTICE_TEXT_CHARS, NewPost, NoticeTarget, OpenConversations, PendingElicitation,
     PendingPermission, PendingQuestion, PostChangeError, PostImages, PruneDue, PruneWait, QueueEnd,
     SYNC_TICK, ScheduleChange, SecretCard, Shown, Stored, ToolRow, ToolState, TurnKind,
     ViewedPlace, WaitingSkill, WantError, Widening, WorkflowView, WorktreesDone, body_preview,
-    chat_item, entry, find_persona, first_line, head_hidden, inline_images, master_note_text,
-    one_line, remote_note, short_tokens, unmentioned_note, with_master_note,
+    chat_item, elicitation_id, entry, find_persona, first_line, head_hidden, inline_images,
+    local_parts, master_note_text, one_line, permission_plain, permission_summary,
+    permission_title_key, post_clock, remote_card_id, short_tokens, this_run,
 };
+// テストが、コアの処理を直接確かめるのに使う。
 use crate::judge::{InsertedText, Task, TextPart, UserText};
 use crate::jump_latest::JumpToLatest;
 use crate::l10n::L10n;
@@ -41,7 +43,7 @@ use crate::{
     notify,
     overlay::{self, MenuRow, Tip},
     part::Part,
-    permission::{self, PermissionAnswer, PermissionDetail, PermissionEngine, PermissionRequest},
+    permission::{self, PermissionAnswer, PermissionDetail, PermissionEngine},
     persona::{self, Persona},
     prose::{self, Prose, ProseUi, wrapped},
     provider::{self, CliStatus, Connection},
@@ -63,6 +65,11 @@ use crate::{
         Select, SelectItem, StepperTexts, TextField, check,
     },
     worktree,
+};
+#[cfg(test)]
+use crate::{
+    core::{AgentAttached, Answered, Asked, CardRef, PostSources, usage_limit_notice},
+    permission::PermissionRequest,
 };
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontId, Frame, Layout, Margin, Pos2, Rect, RichText, Role,
@@ -515,14 +522,6 @@ struct CardForm {
     deny_reason: String,
 }
 
-/// 投稿のカードで押されたもの。
-enum CardReply {
-    Permission(PermissionAnswer),
-    Question(Vec<question::Answer>),
-    /// 質問を答えずに取り下げる。
-    Dismiss,
-}
-
 /// 閉じるときに、言語サーバーが止まるのを待つ時間（過ぎたら消す。閉じるのを長く止めないよう決めた値）。
 const LSP_QUIT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -712,26 +711,6 @@ impl AgentViews {
     fn of_mut(&mut self, key: &str) -> &mut AgentView {
         self.held.entry(key.to_owned()).or_default()
     }
-}
-
-/// 会話の中身を使わずに答えられる頼み（答えの口を持ち、会話の行にも履歴にも触れない）。会話を読めない間も先に答える。
-/// 途中の依頼が届いた知らせは会話に行を足すので、入らない。
-fn answers_without_conversation(event: &UiEvent) -> bool {
-    matches!(
-        event,
-        UiEvent::React(_)
-            | UiEvent::PostsRead(_)
-            | UiEvent::Undelivered(..)
-            | UiEvent::Steer(
-                crate::steer::News::Next(_)
-                    | crate::steer::News::Returned { .. }
-                    | crate::steer::News::Later
-            )
-            | UiEvent::Change(_)
-            | UiEvent::Read(_)
-            | UiEvent::Manage(_)
-            | UiEvent::Configure(_)
-    )
 }
 
 /// エージェントがメンションに使う、人の名前。
@@ -942,34 +921,6 @@ enum OverviewAction {
     Cancel,
     Add(channel_memo::Section),
     Thread(String),
-}
-
-/// 窓の外の投稿も読む物（エージェントの履歴のツール）が、投稿をどこから読むか（`TanacodeApp::post_source`）。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum PostSource {
-    /// DB（保存した正本。手元に読んでいない投稿もある）。
-    Saved,
-    /// 手元の投稿（保存しないとき・読む前に書けなかったとき）。窓を縮めていれば、窓の中は手元から、窓より前は DB
-    /// から（縮める前に書いた物なので古くない）合わせて読む。
-    Held,
-}
-
-/// エージェントの投稿を読む依頼の 1 回で、チャンネルごとに投稿をどこから読むか。
-struct PostSources {
-    /// 保存しているか（DB から読めるか）。
-    saved: bool,
-    /// 読む前に書けなかったチャンネル（の位置）。DB の中身が手元より古いので、手元から読む（前と同じ答えにする）。
-    unwritten: HashSet<usize>,
-}
-
-impl PostSources {
-    fn of(&self, channel: usize) -> PostSource {
-        if self.saved && !self.unwritten.contains(&channel) {
-            PostSource::Saved
-        } else {
-            PostSource::Held
-        }
-    }
 }
 
 /// 中央に出しているものの、覚え方。チャンネルとエージェントは、並びが変わっても同じ物を指すよう ID で持ちます。
@@ -1244,11 +1195,6 @@ pub(crate) struct TanacodeApp {
     /// エクスプローラーの末尾に出す Claude の設定ファイル（読んだときのワークスペースと設定のフォルダ・一覧・時刻）。
     /// `claude_settings::RELOAD_SECS` ごとと、エクスプローラーの読み直しで読み直す。
     claude_settings: crate::claude_settings::Loader,
-    /// 設定ファイルを探す場所（テストのビルドでは、どこも指さない）。
-    claude_settings_roots: crate::claude_settings::Roots,
-    /// 「フォルダの外」の一覧に載せない一時フォルダ（`outside_reads::temp_dirs`。テストは一時フォルダの中のファイルで
-    /// 確かめるので、空に差し替える）。
-    outside_temp_dirs: Vec<PathBuf>,
     /// 接続ごと（接続の ID）のモデルの一覧と、読めなかった訳。
     models_by_connection: HashMap<String, Result<Vec<String>, String>>,
     /// 一覧を読みに行っている接続（同じ接続を重ねて読みに行かない）。
@@ -1988,8 +1934,6 @@ impl TanacodeApp {
             cli_status: HashMap::new(),
             claude_version: Default::default(),
             claude_settings: Default::default(),
-            claude_settings_roots: crate::claude_settings::Roots::system(),
-            outside_temp_dirs: crate::outside_reads::temp_dirs(),
             models_by_connection: HashMap::new(),
             models_pending: HashSet::new(),
             servers_asleep: HashSet::new(),
@@ -2417,8 +2361,11 @@ impl TanacodeApp {
         if profile.kind != ProviderKind::Claude {
             return Vec::new();
         }
-        let user = self.claude_settings_roots.user_dir(&profile.claude_dir);
-        let managed = self.claude_settings_roots.managed.clone();
+        let user = self
+            .core
+            .claude_settings_roots
+            .user_dir(&profile.claude_dir);
+        let managed = self.core.claude_settings_roots.managed.clone();
         let handle = self.core.rt.handle().clone();
         let ctx = ctx.clone();
         self.claude_settings
@@ -2587,65 +2534,6 @@ impl TanacodeApp {
         }
     }
 
-    /// エージェント `index` の「フォルダの外」の一覧に載せるかを決める場所（作業フォルダ・ホーム・除く場所）。
-    fn outside_rules(&self, index: usize) -> Option<crate::outside_reads::Rules> {
-        let workspace = self.core.agents[index].workspace.clone()?;
-        // 除く Claude の設定フォルダは、この接続のものだけ（tanacode と同じ。接続の設定・`CLAUDE_CONFIG_DIR`・
-        // `~/.claude` の順）。Claude の接続でなければ除かない。
-        let claude_dir = self
-            .core
-            .agent_connection(index)
-            .filter(|(profile, _)| profile.kind == ProviderKind::Claude)
-            .and_then(|(profile, _)| self.claude_settings_roots.user_dir(&profile.claude_dir));
-        Some(crate::outside_reads::Rules::new(
-            workspace,
-            self.claude_settings_roots.home.clone(),
-            claude_dir,
-            self.outside_temp_dirs.clone(),
-        ))
-    }
-
-    /// エージェントがファイルのツールで、フォルダの外を読み書きしようとした（`UiEvent::OutsideFile`）。一覧に足して保存します。
-    fn note_outside_file(
-        &mut self,
-        index: usize,
-        path: &Path,
-        access: crate::outside_reads::Access,
-        refused: bool,
-    ) {
-        let Some(rules) = self.outside_rules(index) else {
-            return;
-        };
-        if crate::outside_reads::record(
-            &mut self.core.agents[index].outside_files,
-            &rules,
-            path,
-            access,
-            refused,
-        ) {
-            self.save_outside_files(index);
-        }
-    }
-
-    fn save_outside_files(&mut self, index: usize) {
-        let write = |app: &mut Self| -> Option<rusqlite::Result<bool>> {
-            let agent = &app.core.agents[index];
-            let db = app.core.db.as_mut()?;
-            Some(db.save_outside_files(&agent.key, &agent.outside_files))
-        };
-        // まだ行の無いエージェント（保存する前）なら、先にエージェントを保存してから書く（黙って捨てない）。
-        let result = match write(self) {
-            Some(Ok(false)) => {
-                self.save_agent(index);
-                write(self)
-            }
-            other => other,
-        };
-        if let Some(Err(error)) = result {
-            self.notify_failure("save_failed", error);
-        }
-    }
-
     /// ファイルを読めるか確かめ、読めなければ「開けません」と知らせます（消えた・読めないファイルを、空のタブで
     /// 開かないため）。読めれば真。
     fn openable_or_warn(&mut self, path: &Path) -> bool {
@@ -2800,129 +2688,6 @@ impl TanacodeApp {
         );
     }
 
-    /// 投稿にスタンプを付けます（`on` が偽なら外す）。付けたスタンプは、その意味を添えて投稿したエージェントに
-    /// 届けます（自分の投稿に付けたときと、外したときは届けません）。変わったら真を返します。
-    fn react(
-        &mut self,
-        index: usize,
-        post: &str,
-        name: &str,
-        by: Member,
-        on: bool,
-        now: f64,
-    ) -> Result<bool, String> {
-        let Some(stamp) = stamp::find(&self.core.settings.stamps, name) else {
-            let names: Vec<String> = self
-                .core
-                .agent_stamps(&self.shown_now())
-                .into_iter()
-                .map(|stamp| stamp.name)
-                .collect();
-            return Err(format!(
-                "スタンプ「{name}」はありません。使えるスタンプ: {}",
-                names.join(", ")
-            ));
-        };
-        // エージェントは、窓の外の古い投稿にもスタンプを付けられる。
-        let changed = self.change_post(index, post, |target| {
-            if target.deleted() {
-                return (None, false);
-            }
-            let (reacted, modified) = channel::react_post(target, &stamp.name, &by, on);
-            (Some(reacted), modified)
-        });
-        let changed = match changed {
-            Ok(changed) => changed.flatten(),
-            Err(error) => return Err(error.for_agent(&format!("スタンプを付ける投稿 {post} "))),
-        };
-        let Some(changed) = changed else {
-            return Err(format!(
-                "#{} に投稿 {post} が見つかりません。",
-                self.core.channels[index].name
-            ));
-        };
-        if changed {
-            self.core.channels[index].updated_at = store::now_secs();
-            self.save_channel(index);
-            if on {
-                self.deliver_reaction(index, post, &stamp, &by, now);
-            }
-        }
-        Ok(changed)
-    }
-
-    /// モデルに渡らないまま終わった依頼を控えます（アプリを開き直しても次の依頼で渡すよう、DB にも書く）。
-    /// 最後の依頼の画像のうち、どこにも保存されていない物（`unsaved`。入力欄で添えた物など）は、1 対 1 の依頼に添えた
-    /// ファイルとして会話に置き、控えはその名前を指します（読める範囲も片付けも、添えたファイルの決まりのまま）。
-    /// 渡すのをやめた依頼は、エージェントの会話に 1 度だけ知らせる（控えから外れるので、次からは出ない）。
-    fn keep_undelivered(&mut self, index: usize, left: runtime::Left) {
-        let runtime::Left {
-            mut items,
-            unsaved,
-            dropped,
-            overflowed,
-            forgotten,
-        } = left;
-        // 受け箱で待つ依頼が「もう会話にある」と省いた投稿も、外したので読まれない（受け箱は、ターンの終わりに保存する）。
-        let agent = &mut self.core.agents[index];
-        let handing = agent
-            .handing
-            .iter_mut()
-            .map(|handing| &mut handing.delivery);
-        for delivery in handing.chain(&mut agent.unsure).chain(&mut agent.inbox) {
-            crate::handover::unread(&mut delivery.read_posts, &delivery.prompt, &forgotten);
-        }
-        for (key, labels) in [
-            ("undelivered_dropped", dropped),
-            ("undelivered_overflowed", overflowed),
-        ] {
-            if labels.is_empty() {
-                continue;
-            }
-            let list: Vec<String> = labels
-                .iter()
-                .map(|label| {
-                    self.core
-                        .l
-                        .t("undelivered_dropped_item")
-                        .replace("{text}", label)
-                })
-                .collect();
-            let text = self.core.l.t(key).replace("{list}", &list.join("\n"));
-            self.core.agents[index].items.push(ChatItem::Notice {
-                text,
-                kind: NoticeKind::Error,
-            });
-        }
-        if let Some(last) = items.last_mut().filter(|_| !unsaved.is_empty()) {
-            let mut placed = Vec::new();
-            for image in &unsaved {
-                let (name, written) =
-                    crate::post_file::keep_image(self.core.post_images_dir.as_deref(), image);
-                match written {
-                    Ok(()) => placed.push(name.clone()),
-                    Err(error) => self.notify_failure("save_failed", error),
-                }
-                // 書けなかった画像も数だけは控え、次の依頼で「無くなった」と文で伝える。
-                last.images.push(name);
-            }
-            self.show_attached(index, placed);
-        }
-        self.settle_quotes(items.iter_mut().flat_map(|item| &mut item.quotes));
-        let agent = &mut self.core.agents[index];
-        if agent.undelivered == items {
-            return;
-        }
-        let value = crate::handover::undelivered_to_value(&items);
-        agent.undelivered = items;
-        let key = agent.key.clone();
-        if let Some(db) = self.core.db.as_mut()
-            && let Err(error) = db.save_undelivered(&key, &value)
-        {
-            self.notify_failure("save_failed", error);
-        }
-    }
-
     /// スレッドの名前を変え始めます: スレッドを開き、見出しを名前の欄にします（今の名前から）。
     fn start_naming_thread(&mut self, root: String) {
         self.open_thread(root.clone());
@@ -2942,659 +2707,13 @@ impl TanacodeApp {
         }
     }
 
-    /// エージェントの投稿に付いたスタンプを、その名前と意味を添えて書き手のエージェントに届けます。
-    fn deliver_reaction(&mut self, index: usize, post: &str, stamp: &Stamp, by: &Member, now: f64) {
-        let channel = &self.core.channels[index];
-        let Some(target) = channel.find_any(post) else {
-            return;
-        };
-        let Member::Agent(key) = &target.author else {
-            return;
-        };
-        // 自分の投稿に付けたときと、チャンネルを抜けた（アーカイブした）エージェントには届けない。
-        if &target.author == by || !channel.members.contains(key) {
-            return;
-        }
-        let Some(agent) = self.core.agent_index(key) else {
-            return;
-        };
-        let parent = target.parent.clone();
-        let thread = parent.clone().unwrap_or_else(|| target.id.clone());
-        let quoted: String = target
-            .text
-            .lines()
-            .map(|line| format!("> {line}\n"))
-            .collect();
-        let channel_name = channel.name.clone();
-        let channel_id = channel.id.clone();
-        let place = self.core.place_of(index, parent.as_deref());
-        let header = self
-            .core
-            .l
-            .t("reaction_header")
-            .replace("{place}", &place)
-            .replace("{from}", &self.core.member_name(by))
-            .replace("{stamp}", &stamp.label(&self.core.l));
-        let text = format!(
-            "{}: {}",
-            stamp.label(&self.core.l),
-            stamp.shown_meaning(&self.core.l)
-        );
-        let prompt = format!(
-            "[{header}]\n{}\n{quoted}\nStamp \"{}\" means: {}\n\n[Take the stamp as that response to your post and act on it. To answer in this place, call post_message with channel \"{channel_name}\" and thread \"{thread}\". Your normal reply stays in your own chat and is not posted. The user is @{}.]",
-            self.core.l.t("reaction_your_post"),
-            stamp.name,
-            stamp.meaning,
-            self.core.user_name()
-        );
-        let delivery = Delivery {
-            parts: Default::default(),
-            header,
-            text,
-            prompt,
-            channel: channel_id,
-            post: post.to_owned(),
-            images: Vec::new(),
-            after_update: false,
-            grant: None,
-            skill: None,
-            typed_shown: false,
-            mcp_prompt: None,
-            mcp_resources: Vec::new(),
-            read_posts: Vec::new(),
-            quotes: Vec::new(),
-            reason: DeliveryReason::Mention,
-        };
-        self.deliver(agent, delivery, now);
-    }
-
-    /// エージェントからのスタンプの依頼を受けます。参加しているチャンネルの投稿にだけ付けられます。
-    fn agent_react(
-        &mut self,
-        index: usize,
-        request: &runtime::ReactRequest,
-        now: f64,
-    ) -> ToolResult {
-        let target = match self.joined_channel(index, &request.channel) {
-            Ok(target) => target,
-            Err(error) => return error,
-        };
-        let key = self.core.agents[index].key.clone();
-        let on = !request.remove;
-        match self.react(
-            target,
-            &request.post,
-            &request.stamp,
-            Member::Agent(key),
-            on,
-            now,
-        ) {
-            Ok(true) if on => ToolResult::ok(format!(
-                "投稿 {} に「{}」を付けました。",
-                request.post, request.stamp
-            )),
-            Ok(true) => ToolResult::ok(format!(
-                "投稿 {} から「{}」を外しました。",
-                request.post, request.stamp
-            )),
-            Ok(false) => ToolResult::ok("変更はありません（既にその状態です）。"),
-            Err(error) => ToolResult::error(error),
-        }
-    }
-
-    /// エージェントからの、自分の投稿を直すか消す依頼を受けます。直してもメンションは送り直しません。
-    fn agent_change(&mut self, index: usize, request: &runtime::ChangeRequest) -> ToolResult {
-        let target = match self.joined_channel(index, &request.channel) {
-            Ok(target) => target,
-            Err(error) => return error,
-        };
-        let me = Member::Agent(self.core.agents[index].key.clone());
-        // エージェントは、窓の外の古い自分の投稿も直せる・消せる。
-        let Some(text) = &request.text else {
-            return match self.delete_post(target, &request.post, &me) {
-                Ok(Ok(())) => ToolResult::ok(format!("投稿 {} を削除しました。", request.post)),
-                Ok(Err(error)) => ToolResult::error(error),
-                Err(error) => {
-                    ToolResult::error(error.for_agent(&format!("投稿 {} ", request.post)))
-                }
-            };
-        };
-        let now = store::now_secs();
-        // 直したら、前の本文の訳を忘れる（`before`）。
-        let changed = self.change_post(target, &request.post, |post| {
-            let before = post.text.clone();
-            let result = channel::edit_post(post, &me, text.clone(), now).map(|changed| {
-                if changed {
-                    format!(
-                        "投稿 {} を編集しました（通知は再送していません）。",
-                        request.post
-                    )
-                } else {
-                    "変更はありません（本文が同じです）。".to_owned()
-                }
-            });
-            let modified = result.is_ok() && post.text != before;
-            ((result, before, modified), modified)
-        });
-        let (result, before, modified) = match changed {
-            Ok(Some(changed)) => changed,
-            Ok(None) => (
-                Err(format!("投稿 {} が見つかりません。", request.post)),
-                String::new(),
-                false,
-            ),
-            // 見つからないのではなく、読めなかった・書けなかった（そう返す）。
-            Err(error) => (
-                Err(error.for_agent(&format!("投稿 {} ", request.post))),
-                String::new(),
-                false,
-            ),
-        };
-        match result {
-            Ok(message) => {
-                if modified {
-                    self.core.channels[target].updated_at = now;
-                }
-                self.save_channel(target);
-                if modified {
-                    self.forget_translation(&before);
-                }
-                ToolResult::ok(message)
-            }
-            Err(error) => ToolResult::error(error),
-        }
-    }
-
     /// 参加しているチャンネルを名前で探します。見つからなければ、参加しているチャンネルを並べた誤りを返します。
     /// エージェントからの、投稿を探すかスレッドを読む依頼に答えます。参加しているチャンネルだけを読めます。
     /// テストで、書く前の決まりを通さずに読む（製品のコードは `handle_events` の受け口で、書いてから読む）。
     #[cfg(test)]
     fn agent_read(&self, index: usize, kind: &runtime::ReadKind) -> ToolResult {
-        self.agent_read_from(index, kind, &self.post_sources(HashSet::new()))
-    }
-
-    /// 窓の外の投稿も読む物（エージェントの履歴のツール）が、投稿をどこから読むか。保存するときは DB（正本。手元に
-    /// 無い投稿もある）、保存しないとき（テストなど）と、読む前に書けなかったチャンネル（`unwritten`）は手元の投稿
-    /// （窓を縮めていれば、窓より前は DB から合わせる。`PostSource::Held`）。
-    fn post_sources(&self, unwritten: HashSet<usize>) -> PostSources {
-        PostSources {
-            saved: self.core.db.is_some(),
-            unwritten,
-        }
-    }
-
-    /// スレッド `thread`（その根か返信）の根の ID と、根（あれば先頭）と消していない返信。スレッドが無ければ `None`。
-    fn tool_thread(
-        &self,
-        source: PostSource,
-        target: usize,
-        thread: &str,
-    ) -> rusqlite::Result<Option<(String, Vec<Post>)>> {
-        let channel = &self.core.channels[target];
-        match (source, self.core.db.as_ref()) {
-            (PostSource::Saved, Some(db)) => {
-                let Some(root) = db.post_root(&channel.id, thread)? else {
-                    return Ok(None);
-                };
-                let posts = db.thread_posts(&channel.id, &root)?;
-                Ok(Some((root, posts)))
-            }
-            // 根が窓より前でも、根と前の返信を抜かさない（`thread_any`）。
-            _ => Ok(channel.root_of(thread).map(|root| {
-                let posts = channel.thread_any(&root);
-                (root, posts)
-            })),
-        }
-    }
-
-    /// チャンネル直下の投稿を新しい順に、`before`（投稿の ID。返信ならその根）より前から `limit` 件と、それぞれの返信の
-    /// 数、さらに前があるか。`before` の投稿が無ければ `None`。
-    fn tool_top_level(
-        &self,
-        source: PostSource,
-        target: usize,
-        before: Option<&str>,
-        limit: usize,
-    ) -> rusqlite::Result<Option<db::TopLevelPage>> {
-        let channel = &self.core.channels[target];
-        match (source, self.core.db.as_ref()) {
-            (PostSource::Saved, Some(db)) => {
-                let root = match before {
-                    Some(before) => match db.post_root(&channel.id, before)? {
-                        Some(root) => Some(root),
-                        None => return Ok(None),
-                    },
-                    None => None,
-                };
-                db.top_level_page(&channel.id, root.as_deref(), limit)
-                    .map(Some)
-            }
-            _ => {
-                // 返信の数は、窓より前の分も入れた数（要約から始めて窓の中を数え足した物）。
-                let counts = channel.counts();
-                let replies = |id: &str| counts.thread(id).map_or(0, |fold| fold.count);
-                let mut roots: Vec<&Post> = channel.top_level().collect();
-                roots.reverse();
-                let root = match before {
-                    Some(before) => match channel.root_of(before) {
-                        Some(root) => Some(root),
-                        None => return Ok(None),
-                    },
-                    None => None,
-                };
-                let start = match &root {
-                    Some(root) => match roots.iter().position(|post| post.id == *root) {
-                        Some(at) => at + 1,
-                        // 根が窓より前: 窓より前は DB から読む（縮める前に書いた物なので古くない）。
-                        None => {
-                            let Some(db) = self.core.db.as_ref() else {
-                                return Ok(Some(db::TopLevelPage {
-                                    posts: Vec::new(),
-                                    more: false,
-                                }));
-                            };
-                            let page = db.top_level_page(&channel.id, Some(root), limit)?;
-                            return Ok(Some(db::TopLevelPage {
-                                posts: page
-                                    .posts
-                                    .into_iter()
-                                    .map(|(post, _)| {
-                                        let count = replies(&post.id);
-                                        (post, count)
-                                    })
-                                    .collect(),
-                                more: page.more,
-                            }));
-                        }
-                    },
-                    None => 0,
-                };
-                let page = &roots[start..roots.len().min(start + limit)];
-                let mut posts: Vec<(Post, usize)> = page
-                    .iter()
-                    .map(|post| ((*post).clone(), replies(&post.id)))
-                    .collect();
-                let mut more = start + page.len() < roots.len();
-                // 窓の中で足りなければ、窓より前の続きを DB から読む（窓の中の一番古い根より前）。
-                if !more
-                    && posts.len() < limit
-                    && channel.posts.first() > 0
-                    && let (Some(db), Some(oldest)) = (self.core.db.as_ref(), roots.last())
-                {
-                    let page =
-                        db.top_level_page(&channel.id, Some(&oldest.id), limit - posts.len())?;
-                    posts.extend(page.posts.into_iter().map(|(post, _)| {
-                        let count = replies(&post.id);
-                        (post, count)
-                    }));
-                    more = page.more;
-                }
-                Ok(Some(db::TopLevelPage { posts, more }))
-            }
-        }
-    }
-
-    /// チャンネルの中の、エージェント `agent` へのメンション（消していない物を新しい順に `limit` 件）と、同じスレッドで
-    /// そのあとに本人が投稿したか。
-    fn tool_mentions(
-        &self,
-        source: PostSource,
-        target: usize,
-        agent: &str,
-        limit: usize,
-    ) -> rusqlite::Result<Vec<(Post, bool)>> {
-        let channel = &self.core.channels[target];
-        if let (PostSource::Saved, Some(db)) = (source, self.core.db.as_ref()) {
-            return db.mentions_of(&channel.id, agent, limit);
-        }
-        let me = Member::Agent(agent.to_owned());
-        let mut found: Vec<(usize, &Post)> = channel
-            .posts
-            .iter()
-            .enumerate()
-            .rev()
-            .filter(|(_, post)| !post.deleted() && post.mentions.contains(&me))
-            .collect();
-        found.sort_by_key(|(_, post)| std::cmp::Reverse(post.created_at));
-        let mut mentions: Vec<(Post, bool)> = found
-            .into_iter()
-            .take(limit)
-            .map(|(at, post)| {
-                let root = post.parent.as_deref().unwrap_or(&post.id);
-                let answered = channel.posts[at + 1..].iter().any(|other| {
-                    other.author == me && !other.deleted() && other.parent.as_deref() == Some(root)
-                });
-                (post.clone(), answered)
-            })
-            .collect();
-        // 窓より前の分は DB から読む（縮める前に書いた物なので古くない）。窓の中に本人の答えがあれば、答えたとする。
-        if channel.posts.first() > 0
-            && let Some(db) = self.core.db.as_ref()
-        {
-            let answered_in_window = |post: &Post| {
-                let root = post.parent.as_deref().unwrap_or(&post.id);
-                channel.posts.iter().any(|other| {
-                    other.author == me && !other.deleted() && other.parent.as_deref() == Some(root)
-                })
-            };
-            mentions.extend(
-                db.mentions_of(&channel.id, agent, limit)?
-                    .into_iter()
-                    .filter(|(post, _)| channel.find(&post.id).is_none())
-                    .map(|(post, answered)| {
-                        let answered = answered || answered_in_window(&post);
-                        (post, answered)
-                    }),
-            );
-            mentions.sort_by_key(|(post, _)| std::cmp::Reverse(post.created_at));
-            mentions.truncate(limit);
-        }
-        Ok(mentions)
-    }
-
-    fn agent_read_from(
-        &self,
-        index: usize,
-        kind: &runtime::ReadKind,
-        sources: &PostSources,
-    ) -> ToolResult {
-        // 結果に全文を出した投稿（結果を受けてモデルが次の答えを始めたら、既読を付ける）。
-        let mut shown = Vec::new();
-        let mut show = |channel: &Channel, post: &Post| {
-            if !post.deleted() {
-                shown.push(crate::handover::ShownPost {
-                    channel: channel.id.clone(),
-                    id: post.id.clone(),
-                    body: crate::handover::quoted(&post.text),
-                });
-            }
-            self.core.post_for_agent(channel, post)
-        };
-        // 投稿を読めなかったとき（DB の誤り）の答え。
-        let failed = |error: rusqlite::Error| {
-            ToolResult::error(format!("投稿を読み込めませんでした: {error}"))
-        };
-        match kind {
-            runtime::ReadKind::Agent {
-                name,
-                turns,
-                max_chars,
-            } => match self.visible_agent(index, name) {
-                Ok(peer) => ToolResult::ok(self.peer_report(peer, *turns, *max_chars)),
-                Err(error) => error,
-            },
-            runtime::ReadKind::AgentDiff { .. } => ToolResult::error("変更は別に読みます。"),
-            runtime::ReadKind::Thread { channel, thread } => {
-                let target = match self.joined_channel(index, channel) {
-                    Ok(target) => target,
-                    Err(error) => return error,
-                };
-                let channel = &self.core.channels[target];
-                let (root, posts) = match self.tool_thread(sources.of(target), target, thread) {
-                    Ok(Some(found)) => found,
-                    Ok(None) => {
-                        return ToolResult::error(format!(
-                            "#{} にスレッド {thread} が見つかりません。",
-                            channel.name
-                        ));
-                    }
-                    Err(error) => return failed(error),
-                };
-                let mut text = format!(
-                    "#{} のスレッド {root}（{} 件、古い順）\n",
-                    channel.name,
-                    posts.len()
-                );
-                for post in &posts {
-                    text.push('\n');
-                    text.push_str(&show(channel, post));
-                }
-                ToolResult::ok(text).with_posts(shown)
-            }
-            runtime::ReadKind::Members { channel } => {
-                let target = match self.joined_channel(index, channel) {
-                    Ok(target) => target,
-                    Err(error) => return error,
-                };
-                let channel = &self.core.channels[target];
-                let me = &self.core.agents[index].key;
-                let mut text = format!("#{} のメンバー\n", channel.name);
-                for key in &channel.members {
-                    let Some(member) = self.core.agent_index(key) else {
-                        continue;
-                    };
-                    let agent = &self.core.agents[member];
-                    if agent.archived {
-                        continue;
-                    }
-                    let mut notes: Vec<String> = Vec::new();
-                    if key == me {
-                        notes.push("あなた".to_owned());
-                    }
-                    if *key == channel.master {
-                        notes.push("チャンネルマスター".to_owned());
-                    }
-                    if let Some(persona) = &agent.persona {
-                        notes.push(format!("人格 {persona}"));
-                    }
-                    if let Some(branch) = &agent.branch {
-                        notes.push(format!("ブランチ {branch}"));
-                    }
-                    notes.push(if agent.busy { "作業中" } else { "待機中" }.to_owned());
-                    text.push_str(&format!("- @{}（{}）\n", agent.name, notes.join("、")));
-                }
-                text.push_str(&format!("- @{}（人）\n", self.core.user_name()));
-                ToolResult::ok(text)
-            }
-            runtime::ReadKind::Mentions { limit } => {
-                let key = &self.core.agents[index].key;
-                // 同じスレッドで、このメンションより後に自分が投稿していれば答えたとみなす（`answered`）。
-                let mut found: Vec<(usize, Post, bool)> = Vec::new();
-                for (c, channel) in self.core.channels.iter().enumerate() {
-                    if channel.archived || !channel.members.contains(key) {
-                        continue;
-                    }
-                    match self.tool_mentions(sources.of(c), c, key, *limit) {
-                        Ok(posts) => found.extend(
-                            posts
-                                .into_iter()
-                                .map(|(post, answered)| (c, post, answered)),
-                        ),
-                        Err(error) => return failed(error),
-                    }
-                }
-                if found.is_empty() {
-                    return ToolResult::ok("あなたへのメンションはありません。");
-                }
-                found.sort_by_key(|(_, post, _)| std::cmp::Reverse(post.created_at));
-                found.truncate(*limit);
-                let mut text = format!("あなたへのメンション（{} 件、新しい順）\n", found.len());
-                for (c, post, answered) in found {
-                    let channel = &self.core.channels[c];
-                    let root = post.parent.clone().unwrap_or_else(|| post.id.clone());
-                    text.push_str(&format!(
-                        "\n#{} のスレッド {root}（{}）\n",
-                        channel.name,
-                        if answered {
-                            "投稿済み"
-                        } else {
-                            "まだ投稿していません"
-                        }
-                    ));
-                    text.push_str(&show(channel, &post));
-                }
-                ToolResult::ok(text).with_posts(shown)
-            }
-            runtime::ReadKind::Channel {
-                channel,
-                limit,
-                before,
-            } => {
-                let target = match self.joined_channel(index, channel) {
-                    Ok(target) => target,
-                    Err(error) => return error,
-                };
-                let channel = &self.core.channels[target];
-                // 直下の投稿を新しい順に並べ、`before` があればその投稿（返信ならその根）より前から読む。
-                let db::TopLevelPage { posts: page, more } = match self.tool_top_level(
-                    sources.of(target),
-                    target,
-                    before.as_deref(),
-                    *limit,
-                ) {
-                    Ok(Some(found)) => found,
-                    Ok(None) => {
-                        return ToolResult::error(format!(
-                            "#{} に投稿 {} が見つかりません。",
-                            channel.name,
-                            before.as_deref().unwrap_or_default()
-                        ));
-                    }
-                    Err(error) => return failed(error),
-                };
-                if page.is_empty() {
-                    return ToolResult::ok(format!(
-                        "#{} の直下に、これより前の投稿はありません。",
-                        channel.name
-                    ));
-                }
-                let mut text = format!(
-                    "#{} の直下の投稿（{} 件、新しい順）\n",
-                    channel.name,
-                    page.len()
-                );
-                for (post, replies) in &page {
-                    text.push('\n');
-                    text.push_str(&show(channel, post));
-                    if *replies > 0 {
-                        text.push_str(&format!(
-                            "（スレッドの返信 {replies} 件。read_thread で読めます）\n"
-                        ));
-                    }
-                }
-                if more {
-                    let oldest = &page[page.len() - 1].0.id;
-                    text.push_str(&format!(
-                        "\nさらに前の投稿があります。before に \"{oldest}\" を指定して読めます。\n"
-                    ));
-                }
-                ToolResult::ok(text).with_posts(shown)
-            }
-            runtime::ReadKind::Search {
-                query,
-                channel,
-                limit,
-            } => {
-                let key = &self.core.agents[index].key;
-                let targets: Vec<usize> = match channel {
-                    Some(channel) => match self.joined_channel(index, channel) {
-                        Ok(target) => vec![target],
-                        Err(error) => return error,
-                    },
-                    None => (0..self.core.channels.len())
-                        .filter(|&c| {
-                            !self.core.channels[c].archived
-                                && self.core.channels[c].members.contains(key)
-                        })
-                        .collect(),
-                };
-                // DB から照らすチャンネルと、手元の投稿を照らすチャンネル（保存しないとき・読む前に書けなかった
-                // チャンネル。DB の全文検索は古い中身を見るため）。
-                let (saved, held): (Vec<usize>, Vec<usize>) = targets
-                    .iter()
-                    .partition(|&&c| sources.of(c) == PostSource::Saved);
-                let ids: Vec<String> = saved
-                    .iter()
-                    .map(|&c| self.core.channels[c].id.clone())
-                    .collect();
-                let mut hits: Vec<(String, Post)> = match self.core.db.as_ref() {
-                    Some(db) if !ids.is_empty() => match db.search(query, &ids, None, *limit) {
-                        Ok(hits) => hits
-                            .into_iter()
-                            .map(|hit| (hit.channel, hit.post))
-                            .collect(),
-                        Err(error) => {
-                            return ToolResult::error(format!(
-                                "投稿を検索できませんでした: {error}"
-                            ));
-                        }
-                    },
-                    _ => Vec::new(),
-                };
-                // 手元の投稿は、語をすべて含む物を新しい順（並びの逆）に照らす。
-                let terms: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
-                let mut found: Vec<(String, Post)> = held
-                    .iter()
-                    .flat_map(|&c| {
-                        let channel = &self.core.channels[c];
-                        channel
-                            .posts
-                            .iter()
-                            .filter(|post| !post.deleted())
-                            .map(move |post| (channel.id.clone(), post.clone()))
-                    })
-                    .filter(|(_, post)| {
-                        let text = post.text.to_lowercase();
-                        !terms.is_empty() && terms.iter().all(|term| text.contains(term))
-                    })
-                    .collect();
-                found.reverse();
-                // 手元から照らすチャンネルでも、窓より前は手元に無い。窓より前の分は DB から照らす（縮める前に書いた物
-                // なので古くない）。窓の中の分は、上の手元の答えを使う。
-                let far: Vec<usize> = held
-                    .iter()
-                    .copied()
-                    .filter(|&c| self.core.channels[c].posts.first() > 0)
-                    .collect();
-                if let (Some(db), false) = (self.core.db.as_ref(), far.is_empty()) {
-                    let ids: Vec<String> = far
-                        .iter()
-                        .map(|&c| self.core.channels[c].id.clone())
-                        .collect();
-                    match db.search(query, &ids, None, *limit) {
-                        Ok(older) => found.extend(
-                            older
-                                .into_iter()
-                                .filter(|hit| {
-                                    self.core.channel_index(&hit.channel).is_some_and(|c| {
-                                        self.core.channels[c].find(&hit.post.id).is_none()
-                                    })
-                                })
-                                .map(|hit| (hit.channel, hit.post)),
-                        ),
-                        Err(error) => {
-                            return ToolResult::error(format!(
-                                "投稿を検索できませんでした: {error}"
-                            ));
-                        }
-                    }
-                }
-                // DB の答えと混ぜるときは、DB の並べ方に合わせる。部分一致なら作った時刻の新しい順（同じなら並びの逆）に
-                // 混ぜる。全文検索の順位は手元の投稿には付けられないので、手元で照らした分は DB の答えの後ろに新しい順で
-                // 置く（違いが残るのは、書けなかったチャンネルがあるときの並びだけ）。保存しないときは手元の分だけ。
-                let mixed = !hits.is_empty() && !found.is_empty();
-                hits.extend(found);
-                if mixed && !db::search_by_rank(query) {
-                    hits.sort_by_key(|(_, post)| std::cmp::Reverse(post.created_at));
-                }
-                hits.truncate(*limit);
-                if hits.is_empty() {
-                    return ToolResult::ok(format!("「{query}」を含む投稿はありません。"));
-                }
-                let mut text = format!("「{query}」を含む投稿（{} 件）\n", hits.len());
-                for (channel, post) in hits {
-                    // 探したのは手元に開いているチャンネルだけなので、いつも見つかる。
-                    let Some(at) = self.core.channel_index(&channel) else {
-                        continue;
-                    };
-                    let channel = &self.core.channels[at];
-                    let thread = post.parent.clone().unwrap_or_else(|| post.id.clone());
-                    text.push_str(&format!("\n#{} スレッド {thread}\n", channel.name));
-                    text.push_str(&show(channel, &post));
-                }
-                ToolResult::ok(text).with_posts(shown)
-            }
-        }
+        self.core
+            .agent_read_from(index, kind, &self.core.post_sources(HashSet::new()))
     }
 
     /// エージェントの作業フォルダが、そのエージェントのチャンネルの本体のリポジトリに作った、専用の worktree のままか
@@ -3609,89 +2728,6 @@ impl TanacodeApp {
     fn set_master_hears_all(&mut self, channel: usize, on: bool) {
         self.core.channels[channel].master_hears_all = on;
         self.save_channel(channel);
-    }
-
-    /// メンバーの確認への答えの依頼を、そのチャンネルのマスターに新しい依頼として届けます。マスターが作業中なら
-    /// 届けずに `Busy` を返します（並べない。`master_ask::MasterLine::deliver` の前提）。
-    fn deliver_master_ask(
-        &mut self,
-        index: usize,
-        desk: &crate::master_ask::MasterDesk,
-        id: &str,
-        prompt: String,
-        now: f64,
-    ) -> Result<(), crate::master_ask::Unavailable> {
-        use crate::master_ask::Unavailable;
-        let member = &self.core.agents[index];
-        let master = self
-            .core
-            .channels
-            .iter()
-            .find(|channel| channel.id == member.channel)
-            .and_then(|channel| {
-                self.core
-                    .agents
-                    .iter()
-                    .position(|agent| agent.key == channel.master && !agent.archived)
-            })
-            .filter(|&master| master != index)
-            // 届ける前に（中止・アーカイブで）片付けられた確認は、届けない。
-            .filter(|_| desk.is_waiting(id))
-            .ok_or(Unavailable::NoMaster)?;
-        // 聞く側が待っている受付が、今のマスターの受付でなければ（マスターが交代したか、作り直された）届けない。
-        if !self.core.agents[master].desk.same_as(desk) {
-            return Err(Unavailable::Replaced);
-        }
-        if self.core.agents[master].busy {
-            return Err(Unavailable::Busy);
-        }
-        // 受け箱を止めている間（アップデートの区切り・利用枠の再開などを待つ間）は、手の空いたマスターにも届けない（受け箱に
-        // 積むと、人に回したあとで古い確認が届く）。人に回して、カードで答えてもらう。
-        if self.inbox_held(master) {
-            return Err(Unavailable::Stopped);
-        }
-        // 会話を読めないマスターにも届けない（受け箱に残すと、人に回したあとで古い確認が届く）。
-        if self.core.unread_stall(master, now).is_some() {
-            return Err(Unavailable::Stopped);
-        }
-        let header = self
-            .core
-            .l
-            .t("master_ask_header")
-            .replace("{member}", &self.core.agents[index].name);
-        let delivery = Delivery {
-            parts: Default::default(),
-            header,
-            text: prompt.clone(),
-            prompt,
-            channel: String::new(),
-            post: String::new(),
-            images: Vec::new(),
-            after_update: false,
-            grant: None,
-            skill: None,
-            typed_shown: false,
-            mcp_prompt: None,
-            mcp_resources: Vec::new(),
-            read_posts: Vec::new(),
-            quotes: Vec::new(),
-            reason: DeliveryReason::Mention,
-        };
-        // 確認は、受け箱で待つメンションの無い投稿より先に今始める（手が空いているのは確かめてある）。
-        // 答えを待つ間だけ意味があるので、渡らなくても控えない（始めずに積んだときに、ほかの依頼へ印を残さない）。
-        self.core.agents[master].passing = true;
-        self.core.agents[master].answering_member = true;
-        self.start_now(master, delivery, now);
-        self.core.agents[master].passing = false;
-        self.core.agents[master].answering_member = false;
-        // 始められなかった（接続が無いなど）なら、マスターは止まっている。
-        if self.core.agents[master].busy {
-            // 聞く側が結果を受け取る前にターンが終わっても、渡した確認として片付けられるようにする。
-            desk.mark_delivered(id);
-            Ok(())
-        } else {
-            Err(Unavailable::Stopped)
-        }
     }
 
     /// エージェント `agent` をチャンネル `channel` のマスターにできるか。交代の操作を出さないとき（もうマスター・
@@ -4193,156 +3229,6 @@ impl TanacodeApp {
         }
     }
 
-    /// 同じチャンネルにいるエージェントを名前で探します（アーカイブしたものも含めます）。
-    fn visible_agent(&self, index: usize, name: &str) -> Result<usize, ToolResult> {
-        let me = &self.core.agents[index].key;
-        let mut visible: Vec<usize> = Vec::new();
-        for channel in &self.core.channels {
-            if channel.archived || !channel.members.contains(me) {
-                continue;
-            }
-            for key in &channel.members {
-                if let Some(other) = self.core.agent_index(key)
-                    && other != index
-                    && !visible.contains(&other)
-                {
-                    visible.push(other);
-                }
-            }
-        }
-        if let Some(&found) = visible
-            .iter()
-            .find(|&&other| self.core.agents[other].name == name)
-        {
-            return Ok(found);
-        }
-        if self.core.agents[index].name == name {
-            return Err(ToolResult::error("自分自身の会話は読めません。"));
-        }
-        let names: Vec<String> = visible
-            .iter()
-            .map(|&other| format!("@{}", self.core.agents[other].name))
-            .collect();
-        Err(ToolResult::error(format!(
-            "@{name} は同じチャンネルにいません。読めるエージェント: {}",
-            if names.is_empty() {
-                "なし".to_owned()
-            } else {
-                names.join(", ")
-            }
-        )))
-    }
-
-    /// エージェントの様子と、最近の会話（`read_agent`）。
-    fn peer_report(&self, peer: usize, turns: usize, max_chars: usize) -> String {
-        let agent = &self.core.agents[peer];
-        let state = if agent.archived {
-            "アーカイブ済み"
-        } else if agent.pending_permission.is_some() {
-            "許可の確認を待っている"
-        } else if agent.waits_for_answer() {
-            "ユーザーの回答を待っている"
-        } else if agent.busy {
-            "作業中"
-        } else {
-            "待機中"
-        };
-        let mut text = format!(
-            "@{}（{state}）
-",
-            agent.name
-        );
-        if let Some(folder) = &agent.workspace {
-            text.push_str(&format!(
-                "フォルダ: {}
-",
-                folder.display()
-            ));
-        }
-        if let Some(branch) = &agent.branch {
-            text.push_str(&format!(
-                "ブランチ: {branch}
-"
-            ));
-        }
-        let mut list: Vec<crate::peers::Turn> = Vec::new();
-        for (at, item) in agent.items.iter().enumerate() {
-            match item {
-                ChatItem::User(request) => list.push(crate::peers::Turn {
-                    from: "ユーザー".to_owned(),
-                    request: self.asked_text(&agent.items, at, request),
-                    ..Default::default()
-                }),
-                ChatItem::Mention { header, text, .. } => list.push(crate::peers::Turn {
-                    from: header.clone(),
-                    request: self.asked_text(&agent.items, at, text),
-                    ..Default::default()
-                }),
-                ChatItem::Assistant { text, .. } => {
-                    if let Some(turn) = list.last_mut() {
-                        turn.responses.push(text.clone());
-                    }
-                }
-                ChatItem::Tools(rows) => {
-                    if let Some(turn) = list.last_mut() {
-                        turn.tools += rows.len();
-                    }
-                }
-                ChatItem::Notice { .. }
-                | ChatItem::Thinking(_)
-                | ChatItem::Aside(_)
-                | ChatItem::SentFiles(_)
-                | ChatItem::AttachedFiles(_) => {}
-            }
-        }
-        let skipped = list.len().saturating_sub(turns);
-        if list.is_empty() {
-            text.push_str(
-                "
-まだ会話はありません。
-",
-            );
-        } else {
-            text.push_str(&format!(
-                "
-最近の依頼 {} 件（全部で {} 件）
-",
-                list.len() - skipped,
-                list.len()
-            ));
-            text.push_str(&crate::peers::render_turns(&list[skipped..], max_chars));
-        }
-        crate::peers::cap(text)
-    }
-
-    fn joined_channel(&self, index: usize, channel: &str) -> Result<usize, ToolResult> {
-        let key = &self.core.agents[index].key;
-        let joined: Vec<usize> = (0..self.core.channels.len())
-            .filter(|&c| {
-                !self.core.channels[c].archived && self.core.channels[c].members.contains(key)
-            })
-            .collect();
-        if let Some(target) = joined
-            .iter()
-            .copied()
-            .find(|&c| self.core.channels[c].name == channel)
-        {
-            return Ok(target);
-        }
-        let names: Vec<String> = joined
-            .iter()
-            .map(|&c| format!("#{}", self.core.channels[c].name))
-            .collect();
-        let names = if names.is_empty() {
-            "なし".to_owned()
-        } else {
-            names.join(", ")
-        };
-        Err(ToolResult::error(format!(
-            "#{channel} に参加していません。参加しているチャンネル: {names}"
-        )))
-    }
-
     /// 自作のスタンプを追加します。追加できなければ、理由を知らせたうえで同じ文を返します。
     fn add_stamp(&mut self, draft: &StampDraft) -> Result<(), String> {
         let Some(image) = draft.image.clone() else {
@@ -4506,17 +3392,6 @@ impl TanacodeApp {
         self.on_core(|core| core.deliver(index, delivery, &shown))
     }
 
-    fn deliver_unless(
-        &mut self,
-        index: usize,
-        delivery: Delivery,
-        now: f64,
-        held: bool,
-    ) -> Option<String> {
-        let shown = self.shown_at(now);
-        self.on_core(|core| core.deliver_unless(index, delivery, &shown, held))
-    }
-
     fn viewing_place(&self, index: usize, root: Option<&str>) -> bool {
         self.core
             .viewing_place(index, root, self.viewed_place().as_ref())
@@ -4524,16 +3399,6 @@ impl TanacodeApp {
 
     fn os_notify(&mut self, subtitle: String, body: String, target: NoticeTarget) {
         self.on_core(|core| core.os_notify(subtitle, body, target));
-    }
-
-    fn start_now(&mut self, index: usize, delivery: Delivery, now: f64) {
-        let shown = self.shown_at(now);
-        self.on_core(|core| core.start_now(index, delivery, &shown));
-    }
-
-    fn start_from_inbox(&mut self, index: usize, now: f64) {
-        let shown = self.shown_at(now);
-        self.on_core(|core| core.start_from_inbox(index, &shown));
     }
 
     fn start_idle_inboxes(&mut self, now: f64) {
@@ -4557,10 +3422,6 @@ impl TanacodeApp {
         self.on_core(|core| core.publish_with_images(index, author, post, &shown))
     }
 
-    fn inbox_held(&mut self, index: usize) -> bool {
-        self.on_core(|core| core.inbox_held(index))
-    }
-
     fn read_retry_in(&mut self, now: f64) -> Option<Duration> {
         self.on_core(|core| core.read_retry_in(now))
     }
@@ -4581,17 +3442,113 @@ impl TanacodeApp {
         self.on_core(|core| core.notify_lost(key, names));
     }
 
-    fn mark_end(
-        &mut self,
-        index: usize,
-        at: &(String, String),
-        end: channel::WorkEnd,
-    ) -> Option<usize> {
-        self.on_core(|core| core.mark_end(index, at, end))
+    fn deliver_answers(&mut self, now: f64) {
+        let shown = self.shown_at(now);
+        self.on_core(|core| core.deliver_answers(&shown));
     }
 
-    fn settle_unsure(&mut self, index: usize) {
-        self.on_core(|core| core.settle_unsure(index));
+    fn drop_waiting_skills(&mut self, index: usize) {
+        self.on_core(|core| core.drop_waiting_skills(index));
+    }
+
+    fn open_request(
+        &mut self,
+        index: usize,
+        request: &mut Request,
+        quotes: Vec<crate::handover::Quoted>,
+    ) {
+        self.on_core(|core| core.open_request(index, request, quotes));
+    }
+
+    /// 削除した投稿の編集をやめ、入力欄の引用から引用した所を落とします。
+    fn forget_deleted_post(&mut self, post: &str) {
+        if self.editing_post.as_deref() == Some(post) {
+            self.editing_post = None;
+        }
+        for quote in self.quotes.values_mut() {
+            crate::part::drop_gone(&quote.post, &mut quote.part, |source| source == post);
+        }
+    }
+
+    fn sync_browser_asks(&mut self) {
+        let shown = self.shown_now();
+        let asking = self.on_core(|core| core.sync_browser_asks(&shown));
+        // 右の枠は、選んでいるセッションのもの。
+        if !asking.is_empty() && asking.contains(&self.current()) {
+            self.tab = WorkbenchTab::Browser;
+        }
+    }
+
+    fn try_forget_remote_session(&mut self, index: usize) -> Result<(), String> {
+        let result = self.core.try_forget_remote_session(index);
+        self.settle(result)
+    }
+
+    fn react(
+        &mut self,
+        index: usize,
+        post: &str,
+        name: &str,
+        by: Member,
+        on: bool,
+        now: f64,
+    ) -> Result<bool, String> {
+        let shown = self.shown_at(now);
+        self.on_core(|core| core.react(index, post, name, by, on, &shown))
+    }
+
+    fn delete_post(
+        &mut self,
+        index: usize,
+        post: &str,
+        by: &Member,
+    ) -> Result<Result<(), String>, PostChangeError> {
+        self.on_core(|core| core.delete_post(index, post, by))
+    }
+
+    fn sync_mcp_waits(&mut self, now: f64) {
+        let shown = self.shown_at(now);
+        self.on_core(|core| core.sync_mcp_waits(&shown));
+    }
+
+    fn adopt_waiting_remote(&mut self, now: f64) {
+        let shown = self.shown_at(now);
+        self.on_core(|core| core.adopt_waiting_remote(&shown));
+    }
+
+    fn report_back(&mut self, index: usize, now: f64) {
+        let shown = self.shown_at(now);
+        self.on_core(|core| core.report_back(index, &shown));
+    }
+
+    fn save_outside_files(&mut self, index: usize) {
+        self.on_core(|core| core.save_outside_files(index));
+    }
+
+    fn forget_remote_session(&mut self, index: usize) {
+        self.on_core(|core| core.forget_remote_session(index));
+    }
+
+    fn forget_translation(&mut self, text: &str) {
+        self.on_core(|core| core.forget_translation(text));
+    }
+
+    fn update_resume_pending(&mut self, index: usize) -> bool {
+        self.on_core(|core| core.update_resume_pending(index))
+    }
+
+    fn answer_card(&mut self, index: usize, post: &str, reply: CardReply) {
+        if self.on_core(|core| core.answer_card(index, post, reply)) {
+            self.card_forms.borrow_mut().remove(post);
+        }
+    }
+
+    fn resend_unsure(&mut self, index: usize, id: &str) {
+        self.on_core(|core| core.resend_unsure(index, id));
+    }
+
+    fn release_typed(&mut self, index: usize) {
+        self.on_core(|core| core.release_typed(index));
     }
 
     fn start_run(
@@ -4612,12 +3569,15 @@ impl TanacodeApp {
         for effect in self.core.take_effects() {
             match effect {
                 Effect::Failure(Failure { key, detail }) => self.notify_failure(key, detail),
+                Effect::Error(text) => self.notify_error(text),
                 Effect::Warning(text) => self.notify_warning(text),
                 Effect::OsNotice {
                     subtitle,
                     body,
                     target,
                 } => self.show_os_notice(subtitle, body, target),
+                Effect::PostDeleted(post) => self.forget_deleted_post(&post),
+                Effect::TranslationForgotten(text) => self.translations.get_mut().forget(&text),
                 Effect::ScheduleChanged(ScheduleChange::None) => {}
                 Effect::ScheduleChanged(ScheduleChange::All) => self.schedule_texts.clear(),
                 Effect::ScheduleChanged(ScheduleChange::Ids(ids)) => {
@@ -4647,16 +3607,6 @@ impl TanacodeApp {
         change: impl FnOnce(&mut Post) -> (R, bool),
     ) -> Result<Option<R>, PostChangeError> {
         self.on_core(|core| core.change_post(channel, id, change))
-    }
-
-    fn flush_posts(&mut self, targets: &[usize]) -> HashSet<usize> {
-        self.on_core(|core| core.flush_posts(targets))
-    }
-
-    fn mark_posts_read(&mut self, index: usize, read: &runtime::PostsRead) {
-        let key = self.core.agents[index].key.clone();
-        self.core.mark_posts_read(&key, read);
-        self.show_effects();
     }
 
     fn retry_marks(&mut self) {
@@ -5712,14 +4662,14 @@ impl TanacodeApp {
         self.release_language_servers(index);
         // 利用枠からの再開は取り消す（何日もあとに戻したときに、すぐ送られないように）。
         // エージェントが自分で入れた起こしは、前からの動きのまま残す（裏のコマンドの知らせも同じく残し、戻したら届く）。
-        self.cancel_usage_resumes(index);
+        self.core.cancel_agent_resumes(index);
         // monitor は止める（Claude Code でもセッションが終わると止まる。止まったことでは起こさない）。まだ届けていない
         // 行の知らせは予約に残し、戻したら届ける。プラグインの monitor は、戻したあとの次の依頼で始め直す。裏のコマンドは
         // 前からの動きのまま動かし続け、終わった知らせは戻したときに届く。
         self.core.background.stop_monitors(&key);
         // アップデートのあとに続ける予約も外す（送られないまま残ると、受け箱を止め続ける）。
         let key = self.core.agents[index].key.clone();
-        self.drop_update_resume(&key);
+        self.core.drop_update_resume(&key);
         // 途中で止まった作業を「続ける」予約と、その帯も外す（何日もあとに戻したときに、すぐ送られないように）。
         for message in self.core.scheduled.list(Some(&key)) {
             if message.by == By::Resume {
@@ -6639,36 +5589,6 @@ impl TanacodeApp {
         }
     }
 
-    /// Remote Control でつないだセッションの ID を、エージェントごとに保存します（アプリを起こし直しても付け直す）。
-    /// `None` なら消す。
-    fn save_remote_session(&mut self, index: usize, id: Option<&str>) {
-        let _ = self.try_save_remote_session(index, id);
-    }
-
-    fn try_save_remote_session(&mut self, index: usize, id: Option<&str>) -> Result<(), String> {
-        // エージェントの行がまだ無ければ先に書く（ID の列はエージェントの行に持つ）。
-        if id.is_some() {
-            self.save_agent(index);
-        }
-        let key = self.core.agents[index].key.clone();
-        if let Some(db) = self.core.db.as_mut()
-            && let Err(error) = db.save_remote_session(&key, id)
-        {
-            return Err(self.report_failure("save_failed", error));
-        }
-        Ok(())
-    }
-
-    /// 保存した Remote Control のセッションの ID を消します（置き場と DB。次は新しいセッションへつなぐ）。
-    fn forget_remote_session(&mut self, index: usize) {
-        let _ = self.try_forget_remote_session(index);
-    }
-
-    fn try_forget_remote_session(&mut self, index: usize) -> Result<(), String> {
-        self.core.agents[index].live.restore_remote_session(None);
-        self.try_save_remote_session(index, None)
-    }
-
     /// Remote Control のセッションが、ほかから終えられた。保存した ID を消し、Claude アプリでアーカイブされたと
     /// 分かればこちらもアーカイブし（決め: アーカイブは両側でそろえる）、分からなければオフラインにします。
     fn remote_ended(&mut self, index: usize, end: crate::provider::RemoteEnd) {
@@ -6684,7 +5604,7 @@ impl TanacodeApp {
         if end == crate::provider::RemoteEnd::Archived && archivable {
             self.archive_agent_with_undo(index, ArchiveCause::RemoteArchived);
             if self.core.agents[index].archived {
-                self.push_remote_note(index, "remote_archived_agent");
+                self.core.push_remote_note(index, "remote_archived_agent");
                 return;
             }
         }
@@ -6696,74 +5616,13 @@ impl TanacodeApp {
         );
         // オフラインにしたら、MCP のサーバーも止める（CLI と同じく、次の依頼でまたつなぐ）。
         self.core.agents[index].stop_mcp();
-        self.push_remote_note(index, "remote_ended_offline");
+        self.core.push_remote_note(index, "remote_ended_offline");
         let text = self
             .core
             .l
             .t("remote_ended_offline_toast")
             .replace("{name}", &self.core.agents[index].name);
         self.toasts.info(text);
-    }
-
-    /// 引き取りを待っているスマホ・claude.ai からの依頼（置き場の読み手に尋ねる。写しは持たない）を、この会話の依頼
-    /// として引き取ります（CLI はもうそのターンを始めている）。始めたら真。
-    /// 作業中は引き取らない（作業が終わったとき、報告・受け箱より先に引き取る）。人の答えを待っている・止めずに
-    /// アップデートの区切りを待っているときも、ふつうの依頼と同じく引き取る。断るのはアーカイブしたエージェントだけ
-    /// （読み手が来たことと答えを補足の行で知らせ、そのターンのツールは理由の結果で断る）。
-    /// 始められないとき（worktree の用意の途中など）は、そのまま待たせ、次の出来事の処理でもう一度試す。
-    fn adopt_remote_request(&mut self, index: usize, now: f64) -> bool {
-        let agent = &self.core.agents[index];
-        if agent.busy {
-            return false;
-        }
-        let Some(prompt) = agent.live.waiting_remote() else {
-            return false;
-        };
-        if agent.archived {
-            agent
-                .live
-                .decline_remote(crate::provider::Refusal::Archived);
-            return false;
-        }
-        // 補足の行は「来ました」だけにし、依頼の文は人の発言の吹き出しに 1 回だけ出す。文が届いていなければ、
-        // 文言の鍵の印だけを置く（画面の文言を会話の記録に入れない。出すときに今の言葉で引く）。
-        let (item, title) = if prompt.trim().is_empty() {
-            (remote_note("remote_request_unknown"), String::new())
-        } else {
-            self.core.agents[index]
-                .items
-                .push(remote_note("remote_prompt"));
-            (ChatItem::User(prompt.clone()), prompt.clone())
-        };
-        let shown_aside = !title.is_empty();
-        match self.start_run(
-            index,
-            item,
-            Request::Remote(prompt),
-            &title,
-            Task::User(UserText::own(&title)),
-            now,
-        ) {
-            Ok(()) => true,
-            Err(_) => {
-                if shown_aside {
-                    self.core.agents[index].items.pop();
-                }
-                false
-            }
-        }
-    }
-
-    /// 手が空いているエージェントの、引き取りを待っているスマホ・claude.ai からの依頼を引き取ります。
-    fn adopt_waiting_remote(&mut self, now: f64) {
-        for index in 0..self.core.agents.len() {
-            self.adopt_remote_request(index, now);
-        }
-    }
-
-    /// 会話に Remote Control の補足の行を足します（見出しは文言の鍵）。
-    fn push_remote_note(&mut self, index: usize, key: &'static str) {
-        self.core.agents[index].items.push(remote_note(key));
     }
 
     /// 投稿の行で選んだ操作（スレッドを開く以外）を行います。
@@ -7519,100 +6378,6 @@ impl TanacodeApp {
         Ok(Some(edited))
     }
 
-    /// 投稿を消します。人が消すときも、エージェントが自分の投稿を消すときも、どの古さの投稿でも、ここを通ります。引用した側の
-    /// 場所と指紋・訳・「後で見る」の印も、一緒に片付けます。消せないわけ（無い・書き手でない）は、中の `Err` で返します。
-    fn delete_post(
-        &mut self,
-        index: usize,
-        post: &str,
-        by: &Member,
-    ) -> Result<Result<(), String>, PostChangeError> {
-        let now = store::now_secs();
-        let changed = self.change_post(index, post, |post| {
-            let deleted = channel::delete_post(post, by, now);
-            let done = deleted.is_ok();
-            // 答えを待っていた MCP の起動のカード（頼んだエージェントと、設定の指紋）。
-            let launch = post
-                .card
-                .as_ref()
-                .filter(|card| card.waiting())
-                .and_then(|card| match &card.kind {
-                    crate::card::CardKind::Permission {
-                        detail:
-                            PermissionDetail::McpServer {
-                                fingerprint: Some(fingerprint),
-                                ..
-                            },
-                        ..
-                    } => Some((card.agent.clone(), fingerprint.clone())),
-                    _ => None,
-                });
-            (deleted.map(|()| (post.text.clone(), launch)), done)
-        })?;
-        let text = match changed {
-            Some(Ok((text, launch))) => {
-                // 答える所が無くなったので、待つのをやめて、次の依頼でまた聞く。
-                if let Some((agent, fingerprint)) = launch
-                    && let Some(agent) = self.core.agent_index(&agent)
-                {
-                    self.core.agents[agent].mcp.withdraw_card(&fingerprint);
-                }
-                text
-            }
-            Some(Err(error)) => return Ok(Err(error)),
-            None => return Ok(Err(format!("投稿 {post} が見つかりません。"))),
-        };
-        if *by == Member::User {
-            self.core.works.log.deleted(post);
-        }
-        if self.editing_post.as_deref() == Some(post) {
-            self.editing_post = None;
-        }
-        self.core.channels[index].updated_at = now;
-        // 保存した物からは、消したことを書くときに DB の側が落とす（`db` の `forget_quoted_parts`）。
-        self.forget_quoted_parts(post);
-        self.save_channel(index);
-        self.forget_translation(&text);
-        self.on_core(|core| core.forget_saved_post(post));
-        Ok(Ok(()))
-    }
-
-    /// 消した投稿 `post` を引用した手元の物（投稿・入力欄・受け箱・渡らなかった依頼の控え）から、引用した所の場所と指紋を
-    /// 落とします。走っている依頼が持つ分は、戻ってきたときに落とします（`settle_quotes`）。
-    fn forget_quoted_parts(&mut self, post: &str) {
-        let gone = |source: &str| source == post;
-        for channel in &mut self.core.channels {
-            channel.forget_quoted_parts(post);
-        }
-        for quote in self.quotes.values_mut() {
-            crate::part::drop_gone(&quote.post, &mut quote.part, gone);
-        }
-        for agent in &mut self.core.agents {
-            let handing = agent
-                .handing
-                .iter_mut()
-                .map(|handing| &mut handing.delivery);
-            let waiting = handing
-                .chain(&mut agent.unsure)
-                .chain(&mut agent.inbox)
-                .map(|delivery| &mut delivery.quotes);
-            let kept = agent.undelivered.iter_mut().map(|item| &mut item.quotes);
-            for quote in waiting.chain(kept).flatten() {
-                crate::part::drop_gone(&quote.post, &mut quote.part, gone);
-            }
-        }
-    }
-
-    /// しばらく手元に無かった依頼の引用 `quotes` を受け取るとき、その間に元の投稿が消えていれば、場所と指紋を落とします。
-    fn settle_quotes<'a>(&self, quotes: impl IntoIterator<Item = &'a mut crate::handover::Quoted>) {
-        // 1 対 1 の会話の行は、会話から無くならない（行を消す操作が無い）。
-        for quote in quotes.into_iter().filter(|quote| !quote.direct) {
-            crate::part::drop_gone(&quote.post, &mut quote.part, |post| {
-                self.core.post_gone(post)
-            });
-        }
-    }
-
     /// チャンネルの、前の版のプランモードの答えを待っていた計画のカードを閉じた記録にし（`Card::close_past_plan`）、
     /// 閉じたら保存します。カードを出したエージェントには、次の依頼に 1 回だけ、プランモードが無くなったことを添えます。
     fn close_past_plans(&mut self, index: usize) {
@@ -7907,44 +6672,13 @@ impl TanacodeApp {
         }
     }
 
-    /// エージェントの投稿を読む依頼が読むチャンネル（の位置）。投稿を読まない依頼なら空。
-    fn read_targets(&self, index: usize, kind: &runtime::ReadKind) -> Vec<usize> {
-        let joined = || -> Vec<usize> {
-            let key = &self.core.agents[index].key;
-            (0..self.core.channels.len())
-                .filter(|&c| {
-                    !self.core.channels[c].archived && self.core.channels[c].members.contains(key)
-                })
-                .collect()
-        };
-        match kind {
-            runtime::ReadKind::Channel { channel, .. }
-            | runtime::ReadKind::Thread { channel, .. }
-            | runtime::ReadKind::Search {
-                channel: Some(channel),
-                ..
-            } => self
-                .joined_channel(index, channel)
-                .ok()
-                .into_iter()
-                .collect(),
-            runtime::ReadKind::Mentions { .. }
-            | runtime::ReadKind::Search { channel: None, .. } => joined(),
-            _ => Vec::new(),
-        }
-    }
-
     fn save_all(&mut self) {
         // 閉じる・アップデートの前に、まだ当てていない出来事を 1 度読み直して当てる（それでも読めなければ残せない。
         // 読めない DB には書けないため）。
-        let visible = match self.view() {
-            View::Agent(index) => Some(index),
-            View::Channel(_) | View::Inbox | View::Threads | View::Drafts => None,
-        };
         let now = self.screen_now();
         for index in 0..self.core.agents.len() {
             if !self.core.agents[index].unapplied.is_empty() {
-                self.apply_agent_events(index, now, visible, true);
+                self.apply_agent_events(index, now, true);
             }
         }
         for index in 0..self.core.agents.len() {
@@ -9560,7 +8294,7 @@ impl TanacodeApp {
                 .any(|post| post.card.as_ref().is_some_and(|card| card.waiting())),
             Waiting::Elicitation { agent: key, id } => agent(key)
                 .and_then(|agent| agent.pending_elicitation.as_ref())
-                .is_some_and(|pending| phone_asks::elicitation_id(pending) == *id),
+                .is_some_and(|pending| elicitation_id(pending) == *id),
             Waiting::Browser { agent: key, id } => {
                 agent(key).is_some_and(|agent| agent.browser_ask == Some(*id))
             }
@@ -9581,39 +8315,6 @@ impl TanacodeApp {
             return;
         }
         self.core.send_push(notice);
-    }
-
-    /// エージェントが内蔵ブラウザで人に頼んでいる操作を、一覧の印に写します。新しく頼まれたら、
-    /// 見ている会話ならブラウザのタブを開き、チャンネルの作業ならスレッドに投稿して知らせます。
-    fn sync_browser_asks(&mut self) {
-        for index in 0..self.core.agents.len() {
-            let ask = self.core.browsers.ask(&self.core.agents[index].key);
-            let id = ask.as_ref().map(|ask| ask.id);
-            if self.core.agents[index].browser_ask == id {
-                continue;
-            }
-            self.core.agents[index].browser_ask = id;
-            self.core.agents[index].browser_post = None;
-            if let Some(ask) = ask {
-                // 右の枠は、選んでいるセッションのもの。
-                if self.current() == index {
-                    self.tab = WorkbenchTab::Browser;
-                }
-                let body = format!(
-                    "{}: {}",
-                    self.core.l.t("browser_ask_notice"),
-                    truncate_chars(first_line(&ask.message), 200)
-                );
-                let origin = self.core.agents[index].origin_post.clone();
-                let waits = Waiting::Browser {
-                    agent: self.core.agents[index].key.clone(),
-                    id: ask.id,
-                };
-                if let Some((card, _)) = self.post_card(index, origin, &body, Asked::Open(waits)) {
-                    self.core.agents[index].browser_post = Some((ask.id, card));
-                }
-            }
-        }
     }
 
     /// ユーザーがいま見ているチャンネルと、開いているスレッド。ほかのアプリを使っている間と、チャンネル以外を
@@ -9653,405 +8354,6 @@ impl TanacodeApp {
             !(about_post && place.is_some_and(|at| self.viewing_place(at, notice.root.as_deref())))
         });
         self.core.notices = notices;
-    }
-
-    /// エージェントが指した引用を付けられるか。付けられなければ、わけと直し方を返します（引用を落として投稿すると、
-    /// エージェントは付いたと思い続けるので、断る）。`parent` は投稿するスレッドの根です。
-    fn check_agent_quote(
-        &self,
-        index: usize,
-        quote: &PostQuote,
-        parent: Option<&str>,
-    ) -> Result<(), String> {
-        let channel = &self.core.channels[index];
-        let (name, id) = (&channel.name, &quote.post);
-        let Some(post) = channel.find_any(id) else {
-            return Err(format!("#{name} に、引用する投稿 {id} が見つかりません。"));
-        };
-        if post.deleted() {
-            return Err(format!("引用する投稿 {id} は削除されています。"));
-        }
-        if channel.can_quote(quote, parent) {
-            return Ok(());
-        }
-        let place = match &post.parent {
-            Some(root) => format!(
-                "スレッド {root} の返信です。引用する場合は、thread に {root} を指定してください。"
-            ),
-            None => format!(
-                "チャンネル直下の投稿です。引用する場合は、thread を省略するか、thread に {id} を指定してください。"
-            ),
-        };
-        Err(format!(
-            "引用できるのは、投稿するのと同じ場所の投稿だけです。{id} は{place}"
-        ))
-    }
-
-    /// エージェントからの投稿の依頼を受けます。参加しているチャンネルにだけ投稿できます。
-    fn agent_post(
-        &mut self,
-        index: usize,
-        channel: &str,
-        thread: Option<String>,
-        text: String,
-        images: Vec<crate::attachment::Image>,
-        now: f64,
-    ) -> ToolResult {
-        self.agent_post_quoting(index, channel, (thread, None), text, images, now)
-    }
-
-    /// 投稿（`thread` があればそのスレッドへの返信）に、引用（投稿の ID）を付けます。
-    fn agent_post_quoting(
-        &mut self,
-        index: usize,
-        channel: &str,
-        (thread, quote): (Option<String>, Option<String>),
-        text: String,
-        attached: impl Into<AgentAttached>,
-        now: f64,
-    ) -> ToolResult {
-        let AgentAttached { images, files } = attached.into();
-        let key = self.core.agents[index].key.clone();
-        let target = match self.joined_channel(index, channel) {
-            Ok(target) => target,
-            Err(error) => return error,
-        };
-        let parent = match thread {
-            Some(id) => match self.core.channels[target].root_of(&id) {
-                Some(root) => Some(root),
-                None => {
-                    return ToolResult::error(format!(
-                        "#{channel} にスレッド {id} が見つかりません。"
-                    ));
-                }
-            },
-            None => None,
-        };
-        // エージェントからの引用は、全体だけ。
-        let quote = quote.map(PostQuote::whole);
-        if let Some(quote) = &quote
-            && let Err(reason) = self.check_agent_quote(target, quote, parent.as_deref())
-        {
-            return ToolResult::error(format!("{reason}投稿はしていません。"));
-        }
-        let (wanted, linked) = (images.len(), files.len());
-        let (id, mentions) = self.publish_with_images(
-            target,
-            Member::Agent(key),
-            NewPost {
-                // エージェントの投稿。
-                parts: UserText::Unknown,
-                text,
-                parent: parent.clone(),
-                images: PostImages::New(images),
-                files,
-                quote,
-            },
-            now,
-        );
-        let attached = self.core.channels[target]
-            .find(&id)
-            .map_or(0, |post| post.images.len());
-        let channel_id = self.core.channels[target].id.clone();
-        let agent = &mut self.core.agents[index];
-        if agent
-            .waiting_post
-            .as_ref()
-            .is_some_and(|(waiting, _)| *waiting == channel_id)
-        {
-            agent.waiting_post = None;
-        }
-        let place = match &parent {
-            Some(root) => format!("#{channel} のスレッド {root}"),
-            None => format!("#{channel}"),
-        };
-        let delivered: Vec<String> = mentions
-            .iter()
-            .map(|member| self.core.member_name(member))
-            .collect();
-        let delivered = if delivered.is_empty() {
-            "なし（メンションがないためメモとして残りました）".to_owned()
-        } else {
-            delivered.join(", ")
-        };
-        let images = match (wanted, attached) {
-            (0, _) => String::new(),
-            (wanted, attached) if attached == wanted => {
-                format!("。画像 {attached} 枚を添付しました")
-            }
-            (wanted, attached) => {
-                format!("。画像は {wanted} 枚のうち {attached} 枚しか添付できませんでした")
-            }
-        };
-        let files = if linked == 0 {
-            String::new()
-        } else {
-            format!("。ファイル {linked} 件を添付しました")
-        };
-        ToolResult::ok(format!(
-            "{place} に投稿しました。投稿の ID: {id}。送信先: {delivered}{images}{files}"
-        ))
-    }
-
-    /// ツールを使えないエージェント（Gemini の画像のモデルなど）の返事と作った画像を、
-    /// メンションした投稿のスレッドに投稿します。メンションで始めた依頼でなければ何もしません。
-    fn post_reply(&mut self, index: usize, now: f64) {
-        let Some((channel_id, post)) = self.core.agents[index].waiting_post.clone() else {
-            return;
-        };
-        let Some(channel) = self
-            .core
-            .channels
-            .iter()
-            .find(|channel| channel.id == channel_id)
-            .map(|channel| channel.name.clone())
-        else {
-            return;
-        };
-        let (text, images) = last_reply(&self.core.agents[index].items);
-        if text.trim().is_empty() && images.is_empty() {
-            return;
-        }
-        let result = self.agent_post(index, &channel, Some(post.clone()), text, images, now);
-        if result.is_error {
-            self.notify_error(result.content);
-        }
-    }
-
-    /// メンションで始めた依頼を、どこにも投稿せずに終えたら、メンションした投稿に印を付けます。
-    fn mark_quiet(&mut self, index: usize) {
-        if let Some(at) = self.core.agents[index].waiting_post.take() {
-            self.mark_end(index, &at, channel::WorkEnd::Quiet);
-        }
-    }
-
-    /// チャンネルで始まった作業の失敗を、きっかけの投稿の下に残します（通知は出さない）。チャンネルで始まっていないか、
-    /// 投稿がもう無ければ何もしません。
-    fn fail_in_thread(&mut self, index: usize, end: channel::WorkEnd) {
-        let Some(at) = self.core.agents[index].origin_post.clone() else {
-            return;
-        };
-        if self.mark_end(index, &at, end).is_some() {
-            // 「投稿せずに作業を終えました」を重ねて付けない。
-            self.core.agents[index].waiting_post = None;
-        }
-    }
-
-    /// 前の作業が失敗で終わった。次が人の依頼なら、続けて失敗して空にならないよう、待っている人の依頼を止めます（利用枠からの
-    /// 再開など、続きの予約があるときは、それが先に送られるので止めない）。
-    fn hold_typed_after_failure(&mut self, index: usize) {
-        let next = self.core.agents[index]
-            .inbox
-            .iter()
-            .find(|queued| queued.typed().is_none_or(|typed| typed.leaving.is_none()));
-        if next.is_none_or(|next| next.typed().is_none())
-            // 「続ける」の帯の答えを待っている間は、もう止めている（帯に答えたら始められるよう、わけを重ねない）。
-            || self.core.agents[index].resume_offer
-            || self.usage_held(index)
-            || self.update_resume_pending(index)
-        {
-            return;
-        }
-        self.core.agents[index].mark_typed_held(true);
-        self.save_agent(index);
-    }
-
-    /// 人が「始める」を押した・次の依頼を送った。止めていた人の依頼を、待っている物から順に始められるようにします（始めるのは
-    /// `start_idle_inboxes`）。途中で止まった作業の「続ける」の帯も、答えたことにして消します。
-    fn release_typed(&mut self, index: usize) {
-        let agent = &mut self.core.agents[index];
-        if agent.holds_typed() {
-            agent.mark_typed_held(false);
-            agent.resume_offer = false;
-            self.save_agent(index);
-        }
-    }
-
-    /// 質問や確認の答えを、ほかのメンションより先に届けます（動いている間は受け箱の先頭に入れる）。
-    /// アップデートの区切りを待つ間も、手の空いたエージェントにはすぐ届ける（受け箱に積むと、起動し直したあとに
-    /// 続きの予約のあとで届き、モデルが同じ確認をもう一度出しかねない）。届いたエージェントは、合図が出ているので
-    /// 新しいツールを始めずに区切りで止まる。
-    fn deliver_first(&mut self, index: usize, delivery: Delivery, now: f64) {
-        let held = self.usage_held(index);
-        if self.core.agents[index].busy || held {
-            self.core.agents[index].inbox.push_front(delivery);
-            self.save_agent(index);
-            return;
-        }
-        self.deliver_unless(index, delivery, now, held);
-    }
-
-    /// 人に頼むカードを、きっかけの投稿のスレッドに投稿し、人へのメンションとして知らせます。
-    /// きっかけの投稿が無い（セッション画面から直接頼まれた）ときは投稿せず `None` を返します。
-    fn post_card(
-        &mut self,
-        index: usize,
-        origin: Option<(String, String)>,
-        body: &str,
-        asked: Asked,
-    ) -> Option<(CardPost, String)> {
-        let (channel, post) = origin?;
-        let target = self.core.channels.iter().position(|c| c.id == channel)?;
-        let root = self.core.channels[target].root_of(&post)?;
-        let key = self.core.agents[index].key.clone();
-        let text = format!("@{} {body}", self.core.user_name());
-        // 本文にほかのエージェントの名前があっても届けないよう、メンションは人だけにする。
-        let author = Member::Agent(key);
-        let mentions = vec![Member::User];
-        let from = author.clone();
-        let parent = Some(root.clone());
-        let (id, waits) = match asked {
-            Asked::Card(card) => {
-                let id =
-                    self.core.channels[target].post_card(author, text, parent, mentions, *card);
-                self.core.works.asked(&id, &self.core.agents[index].work);
-                (id.clone(), Waiting::Card(id))
-            }
-            Asked::Open(waits) => {
-                let id = self.core.channels[target].post(author, text, parent, mentions);
-                (id, waits)
-            }
-        };
-        self.save_channel(target);
-        let place = self.core.place_of(target, Some(&root));
-        if !self.viewing_place(target, Some(&root)) {
-            let kind = crate::notice::NotificationKind::Await;
-            let mut notice =
-                self.core
-                    .new_notice(target, (Some(root.clone()), place), &from, body, kind);
-            notice.waits = Some(waits);
-            self.push_notice(notice);
-        }
-        Some((CardPost { channel, root }, id))
-    }
-
-    /// 実行許可の確認を、きっかけの投稿のスレッドにカードを付けて投稿し、エージェントへすぐ返事をします。
-    /// 同じ中身の確認がまだ答えを待っていれば、投稿し直さずに返事だけします。きっかけの投稿が無い
-    /// （セッションの画面から直接頼まれた）ときは、そのまま返します（セッションの画面のカードに出す）。
-    fn post_permission_card(
-        &mut self,
-        index: usize,
-        request: PermissionRequest,
-    ) -> Option<PermissionRequest> {
-        let Some(target) = self.origin_channel(index) else {
-            return Some(request);
-        };
-        let key = self.core.agents[index].key.clone();
-        // 答えを待つカードは、窓の中は手元の全部を見て（前と同じ）、窓より前は要約が控えた答え待ちのカード（消した
-        // 投稿も、書いた人によらず入れる）の位置から読む口で引く（窓より前の投稿はなめない。全部をなめた答えと同じ）。
-        let same = |post: &Post| {
-            // MCP の起動は、消した投稿のカードを待っているとみなさない（`delete_post` が待ちを外すので、新しいカードで聞く）。
-            let launch = matches!(request.detail, PermissionDetail::McpServer { .. });
-            !(launch && post.deleted()) && post.card.as_ref().is_some_and(|card| {
-                card.waiting()
-                    && card.agent == key
-                    && matches!(&card.kind, crate::card::CardKind::Permission { detail, skill_call, .. }
-                        // 保存で値を伏せて見せられなくなったカードは、同じ頼みでも新しいカードで値を見せる。
-                        if detail.same_request(&request.detail)
-                            && !detail.needs_another_look()
-                            && *skill_call == request.skill_call)
-            })
-        };
-        let channel = &self.core.channels[target];
-        let first = channel.posts.first();
-        let waiting = channel.posts.iter().any(same)
-            || (first > 0
-                && channel
-                    .prefix
-                    .merged()
-                    .waiting_cards()
-                    .any(|(spot, agent)| {
-                        *agent == key && channel.find_any(&spot.id).is_some_and(|post| same(&post))
-                    }));
-        let PermissionRequest {
-            agent,
-            description,
-            detail,
-            answer,
-            route: _,
-            master_note,
-            skill_call,
-        } = request;
-        if !waiting {
-            let summary = truncate_chars(
-                first_line(
-                    description
-                        .as_deref()
-                        .unwrap_or(&permission_summary(&detail, &self.core.l)),
-                ),
-                200,
-            );
-            let text = format!("{}: {summary}", self.core.l.t("card_permission"));
-            // マスターが人に回した理由は、カードの説明に 1 行添える（要約の文は今までどおり）。
-            let description = with_master_note(description, master_note.as_ref(), &self.core.l);
-            let origin = self.core.agents[index].origin_post.clone();
-            let card = crate::card::Card {
-                agent: key,
-                label: agent,
-                origin: origin.as_ref().map(|(_, post)| post.clone()),
-                kind: crate::card::CardKind::Permission {
-                    description,
-                    detail,
-                    skill_call,
-                },
-                answered: None,
-            };
-            self.post_card(index, origin, &text, Asked::Card(Box::new(card)));
-        }
-        let _ = answer.send(PermissionAnswer::Pending);
-        None
-    }
-
-    /// 質問を、きっかけの投稿のスレッドにカードを付けて投稿し、エージェントへすぐ返事をします。
-    /// きっかけの投稿が無いときは、そのまま返します（セッションの画面のカードに出す）。
-    fn post_question_card(
-        &mut self,
-        index: usize,
-        request: question::QuestionRequest,
-    ) -> Option<question::QuestionRequest> {
-        if self.origin_channel(index).is_none() {
-            return Some(request);
-        }
-        let question::QuestionRequest {
-            agent,
-            questions,
-            master_note,
-            answer,
-        } = request;
-        let summary = questions
-            .iter()
-            .map(|question| question.question.clone())
-            .collect::<Vec<_>>()
-            .join(" / ");
-        let text = format!(
-            "{}: {}",
-            self.core.l.t("card_question"),
-            truncate_chars(&summary, 200)
-        );
-        // チャンネルマスターに聞いたが人に回ったときは、そのわけを本文の先頭に 1 行添える（確認のカードと同じ）。
-        let text = match &master_note {
-            Some(note) => format!("{}\n{text}", master_note_text(note, &self.core.l)),
-            None => text,
-        };
-        let origin = self.core.agents[index].origin_post.clone();
-        let card = crate::card::Card {
-            agent: self.core.agents[index].key.clone(),
-            label: agent,
-            origin: origin.as_ref().map(|(_, post)| post.clone()),
-            kind: crate::card::CardKind::Question { questions },
-            answered: None,
-        };
-        self.post_card(index, origin, &text, Asked::Card(Box::new(card)));
-        let _ = answer.send(question::Reply::Pending);
-        None
-    }
-
-    /// エージェントのきっかけの投稿があるチャンネルの位置（その投稿がまだあるときだけ）。
-    fn origin_channel(&self, index: usize) -> Option<usize> {
-        let (channel, post) = self.core.agents[index].origin_post.as_ref()?;
-        let target = self.core.channels.iter().position(|c| &c.id == channel)?;
-        self.core.channels[target].root_of(post)?;
-        Some(target)
     }
 
     /// 記録のカードを描きます（`conversation::master_log_card`）。
@@ -10158,525 +8460,6 @@ impl TanacodeApp {
             post: post.id.clone(),
             reply,
         })
-    }
-
-    /// 投稿のカードに答えます。答えたことをすぐ投稿に記録し（二度は答えられない）、頼んだエージェントへ
-    /// 答えを届けます（中身の記録は届けるときに書き直す）。
-    fn answer_card(&mut self, index: usize, post: &str, reply: CardReply) {
-        let channel_id = self.core.channels[index].id.clone();
-        // 答えを待っているカードのときだけ書き換える（触れただけで投稿の並びの版を進めない）。
-        let Some(at_post) = self.core.channels[index]
-            .posts
-            .iter()
-            .position(|p| p.id == post && p.card.as_ref().is_some_and(|card| card.waiting()))
-        else {
-            return;
-        };
-        let Some(card) = self.core.channels[index].posts[at_post].card.as_mut() else {
-            return;
-        };
-        let at = store::now_secs();
-        let agent = self
-            .core
-            .agents
-            .iter()
-            .position(|agent| agent.key == card.agent);
-        let text = match (&reply, agent) {
-            (CardReply::Dismiss, _) => self.core.l.t("question_dismissed"),
-            (_, None) => self.core.l.t("card_agent_gone"),
-            _ => self.core.l.t("card_sent"),
-        };
-        // 質問なら、質問ごとの答えを残し、カードに「質問・答え」を並べて出す。
-        let answers = match &reply {
-            CardReply::Question(answers) => answers.clone(),
-            _ => Vec::new(),
-        };
-        // 断った・取り下げたかは、答えの種類から決める（畳んだカードの印の色）。
-        let declined = conversation::declines(&reply);
-        // 取り下げは届ける物が無いので、エージェントがいなくても「届かなかった」とはしない。
-        let delivered = agent.is_some() || matches!(reply, CardReply::Dismiss);
-        let reason = match &reply {
-            CardReply::Permission(PermissionAnswer::Deny(reason)) => reason.clone(),
-            _ => None,
-        };
-        card.answered = Some(crate::card::CardAnswer {
-            at,
-            text,
-            answers,
-            declined,
-            closed: false,
-            delivered: Some(delivered),
-            reason,
-        });
-        let card = card.clone();
-        self.card_forms.borrow_mut().remove(post);
-        self.save_channel(index);
-        let Some(agent) = agent else {
-            return;
-        };
-        let origin = card.origin.map(|origin| (channel_id.clone(), origin));
-        let card_ref = Some(CardRef {
-            channel: channel_id,
-            post: post.to_owned(),
-        });
-        let answered = match (reply, card.kind) {
-            (
-                CardReply::Permission(answer),
-                crate::card::CardKind::Permission {
-                    description,
-                    detail,
-                    skill_call,
-                },
-            ) => Answered::Permission(
-                Box::new(PendingPermission {
-                    // 投稿のカードから答えるので、会話のカードの番号とは照合しない。
-                    number: 0,
-                    agent: card.label,
-                    description,
-                    detail,
-                    origin,
-                    card: card_ref,
-                    skill_call,
-                }),
-                answer,
-            ),
-            (CardReply::Question(answers), crate::card::CardKind::Question { .. }) => {
-                Answered::Question {
-                    origin,
-                    card: card_ref,
-                    answers,
-                }
-            }
-            _ => return,
-        };
-        self.core.agents[agent].answered.push(answered);
-    }
-
-    /// 投稿のカードに、届けた答えの中身を記録します。
-    fn mark_card(&mut self, card: &CardRef, text: &str) {
-        let Some(target) = self.core.channels.iter().position(|c| c.id == card.channel) else {
-            return;
-        };
-        // エージェントの画面から答えたカードは、窓の外の古い投稿のこともある。
-        let marked = self.change_post(target, &card.post, |found| {
-            match found.card.as_mut().and_then(|card| card.answered.as_mut()) {
-                Some(answered) if answered.text != text => {
-                    answered.text = text.to_owned();
-                    (true, true)
-                }
-                _ => (false, false),
-            }
-        });
-        if marked == Ok(Some(true)) {
-            self.save_channel(target);
-        }
-    }
-
-    /// カードで出た人の答えを、エージェントへ新しい依頼として届けます。実行許可なら、許した中身に 1 回だけ
-    /// 使える許可を残します。
-    fn deliver_answers(&mut self, now: f64) {
-        for index in 0..self.core.agents.len() {
-            let answered = std::mem::take(&mut self.core.agents[index].answered);
-            for answer in answered {
-                // `/名前` で呼んだスキルの確認への答えなら、待っていた依頼を始め直すか、始めずに知らせる。
-                let answer = match self.answer_waiting_skill(index, answer, now) {
-                    Some(answer) => answer,
-                    None => continue,
-                };
-                let delivery = self.answer_delivery(index, answer);
-                self.deliver_first(index, delivery, now);
-            }
-            self.retry_skill_behind(index, now);
-        }
-    }
-
-    /// ほかの確認のカードの答えを待っていた `/名前` の依頼を、そのカードが片付いたら、同じ依頼としてもう一度始めます
-    /// （Runtime がもう一度確かめ、今度はスキルの確認のカードを出す）。動いている間は受け箱の先頭に積む。
-    fn retry_skill_behind(&mut self, index: usize, now: f64) {
-        let agent = &self.core.agents[index];
-        if agent.pending_permission.is_some()
-            || agent
-                .waiting_skill
-                .as_ref()
-                .is_none_or(|waiting| !waiting.behind)
-        {
-            return;
-        }
-        let Some(waiting) = self.core.agents[index].waiting_skill.take() else {
-            return;
-        };
-        let mut delivery = self.skill_delivery(&waiting);
-        delivery.header = self
-            .core
-            .l
-            .t("skill_behind_resume")
-            .replace("{name}", &waiting.invoked.name);
-        self.deliver_first(index, delivery, now);
-    }
-
-    /// `/名前` で呼んだスキルの確認（`PermissionDetail::Skill`）への答えを受けます。待っていた依頼が
-    /// あれば、許されたら同じ依頼（スキルの本文）を始め直し（Runtime がもう一度確かめると、残した 1 回だけの許可か
-    /// 「今後は聞かない」で通り、許しを足す）、断られたら依頼を始めずに理由を出します。ほかの答えはそのまま返します。
-    fn answer_waiting_skill(
-        &mut self,
-        index: usize,
-        answered: Answered,
-        now: f64,
-    ) -> Option<Answered> {
-        let Answered::Permission(pending, answer) = &answered else {
-            return Some(answered);
-        };
-        // 待っている確認への答えだけを受ける（スキルの確認か、本文の中のコマンドの確認）。中身に加えて、カードを出した
-        // 呼び出しでも当てる（前のターンから残った同じ中身のカードで始め直さない。カードで振り分けるのとそろえる）。
-        let agent = &mut self.core.agents[index];
-        if agent.waiting_skill.as_ref().is_none_or(|waiting| {
-            waiting.awaiting.as_ref() != Some(&pending.detail)
-                || pending.skill_call != Some(waiting.invoked.skill_call())
-        }) {
-            return Some(answered);
-        }
-        let waiting = agent.waiting_skill.take()?;
-        let name = &waiting.invoked.name;
-        {
-            let mut engine = agent
-                .permissions
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            // 1 回だけの許しは、この呼び出しの前処理にだけ結ぶ（モデルの `run_command` では使えない）。
-            // 「今後は聞かない」は決まりとして覚え、この呼び出しにも 1 回の許しを結ぶ（始め直したら、そのスキルが始まる）。
-            let call = waiting.invoked.skill_call();
-            match answer {
-                PermissionAnswer::Allow => {
-                    engine.grant_for_skill(&call, pending.detail.clone());
-                }
-                PermissionAnswer::AllowForSession => {
-                    engine.remember(&pending.detail);
-                    engine.grant_for_skill(&call, pending.detail.clone());
-                }
-                _ => engine.drop_skill_call(&call),
-            }
-        }
-        let allowed = matches!(
-            answer,
-            PermissionAnswer::Allow | PermissionAnswer::AllowForSession
-        );
-        let text = if allowed {
-            self.core.l.t("card_sent")
-        } else {
-            let declined = self.core.l.t("skill_declined").replace("{name}", name);
-            match answer {
-                PermissionAnswer::Deny(Some(reason)) => format!("{declined} {reason}"),
-                _ => declined,
-            }
-        };
-        if let Some(card) = &pending.card {
-            self.mark_card(card, &text);
-        }
-        if !allowed {
-            self.core.agents[index].items.push(ChatItem::Notice {
-                text,
-                kind: NoticeKind::Error,
-            });
-            self.core.agents[index].news += 1;
-            return None;
-        }
-        // 動いている間と止めている間（利用枠の待ちなど。`deliver_first` と同じ条件）は、始め直す依頼を受け箱の先頭に
-        // 積み、今の作業が終わってから始める（2 つめの依頼を同時に始めない）。会話を読めないときも受け箱に残す。
-        if self.core.agents[index].busy
-            || self.usage_held(index)
-            || self.core.unread_stall(index, now).is_some()
-        {
-            let delivery = self.skill_delivery(&waiting);
-            self.deliver_first(index, delivery, now);
-            return None;
-        }
-        // 許された: 同じ依頼を始め直す（会話にはもう打った文を出してあるので、知らせの行だけを足す）。
-        let mut request = if waiting.images.is_empty() {
-            Request::Prompt(waiting.prompt.clone())
-        } else {
-            Request::WithImages {
-                prompt: waiting.prompt.clone(),
-                images: waiting.images.clone(),
-            }
-        };
-        self.open_request(index, &mut request, waiting.quotes.clone());
-        self.core.agents[index].invoked_skill = Some(waiting.invoked.clone());
-        // 人が `@` で添えた resources も、始め直す依頼に渡す。
-        self.core.agents[index].mentioned_resources = waiting.resources.clone();
-        self.core.agents[index].sent_skill = Some(waiting.clone());
-        let item = ChatItem::Notice {
-            text: self
-                .core
-                .l
-                .t("permission_allowed_resume")
-                .replace("{name}", name),
-            kind: NoticeKind::Info,
-        };
-        if let Err(key) = self.start_run(
-            index,
-            item,
-            request,
-            &waiting.shown,
-            Task::User(waiting.parts.clone()),
-            now,
-        ) {
-            self.core.agents[index].invoked_skill = None;
-            self.core.agents[index].sent_skill = None;
-            self.notify_error(self.core.l.t(key));
-        }
-        None
-    }
-
-    /// `/名前` のスキルの確認を待っていた依頼と、許しのあとに受け箱に積んだスキルの依頼を捨て、会話の補足の行に
-    /// 捨てたと出します（止めたとき・アーカイブしたとき）。まだ始めていない、人が送って順番を待つ `/名前` の依頼は、
-    /// ほかの順番待ちと同じく残します。
-    fn drop_waiting_skills(&mut self, index: usize) {
-        let agent = &mut self.core.agents[index];
-        agent.sent_skill = None;
-        // スキルの本文の中のコマンドのために残した 1 回だけの許しも捨てる。
-        agent
-            .permissions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .drop_skill_calls();
-        let mut dropped: Vec<String> = agent
-            .waiting_skill
-            .take()
-            .map(|waiting| waiting.invoked.name)
-            .into_iter()
-            .collect();
-        let mut images = Vec::new();
-        agent.inbox.retain(|delivery| match &delivery.skill {
-            Some(skill) if delivery.typed().is_none() => {
-                dropped.push(skill.name.clone());
-                images.extend(delivery.images.iter().cloned());
-                false
-            }
-            _ => true,
-        });
-        if dropped.is_empty() {
-            return;
-        }
-        if let Some(dir) = &self.core.post_images_dir {
-            crate::post_image::remove(dir, &images);
-        }
-        for name in dropped {
-            let text = self
-                .core
-                .l
-                .t("skill_waiting_dropped")
-                .replace("{name}", &name);
-            self.core.agents[index]
-                .items
-                .push(ChatItem::Aside(crate::aside::Aside::new(
-                    crate::aside::AsideKind::SkillDropped,
-                    &name,
-                    &text,
-                )));
-        }
-        self.core.agents[index].news += 1;
-        self.save_agent(index);
-    }
-
-    /// 受け箱に積み直す `/名前` の依頼の画像を、投稿の画像の置き場に書き、その名前を返します（始めたら消す）。置き場が無いときは
-    /// 画像を添えずに始め、書けなかったときは知らせます。
-    fn keep_skill_images(&mut self, images: &[crate::attachment::Image]) -> Vec<String> {
-        let Some(dir) = self
-            .core
-            .post_images_dir
-            .as_deref()
-            .filter(|_| !images.is_empty())
-        else {
-            return Vec::new();
-        };
-        let stem = format!("{}-{}", attach::SKILL_HEAD, crate::store::new_id());
-        crate::post_image::save(dir, &stem, images).unwrap_or_else(|error| {
-            self.notify_failure("save_failed", error);
-            Vec::new()
-        })
-    }
-
-    /// 許しの届いた `/名前` の依頼を、受け箱に積む形にします。添えた画像は、置き場に書いて名前で持ちます
-    /// （`keep_skill_images`）。
-    fn skill_delivery(&mut self, waiting: &WaitingSkill) -> Delivery {
-        let images = self.keep_skill_images(&waiting.images);
-        Delivery {
-            parts: waiting.parts.clone(),
-            header: self
-                .core
-                .l
-                .t("permission_allowed_resume")
-                .replace("{name}", &waiting.invoked.name),
-            text: waiting.shown.clone(),
-            prompt: waiting.prompt.clone(),
-            channel: String::new(),
-            post: String::new(),
-            images,
-            after_update: false,
-            grant: None,
-            skill: Some(waiting.invoked.clone()),
-            typed_shown: true,
-            mcp_prompt: None,
-            // 人が `@` で添えた resources も持たせ、始め直すときに渡す。
-            mcp_resources: waiting.resources.clone(),
-            read_posts: Vec::new(),
-            quotes: waiting.quotes.clone(),
-            reason: DeliveryReason::Mention,
-        }
-    }
-
-    /// 答え 1 つを反映し、届ける依頼を作ります。
-    fn answer_delivery(&mut self, index: usize, answered: Answered) -> Delivery {
-        let is_question = matches!(answered, Answered::Question { .. });
-        let work = self.answered_work(index, &answered);
-        let reason = match &answered {
-            Answered::Question { answers, .. } => DeliveryReason::Answered(answers.clone(), work),
-            Answered::Permission(
-                _,
-                PermissionAnswer::Allow | PermissionAnswer::AllowForSession,
-            ) => DeliveryReason::Allowed(work),
-            Answered::Permission(..) => DeliveryReason::Mention,
-        };
-        let mut grant = None;
-        let (card, (header, text, prompt, origin)) = match answered {
-            Answered::Question {
-                origin,
-                card,
-                answers,
-            } => {
-                let header = self.core.l.t("answer_question_header");
-                let reply = question::reply_text(&answers);
-                let prompt = crate::ask::answered_question(&header, &reply);
-                (card, (header, reply, prompt, origin))
-            }
-            Answered::Permission(pending, answer) => {
-                let card = pending.card.clone();
-                // 1 回だけの許可を残す答え。どの許可の知らせかを、型で持たせる。
-                if matches!(answer, PermissionAnswer::Allow) && !pending.detail.needs_another_look()
-                {
-                    grant = Some(pending.detail.clone());
-                }
-                (card, self.permission_answer(index, *pending, answer))
-            }
-        };
-        // 投稿から答えたなら、その投稿のカードに答えの中身を記録する（質問は、答えたときに質問ごとの答えを
-        // 残しているので、モデルに渡す英語の文では書き換えない）。
-        if let Some(card) = &card
-            && !is_question
-        {
-            self.mark_card(card, &text);
-        }
-        let mut prompt = prompt;
-        if let Some((channel, post)) = &origin
-            && let Some(target) = self.core.channels.iter().find(|c| &c.id == channel)
-        {
-            let thread = target
-                .find_any(post)
-                .map(|found| found.parent.clone().unwrap_or_else(|| found.id.clone()))
-                .unwrap_or_else(|| post.clone());
-            prompt.push_str(&crate::ask::place_hint(&target.name, &thread));
-        }
-        let (channel, post) = origin.unwrap_or_default();
-        Delivery {
-            // 回答は `reason` に質問ごとに持つ。
-            parts: UserText::Unknown,
-            header,
-            text,
-            prompt,
-            channel,
-            post,
-            images: Vec::new(),
-            after_update: false,
-            grant,
-            skill: None,
-            typed_shown: false,
-            mcp_prompt: None,
-            mcp_resources: Vec::new(),
-            read_posts: Vec::new(),
-            quotes: Vec::new(),
-            reason,
-        }
-    }
-
-    /// 実行許可の答えを反映します。許されたら、その中身に 1 回だけ使える許可を残します（実行はエージェントが
-    /// 同じ呼び出しをし直したとき）。「このセッションでは聞かない」なら、今までどおり覚えます。
-    fn permission_answer(
-        &mut self,
-        index: usize,
-        pending: PendingPermission,
-        answer: PermissionAnswer,
-    ) -> (String, String, String, Option<(String, String)>) {
-        let header = self.core.l.t("answer_permission_header");
-        let summary = permission_summary(&pending.detail, &self.core.l);
-        // 頼んだエージェント（モデル）に渡す文なので、秘密らしい値は伏せる。
-        let plain = truncate_chars(&permission_plain(&pending.detail.redacted()), 800);
-        // MCP の起動は、答えを受けた次の依頼（この答えを届ける依頼）の頭で起こす。断ったら、次から起こさない。
-        let launch = match &pending.detail {
-            PermissionDetail::McpServer { fingerprint, .. } => {
-                let allowed = matches!(answer, PermissionAnswer::Allow);
-                if let Some(fingerprint) = fingerprint {
-                    self.core.agents[index].mcp.answered(fingerprint, allowed);
-                    // 同じチャンネルと作業フォルダでは、いちばん新しい答えが勝つ（断れば、ほかのカードへの前の許しも
-                    // 忘れる）。値を見ずに許したカードは、許しとして覚えない。
-                    if let Some(folder) = &self.core.agents[index].workspace
-                        && !(allowed && pending.detail.needs_another_look())
-                    {
-                        let channel = self.core.channel_memo_env(index);
-                        mcp::AnsweredLaunch::of(channel.as_ref(), folder, fingerprint)
-                            .answer(allowed, std::time::Instant::now());
-                    }
-                }
-                true
-            }
-            _ => false,
-        };
-        let outcome = {
-            let mut engine = self.core.agents[index]
-                .permissions
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match &answer {
-                // 1 回だけの許しは、カードを出した呼び出しに入れる（スキルの呼び出しのカードなら、その呼び出しに結ぶ）。
-                // 人が許したら、判定が続けて断った数を 0 に戻す。
-                PermissionAnswer::Allow => {
-                    // 保存で伏せた値を見ずに許したカードは、許しを残さない（し直した呼び出しで、値を見せて聞き直す）。
-                    if !pending.detail.needs_another_look() {
-                        engine.grant_answered(pending.skill_call.as_ref(), pending.detail.clone());
-                    }
-                    if launch {
-                        crate::ask::PermissionOutcome::AllowLaunch
-                    } else {
-                        crate::ask::PermissionOutcome::Allow
-                    }
-                }
-                // 「今後は聞かない」は決まりとして覚え、スキルの呼び出しのカードなら、その呼び出しにも 1 回の許しを結ぶ
-                // （覚えた決まりを見ない道でも、答えが効くように）。
-                PermissionAnswer::AllowForSession => {
-                    engine.remember(&pending.detail);
-                    if let Some(call) = &pending.skill_call {
-                        engine.grant_for_skill(call, pending.detail.clone());
-                    }
-                    crate::ask::PermissionOutcome::AllowForSession
-                }
-                PermissionAnswer::Deny(reason) => {
-                    crate::ask::PermissionOutcome::Deny(reason.as_deref())
-                }
-                // カードの答えには来ない。来ても許さない。
-                PermissionAnswer::Pending | PermissionAnswer::Busy => {
-                    crate::ask::PermissionOutcome::Deny(None)
-                }
-            }
-        };
-        let key = match &answer {
-            PermissionAnswer::Allow | PermissionAnswer::AllowForSession => "permission_allowed",
-            _ => "permission_denied",
-        };
-        let mut text = self.core.l.t(key).replace("{detail}", &summary);
-        if let PermissionAnswer::Deny(Some(reason)) = &answer {
-            text.push_str(&format!(" ({reason})"));
-        }
-        let prompt = crate::ask::answered_permission(&header, &pending.agent, &plain, outcome);
-        (header, text, prompt, pending.origin)
     }
 
     /// 入力欄の依頼を、いま対象にしているセッションに送ります。
@@ -10922,7 +8705,7 @@ impl TanacodeApp {
                 self.mark_run_quote(current, quote);
                 self.show_attached(current, placed.names);
                 // 人が先に送ったので、利用枠の再開の予約は消す（止まればまた入れる）。
-                self.cancel_usage_resumes(current);
+                self.core.cancel_agent_resumes(current);
                 Sent::Started
             }
             Err(key) => {
@@ -11006,7 +8789,7 @@ impl TanacodeApp {
         self.release_typed(index);
         // 利用枠の再開を待つ間に人が送ったら、すぐ送るときと同じく再開の予約を消し、待っている依頼から順に始める。
         if hold == Hold::Behind {
-            self.cancel_usage_resumes(index);
+            self.core.cancel_agent_resumes(index);
         }
         true
     }
@@ -11534,20 +9317,6 @@ impl TanacodeApp {
         Ok(())
     }
 
-    /// 人が `@` で添えたつもりの resource を添えずに送ったことを、会話と知らせに出します（`key` は文言の鍵）。
-    fn notify_unattached(&mut self, index: usize, key: &str, mentions: &[String]) {
-        let text = self
-            .core
-            .l
-            .t(key)
-            .replace("{mentions}", &mentions.join(", "));
-        self.core.agents[index].items.push(ChatItem::Notice {
-            text: text.clone(),
-            kind: NoticeKind::Error,
-        });
-        self.notify_error(text);
-    }
-
     /// エージェントの人格の定義で決まる、使ってよいツール（定義が無ければ、すべて）。
     fn persona_tools(&self, index: usize) -> persona::ToolPolicy {
         let agent = &self.core.agents[index];
@@ -11737,7 +9506,7 @@ impl TanacodeApp {
         let key = self.core.agents[index].key.clone();
         if let Some(wait) = &mut self.core.update_wait {
             wait.withdraw(&key);
-            self.drop_update_resume(&key);
+            self.core.drop_update_resume(&key);
         }
     }
 
@@ -11746,7 +9515,7 @@ impl TanacodeApp {
         // 受け箱を始める前に、前に用意の途中で止まった worktree を用意中に入れる（半端な node_modules で動き出さない。
         // tanacode と同じ順）。
         self.resume_interrupted_prepares();
-        self.drop_closed_elicitations();
+        self.core.drop_closed_elicitations();
         self.sync_status(now);
         // 手が空いたエージェントに、引き取りを待っているスマホ・claude.ai からの依頼があれば、答えの配達・受け箱より先に
         // 引き取る（CLI はもうそのターンを進めていて、そのツールの呼び出しは引き取るまで待っている）。
@@ -11758,7 +9527,7 @@ impl TanacodeApp {
             self.resume_inboxes(now);
         }
         self.start_idle_inboxes(now);
-        self.sync_steering();
+        self.core.sync_steering();
         self.retry_marks();
         self.refresh_pr_link(now);
         self.finish_worktree_prepares();
@@ -11828,13 +9597,8 @@ impl TanacodeApp {
             }
         }
         let mut files_changed = false;
-        // 中央に会話を出しているセッションだけが見えている。
-        let visible = match self.view() {
-            View::Agent(index) => Some(index),
-            View::Channel(_) | View::Inbox | View::Threads | View::Drafts => None,
-        };
         for index in 0..self.core.agents.len() {
-            files_changed |= self.apply_agent_events(index, now, visible, false);
+            files_changed |= self.apply_agent_events(index, now, false);
         }
         if files_changed {
             self.explorer.refresh();
@@ -11886,371 +9650,45 @@ impl TanacodeApp {
         }
     }
 
-    /// 1 人のエージェントに届いた出来事を当てます（ファイルが変わったら真）。`visible` は中央に会話を出している
-    /// エージェント。`retry_now` なら、読み直しの時刻を待たずに会話を読む（閉じる前の `save_all`）。
-    fn apply_agent_events(
-        &mut self,
-        index: usize,
-        now: f64,
-        visible: Option<usize>,
-        retry_now: bool,
-    ) -> bool {
+    /// 1 人のエージェントに届いた出来事を、届いた順に反映します（ファイルが変わったら真）。`retry_now` なら、読み直しの時刻を
+    /// 待たずに会話を読みます（閉じる前の `save_all`）。
+    fn apply_agent_events(&mut self, index: usize, now: f64, retry_now: bool) -> bool {
+        let events = self.on_core(|core| core.take_events(index, now, retry_now));
+        if events.is_empty() {
+            return false;
+        }
+        let mut shown = self.shown_at(now);
         let mut files_changed = false;
-        {
-            // 外した会話に届いた出来事（ストリーミング・ツールの結果など）は、会話を読んでから当てる（取りこぼさない）。
-            // 読めなければ当てずに残し、間を空けて読み直す（見出しだけの会話に当てると、履歴の二重やツールの
-            // 結果の取りこぼしになる）。会話の中身が要らない頼み（答えの口を持つ物）は、読めなくても先に答える。
-            let agent = &mut self.core.agents[index];
-            agent.unapplied.extend(agent.rx.try_iter());
-            if agent.unapplied.is_empty() {
-                return false;
-            }
-            let ready = self
-                .on_core(|core| core.read_for_work(index, now, retry_now, Core::read_conversation));
-            let agent = &mut self.core.agents[index];
-            let events: Vec<UiEvent> = if ready {
-                agent.unapplied.drain(..).collect()
-            } else {
-                let (answer, kept): (VecDeque<UiEvent>, VecDeque<UiEvent>) =
-                    std::mem::take(&mut agent.unapplied)
-                        .into_iter()
-                        .partition(answers_without_conversation);
-                agent.unapplied = kept;
-                answer.into_iter().collect()
-            };
-            for event in events {
-                let mut requeued_images = Vec::new();
-                // 投稿の依頼は、チャンネルを持つ画面が受けて答える。
-                let event = match event {
-                    // 区切りで受け箱に積み直す `/名前` の依頼に、送ったときの画像も持たせる（`apply` が `sent_skill` を消す前に
-                    // 置き場に書く）。
-                    UiEvent::SkillRequeue {
-                        invoked,
-                        prompt,
-                        resources,
-                    } => {
-                        let images = self.core.agents[index]
-                            .sent_skill
-                            .as_ref()
-                            .filter(|sent| sent.invoked == invoked)
-                            .map(|sent| sent.images.clone())
-                            .unwrap_or_default();
-                        requeued_images = self.keep_skill_images(&images);
-                        UiEvent::SkillRequeue {
-                            invoked,
-                            prompt,
-                            resources,
-                        }
-                    }
-                    UiEvent::Post(request) => {
-                        let result = self.agent_post_quoting(
-                            index,
-                            &request.channel,
-                            (request.thread, request.quote),
-                            request.text,
-                            AgentAttached {
-                                images: request.images,
-                                files: request.files,
-                            },
-                            now,
-                        );
-                        let _ = request.answer.send(result);
-                        continue;
-                    }
-                    UiEvent::React(request) => {
-                        let result = self.agent_react(index, &request, now);
-                        let _ = request.answer.send(result);
-                        continue;
-                    }
-                    UiEvent::PostsRead(read) => {
-                        self.mark_posts_read(index, &read);
-                        continue;
-                    }
-                    UiEvent::Undelivered(left) => {
-                        self.keep_undelivered(index, left);
-                        continue;
-                    }
-                    UiEvent::Steer(news) => {
-                        self.steer_news(index, news);
-                        continue;
-                    }
-                    UiEvent::Change(request) => {
-                        let result = self.agent_change(index, &request);
-                        let _ = request.answer.send(result);
-                        continue;
-                    }
-                    UiEvent::Read(request) => {
-                        // 変更（git）を読むのは時間がかかることがあるので、画面を止めないよう別のスレッドで。
-                        if let runtime::ReadKind::AgentDiff { name, path } = &request.kind {
-                            match self.visible_agent(index, name) {
-                                Ok(peer) => {
-                                    let folder = self.core.agents[peer].workspace.clone();
-                                    let path = path.clone();
-                                    let answer = request.answer;
-                                    std::thread::spawn(move || {
-                                        let result = match folder {
-                                            Some(folder) => {
-                                                match crate::peers::diff(&folder, path.as_deref()) {
-                                                    Ok(text) => ToolResult::ok(text),
-                                                    Err(error) => ToolResult::error(error),
-                                                }
-                                            }
-                                            None => ToolResult::error(
-                                                "このエージェントはフォルダを開いていません。",
-                                            ),
-                                        };
-                                        let _ = answer.send(result);
-                                    });
-                                }
-                                Err(error) => {
-                                    let _ = request.answer.send(error);
-                                }
-                            }
-                            continue;
-                        }
-                        // ほかのエージェントの会話を読むツールは、その会話を先に読んでおく。読めなければ、
-                        // 「最近の会話なし」と取り違えないよう、読めなかったことを返す。
-                        if let runtime::ReadKind::Agent { name, .. } = &request.kind
-                            && let Ok(peer) = self.visible_agent(index, name)
-                            && !self.read_conversation(peer)
-                        {
-                            let _ = request.answer.send(ToolResult::error(format!(
-                                "@{name} の会話を読み込めませんでした。"
-                            )));
-                            continue;
-                        }
-                        // 投稿の履歴は DB から読むので、読むチャンネルの、まだ書いていない投稿の変更を先に書く。
-                        // 書けなかったチャンネルは手元から読む（書けなかった変更を抜かした答えを返さない）。
-                        let targets = self.read_targets(index, &request.kind);
-                        let unwritten = self.flush_posts(&targets);
-                        let sources = self.post_sources(unwritten);
-                        let result = self.agent_read_from(index, &request.kind, &sources);
-                        let _ = request.answer.send(result);
-                        continue;
-                    }
-                    UiEvent::Manage(request) => {
-                        let result = self.agent_manage(index, &request.kind);
-                        let _ = request.answer.send(result);
-                        continue;
-                    }
-                    UiEvent::AskMaster(request) => {
-                        let result = self.deliver_master_ask(
-                            index,
-                            &request.desk,
-                            &request.id,
-                            request.prompt,
-                            now,
-                        );
-                        let _ = request.answer.send(result);
-                        continue;
-                    }
-                    UiEvent::Configure(request) => {
-                        let result = self.agent_configure(index, &request);
-                        let _ = request.answer.send(result);
-                        continue;
-                    }
-                    // 質問と確認はすぐ返す。チャンネルで頼まれた作業なら、きっかけの投稿のスレッドに
-                    // カードを付けた投稿として出し、そうでなければセッションの画面のカードに出す。
-                    UiEvent::Permission(request) => {
-                        let Some(request) = self.post_permission_card(index, request) else {
-                            continue;
-                        };
-                        self.core.agents[index].offer_permission(request, &self.core.l);
-                        continue;
-                    }
-                    UiEvent::UsageLimit(hit) => {
-                        self.usage_limit_hit(index, &hit, store::now_secs());
-                        continue;
-                    }
-                    UiEvent::McpConnected => {
-                        self.mcp_connected(index, now);
-                        continue;
-                    }
-                    // `@` で添えたつもりの resource を読めなかった。依頼はそのまま送ったので、会話と知らせに出す。
-                    UiEvent::McpResourcesUnread(mentions) => {
-                        self.notify_unattached(index, "mcp_resources_unread", &mentions);
-                        continue;
-                    }
-                    // 積んでから始めるまでに人格を替えて、Runtime が外した物。
-                    UiEvent::McpResourcesDenied(mentions) => {
-                        self.notify_unattached(index, "mcp_resource_persona_denied", &mentions);
-                        continue;
-                    }
-                    UiEvent::WarmUpFailed(reason) => {
-                        let text = self
-                            .core
-                            .l
-                            .t("agent_go_online_failed")
-                            .replace("{reason}", &reason);
-                        self.core.agents[index].items.push(ChatItem::Notice {
-                            text: text.clone(),
-                            kind: NoticeKind::Error,
-                        });
-                        self.notify_error(text);
-                        continue;
-                    }
-                    // Remote Control のセッションの ID は、エージェントごとに保存する（アプリを起こし直しても付け直す）。
-                    UiEvent::RemoteSession(id) => {
-                        self.save_remote_session(index, id.as_deref());
-                        continue;
-                    }
-                    UiEvent::RemoteEnded(end) => {
-                        self.remote_ended(index, end);
-                        continue;
-                    }
-                    // スマホ・claude.ai から使ったのも「使った」に数える（使わない時間で閉じるまでを数え直す）。
-                    UiEvent::RemoteTurnEnded => {
-                        self.core.agents[index].last_active = store::now_secs();
-                        continue;
-                    }
-                    // スマホ・claude.ai から依頼が来た。手が空いていれば、この会話の依頼として引き取る（作業中なら、
-                    // 作業が終わったときに引き取る）。
-                    UiEvent::RemoteRequest => {
-                        if self.core.agents[index].busy
-                            && let Some(prompt) = self.core.agents[index].live.waiting_remote()
-                        {
-                            self.log_remote(index, &prompt);
-                        }
-                        self.adopt_remote_request(index, now);
-                        continue;
-                    }
-                    UiEvent::RemoteSection(prompt) => {
-                        self.log_remote(index, &prompt);
-                        UiEvent::RemoteSection(prompt)
-                    }
-                    UiEvent::Finished => {
-                        self.core.agents[index].requeued_skill = false;
-                        // 止まらずに終わったので、待っている再開の予約は要らない。
-                        self.cancel_usage_resumes(index);
-                        self.core.agents[index].limit_retries = 0;
-                        self.note_update_end(index, false);
-                        self.core.rewake_held_news(index);
-                        UiEvent::Finished
-                    }
-                    // `/名前` を受け箱に積み直しただけで止まった依頼は、何も始めていないので続きの予約を入れない
-                    // （起動し直したあと、積み直した `/名前` を新しい依頼として 1 回だけ始める）。
-                    UiEvent::Paused if self.core.agents[index].requeued_skill => {
-                        self.core.agents[index].requeued_skill = false;
-                        self.note_update_end(index, false);
-                        // 積み直した `/名前` を受け箱ごと残す（閉じる途中で落ちても、起動し直したあとに始める）。
-                        self.save_agent(index);
-                        UiEvent::Paused
-                    }
-                    stopped @ (UiEvent::Paused | UiEvent::Cancelled) => {
-                        self.core.agents[index].requeued_skill = false;
-                        self.note_update_end(index, true);
-                        self.core.rewake_held_news(index);
-                        stopped
-                    }
-                    UiEvent::Failed(message) => {
-                        self.note_update_end(index, false);
-                        self.core.rewake_held_news(index);
-                        UiEvent::Failed(message)
-                    }
-                    UiEvent::Question(request) => {
-                        let Some(request) = self.post_question_card(index, request) else {
-                            continue;
-                        };
-                        self.core.agents[index].offer_question(request, &self.core.l);
-                        continue;
-                    }
-                    UiEvent::OutsideFile {
-                        path,
-                        access,
-                        refused,
-                    } => {
-                        self.note_outside_file(index, &path, access, refused);
-                        continue;
-                    }
-                    UiEvent::UnservedFile { path } => {
-                        self.consider_lsp_recommendation(index, &path);
-                        continue;
-                    }
-                    UiEvent::ProviderConversation { kind, id } => {
-                        self.record_provider_conversation(kind, &id);
-                        continue;
-                    }
-                    other => other,
-                };
-                let asks = matches!(event, UiEvent::Elicitation(_));
-                let ended = match &event {
-                    UiEvent::Finished => Some(true),
-                    UiEvent::Failed(_) => Some(false),
-                    _ => None,
-                };
-                let agent = &mut self.core.agents[index];
-                let was_busy = agent.busy;
-                files_changed |= agent.apply(event, now, &self.core.l);
-                if !requeued_images.is_empty()
-                    && let Some(requeued) = agent.inbox.front_mut()
-                {
-                    requeued.images = requeued_images;
-                }
-                if asks {
-                    let agent = &self.core.agents[index];
-                    let message = agent
-                        .pending_elicitation
-                        .as_ref()
-                        .map(|pending| truncate_chars(first_line(&pending.request.message), 200))
-                        .unwrap_or_default();
-                    let origin = agent.origin_post.clone();
-                    let text = format!("{}: {message}", self.core.l.t("card_elicitation"));
-                    let waits =
-                        agent
-                            .pending_elicitation
-                            .as_ref()
-                            .map(|pending| Waiting::Elicitation {
-                                agent: agent.key.clone(),
-                                id: phone_asks::elicitation_id(pending),
-                            });
-                    let card = waits.and_then(|waits| {
-                        self.post_card(index, origin, &text, Asked::Open(waits))
-                            .map(|(card, _)| card)
-                    });
-                    self.core.agents[index].elicitation_post = card;
-                }
-                if ended == Some(false) {
-                    let at = store::now_secs();
-                    let limit = self.core.agents[index].limit_resume.take();
-                    self.fail_in_thread(index, limit.unwrap_or(channel::WorkEnd::Failed { at }));
-                }
-                let agent = &mut self.core.agents[index];
-                if was_busy && !agent.busy {
-                    files_changed = true;
-                    // 行方の知らせが無いまま終わったので、順番待ちに戻す。
-                    agent.take_back_handing();
-                    // チャンネルの作業の結果はスレッドに出るので、会話を読む必要があるのは、1 対 1 の作業と失敗だけ。
-                    agent.unread = visible != Some(index)
-                        && (agent.unread
-                            || agent.ends_for_user()
-                            || agent.compact_failed
-                            || ended == Some(false));
-                    agent.updated_at = store::now_secs();
-                    self.save_agent(index);
-                    if self.core.agents[index].replies_as_post {
-                        self.post_reply(index, now);
-                    }
-                    self.mark_quiet(index);
-                    if ended == Some(false) {
-                        self.hold_typed_after_failure(index);
-                    }
-                    // 作業中に届いたスマホ・claude.ai からの依頼を、報告・受け箱より先に引き取る（CLI はもうその
-                    // ターンを進めている）。報告と受け箱は、その依頼が終わったときに進める。
-                    if self.adopt_remote_request(index, now) {
-                        continue;
-                    }
-                    // 動いている間に人がアクティブに戻っていたら、その間のことを報告させる。
-                    if std::mem::take(&mut self.core.agents[index].report_pending) {
-                        self.report_back(index, now);
-                    // 動いている間に届いたメンションを始める（利用枠からの再開を待っている間は止めておく）。
-                    } else if !self.inbox_held(index) {
-                        self.drop_used_grant_answers(index);
-                        self.start_from_inbox(index, now);
-                    }
-                }
+        for event in events {
+            let applied = self.on_core(|core| core.apply_event(index, event, &shown));
+            files_changed |= applied.files_changed;
+            if let Some(handed) = applied.handed {
+                self.finish_handed(index, handed, now);
+                // 表示中の場所などが変わったかもしれない。
+                shown = self.shown_at(now);
             }
         }
         files_changed
+    }
+
+    /// コアだけでは終わらない出来事を進めます。ツールへの返事は、画面側の後始末が済んでから送ります。
+    fn finish_handed(&mut self, index: usize, handed: Handed, now: f64) {
+        match handed {
+            Handed::Answer { answer, result } => {
+                let _ = answer.send(result);
+            }
+            Handed::Manage(request) => {
+                let result = self.agent_manage(index, &request.kind);
+                let _ = request.answer.send(result);
+            }
+            Handed::Configure(request) => {
+                let result = self.agent_configure(index, &request);
+                let _ = request.answer.send(result);
+            }
+            Handed::McpConnected => self.mcp_connected(index, now),
+            Handed::RemoteEnded(end) => self.remote_ended(index, end),
+            Handed::UnservedFile(path) => self.consider_lsp_recommendation(index, &path),
+        }
     }
 
     // ---- 描画 ----
@@ -16299,20 +13737,6 @@ impl TanacodeApp {
         }
     }
 
-    /// MCP サーバーが閉じて、待つ側がいなくなった入力の頼みを、黙って片付けます。
-    /// 確認と質問のカードは、人が答えるまで残します（時間で取り下げない）。
-    fn drop_closed_elicitations(&mut self) {
-        for agent in &mut self.core.agents {
-            if agent
-                .pending_elicitation
-                .as_ref()
-                .is_some_and(|pending| pending.request.answer.is_closed())
-            {
-                agent.pending_elicitation = None;
-            }
-        }
-    }
-
     /// 人のステータスを変えます（左下の自分のアイコンから）。`until` は取り込み中の終わり（UNIX 秒）。
     fn set_status(&mut self, status: UserStatus, until: Option<u64>, now: f64) {
         self.core.presence.set(status, until);
@@ -16353,20 +13777,6 @@ impl TanacodeApp {
                 self.report_back(index, now);
             }
         }
-    }
-
-    /// アクティブでない間のことを報告させます。
-    fn report_back(&mut self, index: usize, now: f64) {
-        let item = ChatItem::Mention {
-            header: self.core.l.t("status_back_header"),
-            text: self.core.l.t("status_back_text"),
-            post: None,
-        };
-        let prompt = crate::status::ENDED.to_owned();
-        if let Err(key) = self.start_run(index, item, Request::Prompt(prompt), "", Task::App, now) {
-            self.notify_error(self.core.l.t(key));
-        }
-        self.save_agent(index);
     }
 
     /// 入力欄の文を、時刻を指定して送るよう予約します。
@@ -16662,51 +14072,6 @@ impl TanacodeApp {
         }
     }
 
-    /// 利用枠の上限で止まった（アダプターが型で知らせた）。設定が入なら、枠が戻る時刻に再開の予約を入れ、
-    /// 会話に「何時に再開するか」の知らせを出します。
-    /// `now` はいまの時刻（UNIX 秒。テストでは決めた時刻を渡す）。
-    fn usage_limit_hit(&mut self, index: usize, hit: &crate::usage_limit::LimitHit, now: u64) {
-        let retries = self.core.agents[index].limit_retries;
-        self.core.agents[index].limit_retries = retries.saturating_add(1);
-        // 前に止まったときの予約は入れ直す（1 つのエージェントに 1 つだけ）。
-        self.cancel_usage_resumes(index);
-        let key = self.core.agents[index].key.clone();
-        let prompt = self.core.l.t("usage_resume_prompt");
-        let base = self
-            .core
-            .settings
-            .usage_resume
-            .then(|| crate::usage_resume::resume_at(hit.resets_at, retries, now))
-            .flatten();
-        let added = base.and_then(|base| {
-            let origin = self.core.agents[index].work_origin();
-            self.core.add_usage_resume(&key, &prompt, base, origin, now)
-        });
-        // 並べたあとの時刻（親子でずらしたもの）を知らせる。
-        let at = added
-            .and_then(|id| self.core.scheduled.get(&id))
-            .map(|message| message.at);
-        let text = usage_limit_notice(&self.core.l, at, hit.resets_at, now);
-        let agent = &mut self.core.agents[index];
-        agent.items.push(ChatItem::Notice {
-            text,
-            kind: NoticeKind::UsageLimit,
-        });
-        agent.limit_resume = Some(channel::WorkEnd::UsageLimit {
-            at: now,
-            resume_at: at,
-        });
-        self.core.schedule_checked = 0;
-    }
-
-    /// 利用枠からの再開を待っているか。待っている間は受け箱のメンションを送り出しません
-    /// （送ると、また上限に当たって待ちが延びるため）。時刻を過ぎていた（人に任せた）予約は待っているに数えません。
-    fn usage_held(&mut self, index: usize) -> bool {
-        self.refresh_schedule_cache();
-        self.core
-            .scheduled_ahead(&self.core.agents[index].key, &[By::UsageLimit])
-    }
-
     /// 予約の一覧の控え（予約の版が変わったときだけ、変わった行を読み直す。変わり目の記録が届かないときは全部）。
     fn refresh_schedule_cache(&mut self) {
         self.on_core(Core::refresh_schedule_cache);
@@ -16723,13 +14088,6 @@ impl TanacodeApp {
             self.core.resume_inbox |= self.core.cancel_usage_resumes(None);
         }
         self.save_settings();
-    }
-
-    /// そのエージェントの、利用枠からの再開の予約を取り消します。
-    fn cancel_usage_resumes(&mut self, index: usize) {
-        // 止めていた受け箱を動かす（手がふさがっていれば、終わってから動く）。
-        let key = self.core.agents[index].key.clone();
-        self.core.resume_inbox |= self.core.cancel_usage_resumes(Some(&key));
     }
 
     /// 利用枠からの再開を待っているエージェントと、その時刻（左の一覧の印）。
@@ -19235,33 +16593,6 @@ impl TanacodeApp {
             .map_or(self.wait_after, |wait| wait.after)
     }
 
-    /// アップデートのあとに続ける予約が、まだ送られていないか（時刻を過ぎて人に任せたものは数えない）。
-    /// 途中で止まった作業を「続ける」予約も同じく先に送る（メンションは続きのあと）。
-    fn update_resume_pending(&mut self, index: usize) -> bool {
-        self.refresh_schedule_cache();
-        self.core
-            .scheduled_ahead(&self.core.agents[index].key, &[By::Update, By::Resume])
-    }
-
-    /// エージェントのターンが終わった。区切りで止まったか中止された（`stopped`）なら、アップデートのあとに続けるものとして控え、
-    /// 止まらずに終えたなら外します。待ち合わせの外では何もしません。
-    fn note_update_end(&mut self, index: usize, stopped: bool) {
-        let Some(wait) = &mut self.core.update_wait else {
-            return;
-        };
-        let key = self.core.agents[index].key.clone();
-        if stopped {
-            // 止まった時点で会話を残し、続きの予約を入れておく（閉じる途中で落ちても取り残さない）。
-            if wait.note_stopped(&key) {
-                self.save_agent(index);
-                self.ensure_update_resume(&key);
-            }
-        } else {
-            wait.note_ended(&key);
-            self.drop_update_resume(&key);
-        }
-    }
-
     /// 待ち合わせの見回り（毎フレーム）。待つ間に動き出したエージェントにも合図を出し、全員の手が空いたら、
     /// 続けるエージェントを控えて閉じます。上限を過ぎたら 1 度だけウインドウで知らせます。
     fn update_wait_tick(&mut self, ctx: &egui::Context, now: f64) {
@@ -19398,7 +16729,7 @@ impl TanacodeApp {
             stopped.extend(wait.into_stopped());
         }
         for key in asked {
-            self.drop_update_resume(&key);
+            self.core.drop_update_resume(&key);
         }
         for key in stopped {
             if let Some(agent) = self.core.agents.iter_mut().find(|agent| agent.key == key) {
@@ -19523,29 +16854,6 @@ impl TanacodeApp {
         self.save_agent(index);
     }
 
-    /// 受け箱の「許可しました」の知らせのうち、その許可がもう使われた（か期限が切れた）ものを外します。
-    /// アップデートをやめて続けた走りなどで、知らせより先に許可を使ったとき、遅れて届いた知らせで
-    /// モデルが同じ呼び出しをもう一度して、確認が出ないように（閉じる道で許可を戻したときと同じ扱い）。
-    fn drop_used_grant_answers(&mut self, index: usize) {
-        let agent = &mut self.core.agents[index];
-        let before = agent.inbox.len();
-        {
-            let engine = agent
-                .permissions
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            agent.inbox.retain(|delivery| {
-                delivery
-                    .grant
-                    .as_ref()
-                    .is_none_or(|detail| engine.has_grant(detail))
-            });
-        }
-        if agent.inbox.len() != before {
-            self.save_agent(index);
-        }
-    }
-
     /// 区切りで止めたエージェントに、アップデートのあとに続ける予約を入れます。予約は未来の時刻しか受けないので、
     /// `update_wait::RESUME_AFTER_SECS` 秒あと。閉じる直前に入れれば、起動し直したアプリが送ります。
     /// `carry_grants` が真なら（閉じる直前）、まだ使われていない 1 回だけの許可を予約に持ち越します。
@@ -19556,7 +16864,7 @@ impl TanacodeApp {
         }
         let now = store::now_secs();
         for key in keys {
-            let Some(id) = self.ensure_update_resume(&key) else {
+            let Some(id) = self.core.ensure_update_resume(&key) else {
                 continue;
             };
             if !carry_grants {
@@ -19599,58 +16907,6 @@ impl TanacodeApp {
             }
         }
         self.core.schedule_checked = 0;
-    }
-
-    /// そのエージェントの、アップデートのあとに続ける予約（1 つだけ）。無ければ入れて、その ID を返します。
-    /// 止まった時点で入れておくので、閉じる途中で落ちても、次に開いたときにこの予約で続けられる（遅れても送る）。
-    fn ensure_update_resume(&mut self, key: &str) -> Option<String> {
-        // 送らなかった（前の版で「時刻を過ぎていた」になった）ものは無いとみなし、新しく入れる。
-        if let Some(message) = self
-            .core
-            .scheduled
-            .list(Some(key))
-            .into_iter()
-            .find(|message| {
-                message.by == By::Update && message.state != crate::scheduled::State::Missed
-            })
-        {
-            return Some(message.id);
-        }
-        let now = store::now_secs();
-        let message = self
-            .core
-            .scheduled
-            .add(
-                key,
-                &self.core.l.t(self
-                    .core
-                    .update_wait
-                    .as_ref()
-                    .map_or(crate::update_wait::AfterWait::Relaunch, |wait| wait.after)
-                    .texts()
-                    .resume_prompt),
-                now + crate::update_wait::RESUME_AFTER_SECS,
-                By::Update,
-                now,
-            )
-            .ok()?;
-        if let Some(index) = self.core.agent_index(key) {
-            self.core
-                .bind_resume(&message.id, self.core.agents[index].work_origin());
-        }
-        self.core.schedule_checked = 0;
-        Some(message.id)
-    }
-
-    /// そのエージェントの、アップデートのあとに続ける予約を外します（止まらずに終えた・人が止めた・アーカイブした）。
-    /// 外したら、続きを待って止めていた受け箱を動かします。
-    fn drop_update_resume(&mut self, key: &str) {
-        for message in self.core.scheduled.list(Some(key)) {
-            if message.by == By::Update {
-                self.core.scheduled.remove(&message.id);
-                self.core.resume_inbox = true;
-            }
-        }
     }
 
     /// 作業中のエージェントがいるまま閉じようとしたときの確認。閉じると止まり、次に開いたときに「途中で止まった」と出る。
@@ -23955,115 +21211,6 @@ impl TanacodeApp {
         }
     }
 
-    /// どのエージェントの分も（表示していなくても）、MCP のログイン・キーの待ちを見ます。
-    /// - 待ちが無くなったログインのカードは外す。
-    /// - ログインを待っていて済んだら「済んだ」印を付け、やめた・つなぎ直したなら待つのをやめる。
-    /// - 済んだ印があり、エージェントが動いていなければ（受け箱を止めてもいなければ）、続きを頼む依頼で起こす。
-    ///   動いている間は印を残し、ターンが終わってから起こす。
-    fn sync_mcp_waits(&mut self, now: f64) {
-        use crate::mcp_tools::WaitKind;
-        for index in 0..self.core.agents.len() {
-            let agent = &mut self.core.agents[index];
-            // アーカイブしたエージェントは起こさない（アーカイブのときにも消すが、ここでも見る）。
-            if agent.archived {
-                agent.mcp_waits = crate::mcp_tools::McpWaits::default();
-                continue;
-            }
-            let hub = agent.mcp.clone();
-            agent
-                .login_cards
-                .retain(|server| hub.login_view(server).is_some());
-            for (server, kind) in agent.mcp_waits.pending() {
-                if kind != WaitKind::Login || hub.login_view(&server).is_some() {
-                    continue;
-                }
-                if hub.take_signed_in(&server) {
-                    agent.mcp_waits.done(&server, kind);
-                } else {
-                    agent.mcp_waits.forget(&server, kind);
-                }
-            }
-            // 受け箱を止めているかは、済んだ印があるときだけ見る（毎回すべてのエージェントで調べない）。起こせなかった
-            // あとは、変わり目（接続・モデル・作業フォルダ・用意の済み・依頼）があるまで試し直さない。
-            if !self.core.agents[index].mcp_waits.has_done() {
-                continue;
-            }
-            let fingerprint = self.wake_fingerprint(index);
-            if !self.core.agents[index]
-                .mcp_waits
-                .ready_to_wake(&fingerprint)
-            {
-                continue;
-            }
-            let held = self.core.agents[index].busy || self.inbox_held(index);
-            let done = self.core.agents[index].mcp_waits.take_done(held);
-            if !done.is_empty() {
-                self.wake_after_mcp(index, done, now);
-            }
-        }
-    }
-
-    /// エージェント `index` を起こせるかに効く物（使う接続とモデル・作業フォルダ・worktree の用意中か）の目印。
-    /// 起こせなかったときと違えば、変わり目があったとみて試し直す（`McpWaits::ready_to_wake`）。
-    fn wake_fingerprint(&self, index: usize) -> String {
-        let agent = &self.core.agents[index];
-        format!(
-            "{:?}|{:?}|{}",
-            self.core
-                .agent_connection(index)
-                .map(|(profile, model)| (profile.id, model)),
-            agent.workspace,
-            self.core.preparing_worktrees.contains(&agent.key)
-        )
-    }
-
-    /// ログインかキーの入力が済んだ MCP サーバーを使って、エージェント `index` に続きをさせます（予約の起こし方と
-    /// 同じく、知らせを会話に出して依頼を始める）。始められなければ（接続が無い・worktree を用意中など）、済んだ印を
-    /// 戻して次の機会に起こし直します（知らせと失敗の知らせは、続けて失敗する間は初めの 1 回だけ出す）。
-    fn wake_after_mcp(
-        &mut self,
-        index: usize,
-        done: Vec<(String, crate::mcp_tools::WaitKind)>,
-        now: f64,
-    ) {
-        use crate::mcp_tools::WaitKind;
-        let servers: Vec<&str> = done.iter().map(|(server, _)| server.as_str()).collect();
-        let key = if done.iter().all(|(_, kind)| *kind == WaitKind::Secret) {
-            "mcp_secret_wake"
-        } else {
-            "mcp_login_wake"
-        };
-        let text = self.core.l.t(key).replace("{server}", &servers.join(", "));
-        let item = |text: String| ChatItem::Notice {
-            text,
-            kind: NoticeKind::Info,
-        };
-        let prompt = mcp_wake_prompt(&done);
-        match self.start_run(
-            index,
-            item(text.clone()),
-            Request::Prompt(prompt),
-            "",
-            Task::App,
-            now,
-        ) {
-            // 起こせた（`start_run` が印の止めを解く）。
-            Ok(()) => {}
-            Err(key) => {
-                // 起こせなかった。印を戻し、次の変わり目（接続を選んだ・用意が済んだ・依頼が来たなど）に起こし直す。
-                let fingerprint = self.wake_fingerprint(index);
-                let first = self.core.agents[index].mcp_waits.restore(done, fingerprint);
-                if first {
-                    let agent = &mut self.core.agents[index];
-                    agent.items.push(item(text));
-                    agent.news += 1;
-                    self.notify_error(self.core.l.t(key));
-                    self.save_agent(index);
-                }
-            }
-        }
-    }
-
     /// MCP サーバーの OAuth のログインを始めます（やめると、受け口を閉じます）。認可の URL は外のブラウザで開き、済んだら次の依頼でつなぎます。
     fn start_mcp_login(&self, hub: Arc<mcp::McpHub>, name: String) {
         let Some(ticket) = hub.begin_login(&name) else {
@@ -25492,7 +22639,10 @@ impl TanacodeApp {
     /// 接続 `connection` の取り込みの元（設定フォルダは、接続の設定のフォルダの読み方の正本 `claude_settings::Roots`）。
     fn import_source(&self, connection: &str) -> Option<provider::ConversationSource> {
         let profile = self.core.connection_profile(connection)?;
-        let config_dir = self.claude_settings_roots.user_dir(&profile.claude_dir);
+        let config_dir = self
+            .core
+            .claude_settings_roots
+            .user_dir(&profile.claude_dir);
         provider::ConversationSource::of(profile.kind, config_dir)
     }
 
@@ -25515,19 +22665,6 @@ impl TanacodeApp {
             .filter(|session| provider::ConversationSource::importable(session.kind))
             .map(|session| session.id.as_str());
         crate::import::known_sessions(recorded, live)
-    }
-
-    /// Provider 側の会話の ID が分かった。取り込める種類の会話（`ConversationSource::importable`）なら、中止・失敗で
-    /// 再開できなくなった物や、1 回の依頼の途中で変わった物も含めて控えます（取り込みの候補から外すため）。
-    fn record_provider_conversation(&mut self, kind: ProviderKind, id: &str) {
-        if !provider::ConversationSource::importable(kind) {
-            return;
-        }
-        if let Some(db) = self.core.db.as_mut()
-            && let Err(error) = db.record_claude_session(id)
-        {
-            self.notify_failure("save_failed", error);
-        }
     }
 
     /// 世代 `generation` の取り込み（Mac のダイアログか、スマホの画面）。開き直していれば `None`。
@@ -26478,16 +23615,6 @@ impl TanacodeApp {
         if !fresh.is_empty()
             && let Some(db) = self.core.db.as_mut()
             && let Err(error) = db.save_translations(&fresh)
-        {
-            self.notify_failure("save_failed", error);
-        }
-    }
-
-    /// 消した投稿の原文の訳を、画面の覚えとデータベースから消します。
-    fn forget_translation(&mut self, text: &str) {
-        self.translations.get_mut().forget(text);
-        if let Some(db) = self.core.db.as_mut()
-            && let Err(error) = db.delete_translation(text)
         {
             self.notify_failure("save_failed", error);
         }
@@ -29723,23 +26850,6 @@ fn remove_unused_draft_images(dir: &Path, referenced: &HashSet<String>) {
 /// 下書きの画像の名前の頭（投稿の画像 `post-`・予約の画像 `scheduled-` と分ける）。
 const DRAFT_IMAGE_PREFIX: &str = "draft-";
 
-/// エージェントが投稿に付けた物。
-struct AgentAttached {
-    /// 内容を保存先にコピーし、メンションした相手のモデルにも見せる画像。
-    images: Vec<crate::attachment::Image>,
-    /// パスだけを持つファイル。
-    files: Vec<PathBuf>,
-}
-
-impl From<Vec<crate::attachment::Image>> for AgentAttached {
-    fn from(images: Vec<crate::attachment::Image>) -> Self {
-        Self {
-            images,
-            files: Vec::new(),
-        }
-    }
-}
-
 /// 入力欄の補完の候補 1 つ。
 struct Suggestion {
     /// 主に出す文字（`@claude`、`/review`、`@main.rs`）。
@@ -30239,30 +27349,6 @@ fn continues(previous: Option<&Post>, post: &Post) -> bool {
     })
 }
 
-/// 手元の時刻の年・月・日・時・分。
-#[cfg(unix)]
-fn local_parts(secs: u64) -> (i64, u32, u32, u32, u32) {
-    let time = secs as libc::time_t;
-    // SAFETY: `tm` はただの数の集まりで、0 で埋めてよい。localtime_r は書き込む先を渡すだけで、共有の領域を使わない。
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    let filled = unsafe { !libc::localtime_r(&time, &mut tm).is_null() };
-    if !filled {
-        return utc_parts(secs);
-    }
-    (
-        i64::from(tm.tm_year) + 1900,
-        (tm.tm_mon + 1) as u32,
-        tm.tm_mday as u32,
-        tm.tm_hour as u32,
-        tm.tm_min as u32,
-    )
-}
-
-#[cfg(not(unix))]
-fn local_parts(secs: u64) -> (i64, u32, u32, u32, u32) {
-    utc_parts(secs)
-}
-
 /// 今の時間帯の目印（UTC からのずれ、秒）。時間帯の設定を読み直してから求めます（設定で時間帯を変えたら、
 /// 覚えた手元の日付を捨てるため。`conversation::forget_days_if_timezone_changed`）。
 #[cfg(unix)]
@@ -30283,28 +27369,6 @@ fn timezone_marker() -> i64 {
 #[cfg(not(unix))]
 fn timezone_marker() -> i64 {
     0
-}
-
-/// UTC の年・月・日・時・分（日付の求め方は Howard Hinnant の civil_from_days）。
-fn utc_parts(secs: u64) -> (i64, u32, u32, u32, u32) {
-    let days = (secs / 86_400) as i64;
-    let rest = secs % 86_400;
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    (
-        year,
-        month,
-        day,
-        (rest / 3600) as u32,
-        (rest % 3600 / 60) as u32,
-    )
 }
 
 /// いまの時刻（ミリ秒）。
@@ -30381,18 +27445,6 @@ fn update_wait_text(l: &L10n, waiting: usize) -> String {
         l.t("update_wait_one")
     } else {
         l.tn("update_wait", waiting)
-    }
-}
-
-fn usage_limit_notice(l: &L10n, resume: Option<u64>, resets_at: Option<u64>, now: u64) -> String {
-    match (resume, resets_at.filter(|at| *at > now)) {
-        (Some(at), _) => l
-            .t("usage_limit_resume_at")
-            .replace("{time}", &post_clock(at, now)),
-        (None, Some(at)) => l
-            .t("usage_limit_resets_at")
-            .replace("{time}", &post_clock(at, now)),
-        (None, None) => l.t("usage_limit_stopped"),
     }
 }
 
@@ -30487,18 +27539,6 @@ fn schedule_row_buttons(
         buttons.retain(|button| button.id != ScheduleButton::Move);
     }
     buttons
-}
-
-fn post_clock(secs: u64, now: u64) -> String {
-    let (year, month, day, hour, minute) = local_parts(secs);
-    let (this_year, this_month, today, ..) = local_parts(now);
-    if (year, month, day) == (this_year, this_month, today) {
-        format!("{hour}:{minute:02}")
-    } else if year == this_year {
-        format!("{month}/{day} {hour}:{minute:02}")
-    } else {
-        format!("{year}/{month}/{day} {hour}:{minute:02}")
-    }
 }
 
 /// 投稿の操作の帯の、持ち主・場所・出したフレーム（`cumulative_pass_nr`）。
@@ -30714,116 +27754,6 @@ fn mcp_prompt_detail(prompt: &mcp::McpPrompt, l: &L10n) -> String {
     parts.join(" · ")
 }
 
-/// MCP サーバーのログインが済んで、エージェントを起こすときに渡す依頼の文（モデル向けの英語）。
-fn mcp_wake_prompt(done: &[(String, crate::mcp_tools::WaitKind)]) -> String {
-    use crate::mcp_tools::WaitKind;
-    let lines: Vec<String> = done
-        .iter()
-        .map(|(server, kind)| {
-            let what = match kind {
-                WaitKind::Login => "signed in to",
-                WaitKind::Secret => "entered the keys for",
-            };
-            format!(
-                "The user {what} the MCP server \"{server}\"; it connects on this request and its tools are named mcp__{server}__<tool>."
-            )
-        })
-        .collect();
-    format!(
-        "[tanacode-ex] {} You were waiting for this: continue the user's earlier request.",
-        lines.join(" ")
-    )
-}
-
-/// スマホの画面に出す、確認の中身（文だけ）。
-fn permission_plain(detail: &PermissionDetail) -> String {
-    match detail {
-        PermissionDetail::Command { command, .. } => command.clone(),
-        PermissionDetail::Write { path, content, .. } => format!("{path}\n\n{content}"),
-        PermissionDetail::Edit { path, old, new, .. } => {
-            let lines = |text: &str, mark: char| {
-                text.lines()
-                    .map(|line| format!("{mark} {line}"))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            };
-            format!("{path}\n\n{}\n{}", lines(old, '-'), lines(new, '+'))
-        }
-        PermissionDetail::ReadOutside { path, .. } => path.clone(),
-        PermissionDetail::Delegate {
-            provider,
-            model,
-            task,
-        } => format!("{}\n\n{task}", runtime::agent_label(*provider, model)),
-        PermissionDetail::Workflow { name, script } => format!("{name}\n\n{script}"),
-        PermissionDetail::McpServer { name, command, .. } => format!("{name}\n\n{command}"),
-        PermissionDetail::McpTool {
-            server,
-            tool,
-            arguments,
-        } => format!("{server} / {tool}\n\n{arguments}"),
-        PermissionDetail::McpResource { server, uri } => format!("{server}\n\n{uri}"),
-        PermissionDetail::Terminal { terminal, typed } => format!("{terminal}\n\n{typed}"),
-        PermissionDetail::PostComment { target, body } => format!("{target}\n\n{body}"),
-        PermissionDetail::Browser { url, .. }
-        | PermissionDetail::BrowserLeave { url }
-        | PermissionDetail::WebFetch { url, .. } => url.clone(),
-        PermissionDetail::BrowserScript { url, expression } => format!("{url}\n\n{expression}"),
-        PermissionDetail::BrowserUpload { url, paths } => {
-            format!("{url}\n\n{}", paths.join("\n"))
-        }
-        PermissionDetail::Skill {
-            name,
-            allowed_tools,
-            disallowed_tools,
-            hooks,
-        } => crate::permission::skill_text(name, allowed_tools, disallowed_tools, *hooks),
-        PermissionDetail::Setting { change, .. } => change.clone(),
-        PermissionDetail::McpSetup { change } => {
-            format!("{}\n\n{}", change.summary(), change.entry)
-        }
-        PermissionDetail::LanguageServer {
-            plugin,
-            name,
-            command,
-            args,
-            env,
-            sent,
-            fingerprint: _,
-        } => {
-            let mut text = format!(
-                "{name} ({plugin})\n\n{}",
-                crate::permission::command_line(command, args)
-            );
-            if !env.is_empty() {
-                text.push_str("\n\n");
-                text.push_str(&crate::permission::env_lines(env));
-            }
-            if !sent.is_empty() {
-                text.push_str("\n\n");
-                text.push_str(&crate::permission::sent_lines(sent));
-            }
-            text
-        }
-    }
-}
-
-/// スマホの画面からカードに答えるときの ID。内容だけで作ると、同じ内容のカードが続いたときに、前のカードへ遅れて届いた回答が
-/// 次のカードに効いてしまうので、カードの通し番号も入れます。番号は起動のたびに最初へ戻るので、起動ごとの値 `run` も入れます。
-/// 出している間は変わりません。
-fn remote_card_id(run: &str, number: u64, content: &[&str]) -> String {
-    let number = number.to_string();
-    let mut parts = vec![run, number.as_str()];
-    parts.extend(content);
-    crate::remote_app::fingerprint(&parts)
-}
-
-/// 起動ごとに違う値（`remote_card_id`）。
-fn this_run() -> &'static str {
-    static RUN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    RUN.get_or_init(store::new_id)
-}
-
 /// スマホの画面で確認に答えるときの ID。
 fn remote_permission_id(pending: &PendingPermission) -> String {
     let content = [
@@ -30845,42 +27775,6 @@ fn remote_question_id(pending: &PendingQuestion) -> String {
         }
     }
     remote_card_id(this_run(), pending.number, &content)
-}
-
-/// 許可の確認のカードの題（訳語のキー）。
-fn permission_title_key(detail: &PermissionDetail) -> &'static str {
-    match detail {
-        PermissionDetail::Command { .. } => "permission_command",
-        PermissionDetail::Write {
-            overwrites: true, ..
-        } => "permission_overwrite",
-        PermissionDetail::Write { .. } => "permission_create",
-        PermissionDetail::Edit { .. } => "permission_edit",
-        PermissionDetail::ReadOutside { tool, .. } => match tool {
-            crate::permission::ReadTool::Read => "permission_read_outside",
-            crate::permission::ReadTool::List => "permission_list_outside",
-            crate::permission::ReadTool::Find | crate::permission::ReadTool::Search => {
-                "permission_search_outside"
-            }
-        },
-        PermissionDetail::Delegate { .. } => "permission_title",
-        PermissionDetail::Workflow { .. } => "permission_workflow",
-        PermissionDetail::McpServer { remote: true, .. } => "permission_mcp_remote",
-        PermissionDetail::McpServer { .. } => "permission_mcp_server",
-        PermissionDetail::McpTool { .. } => "permission_mcp_tool",
-        PermissionDetail::McpResource { .. } => "permission_mcp_resource",
-        PermissionDetail::Terminal { .. } => "permission_terminal",
-        PermissionDetail::PostComment { .. } => "permission_post_comment",
-        PermissionDetail::Browser { .. } => "permission_browser",
-        PermissionDetail::BrowserScript { .. } => "permission_browser_script",
-        PermissionDetail::BrowserUpload { .. } => "permission_browser_upload",
-        PermissionDetail::BrowserLeave { .. } => "permission_browser_leave",
-        PermissionDetail::WebFetch { .. } => "permission_web_fetch",
-        PermissionDetail::Skill { .. } => "permission_skill",
-        PermissionDetail::Setting { .. } => "permission_setting",
-        PermissionDetail::McpSetup { change } => change.action.label_key(),
-        PermissionDetail::LanguageServer { .. } => "permission_language_server",
-    }
 }
 
 /// install の終わり方の短い説明（失敗の知らせに添える）。
@@ -30992,17 +27886,6 @@ fn cleanup_text(removal: &worktree::Removal, name: &str, l: &L10n) -> String {
         }
     }
     parts.join("\n")
-}
-
-/// 通知に出す、許可の確認の中身の短い説明。コマンドならコマンド、ファイルならパス。
-fn permission_summary(detail: &PermissionDetail, l: &L10n) -> String {
-    match detail {
-        PermissionDetail::Command { command, .. } => command.clone(),
-        PermissionDetail::Write { path, .. } | PermissionDetail::Edit { path, .. } => {
-            format!("{} {path}", l.t(permission_title_key(detail)))
-        }
-        _ => l.t(permission_title_key(detail)),
-    }
 }
 
 /// 追加フォルダのメニューで選んだこと。
@@ -33164,31 +30047,6 @@ fn workflow_run_id(output: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// いちばん新しいメンションのあとの返事の文と、作った画像（画像の生成の行に出した保存先から読む）。
-fn last_reply(items: &[ChatItem]) -> (String, Vec<crate::attachment::Image>) {
-    let start = items
-        .iter()
-        .rposition(|item| matches!(item, ChatItem::Mention { .. }))
-        .map_or(0, |at| at + 1);
-    let mut texts = Vec::new();
-    let mut images = Vec::new();
-    for item in &items[start..] {
-        match item {
-            ChatItem::Assistant { text, .. } if !text.trim().is_empty() => {
-                texts.push(text.trim().to_owned());
-            }
-            ChatItem::Tools(rows) => images.extend(
-                rows.iter()
-                    .filter(|row| row.name == "image_generation" && row.state == ToolState::Done)
-                    .filter_map(|row| crate::attachment::load(Path::new(&*row.output)).ok()),
-            ),
-            _ => {}
-        }
-    }
-    images.truncate(crate::post_image::MAX_IMAGES);
-    (texts.join("\n\n"), images)
-}
-
 /// ホームフォルダ（ユーザーのコマンドとスキルの置き場を探します）。
 fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
@@ -33205,10 +30063,168 @@ fn localized_text(l: &L10n, reason: &dyn crate::mcp_auth::Localized) -> String {
     text
 }
 
+/// テストがコアの処理を直接呼ぶための、今の画面の様子を添えて知らせまで行う関数。
+#[cfg(test)]
+impl TanacodeApp {
+    fn start_now(&mut self, index: usize, delivery: Delivery, now: f64) {
+        let shown = self.shown_at(now);
+        self.on_core(|core| core.start_now(index, delivery, &shown));
+    }
+
+    fn start_from_inbox(&mut self, index: usize, now: f64) {
+        let shown = self.shown_at(now);
+        self.on_core(|core| core.start_from_inbox(index, &shown));
+    }
+
+    fn inbox_held(&mut self, index: usize) -> bool {
+        self.on_core(|core| core.inbox_held(index))
+    }
+
+    fn mark_end(
+        &mut self,
+        index: usize,
+        at: &(String, String),
+        end: channel::WorkEnd,
+    ) -> Option<usize> {
+        self.on_core(|core| core.mark_end(index, at, end))
+    }
+
+    fn usage_held(&mut self, index: usize) -> bool {
+        self.on_core(|core| core.usage_held(index))
+    }
+
+    fn flush_posts(&mut self, targets: &[usize]) -> HashSet<usize> {
+        self.on_core(|core| core.flush_posts(targets))
+    }
+
+    fn mark_posts_read(&mut self, index: usize, read: &runtime::PostsRead) {
+        let key = self.core.agents[index].key.clone();
+        self.core.mark_posts_read(&key, read);
+        self.show_effects();
+    }
+
+    fn deliver_unless(
+        &mut self,
+        index: usize,
+        delivery: Delivery,
+        now: f64,
+        held: bool,
+    ) -> Option<String> {
+        let shown = self.shown_at(now);
+        self.on_core(|core| core.deliver_unless(index, delivery, &shown, held))
+    }
+
+    fn deliver_first(&mut self, index: usize, delivery: Delivery, now: f64) {
+        let shown = self.shown_at(now);
+        self.on_core(|core| core.deliver_first(index, delivery, &shown));
+    }
+
+    fn agent_post(
+        &mut self,
+        index: usize,
+        channel: &str,
+        thread: Option<String>,
+        text: String,
+        images: Vec<crate::attachment::Image>,
+        now: f64,
+    ) -> ToolResult {
+        let shown = self.shown_at(now);
+        self.on_core(|core| core.agent_post(index, channel, thread, text, images, &shown))
+    }
+
+    fn agent_post_quoting(
+        &mut self,
+        index: usize,
+        channel: &str,
+        place: (Option<String>, Option<String>),
+        text: String,
+        attached: impl Into<AgentAttached>,
+        now: f64,
+    ) -> ToolResult {
+        let shown = self.shown_at(now);
+        self.on_core(|core| core.agent_post_quoting(index, channel, place, text, attached, &shown))
+    }
+
+    fn agent_react(
+        &mut self,
+        index: usize,
+        request: &runtime::ReactRequest,
+        now: f64,
+    ) -> ToolResult {
+        let shown = self.shown_at(now);
+        self.on_core(|core| core.agent_react(index, request, &shown))
+    }
+
+    fn agent_change(&mut self, index: usize, request: &runtime::ChangeRequest) -> ToolResult {
+        self.on_core(|core| core.agent_change(index, request))
+    }
+
+    fn deliver_master_ask(
+        &mut self,
+        index: usize,
+        desk: &crate::master_ask::MasterDesk,
+        id: &str,
+        prompt: String,
+        now: f64,
+    ) -> Result<(), crate::master_ask::Unavailable> {
+        let shown = self.shown_at(now);
+        self.on_core(|core| core.deliver_master_ask(index, desk, id, prompt, &shown))
+    }
+
+    fn post_card(
+        &mut self,
+        index: usize,
+        origin: Option<(String, String)>,
+        body: &str,
+        asked: Asked,
+    ) -> Option<(CardPost, String)> {
+        let shown = self.shown_now();
+        self.on_core(|core| core.post_card(index, origin, body, asked, &shown))
+    }
+
+    fn post_permission_card(
+        &mut self,
+        index: usize,
+        request: PermissionRequest,
+    ) -> Option<PermissionRequest> {
+        let shown = self.shown_now();
+        self.on_core(|core| core.post_permission_card(index, request, &shown))
+    }
+
+    fn keep_undelivered(&mut self, index: usize, left: runtime::Left) {
+        self.on_core(|core| core.keep_undelivered(index, left));
+    }
+
+    fn note_outside_file(
+        &mut self,
+        index: usize,
+        path: &Path,
+        access: crate::outside_reads::Access,
+        refused: bool,
+    ) {
+        self.on_core(|core| core.note_outside_file(index, path, access, refused));
+    }
+
+    fn steer_news(&mut self, index: usize, news: crate::steer::News) {
+        self.on_core(|core| core.steer_news(index, news));
+    }
+
+    fn wake_after_mcp(
+        &mut self,
+        index: usize,
+        done: Vec<(String, crate::mcp_tools::WaitKind)>,
+        now: f64,
+    ) {
+        let shown = self.shown_at(now);
+        self.on_core(|core| core.wake_after_mcp(index, done, &shown));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::gate_allows_delete;
+    use crate::core::utc_parts;
     use crate::core::{
         MAX_BUNDLE_CHARS, MAX_BUNDLED_POSTS, MAX_QUOTE_CHARS, PLACE_THREAD_CHARS,
         PLAN_MODE_REMOVED_NOTE, PREVIEWS_MADE, READ_RETRY_FIRST, READ_RETRY_MAX,
@@ -38032,7 +35048,8 @@ mod tests {
                     card: None,
                     skill_call: None,
                 };
-                app.answer_delivery(0, Answered::Permission(Box::new(pending), answer));
+                app.core
+                    .answer_delivery(0, Answered::Permission(Box::new(pending), answer));
             }
             app.core.agents[0]
                 .permissions
@@ -38127,7 +35144,8 @@ mod tests {
                 card: None,
                 skill_call: None,
             };
-            app.answer_delivery(index, Answered::Permission(Box::new(pending), answer));
+            app.core
+                .answer_delivery(index, Answered::Permission(Box::new(pending), answer));
         };
         // 許したあと、起動する前に、同じエージェントか別のエージェントのカードを断る。
         for denier in [1, 2] {
@@ -39513,12 +36531,7 @@ mod tests {
                         json!({ "mode": "url", "message": "Sign in", "url": "https://example.com" }),
                     ));
                 },
-                |app| {
-                    app.agent()
-                        .pending_elicitation
-                        .as_ref()
-                        .map(phone_asks::elicitation_id)
-                },
+                |app| app.agent().pending_elicitation.as_ref().map(elicitation_id),
                 json!({ "kind": "ask_elicitation", "reply": "decline" }),
             ),
         ];
@@ -40331,7 +37344,7 @@ mod tests {
         let key = app.agent().key.clone();
         let now = store::now_secs();
         let resets = now + 3_600;
-        app.usage_limit_hit(0, &limit_hit(Some(resets)), now);
+        app.core.usage_limit_hit(0, &limit_hit(Some(resets)), now);
         let waiting = usage_resumes(&app, &key);
         assert_eq!(waiting.len(), 1);
         assert_eq!(
@@ -40354,7 +37367,7 @@ mod tests {
         // 左の一覧の印（時計と時刻）。
         assert_eq!(app.usage_resume_times().get(&key), Some(&waiting[0].at));
         // 続けて当たっても、予約は 1 つだけ。
-        app.usage_limit_hit(0, &limit_hit(Some(resets)), now);
+        app.core.usage_limit_hit(0, &limit_hit(Some(resets)), now);
         assert_eq!(usage_resumes(&app, &key).len(), 1);
         // 時刻が来たら（時計は進めず、予約の見回りに時刻を渡す）、手の空いたエージェントに 1 回だけ送る。
         app.core
@@ -40382,12 +37395,14 @@ mod tests {
         let mut app = empty_app(true, dir.path());
         let key = app.agent().key.clone();
         let now = store::now_secs();
-        app.usage_limit_hit(0, &limit_hit(Some(now + 600)), now);
+        app.core
+            .usage_limit_hit(0, &limit_hit(Some(now + 600)), now);
         assert_eq!(usage_resumes(&app, &key).len(), 1);
         app.set_usage_resume(false);
         assert!(!app.core.settings.usage_resume);
         assert!(usage_resumes(&app, &key).is_empty());
-        app.usage_limit_hit(0, &limit_hit(Some(now + 600)), now);
+        app.core
+            .usage_limit_hit(0, &limit_hit(Some(now + 600)), now);
         assert!(usage_resumes(&app, &key).is_empty());
         // 知らせは出す（枠が戻る時刻だけ）。
         assert!(matches!(
@@ -40403,12 +37418,12 @@ mod tests {
         let mut app = empty_app(true, dir.path());
         let key = app.agent().key.clone();
         let now = store::now_secs();
-        app.usage_limit_hit(0, &limit_hit(None), now);
+        app.core.usage_limit_hit(0, &limit_hit(None), now);
         assert_eq!(
             usage_resumes(&app, &key)[0].at,
             now + crate::usage_resume::UNKNOWN_WAIT_SECS
         );
-        app.usage_limit_hit(0, &limit_hit(None), now);
+        app.core.usage_limit_hit(0, &limit_hit(None), now);
         assert_eq!(
             usage_resumes(&app, &key)[0].at,
             now + 2 * crate::usage_resume::UNKNOWN_WAIT_SECS
@@ -40422,8 +37437,8 @@ mod tests {
         let key = app.agent().key.clone();
         let now = store::now_secs();
         app.core.agents[0].busy = true;
-        app.usage_limit_hit(0, &limit_hit(None), now);
-        app.usage_limit_hit(0, &limit_hit(None), now);
+        app.core.usage_limit_hit(0, &limit_hit(None), now);
+        app.core.usage_limit_hit(0, &limit_hit(None), now);
         assert_eq!(app.core.agents[0].limit_retries, 2);
         app.agent().tx.send(UiEvent::Finished).unwrap();
         app.handle_events(1.0);
@@ -40439,7 +37454,8 @@ mod tests {
         app.invite_new_agent(0, None, None);
         let key = app.core.agents[1].key.clone();
         let now = store::now_secs();
-        app.usage_limit_hit(1, &limit_hit(Some(now + 600)), now);
+        app.core
+            .usage_limit_hit(1, &limit_hit(Some(now + 600)), now);
         let wakeup = app
             .core
             .scheduled
@@ -40463,9 +37479,9 @@ mod tests {
         let resets = now + 3_600;
         let base = resets + crate::usage_resume::RESUME_DELAY_SECS;
         // メンバーが先に止まっても、あとから止まったマスターを先にする。
-        app.usage_limit_hit(1, &limit_hit(Some(resets)), now);
+        app.core.usage_limit_hit(1, &limit_hit(Some(resets)), now);
         assert_eq!(usage_resumes(&app, &member)[0].at, base);
-        app.usage_limit_hit(0, &limit_hit(Some(resets)), now);
+        app.core.usage_limit_hit(0, &limit_hit(Some(resets)), now);
         assert_eq!(usage_resumes(&app, &master)[0].at, base);
         assert_eq!(
             usage_resumes(&app, &member)[0].at,
@@ -40482,8 +37498,8 @@ mod tests {
         let member = app.core.agents[1].key.clone();
         let now = store::now_secs();
         // 時刻の分からない上限で、メンバーが 20 秒早く止まった。
-        app.usage_limit_hit(1, &limit_hit(None), now);
-        app.usage_limit_hit(0, &limit_hit(None), now + 20);
+        app.core.usage_limit_hit(1, &limit_hit(None), now);
+        app.core.usage_limit_hit(0, &limit_hit(None), now + 20);
         // 並べ始めはいちばん遅い元の時刻（マスターの分）。どちらも自分の元の時刻より前には再開しない。
         let member_base = now + crate::usage_resume::UNKNOWN_WAIT_SECS;
         let master_base = member_base + 20;
@@ -40504,7 +37520,8 @@ mod tests {
         app.invite_new_agent(0, None, None);
         let now = store::now_secs();
         app.core.agents[1].busy = true;
-        app.usage_limit_hit(1, &limit_hit(Some(now + 600)), now);
+        app.core
+            .usage_limit_hit(1, &limit_hit(Some(now + 600)), now);
         let name = app.core.agents[1].name.clone();
         app.channel_input = format!("@{name} これもお願い");
         app.post(false, 0.0);
@@ -40529,7 +37546,7 @@ mod tests {
         let mut app = empty_app(false, dir);
         app.invite_new_agent(0, None, None);
         app.core.agents[1].busy = true;
-        app.usage_limit_hit(1, &limit_hit(Some(at + 600)), at);
+        app.core.usage_limit_hit(1, &limit_hit(Some(at + 600)), at);
         let name = app.core.agents[1].name.clone();
         app.channel_input = format!("@{name} これもお願い");
         app.post(false, 0.0);
@@ -40595,7 +37612,8 @@ mod tests {
         let mut app = empty_app(true, dir.path());
         let key = app.agent().key.clone();
         let now = store::now_secs();
-        app.usage_limit_hit(0, &limit_hit(Some(now + 600)), now);
+        app.core
+            .usage_limit_hit(0, &limit_hit(Some(now + 600)), now);
         let at = usage_resumes(&app, &key)[0].at;
         // アプリを閉じていて、開き直したときには時刻を大きく過ぎていた。
         let missed = app
@@ -40614,7 +37632,8 @@ mod tests {
         let mut app = empty_app(true, dir.path());
         let key = app.agent().key.clone();
         let now = store::now_secs();
-        app.usage_limit_hit(0, &limit_hit(Some(now + 600)), now);
+        app.core
+            .usage_limit_hit(0, &limit_hit(Some(now + 600)), now);
         let human = app
             .core
             .scheduled
@@ -41586,7 +38605,7 @@ mod tests {
         let restored = crate::card::detail_from_value(&crate::card::detail_to_value(&raw)).unwrap();
         // 値を見て許したカードは許しを残し、値を伏せたカードは残さない（し直した呼び出しで、値を見せて聞く）。
         for (detail, granted) in [(&raw, true), (&restored, false)] {
-            let delivery = app.answer_delivery(
+            let delivery = app.core.answer_delivery(
                 0,
                 Answered::Permission(
                     Box::new(PendingPermission {
@@ -42564,6 +39583,43 @@ mod tests {
             Ok((true, true))
         );
         crate::test_wait::until("起動していたプロセスの終了", || !alive());
+    }
+
+    #[test]
+    fn 画面側で進める出来事は_次の出来事より先に終わらせ_返事は後始末の後に送る() {
+        let dir = workspace();
+        let mut app = empty_app(false, dir.path());
+        app.invite_new_agent(0, None, None);
+        let master = app
+            .core
+            .agent_index(&app.core.channels[0].master.clone())
+            .unwrap();
+        let member = 1 - master;
+        let name = app.core.agents[member].name.clone();
+        app.select_agent(member);
+        let (archive, mut archived) = oneshot::channel();
+        let (members, mut listed) = oneshot::channel();
+        let tx = app.core.agents[master].tx.clone();
+        tx.send(UiEvent::Manage(runtime::ManageRequest {
+            kind: runtime::ManageKind::Archive { name: name.clone() },
+            answer: archive,
+        }))
+        .unwrap();
+        tx.send(UiEvent::Read(runtime::ReadRequest {
+            kind: runtime::ReadKind::Members {
+                channel: app.core.channels[0].name.clone(),
+            },
+            answer: members,
+        }))
+        .unwrap();
+        app.apply_agent_events(master, 0.0, false);
+        // 出していた会話のエージェントを閉じたので、表示もチャンネルに戻っている。
+        assert!(!archived.try_recv().unwrap().is_error);
+        assert!(app.core.agents[member].archived);
+        assert_eq!(app.view(), View::Channel(0));
+        // 次の出来事は、閉じた後の様子で答える。
+        let list = listed.try_recv().unwrap().content;
+        assert!(!list.contains(&format!("@{name}")), "{list}");
     }
 
     #[test]
@@ -49466,7 +46522,7 @@ mod tests {
         );
         // 投稿したので、投稿せずに終えた印は付かない。
         assert!(app.core.agents[0].waiting_post.is_none());
-        app.mark_quiet(0);
+        app.core.mark_quiet(0);
         assert!(app.core.channels[0].posts[0].quiet.is_empty());
         // エージェントにはエージェントからの見出し付きで届き、返す場所も伝える。
         assert!(app.core.agents[1].busy);
@@ -50095,9 +47151,9 @@ mod tests {
         let at = agent.items.len() - 2;
         assert!(matches!(&agent.items[at], ChatItem::User(text) if text.is_empty()));
         // 記録から一言を足す所
-        assert_eq!(app.asked_text(&agent.items, at, ""), note);
+        assert_eq!(app.core.asked_text(&agent.items, at, ""), note);
         assert_eq!(
-            app.asked_text(&agent.items, at, "見て"),
+            app.core.asked_text(&agent.items, at, "見て"),
             format!("見て\n\n{note}")
         );
         let entries = app.entries_with_notes(agent.items.iter().map(entry).collect());
@@ -54663,7 +51719,7 @@ mod tests {
             behind: false,
             awaiting: None,
         };
-        let delivery = app.skill_delivery(&waiting);
+        let delivery = app.core.skill_delivery(&waiting);
         assert_eq!((delivery.prompt.as_str(), delivery.quotes), ("", quotes));
     }
 
@@ -56507,7 +53563,7 @@ mod tests {
                 saved: true,
                 unwritten: if saved { HashSet::new() } else { [0].into() },
             };
-            app.agent_read_from(agent, kind, &sources)
+            app.core.agent_read_from(agent, kind, &sources)
         };
         let mut kinds = vec![runtime::ReadKind::Mentions { limit: 50 }];
         for limit in [1, 3, 50, 500] {
@@ -56636,8 +53692,8 @@ mod tests {
                 saved,
                 unwritten: HashSet::new(),
             };
-            let saved = app.agent_read_from(agent, &kind, &from(true));
-            let held = app.agent_read_from(agent, &kind, &from(false));
+            let saved = app.core.agent_read_from(agent, &kind, &from(true));
+            let held = app.core.agent_read_from(agent, &kind, &from(false));
             assert_eq!(saved.content, held.content, "{kind:?}");
             assert_eq!(saved.is_error, held.is_error, "{kind:?}");
             saved.content
@@ -59437,7 +56493,7 @@ mod tests {
         assert_eq!(full.0, 1);
         // 黙って終えた印（待っていた投稿が窓より前）。
         app.core.agents[agent].waiting_post = Some((channel_id.clone(), "p-4".to_owned()));
-        app.mark_quiet(agent);
+        app.core.mark_quiet(agent);
         assert_eq!(
             saved(&app, "p-4").quiet,
             vec![ended_quietly(&app.core.agents[agent].key)]
@@ -59469,7 +56525,7 @@ mod tests {
             );
             db.save_channel(&channel).unwrap();
         }
-        app.mark_card(
+        app.core.mark_card(
             &CardRef {
                 channel: channel_id.clone(),
                 post: "p-5".to_owned(),
@@ -59577,7 +56633,7 @@ mod tests {
             saved: false,
             unwritten: HashSet::new(),
         };
-        let answer = app.agent_read_from(
+        let answer = app.core.agent_read_from(
             agent,
             &runtime::ReadKind::Thread {
                 channel: "general".to_owned(),
@@ -65934,7 +62990,7 @@ mod tests {
             } else {
                 PermissionAnswer::Deny(None)
             };
-            let delivery = app.answer_delivery(
+            let delivery = app.core.answer_delivery(
                 0,
                 Answered::Permission(
                     Box::new(PendingPermission {
@@ -67121,7 +64177,7 @@ mod tests {
         let key = app.core.agents[index].key.clone();
         // 一度も開いていない（見出しだけの）会話に、知らせの行を足して保存する。会話は読まず、保存した行の後ろに足す。
         assert_eq!(app.core.agents[index].held, store::Held::Header);
-        app.push_remote_note(index, "remote_prompt");
+        app.core.push_remote_note(index, "remote_prompt");
         app.save_agent(index);
         assert_eq!(app.core.agents[index].held, store::Held::Header);
         assert!(app.core.agents[index].items.is_empty());
@@ -67251,7 +64307,7 @@ mod tests {
         );
         assert_eq!(read_retry_wait(100), READ_RETRY_MAX);
         // 当てていない出来事がある間は、追記の保存を待つ（順を入れ替えない）。
-        app.push_remote_note(index, "remote_prompt");
+        app.core.push_remote_note(index, "remote_prompt");
         assert!(!app.on_core(|core| core.store_agent(index)));
         app.core.db.as_ref().unwrap().hide_entries_for_test(false);
         app.handle_events(4.0);
@@ -69474,7 +66530,7 @@ mod tests {
         std::fs::write(outside.path().join("notes.txt"), "メモ").unwrap();
         let mut app = open_store(dir.path(), data.path());
         // 外のファイルは一時フォルダの中に作るので、一時フォルダを除かない
-        app.outside_temp_dirs = Vec::new();
+        app.core.outside_temp_dirs = Vec::new();
         let index = app.current();
         let key = app.core.agents[index].key.clone();
         let lib_file = outside.path().join("lib/src/a.rs");
@@ -71148,7 +68204,7 @@ mod tests {
             card: None,
             answers: answers.clone(),
         };
-        let delivery = app.answer_delivery(0, answered);
+        let delivery = app.core.answer_delivery(0, answered);
         assert_eq!(
             app.core.delivery_task(&delivery),
             Task::Answers(answers.clone())
@@ -71236,7 +68292,7 @@ mod tests {
             behind: false,
             awaiting: None,
         };
-        let delivery = app.skill_delivery(&waiting);
+        let delivery = app.core.skill_delivery(&waiting);
         let back = store::delivery_from_value(&store::delivery_to_value(&delivery)).unwrap();
         assert_eq!(app.core.delivery_task(&back), Task::User(parts));
     }
@@ -71428,14 +68484,6 @@ mod picker;
 #[cfg(test)]
 #[path = "picker_tests.rs"]
 mod picker_tests;
-
-/// 作業の切れ目で依頼を届けるときの、順番待ちと会話の書き換え。
-#[path = "app_steer.rs"]
-mod app_steer;
-
-/// 人の文と、カード・依頼の作業を、作業の記録につなぐ所。
-#[path = "app_words.rs"]
-mod app_words;
 
 /// 順番待ちの見出しと、スマホからの操作。
 #[path = "phone_queue.rs"]

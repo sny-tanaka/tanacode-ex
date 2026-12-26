@@ -887,14 +887,15 @@ fn screenshots_failed_in_thread() {
         let at = (app.core.channels[0].id.clone(), root_post.clone());
         let coder = index_of(app, "coder");
         app.core.agents[coder].origin_post = Some(at.clone());
-        app.fail_in_thread(coder, channel::WorkEnd::Failed { at: now });
+        app.core
+            .fail_in_thread(coder, channel::WorkEnd::Failed { at: now });
         let reviewer = index_of(app, "reviewer");
         app.core.agents[reviewer].origin_post = Some(at);
         let end = channel::WorkEnd::UsageLimit {
             at: now,
             resume_at: Some(now + 3600),
         };
-        app.fail_in_thread(reviewer, end);
+        app.core.fail_in_thread(reviewer, end);
         app.open_thread(root_post);
         side(app, WorkbenchTab::Overview);
     });
@@ -2197,7 +2198,7 @@ fn screenshots() {
             message: "You've hit your limit".to_owned(),
         };
         app.core.agents[reviewer].busy = true;
-        app.usage_limit_hit(reviewer, &hit, t);
+        app.core.usage_limit_hit(reviewer, &hit, t);
         // 本当の画面と同じく、上限の知らせのあとにエラーの行も流す（Runtime は UsageLimit のあとに Failed を送る）。
         app.core.agents[reviewer]
             .tx
@@ -2218,7 +2219,7 @@ fn screenshots() {
         write(root.join(".claude/settings.local.json"));
         write(root.join(".claude/settings.json"));
         write(outside.join("home/.claude/settings.json"));
-        app.claude_settings_roots = crate::claude_settings::Roots {
+        app.core.claude_settings_roots = crate::claude_settings::Roots {
             managed: Some(outside.join("managed")),
             config_env: None,
             home: Some(outside.join("home")),
@@ -6742,7 +6743,8 @@ fn screenshots_review_fixes() {
         for name in ["coder", "reviewer"] {
             let index = index_of(app, name);
             app.core.agents[index].origin_post = Some(at.clone());
-            app.fail_in_thread(index, channel::WorkEnd::Failed { at: now });
+            app.core
+                .fail_in_thread(index, channel::WorkEnd::Failed { at: now });
         }
         let coder = app.core.agents[index_of(app, "coder")].key.clone();
         app.core.settings.connections.clear();

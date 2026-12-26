@@ -41,12 +41,12 @@ impl TanacodeApp {
             .iter()
             .filter_map(|key| self.agent_index(key))
             .collect();
-        let keys: HashSet<&String> = opened.iter().map(|&at| &self.agents[at].key).collect();
+        let keys: HashSet<&String> = opened.iter().map(|&at| &self.core.agents[at].key).collect();
         self.phone_talk.todos.retain(|key, _| keys.contains(key));
         self.phone_talk.tasks.retain(|key, _| keys.contains(key));
         let mut running = HashSet::new();
         for index in opened {
-            let key = self.agents[index].key.clone();
+            let key = self.core.agents[index].key.clone();
             self.refresh_phone_todos(&key);
             let tasks = self.tasks_of(index, now);
             let rows: Vec<Value> = tasks
@@ -110,13 +110,13 @@ impl TanacodeApp {
         });
         json!({
             "id": task.id.id,
-            "kind": self.l.t(task.id.kind.label_key()),
+            "kind": self.core.l.t(task.id.kind.label_key()),
             "icon": match task.id.kind {
                 tasks::TaskKind::Command => "terminal",
                 tasks::TaskKind::Workflow | tasks::TaskKind::Delegate => "branch",
             },
             "name": first_line(&task.name),
-            "progress": tasks::progress_text(&task.progress, &self.l),
+            "progress": tasks::progress_text(&task.progress, &self.core.l),
             "started": started,
             "stoppable": task.stoppable(),
             "stopping": task.stopping,
@@ -125,7 +125,7 @@ impl TanacodeApp {
 
     /// 会話の頭に足す物。
     pub(super) fn phone_talk_head(&self, index: usize) -> Value {
-        let agent = &self.agents[index];
+        let agent = &self.core.agents[index];
         let kept = |found: Option<&Value>| found.cloned().unwrap_or_else(|| json!([]));
         let (tokens, window) = self.context_usage_of(index);
         json!({
@@ -142,34 +142,34 @@ impl TanacodeApp {
             .map(|task| {
                 let mut row = self.phone_task(task);
                 if task.state != tasks::TaskState::Running {
-                    row["state"] = json!(self.l.t(task.state.label_key()));
+                    row["state"] = json!(self.core.l.t(task.state.label_key()));
                 }
                 row
             })
             .collect();
-        let agent = &self.agents[index];
+        let agent = &self.core.agents[index];
         let (tokens, window) = self.context_usage_of(index);
         let connecting = agent.live.transition() == Some(crate::provider::Transition::Warming);
         let online = self.supports_live(index).then(|| {
             json!({
                 "on": agent.busy || agent.live.is_open(),
                 "note": match () {
-                    () if connecting => self.l.t("agent_connecting"),
-                    () if agent.busy => self.l.t("agent_live_busy"),
+                    () if connecting => self.core.l.t("agent_connecting"),
+                    () if agent.busy => self.core.l.t("agent_live_busy"),
                     () => String::new(),
                 },
             })
         });
         json!({
             "context": self
-                .l
+                .core.l
                 .t("context_usage")
                 .replace("{tokens}", &short_tokens(tokens))
                 .replace("{window}", &short_tokens(window)),
             // 会話がまだ無ければ null。今は始められなければ、その理由の文。
             "compact": (!agent.history.is_empty()).then(|| {
                 self.compact_refusal(index)
-                    .map(|key| self.l.t(key))
+                    .map(|key| self.core.l.t(key))
                     .unwrap_or_default()
             }),
             "online": online,
@@ -202,28 +202,29 @@ impl TanacodeApp {
         match deed {
             TalkDeed::Compact => match self.start_compact(index, now) {
                 Ok(()) => done(),
-                Err(key) => refused(self.l.t(key)),
+                Err(key) => refused(self.core.l.t(key)),
             },
             TalkDeed::Online { on: true } => match self.go_online(index) {
                 Ok(()) => done(),
-                Err(key) => refused(self.l.t(key)),
+                Err(key) => refused(self.core.l.t(key)),
             },
             TalkDeed::Online { on: false } => {
-                if self.agents[index].busy {
-                    return refused(self.l.t("agent_live_busy"));
+                if self.core.agents[index].busy {
+                    return refused(self.core.l.t("agent_live_busy"));
                 }
                 self.go_offline(index);
                 done()
             }
             TalkDeed::StopTask { task } => {
-                let key = self.agents[index].key.clone();
+                let key = self.core.agents[index].key.clone();
                 if !self
+                    .core
                     .background
                     .brief(&key)
                     .iter()
                     .any(|job| &job.id == task)
                 {
-                    return refused(self.l.t("task_already_finished"));
+                    return refused(self.core.l.t("task_already_finished"));
                 }
                 self.stop_task(&tasks::TaskId {
                     kind: tasks::TaskKind::Command,
@@ -243,11 +244,11 @@ impl TanacodeApp {
                 json!({ "state": "ready", "rows": self.suggest_for_phone(index, text, now) })
             }
             TalkDeed::AddFolder { folder } => {
-                let Some(workspace) = self.agents[index].workspace.clone() else {
-                    return refused(self.l.t("added_folder_no_workspace"));
+                let Some(workspace) = self.core.agents[index].workspace.clone() else {
+                    return refused(self.core.l.t("added_folder_no_workspace"));
                 };
                 let Ok(path) = crate::remote_folders::resolve(folder) else {
-                    return refused(self.l.t("remote_app_error_outside"));
+                    return refused(self.core.l.t("remote_app_error_outside"));
                 };
                 match self.add_folder_path(index, &workspace, &path) {
                     Ok(()) => done(),
@@ -255,7 +256,7 @@ impl TanacodeApp {
                 }
             }
             TalkDeed::RemoveFolder { folder } => {
-                let agent = &mut self.agents[index];
+                let agent = &mut self.core.agents[index];
                 let before = agent.added_folders.len();
                 agent
                     .added_folders
@@ -266,8 +267,8 @@ impl TanacodeApp {
                 done()
             }
             TalkDeed::Export { options } => {
-                let entries =
-                    self.entries_with_notes(self.agents[index].items.iter().map(entry).collect());
+                let entries = self
+                    .entries_with_notes(self.core.agents[index].items.iter().map(entry).collect());
                 let dialog = ExportDialog {
                     agent: index,
                     from: 0,
@@ -290,10 +291,10 @@ impl TanacodeApp {
             return json!({ "state": "gone" });
         };
         let mut lines: Vec<Value> = Vec::new();
-        let agent = &self.agents[index];
+        let agent = &self.core.agents[index];
         match task.id.kind {
             tasks::TaskKind::Command => {
-                let output = self.background.output_tail(id, tasks::DETAIL_LINES);
+                let output = self.core.background.output_tail(id, tasks::DETAIL_LINES);
                 lines.extend(output.unwrap_or_default().iter().map(|line| json!(line)));
             }
             tasks::TaskKind::Workflow => {
@@ -310,7 +311,7 @@ impl TanacodeApp {
                             json!(format!(
                                 "・{}（{}）",
                                 node.label,
-                                self.l.t(state.label_key())
+                                self.core.l.t(state.label_key())
                             ))
                         }));
                     }
@@ -320,15 +321,15 @@ impl TanacodeApp {
         }
         json!({
             "state": "ready",
-            "status": self.l.t(if task.stopping { "task_stopping" } else { task.state.label_key() }),
-            "progress": tasks::progress_text(&task.progress, &self.l),
+            "status": self.core.l.t(if task.stopping { "task_stopping" } else { task.state.label_key() }),
+            "progress": tasks::progress_text(&task.progress, &self.core.l),
             "lines": lines,
         })
     }
 
     /// 入力欄の文（キャレットの前まで）に合う候補。選んだあとの文も作って返します（Mac の入力欄と同じ決まり）。
     fn suggest_for_phone(&mut self, index: usize, text: &str, now: f64) -> Vec<Value> {
-        let agent = &self.agents[index];
+        let agent = &self.core.agents[index];
         let (key, added) = (agent.key.clone(), agent.added_folders.clone());
         let Some(workspace) = agent.workspace.clone() else {
             return Vec::new();
@@ -391,7 +392,7 @@ impl TanacodeApp {
                 .filter(|post| !post.deleted())
                 .map(|post| post.text.clone()),
             None => self.live_agent(place).and_then(|index| {
-                let (_, text) = self.agents[index].named_row(row)?;
+                let (_, text) = self.core.agents[index].named_row(row)?;
                 Some(text.to_owned())
             }),
         };
@@ -401,7 +402,7 @@ impl TanacodeApp {
         let ctx = self.ctx.clone();
         let translations = self.translations.get_mut();
         if !translations.available() {
-            return refused(self.l.t("auto_translate_unavailable"));
+            return refused(self.core.l.t("auto_translate_unavailable"));
         }
         match translations.state(&text) {
             None => translations.toggle(&text, &ctx),
@@ -411,8 +412,8 @@ impl TanacodeApp {
         match translations.state(&text) {
             Some(State::Open(translated)) => json!({ "state": "ready", "text": translated }),
             Some(State::Failed(outcome)) => {
-                let reason = conversation::failure_reason(&self.l, outcome);
-                refused(reason.unwrap_or_else(|| self.l.t("translate_same_language")))
+                let reason = conversation::failure_reason(&self.core.l, outcome);
+                refused(reason.unwrap_or_else(|| self.core.l.t("translate_same_language")))
             }
             Some(State::Loading) | None => json!({ "state": "loading" }),
         }

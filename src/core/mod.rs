@@ -5,6 +5,7 @@
 //! - 移したのは設定、データベース、予約のデータ（段階 1）と、チャンネルと投稿（段階 2）です。エージェントと、
 //!   開いている場所はまだ画面側にあるので、必要な値は引数で受け取ります。
 
+mod agent;
 mod archive;
 mod clock;
 mod posts;
@@ -13,6 +14,12 @@ mod settings;
 mod viewing;
 mod window;
 
+pub(crate) use agent::{
+    Agent, Answered, ArchivedAgent, Asked, CardPost, CardRef, ChatItem, LOADED_AT, MentionNotice,
+    NoticeTarget, PendingElicitation, PendingPermission, PendingQuestion, QueueEnd, SecretCard,
+    Stall, ToolRow, ToolState, TurnKind, WaitingSkill, WorkflowView, chat_item, entry,
+    master_note_text, remote_note, short_tokens, with_master_note,
+};
 #[cfg(test)]
 pub(crate) use archive::gate_allows_delete;
 pub(crate) use archive::{AgentFacts, PruneDue, PruneWait, WorktreesDone};
@@ -26,6 +33,7 @@ use crate::{
     archive_retention,
     channel::{Channel, PostArchive},
     db::{self, Db},
+    l10n::L10n,
     memo::MemoStore,
     post_window::{HeadJob, Worker},
     runtime::PostsRead,
@@ -39,7 +47,7 @@ use crate::{
 };
 use archive::{ArchiveDeleted, DeleteJob, PreviewCache, PruneGate};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -96,9 +104,19 @@ pub(crate) struct Stored {
     pub saved: Saved,
     pub thread_names: ThreadNames,
     pub post_archive: PostArchive,
+    pub rt: tokio::runtime::Runtime,
+    pub l: L10n,
+    /// 開いているチャンネルに属するエージェント。
+    pub agents: Vec<Agent>,
+    pub archived_agents: HashMap<String, ArchivedAgent>,
+    pub terminals: crate::terminal::Terminals,
+    pub browsers: crate::browser::Browsers,
+    pub background: crate::background::Background,
 }
 
 pub(crate) struct Core {
+    /// 非同期の実行環境。エージェントより先に手放し、起動している途中の CLI の仕事を止める（先頭に置く）。
+    pub rt: tokio::runtime::Runtime,
     /// エージェントとチャンネルの保存先（SQLite）。`None` なら保存しません（テストなど）。
     pub db: Option<Db>,
     /// データ領域（消したチャンネルの画像とアバターのファイルを消すのに使う）。無ければファイルは消さない。
@@ -219,6 +237,54 @@ pub(crate) struct Core {
     pub viewing: Viewing,
     /// 画面が動いていない間も進む時計。
     pub clock: Clock,
+    pub l: L10n,
+    pub agents: Vec<Agent>,
+    pub next_agent_id: u64,
+    /// アーカイブした（チャンネルから抜けた）エージェント。過去の投稿の名前と、名前の重なりに使います。
+    pub archived_agents: HashMap<String, ArchivedAgent>,
+    /// 作業ごとの、元になった人の依頼の記録。
+    pub works: crate::work_words::Works,
+    /// DB から読めなかった会話（エージェントの鍵と、わけ）。見回り（`release_conversations`）とスマホの写しは読み直さず、
+    /// スマホには読めなかったことを返す。開き直す（`select_agent`）と読み直す。
+    pub failed_reads: HashMap<String, String>,
+    /// 始められずに受け箱を止めたエージェント（キー）と、知らせたわけ。毎フレームは試さず、設定が直った・会話を読めた・
+    /// 起動し直したときにまた始める（保存しない）。受け箱が空になったら外す。
+    pub stalled_inboxes: HashMap<String, Stall>,
+    /// 受け箱から無くなった人の依頼（ID）と、そのわけ（スマホからの取り消しに答える。保存しない）。
+    pub queue_ends: VecDeque<(String, QueueEnd)>,
+    /// 前に閉じたとき残っていたメンションを、まだ始めていない（起動して最初の一回で始めます）。
+    pub resume_inbox: bool,
+    /// 以前のバージョンのプランモードの、答えを待っていた計画のカードを閉じたエージェント（保存用 ID）。次の依頼に 1 回だけ、
+    /// プランモードが無くなったことを添えます（`with_plan_mode_note`）。
+    pub plan_mode_notes: HashSet<String>,
+    /// エージェントから人へのメンションの知らせ（新しい順）。
+    pub notices: Vec<MentionNotice>,
+    /// 人へのメンションが届いたので、ウィンドウに注意を引く。
+    pub attention: bool,
+    /// スマホへのプッシュ通知を送る係へ知らせを渡す口（遠隔操作が動いている間だけ）。
+    pub push_sender: Option<tokio::sync::mpsc::Sender<crate::remote_push::Notice>>,
+    /// テストで、スマホへ渡したプッシュ通知の知らせを確かめるための控え。
+    #[cfg(test)]
+    pub push_notices: Vec<crate::remote_push::Notice>,
+    /// 裏で node_modules を用意している worktree のエージェント（キー）と、その結果を受け取る口。用意が終わるまで、
+    /// そのエージェントには指示を送らない（受け箱に取っておく）。
+    pub preparing_worktrees: HashSet<String>,
+    /// 「再起動して更新」を押したとき作業中のエージェントがいたので、区切りで止まるのを待っている。
+    pub update_wait: Option<crate::update_wait::UpdateWait>,
+    /// 区切りで止まり、アップデートのあとに続けるエージェント（閉じる直前に予約を入れる）。
+    pub update_resumes: Vec<String>,
+    /// 前に落ちたアプリが残したプロセスを、まだ止めている途中か（`leftover::reaping`。テストで差し替える）。
+    pub reaping: fn() -> bool,
+    /// アプリが開いたターミナル。エージェントも利用者も同じものを使います。
+    pub terminals: crate::terminal::Terminals,
+    /// 内蔵ブラウザ（最初にツールを使ったときに起動します）。
+    pub browsers: crate::browser::Browsers,
+    /// 裏で動かしているコマンド。
+    pub background: crate::background::Background,
+    /// エージェントごとのウォークスルー。
+    pub walkthroughs: crate::walkthrough::Walkthroughs,
+    /// 言語サーバー（エージェントが分け合う。ふだんは `lsp::LspManager::shared`。テストで差し替える）。
+    pub lsp: Arc<crate::lsp::LspManager>,
     /// 画面がまだ受け取っていない依頼。
     effects: Vec<Effect>,
 }
@@ -243,6 +309,13 @@ impl Core {
             saved,
             thread_names,
             post_archive,
+            rt,
+            l,
+            agents,
+            archived_agents,
+            terminals,
+            browsers,
+            background,
         } = stored;
         let dir = data_dir.as_deref();
         let window = Worker::new(dir.filter(|_| db.is_some()).map(db::path_in));
@@ -258,6 +331,7 @@ impl Core {
             .map(|channel| channel.id.clone())
             .collect();
         Self {
+            rt,
             avatars_dir: dir.map(crate::image_dirs::avatars),
             stamps_dir: dir.map(crate::image_dirs::stamps),
             post_images_dir: dir.map(crate::post_image::dir_in),
@@ -316,6 +390,30 @@ impl Core {
             archive_deletes: mpsc::channel(),
             viewing: Viewing::default(),
             clock: Clock::default(),
+            l,
+            next_agent_id: agents.len() as u64 + 1,
+            agents,
+            archived_agents,
+            works: Default::default(),
+            failed_reads: HashMap::new(),
+            stalled_inboxes: HashMap::new(),
+            queue_ends: VecDeque::new(),
+            resume_inbox: true,
+            plan_mode_notes: HashSet::new(),
+            notices: Vec::new(),
+            attention: false,
+            push_sender: None,
+            #[cfg(test)]
+            push_notices: Vec::new(),
+            preparing_worktrees: HashSet::new(),
+            update_wait: None,
+            update_resumes: Vec::new(),
+            reaping: crate::leftover::reaping,
+            terminals,
+            browsers,
+            background,
+            walkthroughs: Default::default(),
+            lsp: crate::lsp::LspManager::shared(),
             effects: Vec::new(),
         }
     }

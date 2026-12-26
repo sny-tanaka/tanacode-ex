@@ -3,13 +3,6 @@
 use super::*;
 use crate::work_words::{Place, Said, Starting};
 
-impl Agent {
-    /// このエージェントとの会話。
-    pub(super) fn chat_place(&self) -> Place {
-        Place::Conversation(self.key.clone())
-    }
-}
-
 impl TanacodeApp {
     fn thread_place(&self, channel: &str, post: &str) -> Option<Place> {
         Some(Place::Thread {
@@ -30,7 +23,7 @@ impl TanacodeApp {
 
     /// 作業の途中で届ける依頼の、判定に見せる分。
     pub(super) fn added_of(&self, delivery: &Delivery) -> crate::judge::Added {
-        let said = self.works.log.numbers(&Self::said_ids(delivery));
+        let said = self.core.works.log.numbers(&Self::said_ids(delivery));
         crate::judge::Added {
             said: said.unwrap_or_default(),
             ..crate::judge::Added::of(&delivery.parts)
@@ -61,7 +54,7 @@ impl TanacodeApp {
     /// 人が答えたカードを出した作業の ID。質問への回答は、その作業に足します。断った確認は、前の依頼の取り消しかも
     /// しれないので記録し、作業は続けません（空を返す）。
     pub(super) fn answered_work(&mut self, index: usize, answered: &Answered) -> String {
-        let agent = &self.agents[index];
+        let agent = &self.core.agents[index];
         let (origin, card, in_chat) = match answered {
             Answered::Question { origin, card, .. } => (origin, card, &agent.question_work),
             Answered::Permission(pending, _) => {
@@ -69,7 +62,7 @@ impl TanacodeApp {
             }
         };
         let work = match card {
-            Some(card) => self.works.asker(&card.post),
+            Some(card) => self.core.works.asker(&card.post),
             None => in_chat.clone(),
         };
         let thread = origin
@@ -78,7 +71,7 @@ impl TanacodeApp {
         let places: Vec<Place> = std::iter::once(agent.chat_place()).chain(thread).collect();
         match answered {
             Answered::Question { answers, .. } => {
-                self.works.answered(&work, places, answers.clone())
+                self.core.works.answered(&work, places, answers.clone())
             }
             Answered::Permission(
                 _,
@@ -91,7 +84,7 @@ impl TanacodeApp {
                     _ => "",
                 };
                 let said = Said::Denied(format!("{action}\n{reason}"));
-                self.works.log.say(None, places, said);
+                self.core.works.log.say(None, places, said);
                 String::new()
             }
         }
@@ -99,8 +92,8 @@ impl TanacodeApp {
 
     /// 作業中に、スマホの Claude アプリか claude.ai から来た依頼（文が届いていなければ空）を記録します。
     pub(super) fn log_remote(&self, index: usize, prompt: &str) {
-        let place = self.agents[index].chat_place();
+        let place = self.core.agents[index].chat_place();
         let said = Said::text(&UserText::Unknown, prompt);
-        self.works.log.say(None, vec![place], said);
+        self.core.works.log.say(None, vec![place], said);
     }
 }

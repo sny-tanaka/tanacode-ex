@@ -17,6 +17,13 @@ fn core(db: Option<Db>) -> Core {
         saved: Saved::default(),
         thread_names: ThreadNames::default(),
         post_archive: PostArchive::default(),
+        rt: tokio::runtime::Runtime::new().unwrap(),
+        l: L10n::load(true),
+        agents: Vec::new(),
+        archived_agents: HashMap::new(),
+        terminals: Default::default(),
+        browsers: crate::browser::Browsers::new(None),
+        background: Default::default(),
     })
 }
 
@@ -126,6 +133,8 @@ fn コアと_コアが直接使うモジュールは_画面のライブラリを
         }
     }
     modules.remove("core");
+    // 接続の種類（`main.rs` の型）は、モジュールではない。
+    modules.remove("ProviderKind");
     assert!(modules.contains("db") && modules.contains("image_dirs"));
     for module in modules {
         let mut files = sources(&module);

@@ -30,13 +30,13 @@ impl TanacodeApp {
     /// アーカイブしていないエージェント。
     pub(super) fn live_agent(&self, key: &str) -> Option<usize> {
         self.agent_index(key)
-            .filter(|&index| !self.agents[index].archived)
+            .filter(|&index| !self.core.agents[index].archived)
     }
 
     /// エージェントの画面に出す中身と、今できない操作の理由。
     fn agent_info(&mut self, index: usize, now: f64) -> Value {
         let talk = self.talk_info(index, now);
-        let agent = &self.agents[index];
+        let agent = &self.core.agents[index];
         let master = self.mastered_channel(index).is_some();
         let channel = self.core.channel_index(&agent.channel);
         let swap = channel.and_then(|channel| self.master_swap_check(channel, index));
@@ -51,7 +51,7 @@ impl TanacodeApp {
             // 交代の操作を出さないときは null、出すが今は押せないときは理由の文、押せるなら空。
             "swap": swap.map(|check| match check {
                 Ok(()) => String::new(),
-                Err(block) => self.l.t(block.note_key()),
+                Err(block) => self.core.l.t(block.note_key()),
             }),
             "archive": self.archive_block(index).unwrap_or_default(),
             "talk": talk,
@@ -68,21 +68,21 @@ impl TanacodeApp {
                 .filter(|part| !part.is_empty())
                 .collect::<Vec<_>>()
                 .join(" · "),
-            None => self.l.t("template_default_connection"),
+            None => self.core.l.t("template_default_connection"),
         }
     }
 
     /// アーカイブできない理由（`archive_agent` が断るときと同じ文）。
     fn archive_block(&self, index: usize) -> Option<String> {
-        if self.agents[index].busy {
-            Some(self.l.t("archive_busy"))
+        if self.core.agents[index].busy {
+            Some(self.core.l.t("archive_busy"))
         } else {
-            let key = &self.agents[index].key;
+            let key = &self.core.agents[index].key;
             self.core
                 .channels
                 .iter()
                 .any(|channel| &channel.master == key)
-                .then(|| self.l.t("archive_master"))
+                .then(|| self.core.l.t("archive_master"))
         }
     }
 
@@ -95,11 +95,11 @@ impl TanacodeApp {
     }
 
     fn make_master_from_phone(&mut self, index: usize) -> Value {
-        let channel = self.core.channel_index(&self.agents[index].channel);
+        let channel = self.core.channel_index(&self.core.agents[index].channel);
         match channel.and_then(|channel| Some((channel, self.master_swap_check(channel, index)?))) {
             None => json!({ "state": "gone" }),
             Some((_, Err(block))) => {
-                json!({ "state": "refused", "reason": self.l.t(block.note_key()) })
+                json!({ "state": "refused", "reason": self.core.l.t(block.note_key()) })
             }
             Some((channel, Ok(()))) => {
                 self.make_master_with_undo(channel, index);
@@ -148,8 +148,8 @@ impl TanacodeApp {
         {
             return json!({ "state": "gone" });
         }
-        if self.preparing_worktrees.contains(key) {
-            let reason = self.l.t("worktree_cleanup_preparing");
+        if self.core.preparing_worktrees.contains(key) {
+            let reason = self.core.l.t("worktree_cleanup_preparing");
             return json!({ "state": "refused", "reason": reason });
         }
         self.phone_tools.cleanup_failures.remove(key);
@@ -176,12 +176,12 @@ impl TanacodeApp {
             .core
             .delete_in_progress(crate::archive_retention::Kind::Agent, key)
         {
-            return refused(self.l.t("archive_restore_deleting"));
+            return refused(self.core.l.t("archive_restore_deleting"));
         }
         if self.restore_agent(key) {
             json!({ "state": "done" })
         } else {
-            refused(self.l.t("remote_app_error_failed"))
+            refused(self.core.l.t("remote_app_error_failed"))
         }
     }
 }

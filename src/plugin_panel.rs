@@ -270,7 +270,7 @@ impl TanacodeApp {
     /// 知らせを受けても何もしないので、Runtime が受け持つサーバーを探す手間を省く）。
     pub(super) fn refresh_lsp_unserved(&mut self, index: usize) {
         let off = self.core.settings.lsp_recommendation_off;
-        let agent = &self.agents[index];
+        let agent = &self.core.agents[index];
         agent
             .lsp_unserved
             .store(!off && !agent.lsp_shown, Ordering::Relaxed);
@@ -278,7 +278,7 @@ impl TanacodeApp {
 
     /// 頼んだ先（今のエージェントと、その作業フォルダと追加フォルダ）。
     pub(super) fn plugin_target(&self, index: usize) -> Option<Target> {
-        let agent = self.agents.get(index)?;
+        let agent = self.core.agents.get(index)?;
         Some(Target {
             agent: agent.key.clone(),
             workspace: agent.workspace.clone()?,
@@ -294,7 +294,7 @@ impl TanacodeApp {
             self.refresh_lsp_unserved(index);
             return;
         }
-        let agent = &self.agents[index];
+        let agent = &self.core.agents[index];
         let recommendation = &mut self.agent_views.of_mut(&agent.key).lsp_recommendation;
         if agent.lsp_shown || recommendation.job.is_some() {
             return;
@@ -314,7 +314,7 @@ impl TanacodeApp {
         let ctx = self.ctx.clone();
         let file = path.to_owned();
         let mut answer = WakeOnDrop::new(Some(answer));
-        self.rt.spawn(async move {
+        self.core.rt.spawn(async move {
             let offer = find_offer(&roots, &file, off, |command| {
                 let folder = workspace.clone();
                 async move { crate::lsp::on_login_path(&command, &folder).await }
@@ -333,7 +333,7 @@ impl TanacodeApp {
         let task_action = action.clone();
         let folder = target.workspace.clone();
         let mut answer = WakeOnDrop::new(Some(answer));
-        self.rt.spawn(async move {
+        self.core.rt.spawn(async move {
             let result = match find_cli(fixed).await {
                 None => Err(CliError::Missing),
                 Some(cli) => plugin_cli::act(&cli, &folder, &task_action)
@@ -362,7 +362,8 @@ impl TanacodeApp {
     /// 確認を付けたままにしてよいか（頼んだエージェントがアーカイブされておらず、今の作業フォルダ・追加フォルダが
     /// 頼んだときと同じ）。
     fn plugin_command_current(&self, index: usize, pending: &PendingCommand) -> bool {
-        !self.agents[index].archived && self.plugin_target(index).as_ref() == Some(&pending.target)
+        !self.core.agents[index].archived
+            && self.plugin_target(index).as_ref() == Some(&pending.target)
     }
 
     /// 付けたままにできない確認（アーカイブした・フォルダが変わった）を捨てて知らせます（入力欄の上と欄の出し方を
@@ -375,7 +376,8 @@ impl TanacodeApp {
         self.agent_view_mut(index).plugin_commands = kept;
         for pending in dropped {
             self.notify_warning(
-                self.l
+                self.core
+                    .l
                     .t("plugin_command_dropped")
                     .replace("{plugin}", &pending.action.plugin),
             );
@@ -386,7 +388,7 @@ impl TanacodeApp {
     /// 合わせた追加フォルダ）。
     pub(super) fn plugin_folder_set(&self) -> BTreeMap<PathBuf, (Vec<String>, Vec<PathBuf>)> {
         let mut set: BTreeMap<PathBuf, (Vec<String>, Vec<PathBuf>)> = BTreeMap::new();
-        for agent in self.agents.iter().filter(|agent| !agent.archived) {
+        for agent in self.core.agents.iter().filter(|agent| !agent.archived) {
             let Some(workspace) = &agent.workspace else {
                 continue;
             };
@@ -491,7 +493,7 @@ impl TanacodeApp {
             let ctx = self.ctx.clone();
             let folder = workspace.clone();
             let mut answer = WakeOnDrop::new(Some(answer));
-            let task = self.rt.spawn(async move {
+            let task = self.core.rt.spawn(async move {
                 let result = match find_cli(fixed).await {
                     None => Err(CliError::Missing),
                     Some(cli) => plugin_cli::list(&cli, &folder)
@@ -554,9 +556,9 @@ impl TanacodeApp {
         for (target, action, result, discard) in finished {
             self.finish_plugin_action(target, action, result, discard);
         }
-        for index in 0..self.agents.len() {
+        for index in 0..self.core.agents.len() {
             self.prune_plugin_commands(index);
-            let agent = &mut self.agents[index];
+            let agent = &mut self.core.agents[index];
             let recommendation = &mut self.agent_views.of_mut(&agent.key).lsp_recommendation;
             let Some((path, mut answer)) = recommendation.job.take() else {
                 continue;
@@ -585,19 +587,20 @@ impl TanacodeApp {
         result: Result<Outcome, CliError>,
         discard: bool,
     ) {
-        let (succeeded, message) = outcome_text(&self.l, &action, &result);
+        let (succeeded, message) = outcome_text(&self.core.l, &action, &result);
         let shown = match &result {
             Ok(outcome) if !succeeded => outcome.shown.clone(),
             _ => None,
         };
         let index = self
             .agent_index(&target.agent)
-            .filter(|index| !self.agents[*index].archived)
+            .filter(|index| !self.core.agents[*index].archived)
             .filter(|_| !(discard && shown.is_some()));
         let Some(index) = index else {
             if shown.is_some() {
                 self.notify_warning(
-                    self.l
+                    self.core
+                        .l
                         .t("plugin_command_dropped")
                         .replace("{plugin}", &action.plugin),
                 );
@@ -636,11 +639,11 @@ impl TanacodeApp {
             // `reload_plugins` が、その作業フォルダの知らせも読み直す。
             self.reload_plugins(index);
         } else {
-            self.agents[index].items.push(ChatItem::Notice {
+            self.core.agents[index].items.push(ChatItem::Notice {
                 text: message,
                 kind: NoticeKind::Error,
             });
-            self.agents[index].news += 1;
+            self.core.agents[index].news += 1;
         }
     }
 
@@ -650,12 +653,13 @@ impl TanacodeApp {
         let dropped = std::mem::take(&mut self.agent_view_mut(index).plugin_commands);
         for pending in dropped {
             self.notify_warning(
-                self.l
+                self.core
+                    .l
                     .t("plugin_command_dropped")
                     .replace("{plugin}", &pending.action.plugin),
             );
         }
-        let key = self.agents[index].key.clone();
+        let key = self.core.agents[index].key.clone();
         // 動いている仕事の答えが、戻したあとに届いても、確認は付けない。
         for job in &mut self.plugin_panel.jobs {
             if job.target.agent == key {
@@ -674,11 +678,12 @@ impl TanacodeApp {
             return;
         }
         // 許すときにもう一度確かめる（アーカイブした・フォルダが変わったなら動かさずに捨てて知らせる）。
-        if pending.target.agent != self.agents[index].key
+        if pending.target.agent != self.core.agents[index].key
             || !self.plugin_command_current(index, &pending)
         {
             self.notify_warning(
-                self.l
+                self.core
+                    .l
                     .t("plugin_command_dropped")
                     .replace("{plugin}", &pending.action.plugin),
             );
@@ -713,9 +718,9 @@ impl TanacodeApp {
         if self.agent_view(index).plugin_commands.is_empty() {
             return;
         }
-        let l = self.l.clone();
-        let name = self.agents[index].name.clone();
-        let busy = self.plugin_busy_for(&self.agents[index].key);
+        let l = self.core.l.clone();
+        let name = self.core.agents[index].name.clone();
+        let busy = self.plugin_busy_for(&self.core.agents[index].key);
         let mut answer = None;
         for (position, pending) in self.agent_view(index).plugin_commands.iter().enumerate() {
             if let Some(run) = conversation::plugin_command_card(ui, &l, &name, pending, !busy) {
@@ -735,8 +740,8 @@ impl TanacodeApp {
         };
         // 入れている途中と、このエージェントでほかの仕事が動いている間は、操作を出さない（2 回動かさない）。
         let installing = self.agent_view(index).lsp_recommendation.installing
-            || self.plugin_busy_for(&self.agents[index].key);
-        let l = self.l.clone();
+            || self.plugin_busy_for(&self.core.agents[index].key);
+        let l = self.core.l.clone();
         if let Some(action) =
             conversation::lsp_recommendation_card(ui, &l, &offer, &path, installing)
         {
@@ -755,7 +760,7 @@ impl TanacodeApp {
         match action {
             conversation::RecommendAction::Install => {
                 let Some(target) = self.plugin_target(index) else {
-                    self.notify_error(self.l.t("channel_folder_choose"));
+                    self.notify_error(self.core.l.t("channel_folder_choose"));
                     return;
                 };
                 self.agent_view_mut(index).lsp_recommendation.installing = true;
@@ -780,7 +785,7 @@ impl TanacodeApp {
                 self.agent_view_mut(index).lsp_recommendation.offer = None;
                 self.core.settings.lsp_recommendation_off = true;
                 self.save_settings();
-                for index in 0..self.agents.len() {
+                for index in 0..self.core.agents.len() {
                     self.refresh_lsp_unserved(index);
                 }
             }
@@ -791,7 +796,7 @@ impl TanacodeApp {
     /// Claude Code の `/plugin`）。読めなかった言語サーバーの設定と、CLI が読めなかったと言う
     /// プラグインだけを出し、何も無ければそう書く。
     pub(super) fn plugins_section(&mut self, ui: &mut Ui) {
-        let l = self.l.clone();
+        let l = self.core.l.clone();
         let busy = self.plugin_panel.busy();
         let mut reload = false;
         ui.add_enabled_ui(!busy, |ui| {
@@ -892,7 +897,7 @@ impl TanacodeApp {
     /// 読めなかった物のうち、まだ知らせていない物を「知らせた」にします（`/reload-plugins` が会話に出した物を、
     /// 右下で二度出さない）。
     pub(super) fn mark_plugin_problems_notified(&mut self, workspace: &Path) {
-        let keys: Vec<ProblemKey> = plugin_sections(&self.l, &self.plugin_panel)
+        let keys: Vec<ProblemKey> = plugin_sections(&self.core.l, &self.plugin_panel)
             .into_iter()
             .flat_map(|section| section.problems)
             .flat_map(|problem| problem.lines)
@@ -911,10 +916,10 @@ impl TanacodeApp {
     /// 全部の作業フォルダの分）。
     pub(super) fn notify_new_plugin_problems(&mut self) {
         let mut fresh = Vec::new();
-        for section in plugin_sections(&self.l, &self.plugin_panel) {
+        for section in plugin_sections(&self.core.l, &self.plugin_panel) {
             // どの置き場の物か（同じわけが別のフォルダにも出たときに見分けられるよう、頭に付ける）。
             let place = match &section.place {
-                SectionPlace::User => self.l.t("plugins_user_place"),
+                SectionPlace::User => self.core.l.t("plugins_user_place"),
                 SectionPlace::Folder { workspace, .. } => short_folder_name(workspace),
             };
             for problem in section.problems {
@@ -930,7 +935,8 @@ impl TanacodeApp {
         }
         if !fresh.is_empty() {
             self.notify_warning(
-                self.l
+                self.core
+                    .l
                     .t("plugins_new_problems")
                     .replace("{items}", &fresh.join("\n")),
             );

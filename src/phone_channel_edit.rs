@@ -46,7 +46,7 @@ impl TanacodeApp {
     }
 
     fn refused(&self, field: &str, key: &str) -> Value {
-        json!({ "state": "refused", "field": field, "reason": self.l.t(key) })
+        json!({ "state": "refused", "field": field, "reason": self.core.l.t(key) })
     }
 
     /// 新しいチャンネルの初めの中身（Mac のダイアログと同じ）と、選べるエージェント定義。
@@ -90,7 +90,7 @@ impl TanacodeApp {
         for (definition, count) in &draft.members {
             for _ in 0..*count {
                 let note = match self.try_add_member(index, Some(definition), None) {
-                    Ok(invited) => invited.shared.then(|| self.l.t("worktree_not_repo")),
+                    Ok(invited) => invited.shared.then(|| self.core.l.t("worktree_not_repo")),
                     Err(reason) => Some(reason),
                 };
                 notes.extend(note.filter(|note| !notes.contains(note)));
@@ -123,6 +123,7 @@ impl TanacodeApp {
     fn archive_channel_from_phone(&mut self, index: usize) -> Value {
         let id = self.core.channels[index].id.clone();
         if self
+            .core
             .agents
             .iter()
             .any(|agent| agent.busy && !agent.archived && agent.channel == id)

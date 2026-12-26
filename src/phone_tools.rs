@@ -29,7 +29,7 @@ fn done() -> Value {
 impl TanacodeApp {
     /// 会話の頭に足す物（入力欄の上のカード）。
     pub(super) fn phone_tools_head(&self, index: usize) -> Value {
-        let agent = &self.agents[index];
+        let agent = &self.core.agents[index];
         let view = self.agent_view(index);
         let busy = self.plugin_busy_for(&agent.key);
         let offer = view.lsp_recommendation.offer.as_ref().map(|(offer, path)| {
@@ -40,7 +40,7 @@ impl TanacodeApp {
             json!({
                 "id": offer.id,
                 "text": self
-                    .l
+                    .core.l
                     .t("lsp_recommend_body")
                     .replace("{plugin}", &offer.id)
                     .replace("{file}", &file)
@@ -54,6 +54,7 @@ impl TanacodeApp {
             .iter()
             .map(|pending| {
                 let place = self
+                    .core
                     .l
                     .t("plugin_command_place")
                     .replace("{agent}", &format!("@{}", agent.name))
@@ -64,8 +65,8 @@ impl TanacodeApp {
                     .iter()
                     .map(|(key, value)| {
                         let heading = match key.as_str() {
-                            "command" => self.l.t("plugin_command_field_command"),
-                            "plugin" => self.l.t("plugin_command_field_plugin"),
+                            "command" => self.core.l.t("plugin_command_field_command"),
+                            "plugin" => self.core.l.t("plugin_command_field_plugin"),
                             _ => key.clone(),
                         };
                         format!("{heading}: {value}")
@@ -76,7 +77,7 @@ impl TanacodeApp {
                     "id": pending.shown.sha256,
                     "plugin": pending.action.plugin,
                     "text": self
-                        .l
+                        .core.l
                         .t("plugin_command_confirm")
                         .replace("{plugin}", &pending.action.plugin),
                     "place": place,
@@ -100,7 +101,7 @@ impl TanacodeApp {
         let Some(offer) = offer else {
             return json!({ "state": "gone" });
         };
-        let key = self.agents[index].key.clone();
+        let key = self.core.agents[index].key.clone();
         if self.agent_view(index).lsp_recommendation.installing || self.plugin_busy_for(&key) {
             return done();
         }
@@ -136,8 +137,8 @@ impl TanacodeApp {
 
     /// プロバイダーのツールの入り切りと、MCP サーバーの一覧。
     pub(super) fn tools_for_phone(&self, index: usize) -> Value {
-        let l = &self.l;
-        let agent = &self.agents[index];
+        let l = &self.core.l;
+        let agent = &self.core.agents[index];
         let builtins = [
             (
                 "web_search",
@@ -177,7 +178,7 @@ impl TanacodeApp {
 
     fn server_for_phone(&self, server: &mcp::ServerStatus) -> Value {
         use mcp::ServerState as State;
-        let l = &self.l;
+        let l = &self.core.l;
         let (tone, state) = match &server.state {
             State::Connected(tools) => (
                 "ok",
@@ -238,7 +239,7 @@ impl TanacodeApp {
     }
 
     pub(super) fn set_builtin_from_phone(&mut self, index: usize, id: &str, on: bool) -> Value {
-        let agent = &mut self.agents[index];
+        let agent = &mut self.core.agents[index];
         match id {
             "web_search" => agent.builtins.web_search = on,
             "image_generation" => agent.builtins.image_generation = on,
@@ -256,8 +257,8 @@ impl TanacodeApp {
         act: &ServerAct,
     ) -> Value {
         let gone = json!({ "state": "gone" });
-        let hub = self.agents[index].mcp.clone();
-        let Some(root) = &self.agents[index].workspace else {
+        let hub = self.core.agents[index].mcp.clone();
+        let Some(root) = &self.core.agents[index].workspace else {
             return gone;
         };
         let list = hub.status(&mcp::load(root));

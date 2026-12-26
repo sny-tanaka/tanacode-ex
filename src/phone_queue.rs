@@ -27,26 +27,15 @@ pub(super) struct QueueHead {
     pub start: Option<String>,
 }
 
-/// 人の依頼が受け箱から無くなったわけ。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum QueueEnd {
-    /// 始まった。
-    Started,
-    /// Mac の入力欄に戻した。
-    Cancelled,
-    /// 取り消したスマホ（頼みの印）が受け取った。
-    Taken(String),
-}
-
 impl TanacodeApp {
     /// エージェントの順番待ちの見出し。予約の控えを見るので、呼ぶ側が先に `refresh_schedule_cache` を呼びます。
     pub(super) fn queue_head(&self, index: usize) -> QueueHead {
-        let agent = &self.agents[index];
+        let agent = &self.core.agents[index];
         if self.update_holds() {
             let after = self.hold_after();
             return QueueHead {
                 icon: wait_icon(after),
-                title: self.l.t(after.texts().queue_title),
+                title: self.core.l.t(after.texts().queue_title),
                 note: None,
                 start: None,
             };
@@ -79,8 +68,8 @@ impl TanacodeApp {
         };
         QueueHead {
             icon: Icon::ListView,
-            title: self.l.t("queue_title"),
-            note: note.map(|key| self.l.t(key)),
+            title: self.core.l.t("queue_title"),
+            note: note.map(|key| self.core.l.t(key)),
             start,
         }
     }
@@ -98,7 +87,11 @@ impl TanacodeApp {
 
     /// どの依頼も始められない理由（worktree の用意・先に送る予約）。
     fn queue_note_first(&self, index: usize) -> Option<&'static str> {
-        if self.preparing_worktrees.contains(&self.agents[index].key) {
+        if self
+            .core
+            .preparing_worktrees
+            .contains(&self.core.agents[index].key)
+        {
             Some("queue_note_worktree")
         } else if self.scheduled_ahead(index, &[By::UsageLimit]) {
             Some("queue_note_usage")
@@ -111,10 +104,10 @@ impl TanacodeApp {
 
     /// `queue_note_first` のほかの理由（前のアプリの片付け・始められない設定・いまの作業）。
     fn queue_note_last(&self, index: usize, root: Option<&str>) -> Option<&'static str> {
-        let agent = &self.agents[index];
-        if (self.reaping)() {
+        let agent = &self.core.agents[index];
+        if (self.core.reaping)() {
             Some("queue_note_reaping")
-        } else if self.stalled_inboxes.contains_key(&agent.key) {
+        } else if self.core.stalled_inboxes.contains_key(&agent.key) {
             Some("queue_note_stalled")
         } else if agent.busy && self.steers_next(index, root) {
             Some("queue_note_step")
@@ -126,7 +119,7 @@ impl TanacodeApp {
     /// 今の作業を止めると、続けて始まる依頼があるか（止めている人の依頼は始まらない。許しのあとに始め直す `/名前` は、止めると
     /// 捨てる。`cancel_agent`）。`queue_head` と同じく、予約の控えを先に新しくしておきます。
     pub(super) fn next_waits(&self, index: usize) -> bool {
-        let agent = &self.agents[index];
+        let agent = &self.core.agents[index];
         let held = agent.holds_typed();
         !self.inbox_held_now(index)
             // 渡している途中の依頼も、届く前に止めれば次の作業として始まる。
@@ -138,22 +131,22 @@ impl TanacodeApp {
 
     /// 人の依頼 `id` が受け箱から無くなったわけを覚えます。
     pub(super) fn note_queue_end(&mut self, id: String, end: QueueEnd) {
-        self.queue_ends.push_back((id, end));
-        if self.queue_ends.len() > ENDS_KEPT {
-            self.queue_ends.pop_front();
+        self.core.queue_ends.push_back((id, end));
+        if self.core.queue_ends.len() > ENDS_KEPT {
+            self.core.queue_ends.pop_front();
         }
     }
 
     /// スマホの会話に出す、順番待ちまわりの欄（`head` に足す物）。
     pub(super) fn queue_for_phone(&self, index: usize) -> Value {
-        let agent = &self.agents[index];
+        let agent = &self.core.agents[index];
         let rows: Vec<Value> = agent
             .queue_rows()
             .filter_map(|(delivery, unsure)| {
                 let typed = delivery.typed()?;
                 let quote = entry_quote::of_delivery(delivery)
                     .map(|quote| self.entry_quote_view(index, &quote));
-                let label = |view: &quote::QuoteView| view.boxed_label(&self.l);
+                let label = |view: &quote::QuoteView| view.boxed_label(&self.core.l);
                 Some(json!({
                     // 付いている引用の、読み上げの 1 行（無ければ null）と、一部だけの引用なら「一部」。
                     "quote": quote.as_ref().map(|view| truncate_chars(&label(view), 200)),
@@ -200,13 +193,13 @@ impl TanacodeApp {
             QueueAction::RowText { row } => return self.phone_row_text(index, row),
             QueueAction::Start { id } => {
                 if self.queue_head(index).start.as_ref() == Some(id) {
-                    self.agents[index].latest += 1;
+                    self.core.agents[index].latest += 1;
                     self.release_typed(index);
                 }
             }
             QueueAction::Resend { id } => self.resend_unsure(index, id),
             QueueAction::Offer { resume } => {
-                if self.agents[index].resume_offer && !self.agents[index].busy {
+                if self.core.agents[index].resume_offer && !self.core.agents[index].busy {
                     if *resume {
                         self.resume_interrupted(index);
                     } else {
@@ -215,7 +208,7 @@ impl TanacodeApp {
                 }
             }
             QueueAction::Stop { run } => {
-                if self.agents[index].busy && self.agents[index].run_id == *run {
+                if self.core.agents[index].busy && self.core.agents[index].run_id == *run {
                     self.cancel_agent(index);
                 }
             }
@@ -224,7 +217,7 @@ impl TanacodeApp {
     }
 
     fn queued_position(&self, index: usize, id: &str) -> Option<usize> {
-        self.agents[index]
+        self.core.agents[index]
             .inbox
             .iter()
             .position(|delivery| delivery.typed().is_some_and(|typed| typed.id == id))
@@ -233,16 +226,17 @@ impl TanacodeApp {
     /// 取り消しの 1 段目。何度頼まれても、同じ依頼の文と添付を返します（あとから頼んだスマホの物になる）。
     fn take_queued(&mut self, index: usize, id: &str, token: &str) -> Value {
         // 届いたか分からない依頼も、取り消す途中の印を付けて受け箱に入れる（印がある間は始まらない）。
-        self.agents[index].requeue_unsure(id);
+        self.core.agents[index].requeue_unsure(id);
         let Some(position) = self.queued_position(index, id) else {
             let started = self
+                .core
                 .queue_ends
                 .iter()
                 .any(|(ended, end)| ended == id && *end == QueueEnd::Started)
-                || self.agents[index].hands_over(id);
+                || self.core.agents[index].hands_over(id);
             return json!({ "state": if started { "started" } else { "gone" } });
         };
-        let delivery = &mut self.agents[index].inbox[position];
+        let delivery = &mut self.core.agents[index].inbox[position];
         let DeliveryReason::Typed(typed) = &mut delivery.reason else {
             return json!({ "state": "gone" });
         };
@@ -260,7 +254,7 @@ impl TanacodeApp {
         // 引用は ID と、札に出す中身で渡し、送り直すときに ID が戻って来る。
         if let Some(quote) = quote {
             let view = self.entry_quote_view(index, &quote);
-            value["quote"] = entry_quote::for_phone(&self.l, (&quote.post, quote.part), &view);
+            value["quote"] = entry_quote::for_phone(&self.core.l, (&quote.post, quote.part), &view);
         }
         value
     }
@@ -299,18 +293,23 @@ impl TanacodeApp {
     fn queued_taken(&mut self, index: usize, id: &str, token: &str) -> Value {
         let state = |mine: bool| json!({ "state": if mine { "returned" } else { "gone" } });
         let Some(position) = self.queued_position(index, id) else {
-            let end = self.queue_ends.iter().rev().find(|(ended, _)| ended == id);
+            let end = self
+                .core
+                .queue_ends
+                .iter()
+                .rev()
+                .find(|(ended, _)| ended == id);
             return state(
                 end.is_none_or(|(_, end)| matches!(end, QueueEnd::Taken(by) if by == token)),
             );
         };
-        let mine = self.agents[index].inbox[position]
+        let mine = self.core.agents[index].inbox[position]
             .typed()
             .is_some_and(|typed| typed.leaving.as_deref() == Some(token));
         if !mine {
             return state(false);
         }
-        if let Some(delivery) = self.agents[index].inbox.remove(position) {
+        if let Some(delivery) = self.core.agents[index].inbox.remove(position) {
             self.note_queue_end(id.to_owned(), QueueEnd::Taken(token.to_owned()));
             self.save_agent(index);
             // スマホには送る前の写しを別に渡してある。

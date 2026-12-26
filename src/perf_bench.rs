@@ -284,7 +284,7 @@ fn measure(channels: usize, posts: usize, screen: Screen) {
     let per_sec = 1000.0 / delay.max(1000.0 / 60.0);
     println!(
         "PERF screen={screen:?} channels={channels} agents={} posts={posts} fill={fill:.0}ms frame_median={median:.2}ms frame_max={max:.2}ms idle_delay={delay:.0}ms idle_frames_per_sec={per_sec:.1} idle_cpu={:.2}%",
-        harness.state().agents.len(),
+        harness.state().core.agents.len(),
         median * per_sec / 10.0
     );
 }
@@ -413,10 +413,10 @@ fn perf_bench_idle() {
         .unwrap_or(0);
     println!(
         "PERFIDLE agents={} waiting_index={waiting} name={}",
-        harness.state().agents.len(),
-        harness.state().agents[waiting].name
+        harness.state().core.agents.len(),
+        harness.state().core.agents[waiting].name
     );
-    harness.state_mut().agents[waiting].pending_permission = Some(PendingPermission {
+    harness.state_mut().core.agents[waiting].pending_permission = Some(PendingPermission {
         number: 1,
         agent: "x".to_owned(),
         description: None,
@@ -460,8 +460,8 @@ fn perf_bench_idle() {
         .entry(egui::ViewportId::ROOT)
         .or_default();
     root.focused = Some(true);
-    harness.state_mut().agents[waiting].pending_permission = None;
-    harness.state_mut().agents[waiting].busy = true;
+    harness.state_mut().core.agents[waiting].pending_permission = None;
+    harness.state_mut().core.agents[waiting].busy = true;
     for _ in 0..5 {
         harness.step();
     }

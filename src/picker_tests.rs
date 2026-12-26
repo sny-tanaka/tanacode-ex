@@ -14,7 +14,7 @@ fn answer(app: &mut TanacodeApp, paths: &[PathBuf]) {
 }
 
 fn key(app: &TanacodeApp, index: usize) -> String {
-    app.agents[index].key.clone()
+    app.core.agents[index].key.clone()
 }
 
 /// ウィンドウが隠れているときと同じく、描かずに 1 回進める。
@@ -81,12 +81,12 @@ fn 選択中もスマホの一覧とエージェントの出来事と投稿が�
         seen.agent = Some("view:threads".to_owned());
         seen.visible = true;
     });
-    app.agents[2]
+    app.core.agents[2]
         .tx
         .send(UiEvent::Delta("途中まで".to_owned()))
         .unwrap();
     let (post, _) = app.publish(0, Member::User, "選択中の投稿".to_owned(), None, 0.0);
-    app.agents[2].name = "renamed".to_owned();
+    app.core.agents[2].name = "renamed".to_owned();
     app.remote_published = f64::NEG_INFINITY;
     advance(&mut app);
     assert!(app.picker.active());
@@ -95,7 +95,7 @@ fn 選択中もスマホの一覧とエージェントの出来事と投稿が�
     assert!(!snapshot.waits_for("view:threads"));
     assert!(app.core.channels[0].find(&post).is_some());
     assert!(
-        app.agents[2].items.iter().any(
+        app.core.agents[2].items.iter().any(
             |item| matches!(item, ChatItem::Assistant { text, .. } if text.contains("途中まで"))
         )
     );
@@ -105,7 +105,7 @@ fn 選択中もスマホの一覧とエージェントの出来事と投稿が�
     advance(&mut app);
     assert!(!app.picker.active());
     let index = app.agent_index(&agent).unwrap();
-    assert_eq!(app.agents[index].workspace, Some(folder));
+    assert_eq!(app.core.agents[index].workspace, Some(folder));
 }
 
 #[test]
@@ -126,49 +126,49 @@ fn 同時に選べるのは1つだけで_選択中はメニューのショート
     let app = harness.state_mut();
     assert!(app.channel_draft.is_none());
     assert!(app.menu_queue.take().is_empty());
-    let before = app.agents[1].added_folders.clone();
+    let before = app.core.agents[1].added_folders.clone();
     let folder = tempfile::tempdir().unwrap();
     answer(app, &[folder.path().to_path_buf()]);
     // 先に始めた作業フォルダの選択だけが反映される。
-    assert_eq!(app.agents[1].workspace.as_deref(), Some(folder.path()));
-    assert_eq!(app.agents[1].added_folders, before);
+    assert_eq!(app.core.agents[1].workspace.as_deref(), Some(folder.path()));
+    assert_eq!(app.core.agents[1].added_folders, before);
 }
 
 #[test]
 fn エージェントの作業フォルダは_選び始めたエージェントに入り_作業が始まっていたら変えない() {
     let (mut app, _, dir) = app();
-    let before = app.agents[1].workspace.clone();
+    let before = app.core.agents[1].workspace.clone();
     let folder = dir.path().join("picked");
     app.select_agent(1);
     app.select_workspace();
     answer(&mut app, &[]);
-    assert_eq!(app.agents[1].workspace, before);
+    assert_eq!(app.core.agents[1].workspace, before);
     // 選択中に、作業が始まった。終わっていても変えない。
     for busy in [true, false] {
-        app.agents[1].busy = false;
+        app.core.agents[1].busy = false;
         app.select_workspace();
-        app.agents[1].busy = busy;
-        app.agents[1].run_id = store::new_id();
+        app.core.agents[1].busy = busy;
+        app.core.agents[1].run_id = store::new_id();
         answer(&mut app, std::slice::from_ref(&folder));
-        assert_eq!(app.agents[1].workspace, before);
-        assert_eq!(app.last_error, app.l.t("picker_agent_started"));
+        assert_eq!(app.core.agents[1].workspace, before);
+        assert_eq!(app.last_error, app.core.l.t("picker_agent_started"));
     }
     // 別のエージェントを表示し、並びが変わっても、選び始めたエージェントに入る。
     let agent = key(&app, 1);
     app.select_workspace();
     app.select_agent(2);
-    app.agents.swap(1, 2);
+    app.core.agents.swap(1, 2);
     answer(&mut app, std::slice::from_ref(&folder));
-    assert_eq!(app.agents[2].key, agent);
-    assert_eq!(app.agents[2].workspace, Some(folder.clone()));
-    assert_eq!(app.agents[1].workspace, before);
+    assert_eq!(app.core.agents[2].key, agent);
+    assert_eq!(app.core.agents[2].workspace, Some(folder.clone()));
+    assert_eq!(app.core.agents[1].workspace, before);
     // アーカイブ済みなら変えない。
     app.select_agent(1);
     app.select_workspace();
-    app.agents[1].archived = true;
+    app.core.agents[1].archived = true;
     answer(&mut app, &[folder]);
-    assert_eq!(app.agents[1].workspace, before);
-    assert_eq!(app.last_error, app.l.t("picker_agent_gone"));
+    assert_eq!(app.core.agents[1].workspace, before);
+    assert_eq!(app.last_error, app.core.l.t("picker_agent_gone"));
 }
 
 #[test]
@@ -178,18 +178,18 @@ fn 追加フォルダは作業中でも入り_エージェントがいなけれ�
     app.select_agent(1);
     app.add_folder();
     answer(&mut app, &[]);
-    assert!(app.agents[1].added_folders.is_empty());
+    assert!(app.core.agents[1].added_folders.is_empty());
     app.add_folder();
     app.select_agent(2);
-    app.agents[1].busy = true;
+    app.core.agents[1].busy = true;
     answer(&mut app, &[outside.path().to_path_buf()]);
-    assert_eq!(app.agents[1].added_folders.len(), 1);
-    assert!(app.agents[2].added_folders.is_empty());
+    assert_eq!(app.core.agents[1].added_folders.len(), 1);
+    assert!(app.core.agents[2].added_folders.is_empty());
     app.add_folder();
-    app.agents[2].archived = true;
+    app.core.agents[2].archived = true;
     answer(&mut app, &[outside.path().to_path_buf()]);
-    assert!(app.agents[2].added_folders.is_empty());
-    assert_eq!(app.last_error, app.l.t("picker_agent_gone"));
+    assert!(app.core.agents[2].added_folders.is_empty());
+    assert_eq!(app.last_error, app.core.l.t("picker_agent_gone"));
 }
 
 #[test]
@@ -221,7 +221,7 @@ fn チャンネルの作業フォルダは_選び始めたチャンネルに入�
     app.core.channels[0].archived = true;
     answer(&mut app, &[dir.path().to_path_buf()]);
     assert_eq!(app.core.channels[0].workspace, Some(folder));
-    assert_eq!(app.last_error, app.l.t("picker_channel_gone"));
+    assert_eq!(app.last_error, app.core.l.t("picker_channel_gone"));
 }
 
 #[test]
@@ -323,10 +323,10 @@ fn 添付は_別の場所を表示していても選び始めた入力欄に入�
     // エージェントの入力欄が無くなっていたら捨てて知らせる。
     let agent = ComposerKey::Agent(key(&app, 1));
     app.pick_attachments(agent.clone());
-    app.agents[1].archived = true;
+    app.core.agents[1].archived = true;
     answer(&mut app, &[file]);
     assert!(!app.attachments.contains_key(&agent));
-    assert_eq!(app.last_error, app.l.t("picker_place_gone"));
+    assert_eq!(app.last_error, app.core.l.t("picker_place_gone"));
 }
 
 #[test]
@@ -339,7 +339,7 @@ fn 書き出しは対象が消えていても保存し_開いているダイア�
     assert!(app.exporting.is_some());
     assert!(!to.exists());
     app.pick_export("work.html".to_owned(), "<p>2</p>".to_owned());
-    app.agents[1].archived = true;
+    app.core.agents[1].archived = true;
     answer(&mut app, std::slice::from_ref(&to));
     assert_eq!(std::fs::read_to_string(&to).unwrap(), "<p>2</p>");
     assert!(app.exporting.is_none());
@@ -375,7 +375,10 @@ fn 添付ファイルは選んだ場所に保存し_元が無ければ知らせ�
         app.settle_attachments();
         !app.last_error.is_empty()
     });
-    assert!(app.last_error.contains(&app.l.t("attached_save_failed")));
+    assert!(
+        app.last_error
+            .contains(&app.core.l.t("attached_save_failed"))
+    );
 }
 
 #[test]
@@ -395,7 +398,7 @@ fn 案内の作業フォルダは_最初のチャンネルを作る前だけ入�
 #[test]
 fn 添付のボタンは選択を始める() {
     let (app, _, _dir) = app();
-    let label = app.l.t("attach_button");
+    let label = app.core.l.t("attach_button");
     let mut harness = Harness::builder()
         .with_size(egui::vec2(1440.0, 900.0))
         .allow_missing_glyphs()

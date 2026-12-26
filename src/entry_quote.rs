@@ -202,15 +202,6 @@ pub(super) fn row_actions(
 }
 
 impl Agent {
-    /// 行の ID。無ければ、ここで振ります（スマホに渡した候補があれば、それを使う）。
-    pub(super) fn item_id(&mut self, at: usize) -> String {
-        let mark = self.item_marks.entry(at).or_default();
-        let candidate = mark.candidate.take();
-        mark.id
-            .get_or_insert_with(|| candidate.unwrap_or_else(store::new_id))
-            .clone()
-    }
-
     /// スマホに出す行（終わりから `count` 件に入りうる物）のうち、引用できて ID の無い行に、候補を振ります。候補は保存せず、
     /// 会話をメモリから外すと消えます。
     pub(super) fn offer_rows(&mut self, count: usize) {
@@ -283,23 +274,12 @@ impl Agent {
             times: &self.item_times,
         }
     }
-
-    /// 行を 1 つ外します（後ろの行の印の位置も詰める）。外した行と、その印を返します。
-    pub(super) fn remove_item(&mut self, at: usize) -> (ChatItem, Option<store::EntryMark>) {
-        let item = self.items.remove(at);
-        let mark = self.item_marks.remove(&at);
-        self.item_marks = std::mem::take(&mut self.item_marks)
-            .into_iter()
-            .map(|(place, mark)| (if place > at { place - 1 } else { place }, mark))
-            .collect();
-        (item, mark)
-    }
 }
 
 impl TanacodeApp {
     /// 1 対 1 の会話の 2 人。
     pub(super) fn people(&self, index: usize) -> People {
-        let agent = Member::Agent(self.agents[index].key.clone());
+        let agent = Member::Agent(self.core.agents[index].key.clone());
         People {
             user: (Member::User, self.member_name(&Member::User)),
             agent: (agent.clone(), self.member_name(&agent)),
@@ -309,8 +289,8 @@ impl TanacodeApp {
     /// 入力欄の札に出す中身。
     pub(super) fn entry_quote_view(&self, index: usize, quote: &PostQuote) -> quote::QuoteView {
         let people = self.people(index);
-        self.agents[index].rows().quote_view(
-            &self.l,
+        self.core.agents[index].rows().quote_view(
+            &self.core.l,
             &people,
             (&quote.post, quote.part),
             store::now_secs(),
@@ -321,7 +301,7 @@ impl TanacodeApp {
     /// 添付は残し、引用だけを入れ替えます。
     pub(super) fn quote_entry(&mut self, ui: &Ui, index: usize, at: usize) {
         self.shield_click(ui);
-        let agent = &mut self.agents[index];
+        let agent = &mut self.core.agents[index];
         if agent.items.get(at).and_then(quotable).is_none() {
             return;
         }
@@ -345,7 +325,7 @@ impl TanacodeApp {
     ) -> serde_json::Value {
         use crate::remote_app::{Pick, clip};
         let named = self.read_conversation(index).then(|| {
-            let agent = &self.agents[index];
+            let agent = &self.core.agents[index];
             let (at, text) = agent.named_row(row)?;
             let fit = match pick {
                 Pick::Whole => Fit::All,
@@ -360,12 +340,12 @@ impl TanacodeApp {
         let Some((at, fit)) = named.flatten() else {
             return serde_json::json!({ "state": "gone" });
         };
-        if self.agents[index]
+        if self.core.agents[index]
             .item_marks
             .get(&at)
             .is_none_or(|mark| mark.id.is_none())
         {
-            self.agents[index].item_id(at);
+            self.core.agents[index].item_id(at);
             self.save_agent(index);
         }
         let part = fit.part();
@@ -374,7 +354,7 @@ impl TanacodeApp {
             part,
         };
         let view = self.entry_quote_view(index, &quote);
-        let quote = for_phone(&self.l, (row, part), &view);
+        let quote = for_phone(&self.core.l, (row, part), &view);
         // `fit` は、全体の引用になったのが、選んだとおりか、当てられなかったからか（前の版の画面は読み飛ばす）。
         serde_json::json!({ "state": "quoted", "quote": quote, "fit": fit.name() })
     }
@@ -383,7 +363,7 @@ impl TanacodeApp {
     pub(super) fn phone_row_text(&mut self, index: usize, row: &str) -> serde_json::Value {
         let text = self
             .read_conversation(index)
-            .then(|| self.agents[index].named_row(row).map(|(_, text)| text));
+            .then(|| self.core.agents[index].named_row(row).map(|(_, text)| text));
         match text.flatten() {
             Some(text) => serde_json::json!({ "state": "text", "text": text }),
             None => serde_json::json!({ "state": "gone" }),
@@ -393,7 +373,7 @@ impl TanacodeApp {
     /// 引用の箱を押した: 元の行へ送ります。
     pub(super) fn open_quoted_entry(&mut self, ui: &Ui, index: usize, id: String) {
         self.shield_click(ui);
-        let latest = self.agents[index].latest;
+        let latest = self.core.agents[index].latest;
         let view = self.agent_view_mut(index);
         view.seen_latest = latest;
         view.scroll_to_item = Some(id);
@@ -415,31 +395,31 @@ impl TanacodeApp {
 
     /// 引用した会話の行の文（一部だけの引用なら、その所）と、全文を入れたか。中身は今の行から作り、長い文は頭だけにします。
     fn entry_for_agent(&self, index: usize, quote: &Quoted) -> (String, bool) {
-        let agent = &self.agents[index];
-        let head = self.l.t(if quote.part.is_some() {
+        let agent = &self.core.agents[index];
+        let head = self.core.l.t(if quote.part.is_some() {
             "quote_entry_part_for_agent"
         } else {
             "quote_entry_for_agent"
         });
-        let end = self.l.t("quote_entry_for_agent_end");
+        let end = self.core.l.t("quote_entry_for_agent_end");
         let found = place(&agent.item_marks, &quote.post).and_then(|at| {
             let item = agent.items.get(at)?;
             Some((item, quotable(item)?))
         });
         let Some((item, text)) = found else {
-            let gone = self.l.t("quote_entry_gone_for_agent");
+            let gone = self.core.l.t("quote_entry_gone_for_agent");
             return (format!("{head}\n{gone}\n{end}\n\n"), false);
         };
         let who = match item {
             ChatItem::User(_) => self.member_name(&Member::User),
-            _ => self.l.t("quote_entry_yours"),
+            _ => self.core.l.t("quote_entry_yours"),
         };
         let cited = crate::part::cited(text, matches!(item, ChatItem::User(_)), quote.part);
         let text = match &cited {
             Cited::Whole => text,
             Cited::Part(part) => part,
             Cited::Lost => {
-                let lost = self.l.t("quote_entry_part_lost_for_agent");
+                let lost = self.core.l.t("quote_entry_part_lost_for_agent");
                 return (format!("{head}\n{who}\n{lost}\n{end}\n\n"), false);
             }
         };
@@ -447,7 +427,7 @@ impl TanacodeApp {
         let shown: String = text.chars().take(MAX_QUOTE_CHARS).collect();
         let mut out = format!("{head}\n{who}\n{}", crate::handover::quoted(&shown));
         if cut {
-            out.push_str(&self.l.t("quote_entry_for_agent_cut"));
+            out.push_str(&self.core.l.t("quote_entry_for_agent_cut"));
             out.push('\n');
         }
         out.push_str(&format!("{end}\n\n"));
@@ -472,12 +452,12 @@ impl TanacodeApp {
         crate::handover::open_quotes(prompt, &mut quotes, |quote| {
             self.quoted_for_agent(index, "", quote)
         });
-        self.agents[index].reading_quotes = Some((prompt.clone(), quotes));
+        self.core.agents[index].reading_quotes = Some((prompt.clone(), quotes));
     }
 
     /// 始めたばかりの依頼の発言に、引用した行を記録します（箱に出す）。
     pub(super) fn mark_run_quote(&mut self, index: usize, quote: Option<PostQuote>) {
-        let agent = &mut self.agents[index];
+        let agent = &mut self.core.agents[index];
         if let (Some(quote), Some(at)) = (quote, agent.run_item) {
             let mark = agent.item_marks.entry(at).or_default();
             mark.quote = Some(quote.post);
@@ -489,7 +469,7 @@ impl TanacodeApp {
     /// 取り消した依頼・予約の引用を、入力欄に戻します。欄に別の引用が付いていれば、そちらを残します。
     pub(super) fn restore_entry_quote(&mut self, index: usize, quote: Option<PostQuote>) {
         if let Some(quote) = quote {
-            let key = ComposerKey::Agent(self.agents[index].key.clone());
+            let key = ComposerKey::Agent(self.core.agents[index].key.clone());
             self.quotes.entry(key).or_insert(quote);
         }
     }

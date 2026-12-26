@@ -45,7 +45,9 @@ impl TanacodeApp {
                 Err(reason) => refused("name", reason),
             },
             MeDeed::Icon { icon } => match icon.as_deref().map(Avatar::from_id) {
-                Some(None | Some(Avatar::Image(_))) => refused("icon", self.l.t("avatar_failed")),
+                Some(None | Some(Avatar::Image(_))) => {
+                    refused("icon", self.core.l.t("avatar_failed"))
+                }
                 chosen => {
                     self.set_avatar(&Member::User, chosen.flatten());
                     done
@@ -69,7 +71,7 @@ impl TanacodeApp {
                         self.set_status(status, until, now);
                         done
                     }
-                    None => refused("status", self.l.t("schedule_past")),
+                    None => refused("status", self.core.l.t("schedule_past")),
                 }
             }
             MeDeed::AddStamp {
@@ -104,7 +106,7 @@ impl TanacodeApp {
         dir.ok_or_else(String::new)
             .and_then(|dir| import_image(data, &dir))
             .map_err(|error| {
-                format!("{} {error}", self.l.t("avatar_failed"))
+                format!("{} {error}", self.core.l.t("avatar_failed"))
                     .trim()
                     .to_owned()
             })
@@ -117,7 +119,7 @@ impl TanacodeApp {
             .cloned()
             .collect();
         if let Err(reason) = stamp::check_new_name(&kept, name) {
-            return refused("name", reason.text(&self.l));
+            return refused("name", reason.text(&self.core.l));
         }
         let image = match self.import_for_phone(data, self.core.stamps_dir.clone()) {
             Ok(image) => image,
@@ -141,8 +143,8 @@ impl TanacodeApp {
             .map(|status| {
                 json!({
                     "id": status.id(),
-                    "name": self.l.t(status.label_key()),
-                    "hint": self.l.t(status.hint_key()),
+                    "name": self.core.l.t(status.label_key()),
+                    "hint": self.core.l.t(status.hint_key()),
                 })
             })
             .collect();
@@ -192,26 +194,27 @@ impl TanacodeApp {
             .map(|limit| {
                 let percent = limit.percent_at(now);
                 json!({
-                    "name": usage_label(&self.l, &limit.window),
-                    "short": usage_short_label(&self.l, &limit.window),
+                    "name": usage_label(&self.core.l, &limit.window),
+                    "short": usage_short_label(&self.core.l, &limit.window),
                     "percent": percent.round(),
                     "level": level_id(usage_level(percent)),
-                    "reset": usage_reset_text(&self.l, limit, now),
-                    "time": usage_cards::ring_time(&self.l, limit, now),
+                    "reset": usage_reset_text(&self.core.l, limit, now),
+                    "time": usage_cards::ring_time(&self.core.l, limit, now),
                 })
             })
             .collect();
         let note = limits.map_or_else(
-            || self.l.t("usage_none"),
+            || self.core.l.t("usage_none"),
             |limits| {
                 let updated = self
+                    .core
                     .l
                     .t("usage_updated")
                     .replace("{time}", &post_clock(limits.updated_at, now));
                 match &limits.plan {
                     Some(plan) => format!(
                         "{updated} · {}",
-                        self.l.t("usage_plan").replace("{plan}", plan)
+                        self.core.l.t("usage_plan").replace("{plan}", plan)
                     ),
                     None => updated,
                 }

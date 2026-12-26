@@ -63,7 +63,7 @@ impl TanacodeApp {
             .channel_workspace(&self.core.channels[channel])
             .is_none()
         {
-            return refused(self.l.t("remote_app_member_no_folder"));
+            return refused(self.core.l.t("remote_app_member_no_folder"));
         }
         let mut personas = Vec::new();
         let choice = match source {
@@ -80,13 +80,13 @@ impl TanacodeApp {
             }
         };
         let Some(choice) = choice else {
-            return refused(self.l.t("remote_app_member_choice_gone"));
+            return refused(self.core.l.t("remote_app_member_choice_gone"));
         };
         match self.add_choice(channel, &choice, &personas) {
             Ok(invited) => json!({
                 "state": "added",
-                "name": self.agents[invited.index].name,
-                "note": invited.shared.then(|| self.l.t("worktree_not_repo")),
+                "name": self.core.agents[invited.index].name,
+                "note": invited.shared.then(|| self.core.l.t("worktree_not_repo")),
             }),
             Err(reason) => refused(reason),
         }

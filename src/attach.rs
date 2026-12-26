@@ -304,7 +304,8 @@ impl TanacodeApp {
         for item in items {
             if held >= MAX_FILES {
                 errors.push(
-                    self.l
+                    self.core
+                        .l
                         .t("attach_too_many")
                         .replace("{n}", &MAX_FILES.to_string()),
                 );
@@ -413,7 +414,7 @@ impl TanacodeApp {
                 Ok(name) => {
                     // 作業フォルダの中に保存したかもしれない。
                     self.post_files.get_mut().refresh();
-                    self.notify_ok(self.l.t("attached_saved").replace("{name}", &name));
+                    self.notify_ok(self.core.l.t("attached_saved").replace("{name}", &name));
                 }
                 Err(error) => self.notify_failure("attached_save_failed", error),
             }
@@ -438,7 +439,7 @@ impl TanacodeApp {
         }
         let copying = self.attachments_copying(key);
         if copying {
-            self.toasts.info(self.l.t("attach_copying_wait"));
+            self.toasts.info(self.core.l.t("attach_copying_wait"));
         }
         copying
     }
@@ -451,7 +452,7 @@ impl TanacodeApp {
             return Some(placed);
         }
         let Some(dir) = self.core.post_images_dir.clone() else {
-            let error = self.l.t("post_images_no_store");
+            let error = self.core.l.t("post_images_no_store");
             self.notify_failure("post_images_failed", error);
             return None;
         };
@@ -505,6 +506,7 @@ impl TanacodeApp {
         let over = count > 0 && attached > 0 && attached + count > MAX_FILES;
         if over {
             let text = self
+                .core
                 .l
                 .t("attach_restore_too_many")
                 .replace("{n}", &MAX_FILES.to_string());
@@ -564,7 +566,7 @@ impl TanacodeApp {
     /// 戻せなかった添付の名前を知らせます（無ければ何もしない）。
     pub(super) fn notify_lost(&mut self, key: &str, names: &[String]) {
         if !names.is_empty() {
-            let text = self.l.t(key).replace("{names}", &names.join(", "));
+            let text = self.core.l.t(key).replace("{names}", &names.join(", "));
             self.notify_warning(text);
         }
     }
@@ -701,6 +703,7 @@ impl TanacodeApp {
                 .map(|name| post_file::display_name(name))
                 .collect();
             let reason = self
+                .core
                 .l
                 .t("phone_send_missing")
                 .replace("{names}", &names.join(", "));
@@ -747,22 +750,22 @@ impl TanacodeApp {
         // 作業中の `/compact` などは、Mac の入力欄と同じく積まずに断る（スマホは文を入力欄に残す）。
         let command = self.expand_command(index, text);
         if let Some(key) = self.command_refusal(index, command.as_ref()) {
-            return SendOutcome::refused(self.l.t(key));
+            return SendOutcome::refused(self.core.l.t(key));
         }
         let (items, shown_once) = match self.phone_attachments(files) {
             Ok(found) => found,
             Err(refused) => return refused,
         };
         // 行へのコメントを添える（`/コマンド` には添えず、次の依頼まで残す）。
-        let key = self.agents[index].key.clone();
+        let key = self.core.agents[index].key.clone();
         let comments = match &command {
             None => self.review_comments.get(&key).cloned().unwrap_or_default(),
             Some(_) => Vec::new(),
         };
         if text.is_empty() && items.is_empty() && comments.is_empty() {
-            return SendOutcome::refused(self.l.t("phone_comments_gone"));
+            return SendOutcome::refused(self.core.l.t("phone_comments_gone"));
         }
-        let body = crate::review::compose(text, &comments, &self.l.t("review_prompt"));
+        let body = crate::review::compose(text, &comments, &self.core.l.t("review_prompt"));
         let code = comments.iter().map(crate::review::ReviewComment::part);
         let parts = match inserted {
             Some(inserted) => {
@@ -772,7 +775,7 @@ impl TanacodeApp {
             None => crate::judge::UserText::Unknown,
         };
         let Some(mut out) = self.outgoing(body.clone(), body, items) else {
-            return SendOutcome::refused(self.l.t("post_images_failed"));
+            return SendOutcome::refused(self.core.l.t("post_images_failed"));
         };
         out.parts = parts;
         // スマホの画面で人が打った文の `@サーバー:URI` も、入力欄と同じく拾って構造で渡す（確認なしで読む）。置けなかった
@@ -785,12 +788,12 @@ impl TanacodeApp {
                 ..Called::default()
             };
             if !self.queue_held(index, hold, out, called) {
-                return SendOutcome::refused(self.l.t("post_images_failed"));
+                return SendOutcome::refused(self.core.l.t("post_images_failed"));
             }
             self.drop_sent_comments(&key, comments.len());
             // 画像は受け箱の写しに移したので、届いた物はもう使わない。
             shown_once.iter().for_each(Copying::discard);
-            let agent = &self.agents[index];
+            let agent = &self.core.agents[index];
             let queued = agent.inbox.back().and_then(|last| last.typed());
             return SendOutcome::Queued {
                 id: queued.map(|typed| typed.id.clone()).unwrap_or_default(),
@@ -798,14 +801,14 @@ impl TanacodeApp {
             };
         }
         self.open_request(index, &mut out.request, entry_quote::closed(quote.as_ref()));
-        self.agents[index].mentioned_resources = resources;
+        self.core.agents[index].mentioned_resources = resources;
         let item = ChatItem::User(out.shown);
         let task = crate::judge::Task::User(out.parts);
         if let Err(key) = self.start_run(index, item, out.request, &out.title, task, now) {
             self.take_back(&out.placed);
-            return SendOutcome::refused(self.l.t(key));
+            return SendOutcome::refused(self.core.l.t(key));
         }
-        self.agents[index].latest += 1;
+        self.core.agents[index].latest += 1;
         self.mark_run_quote(index, quote);
         self.show_attached(index, out.placed.names);
         self.drop_sent_comments(&key, comments.len());
@@ -830,7 +833,7 @@ impl TanacodeApp {
     /// スマホに出す、付いた物 1 つのカードの中身。
     pub(super) fn file_for_phone(&self, item: &Attached) -> crate::remote_app::FileShown {
         let shown = self.shown(item);
-        let mut note = card_line(&self.l, &shown);
+        let mut note = card_line(&self.core.l, &shown);
         if let Some(seconds) = shown.video.and_then(|video| video.seconds) {
             note = format!("{note} · {}", crate::remote_media::length_text(seconds));
         }
@@ -861,7 +864,8 @@ impl TanacodeApp {
                 let count = lines.lines().count().to_string();
                 format!(
                     "\n\n[{}]\n{lines}",
-                    self.l
+                    self.core
+                        .l
                         .t("attached_files_for_agent")
                         .replace("{count}", &count)
                         .replace("{tool}", crate::tools::READ_FILE)
@@ -877,7 +881,8 @@ impl TanacodeApp {
         }
         format!(
             "\n\n[{}]\n{}",
-            self.l
+            self.core
+                .l
                 .t("linked_files_for_agent")
                 .replace("{count}", &files.len().to_string()),
             post_file::path_lines(files)
@@ -890,7 +895,8 @@ impl TanacodeApp {
             .iter()
             .map(|name| post_file::display_name(name))
             .collect();
-        self.l
+        self.core
+            .l
             .t("attached_files_note")
             .replace("{names}", &names.join(", "))
     }

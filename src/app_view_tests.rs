@@ -89,7 +89,7 @@ fn ダイアログを閉じる_esc_では作業を止めず_次の_esc_で止め
 #[test]
 fn メニューを閉じる_esc_では作業を止めない() {
     let (app, _dir) = busy_app();
-    let label = app.l.t("added_folders_tip");
+    let label = app.core.l.t("added_folders_tip");
     let mut harness = harness(app);
     harness.get_by_label(&label).click();
     harness.run_steps(3);
@@ -102,7 +102,7 @@ fn メニューを閉じる_esc_では作業を止めない() {
 #[test]
 fn 名前を変更する欄はフォーカスを受け取り_esc_は欄だけを閉じる() {
     let (app, _dir) = busy_app();
-    let rename = app.l.t("rename");
+    let rename = app.core.l.t("rename");
     let mut harness = harness(app);
     harness.get_by_label(&rename).click();
     harness.run_steps(3);
@@ -319,7 +319,7 @@ fn 全部の行を測り直しても_読んでいた会話の行が動かない(
             "{step}: {before:?} → {now:?}"
         );
     }
-    let latest = harness.state().l.t("jump_to_latest");
+    let latest = harness.state().core.l.t("jump_to_latest");
     harness.get_by_label(&latest);
 }
 
@@ -327,7 +327,7 @@ fn 全部の行を測り直しても_読んでいた会話の行が動かない(
 fn 会話の列の幅を変えても_読んでいた行が見えたまま() {
     let (mut harness, _dir) = scrolled(1_500, 60_000.0);
     let before = top_row(&harness).unwrap();
-    let send = harness.state().l.t("send_tip");
+    let send = harness.state().core.l.t("send_tip");
     let edge = egui::pos2(harness.get_by_label(&send).rect().right() + 24.0, 400.0);
     let button = |pos, pressed| egui::Event::PointerButton {
         pos,
@@ -446,7 +446,7 @@ fn view_avoids_overlays(app: TanacodeApp) {
             && covered.visible.area() > before.visible.area() * 0.5,
         "{before:?} → {covered:?}"
     );
-    harness.state_mut().notices.clear();
+    harness.state_mut().core.notices.clear();
     harness.run_steps(3);
     assert_eq!(view_of(&harness).visible, before.visible);
 }
@@ -457,20 +457,20 @@ fn 内蔵ブラウザのページは_通知では縮み_トーストでは動か
     let (mut app, dir) = app(true);
     app.center = WorkbenchTab::Browser;
     app.tab = WorkbenchTab::Browser;
-    app.browsers = crate::browser::Browsers::with_launcher(
+    app.core.browsers = crate::browser::Browsers::with_launcher(
         crate::browser::tests::fake_launcher(),
         dir.path().join(".shots"),
     );
     app.fake_page_view = true;
     let key = app.agent().key.clone();
-    let handle = app.rt.handle().clone();
-    handle.block_on(app.browsers.call(
+    let handle = app.core.rt.handle().clone();
+    handle.block_on(app.core.browsers.call(
         &key,
         "browser_navigate",
         &serde_json::json!({ "url": "http://localhost:3000/" }),
     ));
     // 「操作中」の帯は実際の時間で消えて、ビューの高さを変える。
-    app.browsers.forget_activity_for_test();
+    app.core.browsers.forget_activity_for_test();
     view_avoids_overlays(app);
 }
 
@@ -509,7 +509,7 @@ fn pdf_のページは_通知では縮み_トーストでは動かない() {
 fn ビューの横へずらしたトーストは_左下の設定のボタンに重ならない() {
     let (mut app, _dir) = pdf_app();
     app.select_inbox();
-    let settings = app.l.t("settings");
+    let settings = app.core.l.t("settings");
     let mut harness = harness(app);
     // 左の一覧を一番広くする。
     let button = |pos, pressed| egui::Event::PointerButton {
@@ -606,7 +606,7 @@ fn 英語の画面では_スタンプとメモの履歴を英語で出す() {
         assert!(added.is_err());
         assert!(!has_japanese(&app.last_error), "{}", app.last_error);
     }
-    let l = app.l.clone();
+    let l = app.core.l.clone();
     for stamp in app.stamps() {
         let (label, meaning) = (stamp.label(&l), stamp.shown_meaning(&l));
         assert!(
@@ -652,7 +652,7 @@ fn エージェントが_0_件でも_ログインと設定の全部のページ�
         ..Settings::default()
     };
     let app = TanacodeApp::build(&egui::Context::default(), settings, true, None);
-    assert!(app.agents.is_empty());
+    assert!(app.core.agents.is_empty());
     let mut harness = harness(app);
     for page in SettingsPage::ALL {
         harness.state_mut().open_settings(page);

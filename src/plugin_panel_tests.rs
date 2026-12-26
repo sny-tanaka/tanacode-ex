@@ -89,10 +89,10 @@ fn fake_cli_logging_folder(dir: &Path, stdout: &str) -> PathBuf {
 
 /// 2 つ目のエージェント（別の作業フォルダ）を足し、その番号を返します。
 fn add_agent(app: &mut TanacodeApp, folder: &Path) -> usize {
-    let id = app.agents.len() as u64 + 100;
+    let id = app.core.agents.len() as u64 + 100;
     let agent = Agent::new(id, "other".to_owned(), Some(folder.to_path_buf()));
-    app.agents.push(agent);
-    app.agents.len() - 1
+    app.core.agents.push(agent);
+    app.core.agents.len() - 1
 }
 
 #[cfg(unix)]
@@ -109,7 +109,11 @@ fn 入れられたら_tanacode_ex_の文を出し_プラグインと一覧を読
     app.start_plugin_action(target.clone(), install("x@m"));
     assert!(app.plugin_panel.busy());
     settle(&mut app);
-    let done = app.l.t("plugin_done_install").replace("{plugin}", "x@m");
+    let done = app
+        .core
+        .l
+        .t("plugin_done_install")
+        .replace("{plugin}", "x@m");
     assert!(app.toasts.texts().contains(&done.as_str()));
     assert!(
         notices(&app)
@@ -153,7 +157,7 @@ fn 見せただけのコマンドは頼んだエージェントに付け_許し�
     assert_eq!(pending.target, target);
     assert_eq!(pending.shown.sha256, "abc123");
     // 確認を待つ間は「できませんでした」を会話に出さない。
-    assert!(!app.agents[a].items.iter().any(|item| matches!(
+    assert!(!app.core.agents[a].items.iter().any(|item| matches!(
         item,
         ChatItem::Notice {
             kind: NoticeKind::Error,
@@ -190,14 +194,22 @@ fn 頼んだエージェントをアーカイブしたら_確認は捨てて知�
     assert_eq!(app.agent_view(a).plugin_commands.len(), 1);
     app.drop_plugin_commands(a);
     assert!(app.agent_view(a).plugin_commands.is_empty());
-    let dropped = app.l.t("plugin_command_dropped").replace("{plugin}", "x@m");
+    let dropped = app
+        .core
+        .l
+        .t("plugin_command_dropped")
+        .replace("{plugin}", "x@m");
     assert!(app.toasts.texts().contains(&dropped.as_str()));
     // 動いている間にアーカイブしたら、答えが届いたときに捨てて知らせる。
     app.start_plugin_action(target, install("y@m"));
-    app.agents[a].archived = true;
+    app.core.agents[a].archived = true;
     settle(&mut app);
     assert!(app.agent_view(a).plugin_commands.is_empty());
-    let dropped = app.l.t("plugin_command_dropped").replace("{plugin}", "y@m");
+    let dropped = app
+        .core
+        .l
+        .t("plugin_command_dropped")
+        .replace("{plugin}", "y@m");
     assert!(app.toasts.texts().contains(&dropped.as_str()));
 }
 
@@ -213,12 +225,16 @@ fn 動いている間にアーカイブして_答えが届く前に戻しても_
     let target = app.plugin_target(a).unwrap();
     app.start_plugin_action(target, install("x@m"));
     // アーカイブ（確認を捨てる道）して、答えが届く前に戻す。
-    app.agents[a].archived = true;
+    app.core.agents[a].archived = true;
     app.drop_plugin_commands(a);
-    app.agents[a].archived = false;
+    app.core.agents[a].archived = false;
     settle(&mut app);
     assert!(app.agent_view(a).plugin_commands.is_empty());
-    let dropped = app.l.t("plugin_command_dropped").replace("{plugin}", "x@m");
+    let dropped = app
+        .core
+        .l
+        .t("plugin_command_dropped")
+        .replace("{plugin}", "x@m");
     assert!(app.toasts.texts().contains(&dropped.as_str()));
 }
 
@@ -240,19 +256,23 @@ fn 確認が付いたあとでフォルダが変わったら_動かさずに捨�
     settle(&mut app);
     assert_eq!(app.agent_view(a).plugin_commands.len(), 1);
     // 作業フォルダが変わった。許しても動かさない（入力欄の上と欄の、どちらにも出さない）。
-    app.agents[a].workspace = Some(second.clone());
+    app.core.agents[a].workspace = Some(second.clone());
     app.answer_plugin_command(a, 0, true);
     assert!(!app.plugin_panel.busy(), "動かさない");
     assert!(app.agent_view(a).plugin_commands.is_empty());
-    let dropped = app.l.t("plugin_command_dropped").replace("{plugin}", "x@m");
+    let dropped = app
+        .core
+        .l
+        .t("plugin_command_dropped")
+        .replace("{plugin}", "x@m");
     assert!(app.toasts.texts().contains(&dropped.as_str()));
     // 答える前でも、毎フレームの見直しで捨てる。
-    app.agents[a].workspace = Some(first.clone());
+    app.core.agents[a].workspace = Some(first.clone());
     let target = app.plugin_target(a).unwrap();
     app.start_plugin_action(target, install("y@m"));
     settle(&mut app);
     assert_eq!(app.agent_view(a).plugin_commands.len(), 1);
-    app.agents[a].added_folders.push(second);
+    app.core.agents[a].added_folders.push(second);
     app.poll_plugin_jobs();
     assert!(app.agent_view(a).plugin_commands.is_empty());
 }
@@ -285,7 +305,7 @@ fn 同じ確認は置き換え_仕事が動く間は許しても動かさない(
 fn 答えの文は_tanacode_ex_の物で_cli_の文はわけとして添える() {
     let dir = tempfile::tempdir().unwrap();
     let app = app_in(dir.path());
-    let l = &app.l;
+    let l = &app.core.l;
     let outcome =
         |value: serde_json::Value| Ok(plugin_cli::parse_outcome(&value.to_string()).unwrap());
     let (ok, text) = outcome_text(
@@ -334,8 +354,8 @@ fn cli_が無ければ要ると出す() {
     app.start_plugin_action(target.clone(), install("x@m"));
     settle(&mut app);
     // 入れるときは、読むときと別の文（入れるのに要る）を会話に出す。
-    let missing = app.l.t("plugin_install_cli_missing");
-    assert_ne!(missing, app.l.t("plugin_cli_missing"));
+    let missing = app.core.l.t("plugin_install_cli_missing");
+    assert_ne!(missing, app.core.l.t("plugin_cli_missing"));
     assert!(
         notices(&app).contains(&(missing, NoticeKind::Error)),
         "入れられなかったわけは会話に出す"
@@ -382,7 +402,7 @@ fn 知らせは作業フォルダごとに読めなかった物だけを出し_�
             Vec::new(),
         ),
     );
-    let sections = plugin_sections(&app.l, &app.plugin_panel);
+    let sections = plugin_sections(&app.core.l, &app.plugin_panel);
     assert!(sections.iter().all(|section| section.problems.is_empty()));
     // 自分の置き場の物（同じ物が 2 つのフォルダに出る）は最初の区切りに 1 つだけ、プロジェクトの物はフォルダごと。
     let shared = json!({"id": "mine@m", "scope": "user", "errors": ["Executable not found"]});
@@ -406,7 +426,7 @@ fn 知らせは作業フォルダごとに読めなかった物だけを出し_�
             vec![source("go@m", true, "unknown key")],
         ),
     );
-    let sections = plugin_sections(&app.l, &app.plugin_panel);
+    let sections = plugin_sections(&app.core.l, &app.plugin_panel);
     assert_eq!(sections[0].place, SectionPlace::User);
     let user: Vec<&str> = sections[0]
         .problems
@@ -416,7 +436,7 @@ fn 知らせは作業フォルダごとに読めなかった物だけを出し_�
     // 組み込みの物も、どのフォルダでも同じ物の側。
     assert_eq!(
         user,
-        [app.l.t("plugins_errors").as_str(), "mine@m", "Verbs"]
+        [app.core.l.t("plugins_errors").as_str(), "mine@m", "Verbs"]
     );
     assert_eq!(sections[0].problems[0].lines.len(), 1, "同じ物は 1 つ");
     assert_eq!(
@@ -431,7 +451,7 @@ fn 知らせは作業フォルダごとに読めなかった物だけを出し_�
         .iter()
         .map(|p| p.subject.as_str())
         .collect();
-    assert_eq!(in_a, [app.l.t("plugins_errors").as_str(), "proj@m"]);
+    assert_eq!(in_a, [app.core.l.t("plugins_errors").as_str(), "proj@m"]);
     let proj = &sections[1].problems[1].lines;
     assert_eq!(proj[0].level, ProblemLevel::Error);
     assert_eq!(
@@ -462,7 +482,7 @@ fn 知らせは作業フォルダごとに読めなかった物だけを出し_�
     let mut missing = FolderCheck::default();
     missing.listing = Some(Err(CliError::Missing));
     app.plugin_panel.folders.insert(b.clone(), missing);
-    let sections = plugin_sections(&app.l, &app.plugin_panel);
+    let sections = plugin_sections(&app.core.l, &app.plugin_panel);
     assert_eq!(sections[0].failure, Some(CliError::Missing));
     assert!(
         sections[1..]
@@ -578,7 +598,7 @@ fn 読み直すのは作業フォルダの組が変わったときだけで_切�
     settle(&mut app);
     assert_eq!(log(), 2);
     // アーカイブすると、そのフォルダの結果を捨てる。
-    app.agents[b].archived = true;
+    app.core.agents[b].archived = true;
     app.ensure_plugin_check();
     assert_eq!(app.plugin_panel.folders.len(), 1);
     // 同じフォルダの読み直しは重ねない（前の仕事を止めて、1 つだけ待つ）。
@@ -630,8 +650,8 @@ fn 同時に読むのは上限までで_残りは順に流し_外れたフォル
     assert_eq!(running(&app), MAX_CONCURRENT_LISTS);
     assert_eq!(app.plugin_panel.folders.len(), 4);
     // 待っている間に、まだ始めていないフォルダ（最後）を使うエージェントをアーカイブする。
-    let last = app.agents.len() - 1;
-    app.agents[last].archived = true;
+    let last = app.core.agents.len() - 1;
+    app.core.agents[last].archived = true;
     app.ensure_plugin_check();
     assert!(!app.plugin_panel.folders.contains_key(&folders[3]));
     settle(&mut app);
@@ -659,14 +679,14 @@ fn 読んでいる最中にアーカイブ_フォルダを変えたら_答えは
     app.ensure_plugin_check();
     assert!(app.plugin_panel.folders[&second].pending.is_some());
     // 読んでいる最中にアーカイブ: そのフォルダの結果は捨て、答えが届いても入らない。
-    app.agents[b].archived = true;
+    app.core.agents[b].archived = true;
     app.ensure_plugin_check();
     settle(&mut app);
     assert!(!app.plugin_panel.folders.contains_key(&second));
     // 読んでいる最中にフォルダを変える: 前のフォルダには入らず、新しいフォルダを読む。
     app.start_folder_check(first.clone(), Vec::new());
     let a = app.current();
-    app.agents[a].workspace = Some(third.clone());
+    app.core.agents[a].workspace = Some(third.clone());
     app.ensure_plugin_check();
     settle(&mut app);
     assert!(!app.plugin_panel.folders.contains_key(&first));
@@ -682,7 +702,7 @@ fn 追加フォルダが変われば別の先として読み直す() {
     let mut app = app_in(dir.path());
     let index = app.current();
     let before = app.plugin_target(index).unwrap();
-    app.agents[index]
+    app.core.agents[index]
         .added_folders
         .push(dir.path().join("extra"));
     let after = app.plugin_target(index).unwrap();
@@ -743,13 +763,13 @@ fn 同じ拡張子は一度だけ調べ_出したあとは調べない() {
         app.agent_view(index).lsp_recommendation.job.is_none(),
         "もう調べた"
     );
-    app.agents[index].lsp_shown = true;
+    app.core.agents[index].lsp_shown = true;
     app.consider_lsp_recommendation(index, &dir.path().join("lib.c"));
     assert!(
         app.agent_view(index).lsp_recommendation.job.is_none(),
         "出したあと"
     );
-    app.agents[index].lsp_shown = false;
+    app.core.agents[index].lsp_shown = false;
     app.consider_lsp_recommendation(index, &dir.path().join("Makefile"));
     assert!(
         app.agent_view(index).lsp_recommendation.job.is_none(),

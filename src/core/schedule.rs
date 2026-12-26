@@ -156,7 +156,7 @@ impl Core {
 
     /// エージェントが新しく予約した起こしに、そのときのきっかけの投稿を覚えます（予約が変わったときだけ見る）。
     /// 控えを見るので、呼ぶ側が先に `refresh_schedule_cache` を呼びます。`running` は、エージェントのいまの作業。
-    pub(crate) fn note_wakeup_origins(&mut self, running: impl Fn(&str) -> Option<Origin>) {
+    pub(crate) fn note_wakeup_origins(&mut self) {
         let revision = self.schedule_cache.0;
         if revision == self.wakeup_revision {
             return;
@@ -199,7 +199,12 @@ impl Core {
                         .then(|| self.scheduled.origin(OriginOf::Agent, &message.agent))
                         .flatten()
                 });
-            if let Some(origin) = saved.or_else(|| running(&message.agent)) {
+            if let Some(origin) = saved.or_else(|| {
+                self.agents
+                    .iter()
+                    .find(|agent| agent.key == message.agent)
+                    .map(crate::core::Agent::work_origin)
+            }) {
                 self.scheduled
                     .set_origin(OriginOf::Message, &message.id, Some(&origin));
                 self.wakeup_origins.insert(message.id.clone(), origin);

@@ -561,6 +561,24 @@ impl Core {
             self.refuse(self.l.t("archive_master"));
             return false;
         }
+        self.put_away(index);
+        // その作業フォルダの言語サーバーを止める（同じ作業フォルダを使うほかのエージェントがいれば残す）。
+        self.release_language_servers(index);
+        for channel in 0..self.channels.len() {
+            if self.channels[channel].members.contains(&key) {
+                self.channels[channel]
+                    .members
+                    .retain(|member| member != &key);
+                self.save_channel(channel);
+            }
+        }
+        true
+    }
+
+    /// エージェントにアーカイブの印を付け、動いている物と待っている物を片付けて保存します。1 人のアーカイブと、チャンネルの
+    /// アーカイブの両方で使います。言語サーバーは、一緒に閉じる全員に印を付けてから、呼ぶ側が止めます。
+    fn put_away(&mut self, index: usize) {
+        let key = self.agents[index].key.clone();
         self.agents[index].archived = true;
         self.agents[index].early_judged.clear();
         // `/名前` のスキルの確認を待っていた依頼は始めない（戻したときに、思わぬときに始まらないように）。
@@ -579,8 +597,6 @@ impl Core {
         self.agents[index].stop_mcp();
         // Remote Control のセッションにも付け直さない（戻したら、新しいセッションへつなぐ）。
         self.forget_remote_session(index);
-        // その作業フォルダの言語サーバーを止める（同じ作業フォルダを使うほかのエージェントがいれば残す）。
-        self.release_language_servers(index);
         // 利用枠からの再開は取り消す（何日もあとに戻したときに、すぐ送られないように）。
         // エージェントが自分で入れた起こしは、前からの動きのまま残す（裏のコマンドの知らせも同じく残し、戻したら届く）。
         self.cancel_agent_resumes(index);
@@ -589,7 +605,6 @@ impl Core {
         // 前からの動きのまま動かし続け、終わった知らせは戻したときに届く。
         self.background.stop_monitors(&key);
         // アップデートのあとに続ける予約も外す（送られないまま残ると、受け箱を止め続ける）。
-        let key = self.agents[index].key.clone();
         self.drop_update_resume(&key);
         // 途中で止まった作業を「続ける」予約と、その帯も外す（何日もあとに戻したときに、すぐ送られないように）。
         for message in self.scheduled.list(Some(&key)) {
@@ -618,15 +633,6 @@ impl Core {
                 ),
             },
         );
-        for channel in 0..self.channels.len() {
-            if self.channels[channel].members.contains(&key) {
-                self.channels[channel]
-                    .members
-                    .retain(|member| member != &key);
-                self.save_channel(channel);
-            }
-        }
-        true
     }
 
     /// アーカイブしたエージェントを、属するチャンネルに戻します。チャンネルが開いていなければ戻しません。
@@ -868,29 +874,7 @@ impl Core {
         self.channels[index].updated_at = store::now_secs();
         self.save_channel(index);
         for &member in &members {
-            let agent = &mut self.agents[member];
-            agent.archived = true;
-            agent.early_judged.clear();
-            agent.mcp_waits = crate::mcp_tools::McpWaits::default();
-            // MCP のサーバーも止める（アーカイブしたエージェントのサーバーを動かし続けない）。
-            agent.stop_mcp();
-            // マスターの受付に待っている確認があれば、すぐ人に出し直す。
-            agent
-                .desk
-                .fail_all(crate::master_ask::Fallback::MasterArchived);
-            agent.updated_at = store::now_secs();
-            self.archived_agents.insert(
-                agent.key.clone(),
-                ArchivedAgent {
-                    name: agent.name.clone(),
-                    channel: agent.channel.clone(),
-                    icon: agent.icon.as_ref().map(Avatar::id),
-                    left_at: agent.updated_at,
-                    departed: false,
-                    folders: (agent.workspace.clone(), agent.added_folders.clone()),
-                },
-            );
-            self.save_agent(member);
+            self.put_away(member);
         }
         // メンバーの作業フォルダの言語サーバーを止める（1 対 1 のアーカイブと同じ。全員にアーカイブの印を付けてから
         // 見るので、ほかのチャンネルで同じフォルダを使う人がいるときだけ残る）。

@@ -381,6 +381,53 @@ fn perf_bench_streaming() {
     }
 }
 
+/// 描かずに進める処理（`TanacodeApp::advance`。届いた物の反映から、会話の解放、既読、予約まで）の 1 回の時間。
+/// エージェント 101 人、投稿 1 万件で、何も無いとき、出力中、スマホの接続中（毎回、一覧と開いた 2 か所を公開する）を測ります。
+#[test]
+#[ignore = "測り（cargo test --release perf_bench_step -- --ignored --nocapture）"]
+fn perf_bench_step() {
+    use crate::remote_app::PhonePlace;
+    for case in ["idle", "streaming", "phone"] {
+        let dir = workspace();
+        let mut app = filled(dir.path(), 50, 10_000);
+        app.select_agent(1);
+        fill_turns(&mut app, 200, 60);
+        if case == "phone" {
+            let link = app.remote_app.link();
+            link.clients
+                .fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+            let channel = PhonePlace::Channel(app.core.channels[0].id.clone()).key();
+            for (id, place) in [app.agent().key.clone(), channel].into_iter().enumerate() {
+                link.viewing
+                    .update(id as u64, |seen| seen.agent = Some(place));
+            }
+        }
+        let tx = app.agent().tx.clone();
+        app.agent_mut().busy = case == "streaming";
+        let ctx = egui::Context::default();
+        let mut times: Vec<f64> = (0..1_050)
+            .map(|n| {
+                if case == "streaming" {
+                    let text = format!("{n} つ目の続きです。");
+                    tx.send(UiEvent::Delta(text)).unwrap();
+                }
+                if case == "phone" {
+                    app.remote_published = f64::NEG_INFINITY;
+                }
+                let start = Instant::now();
+                app.advance(&ctx);
+                start.elapsed().as_secs_f64() * 1000.0
+            })
+            .skip(50)
+            .collect();
+        times.sort_by(f64::total_cmp);
+        println!(
+            "PERFSTEP case={case} step_median={:.4}ms step_p95={:.4}ms step_max={:.3}ms",
+            times[500], times[950], times[999]
+        );
+    }
+}
+
 /// この測りのプロセスの、いまの物理メモリ（MB。自分の pid を ps で読むだけ）。
 fn rss_mb() -> f64 {
     let out = std::process::Command::new("/bin/ps")

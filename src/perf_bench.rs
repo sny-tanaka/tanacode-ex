@@ -299,6 +299,28 @@ fn perf_bench_frames() {
     }
 }
 
+/// 選んでいるエージェントの会話に、`turns` 往復（依頼と、出力が `chars` 字のツール）を置きます。
+fn fill_turns(app: &mut TanacodeApp, turns: usize, chars: usize) {
+    for n in 0..turns {
+        let agent = app.agent_mut();
+        agent.items.push(ChatItem::User(format!("{n} を調べて")));
+        agent.items.push(ChatItem::Tools(vec![ToolRow {
+            id: format!("t{n}"),
+            name: "read_workspace_file".to_owned(),
+            kind: ToolKind::Read,
+            summary: "README.md".to_owned(),
+            state: ToolState::Done,
+            output: Arc::from("x".repeat(chars)),
+            patch: None,
+            file: None,
+            arguments: Default::default(),
+            started_at: None,
+            finished_at: None,
+            judged: Vec::new(),
+        }]));
+    }
+}
+
 /// 長い 1 対 1 の会話（ツールを `turns` 回使い、出力は `chars` 文字ずつ）を開いたときの 1 フレーム。
 #[test]
 #[ignore = "測り（cargo test --release perf_bench_conversation -- --ignored --nocapture）"]
@@ -307,24 +329,7 @@ fn perf_bench_conversation() {
         let dir = workspace();
         let mut app = bench_app(dir.path());
         app.select_agent(0);
-        for n in 0..turns {
-            let agent = app.agent_mut();
-            agent.items.push(ChatItem::User(format!("{n} を調べて")));
-            agent.items.push(ChatItem::Tools(vec![ToolRow {
-                id: format!("t{n}"),
-                name: "read_workspace_file".to_owned(),
-                kind: ToolKind::Read,
-                summary: "README.md".to_owned(),
-                state: ToolState::Done,
-                output: Arc::from("x".repeat(chars)),
-                patch: None,
-                file: None,
-                arguments: Default::default(),
-                started_at: None,
-                finished_at: None,
-                judged: Vec::new(),
-            }]));
-        }
+        fill_turns(&mut app, turns, chars);
         let mut harness = harness(app);
         // 行の高さを測り終えるまで回す。
         for _ in 0..turns / 100 {
@@ -334,6 +339,44 @@ fn perf_bench_conversation() {
         println!(
             "PERFCONV turns={turns} chars={chars} frame_median={median:.2}ms frame_max={max:.2}ms"
         );
+    }
+}
+
+/// 出力中の会話。1 フレームごとに応答の続きが届く形で、届いた物の反映と描画を合わせた時間を測ります。
+/// `shown` は中央に出しているか（偽なら、チャンネルを見ていて会話は描かない）。
+#[test]
+#[ignore = "測り（cargo test --release perf_bench_streaming -- --ignored --nocapture）"]
+fn perf_bench_streaming() {
+    for turns in [20, 1_000, 3_000] {
+        for shown in [true, false] {
+            let dir = workspace();
+            let mut app = bench_app(dir.path());
+            app.select_agent(0);
+            fill_turns(&mut app, turns, 60);
+            if !shown {
+                app.select_channel(0);
+            }
+            app.agent_mut().busy = true;
+            let tx = app.agent().tx.clone();
+            let mut harness = harness(app);
+            for _ in 0..turns / 100 + 3 {
+                harness.step();
+            }
+            let mut times: Vec<f64> = (0..200)
+                .map(|n| {
+                    let text = format!("{n} つ目の続きです。`src/main.rs` を直しました。\n\n");
+                    tx.send(UiEvent::Delta(text)).unwrap();
+                    let start = Instant::now();
+                    harness.step();
+                    start.elapsed().as_secs_f64() * 1000.0
+                })
+                .collect();
+            times.sort_by(f64::total_cmp);
+            println!(
+                "PERFSTREAM turns={turns} shown={shown} frame_median={:.2}ms frame_p95={:.2}ms frame_max={:.2}ms",
+                times[100], times[190], times[199]
+            );
+        }
     }
 }
 
@@ -374,6 +417,7 @@ fn perf_bench_idle() {
         harness.state().agents[waiting].name
     );
     harness.state_mut().agents[waiting].pending_permission = Some(PendingPermission {
+        number: 1,
         agent: "x".to_owned(),
         description: None,
         detail: PermissionDetail::Command {

@@ -914,7 +914,7 @@ struct Inner {
     next: u64,
     /// この起動の印（初めて id を振るときに決める）。
     launch: String,
-    repaint: Option<eframe::egui::Context>,
+    repaint: Option<crate::wake::Repaint>,
     /// 知らせを入れる予約の表（アプリが `set_wakes` でつなぐ。無ければ起こさず、次の依頼とターンの区切りにだけ添える）。
     wakes: Option<Scheduled>,
     /// この起動の間に始めた（始めようとした）プラグインの monitor（エージェントと、プラグインと名前の組）。
@@ -975,7 +975,7 @@ impl Background {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    pub(crate) fn set_repaint(&self, ctx: eframe::egui::Context) {
+    pub(crate) fn set_repaint(&self, ctx: crate::wake::Repaint) {
         self.lock().repaint = Some(ctx);
     }
 

@@ -649,7 +649,7 @@ impl TanacodeApp {
                 text: message,
                 kind: NoticeKind::Error,
             });
-            self.agents[index].scroll_to_bottom = true;
+            self.agents[index].news += 1;
         }
     }
 

@@ -200,7 +200,7 @@ impl TanacodeApp {
             QueueAction::RowText { row } => return self.phone_row_text(index, row),
             QueueAction::Start { id } => {
                 if self.queue_head(index).start.as_ref() == Some(id) {
-                    self.agents[index].to_latest = true;
+                    self.agents[index].latest += 1;
                     self.release_typed(index);
                 }
             }

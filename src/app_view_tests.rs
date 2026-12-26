@@ -399,7 +399,7 @@ fn notify(app: &mut TanacodeApp) {
         (None, "#general".to_owned()),
         &Member::User,
         "確認してください",
-        status_ui::NotificationKind::Mention,
+        crate::notice::NotificationKind::Mention,
     );
     app.push_notice(notice);
 }

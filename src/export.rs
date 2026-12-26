@@ -4,7 +4,7 @@
 //! 差分）を選べ、ホームフォルダのパスは `~` に置き換えられます。書き出した中身は、どこにも送らずに人が選んだ場所に保存します。
 
 use crate::{
-    markdown::{Block, CellAlign, Span},
+    markdown_text::{Block, CellAlign, Span},
     store::Entry,
 };
 use std::fmt::Write as _;
@@ -344,7 +344,7 @@ fn escape(text: &str) -> String {
 fn markdown(text: &str) -> String {
     let mut out = String::new();
     let mut in_list = false;
-    for block in crate::markdown::parse(text) {
+    for block in crate::markdown_text::parse(text) {
         let item = matches!(block, Block::Item { .. });
         if in_list && !item {
             out.push_str("</ul>");

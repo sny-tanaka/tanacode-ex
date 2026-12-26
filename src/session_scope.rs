@@ -1,6 +1,6 @@
 //! 「このセッションで許可」の範囲を画面の言葉にします（Mac とスマホの確認のカード・エージェントの設定の一覧）。
 
-use crate::app::L10n;
+use crate::l10n::L10n;
 use crate::permission::{PermissionDetail, Remembered};
 
 /// 何を確認しなくなるか（ボタンのツールチップ）。選べない確認は `None`。

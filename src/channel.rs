@@ -1420,7 +1420,7 @@ pub(crate) fn mentions_past_name(text: &str, names: &[String]) -> bool {
         .iter()
         .map(|name| (name.clone(), Member::User))
         .collect();
-    let prose = crate::markdown::without_code(text);
+    let prose = crate::markdown_text::without_code(text);
     !scan_mentions(&prose, &candidates, continues_name).is_empty()
 }
 

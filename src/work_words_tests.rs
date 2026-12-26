@@ -103,6 +103,7 @@ fn answer(origin: Option<(String, String)>, card: Option<&str>, text: &str) -> A
 
 fn permission(answer: PermissionAnswer) -> Answered {
     let pending = PendingPermission {
+        number: 1,
         agent: "a".to_owned(),
         description: None,
         detail: PermissionDetail::Command {
@@ -179,7 +180,7 @@ fn 答えと許可は_間に別の作業が入っても_カードを出した作
     // カードを残したまま別の作業が動き、そのあとで答える。
     start(&mut app, 1, own("README を直して"));
     let answered = reply(&mut app, 1, |agent| {
-        agent.answer_question(vec![question::Answer {
+        agent.answer_shown_question(vec![question::Answer {
             question: "どうしますか".to_owned(),
             answer: "work".to_owned(),
             notes: None,
@@ -188,7 +189,7 @@ fn 答えと許可は_間に別の作業が入っても_カードを出した作
         }]);
     });
     let allowed = reply(&mut app, 1, |agent| {
-        agent.answer_permission(PermissionAnswer::Allow);
+        agent.answer_shown_permission(PermissionAnswer::Allow);
     });
     // 答えが順番待ちの間に、別の作業が新しいカードを出す。
     ask_question(&mut app, 1);
@@ -207,11 +208,11 @@ fn 答えと許可は_間に別の作業が入っても_カードを出した作
     app.agents[1].pending_permission = None;
     ask_permission(&mut app, 1);
     let session = reply(&mut app, 1, |agent| {
-        agent.answer_permission(PermissionAnswer::AllowForSession);
+        agent.answer_shown_permission(PermissionAnswer::AllowForSession);
     });
     ask_permission(&mut app, 1);
     let denied = reply(&mut app, 1, |agent| {
-        agent.answer_permission(PermissionAnswer::Deny(None));
+        agent.answer_shown_permission(PermissionAnswer::Deny(None));
     });
     finish(&mut app, 1);
     start_answer(&mut app, 1, &session);
@@ -291,7 +292,7 @@ fn 会話のカードに答えて続けた作業も_きっかけのスレッド�
     app.agents[1].origin_post = None;
     ask_permission(&mut app, 1);
     let allowed = reply(&mut app, 1, |agent| {
-        agent.answer_permission(PermissionAnswer::Allow);
+        agent.answer_shown_permission(PermissionAnswer::Allow);
     });
     finish(&mut app, 1);
     start_answer(&mut app, 1, &allowed);
@@ -648,7 +649,7 @@ fn 断った回数は_作業の続きでは引き継ぎ_頼み直したら同じ
     assert!(stops(&app));
     ask_permission(&mut app, 1);
     let allowed = reply(&mut app, 1, |agent| {
-        agent.answer_permission(PermissionAnswer::Allow);
+        agent.answer_shown_permission(PermissionAnswer::Allow);
     });
     finish(&mut app, 1);
     start_answer(&mut app, 1, &allowed);

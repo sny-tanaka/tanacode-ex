@@ -887,7 +887,7 @@ impl TanacodeApp {
             .iter()
             .map(|stamp| {
                 let url = image(format!("stamp {:?}", stamp.look), &|| {
-                    stamp::data_url(stamp, self.core.stamps_dir.as_deref())
+                    crate::stamp_view::data_url(stamp, self.core.stamps_dir.as_deref())
                 });
                 json!({
                     // `name` は投稿に付けるときの識別子で、画面には `label` を出す。

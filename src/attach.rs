@@ -351,7 +351,7 @@ impl TanacodeApp {
         match key {
             ComposerKey::Agent(key) => {
                 let index = self.agent_index(key)?;
-                Some(&mut self.agents[index].input)
+                Some(&mut self.agent_view_mut(index).input)
             }
             ComposerKey::Channel(_) => Some(&mut self.channel_input),
             ComposerKey::Thread(_) => Some(&mut self.thread_input),
@@ -805,7 +805,7 @@ impl TanacodeApp {
             self.take_back(&out.placed);
             return SendOutcome::refused(self.l.t(key));
         }
-        self.agents[index].to_latest = true;
+        self.agents[index].latest += 1;
         self.mark_run_quote(index, quote);
         self.show_attached(index, out.placed.names);
         self.drop_sent_comments(&key, comments.len());

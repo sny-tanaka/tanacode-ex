@@ -736,7 +736,7 @@ fn screenshots_steer() {
             "example-model".to_owned(),
         ));
         for text in queued {
-            app.agents[coder].input = text.to_owned();
+            app.agent_view_mut(coder).input = text.to_owned();
             app.send(0.0);
         }
         coder
@@ -794,7 +794,7 @@ fn screenshots_steer() {
             "この画面と請求書に合わせて",
             "終わったら README の説明も直して",
         ] {
-            app.agents[coder].input = text.to_owned();
+            app.agent_view_mut(coder).input = text.to_owned();
             app.send(0.0);
         }
         coder
@@ -1036,12 +1036,13 @@ fn coder_conversation(app: &mut TanacodeApp) -> usize {
     app.handle_events(0.0);
     // 最初のツールのまとまりを開いておく。
     let agent = &mut app.agents[coder];
+    let view = app.agent_views.of_mut(&agent.key);
     if let Some(at) = agent
         .items
         .iter()
         .position(|item| matches!(item, ChatItem::Tools(_)))
     {
-        agent.open_groups.insert(at);
+        view.open_groups.insert(at);
     }
     std::mem::forget(_answered);
     coder
@@ -1777,13 +1778,13 @@ fn direct_quote_scene(app: &mut TanacodeApp, queued: bool) -> usize {
     if queued {
         agent.busy = true;
         app.quotes.insert(key.clone(), quote.clone());
-        app.agents[coder].input = "明細ごとの形も、設定で選べるようにして".to_owned();
+        app.agent_view_mut(coder).input = "明細ごとの形も、設定で選べるようにして".to_owned();
         app.send(0.0);
-        app.agents[coder].input = "終わったら README も直して".to_owned();
+        app.agent_view_mut(coder).input = "終わったら README も直して".to_owned();
         app.send(0.0);
     }
     app.quotes.insert(key, quote);
-    app.agents[coder].input = "この説明を README にも書いて".to_owned();
+    app.agent_view_mut(coder).input = "この説明を README にも書いて".to_owned();
     side(app, WorkbenchTab::Overview);
     coder
 }
@@ -1873,7 +1874,7 @@ fn screenshots_direct_quote() {
         let coder = direct_quote_scene(app, false);
         let at = app.agents[coder].items.len() - 3;
         // 写すまでの間も光っているよう、着いた時刻を先にする。
-        app.agents[coder].flash_item = Some((at, 1.0e6));
+        app.agent_view_mut(coder).flash_item = Some((at, 1.0e6));
     });
     // 英語の返事には「日本語訳」のボタンが付くので、帯が隠さないかも見る。
     shoot_acting(
@@ -1971,8 +1972,8 @@ fn permission_and_question(app: &mut TanacodeApp, _root: &std::path::Path) {
         ],
     };
     agent.pending_question = Some(PendingQuestion {
+        number: 1,
         note: None,
-        drafts: vec![question::Draft::default()],
         request: question::Asked {
             agent: "Claude Code · claude-sonnet-5-5".to_owned(),
             questions: vec![question],
@@ -2322,6 +2323,7 @@ fn screenshots() {
     shoot_with("04w-agent-tool-open", |app, _| {
         let coder = coder_conversation(app);
         let agent = &mut app.agents[coder];
+        let view = app.agent_views.of_mut(&agent.key);
         agent.busy = false;
         agent.pending_permission = None;
         let patch = crate::diff::unified(
@@ -2335,11 +2337,11 @@ fn screenshots() {
             .position(|item| matches!(item, ChatItem::Tools(_)))
             .unwrap();
         agent.items.truncate(first + 1);
-        agent.open_groups.insert(first);
+        view.open_groups.insert(first);
         if let ChatItem::Tools(rows) = &mut agent.items[first] {
             rows[2].patch = Some(std::sync::Arc::new(patch));
             for row in [&rows[1], &rows[2]] {
-                agent.open_tools.insert(row.id.clone());
+                view.open_tools.insert(row.id.clone());
             }
         }
         side(app, WorkbenchTab::Explorer);
@@ -2351,6 +2353,7 @@ fn screenshots() {
         |app, _| {
             let coder = coder_conversation(app);
             let agent = &mut app.agents[coder];
+            let view = app.agent_views.of_mut(&agent.key);
             agent.busy = false;
             agent.pending_permission = None;
             let first = agent
@@ -2359,7 +2362,7 @@ fn screenshots() {
                 .position(|item| matches!(item, ChatItem::Tools(_)))
                 .unwrap();
             agent.items.truncate(first + 1);
-            agent.open_groups.insert(first);
+            view.open_groups.insert(first);
             let before: String = (0..60).map(|n| format!("  row({n}, 0.08),\n")).collect();
             let after = before.replace("0.08", "settings.taxRate");
             if let ChatItem::Tools(rows) = &mut agent.items[first] {
@@ -4457,12 +4460,13 @@ fn remote_request_conversation(app: &mut TanacodeApp, prompt: &str, answer: &str
     app.handle_events(0.0);
     // 確認を通って動いたツールの行が見えるよう、ツールのまとまりを開いておく。
     let agent = &mut app.agents[master];
+    let view = app.agent_views.of_mut(&agent.key);
     if let Some(at) = agent
         .items
         .iter()
         .position(|item| matches!(item, ChatItem::Tools(_)))
     {
-        agent.open_groups.insert(at);
+        view.open_groups.insert(at);
     }
 }
 
@@ -4827,7 +4831,7 @@ fn screenshots_mcp_prompts() {
         );
         app.agents[coder].mcp = hub;
         app.agents[coder].busy = false;
-        app.agents[coder].input = "/mcp".to_owned();
+        app.agent_view_mut(coder).input = "/mcp".to_owned();
     });
 }
 
@@ -4858,7 +4862,7 @@ fn screenshots_mcp_resource_mentions() {
         app.agents[coder].mcp = hub;
         app.agents[coder].mcp_opened = Some(root);
         app.agents[coder].busy = false;
-        app.agents[coder].input = "この不具合を見て @i".to_owned();
+        app.agent_view_mut(coder).input = "この不具合を見て @i".to_owned();
     });
 }
 
@@ -4999,7 +5003,7 @@ fn shoot_paste_chips(name: &str, draft: String) {
     shoot_with(name, |app, root| {
         let coder = coder_conversation(app);
         app.agents[coder].busy = false;
-        app.agents[coder].input = draft;
+        app.agent_view_mut(coder).input = draft;
         let key = ComposerKey::Agent(app.agents[coder].key.clone());
         app.attachments.insert(
             key.clone(),
@@ -5040,10 +5044,10 @@ fn working_composer(app: &mut TanacodeApp, queued: &[&str], input: &str) {
             app.attachments
                 .insert(key.clone(), vec![Attachment::Image(image)]);
         }
-        app.agents[coder].input = (*text).to_owned();
+        app.agent_view_mut(coder).input = (*text).to_owned();
         app.send(0.0);
     }
-    app.agents[coder].input = input.to_owned();
+    app.agent_view_mut(coder).input = input.to_owned();
 }
 
 /// 撮った写し `name` から、点の単位の枠 `area` を切り抜いて `<name>-crop.png` に残します（撮らない場面なら何もしない）。
@@ -5375,16 +5379,17 @@ fn thinking_conversation(app: &mut TanacodeApp, open: bool) {
     app.handle_events(0.0);
     if open {
         let agent = &mut app.agents[coder];
+        let view = app.agent_views.of_mut(&agent.key);
         for (at, item) in agent.items.iter().enumerate() {
             if matches!(item, ChatItem::Thinking(_)) {
-                agent.open_groups.insert(at);
+                view.open_groups.insert(at);
                 break;
             }
         }
         if let Some(at) = agent.items.iter().position(
             |item| matches!(item, ChatItem::Aside(aside) if aside.kind == AsideKind::Hook),
         ) {
-            agent.open_groups.insert(at);
+            view.open_groups.insert(at);
         }
     }
 }

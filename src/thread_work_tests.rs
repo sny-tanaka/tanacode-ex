@@ -445,6 +445,7 @@ fn awaits(app: &mut TanacodeApp, [first, second]: &[String; 2]) -> [String; 3] {
         post.unwrap().created_at = now - ago;
     }
     app.agents[0].pending_permission = Some(PendingPermission {
+        number: 1,
         agent: "master".to_owned(),
         description: None,
         detail: PermissionDetail::Command {

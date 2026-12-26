@@ -8,6 +8,7 @@
 use crate::avatar::Shape;
 use crate::fx;
 use crate::icons::{Button, ButtonStyle, ButtonTone, Icon, IconSize, icon_button};
+use crate::notice::NotificationKind;
 use crate::prose::{Prose, wrapped};
 use crate::theme;
 use crate::tokens::{self, TextRole};
@@ -871,27 +872,13 @@ pub(crate) const NOTIFICATION_WIDTH: f32 = 320.0;
 /// 見出しの行の高さ。
 const NOTIFICATION_HEAD: f32 = 20.0;
 
-/// 右下の知らせの種類。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NotificationKind {
-    /// あなたへのメンション（At）。
-    Mention,
-    /// あなたの確認待ち（Warning）。
-    Await,
-    /// 予約した投稿の時刻を大きく過ぎていたので、投稿していない（AlertCircle・`DANGER`）。
-    ScheduleMissed,
-    /// 「後で見る」の投稿の、知らせる時刻が来た（Bell・`BLUE`）。
-    Reminder,
-}
-
-impl NotificationKind {
-    fn icon(self) -> (Icon, Color32) {
-        match self {
-            Self::Reminder => (Icon::Bell, theme::BLUE),
-            Self::Mention => (Icon::At, theme::MENTION),
-            Self::Await => (Icon::Warning, theme::WARN),
-            Self::ScheduleMissed => (Icon::AlertCircle, theme::DANGER),
-        }
+/// 知らせの種類ごとのアイコンと色。
+fn notification_icon(kind: NotificationKind) -> (Icon, Color32) {
+    match kind {
+        NotificationKind::Reminder => (Icon::Bell, theme::BLUE),
+        NotificationKind::Mention => (Icon::At, theme::MENTION),
+        NotificationKind::Await => (Icon::Warning, theme::WARN),
+        NotificationKind::ScheduleMissed => (Icon::AlertCircle, theme::DANGER),
     }
 }
 
@@ -949,7 +936,7 @@ pub(crate) fn notification(
                     Vec2::new(ui.available_width(), NOTIFICATION_HEAD),
                     Layout::left_to_right(Align::Center),
                     |ui| {
-                        let (icon, color) = view.kind.icon();
+                        let (icon, color) = notification_icon(view.kind);
                         icon.show(ui, IconSize::Small, color);
                         // 長い場所の文が、右の時刻と × の幅まで使わないようにする。
                         let time = view.time.to_owned();

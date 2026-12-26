@@ -15,6 +15,27 @@ use std::sync::{
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
+/// 決まった画面の描き直しを頼む口。画面が作って渡すので、受け取る側は egui を知りません。引数は、待つ時間
+/// （`None` ならすぐ）です。
+#[derive(Clone)]
+pub(crate) struct Repaint(Arc<dyn Fn(Option<std::time::Duration>) + Send + Sync>);
+
+impl Repaint {
+    pub(crate) fn new(
+        repaint: impl Fn(Option<std::time::Duration>) + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(repaint))
+    }
+
+    pub(crate) fn request_repaint(&self) {
+        (self.0)(None);
+    }
+
+    pub(crate) fn request_repaint_after(&self, wait: std::time::Duration) {
+        (self.0)(Some(wait));
+    }
+}
+
 /// 画面の起こし方（足した番号と組で）。本物では窓が 1 つなので 1 つだけです。テストでは画面が同時にいくつも
 /// あるので、画面ごとに足し、画面を捨てたら外します（[`Installed`]。外さないと、捨てた画面の分まで起こし続ける）。
 static WAKE: Mutex<Vec<(u64, Wake)>> = Mutex::new(Vec::new());

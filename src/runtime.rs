@@ -250,8 +250,9 @@ async fn with_cli_judge<T>(judging: Judging, asking: impl Future<Output = T>) ->
     }
 }
 
-/// CLI の auto モードが、必ず分類器にかける操作か。CLI は、読むだけの操作・作業フォルダの中のファイルの編集と削除・外の
-/// ファイルの読み取りを、分類器にかけずに通すことがあります（公式の文書と、Claude Code 2.1.356 で確認）。
+/// CLI の分類器に任せる操作か（CLI の auto モードが必ず分類器にかける物から、こちらで決める物を除く）。
+/// CLI は、読むだけの操作・作業フォルダの中のファイルの編集と削除・外のファイルの読み取りを、分類器にかけずに通す
+/// ことがあります（公式の文書と、Claude Code 2.1.356 で確認）。
 fn cli_judges(risk: crate::delegation::Risk) -> bool {
     use crate::delegation::{ActionKind, CommandRisk, Risk, RiskyCommand};
     match risk {
@@ -261,6 +262,8 @@ fn cli_judges(risk: crate::delegation::Risk) -> bool {
                 | CommandRisk::OutsidePathArgument
                 | CommandRisk::WholeFolder
                 | CommandRisk::Known(RiskyCommand::Remove | RiskyCommand::RemoveWorktreeFolder(_))
+                // 分類器にかかるが、公開や反映かもしれないのでマスターか判定役が決める。
+                | CommandRisk::ScriptArgument
         ),
         Risk::Action(kind) => kind == ActionKind::McpTool,
         Risk::OutsideWorktree | Risk::Outside(..) | Risk::SensitivePath(_) => false,
@@ -14947,6 +14950,40 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
     }
 
     #[tokio::test]
+    async fn スクリプトの引数の名前の一部だけが当たる確認は_マスターが答え_決まらなければ人に聞く()
+    {
+        let detail = command_detail("bash fn.sh src/app.rs publish_with_images push_notify");
+        for (answer, passes) in [
+            (FakeMaster::Answer("allow", "表示するだけ"), true),
+            (FakeMaster::Answer("deny", "公開する"), false),
+        ] {
+            let (env, rx, desk, _workspace) = member_env();
+            let ui = fake_master_ui(rx, desk, answer);
+            // CLI の分類器に任せてよいときも、マスターに聞く。
+            let left = LeftToCli::default();
+            let asking = authorize(&env, "alice", None, Some(&detail));
+            let passed = with_cli_judge(Judging::MayLeave(left.clone()), asking).await;
+            assert_eq!(passed.is_ok(), passes);
+            assert!(!left.is_left());
+            drop(env);
+            let seen = ui.join().unwrap();
+            assert!(seen.contains(&Seen::Asked), "{seen:?}");
+            assert!(!seen.iter().any(|seen| matches!(seen, Seen::Card(_))));
+        }
+        // マスターが答えず、判定役も無ければ、許可せずに人のカードを出す。
+        let (env, rx, desk, _workspace) = member_env();
+        let ui = fake_master_ui(rx, desk, FakeMaster::Silent);
+        assert!(authorize(&env, "alice", None, Some(&detail)).await.is_err());
+        drop(env);
+        let seen = ui.join().unwrap();
+        assert!(seen.contains(&Seen::Asked), "{seen:?}");
+        assert!(
+            seen.iter().any(|seen| matches!(seen, Seen::Card(_))),
+            "{seen:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn マスター自身の確認はマスターに聞かずに判定役が答え_メンバーの確認はマスターが答える() {
         // マスター自身（とその子）: 判定役に回す（前は人に回していた）。
         let judge = crate::judge::tests::FakeJudge::answering(JUDGE_ALLOW);
@@ -18095,6 +18132,7 @@ done
             Risk::Command(CommandRisk::OutsidePathArgument),
             Risk::Command(CommandRisk::WholeFolder),
             Risk::Command(CommandRisk::Known(RiskyCommand::Remove)),
+            Risk::Command(CommandRisk::ScriptArgument),
         ] {
             assert!(!cli_judges(risk), "{risk:?}");
         }

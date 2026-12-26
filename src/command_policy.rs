@@ -396,12 +396,13 @@ impl<'a> Checker<'a> {
         self.human.get_or_insert(kind);
     }
 
-    /// 判定に回す。判定できなかったときの扱いが重い理由を優先して残す。
+    /// 判定に回す。判定できなかったときの扱いが重い理由を優先して残す。`ScriptArgument` はほかの理由より優先する。
+    /// 別の理由で上書きすると、CLI の分類器だけで決まることがある（`runtime::cli_judges`）。
     fn ask_judge(&mut self, risk: CommandRisk) {
-        if self
-            .judge
-            .is_none_or(|known| known.unjudged() < risk.unjudged())
-        {
+        if self.judge.is_none_or(|known| {
+            known != CommandRisk::ScriptArgument
+                && (risk == CommandRisk::ScriptArgument || known.unjudged() < risk.unjudged())
+        }) {
             self.judge = Some(risk);
         }
         // 中身で働きが決まる物は、同じ文だけを許す。
@@ -411,6 +412,7 @@ impl<'a> Checker<'a> {
                 | CommandRisk::LocalCode
                 | CommandRisk::Downloaded
                 | CommandRisk::AllVariables
+                | CommandRisk::ScriptArgument
         );
         if self.kind.is_empty() {
             self.exact_only = true;
@@ -1343,6 +1345,10 @@ impl<'a> Checker<'a> {
             };
             if let Some(kind) = inner.human.filter(reaches) {
                 self.ask_human(kind);
+            }
+            // 外側のコマンドが安全でも、中のスクリプトの引数は判定に回す。
+            if inner.judge == Some(CommandRisk::ScriptArgument) {
+                self.ask_judge(CommandRisk::ScriptArgument);
             }
             // コンテナの名前がコマンドの名前と同じこともあるので、後ろも見る。
             if contained {

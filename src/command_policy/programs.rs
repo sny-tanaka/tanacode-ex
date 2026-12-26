@@ -686,11 +686,22 @@ impl Checker<'_> {
             self.ask_human(kind);
         }
         for task in tasks {
-            self.effect(if runner {
-                runner_effect(task)
-            } else {
-                task_effect(task).map(Effect::Human)
-            });
+            if runner {
+                self.effect(runner_effect(task));
+            } else if let Some(kind) = task_effect(task) {
+                // 後ろに `publish` そのものがあれば、最初の引数が名前の一部だけでも人に聞く。
+                let whole = args.iter().any(|arg| {
+                    !arg.starts_with('-')
+                        && !arg.contains('/')
+                        && task_effect(arg).is_some()
+                        && !tables::effect_in_part(arg)
+                });
+                if whole {
+                    self.ask_human(kind);
+                } else {
+                    self.ask_judge(CommandRisk::ScriptArgument);
+                }
+            }
         }
         self.outside_args(state, args);
         self.tail(state, args);

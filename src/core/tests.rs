@@ -12,6 +12,10 @@ fn core(db: Option<Db>) -> Core {
         memo: MemoStore::memory(),
         workflows: WorkflowStore::memory(),
         scheduled: Scheduled::memory(),
+        channels: Vec::new(),
+        saved: Saved::default(),
+        thread_names: ThreadNames::default(),
+        post_archive: PostArchive::default(),
     })
 }
 
@@ -188,9 +192,11 @@ fn 予約はすぐ送れて_次の見回りを待たない() {
 #[test]
 fn 利用枠からの再開は親を先に並べ_取り消した物があるときだけ真を返す() {
     let mut core = core(None);
-    let depth = |agent: &str| u32::from(agent != "master");
+    let mut channel = Channel::new("general".to_owned(), "master".to_owned());
+    channel.members = vec!["master".to_owned(), "member".to_owned()];
+    core.channels.push(channel);
     for agent in ["member", "master"] {
-        core.add_usage_resume(agent, "続き", 1_000, Origin::default(), 100, depth)
+        core.add_usage_resume(agent, "続き", 1_000, Origin::default(), 100)
             .unwrap();
     }
     let times = resumes(&mut core);

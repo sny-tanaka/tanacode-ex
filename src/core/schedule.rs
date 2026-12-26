@@ -76,7 +76,6 @@ impl Core {
     }
 
     /// 利用枠からの再開の予約を入れ、同じ時刻の予約と並べ直します。入れた予約の ID を返します。
-    /// `depth` は、並べるときの親子の深さ。
     pub(crate) fn add_usage_resume(
         &mut self,
         agent: &str,
@@ -84,7 +83,6 @@ impl Core {
         base: u64,
         origin: Origin,
         now: u64,
-        depth: impl Fn(&str) -> u32,
     ) -> Option<String> {
         let message = self
             .scheduled
@@ -94,14 +92,14 @@ impl Core {
         self.usage_resume_seq += 1;
         self.usage_resume_bases
             .insert(message.id.clone(), (base, self.usage_resume_seq));
-        self.arrange_usage_resumes(base, now, depth);
+        self.arrange_usage_resumes(base, now);
         Some(message.id)
     }
 
     /// 同じ時刻（`base` から `RESUME_STAGGER_SECS` の幅の中）に再開する、時刻を待っている予約を、親（チャンネルマスター）を先に、
     /// `usage_resume::RESUME_STAGGER_SECS` ずつずらして並べ直します。並べる元の時刻と止まった順はメモリにだけ持ちます
     /// （開き直したあとに入れた予約は、開き直す前の予約と並べません）。
-    fn arrange_usage_resumes(&mut self, base: u64, now: u64, depth: impl Fn(&str) -> u32) {
+    fn arrange_usage_resumes(&mut self, base: u64, now: u64) {
         let waiting: Vec<Message> = self
             .scheduled
             .list(None)
@@ -116,8 +114,14 @@ impl Core {
             .iter()
             .filter_map(|message| {
                 let (at, order) = *self.usage_resume_bases.get(&message.id)?;
-                (at.abs_diff(base) < crate::usage_resume::RESUME_STAGGER_SECS)
-                    .then(|| (message.id.clone(), depth(&message.agent), order, at))
+                (at.abs_diff(base) < crate::usage_resume::RESUME_STAGGER_SECS).then(|| {
+                    (
+                        message.id.clone(),
+                        self.resume_depth(&message.agent),
+                        order,
+                        at,
+                    )
+                })
             })
             .collect();
         let start = group.iter().map(|entry| entry.3).max().unwrap_or(base);
@@ -133,6 +137,14 @@ impl Core {
                 let _ = self.scheduled.reschedule(&id, at, now);
             }
         }
+    }
+
+    /// 再開を並べるときの親子の深さ。チャンネルのメンバー（マスターでない）は 1、マスターとチャンネルの無いエージェントは 0。
+    fn resume_depth(&self, key: &str) -> u32 {
+        let member = self.channels.iter().any(|channel| {
+            channel.master != key && channel.members.iter().any(|member| member == key)
+        });
+        u32::from(member)
     }
 
     /// 再開の予約 `id` が続ける作業を、予約を入れたときに決めます。始まる前に別の作業が動いても変わりません。

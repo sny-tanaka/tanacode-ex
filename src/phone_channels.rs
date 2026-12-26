@@ -78,10 +78,11 @@ impl TanacodeApp {
             let Some(index) = self.phone_channel(id) else {
                 continue;
             };
-            let first = self.channels[index].posts.first();
+            let first = self.core.channels[index].posts.first();
             let asked = self.phone.widening.get(id);
             if first == 0
-                || self.channels[index].top_level().count() >= self.remote_app.depth(&place.key())
+                || self.core.channels[index].top_level().count()
+                    >= self.remote_app.depth(&place.key())
                 || asked.is_some_and(|(at, since)| *at == first && now - since < WIDEN_RETRY_SECS)
             {
                 continue;
@@ -126,12 +127,12 @@ impl TanacodeApp {
         let depth = self.remote_app.depth(&place.key());
         let total = match place {
             PhonePlace::Threads => {
-                self.phone.threads.refresh(&self.channels);
+                self.phone.threads.refresh(&self.core.channels);
                 self.phone.threads.rows().len()
             }
             PhonePlace::Inbox => {
                 let collected = crate::inbox::collect_all(
-                    &self.channels,
+                    &self.core.channels,
                     &|key: &str| self.agent_live(key),
                     self.agent_awaits(),
                 );
@@ -146,7 +147,7 @@ impl TanacodeApp {
                     .collect();
                 self.phone.inbox.len()
             }
-            PhonePlace::Later => self.saved.all().len(),
+            PhonePlace::Later => self.core.saved.all().len(),
             // 一覧ではない場所は、開いている間だけ `remote_snapshot` が作る。
             PhonePlace::Search(_) | PhonePlace::Channel(_) | PhonePlace::Thread { .. } => return,
         };
@@ -198,6 +199,7 @@ impl TanacodeApp {
                 continue;
             }
             let open: Vec<String> = self
+                .core
                 .channels
                 .iter()
                 .filter(|channel| !channel.archived)
@@ -250,7 +252,7 @@ impl TanacodeApp {
     /// 一覧にある（アーカイブしていない）チャンネルの位置。
     pub(super) fn phone_channel(&self, id: &str) -> Option<usize> {
         self.channel_index(id)
-            .filter(|&index| !self.channels[index].archived)
+            .filter(|&index| !self.core.channels[index].archived)
     }
 
     /// 名前（頭の `@` を付けない）。
@@ -267,11 +269,12 @@ impl TanacodeApp {
     /// 一覧に足す、受信箱とスレッドの未読。
     pub(super) fn phone_unread(&self) -> Value {
         let inbox = crate::inbox::counts(
-            &self.channels,
+            &self.core.channels,
             &|key: &str| self.agent_live(key),
             self.awaiting_agents().count(),
         );
         let threads = self
+            .core
             .channels
             .iter()
             .filter(|channel| !channel.archived)
@@ -285,7 +288,7 @@ impl TanacodeApp {
             "mentions": inbox.mentions,
             "threads": { "mentions": threads.mentions, "new": threads.new_posts },
             "later": self
-                .saved
+                .core.saved
                 .ordered()
                 .iter()
                 .filter(|item| item.done_at.is_none())
@@ -317,7 +320,7 @@ impl TanacodeApp {
         let index = self.phone_channel(place.posts()?.0)?;
         Some(crate::remote_contents::Workspace {
             root: self
-                .channel_workspace(&self.channels[index])
+                .channel_workspace(&self.core.channels[index])
                 .or_else(|| self.core.post_images_dir.clone())?,
             added: Vec::new(),
         })
@@ -325,7 +328,7 @@ impl TanacodeApp {
 
     /// チャンネル直下の投稿。
     fn phone_top(&self, index: usize, depth: usize) -> Conversation {
-        let channel = &self.channels[index];
+        let channel = &self.core.channels[index];
         let counts = channel.counts();
         let posts: Vec<&Post> = channel.top_level().collect();
         let skip = posts.len().saturating_sub(depth);
@@ -345,7 +348,7 @@ impl TanacodeApp {
 
     /// スレッド（根の投稿と返信）。根の投稿が無ければ `None`。
     fn phone_thread(&self, index: usize, root: &str, depth: usize) -> Option<Conversation> {
-        let channel = &self.channels[index];
+        let channel = &self.core.channels[index];
         let posts = channel.thread_any(root);
         let first = posts.first().filter(|post| post.id == root)?;
         if first.parent.is_some() || (first.deleted() && posts.len() == 1) {
@@ -360,7 +363,7 @@ impl TanacodeApp {
             .collect();
         let place = PhonePlace::of(&channel.id, Some(root));
         let mut head = self.phone_head(index, &place);
-        head["title"] = json!(self.thread_names.get(root));
+        head["title"] = json!(self.core.thread_names.get(root));
         head["replies"] = json!(posts.len() - 1);
         head["skipped"] = json!(skip);
         head["more"] = json!(skip > 0);
@@ -371,7 +374,7 @@ impl TanacodeApp {
 
     /// チャンネルとスレッドに共通の頭（名前・メンションできるメンバー・作業中のメンバー）。
     fn phone_head(&self, index: usize, place: &PhonePlace) -> Value {
-        let channel = &self.channels[index];
+        let channel = &self.core.channels[index];
         let root = place.posts().and_then(|(_, root)| root);
         let members: Vec<Value> = self
             .mention_candidates(index)
@@ -441,17 +444,18 @@ impl TanacodeApp {
         if post.edited_at.is_some() {
             item["edited"] = json!(true);
         }
-        if self.saved.is_open(&post.id) {
+        if self.core.saved.is_open(&post.id) {
             item["saved"] = json!(true);
         }
         if let Some(at) = self
+            .core
             .saved
             .get(&post.id)
             .and_then(|item| item.pending_remind())
         {
             item["remind"] = json!(at);
         }
-        if let Some(name) = self.thread_names.get(&post.id) {
+        if let Some(name) = self.core.thread_names.get(&post.id) {
             item["thread_name"] = json!(name);
         }
         if !post.reactions.is_empty() {
@@ -622,7 +626,7 @@ impl TanacodeApp {
             .iter()
             .filter_map(|row| {
                 let index = self.channel_index(&row.channel)?;
-                let channel = &self.channels[index];
+                let channel = &self.core.channels[index];
                 let counts = channel.counts();
                 let summary = ThreadSummary::of(&counts, &row.root)?;
                 let last = counts
@@ -701,8 +705,9 @@ impl TanacodeApp {
     /// 後で見る投稿の一覧（完了にした物は最後）。
     fn phone_later(&self, depth: usize) -> Conversation {
         // 完了にした物は下に続く（`ordered`）。
-        let open = self.saved.ordered();
+        let open = self.core.saved.ordered();
         for channel in self
+            .core
             .channels
             .iter()
             .filter(|channel| channel.posts.first() > 0)
@@ -719,7 +724,7 @@ impl TanacodeApp {
             .take(depth)
             .filter_map(|item| {
                 let index = self.phone_channel(&item.channel)?;
-                let post = self.channels[index]
+                let post = self.core.channels[index]
                     .find_any(&item.post)
                     .filter(|post| !post.deleted())?;
                 let root = post.parent.as_deref();
@@ -816,7 +821,7 @@ impl TanacodeApp {
             if let Some((channel, _)) = place.posts()
                 && let Some(index) = self.phone_channel(channel)
             {
-                let posts = self.channels[index].posts.iter();
+                let posts = self.core.channels[index].posts.iter();
                 authors.extend(posts.map(|post| member_key(&post.author).to_owned()));
             }
         }
@@ -913,7 +918,7 @@ impl TanacodeApp {
             return SendOutcome::refused(self.l.t("remote_app_not_found"));
         };
         let gone = |root: &str| {
-            self.channels[index]
+            self.core.channels[index]
                 .find_any(root)
                 .is_none_or(|post| post.parent.is_some())
         };
@@ -958,7 +963,7 @@ impl TanacodeApp {
         let done = || json!({ "state": "done" });
         let gone = || json!({ "state": "gone" });
         let refused = |reason: String| json!({ "state": "refused", "reason": reason });
-        let live = self.channels[index]
+        let live = self.core.channels[index]
             .find_any(post)
             .filter(|post| !post.deleted())
             .map(|post| (post.parent.clone(), post.author.clone(), post.text.clone()));
@@ -997,25 +1002,25 @@ impl TanacodeApp {
                 // スマホに出ていた最後の投稿のあとに、もう次が来ていれば進めない（それも出てから、また頼まれる）。
                 // 根の投稿だけを読んだとき（スレッドの画面の一番上）は、返信の既読は動かさない。
                 let place = root.as_deref();
-                let last = self.channels[index]
+                let last = self.core.channels[index]
                     .posts
                     .iter()
                     .rev()
                     .find(|other| other.parent.as_deref() == place && !other.deleted());
                 if last.is_some_and(|last| last.id == post) {
                     self.read_to_end(index, place);
-                    let id = self.channels[index].id.clone();
+                    let id = self.core.channels[index].id.clone();
                     self.notices
                         .retain(|notice| notice.channel != id || notice.root.as_deref() != place);
                 }
                 done()
             }
             PostDeed::Save { on } => {
-                let channel = self.channels[index].id.clone();
+                let channel = self.core.channels[index].id.clone();
                 if *on {
-                    self.saved.save(post, &channel, store::now_secs());
+                    self.core.saved.save(post, &channel, store::now_secs());
                 } else {
-                    self.saved.remove(post);
+                    self.core.saved.remove(post);
                 }
                 self.save_saved();
                 done()
@@ -1027,24 +1032,24 @@ impl TanacodeApp {
                 if at.is_some_and(|at| at <= now) {
                     return refused(self.l.t("schedule_past"));
                 }
-                let channel = self.channels[index].id.clone();
+                let channel = self.core.channels[index].id.clone();
                 match at {
-                    Some(at) => self.saved.remind(post, &channel, *at, now),
-                    None => self.saved.cancel_remind(post),
+                    Some(at) => self.core.saved.remind(post, &channel, *at, now),
+                    None => self.core.saved.cancel_remind(post),
                 }
                 self.save_saved();
                 done()
             }
             PostDeed::Done { on } => {
-                if self.saved.get(post).is_none() {
+                if self.core.saved.get(post).is_none() {
                     return gone();
                 }
-                let (channel, now) = (self.channels[index].id.clone(), store::now_secs());
+                let (channel, now) = (self.core.channels[index].id.clone(), store::now_secs());
                 if *on {
-                    self.saved.done(post, now);
+                    self.core.saved.done(post, now);
                 } else {
                     // 完了を外して戻す（知らせる時刻は残る）。
-                    self.saved.save(post, &channel, now);
+                    self.core.saved.save(post, &channel, now);
                 }
                 self.save_saved();
                 done()
@@ -1118,7 +1123,7 @@ impl TanacodeApp {
 
     /// 答えを待っているカードのうち、スマホに出していた物（印 `id`）と同じ物。
     fn waiting_card(&self, index: usize, post: &str, id: &str) -> Option<crate::card::Card> {
-        let post = self.channels[index].find(post)?;
+        let post = self.core.channels[index].find(post)?;
         let card = post.card.as_ref().filter(|card| card.waiting())?;
         (card_id(post, card) == id).then(|| card.clone())
     }

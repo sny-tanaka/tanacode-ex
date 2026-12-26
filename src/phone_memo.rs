@@ -23,7 +23,7 @@ impl TanacodeApp {
         let place = match request.agent.strip_prefix("channel:") {
             Some(id) => self
                 .phone_channel(id)
-                .map(|index| Place::Channel(self.channels[index].id.clone())),
+                .map(|index| Place::Channel(self.core.channels[index].id.clone())),
             None => self.live_agent(&request.agent).map(Place::Agent),
         };
         let gone = json!({ "state": "gone" });

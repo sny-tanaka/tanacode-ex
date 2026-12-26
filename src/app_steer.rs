@@ -89,7 +89,8 @@ impl TanacodeApp {
     }
 
     pub(super) fn steer_root(&self, channel: &str, post: &str) -> Option<String> {
-        self.channels
+        self.core
+            .channels
             .iter()
             .find(|candidate| candidate.id == channel)?
             .root_of(post)

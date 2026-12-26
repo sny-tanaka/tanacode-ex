@@ -78,7 +78,8 @@ impl TanacodeApp {
             Some(self.l.t("archive_busy"))
         } else {
             let key = &self.agents[index].key;
-            self.channels
+            self.core
+                .channels
                 .iter()
                 .any(|channel| &channel.master == key)
                 .then(|| self.l.t("archive_master"))
@@ -109,7 +110,7 @@ impl TanacodeApp {
 
     /// チャンネルのアーカイブしたエージェント（新しくアーカイブした順）と、その顔。
     pub(super) fn archived_members(&self, channel: usize) -> Value {
-        let archived = self.archived(&ArchiveKind::Agents(self.channels[channel].id.clone()));
+        let archived = self.archived(&ArchiveKind::Agents(self.core.channels[channel].id.clone()));
         let mut faces = serde_json::Map::new();
         let agents: Vec<Value> = archived
             .agents
@@ -139,7 +140,7 @@ impl TanacodeApp {
 
     /// アーカイブしたエージェントの worktree の削除を始めます（終わったかは、一覧を読み直して見る）。
     pub(super) fn clean_member_worktree(&mut self, channel: usize, key: &str) -> Value {
-        let id = self.channels[channel].id.clone();
+        let id = self.core.channels[channel].id.clone();
         if !self
             .archived(&ArchiveKind::Agents(id))
             .worktrees
@@ -158,7 +159,7 @@ impl TanacodeApp {
 
     /// アーカイブしたエージェントを、属していたチャンネルに戻します。
     pub(super) fn restore_member(&mut self, channel: usize, key: &str) -> Value {
-        let id = self.channels[channel].id.clone();
+        let id = self.core.channels[channel].id.clone();
         let listed = self
             .archived(&ArchiveKind::Agents(id))
             .agents

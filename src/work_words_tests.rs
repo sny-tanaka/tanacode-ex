@@ -309,7 +309,7 @@ fn 会話のカードに答えて続けた作業も_きっかけのスレッド�
 fn 投稿のカードへの答えも_カードを出した作業を続ける() {
     let (mut app, _, _dir) = app();
     let root = post(&mut app, None, "@a 強制 push して");
-    let origin = Some((app.channels[0].id.clone(), root));
+    let origin = Some((app.core.channels[0].id.clone(), root));
     let card = crate::card::Card {
         agent: app.agents[1].key.clone(),
         label: "a".to_owned(),
@@ -390,7 +390,7 @@ fn 利用枠の再開は_待つ間に別の作業が動いても_止まった作
 #[test]
 fn 開き直した後の再開は_先に別の作業が動いても_止まった作業のスレッドにカードを出す() {
     let (mut app, [first, second], _dir) = app();
-    let channel = app.channels[0].id.clone();
+    let channel = app.core.channels[0].id.clone();
     let at = |post: &str| (channel.clone(), post.to_owned());
     app.agents[1].resume_offer = true;
     app.agents[1].stopped = Some(crate::scheduled::Origin {
@@ -565,7 +565,7 @@ fn edit_on_mac(app: &mut TanacodeApp, post: &str, text: &str) {
 fn edit_on_phone(app: &mut TanacodeApp, post: &str, text: &str) {
     let message = serde_json::json!({
         "kind": "post_edit",
-        "agent": format!("channel:{}", app.channels[0].id),
+        "agent": format!("channel:{}", app.core.channels[0].id),
         "post": post,
         "text": text,
     });

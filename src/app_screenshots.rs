@@ -272,8 +272,8 @@ fn sample_app(workspace: &std::path::Path) -> TanacodeApp {
         ),
     ];
     // チャンネル「invoice」（作ったときのチャンネルの名前を変える）。
-    app.channels[0].name = "invoice".to_owned();
-    let master = app.agent_index(&app.channels[0].master).unwrap();
+    app.core.channels[0].name = "invoice".to_owned();
+    let master = app.agent_index(&app.core.channels[0].master).unwrap();
     app.agents[master].name = "master".to_owned();
     app.agents[master].icon = Some(Avatar::Template(1));
     app.invite_new_agent(0, None, Some("coder".to_owned()));
@@ -298,9 +298,9 @@ fn sample_app(workspace: &std::path::Path) -> TanacodeApp {
     app.agents[designer].connection = Some(("gemini".to_owned(), "gemini-3-pro".to_owned()));
     // 二つめのチャンネル（一覧に並べるだけ）。
     app.create_channel();
-    let second = app.channels.len() - 1;
-    app.channels[second].name = "docs".to_owned();
-    let second_master = app.agent_index(&app.channels[second].master).unwrap();
+    let second = app.core.channels.len() - 1;
+    app.core.channels[second].name = "docs".to_owned();
+    let second_master = app.agent_index(&app.core.channels[second].master).unwrap();
     app.agents[second_master].name = "writer".to_owned();
     app.agents[second_master].icon = Some(Avatar::Template(8));
     app.select_channel(0);
@@ -313,7 +313,7 @@ fn sample_app(workspace: &std::path::Path) -> TanacodeApp {
         key(&app, designer),
     );
     let t = now();
-    let channel = &mut app.channels[0];
+    let channel = &mut app.core.channels[0];
     channel.posts.clear();
     let post = |channel: &mut Channel,
                 author: &Member,
@@ -689,9 +689,9 @@ fn master_log(app: &mut TanacodeApp) {
         kind: CardKind::MasterLog { member, entries },
         answered: None,
     };
-    let master = Member::Agent(app.channels[0].master.clone());
+    let master = Member::Agent(app.core.channels[0].master.clone());
     let text = "@coder の確認と質問にチャンネルマスターが回答しました".to_owned();
-    app.channels[0].post_card(master, text, Some(root_post), vec![], card);
+    app.core.channels[0].post_card(master, text, Some(root_post), vec![], card);
 }
 
 /// 典型的な依頼 1 件のスレッド（`tests::typical_request`）。
@@ -818,7 +818,7 @@ fn screenshots_steer() {
     shoot_with("steer-unsure-thread", |app, _| {
         let coder = scene(app);
         let root = post_id(app, "`src/tax.ts` を直しました");
-        let at = (app.channels[0].id.clone(), root.clone());
+        let at = (app.core.channels[0].id.clone(), root.clone());
         let now = store::now_secs();
         app.mark_end(coder, &at, channel::WorkEnd::Unsure { at: now });
         app.select_channel(0);
@@ -829,7 +829,7 @@ fn screenshots_steer() {
         let coder = scene(app);
         app.agents[coder].inbox.clear();
         let root = post_id(app, "`src/tax.ts` を直しました");
-        let channel = app.channels[0].id.clone();
+        let channel = app.core.channels[0].id.clone();
         app.agents[coder].origin_post = Some((channel.clone(), root.clone()));
         app.agents[coder].steer_place = Some(Place::Thread {
             channel,
@@ -851,7 +851,7 @@ fn screenshots_thread_work() {
         shoot_with(name, |app, _| {
             app.l = L10n::load(is_ja);
             let root_post = post_id(app, "`src/tax.ts` を直しました");
-            let at = (app.channels[0].id.clone(), root_post.clone());
+            let at = (app.core.channels[0].id.clone(), root_post.clone());
             for (name, stops) in [("coder", false), ("reviewer", true)] {
                 let index = index_of(app, name);
                 let agent = &mut app.agents[index];
@@ -880,7 +880,7 @@ fn screenshots_failed_in_thread() {
     shoot_with("failed-in-thread", |app, _| {
         let now = store::now_secs();
         let root_post = post_id(app, "`src/tax.ts` を直しました");
-        let at = (app.channels[0].id.clone(), root_post.clone());
+        let at = (app.core.channels[0].id.clone(), root_post.clone());
         let coder = index_of(app, "coder");
         app.agents[coder].origin_post = Some(at.clone());
         app.fail_in_thread(coder, channel::WorkEnd::Failed { at: now });
@@ -914,7 +914,7 @@ fn side(app: &mut TanacodeApp, tab: WorkbenchTab) {
 
 /// 根の投稿（本文の始まりで探す）。
 fn post_id(app: &TanacodeApp, starts: &str) -> String {
-    app.channels[0]
+    app.core.channels[0]
         .posts
         .iter()
         .find(|post| post.text.starts_with(starts))
@@ -934,7 +934,7 @@ fn coder_conversation(app: &mut TanacodeApp) -> usize {
         header: "#invoice で @master から".to_owned(),
         text: "@coder `src/tax.ts` を、決め打ちの 8% から設定で変えられるようにしてください。"
             .to_owned(),
-        post: Some((app.channels[0].id.clone(), root_post)),
+        post: Some((app.core.channels[0].id.clone(), root_post)),
     });
     agent.busy = true;
     agent.run_started = Some(0.0);
@@ -1086,7 +1086,7 @@ fn image_posts(app: &mut TanacodeApp, root: &std::path::Path) {
     let designer = Member::Agent(app.agents[designer].key.clone());
     let reviewer = Member::Agent(app.agents[reviewer].key.clone());
     let t = now();
-    let channel = &mut app.channels[0];
+    let channel = &mut app.core.channels[0];
     channel.post(
         designer,
         "PDF の見本を 4 枚書き出しました。税率ごとの小計の行を見てください。".to_owned(),
@@ -1128,7 +1128,7 @@ fn post_files_scene(app: &mut TanacodeApp, root: &std::path::Path, thread: bool)
         app.open_thread(parent.clone());
     }
     let text = "税率ごとの小計を直しました。画面と操作の動画、確認の結果を付けます。";
-    let channel = &mut app.channels[0];
+    let channel = &mut app.core.channels[0];
     channel.post(coder, text.to_owned(), parent, vec![]);
     let post = channel.posts.last_mut().unwrap();
     post.files = files;
@@ -1157,7 +1157,7 @@ fn quote_scene(app: &mut TanacodeApp, thread: bool) -> String {
     let t = now();
     let coder = Member::Agent(app.agents[index_of(app, "coder")].key.clone());
     let root = thread.then(|| post_id(app, "`src/tax.ts` を直しました"));
-    let channel = &mut app.channels[0];
+    let channel = &mut app.core.channels[0];
     let asked = "丸めは税率ごとに合計してから 1 回だけ行う形にしました。明細ごとに丸める形にも変えられます。どちらがよいですか？";
     let source = channel.post(coder.clone(), asked.to_owned(), root.clone(), vec![]);
     channel.posts.last_mut().unwrap().created_at = t - 50;
@@ -1213,7 +1213,7 @@ fn screenshots_quote() {
     shoot_with("13d-quote-deleted", |app, _| {
         let source = quote_scene(app, false);
         let key = app.agents[index_of(app, "coder")].key.clone();
-        app.channels[0]
+        app.core.channels[0]
             .delete(&source, &Member::Agent(key))
             .unwrap();
     });
@@ -1255,7 +1255,7 @@ fn screenshots_quote() {
     let marks = |app: &mut TanacodeApp| {
         let source = quote_scene(app, false);
         let coder = Member::Agent(app.agents[index_of(app, "coder")].key.clone());
-        app.channels[0].post_quoting(
+        app.core.channels[0].post_quoting(
             coder,
             "@tanaka 丸めは `Math.floor` の 1 回だけにしました。".to_owned(),
             None,
@@ -1274,7 +1274,7 @@ fn screenshots_quote() {
         let key =
             |app: &TanacodeApp, name| Member::Agent(app.agents[index_of(app, name)].key.clone());
         let (coder, reviewer) = (key(app, "coder"), key(app, "reviewer"));
-        let channel = &mut app.channels[0];
+        let channel = &mut app.core.channels[0];
         let source = channel.post(
             coder,
             "`src/tax.ts` の丸めを src/invoice.ts:9 に移しました。".to_owned(),
@@ -1296,7 +1296,7 @@ fn screenshots_quote() {
 fn part_scene(app: &mut TanacodeApp, thread: bool, lost: bool) {
     let source = quote_scene(app, thread);
     let coder = Member::Agent(app.agents[index_of(app, "coder")].key.clone());
-    let channel = &mut app.channels[0];
+    let channel = &mut app.core.channels[0];
     let text = channel.find_any(&source).unwrap().text.clone();
     let part = Part::find(
         &crate::part::shown(&text, false),
@@ -1443,7 +1443,7 @@ fn screenshots_post_bar() {
             .iter()
             .map(|(name, body)| {
                 let quote = (*name == "quote").then(|| PostQuote::whole(source.clone()));
-                let channel = &mut app.channels[0];
+                let channel = &mut app.core.channels[0];
                 channel.post_quoting(
                     coder.clone(),
                     (*body).to_owned(),
@@ -1453,7 +1453,7 @@ fn screenshots_post_bar() {
                 )
             })
             .collect();
-        let channel = &mut app.channels[0];
+        let channel = &mut app.core.channels[0];
         channel.read = crate::channel::ReadMarks::initial(&channel.posts, false, &[]);
         if let Some(parent) = parent {
             app.open_thread(parent);
@@ -1484,7 +1484,7 @@ fn screenshots_post_bar() {
             // 名前の行か本文の頭の少し左（アバターの列）に乗せる。
             let head = {
                 let app = h.state();
-                let post = app.channels[0].find(id).unwrap();
+                let post = app.core.channels[0].find(id).unwrap();
                 let body: String = post.text.chars().filter(|c| *c != '`').collect();
                 let body = if *name == "code" {
                     "npm test"
@@ -1577,8 +1577,8 @@ fn screenshots_table_links() {
         } else {
             let author = Member::Agent(app.agents[coder].key.clone());
             let thread = (place == "thread").then(|| post_id(&app, "`src/tax.ts` を直しました"));
-            app.channels[0].post(author, text.to_owned(), thread.clone(), vec![]);
-            let channel = &mut app.channels[0];
+            app.core.channels[0].post(author, text.to_owned(), thread.clone(), vec![]);
+            let channel = &mut app.core.channels[0];
             channel.read = crate::channel::ReadMarks::initial(&channel.posts, false, &[]);
             if let Some(thread) = thread {
                 app.open_thread(thread);
@@ -1624,8 +1624,8 @@ fn screenshots_table_border() {
             app.agents[coder].stamp_items();
         } else {
             let author = Member::Agent(app.agents[coder].key.clone());
-            app.channels[0].post(author, text.clone(), None, vec![]);
-            let channel = &mut app.channels[0];
+            app.core.channels[0].post(author, text.clone(), None, vec![]);
+            let channel = &mut app.core.channels[0];
             channel.read = crate::channel::ReadMarks::initial(&channel.posts, false, &[]);
         }
         let mut h = harness(app);
@@ -1662,8 +1662,8 @@ fn screenshots_table_scroll() {
         let mut app = sample_app(&root);
         let author = Member::Agent(app.agents[index_of(&app, "coder")].key.clone());
         let thread = thread.then(|| post_id(&app, "`src/tax.ts` を直しました"));
-        app.channels[0].post(author, text, thread.clone(), vec![]);
-        let channel = &mut app.channels[0];
+        app.core.channels[0].post(author, text, thread.clone(), vec![]);
+        let channel = &mut app.core.channels[0];
         channel.read = crate::channel::ReadMarks::initial(&channel.posts, false, &[]);
         if let Some(thread) = thread {
             app.open_thread(thread);
@@ -1699,9 +1699,9 @@ fn screenshots_post_bar_folded() {
         "確認を @coder に",
     ];
     for text in texts {
-        app.channels[0].post(coder.clone(), text.to_owned(), None, vec![]);
+        app.core.channels[0].post(coder.clone(), text.to_owned(), None, vec![]);
     }
-    let channel = &mut app.channels[0];
+    let channel = &mut app.core.channels[0];
     channel.read = crate::channel::ReadMarks::initial(&channel.posts, false, &[]);
     let thread = post_id(&app, "`src/tax.ts` を直しました");
     app.open_thread(thread);
@@ -1908,7 +1908,7 @@ fn screenshots_direct_quote() {
 /// 予約した投稿（チャンネルに 1 件・スレッドに 1 件）。
 fn scheduled_posts(app: &mut TanacodeApp) {
     let t = now();
-    let channel = app.channels[0].id.clone();
+    let channel = app.core.channels[0].id.clone();
     let thread = post_id(app, "`src/tax.ts` を直しました");
     app.core
         .scheduled
@@ -2014,14 +2014,14 @@ fn screenshots() {
         side(app, WorkbenchTab::Overview);
         open_file(app, root, "README.md");
         // 別のチャンネルに移った扱いで欄が閉じないよう、このチャンネルを読み込み済みにしておく（中身は読み直す）。
-        app.overview_view.loaded = Some((app.channels[0].id.clone(), u64::MAX, false));
+        app.overview_view.loaded = Some((app.core.channels[0].id.clone(), u64::MAX, false));
         app.overview_view.adding = Some(channel_memo::Section::Remember);
         app.overview_view.focus_add = true;
     });
     // 古いアーカイブとして消したエージェント（名簿の @reviewer）の投稿。同じチャンネルに同じ名前の今の @reviewer が
     // いるので、消えた方の書き手の名前の横に「退出」の印（Logout）が付く。顔は名簿に残したもの。
     shoot_with("02g-channel-departed-author", |app, _| {
-        let channel = app.channels[0].id.clone();
+        let channel = app.core.channels[0].id.clone();
         app.archived_agents.insert(
             "gone-reviewer".to_owned(),
             ArchivedAgent {
@@ -2033,7 +2033,7 @@ fn screenshots() {
                 folders: Default::default(),
             },
         );
-        app.channels[0].post(
+        app.core.channels[0].post(
             Member::Agent("gone-reviewer".to_owned()),
             "前の版のレビューは済んでいます（3 か月前に退出したエージェントの投稿）".to_owned(),
             None,
@@ -2068,14 +2068,14 @@ fn screenshots() {
     });
     shoot_with("02c-image-viewer", |app, root| {
         image_posts(app, root);
-        let post = app.channels[0]
+        let post = app.core.channels[0]
             .posts
             .iter()
             .find(|post| !post.images.is_empty())
             .unwrap()
             .id
             .clone();
-        app.viewing_image = Some((app.channels[0].id.clone(), post, 1));
+        app.viewing_image = Some((app.core.channels[0].id.clone(), post, 1));
     });
     shoot_with("02d-channel-scheduled-tray", |app, _| {
         scheduled_posts(app);
@@ -2276,7 +2276,7 @@ fn screenshots() {
     });
     // チャンネルの投稿で、同じ見分けを見る。確認のカードの付いた自分宛ての投稿に並べる。
     shoot_with("02ab-channel-marks", |app, _| {
-        let post = app.channels[0]
+        let post = app.core.channels[0]
             .posts
             .iter_mut()
             .find(|post| post.text.contains("テストを動かしてよいですか"))
@@ -2663,14 +2663,14 @@ fn screenshots() {
         app.open_agent_edit(coder);
     });
     shoot_with("07d-dialog-members", |app, _| {
-        app.members_open = Some(app.channels[0].id.clone());
+        app.members_open = Some(app.core.channels[0].id.clone());
     });
     shoot_with("07e-dialog-add-agents", |app, _| {
         app.open_add_agents(0);
     });
     shoot_with("07g-dialog-delete-post", |app, _| {
         let id = post_id(app, "メモ: 軽減税率");
-        app.deleting_post = Some((app.channels[0].id.clone(), id));
+        app.deleting_post = Some((app.core.channels[0].id.clone(), id));
     });
     shoot_with("07h-dialog-export", |app, _| {
         let coder = coder_conversation(app);
@@ -2728,7 +2728,7 @@ fn screenshots() {
         };
         let connection = app.core.settings.connections[0].id.clone();
         let mut dialog = crate::import::ImportDialog {
-            channel: app.channels[0].id.clone(),
+            channel: app.core.channels[0].id.clone(),
             found: Some(vec![
                 found("a", "税率の変更を 8% に戻す", "src", 600),
                 found("b", "README の手順を直す", "docs", 3_600 * 5),
@@ -2790,7 +2790,7 @@ fn screenshots() {
             path,
         };
         let connection = app.core.settings.connections[0].id.clone();
-        let channel = app.channels[0].id.clone();
+        let channel = app.core.channels[0].id.clone();
         app.create_imported_agent(&connection, &channel, &found, imported, true)
             .unwrap();
         // 取り込みの知らせのトーストは、会話を隠さないよう消しておく。
@@ -3721,12 +3721,12 @@ pub(super) fn readme_pictures() {
         app.create_channel();
         app.create_channel();
         for (index, name) in channel_names.into_iter().enumerate() {
-            app.channels[index].name = name.to_owned();
-            let master = app.agent_index(&app.channels[index].master).unwrap();
+            app.core.channels[index].name = name.to_owned();
+            let master = app.agent_index(&app.core.channels[index].master).unwrap();
             app.agents[master].name = "lead".to_owned();
             app.agents[master].icon = Some(Avatar::Template(1));
         }
-        let lead = app.agent_index(&app.channels[0].master).unwrap();
+        let lead = app.agent_index(&app.core.channels[0].master).unwrap();
         for name in ["coder", "reviewer", "designer"] {
             app.invite_new_agent(0, None, Some(name.to_owned()));
         }
@@ -3736,7 +3736,7 @@ pub(super) fn readme_pictures() {
             ("reviewer", 3, "gemini", "gemini-3-pro"),
             ("designer", 7, "claude", "opus"),
         ];
-        let home = app.channels[0].id.clone();
+        let home = app.core.channels[0].id.clone();
         for ((name, icon, provider, model), title) in agents.into_iter().zip(titles) {
             let agent = app
                 .agents
@@ -3770,7 +3770,7 @@ pub(super) fn readme_pictures() {
                 Member::Agent(agent.key.clone())
             })
         };
-        for channel in &mut app.channels {
+        for channel in &mut app.core.channels {
             channel.posts.clear();
         }
         let mut roots = Vec::new();
@@ -3779,14 +3779,14 @@ pub(super) fn readme_pictures() {
             for (author, text, mentions, minute) in thread {
                 let author = member(&app, *author);
                 let mentions = mentions.iter().map(|name| member(&app, *name)).collect();
-                let channel = &mut app.channels[0];
+                let channel = &mut app.core.channels[0];
                 let id = channel.post(author, (*text).to_owned(), root.clone(), mentions);
                 channel.posts.last_mut().unwrap().created_at = day + minute * 60;
                 root.get_or_insert(id);
             }
             roots.extend(root);
         }
-        let channel = &mut app.channels[0];
+        let channel = &mut app.core.channels[0];
         channel.read = crate::channel::ReadMarks::initial(&channel.posts, false, &[]);
         app.open_thread(roots.swap_remove(0));
         side(&mut app, WorkbenchTab::Overview);
@@ -4037,7 +4037,7 @@ fn long_posts(app: &mut TanacodeApp, count: usize) -> Vec<String> {
         .map(|name| Member::Agent(app.agents[index_of(app, name)].key.clone()))
         .collect();
     let base = store::now_secs() - count as u64 * 600;
-    let channel = &mut app.channels[0];
+    let channel = &mut app.core.channels[0];
     let start = channel.posts.len();
     (0..count)
         .map(|index| {
@@ -4070,17 +4070,19 @@ fn window_harness() -> (
     let mut sample = sample_app(&root);
     let ids = long_posts(&mut sample, 2000);
     let writer = Member::Agent(sample.agents[index_of(&sample, "reviewer")].key.clone());
-    sample.channels[0].post(
+    sample.core.channels[0].post(
         writer,
         "301 件目への返信: 前の確かめの続きです。".to_owned(),
         Some(ids[300].clone()),
         vec![],
     );
-    let last = sample.channels[0].posts.last().unwrap().id.clone();
-    sample.channels[0].read.set(channel::ReadPlace::Top, last);
+    let last = sample.core.channels[0].posts.last().unwrap().id.clone();
+    sample.core.channels[0]
+        .read
+        .set(channel::ReadPlace::Top, last);
     // 書き手は人にする（写真用のエージェントは保存しない画面で作った物で、保存する画面へ移しても同じ鍵では戻らない
     // ため、開き直すと書き手の名前が出ない。写真で見たいのは窓の動き）。
-    sample.channels[0].posts.update_each(|post| {
+    sample.core.channels[0].posts.update_each(|post| {
         post.author = Member::User;
         true
     });
@@ -4091,7 +4093,7 @@ fn window_harness() -> (
         true,
         Some(data.path().to_path_buf()),
     );
-    std::mem::swap(&mut store.channels, &mut sample.channels);
+    std::mem::swap(&mut store.core.channels, &mut sample.core.channels);
     std::mem::swap(&mut store.agents, &mut sample.agents);
     store.save_all();
     drop(store);
@@ -4102,9 +4104,9 @@ fn window_harness() -> (
         Some(data.path().to_path_buf()),
     );
     // 読み直した並びは作った時刻の順なので、長いチャンネルを ID で探す。
-    let long = (0..app.channels.len())
+    let long = (0..app.core.channels.len())
         .find(|&index| {
-            app.channels[index]
+            app.core.channels[index]
                 .posts
                 .iter()
                 .any(|post| post.id == ids[0])
@@ -4114,7 +4116,10 @@ fn window_harness() -> (
     side(&mut app, WorkbenchTab::Overview);
     let mut h = harness(app);
     window_steps(&mut h, 3);
-    assert!(h.state().channels[long].posts.first() > 0, "窓が縮まない");
+    assert!(
+        h.state().core.channels[long].posts.first() > 0,
+        "窓が縮まない"
+    );
     (h, long, ids, dir, data)
 }
 
@@ -4134,32 +4139,32 @@ fn window_steps(h: &mut Harness<'static, TanacodeApp>, frames: usize) {
 fn screenshots_window() {
     {
         let (mut h, long, ids, _dir, _data) = window_harness();
-        let head = h.state().channels[long].posts.first();
+        let head = h.state().core.channels[long].posts.first();
         h.state_mut().scroll_to_post = Some(ids[head].clone());
         window_steps(&mut h, 12);
         shoot(&mut h, "02u-channel-window-head");
         h.state_mut().widen_for_spacer(long);
         window_steps(&mut h, 12);
-        assert!(h.state().channels[long].posts.first() < head);
+        assert!(h.state().core.channels[long].posts.first() < head);
         shoot(&mut h, "02v-channel-window-prepended");
     }
     {
         let (mut h, long, ids, _dir, _data) = window_harness();
-        let channel = h.state().channels[long].id.clone();
+        let channel = h.state().core.channels[long].id.clone();
         h.state_mut().open_place(&crate::inbox::Place::Post {
             channel,
             root: None,
             post: ids[900].clone(),
         });
         window_steps(&mut h, 12);
-        assert!(h.state().channels[long].find(&ids[900]).is_some());
+        assert!(h.state().core.channels[long].find(&ids[900]).is_some());
         shoot(&mut h, "02w-channel-window-jump");
     }
     {
         let (mut h, long, ids, _dir, _data) = window_harness();
         h.state_mut().open_thread(ids[300].clone());
         window_steps(&mut h, 12);
-        assert!(h.state().channels[long].find(&ids[300]).is_some());
+        assert!(h.state().core.channels[long].find(&ids[300]).is_some());
         shoot(&mut h, "02x-thread-window-root");
     }
 }
@@ -4231,7 +4236,7 @@ fn screenshots_jump_to_latest() {
             let app = h.state_mut();
             let reviewer = index_of(app, "reviewer");
             let reviewer = Member::Agent(app.agents[reviewer].key.clone());
-            let channel = &mut app.channels[0];
+            let channel = &mut app.core.channels[0];
             for text in [
                 "PDF のフッターの注を直しました。",
                 "テストを流し直して、すべて通りました。",
@@ -4256,7 +4261,7 @@ fn shoot_member_swap(name: &str, busy: bool) {
             app.preparing_worktrees.remove(&key);
             app.preparing_notes.remove(&key);
             app.agents[coder].busy = busy;
-            app.members_open = Some(app.channels[0].id.clone());
+            app.members_open = Some(app.core.channels[0].id.clone());
         },
         |h| {
             use egui_kittest::kittest::Queryable;
@@ -4519,8 +4524,8 @@ fn screenshots_master_toggles() {
     shoot_acting(
         "07u-dialog-members-master-toggles",
         |app, _| {
-            app.channels[0].master_hears_all = true;
-            app.members_open = Some(app.channels[0].id.clone());
+            app.core.channels[0].master_hears_all = true;
+            app.members_open = Some(app.core.channels[0].id.clone());
         },
         |h| {
             use egui_kittest::kittest::Queryable;
@@ -4893,7 +4898,7 @@ fn screenshots_attached_files() {
         shoot_with(name, move |app, root| {
             app.l = L10n::load(japanese);
             app.core.post_images_dir = Some(dir.clone());
-            let channel = &mut app.channels[0];
+            let channel = &mut app.core.channels[0];
             channel.post(
                 Member::User,
                 "先月分の表と見本です。小計の列を見てください。".to_owned(),
@@ -4965,7 +4970,7 @@ fn screenshots_attached_files() {
     .unwrap();
     shoot_with("02z-attached-image-viewer", |app, _| {
         app.core.post_images_dir = Some(dir.clone());
-        let channel = &mut app.channels[0];
+        let channel = &mut app.core.channels[0];
         let post = channel.post(Member::User, "縦に長い見本です。".to_owned(), None, vec![]);
         channel.posts.last_mut().unwrap().images = vec![framed, "sample-1.png".to_owned()];
         app.viewing_image = Some((channel.id.clone(), post, 0));
@@ -5317,7 +5322,7 @@ fn thinking_conversation(app: &mut TanacodeApp, open: bool) {
     app.agents[coder].items.push(ChatItem::Mention {
         header: "#invoice で @master から".to_owned(),
         text: "@coder `src/tax.ts` の税率を設定で変えられるようにしてください。".to_owned(),
-        post: Some((app.channels[0].id.clone(), root_post)),
+        post: Some((app.core.channels[0].id.clone(), root_post)),
     });
     app.agents[coder].current_label = "Claude Code · claude-sonnet-5-5".to_owned();
     let tool = |id: &str, name: &str, kind: ToolKind, summary: &str| UiEvent::ToolStarted {
@@ -5598,7 +5603,7 @@ const TAX_POST: usize = 3;
 fn unread_scene(app: &mut TanacodeApp) {
     let agent_of = |app: &TanacodeApp, index: usize| {
         Member::Agent(
-            app.agents[app.agent_index(&app.channels[index].master).unwrap()]
+            app.agents[app.agent_index(&app.core.channels[index].master).unwrap()]
                 .key
                 .clone(),
         )
@@ -5609,15 +5614,15 @@ fn unread_scene(app: &mut TanacodeApp) {
         "@tanaka README の章立てを見てください",
         "@tanaka 英語版も直しました",
     ] {
-        app.channels[docs].post(writer.clone(), text.to_owned(), None, vec![Member::User]);
+        app.core.channels[docs].post(writer.clone(), text.to_owned(), None, vec![Member::User]);
     }
     app.create_channel();
-    let design = app.channels.len() - 1;
-    app.channels[design].name = "design".to_owned();
+    let design = app.core.channels.len() - 1;
+    app.core.channels[design].name = "design".to_owned();
     let designer = agent_of(app, design);
-    app.channels[design].post(designer, "色の案を 3 つ置きました".to_owned(), None, vec![]);
+    app.core.channels[design].post(designer, "色の案を 3 つ置きました".to_owned(), None, vec![]);
     // invoice: @coder の「直しました」の手前まで読んだことにする。
-    let channel = &mut app.channels[0];
+    let channel = &mut app.core.channels[0];
     let top: Vec<String> = channel.top_level().map(|post| post.id.clone()).collect();
     let (request, tax) = (top[REQUEST_POST].clone(), top[TAX_POST].clone());
     assert_eq!(channel.reply_count(&tax), 3, "標本の並びが変わった");
@@ -5675,7 +5680,7 @@ fn screenshots_unread() {
     // 人が始めたスレッドを開いた所。左のチャンネルの列には @coder のスレッドのまとめ（新しい返信 1）が写る。
     shoot_with("03d-thread-unread", |app, _| {
         unread_scene(app);
-        let root = app.channels[0]
+        let root = app.core.channels[0]
             .top_level()
             .nth(REQUEST_POST)
             .unwrap()
@@ -5693,7 +5698,7 @@ fn inbox_scene(app: &mut TanacodeApp) {
     unread_scene(app);
     // @designer（invoice のメンバーの 4 人目）が、1 対 1 の会話でブラウザでの操作を頼んでいる。
     let designer = app
-        .agent_index(&app.channels[0].members[DESIGNER_MEMBER])
+        .agent_index(&app.core.channels[0].members[DESIGNER_MEMBER])
         .unwrap();
     app.agents[designer].origin_post = None;
     app.agents[designer].browser_ask = Some(1);
@@ -5704,25 +5709,25 @@ fn inbox_scene(app: &mut TanacodeApp) {
         "Figma にログインしてください",
     ));
     // @coder（「直しました」の書き手）が、人の頼みに LGTM を付けた。
-    let coder = app.channels[0]
+    let coder = app.core.channels[0]
         .top_level()
         .nth(TAX_POST)
         .map(|post| post.author.clone())
         .unwrap();
-    let request = app.channels[0]
+    let request = app.core.channels[0]
         .top_level()
         .nth(REQUEST_POST)
         .unwrap()
         .id
         .clone();
-    app.channels[0].react(&request, "LGTM", &coder, true);
+    app.core.channels[0].react(&request, "LGTM", &coder, true);
     // docs のメンションの 1 件目は読んだ。
-    let read = app.channels[DOCS_CHANNEL]
+    let read = app.core.channels[DOCS_CHANNEL]
         .top_level()
         .next()
         .map(|post| post.id.clone());
     if let Some(read) = read {
-        app.channels[DOCS_CHANNEL]
+        app.core.channels[DOCS_CHANNEL]
             .read
             .set(channel::ReadPlace::Top, read);
     }
@@ -5733,15 +5738,15 @@ fn inbox_scene(app: &mut TanacodeApp) {
 /// 返すのは @coder の「直しました」のスレッドの根。
 fn named_threads_scene(app: &mut TanacodeApp) -> String {
     unread_scene(app);
-    let top: Vec<String> = app.channels[0]
+    let top: Vec<String> = app.core.channels[0]
         .top_level()
         .map(|post| post.id.clone())
         .collect();
     let (request, tax) = (top[REQUEST_POST].clone(), top[TAX_POST].clone());
     app.name_thread(0, &request, "税率の置き場所");
     app.name_thread(0, &tax, "税率の計算の直し");
-    let coder = app.channels[0].find(&tax).unwrap().author.clone();
-    app.channels[0].post(
+    let coder = app.core.channels[0].find(&tax).unwrap().author.clone();
+    app.core.channels[0].post(
         coder,
         "@tanaka 端数の丸め方はこれでよいですか？".to_owned(),
         Some(tax.clone()),
@@ -5809,7 +5814,7 @@ fn screenshots_thread_list() {
         named_threads_scene(app);
         let ago = |minutes: u64| crate::store::now_secs() - minutes * 60;
         // docs: 読み終えたスレッドと、名前の無いスレッド（人が始めて、新しい返信が付いた）。
-        let docs = &mut app.channels[DOCS_CHANNEL];
+        let docs = &mut app.core.channels[DOCS_CHANNEL];
         let writer = Member::Agent(docs.master.clone());
         for (text, reply, minutes, read) in [
             (
@@ -5847,7 +5852,7 @@ fn screenshots_thread_list() {
         scene(app);
     });
     shoot_with("03j-threads-empty", |app, _| {
-        for channel in &mut app.channels {
+        for channel in &mut app.core.channels {
             channel.posts = Vec::new().into();
         }
         app.select_threads();
@@ -6070,7 +6075,7 @@ fn screenshots_quick_switch() {
     // 「未読だけ」: docs を読み終えて、未読のある invoice と design だけが残る（見出しの絞り込みが紫）。
     shoot_with("02l-list-unread-only", |app, _| {
         unread_scene(app);
-        let docs = &mut app.channels[DOCS_CHANNEL];
+        let docs = &mut app.core.channels[DOCS_CHANNEL];
         docs.read = crate::channel::ReadMarks::initial(&docs.posts, false, &[]);
         app.unread_only = true;
         app.select_inbox();
@@ -6083,7 +6088,7 @@ fn screenshots_quick_switch() {
 fn post_search_scene(app: &mut TanacodeApp, query: &str) {
     unread_scene(app);
     app.core.db = Some(crate::db::Db::memory().unwrap());
-    for index in 0..app.channels.len() {
+    for index in 0..app.core.channels.len() {
         app.save_channel(index);
     }
     app.search_mode = crate::post_search::SearchMode::Posts;
@@ -6102,7 +6107,7 @@ fn screenshots_post_search() {
     });
     shoot_with("02m-post-search-author", |app, _| {
         post_search_scene(app, "税率");
-        let master = app.channels[0].master.clone();
+        let master = app.core.channels[0].master.clone();
         app.post_search.author = crate::post_search::AuthorFilter::Agent(master);
     });
     shoot_with("02m-post-search-empty", |app, _| post_search_scene(app, ""));
@@ -6115,7 +6120,7 @@ fn screenshots_post_search() {
 fn screenshots_drafts() {
     let scene = |app: &mut TanacodeApp| {
         unread_scene(app);
-        let design = app.channels.len() - 1;
+        let design = app.core.channels.len() - 1;
         app.select_channel(design);
         app.channel_input = "色の案は 2 つ目がよさそうです".to_owned();
         // docs（未読のメンションの数がある）にも書きかける: 数と鉛筆の両方が出る
@@ -6133,7 +6138,7 @@ fn screenshots_drafts() {
     // スレッドには貼り付けのチップだけがある。
     let list = |app: &mut TanacodeApp| {
         scene(app);
-        let root = app.channels[0]
+        let root = app.core.channels[0]
             .top_level()
             .nth(REQUEST_POST)
             .unwrap()
@@ -6159,16 +6164,19 @@ fn screenshots_saved() {
     let scene = |app: &mut TanacodeApp| {
         unread_scene(app);
         let now = crate::store::now_secs();
-        let channel = app.channels[0].id.clone();
-        let posts: Vec<String> = app.channels[0]
+        let channel = app.core.channels[0].id.clone();
+        let posts: Vec<String> = app.core.channels[0]
             .top_level()
             .map(|post| post.id.clone())
             .collect();
-        app.saved.save(&posts[REQUEST_POST], &channel, now - 600);
-        app.saved
+        app.core
+            .saved
+            .save(&posts[REQUEST_POST], &channel, now - 600);
+        app.core
+            .saved
             .remind(&posts[TAX_POST], &channel, now + 3600, now - 300);
-        app.saved.save(&posts[1], &channel, now - 900);
-        app.saved.done(&posts[1], now - 60);
+        app.core.saved.save(&posts[1], &channel, now - 900);
+        app.core.saved.done(&posts[1], now - 60);
         app.select_inbox();
         app.inbox_filter = crate::inbox::Filter::Saved;
         side(app, WorkbenchTab::Overview);
@@ -6178,7 +6186,7 @@ fn screenshots_saved() {
         "02q-post-remind-custom",
         |app, _| side(app, WorkbenchTab::Overview),
         |h| {
-            let post = h.state().channels[0]
+            let post = h.state().core.channels[0]
                 .top_level()
                 .nth(TAX_POST)
                 .unwrap()
@@ -6221,7 +6229,7 @@ fn screenshots_mention_hover() {
                 };
                 let mentions = vec![key(app, "coder"), key(app, "reviewer")];
                 let master = key(app, "master");
-                app.channels[0].post(master, text.to_owned(), None, mentions);
+                app.core.channels[0].post(master, text.to_owned(), None, mentions);
                 app.select_channel(0);
                 side(app, WorkbenchTab::Overview);
             },
@@ -6338,7 +6346,7 @@ fn screenshots_path_hover() {
                     app.agents[coder].workspace = None;
                 }
                 let author = Member::Agent(app.agents[coder].key.clone());
-                app.channels[0].post(author, text.to_owned(), None, vec![]);
+                app.core.channels[0].post(author, text.to_owned(), None, vec![]);
                 app.select_channel(0);
                 side(app, WorkbenchTab::Overview);
             },
@@ -6692,8 +6700,8 @@ fn screenshots_review_fixes() {
         app.preparing_worktrees.clear();
         app.preparing_notes.clear();
         let text = "@coder @reviewer 端数の扱いをそろえてください。".to_owned();
-        let root_post = app.channels[0].post(Member::User, text, None, vec![]);
-        let at = (app.channels[0].id.clone(), root_post.clone());
+        let root_post = app.core.channels[0].post(Member::User, text, None, vec![]);
+        let at = (app.core.channels[0].id.clone(), root_post.clone());
         let now = store::now_secs();
         for name in ["coder", "reviewer"] {
             let index = index_of(app, name);

@@ -63,7 +63,7 @@ impl TanacodeApp {
     }
 
     fn channel_form(&mut self, index: usize) -> Value {
-        let channel = &self.channels[index];
+        let channel = &self.core.channels[index];
         json!({ "state": "ready", "name": channel.name, "folder": self.channel_workspace(channel) })
     }
 
@@ -82,7 +82,7 @@ impl TanacodeApp {
             Err(problem) => return self.refused(problem_field(problem), problem),
         };
         // 初めてのチャンネルなら、Mac も案内の画面からそのチャンネルへ移る。
-        if self.channels.len() == 1 {
+        if self.core.channels.len() == 1 {
             self.select_channel(index);
         }
         // 追加できなかったエージェントがあっても、チャンネルはできている。理由を添えて返す。
@@ -98,14 +98,14 @@ impl TanacodeApp {
         }
         json!({
             "state": "done",
-            "key": crate::remote_app::PhonePlace::Channel(self.channels[index].id.clone()).key(),
+            "key": crate::remote_app::PhonePlace::Channel(self.core.channels[index].id.clone()).key(),
             "note": notes.join("\n"),
         })
     }
 
     fn save_channel_from_phone(&mut self, index: usize, name: &str, folder: Option<&str>) -> Value {
         // 変えていないフォルダは、開ける場所の外にあってもそのままにできる。
-        let current = self.channel_workspace(&self.channels[index]);
+        let current = self.channel_workspace(&self.core.channels[index]);
         let same = |folder: &str| current.as_deref() == Some(Path::new(folder));
         let workspace = match folder.filter(|folder| !same(folder)) {
             None => current.clone(),
@@ -121,7 +121,7 @@ impl TanacodeApp {
     }
 
     fn archive_channel_from_phone(&mut self, index: usize) -> Value {
-        let id = self.channels[index].id.clone();
+        let id = self.core.channels[index].id.clone();
         if self
             .agents
             .iter()

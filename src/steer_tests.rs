@@ -58,7 +58,7 @@ fn shown(app: &TanacodeApp) -> Vec<&str> {
 fn 届くまで順番待ちに残って保存され_届いたら会話に出て_投稿も通知も増えない() {
     let (mut app, [first, second], _dir) = app();
     work(&mut app, &first);
-    app.window_focused = false;
+    app.core.viewing.focused = false;
     let elsewhere = reply(&mut app, &second, "@a 別の件");
     let post = reply(&mut app, &first, "@a 端数は切り捨てて");
     let delivery = typed("テストも足して");
@@ -152,7 +152,7 @@ fn 返信に添えたスレッドの投稿のファイルは_パスをモデル�
 fn 届かなかった依頼は元の位置に戻り_断った接続では作業の後に回す() {
     let (mut app, [first, second], _dir) = app();
     work(&mut app, &first);
-    app.window_focused = false;
+    app.core.viewing.focused = false;
     app.toasts = Toasts::default();
     reply(&mut app, &second, "@a 別の件");
     reply(&mut app, &first, "@a 追加");
@@ -295,7 +295,7 @@ fn 作業中に設定の接続を変えても_動いている作業の接続で�
         ("compatible", ProviderKind::Compatible)
     );
     app.agents[1].inbox.push_back(typed("追加"));
-    for profile in &mut app.settings.connections {
+    for profile in &mut app.core.settings.connections {
         profile.kind = ProviderKind::Claude;
     }
     assert!(next(&mut app).is_some());
@@ -360,7 +360,7 @@ fn noise(app: &TanacodeApp) -> (usize, usize, usize, usize, usize) {
 fn 届いたか分からない依頼は_人がもう一度送るまで始めず_送れば1回だけ始まる() {
     let (mut app, [first, _], _dir) = app();
     work(&mut app, &first);
-    app.window_focused = false;
+    app.core.viewing.focused = false;
     app.agents[1].steer_on = Some(running(ProviderKind::Claude));
     let delivery = typed("追加");
     let id = delivery.typed().unwrap().id.clone();
@@ -437,7 +437,7 @@ fn 届いたか分からない依頼を取り消すと_始まらずに文が戻�
 fn 届いたか分からない返信は_投稿の下に出し_もう一度依頼できる() {
     let (mut app, [first, _], _dir) = app();
     work(&mut app, &first);
-    app.window_focused = false;
+    app.core.viewing.focused = false;
     app.agents[1].steer_on = Some(running(ProviderKind::Claude));
     let post = reply(&mut app, &first, "@a 追加");
     assert!(next(&mut app).is_some());
@@ -529,7 +529,7 @@ fn 届いたか分からない依頼は_許可の根拠にせず_禁止として
 
 /// 画像とファイルを添えて待っている、1 対 1 の依頼。置き場 `store` に写しも置く。
 fn with_attachments(app: &mut TanacodeApp, store: &Path, text: &str) -> Delivery {
-    app.post_images_dir = Some(store.to_path_buf());
+    app.core.post_images_dir = Some(store.to_path_buf());
     let image = crate::attachment::Image {
         name: "shot.png".to_owned(),
         media_type: "image/png",
@@ -666,7 +666,7 @@ fn 届いてすぐ読めるファイルは_1対1の依頼に添えた物だけ()
 fn 画像を読み込めない返信は_残りで始めて_1対1の依頼と同じように知らせる() {
     let (mut app, [first, _], _dir) = app();
     let store = tempfile::tempdir().unwrap();
-    app.post_images_dir = Some(store.path().to_path_buf());
+    app.core.post_images_dir = Some(store.path().to_path_buf());
     app.agents[1].busy = true;
     reply(&mut app, &first, "@a 見て");
     app.agents[1].busy = false;

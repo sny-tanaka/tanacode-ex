@@ -712,14 +712,14 @@ fn おすすめの答えは_止める決めを_tanacode_ex_の設定に書く() 
     show(&mut app);
     app.answer_lsp_recommendation(index, offer("a@m"), RecommendAction::NotNow);
     assert!(app.agents[index].lsp_recommendation.offer.is_none());
-    assert!(app.settings.lsp_recommendation_never.is_empty());
+    assert!(app.core.settings.lsp_recommendation_never.is_empty());
     show(&mut app);
     app.answer_lsp_recommendation(index, offer("a@m"), RecommendAction::Never);
-    assert!(app.settings.lsp_recommendation_never.contains("a@m"));
-    assert!(!app.settings.lsp_recommendation_off);
+    assert!(app.core.settings.lsp_recommendation_never.contains("a@m"));
+    assert!(!app.core.settings.lsp_recommendation_off);
     show(&mut app);
     app.answer_lsp_recommendation(index, offer("a@m"), RecommendAction::DisableAll);
-    assert!(app.settings.lsp_recommendation_off);
+    assert!(app.core.settings.lsp_recommendation_off);
     assert!(app.agents[index].lsp_recommendation.offer.is_none());
     // 全部止めたら、書いたファイルが受け持たれていなくても調べない。
     app.consider_lsp_recommendation(index, &path);

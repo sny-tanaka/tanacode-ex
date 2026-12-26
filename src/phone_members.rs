@@ -62,6 +62,7 @@ impl TanacodeApp {
         let mut personas = Vec::new();
         let choice = match source {
             MemberSource::Definition(id) => self
+                .core
                 .template(id)
                 .map(|template| InviteChoice::Template(template.id.clone())),
             MemberSource::Persona(name) => {

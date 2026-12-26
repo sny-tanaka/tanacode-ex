@@ -66,11 +66,11 @@ impl TanacodeApp {
     }
 
     fn refresh_phone_todos(&mut self, key: &str) {
-        let revision = self.memo.revision();
+        let revision = self.core.memo.revision();
         if (self.phone_talk.todos.get(key)).is_some_and(|(seen, _)| *seen == revision) {
             return;
         }
-        let lists = self.memo.lists(key, false).unwrap_or_default();
+        let lists = self.core.memo.lists(key, false).unwrap_or_default();
         let rows: Vec<Value> = memo::todo_progress(&lists)
             .iter()
             .map(|list| {

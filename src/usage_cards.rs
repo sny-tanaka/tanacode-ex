@@ -324,7 +324,8 @@ impl TanacodeApp {
     /// 利用枠のある接続（Claude Code・Codex）と、その利用枠。同じアカウントの接続は、最初の 1 つにまとめます。
     pub(super) fn usage_accounts(&self) -> Vec<UsageAccount> {
         let mut seen = HashSet::new();
-        self.settings
+        self.core
+            .settings
             .connections
             .iter()
             .filter_map(|profile| {

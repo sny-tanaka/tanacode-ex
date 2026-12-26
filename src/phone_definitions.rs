@@ -41,13 +41,13 @@ impl TanacodeApp {
                 }
             }
             DefinitionDeed::Picture { data } => {
-                match self.import_for_phone(data, self.avatars_dir.clone()) {
+                match self.import_for_phone(data, self.core.avatars_dir.clone()) {
                     Ok(image) => self.picture_for_phone(&image),
                     Err(reason) => json!({ "state": "refused", "reason": reason }),
                 }
             }
             DefinitionDeed::Delete { id } => {
-                if self.template(id).is_none() {
+                if self.core.template(id).is_none() {
                     json!({ "state": "gone" })
                 } else {
                     self.delete_template(id);
@@ -55,7 +55,7 @@ impl TanacodeApp {
                 }
             }
             DefinitionDeed::Open { id } => match id {
-                Some(id) => match self.template(id) {
+                Some(id) => match self.core.template(id) {
                     Some(template) => self.definition_form(template, true),
                     None => json!({ "state": "gone" }),
                 },
@@ -77,6 +77,7 @@ impl TanacodeApp {
     /// 一覧（並びは Mac と同じ）と、その顔。
     pub(super) fn definition_list(&self) -> Value {
         let rows: Vec<Value> = self
+            .core
             .templates
             .iter()
             .map(|template| {
@@ -90,7 +91,7 @@ impl TanacodeApp {
                 })
             })
             .collect();
-        json!({ "definitions": rows, "faces": self.definition_faces(self.templates.iter()) })
+        json!({ "definitions": rows, "faces": self.definition_faces(self.core.templates.iter()) })
     }
 
     /// 取り込めるファイルの定義。
@@ -115,7 +116,7 @@ impl TanacodeApp {
         json!({
             "state": "done",
             "icon": icon.id(),
-            "face": avatar::data_url(&icon, 0, self.avatars_dir.as_deref()),
+            "face": avatar::data_url(&icon, 0, self.core.avatars_dir.as_deref()),
         })
     }
 
@@ -131,7 +132,7 @@ impl TanacodeApp {
                 json!(avatar::data_url(
                     &avatar,
                     fallback,
-                    self.avatars_dir.as_deref()
+                    self.core.avatars_dir.as_deref()
                 ))
             });
         }
@@ -144,7 +145,7 @@ impl TanacodeApp {
         let found = shown
             .connection_id
             .as_deref()
-            .is_some_and(|id| self.connection_profile(id).is_some());
+            .is_some_and(|id| self.core.connection_profile(id).is_some());
         if !found || shown.model.is_none() {
             shown.connection_id = None;
             shown.model = None;
@@ -160,8 +161,8 @@ impl TanacodeApp {
     /// 選んだ接続（選んでいなければ既定の接続）の種類。
     fn definition_kind(&self, connection: Option<&str>) -> Option<ProviderKind> {
         match connection {
-            Some(id) => self.connection_profile(id),
-            None => self.default_connection(),
+            Some(id) => self.core.connection_profile(id),
+            None => self.core.default_connection(),
         }
         .map(|profile| profile.kind)
     }
@@ -171,7 +172,7 @@ impl TanacodeApp {
     fn definition_form(&self, template: &StoredTemplate, saved: bool) -> Value {
         let version = saved.then(|| definition_version(template));
         let shown = self.shown_definition(template);
-        let default = self.default_connection();
+        let default = self.core.default_connection();
         let follow = match default {
             Some(profile) => format!(
                 "{} ({})",
@@ -197,10 +198,10 @@ impl TanacodeApp {
             "model": self
                 .l
                 .t("template_default_model")
-                .replace("{model}", self.model.trim()),
+                .replace("{model}", self.core.model.trim()),
             "efforts": efforts(default.map(|profile| profile.kind)),
         }))
-        .chain(self.settings.connections.iter().map(|profile| {
+        .chain(self.core.settings.connections.iter().map(|profile| {
             json!({
                 "id": profile.id,
                 "label": profile.name,
@@ -247,7 +248,7 @@ impl TanacodeApp {
 
     /// 接続のモデルの一覧。まだ読んでいなければ読み始めて「読んでいる」と返し、スマホが少し待って聞き直す。
     fn definition_models(&mut self, connection: &str, reload: bool) -> Value {
-        if self.connection_profile(connection).is_none() {
+        if self.core.connection_profile(connection).is_none() {
             return json!({ "state": "gone" });
         }
         if !self.models_pending.contains(connection) {
@@ -266,7 +267,7 @@ impl TanacodeApp {
     }
 
     fn save_definition(&mut self, draft: &DefinitionDraft) -> Value {
-        let before = self.template(&draft.id).cloned();
+        let before = self.core.template(&draft.id).cloned();
         if before.is_none() && draft.version.is_some() {
             return json!({ "state": "gone" });
         }
@@ -375,7 +376,7 @@ impl TanacodeApp {
             // 既定の接続なら、モデルも設定の既定。
             None => None,
             Some(id) => {
-                if self.connection_profile(id).is_none() {
+                if self.core.connection_profile(id).is_none() {
                     return Err(refuse("connection", "remote_app_def_connection_gone"));
                 }
                 // 選べるのは一覧にあるモデルだけ。今のモデルは、一覧から無くなっていてもそのままにできる。

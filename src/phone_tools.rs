@@ -221,8 +221,8 @@ impl TanacodeApp {
                     json!({
                         "name": tool.name,
                         "note": marks.join(&l.t("list_separator")),
-                        "offered": !self.settings.mcp_tools_off.contains(&id),
-                        "allowed": self.settings.always_allow.contains(&id),
+                        "offered": !self.core.settings.mcp_tools_off.contains(&id),
+                        "allowed": self.core.settings.always_allow.contains(&id),
                     })
                 })
                 .collect(),

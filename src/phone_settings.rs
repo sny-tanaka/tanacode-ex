@@ -82,12 +82,12 @@ impl TanacodeApp {
                 ((*id).to_owned(), name)
             })
             .collect();
-        let language = self.settings.language.clone();
+        let language = self.core.settings.language.clone();
         sections.push(json!({ "id": "language", "title": t("language"), "rows": [
             choice("language", t("language"), &language, languages),
         ] }));
         sections.push(json!({ "id": "notifications", "title": t("notifications"), "rows": [
-            switch("notifications", t("notifications_on"), blank(), self.settings.notifications, false),
+            switch("notifications", t("notifications_on"), blank(), self.core.settings.notifications, false),
         ] }));
         sections.push(
             json!({ "id": "usage", "title": t("usage_resume_section"), "rows": [
@@ -95,7 +95,7 @@ impl TanacodeApp {
                 "usage_resume",
                 t("usage_resume_on"),
                 t("usage_resume_detail"),
-                self.settings.usage_resume,
+                self.core.settings.usage_resume,
                 false,
             ),
         ] }),
@@ -107,7 +107,7 @@ impl TanacodeApp {
                 "auto_translate",
                 t("auto_translate"),
                 t(if translates { "auto_translate_detail" } else { "auto_translate_unavailable" }),
-                self.settings.auto_translate,
+                self.core.settings.auto_translate,
                 !translates,
             ),
         ] }),
@@ -132,8 +132,8 @@ impl TanacodeApp {
                 (minutes.to_string(), name)
             })
             .collect();
-        let auto = self.settings.auto_compact.to_string();
-        let idle = self.settings.live_idle_minutes.to_string();
+        let auto = self.core.settings.auto_compact.to_string();
+        let idle = self.core.settings.live_idle_minutes.to_string();
         sections.push(
             json!({ "id": "compact", "title": t("auto_compact"), "rows": [
             choice("auto_compact", t("auto_compact"), &auto, percents),
@@ -141,7 +141,7 @@ impl TanacodeApp {
                 "type": "number",
                 "id": "context_window",
                 "label": t("context_window"),
-                "value": self.settings.context_window,
+                "value": self.core.settings.context_window,
                 "hint": context_window::choose(self.current_kind(), None, None).to_string(),
             },
             note(t("auto_compact_help")),
@@ -153,7 +153,7 @@ impl TanacodeApp {
             self.model_row(true),
             note(t("judge_model_help")),
         ] }));
-        let groups = &self.settings.tool_groups_off;
+        let groups = &self.core.settings.tool_groups_off;
         let mut rows: Vec<Value> = ToolGroup::ALL
             .iter()
             .map(|group| {
@@ -175,7 +175,7 @@ impl TanacodeApp {
                     &format!("always_allow:{tool}"),
                     t(key),
                     blank(),
-                    self.settings.always_allow.contains(*tool),
+                    self.core.settings.always_allow.contains(*tool),
                     !group.is_on(groups),
                 )
             })
@@ -188,7 +188,7 @@ impl TanacodeApp {
             {
                 "type": "hosts",
                 "fixed": crate::browser_hosts::defaults().collect::<Vec<_>>(),
-                "hosts": self.settings.browser_hosts,
+                "hosts": self.core.settings.browser_hosts,
             },
         ] }),
         );
@@ -210,6 +210,7 @@ impl TanacodeApp {
             })
             .collect();
         let chosen = self
+            .core
             .settings
             .archive_retention
             .unwrap_or(Retention::Never)
@@ -226,7 +227,7 @@ impl TanacodeApp {
         let same = judge.then(|| json!({ "id": null, "label": self.l.t("judge_model_same") }));
         let connections: Vec<Value> = same
             .into_iter()
-            .chain(self.settings.connections.iter().map(|profile| {
+            .chain(self.core.settings.connections.iter().map(|profile| {
                 if judge {
                     return json!({ "id": profile.id, "label": profile.name });
                 }
@@ -241,25 +242,25 @@ impl TanacodeApp {
                 json!({ "id": profile.id, "label": profile.name, "efforts": efforts })
             }))
             .collect();
-        let (connection, model, effort) = if judge {
-            let chosen = self
-                .settings
-                .judge_model
-                .as_ref()
-                .filter(|chosen| self.connection_profile(&chosen.connection).is_some());
-            (
-                chosen.map(|chosen| chosen.connection.clone()),
-                chosen.map(|chosen| chosen.model.clone()),
-                None,
-            )
-        } else {
-            let profile = self.default_connection();
-            (
-                profile.map(|profile| profile.id.clone()),
-                Some(self.model.clone()).filter(|model| !model.is_empty()),
-                profile.and_then(|profile| self.default_effort(profile.kind)),
-            )
-        };
+        let (connection, model, effort) =
+            if judge {
+                let chosen =
+                    self.core.settings.judge_model.as_ref().filter(|chosen| {
+                        self.core.connection_profile(&chosen.connection).is_some()
+                    });
+                (
+                    chosen.map(|chosen| chosen.connection.clone()),
+                    chosen.map(|chosen| chosen.model.clone()),
+                    None,
+                )
+            } else {
+                let profile = self.core.default_connection();
+                (
+                    profile.map(|profile| profile.id.clone()),
+                    Some(self.core.model.clone()).filter(|model| !model.is_empty()),
+                    profile.and_then(|profile| self.default_effort(profile.kind)),
+                )
+            };
         json!({
             "type": "model",
             "judge": judge,
@@ -333,27 +334,27 @@ impl TanacodeApp {
                 self.set_language(language.to_owned());
             }
             "notifications" => {
-                self.settings.notifications = on?;
+                self.core.settings.notifications = on?;
                 self.save_settings();
             }
             "usage_resume" => self.set_usage_resume(on?),
             "auto_translate" => {
                 let on = on.filter(|_| self.translations.borrow().available())?;
-                self.settings.auto_translate = on;
+                self.core.settings.auto_translate = on;
                 self.translations.get_mut().set_auto(on);
                 self.save_settings();
             }
             "auto_compact" => {
                 let percent = value.as_str()?.parse().ok()?;
                 compact::AUTO_PERCENTS.contains(&percent).then_some(())?;
-                self.settings.auto_compact = percent;
+                self.core.settings.auto_compact = percent;
                 self.save_settings();
             }
             "live_idle" => {
                 let minutes = value.as_str()?.parse().ok()?;
                 let known = &crate::provider::LIVE_IDLE_CHOICES;
                 known.contains(&minutes).then_some(())?;
-                self.settings.live_idle_minutes = minutes;
+                self.core.settings.live_idle_minutes = minutes;
                 self.save_settings();
             }
             "context_window" => {
@@ -364,7 +365,7 @@ impl TanacodeApp {
                 if window.is_some_and(|window| !(1_000..=1_000_000_000).contains(&window)) {
                     return Some(refused(self.l.t("phone_context_window_range")));
                 }
-                self.settings.context_window = window;
+                self.core.settings.context_window = window;
                 // Mac の設定の欄の字も合わせる。
                 self.context_window_input =
                     window.map_or_else(String::new, |window| window.to_string());
@@ -381,7 +382,7 @@ impl TanacodeApp {
                         let group = ToolGroup::ALL
                             .into_iter()
                             .find(|group| group.id() == name)?;
-                        if tool_groups::set(&mut self.settings.tool_groups_off, group, on?) {
+                        if tool_groups::set(&mut self.core.settings.tool_groups_off, group, on?) {
                             self.save_settings();
                         }
                     }
@@ -400,7 +401,7 @@ impl TanacodeApp {
 
     /// 内蔵ブラウザで許可するサイトを足すか外します。
     fn set_host_from_phone(&mut self, host: &str, on: bool) -> Value {
-        let mut hosts = self.settings.browser_hosts.clone();
+        let mut hosts = self.core.settings.browser_hosts.clone();
         if on {
             if let Some(host) = crate::browser_hosts::normalize(host)
                 .filter(|host| crate::browser_hosts::is_default(host))
@@ -437,21 +438,21 @@ impl TanacodeApp {
                 return json!({ "state": "gone" });
             }
             self.judge_connection_pending = None;
-            self.settings.judge_model = None;
+            self.core.settings.judge_model = None;
             self.save_settings();
             return done;
         };
-        let Some(kind) = self.connection_profile(id).map(|profile| profile.kind) else {
+        let Some(kind) = self.core.connection_profile(id).map(|profile| profile.kind) else {
             return json!({ "state": "gone" });
         };
         // 一覧を読めているなら、その中のモデルだけを受ける（今のモデルは、一覧に無くても選んだままにできる）。
         let current = if judge {
-            let chosen = self.settings.judge_model.as_ref();
+            let chosen = self.core.settings.judge_model.as_ref();
             chosen.is_some_and(|chosen| {
                 chosen.connection == id && Some(chosen.model.as_str()) == model
             })
         } else {
-            Some(self.model.as_str()) == model
+            Some(self.core.model.as_str()) == model
         };
         let known = match (self.models_by_connection.get(id), model) {
             (Some(Ok(models)), Some(model)) => models.iter().any(|known| known == model),
@@ -462,17 +463,21 @@ impl TanacodeApp {
         };
         if judge {
             self.judge_connection_pending = None;
-            self.settings.judge_model = Some(crate::settings::JudgeModel {
+            self.core.settings.judge_model = Some(crate::settings::JudgeModel {
                 connection: id.to_owned(),
                 model: model.to_owned(),
             });
             self.save_settings();
             return done;
         }
-        let changed = self.default_connection().map(|profile| profile.id.as_str()) != Some(id);
-        self.settings.provider = Some(id.to_owned());
-        self.settings.effort = effort.and_then(|effort| provider::clean_effort(kind, effort));
-        model.clone_into(&mut self.model);
+        let changed = self
+            .core
+            .default_connection()
+            .map(|profile| profile.id.as_str())
+            != Some(id);
+        self.core.settings.provider = Some(id.to_owned());
+        self.core.settings.effort = effort.and_then(|effort| provider::clean_effort(kind, effort));
+        model.clone_into(&mut self.core.model);
         self.persist();
         if changed {
             self.refresh_models();

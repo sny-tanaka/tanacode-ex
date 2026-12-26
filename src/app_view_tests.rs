@@ -309,7 +309,7 @@ fn 全部の行を測り直しても_読んでいた会話の行が動かない(
     let (mut harness, _dir) = scrolled(1_500, 60_000.0);
     let before = top_row(&harness).unwrap();
     assert!(before.0 < 1_400, "{before:?}");
-    harness.state_mut().settings.user_name = "hanako".to_owned();
+    harness.state_mut().core.settings.user_name = "hanako".to_owned();
     for step in 0..12 {
         harness.run_steps(1);
         let now = top_row(&harness).unwrap();

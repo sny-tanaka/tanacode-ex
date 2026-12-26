@@ -68,7 +68,7 @@ impl TanacodeApp {
                     return json!({ "state": "refused", "reason": reason });
                 };
                 let channel = self.channels[index].id.clone();
-                let added = self.scheduled.add_post_quoting(
+                let added = self.core.scheduled.add_post_quoting(
                     &channel,
                     root,
                     (&request.text, &placed.names, request.quote.clone()),
@@ -77,7 +77,9 @@ impl TanacodeApp {
                 );
                 match &added {
                     Ok(post) => {
-                        self.scheduled.set_post_parts(&post.id, &request.parts());
+                        self.core
+                            .scheduled
+                            .set_post_parts(&post.id, &request.parts());
                         shown_once.iter().for_each(|file| file.discard());
                     }
                     Err(_) => self.take_back(&placed),
@@ -88,15 +90,14 @@ impl TanacodeApp {
                 if listed(self, id).is_none() {
                     return gone;
                 }
-                self.scheduled.send_post_now(id);
-                self.schedule_checked = 0;
+                let _ = self.command(Command::SendScheduledPost { id: id.clone() });
                 json!({ "state": "done" })
             }
             ScheduleDeed::Move { id, at } => {
                 if listed(self, id).is_none() {
                     return gone;
                 }
-                let moved = self.scheduled.reschedule_post(id, *at, now);
+                let moved = self.core.scheduled.reschedule_post(id, *at, now);
                 self.schedule_result(moved)
             }
             ScheduleDeed::Take { id } => {
@@ -107,7 +108,7 @@ impl TanacodeApp {
                     let view = self.quote_view(index, quote, now);
                     entry_quote::for_phone(&self.l, (&quote.post, quote.part), &view)
                 });
-                let parts = self.scheduled.post_parts(id).inserted();
+                let parts = self.core.scheduled.post_parts(id).inserted();
                 let inserted = crate::judge::TextPart::list_value(&parts);
                 let (files, lost) = self.drafts_for_phone(&post.images, &[]);
                 json!({
@@ -123,7 +124,7 @@ impl TanacodeApp {
                 if listed(self, id).is_none() {
                     return gone;
                 }
-                self.scheduled.remove_post(id);
+                self.core.scheduled.remove_post(id);
                 json!({ "state": "done" })
             }
         }
@@ -133,7 +134,8 @@ impl TanacodeApp {
         let gone = json!({ "state": "gone" });
         let key = self.agents[index].key.clone();
         let mine = |app: &Self, id: &str| {
-            app.scheduled
+            app.core
+                .scheduled
                 .list(Some(&key))
                 .into_iter()
                 .find(|message| message.id == id)
@@ -146,14 +148,18 @@ impl TanacodeApp {
                     return json!({ "state": "refused", "reason": reason });
                 }
                 let resources = self.typed_resource_mentions(index, &request.text);
-                match self.scheduled.add(&key, &request.text, *at, By::User, now) {
+                match self
+                    .core
+                    .scheduled
+                    .add(&key, &request.text, *at, By::User, now)
+                {
                     Ok(message) => {
-                        self.scheduled.set_parts(&message.id, &request.parts());
+                        self.core.scheduled.set_parts(&message.id, &request.parts());
                         if !resources.is_empty() {
-                            self.scheduled.set_resources(&message.id, &resources);
+                            self.core.scheduled.set_resources(&message.id, &resources);
                         }
                         if let Some(quote) = &request.quote {
-                            self.scheduled.set_quote(&message.id, quote);
+                            self.core.scheduled.set_quote(&message.id, quote);
                         }
                         json!({ "state": "done" })
                     }
@@ -164,15 +170,14 @@ impl TanacodeApp {
                 if mine(self, id).is_none() {
                     return gone;
                 }
-                self.scheduled.send_now(id);
-                self.schedule_checked = 0;
+                let _ = self.command(Command::SendScheduled { id: id.clone() });
                 json!({ "state": "done" })
             }
             ScheduleDeed::Move { id, at } => {
                 if mine(self, id).is_none() {
                     return gone;
                 }
-                let moved = self.scheduled.reschedule(id, *at, now);
+                let moved = self.core.scheduled.reschedule(id, *at, now);
                 self.schedule_result(moved)
             }
             // 自分の予約だけ、入力欄に戻せる（ほかは、取り消すだけ）。
@@ -180,7 +185,7 @@ impl TanacodeApp {
                 let Some(message) = mine(self, id).filter(|message| message.by == By::User) else {
                     return gone;
                 };
-                let parts = self.scheduled.parts(id).inserted();
+                let parts = self.core.scheduled.parts(id).inserted();
                 let inserted = crate::judge::TextPart::list_value(&parts);
                 let quote = message.quote.as_ref().map(|quote| {
                     let view = self.entry_quote_view(index, quote);
@@ -200,7 +205,7 @@ impl TanacodeApp {
                 if mine(self, id).is_none() {
                     return gone;
                 }
-                let Some(message) = self.scheduled.remove(id) else {
+                let Some(message) = self.core.scheduled.remove(id) else {
                     return gone;
                 };
                 if matches!(message.by, By::UsageLimit | By::Update | By::Resume) {
@@ -215,7 +220,8 @@ impl TanacodeApp {
     /// チャンネル（`root` があればそのスレッド）の予約した投稿の行。
     pub(super) fn phone_scheduled_posts(&self, index: usize, root: Option<&str>) -> Vec<Value> {
         let channel = &self.channels[index].id;
-        self.schedule_post_cache
+        self.core
+            .schedule_post_cache
             .1
             .iter()
             .filter(|post| {
@@ -239,7 +245,8 @@ impl TanacodeApp {
 
     /// エージェントの予約の行（Mac の入力欄の上の一覧と同じ）。
     pub(super) fn phone_scheduled_messages(&self, key: &str) -> Vec<Value> {
-        self.schedule_cache
+        self.core
+            .schedule_cache
             .1
             .iter()
             .filter(|message| message.agent == key)
@@ -281,10 +288,7 @@ impl TanacodeApp {
     /// 一覧に出す予約を、最新にしておく（`remote_snapshot` は読むだけなので、送る前に呼ぶ）。
     pub(super) fn refresh_phone_schedules(&mut self) {
         self.refresh_schedule_cache();
-        let revision = self.scheduled.post_revision();
-        if self.schedule_post_cache.0 != revision {
-            self.schedule_post_cache = (revision, self.scheduled.posts(None));
-        }
+        self.core.refresh_schedule_post_cache();
     }
 
     /// 投稿を引用する前に確かめ、入力欄の上に出す形にします。

@@ -270,8 +270,9 @@ impl TanacodeApp {
     /// tanacode-ex の設定の、おすすめを止める決め。
     fn recommendation_off(&self) -> RecommendationOff {
         RecommendationOff {
-            all: self.settings.lsp_recommendation_off,
+            all: self.core.settings.lsp_recommendation_off,
             never: self
+                .core
                 .settings
                 .lsp_recommendation_never
                 .iter()
@@ -283,7 +284,7 @@ impl TanacodeApp {
     /// Runtime に、受け持たれていないファイルを知らせてもらうかを決め直します（止めた・出し終えたら知らせない。
     /// 知らせを受けても何もしないので、Runtime が受け持つサーバーを探す手間を省く）。
     pub(super) fn refresh_lsp_unserved(&mut self, index: usize) {
-        let off = self.settings.lsp_recommendation_off;
+        let off = self.core.settings.lsp_recommendation_off;
         let recommendation = &self.agents[index].lsp_recommendation;
         recommendation
             .wanted
@@ -778,12 +779,12 @@ impl TanacodeApp {
             }
             conversation::RecommendAction::Never => {
                 self.agents[index].lsp_recommendation.offer = None;
-                self.settings.lsp_recommendation_never.insert(offer.id);
+                self.core.settings.lsp_recommendation_never.insert(offer.id);
                 self.save_settings();
             }
             conversation::RecommendAction::DisableAll => {
                 self.agents[index].lsp_recommendation.offer = None;
-                self.settings.lsp_recommendation_off = true;
+                self.core.settings.lsp_recommendation_off = true;
                 self.save_settings();
                 for index in 0..self.agents.len() {
                     self.refresh_lsp_unserved(index);

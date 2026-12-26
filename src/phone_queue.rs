@@ -281,6 +281,7 @@ impl TanacodeApp {
                 originals.next().map_or(stored.as_str(), String::as_str)
             };
             let copy = self
+                .core
                 .post_images_dir
                 .as_deref()
                 .and_then(|dir| crate::post_file::copy_as_draft(dir, stored, name).ok());
@@ -313,7 +314,7 @@ impl TanacodeApp {
             self.note_queue_end(id.to_owned(), QueueEnd::Taken(token.to_owned()));
             self.save_agent(index);
             // スマホには送る前の写しを別に渡してある。
-            if let Some(dir) = &self.post_images_dir {
+            if let Some(dir) = &self.core.post_images_dir {
                 crate::post_image::remove(dir, &delivery.images);
             }
         }

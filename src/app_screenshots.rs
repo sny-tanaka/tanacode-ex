@@ -248,7 +248,7 @@ fn sample_app(workspace: &std::path::Path) -> TanacodeApp {
             Ok(list.into_iter().map(str::to_owned).collect()),
         );
     }
-    app.templates = vec![
+    app.core.templates = vec![
         template(
             "t-review",
             "reviewer",
@@ -490,7 +490,7 @@ fn sample_app(workspace: &std::path::Path) -> TanacodeApp {
                env: &crate::channel_memo::ChannelEnv,
                name: &str,
                args: serde_json::Value| {
-        let result = crate::channel_memo::call(&app.memo, env, name, &args);
+        let result = crate::channel_memo::call(&app.core.memo, env, name, &args);
         assert!(!result.is_error, "{}", result.content);
     };
     run(
@@ -780,7 +780,7 @@ fn screenshots_steer() {
         std::fs::write(store.join(file), b"%PDF-1.7\n").unwrap();
         let coder = scene(app);
         app.agents[coder].inbox.clear();
-        app.post_images_dir = Some(store.clone());
+        app.core.post_images_dir = Some(store.clone());
         let key = ComposerKey::Agent(app.agents[coder].key.clone());
         let image = crate::attachment::Image {
             name: "税率の画面.png".to_owned(),
@@ -1080,7 +1080,7 @@ fn image_posts(app: &mut TanacodeApp, root: &std::path::Path) {
             name
         })
         .collect();
-    app.post_images_dir = Some(dir);
+    app.core.post_images_dir = Some(dir);
     let designer = index_of(app, "designer");
     let reviewer = index_of(app, "reviewer");
     let designer = Member::Agent(app.agents[designer].key.clone());
@@ -1910,7 +1910,8 @@ fn scheduled_posts(app: &mut TanacodeApp) {
     let t = now();
     let channel = app.channels[0].id.clone();
     let thread = post_id(app, "`src/tax.ts` を直しました");
-    app.scheduled
+    app.core
+        .scheduled
         .add_post(
             &channel,
             None,
@@ -1920,7 +1921,8 @@ fn scheduled_posts(app: &mut TanacodeApp) {
             t,
         )
         .unwrap();
-    app.scheduled
+    app.core
+        .scheduled
         .add_post(
             &channel,
             Some(&thread),
@@ -2091,7 +2093,8 @@ fn screenshots() {
         ));
         let t = now();
         // 時刻が来て、手が空くのを待っているもの（送る途中）と、まだ時刻を待っているもの。
-        app.scheduled
+        app.core
+            .scheduled
             .add(
                 &key,
                 "レビューの結果を #invoice に書いてください。",
@@ -2100,8 +2103,9 @@ fn screenshots() {
                 t,
             )
             .unwrap();
-        app.scheduled.tick(t + 2);
-        app.scheduled
+        app.core.scheduled.tick(t + 2);
+        app.core
+            .scheduled
             .add(
                 &key,
                 "PDF の見本も見てください。",
@@ -2110,7 +2114,8 @@ fn screenshots() {
                 t,
             )
             .unwrap();
-        app.scheduled
+        app.core
+            .scheduled
             .add(
                 &key,
                 "CI の結果を見に行く",
@@ -2521,7 +2526,7 @@ fn screenshots() {
     });
     shoot_with("06b-source-control-tree", |app, root| {
         side(app, WorkbenchTab::Scm);
-        app.settings.scm_layout = Some(crate::scm_tree::ScmLayout::Tree);
+        app.core.settings.scm_layout = Some(crate::scm_tree::ScmLayout::Tree);
         open_file(app, root, "src/tax.ts");
     });
     shoot_with("06c-memo", |app, root| {
@@ -2529,7 +2534,7 @@ fn screenshots() {
         let key = app.agents[coder].key.clone();
         let add = |list: &str, kind: &str, cards: serde_json::Value| {
             let result = crate::memo::call(
-                &app.memo,
+                &app.core.memo,
                 &key,
                 "memo_add",
                 &serde_json::json!({"list": list, "kind": kind, "description": "", "cards": cards}),
@@ -2552,7 +2557,7 @@ fn screenshots() {
             serde_json::json!([{"title":"settings.ts を作る"},{"title":"tax.ts を設定から読む"},{"title":"テストを足す"}]),
         );
         let _ = crate::memo::call(
-            &app.memo,
+            &app.core.memo,
             &key,
             "memo_check",
             &serde_json::json!({"list":"やること","numbers":"1"}),
@@ -2712,7 +2717,7 @@ fn screenshots() {
         let mut home = connection(ProviderKind::Claude, "Claude（個人）");
         home.id = "claude-home".to_owned();
         home.color = crate::settings::ProfileColor::Pink;
-        app.settings.connections.insert(1, home);
+        app.core.settings.connections.insert(1, home);
         let now = store::now_secs();
         let found = |id: &str, title: &str, folder: &str, ago: u64| provider::FoundConversation {
             id: id.to_owned(),
@@ -2721,7 +2726,7 @@ fn screenshots() {
             updated_at: now - ago,
             path: root.join(format!("{id}.jsonl")),
         };
-        let connection = app.settings.connections[0].id.clone();
+        let connection = app.core.settings.connections[0].id.clone();
         let mut dialog = crate::import::ImportDialog {
             channel: app.channels[0].id.clone(),
             found: Some(vec![
@@ -2784,7 +2789,7 @@ fn screenshots() {
             updated_at: 0,
             path,
         };
-        let connection = app.settings.connections[0].id.clone();
+        let connection = app.core.settings.connections[0].id.clone();
         let channel = app.channels[0].id.clone();
         app.create_imported_agent(&connection, &channel, &found, imported, true)
             .unwrap();
@@ -2811,8 +2816,8 @@ fn screenshots() {
         home.id = "claude-home".to_owned();
         home.claude_dir = "~/.claude-home".to_owned();
         home.color = ProfileColor::Pink;
-        app.settings.connections.insert(1, home);
-        let work = app.settings.connections[0].clone();
+        app.core.settings.connections.insert(1, home);
+        let work = app.core.settings.connections[0].clone();
         app.connection_form = Some(ConnectionForm {
             editing: Some(work.id.clone()),
             name: work.name.clone(),
@@ -2924,8 +2929,8 @@ fn screenshots() {
         })
         .unwrap();
         db.set_agent_updated_at("old-helper-key", now - 50 * 24 * 60 * 60);
-        app.db = Some(db);
-        app.settings.archive_retention = Some(crate::archive_retention::Retention::Days30);
+        app.core.db = Some(db);
+        app.core.settings.archive_retention = Some(crate::archive_retention::Retention::Days30);
         app.settings_page = Some(SettingsPage::General);
     }
     fn scroll_settings(h: &mut Harness<'static, TanacodeApp>) {
@@ -2965,7 +2970,7 @@ fn screenshots() {
     // 権限のページで、内蔵ブラウザのツールを外した形（常に許可の内蔵ブラウザの行は選べない）。
     shoot_with("08e-settings-tool-group-off", |app, _| {
         crate::tool_groups::set(
-            &mut app.settings.tool_groups_off,
+            &mut app.core.settings.tool_groups_off,
             crate::tool_groups::ToolGroup::Browser,
             false,
         );
@@ -2981,7 +2986,8 @@ fn screenshots_settings_browser_hosts() {
         "08f-settings-browser-hosts",
         |app, _| {
             app.settings_page = Some(SettingsPage::Permissions);
-            app.settings.browser_hosts = vec!["*.example.test".to_owned(), "myapp.test".to_owned()];
+            app.core.settings.browser_hosts =
+                vec!["*.example.test".to_owned(), "myapp.test".to_owned()];
             app.browser_host_input = "*.com".to_owned();
             app.browser_host_error =
                 Some(app.l.t("browser_hosts_invalid").replace("{input}", "*.com"));
@@ -3189,10 +3195,12 @@ fn screenshots_mcp_tools_offered() {
                     serde_json::json!({"name": "delete_repo", "annotations": {"destructiveHint": true}}),
                 ],
             );
-            app.settings
+            app.core
+                .settings
                 .mcp_tools_off
                 .insert(permission::mcp_tool_id("github", "delete_repo"));
-            app.settings
+            app.core
+                .settings
                 .always_allow
                 .insert(permission::mcp_tool_id("github", "search_issues"));
             app.select_agent(coder);
@@ -3347,7 +3355,7 @@ fn screenshots_judge() {
         app.handle_events(0.0);
     });
     shoot_with("08o-settings-judge-model", |app, _| {
-        app.settings.judge_model = Some(crate::settings::JudgeModel {
+        app.core.settings.judge_model = Some(crate::settings::JudgeModel {
             connection: "claude".to_owned(),
             model: "claude-haiku-5-5".to_owned(),
         });
@@ -3875,12 +3883,12 @@ fn screenshots_public_notices() {
                     app.l = L10n::load(is_ja);
                     app.settings_page = Some(SettingsPage::Remote);
                     let free = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-                    app.settings.remote_port = free.local_addr().unwrap().port();
+                    app.core.settings.remote_port = free.local_addr().unwrap().port();
                     drop(free);
-                    app.settings.remote_enabled = true;
-                    app.settings.remote_url = "https://mac.example.ts.net".to_owned();
-                    app.remote_form.url = app.settings.remote_url.clone();
-                    app.remote_form.port = app.settings.remote_port.to_string();
+                    app.core.settings.remote_enabled = true;
+                    app.core.settings.remote_url = "https://mac.example.ts.net".to_owned();
+                    app.remote_form.url = app.core.settings.remote_url.clone();
+                    app.remote_form.port = app.core.settings.remote_port.to_string();
                     app.apply_remote();
                     if pairing {
                         app.remote_auth.lock().start_pairing();
@@ -4076,7 +4084,7 @@ fn window_harness() -> (
         post.author = Member::User;
         true
     });
-    let settings = sample.settings.clone();
+    let settings = sample.core.settings.clone();
     let mut store = TanacodeApp::with_store(
         &egui::Context::default(),
         settings.clone(),
@@ -4460,7 +4468,7 @@ fn screenshots_settings_remote_control() {
     shoot_acting(
         "08p-settings-remote-control",
         |app, _| {
-            let mut work = app.settings.connections[0].clone();
+            let mut work = app.core.settings.connections[0].clone();
             work.remote_control = true;
             app.connection_form = Some(ConnectionForm {
                 editing: Some(work.id.clone()),
@@ -4884,7 +4892,7 @@ fn screenshots_attached_files() {
         let (dir, files, csv) = (dir.clone(), files.clone(), csv.clone());
         shoot_with(name, move |app, root| {
             app.l = L10n::load(japanese);
-            app.post_images_dir = Some(dir.clone());
+            app.core.post_images_dir = Some(dir.clone());
             let channel = &mut app.channels[0];
             channel.post(
                 Member::User,
@@ -4922,7 +4930,7 @@ fn screenshots_attached_files() {
         });
     }
     shoot_with("04u-agent-attached-files", |app, root| {
-        app.post_images_dir = Some(dir.clone());
+        app.core.post_images_dir = Some(dir.clone());
         let writer = index_of(app, "writer");
         app.select_agent(writer);
         let agent = &mut app.agents[writer];
@@ -4956,7 +4964,7 @@ fn screenshots_attached_files() {
     .save(dir.join(&framed))
     .unwrap();
     shoot_with("02z-attached-image-viewer", |app, _| {
-        app.post_images_dir = Some(dir.clone());
+        app.core.post_images_dir = Some(dir.clone());
         let channel = &mut app.channels[0];
         let post = channel.post(Member::User, "縦に長い見本です。".to_owned(), None, vec![]);
         channel.posts.last_mut().unwrap().images = vec![framed, "sample-1.png".to_owned()];
@@ -5015,7 +5023,7 @@ fn working_composer(app: &mut TanacodeApp, queued: &[&str], input: &str) {
     app.agents[coder].pending_permission = None;
     let store = std::env::temp_dir().join("tanacode-ex-queue-screenshots");
     std::fs::create_dir_all(&store).unwrap();
-    app.post_images_dir = Some(store);
+    app.core.post_images_dir = Some(store);
     let key = ComposerKey::Agent(app.agents[coder].key.clone());
     for (index, text) in queued.iter().enumerate() {
         if index == 1 {
@@ -5569,10 +5577,10 @@ fn todo_conversation(app: &mut TanacodeApp) -> i64 {
             serde_json::json!({"list": "やること", "numbers": "1"}),
         ),
     ] {
-        let result = crate::memo::call(&app.memo, &key, name, &args);
+        let result = crate::memo::call(&app.core.memo, &key, name, &args);
         assert!(!result.is_error, "{}", result.content);
     }
-    app.memo.lists(&key, false).unwrap()[0].id
+    app.core.memo.lists(&key, false).unwrap()[0].id
 }
 
 /// 標本（`sample_app`）の 2 つ目のチャンネル「docs」の並びの番号。
@@ -5878,7 +5886,8 @@ fn screenshots_usage_cards() {
     /// 接続の名前と枠（中の `Option` が `None` なら Codex。あれば Claude の設定フォルダの名前）。
     type Accounts = Vec<(&'static str, Option<&'static str>, Rings)>;
     fn usage(app: &mut TanacodeApp, root: &Path, accounts: Accounts) {
-        app.settings
+        app.core
+            .settings
             .connections
             .retain(|profile| crate::provider::usage_key(profile).is_none());
         for (index, (name, home, rings)) in accounts.into_iter().enumerate() {
@@ -5896,7 +5905,7 @@ fn screenshots_usage_cards() {
             }
             let key = crate::provider::usage_key(&profile).unwrap();
             assert_eq!(home.is_none(), key == CODEX_KEY);
-            app.settings.connections.insert(index, profile);
+            app.core.settings.connections.insert(index, profile);
             let limits = rings
                 .into_iter()
                 .map(|(window, percent, days, hour)| Limit {
@@ -6073,7 +6082,7 @@ fn screenshots_quick_switch() {
 /// 投稿にして「税率」で探す（invoice のチャンネル直下とスレッドの投稿が当たる）。
 fn post_search_scene(app: &mut TanacodeApp, query: &str) {
     unread_scene(app);
-    app.db = Some(crate::db::Db::memory().unwrap());
+    app.core.db = Some(crate::db::Db::memory().unwrap());
     for index in 0..app.channels.len() {
         app.save_channel(index);
     }
@@ -6692,7 +6701,7 @@ fn screenshots_review_fixes() {
             app.fail_in_thread(index, channel::WorkEnd::Failed { at: now });
         }
         let coder = app.agents[index_of(app, "coder")].key.clone();
-        app.settings.connections.clear();
+        app.core.settings.connections.clear();
         app.ask_again(0, &root_post, &coder, 0.0);
         side(app, WorkbenchTab::Overview);
     });

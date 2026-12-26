@@ -1,0 +1,74 @@
+//! 設定、接続、エージェント定義、人のステータス。
+
+use super::{Core, Failure};
+use crate::{settings::ConnectionProfile, status::UserStatus, store::StoredTemplate};
+
+impl Core {
+    /// 設定を書きます。
+    pub(crate) fn save_settings(&mut self) -> Result<(), Failure> {
+        if let Some(db) = self.db.as_mut()
+            && let Err(error) = db.save_settings(&self.settings)
+        {
+            return Err(self.save_failed(error));
+        }
+        Ok(())
+    }
+
+    /// 登録した接続。
+    pub(crate) fn connection_profile(&self, id: &str) -> Option<&ConnectionProfile> {
+        self.settings
+            .connections
+            .iter()
+            .find(|profile| profile.id == id)
+    }
+
+    /// 既定の接続。選んでいる接続が無くなっていれば、登録した最初の接続。
+    pub(crate) fn default_connection(&self) -> Option<&ConnectionProfile> {
+        self.settings
+            .provider
+            .as_deref()
+            .and_then(|id| self.connection_profile(id))
+            .or_else(|| self.settings.connections.first())
+    }
+
+    /// エージェント定義（ID）。
+    pub(crate) fn template(&self, id: &str) -> Option<&StoredTemplate> {
+        self.templates.iter().find(|template| template.id == id)
+    }
+
+    /// エージェント定義を一覧に入れ（同じ ID なら置き換え）、書きます。書けなくても、開いている間は一覧に残します。
+    pub(super) fn save_template(&mut self, template: StoredTemplate) -> Result<(), Failure> {
+        let mut written = Ok(());
+        if let Some(db) = self.db.as_mut()
+            && let Err(error) = db.save_template(&template)
+        {
+            written = Err(self.save_failed(error));
+        }
+        match self.templates.iter().position(|t| t.id == template.id) {
+            Some(position) => self.templates[position] = template,
+            None => self.templates.push(template),
+        }
+        written
+    }
+
+    /// エージェント定義を削除します。作成したエージェントはそのまま残ります。
+    pub(super) fn delete_template(&mut self, id: &str) -> Result<(), Failure> {
+        let mut written = Ok(());
+        if let Some(db) = self.db.as_mut()
+            && let Err(error) = db.delete_template(id)
+        {
+            written = Err(self.save_failed(error));
+        }
+        self.templates.retain(|template| template.id != id);
+        written
+    }
+
+    /// 取り込み中の終わりを過ぎていればアクティブに戻し、前に見たときからステータスが変わっていれば返します。
+    /// `secs` は今の時刻（UNIX 秒）。
+    pub(crate) fn status_changed(&mut self, secs: u64) -> Option<UserStatus> {
+        self.presence.expire(secs);
+        let status = self.presence.status();
+        let previous = std::mem::replace(&mut self.last_status, status);
+        (status != previous).then_some(status)
+    }
+}

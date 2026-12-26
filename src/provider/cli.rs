@@ -6,10 +6,11 @@
 use crate::{
     handover::{self, Handover},
     runtime::Message,
-    tools,
+    shell_path, tools,
 };
 use anyhow::{Context, Result};
 use std::{
+    ffi::OsStr,
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex},
@@ -50,17 +51,25 @@ pub(super) async fn find_with_login_shell(name: &str) -> Option<PathBuf> {
 }
 
 /// CLI を起動するコマンド。環境は引き継ぎ、認証にかかわるものには触れません。
-/// CLI と同じ場所にある `node` などを使えるよう、CLI のあるフォルダーを PATH の先頭に足すだけです。
+/// 変えるのは PATH だけです。ユーザーのシェルの PATH を使い、CLI と同じ場所にある `node` などを使えるよう、
+/// 先頭に CLI のあるフォルダーを加えます。
 pub(super) fn base_command(cli: &Path) -> tokio::process::Command {
+    base_command_with(cli, shell_path::user_path())
+}
+
+/// [`base_command`] の中身。`user_path` はユーザーのシェルの PATH（取得できなければ `None`）。
+fn base_command_with(cli: &Path, user_path: Option<&OsStr>) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(cli);
-    if let Some(dir) = cli.parent().filter(|dir| dir.is_absolute()) {
-        let mut paths = vec![dir.to_path_buf()];
-        if let Some(path) = std::env::var_os("PATH") {
-            paths.extend(std::env::split_paths(&path));
-        }
-        if let Ok(joined) = std::env::join_paths(paths) {
-            command.env("PATH", joined);
-        }
+    let path = user_path
+        .map(OsStr::to_owned)
+        .or_else(|| std::env::var_os("PATH"))
+        .unwrap_or_default();
+    let joined = cli
+        .parent()
+        .filter(|dir| dir.is_absolute())
+        .and_then(|dir| shell_path::merge(dir.as_os_str(), &path));
+    if let Some(path) = joined.as_deref().or(user_path) {
+        command.env("PATH", path);
     }
     command
 }
@@ -252,5 +261,50 @@ impl PrivateDir {
 impl Drop for PrivateDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::shell_path::{
+        resolve,
+        tests::{MINIMAL, fake_shell, script},
+    };
+
+    #[tokio::test]
+    async fn 最小限の_path_でもシェルの設定にあるコマンドが見つかる() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = dir.path().join("tools");
+        script(&tools.join("tanacode-ex-test-tool"), "echo found");
+        let cli = dir.path().join("cli/claude");
+        script(&cli, "tanacode-ex-test-tool; echo \"$PATH\"");
+        let run = async |user_path: Option<&OsStr>| {
+            let output = base_command_with(&cli, user_path)
+                .stdin(Stdio::null())
+                .output()
+                .await
+                .unwrap();
+            String::from_utf8(output.stdout).unwrap()
+        };
+
+        assert!(!run(Some(OsStr::new(MINIMAL))).await.contains("found"));
+
+        let shell = fake_shell(
+            dir.path(),
+            &format!("PATH=\"{}:$PATH\"; export PATH", tools.display()),
+            "exit 1",
+        );
+        let limit = Duration::from_secs(20);
+        let path = resolve(shell.to_str().unwrap(), OsStr::new(MINIMAL), limit, limit).unwrap();
+        // CLI のフォルダーは先頭のまま。
+        assert_eq!(
+            run(Some(&path)).await,
+            format!(
+                "found\n{}:{}:{MINIMAL}\n",
+                cli.parent().unwrap().display(),
+                tools.display()
+            )
+        );
     }
 }

@@ -1,0 +1,342 @@
+//! ユーザーのシェルの設定にある PATH。
+//!
+//! Finder から起動したアプリの PATH は最小限で、Homebrew や asdf のコマンドが見つかりません。ユーザーのシェルを
+//! 1 回だけ起動して PATH を取得し、CLI やコマンドを起動するときに渡します。取得するのは PATH だけで、
+//! アプリ自身の環境変数は書き換えません。
+
+use std::ffi::{OsStr, OsString};
+
+#[cfg(unix)]
+use std::{
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+/// 対話シェルを待つ時間。`.zshrc` は重いことがあるため長めにする。
+#[cfg(all(unix, not(test)))]
+const INTERACTIVE_LIMIT: Duration = Duration::from_secs(10);
+/// 対話なしのログインシェルを待つ時間。
+#[cfg(all(unix, not(test)))]
+const LOGIN_LIMIT: Duration = Duration::from_secs(5);
+/// シェルの出力を読む上限。設定が無限に書き続けてもメモリーを使い切らないようにする。
+#[cfg(unix)]
+const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+/// シェルの設定が書く文と PATH を区別するマーク。
+#[cfg(unix)]
+const BEGIN: &str = "__TANACODE_EX_PATH_BEGIN__";
+#[cfg(unix)]
+const END: &str = "__TANACODE_EX_PATH_END__";
+
+/// ユーザーのシェルの PATH の後ろに今の PATH を加えたもの。取得できなければ `None`（今の PATH のまま使う）。
+/// 最初の呼び出しはシェルが答えるまで待つので、画面のスレッドから呼ばない。起動時に [`warm_up`] で先に取得する。
+pub(crate) fn user_path() -> Option<&'static OsStr> {
+    // テストはユーザーのシェルの設定を読まない。
+    #[cfg(any(test, not(unix)))]
+    {
+        None
+    }
+    #[cfg(all(unix, not(test)))]
+    {
+        static PATH: std::sync::OnceLock<Option<OsString>> = std::sync::OnceLock::new();
+        PATH.get_or_init(|| {
+            resolve(
+                &crate::tools::user_shell(),
+                &std::env::var_os("PATH").unwrap_or_default(),
+                INTERACTIVE_LIMIT,
+                LOGIN_LIMIT,
+            )
+        })
+        .as_deref()
+    }
+}
+
+/// 別のスレッドで PATH を取得しておきます。
+pub(crate) fn warm_up() {
+    std::thread::spawn(user_path);
+}
+
+/// `command` にユーザーの PATH を渡します。
+pub(crate) fn apply(command: &mut std::process::Command) {
+    if let Some(path) = user_path() {
+        command.env("PATH", path);
+    }
+}
+
+/// 2 つの PATH をこの順につなぎ、重複と空の要素を除きます。
+pub(crate) fn merge(first: &OsStr, second: &OsStr) -> Option<OsString> {
+    let mut dirs = Vec::new();
+    for dir in std::env::split_paths(first).chain(std::env::split_paths(second)) {
+        if !dir.as_os_str().is_empty() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    std::env::join_paths(dirs).ok()
+}
+
+/// `shell` から PATH を取得し、後ろに `original` を加えます。`.zshrc` も読む対話ありのログインシェルを先に試し、
+/// 取得できなければ対話なしで試します。
+#[cfg(unix)]
+pub(crate) fn resolve(
+    shell: &str,
+    original: &OsStr,
+    interactive_limit: Duration,
+    login_limit: Duration,
+) -> Option<OsString> {
+    // csh と tcsh の `-l` は、ほかの引数と一緒に使えない。
+    let csh = matches!(crate::tools::shell_name(shell), "csh" | "tcsh");
+    let (interactive, login): (&[&str], &[&str]) = if csh {
+        (&["-i", "-c"], &["-c"])
+    } else {
+        (&["-l", "-i", "-c"], &["-l", "-c"])
+    };
+    let found = capture(shell, interactive, original, interactive_limit)
+        .or_else(|| capture(shell, login, original, login_limit))?;
+    merge(&found, original)
+}
+
+/// シェルを 1 回起動して PATH を取得します。どう終わっても、シェルが残した子孫プロセスを停止します。
+#[cfg(unix)]
+fn capture(shell: &str, args: &[&str], original: &OsStr, limit: Duration) -> Option<OsString> {
+    use std::os::unix::process::CommandExt;
+    // PATH の展開はシェルごとに違う（fish はリスト）ため、環境変数を外部コマンドで出力する。
+    let script = format!("/bin/echo {BEGIN}; /usr/bin/printenv PATH; /bin/echo {END}");
+    let mut command = Command::new(shell);
+    command
+        .args(args)
+        .arg(script)
+        .env("PATH", original)
+        // oh-my-zsh の自動更新と tmux の自動起動を止める。
+        .env("DISABLE_AUTO_UPDATE", "true")
+        .env("ZSH_TMUX_AUTOSTART", "false")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) {
+        command.current_dir(home);
+    }
+    // SAFETY: fork の後に呼ぶのは async-signal-safe な setsid だけ。
+    unsafe {
+        command.pre_exec(|| {
+            // 対話シェルが端末を操作して止まらないよう、端末から切り離す。
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().ok()?;
+    let found = child
+        .stdout
+        .take()
+        .and_then(|stdout| read_path(stdout, Instant::now() + limit));
+    // wait の前に停止する。先に wait すると、シェルの番号が別のプロセスに再利用されうる。
+    if let Ok(leader) = i32::try_from(child.id()) {
+        kill_session(leader);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    found
+}
+
+/// マークに囲まれた PATH が届くまで読みます。バックグラウンドのプロセスが stdout を開いたままにすることがあるため、
+/// 出力の終わりは待ちません。
+#[cfg(unix)]
+fn read_path(mut stdout: std::process::ChildStdout, until: Instant) -> Option<OsString> {
+    use std::{io::Read, os::fd::AsRawFd};
+    let mut output = Vec::new();
+    let mut chunk = [0_u8; 8192];
+    while output.len() < MAX_OUTPUT_BYTES {
+        let left = until.checked_duration_since(Instant::now())?;
+        let mut poll = libc::pollfd {
+            fd: stdout.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let wait = i32::try_from(left.as_millis())
+            .unwrap_or(i32::MAX)
+            .saturating_add(1);
+        // SAFETY: 渡すのは有効な pollfd 1 つで、fd は stdout が開いたまま持っている。
+        let ready = unsafe { libc::poll(&mut poll, 1, wait) };
+        if ready < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return None;
+        }
+        if ready == 0 {
+            return None;
+        }
+        match stdout.read(&mut chunk) {
+            Ok(0) | Err(_) => return None,
+            Ok(read) => output.extend_from_slice(&chunk[..read]),
+        }
+        if let Some(path) = parse(&output) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// 出力からマークに囲まれた PATH を取り出します。絶対パスが 1 つも無ければ使いません。
+#[cfg(unix)]
+fn parse(output: &[u8]) -> Option<OsString> {
+    use std::os::unix::ffi::OsStrExt;
+    let find = |text: &[u8], mark: &str| {
+        text.windows(mark.len())
+            .position(|part| part == mark.as_bytes())
+    };
+    let rest = &output[find(output, BEGIN)? + BEGIN.len()..];
+    let path = OsStr::from_bytes(rest[..find(rest, END)?].trim_ascii());
+    std::env::split_paths(path)
+        .any(|dir| dir.is_absolute())
+        .then(|| path.to_owned())
+}
+
+/// `leader` のセッションにいるプロセスをすべて停止します。対話シェルはジョブごとにプロセスグループを分けることが
+/// あるため、グループだけでは足りません。自分でセッションを作った常駐プロセス（ssh-agent など）は停止しません。
+#[cfg(unix)]
+fn kill_session(leader: i32) {
+    // SAFETY: killpg は引数の値を読むだけ。leader は setsid で作ったグループの番号で、まだ wait していない。
+    unsafe { libc::killpg(leader, libc::SIGKILL) };
+    // 停止する間に新しいプロセスが作られることがあるので、いなくなるまで繰り返す。
+    #[cfg(target_os = "macos")]
+    for _ in 0..20 {
+        let members = session_members(leader);
+        if members.is_empty() {
+            break;
+        }
+        for pid in members {
+            // SAFETY: kill は引数の値を読むだけ。直前にこのセッションのプロセスだと確かめている。
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn session_members(leader: i32) -> Vec<i32> {
+    // SAFETY: 領域を渡さずに呼ぶと、プロセスの数だけを返す。
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    // 数えた後に増えた分も入るよう、余裕を持たせる。
+    let mut pids = vec![0_i32; usize::try_from(count).unwrap_or(0) + 256];
+    let Ok(size) = i32::try_from(std::mem::size_of_val(pids.as_slice())) else {
+        return Vec::new();
+    };
+    // SAFETY: 渡す領域は pids そのもので、大きさも pids の大きさ。
+    let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) };
+    pids.truncate(usize::try_from(count).unwrap_or(0));
+    // SAFETY: getsid は引数の値を読むだけ。
+    pids.retain(|pid| *pid > 0 && unsafe { libc::getsid(*pid) } == leader);
+    pids
+}
+
+#[cfg(all(test, unix))]
+pub(crate) mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    pub(crate) const MINIMAL: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+    const LONG: Duration = Duration::from_secs(20);
+
+    pub(crate) fn script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// 偽のシェル。対話ありなら `interactive`、なしなら `login` を設定として実行し、最後の引数のコマンドを実行する。
+    pub(crate) fn fake_shell(dir: &Path, interactive: &str, login: &str) -> PathBuf {
+        let shell = dir.join("fakesh");
+        script(
+            &shell,
+            &format!(
+                "case \" $* \" in *\" -i \"*)\n{interactive}\n;; *)\n{login}\n;; esac\n\
+                 for last; do :; done\neval \"$last\""
+            ),
+        );
+        shell
+    }
+
+    fn resolve_with(shell: &Path, interactive: Duration) -> Option<OsString> {
+        resolve(
+            shell.to_str().unwrap(),
+            OsStr::new(MINIMAL),
+            interactive,
+            LONG,
+        )
+    }
+
+    #[test]
+    fn 設定が書く余計な文と残したプロセスに影響されない() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = fake_shell(
+            dir.path(),
+            "echo /noise/bin:/x; sleep 300 & PATH=\"/tools/bin:$PATH:/usr/bin\"; export PATH; printf 'no newline'",
+            "exit 1",
+        );
+        let started = Instant::now();
+        let path = resolve_with(&shell, LONG).unwrap();
+        assert_eq!(path.to_str().unwrap(), format!("/tools/bin:{MINIMAL}"));
+        // sleep が stdout を開いたままでも、時間切れまで待たない。
+        assert!(started.elapsed() < LONG);
+    }
+
+    #[test]
+    fn 時間切れなら子孫ごと停止して対話なしで取得する() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        // set -m で、子を別のプロセスグループにする。
+        let shell = fake_shell(
+            dir.path(),
+            &format!(
+                "set -m; sleep 300 & echo $! > '{}'; wait",
+                pid_file.display()
+            ),
+            "PATH=\"/login/bin:$PATH\"; export PATH",
+        );
+        let path = resolve_with(&shell, Duration::from_secs(3)).unwrap();
+        assert_eq!(path.to_str().unwrap(), format!("/login/bin:{MINIMAL}"));
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let until = Instant::now() + LONG;
+        // SAFETY: kill は引数の値を読むだけ。シグナル 0 は、プロセスがあるかを確かめるだけ。
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(Instant::now() < until, "子孫プロセスが残っている");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn 失敗したら対話なしで取得しそれも駄目なら使わない() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = fake_shell(
+            dir.path(),
+            "exit 1",
+            "PATH=\"/login/bin:$PATH\"; export PATH",
+        );
+        let path = resolve_with(&shell, LONG).unwrap();
+        assert_eq!(path.to_str().unwrap(), format!("/login/bin:{MINIMAL}"));
+        let shell = fake_shell(dir.path(), "exit 1", "exit 1");
+        assert_eq!(resolve_with(&shell, LONG), None);
+        assert_eq!(resolve_with(&dir.path().join("missing"), LONG), None);
+    }
+
+    #[test]
+    fn 書き続ける設定は上限で打ち切る() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = fake_shell(dir.path(), "yes", "exit 1");
+        let started = Instant::now();
+        assert_eq!(resolve_with(&shell, Duration::from_secs(120)), None);
+        assert!(started.elapsed() < Duration::from_secs(120));
+    }
+
+    #[test]
+    fn 重複と空の要素を除いてつなぐ() {
+        let path = merge(OsStr::new("/a::/b:/a"), OsStr::new("/b:/c:"));
+        assert_eq!(path.unwrap(), "/a:/b:/c");
+    }
+}

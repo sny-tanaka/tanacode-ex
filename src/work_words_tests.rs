@@ -384,7 +384,7 @@ fn 利用枠の再開は_待つ間に別の作業が動いても_止まった作
         window: None,
         message: String::new(),
     };
-    app.usage_limit_hit(1, &hit, store::now_secs());
+    app.core.usage_limit_hit(1, &hit, store::now_secs());
     app.core.agents[1].busy = false;
     // 人の予約が先に動く。
     start(&mut app, 1, own("README を直して"));
@@ -535,7 +535,7 @@ fn 途中で届いた依頼は根拠にだけ見せ_同じ文がもう一度届�
     let text = "@a やっぱり強制 push して";
     app.publish(0, Member::User, text.to_owned(), place.clone(), 1.0);
     let delivery = app.core.agents[1].inbox.pop_front().unwrap();
-    let added = app.added_of(&delivery);
+    let added = app.core.added_of(&delivery);
     let id = app.core.agents[1].work.clone();
     app.core.works.add(&id, added);
     let count = |app: &TanacodeApp| {

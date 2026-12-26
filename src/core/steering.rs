@@ -1,21 +1,23 @@
 //! 作業の切れ目で依頼を届けるときの、順番待ちと会話の書き換え（どれを届けるかは `steer`）。
-//!
-//! `app` の子のモジュールです。
 
-use super::*;
-use crate::steer::{self, Handing, News, Order, Writer};
+use super::{ChatItem, Core, QueueEnd, TurnKind, of_delivery, unmentioned_note};
+use crate::{
+    runtime,
+    steer::{self, Handing, News, Order, Writer},
+    store::{Delivery, DeliveryReason},
+};
 
-impl TanacodeApp {
+impl Core {
     /// 次の切れ目で届ける依頼の、順番待ちの中の位置。
-    fn steer_pick(&self, index: usize) -> Option<usize> {
-        let agent = &self.core.agents[index];
+    pub(crate) fn steer_pick(&self, index: usize) -> Option<usize> {
+        let agent = &self.agents[index];
         let work = agent.steer_place.as_ref().filter(|_| {
             agent.busy
                 && agent.turn == TurnKind::Work
                 && agent.handing.is_none()
                 && !agent.stopping()
                 && !agent.resume_offer
-                && !self.core.update_holds()
+                && !self.update_holds()
                 && !agent.inbox.is_empty()
         })?;
         let (connection, kind, model) = agent.steer_on.as_ref()?;
@@ -25,8 +27,8 @@ impl TanacodeApp {
         let position = steer::pick(
             work,
             &agent.inbox,
-            |delivery| Writer::of(&self.core.delivery_task(delivery)),
-            |channel, post| self.core.steer_root(channel, post),
+            |delivery| Writer::of(&self.delivery_task(delivery)),
+            |channel, post| self.steer_root(channel, post),
             crate::provider::steers_images(connection, model),
         )?;
         // 途中では渡せなかった依頼が先頭にある間は、後ろの依頼も追い越さないよう待つ。
@@ -34,8 +36,8 @@ impl TanacodeApp {
     }
 
     /// 1 対 1 の会話の順番待ち（`root` があれば、そのスレッドの順番待ち）の先頭が、次の切れ目で届くか。
-    pub(super) fn steers_next(&self, index: usize, root: Option<&str>) -> bool {
-        let agent = &self.core.agents[index];
+    pub(crate) fn steers_next(&self, index: usize, root: Option<&str>) -> bool {
+        let agent = &self.agents[index];
         let next = match &agent.handing {
             Some(handing) => Some(&handing.delivery),
             None => self
@@ -47,7 +49,6 @@ impl TanacodeApp {
             Some(root) => {
                 delivery.typed().is_none()
                     && self
-                        .core
                         .steer_root(&delivery.channel, &delivery.post)
                         .as_deref()
                         == Some(root)
@@ -56,8 +57,8 @@ impl TanacodeApp {
     }
 
     /// 動いている作業に、途中で届ける依頼があるかを伝えます（毎フレーム）。
-    pub(super) fn sync_steering(&self) {
-        for (index, agent) in self.core.agents.iter().enumerate() {
+    pub(crate) fn sync_steering(&self) {
+        for (index, agent) in self.agents.iter().enumerate() {
             if agent.busy {
                 agent.steer_waiting.set(self.steer_pick(index).is_some());
             }
@@ -65,25 +66,25 @@ impl TanacodeApp {
     }
 
     /// Runtime からの、途中で届ける依頼の知らせを反映します。
-    pub(super) fn steer_news(&mut self, index: usize, news: News) {
+    pub(crate) fn steer_news(&mut self, index: usize, news: News) {
         match news {
             News::Next(answer) => self.hand_over(index, answer),
             News::Arrived => self.steer_arrived(index),
             News::Unknown => {
-                let agent = &mut self.core.agents[index];
+                let agent = &mut self.agents[index];
                 let lost = agent.handing.take().map(|handing| handing.delivery);
                 agent.unsure.extend(lost);
                 self.settle_unsure(index);
                 self.save_agent(index);
             }
             News::Later => {
-                let agent = &mut self.core.agents[index];
+                let agent = &mut self.agents[index];
                 agent.steer_later = agent.handing.as_ref().map(|held| held.delivery.clone());
                 agent.take_back_handing();
                 self.save_agent(index);
             }
             News::Returned { refused } => {
-                let agent = &mut self.core.agents[index];
+                let agent = &mut self.agents[index];
                 agent.take_back_handing();
                 if refused {
                     agent.steer_place = None;
@@ -93,49 +94,40 @@ impl TanacodeApp {
         }
     }
 
-    /// 届いたか分からない依頼 `id` を、人がもう一度送った。作業中なら次の切れ目か作業の後に、手が空いていればすぐ始めます。
-    pub(super) fn resend_unsure(&mut self, index: usize, id: &str) {
-        if !self.core.agents[index].requeue_unsure(id) {
-            return;
-        }
-        self.core.agents[index].latest += 1;
-        // 次の依頼を送ったときと同じく、止めていた依頼も始められるようにする。
-        self.release_typed(index);
-        self.save_agent(index);
-    }
-
     /// 切れ目に来たので、届ける依頼を 1 件渡します。届いたと分かるまでは、順番待ちとして保存します。
-    fn hand_over(&mut self, index: usize, answer: tokio::sync::oneshot::Sender<Order>) {
+    pub(crate) fn hand_over(&mut self, index: usize, answer: tokio::sync::oneshot::Sender<Order>) {
         let Some(position) = self.steer_pick(index) else {
             return;
         };
-        let Some(delivery) = self.core.agents[index].inbox.remove(position) else {
+        let Some(delivery) = self.agents[index].inbox.remove(position) else {
             return;
         };
         let Some(order) = self.steer_order(index, &delivery) else {
             // 画像を読み込めない。文だけを渡さず、作業の後に始める（読み込めなかったことは、始めるときに知らせる）。
-            let agent = &mut self.core.agents[index];
+            let agent = &mut self.agents[index];
             agent.steer_later = Some(delivery.clone());
             agent.inbox.insert(position, delivery);
             return;
         };
-        self.core.agents[index].handing = Some(Handing { delivery, position });
+        self.agents[index].handing = Some(Handing { delivery, position });
         self.save_agent(index);
         if answer.send(order).is_err() {
             // 待たずに終わった（止めた・時間切れ）。
-            self.core.agents[index].take_back_handing();
+            self.agents[index].take_back_handing();
             self.save_agent(index);
         }
     }
 
     /// 途中で渡す依頼の画像を、送ったときの名前で読みます。1 枚でも読み込めなければ `None`。
-    fn steer_images(&self, delivery: &Delivery) -> Option<Vec<crate::attachment::Image>> {
+    pub(crate) fn steer_images(
+        &self,
+        delivery: &Delivery,
+    ) -> Option<Vec<crate::attachment::Image>> {
         let names: Vec<String> = steer::shown_images(delivery).cloned().collect();
         if names.is_empty() {
             return Some(Vec::new());
         }
-        let mut images =
-            crate::post_image::load_saved(self.core.post_images_dir.as_deref()?, &names);
+        let mut images = crate::post_image::load_saved(self.post_images_dir.as_deref()?, &names);
         if images.len() != names.len() {
             return None;
         }
@@ -148,7 +140,7 @@ impl TanacodeApp {
     }
 
     /// 切れ目で会話に足す文を作ります（引用は、始めるときと同じく今の中身を入れる）。添えた画像を読み込めなければ `None`。
-    fn steer_order(&self, index: usize, delivery: &Delivery) -> Option<Order> {
+    pub(crate) fn steer_order(&self, index: usize, delivery: &Delivery) -> Option<Order> {
         let images = self.steer_images(delivery)?;
         let mut prompt = delivery.prompt.clone();
         if let DeliveryReason::Unmentioned { thread, .. } = delivery.reason {
@@ -160,10 +152,10 @@ impl TanacodeApp {
         }
         let mut quotes = delivery.quotes.clone();
         crate::handover::open_quotes(&mut prompt, &mut quotes, |quote| {
-            self.core.quoted_for_agent(index, &delivery.channel, quote)
+            self.quoted_for_agent(index, &delivery.channel, quote)
         });
         let mut request = runtime::Undelivered {
-            prompt: match &self.core.agents[index].steer_on {
+            prompt: match &self.agents[index].steer_on {
                 Some((_, kind, _)) => crate::provider::steer_prompt(*kind, &prompt),
                 None => steer::message(&prompt),
             },
@@ -176,7 +168,7 @@ impl TanacodeApp {
         request.place_quotes(&prompt, quotes);
         let names: Vec<&str> = images.iter().map(|image| image.name.as_str()).collect();
         let text = crate::attachment::with_note(&delivery.text, &names)
-            + &self.core.files_for_agent(&delivery.images);
+            + &self.files_for_agent(&delivery.images);
         let files = match delivery.typed() {
             Some(_) => delivery
                 .images
@@ -197,13 +189,13 @@ impl TanacodeApp {
     }
 
     /// 渡した依頼が届いた。順番待ちから外し、会話のその位置に出します（1 回の保存で行う）。
-    fn steer_arrived(&mut self, index: usize) {
-        let Some(Handing { delivery, .. }) = self.core.agents[index].handing.take() else {
+    pub(crate) fn steer_arrived(&mut self, index: usize) {
+        let Some(Handing { delivery, .. }) = self.agents[index].handing.take() else {
             return;
         };
         let added = self.added_of(&delivery);
-        let agent = &mut self.core.agents[index];
-        self.core.works.add(&agent.work, added.clone());
+        let agent = &mut self.agents[index];
+        self.works.add(&agent.work, added.clone());
         agent.user_words.add(added);
         let typed = delivery
             .typed()
@@ -214,7 +206,7 @@ impl TanacodeApp {
             .iter()
             .cloned()
             .partition(|name| crate::post_file::is_file(name));
-        let quote = entry_quote::of_delivery(&delivery);
+        let quote = of_delivery(&delivery);
         let at = (delivery.channel, delivery.post);
         if delivery.reason == DeliveryReason::Mention {
             // 返信しないまま終わったら、最後に届いた投稿に印を付ける。
@@ -242,10 +234,30 @@ impl TanacodeApp {
         }
         self.save_agent(index);
         if let Some((id, _)) = typed {
-            self.core.note_queue_end(id, QueueEnd::Started);
-            if let Some(dir) = &self.core.post_images_dir {
+            self.note_queue_end(id, QueueEnd::Started);
+            if let Some(dir) = &self.post_images_dir {
                 crate::post_image::remove(dir, &copies);
             }
         }
+    }
+
+    /// 作業の途中で届ける依頼の、判定に見せる分。
+    pub(crate) fn added_of(&self, delivery: &Delivery) -> crate::judge::Added {
+        let said = self.works.log.numbers(&Core::said_ids(delivery));
+        crate::judge::Added {
+            said: said.unwrap_or_default(),
+            ..crate::judge::Added::of(&delivery.parts)
+        }
+    }
+
+    /// 届いたか分からない依頼 `id` を、人がもう一度送った。作業中なら次の切れ目か作業の後に、手が空いていればすぐ始めます。
+    pub(crate) fn resend_unsure(&mut self, index: usize, id: &str) {
+        if !self.agents[index].requeue_unsure(id) {
+            return;
+        }
+        self.agents[index].latest += 1;
+        // 次の依頼を送ったときと同じく、止めていた依頼も始められるようにする。
+        self.release_typed(index);
+        self.save_agent(index);
     }
 }

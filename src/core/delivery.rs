@@ -750,6 +750,17 @@ impl Core {
             .t("attached_files_note")
             .replace("{names}", &names.join(", "))
     }
+
+    /// 人が「始める」を押した・次の依頼を送った。止めていた人の依頼を、待っている物から順に始められるようにします（始めるのは
+    /// `start_idle_inboxes`）。途中で止まった作業の「続ける」の帯も、答えたことにして消します。
+    pub(crate) fn release_typed(&mut self, index: usize) {
+        let agent = &mut self.agents[index];
+        if agent.holds_typed() {
+            agent.mark_typed_held(false);
+            agent.resume_offer = false;
+            self.save_agent(index);
+        }
+    }
 }
 
 /// 受け箱で 1 つの束にまとめるメンションの無い投稿の数の上限。超えたら次の束にする。

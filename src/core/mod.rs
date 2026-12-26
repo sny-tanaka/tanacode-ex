@@ -18,10 +18,12 @@ mod mcp_wakes;
 mod notices;
 mod posts;
 mod publish;
+mod remote_control;
 mod resumes;
 mod schedule;
 mod settings;
 mod start;
+mod steering;
 mod texts;
 mod viewing;
 mod window;
@@ -32,7 +34,9 @@ pub(crate) use agent::{
     Stall, ToolRow, ToolState, TurnKind, WaitingSkill, WorkflowView, chat_item, entry,
     master_note_text, remote_note, short_tokens, with_master_note,
 };
-pub(crate) use agent_tools::{AgentAttached, PostSource, PostSources};
+pub(crate) use agent_tools::AgentAttached;
+#[cfg(test)]
+pub(crate) use agent_tools::PostSources;
 #[cfg(test)]
 pub(crate) use archive::gate_allows_delete;
 pub(crate) use archive::{AgentFacts, PruneDue, PruneWait, WorktreesDone};
@@ -47,13 +51,15 @@ pub(crate) use delivery::{
     MAX_BUNDLE_CHARS, MAX_BUNDLED_POSTS, UNMENTIONED_NOTE, UNMENTIONED_SEPARATOR,
 };
 pub(crate) use delivery::{SKILL_HEAD, of_delivery, unmentioned_note};
+pub(crate) use events::Handed;
+#[cfg(test)]
 pub(crate) use events::answers_without_conversation;
-pub(crate) use mcp_wakes::mcp_wake_prompt;
 pub(crate) use notices::NOTICE_TEXT_CHARS;
 pub(crate) use posts::{AddedPost, PostChangeError, PostImages, PrefixEdit};
 pub(crate) use publish::{BODY_PREVIEW_CHARS, Followers, NewPost, body_preview, one_line};
 #[cfg(test)]
 pub(crate) use publish::{PLACE_THREAD_CHARS, PREVIEWS_MADE, post_in_history};
+#[cfg(test)]
 pub(crate) use resumes::usage_limit_notice;
 pub(crate) use schedule::ScheduleChange;
 pub(crate) use start::{MAX_TITLE_CHARS, find_persona};
@@ -128,6 +134,10 @@ pub(crate) enum Effect {
         body: String,
         target: NoticeTarget,
     },
+    /// 投稿を削除したので、その投稿の編集をやめ、入力欄の引用から引用した所を落とす。
+    PostDeleted(String),
+    /// 原文が無くなったので、覚えている訳を忘れる。
+    TranslationForgotten(String),
     /// 予約が変わったので、予約から作った文を捨てる。
     ScheduleChanged(ScheduleChange),
 }

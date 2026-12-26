@@ -561,15 +561,6 @@ impl TanacodeApp {
         Some(Attachment::Image(image))
     }
 
-    /// 1 対 1 の会話の `at` 番目の依頼の文に、すぐ後ろの行に記録した添付（`ChatItem::AttachedFiles`）の名前の一言を足した
-    /// 文。会話の画面はカードで出すので、文だけを出す所（ほかのエージェントに見せるやり取り）で使います。
-    pub(super) fn asked_text(&self, items: &[ChatItem], at: usize, text: &str) -> String {
-        match items.get(at + 1) {
-            Some(ChatItem::AttachedFiles(names)) => self.core.with_files_note(text, names),
-            _ => text.to_owned(),
-        }
-    }
-
     /// 書き出しに渡す行（依頼の文に、すぐ後ろの行に記録した添付の名前の一言を足す）。
     pub(super) fn entries_with_notes(&self, mut entries: Vec<Entry>) -> Vec<Entry> {
         for at in 1..entries.len() {

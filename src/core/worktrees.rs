@@ -1,0 +1,462 @@
+//! エージェントの worktree の用意（node_modules）と片付け。始める条件と、結果の反映を受け持ちます。
+//! 失われる作業の判定と控えの作成は `crate::worktree` が行います。
+
+use super::{Core, Effect};
+use crate::{db::Db, l10n::L10n, worktree};
+use std::path::{Path, PathBuf};
+
+/// 裏で node_modules を用意している様子（エージェントのキーと、出来事）。
+pub(crate) type WorktreePrepare = (String, PrepareEvent);
+
+/// node_modules を用意している間の出来事。
+pub(crate) enum PrepareEvent {
+    /// install を流し始めた（worktree からの相対のフォルダとコマンド）。
+    Installing(String, &'static str),
+    /// 用意が終わった。
+    Done(crate::node_modules::Prepared),
+}
+
+/// node_modules を用意している間の様子。文にしないで持ち、一覧の行に出すときに、そのときの言語の文言にします
+/// （用意の途中で言語を変えても、前の言語の文が残らないように）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Preparing {
+    /// 元のフォルダから写している。
+    Copying,
+    /// install を流している（worktree からの相対のフォルダとコマンド）。
+    Installing(String, &'static str),
+}
+
+impl Preparing {
+    pub(crate) fn text(&self, l: &L10n) -> String {
+        match self {
+            Self::Copying => l.t("worktree_preparing_row"),
+            Self::Installing(dir, command) => {
+                let at = if dir.is_empty() {
+                    l.t("worktree_top_dir")
+                } else {
+                    dir.clone()
+                };
+                let what = l
+                    .t("worktree_command_at")
+                    .replace("{command}", command)
+                    .replace("{dir}", &at);
+                l.t("worktree_installing").replace("{command}", &what)
+            }
+        }
+    }
+}
+
+/// 裏で片付けた worktree の結果（エージェントのキーと、片付けた結果）。
+pub(crate) type WorktreeCleanup = (String, CleanupOutcome);
+
+/// worktree の片付けの結果。
+pub(crate) enum CleanupOutcome {
+    /// 片付けを流した（片付けた・断った）。
+    Ran(Result<worktree::Removal, worktree::RemoveError>),
+    /// 古いアーカイブを消す前の片付けで、消す直前に確かめ直したら、ほかのものがその worktree を使っていたので
+    /// 片付けずに残した。
+    InUse,
+}
+
+/// 古いアーカイブを消す前の片付けで、worktree を消す直前に確かめ直すための材料（`Db::workspace_in_use` に渡す）。
+pub(crate) struct InUseCheck {
+    pub db_path: PathBuf,
+    /// 一緒に消すエージェント。
+    pub deleting: Vec<String>,
+    /// チャンネルごと消すときのチャンネル。
+    pub channel: Option<String>,
+}
+
+/// install の終わり方の短い説明（失敗の知らせに添える）。
+pub(crate) fn install_end_text(end: crate::node_modules::InstallEnd, l: &L10n) -> String {
+    use crate::node_modules::InstallEnd;
+    match end {
+        InstallEnd::Exited(code) => l
+            .t("worktree_install_exit")
+            .replace("{code}", &code.to_string()),
+        InstallEnd::TimedOut => l.t("worktree_install_timed_out").replace(
+            "{minutes}",
+            &(crate::node_modules::INSTALL_TIMEOUT.as_secs() / 60).to_string(),
+        ),
+        InstallEnd::NotStarted => l.t("worktree_install_not_started"),
+        InstallEnd::NotMarked => l.t("worktree_install_not_marked"),
+    }
+}
+
+/// worktree に node_modules を用意したことの知らせ（何も写さず install もしなかったら `None`）。
+pub(crate) fn prepared_text(
+    prepared: &crate::node_modules::Prepared,
+    name: &str,
+    l: &L10n,
+) -> Option<String> {
+    let separator = l.t("list_separator");
+    let place = |dir: &str| {
+        if dir.is_empty() {
+            "node_modules".to_owned()
+        } else {
+            format!("{dir}/node_modules")
+        }
+    };
+    let at = |dir: &str| {
+        if dir.is_empty() {
+            l.t("worktree_top_dir")
+        } else {
+            dir.to_owned()
+        }
+    };
+    let mut parts = Vec::new();
+    if !prepared.cloned.is_empty() {
+        let paths: Vec<String> = prepared.cloned.iter().map(|dir| place(dir)).collect();
+        parts.push(
+            l.t("worktree_prepared_cloned")
+                .replace("{paths}", &paths.join(&separator)),
+        );
+    }
+    let not_copied = prepared.not_copied();
+    if !not_copied.is_empty() {
+        let paths: Vec<String> = not_copied.iter().map(|dir| place(dir)).collect();
+        parts.push(
+            l.t("worktree_prepared_not_copied")
+                .replace("{paths}", &paths.join(&separator)),
+        );
+    }
+    let (ok, failed): (Vec<_>, Vec<_>) = prepared.installs.iter().partition(|install| install.ok());
+    if !ok.is_empty() {
+        let commands: Vec<String> = ok
+            .iter()
+            .map(|install| {
+                l.t("worktree_command_at")
+                    .replace("{command}", install.command)
+                    .replace("{dir}", &at(&install.dir))
+            })
+            .collect();
+        parts.push(
+            l.t("worktree_prepared_installed")
+                .replace("{commands}", &commands.join(&separator)),
+        );
+    }
+    if !failed.is_empty() {
+        let commands: Vec<String> = failed
+            .iter()
+            .map(|install| {
+                l.t("worktree_command_failed_at")
+                    .replace("{command}", install.command)
+                    .replace("{dir}", &at(&install.dir))
+                    .replace("{code}", &install_end_text(install.end, l))
+            })
+            .collect();
+        parts.push(
+            l.t("worktree_prepared_install_failed")
+                .replace("{commands}", &commands.join(&separator)),
+        );
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    parts.insert(0, l.t("worktree_prepared").replace("{name}", name));
+    Some(parts.join("\n"))
+}
+
+/// worktree を片付けたことの知らせ。何を残したか（未コミットの変更の控え・手元にしか無いコミットのあるブランチ）を添える。
+pub(crate) fn cleanup_text(removal: &worktree::Removal, name: &str, l: &L10n) -> String {
+    let mut parts = vec![l.t("worktree_cleaned").replace("{name}", name)];
+    if let Some(backup) = &removal.backup {
+        parts.push(l.t("worktree_cleaned_backup").replace("{ref}", backup));
+    }
+    for branch in &removal.branches {
+        match branch {
+            worktree::BranchFate::Kept(branch, count) => parts.push(
+                l.t("worktree_cleaned_kept_branch")
+                    .replace("{branch}", branch)
+                    .replace("{count}", &count.to_string()),
+            ),
+            worktree::BranchFate::InUse(branch) => {
+                parts.push(
+                    l.t("worktree_cleaned_in_use_branch")
+                        .replace("{branch}", branch),
+                );
+            }
+            worktree::BranchFate::Deleted(_) => {}
+        }
+    }
+    parts.join("\n")
+}
+
+impl Core {
+    /// アーカイブしたエージェント（キー）の、片付けられる worktree。専用の worktree（ブランチがある）で、フォルダが
+    /// まだあるときだけ。読み込んでいないエージェントは保存したものから読む。
+    pub(crate) fn archived_worktree(&self, key: &str) -> Option<PathBuf> {
+        let (workspace, branch) = match self.agent_index(key) {
+            Some(index) => (
+                self.agents[index].workspace.clone(),
+                self.agents[index].branch.clone(),
+            ),
+            None => {
+                let stored = self.db.as_ref()?.agent(key).ok().flatten()?;
+                (stored.workspace, stored.branch)
+            }
+        };
+        branch?;
+        workspace.filter(|path| worktree::removable(path))
+    }
+
+    /// 作業フォルダ `workspace` を、エージェント `except` のほかに、アーカイブしていないエージェントが使っているか。
+    /// 自分のフォルダが無いエージェント（以前のバージョンでフォルダなしで作った物）は、次の依頼でチャンネルの作業フォルダを
+    /// 受け継ぐので、そのフォルダを使う物として数えます。
+    pub(crate) fn workspace_shared(&self, workspace: &Path, except: Option<usize>) -> bool {
+        self.agents.iter().enumerate().any(|(index, agent)| {
+            Some(index) != except
+                && !agent.archived
+                && match &agent.workspace {
+                    Some(folder) => folder == workspace,
+                    None => self.agent_channel_folder(index).as_deref() == Some(workspace),
+                }
+        })
+    }
+
+    /// エージェントの worktree に node_modules を裏で用意し始めます（tanacode と同じく、終わるまで、そのエージェントには
+    /// 指示を送らない）。画面を止めないよう待たず、終わったら `finish_worktree_prepares` が受け取る。
+    pub(crate) fn start_prepare(&mut self, key: &str, root: PathBuf, path: PathBuf) {
+        if !self.preparing_worktrees.insert(key.to_owned()) {
+            return;
+        }
+        self.preparing_notes
+            .insert(key.to_owned(), Preparing::Copying);
+        let tx = self.worktree_prepares.0.clone();
+        let key = key.to_owned();
+        self.rt.spawn(async move {
+            let installing = |dir: &str, command: &'static str| {
+                let _ = tx.send((
+                    key.clone(),
+                    PrepareEvent::Installing(dir.to_owned(), command),
+                ));
+                crate::wake::wake();
+            };
+            let prepared = crate::node_modules::prepare(&root, &path, installing).await;
+            let _ = tx.send((key, PrepareEvent::Done(prepared)));
+            crate::wake::wake();
+        });
+    }
+
+    /// 前に用意の途中で止まった worktree（印が残っている）を、起動してから一度だけ探して、用意し直します
+    /// （半端な node_modules は `node_modules::prepare` が作り直す）。
+    pub(crate) fn resume_interrupted_prepares(&mut self) {
+        if std::mem::replace(&mut self.checked_interrupted_prepares, true) {
+            return;
+        }
+        // worktree のフォルダから元のフォルダ（最上位）までの段の数（`{最上位}/.tanacode/worktrees/{名前}`）。
+        let up = Path::new(worktree::WORKTREES_DIR).components().count() + 1;
+        let found: Vec<(String, PathBuf, PathBuf)> = self
+            .agents
+            .iter()
+            .filter(|agent| !agent.archived && agent.branch.is_some())
+            .filter_map(|agent| {
+                let path = agent.workspace.clone()?;
+                let in_store = path
+                    .parent()
+                    .is_some_and(|parent| parent.ends_with(worktree::WORKTREES_DIR));
+                if !in_store || !crate::node_modules::interrupted(&path) {
+                    return None;
+                }
+                let root = path.ancestors().nth(up)?.to_path_buf();
+                Some((agent.key.clone(), root, path))
+            })
+            .collect();
+        for (key, root, path) in found {
+            self.start_prepare(&key, root, path);
+        }
+    }
+
+    /// 裏で用意した結果を受け取り、そのエージェントに取っておいた指示を始められるようにし、何をしたかを知らせます
+    /// （うまくいかなかったことがあれば注意として）。
+    pub(crate) fn finish_worktree_prepares(&mut self) {
+        while let Ok((key, event)) = self.worktree_prepares.1.try_recv() {
+            let prepared = match event {
+                // install は時間がかかるので、流している間は一覧のエージェントの行に様子を残す（tanacode の runInstall にならう）。
+                PrepareEvent::Installing(dir, command) => {
+                    self.preparing_notes
+                        .insert(key, Preparing::Installing(dir, command));
+                    continue;
+                }
+                PrepareEvent::Done(prepared) => prepared,
+            };
+            self.preparing_worktrees.remove(&key);
+            self.preparing_notes.remove(&key);
+            self.resume_inbox = true;
+            // 用意を待って始められなかった予約を、すぐ見回り直す（予約は毎秒は見回らない）。
+            if let Some(index) = self.agent_index(&key) {
+                self.rewake_held_news(index);
+            }
+            let name = self
+                .agent_index(&key)
+                .map(|index| self.agents[index].name.clone())
+                .unwrap_or_default();
+            if let Some(text) = prepared_text(&prepared, &name, &self.l) {
+                if prepared.has_trouble() {
+                    self.warn(text);
+                } else {
+                    self.succeed(text);
+                }
+            }
+        }
+    }
+
+    /// アーカイブしたエージェントの worktree の片付けを、裏で始めます（確認は出さない: 失われる作業は控えに残し、
+    /// 手元にしか無いコミットのあるブランチは残し、submodule の中に失われる物があれば断るので、何も失わない）。
+    /// 画面を止めないよう待たず、終わったら `finish_worktree_cleanups` が受け取る。
+    /// 片付けを始めたら真を返します（片付ける物が無い・用意している・もう片付けているときは偽）。
+    /// `in_use` があれば（古いアーカイブを消す前の片付け）、worktree を消す直前に、ほかのものが使っていないかを
+    /// 確かめ直し、使っていれば片付けずに残します（`CleanupOutcome::InUse`）。
+    pub(crate) fn cleanup_worktree(&mut self, key: &str, in_use: Option<InUseCheck>) -> bool {
+        let Some(path) = self.archived_worktree(key) else {
+            return false;
+        };
+        // node_modules を用意している間は片付けない（作っている最中のフォルダを消さない）。終わってから片付けられる。
+        if self.preparing_worktrees.contains(key) {
+            self.warn(self.l.t("worktree_cleanup_preparing"));
+            return false;
+        }
+        if !self.cleaning_worktrees.insert(key.to_owned()) {
+            return false;
+        }
+        let tx = self.worktree_cleanups.0.clone();
+        let key = key.to_owned();
+        // 消す worktree で動いている言語サーバーは、消す前に止める（同じフォルダを使うエージェントがいれば残す）。
+        let servers = (!self.workspace_shared(&path, None))
+            .then(|| self.lsp.clone())
+            .filter(|manager| manager.serves(&path));
+        self.rt.spawn(async move {
+            if let Some(check) = in_use {
+                let path = path.clone();
+                // データベースを読むのは、実行器を塞がないよう別の糸で。開けない・読めないときは使っている側に倒す。
+                let used = tokio::task::spawn_blocking(move || {
+                    Db::open(&check.db_path).map_or(true, |db| {
+                        db.workspace_in_use(&path, &check.deleting, check.channel.as_deref())
+                    })
+                })
+                .await
+                .unwrap_or(true);
+                if used {
+                    let _ = tx.send((key, CleanupOutcome::InUse));
+                    crate::wake::wake();
+                    return;
+                }
+            }
+            if let Some(manager) = servers {
+                manager.shutdown_workspace(&path).await;
+            }
+            let result = worktree::remove(&path).await;
+            let _ = tx.send((key, CleanupOutcome::Ran(result)));
+            crate::wake::wake();
+        });
+        true
+    }
+
+    /// 裏で片付けた worktree の結果を受け取ります。片付けたら、エージェントの作業フォルダとブランチを外し
+    /// （戻すときは、作業するフォルダを選び直す）、何を残したかをトーストで知らせる。断ったときは、わけを知らせる。
+    pub(crate) fn finish_worktree_cleanups(&mut self) {
+        while let Ok((key, result)) = self.worktree_cleanups.1.try_recv() {
+            self.worktree_cleanup_done(&key, result);
+        }
+    }
+
+    /// 裏で worktree を片付けているか、古いアーカイブのチャンネルを消している最中か（閉じるときに待つ）。
+    pub(crate) fn background_cleaning(&self) -> bool {
+        !self.cleaning_worktrees.is_empty() || !self.deleting.is_empty()
+    }
+
+    /// 片付けの結果を 1 つ反映します。
+    pub(crate) fn worktree_cleanup_done(&mut self, key: &str, outcome: CleanupOutcome) {
+        self.cleaning_worktrees.remove(key);
+        self.cleanup_failures.remove(key);
+        let result = match outcome {
+            CleanupOutcome::Ran(result) => result,
+            CleanupOutcome::InUse => {
+                // 片付けずに残した。消す待ちは「片付いた」として決め直す（決め直しでは、使われている worktree は
+                // 片付けるものに入らないので、そのまま消せる）。
+                self.prune_worktree_done(key, true);
+                return;
+            }
+        };
+        let cleaned = result.is_ok();
+        match result {
+            Ok(removal) => self.worktree_cleaned(key, &removal),
+            Err(worktree::RemoveError::Locked(reason)) => {
+                let reason = if reason.is_empty() {
+                    self.l.t("worktree_cleanup_locked")
+                } else {
+                    self.l
+                        .t("worktree_cleanup_locked_reason")
+                        .replace("{reason}", &reason)
+                };
+                self.cleanup_failures.insert(key.to_owned(), reason.clone());
+                self.warn(reason);
+            }
+            Err(worktree::RemoveError::SubmoduleChanges(paths)) => {
+                let reason = self
+                    .l
+                    .t("worktree_cleanup_submodules")
+                    .replace("{paths}", &paths.join(", "));
+                self.cleanup_failures.insert(key.to_owned(), reason.clone());
+                self.warn(reason);
+            }
+            Err(error @ worktree::RemoveError::Failed(_)) => {
+                let reason = self.l.t("worktree_cleanup_failed");
+                self.cleanup_failures.insert(key.to_owned(), reason);
+                self.fail("worktree_cleanup_failed", error);
+            }
+        }
+        // 古いアーカイブを消す前の片付けなら、そのチャンネルの待ちを減らす（すべて片付いたら消す）。
+        self.prune_worktree_done(key, cleaned);
+        // 開いているアーカイブの一覧を読み直す（片付けた行のボタンを消す）。
+        self.effects.push(Effect::ArchiveListChanged);
+    }
+
+    /// 片付けた worktree のエージェントの作業フォルダとブランチを外して保存し、何を残したかを知らせます。
+    pub(crate) fn worktree_cleaned(&mut self, key: &str, removal: &worktree::Removal) {
+        // その worktree の投稿のリンクを、チャンネルのフォルダの物に替える。
+        self.effects.push(Effect::FileLinksChanged);
+        let name = match self.agent_index(key) {
+            Some(index) => {
+                self.agents[index].workspace = None;
+                self.agents[index].branch = None;
+                self.save_agent(index);
+                self.agents[index].name.clone()
+            }
+            None => {
+                let stored = self.db.as_ref().and_then(|db| db.agent(key).ok().flatten());
+                match stored {
+                    Some(mut stored) => {
+                        stored.workspace = None;
+                        stored.branch = None;
+                        if let Some(db) = self.db.as_mut()
+                            && let Err(error) = db.save_agent(&stored)
+                        {
+                            self.save_failed(error);
+                        }
+                        stored.name
+                    }
+                    None => String::new(),
+                }
+            }
+        };
+        self.succeed(cleanup_text(removal, &name, &self.l));
+    }
+
+    /// worktree を片付けている間は戻せないことの知らせ（だれか・終わってから戻せばよいことを添える。失う物は無い）。
+    /// チャンネルを戻すときも、片付けている最中のメンバーごとにこの知らせを出し、そのメンバーはアーカイブのまま残す。
+    pub(crate) fn cleaning_restore_text(&self, key: &str) -> String {
+        let name = match self.agent_index(key) {
+            Some(index) => self.agents[index].name.clone(),
+            None => self
+                .db
+                .as_ref()
+                .and_then(|db| db.agent(key).ok().flatten())
+                .map(|stored| stored.name)
+                .unwrap_or_default(),
+        };
+        self.l
+            .t("worktree_cleaning_restore")
+            .replace("{name}", &name)
+    }
+}

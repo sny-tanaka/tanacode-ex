@@ -760,3 +760,180 @@ fn 投稿を消したツールへの返事は_画面の後始末を頼んでか�
     answer.send(result).unwrap_or_else(|_| panic!());
     assert!(reply.try_recv().is_ok());
 }
+
+#[cfg(unix)]
+#[test]
+fn アーカイブすると_cli_と_mcp_と_monitor_は止まり_裏のコマンドは動き続ける() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, channel) = core_with_agent(dir.path());
+    core.background.use_test_shell();
+    let index = core.add_agent(Some(dir.path().to_owned()), &channel);
+    core.invite(0, index);
+    let key = core.agents[index].key.clone();
+    let live = &core.agents[index].live;
+    let (_, epoch) = live.take();
+    live.put(crate::provider::LiveProcess::Test, epoch);
+    let server =
+        r#"{"mcpServers": {"s": {"type": "http", "url": "https://mcp.example.test/mcp"}}}"#;
+    std::fs::write(dir.path().join(".mcp.json"), server).unwrap();
+    let server = crate::mcp::load(dir.path()).servers[0].clone();
+    core.agents[index]
+        .mcp
+        .connected_for_test(server, Vec::new());
+    let (monitor, command) = {
+        let _entered = core.rt.enter();
+        let start = "while :; do sleep 0.1; done";
+        (
+            core.background
+                .start_monitor(&key, start, None, dir.path(), None)
+                .unwrap(),
+            core.background
+                .start(&key, start, None, dir.path())
+                .unwrap(),
+        )
+    };
+    let running = |core: &Core, id: &str| core.background.is_running(id);
+    assert!(running(&core, &monitor) && running(&core, &command));
+    // 作業中と、マスターは閉じない。
+    core.agents[index].busy = true;
+    assert!(!core.archive_agent(index));
+    core.agents[index].busy = false;
+    assert!(!core.archive_agent(0));
+    assert!(core.agents[index].live.is_open() && running(&core, &monitor));
+    core.take_effects();
+
+    assert!(core.archive_agent(index));
+    assert!(!core.agents[index].live.is_open());
+    assert_eq!(core.agents[index].mcp.running_count(), 0);
+    crate::test_wait::until("monitor の終了", || !running(&core, &monitor));
+    assert!(running(&core, &command));
+    assert_eq!(
+        core.take_effects(),
+        [Effect::PluginCommandsDropped(key.clone())]
+    );
+    // 開き直しても閉じたままで、チャンネルからは抜けている。
+    assert!(!stored(dir.path()).members.contains(&key));
+    core.background.stop_agent(&key);
+}
+
+/// 専用の worktree を持つメンバーと、その worktree。
+fn invite_with_worktree(core: &mut Core, repo: &std::path::Path) -> (usize, PathBuf) {
+    crate::worktree::tests::init_repo(repo);
+    core.channels[0].workspace = Some(repo.to_owned());
+    let invited = core.try_invite_new_agent(0, None, Some("coder".to_owned()));
+    let index = invited.unwrap_or_else(|reason| panic!("{reason}")).index;
+    // 用意している間は片付けられないので、終わるのを待つ。
+    crate::test_wait::until("worktree の用意", || {
+        core.finish_worktree_prepares();
+        core.preparing_worktrees.is_empty()
+    });
+    core.take_effects();
+    let path = core.agents[index].workspace.clone().unwrap();
+    (index, path)
+}
+
+fn finish_cleanup(core: &mut Core) {
+    crate::test_wait::until("worktree の片付け", || {
+        core.finish_worktree_cleanups();
+        core.cleaning_worktrees.is_empty()
+    });
+}
+
+fn git(repo: &std::path::Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{args:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+#[test]
+fn 失われる作業のある_worktree_は残し_片付けたら控えができて_片付けの間は戻せない() {
+    if !crate::worktree::tests::git_available() {
+        return;
+    }
+    let (dir, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (mut core, _) = core_with_agent(dir.path());
+    let (index, path) = invite_with_worktree(&mut core, repo.path());
+    let key = core.agents[index].key.clone();
+    std::fs::write(path.join("README.md"), "# 書きかけ\n").unwrap();
+    // アーカイブだけでは消さない。
+    assert!(core.archive_agent(index));
+    assert_eq!(core.archived_worktree(&key), Some(path.clone()));
+    // 片付けられない worktree は、書きかけごと残して、わけを知らせる。
+    let at = path.to_str().unwrap();
+    git(repo.path(), &["worktree", "lock", "--reason", "使用中", at]);
+    core.take_effects();
+    assert!(core.cleanup_worktree(&key, None));
+    finish_cleanup(&mut core);
+    let written = || std::fs::read_to_string(path.join("README.md"));
+    assert_eq!(written().unwrap(), "# 書きかけ\n");
+    let effects = core.take_effects();
+    assert!(
+        matches!(&effects[..], [Effect::Warning(text), Effect::ArchiveListChanged] if text.contains("使用中")),
+        "{effects:?}"
+    );
+    assert!(core.cleanup_failures.contains_key(&key));
+    // 片付けを始めたら、終わるまで戻せず、2 度目も始めない。
+    git(repo.path(), &["worktree", "unlock", at]);
+    assert!(core.cleanup_worktree(&key, None));
+    assert!(!core.cleanup_worktree(&key, None));
+    assert!(!core.restore_agent(&key));
+    assert!(core.agents[index].archived);
+    core.take_effects();
+    finish_cleanup(&mut core);
+    // 書きかけは控えに残る。
+    assert!(!path.exists());
+    let refs = crate::worktree::BACKUP_REFS;
+    let backup = git(repo.path(), &["for-each-ref", "--format=%(refname)", refs]);
+    assert_eq!(
+        git(repo.path(), &["show", &format!("{backup}:README.md")]),
+        "# 書きかけ"
+    );
+    let effects = core.take_effects();
+    assert!(
+        matches!(&effects[..], [Effect::FileLinksChanged, Effect::Success(text), Effect::ArchiveListChanged] if text.contains(&backup)),
+        "{effects:?}"
+    );
+    // 終われば戻せる。片付けたフォルダは指さない。
+    assert!(core.restore_agent(&key));
+    assert!(!core.agents[index].archived && core.agents[index].workspace.is_none());
+    assert!(core.cleanup_failures.is_empty());
+    assert!(stored(dir.path()).members.contains(&key));
+}
+
+#[test]
+fn 古いアーカイブは_片付けを待つ間に残す設定へ変えたら_片付いても消さない() {
+    if !crate::worktree::tests::git_available() {
+        return;
+    }
+    use crate::archive_retention::{Kind, Retention};
+    for keep in [false, true] {
+        let (dir, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (mut core, _) = core_with_agent(dir.path());
+        let (index, path) = invite_with_worktree(&mut core, repo.path());
+        let key = core.agents[index].key.clone();
+        assert!(core.archive_agent(index));
+        // 画面に読み込んでいるエージェントは消さないので、起動し直した形にする。
+        core.agents.remove(index);
+        core.settings.archive_retention = Some(Retention::Days30);
+        core.prune_archives(crate::store::now_secs() + 31 * 24 * 60 * 60);
+        assert!(core.cleaning_worktrees.contains(&key));
+        assert!(core.pruning.contains_key(&(Kind::Agent, key.clone())));
+        if keep {
+            core.settings.archive_retention = Some(Retention::Never);
+        }
+        finish_cleanup(&mut core);
+        crate::test_wait::until("アーカイブの削除", || {
+            core.finish_archive_deletes();
+            core.deleting.is_empty()
+        });
+        assert!(!path.exists());
+        assert_eq!(core.archived_agents[&key].departed, !keep);
+        let left = core.db.as_ref().unwrap().agent(&key).unwrap();
+        assert_eq!(left.is_some_and(|agent| agent.archived), keep);
+    }
+}

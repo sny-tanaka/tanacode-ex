@@ -4,15 +4,16 @@
 //! 画面は Runtime の出来事（`UiEvent`）を受けて描くだけで、会話の進行やツールの実行は持ちません。
 
 use crate::core::{
-    Agent, AgentFacts, ArchivedAgent, BODY_PREVIEW_CHARS, CardPost, CardReply, ChatItem, Command,
-    Core, Effect, Failure, Followers, Handed, KeptPosts, LOADED_AT, MAX_TITLE_CHARS, MentionNotice,
-    NOTICE_TEXT_CHARS, NewPost, NoticeTarget, OpenConversations, PendingElicitation,
-    PendingPermission, PendingQuestion, PostChangeError, PostImages, PruneDue, PruneWait, QueueEnd,
-    SYNC_TICK, ScheduleChange, SecretCard, Shown, Stored, ToolRow, ToolState, TurnKind,
-    ViewedPlace, WaitingSkill, WantError, Widening, WorkflowView, WorktreesDone, body_preview,
-    chat_item, elicitation_id, entry, find_persona, first_line, head_hidden, inline_images,
-    local_parts, master_note_text, one_line, permission_plain, permission_summary,
-    permission_title_key, post_clock, remote_card_id, short_tokens, this_run,
+    Agent, ArchivedAgent, BODY_PREVIEW_CHARS, CardPost, CardReply, ChatItem, CleanupOutcome,
+    Command, Core, Effect, Failure, Followers, Handed, Invited, KeptPosts, LOADED_AT,
+    MAX_TITLE_CHARS, MasterSwapBlock, MentionNotice, NOTICE_TEXT_CHARS, NewPost, NoticeTarget,
+    OpenConversations, PendingElicitation, PendingPermission, PendingQuestion, PostChangeError,
+    PostImages, QueueEnd, RestoreRefusal, SYNC_TICK, ScheduleChange, SecretCard, Shown, Stored,
+    ToolRow, ToolState, TurnKind, ViewedPlace, WaitingSkill, WantError, Widening, WorkflowView,
+    body_preview, chat_item, elicitation_id, entry, find_persona, first_line, head_hidden,
+    inline_images, later_failure, local_parts, master_note_text, one_line, permission_plain,
+    permission_summary, permission_title_key, post_clock, remote_card_id, settings_workspace,
+    short_tokens, this_run,
 };
 // テストが、コアの処理を直接確かめるのに使う。
 use crate::judge::{InsertedText, Task, TextPart, UserText};
@@ -64,7 +65,6 @@ use crate::{
         self, ChoiceKind, FieldKind, GridKind, Mark, ModelList, ModelPicker, PickerTexts, Segment,
         Select, SelectItem, StepperTexts, TextField, check,
     },
-    worktree,
 };
 #[cfg(test)]
 use crate::{
@@ -225,14 +225,6 @@ const STAMP_HOVER_ART: f32 = 28.0;
 const STAMP_LIST_HEIGHT: f32 = 280.0;
 const STAMP_NAME_WIDTH: f32 = 240.0;
 const STAMP_PREVIEW: f32 = 40.0;
-
-/// 作ったエージェントと、知らせておくこと。
-struct Invited {
-    /// 作ったエージェント（`agents` の位置）。
-    index: usize,
-    /// 作業フォルダが git のリポジトリでなく、チャンネルマスターと同じフォルダを共有している。
-    shared: bool,
-}
 
 /// 取り消しできる操作。確認を出さずにすぐ行い、「元に戻す」付きのトーストを出します。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -409,76 +401,6 @@ fn system_stat_view(ui: &mut Ui, stats: &crate::system_stats::Stats, l: &L10n, s
 
 /// 別のスレッドで調べた、フォルダのブランチと PR。
 type PrResult = (PathBuf, crate::pr_link::Lookup);
-/// 裏で node_modules を用意している様子（エージェントのキーと、出来事）。
-type WorktreePrepare = (String, PrepareEvent);
-
-/// node_modules を用意している間の出来事。
-enum PrepareEvent {
-    /// install を流し始めた（worktree からの相対のフォルダとコマンド）。
-    Installing(String, &'static str),
-    /// 用意が終わった。
-    Done(crate::node_modules::Prepared),
-}
-
-/// node_modules を用意している間の様子。文にしないで持ち、一覧の行に出すときに、そのときの言語の文言にします
-/// （用意の途中で言語を変えても、前の言語の文が残らないように）。
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Preparing {
-    /// 元のフォルダから写している。
-    Copying,
-    /// install を流している（worktree からの相対のフォルダとコマンド）。
-    Installing(String, &'static str),
-}
-
-impl Preparing {
-    fn text(&self, l: &L10n) -> String {
-        match self {
-            Self::Copying => l.t("worktree_preparing_row"),
-            Self::Installing(dir, command) => {
-                let at = if dir.is_empty() {
-                    l.t("worktree_top_dir")
-                } else {
-                    dir.clone()
-                };
-                let what = l
-                    .t("worktree_command_at")
-                    .replace("{command}", command)
-                    .replace("{dir}", &at);
-                l.t("worktree_installing").replace("{command}", &what)
-            }
-        }
-    }
-}
-
-/// 裏で片付けた worktree の結果（エージェントのキーと、片付けた結果）。
-type WorktreeCleanup = (String, CleanupOutcome);
-
-/// worktree の片付けの結果。
-enum CleanupOutcome {
-    /// 片付けを流した（片付けた・断った）。
-    Ran(Result<worktree::Removal, worktree::RemoveError>),
-    /// 古いアーカイブを消す前の片付けで、消す直前に確かめ直したら、ほかのものがその worktree を使っていたので
-    /// 片付けずに残した。
-    InUse,
-}
-
-/// 古いアーカイブを消す前の片付けで、worktree を消す直前に確かめ直すための材料（`Db::workspace_in_use` に渡す）。
-struct InUseCheck {
-    db_path: PathBuf,
-    /// 一緒に消すエージェント。
-    deleting: Vec<String>,
-    /// チャンネルごと消すときのチャンネル。
-    channel: Option<String>,
-}
-
-/// アーカイブしたチャンネルを戻せなかったわけ。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RestoreRefusal {
-    /// 古いアーカイブとして裏で消している最中（終わるまで待つ）。
-    Deleting,
-    /// もう無いか、もう開いている。
-    Unavailable,
-}
 
 /// アプリを閉じるときに、裏で片付けている worktree を待つ上限。
 const CLEANUP_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -1319,14 +1241,6 @@ pub(crate) struct TanacodeApp {
     pr_results: (Sender<PrResult>, Receiver<PrResult>),
     /// 作業フォルダが空だと知らせたチャンネル（ID）。知らせるのはチャンネルごとに一度だけ（起動している間）。
     folder_nudged: HashSet<String>,
-    /// 用意している間の様子（エージェントのキー → 一覧の行に出す様子。「… を流しています」など）。用意が終わるまで残す。
-    preparing_notes: HashMap<String, Preparing>,
-    worktree_prepares: (Sender<WorktreePrepare>, Receiver<WorktreePrepare>),
-    /// 前に用意の途中で止まった worktree を、起動してから一度だけ調べたか。
-    checked_interrupted_prepares: bool,
-    /// 裏で片付けている worktree（エージェントのキー）と、その結果を受け取る口（画面を止めないため）。
-    cleaning_worktrees: HashSet<String>,
-    worktree_cleanups: (Sender<WorktreeCleanup>, Receiver<WorktreeCleanup>),
     /// 根が窓より前のスレッドを開いたときの、窓を広げ終えてから決めるスレッドの未読の線（根の ID）。
     pending_thread_line: Option<String>,
     /// 最後のフレームで、捨てる道（集める・頼む・答えを受け取る。`trim_repaint_after`）が頼んだ一番短い描き直しの待ち
@@ -1993,11 +1907,6 @@ impl TanacodeApp {
             pr_links: HashMap::new(),
             pr_results: mpsc::channel(),
             folder_nudged: HashSet::new(),
-            preparing_notes: HashMap::new(),
-            worktree_prepares: mpsc::channel(),
-            checked_interrupted_prepares: false,
-            cleaning_worktrees: HashSet::new(),
-            worktree_cleanups: mpsc::channel(),
             pending_thread_line: None,
             #[cfg(test)]
             trim_wait: None,
@@ -2151,7 +2060,7 @@ impl TanacodeApp {
             let name = (agent.channel.clone(), agent.name.clone());
             if name.1.is_empty() || !names.insert(name) {
                 let channel = app.core.agents[index].channel.clone();
-                let name = app.next_agent_name(&channel);
+                let name = app.core.next_agent_name(&channel);
                 names.insert((channel, name.clone()));
                 app.core.agents[index].name = name;
             }
@@ -2174,7 +2083,7 @@ impl TanacodeApp {
                     .workspace
                     .clone()
                     .or_else(|| settings_workspace(&app.core.settings));
-                let master = app.add_agent(workspace, &id);
+                let master = app.core.add_agent(workspace, &id);
                 let key = app.core.agents[master].key.clone();
                 let channel = &mut app.core.channels[index];
                 channel.master = key.clone();
@@ -2284,8 +2193,6 @@ impl TanacodeApp {
         self.try_save_settings()
     }
 
-    /// エージェントの接続とモデルを決めます（`None` なら既定に戻す）。接続が替わったら、
-    /// 接続の側で続いている会話（Claude Code の会話の ID など）は続けられないので捨てます。
     fn set_agent_connection(&mut self, index: usize, connection: Option<(String, String)>) {
         let _ = self.try_set_agent_connection(index, connection);
     }
@@ -2295,34 +2202,8 @@ impl TanacodeApp {
         index: usize,
         connection: Option<(String, String)>,
     ) -> Result<(), String> {
-        let mut written = Ok(());
-        let id = |app: &Self| {
-            app.core
-                .agent_connection(index)
-                .map(|(profile, _)| profile.id)
-        };
-        let before = id(self);
-        let changed = self.core.agents[index].connection != connection;
-        self.core.agents[index].connection = connection;
-        if id(self) != before {
-            self.core.agents[index].provider_session = None;
-            // 前の接続の CLI も閉じる（次の依頼は新しい接続で起こす）。
-            crate::provider::close_live(
-                &self.core.agents[index].live,
-                crate::provider::CloseCause::ConnectionChanged,
-            );
-            // 前の接続（別のアカウント・設定フォルダ）の Remote Control のセッションには付け直せない。
-            written = self.try_forget_remote_session(index);
-            // 探して読んだ MCP のツールは、前の接続のモデルが知っている物なので、覚えを消す。
-            self.core.agents[index].mcp.forget_loaded();
-        }
-        // 前のモデルの大きさは当てはまらない。次の依頼で決め直す。
-        if changed {
-            self.core.agents[index].context_window = None;
-            // 前の接続のキャッシュの数も当てはまらない。
-            self.core.agents[index].cache_usage = None;
-        }
-        later_failure(written, self.try_store_agent(index).map(|_| ()))
+        let written = self.core.set_agent_connection(index, connection);
+        self.settle(written)
     }
 
     /// 選んでいるエージェントが使う接続の種類（接続が無ければ Ollama とみなす）。
@@ -2470,7 +2351,7 @@ impl TanacodeApp {
         if let Some(previous) = previous
             && previous != current
         {
-            self.release_workspace_servers(&previous, None);
+            self.core.release_workspace_servers(&previous, None);
         }
     }
 
@@ -2602,20 +2483,6 @@ impl TanacodeApp {
         self.refresh_models();
     }
 
-    /// チャンネル（ID）の中で、まだ使っていないエージェントの名前（claude、claude-2、…）。
-    fn next_agent_name(&self, channel: &str) -> String {
-        (1..)
-            .map(|n| {
-                if n == 1 {
-                    "claude".to_owned()
-                } else {
-                    format!("claude-{n}")
-                }
-            })
-            .find(|name| !self.name_taken(name, channel, None))
-            .unwrap_or_default()
-    }
-
     /// メンバーのアイコンと、画像が読めないときに代わりに使うテンプレート。
     fn avatar_of(&self, member: &Member) -> (Avatar, usize) {
         let (chosen, key) = match member {
@@ -2730,37 +2597,6 @@ impl TanacodeApp {
         self.save_channel(channel);
     }
 
-    /// エージェント `agent` をチャンネル `channel` のマスターにできるか。交代の操作を出さないとき（もうマスター・
-    /// そのチャンネルのメンバーでない・アーカイブ済み）は `None`、出すが今は押せないときは `Some(Err(理由))`。
-    fn master_swap_check(
-        &self,
-        channel: usize,
-        agent: usize,
-    ) -> Option<Result<(), MasterSwapBlock>> {
-        let target = &self.core.agents[agent];
-        let channel = &self.core.channels[channel];
-        if channel.archived
-            || target.archived
-            || target.channel != channel.id
-            || channel.master == target.key
-            || !channel.members.contains(&target.key)
-        {
-            return None;
-        }
-        // 走っている作業には、前の役目の指示とツールが残る。どちらかが作業中なら、終わるまで待ってもらう。
-        let old_busy = self
-            .core
-            .agent_index(&channel.master)
-            .is_some_and(|old| self.core.agents[old].busy);
-        if target.busy || old_busy {
-            return Some(Err(MasterSwapBlock::Busy));
-        }
-        if self.core.preparing_worktrees.contains(&target.key) {
-            return Some(Err(MasterSwapBlock::Preparing));
-        }
-        Some(Ok(()))
-    }
-
     /// チャンネルマスターを `agent` に交代し、「元に戻す」付きのトーストを出します（人の操作の入口）。
     /// 今は交代できなければ、理由を注意として知らせます。
     fn make_master_with_undo(&mut self, channel: usize, agent: usize) {
@@ -2790,78 +2626,6 @@ impl TanacodeApp {
                 );
             }
         }
-    }
-
-    /// マスターの交代を取り消します（前のマスターに戻す）。戻せなければ、知らせる文言のキーを返します。
-    /// 今のマスターが、そのトーストで替えた相手でなければ（そのあとにまた交代した）戻しません。
-    fn undo_master_swap(
-        &mut self,
-        channel: &str,
-        previous: &str,
-        replaced_by: &str,
-    ) -> Result<(), &'static str> {
-        let Some(channel) = self.core.channel_index(channel) else {
-            return Err("master_swap_undo_gone");
-        };
-        if self.core.channels[channel].master != replaced_by {
-            return Err("master_swap_undo_changed");
-        }
-        let Some(previous) = self.core.agent_index(previous) else {
-            return Err("master_swap_undo_gone");
-        };
-        match self.swap_master(channel, previous) {
-            Some(Ok(_)) => Ok(()),
-            Some(Err(block)) => Err(block.note_key()),
-            // 前のマスターがアーカイブされた・チャンネルから外れたなど、交代の相手にできない。
-            None => Err("master_swap_undo_gone"),
-        }
-    }
-
-    /// チャンネルマスターを `agent` に交代し、前のマスター（キー）を返します。交代の操作を出さない相手なら `None`、
-    /// 今は交代できなければ `Some(Err(理由))`（何も変えない）。
-    /// 入れ替えるのは `Channel::master` だけで、マスターの指示・ツール・確認の受付・印は、次の作業から
-    /// `mastered_channel` で付け替わります（CLI も含め、システムプロンプトは作業ごとに渡し直している）。
-    /// 両者の作業フォルダ・worktree・会話も、チャンネルの作業フォルダ（`Channel::workspace`）もそのままにします。
-    /// 前のマスターの受付で待っていた確認は、交代を理由に人に出し直します（取り消しても戻さない）。
-    fn swap_master(
-        &mut self,
-        channel: usize,
-        agent: usize,
-    ) -> Option<Result<String, MasterSwapBlock>> {
-        if let Err(block) = self.master_swap_check(channel, agent)? {
-            return Some(Err(block));
-        }
-        let previous = self.core.channels[channel].master.clone();
-        if let Some(old) = self.core.agent_index(&previous) {
-            self.core.agents[old]
-                .desk
-                .fail_all(crate::master_ask::Fallback::MasterReplaced);
-        }
-        let key = self.core.agents[agent].key.clone();
-        let target = &mut self.core.channels[channel];
-        target.master = key.clone();
-        // メンバーの頭はいつもマスター（一覧とメンバーの窓の並び）。
-        target.members.retain(|member| member != &key);
-        target.members.insert(0, key);
-        target.updated_at = store::now_secs();
-        self.save_channel(channel);
-        Some(Ok(previous))
-    }
-
-    /// チャンネルマスターに返す、作ったエージェントの知らせ。
-    fn created_text(&self, channel_name: &str, created: Invited) -> String {
-        let agent = &self.core.agents[created.index];
-        let mut text = format!("#{channel_name} に @{} を作成しました。", agent.name);
-        match &agent.branch {
-            Some(branch) => text.push_str(&format!(
-                "専用の worktree に作成しました。ブランチは {branch} です。"
-            )),
-            None => text.push_str(
-                "作業フォルダが git リポジトリではないため、worktree を使わず同じフォルダに作成しました。",
-            ),
-        }
-        text.push_str("作業を依頼するときはメンションしてください。");
-        text
     }
 
     /// チャンネルマスターからの、アプリの設定を読むか変える依頼に答えます。変えるのは、利用者が許した文と
@@ -3121,114 +2885,6 @@ impl TanacodeApp {
         text
     }
 
-    /// チャンネルマスターからの、エージェントを作るかアーカイブする依頼に答えます。自分のチャンネルだけを変えられます。
-    fn agent_manage(&mut self, index: usize, kind: &runtime::ManageKind) -> ToolResult {
-        let Some(channel) = self.core.mastered_channel(index) else {
-            return ToolResult::error(
-                "エージェントの作成とアーカイブができるのは、チャンネルマスターだけです。",
-            );
-        };
-        let channel_name = self.core.channels[channel].name.clone();
-        match kind {
-            runtime::ManageKind::Create {
-                name,
-                persona: _,
-                template: Some(wanted),
-            } => {
-                let Some(template) = self
-                    .core
-                    .templates
-                    .iter()
-                    .find(|template| template.name == *wanted)
-                    .map(|template| template.id.clone())
-                else {
-                    let names: Vec<String> =
-                        self.core.templates.iter().map(|t| t.name.clone()).collect();
-                    let names = if names.is_empty() {
-                        "なし".to_owned()
-                    } else {
-                        names.join(", ")
-                    };
-                    return ToolResult::error(format!(
-                        "エージェント定義 {wanted} が見つかりません。使えるエージェント定義: {names}"
-                    ));
-                };
-                match self.try_add_member(channel, Some(&template), name.clone()) {
-                    Ok(created) => ToolResult::ok(self.created_text(&channel_name, created)),
-                    Err(reason) => {
-                        ToolResult::error(format!("エージェントを作成できませんでした: {reason}"))
-                    }
-                }
-            }
-            runtime::ManageKind::Create { name, persona, .. } => {
-                let persona = match persona {
-                    Some(wanted) => {
-                        let workspace = self.core.agent_channel_folder(index);
-                        let found = workspace
-                            .as_deref()
-                            .and_then(|workspace| persona::find(workspace, wanted));
-                        match found {
-                            Some(found) => Some(found),
-                            None => {
-                                let names: Vec<String> = workspace
-                                    .as_deref()
-                                    .map(persona::load)
-                                    .unwrap_or_default()
-                                    .into_iter()
-                                    .map(|persona| persona.name)
-                                    .collect();
-                                let names = if names.is_empty() {
-                                    "なし".to_owned()
-                                } else {
-                                    names.join(", ")
-                                };
-                                return ToolResult::error(format!(
-                                    "人格 {wanted} が見つかりません。使える人格: {names}"
-                                ));
-                            }
-                        }
-                    }
-                    None => None,
-                };
-                match self.try_invite_new_agent(channel, persona, name.clone()) {
-                    Ok(created) => ToolResult::ok(self.created_text(&channel_name, created)),
-                    Err(reason) => {
-                        ToolResult::error(format!("エージェントを作成できませんでした: {reason}"))
-                    }
-                }
-            }
-            runtime::ManageKind::Archive { name } => {
-                let key = self.core.agents[index].key.clone();
-                let target = self.core.channels[channel]
-                    .members
-                    .iter()
-                    .find_map(|member| {
-                        self.core
-                            .agent_index(member)
-                            .filter(|&found| self.core.agents[found].name == *name)
-                    });
-                let Some(target) = target else {
-                    return ToolResult::error(format!("#{channel_name} に @{name} はいません。"));
-                };
-                if self.core.agents[target].key == key {
-                    return ToolResult::error("自分はアーカイブできません。");
-                }
-                if self.core.agents[target].busy {
-                    return ToolResult::error(format!(
-                        "@{name} は作業中のため、アーカイブできません。"
-                    ));
-                }
-                self.archive_agent(target);
-                if !self.core.agents[target].archived {
-                    return ToolResult::error(format!("@{name} をアーカイブできませんでした。"));
-                }
-                ToolResult::ok(format!(
-                    "@{name} をアーカイブし、#{channel_name} から外しました。"
-                ))
-            }
-        }
-    }
-
     /// 自作のスタンプを追加します。追加できなければ、理由を知らせたうえで同じ文を返します。
     fn add_stamp(&mut self, draft: &StampDraft) -> Result<(), String> {
         let Some(image) = draft.image.clone() else {
@@ -3479,11 +3135,6 @@ impl TanacodeApp {
         }
     }
 
-    fn try_forget_remote_session(&mut self, index: usize) -> Result<(), String> {
-        let result = self.core.try_forget_remote_session(index);
-        self.settle(result)
-    }
-
     fn react(
         &mut self,
         index: usize,
@@ -3571,6 +3222,17 @@ impl TanacodeApp {
                 Effect::Failure(Failure { key, detail }) => self.notify_failure(key, detail),
                 Effect::Error(text) => self.notify_error(text),
                 Effect::Warning(text) => self.notify_warning(text),
+                Effect::Success(text) => self.notify_ok(text),
+                Effect::Info(text) => self.toasts.info(text),
+                Effect::PluginCommandsDropped(key) => {
+                    if let Some(index) = self.core.agent_index(&key) {
+                        self.drop_plugin_commands(index);
+                    }
+                }
+                Effect::ChannelDeleted(id) => self.forget_channel_drafts(&id),
+                Effect::ArchivesChanged => self.post_search.forget_archived(),
+                Effect::ArchiveListChanged => self.reread_archive_list(),
+                Effect::FileLinksChanged => self.post_files.get_mut().refresh(),
                 Effect::OsNotice {
                     subtitle,
                     body,
@@ -3585,6 +3247,140 @@ impl TanacodeApp {
                 }
             }
         }
+    }
+
+    /// 削除したチャンネルと、その中のスレッドの下書き（文・画像・チップ）を消します。
+    fn forget_channel_drafts(&mut self, id: &str) {
+        for key in self.drafts.forget_channel(id) {
+            self.clear_attachments(&key);
+        }
+        self.save_drafts();
+    }
+
+    /// 開いているアーカイブの一覧を読み直します（消した行と、片付けた行のボタンを外す）。
+    fn reread_archive_list(&mut self) {
+        if let Some((kind, _)) = self.archive_window.take() {
+            let list = self.archived(&kind);
+            self.archive_window = Some((kind, list));
+        }
+    }
+
+    /// `index` のエージェントをアーカイブします。閉じたエージェントを見ていたら、属するチャンネルへ移ります。
+    fn archive_agent(&mut self, index: usize) {
+        self.leaving_archived(|core| core.archive_agent(index));
+    }
+
+    fn agent_manage(&mut self, index: usize, kind: &runtime::ManageKind) -> ToolResult {
+        self.leaving_archived(|core| core.agent_manage(index, kind))
+    }
+
+    /// アーカイブすることのある処理を行い、見ているエージェントを閉じたら、属するチャンネルへ移ります。
+    fn leaving_archived<R>(&mut self, work: impl FnOnce(&mut Core) -> R) -> R {
+        let viewed = match self.view() {
+            View::Agent(index) if !self.core.agents[index].archived => Some(index),
+            _ => None,
+        };
+        let result = self.on_core(work);
+        if let Some(index) = viewed.filter(|&index| self.core.agents[index].archived) {
+            let home = &self.core.agents[index].channel;
+            let channel = self.core.channel_index(home).unwrap_or_default();
+            self.select_channel(channel);
+        }
+        result
+    }
+
+    fn restore_agent(&mut self, key: &str) -> bool {
+        self.on_core(|core| core.restore_agent(key))
+    }
+
+    fn try_restore_channel(&mut self, id: &str) -> Result<(), RestoreRefusal> {
+        self.on_core(|core| core.restore_channel(id))
+    }
+
+    fn swap_master(
+        &mut self,
+        channel: usize,
+        agent: usize,
+    ) -> Option<Result<String, MasterSwapBlock>> {
+        self.on_core(|core| core.swap_master(channel, agent))
+    }
+
+    fn rename_agent(&mut self, index: usize, name: &str) -> bool {
+        self.on_core(|core| core.rename_agent(index, name))
+    }
+
+    fn invite(&mut self, channel: usize, agent: usize) {
+        self.on_core(|core| core.invite(channel, agent));
+    }
+
+    fn add_member(
+        &mut self,
+        channel: usize,
+        template: Option<&str>,
+        name: Option<String>,
+    ) -> Option<usize> {
+        self.on_core(|core| core.add_member(channel, template, name))
+    }
+
+    fn try_add_member(
+        &mut self,
+        channel: usize,
+        template: Option<&str>,
+        name: Option<String>,
+    ) -> Result<Invited, String> {
+        self.on_core(|core| core.try_add_member(channel, template, name))
+    }
+
+    fn try_invite_new_agent(
+        &mut self,
+        channel: usize,
+        persona: Option<Persona>,
+        name: Option<String>,
+    ) -> Result<Invited, String> {
+        self.on_core(|core| core.try_invite_new_agent(channel, persona, name))
+    }
+
+    fn close_past_plans(&mut self, index: usize) {
+        self.on_core(|core| core.close_past_plans(index));
+    }
+
+    fn start_mcp_connect(&mut self, index: usize) -> bool {
+        let shown = self.shown_now();
+        self.on_core(|core| core.start_mcp_connect(index, &shown))
+    }
+
+    fn go_online(&mut self, index: usize) -> Result<(), &'static str> {
+        let shown = self.shown_now();
+        self.on_core(|core| core.go_online(index, &shown))
+    }
+
+    fn connect_mcp_on_open(&mut self, index: usize) {
+        let shown = self.shown_now();
+        self.on_core(|core| core.connect_mcp_on_open(index, &shown));
+    }
+
+    fn cleanup_worktree(&mut self, key: &str) -> bool {
+        self.on_core(|core| core.cleanup_worktree(key, None))
+    }
+
+    fn worktree_cleanup_done(&mut self, key: &str, outcome: CleanupOutcome) {
+        self.on_core(|core| core.worktree_cleanup_done(key, outcome));
+    }
+
+    fn finish_worktree_prepares(&mut self) {
+        self.on_core(Core::finish_worktree_prepares);
+    }
+
+    fn finish_worktree_cleanups(&mut self) {
+        self.on_core(Core::finish_worktree_cleanups);
+    }
+
+    fn prune_archives_when_due(&mut self, now: f64) {
+        self.on_core(|core| core.prune_archives_when_due(now));
+    }
+
+    fn finish_archive_deletes(&mut self) {
+        self.on_core(Core::finish_archive_deletes);
     }
 
     /// コアの処理を行い、画面に頼んだことを続けて行います。
@@ -3657,8 +3453,8 @@ impl TanacodeApp {
         match action {
             UndoAction::ArchivedAgent { key, position } => {
                 // worktree を片付けている間は戻さない（`restore_agent` が知らせる）。
-                if self.cleaning_worktrees.contains(&key) {
-                    self.notify_warning(self.cleaning_restore_text(&key));
+                if self.core.cleaning_worktrees.contains(&key) {
+                    self.notify_warning(self.core.cleaning_restore_text(&key));
                     return;
                 }
                 // 古いアーカイブとして消している最中は、待つよう知らせる（知らせは 1 つだけ）。
@@ -3682,18 +3478,8 @@ impl TanacodeApp {
                     return;
                 }
                 // チャンネルのメンバーの中の、元の位置に戻す。
-                if let Some(position) = position
-                    && let Some(index) = self.core.agent_index(&key)
-                {
-                    let home = self.core.agents[index].channel.clone();
-                    if let Some(channel) =
-                        self.core.channels.iter().position(|open| open.id == home)
-                    {
-                        let members = &mut self.core.channels[channel].members;
-                        members.retain(|member| member != &key);
-                        members.insert(position.min(members.len()), key);
-                        self.save_channel(channel);
-                    }
+                if let Some(position) = position {
+                    self.on_core(|core| core.place_member(key, position));
                 }
             }
             UndoAction::ArchivedChannel { id, position } => {
@@ -3739,7 +3525,9 @@ impl TanacodeApp {
                 previous,
                 replaced_by,
             } => {
-                if let Err(key) = self.undo_master_swap(&channel, &previous, &replaced_by) {
+                if let Err(key) =
+                    self.on_core(|core| core.undo_master_swap(&channel, &previous, &replaced_by))
+                {
                     self.notify_warning(self.core.l.t(key));
                 }
             }
@@ -3851,40 +3639,6 @@ impl TanacodeApp {
         }
     }
 
-    /// 名前が、自分の名前か、チャンネル（ID）の `except` 以外のエージェント（アーカイブしたものも含む）に
-    /// 使われているか。エージェントの名前は、同じチャンネルの中でだけ重ならなければよい。自分の名前とは、大文字と小文字・
-    /// 全角と半角の違いを除いて比べる（`channel::same_name`）。ただし `except` のエージェントが今の名前のままなら、前の版から
-    /// 自分と似た名前でも使い続けられる。
-    fn name_taken(&self, name: &str, channel: &str, except: Option<usize>) -> bool {
-        let kept = except.is_some_and(|index| self.core.agents[index].name == name);
-        name == self.core.user_name()
-            || (!kept && channel::same_name(name, self.core.user_name()))
-            || self.core.agents.iter().enumerate().any(|(index, agent)| {
-                Some(index) != except
-                    && !agent.archived
-                    && agent.channel == channel
-                    && agent.name == name
-            })
-            // 消したエージェント（名簿）の名前は取っておかない（戻せないので、新しいエージェントに使ってよい）。
-            || self.core.archived_agents.iter().any(|(key, agent)| {
-                !agent.departed
-                    && agent.channel == channel
-                    && agent.name == name
-                    && except.is_none_or(|index| self.core.agents[index].key != *key)
-            })
-    }
-
-    /// エージェントの名前として使えるか確かめ、使えなければ理由を返します。
-    fn check_name(&self, name: &str, channel: &str, except: Option<usize>) -> Result<(), String> {
-        if !channel::valid_name(name) {
-            Err(self.core.l.t("name_invalid"))
-        } else if self.name_taken(name, channel, except) {
-            Err(self.core.l.t("name_taken"))
-        } else {
-            Ok(())
-        }
-    }
-
     /// 自分の名前を変えます（空なら既定の名前）。エージェントと重なる名前や使えない名前なら、変えずに理由を出します。
     /// 過去の投稿とメンションの相手は名前ではなく「自分」（`Member::User`）として残しているので、新しい名前で表示されます。
     fn rename_user(&mut self, name: &str) -> bool {
@@ -3923,24 +3677,6 @@ impl TanacodeApp {
                     .any(|channel| &channel.name == name)
             })
             .unwrap_or_default()
-    }
-
-    /// チャンネル（ID）にセッションを足して、その位置を返します（選びも、メンバーにもしません）。
-    fn add_agent(&mut self, workspace: Option<PathBuf>, channel: &str) -> usize {
-        // 今までの会話の行を、このエージェントが加わる前の物として時刻を決めておく（同じ名前を招き直したとき、前の行の
-        // メンションを今の人と取り違えない）。加わった時刻（`Agent::new`）より後の時刻が付かないよう、先に行う。
-        for agent in &mut self.core.agents {
-            agent.stamp_items();
-        }
-        let mut agent = Agent::new(
-            self.core.next_agent_id,
-            self.next_agent_name(channel),
-            workspace,
-        );
-        agent.channel = channel.to_owned();
-        self.core.next_agent_id += 1;
-        self.core.agents.push(agent);
-        self.core.agents.len() - 1
     }
 
     /// 投稿の書き手の見分け（名前の右のタグ）。`master` はチャンネルマスターのキー。
@@ -4179,7 +3915,7 @@ impl TanacodeApp {
                         event.indent = false;
                         let tip = l.t(tip).replace("{name}", &name);
                         // 止まるのを待っている間の停止は、立ち上げたままの CLI を止めるときだけ効く。
-                        if *stopping && !self.supports_live(at) {
+                        if *stopping && !self.core.supports_live(at) {
                             conversation::event_row(ui, &event);
                             continue;
                         }
@@ -4456,119 +4192,10 @@ impl TanacodeApp {
     /// `create_channel_with` の中身。作ったチャンネルを選ばず、見ている画面は変えません（スマホからの作成でも使う）。
     fn make_channel(&mut self, draft: &ChannelDraft) -> Result<usize, &'static str> {
         let (name, workspace) = self.check_channel_draft(draft)?;
-        let mut channel = Channel::new(name, String::new());
-        channel.workspace = Some(workspace.clone());
-        let id = channel.id.clone();
-        // チャンネルマスターは、チャンネルの作業フォルダそのもので働く。
-        let master = self.add_agent(Some(workspace.clone()), &id);
-        if let Some(template) = draft
-            .master
-            .as_deref()
-            .and_then(|id| self.core.template(id))
-            .cloned()
-        {
-            let name = self.free_name(&template.name, &id);
-            self.core.agents[master].name = name;
-            self.apply_template(master, &template);
-        }
-        let key = self.core.agents[master].key.clone();
-        channel.master = key.clone();
-        channel.members = vec![key];
-        channel.archive = self.core.post_archive.clone();
-        self.core.channels.push(channel);
-        let index = self.core.channels.len() - 1;
-        // 外部キーのため、チャンネルを先に書く。
-        self.save_channel(index);
-        self.save_agent(master);
-        for (source, count) in &draft.members {
-            for _ in 0..*count {
-                self.add_member(index, Some(source), None);
-            }
-        }
-        self.core.settings.workspace = Some(workspace);
-        self.save_settings();
+        let index = self.on_core(|core| {
+            core.add_channel(name, workspace, draft.master.as_deref(), &draft.members)
+        });
         Ok(index)
-    }
-
-    /// テンプレの設定（人格・アイコン・接続とモデル・ツール）を、作ったエージェントに写します。名前は変えません。
-    fn apply_template(&mut self, index: usize, template: &StoredTemplate) {
-        let agent = &mut self.core.agents[index];
-        agent.persona = template.persona.clone();
-        agent.persona_prompt = template.persona_prompt.clone();
-        agent.icon = template.icon.as_deref().and_then(Avatar::from_id);
-        agent.connection = template
-            .connection_id
-            .clone()
-            .filter(|id| !id.is_empty())
-            .zip(
-                template
-                    .model
-                    .clone()
-                    .filter(|model| !model.trim().is_empty()),
-            );
-        agent.builtins = crate::provider::Builtins::from_off(&template.builtins_off);
-        agent.context_size = template.context_size;
-        agent.effort = template.effort.clone();
-    }
-
-    /// チャンネルに、テンプレからエージェントを 1 人作って入れます（`template` が `None` なら何も設定しない）。
-    /// 名前を入れなければ、テンプレの名前（重なれば番号つき）にします。作れたら、その位置を返します。
-    /// 人の操作から呼ぶので、作れなかった理由と注意はトーストで知らせます。
-    fn add_member(
-        &mut self,
-        channel: usize,
-        template: Option<&str>,
-        name: Option<String>,
-    ) -> Option<usize> {
-        let result = self.try_add_member(channel, template, name);
-        self.notify_invited(result)
-    }
-
-    /// `add_member` の中身。知らせは出さず、作れなかった理由を返します（エージェントの道具からも使う）。
-    fn try_add_member(
-        &mut self,
-        channel: usize,
-        template: Option<&str>,
-        name: Option<String>,
-    ) -> Result<Invited, String> {
-        let template = match template {
-            Some(id) => match self.core.template(id).cloned() {
-                Some(template) => Some(template),
-                None => return Err(self.core.l.t("template_missing")),
-            },
-            None => None,
-        };
-        let name = name
-            .map(|name| name.trim().trim_start_matches('@').to_owned())
-            .filter(|name| !name.is_empty())
-            .or_else(|| {
-                let home = self.core.channels[channel].id.clone();
-                template
-                    .as_ref()
-                    .map(|template| self.free_name(&template.name, &home))
-            });
-        let invited = self.try_invite_new_agent(channel, None, name)?;
-        if let Some(template) = template {
-            self.apply_template(invited.index, &template);
-            self.save_agent(invited.index);
-        }
-        Ok(invited)
-    }
-
-    /// 人の操作でエージェントを作った結果を知らせます（作れなければ理由、共有のフォルダなら注意）。
-    fn notify_invited(&mut self, result: Result<Invited, String>) -> Option<usize> {
-        match result {
-            Ok(invited) => {
-                if invited.shared {
-                    self.notify_warning(self.core.l.t("worktree_not_repo"));
-                }
-                Some(invited.index)
-            }
-            Err(reason) => {
-                self.notify_error(reason);
-                None
-            }
-        }
     }
 
     /// エージェントの今の設定（名前・人格・アイコン・接続とモデル・ツール）を、新しいテンプレとして残します。
@@ -4624,140 +4251,6 @@ impl TanacodeApp {
         self.command(Command::DeleteTemplate { id: id.to_owned() })
     }
 
-    /// セッションを完了として閉じます。閉じると、属するチャンネルから抜けます（過去の投稿は残ります）。
-    /// 動いているセッションと、チャンネルマスターは閉じません。データは消さずに残します。
-    fn archive_agent(&mut self, index: usize) {
-        let key = self.core.agents[index].key.clone();
-        if self.core.agents[index].busy {
-            self.notify_error(self.core.l.t("archive_busy"));
-            return;
-        }
-        if self
-            .core
-            .channels
-            .iter()
-            .any(|channel| channel.master == key)
-        {
-            self.notify_error(self.core.l.t("archive_master"));
-            return;
-        }
-        self.core.agents[index].archived = true;
-        self.core.agents[index].early_judged.clear();
-        // `/名前` のスキルの確認を待っていた依頼は始めない（戻したときに、思わぬときに始まらないように）。
-        self.drop_waiting_skills(index);
-        // プラグインのコマンドの確認も捨てて知らせる（戻したときに、思わぬフォルダで動かさない）。
-        self.drop_plugin_commands(index);
-        // MCP のログイン・キーを待つ印を消す（アーカイブしたエージェントは起こさない）。
-        self.core.agents[index].mcp_waits = crate::mcp_tools::McpWaits::default();
-        // 立ち上げたままの CLI を閉じる（元に戻したら、次の依頼で `--resume` で起こし直す）。
-        crate::provider::close_live(
-            &self.core.agents[index].live,
-            crate::provider::CloseCause::Archived,
-        );
-        // MCP のサーバーも止める（元に戻したら、次の依頼でまたつなぐ）。
-        self.core.agents[index].stop_mcp();
-        // Remote Control のセッションにも付け直さない（戻したら、新しいセッションへつなぐ）。
-        self.forget_remote_session(index);
-        // その作業フォルダの言語サーバーを止める（同じ作業フォルダを使うほかのエージェントがいれば残す）。
-        self.release_language_servers(index);
-        // 利用枠からの再開は取り消す（何日もあとに戻したときに、すぐ送られないように）。
-        // エージェントが自分で入れた起こしは、前からの動きのまま残す（裏のコマンドの知らせも同じく残し、戻したら届く）。
-        self.core.cancel_agent_resumes(index);
-        // monitor は止める（Claude Code でもセッションが終わると止まる。止まったことでは起こさない）。まだ届けていない
-        // 行の知らせは予約に残し、戻したら届ける。プラグインの monitor は、戻したあとの次の依頼で始め直す。裏のコマンドは
-        // 前からの動きのまま動かし続け、終わった知らせは戻したときに届く。
-        self.core.background.stop_monitors(&key);
-        // アップデートのあとに続ける予約も外す（送られないまま残ると、受け箱を止め続ける）。
-        let key = self.core.agents[index].key.clone();
-        self.core.drop_update_resume(&key);
-        // 途中で止まった作業を「続ける」予約と、その帯も外す（何日もあとに戻したときに、すぐ送られないように）。
-        for message in self.core.scheduled.list(Some(&key)) {
-            if message.by == By::Resume {
-                self.core.scheduled.remove(&message.id);
-            }
-        }
-        self.core.agents[index].resume_offer = false;
-        // マスターだった受付に待っている確認があれば、すぐ人に出し直す。
-        self.core.agents[index]
-            .desk
-            .fail_all(crate::master_ask::Fallback::MasterArchived);
-        self.core.agents[index].updated_at = store::now_secs();
-        self.save_agent(index);
-        self.core.archived_agents.insert(
-            key.clone(),
-            ArchivedAgent {
-                name: self.core.agents[index].name.clone(),
-                channel: self.core.agents[index].channel.clone(),
-                icon: self.core.agents[index].icon.as_ref().map(Avatar::id),
-                left_at: self.core.agents[index].updated_at,
-                departed: false,
-                folders: (
-                    self.core.agents[index].workspace.clone(),
-                    self.core.agents[index].added_folders.clone(),
-                ),
-            },
-        );
-        for channel in 0..self.core.channels.len() {
-            if self.core.channels[channel].members.contains(&key) {
-                self.core.channels[channel]
-                    .members
-                    .retain(|member| member != &key);
-                self.save_channel(channel);
-            }
-        }
-        if self.view() == View::Agent(index) {
-            let home = &self.core.agents[index].channel;
-            let channel = self
-                .core
-                .channels
-                .iter()
-                .position(|channel| &channel.id == home)
-                .unwrap_or_default();
-            self.select_channel(channel);
-        }
-    }
-
-    /// 作業フォルダ `workspace` を、エージェント `except` のほかに、アーカイブしていないエージェントが使っているか。
-    /// 自分のフォルダが無いエージェント（前の版でフォルダなしで作った物）は、次の依頼でチャンネルの作業フォルダを
-    /// 受け継ぐので、そのフォルダを使う物として数えます。
-    fn workspace_shared(&self, workspace: &Path, except: Option<usize>) -> bool {
-        self.core.agents.iter().enumerate().any(|(index, agent)| {
-            Some(index) != except
-                && !agent.archived
-                && match &agent.workspace {
-                    Some(folder) => folder == workspace,
-                    None => self.core.agent_channel_folder(index).as_deref() == Some(workspace),
-                }
-        })
-    }
-
-    /// エージェント `index` の作業フォルダの言語サーバーを、裏で止めます（アーカイブしたとき。同じ作業フォルダを
-    /// 使うほかのエージェントがいれば止めない）。
-    fn release_language_servers(&self, index: usize) {
-        let Some(workspace) = self.core.agents[index].workspace.clone() else {
-            return;
-        };
-        self.release_workspace_servers(&workspace, Some(index));
-    }
-
-    /// 作業フォルダ `workspace` の言語サーバーを、エージェント `except` のほかに使う人がいなければ裏で止めます
-    /// （アーカイブしたとき・作業フォルダを付け替えて前のフォルダを手放したとき）。
-    fn release_workspace_servers(&self, workspace: &Path, except: Option<usize>) {
-        if self.workspace_shared(workspace, except) {
-            return;
-        }
-        let workspace = workspace.to_path_buf();
-        // 一覧からはすぐ外し（このあと頼まれても、止めている物は起こさない）、止めるのは裏で。
-        let retired = self.core.lsp.retire_workspace(&workspace);
-        if retired.is_empty() {
-            return;
-        }
-        let manager = self.core.lsp.clone();
-        self.core.rt.spawn(async move {
-            manager.stop_servers(retired).await;
-        });
-    }
-
     /// 人の操作でエージェントをアーカイブし、「元に戻す」付きのトーストを出します（確認は出さない）。
     /// 「チャンネルから外す」も同じ操作で、トーストの文だけを変えます。
     fn archive_agent_with_undo(&mut self, index: usize, cause: ArchiveCause) {
@@ -4806,7 +4299,7 @@ impl TanacodeApp {
                 }
             };
             // worktree はアーカイブでは消さない（戻せる操作にしておく）。片付けられる場所を 1 行で知らせる。
-            let text = if self.archived_worktree(&key).is_some() {
+            let text = if self.core.archived_worktree(&key).is_some() {
                 format!("{text}\n{}", self.core.l.t("archived_worktree_kept"))
             } else {
                 text
@@ -4873,7 +4366,7 @@ impl TanacodeApp {
         };
         let worktrees = agents
             .iter()
-            .filter(|(_, key, _)| self.archived_worktree(key).is_some())
+            .filter(|(_, key, _)| self.core.archived_worktree(key).is_some())
             .map(|(_, key, _)| key.clone())
             .collect();
         Archived {
@@ -4892,90 +4385,14 @@ impl TanacodeApp {
             .count()
     }
 
-    /// アーカイブしたエージェント（キー）の、片付けられる worktree。専用の worktree（ブランチがある）で、フォルダが
-    /// まだあるときだけ。読み込んでいないエージェントは保存したものから読む。
-    fn archived_worktree(&self, key: &str) -> Option<PathBuf> {
-        let (workspace, branch) = match self.core.agent_index(key) {
-            Some(index) => (
-                self.core.agents[index].workspace.clone(),
-                self.core.agents[index].branch.clone(),
-            ),
-            None => {
-                let stored = self.core.db.as_ref()?.agent(key).ok().flatten()?;
-                (stored.workspace, stored.branch)
-            }
-        };
-        branch?;
-        workspace.filter(|path| worktree::removable(path))
-    }
-
-    /// アーカイブしたエージェントの worktree の片付けを、裏で始めます（確認は出さない: 失われる作業は控えに残し、
-    /// 手元にしか無いコミットのあるブランチは残し、submodule の中に失われる物があれば断るので、何も失わない）。
-    /// 画面を止めないよう待たず、終わったら `finish_worktree_cleanups` が受け取る。
-    /// 片付けを始めたら真を返します（片付ける物が無い・用意している・もう片付けているときは偽）。
-    /// `in_use` があれば（古いアーカイブを消す前の片付け）、worktree を消す直前に、ほかのものが使っていないかを
-    /// 確かめ直し、使っていれば片付けずに残します（`CleanupOutcome::InUse`）。
-    fn cleanup_worktree(&mut self, key: &str, in_use: Option<InUseCheck>) -> bool {
-        let Some(path) = self.archived_worktree(key) else {
-            return false;
-        };
-        // node_modules を用意している間は片付けない（作っている最中のフォルダを消さない）。終わってから片付けられる。
-        if self.core.preparing_worktrees.contains(key) {
-            self.notify_warning(self.core.l.t("worktree_cleanup_preparing"));
-            return false;
-        }
-        if !self.cleaning_worktrees.insert(key.to_owned()) {
-            return false;
-        }
-        let tx = self.worktree_cleanups.0.clone();
-        let ctx = self.ctx.clone();
-        let key = key.to_owned();
-        // 消す worktree で動いている言語サーバーは、消す前に止める（同じフォルダを使うエージェントがいれば残す）。
-        let servers = (!self.workspace_shared(&path, None))
-            .then(|| self.core.lsp.clone())
-            .filter(|manager| manager.serves(&path));
-        self.core.rt.spawn(async move {
-            if let Some(check) = in_use {
-                let path = path.clone();
-                // データベースを読むのは、実行器を塞がないよう別の糸で。開けない・読めないときは使っている側に倒す。
-                let used = tokio::task::spawn_blocking(move || {
-                    Db::open(&check.db_path).map_or(true, |db| {
-                        db.workspace_in_use(&path, &check.deleting, check.channel.as_deref())
-                    })
-                })
-                .await
-                .unwrap_or(true);
-                if used {
-                    let _ = tx.send((key, CleanupOutcome::InUse));
-                    ctx.request_repaint();
-                    return;
-                }
-            }
-            if let Some(manager) = servers {
-                manager.shutdown_workspace(&path).await;
-            }
-            let result = worktree::remove(&path).await;
-            let _ = tx.send((key, CleanupOutcome::Ran(result)));
-            ctx.request_repaint();
-        });
-        true
-    }
-
-    /// 裏で片付けた worktree の結果を受け取ります。片付けたら、エージェントの作業フォルダとブランチを外し
-    /// （戻すときは、作業するフォルダを選び直す）、何を残したかをトーストで知らせる。断ったときは、わけを知らせる。
-    fn finish_worktree_cleanups(&mut self) {
-        while let Ok((key, result)) = self.worktree_cleanups.1.try_recv() {
-            self.worktree_cleanup_done(&key, result);
-        }
-    }
-
     /// アプリを閉じる前に、裏で片付けている worktree を待ちます（上限 `CLEANUP_EXIT_WAIT`）。途中で終わると、半端に消えた
     /// フォルダが残り、エージェントの作業フォルダとブランチも外れないため。片付けた結果は保存する。
     /// 古いアーカイブとして裏で消している最中のチャンネルも待ちます（片付けが終わって消し始めたものも含む）。
     fn wait_worktree_cleanups(&mut self) {
         let deadline = std::time::Instant::now() + CLEANUP_EXIT_WAIT;
-        while self.background_cleaning() && std::time::Instant::now() < deadline {
+        while self.core.background_cleaning() && std::time::Instant::now() < deadline {
             match self
+                .core
                 .worktree_cleanups
                 .1
                 .recv_timeout(Duration::from_millis(50))
@@ -4988,11 +4405,6 @@ impl TanacodeApp {
         }
     }
 
-    /// 裏で worktree を片付けているか、古いアーカイブのチャンネルを消している最中か（閉じるときに待つ）。
-    fn background_cleaning(&self) -> bool {
-        !self.cleaning_worktrees.is_empty() || !self.core.deleting.is_empty()
-    }
-
     /// 閉じる要求で片付けを待っている間に、片付けが終わるか締め切りが来たら、もう一度閉じに行きます。
     fn close_after_cleanup(&mut self, ctx: &egui::Context, now: f64) {
         let Some(deadline) = self.quit_after_cleanup else {
@@ -5003,433 +4415,12 @@ impl TanacodeApp {
         }
         // 閉じるのを待っている間も、裏で消したチャンネルの結果を受け取る（受け取らないと待ちが終わらない）。
         self.finish_archive_deletes();
-        if !self.background_cleaning() || now >= deadline {
+        if !self.core.background_cleaning() || now >= deadline {
             self.quit_after_cleanup_sent = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
-    }
-
-    /// 片付けの結果を 1 つ反映します。
-    fn worktree_cleanup_done(&mut self, key: &str, outcome: CleanupOutcome) {
-        self.cleaning_worktrees.remove(key);
-        self.phone_tools.cleanup_failures.remove(key);
-        let result = match outcome {
-            CleanupOutcome::Ran(result) => result,
-            CleanupOutcome::InUse => {
-                // 片付けずに残した。消す待ちは「片付いた」として決め直す（決め直しでは、使われている worktree は
-                // 片付けるものに入らないので、そのまま消せる）。
-                self.prune_worktree_done(key, true);
-                return;
-            }
-        };
-        let cleaned = result.is_ok();
-        match result {
-            Ok(removal) => self.worktree_cleaned(key, &removal),
-            Err(worktree::RemoveError::Locked(reason)) => {
-                let reason = if reason.is_empty() {
-                    self.core.l.t("worktree_cleanup_locked")
-                } else {
-                    self.core
-                        .l
-                        .t("worktree_cleanup_locked_reason")
-                        .replace("{reason}", &reason)
-                };
-                (self.phone_tools.cleanup_failures).insert(key.to_owned(), reason.clone());
-                self.notify_warning(reason);
-            }
-            Err(worktree::RemoveError::SubmoduleChanges(paths)) => {
-                let reason = self
-                    .core
-                    .l
-                    .t("worktree_cleanup_submodules")
-                    .replace("{paths}", &paths.join(", "));
-                (self.phone_tools.cleanup_failures).insert(key.to_owned(), reason.clone());
-                self.notify_warning(reason);
-            }
-            Err(error @ worktree::RemoveError::Failed(_)) => {
-                let reason = self.core.l.t("worktree_cleanup_failed");
-                (self.phone_tools.cleanup_failures).insert(key.to_owned(), reason);
-                self.notify_failure("worktree_cleanup_failed", error);
-            }
-        }
-        // 古いアーカイブを消す前の片付けなら、そのチャンネルの待ちを減らす（すべて片付いたら消す）。
-        self.prune_worktree_done(key, cleaned);
-        // 開いているアーカイブの一覧を読み直す（片付けた行のボタンを消す）。
-        if let Some((kind, _)) = self.archive_window.take() {
-            let list = self.archived(&kind);
-            self.archive_window = Some((kind, list));
-        }
-    }
-
-    /// 古いアーカイブを片付ける頃なら片付けます（起動して `FIRST_DELAY_SECS` のあと、そのあとは `INTERVAL_SECS` ごと）。
-    fn prune_archives_when_due(&mut self, now: f64) {
-        match self.core.prune_due(now) {
-            PruneDue::No => {}
-            // 前に消し始めて途中で止まったものは、最初の片付けを待たずにすぐ消し切る。
-            PruneDue::Resume => self.resume_started_deletions(),
-            PruneDue::Prune => self.prune_archives(store::now_secs()),
-        }
-    }
-
-    /// 古いアーカイブを消すかを決める材料のうち、画面側が持っている物。片付けや削除を始めると変わるので、判定のたびに
-    /// 作り直します（使い回さない）。
-    fn agent_facts(&self) -> AgentFacts {
-        AgentFacts {
-            loaded: self
-                .core
-                .agents
-                .iter()
-                .map(|agent| (agent.key.clone(), agent.busy || agent.waits_for_human()))
-                .collect(),
-            preparing: self
-                .core
-                .preparing_worktrees
-                .union(&self.cleaning_worktrees)
-                .cloned()
-                .collect(),
-        }
-    }
-
-    /// 設定の画面に出す、消すものの見通し（`Core::refresh_preview`）。
-    fn prune_preview(&mut self, now: f64) -> crate::archive_retention::Preview {
-        if self.core.preview_is_old(now) {
-            let agents = self.agent_facts();
-            self.core.refresh_preview(now, agents);
-        }
-        self.core.prune_preview.shown.clone()
-    }
-
-    /// 設定の日数より前に最後に動いた、アーカイブしたチャンネルを丸ごと消します（`now` は今の時刻・秒）。
-    /// メンバーに worktree が残っていれば先に片付け（`cleanup_worktree`。何も失わない）、すべて片付いたら消す。
-    /// 作業中・確認待ち・予約のあるもの・画面に読み込んだままのものは消さない。消した数と残した数はトーストで知らせる。
-    fn prune_archives(&mut self, now: u64) {
-        use crate::archive_retention::Decision;
-        if self.core.archive_retention().days().is_none() {
-            return;
-        }
-        for candidate in self.core.prune_candidates(self.agent_facts()) {
-            let target = (candidate.kind, candidate.id.clone());
-            match self.core.prune_decision(&candidate, now) {
-                // 消す頃だが残すものは、設定の画面にわけごとの数を出す（6 時間ごとに知らせ直さない）。
-                Decision::Keep | Decision::Hold(_) => {}
-                Decision::Delete => self.start_delete(candidate.kind, &candidate.id, now),
-                Decision::CleanupThenDelete(worktrees) => {
-                    // 片付けは裏で始まるので、その間にほかのものがこの worktree を使い始めるかもしれない。
-                    // worktree を消す直前に確かめ直し、使われていれば片付けずに残す（候補を作るときと同じ扱い）。
-                    let deleting: Vec<String> = candidate
-                        .members
-                        .iter()
-                        .map(|member| member.key.clone())
-                        .collect();
-                    let channel = (candidate.kind == crate::archive_retention::Kind::Channel)
-                        .then(|| candidate.id.clone());
-                    let db_path = self.core.db.as_ref().and_then(|db| db.file_path());
-                    let mut wait = PruneWait {
-                        now,
-                        ..PruneWait::default()
-                    };
-                    for (key, _) in worktrees {
-                        let check = db_path.clone().map(|db_path| InUseCheck {
-                            db_path,
-                            deleting: deleting.clone(),
-                            channel: channel.clone(),
-                        });
-                        if self.cleanup_worktree(&key, check) {
-                            wait.pending.insert(key);
-                        } else {
-                            wait.failed = true;
-                        }
-                    }
-                    self.core.wait_for_worktrees(target, wait);
-                }
-            }
-        }
-        self.report_prune_round();
-    }
-
-    /// 古いアーカイブを消す前の worktree の片付けが 1 つ終わったら、そのチャンネルの待ちを減らします。
-    /// すべて終わって、どれも片付いていれば、その時の設定と様子で決め直し（待つ間に設定を変えた・戻してアーカイブし直した
-    /// なら消さない）、消すと決まったときだけ消します。片付かないものがあれば消さずに残します（次の回にまた試す）。
-    fn prune_worktree_done(&mut self, key: &str, cleaned: bool) {
-        match self.core.worktree_done(key, cleaned) {
-            WorktreesDone::Waiting => return,
-            WorktreesDone::Failed => {}
-            WorktreesDone::Cleaned { kind, id, now } => {
-                let agents = self.agent_facts();
-                if self.core.still_deletes(kind, &id, now, agents) {
-                    self.start_delete(kind, &id, now);
-                }
-            }
-        }
-        self.report_prune_round();
-    }
-
-    /// アーカイブしたチャンネル（丸ごと）かエージェント（名前と顔は名簿に残す）を消すのを、裏の糸で始めます
-    /// （会話の行の CASCADE とファイルの削除で画面を止めない）。データベースのファイルが無い（メモリの上の）ときは、
-    /// その場で消します。結果は `archive_deleted` が受け取る。
-    /// `now` は消すと決めたときの時刻（秒）で、糸が自分の番で決め直すときにも使う。
-    fn start_delete(&mut self, kind: crate::archive_retention::Kind, id: &str, now: u64) {
-        self.queue_delete(kind, id, now, false);
-    }
-
-    /// 前に消し始めて途中で止まったもの（消し始めの印があるもの）を、最初の片付けを待たずに続けて消し切ります
-    /// （起動して最初に描くとき）。もう戻せないので、設定や様子で決め直しません。
-    fn resume_started_deletions(&mut self) {
-        for (kind, id) in self.core.started_deletions() {
-            if !self.core.deleting.contains(&(kind, id.clone())) {
-                self.queue_delete(kind, &id, store::now_secs(), true);
-            }
-        }
-        self.report_prune_round();
-    }
-
-    /// 消す依頼を、消すスレッドに送ります（`Core::queue_delete`。`resume` は、消し始めの記録がある続き）。
-    fn queue_delete(
-        &mut self,
-        kind: crate::archive_retention::Kind,
-        id: &str,
-        now: u64,
-        resume: bool,
-    ) {
-        let agents = self.agent_facts();
-        if let Some((kind, id, members, result)) =
-            self.core.queue_delete(kind, id, now, resume, agents)
-        {
-            self.archive_deleted(kind, id, members, result);
-        }
-    }
-
-    /// 裏で消したチャンネルの結果を受け取ります。消している最中は、糸が決め直すのに使う設定と様子を渡し直します。
-    fn finish_archive_deletes(&mut self) {
-        while let Some((kind, id, members, result)) = self.core.take_deleted() {
-            self.archive_deleted(kind, id, members, result);
-        }
-        if !self.core.deleting.is_empty() {
-            self.core.share_prune_gate(self.agent_facts());
-        }
-    }
-
-    /// アーカイブを消した結果を数えます。消す前に戻されていれば（`Gone`）数えません。
-    /// チャンネルなら、メンバーと名簿の名前を外します。エージェントなら、名前と顔を名簿の形（`departed`）に変えて残し、
-    /// チャンネルに残る投稿の書き手を出せるようにします。
-    fn archive_deleted(
-        &mut self,
-        kind: crate::archive_retention::Kind,
-        id: String,
-        members: Vec<String>,
-        result: Result<crate::archive_retention::Outcome, String>,
-    ) {
-        use crate::archive_retention::Kind;
-        let deleted = self.on_core(|core| core.archive_deleted(kind, &id, result));
-        if deleted {
-            match kind {
-                Kind::Channel => {
-                    for key in &members {
-                        self.core.archived_agents.remove(key);
-                    }
-                    // 前に消したメンバーの名簿も、チャンネルと一緒に消えた。
-                    self.core
-                        .archived_agents
-                        .retain(|_, agent| !(agent.departed && agent.channel == id));
-                    // そのチャンネルとその中のスレッドの下書き（文・画像・チップ）も消す。
-                    for key in self.drafts.forget_channel(&id) {
-                        self.clear_attachments(&key);
-                    }
-                    self.save_drafts();
-                }
-                Kind::Agent => {
-                    if let Some(agent) = self.core.archived_agents.get_mut(&id) {
-                        agent.departed = true;
-                        agent.left_at = store::now_secs();
-                    }
-                    // 裏のコマンドも止める（もう誰にも見えない。知らせの予約はデータベースと一緒に消えた）。
-                    self.core.background.stop_agent(&id);
-                    // アーカイブで閉じているはずだが、残っていれば閉じる。
-                    for agent in self.core.agents.iter().filter(|agent| agent.key == id) {
-                        crate::provider::close_live(
-                            &agent.live,
-                            crate::provider::CloseCause::Deleted,
-                        );
-                        agent.mcp.stop_all();
-                    }
-                }
-            }
-        }
-        // 投稿の検索が覚えているアーカイブしたチャンネルも読み直す。
-        self.post_search.forget_archived();
-        self.report_prune_round();
-    }
-
-    /// 待っている片付けと削除が無くなったら、消した数と残した数をわけごとに知らせ、数え直します（黙って消さない）。
-    fn report_prune_round(&mut self) {
-        let Some(round) = self.core.finish_prune_round() else {
-            return;
-        };
-        let l = self.core.l.clone();
-        let count = |key: &str, count: usize| l.t(key).replace("{count}", &count.to_string());
-        if round.deleted > 0 {
-            self.toasts.success(count("archive_pruned", round.deleted));
-        }
-        // 積んだあとに決め直して取りやめたもの（失ったものは無いので、ふつうの知らせ）。
-        if round.withdrawn > 0 {
-            self.toasts
-                .info(count("archive_prune_withdrawn", round.withdrawn));
-        }
-        for (key, number) in [
-            ("archive_prune_kept", round.worktree_failed),
-            ("archive_prune_delete_failed", round.delete_failed),
-            ("archive_prune_file_failed", round.file_failed),
-        ] {
-            if number > 0 {
-                self.notify_warning(count(key, number));
-            }
-        }
-        // 投稿の検索が覚えているアーカイブしたチャンネルも読み直す。
-        self.post_search.forget_archived();
-        // 開いているアーカイブの一覧を読み直す（消した行を外す）。
-        if let Some((kind, _)) = self.archive_window.take() {
-            let list = self.archived(&kind);
-            self.archive_window = Some((kind, list));
-        }
-    }
-
-    /// 片付けた worktree のエージェントの作業フォルダとブランチを外して保存し、何を残したかを知らせます。
-    fn worktree_cleaned(&mut self, key: &str, removal: &worktree::Removal) {
-        // その worktree の投稿のリンクを、チャンネルのフォルダの物に替える。
-        self.post_files.get_mut().refresh();
-        let name = match self.core.agent_index(key) {
-            Some(index) => {
-                self.core.agents[index].workspace = None;
-                self.core.agents[index].branch = None;
-                self.save_agent(index);
-                self.core.agents[index].name.clone()
-            }
-            None => {
-                let stored = self
-                    .core
-                    .db
-                    .as_ref()
-                    .and_then(|db| db.agent(key).ok().flatten());
-                match stored {
-                    Some(mut stored) => {
-                        stored.workspace = None;
-                        stored.branch = None;
-                        if let Some(db) = self.core.db.as_mut()
-                            && let Err(error) = db.save_agent(&stored)
-                        {
-                            self.notify_failure("save_failed", error);
-                        }
-                        stored.name
-                    }
-                    None => String::new(),
-                }
-            }
-        };
-        self.toasts
-            .success(cleanup_text(removal, &name, &self.core.l));
-    }
-
-    /// worktree を片付けている間は戻せないことの知らせ（だれか・終わってから戻せばよいことを添える。失う物は無い）。
-    /// チャンネルを戻すときも、片付けている最中のメンバーごとにこの知らせを出し、そのメンバーはアーカイブのまま残す。
-    fn cleaning_restore_text(&self, key: &str) -> String {
-        let name = match self.core.agent_index(key) {
-            Some(index) => self.core.agents[index].name.clone(),
-            None => self
-                .core
-                .db
-                .as_ref()
-                .and_then(|db| db.agent(key).ok().flatten())
-                .map(|stored| stored.name)
-                .unwrap_or_default(),
-        };
-        self.core
-            .l
-            .t("worktree_cleaning_restore")
-            .replace("{name}", &name)
-    }
-
-    /// アーカイブしたエージェントを、属するチャンネルに戻します。チャンネルが開いていなければ戻しません。
-    /// 閉じている間も名前は取ってありますが、万一ほかに使われていれば、番号を付けた名前にします。
-    fn restore_agent(&mut self, key: &str) -> bool {
-        // worktree を片付けている間は戻さない（消している最中のフォルダで動き出し、終わったときに作業フォルダを外してしまう）。
-        if self.cleaning_worktrees.contains(key) {
-            self.notify_warning(self.cleaning_restore_text(key));
-            return false;
-        }
-        // 古いアーカイブとして裏で消している最中も戻さない（戻す保存が消したあとに届くと、行だけが作り直されるため）。
-        if self
-            .core
-            .delete_in_progress(crate::archive_retention::Kind::Agent, key)
-        {
-            self.notify_warning(self.core.l.t("archive_restore_deleting"));
-            return false;
-        }
-        let index = match self.core.agent_index(key) {
-            Some(index) => index,
-            None => {
-                let Some(stored) = self
-                    .core
-                    .db
-                    .as_ref()
-                    .and_then(|db| db.agent(key).ok().flatten())
-                else {
-                    return false;
-                };
-                let mut agent = Agent::from_stored(self.core.next_agent_id, stored, &self.core.l);
-                if let Some(read) = self
-                    .core
-                    .db
-                    .as_ref()
-                    .and_then(|db| db.agent_conversation(key).ok())
-                {
-                    agent.item_times = read.times;
-                }
-                if let Some(mut undelivered) =
-                    self.core.db.as_ref().and_then(|db| db.undelivered().ok())
-                {
-                    agent.undelivered = undelivered.remove(key).unwrap_or_default();
-                }
-                if let Some(sessions) = self
-                    .core
-                    .db
-                    .as_ref()
-                    .and_then(|db| db.remote_sessions().ok())
-                {
-                    agent
-                        .live
-                        .restore_remote_session(sessions.get(key).cloned());
-                }
-                self.core.next_agent_id += 1;
-                self.core.agents.push(agent);
-                self.core.agents.len() - 1
-            }
-        };
-        let home = self.core.agents[index].channel.clone();
-        let Some(channel) = self.core.channels.iter().position(|open| open.id == home) else {
-            return false;
-        };
-        self.core.archived_agents.remove(key);
-        let name = self.core.agents[index].name.clone();
-        if !channel::valid_name(&name) || self.name_taken(&name, &home, Some(index)) {
-            self.core.agents[index].name = self.free_name(&name, &home);
-        }
-        self.core.agents[index].archived = false;
-        self.core.agents[index].updated_at = store::now_secs();
-        if !self.core.channels[channel]
-            .members
-            .iter()
-            .any(|member| member == key)
-        {
-            self.core.channels[channel].members.push(key.to_owned());
-        }
-        self.save_channel(channel);
-        // まだ何も頼んでいないエージェントでも、閉じた印を消すために書き直す。
-        self.save_agent(index);
-        // アーカイブ中に「送る」のまま残った予約を、戻したのですぐ見回り直す（予約は毎秒は見回らない）。
-        self.core.rewake_held_news(index);
-        true
     }
 
     /// アーカイブしたチャンネルを一覧に戻します。開いているチャンネルと名前が重なれば、番号を付けます。
@@ -5446,130 +4437,11 @@ impl TanacodeApp {
         }
     }
 
-    /// `restore_channel` の中身。断ったわけを返し、知らせは呼ぶ側が出します（元に戻すから呼ぶときに知らせを重ねない）。
-    fn try_restore_channel(&mut self, id: &str) -> Result<(), RestoreRefusal> {
-        // 古いアーカイブとして裏で消している最中は戻さない（戻す保存が消したあとに届くと、チャンネルの行だけが
-        // 作り直され、会話・メンバー・メモの無い形で戻ってしまう）。worktree を片付けている間と同じく、待つよう知らせる。
-        if self
-            .core
-            .delete_in_progress(crate::archive_retention::Kind::Channel, id)
-        {
-            return Err(RestoreRefusal::Deleting);
-        }
-        self.core.archived_channel_count = None;
-        // 古いアーカイブを消す設定の、数と名前も数え直す。
-        self.core.prune_preview.forget();
-        // 投稿の検索が覚えているアーカイブしたチャンネルも読み直す。
-        self.post_search.forget_archived();
-        let Some(mut channel) = self
-            .core
-            .db
-            .as_ref()
-            .and_then(|db| db.channel(id).ok().flatten())
-            .filter(|channel| channel.archived)
-        else {
-            return Err(RestoreRefusal::Unavailable);
-        };
-        if self.core.channels.iter().any(|open| open.id == channel.id) {
-            return Err(RestoreRefusal::Unavailable);
-        }
-        let base = channel.name.clone();
-        channel.name = (1..)
-            .map(|n| {
-                if n == 1 {
-                    base.clone()
-                } else {
-                    format!("{base}-{n}")
-                }
-            })
-            .find(|name| !self.core.channels.iter().any(|open| &open.name == name))
-            .unwrap_or_default();
-        channel.archived = false;
-        channel.updated_at = store::now_secs();
-        let members = std::mem::take(&mut channel.members);
-        let master = channel.master.clone();
-        channel.archive = self.core.post_archive.clone();
-        // 戻すときも、全部を読んだまま、裏の糸で要約を作ってから窓を縮める（起動時と同じ）。
-        if self.core.post_archive.is_open() {
-            self.core.shrink_wanted.insert(channel.id.clone());
-        }
-        self.core.channels.push(channel);
-        let index = self.core.channels.len() - 1;
-        for member in members {
-            self.restore_agent(&member);
-        }
-        // チャンネルマスターを戻せなければ、作り直す。
-        if !self.core.channels[index].members.contains(&master) {
-            let workspace = self.core.channels[index]
-                .workspace
-                .clone()
-                .or_else(|| settings_workspace(&self.core.settings));
-            let agent = self.add_agent(workspace, id);
-            let key = self.core.agents[agent].key.clone();
-            self.core.channels[index].master = key.clone();
-            self.core.channels[index].members.insert(0, key);
-            self.save_agent(agent);
-        } else {
-            // 戻した順に並んだメンバーの頭に、チャンネルマスターを置く。
-            let members = &mut self.core.channels[index].members;
-            members.retain(|member| member != &master);
-            members.insert(0, master);
-        }
-        self.close_past_plans(index);
-        self.save_channel(index);
-        Ok(())
-    }
-
     /// チャンネルを完了として閉じ、そのエージェントも一緒にアーカイブします。
     /// エージェントのだれかが動いている間は閉じません。
     fn archive_channel(&mut self, index: usize) {
-        self.core.archived_channel_count = None;
-        // 古いアーカイブを消す設定の、数と名前も数え直す。
-        self.core.prune_preview.forget();
-        // 投稿の検索が覚えているアーカイブしたチャンネルも読み直す。
-        self.post_search.forget_archived();
-        let members: Vec<usize> = self.core.channels[index]
-            .members
-            .iter()
-            .filter_map(|key| self.core.agent_index(key))
-            .collect();
-        if members.iter().any(|&member| self.core.agents[member].busy) {
-            self.notify_error(self.core.l.t("archive_busy"));
+        if !self.on_core(|core| core.archive_channel(index)) {
             return;
-        }
-        // メンバーの並びは、戻すときのために残す。
-        self.core.channels[index].archived = true;
-        self.core.channels[index].updated_at = store::now_secs();
-        self.save_channel(index);
-        for &member in &members {
-            let agent = &mut self.core.agents[member];
-            agent.archived = true;
-            agent.early_judged.clear();
-            agent.mcp_waits = crate::mcp_tools::McpWaits::default();
-            // MCP のサーバーも止める（アーカイブしたエージェントのサーバーを動かし続けない）。
-            agent.stop_mcp();
-            // マスターの受付に待っている確認があれば、すぐ人に出し直す。
-            agent
-                .desk
-                .fail_all(crate::master_ask::Fallback::MasterArchived);
-            agent.updated_at = store::now_secs();
-            self.core.archived_agents.insert(
-                agent.key.clone(),
-                ArchivedAgent {
-                    name: agent.name.clone(),
-                    channel: agent.channel.clone(),
-                    icon: agent.icon.as_ref().map(Avatar::id),
-                    left_at: agent.updated_at,
-                    departed: false,
-                    folders: (agent.workspace.clone(), agent.added_folders.clone()),
-                },
-            );
-            self.save_agent(member);
-        }
-        // メンバーの作業フォルダの言語サーバーを止める（1 対 1 のアーカイブと同じ。全員にアーカイブの印を付けてから
-        // 見るので、ほかのチャンネルで同じフォルダを使う人がいるときだけ残る）。
-        for &member in &members {
-            self.release_language_servers(member);
         }
         if matches!(self.view(), View::Agent(current) if self.core.agents[current].archived) {
             self.set_view(View::Channel(index));
@@ -6376,21 +5248,6 @@ impl TanacodeApp {
             self.forget_translation(&before);
         }
         Ok(Some(edited))
-    }
-
-    /// チャンネルの、前の版のプランモードの答えを待っていた計画のカードを閉じた記録にし（`Card::close_past_plan`）、
-    /// 閉じたら保存します。カードを出したエージェントには、次の依頼に 1 回だけ、プランモードが無くなったことを添えます。
-    fn close_past_plans(&mut self, index: usize) {
-        let note = self.core.l.t("plan_mode_removed");
-        let closed = close_past_plans(
-            &mut self.core.channels[index].posts,
-            store::now_secs(),
-            &note,
-            &mut self.core.plan_mode_notes,
-        );
-        if closed {
-            self.save_channel(index);
-        }
     }
 
     /// チャンネル `channel` の投稿 `id` を範囲に入れます（`Core::want_post`）。読めない・依頼できないときは、知らせて `Err`
@@ -7704,18 +6561,6 @@ impl TanacodeApp {
         self.scroll_to_root = false;
     }
 
-    /// セッションをチャンネルに招きます。
-    fn invite(&mut self, channel: usize, agent: usize) {
-        let key = self.core.agents[agent].key.clone();
-        if self.core.agents[agent].archived || self.core.channels[channel].members.contains(&key) {
-            return;
-        }
-        self.core.channels[channel].members.push(key);
-        self.save_channel(channel);
-        // 参加したセッションは、何も頼んでいなくても残す。
-        self.save_agent(agent);
-    }
-
     /// 新しいエージェントを作って、チャンネルに招きます。作業フォルダはチャンネルマスターから引き継ぎます。
     /// チャンネルマスターの作業フォルダが git のリポジトリなら、いつもエージェント専用の worktree とブランチを作り、
     /// そこを作業フォルダにします（ほかのエージェントと同じ作業ツリーを同時に変えないため）。
@@ -7726,192 +6571,7 @@ impl TanacodeApp {
     #[cfg(test)]
     fn invite_new_agent(&mut self, channel: usize, persona: Option<Persona>, name: Option<String>) {
         let result = self.try_invite_new_agent(channel, persona, name);
-        self.notify_invited(result);
-    }
-
-    /// `invite_new_agent` の中身。知らせは出さず、作れなかった理由を返します（エージェントの道具からも使う）。
-    fn try_invite_new_agent(
-        &mut self,
-        channel: usize,
-        persona: Option<Persona>,
-        name: Option<String>,
-    ) -> Result<Invited, String> {
-        let name = match name.map(|name| name.trim().trim_start_matches('@').to_owned()) {
-            Some(name) if !name.is_empty() => {
-                let home = self.core.channels[channel].id.clone();
-                self.check_name(&name, &home, None)?;
-                Some(name)
-            }
-            _ => None,
-        };
-        let Some(workspace) = self.core.channel_workspace(&self.core.channels[channel]) else {
-            return Err(self.core.l.t("channel_folder_choose"));
-        };
-        let workspace = Some(workspace);
-        let home = self.core.channels[channel].id.clone();
-        let name = match (name, &persona) {
-            (Some(name), _) => name,
-            (None, Some(persona)) => self.free_name(&persona.agent_name_base(), &home),
-            (None, None) => self.next_agent_name(&home),
-        };
-        let key = store::new_id();
-        let repo = workspace
-            .as_deref()
-            .and_then(|folder| self.core.rt.block_on(worktree::repo_root(folder)));
-        let mut shared = false;
-        let (workspace, branch) = match (workspace, repo) {
-            (Some(folder), Some(_)) => {
-                // 名前を変えたりアーカイブしたりしても重ならないよう、ID の頭を添える。
-                let worktree_name = format!("{name}-{}", &key[..6]);
-                match self
-                    .core
-                    .rt
-                    .block_on(worktree::create(&folder, &worktree_name))
-                {
-                    Ok(created) => {
-                        // node_modules を元のフォルダから用意する（裏で。終わるまで、このエージェントには指示を送らない）。
-                        self.start_prepare(&key, created.root.clone(), created.path.clone());
-                        (Some(created.path), Some(created.branch))
-                    }
-                    Err(error) => {
-                        return Err(format!("{}: {error}", self.core.l.t("worktree_failed")));
-                    }
-                }
-            }
-            (folder, _) => {
-                shared = folder.is_some();
-                (folder, None)
-            }
-        };
-        let index = self.add_agent(workspace, &home);
-        let agent = &mut self.core.agents[index];
-        agent.key = key;
-        agent.name = name;
-        agent.branch = branch;
-        if let Some(persona) = persona {
-            agent.persona = Some(persona.name);
-            agent.persona_prompt = persona.prompt;
-        }
-        self.invite(channel, index);
-        Ok(Invited { index, shared })
-    }
-
-    /// エージェントの worktree に node_modules を裏で用意し始めます（tanacode と同じく、終わるまで、そのエージェントには
-    /// 指示を送らない）。画面を止めないよう待たず、終わったら `finish_worktree_prepares` が受け取る。
-    fn start_prepare(&mut self, key: &str, root: PathBuf, path: PathBuf) {
-        if !self.core.preparing_worktrees.insert(key.to_owned()) {
-            return;
-        }
-        self.preparing_notes
-            .insert(key.to_owned(), Preparing::Copying);
-        let tx = self.worktree_prepares.0.clone();
-        let ctx = self.ctx.clone();
-        let key = key.to_owned();
-        self.core.rt.spawn(async move {
-            let installing = |dir: &str, command: &'static str| {
-                let _ = tx.send((
-                    key.clone(),
-                    PrepareEvent::Installing(dir.to_owned(), command),
-                ));
-                ctx.request_repaint();
-            };
-            let prepared = crate::node_modules::prepare(&root, &path, installing).await;
-            let _ = tx.send((key, PrepareEvent::Done(prepared)));
-            ctx.request_repaint();
-        });
-    }
-
-    /// 前に用意の途中で止まった worktree（印が残っている）を、起動してから一度だけ探して、用意し直します
-    /// （半端な node_modules は `node_modules::prepare` が作り直す）。
-    fn resume_interrupted_prepares(&mut self) {
-        if std::mem::replace(&mut self.checked_interrupted_prepares, true) {
-            return;
-        }
-        // worktree のフォルダから元のフォルダ（最上位）までの段の数（`{最上位}/.tanacode/worktrees/{名前}`）。
-        let up = Path::new(worktree::WORKTREES_DIR).components().count() + 1;
-        let found: Vec<(String, PathBuf, PathBuf)> = self
-            .core
-            .agents
-            .iter()
-            .filter(|agent| !agent.archived && agent.branch.is_some())
-            .filter_map(|agent| {
-                let path = agent.workspace.clone()?;
-                let in_store = path
-                    .parent()
-                    .is_some_and(|parent| parent.ends_with(worktree::WORKTREES_DIR));
-                if !in_store || !crate::node_modules::interrupted(&path) {
-                    return None;
-                }
-                let root = path.ancestors().nth(up)?.to_path_buf();
-                Some((agent.key.clone(), root, path))
-            })
-            .collect();
-        for (key, root, path) in found {
-            self.start_prepare(&key, root, path);
-        }
-    }
-
-    /// 裏で用意した結果を受け取り、そのエージェントに取っておいた指示を始められるようにし、何をしたかを知らせます
-    /// （うまくいかなかったことがあれば注意として）。
-    fn finish_worktree_prepares(&mut self) {
-        while let Ok((key, event)) = self.worktree_prepares.1.try_recv() {
-            let prepared = match event {
-                // install は時間がかかるので、流している間は一覧のエージェントの行に様子を残す（tanacode の runInstall にならう）。
-                PrepareEvent::Installing(dir, command) => {
-                    self.preparing_notes
-                        .insert(key, Preparing::Installing(dir, command));
-                    continue;
-                }
-                PrepareEvent::Done(prepared) => prepared,
-            };
-            self.core.preparing_worktrees.remove(&key);
-            self.preparing_notes.remove(&key);
-            self.core.resume_inbox = true;
-            // 用意を待って始められなかった予約を、すぐ見回り直す（予約は毎秒は見回らない）。
-            if let Some(index) = self.core.agent_index(&key) {
-                self.core.rewake_held_news(index);
-            }
-            let name = self
-                .core
-                .agent_index(&key)
-                .map(|index| self.core.agents[index].name.clone())
-                .unwrap_or_default();
-            if let Some(text) = prepared_text(&prepared, &name, &self.core.l) {
-                if prepared.has_trouble() {
-                    self.notify_warning(text);
-                } else {
-                    self.toasts.success(text);
-                }
-            }
-        }
-    }
-
-    /// チャンネル（ID）の中で、`base` が空いていればそのまま、使われていれば `base-2`、`base-3`、… のうち
-    /// 空いている名前。
-    fn free_name(&self, base: &str, channel: &str) -> String {
-        (1..)
-            .map(|n| {
-                if n == 1 {
-                    base.to_owned()
-                } else {
-                    format!("{base}-{n}")
-                }
-            })
-            .find(|name| channel::valid_name(name) && !self.name_taken(name, channel, None))
-            .unwrap_or_else(|| self.next_agent_name(channel))
-    }
-
-    /// セッションの名前を変えます。使えない名前や、ほかのセッションと重なる名前なら変えずに理由を出します。
-    fn rename_agent(&mut self, index: usize, name: &str) -> bool {
-        let name = name.trim().trim_start_matches('@');
-        let home = self.core.agents[index].channel.clone();
-        if let Err(reason) = self.check_name(name, &home, Some(index)) {
-            self.notify_error(reason);
-            return false;
-        }
-        self.core.agents[index].name = name.to_owned();
-        self.save_agent(index);
-        true
+        self.on_core(|core| core.notify_invited(result));
     }
 
     /// 人として、中央のチャンネル（`thread` なら開いているスレッド）に、入力欄の文と添えた画像を投稿します。
@@ -9266,57 +7926,6 @@ impl TanacodeApp {
         (tokens, self.core.compact_config(index).window)
     }
 
-    /// 人が手でエージェントをオンラインにします。依頼を待たずに CLI を起こし、続いている会話があれば `--resume` で
-    /// 続きに付けます（依頼のときと同じ中身で起こすので、次の依頼でそのまま使い回せる）。作業中・もう起きている・
-    /// 立ち上げたままにできない接続では何もしません。始められないときは、理由の文言のキーを返します。
-    fn go_online(&mut self, index: usize) -> Result<(), &'static str> {
-        let agent = &self.core.agents[index];
-        if agent.busy || agent.archived || agent.live.is_open() || !self.supports_live(index) {
-            return Ok(());
-        }
-        let (workspace, connection, model) = self.core.launch_connection(index)?;
-        // 起こしている途中の印は、押したときにここで付ける（すぐあとの依頼やメンションが、起き終わるのを待つように）。
-        // もう起こしている途中なら、2 度目に押しても何もしない。
-        let Some(ticket) = self.core.agents[index].live.begin_warming() else {
-            return Ok(());
-        };
-        let own_worktree = self.core.own_worktree(index);
-        let shown = self.shown_now();
-        let (env, model) = self.core.launch_env(
-            index,
-            workspace,
-            (&connection, model),
-            own_worktree,
-            "",
-            &shown,
-        );
-        let agent = &mut self.core.agents[index];
-        agent.last_active = store::now_secs();
-        // 手でオンラインにしたら、開いたときの MCP のつなぎも、また動く。
-        agent.went_offline = false;
-        let history_len = agent.history.len();
-        let provider_session = agent.provider_session.clone();
-        let tx = agent.tx.clone();
-        let ctx = self.ctx.clone();
-        self.core.rt.spawn(async move {
-            let result = runtime::warm_up(
-                env,
-                connection,
-                model,
-                history_len,
-                provider_session,
-                ticket,
-            )
-            .await;
-            if let Err(error) = result {
-                let _ = tx.send(UiEvent::WarmUpFailed(format!("{error:#}")));
-            }
-            // 起きたら（起こせなかったら）一覧の印を描き直す。
-            ctx.request_repaint();
-        });
-        Ok(())
-    }
-
     /// エージェントの人格の定義で決まる、使ってよいツール（定義が無ければ、すべて）。
     fn persona_tools(&self, index: usize) -> persona::ToolPolicy {
         let agent = &self.core.agents[index];
@@ -9368,61 +7977,6 @@ impl TanacodeApp {
         allowed
     }
 
-    /// 開いたエージェントの MCP のサーバーを、依頼を待たずにつなぎます（Claude Code と同じく、開いたら最初からつなぐ。
-    /// 入力欄の `/` の候補に prompts が出る）。作業フォルダ・接続が決まっていない・作業中・アーカイブ済み・この作業フォルダで
-    /// もうつないだ物には何もしません。起動の確認は、依頼の前のつなぎと同じく出します（`runtime::connect_mcp`）。
-    fn connect_mcp_on_open(&mut self, index: usize) {
-        let agent = &self.core.agents[index];
-        if agent.busy || agent.archived || agent.workspace.is_none() {
-            return;
-        }
-        if agent.mcp_opened.is_some() && agent.mcp_opened == agent.workspace {
-            return;
-        }
-        // オフラインのまま画面に出しているときは、つながない（CLI と同じ扱い。オンラインに戻ったら、つなぐ）。
-        if !self.mcp_online(index) {
-            return;
-        }
-        self.start_mcp_connect(index);
-    }
-
-    /// MCP のサーバーをつないでおいてよい（オンラインの）エージェントか。エージェントの状態で見ます（手でも自動でも、
-    /// オフラインにされていないこと）。CLI のプロセスが起きているかでは見ない（起動し直した直後や新しい
-    /// エージェントでも、開けば `/` の候補に prompts が出る）。
-    fn mcp_online(&self, index: usize) -> bool {
-        !self.core.agents[index].went_offline
-    }
-
-    /// MCP のサーバーを、依頼を待たずに裏でつなぎます。終わったら `UiEvent::McpConnected` を送ります（つながるのを
-    /// 待っていた `/mcp__…` を送り直す）。つなぎ始めたら `true`（作業フォルダか接続が決まっていなければ `false`）。
-    fn start_mcp_connect(&mut self, index: usize) -> bool {
-        let Ok((workspace, connection, model)) = self.core.launch_connection(index) else {
-            return false;
-        };
-        self.core.agents[index].mcp_opened = Some(workspace.clone());
-        let own_worktree = self.core.own_worktree(index);
-        let shown = self.shown_now();
-        let (env, model) = self.core.launch_env(
-            index,
-            workspace,
-            (&connection, model),
-            own_worktree,
-            "",
-            &shown,
-        );
-        let label = runtime::agent_label(connection.kind, &model);
-        let tx = self.core.agents[index].tx.clone();
-        let ctx = self.ctx.clone();
-        self.core.agents[index].mcp_connecting = true;
-        self.core.rt.spawn(async move {
-            runtime::connect_mcp(env, label).await;
-            let _ = tx.send(UiEvent::McpConnected);
-            // つないだら、`/` の候補を描き直す。
-            ctx.request_repaint();
-        });
-        true
-    }
-
     /// MCP のつなぎが終わった。つながるのを待っていた `/mcp__…` があり、入力欄がそのままなら、送り直します（今度は
     /// つないだサーバーの prompts で引数を当てる。無い・必須が足りないときは、送る前に知らせて入力欄に残す）。
     fn mcp_connected(&mut self, index: usize, now: f64) {
@@ -9457,16 +8011,6 @@ impl TanacodeApp {
             self.send(now);
             self.agent_view_mut(index).prompt_connect_tried = None;
         }
-    }
-
-    /// 人が手でエージェントをオフラインにします（CLI を閉じる）。次のメンションや依頼で起こして続きから答えます。
-    fn go_offline(&mut self, index: usize) {
-        crate::provider::close_live(
-            &self.core.agents[index].live,
-            crate::provider::CloseCause::Manual,
-        );
-        // MCP のサーバーも止める（CLI と同じく、次の依頼でまたつなぐ）。
-        self.core.agents[index].stop_mcp();
     }
 
     /// 入力欄の中断（ボタン・Esc）。止めた作業のあとに次が始まった直後（`CLICK_SHIELD_SECS`）の中断は、前の作業へ続けて押した
@@ -9514,7 +8058,7 @@ impl TanacodeApp {
     pub(crate) fn handle_events(&mut self, now: f64) {
         // 受け箱を始める前に、前に用意の途中で止まった worktree を用意中に入れる（半端な node_modules で動き出さない。
         // tanacode と同じ順）。
-        self.resume_interrupted_prepares();
+        self.core.resume_interrupted_prepares();
         self.core.drop_closed_elicitations();
         self.sync_status(now);
         // 手が空いたエージェントに、引き取りを待っているスマホ・claude.ai からの依頼があれば、答えの配達・受け箱より先に
@@ -10145,15 +8689,8 @@ impl TanacodeApp {
         let agent = &self.core.agents[index];
         agent.activity(
             self.core.background.running_count(&agent.key),
-            self.supports_live(index),
+            self.core.supports_live(index),
         )
-    }
-
-    /// エージェントの接続が、CLI を立ち上げたままにできる（オンライン・オフラインのある）接続か。
-    fn supports_live(&self, index: usize) -> bool {
-        self.core
-            .agent_connection(index)
-            .is_some_and(|(profile, _)| crate::provider::supports_live(profile.kind))
     }
 
     /// 1 列目: 新規チャンネルのボタンと、チャンネルの一覧と、エージェント（セッション）の一覧。
@@ -10512,6 +9049,7 @@ impl TanacodeApp {
                         // 動かない言葉（長く続くので描き直しを増やさない）。
                         // worktree を用意している間は、その様子を行に残す（終わるまで指示を待たせているため）。
                         let preparing = self
+                            .core
                             .preparing_notes
                             .get(&agent.key)
                             .map(|preparing| preparing.text(&self.core.l));
@@ -10597,7 +9135,7 @@ impl TanacodeApp {
                                 action = Some(ListAction::SaveTemplate(agent_index));
                             }
                             // マスターでないメンバーだけ、マスターにする行を出す（作業中なら押せない行）。
-                            if let Some(check) = self.master_swap_check(index, agent_index) {
+                            if let Some(check) = self.core.master_swap_check(index, agent_index) {
                                 let row = MenuRow::new(Icon::Crown, &make_master);
                                 let note = match check {
                                     Ok(()) => None,
@@ -11616,7 +10154,7 @@ impl TanacodeApp {
         let online = busy || agent.live.is_open();
         // 押せないときは、わけをツールチップ（ボタンの名前）に書く。
         let connecting = agent.live.transition() == Some(crate::provider::Transition::Warming);
-        let live_toggle = self.supports_live(current).then(|| {
+        let live_toggle = self.core.supports_live(current).then(|| {
             let key = if connecting {
                 "agent_connecting"
             } else if busy {
@@ -11777,7 +10315,7 @@ impl TanacodeApp {
         self.renaming = renaming.filter(|_| !cancel_rename);
         if toggle_live {
             if online {
-                self.go_offline(current);
+                self.core.go_offline(current);
             } else if let Err(key) = self.go_online(current) {
                 self.notify_error(self.core.l.t(key));
             }
@@ -16683,7 +15221,7 @@ impl TanacodeApp {
         if self.editor.unsaved_count() > 0 && !self.quit_anyway {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.quit_dialog = true;
-        } else if self.background_cleaning() && self.quit_after_cleanup.is_none() {
+        } else if self.core.background_cleaning() && self.quit_after_cleanup.is_none() {
             // 裏で worktree を片付けている間は、閉じるのを止めて待つ（上限 `CLEANUP_EXIT_WAIT`）。待つことを画面に出す。
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.quit_after_cleanup = Some(now + CLEANUP_EXIT_WAIT.as_secs_f64());
@@ -19518,41 +18056,14 @@ impl TanacodeApp {
     }
 
     fn try_remove_connection(&mut self, id: &str) -> Result<(), String> {
-        let Some(position) = self
-            .core
-            .settings
-            .connections
-            .iter()
-            .position(|profile| profile.id == id)
-        else {
+        let Some((was_default, written)) = self.core.remove_connection(id) else {
             return Ok(());
         };
-        let profile = self.core.settings.connections.remove(position);
-        provider::server_settings_changed(Some(&profile), &self.core.settings.connections);
-        if profile.kind.accepts_key() {
-            let _ = provider::remove_key(id);
-        }
+        let written = self.settle(written);
         self.models_by_connection.remove(id);
         self.models_known.remove(id);
-        if self.core.settings.provider.as_deref() == Some(id) {
-            self.core.settings.provider = self
-                .core
-                .settings
-                .connections
-                .first()
-                .map(|profile| profile.id.clone());
-            self.core.model.clear();
+        if was_default {
             self.refresh_models();
-        }
-        let mut written = Ok(());
-        for index in 0..self.core.agents.len() {
-            if self.core.agents[index]
-                .connection
-                .as_ref()
-                .is_some_and(|(connection, _)| connection == id)
-            {
-                written = later_failure(written, self.try_set_agent_connection(index, None));
-            }
         }
         if self
             .connection_form
@@ -21534,7 +20045,8 @@ impl TanacodeApp {
             // テンプレはほかのテンプレと、チャンネルのエージェントは同じチャンネルのメンバーと重ならないこと。
             let taken = match agent {
                 Some(index) => {
-                    self.name_taken(&input, &self.core.agents[index].channel, Some(index))
+                    self.core
+                        .name_taken(&input, &self.core.agents[index].channel, Some(index))
                 }
                 None => self.template_name_taken(&template.id, &input),
             };
@@ -22253,7 +20765,7 @@ impl TanacodeApp {
                 // ツールチップに理由を書く。
                 let swap = |key: &str| {
                     let agent = self.core.agent_index(key)?;
-                    let check = self.master_swap_check(index, agent)?;
+                    let check = self.core.master_swap_check(index, agent)?;
                     let tip = match check {
                         Ok(()) => swap_text.clone(),
                         Err(block) => self.core.l.t(block.note_key()),
@@ -22882,7 +21394,7 @@ impl TanacodeApp {
             .clone()
             .unwrap_or_else(|| found.title.clone());
         let skipped = imported.skipped;
-        let index = self.add_agent(Some(imported.cwd.clone()), channel);
+        let index = self.core.add_agent(Some(imported.cwd.clone()), channel);
         let agent = &mut self.core.agents[index];
         agent.key = store::new_id();
         agent.title = Some(title.clone());
@@ -23746,7 +22258,7 @@ impl TanacodeApp {
         section_title(ui, self.core.l.t("archive_retention"));
         // 数と名前は、片付けと同じ判定（`decide`）から出す。
         let now = ui.input(|input| input.time);
-        let preview = self.prune_preview(now);
+        let preview = self.core.archive_preview(now);
         let items = Retention::ALL
             .iter()
             .map(|&retention| {
@@ -24920,7 +23432,7 @@ impl TanacodeApp {
         let cleanup = self.core.l.t("worktree_cleanup");
         let cleanup_tip = self.core.l.t("worktree_cleanup_tip");
         // 裏で片付けている行は、終わるまでボタンを出さない（2 度押させない）。
-        let cleaning = self.cleaning_worktrees.clone();
+        let cleaning = self.core.cleaning_worktrees.clone();
         let cleaning_label = self.core.l.t("worktree_cleaning");
         // node_modules を用意している行は、終わるまで片付けのボタンを出さず「用意しています」と出す（作っている最中を消さない）。
         let preparing = self.core.preparing_worktrees.clone();
@@ -25035,7 +23547,7 @@ impl TanacodeApp {
         let open = !response.close;
         let mut list = list;
         if let Some(key) = cleanup_worktree {
-            self.cleanup_worktree(&key, None);
+            self.cleanup_worktree(&key);
             list = self.archived(&kind);
         }
         if let Some(id) = restore_channel
@@ -25320,12 +23832,6 @@ fn failure_line(text: &str, detail: &str) -> String {
     format!("{text}: {detail}")
 }
 
-/// 続けて行った 2 つの保存の結果をまとめます。両方失敗したら、後の失敗を残します。
-fn later_failure(first: Result<(), String>, second: Result<(), String>) -> Result<(), String> {
-    second.and(first)
-}
-
-/// 設定に残した作業フォルダ（まだあるものだけ）。
 /// テンプレの名前にする、エージェントの名前のもと。番号の付いた名前（`reviewer-2`）なら番号を外します。
 fn template_base_name(name: &str) -> String {
     match name.rsplit_once('-') {
@@ -25338,10 +23844,6 @@ fn template_base_name(name: &str) -> String {
         }
         _ => name.to_owned(),
     }
-}
-
-fn settings_workspace(settings: &Settings) -> Option<PathBuf> {
-    settings.workspace.clone().filter(|path| path.is_dir())
 }
 
 /// エフォートの説明の文言のキー（接続の種類ごと。どこに何を送るかと、モデルで段階が違うこと）。
@@ -27777,117 +26279,6 @@ fn remote_question_id(pending: &PendingQuestion) -> String {
     remote_card_id(this_run(), pending.number, &content)
 }
 
-/// install の終わり方の短い説明（失敗の知らせに添える）。
-fn install_end_text(end: crate::node_modules::InstallEnd, l: &L10n) -> String {
-    use crate::node_modules::InstallEnd;
-    match end {
-        InstallEnd::Exited(code) => l
-            .t("worktree_install_exit")
-            .replace("{code}", &code.to_string()),
-        InstallEnd::TimedOut => l.t("worktree_install_timed_out").replace(
-            "{minutes}",
-            &(crate::node_modules::INSTALL_TIMEOUT.as_secs() / 60).to_string(),
-        ),
-        InstallEnd::NotStarted => l.t("worktree_install_not_started"),
-        InstallEnd::NotMarked => l.t("worktree_install_not_marked"),
-    }
-}
-
-/// worktree に node_modules を用意したことの知らせ（何も写さず install もしなかったら `None`）。
-fn prepared_text(prepared: &crate::node_modules::Prepared, name: &str, l: &L10n) -> Option<String> {
-    let separator = l.t("list_separator");
-    let place = |dir: &str| {
-        if dir.is_empty() {
-            "node_modules".to_owned()
-        } else {
-            format!("{dir}/node_modules")
-        }
-    };
-    let at = |dir: &str| {
-        if dir.is_empty() {
-            l.t("worktree_top_dir")
-        } else {
-            dir.to_owned()
-        }
-    };
-    let mut parts = Vec::new();
-    if !prepared.cloned.is_empty() {
-        let paths: Vec<String> = prepared.cloned.iter().map(|dir| place(dir)).collect();
-        parts.push(
-            l.t("worktree_prepared_cloned")
-                .replace("{paths}", &paths.join(&separator)),
-        );
-    }
-    let not_copied = prepared.not_copied();
-    if !not_copied.is_empty() {
-        let paths: Vec<String> = not_copied.iter().map(|dir| place(dir)).collect();
-        parts.push(
-            l.t("worktree_prepared_not_copied")
-                .replace("{paths}", &paths.join(&separator)),
-        );
-    }
-    let (ok, failed): (Vec<_>, Vec<_>) = prepared.installs.iter().partition(|install| install.ok());
-    if !ok.is_empty() {
-        let commands: Vec<String> = ok
-            .iter()
-            .map(|install| {
-                l.t("worktree_command_at")
-                    .replace("{command}", install.command)
-                    .replace("{dir}", &at(&install.dir))
-            })
-            .collect();
-        parts.push(
-            l.t("worktree_prepared_installed")
-                .replace("{commands}", &commands.join(&separator)),
-        );
-    }
-    if !failed.is_empty() {
-        let commands: Vec<String> = failed
-            .iter()
-            .map(|install| {
-                l.t("worktree_command_failed_at")
-                    .replace("{command}", install.command)
-                    .replace("{dir}", &at(&install.dir))
-                    .replace("{code}", &install_end_text(install.end, l))
-            })
-            .collect();
-        parts.push(
-            l.t("worktree_prepared_install_failed")
-                .replace("{commands}", &commands.join(&separator)),
-        );
-    }
-    if parts.is_empty() {
-        return None;
-    }
-    parts.insert(0, l.t("worktree_prepared").replace("{name}", name));
-    Some(parts.join("\n"))
-}
-
-/// worktree を片付けたことの知らせ。何を残したか（未コミットの変更の控え・手元にしか無いコミットのあるブランチ）を添える。
-fn cleanup_text(removal: &worktree::Removal, name: &str, l: &L10n) -> String {
-    let mut parts = vec![l.t("worktree_cleaned").replace("{name}", name)];
-    if let Some(backup) = &removal.backup {
-        parts.push(l.t("worktree_cleaned_backup").replace("{ref}", backup));
-    }
-    for branch in &removal.branches {
-        match branch {
-            worktree::BranchFate::Kept(branch, count) => parts.push(
-                l.t("worktree_cleaned_kept_branch")
-                    .replace("{branch}", branch)
-                    .replace("{count}", &count.to_string()),
-            ),
-            worktree::BranchFate::InUse(branch) => {
-                parts.push(
-                    l.t("worktree_cleaned_in_use_branch")
-                        .replace("{branch}", branch),
-                );
-            }
-            worktree::BranchFate::Deleted(_) => {}
-        }
-    }
-    parts.join("\n")
-}
-
 /// 追加フォルダのメニューで選んだこと。
 enum FolderAction {
     Add,
@@ -28410,27 +26801,6 @@ fn same_folder(a: Option<&std::path::Path>, b: Option<&std::path::Path>) -> bool
     }
 }
 
-/// 投稿の、前の版の答えを待っていた計画のカードを閉じます（`at` は閉じた時刻、`note` は閉じたわけの文）。閉じたカードを
-/// 出したエージェントを `notes` に足し、1 枚でも閉じたら真（保存し直す）。
-fn close_past_plans(
-    posts: &mut crate::channel_counts::Posts,
-    at: u64,
-    note: &str,
-    notes: &mut HashSet<String>,
-) -> bool {
-    // 閉じたカードがあるときだけ、投稿の並びの版を進める（起動のたびに全部のチャンネルを書き直さない）。
-    posts.update_each(|post| {
-        let Some(card) = post.card.as_mut() else {
-            return false;
-        };
-        let closed = card.close_past_plan(at, note);
-        if closed {
-            notes.insert(card.agent.clone());
-        }
-        closed
-    })
-}
-
 /// メンバーの窓のマスターの行の下に並べる、チャンネルの設定の 1 つの文言。
 struct MasterToggleText {
     /// 何の設定かを表す印（実行許可は Lock、反応は Chat）。
@@ -28518,33 +26888,6 @@ enum MemberPick {
     Remove(String),
     /// 王冠を押した（このエージェント（`Agent::key`）をチャンネルマスターにする）。
     MakeMaster(String),
-}
-
-/// チャンネルマスターを今は交代できない理由。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MasterSwapBlock {
-    /// 前のマスターか新しいマスターが作業中（走っている作業に、前の役目の指示とツールが残る）。
-    Busy,
-    /// 新しいマスターの worktree を用意している途中（終わるまで指示を待たせている）。
-    Preparing,
-}
-
-impl MasterSwapBlock {
-    /// 押せない理由の文言のキー（ツールチップと注意の知らせ）。
-    fn note_key(self) -> &'static str {
-        match self {
-            Self::Busy => "master_swap_busy",
-            Self::Preparing => "master_swap_preparing",
-        }
-    }
-
-    /// 右クリックのメニューの行の右に出す、短い押せない理由のキー。
-    fn menu_note_key(self) -> &'static str {
-        match self {
-            Self::Busy => "menu_note_busy",
-            Self::Preparing => "menu_note_preparing",
-        }
-    }
 }
 
 /// 一覧の終わりに置く、アーカイブを開く控えめな行（Archive・題 `TEXT_SECONDARY`・右に枠だけの数の印）。
@@ -30066,6 +28409,24 @@ fn localized_text(l: &L10n, reason: &dyn crate::mcp_auth::Localized) -> String {
 /// テストがコアの処理を直接呼ぶための、今の画面の様子を添えて知らせまで行う関数。
 #[cfg(test)]
 impl TanacodeApp {
+    fn prune_archives(&mut self, now: u64) {
+        self.on_core(|core| core.prune_archives(now));
+    }
+
+    fn prune_worktree_done(&mut self, key: &str, cleaned: bool) {
+        self.on_core(|core| core.prune_worktree_done(key, cleaned));
+    }
+
+    fn archive_deleted(
+        &mut self,
+        kind: crate::archive_retention::Kind,
+        id: String,
+        members: Vec<String>,
+        result: Result<crate::archive_retention::Outcome, String>,
+    ) {
+        self.on_core(|core| core.archive_deleted(kind, id, members, result));
+    }
+
     fn start_now(&mut self, index: usize, delivery: Delivery, now: f64) {
         let shown = self.shown_at(now);
         self.on_core(|core| core.start_now(index, delivery, &shown));
@@ -30226,15 +28587,16 @@ mod tests {
     use crate::core::gate_allows_delete;
     use crate::core::utc_parts;
     use crate::core::{
-        MAX_BUNDLE_CHARS, MAX_BUNDLED_POSTS, MAX_QUOTE_CHARS, PLACE_THREAD_CHARS,
-        PLAN_MODE_REMOVED_NOTE, PREVIEWS_MADE, READ_RETRY_FIRST, READ_RETRY_MAX,
-        RELEASE_CONVERSATION_AFTER, SetupBlock, UNMENTIONED_NOTE, UNMENTIONED_SEPARATOR,
-        post_in_history, read_retry_wait, with_plan_mode_note,
+        InUseCheck, MAX_BUNDLE_CHARS, MAX_BUNDLED_POSTS, MAX_QUOTE_CHARS, PLACE_THREAD_CHARS,
+        PLAN_MODE_REMOVED_NOTE, PREVIEWS_MADE, PrepareEvent, Preparing, PruneWait,
+        READ_RETRY_FIRST, READ_RETRY_MAX, RELEASE_CONVERSATION_AFTER, SetupBlock, UNMENTIONED_NOTE,
+        UNMENTIONED_SEPARATOR, post_in_history, read_retry_wait, with_plan_mode_note,
     };
     use crate::judge::TaskSource;
     use crate::part::Cited;
     use crate::remote_app::SendOutcome;
     use crate::runtime::{Message, ProviderSession};
+    use crate::worktree;
     use egui_kittest::{
         Harness,
         kittest::{NodeT, Queryable},
@@ -32726,7 +31088,7 @@ mod tests {
     fn オフラインのエージェントは裏のコマンドの知らせでオンラインに戻して起こす() {
         let dir = workspace();
         let mut app = background_app(dir.path());
-        app.go_offline(0);
+        app.core.go_offline(0);
         assert!(app.core.agents[0].went_offline);
         finish_background(&app, 0, "npm run build");
         tick_now(&mut app, 1.0);
@@ -33096,7 +31458,8 @@ mod tests {
         assert!(!app.core.agents[0].busy);
         assert_eq!(app.core.scheduled.sending().len(), 1);
         // 用意ができた知らせを受けると、同じ秒でも見回り直す。
-        app.worktree_prepares
+        app.core
+            .worktree_prepares
             .0
             .send((
                 key.clone(),
@@ -33358,7 +31721,7 @@ mod tests {
         assert!(shown(&harness));
         // エージェントを替えると、そのエージェントのメモで読み直す（メモが無ければ出さない）。戻すと、また出す。
         let channel = harness.state().core.agents[0].channel.clone();
-        let other = harness.state_mut().add_agent(None, &channel);
+        let other = harness.state_mut().core.add_agent(None, &channel);
         harness.state_mut().select_agent(other);
         harness.run_steps(2);
         assert!(!shown(&harness));
@@ -39326,7 +37689,7 @@ mod tests {
         // 手でオフラインにした。
         connect_review_prompt(&mut app);
         assert_eq!(app.agent().mcp.running_count(), 1);
-        app.go_offline(0);
+        app.core.go_offline(0);
         assert_eq!(app.agent().mcp.running_count(), 0);
         // アーカイブした（マスターはアーカイブできないので、チャンネルに招いたエージェント）。
         let dir = workspace();
@@ -39424,7 +37787,7 @@ mod tests {
         app.set_agent_connection(0, Some(("claude".to_owned(), "opus".to_owned())));
         app.select_agent(0);
         assert!(
-            app.supports_live(0),
+            app.core.supports_live(0),
             "CLI を立ち上げたままにできる接続で確かめる"
         );
         // 起動し直した直後（CLI はまだ起きていない）でも、オフラインにされていなければ、開くとつなぐ。
@@ -39438,7 +37801,7 @@ mod tests {
         app.shown_view_mut().input = "/mcp__git".to_owned();
         assert!(app.command_suggestions().is_some());
         // 手でオフラインにすると、サーバーを止め、開いたときの印も戻す。候補からも消える。
-        app.go_offline(0);
+        app.core.go_offline(0);
         assert_eq!(app.agent().mcp.running_count(), 0);
         assert!(app.agent().mcp_opened.is_none());
         assert!(app.command_suggestions().is_none());
@@ -41175,7 +39538,7 @@ mod tests {
     #[test]
     fn 続けて行った保存の失敗は_後の失敗を残す() {
         let failed = |text: &str| Err(text.to_owned());
-        assert_eq!(later_failure(Ok(()), Ok(())), Ok(()));
+        assert_eq!(later_failure::<String>(Ok(()), Ok(())), Ok(()));
         assert_eq!(later_failure(failed("前"), Ok(())), failed("前"));
         assert_eq!(later_failure(Ok(()), failed("後")), failed("後"));
         assert_eq!(later_failure(failed("前"), failed("後")), failed("後"));
@@ -41825,20 +40188,20 @@ mod tests {
         app.core.agents[0].workspace = Some(folder.clone());
         app.core.agents[1].workspace = Some(folder.clone());
         // 1 をアーカイブしても、0 が同じ作業フォルダを使っているので止めない。
-        assert!(app.workspace_shared(&folder, Some(1)));
+        assert!(app.core.workspace_shared(&folder, Some(1)));
         // 0 もアーカイブ済みなら、使う物はいない（止める）。
         app.core.agents[0].archived = true;
-        assert!(!app.workspace_shared(&folder, Some(1)));
+        assert!(!app.core.workspace_shared(&folder, Some(1)));
         // worktree の片付け（誰も除かない）では、アーカイブしていない物だけを数える。
         app.core.agents[1].archived = true;
-        assert!(!app.workspace_shared(&folder, None));
+        assert!(!app.core.workspace_shared(&folder, None));
         // 自分のフォルダが無いエージェントは、チャンネルの作業フォルダを使う物として数える。
         app.core.agents[1].archived = false;
         app.core.agents[1].workspace = None;
         app.core.channels[0].workspace = Some(folder.clone());
-        assert!(app.workspace_shared(&folder, Some(0)));
+        assert!(app.core.workspace_shared(&folder, Some(0)));
         app.core.channels[0].workspace = Some(dir.path().join("elsewhere"));
-        assert!(!app.workspace_shared(&folder, Some(0)));
+        assert!(!app.core.workspace_shared(&folder, Some(0)));
     }
 
     #[test]
@@ -58962,7 +57325,8 @@ mod tests {
             for _ in crate::test_wait::tries() {
                 app.finish_worktree_prepares();
                 app.finish_worktree_cleanups();
-                if app.core.preparing_worktrees.is_empty() && app.cleaning_worktrees.is_empty() {
+                if app.core.preparing_worktrees.is_empty() && app.core.cleaning_worktrees.is_empty()
+                {
                     return;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
@@ -60540,7 +58904,7 @@ mod tests {
         let dir = workspace();
         let mut app = ollama_app(dir.path());
         let ctx = app.ctx.clone();
-        app.cleaning_worktrees.insert("agent".to_owned());
+        app.core.cleaning_worktrees.insert("agent".to_owned());
         app.on_close_requested(&ctx, 1.0);
         // 閉じるのを止めて、待つことを画面に出す。
         assert_eq!(
@@ -60572,8 +58936,8 @@ mod tests {
         app.archive_agent_with_undo(1, ArchiveCause::Archive);
         assert!(app.core.agents[1].archived);
         // 裏で片付けている最中とする。
-        app.cleaning_worktrees.insert(key.clone());
-        let refused = app.cleaning_restore_text(&key);
+        app.core.cleaning_worktrees.insert(key.clone());
+        let refused = app.core.cleaning_restore_text(&key);
         assert!(refused.contains(&app.core.agents[1].name));
         assert!(!app.restore_agent(&key));
         assert!(app.core.agents[1].archived);
@@ -60646,7 +59010,7 @@ mod tests {
         harness.run_steps(2);
         // 片付けは裏で動く（画面を止めない）。終わるまで描く。
         for _ in crate::test_wait::tries() {
-            if harness.state().cleaning_worktrees.is_empty() {
+            if harness.state().core.cleaning_worktrees.is_empty() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -60656,7 +59020,7 @@ mod tests {
         }
         let app = harness.state();
         assert!(
-            app.cleaning_worktrees.is_empty(),
+            app.core.cleaning_worktrees.is_empty(),
             "片付けが終わらない: {:?}",
             app.toasts.texts()
         );
@@ -60689,9 +59053,12 @@ mod tests {
         app.invite_new_agent(0, None, None);
         let key = app.core.agents[1].key.clone();
         app.core.preparing_worktrees.insert(key.clone());
-        app.preparing_notes.insert(key.clone(), Preparing::Copying);
+        app.core
+            .preparing_notes
+            .insert(key.clone(), Preparing::Copying);
         // install を流し始めたら、一覧の行の様子をその言葉に替える（トーストでなく、終わるまで残す）。
-        app.worktree_prepares
+        app.core
+            .worktree_prepares
             .0
             .send((
                 key.clone(),
@@ -60699,7 +59066,7 @@ mod tests {
             ))
             .unwrap();
         app.finish_worktree_prepares();
-        let installing = app.preparing_notes[&key].text(&app.core.l);
+        let installing = app.core.preparing_notes[&key].text(&app.core.l);
         assert!(installing.contains("npm install"), "{installing}");
         assert!(app.core.preparing_worktrees.contains(&key));
         // 用意している間は、アーカイブの一覧の片付けのボタンを出さず「用意しています」と出す。
@@ -60723,12 +59090,13 @@ mod tests {
         assert!(harness.query_by_label(&cleanup).is_none());
         // 終わったら様子は外す。
         let app = harness.state_mut();
-        app.worktree_prepares
+        app.core
+            .worktree_prepares
             .0
             .send((key.clone(), PrepareEvent::Done(Default::default())))
             .unwrap();
         app.finish_worktree_prepares();
-        assert!(app.preparing_notes.is_empty());
+        assert!(app.core.preparing_notes.is_empty());
     }
 
     #[test]
@@ -60744,7 +59112,9 @@ mod tests {
         ] {
             let app = harness.state_mut();
             app.core.preparing_worktrees.insert(key.clone());
-            app.preparing_notes.insert(key.clone(), preparing.clone());
+            app.core
+                .preparing_notes
+                .insert(key.clone(), preparing.clone());
             for (language, other) in [(true, false), (false, true)] {
                 harness.state_mut().core.l = L10n::load(language);
                 harness.run_steps(2);
@@ -60823,7 +59193,7 @@ mod tests {
             quotes: Vec::new(),
             reason: DeliveryReason::Mention,
         });
-        app.checked_interrupted_prepares = false;
+        app.core.checked_interrupted_prepares = false;
         app.core.resume_inbox = true;
         app.handle_events(0.0);
         // 受け箱の指示は始めず、用意中に入れる。
@@ -60858,7 +59228,8 @@ mod tests {
             cloned: vec![String::new()],
             ..Default::default()
         };
-        app.worktree_prepares
+        app.core
+            .worktree_prepares
             .0
             .send((key.clone(), PrepareEvent::Done(prepared)))
             .unwrap();
@@ -60906,14 +59277,14 @@ mod tests {
         let gitdir = path.join(text.trim().trim_start_matches("gitdir:").trim());
         std::fs::write(gitdir.join("tanacode-ex-preparing"), "").unwrap();
         assert!(crate::node_modules::interrupted(&path));
-        app.checked_interrupted_prepares = false;
-        app.resume_interrupted_prepares();
+        app.core.checked_interrupted_prepares = false;
+        app.core.resume_interrupted_prepares();
         assert!(app.core.preparing_worktrees.contains(&key));
         wait(&mut app);
         assert!(!crate::node_modules::interrupted(&path));
         // 2 度目は探さない。
         std::fs::write(gitdir.join("tanacode-ex-preparing"), "").unwrap();
-        app.resume_interrupted_prepares();
+        app.core.resume_interrupted_prepares();
         assert!(app.core.preparing_worktrees.is_empty());
     }
 
@@ -61007,13 +59378,13 @@ mod tests {
         let old_desk = app.core.agents[0].desk.clone();
         let mut waiting = old_desk.place_for_test("q1");
         // マスター自身には操作を出さない。
-        assert_eq!(app.master_swap_check(0, 0), None);
-        assert_eq!(app.master_swap_check(0, 1), Some(Ok(())));
+        assert_eq!(app.core.master_swap_check(0, 0), None);
+        assert_eq!(app.core.master_swap_check(0, 1), Some(Ok(())));
         // どちらかが作業中なら交代しない。
         for busy in [0, 1] {
             app.core.agents[busy].busy = true;
             assert_eq!(
-                app.master_swap_check(0, 1),
+                app.core.master_swap_check(0, 1),
                 Some(Err(MasterSwapBlock::Busy))
             );
             assert_eq!(app.swap_master(0, 1), Some(Err(MasterSwapBlock::Busy)));
@@ -61042,7 +59413,7 @@ mod tests {
         assert_eq!(waiting.try_recv(), Ok(Err(Fallback::MasterReplaced)));
         assert!(!old_desk.is_waiting("q1"));
         // 前のマスターに操作が出て、戻せる。前のマスターはふつうのメンバーなので、アーカイブもできる。
-        assert_eq!(app.master_swap_check(0, 0), Some(Ok(())));
+        assert_eq!(app.core.master_swap_check(0, 0), Some(Ok(())));
         assert!(app.swap_master(0, 0).is_some());
         assert_eq!(app.core.mastered_channel(0), Some(0));
         app.archive_agent(1);
@@ -66084,10 +64455,10 @@ mod tests {
     /// 設定の画面の見通しを、裏の数え直しが届くまで待って返します。
     fn settle_preview(app: &mut TanacodeApp, now: f64) -> crate::archive_retention::Preview {
         crate::test_wait::until("裏の数え直しが届く", || {
-            app.prune_preview(now);
+            app.core.archive_preview(now);
             app.core.prune_preview.loading.is_none()
         });
-        app.prune_preview(now)
+        app.core.archive_preview(now)
     }
 
     #[test]
@@ -66176,9 +64547,9 @@ mod tests {
         let (mut app, first, _) = archived_two_channels(dir.path(), data.path());
         app.core.settings.archive_retention = Some(Retention::Days30);
         app.prune_archives(store::now_secs() + 31 * DAY);
-        assert!(app.background_cleaning());
+        assert!(app.core.background_cleaning());
         app.wait_worktree_cleanups();
-        assert!(!app.background_cleaning());
+        assert!(!app.core.background_cleaning());
         assert!(!archived_ids(&app).contains(&first));
     }
 
@@ -66244,21 +64615,18 @@ mod tests {
         // 画面の糸から設定と様子をまだ受け取っていなければ消さない
         assert!(!gate_allows_delete(db, &gate, Kind::Channel, &first, now));
         // 30 日のままなら消す
-        *gate.lock().unwrap() = Some((
-            Retention::Days30,
-            app.core.candidate_facts(app.agent_facts()),
-        ));
+        *gate.lock().unwrap() = Some((Retention::Days30, app.core.candidate_facts()));
         assert!(gate_allows_delete(db, &gate, Kind::Channel, &first, now));
         // 自分の番が来る前に「消さない」へ戻した・90 日にした
         for retention in [Retention::Never, Retention::Days90] {
-            *gate.lock().unwrap() = Some((retention, app.core.candidate_facts(app.agent_facts())));
+            *gate.lock().unwrap() = Some((retention, app.core.candidate_facts()));
             assert!(
                 !gate_allows_delete(db, &gate, Kind::Channel, &first, now),
                 "{retention:?}"
             );
         }
         // メンバーが画面に読み込まれた（作業中になった）
-        let mut facts = app.core.candidate_facts(app.agent_facts());
+        let mut facts = app.core.candidate_facts();
         let member = db.channel_agents(&first).unwrap()[0].clone();
         facts.loaded.insert(member, true);
         *gate.lock().unwrap() = Some((Retention::Days30, facts));
@@ -66332,7 +64700,7 @@ mod tests {
         assert_eq!(app.avatar_of(&author).0, Avatar::Template(5));
         assert!(!app.restore_agent(&key));
         assert_eq!(app.archived_agent_count(&channel), 0);
-        assert!(!app.name_taken("reviewer", &channel, None));
+        assert!(!app.core.name_taken("reviewer", &channel, None));
         // 開き直しても、名簿から同じ名前と顔で出る
         drop(app);
         let app = open_store(dir.path(), data.path());
@@ -66427,7 +64795,7 @@ mod tests {
         let now = store::now_secs() + 365 * DAY;
         let candidate = app
             .core
-            .prune_candidates(app.agent_facts())
+            .prune_candidates()
             .into_iter()
             .find(|candidate| candidate.id == key)
             .unwrap();
@@ -66495,7 +64863,7 @@ mod tests {
         let now = store::now_secs() + 31 * DAY;
         let candidate = app
             .core
-            .prune_candidates(app.agent_facts())
+            .prune_candidates()
             .into_iter()
             .find(|candidate| candidate.id == key)
             .unwrap();
@@ -66599,8 +64967,9 @@ mod tests {
             deleting: vec![key.clone()],
             channel: None,
         };
-        assert!(app.cleanup_worktree(&key, Some(check)));
+        assert!(app.on_core(|core| core.cleanup_worktree(&key, Some(check))));
         let (done, outcome) = app
+            .core
             .worktree_cleanups
             .1
             .recv_timeout(Duration::from_secs(10))
@@ -66634,10 +65003,7 @@ mod tests {
         drop(app);
         let mut app = open_store(dir.path(), data.path());
         let now = store::now_secs() + 31 * DAY;
-        let gate = std::sync::Mutex::new(Some((
-            Retention::Never,
-            app.core.candidate_facts(app.agent_facts()),
-        )));
+        let gate = std::sync::Mutex::new(Some((Retention::Never, app.core.candidate_facts())));
         // 自分の番が来る前に「消さない」へ戻した
         assert!(!gate_allows_delete(
             app.core.db.as_ref().unwrap(),
@@ -66646,10 +65012,7 @@ mod tests {
             &key,
             now
         ));
-        *gate.lock().unwrap() = Some((
-            Retention::Days30,
-            app.core.candidate_facts(app.agent_facts()),
-        ));
+        *gate.lock().unwrap() = Some((Retention::Days30, app.core.candidate_facts()));
         assert!(gate_allows_delete(
             app.core.db.as_ref().unwrap(),
             &gate,
@@ -66700,7 +65063,7 @@ mod tests {
         // 判定は「画面に読み込んだまま」で残す
         let candidate = app
             .core
-            .prune_candidates(app.agent_facts())
+            .prune_candidates()
             .into_iter()
             .find(|candidate| candidate.id == key)
             .unwrap();
@@ -66959,7 +65322,7 @@ mod tests {
         db.set_channel_updated_at(&first, 0);
         db.set_channel_updated_at(&second, store::now_secs() - 10 * DAY);
         // 数え直しは裏の糸なので、最初は空で、届いたら出る
-        assert_eq!(app.prune_preview(0.0), Default::default());
+        assert_eq!(app.core.archive_preview(0.0), Default::default());
         let preview = settle_preview(&mut app, 0.0);
         assert_eq!(preview.names, ["#second"]);
         assert_eq!(preview.counts, [1, 0, 0, 0]);
@@ -66972,10 +65335,10 @@ mod tests {
             .as_ref()
             .unwrap()
             .set_channel_updated_at(&first, store::now_secs() - 10 * DAY);
-        assert_eq!(app.prune_preview(1.0).names, ["#second"]);
+        assert_eq!(app.core.archive_preview(1.0).names, ["#second"]);
         assert!(app.core.prune_preview.loading.is_none());
         app.core.prune_preview.forget();
-        assert_eq!(app.prune_preview(2.0).names, ["#second"]);
+        assert_eq!(app.core.archive_preview(2.0).names, ["#second"]);
         assert_eq!(settle_preview(&mut app, 2.0).names.len(), 2);
         // 時刻が読めないものは、片付けでも消さない
         app.core

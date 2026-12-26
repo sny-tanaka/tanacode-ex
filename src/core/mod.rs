@@ -2,8 +2,8 @@
 //!
 //! - ここでは egui と eframe を使いません。画面に出す物は [`Effect`] で頼みます。
 //! - `TanacodeApp` が 1 つだけ持ち、同じ状態を画面側には置きません。
-//! - 移したのは設定、データベース、予約のデータ（段階 1）、チャンネルと投稿（段階 2）、エージェントの状態と、投稿から
-//!   作業、出来事、回答まで（段階 3 の途中）です。開いている場所は画面側にあるので、[`Shown`] などの引数で受け取ります。
+//! - 移したのは設定、データベース、予約のデータ（段階 1）、チャンネルと投稿（段階 2）、エージェントの会話と作業、増減、
+//!   worktree（段階 3）です。開いている場所は画面側にあるので、[`Shown`] などの引数で受け取ります。
 
 mod agent;
 mod agent_tools;
@@ -15,7 +15,9 @@ mod conversations;
 mod delivery;
 mod events;
 mod mcp_wakes;
+mod members;
 mod notices;
+mod online;
 mod posts;
 mod publish;
 mod remote_control;
@@ -27,6 +29,7 @@ mod steering;
 mod texts;
 mod viewing;
 mod window;
+mod worktrees;
 
 pub(crate) use agent::{
     Agent, Answered, ArchivedAgent, Asked, CardPost, CardRef, ChatItem, LOADED_AT, MentionNotice,
@@ -41,8 +44,7 @@ pub(crate) use answers::CardReply;
 #[cfg(test)]
 pub(crate) use answers::declines;
 #[cfg(test)]
-pub(crate) use archive::gate_allows_delete;
-pub(crate) use archive::{AgentFacts, PruneDue, PruneWait, WorktreesDone};
+pub(crate) use archive::{PruneWait, gate_allows_delete};
 pub(crate) use asks::{elicitation_id, remote_card_id, this_run};
 pub(crate) use clock::{Clock, SYNC_TICK};
 #[cfg(test)]
@@ -57,6 +59,9 @@ pub(crate) use delivery::{SKILL_HEAD, of_delivery, unmentioned_note};
 pub(crate) use events::Handed;
 #[cfg(test)]
 pub(crate) use events::answers_without_conversation;
+pub(crate) use members::{
+    Invited, MasterSwapBlock, RestoreRefusal, later_failure, settings_workspace,
+};
 pub(crate) use notices::NOTICE_TEXT_CHARS;
 pub(crate) use posts::{AddedPost, PostChangeError, PostImages, PrefixEdit};
 pub(crate) use publish::{BODY_PREVIEW_CHARS, Followers, NewPost, body_preview, one_line};
@@ -76,6 +81,9 @@ pub(crate) use texts::{
 };
 pub(crate) use viewing::{OpenConversations, Shown, ViewedPlace, Viewing};
 pub(crate) use window::{KeptPosts, WantError, Widening, head_hidden};
+pub(crate) use worktrees::{CleanupOutcome, Preparing, WorktreeCleanup, WorktreePrepare};
+#[cfg(test)]
+pub(crate) use worktrees::{InUseCheck, PrepareEvent};
 
 use crate::{
     archive_retention,
@@ -131,6 +139,10 @@ pub(crate) enum Effect {
     Error(String),
     /// 失敗ではないが、知っておいてほしいことをトーストで知らせる。
     Warning(String),
+    /// うまくいったことをトーストで知らせる。
+    Success(String),
+    /// 注意ではない知らせを、トーストで出す。
+    Info(String),
     /// OS の通知を出し、押されたら `target` へ移る。
     OsNotice {
         subtitle: String,
@@ -143,6 +155,16 @@ pub(crate) enum Effect {
     TranslationForgotten(String),
     /// 予約が変わったので、予約から作った文を捨てる。
     ScheduleChanged(ScheduleChange),
+    /// エージェント（キー）をアーカイブしたので、付いているプラグインのコマンドの確認を捨てて知らせる。
+    PluginCommandsDropped(String),
+    /// アーカイブしたチャンネルを削除したので、その中の下書きを捨てる。
+    ChannelDeleted(String),
+    /// アーカイブしたチャンネルが変わったので、投稿の検索が覚えている物を読み直す。
+    ArchivesChanged,
+    /// アーカイブの一覧に出す物が変わったので、開いていれば読み直す。
+    ArchiveListChanged,
+    /// worktree を片付けたので、投稿のファイルのリンクを確かめ直す。
+    FileLinksChanged,
 }
 
 /// 失敗の内容。文にするのは、画面の言語を知っている側です。
@@ -282,7 +304,7 @@ pub(crate) struct Core {
     /// 古いアーカイブを次に片付ける時刻（画面の時計）。まだ決めていなければ `None`（最初の処理で決める）。
     pub archive_prune_at: Option<f64>,
     /// 古いアーカイブを消す前に、メンバーの worktree を片付けているチャンネル（ID → 待っている片付け）。
-    pub pruning: HashMap<(archive_retention::Kind, String), PruneWait>,
+    pub pruning: HashMap<(archive_retention::Kind, String), archive::PruneWait>,
     /// 今の片付けで消した数と、残した数（待っている片付けが無くなったら知らせる）。
     pub prune_round: archive_retention::Round,
     /// 最後に知らせた片付けの数（知らせた文ではなく数で確かめられるよう残す）。
@@ -333,6 +355,16 @@ pub(crate) struct Core {
     /// 裏で node_modules を用意している worktree のエージェント（キー）と、その結果を受け取る口。用意が終わるまで、
     /// そのエージェントには指示を送らない（受け箱に取っておく）。
     pub preparing_worktrees: HashSet<String>,
+    /// 用意している間の様子（エージェントのキー → 一覧の行に出す様子。「… を流しています」など）。用意が終わるまで残す。
+    pub preparing_notes: HashMap<String, Preparing>,
+    pub worktree_prepares: (Sender<WorktreePrepare>, Receiver<WorktreePrepare>),
+    /// 前に用意の途中で止まった worktree を、起動してから一度だけ調べたか。
+    pub checked_interrupted_prepares: bool,
+    /// 別のスレッドで片付けている worktree（エージェントのキー）と、その結果を受け取るチャネル（画面を止めないため）。
+    pub cleaning_worktrees: HashSet<String>,
+    pub worktree_cleanups: (Sender<WorktreeCleanup>, Receiver<WorktreeCleanup>),
+    /// アーカイブしたエージェントの worktree を削除できなかったわけ（鍵ごと）。
+    pub cleanup_failures: HashMap<String, String>,
     /// 「再起動して更新」を押したとき作業中のエージェントがいたので、区切りで止まるのを待っている。
     pub update_wait: Option<crate::update_wait::UpdateWait>,
     /// 区切りで止まり、アップデートのあとに続けるエージェント（閉じる直前に予約を入れる）。
@@ -475,6 +507,12 @@ impl Core {
             #[cfg(test)]
             push_notices: Vec::new(),
             preparing_worktrees: HashSet::new(),
+            preparing_notes: HashMap::new(),
+            worktree_prepares: mpsc::channel(),
+            checked_interrupted_prepares: false,
+            cleaning_worktrees: HashSet::new(),
+            worktree_cleanups: mpsc::channel(),
+            cleanup_failures: HashMap::new(),
             update_wait: None,
             update_resumes: Vec::new(),
             reaping: crate::leftover::reaping,
@@ -510,6 +548,25 @@ impl Core {
     /// たまっている依頼を、頼んだ順に取り出します。
     pub(crate) fn take_effects(&mut self) -> Vec<Effect> {
         std::mem::take(&mut self.effects)
+    }
+
+    /// 行えない理由を、画面に頼んで知らせます。
+    fn refuse(&mut self, text: String) {
+        self.effects.push(Effect::Error(text));
+    }
+
+    /// 知っておいてほしいことを、画面に頼んで知らせます。
+    fn warn(&mut self, text: String) {
+        self.effects.push(Effect::Warning(text));
+    }
+
+    /// うまくいったことを、画面に頼んで知らせます。
+    fn succeed(&mut self, text: String) {
+        self.effects.push(Effect::Success(text));
+    }
+
+    fn inform(&mut self, text: String) {
+        self.effects.push(Effect::Info(text));
     }
 
     /// 書き込みに失敗したことを画面に頼んで知らせ、呼び出し元にも返します。

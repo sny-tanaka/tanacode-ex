@@ -1,6 +1,6 @@
 //! 古いアーカイブの片付け。取り消せない削除なので、消す条件は `archive_retention::decide` だけで決めます。
 
-use super::Core;
+use super::{Core, Effect, worktrees::InUseCheck};
 use crate::{archive_retention, db::Db, scheduled::Scheduled, store, worktree};
 use std::{
     collections::{HashMap, HashSet},
@@ -32,7 +32,7 @@ pub(crate) struct DeleteJob {
     pub resume: bool,
 }
 
-/// 消すスレッドが決め直すのに使う、今の設定と、画面が持っている様子の写し。
+/// 消すスレッドが決め直すのに使う、今の設定と様子のコピー。
 pub(crate) type PruneGate = (archive_retention::Retention, CandidateFacts);
 
 /// 消すスレッドが自分の番で決め直します: そのときの設定と様子で `decide` して、すぐ消すと決まったときだけ真。
@@ -168,14 +168,6 @@ pub(crate) type ArchiveDeleted = (
     Result<archive_retention::Outcome, String>,
 );
 
-/// 消すかを決める材料のうち、画面側が持っている物。
-pub(crate) struct AgentFacts {
-    /// 読み込んだエージェント（ID → 作業中か確認待ちか）。
-    pub loaded: HashMap<String, bool>,
-    /// worktree を片付けているか、node_modules を用意しているエージェント。
-    pub preparing: HashSet<String>,
-}
-
 /// 古いアーカイブを片付ける頃か。
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum PruneDue {
@@ -241,27 +233,35 @@ impl Core {
                 .is_some_and(|db| db.deletion_started(kind, id))
     }
 
-    /// 消すかを決める材料。エージェントの様子は画面側から受け取ります。
-    pub(crate) fn candidate_facts(&self, agents: AgentFacts) -> CandidateFacts {
-        let AgentFacts { loaded, preparing } = agents;
+    /// 消すかを決める材料。片付けや削除を始めると変わるので、判定のたびに作り直します（使い回さない）。
+    pub(crate) fn candidate_facts(&self) -> CandidateFacts {
         CandidateFacts {
             open_channels: self
                 .channels
                 .iter()
                 .map(|channel| channel.id.clone())
                 .collect(),
-            loaded,
-            preparing,
+            // 読み込んだエージェント（ID → 作業中か確認待ちか）。
+            loaded: self
+                .agents
+                .iter()
+                .map(|agent| (agent.key.clone(), agent.busy || agent.waits_for_human()))
+                .collect(),
+            preparing: self
+                .preparing_worktrees
+                .union(&self.cleaning_worktrees)
+                .cloned()
+                .collect(),
             scheduled: self.scheduled.clone(),
         }
     }
 
     /// アーカイブしたチャンネル（開いていないもの）の、消すかを決める様子。
     /// 片付けのときに使う（6 時間ごとと、worktree が片付いたとき）。設定の画面の数え直しは別のスレッド（`prune_preview`）。
-    pub(crate) fn prune_candidates(&self, agents: AgentFacts) -> Vec<archive_retention::Candidate> {
+    pub(crate) fn prune_candidates(&self) -> Vec<archive_retention::Candidate> {
         self.db
             .as_ref()
-            .map(|db| build_candidates(db, &self.candidate_facts(agents)))
+            .map(|db| build_candidates(db, &self.candidate_facts()))
             .unwrap_or_default()
     }
 
@@ -289,9 +289,9 @@ impl Core {
 
     /// 見通しを数え直します（`decide` の結果から数える）。データベースとフォルダを読むので別のスレッドで数え、届くまでは
     /// 前の見通しを残します。
-    pub(crate) fn refresh_preview(&mut self, now: f64, agents: AgentFacts) {
+    pub(crate) fn refresh_preview(&mut self, now: f64) {
         use archive_retention::preview;
-        let facts = self.candidate_facts(agents);
+        let facts = self.candidate_facts();
         let current = self.archive_retention();
         match self.db.as_ref().and_then(Db::file_path) {
             Some(path) => {
@@ -396,10 +396,9 @@ impl Core {
         kind: archive_retention::Kind,
         id: &str,
         now: u64,
-        agents: AgentFacts,
     ) -> bool {
         let decision = self
-            .prune_candidates(agents)
+            .prune_candidates()
             .into_iter()
             .find(|candidate| candidate.kind == kind && candidate.id == id)
             .map(|candidate| archive_retention::decide(&candidate, self.archive_retention(), now));
@@ -415,17 +414,16 @@ impl Core {
 
     /// 消す依頼を、消すスレッドに送ります（`resume` は、消し始めの記録がある続き）。その場で結果が決まったとき（メモリ上の
     /// データベース・スレッドを起動できない）は、結果を返します。
-    pub(crate) fn queue_delete(
+    fn send_delete(
         &mut self,
         kind: archive_retention::Kind,
         id: &str,
         now: u64,
         resume: bool,
-        agents: AgentFacts,
     ) -> Option<ArchiveDeleted> {
         use archive_retention::Kind;
         // スレッドが決め直すのに使う、今の設定と様子を渡しておく。
-        self.share_prune_gate(agents);
+        self.share_prune_gate();
         let db = self.db.as_mut()?;
         let members = match kind {
             Kind::Channel => db.channel_agents(id).unwrap_or_default(),
@@ -512,9 +510,9 @@ impl Core {
         jobs
     }
 
-    /// 消すスレッドが決め直すのに使う、今の設定と、画面が持っている様子の写しを渡します。
-    pub(crate) fn share_prune_gate(&self, agents: AgentFacts) {
-        let shared = (self.archive_retention(), self.candidate_facts(agents));
+    /// 消すスレッドが決め直すのに使う、今の設定と様子のコピーを渡します。
+    pub(crate) fn share_prune_gate(&self) {
+        let shared = (self.archive_retention(), self.candidate_facts());
         *self
             .prune_gate
             .lock()
@@ -535,8 +533,8 @@ impl Core {
     }
 
     /// 消した結果を数え、チャンネルなら、覚えている物からも外します。消していれば真を返します（消す前に戻されていれば
-    /// （`Gone`）数えない）。エージェントの名簿と下書きは、続けて画面側が片付けます。
-    pub(crate) fn archive_deleted(
+    /// （`Gone`）数えない）。名簿と下書きは、続けて `archive_deleted` が片付けます。
+    fn count_deleted(
         &mut self,
         kind: archive_retention::Kind,
         id: &str,
@@ -585,5 +583,205 @@ impl Core {
         self.last_prune_report = Some(round);
         self.prune_preview.forget();
         Some(round)
+    }
+
+    /// 古いアーカイブを片付ける頃なら片付けます（起動して `FIRST_DELAY_SECS` のあと、そのあとは `INTERVAL_SECS` ごと）。
+    pub(crate) fn prune_archives_when_due(&mut self, now: f64) {
+        match self.prune_due(now) {
+            PruneDue::No => {}
+            // 前に消し始めて途中で止まったものは、最初の片付けを待たずにすぐ消し切る。
+            PruneDue::Resume => self.resume_started_deletions(),
+            PruneDue::Prune => self.prune_archives(store::now_secs()),
+        }
+    }
+
+    /// 設定の画面に出す、消すものの見通し（`refresh_preview`）。
+    pub(crate) fn archive_preview(&mut self, now: f64) -> archive_retention::Preview {
+        if self.preview_is_old(now) {
+            self.refresh_preview(now);
+        }
+        self.prune_preview.shown.clone()
+    }
+
+    /// 設定の日数より前に最後に動いた、アーカイブしたチャンネルを丸ごと消します（`now` は今の時刻・秒）。
+    /// メンバーに worktree が残っていれば先に片付け（`cleanup_worktree`。何も失わない）、すべて片付いたら消す。
+    /// 作業中・確認待ち・予約のあるもの・画面に読み込んだままのものは消さない。消した数と残した数はトーストで知らせる。
+    pub(crate) fn prune_archives(&mut self, now: u64) {
+        use archive_retention::Decision;
+        if self.archive_retention().days().is_none() {
+            return;
+        }
+        for candidate in self.prune_candidates() {
+            let target = (candidate.kind, candidate.id.clone());
+            match self.prune_decision(&candidate, now) {
+                // 消す頃だが残すものは、設定の画面にわけごとの数を出す（6 時間ごとに知らせ直さない）。
+                Decision::Keep | Decision::Hold(_) => {}
+                Decision::Delete => self.start_delete(candidate.kind, &candidate.id, now),
+                Decision::CleanupThenDelete(worktrees) => {
+                    // 片付けは裏で始まるので、その間にほかのものがこの worktree を使い始めるかもしれない。
+                    // worktree を消す直前に確かめ直し、使われていれば片付けずに残す（候補を作るときと同じ扱い）。
+                    let deleting: Vec<String> = candidate
+                        .members
+                        .iter()
+                        .map(|member| member.key.clone())
+                        .collect();
+                    let channel = (candidate.kind == archive_retention::Kind::Channel)
+                        .then(|| candidate.id.clone());
+                    let db_path = self.db.as_ref().and_then(|db| db.file_path());
+                    let mut wait = PruneWait {
+                        now,
+                        ..PruneWait::default()
+                    };
+                    for (key, _) in worktrees {
+                        let check = db_path.clone().map(|db_path| InUseCheck {
+                            db_path,
+                            deleting: deleting.clone(),
+                            channel: channel.clone(),
+                        });
+                        if self.cleanup_worktree(&key, check) {
+                            wait.pending.insert(key);
+                        } else {
+                            wait.failed = true;
+                        }
+                    }
+                    self.wait_for_worktrees(target, wait);
+                }
+            }
+        }
+        self.report_prune_round();
+    }
+
+    /// 古いアーカイブを消す前の worktree の片付けが 1 つ終わったら、そのチャンネルの待ちを減らします。
+    /// すべて終わって、どれも片付いていれば、その時の設定と様子で決め直し（待つ間に設定を変えた・戻してアーカイブし直した
+    /// なら消さない）、消すと決まったときだけ消します。片付かないものがあれば消さずに残します（次の回にまた試す）。
+    pub(crate) fn prune_worktree_done(&mut self, key: &str, cleaned: bool) {
+        match self.worktree_done(key, cleaned) {
+            WorktreesDone::Waiting => return,
+            WorktreesDone::Failed => {}
+            WorktreesDone::Cleaned { kind, id, now } => {
+                if self.still_deletes(kind, &id, now) {
+                    self.start_delete(kind, &id, now);
+                }
+            }
+        }
+        self.report_prune_round();
+    }
+
+    /// アーカイブしたチャンネル（丸ごと）かエージェント（名前と顔は名簿に残す）を消すのを、裏の糸で始めます
+    /// （会話の行の CASCADE とファイルの削除で画面を止めない）。データベースのファイルが無い（メモリの上の）ときは、
+    /// その場で消します。結果は `archive_deleted` が受け取る。
+    /// `now` は消すと決めたときの時刻（秒）で、糸が自分の番で決め直すときにも使う。
+    pub(crate) fn start_delete(&mut self, kind: archive_retention::Kind, id: &str, now: u64) {
+        self.queue_delete(kind, id, now, false);
+    }
+
+    /// 前に消し始めて途中で止まったもの（消し始めの印があるもの）を、最初の片付けを待たずに続けて消し切ります
+    /// （起動して最初に描くとき）。もう戻せないので、設定や様子で決め直しません。
+    pub(crate) fn resume_started_deletions(&mut self) {
+        for (kind, id) in self.started_deletions() {
+            if !self.deleting.contains(&(kind, id.clone())) {
+                self.queue_delete(kind, &id, store::now_secs(), true);
+            }
+        }
+        self.report_prune_round();
+    }
+
+    /// 消す依頼を、消すスレッドに送ります（`send_delete`。`resume` は、消し始めの記録がある続き）。
+    pub(crate) fn queue_delete(
+        &mut self,
+        kind: archive_retention::Kind,
+        id: &str,
+        now: u64,
+        resume: bool,
+    ) {
+        if let Some((kind, id, members, result)) = self.send_delete(kind, id, now, resume) {
+            self.archive_deleted(kind, id, members, result);
+        }
+    }
+
+    /// 裏で消したチャンネルの結果を受け取ります。消している最中は、糸が決め直すのに使う設定と様子を渡し直します。
+    pub(crate) fn finish_archive_deletes(&mut self) {
+        while let Some((kind, id, members, result)) = self.take_deleted() {
+            self.archive_deleted(kind, id, members, result);
+        }
+        if !self.deleting.is_empty() {
+            self.share_prune_gate();
+        }
+    }
+
+    /// アーカイブを消した結果を数えます。消す前に戻されていれば（`Gone`）数えません。
+    /// チャンネルなら、メンバーと名簿の名前を外します。エージェントなら、名前と顔を名簿の形（`departed`）に変えて残し、
+    /// チャンネルに残る投稿の書き手を出せるようにします。
+    pub(crate) fn archive_deleted(
+        &mut self,
+        kind: archive_retention::Kind,
+        id: String,
+        members: Vec<String>,
+        result: Result<archive_retention::Outcome, String>,
+    ) {
+        use archive_retention::Kind;
+        let deleted = self.count_deleted(kind, &id, result);
+        if deleted {
+            match kind {
+                Kind::Channel => {
+                    for key in &members {
+                        self.archived_agents.remove(key);
+                    }
+                    // 前に消したメンバーの名簿も、チャンネルと一緒に消えた。
+                    self.archived_agents
+                        .retain(|_, agent| !(agent.departed && agent.channel == id));
+                    // そのチャンネルとその中のスレッドの下書き（文・画像・チップ）も消す。
+                    self.effects.push(Effect::ChannelDeleted(id));
+                }
+                Kind::Agent => {
+                    if let Some(agent) = self.archived_agents.get_mut(&id) {
+                        agent.departed = true;
+                        agent.left_at = store::now_secs();
+                    }
+                    // 裏のコマンドも止める（もう誰にも見えない。知らせの予約はデータベースと一緒に消えた）。
+                    self.background.stop_agent(&id);
+                    // アーカイブで閉じているはずだが、残っていれば閉じる。
+                    for agent in self.agents.iter().filter(|agent| agent.key == id) {
+                        crate::provider::close_live(
+                            &agent.live,
+                            crate::provider::CloseCause::Deleted,
+                        );
+                        agent.mcp.stop_all();
+                    }
+                }
+            }
+        }
+        // 投稿の検索が覚えているアーカイブしたチャンネルも読み直す。
+        self.effects.push(Effect::ArchivesChanged);
+        self.report_prune_round();
+    }
+
+    /// 待っている片付けと削除が無くなったら、消した数と残した数をわけごとに知らせ、数え直します（黙って消さない）。
+    pub(crate) fn report_prune_round(&mut self) {
+        let Some(round) = self.finish_prune_round() else {
+            return;
+        };
+        let l = self.l.clone();
+        let count = |key: &str, count: usize| l.t(key).replace("{count}", &count.to_string());
+        if round.deleted > 0 {
+            self.succeed(count("archive_pruned", round.deleted));
+        }
+        // 積んだあとに決め直して取りやめたもの（失ったものは無いので、ふつうの知らせ）。
+        if round.withdrawn > 0 {
+            self.inform(count("archive_prune_withdrawn", round.withdrawn));
+        }
+        for (key, number) in [
+            ("archive_prune_kept", round.worktree_failed),
+            ("archive_prune_delete_failed", round.delete_failed),
+            ("archive_prune_file_failed", round.file_failed),
+        ] {
+            if number > 0 {
+                self.warn(count(key, number));
+            }
+        }
+        // 投稿の検索が覚えているアーカイブしたチャンネルも読み直す。
+        self.effects.push(Effect::ArchivesChanged);
+        // 開いているアーカイブの一覧を読み直す（消した行を外す）。
+        self.effects.push(Effect::ArchiveListChanged);
     }
 }

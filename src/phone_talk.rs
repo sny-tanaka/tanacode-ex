@@ -150,7 +150,7 @@ impl TanacodeApp {
         let agent = &self.core.agents[index];
         let (tokens, window) = self.context_usage_of(index);
         let connecting = agent.live.transition() == Some(crate::provider::Transition::Warming);
-        let online = self.supports_live(index).then(|| {
+        let online = self.core.supports_live(index).then(|| {
             json!({
                 "on": agent.busy || agent.live.is_open(),
                 "note": match () {
@@ -212,7 +212,7 @@ impl TanacodeApp {
                 if self.core.agents[index].busy {
                     return refused(self.core.l.t("agent_live_busy"));
                 }
-                self.go_offline(index);
+                self.core.go_offline(index);
                 done()
             }
             TalkDeed::StopTask { task } => {

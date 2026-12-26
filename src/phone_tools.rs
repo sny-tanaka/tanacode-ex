@@ -18,8 +18,6 @@ pub(super) struct PhoneTools {
     pub(super) pictures: HashSet<String>,
     /// スマホで開いている、会話の取り込み。
     pub(super) import: Option<phone_import::PhoneImport>,
-    /// アーカイブしたエージェントの worktree を削除できなかったわけ（鍵ごと）。
-    pub(super) cleanup_failures: HashMap<String, String>,
 }
 
 fn done() -> Value {

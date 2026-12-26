@@ -40,7 +40,7 @@ impl TanacodeApp {
         let agent = &self.core.agents[index];
         let master = self.core.mastered_channel(index).is_some();
         let channel = self.core.channel_index(&agent.channel);
-        let swap = channel.and_then(|channel| self.master_swap_check(channel, index));
+        let swap = channel.and_then(|channel| self.core.master_swap_check(channel, index));
         let definition = template_base_name(&agent.name);
         json!({
             "state": "ready",
@@ -97,7 +97,9 @@ impl TanacodeApp {
 
     fn make_master_from_phone(&mut self, index: usize) -> Value {
         let channel = self.core.channel_index(&self.core.agents[index].channel);
-        match channel.and_then(|channel| Some((channel, self.master_swap_check(channel, index)?))) {
+        match channel
+            .and_then(|channel| Some((channel, self.core.master_swap_check(channel, index)?)))
+        {
             None => json!({ "state": "gone" }),
             Some((_, Err(block))) => {
                 json!({ "state": "refused", "reason": self.core.l.t(block.note_key()) })
@@ -131,8 +133,8 @@ impl TanacodeApp {
                     "face": avatar.id(),
                     // 専用の worktree が残っているか・削除しているところか・削除できなかったわけ。
                     "worktree": archived.worktrees.contains(key),
-                    "cleaning": self.cleaning_worktrees.contains(key),
-                    "failed": self.phone_tools.cleanup_failures.get(key),
+                    "cleaning": self.core.cleaning_worktrees.contains(key),
+                    "failed": self.core.cleanup_failures.get(key),
                 })
             })
             .collect();
@@ -153,8 +155,8 @@ impl TanacodeApp {
             let reason = self.core.l.t("worktree_cleanup_preparing");
             return json!({ "state": "refused", "reason": reason });
         }
-        self.phone_tools.cleanup_failures.remove(key);
-        self.cleanup_worktree(key, None);
+        self.core.cleanup_failures.remove(key);
+        self.cleanup_worktree(key);
         json!({ "state": "done" })
     }
 
@@ -170,8 +172,8 @@ impl TanacodeApp {
             return json!({ "state": "gone" });
         }
         let refused = |reason: String| json!({ "state": "refused", "reason": reason });
-        if self.cleaning_worktrees.contains(key) {
-            return refused(self.cleaning_restore_text(key));
+        if self.core.cleaning_worktrees.contains(key) {
+            return refused(self.core.cleaning_restore_text(key));
         }
         if self
             .core

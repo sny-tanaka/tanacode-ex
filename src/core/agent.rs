@@ -1321,7 +1321,7 @@ impl Agent {
             UiEvent::ChildStart(label) | UiEvent::Continue(label) => {
                 self.current_label = label;
             }
-            // 設定（Claude の設定フォルダ）と保存が必要なので、画面の側（`TanacodeApp::note_outside_file`）で受ける。
+            // 設定（Claude の設定フォルダ）と保存が必要なので、`Core::note_outside_file` で受ける。
             UiEvent::OutsideFile { .. } => {}
             // マーケットプレイスと PATH を見るので、画面の側（`TanacodeApp::consider_lsp_recommendation`）で受ける。
             UiEvent::UnservedFile { .. } => {}

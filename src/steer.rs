@@ -7,7 +7,7 @@
 //!   順番待ちに戻ります（[`News::Returned`]）。CLI が落ちたときなど、どちらか分からなければ（[`News::Unknown`]）自動では
 //!   送り直さず、もう一度送るかを人が選びます。だから失わず、二重にも届きません。
 //!
-//! ここは画面にも通信にも触らない判断だけを持ちます。順番待ちの書き換えは `app_steer`、切れ目の判断は `runtime` です。
+//! ここは画面にも通信にも触らない判断だけを持ちます。順番待ちの書き換えは `core::steering`、切れ目の判断は `runtime` です。
 
 use crate::handover::Undelivered;
 use crate::judge::Added;

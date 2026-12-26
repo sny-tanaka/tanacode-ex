@@ -851,7 +851,7 @@ impl Channel {
     }
 
     /// 書き手が投稿を消します（行は残して印を立てます）。製品のコードは、窓の外の投稿も消せて、引用した側からも場所と指紋を
-    /// 落とす `TanacodeApp::delete_post`（`delete_post` を当てる）を使います。
+    /// 落とす `Core::delete_post`（`delete_post` を当てる）を使います。
     #[cfg(test)]
     pub(crate) fn delete(&mut self, post: &str, by: &Member) -> Result<(), String> {
         let at = self.own_post(post, by)?;
@@ -883,7 +883,7 @@ impl Channel {
     }
 
     /// 投稿にスタンプを付ける（`on` が偽なら外す）。変わったら真、投稿が無ければ `None` を返します。製品のコードは、
-    /// 窓の外の投稿にも付けられる `TanacodeApp::react`（`react_post` を当てる）を使います。
+    /// 窓の外の投稿にも付けられる `Core::react`（`react_post` を当てる）を使います。
     #[cfg(test)]
     pub(crate) fn react(
         &mut self,

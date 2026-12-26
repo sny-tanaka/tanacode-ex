@@ -484,3 +484,272 @@ fn 使っていない会話だけを_時間が経ってからメモリから外�
     core.release_conversations(late * 2.0, &shown);
     assert_eq!(core.agents[0].items.len(), 1);
 }
+
+/// 偽の接続先が返す応答を、受けた依頼の本文から作る関数。
+type Reply = fn(&serde_json::Value) -> serde_json::Value;
+
+/// OpenAI 互換の接続先のふりをするサーバー。依頼のたびに `replies` を順に返し、受けた依頼を残します。
+fn fake_endpoint(replies: Vec<Reply>) -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
+    use std::io::{BufRead, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    std::thread::spawn(move || {
+        let mut replies = replies.into_iter();
+        for socket in listener.incoming() {
+            let mut reader = std::io::BufReader::new(socket.unwrap());
+            let mut head = Vec::new();
+            for line in reader.by_ref().lines() {
+                let line = line.unwrap().to_lowercase();
+                if line.is_empty() {
+                    break;
+                }
+                head.push(line);
+            }
+            let length = head
+                .iter()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .map_or(0, |value| value.trim().parse().unwrap());
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let mut socket = reader.into_inner();
+            // モデルの大きさを聞く `GET /models` には、無いと答える。
+            let response = if head.first().is_none_or(|line| line.starts_with("get ")) {
+                "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    .to_owned()
+            } else {
+                let request = serde_json::from_slice(&body).unwrap();
+                let reply = replies.next().expect("想定より多く依頼が届きました");
+                let event = serde_json::json!({ "choices": [{ "delta": reply(&request) }] });
+                seen.lock().unwrap().push(request);
+                let payload = format!("data: {event}\n\ndata: [DONE]\n\n");
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                    payload.len()
+                )
+            };
+            let _ = socket.write_all(response.as_bytes());
+        }
+    });
+    (url, requests)
+}
+
+fn text_reply(text: &str) -> serde_json::Value {
+    serde_json::json!({ "content": text })
+}
+
+fn tool_call(name: &str, arguments: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({ "tool_calls": [{
+        "index": 0,
+        "id": format!("call_{name}"),
+        "type": "function",
+        "function": { "name": name, "arguments": arguments.to_string() },
+    }] })
+}
+
+/// 依頼の案内が示したスレッドに返信する、ツールの呼び出し。
+fn post_reply(request: &serde_json::Value, text: &str) -> serde_json::Value {
+    let messages = request["messages"].as_array().unwrap();
+    let thread = messages.iter().rev().find_map(|message| {
+        let (_, rest) = message["content"].as_str()?.split_once("thread \"")?;
+        Some(rest.split_once('"')?.0.to_owned())
+    });
+    let arguments = serde_json::json!({
+        "channel": "general",
+        "thread": thread.expect("スレッドの案内がありません"),
+        "text": text,
+    });
+    tool_call("post_message", arguments)
+}
+
+/// 最後のツールの結果の文。
+fn tool_result(request: &serde_json::Value) -> String {
+    let messages = request["messages"].as_array().unwrap().iter().rev();
+    let mut results = messages.filter(|message| message["role"] == "tool");
+    results.next().unwrap()["content"].to_string()
+}
+
+/// `replies` を返す接続先につないだ、マスターが 1 人いるコア。
+fn working_core(
+    dir: &std::path::Path,
+    replies: Vec<Reply>,
+) -> (Core, Arc<Mutex<Vec<serde_json::Value>>>) {
+    let (mut core, _) = core_with_agent(dir);
+    let (base_url, requests) = fake_endpoint(replies);
+    core.settings.connections = vec![crate::settings::ConnectionProfile {
+        id: "fake".to_owned(),
+        name: "fake".to_owned(),
+        kind: crate::ProviderKind::Compatible,
+        base_url,
+        claude_dir: String::new(),
+        color: Default::default(),
+        remote_control: false,
+        cli_mcp: false,
+        server: Default::default(),
+    }];
+    core.settings.provider = Some("fake".to_owned());
+    core.model = "model".to_owned();
+    core.agents[0].workspace = Some(dir.to_owned());
+    core.reaping = || false;
+    (core, requests)
+}
+
+/// 画面の代わりに、回答、受け箱、届いた出来事を 1 回ずつ進めます。
+fn step(core: &mut Core) {
+    let shown = Shown::default();
+    core.deliver_answers(&shown);
+    core.start_idle_inboxes(&shown);
+    for index in 0..core.agents.len() {
+        for event in core.take_events(index, 0.0, false) {
+            match core.apply_event(index, event, &shown).handed {
+                None => {}
+                Some(Handed::Answer { answer, result }) => drop(answer.send(result)),
+                Some(_) => panic!("画面が必要な出来事が届きました"),
+            }
+        }
+    }
+    let failures = core.take_effects();
+    assert!(
+        !failures
+            .iter()
+            .any(|effect| matches!(effect, Effect::Failure(_) | Effect::Error(_))),
+        "{failures:?}"
+    );
+}
+
+/// 作業が終わるまで進めます。
+fn finish_work(core: &mut Core) {
+    crate::test_wait::until("作業の終了", || {
+        step(core);
+        !core.agents[0].busy
+    });
+}
+
+#[test]
+fn 投稿から配達_作業_返信までが_画面なしで通る() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, requests) = working_core(
+        dir.path(),
+        vec![|request| post_reply(request, "調べました"), |_| {
+            text_reply("返信しました")
+        }],
+    );
+    let ask = new_post("@claude 調べて", None);
+    let (root, _) = core.publish_with_images(0, Member::User, ask, &Shown::default());
+    assert!(core.agents[0].busy);
+    finish_work(&mut core);
+    // 返信は、頼んだ投稿のスレッドに残る。
+    let saved = stored(dir.path());
+    let posts: Vec<_> = saved
+        .posts
+        .iter()
+        .map(|post| (&post.author, post.text.as_str(), post.parent.as_deref()))
+        .collect();
+    let agent = Member::Agent(core.agents[0].key.clone());
+    assert_eq!(
+        posts,
+        [
+            (&Member::User, "@claude 調べて", None),
+            (&agent, "調べました", Some(root.as_str())),
+        ]
+    );
+    // 返信したので「投稿せずに終えました」は付かず、渡した投稿には既読が付く。
+    assert!(saved.posts[0].quiet.is_empty());
+    assert!(
+        saved.posts[0].reactions.iter().any(|reaction| {
+            reaction.stamp == crate::stamp::SEEN && reaction.by.contains(&agent)
+        })
+    );
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(tool_result(&requests[1]).contains("に投稿しました"));
+    assert!(matches!(
+        core.agents[0].items.last(),
+        Some(ChatItem::Assistant { text, .. }) if text == "返信しました"
+    ));
+}
+
+#[test]
+fn 確認を求めた作業は_投稿のカードで許すと_画面なしで続きが動く() {
+    // 取り消せない操作なので、判定役に任せず人に聞く。リポジトリではないフォルダなので、許しても何も送られない。
+    fn push(_: &serde_json::Value) -> serde_json::Value {
+        let command = serde_json::json!({ "command": "git push --force origin main" });
+        tool_call("run_command", command)
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, requests) = working_core(
+        dir.path(),
+        vec![
+            push,
+            |_| text_reply("確認を待ちます"),
+            push,
+            |request| post_reply(request, "終わりました"),
+            |_| text_reply("以上です"),
+        ],
+    );
+    let ask = new_post("@claude 送って", None);
+    let (root, _) = core.publish_with_images(0, Member::User, ask, &Shown::default());
+    finish_work(&mut core);
+    // 確認は頼んだ投稿のスレッドにカードで出し、答えるまで作業は止まる。
+    let card = core.channels[0]
+        .posts
+        .iter()
+        .find(|post| post.card.is_some())
+        .expect("確認のカードがありません")
+        .clone();
+    assert_eq!(card.parent.as_deref(), Some(root.as_str()));
+    assert!(card.card.as_ref().unwrap().waiting());
+    step(&mut core);
+    assert!(!core.agents[0].busy);
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    // 許すと、同じスレッドの依頼として続きが始まる。もう一度押しても受けない。
+    let allow = || CardReply::Permission(crate::permission::PermissionAnswer::Allow);
+    assert!(core.answer_card(0, &card.id, allow()));
+    assert!(!core.answer_card(0, &card.id, allow()));
+    step(&mut core);
+    assert!(core.agents[0].busy);
+    finish_work(&mut core);
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    // 許した後の呼び出しは、確認を求めずに動く（`git` が、リポジトリではないと返す。文は言語で変わるので、名前だけを見る）。
+    let ran = tool_result(&requests[3]);
+    assert!(ran.contains(".git"), "{ran}");
+    let last = stored(dir.path()).posts.iter().last().unwrap().clone();
+    assert_eq!(last.text, "終わりました");
+    assert_eq!(last.parent, Some(root));
+    let cards = core.channels[0].posts.iter();
+    assert_eq!(cards.filter(|post| post.card.is_some()).count(), 1);
+}
+
+#[test]
+fn 投稿を消したツールへの返事は_画面の後始末を頼んでから_呼ぶ側が送る() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, _) = core_with_agent(dir.path());
+    let me = Member::Agent(core.agents[0].key.clone());
+    let (id, _) = core.publish_with_images(0, me, new_post("古い報告", None), &Shown::default());
+    core.take_effects();
+    let (answer, mut reply) = tokio::sync::oneshot::channel();
+    let request = crate::runtime::ChangeRequest {
+        channel: "general".to_owned(),
+        post: id.clone(),
+        text: None,
+        answer,
+    };
+    let event = crate::runtime::UiEvent::Change(request);
+    let applied = core.apply_event(0, event, &Shown::default());
+    assert_eq!(
+        core.take_effects(),
+        [
+            Effect::PostDeleted(id),
+            Effect::TranslationForgotten("古い報告".to_owned()),
+        ]
+    );
+    assert!(reply.try_recv().is_err());
+    let Some(Handed::Answer { answer, result }) = applied.handed else {
+        panic!("返事を呼ぶ側に渡していません");
+    };
+    assert!(!result.is_error);
+    answer.send(result).unwrap_or_else(|_| panic!());
+    assert!(reply.try_recv().is_ok());
+}

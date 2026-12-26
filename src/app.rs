@@ -70990,8 +70990,8 @@ mod tests {
     }
 
     #[test]
-    fn スマホがつながると_開く前から_3_つの一覧を作り_切れたら捨てる() {
-        use crate::remote_app::LISTS;
+    fn スマホがつながると_開く前からスレッドと後で見るを作り_切れたら捨てる() {
+        use crate::remote_app::{LISTS, LISTS_AHEAD};
         let dir = workspace();
         let mut app = empty_app(false, dir.path());
         app.invite_new_agent(0, None, None);
@@ -71018,8 +71018,8 @@ mod tests {
         let clients = app.remote_app.link().clients;
         clients.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         app.sync_remote_app(10.0);
-        assert_eq!(has(&app), [true; 3]);
-        for place in LISTS {
+        assert_eq!(has(&app), [true, false, true]);
+        for place in LISTS_AHEAD {
             let items = remote_conversation_json(&app, &place.key())["items"].clone();
             assert_eq!(items.as_array().unwrap().len(), 1, "{place:?}");
         }
@@ -71056,6 +71056,15 @@ mod tests {
         assert_eq!(later(&app), 1);
         app.sync_remote_app(1_000.0);
         assert_eq!(later(&app), 0);
+        // 受信箱は、開いている間だけ作る。
+        app.remote_app.link().viewing.update(1, |seen| {
+            seen.agent = Some("view:inbox".to_owned());
+        });
+        app.sync_remote_app(1_000.1);
+        assert_eq!(has(&app), [true; 3]);
+        app.remote_app.link().viewing.remove(1);
+        app.sync_remote_app(1_000.2);
+        assert_eq!(has(&app), [true, false, true]);
 
         clients.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         app.sync_remote_app(1_001.0);
@@ -71064,13 +71073,12 @@ mod tests {
     }
 
     #[test]
-    fn 受信箱を先に作っても_同じ本文を重ねて読まない() {
+    fn 受信箱を作り直しても_同じ本文を重ねて読まない() {
         let dir = workspace();
         let data = tempfile::tempdir().unwrap();
         let mut app = store_with_mixed(dir.path(), data.path(), 900);
         shrink_app(&mut app, 800);
-        let clients = app.remote_app.link().clients;
-        clients.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        phone_opens(&app, "view:inbox");
         let loading = |app: &TanacodeApp| {
             let text = app.l.t("posts_loading");
             let list = remote_conversation_json(app, "view:inbox");

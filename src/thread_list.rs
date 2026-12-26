@@ -81,22 +81,29 @@ impl ThreadList {
             self.rows.retain(|row| !gone.contains(&row.channel));
             changed = true;
         }
+        // 差し替えは並んだ行の中を探すので、初めてのチャンネルの行を足す前に済ませる。
+        let mut new = Vec::new();
         for channel in open() {
-            changed |= match self.channels.get_mut(&channel.id) {
-                Some(held) => held.update(channel, &mut self.rows),
-                None => {
-                    let held = Held::new(channel, &mut self.rows);
-                    self.channels.insert(channel.id.clone(), held);
-                    true
-                }
-            };
+            match self.channels.get_mut(&channel.id) {
+                Some(held) => changed |= held.update(channel, &mut self.rows),
+                None => new.push(channel),
+            }
+        }
+        // 並べ直すのは、全部のチャンネルの行を足したあとの 1 回だけにする。
+        if !new.is_empty() {
+            for channel in new {
+                let held = Held::new(channel, &mut self.rows);
+                self.channels.insert(channel.id.clone(), held);
+            }
+            self.rows.sort_by(newest_first);
+            changed = true;
         }
         changed
     }
 }
 
 impl Held {
-    /// 初めて並びに入れるチャンネル。スレッドの行を全部 `rows` に足して、並べ直します。
+    /// 初めて並びに入れるチャンネル。スレッドの行を全部 `rows` に足します（並べ直すのは呼ぶ側）。
     fn new(channel: &Channel, rows: &mut Vec<ThreadRow>) -> Self {
         let id: Arc<str> = Arc::from(channel.id.as_str());
         let threads: HashMap<Arc<str>, Last> = channel
@@ -109,7 +116,6 @@ impl Held {
             root: root.clone(),
             last: *last,
         }));
-        rows.sort_by(newest_first);
         Self {
             id,
             posts: channel.posts.rev(),

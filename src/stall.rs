@@ -46,7 +46,7 @@ pub(crate) enum Wait {
     /// `advance` と `show` の 1 回の時間。
     Advance,
     Show,
-    /// スマホに出す内容を用意して作る時間と、そのうち 3 つの一覧の分。
+    /// スマホに出す内容を用意して作る時間と、そのうち一覧（`remote_app::LISTS`）の分。
     Snapshot,
     Lists,
 }

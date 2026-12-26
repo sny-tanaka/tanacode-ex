@@ -24,7 +24,7 @@ const WIDEN_RETRY_SECS: f64 = 30.0;
 
 /// スマホが開いていない一覧を作り直す、いちばん短い間隔（秒）。
 const LIST_EVERY: f64 = 5.0;
-/// 開いていない一覧を作り直す間隔を、3 つの一覧にかかった時間のこの倍より短くしない（画面のスレッドを使う割合を
+/// 開いていない一覧を作り直す間隔を、一覧にかかった時間のこの倍より短くしない（画面のスレッドを使う割合を
 /// 1% 以下に抑える）。
 const LIST_COST_RATIO: f64 = 100.0;
 
@@ -91,16 +91,24 @@ impl TanacodeApp {
         }
     }
 
-    /// 一覧を作っておく。開いている物は毎回、開いていない物は間隔をあけて作り直す。作り直すための再描画は頼まない
+    /// 一覧を作っておく。開いている物は毎回、開いていない物は `LISTS_AHEAD` だけを間隔をあけて作り直す。作り直すための再描画は頼まない
     /// （スマホが開くと画面が起きて、必ずここで作り直す）。
     fn prepare_phone_lists(&mut self, places: &[PhonePlace], now: f64) {
         let started = std::time::Instant::now();
         let cost: f64 = self.phone.lists.values().map(|list| list.cost).sum();
         let every = LIST_EVERY.max(cost * LIST_COST_RATIO);
         let mut made = false;
+        if !places.contains(&PhonePlace::Inbox) {
+            self.phone.inbox_authors.clear();
+        }
         for place in ra::LISTS {
+            let open = places.contains(&place);
+            if !open && !ra::LISTS_AHEAD.contains(&place) {
+                self.phone.lists.remove(&place);
+                continue;
+            }
             let kept = self.phone.lists.get(&place);
-            if places.contains(&place) || kept.is_none_or(|list| now - list.at >= every) {
+            if open || kept.is_none_or(|list| now - list.at >= every) {
                 self.make_phone_list(place, now);
                 made = true;
             }

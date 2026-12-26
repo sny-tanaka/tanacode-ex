@@ -511,13 +511,13 @@ fn perf_bench_memory() {
     );
 }
 
-/// スマホが開いていない間に先に作る 3 つの一覧の費用。投稿 `PERF_POSTS` 件（既定 100000）を、1 つのチャンネルに置いた形と
+/// スマホに出す一覧を 1 回作る費用。`ahead` は、開く前から作る物（`remote_app::LISTS_AHEAD`）の合計。投稿 `PERF_POSTS` 件（既定 100000）を、1 つのチャンネルに置いた形と
 /// 50 のチャンネルに分けた形で、全部を手元に持つときと、読み込んだ範囲を末尾の 400 件まで縮めたときを測ります。1 回ごとに
 /// 新しい返信とメンションを足し、前に作った物を使い回せない形にします。
 #[test]
 #[ignore = "測り（cargo test --release perf_bench_phone_lists -- --ignored --nocapture）"]
 fn perf_bench_phone_lists() {
-    use crate::remote_app::LISTS;
+    use crate::remote_app::{LISTS, LISTS_AHEAD};
     let posts: usize = std::env::var("PERF_POSTS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -559,11 +559,18 @@ fn perf_bench_phone_lists() {
         let build = |app: &mut TanacodeApp, round: usize| {
             // 数え直しは、一覧を先に作らなくても公開のたびにかかるので除く。
             app.phone_unread();
-            LISTS.map(|place| {
+            let mut times = [0.0; 3];
+            // 先に作る物を続けて作り、受信箱が読んだ投稿の覚えに助けられないようにする。
+            let rest = LISTS
+                .into_iter()
+                .filter(|place| !LISTS_AHEAD.contains(place));
+            for place in LISTS_AHEAD.into_iter().chain(rest) {
+                let at = LISTS.iter().position(|list| *list == place).unwrap();
                 let start = Instant::now();
                 app.make_phone_list(place, round as f64);
-                start.elapsed().as_secs_f64() * 1000.0
-            })
+                times[at] = start.elapsed().as_secs_f64() * 1000.0;
+            }
+            times
         };
         let first = build(&mut app, 0);
         // 裏の糸に頼んだ本文を受け取ったあとの形にする。
@@ -587,9 +594,18 @@ fn perf_bench_phone_lists() {
             (times[times.len() / 2], times[times.len() - 1])
         };
         let of = |at: usize| stat(rounds.iter().map(|times| times[at]).collect());
-        let total = stat(rounds.iter().map(|times| times.iter().sum()).collect());
+        let ahead = |times: &[f64; 3]| -> f64 {
+            LISTS
+                .iter()
+                .zip(times)
+                .filter(|(place, _)| LISTS_AHEAD.contains(place))
+                .map(|(_, time)| time)
+                .sum()
+        };
+        let first_ahead = ahead(&first);
+        let total = stat(rounds.iter().map(ahead).collect());
         println!(
-            "PERFPHONELISTS posts={posts} channels={channels} windowed={windowed} total={total:.2?} threads={:.2?} inbox={:.2?} later={:.2?} first={first:.2?} (中央値, 最大 ms)",
+            "PERFPHONELISTS posts={posts} channels={channels} windowed={windowed} ahead={total:.2?} first_ahead={first_ahead:.2} threads={:.2?} inbox={:.2?} later={:.2?} first={first:.2?} (中央値, 最大 ms)",
             of(0),
             of(1),
             of(2)

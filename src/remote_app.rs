@@ -113,9 +113,13 @@ impl PhonePlace {
     }
 }
 
-/// スマホの接続中は、開く前から作っておく一覧。
+/// 投稿を集めた一覧。
 pub(crate) const LISTS: [PhonePlace; 3] =
     [PhonePlace::Threads, PhonePlace::Inbox, PhonePlace::Later];
+
+/// `LISTS` のうち、スマホの接続中は開く前から作っておく物。受信箱は、投稿が多いと画面のスレッドを 16 ミリ秒より長く
+/// 使うことがあるので（`perf_bench_phone_lists`）、開いている間だけ作る。
+pub(crate) const LISTS_AHEAD: [PhonePlace; 2] = [PhonePlace::Threads, PhonePlace::Later];
 
 /// 開いた場所か会話 `key` の中身を送るまでの待ちを、どの種類で数えるか。投稿の検索は DB を調べる時間が入るので
 /// 数えません。

@@ -91,8 +91,8 @@ impl TanacodeApp {
         }
     }
 
-    /// 一覧を作っておく。開いている物は毎回、開いていない物は `LISTS_AHEAD` だけを間隔をあけて作り直す。作り直すための再描画は頼まない
-    /// （スマホが開くと画面が起きて、必ずここで作り直す）。
+    /// 一覧を作っておく。開いている物は毎回、開いていない物は `LISTS_AHEAD` だけを間隔をあけて
+    /// 作り直す。作り直すための再描画は頼まない（スマホが開くと画面が起きて、必ずここで作り直す）。
     fn prepare_phone_lists(&mut self, places: &[PhonePlace], now: f64) {
         let started = std::time::Instant::now();
         let cost: f64 = self.phone.lists.values().map(|list| list.cost).sum();
@@ -146,7 +146,9 @@ impl TanacodeApp {
                     .collect();
                 self.phone.inbox.len()
             }
-            _ => self.saved.all().len(),
+            PhonePlace::Later => self.saved.all().len(),
+            // 一覧ではない場所は、開いている間だけ `remote_snapshot` が作る。
+            PhonePlace::Search(_) | PhonePlace::Channel(_) | PhonePlace::Thread { .. } => return,
         };
         let shown = self.phone_place(&place);
         self.phone.inbox = Vec::new();

@@ -71079,6 +71079,10 @@ mod tests {
         let mut app = store_with_mixed(dir.path(), data.path(), 900);
         shrink_app(&mut app, 800);
         phone_opens(&app, "view:inbox");
+        // 読み込み中の行は下に並ぶので、全部を出させる。
+        app.remote_app.link().viewing.update(1, |seen| {
+            seen.depth = crate::remote_app::MAX_POSTS;
+        });
         let loading = |app: &TanacodeApp| {
             let text = app.l.t("posts_loading");
             let list = remote_conversation_json(app, "view:inbox");
@@ -71088,7 +71092,7 @@ mod tests {
         };
         app.sync_remote_app(10.0);
         assert!(app.window.prefetching());
-        let before = loading(&app);
+        assert!(loading(&app) > crate::inbox::INBOX_BATCH_LIMIT);
         // 答えを受け取る前に作り直しても、頼みは 1 つのまま。
         app.make_phone_list(crate::remote_app::PhonePlace::Inbox, 11.0);
         let answers = app.window.finished();
@@ -71101,7 +71105,7 @@ mod tests {
         app.make_phone_list(crate::remote_app::PhonePlace::Inbox, 12.0);
         app.finish_window_jobs();
         app.sync_remote_app(1_000.0);
-        assert!(loading(&app) <= before);
+        assert_eq!(loading(&app), 0);
         assert!(!app.window.prefetching());
         assert!(crate::inbox::far_wanted(&app.channels).is_empty());
     }

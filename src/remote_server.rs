@@ -5887,6 +5887,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn 一覧を開くと待ち時間を_1_件数え_切断すると画面を起こして記録を書く() {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message as Ws;
+        let ctx = eframe::egui::Context::default();
+        let (app, mut stream) = opened_through(Pulse::default(), None, Some(ctx.clone())).await;
+        let data = tempfile::tempdir().unwrap();
+        let path = crate::stall::path_in(data.path());
+        app.stall().save_to(path.clone());
+        let key = "view:threads";
+        app.publish(Snapshot {
+            places: [key.to_owned()].into_iter().collect(),
+            conversations: [(key.to_owned(), Arc::default())].into_iter().collect(),
+            ..Default::default()
+        });
+        // 同じ一覧の件数だけを増やしても、開いた数には数えない。
+        for depth in [0, 100] {
+            let open = json!({ "type": "open", "agent": key, "depth": depth });
+            stream.send(Ws::text(open.to_string())).await.unwrap();
+        }
+        while next_text(&mut stream).await.unwrap()["agent"] != key {}
+        until(|| app.depth(key) == 100).await;
+        stream.send(Ws::text(r#"{"type":"check"}"#)).await.unwrap();
+        while next_text(&mut stream).await.unwrap()["type"] != "alive" {}
+        assert!(!path.exists());
+        // ここまでに起こした分を消す。
+        for _ in 0..3 {
+            ctx.run_ui(eframe::egui::RawInput::default(), |_| {})
+                .textures_delta
+                .clear();
+        }
+        assert!(!ctx.has_requested_repaint());
+        drop(stream);
+        until(|| ctx.has_requested_repaint()).await;
+        assert!(!app.watched());
+        let read = || std::fs::read_to_string(&path).unwrap_or_default();
+        until(|| read().ends_with('\n')).await;
+        let line: Value = serde_json::from_str(read().trim()).unwrap();
+        let opened = line["counts"]["open_list"].as_array().unwrap();
+        let count: u64 = opened.iter().filter_map(Value::as_u64).sum();
+        assert_eq!((&line["kind"], count), (&json!("summary"), 1));
+    }
+
+    #[tokio::test]
     async fn チャンネルからつなぎ直した直後の依頼は_場所が写しに入るまで待ってから扱う() {
         use futures_util::SinkExt;
         use tokio_tungstenite::tungstenite::Message as Ws;
@@ -6678,13 +6721,14 @@ mod tests {
 
     /// `pulse` で生存を確かめる待ち受けにつなぎ、会話 a1 を開いた接続。
     async fn opened_with(pulse: Pulse) -> (crate::remote_app::AppSide, WsStream) {
-        opened_through(pulse, None).await
+        opened_through(pulse, None, None).await
     }
 
-    /// `opened_with` の、OS の送受信のバッファを `buffer` バイトにした接続。
+    /// `opened_with` の、OS の送受信のバッファを `buffer` バイトにし、`repaint` の画面を起こす接続。
     async fn opened_through(
         pulse: Pulse,
         buffer: Option<u32>,
+        repaint: Option<eframe::egui::Context>,
     ) -> (crate::remote_app::AppSide, WsStream) {
         use futures_util::SinkExt;
         use tokio_tungstenite::tungstenite::Message as Ws;
@@ -6701,7 +6745,7 @@ mod tests {
         listening.bind(([127, 0, 0, 1], 0).into()).unwrap();
         let listener = listening.listen(1024).unwrap();
         let address = listener.local_addr().unwrap();
-        let base = serve_on(listener, auth.clone(), app.link(), None, watchers);
+        let base = serve_on(listener, auth.clone(), app.link(), repaint, watchers);
         let mut phone = Phone::new();
         phone.pair(&auth, &rp());
         let token = phone.login(&auth, &rp()).unwrap().token;
@@ -6821,7 +6865,7 @@ mod tests {
         const BUFFER: u32 = 8 * 1024;
         for whole in [true, false] {
             let (pulse, clock) = by_hand();
-            let (app, mut stream) = opened_through(pulse, Some(BUFFER)).await;
+            let (app, mut stream) = opened_through(pulse, Some(BUFFER), None).await;
             let viewing = app.link().viewing;
             publish_list(&app, &list);
             let mut parts = 0;

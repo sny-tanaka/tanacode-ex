@@ -964,10 +964,7 @@ impl TanacodeApp {
                 crate::explorer::reveal(&path, crate::explorer::RevealHow::Select);
             }
             FileClick::Save => {
-                let name = post_file::display_name(stored).to_owned();
-                if let Some(to) = rfd::FileDialog::new().set_file_name(&name).save_file() {
-                    self.save_attached(path, to);
-                }
+                self.pick(picker::Purpose::SaveAttached { from: path });
             }
         }
     }

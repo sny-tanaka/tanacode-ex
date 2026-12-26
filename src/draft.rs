@@ -185,6 +185,18 @@ impl Drafts {
         keys
     }
 
+    /// 欄に出していない場所の下書きの後ろに文を足します。`channel` は属するチャンネルの ID。足す前が空だったら真。
+    pub(super) fn add(&mut self, key: &ComposerKey, channel: Option<String>, text: &str) -> bool {
+        if let Some(channel) = channel {
+            self.channels.insert(key.clone(), channel);
+        }
+        let stored = self.stored.entry(key.clone()).or_default();
+        let fresh = stored.trim().is_empty();
+        append(stored, text);
+        self.dirty = true;
+        fresh
+    }
+
     /// 場所の文の下書きを忘れます（送って欄が空になったとき）。
     pub(super) fn forget(&mut self, key: &ComposerKey) {
         self.dirty |= self.stored.remove(key).is_some();

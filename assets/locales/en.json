@@ -2237,5 +2237,10 @@
   "server_idle_off": "Never",
   "server_idle_help": "Only stops a server started by the start command. It is also stopped when you quit the app.",
   "aside_no_name": "(no name)",
-  "aside_many": "{n} notes · last: {title}"
+  "aside_many": "{n} notes · last: {title}",
+  "picker_failed": "Couldn't open the file picker. Try again.",
+  "picker_agent_gone": "The agent is no longer here, so the folder you chose wasn't applied.",
+  "picker_agent_started": "The agent started working while you were choosing, so its workspace wasn't changed.",
+  "picker_channel_gone": "The channel is no longer here, so the folder you chose wasn't applied.",
+  "picker_place_gone": "The place to attach to is no longer here, so the files you chose weren't attached."
 }

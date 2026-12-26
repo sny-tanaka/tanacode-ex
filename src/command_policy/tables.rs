@@ -887,6 +887,15 @@ pub(super) fn task_effect(name: &str) -> Option<Irreversible> {
     }
 }
 
+/// 名前が 2 つ以上の語でできているか（`publish_with_images`・`build-and-deploy`）。[`task_effect`] が当てた語が名前の
+/// 一部だけかを見分ける。`deploy.sh` は拡張子を除いて数え、空白や記号のある引数は名前とみなさない。
+pub(super) fn effect_in_part(name: &str) -> bool {
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    name.chars()
+        .all(|c| c.is_alphanumeric() || ['_', '-', '.', ':'].contains(&c))
+        && crate::irreversible::words(stem).len() > 1
+}
+
 /// タスクの働き。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Effect {

@@ -190,6 +190,9 @@ pub(crate) enum CommandRisk {
     /// git を動かすフォルダに git のディレクトリ（`.git`）が無い。git は作業フォルダの中のファイルを設定として読むことがあり、
     /// 設定に書かれたコマンドが動く。
     NoGitDir,
+    /// スクリプトに渡した名前の一部に、公開や反映を表す語がある（`run.sh publish_with_images`）。関数の名前を渡しただけの
+    /// こともあるので判定に回し、決まらなければ人に聞く。
+    ScriptArgument,
 }
 
 impl CommandRisk {
@@ -207,7 +210,8 @@ impl CommandRisk {
             | Self::AllVariables
             | Self::Downloaded
             | Self::RepositoryProgram
-            | Self::NoGitDir => Unjudged::AskHuman,
+            | Self::NoGitDir
+            | Self::ScriptArgument => Unjudged::AskHuman,
         }
     }
 }
@@ -325,8 +329,8 @@ pub(crate) struct Facts {
     pub temporary: bool,
     /// コマンドを部分に分けて調べた結果（`command_policy::check`）。
     pub command: Option<Checked>,
-    /// ターミナルに打つ文にある取り消せない操作。
-    pub typed: Option<Irreversible>,
+    /// ターミナルに打つ文にある、取り消せない操作かもしれない部分（`command_policy::irreversible_in`）。
+    pub typed: Option<Outcome>,
     /// 根の直下に git が必ず先に読むディレクトリ（`.git`）があるか（`delegation_facts::has_git_dir`）。
     pub git_dir: bool,
     /// ホームフォルダ（シンボリックリンクを解いたもの）。ホームの下の機微な場所（`~/.ssh`・シェルの設定など）を見分けるのに
@@ -422,9 +426,11 @@ pub(crate) fn classify(detail: &PermissionDetail, facts: &Facts) -> Route {
             Some(Outcome::Human(kind)) => Route::AskHuman(kind),
             None => Route::AskMaster(Risk::Command(CommandRisk::ShellSyntax)),
         },
-        PermissionDetail::Terminal { .. } => facts
-            .typed
-            .map_or(ask(ActionKind::Terminal), Route::AskHuman),
+        PermissionDetail::Terminal { .. } => match facts.typed {
+            Some(Outcome::Human(kind)) => Route::AskHuman(kind),
+            Some(Outcome::Judge(risk)) => Route::AskMaster(Risk::Command(risk)),
+            Some(Outcome::Safe) | None => ask(ActionKind::Terminal),
+        },
         PermissionDetail::WebFetch { url, .. } => match site(url) {
             Site::Local | Site::Public => Route::Safe(SafeKind::PublicPage),
             Site::Unclear => ask(ActionKind::WebFetch),

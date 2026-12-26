@@ -796,6 +796,74 @@ fn 言い切れない操作は判定に回す() {
     assert!(missed.is_empty(), "{missed:#?}");
 }
 
+/// スクリプトの引数の一部だけに公開や反映を表す語があれば、マスターの判定に回す。
+#[test]
+fn スクリプトの引数の名前の一部だけが当たる物は判定に回す() {
+    let place = Place::new();
+    for command in [
+        // 関数の名前を渡しただけで人に出た文。
+        "bash TMP/fn.sh src/app.rs publish_with_images mention_prompt push_notify send_push",
+        "bash run.sh publish_with_images",
+        "./run.sh publish_all",
+        "./run.sh --quiet build-and-deploy",
+        "sh run.sh publishReleaseBundle",
+        "python3 scripts/check.py deploy:staging",
+        "bash run.sh publish_images.rs",
+        // 別のスクリプトの引数の中と、ほかの危ない部分との組み合わせ。
+        "./run.sh bash run.sh publish_all",
+        "frobnicate bash run.sh publish_all",
+        "docker compose exec app bash run.sh publish_all",
+        "python3 -c 'import os'; bash run.sh publish_all",
+        "bash run.sh publish_all; python3 -c 'import os'",
+        "git reset --hard; bash run.sh publish_all",
+        "bash run.sh publish_all; rm -rf $X",
+        "ls && bash run.sh publish_all | head",
+    ] {
+        let checked = place.check(command);
+        assert_eq!(
+            checked.outcome,
+            Outcome::Judge(CommandRisk::ScriptArgument),
+            "{command}"
+        );
+        // 「このセッションで許可」は同じ文だけに効かせる。
+        assert_eq!(checked.kinds, None, "{command}");
+    }
+    // 判定できなければ人に聞く。
+    assert_eq!(
+        CommandRisk::ScriptArgument.unjudged(),
+        crate::delegation::Unjudged::AskHuman
+    );
+}
+
+#[test]
+fn スクリプトの引数が公開や反映そのものなら人に聞く() {
+    let place = Place::new();
+    for (command, want) in [
+        ("bash run.sh publish", Publish),
+        ("bash run.sh Publish", Publish),
+        ("./run.sh release", Publish),
+        ("./run.sh deploy", Deploy),
+        ("./run.sh production", Deploy),
+        ("python3 scripts/check.py rollback", Deploy),
+        ("./run.sh bash run.sh deploy", Deploy),
+        // 後ろにそのものがある。
+        ("./run.sh publish_all publish", Publish),
+        ("./run.sh build-and-deploy production", Deploy),
+        // 別のスクリプトの名前と、1 つの引数に書いた文。
+        ("bash run.sh deploy.sh", Deploy),
+        ("bash run.sh 'cargo publish'", Publish),
+        // 判定に回す部分があっても、人に聞く部分が勝つ。
+        ("bash run.sh publish_all; npm publish", Publish),
+        ("bash run.sh publish_all cargo publish", Publish),
+        // スクリプトの名前とタスクランナー。
+        ("bash scripts/deploy.sh publish_all", Deploy),
+        ("make publish_all", Publish),
+        ("bash ./gradlew publishReleaseBundle", Publish),
+    ] {
+        assert_eq!(place.outcome(command), Outcome::Human(want), "{command}");
+    }
+}
+
 /// 安全な部分のどこに危ない部分を混ぜても、全体を危ない部分の重さで扱う。
 #[test]
 fn 危ない部分が_1_つでもあれば全体をその重さで扱う() {
@@ -1058,8 +1126,14 @@ fn 前のコマンドで外から取った物を動かすときは判定に回�
 fn ターミナルに打つ文は取り消せない操作だけを見る() {
     let place = Place::new();
     let found = |text: &str| irreversible_in(text, &place.around);
-    assert_eq!(found("git push --force\n"), Some(RewriteRemote));
-    assert_eq!(found("rm -rf ~/other\n"), Some(OutsideChange));
+    let human = |kind| Some(Outcome::Human(kind));
+    assert_eq!(found("git push --force\n"), human(RewriteRemote));
+    assert_eq!(found("rm -rf ~/other\n"), human(OutsideChange));
+    assert_eq!(found("bash ~/x/run.sh publish\n"), human(Publish));
+    assert_eq!(
+        found("bash ~/x/run.sh publish_all\n"),
+        Some(Outcome::Judge(CommandRisk::ScriptArgument))
+    );
     assert_eq!(found("ls\n"), None);
     // 今のフォルダが分からないので、相対パスは判定に任せる。
     assert_eq!(found("rm -rf x\n"), None);

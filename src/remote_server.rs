@@ -5910,7 +5910,16 @@ mod tests {
         until(|| app.depth(key) == 100).await;
         stream.send(Ws::text(r#"{"type":"check"}"#)).await.unwrap();
         while next_text(&mut stream).await.unwrap()["type"] != "alive" {}
-        assert!(!path.exists());
+        // 接続から時間がたつと、画面が動かないこのテストでは停止の行も書かれるので、件数の行だけを見る。
+        let summaries = || -> Vec<Value> {
+            std::fs::read_to_string(&path)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .filter(|line: &Value| line["kind"] == "summary")
+                .collect()
+        };
+        assert!(summaries().is_empty());
         // ここまでに起こした分を消す。
         for _ in 0..3 {
             ctx.run_ui(eframe::egui::RawInput::default(), |_| {})
@@ -5921,12 +5930,11 @@ mod tests {
         drop(stream);
         until(|| ctx.has_requested_repaint()).await;
         assert!(!app.watched());
-        let read = || std::fs::read_to_string(&path).unwrap_or_default();
-        until(|| read().ends_with('\n')).await;
-        let line: Value = serde_json::from_str(read().trim()).unwrap();
-        let opened = line["counts"]["open_list"].as_array().unwrap();
-        let count: u64 = opened.iter().filter_map(Value::as_u64).sum();
-        assert_eq!((&line["kind"], count), (&json!("summary"), 1));
+        until(|| !summaries().is_empty()).await;
+        let written = summaries();
+        assert_eq!(written.len(), 1);
+        let opened = written[0]["counts"]["open_list"].as_array().unwrap();
+        assert_eq!(opened.iter().filter_map(Value::as_u64).sum::<u64>(), 1);
     }
 
     #[tokio::test]

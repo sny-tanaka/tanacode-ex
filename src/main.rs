@@ -153,6 +153,8 @@ mod terminal_input;
 mod terminal_screen;
 mod terminal_view;
 #[cfg(test)]
+mod test_env;
+#[cfg(test)]
 mod test_wait;
 mod theme;
 mod thread_list;

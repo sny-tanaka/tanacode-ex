@@ -2,7 +2,7 @@
 //!
 //! 名前はデータベースの `thread_names` に 1 スレッド 1 行で置き、起動し直しても残します（チャンネルを消すと一緒に
 //! 消える）。起動したときに全部を手元に読むので、根の投稿が読み込んだ範囲（窓）より前でも、投稿を読まずに出せます。
-//! 名前の無いスレッドを何と呼ぶか（根の投稿の書き出し）は画面が決めます（`TanacodeApp::thread_label`）。
+//! 名前の無いスレッドを何と呼ぶか（根の投稿の書き出し）は画面が決めます（`Core::thread_label`）。
 
 use std::collections::BTreeMap;
 use unicode_segmentation::UnicodeSegmentation;

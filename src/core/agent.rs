@@ -344,7 +344,7 @@ pub(crate) struct Agent {
     /// 人が書いた物だけを集めた物。人の文でない依頼（予約・ほかのエージェントの投稿など）で動くとき、判定に別に見せる。
     /// 保存しない。
     pub(crate) user_words: crate::judge::UserWords,
-    /// 今の（終わっていれば最後の）作業の ID（`TanacodeApp::works`）。答えと再開で続けた作業は同じ ID になる。
+    /// 今の（終わっていれば最後の）作業の ID（`Core::works`）。答えと再開で続けた作業は同じ ID になる。
     pub(crate) work: String,
     /// 次に始める依頼の出どころ（`start_run` の頭で取り出す）。
     pub(crate) starting: crate::work_words::Starting,
@@ -491,7 +491,7 @@ pub(crate) struct Agent {
     /// 作業の切れ目で渡し、まだ届いたと分かっていない依頼（`steer`）。保存では順番待ちの先頭に入れます。
     pub(crate) handing: Option<crate::steer::Handing>,
     /// 作業の途中で CLI に渡したが、届いたか分からない依頼。人が「もう一度送信」か × を選ぶまで始めません。投稿の依頼は
-    /// ここに残さず、投稿の下に出します（`TanacodeApp::settle_unsure`）。
+    /// ここに残さず、投稿の下に出します（`Core::settle_unsure`）。
     pub(crate) unsure: Vec<Delivery>,
     /// いまの作業に途中で届けてよい依頼の場所。無ければ、どの依頼も作業の後に届けます。
     pub(crate) steer_place: Option<crate::steer::Place>,
@@ -525,10 +525,10 @@ pub(crate) struct Agent {
     /// 進まないまま続けて利用枠の上限に当たった回数（戻る時刻が分からないときの待ち時間を延ばす）。保存しません。
     pub(crate) limit_retries: u32,
     /// 会話（`items`・`history`）を DB から読んであるか。`Held::Header` の間は、どちらも DB にだけあり、ここに足した
-    /// 行は、読むとき（`TanacodeApp::read_conversation`）に DB の行の後ろへつなぎます。
+    /// 行は、読むとき（`Core::read_conversation`）に DB の行の後ろへつなぎます。
     pub(crate) held: store::Held,
     /// 最後に会話が要った（開いていた・動いていた）時刻。`None` は読んだばかりで、次の見回りから数え始める
-    /// （`TanacodeApp::release_conversations`）。
+    /// （`Core::release_conversations`）。
     pub(crate) needed_at: Option<f64>,
     /// 見出しだけの間に最後に保存した（か、DB から読んだ）見出し。変わっていなければ書かない（`store_agent`）。
     pub(crate) saved_header: Option<StoredAgent>,

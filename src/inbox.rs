@@ -129,7 +129,7 @@ enum Body<'a> {
 pub(crate) struct Collected {
     pub items: Vec<Item>,
     /// 件数が `INBOX_BATCH_LIMIT` を超え、画面の糸では読まない本文。画面は、これを裏の糸に頼みます
-    /// （`TanacodeApp::send_inbox_bodies`）。
+    /// （`Core::send_inbox_bodies`）。
     pub wanted: Vec<(String, Vec<String>)>,
 }
 

@@ -350,3 +350,137 @@ fn 見ている場所は_開いているスレッドだけを見ているとみ�
     assert!(viewed.shows("c", None) && viewed.shows("c", Some("r")));
     assert!(!viewed.shows("c", Some("other")) && !viewed.shows("d", Some("r")));
 }
+
+/// マスターが 1 人いるチャンネルを持つコア。
+fn core_with_agent(dir: &std::path::Path) -> (Core, String) {
+    let (mut core, channel) = core_with_channel(dir);
+    let mut agent = Agent::new(1, "claude".to_owned(), None);
+    agent.channel.clone_from(&channel);
+    core.channels[0].master.clone_from(&agent.key);
+    core.channels[0].members = vec![agent.key.clone()];
+    core.agents.push(agent);
+    (core, channel)
+}
+
+fn new_post(text: &str, parent: Option<&str>) -> NewPost {
+    NewPost {
+        text: text.to_owned(),
+        parts: Default::default(),
+        parent: parent.map(str::to_owned),
+        images: PostImages::New(Vec::new()),
+        files: Vec::new(),
+        quote: None,
+    }
+}
+
+#[test]
+fn メンションは作業中なら受け箱に届いた順に残り_始められなければ_1_度だけ知らせる() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, _) = core_with_agent(dir.path());
+    let shown = Shown::default();
+    core.agents[0].busy = true;
+    for text in ["@claude 1 つ目", "@claude 2 つ目"] {
+        let (_, mentions) = core.publish_with_images(0, Member::User, new_post(text, None), &shown);
+        assert_eq!(mentions, [Member::Agent(core.agents[0].key.clone())]);
+    }
+    let texts = |core: &Core| -> Vec<String> {
+        let inbox = core.agents[0].inbox.iter();
+        inbox.map(|delivery| delivery.text.clone()).collect()
+    };
+    assert_eq!(texts(&core), ["@claude 1 つ目", "@claude 2 つ目"]);
+    assert_eq!(stored(dir.path()).posts.len(), 2);
+    assert!(
+        !core
+            .take_effects()
+            .iter()
+            .any(|effect| matches!(effect, Effect::Warning(_) | Effect::Failure(_)))
+    );
+    // 手が空いても、作業フォルダが無いので始められない。依頼は順番のまま残り、知らせは重ねない。
+    core.agents[0].busy = false;
+    core.start_idle_inboxes(&shown);
+    core.start_idle_inboxes(&shown);
+    assert_eq!(texts(&core), ["@claude 1 つ目", "@claude 2 つ目"]);
+    assert!(!core.agents[0].busy);
+    let warnings = core.take_effects().into_iter();
+    let warnings = warnings.filter(|effect| matches!(effect, Effect::Warning(_)));
+    assert_eq!(warnings.count(), 1);
+}
+
+#[test]
+fn 始められなかったメンションは会話に残り_その会話を出していなければ未読になる() {
+    for open in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, _) = core_with_agent(dir.path());
+        let shown = Shown {
+            conversation: open.then(|| core.agents[0].key.clone()),
+            ..Shown::default()
+        };
+        core.publish_with_images(0, Member::User, new_post("@claude お願い", None), &shown);
+        assert!(matches!(
+            core.agents[0].items.last(),
+            Some(ChatItem::Notice {
+                kind: crate::store::NoticeKind::Error,
+                ..
+            })
+        ));
+        assert_eq!(core.agents[0].unread, !open);
+    }
+}
+
+#[test]
+fn 人へのメンションは_見ている場所なら知らせず_ほかのアプリを使っていれば_os_にも通知する() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, channel) = core_with_agent(dir.path());
+    core.settings.notifications = true;
+    let author = Member::Agent(core.agents[0].key.clone());
+    let text = format!("@{} できました", core.user_name());
+    let mut send = |place: Option<ViewedPlace>, focused: bool| {
+        core.viewing.focused = focused;
+        let shown = Shown {
+            place,
+            ..Shown::default()
+        };
+        core.publish_with_images(0, author.clone(), new_post(&text, None), &shown);
+        let effects = core.take_effects();
+        let os = effects.iter().filter(|effect| {
+            matches!(effect, Effect::OsNotice { target, .. }
+                if *target == NoticeTarget::Place(channel.clone(), None))
+        });
+        (core.notices.len(), os.count())
+    };
+    let viewed = ViewedPlace {
+        channel: channel.clone(),
+        thread: None,
+    };
+    assert_eq!(send(Some(viewed), true), (0, 0));
+    assert_eq!(send(None, true), (1, 0));
+    assert_eq!(send(None, false), (2, 1));
+}
+
+#[test]
+fn 使っていない会話だけを_時間が経ってからメモリから外す() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, _) = core_with_agent(dir.path());
+    core.agents[0].items.push(ChatItem::User("依頼".to_owned()));
+    let key = core.agents[0].key.clone();
+    let shown = OpenConversations {
+        shown: vec![key.clone()],
+        ..Default::default()
+    };
+    let used = OpenConversations {
+        used: [key].into(),
+        ..Default::default()
+    };
+    let closed = OpenConversations::default();
+    let late = RELEASE_CONVERSATION_AFTER * 2.0;
+    assert_eq!(core.release_conversations(0.0, &shown), None);
+    assert_eq!(core.release_conversations(late, &used), None);
+    let wait = core.release_conversations(late, &closed).unwrap();
+    assert_eq!(wait.as_secs_f64(), RELEASE_CONVERSATION_AFTER);
+    assert_eq!(core.agents[0].items.len(), 1);
+    core.release_conversations(late + RELEASE_CONVERSATION_AFTER, &closed);
+    assert!(core.agents[0].items.is_empty());
+    // 出したら読み戻す。
+    core.release_conversations(late * 2.0, &shown);
+    assert_eq!(core.agents[0].items.len(), 1);
+}

@@ -42498,6 +42498,66 @@ mod tests {
         assert_eq!(agent.answered.len(), 1);
     }
 
+    /// 手放されたとき、見ている物がまだ残っていたかを伝えます。
+    struct DropOrder {
+        agent: std::sync::Weak<mcp::McpHub>,
+        screen: std::sync::Weak<str>,
+        seen: Sender<(bool, bool)>,
+    }
+
+    impl Drop for DropOrder {
+        fn drop(&mut self) {
+            let agent = self.agent.upgrade().is_some();
+            let screen = self.screen.upgrade().is_some();
+            let _ = self.seen.send((agent, screen));
+        }
+    }
+
+    #[test]
+    fn 閉じると_起動している途中の_cli_を_エージェントとほかの状態より先に止める() {
+        let dir = workspace();
+        let app = empty_app(false, dir.path());
+        let screen: Arc<str> = Arc::from("icon");
+        app.remote_user_icon
+            .replace(Some((String::new(), screen.clone())));
+        let (seen, order) = mpsc::channel();
+        let guard = DropOrder {
+            agent: Arc::downgrade(&app.agent().mcp),
+            screen: Arc::downgrade(&screen),
+            seen,
+        };
+        drop(screen);
+        let (started, pid) = mpsc::channel();
+        app.core.rt.spawn(async move {
+            let _guard = guard;
+            // 起動中の CLI の代わり。
+            let mut child = tokio::process::Command::new("sleep")
+                .arg("60")
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            started.send(child.id().unwrap()).unwrap();
+            let _ = child.wait().await;
+        });
+        let pid = pid.recv_timeout(Duration::from_secs(10)).unwrap();
+        let alive = || {
+            std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .is_ok_and(|out| {
+                    let stat = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                    !stat.is_empty() && !stat.starts_with('Z')
+                })
+        };
+        assert!(alive());
+        drop(app);
+        assert_eq!(
+            order.recv_timeout(Duration::from_secs(10)),
+            Ok((true, true))
+        );
+        crate::test_wait::until("起動していたプロセスの終了", || !alive());
+    }
+
     #[test]
     fn 無くなったカードの書きかけは_次のカードを待たずに消す() {
         let dir = workspace();

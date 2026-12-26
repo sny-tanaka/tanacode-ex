@@ -243,7 +243,7 @@ fn sample_app(workspace: &std::path::Path) -> TanacodeApp {
         ("ollama", vec!["qwen3:14b", "llama4:8b"]),
     ];
     for (id, list) in models {
-        app.models_by_connection.insert(
+        app.core.models_by_connection.insert(
             id.to_owned(),
             Ok(list.into_iter().map(str::to_owned).collect()),
         );
@@ -2873,8 +2873,8 @@ fn screenshots() {
             logged_in: Some(true),
             auth_method: Some("claude.ai".to_owned()),
         };
-        app.claude_version.learn(&status);
-        app.cli_status.insert(profile.id, status);
+        app.core.claude_version.learn(&status);
+        app.core.cli_status.insert(profile.id, status);
     }
     shoot_with("08h-claude-version-older", |app, _| older(app));
     shoot_acting(

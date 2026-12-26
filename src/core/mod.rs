@@ -11,6 +11,7 @@ mod answers;
 mod archive;
 mod asks;
 mod clock;
+mod config;
 mod conversations;
 mod delivery;
 mod events;
@@ -47,6 +48,7 @@ pub(crate) use answers::declines;
 pub(crate) use archive::{PruneWait, gate_allows_delete};
 pub(crate) use asks::{elicitation_id, remote_card_id, this_run};
 pub(crate) use clock::{Clock, SYNC_TICK};
+pub(crate) use config::RestartReply;
 #[cfg(test)]
 pub(crate) use conversations::{
     READ_RETRY_FIRST, READ_RETRY_MAX, RELEASE_CONVERSATION_AFTER, read_retry_wait,
@@ -386,6 +388,27 @@ pub(crate) struct Core {
     /// 「フォルダの外」の一覧に載せない一時フォルダ（`outside_reads::temp_dirs`。テストは一時フォルダの中のファイルで
     /// 確かめるので、空に差し替える）。
     pub outside_temp_dirs: Vec<PathBuf>,
+    /// どのエージェントの物でもない出来事（モデルの一覧、CLI の状態など）の送り口と受け口。
+    pub tx: crate::runtime::UiSender,
+    pub rx: Receiver<crate::runtime::UiEvent>,
+    pub cli_status: HashMap<String, crate::provider::CliStatus>,
+    /// Claude Code CLI のバージョンの覚えと確かめ直し（版の印の正本。接続を読み直している間も前の版を残す）。
+    pub claude_version: crate::claude_version::Watch,
+    /// 接続ごと（接続の ID）のモデルの一覧と、読めなかった訳。
+    pub models_by_connection: HashMap<String, Result<Vec<String>, String>>,
+    /// 一覧を読みに行っている接続（同じ接続を重ねて読みに行かない）。
+    pub models_pending: HashSet<String>,
+    /// 起動コマンドのある接続のうち、サーバーが止まっていてモデルの一覧をまだ読んでいない物（失敗とは違う色で出す）。
+    pub servers_asleep: HashSet<String>,
+    /// 接続ごとの、最後に読めたモデルの一覧（起動コマンドのある接続のサーバーが止まっている間に使う。別のサーバーに変えたら
+    /// 捨てる）。
+    pub models_known: HashMap<String, Vec<String>>,
+    /// Homebrew での更新（ふつうに起動したときだけ。テストでは None）。
+    pub updater: Option<crate::app_update::Updater>,
+    /// 「再起動して更新」を押した（閉じたら入れ替えて起動し直す）。
+    pub update_relaunch: bool,
+    /// いちばん新しく始めた待ち合わせの種類（待ち終わって閉じるまでの間も、入力欄の文や印を選ぶのに使う）。
+    pub wait_after: crate::update_wait::AfterWait,
     /// 画面がまだ受け取っていない依頼。
     effects: Vec<Effect>,
 }
@@ -418,6 +441,7 @@ impl Core {
             browsers,
             background,
         } = stored;
+        let (tx, rx) = crate::wake::channel();
         let dir = data_dir.as_deref();
         let window = Worker::new(dir.filter(|_| db.is_some()).map(db::path_in));
         let saved_posts = channels
@@ -523,6 +547,17 @@ impl Core {
             lsp: crate::lsp::LspManager::shared(),
             claude_settings_roots: crate::claude_settings::Roots::system(),
             outside_temp_dirs: crate::outside_reads::temp_dirs(),
+            tx,
+            rx,
+            cli_status: HashMap::new(),
+            claude_version: Default::default(),
+            models_by_connection: HashMap::new(),
+            models_pending: HashSet::new(),
+            servers_asleep: HashSet::new(),
+            models_known: HashMap::new(),
+            updater: None,
+            update_relaunch: false,
+            wait_after: crate::update_wait::AfterWait::Relaunch,
             effects: Vec::new(),
         }
     }

@@ -8,8 +8,7 @@
 //! （`provider::cli_status`）と、`RECHECK_SECS` ごとの確かめ直し（`provider::claude_version`。`--version`
 //! だけを動かす）で覚え直し、接続を読み直している間も前の版を出し続けます。
 
-use crate::{ProviderKind, icons::Icon, provider::CliStatus, theme};
-use eframe::egui::Color32;
+use crate::{ProviderKind, provider::CliStatus};
 use std::cmp::Ordering;
 
 /// tanacode-ex で動作を確かめた Claude Code の版。版の数の正本はここだけです（`docs/architecture.md` の
@@ -43,25 +42,6 @@ impl VersionMatch {
             Ordering::Equal => Self::Same,
             Ordering::Greater => Self::Newer,
             Ordering::Less => Self::Older,
-        }
-    }
-
-    /// 印のアイコン。同じならチェック、新しいときは ↑、古いときは ↓、見つからないときは !（どれも丸で囲む）。
-    pub(crate) fn icon(self) -> Icon {
-        match self {
-            Self::Same => Icon::CheckCircle,
-            Self::Newer => Icon::ArrowUpCircle,
-            Self::Older => Icon::ArrowDownCircle,
-            Self::Missing => Icon::AlertCircle,
-        }
-    }
-
-    /// 印の色。同じなら成功の色、新しいときは注意、古いときと見つからないときは危ない色（tanacode と同じ）。
-    pub(crate) fn color(self) -> Color32 {
-        match self {
-            Self::Same => theme::OK,
-            Self::Newer => theme::WARN,
-            Self::Older | Self::Missing => theme::DANGER,
         }
     }
 

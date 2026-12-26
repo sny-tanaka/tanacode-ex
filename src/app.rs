@@ -8,12 +8,12 @@ use crate::core::{
     Command, Core, Effect, Failure, Followers, Handed, Invited, KeptPosts, LOADED_AT,
     MAX_TITLE_CHARS, MasterSwapBlock, MentionNotice, NOTICE_TEXT_CHARS, NewPost, NoticeTarget,
     OpenConversations, PendingElicitation, PendingPermission, PendingQuestion, PostChangeError,
-    PostImages, QueueEnd, RestoreRefusal, SYNC_TICK, ScheduleChange, SecretCard, Shown, Stored,
-    ToolRow, ToolState, TurnKind, ViewedPlace, WaitingSkill, WantError, Widening, WorkflowView,
-    body_preview, chat_item, elicitation_id, entry, find_persona, first_line, head_hidden,
-    inline_images, later_failure, local_parts, master_note_text, one_line, permission_plain,
-    permission_summary, permission_title_key, post_clock, remote_card_id, settings_workspace,
-    short_tokens, this_run,
+    PostImages, QueueEnd, RestartReply, RestoreRefusal, SYNC_TICK, ScheduleChange, SecretCard,
+    Shown, Stored, ToolRow, ToolState, TurnKind, ViewedPlace, WaitingSkill, WantError, Widening,
+    WorkflowView, body_preview, chat_item, elicitation_id, entry, find_persona, first_line,
+    head_hidden, inline_images, later_failure, local_parts, master_note_text, one_line,
+    permission_plain, permission_summary, permission_title_key, post_clock, remote_card_id,
+    settings_workspace, short_tokens, this_run,
 };
 // テストが、コアの処理を直接確かめるのに使う。
 use crate::judge::{InsertedText, Task, TextPart, UserText};
@@ -1094,8 +1094,6 @@ pub(crate) struct TanacodeApp {
     /// 変わったら、覚えを全部捨てる（`forget_row_heights`）。
     row_heights_epoch: u64,
     /// モデルの一覧など、アプリ全体の出来事。
-    tx: runtime::UiSender,
-    rx: Receiver<UiEvent>,
     /// 接続先の設定の、コンテキストの大きさの欄。
     context_window_input: String,
     /// 設定の「1Password のアイテム（サイトごと）」に足す、サイトとリンクの欄。
@@ -1111,21 +1109,9 @@ pub(crate) struct TanacodeApp {
     /// Claude Code CLI の場所の入力欄と、接続（接続の ID）ごとに調べた状態（調べ終わるまでは無い）。
     /// ログインは接続の設定フォルダごとに分かれるので、接続ごとに持ちます。
     claude_path: String,
-    cli_status: HashMap<String, CliStatus>,
-    /// Claude Code CLI の版の覚えと確かめ直し（版の印の正本。接続を読み直している間も前の版を残す）。
-    claude_version: crate::claude_version::Watch,
     /// エクスプローラーの末尾に出す Claude の設定ファイル（読んだときのワークスペースと設定のフォルダ・一覧・時刻）。
     /// `claude_settings::RELOAD_SECS` ごとと、エクスプローラーの読み直しで読み直す。
     claude_settings: crate::claude_settings::Loader,
-    /// 接続ごと（接続の ID）のモデルの一覧と、読めなかった訳。
-    models_by_connection: HashMap<String, Result<Vec<String>, String>>,
-    /// 一覧を読みに行っている接続（同じ接続を重ねて読みに行かない）。
-    models_pending: HashSet<String>,
-    /// 起動コマンドのある接続のうち、サーバーが止まっていてモデルの一覧をまだ読んでいない物（失敗とは違う色で出す）。
-    servers_asleep: HashSet<String>,
-    /// 接続ごとの、最後に読めたモデルの一覧（起動コマンドのある接続のサーバーが止まっている間に使う。別のサーバーに変えたら
-    /// 捨てる）。
-    models_known: HashMap<String, Vec<String>>,
     /// 「判定に使うモデル」で選んだが、モデルがまだ決まっていない接続（一覧を待っている・読めない間）。モデルが
     /// 決まるまで保存しない（空のモデルを保存しない）。保存しない。
     judge_connection_pending: Option<String>,
@@ -1313,14 +1299,8 @@ pub(crate) struct TanacodeApp {
     click_shield: Option<(egui::Pos2, f64)>,
     /// 受け止めたクリックで入力欄からキーが外れたら、戻す先（引用の操作のあと）。
     shield_focus: Option<ComposerKey>,
-    /// Homebrew での更新（ふつうに起動したときだけ。テストでは None）。
-    updater: Option<crate::app_update::Updater>,
     /// 同梱した物の許諾の文の入口のページ（`.app` で動いているときだけ）。
     licenses_page: Option<PathBuf>,
-    /// 「再起動して更新」を押した（閉じたら入れ替えて起動し直す）。
-    update_relaunch: bool,
-    /// いちばん新しく始めた待ち合わせの種類（待ち終わって閉じるまでの間も、入力欄の文や印を選ぶのに使う）。
-    wait_after: crate::update_wait::AfterWait,
     /// 閉じるときの更新で待つ間に「更新せずに止めて閉じる」を選び、閉じに行っている。入れ替えず、続きの予約を外し、
     /// 止めたエージェントに「途中で止まった」の印を付けるのは、閉じる直前（`prepare_quit`）。閉じるのを取りやめたら戻す。
     quit_plain: bool,
@@ -1567,11 +1547,11 @@ impl TanacodeApp {
             .ok()
             .and_then(|exe| exe.ancestors().nth(3).map(Path::to_path_buf));
         if let Some(bundle) = bundle {
-            app.updater = Some(crate::app_update::Updater::start(
+            app.core.updater = Some(crate::app_update::Updater::start(
                 bundle,
                 env!("CARGO_PKG_VERSION"),
                 data_dir,
-                Some(cc.egui_ctx.clone()),
+                Some(repaint_of(&cc.egui_ctx)),
             ));
         }
         app
@@ -1614,7 +1594,6 @@ impl TanacodeApp {
             let ctx = ctx.clone();
             crate::wake::install(move || ctx.request_repaint())
         };
-        let (tx, rx) = crate::wake::channel();
         let l = L10n::load(is_ja);
         crate::locale::set_japanese(is_ja);
         // ツールが作った画像と PDF のうち、どの保存した会話も指していない古い物を裏で片付ける（データのフォルダが
@@ -1832,8 +1811,6 @@ impl TanacodeApp {
             shown_place: ShownPlace::default(),
             row_heights: virtual_rows::Registry::default(),
             row_heights_epoch: 0,
-            tx,
-            rx,
             core,
             toasts: {
                 let mut toasts = Toasts::default();
@@ -1845,13 +1822,7 @@ impl TanacodeApp {
             #[cfg(test)]
             last_error: String::new(),
             claude_path,
-            cli_status: HashMap::new(),
-            claude_version: Default::default(),
             claude_settings: Default::default(),
-            models_by_connection: HashMap::new(),
-            models_pending: HashSet::new(),
-            servers_asleep: HashSet::new(),
-            models_known: HashMap::new(),
             judge_connection_pending: None,
             settings_page: None,
             connection_form: None,
@@ -1951,10 +1922,7 @@ impl TanacodeApp {
             phone_sends: VecDeque::new(),
             click_shield: None,
             shield_focus: None,
-            updater: None,
             licenses_page: None,
-            update_relaunch: false,
-            wait_after: crate::update_wait::AfterWait::Relaunch,
             quit_plain: false,
             day_clock: store::now_secs,
             // テストの中では本物を起動し直さない（`prepare_quit` を呼ぶテストが、終わったあとにアプリを開かないように）。
@@ -2279,10 +2247,10 @@ impl TanacodeApp {
         if !has_claude {
             return;
         }
-        let Some(ticket) = self.claude_version.start_due(now) else {
+        let Some(ticket) = self.core.claude_version.start_due(now) else {
             return;
         };
-        let tx = self.tx.clone();
+        let tx = self.core.tx.clone();
         self.core.rt.spawn(async move {
             let version = provider::claude_version().await;
             let _ = tx.send(UiEvent::ClaudeVersion(ticket, version));
@@ -2305,12 +2273,12 @@ impl TanacodeApp {
             return;
         };
         let connection = Connection::of(&profile, None);
-        let tx = self.tx.clone();
-        self.servers_asleep.remove(id);
-        self.models_by_connection.remove(id);
-        self.models_pending.insert(id.to_owned());
+        let tx = self.core.tx.clone();
+        self.core.servers_asleep.remove(id);
+        self.core.models_by_connection.remove(id);
+        self.core.models_pending.insert(id.to_owned());
         if connection.kind.uses_cli() {
-            self.cli_status.remove(id);
+            self.core.cli_status.remove(id);
         }
         self.core.rt.spawn(async move {
             let kind = connection.kind;
@@ -2691,10 +2659,11 @@ impl TanacodeApp {
                 let state = ConnectionState {
                     ready: provider::ready(profile),
                     logged_in: self
+                        .core
                         .cli_status
                         .get(&profile.id)
                         .and_then(|status| status.logged_in),
-                    models: self.models_by_connection.get(&profile.id).cloned(),
+                    models: self.core.models_by_connection.get(&profile.id).cloned(),
                 };
                 (profile.id.clone(), state)
             })
@@ -2714,7 +2683,7 @@ impl TanacodeApp {
             personas,
             update: crate::config_tools::UpdateView {
                 current: env!("CARGO_PKG_VERSION").to_owned(),
-                status: self.updater.as_ref().map(|updater| updater.status()),
+                status: self.core.updater.as_ref().map(|updater| updater.status()),
             },
             new_id: store::new_id(),
             now: store::now_secs(),
@@ -8092,10 +8061,10 @@ impl TanacodeApp {
             }
             self.focus_window = true;
         }
-        while let Ok(event) = self.rx.try_recv() {
+        while let Ok(event) = self.core.rx.try_recv() {
             match event {
                 UiEvent::Models(id, models) => {
-                    self.models_pending.remove(&id);
+                    self.core.models_pending.remove(&id);
                     // 既定の接続の一覧が届き、既定のモデルが無ければ、その先頭にする。
                     if self
                         .core
@@ -8106,22 +8075,22 @@ impl TanacodeApp {
                         self.core.model = models.first().cloned().unwrap_or_default();
                         self.persist();
                     }
-                    self.models_known.insert(id.clone(), models.clone());
-                    self.models_by_connection.insert(id, Ok(models));
+                    self.core.models_known.insert(id.clone(), models.clone());
+                    self.core.models_by_connection.insert(id, Ok(models));
                 }
                 UiEvent::ModelsFailed(id, message) => {
-                    self.models_pending.remove(&id);
-                    self.models_by_connection.insert(id, Err(message));
+                    self.core.models_pending.remove(&id);
+                    self.core.models_by_connection.insert(id, Err(message));
                 }
                 UiEvent::ModelsAsleep(id) => {
-                    self.models_pending.remove(&id);
+                    self.core.models_pending.remove(&id);
                     // 止まっている間は、前に読めた一覧をそのまま使う。
-                    let models = self.models_known.get(&id).cloned();
+                    let models = self.core.models_known.get(&id).cloned();
                     if models.is_none() {
-                        self.servers_asleep.insert(id.clone());
+                        self.core.servers_asleep.insert(id.clone());
                     }
                     let models = models.ok_or_else(|| self.core.l.t("server_asleep"));
-                    self.models_by_connection.insert(id, models);
+                    self.core.models_by_connection.insert(id, models);
                 }
                 UiEvent::CliStatus(id, status) => {
                     if self
@@ -8129,12 +8098,12 @@ impl TanacodeApp {
                         .connection_profile(&id)
                         .is_some_and(|profile| profile.kind == ProviderKind::Claude)
                     {
-                        self.claude_version.learn(&status);
+                        self.core.claude_version.learn(&status);
                     }
-                    self.cli_status.insert(id, status);
+                    self.core.cli_status.insert(id, status);
                 }
                 UiEvent::ClaudeVersion(ticket, version) => {
-                    self.claude_version.finish(ticket, version);
+                    self.core.claude_version.finish(ticket, version);
                 }
                 UiEvent::OpenUrl(url) => self.ctx.open_url(egui::OpenUrl::new_tab(url)),
                 _ => {}
@@ -8378,7 +8347,7 @@ impl TanacodeApp {
     /// バージョンの横の、更新の様子。Homebrew で入れていなければ何も出さない。
     fn update_mark(&mut self, ui: &mut Ui) {
         use crate::app_update::Status;
-        let Some(status) = self.updater.as_ref().map(|updater| updater.status()) else {
+        let Some(status) = self.core.updater.as_ref().map(|updater| updater.status()) else {
             return;
         };
         ui.add_space(tokens::SP_8);
@@ -8397,7 +8366,7 @@ impl TanacodeApp {
                 };
                 let label = format!("{tip}\n{}", self.core.l.t("update_check_now"));
                 if icon_button(ui, icon, ButtonStyle::Small, &label, true).clicked()
-                    && let Some(updater) = &self.updater
+                    && let Some(updater) = &self.core.updater
                 {
                     updater.check_now();
                 }
@@ -8658,7 +8627,7 @@ impl TanacodeApp {
                 }
                 // Claude Code で動く接続なら、その左に CLI の版の印（版を知るまでは出さない）。
                 if let Some((profile, _)) = &connection
-                    && let Some((found, version)) = self.claude_version.mark(profile.kind)
+                    && let Some((found, version)) = self.core.claude_version.mark(profile.kind)
                 {
                     claude_version_mark(ui, found, version, &self.core.l, size);
                 }
@@ -15090,9 +15059,9 @@ impl TanacodeApp {
         if self.core.update_wait.is_some() {
             return;
         }
-        self.wait_after = after;
+        self.core.wait_after = after;
         if !self.update_waits_for_any() {
-            self.update_relaunch = after.relaunches();
+            self.core.update_relaunch = after.relaunches();
             self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
@@ -15103,7 +15072,7 @@ impl TanacodeApp {
     /// 閉じるときに更新する設定で、用意できた新しいバージョンがあるか（作業中のエージェントがいれば、閉じる前に区切りを待つ）。
     fn updates_on_quit(&self) -> bool {
         self.core.settings.update_on_quit
-            && self.updater.as_ref().is_some_and(|updater| {
+            && self.core.updater.as_ref().is_some_and(|updater| {
                 matches!(updater.status(), crate::app_update::Status::Ready(_))
             })
     }
@@ -15128,7 +15097,7 @@ impl TanacodeApp {
         self.core
             .update_wait
             .as_ref()
-            .map_or(self.wait_after, |wait| wait.after)
+            .map_or(self.core.wait_after, |wait| wait.after)
     }
 
     /// 待ち合わせの見回り（毎フレーム）。待つ間に動き出したエージェントにも合図を出し、全員の手が空いたら、
@@ -15138,7 +15107,7 @@ impl TanacodeApp {
         if !self.update_waits_for_any() {
             if let Some(wait) = self.core.update_wait.take() {
                 // 「閉じるときに更新」で閉じたなら、入れ替えて閉じる（起動し直さない。`prepare_quit` が入れ替える）。
-                self.update_relaunch = wait.after.relaunches();
+                self.core.update_relaunch = wait.after.relaunches();
                 self.core.update_resumes = wait.into_stopped();
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -15319,13 +15288,14 @@ impl TanacodeApp {
         self.save_all();
         self.stop_language_servers();
         let upgrading = !self.quit_plain
-            && (self.update_relaunch || self.core.settings.update_on_quit)
+            && (self.core.update_relaunch || self.core.settings.update_on_quit)
             && self
+                .core
                 .updater
                 .as_ref()
-                .is_some_and(|updater| updater.upgrade_after_exit(self.update_relaunch));
+                .is_some_and(|updater| updater.upgrade_after_exit(self.core.update_relaunch));
         // 入れ替える版が無いまま起動し直すとき（`restart_app`）は、終わってから同じアプリを開き直すだけ。
-        if self.update_relaunch && !upgrading {
+        if self.core.update_relaunch && !upgrading {
             (self.relauncher)();
         }
     }
@@ -15349,7 +15319,7 @@ impl TanacodeApp {
     /// 閉じて入れ替えるのをやめた（閉じる前の確認で取りやめた、など）。区切りで止めたエージェントには、
     /// このアプリですぐ続きの予約を送り、止めていた受け箱を動かします。
     fn abandon_update(&mut self) {
-        self.update_relaunch = false;
+        self.core.update_relaunch = false;
         // 「更新せずに止めて閉じる」で閉じに行っていたなら、それも取りやめる（待ち合わせは、そのまま続く）。
         if std::mem::take(&mut self.quit_plain) {
             self.quit_busy_ok = false;
@@ -17092,7 +17062,7 @@ impl TanacodeApp {
                 .map(|profile| profile.id.clone())
                 .collect();
             for id in ids {
-                if !self.models_pending.contains(&id) {
+                if !self.core.models_pending.contains(&id) {
                     self.refresh_models_for(&id);
                 }
             }
@@ -17397,15 +17367,15 @@ impl TanacodeApp {
                 .show(ui);
         }
         for profile in &self.core.settings.connections {
-            let state = if self.models_pending.contains(&profile.id) {
+            let state = if self.core.models_pending.contains(&profile.id) {
                 (self.core.l.t("checking"), theme::TEXT_SECONDARY)
             } else {
-                match self.models_by_connection.get(&profile.id) {
+                match self.core.models_by_connection.get(&profile.id) {
                     Some(Ok(models)) => (
                         self.core.l.tn("connection_models", models.len()),
                         theme::TEXT_SECONDARY,
                     ),
-                    Some(Err(note)) if self.servers_asleep.contains(&profile.id) => {
+                    Some(Err(note)) if self.core.servers_asleep.contains(&profile.id) => {
                         (note.clone(), theme::TEXT_SECONDARY)
                     }
                     Some(Err(error)) => (error.clone(), theme::DANGER),
@@ -17475,7 +17445,7 @@ impl TanacodeApp {
                                     RichText::new(detail).small().color(theme::TEXT_SECONDARY),
                                 );
                                 if profile.kind.uses_cli()
-                                    && let Some(status) = self.cli_status.get(&profile.id)
+                                    && let Some(status) = self.core.cli_status.get(&profile.id)
                                     && status.path.is_some()
                                 {
                                     let (key, color) = cli_login_text(profile.kind, status);
@@ -17648,7 +17618,7 @@ impl TanacodeApp {
             return ModelList::Ready(Vec::new());
         };
         let icon = kind_icon(profile.kind);
-        match self.models_by_connection.get(&profile.id) {
+        match self.core.models_by_connection.get(&profile.id) {
             Some(Ok(list)) => ModelList::Ready(
                 list.iter()
                     .map(|name| SelectItem::new(Some(name.clone()), Mark::Icon(icon), name.clone()))
@@ -18037,8 +18007,8 @@ impl TanacodeApp {
                 if existing.base_url != profile.base_url
                     || existing.server.command != profile.server.command
                 {
-                    self.models_by_connection.remove(&profile.id);
-                    self.models_known.remove(&profile.id);
+                    self.core.models_by_connection.remove(&profile.id);
+                    self.core.models_known.remove(&profile.id);
                 }
                 Some(std::mem::replace(existing, profile))
             }
@@ -18060,8 +18030,8 @@ impl TanacodeApp {
             return Ok(());
         };
         let written = self.settle(written);
-        self.models_by_connection.remove(id);
-        self.models_known.remove(id);
+        self.core.models_by_connection.remove(id);
+        self.core.models_known.remove(id);
         if was_default {
             self.refresh_models();
         }
@@ -18079,7 +18049,7 @@ impl TanacodeApp {
     /// Homebrew で入れたときだけ: 終了するときに新しいバージョンを入れるか。
     fn update_section(&mut self, ui: &mut Ui) {
         use crate::app_update::Status;
-        let managed = self.updater.as_ref().is_some_and(|updater| {
+        let managed = self.core.updater.as_ref().is_some_and(|updater| {
             !matches!(updater.status(), Status::Detecting | Status::Unmanaged)
         });
         if !managed {
@@ -19731,7 +19701,7 @@ impl TanacodeApp {
             done: self.core.l.t("mcp_login_done_page"),
             failed: self.core.l.t("mcp_login_failed_page"),
         };
-        let tx = self.tx.clone();
+        let tx = self.core.tx.clone();
         let ctx = self.ctx.clone();
         self.core.rt.spawn(async move {
             let open = {
@@ -20146,12 +20116,12 @@ impl TanacodeApp {
             self.reload_models_for(id);
         }
         if let Some(id) = &connection_id {
-            match self.models_by_connection.get(id) {
+            match self.core.models_by_connection.get(id) {
                 // 一覧が届いていて、まだ選んでいなければ先頭を選んでおく（モデルの無い接続は既定の接続に戻ってしまうため）。
                 Some(Ok(list)) if edited.model.is_none() => {
                     edited.model = list.first().cloned();
                 }
-                None if !self.models_pending.contains(id) => self.refresh_models_for(id),
+                None if !self.core.models_pending.contains(id) => self.refresh_models_for(id),
                 _ => {}
             }
         }
@@ -21666,10 +21636,10 @@ impl TanacodeApp {
             self.reload_models_for(id);
         }
         if let Some(id) = &connection_id {
-            match self.models_by_connection.get(id) {
+            match self.core.models_by_connection.get(id) {
                 // 一覧が届いていて、まだ選んでいなければ先頭を選んでおく。
                 Some(Ok(list)) if model.is_none() => model = list.first().cloned(),
-                None if !self.models_pending.contains(id) => self.refresh_models_for(id),
+                None if !self.core.models_pending.contains(id) => self.refresh_models_for(id),
                 _ => {}
             }
         }
@@ -22405,7 +22375,7 @@ impl TanacodeApp {
             .connections
             .iter()
             .filter(|profile| profile.kind == kind)
-            .find_map(|profile| self.cli_status.get(&profile.id))
+            .find_map(|profile| self.core.cli_status.get(&profile.id))
             .cloned();
         Frame::new()
             .fill(theme::BG_PANEL)
@@ -22452,13 +22422,21 @@ impl TanacodeApp {
                 // 同じことを 2 度言わないよう出さない。
                 if claude
                     && !cli_missing
-                    && let Some((found, version)) = self.claude_version.mark(kind)
+                    && let Some((found, version)) = self.core.claude_version.mark(kind)
                 {
                     let reason = claude_version_reason(found, version, &self.core.l);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = tokens::SP_4;
-                        found.icon().show(ui, IconSize::Small, found.color());
-                        ui.prose(RichText::new(reason).small().color(found.color()));
+                        claude_version_icon(found).show(
+                            ui,
+                            IconSize::Small,
+                            claude_version_color(found),
+                        );
+                        ui.prose(
+                            RichText::new(reason)
+                                .small()
+                                .color(claude_version_color(found)),
+                        );
                     });
                 }
                 // CLI の場所を決められるのは Claude Code だけ（Codex は ChatGPT のアプリの中も探す）。
@@ -25902,35 +25880,6 @@ enum QueuedButton {
     Resend,
 }
 
-/// エージェントの `restart_app` の結果（エージェントに返す文は `text`）。
-#[derive(Debug, PartialEq, Eq)]
-enum RestartReply {
-    /// 待ち合わせを始めた。`busy` は区切りで止める、アプリ全体の作業中のエージェントの数（頼んだエージェントも含む）。
-    Started { busy: usize, update: bool },
-    /// もう待ち合わせの途中だった（二重に始めない）。
-    AlreadyWaiting(crate::update_wait::AfterWait),
-}
-
-impl RestartReply {
-    /// エージェントに返す文。
-    fn text(&self) -> String {
-        match self {
-            Self::Started { busy, update } => {
-                let what = if *update {
-                    "新しいバージョンに更新し、アプリを再起動します。"
-                } else {
-                    "アプリを再起動します。"
-                };
-                format!(
-                    "{what}アプリのすべての（ほかのチャンネルも含む）作業中のエージェント {busy} 人（あなたも）は、実行中のツールが終わったところで停止し、再起動後に続きから再開します。このターンはここで終了してください。"
-                )
-            }
-            Self::AlreadyWaiting(crate::update_wait::AfterWait::Quit) => "アプリは更新して終了するため、実行中の作業が一段落するのを待っています。このターンを終了してください。".to_owned(),
-            Self::AlreadyWaiting(_) => "アプリは再起動するため、実行中の作業が一段落するのを待っています。このターンを終了してください。".to_owned(),
-        }
-    }
-}
-
 /// 待ち合わせの種類の印。入れ替えるもの（更新）はアップデートの印、入れ替えずに起動し直すものは読み込み直しの印。
 fn wait_icon(after: crate::update_wait::AfterWait) -> Icon {
     match after {
@@ -26918,6 +26867,27 @@ fn show_closed_tip(l: &L10n, show_closed: bool) -> String {
     format!("{}{}", l.t("memo_show_closed"), l.t(state))
 }
 
+/// 印のアイコン。同じならチェック、新しいときは ↑、古いときは ↓、見つからないときは !（どれも丸で囲む）。
+fn claude_version_icon(found: crate::claude_version::VersionMatch) -> Icon {
+    use crate::claude_version::VersionMatch;
+    match found {
+        VersionMatch::Same => Icon::CheckCircle,
+        VersionMatch::Newer => Icon::ArrowUpCircle,
+        VersionMatch::Older => Icon::ArrowDownCircle,
+        VersionMatch::Missing => Icon::AlertCircle,
+    }
+}
+
+/// 印の色。同じなら成功の色、新しいときは注意、古いときと見つからないときは危ない色（tanacode と同じ）。
+fn claude_version_color(found: crate::claude_version::VersionMatch) -> egui::Color32 {
+    use crate::claude_version::VersionMatch;
+    match found {
+        VersionMatch::Same => theme::OK,
+        VersionMatch::Newer => theme::WARN,
+        VersionMatch::Older | VersionMatch::Missing => theme::DANGER,
+    }
+}
+
 /// Claude Code の版の印の理由の文（ツールチップと設定の欄）。
 fn claude_version_reason(
     found: crate::claude_version::VersionMatch,
@@ -26946,7 +26916,7 @@ fn claude_version_mark(
     let text_color = if found == crate::claude_version::VersionMatch::Same {
         theme::TEXT_SECONDARY
     } else {
-        found.color()
+        claude_version_color(found)
     };
     // 右から詰める並びの中でも「印 → 字」の順になるよう、自分で場所を取って描く。
     let galley = ui
@@ -26958,11 +26928,11 @@ fn claude_version_mark(
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     response.widget_info(|| WidgetInfo::labeled(Role::Label, true, &text));
     if ui.is_rect_visible(rect) {
-        found.icon().paint(
+        claude_version_icon(found).paint(
             ui,
             Pos2::new(rect.left() + icon_size.px() / 2.0, rect.center().y),
             icon_size,
-            found.color(),
+            claude_version_color(found),
         );
         ui.painter().galley(
             Pos2::new(
@@ -36578,7 +36548,7 @@ mod tests {
         let key = app.agent().key.clone();
         app.begin_update(0.0);
         // すぐには閉じず、区切りで止める合図を出して待つ。待つ間は受け箱を止める。
-        assert!(!app.update_relaunch);
+        assert!(!app.core.update_relaunch);
         assert!(app.core.update_wait.is_some());
         assert!(token.pausing());
         assert!(app.inbox_held(0));
@@ -36598,7 +36568,7 @@ mod tests {
         harness.run_steps(2);
         let app = harness.state_mut();
         assert!(app.core.update_wait.is_none());
-        assert!(app.update_relaunch);
+        assert!(app.core.update_relaunch);
         assert_eq!(app.core.update_resumes, vec![key.clone()]);
         // 閉じる直前に、起動し直したら続ける予約を入れる。
         app.schedule_update_resumes(true);
@@ -36663,7 +36633,7 @@ mod tests {
         app.handle_events(1.0);
         harness.run_steps(2);
         let app = harness.state_mut();
-        assert!(app.update_relaunch);
+        assert!(app.core.update_relaunch);
         assert_eq!(app.core.update_resumes, vec![key.clone()]);
         app.prepare_quit();
         assert_eq!(update_resumes_of(app, &key), 1);
@@ -36688,7 +36658,7 @@ mod tests {
         harness.get_by_label("閉じる").click();
         harness.run_steps(1);
         let app = harness.state_mut();
-        assert!(!app.quit_dialog && !app.update_relaunch);
+        assert!(!app.quit_dialog && !app.core.update_relaunch);
         assert!(app.core.update_resumes.is_empty());
         assert_eq!(update_resumes_of(app, &key), 1);
     }
@@ -39671,7 +39641,7 @@ mod tests {
         asked.name = "renamed".to_owned();
         asked.server.command = "rm -rf x".to_owned();
         let read = UiEvent::Models(saved.id.clone(), vec!["old".to_owned()]);
-        app.tx.send(read).unwrap();
+        app.core.tx.send(read).unwrap();
         app.handle_events(0.0);
         app.apply_config_change(crate::config_tools::Change::UpdateConnection(asked));
         let after = app.core.connection_profile(&saved.id).unwrap().clone();
@@ -39680,19 +39650,19 @@ mod tests {
         // サーバーが止まっていて読めなくても、同じサーバーなら前に読んだ一覧を使い、別の URL なら使わない。
         let listed = |app: &mut TanacodeApp| {
             let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
-            while app.models_pending.contains(&saved.id) {
+            while app.core.models_pending.contains(&saved.id) {
                 assert!(std::time::Instant::now() < until, "一覧が届かない");
                 std::thread::sleep(std::time::Duration::from_millis(5));
                 app.handle_events(0.0);
             }
-            app.models_by_connection[&saved.id].clone().ok()
+            app.core.models_by_connection[&saved.id].clone().ok()
         };
         assert_eq!(listed(&mut app), Some(vec!["old".to_owned()]));
         let mut moved = after.clone();
         moved.base_url = "http://127.0.0.1:7/v1".to_owned();
         app.apply_config_change(crate::config_tools::Change::UpdateConnection(moved));
         assert_eq!(listed(&mut app), None);
-        assert!(app.servers_asleep.contains(&saved.id));
+        assert!(app.core.servers_asleep.contains(&saved.id));
         // ほかの種類の接続には残さない。
         app.save_connection(&form(None, "~/start.sh", ProviderKind::Ollama))
             .unwrap();
@@ -39959,7 +39929,7 @@ mod tests {
         let mut harness = harness(app);
         harness.run_steps(2);
         let app = harness.state_mut();
-        assert!(app.update_relaunch);
+        assert!(app.core.update_relaunch);
         // 入れ替える版が無い（更新を見ていない）ので、終わってから同じアプリを開き直す。
         app.prepare_quit();
         assert_eq!(RELAUNCHED.load(Ordering::SeqCst), 1);
@@ -40023,7 +39993,7 @@ mod tests {
         harness.get_by_label("再起動を中止").click();
         harness.run_steps(1);
         let app = harness.state_mut();
-        assert!(app.core.update_wait.is_none() && !app.update_relaunch);
+        assert!(app.core.update_wait.is_none() && !app.core.update_relaunch);
         assert!(!token.pausing());
         app.prepare_quit();
         assert_eq!(RELAUNCHED.load(Ordering::SeqCst), 0);
@@ -40093,7 +40063,7 @@ mod tests {
     fn 入れ替えずに起動し直す待ち合わせでは_入力欄の文と印も起動し直しのもの() {
         let (mut app, _dir, _key) = paused_for_update();
         app.core.update_wait = None;
-        app.wait_after = crate::update_wait::AfterWait::Restart;
+        app.core.wait_after = crate::update_wait::AfterWait::Restart;
         app.core.update_resumes = vec![app.agent().key.clone()];
         assert_eq!(app.hold_after().texts().send_later, "restart_send_later");
         assert_eq!(wait_icon(app.hold_after()), Icon::Reload);
@@ -40104,7 +40074,7 @@ mod tests {
             app.core.l.t("restart_queued_header")
         );
         // 閉じるときの更新では、次に開いたときに送る、の文。
-        app.wait_after = crate::update_wait::AfterWait::Quit;
+        app.core.wait_after = crate::update_wait::AfterWait::Quit;
         assert_eq!(
             app.hold_after().texts().send_later,
             "update_send_later_quit"
@@ -40193,7 +40163,7 @@ mod tests {
         let app = harness.state_mut();
         assert!(app.core.update_wait.is_none());
         // 起動し直さない（入れ替えは `update_on_quit` で閉じたあとに行う）。続きは次に開いたとき。
-        assert!(!app.update_relaunch);
+        assert!(!app.core.update_relaunch);
         assert_eq!(app.core.update_resumes, vec![key.clone()]);
         app.prepare_quit();
         assert_eq!(update_resumes_of(app, &key), 1);
@@ -40213,7 +40183,7 @@ mod tests {
         let mut harness = harness(app);
         harness.run_steps(2);
         let app = harness.state_mut();
-        assert!(app.update_relaunch);
+        assert!(app.core.update_relaunch);
         assert!(app.core.update_resumes.is_empty());
         app.prepare_quit();
         assert_eq!(update_resumes_of(app, &key), 0);
@@ -40486,12 +40456,12 @@ mod tests {
         let mut harness = harness(app);
         harness.run_steps(2);
         let app = harness.state_mut();
-        assert!(app.update_relaunch);
+        assert!(app.core.update_relaunch);
         assert!(app.core.update_resumes.is_empty());
         // 作業中のエージェントがいなければ、待たずにすぐ閉じる。
-        app.update_relaunch = false;
+        app.core.update_relaunch = false;
         app.begin_update(2.0);
-        assert!(app.update_relaunch);
+        assert!(app.core.update_relaunch);
         assert!(app.core.update_wait.is_none());
     }
 
@@ -40506,7 +40476,7 @@ mod tests {
         // まだ止まっていないうちにやめると、合図を取り消し、予約は入れない。
         app.cancel_update_wait();
         assert!(!token.pausing());
-        assert!(app.core.update_wait.is_none() && !app.update_relaunch);
+        assert!(app.core.update_wait.is_none() && !app.core.update_relaunch);
         assert!(app.core.scheduled.list(Some(&key)).is_empty());
         // 止まったあとでやめると、このアプリですぐ続ける予約を入れる。
         app.begin_update(1.0);
@@ -57143,7 +57113,8 @@ mod tests {
         let dir = workspace();
         let mut app = app_with_connections(&dir);
         let id = app.core.settings.connections[1].id.clone();
-        app.models_by_connection
+        app.core
+            .models_by_connection
             .insert(id.clone(), Ok(vec!["model-a".to_owned()]));
         let pick = |app: &mut TanacodeApp, judge: bool, connection: Option<&str>, model: &str| {
             phone_screen(
@@ -57978,7 +57949,8 @@ mod tests {
         );
         app.store_template(reviewer_template());
         let member = app.add_member(0, Some("t-reviewer"), None).unwrap();
-        app.models_by_connection
+        app.core
+            .models_by_connection
             .insert("claude".to_owned(), Ok(vec!["sonnet".to_owned()]));
 
         // 一覧は、名前・顔・接続とモデルの名前
@@ -58078,7 +58050,8 @@ mod tests {
         let dir = workspace();
         let mut app = ollama_app(dir.path());
         app.store_template(reviewer_template());
-        app.models_by_connection
+        app.core
+            .models_by_connection
             .insert("claude".to_owned(), Ok(vec!["sonnet".to_owned()]));
         let form = phone_definition(&mut app, json!({ "kind": "def_open", "definition": null }));
         for (field, changes) in [
@@ -58124,7 +58097,7 @@ mod tests {
             claude_dir: "/Users/me/.claude-secret".to_owned(),
             ..app.core.settings.connections[0].clone()
         });
-        app.models_by_connection.insert(
+        app.core.models_by_connection.insert(
             "own".to_owned(),
             Err("https://secret.example/v1?key=abc に届きません".to_owned()),
         );
@@ -66444,6 +66417,7 @@ mod tests {
         };
         let _ = harness
             .state()
+            .core
             .tx
             .send(UiEvent::CliStatus("claude".to_owned(), status));
         harness.state_mut().handle_events(0.0);
@@ -66451,7 +66425,7 @@ mod tests {
         harness.get_by_label_contains("/opt/tools/claude");
         harness.get_by_label_contains("billed to the API");
 
-        let _ = harness.state().tx.send(UiEvent::CliStatus(
+        let _ = harness.state().core.tx.send(UiEvent::CliStatus(
             "claude".to_owned(),
             CliStatus::default(),
         ));

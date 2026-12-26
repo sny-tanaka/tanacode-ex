@@ -172,7 +172,10 @@ impl TanacodeApp {
         if self.cleaning_worktrees.contains(key) {
             return refused(self.cleaning_restore_text(key));
         }
-        if self.delete_in_progress(crate::archive_retention::Kind::Agent, key) {
+        if self
+            .core
+            .delete_in_progress(crate::archive_retention::Kind::Agent, key)
+        {
             return refused(self.l.t("archive_restore_deleting"));
         }
         if self.restore_agent(key) {

@@ -206,7 +206,8 @@ impl TanacodeApp {
                 .map(|channel| channel.id.clone())
                 .collect();
             let archived: Vec<(String, String)> = if wanted.archived {
-                self.closed_archived_channels()
+                self.core
+                    .closed_archived_channels()
                     .into_iter()
                     .map(|(_, id, name)| (id, name))
                     .collect()

@@ -569,7 +569,7 @@ impl Core {
         }
         let held = &self.channels[index];
         if held.posts.first() != job.to {
-            // 範囲が動いた: 捨てて、まだ要る分を読み直す（範囲が動くのは、広げた・縮めたときだけなので終わる）。
+            // 範囲が動いた: 捨てて、まだ必要な分を読み直す（範囲が動くのは、広げた・縮めたときだけなので終わる）。
             return if self.request_widen(index) {
                 Widening::Unchanged
             } else {

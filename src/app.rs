@@ -4,9 +4,9 @@
 //! 画面は Runtime の出来事（`UiEvent`）を受けて描くだけで、会話の進行やツールの実行は持ちません。
 
 use crate::core::{
-    AddedPost, CandidateFacts, Command, Core, DeleteJob, Effect, Failure, KeptPosts,
-    PostChangeError, PostImages, PruneWait, SYNC_TICK, ScheduleChange, Stored, ViewedPlace,
-    WantError, Widening, build_candidates, gate_allows_delete, head_hidden,
+    AddedPost, AgentFacts, Command, Core, Effect, Failure, KeptPosts, PostChangeError, PostImages,
+    PruneDue, PruneWait, SYNC_TICK, ScheduleChange, Stored, ViewedPlace, WantError, Widening,
+    WorktreesDone, head_hidden,
 };
 use crate::judge::{InsertedText, Task, TaskSource, TextPart, UserText};
 use crate::jump_latest::JumpToLatest;
@@ -6342,10 +6342,6 @@ impl TanacodeApp {
         self.on_core(|core| core.change_post(channel, id, change))
     }
 
-    fn flushed_for_window(&mut self, index: usize) -> bool {
-        self.on_core(|core| core.flushed_for_window(index))
-    }
-
     fn flush_posts(&mut self, targets: &[usize]) -> HashSet<usize> {
         self.on_core(|core| core.flush_posts(targets))
     }
@@ -6409,7 +6405,10 @@ impl TanacodeApp {
                     return;
                 }
                 // 古いアーカイブとして消している最中は、待つよう知らせる（知らせは 1 つだけ）。
-                if self.delete_in_progress(crate::archive_retention::Kind::Agent, &key) {
+                if self
+                    .core
+                    .delete_in_progress(crate::archive_retention::Kind::Agent, &key)
+                {
                     self.notify_warning(self.l.t("archive_restore_deleting"));
                     return;
                 }
@@ -7621,7 +7620,7 @@ impl TanacodeApp {
         };
         let mut channels: Vec<(u64, String, String)> = match kind {
             ArchiveKind::Agents(_) => Vec::new(),
-            ArchiveKind::Channels => self.closed_archived_channels(),
+            ArchiveKind::Channels => self.core.closed_archived_channels(),
         };
         agents.sort_by_key(|item| std::cmp::Reverse(item.0));
         channels.sort_by_key(|item| std::cmp::Reverse(item.0));
@@ -7646,30 +7645,6 @@ impl TanacodeApp {
             .values()
             .filter(|agent| !agent.departed && agent.channel == channel)
             .count()
-    }
-
-    /// アーカイブして、いま開いていないチャンネルの（最後に変えた時刻・ID・名前）。
-    /// アーカイブの窓と、左の一覧の数の印の両方がここで絞り込みます。
-    fn closed_archived_channels(&self) -> Vec<(u64, String, String)> {
-        self.core
-            .db
-            .as_ref()
-            .and_then(|db| db.archived_channels().ok())
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|(_, id, _)| !self.core.channels.iter().any(|open| &open.id == id))
-            .collect()
-    }
-
-    /// アーカイブしたチャンネルの数（左の一覧の数の印）。数えたものを覚えておき、
-    /// チャンネルをアーカイブ・戻すときに数え直します（`archived_channel_count = None`）。
-    fn archived_channel_count(&mut self) -> usize {
-        if let Some(count) = self.core.archived_channel_count {
-            return count;
-        }
-        let count = self.closed_archived_channels().len();
-        self.core.archived_channel_count = Some(count);
-        count
     }
 
     /// アーカイブしたエージェント（キー）の、片付けられる worktree。専用の worktree（ブランチがある）で、フォルダが
@@ -7841,60 +7816,20 @@ impl TanacodeApp {
         }
     }
 
-    /// 古いアーカイブとして消している最中か: 糸に積んであるか、データベースに消し始めの印がある（途中で止まった
-    /// ものは、起動し直しても印で分かる）。消している最中のものは戻せません。
-    fn delete_in_progress(&self, kind: crate::archive_retention::Kind, id: &str) -> bool {
-        self.core.deleting.contains(&(kind, id.to_owned()))
-            || self
-                .core
-                .db
-                .as_ref()
-                .is_some_and(|db| db.deletion_started(kind, id))
-    }
-
     /// 古いアーカイブを片付ける頃なら片付けます（起動して `FIRST_DELAY_SECS` のあと、そのあとは `INTERVAL_SECS` ごと）。
     fn prune_archives_when_due(&mut self, now: f64) {
-        use crate::archive_retention::{FIRST_DELAY_SECS, INTERVAL_SECS};
-        let Some(at) = self.core.archive_prune_at else {
-            self.core.archive_prune_at = Some(now + FIRST_DELAY_SECS);
+        match self.core.prune_due(now) {
+            PruneDue::No => {}
             // 前に消し始めて途中で止まったものは、最初の片付けを待たずにすぐ消し切る。
-            self.resume_started_deletions();
-            return;
-        };
-        if now < at {
-            return;
+            PruneDue::Resume => self.resume_started_deletions(),
+            PruneDue::Prune => self.prune_archives(store::now_secs()),
         }
-        self.core.archive_prune_at = Some(now + INTERVAL_SECS);
-        self.prune_archives(store::now_secs());
     }
 
-    /// 今の「古いアーカイブを消す」の設定（このバージョンの知らない設定は、消さないものとして扱う）。
-    fn archive_retention(&self) -> crate::archive_retention::Retention {
-        self.core
-            .settings
-            .archive_retention
-            .unwrap_or(crate::archive_retention::Retention::Never)
-    }
-
-    /// アーカイブしたチャンネル（開いていないもの）の、消すかを決める様子。
-    /// 片付けのときに使う（6 時間ごとと、worktree が片付いたとき）。設定の画面の数え直しは裏の糸（`prune_preview`）。
-    fn prune_candidates(&self) -> Vec<crate::archive_retention::Candidate> {
-        self.core
-            .db
-            .as_ref()
-            .map(|db| build_candidates(db, &self.candidate_facts()))
-            .unwrap_or_default()
-    }
-
-    /// 消すかを決める材料のうち、画面が持っているものの写し。
-    fn candidate_facts(&self) -> CandidateFacts {
-        CandidateFacts {
-            open_channels: self
-                .core
-                .channels
-                .iter()
-                .map(|channel| channel.id.clone())
-                .collect(),
+    /// 古いアーカイブを消すかを決める材料のうち、画面側が持っている物。片付けや削除を始めると変わるので、判定のたびに
+    /// 作り直します（使い回さない）。
+    fn agent_facts(&self) -> AgentFacts {
+        AgentFacts {
             loaded: self
                 .agents
                 .iter()
@@ -7905,60 +7840,14 @@ impl TanacodeApp {
                 .union(&self.cleaning_worktrees)
                 .cloned()
                 .collect(),
-            scheduled: self.core.scheduled.clone(),
         }
     }
 
-    /// 設定の画面に出す、消すものの見通し（`decide` の結果から数える）。描くたびにデータベースを読まないよう覚えておき、
-    /// アーカイブ・戻す・消す・設定を変えたときと、`PREVIEW_REFRESH_SECS` ごとに数え直す。数え直しは裏の糸で動かし
-    /// （データベースとフォルダを読むため）、届くまでは前の見通しを返す。
+    /// 設定の画面に出す、消すものの見通し（`Core::refresh_preview`）。
     fn prune_preview(&mut self, now: f64) -> crate::archive_retention::Preview {
-        use crate::archive_retention::{PREVIEW_REFRESH_SECS, preview};
-        if let Some(receiver) = &self.core.prune_preview.loading {
-            match receiver.try_recv() {
-                Ok(shown) => {
-                    self.core.prune_preview.shown = shown;
-                    self.core.prune_preview.at = Some(now);
-                    self.core.prune_preview.loading = None;
-                }
-                Err(mpsc::TryRecvError::Disconnected) => self.core.prune_preview.loading = None,
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
-        }
-        let fresh = self
-            .core
-            .prune_preview
-            .at
-            .is_some_and(|at| now - at < PREVIEW_REFRESH_SECS);
-        if !fresh && self.core.prune_preview.loading.is_none() {
-            let facts = self.candidate_facts();
-            let current = self.archive_retention();
-            match self.core.db.as_ref().and_then(Db::file_path) {
-                Some(path) => {
-                    let (tx, rx) = mpsc::channel();
-                    let ctx = self.ctx.clone();
-                    self.rt.spawn_blocking(move || {
-                        let candidates = Db::open(&path)
-                            .map(|db| build_candidates(&db, &facts))
-                            .unwrap_or_default();
-                        let _ = tx.send(preview(&candidates, current, store::now_secs()));
-                        ctx.request_repaint();
-                    });
-                    self.core.prune_preview.loading = Some(rx);
-                }
-                // メモリの上のデータベース（ほかのつながりで開けない）は、その場で数える。
-                None => {
-                    let candidates = self
-                        .core
-                        .db
-                        .as_ref()
-                        .map(|db| build_candidates(db, &facts))
-                        .unwrap_or_default();
-                    self.core.prune_preview.shown =
-                        preview(&candidates, current, store::now_secs());
-                    self.core.prune_preview.at = Some(now);
-                }
-            }
+        if self.core.preview_is_old(now) {
+            let agents = self.agent_facts();
+            self.core.refresh_preview(now, self.rt.handle(), agents);
         }
         self.core.prune_preview.shown.clone()
     }
@@ -7967,17 +7856,13 @@ impl TanacodeApp {
     /// メンバーに worktree が残っていれば先に片付け（`cleanup_worktree`。何も失わない）、すべて片付いたら消す。
     /// 作業中・確認待ち・予約のあるもの・画面に読み込んだままのものは消さない。消した数と残した数はトーストで知らせる。
     fn prune_archives(&mut self, now: u64) {
-        use crate::archive_retention::{Decision, decide};
-        let retention = self.archive_retention();
-        if retention.days().is_none() {
+        use crate::archive_retention::Decision;
+        if self.core.archive_retention().days().is_none() {
             return;
         }
-        for candidate in self.prune_candidates() {
+        for candidate in self.core.prune_candidates(self.agent_facts()) {
             let target = (candidate.kind, candidate.id.clone());
-            if self.core.pruning.contains_key(&target) || self.core.deleting.contains(&target) {
-                continue;
-            }
-            match decide(&candidate, retention, now) {
+            match self.core.prune_decision(&candidate, now) {
                 // 消す頃だが残すものは、設定の画面にわけごとの数を出す（6 時間ごとに知らせ直さない）。
                 Decision::Keep | Decision::Hold(_) => {}
                 Decision::Delete => self.start_delete(candidate.kind, &candidate.id, now),
@@ -8008,12 +7893,7 @@ impl TanacodeApp {
                             wait.failed = true;
                         }
                     }
-                    if wait.pending.is_empty() {
-                        // どれも片付けを始められなかった（消さずに残し、次の回にまた試す）。
-                        self.core.prune_round.worktree_failed += 1;
-                    } else {
-                        self.core.pruning.insert(target, wait);
-                    }
+                    self.core.wait_for_worktrees(target, wait);
                 }
             }
         }
@@ -8024,47 +7904,14 @@ impl TanacodeApp {
     /// すべて終わって、どれも片付いていれば、その時の設定と様子で決め直し（待つ間に設定を変えた・戻してアーカイブし直した
     /// なら消さない）、消すと決まったときだけ消します。片付かないものがあれば消さずに残します（次の回にまた試す）。
     fn prune_worktree_done(&mut self, key: &str, cleaned: bool) {
-        let Some(target) = self
-            .core
-            .pruning
-            .iter()
-            .find(|(_, wait)| wait.pending.contains(key))
-            .map(|(target, _)| target.clone())
-        else {
-            return;
-        };
-        let Some(wait) = self.core.pruning.get_mut(&target) else {
-            return;
-        };
-        wait.pending.remove(key);
-        wait.failed |= !cleaned;
-        if !wait.pending.is_empty() {
-            return;
-        }
-        let failed = wait.failed;
-        let now = wait.now;
-        self.core.pruning.remove(&target);
-        let (kind, id) = target;
-        if failed {
-            self.core.prune_round.worktree_failed += 1;
-        } else {
-            let decision = self
-                .prune_candidates()
-                .into_iter()
-                .find(|candidate| candidate.kind == kind && candidate.id == id)
-                .map(|candidate| {
-                    crate::archive_retention::decide(&candidate, self.archive_retention(), now)
-                });
-            // 消すと決まったときだけ消す（すぐ消せる形に限る）。片付けている間に新しい worktree ができていれば、
-            // 消さずに残して次の回に回し、片付けられなかった数に入れて知らせる。
-            match decision {
-                Some(crate::archive_retention::Decision::Delete) => {
+        match self.core.worktree_done(key, cleaned) {
+            WorktreesDone::Waiting => return,
+            WorktreesDone::Failed => {}
+            WorktreesDone::Cleaned { kind, id, now } => {
+                let agents = self.agent_facts();
+                if self.core.still_deletes(kind, &id, now, agents) {
                     self.start_delete(kind, &id, now);
                 }
-                Some(crate::archive_retention::Decision::CleanupThenDelete(_)) => {
-                    self.core.prune_round.worktree_failed += 1;
-                }
-                _ => {}
             }
         }
         self.report_prune_round();
@@ -8081,13 +7928,7 @@ impl TanacodeApp {
     /// 前に消し始めて途中で止まったもの（消し始めの印があるもの）を、最初の片付けを待たずに続けて消し切ります
     /// （起動して最初に描くとき）。もう戻せないので、設定や様子で決め直しません。
     fn resume_started_deletions(&mut self) {
-        let started = self
-            .core
-            .db
-            .as_ref()
-            .and_then(|db| db.started_deletions().ok())
-            .unwrap_or_default();
-        for (kind, id) in started {
+        for (kind, id) in self.core.started_deletions() {
             if !self.core.deleting.contains(&(kind, id.clone())) {
                 self.queue_delete(kind, &id, store::now_secs(), true);
             }
@@ -8095,7 +7936,7 @@ impl TanacodeApp {
         self.report_prune_round();
     }
 
-    /// 消す頼みを糸に積みます（`resume` は、消し始めの印がある続き）。
+    /// 消す依頼を、消すスレッドに送ります（`Core::queue_delete`。`resume` は、消し始めの記録がある続き）。
     fn queue_delete(
         &mut self,
         kind: crate::archive_retention::Kind,
@@ -8103,122 +7944,22 @@ impl TanacodeApp {
         now: u64,
         resume: bool,
     ) {
-        use crate::archive_retention::Kind;
-        // 糸が決め直すのに使う、今の設定と様子を渡しておく。
-        self.share_prune_gate();
-        let Some(db) = self.core.db.as_mut() else {
-            return;
-        };
-        let members = match kind {
-            Kind::Channel => db.channel_agents(id).unwrap_or_default(),
-            Kind::Agent => vec![id.to_owned()],
-        };
-        let data_dir = self.core.data_dir.clone();
-        let Some(path) = db.file_path() else {
-            // メモリの上のデータベースは、その場で消す（今決めたばかりなので、決め直さない）。
-            let result = crate::archive_retention::delete_retrying(
-                db,
-                kind,
-                id,
-                data_dir.as_deref(),
-                |_| true,
-            )
-            .map_err(|error| error.to_string());
-            self.archive_deleted(kind, id.to_owned(), members, result);
-            return;
-        };
-        self.core.deleting.insert((kind, id.to_owned()));
-        let mut job = DeleteJob {
-            db_path: path,
-            data_dir,
-            kind,
-            id: id.to_owned(),
-            members,
-            now,
-            resume,
-        };
-        // 消す糸は 1 本だけで、頼みを 1 つずつ流す（別々のつながりで同時に書くと、データベースが塞がって失敗するため）。
-        // 糸が終わっていれば（送れなければ）、立て直して送り直す。
-        for _ in 0..2 {
-            match self.delete_worker().send(job) {
-                Ok(()) => return,
-                Err(mpsc::SendError(back)) => {
-                    self.core.delete_jobs = None;
-                    job = back;
-                }
-            }
+        let agents = self.agent_facts();
+        if let Some((kind, id, members, result)) =
+            self.core.queue_delete(kind, id, now, resume, agents)
+        {
+            self.archive_deleted(kind, id, members, result);
         }
-        self.archive_deleted(
-            job.kind,
-            job.id,
-            job.members,
-            Err("消す糸を立てられませんでした".to_owned()),
-        );
-    }
-
-    /// 古いアーカイブのチャンネルを消す、ただ 1 本の裏の糸への送り口（まだ無ければ立てる）。
-    /// アプリの非同期の実行器ではなく自前の糸にする（受け口で待ち続けるので、実行器を閉じるときに止めないため）。
-    fn delete_worker(&mut self) -> Sender<DeleteJob> {
-        if let Some(jobs) = &self.core.delete_jobs {
-            return jobs.clone();
-        }
-        let (jobs, receiver) = mpsc::channel::<DeleteJob>();
-        let results = self.core.archive_deletes.0.clone();
-        let ctx = self.ctx.clone();
-        let gate = self.core.prune_gate.clone();
-        let spawned = std::thread::Builder::new()
-            .name("archive-prune".to_owned())
-            .spawn(move || {
-                // つながりは 1 つを使い回す（開けなかったら、次の頼みでまた開く）。
-                let mut db: Option<Db> = None;
-                for job in receiver {
-                    if db.is_none() {
-                        db = Db::open(&job.db_path).ok();
-                    }
-                    // 自分の番が来たとき（と待ち直すたび）に、そのときの設定と様子で決め直す。
-                    // 消し始めの印がある続きは、もう戻せないので決め直さない。
-                    let still_delete = |db: &Db| {
-                        job.resume || gate_allows_delete(db, &gate, job.kind, &job.id, job.now)
-                    };
-                    let result = match db.as_mut() {
-                        Some(db) => crate::archive_retention::delete_retrying(
-                            db,
-                            job.kind,
-                            &job.id,
-                            job.data_dir.as_deref(),
-                            still_delete,
-                        )
-                        .map_err(|error| format!("削除できません: {error}")),
-                        None => Err("データベースを開けません".to_owned()),
-                    };
-                    let _ = results.send((job.kind, job.id, job.members, result));
-                    ctx.request_repaint();
-                }
-            });
-        if spawned.is_ok() {
-            self.core.delete_jobs = Some(jobs.clone());
-        }
-        jobs
     }
 
     /// 裏で消したチャンネルの結果を受け取ります。消している最中は、糸が決め直すのに使う設定と様子を渡し直します。
     fn finish_archive_deletes(&mut self) {
-        while let Ok((kind, id, members, result)) = self.core.archive_deletes.1.try_recv() {
+        while let Some((kind, id, members, result)) = self.core.take_deleted() {
             self.archive_deleted(kind, id, members, result);
         }
         if !self.core.deleting.is_empty() {
-            self.share_prune_gate();
+            self.core.share_prune_gate(self.agent_facts());
         }
-    }
-
-    /// 消す糸が決め直すのに使う、今の設定と、画面が持っている様子の写しを渡します。
-    fn share_prune_gate(&self) {
-        let shared = (self.archive_retention(), self.candidate_facts());
-        *self
-            .core
-            .prune_gate
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(shared);
     }
 
     /// アーカイブを消した結果を数えます。消す前に戻されていれば（`Gone`）数えません。
@@ -8231,67 +7972,41 @@ impl TanacodeApp {
         members: Vec<String>,
         result: Result<crate::archive_retention::Outcome, String>,
     ) {
-        use crate::archive_retention::{Kind, Outcome};
-        self.core.deleting.remove(&(kind, id.clone()));
-        match result {
-            Ok(Outcome::Withdrawn) => self.core.prune_round.withdrawn += 1,
-            Ok(Outcome::Deleted(deleted)) => {
-                match kind {
-                    Kind::Channel => {
-                        for key in &members {
-                            self.archived_agents.remove(key);
-                        }
-                        // 前に消したメンバーの名簿も、チャンネルと一緒に消えた。
-                        self.archived_agents
-                            .retain(|_, agent| !(agent.departed && agent.channel == id));
-                        self.core.deleted_channels.insert(id.clone());
-                        // そのチャンネルとその中のスレッドの下書き（文・画像・チップ）も消す。
-                        for key in self.drafts.forget_channel(&id) {
-                            self.clear_attachments(&key);
-                        }
-                        self.save_drafts();
-                        // その中の投稿の「後で見る」の印も外す。
-                        if self.core.saved.forget_channel(&id) {
-                            self.save_saved();
-                        }
-                        self.core.thread_names.forget_channel(&id);
+        use crate::archive_retention::Kind;
+        let deleted = self.on_core(|core| core.archive_deleted(kind, &id, result));
+        if deleted {
+            match kind {
+                Kind::Channel => {
+                    for key in &members {
+                        self.archived_agents.remove(key);
                     }
-                    Kind::Agent => {
-                        if let Some(agent) = self.archived_agents.get_mut(&id) {
-                            agent.departed = true;
-                            agent.left_at = store::now_secs();
-                        }
-                        // 裏のコマンドも止める（もう誰にも見えない。知らせの予約はデータベースと一緒に消えた）。
-                        self.background.stop_agent(&id);
-                        // アーカイブで閉じているはずだが、残っていれば閉じる。
-                        for agent in self.agents.iter().filter(|agent| agent.key == id) {
-                            crate::provider::close_live(
-                                &agent.live,
-                                crate::provider::CloseCause::Deleted,
-                            );
-                            agent.mcp.stop_all();
-                        }
+                    // 前に消したメンバーの名簿も、チャンネルと一緒に消えた。
+                    self.archived_agents
+                        .retain(|_, agent| !(agent.departed && agent.channel == id));
+                    // そのチャンネルとその中のスレッドの下書き（文・画像・チップ）も消す。
+                    for key in self.drafts.forget_channel(&id) {
+                        self.clear_attachments(&key);
+                    }
+                    self.save_drafts();
+                }
+                Kind::Agent => {
+                    if let Some(agent) = self.archived_agents.get_mut(&id) {
+                        agent.departed = true;
+                        agent.left_at = store::now_secs();
+                    }
+                    // 裏のコマンドも止める（もう誰にも見えない。知らせの予約はデータベースと一緒に消えた）。
+                    self.background.stop_agent(&id);
+                    // アーカイブで閉じているはずだが、残っていれば閉じる。
+                    for agent in self.agents.iter().filter(|agent| agent.key == id) {
+                        crate::provider::close_live(
+                            &agent.live,
+                            crate::provider::CloseCause::Deleted,
+                        );
+                        agent.mcp.stop_all();
                     }
                 }
-                self.core.archived_channel_count = None;
-                // 古いアーカイブを消す設定の、数と名前も数え直す。
-                self.core.prune_preview.forget();
-                // 投稿の検索が覚えているアーカイブしたチャンネルも読み直す。
-                self.post_search.forget_archived();
-                self.core.prune_round.deleted += 1;
-                self.core.prune_round.file_failed += deleted.file_failed;
-            }
-            Ok(Outcome::Gone) => {}
-            Err(error) => {
-                let what = match kind {
-                    Kind::Channel => "チャンネル",
-                    Kind::Agent => "エージェント",
-                };
-                eprintln!("古いアーカイブの{what}（{id}）を削除できませんでした: {error}");
-                self.core.prune_round.delete_failed += 1;
             }
         }
-        self.core.prune_preview.forget();
         // 投稿の検索が覚えているアーカイブしたチャンネルも読み直す。
         self.post_search.forget_archived();
         self.report_prune_round();
@@ -8299,12 +8014,9 @@ impl TanacodeApp {
 
     /// 待っている片付けと削除が無くなったら、消した数と残した数をわけごとに知らせ、数え直します（黙って消さない）。
     fn report_prune_round(&mut self) {
-        self.core.prune_round.pending = self.core.pruning.len() + self.core.deleting.len();
-        if self.core.prune_round.waiting() || !self.core.prune_round.has_news() {
+        let Some(round) = self.core.finish_prune_round() else {
             return;
-        }
-        let round = std::mem::take(&mut self.core.prune_round);
-        self.core.last_prune_report = Some(round);
+        };
         let l = self.l.clone();
         let count = |key: &str, count: usize| l.t(key).replace("{count}", &count.to_string());
         if round.deleted > 0 {
@@ -8324,7 +8036,6 @@ impl TanacodeApp {
                 self.notify_warning(count(key, number));
             }
         }
-        self.core.prune_preview.forget();
         // 投稿の検索が覚えているアーカイブしたチャンネルも読み直す。
         self.post_search.forget_archived();
         // 開いているアーカイブの一覧を読み直す（消した行を外す）。
@@ -8396,7 +8107,10 @@ impl TanacodeApp {
             return false;
         }
         // 古いアーカイブとして裏で消している最中も戻さない（戻す保存が消したあとに届くと、行だけが作り直されるため）。
-        if self.delete_in_progress(crate::archive_retention::Kind::Agent, key) {
+        if self
+            .core
+            .delete_in_progress(crate::archive_retention::Kind::Agent, key)
+        {
             self.notify_warning(self.l.t("archive_restore_deleting"));
             return false;
         }
@@ -8484,7 +8198,10 @@ impl TanacodeApp {
     fn try_restore_channel(&mut self, id: &str) -> Result<(), RestoreRefusal> {
         // 古いアーカイブとして裏で消している最中は戻さない（戻す保存が消したあとに届くと、チャンネルの行だけが
         // 作り直され、会話・メンバー・メモの無い形で戻ってしまう）。worktree を片付けている間と同じく、待つよう知らせる。
-        if self.delete_in_progress(crate::archive_retention::Kind::Channel, id) {
+        if self
+            .core
+            .delete_in_progress(crate::archive_retention::Kind::Channel, id)
+        {
             return Err(RestoreRefusal::Deleting);
         }
         self.core.archived_channel_count = None;
@@ -16297,7 +16014,7 @@ impl TanacodeApp {
                     }
                 });
             });
-        let archived_channels = self.archived_channel_count();
+        let archived_channels = self.core.archived_channel_count();
         let channels_title = self.l.t("channels");
         let inbox_title = self.l.t("inbox");
         let threads_title = self.l.t("threads");
@@ -21931,7 +21648,8 @@ impl TanacodeApp {
         // アーカイブしたチャンネルは、アーカイブ・戻すまで覚えたものを使う（描くたびにデータベースを読まない）。
         let archived: Vec<(String, String)> = search
             .archived(|| {
-                self.closed_archived_channels()
+                self.core
+                    .closed_archived_channels()
                     .into_iter()
                     .map(|(_, id, name)| (id, name))
                     .collect()
@@ -25837,7 +25555,7 @@ impl TanacodeApp {
             return;
         }
         // アーカイブしたチャンネルの数は、数えていなければここで数えておく（`remote_snapshot` が一覧に入れる）。
-        self.archived_channel_count();
+        self.core.archived_channel_count();
         self.refresh_phone_schedules();
         // スマホが開いた会話は、外していたら読み、すぐ出す（読むまでは、その会話を出さずに待たせる。`Snapshot::pending`）。
         // スマホが会話を開くと待ち受けが画面を起こすので、定期の描き直しを待たない。読めなかった会話は読み直さず、
@@ -36884,6 +36602,7 @@ fn localized_text(l: &L10n, reason: &dyn crate::mcp_auth::Localized) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::gate_allows_delete;
     use crate::remote_app::SendOutcome;
     use egui_kittest::{
         Harness,
@@ -60525,6 +60244,87 @@ mod tests {
         );
     }
 
+    #[test]
+    fn 縮めても残す投稿は_見ている場所と開いているダイアログから集め_ほかのチャンネルの物は入れない()
+     {
+        let dir = workspace();
+        let data = tempfile::tempdir().unwrap();
+        let mut app = store_with_mixed(dir.path(), data.path(), 900);
+        let other = add_channel(&mut app, dir.path(), "other");
+        app.select_channel(0);
+        let ids = [0, other].map(|index| app.core.channels[index].id.clone());
+        app.open_thread = Some("root".to_owned());
+        app.scroll_to_post = Some("target".to_owned());
+        app.editing_post = Some("editing".to_owned());
+        app.viewing_image = Some((ids[0].clone(), "image".to_owned(), 0));
+        app.deleting_post = Some((ids[1].clone(), "deleting".to_owned()));
+        let top = |bottom| TopRow {
+            post: "top".to_owned(),
+            offset: 0.0,
+            bottom,
+        };
+        app.channel_tops.insert(ids[0].clone(), top(false));
+        app.channel_tops.insert(ids[1].clone(), top(false));
+        let kept = |app: &TanacodeApp, index: usize, trim: bool| {
+            let kept = app.kept_posts(index, trim);
+            let mut posts: Vec<String> = kept.posts.into_iter().collect();
+            posts.sort();
+            (posts.join(" "), kept.top.is_some())
+        };
+        // 見ているチャンネル。
+        let shown = ("editing image root target".to_owned(), true);
+        assert_eq!(kept(&app, 0, false), shown);
+        assert_eq!(kept(&app, 0, true), shown);
+        // 見ていないチャンネルは、スレッドと送る先を残さず、捨てるときは一番上も見ない。
+        let hidden = "deleting editing".to_owned();
+        assert_eq!(kept(&app, other, false), (hidden.clone(), true));
+        assert_eq!(kept(&app, other, true), (hidden, false));
+        // フォーカスが無くても、表示中のチャンネルとして残す。
+        app.core.viewing.focused = false;
+        assert_eq!(kept(&app, 0, true), shown);
+        // 一番下に付いていれば、捨てるときは一番上を見ない。
+        app.channel_tops.insert(ids[0].clone(), top(true));
+        assert!(kept(&app, 0, false).1 && !kept(&app, 0, true).1);
+    }
+
+    #[test]
+    fn 読み足せたが続きを頼めないときも_送る先があれば表示位置を合わせ直さない() {
+        for scrolling in [true, false] {
+            let dir = workspace();
+            let data = tempfile::tempdir().unwrap();
+            let mut app = store_with_mixed(dir.path(), data.path(), 900);
+            shrink_app(&mut app, 800);
+            app.select_channel(0);
+            let id = app.core.channels[0].id.clone();
+            app.channel_tops.insert(
+                id.clone(),
+                TopRow {
+                    post: "p-850".to_owned(),
+                    offset: 3.0,
+                    bottom: false,
+                },
+            );
+            assert_eq!(app.want_post(0, "p-504"), Ok(false));
+            let done = app.core.window.finished().remove(0);
+            let crate::post_window::Done::Widen(job, read) = done else {
+                panic!("広げる読みの答えではない");
+            };
+            // 続きの依頼（もっと前の投稿）は、読む先が無いので失敗する。
+            app.core.window_wants.push((id.clone(), 10));
+            app.core.window = crate::post_window::Worker::new(None);
+            app.scroll_to_post = scrolling.then(|| "p-10".to_owned());
+            app.pin = None;
+            app.last_error.clear();
+            app.window_widened(&job, *read);
+            assert!(app.core.channels[0].posts.first() < 504);
+            assert!(app.core.window_wants.is_empty());
+            assert!(app.last_error.contains(&app.l.t("post_read_failed")));
+            // 送る先は失敗の後始末で外れるが、表示位置はその前に決めている。
+            assert_eq!(app.scroll_to_post, None);
+            assert_eq!(app.pin.is_none(), scrolling);
+        }
+    }
+
     /// 混ぜた投稿 900 件を書いてから開き直し、窓を 400 まで縮めたアプリの画面（チャンネル 0 を開いている）。
     fn shrunk_harness(
         dir: &std::path::Path,
@@ -61600,23 +61400,23 @@ mod tests {
         let unwritable = |app: &mut TanacodeApp, post: &str| {
             app.core.db.as_ref().unwrap().set_read_only_for_test(true);
             delete(app, post);
-            assert!(!app.flushed_for_window(0));
+            assert!(!app.on_core(|core| core.flushed_for_window(0)));
             assert!(app.core.unflushed.contains(&id));
             // 書けない間に書いてみる時刻が来ても、書けなければ次は `SYNC_TICK` 後（毎フレームは書き直さない）。
             app.core
                 .unflushed_retry
                 .insert(id.clone(), std::time::Instant::now());
-            assert!(!app.flushed_for_window(0));
+            assert!(!app.on_core(|core| core.flushed_for_window(0)));
             assert!(app.core.unflushed_retry[&id] > std::time::Instant::now());
             app.core.db.as_ref().unwrap().set_read_only_for_test(false);
             // 書けるようになっても、時刻が来るまでは書いてみない（縮めず、読み直さない）。
-            assert!(!app.flushed_for_window(0));
+            assert!(!app.on_core(|core| core.flushed_for_window(0)));
             assert!(app.core.unflushed.contains(&id));
         };
         // 1. ほかのチャンネルの保存が書けたら、次の窓の読みの前に書いてみる。
         unwritable(&mut app, "p-802");
         assert!(app.core.write_channel(other).is_ok());
-        assert!(app.flushed_for_window(0));
+        assert!(app.on_core(|core| core.flushed_for_window(0)));
         assert!(!app.core.unflushed.contains(&id));
         assert!(!app.core.unflushed_retry.contains_key(&id));
         // 2. 同期の間（`SYNC_TICK`）が過ぎたら書いてみる（時刻が来た形にする）。
@@ -61624,7 +61424,7 @@ mod tests {
         app.core
             .unflushed_retry
             .insert(id.clone(), std::time::Instant::now());
-        assert!(app.flushed_for_window(0));
+        assert!(app.on_core(|core| core.flushed_for_window(0)));
         assert!(!app.core.unflushed.contains(&id));
     }
 
@@ -71984,18 +71784,21 @@ mod tests {
         // 画面の糸から設定と様子をまだ受け取っていなければ消さない
         assert!(!gate_allows_delete(db, &gate, Kind::Channel, &first, now));
         // 30 日のままなら消す
-        *gate.lock().unwrap() = Some((Retention::Days30, app.candidate_facts()));
+        *gate.lock().unwrap() = Some((
+            Retention::Days30,
+            app.core.candidate_facts(app.agent_facts()),
+        ));
         assert!(gate_allows_delete(db, &gate, Kind::Channel, &first, now));
         // 自分の番が来る前に「消さない」へ戻した・90 日にした
         for retention in [Retention::Never, Retention::Days90] {
-            *gate.lock().unwrap() = Some((retention, app.candidate_facts()));
+            *gate.lock().unwrap() = Some((retention, app.core.candidate_facts(app.agent_facts())));
             assert!(
                 !gate_allows_delete(db, &gate, Kind::Channel, &first, now),
                 "{retention:?}"
             );
         }
         // メンバーが画面に読み込まれた（作業中になった）
-        let mut facts = app.candidate_facts();
+        let mut facts = app.core.candidate_facts(app.agent_facts());
         let member = db.channel_agents(&first).unwrap()[0].clone();
         facts.loaded.insert(member, true);
         *gate.lock().unwrap() = Some((Retention::Days30, facts));
@@ -72161,7 +71964,8 @@ mod tests {
         app.core.settings.archive_retention = Some(Retention::Days7);
         let now = store::now_secs() + 365 * DAY;
         let candidate = app
-            .prune_candidates()
+            .core
+            .prune_candidates(app.agent_facts())
             .into_iter()
             .find(|candidate| candidate.id == key)
             .unwrap();
@@ -72172,6 +71976,39 @@ mod tests {
         app.prune_archives(now);
         settle_deletes(&mut app);
         assert!(app.core.db.as_ref().unwrap().agent(&key).unwrap().is_some());
+    }
+
+    #[test]
+    fn 同じ回に片付けと削除があれば_消すスレッドには片付け中の_worktree_を含む様子を渡す() {
+        use crate::archive_retention::Retention;
+        let dir = workspace();
+        let data = tempfile::tempdir().unwrap();
+        let mut app = open_store(dir.path(), data.path());
+        // すぐ消せるエージェントと、worktree の残るメンバーのいるチャンネル。候補はチャンネルが先に並ぶ。
+        app.invite_new_agent(0, None, Some("reviewer".to_owned()));
+        let reviewer = app.agents.len() - 1;
+        let plain = app.agents[reviewer].key.clone();
+        let second = add_channel(&mut app, dir.path(), "second");
+        app.invite_new_agent(second, None, Some("coder".to_owned()));
+        let coder = app.agents.len() - 1;
+        let key = app.agents[coder].key.clone();
+        let path = data.path().join(".tanacode/worktrees/coder");
+        std::fs::create_dir_all(&path).unwrap();
+        app.agents[coder].workspace = Some(path);
+        app.agents[coder].branch = Some("tanacode/coder".to_owned());
+        app.save_agent(coder);
+        app.archive_agent(reviewer);
+        let channel = app.core.channels[second].id.clone();
+        app.archive_channel(second);
+        drop(app);
+        let mut app = open_store(dir.path(), data.path());
+        app.core.settings.archive_retention = Some(Retention::Days30);
+        app.prune_archives(store::now_secs() + 31 * DAY);
+        assert!(app.core.pruning.contains_key(&(Kind::Channel, channel)));
+        assert!(app.core.deleting.contains(&(Kind::Agent, plain)));
+        let gate = app.core.prune_gate.lock().unwrap();
+        let (_, facts) = gate.as_ref().unwrap();
+        assert!(facts.preparing.contains(&key));
     }
 
     #[test]
@@ -72195,7 +72032,8 @@ mod tests {
         app.core.settings.archive_retention = Some(Retention::Days30);
         let now = store::now_secs() + 31 * DAY;
         let candidate = app
-            .prune_candidates()
+            .core
+            .prune_candidates(app.agent_facts())
             .into_iter()
             .find(|candidate| candidate.id == key)
             .unwrap();
@@ -72334,7 +72172,10 @@ mod tests {
         drop(app);
         let mut app = open_store(dir.path(), data.path());
         let now = store::now_secs() + 31 * DAY;
-        let gate = std::sync::Mutex::new(Some((Retention::Never, app.candidate_facts())));
+        let gate = std::sync::Mutex::new(Some((
+            Retention::Never,
+            app.core.candidate_facts(app.agent_facts()),
+        )));
         // 自分の番が来る前に「消さない」へ戻した
         assert!(!gate_allows_delete(
             app.core.db.as_ref().unwrap(),
@@ -72343,7 +72184,10 @@ mod tests {
             &key,
             now
         ));
-        *gate.lock().unwrap() = Some((Retention::Days30, app.candidate_facts()));
+        *gate.lock().unwrap() = Some((
+            Retention::Days30,
+            app.core.candidate_facts(app.agent_facts()),
+        ));
         assert!(gate_allows_delete(
             app.core.db.as_ref().unwrap(),
             &gate,
@@ -72392,7 +72236,8 @@ mod tests {
         assert!(app.core.db.as_ref().unwrap().agent(&key).unwrap().is_some());
         // 判定は「画面に読み込んだまま」で残す
         let candidate = app
-            .prune_candidates()
+            .core
+            .prune_candidates(app.agent_facts())
             .into_iter()
             .find(|candidate| candidate.id == key)
             .unwrap();
@@ -72698,10 +72543,10 @@ mod tests {
         app.agents[2].busy = false;
         // チャンネルを閉じると、そのエージェントも一緒にアーカイブする。
         let old = app.core.channels[0].id.clone();
-        assert_eq!(app.archived_channel_count(), 0);
+        assert_eq!(app.core.archived_channel_count(), 0);
         app.archive_channel(0);
         // 左の一覧の数の印は、アーカイブしたときに数え直す。
-        assert_eq!(app.archived_channel_count(), 1);
+        assert_eq!(app.core.archived_channel_count(), 1);
         // 最後のチャンネルを閉じたら、最初の案内に戻る（勝手には作らない）。
         assert!(app.core.channels.is_empty());
         assert!(app.agents[0].archived && app.agents[2].archived);
@@ -72713,9 +72558,9 @@ mod tests {
         // 閉じたチャンネルのエージェントだけを戻すことはできない。
         assert!(!app.restore_agent(&tester));
         // チャンネルを戻すと、一緒に閉じたエージェントも戻る。名前が重なれば番号を付ける。
-        assert_eq!(app.archived_channel_count(), 1);
+        assert_eq!(app.core.archived_channel_count(), 1);
         assert!(app.restore_channel(&old));
-        assert_eq!(app.archived_channel_count(), 0);
+        assert_eq!(app.core.archived_channel_count(), 0);
         let index = app.core.channels.len() - 1;
         let channel = &app.core.channels[index];
         assert_eq!(channel.name, "general-2");

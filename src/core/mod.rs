@@ -2,7 +2,7 @@
 //!
 //! - ここでは egui と eframe を使いません。画面に出す物は [`Effect`] で頼みます。
 //! - `TanacodeApp` が 1 つだけ持ち、同じ状態を画面側には置きません。
-//! - 移したのは設定、データベース、予約のデータ（段階 1）と、チャンネルと投稿（段階 2 の途中）です。エージェントと、
+//! - 移したのは設定、データベース、予約のデータ（段階 1）と、チャンネルと投稿（段階 2）です。エージェントと、
 //!   開いている場所はまだ画面側にあるので、必要な値は引数で受け取ります。
 
 mod archive;
@@ -13,9 +13,9 @@ mod settings;
 mod viewing;
 mod window;
 
-pub(crate) use archive::{
-    ArchiveDeleted, CandidateFacts, DeleteJob, PruneWait, build_candidates, gate_allows_delete,
-};
+#[cfg(test)]
+pub(crate) use archive::gate_allows_delete;
+pub(crate) use archive::{AgentFacts, PruneDue, PruneWait, WorktreesDone};
 pub(crate) use clock::{Clock, SYNC_TICK};
 pub(crate) use posts::{AddedPost, PostChangeError, PostImages, PrefixEdit};
 pub(crate) use schedule::ScheduleChange;
@@ -37,7 +37,7 @@ use crate::{
     thread_name::ThreadNames,
     workflow::WorkflowStore,
 };
-use archive::{PreviewCache, PruneGate};
+use archive::{ArchiveDeleted, DeleteJob, PreviewCache, PruneGate};
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,

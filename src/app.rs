@@ -11856,6 +11856,14 @@ impl TanacodeApp {
     /// 無くなったカードの書きかけを消します（描いていないエージェントの物も、メモリに残さない）。
     fn drop_stale_drafts(&mut self) {
         for (key, view) in &mut self.agent_views.held {
+            // 毎フレーム通るので、書きかけが無ければエージェントを探さない。
+            if view.deny_reason.0.is_none()
+                && view.question.0.is_none()
+                && view.elicitation.0.is_none()
+                && view.secrets.is_empty()
+            {
+                continue;
+            }
             let agent = self.core.agents.iter().find(|agent| agent.key == *key);
             view.deny_reason.keep(
                 agent

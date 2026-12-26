@@ -545,7 +545,17 @@ impl TanacodeApp {
         for (target, action, result, discard) in finished {
             self.finish_plugin_action(target, action, result, discard);
         }
+        // 毎フレーム通るので、待っている物が無ければ、エージェントごとに探さない。
+        let waiting = |view: &AgentView| {
+            !view.plugin_commands.is_empty() || view.lsp_recommendation.job.is_some()
+        };
+        if !self.agent_views.held.values().any(waiting) {
+            return;
+        }
         for index in 0..self.core.agents.len() {
+            if !waiting(self.agent_view(index)) {
+                continue;
+            }
             self.prune_plugin_commands(index);
             let agent = &mut self.core.agents[index];
             let recommendation = &mut self.agent_views.of_mut(&agent.key).lsp_recommendation;

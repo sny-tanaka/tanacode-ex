@@ -273,7 +273,7 @@ fn sample_app(workspace: &std::path::Path) -> TanacodeApp {
     ];
     // チャンネル「invoice」（作ったときのチャンネルの名前を変える）。
     app.core.channels[0].name = "invoice".to_owned();
-    let master = app.agent_index(&app.core.channels[0].master).unwrap();
+    let master = app.core.agent_index(&app.core.channels[0].master).unwrap();
     app.core.agents[master].name = "master".to_owned();
     app.core.agents[master].icon = Some(Avatar::Template(1));
     app.invite_new_agent(0, None, Some("coder".to_owned()));
@@ -301,7 +301,10 @@ fn sample_app(workspace: &std::path::Path) -> TanacodeApp {
     app.create_channel();
     let second = app.core.channels.len() - 1;
     app.core.channels[second].name = "docs".to_owned();
-    let second_master = app.agent_index(&app.core.channels[second].master).unwrap();
+    let second_master = app
+        .core
+        .agent_index(&app.core.channels[second].master)
+        .unwrap();
     app.core.agents[second_master].name = "writer".to_owned();
     app.core.agents[second_master].icon = Some(Avatar::Template(8));
     app.select_channel(0);
@@ -486,7 +489,7 @@ fn sample_app(workspace: &std::path::Path) -> TanacodeApp {
     channel.read = crate::channel::ReadMarks::initial(&channel.posts, false, &[]);
 
     // 概要（チャンネルのメモ）。
-    let env = app.channel_memo_env(master).unwrap();
+    let env = app.core.channel_memo_env(master).unwrap();
     let run = |app: &TanacodeApp,
                env: &crate::channel_memo::ChannelEnv,
                name: &str,
@@ -524,7 +527,7 @@ fn sample_app(workspace: &std::path::Path) -> TanacodeApp {
         "channel_memo_add",
         serde_json::json!({"section":"for_user","cards":[{"title":"テストの実行を許可する"}]}),
     );
-    let coder_env = app.channel_memo_env(coder).unwrap();
+    let coder_env = app.core.channel_memo_env(coder).unwrap();
     run(
         &app,
         &coder_env,
@@ -2862,7 +2865,7 @@ fn screenshots() {
     );
     // Claude Code の版の印: 動作を確かめた版より古い CLI のとき。ステータスバーと、乗せて出した理由。
     fn older(app: &mut TanacodeApp) {
-        let (profile, _) = app.agent_connection(app.current()).unwrap();
+        let (profile, _) = app.core.agent_connection(app.current()).unwrap();
         let status = CliStatus {
             path: Some("/usr/local/bin/claude".into()),
             version: Some("2.1.200 (Claude Code)".to_owned()),
@@ -3734,11 +3737,14 @@ pub(super) fn readme_pictures() {
         app.create_channel();
         for (index, name) in channel_names.into_iter().enumerate() {
             app.core.channels[index].name = name.to_owned();
-            let master = app.agent_index(&app.core.channels[index].master).unwrap();
+            let master = app
+                .core
+                .agent_index(&app.core.channels[index].master)
+                .unwrap();
             app.core.agents[master].name = "lead".to_owned();
             app.core.agents[master].icon = Some(Avatar::Template(1));
         }
-        let lead = app.agent_index(&app.core.channels[0].master).unwrap();
+        let lead = app.core.agent_index(&app.core.channels[0].master).unwrap();
         for name in ["coder", "reviewer", "designer"] {
             app.invite_new_agent(0, None, Some(name.to_owned()));
         }
@@ -5629,9 +5635,12 @@ const TAX_POST: usize = 3;
 fn unread_scene(app: &mut TanacodeApp) {
     let agent_of = |app: &TanacodeApp, index: usize| {
         Member::Agent(
-            app.core.agents[app.agent_index(&app.core.channels[index].master).unwrap()]
-                .key
-                .clone(),
+            app.core.agents[app
+                .core
+                .agent_index(&app.core.channels[index].master)
+                .unwrap()]
+            .key
+            .clone(),
         )
     };
     let docs = DOCS_CHANNEL;
@@ -5724,6 +5733,7 @@ fn inbox_scene(app: &mut TanacodeApp) {
     unread_scene(app);
     // @designer（invoice のメンバーの 4 人目）が、1 対 1 の会話でブラウザでの操作を頼んでいる。
     let designer = app
+        .core
         .agent_index(&app.core.channels[0].members[DESIGNER_MEMBER])
         .unwrap();
     app.core.agents[designer].origin_post = None;

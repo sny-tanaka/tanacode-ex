@@ -214,7 +214,7 @@ impl TanacodeApp {
         }
         let mut quotes = delivery.quotes.clone();
         crate::handover::open_quotes(&mut prompt, &mut quotes, |quote| {
-            self.quoted_for_agent(index, &delivery.channel, quote)
+            self.core.quoted_for_agent(index, &delivery.channel, quote)
         });
         let mut request = runtime::Undelivered {
             prompt: match &self.core.agents[index].steer_on {
@@ -230,7 +230,7 @@ impl TanacodeApp {
         request.place_quotes(&prompt, quotes);
         let names: Vec<&str> = images.iter().map(|image| image.name.as_str()).collect();
         let text = crate::attachment::with_note(&delivery.text, &names)
-            + &self.files_for_agent(&delivery.images);
+            + &self.core.files_for_agent(&delivery.images);
         let files = match delivery.typed() {
             Some(_) => delivery
                 .images

@@ -10,27 +10,10 @@
 //!   そのまま行の ID になって保存されます。どの画面から引用しても同じ行は同じ ID で、見ただけの行は保存の形が変わりません。
 
 use super::*;
+pub(super) use crate::core::{place, quotable};
 use crate::handover::Quoted;
-use crate::part::{Cited, Fit};
+use crate::part::Fit;
 use crate::store::EntryMarks;
-
-/// 引用できる行なら、その文。
-pub(super) fn quotable(item: &ChatItem) -> Option<&str> {
-    match item {
-        ChatItem::User(text) | ChatItem::Assistant { text, .. } if !text.trim().is_empty() => {
-            Some(text)
-        }
-        _ => None,
-    }
-}
-
-/// ID `id` を振った行の位置。
-pub(super) fn place(marks: &EntryMarks, id: &str) -> Option<usize> {
-    marks
-        .iter()
-        .find(|(_, mark)| mark.id.as_deref() == Some(id))
-        .map(|(at, _)| *at)
-}
 
 /// スマホの画面に渡す行の名前: ID か、まだ無ければその候補。
 pub(super) fn row_name(mark: &store::EntryMark) -> Option<&str> {
@@ -281,8 +264,8 @@ impl TanacodeApp {
     pub(super) fn people(&self, index: usize) -> People {
         let agent = Member::Agent(self.core.agents[index].key.clone());
         People {
-            user: (Member::User, self.member_name(&Member::User)),
-            agent: (agent.clone(), self.member_name(&agent)),
+            user: (Member::User, self.core.member_name(&Member::User)),
+            agent: (agent.clone(), self.core.member_name(&agent)),
         }
     }
 
@@ -379,61 +362,6 @@ impl TanacodeApp {
         view.scroll_to_item = Some(id);
     }
 
-    /// 依頼を始める直前に文へ入れる、引用の中身（`handover::open_quotes`）。
-    pub(super) fn quoted_for_agent(
-        &self,
-        index: usize,
-        channel: &str,
-        quote: &Quoted,
-    ) -> (String, bool) {
-        if quote.direct {
-            self.entry_for_agent(index, quote)
-        } else {
-            self.quote_for_agent(channel, quote)
-        }
-    }
-
-    /// 引用した会話の行の文（一部だけの引用なら、その所）と、全文を入れたか。中身は今の行から作り、長い文は頭だけにします。
-    fn entry_for_agent(&self, index: usize, quote: &Quoted) -> (String, bool) {
-        let agent = &self.core.agents[index];
-        let head = self.core.l.t(if quote.part.is_some() {
-            "quote_entry_part_for_agent"
-        } else {
-            "quote_entry_for_agent"
-        });
-        let end = self.core.l.t("quote_entry_for_agent_end");
-        let found = place(&agent.item_marks, &quote.post).and_then(|at| {
-            let item = agent.items.get(at)?;
-            Some((item, quotable(item)?))
-        });
-        let Some((item, text)) = found else {
-            let gone = self.core.l.t("quote_entry_gone_for_agent");
-            return (format!("{head}\n{gone}\n{end}\n\n"), false);
-        };
-        let who = match item {
-            ChatItem::User(_) => self.member_name(&Member::User),
-            _ => self.core.l.t("quote_entry_yours"),
-        };
-        let cited = crate::part::cited(text, matches!(item, ChatItem::User(_)), quote.part);
-        let text = match &cited {
-            Cited::Whole => text,
-            Cited::Part(part) => part,
-            Cited::Lost => {
-                let lost = self.core.l.t("quote_entry_part_lost_for_agent");
-                return (format!("{head}\n{who}\n{lost}\n{end}\n\n"), false);
-            }
-        };
-        let cut = text.chars().count() > MAX_QUOTE_CHARS;
-        let shown: String = text.chars().take(MAX_QUOTE_CHARS).collect();
-        let mut out = format!("{head}\n{who}\n{}", crate::handover::quoted(&shown));
-        if cut {
-            out.push_str(&self.core.l.t("quote_entry_for_agent_cut"));
-            out.push('\n');
-        }
-        out.push_str(&format!("{end}\n\n"));
-        (out, !cut && cited == Cited::Whole)
-    }
-
     /// これから始める依頼の文に、引用の中身を入れます（待つ間に変わった分も、今の形で渡る）。渡らなかったときに ID だけの形へ
     /// 戻せるよう、入れた場所を `start_run` に渡します。
     pub(super) fn open_request(
@@ -450,7 +378,7 @@ impl TanacodeApp {
             return;
         }
         crate::handover::open_quotes(prompt, &mut quotes, |quote| {
-            self.quoted_for_agent(index, "", quote)
+            self.core.quoted_for_agent(index, "", quote)
         });
         self.core.agents[index].reading_quotes = Some((prompt.clone(), quotes));
     }

@@ -1,5 +1,7 @@
 //! 画面が伝える「閲覧の状態」。既読を進めるかと、通知を出すかの判定に使います。
 
+use std::collections::HashSet;
+
 /// 開いている場所は画面側にあり、判定のたびに [`ViewedPlace`] で受け取ります（同じ状態を 2 か所に持たないため）。
 pub(crate) struct Viewing {
     /// ウィンドウが前面にあるか（無ければ、人へのメンションを OS の通知でも知らせる）。
@@ -21,6 +23,31 @@ impl ViewedPlace {
     /// チャンネル `channel`（`root` があれば、そのスレッド）を見ているか。
     pub(crate) fn shows(&self, channel: &str, root: Option<&str>) -> bool {
         self.channel == channel && root.is_none_or(|root| self.thread.as_deref() == Some(root))
+    }
+}
+
+/// 画面の今の様子のうち、作業を始めるときに使う物。画面が、呼ぶたびに作って渡します（コアには控えません）。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Shown {
+    /// 画面の時計の、今の時刻。
+    pub now: f64,
+    /// 削除を待っている（まだ元に戻せる）自作のスタンプの名前。エージェントには見せない。
+    pub removing_stamps: Vec<String>,
+}
+
+/// 画面が使っている会話（エージェントの ID）。メモリから外さないよう、見回るたびに画面が作って渡します。
+/// ウィンドウが前面にあるかは条件にしません。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct OpenConversations {
+    /// 出している会話。メモリに無ければ読む。
+    pub shown: Vec<String>,
+    /// 出してはいないが使っている会話（書き出すダイアログ、スマホ）。
+    pub used: HashSet<String>,
+}
+
+impl OpenConversations {
+    pub(crate) fn shows(&self, agent: &str) -> bool {
+        self.shown.iter().any(|key| key == agent)
     }
 }
 

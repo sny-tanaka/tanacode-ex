@@ -15,7 +15,6 @@ use crate::plugin_cli::{
 };
 use crate::wake::WakeOnDrop;
 use std::collections::BTreeMap;
-use std::sync::atomic::Ordering;
 use tokio::sync::oneshot;
 
 /// 裏の仕事の答えの送り口。待つ間は見回りの描き直しをしないので、仕事が答えずに終わった（panic した・止めた）
@@ -266,16 +265,6 @@ impl TanacodeApp {
         }
     }
 
-    /// Runtime に、受け持たれていないファイルを知らせてもらうかを決め直します（止めた・出し終えたら知らせない。
-    /// 知らせを受けても何もしないので、Runtime が受け持つサーバーを探す手間を省く）。
-    pub(super) fn refresh_lsp_unserved(&mut self, index: usize) {
-        let off = self.core.settings.lsp_recommendation_off;
-        let agent = &self.core.agents[index];
-        agent
-            .lsp_unserved
-            .store(!off && !agent.lsp_shown, Ordering::Relaxed);
-    }
-
     /// 頼んだ先（今のエージェントと、その作業フォルダと追加フォルダ）。
     pub(super) fn plugin_target(&self, index: usize) -> Option<Target> {
         let agent = self.core.agents.get(index)?;
@@ -291,7 +280,7 @@ impl TanacodeApp {
     pub(super) fn consider_lsp_recommendation(&mut self, index: usize, path: &Path) {
         let off = self.recommendation_off();
         if off.all {
-            self.refresh_lsp_unserved(index);
+            self.core.refresh_lsp_unserved(index);
             return;
         }
         let agent = &self.core.agents[index];
@@ -567,7 +556,7 @@ impl TanacodeApp {
                 Ok(Some(offer)) => {
                     agent.lsp_shown = true;
                     recommendation.offer = Some((offer, path));
-                    self.refresh_lsp_unserved(index);
+                    self.core.refresh_lsp_unserved(index);
                 }
                 Ok(None) | Err(oneshot::error::TryRecvError::Closed) => {}
                 Err(oneshot::error::TryRecvError::Empty) => {
@@ -593,6 +582,7 @@ impl TanacodeApp {
             _ => None,
         };
         let index = self
+            .core
             .agent_index(&target.agent)
             .filter(|index| !self.core.agents[*index].archived)
             .filter(|_| !(discard && shown.is_some()));
@@ -786,7 +776,7 @@ impl TanacodeApp {
                 self.core.settings.lsp_recommendation_off = true;
                 self.save_settings();
                 for index in 0..self.core.agents.len() {
-                    self.refresh_lsp_unserved(index);
+                    self.core.refresh_lsp_unserved(index);
                 }
             }
         }

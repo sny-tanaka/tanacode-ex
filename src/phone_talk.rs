@@ -39,7 +39,7 @@ impl TanacodeApp {
         let opened: Vec<usize> = self
             .remote_opened
             .iter()
-            .filter_map(|key| self.agent_index(key))
+            .filter_map(|key| self.core.agent_index(key))
             .collect();
         let keys: HashSet<&String> = opened.iter().map(|&at| &self.core.agents[at].key).collect();
         self.phone_talk.todos.retain(|key, _| keys.contains(key));

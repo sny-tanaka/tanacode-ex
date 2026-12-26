@@ -72,7 +72,7 @@ fn 人の依頼を渡した投稿で始まった作業は_元の人の文をた�
         // 人の依頼そのものではないので、書き手はほかのエージェントのまま。
         assert_eq!(
             app.core.agents[index].started_with.0,
-            TaskSource::OtherAgent
+            crate::judge::TaskSource::OtherAgent
         );
     }
     // 渡したあとにマスターが別の作業を始めても、順番待ちの投稿は書いたときの依頼をたどる。
@@ -407,7 +407,7 @@ fn 開き直した後の再開は_先に別の作業が動いても_止まった
     let held = crate::steer::tests::typed("あとで");
     app.core.agents[1].inbox.push_back(held);
     app.core.agents[1].origin_post = Some(at(&second));
-    app.save_origin(1);
+    app.core.save_origin(1);
     start(&mut app, 1, own("強制 push して"));
     finish(&mut app, 1);
     assert!(app.core.agents[1].resume_offer);

@@ -8,9 +8,12 @@
 mod agent;
 mod archive;
 mod clock;
+mod conversations;
 mod posts;
 mod schedule;
 mod settings;
+mod start;
+mod texts;
 mod viewing;
 mod window;
 
@@ -24,9 +27,17 @@ pub(crate) use agent::{
 pub(crate) use archive::gate_allows_delete;
 pub(crate) use archive::{AgentFacts, PruneDue, PruneWait, WorktreesDone};
 pub(crate) use clock::{Clock, SYNC_TICK};
+#[cfg(test)]
+pub(crate) use conversations::{
+    READ_RETRY_FIRST, READ_RETRY_MAX, RELEASE_CONVERSATION_AFTER, read_retry_wait,
+};
 pub(crate) use posts::{AddedPost, PostChangeError, PostImages, PrefixEdit};
 pub(crate) use schedule::ScheduleChange;
-pub(crate) use viewing::{ViewedPlace, Viewing};
+pub(crate) use start::{MAX_TITLE_CHARS, find_persona};
+#[cfg(test)]
+pub(crate) use start::{PLAN_MODE_REMOVED_NOTE, SetupBlock, with_plan_mode_note};
+pub(crate) use texts::{MAX_QUOTE_CHARS, first_line, inline_images, place, quotable};
+pub(crate) use viewing::{OpenConversations, Shown, ViewedPlace, Viewing};
 pub(crate) use window::{KeptPosts, WantError, Widening, head_hidden};
 
 use crate::{

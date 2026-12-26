@@ -259,7 +259,7 @@ impl TanacodeApp {
 
     /// 名前（頭の `@` を付けない）。
     fn phone_name(&self, member: &Member) -> String {
-        let name = self.member_name(member);
+        let name = self.core.member_name(member);
         name.strip_prefix('@').map(str::to_owned).unwrap_or(name)
     }
 
@@ -322,6 +322,7 @@ impl TanacodeApp {
         let index = self.phone_channel(place.posts()?.0)?;
         Some(crate::remote_contents::Workspace {
             root: self
+                .core
                 .channel_workspace(&self.core.channels[index])
                 .or_else(|| self.core.post_images_dir.clone())?,
             added: Vec::new(),
@@ -379,6 +380,7 @@ impl TanacodeApp {
         let channel = &self.core.channels[index];
         let root = place.posts().and_then(|(_, root)| root);
         let members: Vec<Value> = self
+            .core
             .mention_candidates(index)
             .into_iter()
             .map(|(name, member)| json!({ "key": member_key(&member), "name": name }))
@@ -541,6 +543,7 @@ impl TanacodeApp {
             CardKind::PastPlan { .. } => l.t("permission_plan"),
             CardKind::MasterLog { member, entries } => {
                 let name = self
+                    .core
                     .agent_index(member)
                     .map_or(card.label.as_str(), |index| &self.core.agents[index].name);
                 let key = if entries.len() == 1 {

@@ -29,7 +29,8 @@ impl TanacodeApp {
 
     /// アーカイブしていないエージェント。
     pub(super) fn live_agent(&self, key: &str) -> Option<usize> {
-        self.agent_index(key)
+        self.core
+            .agent_index(key)
             .filter(|&index| !self.core.agents[index].archived)
     }
 
@@ -37,7 +38,7 @@ impl TanacodeApp {
     fn agent_info(&mut self, index: usize, now: f64) -> Value {
         let talk = self.talk_info(index, now);
         let agent = &self.core.agents[index];
-        let master = self.mastered_channel(index).is_some();
+        let master = self.core.mastered_channel(index).is_some();
         let channel = self.core.channel_index(&agent.channel);
         let swap = channel.and_then(|channel| self.master_swap_check(channel, index));
         let definition = template_base_name(&agent.name);

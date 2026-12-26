@@ -544,7 +544,7 @@ fn with_attachments(app: &mut TanacodeApp, store: &Path, text: &str) -> Delivery
     let file = "chat-1~資料.pdf".to_owned();
     std::fs::write(store.join(&file), "x").unwrap();
     delivery.images.push(file.clone());
-    delivery.prompt.push_str(&app.files_for_agent(&[file]));
+    delivery.prompt.push_str(&app.core.files_for_agent(&[file]));
     if let DeliveryReason::Typed(typed) = &mut delivery.reason {
         typed.image_names = vec!["shot.png".to_owned()];
     }

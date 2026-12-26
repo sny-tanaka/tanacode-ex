@@ -64,7 +64,7 @@ impl TanacodeApp {
 
     fn channel_form(&mut self, index: usize) -> Value {
         let channel = &self.core.channels[index];
-        json!({ "state": "ready", "name": channel.name, "folder": self.channel_workspace(channel) })
+        json!({ "state": "ready", "name": channel.name, "folder": self.core.channel_workspace(channel) })
     }
 
     fn create_channel_from_phone(&mut self, draft: &PhoneDraft) -> Value {
@@ -105,7 +105,7 @@ impl TanacodeApp {
 
     fn save_channel_from_phone(&mut self, index: usize, name: &str, folder: Option<&str>) -> Value {
         // 変えていないフォルダは、開ける場所の外にあってもそのままにできる。
-        let current = self.channel_workspace(&self.core.channels[index]);
+        let current = self.core.channel_workspace(&self.core.channels[index]);
         let same = |folder: &str| current.as_deref() == Some(Path::new(folder));
         let workspace = match folder.filter(|folder| !same(folder)) {
             None => current.clone(),

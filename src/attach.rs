@@ -351,7 +351,7 @@ impl TanacodeApp {
     pub(super) fn composer_text(&mut self, key: &ComposerKey) -> Option<&mut String> {
         match key {
             ComposerKey::Agent(key) => {
-                let index = self.agent_index(key)?;
+                let index = self.core.agent_index(key)?;
                 Some(&mut self.agent_view_mut(index).input)
             }
             ComposerKey::Channel(_) => Some(&mut self.channel_input),
@@ -629,7 +629,7 @@ impl TanacodeApp {
         } else {
             prompt.clone()
         };
-        prompt.push_str(&self.files_for_agent(&placed.names));
+        prompt.push_str(&self.core.files_for_agent(&placed.names));
         let request = if images.is_empty() {
             Request::Prompt(prompt.clone())
         } else {
@@ -852,41 +852,6 @@ impl TanacodeApp {
             note,
             video: shown.video.is_some(),
         }
-    }
-
-    /// エージェントに渡す、添えたファイルの案内（前に空行を挟む）。ファイルが無ければ空。
-    pub(super) fn files_for_agent(&self, names: &[String]) -> String {
-        self.core
-            .post_images_dir
-            .as_deref()
-            .and_then(|dir| post_file::lines_for_agent(dir, names))
-            .map(|lines| {
-                let count = lines.lines().count().to_string();
-                format!(
-                    "\n\n[{}]\n{lines}",
-                    self.core
-                        .l
-                        .t("attached_files_for_agent")
-                        .replace("{count}", &count)
-                        .replace("{tool}", crate::tools::READ_FILE)
-                )
-            })
-            .unwrap_or_default()
-    }
-
-    /// エージェントに渡す、エージェントが付けたファイルの案内（前に空行を挟む）。渡すのはパスだけです。無ければ空。
-    pub(super) fn linked_for_agent(&self, files: &[PathBuf]) -> String {
-        if files.is_empty() {
-            return String::new();
-        }
-        format!(
-            "\n\n[{}]\n{}",
-            self.core
-                .l
-                .t("linked_files_for_agent")
-                .replace("{count}", &files.len().to_string()),
-            post_file::path_lines(files)
-        )
     }
 
     /// 会話に出す依頼の文の一言（添えたファイルの名前）。

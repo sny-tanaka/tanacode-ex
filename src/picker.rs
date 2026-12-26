@@ -331,7 +331,7 @@ impl TanacodeApp {
                 Some(index) => {
                     self.set_channel_folder(index, path);
                     // 「エージェントを追加」を開いていれば、新しいフォルダの定義を読み直す。
-                    let workspace = self.channel_workspace(&self.core.channels[index]);
+                    let workspace = self.core.channel_workspace(&self.core.channels[index]);
                     if let Some(adding) = &mut self.add_agents
                         && adding.channel == channel
                     {
@@ -464,7 +464,8 @@ impl TanacodeApp {
 
     /// アーカイブしていないエージェント（ID）の、いまの位置。
     fn present_agent(&self, key: &str) -> Option<usize> {
-        self.agent_index(key)
+        self.core
+            .agent_index(key)
             .filter(|&index| !self.core.agents[index].archived)
     }
 

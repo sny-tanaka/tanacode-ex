@@ -258,7 +258,7 @@ impl TanacodeApp {
                 (
                     profile.map(|profile| profile.id.clone()),
                     Some(self.core.model.clone()).filter(|model| !model.is_empty()),
-                    profile.and_then(|profile| self.default_effort(profile.kind)),
+                    profile.and_then(|profile| self.core.default_effort(profile.kind)),
                 )
             };
         json!({

@@ -225,6 +225,7 @@ fn perf_bench_threads() {
         // 既読のスタンプが 20 回続けて付いたフレーム（アプリの付け方と同じ道。窓の中と、窓より前）。並びは変わらない。
         let agent = harness
             .state()
+            .core
             .agent_index(&harness.state().core.channels[0].master);
         let stamp = |harness: &mut Harness<'static, TanacodeApp>, from: usize| {
             let mut frames = Vec::new();

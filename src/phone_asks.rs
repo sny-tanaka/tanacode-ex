@@ -71,7 +71,7 @@ impl TanacodeApp {
 
     /// 答えを渡します。もう待っていない（ほかで答えた・止めている）頼みなら `None`。
     fn take_ask_answer(&mut self, request: &AskRequest) -> Option<Value> {
-        let index = self.agent_index(&request.agent)?;
+        let index = self.core.agent_index(&request.agent)?;
         if self.core.agents[index].archived {
             return None;
         }

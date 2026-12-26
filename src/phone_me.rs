@@ -160,7 +160,7 @@ impl TanacodeApp {
             .collect();
         json!({
             "state": "ready",
-            "name": self.user_name(),
+            "name": self.core.user_name(),
             "default": settings::DEFAULT_USER_NAME,
             "icon": self.core.settings.user_icon,
             "icons": icons,

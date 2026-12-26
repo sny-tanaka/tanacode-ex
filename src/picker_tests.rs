@@ -104,7 +104,7 @@ fn 選択中もスマホの一覧とエージェントの出来事と投稿が�
     result.send(vec![folder.clone()]).unwrap();
     advance(&mut app);
     assert!(!app.picker.active());
-    let index = app.agent_index(&agent).unwrap();
+    let index = app.core.agent_index(&agent).unwrap();
     assert_eq!(app.core.agents[index].workspace, Some(folder));
 }
 

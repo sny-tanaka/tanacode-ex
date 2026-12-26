@@ -174,7 +174,7 @@ impl TanacodeApp {
         } else {
             name
         };
-        if name == self.user_name() {
+        if name == self.core.user_name() {
             return Ok(name.to_owned());
         }
         if !channel::valid_name(name) {
@@ -325,7 +325,7 @@ impl TanacodeApp {
     fn profile_preview(&self, ui: &mut Ui, draft: &str) {
         let name = self
             .check_user_name(draft)
-            .unwrap_or_else(|_| self.user_name().to_owned());
+            .unwrap_or_else(|_| self.core.user_name().to_owned());
         let label = |role: TextRole, text: String, color| {
             egui::Label::new(RichText::new(text).font(role.font()).color(color)).selectable(false)
         };
@@ -432,7 +432,7 @@ impl TanacodeApp {
             self.profile_step.close();
         }
         if action.reopen {
-            self.profile_step.draft = self.user_name().to_owned();
+            self.profile_step.draft = self.core.user_name().to_owned();
             self.profile_step.suggested = self.profile_step.draft.clone();
             self.profile_step.open = true;
             self.picker.opened(picker::Form::ProfileStep);
@@ -462,7 +462,7 @@ impl TanacodeApp {
             Some(draft) => draft,
             None => {
                 self.picker.opened(picker::Form::ProfilePage);
-                self.user_name().to_owned()
+                self.core.user_name().to_owned()
             }
         };
         ui.add_space(tokens::SP_4);
@@ -477,13 +477,14 @@ impl TanacodeApp {
         self.apply_profile_avatar(&Member::User, &input, picker::Form::ProfilePage);
         if input.escaped {
             // 打ちかけだけを捨てる。同じ Esc で窓まで閉じないよう、ここで使い切る。
-            draft = self.user_name().to_owned();
+            draft = self.core.user_name().to_owned();
             ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         }
         // 使えない名前は、欄の下に理由を出したまま残す（毎フレームのトーストにしない）。
-        if !input.focused && draft != self.user_name() && self.check_user_name(&draft).is_ok() {
+        if !input.focused && draft != self.core.user_name() && self.check_user_name(&draft).is_ok()
+        {
             self.rename_user(&draft);
-            draft = self.user_name().to_owned();
+            draft = self.core.user_name().to_owned();
         }
         self.settings_profile = Some(draft);
     }

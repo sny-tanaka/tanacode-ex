@@ -32,7 +32,7 @@ pub(crate) struct DeleteJob {
     pub resume: bool,
 }
 
-/// 消すスレッドが決め直すのに使う、今の設定と、画面が持っている様子の写し。
+/// 消すスレッドが決め直すのに使う、今の設定と様子のコピー。
 pub(crate) type PruneGate = (archive_retention::Retention, CandidateFacts);
 
 /// 消すスレッドが自分の番で決め直します: そのときの設定と様子で `decide` して、すぐ消すと決まったときだけ真。
@@ -510,7 +510,7 @@ impl Core {
         jobs
     }
 
-    /// 消すスレッドが決め直すのに使う、今の設定と、画面が持っている様子の写しを渡します。
+    /// 消すスレッドが決め直すのに使う、今の設定と様子のコピーを渡します。
     pub(crate) fn share_prune_gate(&self) {
         let shared = (self.archive_retention(), self.candidate_facts());
         *self

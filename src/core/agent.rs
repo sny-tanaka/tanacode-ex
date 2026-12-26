@@ -1692,7 +1692,7 @@ pub(crate) enum QueueEnd {
 
 impl Agent {
     /// MCP のサーバーを全部止めます（アーカイブ・オフラインのとき。CLI と同じ扱い）。開いたときのつなぎの印も戻し、
-    /// オンラインに戻ったときに、画面に出していればまたつなぐ（`TanacodeApp::connect_mcp_on_open`）。
+    /// オンラインに戻ったときに、画面に出していればまたつなぐ（`Core::connect_mcp_on_open`）。
     pub(crate) fn stop_mcp(&mut self) {
         self.mcp.stop_all();
         self.mcp_opened = None;

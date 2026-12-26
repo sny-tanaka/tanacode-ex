@@ -18,6 +18,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
+use std::time::Instant;
 use tokio::sync::watch;
 
 /// スマホへ出す 1 つの文の長さの上限（字）。
@@ -112,6 +113,27 @@ impl PhonePlace {
     }
 }
 
+/// 投稿を集めた一覧。
+pub(crate) const LISTS: [PhonePlace; 3] =
+    [PhonePlace::Threads, PhonePlace::Inbox, PhonePlace::Later];
+
+/// `LISTS` のうち、スマホの接続中は開く前から作っておく物。受信箱は、投稿が多いと画面のスレッドを 16 ミリ秒より長く
+/// 使うことがあるので（`perf_bench_phone_lists`）、開いている間だけ作る。
+pub(crate) const LISTS_AHEAD: [PhonePlace; 2] = [PhonePlace::Threads, PhonePlace::Later];
+
+/// 開いた場所か会話 `key` の中身を送るまでの待ちを、どの種類で数えるか。投稿の検索は DB を調べる時間が入るので
+/// 数えません。
+pub(crate) fn open_wait(key: &str) -> Option<crate::stall::Wait> {
+    use crate::stall::Wait;
+    match PhonePlace::parse(key) {
+        None => Some(Wait::OpenTalk),
+        Some(PhonePlace::Threads | PhonePlace::Inbox | PhonePlace::Later) => Some(Wait::OpenList),
+        Some(PhonePlace::Channel(_)) => Some(Wait::OpenChannel),
+        Some(PhonePlace::Thread { .. }) => Some(Wait::OpenThread),
+        Some(PhonePlace::Search(_)) => None,
+    }
+}
+
 /// 探す投稿（語と絞り込み）。鍵は `search:<語>` か、絞り込みがあれば
 /// `search+<チャンネルの ID>+<投稿した人の鍵>+<アーカイブも探すなら 1>:<語>`（絞らない所は空）です。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -186,6 +208,8 @@ pub(crate) struct Snapshot {
     pub conversations: HashMap<String, Arc<Conversation>>,
     /// 今回見た場所（`PhonePlace::key`）。ここに無い場所は、まだ作っていない（無い場所とは決めずに待つ）。
     pub places: std::collections::HashSet<String>,
+    /// 一覧（`LISTS`）を作ったときの件数の上限。全部が入っていれば `usize::MAX`。
+    pub list_depths: HashMap<String, usize>,
     /// ずれの備えの番号。Mac が `REMOTE_RESYNC_EVERY` 秒ごと（画面の見直しの間隔 `SYNC_TICK` で起きたフレームに乗せる）に
     /// 1 つ進め、待ち受けは進んだら、開いている会話を差分でなく全部送り直す。
     pub resync: u64,
@@ -212,6 +236,14 @@ impl Snapshot {
             || (PhonePlace::parse(key).is_some() && !self.places.contains(key))
     }
 
+    /// 先に作った一覧 `key` が、スマホの頼んだ件数 `depth` に足りないか（足りる物が作られるまで待つ。少ない件数を
+    /// 送ると、スマホで見ている所が動くため）。
+    pub(crate) fn is_short(&self, key: &str, depth: usize) -> bool {
+        self.list_depths
+            .get(key)
+            .is_some_and(|made| *made < depth.clamp(FIRST_POSTS, MAX_POSTS))
+    }
+
     /// 開いたチャンネルかスレッド `key` を、Mac がまだ写しに入れていないか（作業フォルダ・ターミナル・ブラウザも引けない）。
     pub(crate) fn lacks_posts(&self, key: &str) -> bool {
         PhonePlace::parse(key).is_some_and(|place| place.posts().is_some())
@@ -221,7 +253,7 @@ impl Snapshot {
 
 /// スマホへ出す会話 1 つ。件（`items`）は 1 件ずつ JSON の字で持ち、待ち受けが前に送った物と件ごとに比べて、変わった件
 /// だけを送る（`patch`）。`head` は件と省いた数の外（鍵・名前・題・作業中・確認・質問・頼み）の JSON の物。
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Conversation {
     pub head: Arc<str>,
     /// 窓（`items`）より前に省いた会話の行の数。件の会話の中の位置は `omitted + 窓の中の位置`（スマホと同じ数え方）。
@@ -1999,10 +2031,24 @@ pub(crate) enum Command {
     },
 }
 
+/// スマホからの頼みを、送った時刻と一緒に Mac の画面へ渡す送り口。
+#[derive(Clone)]
+pub(crate) struct Commands(mpsc::Sender<(Instant, Command)>);
+
+/// Mac の画面が終わっていて、頼みを渡せなかった。
+#[derive(Debug)]
+pub(crate) struct Closed;
+
+impl Commands {
+    pub(crate) fn send(&self, command: Command) -> Result<(), Closed> {
+        self.0.send((Instant::now(), command)).map_err(|_| Closed)
+    }
+}
+
 /// Mac の画面の側の口。
 pub(crate) struct AppSide {
     snapshot: watch::Sender<Arc<Snapshot>>,
-    commands: mpsc::Receiver<Command>,
+    commands: mpsc::Receiver<(Instant, Command)>,
     link: Link,
 }
 
@@ -2010,9 +2056,11 @@ pub(crate) struct AppSide {
 #[derive(Clone)]
 pub(crate) struct Link {
     pub snapshot: watch::Receiver<Arc<Snapshot>>,
-    pub commands: mpsc::Sender<Command>,
+    pub commands: Commands,
     /// つながっているスマホの数。
     pub clients: Arc<AtomicUsize>,
+    /// Mac の画面を待った時間の計測。
+    pub stall: crate::stall::Stall,
     /// Mac のターミナル（スマホの画面のターミナルも、同じものを見て打つ）。
     pub terminals: crate::terminal::Terminals,
     /// Mac の内蔵ブラウザ（スマホの画面に、そのタブを映す）。
@@ -2140,19 +2188,25 @@ impl AppSide {
     ) -> Self {
         let (snapshot, receiver) = watch::channel(Arc::new(Snapshot::default()));
         let (sender, commands) = mpsc::channel();
+        let clients = Arc::new(AtomicUsize::new(0));
         Self {
             snapshot,
             commands,
             link: Link {
                 snapshot: receiver,
-                commands: sender,
-                clients: Arc::new(AtomicUsize::new(0)),
+                commands: Commands(sender),
+                stall: crate::stall::Stall::new(clients.clone()),
+                clients,
                 terminals,
                 browsers,
                 mirrored: crate::remote_browser::Mirrored::default(),
                 viewing: Viewing::default(),
             },
         }
+    }
+
+    pub(crate) fn stall(&self) -> &crate::stall::Stall {
+        &self.link.stall
     }
 
     pub(crate) fn link(&self) -> Link {
@@ -2198,9 +2252,33 @@ impl AppSide {
         });
     }
 
-    /// 届いている頼み。
-    pub(crate) fn take_commands(&self) -> Vec<Command> {
+    /// 先に作っておいた一覧を、出した様子から外します（次につながったスマホに古い一覧を送らない）。
+    pub(crate) fn forget_lists(&self) {
+        self.snapshot.send_if_modified(|current| {
+            if current.list_depths.is_empty() {
+                return false;
+            }
+            let snapshot = Arc::make_mut(current);
+            for key in std::mem::take(&mut snapshot.list_depths).into_keys() {
+                snapshot.conversations.remove(&key);
+                snapshot.places.remove(&key);
+            }
+            true
+        });
+    }
+
+    /// 届いている頼みと、送られた時刻。
+    pub(crate) fn take_timed_commands(&self) -> Vec<(Instant, Command)> {
         self.commands.try_iter().collect()
+    }
+
+    /// 届いている頼み。
+    #[cfg(test)]
+    pub(crate) fn take_commands(&self) -> Vec<Command> {
+        self.commands
+            .try_iter()
+            .map(|(_, command)| command)
+            .collect()
     }
 }
 

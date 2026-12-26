@@ -582,6 +582,20 @@ impl Worker {
         self.done.0.send(done).unwrap();
     }
 
+    /// 答えを待っている依頼に入っている投稿を、`job` から除きます。覚えを捨てる前の依頼は、答えを使わないので
+    /// 数えません。
+    pub(crate) fn drop_requested(&self, job: &mut PrefetchJob) {
+        for pending in &self.pending {
+            if let Job::Prefetch(sent) = pending
+                && sent.channel == job.channel
+                && sent.forgets == job.forgets
+            {
+                let sent: HashSet<&String> = sent.ids.iter().collect();
+                job.ids.retain(|id| !sent.contains(id));
+            }
+        }
+    }
+
     /// 受信箱の行の本文を読んでいるか（テスト用。画面は、行ごとに読み込み中を出す）。
     #[cfg(test)]
     pub(crate) fn prefetching(&self) -> bool {

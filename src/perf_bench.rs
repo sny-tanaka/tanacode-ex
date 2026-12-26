@@ -510,3 +510,105 @@ fn perf_bench_memory() {
         "PERFMEM posts={posts} rss_before={before:.0}MB after_fill={after_fill:.0}MB after_frames={after_frames:.0}MB channel_frame_median={median:.2}ms max={max:.2}ms"
     );
 }
+
+/// スマホに出す一覧を 1 回作る費用。`ahead` は、開く前から作る物（`remote_app::LISTS_AHEAD`）の合計。投稿 `PERF_POSTS` 件（既定 100000）を、1 つのチャンネルに置いた形と
+/// 50 のチャンネルに分けた形で、全部を手元に持つときと、読み込んだ範囲を末尾の 400 件まで縮めたときを測ります。1 回ごとに
+/// 新しい返信とメンションを足し、前に作った物を使い回せない形にします。
+#[test]
+#[ignore = "測り（cargo test --release perf_bench_phone_lists -- --ignored --nocapture）"]
+fn perf_bench_phone_lists() {
+    use crate::remote_app::{LISTS, LISTS_AHEAD};
+    let posts: usize = std::env::var("PERF_POSTS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100_000);
+    for (channels, windowed) in [(1, false), (1, true), (50, false), (50, true)] {
+        let dir = workspace();
+        let data = tempfile::tempdir().unwrap();
+        let mut app = filled(dir.path(), channels, posts);
+        // `filled` は始めからあるチャンネルにも同じ数を置くので、頼んだ数だけに残す。
+        for channel in app.channels.iter_mut().skip(channels) {
+            channel.posts.clear();
+        }
+        for n in 0..crate::remote_app::FIRST_POSTS {
+            let channel = &app.channels[n % channels];
+            let post = channel.posts[n * 7].id.clone();
+            let id = channel.id.clone();
+            app.saved.save(&post, &id, n as u64);
+        }
+        if windowed {
+            let path = data.path().join("tanacode.db");
+            app.db = Some(Db::open(&path).unwrap());
+            app.window = crate::post_window::Worker::new(Some(path.clone()));
+            for index in 0..channels {
+                app.save_channel(index);
+                let channel = &mut app.channels[index];
+                channel.archive = channel::PostArchive::new(Db::open_reader(&path).unwrap());
+                let chunk = crate::channel_summary::SUMMARY_CHUNK;
+                let first = channel.posts.len().saturating_sub(400) / chunk * chunk;
+                let chunks = channel.posts[..first]
+                    .chunks(chunk)
+                    .enumerate()
+                    .map(|(index, posts)| {
+                        crate::channel_summary::ChunkCounts::scan(index * chunk, posts)
+                    })
+                    .collect();
+                channel.shrink(first, chunks);
+            }
+        }
+        let build = |app: &mut TanacodeApp, round: usize| {
+            // 数え直しは、一覧を先に作らなくても公開のたびにかかるので除く。
+            app.phone_unread();
+            let mut times = [0.0; 3];
+            // 先に作る物を続けて作り、受信箱が読んだ投稿の覚えに助けられないようにする。
+            let rest = LISTS
+                .into_iter()
+                .filter(|place| !LISTS_AHEAD.contains(place));
+            for place in LISTS_AHEAD.into_iter().chain(rest) {
+                let at = LISTS.iter().position(|list| *list == place).unwrap();
+                let start = Instant::now();
+                app.make_phone_list(place, round as f64);
+                times[at] = start.elapsed().as_secs_f64() * 1000.0;
+            }
+            times
+        };
+        let first = build(&mut app, 0);
+        // 裏の糸に頼んだ本文を受け取ったあとの形にする。
+        app.finish_window_jobs();
+        build(&mut app, 0);
+        let mut rounds: Vec<[f64; 3]> = Vec::new();
+        for round in 0..40 {
+            let index = round % channels;
+            let root = app.channels[index]
+                .posts
+                .iter()
+                .rev()
+                .find(|post| post.parent.is_none())
+                .map(|post| post.id.clone());
+            let from = Member::Agent(app.channels[index].master.clone());
+            app.channels[index].post(from, BODY.to_owned(), root, vec![Member::User]);
+            rounds.push(build(&mut app, round));
+        }
+        let stat = |mut times: Vec<f64>| {
+            times.sort_by(f64::total_cmp);
+            (times[times.len() / 2], times[times.len() - 1])
+        };
+        let of = |at: usize| stat(rounds.iter().map(|times| times[at]).collect());
+        let ahead = |times: &[f64; 3]| -> f64 {
+            LISTS
+                .iter()
+                .zip(times)
+                .filter(|(place, _)| LISTS_AHEAD.contains(place))
+                .map(|(_, time)| time)
+                .sum()
+        };
+        let first_ahead = ahead(&first);
+        let total = stat(rounds.iter().map(ahead).collect());
+        println!(
+            "PERFPHONELISTS posts={posts} channels={channels} windowed={windowed} ahead={total:.2?} first_ahead={first_ahead:.2} threads={:.2?} inbox={:.2?} later={:.2?} first={first:.2?} (中央値, 最大 ms)",
+            of(0),
+            of(1),
+            of(2)
+        );
+    }
+}

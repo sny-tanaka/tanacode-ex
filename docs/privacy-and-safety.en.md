@@ -133,6 +133,7 @@ Commands that agents run, plugins and hooks can communicate with other destinati
 | Data | Location |
 | --- | --- |
 | Conversations, settings, images, built-in browser profile | `~/Library/Application Support/tanacode-ex/` |
+| Wait times recorded while a phone is connected | `diagnostics/phone-wait.jsonl` and `phone-wait.1.jsonl` in the folder above |
 | API keys and MCP keys entered in the app, MCP login tokens | `tanacode-ex` in the keychain |
 | Sender key for phone notifications | `tanacode-ex.remote-push` in the keychain |
 | Unsent requests, unsaved file edits and commit messages on your phone | The browser on that phone (`localStorage`) |
@@ -141,6 +142,7 @@ Commands that agents run, plugins and hooks can communicate with other destinati
 
 - Conversations are stored unencrypted in the database `tanacode.db`. Secrets written in a conversation stay there too.
 - Text you are still writing on the phone is stored unencrypted. For a file you are editing, that is the whole file. It is deleted when you save, send or discard it, and all of it is deleted when you log out or register the phone again. If you remove the phone's registration on the Mac, it is deleted when that phone opens the page and connects to the Mac. **It can't be deleted from a phone that doesn't connect.** If you lose a phone, erase it with a service such as Find My.
+- Wait times are recorded to find out why the Mac was slow to respond to the phone. Only times, numbers and the kind of processing are stored, up to 2 MB in total. Conversations, names, IDs and paths are not included, and nothing is sent anywhere.
 - Header and environment variable values written directly in the MCP settings stay in the `mcp.json` settings file, not in the keychain.
 - tanacode-ex does not read, store or relay the login credentials of Claude Code or Codex. The dedicated folder used to run Codex links to the CLI's login file, but tanacode-ex does not read its contents.
 - You can change the data location with the environment variable `TANACODE_EX_DATA_DIR`. The keychain items stay the same.

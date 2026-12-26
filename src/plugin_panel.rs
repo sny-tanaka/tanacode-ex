@@ -15,7 +15,7 @@ use crate::plugin_cli::{
 };
 use crate::wake::WakeOnDrop;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use tokio::sync::oneshot;
 
 /// 裏の仕事の答えの送り口。待つ間は見回りの描き直しをしないので、仕事が答えずに終わった（panic した・止めた）
@@ -138,10 +138,10 @@ pub(super) enum ProblemKey {
     },
 }
 
-/// 言語サーバーのおすすめ（エージェントごと。Claude Code と同じく、セッションで 1 回だけ出す）。
+/// 言語サーバーのおすすめ（エージェントごと。Claude Code と同じく、セッションで 1 回だけ出す。出したかは
+/// `Agent::lsp_shown` が持つ）。
+#[derive(Default)]
 pub(super) struct Recommendation {
-    /// このセッションで出したか。
-    pub(super) shown: bool,
     /// 調べた拡張子（合うプラグインが無かった物は、また調べない）。
     checked: HashSet<String>,
     /// 調べている途中の答え（きっかけのファイルと）。
@@ -150,21 +150,6 @@ pub(super) struct Recommendation {
     pub(super) offer: Option<(LspOffer, PathBuf)>,
     /// 入れている途中か。
     pub(super) installing: bool,
-    /// Runtime に、受け持たれていないファイルを知らせてほしいか（止めている・出し終えたら偽。`AgentEnv::lsp_unserved`）。
-    pub(super) wanted: Arc<AtomicBool>,
-}
-
-impl Default for Recommendation {
-    fn default() -> Self {
-        Self {
-            shown: false,
-            checked: HashSet::new(),
-            job: None,
-            offer: None,
-            installing: false,
-            wanted: Arc::new(AtomicBool::new(true)),
-        }
-    }
 }
 
 /// CLI の場所（テストのビルドでは決めておいた物だけ）。
@@ -285,10 +270,10 @@ impl TanacodeApp {
     /// 知らせを受けても何もしないので、Runtime が受け持つサーバーを探す手間を省く）。
     pub(super) fn refresh_lsp_unserved(&mut self, index: usize) {
         let off = self.core.settings.lsp_recommendation_off;
-        let recommendation = &self.agents[index].lsp_recommendation;
-        recommendation
-            .wanted
-            .store(!off && !recommendation.shown, Ordering::Relaxed);
+        let agent = &self.agents[index];
+        agent
+            .lsp_unserved
+            .store(!off && !agent.lsp_shown, Ordering::Relaxed);
     }
 
     /// 頼んだ先（今のエージェントと、その作業フォルダと追加フォルダ）。
@@ -309,9 +294,9 @@ impl TanacodeApp {
             self.refresh_lsp_unserved(index);
             return;
         }
-        let agent = &mut self.agents[index];
-        let recommendation = &mut agent.lsp_recommendation;
-        if recommendation.shown || recommendation.job.is_some() {
+        let agent = &self.agents[index];
+        let recommendation = &mut self.agent_views.of_mut(&agent.key).lsp_recommendation;
+        if agent.lsp_shown || recommendation.job.is_some() {
             return;
         }
         let Some(extension) = path.extension().and_then(|ext| ext.to_str()) else {
@@ -384,10 +369,10 @@ impl TanacodeApp {
     /// そろえる。毎フレーム）。
     fn prune_plugin_commands(&mut self, index: usize) {
         let (kept, dropped): (Vec<_>, Vec<_>) =
-            std::mem::take(&mut self.agents[index].plugin_commands)
+            std::mem::take(&mut self.agent_view_mut(index).plugin_commands)
                 .into_iter()
                 .partition(|pending| self.plugin_command_current(index, pending));
-        self.agents[index].plugin_commands = kept;
+        self.agent_view_mut(index).plugin_commands = kept;
         for pending in dropped {
             self.notify_warning(
                 self.l
@@ -571,13 +556,14 @@ impl TanacodeApp {
         }
         for index in 0..self.agents.len() {
             self.prune_plugin_commands(index);
-            let recommendation = &mut self.agents[index].lsp_recommendation;
+            let agent = &mut self.agents[index];
+            let recommendation = &mut self.agent_views.of_mut(&agent.key).lsp_recommendation;
             let Some((path, mut answer)) = recommendation.job.take() else {
                 continue;
             };
             match answer.try_recv() {
                 Ok(Some(offer)) => {
-                    recommendation.shown = true;
+                    agent.lsp_shown = true;
                     recommendation.offer = Some((offer, path));
                     self.refresh_lsp_unserved(index);
                 }
@@ -618,7 +604,7 @@ impl TanacodeApp {
             }
             return;
         };
-        let recommendation = &mut self.agents[index].lsp_recommendation;
+        let recommendation = &mut self.agent_view_mut(index).lsp_recommendation;
         if recommendation
             .offer
             .as_ref()
@@ -630,14 +616,19 @@ impl TanacodeApp {
         if let Some(shown) = shown {
             // 動かすかは人に聞く（その間は「できませんでした」と言わない）。同じプラグイン・同じコマンドの確認は、
             // 後から来た方で置き換える（2 回動かさない）。
-            self.agents[index].plugin_commands.retain(|pending| {
-                !(pending.action.plugin == action.plugin && pending.shown.sha256 == shown.sha256)
-            });
-            self.agents[index].plugin_commands.push(PendingCommand {
-                target,
-                action,
-                shown,
-            });
+            self.agent_view_mut(index)
+                .plugin_commands
+                .retain(|pending| {
+                    !(pending.action.plugin == action.plugin
+                        && pending.shown.sha256 == shown.sha256)
+                });
+            self.agent_view_mut(index)
+                .plugin_commands
+                .push(PendingCommand {
+                    target,
+                    action,
+                    shown,
+                });
             return;
         }
         if succeeded {
@@ -656,7 +647,7 @@ impl TanacodeApp {
     /// エージェントをアーカイブした。そのエージェントに付いたコマンドの確認は捨てて知らせる（戻したときに、思わぬ
     /// フォルダで動かさない）。
     pub(super) fn drop_plugin_commands(&mut self, index: usize) {
-        let dropped = std::mem::take(&mut self.agents[index].plugin_commands);
+        let dropped = std::mem::take(&mut self.agent_view_mut(index).plugin_commands);
         for pending in dropped {
             self.notify_warning(
                 self.l
@@ -675,10 +666,10 @@ impl TanacodeApp {
 
     /// コマンドの確認に答えた（許したら、頼んだときの先で `--accept-command` を付けて頼み直す）。
     pub(super) fn answer_plugin_command(&mut self, index: usize, position: usize, run: bool) {
-        if position >= self.agents[index].plugin_commands.len() {
+        if position >= self.agent_view(index).plugin_commands.len() {
             return;
         }
-        let pending = self.agents[index].plugin_commands.remove(position);
+        let pending = self.agent_view_mut(index).plugin_commands.remove(position);
         if !run {
             return;
         }
@@ -694,20 +685,23 @@ impl TanacodeApp {
             return;
         }
         if self.plugin_busy_for(&pending.target.agent) {
-            self.agents[index].plugin_commands.insert(position, pending);
+            self.agent_view_mut(index)
+                .plugin_commands
+                .insert(position, pending);
             return;
         }
         let action = Action {
             accept: Some(pending.shown.sha256.clone()),
             ..pending.action
         };
-        if self.agents[index]
+        if self
+            .agent_view(index)
             .lsp_recommendation
             .offer
             .as_ref()
             .is_some_and(|(offer, _)| offer.id == action.plugin)
         {
-            self.agents[index].lsp_recommendation.installing = true;
+            self.agent_view_mut(index).lsp_recommendation.installing = true;
         }
         self.start_plugin_action(pending.target, action);
     }
@@ -716,14 +710,14 @@ impl TanacodeApp {
     pub(super) fn plugin_command_cards(&mut self, ui: &mut Ui) {
         let index = self.current();
         self.prune_plugin_commands(index);
-        if self.agents[index].plugin_commands.is_empty() {
+        if self.agent_view(index).plugin_commands.is_empty() {
             return;
         }
         let l = self.l.clone();
         let name = self.agents[index].name.clone();
         let busy = self.plugin_busy_for(&self.agents[index].key);
         let mut answer = None;
-        for (position, pending) in self.agents[index].plugin_commands.iter().enumerate() {
+        for (position, pending) in self.agent_view(index).plugin_commands.iter().enumerate() {
             if let Some(run) = conversation::plugin_command_card(ui, &l, &name, pending, !busy) {
                 answer = Some((position, run));
             }
@@ -736,11 +730,11 @@ impl TanacodeApp {
     /// 入力欄の上の、言語サーバーのおすすめのカード。
     pub(super) fn lsp_recommendation_card(&mut self, ui: &mut Ui) {
         let index = self.current();
-        let Some((offer, path)) = self.agents[index].lsp_recommendation.offer.clone() else {
+        let Some((offer, path)) = self.agent_view(index).lsp_recommendation.offer.clone() else {
             return;
         };
         // 入れている途中と、このエージェントでほかの仕事が動いている間は、操作を出さない（2 回動かさない）。
-        let installing = self.agents[index].lsp_recommendation.installing
+        let installing = self.agent_view(index).lsp_recommendation.installing
             || self.plugin_busy_for(&self.agents[index].key);
         let l = self.l.clone();
         if let Some(action) =
@@ -764,7 +758,7 @@ impl TanacodeApp {
                     self.notify_error(self.l.t("channel_folder_choose"));
                     return;
                 };
-                self.agents[index].lsp_recommendation.installing = true;
+                self.agent_view_mut(index).lsp_recommendation.installing = true;
                 // 文書の「Yes, install: Claude Code installs the plugin for your user account」（`Action::args`）。
                 self.start_plugin_action(
                     target,
@@ -775,15 +769,15 @@ impl TanacodeApp {
                 );
             }
             conversation::RecommendAction::NotNow => {
-                self.agents[index].lsp_recommendation.offer = None;
+                self.agent_view_mut(index).lsp_recommendation.offer = None;
             }
             conversation::RecommendAction::Never => {
-                self.agents[index].lsp_recommendation.offer = None;
+                self.agent_view_mut(index).lsp_recommendation.offer = None;
                 self.core.settings.lsp_recommendation_never.insert(offer.id);
                 self.save_settings();
             }
             conversation::RecommendAction::DisableAll => {
-                self.agents[index].lsp_recommendation.offer = None;
+                self.agent_view_mut(index).lsp_recommendation.offer = None;
                 self.core.settings.lsp_recommendation_off = true;
                 self.save_settings();
                 for index in 0..self.agents.len() {

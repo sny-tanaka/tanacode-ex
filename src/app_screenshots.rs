@@ -3071,8 +3071,8 @@ fn screenshots_plugins() {
             label: "Claude Code · claude-opus-5-5".to_owned(),
             text: "src/parser.py に空の行を飛ばす処理を足しました。".to_owned(),
         });
-        agent.lsp_recommendation.shown = true;
-        agent.lsp_recommendation.offer = Some((
+        agent.lsp_shown = true;
+        app.agent_view_mut(coder).lsp_recommendation.offer = Some((
             crate::plugin_cli::LspOffer {
                 id: "pyright-lsp@claude-plugins-official".to_owned(),
                 marketplace: "claude-plugins-official".to_owned(),
@@ -3091,7 +3091,7 @@ fn screenshots_plugins() {
         let coder = index_of(app, "coder");
         app.select_agent(coder);
         let target = app.plugin_target(coder).unwrap();
-        app.agents[coder]
+        app.agent_view_mut(coder)
             .plugin_commands
             .push(plugin_panel::PendingCommand {
                 target,

@@ -30,29 +30,26 @@ impl TanacodeApp {
     /// 会話の頭に足す物（入力欄の上のカード）。
     pub(super) fn phone_tools_head(&self, index: usize) -> Value {
         let agent = &self.agents[index];
+        let view = self.agent_view(index);
         let busy = self.plugin_busy_for(&agent.key);
-        let offer = agent
-            .lsp_recommendation
-            .offer
-            .as_ref()
-            .map(|(offer, path)| {
-                let file = path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                json!({
-                    "id": offer.id,
-                    "text": self
-                        .l
-                        .t("lsp_recommend_body")
-                        .replace("{plugin}", &offer.id)
-                        .replace("{file}", &file)
-                        .replace("{command}", &offer.commands.join(", ")),
-                    "note": offer.description,
-                    "busy": agent.lsp_recommendation.installing || busy,
-                })
-            });
-        let commands: Vec<Value> = agent
+        let offer = view.lsp_recommendation.offer.as_ref().map(|(offer, path)| {
+            let file = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            json!({
+                "id": offer.id,
+                "text": self
+                    .l
+                    .t("lsp_recommend_body")
+                    .replace("{plugin}", &offer.id)
+                    .replace("{file}", &file)
+                    .replace("{command}", &offer.commands.join(", ")),
+                "note": offer.description,
+                "busy": view.lsp_recommendation.installing || busy,
+            })
+        });
+        let commands: Vec<Value> = view
             .plugin_commands
             .iter()
             .map(|pending| {
@@ -97,14 +94,14 @@ impl TanacodeApp {
         id: &str,
         reply: OfferReply,
     ) -> Value {
-        let offer = (self.agents[index].lsp_recommendation.offer.as_ref())
+        let offer = (self.agent_view(index).lsp_recommendation.offer.as_ref())
             .map(|(offer, _)| offer.clone())
             .filter(|offer| offer.id == id);
         let Some(offer) = offer else {
             return json!({ "state": "gone" });
         };
         let key = self.agents[index].key.clone();
-        if self.agents[index].lsp_recommendation.installing || self.plugin_busy_for(&key) {
+        if self.agent_view(index).lsp_recommendation.installing || self.plugin_busy_for(&key) {
             return done();
         }
         use conversation::RecommendAction as Action;
@@ -125,7 +122,8 @@ impl TanacodeApp {
         plugin: &str,
         run: bool,
     ) -> Value {
-        let position = self.agents[index]
+        let position = self
+            .agent_view(index)
             .plugin_commands
             .iter()
             .position(|pending| pending.shown.sha256 == id && pending.action.plugin == plugin);

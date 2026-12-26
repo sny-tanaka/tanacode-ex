@@ -44,9 +44,10 @@ fn settle(app: &mut TanacodeApp) {
         app.poll_plugin_jobs();
         let waiting = app.plugin_panel.busy()
             || app
-                .agents
-                .iter()
-                .any(|agent| agent.lsp_recommendation.job.is_some());
+                .agent_views
+                .held
+                .values()
+                .any(|view| view.lsp_recommendation.job.is_some());
         if !waiting || started.elapsed() > Duration::from_secs(10) {
             return;
         }
@@ -147,8 +148,8 @@ fn 見せただけのコマンドは頼んだエージェントに付け_許し�
     app.select_agent(b);
     settle(&mut app);
     // 確認は頼んだエージェント（A）に付き、B には付かない。
-    assert!(app.agents[b].plugin_commands.is_empty());
-    let pending = app.agents[a].plugin_commands[0].clone();
+    assert!(app.agent_view(b).plugin_commands.is_empty());
+    let pending = app.agent_view(a).plugin_commands[0].clone();
     assert_eq!(pending.target, target);
     assert_eq!(pending.shown.sha256, "abc123");
     // 確認を待つ間は「できませんでした」を会話に出さない。
@@ -186,16 +187,16 @@ fn 頼んだエージェントをアーカイブしたら_確認は捨てて知�
     // 確認が付いたあとにアーカイブする。
     app.start_plugin_action(target.clone(), install("x@m"));
     settle(&mut app);
-    assert_eq!(app.agents[a].plugin_commands.len(), 1);
+    assert_eq!(app.agent_view(a).plugin_commands.len(), 1);
     app.drop_plugin_commands(a);
-    assert!(app.agents[a].plugin_commands.is_empty());
+    assert!(app.agent_view(a).plugin_commands.is_empty());
     let dropped = app.l.t("plugin_command_dropped").replace("{plugin}", "x@m");
     assert!(app.toasts.texts().contains(&dropped.as_str()));
     // 動いている間にアーカイブしたら、答えが届いたときに捨てて知らせる。
     app.start_plugin_action(target, install("y@m"));
     app.agents[a].archived = true;
     settle(&mut app);
-    assert!(app.agents[a].plugin_commands.is_empty());
+    assert!(app.agent_view(a).plugin_commands.is_empty());
     let dropped = app.l.t("plugin_command_dropped").replace("{plugin}", "y@m");
     assert!(app.toasts.texts().contains(&dropped.as_str()));
 }
@@ -216,7 +217,7 @@ fn 動いている間にアーカイブして_答えが届く前に戻しても_
     app.drop_plugin_commands(a);
     app.agents[a].archived = false;
     settle(&mut app);
-    assert!(app.agents[a].plugin_commands.is_empty());
+    assert!(app.agent_view(a).plugin_commands.is_empty());
     let dropped = app.l.t("plugin_command_dropped").replace("{plugin}", "x@m");
     assert!(app.toasts.texts().contains(&dropped.as_str()));
 }
@@ -237,12 +238,12 @@ fn 確認が付いたあとでフォルダが変わったら_動かさずに捨�
     let target = app.plugin_target(a).unwrap();
     app.start_plugin_action(target, install("x@m"));
     settle(&mut app);
-    assert_eq!(app.agents[a].plugin_commands.len(), 1);
+    assert_eq!(app.agent_view(a).plugin_commands.len(), 1);
     // 作業フォルダが変わった。許しても動かさない（入力欄の上と欄の、どちらにも出さない）。
     app.agents[a].workspace = Some(second.clone());
     app.answer_plugin_command(a, 0, true);
     assert!(!app.plugin_panel.busy(), "動かさない");
-    assert!(app.agents[a].plugin_commands.is_empty());
+    assert!(app.agent_view(a).plugin_commands.is_empty());
     let dropped = app.l.t("plugin_command_dropped").replace("{plugin}", "x@m");
     assert!(app.toasts.texts().contains(&dropped.as_str()));
     // 答える前でも、毎フレームの見直しで捨てる。
@@ -250,10 +251,10 @@ fn 確認が付いたあとでフォルダが変わったら_動かさずに捨�
     let target = app.plugin_target(a).unwrap();
     app.start_plugin_action(target, install("y@m"));
     settle(&mut app);
-    assert_eq!(app.agents[a].plugin_commands.len(), 1);
+    assert_eq!(app.agent_view(a).plugin_commands.len(), 1);
     app.agents[a].added_folders.push(second);
     app.poll_plugin_jobs();
-    assert!(app.agents[a].plugin_commands.is_empty());
+    assert!(app.agent_view(a).plugin_commands.is_empty());
 }
 
 #[cfg(unix)]
@@ -269,14 +270,14 @@ fn 同じ確認は置き換え_仕事が動く間は許しても動かさない(
     app.start_plugin_action(target.clone(), install("x@m"));
     app.start_plugin_action(target.clone(), install("x@m"));
     settle(&mut app);
-    assert_eq!(app.agents[a].plugin_commands.len(), 1, "同じ物は 1 つ");
+    assert_eq!(app.agent_view(a).plugin_commands.len(), 1, "同じ物は 1 つ");
     // 別の仕事が動いている間は、許しても動かさずに残す。
     app.start_plugin_action(target.clone(), install("z@m"));
     assert!(app.plugin_busy_for(&target.agent));
     let before = app.plugin_panel.jobs.len();
     app.answer_plugin_command(a, 0, true);
     assert_eq!(app.plugin_panel.jobs.len(), before);
-    assert_eq!(app.agents[a].plugin_commands[0].action.plugin, "x@m");
+    assert_eq!(app.agent_view(a).plugin_commands[0].action.plugin, "x@m");
     settle(&mut app);
 }
 
@@ -707,11 +708,11 @@ fn おすすめの答えは_止める決めを_tanacode_ex_の設定に書く() 
     let index = app.current();
     let path = dir.path().join("main.rs");
     let show = |app: &mut TanacodeApp| {
-        app.agents[index].lsp_recommendation.offer = Some((offer("a@m"), path.clone()));
+        app.agent_view_mut(index).lsp_recommendation.offer = Some((offer("a@m"), path.clone()));
     };
     show(&mut app);
     app.answer_lsp_recommendation(index, offer("a@m"), RecommendAction::NotNow);
-    assert!(app.agents[index].lsp_recommendation.offer.is_none());
+    assert!(app.agent_view(index).lsp_recommendation.offer.is_none());
     assert!(app.core.settings.lsp_recommendation_never.is_empty());
     show(&mut app);
     app.answer_lsp_recommendation(index, offer("a@m"), RecommendAction::Never);
@@ -720,10 +721,10 @@ fn おすすめの答えは_止める決めを_tanacode_ex_の設定に書く() 
     show(&mut app);
     app.answer_lsp_recommendation(index, offer("a@m"), RecommendAction::DisableAll);
     assert!(app.core.settings.lsp_recommendation_off);
-    assert!(app.agents[index].lsp_recommendation.offer.is_none());
+    assert!(app.agent_view(index).lsp_recommendation.offer.is_none());
     // 全部止めたら、書いたファイルが受け持たれていなくても調べない。
     app.consider_lsp_recommendation(index, &path);
-    assert!(app.agents[index].lsp_recommendation.job.is_none());
+    assert!(app.agent_view(index).lsp_recommendation.job.is_none());
 }
 
 #[test]
@@ -733,25 +734,25 @@ fn 同じ拡張子は一度だけ調べ_出したあとは調べない() {
     let index = app.current();
     let path = dir.path().join("main.rs");
     app.consider_lsp_recommendation(index, &path);
-    assert!(app.agents[index].lsp_recommendation.job.is_some());
+    assert!(app.agent_view(index).lsp_recommendation.job.is_some());
     settle(&mut app);
     // テストのビルドはプラグインのフォルダを読まないので、勧める物は無い。
-    assert!(app.agents[index].lsp_recommendation.offer.is_none());
+    assert!(app.agent_view(index).lsp_recommendation.offer.is_none());
     app.consider_lsp_recommendation(index, &path);
     assert!(
-        app.agents[index].lsp_recommendation.job.is_none(),
+        app.agent_view(index).lsp_recommendation.job.is_none(),
         "もう調べた"
     );
-    app.agents[index].lsp_recommendation.shown = true;
+    app.agents[index].lsp_shown = true;
     app.consider_lsp_recommendation(index, &dir.path().join("lib.c"));
     assert!(
-        app.agents[index].lsp_recommendation.job.is_none(),
+        app.agent_view(index).lsp_recommendation.job.is_none(),
         "出したあと"
     );
-    app.agents[index].lsp_recommendation.shown = false;
+    app.agents[index].lsp_shown = false;
     app.consider_lsp_recommendation(index, &dir.path().join("Makefile"));
     assert!(
-        app.agents[index].lsp_recommendation.job.is_none(),
+        app.agent_view(index).lsp_recommendation.job.is_none(),
         "拡張子が無い"
     );
 }

@@ -908,6 +908,10 @@ struct AgentView {
     /// 開いているツールのまとまり（`items` の位置）と、詳細を開いているツール（id）。
     open_groups: HashSet<usize>,
     open_tools: HashSet<String>,
+    /// 言語サーバーのプラグインのおすすめ（`plugin_panel`）。
+    lsp_recommendation: plugin_panel::Recommendation,
+    /// マーケットプレイスが決めたコマンドを動かして入れるかの確認（このエージェントで頼んだ物。`plugin_panel`）。
+    plugin_commands: Vec<plugin_panel::PendingCommand>,
 }
 
 impl AgentView {
@@ -1123,10 +1127,11 @@ pub(crate) struct Agent {
     /// 「ログインしてください」のカードを出している MCP サーバーの名前（届いた順）。
     /// ログインが済むか、つなぎ直すか、「あとで」を押すと外します。
     login_cards: Vec<String>,
-    /// 言語サーバーのプラグインのおすすめ（`plugin_panel`。セッションで 1 回だけ出す）。
-    lsp_recommendation: plugin_panel::Recommendation,
-    /// マーケットプレイスが決めたコマンドを動かして入れるかの確認（このエージェントで頼んだ物。`plugin_panel`）。
-    plugin_commands: Vec<plugin_panel::PendingCommand>,
+    /// 言語サーバーのプラグインのおすすめを、このセッションで出したか（`plugin_panel`。1 回だけ出す）。
+    lsp_shown: bool,
+    /// Runtime に、受け持つ言語サーバーの無いファイルを知らせてほしいか（おすすめを止めている・出し終えたら偽。
+    /// `AgentEnv::lsp_unserved`）。
+    lsp_unserved: Arc<std::sync::atomic::AtomicBool>,
     /// 「キーを入れてください」のカード（MCP サーバーごと）。
     secret_cards: Vec<SecretCard>,
     /// 「あとで」を押したキーのカード（サーバーと、キーの名前の並び）。同じ物は次の依頼で出し直さない
@@ -1388,8 +1393,8 @@ impl Agent {
             pending_elicitation: None,
             early_judged: HashMap::new(),
             login_cards: Vec::new(),
-            lsp_recommendation: Default::default(),
-            plugin_commands: Vec::new(),
+            lsp_shown: false,
+            lsp_unserved: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             secret_cards: Vec::new(),
             secret_dismissed: Vec::new(),
             mcp_waits: crate::mcp_tools::McpWaits::default(),
@@ -15061,7 +15066,7 @@ impl TanacodeApp {
             persona: Some((agent.name.clone(), agent.persona_prompt.clone())),
             mcp: agent.mcp.clone(),
             lsp: self.lsp.clone(),
-            lsp_unserved: agent.lsp_recommendation.wanted.clone(),
+            lsp_unserved: agent.lsp_unserved.clone(),
             role,
             added_folders: agent
                 .added_folders
@@ -65251,7 +65256,7 @@ mod tests {
         assert_eq!(ask(&mut app, "talk_builtin", builtin)["state"], "done");
         assert!(!app.agents[index].builtins.web_search);
         // おすすめは、見せた物にだけ答えられる
-        app.agents[index].lsp_recommendation.offer = Some((
+        app.agent_view_mut(index).lsp_recommendation.offer = Some((
             crate::plugin_cli::LspOffer {
                 id: "pyright-lsp@official".to_owned(),
                 marketplace: "official".to_owned(),

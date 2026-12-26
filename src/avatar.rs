@@ -6,10 +6,7 @@
 
 use crate::theme;
 use eframe::egui::{self, ColorImage, CornerRadius, Rect, TextureHandle, TextureOptions, Ui};
-use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
-};
+use std::{collections::HashMap, path::Path};
 
 /// テンプレートの数。
 pub(crate) const TEMPLATES: usize = 10;
@@ -271,11 +268,6 @@ pub(crate) fn small_png(image: &image::DynamicImage, size: u32) -> Option<String
 /// 取り込める画像の拡張子。
 pub(crate) const EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 
-/// データ領域の中の、取り込んだ画像の置き場。
-pub(crate) fn dir_in(data_dir: &Path) -> PathBuf {
-    data_dir.join("avatars")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,8 +315,8 @@ mod tests {
             }
         }
         wide.save(&source).unwrap();
-        let file = import(&source, &dir_in(dir.path())).unwrap();
-        let saved = image::open(dir_in(dir.path()).join(&file))
+        let file = import(&source, &crate::image_dirs::avatars(dir.path())).unwrap();
+        let saved = image::open(crate::image_dirs::avatars(dir.path()).join(&file))
             .unwrap()
             .to_rgba8();
         assert_eq!(saved.dimensions(), (128, 128));

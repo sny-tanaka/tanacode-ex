@@ -38,34 +38,111 @@ fn resumes(core: &mut Core) -> HashMap<String, u64> {
     core.usage_resume_times()
 }
 
-#[test]
-fn コアのソースは画面のライブラリを使わない() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/core");
-    let mut folders = vec![dir];
-    let mut files = 0;
-    while let Some(folder) = folders.pop() {
-        for entry in std::fs::read_dir(folder).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                folders.push(path);
-                continue;
-            }
-            files += 1;
+/// `src/` からのパス `path`（ファイルかフォルダ）の、コメントを除いたソース。
+fn sources(path: &str) -> Vec<(std::path::PathBuf, String)> {
+    let mut left = vec![
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join(path),
+    ];
+    let mut found = Vec::new();
+    while let Some(path) = left.pop() {
+        if path.is_dir() {
+            left.extend(
+                std::fs::read_dir(&path)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path()),
+            );
+        } else if path.is_file() && path.extension().is_some_and(|extension| extension == "rs") {
             let text = std::fs::read_to_string(&path).unwrap();
-            for (number, line) in text.lines().enumerate() {
-                let code = line.split("//").next().unwrap_or_default();
-                for name in [concat!("eg", "ui"), concat!("efr", "ame")] {
-                    assert!(
-                        !code.contains(name),
-                        "{}:{}: {line}",
-                        path.display(),
-                        number + 1
-                    );
+            let code = text
+                .lines()
+                .map(|line| line.split("//").next().unwrap_or_default())
+                .collect::<Vec<_>>()
+                .join("\n");
+            found.push((path, code));
+        }
+    }
+    found
+}
+
+/// ソースが `crate::` から直接使うモジュール（`use crate::{a, b::C}` の形も読む）。
+fn used_modules(code: &str) -> HashSet<String> {
+    let name = |text: &str| -> String {
+        text.trim_start()
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect()
+    };
+    let mut modules = HashSet::new();
+    for (at, marker) in code.match_indices("crate::") {
+        let rest = &code[at + marker.len()..];
+        let Some(list) = rest.strip_prefix('{') else {
+            modules.insert(name(rest));
+            continue;
+        };
+        let mut depth = 0;
+        let mut start = 0;
+        for (at, c) in list.char_indices() {
+            match c {
+                '{' => depth += 1,
+                ',' | '}' if depth == 0 => {
+                    modules.insert(name(&list[start..at]));
+                    start = at + 1;
+                    if c == '}' {
+                        break;
+                    }
                 }
+                '}' => depth -= 1,
+                _ => {}
             }
         }
     }
-    assert!(files >= 5, "{files}");
+    modules.remove("");
+    modules
+}
+
+fn uses_screen_library(code: &str) -> bool {
+    [concat!("eg", "ui"), concat!("efr", "ame")]
+        .iter()
+        .any(|name| code.contains(name))
+}
+
+#[test]
+fn コアと_コアが直接使うモジュールは_画面のライブラリを使わない() {
+    let core = sources("core");
+    assert!(core.len() >= 5, "{}", core.len());
+    let mut modules = HashSet::new();
+    for (path, code) in &core {
+        assert!(!uses_screen_library(code), "{}", path.display());
+        // テストは、依存の一覧に入れない（下の文字列の中の `crate::` も拾うため）。
+        if !path.ends_with("tests.rs") {
+            modules.extend(used_modules(code));
+        }
+    }
+    modules.remove("core");
+    assert!(modules.contains("db") && modules.contains("image_dirs"));
+    for module in modules {
+        let mut files = sources(&module);
+        files.extend(sources(&format!("{module}.rs")));
+        assert!(!files.is_empty(), "{module} のファイルが見つかりません");
+        for (path, code) in files {
+            assert!(
+                !uses_screen_library(&code),
+                "コアが使う {module} が画面のライブラリを使っています: {}",
+                path.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn 使うモジュールは_まとめた書き方からも読み取る() {
+    let mut found: Vec<String> = used_modules("use crate::{a::{B, C}, d,\n e::F,}; crate::g::h();")
+        .into_iter()
+        .collect();
+    found.sort();
+    assert_eq!(found, ["a", "d", "e", "g"]);
 }
 
 #[test]

@@ -2658,6 +2658,18 @@ impl PostSources {
     }
 }
 
+/// 中央に出しているものの、覚え方。チャンネルは、一覧の並びが変わっても同じ物を指すよう ID で持ちます。
+/// 位置が必要な所では [`TanacodeApp::view`] で [`View`] にします。
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum OpenView {
+    /// チャンネルの ID。`None` はチャンネルが 1 つも無いとき（最初の案内）で、チャンネルができれば最初の物を出す。
+    Channel(Option<String>),
+    Agent(usize),
+    Inbox,
+    Threads,
+    Drafts,
+}
+
 /// 中央に出しているもの。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum View {
@@ -2981,7 +2993,7 @@ pub(crate) struct TanacodeApp {
     archived_agents: HashMap<String, ArchivedAgent>,
     /// アーカイブしたチャンネルの数（`archived_channel_count`）。`None` なら次に描くときに数え直す。
     archived_channel_count: Option<usize>,
-    view: View,
+    view: OpenView,
     /// 右ペインに開いているスレッド（中央のチャンネルの、根の投稿の ID）。
     open_thread: Option<String>,
     /// チャンネルを見ている間、右の作業台にフォルダを映すメンバー（チャンネルの ID ごと。アプリを閉じるまで）。
@@ -3827,7 +3839,7 @@ impl TanacodeApp {
             channels,
             archived_agents,
             archived_channel_count: None,
-            view: View::Channel(0),
+            view: OpenView::Channel(None),
             open_thread: None,
             member_folders: HashMap::new(),
             ask_refusals: HashMap::new(),
@@ -7356,7 +7368,7 @@ impl TanacodeApp {
         if self.channels.is_empty() && !self.settle_profile_step() {
             return;
         }
-        let workspace = match self.view {
+        let workspace = match self.view() {
             View::Channel(index) => self
                 .channels
                 .get(index)
@@ -7432,7 +7444,7 @@ impl TanacodeApp {
     /// チャンネルの作業フォルダ（マスターが交代して worktree で働いていても変わらない）、エージェントを見ている間は
     /// そのエージェントの作業フォルダ。
     fn workbench_folder(&self) -> Option<PathBuf> {
-        match self.view {
+        match self.view() {
             View::Channel(index) if self.focus.is_none() => match self.shown_member(index) {
                 Some(member) => self.agents[member].workspace.clone(),
                 None => self
@@ -7456,7 +7468,7 @@ impl TanacodeApp {
 
     /// 右の作業台に映しているフォルダの持ち主。行コメントと「ここを聞く」は、ここへ届けます。
     fn workbench_owner(&self) -> usize {
-        match self.view {
+        match self.view() {
             View::Channel(index) if self.focus.is_none() => self.shown_member(index),
             _ => None,
         }
@@ -7473,7 +7485,7 @@ impl TanacodeApp {
         if self.workbench_folder().as_deref() == Some(home) {
             return Some(shown);
         }
-        let current = match self.view {
+        let current = match self.view() {
             View::Channel(index) if self.focus.is_none() => Some(index),
             _ => {
                 let id = &self.agents[shown].channel;
@@ -7801,7 +7813,7 @@ impl TanacodeApp {
                 self.save_channel(channel);
             }
         }
-        if self.view == View::Agent(index) {
+        if self.view() == View::Agent(index) {
             let home = &self.agents[index].channel;
             let channel = self
                 .channels
@@ -8926,24 +8938,21 @@ impl TanacodeApp {
         for &member in &members {
             self.release_language_servers(member);
         }
-        if matches!(self.view, View::Agent(current) if self.agents[current].archived) {
-            self.view = View::Channel(index);
+        if matches!(self.view(), View::Agent(current) if self.agents[current].archived) {
+            self.set_view(View::Channel(index));
         }
         // 見ているチャンネルを閉じるなら、スレッドからも離れる（ほかのチャンネルが残らないときも）。
-        if self.view == View::Channel(index) {
+        let viewed = self.view() == View::Channel(index);
+        if viewed {
             self.leave_thread();
         }
         // 閉じたものは一覧から外す（データは残す）。
         self.channels.remove(index);
         if self.channels.is_empty() {
             // 最初の案内に戻り、そこからダイアログで作る。
-            self.view = View::Channel(0);
-        } else {
-            match self.view {
-                View::Channel(current) if current == index => self.show_channel(0, true),
-                View::Channel(current) if current > index => self.view = View::Channel(current - 1),
-                _ => {}
-            }
+            self.set_view(View::Channel(0));
+        } else if viewed {
+            self.show_channel(0, true);
         }
     }
 
@@ -9111,7 +9120,7 @@ impl TanacodeApp {
     fn needs_conversation(&self, index: usize, remote: &HashSet<String>) -> bool {
         let agent = &self.agents[index];
         index == self.active
-            || self.view == View::Agent(index)
+            || self.view() == View::Agent(index)
             || self
                 .exporting
                 .as_ref()
@@ -9143,7 +9152,7 @@ impl TanacodeApp {
             if self.agents[index].held == store::Held::Header {
                 // 開いている会話は、選んだ道（`select_agent` など）で読むが、起動直後の画面のように道を通らずに
                 // 出た物もここで読む。
-                let shown = index == self.active || self.view == View::Agent(index);
+                let shown = index == self.active || self.view() == View::Agent(index);
                 // 読めなかった会話は、毎フレーム読み直さない（開き直すと読み直す）。
                 if shown && !self.failed_reads.contains_key(&self.agents[index].key) {
                     self.read_conversation(index);
@@ -10406,7 +10415,7 @@ impl TanacodeApp {
     fn widen_failed(&mut self, channel: usize, error: impl std::fmt::Display) {
         let id = self.channels[channel].id.clone();
         self.window_wants.retain(|(want, _)| *want != id);
-        if self.view == View::Channel(channel) {
+        if self.view() == View::Channel(channel) {
             if self
                 .scroll_to_post
                 .as_deref()
@@ -10484,7 +10493,7 @@ impl TanacodeApp {
     /// 時刻を待つ間は、毎フレーム残りの時間で描き直しを頼みます（egui は、頼んだ待ちをフレームごとに捨てて頼み
     /// 直させるため。下書きの `SAVE_DELAY` と同じ形）。待つ物が無ければ頼まないので、見回りにはなりません。
     fn collect_trims(&mut self) {
-        let viewed = match self.view {
+        let viewed = match self.view() {
             View::Channel(index) => self.channels.get(index).map(|channel| channel.id.clone()),
             _ => None,
         };
@@ -10577,7 +10586,7 @@ impl TanacodeApp {
             }
             self.trim_wanted.remove(&id);
             let Some(to) = self.trim_target(index) else {
-                if self.view != View::Channel(index) {
+                if self.view() != View::Channel(index) {
                     self.widened.remove(&id);
                 }
                 continue;
@@ -10632,7 +10641,7 @@ impl TanacodeApp {
     /// 位置（遠い所を捨てるときの窓の頭）を出します（残す投稿ごとに窓をなめ直さない）。
     fn scan_window<'a>(&'a self, index: usize, trim: bool, mark: Option<&str>) -> WindowScan<'a> {
         let channel = &self.channels[index];
-        let viewed = self.view == View::Channel(index);
+        let viewed = self.view() == View::Channel(index);
         let mut keep: HashSet<&str> = HashSet::new();
         if viewed {
             keep.extend(self.open_thread.as_deref());
@@ -10709,7 +10718,7 @@ impl TanacodeApp {
     /// 外した行の高さの分だけ見ている物が動かないように。`channel_view` が測り終えるまで合わせ直す）。一番下に
     /// 付いているときは、一番下のまま（egui が下に付けておく）なので合わせない。
     fn window_shrink_anchor(&mut self, index: usize) {
-        if self.view != View::Channel(index) {
+        if self.view() != View::Channel(index) {
             return;
         }
         let id = &self.channels[index].id;
@@ -11007,7 +11016,7 @@ impl TanacodeApp {
     /// 見ているチャンネルの、覚えた「窓の頭の 1 つ前に描く直下の投稿」がもう直下に出ない（消した）なら、その前の
     /// 投稿を裏の糸で読み直すよう頼みます（同じ頼みは重ねない。読み直しを待っている間は頼まない）。
     fn refresh_heads(&mut self) {
-        let View::Channel(index) = self.view else {
+        let View::Channel(index) = self.view() else {
             return;
         };
         let Some(held) = self.channels.get(index) else {
@@ -11051,7 +11060,7 @@ impl TanacodeApp {
     /// 見ていないチャンネルの、窓に入れたい投稿と、開こうとしたスレッドの線の待ちを外します（別の所へ移ったら、
     /// 見ていないチャンネルを広げない）。
     fn forget_unseen_wants(&mut self) {
-        let viewed = match self.view {
+        let viewed = match self.view() {
             View::Channel(index) => self.channels.get(index).map(|channel| channel.id.clone()),
             _ => None,
         };
@@ -11083,7 +11092,7 @@ impl TanacodeApp {
         // チャンネルも広げない。戻ったら、そのときの位置から頼み直す。
         // スマホが開いているチャンネルは、Mac で見ていなくても広げる。
         if !self.phone_reads(channel)
-            && (job.generation != self.window_generation || self.view != View::Channel(index))
+            && (job.generation != self.window_generation || self.view() != View::Channel(index))
         {
             return;
         }
@@ -11119,7 +11128,7 @@ impl TanacodeApp {
                 self.request_widen(index);
                 // 根が窓より前だったスレッドの未読の線は、広げたあとに決める。
                 if let (View::Channel(view), Some(root)) =
-                    (self.view, self.pending_thread_line.clone())
+                    (self.view(), self.pending_thread_line.clone())
                     && view == index
                     && self.open_thread.as_deref() == Some(root.as_str())
                     && let Some(_) = self.channels[index].find(&root)
@@ -11166,7 +11175,7 @@ impl TanacodeApp {
     fn save_all(&mut self) {
         // 閉じる・アップデートの前に、まだ当てていない出来事を 1 度読み直して当てる（それでも読めなければ残せない。
         // 読めない DB には書けないため）。
-        let visible = match self.view {
+        let visible = match self.view() {
             View::Agent(index) => Some(index),
             View::Channel(_) | View::Inbox | View::Threads | View::Drafts => None,
         };
@@ -11191,7 +11200,7 @@ impl TanacodeApp {
 
     /// 今見ている場所（次に起動したときに開く）。チャンネルをまだ作っていなければ `None`。
     fn last_place(&self) -> Option<LastPlace> {
-        Some(match self.view {
+        Some(match self.view() {
             View::Channel(index) => LastPlace::Channel {
                 channel: self.channels.get(index)?.id.clone(),
                 thread: self.open_thread.clone(),
@@ -11232,7 +11241,7 @@ impl TanacodeApp {
     /// `draft::SAVE_DELAY` たったときにも書きます（打つ字ごとには書かない。落ちても今の書きかけが残る）。
     fn sync_drafts_at(&mut self, now: Option<f64>) {
         use draft::Column;
-        let (channel, thread) = match self.view {
+        let (channel, thread) = match self.view() {
             View::Channel(index) => match self.channels.get(index) {
                 Some(channel) => (
                     Some((ComposerKey::Channel(channel.id.clone()), channel.id.clone())),
@@ -11427,7 +11436,7 @@ impl TanacodeApp {
             self.failed_reads.remove(&agent.key);
         }
         self.read_conversation(index);
-        self.view = View::Agent(index);
+        self.set_view(View::Agent(index));
         self.active = index;
         self.leave_thread();
         let agent = &mut self.agents[index];
@@ -11588,21 +11597,21 @@ impl TanacodeApp {
 
     /// 受信箱を中央に出します。作業台（エクスプローラーなど）は、最後に選んでいたエージェントのまま残します。
     fn select_inbox(&mut self) {
-        self.view = View::Inbox;
+        self.set_view(View::Inbox);
         self.leave_thread();
         self.sync_drafts();
     }
 
     /// スレッドの一覧を中央に出します（受信箱と同じく、作業台は最後に選んでいたエージェントのまま）。
     fn select_threads(&mut self) {
-        self.view = View::Threads;
+        self.set_view(View::Threads);
         self.leave_thread();
         self.sync_drafts();
     }
 
     /// 下書きの一覧を中央に出します（受信箱と同じく、作業台は最後に選んでいたエージェントのまま）。
     fn select_drafts(&mut self) {
-        self.view = View::Drafts;
+        self.set_view(View::Drafts);
         self.leave_thread();
         self.sync_drafts();
     }
@@ -11695,7 +11704,7 @@ impl TanacodeApp {
                 post,
             } => {
                 self.go_to(channel, root.clone());
-                if let View::Channel(index) = self.view
+                if let View::Channel(index) = self.view()
                     && self.channels[index].id == *channel
                 {
                     self.scroll_to(index, post);
@@ -11771,7 +11780,7 @@ impl TanacodeApp {
 
     /// 受信箱の行の場所（エージェントの会話か、投稿のあるチャンネルとスレッド）を、いま中央に出しているか。
     fn shows_place(&self, place: &crate::inbox::Place) -> bool {
-        match (place, self.view) {
+        match (place, self.view()) {
             (crate::inbox::Place::Agent(key), View::Agent(index)) => self.agents[index].key == *key,
             (crate::inbox::Place::Post { channel, root, .. }, View::Channel(index)) => {
                 self.channels[index].id == *channel && (root.is_none() || self.open_thread == *root)
@@ -12022,13 +12031,13 @@ impl TanacodeApp {
 
     /// チャンネルを中央に出します。作業台（エクスプローラーなど）はチャンネルの作業フォルダを見ます（`workbench_folder`）。
     fn select_channel(&mut self, index: usize) {
-        self.show_channel(index, self.view != View::Channel(index));
+        self.show_channel(index, self.view() != View::Channel(index));
     }
 
     /// 人がチャンネルへ戻ったとき（左の一覧・⌃⌘↑↓・⌘K）。ほかの場所から戻ったなら、最後に開いていたスレッドも
     /// 開き直します。チャンネル直下の投稿へ移る道は、スレッドを開かない `select_channel` を使います。
     fn return_to_channel(&mut self, index: usize) {
-        let moved = self.view != View::Channel(index);
+        let moved = self.view() != View::Channel(index);
         self.select_channel(index);
         let id = self.channels[index].id.clone();
         if !moved {
@@ -12063,7 +12072,7 @@ impl TanacodeApp {
                 .map(|top| (channel.id.clone(), top.clone()));
             self.user_scrolled.remove(&channel.id);
         }
-        self.view = View::Channel(index);
+        self.set_view(View::Channel(index));
         // 移ったら、見ていないチャンネルの広げる待ちを外す（すぐに戻っても、外した待ちの答えは使わない）。
         self.forget_unseen_wants();
         // 見ていない間に遠い所を捨てて、戻る先の投稿が窓より前になった: 広げてから合わせる（広げている間は、合わせる
@@ -12090,7 +12099,7 @@ impl TanacodeApp {
 
     /// 中央のチャンネルのスレッドを、チャンネルの列の右側に開きます。
     fn open_thread(&mut self, root: String) {
-        if let View::Channel(index) = self.view {
+        if let View::Channel(index) = self.view() {
             if self.open_thread.as_deref() != Some(root.as_str()) {
                 self.scroll_to_post = None;
                 self.scroll_to_root = false;
@@ -12468,7 +12477,7 @@ impl TanacodeApp {
 
     /// 投稿の入力欄の行き先（チャンネルの位置・スレッドの根・下書きの持ち主）。
     fn post_target(&self, thread: bool) -> Option<(usize, Option<String>, ComposerKey)> {
-        let View::Channel(index) = self.view else {
+        let View::Channel(index) = self.view() else {
             return None;
         };
         if thread {
@@ -13243,7 +13252,7 @@ impl TanacodeApp {
         if !self.core.viewing.focused {
             return;
         }
-        let View::Channel(index) = self.view else {
+        let View::Channel(index) = self.view() else {
             return;
         };
         let Some(channel) = self.channels.get(index) else {
@@ -13297,7 +13306,7 @@ impl TanacodeApp {
     /// その場所（チャンネルか、開いているスレッド）を見ているか。ほかのアプリを使っている間は、開いていても見ていない。
     fn viewing_place(&self, index: usize, root: Option<&str>) -> bool {
         self.core.viewing.focused
-            && self.view == View::Channel(index)
+            && self.view() == View::Channel(index)
             && match root {
                 Some(root) => self.open_thread.as_deref() == Some(root),
                 None => true,
@@ -13950,6 +13959,7 @@ impl TanacodeApp {
         if let Err(key) = started {
             // 始められなかったことを、そのセッションの会話にも残す。
             let message = self.l.t(key);
+            let view = self.view();
             let agent = &mut self.agents[index];
             agent.invoked_skill = None;
             // 積んだ prompt も消す（残すと、次に始める別の依頼に付いてしまう）。
@@ -13959,7 +13969,7 @@ impl TanacodeApp {
                 text: message.clone(),
                 kind: NoticeKind::Error,
             });
-            agent.unread = self.view != View::Agent(index);
+            agent.unread = view != View::Agent(index);
             self.save_agent(index);
             return Some(message);
         }
@@ -16402,7 +16412,7 @@ impl TanacodeApp {
         }
         let mut files_changed = false;
         // 中央に会話を出しているセッションだけが見えている。
-        let visible = match self.view {
+        let visible = match self.view() {
             View::Agent(index) => Some(index),
             View::Channel(_) | View::Inbox | View::Threads | View::Drafts => None,
         };
@@ -17052,7 +17062,7 @@ impl TanacodeApp {
 
     /// 見ている場所の、確認待ちと作業中のエージェントの数。チャンネルならそのメンバー、受信箱などなら全部のエージェント。
     fn shown_activity(&self) -> (usize, usize) {
-        let members = match self.view {
+        let members = match self.view() {
             View::Channel(index) => Some(&self.channels[index].members),
             _ => None,
         };
@@ -17087,7 +17097,7 @@ impl TanacodeApp {
                         .color(theme::TEXT_SECONDARY),
                 );
             };
-            if !matches!(self.view, View::Agent(_)) {
+            if !matches!(self.view(), View::Agent(_)) {
                 let (waiting, working) = self.shown_activity();
                 if waiting > 0 {
                     status_ui::dot(ui, Dot::Waiting);
@@ -17419,7 +17429,7 @@ impl TanacodeApp {
                 let row = list::ListRow::new(list::RowKind::Single, &inbox_title)
                     .lead(list::Lead::Icon(Icon::At))
                     .speak_note(inbox_note.as_deref())
-                    .selected(self.view == View::Inbox)
+                    .selected(self.view() == View::Inbox)
                     .unread(count > 0)
                     .mark(if count > 0 {
                         list::Mark::Count(count, tone)
@@ -17430,7 +17440,7 @@ impl TanacodeApp {
                 if row.clicked() {
                     action = Some(ListAction::Inbox);
                 }
-                if self.view == View::Inbox && focus_row {
+                if self.view() == View::Inbox && focus_row {
                     focus_list_row(&row.response);
                     row_focused = true;
                 }
@@ -17449,7 +17459,7 @@ impl TanacodeApp {
                 let row = list::ListRow::new(list::RowKind::Single, &threads_title)
                     .lead(list::Lead::Icon(Icon::Thread))
                     .speak_note(threads_note.as_deref())
-                    .selected(self.view == View::Threads)
+                    .selected(self.view() == View::Threads)
                     .unread(threads_unread.mentions > 0 || threads_unread.new_posts)
                     .mark(list::Mark::pick(
                         list::Activity::Idle,
@@ -17461,7 +17471,7 @@ impl TanacodeApp {
                 if row.clicked() {
                     action = Some(ListAction::Threads);
                 }
-                if self.view == View::Threads && focus_row {
+                if self.view() == View::Threads && focus_row {
                     focus_list_row(&row.response);
                     row_focused = true;
                 }
@@ -17472,7 +17482,7 @@ impl TanacodeApp {
                 let row = list::ListRow::new(list::RowKind::Single, &drafts_title)
                     .lead(list::Lead::Icon(Icon::Edit))
                     .speak_note(drafts_note.as_deref())
-                    .selected(self.view == View::Drafts)
+                    .selected(self.view() == View::Drafts)
                     .mark(if drafts > 0 {
                         list::Mark::Count(drafts, list::CountTone::Outline)
                     } else {
@@ -17482,7 +17492,7 @@ impl TanacodeApp {
                 if row.clicked() {
                     action = Some(ListAction::Drafts);
                 }
-                if self.view == View::Drafts && focus_row {
+                if self.view() == View::Drafts && focus_row {
                     focus_list_row(&row.response);
                     row_focused = true;
                 }
@@ -17510,12 +17520,13 @@ impl TanacodeApp {
                 if header.add {
                     action = Some(ListAction::NewChannel);
                 }
+                let view = self.view();
                 for index in 0..self.channels.len() {
                     if !channels_open {
                         break;
                     }
                     let channel = &self.channels[index];
-                    let selected = self.view == View::Channel(index);
+                    let selected = view == View::Channel(index);
                     let unread = channel.counts().summary();
                     // 「未読だけ」のときは、未読の無いチャンネル（とそのメンバーの行）を出さない。
                     if self.unread_only && !self.keeps_when_unread_only(index, unread) {
@@ -17612,7 +17623,7 @@ impl TanacodeApp {
                             list::Activity::Idle => list::Sub::Text(&detail),
                         };
                         let mark = list::Mark::pick(state, 0, agent.unread, clock);
-                        let selected = self.view == View::Agent(agent_index);
+                        let selected = view == View::Agent(agent_index);
                         let member = Member::Agent(agent.key.clone());
                         // チャンネルマスターは、アイコンに M の印を付けて見分ける。
                         let is_master = channel.master == agent.key;
@@ -18542,7 +18553,7 @@ impl TanacodeApp {
 
     /// 2 列目: 選んでいるチャンネルの投稿か、選んでいるセッションの会話。
     fn center_column(&mut self, ui: &mut Ui, now: f64) {
-        match self.view {
+        match self.view() {
             View::Channel(index) => self.channel_view(ui, index, now),
             View::Agent(index) => self.with_focus(index, |app| {
                 app.chat(ui, now, "agent", |app, ui| app.agent_header(ui))
@@ -20909,12 +20920,13 @@ impl TanacodeApp {
                         .replace("{time}", &post_clock(message.at, secs))
                         .replace("{text}", &truncate_chars(first_line(&message.text), 60))
                 };
+                let view = self.view();
                 let agent = &mut self.agents[index];
                 agent.items.push(ChatItem::Notice {
                     text: text.clone(),
                     kind: NoticeKind::ScheduleMissed,
                 });
-                agent.unread = self.view != View::Agent(index);
+                agent.unread = view != View::Agent(index);
                 self.save_agent(index);
             }
         }
@@ -21786,7 +21798,7 @@ impl TanacodeApp {
     fn focus_shown_composer(&mut self) {
         // ページにキーが残ると、移ったあとに打った文字がページに入る。
         self.take_keys_from_page();
-        let key = match (self.view, &self.open_thread) {
+        let key = match (self.view(), &self.open_thread) {
             (View::Channel(_), Some(root)) => ComposerKey::Thread(root.clone()),
             (View::Channel(index), None) => ComposerKey::Channel(self.channels[index].id.clone()),
             (View::Agent(index), _) => ComposerKey::Agent(self.agents[index].key.clone()),
@@ -21884,7 +21896,7 @@ impl TanacodeApp {
 
     /// 開いているスレッド（チャンネルの位置と根の投稿の ID）。チャンネルの列を分けて、その右側に出します。
     fn shown_thread(&self) -> Option<(usize, String)> {
-        match (self.view, &self.open_thread) {
+        match (self.view(), &self.open_thread) {
             // 根が窓より前で、窓を広げている間も開く（枠に読み込み中を出す）。
             (View::Channel(index), Some(root))
                 if self.channels[index].find(root).is_some()
@@ -21900,7 +21912,7 @@ impl TanacodeApp {
     /// どの相手でも同じ位置の同じ ID なので、残すと相手の字へ選びが移ります。スレッドを開いただけ・閉じただけでは、チャンネルの側の選びを残します。
     fn drop_selection_on_switch(&mut self, ui: &Ui) {
         let place = ShownPlace {
-            main: match self.view {
+            main: match self.view() {
                 View::Channel(index) => self
                     .channels
                     .get(index)
@@ -22102,7 +22114,7 @@ impl TanacodeApp {
                 if order.is_empty() {
                     return;
                 }
-                let next = match order.iter().position(|&view| view == self.view) {
+                let next = match order.iter().position(|&view| view == self.view()) {
                     Some(at) if id == Shortcut::NextConversation => (at + 1).min(order.len() - 1),
                     Some(at) => at.saturating_sub(1),
                     None => 0,
@@ -22117,6 +22129,33 @@ impl TanacodeApp {
             }
             Shortcut::FocusQuestion => self.next_await(ctx),
         }
+    }
+
+    /// 中央に出しているもの（チャンネルは、今の一覧の中の位置）。
+    fn view(&self) -> View {
+        match &self.view {
+            OpenView::Channel(id) => View::Channel(
+                id.as_deref()
+                    .and_then(|id| self.channel_position(id))
+                    .unwrap_or_default(),
+            ),
+            OpenView::Agent(index) => View::Agent(*index),
+            OpenView::Inbox => View::Inbox,
+            OpenView::Threads => View::Threads,
+            OpenView::Drafts => View::Drafts,
+        }
+    }
+
+    fn set_view(&mut self, view: View) {
+        self.view = match view {
+            View::Channel(index) => {
+                OpenView::Channel(self.channels.get(index).map(|channel| channel.id.clone()))
+            }
+            View::Agent(index) => OpenView::Agent(index),
+            View::Inbox => OpenView::Inbox,
+            View::Threads => OpenView::Threads,
+            View::Drafts => OpenView::Drafts,
+        };
     }
 
     fn show_view(&mut self, view: View) {
@@ -22392,7 +22431,7 @@ impl TanacodeApp {
             Some(path) => l.t("activity_owner_folder").replace("{path}", path),
             None => l.t("agent_workspace_none"),
         };
-        let shown = match self.view {
+        let shown = match self.view() {
             View::Channel(index) => Some((index, self.members_with_folder(index))),
             _ => None,
         }
@@ -22530,7 +22569,7 @@ impl TanacodeApp {
             // チャンネルや受信箱を見ているときは、投稿の検索から始める（狭い幅でエディタの後ろに隠れていたときも）。
             if tab == WorkbenchTab::Search
                 && !(self.side == WorkbenchTab::Search && self.side_shown())
-                && !matches!(self.view, View::Agent(_))
+                && !matches!(self.view(), View::Agent(_))
             {
                 self.search_mode = crate::post_search::SearchMode::Posts;
             }
@@ -23373,7 +23412,7 @@ impl TanacodeApp {
     fn next_unread(&mut self) {
         let count = self.channels.len();
         // 起点は今のチャンネル。エージェントの会話を見ているなら、その会話の親チャンネル。
-        let current = match self.view {
+        let current = match self.view() {
             View::Channel(index) => Some(index),
             View::Agent(index) => self
                 .channels
@@ -23423,7 +23462,7 @@ impl TanacodeApp {
     /// - 人を待っているメンバー（`waits_for_human`）か、作業中のメンバーがいるチャンネル。
     fn keeps_when_unread_only(&self, index: usize, unread: channel::Unread) -> bool {
         let channel = &self.channels[index];
-        let viewing = match self.view {
+        let viewing = match self.view() {
             View::Channel(current) => current == index,
             View::Agent(agent) => self.agents[agent].channel == channel.id,
             View::Inbox | View::Threads | View::Drafts => false,
@@ -23443,7 +23482,7 @@ impl TanacodeApp {
         self.tab = WorkbenchTab::Search;
         self.search_mode = SearchMode::Posts;
         self.post_search.focus = true;
-        let channel = match self.view {
+        let channel = match self.view() {
             View::Channel(index) => ChannelFilter::One(self.channels[index].id.clone()),
             _ => ChannelFilter::All,
         };
@@ -24313,7 +24352,7 @@ impl TanacodeApp {
 
     /// ターミナルの持ち主のチャンネル: 見ているチャンネルか、見ているエージェントのチャンネル。
     fn terminal_channel(&self) -> Option<usize> {
-        match self.view {
+        match self.view() {
             View::Channel(index) if index < self.channels.len() => Some(index),
             _ => {
                 let id = &self.agents.get(self.current())?.channel;
@@ -25113,7 +25152,7 @@ impl TanacodeApp {
         text: &str,
         images: Vec<Result<crate::attachment::Image, String>>,
     ) {
-        let key = match (self.view, self.shown_thread()) {
+        let key = match (self.view(), self.shown_thread()) {
             (View::Channel(_), Some((_, root))) => ComposerKey::Thread(root),
             (View::Channel(index), None) if index < self.channels.len() => {
                 ComposerKey::Channel(self.channels[index].id.clone())
@@ -25346,7 +25385,7 @@ impl TanacodeApp {
     /// セッションを見ていればそのエージェントのチャンネル。受信箱なら、最後に選んでいたエージェントのチャンネル
     /// （作業台はそのまま残す）。
     fn overview_channel(&self) -> Option<(String, String)> {
-        let channel = match self.view {
+        let channel = match self.view() {
             View::Channel(index) => self.channels.get(index),
             View::Agent(_) | View::Inbox | View::Threads | View::Drafts => {
                 let id = &self.agents.get(self.current())?.channel;
@@ -25519,7 +25558,7 @@ impl TanacodeApp {
         let owner = self.workspace_name();
         let folder = self.workbench_folder();
         // チャンネルを見ている間のフォルダのボタンは、チャンネルの設定（作業フォルダ）を開く。
-        let channel_view = match self.view {
+        let channel_view = match self.view() {
             View::Channel(index) if self.focus.is_none() => Some(index),
             _ => None,
         };
@@ -26275,7 +26314,7 @@ impl TanacodeApp {
     /// 接続 `profile` の色の点と、読み上げに使う色の名前（出さないときは `None`。`settings::profile_dot`）。
     fn profile_dot(&self, profile: &ConnectionProfile) -> Option<(Color32, String)> {
         crate::settings::profile_dot(profile, &self.core.settings.connections)
-            .map(|color| (color.color32(), self.profile_color_name(color)))
+            .map(|color| (tokens::profile_color(color), self.profile_color_name(color)))
     }
 
     /// 読み上げとツールチップの「色: 青」。
@@ -26458,7 +26497,13 @@ impl TanacodeApp {
                     field_label(ui, self.l.t("profile_color"));
                     let choices: Vec<_> = crate::settings::ProfileColor::ALL
                         .into_iter()
-                        .map(|color| (color, color.color32(), self.l.t(color.label_key())))
+                        .map(|color| {
+                            (
+                                color,
+                                tokens::profile_color(color),
+                                self.l.t(color.label_key()),
+                            )
+                        })
                         .collect();
                     if let Some(color) = widgets::color_choices(ui, &choices, form.color) {
                         form.color = color;
@@ -28697,7 +28742,7 @@ impl TanacodeApp {
 
     /// テンプレのプロフィールの窓を開きます。「チャンネルに追加」は、見ているチャンネルを選んでおく。
     fn open_agent_profile(&mut self, template: &str) {
-        let channel = match self.view {
+        let channel = match self.view() {
             View::Channel(index) => self.channels.get(index),
             _ => self.channels.first(),
         }
@@ -29786,7 +29831,7 @@ impl TanacodeApp {
 
     /// 今見ているチャンネルの ID（エージェントを見ているなら、その属するチャンネル）。
     fn viewed_channel_id(&self) -> Option<String> {
-        match self.view {
+        match self.view() {
             View::Channel(index) => self.channels.get(index).map(|channel| channel.id.clone()),
             View::Agent(index) => self.agents.get(index).map(|agent| agent.channel.clone()),
             View::Inbox | View::Threads | View::Drafts => None,
@@ -31215,7 +31260,7 @@ impl TanacodeApp {
             self.row_heights.clear();
             self.row_heights_epoch = epoch;
         }
-        let open_thread = match self.view {
+        let open_thread = match self.view() {
             View::Channel(index) => self
                 .channels
                 .get(index)
@@ -31257,7 +31302,7 @@ impl TanacodeApp {
 
     fn draw_view(&mut self, ui: &mut Ui) {
         let now = ui.input(|input| input.time);
-        let entry_menu = match self.view {
+        let entry_menu = match self.view() {
             View::Agent(index) => self.agents.get(index),
             _ => None,
         }
@@ -41158,17 +41203,17 @@ mod tests {
         assert_eq!(harness.state().tab, before);
         // ⌃⌘↑（Mac 以外は Ctrl+Alt+↑）で一覧の 1 つ上の会話へ。
         let order = harness.state().conversation_order();
-        let view = harness.state().view;
+        let view = harness.state().view();
         let at = order.iter().position(|&v| v == view).unwrap();
         harness.key_press_modifiers(ctrl | egui::Modifiers::ALT, egui::Key::ArrowUp);
         harness.run_steps(1);
-        assert_eq!(harness.state().view, order[at.saturating_sub(1)]);
+        assert_eq!(harness.state().view(), order[at.saturating_sub(1)]);
         // 許可を待つ会話があれば、そこへ移る。
         harness.state_mut().select_inbox();
         harness.key_press_modifiers(ctrl | egui::Modifiers::SHIFT, egui::Key::A);
         harness.run_steps(1);
         let app = harness.state_mut();
-        assert!(matches!(app.view, View::Agent(index) if app.agents[index].waits_for_human()));
+        assert!(matches!(app.view(), View::Agent(index) if app.agents[index].waits_for_human()));
         // 確認待ちが無ければ、そう知らせる。
         app.agent_mut().pending_permission = None;
         harness.key_press_modifiers(ctrl | egui::Modifiers::SHIFT, egui::Key::A);
@@ -41210,12 +41255,12 @@ mod tests {
         let input = harness.ctx.memory(|memory| memory.focused());
         let input_x = focused_x(&harness);
         // 入力欄で字を打ち、全選択（Ctrl+A）しても、フォーカスも会話もそのまま（答え待ちへ移る ⌘⇧A と取り違えない）。
-        let view = harness.state().view;
+        let view = harness.state().view();
         harness.event(egui::Event::Text("1N".to_owned()));
         harness.key_press_modifiers(ctrl, egui::Key::A);
         harness.run_steps(2);
         assert_eq!(harness.ctx.memory(|memory| memory.focused()), input);
-        assert_eq!(harness.state().view, view);
+        assert_eq!(harness.state().view(), view);
         assert!(harness.state().toasts.texts().is_empty());
         assert!(harness.state().channel_draft.is_none());
         // ⌘1 で一覧、⌘3 で横のパネル、⌘4 で中身へ。字の欄にいても移れる。
@@ -41232,7 +41277,7 @@ mod tests {
             list_x < input_x && input_x < side_x && side_x < content_x,
             "{list_x} {input_x} {side_x} {content_x}"
         );
-        assert_eq!(harness.state().view, view);
+        assert_eq!(harness.state().view(), view);
         assert!(harness.state().focus_pane.is_none());
         // ⌘1 は一覧の、選んでいる会話（エージェント）の行そのものへ移る。
         harness.key_press_modifiers(ctrl, egui::Key::Num1);
@@ -41248,7 +41293,7 @@ mod tests {
                 .any(|node| node.accesskit_node().locate().0 == focused.accesskit_id()),
             "選んでいる行 {title} にフォーカスが無い"
         );
-        assert_eq!(harness.state().view, view);
+        assert_eq!(harness.state().view(), view);
     }
 
     #[test]
@@ -42296,7 +42341,7 @@ mod tests {
         let channel = app.channels[0].id.clone();
         let remember = channel_memo::Section::Remember;
         channel_memo::add_by_user(&app.core.memo, &channel, remember, "端数は切り捨て").unwrap();
-        app.view = View::Channel(0);
+        app.set_view(View::Channel(0));
         app.tab = WorkbenchTab::Overview;
         let hint = app.l.t("overview_add_hint");
         let add = app.l.t("overview_add");
@@ -42369,7 +42414,7 @@ mod tests {
         let mut app = empty_app(true, dir.path());
         app.invite_new_agent(0, None, None);
         let channel = app.channels[0].id.clone();
-        app.view = View::Channel(0);
+        app.set_view(View::Channel(0));
         app.tab = WorkbenchTab::Overview;
         // 書きかけを残してチャンネルを移り、戻った形（追加中の区切りは覚えていない）。
         app.overview_view
@@ -43613,7 +43658,7 @@ mod tests {
         let id = app.channels[0].id.clone();
         let (root, _) = app.publish(0, Member::User, "**見て**ください".to_owned(), None, 0.0);
         // Mac では別の画面を見ているので、返事は未読のまま
-        app.view = View::Agent(0);
+        app.set_view(View::Agent(0));
         let (reply, _) = app.publish(
             0,
             agent.clone(),
@@ -43719,7 +43764,7 @@ mod tests {
         let agent = Member::Agent(app.agents[1].key.clone());
         let id = app.channels[0].id.clone();
         let (root, _) = app.publish(0, Member::User, "調べて".to_owned(), None, 0.0);
-        app.view = View::Agent(0);
+        app.set_view(View::Agent(0));
         let me = app.user_name().to_owned();
         let (reply, _) = app.publish(
             0,
@@ -49587,11 +49632,11 @@ mod tests {
             harness.state().agents[1].channel,
             harness.state().channels[0].id
         );
-        assert_eq!(harness.state().view, View::Channel(0));
+        assert_eq!(harness.state().view(), View::Channel(0));
         assert!(harness.state().agents[0].busy);
         harness.get_by_label("@claude-2").click();
         harness.run_steps(3);
-        assert_eq!(harness.state().view, View::Agent(1));
+        assert_eq!(harness.state().view(), View::Agent(1));
         // 見ていない間に終わったセッションには、印が付く。
         harness.state().agents[0]
             .tx
@@ -49601,7 +49646,7 @@ mod tests {
         assert!(harness.state().agents[0].unread);
         harness.get_by_label("@claude").click();
         harness.run_steps(3);
-        assert_eq!(harness.state().view, View::Agent(0));
+        assert_eq!(harness.state().view(), View::Agent(0));
         assert!(!harness.state().agents[0].unread);
         harness.get_by_label("@claude · README の誤字を直して");
         // チャンネルに戻ると、入力の対象はチャンネルマスターになる。
@@ -49609,7 +49654,7 @@ mod tests {
         harness.run_steps(3);
         harness.get_by_label("# general").click();
         harness.run_steps(3);
-        assert_eq!(harness.state().view, View::Channel(0));
+        assert_eq!(harness.state().view(), View::Channel(0));
         assert_eq!(harness.state().active, 0);
     }
 
@@ -49852,7 +49897,7 @@ mod tests {
         let speak = inbox_speak(&app.l, counts).unwrap();
         assert_eq!(speak, app.l.tn("unread_mentions_speak", 1));
         app.select_inbox();
-        assert_eq!(app.view, View::Inbox);
+        assert_eq!(app.view(), View::Inbox);
         // 項目の行の読み上げ: 「本文 · 種類 · 未読 · 書いた人 · 場所」（本文が主で、どこの投稿かは補助）
         let row = format!(
             "@user 見て · {} · {} · {} · {}",
@@ -49869,7 +49914,7 @@ mod tests {
         // 押すと、そのスレッドを開き、その投稿まで送る（送ったら頼みを消す）
         harness.get_by_label(&row).click();
         harness.step();
-        assert_eq!(harness.state().view, View::Channel(0));
+        assert_eq!(harness.state().view(), View::Channel(0));
         assert_eq!(harness.state().open_thread.as_deref(), Some(root.as_str()));
         assert_eq!(
             harness.state().scroll_to_post.as_deref(),
@@ -49979,7 +50024,7 @@ mod tests {
             .replace("{name}", "coder");
         assert!(harness.query_all_by_label(&tip).next().is_some());
         click_at(&mut harness, spots[0]);
-        assert_eq!(harness.state().view, View::Agent(coder));
+        assert_eq!(harness.state().view(), View::Agent(coder));
         assert_eq!(harness.state().active, coder);
         assert!(!harness.state().agents[coder].unread);
         // スレッドの中のメンションも同じ道を通る（スレッドは閉じる）
@@ -49990,7 +50035,7 @@ mod tests {
         let spots = hand_spots(&mut harness, reply);
         assert_eq!(spots.len(), 1, "{spots:?}");
         click_at(&mut harness, spots[0]);
-        assert_eq!(harness.state().view, View::Agent(reviewer));
+        assert_eq!(harness.state().view(), View::Agent(reviewer));
         assert!(harness.state().open_thread.is_none());
     }
 
@@ -50034,7 +50079,7 @@ mod tests {
         assert_eq!(hand_spots(&mut harness, by_user).len(), 1);
         let opened = |harness: &Harness<'static, TanacodeApp>| {
             let app = harness.state();
-            assert_eq!(app.view, View::Channel(0));
+            assert_eq!(app.view(), View::Channel(0));
             app.editor.active_path().map(Path::to_path_buf)
         };
         // 字を選ぶドラッグでは開かない
@@ -50342,7 +50387,7 @@ mod tests {
         assert!(app.agents[index].archived);
         assert_eq!(target(&app, &both, "reviewer", " "), None);
         app.open_mentioned(&reviewer);
-        assert_eq!(app.view, View::Channel(0));
+        assert_eq!(app.view(), View::Channel(0));
         app.undo(UndoAction::ArchivedAgent {
             key: reviewer.clone(),
             position: None,
@@ -50529,7 +50574,7 @@ mod tests {
         assert_eq!(spots.len(), 1, "{spots:?}");
         click_at(&mut harness, spots[0]);
         let app = harness.state();
-        assert_eq!(app.view, View::Agent(app.agent_index(&second).unwrap()));
+        assert_eq!(app.view(), View::Agent(app.agent_index(&second).unwrap()));
     }
 
     #[test]
@@ -50585,7 +50630,7 @@ mod tests {
             let spots = hand_spots(&mut harness, text);
             assert_eq!(spots.len(), 1, "{text}: {spots:?}");
             click_at(&mut harness, spots[0]);
-            assert_eq!(harness.state().view, View::Agent(reviewer), "{text}");
+            assert_eq!(harness.state().view(), View::Agent(reviewer), "{text}");
         }
     }
 
@@ -50685,7 +50730,7 @@ mod tests {
             &mut harness,
             egui::pos2(row.left() + 70.0, row.top() + 14.0),
         );
-        assert_eq!(harness.state().view, View::Channel(0));
+        assert_eq!(harness.state().view(), View::Channel(0));
     }
 
     #[test]
@@ -51000,7 +51045,7 @@ mod tests {
         app.select_inbox();
         let item = inbox_items(&app).remove(0);
         app.open_inbox_item(&item);
-        assert_eq!(app.view, View::Agent(1));
+        assert_eq!(app.view(), View::Agent(1));
     }
 
     /// 受信箱の数（一覧の左の行と同じ組み立て）。
@@ -51105,7 +51150,7 @@ mod tests {
         drop(app);
         let mut app = open_store(dir.path(), data.path());
         app.restore_last_place();
-        let View::Channel(index) = app.view else {
+        let View::Channel(index) = app.view() else {
             panic!("チャンネルを開いていない");
         };
         assert_eq!(app.channels[index].id, channel);
@@ -51114,7 +51159,7 @@ mod tests {
         app.select_channel(0);
         LastPlace::Agent("gone".to_owned()).save(data.path());
         app.restore_last_place();
-        assert_eq!(app.view, View::Channel(0));
+        assert_eq!(app.view(), View::Channel(0));
     }
 
     #[test]
@@ -51350,16 +51395,16 @@ mod tests {
         app.select_agent(0);
         // どこにも未読が無ければ移らない
         app.next_unread();
-        assert_eq!(app.view, View::Agent(0));
+        assert_eq!(app.view(), View::Agent(0));
         // 2 つ目にメンションでない新しい投稿
         app.agent_post(second, &other, None, "報告".to_owned(), Vec::new(), 0.0);
         app.next_unread();
-        assert_eq!(app.view, View::Channel(1));
+        assert_eq!(app.view(), View::Channel(1));
         // 1 つ目にメンションが届けば、並びの順でなく、そちらを先に
         app.agent_post(0, &general, None, "@user 見て".to_owned(), Vec::new(), 0.0);
         app.select_agent(0);
         app.next_unread();
-        assert_eq!(app.view, View::Channel(0));
+        assert_eq!(app.view(), View::Channel(0));
     }
 
     #[test]
@@ -51375,7 +51420,7 @@ mod tests {
         };
         mention(&mut app, Some(root.clone()));
         app.next_unread();
-        assert_eq!(app.view, View::Channel(1));
+        assert_eq!(app.view(), View::Channel(1));
         assert_eq!(app.open_thread, Some(root));
         // 直下にもあれば、チャンネルを開くだけ。
         app.select_agent(0);
@@ -51403,7 +51448,7 @@ mod tests {
         app.agent_post(third, &names[2], None, "報告".to_owned(), Vec::new(), 0.0);
         app.select_agent(second);
         app.next_unread();
-        assert_eq!(app.view, View::Channel(2));
+        assert_eq!(app.view(), View::Channel(2));
         // 人が始めたスレッドの返信だけが未読でも、そのチャンネルへ
         read_all(&mut app);
         let root = app.channels[0].post(Member::User, "頼みます".to_owned(), None, vec![]);
@@ -51418,14 +51463,14 @@ mod tests {
         );
         app.select_inbox();
         app.next_unread();
-        assert_eq!(app.view, View::Channel(0));
+        assert_eq!(app.view(), View::Channel(0));
         // アーカイブしたチャンネルの未読は飛ばす
         read_all(&mut app);
         app.agent_post(third, &names[2], None, "報告".to_owned(), Vec::new(), 0.0);
         app.channels[2].archived = true;
         app.select_inbox();
         app.next_unread();
-        assert_eq!(app.view, View::Inbox);
+        assert_eq!(app.view(), View::Inbox);
     }
 
     #[test]
@@ -51493,7 +51538,7 @@ mod tests {
             .get_by_label_contains("フォームを作りました")
             .click();
         harness.step();
-        assert_eq!(harness.state().view, View::Channel(0));
+        assert_eq!(harness.state().view(), View::Channel(0));
         assert_eq!(harness.state().open_thread.as_deref(), Some(root.as_str()));
         assert_eq!(
             harness.state().scroll_to_post.as_deref(),
@@ -51542,7 +51587,7 @@ mod tests {
         harness.get_by_label_contains("税率の古いメモ").click();
         harness.run_steps(2);
         assert!(harness.state().archive_window.is_some());
-        assert_eq!(harness.state().view, View::Inbox);
+        assert_eq!(harness.state().view(), View::Inbox);
     }
 
     #[test]
@@ -52033,7 +52078,7 @@ mod tests {
         // 押すと、その投稿の場所を開く
         app.select_inbox();
         app.open_notice(0);
-        assert_eq!(app.view, View::Channel(0));
+        assert_eq!(app.view(), View::Channel(0));
         assert_eq!(app.scroll_to_post.as_deref(), Some(post.as_str()));
     }
 
@@ -52156,7 +52201,7 @@ mod tests {
             .insert(thread.clone(), vec!["貼った文".to_owned()]);
         app.open_thread(root.clone());
         app.select_drafts();
-        assert_eq!(app.view, View::Drafts);
+        assert_eq!(app.view(), View::Drafts);
         let places = app.draft_places();
         assert_eq!(
             places,
@@ -52185,7 +52230,7 @@ mod tests {
         app.select_drafts();
         let channel = ComposerKey::Channel(app.channels[0].id.clone());
         app.open_draft(0, channel);
-        assert_eq!((app.view, &app.open_thread), (View::Channel(0), &None));
+        assert_eq!((app.view(), &app.open_thread), (View::Channel(0), &None));
         // 左の一覧から戻ったときは開き直す。
         app.select_drafts();
         app.show_view(View::Channel(0));
@@ -52275,14 +52320,14 @@ mod tests {
         // 窓が無ければ、⇧⌘U（Mac 以外は Ctrl+Shift+U）で未読のあるチャンネルへ移る
         harness.key_press_modifiers(next, egui::Key::U);
         harness.run_steps(2);
-        assert_eq!(harness.state().view, View::Channel(1));
+        assert_eq!(harness.state().view(), View::Channel(1));
         // 同じ形で、窓（⌘K の窓。モーダル）を開いている間は動かない
         harness.state_mut().select_agent(0);
         harness.state_mut().quick_switch.show_window();
         harness.run_steps(2);
         harness.key_press_modifiers(next, egui::Key::U);
         harness.run_steps(2);
-        assert_eq!(harness.state().view, View::Agent(0));
+        assert_eq!(harness.state().view(), View::Agent(0));
     }
 
     #[test]
@@ -52324,7 +52369,7 @@ mod tests {
         harness.run_steps(2);
         harness.get_by_label(&other).click();
         harness.run_steps(2);
-        assert_eq!(harness.state().view, View::Channel(1));
+        assert_eq!(harness.state().view(), View::Channel(1));
         assert!(!harness.state().quick_switch.open);
     }
 
@@ -52720,7 +52765,7 @@ mod tests {
             .get_by_label_contains(&format!("税率の件 · {mention}"))
             .click();
         harness.run_steps(2);
-        assert_eq!(harness.state().view, View::Channel(0));
+        assert_eq!(harness.state().view(), View::Channel(0));
         assert_eq!(harness.state().open_thread.as_deref(), Some(old.as_str()));
         // 一覧に戻り、チャンネルをアーカイブすると外れる
         let app = harness.state_mut();
@@ -52747,7 +52792,7 @@ mod tests {
         harness.get_by_label(&l.t("thread_name_remove")).click();
         harness.run_steps(3);
         // 名前を消すと、一覧のまま元の投稿の書き出しに戻る
-        assert_eq!(harness.state().view, View::Threads);
+        assert_eq!(harness.state().view(), View::Threads);
         harness
             .get_by_label_contains("税率の件 · ")
             .click_secondary();
@@ -52755,7 +52800,7 @@ mod tests {
         harness.get_by_label(&l.t("thread_name_set")).click();
         harness.run_steps(3);
         let app = harness.state();
-        assert_eq!(app.view, View::Channel(1));
+        assert_eq!(app.view(), View::Channel(1));
         assert_eq!(app.naming_thread.as_ref().unwrap().root, root);
     }
 
@@ -52804,7 +52849,7 @@ mod tests {
         harness.run_steps(2);
         harness.key_press(egui::Key::Enter);
         harness.run_steps(2);
-        assert_eq!(harness.state().view, View::Threads);
+        assert_eq!(harness.state().view(), View::Threads);
         harness.get_by_label(&l.t("threads_empty"));
     }
 
@@ -52846,7 +52891,7 @@ mod tests {
         let row = harness.get_by_label_contains("件 25。").rect();
         harness.get_by_label_contains("件 25。").click();
         harness.run_steps(3);
-        assert_eq!(harness.state().view, View::Channel(0));
+        assert_eq!(harness.state().view(), View::Channel(0));
         harness.state_mut().select_threads();
         harness.run_steps(3);
         assert_eq!(shown(&harness), before);
@@ -53159,7 +53204,7 @@ mod tests {
         harness.run_steps(2);
         harness.key_press(egui::Key::Enter);
         harness.run_steps(2);
-        assert_eq!(harness.state().view, View::Channel(1));
+        assert_eq!(harness.state().view(), View::Channel(1));
         assert_eq!(harness.state().open_thread.as_deref(), Some(root.as_str()));
         // アーカイブしたチャンネルの物は出さない
         harness.state_mut().channels[1].archived = true;
@@ -53253,7 +53298,7 @@ mod tests {
         // 押すと、そのエージェントの会話を開く
         app.select_inbox();
         app.open_inbox_item(&items[0]);
-        assert_eq!(app.view, View::Agent(1));
+        assert_eq!(app.view(), View::Agent(1));
         // アーカイブしたエージェントの物は、受信箱にも数にも入れない
         app.agents[1].archived = true;
         assert!(inbox_items(&app).is_empty());
@@ -53506,7 +53551,7 @@ mod tests {
         assert_eq!(app.notices[0].kind, status_ui::NotificationKind::Mention);
         assert!(app.attention);
         app.open_notice(0);
-        assert_eq!(app.view, View::Channel(0));
+        assert_eq!(app.view(), View::Channel(0));
         assert_eq!(app.open_thread.as_deref(), Some(root.as_str()));
         // 開いたスレッドを一番下まで出すと、メンションも読んだことになる。
         app.core.viewing.bottom.top = Some((app.channels[0].id.clone(), true));
@@ -53523,7 +53568,7 @@ mod tests {
             ))
             .unwrap();
         app.handle_events(0.0);
-        assert_eq!(app.view, View::Channel(0));
+        assert_eq!(app.view(), View::Channel(0));
         assert_eq!(app.open_thread.as_deref(), Some(root.as_str()));
         assert!(app.focus_window);
         // 見ている場所への人へのメンションには、印も知らせも付けない。
@@ -56383,7 +56428,7 @@ mod tests {
         let dir = workspace();
         let data = tempfile::tempdir().unwrap();
         let mut app = ollama_app(dir.path());
-        app.core.avatars_dir = Some(avatar::dir_in(data.path()));
+        app.core.avatars_dir = Some(crate::image_dirs::avatars(data.path()));
         app.invite_new_agent(0, None, None);
         let agent = Member::Agent(app.agents[1].key.clone());
         // 選ぶまでは ID から決まるテンプレート。
@@ -56404,7 +56449,7 @@ mod tests {
         let Avatar::Image(file) = app.avatar_of(&Member::User).0 else {
             panic!("画像になっていない");
         };
-        assert!(avatar::dir_in(data.path()).join(&file).exists());
+        assert!(crate::image_dirs::avatars(data.path()).join(&file).exists());
         assert_eq!(app.core.settings.user_icon, Some(format!("image:{file}")));
         // 既定に戻せる。
         app.set_avatar(&Member::User, None);
@@ -57522,7 +57567,7 @@ mod tests {
                 press_at(&mut harness, rect.min + egui::vec2(middle, 11.0));
                 let app = harness.state();
                 if let Some(name) = link.strip_prefix('@') {
-                    let View::Agent(index) = app.view else {
+                    let View::Agent(index) = app.view() else {
                         panic!("{text} {thread} を押せない");
                     };
                     assert_eq!(app.agents[index].name, name, "{text} {thread}");
@@ -57715,7 +57760,7 @@ mod tests {
         press_at(&mut harness, cell.center());
         let app = harness.state();
         assert!(
-            matches!(app.view, View::Agent(index) if app.agents[index].name == "front"),
+            matches!(app.view(), View::Agent(index) if app.agents[index].name == "front"),
             "表のメンションを押せない"
         );
     }
@@ -63942,7 +63987,7 @@ mod tests {
         let dir = workspace();
         let data = tempfile::tempdir().unwrap();
         let mut app = ollama_app(dir.path());
-        app.core.stamps_dir = Some(stamp::dir_in(data.path()));
+        app.core.stamps_dir = Some(crate::image_dirs::stamps(data.path()));
         app.invite_new_agent(0, None, None);
         app.agent_post(1, "general", None, "できました".to_owned(), Vec::new(), 0.0);
         let post = app.channels[0].posts[0].id.clone();
@@ -63959,7 +64004,7 @@ mod tests {
             .unwrap();
         app.import_stamp_image(&mut draft, &source);
         let file = draft.image.clone().expect("画像を取り込めていない");
-        assert!(stamp::dir_in(data.path()).join(&file).exists());
+        assert!(crate::image_dirs::stamps(data.path()).join(&file).exists());
         // 同梱のスタンプと重なる名前は使えない。
         draft.name = "LGTM".to_owned();
         assert!(app.add_stamp(&draft).is_err());
@@ -66042,7 +66087,7 @@ mod tests {
         assert_eq!(app.channels[1].workspace.as_deref(), Some(folder.as_path()));
         assert_eq!(app.channels[1].members.len(), 3);
         // Mac で見ている画面は変えない
-        assert_eq!(app.view, View::Channel(0));
+        assert_eq!(app.view(), View::Channel(0));
 
         // 名前と作業フォルダを変える
         let other = folder.join("other");
@@ -66451,7 +66496,7 @@ mod tests {
         let channel = app.channels[index].clone();
         assert_eq!(channel.name, "review");
         assert_eq!(channel.workspace.as_deref(), Some(dir.path()));
-        assert_eq!(app.view, View::Channel(index));
+        assert_eq!(app.view(), View::Channel(index));
         let names: Vec<String> = channel
             .members
             .iter()
@@ -69986,7 +70031,7 @@ mod tests {
         for _ in 0..2 {
             add_plain_agent(&mut harness);
         }
-        assert_eq!(harness.state().view, View::Channel(0));
+        assert_eq!(harness.state().view(), View::Channel(0));
         assert_eq!(harness.state().channels[0].members.len(), 3);
         assert_eq!(harness.state().agents[2].name, "claude-3");
         // 足したときの知らせは、見出しの「エージェントを追加」と入力欄の送るボタンを隠さない。
@@ -70064,7 +70109,7 @@ mod tests {
             .unwrap()
             .click();
         harness.run_steps(3);
-        assert_eq!(harness.state().view, View::Agent(2));
+        assert_eq!(harness.state().view(), View::Agent(2));
         // 名前を変える。使えない名前と、ほかと重なる名前は変えない。
         let state = harness.state_mut();
         assert!(!state.rename_agent(2, "front end"));
@@ -70363,7 +70408,7 @@ mod tests {
         open.archived = false;
         app.channels[0].archived = true;
         app.channels.push(open);
-        app.view = View::Channel(0);
+        app.set_view(View::Channel(0));
         app.open_import();
         assert_eq!(app.importing.as_ref().unwrap().channel, "open-channel");
         settle_import(&mut app, |app| {
@@ -70591,7 +70636,7 @@ mod tests {
         assert_eq!(channel.posts.len(), 2);
         assert_eq!(channel.reply_count(&root), 1);
         // 最後に動きのあったチャンネルを、チャンネルマスターを対象にして開く。
-        assert_eq!(app.view, View::Channel(0));
+        assert_eq!(app.view(), View::Channel(0));
         assert_eq!(app.active, master);
         let mut harness = harness(app);
         harness.run_steps(3);
@@ -72362,10 +72407,94 @@ mod tests {
         assert!(app.naming_thread.is_some());
         app.undo(undo[0].clone());
         // 同じ位置に #a が戻り、そこへ移る。#b のスレッドは閉じる。
-        assert_eq!(app.view, View::Channel(1));
+        assert_eq!(app.view(), View::Channel(1));
         assert_eq!(app.channels[1].name, "a");
         assert!(app.open_thread.is_none());
         assert!(app.naming_thread.is_none());
+    }
+
+    #[test]
+    fn 一覧からチャンネルが減っても増えても_中央には同じチャンネルを出す() {
+        let dir = workspace();
+        let data = tempfile::tempdir().unwrap();
+        let mut app = open_store(dir.path(), data.path());
+        let draft = |name: &str| ChannelDraft {
+            name: name.to_owned(),
+            workspace: Some(dir.path().to_path_buf()),
+            ..ChannelDraft::default()
+        };
+        let shown = |app: &TanacodeApp| match app.view() {
+            View::Channel(index) => app.channels.get(index).map(|c| c.name.clone()),
+            view => panic!("{view:?}"),
+        };
+        for name in ["a", "b"] {
+            app.create_channel_with(&draft(name)).unwrap();
+        }
+        // 前にあるチャンネルをアーカイブしても、#b を見たまま。
+        let root = app.channels[2].post(Member::User, "件".to_owned(), None, Vec::new());
+        app.open_thread(root.clone());
+        app.archive_channel(1);
+        assert_eq!(shown(&app).as_deref(), Some("b"));
+        assert_eq!(app.open_thread, Some(root));
+        // 見ているチャンネルをアーカイブすると、最初のチャンネルへ移る。
+        app.archive_channel(1);
+        assert_eq!(shown(&app).as_deref(), Some("general"));
+        assert_eq!(app.open_thread, None);
+        // 最後の 1 つをアーカイブすると何も出さず、ほかを見ていても最初の案内に戻る。
+        app.select_inbox();
+        app.archive_channel_with_undo(0);
+        assert_eq!(app.view(), View::Channel(0));
+        assert_eq!(shown(&app), None);
+        // 「元に戻す」でも、チャンネルを選ばないスマホからの復元と作成でも、最初の 1 つは自動で出す。
+        let undo = app.toasts.take_pending(|_| true);
+        app.undo(undo[0].clone());
+        assert_eq!(shown(&app).as_deref(), Some("general"));
+        let general = app.channels[0].id.clone();
+        app.archive_channel(0);
+        app.try_restore_channel(&general).ok().unwrap();
+        assert_eq!(shown(&app).as_deref(), Some("general"));
+        app.archive_channel(0);
+        app.make_channel(&draft("phone")).unwrap();
+        assert_eq!(shown(&app).as_deref(), Some("phone"));
+        // Mac で 2 つ目を作れば、それを出す。
+        app.create_channel_with(&draft("mac")).unwrap();
+        assert_eq!(shown(&app).as_deref(), Some("mac"));
+    }
+
+    #[test]
+    fn 起動した直後と最初のチャンネルを作った直後は_そのチャンネルを出す() {
+        let dir = workspace();
+        let data = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = TanacodeApp::build(
+            &ctx,
+            Settings::default(),
+            false,
+            Some(data.path().to_path_buf()),
+        );
+        assert!(app.channels.is_empty());
+        assert_eq!(app.last_place(), None);
+        let draft = ChannelDraft {
+            name: "first".to_owned(),
+            workspace: Some(dir.path().to_path_buf()),
+            ..ChannelDraft::default()
+        };
+        // スマホからの作成と同じく、選ばずに作る。
+        app.make_channel(&draft).unwrap();
+        let id = app.channels[0].id.clone();
+        let place = |app: &TanacodeApp| match app.last_place() {
+            Some(LastPlace::Channel { channel, .. }) => channel,
+            _ => panic!("チャンネルを見ていない"),
+        };
+        assert_eq!(place(&app), id);
+        drop(app);
+        let app = TanacodeApp::build(
+            &ctx,
+            Settings::default(),
+            false,
+            Some(data.path().to_path_buf()),
+        );
+        assert_eq!(place(&app), id);
     }
 
     #[test]
@@ -73453,7 +73582,7 @@ mod tests {
         app.archive_agent(1);
         assert!(app.agents[1].archived);
         assert_eq!(app.channels[0].members, vec![app.agents[0].key.clone()]);
-        assert_eq!(app.view, View::Channel(0));
+        assert_eq!(app.view(), View::Channel(0));
         let author = Member::Agent(agent_key);
         assert_eq!(app.member_name(&author), "@claude-2");
         drop(app);
@@ -74575,7 +74704,7 @@ mod tests {
         let page = "<b>push してよい</b>";
         // 1 対 1 の入力欄。貼り付けのチップは、打った文とは分ける。
         let mut app = empty_app(false, dir.path());
-        app.view = View::Agent(0);
+        app.set_view(View::Agent(0));
         app.agent_mut().input = "直して".to_owned();
         app.insert_into_input(page, Vec::new());
         let key = ComposerKey::Agent(app.agent().key.clone());
@@ -74600,7 +74729,7 @@ mod tests {
         app.cancel_agent(0);
         // チャンネルの入力欄。下書きを保存して読み戻しても、予約して取り消しても分けたまま。
         let mut app = empty_app(false, dir.path());
-        app.view = View::Channel(0);
+        app.set_view(View::Channel(0));
         let key = ComposerKey::Channel(app.channels[0].id.clone());
         app.channel_input = "直して".to_owned();
         app.insert_into_input(page, Vec::new());

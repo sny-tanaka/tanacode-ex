@@ -15,7 +15,7 @@ pub(crate) enum ScheduleChange {
 }
 
 impl Core {
-    /// 予約の一覧の控え（予約の版が変わったときだけ、変わった行を読み直す。変わり目の記録が届かないときは全部）。
+    /// 予約の一覧の控え（予約が変わったときだけ、変わった行を読み直す。変更の記録が残っていないときは全部）。
     pub(crate) fn refresh_schedule_cache(&mut self) -> ScheduleChange {
         let Some((revision, changed)) = self.scheduled.changes_since(self.schedule_cache.0) else {
             self.schedule_cache = (self.scheduled.revision(), self.scheduled.list(None));
@@ -149,7 +149,7 @@ impl Core {
         if revision == self.wakeup_revision {
             return;
         }
-        // 前に合わせたあとに変わった予約だけを見る（変わり目の記録が届かないときは全部）。控えに入っている版までの物。
+        // 前に合わせたあとに変わった予約だけを見る（変更の記録が残っていないときは全部）。控えに反映済みの変更までを見る。
         let changed: Option<HashSet<String>> = self
             .scheduled
             .changes_since(self.wakeup_revision)

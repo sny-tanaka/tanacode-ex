@@ -266,8 +266,8 @@ fn 編集中の欄は_同じダイアログが開いている時だけ入る() {
 fn アイコンとスタンプの画像は_開いているダイアログにだけ入る() {
     let (mut app, _, dir) = app();
     let data = tempfile::tempdir().unwrap();
-    app.core.avatars_dir = Some(avatar::dir_in(data.path()));
-    app.core.stamps_dir = Some(stamp::dir_in(data.path()));
+    app.core.avatars_dir = Some(crate::image_dirs::avatars(data.path()));
+    app.core.stamps_dir = Some(crate::image_dirs::stamps(data.path()));
     let source = write_png(dir.path());
     // プロフィールのダイアログは、開いた相手のアイコンだけを変える。
     let member = Member::Agent(key(&app, 1));

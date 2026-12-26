@@ -122,10 +122,9 @@ impl TanacodeApp {
             name: name.to_owned(),
             meaning: meaning.to_owned(),
         });
-        if added {
-            json!({ "state": "done" })
-        } else {
-            refused("name", self.last_error.clone())
+        match added {
+            Ok(()) => json!({ "state": "done" }),
+            Err(reason) => refused("name", reason),
         }
     }
 

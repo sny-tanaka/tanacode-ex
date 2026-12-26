@@ -3016,6 +3016,8 @@ pub(crate) struct TanacodeApp {
     /// 操作の結果の知らせ（トースト）。取り消しできる操作は、トーストが消えるまで本当には行いません。
     toasts: Toasts<UndoAction>,
     /// 最後に知らせた失敗。エージェントのツールに、作れなかった理由を返すのに使います。
+    /// 最後に知らせた失敗（テストで確かめる）。返事に使う失敗は、`Result` で受け取る。
+    #[cfg(test)]
     last_error: String,
     agents: Vec<Agent>,
     /// 入力や送信の対象で、エクスプローラーが見るセッション。チャンネルを出している間はそのチャンネルマスター。
@@ -3866,6 +3868,7 @@ impl TanacodeApp {
                 }
                 toasts
             },
+            #[cfg(test)]
             last_error: String::new(),
             l,
             model: settings.model.clone().unwrap_or_default(),
@@ -4265,12 +4268,17 @@ impl TanacodeApp {
 
     /// 前回の続きから始められるよう、選んでいるものを設定に残します。
     fn persist(&mut self) {
+        let _ = self.try_persist();
+    }
+
+    /// `persist` と同じ。失敗は知らせたうえで、その文を返します（`try_` で始まる保存の関数はどれも同じ）。
+    fn try_persist(&mut self) -> Result<(), String> {
         self.settings.model = Some(self.model.clone()).filter(|model| !model.is_empty());
         // 初めての案内の間は、まだエージェントがいない。
         if let Some(agent) = self.agents.get(self.current()) {
             self.settings.workspace = agent.workspace.clone();
         }
-        self.save_settings();
+        self.try_save_settings()
     }
 
     /// 登録した接続。
@@ -4308,6 +4316,15 @@ impl TanacodeApp {
     /// エージェントの接続とモデルを決めます（`None` なら既定に戻す）。接続が替わったら、
     /// 接続の側で続いている会話（Claude Code の会話の ID など）は続けられないので捨てます。
     fn set_agent_connection(&mut self, index: usize, connection: Option<(String, String)>) {
+        let _ = self.try_set_agent_connection(index, connection);
+    }
+
+    fn try_set_agent_connection(
+        &mut self,
+        index: usize,
+        connection: Option<(String, String)>,
+    ) -> Result<(), String> {
+        let mut written = Ok(());
         let id = |app: &Self| app.agent_connection(index).map(|(profile, _)| profile.id);
         let before = id(self);
         let changed = self.agents[index].connection != connection;
@@ -4320,7 +4337,7 @@ impl TanacodeApp {
                 crate::provider::CloseCause::ConnectionChanged,
             );
             // 前の接続（別のアカウント・設定フォルダ）の Remote Control のセッションには付け直せない。
-            self.forget_remote_session(index);
+            written = self.try_forget_remote_session(index);
             // 探して読んだ MCP のツールは、前の接続のモデルが知っている物なので、覚えを消す。
             self.agents[index].mcp.forget_loaded();
         }
@@ -4330,7 +4347,7 @@ impl TanacodeApp {
             // 前の接続のキャッシュの数も当てはまらない。
             self.agents[index].cache_usage = None;
         }
-        self.save_agent(index);
+        later_failure(written, self.try_store_agent(index).map(|_| ()))
     }
 
     /// 選んでいるエージェントが使う接続の種類（接続が無ければ Ollama とみなす）。
@@ -6132,19 +6149,20 @@ impl TanacodeApp {
     /// 設定のツールで許された変更を行い、エージェントに返す文を作ります。
     fn apply_config_change(&mut self, change: crate::config_tools::Change) -> String {
         use crate::config_tools::Change;
-        self.last_error.clear();
+        // 途中で失敗しても残りは続け、最後の失敗だけを返事に添える。
+        let mut written = Ok(());
         let mut text = match change {
             Change::RestartApp { update } => self.restart_app(update.is_some()).text(),
             Change::CreateTemplate(template) => {
                 let name = template.name.clone();
-                self.store_template(template);
+                written = self.try_store_template(template);
                 format!(
                     "エージェント定義 {name} を作成しました。チャンネルでは create_agent の template で使えます。"
                 )
             }
             Change::UpdateTemplate(template) => {
                 let name = template.name.clone();
-                self.store_template(template);
+                written = self.try_store_template(template);
                 format!(
                     "エージェント定義 {name} を変更しました。既に作成したエージェントは変わりません。"
                 )
@@ -6161,7 +6179,7 @@ impl TanacodeApp {
                 {
                     self.agent_profile = None;
                 }
-                self.delete_template(&id);
+                written = self.try_delete_template(&id);
                 format!(
                     "エージェント定義 {name} を削除しました。この定義から作成したエージェントはそのまま残ります。"
                 )
@@ -6174,7 +6192,7 @@ impl TanacodeApp {
                 if self.default_connection().is_none() || self.settings.provider.is_none() {
                     self.settings.provider = Some(id.clone());
                 }
-                self.save_settings();
+                written = self.try_save_settings();
                 self.refresh_models_for(&id);
                 // 利用者がキーを入れるかログインできるよう、設定の窓でその接続を開いておく。
                 self.open_settings(SettingsPage::Connections);
@@ -6213,7 +6231,7 @@ impl TanacodeApp {
                     profile.server = existing.server.clone();
                     self.put_connection(profile);
                 }
-                self.save_settings();
+                written = self.try_save_settings();
                 self.refresh_models_for(&id);
                 format!("接続 {name} を変更しました。")
             }
@@ -6222,7 +6240,7 @@ impl TanacodeApp {
                     .connection_profile(&id)
                     .map(|profile| profile.name.clone())
                     .unwrap_or_default();
-                self.remove_connection(&id);
+                written = self.try_remove_connection(&id);
                 format!(
                     "接続 {name} を削除しました。この接続を使っていたエージェントは既定の接続に戻りました。"
                 )
@@ -6232,7 +6250,7 @@ impl TanacodeApp {
                     let switched = self.settings.provider.as_deref() != Some(id.as_str());
                     self.settings.provider = Some(id);
                     self.model = model;
-                    self.persist();
+                    written = self.try_persist();
                     if switched {
                         self.refresh_models();
                     }
@@ -6251,9 +6269,9 @@ impl TanacodeApp {
                 if let Some(on) = change.notifications {
                     self.settings.notifications = on;
                 }
-                self.save_settings();
+                written = later_failure(written, self.try_save_settings());
                 if let Some(language) = change.language {
-                    self.set_language(language);
+                    written = later_failure(written, self.try_set_language(language));
                 }
                 "アプリの設定を変更しました。".to_owned()
             }
@@ -6267,7 +6285,7 @@ impl TanacodeApp {
                     return "そのエージェントが見つかりませんでした。".to_owned();
                 };
                 if let Some(connection) = connection {
-                    self.set_agent_connection(target, connection);
+                    written = self.try_set_agent_connection(target, connection);
                 }
                 if let Some(size) = context_size {
                     self.agents[target].context_size = size;
@@ -6275,15 +6293,16 @@ impl TanacodeApp {
                 if let Some(off) = builtins_off {
                     self.agents[target].builtins = crate::provider::Builtins::from_off(&off);
                 }
-                self.save_agent(target);
+                let saved = self.try_store_agent(target).map(|_| ());
+                written = later_failure(written, saved);
                 format!(
                     "@{} の設定を変更しました。次の依頼から適用されます。",
                     self.agents[target].name
                 )
             }
         };
-        if !self.last_error.is_empty() {
-            text.push_str(&format!("（{}）", self.last_error));
+        if let Err(reason) = written {
+            text.push_str(&format!("（{reason}）"));
         }
         text
     }
@@ -6722,10 +6741,11 @@ impl TanacodeApp {
     }
 
     /// 自作のスタンプを足します。足せたら真を返します。
-    fn add_stamp(&mut self, draft: &StampDraft) -> bool {
+    fn add_stamp(&mut self, draft: &StampDraft) -> Result<(), String> {
         let Some(image) = draft.image.clone() else {
-            self.notify_error(self.l.t("stamp_needs_image"));
-            return false;
+            let reason = self.l.t("stamp_needs_image");
+            self.notify_error(reason.clone());
+            return Err(reason);
         };
         let name = draft.name.trim();
         // 消すのを待っている同じ名前のスタンプは、先に本当に消してから足す。
@@ -6736,8 +6756,9 @@ impl TanacodeApp {
             self.commit_undoable(action);
         }
         if let Err(error) = stamp::check_new_name(&self.settings.stamps, name) {
-            self.notify_error(error.text(&self.l));
-            return false;
+            let reason = error.text(&self.l);
+            self.notify_error(reason.clone());
+            return Err(reason);
         }
         self.settings.stamps.push(Stamp {
             look: Look::Image(image),
@@ -6745,7 +6766,7 @@ impl TanacodeApp {
             meaning: draft.meaning.trim().to_owned(),
         });
         self.save_settings();
-        true
+        Ok(())
     }
 
     /// 自作のスタンプを消します。すぐには消さず、取り消しのトーストが消えたときに消します
@@ -6773,16 +6794,29 @@ impl TanacodeApp {
     /// 失敗を、トーストで知らせます（閉じるまで残す）。
     fn notify_error(&mut self, text: impl Into<String>) {
         let text = text.into();
-        self.last_error = text.clone();
+        #[cfg(test)]
+        {
+            self.last_error = text.clone();
+        }
         self.toasts.error(text);
     }
 
     /// 失敗を、言葉の鍵（何に失敗したか）とエラーの中身に分けて知らせます。
     fn notify_failure(&mut self, key: &str, error: impl std::fmt::Display) {
+        self.report_failure(key, error);
+    }
+
+    /// `notify_failure` と同じく知らせ、エージェントなどへの返事に入れる 1 行の文も返します。
+    fn report_failure(&mut self, key: &str, error: impl std::fmt::Display) -> String {
         let text = self.l.t(key);
         let detail = error.to_string();
-        self.last_error = format!("{text}: {detail}");
+        let line = format!("{text}: {detail}");
+        #[cfg(test)]
+        {
+            self.last_error = line.clone();
+        }
         self.toasts.error_detail(text, detail);
+        line
     }
 
     /// 失敗ではないが、知っておいてほしいことを知らせます（閉じるまで残す）。
@@ -6950,11 +6984,16 @@ impl TanacodeApp {
     }
 
     fn save_settings(&mut self) {
+        let _ = self.try_save_settings();
+    }
+
+    fn try_save_settings(&mut self) -> Result<(), String> {
         if let Some(db) = self.db.as_mut()
             && let Err(error) = db.save_settings(&self.settings)
         {
-            self.notify_failure("save_failed", error);
+            return Err(self.report_failure("save_failed", error));
         }
+        Ok(())
     }
 
     /// メンバーのアイコンを変えます（`None` で既定に戻す）。
@@ -7764,12 +7803,15 @@ impl TanacodeApp {
 
     /// テンプレを一覧に入れ（同じ ID なら置き換え）、書きます。書けたか（書けなくても、開いている間は一覧に残す）。
     fn store_template(&mut self, template: StoredTemplate) -> bool {
-        let mut written = true;
+        self.try_store_template(template).is_ok()
+    }
+
+    fn try_store_template(&mut self, template: StoredTemplate) -> Result<(), String> {
+        let mut written = Ok(());
         if let Some(db) = self.db.as_mut()
             && let Err(error) = db.save_template(&template)
         {
-            self.notify_failure("save_failed", error);
-            written = false;
+            written = Err(self.report_failure("save_failed", error));
         }
         match self.templates.iter().position(|t| t.id == template.id) {
             Some(position) => self.templates[position] = template,
@@ -7780,12 +7822,18 @@ impl TanacodeApp {
 
     /// テンプレを消します。作ったエージェントはそのまま残ります。
     fn delete_template(&mut self, id: &str) {
+        let _ = self.try_delete_template(id);
+    }
+
+    fn try_delete_template(&mut self, id: &str) -> Result<(), String> {
+        let mut written = Ok(());
         if let Some(db) = self.db.as_mut()
             && let Err(error) = db.delete_template(id)
         {
-            self.notify_failure("save_failed", error);
+            written = Err(self.report_failure("save_failed", error));
         }
         self.templates.retain(|template| template.id != id);
+        written
     }
 
     /// セッションを完了として閉じます。閉じると、属するチャンネルから抜けます（過去の投稿は残ります）。
@@ -8993,22 +9041,27 @@ impl TanacodeApp {
 
     /// `save_agent` と同じ。保存できた（か、保存しなくてよかった）なら真を返します。
     fn store_agent(&mut self, index: usize) -> bool {
+        self.try_store_agent(index).unwrap_or(false)
+    }
+
+    /// `store_agent` と同じ。書くのを後にしたときは `Ok(false)`、書き込みに失敗したときは知らせた文を返します。
+    fn try_store_agent(&mut self, index: usize) -> Result<bool, String> {
         if self.db.is_none() {
-            return true;
+            return Ok(true);
         }
         // 足した行の時刻は、DB に書く時刻とそろえる。
         self.agents[index].stamp_items();
         let agent = &self.agents[index];
         // まだ当てていない出来事がある間は、追記を待つ（先に当ててから書く。足した行と出来事の順を入れ替えない）。
         if agent.held == store::Held::Header && !agent.unapplied.is_empty() {
-            return false;
+            return Ok(false);
         }
         if agent.held == store::Held::Full
             && agent.items.is_empty()
             && !agent.archived
             && !self.is_member(&agent.key)
         {
-            return true;
+            return Ok(true);
         }
         let stored = agent.to_saved();
         // 見出しだけの会話は、足した行（保存した行の後ろに足す）が無く、見出しも変わっていなければ書かない。
@@ -9023,13 +9076,12 @@ impl TanacodeApp {
             && stored.history.is_empty()
             && agent.saved_header == header
         {
-            return true;
+            return Ok(true);
         }
         if let Some(db) = self.db.as_mut()
             && let Err(error) = db.save_agent(&stored)
         {
-            self.notify_failure("save_failed", error);
-            return false;
+            return Err(self.report_failure("save_failed", error));
         }
         // 見出しだけの会話に足した行は DB に書いたので、手元からは外す（次に読むと DB から来る）。
         if let Some(header) = header {
@@ -9041,7 +9093,7 @@ impl TanacodeApp {
             agent.saved_header = Some(header);
         }
         self.db_written();
-        true
+        Ok(true)
     }
 
     /// エージェントの会話を DB から読みます（読んであれば何もしない）。読めたら真。読めなかったら見出しだけのままにする
@@ -9218,6 +9270,10 @@ impl TanacodeApp {
     /// Remote Control でつないだセッションの ID を、エージェントごとに保存します（アプリを起こし直しても付け直す）。
     /// `None` なら消す。
     fn save_remote_session(&mut self, index: usize, id: Option<&str>) {
+        let _ = self.try_save_remote_session(index, id);
+    }
+
+    fn try_save_remote_session(&mut self, index: usize, id: Option<&str>) -> Result<(), String> {
         // エージェントの行がまだ無ければ先に書く（ID の列はエージェントの行に持つ）。
         if id.is_some() {
             self.save_agent(index);
@@ -9226,14 +9282,19 @@ impl TanacodeApp {
         if let Some(db) = self.db.as_mut()
             && let Err(error) = db.save_remote_session(&key, id)
         {
-            self.notify_failure("save_failed", error);
+            return Err(self.report_failure("save_failed", error));
         }
+        Ok(())
     }
 
     /// 保存した Remote Control のセッションの ID を消します（置き場と DB。次は新しいセッションへつなぐ）。
     fn forget_remote_session(&mut self, index: usize) {
+        let _ = self.try_forget_remote_session(index);
+    }
+
+    fn try_forget_remote_session(&mut self, index: usize) -> Result<(), String> {
         self.agents[index].live.restore_remote_session(None);
-        self.save_remote_session(index, None);
+        self.try_save_remote_session(index, None)
     }
 
     /// Remote Control のセッションが、ほかから終えられた。保存した ID を消し、Claude アプリでアーカイブされたと
@@ -26802,13 +26863,17 @@ impl TanacodeApp {
 
     /// 接続を消します（キーチェーンのキーも消す）。その接続を選んでいたエージェントは既定に戻ります。
     fn remove_connection(&mut self, id: &str) {
+        let _ = self.try_remove_connection(id);
+    }
+
+    fn try_remove_connection(&mut self, id: &str) -> Result<(), String> {
         let Some(position) = self
             .settings
             .connections
             .iter()
             .position(|profile| profile.id == id)
         else {
-            return;
+            return Ok(());
         };
         let profile = self.settings.connections.remove(position);
         provider::server_settings_changed(Some(&profile), &self.settings.connections);
@@ -26826,13 +26891,14 @@ impl TanacodeApp {
             self.model.clear();
             self.refresh_models();
         }
+        let mut written = Ok(());
         for index in 0..self.agents.len() {
             if self.agents[index]
                 .connection
                 .as_ref()
                 .is_some_and(|(connection, _)| connection == id)
             {
-                self.set_agent_connection(index, None);
+                written = later_failure(written, self.try_set_agent_connection(index, None));
             }
         }
         if self
@@ -26843,7 +26909,7 @@ impl TanacodeApp {
         {
             self.connection_form = None;
         }
-        self.persist();
+        later_failure(written, self.try_persist())
     }
 
     /// Homebrew で入れたときだけ: 終了するときに新しいバージョンを入れるか。
@@ -30852,8 +30918,12 @@ impl TanacodeApp {
     }
 
     fn set_language(&mut self, language: String) {
+        let _ = self.try_set_language(language);
+    }
+
+    fn try_set_language(&mut self, language: String) -> Result<(), String> {
         self.settings.language = language;
-        self.save_settings();
+        let written = self.try_save_settings();
         let is_ja = settings::resolve_japanese(&self.settings.language, &os_locales());
         self.l = L10n::load(is_ja);
         crate::locale::set_japanese(is_ja);
@@ -30867,6 +30937,7 @@ impl TanacodeApp {
         if let Some(menu) = self.app_menu.as_mut() {
             menu.set_texts(&texts);
         }
+        written
     }
 
     /// 前に訳して残した文と、自動で訳すかの設定を読み込みます（起動したとき）。
@@ -32142,7 +32213,7 @@ impl TanacodeApp {
         if import {
             self.pick_field(picker::Form::Stamp);
         }
-        if add && self.add_stamp(&draft) {
+        if add && self.add_stamp(&draft).is_ok() {
             let text = self.l.t("stamp_added").replace("{name}", draft.name.trim());
             self.notify_ok(text);
             draft = StampDraft::default();
@@ -32639,6 +32710,11 @@ fn one_line(text: &str) -> String {
         count += added;
     }
     preview
+}
+
+/// 続けて行った 2 つの保存の結果をまとめます。両方失敗したら、後の失敗を残します。
+fn later_failure(first: Result<(), String>, second: Result<(), String>) -> Result<(), String> {
+    second.and(first)
 }
 
 /// 設定に残した作業フォルダ（まだあるものだけ）。
@@ -48250,6 +48326,63 @@ mod tests {
     }
 
     #[test]
+    fn 設定のツールの返事には_その変更で最後に起きた保存の失敗だけを添える() {
+        use crate::config_tools::{AppChange, Change};
+        let dir = workspace();
+        let data = tempfile::tempdir().unwrap();
+        let mut app = open_store(dir.path(), data.path());
+        app.invite_new_agent(0, None, None);
+        app.save_as_template(1);
+        let template = app.templates.last().unwrap().clone();
+        let connection = ConnectionProfile {
+            id: "extra".to_owned(),
+            ..app.settings.connections[0].clone()
+        };
+        app.settings.connections.push(connection.clone());
+        app.set_agent_connection(1, Some((connection.id.clone(), "m".to_owned())));
+        let key = app.agents[1].key.clone();
+        let changes = || {
+            vec![
+                Change::UpdateTemplate(template.clone()),
+                Change::UpdateConnection(connection.clone()),
+                Change::ConfigureAgent {
+                    key: key.clone(),
+                    connection: Some(None),
+                    context_size: Some(None),
+                    builtins_off: None,
+                },
+                Change::RemoveConnection {
+                    id: connection.id.clone(),
+                },
+                Change::AppSettings(AppChange {
+                    notifications: Some(false),
+                    language: Some("en".to_owned()),
+                    ..Default::default()
+                }),
+                Change::DeleteTemplate {
+                    id: template.id.clone(),
+                },
+            ]
+        };
+        app.db.as_ref().unwrap().set_read_only_for_test(true);
+        for change in changes() {
+            app.last_error.clear();
+            let reply = app.apply_config_change(change);
+            assert!(!app.last_error.is_empty(), "{reply}");
+            assert!(
+                reply.ends_with(&format!("（{}）", app.last_error)),
+                "{reply}"
+            );
+        }
+        // 前に知らせた失敗は、書けた変更の返事に添えない。
+        app.db.as_ref().unwrap().set_read_only_for_test(false);
+        for change in changes() {
+            let reply = app.apply_config_change(change);
+            assert!(!reply.contains(&app.last_error), "{reply}");
+        }
+    }
+
+    #[test]
     fn 起動コマンドは設定の画面でだけ変わり_エージェントのツールの変更では変わらない() {
         let dir = workspace();
         let mut app = empty_app(false, dir.path());
@@ -63855,7 +63988,7 @@ mod tests {
             name: "急ぎ".to_owned(),
             meaning: String::new(),
         };
-        assert!(app.add_stamp(&draft));
+        assert!(app.add_stamp(&draft).is_ok());
         assert!(app.toasts.pending().next().is_none());
         assert_eq!(app.settings.stamps.len(), 1);
         assert_eq!(
@@ -63880,7 +64013,7 @@ mod tests {
             name: "急ぎ".to_owned(),
             meaning: "先にこれをやって".to_owned(),
         };
-        assert!(!app.add_stamp(&draft));
+        assert!(app.add_stamp(&draft).is_err());
         let source = dir.path().join("stamp.png");
         image::RgbaImage::from_pixel(30, 20, image::Rgba([9, 8, 7, 255]))
             .save(&source)
@@ -63890,9 +64023,9 @@ mod tests {
         assert!(stamp::dir_in(data.path()).join(&file).exists());
         // 同梱のスタンプと重なる名前は使えない。
         draft.name = "LGTM".to_owned();
-        assert!(!app.add_stamp(&draft));
+        assert!(app.add_stamp(&draft).is_err());
         draft.name = "急ぎ".to_owned();
-        assert!(app.add_stamp(&draft));
+        assert!(app.add_stamp(&draft).is_ok());
         assert_eq!(app.stamps().len(), stamp::BUILTIN.len() + 1);
         app.react(0, &post, "急ぎ", Member::User, true, 0.0)
             .unwrap();

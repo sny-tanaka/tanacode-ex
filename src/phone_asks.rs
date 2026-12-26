@@ -33,7 +33,7 @@ impl TanacodeApp {
     /// スレッドに出す頼み（Mac のスレッドの入力欄の上と同じ）。誰からの頼みかの名前を付ける。
     pub(super) fn phone_thread_asks(&self, here: &CardPost) -> Vec<Value> {
         let mut asks = Vec::new();
-        for agent in &self.agents {
+        for agent in &self.core.agents {
             let elicitation = agent
                 .pending_elicitation
                 .as_ref()
@@ -54,7 +54,7 @@ impl TanacodeApp {
     }
 
     fn browser_ask(&self, agent: &Agent) -> Option<Value> {
-        let ask = self.browsers.ask(&agent.key)?;
+        let ask = self.core.browsers.ask(&agent.key)?;
         Some(json!({
             "kind": "browser",
             "id": ask.id.to_string(),
@@ -71,25 +71,25 @@ impl TanacodeApp {
 
     /// 答えを渡します。もう待っていない（ほかで答えた・止めている）頼みなら `None`。
     fn take_ask_answer(&mut self, request: &AskRequest) -> Option<Value> {
-        let index = self.agent_index(&request.agent)?;
-        if self.agents[index].archived {
+        let index = self.core.agent_index(&request.agent)?;
+        if self.core.agents[index].archived {
             return None;
         }
         // 止めている間は答えを渡さない（Mac でもボタンを押せない）。
-        if self.agents[index].stopping() {
+        if self.core.agents[index].stopping() {
             return None;
         }
         match &request.deed {
             AskDeed::Browser { done, reason } => {
-                let key = &self.agents[index].key;
-                let ask = self.browsers.ask(key)?;
+                let key = &self.core.agents[index].key;
+                let ask = self.core.browsers.ask(key)?;
                 if ask.id.to_string() != request.id {
                     return None;
                 }
-                self.browsers.answer_ask(key, ask.id, *done, reason);
+                self.core.browsers.answer_ask(key, ask.id, *done, reason);
             }
             AskDeed::Elicitation(reply) => {
-                let pending = self.agents[index].pending_elicitation.as_ref()?;
+                let pending = self.core.agents[index].pending_elicitation.as_ref()?;
                 if elicitation_id(pending) != request.id {
                     return None;
                 }
@@ -97,17 +97,17 @@ impl TanacodeApp {
                     ElicitationReply::Decline => Reply::Decline,
                     ElicitationReply::Cancel => Reply::Cancel,
                     ElicitationReply::Send(values) => {
-                        match form_content(&self.l, pending, values) {
+                        match form_content(&self.core.l, pending, values) {
                             Ok(content) => Reply::Accept(content),
                             Err(refusal) => return Some(refusal),
                         }
                     }
                 };
                 let card = pending.number;
-                self.agents[index].answer_elicitation(card, reply)?;
+                self.core.agents[index].answer_elicitation(card, reply)?;
             }
             AskDeed::PermissionText => {
-                let pending = self.agents[index].pending_permission.as_ref()?;
+                let pending = self.core.agents[index].pending_permission.as_ref()?;
                 if remote_permission_id(pending) != request.id {
                     return None;
                 }
@@ -118,7 +118,7 @@ impl TanacodeApp {
                 .whole();
             }
             AskDeed::Permission { reply, whole } => {
-                let target = &mut self.agents[index];
+                let target = &mut self.core.agents[index];
                 let pending = target.pending_permission.as_ref()?;
                 if remote_permission_id(pending) != request.id {
                     return None;
@@ -130,7 +130,7 @@ impl TanacodeApp {
                 if !shown.accepts(reply, *whole) {
                     return Some(json!({
                         "state": "refused",
-                        "reason": self.l.t("remote_app_permission_unread"),
+                        "reason": self.core.l.t("remote_app_permission_unread"),
                     }));
                 }
                 let answer = phone_channels::phone_permission(&pending.detail, reply)?;
@@ -138,21 +138,21 @@ impl TanacodeApp {
                 target.answer_permission(card, answer);
             }
             AskDeed::Question(answers) => {
-                let target = &mut self.agents[index];
+                let target = &mut self.core.agents[index];
                 let pending = target.pending_question.as_ref()?;
                 if remote_question_id(pending) != request.id {
                     return None;
                 }
                 let card = pending.number;
                 match answers {
-                    None => target.dismiss_question(card, &self.l),
+                    None => target.dismiss_question(card, &self.core.l),
                     Some(answers) => {
                         let questions = &pending.request.questions;
                         let Some(answers) = phone_channels::phone_answers(questions, answers)
                         else {
                             return Some(json!({
                                 "state": "refused",
-                                "reason": self.l.t("remote_app_error_bad_request"),
+                                "reason": self.core.l.t("remote_app_error_bad_request"),
                             }));
                         };
                         target.answer_question(card, answers);

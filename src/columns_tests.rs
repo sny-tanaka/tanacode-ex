@@ -156,9 +156,9 @@ fn エディタが隠れている狭い幅では_ウォークスルーを帯で�
         seq: 1,
         shown: None,
     };
-    harness.state().walkthroughs.set(&key, walk);
+    harness.state().core.walkthroughs.set(&key, walk);
     harness.run_steps(3);
-    let answer = harness.state().walkthroughs.get(&key).unwrap().shown;
+    let answer = harness.state().core.walkthroughs.get(&key).unwrap().shown;
     assert_eq!(answer, Some((1, crate::walkthrough::Shown::Moved)));
     assert_eq!(shown(&harness), (false, true));
     let active = harness.state().editor.active_path().map(Path::to_path_buf);

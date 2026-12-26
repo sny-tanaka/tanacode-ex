@@ -63,7 +63,7 @@ impl TanacodeApp {
     }
 
     fn settings_for_phone(&mut self, now: f64) -> Value {
-        let t = |key: &str| self.l.t(key);
+        let t = |key: &str| self.core.l.t(key);
         let blank = String::new;
         let mut sections = vec![
             json!({ "id": "model", "title": t("default_connection_model"), "rows": [
@@ -215,7 +215,7 @@ impl TanacodeApp {
             .archive_retention
             .unwrap_or(Retention::Never)
             .id();
-        let title = self.l.t("archive_retention");
+        let title = self.core.l.t("archive_retention");
         let mut rows = vec![choice("archive_retention", title.clone(), chosen, options)];
         rows.extend(self.retention_lines(&preview).into_iter().map(note));
         json!({ "id": "archive", "title": title, "rows": rows })
@@ -224,14 +224,14 @@ impl TanacodeApp {
     /// 接続とモデルの行（`judge` なら判定に使うモデル、そうでなければ既定）。
     fn model_row(&self, judge: bool) -> Value {
         // 判定はエフォートを選ばず、「エージェントと同じ」も選べる。
-        let same = judge.then(|| json!({ "id": null, "label": self.l.t("judge_model_same") }));
+        let same = judge.then(|| json!({ "id": null, "label": self.core.l.t("judge_model_same") }));
         let connections: Vec<Value> = same
             .into_iter()
             .chain(self.core.settings.connections.iter().map(|profile| {
                 if judge {
                     return json!({ "id": profile.id, "label": profile.name });
                 }
-                let follow = json!({ "id": null, "label": self.l.t("effort_default") });
+                let follow = json!({ "id": null, "label": self.core.l.t("effort_default") });
                 let efforts: Vec<Value> = std::iter::once(follow)
                     .chain(
                         provider::efforts(profile.kind)
@@ -258,7 +258,7 @@ impl TanacodeApp {
                 (
                     profile.map(|profile| profile.id.clone()),
                     Some(self.core.model.clone()).filter(|model| !model.is_empty()),
-                    profile.and_then(|profile| self.default_effort(profile.kind)),
+                    profile.and_then(|profile| self.core.default_effort(profile.kind)),
                 )
             };
         json!({
@@ -273,7 +273,7 @@ impl TanacodeApp {
 
     /// 読み込めなかったプラグインの区切り。
     fn plugins_for_phone(&self) -> Value {
-        let l = &self.l;
+        let l = &self.core.l;
         let mut rows = vec![note(l.t("plugins_in_terminal"))];
         if self.plugin_panel.folders.is_empty() {
             rows.push(note(l.t("mcp_no_workspace")));
@@ -363,7 +363,7 @@ impl TanacodeApp {
                     value => Some(usize::try_from(value.as_u64()?).ok()?),
                 };
                 if window.is_some_and(|window| !(1_000..=1_000_000_000).contains(&window)) {
-                    return Some(refused(self.l.t("phone_context_window_range")));
+                    return Some(refused(self.core.l.t("phone_context_window_range")));
                 }
                 self.core.settings.context_window = window;
                 // Mac の設定の欄の字も合わせる。
@@ -406,7 +406,7 @@ impl TanacodeApp {
             if let Some(host) = crate::browser_hosts::normalize(host)
                 .filter(|host| crate::browser_hosts::is_default(host))
             {
-                let text = self.l.t("browser_hosts_already_default");
+                let text = self.core.l.t("browser_hosts_already_default");
                 return refused(text.replace("{host}", &host));
             }
             hosts.push(host.to_owned());
@@ -416,7 +416,8 @@ impl TanacodeApp {
         match self.set_browser_hosts(&hosts) {
             Ok(()) => json!({ "state": "done" }),
             Err(bad) => refused(
-                self.l
+                self.core
+                    .l
                     .t("browser_hosts_invalid")
                     .replace("{input}", &bad.join(", ")),
             ),
@@ -459,7 +460,7 @@ impl TanacodeApp {
             (_, model) => model.is_some(),
         };
         let Some(model) = model.filter(|_| known || current) else {
-            return refused(self.l.t("template_pick_model"));
+            return refused(self.core.l.t("template_pick_model"));
         };
         if judge {
             self.judge_connection_pending = None;

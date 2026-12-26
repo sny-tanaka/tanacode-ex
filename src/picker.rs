@@ -224,10 +224,10 @@ impl TanacodeApp {
         };
         if !has_window(frame) {
             self.picker.current = None;
-            self.notify_error(self.l.t("picker_failed"));
+            self.notify_error(self.core.l.t("picker_failed"));
             return;
         }
-        let options = purpose.options(&self.l);
+        let options = purpose.options(&self.core.l);
         let mut dialog = rfd::AsyncFileDialog::new().set_parent(frame);
         if let Some(title) = options.title {
             dialog = dialog.set_title(title);
@@ -252,25 +252,25 @@ impl TanacodeApp {
         match options.mode {
             Mode::Folder => {
                 let picked = dialog.pick_folder();
-                self.rt.spawn(async move {
+                self.core.rt.spawn(async move {
                     let _ = tx.send(one(picked.await));
                 });
             }
             Mode::File => {
                 let picked = dialog.pick_file();
-                self.rt.spawn(async move {
+                self.core.rt.spawn(async move {
                     let _ = tx.send(one(picked.await));
                 });
             }
             Mode::Save => {
                 let picked = dialog.save_file();
-                self.rt.spawn(async move {
+                self.core.rt.spawn(async move {
                     let _ = tx.send(one(picked.await));
                 });
             }
             Mode::Files => {
                 let picked = dialog.pick_files();
-                self.rt.spawn(async move {
+                self.core.rt.spawn(async move {
                     let files = picked.await.unwrap_or_default();
                     let _ = tx.send(files.iter().map(|file| file.path().to_path_buf()).collect());
                 });
@@ -308,16 +308,18 @@ impl TanacodeApp {
         let path = paths.swap_remove(0);
         match purpose {
             Purpose::AgentFolder { agent, run } => match self.present_agent(&agent) {
-                None => self.notify_error(self.l.t("picker_agent_gone")),
-                Some(index) if self.agents[index].busy || self.agents[index].run_id != run => {
-                    self.notify_error(self.l.t("picker_agent_started"));
+                None => self.notify_error(self.core.l.t("picker_agent_gone")),
+                Some(index)
+                    if self.core.agents[index].busy || self.core.agents[index].run_id != run =>
+                {
+                    self.notify_error(self.core.l.t("picker_agent_started"));
                 }
                 Some(index) => self.set_agent_folder(index, path),
             },
             Purpose::AddedFolder { agent } => match self.present_agent(&agent) {
-                None => self.notify_error(self.l.t("picker_agent_gone")),
-                Some(index) => match self.agents[index].workspace.clone() {
-                    None => self.notify_error(self.l.t("added_folder_no_workspace")),
+                None => self.notify_error(self.core.l.t("picker_agent_gone")),
+                Some(index) => match self.core.agents[index].workspace.clone() {
+                    None => self.notify_error(self.core.l.t("added_folder_no_workspace")),
                     Some(workspace) => {
                         let added = self.add_folder_path(index, &workspace, &path);
                         self.tell_folder_failure(added);
@@ -325,11 +327,11 @@ impl TanacodeApp {
                 },
             },
             Purpose::ChannelFolder { channel } => match self.present_channel(&channel) {
-                None => self.notify_error(self.l.t("picker_channel_gone")),
+                None => self.notify_error(self.core.l.t("picker_channel_gone")),
                 Some(index) => {
                     self.set_channel_folder(index, path);
                     // 「エージェントを追加」を開いていれば、新しいフォルダの定義を読み直す。
-                    let workspace = self.channel_workspace(&self.core.channels[index]);
+                    let workspace = self.core.channel_workspace(&self.core.channels[index]);
                     if let Some(adding) = &mut self.add_agents
                         && adding.channel == channel
                     {
@@ -354,6 +356,7 @@ impl TanacodeApp {
             Purpose::Export { opening, html, .. } => match crate::export::save(&path, &html) {
                 Ok(()) => {
                     let text = self
+                        .core
                         .l
                         .t("export_saved")
                         .replace("{path}", &path.to_string_lossy());
@@ -432,7 +435,7 @@ impl TanacodeApp {
                 .is_some_and(|index| self.core.channels[index].find_any(root).is_some()),
         };
         if !present {
-            self.notify_error(self.l.t("picker_place_gone"));
+            self.notify_error(self.core.l.t("picker_place_gone"));
             return;
         }
         let (shown, thread) = self.drafts.shown();
@@ -461,8 +464,9 @@ impl TanacodeApp {
 
     /// アーカイブしていないエージェント（ID）の、いまの位置。
     fn present_agent(&self, key: &str) -> Option<usize> {
-        self.agent_index(key)
-            .filter(|&index| !self.agents[index].archived)
+        self.core
+            .agent_index(key)
+            .filter(|&index| !self.core.agents[index].archived)
     }
 
     /// アーカイブしていないチャンネル（ID）の、いまの位置。

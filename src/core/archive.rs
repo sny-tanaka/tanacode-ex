@@ -289,19 +289,14 @@ impl Core {
 
     /// 見通しを数え直します（`decide` の結果から数える）。データベースとフォルダを読むので別のスレッドで数え、届くまでは
     /// 前の見通しを残します。
-    pub(crate) fn refresh_preview(
-        &mut self,
-        now: f64,
-        rt: &tokio::runtime::Handle,
-        agents: AgentFacts,
-    ) {
+    pub(crate) fn refresh_preview(&mut self, now: f64, agents: AgentFacts) {
         use archive_retention::preview;
         let facts = self.candidate_facts(agents);
         let current = self.archive_retention();
         match self.db.as_ref().and_then(Db::file_path) {
             Some(path) => {
                 let (tx, rx) = mpsc::channel();
-                rt.spawn_blocking(move || {
+                self.rt.spawn_blocking(move || {
                     let candidates = Db::open(&path)
                         .map(|db| build_candidates(&db, &facts))
                         .unwrap_or_default();

@@ -4,55 +4,13 @@
 //! 画像（`assets/avatars/`）をアプリに埋め込んだもので、暗い丸めた四角の地に置いて描きます。
 //! 取り込んだ画像は真ん中を正方形に切り抜き、128px の PNG にして、データ領域の `avatars/` に置きます。
 
+pub(crate) use crate::avatar_id::{Avatar, TEMPLATES};
 use crate::theme;
 use eframe::egui::{self, ColorImage, CornerRadius, Rect, TextureHandle, TextureOptions, Ui};
 use std::{collections::HashMap, path::Path};
 
-/// テンプレートの数。
-pub(crate) const TEMPLATES: usize = 10;
 /// 取り込んだ画像の大きさ（px）。
 const IMAGE_SIZE: u32 = 128;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Avatar {
-    /// 同梱のテンプレート（0〜9）。
-    Template(usize),
-    /// 取り込んだ画像（`avatars/` の中のファイル名）。
-    Image(String),
-}
-
-impl Avatar {
-    /// 保存に使う文字列（`template:3`、`image:….png`）。
-    pub(crate) fn id(&self) -> String {
-        match self {
-            Self::Template(index) => format!("template:{index}"),
-            Self::Image(file) => format!("image:{file}"),
-        }
-    }
-
-    pub(crate) fn from_id(id: &str) -> Option<Self> {
-        if let Some(index) = id.strip_prefix("template:") {
-            let index: usize = index.parse().ok()?;
-            return (index < TEMPLATES).then_some(Self::Template(index));
-        }
-        let file = id.strip_prefix("image:")?;
-        // ほかの場所を指せないよう、ファイル名だけを受け付ける。
-        let plain = !file.is_empty()
-            && file
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
-            && !file.starts_with('.');
-        plain.then(|| Self::Image(file.to_owned()))
-    }
-
-    /// 何も選んでいないときのアイコン。エージェントは ID から決め、同じエージェントはいつも同じになります。
-    pub(crate) fn default_for(key: &str) -> Self {
-        let sum = key.bytes().fold(0usize, |sum, byte| {
-            sum.wrapping_mul(31).wrapping_add(byte as usize)
-        });
-        Self::Template(sum % TEMPLATES)
-    }
-}
 
 /// テンプレートの画像（作者が用意したもので、128px の透過 PNG）。並びは保存した `template:N` の番号です。
 const IMAGES: [(&str, &[u8]); TEMPLATES] = [

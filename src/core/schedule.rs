@@ -1,6 +1,6 @@
 //! 予約のうち、作業を始めずに進められる処理。
 
-use super::Core;
+use super::{Core, Effect};
 use crate::scheduled::{By, Message, Origin, OriginOf, State};
 use std::collections::{HashMap, HashSet};
 
@@ -16,7 +16,15 @@ pub(crate) enum ScheduleChange {
 
 impl Core {
     /// 予約の一覧の控え（予約が変わったときだけ、変わった行を読み直す。変更の記録が残っていないときは全部）。
-    pub(crate) fn refresh_schedule_cache(&mut self) -> ScheduleChange {
+    /// 変わったら、画面に知らせます。
+    pub(crate) fn refresh_schedule_cache(&mut self) {
+        let change = self.read_schedule_changes();
+        if change != ScheduleChange::None {
+            self.effects.push(Effect::ScheduleChanged(change));
+        }
+    }
+
+    fn read_schedule_changes(&mut self) -> ScheduleChange {
         let Some((revision, changed)) = self.scheduled.changes_since(self.schedule_cache.0) else {
             self.schedule_cache = (self.scheduled.revision(), self.scheduled.list(None));
             return ScheduleChange::All;
@@ -156,7 +164,7 @@ impl Core {
 
     /// エージェントが新しく予約した起こしに、そのときのきっかけの投稿を覚えます（予約が変わったときだけ見る）。
     /// 控えを見るので、呼ぶ側が先に `refresh_schedule_cache` を呼びます。`running` は、エージェントのいまの作業。
-    pub(crate) fn note_wakeup_origins(&mut self, running: impl Fn(&str) -> Option<Origin>) {
+    pub(crate) fn note_wakeup_origins(&mut self) {
         let revision = self.schedule_cache.0;
         if revision == self.wakeup_revision {
             return;
@@ -199,7 +207,12 @@ impl Core {
                         .then(|| self.scheduled.origin(OriginOf::Agent, &message.agent))
                         .flatten()
                 });
-            if let Some(origin) = saved.or_else(|| running(&message.agent)) {
+            if let Some(origin) = saved.or_else(|| {
+                self.agents
+                    .iter()
+                    .find(|agent| agent.key == message.agent)
+                    .map(crate::core::Agent::work_origin)
+            }) {
                 self.scheduled
                     .set_origin(OriginOf::Message, &message.id, Some(&origin));
                 self.wakeup_origins.insert(message.id.clone(), origin);

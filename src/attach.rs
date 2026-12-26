@@ -340,7 +340,7 @@ impl TanacodeApp {
 
     fn start_copy(&self, name: &str, source: post_file::Source) -> Result<Attachment, String> {
         let ctx = self.ctx.clone();
-        let dir = self.post_images_dir.as_deref();
+        let dir = self.core.post_images_dir.as_deref();
         Copying::start(dir, name, source, move || ctx.request_repaint())
             .map(Attachment::File)
             .map_err(|error| format!("{name}: {error}"))
@@ -450,7 +450,7 @@ impl TanacodeApp {
         if items.is_empty() {
             return Some(placed);
         }
-        let Some(dir) = self.post_images_dir.clone() else {
+        let Some(dir) = self.core.post_images_dir.clone() else {
             let error = self.l.t("post_images_no_store");
             self.notify_failure("post_images_failed", error);
             return None;
@@ -484,7 +484,7 @@ impl TanacodeApp {
 
     /// 送れなかった物を、送る前の形に戻します（入力欄の添付が、また同じ写しを指す）。
     pub(super) fn take_back(&self, placed: &Placed) {
-        let Some(dir) = &self.post_images_dir else {
+        let Some(dir) = &self.core.post_images_dir else {
             return;
         };
         for (name, before) in placed.names.iter().zip(&placed.before) {
@@ -550,7 +550,7 @@ impl TanacodeApp {
     }
 
     fn reopen(&self, name: &str) -> Option<Attachment> {
-        let dir = self.post_images_dir.as_deref()?;
+        let dir = self.core.post_images_dir.as_deref()?;
         if post_file::is_file(name) {
             let renamed = post_file::rename(dir, name, post_file::DRAFT_HEAD).ok()?;
             return Copying::stored(dir, &renamed).map(Attachment::File);
@@ -835,7 +835,12 @@ impl TanacodeApp {
             note = format!("{note} · {}", crate::remote_media::length_text(seconds));
         }
         let path = match item {
-            Attached::Stored(name) => self.post_images_dir.clone().unwrap_or_default().join(name),
+            Attached::Stored(name) => self
+                .core
+                .post_images_dir
+                .clone()
+                .unwrap_or_default()
+                .join(name),
             Attached::Linked(path) => path.clone(),
         };
         crate::remote_app::FileShown {
@@ -848,7 +853,8 @@ impl TanacodeApp {
 
     /// エージェントに渡す、添えたファイルの案内（前に空行を挟む）。ファイルが無ければ空。
     pub(super) fn files_for_agent(&self, names: &[String]) -> String {
-        self.post_images_dir
+        self.core
+            .post_images_dir
             .as_deref()
             .and_then(|dir| post_file::lines_for_agent(dir, names))
             .map(|lines| {
@@ -892,7 +898,7 @@ impl TanacodeApp {
     /// 置き場のファイルの、画面に出す中身。
     pub(super) fn attached(&self, stored: &str) -> Shown {
         shown_in(
-            self.post_images_dir.as_deref(),
+            self.core.post_images_dir.as_deref(),
             &self.attached_shown,
             stored,
         )
@@ -910,6 +916,7 @@ impl TanacodeApp {
     pub(super) fn attached_path(&self, item: &Attached) -> Option<PathBuf> {
         match item {
             Attached::Stored(name) => self
+                .core
                 .post_images_dir
                 .as_deref()
                 .filter(|_| crate::post_image::valid_name(name))

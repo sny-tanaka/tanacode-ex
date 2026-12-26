@@ -240,7 +240,7 @@ fn command_ends(app: &mut TanacodeApp, work: &str) {
 }
 
 fn wake(app: &mut TanacodeApp) {
-    app.schedule_checked = 0;
+    app.core.schedule_checked = 0;
     app.schedule_tick(1.0);
     assert!(app.agents[1].busy, "起きていない");
 }
@@ -358,16 +358,16 @@ fn 作業を忘れた質問への回答は_答えたときから後の取り消�
 /// 予約 `by` の時刻を来させる。
 fn tick(app: &mut TanacodeApp, by: By) {
     let key = app.agents[1].key.clone();
-    let messages = app.scheduled.list(Some(&key));
+    let messages = app.core.scheduled.list(Some(&key));
     let at = messages.iter().find(|message| message.by == by).unwrap().at;
-    app.schedule_checked = 0;
+    app.core.schedule_checked = 0;
     app.schedule_tick_at(1.0, at);
 }
 
 #[test]
 fn 利用枠の再開は_待つ間に別の作業が動いても_止まった作業とそのスレッドを続ける() {
     let (mut app, _, _dir) = app();
-    app.settings.usage_resume = true;
+    app.core.settings.usage_resume = true;
     let root = post(&mut app, None, "@a 強制 push して");
     let origin = app.agents[1].origin_post.clone();
     let hit = crate::usage_limit::LimitHit {

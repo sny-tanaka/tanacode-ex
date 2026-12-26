@@ -54,8 +54,8 @@ impl TanacodeApp {
         let mut value = self.definition_list();
         value["state"] = json!("ready");
         value["name"] = json!(self.next_channel_name());
-        value["folder"] = json!(settings_workspace(&self.settings));
-        value["master"] = match self.templates.as_slice() {
+        value["folder"] = json!(settings_workspace(&self.core.settings));
+        value["master"] = match self.core.templates.as_slice() {
             [only] => json!(only.id),
             _ => Value::Null,
         };

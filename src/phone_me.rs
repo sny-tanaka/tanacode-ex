@@ -51,14 +51,15 @@ impl TanacodeApp {
                     done
                 }
             },
-            MeDeed::Picture { data } => match self.import_for_phone(data, self.avatars_dir.clone())
-            {
-                Ok(file) => {
-                    self.set_avatar(&Member::User, Some(Avatar::Image(file)));
-                    done
+            MeDeed::Picture { data } => {
+                match self.import_for_phone(data, self.core.avatars_dir.clone()) {
+                    Ok(file) => {
+                        self.set_avatar(&Member::User, Some(Avatar::Image(file)));
+                        done
+                    }
+                    Err(reason) => refused("icon", reason),
                 }
-                Err(reason) => refused("icon", reason),
-            },
+            }
             MeDeed::Status { status, until } => {
                 let later = until.is_none_or(|until| until > store::now_secs());
                 match UserStatus::parse(status).filter(|_| later) {
@@ -77,7 +78,12 @@ impl TanacodeApp {
                 data,
             } => self.add_stamp_from_phone(name, meaning, data),
             MeDeed::RemoveStamp { name } => {
-                if self.settings.stamps.iter().any(|stamp| stamp.name == *name)
+                if self
+                    .core
+                    .settings
+                    .stamps
+                    .iter()
+                    .any(|stamp| stamp.name == *name)
                     && !self.stamp_pending_removal(name)
                 {
                     self.remove_stamp(name);
@@ -106,14 +112,14 @@ impl TanacodeApp {
 
     fn add_stamp_from_phone(&mut self, name: &str, meaning: &str, data: &str) -> Value {
         // 名前は、画像を置く前に確かめる（使えない名前で、不要な画像を残さない）。消すのを待っているスタンプの名前は使える。
-        let kept: Vec<Stamp> = (self.settings.stamps.iter())
+        let kept: Vec<Stamp> = (self.core.settings.stamps.iter())
             .filter(|stamp| !self.stamp_pending_removal(&stamp.name))
             .cloned()
             .collect();
         if let Err(reason) = stamp::check_new_name(&kept, name) {
             return refused("name", reason.text(&self.l));
         }
-        let image = match self.import_for_phone(data, self.stamps_dir.clone()) {
+        let image = match self.import_for_phone(data, self.core.stamps_dir.clone()) {
             Ok(image) => image,
             Err(reason) => return refused("image", reason),
         };
@@ -129,7 +135,7 @@ impl TanacodeApp {
     }
 
     fn me_for_phone(&self) -> Value {
-        let status = self.presence.status();
+        let status = self.core.presence.status();
         let statuses: Vec<Value> = [UserStatus::Active, UserStatus::Busy, UserStatus::Away]
             .into_iter()
             .map(|status| {
@@ -146,7 +152,7 @@ impl TanacodeApp {
                 json!({ "id": icon.id(), "face": avatar::data_url(&icon, index, None) })
             })
             .collect();
-        let stamps: Vec<Value> = (self.settings.stamps.iter())
+        let stamps: Vec<Value> = (self.core.settings.stamps.iter())
             .filter(|stamp| !self.stamp_pending_removal(&stamp.name))
             .map(|stamp| json!({ "name": stamp.name, "meaning": stamp.meaning }))
             .collect();
@@ -154,10 +160,10 @@ impl TanacodeApp {
             "state": "ready",
             "name": self.user_name(),
             "default": settings::DEFAULT_USER_NAME,
-            "icon": self.settings.user_icon,
+            "icon": self.core.settings.user_icon,
             "icons": icons,
             "status": status.id(),
-            "until": self.presence.until(),
+            "until": self.core.presence.until(),
             "statuses": statuses,
             "stamps": stamps,
         })

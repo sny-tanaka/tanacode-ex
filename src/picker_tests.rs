@@ -266,8 +266,8 @@ fn 編集中の欄は_同じダイアログが開いている時だけ入る() {
 fn アイコンとスタンプの画像は_開いているダイアログにだけ入る() {
     let (mut app, _, dir) = app();
     let data = tempfile::tempdir().unwrap();
-    app.avatars_dir = Some(avatar::dir_in(data.path()));
-    app.stamps_dir = Some(stamp::dir_in(data.path()));
+    app.core.avatars_dir = Some(avatar::dir_in(data.path()));
+    app.core.stamps_dir = Some(stamp::dir_in(data.path()));
     let source = write_png(dir.path());
     // プロフィールのダイアログは、開いた相手のアイコンだけを変える。
     let member = Member::Agent(key(&app, 1));
@@ -299,7 +299,7 @@ fn アイコンとスタンプの画像は_開いているダイアログにだ�
 fn 添付は_別の場所を表示していても選び始めた入力欄に入る() {
     let (mut app, _, dir) = app();
     let store = tempfile::tempdir().unwrap();
-    app.post_images_dir = Some(store.path().to_path_buf());
+    app.core.post_images_dir = Some(store.path().to_path_buf());
     let file = dir.path().join("note.txt");
     std::fs::write(&file, "memo").unwrap();
     let folder = dir.path().join("docs");
@@ -381,15 +381,15 @@ fn 添付ファイルは選んだ場所に保存し_元が無ければ知らせ�
 #[test]
 fn 案内の作業フォルダは_最初のチャンネルを作る前だけ入る() {
     let (mut app, _, dir) = app();
-    let before = app.settings.workspace.clone();
+    let before = app.core.settings.workspace.clone();
     let folder = dir.path().join("picked");
     app.pick(Purpose::WelcomeFolder);
     answer(&mut app, std::slice::from_ref(&folder));
-    assert_eq!(app.settings.workspace, before);
+    assert_eq!(app.core.settings.workspace, before);
     app.channels.clear();
     app.pick(Purpose::WelcomeFolder);
     answer(&mut app, std::slice::from_ref(&folder));
-    assert_eq!(app.settings.workspace, Some(folder));
+    assert_eq!(app.core.settings.workspace, Some(folder));
 }
 
 #[test]

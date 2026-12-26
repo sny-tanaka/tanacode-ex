@@ -155,7 +155,7 @@ fn perf_bench_threads() {
         }
         if windowed {
             let path = data.path().join("tanacode.db");
-            app.db = Some(Db::open(&path).unwrap());
+            app.core.db = Some(Db::open(&path).unwrap());
             app.save_channel(0);
             app.channels[0].archive = channel::PostArchive::new(Db::open_reader(&path).unwrap());
             let chunk = crate::channel_summary::SUMMARY_CHUNK;
@@ -457,7 +457,7 @@ fn perf_bench_idle_usage() {
         server: Default::default(),
     };
     let key = crate::provider::usage_key(&profile).unwrap();
-    app.settings.connections.push(profile);
+    app.core.settings.connections.push(profile);
     let now = store::now_secs();
     crate::usage_limit::update(
         &key,
@@ -539,7 +539,7 @@ fn perf_bench_phone_lists() {
         }
         if windowed {
             let path = data.path().join("tanacode.db");
-            app.db = Some(Db::open(&path).unwrap());
+            app.core.db = Some(Db::open(&path).unwrap());
             app.window = crate::post_window::Worker::new(Some(path.clone()));
             for index in 0..channels {
                 app.save_channel(index);

@@ -33,6 +33,7 @@ mod config_tools;
 mod context_view;
 mod context_window;
 mod control_chars;
+mod core;
 mod db;
 mod delegation;
 mod delegation_facts;

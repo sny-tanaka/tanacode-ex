@@ -3,6 +3,7 @@
 //!
 //! 画面は Runtime の出来事（`UiEvent`）を受けて描くだけで、会話の進行やツールの実行は持ちません。
 
+use crate::core::{Command, Core, Effect, Failure, ScheduleChange, Stored};
 use crate::judge::{InsertedText, Task, TaskSource, TextPart, UserText};
 use crate::jump_latest::JumpToLatest;
 use crate::last_place::LastPlace;
@@ -2460,52 +2461,6 @@ fn until_next_day(now: u64) -> Option<std::time::Duration> {
     (next > now).then(|| std::time::Duration::from_secs(next - now))
 }
 
-/// 画面の時刻（egui の `input.time`。秒）を、ウィンドウが隠れている間も進める時計。
-///
-/// eframe はウィンドウが隠れている間 egui のフレームを回さないので、`input.time` は最後に表示したフレームのまま
-/// 止まります。その間は、最後のフレームを見てから過ぎた時間を足します。`input.time` も eframe が起動からの時間を
-/// 入れているので、また表示したときの時刻と連続します。
-struct ScreenClock {
-    /// 最後に見た `input.time`。
-    frame: f64,
-    /// `frame` を見た時刻。
-    since: std::time::Instant,
-    /// 最後に進めた時刻。
-    now: f64,
-}
-
-impl Default for ScreenClock {
-    fn default() -> Self {
-        Self {
-            // どの時刻とも等しくないので、最初の `advance` で必ず合わせる。
-            frame: f64::NAN,
-            since: std::time::Instant::now(),
-            now: 0.0,
-        }
-    }
-}
-
-impl ScreenClock {
-    /// 時刻を進めます。`frame` は今の `input.time`。
-    fn advance(&mut self, frame: f64) -> f64 {
-        if frame == self.frame {
-            self.now = frame + self.since.elapsed().as_secs_f64();
-        } else {
-            *self = Self {
-                frame,
-                since: std::time::Instant::now(),
-                now: frame,
-            };
-        }
-        self.now
-    }
-
-    /// 最後に進めた時刻。そのあとに表示したフレームがあれば、その時刻。
-    fn at(&self, frame: f64) -> f64 {
-        if frame == self.frame { self.now } else { frame }
-    }
-}
-
 /// 壁の時計で `left` 秒あとの時刻を待つ描き直しの間（1 秒から `WALL_CLOCK_CHECK` まで）。
 fn wall_clock_wait(left: u64) -> std::time::Duration {
     std::time::Duration::from_secs(left.clamp(1, WALL_CLOCK_CHECK))
@@ -2953,8 +2908,9 @@ pub(crate) struct TanacodeApp {
     /// モデルの一覧など、アプリ全体の出来事。
     tx: runtime::UiSender,
     rx: Receiver<UiEvent>,
+    /// 設定、データベース、予約のデータと処理。
+    core: Core,
     l: L10n,
-    settings: Settings,
     /// 接続先の設定の、コンテキストの大きさの欄。
     context_window_input: String,
     /// 設定の「1Password のアイテム（サイトごと）」に足す、サイトとリンクの欄。
@@ -2967,8 +2923,6 @@ pub(crate) struct TanacodeApp {
     http_login_input: (String, String),
     /// エージェントの頼みに「できない」と返すときの訳。
     browser_ask_reason: String,
-    /// 既定のモデル（既定の接続は `settings.provider`）。
-    model: String,
     /// Claude Code CLI の場所の入力欄と、接続（接続の ID）ごとに調べた状態（調べ終わるまでは無い）。
     /// ログインは接続の設定フォルダごとに分かれるので、接続ごとに持ちます。
     claude_path: String,
@@ -3015,7 +2969,6 @@ pub(crate) struct TanacodeApp {
     escape: composer::EscapeOwner,
     /// 操作の結果の知らせ（トースト）。取り消しできる操作は、トーストが消えるまで本当には行いません。
     toasts: Toasts<UndoAction>,
-    /// 最後に知らせた失敗。エージェントのツールに、作れなかった理由を返すのに使います。
     /// 最後に知らせた失敗（テストで確かめる）。返事に使う失敗は、`Result` で受け取る。
     #[cfg(test)]
     last_error: String,
@@ -3057,8 +3010,6 @@ pub(crate) struct TanacodeApp {
     thread_list: crate::thread_list::ThreadList,
     /// スレッドの一覧を最後に描いたときのスクロールの位置（並びが変わっても、見ていた行を同じ高さに出すため）。
     thread_scroll: Option<ThreadScroll>,
-    /// エージェントのテンプレ（チャンネルをまたぐひな形）。
-    templates: Vec<StoredTemplate>,
     /// チャンネルを作るダイアログ（書きかけ）。
     channel_draft: Option<ChannelDraft>,
     /// 開いているテンプレのプロフィールの窓。
@@ -3097,14 +3048,8 @@ pub(crate) struct TanacodeApp {
     attention: bool,
     /// 前に閉じたとき残っていたメンションを、まだ始めていない（起動して最初の一回で始めます）。
     resume_inbox: bool,
-    /// ウィンドウが前に出ているか（出ていなければ、人へのメンションを OS の通知でも知らせます）。
-    window_focused: bool,
-    /// 画面の時刻。ウィンドウが隠れている間も進める。
-    clock: ScreenClock,
     /// スマホの接続中とエージェントの作業中に、App Nap を防ぐ。
     awake: crate::app_nap::Awake,
-    /// チャンネルとスレッドの投稿の一覧が、前の描画で一番下まで出ていたか（既読を進めてよいか）。
-    read_bottom: ReadBottom,
     /// 受信箱の見せ方（「未読だけ」か「すべて」。保存しない）。
     inbox_filter: crate::inbox::Filter,
     /// 受信箱から押した投稿の ID。次にその投稿を描いたとき、そこまで送って見える所に出す（1 度だけ）。
@@ -3220,8 +3165,6 @@ pub(crate) struct TanacodeApp {
     prune_gate: Arc<std::sync::Mutex<Option<PruneGate>>>,
     /// 設定の画面に出す、消すものの見通しと、数えた時刻（画面の時計）。`None` なら次に描くときに数え直す。
     prune_preview: PreviewCache,
-    /// データ領域（消したチャンネルの画像とアバターのファイルを消すのに使う）。無ければファイルは消さない。
-    data_dir: Option<PathBuf>,
     /// 閉じる要求を受けたとき、裏の片付けを待っている締め切り（画面の時刻・秒）。終わるか締め切りが来たら閉じる。
     /// 待つ間は「worktree を片付けています」と知らせる（何も出ずに止まって見えないように）。
     quit_after_cleanup: Option<f64>,
@@ -3247,12 +3190,6 @@ pub(crate) struct TanacodeApp {
     renaming: Option<(usize, String)>,
     /// 名前を変更する欄に、次に描くときフォーカスを移すか。
     focus_renaming: bool,
-    /// セッションとチャンネルの置き場（SQLite）。`None` なら保存しません（テストなど）。
-    db: Option<Db>,
-    /// エージェントのメモ（データベースと同じファイルを別の接続で開いたもの）。
-    memo: MemoStore,
-    /// ワークフローの実行の置き場。
-    workflows: crate::workflow::WorkflowStore,
     memo_view: MemoView,
     overview_view: OverviewView,
     /// アプリが開いたターミナル。エージェントも利用者も同じものを使います。
@@ -3357,42 +3294,18 @@ pub(crate) struct TanacodeApp {
     git_marks: crate::git_marks::GitMarks,
     /// エージェントごとのウォークスルー。
     walkthroughs: crate::walkthrough::Walkthroughs,
-    /// 予約したメッセージ（人のものと、エージェントが自分に入れたもの）。
-    scheduled: crate::scheduled::Scheduled,
     /// 投稿のカードに書きかけの答え（投稿の ID ごと）。投稿を描く間に書き換えるので `RefCell` にします。
     card_forms: std::cell::RefCell<HashMap<String, CardForm>>,
     /// 前の版のプランモードの、答えを待っていた計画のカードを閉じたエージェント（保存用 ID）。次の依頼に 1 回だけ、
     /// プランモードが無くなったことを添えます（`with_plan_mode_note`）。
     plan_mode_notes: HashSet<String>,
-    /// エージェントごとの離席モード。
-    /// 人のステータス（アクティブ・取り込み中・離席）。エージェントのループと共有します。
-    presence: crate::status::Presence,
-    /// 前に見たステータス。変わったら、報告を頼むかを決めます。
-    last_status: UserStatus,
-    /// 予約を最後に見回った時刻（秒）。
-    schedule_checked: u64,
-    /// エージェントが自分で予約した起こしの、予約したときのきっかけの投稿（予約の ID ごと）。
-    /// 起きた作業のカードを、そのスレッドに出すのに使います。保存はしません。
-    wakeup_origins: HashMap<String, crate::scheduled::Origin>,
     /// 作業ごとの、元になった人の依頼の記録。
     works: crate::work_words::Works,
-    /// 予約で起こす依頼を始められず、わけを会話に出した、エージェント（キー）とわけ（文言の鍵）の組。わけごとに 1 回
-    /// 出し、始められたらそのエージェントの組を外します（`note_start_refused`）。
-    schedule_refused: HashSet<(String, &'static str)>,
-    /// 利用枠からの再開の予約（ID）の、並べる元の時刻と止まった順（`arrange_usage_resumes`）。保存しません。
-    usage_resume_bases: HashMap<String, (u64, u64)>,
-    usage_resume_seq: u64,
-    /// `wakeup_origins` を最後に合わせた予約の版。
-    wakeup_revision: u64,
     /// 予約の「日時を指定」の欄。
     schedule_custom: String,
-    /// 画面に出す予約（置き場の書き換えの回数と、全員の分）。毎フレーム読まないよう取っておきます。
-    schedule_cache: (u64, Vec<crate::scheduled::Message>),
     /// 入力欄の上の予約の行に出す、裏のコマンドの知らせの文（予約の ID ごとの 1 行目と全文）。知らせは JSON で持つので、
     /// 毎フレーム読み解かないよう、その予約が変わるまで取っておきます。
     schedule_texts: HashMap<String, (String, String)>,
-    /// 画面に出す予約した投稿（置き場の書き換えの回数と、全チャンネルの分）。
-    schedule_post_cache: (u64, Vec<crate::scheduled::ScheduledPost>),
     /// ウォークスルーの画面の状態。
     walk_view: crate::walkthrough_view::WalkView,
     /// エージェントごとの、次の指示に添えるレビューコメント。
@@ -3411,13 +3324,8 @@ pub(crate) struct TanacodeApp {
     picked: picked::Picked,
     /// ターミナルのタブで選んでいるターミナル。
     terminal_active: Option<String>,
-    /// 取り込んだアイコンの画像の置き場と、読み込んだ画像。
-    avatars_dir: Option<PathBuf>,
+    /// 読み込んだアイコンの画像。
     avatar_textures: avatar::Textures,
-    /// 自作のスタンプの画像を置く場所と、その貼り付け。
-    stamps_dir: Option<PathBuf>,
-    /// 投稿に添えた画像の置き場（`post_images/`）と、その絵。
-    post_images_dir: Option<PathBuf>,
     /// 投稿の画像を描く大きさに縮めて裏で読んだ絵（ファイルの名前ごと。`PostImages`）。
     post_image_files: std::cell::RefCell<conversation::PostImages>,
     /// 拡大の窓で見ている画像の、元の大きさの絵（ファイルの名前と、裏で読む絵。窓を閉じたら捨てる）。
@@ -3631,7 +3539,7 @@ impl TanacodeApp {
         data_dir: Option<PathBuf>,
     ) -> Self {
         let mut app = Self::build(ctx, settings, is_ja, data_dir);
-        if app.channels.is_empty() && !app.settings.connections.is_empty() {
+        if app.channels.is_empty() && !app.core.settings.connections.is_empty() {
             app.create_channel();
         }
         app
@@ -3853,6 +3761,27 @@ impl TanacodeApp {
             .and_then(|db| db.load_templates().ok())
             .unwrap_or_default();
         let next_agent_id = agents.len() as u64 + 1;
+        let context_window_input = settings
+            .context_window
+            .map(|window| window.to_string())
+            .unwrap_or_default();
+        let claude_path = settings.claude_path.clone();
+        let profile_step = user_profile::ProfileStep::new(&settings.user_name);
+        let window = crate::post_window::Worker::new(
+            data_dir
+                .as_deref()
+                .filter(|_| db.is_some())
+                .map(db::path_in),
+        );
+        let core = Core::new(Stored {
+            db,
+            data_dir: data_dir.clone(),
+            settings,
+            templates,
+            memo,
+            workflows,
+            scheduled,
+        });
         let mut app = Self {
             rt,
             _wake_installed: wake_installed,
@@ -3861,6 +3790,7 @@ impl TanacodeApp {
             row_heights_epoch: 0,
             tx,
             rx,
+            core,
             toasts: {
                 let mut toasts = Toasts::default();
                 if let Some(problem) = status {
@@ -3871,8 +3801,7 @@ impl TanacodeApp {
             #[cfg(test)]
             last_error: String::new(),
             l,
-            model: settings.model.clone().unwrap_or_default(),
-            claude_path: settings.claude_path.clone(),
+            claude_path,
             cli_status: HashMap::new(),
             claude_version: Default::default(),
             claude_settings: Default::default(),
@@ -3913,7 +3842,6 @@ impl TanacodeApp {
             thread_list: Default::default(),
             thread_scroll: None,
             thread_input: String::new(),
-            templates,
             channel_draft: None,
             agent_profile: None,
             agent_edit: None,
@@ -3925,17 +3853,14 @@ impl TanacodeApp {
             import_generation: 0,
             import_events: mpsc::channel(),
             profile: None,
-            profile_step: user_profile::ProfileStep::new(&settings.user_name),
+            profile_step,
             welcome_height: 0.0,
             settings_profile: None,
             remote_user_icon: Default::default(),
             notices: Vec::new(),
             attention: false,
             resume_inbox: true,
-            window_focused: true,
-            clock: ScreenClock::default(),
             awake: Default::default(),
-            read_bottom: ReadBottom::default(),
             inbox_filter: crate::inbox::Filter::default(),
             scroll_to_post: None,
             scroll_to_root: false,
@@ -3965,12 +3890,7 @@ impl TanacodeApp {
             deleting: HashSet::new(),
             deleted_channels: HashSet::new(),
             archive_deletes: mpsc::channel(),
-            window: crate::post_window::Worker::new(
-                data_dir
-                    .as_deref()
-                    .filter(|_| db.is_some())
-                    .map(db::path_in),
-            ),
+            window,
             window_wants: Vec::new(),
             pending_thread_line: None,
             inbox_read_failed: false,
@@ -3997,7 +3917,6 @@ impl TanacodeApp {
             delete_jobs: None,
             prune_gate: Arc::default(),
             prune_preview: PreviewCache::default(),
-            data_dir: data_dir.clone(),
             quit_after_cleanup: None,
             quit_after_cleanup_sent: false,
             system_stats: None,
@@ -4012,9 +3931,6 @@ impl TanacodeApp {
             ctx: ctx.clone(),
             renaming: None,
             focus_renaming: false,
-            db,
-            memo,
-            workflows,
             memo_view: MemoView::default(),
             overview_view: OverviewView::default(),
             terminals: terminals.clone(),
@@ -4083,27 +3999,13 @@ impl TanacodeApp {
             pastes: draft_pastes,
             quotes: draft_quotes,
             walkthroughs: Default::default(),
-            scheduled,
-            presence: Default::default(),
-            last_status: UserStatus::Active,
-            schedule_checked: 0,
             card_forms: Default::default(),
             plan_mode_notes: HashSet::new(),
-            wakeup_origins: HashMap::new(),
             works: Default::default(),
-            schedule_refused: HashSet::new(),
-            usage_resume_bases: HashMap::new(),
-            usage_resume_seq: 0,
-            wakeup_revision: u64::MAX,
             schedule_custom: String::new(),
-            schedule_post_cache: (u64::MAX, Vec::new()),
-            schedule_cache: (u64::MAX, Vec::new()),
             schedule_texts: HashMap::new(),
             walk_view: Default::default(),
-            avatars_dir: data_dir.as_deref().map(avatar::dir_in),
             avatar_textures: avatar::Textures::default(),
-            stamps_dir: data_dir.as_deref().map(stamp::dir_in),
-            post_images_dir: data_dir.as_deref().map(crate::post_image::dir_in),
             post_image_files: Default::default(),
             attached_shown: Default::default(),
             attached_saves: mpsc::channel(),
@@ -4163,17 +4065,13 @@ impl TanacodeApp {
             editor: Editor::default(),
             logo: HashMap::new(),
             logo_text: HashMap::new(),
-            context_window_input: settings
-                .context_window
-                .map(|window| window.to_string())
-                .unwrap_or_default(),
+            context_window_input,
             credential_site_input: String::new(),
             credential_link_input: String::new(),
             browser_host_input: String::new(),
             browser_host_error: None,
             http_login_input: (String::new(), String::new()),
             browser_ask_reason: String::new(),
-            settings,
         };
         app.notify_lost("attach_lost_on_quit", &lost_attachments);
         // 名前の無いセッションと、同じチャンネルの中で名前が重なるセッションに名前を振る。
@@ -4204,7 +4102,7 @@ impl TanacodeApp {
                 let workspace = channel
                     .workspace
                     .clone()
-                    .or_else(|| settings_workspace(&app.settings));
+                    .or_else(|| settings_workspace(&app.core.settings));
                 let master = app.add_agent(workspace, &id);
                 let key = app.agents[master].key.clone();
                 let channel = &mut app.channels[index];
@@ -4218,8 +4116,8 @@ impl TanacodeApp {
             app.close_past_plans(index);
         }
         app.pin_channel_folders();
-        app.remote_form.url = app.settings.remote_url.clone();
-        app.remote_form.port = app.settings.remote_port.to_string();
+        app.remote_form.url = app.core.settings.remote_url.clone();
+        app.remote_form.port = app.core.settings.remote_port.to_string();
         app.apply_remote();
         app.load_translations();
         if !app.channels.is_empty() {
@@ -4273,29 +4171,12 @@ impl TanacodeApp {
 
     /// `persist` と同じ。失敗は知らせたうえで、その文を返します（`try_` で始まる保存の関数はどれも同じ）。
     fn try_persist(&mut self) -> Result<(), String> {
-        self.settings.model = Some(self.model.clone()).filter(|model| !model.is_empty());
+        self.core.settings.model = Some(self.core.model.clone()).filter(|model| !model.is_empty());
         // 初めての案内の間は、まだエージェントがいない。
         if let Some(agent) = self.agents.get(self.current()) {
-            self.settings.workspace = agent.workspace.clone();
+            self.core.settings.workspace = agent.workspace.clone();
         }
         self.try_save_settings()
-    }
-
-    /// 登録した接続。
-    fn connection_profile(&self, id: &str) -> Option<&ConnectionProfile> {
-        self.settings
-            .connections
-            .iter()
-            .find(|profile| profile.id == id)
-    }
-
-    /// 既定の接続。選んでいる接続が無くなっていれば、登録した最初の接続。
-    fn default_connection(&self) -> Option<&ConnectionProfile> {
-        self.settings
-            .provider
-            .as_deref()
-            .and_then(|id| self.connection_profile(id))
-            .or_else(|| self.settings.connections.first())
     }
 
     /// エージェントが使う接続とモデル。選んでいなければ（選んだ接続が消えていても）既定。
@@ -4305,12 +4186,13 @@ impl TanacodeApp {
             .agents
             .get(index)
             .and_then(|agent| agent.connection.as_ref())
-            && let Some(profile) = self.connection_profile(id)
+            && let Some(profile) = self.core.connection_profile(id)
         {
             return Some((profile.clone(), model.clone()));
         }
-        self.default_connection()
-            .map(|profile| (profile.clone(), self.model.trim().to_owned()))
+        self.core
+            .default_connection()
+            .map(|profile| (profile.clone(), self.core.model.trim().to_owned()))
     }
 
     /// エージェントの接続とモデルを決めます（`None` なら既定に戻す）。接続が替わったら、
@@ -4358,7 +4240,11 @@ impl TanacodeApp {
 
     /// 既定の接続のモデルの一覧を読み直します。
     fn refresh_models(&mut self) {
-        if let Some(id) = self.default_connection().map(|profile| profile.id.clone()) {
+        if let Some(id) = self
+            .core
+            .default_connection()
+            .map(|profile| profile.id.clone())
+        {
             self.refresh_models_for(id.as_str());
         }
     }
@@ -4407,6 +4293,7 @@ impl TanacodeApp {
     /// 前の版は届くまで残すので、確かめている間も印は消えません。
     fn recheck_claude_version(&mut self, now: f64) {
         let has_claude = self
+            .core
             .settings
             .connections
             .iter()
@@ -4436,7 +4323,7 @@ impl TanacodeApp {
     }
 
     fn load_models(&mut self, id: &str, start_server: bool) {
-        let Some(profile) = self.connection_profile(id).cloned() else {
+        let Some(profile) = self.core.connection_profile(id).cloned() else {
             return;
         };
         let connection = Connection::of(&profile, None);
@@ -4592,7 +4479,7 @@ impl TanacodeApp {
     fn save_outside_files(&mut self, index: usize) {
         let write = |app: &mut Self| -> Option<rusqlite::Result<bool>> {
             let agent = &app.agents[index];
-            let db = app.db.as_mut()?;
+            let db = app.core.db.as_mut()?;
             Some(db.save_outside_files(&agent.key, &agent.outside_files))
         };
         // まだ行の無いエージェント（保存する前）なら、先にエージェントを保存してから書く（黙って捨てない）。
@@ -4670,7 +4557,7 @@ impl TanacodeApp {
 
     fn save_claude_path(&mut self) {
         self.claude_path = self.claude_path.trim().to_owned();
-        self.settings.claude_path = self.claude_path.clone();
+        self.core.settings.claude_path = self.claude_path.clone();
         self.persist();
         self.refresh_models();
     }
@@ -4691,14 +4578,18 @@ impl TanacodeApp {
 
     /// 自分（人）の名前。
     fn user_name(&self) -> &str {
-        &self.settings.user_name
+        &self.core.settings.user_name
     }
 
     /// メンバーのアイコンと、画像が読めないときに代わりに使うテンプレート。
     fn avatar_of(&self, member: &Member) -> (Avatar, usize) {
         let (chosen, key) = match member {
             Member::User => (
-                self.settings.user_icon.as_deref().and_then(Avatar::from_id),
+                self.core
+                    .settings
+                    .user_icon
+                    .as_deref()
+                    .and_then(Avatar::from_id),
                 "user",
             ),
             // 画面に読み込んでいないアーカイブしたエージェントと、消したエージェント（名簿）の顔も出す。
@@ -4730,7 +4621,7 @@ impl TanacodeApp {
             (&avatar, avatar::Shape::of(member)),
             fallback,
             &self.avatar_textures,
-            self.avatars_dir.as_deref(),
+            self.core.avatars_dir.as_deref(),
         );
     }
 
@@ -4745,7 +4636,7 @@ impl TanacodeApp {
     /// 同梱と自作を合わせたスタンプ。
     /// 選べるスタンプ（同梱と自作）。消すのを待っている自作のスタンプは隠します。
     fn stamps(&self) -> Vec<Stamp> {
-        stamp::all(&self.settings.stamps)
+        stamp::all(&self.core.settings.stamps)
             .into_iter()
             .filter(|stamp| !self.stamp_pending_removal(&stamp.name))
             .collect()
@@ -4766,7 +4657,7 @@ impl TanacodeApp {
             rect,
             stamp,
             &self.stamp_textures,
-            self.stamps_dir.as_deref(),
+            self.core.stamps_dir.as_deref(),
         );
     }
 
@@ -4781,7 +4672,7 @@ impl TanacodeApp {
         on: bool,
         now: f64,
     ) -> Result<bool, String> {
-        let Some(stamp) = stamp::find(&self.settings.stamps, name) else {
+        let Some(stamp) = stamp::find(&self.core.settings.stamps, name) else {
             let names: Vec<String> = self
                 .agent_stamps()
                 .into_iter()
@@ -4878,7 +4769,7 @@ impl TanacodeApp {
             let mut placed = Vec::new();
             for image in &unsaved {
                 let (name, written) =
-                    crate::post_file::keep_image(self.post_images_dir.as_deref(), image);
+                    crate::post_file::keep_image(self.core.post_images_dir.as_deref(), image);
                 match written {
                     Ok(()) => placed.push(name.clone()),
                     Err(error) => self.notify_failure("save_failed", error),
@@ -4896,7 +4787,7 @@ impl TanacodeApp {
         let value = crate::handover::undelivered_to_value(&items);
         agent.undelivered = items;
         let key = agent.key.clone();
-        if let Some(db) = self.db.as_mut()
+        if let Some(db) = self.core.db.as_mut()
             && let Err(error) = db.save_undelivered(&key, &value)
         {
             self.notify_failure("save_failed", error);
@@ -4948,7 +4839,7 @@ impl TanacodeApp {
             held.updated_at = store::now_secs();
             self.save_channel(channel);
         }
-        let Some(db) = self.db.as_mut().filter(|_| !far.is_empty()) else {
+        let Some(db) = self.core.db.as_mut().filter(|_| !far.is_empty()) else {
             return Ok(());
         };
         // 窓より前の分は、まとめて読み、1 つのトランザクションで書く。
@@ -5026,7 +4917,7 @@ impl TanacodeApp {
             return true;
         }
         let channel = self.channels[index].id.clone();
-        if let Some(db) = self.db.as_mut()
+        if let Some(db) = self.core.db.as_mut()
             && let Err(error) = db.save_thread_name(&channel, root, name.as_deref())
         {
             self.notify_failure("save_failed", error);
@@ -5207,7 +5098,7 @@ impl TanacodeApp {
     /// （窓を縮めていれば、窓より前は DB から合わせる。`PostSource::Held`）。
     fn post_sources(&self, unwritten: HashSet<usize>) -> PostSources {
         PostSources {
-            saved: self.db.is_some(),
+            saved: self.core.db.is_some(),
             unwritten,
         }
     }
@@ -5220,7 +5111,7 @@ impl TanacodeApp {
         thread: &str,
     ) -> rusqlite::Result<Option<(String, Vec<Post>)>> {
         let channel = &self.channels[target];
-        match (source, self.db.as_ref()) {
+        match (source, self.core.db.as_ref()) {
             (PostSource::Saved, Some(db)) => {
                 let Some(root) = db.post_root(&channel.id, thread)? else {
                     return Ok(None);
@@ -5246,7 +5137,7 @@ impl TanacodeApp {
         limit: usize,
     ) -> rusqlite::Result<Option<db::TopLevelPage>> {
         let channel = &self.channels[target];
-        match (source, self.db.as_ref()) {
+        match (source, self.core.db.as_ref()) {
             (PostSource::Saved, Some(db)) => {
                 let root = match before {
                     Some(before) => match db.post_root(&channel.id, before)? {
@@ -5276,7 +5167,7 @@ impl TanacodeApp {
                         Some(at) => at + 1,
                         // 根が窓より前: 窓より前は DB から読む（縮める前に書いた物なので古くない）。
                         None => {
-                            let Some(db) = self.db.as_ref() else {
+                            let Some(db) = self.core.db.as_ref() else {
                                 return Ok(Some(db::TopLevelPage {
                                     posts: Vec::new(),
                                     more: false,
@@ -5308,7 +5199,7 @@ impl TanacodeApp {
                 if !more
                     && posts.len() < limit
                     && channel.posts.first() > 0
-                    && let (Some(db), Some(oldest)) = (self.db.as_ref(), roots.last())
+                    && let (Some(db), Some(oldest)) = (self.core.db.as_ref(), roots.last())
                 {
                     let page =
                         db.top_level_page(&channel.id, Some(&oldest.id), limit - posts.len())?;
@@ -5333,7 +5224,7 @@ impl TanacodeApp {
         limit: usize,
     ) -> rusqlite::Result<Vec<(Post, bool)>> {
         let channel = &self.channels[target];
-        if let (PostSource::Saved, Some(db)) = (source, self.db.as_ref()) {
+        if let (PostSource::Saved, Some(db)) = (source, self.core.db.as_ref()) {
             return db.mentions_of(&channel.id, agent, limit);
         }
         let me = Member::Agent(agent.to_owned());
@@ -5358,7 +5249,7 @@ impl TanacodeApp {
             .collect();
         // 窓より前の分は DB から読む（縮める前に書いた物なので古くない）。窓の中に本人の答えがあれば、答えたとする。
         if channel.posts.first() > 0
-            && let Some(db) = self.db.as_ref()
+            && let Some(db) = self.core.db.as_ref()
         {
             let answered_in_window = |post: &Post| {
                 let root = post.parent.as_deref().unwrap_or(&post.id);
@@ -5592,7 +5483,7 @@ impl TanacodeApp {
                     .iter()
                     .partition(|&&c| sources.of(c) == PostSource::Saved);
                 let ids: Vec<String> = saved.iter().map(|&c| self.channels[c].id.clone()).collect();
-                let mut hits: Vec<(String, Post)> = match self.db.as_ref() {
+                let mut hits: Vec<(String, Post)> = match self.core.db.as_ref() {
                     Some(db) if !ids.is_empty() => match db.search(query, &ids, None, *limit) {
                         Ok(hits) => hits
                             .into_iter()
@@ -5631,7 +5522,7 @@ impl TanacodeApp {
                     .copied()
                     .filter(|&c| self.channels[c].posts.first() > 0)
                     .collect();
-                if let (Some(db), false) = (self.db.as_ref(), far.is_empty()) {
+                if let (Some(db), false) = (self.core.db.as_ref(), far.is_empty()) {
                     let ids: Vec<String> =
                         far.iter().map(|&c| self.channels[c].id.clone()).collect();
                     match db.search(query, &ids, None, *limit) {
@@ -5727,7 +5618,7 @@ impl TanacodeApp {
             .find(|master| master.key == channel.master && !master.archived)
             .map(|master| master.desk.clone())
             .unwrap_or_default();
-        let purpose = crate::channel_memo::cards(&self.memo, &channel.id, false)
+        let purpose = crate::channel_memo::cards(&self.core.memo, &channel.id, false)
             .ok()
             .map(|cards| {
                 cards
@@ -6007,6 +5898,7 @@ impl TanacodeApp {
             channel.name
         );
         let templates: String = self
+            .core
             .templates
             .iter()
             .map(|template| {
@@ -6110,6 +6002,7 @@ impl TanacodeApp {
             })
             .collect();
         let states = self
+            .core
             .settings
             .connections
             .iter()
@@ -6131,9 +6024,9 @@ impl TanacodeApp {
             .map(persona::load)
             .unwrap_or_default();
         Snapshot {
-            settings: &self.settings,
-            default_model: self.model.trim(),
-            templates: &self.templates,
+            settings: &self.core.settings,
+            default_model: self.core.model.trim(),
+            templates: &self.core.templates,
             members,
             states,
             personas,
@@ -6169,6 +6062,7 @@ impl TanacodeApp {
             }
             Change::DeleteTemplate { id } => {
                 let name = self
+                    .core
                     .template(&id)
                     .map(|template| template.name.clone())
                     .unwrap_or_default();
@@ -6188,9 +6082,10 @@ impl TanacodeApp {
                 let id = profile.id.clone();
                 let name = profile.name.clone();
                 let kind = profile.kind;
-                self.settings.connections.push(profile.clone());
-                if self.default_connection().is_none() || self.settings.provider.is_none() {
-                    self.settings.provider = Some(id.clone());
+                self.core.settings.connections.push(profile.clone());
+                if self.core.default_connection().is_none() || self.core.settings.provider.is_none()
+                {
+                    self.core.settings.provider = Some(id.clone());
                 }
                 written = self.try_save_settings();
                 self.refresh_models_for(&id);
@@ -6226,7 +6121,7 @@ impl TanacodeApp {
             Change::UpdateConnection(mut profile) => {
                 let id = profile.id.clone();
                 let name = profile.name.clone();
-                if let Some(existing) = self.connection_profile(&id) {
+                if let Some(existing) = self.core.connection_profile(&id) {
                     // 起動コマンドは人が設定の画面でだけ変える（頼みを確かめている間に人が変えた物も、戻さない）。
                     profile.server = existing.server.clone();
                     self.put_connection(profile);
@@ -6237,6 +6132,7 @@ impl TanacodeApp {
             }
             Change::RemoveConnection { id } => {
                 let name = self
+                    .core
                     .connection_profile(&id)
                     .map(|profile| profile.name.clone())
                     .unwrap_or_default();
@@ -6247,27 +6143,27 @@ impl TanacodeApp {
             }
             Change::AppSettings(change) => {
                 if let Some((id, model)) = change.default {
-                    let switched = self.settings.provider.as_deref() != Some(id.as_str());
-                    self.settings.provider = Some(id);
-                    self.model = model;
+                    let switched = self.core.settings.provider.as_deref() != Some(id.as_str());
+                    self.core.settings.provider = Some(id);
+                    self.core.model = model;
                     written = self.try_persist();
                     if switched {
                         self.refresh_models();
                     }
                 }
                 if let Some(effort) = change.effort {
-                    self.settings.effort = effort;
+                    self.core.settings.effort = effort;
                 }
                 if let Some(percent) = change.auto_compact {
-                    self.settings.auto_compact = percent;
+                    self.core.settings.auto_compact = percent;
                 }
                 if let Some(window) = change.context_window {
-                    self.settings.context_window = window;
+                    self.core.settings.context_window = window;
                     self.context_window_input =
                         window.map(|size| size.to_string()).unwrap_or_default();
                 }
                 if let Some(on) = change.notifications {
-                    self.settings.notifications = on;
+                    self.core.settings.notifications = on;
                 }
                 written = later_failure(written, self.try_save_settings());
                 if let Some(language) = change.language {
@@ -6322,13 +6218,14 @@ impl TanacodeApp {
                 template: Some(wanted),
             } => {
                 let Some(template) = self
+                    .core
                     .templates
                     .iter()
                     .find(|template| template.name == *wanted)
                     .map(|template| template.id.clone())
                 else {
                     let names: Vec<String> =
-                        self.templates.iter().map(|t| t.name.clone()).collect();
+                        self.core.templates.iter().map(|t| t.name.clone()).collect();
                     let names = if names.is_empty() {
                         "なし".to_owned()
                     } else {
@@ -6740,7 +6637,7 @@ impl TanacodeApp {
         )))
     }
 
-    /// 自作のスタンプを足します。足せたら真を返します。
+    /// 自作のスタンプを追加します。追加できなければ、理由を知らせたうえで同じ文を返します。
     fn add_stamp(&mut self, draft: &StampDraft) -> Result<(), String> {
         let Some(image) = draft.image.clone() else {
             let reason = self.l.t("stamp_needs_image");
@@ -6755,12 +6652,12 @@ impl TanacodeApp {
         for action in waiting {
             self.commit_undoable(action);
         }
-        if let Err(error) = stamp::check_new_name(&self.settings.stamps, name) {
+        if let Err(error) = stamp::check_new_name(&self.core.settings.stamps, name) {
             let reason = error.text(&self.l);
             self.notify_error(reason.clone());
             return Err(reason);
         }
-        self.settings.stamps.push(Stamp {
+        self.core.settings.stamps.push(Stamp {
             look: Look::Image(image),
             name: name.to_owned(),
             meaning: draft.meaning.trim().to_owned(),
@@ -6779,9 +6676,9 @@ impl TanacodeApp {
 
     /// 自作のスタンプを本当に消します。すでに付いているものは、名前の頭の字で描かれます。
     fn remove_stamp_now(&mut self, name: &str) {
-        let before = self.settings.stamps.len();
-        self.settings.stamps.retain(|stamp| stamp.name != name);
-        if self.settings.stamps.len() != before {
+        let before = self.core.settings.stamps.len();
+        self.core.settings.stamps.retain(|stamp| stamp.name != name);
+        if self.core.settings.stamps.len() != before {
             self.save_settings();
         }
     }
@@ -6810,13 +6707,29 @@ impl TanacodeApp {
     fn report_failure(&mut self, key: &str, error: impl std::fmt::Display) -> String {
         let text = self.l.t(key);
         let detail = error.to_string();
-        let line = format!("{text}: {detail}");
+        let line = failure_line(&text, &detail);
         #[cfg(test)]
         {
             self.last_error = line.clone();
         }
         self.toasts.error_detail(text, detail);
         line
+    }
+
+    /// コアに操作を頼み、結果を `settle` します。
+    fn command(&mut self, command: Command) -> Result<(), String> {
+        let result = self.core.run(command);
+        self.settle(result)
+    }
+
+    /// コアの処理が画面に頼んだことを行い、失敗は返事に入れる 1 行の文にします。
+    fn settle(&mut self, result: Result<(), Failure>) -> Result<(), String> {
+        for effect in self.core.take_effects() {
+            match effect {
+                Effect::Failure(Failure { key, detail }) => self.notify_failure(key, detail),
+            }
+        }
+        result.map_err(|failure| failure_line(&self.l.t(failure.key), &failure.detail))
     }
 
     /// 失敗ではないが、知っておいてほしいことを知らせます（閉じるまで残す）。
@@ -6905,12 +6818,13 @@ impl TanacodeApp {
             // 消すまでの間は隠していただけなので、トーストが無くなれば元どおりに出る。
             UndoAction::RemoveStamp(_) => {}
             UndoAction::RemovedCard(card) => {
-                if let Err(error) = self.memo.set_card_removed(card, false) {
+                if let Err(error) = self.core.memo.set_card_removed(card, false) {
                     self.notify_failure("save_failed", error);
                 }
             }
             UndoAction::RemovedChannelCard(card) => {
-                if let Err(error) = channel_memo::set_removed_by_user(&self.memo, card, false) {
+                if let Err(error) = channel_memo::set_removed_by_user(&self.core.memo, card, false)
+                {
                     self.notify_failure("save_failed", error);
                 }
             }
@@ -6926,6 +6840,7 @@ impl TanacodeApp {
             UndoAction::RemovedCredentialLink { link, position } => {
                 // 同じサイトをもう控え直していたら、上書きしない。
                 if self
+                    .core
                     .settings
                     .credential_links
                     .iter()
@@ -6933,12 +6848,12 @@ impl TanacodeApp {
                 {
                     return;
                 }
-                let mut links = self.settings.credential_links.clone();
+                let mut links = self.core.settings.credential_links.clone();
                 links.insert(position.min(links.len()), link);
                 self.set_credential_links(links);
             }
             UndoAction::RemovedBrowserHost(host) => {
-                let mut hosts = self.settings.browser_hosts.clone();
+                let mut hosts = self.core.settings.browser_hosts.clone();
                 hosts.push(host);
                 // 戻すのは、前に保存できた（書き方の合う）先なので、断られることは無い。
                 let _ = self.set_browser_hosts(&hosts);
@@ -6988,19 +6903,15 @@ impl TanacodeApp {
     }
 
     fn try_save_settings(&mut self) -> Result<(), String> {
-        if let Some(db) = self.db.as_mut()
-            && let Err(error) = db.save_settings(&self.settings)
-        {
-            return Err(self.report_failure("save_failed", error));
-        }
-        Ok(())
+        let written = self.core.save_settings();
+        self.settle(written)
     }
 
     /// メンバーのアイコンを変えます（`None` で既定に戻す）。
     fn set_avatar(&mut self, member: &Member, avatar: Option<Avatar>) {
         match member {
             Member::User => {
-                self.settings.user_icon = avatar.as_ref().map(Avatar::id);
+                self.core.settings.user_icon = avatar.as_ref().map(Avatar::id);
                 self.save_settings();
             }
             Member::Agent(key) => {
@@ -7021,7 +6932,7 @@ impl TanacodeApp {
 
     /// 画像をデータ領域に取り込みます。取り込めなければ、理由を知らせて `None` を返します。
     fn import_avatar_image(&mut self, source: &Path) -> Option<Avatar> {
-        let Some(dir) = self.avatars_dir.clone() else {
+        let Some(dir) = self.core.avatars_dir.clone() else {
             self.notify_error(self.l.t("avatar_failed"));
             return None;
         };
@@ -7074,7 +6985,7 @@ impl TanacodeApp {
         match self.check_user_name(name) {
             Ok(name) => {
                 if name != self.user_name() {
-                    self.settings.rename_user(name);
+                    self.core.settings.rename_user(name);
                     self.save_settings();
                     // 案内の欄に残った書きかけや候補で、決めた名前を上書きしない。
                     self.profile_step.close();
@@ -7427,7 +7338,7 @@ impl TanacodeApp {
             .agents
             .get(self.active)
             .and_then(|agent| agent.workspace.clone())
-            .or_else(|| settings_workspace(&self.settings));
+            .or_else(|| settings_workspace(&self.core.settings));
         let draft = ChannelDraft {
             name: self.next_channel_name(),
             workspace,
@@ -7459,8 +7370,8 @@ impl TanacodeApp {
             // 受信箱と下書きの一覧はどのチャンネルでもないので、設定の既定のフォルダから始める。
             View::Inbox | View::Threads | View::Drafts => None,
         }
-        .or_else(|| settings_workspace(&self.settings));
-        let master = match self.templates.as_slice() {
+        .or_else(|| settings_workspace(&self.core.settings));
+        let master = match self.core.templates.as_slice() {
             [only] => Some(only.id.clone()),
             _ => None,
         };
@@ -7629,7 +7540,7 @@ impl TanacodeApp {
             return Err("channel_folder_choose");
         };
         if let Some(id) = &draft.master
-            && self.template(id).is_none()
+            && self.core.template(id).is_none()
         {
             return Err("template_missing");
         }
@@ -7653,7 +7564,7 @@ impl TanacodeApp {
         if let Some(template) = draft
             .master
             .as_deref()
-            .and_then(|id| self.template(id))
+            .and_then(|id| self.core.template(id))
             .cloned()
         {
             let name = self.free_name(&template.name, &id);
@@ -7674,7 +7585,7 @@ impl TanacodeApp {
                 self.add_member(index, Some(source), None);
             }
         }
-        self.settings.workspace = Some(workspace);
+        self.core.settings.workspace = Some(workspace);
         self.save_settings();
         Ok(index)
     }
@@ -7682,11 +7593,6 @@ impl TanacodeApp {
     /// チャンネル（ID）の、いまの一覧の中の位置。
     fn channel_position(&self, id: &str) -> Option<usize> {
         self.channels.iter().position(|channel| channel.id == id)
-    }
-
-    /// テンプレ（ID）。
-    fn template(&self, id: &str) -> Option<&StoredTemplate> {
-        self.templates.iter().find(|template| template.id == id)
     }
 
     /// テンプレの設定（人格・アイコン・接続とモデル・ツール）を、作ったエージェントに写します。名前は変えません。
@@ -7731,7 +7637,7 @@ impl TanacodeApp {
         name: Option<String>,
     ) -> Result<Invited, String> {
         let template = match template {
-            Some(id) => match self.template(id).cloned() {
+            Some(id) => match self.core.template(id).cloned() {
                 Some(template) => Some(template),
                 None => return Err(self.l.t("template_missing")),
             },
@@ -7777,10 +7683,10 @@ impl TanacodeApp {
         let now = store::now_secs();
         // 番号の付いた名前（reviewer-2）は、もとの名前のテンプレにする。
         let name = template_base_name(&agent.name);
-        let existing = self.templates.iter().position(|t| t.name == name);
+        let existing = self.core.templates.iter().position(|t| t.name == name);
         let template = StoredTemplate {
             id: existing
-                .map(|position| self.templates[position].id.clone())
+                .map(|position| self.core.templates[position].id.clone())
                 .unwrap_or_else(store::new_id),
             name,
             persona: agent.persona.clone(),
@@ -7792,7 +7698,7 @@ impl TanacodeApp {
             context_size: agent.context_size,
             effort: agent.effort.clone(),
             created_at: existing
-                .map(|position| self.templates[position].created_at)
+                .map(|position| self.core.templates[position].created_at)
                 .unwrap_or(now),
             updated_at: now,
         };
@@ -7807,17 +7713,7 @@ impl TanacodeApp {
     }
 
     fn try_store_template(&mut self, template: StoredTemplate) -> Result<(), String> {
-        let mut written = Ok(());
-        if let Some(db) = self.db.as_mut()
-            && let Err(error) = db.save_template(&template)
-        {
-            written = Err(self.report_failure("save_failed", error));
-        }
-        match self.templates.iter().position(|t| t.id == template.id) {
-            Some(position) => self.templates[position] = template,
-            None => self.templates.push(template),
-        }
-        written
+        self.command(Command::SaveTemplate(Box::new(template)))
     }
 
     /// テンプレを消します。作ったエージェントはそのまま残ります。
@@ -7826,14 +7722,7 @@ impl TanacodeApp {
     }
 
     fn try_delete_template(&mut self, id: &str) -> Result<(), String> {
-        let mut written = Ok(());
-        if let Some(db) = self.db.as_mut()
-            && let Err(error) = db.delete_template(id)
-        {
-            written = Err(self.report_failure("save_failed", error));
-        }
-        self.templates.retain(|template| template.id != id);
-        written
+        self.command(Command::DeleteTemplate { id: id.to_owned() })
     }
 
     /// セッションを完了として閉じます。閉じると、属するチャンネルから抜けます（過去の投稿は残ります）。
@@ -7878,9 +7767,9 @@ impl TanacodeApp {
         let key = self.agents[index].key.clone();
         self.drop_update_resume(&key);
         // 途中で止まった作業を「続ける」予約と、その帯も外す（何日もあとに戻したときに、すぐ送られないように）。
-        for message in self.scheduled.list(Some(&key)) {
+        for message in self.core.scheduled.list(Some(&key)) {
             if message.by == By::Resume {
-                self.scheduled.remove(&message.id);
+                self.core.scheduled.remove(&message.id);
             }
         }
         self.agents[index].resume_offer = false;
@@ -8038,6 +7927,7 @@ impl TanacodeApp {
         let mut agents: Vec<(u64, String, String)> = match kind {
             ArchiveKind::Channels => Vec::new(),
             ArchiveKind::Agents(channel) => self
+                .core
                 .db
                 .as_ref()
                 .and_then(|db| db.load_agents().ok())
@@ -8090,7 +7980,8 @@ impl TanacodeApp {
     /// アーカイブして、いま開いていないチャンネルの（最後に変えた時刻・ID・名前）。
     /// アーカイブの窓と、左の一覧の数の印の両方がここで絞り込みます。
     fn closed_archived_channels(&self) -> Vec<(u64, String, String)> {
-        self.db
+        self.core
+            .db
             .as_ref()
             .and_then(|db| db.archived_channels().ok())
             .unwrap_or_default()
@@ -8119,7 +8010,7 @@ impl TanacodeApp {
                 self.agents[index].branch.clone(),
             ),
             None => {
-                let stored = self.db.as_ref()?.agent(key).ok().flatten()?;
+                let stored = self.core.db.as_ref()?.agent(key).ok().flatten()?;
                 (stored.workspace, stored.branch)
             }
         };
@@ -8284,6 +8175,7 @@ impl TanacodeApp {
     fn delete_in_progress(&self, kind: crate::archive_retention::Kind, id: &str) -> bool {
         self.deleting.contains(&(kind, id.to_owned()))
             || self
+                .core
                 .db
                 .as_ref()
                 .is_some_and(|db| db.deletion_started(kind, id))
@@ -8307,7 +8199,8 @@ impl TanacodeApp {
 
     /// 今の「古いアーカイブを消す」の設定（このバージョンの知らない設定は、消さないものとして扱う）。
     fn archive_retention(&self) -> crate::archive_retention::Retention {
-        self.settings
+        self.core
+            .settings
             .archive_retention
             .unwrap_or(crate::archive_retention::Retention::Never)
     }
@@ -8315,7 +8208,8 @@ impl TanacodeApp {
     /// アーカイブしたチャンネル（開いていないもの）の、消すかを決める様子。
     /// 片付けのときに使う（6 時間ごとと、worktree が片付いたとき）。設定の画面の数え直しは裏の糸（`prune_preview`）。
     fn prune_candidates(&self) -> Vec<crate::archive_retention::Candidate> {
-        self.db
+        self.core
+            .db
             .as_ref()
             .map(|db| build_candidates(db, &self.candidate_facts()))
             .unwrap_or_default()
@@ -8339,7 +8233,7 @@ impl TanacodeApp {
                 .union(&self.cleaning_worktrees)
                 .cloned()
                 .collect(),
-            scheduled: self.scheduled.clone(),
+            scheduled: self.core.scheduled.clone(),
         }
     }
 
@@ -8366,7 +8260,7 @@ impl TanacodeApp {
         if !fresh && self.prune_preview.loading.is_none() {
             let facts = self.candidate_facts();
             let current = self.archive_retention();
-            match self.db.as_ref().and_then(Db::file_path) {
+            match self.core.db.as_ref().and_then(Db::file_path) {
                 Some(path) => {
                     let (tx, rx) = mpsc::channel();
                     let ctx = self.ctx.clone();
@@ -8382,6 +8276,7 @@ impl TanacodeApp {
                 // メモリの上のデータベース（ほかのつながりで開けない）は、その場で数える。
                 None => {
                     let candidates = self
+                        .core
                         .db
                         .as_ref()
                         .map(|db| build_candidates(db, &facts))
@@ -8422,7 +8317,7 @@ impl TanacodeApp {
                         .collect();
                     let channel = (candidate.kind == crate::archive_retention::Kind::Channel)
                         .then(|| candidate.id.clone());
-                    let db_path = self.db.as_ref().and_then(|db| db.file_path());
+                    let db_path = self.core.db.as_ref().and_then(|db| db.file_path());
                     let mut wait = PruneWait {
                         now,
                         ..PruneWait::default()
@@ -8512,6 +8407,7 @@ impl TanacodeApp {
     /// （起動して最初に描くとき）。もう戻せないので、設定や様子で決め直しません。
     fn resume_started_deletions(&mut self) {
         let started = self
+            .core
             .db
             .as_ref()
             .and_then(|db| db.started_deletions().ok())
@@ -8535,14 +8431,14 @@ impl TanacodeApp {
         use crate::archive_retention::Kind;
         // 糸が決め直すのに使う、今の設定と様子を渡しておく。
         self.share_prune_gate();
-        let Some(db) = self.db.as_mut() else {
+        let Some(db) = self.core.db.as_mut() else {
             return;
         };
         let members = match kind {
             Kind::Channel => db.channel_agents(id).unwrap_or_default(),
             Kind::Agent => vec![id.to_owned()],
         };
-        let data_dir = self.data_dir.clone();
+        let data_dir = self.core.data_dir.clone();
         let Some(path) = db.file_path() else {
             // メモリの上のデータベースは、その場で消す（今決めたばかりなので、決め直さない）。
             let result = crate::archive_retention::delete_retrying(
@@ -8774,12 +8670,16 @@ impl TanacodeApp {
                 self.agents[index].name.clone()
             }
             None => {
-                let stored = self.db.as_ref().and_then(|db| db.agent(key).ok().flatten());
+                let stored = self
+                    .core
+                    .db
+                    .as_ref()
+                    .and_then(|db| db.agent(key).ok().flatten());
                 match stored {
                     Some(mut stored) => {
                         stored.workspace = None;
                         stored.branch = None;
-                        if let Some(db) = self.db.as_mut()
+                        if let Some(db) = self.core.db.as_mut()
                             && let Err(error) = db.save_agent(&stored)
                         {
                             self.notify_failure("save_failed", error);
@@ -8799,6 +8699,7 @@ impl TanacodeApp {
         let name = match self.agent_index(key) {
             Some(index) => self.agents[index].name.clone(),
             None => self
+                .core
                 .db
                 .as_ref()
                 .and_then(|db| db.agent(key).ok().flatten())
@@ -8826,23 +8727,34 @@ impl TanacodeApp {
         let index = match self.agent_index(key) {
             Some(index) => index,
             None => {
-                let Some(stored) = self.db.as_ref().and_then(|db| db.agent(key).ok().flatten())
+                let Some(stored) = self
+                    .core
+                    .db
+                    .as_ref()
+                    .and_then(|db| db.agent(key).ok().flatten())
                 else {
                     return false;
                 };
                 let mut agent = Agent::from_stored(self.next_agent_id, stored, &self.l);
                 if let Some(read) = self
+                    .core
                     .db
                     .as_ref()
                     .and_then(|db| db.agent_conversation(key).ok())
                 {
                     agent.item_times = read.times;
                 }
-                if let Some(mut undelivered) = self.db.as_ref().and_then(|db| db.undelivered().ok())
+                if let Some(mut undelivered) =
+                    self.core.db.as_ref().and_then(|db| db.undelivered().ok())
                 {
                     agent.undelivered = undelivered.remove(key).unwrap_or_default();
                 }
-                if let Some(sessions) = self.db.as_ref().and_then(|db| db.remote_sessions().ok()) {
+                if let Some(sessions) = self
+                    .core
+                    .db
+                    .as_ref()
+                    .and_then(|db| db.remote_sessions().ok())
+                {
                     agent
                         .live
                         .restore_remote_session(sessions.get(key).cloned());
@@ -8905,6 +8817,7 @@ impl TanacodeApp {
         // 投稿の検索が覚えているアーカイブしたチャンネルも読み直す。
         self.post_search.forget_archived();
         let Some(mut channel) = self
+            .core
             .db
             .as_ref()
             .and_then(|db| db.channel(id).ok().flatten())
@@ -8945,7 +8858,7 @@ impl TanacodeApp {
             let workspace = self.channels[index]
                 .workspace
                 .clone()
-                .or_else(|| settings_workspace(&self.settings));
+                .or_else(|| settings_workspace(&self.core.settings));
             let agent = self.add_agent(workspace, id);
             let key = self.agents[agent].key.clone();
             self.channels[index].master = key.clone();
@@ -9046,7 +8959,7 @@ impl TanacodeApp {
 
     /// `store_agent` と同じ。書くのを後にしたときは `Ok(false)`、書き込みに失敗したときは知らせた文を返します。
     fn try_store_agent(&mut self, index: usize) -> Result<bool, String> {
-        if self.db.is_none() {
+        if self.core.db.is_none() {
             return Ok(true);
         }
         // 足した行の時刻は、DB に書く時刻とそろえる。
@@ -9078,7 +8991,7 @@ impl TanacodeApp {
         {
             return Ok(true);
         }
-        if let Some(db) = self.db.as_mut()
+        if let Some(db) = self.core.db.as_mut()
             && let Err(error) = db.save_agent(&stored)
         {
             return Err(self.report_failure("save_failed", error));
@@ -9119,7 +9032,7 @@ impl TanacodeApp {
         if agent.held == store::Held::Full {
             return Ok(());
         }
-        let read = match self.db.as_ref() {
+        let read = match self.core.db.as_ref() {
             Some(db) => db.agent_conversation(&agent.key),
             None => Ok(crate::db::Conversation::default()),
         };
@@ -9220,7 +9133,7 @@ impl TanacodeApp {
     /// しばらく要らなかった会話をメモリから外します（先に保存し、保存できなければ外さない）。DB を持たないとき
     /// （読み戻せないとき）は外しません。
     fn release_conversations(&mut self, now: f64) {
-        if self.db.is_none() {
+        if self.core.db.is_none() {
             return;
         }
         let remote = self.remote_app.opened_agents();
@@ -9279,7 +9192,7 @@ impl TanacodeApp {
             self.save_agent(index);
         }
         let key = self.agents[index].key.clone();
-        if let Some(db) = self.db.as_mut()
+        if let Some(db) = self.core.db.as_mut()
             && let Err(error) = db.save_remote_session(&key, id)
         {
             return Err(self.report_failure("save_failed", error));
@@ -9485,7 +9398,7 @@ impl TanacodeApp {
 
     /// 後で見る投稿を保存します（書けなければ右下で知らせる）。
     fn save_saved(&mut self) {
-        if let Some(db) = self.db.as_mut()
+        if let Some(db) = self.core.db.as_mut()
             && let Err(error) = db.save_saved_posts(self.saved.all())
         {
             self.notify_failure("save_failed", error);
@@ -10029,7 +9942,7 @@ impl TanacodeApp {
             omitted: l.t("export_meta_omitted"),
             files: l.t("export_meta_files"),
             exported_at: l.t("export_meta_exported"),
-            user: self.settings.user_name.clone(),
+            user: self.core.settings.user_name.clone(),
             tool_output: l.t("export_meta_output"),
             sent_files: l.t("sent_files_title").replace("{name}", &agent.name),
             sent_failed: l.t(crate::store::SendRefusal::Missing.label_key()),
@@ -10232,7 +10145,8 @@ impl TanacodeApp {
         if let Some(held) = self.channels.iter().find_map(|channel| channel.find(post)) {
             return held.deleted();
         }
-        self.db
+        self.core
+            .db
             .as_ref()
             .is_none_or(|db| db.post_gone(post).unwrap_or(true))
     }
@@ -10265,7 +10179,7 @@ impl TanacodeApp {
         if self.deleted_channels.contains(&self.channels[index].id) {
             return Ok(());
         }
-        let Some(db) = self.db.as_mut() else {
+        let Some(db) = self.core.db.as_mut() else {
             return Ok(());
         };
         let channel = &self.channels[index];
@@ -10352,7 +10266,7 @@ impl TanacodeApp {
             return Ok(out);
         }
         let channel_id = held.id.clone();
-        let Some(db) = self.db.as_mut() else {
+        let Some(db) = self.core.db.as_mut() else {
             return Ok(None);
         };
         let found = match db.post(&channel_id, id) {
@@ -11270,7 +11184,7 @@ impl TanacodeApp {
         }
         // 欄に出している書きかけも、下書きとして残す。
         self.save_drafts();
-        if let (Some(dir), Some(place)) = (&self.data_dir, self.last_place()) {
+        if let (Some(dir), Some(place)) = (&self.core.data_dir, self.last_place()) {
             place.save(dir);
         }
     }
@@ -11291,7 +11205,7 @@ impl TanacodeApp {
 
     /// 前に閉じたときに見ていた場所を開きます。無くなった・アーカイブした場所なら、いつもの最初のチャンネルのままにします。
     fn restore_last_place(&mut self) {
-        let Some(place) = self.data_dir.as_deref().and_then(LastPlace::load) else {
+        let Some(place) = self.core.data_dir.as_deref().and_then(LastPlace::load) else {
             return;
         };
         match place {
@@ -11407,7 +11321,7 @@ impl TanacodeApp {
                 keys.push(key.clone());
             }
         }
-        let dir = self.post_images_dir.clone();
+        let dir = self.core.post_images_dir.clone();
         let mut referenced: HashSet<String> = HashSet::new();
         let mut stored = Vec::new();
         for key in keys {
@@ -11432,7 +11346,7 @@ impl TanacodeApp {
             });
         }
         self.draft_seen = (self.draft_signature(), None);
-        if let Some(db) = self.db.as_mut()
+        if let Some(db) = self.core.db.as_mut()
             && let Err(error) = db.save_drafts(&stored)
         {
             self.notify_failure("save_failed", error);
@@ -11568,7 +11482,7 @@ impl TanacodeApp {
         {
             return self.mention_link(&card.agent);
         }
-        let past_me = self.settings.other_user_names();
+        let past_me = self.core.settings.other_user_names();
         match channel::mentioned_agent(post, name, self.user_name(), &past_me, &name_of) {
             channel::Mentioned::Agent(key) => self.mention_link(&key),
             channel::Mentioned::Unrecorded => self
@@ -11661,7 +11575,7 @@ impl TanacodeApp {
     /// 1 対 1 の会話の中で自分のこととみなす、前に使った名前。会話にはメンションの記録が無いので、エージェントが
     /// 使っている（使っていた）名前は、エージェントのこととして除きます。
     fn past_names_in_conversation(&self) -> Vec<String> {
-        let mut names = self.settings.other_user_names();
+        let mut names = self.core.settings.other_user_names();
         names.retain(|name| {
             !self.agents.iter().any(|agent| agent.name == *name)
                 && !self
@@ -12477,7 +12391,7 @@ impl TanacodeApp {
     /// 今いれば、そのエージェントのものにするので除きます。メンションとメモの担当で使います。
     fn free_user_names(&self, channel: usize) -> Vec<String> {
         let agents = self.mention_candidates(channel);
-        let mut names = self.settings.other_user_names();
+        let mut names = self.core.settings.other_user_names();
         names.retain(|name| !agents.iter().any(|(taken, _)| taken == name));
         names
     }
@@ -12600,7 +12514,7 @@ impl TanacodeApp {
         let channel = self.channels[index].id.clone();
         let quote = self.quotes.get(&key).cloned();
         let parts = self.split_input(&key, &text, &[]);
-        match self.scheduled.add_post_quoting(
+        match self.core.scheduled.add_post_quoting(
             &channel,
             parent.as_deref(),
             (&text, &placed.names, quote),
@@ -12608,7 +12522,7 @@ impl TanacodeApp {
             now,
         ) {
             Ok(post) => {
-                self.scheduled.set_post_parts(&post.id, &parts);
+                self.core.scheduled.set_post_parts(&post.id, &parts);
                 self.post_input(thread).clear();
                 self.clear_attachments(&key);
                 self.sent_draft(&key);
@@ -12631,6 +12545,7 @@ impl TanacodeApp {
     fn scheduled_posts_tick(&mut self, secs: u64, now: f64) {
         let open = self.open_channels();
         for post in self
+            .core
             .scheduled
             .tick_posts(secs, |channel| open.contains(channel))
         {
@@ -12655,17 +12570,17 @@ impl TanacodeApp {
             );
             self.push_notice(notice);
         }
-        for post in self.scheduled.due_posts() {
+        for post in self.core.scheduled.due_posts() {
             let Some(index) = self
                 .channel_index(&post.channel)
                 .filter(|_| open.contains(&post.channel))
             else {
                 // 投稿する前にアーカイブした。戻したときに遅れを見るよう、時刻を待つものに戻す。
-                self.scheduled.wait_post(&post.id);
+                self.core.scheduled.wait_post(&post.id);
                 continue;
             };
-            let parts = self.scheduled.post_parts(&post.id);
-            self.scheduled.remove_post(&post.id);
+            let parts = self.core.scheduled.post_parts(&post.id);
+            self.core.scheduled.remove_post(&post.id);
             // スレッドの根が消えていたら、チャンネル直下に投稿する。
             let parent = self.scheduled_post_root(index, &post);
             self.publish_with_images(
@@ -12802,7 +12717,7 @@ impl TanacodeApp {
                 }
             }
         }
-        let saved = match (&self.post_images_dir, images) {
+        let saved = match (&self.core.post_images_dir, images) {
             (_, PostImages::Saved(names)) => names,
             (Some(dir), PostImages::New(images)) if !images.is_empty() => {
                 crate::post_image::save(dir, &id, &images).unwrap_or_default()
@@ -13178,7 +13093,7 @@ impl TanacodeApp {
         target: &NoticeTarget,
         waits: Option<Waiting>,
     ) {
-        if !self.settings.notifications || !self.presence.status().pushes() {
+        if !self.core.settings.notifications || !self.core.presence.status().pushes() {
             return;
         }
         let agent = match target {
@@ -13223,9 +13138,9 @@ impl TanacodeApp {
     /// 回答待ちの知らせが、見ているはずのスマホに届いていなかった。まだ待っていれば、その端末へ送ります。送らない条件は、
     /// はじめに知らせるとき（`push_notice`・`push_notify`）と同じです。
     fn push_missed(&mut self, notice: crate::remote_push::Notice) {
-        if self.window_focused
-            || !self.settings.notifications
-            || !self.presence.status().pushes()
+        if self.core.viewing.focused
+            || !self.core.settings.notifications
+            || !self.core.presence.status().pushes()
             || !notice
                 .waits
                 .as_ref()
@@ -13256,7 +13171,7 @@ impl TanacodeApp {
     /// OS の通知を出します。押されたら `target` へ移ります。通知を切っていれば出しません。
     fn os_notify(&mut self, subtitle: String, body: String, target: NoticeTarget) {
         // 取り込み中と離席の間は出さない（一覧の未読の印だけ）。
-        if !self.settings.notifications || !self.presence.status().notifies() {
+        if !self.core.settings.notifications || !self.core.presence.status().notifies() {
             return;
         }
         #[cfg(test)]
@@ -13325,7 +13240,7 @@ impl TanacodeApp {
     /// - 一覧が前の描画で一番下（最新の投稿）まで出ていない（`ReadBottom`）。上へ戻して読んでいる間は、どこまで
     ///   読んだか分からないので進めず、一番下まで戻したときに最後まで進める。
     fn sync_read_marks(&mut self) {
-        if !self.window_focused {
+        if !self.core.viewing.focused {
             return;
         }
         let View::Channel(index) = self.view else {
@@ -13336,11 +13251,20 @@ impl TanacodeApp {
         };
         let id = channel.id.clone();
         let mut places: Vec<Option<String>> = Vec::new();
-        if self.read_bottom.shows_end(&self.read_bottom.top, &id) {
+        if self
+            .core
+            .viewing
+            .bottom
+            .shows_end(&self.core.viewing.bottom.top, &id)
+        {
             places.push(None);
         }
         if let Some(root) = self.open_thread.clone()
-            && self.read_bottom.shows_end(&self.read_bottom.thread, &root)
+            && self
+                .core
+                .viewing
+                .bottom
+                .shows_end(&self.core.viewing.bottom.thread, &root)
         {
             places.push(Some(root));
         }
@@ -13363,7 +13287,7 @@ impl TanacodeApp {
         let Some(post) = self.channels[index].read.get(place).map(str::to_owned) else {
             return;
         };
-        if let Some(db) = self.db.as_mut()
+        if let Some(db) = self.core.db.as_mut()
             && let Err(error) = db.save_read_mark(&id, place, &post)
         {
             self.notify_failure("save_failed", error);
@@ -13372,7 +13296,7 @@ impl TanacodeApp {
 
     /// その場所（チャンネルか、開いているスレッド）を見ているか。ほかのアプリを使っている間は、開いていても見ていない。
     fn viewing_place(&self, index: usize, root: Option<&str>) -> bool {
-        self.window_focused
+        self.core.viewing.focused
             && self.view == View::Channel(index)
             && match root {
                 Some(root) => self.open_thread.as_deref() == Some(root),
@@ -13382,8 +13306,8 @@ impl TanacodeApp {
 
     /// ウィンドウのフォーカスが変わったことを反映します。戻ったときに開いている場所の、投稿の知らせは役目が終わる。
     fn focus_changed(&mut self, focused: bool) {
-        let back = focused && !self.window_focused;
-        self.window_focused = focused;
+        let back = focused && !self.core.viewing.focused;
+        self.core.viewing.focused = focused;
         if !back {
             return;
         }
@@ -13426,7 +13350,7 @@ impl TanacodeApp {
     /// 見ているときは、OS の通知とスマホへのプッシュでも知らせます（押すとその場所へ移る）。予約の遅れは右下だけです。
     fn push_notice(&mut self, notice: MentionNotice) {
         let in_app_only = notice.kind == status_ui::NotificationKind::ScheduleMissed;
-        if !self.window_focused && !in_app_only {
+        if !self.core.viewing.focused && !in_app_only {
             let body = format!("{}: {}", self.member_name(&notice.from), notice.text);
             let target = NoticeTarget::Place(notice.channel.clone(), notice.root.clone());
             self.notify_out(notice.place.clone(), body, target, notice.waits.clone());
@@ -13918,7 +13842,7 @@ impl TanacodeApp {
             Vec::new()
         };
         let mut lost = Vec::new();
-        let images = match &self.post_images_dir {
+        let images = match &self.core.post_images_dir {
             Some(dir) if !delivery.images.is_empty() => {
                 let (names, mut images): (Vec<String>, Vec<_>) =
                     crate::post_image::load_named(dir, &delivery.images)
@@ -13998,7 +13922,7 @@ impl TanacodeApp {
             self.mark_run_quote(index, quoted);
             self.note_queue_end(typed.id, phone_queue::QueueEnd::Started);
         }
-        if let Some(dir) = &self.post_images_dir {
+        if let Some(dir) = &self.core.post_images_dir {
             crate::post_image::remove(dir, &copies);
         }
         // 待つ間に積んだ 1 対 1 の依頼に添えたファイル（チャンネルの投稿の物は、投稿の側のカードで出す）。
@@ -14777,7 +14701,7 @@ impl TanacodeApp {
         if dropped.is_empty() {
             return;
         }
-        if let Some(dir) = &self.post_images_dir {
+        if let Some(dir) = &self.core.post_images_dir {
             crate::post_image::remove(dir, &images);
         }
         for name in dropped {
@@ -14798,6 +14722,7 @@ impl TanacodeApp {
     /// 画像を添えずに始め、書けなかったときは知らせます。
     fn keep_skill_images(&mut self, images: &[crate::attachment::Image]) -> Vec<String> {
         let Some(dir) = self
+            .core
             .post_images_dir
             .as_deref()
             .filter(|_| !images.is_empty())
@@ -15754,14 +15679,14 @@ impl TanacodeApp {
             .unwrap_or_else(|| self.auto_context_window(index));
         compact::Config {
             window,
-            auto_percent: self.settings.auto_compact,
+            auto_percent: self.core.settings.auto_compact,
         }
     }
 
     /// エージェント（`index`）で大きさを手で決めていないときの大きさ。前に読めたそのモデルの大きさか
     /// OpenAI の表の大きさを、アプリの設定の上限で抑えます。どちらも無ければ設定の大きさか、接続先ごとの既定。
     fn auto_context_window(&self, index: usize) -> usize {
-        let cap = self.settings.context_window;
+        let cap = self.core.settings.context_window;
         match self.agent_connection(index) {
             Some((profile, model)) => context_window::choose(
                 profile.kind,
@@ -15824,7 +15749,7 @@ impl TanacodeApp {
         // 人が会話で頼んだ作業。投稿で始めた作業は `deliver_unless` が、予約で始めた作業は送った側が決め直す。
         let steer_place =
             matches!(task, Task::User(_)).then_some(crate::steer::Place::Conversation);
-        let stepped_out = self.presence.status() != UserStatus::Active;
+        let stepped_out = self.core.presence.status() != UserStatus::Active;
         let own_worktree = self.own_worktree(index);
         let agent = &mut self.agents[index];
         // 入力欄の `/名前` で呼んだスキルは、この依頼にだけ渡す。
@@ -15912,7 +15837,9 @@ impl TanacodeApp {
         self.save_origin(index);
         let key = self.agents[index].key.clone();
         // 始められたので、予約で始められなかったときの知らせを次はまた出す。
-        self.schedule_refused.retain(|(agent, _)| *agent != key);
+        self.core
+            .schedule_refused
+            .retain(|(agent, _)| *agent != key);
         let prompt = with_plan_mode_note(&mut self.plan_mode_notes, &key, prompt);
         let text = match &prompt {
             Request::Prompt(text) | Request::WithImages { prompt: text, .. } => Some(text.as_str()),
@@ -15962,7 +15889,7 @@ impl TanacodeApp {
             Request::Compact | Request::Reset | Request::Remote(_) => 0,
         };
         let carried =
-            runtime::Carried::load_newest(undelivered, self.post_images_dir.as_deref(), room);
+            runtime::Carried::load_newest(undelivered, self.core.post_images_dir.as_deref(), room);
         env.handover = runtime::Handover::new(env.tx.clone(), carried, request);
         self.rt.spawn(runtime::run_session(
             env,
@@ -16181,7 +16108,7 @@ impl TanacodeApp {
         let mut connection = Connection::of(&profile, None);
         connection.builtins = self.agents[index].builtins;
         // 設定の大きさを上限として渡す。依頼を始めるときに、モデルの大きさと合わせて決め直す。
-        connection.context_window = self.settings.context_window;
+        connection.context_window = self.core.settings.context_window;
         // エージェントで手で決めた大きさは、読まずにそのまま使う（Ollama の num_ctx にもなる）。
         connection.context_fixed = self.agents[index].context_size;
         // エフォートは、エージェントで決めたもの、無ければ既定のエフォート（接続 → モデル → エフォート）。
@@ -16192,8 +16119,9 @@ impl TanacodeApp {
     /// 判定役の席（設定の「判定に使うモデル」。選んでいないか、選んだ接続が消えていれば、そのエージェントの接続
     /// `connection` とモデル `model`）。
     fn judge_seat(&self, connection: &Connection, model: &str) -> crate::judge::JudgeSeat {
-        let chosen = self.settings.judge_model.as_ref().and_then(|chosen| {
-            self.connection_profile(&chosen.connection)
+        let chosen = self.core.settings.judge_model.as_ref().and_then(|chosen| {
+            self.core
+                .connection_profile(&chosen.connection)
                 .map(|profile| (Connection::of(profile, None), chosen.model.clone()))
         });
         match chosen {
@@ -16273,9 +16201,9 @@ impl TanacodeApp {
             .permissions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .set_standing(&self.settings.always_allow);
+            .set_standing(&self.core.settings.always_allow);
         // 設定の画面で「渡さない」にした MCP のツールは、渡さず、探しても出さず、呼べない。
-        agent.mcp.set_tools_off(&self.settings.mcp_tools_off);
+        agent.mcp.set_tools_off(&self.core.settings.mcp_tools_off);
         let env = AgentEnv {
             // マスターにだけ、メンバーの確認に答える受付を渡す（受付はマスター 1 人に 1 つ）。
             master_desk: master.is_some().then(|| agent.desk.clone()),
@@ -16299,7 +16227,7 @@ impl TanacodeApp {
             own_worktree,
             permissions: agent.permissions.clone(),
             tx: agent.tx.clone(),
-            memo: Some((self.memo.clone(), agent.key.clone())),
+            memo: Some((self.core.memo.clone(), agent.key.clone())),
             channel,
             request: truncate_chars(title_from, 4_000),
             // 依頼を始めるとき（`start_run`）に決める。
@@ -16313,17 +16241,18 @@ impl TanacodeApp {
             browser: Some((self.browsers.clone(), agent.key.clone())),
             background: Some((self.background.clone(), agent.key.clone())),
             walkthroughs: Some((self.walkthroughs.clone(), agent.key.clone())),
-            scheduled: Some((self.scheduled.clone(), agent.key.clone())),
-            status: Some(self.presence.clone()),
+            scheduled: Some((self.core.scheduled.clone(), agent.key.clone())),
+            status: Some(self.core.presence.clone()),
             compact: Some(
                 compact::Compaction::new(compact_config)
-                    .with_cap(self.settings.context_window)
+                    .with_cap(self.core.settings.context_window)
                     .with_retry(agent.compact_retry.clone())
                     .with_attached_budget(crate::provider::attached_bytes_budget(kind)),
             ),
-            workflows: Some((self.workflows.clone(), agent.key.clone())),
+            workflows: Some((self.core.workflows.clone(), agent.key.clone())),
             generated_images: crate::settings::data_dir().map(|dir| dir.join("generated_images")),
             attached_files: self
+                .core
                 .post_images_dir
                 .as_deref()
                 .map(|dir| crate::post_file::Access::of(dir, &agent.key)),
@@ -16341,7 +16270,7 @@ impl TanacodeApp {
             live: Some(agent.live.clone()),
         }
         // 設定で外した群は渡さない（ツールの定義も説明も出ず、呼ばれても断る）。
-        .without_tool_groups(&self.settings.tool_groups_off);
+        .without_tool_groups(&self.core.settings.tool_groups_off);
         (env, model)
     }
 
@@ -16429,11 +16358,12 @@ impl TanacodeApp {
                     self.models_pending.remove(&id);
                     // 既定の接続の一覧が届き、既定のモデルが無ければ、その先頭にする。
                     if self
+                        .core
                         .default_connection()
                         .is_some_and(|profile| profile.id == id)
-                        && !models.contains(&self.model)
+                        && !models.contains(&self.core.model)
                     {
-                        self.model = models.first().cloned().unwrap_or_default();
+                        self.core.model = models.first().cloned().unwrap_or_default();
                         self.persist();
                     }
                     self.models_known.insert(id.clone(), models.clone());
@@ -16455,6 +16385,7 @@ impl TanacodeApp {
                 }
                 UiEvent::CliStatus(id, status) => {
                     if self
+                        .core
                         .connection_profile(&id)
                         .is_some_and(|profile| profile.kind == ProviderKind::Claude)
                     {
@@ -16967,7 +16898,7 @@ impl TanacodeApp {
 
     /// 前に動かしたワークフローの進み具合を、呼び出しの結果の run_id で DB から読みます（1 つの呼び出しにつき 1 度だけ）。
     fn load_workflow_views(&mut self) {
-        let store = self.workflows.clone();
+        let store = self.core.workflows.clone();
         let agent = self.agent_mut();
         let mut wanted = Vec::new();
         for item in &agent.items {
@@ -17381,9 +17312,9 @@ impl TanacodeApp {
                 // Slack の左下のように、自分を 1 行にまとめ、スタンプと設定は右端の小さいボタンにする。
                 let me = format!("@{}", self.user_name());
                 // 自分の行は Slack のように、押すとステータスを選ぶメニューを開く。アイコンにはステータスの丸を出す。
-                let status = self.presence.status();
+                let status = self.core.presence.status();
                 let clock = store::now_secs();
-                let sub = status_line(&self.l, status, self.presence.until(), clock);
+                let sub = status_line(&self.l, status, self.core.presence.until(), clock);
                 let lgtm = self.stamps().remove(0);
                 let settings_label = format!(
                     "{} ({})",
@@ -18653,7 +18584,7 @@ impl TanacodeApp {
                 let translations = &self.translations;
                 let sent_textures = &self.sent_file_textures;
                 let row_heights = &self.row_heights;
-                let (dir, seen) = (self.post_images_dir.as_deref(), &self.attached_shown);
+                let (dir, seen) = (self.core.post_images_dir.as_deref(), &self.attached_shown);
                 let attached = |name: &str| attach::shown_in(dir, seen, name);
                 let members = self.conversation_mentions(index);
                 let mention = |at: u64, name: &str, rest: &str| {
@@ -18667,7 +18598,8 @@ impl TanacodeApp {
                 let people = self.people(index);
                 let faces = [&people.user, &people.agent]
                     .map(|(member, _)| (member.clone(), self.avatar_of(member)));
-                let (textures, avatars_dir) = (&self.avatar_textures, self.avatars_dir.as_deref());
+                let (textures, avatars_dir) =
+                    (&self.avatar_textures, self.core.avatars_dir.as_deref());
                 let avatar = |ui: &Ui, rect: Rect, member: &Member| {
                     if let Some((_, (face, fallback))) =
                         faces.iter().find(|(known, _)| known == member)
@@ -18771,7 +18703,7 @@ impl TanacodeApp {
             context_hint.push('\n');
             context_hint.push_str(&cache_hint(&self.l, cache));
         }
-        let auto = self.settings.auto_compact;
+        let auto = self.core.settings.auto_compact;
         let mut compact = false;
         let mut show_context = false;
         let mut clicked = false;
@@ -19100,7 +19032,7 @@ impl TanacodeApp {
         let card = |ui: &mut Ui, post: &Post| self.card_view(ui, post);
         let master = self.channels[index].master.clone();
         let tag = |member: &Member| self.author_tag(member, &master);
-        let past_me = self.settings.other_user_names();
+        let past_me = self.core.settings.other_user_names();
         let mention =
             |post: &Post, name: &str, rest: &str| self.post_mention(index, post, name, rest);
         let files = |post: &Post| self.files_of_post(index, post);
@@ -19164,7 +19096,9 @@ impl TanacodeApp {
                 // 見えている所が落ち着いているか: 前のフレームもこのチャンネルを描き、このフレームで一番下・「ここ
                 // から未読」の線・送る先へ動かさない（開いたばかりのフレームは、まだ動かす前の位置にいる）。
                 view_settled = self
-                    .read_bottom
+                    .core
+                    .viewing
+                    .bottom
                     .top
                     .as_ref()
                     .is_some_and(|(id, _)| *id == channel.id)
@@ -19288,7 +19222,9 @@ impl TanacodeApp {
                                 // ばかりのフレームは、まだ一番下へ動かす前の位置なので見ない）。
                                 let dragging = ui.input(|input| input.pointer.primary_down());
                                 let above = self
-                                    .read_bottom
+                                    .core
+                                    .viewing
+                                    .bottom
                                     .top
                                     .as_ref()
                                     .is_some_and(|(id, bottom)| *id == channel.id && !*bottom);
@@ -19472,7 +19408,9 @@ impl TanacodeApp {
         if let Some((id, bottom)) = &top_bottom {
             // 読み足して広がったチャンネルで、一番下に戻った: 遠い所を捨てられるか見る（戻ったフレームだけ）。
             let was_bottom = self
-                .read_bottom
+                .core
+                .viewing
+                .bottom
                 .top
                 .as_ref()
                 .is_some_and(|(was, at)| was == id && *at);
@@ -19484,7 +19422,7 @@ impl TanacodeApp {
             {
                 self.trim_wanted.insert(id.clone());
             }
-            self.read_bottom.top = top_bottom;
+            self.core.viewing.bottom.top = top_bottom;
         }
         let channel_id = self.channels[index].id.clone();
         if let Some(spacer) = spacer_height {
@@ -19519,7 +19457,9 @@ impl TanacodeApp {
         match top_row {
             Some(mut top) if self.pin.is_none() && view_settled => {
                 top.bottom = self
-                    .read_bottom
+                    .core
+                    .viewing
+                    .bottom
                     .top
                     .as_ref()
                     .is_some_and(|(id, bottom)| *id == channel_id && *bottom);
@@ -19676,7 +19616,7 @@ impl TanacodeApp {
         let card = |ui: &mut Ui, post: &Post| self.card_view(ui, post);
         let master = self.channels[index].master.clone();
         let tag = |member: &Member| self.author_tag(member, &master);
-        let past_me = self.settings.other_user_names();
+        let past_me = self.core.settings.other_user_names();
         let mention =
             |post: &Post, name: &str, rest: &str| self.post_mention(index, post, name, rest);
         let files = |post: &Post| self.files_of_post(index, post);
@@ -19865,7 +19805,7 @@ impl TanacodeApp {
                 thread_bottom = Some((root.to_owned(), shown.at_bottom && !loading));
             });
         if thread_bottom.is_some() {
-            self.read_bottom.thread = thread_bottom;
+            self.core.viewing.bottom.thread = thread_bottom;
         }
         // 測り終えるまでは送り直す（`channel_view` と同じ）。
         if post_scrolled && rows_settled && arrived {
@@ -20051,12 +19991,10 @@ impl TanacodeApp {
         index: usize,
         thread: Option<Option<&str>>,
     ) -> Vec<crate::scheduled::ScheduledPost> {
-        let revision = self.scheduled.post_revision();
-        if self.schedule_post_cache.0 != revision {
-            self.schedule_post_cache = (revision, self.scheduled.posts(None));
-        }
+        self.core.refresh_schedule_post_cache();
         let channel = &self.channels[index].id;
-        self.schedule_post_cache
+        self.core
+            .schedule_post_cache
             .1
             .iter()
             .filter(|post| {
@@ -20129,11 +20067,12 @@ impl TanacodeApp {
         );
         match action {
             Some(composer::TrayAction::Button(row, ScheduleButton::SendNow)) => {
-                self.scheduled.send_post_now(&posts[row].id);
-                self.schedule_checked = 0;
+                let id = posts[row].id.clone();
+                let _ = self.command(Command::SendScheduledPost { id });
             }
             Some(composer::TrayAction::Schedule(row, _, at)) => {
                 if self
+                    .core
                     .scheduled
                     .reschedule_post(&posts[row].id, at, now)
                     .is_err()
@@ -20162,8 +20101,8 @@ impl TanacodeApp {
         if self.too_many_to_restore(&key, post.images.len()) {
             return;
         }
-        let parts = self.scheduled.post_parts(&post.id);
-        let Some(post) = self.scheduled.remove_post(&post.id) else {
+        let parts = self.core.scheduled.post_parts(&post.id);
+        let Some(post) = self.core.scheduled.remove_post(&post.id) else {
             return;
         };
         self.append_input(&key, &post.text, parts.inserted());
@@ -20656,7 +20595,7 @@ impl TanacodeApp {
         if icon_text_button(ui, Icon::Edit, &self.l.t("agent_edit")).clicked() {
             self.open_agent_edit(index);
         }
-        if self.settings.connections.is_empty() {
+        if self.core.settings.connections.is_empty() {
             ui.horizontal(|ui| {
                 note(ui, self.l.t("missing_connection"));
                 if icon_text_button(ui, Icon::Gear, &self.l.t("settings_open")).clicked() {
@@ -20849,7 +20788,7 @@ impl TanacodeApp {
 
     /// 人のステータスを変えます（左下の自分のアイコンから）。`until` は取り込み中の終わり（UNIX 秒）。
     fn set_status(&mut self, status: UserStatus, until: Option<u64>, now: f64) {
-        self.presence.set(status, until);
+        self.core.presence.set(status, until);
         self.sync_status(now);
     }
 
@@ -20858,17 +20797,15 @@ impl TanacodeApp {
     /// エージェントが `set_user_status` で変えたときも、ここで拾います。
     fn sync_status(&mut self, now: f64) {
         let secs = store::now_secs();
-        self.presence.expire(secs);
+        let changed = self.core.status_changed(secs);
         // 取り込み中に終わりがあれば、その時刻に描き直して戻す（毎秒の見回りはしない）。
-        if let Some(until) = self.presence.until() {
+        if let Some(until) = self.core.presence.until() {
             self.ctx
                 .request_repaint_after(wall_clock_wait(until.saturating_sub(secs)));
         }
-        let status = self.presence.status();
-        let previous = std::mem::replace(&mut self.last_status, status);
-        if status == previous {
+        let Some(status) = changed else {
             return;
-        }
+        };
         if status != UserStatus::Active {
             for agent in &mut self.agents {
                 agent.stepped_out |= agent.busy;
@@ -20916,15 +20853,15 @@ impl TanacodeApp {
         let body = self.agents[current].input.clone();
         let resources = self.typed_resource_mentions(current, &body);
         let now = store::now_secs();
-        match self.scheduled.add(&key, &text, at, By::User, now) {
+        match self.core.scheduled.add(&key, &text, at, By::User, now) {
             Ok(message) => {
                 let parts = self.split_input(&composer_key, &text, &[]);
-                self.scheduled.set_parts(&message.id, &parts);
+                self.core.scheduled.set_parts(&message.id, &parts);
                 if !resources.is_empty() {
-                    self.scheduled.set_resources(&message.id, &resources);
+                    self.core.scheduled.set_resources(&message.id, &resources);
                 }
                 if let Some(quote) = self.quotes.remove(&composer_key) {
-                    self.scheduled.set_quote(&message.id, &quote);
+                    self.core.scheduled.set_quote(&message.id, &quote);
                 }
                 self.agents[current].input.clear();
                 self.pastes.remove(&composer_key);
@@ -20946,12 +20883,12 @@ impl TanacodeApp {
 
     /// 予約の見回りの中身（`secs` は今の時刻。テストは時刻を渡して、開き直したときの遅れを確かめる）。
     fn schedule_tick_at(&mut self, now: f64, secs: u64) {
-        if secs == self.schedule_checked {
+        if secs == self.core.schedule_checked {
             return;
         }
-        self.schedule_checked = secs;
+        self.core.schedule_checked = secs;
         self.note_wakeup_origins();
-        for message in self.scheduled.tick(secs) {
+        for message in self.core.scheduled.tick(secs) {
             if matches!(message.by, By::UsageLimit | By::Update | By::Resume) {
                 // 再開を待たなくなったので、止めていた受け箱を動かす。
                 self.resume_inbox = true;
@@ -20983,7 +20920,7 @@ impl TanacodeApp {
         }
         // この見回りで始められなかったエージェント（同じ見回りで、ほかの予約でも試し直さない）。
         let mut refused: HashSet<usize> = HashSet::new();
-        for message in self.scheduled.sending() {
+        for message in self.core.scheduled.sending() {
             // アップデートの区切りを待つ間は、新しい作業を始めない（閉じる前に始めて、また止めることになる）。
             if self.update_holds() {
                 break;
@@ -20993,7 +20930,7 @@ impl TanacodeApp {
                 .iter()
                 .position(|agent| agent.key == message.agent)
             else {
-                self.scheduled.remove(&message.id);
+                self.core.scheduled.remove(&message.id);
                 continue;
             };
             if self.agents[index].archived || self.agents[index].busy || refused.contains(&index) {
@@ -21022,7 +20959,7 @@ impl TanacodeApp {
             }
             // 人が入れた予約は、入れたときに拾った `@サーバー:URI` を依頼に渡す（エージェントの予約は字のまま）。
             if message.by == By::User {
-                self.agents[index].mentioned_resources = self.scheduled.resources(&message.id);
+                self.agents[index].mentioned_resources = self.core.scheduled.resources(&message.id);
             }
             let item = match message.by {
                 By::Agent => ChatItem::Mention {
@@ -21063,13 +21000,13 @@ impl TanacodeApp {
             let quotes = entry_quote::closed(message.quote.as_ref());
             self.open_request(index, &mut request, quotes);
             let task = match message.by {
-                By::User => Task::User(self.scheduled.parts(&message.id)),
+                By::User => Task::User(self.core.scheduled.parts(&message.id)),
                 By::Agent => Task::OwnNote,
                 By::UsageLimit | By::Update | By::Resume => Task::Resume,
                 By::Background => Task::App,
             };
             if task == Task::Resume
-                && let Some(origin) = self.wakeup_origins.get(&message.id)
+                && let Some(origin) = self.core.wakeup_origins.get(&message.id)
             {
                 self.agents[index].starting.work.clone_from(&origin.work);
             }
@@ -21080,7 +21017,7 @@ impl TanacodeApp {
                     // 予約した依頼は 1 つの作業として進め、途中では何も届けない。
                     self.agents[index].steer_place = None;
                     // 始められたので予約から消す（始める前に消すと、始められなかったときに本文を失う）。
-                    self.scheduled.remove(&message.id);
+                    self.core.scheduled.remove(&message.id);
                     if matches!(message.by, By::UsageLimit | By::Update | By::Resume) {
                         // 再開の予約が待つ状態から外れた。止めていた受け箱は、手が空いてから動く。
                         self.resume_inbox = true;
@@ -21095,7 +21032,7 @@ impl TanacodeApp {
                 Err(reason) if matches!(message.by, By::UsageLimit | By::Update | By::Resume) => {
                     // アプリが入れた再開の予約は、残すと受け箱を止め続けるので前からの動きのまま外し、止めていた受け箱を
                     // 動かす（本文はアプリの決まった文なので、外しても失わない）。
-                    self.scheduled.remove(&message.id);
+                    self.core.scheduled.remove(&message.id);
                     self.resume_inbox = true;
                     self.note_start_refused(index, reason);
                     refused.insert(index);
@@ -21127,9 +21064,12 @@ impl TanacodeApp {
     /// アーカイブしたエージェントの物は、戻すまで数えません（過ぎた時刻で見回り続けない）。
     fn next_schedule_at(&self, secs: u64) -> Option<u64> {
         let open = self.open_channels();
-        let waiting = self.scheduled.next_at(|channel| open.contains(channel));
+        let waiting = self
+            .core
+            .scheduled
+            .next_at(|channel| open.contains(channel));
         let held = ((self.reaping)()
-            && self.scheduled.sending().into_iter().any(|message| {
+            && self.core.scheduled.sending().into_iter().any(|message| {
                 self.agents
                     .iter()
                     .any(|agent| agent.key == message.agent && !agent.archived)
@@ -21145,12 +21085,13 @@ impl TanacodeApp {
     fn rewake_held_news(&mut self, index: usize) {
         let key = &self.agents[index].key;
         let held = self
+            .core
             .scheduled
             .sending()
             .iter()
             .any(|message| &message.agent == key);
         if held {
-            self.schedule_checked = 0;
+            self.core.schedule_checked = 0;
             self.ctx.request_repaint();
         }
     }
@@ -21159,7 +21100,7 @@ impl TanacodeApp {
     /// する）。次のメンションや依頼で、`--resume` で起こし直して続きから答えます。`secs` は今の UNIX 秒。
     /// 次に閉じる時刻に描き直しを頼み、手が空いている間も時刻どおりに閉じます。
     fn close_idle_lives(&mut self, secs: u64) {
-        let minutes = self.settings.live_idle_minutes;
+        let minutes = self.core.settings.live_idle_minutes;
         let mut next: Option<u64> = None;
         for index in 0..self.agents.len() {
             let background = self.background.running_count(&self.agents[index].key);
@@ -21206,25 +21147,22 @@ impl TanacodeApp {
         let key = self.agents[index].key.clone();
         let prompt = self.l.t("usage_resume_prompt");
         let base = self
+            .core
             .settings
             .usage_resume
             .then(|| crate::usage_resume::resume_at(hit.resets_at, retries, now))
             .flatten();
         let added = base.and_then(|base| {
-            let message = self
-                .scheduled
-                .add(&key, &prompt, base, By::UsageLimit, now)
-                .ok()?;
-            self.bind_resume(&message.id, Self::work_origin(&self.agents[index]));
-            self.usage_resume_seq += 1;
-            self.usage_resume_bases
-                .insert(message.id.clone(), (base, self.usage_resume_seq));
-            self.arrange_usage_resumes(base, now);
-            Some(message.id)
+            let origin = Self::work_origin(&self.agents[index]);
+            let channels = &self.channels;
+            self.core
+                .add_usage_resume(&key, &prompt, base, origin, now, |agent| {
+                    resume_depth(channels, agent)
+                })
         });
         // 並べたあとの時刻（親子でずらしたもの）を知らせる。
         let at = added
-            .and_then(|id| self.scheduled.get(&id))
+            .and_then(|id| self.core.scheduled.get(&id))
             .map(|message| message.at);
         let text = usage_limit_notice(&self.l, at, hit.resets_at, now);
         let agent = &mut self.agents[index];
@@ -21236,55 +21174,7 @@ impl TanacodeApp {
             at: now,
             resume_at: at,
         });
-        self.schedule_checked = 0;
-    }
-
-    /// 同じ時刻（`base` から `RESUME_STAGGER_SECS` の幅の中）に再開する、時刻を待っている予約を、親（チャンネルマスター）を先に、
-    /// `usage_resume::RESUME_STAGGER_SECS` ずつずらして並べ直します。並べる元の時刻と止まった順はメモリにだけ持ちます
-    /// （開き直したあとに入れた予約は、開き直す前の予約と並べません）。
-    fn arrange_usage_resumes(&mut self, base: u64, now: u64) {
-        use crate::scheduled::State;
-        let waiting: Vec<_> = self
-            .scheduled
-            .list(None)
-            .into_iter()
-            .filter(|message| message.by == By::UsageLimit && message.state == State::Waiting)
-            .collect();
-        self.usage_resume_bases
-            .retain(|id, _| waiting.iter().any(|message| &message.id == id));
-        // 幅 RESUME_STAGGER_SECS の中の時刻は同じとみなす（時刻の分からない上限で秒がずれても並べる）。
-        // 並べ始めるのは、その中でいちばん遅い元の時刻（どの予約も自分の元の時刻より前に再開しない。遅れは最大 59 秒）。
-        let group: Vec<(String, u32, u64, u64)> = waiting
-            .iter()
-            .filter_map(|message| {
-                let (at, order) = *self.usage_resume_bases.get(&message.id)?;
-                (at.abs_diff(base) < crate::usage_resume::RESUME_STAGGER_SECS).then(|| {
-                    let depth = self.resume_depth(&message.agent);
-                    (message.id.clone(), depth, order, at)
-                })
-            })
-            .collect();
-        let start = group.iter().map(|entry| entry.3).max().unwrap_or(base);
-        let entries = group
-            .into_iter()
-            .map(|(id, depth, order, _)| (id, depth, order))
-            .collect();
-        for (id, at) in crate::usage_resume::arrange(start, entries) {
-            if waiting
-                .iter()
-                .any(|message| message.id == id && message.at != at)
-            {
-                let _ = self.scheduled.reschedule(&id, at, now);
-            }
-        }
-    }
-
-    /// 再開を並べるときの親子の深さ。チャンネルのメンバー（マスターでない）は 1、マスターとチャンネルの無いエージェントは 0。
-    fn resume_depth(&self, key: &str) -> u32 {
-        let member = self.channels.iter().any(|channel| {
-            channel.master != key && channel.members.iter().any(|member| member == key)
-        });
-        u32::from(member)
+        self.core.schedule_checked = 0;
     }
 
     /// 利用枠からの再開を待っているか。待っている間は受け箱のメンションを送り出しません
@@ -21297,80 +21187,43 @@ impl TanacodeApp {
     /// 受け箱より先に送る予約（種類は `kinds`）が、まだ送られていないか（時刻を過ぎて人に任せたものは数えない）。予約の控えを見るので、
     /// 呼ぶ側が先に `refresh_schedule_cache` を呼ぶ。
     fn scheduled_ahead(&self, index: usize, kinds: &[By]) -> bool {
-        let key = &self.agents[index].key;
-        self.schedule_cache.1.iter().any(|message| {
-            &message.agent == key
-                && kinds.contains(&message.by)
-                && message.state != crate::scheduled::State::Missed
-        })
+        self.core.scheduled_ahead(&self.agents[index].key, kinds)
     }
 
     /// 予約の一覧の控え（予約の版が変わったときだけ、変わった行を読み直す。変わり目の記録が届かないときは全部）。
     fn refresh_schedule_cache(&mut self) {
-        let Some((revision, changed)) = self.scheduled.changes_since(self.schedule_cache.0) else {
-            self.schedule_cache = (self.scheduled.revision(), self.scheduled.list(None));
-            self.schedule_texts.clear();
-            return;
-        };
-        if changed.is_empty() {
-            return;
+        match self.core.refresh_schedule_cache() {
+            ScheduleChange::None => {}
+            ScheduleChange::All => self.schedule_texts.clear(),
+            ScheduleChange::Ids(ids) => self.schedule_texts.retain(|id, _| !ids.contains(id)),
         }
-        let ids: HashSet<String> = changed.into_iter().map(|(_, id)| id).collect();
-        let cache = &mut self.schedule_cache.1;
-        cache.retain(|message| !ids.contains(&message.id));
-        self.schedule_texts.retain(|id, _| !ids.contains(id));
-        cache.extend(ids.iter().filter_map(|id| self.scheduled.get(id)));
-        cache.sort_by_key(|message| (message.at, message.created_at));
-        self.schedule_cache.0 = revision;
     }
 
     /// 自動の再開の設定を変えます。切ったら待っている再開の予約をすべて取り消し、止めていた受け箱を動かします。
     fn set_usage_resume(&mut self, on: bool) {
-        if on == self.settings.usage_resume {
+        if on == self.core.settings.usage_resume {
             return;
         }
-        self.settings.usage_resume = on;
+        self.core.settings.usage_resume = on;
         if !on {
-            self.cancel_all_usage_resumes();
+            // 止めていた受け箱を動かす。
+            self.resume_inbox |= self.core.cancel_usage_resumes(None);
         }
         self.save_settings();
     }
 
     /// そのエージェントの、利用枠からの再開の予約を取り消します。
     fn cancel_usage_resumes(&mut self, index: usize) {
-        let key = &self.agents[index].key;
-        for message in self.scheduled.list(Some(key)) {
-            if message.by == By::UsageLimit {
-                self.scheduled.remove(&message.id);
-                // 止めていた受け箱を動かす（手がふさがっていれば、終わってから動く）。
-                self.resume_inbox = true;
-            }
-        }
-    }
-
-    /// 自動の再開を切った。待っている再開の予約をすべて取り消します。
-    fn cancel_all_usage_resumes(&mut self) {
-        for message in self.scheduled.list(None) {
-            if message.by == By::UsageLimit {
-                self.scheduled.remove(&message.id);
-                self.resume_inbox = true;
-            }
-        }
+        // 止めていた受け箱を動かす（手がふさがっていれば、終わってから動く）。
+        self.resume_inbox |= self
+            .core
+            .cancel_usage_resumes(Some(&self.agents[index].key));
     }
 
     /// 利用枠からの再開を待っているエージェントと、その時刻（左の一覧の印）。
     fn usage_resume_times(&mut self) -> HashMap<String, u64> {
         self.refresh_schedule_cache();
-        let mut times = HashMap::new();
-        for message in &self.schedule_cache.1 {
-            if message.by == By::UsageLimit && message.state != crate::scheduled::State::Missed {
-                times
-                    .entry(message.agent.clone())
-                    .and_modify(|at: &mut u64| *at = (*at).min(message.at))
-                    .or_insert(message.at);
-            }
-        }
-        times
+        self.core.usage_resume_times()
     }
 
     /// 裏のコマンドの知らせ（`By::Background`）で、手の空いたエージェントを起こします（予約の「手が空くのを待って送る」
@@ -21381,7 +21234,7 @@ impl TanacodeApp {
     /// 予約に戻し（消さない・届けた印を付けない）、`false` を返します。
     fn wake_for_background(&mut self, index: usize, id: &str, now: f64) -> bool {
         // ターンの区切りか次の依頼で、もう届けた。
-        if self.scheduled.get(id).is_none() {
+        if self.core.scheduled.get(id).is_none() {
             return true;
         }
         let Some(wake) = self.background_wake(index) else {
@@ -21399,7 +21252,7 @@ impl TanacodeApp {
         let task = match work {
             Some(work) => {
                 if let Some(origin) = self.works.origin(&work).cloned() {
-                    self.wakeup_origins.insert(id.to_owned(), origin);
+                    self.core.wakeup_origins.insert(id.to_owned(), origin);
                 }
                 self.agents[index].starting.work = work;
                 Task::Resume
@@ -21409,7 +21262,7 @@ impl TanacodeApp {
         match self.start_run(index, item, Request::Prompt(prompt), &title, task, now) {
             Ok(()) => {
                 for message in &left {
-                    self.scheduled.remove(message);
+                    self.core.scheduled.remove(message);
                 }
                 self.take_wakeup_origin(index, id);
                 self.save_agent(index);
@@ -21433,6 +21286,7 @@ impl TanacodeApp {
         let taken = self.background.take(&key);
         // この起動の作業の知らせは `take` が予約から消した。残るのは前の起動が残した物と、もう無い作業の物。
         let left: Vec<crate::scheduled::Message> = self
+            .core
             .scheduled
             .list(Some(&key))
             .into_iter()
@@ -21466,6 +21320,7 @@ impl TanacodeApp {
     /// 直すので、始められるまで同じわけを重ねない。わけが変われば新しいわけを出す。始められたら `start_run` が印を外す）。
     fn note_start_refused(&mut self, index: usize, reason: &'static str) {
         if self
+            .core
             .schedule_refused
             .insert((self.agents[index].key.clone(), reason))
         {
@@ -21487,18 +21342,12 @@ impl TanacodeApp {
         }
     }
 
-    /// 再開の予約 `id` が続ける作業を、予約を入れたときに決めます。始まる前に別の作業が動いても変わりません。
-    fn bind_resume(&mut self, id: &str, origin: crate::scheduled::Origin) {
-        self.scheduled
-            .set_origin(crate::scheduled::OriginOf::Message, id, Some(&origin));
-        self.wakeup_origins.insert(id.to_owned(), origin);
-    }
-
     /// 開いた直後、まだ何も始めないうちに、前回止まった作業を読みます。
     fn read_stopped_works(&mut self) {
         for agent in &mut self.agents {
             if agent.resume_offer {
                 agent.stopped = self
+                    .core
                     .scheduled
                     .origin(crate::scheduled::OriginOf::Agent, &agent.key);
             }
@@ -21514,7 +21363,7 @@ impl TanacodeApp {
         if agent.resume_offer {
             return;
         }
-        self.scheduled.set_origin(
+        self.core.scheduled.set_origin(
             crate::scheduled::OriginOf::Agent,
             &agent.key,
             Some(&Self::work_origin(agent)),
@@ -21524,7 +21373,7 @@ impl TanacodeApp {
     /// 予約 `id` で始めた作業に、予約したときのきっかけの投稿を引き継がせます。投稿かチャンネルがもう無ければ引き継がず、
     /// 1 対 1 の作業と同じく会話にカードを出します。
     fn take_wakeup_origin(&mut self, index: usize, id: &str) {
-        let origin = self.wakeup_origins.remove(id).filter(|origin| {
+        let origin = self.core.wakeup_origins.remove(id).filter(|origin| {
             let (channel, post) = &origin.post;
             self.channels
                 .iter()
@@ -21541,61 +21390,13 @@ impl TanacodeApp {
     /// エージェントが新しく予約した起こしに、そのときのきっかけの投稿を覚えます（予約が変わったときだけ見る）。
     fn note_wakeup_origins(&mut self) {
         self.refresh_schedule_cache();
-        let revision = self.schedule_cache.0;
-        if revision == self.wakeup_revision {
-            return;
-        }
-        // 前に合わせたあとに変わった予約だけを見る（変わり目の記録が届かないときは全部）。控えに入っている版までの物。
-        let changed: Option<HashSet<String>> = self
-            .scheduled
-            .changes_since(self.wakeup_revision)
-            .map(|(_, changed)| {
-                changed
-                    .into_iter()
-                    .filter(|(at, _)| *at <= revision)
-                    .map(|(_, id)| id)
-                    .collect()
-            });
-        self.wakeup_revision = revision;
-        let messages = &self.schedule_cache.1;
-        self.wakeup_origins.retain(|id, _| {
-            changed
-                .as_ref()
-                .is_some_and(|changed| !changed.contains(id))
-                || messages.iter().any(|message| &message.id == id)
+        let agents = &self.agents;
+        self.core.note_wakeup_origins(|key| {
+            agents
+                .iter()
+                .find(|agent| agent.key == key)
+                .map(Self::work_origin)
         });
-        for message in messages.iter().filter(|message| {
-            message.by != By::User
-                && changed
-                    .as_ref()
-                    .is_none_or(|changed| changed.contains(&message.id))
-        }) {
-            if self.wakeup_origins.contains_key(&message.id) {
-                continue;
-            }
-            use crate::scheduled::OriginOf;
-            // 前の起動が保存した物を先に見る。止まった作業の続きは、その作業のきっかけを引き継ぐ（予約に書く前に閉じたときも、
-            // 開き直したあとに人が「再開」を押したときも）。
-            let saved = self
-                .scheduled
-                .origin(OriginOf::Message, &message.id)
-                .or_else(|| {
-                    matches!(message.by, By::Update | By::Resume)
-                        .then(|| self.scheduled.origin(OriginOf::Agent, &message.agent))
-                        .flatten()
-                });
-            let running = || {
-                self.agents
-                    .iter()
-                    .find(|agent| agent.key == message.agent)
-                    .map(Self::work_origin)
-            };
-            if let Some(origin) = saved.or_else(running) {
-                self.scheduled
-                    .set_origin(OriginOf::Message, &message.id, Some(&origin));
-                self.wakeup_origins.insert(message.id.clone(), origin);
-            }
-        }
     }
 
     /// 入力欄の上に、選んでいるエージェントへの予約を並べます（ComposerTray の一覧の箱）。
@@ -21604,6 +21405,7 @@ impl TanacodeApp {
         let key = self.agent().key.clone();
         self.refresh_schedule_cache();
         let messages: Vec<_> = self
+            .core
             .schedule_cache
             .1
             .iter()
@@ -21669,12 +21471,13 @@ impl TanacodeApp {
         );
         match action {
             Some(composer::TrayAction::Button(index, ScheduleButton::SendNow)) => {
-                self.scheduled.send_now(&messages[index].id);
+                let id = messages[index].id.clone();
+                let _ = self.command(Command::SendScheduled { id });
                 self.agent_mut().to_latest = true;
-                self.schedule_checked = 0;
             }
             Some(composer::TrayAction::Schedule(index, _, at)) => {
                 if self
+                    .core
                     .scheduled
                     .reschedule(&messages[index].id, at, now)
                     .is_err()
@@ -21683,8 +21486,8 @@ impl TanacodeApp {
                 }
             }
             Some(composer::TrayAction::Button(index, ScheduleButton::Cancel)) => {
-                let parts = self.scheduled.parts(&messages[index].id);
-                let removed = self.scheduled.remove(&messages[index].id);
+                let parts = self.core.scheduled.parts(&messages[index].id);
+                let removed = self.core.scheduled.remove(&messages[index].id);
                 if removed
                     .as_ref()
                     .is_some_and(|m| matches!(m.by, By::UsageLimit | By::Update | By::Resume))
@@ -21812,12 +21615,17 @@ impl TanacodeApp {
     /// `update_wait::RESUME_AFTER_SECS` 秒あと。
     fn resume_interrupted(&mut self, index: usize) {
         let key = self.agents[index].key.clone();
-        let waiting = self.scheduled.list(Some(&key)).into_iter().any(|message| {
-            message.by == By::Resume && message.state != crate::scheduled::State::Missed
-        });
+        let waiting = self
+            .core
+            .scheduled
+            .list(Some(&key))
+            .into_iter()
+            .any(|message| {
+                message.by == By::Resume && message.state != crate::scheduled::State::Missed
+            });
         if !waiting {
             let now = store::now_secs();
-            let added = self.scheduled.add(
+            let added = self.core.scheduled.add(
                 &key,
                 &self.l.t("interrupted_resume_prompt"),
                 now + crate::update_wait::RESUME_AFTER_SECS,
@@ -21826,9 +21634,9 @@ impl TanacodeApp {
             );
             if let Ok(message) = added {
                 let stopped = self.agents[index].stopped.clone().unwrap_or_default();
-                self.bind_resume(&message.id, stopped);
+                self.core.bind_resume(&message.id, stopped);
             }
-            self.schedule_checked = 0;
+            self.core.schedule_checked = 0;
         }
         // 続きは少しあとに始まるので、押したときに一番下へ動かしておく（始まれば、そのまま付いていく）。
         self.agents[index].to_latest = true;
@@ -22258,7 +22066,8 @@ impl TanacodeApp {
                 // （前のフレームの層。窓を足しても、ここに並べ直さなくてよい）。
                 let modal = ctx.memory(|memory| memory.top_modal_layer().is_some());
                 let ready = !self.channels.is_empty()
-                    || (self.default_connection().is_some() && !self.templates.is_empty());
+                    || (self.core.default_connection().is_some()
+                        && !self.core.templates.is_empty());
                 if !modal && self.channel_draft.is_none() && ready {
                     // 右クリックのメニューや選ぶ欄を開いたままなら、窓の後ろに残らないよう閉じる。
                     egui::Popup::close_all(ctx);
@@ -22835,13 +22644,13 @@ impl TanacodeApp {
     /// 「やること」のうち、まだ済んでいないリストの進み具合を出す。読み直すのはメモが書き換わったときだけ。
     fn todo_tray(&mut self, ui: &mut Ui) {
         let key = self.agent().key.clone();
-        let revision = self.memo.revision();
+        let revision = self.core.memo.revision();
         let fresh = self
             .todo_cache
             .as_ref()
             .is_some_and(|(cached, seen, _)| cached == &key && *seen == revision);
         if !fresh {
-            let lists = self.memo.lists(&key, false).unwrap_or_default();
+            let lists = self.core.memo.lists(&key, false).unwrap_or_default();
             self.todo_cache = Some((key, revision, memo::todo_progress(&lists)));
         }
         let Some((_, _, progress)) = &self.todo_cache else {
@@ -22964,7 +22773,7 @@ impl TanacodeApp {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         let owner = self.workspace_name();
         let (as_list, as_tree) = (self.l.t("scm_view_list"), self.l.t("scm_view_tree"));
-        let current = self.settings.scm_layout.unwrap_or_default();
+        let current = self.core.settings.scm_layout.unwrap_or_default();
         let mut layout = current;
         list::panel_header(
             ui,
@@ -22997,7 +22806,7 @@ impl TanacodeApp {
         // 知らない値（後の版で選んだ見せ方）のときは一覧で見せ、選び直すまで保存し直さない。
         // 一覧のまま「一覧」を押しても変わらないので保存せず、DB の値が残る（方針どおり。ツリーを選べば保存する）。
         if layout != current {
-            self.settings.scm_layout = Some(layout);
+            self.core.settings.scm_layout = Some(layout);
             self.save_settings();
         }
         // 閉じたウォークスルーは、作り直されるまでここから開き直せる。
@@ -23115,7 +22924,7 @@ impl TanacodeApp {
     ) {
         use crate::post_search::MAX_HITS;
         let (generation, slot) = search.begin();
-        match self.db.as_ref().map(|db| (db.file_path(), db)) {
+        match self.core.db.as_ref().map(|db| (db.file_path(), db)) {
             // ふつうは、データベースのファイルを読むだけのつながりで、裏の糸で探す。
             Some((Some(path), _)) => {
                 let ctx = self.ctx.clone();
@@ -23478,7 +23287,7 @@ impl TanacodeApp {
             }
         }
         // エージェント定義。押すと、直す窓を開く。
-        for template in &self.templates {
+        for template in &self.core.templates {
             entries.push(Entry {
                 target: Target::Template(template.id.clone()),
                 name: format!("@{}", template.name),
@@ -23527,7 +23336,7 @@ impl TanacodeApp {
                 self.paint_avatar(ui, rect, &Member::Agent(key.clone()));
             }
             crate::quick_switch::Target::Template(id) => {
-                if let Some(template) = self.templates.iter().find(|t| &t.id == id) {
+                if let Some(template) = self.core.templates.iter().find(|t| &t.id == id) {
                     self.paint_template_avatar(ui, rect, template);
                 }
             }
@@ -23846,7 +23655,7 @@ impl TanacodeApp {
 
     /// 閉じるときに更新する設定で、用意できた新しいバージョンがあるか（作業中のエージェントがいれば、閉じる前に区切りを待つ）。
     fn updates_on_quit(&self) -> bool {
-        self.settings.update_on_quit
+        self.core.settings.update_on_quit
             && self.updater.as_ref().is_some_and(|updater| {
                 matches!(updater.status(), crate::app_update::Status::Ready(_))
             })
@@ -24110,7 +23919,7 @@ impl TanacodeApp {
         self.save_all();
         self.stop_language_servers();
         let upgrading = !self.quit_plain
-            && (self.update_relaunch || self.settings.update_on_quit)
+            && (self.update_relaunch || self.core.settings.update_on_quit)
             && self
                 .updater
                 .as_ref()
@@ -24154,8 +23963,10 @@ impl TanacodeApp {
     /// 戻した許可に当たる「許可しました」の知らせが受け箱に残っていれば取り除く（遅れて届くと、モデルが同じ呼び出しを
     /// もう一度して、許可がもう使われたあとの確認が出るため）。
     fn restore_update_grants(&mut self, index: usize, id: &str) {
-        let grants =
-            crate::update_wait::grants_from_json(&self.scheduled.grants(id), store::now_secs());
+        let grants = crate::update_wait::grants_from_json(
+            &self.core.scheduled.grants(id),
+            store::now_secs(),
+        );
         if grants.is_empty() {
             return;
         }
@@ -24250,24 +24061,32 @@ impl TanacodeApp {
                 })
                 .unwrap_or_default();
             if !grants.is_empty() {
-                self.scheduled
+                self.core
+                    .scheduled
                     .set_grants(&id, &crate::update_wait::grants_to_json(&grants, now));
             }
         }
-        self.schedule_checked = 0;
+        self.core.schedule_checked = 0;
     }
 
     /// そのエージェントの、アップデートのあとに続ける予約（1 つだけ）。無ければ入れて、その ID を返します。
     /// 止まった時点で入れておくので、閉じる途中で落ちても、次に開いたときにこの予約で続けられる（遅れても送る）。
     fn ensure_update_resume(&mut self, key: &str) -> Option<String> {
         // 送らなかった（前の版で「時刻を過ぎていた」になった）ものは無いとみなし、新しく入れる。
-        if let Some(message) = self.scheduled.list(Some(key)).into_iter().find(|message| {
-            message.by == By::Update && message.state != crate::scheduled::State::Missed
-        }) {
+        if let Some(message) = self
+            .core
+            .scheduled
+            .list(Some(key))
+            .into_iter()
+            .find(|message| {
+                message.by == By::Update && message.state != crate::scheduled::State::Missed
+            })
+        {
             return Some(message.id);
         }
         let now = store::now_secs();
         let message = self
+            .core
             .scheduled
             .add(
                 key,
@@ -24283,18 +24102,19 @@ impl TanacodeApp {
             )
             .ok()?;
         if let Some(index) = self.agent_index(key) {
-            self.bind_resume(&message.id, Self::work_origin(&self.agents[index]));
+            self.core
+                .bind_resume(&message.id, Self::work_origin(&self.agents[index]));
         }
-        self.schedule_checked = 0;
+        self.core.schedule_checked = 0;
         Some(message.id)
     }
 
     /// そのエージェントの、アップデートのあとに続ける予約を外します（止まらずに終えた・人が止めた・アーカイブした）。
     /// 外したら、続きを待って止めていた受け箱を動かします。
     fn drop_update_resume(&mut self, key: &str) {
-        for message in self.scheduled.list(Some(key)) {
+        for message in self.core.scheduled.list(Some(key)) {
             if message.by == By::Update {
-                self.scheduled.remove(&message.id);
+                self.core.scheduled.remove(&message.id);
                 self.resume_inbox = true;
             }
         }
@@ -24939,7 +24759,7 @@ impl TanacodeApp {
             if let Some(used) = answer
                 && let Some(link) = self.browsers.answer_offer(&agent, offer.id, used)
             {
-                let mut links = self.settings.credential_links.clone();
+                let mut links = self.core.settings.credential_links.clone();
                 links.push(link);
                 self.set_credential_links(links);
             }
@@ -25340,7 +25160,7 @@ impl TanacodeApp {
             items.sort_by(|a, b| b.tokens.cmp(&a.tokens).then(a.order.cmp(&b.order)));
         }
         let (tokens, window) = self.context_usage();
-        let auto_compact = self.settings.auto_compact;
+        let auto_compact = self.core.settings.auto_compact;
         let largest = items
             .iter()
             .map(|item| item.tokens)
@@ -25429,7 +25249,7 @@ impl TanacodeApp {
 
     fn memo_tab(&mut self, ui: &mut Ui) {
         let key = self.agent().key.clone();
-        let revision = self.memo.revision();
+        let revision = self.core.memo.revision();
         let show_closed = self.memo_view.show_closed;
         if self.memo_view.loaded.as_ref() != Some(&(key.clone(), revision, show_closed)) {
             let same_agent = self
@@ -25437,11 +25257,11 @@ impl TanacodeApp {
                 .loaded
                 .as_ref()
                 .is_some_and(|(loaded, ..)| loaded == &key);
-            self.memo_view.lists = self.memo.lists(&key, show_closed).unwrap_or_default();
+            self.memo_view.lists = self.core.memo.lists(&key, show_closed).unwrap_or_default();
             if same_agent {
                 let open: Vec<i64> = self.memo_view.open.keys().copied().collect();
                 for card in open {
-                    let notes = self.memo.notes(card).unwrap_or_default();
+                    let notes = self.core.memo.notes(card).unwrap_or_default();
                     self.memo_view.open.insert(card, notes);
                 }
             } else {
@@ -25499,12 +25319,12 @@ impl TanacodeApp {
         if let Some(card) = toggle
             && self.memo_view.open.remove(&card).is_none()
         {
-            let notes = self.memo.notes(card).unwrap_or_default();
+            let notes = self.core.memo.notes(card).unwrap_or_default();
             self.memo_view.open.insert(card, notes);
         }
         let result = match (remove, list_change) {
             (Some((card, removed)), _) => {
-                let result = self.memo.set_card_removed(card, removed);
+                let result = self.core.memo.set_card_removed(card, removed);
                 if removed && result.is_ok() {
                     self.toasts.undoable(
                         Icon::Close,
@@ -25514,7 +25334,7 @@ impl TanacodeApp {
                 }
                 result
             }
-            (_, Some((list, deleted))) => self.memo.set_list_deleted(list, deleted),
+            (_, Some((list, deleted))) => self.core.memo.set_list_deleted(list, deleted),
             _ => Ok(()),
         };
         if let Err(error) = result {
@@ -25557,7 +25377,7 @@ impl TanacodeApp {
                 .show(ui);
             return;
         };
-        let revision = self.memo.revision();
+        let revision = self.core.memo.revision();
         let show_closed = self.overview_view.show_closed;
         if self.overview_view.loaded.as_ref() != Some(&(channel.clone(), revision, show_closed)) {
             let same_channel = self
@@ -25566,11 +25386,11 @@ impl TanacodeApp {
                 .as_ref()
                 .is_some_and(|(loaded, ..)| loaded == &channel);
             self.overview_view.cards =
-                channel_memo::cards(&self.memo, &channel, show_closed).unwrap_or_default();
+                channel_memo::cards(&self.core.memo, &channel, show_closed).unwrap_or_default();
             if same_channel {
                 let open: Vec<i64> = self.overview_view.open.keys().copied().collect();
                 for card in open {
-                    let notes = channel_memo::notes(&self.memo, card).unwrap_or_default();
+                    let notes = channel_memo::notes(&self.core.memo, card).unwrap_or_default();
                     self.overview_view.open.insert(card, notes);
                 }
             } else {
@@ -25638,16 +25458,16 @@ impl TanacodeApp {
         let result = match action {
             OverviewAction::Toggle(card) => {
                 if self.overview_view.open.remove(&card).is_none() {
-                    let notes = channel_memo::notes(&self.memo, card).unwrap_or_default();
+                    let notes = channel_memo::notes(&self.core.memo, card).unwrap_or_default();
                     self.overview_view.open.insert(card, notes);
                 }
                 Ok(())
             }
             OverviewAction::Check(card, checked) => {
-                channel_memo::set_checked_by_user(&self.memo, card, checked)
+                channel_memo::set_checked_by_user(&self.core.memo, card, checked)
             }
             OverviewAction::Remove(card, removed) => {
-                let result = channel_memo::set_removed_by_user(&self.memo, card, removed);
+                let result = channel_memo::set_removed_by_user(&self.core.memo, card, removed);
                 if removed && result.is_ok() {
                     self.toasts.undoable(
                         Icon::Close,
@@ -25665,7 +25485,7 @@ impl TanacodeApp {
             }
             OverviewAction::Save => match self.overview_view.editing.take() {
                 Some((card, title, body)) => {
-                    channel_memo::edit_by_user(&self.memo, card, &title, &body)
+                    channel_memo::edit_by_user(&self.core.memo, card, &title, &body)
                 }
                 None => Ok(()),
             },
@@ -25679,7 +25499,7 @@ impl TanacodeApp {
                     .drafts
                     .remove(&(channel.clone(), section.as_str()))
                     .unwrap_or_default();
-                channel_memo::add_by_user(&self.memo, &channel, section, &title)
+                channel_memo::add_by_user(&self.core.memo, &channel, section, &title)
             }
             OverviewAction::Thread(root) => {
                 self.go_to(&channel, Some(root));
@@ -25864,7 +25684,7 @@ impl TanacodeApp {
             return;
         }
         self.usage_files_at = Some(now);
-        let profiles = self.settings.connections.clone();
+        let profiles = self.core.settings.connections.clone();
         std::thread::spawn(move || crate::provider::refresh_usage_limits(&profiles));
     }
 
@@ -25916,6 +25736,7 @@ impl TanacodeApp {
         if self.settings_page.is_none() {
             // 開いたときに、登録した接続がつながるかを確かめ直す。
             let ids: Vec<String> = self
+                .core
                 .settings
                 .connections
                 .iter()
@@ -26043,7 +25864,7 @@ impl TanacodeApp {
     fn templates_page(&mut self, ui: &mut Ui) {
         ui.add_space(tokens::SP_4);
         section_title(ui, self.l.t("templates"));
-        if self.templates.is_empty() {
+        if self.core.templates.is_empty() {
             if no_templates(ui, &self.l) {
                 self.new_template();
             }
@@ -26053,7 +25874,7 @@ impl TanacodeApp {
         let edit = self.l.t("agent_profile_title");
         let mut open = None;
         let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, tokens::SP_2);
-        for template in &self.templates {
+        for template in &self.core.templates {
             let title = format!("@{}", template.name);
             let uses = self.template_uses(template);
             let paint = |ui: &Ui, rect: Rect| self.paint_template_avatar(ui, rect, template);
@@ -26084,6 +25905,7 @@ impl TanacodeApp {
             return;
         };
         let Some(name) = self
+            .core
             .connection_profile(&id)
             .map(|profile| profile.name.clone())
         else {
@@ -26124,6 +25946,7 @@ impl TanacodeApp {
             return;
         };
         let Some(name) = self
+            .core
             .connection_profile(&id)
             .map(|profile| profile.name.clone())
         else {
@@ -26207,16 +26030,19 @@ impl TanacodeApp {
         section_title(ui, self.l.t("settings_connections"));
         note(ui, self.l.t("connections_help"));
         ui.add_space(tokens::SP_4);
-        let default_id = self.default_connection().map(|profile| profile.id.clone());
+        let default_id = self
+            .core
+            .default_connection()
+            .map(|profile| profile.id.clone());
         let mut edit = None;
         let mut remove = None;
         let mut login = None;
-        if self.settings.connections.is_empty() {
+        if self.core.settings.connections.is_empty() {
             status_ui::EmptyState::new(Icon::Plug, &self.l.t("connections_empty_title"))
                 .body(&self.l.t("connections_empty"))
                 .show(ui);
         }
-        for profile in &self.settings.connections {
+        for profile in &self.core.settings.connections {
             let state = if self.models_pending.contains(&profile.id) {
                 (self.l.t("checking"), theme::TEXT_SECONDARY)
             } else {
@@ -26358,7 +26184,9 @@ impl TanacodeApp {
                     base_url: String::new(),
                     key: String::new(),
                     claude_dir: String::new(),
-                    color: crate::settings::ProfileColor::next_free(&self.settings.connections),
+                    color: crate::settings::ProfileColor::next_free(
+                        &self.core.settings.connections,
+                    ),
                     remote_control: false,
                     cli_mcp: false,
                     server: Default::default(),
@@ -26370,6 +26198,7 @@ impl TanacodeApp {
         }
         for kind in [ProviderKind::Claude, ProviderKind::Codex] {
             if self
+                .core
                 .settings
                 .connections
                 .iter()
@@ -26378,14 +26207,14 @@ impl TanacodeApp {
                 self.cli_section(ui, width, kind);
             }
         }
-        if self.settings.connections.is_empty() {
+        if self.core.settings.connections.is_empty() {
             return;
         }
         // 新しいエージェントと、接続を選んでいないエージェントが使う接続 → モデル → エフォート。
         widgets::form_label(ui, &self.l.t("default_connection_model"), None);
-        let kind = self.default_connection().map(|profile| profile.kind);
+        let kind = self.core.default_connection().map(|profile| profile.kind);
         let mut connection = default_id.clone();
-        let mut model = (!self.model.is_empty()).then(|| self.model.clone());
+        let mut model = (!self.core.model.is_empty()).then(|| self.core.model.clone());
         let mut effort = kind.and_then(|kind| self.default_effort(kind));
         let connections = self.connection_items();
         let models = self.model_list(default_id.as_deref());
@@ -26400,18 +26229,18 @@ impl TanacodeApp {
         )
         .show(ui, &mut connection, &mut model, &mut effort);
         if output.connection_changed {
-            self.settings.provider = connection;
-            self.settings.effort = None;
-            self.model.clear();
+            self.core.settings.provider = connection;
+            self.core.settings.effort = None;
+            self.core.model.clear();
             self.persist();
             self.refresh_models();
         } else {
             if output.model_changed {
-                self.model = model.unwrap_or_default();
+                self.core.model = model.unwrap_or_default();
                 self.persist();
             }
             if output.effort_changed {
-                self.settings.effort = effort;
+                self.core.settings.effort = effort;
                 self.persist();
             }
             if output.refresh
@@ -26428,7 +26257,8 @@ impl TanacodeApp {
 
     /// ModelPicker の接続の列（種類のアイコン＋名前。Claude の接続が 2 つ以上なら、名前の右に色の点）。
     fn connection_items(&self) -> Vec<SelectItem<'static, Option<String>>> {
-        self.settings
+        self.core
+            .settings
             .connections
             .iter()
             .map(|profile| {
@@ -26444,7 +26274,7 @@ impl TanacodeApp {
 
     /// 接続 `profile` の色の点と、読み上げに使う色の名前（出さないときは `None`。`settings::profile_dot`）。
     fn profile_dot(&self, profile: &ConnectionProfile) -> Option<(Color32, String)> {
-        crate::settings::profile_dot(profile, &self.settings.connections)
+        crate::settings::profile_dot(profile, &self.core.settings.connections)
             .map(|color| (color.color32(), self.profile_color_name(color)))
     }
 
@@ -26457,7 +26287,7 @@ impl TanacodeApp {
 
     /// ModelPicker のモデルの列（`connection` の接続のモデルの一覧）。
     fn model_list(&self, connection: Option<&str>) -> ModelList<'static> {
-        let Some(profile) = connection.and_then(|id| self.connection_profile(id)) else {
+        let Some(profile) = connection.and_then(|id| self.core.connection_profile(id)) else {
             return ModelList::Ready(Vec::new());
         };
         let icon = kind_icon(profile.kind);
@@ -26498,7 +26328,8 @@ impl TanacodeApp {
 
     /// 既定のエフォートのうち、`kind` の接続で選べるもの（選べなければモデルの既定）。
     fn default_effort(&self, kind: ProviderKind) -> Option<String> {
-        self.settings
+        self.core
+            .settings
             .effort
             .as_deref()
             .and_then(|effort| provider::clean_effort(kind, effort))
@@ -26733,7 +26564,7 @@ impl TanacodeApp {
     /// 設定の窓は閉じ、ターミナルを見せます。
     /// エージェントがまだ 0 件（初回の案内）ならターミナルを出す場所が無いので、コマンドをコピーして実行を案内します。
     fn login_cli(&mut self, ctx: &egui::Context, id: &str) {
-        let Some(profile) = self.connection_profile(id).cloned() else {
+        let Some(profile) = self.core.connection_profile(id).cloned() else {
             return;
         };
         let dir = provider::claude_dir(&profile.claude_dir).ok().flatten();
@@ -26811,8 +26642,8 @@ impl TanacodeApp {
             },
         };
         self.put_connection(profile);
-        if self.default_connection().is_none() || self.settings.provider.is_none() {
-            self.settings.provider = Some(id.clone());
+        if self.core.default_connection().is_none() || self.core.settings.provider.is_none() {
+            self.core.settings.provider = Some(id.clone());
         }
         self.save_settings();
         self.refresh_models_for(&id);
@@ -26838,6 +26669,7 @@ impl TanacodeApp {
     /// ここを通し、前のサーバーから読んだ物と、動かしているサーバーを今の設定に合わせます。
     fn put_connection(&mut self, profile: ConnectionProfile) {
         let before = match self
+            .core
             .settings
             .connections
             .iter_mut()
@@ -26854,11 +26686,11 @@ impl TanacodeApp {
                 Some(std::mem::replace(existing, profile))
             }
             None => {
-                self.settings.connections.push(profile);
+                self.core.settings.connections.push(profile);
                 None
             }
         };
-        provider::server_settings_changed(before.as_ref(), &self.settings.connections);
+        provider::server_settings_changed(before.as_ref(), &self.core.settings.connections);
     }
 
     /// 接続を消します（キーチェーンのキーも消す）。その接続を選んでいたエージェントは既定に戻ります。
@@ -26868,6 +26700,7 @@ impl TanacodeApp {
 
     fn try_remove_connection(&mut self, id: &str) -> Result<(), String> {
         let Some(position) = self
+            .core
             .settings
             .connections
             .iter()
@@ -26875,20 +26708,21 @@ impl TanacodeApp {
         else {
             return Ok(());
         };
-        let profile = self.settings.connections.remove(position);
-        provider::server_settings_changed(Some(&profile), &self.settings.connections);
+        let profile = self.core.settings.connections.remove(position);
+        provider::server_settings_changed(Some(&profile), &self.core.settings.connections);
         if profile.kind.accepts_key() {
             let _ = provider::remove_key(id);
         }
         self.models_by_connection.remove(id);
         self.models_known.remove(id);
-        if self.settings.provider.as_deref() == Some(id) {
-            self.settings.provider = self
+        if self.core.settings.provider.as_deref() == Some(id) {
+            self.core.settings.provider = self
+                .core
                 .settings
                 .connections
                 .first()
                 .map(|profile| profile.id.clone());
-            self.model.clear();
+            self.core.model.clear();
             self.refresh_models();
         }
         let mut written = Ok(());
@@ -26923,10 +26757,10 @@ impl TanacodeApp {
         }
         ui.add_space(tokens::SP_8);
         section_title(ui, self.l.t("update"));
-        let mut on = self.settings.update_on_quit;
+        let mut on = self.core.settings.update_on_quit;
         check(ui, &mut on, self.l.t("update_on_quit"));
-        if on != self.settings.update_on_quit {
-            self.settings.update_on_quit = on;
+        if on != self.core.settings.update_on_quit {
+            self.core.settings.update_on_quit = on;
             self.save_settings();
         }
     }
@@ -26950,10 +26784,11 @@ impl TanacodeApp {
         self.remote_server = None;
         // 遠隔操作をオフにしている間は、スマホへは何も送らない（tanacode と同じ。口を捨てると送る係も止まる）
         self.push_sender = None;
-        if !self.settings.remote_enabled {
+        if !self.core.settings.remote_enabled {
             return;
         }
-        let Some(rp) = crate::remote_auth::RelyingParty::from_url(&self.settings.remote_url) else {
+        let Some(rp) = crate::remote_auth::RelyingParty::from_url(&self.core.settings.remote_url)
+        else {
             return;
         };
         let l = &self.l;
@@ -26961,7 +26796,7 @@ impl TanacodeApp {
             self.rt.handle(),
             self.remote_auth.clone(),
             rp,
-            self.settings.remote_port,
+            self.core.settings.remote_port,
             self.remote_app.link(),
             |key| l.t(key),
             Some(self.ctx.clone()),
@@ -27226,7 +27061,7 @@ impl TanacodeApp {
         {
             return url.clone();
         }
-        let url: Arc<str> = avatar::data_url(&avatar, fallback, self.avatars_dir.as_deref())
+        let url: Arc<str> = avatar::data_url(&avatar, fallback, self.core.avatars_dir.as_deref())
             .unwrap_or_default()
             .into();
         *kept = Some((id, url.clone()));
@@ -27285,7 +27120,7 @@ impl TanacodeApp {
             groups.push(json!({ "id": "", "name": "", "agents": others }));
         }
         let list = json!({
-            "me": { "name": self.user_name(), "status": self.presence.status().id() },
+            "me": { "name": self.user_name(), "status": self.core.presence.status().id() },
             "unread": self.phone_unread(),
             "channels": groups,
             "archived": self.archived_channel_count.unwrap_or_default(),
@@ -27419,7 +27254,7 @@ impl TanacodeApp {
             terminals,
             browsers,
             tools,
-            attached_files: self.post_images_dir.clone(),
+            attached_files: self.core.post_images_dir.clone(),
         }
     }
 
@@ -27623,10 +27458,10 @@ impl TanacodeApp {
                 .small()
                 .color(theme::DANGER),
         );
-        let mut enabled = self.settings.remote_enabled;
+        let mut enabled = self.core.settings.remote_enabled;
         check(ui, &mut enabled, self.l.t("remote_enabled"));
-        if enabled != self.settings.remote_enabled {
-            self.settings.remote_enabled = enabled;
+        if enabled != self.core.settings.remote_enabled {
+            self.core.settings.remote_enabled = enabled;
             self.save_settings();
             self.apply_remote();
         }
@@ -27656,7 +27491,7 @@ impl TanacodeApp {
         if let Some(error) = &self.remote_form.error {
             ui.prose(RichText::new(error).color(theme::DANGER));
         }
-        let status = match (&self.remote_server, self.settings.remote_enabled) {
+        let status = match (&self.remote_server, self.core.settings.remote_enabled) {
             (_, false) => self.l.t("remote_status_off"),
             (None, true) => self.l.t("remote_status_no_url"),
             (Some(server), true) => match server.status() {
@@ -27697,8 +27532,8 @@ impl TanacodeApp {
         };
         self.remote_form.error = None;
         self.remote_form.url = url.clone();
-        self.settings.remote_url = url;
-        self.settings.remote_port = port;
+        self.core.settings.remote_url = url;
+        self.core.settings.remote_port = port;
         self.save_settings();
         self.apply_remote();
     }
@@ -27749,7 +27584,7 @@ impl TanacodeApp {
         // 秒を数えるため、受付の間は 1 秒ごとに描き直す
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_secs(1));
-        let link = format!("{}/#pair={}", self.settings.remote_url, view.code);
+        let link = format!("{}/#pair={}", self.core.settings.remote_url, view.code);
         self.remote_qr(ui, &link);
         ui.add(Prose::new(RichText::new(&link).monospace().small()).selectable(true));
         ui.prose(
@@ -28238,9 +28073,9 @@ impl TanacodeApp {
                         mcp::ServerState::Connected(tools) => {
                             for tool in tools {
                                 let id = permission::mcp_tool_id(&server.name, &tool.name);
-                                let mut on = self.settings.always_allow.contains(&id);
+                                let mut on = self.core.settings.always_allow.contains(&id);
                                 // 「渡す」の印（外すと、モデルに渡さず、探しても出さず、呼べない）。
-                                let mut offered = !self.settings.mcp_tools_off.contains(&id);
+                                let mut offered = !self.core.settings.mcp_tools_off.contains(&id);
                                 // 名前の行の下に、印を並べる（狭い欄でも、名前と印の文字が重ならない）。
                                 ui.prose(RichText::new(&tool.name).small().monospace());
                                 let tags = [
@@ -28661,15 +28496,15 @@ impl TanacodeApp {
     /// MCP のツールを、モデルに渡すかを切り替え、保存して、どのエージェントにも次のモデルへの依頼から効かせます。
     fn set_mcp_tool_offered(&mut self, tool: &str, offered: bool) {
         let changed = if offered {
-            self.settings.mcp_tools_off.remove(tool)
+            self.core.settings.mcp_tools_off.remove(tool)
         } else {
-            self.settings.mcp_tools_off.insert(tool.to_owned())
+            self.core.settings.mcp_tools_off.insert(tool.to_owned())
         };
         if !changed {
             return;
         }
         for agent in &self.agents {
-            agent.mcp.set_tools_off(&self.settings.mcp_tools_off);
+            agent.mcp.set_tools_off(&self.core.settings.mcp_tools_off);
         }
         self.save_settings();
     }
@@ -28677,9 +28512,9 @@ impl TanacodeApp {
     /// ツールの「常に許可」を切り替え、保存して、動いているエージェントにもすぐ効かせます。
     fn set_always_allow(&mut self, tool: &str, on: bool) {
         let changed = if on {
-            self.settings.always_allow.insert(tool.to_owned())
+            self.core.settings.always_allow.insert(tool.to_owned())
         } else {
-            self.settings.always_allow.remove(tool)
+            self.core.settings.always_allow.remove(tool)
         };
         if !changed {
             return;
@@ -28689,7 +28524,7 @@ impl TanacodeApp {
                 .permissions
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .set_standing(&self.settings.always_allow);
+                .set_standing(&self.core.settings.always_allow);
         }
         self.save_settings();
     }
@@ -28706,7 +28541,7 @@ impl TanacodeApp {
             (&chosen, avatar::Shape::Square),
             fallback,
             &self.avatar_textures,
-            self.avatars_dir.as_deref(),
+            self.core.avatars_dir.as_deref(),
         );
     }
 
@@ -28728,12 +28563,13 @@ impl TanacodeApp {
         let now = store::now_secs();
         // 最初の 1 つは、どの接続とモデルで動くかを見て選べるよう、既定の接続とモデルを選んだ状態で始める。
         let first = self
+            .core
             .default_connection()
-            .filter(|_| self.templates.is_empty())
+            .filter(|_| self.core.templates.is_empty())
             .map(|profile| profile.id.clone());
         let model = first
             .is_some()
-            .then(|| self.model.trim().to_owned())
+            .then(|| self.core.model.trim().to_owned())
             .filter(|model| !model.is_empty());
         StoredTemplate {
             id,
@@ -28753,7 +28589,8 @@ impl TanacodeApp {
 
     /// 名前 `name` を、`id` のほかの定義が使っているか。
     fn template_name_taken(&self, id: &str, name: &str) -> bool {
-        self.templates
+        self.core
+            .templates
             .iter()
             .any(|other| other.id != id && other.name == name)
     }
@@ -28768,7 +28605,13 @@ impl TanacodeApp {
                     format!("{base}-{n}")
                 }
             })
-            .find(|name| !self.templates.iter().any(|template| &template.name == name))
+            .find(|name| {
+                !self
+                    .core
+                    .templates
+                    .iter()
+                    .any(|template| &template.name == name)
+            })
             .unwrap_or_default()
     }
 
@@ -28823,6 +28666,7 @@ impl TanacodeApp {
         draft.name = self.unique_template_name(&persona.agent_name_base());
         draft.persona_prompt = persona.prompt.clone();
         let claude = self
+            .core
             .settings
             .connections
             .iter()
@@ -28841,8 +28685,8 @@ impl TanacodeApp {
         let kind = draft
             .connection_id
             .as_deref()
-            .and_then(|id| self.connection_profile(id))
-            .or_else(|| self.default_connection())
+            .and_then(|id| self.core.connection_profile(id))
+            .or_else(|| self.core.default_connection())
             .map(|profile| profile.kind);
         draft.effort = persona
             .effort
@@ -28863,7 +28707,7 @@ impl TanacodeApp {
             .profile
             .take()
             .filter(|(kept, saved)| {
-                kept.template == template && self.template(template) == Some(saved)
+                kept.template == template && self.core.template(template) == Some(saved)
             })
             .and_then(|(kept, _)| kept.editing);
         self.picker.opened(picker::Form::Definition);
@@ -28947,7 +28791,7 @@ impl TanacodeApp {
         });
         // 接続 → モデル → エフォートの順に選ぶ（接続を選んでからモデル、モデルを選んでからエフォート）。
         caption(ui, self.l.t("agent_profile_connection"));
-        let default = self.default_connection().cloned();
+        let default = self.core.default_connection().cloned();
         let follow = match &default {
             Some(profile) => format!(
                 "{} ({})",
@@ -28959,7 +28803,7 @@ impl TanacodeApp {
         let mut connection_id = edited
             .connection_id
             .as_deref()
-            .and_then(|id| self.connection_profile(id))
+            .and_then(|id| self.core.connection_profile(id))
             .map(|profile| profile.id.clone());
         // 消えた接続を指していたら、その id とモデルを保存の値から外す（既定の接続に戻す）。
         if connection_id != edited.connection_id {
@@ -28976,14 +28820,14 @@ impl TanacodeApp {
             None => ModelList::Fixed(
                 self.l
                     .t("template_default_model")
-                    .replace("{model}", self.model.trim()),
+                    .replace("{model}", self.core.model.trim()),
             ),
             Some(id) => self.model_list(Some(id)),
         };
         // エフォートは、選んだ接続（選んでいなければ既定の接続）の種類で選べる値だけ。
         let kind = connection_id
             .as_deref()
-            .and_then(|id| self.connection_profile(id))
+            .and_then(|id| self.core.connection_profile(id))
             .or(default.as_ref())
             .map(|profile| profile.kind);
         if let Some(kind) = kind
@@ -29302,7 +29146,7 @@ impl TanacodeApp {
         let Some(template) = profile
             .draft
             .clone()
-            .or_else(|| self.template(&profile.template).cloned())
+            .or_else(|| self.core.template(&profile.template).cloned())
         else {
             return;
         };
@@ -29732,6 +29576,7 @@ impl TanacodeApp {
         let matches = |name: &str| query.is_empty() || name.to_lowercase().contains(&query);
         // 並び: テンプレ、作業フォルダの人格。
         let mut rows: Vec<(InviteChoice, String, String)> = self
+            .core
             .templates
             .iter()
             .filter(|template| matches(&template.name))
@@ -29795,7 +29640,7 @@ impl TanacodeApp {
                         let (rect, _) =
                             ui.allocate_exact_size(Vec2::splat(tokens::AV_24), Sense::hover());
                         if let InviteChoice::Template(id) = choice
-                            && let Some(template) = self.template(id)
+                            && let Some(template) = self.core.template(id)
                         {
                             self.paint_template_avatar(ui, rect, template);
                         }
@@ -29837,7 +29682,7 @@ impl TanacodeApp {
                         });
                     });
                 }
-                if self.templates.is_empty() {
+                if self.core.templates.is_empty() {
                     new_template = no_templates(ui, &self.l);
                 } else {
                     if rows.is_empty() {
@@ -29931,7 +29776,8 @@ impl TanacodeApp {
 
     /// 取り込みの元にできる接続（Claude Code で動く接続）。
     fn claude_connections(&self) -> Vec<&ConnectionProfile> {
-        self.settings
+        self.core
+            .settings
             .connections
             .iter()
             .filter(|profile| profile.kind == ProviderKind::Claude)
@@ -29995,7 +29841,7 @@ impl TanacodeApp {
 
     /// 接続 `connection` の取り込みの元（設定フォルダは、接続の設定のフォルダの読み方の正本 `claude_settings::Roots`）。
     fn import_source(&self, connection: &str) -> Option<provider::ConversationSource> {
-        let profile = self.connection_profile(connection)?;
+        let profile = self.core.connection_profile(connection)?;
         let config_dir = self.claude_settings_roots.user_dir(&profile.claude_dir);
         provider::ConversationSource::of(profile.kind, config_dir)
     }
@@ -30003,7 +29849,7 @@ impl TanacodeApp {
     /// 候補から外す会話 ID（DB に控えた、tanacode-ex が受け取った会話 ID と、今のエージェントの会話 ID）。
     /// 控えを読めなければ、知らせて今のエージェントの分だけで外します。
     fn known_claude_sessions(&mut self) -> HashSet<String> {
-        let recorded = match self.db.as_ref().map(Db::claude_sessions) {
+        let recorded = match self.core.db.as_ref().map(Db::claude_sessions) {
             Some(Ok(recorded)) => recorded,
             Some(Err(error)) => {
                 self.notify_failure("load_failed", error);
@@ -30026,7 +29872,7 @@ impl TanacodeApp {
         if !provider::ConversationSource::importable(kind) {
             return;
         }
-        if let Some(db) = self.db.as_mut()
+        if let Some(db) = self.core.db.as_mut()
             && let Err(error) = db.record_claude_session(id)
         {
             self.notify_failure("save_failed", error);
@@ -30221,15 +30067,15 @@ impl TanacodeApp {
         let Some(channel_index) = self.channel_position(channel) else {
             return Err(self.l.t("import_channel_missing"));
         };
-        let Some(profile) = self.connection_profile(connection).cloned() else {
+        let Some(profile) = self.core.connection_profile(connection).cloned() else {
             return Err(self.l.t("import_no_config"));
         };
         let model = imported
             .model
             .clone()
             .or_else(|| {
-                (self.default_connection().map(|default| &default.id) == Some(&profile.id))
-                    .then(|| self.model.trim().to_owned())
+                (self.core.default_connection().map(|default| &default.id) == Some(&profile.id))
+                    .then(|| self.core.model.trim().to_owned())
                     .filter(|model| !model.is_empty())
             })
             .unwrap_or_else(|| provider::claude_default_model().to_owned());
@@ -30434,7 +30280,7 @@ impl TanacodeApp {
         section_title(ui, self.l.t("tool_groups"));
         let mut change = None;
         for group in ToolGroup::ALL {
-            let mut on = group.is_on(&self.settings.tool_groups_off);
+            let mut on = group.is_on(&self.core.settings.tool_groups_off);
             if widgets::check_with(
                 ui,
                 &mut on,
@@ -30447,7 +30293,7 @@ impl TanacodeApp {
             }
         }
         if let Some((group, on)) = change
-            && tool_groups::set(&mut self.settings.tool_groups_off, group, on)
+            && tool_groups::set(&mut self.core.settings.tool_groups_off, group, on)
         {
             self.save_settings();
         }
@@ -30466,14 +30312,15 @@ impl TanacodeApp {
         ui.add_space(tokens::SP_8);
         section_title(ui, self.l.t("judge_model"));
         let chosen = self
+            .core
             .settings
             .judge_model
             .as_ref()
-            .filter(|chosen| self.connection_profile(&chosen.connection).is_some())
+            .filter(|chosen| self.core.connection_profile(&chosen.connection).is_some())
             .cloned();
         // モデルを待っている接続（消えた接続なら捨てる）。
         if let Some(id) = &self.judge_connection_pending
-            && self.connection_profile(id).is_none()
+            && self.core.connection_profile(id).is_none()
         {
             self.judge_connection_pending = None;
         }
@@ -30523,7 +30370,7 @@ impl TanacodeApp {
             JudgeChoice::Save(next) => {
                 self.judge_connection_pending = None;
                 if next != chosen {
-                    self.settings.judge_model = next;
+                    self.core.settings.judge_model = next;
                     self.save_settings();
                 }
             }
@@ -30538,9 +30385,9 @@ impl TanacodeApp {
         section_title(ui, self.l.t("always_allow"));
         let mut change = None;
         for (tool, key, group) in permission::BUILTIN_TOOLS {
-            let mut on = self.settings.always_allow.contains(tool);
+            let mut on = self.core.settings.always_allow.contains(tool);
             // 群を切っているツールは選べなくする（選んだ値は保つ。tanacode と同じ）。
-            ui.add_enabled_ui(group.is_on(&self.settings.tool_groups_off), |ui| {
+            ui.add_enabled_ui(group.is_on(&self.core.settings.tool_groups_off), |ui| {
                 if check(ui, &mut on, self.l.t(key)).changed() {
                     change = Some((tool, on));
                 }
@@ -30684,17 +30531,17 @@ impl TanacodeApp {
 
     /// サイトごとの 1Password のアイテムを控え直し、保存して、内蔵ブラウザにもすぐ効かせます。
     fn set_credential_links(&mut self, links: Vec<crate::onepassword::CredentialLink>) {
-        self.settings.credential_links = crate::onepassword::clean_links(links);
+        self.core.settings.credential_links = crate::onepassword::clean_links(links);
         self.browsers
-            .set_credential_links(&self.settings.credential_links);
+            .set_credential_links(&self.core.settings.credential_links);
         self.save_settings();
     }
 
     /// 内蔵ブラウザでエージェントに確認なしで許す先を、そろえて保存し、内蔵ブラウザにもすぐ効かせます
     /// （tanacode の setBrowserHosts）。書き方の違うものがあれば、保存せずにその入力を返します。
     fn set_browser_hosts(&mut self, hosts: &[String]) -> Result<(), Vec<String>> {
-        self.settings.browser_hosts = crate::browser_hosts::clean(hosts)?;
-        self.browsers.set_hosts(&self.settings.browser_hosts);
+        self.core.settings.browser_hosts = crate::browser_hosts::clean(hosts)?;
+        self.browsers.set_hosts(&self.core.settings.browser_hosts);
         self.save_settings();
         Ok(())
     }
@@ -30714,7 +30561,7 @@ impl TanacodeApp {
             });
         }
         let mut remove = None;
-        for host in &self.settings.browser_hosts {
+        for host in &self.core.settings.browser_hosts {
             ui.horizontal(|ui| {
                 ui.set_min_height(tokens::CTL_SM);
                 ui.label(RichText::new(host).monospace());
@@ -30756,6 +30603,7 @@ impl TanacodeApp {
         }
         if let Some(host) = remove {
             let hosts: Vec<String> = self
+                .core
                 .settings
                 .browser_hosts
                 .iter()
@@ -30779,7 +30627,7 @@ impl TanacodeApp {
                     .replace("{host}", &host),
             );
         } else if add {
-            let mut hosts = self.settings.browser_hosts.clone();
+            let mut hosts = self.core.settings.browser_hosts.clone();
             hosts.push(self.browser_host_input.clone());
             match self.set_browser_hosts(&hosts) {
                 Ok(()) => {
@@ -30802,7 +30650,7 @@ impl TanacodeApp {
         ui.add_space(tokens::SP_8);
         section_title(ui, self.l.t("credential_links"));
         let mut remove = None;
-        for (index, link) in self.settings.credential_links.iter().enumerate() {
+        for (index, link) in self.core.settings.credential_links.iter().enumerate() {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(&link.site).monospace());
                 if icon_button(
@@ -30856,10 +30704,10 @@ impl TanacodeApp {
                 .color(theme::TEXT_SECONDARY),
         );
         if let Some(index) = remove
-            && index < self.settings.credential_links.len()
+            && index < self.core.settings.credential_links.len()
         {
             // 戻せるよう中身を持っておき、確認を出さず取り消しのトーストを出す。
-            let mut links = self.settings.credential_links.clone();
+            let mut links = self.core.settings.credential_links.clone();
             let link = links.remove(index);
             self.set_credential_links(links);
             let text = self
@@ -30875,7 +30723,7 @@ impl TanacodeApp {
                 },
             );
         } else if add && let Some(site) = normalized {
-            let mut links = self.settings.credential_links.clone();
+            let mut links = self.core.settings.credential_links.clone();
             links.push(crate::onepassword::CredentialLink {
                 site,
                 link: self.credential_link_input.trim().to_owned(),
@@ -30890,7 +30738,7 @@ impl TanacodeApp {
     fn language_section(&mut self, ui: &mut Ui) {
         ui.add_space(tokens::SP_8);
         section_title(ui, self.l.t("language"));
-        let mut chosen = self.settings.language.clone();
+        let mut chosen = self.core.settings.language.clone();
         let label = |id: &str, l: &L10n| match id {
             "ja" => "日本語".to_owned(),
             "en" => "English".to_owned(),
@@ -30912,7 +30760,7 @@ impl TanacodeApp {
             .width(240.0)
             .current_label(label(&chosen, &self.l))
             .show(ui, &mut chosen);
-        if chosen != self.settings.language {
+        if chosen != self.core.settings.language {
             self.set_language(chosen);
         }
     }
@@ -30922,9 +30770,9 @@ impl TanacodeApp {
     }
 
     fn try_set_language(&mut self, language: String) -> Result<(), String> {
-        self.settings.language = language;
+        self.core.settings.language = language;
         let written = self.try_save_settings();
-        let is_ja = settings::resolve_japanese(&self.settings.language, &os_locales());
+        let is_ja = settings::resolve_japanese(&self.core.settings.language, &os_locales());
         self.l = L10n::load(is_ja);
         crate::locale::set_japanese(is_ja);
         // 文言が変わると行の高さも変わるので、覚えた高さを全部捨てる（`virtual_rows`）。
@@ -30943,13 +30791,14 @@ impl TanacodeApp {
     /// 前に訳して残した文と、自動で訳すかの設定を読み込みます（起動したとき）。
     fn load_translations(&mut self) {
         let saved = self
+            .core
             .db
             .as_ref()
             .and_then(|db| db.translations().ok())
             .unwrap_or_default();
         let translations = self.translations.get_mut();
         translations.preload(saved);
-        translations.set_auto(self.settings.auto_translate);
+        translations.set_auto(self.core.settings.auto_translate);
     }
 
     /// 届いた訳を受け取り、新しく訳したものをデータベースに残します（描く前に毎回）。
@@ -30958,7 +30807,7 @@ impl TanacodeApp {
         translations.poll();
         let fresh = translations.take_fresh();
         if !fresh.is_empty()
-            && let Some(db) = self.db.as_mut()
+            && let Some(db) = self.core.db.as_mut()
             && let Err(error) = db.save_translations(&fresh)
         {
             self.notify_failure("save_failed", error);
@@ -30968,7 +30817,7 @@ impl TanacodeApp {
     /// 消した投稿の原文の訳を、画面の覚えとデータベースから消します。
     fn forget_translation(&mut self, text: &str) {
         self.translations.get_mut().forget(text);
-        if let Some(db) = self.db.as_mut()
+        if let Some(db) = self.core.db.as_mut()
             && let Err(error) = db.delete_translation(text)
         {
             self.notify_failure("save_failed", error);
@@ -30981,7 +30830,7 @@ impl TanacodeApp {
         ui.add_space(tokens::SP_8);
         section_title(ui, self.l.t("translate_section"));
         let available = self.translations.get_mut().available();
-        let mut on = self.settings.auto_translate;
+        let mut on = self.core.settings.auto_translate;
         let detail = if available {
             self.l.t("auto_translate_detail")
         } else {
@@ -30990,8 +30839,8 @@ impl TanacodeApp {
         ui.add_enabled_ui(available, |ui| {
             widgets::check_with(ui, &mut on, &self.l.t("auto_translate"), &detail);
         });
-        if on != self.settings.auto_translate {
-            self.settings.auto_translate = on;
+        if on != self.core.settings.auto_translate {
+            self.core.settings.auto_translate = on;
             self.translations.get_mut().set_auto(on);
             self.save_settings();
         }
@@ -31001,10 +30850,10 @@ impl TanacodeApp {
     fn notification_section(&mut self, ui: &mut Ui) {
         ui.add_space(tokens::SP_8);
         section_title(ui, self.l.t("notifications"));
-        let mut on = self.settings.notifications;
+        let mut on = self.core.settings.notifications;
         check(ui, &mut on, self.l.t("notifications_on"));
-        if on != self.settings.notifications {
-            self.settings.notifications = on;
+        if on != self.core.settings.notifications {
+            self.core.settings.notifications = on;
             self.save_settings();
         }
     }
@@ -31077,10 +30926,10 @@ impl TanacodeApp {
         chosen: Option<crate::archive_retention::Retention>,
         now: f64,
     ) {
-        if chosen == self.settings.archive_retention {
+        if chosen == self.core.settings.archive_retention {
             return;
         }
-        self.settings.archive_retention = chosen;
+        self.core.settings.archive_retention = chosen;
         self.save_settings();
         self.prune_preview.forget();
         // 投稿の検索が覚えているアーカイブしたチャンネルも読み直す。
@@ -31105,7 +30954,7 @@ impl TanacodeApp {
                 SelectItem::new(Some(retention), Mark::None, text)
             })
             .collect();
-        let mut chosen = self.settings.archive_retention;
+        let mut chosen = self.core.settings.archive_retention;
         // このバージョンの知らない設定は「消さない」として見せる（選び直すまで値はそのまま残す）。
         let current = chosen.unwrap_or(Retention::Never);
         let label = match current.days() {
@@ -31131,7 +30980,7 @@ impl TanacodeApp {
     fn usage_resume_section(&mut self, ui: &mut Ui) {
         ui.add_space(tokens::SP_8);
         section_title(ui, self.l.t("usage_resume_section"));
-        let mut on = self.settings.usage_resume;
+        let mut on = self.core.settings.usage_resume;
         widgets::check_with(
             ui,
             &mut on,
@@ -31145,7 +30994,7 @@ impl TanacodeApp {
     fn compact_section(&mut self, ui: &mut Ui, width: f32) {
         ui.add_space(tokens::SP_8);
         section_title(ui, self.l.t("auto_compact"));
-        let mut auto = self.settings.auto_compact;
+        let mut auto = self.core.settings.auto_compact;
         let label = |percent: u8, l: &L10n| {
             if percent == 0 {
                 l.t("auto_compact_off")
@@ -31172,8 +31021,8 @@ impl TanacodeApp {
                 .small()
                 .color(theme::TEXT_SECONDARY),
         );
-        let mut changed = auto != self.settings.auto_compact;
-        self.settings.auto_compact = auto;
+        let mut changed = auto != self.core.settings.auto_compact;
+        self.core.settings.auto_compact = auto;
         if response.changed() {
             // 空なら既定に戻す。1000 に満たない数は、打っている途中とみて変えない。
             let digits: String = self
@@ -31187,15 +31036,15 @@ impl TanacodeApp {
                 Err(_) => Some(None),
             };
             if let Some(window) = window
-                && window != self.settings.context_window
+                && window != self.core.settings.context_window
             {
-                self.settings.context_window = window;
+                self.core.settings.context_window = window;
                 changed = true;
             }
         }
         // 立ち上げたままの CLI を、使わずに閉じる（オフラインにする）までの分数。
         section_title(ui, self.l.t("live_idle"));
-        let mut idle = self.settings.live_idle_minutes;
+        let mut idle = self.core.settings.live_idle_minutes;
         let label = |minutes: u32, l: &L10n| {
             if minutes == 0 {
                 l.t("live_idle_off")
@@ -31218,8 +31067,8 @@ impl TanacodeApp {
                 .color(theme::TEXT_SECONDARY),
         )
         .tip(self.l.t("live_idle_tip"));
-        if idle != self.settings.live_idle_minutes {
-            self.settings.live_idle_minutes = idle;
+        if idle != self.core.settings.live_idle_minutes {
+            self.core.settings.live_idle_minutes = idle;
             changed = true;
         }
         if changed {
@@ -31238,6 +31087,7 @@ impl TanacodeApp {
         // CLI の場所と版はどの接続でも同じ。ログインは接続ごとに、接続の行に出す。
         // 接続の行と同じカードに入れて、ほかの設定と見た目をそろえる。
         let status = self
+            .core
             .settings
             .connections
             .iter()
@@ -31614,7 +31464,7 @@ impl TanacodeApp {
                                 increase: &increase,
                                 at_max: &increase,
                             };
-                            for template in &self.templates {
+                            for template in &self.core.templates {
                                 let source = &template.id;
                                 let count = draft
                                     .members
@@ -31654,7 +31504,7 @@ impl TanacodeApp {
                                 }
                             }
                             // 進んだあとに、チャンネルマスターのツールで全部消えたとき。
-                            if self.templates.is_empty() {
+                            if self.core.templates.is_empty() {
                                 new_template = no_templates(ui, l);
                             }
                         });
@@ -31711,11 +31561,12 @@ impl TanacodeApp {
                 ui.add_space(tokens::SP_8);
                 caption(ui, l.t("channel_create_master"));
                 // 選べるエージェント定義が無ければ、欄の代わりに、作成する入口を出す。
-                if self.templates.is_empty() {
+                if self.core.templates.is_empty() {
                     new_template = no_templates(ui, l);
                 } else {
                     let app: &Self = self;
                     let painters: Vec<widgets::MarkPainter<'_>> = app
+                        .core
                         .templates
                         .iter()
                         .map(|template| {
@@ -31725,6 +31576,7 @@ impl TanacodeApp {
                         })
                         .collect();
                     let items = app
+                        .core
                         .templates
                         .iter()
                         .zip(&painters)
@@ -31848,13 +31700,13 @@ impl TanacodeApp {
                             );
                         });
                         ui.add_space(tokens::SP_20);
-                        let connected = self.default_connection().cloned();
-                        let workspace = settings_workspace(&self.settings);
+                        let connected = self.core.default_connection().cloned();
+                        let workspace = settings_workspace(&self.core.settings);
                         // 今のステップ（済んでいない最初の物）だけを開く。済んだ物と先の物は 1 行にする。
                         let done = [
                             !profile_step.is_open(),
                             connected.is_some(),
-                            !self.templates.is_empty(),
+                            !self.core.templates.is_empty(),
                             false,
                         ];
                         let current = done.iter().position(|done| !done).unwrap_or(3);
@@ -31909,7 +31761,7 @@ impl TanacodeApp {
                                 },
                             );
                             // 3. エージェント定義を 1 つ、人が作る。どの接続とモデルで動くかを、ここで見て選ぶ。
-                            let (made, only) = match self.templates.as_slice() {
+                            let (made, only) = match self.core.templates.as_slice() {
                                 [only] => (
                                     format!("@{} · {}", only.name, self.template_uses(only)),
                                     Some(only.id.clone()),
@@ -31989,7 +31841,7 @@ impl TanacodeApp {
         if let Some(id) = edit_template {
             self.open_agent_profile(&id);
         }
-        if create && self.default_connection().is_some() && !self.templates.is_empty() {
+        if create && self.core.default_connection().is_some() && !self.core.templates.is_empty() {
             self.new_channel();
         }
         self.settings_window(ui);
@@ -32001,11 +31853,11 @@ impl TanacodeApp {
         let chosen = template
             .connection_id
             .as_deref()
-            .and_then(|id| self.connection_profile(id))
+            .and_then(|id| self.core.connection_profile(id))
             .zip(template.model.as_deref());
         let (connection, model) = match chosen {
             Some((profile, model)) => (Some(profile), model),
-            None => (self.default_connection(), self.model.trim()),
+            None => (self.core.default_connection(), self.core.model.trim()),
         };
         let connection = connection.map_or("", |profile| profile.name.as_str());
         [connection, model]
@@ -32387,7 +32239,7 @@ impl TanacodeApp {
 
     /// 自作のスタンプの画像を取り込みます（アイコンと同じく、正方形に切り抜いて `stamps/` に置きます）。
     fn import_stamp_image(&mut self, draft: &mut StampDraft, source: &Path) {
-        let Some(dir) = self.stamps_dir.clone() else {
+        let Some(dir) = self.core.stamps_dir.clone() else {
             self.notify_error(self.l.t("avatar_failed"));
             return;
         };
@@ -32712,6 +32564,19 @@ fn one_line(text: &str) -> String {
     preview
 }
 
+/// 失敗を、エージェントなどへの返事に入れる 1 行にします。
+fn failure_line(text: &str, detail: &str) -> String {
+    format!("{text}: {detail}")
+}
+
+/// 再開を並べるときの親子の深さ。チャンネルのメンバー（マスターでない）は 1、マスターとチャンネルの無いエージェントは 0。
+fn resume_depth(channels: &[Channel], key: &str) -> u32 {
+    let member = channels
+        .iter()
+        .any(|channel| channel.master != key && channel.members.iter().any(|member| member == key));
+    u32::from(member)
+}
+
 /// 続けて行った 2 つの保存の結果をまとめます。両方失敗したら、後の失敗を残します。
 fn later_failure(first: Result<(), String>, second: Result<(), String>) -> Result<(), String> {
     second.and(first)
@@ -32828,7 +32693,7 @@ impl TanacodeApp {
 
     /// 画面の時刻（秒）。ウィンドウが隠れている間も進みます。
     fn screen_now(&self) -> f64 {
-        self.clock.at(self.ctx.input(|input| input.time))
+        self.core.clock.at(self.ctx.input(|input| input.time))
     }
 
     /// 描かずに進める仕事（届いた物の受け取り・スマホへの応答・予約・保存・終了）と、次に進める時刻の依頼。
@@ -32849,7 +32714,7 @@ impl TanacodeApp {
             )
         });
         let _span = self.remote_app.stall().advance(hidden);
-        let now = self.clock.advance(frame);
+        let now = self.core.clock.advance(frame);
         // 見えなくなったことは、届いた物を通知や既読に反映する前に伝える。戻ったことは下の `focus_changed` で伝える。
         if !focused {
             self.focus_changed(false);
@@ -32871,7 +32736,7 @@ impl TanacodeApp {
             self.browsers.unwatch(self.rt.handle());
         }
         // ほかのアプリで作成・削除したファイルは、ウィンドウに戻ったときに投稿のリンクへ反映する。
-        if focused && !self.window_focused {
+        if focused && !self.core.viewing.focused {
             self.post_files.get_mut().refresh();
         }
         self.focus_changed(focused);
@@ -32891,7 +32756,7 @@ impl TanacodeApp {
             crate::single_instance::bring_to_front(ctx);
         }
         // 人へのメンションが届いたら、ほかのアプリを見ているときにウィンドウで知らせる。
-        if std::mem::take(&mut self.attention) && !self.window_focused {
+        if std::mem::take(&mut self.attention) && !self.core.viewing.focused {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
                 egui::UserAttentionType::Informational,
             ));
@@ -34690,22 +34555,6 @@ struct SavedRow {
     /// まだ知らせていない、知らせる時刻。
     remind: Option<u64>,
     done: bool,
-}
-
-/// 投稿の一覧が、前の描画で一番下（最新の投稿）まで出ていたか（`JumpToLatest` の `at_bottom`）。チャンネル直下は
-/// チャンネルの ID、スレッドは根の ID と組にして、ほかの場所の値を使わないようにします（開いたばかりで、まだ
-/// 描いていない場所は進めない）。
-#[derive(Default)]
-struct ReadBottom {
-    top: Option<(String, bool)>,
-    thread: Option<(String, bool)>,
-}
-
-impl ReadBottom {
-    /// `seen` が `key` の場所で、一番下まで出ていたか。
-    fn shows_end(&self, seen: &Option<(String, bool)>, key: &str) -> bool {
-        matches!(seen, Some((place, true)) if place == key)
-    }
 }
 
 /// 受信箱の行の読み上げに添える数（「対応待ち 1 件 · メンション 2 件」。どちらも無ければ無し）。
@@ -38174,7 +38023,7 @@ mod tests {
         };
         // OpenAI 互換 API の接続は、このファイルを読まない
         assert!(app.claude_settings_files(&ctx, 0.0).is_empty());
-        app.settings.connections.push(ConnectionProfile {
+        app.core.settings.connections.push(ConnectionProfile {
             id: "claude".to_owned(),
             name: "Claude".to_owned(),
             kind: ProviderKind::Claude,
@@ -38185,7 +38034,7 @@ mod tests {
             cli_mcp: false,
             server: Default::default(),
         });
-        app.settings.provider = Some("claude".to_owned());
+        app.core.settings.provider = Some("claude".to_owned());
         // テストのビルドは本物の ~/.claude や管理者の設定を読まないので、プロジェクトの設定だけ
         assert_eq!(
             settle(&mut app, 0.0, 1),
@@ -38237,7 +38086,7 @@ mod tests {
     ) {
         let dir = workspace();
         let mut app = empty_app(is_ja, dir.path());
-        let label = runtime::agent_label(ProviderKind::Compatible, &app.model);
+        let label = runtime::agent_label(ProviderKind::Compatible, &app.core.model);
         let agent = app.agent_mut();
         agent.title = Some("README の誤字を直して".to_owned());
         agent
@@ -38864,7 +38713,7 @@ mod tests {
             server: Default::default(),
         };
         let key = crate::provider::usage_key(&profile).unwrap();
-        app.settings.connections.push(profile);
+        app.core.settings.connections.push(profile);
         let now = store::now_secs();
         crate::usage_limit::update(
             &key,
@@ -38913,7 +38762,7 @@ mod tests {
             server: Default::default(),
         };
         let key = crate::provider::usage_key(&profile).unwrap();
-        app.settings.connections.push(profile);
+        app.core.settings.connections.push(profile);
         if let Some(windows) = windows {
             let limits = windows
                 .into_iter()
@@ -38938,7 +38787,7 @@ mod tests {
         const HEIGHT: f32 = 600.0;
         let dir = workspace();
         let mut app = empty_app(true, dir.path());
-        app.settings.connections.clear();
+        app.core.settings.connections.clear();
         // 自分の行の右端の「設定」のボタン（行と同じ高さ）の、下の端。
         let row_bottom = |harness: &Harness<'static, TanacodeApp>| {
             let name = L10n::load(true).t("settings");
@@ -38972,7 +38821,7 @@ mod tests {
         use crate::usage_limit::Window;
         let dir = workspace();
         let mut app = empty_app(true, dir.path());
-        app.settings.connections.clear();
+        app.core.settings.connections.clear();
         let mut add = |name: &str, windows: Option<Vec<Window>>| {
             add_usage_account(&mut app, dir.path(), name, windows);
         };
@@ -39241,7 +39090,7 @@ mod tests {
     fn 立ち上げたままの_cli_は_閉じる時刻か時計の見直しの時刻に描き直しを頼む() {
         let dir = workspace();
         let mut app = empty_app(true, dir.path());
-        app.settings.live_idle_minutes = 30;
+        app.core.settings.live_idle_minutes = 30;
         let live = app.agents[0].live.clone();
         let (_, epoch) = live.take();
         live.put(crate::provider::LiveProcess::Test, epoch);
@@ -39264,20 +39113,21 @@ mod tests {
         let dir = workspace();
         let mut app = empty_app(true, dir.path());
         // 期限の無い取り込み中は、描き直しを頼まない。
-        app.presence.set(UserStatus::Busy, None);
+        app.core.presence.set(UserStatus::Busy, None);
         assert!(pass_delay(&mut app, |app| app.sync_status(0.0)) >= SYNC_TICK);
         // 10 分後に終わる取り込み中は、時計の見直し（`WALL_CLOCK_CHECK`）より先にはしない。
         let now = store::now_secs();
-        app.presence.set(UserStatus::Busy, Some(now + 600));
+        app.core.presence.set(UserStatus::Busy, Some(now + 600));
         assert_eq!(
             pass_delay(&mut app, |app| app.sync_status(0.0)),
             Duration::from_secs(WALL_CLOCK_CHECK)
         );
         // 期限が過ぎていれば、その描き直しでアクティブに戻り、もう頼まない。
-        app.presence
+        app.core
+            .presence
             .set(UserStatus::Busy, Some(now.saturating_sub(1)));
         assert!(pass_delay(&mut app, |app| app.sync_status(0.0)) >= SYNC_TICK);
-        assert_eq!(app.presence.status(), UserStatus::Active);
+        assert_eq!(app.core.presence.status(), UserStatus::Active);
     }
 
     #[test]
@@ -39294,10 +39144,11 @@ mod tests {
             app.ctx.repaint_causes()
         );
         // 10 分後の予約: 毎秒ではなく、時計の見直しの間隔で見る（スリープのあとも 1 分までの遅れで送る）。
-        app.scheduled
+        app.core
+            .scheduled
             .add(&key, "あとで", now + 600, By::User, now)
             .unwrap();
-        app.schedule_checked = 0;
+        app.core.schedule_checked = 0;
         assert_eq!(
             pass_delay(&mut app, |app| app.schedule_tick(0.0)),
             Duration::from_secs(WALL_CLOCK_CHECK)
@@ -39482,7 +39333,7 @@ mod tests {
     fn 見回りは時刻が来たエージェントの_cli_を閉じ_作業中は閉じない() {
         let dir = workspace();
         let mut app = empty_app(true, dir.path());
-        app.settings.live_idle_minutes = 1;
+        app.core.settings.live_idle_minutes = 1;
         let live = app.agents[0].live.clone();
         let (_, epoch) = live.take();
         live.put(crate::provider::LiveProcess::Test, epoch);
@@ -39511,7 +39362,7 @@ mod tests {
         let mut app = empty_app(true, dir.path());
         // 互換 API の接続は立ち上げたままにしないので、オフラインは出さない。
         assert_eq!(app.agent_state(0), list::Activity::Idle);
-        app.settings.connections.push(ConnectionProfile {
+        app.core.settings.connections.push(ConnectionProfile {
             id: "claude".to_owned(),
             name: "Claude".to_owned(),
             kind: ProviderKind::Claude,
@@ -39520,7 +39371,7 @@ mod tests {
         app.set_agent_connection(0, Some(("claude".to_owned(), "opus".to_owned())));
         assert_eq!(app.agent_state(0), list::Activity::Offline);
         // Codex も同じ口で立ち上げたままにするので、閉じているとオフライン。
-        app.settings.connections.push(ConnectionProfile {
+        app.core.settings.connections.push(ConnectionProfile {
             id: "codex".to_owned(),
             name: "Codex".to_owned(),
             kind: ProviderKind::Codex,
@@ -39540,7 +39391,7 @@ mod tests {
         // 同じ接続のままモデルだけ変えても閉じない（起動の中身が変わったかは、次の依頼でアダプターが見分ける）。
         app.set_agent_connection(0, Some(("compatible".to_owned(), "other-model".to_owned())));
         assert_eq!(app.agents[0].live.closed_by(), None);
-        app.settings.connections.push(ConnectionProfile {
+        app.core.settings.connections.push(ConnectionProfile {
             id: "other".to_owned(),
             ..example_connection()
         });
@@ -40218,7 +40069,8 @@ mod tests {
         let (mut app, _answered, _dir) = sample_app(true);
         // 前に動かした実行（結果に run_id がある）は、DB から読む。
         let key = app.agent().key.clone();
-        app.workflows
+        app.core
+            .workflows
             .create(
                 &key,
                 &Run {
@@ -40390,7 +40242,8 @@ mod tests {
 
     /// 予約の表に残っている、裏のコマンドの知らせ。
     fn background_rows(app: &TanacodeApp, key: &str) -> Vec<crate::scheduled::Message> {
-        app.scheduled
+        app.core
+            .scheduled
             .list(Some(key))
             .into_iter()
             .filter(|message| message.by == By::Background)
@@ -40465,7 +40318,7 @@ mod tests {
     }
 
     fn tick_now(app: &mut TanacodeApp, now: f64) {
-        app.schedule_checked = 0;
+        app.core.schedule_checked = 0;
         app.schedule_tick(now);
     }
 
@@ -40601,7 +40454,8 @@ mod tests {
         };
         let legacy = "- Background command bg-2 (npm test): exited with code 1.";
         for text in [typed.encode(), legacy.to_owned()] {
-            app.scheduled
+            app.core
+                .scheduled
                 .add_due(&key, &text, By::Background, now)
                 .unwrap();
         }
@@ -40628,7 +40482,7 @@ mod tests {
     fn closed_by_previous_launch(app: &TanacodeApp, key: &str, label: &str) -> u64 {
         use crate::background::JobState;
         let previous = crate::background::Background::default();
-        previous.set_wakes(app.scheduled.clone());
+        previous.set_wakes(app.core.scheduled.clone());
         let (_id, _stop) = previous.insert_for_test(
             key,
             "npm run dev",
@@ -40652,7 +40506,7 @@ mod tests {
         let key = app.agents[0].key.clone();
         let at = closed_by_previous_launch(&app, &key, "dev server");
         // 間に合った（5 分以内に開き直した）: 見回りで起こし、止めたことを届ける。
-        app.schedule_checked = 0;
+        app.core.schedule_checked = 0;
         app.schedule_tick_at(1.0, at);
         assert!(app.agents[0].busy);
         let shown = last_background_wake(&app, 0);
@@ -40667,7 +40521,7 @@ mod tests {
         let mut app = background_app(dir.path());
         let key = app.agents[0].key.clone();
         let at = closed_by_previous_launch(&app, &key, "dev server");
-        app.schedule_checked = 0;
+        app.core.schedule_checked = 0;
         app.schedule_tick_at(1.0, at + crate::scheduled::LATE_SECS + 1);
         assert!(!app.agents[0].busy);
         assert_eq!(background_wakes_shown(&app, 0), 0);
@@ -40687,11 +40541,12 @@ mod tests {
         let key = app.agents[0].key.clone();
         let at = closed_by_previous_launch(&app, &key, "dev server");
         let resume = app
+            .core
             .scheduled
             .add(&key, "続けて", at + 30, By::Update, at)
             .unwrap();
         // 続きの予約がまだ送られていない間は、裏の知らせで起こさない。
-        app.schedule_checked = 0;
+        app.core.schedule_checked = 0;
         app.schedule_tick_at(1.0, at);
         assert!(!app.agents[0].busy);
         assert_eq!(background_wakes_shown(&app, 0), 0);
@@ -40704,10 +40559,10 @@ mod tests {
         assert_eq!(app.next_schedule_at(at), Some(at));
         app.reaping = || false;
         // 続きの時刻が来たら、先に続きを送る（裏の知らせは時刻が前でも、あとに回す）。
-        app.schedule_checked = 0;
+        app.core.schedule_checked = 0;
         app.schedule_tick_at(2.0, at + 30);
         assert!(app.agents[0].busy);
-        assert!(app.scheduled.get(&resume.id).is_none());
+        assert!(app.core.scheduled.get(&resume.id).is_none());
         assert!(matches!(
             app.agents[0].items.last(),
             Some(ChatItem::Mention { header, .. }) if *header == app.l.t("update_resume_header")
@@ -40716,7 +40571,7 @@ mod tests {
         assert_eq!(background_rows(&app, &key).len(), 1);
         // 同じ秒の見回りは、ふだんは 1 回だけ（次の秒を待つ）。
         app.schedule_tick_at(2.5, at + 30);
-        assert_eq!(app.schedule_checked, at + 30);
+        assert_eq!(app.core.schedule_checked, at + 30);
         // 続きのターンが終わると、すぐ描き直しを頼み、その描き直しの見回りで（次の秒を待たずに）届ける。
         let immediate = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         app.ctx.set_repaint_observer({
@@ -40731,7 +40586,7 @@ mod tests {
         app.handle_events(3.0);
         assert!(!app.agents[0].busy);
         assert!(immediate.load(std::sync::atomic::Ordering::SeqCst) > 0);
-        assert_eq!(app.schedule_checked, 0);
+        assert_eq!(app.core.schedule_checked, 0);
         app.schedule_tick_at(3.5, at + 30);
         assert!(app.agents[0].busy);
         assert_eq!(background_wakes_shown(&app, 0), 1);
@@ -40746,14 +40601,14 @@ mod tests {
         let key = app.agents[0].key.clone();
         let at = closed_by_previous_launch(&app, &key, "dev server");
         app.reaping = || true;
-        app.schedule_checked = 0;
+        app.core.schedule_checked = 0;
         app.schedule_tick_at(1.0, at);
         assert!(!app.agents[0].busy);
         assert_eq!(background_wakes_shown(&app, 0), 0);
         assert_eq!(background_rows(&app, &key).len(), 1);
         // 止め終えたら届ける。
         app.reaping = || false;
-        app.schedule_checked = 0;
+        app.core.schedule_checked = 0;
         app.schedule_tick_at(2.0, at);
         assert!(app.agents[0].busy);
         assert_eq!(background_wakes_shown(&app, 0), 1);
@@ -40786,7 +40641,7 @@ mod tests {
         assert_eq!(notices(&app, SECOND), 1);
         // 始められたら印を外すので、次に同じわけで断られたらまた出す。
         let key = app.agents[0].key.clone();
-        app.schedule_refused.retain(|(agent, _)| *agent != key);
+        app.core.schedule_refused.retain(|(agent, _)| *agent != key);
         app.note_start_refused(0, FIRST);
         assert_eq!(notices(&app, FIRST), 2);
     }
@@ -40837,17 +40692,18 @@ mod tests {
         let key = app.agents[0].key.clone();
         let at = store::now_secs();
         app.agents[0].busy = true;
-        app.scheduled
+        app.core
+            .scheduled
             .add(&key, "あとで見て", at, By::User, at.saturating_sub(60))
             .unwrap();
-        app.schedule_checked = 0;
+        app.core.schedule_checked = 0;
         app.schedule_tick_at(1.0, at);
         // 作業中なので始めず、「送る」のまま残す。
-        assert_eq!(app.scheduled.sending().len(), 1);
-        assert_eq!(app.schedule_checked, at);
+        assert_eq!(app.core.scheduled.sending().len(), 1);
+        assert_eq!(app.core.schedule_checked, at);
         // 同じ秒のフレームは見回りを抜ける（毎フレーム DB を読まない）。
         app.schedule_tick_at(1.5, at);
-        assert_eq!(app.scheduled.sending().len(), 1);
+        assert_eq!(app.core.scheduled.sending().len(), 1);
         // 作業が終わると、すぐ描き直しを頼み、同じ秒でも見回り直す。
         let immediate = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         app.ctx.set_repaint_observer({
@@ -40862,10 +40718,10 @@ mod tests {
         app.handle_events(2.0);
         assert!(!app.agents[0].busy);
         assert!(immediate.load(std::sync::atomic::Ordering::SeqCst) > 0);
-        assert_eq!(app.schedule_checked, 0);
+        assert_eq!(app.core.schedule_checked, 0);
         app.schedule_tick_at(2.5, at);
         assert!(app.agents[0].busy);
-        assert!(app.scheduled.list(Some(&key)).is_empty());
+        assert!(app.core.scheduled.list(Some(&key)).is_empty());
         assert!(matches!(
             app.agents[0].items.last(),
             Some(ChatItem::User(text)) if text == "あとで見て"
@@ -40878,14 +40734,15 @@ mod tests {
         let mut app = background_app(dir.path());
         let key = app.agents[0].key.clone();
         let at = store::now_secs();
-        app.scheduled
+        app.core
+            .scheduled
             .add_due(&key, "CI を見に行く", By::Agent, at)
             .unwrap();
         app.preparing_worktrees.insert(key.clone());
-        app.schedule_checked = 0;
+        app.core.schedule_checked = 0;
         app.schedule_tick_at(1.0, at);
         assert!(!app.agents[0].busy);
-        assert_eq!(app.scheduled.sending().len(), 1);
+        assert_eq!(app.core.scheduled.sending().len(), 1);
         // 用意ができた知らせを受けると、同じ秒でも見回り直す。
         app.worktree_prepares
             .0
@@ -40899,10 +40756,10 @@ mod tests {
             ))
             .unwrap();
         app.finish_worktree_prepares();
-        assert_eq!(app.schedule_checked, 0);
+        assert_eq!(app.core.schedule_checked, 0);
         app.schedule_tick_at(1.5, at);
         assert!(app.agents[0].busy);
-        assert!(app.scheduled.list(Some(&key)).is_empty());
+        assert!(app.core.scheduled.list(Some(&key)).is_empty());
     }
 
     #[test]
@@ -40910,14 +40767,15 @@ mod tests {
         let dir = workspace();
         let mut app = background_app(dir.path());
         let key = app.agents[0].key.clone();
-        app.scheduled
+        app.core
+            .scheduled
             .add_due(&key, "CI を見に行く", By::Agent, store::now_secs())
             .unwrap();
         app.preparing_worktrees.insert(key.clone());
         tick_now(&mut app, 1.0);
         tick_now(&mut app, 2.0);
         assert!(!app.agents[0].busy);
-        assert_eq!(app.scheduled.list(Some(&key)).len(), 1);
+        assert_eq!(app.core.scheduled.list(Some(&key)).len(), 1);
         let refused = app.l.t("worktree_preparing");
         assert_eq!(
             app.agents[0]
@@ -40934,7 +40792,7 @@ mod tests {
             app.agents[0].items.last(),
             Some(ChatItem::Mention { text, .. }) if text == "CI を見に行く"
         ));
-        assert!(app.scheduled.list(Some(&key)).is_empty());
+        assert!(app.core.scheduled.list(Some(&key)).is_empty());
     }
 
     #[test]
@@ -40968,6 +40826,7 @@ mod tests {
             [ScheduleButton::SendNow, ScheduleButton::Cancel]
         );
         let agent = app
+            .core
             .scheduled
             .add(
                 &key,
@@ -41099,7 +40958,7 @@ mod tests {
         app.select_agent(0);
         let key = app.agent().key.clone();
         let memo = |app: &TanacodeApp, name: &str, args: serde_json::Value| {
-            let result = crate::memo::call(&app.memo, &key, name, &args);
+            let result = crate::memo::call(&app.core.memo, &key, name, &args);
             assert!(!result.is_error, "{}", result.content);
         };
         memo(
@@ -41151,11 +41010,21 @@ mod tests {
         harness.run_steps(2);
         assert!(shown(&harness));
         // 人がリストを消すと消え、戻すとまた出す（書き換えの回数で読み直す）。
-        let list = harness.state().memo.lists(&key, false).unwrap()[0].id;
-        harness.state().memo.set_list_deleted(list, true).unwrap();
+        let list = harness.state().core.memo.lists(&key, false).unwrap()[0].id;
+        harness
+            .state()
+            .core
+            .memo
+            .set_list_deleted(list, true)
+            .unwrap();
         harness.run_steps(2);
         assert!(!shown(&harness));
-        harness.state().memo.set_list_deleted(list, false).unwrap();
+        harness
+            .state()
+            .core
+            .memo
+            .set_list_deleted(list, false)
+            .unwrap();
         harness.run_steps(2);
         assert!(shown(&harness));
         // 全部済んだら、トレイから消す。
@@ -41545,6 +41414,7 @@ mod tests {
         harness.state_mut().settings_page = None;
         let file = harness
             .state()
+            .core
             .settings
             .workspace
             .clone()
@@ -41855,7 +41725,7 @@ mod tests {
         for (focused, opened) in [(false, false), (false, true), (true, false), (true, true)] {
             let dir = workspace();
             let (mut app, root) = typical_request(dir.path(), true, |app, root| {
-                app.window_focused = focused;
+                app.core.viewing.focused = focused;
                 app.select_channel(0);
                 if opened {
                     app.open_thread(root.to_owned());
@@ -42029,7 +41899,7 @@ mod tests {
                 app.select_agent(0);
                 app.toasts = Toasts::default();
                 app.attention = false;
-                app.window_focused = focused;
+                app.core.viewing.focused = focused;
                 for event in events {
                     app.agents[1].tx.send(event).unwrap();
                 }
@@ -42051,7 +41921,7 @@ mod tests {
             app.select_agent(0);
             app.toasts = Toasts::default();
             app.attention = false;
-            app.window_focused = false;
+            app.core.viewing.focused = false;
             if card {
                 let origin = app.agents[1].origin_post.clone();
                 let waits = Asked::Open(Waiting::Card(String::new()));
@@ -42140,7 +42010,7 @@ mod tests {
         assert_eq!((inbox(&app).awaits, inbox(&app).mentions), (1, 0));
         // カードを出して終えたターンは、「完了しました」と知らせない。
         app.os_notices.clear();
-        app.window_focused = false;
+        app.core.viewing.focused = false;
         app.agents[1].tx.send(UiEvent::Finished).unwrap();
         app.handle_events(2.0);
         assert_eq!(app.os_notices, []);
@@ -42164,7 +42034,7 @@ mod tests {
             let mut app = open_store(dir.path(), data.path());
             let root = channel_request(&mut app, "直して");
             app.select_agent(0);
-            app.window_focused = false;
+            app.core.viewing.focused = false;
             app.agents[1].limit_resume = limit;
             // 途中経過を投稿したあとで失敗しても残す。
             let channel = app.channels[0].name.clone();
@@ -42186,7 +42056,7 @@ mod tests {
             // 開き直しても残る。
             app.save_channel(0);
             app.flush_posts(&[0]);
-            let (id, db) = (app.channels[0].id.clone(), app.db.as_ref().unwrap());
+            let (id, db) = (app.channels[0].id.clone(), app.core.db.as_ref().unwrap());
             assert_eq!(db.post(&id, &root).unwrap().unwrap().1.quiet, post.quiet);
         }
     }
@@ -42197,7 +42067,7 @@ mod tests {
         let mut app = empty_app(true, dir.path());
         let root = channel_request(&mut app, "直して");
         app.select_agent(0);
-        app.window_focused = false;
+        app.core.viewing.focused = false;
         let channel = app.channels[0].name.clone();
         let thread = Some(root.clone());
         app.agent_post(1, &channel, thread, "直しました".to_owned(), vec![], 1.0);
@@ -42304,7 +42174,7 @@ mod tests {
         app.handle_events(1.0);
         app.toasts = Toasts::default();
         app.select_channel(0);
-        let connections = std::mem::take(&mut app.settings.connections);
+        let connections = std::mem::take(&mut app.core.settings.connections);
         let posts = app.channels[0].posts.len();
         let mut harness = harness(app);
         harness.run_steps(3);
@@ -42323,7 +42193,7 @@ mod tests {
         assert_eq!(app.channels[0].find(&root).unwrap().quiet.len(), 1);
         assert_eq!(app.channels[0].posts.len(), posts);
         // 接続を戻して依頼できたら、行も理由も消える。
-        app.settings.connections = connections;
+        app.core.settings.connections = connections;
         app.ask_again(0, &root, &agent, 2.0);
         assert!(app.agents[1].busy);
         assert!(app.channels[0].find(&root).unwrap().quiet.is_empty());
@@ -42358,7 +42228,7 @@ mod tests {
     fn 利用枠の上限で止まったら_再開する時刻と一緒に投稿の下に出す() {
         let dir = workspace();
         let mut app = empty_app(true, dir.path());
-        app.settings.usage_resume = true;
+        app.core.settings.usage_resume = true;
         let root = channel_request(&mut app, "直して");
         let hit = crate::usage_limit::LimitHit {
             resets_at: Some(store::now_secs() + 3600),
@@ -42425,7 +42295,7 @@ mod tests {
         app.invite_new_agent(0, None, None);
         let channel = app.channels[0].id.clone();
         let remember = channel_memo::Section::Remember;
-        channel_memo::add_by_user(&app.memo, &channel, remember, "端数は切り捨て").unwrap();
+        channel_memo::add_by_user(&app.core.memo, &channel, remember, "端数は切り捨て").unwrap();
         app.view = View::Channel(0);
         app.tab = WorkbenchTab::Overview;
         let hint = app.l.t("overview_add_hint");
@@ -42467,7 +42337,7 @@ mod tests {
             harness.key_press(egui::Key::Enter);
             harness.run_steps(3);
         }
-        let cards = channel_memo::cards(&harness.state().memo, &channel, false).unwrap();
+        let cards = channel_memo::cards(&harness.state().core.memo, &channel, false).unwrap();
         let purpose = cards
             .iter()
             .filter(|card| card.section == channel_memo::Section::Purpose);
@@ -42623,7 +42493,7 @@ mod tests {
         app.set_status(UserStatus::Away, None, 2.0);
         let env = app.channel_memo_env(1).unwrap();
         let added = crate::channel_memo::call(
-            &app.memo,
+            &app.core.memo,
             &env,
             "channel_memo_add",
             &serde_json::json!({"section": "for_user", "cards": [{"title": "本番の鍵を入れる"}]}),
@@ -42803,9 +42673,9 @@ mod tests {
                 .grant(command.clone());
             app.update_resumes = vec![key.clone()];
             app.schedule_update_resumes(true);
-            let resume = app.scheduled.list(Some(&key)).remove(0);
+            let resume = app.core.scheduled.list(Some(&key)).remove(0);
             let grants = crate::update_wait::grants_from_json(
-                &app.scheduled.grants(&resume.id),
+                &app.core.scheduled.grants(&resume.id),
                 store::now_secs(),
             );
             let has = |wanted: &PermissionDetail| grants.iter().any(|(known, _)| known == wanted);
@@ -43185,18 +43055,23 @@ mod tests {
             let secs = store::now_secs();
             if case == Case::Update {
                 // 区切りで止めて予約を入れた直後に閉じた。
-                app.scheduled
+                app.core
+                    .scheduled
                     .add(&key, "続き", secs + 1, By::Update, secs)
                     .unwrap();
             }
             if case == Case::Gone {
                 let mut origin = app
+                    .core
                     .scheduled
                     .origin(crate::scheduled::OriginOf::Agent, &key)
                     .unwrap();
                 origin.post.1 = "p-none".to_owned();
-                app.scheduled
-                    .set_origin(crate::scheduled::OriginOf::Agent, &key, Some(&origin));
+                app.core.scheduled.set_origin(
+                    crate::scheduled::OriginOf::Agent,
+                    &key,
+                    Some(&origin),
+                );
             }
             app.flush_posts(&[0]);
             drop(app);
@@ -43229,10 +43104,10 @@ mod tests {
                 app.resume_interrupted(index);
             }
             // ほかの予約の見回りが先にあっても、きっかけは変わらない。
-            app.schedule_checked = 0;
+            app.core.schedule_checked = 0;
             app.schedule_tick(1.0);
-            app.scheduled.tick(store::now_secs() + 5);
-            app.schedule_checked = 0;
+            app.core.scheduled.tick(store::now_secs() + 5);
+            app.core.schedule_checked = 0;
             app.schedule_tick(2.0);
             assert!(app.agents[index].busy, "{case:?}");
             let (answer, _answered) = oneshot::channel();
@@ -43276,14 +43151,15 @@ mod tests {
         assert!(origin.is_some());
         let secs = store::now_secs();
         let message = app
+            .core
             .scheduled
             .add(&key, "続きを見る", secs + 600, By::Agent, secs)
             .unwrap();
         app.note_wakeup_origins();
         app.agents[1].busy = false;
         app.agents[1].origin_post = None;
-        app.scheduled.send_now(&message.id);
-        app.schedule_checked = 0;
+        app.core.scheduled.send_now(&message.id);
+        app.core.schedule_checked = 0;
         app.schedule_tick(1.0);
         assert!(app.agents[1].busy);
         assert_eq!(app.agents[1].origin_post, origin);
@@ -43976,7 +43852,7 @@ mod tests {
         let mut app = empty_app(false, dir.path());
         app.invite_new_agent(0, None, None);
         let store = tempfile::tempdir().unwrap();
-        app.post_images_dir = Some(store.path().to_path_buf());
+        app.core.post_images_dir = Some(store.path().to_path_buf());
         let id = app.channels[0].id.clone();
         let name = app.agents[1].name.clone();
         let top = format!("channel:{id}");
@@ -44914,22 +44790,24 @@ mod tests {
         let key = app.agent().key.clone();
         let now = store::now_secs();
         let user = app
+            .core
             .scheduled
             .add(&key, "朝のまとめ", now + 600, By::User, now)
             .unwrap();
         let wakeup = app
+            .core
             .scheduled
             .add(&key, "ビルドを見る", now + 900, By::Agent, now)
             .unwrap();
-        app.scheduled.send_now(&user.id);
-        app.scheduled.send_now(&wakeup.id);
+        app.core.scheduled.send_now(&user.id);
+        app.core.scheduled.send_now(&wakeup.id);
         app.schedule_tick(0.0);
         assert!(app.agent().busy);
         assert!(
             matches!(app.agent().items.last(), Some(ChatItem::User(text)) if text == "朝のまとめ")
         );
         // 動いている間は、エージェントの予約は待つ。
-        let waiting = app.scheduled.list(Some(&key));
+        let waiting = app.core.scheduled.list(Some(&key));
         assert_eq!(waiting.len(), 1);
         assert_eq!(waiting[0].id, wakeup.id);
         assert_eq!(waiting[0].state, crate::scheduled::State::Sending);
@@ -44944,7 +44822,8 @@ mod tests {
     }
 
     fn usage_resumes(app: &TanacodeApp, key: &str) -> Vec<crate::scheduled::Message> {
-        app.scheduled
+        app.core
+            .scheduled
             .list(Some(key))
             .into_iter()
             .filter(|message| message.by == By::UsageLimit)
@@ -44955,7 +44834,7 @@ mod tests {
     fn 利用枠の上限で止まったら_既定で枠が戻る少しあとに再開を予約し_時刻が来たら1回だけ送る() {
         let dir = workspace();
         let mut app = empty_app(true, dir.path());
-        assert!(app.settings.usage_resume);
+        assert!(app.core.settings.usage_resume);
         let key = app.agent().key.clone();
         let now = store::now_secs();
         let resets = now + 3_600;
@@ -44985,7 +44864,8 @@ mod tests {
         app.usage_limit_hit(0, &limit_hit(Some(resets)), now);
         assert_eq!(usage_resumes(&app, &key).len(), 1);
         // 時刻が来たら（時計は進めず、予約の見回りに時刻を渡す）、手の空いたエージェントに 1 回だけ送る。
-        app.scheduled
+        app.core
+            .scheduled
             .tick(resets + crate::usage_resume::RESUME_DELAY_SECS);
         app.schedule_tick(0.0);
         assert!(app.agent().busy);
@@ -44998,7 +44878,7 @@ mod tests {
                 .count()
         };
         assert_eq!(resumed(&app), 1);
-        app.schedule_checked = 0;
+        app.core.schedule_checked = 0;
         app.schedule_tick(0.0);
         assert_eq!(resumed(&app), 1);
     }
@@ -45012,7 +44892,7 @@ mod tests {
         app.usage_limit_hit(0, &limit_hit(Some(now + 600)), now);
         assert_eq!(usage_resumes(&app, &key).len(), 1);
         app.set_usage_resume(false);
-        assert!(!app.settings.usage_resume);
+        assert!(!app.core.settings.usage_resume);
         assert!(usage_resumes(&app, &key).is_empty());
         app.usage_limit_hit(0, &limit_hit(Some(now + 600)), now);
         assert!(usage_resumes(&app, &key).is_empty());
@@ -45068,13 +44948,14 @@ mod tests {
         let now = store::now_secs();
         app.usage_limit_hit(1, &limit_hit(Some(now + 600)), now);
         let wakeup = app
+            .core
             .scheduled
             .add(&key, "見に行く", now + 900, By::Agent, now)
             .unwrap();
         app.archive_agent(1);
         assert!(app.agents[1].archived);
         assert!(usage_resumes(&app, &key).is_empty());
-        assert!(app.scheduled.get(&wakeup.id).is_some());
+        assert!(app.core.scheduled.get(&wakeup.id).is_some());
     }
 
     #[test]
@@ -45201,8 +45082,10 @@ mod tests {
         // 作業フォルダが無く、再開を始められない。
         let workspace = app.agents[1].workspace.take();
         let channel_folder = app.channels[0].workspace.take();
-        app.scheduled.send_now(&usage_resumes(&app, &key)[0].id);
-        app.schedule_checked = 0;
+        app.core
+            .scheduled
+            .send_now(&usage_resumes(&app, &key)[0].id);
+        app.core.schedule_checked = 0;
         app.schedule_tick(2.0);
         assert!(!app.agents[1].busy);
         assert!(usage_resumes(&app, &key).is_empty());
@@ -45222,7 +45105,10 @@ mod tests {
         app.usage_limit_hit(0, &limit_hit(Some(now + 600)), now);
         let at = usage_resumes(&app, &key)[0].at;
         // アプリを閉じていて、開き直したときには時刻を大きく過ぎていた。
-        let missed = app.scheduled.tick(at + crate::scheduled::LATE_SECS + 1);
+        let missed = app
+            .core
+            .scheduled
+            .tick(at + crate::scheduled::LATE_SECS + 1);
         assert_eq!(missed.len(), 1);
         assert_eq!(missed[0].by, By::UsageLimit);
         assert!(app.usage_resume_times().is_empty());
@@ -45237,6 +45123,7 @@ mod tests {
         let now = store::now_secs();
         app.usage_limit_hit(0, &limit_hit(Some(now + 600)), now);
         let human = app
+            .core
             .scheduled
             .add(&key, "人の予約", now + 900, By::User, now)
             .unwrap();
@@ -45245,7 +45132,7 @@ mod tests {
         assert!(app.agent().busy);
         assert!(usage_resumes(&app, &key).is_empty());
         // 人の予約は消さない。
-        assert!(app.scheduled.get(&human.id).is_some());
+        assert!(app.core.scheduled.get(&human.id).is_some());
     }
 
     #[test]
@@ -45686,7 +45573,7 @@ mod tests {
             1
         );
         // 自動で訳すと、本文の代わりに訳を出し、「原文を見る」で戻せる。
-        harness.state_mut().settings.auto_translate = true;
+        harness.state_mut().core.settings.auto_translate = true;
         harness.state_mut().translations.get_mut().set_auto(true);
         for _ in crate::test_wait::tries() {
             harness.run_steps(1);
@@ -45799,6 +45686,7 @@ mod tests {
         app.schedule_update_resumes(true);
         assert!(app.update_resumes.is_empty());
         let resumes: Vec<_> = app
+            .core
             .scheduled
             .list(Some(&key))
             .into_iter()
@@ -45810,7 +45698,8 @@ mod tests {
 
     /// アップデートのあとに続ける予約（`By::Update`）の数。
     fn update_resumes_of(app: &TanacodeApp, key: &str) -> usize {
-        app.scheduled
+        app.core
+            .scheduled
             .list(Some(key))
             .iter()
             .filter(|message| message.by == By::Update)
@@ -45946,8 +45835,8 @@ mod tests {
         assert!(app.inbox_held(0));
         app.resume_inboxes(3.0);
         assert_eq!(app.agent().inbox.len(), 1);
-        app.scheduled.tick(store::now_secs() + 5);
-        app.schedule_checked = 0;
+        app.core.scheduled.tick(store::now_secs() + 5);
+        app.core.schedule_checked = 0;
         app.schedule_tick(4.0);
         assert!(matches!(
             app.agent().items.last(),
@@ -45968,8 +45857,8 @@ mod tests {
     fn restart_and_resume(app: &mut TanacodeApp) {
         app.agent_mut().permissions = PermissionEngine::shared();
         app.agent_mut().finish_run(5.0);
-        app.scheduled.tick(store::now_secs() + 5);
-        app.schedule_checked = 0;
+        app.core.scheduled.tick(store::now_secs() + 5);
+        app.core.schedule_checked = 0;
         app.schedule_tick(6.0);
         assert!(matches!(
             app.agent().items.last(),
@@ -46633,8 +46522,8 @@ mod tests {
         // 帯の「アップデートをやめる」。続きはこのアプリですぐ送る。
         app.cancel_update_wait();
         app.agent_mut().finish_run(3.0);
-        app.scheduled.tick(store::now_secs() + 5);
-        app.schedule_checked = 0;
+        app.core.scheduled.tick(store::now_secs() + 5);
+        app.core.schedule_checked = 0;
         app.schedule_tick(4.0);
         assert!(matches!(
             app.agent().items.last(),
@@ -46982,7 +46871,7 @@ mod tests {
         let mut app = empty_app(true, dir.path());
         // 見るのは、つなぎ始めた印だけ（動かすと、本物の Claude Code が起きる）。
         app.rt = idle_runtime();
-        app.settings.connections.push(ConnectionProfile {
+        app.core.settings.connections.push(ConnectionProfile {
             id: "claude".to_owned(),
             name: "Claude".to_owned(),
             kind: ProviderKind::Claude,
@@ -47098,12 +46987,13 @@ mod tests {
         app.agent_mut().input = "朝に @github:issue://123 を見て".to_owned();
         app.schedule_input(store::now_secs() + 600);
         let message = app
+            .core
             .scheduled
             .list(Some(&key))
             .into_iter()
             .find(|message| message.text.contains("issue://123"))
             .expect("予約した");
-        assert_eq!(app.scheduled.resources(&message.id), [issue_123()]);
+        assert_eq!(app.core.scheduled.resources(&message.id), [issue_123()]);
     }
 
     #[test]
@@ -47168,7 +47058,7 @@ mod tests {
             ..Default::default()
         }
         .open_files(Some(store.path()));
-        app.post_images_dir = Some(store.path().to_path_buf());
+        app.core.post_images_dir = Some(store.path().to_path_buf());
         std::fs::remove_file(store.path().join(&stored)).unwrap();
         app.apply_remote_command(crate::remote_app::Command::Send(request), 3.0);
         assert!(!app.agent().busy);
@@ -47406,8 +47296,8 @@ mod tests {
         app.resume_interrupted(0);
         app.handle_events(2.0);
         assert!(!app.agent().busy, "続きより先に始めない");
-        app.scheduled.tick(store::now_secs() + 5);
-        app.schedule_checked = 0;
+        app.core.scheduled.tick(store::now_secs() + 5);
+        app.core.schedule_checked = 0;
         app.schedule_tick(3.0);
         assert!(app.agent().busy);
         assert_eq!(waiting(&app, 0), ["先の依頼"]);
@@ -47473,7 +47363,7 @@ mod tests {
             let app = harness.state_mut();
             assert!(!app.agent().holds_typed());
             if resumes {
-                app.schedule_checked = 0;
+                app.core.schedule_checked = 0;
                 app.schedule_tick_at(3.0, store::now_secs() + 5);
                 assert!(app.agent().busy);
                 assert_eq!(waiting(app, 0), ["先の依頼"]);
@@ -47492,8 +47382,8 @@ mod tests {
         let (url, sent) = answering_endpoint(usize::MAX);
         let mut app = open_store(dir.path(), data.path());
         app.select_agent(0);
-        app.settings.connections[0].base_url = url;
-        let store = app.post_images_dir.clone().unwrap();
+        app.core.settings.connections[0].base_url = url;
+        let store = app.core.post_images_dir.clone().unwrap();
         let place = ComposerKey::Agent(app.agent().key.clone());
         type_and_send(&mut app, "A", 1.0);
         type_and_send(&mut app, "B", 1.0);
@@ -47534,10 +47424,10 @@ mod tests {
         app.handle_events(4.0);
         rests(app, &["C"], 3);
         // 開き直しても止まったまま。次を送れば、待っていた物から始まる。
-        let url = app.settings.connections[0].base_url.clone();
+        let url = app.core.settings.connections[0].base_url.clone();
         drop(harness);
         let mut app = open_store(dir.path(), data.path());
-        app.settings.connections[0].base_url = url;
+        app.core.settings.connections[0].base_url = url;
         app.select_agent(0);
         rests(&mut app, &["C"], 3);
         type_and_send(&mut app, "D", 5.0);
@@ -47550,7 +47440,7 @@ mod tests {
     fn 利用枠の再開を切っていても止まり_予約があれば再開のあとに続ける() {
         for resumes in [false, true] {
             let (mut app, _answered, _dir) = sample_app(true);
-            app.settings.usage_resume = resumes;
+            app.core.settings.usage_resume = resumes;
             type_and_send(&mut app, "次", 1.0);
             let hit = crate::usage_limit::LimitHit {
                 resets_at: Some(store::now_secs() + 3600),
@@ -47598,7 +47488,8 @@ mod tests {
         app.invite_new_agent(0, None, None);
         let key = app.agents[0].key.clone();
         let now = store::now_secs();
-        app.scheduled
+        app.core
+            .scheduled
             .add(&key, "続けて", now + 3600, By::UsageLimit, now)
             .unwrap();
         let desk = app.agents[0].desk.clone();
@@ -47861,7 +47752,8 @@ mod tests {
         type_and_send(&mut app, "先の依頼", 1.0);
         app.agent_mut().busy = false;
         let now = store::now_secs();
-        app.scheduled
+        app.core
+            .scheduled
             .add(&key, "続けて", now + 3600, By::UsageLimit, now)
             .unwrap();
         app.handle_events(1.0);
@@ -47902,7 +47794,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let (mut app, index, _) = released_member(dir.path(), data.path());
         let name = app.agents[index].name.clone();
-        app.db.as_ref().unwrap().hide_entries_for_test(true);
+        app.core.db.as_ref().unwrap().hide_entries_for_test(true);
         app.publish(0, Member::User, format!("@{name} 1 つ目"), None, 0.0);
         app.publish(0, Member::User, format!("@{name} 2 つ目"), None, 0.0);
         assert!(!app.agents[index].busy);
@@ -47936,7 +47828,7 @@ mod tests {
         app.agents[index].desk = Default::default();
         app.publish(0, Member::User, format!("@{name} 3 つ目"), None, 0.7);
         assert_eq!(app.agents[index].inbox.len(), 1);
-        app.db.as_ref().unwrap().hide_entries_for_test(false);
+        app.core.db.as_ref().unwrap().hide_entries_for_test(false);
         app.handle_events(9.0);
         assert!(app.agents[index].busy && app.agents[index].inbox.is_empty());
     }
@@ -47997,8 +47889,8 @@ mod tests {
         // 落ちて、何日もあとに開いた（待ち合わせは無い）。遅れても「時刻を過ぎていた」にせず送る。
         app.update_resumes.clear();
         app.agent_mut().finish_run(5.0);
-        app.scheduled.tick(store::now_secs() + 3 * 86_400);
-        app.schedule_checked = 0;
+        app.core.scheduled.tick(store::now_secs() + 3 * 86_400);
+        app.core.schedule_checked = 0;
         app.schedule_tick(6.0);
         assert!(matches!(
             app.agent().items.last(),
@@ -48015,15 +47907,18 @@ mod tests {
         let key = app.agent().key.clone();
         let now = store::now_secs();
         let old = app
+            .core
             .scheduled
             .add(&key, "続けて", now + 1, By::Update, now)
             .unwrap();
-        app.scheduled
+        app.core
+            .scheduled
             .force_state(&old.id, crate::scheduled::State::Missed);
         app.begin_update(0.0);
         app.agent().tx.send(UiEvent::Paused).unwrap();
         app.handle_events(1.0);
         let waiting: Vec<_> = app
+            .core
             .scheduled
             .list(Some(&key))
             .into_iter()
@@ -48326,6 +48221,15 @@ mod tests {
     }
 
     #[test]
+    fn 続けて行った保存の失敗は_後の失敗を残す() {
+        let failed = |text: &str| Err(text.to_owned());
+        assert_eq!(later_failure(Ok(()), Ok(())), Ok(()));
+        assert_eq!(later_failure(failed("前"), Ok(())), failed("前"));
+        assert_eq!(later_failure(Ok(()), failed("後")), failed("後"));
+        assert_eq!(later_failure(failed("前"), failed("後")), failed("後"));
+    }
+
+    #[test]
     fn 設定のツールの返事には_その変更で最後に起きた保存の失敗だけを添える() {
         use crate::config_tools::{AppChange, Change};
         let dir = workspace();
@@ -48333,12 +48237,12 @@ mod tests {
         let mut app = open_store(dir.path(), data.path());
         app.invite_new_agent(0, None, None);
         app.save_as_template(1);
-        let template = app.templates.last().unwrap().clone();
+        let template = app.core.templates.last().unwrap().clone();
         let connection = ConnectionProfile {
             id: "extra".to_owned(),
-            ..app.settings.connections[0].clone()
+            ..app.core.settings.connections[0].clone()
         };
-        app.settings.connections.push(connection.clone());
+        app.core.settings.connections.push(connection.clone());
         app.set_agent_connection(1, Some((connection.id.clone(), "m".to_owned())));
         let key = app.agents[1].key.clone();
         let changes = || {
@@ -48364,7 +48268,7 @@ mod tests {
                 },
             ]
         };
-        app.db.as_ref().unwrap().set_read_only_for_test(true);
+        app.core.db.as_ref().unwrap().set_read_only_for_test(true);
         for change in changes() {
             app.last_error.clear();
             let reply = app.apply_config_change(change);
@@ -48375,7 +48279,7 @@ mod tests {
             );
         }
         // 前に知らせた失敗は、書けた変更の返事に添えない。
-        app.db.as_ref().unwrap().set_read_only_for_test(false);
+        app.core.db.as_ref().unwrap().set_read_only_for_test(false);
         for change in changes() {
             let reply = app.apply_config_change(change);
             assert!(!reply.contains(&app.last_error), "{reply}");
@@ -48404,7 +48308,7 @@ mod tests {
         };
         app.save_connection(&form(None, " ~/start.sh ", ProviderKind::Compatible))
             .unwrap();
-        let saved = app.settings.connections.last().unwrap().clone();
+        let saved = app.core.settings.connections.last().unwrap().clone();
         assert_eq!(saved.server.command, "~/start.sh");
         assert_eq!(saved.server.idle_minutes, 30);
         // エージェントのツールの頼みが別のコマンドを持っていても（確かめている間に人が変えた古い写しなど）、今の物を残す。
@@ -48415,7 +48319,7 @@ mod tests {
         app.tx.send(read).unwrap();
         app.handle_events(0.0);
         app.apply_config_change(crate::config_tools::Change::UpdateConnection(asked));
-        let after = app.connection_profile(&saved.id).unwrap().clone();
+        let after = app.core.connection_profile(&saved.id).unwrap().clone();
         assert_eq!(after.name, "renamed");
         assert_eq!(after.server, saved.server);
         // サーバーが止まっていて読めなくても、同じサーバーなら前に読んだ一覧を使い、別の URL なら使わない。
@@ -48437,7 +48341,7 @@ mod tests {
         // ほかの種類の接続には残さない。
         app.save_connection(&form(None, "~/start.sh", ProviderKind::Ollama))
             .unwrap();
-        let other = app.settings.connections.last().unwrap();
+        let other = app.core.settings.connections.last().unwrap();
         assert!(other.server.command.is_empty());
     }
 
@@ -48482,7 +48386,7 @@ mod tests {
         let index = member_with_remote_session(&mut app, "b1");
         let key = app.agents[index].key.clone();
         // 別のアカウント（設定フォルダ）の Claude Code の接続に替える。
-        app.settings.connections.push(ConnectionProfile {
+        app.core.settings.connections.push(ConnectionProfile {
             id: "other".to_owned(),
             name: "Claude（個人）".to_owned(),
             kind: ProviderKind::Claude,
@@ -48617,14 +48521,14 @@ mod tests {
         app.update_resumes.clear();
         app.agent_mut().finish_run(5.0);
         app.reaping = || true;
-        app.scheduled.tick(store::now_secs() + 5);
-        app.schedule_checked = 0;
+        app.core.scheduled.tick(store::now_secs() + 5);
+        app.core.schedule_checked = 0;
         app.schedule_tick(6.0);
         assert!(!app.agent().busy);
         assert_eq!(update_resumes_of(&app, &key), 1);
         // 止め終えたら送る。
         app.reaping = || false;
-        app.schedule_checked = 0;
+        app.core.schedule_checked = 0;
         app.schedule_tick(7.0);
         assert!(app.agent().busy);
         assert_eq!(update_resumes_of(&app, &key), 0);
@@ -48683,6 +48587,7 @@ mod tests {
         app.handle_events(1.0);
         // 続きの文は、起動し直したことを伝えるもの。
         let resume = app
+            .core
             .scheduled
             .list(Some(&key))
             .into_iter()
@@ -48781,7 +48686,8 @@ mod tests {
         let app = harness.state_mut();
         assert!(!app.agent().resume_offer);
         let resumes = |app: &TanacodeApp| {
-            app.scheduled
+            app.core
+                .scheduled
                 .list(Some(&key))
                 .iter()
                 .filter(|message| message.by == By::Resume)
@@ -48790,8 +48696,8 @@ mod tests {
         assert_eq!(resumes(app), 1);
         // 続きが送られるまで、受け箱のメンションは止めておく。
         assert!(app.inbox_held(app.current()));
-        app.scheduled.tick(store::now_secs() + 5);
-        app.schedule_checked = 0;
+        app.core.scheduled.tick(store::now_secs() + 5);
+        app.core.schedule_checked = 0;
         app.schedule_tick(3.0);
         assert!(app.agent().busy);
         assert!(matches!(
@@ -48807,12 +48713,12 @@ mod tests {
         let current = app.current();
         app.resume_interrupted(current);
         app.reaping = || true;
-        app.scheduled.tick(store::now_secs() + 5);
-        app.schedule_checked = 0;
+        app.core.scheduled.tick(store::now_secs() + 5);
+        app.core.schedule_checked = 0;
         app.schedule_tick(3.0);
         assert!(!app.agent().busy);
         app.reaping = || false;
-        app.schedule_checked = 0;
+        app.core.schedule_checked = 0;
         app.schedule_tick(4.0);
         assert!(app.agent().busy);
     }
@@ -48888,7 +48794,8 @@ mod tests {
         app.archive_agent(1);
         assert!(app.agents[1].archived && !app.agents[1].resume_offer);
         assert!(
-            app.scheduled
+            app.core
+                .scheduled
                 .list(Some(&key))
                 .iter()
                 .all(|message| message.by != By::Resume)
@@ -49091,7 +48998,8 @@ mod tests {
         app.invite_new_agent(0, None, None);
         let key = app.agents[1].key.clone();
         let now = store::now_secs();
-        app.scheduled
+        app.core
+            .scheduled
             .add(&key, "続けて", now + 1, By::Update, now)
             .unwrap();
         assert!(app.inbox_held(1));
@@ -49129,7 +49037,7 @@ mod tests {
         // 起動し直したあと: 積み直した `/名前` を新しい依頼として始める。
         app.update_wait = None;
         app.resume_inboxes(2.0);
-        app.schedule_checked = 0;
+        app.core.schedule_checked = 0;
         app.schedule_tick(3.0);
         assert!(app.agent().busy);
         assert!(app.agent().inbox.is_empty());
@@ -49157,7 +49065,8 @@ mod tests {
         let key = app.agent().key.clone();
         // 前に閉じたときの、アップデートのあとに続ける予約と、受け箱のメンション。
         let now = store::now_secs();
-        app.scheduled
+        app.core
+            .scheduled
             .add(&key, "続けて", now - 5, By::Update, now - 10)
             .unwrap();
         app.agent_mut().inbox.push_back(Delivery {
@@ -49182,7 +49091,7 @@ mod tests {
         assert!(!app.agent().busy);
         assert_eq!(app.agent().inbox.len(), 1);
         // 続きの予約を先に送る。
-        app.schedule_checked = 0;
+        app.core.schedule_checked = 0;
         app.schedule_tick(3.0);
         assert!(app.agent().busy);
         assert!(matches!(
@@ -49232,7 +49141,7 @@ mod tests {
         app.cancel_update_wait();
         assert!(!token.pausing());
         assert!(app.update_wait.is_none() && !app.update_relaunch);
-        assert!(app.scheduled.list(Some(&key)).is_empty());
+        assert!(app.core.scheduled.list(Some(&key)).is_empty());
         // 止まったあとでやめると、このアプリですぐ続ける予約を入れる。
         app.begin_update(1.0);
         app.agent().tx.send(UiEvent::Paused).unwrap();
@@ -49240,7 +49149,8 @@ mod tests {
         app.cancel_update_wait();
         assert!(!app.update_holds());
         assert!(
-            app.scheduled
+            app.core
+                .scheduled
                 .list(Some(&key))
                 .iter()
                 .any(|message| message.by == By::Update)
@@ -49473,7 +49383,7 @@ mod tests {
         // 過ぎた時刻には予約しない。
         app.schedule_input(store::now_secs() - 1);
         assert_eq!(app.pastes[&key].len(), 1);
-        assert!(app.scheduled.list(None).is_empty());
+        assert!(app.core.scheduled.list(None).is_empty());
     }
 
     #[test]
@@ -49526,7 +49436,7 @@ mod tests {
         app.add_pastes(&key, vec![long_paste()]);
         let secs = store::now_secs();
         app.schedule_input(secs + 600);
-        let scheduled = app.scheduled.list(Some(&app.agent().key));
+        let scheduled = app.core.scheduled.list(Some(&app.agent().key));
         assert_eq!(scheduled.len(), 1);
         assert_eq!(scheduled[0].text, long_paste());
         assert!(!app.pastes.contains_key(&key));
@@ -49877,8 +49787,8 @@ mod tests {
         let thread = channel::ReadPlace::Thread(&root);
         // どちらの一覧も一番下まで出ていた体にする
         let bottom = |app: &mut TanacodeApp, end: bool| {
-            app.read_bottom.top = Some((id.clone(), end));
-            app.read_bottom.thread = Some((root.clone(), end));
+            app.core.viewing.bottom.top = Some((id.clone(), end));
+            app.core.viewing.bottom.thread = Some((root.clone(), end));
         };
         bottom(&mut app, true);
         // 見ていない間に届いた投稿は、既読の印を動かさない
@@ -49896,10 +49806,10 @@ mod tests {
         assert_eq!(app.channels[0].unread_posts(top).len(), 1);
         // 窓が裏にある（フォーカスが無い。画面のロックも同じ）間は、前に出していても進めない
         app.select_channel(0);
-        app.window_focused = false;
+        app.core.viewing.focused = false;
         app.sync_read_marks();
         assert_eq!(app.channels[0].unread_posts(top).len(), 1);
-        app.window_focused = true;
+        app.core.viewing.focused = true;
         // 上へ戻して読んでいる（一番下まで出ていない）間は進めない
         bottom(&mut app, false);
         app.sync_read_marks();
@@ -49910,7 +49820,7 @@ mod tests {
         assert!(app.channels[0].unread_posts(top).is_empty());
         assert_eq!(app.channels[0].unread_posts(thread).len(), 1);
         // ほかのスレッドの一覧の値では進めない（開いたばかりで、まだ描いていない）
-        app.read_bottom.thread = Some(("other".to_owned(), true));
+        app.core.viewing.bottom.thread = Some(("other".to_owned(), true));
         app.open_thread(root.clone());
         app.sync_read_marks();
         assert_eq!(app.channels[0].unread_posts(thread).len(), 1);
@@ -50560,7 +50470,7 @@ mod tests {
             // 開いている間にアーカイブした物は消さないので、開き直してから消す。
             drop(app);
             app = open_store(dir.path(), data.path());
-            app.settings.archive_retention = Some(Retention::Days30);
+            app.core.settings.archive_retention = Some(Retention::Days30);
             app.prune_archives(store::now_secs() + 31 * DAY);
             settle_deletes(&mut app);
             assert!(app.archived_agents[&old_key].departed);
@@ -50715,8 +50625,8 @@ mod tests {
      {
         let dir = workspace();
         let (mut app, coder, _) = mention_app(dir.path());
-        app.settings.user_name = "hanako".to_owned();
-        app.settings.past_user_names = vec!["taro".to_owned(), "reviewer".to_owned()];
+        app.core.settings.user_name = "hanako".to_owned();
+        app.core.settings.past_user_names = vec!["taro".to_owned(), "reviewer".to_owned()];
         let text = "@hanako **@taro** @reviewer done";
         let index = app.agent_index(&coder).unwrap();
         app.agents[index].items = vec![ChatItem::Assistant {
@@ -51546,7 +51456,7 @@ mod tests {
     fn 投稿を探す画面は_エージェントと同じ検索で探し_書いた人で絞り_押すとその投稿へ送る() {
         let dir = workspace();
         let mut app = ollama_app(dir.path());
-        app.db = Some(Db::memory().unwrap());
+        app.core.db = Some(Db::memory().unwrap());
         app.save_channel(0);
         app.invite_new_agent(0, None, None);
         let general = app.channels[0].name.clone();
@@ -51599,7 +51509,7 @@ mod tests {
     /// アーカイブしたチャンネル（「税率の古いメモ」）を置き、右の「検索」のタブを投稿にする。
     fn post_search_app(dir: &std::path::Path) -> (TanacodeApp, String) {
         let mut app = ollama_app(dir);
-        app.db = Some(Db::memory().unwrap());
+        app.core.db = Some(Db::memory().unwrap());
         app.save_channel(0);
         let general = app.channels[0].name.clone();
         app.agent_post(
@@ -51613,7 +51523,7 @@ mod tests {
         let mut old = Channel::new("old".to_owned(), app.agents[0].key.clone());
         old.archived = true;
         old.post(Member::User, "税率の古いメモ".to_owned(), None, vec![]);
-        app.db.as_mut().unwrap().save_channel(&old).unwrap();
+        app.core.db.as_mut().unwrap().save_channel(&old).unwrap();
         app.tab = WorkbenchTab::Search;
         app.search_mode = crate::post_search::SearchMode::Posts;
         app.select_inbox();
@@ -51659,7 +51569,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let mut db = Db::open(&data.path().join("tanacode.db")).unwrap();
         db.save_channel(&app.channels[0]).unwrap();
-        app.db = Some(db);
+        app.core.db = Some(db);
         app.post_search.set_query("税率");
         let mut harness = harness(app);
         harness.run_steps(1);
@@ -51681,7 +51591,7 @@ mod tests {
     fn チャンネルとスレッドの書きかけは場所ごとにしまい_戻ると出し_保存して読み戻す() {
         let dir = workspace();
         let mut app = ollama_app(dir.path());
-        app.db = Some(Db::memory().unwrap());
+        app.core.db = Some(Db::memory().unwrap());
         two_read_channels(&mut app);
         app.select_channel(0);
         app.channel_input = "ログイン画面を作りたい".to_owned();
@@ -51716,7 +51626,7 @@ mod tests {
         // しまった物と欄の書きかけは保存され、読み戻せる
         app.channel_input = "1 つ目の書きかけ".to_owned();
         app.save_all();
-        let saved = app.db.as_ref().unwrap().load_drafts().unwrap();
+        let saved = app.core.db.as_ref().unwrap().load_drafts().unwrap();
         let texts: Vec<&str> = saved.iter().map(|draft| draft.text.as_str()).collect();
         assert_eq!(texts.len(), 3, "{texts:?}");
         assert!(texts.contains(&"2 つ目の書きかけ") && texts.contains(&"返信の書きかけ"));
@@ -51729,7 +51639,7 @@ mod tests {
         // 空になった欄のまま移ると、その場所の下書きは消える
         app.channel_input.clear();
         app.select_channel(1);
-        let saved = app.db.as_ref().unwrap().load_drafts().unwrap();
+        let saved = app.core.db.as_ref().unwrap().load_drafts().unwrap();
         assert!(!saved.iter().any(|draft| draft.text == "1 つ目の書きかけ"));
     }
 
@@ -51748,8 +51658,8 @@ mod tests {
         if let Some(channel) = channel {
             app.channels[0] = channel;
         }
-        app.db = Some(Db::open(&data.join("tanacode.db")).unwrap());
-        app.post_images_dir = Some(crate::post_image::dir_in(data));
+        app.core.db = Some(Db::open(&data.join("tanacode.db")).unwrap());
+        app.core.post_images_dir = Some(crate::post_image::dir_in(data));
         // 起動したときと同じく、保存した下書きを読む（もう無いチャンネルの物を片付ける）。
         let channel_ids: Vec<String> = app
             .channels
@@ -51757,8 +51667,8 @@ mod tests {
             .map(|channel| channel.id.clone())
             .collect();
         let parts = read_drafts(
-            app.db.as_mut(),
-            app.post_images_dir.as_deref(),
+            app.core.db.as_mut(),
+            app.core.post_images_dir.as_deref(),
             Some(&channel_ids),
         );
         app.drafts = parts.drafts;
@@ -51962,7 +51872,7 @@ mod tests {
         app.schedule_post(false, store::now_secs() + 3600);
         assert!(reopened_drafts(data.path()).is_empty());
         let channel = app.channels[0].id.clone();
-        let scheduled = app.scheduled.posts(Some(&channel))[0].clone();
+        let scheduled = app.core.scheduled.posts(Some(&channel))[0].clone();
         app.cancel_scheduled_post(0, &scheduled);
         assert_eq!(app.channel_input, "あとで送る文");
         let saved = reopened_drafts(data.path());
@@ -52106,7 +52016,7 @@ mod tests {
         app.saved_tick(now);
         assert!(app.notices.is_empty());
         // 時刻が来た: 1 回だけ、Mac とスマホにも知らせる
-        app.window_focused = false;
+        app.core.viewing.focused = false;
         app.saved_tick(now + 60);
         assert_eq!(app.notices.len(), 1);
         assert_eq!((app.os_notices.len(), app.push_notices.len()), (1, 1));
@@ -52596,7 +52506,7 @@ mod tests {
         app.select_channel(0);
         app.start_naming_thread(root.clone());
         app.naming_thread.as_mut().unwrap().text = "Tax rate".to_owned();
-        app.db.as_ref().unwrap().set_read_only_for_test(true);
+        app.core.db.as_ref().unwrap().set_read_only_for_test(true);
         let done = app.l.t("rename_done");
         let mut harness = harness(app);
         harness.run_steps(3);
@@ -52609,7 +52519,7 @@ mod tests {
         );
         // 書けるようになったら、同じ名前のまま決められる
         let app = harness.state_mut();
-        app.db.as_ref().unwrap().set_read_only_for_test(false);
+        app.core.db.as_ref().unwrap().set_read_only_for_test(false);
         harness.get_by_label(&done).click();
         harness.run_steps(3);
         assert!(harness.state().naming_thread.is_none());
@@ -52621,7 +52531,7 @@ mod tests {
         assert_eq!(stored[0].name, "Tax rate");
         // 消すときも同じ（書けなければ、手元の名前を残す）
         let app = harness.state_mut();
-        app.db.as_ref().unwrap().set_read_only_for_test(true);
+        app.core.db.as_ref().unwrap().set_read_only_for_test(true);
         assert!(!app.name_thread(0, &root, ""));
         assert_eq!(app.thread_names.get(&root), Some("Tax rate"));
     }
@@ -53387,8 +53297,8 @@ mod tests {
         app.post(false, 0.0);
         let root = app.channels[0].posts[0].id.clone();
         let id = app.channels[0].id.clone();
-        app.read_bottom.top = Some((id.clone(), true));
-        app.read_bottom.thread = Some((root.clone(), true));
+        app.core.viewing.bottom.top = Some((id.clone(), true));
+        app.core.viewing.bottom.thread = Some((root.clone(), true));
         app.sync_read_marks();
         // 離れている間に、直下とスレッドに届く
         app.select_agent(1);
@@ -53542,7 +53452,7 @@ mod tests {
         app.agents[0].waiting_post = Some((app.channels[0].id.clone(), root.clone()));
         app.select_agent(1);
         // ほかのアプリを見ている間に届いたメンションは、OS の通知でも「名前: 文」で知らせる。
-        app.window_focused = false;
+        app.core.viewing.focused = false;
         let result = app.agent_post(
             0,
             "general",
@@ -53551,7 +53461,7 @@ mod tests {
             Vec::new(),
             0.0,
         );
-        app.window_focused = true;
+        app.core.viewing.focused = true;
         assert!(!result.is_error, "{}", result.content);
         assert!(result.content.contains("@claude-2, @user"));
         assert_eq!(app.os_notices.len(), 1);
@@ -53599,8 +53509,8 @@ mod tests {
         assert_eq!(app.view, View::Channel(0));
         assert_eq!(app.open_thread.as_deref(), Some(root.as_str()));
         // 開いたスレッドを一番下まで出すと、メンションも読んだことになる。
-        app.read_bottom.top = Some((app.channels[0].id.clone(), true));
-        app.read_bottom.thread = Some((root.clone(), true));
+        app.core.viewing.bottom.top = Some((app.channels[0].id.clone(), true));
+        app.core.viewing.bottom.thread = Some((root.clone(), true));
         app.sync_read_marks();
         assert!(app.channels[0].unread_mentions(thread) == 0 && app.notices.is_empty());
         // OS の通知を押したときも、その場所へ移る。
@@ -53662,7 +53572,7 @@ mod tests {
         let dir = workspace();
         let mut app = ollama_app(dir.path());
         let store = tempfile::tempdir().unwrap();
-        app.post_images_dir = Some(store.path().to_path_buf());
+        app.core.post_images_dir = Some(store.path().to_path_buf());
         let image = crate::attachment::Image {
             name: "cat.png".to_owned(),
             media_type: "image/png",
@@ -53692,7 +53602,7 @@ mod tests {
         let dir = workspace();
         let mut app = ollama_app(dir.path());
         let store = tempfile::tempdir().unwrap();
-        app.post_images_dir = Some(store.path().to_path_buf());
+        app.core.post_images_dir = Some(store.path().to_path_buf());
         app.invite_new_agent(0, None, None);
         app.select_channel(0);
         let png = dir.path().join("cat.png");
@@ -53735,7 +53645,7 @@ mod tests {
     fn 画像を置き場に写せなければ投稿せず_入力と添付を残す() {
         let dir = workspace();
         let mut app = ollama_app(dir.path());
-        app.post_images_dir = None;
+        app.core.post_images_dir = None;
         app.select_channel(0);
         let key = ComposerKey::Channel(app.channels[0].id.clone());
         let png = dir.path().join("cat.png");
@@ -53768,7 +53678,7 @@ mod tests {
         app.add_pastes(&thread, vec![long_paste()]);
         assert!(!app.pastes.contains_key(&key));
         app.schedule_post(true, store::now_secs() + 600);
-        let scheduled = app.scheduled.posts(Some(&app.channels[0].id));
+        let scheduled = app.core.scheduled.posts(Some(&app.channels[0].id));
         assert_eq!(scheduled.len(), 1);
         assert_eq!(scheduled[0].text, long_paste());
         assert!(!app.pastes.contains_key(&thread));
@@ -53778,7 +53688,7 @@ mod tests {
     fn 投稿と予約投稿ができないときと_チャンネルをしまうときはチップを残す() {
         let dir = workspace();
         let mut app = ollama_app(dir.path());
-        app.post_images_dir = None;
+        app.core.post_images_dir = None;
         app.select_channel(0);
         let key = ComposerKey::Channel(app.channels[0].id.clone());
         let png = dir.path().join("cat.png");
@@ -53817,7 +53727,7 @@ mod tests {
         let dir = workspace();
         let mut app = ollama_app(dir.path());
         let store = tempfile::tempdir().unwrap();
-        app.post_images_dir = Some(store.path().to_path_buf());
+        app.core.post_images_dir = Some(store.path().to_path_buf());
         app.invite_new_agent(0, None, None);
         app.select_channel(0);
         let key = ComposerKey::Channel(app.channels[0].id.clone());
@@ -53828,10 +53738,10 @@ mod tests {
         let secs = store::now_secs();
         // 過ぎた時刻には予約しない（入力欄はそのまま）。
         app.schedule_post(false, secs - 1);
-        assert!(app.scheduled.posts(None).is_empty());
+        assert!(app.core.scheduled.posts(None).is_empty());
         assert!(!app.channel_input.is_empty());
         app.schedule_post(false, secs + 600);
-        let scheduled = app.scheduled.posts(Some(&app.channels[0].id));
+        let scheduled = app.core.scheduled.posts(Some(&app.channels[0].id));
         assert_eq!(scheduled.len(), 1);
         assert_eq!(scheduled[0].text, "@claude-2 朝の確認");
         assert_eq!(scheduled[0].parent, None);
@@ -53841,10 +53751,10 @@ mod tests {
         let posts = app.channels[0].posts.len();
         // 時刻が来たら（今すぐ送るも同じ）、人の名前で投稿し、メンションした相手に画像ごと届ける。
         app.agents[1].busy = true;
-        app.scheduled.send_post_now(&scheduled[0].id);
-        app.schedule_checked = 0;
+        app.core.scheduled.send_post_now(&scheduled[0].id);
+        app.core.schedule_checked = 0;
         app.schedule_tick(1.0);
-        assert!(app.scheduled.posts(None).is_empty());
+        assert!(app.core.scheduled.posts(None).is_empty());
         assert_eq!(app.channels[0].posts.len(), posts + 1);
         let post = app.channels[0].posts.last().unwrap();
         assert_eq!(post.author, Member::User);
@@ -53900,7 +53810,7 @@ mod tests {
         assert_eq!(image.media_type, "image/png");
         // 依頼に中身を添えられない大きさ（5 MB を超える）の画像も断らず、ファイルとして写して添える
         let store = tempfile::tempdir().unwrap();
-        app.post_images_dir = Some(store.path().to_path_buf());
+        app.core.post_images_dir = Some(store.path().to_path_buf());
         let big = crate::browser::Picked {
             element: quiet,
             image: Some(vec![0; crate::attachment::MAX_BYTES as usize + 1]),
@@ -53948,7 +53858,7 @@ mod tests {
         let dir = workspace();
         let mut app = ollama_app(dir.path());
         let store = tempfile::tempdir().unwrap();
-        app.post_images_dir = Some(store.path().to_path_buf());
+        app.core.post_images_dir = Some(store.path().to_path_buf());
         app.invite_new_agent(0, None, None);
         app.select_channel(0);
         let key = ComposerKey::Channel(app.channels[0].id.clone());
@@ -54059,7 +53969,7 @@ mod tests {
         assert_eq!(stored_files(&store).len(), 1);
         // 予約すると名前だけが変わり、下書きを片付けても消えない
         again.schedule_post(false, store::now_secs() + 600);
-        let scheduled = again.scheduled.posts(None);
+        let scheduled = again.core.scheduled.posts(None);
         assert_eq!(stored_files(&store), scheduled[0].images);
         assert!(scheduled[0].images[0].starts_with("scheduled-"));
         // 取り消すと、欄に戻る
@@ -54076,7 +53986,7 @@ mod tests {
     fn 受け箱の依頼を取り消すと_文と添付が欄に戻り_欄の物も捨てない() {
         let (mut app, _dir, key) = paused_for_update();
         let store = tempfile::tempdir().unwrap();
-        app.post_images_dir = Some(store.path().to_path_buf());
+        app.core.post_images_dir = Some(store.path().to_path_buf());
         let from = tempfile::tempdir().unwrap();
         let file = |name: &str| {
             let path = from.path().join(name);
@@ -54165,7 +54075,7 @@ mod tests {
         let (mut app, _answered, dir) = sample_app(false);
         app.select_agent(0);
         let store = tempfile::tempdir().unwrap();
-        app.post_images_dir = Some(store.path().to_path_buf());
+        app.core.post_images_dir = Some(store.path().to_path_buf());
         let key = ComposerKey::Agent(app.agent().key.clone());
         let source = dir.path().join("server.log");
         std::fs::write(&source, "x").unwrap();
@@ -54197,7 +54107,7 @@ mod tests {
         let (mut app, _answered, dir) = sample_app(false);
         app.select_agent(0);
         let store = tempfile::tempdir().unwrap();
-        app.post_images_dir = Some(store.path().to_path_buf());
+        app.core.post_images_dir = Some(store.path().to_path_buf());
         let key = ComposerKey::Agent(app.agent().key.clone());
         let source = dir.path().join("data.bin");
         std::fs::write(&source, [0u8, 1, 2]).unwrap();
@@ -54257,7 +54167,7 @@ mod tests {
         let dir = workspace();
         let mut app = empty_app(false, dir.path());
         let store = tempfile::tempdir().unwrap();
-        app.post_images_dir = Some(store.path().to_path_buf());
+        app.core.post_images_dir = Some(store.path().to_path_buf());
         let key = app.agent().key.clone();
         app.preparing_worktrees.insert(key.clone());
         let many: Vec<String> = (0..attach::MAX_FILES + 2)
@@ -54325,7 +54235,7 @@ mod tests {
     fn phone_queued() -> (TanacodeApp, tempfile::TempDir, tempfile::TempDir, String) {
         let (mut app, _answered, dir) = sample_app(true);
         let store = tempfile::tempdir().unwrap();
-        app.post_images_dir = Some(store.path().to_path_buf());
+        app.core.post_images_dir = Some(store.path().to_path_buf());
         let put = |name: &str, data: &[u8]| {
             crate::post_file::store_bytes(store.path(), name, data).unwrap()
         };
@@ -54480,7 +54390,7 @@ mod tests {
             phone_acts(&mut app, offer.clone());
         }
         let key = app.agent().key.clone();
-        let resumes = app.scheduled.list(Some(&key));
+        let resumes = app.core.scheduled.list(Some(&key));
         assert_eq!(resumes.iter().filter(|m| m.by == By::Resume).count(), 1);
         assert!(!app.agent().resume_offer && !app.agent().holds_typed());
     }
@@ -54493,7 +54403,7 @@ mod tests {
         // 1 回目はつながらず、2 回目から答える。
         let mut app = unreachable_app(dir.path());
         let store = tempfile::tempdir().unwrap();
-        app.post_images_dir = Some(store.path().to_path_buf());
+        app.core.post_images_dir = Some(store.path().to_path_buf());
         let key = app.agent().key.clone();
         let place = ComposerKey::Agent(key.clone());
         let png = crate::attachment::Image {
@@ -54530,7 +54440,7 @@ mod tests {
         let kept = stored_files(store.path());
         assert_eq!(kept.len(), 1);
         assert_ne!(kept, queued.images);
-        app.settings.connections[0].base_url = url;
+        app.core.settings.connections[0].base_url = url;
         app.agent_mut().input = "もう 1 度".to_owned();
         app.send(2.0);
         settle_first(&mut app);
@@ -54546,7 +54456,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let (mut app, index, _) = released_member(dir.path(), data.path());
         let (url, sent) = answering_endpoint(0);
-        let store = app.post_images_dir.clone().unwrap();
+        let store = app.core.post_images_dir.clone().unwrap();
         let key = app.agents[index].key.clone();
         let name = app.agents[index].name.clone();
         let png = crate::attachment::Image {
@@ -54578,7 +54488,7 @@ mod tests {
             assert_eq!(texts(app), ["1 つ目", "2 つ目"]);
             assert!(store.join(&copies[0]).exists());
         };
-        app.db.as_ref().unwrap().hide_entries_for_test(true);
+        app.core.db.as_ref().unwrap().hide_entries_for_test(true);
         app.preparing_worktrees.remove(&key);
         // 止めたあとは決めた時刻にだけ読み直し、知らせは重ねない。止めた受け箱を動かす合図が来ても同じ（同じ文のトーストは
         // 1 つにまとまるので、毎回空にして数える）。
@@ -54590,16 +54500,16 @@ mod tests {
             assert_eq!(told(&app), notices, "{at}");
         }
         assert_eq!(app.agents[index].read_retry, Some((4.0, 2)));
-        app.db.as_ref().unwrap().hide_entries_for_test(false);
+        app.core.db.as_ref().unwrap().hide_entries_for_test(false);
         drop(app);
         // 開き直しても残り、まだ読めなければ止めたまま。
         let mut app = open_store(dir.path(), data.path());
-        app.settings.connections[0].base_url = url;
+        app.core.settings.connections[0].base_url = url;
         assert_eq!(app.agent_index(&key), Some(index));
-        app.db.as_ref().unwrap().hide_entries_for_test(true);
+        app.core.db.as_ref().unwrap().hide_entries_for_test(true);
         app.handle_events(1.0);
         waits(&app);
-        app.db.as_ref().unwrap().hide_entries_for_test(false);
+        app.core.db.as_ref().unwrap().hide_entries_for_test(false);
         app.handle_events(1.5);
         waits(&app);
         // 読み直しの時刻に読めたので、先頭から 1 つだけ始める。
@@ -54629,7 +54539,7 @@ mod tests {
         let dir = workspace();
         let data = tempfile::tempdir().unwrap();
         let mut app = open_store(dir.path(), data.path());
-        let store = app.post_images_dir.clone().unwrap();
+        let store = app.core.post_images_dir.clone().unwrap();
         std::fs::create_dir_all(&store).unwrap();
         let key = app.agent().key.clone();
         for name in [
@@ -54658,7 +54568,8 @@ mod tests {
             ],
             ..Default::default()
         }];
-        app.db
+        app.core
+            .db
             .as_mut()
             .unwrap()
             .save_undelivered(&key, &crate::handover::undelivered_to_value(&undelivered))
@@ -54712,7 +54623,7 @@ mod tests {
         let (mut app, _answered, _dir) = sample_app(true);
         write_deploy_skill(&app);
         let store = tempfile::tempdir().unwrap();
-        app.post_images_dir = Some(store.path().to_path_buf());
+        app.core.post_images_dir = Some(store.path().to_path_buf());
         app.agent_mut().busy = false;
         let key = app.agent().key.clone();
         let data = b"\x89PNG\r\n\x1a\nxx".to_vec();
@@ -54756,7 +54667,7 @@ mod tests {
         let dir = workspace();
         let mut app = empty_app(false, dir.path());
         let store = tempfile::tempdir().unwrap();
-        app.post_images_dir = Some(store.path().to_path_buf());
+        app.core.post_images_dir = Some(store.path().to_path_buf());
         let delivery = Delivery {
             parts: Default::default(),
             header: "h".to_owned(),
@@ -54796,7 +54707,7 @@ mod tests {
         let dir = workspace();
         let mut app = empty_app(false, dir.path());
         let store = tempfile::tempdir().unwrap();
-        app.post_images_dir = Some(store.path().to_path_buf());
+        app.core.post_images_dir = Some(store.path().to_path_buf());
         let key = app.agent().key.clone();
         let place = ComposerKey::Agent(key.clone());
         app.preparing_worktrees.insert(key);
@@ -54850,19 +54761,19 @@ mod tests {
             app.publish(0, Member::User, format!("@{name} これ"), None, 0.0);
             app.agents[index].busy = false;
         };
-        let connections = app.settings.connections.clone();
-        app.db.as_ref().unwrap().hide_entries_for_test(true);
+        let connections = app.core.settings.connections.clone();
+        app.core.db.as_ref().unwrap().hide_entries_for_test(true);
         mention(&mut app);
         let before = told(&app);
         // 接続が無い → 会話を読めない、とわけが変わったら、それぞれ 1 回ずつ知らせる。
-        app.settings.connections.clear();
+        app.core.settings.connections.clear();
         app.handle_events(1.0);
         assert_eq!(told(&app), before + 1);
         app.toasts = Toasts::default();
         app.handle_events(1.1);
         assert_eq!(told(&app), 0);
         assert_eq!(app.read_retry_in(1.1), None, "読み直しを待っていない");
-        app.settings.connections = connections;
+        app.core.settings.connections = connections;
         app.handle_events(2.0);
         assert_eq!(told(&app), 1);
         app.toasts = Toasts::default();
@@ -54889,7 +54800,7 @@ mod tests {
         app.handle_events(2.6);
         assert_eq!(told(&app), 1);
         assert_eq!(app.agents[index].read_retry, Some((3.6, 1)));
-        app.db.as_ref().unwrap().hide_entries_for_test(false);
+        app.core.db.as_ref().unwrap().hide_entries_for_test(false);
         app.handle_events(3.6);
         assert!(app.agents[index].busy);
         assert_eq!(app.read_retry_in(3.6), None);
@@ -54978,7 +54889,7 @@ mod tests {
     fn スマホから添えたファイルも_mac_の入力欄と同じ形で送る() {
         let (mut app, _answered, _dir) = sample_app(false);
         let store = tempfile::tempdir().unwrap();
-        app.post_images_dir = Some(store.path().to_path_buf());
+        app.core.post_images_dir = Some(store.path().to_path_buf());
         app.agent_mut().busy = false;
         let put = |name: &str, data: &[u8]| {
             crate::post_file::store_bytes(store.path(), name, data).unwrap()
@@ -55427,7 +55338,10 @@ mod tests {
         assert!(rows_height(&harness) > height + 100.0);
         let after = memo_top(&harness, 34);
         assert!((after - before).abs() < 1.0, "{before} {after}");
-        assert!(matches!(harness.state().read_bottom.top, Some((_, true))));
+        assert!(matches!(
+            harness.state().core.viewing.bottom.top,
+            Some((_, true))
+        ));
     }
 
     #[test]
@@ -55522,7 +55436,7 @@ mod tests {
         let store = tempfile::tempdir().unwrap();
         let images = store.path().join(crate::post_image::DIR);
         std::fs::create_dir_all(&images).unwrap();
-        app.post_images_dir = Some(images.clone());
+        app.core.post_images_dir = Some(images.clone());
         app.select_channel(0);
         app.channels[0].post(Member::User, "資料です".to_owned(), None, Vec::new());
         let names = ["post-1~start.sh", "post-2~app.zip", "post-3~gone.txt"];
@@ -55564,7 +55478,7 @@ mod tests {
         let dir = workspace();
         let mut app = ollama_app(dir.path());
         let store = tempfile::tempdir().unwrap();
-        app.post_images_dir = Some(store.path().to_path_buf());
+        app.core.post_images_dir = Some(store.path().to_path_buf());
         app.select_channel(0);
         let key = ComposerKey::Channel(app.channels[0].id.clone());
         let copied = dir.path().join("memo.txt");
@@ -55676,7 +55590,7 @@ mod tests {
         let dir = workspace();
         let mut app = ollama_app(dir.path());
         let store = tempfile::tempdir().unwrap();
-        app.post_images_dir = Some(store.path().to_path_buf());
+        app.core.post_images_dir = Some(store.path().to_path_buf());
         app.select_channel(0);
         let root = app.channels[0].post(Member::User, "根".to_owned(), None, Vec::new());
         app.open_thread(root.clone());
@@ -55693,6 +55607,7 @@ mod tests {
         let secs = store::now_secs();
         let channel = app.channels[0].id.clone();
         let scheduled = app
+            .core
             .scheduled
             .add_post(
                 &channel,
@@ -55704,13 +55619,13 @@ mod tests {
             )
             .unwrap();
         let posts = app.channels[0].posts.len();
-        app.schedule_checked = 0;
-        app.window_focused = false;
+        app.core.schedule_checked = 0;
+        app.core.viewing.focused = false;
         app.schedule_tick(1.0);
-        app.window_focused = true;
+        app.core.viewing.focused = true;
         assert_eq!(app.channels[0].posts.len(), posts);
         assert_eq!(
-            app.scheduled.get_post(&scheduled.id).unwrap().state,
+            app.core.scheduled.get_post(&scheduled.id).unwrap().state,
             crate::scheduled::State::Missed
         );
         // 右下の知らせ（Notification）だけで知らせる。
@@ -55731,12 +55646,12 @@ mod tests {
         app.attachments
             .insert(thread.clone(), vec![image.clone(); attach::MAX_FILES]);
         app.cancel_scheduled_post(0, &scheduled);
-        assert!(app.scheduled.get_post(&scheduled.id).is_some());
+        assert!(app.core.scheduled.get_post(&scheduled.id).is_some());
         // 取り消すと、書きかけの後ろに改行で文を足し、画像も足して、置き場の写しは消す。
         app.attachments.insert(thread.clone(), vec![image]);
         app.thread_input = "書きかけ  ".to_owned();
         app.cancel_scheduled_post(0, &scheduled);
-        assert!(app.scheduled.get_post(&scheduled.id).is_none());
+        assert!(app.core.scheduled.get_post(&scheduled.id).is_none());
         assert_eq!(app.thread_input, "書きかけ\n返信");
         assert_eq!(app.attachments[&thread].len(), 2);
         assert!(!store.path().join(&images[0]).exists());
@@ -55760,7 +55675,7 @@ mod tests {
         let dir = workspace();
         let mut app = empty_app(false, dir.path());
         let store = tempfile::tempdir().unwrap();
-        app.post_images_dir = Some(store.path().to_path_buf());
+        app.core.post_images_dir = Some(store.path().to_path_buf());
         app.select_channel(0);
         // 3 枚目は壊れた画像（読めなくても「+n」は出し、拡大の窓から開けること）。
         let names: Vec<String> = (1..=4)
@@ -55835,7 +55750,7 @@ mod tests {
         let dir = workspace();
         let mut app = empty_app(false, dir.path());
         let store = tempfile::tempdir().unwrap();
-        app.post_images_dir = Some(store.path().to_path_buf());
+        app.core.post_images_dir = Some(store.path().to_path_buf());
         app.select_channel(0);
         let image = image::RgbImage::from_pixel(1600, 1200, image::Rgb([0x40, 0x80, 0xc0]));
         image.save(store.path().join("big.png")).unwrap();
@@ -55899,7 +55814,7 @@ mod tests {
         let dir = workspace();
         let mut app = empty_app(false, dir.path());
         let store = tempfile::tempdir().unwrap();
-        app.post_images_dir = Some(store.path().to_path_buf());
+        app.core.post_images_dir = Some(store.path().to_path_buf());
         app.select_channel(0);
         // エディタのタブの縦横の上限（MAX_IMAGE_SIDE）を超える縦長の画像。投稿では前から出していた。
         let height = crate::image_view::MAX_IMAGE_SIDE + 2000;
@@ -56042,10 +55957,12 @@ mod tests {
         let root = app.channels[0].post(Member::User, "根".to_owned(), None, Vec::new());
         let secs = store::now_secs();
         let channel = app.channels[0].id.clone();
-        app.scheduled
+        app.core
+            .scheduled
             .add_post(&channel, None, "直下の予約", &[], secs + 600, secs)
             .unwrap();
-        app.scheduled
+        app.core
+            .scheduled
             .add_post(&channel, Some(&root), "返信の予約", &[], secs + 900, secs)
             .unwrap();
         let mut harness = harness(app);
@@ -56077,6 +55994,7 @@ mod tests {
         let channel = app.channels[0].id.clone();
         let secs = store::now_secs();
         let gone = app
+            .core
             .scheduled
             .add_post(&channel, Some("missing"), "根が無い", &[], secs + 600, secs)
             .unwrap();
@@ -56084,25 +56002,26 @@ mod tests {
         // アーカイブしている間は、時刻が来ても投稿せず、待たせる。
         app.channels[0].archived = true;
         let late = app
+            .core
             .scheduled
             .add_post(&channel, None, "あとで", &[], secs - 3_600, secs - 7_200)
             .unwrap();
-        app.scheduled.send_post_now(&gone.id);
+        app.core.scheduled.send_post_now(&gone.id);
         let posts = app.channels[0].posts.len();
-        app.schedule_checked = 0;
+        app.core.schedule_checked = 0;
         app.schedule_tick(1.0);
         assert_eq!(app.channels[0].posts.len(), posts);
-        let state = |app: &TanacodeApp, id: &str| app.scheduled.get_post(id).unwrap().state;
+        let state = |app: &TanacodeApp, id: &str| app.core.scheduled.get_post(id).unwrap().state;
         assert_eq!(state(&app, &late.id), crate::scheduled::State::Waiting);
         assert_eq!(state(&app, &gone.id), crate::scheduled::State::Waiting);
         // 戻すと遅れを見て、5 分を超えたものは「時刻を過ぎていた」にする。
         app.channels[0].archived = false;
-        app.schedule_checked = 0;
+        app.core.schedule_checked = 0;
         app.schedule_tick(2.0);
         assert_eq!(state(&app, &late.id), crate::scheduled::State::Missed);
         // 根が消えた予約は、時刻が来たらチャンネル直下に投稿する。
-        app.scheduled.send_post_now(&gone.id);
-        app.schedule_checked = 0;
+        app.core.scheduled.send_post_now(&gone.id);
+        app.core.schedule_checked = 0;
         app.schedule_tick(3.0);
         let post = app.channels[0].posts.last().unwrap();
         assert_eq!(
@@ -56238,7 +56157,7 @@ mod tests {
     fn ツールを使えないエージェントは返事と作った画像をメンションのスレッドに投稿する() {
         let dir = workspace();
         let mut app = empty_app(false, dir.path());
-        app.post_images_dir = Some(dir.path().join("post_images"));
+        app.core.post_images_dir = Some(dir.path().join("post_images"));
         app.invite_new_agent(0, None, None);
         app.channel_input = "@claude-2 猫を描いて".to_owned();
         app.post(false, 0.0);
@@ -56284,7 +56203,7 @@ mod tests {
     fn スマホへのプッシュ通知は_mac_の通知と同じ文で_取り込み中は送らず離席は送る() {
         let dir = workspace();
         let mut app = empty_app(false, dir.path());
-        app.window_focused = false;
+        app.core.viewing.focused = false;
         let mention = |app: &mut TanacodeApp| {
             let from = Member::Agent(app.agents[0].key.clone());
             let text = format!("@{} 見て", app.user_name());
@@ -56299,25 +56218,25 @@ mod tests {
         let place = format!("channel:{}", app.channels[0].id);
         assert_eq!(app.push_notices[0].agent, place);
         // 離席: Mac の通知は出さず、スマホへは送る
-        app.presence.set(UserStatus::Away, None);
+        app.core.presence.set(UserStatus::Away, None);
         mention(&mut app);
         assert_eq!(app.os_notices.len(), 1);
         assert_eq!(app.push_notices.len(), 2);
         // 取り込み中: どちらも出さない
-        app.presence.set(UserStatus::Busy, None);
+        app.core.presence.set(UserStatus::Busy, None);
         mention(&mut app);
         assert_eq!((app.os_notices.len(), app.push_notices.len()), (1, 2));
         // 通知をオフにしていれば送らない
-        app.presence.set(UserStatus::Active, None);
-        app.settings.notifications = false;
+        app.core.presence.set(UserStatus::Active, None);
+        app.core.settings.notifications = false;
         mention(&mut app);
         assert_eq!((app.os_notices.len(), app.push_notices.len()), (1, 2));
         // リモート操作の知らせ（ログインなど）は、スマホへは送らない
-        app.settings.notifications = true;
+        app.core.settings.notifications = true;
         app.push_notify("t", "b", &NoticeTarget::Remote, None);
         assert_eq!(app.push_notices.len(), 2);
         // Mac でアプリを前に出しているときは、どちらも出さない
-        app.window_focused = true;
+        app.core.viewing.focused = true;
         mention(&mut app);
         assert_eq!((app.os_notices.len(), app.push_notices.len()), (1, 2));
     }
@@ -56326,7 +56245,7 @@ mod tests {
     fn 届いていなかった回答待ちの知らせは_まだ待っていて_知らせる条件を満たすときだけ送る() {
         let dir = workspace();
         let mut app = empty_app(false, dir.path());
-        app.window_focused = false;
+        app.core.viewing.focused = false;
         let root = app.channels[0].post(Member::User, "頼む".to_owned(), None, vec![]);
         let origin = Some((app.channels[0].id.clone(), root));
         let waits = Waiting::Browser {
@@ -56354,20 +56273,26 @@ mod tests {
             app.push_notices.len() - before
         };
         assert_eq!(sent(&|_| {}), 1);
-        assert_eq!(sent(&|app| app.presence.set(UserStatus::Busy, None)), 0);
-        assert_eq!(sent(&|app| app.presence.set(UserStatus::Away, None)), 1);
-        assert_eq!(sent(&|app| app.settings.notifications = false), 0);
+        assert_eq!(
+            sent(&|app| app.core.presence.set(UserStatus::Busy, None)),
+            0
+        );
+        assert_eq!(
+            sent(&|app| app.core.presence.set(UserStatus::Away, None)),
+            1
+        );
+        assert_eq!(sent(&|app| app.core.settings.notifications = false), 0);
         assert_eq!(
             sent(&|app| {
-                app.settings.notifications = true;
-                app.window_focused = true;
+                app.core.settings.notifications = true;
+                app.core.viewing.focused = true;
             }),
             0,
             "Mac でアプリを見ている"
         );
         assert_eq!(
             sent(&|app| {
-                app.window_focused = false;
+                app.core.viewing.focused = false;
                 app.agents[0].browser_ask = None;
             }),
             0,
@@ -56379,7 +56304,7 @@ mod tests {
     fn 届いていなかった知らせは_同じスレッドで別の確認が待っていても送らない() {
         let dir = workspace();
         let mut app = empty_app(false, dir.path());
-        app.window_focused = false;
+        app.core.viewing.focused = false;
         let missed = |app: &mut TanacodeApp, notice: &crate::remote_push::Notice| {
             let before = app.push_notices.len();
             let command = crate::remote_app::Command::Missed(notice.clone());
@@ -56444,12 +56369,13 @@ mod tests {
         let mut app = ollama_app(dir.path());
         app.set_status(UserStatus::Busy, Some(store::now_secs() + 600), 0.0);
         app.handle_events(1.0);
-        assert_eq!(app.presence.status(), UserStatus::Busy);
-        app.presence
+        assert_eq!(app.core.presence.status(), UserStatus::Busy);
+        app.core
+            .presence
             .set(UserStatus::Busy, Some(store::now_secs().saturating_sub(1)));
         app.handle_events(2.0);
-        assert_eq!(app.presence.status(), UserStatus::Active);
-        assert_eq!(app.last_status, UserStatus::Active);
+        assert_eq!(app.core.presence.status(), UserStatus::Active);
+        assert_eq!(app.core.last_status, UserStatus::Active);
     }
 
     #[test]
@@ -56457,7 +56383,7 @@ mod tests {
         let dir = workspace();
         let data = tempfile::tempdir().unwrap();
         let mut app = ollama_app(dir.path());
-        app.avatars_dir = Some(avatar::dir_in(data.path()));
+        app.core.avatars_dir = Some(avatar::dir_in(data.path()));
         app.invite_new_agent(0, None, None);
         let agent = Member::Agent(app.agents[1].key.clone());
         // 選ぶまでは ID から決まるテンプレート。
@@ -56479,7 +56405,7 @@ mod tests {
             panic!("画像になっていない");
         };
         assert!(avatar::dir_in(data.path()).join(&file).exists());
-        assert_eq!(app.settings.user_icon, Some(format!("image:{file}")));
+        assert_eq!(app.core.settings.user_icon, Some(format!("image:{file}")));
         // 既定に戻せる。
         app.set_avatar(&Member::User, None);
         assert!(matches!(
@@ -56725,7 +56651,7 @@ mod tests {
         );
         // 次につながったとき、控えの引用は消したことだけ、今回の引用は中身が渡る。
         let (url, sent) = answering_endpoint(0);
-        app.settings.connections[0].base_url = url;
+        app.core.settings.connections[0].base_url = url;
         post_with_quote(&mut app, &sources[1], &format!("@{name} 二つ目"));
         settle_first(&mut app);
         let sent = sent.lock().unwrap().join("\n");
@@ -57024,7 +56950,7 @@ mod tests {
         let dir = workspace();
         let mut app = entry_app(dir.path());
         let (url, sent) = answering_endpoint(0);
-        app.settings.connections[0].base_url = url;
+        app.core.settings.connections[0].base_url = url;
         app.agent_mut().input = "書きかけ".to_owned();
         let mut harness = frame_harness(app);
         harness.input_mut().time = Some(10.0);
@@ -58330,7 +58256,7 @@ mod tests {
         let dir = workspace();
         let mut app = entry_app(dir.path());
         let (url, sent) = answering_endpoint(0);
-        app.settings.connections[0].base_url = url;
+        app.core.settings.connections[0].base_url = url;
         app.agents[0].busy = true;
         let id = quote_item(&mut app, 3);
         type_and_send(&mut app, "続きを直して", 1.0);
@@ -58618,7 +58544,7 @@ mod tests {
         app.schedule_input(secs + 60);
         assert!(app.quotes.is_empty() && app.agent().input.is_empty());
         let key = app.agents[0].key.clone();
-        let planned = app.scheduled.list(Some(&key)).remove(0);
+        let planned = app.core.scheduled.list(Some(&key)).remove(0);
         assert_eq!(planned.quote, Some(PostQuote::whole(id.clone())));
         app.schedule_tick_at(1.0, secs + 61);
         assert!(app.agents[0].busy);
@@ -58755,7 +58681,7 @@ mod tests {
     fn 引用の箱は今の中身を出し_消した元は中身も書いた人も出さず_直しても引用は残る() {
         let (mut harness, [source, _], _dir) = quote_screen();
         let app = harness.state_mut();
-        app.settings.user_name = "me".to_owned();
+        app.core.settings.user_name = "me".to_owned();
         let changed = app.channels[0].edit(
             &source,
             &Member::Agent(app.agents[1].key.clone()),
@@ -59908,7 +59834,7 @@ mod tests {
         assert!(!deleted(), "消したことだけが書かれた");
         assert_eq!(stored_prints(data.path(), &print), [1, 0, 1, 0, 0]);
         // 書けないうちに、予約から戻した物と、古い引用で投稿した物も、受け取るときに落とす。
-        let scheduled = app.scheduled.posts(None).remove(0);
+        let scheduled = app.core.scheduled.posts(None).remove(0);
         assert_eq!(scheduled.quote, Some(kept.clone()));
         app.cancel_scheduled_post(0, &scheduled);
         assert_eq!(app.quotes[&key].part, None);
@@ -59963,7 +59889,8 @@ mod tests {
             ..Default::default()
         }];
         let left = crate::handover::undelivered_to_value(&app.agents[1].undelivered);
-        app.db
+        app.core
+            .db
             .as_mut()
             .unwrap()
             .save_undelivered(&front, &left)
@@ -59991,7 +59918,7 @@ mod tests {
         app.save_agent(1);
         app.save_drafts();
         assert_eq!(stored(&print), [0; 5]);
-        let scheduled = app.scheduled.posts(Some(&channel));
+        let scheduled = app.core.scheduled.posts(Some(&channel));
         assert_eq!(scheduled[0].quote, Some(PostQuote::whole(source.clone())));
         let view = app.quote_view(0, &app.quotes[&key], store::now_secs());
         assert_eq!(view.head, app.l.t("quote_deleted"));
@@ -60210,7 +60137,7 @@ mod tests {
         let secs = store::now_secs();
         app.schedule_post(false, secs + 600);
         assert!(app.quotes.is_empty() && reopened_drafts(data.path()).is_empty());
-        let scheduled = app.scheduled.posts(None)[0].clone();
+        let scheduled = app.core.scheduled.posts(None)[0].clone();
         assert_eq!(scheduled.quote, Some(quote.clone()));
         // 取り消すと、文と引用が欄に戻る。
         app.cancel_scheduled_post(0, &scheduled);
@@ -60879,6 +60806,7 @@ mod tests {
         // 数えると、要約の重ねた答え（`PrefixCounts::merged`）と数えた物の覚えができる。どちらも比べない。
         let _ = app.channels[0].counts();
         let read = app
+            .core
             .db
             .as_ref()
             .unwrap()
@@ -60939,7 +60867,8 @@ mod tests {
         app.save_channel(0);
         // スレッドの印は、チャンネルの保存では書かない（読んだときの軽い保存だけが書く）。
         let id = app.channels[0].id.clone();
-        app.db
+        app.core
+            .db
             .as_mut()
             .unwrap()
             .save_read_mark(&id, channel::ReadPlace::Thread("p-7"), &reply)
@@ -61286,7 +61215,10 @@ mod tests {
         let app = harness.state_mut();
         assert_eq!(app.pending_thread_line.as_deref(), Some("p-504"));
         // 返信を描いていないので、下まで読んだことにしない。
-        assert_eq!(app.read_bottom.thread, Some(("p-504".to_owned(), false)));
+        assert_eq!(
+            app.core.viewing.bottom.thread,
+            Some(("p-504".to_owned(), false))
+        );
         app.sync_read_marks();
         assert!(
             app.channels[0]
@@ -61421,7 +61353,7 @@ mod tests {
         drop(store_with_mixed(dir.path(), data.path(), 900));
         let mut app = open_store(dir.path(), data.path());
         app.select_channel(0);
-        app.db.as_ref().unwrap().set_read_only_for_test(true);
+        app.core.db.as_ref().unwrap().set_read_only_for_test(true);
         let changed = app.change_post(0, "p-302", |post| {
             post.deleted_at = Some(9_000);
             ((), true)
@@ -61434,7 +61366,7 @@ mod tests {
         // 書けない間は、フレームごとに書き直さない（印が付いたまま待つ）。
         let id = app.channels[0].id.clone();
         assert!(app.unflushed.contains(&id));
-        app.db.as_ref().unwrap().set_read_only_for_test(false);
+        app.core.db.as_ref().unwrap().set_read_only_for_test(false);
         app.finish_window_jobs();
         assert_eq!(app.channels[0].posts.first(), 0);
         // 次の出来事でほかの保存が書けたら、次のフレームで縮める。
@@ -62035,7 +61967,7 @@ mod tests {
                 app.pin,
                 app.scroll_to_post,
                 app.channel_tops.get(&app.channels[0].id),
-                app.read_bottom.top,
+                app.core.viewing.bottom.top,
                 app.user_scrolled.contains(&app.channels[0].id),
                 repaint_delay(harness),
             )
@@ -62261,7 +62193,9 @@ mod tests {
             harness.run_steps(1);
             let app = harness.state();
             reached_bottom |= app
-                .read_bottom
+                .core
+                .viewing
+                .bottom
                 .top
                 .as_ref()
                 .is_some_and(|(at, bottom)| *at == id && *bottom);
@@ -62386,7 +62320,7 @@ mod tests {
         app.save_channel(0);
         app.shrink_wanted.clear();
         let id = app.channels[0].id.clone();
-        app.db.as_ref().unwrap().set_read_only_for_test(true);
+        app.core.db.as_ref().unwrap().set_read_only_for_test(true);
         let changed = app.change_post(0, "p-2990", |post| {
             post.mentions.clear();
             ((), true)
@@ -62400,7 +62334,7 @@ mod tests {
         assert_eq!(app.channels[0].posts.first(), 0);
         assert!(app.unflushed.contains(&id));
         // 書けるようになって、書いてみる時刻が来たら捨てる。
-        app.db.as_ref().unwrap().set_read_only_for_test(false);
+        app.core.db.as_ref().unwrap().set_read_only_for_test(false);
         app.unflushed_retry
             .insert(id.clone(), std::time::Instant::now());
         app.finish_window_jobs();
@@ -62534,7 +62468,7 @@ mod tests {
         };
         // 窓の読み（縮める・窓の頭の 1 つ前を読み直す）の前に書く口。
         let unwritable = |app: &mut TanacodeApp, post: &str| {
-            app.db.as_ref().unwrap().set_read_only_for_test(true);
+            app.core.db.as_ref().unwrap().set_read_only_for_test(true);
             delete(app, post);
             assert!(!app.flushed_for_window(0));
             assert!(app.unflushed.contains(&id));
@@ -62543,7 +62477,7 @@ mod tests {
                 .insert(id.clone(), std::time::Instant::now());
             assert!(!app.flushed_for_window(0));
             assert!(app.unflushed_retry[&id] > std::time::Instant::now());
-            app.db.as_ref().unwrap().set_read_only_for_test(false);
+            app.core.db.as_ref().unwrap().set_read_only_for_test(false);
             // 書けるようになっても、時刻が来るまでは書いてみない（縮めず、読み直さない）。
             assert!(!app.flushed_for_window(0));
             assert!(app.unflushed.contains(&id));
@@ -62677,7 +62611,7 @@ mod tests {
         app.finish_window_jobs();
         assert_eq!(head(&app).as_deref(), Some("p-798"));
         // 書けない形にして、窓の中の返信 p-802・p-803 を消す（手元だけ。DB にはまだ返信が残る）。
-        app.db.as_ref().unwrap().set_read_only_for_test(true);
+        app.core.db.as_ref().unwrap().set_read_only_for_test(true);
         delete(&mut app, "p-802");
         delete(&mut app, "p-803");
         assert!(head(&app).is_none());
@@ -62689,7 +62623,7 @@ mod tests {
         assert!(app.unflushed.contains(&id));
         // 書けるようになっても、フレームごとには書き直さない。次の出来事でほかの保存が書けたら、読み直す（全部を
         // 読み直したときと同じ投稿）。
-        app.db.as_ref().unwrap().set_read_only_for_test(false);
+        app.core.db.as_ref().unwrap().set_read_only_for_test(false);
         app.finish_window_jobs();
         assert!(app.unflushed.contains(&id));
         assert!(app.flush_posts(&[0]).is_empty());
@@ -62931,7 +62865,7 @@ mod tests {
             app.channels[0].archive.place(&id, "p-504"),
             crate::channel_counts::MarkPlace::At(504, None)
         ));
-        app.db.as_ref().unwrap().hide_posts_for_test(true);
+        app.core.db.as_ref().unwrap().hide_posts_for_test(true);
         app.open_thread("p-504".to_owned());
         assert_eq!(app.shown_thread(), Some((0, "p-504".to_owned())));
         app.finish_window_jobs();
@@ -62939,7 +62873,7 @@ mod tests {
         assert!(app.pending_thread_line.is_none());
         assert!(app.shown_thread().is_none());
         assert!(app.last_error.contains(&app.l.t("post_read_failed")));
-        app.db.as_ref().unwrap().hide_posts_for_test(false);
+        app.core.db.as_ref().unwrap().hide_posts_for_test(false);
     }
 
     #[test]
@@ -63006,7 +62940,7 @@ mod tests {
             app.channels[0].archive.place(&id, "p-504"),
             crate::channel_counts::MarkPlace::At(504, None)
         ));
-        app.db.as_ref().unwrap().hide_posts_for_test(true);
+        app.core.db.as_ref().unwrap().hide_posts_for_test(true);
         app.open_place(&crate::inbox::Place::Post {
             channel: id.clone(),
             root: None,
@@ -63022,7 +62956,7 @@ mod tests {
             "{}",
             app.last_error
         );
-        app.db.as_ref().unwrap().hide_posts_for_test(false);
+        app.core.db.as_ref().unwrap().hide_posts_for_test(false);
     }
 
     /// 保存するアプリの最初のチャンネルに、根（`p-0`・`p-2`・`p-5`…）と返信を混ぜた 10 件を置いて書き、手元には
@@ -63063,7 +62997,7 @@ mod tests {
 
     /// 保存した投稿の（ID・位置）を位置の順に。
     fn saved_positions(app: &TanacodeApp) -> Vec<(String, usize)> {
-        let db = app.db.as_ref().unwrap();
+        let db = app.core.db.as_ref().unwrap();
         (0..10)
             .filter_map(|n| db.post(&app.channels[0].id, &format!("p-{n}")).unwrap())
             .map(|(at, post)| (post.id, at))
@@ -63088,7 +63022,7 @@ mod tests {
         app.save_channel(0);
         assert_eq!(saved_positions(&app), before);
         assert_eq!(app.channels[0].posts.total(), 10);
-        let db = app.db.as_ref().unwrap();
+        let db = app.core.db.as_ref().unwrap();
         assert_eq!(
             db.post(&app.channels[0].id, "p-7").unwrap().unwrap().1.text,
             "直した"
@@ -63231,7 +63165,8 @@ mod tests {
         let (mut app, agent) = store_with_window(dir.path(), data.path(), 6);
         let channel_id = app.channels[0].id.clone();
         let saved = |app: &TanacodeApp, id: &str| {
-            app.db
+            app.core
+                .db
                 .as_ref()
                 .unwrap()
                 .post(&channel_id, id)
@@ -63314,7 +63249,7 @@ mod tests {
         let dir = workspace();
         let data = tempfile::tempdir().unwrap();
         let (mut app, agent) = store_with_window(dir.path(), data.path(), 6);
-        app.db.as_ref().unwrap().hide_posts_for_test(true);
+        app.core.db.as_ref().unwrap().hide_posts_for_test(true);
         let archive = app.channels[0].archive.clone();
         assert!(app.channels[0].find_any("p-0").is_none());
         assert_eq!(archive.reads(), 1);
@@ -63354,7 +63289,7 @@ mod tests {
                 .texts()
                 .contains(&app.l.t("post_read_failed").as_str())
         );
-        app.db.as_ref().unwrap().hide_posts_for_test(false);
+        app.core.db.as_ref().unwrap().hide_posts_for_test(false);
     }
 
     #[test]
@@ -63363,7 +63298,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let (mut app, agent) = store_with_window(dir.path(), data.path(), 6);
         let stamp = app.stamps()[0].name.clone();
-        app.db.as_ref().unwrap().set_read_only_for_test(true);
+        app.core.db.as_ref().unwrap().set_read_only_for_test(true);
         let reacted = app.react(0, "p-0", &stamp, Member::User, true, 0.0);
         assert!(
             reacted
@@ -63425,6 +63360,7 @@ mod tests {
         let channel_id = app.channels[0].id.clone();
         // 消す前に探した結果（窓より前の p-1 が入る）。
         let hits = app
+            .core
             .db
             .as_ref()
             .unwrap()
@@ -63475,7 +63411,8 @@ mod tests {
         let stamp = app.stamps()[0].name.clone();
         assert_eq!(app.react(0, "p-0", &stamp, by.clone(), true, 0.0), Ok(true));
         let saved = |app: &TanacodeApp, id: &str| {
-            app.db
+            app.core
+                .db
                 .as_ref()
                 .unwrap()
                 .post(&app.channels[0].id, id)
@@ -63528,6 +63465,7 @@ mod tests {
         );
         // 書いたので、DB にもある。
         let page = app
+            .core
             .db
             .as_ref()
             .unwrap()
@@ -63548,7 +63486,7 @@ mod tests {
             },
         );
         assert!(!members.is_error, "{}", members.content);
-        let db = app.db.as_ref().unwrap();
+        let db = app.core.db.as_ref().unwrap();
         assert!(
             db.post_root(&app.channels[0].id, "p-later")
                 .unwrap()
@@ -63587,7 +63525,7 @@ mod tests {
             parent: None,
             ..template.clone()
         });
-        app.db.as_ref().unwrap().set_read_only_for_test(true);
+        app.core.db.as_ref().unwrap().set_read_only_for_test(true);
         let search = |app: &mut TanacodeApp, query: &str| {
             read_through_events(
                 app,
@@ -63619,7 +63557,7 @@ mod tests {
         let dir = workspace();
         let data = tempfile::tempdir().unwrap();
         let (mut app, agent) = store_with_unwritten_post(dir.path(), data.path());
-        app.db.as_ref().unwrap().set_read_only_for_test(true);
+        app.core.db.as_ref().unwrap().set_read_only_for_test(true);
         for kind in [
             latest_page(),
             runtime::ReadKind::Search {
@@ -63646,7 +63584,7 @@ mod tests {
         };
         assert_eq!(failures(&app), 1);
         // 書けるようになったら、ふだんの保存で書けたときも、書けなかった印を外す。
-        app.db.as_ref().unwrap().set_read_only_for_test(false);
+        app.core.db.as_ref().unwrap().set_read_only_for_test(false);
         assert!(!app.unflushed.is_empty());
         app.save_channel(0);
         assert!(app.unflushed.is_empty());
@@ -63937,10 +63875,11 @@ mod tests {
             name: name.to_owned(),
             meaning: String::new(),
         };
-        app.settings.stamps = vec![custom("急ぎ", "rush.png"), custom("あとで", "later.png")];
+        app.core.settings.stamps = vec![custom("急ぎ", "rush.png"), custom("あとで", "later.png")];
         app.save_settings();
         let saved = |app: &TanacodeApp| {
-            app.db
+            app.core
+                .db
                 .as_ref()
                 .unwrap()
                 .load_settings()
@@ -63964,23 +63903,23 @@ mod tests {
         // 消しても、トーストが出ている間は隠すだけで、保存先には残る。
         app.remove_stamp("急ぎ");
         assert_eq!(app.stamps().len(), stamp::BUILTIN.len() + 1);
-        assert_eq!(app.settings.stamps.len(), 2);
+        assert_eq!(app.core.settings.stamps.len(), 2);
         frame(&mut app, 0.0);
         frame(&mut app, 1.0);
-        assert_eq!(app.settings.stamps.len(), 2);
+        assert_eq!(app.core.settings.stamps.len(), 2);
         assert_eq!(saved(&app), 2);
         // トーストが消えたら（UNDO_TOAST 秒たったら）本当に消して保存する。
         frame(&mut app, f64::from(tokens::UNDO_TOAST) + 1.0);
-        assert_eq!(app.settings.stamps.len(), 1);
+        assert_eq!(app.core.settings.stamps.len(), 1);
         assert_eq!(saved(&app), 1);
         // 閉じるときは、待っている削除を本当に行う。
         app.remove_stamp("あとで");
         assert_eq!(saved(&app), 1);
         app.commit_pending_undos();
-        assert!(app.settings.stamps.is_empty());
+        assert!(app.core.settings.stamps.is_empty());
         assert_eq!(saved(&app), 0);
         // 消すのを待っている名前で足すと、先に本当に消してから足す（「もうあります」にしない）。
-        app.settings.stamps = vec![custom("急ぎ", "rush.png")];
+        app.core.settings.stamps = vec![custom("急ぎ", "rush.png")];
         app.save_settings();
         app.remove_stamp("急ぎ");
         let draft = StampDraft {
@@ -63990,9 +63929,9 @@ mod tests {
         };
         assert!(app.add_stamp(&draft).is_ok());
         assert!(app.toasts.pending().next().is_none());
-        assert_eq!(app.settings.stamps.len(), 1);
+        assert_eq!(app.core.settings.stamps.len(), 1);
         assert_eq!(
-            app.settings.stamps[0].look,
+            app.core.settings.stamps[0].look,
             Look::Image("new.png".to_owned())
         );
         assert_eq!(saved(&app), 1);
@@ -64003,7 +63942,7 @@ mod tests {
         let dir = workspace();
         let data = tempfile::tempdir().unwrap();
         let mut app = ollama_app(dir.path());
-        app.stamps_dir = Some(stamp::dir_in(data.path()));
+        app.core.stamps_dir = Some(stamp::dir_in(data.path()));
         app.invite_new_agent(0, None, None);
         app.agent_post(1, "general", None, "できました".to_owned(), Vec::new(), 0.0);
         let post = app.channels[0].posts[0].id.clone();
@@ -64343,7 +64282,7 @@ mod tests {
         harness.get_by_label("Icon 4").click();
         harness.run_steps(3);
         assert_eq!(
-            harness.state().settings.user_icon.as_deref(),
+            harness.state().core.settings.user_icon.as_deref(),
             Some("template:3")
         );
         harness.get_by_label("Use this name").click();
@@ -64363,7 +64302,7 @@ mod tests {
         app.new_channel();
         assert!(app.channel_draft.is_some());
         assert_eq!(app.user_name(), "user");
-        assert_eq!(app.settings.user_icon, None);
+        assert_eq!(app.core.settings.user_icon, None);
     }
 
     #[test]
@@ -64442,7 +64381,7 @@ mod tests {
             false,
             Some(data.path().to_path_buf()),
         );
-        app.settings.workspace = Some(dir.path().to_path_buf());
+        app.core.settings.workspace = Some(dir.path().to_path_buf());
         assert!(app.profile_step.is_open());
         assert!(app.rename_user("hanako"));
         app.set_avatar(&Member::User, Some(Avatar::Template(5)));
@@ -64558,7 +64497,7 @@ mod tests {
                 .mentions
                 .clone()
         };
-        let mut app = start(empty_app(false, dir.path()).settings.clone());
+        let mut app = start(empty_app(false, dir.path()).core.settings.clone());
         // 何度か変え、途中で前の名前に戻しても、使った名前はどれも自分。
         for name in ["taro", "jiro", "taro", "hanako"] {
             assert!(app.rename_user(name));
@@ -64567,7 +64506,7 @@ mod tests {
             assert_eq!(mentioned(&mut app, name), vec![Member::User], "{name}");
         }
         assert!(mentioned(&mut app, "saburo").is_empty());
-        assert_eq!(app.settings.past_user_names, ["user", "jiro", "taro"]);
+        assert_eq!(app.core.settings.past_user_names, ["user", "jiro", "taro"]);
         drop(app);
         // 起動し直しても同じ。
         let mut app = start(settings::load_in(data.path()));
@@ -64617,7 +64556,7 @@ mod tests {
             assert!(!app.rename_agent(1, name), "{name}");
         }
         // 前の版から似た名前の人とエージェントは、今の名前のまま保存し直せて、ほかの似た名前には変えられない。
-        app.settings.user_name = "Reviewer".to_owned();
+        app.core.settings.user_name = "Reviewer".to_owned();
         assert!(app.rename_agent(1, "reviewer"));
         assert!(app.rename_user("Reviewer"));
         assert!(!app.rename_agent(1, "REVIEWER"));
@@ -64772,7 +64711,7 @@ mod tests {
         let dir = workspace();
         for is_ja in [true, false] {
             let mut app = empty_app(is_ja, dir.path());
-            app.settings.connections.clear();
+            app.core.settings.connections.clear();
             app.settings_page = Some(SettingsPage::Connections);
             let help = app.l.t("connections_empty");
             let (stop, key) = if is_ja {
@@ -64999,7 +64938,7 @@ mod tests {
         )
         .unwrap();
         let data = tempfile::tempdir().unwrap();
-        let settings = ollama_app(dir.path()).settings.clone();
+        let settings = ollama_app(dir.path()).core.settings.clone();
         let mut app = TanacodeApp::with_store(
             &egui::Context::default(),
             settings.clone(),
@@ -65090,7 +65029,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let mut app = TanacodeApp::with_store(
             &egui::Context::default(),
-            ollama_app(dir.path()).settings.clone(),
+            ollama_app(dir.path()).core.settings.clone(),
             false,
             Some(data.path().to_path_buf()),
         );
@@ -65114,7 +65053,7 @@ mod tests {
         // 画像のファイル名は指せない
         let other = ask(&mut app, "me_icon", json!({ "icon": "image:../a.png" }));
         assert_eq!(other["state"], "refused");
-        assert_eq!(app.settings.user_icon.as_deref(), Some("template:3"));
+        assert_eq!(app.core.settings.user_icon.as_deref(), Some("template:3"));
 
         let mut png = std::io::Cursor::new(Vec::new());
         image::DynamicImage::new_rgb8(8, 4)
@@ -65131,7 +65070,7 @@ mod tests {
         let until = store::now_secs() + 600;
         let busy = json!({ "status": "busy", "until": until });
         assert_eq!(ask(&mut app, "me_status", busy), done);
-        assert_eq!(app.presence.status(), UserStatus::Busy);
+        assert_eq!(app.core.presence.status(), UserStatus::Busy);
         let shown = ask(&mut app, "me_open", json!({}));
         assert_eq!(
             (&shown["status"], &shown["until"]),
@@ -65164,7 +65103,8 @@ mod tests {
         use serde_json::json;
         let dir = workspace();
         let mut app = ollama_app(dir.path());
-        app.settings
+        app.core
+            .settings
             .connections
             .retain(|profile| crate::provider::usage_key(profile).is_none());
         let ask = |app: &mut TanacodeApp, kind: &str| phone_screen(app, json!({ "kind": kind }));
@@ -65221,7 +65161,8 @@ mod tests {
         let add = json!({ "section": "progress", "title": "x" });
         assert_eq!(ask(&mut app, "memo_add", &place, add)["state"], "gone");
 
-        let cards = |app: &TanacodeApp| channel_memo::cards(&app.memo, &channel, true).unwrap();
+        let cards =
+            |app: &TanacodeApp| channel_memo::cards(&app.core.memo, &channel, true).unwrap();
         let card = cards(&app)[0].id;
         let edit = json!({ "card": card, "title": "請求書を確認する", "body": "**税率**を見る" });
         assert_eq!(ask(&mut app, "memo_edit", &place, edit), done);
@@ -65251,7 +65192,7 @@ mod tests {
         // エージェントのメモ
         let cards = json!([{ "title": "調べる" }, { "title": "直す" }]);
         let args = json!({ "list": "手順", "cards": cards });
-        let made = memo::call(&app.memo, &agent, "memo_add", &args);
+        let made = memo::call(&app.core.memo, &agent, "memo_add", &args);
         assert!(!made.is_error, "{}", made.content);
         let shown = ask(&mut app, "memo_open", &agent, json!({ "closed": false }));
         assert_eq!(shown["lists"][0]["kind"], "0/2");
@@ -65375,7 +65316,7 @@ mod tests {
         use crate::remote_app::PhonePlace;
         let dir = workspace();
         let mut app = ollama_app(dir.path());
-        app.db = Some(crate::db::Db::memory().unwrap());
+        app.core.db = Some(crate::db::Db::memory().unwrap());
         app.save_channel(0);
         app.save_agent(0);
         let channel = app.channels[0].id.clone();
@@ -65414,7 +65355,7 @@ mod tests {
     /// 接続が 2 つあるアプリ（スマホの設定のテスト）。
     fn app_with_connections(dir: &tempfile::TempDir) -> TanacodeApp {
         let mut app = empty_app(false, dir.path());
-        app.settings.connections = ["work", "home"]
+        app.core.settings.connections = ["work", "home"]
             .map(|id| ConnectionProfile {
                 id: id.to_owned(),
                 name: id.to_owned(),
@@ -65445,23 +65386,23 @@ mod tests {
                 .clone()
         };
         assert_eq!(set(&mut app, "notifications", false.into()), "done");
-        assert!(!app.settings.notifications);
+        assert!(!app.core.settings.notifications);
         assert_eq!(set(&mut app, "auto_compact", "0".into()), "done");
-        assert_eq!(app.settings.auto_compact, 0);
+        assert_eq!(app.core.settings.auto_compact, 0);
         assert_eq!(set(&mut app, "auto_compact", "3".into()), "gone");
         assert_eq!(set(&mut app, "context_window", 10.into()), "refused");
         assert_eq!(set(&mut app, "context_window", 200_000.into()), "done");
-        assert_eq!(app.settings.context_window, Some(200_000));
+        assert_eq!(app.core.settings.context_window, Some(200_000));
         assert_eq!(app.context_window_input, "200000");
         assert_eq!(
             set(&mut app, "context_window", serde_json::Value::Null),
             "done"
         );
-        assert_eq!(app.settings.context_window, None);
+        assert_eq!(app.core.settings.context_window, None);
         let (tool, _, _) = permission::BUILTIN_TOOLS[0];
         let row = format!("always_allow:{tool}");
         assert_eq!(set(&mut app, &row, true.into()), "done");
-        assert!(app.settings.always_allow.contains(tool));
+        assert!(app.core.settings.always_allow.contains(tool));
         assert_eq!(set(&mut app, "always_allow:rm", true.into()), "gone");
         assert_eq!(set(&mut app, "api_key", "x".into()), "gone");
         let host = |app: &mut TanacodeApp, host: &str, on: bool| {
@@ -65472,18 +65413,18 @@ mod tests {
                 .clone()
         };
         assert_eq!(host(&mut app, "myapp.test", true), "done");
-        assert_eq!(app.settings.browser_hosts, ["myapp.test"]);
+        assert_eq!(app.core.settings.browser_hosts, ["myapp.test"]);
         assert_eq!(host(&mut app, "だめ な字", true), "refused");
         assert_eq!(host(&mut app, "localhost", true), "refused");
         assert_eq!(host(&mut app, "myapp.test", false), "done");
-        assert!(app.settings.browser_hosts.is_empty());
+        assert!(app.core.settings.browser_hosts.is_empty());
     }
 
     #[test]
     fn スマホの設定で_既定のモデルと判定のモデルを変えられる() {
         let dir = workspace();
         let mut app = app_with_connections(&dir);
-        let id = app.settings.connections[1].id.clone();
+        let id = app.core.settings.connections[1].id.clone();
         app.models_by_connection
             .insert(id.clone(), Ok(vec!["model-a".to_owned()]));
         let pick = |app: &mut TanacodeApp, judge: bool, connection: Option<&str>, model: &str| {
@@ -65500,13 +65441,13 @@ mod tests {
         assert_eq!(pick(&mut app, false, Some("nai"), "model-a"), "gone");
         assert_eq!(pick(&mut app, false, None, "model-a"), "gone");
         assert_eq!(pick(&mut app, false, Some(&id), "model-a"), "done");
-        assert_eq!(app.settings.provider.as_deref(), Some(id.as_str()));
-        assert_eq!(app.model, "model-a");
+        assert_eq!(app.core.settings.provider.as_deref(), Some(id.as_str()));
+        assert_eq!(app.core.model, "model-a");
         assert_eq!(pick(&mut app, true, Some(&id), "model-a"), "done");
-        let judge = app.settings.judge_model.clone().unwrap();
+        let judge = app.core.settings.judge_model.clone().unwrap();
         assert_eq!((judge.connection, judge.model), (id, "model-a".to_owned()));
         assert_eq!(pick(&mut app, true, None, ""), "done");
-        assert!(app.settings.judge_model.is_none());
+        assert!(app.core.settings.judge_model.is_none());
     }
 
     #[test]
@@ -65518,7 +65459,10 @@ mod tests {
         let work = dir.path().join("work");
         std::fs::create_dir_all(&work).unwrap();
         let mut app = open_store(dir.path(), data.path());
-        app.settings.connections.push(import_connection(&config));
+        app.core
+            .settings
+            .connections
+            .push(import_connection(&config));
         write_import_log(
             &config,
             "abc",
@@ -65596,9 +65540,9 @@ mod tests {
             ask(app, "talk_server", more)["state"].clone()
         };
         assert_eq!(act(&mut app, "allow", "create_issue", true), "done");
-        assert!(app.settings.always_allow.contains(&id));
+        assert!(app.core.settings.always_allow.contains(&id));
         assert_eq!(act(&mut app, "offer", "create_issue", false), "done");
-        assert!(app.settings.mcp_tools_off.contains(&id));
+        assert!(app.core.settings.mcp_tools_off.contains(&id));
         assert_eq!(act(&mut app, "allow", "nai", true), "gone");
         let builtin = json!({ "name": "web_search", "on": false });
         assert_eq!(ask(&mut app, "talk_builtin", builtin)["state"], "done");
@@ -65623,7 +65567,8 @@ mod tests {
         assert_eq!(reply(&mut app, "other@official"), "gone");
         assert_eq!(reply(&mut app, "pyright-lsp@official"), "done");
         assert!(
-            app.settings
+            app.core
+                .settings
                 .lsp_recommendation_never
                 .contains("pyright-lsp@official")
         );
@@ -65636,7 +65581,7 @@ mod tests {
         let dir = workspace();
         let data = tempfile::tempdir().unwrap();
         let mut app = open_store(dir.path(), data.path());
-        app.avatars_dir = Some(data.path().join("avatars"));
+        app.core.avatars_dir = Some(data.path().join("avatars"));
         std::fs::create_dir_all(dir.path().join(".claude/agents")).unwrap();
         std::fs::write(
             dir.path().join(".claude/agents/tester.md"),
@@ -65678,12 +65623,12 @@ mod tests {
         assert_eq!(save(&mut app, &picture["icon"])["state"], "saved");
         let id = form["definition"]["id"].as_str().unwrap().to_owned();
         assert_eq!(
-            app.template(&id).unwrap().icon.as_deref(),
+            app.core.template(&id).unwrap().icon.as_deref(),
             picture["icon"].as_str()
         );
         let delete = json!({ "kind": "def_delete", "definition": id });
         assert_eq!(phone_definition(&mut app, delete.clone())["state"], "done");
-        assert!(app.template(&id).is_none());
+        assert!(app.core.template(&id).is_none());
         assert_eq!(phone_definition(&mut app, delete)["state"], "gone");
     }
 
@@ -65743,7 +65688,7 @@ mod tests {
         let mut app = empty_app(false, dir.path());
         let key = app.agents[0].key.clone();
         let list = json!({ "list": "やること", "kind": "todo", "description": "", "cards": [{ "title": "読む" }, { "title": "直す" }] });
-        assert!(!crate::memo::call(&app.memo, &key, "memo_add", &list).is_error);
+        assert!(!crate::memo::call(&app.core.memo, &key, "memo_add", &list).is_error);
         let age = std::time::Duration::from_secs(12);
         let (id, stopped) = app.background.insert_for_test(
             &key,
@@ -65938,26 +65883,26 @@ mod tests {
         );
         let moved = phone_screen(&mut app, deed("schedule_move", &place, Some(now + 900)));
         assert_eq!(moved["state"], "done");
-        assert_eq!(app.scheduled.posts(None)[0].at, now + 900);
+        assert_eq!(app.core.scheduled.posts(None)[0].at, now + 900);
         // 中身を受け取っても予約は残り、取り消すと消える
         let taken = phone_screen(&mut app, deed("schedule_take", &place, None));
         assert_eq!(
             (&taken["text"], &taken["quote"]["id"]),
             (&json!("明日の確認"), &json!(mine))
         );
-        assert_eq!(app.scheduled.posts(None).len(), 1);
+        assert_eq!(app.core.scheduled.posts(None).len(), 1);
         for state in ["done", "gone"] {
             let answer = phone_screen(&mut app, deed("schedule_cancel", &place, None));
             assert_eq!(answer["state"], state);
         }
-        assert!(app.scheduled.posts(None).is_empty());
+        assert!(app.core.scheduled.posts(None).is_empty());
         // 今すぐ送信すると、次の見回りで投稿する
         phone_screen(&mut app, add(now + 600));
-        let id = app.scheduled.posts(None)[0].id.clone();
+        let id = app.core.scheduled.posts(None)[0].id.clone();
         let send = json!({ "kind": "schedule_now", "agent": place, "scheduled": id });
         assert_eq!(phone_screen(&mut app, send)["state"], "done");
         app.scheduled_posts_tick(store::now_secs(), 2.0);
-        assert!(app.scheduled.posts(None).is_empty());
+        assert!(app.core.scheduled.posts(None).is_empty());
         assert_eq!(
             app.channels[0].posts.iter().last().unwrap().text,
             "明日の確認"
@@ -65973,7 +65918,8 @@ mod tests {
         let now = store::now_secs();
         let add = json!({ "kind": "schedule_add", "agent": key, "text": "テストを実行して", "at": now + 600 });
         assert_eq!(phone_screen(&mut app, add)["state"], "done");
-        app.scheduled
+        app.core
+            .scheduled
             .add(&key, "続き", now + 700, By::Agent, now)
             .unwrap();
         phone_opens(&app, &key);
@@ -65996,7 +65942,7 @@ mod tests {
         for row in &rows {
             assert_eq!(deed("schedule_cancel", row)["state"], "done");
         }
-        assert!(app.scheduled.list(Some(&key)).is_empty());
+        assert!(app.core.scheduled.list(Some(&key)).is_empty());
     }
 
     #[test]
@@ -66058,7 +66004,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let mut app = TanacodeApp::with_store(
             &egui::Context::default(),
-            ollama_app(&folder).settings.clone(),
+            ollama_app(&folder).core.settings.clone(),
             false,
             Some(data.path().to_path_buf()),
         );
@@ -66153,7 +66099,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let mut app = TanacodeApp::with_store(
             &egui::Context::default(),
-            ollama_app(dir.path()).settings.clone(),
+            ollama_app(dir.path()).core.settings.clone(),
             false,
             Some(data.path().to_path_buf()),
         );
@@ -66222,7 +66168,7 @@ mod tests {
         use serde_json::json;
         let dir = workspace();
         let mut app = ollama_app(dir.path());
-        app.templates.clear();
+        app.core.templates.clear();
         app.invite_new_agent(0, None, None);
         let (first, key) = (app.agents[0].name.clone(), app.agents[1].key.clone());
         app.agents[1].persona = Some("reviewer".to_owned());
@@ -66269,8 +66215,8 @@ mod tests {
             (&json!("kaizen"), &json!(false))
         );
         phone_agent(&mut app, "agent_definition", &key);
-        assert_eq!(app.templates[0].name, "kaizen");
-        assert_eq!(app.templates[0].persona_prompt, "丁寧に");
+        assert_eq!(app.core.templates[0].name, "kaizen");
+        assert_eq!(app.core.templates[0].persona_prompt, "丁寧に");
         app.agents[1].archived = true;
         assert_eq!(phone_definition(&mut app, open)["state"], "gone");
     }
@@ -66292,7 +66238,7 @@ mod tests {
         use serde_json::json;
         let dir = workspace();
         let data = tempfile::tempdir().unwrap();
-        let settings = ollama_app(dir.path()).settings.clone();
+        let settings = ollama_app(dir.path()).core.settings.clone();
         let mut app = TanacodeApp::with_store(
             &egui::Context::default(),
             settings.clone(),
@@ -66326,7 +66272,7 @@ mod tests {
         let form = phone_definition(&mut app, json!({ "kind": "def_open", "definition": null }));
         assert_eq!(form["definition"]["name"], "agent");
         assert_eq!(form["definition"]["version"], json!(null));
-        assert_eq!(app.templates.len(), 1);
+        assert_eq!(app.core.templates.len(), 1);
         let add = definition_save(
             &form,
             json!({ "name": "@writer", "icon": "template:3", "prompt": "短く書く", "connection": "claude", "model": "sonnet", "effort": "high", "context_size": 200_000 }),
@@ -66334,8 +66280,8 @@ mod tests {
         assert_eq!(phone_definition(&mut app, add.clone())["state"], "saved");
         // 返事が届かずに同じ物がもう一度来ても、2 つにならない
         assert_eq!(phone_definition(&mut app, add)["state"], "saved");
-        assert_eq!(app.templates.len(), 2);
-        let writer = app.templates[1].clone();
+        assert_eq!(app.core.templates.len(), 2);
+        let writer = app.core.templates[1].clone();
         assert_eq!(writer.name, "writer");
         assert_eq!(writer.connection_id.as_deref(), Some("claude"));
         assert_eq!(writer.model.as_deref(), Some("sonnet"));
@@ -66347,7 +66293,7 @@ mod tests {
         let form = phone_definition(&mut app, open.clone());
         let edit = definition_save(&form, json!({ "name": "checker", "prompt": "見る" }));
         assert_eq!(phone_definition(&mut app, edit)["state"], "saved");
-        let edited = app.template("t-reviewer").unwrap().clone();
+        let edited = app.core.template("t-reviewer").unwrap().clone();
         assert_eq!(
             (edited.name.as_str(), edited.persona_prompt.as_str()),
             ("checker", "見る")
@@ -66360,21 +66306,21 @@ mod tests {
 
         // 開いている間に Mac で変わっていたら、書かずに聞き返す。今の印を付けて送り直すと上書きする
         let form = phone_definition(&mut app, open);
-        let mut other = app.template("t-reviewer").unwrap().clone();
+        let mut other = app.core.template("t-reviewer").unwrap().clone();
         other.persona_prompt = "Mac で直した".to_owned();
         app.store_template(other);
         let late = definition_save(&form, json!({ "prompt": "スマホで直した" }));
         let conflict = phone_definition(&mut app, late.clone());
         assert_eq!(conflict["state"], "conflict");
         assert_eq!(
-            app.template("t-reviewer").unwrap().persona_prompt,
+            app.core.template("t-reviewer").unwrap().persona_prompt,
             "Mac で直した"
         );
         let mut over = late;
         over["version"] = conflict["version"].clone();
         assert_eq!(phone_definition(&mut app, over.clone())["state"], "saved");
         assert_eq!(
-            app.template("t-reviewer").unwrap().persona_prompt,
+            app.core.template("t-reviewer").unwrap().persona_prompt,
             "スマホで直した"
         );
         // 消した定義は、作り直さない
@@ -66389,7 +66335,7 @@ mod tests {
             false,
             Some(data.path().to_path_buf()),
         );
-        assert_eq!(reopened.templates, vec![writer]);
+        assert_eq!(reopened.core.templates, vec![writer]);
     }
 
     #[test]
@@ -66424,11 +66370,11 @@ mod tests {
             assert_eq!(answer["field"], field);
             assert!(!answer["reason"].as_str().unwrap().is_empty());
         }
-        assert_eq!(app.templates.len(), 1);
+        assert_eq!(app.core.templates.len(), 1);
         // 既定の接続なら、モデルは設定の既定に合わせる
         let plain = definition_save(&form, json!({ "model": "sonnet" }));
         assert_eq!(phone_definition(&mut app, plain)["state"], "saved");
-        assert_eq!(app.templates[1].model, None);
+        assert_eq!(app.core.templates[1].model, None);
     }
 
     #[test]
@@ -66436,13 +66382,13 @@ mod tests {
         use serde_json::json;
         let dir = workspace();
         let mut app = ollama_app(dir.path());
-        app.settings.connections.push(ConnectionProfile {
+        app.core.settings.connections.push(ConnectionProfile {
             id: "own".to_owned(),
             name: "社内".to_owned(),
             kind: ProviderKind::Compatible,
             base_url: "https://secret.example/v1".to_owned(),
             claude_dir: "/Users/me/.claude-secret".to_owned(),
-            ..app.settings.connections[0].clone()
+            ..app.core.settings.connections[0].clone()
         });
         app.models_by_connection.insert(
             "own".to_owned(),
@@ -66463,7 +66409,8 @@ mod tests {
         let gone = phone_definition(&mut app, json!({ "kind": "def_models", "connection": "x" }));
         assert_eq!(gone["state"], "gone");
         // 消えた接続を指す定義は、Mac の窓と同じく既定の接続に戻して出す
-        app.settings
+        app.core
+            .settings
             .connections
             .retain(|profile| profile.id != "claude");
         let form = phone_definition(
@@ -66532,7 +66479,7 @@ mod tests {
         app.agents[master].context_size = Some(320_000);
         app.save_as_template(master);
         assert_eq!(
-            app.template("t-reviewer").unwrap().context_size,
+            app.core.template("t-reviewer").unwrap().context_size,
             Some(320_000)
         );
         app.store_template(reviewer_template());
@@ -66546,7 +66493,7 @@ mod tests {
         assert_eq!(app.agents[master].persona_prompt, "コードを読んで指摘する");
         // テンプレを消しても、作ったエージェントは残る。
         app.delete_template("t-reviewer");
-        assert!(app.templates.is_empty());
+        assert!(app.core.templates.is_empty());
         assert!(app.agent_index(&channel.master).is_some());
         assert_eq!(app.add_member(0, Some("t-reviewer"), None), None);
     }
@@ -66561,17 +66508,17 @@ mod tests {
         app.agents[index].persona_prompt = "テストを書く".to_owned();
         app.agents[index].connection = Some(("ollama".to_owned(), "qwen3".to_owned()));
         app.save_as_template(index);
-        assert_eq!(app.templates.len(), 1);
-        let template = app.templates[0].clone();
+        assert_eq!(app.core.templates.len(), 1);
+        let template = app.core.templates[0].clone();
         assert_eq!(template.name, "tester");
         assert_eq!(template.persona_prompt, "テストを書く");
         assert_eq!(template.model.as_deref(), Some("qwen3"));
         // 同じ名前なら書き換える。
         app.agents[index].persona_prompt = "テストを直す".to_owned();
         app.save_as_template(index);
-        assert_eq!(app.templates.len(), 1);
-        assert_eq!(app.templates[0].id, template.id);
-        assert_eq!(app.templates[0].persona_prompt, "テストを直す");
+        assert_eq!(app.core.templates.len(), 1);
+        assert_eq!(app.core.templates[0].id, template.id);
+        assert_eq!(app.core.templates[0].persona_prompt, "テストを直す");
         assert_eq!(template_base_name("reviewer-12"), "reviewer");
         assert_eq!(template_base_name("gpt-5"), "gpt");
         assert_eq!(template_base_name("front-end"), "front-end");
@@ -66621,19 +66568,19 @@ mod tests {
         let args = serde_json::json!({"name":"writer","instructions":"文書を書く"});
         let preview = app.agent_configure(master, &ask("create_template", args.clone(), None));
         assert!(!preview.is_error, "{}", preview.content);
-        assert!(app.templates.is_empty());
+        assert!(app.core.templates.is_empty());
         let wrong = app.agent_configure(
             master,
             &ask("create_template", args.clone(), Some("別の文".to_owned())),
         );
-        assert!(wrong.is_error && app.templates.is_empty());
+        assert!(wrong.is_error && app.core.templates.is_empty());
         let done = app.agent_configure(
             master,
             &ask("create_template", args, Some(preview.content.clone())),
         );
         assert!(!done.is_error, "{}", done.content);
-        assert_eq!(app.templates.len(), 1);
-        assert_eq!(app.templates[0].persona_prompt, "文書を書く");
+        assert_eq!(app.core.templates.len(), 1);
+        assert_eq!(app.core.templates[0].persona_prompt, "文書を書く");
         // 接続は枠だけ作り、設定の窓を開いて利用者にログインしてもらう。
         let codex = serde_json::json!({"kind":"codex"});
         let preview = app.agent_configure(master, &ask("add_connection", codex.clone(), None));
@@ -66642,7 +66589,8 @@ mod tests {
             app.agent_configure(master, &ask("add_connection", codex, Some(preview.content)));
         assert!(!done.is_error, "{}", done.content);
         assert!(
-            app.settings
+            app.core
+                .settings
                 .connections
                 .iter()
                 .any(|profile| profile.kind == ProviderKind::Codex)
@@ -66738,15 +66686,16 @@ mod tests {
         harness.run_steps(6);
         harness.get_by_label("Create an agent definition").click();
         harness.run_steps(3);
-        assert_eq!(harness.state().templates.len(), 1);
+        assert_eq!(harness.state().core.templates.len(), 1);
         harness.get_by_label("Create").click();
         harness.run_steps(3);
-        assert_eq!(harness.state().templates.len(), 2);
+        assert_eq!(harness.state().core.templates.len(), 2);
         assert!(harness.state().agent_profile.is_none());
         harness.get_by_label("@agent");
         assert!(
             harness
                 .state()
+                .core
                 .templates
                 .iter()
                 .any(|template| template.name == "agent")
@@ -66757,6 +66706,7 @@ mod tests {
     fn saved_templates(harness: &Harness<'_, TanacodeApp>) -> usize {
         harness
             .state()
+            .core
             .db
             .as_ref()
             .unwrap()
@@ -66788,7 +66738,7 @@ mod tests {
                 .draft
                 .is_some()
         );
-        assert_eq!(harness.state().templates.len(), 1);
+        assert_eq!(harness.state().core.templates.len(), 1);
         assert_eq!(saved_templates(&harness), 1);
         // 下書きを直しても、保存はしない。
         harness
@@ -66801,12 +66751,12 @@ mod tests {
             .unwrap()
             .persona_prompt = "テストを書く".to_owned();
         harness.run_steps(3);
-        assert_eq!(harness.state().templates.len(), 1);
+        assert_eq!(harness.state().core.templates.len(), 1);
         // 窓に「キャンセル」の文字のボタンは置かない（デザインの決まり）。Esc で閉じると、なにも残らない。
         harness.key_press(egui::Key::Escape);
         harness.run_steps(3);
         assert!(harness.state().agent_profile.is_none());
-        assert_eq!(harness.state().templates.len(), 1);
+        assert_eq!(harness.state().core.templates.len(), 1);
         assert_eq!(saved_templates(&harness), 1);
         // 右上の閉じるでも同じ。
         harness.state_mut().open_settings(SettingsPage::Templates);
@@ -66816,7 +66766,7 @@ mod tests {
         harness.get_all_by_label("Close").last().unwrap().click();
         harness.run_steps(3);
         assert!(harness.state().agent_profile.is_none());
-        assert_eq!(harness.state().templates.len(), 1);
+        assert_eq!(harness.state().core.templates.len(), 1);
         assert_eq!(saved_templates(&harness), 1);
         // 作成を押せば、下書きで直した中身のまま 1 つできる。
         harness.state_mut().open_settings(SettingsPage::Templates);
@@ -66835,10 +66785,11 @@ mod tests {
         harness.run_steps(3);
         harness.get_by_label("Create").click();
         harness.run_steps(3);
-        assert_eq!(harness.state().templates.len(), 2);
+        assert_eq!(harness.state().core.templates.len(), 2);
         assert_eq!(saved_templates(&harness), 2);
         let created = harness
             .state()
+            .core
             .templates
             .iter()
             .find(|template| template.name == "agent")
@@ -66875,10 +66826,10 @@ mod tests {
         harness.run_steps(3);
         harness.get_by_label("Create").click();
         harness.run_steps(3);
-        let saved = harness.state().db.as_ref().unwrap().load_templates();
+        let saved = harness.state().core.db.as_ref().unwrap().load_templates();
         assert_eq!(saved.unwrap()[0].icon.as_deref(), Some("template:7"));
         // チャンネルに追加したエージェントも、選んだ顔になる。
-        let id = harness.state().templates[0].id.clone();
+        let id = harness.state().core.templates[0].id.clone();
         let app = harness.state_mut();
         let copy = app.try_add_member(0, Some(&id), None).ok().unwrap().index;
         assert_eq!(app.agents[copy].icon, Some(Avatar::Template(7)));
@@ -66888,14 +66839,14 @@ mod tests {
         harness.get_by_label("Icon 2").click();
         harness.run_steps(3);
         assert_eq!(
-            harness.state().templates[0].icon.as_deref(),
+            harness.state().core.templates[0].icon.as_deref(),
             Some("template:7")
         );
         harness.get_by_label("Save").click();
         harness.run_steps(3);
         assert!(harness.state().agent_profile.is_none());
         assert_eq!(
-            harness.state().templates[0].icon.as_deref(),
+            harness.state().core.templates[0].icon.as_deref(),
             Some("template:1")
         );
     }
@@ -67061,7 +67012,7 @@ mod tests {
         assert_eq!(draft.model.as_deref(), Some("example-model"));
         harness.key_press(egui::Key::Escape);
         harness.run_steps(6);
-        assert!(harness.state().templates.is_empty());
+        assert!(harness.state().core.templates.is_empty());
         harness
             .get_by_label("Create an agent definition")
             .scroll_to_me();
@@ -67076,7 +67027,7 @@ mod tests {
         harness.run_steps(3);
         harness.get_by_label("Create channel").click();
         harness.run_steps(6);
-        let id = harness.state().templates[0].id.clone();
+        let id = harness.state().core.templates[0].id.clone();
         let draft = harness.state().channel_draft.as_ref().unwrap();
         assert_eq!(draft.master, Some(id));
         harness.get_by_label("Next").click();
@@ -67122,7 +67073,7 @@ mod tests {
         harness.get_by_label("Create").click();
         harness.run_steps(6);
         // 作ったテンプレがマスターに選ばれ、先へ進める。
-        let id = harness.state().templates[0].id.clone();
+        let id = harness.state().core.templates[0].id.clone();
         let draft = harness.state().channel_draft.as_ref().unwrap();
         assert_eq!(draft.master, Some(id));
         harness.get_by_label("Next").click();
@@ -67133,7 +67084,7 @@ mod tests {
     #[test]
     fn チャンネルが無ければ_接続とフォルダがあっても勝手に作らず_案内を出す() {
         let dir = workspace();
-        let settings = ollama_app(dir.path()).settings.clone();
+        let settings = ollama_app(dir.path()).core.settings.clone();
         let app = TanacodeApp::build(&egui::Context::default(), settings, false, None);
         assert!(app.channels.is_empty() && app.agents.is_empty());
         let mut harness = harness(app);
@@ -67165,7 +67116,7 @@ mod tests {
         harness.run_steps(6);
         harness.get_by_label("Create").click();
         harness.run_steps(6);
-        assert_eq!(harness.state().templates.len(), 2);
+        assert_eq!(harness.state().core.templates.len(), 2);
         assert!(
             harness
                 .state()
@@ -67197,7 +67148,7 @@ mod tests {
         harness.run_steps(6);
         harness.get_by_label("Delete").click();
         harness.run_steps(6);
-        assert!(harness.state().templates.is_empty());
+        assert!(harness.state().core.templates.is_empty());
         harness.get_by_label_contains("You need an agent definition");
         harness.get_by_label("Create an agent definition").click();
         harness.run_steps(6);
@@ -68123,10 +68074,11 @@ mod tests {
         let secs = store::now_secs();
         let id = app.channels[0].id.clone();
         let scheduled = app
+            .core
             .scheduled
             .add_post(&id, None, "予約の投稿", &[], secs + 600, secs)
             .unwrap();
-        app.scheduled.send_post_now(&scheduled.id);
+        app.core.scheduled.send_post_now(&scheduled.id);
         app.scheduled_posts_tick(secs, 0.0);
         assert_eq!(
             unmentioned_count(&app, 0),
@@ -68388,9 +68340,9 @@ mod tests {
         let painter = ConnectionProfile {
             id: "painter".to_owned(),
             kind: ProviderKind::Gemini,
-            ..app.settings.connections[0].clone()
+            ..app.core.settings.connections[0].clone()
         };
-        app.settings.connections.push(painter);
+        app.core.settings.connections.push(painter);
         app.agents[1].connection =
             Some(("painter".to_owned(), "gemini-2.5-flash-image".to_owned()));
         app.agents[0].busy = true;
@@ -68877,7 +68829,7 @@ mod tests {
         let dir = workspace();
         let mut app = unreachable_app(dir.path());
         let store = tempfile::tempdir().unwrap();
-        app.post_images_dir = Some(store.path().to_path_buf());
+        app.core.post_images_dir = Some(store.path().to_path_buf());
         // 小さな画像を、1 つの依頼で中身を添え直せる枚数より多く添える
         let many: Vec<String> = (0..attach::MAX_FILES + 2)
             .map(|index| {
@@ -68966,10 +68918,11 @@ mod tests {
         assert_eq!(kept.len(), 1);
         let key = app.agents[0].key.clone();
         let at = store::now_secs();
-        app.scheduled
+        app.core
+            .scheduled
             .add(&key, "再開の文", at, By::UsageLimit, at - 60)
             .unwrap();
-        app.schedule_checked = 0;
+        app.core.schedule_checked = 0;
         app.schedule_tick_at(3.0, at);
         assert!(app.agents[0].busy);
         settle(&mut app);
@@ -69016,7 +68969,7 @@ mod tests {
         let key = {
             let (mut app, agent) = store_with_window(dir.path(), data.path(), 0);
             app.save_agent(agent);
-            app.post_images_dir = Some(store.clone());
+            app.core.post_images_dir = Some(store.clone());
             let tx = app.agents[agent].tx.clone();
             tx.send(UiEvent::Undelivered(runtime::Left {
                 items: left.clone(),
@@ -69029,7 +68982,7 @@ mod tests {
         };
         assert_eq!(files(), 2);
         let mut app = open_store(dir.path(), data.path());
-        app.post_images_dir = Some(store.clone());
+        app.core.post_images_dir = Some(store.clone());
         let agent = app.agent_index(&key).unwrap();
         let kept = app.agents[agent].undelivered.clone();
         assert_eq!(kept.len(), 1);
@@ -69063,7 +69016,15 @@ mod tests {
             })
             .count();
         assert_eq!(told, 2);
-        assert!(app.db.as_ref().unwrap().undelivered().unwrap().is_empty());
+        assert!(
+            app.core
+                .db
+                .as_ref()
+                .unwrap()
+                .undelivered()
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(files(), 2);
     }
 
@@ -69078,16 +69039,16 @@ mod tests {
             posts: ["p-0", "p-2"].map(str::to_owned).to_vec(),
         };
         let seen = |app: &TanacodeApp, id: &str| {
-            let db = app.db.as_ref().unwrap();
+            let db = app.core.db.as_ref().unwrap();
             db.post(&channel, id).unwrap().unwrap().1.reactions.len()
         };
-        app.db.as_ref().unwrap().set_read_only_for_test(true);
+        app.core.db.as_ref().unwrap().set_read_only_for_test(true);
         app.mark_posts_read(agent, &read);
         assert_eq!(app.seen_unsaved.len(), 1);
         // 書けた知らせが無い間は、何度描いても試さない。
         app.retry_marks();
         assert_eq!((seen(&app, "p-0"), app.seen_unsaved.len()), (0, 1));
-        app.db.as_ref().unwrap().set_read_only_for_test(false);
+        app.core.db.as_ref().unwrap().set_read_only_for_test(false);
         app.retry_marks();
         assert_eq!(app.seen_unsaved.len(), 1);
         // ほかの保存が書けたら、付け直す。
@@ -69105,7 +69066,7 @@ mod tests {
         app.agents[1].busy = true;
         let name = app.agents[1].name.clone();
         let store = tempfile::tempdir().unwrap();
-        app.post_images_dir = Some(store.path().to_path_buf());
+        app.core.post_images_dir = Some(store.path().to_path_buf());
         let image = crate::attachment::Image {
             name: "a.png".to_owned(),
             media_type: "image/png",
@@ -69536,7 +69497,7 @@ mod tests {
         app.invite_new_agent(0, None, None);
         let channel = app.channels[0].id.clone();
         channel_memo::add_by_user(
-            &app.memo,
+            &app.core.memo,
             &channel,
             channel_memo::Section::Purpose,
             "PURPOSE-ALLOWS-ALL",
@@ -69765,7 +69726,7 @@ mod tests {
         ] {
             let dir = workspace();
             let mut app = ollama_app(dir.path());
-            app.window_focused = focused;
+            app.core.viewing.focused = focused;
             if viewing {
                 app.select_agent(0);
             } else {
@@ -70185,7 +70146,10 @@ mod tests {
         let work = dir.path().join("work");
         std::fs::create_dir_all(&work).unwrap();
         let mut app = open_store(dir.path(), data.path());
-        app.settings.connections.push(import_connection(&config));
+        app.core
+            .settings
+            .connections
+            .push(import_connection(&config));
         let user = |content: serde_json::Value| json!({ "type": "user", "cwd": work, "message": { "role": "user", "content": content } });
         let answer = |text: &str| json!({ "type": "assistant", "message": { "id": "m", "model": "claude-opus-5-5", "content": [{ "type": "text", "text": text }] } });
         write_import_log(
@@ -70321,7 +70285,10 @@ mod tests {
         let work = dir.path().join("work");
         std::fs::create_dir_all(&work).unwrap();
         let mut app = open_store(dir.path(), data.path());
-        app.settings.connections.push(import_connection(&config));
+        app.core
+            .settings
+            .connections
+            .push(import_connection(&config));
         for id in ["stopped", "moved-1", "moved-2", "other"] {
             write_import_log(
                 &config,
@@ -70380,7 +70347,10 @@ mod tests {
         let work = dir.path().join("work");
         std::fs::create_dir_all(&work).unwrap();
         let mut app = open_store(dir.path(), data.path());
-        app.settings.connections.push(import_connection(&config));
+        app.core
+            .settings
+            .connections
+            .push(import_connection(&config));
         write_import_log(
             &config,
             "abc",
@@ -70428,7 +70398,10 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let config = data.path().join("claude-config");
         let mut app = open_store(dir.path(), data.path());
-        app.settings.connections.push(import_connection(&config));
+        app.core
+            .settings
+            .connections
+            .push(import_connection(&config));
         let gone = dir.path().join("gone");
         write_import_log(
             &config,
@@ -70588,13 +70561,13 @@ mod tests {
                 })
             )
         };
-        let db = app.db.as_ref().unwrap();
+        let db = app.core.db.as_ref().unwrap();
         assert!(interrupted(db.last_entry(&agent_key).unwrap()));
         let saved = db.agent(&agent_key).unwrap().unwrap().entries.len();
         drop(app);
         let mut app = open_store(dir.path(), data.path());
         let index = app.agent_index(&agent_key).unwrap();
-        let db = app.db.as_ref().unwrap();
+        let db = app.core.db.as_ref().unwrap();
         assert_eq!(db.agent(&agent_key).unwrap().unwrap().entries.len(), saved);
         assert!(app.read_conversation(index));
         let agent = &app.agents[index];
@@ -70803,10 +70776,11 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let (mut app, index) = reopened_with_member(dir.path(), data.path());
         let key = app.agents[index].key.clone();
-        app.db.as_ref().unwrap().set_agent_updated_at(&key, 7);
+        app.core.db.as_ref().unwrap().set_agent_updated_at(&key, 7);
         // 何も変えずに保存しても書かない（DB の時刻が残る）。
         app.save_agent(index);
-        let stored = |app: &TanacodeApp| app.db.as_ref().unwrap().agent(&key).unwrap().unwrap();
+        let stored =
+            |app: &TanacodeApp| app.core.db.as_ref().unwrap().agent(&key).unwrap().unwrap();
         assert_eq!(stored(&app).updated_at, 7);
         // 見出しが変われば書く（会話の行は残る）。
         app.agents[index].title = Some("名前を変えた".to_owned());
@@ -70879,7 +70853,7 @@ mod tests {
         let dir = workspace();
         let data = tempfile::tempdir().unwrap();
         let (mut app, index, before) = released_member(dir.path(), data.path());
-        app.db.as_ref().unwrap().hide_entries_for_test(true);
+        app.core.db.as_ref().unwrap().hide_entries_for_test(true);
         let tx = app.agents[index].tx.clone();
         tx.send(UiEvent::Compact(compact::Event::NotUsed)).unwrap();
         // 会話の中身が要らない頼み（答えの口を持つ物）は、読めなくても先に答える。
@@ -70913,7 +70887,7 @@ mod tests {
         // 当てていない出来事がある間は、追記の保存を待つ（順を入れ替えない）。
         app.push_remote_note(index, "remote_prompt");
         assert!(!app.store_agent(index));
-        app.db.as_ref().unwrap().hide_entries_for_test(false);
+        app.core.db.as_ref().unwrap().hide_entries_for_test(false);
         app.handle_events(4.0);
         assert_eq!(app.agents[index].held, store::Held::Full);
         assert!(app.agents[index].unapplied.is_empty());
@@ -70931,26 +70905,27 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let (mut app, index, _) = released_member(dir.path(), data.path());
         let key = app.agents[index].key.clone();
-        app.db.as_ref().unwrap().hide_entries_for_test(true);
+        app.core.db.as_ref().unwrap().hide_entries_for_test(true);
         let at = store::now_secs();
-        app.scheduled
+        app.core
+            .scheduled
             .add_due(&key, "CI を見に行く", By::Agent, at)
             .unwrap();
-        app.schedule_checked = 0;
+        app.core.schedule_checked = 0;
         app.schedule_tick_at(1.0, at);
         // 会話を読めないので始めず、「送る」のまま残す。
         assert!(!app.agents[index].busy);
-        assert_eq!(app.scheduled.sending().len(), 1);
-        assert_eq!(app.schedule_checked, at);
+        assert_eq!(app.core.scheduled.sending().len(), 1);
+        assert_eq!(app.core.schedule_checked, at);
         // 読めるようになり、会話の読み直し（届いた出来事を当てる道）で読めたら、同じ秒でも見回り直す。
-        app.db.as_ref().unwrap().hide_entries_for_test(false);
+        app.core.db.as_ref().unwrap().hide_entries_for_test(false);
         app.agents[index]
             .tx
             .send(UiEvent::Compact(compact::Event::NotUsed))
             .unwrap();
         app.handle_events(10.0);
         assert_eq!(app.agents[index].held, store::Held::Full);
-        assert_eq!(app.schedule_checked, 0);
+        assert_eq!(app.core.schedule_checked, 0);
     }
 
     #[test]
@@ -70962,16 +70937,17 @@ mod tests {
         app.archive_agent(index);
         assert!(app.agents[index].archived);
         let at = store::now_secs();
-        app.scheduled
+        app.core
+            .scheduled
             .add_due(&key, "CI を見に行く", By::Agent, at)
             .unwrap();
-        app.scheduled.tick(at);
-        assert_eq!(app.scheduled.sending().len(), 1);
-        app.schedule_checked = at;
+        app.core.scheduled.tick(at);
+        assert_eq!(app.core.scheduled.sending().len(), 1);
+        app.core.schedule_checked = at;
         assert!(app.restore_agent(&key));
         assert!(!app.agents[index].archived);
         // 戻したら、同じ秒でも見回り直す（予約は毎秒は見回らない）。
-        assert_eq!(app.schedule_checked, 0);
+        assert_eq!(app.core.schedule_checked, 0);
     }
 
     #[test]
@@ -70980,14 +70956,14 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let (mut app, index, before) = released_member(dir.path(), data.path());
         let key = app.agents[index].key.clone();
-        app.db.as_ref().unwrap().hide_entries_for_test(true);
+        app.core.db.as_ref().unwrap().hide_entries_for_test(true);
         app.agents[index]
             .tx
             .send(UiEvent::Compact(compact::Event::NotUsed))
             .unwrap();
         app.handle_events(1.0);
         assert_eq!(app.agents[index].unapplied.len(), 1);
-        app.db.as_ref().unwrap().hide_entries_for_test(false);
+        app.core.db.as_ref().unwrap().hide_entries_for_test(false);
         app.save_all();
         assert!(app.agents[index].unapplied.is_empty());
         drop(app);
@@ -71050,15 +71026,15 @@ mod tests {
         let mut app = background_app(dir.path());
         let key = app.agents[0].key.clone();
         closed_by_previous_launch(&app, &key, "dev server");
-        app.scheduled.tick(store::now_secs() + 5);
-        app.schedule_checked = 0;
-        app.window_focused = true;
+        app.core.scheduled.tick(store::now_secs() + 5);
+        app.core.schedule_checked = 0;
+        app.core.viewing.focused = true;
         app.agents[0]
             .tx
             .send(UiEvent::Delta("途中まで".to_owned()))
             .unwrap();
         hidden_logic(&mut app, false);
-        assert!(!app.window_focused);
+        assert!(!app.core.viewing.focused);
         assert!(app.agents[0].unapplied.is_empty());
         assert!(app.agents[0].items.iter().any(
             |item| matches!(item, ChatItem::Assistant { text, .. } if text.contains("途中まで"))
@@ -71085,7 +71061,7 @@ mod tests {
         assert_eq!(app.remote_published, before);
         app.agents[0].name = "renamed".to_owned();
         // 間引きの間（`REMOTE_PUBLISH_GAP`）が過ぎた。
-        app.clock.since -= Duration::from_secs(2);
+        app.core.clock.since -= Duration::from_secs(2);
         hidden_logic(&mut app, false);
         assert!(app.screen_now() >= before + 2.0);
         assert_eq!(app.remote_published, app.screen_now());
@@ -71113,13 +71089,13 @@ mod tests {
             app.advance(ui.ctx());
             // 描く側が同じ処理をすると、これらが書き換わる。
             app.remote_published = f64::NEG_INFINITY;
-            app.schedule_checked = 0;
+            app.core.schedule_checked = 0;
             app.show(ui);
         })
         .textures_delta
         .clear();
         assert_eq!(app.remote_published, f64::NEG_INFINITY);
-        assert_eq!(app.schedule_checked, 0);
+        assert_eq!(app.core.schedule_checked, 0);
     }
 
     #[test]
@@ -71395,7 +71371,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let (mut app, index) = reopened_with_member(dir.path(), data.path());
         let key = app.agents[index].key.clone();
-        app.db.as_ref().unwrap().hide_entries_for_test(true);
+        app.core.db.as_ref().unwrap().hide_entries_for_test(true);
         phone_opens(&app, &key);
         app.sync_remote_app(1.0);
         assert_eq!(app.agents[index].held, store::Held::Header);
@@ -71407,7 +71383,7 @@ mod tests {
         assert_eq!(shown["load_failed"], true);
         assert!(!shown["reason"].as_str().unwrap().is_empty());
         // 読めるようになっても、写しのたびには読み直さない。Mac で開き直すと読む。
-        app.db.as_ref().unwrap().hide_entries_for_test(false);
+        app.core.db.as_ref().unwrap().hide_entries_for_test(false);
         app.sync_remote_app(2.0);
         assert_eq!(app.agents[index].held, store::Held::Header);
         app.select_agent(index);
@@ -71616,7 +71592,7 @@ mod tests {
     fn moves_to_bottom(name: &str, act: impl FnOnce(&mut TanacodeApp)) -> bool {
         let mut harness = long_conversation(vec![]);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        harness.state_mut().settings.connections[0].base_url =
+        harness.state_mut().core.settings.connections[0].base_url =
             format!("http://{}/v1", listener.local_addr().unwrap());
         scroll_up_over(&mut harness, "ask 39");
         let latest = harness.state().l.t("jump_to_latest");
@@ -71633,11 +71609,12 @@ mod tests {
     fn reservation_comes(app: &mut TanacodeApp, kind: By) {
         let key = app.agent().key.clone();
         let now = store::now_secs();
-        app.scheduled
+        app.core
+            .scheduled
             .add(&key, "later", now + 5, kind, now)
             .unwrap();
-        app.scheduled.tick(now + 10);
-        app.schedule_checked = 0;
+        app.core.scheduled.tick(now + 10);
+        app.core.schedule_checked = 0;
         app.schedule_tick(0.0);
         assert!(app.agent().busy, "{kind:?} が始まらない");
     }
@@ -71683,10 +71660,13 @@ mod tests {
         assert!(!moves_to_bottom("予約", |app| {
             let key = app.agents[0].key.clone();
             let now = store::now_secs();
-            let planned = app.scheduled.add(&key, "later", now + 5, By::User, now);
+            let planned = app
+                .core
+                .scheduled
+                .add(&key, "later", now + 5, By::User, now);
             let post = app.agents[0].item_id(3);
             let quote = PostQuote::whole(post);
-            app.scheduled.set_quote(&planned.unwrap().id, &quote);
+            app.core.scheduled.set_quote(&planned.unwrap().id, &quote);
             app.schedule_tick_at(0.0, now + 10);
             assert_eq!(quoting_items(app).len(), 1);
         }));
@@ -71884,10 +71864,11 @@ mod tests {
         let app = harness.state_mut();
         let key = app.agent().key.clone();
         let now = store::now_secs();
-        app.scheduled
+        app.core
+            .scheduled
             .add(&key, "later", now + 600, By::User, now)
             .unwrap();
-        app.schedule_checked = 0;
+        app.core.schedule_checked = 0;
         harness.run_steps(5);
         scroll_up_over(&mut harness, "ask 39");
         assert!(away(&harness));
@@ -71942,8 +71923,8 @@ mod tests {
             ("続ける", |app| {
                 app.agent_mut().resume_offer = true;
                 app.resume_interrupted(app.current());
-                app.scheduled.tick(store::now_secs() + 10);
-                app.schedule_checked = 0;
+                app.core.scheduled.tick(store::now_secs() + 10);
+                app.core.schedule_checked = 0;
                 app.schedule_tick(0.0);
                 assert!(app.agent().busy);
             }),
@@ -72527,7 +72508,7 @@ mod tests {
         let dir = workspace();
         let data = tempfile::tempdir().unwrap();
         let (mut app, first, _) = archived_two_channels(dir.path(), data.path());
-        app.settings.archive_retention = Some(Retention::Days30);
+        app.core.settings.archive_retention = Some(Retention::Days30);
         app.prune_archives(store::now_secs() + 31 * DAY);
         // 消している最中（裏の糸の結果をまだ受け取っていない）は戻さず、待つよう知らせる
         assert!(app.deleting.contains(&(Kind::Channel, first.clone())));
@@ -72544,7 +72525,7 @@ mod tests {
         let index = app.channels.len() - 1;
         app.save_channel(index);
         app.channels.pop();
-        let db = app.db.as_ref().unwrap();
+        let db = app.core.db.as_ref().unwrap();
         assert!(
             db.load_channels()
                 .unwrap()
@@ -72559,12 +72540,19 @@ mod tests {
         let dir = workspace();
         let data = tempfile::tempdir().unwrap();
         let (mut app, first, _) = archived_two_channels(dir.path(), data.path());
-        app.settings.archive_retention = Some(Retention::Days30);
-        let members = app.db.as_ref().unwrap().channel_agents(&first).unwrap();
+        app.core.settings.archive_retention = Some(Retention::Days30);
+        let members = app
+            .core
+            .db
+            .as_ref()
+            .unwrap()
+            .channel_agents(&first)
+            .unwrap();
         // 片付けを待っている間に、もう 1 人のメンバーに worktree ができた（本物の git は使わず、フォルダだけ作る）
         let path = data.path().join(".tanacode/worktrees/late");
         std::fs::create_dir_all(&path).unwrap();
         let mut stored = app
+            .core
             .db
             .as_ref()
             .unwrap()
@@ -72573,7 +72561,7 @@ mod tests {
             .unwrap();
         stored.workspace = Some(path);
         stored.branch = Some("tanacode/late".to_owned());
-        app.db.as_mut().unwrap().save_agent(&stored).unwrap();
+        app.core.db.as_mut().unwrap().save_agent(&stored).unwrap();
         wait_cleanup(
             &mut app,
             &first,
@@ -72598,7 +72586,7 @@ mod tests {
         let dir = workspace();
         let data = tempfile::tempdir().unwrap();
         let (mut app, first, _) = archived_two_channels(dir.path(), data.path());
-        app.settings.archive_retention = Some(Retention::Days30);
+        app.core.settings.archive_retention = Some(Retention::Days30);
         app.prune_archives(store::now_secs() + 31 * DAY);
         assert!(app.background_cleaning());
         app.wait_worktree_cleanups();
@@ -72625,7 +72613,7 @@ mod tests {
         drop(app);
         let mut app = open_store(dir.path(), data.path());
         assert_eq!(archived_ids(&app).len(), names.len());
-        app.settings.archive_retention = Some(Retention::Days30);
+        app.core.settings.archive_retention = Some(Retention::Days30);
         app.prune_archives(store::now_secs() + 31 * DAY);
         assert_eq!(app.deleting.len(), names.len());
         // 裏で消している間も、画面の糸の保存は失敗しない（描くたびに保存するのと同じくらいの間で、何度も書く）
@@ -72664,7 +72652,7 @@ mod tests {
         let (mut app, first, _) = archived_two_channels(dir.path(), data.path());
         let now = store::now_secs() + 31 * DAY;
         let gate = std::sync::Mutex::new(None);
-        let db = app.db.as_ref().unwrap();
+        let db = app.core.db.as_ref().unwrap();
         // 画面の糸から設定と様子をまだ受け取っていなければ消さない
         assert!(!gate_allows_delete(db, &gate, Kind::Channel, &first, now));
         // 30 日のままなら消す
@@ -72725,7 +72713,7 @@ mod tests {
         assert_eq!(app.archived_agent_count(&channel), 1);
         // 読み込んでいないアーカイブしたエージェントも、顔を出す（前は既定の顔だった）
         assert_eq!(app.avatar_of(&author).0, Avatar::Template(5));
-        app.settings.archive_retention = Some(Retention::Days30);
+        app.core.settings.archive_retention = Some(Retention::Days30);
         app.prune_archives(store::now_secs() + 31 * DAY);
         // 消している最中は戻さない
         assert!(app.deleting.contains(&(Kind::Agent, key.clone())));
@@ -72738,7 +72726,7 @@ mod tests {
                 ..Round::default()
             })
         );
-        let db = app.db.as_ref().unwrap();
+        let db = app.core.db.as_ref().unwrap();
         assert!(db.agent(&key).unwrap().is_none());
         // チャンネルマスターと、チャンネル・投稿は残る
         assert!(db.agent(&master).unwrap().is_some());
@@ -72772,7 +72760,8 @@ mod tests {
         std::fs::create_dir_all(&images).unwrap();
         std::fs::write(images.join("left.png"), b"png").unwrap();
         // 消し始めて、投稿を消したところで止まった
-        app.db
+        app.core
+            .db
             .as_ref()
             .unwrap()
             .interrupt_channel_deletion(&first, &["left.png"]);
@@ -72783,7 +72772,7 @@ mod tests {
         // 起動し直したら、最初の片付け（1 分後）を待たずに、最初に描くときに続きを消し切る
         let mut app = open_store(dir.path(), data.path());
         assert_eq!(
-            app.settings.archive_retention,
+            app.core.settings.archive_retention,
             Some(crate::archive_retention::Retention::Never)
         );
         app.prune_archives_when_due(0.0);
@@ -72791,7 +72780,8 @@ mod tests {
         settle_deletes(&mut app);
         assert!(!archived_ids(&app).contains(&first));
         assert!(
-            app.db
+            app.core
+                .db
                 .as_ref()
                 .unwrap()
                 .started_deletions()
@@ -72840,7 +72830,7 @@ mod tests {
         app.archive_agent(index);
         drop(app);
         let mut app = open_store(dir.path(), data.path());
-        app.settings.archive_retention = Some(Retention::Days7);
+        app.core.settings.archive_retention = Some(Retention::Days7);
         let now = store::now_secs() + 365 * DAY;
         let candidate = app
             .prune_candidates()
@@ -72853,7 +72843,7 @@ mod tests {
         );
         app.prune_archives(now);
         settle_deletes(&mut app);
-        assert!(app.db.as_ref().unwrap().agent(&key).unwrap().is_some());
+        assert!(app.core.db.as_ref().unwrap().agent(&key).unwrap().is_some());
     }
 
     #[test]
@@ -72874,7 +72864,7 @@ mod tests {
         app.archive_agent(index);
         drop(app);
         let mut app = open_store(dir.path(), data.path());
-        app.settings.archive_retention = Some(Retention::Days30);
+        app.core.settings.archive_retention = Some(Retention::Days30);
         let now = store::now_secs() + 31 * DAY;
         let candidate = app
             .prune_candidates()
@@ -72890,7 +72880,7 @@ mod tests {
         std::fs::remove_dir_all(&path).unwrap();
         app.prune_worktree_done(&key, true);
         settle_deletes(&mut app);
-        assert!(app.db.as_ref().unwrap().agent(&key).unwrap().is_none());
+        assert!(app.core.db.as_ref().unwrap().agent(&key).unwrap().is_none());
         assert_eq!(
             app.last_prune_report,
             Some(Round {
@@ -72928,7 +72918,7 @@ mod tests {
             .collect();
         assert_eq!(units, [Unit::Folder, Unit::File]);
         // 保存してあり、開き直しても読める
-        let stored = app.db.as_ref().unwrap().agent(&key).unwrap().unwrap();
+        let stored = app.core.db.as_ref().unwrap().agent(&key).unwrap().unwrap();
         assert_eq!(stored.outside_files, app.agents[index].outside_files);
         // 開ければエディタで開き、開けなければ知らせる（黙らない）
         app.outside_action(OutsideAction::Open(notes.clone()));
@@ -72968,7 +72958,7 @@ mod tests {
         app.archive_agent(index);
         drop(app);
         let mut app = open_store(dir.path(), data.path());
-        app.settings.archive_retention = Some(Retention::Days30);
+        app.core.settings.archive_retention = Some(Retention::Days30);
         let now = store::now_secs() + 31 * DAY;
         // 消すと決めて片付けを待つ形にしたあとで、ほかのエージェントがその下のフォルダを追加フォルダにした
         wait_cleanup_for(&mut app, Kind::Agent, &key, std::slice::from_ref(&key), now);
@@ -72977,7 +72967,7 @@ mod tests {
         app.agents[other].added_folders = vec![path.join("src")];
         app.save_agent(other);
         let check = InUseCheck {
-            db_path: app.db.as_ref().unwrap().file_path().unwrap(),
+            db_path: app.core.db.as_ref().unwrap().file_path().unwrap(),
             deleting: vec![key.clone()],
             channel: None,
         };
@@ -72992,7 +72982,7 @@ mod tests {
         settle_deletes(&mut app);
         // worktree は片付けずに残し（git を流していない）、エージェントは消えた
         assert!(path.is_dir());
-        assert!(app.db.as_ref().unwrap().agent(&key).unwrap().is_none());
+        assert!(app.core.db.as_ref().unwrap().agent(&key).unwrap().is_none());
         assert_eq!(
             app.last_prune_report,
             Some(Round {
@@ -73019,7 +73009,7 @@ mod tests {
         let gate = std::sync::Mutex::new(Some((Retention::Never, app.candidate_facts())));
         // 自分の番が来る前に「消さない」へ戻した
         assert!(!gate_allows_delete(
-            app.db.as_ref().unwrap(),
+            app.core.db.as_ref().unwrap(),
             &gate,
             Kind::Agent,
             &key,
@@ -73027,14 +73017,14 @@ mod tests {
         ));
         *gate.lock().unwrap() = Some((Retention::Days30, app.candidate_facts()));
         assert!(gate_allows_delete(
-            app.db.as_ref().unwrap(),
+            app.core.db.as_ref().unwrap(),
             &gate,
             Kind::Agent,
             &key,
             now
         ));
         // 消して名簿に入ったあと、新しいエージェントに同じ名前を付けると「退出」の印で見分ける
-        app.settings.archive_retention = Some(Retention::Days30);
+        app.core.settings.archive_retention = Some(Retention::Days30);
         app.prune_archives(now);
         settle_deletes(&mut app);
         assert!(
@@ -73051,7 +73041,7 @@ mod tests {
         drop(app);
         let mut app = open_store(dir.path(), data.path());
         assert!(app.archived_agents.contains_key(&key));
-        app.settings.archive_retention = Some(Retention::Days30);
+        app.core.settings.archive_retention = Some(Retention::Days30);
         app.prune_archives(now);
         settle_deletes(&mut app);
         assert!(!archived_ids(&app).contains(&channel));
@@ -73068,10 +73058,10 @@ mod tests {
         let index = app.agents.len() - 1;
         let key = app.agents[index].key.clone();
         app.archive_agent(index);
-        app.settings.archive_retention = Some(Retention::Days7);
+        app.core.settings.archive_retention = Some(Retention::Days7);
         app.prune_archives(store::now_secs() + 365 * DAY);
         settle_deletes(&mut app);
-        assert!(app.db.as_ref().unwrap().agent(&key).unwrap().is_some());
+        assert!(app.core.db.as_ref().unwrap().agent(&key).unwrap().is_some());
         // 判定は「画面に読み込んだまま」で残す
         let candidate = app
             .prune_candidates()
@@ -73096,7 +73086,7 @@ mod tests {
         let dir = workspace();
         let data = tempfile::tempdir().unwrap();
         let (mut app, first, _) = archived_two_channels(dir.path(), data.path());
-        app.settings.archive_retention = Some(Retention::Days30);
+        app.core.settings.archive_retention = Some(Retention::Days30);
         app.prune_archives(store::now_secs() + 31 * DAY);
         assert!(app.deleting.contains(&(Kind::Channel, first.clone())));
         app.undo(UndoAction::ArchivedChannel {
@@ -73116,14 +73106,15 @@ mod tests {
         let dir = workspace();
         let data = tempfile::tempdir().unwrap();
         let (mut app, first, second) = archived_two_channels(dir.path(), data.path());
-        app.settings.archive_retention = Some(Retention::Days30);
+        app.core.settings.archive_retention = Some(Retention::Days30);
         // 先に戻してから、片付けが走る
         assert!(app.restore_channel(&first));
         app.prune_archives(store::now_secs() + 31 * DAY);
         settle_deletes(&mut app);
         assert!(app.channels.iter().any(|channel| channel.id == first));
         assert!(
-            !app.db
+            !app.core
+                .db
                 .as_ref()
                 .unwrap()
                 .channel_agents(&first)
@@ -73168,16 +73159,17 @@ mod tests {
         let (mut app, first, second) = archived_two_channels(dir.path(), data.path());
         let now = store::now_secs();
         // 既定は消さない
-        assert_eq!(app.settings.archive_retention, Some(Retention::Never));
+        assert_eq!(app.core.settings.archive_retention, Some(Retention::Never));
         app.prune_archives(now + 365 * DAY);
         assert_eq!(app.archived(&ArchiveKind::Channels).channels.len(), 2);
         // 30 日にして、まだ 30 日たっていなければ消さない
-        app.settings.archive_retention = Some(Retention::Days30);
+        app.core.settings.archive_retention = Some(Retention::Days30);
         app.prune_archives(now + 29 * DAY);
         assert_eq!(app.archived(&ArchiveKind::Channels).channels.len(), 2);
         assert!(app.toasts.texts().is_empty());
         // 片方を後から動かした（戻して閉じ直した）ことにする: 最後に動いた時刻が新しいものは残る
-        app.db
+        app.core
+            .db
             .as_ref()
             .unwrap()
             .set_channel_updated_at(&second, now + 20 * DAY);
@@ -73187,7 +73179,7 @@ mod tests {
         settle_deletes(&mut app);
         assert_eq!(archived_ids(&app), std::slice::from_ref(&second));
         // 会話とメンバーのエージェントも消える（黙って消さず、数を知らせる）
-        let db = app.db.as_ref().unwrap();
+        let db = app.core.db.as_ref().unwrap();
         assert!(db.channel_agents(&first).unwrap().is_empty());
         assert!(!db.channel_agents(&second).unwrap().is_empty());
         assert_eq!(
@@ -73199,7 +73191,7 @@ mod tests {
         );
         assert_eq!(app.toasts.texts().len(), 1);
         // このバージョンの知らない設定は、消さないものとして扱う
-        app.settings.archive_retention = None;
+        app.core.settings.archive_retention = None;
         app.prune_archives(now + 365 * DAY);
         assert_eq!(app.archived(&ArchiveKind::Channels).channels.len(), 1);
     }
@@ -73212,7 +73204,7 @@ mod tests {
         let mut app = open_store(dir.path(), data.path());
         let second = add_channel(&mut app, dir.path(), "second");
         app.archive_channel(second);
-        app.settings.archive_retention = Some(Retention::Days7);
+        app.core.settings.archive_retention = Some(Retention::Days7);
         app.prune_archives(store::now_secs() + 365 * DAY);
         assert_eq!(app.archived(&ArchiveKind::Channels).channels.len(), 1);
         assert!(app.toasts.texts().is_empty());
@@ -73223,11 +73215,23 @@ mod tests {
         let dir = workspace();
         let data = tempfile::tempdir().unwrap();
         let (mut app, first, second) = archived_two_channels(dir.path(), data.path());
-        app.settings.archive_retention = Some(crate::archive_retention::Retention::Days30);
+        app.core.settings.archive_retention = Some(crate::archive_retention::Retention::Days30);
         let now = store::now_secs() + 31 * DAY;
         // 本物の git を動かさず、片付けを待っている形を作る（first は 2 人、second は 1 人）
-        let first_members = app.db.as_ref().unwrap().channel_agents(&first).unwrap();
-        let second_members = app.db.as_ref().unwrap().channel_agents(&second).unwrap();
+        let first_members = app
+            .core
+            .db
+            .as_ref()
+            .unwrap()
+            .channel_agents(&first)
+            .unwrap();
+        let second_members = app
+            .core
+            .db
+            .as_ref()
+            .unwrap()
+            .channel_agents(&second)
+            .unwrap();
         wait_cleanup(&mut app, &first, &first_members, now);
         wait_cleanup(&mut app, &second, &second_members[..1], now);
         // first の 1 人が片付かなかった
@@ -73259,11 +73263,17 @@ mod tests {
             let dir = workspace();
             let data = tempfile::tempdir().unwrap();
             let (mut app, first, _) = archived_two_channels(dir.path(), data.path());
-            app.settings.archive_retention = Some(Retention::Days30);
-            let members = app.db.as_ref().unwrap().channel_agents(&first).unwrap();
+            app.core.settings.archive_retention = Some(Retention::Days30);
+            let members = app
+                .core
+                .db
+                .as_ref()
+                .unwrap()
+                .channel_agents(&first)
+                .unwrap();
             wait_cleanup(&mut app, &first, &members, store::now_secs() + 31 * DAY);
             app.prune_worktree_done(&members[0], true);
-            app.settings.archive_retention = Some(retention);
+            app.core.settings.archive_retention = Some(retention);
             app.prune_worktree_done(&members[1], true);
             settle_deletes(&mut app);
             assert!(archived_ids(&app).contains(&first), "{retention:?}");
@@ -73277,12 +73287,22 @@ mod tests {
         let dir = workspace();
         let data = tempfile::tempdir().unwrap();
         let (mut app, first, _) = archived_two_channels(dir.path(), data.path());
-        app.settings.archive_retention = Some(Retention::Days30);
+        app.core.settings.archive_retention = Some(Retention::Days30);
         let now = store::now_secs() + 31 * DAY;
-        let members = app.db.as_ref().unwrap().channel_agents(&first).unwrap();
+        let members = app
+            .core
+            .db
+            .as_ref()
+            .unwrap()
+            .channel_agents(&first)
+            .unwrap();
         wait_cleanup(&mut app, &first, &members, now);
         // 片付けの最中に戻して、すぐアーカイブし直した（最後に動いた時刻が新しくなる）
-        app.db.as_ref().unwrap().set_channel_updated_at(&first, now);
+        app.core
+            .db
+            .as_ref()
+            .unwrap()
+            .set_channel_updated_at(&first, now);
         for key in &members {
             app.prune_worktree_done(key, true);
         }
@@ -73297,9 +73317,9 @@ mod tests {
         let dir = workspace();
         let data = tempfile::tempdir().unwrap();
         let (mut app, first, second) = archived_two_channels(dir.path(), data.path());
-        app.settings.archive_retention = Some(Retention::Days7);
+        app.core.settings.archive_retention = Some(Retention::Days7);
         // first は時刻が読めない（0）。second は 10 日前に動いた
-        let db = app.db.as_ref().unwrap();
+        let db = app.core.db.as_ref().unwrap();
         db.set_channel_updated_at(&first, 0);
         db.set_channel_updated_at(&second, store::now_secs() - 10 * DAY);
         // 数え直しは裏の糸なので、最初は空で、届いたら出る
@@ -73311,7 +73331,8 @@ mod tests {
         held[Hold::UnknownTime.index()] = 1;
         assert_eq!(preview.held, held);
         // 覚えている間は読み直さず、数え直させたら、届くまでは前の見通しを出す
-        app.db
+        app.core
+            .db
             .as_ref()
             .unwrap()
             .set_channel_updated_at(&first, store::now_secs() - 10 * DAY);
@@ -73321,7 +73342,11 @@ mod tests {
         assert_eq!(app.prune_preview(2.0).names, ["#second"]);
         assert_eq!(settle_preview(&mut app, 2.0).names.len(), 2);
         // 時刻が読めないものは、片付けでも消さない
-        app.db.as_ref().unwrap().set_channel_updated_at(&first, 0);
+        app.core
+            .db
+            .as_ref()
+            .unwrap()
+            .set_channel_updated_at(&first, 0);
         app.prune_archives(store::now_secs());
         settle_deletes(&mut app);
         assert_eq!(archived_ids(&app), [first]);
@@ -73571,21 +73596,24 @@ mod tests {
                 .as_ref()
                 .map(|form| &form.error)
         );
-        let added = harness.state().settings.connections[2].clone();
+        let added = harness.state().core.settings.connections[2].clone();
         assert_eq!(
             (added.kind, added.name.as_str()),
             (ProviderKind::OpenAI, ProviderKind::OpenAI.label())
         );
         assert!(harness.state().connection_form.is_none());
         // 既定はもとの Ollama のまま。
-        assert_eq!(harness.state().settings.provider.as_deref(), Some("ollama"));
+        assert_eq!(
+            harness.state().core.settings.provider.as_deref(),
+            Some("ollama")
+        );
         // エージェントに新しい接続を選んでから、その接続を消すと既定に戻る。
         harness
             .state_mut()
             .set_agent_connection(0, Some((added.id.clone(), "gpt".to_owned())));
         harness.state_mut().remove_connection(&added.id);
         harness.run_steps(3);
-        assert_eq!(harness.state().settings.connections.len(), 2);
+        assert_eq!(harness.state().core.settings.connections.len(), 2);
         assert_eq!(harness.state().agents[0].connection, None);
         // 互換 API は、URL が http(s) で始まらなければ保存しない。
         let mut form = ConnectionForm {
@@ -73604,14 +73632,24 @@ mod tests {
         assert!(harness.state_mut().save_connection(&form).is_err());
         form.base_url = "http://localhost:1234/v1/".to_owned();
         assert!(harness.state_mut().save_connection(&form).is_ok());
-        let saved = harness.state().settings.connections.last().unwrap().clone();
+        let saved = harness
+            .state()
+            .core
+            .settings
+            .connections
+            .last()
+            .unwrap()
+            .clone();
         assert_eq!(
             (saved.name.as_str(), saved.base_url.as_str()),
             ("LM Studio", "http://localhost:1234/v1")
         );
         // 既定の接続を消すと、残った最初の接続が既定になる。
         harness.state_mut().remove_connection("ollama");
-        assert_eq!(harness.state().settings.provider.as_deref(), Some("claude"));
+        assert_eq!(
+            harness.state().core.settings.provider.as_deref(),
+            Some("claude")
+        );
     }
 
     #[test]
@@ -73642,6 +73680,7 @@ mod tests {
         assert!(harness.state_mut().save_connection(&form).is_ok());
         let claude: Vec<ConnectionProfile> = harness
             .state()
+            .core
             .settings
             .connections
             .iter()
@@ -73674,13 +73713,20 @@ mod tests {
             .get_by_label("Type in a terminal (type_in_terminal)")
             .click();
         harness.run_steps(3);
-        assert!(harness.state().settings.always_allow.contains("terminal"));
+        assert!(
+            harness
+                .state()
+                .core
+                .settings
+                .always_allow
+                .contains("terminal")
+        );
         assert_eq!(decide(harness.state()), permission::Decision::Allow);
         harness
             .get_by_label("Type in a terminal (type_in_terminal)")
             .click();
         harness.run_steps(3);
-        assert!(harness.state().settings.always_allow.is_empty());
+        assert!(harness.state().core.settings.always_allow.is_empty());
         assert_eq!(decide(harness.state()), permission::Decision::Ask);
     }
 
@@ -73695,9 +73741,9 @@ mod tests {
             .local_addr()
             .unwrap()
             .port();
-        app.settings.remote_enabled = true;
-        app.settings.remote_url = "https://mac.example.ts.net".to_owned();
-        app.settings.remote_port = port;
+        app.core.settings.remote_enabled = true;
+        app.core.settings.remote_url = "https://mac.example.ts.net".to_owned();
+        app.core.settings.remote_port = port;
         app.apply_remote();
         let auth = app.remote_auth.clone();
         let mut harness = harness(app);
@@ -73832,7 +73878,7 @@ mod tests {
         harness.get_by_label("Add site").click();
         harness.run_steps(3);
         // 書き方をそろえて保存し、内蔵ブラウザにもすぐ効く
-        assert_eq!(harness.state().settings.browser_hosts, ["myapp.test"]);
+        assert_eq!(harness.state().core.settings.browser_hosts, ["myapp.test"]);
         assert!(harness.state().browser_host_input.is_empty());
         assert!(harness.state().browsers.trusted("https://myapp.test/"));
         // 広すぎる書き方は断り、保存しない
@@ -73842,7 +73888,7 @@ mod tests {
         harness.run_steps(3);
         harness.get_by_label("Add site").click();
         harness.run_steps(3);
-        assert_eq!(harness.state().settings.browser_hosts, ["myapp.test"]);
+        assert_eq!(harness.state().core.settings.browser_hosts, ["myapp.test"]);
         assert!(
             harness
                 .state()
@@ -73855,7 +73901,7 @@ mod tests {
         harness.run_steps(1);
         harness.get_by_label("Add site").click();
         harness.run_steps(3);
-        assert_eq!(harness.state().settings.browser_hosts, ["myapp.test"]);
+        assert_eq!(harness.state().core.settings.browser_hosts, ["myapp.test"]);
         assert_eq!(
             harness.state().browser_host_error.as_deref(),
             Some("localhost is already included in the defaults")
@@ -73863,7 +73909,7 @@ mod tests {
         // 外すと、確認なしで外して取り消しのトーストを出し、戻せる
         harness.get_by_label("Remove site").click();
         harness.run_steps(3);
-        assert!(harness.state().settings.browser_hosts.is_empty());
+        assert!(harness.state().core.settings.browser_hosts.is_empty());
         assert!(!harness.state().browsers.trusted("https://myapp.test/"));
         let app = harness.state_mut();
         let undo = app.toasts.drain_pending();
@@ -73871,7 +73917,7 @@ mod tests {
         for action in undo {
             app.undo(action);
         }
-        assert_eq!(app.settings.browser_hosts, ["myapp.test"]);
+        assert_eq!(app.core.settings.browser_hosts, ["myapp.test"]);
         assert!(app.browsers.trusted("https://myapp.test/"));
     }
 
@@ -73912,7 +73958,7 @@ mod tests {
         assert_eq!(harness.state().credential_link_input, link);
         harness.get_by_label("Add").click();
         harness.run_steps(3);
-        let saved = harness.state().settings.credential_links.clone();
+        let saved = harness.state().core.settings.credential_links.clone();
         assert_eq!(saved.len(), 1);
         assert_eq!(
             (saved[0].site.as_str(), saved[0].link.as_str()),
@@ -73921,7 +73967,7 @@ mod tests {
         harness.get_by_label("example.com");
         harness.get_by_label("Remove").click();
         harness.run_steps(3);
-        assert!(harness.state().settings.credential_links.is_empty());
+        assert!(harness.state().core.settings.credential_links.is_empty());
         // 外すのは戻せる操作なので、確認は出さず取り消しのトーストを出し、取り消すと元に戻る。
         assert!(
             harness
@@ -73933,7 +73979,7 @@ mod tests {
         let undo = harness.state_mut().toasts.take_pending(|_| true);
         assert_eq!(undo.len(), 1);
         harness.state_mut().undo(undo[0].clone());
-        assert_eq!(harness.state().settings.credential_links, saved);
+        assert_eq!(harness.state().core.settings.credential_links, saved);
     }
 
     #[test]
@@ -73976,7 +74022,7 @@ mod tests {
             error: None,
         };
         app.save_connection(&form).unwrap();
-        let id = app.settings.connections.last().unwrap().id.clone();
+        let id = app.core.settings.connections.last().unwrap().id.clone();
         assert!(provider::saved_key(&id).is_some());
         let mut harness = harness(app);
         harness.run_steps(3);
@@ -74009,7 +74055,7 @@ mod tests {
         // 接続の削除: 一覧のゴミ箱で確認が開き、決定で消える。
         harness.state_mut().connection_form = None;
         harness.run_steps(10);
-        let before = harness.state().settings.connections.len();
+        let before = harness.state().core.settings.connections.len();
         let first = harness
             .get_all_by_label("Remove this connection")
             .next()
@@ -74024,11 +74070,11 @@ mod tests {
         harness.run_steps(3);
         assert!(harness.state().removing_connection.is_some());
         harness.get_by_label_contains("Remove the connection");
-        assert_eq!(harness.state().settings.connections.len(), before);
+        assert_eq!(harness.state().core.settings.connections.len(), before);
         harness.get_by_label("Remove").click();
         harness.run_steps(3);
         assert!(harness.state().removing_connection.is_none());
-        assert_eq!(harness.state().settings.connections.len(), before - 1);
+        assert_eq!(harness.state().core.settings.connections.len(), before - 1);
     }
 
     #[test]
@@ -74228,17 +74274,19 @@ mod tests {
             cli_mcp: false,
             server: Default::default(),
         };
-        app.settings.connections = vec![
+        app.core.settings.connections = vec![
             profile("work", ProviderKind::Claude, ProfileColor::Blue),
             profile("openai", ProviderKind::OpenAI, ProfileColor::Orange),
         ];
         app.settings_page = Some(SettingsPage::Connections);
         // Claude の接続が 1 つなら、点は出さない（Claude 以外の接続にも出さない）
-        assert!(app.profile_dot(&app.settings.connections[0]).is_none());
-        app.settings
-            .connections
-            .push(profile("home", ProviderKind::Claude, ProfileColor::Pink));
-        assert!(app.profile_dot(&app.settings.connections[1]).is_none());
+        assert!(app.profile_dot(&app.core.settings.connections[0]).is_none());
+        app.core.settings.connections.push(profile(
+            "home",
+            ProviderKind::Claude,
+            ProfileColor::Pink,
+        ));
+        assert!(app.profile_dot(&app.core.settings.connections[1]).is_none());
         let mut harness = harness(app);
         harness.run_steps(3);
         // 点は名前と並び、読み上げは色の名前（Claude の 2 つだけ）。一覧とステータスバーを分けて、ちょうどの数で見る:
@@ -74301,7 +74349,7 @@ mod tests {
     fn claude_code_の接続先は_cli_とログインの状態を出しキーの欄は出さない() {
         let dir = workspace();
         let mut app = empty_app(false, dir.path());
-        app.settings.connections.push(ConnectionProfile {
+        app.core.settings.connections.push(ConnectionProfile {
             id: "claude".to_owned(),
             name: "Claude Code".to_owned(),
             kind: ProviderKind::Claude,
@@ -74366,11 +74414,13 @@ mod tests {
         let key = app.agents[0].key.clone();
         let mut start = |by: By, text: &str| {
             let at = store::now_secs();
-            let message = app.scheduled.add_due(&key, text, by, at).unwrap();
+            let message = app.core.scheduled.add_due(&key, text, by, at).unwrap();
             if by == By::User {
-                app.scheduled.set_parts(&message.id, &UserText::own(text));
+                app.core
+                    .scheduled
+                    .set_parts(&message.id, &UserText::own(text));
             }
-            app.schedule_checked = 0;
+            app.core.schedule_checked = 0;
             app.schedule_tick_at(1.0, at);
             assert!(app.agents[0].busy, "予約から始まらなかった");
             let started = app.agents[0].started_with.clone();
@@ -74558,8 +74608,8 @@ mod tests {
         assert_eq!(expected.own_text().as_deref(), Some("直して"));
         let at = store::now_secs() + 600;
         app.schedule_post(false, at);
-        let post = app.scheduled.posts(None).remove(0);
-        assert_eq!(app.scheduled.post_parts(&post.id), expected);
+        let post = app.core.scheduled.posts(None).remove(0);
+        assert_eq!(app.core.scheduled.post_parts(&post.id), expected);
         assert!(app.inserted_text.is_empty());
         app.cancel_scheduled_post(0, &post);
         assert_eq!(app.split_input(&key, &app.channel_input, &[]), expected);

@@ -342,7 +342,7 @@ impl TanacodeApp {
             },
             Purpose::WelcomeFolder => {
                 if self.channels.is_empty() {
-                    self.settings.workspace = Some(path);
+                    self.core.settings.workspace = Some(path);
                     self.save_settings();
                 }
             }

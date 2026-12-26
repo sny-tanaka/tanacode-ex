@@ -54,7 +54,7 @@ impl TanacodeApp {
 
     fn overview_for_phone(&self, channel: &str, closed: bool) -> Value {
         use channel_memo::Section;
-        let cards = channel_memo::cards(&self.memo, channel, closed).unwrap_or_default();
+        let cards = channel_memo::cards(&self.core.memo, channel, closed).unwrap_or_default();
         let sections: Vec<Value> = Section::ALL
             .into_iter()
             .map(|section| {
@@ -96,18 +96,18 @@ impl TanacodeApp {
         if let MemoDeed::Add { section, title } = deed {
             let section =
                 Section::parse(section).filter(|section| *section != Section::Progress)?;
-            let result = channel_memo::add_by_user(&self.memo, channel, section, title);
+            let result = channel_memo::add_by_user(&self.core.memo, channel, section, title);
             return Some(self.saved(result));
         }
         let id = deed.card()?;
-        let card = channel_memo::cards(&self.memo, channel, true)
+        let card = channel_memo::cards(&self.core.memo, channel, true)
             .ok()?
             .into_iter()
             .find(|card| card.id == id)?;
         let open = card.closed.is_none();
         let result = match deed {
             MemoDeed::Card { .. } => {
-                let notes: Vec<Value> = channel_memo::notes(&self.memo, id)
+                let notes: Vec<Value> = channel_memo::notes(&self.core.memo, id)
                     .unwrap_or_default()
                     .iter()
                     .map(
@@ -122,11 +122,13 @@ impl TanacodeApp {
                 }));
             }
             MemoDeed::Check { on, .. } if card.section.checkable() && open => {
-                channel_memo::set_checked_by_user(&self.memo, id, *on)
+                channel_memo::set_checked_by_user(&self.core.memo, id, *on)
             }
-            MemoDeed::Remove { on, .. } => channel_memo::set_removed_by_user(&self.memo, id, *on),
+            MemoDeed::Remove { on, .. } => {
+                channel_memo::set_removed_by_user(&self.core.memo, id, *on)
+            }
             MemoDeed::Edit { title, body, .. } if card.section != Section::Progress && open => {
-                channel_memo::edit_by_user(&self.memo, id, title, body)
+                channel_memo::edit_by_user(&self.core.memo, id, title, body)
             }
             _ => return None,
         };
@@ -135,6 +137,7 @@ impl TanacodeApp {
 
     fn memo_for_phone(&self, index: usize, closed: bool) -> Value {
         let lists: Vec<Value> = self
+            .core
             .memo
             .lists(&self.agents[index].key, closed)
             .unwrap_or_default()
@@ -178,12 +181,12 @@ impl TanacodeApp {
     }
 
     fn do_memo_deed(&mut self, index: usize, deed: &MemoDeed) -> Option<Value> {
-        let lists = self.memo.lists(&self.agents[index].key, true).ok()?;
+        let lists = self.core.memo.lists(&self.agents[index].key, true).ok()?;
         if let MemoDeed::RemoveList { list, on } = deed {
             lists
                 .iter()
                 .find(|other| other.id == *list && other.kind != memo::Kind::Decisions)?;
-            let result = self.memo.set_list_deleted(*list, *on);
+            let result = self.core.memo.set_list_deleted(*list, *on);
             return Some(self.saved(result));
         }
         let id = deed.card()?;
@@ -194,7 +197,7 @@ impl TanacodeApp {
         match deed {
             MemoDeed::Card { .. } => {
                 let notes: Vec<Value> = self
-                    .memo
+                    .core.memo
                     .notes(id)
                     .unwrap_or_default()
                     .iter()
@@ -215,7 +218,7 @@ impl TanacodeApp {
                 }))
             }
             MemoDeed::Remove { on, .. } => {
-                let result = self.memo.set_card_removed(id, *on);
+                let result = self.core.memo.set_card_removed(id, *on);
                 Some(self.saved(result))
             }
             _ => None,

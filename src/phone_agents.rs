@@ -56,13 +56,13 @@ impl TanacodeApp {
             "archive": self.archive_block(index).unwrap_or_default(),
             "talk": talk,
             "definition": definition,
-            "overwrites": self.templates.iter().any(|template| template.name == definition),
+            "overwrites": self.core.templates.iter().any(|template| template.name == definition),
         })
     }
 
     /// 接続の名前とモデル（消えた接続・決めていないときは、既定の接続）。
     pub(super) fn uses_label(&self, connection: Option<&str>, model: Option<&str>) -> String {
-        match connection.and_then(|id| self.connection_profile(id)) {
+        match connection.and_then(|id| self.core.connection_profile(id)) {
             Some(profile) => [profile.name.as_str(), model.unwrap_or_default()]
                 .into_iter()
                 .filter(|part| !part.is_empty())
@@ -120,7 +120,7 @@ impl TanacodeApp {
                     json!(avatar::data_url(
                         &avatar,
                         fallback,
-                        self.avatars_dir.as_deref()
+                        self.core.avatars_dir.as_deref()
                     ))
                 });
                 json!({

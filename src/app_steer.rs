@@ -261,7 +261,8 @@ impl TanacodeApp {
         if names.is_empty() {
             return Some(Vec::new());
         }
-        let mut images = crate::post_image::load_saved(self.post_images_dir.as_deref()?, &names);
+        let mut images =
+            crate::post_image::load_saved(self.core.post_images_dir.as_deref()?, &names);
         if images.len() != names.len() {
             return None;
         }
@@ -369,7 +370,7 @@ impl TanacodeApp {
         self.save_agent(index);
         if let Some((id, _)) = typed {
             self.note_queue_end(id, phone_queue::QueueEnd::Started);
-            if let Some(dir) = &self.post_images_dir {
+            if let Some(dir) = &self.core.post_images_dir {
                 crate::post_image::remove(dir, &copies);
             }
         }

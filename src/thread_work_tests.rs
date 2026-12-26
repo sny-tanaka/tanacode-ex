@@ -119,7 +119,7 @@ fn スレッドには_そのスレッドの依頼で作業中のエージェン�
     assert!(harness.query_by_label("すぐに停止").is_none());
     // CLI の接続では、すぐに止めるボタンだとわかる文字に替わる。
     let app = harness.state_mut();
-    for profile in &mut app.settings.connections {
+    for profile in &mut app.core.settings.connections {
         profile.kind = ProviderKind::Claude;
     }
     harness.run_steps(2);

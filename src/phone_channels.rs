@@ -318,7 +318,7 @@ impl TanacodeApp {
         Some(crate::remote_contents::Workspace {
             root: self
                 .channel_workspace(&self.channels[index])
-                .or_else(|| self.post_images_dir.clone())?,
+                .or_else(|| self.core.post_images_dir.clone())?,
             added: Vec::new(),
         })
     }
@@ -871,7 +871,7 @@ impl TanacodeApp {
             .iter()
             .map(|(key, avatar, fallback)| {
                 let url = image(format!("{} {fallback}", avatar.id()), &|| {
-                    avatar::data_url(avatar, *fallback, self.avatars_dir.as_deref())
+                    avatar::data_url(avatar, *fallback, self.core.avatars_dir.as_deref())
                 });
                 (key.clone(), json!(&*url))
             })
@@ -880,7 +880,7 @@ impl TanacodeApp {
             .iter()
             .map(|stamp| {
                 let url = image(format!("stamp {:?}", stamp.look), &|| {
-                    stamp::data_url(stamp, self.stamps_dir.as_deref())
+                    stamp::data_url(stamp, self.core.stamps_dir.as_deref())
                 });
                 json!({
                     // `name` は投稿に付けるときの識別子で、画面には `label` を出す。

@@ -587,7 +587,8 @@ impl Core {
     /// 続く処理が使う `shown` と、画面への依頼の両方に使います。
     fn leave_archived(&mut self, index: usize, shown: &mut Shown) {
         let home = self.channel_index(&self.agents[index].channel);
-        let Some(channel) = self.channels.get(home.unwrap_or_default()) else {
+        let home = home.unwrap_or_default();
+        let Some(channel) = self.channels.get(home) else {
             return;
         };
         let id = channel.id.clone();
@@ -597,10 +598,12 @@ impl Core {
             channel: id.clone(),
             thread: None,
         });
-        // チャンネルを開くと、そのチャンネル直下の知らせは読んだことになる。
-        self.notices
-            .retain(|notice| notice.channel != id || notice.root.is_some());
-        self.effects.push(Effect::ChannelShown(id));
+        // 続けて届く投稿を未読の線や知らせの片付けに巻き込まないよう、今の様子で決める。
+        let unread = self.open_channel_top(home);
+        self.effects.push(Effect::ChannelShown {
+            channel: id,
+            unread,
+        });
     }
 
     /// 人の操作でエージェントをアーカイブし、「元に戻す」付きのトーストを出します（確認は出さない）。

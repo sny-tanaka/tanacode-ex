@@ -2777,9 +2777,9 @@ impl TanacodeApp {
                     self.context_window_input =
                         window.map(|size| size.to_string()).unwrap_or_default();
                 }
-                Effect::ChannelShown(id) => {
-                    if let Some(channel) = self.core.channel_index(&id) {
-                        self.select_channel(channel);
+                Effect::ChannelShown { channel, unread } => {
+                    if let Some(index) = self.core.channel_index(&channel) {
+                        self.enter_channel(index, true, unread);
                     }
                 }
                 Effect::AgentArchived {
@@ -5880,12 +5880,17 @@ impl TanacodeApp {
     /// `select_channel` の中身。`moved` は、今まで見ていた所と違うチャンネルへ移るか。一覧の出し入れ（アーカイブと
     /// 「元に戻す」）のあとは、同じ位置に違うチャンネルが来るので、位置では決めず、呼ぶ側が渡します。
     fn show_channel(&mut self, index: usize, moved: bool) {
+        let unread = self.core.open_channel_top(index);
+        self.enter_channel(index, moved, unread);
+    }
+
+    /// `show_channel` の画面側。`unread` は、移ったときの最初の未読の投稿（ID）。
+    fn enter_channel(&mut self, index: usize, moved: bool, unread: Option<String>) {
         if moved {
             self.leave_thread();
             // 開いたときの最初の未読に線を引く（既読はこのあとの描画で進む）。
             let channel = &self.core.channels[index];
-            self.top_line =
-                UnreadLine::at(&channel.id, channel.first_unread(channel::ReadPlace::Top));
+            self.top_line = UnreadLine::at(&channel.id, unread);
             // 戻ったときは、離れたときに見えていた一番上の投稿から位置を出す（離れている間に窓を縮めても、
             // 見ていた所に戻る。egui が覚えたピクセルの位置は、窓が変わると別の行になる）。「ここから未読」の線へ
             // 送るときと、一番下にいたときは、前と同じ動き。
@@ -5915,10 +5920,6 @@ impl TanacodeApp {
             self.active = master;
         }
         self.nudge_channel_folder(index);
-        let id = self.core.channels[index].id.clone();
-        self.core
-            .notices
-            .retain(|notice| notice.channel != id || notice.root.is_some());
         self.sync_drafts();
     }
 
@@ -36657,7 +36658,46 @@ mod tests {
     }
 
     #[test]
-    fn 画面側で進める出来事は_次の出来事より先に終わらせ_返事は後始末の後に送る() {
+    fn 見ていたエージェントが閉じた後に届いた投稿には_未読の線を引かず_ほかのアプリを使っていれば知らせを残す()
+     {
+        for focused in [true, false] {
+            let dir = workspace();
+            let mut app = empty_app(false, dir.path());
+            for _ in 0..2 {
+                app.invite_new_agent(0, None, None);
+            }
+            app.select_agent(1);
+            app.core.viewing.focused = focused;
+            let end = crate::provider::RemoteEnd::Archived;
+            app.core.agents[1]
+                .tx
+                .send(UiEvent::RemoteEnded(end))
+                .unwrap();
+            let request = runtime::PostRequest {
+                channel: app.core.channels[0].name.clone(),
+                thread: None,
+                quote: None,
+                text: format!("@{} できました", app.core.user_name()),
+                images: Vec::new(),
+                files: Vec::new(),
+                answer: oneshot::channel().0,
+            };
+            app.core.agents[2].tx.send(UiEvent::Post(request)).unwrap();
+            app.handle_events(1.0);
+            assert_eq!(app.view(), View::Channel(0));
+            assert!(
+                app.core.channels[0]
+                    .posts
+                    .iter()
+                    .any(|post| post.text.contains("できました"))
+            );
+            assert!(app.top_line.is_none(), "{focused}");
+            assert_eq!(app.core.notices.len(), usize::from(!focused));
+        }
+    }
+
+    #[test]
+    fn エージェントのアーカイブは_次の出来事より先に終わらせて返事をし_画面も続けて移る() {
         let dir = workspace();
         let mut app = empty_app(false, dir.path());
         app.invite_new_agent(0, None, None);

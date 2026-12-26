@@ -1155,7 +1155,10 @@ fn 見ていたエージェントが閉じたら_続く出来事は移った先�
         assert_eq!(core.notices.len(), usize::from(!viewed));
         let effects = core.take_effects();
         assert_eq!(
-            effects.contains(&Effect::ChannelShown(channel.clone())),
+            effects.contains(&Effect::ChannelShown {
+                channel: channel.clone(),
+                unread: None,
+            }),
             viewed
         );
         assert_eq!(shown.conversation, None);

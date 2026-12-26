@@ -175,8 +175,11 @@ pub(crate) enum Effect {
     ContextWindowChanged,
     /// 画面の言葉が変わったので、前の言葉で作った物を捨てる。
     LanguageChanged,
-    /// 見ていたエージェントをアーカイブしたので、チャンネル（ID）を出す。
-    ChannelShown(String),
+    /// 見ていたエージェントをアーカイブしたので、チャンネル（ID）を出す。`unread` は、移ったときの最初の未読の投稿。
+    ChannelShown {
+        channel: String,
+        unread: Option<String>,
+    },
     /// エージェントをアーカイブしたことを、「元に戻す」付きのトーストで知らせる。`position` は、チャンネルのメンバーの中の
     /// 元の位置。
     AgentArchived {

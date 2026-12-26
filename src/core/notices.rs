@@ -59,6 +59,15 @@ impl Core {
         self.push_notice(notice);
     }
 
+    /// チャンネルを開いた。そのチャンネル直下の知らせは読んだことにして外し、最初の未読の投稿（「ここから未読」の線を引く
+    /// 所）を返します。
+    pub(crate) fn open_channel_top(&mut self, index: usize) -> Option<String> {
+        let channel = &self.channels[index];
+        self.notices
+            .retain(|notice| notice.channel != channel.id || notice.root.is_some());
+        channel.first_unread(crate::channel::ReadPlace::Top)
+    }
+
     /// その場所（チャンネルか、開いているスレッド）を見ているか。ほかのアプリを使っている間は、開いていても見ていない。
     pub(crate) fn viewing_place(
         &self,

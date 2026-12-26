@@ -55,7 +55,7 @@ impl Default for ServerSettings {
     }
 }
 
-/// 接続の色（tanacode の `PROFILE_COLORS` と同じ 6 色。値は `tokens::PROFILE_*`）。
+/// 接続の色（tanacode の `PROFILE_COLORS` と同じ 6 色。値は `tokens::profile_color`）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ProfileColor {
     #[default]
@@ -104,18 +104,6 @@ impl ProfileColor {
             Self::Purple => "profile_color_purple",
             Self::Ochre => "profile_color_ochre",
             Self::Pink => "profile_color_pink",
-        }
-    }
-
-    pub(crate) fn color32(self) -> eframe::egui::Color32 {
-        use crate::tokens;
-        match self {
-            Self::Blue => tokens::PROFILE_BLUE,
-            Self::Orange => tokens::PROFILE_ORANGE,
-            Self::Green => tokens::PROFILE_GREEN,
-            Self::Purple => tokens::PROFILE_PURPLE,
-            Self::Ochre => tokens::PROFILE_OCHRE,
-            Self::Pink => tokens::PROFILE_PINK,
         }
     }
 

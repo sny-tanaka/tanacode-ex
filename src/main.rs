@@ -54,6 +54,7 @@ mod git;
 mod git_marks;
 mod handover;
 mod icons;
+mod image_dirs;
 mod image_view;
 mod import;
 mod inbox;

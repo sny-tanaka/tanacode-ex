@@ -143,8 +143,8 @@ impl Core {
         } = stored;
         let dir = data_dir.as_deref();
         Self {
-            avatars_dir: dir.map(crate::avatar::dir_in),
-            stamps_dir: dir.map(crate::stamp::dir_in),
+            avatars_dir: dir.map(crate::image_dirs::avatars),
+            stamps_dir: dir.map(crate::image_dirs::stamps),
             post_images_dir: dir.map(crate::post_image::dir_in),
             db,
             data_dir,

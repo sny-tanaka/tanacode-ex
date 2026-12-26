@@ -26275,7 +26275,7 @@ impl TanacodeApp {
     /// 接続 `profile` の色の点と、読み上げに使う色の名前（出さないときは `None`。`settings::profile_dot`）。
     fn profile_dot(&self, profile: &ConnectionProfile) -> Option<(Color32, String)> {
         crate::settings::profile_dot(profile, &self.core.settings.connections)
-            .map(|color| (color.color32(), self.profile_color_name(color)))
+            .map(|color| (tokens::profile_color(color), self.profile_color_name(color)))
     }
 
     /// 読み上げとツールチップの「色: 青」。
@@ -26458,7 +26458,13 @@ impl TanacodeApp {
                     field_label(ui, self.l.t("profile_color"));
                     let choices: Vec<_> = crate::settings::ProfileColor::ALL
                         .into_iter()
-                        .map(|color| (color, color.color32(), self.l.t(color.label_key())))
+                        .map(|color| {
+                            (
+                                color,
+                                tokens::profile_color(color),
+                                self.l.t(color.label_key()),
+                            )
+                        })
                         .collect();
                     if let Some(color) = widgets::color_choices(ui, &choices, form.color) {
                         form.color = color;
@@ -56383,7 +56389,7 @@ mod tests {
         let dir = workspace();
         let data = tempfile::tempdir().unwrap();
         let mut app = ollama_app(dir.path());
-        app.core.avatars_dir = Some(avatar::dir_in(data.path()));
+        app.core.avatars_dir = Some(crate::image_dirs::avatars(data.path()));
         app.invite_new_agent(0, None, None);
         let agent = Member::Agent(app.agents[1].key.clone());
         // 選ぶまでは ID から決まるテンプレート。
@@ -56404,7 +56410,7 @@ mod tests {
         let Avatar::Image(file) = app.avatar_of(&Member::User).0 else {
             panic!("画像になっていない");
         };
-        assert!(avatar::dir_in(data.path()).join(&file).exists());
+        assert!(crate::image_dirs::avatars(data.path()).join(&file).exists());
         assert_eq!(app.core.settings.user_icon, Some(format!("image:{file}")));
         // 既定に戻せる。
         app.set_avatar(&Member::User, None);
@@ -63942,7 +63948,7 @@ mod tests {
         let dir = workspace();
         let data = tempfile::tempdir().unwrap();
         let mut app = ollama_app(dir.path());
-        app.core.stamps_dir = Some(stamp::dir_in(data.path()));
+        app.core.stamps_dir = Some(crate::image_dirs::stamps(data.path()));
         app.invite_new_agent(0, None, None);
         app.agent_post(1, "general", None, "できました".to_owned(), Vec::new(), 0.0);
         let post = app.channels[0].posts[0].id.clone();
@@ -63959,7 +63965,7 @@ mod tests {
             .unwrap();
         app.import_stamp_image(&mut draft, &source);
         let file = draft.image.clone().expect("画像を取り込めていない");
-        assert!(stamp::dir_in(data.path()).join(&file).exists());
+        assert!(crate::image_dirs::stamps(data.path()).join(&file).exists());
         // 同梱のスタンプと重なる名前は使えない。
         draft.name = "LGTM".to_owned();
         assert!(app.add_stamp(&draft).is_err());

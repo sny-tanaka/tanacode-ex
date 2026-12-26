@@ -10,7 +10,7 @@
 use crate::{app::L10n, avatar::Textures, theme, tokens::TextRole};
 use eframe::egui::{self, Align2, CornerRadius, FontId, Rect, Ui};
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// 既読のスタンプの名前。人の投稿がエージェントの依頼に入ったとき、アプリがそのエージェントの名前で付けます。
 /// エージェントが付けた既読は、知らせず、受信箱にも並べません（`channel::Reaction::news_from`）。
@@ -201,11 +201,6 @@ pub(crate) fn from_value(value: &Value) -> Vec<Stamp> {
         });
     }
     custom
-}
-
-/// 自作のスタンプの画像を置く場所。
-pub(crate) fn dir_in(data_dir: &Path) -> PathBuf {
-    data_dir.join("stamps")
 }
 
 /// 同梱のスタンプの画像（`BUILTIN` と同じ並び。作者が用意したもので、128px の透過 PNG）。

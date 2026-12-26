@@ -72,6 +72,19 @@ pub(crate) const PROFILE_GREEN: Color32 = Color32::from_rgb(0x5f, 0xb9, 0x8a);
 pub(crate) const PROFILE_PURPLE: Color32 = Color32::from_rgb(0x90, 0x83, 0xcf);
 pub(crate) const PROFILE_OCHRE: Color32 = Color32::from_rgb(0xd3, 0xae, 0x5e);
 pub(crate) const PROFILE_PINK: Color32 = Color32::from_rgb(0xd9, 0x8a, 0x82);
+
+/// 接続の色の値。
+pub(crate) fn profile_color(color: crate::settings::ProfileColor) -> Color32 {
+    use crate::settings::ProfileColor;
+    match color {
+        ProfileColor::Blue => PROFILE_BLUE,
+        ProfileColor::Orange => PROFILE_ORANGE,
+        ProfileColor::Green => PROFILE_GREEN,
+        ProfileColor::Purple => PROFILE_PURPLE,
+        ProfileColor::Ochre => PROFILE_OCHRE,
+        ProfileColor::Pink => PROFILE_PINK,
+    }
+}
 /// 接続の色の点の直径（一覧・選択・ステータスバー。tanacode の .profile-dot と同じ 8）。
 pub(crate) const PROFILE_DOT: f32 = 8.0;
 /// 接続の編集で色を選ぶ丸の直径（tanacode の ColorPicker と同じ 14）と、丸の間。

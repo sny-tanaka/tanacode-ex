@@ -4,7 +4,8 @@
 //!
 //! - 書けるのは時刻、数値、決まった種類の名前だけです（[`Entry`]）。投稿、名前、ID、パス、エラーの文を渡せる関数は
 //!   作りません。
-//! - 画面と API サーバーは、短い鍵の中で数えるだけです。ファイルへは専用のスレッドが書き、失敗しても何もしません。
+//! - 画面と API サーバーは、短いロックの中で数えるだけです。ファイルへは専用のスレッドが書き、
+//!   失敗しても何もしません。
 //! - 「止まった」は、API サーバーが画面を起こしてから [`STALLED`] たっても `advance` が始まらないことです。何も
 //!   起きなければ長く描かないのが正常なので、フレームの間隔では判定しません。
 
@@ -304,8 +305,10 @@ impl Stall {
 
     /// `wait` に `took` かかった。
     pub(crate) fn record(&self, wait: Wait, took: Duration) {
+        // 接続の確認もロックの中で行う（切断時にまとめたあとへ、前の接続の分を残さない）。
+        let mut state = self.lock();
         if self.connected() {
-            self.lock().count(wait, took, Instant::now());
+            state.count(wait, took, Instant::now());
         }
     }
 
@@ -328,10 +331,10 @@ impl Stall {
 
     /// 依頼を控え、タイマーを新しく始める必要があれば真を返します。
     fn ask(&self, now: Instant) -> bool {
+        let mut state = self.lock();
         if !self.connected() {
             return false;
         }
-        let mut state = self.lock();
         state.asked.get_or_insert(now);
         !std::mem::replace(&mut state.watching, true)
     }
@@ -385,12 +388,13 @@ impl Stall {
         }
     }
 
-    /// 接続が 1 つ終わった。残りが無ければ、待っている依頼の計測をやめます。
+    /// 接続が 1 つ終わった。残りが無ければ、待っている依頼の計測をやめ、ここまでの件数を書きます。
     pub(crate) fn disconnected(&self) {
         let mut state = self.lock();
         if !self.connected() {
             state.asked = None;
             state.end_stall(Instant::now(), false);
+            state.summarize();
         }
     }
 
@@ -555,13 +559,31 @@ mod tests {
         stall.clients.store(1, Ordering::Relaxed);
         assert!(stall.ask(start));
         stall.look(start + STALLED);
+        stall.record(Wait::Command, Duration::ZERO);
+        // ほかのスマホが残っている間は、区切らない。
         stall.disconnected();
         assert!(stall.lock().stall.is_some());
+        assert!(stall.lock().since.is_some());
         stall.clients.store(0, Ordering::Relaxed);
         stall.disconnected();
         assert!(stall.lock().asked.is_none());
+        assert!(stall.lock().since.is_none());
+        // 次の接続の分は、別の行になる。
+        stall.clients.store(1, Ordering::Relaxed);
+        stall.record(Wait::Show, Duration::ZERO);
         let all = lines(&stall, &path);
         assert_eq!(of_kind(&all, "stall_end")[0]["resumed"], false);
+        let counts: Vec<&Value> = of_kind(&all, "summary")
+            .into_iter()
+            .map(|line| &line["counts"])
+            .collect();
+        assert_eq!(
+            counts,
+            [
+                &json!({ "command": [1, 0, 0, 0, 0, 0, 0] }),
+                &json!({ "show": [1, 0, 0, 0, 0, 0, 0] })
+            ]
+        );
     }
 
     #[test]

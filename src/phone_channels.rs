@@ -136,7 +136,7 @@ impl TanacodeApp {
                     &|key: &str| self.agent_live(key),
                     self.agent_awaits(),
                 );
-                self.send_inbox_bodies(collected.wanted);
+                self.core.send_inbox_bodies(collected.wanted);
                 self.phone.inbox = collected.items;
                 self.phone.inbox_authors = self
                     .phone
@@ -206,7 +206,8 @@ impl TanacodeApp {
                 .map(|channel| channel.id.clone())
                 .collect();
             let archived: Vec<(String, String)> = if wanted.archived {
-                self.closed_archived_channels()
+                self.core
+                    .closed_archived_channels()
                     .into_iter()
                     .map(|(_, id, name)| (id, name))
                     .collect()

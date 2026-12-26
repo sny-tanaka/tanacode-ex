@@ -286,7 +286,7 @@ pub(crate) struct Channel {
 ///
 /// ID で引いた投稿は覚え（無かったことも覚える）、同じ投稿は 2 度読みません。毎フレームの道（後で見るの一覧など）
 /// から引いても、DB を読むのは初めての 1 度だけです。窓より前の投稿を直したら `forget` で忘れます（直すのは
-/// `Core::change_post` だけ）。件数の多い読み（窓を広げる）は裏の糸で行います。
+/// `Core::change_post` だけ）。件数の多い読み（範囲を広げる）は別のスレッドで行います。
 #[derive(Clone, Default)]
 pub(crate) struct PostArchive(Option<std::sync::Arc<std::sync::Mutex<ArchiveInner>>>);
 

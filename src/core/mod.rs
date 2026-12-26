@@ -2,25 +2,32 @@
 //!
 //! - ここでは egui と eframe を使いません。画面に出す物は [`Effect`] で頼みます。
 //! - `TanacodeApp` が 1 つだけ持ち、同じ状態を画面側には置きません。
-//! - 移したのは設定、データベース、予約のデータ（段階 1）と、チャンネルと投稿（段階 2 の途中）です。エージェントと、
+//! - 移したのは設定、データベース、予約のデータ（段階 1）と、チャンネルと投稿（段階 2）です。エージェントと、
 //!   開いている場所はまだ画面側にあるので、必要な値は引数で受け取ります。
 
+mod archive;
 mod clock;
 mod posts;
 mod schedule;
 mod settings;
 mod viewing;
+mod window;
 
+#[cfg(test)]
+pub(crate) use archive::gate_allows_delete;
+pub(crate) use archive::{AgentFacts, PruneDue, PruneWait, WorktreesDone};
 pub(crate) use clock::{Clock, SYNC_TICK};
 pub(crate) use posts::{AddedPost, PostChangeError, PostImages, PrefixEdit};
 pub(crate) use schedule::ScheduleChange;
 pub(crate) use viewing::{ViewedPlace, Viewing};
+pub(crate) use window::{KeptPosts, WantError, Widening, head_hidden};
 
 use crate::{
+    archive_retention,
     channel::{Channel, PostArchive},
     db::{self, Db},
     memo::MemoStore,
-    post_window::Worker,
+    post_window::{HeadJob, Worker},
     runtime::PostsRead,
     saved::Saved,
     scheduled::{Message, Origin, Scheduled, ScheduledPost},
@@ -30,9 +37,15 @@ use crate::{
     thread_name::ThreadNames,
     workflow::WorkflowStore,
 };
+use archive::{ArchiveDeleted, DeleteJob, PreviewCache, PruneGate};
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver, Sender},
+    },
+    time::Instant,
 };
 
 /// Mac の画面とスマホのどちらからでも頼める操作。
@@ -160,6 +173,48 @@ pub(crate) struct Core {
     pub window: Worker,
     /// 範囲より前の投稿を読む依頼を待っている間の、範囲より前の変更（答えを受け取るときに差し替える）。
     pub prefix_edits: Vec<PrefixEdit>,
+    /// 範囲に入れたい投稿（チャンネルの ID と全体の位置）。移動する先と、開くスレッドの根。範囲が届いたら外す。
+    pub window_wants: Vec<(String, usize)>,
+    /// 範囲を広げる待ちの世代（見ていないチャンネルの待ちを外すたびに進む。外した待ちの答えを見分けて捨てる）。
+    pub window_generation: u64,
+    /// 範囲の先頭の 1 つ前の投稿を読み直せなかったときの、読み直してよくなる時刻（投稿を読む接続の待ちとは別）。
+    pub head_retry_at: Option<Instant>,
+    /// 範囲の先頭の 1 つ前の投稿を読み直した依頼のうち、答えがまだチャンネル直下に出ない形だった物（同じ依頼を続けない）。
+    pub head_settled: Option<HeadJob>,
+    /// 範囲を縮めたいチャンネル（起動・アーカイブから戻したとき。全部を持ったまま、別のスレッドで要約を作ってから縮める）。
+    pub shrink_wanted: HashSet<String>,
+    /// 読み足して範囲が広がったチャンネル（遠い所を捨てるのを、まだ見ていない）。
+    pub widened: HashSet<String>,
+    /// 遠い所を捨てられるか見たいチャンネル（一番下に戻った・見なくなった・読み足してから `TRIM_AFTER` が経った）。
+    pub trim_wanted: HashSet<String>,
+    /// 読み足したチャンネルを、時間が経ったので捨てられるか見る時刻（この時刻まで、毎フレーム残りの時間で描き直しを
+    /// 頼む。`collect_trims`）。
+    pub trim_due: Option<Instant>,
+    /// 遠い所を捨てる要約を作れなかった・依頼できなかったチャンネルの、依頼し直してよい時刻（`TRIM_RETRY` 後。見ている・
+    /// 見ていないによらず、この時刻より前は依頼しない。読めないまま、描くたびに DB を読み直さないように）。
+    pub trim_retry: HashMap<String, Instant>,
+    /// 受信箱の本文を別のスレッドで読めなかった（続けて読めない間は、知らせを出し直さない）。
+    pub inbox_read_failed: bool,
+    /// アーカイブしたチャンネルの数（`archived_channel_count`）。`None` なら次に描くときに数え直す。
+    pub archived_channel_count: Option<usize>,
+    /// 古いアーカイブを次に片付ける時刻（画面の時計）。まだ決めていなければ `None`（最初の処理で決める）。
+    pub archive_prune_at: Option<f64>,
+    /// 古いアーカイブを消す前に、メンバーの worktree を片付けているチャンネル（ID → 待っている片付け）。
+    pub pruning: HashMap<(archive_retention::Kind, String), PruneWait>,
+    /// 今の片付けで消した数と、残した数（待っている片付けが無くなったら知らせる）。
+    pub prune_round: archive_retention::Round,
+    /// 最後に知らせた片付けの数（知らせた文ではなく数で確かめられるよう残す）。
+    pub last_prune_report: Option<archive_retention::Round>,
+    /// 設定の画面に出す、消すものの見通しと、数えた時刻（画面の時計）。`None` なら次に描くときに数え直す。
+    pub prune_preview: PreviewCache,
+    /// 消すスレッドが、自分の番で判定し直すのに使う今の設定と様子（消している間ずっと渡し直す）。
+    pub prune_gate: Arc<Mutex<Option<PruneGate>>>,
+    /// 消すスレッドへの送信側（1 本だけ。初めて消すときに起動する）。
+    pub delete_jobs: Option<Sender<DeleteJob>>,
+    /// 別のスレッドで消している最中のチャンネルとエージェント（ID）。
+    pub deleting: HashSet<(archive_retention::Kind, String)>,
+    /// 消した結果を受け取るチャネル。
+    pub archive_deletes: (Sender<ArchiveDeleted>, Receiver<ArchiveDeleted>),
     /// 画面がウィンドウと投稿の一覧について伝えた、見ている状態。
     pub viewing: Viewing,
     /// 画面が動いていない間も進む時計。
@@ -194,6 +249,13 @@ impl Core {
         let saved_posts = channels
             .iter()
             .map(|channel| (channel.id.clone(), channel.posts.rev()))
+            .collect();
+        // 起動時は全部を持ち、最初のフレームから全部で数えた数を出す。範囲は、別のスレッドで要約を作ってから縮める
+        // （`request_builds`）。保存しないときは縮めない（投稿を読む接続が無い）。
+        let shrink_wanted = channels
+            .iter()
+            .filter(|_| db.is_some() && data_dir.is_some())
+            .map(|channel| channel.id.clone())
             .collect();
         Self {
             avatars_dir: dir.map(crate::image_dirs::avatars),
@@ -232,6 +294,26 @@ impl Core {
             deleted_far: HashSet::new(),
             window,
             prefix_edits: Vec::new(),
+            window_wants: Vec::new(),
+            window_generation: 0,
+            head_retry_at: None,
+            head_settled: None,
+            shrink_wanted,
+            widened: HashSet::new(),
+            trim_wanted: HashSet::new(),
+            trim_due: None,
+            trim_retry: HashMap::new(),
+            inbox_read_failed: false,
+            archived_channel_count: None,
+            archive_prune_at: None,
+            pruning: HashMap::new(),
+            prune_round: Default::default(),
+            last_prune_report: None,
+            prune_preview: PreviewCache::default(),
+            prune_gate: Arc::default(),
+            delete_jobs: None,
+            deleting: HashSet::new(),
+            archive_deletes: mpsc::channel(),
             viewing: Viewing::default(),
             clock: Clock::default(),
             effects: Vec::new(),

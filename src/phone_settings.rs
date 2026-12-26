@@ -201,7 +201,7 @@ impl TanacodeApp {
 
     /// 古いアーカイブの削除の区切り。
     fn retention_for_phone(&mut self, now: f64) -> Value {
-        let preview = self.prune_preview(now);
+        let preview = self.core.archive_preview(now);
         let options = Retention::ALL
             .iter()
             .map(|&retention| {

@@ -4,17 +4,16 @@
 //! 画面は Runtime の出来事（`UiEvent`）を受けて描くだけで、会話の進行やツールの実行は持ちません。
 
 use crate::core::{
-    Agent, AgentFacts, ArchivedAgent, BODY_PREVIEW_CHARS, CardPost, CardReply, ChatItem,
-    CleanupOutcome, Command, Core, Effect, Failure, Followers, Handed, InUseCheck, Invited,
-    KeptPosts, LOADED_AT, MAX_TITLE_CHARS, MasterSwapBlock, MentionNotice, NOTICE_TEXT_CHARS,
-    NewPost, NoticeTarget, OpenConversations, PendingElicitation, PendingPermission,
-    PendingQuestion, PostChangeError, PostImages, PrepareEvent, Preparing, PruneDue, PruneWait,
-    QueueEnd, RestoreRefusal, SYNC_TICK, ScheduleChange, SecretCard, Shown, Stored, ToolRow,
-    ToolState, TurnKind, ViewedPlace, WaitingSkill, WantError, Widening, WorkflowView,
-    WorktreesDone, body_preview, chat_item, cleanup_text, close_past_plans, elicitation_id, entry,
-    find_persona, first_line, head_hidden, inline_images, later_failure, local_parts,
-    master_note_text, one_line, permission_plain, permission_summary, permission_title_key,
-    post_clock, prepared_text, remote_card_id, settings_workspace, short_tokens, this_run,
+    Agent, ArchivedAgent, BODY_PREVIEW_CHARS, CardPost, CardReply, ChatItem, CleanupOutcome,
+    Command, Core, Effect, Failure, Followers, Handed, Invited, KeptPosts, LOADED_AT,
+    MAX_TITLE_CHARS, MasterSwapBlock, MentionNotice, NOTICE_TEXT_CHARS, NewPost, NoticeTarget,
+    OpenConversations, PendingElicitation, PendingPermission, PendingQuestion, PostChangeError,
+    PostImages, QueueEnd, RestoreRefusal, SYNC_TICK, ScheduleChange, SecretCard, Shown, Stored,
+    ToolRow, ToolState, TurnKind, ViewedPlace, WaitingSkill, WantError, Widening, WorkflowView,
+    body_preview, chat_item, close_past_plans, elicitation_id, entry, find_persona, first_line,
+    head_hidden, inline_images, later_failure, local_parts, master_note_text, one_line,
+    permission_plain, permission_summary, permission_title_key, post_clock, remote_card_id,
+    settings_workspace, short_tokens, this_run,
 };
 // テストが、コアの処理を直接確かめるのに使う。
 use crate::judge::{InsertedText, Task, TextPart, UserText};
@@ -3482,6 +3481,12 @@ impl TanacodeApp {
                 Effect::Failure(Failure { key, detail }) => self.notify_failure(key, detail),
                 Effect::Error(text) => self.notify_error(text),
                 Effect::Warning(text) => self.notify_warning(text),
+                Effect::Success(text) => self.notify_ok(text),
+                Effect::Info(text) => self.toasts.info(text),
+                Effect::ChannelDeleted(id) => self.forget_channel_drafts(&id),
+                Effect::ArchivesChanged => self.post_search.forget_archived(),
+                Effect::ArchiveListChanged => self.reread_archive_list(),
+                Effect::FileLinksChanged => self.post_files.get_mut().refresh(),
                 Effect::OsNotice {
                     subtitle,
                     body,
@@ -3496,6 +3501,46 @@ impl TanacodeApp {
                 }
             }
         }
+    }
+
+    /// 削除したチャンネルと、その中のスレッドの下書き（文・画像・チップ）を消します。
+    fn forget_channel_drafts(&mut self, id: &str) {
+        for key in self.drafts.forget_channel(id) {
+            self.clear_attachments(&key);
+        }
+        self.save_drafts();
+    }
+
+    /// 開いているアーカイブの一覧を読み直します（消した行と、片付けた行のボタンを外す）。
+    fn reread_archive_list(&mut self) {
+        if let Some((kind, _)) = self.archive_window.take() {
+            let list = self.archived(&kind);
+            self.archive_window = Some((kind, list));
+        }
+    }
+
+    fn cleanup_worktree(&mut self, key: &str) -> bool {
+        self.on_core(|core| core.cleanup_worktree(key, None))
+    }
+
+    fn worktree_cleanup_done(&mut self, key: &str, outcome: CleanupOutcome) {
+        self.on_core(|core| core.worktree_cleanup_done(key, outcome));
+    }
+
+    fn finish_worktree_prepares(&mut self) {
+        self.on_core(Core::finish_worktree_prepares);
+    }
+
+    fn finish_worktree_cleanups(&mut self) {
+        self.on_core(Core::finish_worktree_cleanups);
+    }
+
+    fn prune_archives_when_due(&mut self, now: f64) {
+        self.on_core(|core| core.prune_archives_when_due(now));
+    }
+
+    fn finish_archive_deletes(&mut self) {
+        self.on_core(Core::finish_archive_deletes);
     }
 
     /// コアの処理を行い、画面に頼んだことを続けて行います。
@@ -3569,7 +3614,7 @@ impl TanacodeApp {
             UndoAction::ArchivedAgent { key, position } => {
                 // worktree を片付けている間は戻さない（`restore_agent` が知らせる）。
                 if self.core.cleaning_worktrees.contains(&key) {
-                    self.notify_warning(self.cleaning_restore_text(&key));
+                    self.notify_warning(self.core.cleaning_restore_text(&key));
                     return;
                 }
                 // 古いアーカイブとして消している最中は、待つよう知らせる（知らせは 1 つだけ）。
@@ -4628,20 +4673,6 @@ impl TanacodeApp {
         }
     }
 
-    /// 作業フォルダ `workspace` を、エージェント `except` のほかに、アーカイブしていないエージェントが使っているか。
-    /// 自分のフォルダが無いエージェント（前の版でフォルダなしで作った物）は、次の依頼でチャンネルの作業フォルダを
-    /// 受け継ぐので、そのフォルダを使う物として数えます。
-    fn workspace_shared(&self, workspace: &Path, except: Option<usize>) -> bool {
-        self.core.agents.iter().enumerate().any(|(index, agent)| {
-            Some(index) != except
-                && !agent.archived
-                && match &agent.workspace {
-                    Some(folder) => folder == workspace,
-                    None => self.core.agent_channel_folder(index).as_deref() == Some(workspace),
-                }
-        })
-    }
-
     /// エージェント `index` の作業フォルダの言語サーバーを、裏で止めます（アーカイブしたとき。同じ作業フォルダを
     /// 使うほかのエージェントがいれば止めない）。
     fn release_language_servers(&self, index: usize) {
@@ -4654,7 +4685,7 @@ impl TanacodeApp {
     /// 作業フォルダ `workspace` の言語サーバーを、エージェント `except` のほかに使う人がいなければ裏で止めます
     /// （アーカイブしたとき・作業フォルダを付け替えて前のフォルダを手放したとき）。
     fn release_workspace_servers(&self, workspace: &Path, except: Option<usize>) {
-        if self.workspace_shared(workspace, except) {
+        if self.core.workspace_shared(workspace, except) {
             return;
         }
         let workspace = workspace.to_path_buf();
@@ -4717,7 +4748,7 @@ impl TanacodeApp {
                 }
             };
             // worktree はアーカイブでは消さない（戻せる操作にしておく）。片付けられる場所を 1 行で知らせる。
-            let text = if self.archived_worktree(&key).is_some() {
+            let text = if self.core.archived_worktree(&key).is_some() {
                 format!("{text}\n{}", self.core.l.t("archived_worktree_kept"))
             } else {
                 text
@@ -4784,7 +4815,7 @@ impl TanacodeApp {
         };
         let worktrees = agents
             .iter()
-            .filter(|(_, key, _)| self.archived_worktree(key).is_some())
+            .filter(|(_, key, _)| self.core.archived_worktree(key).is_some())
             .map(|(_, key, _)| key.clone())
             .collect();
         Archived {
@@ -4803,89 +4834,12 @@ impl TanacodeApp {
             .count()
     }
 
-    /// アーカイブしたエージェント（キー）の、片付けられる worktree。専用の worktree（ブランチがある）で、フォルダが
-    /// まだあるときだけ。読み込んでいないエージェントは保存したものから読む。
-    fn archived_worktree(&self, key: &str) -> Option<PathBuf> {
-        let (workspace, branch) = match self.core.agent_index(key) {
-            Some(index) => (
-                self.core.agents[index].workspace.clone(),
-                self.core.agents[index].branch.clone(),
-            ),
-            None => {
-                let stored = self.core.db.as_ref()?.agent(key).ok().flatten()?;
-                (stored.workspace, stored.branch)
-            }
-        };
-        branch?;
-        workspace.filter(|path| worktree::removable(path))
-    }
-
-    /// アーカイブしたエージェントの worktree の片付けを、裏で始めます（確認は出さない: 失われる作業は控えに残し、
-    /// 手元にしか無いコミットのあるブランチは残し、submodule の中に失われる物があれば断るので、何も失わない）。
-    /// 画面を止めないよう待たず、終わったら `finish_worktree_cleanups` が受け取る。
-    /// 片付けを始めたら真を返します（片付ける物が無い・用意している・もう片付けているときは偽）。
-    /// `in_use` があれば（古いアーカイブを消す前の片付け）、worktree を消す直前に、ほかのものが使っていないかを
-    /// 確かめ直し、使っていれば片付けずに残します（`CleanupOutcome::InUse`）。
-    fn cleanup_worktree(&mut self, key: &str, in_use: Option<InUseCheck>) -> bool {
-        let Some(path) = self.archived_worktree(key) else {
-            return false;
-        };
-        // node_modules を用意している間は片付けない（作っている最中のフォルダを消さない）。終わってから片付けられる。
-        if self.core.preparing_worktrees.contains(key) {
-            self.notify_warning(self.core.l.t("worktree_cleanup_preparing"));
-            return false;
-        }
-        if !self.core.cleaning_worktrees.insert(key.to_owned()) {
-            return false;
-        }
-        let tx = self.core.worktree_cleanups.0.clone();
-        let ctx = self.ctx.clone();
-        let key = key.to_owned();
-        // 消す worktree で動いている言語サーバーは、消す前に止める（同じフォルダを使うエージェントがいれば残す）。
-        let servers = (!self.workspace_shared(&path, None))
-            .then(|| self.core.lsp.clone())
-            .filter(|manager| manager.serves(&path));
-        self.core.rt.spawn(async move {
-            if let Some(check) = in_use {
-                let path = path.clone();
-                // データベースを読むのは、実行器を塞がないよう別の糸で。開けない・読めないときは使っている側に倒す。
-                let used = tokio::task::spawn_blocking(move || {
-                    Db::open(&check.db_path).map_or(true, |db| {
-                        db.workspace_in_use(&path, &check.deleting, check.channel.as_deref())
-                    })
-                })
-                .await
-                .unwrap_or(true);
-                if used {
-                    let _ = tx.send((key, CleanupOutcome::InUse));
-                    ctx.request_repaint();
-                    return;
-                }
-            }
-            if let Some(manager) = servers {
-                manager.shutdown_workspace(&path).await;
-            }
-            let result = worktree::remove(&path).await;
-            let _ = tx.send((key, CleanupOutcome::Ran(result)));
-            ctx.request_repaint();
-        });
-        true
-    }
-
-    /// 裏で片付けた worktree の結果を受け取ります。片付けたら、エージェントの作業フォルダとブランチを外し
-    /// （戻すときは、作業するフォルダを選び直す）、何を残したかをトーストで知らせる。断ったときは、わけを知らせる。
-    fn finish_worktree_cleanups(&mut self) {
-        while let Ok((key, result)) = self.core.worktree_cleanups.1.try_recv() {
-            self.worktree_cleanup_done(&key, result);
-        }
-    }
-
     /// アプリを閉じる前に、裏で片付けている worktree を待ちます（上限 `CLEANUP_EXIT_WAIT`）。途中で終わると、半端に消えた
     /// フォルダが残り、エージェントの作業フォルダとブランチも外れないため。片付けた結果は保存する。
     /// 古いアーカイブとして裏で消している最中のチャンネルも待ちます（片付けが終わって消し始めたものも含む）。
     fn wait_worktree_cleanups(&mut self) {
         let deadline = std::time::Instant::now() + CLEANUP_EXIT_WAIT;
-        while self.background_cleaning() && std::time::Instant::now() < deadline {
+        while self.core.background_cleaning() && std::time::Instant::now() < deadline {
             match self
                 .core
                 .worktree_cleanups
@@ -4900,11 +4854,6 @@ impl TanacodeApp {
         }
     }
 
-    /// 裏で worktree を片付けているか、古いアーカイブのチャンネルを消している最中か（閉じるときに待つ）。
-    fn background_cleaning(&self) -> bool {
-        !self.core.cleaning_worktrees.is_empty() || !self.core.deleting.is_empty()
-    }
-
     /// 閉じる要求で片付けを待っている間に、片付けが終わるか締め切りが来たら、もう一度閉じに行きます。
     fn close_after_cleanup(&mut self, ctx: &egui::Context, now: f64) {
         let Some(deadline) = self.quit_after_cleanup else {
@@ -4915,7 +4864,7 @@ impl TanacodeApp {
         }
         // 閉じるのを待っている間も、裏で消したチャンネルの結果を受け取る（受け取らないと待ちが終わらない）。
         self.finish_archive_deletes();
-        if !self.background_cleaning() || now >= deadline {
+        if !self.core.background_cleaning() || now >= deadline {
             self.quit_after_cleanup_sent = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else {
@@ -4923,355 +4872,12 @@ impl TanacodeApp {
         }
     }
 
-    /// 片付けの結果を 1 つ反映します。
-    fn worktree_cleanup_done(&mut self, key: &str, outcome: CleanupOutcome) {
-        self.core.cleaning_worktrees.remove(key);
-        self.core.cleanup_failures.remove(key);
-        let result = match outcome {
-            CleanupOutcome::Ran(result) => result,
-            CleanupOutcome::InUse => {
-                // 片付けずに残した。消す待ちは「片付いた」として決め直す（決め直しでは、使われている worktree は
-                // 片付けるものに入らないので、そのまま消せる）。
-                self.prune_worktree_done(key, true);
-                return;
-            }
-        };
-        let cleaned = result.is_ok();
-        match result {
-            Ok(removal) => self.worktree_cleaned(key, &removal),
-            Err(worktree::RemoveError::Locked(reason)) => {
-                let reason = if reason.is_empty() {
-                    self.core.l.t("worktree_cleanup_locked")
-                } else {
-                    self.core
-                        .l
-                        .t("worktree_cleanup_locked_reason")
-                        .replace("{reason}", &reason)
-                };
-                self.core
-                    .cleanup_failures
-                    .insert(key.to_owned(), reason.clone());
-                self.notify_warning(reason);
-            }
-            Err(worktree::RemoveError::SubmoduleChanges(paths)) => {
-                let reason = self
-                    .core
-                    .l
-                    .t("worktree_cleanup_submodules")
-                    .replace("{paths}", &paths.join(", "));
-                self.core
-                    .cleanup_failures
-                    .insert(key.to_owned(), reason.clone());
-                self.notify_warning(reason);
-            }
-            Err(error @ worktree::RemoveError::Failed(_)) => {
-                let reason = self.core.l.t("worktree_cleanup_failed");
-                self.core.cleanup_failures.insert(key.to_owned(), reason);
-                self.notify_failure("worktree_cleanup_failed", error);
-            }
-        }
-        // 古いアーカイブを消す前の片付けなら、そのチャンネルの待ちを減らす（すべて片付いたら消す）。
-        self.prune_worktree_done(key, cleaned);
-        // 開いているアーカイブの一覧を読み直す（片付けた行のボタンを消す）。
-        if let Some((kind, _)) = self.archive_window.take() {
-            let list = self.archived(&kind);
-            self.archive_window = Some((kind, list));
-        }
-    }
-
-    /// 古いアーカイブを片付ける頃なら片付けます（起動して `FIRST_DELAY_SECS` のあと、そのあとは `INTERVAL_SECS` ごと）。
-    fn prune_archives_when_due(&mut self, now: f64) {
-        match self.core.prune_due(now) {
-            PruneDue::No => {}
-            // 前に消し始めて途中で止まったものは、最初の片付けを待たずにすぐ消し切る。
-            PruneDue::Resume => self.resume_started_deletions(),
-            PruneDue::Prune => self.prune_archives(store::now_secs()),
-        }
-    }
-
-    /// 古いアーカイブを消すかを決める材料のうち、画面側が持っている物。片付けや削除を始めると変わるので、判定のたびに
-    /// 作り直します（使い回さない）。
-    fn agent_facts(&self) -> AgentFacts {
-        AgentFacts {
-            loaded: self
-                .core
-                .agents
-                .iter()
-                .map(|agent| (agent.key.clone(), agent.busy || agent.waits_for_human()))
-                .collect(),
-            preparing: self
-                .core
-                .preparing_worktrees
-                .union(&self.core.cleaning_worktrees)
-                .cloned()
-                .collect(),
-        }
-    }
-
-    /// 設定の画面に出す、消すものの見通し（`Core::refresh_preview`）。
-    fn prune_preview(&mut self, now: f64) -> crate::archive_retention::Preview {
-        if self.core.preview_is_old(now) {
-            let agents = self.agent_facts();
-            self.core.refresh_preview(now, agents);
-        }
-        self.core.prune_preview.shown.clone()
-    }
-
-    /// 設定の日数より前に最後に動いた、アーカイブしたチャンネルを丸ごと消します（`now` は今の時刻・秒）。
-    /// メンバーに worktree が残っていれば先に片付け（`cleanup_worktree`。何も失わない）、すべて片付いたら消す。
-    /// 作業中・確認待ち・予約のあるもの・画面に読み込んだままのものは消さない。消した数と残した数はトーストで知らせる。
-    fn prune_archives(&mut self, now: u64) {
-        use crate::archive_retention::Decision;
-        if self.core.archive_retention().days().is_none() {
-            return;
-        }
-        for candidate in self.core.prune_candidates(self.agent_facts()) {
-            let target = (candidate.kind, candidate.id.clone());
-            match self.core.prune_decision(&candidate, now) {
-                // 消す頃だが残すものは、設定の画面にわけごとの数を出す（6 時間ごとに知らせ直さない）。
-                Decision::Keep | Decision::Hold(_) => {}
-                Decision::Delete => self.start_delete(candidate.kind, &candidate.id, now),
-                Decision::CleanupThenDelete(worktrees) => {
-                    // 片付けは裏で始まるので、その間にほかのものがこの worktree を使い始めるかもしれない。
-                    // worktree を消す直前に確かめ直し、使われていれば片付けずに残す（候補を作るときと同じ扱い）。
-                    let deleting: Vec<String> = candidate
-                        .members
-                        .iter()
-                        .map(|member| member.key.clone())
-                        .collect();
-                    let channel = (candidate.kind == crate::archive_retention::Kind::Channel)
-                        .then(|| candidate.id.clone());
-                    let db_path = self.core.db.as_ref().and_then(|db| db.file_path());
-                    let mut wait = PruneWait {
-                        now,
-                        ..PruneWait::default()
-                    };
-                    for (key, _) in worktrees {
-                        let check = db_path.clone().map(|db_path| InUseCheck {
-                            db_path,
-                            deleting: deleting.clone(),
-                            channel: channel.clone(),
-                        });
-                        if self.cleanup_worktree(&key, check) {
-                            wait.pending.insert(key);
-                        } else {
-                            wait.failed = true;
-                        }
-                    }
-                    self.core.wait_for_worktrees(target, wait);
-                }
-            }
-        }
-        self.report_prune_round();
-    }
-
-    /// 古いアーカイブを消す前の worktree の片付けが 1 つ終わったら、そのチャンネルの待ちを減らします。
-    /// すべて終わって、どれも片付いていれば、その時の設定と様子で決め直し（待つ間に設定を変えた・戻してアーカイブし直した
-    /// なら消さない）、消すと決まったときだけ消します。片付かないものがあれば消さずに残します（次の回にまた試す）。
-    fn prune_worktree_done(&mut self, key: &str, cleaned: bool) {
-        match self.core.worktree_done(key, cleaned) {
-            WorktreesDone::Waiting => return,
-            WorktreesDone::Failed => {}
-            WorktreesDone::Cleaned { kind, id, now } => {
-                let agents = self.agent_facts();
-                if self.core.still_deletes(kind, &id, now, agents) {
-                    self.start_delete(kind, &id, now);
-                }
-            }
-        }
-        self.report_prune_round();
-    }
-
-    /// アーカイブしたチャンネル（丸ごと）かエージェント（名前と顔は名簿に残す）を消すのを、裏の糸で始めます
-    /// （会話の行の CASCADE とファイルの削除で画面を止めない）。データベースのファイルが無い（メモリの上の）ときは、
-    /// その場で消します。結果は `archive_deleted` が受け取る。
-    /// `now` は消すと決めたときの時刻（秒）で、糸が自分の番で決め直すときにも使う。
-    fn start_delete(&mut self, kind: crate::archive_retention::Kind, id: &str, now: u64) {
-        self.queue_delete(kind, id, now, false);
-    }
-
-    /// 前に消し始めて途中で止まったもの（消し始めの印があるもの）を、最初の片付けを待たずに続けて消し切ります
-    /// （起動して最初に描くとき）。もう戻せないので、設定や様子で決め直しません。
-    fn resume_started_deletions(&mut self) {
-        for (kind, id) in self.core.started_deletions() {
-            if !self.core.deleting.contains(&(kind, id.clone())) {
-                self.queue_delete(kind, &id, store::now_secs(), true);
-            }
-        }
-        self.report_prune_round();
-    }
-
-    /// 消す依頼を、消すスレッドに送ります（`Core::queue_delete`。`resume` は、消し始めの記録がある続き）。
-    fn queue_delete(
-        &mut self,
-        kind: crate::archive_retention::Kind,
-        id: &str,
-        now: u64,
-        resume: bool,
-    ) {
-        let agents = self.agent_facts();
-        if let Some((kind, id, members, result)) =
-            self.core.queue_delete(kind, id, now, resume, agents)
-        {
-            self.archive_deleted(kind, id, members, result);
-        }
-    }
-
-    /// 裏で消したチャンネルの結果を受け取ります。消している最中は、糸が決め直すのに使う設定と様子を渡し直します。
-    fn finish_archive_deletes(&mut self) {
-        while let Some((kind, id, members, result)) = self.core.take_deleted() {
-            self.archive_deleted(kind, id, members, result);
-        }
-        if !self.core.deleting.is_empty() {
-            self.core.share_prune_gate(self.agent_facts());
-        }
-    }
-
-    /// アーカイブを消した結果を数えます。消す前に戻されていれば（`Gone`）数えません。
-    /// チャンネルなら、メンバーと名簿の名前を外します。エージェントなら、名前と顔を名簿の形（`departed`）に変えて残し、
-    /// チャンネルに残る投稿の書き手を出せるようにします。
-    fn archive_deleted(
-        &mut self,
-        kind: crate::archive_retention::Kind,
-        id: String,
-        members: Vec<String>,
-        result: Result<crate::archive_retention::Outcome, String>,
-    ) {
-        use crate::archive_retention::Kind;
-        let deleted = self.on_core(|core| core.archive_deleted(kind, &id, result));
-        if deleted {
-            match kind {
-                Kind::Channel => {
-                    for key in &members {
-                        self.core.archived_agents.remove(key);
-                    }
-                    // 前に消したメンバーの名簿も、チャンネルと一緒に消えた。
-                    self.core
-                        .archived_agents
-                        .retain(|_, agent| !(agent.departed && agent.channel == id));
-                    // そのチャンネルとその中のスレッドの下書き（文・画像・チップ）も消す。
-                    for key in self.drafts.forget_channel(&id) {
-                        self.clear_attachments(&key);
-                    }
-                    self.save_drafts();
-                }
-                Kind::Agent => {
-                    if let Some(agent) = self.core.archived_agents.get_mut(&id) {
-                        agent.departed = true;
-                        agent.left_at = store::now_secs();
-                    }
-                    // 裏のコマンドも止める（もう誰にも見えない。知らせの予約はデータベースと一緒に消えた）。
-                    self.core.background.stop_agent(&id);
-                    // アーカイブで閉じているはずだが、残っていれば閉じる。
-                    for agent in self.core.agents.iter().filter(|agent| agent.key == id) {
-                        crate::provider::close_live(
-                            &agent.live,
-                            crate::provider::CloseCause::Deleted,
-                        );
-                        agent.mcp.stop_all();
-                    }
-                }
-            }
-        }
-        // 投稿の検索が覚えているアーカイブしたチャンネルも読み直す。
-        self.post_search.forget_archived();
-        self.report_prune_round();
-    }
-
-    /// 待っている片付けと削除が無くなったら、消した数と残した数をわけごとに知らせ、数え直します（黙って消さない）。
-    fn report_prune_round(&mut self) {
-        let Some(round) = self.core.finish_prune_round() else {
-            return;
-        };
-        let l = self.core.l.clone();
-        let count = |key: &str, count: usize| l.t(key).replace("{count}", &count.to_string());
-        if round.deleted > 0 {
-            self.toasts.success(count("archive_pruned", round.deleted));
-        }
-        // 積んだあとに決め直して取りやめたもの（失ったものは無いので、ふつうの知らせ）。
-        if round.withdrawn > 0 {
-            self.toasts
-                .info(count("archive_prune_withdrawn", round.withdrawn));
-        }
-        for (key, number) in [
-            ("archive_prune_kept", round.worktree_failed),
-            ("archive_prune_delete_failed", round.delete_failed),
-            ("archive_prune_file_failed", round.file_failed),
-        ] {
-            if number > 0 {
-                self.notify_warning(count(key, number));
-            }
-        }
-        // 投稿の検索が覚えているアーカイブしたチャンネルも読み直す。
-        self.post_search.forget_archived();
-        // 開いているアーカイブの一覧を読み直す（消した行を外す）。
-        if let Some((kind, _)) = self.archive_window.take() {
-            let list = self.archived(&kind);
-            self.archive_window = Some((kind, list));
-        }
-    }
-
-    /// 片付けた worktree のエージェントの作業フォルダとブランチを外して保存し、何を残したかを知らせます。
-    fn worktree_cleaned(&mut self, key: &str, removal: &worktree::Removal) {
-        // その worktree の投稿のリンクを、チャンネルのフォルダの物に替える。
-        self.post_files.get_mut().refresh();
-        let name = match self.core.agent_index(key) {
-            Some(index) => {
-                self.core.agents[index].workspace = None;
-                self.core.agents[index].branch = None;
-                self.save_agent(index);
-                self.core.agents[index].name.clone()
-            }
-            None => {
-                let stored = self
-                    .core
-                    .db
-                    .as_ref()
-                    .and_then(|db| db.agent(key).ok().flatten());
-                match stored {
-                    Some(mut stored) => {
-                        stored.workspace = None;
-                        stored.branch = None;
-                        if let Some(db) = self.core.db.as_mut()
-                            && let Err(error) = db.save_agent(&stored)
-                        {
-                            self.notify_failure("save_failed", error);
-                        }
-                        stored.name
-                    }
-                    None => String::new(),
-                }
-            }
-        };
-        self.toasts
-            .success(cleanup_text(removal, &name, &self.core.l));
-    }
-
-    /// worktree を片付けている間は戻せないことの知らせ（だれか・終わってから戻せばよいことを添える。失う物は無い）。
-    /// チャンネルを戻すときも、片付けている最中のメンバーごとにこの知らせを出し、そのメンバーはアーカイブのまま残す。
-    fn cleaning_restore_text(&self, key: &str) -> String {
-        let name = match self.core.agent_index(key) {
-            Some(index) => self.core.agents[index].name.clone(),
-            None => self
-                .core
-                .db
-                .as_ref()
-                .and_then(|db| db.agent(key).ok().flatten())
-                .map(|stored| stored.name)
-                .unwrap_or_default(),
-        };
-        self.core
-            .l
-            .t("worktree_cleaning_restore")
-            .replace("{name}", &name)
-    }
-
     /// アーカイブしたエージェントを、属するチャンネルに戻します。チャンネルが開いていなければ戻しません。
     /// 閉じている間も名前は取ってありますが、万一ほかに使われていれば、番号を付けた名前にします。
     fn restore_agent(&mut self, key: &str) -> bool {
         // worktree を片付けている間は戻さない（消している最中のフォルダで動き出し、終わったときに作業フォルダを外してしまう）。
         if self.core.cleaning_worktrees.contains(key) {
-            self.notify_warning(self.cleaning_restore_text(key));
+            self.notify_warning(self.core.cleaning_restore_text(key));
             return false;
         }
         // 古いアーカイブとして裏で消している最中も戻さない（戻す保存が消したあとに届くと、行だけが作り直されるため）。
@@ -7686,7 +7292,8 @@ impl TanacodeApp {
                 {
                     Ok(created) => {
                         // node_modules を元のフォルダから用意する（裏で。終わるまで、このエージェントには指示を送らない）。
-                        self.start_prepare(&key, created.root.clone(), created.path.clone());
+                        self.core
+                            .start_prepare(&key, created.root.clone(), created.path.clone());
                         (Some(created.path), Some(created.branch))
                     }
                     Err(error) => {
@@ -7710,98 +7317,6 @@ impl TanacodeApp {
         }
         self.invite(channel, index);
         Ok(Invited { index, shared })
-    }
-
-    /// エージェントの worktree に node_modules を裏で用意し始めます（tanacode と同じく、終わるまで、そのエージェントには
-    /// 指示を送らない）。画面を止めないよう待たず、終わったら `finish_worktree_prepares` が受け取る。
-    fn start_prepare(&mut self, key: &str, root: PathBuf, path: PathBuf) {
-        if !self.core.preparing_worktrees.insert(key.to_owned()) {
-            return;
-        }
-        self.core
-            .preparing_notes
-            .insert(key.to_owned(), Preparing::Copying);
-        let tx = self.core.worktree_prepares.0.clone();
-        let ctx = self.ctx.clone();
-        let key = key.to_owned();
-        self.core.rt.spawn(async move {
-            let installing = |dir: &str, command: &'static str| {
-                let _ = tx.send((
-                    key.clone(),
-                    PrepareEvent::Installing(dir.to_owned(), command),
-                ));
-                ctx.request_repaint();
-            };
-            let prepared = crate::node_modules::prepare(&root, &path, installing).await;
-            let _ = tx.send((key, PrepareEvent::Done(prepared)));
-            ctx.request_repaint();
-        });
-    }
-
-    /// 前に用意の途中で止まった worktree（印が残っている）を、起動してから一度だけ探して、用意し直します
-    /// （半端な node_modules は `node_modules::prepare` が作り直す）。
-    fn resume_interrupted_prepares(&mut self) {
-        if std::mem::replace(&mut self.core.checked_interrupted_prepares, true) {
-            return;
-        }
-        // worktree のフォルダから元のフォルダ（最上位）までの段の数（`{最上位}/.tanacode/worktrees/{名前}`）。
-        let up = Path::new(worktree::WORKTREES_DIR).components().count() + 1;
-        let found: Vec<(String, PathBuf, PathBuf)> = self
-            .core
-            .agents
-            .iter()
-            .filter(|agent| !agent.archived && agent.branch.is_some())
-            .filter_map(|agent| {
-                let path = agent.workspace.clone()?;
-                let in_store = path
-                    .parent()
-                    .is_some_and(|parent| parent.ends_with(worktree::WORKTREES_DIR));
-                if !in_store || !crate::node_modules::interrupted(&path) {
-                    return None;
-                }
-                let root = path.ancestors().nth(up)?.to_path_buf();
-                Some((agent.key.clone(), root, path))
-            })
-            .collect();
-        for (key, root, path) in found {
-            self.start_prepare(&key, root, path);
-        }
-    }
-
-    /// 裏で用意した結果を受け取り、そのエージェントに取っておいた指示を始められるようにし、何をしたかを知らせます
-    /// （うまくいかなかったことがあれば注意として）。
-    fn finish_worktree_prepares(&mut self) {
-        while let Ok((key, event)) = self.core.worktree_prepares.1.try_recv() {
-            let prepared = match event {
-                // install は時間がかかるので、流している間は一覧のエージェントの行に様子を残す（tanacode の runInstall にならう）。
-                PrepareEvent::Installing(dir, command) => {
-                    self.core
-                        .preparing_notes
-                        .insert(key, Preparing::Installing(dir, command));
-                    continue;
-                }
-                PrepareEvent::Done(prepared) => prepared,
-            };
-            self.core.preparing_worktrees.remove(&key);
-            self.core.preparing_notes.remove(&key);
-            self.core.resume_inbox = true;
-            // 用意を待って始められなかった予約を、すぐ見回り直す（予約は毎秒は見回らない）。
-            if let Some(index) = self.core.agent_index(&key) {
-                self.core.rewake_held_news(index);
-            }
-            let name = self
-                .core
-                .agent_index(&key)
-                .map(|index| self.core.agents[index].name.clone())
-                .unwrap_or_default();
-            if let Some(text) = prepared_text(&prepared, &name, &self.core.l) {
-                if prepared.has_trouble() {
-                    self.notify_warning(text);
-                } else {
-                    self.toasts.success(text);
-                }
-            }
-        }
     }
 
     /// チャンネル（ID）の中で、`base` が空いていればそのまま、使われていれば `base-2`、`base-3`、… のうち
@@ -9432,7 +8947,7 @@ impl TanacodeApp {
     pub(crate) fn handle_events(&mut self, now: f64) {
         // 受け箱を始める前に、前に用意の途中で止まった worktree を用意中に入れる（半端な node_modules で動き出さない。
         // tanacode と同じ順）。
-        self.resume_interrupted_prepares();
+        self.core.resume_interrupted_prepares();
         self.core.drop_closed_elicitations();
         self.sync_status(now);
         // 手が空いたエージェントに、引き取りを待っているスマホ・claude.ai からの依頼があれば、答えの配達・受け箱より先に
@@ -16602,7 +16117,7 @@ impl TanacodeApp {
         if self.editor.unsaved_count() > 0 && !self.quit_anyway {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.quit_dialog = true;
-        } else if self.background_cleaning() && self.quit_after_cleanup.is_none() {
+        } else if self.core.background_cleaning() && self.quit_after_cleanup.is_none() {
             // 裏で worktree を片付けている間は、閉じるのを止めて待つ（上限 `CLEANUP_EXIT_WAIT`）。待つことを画面に出す。
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.quit_after_cleanup = Some(now + CLEANUP_EXIT_WAIT.as_secs_f64());
@@ -23665,7 +23180,7 @@ impl TanacodeApp {
         section_title(ui, self.core.l.t("archive_retention"));
         // 数と名前は、片付けと同じ判定（`decide`）から出す。
         let now = ui.input(|input| input.time);
-        let preview = self.prune_preview(now);
+        let preview = self.core.archive_preview(now);
         let items = Retention::ALL
             .iter()
             .map(|&retention| {
@@ -24954,7 +24469,7 @@ impl TanacodeApp {
         let open = !response.close;
         let mut list = list;
         if let Some(key) = cleanup_worktree {
-            self.cleanup_worktree(&key, None);
+            self.cleanup_worktree(&key);
             list = self.archived(&kind);
         }
         if let Some(id) = restore_channel
@@ -29816,6 +29331,24 @@ fn localized_text(l: &L10n, reason: &dyn crate::mcp_auth::Localized) -> String {
 /// テストがコアの処理を直接呼ぶための、今の画面の様子を添えて知らせまで行う関数。
 #[cfg(test)]
 impl TanacodeApp {
+    fn prune_archives(&mut self, now: u64) {
+        self.on_core(|core| core.prune_archives(now));
+    }
+
+    fn prune_worktree_done(&mut self, key: &str, cleaned: bool) {
+        self.on_core(|core| core.prune_worktree_done(key, cleaned));
+    }
+
+    fn archive_deleted(
+        &mut self,
+        kind: crate::archive_retention::Kind,
+        id: String,
+        members: Vec<String>,
+        result: Result<crate::archive_retention::Outcome, String>,
+    ) {
+        self.on_core(|core| core.archive_deleted(kind, id, members, result));
+    }
+
     fn start_now(&mut self, index: usize, delivery: Delivery, now: f64) {
         let shown = self.shown_at(now);
         self.on_core(|core| core.start_now(index, delivery, &shown));
@@ -29976,10 +29509,10 @@ mod tests {
     use crate::core::gate_allows_delete;
     use crate::core::utc_parts;
     use crate::core::{
-        MAX_BUNDLE_CHARS, MAX_BUNDLED_POSTS, MAX_QUOTE_CHARS, PLACE_THREAD_CHARS,
-        PLAN_MODE_REMOVED_NOTE, PREVIEWS_MADE, READ_RETRY_FIRST, READ_RETRY_MAX,
-        RELEASE_CONVERSATION_AFTER, SetupBlock, UNMENTIONED_NOTE, UNMENTIONED_SEPARATOR,
-        post_in_history, read_retry_wait, with_plan_mode_note,
+        InUseCheck, MAX_BUNDLE_CHARS, MAX_BUNDLED_POSTS, MAX_QUOTE_CHARS, PLACE_THREAD_CHARS,
+        PLAN_MODE_REMOVED_NOTE, PREVIEWS_MADE, PrepareEvent, Preparing, PruneWait,
+        READ_RETRY_FIRST, READ_RETRY_MAX, RELEASE_CONVERSATION_AFTER, SetupBlock, UNMENTIONED_NOTE,
+        UNMENTIONED_SEPARATOR, post_in_history, read_retry_wait, with_plan_mode_note,
     };
     use crate::judge::TaskSource;
     use crate::part::Cited;
@@ -41576,20 +41109,20 @@ mod tests {
         app.core.agents[0].workspace = Some(folder.clone());
         app.core.agents[1].workspace = Some(folder.clone());
         // 1 をアーカイブしても、0 が同じ作業フォルダを使っているので止めない。
-        assert!(app.workspace_shared(&folder, Some(1)));
+        assert!(app.core.workspace_shared(&folder, Some(1)));
         // 0 もアーカイブ済みなら、使う物はいない（止める）。
         app.core.agents[0].archived = true;
-        assert!(!app.workspace_shared(&folder, Some(1)));
+        assert!(!app.core.workspace_shared(&folder, Some(1)));
         // worktree の片付け（誰も除かない）では、アーカイブしていない物だけを数える。
         app.core.agents[1].archived = true;
-        assert!(!app.workspace_shared(&folder, None));
+        assert!(!app.core.workspace_shared(&folder, None));
         // 自分のフォルダが無いエージェントは、チャンネルの作業フォルダを使う物として数える。
         app.core.agents[1].archived = false;
         app.core.agents[1].workspace = None;
         app.core.channels[0].workspace = Some(folder.clone());
-        assert!(app.workspace_shared(&folder, Some(0)));
+        assert!(app.core.workspace_shared(&folder, Some(0)));
         app.core.channels[0].workspace = Some(dir.path().join("elsewhere"));
-        assert!(!app.workspace_shared(&folder, Some(0)));
+        assert!(!app.core.workspace_shared(&folder, Some(0)));
     }
 
     #[test]
@@ -60325,7 +59858,7 @@ mod tests {
         assert!(app.core.agents[1].archived);
         // 裏で片付けている最中とする。
         app.core.cleaning_worktrees.insert(key.clone());
-        let refused = app.cleaning_restore_text(&key);
+        let refused = app.core.cleaning_restore_text(&key);
         assert!(refused.contains(&app.core.agents[1].name));
         assert!(!app.restore_agent(&key));
         assert!(app.core.agents[1].archived);
@@ -60666,13 +60199,13 @@ mod tests {
         std::fs::write(gitdir.join("tanacode-ex-preparing"), "").unwrap();
         assert!(crate::node_modules::interrupted(&path));
         app.core.checked_interrupted_prepares = false;
-        app.resume_interrupted_prepares();
+        app.core.resume_interrupted_prepares();
         assert!(app.core.preparing_worktrees.contains(&key));
         wait(&mut app);
         assert!(!crate::node_modules::interrupted(&path));
         // 2 度目は探さない。
         std::fs::write(gitdir.join("tanacode-ex-preparing"), "").unwrap();
-        app.resume_interrupted_prepares();
+        app.core.resume_interrupted_prepares();
         assert!(app.core.preparing_worktrees.is_empty());
     }
 
@@ -65843,10 +65376,10 @@ mod tests {
     /// 設定の画面の見通しを、裏の数え直しが届くまで待って返します。
     fn settle_preview(app: &mut TanacodeApp, now: f64) -> crate::archive_retention::Preview {
         crate::test_wait::until("裏の数え直しが届く", || {
-            app.prune_preview(now);
+            app.core.archive_preview(now);
             app.core.prune_preview.loading.is_none()
         });
-        app.prune_preview(now)
+        app.core.archive_preview(now)
     }
 
     #[test]
@@ -65935,9 +65468,9 @@ mod tests {
         let (mut app, first, _) = archived_two_channels(dir.path(), data.path());
         app.core.settings.archive_retention = Some(Retention::Days30);
         app.prune_archives(store::now_secs() + 31 * DAY);
-        assert!(app.background_cleaning());
+        assert!(app.core.background_cleaning());
         app.wait_worktree_cleanups();
-        assert!(!app.background_cleaning());
+        assert!(!app.core.background_cleaning());
         assert!(!archived_ids(&app).contains(&first));
     }
 
@@ -66003,21 +65536,18 @@ mod tests {
         // 画面の糸から設定と様子をまだ受け取っていなければ消さない
         assert!(!gate_allows_delete(db, &gate, Kind::Channel, &first, now));
         // 30 日のままなら消す
-        *gate.lock().unwrap() = Some((
-            Retention::Days30,
-            app.core.candidate_facts(app.agent_facts()),
-        ));
+        *gate.lock().unwrap() = Some((Retention::Days30, app.core.candidate_facts()));
         assert!(gate_allows_delete(db, &gate, Kind::Channel, &first, now));
         // 自分の番が来る前に「消さない」へ戻した・90 日にした
         for retention in [Retention::Never, Retention::Days90] {
-            *gate.lock().unwrap() = Some((retention, app.core.candidate_facts(app.agent_facts())));
+            *gate.lock().unwrap() = Some((retention, app.core.candidate_facts()));
             assert!(
                 !gate_allows_delete(db, &gate, Kind::Channel, &first, now),
                 "{retention:?}"
             );
         }
         // メンバーが画面に読み込まれた（作業中になった）
-        let mut facts = app.core.candidate_facts(app.agent_facts());
+        let mut facts = app.core.candidate_facts();
         let member = db.channel_agents(&first).unwrap()[0].clone();
         facts.loaded.insert(member, true);
         *gate.lock().unwrap() = Some((Retention::Days30, facts));
@@ -66186,7 +65716,7 @@ mod tests {
         let now = store::now_secs() + 365 * DAY;
         let candidate = app
             .core
-            .prune_candidates(app.agent_facts())
+            .prune_candidates()
             .into_iter()
             .find(|candidate| candidate.id == key)
             .unwrap();
@@ -66254,7 +65784,7 @@ mod tests {
         let now = store::now_secs() + 31 * DAY;
         let candidate = app
             .core
-            .prune_candidates(app.agent_facts())
+            .prune_candidates()
             .into_iter()
             .find(|candidate| candidate.id == key)
             .unwrap();
@@ -66358,7 +65888,7 @@ mod tests {
             deleting: vec![key.clone()],
             channel: None,
         };
-        assert!(app.cleanup_worktree(&key, Some(check)));
+        assert!(app.on_core(|core| core.cleanup_worktree(&key, Some(check))));
         let (done, outcome) = app
             .core
             .worktree_cleanups
@@ -66394,10 +65924,7 @@ mod tests {
         drop(app);
         let mut app = open_store(dir.path(), data.path());
         let now = store::now_secs() + 31 * DAY;
-        let gate = std::sync::Mutex::new(Some((
-            Retention::Never,
-            app.core.candidate_facts(app.agent_facts()),
-        )));
+        let gate = std::sync::Mutex::new(Some((Retention::Never, app.core.candidate_facts())));
         // 自分の番が来る前に「消さない」へ戻した
         assert!(!gate_allows_delete(
             app.core.db.as_ref().unwrap(),
@@ -66406,10 +65933,7 @@ mod tests {
             &key,
             now
         ));
-        *gate.lock().unwrap() = Some((
-            Retention::Days30,
-            app.core.candidate_facts(app.agent_facts()),
-        ));
+        *gate.lock().unwrap() = Some((Retention::Days30, app.core.candidate_facts()));
         assert!(gate_allows_delete(
             app.core.db.as_ref().unwrap(),
             &gate,
@@ -66460,7 +65984,7 @@ mod tests {
         // 判定は「画面に読み込んだまま」で残す
         let candidate = app
             .core
-            .prune_candidates(app.agent_facts())
+            .prune_candidates()
             .into_iter()
             .find(|candidate| candidate.id == key)
             .unwrap();
@@ -66719,7 +66243,7 @@ mod tests {
         db.set_channel_updated_at(&first, 0);
         db.set_channel_updated_at(&second, store::now_secs() - 10 * DAY);
         // 数え直しは裏の糸なので、最初は空で、届いたら出る
-        assert_eq!(app.prune_preview(0.0), Default::default());
+        assert_eq!(app.core.archive_preview(0.0), Default::default());
         let preview = settle_preview(&mut app, 0.0);
         assert_eq!(preview.names, ["#second"]);
         assert_eq!(preview.counts, [1, 0, 0, 0]);
@@ -66732,10 +66256,10 @@ mod tests {
             .as_ref()
             .unwrap()
             .set_channel_updated_at(&first, store::now_secs() - 10 * DAY);
-        assert_eq!(app.prune_preview(1.0).names, ["#second"]);
+        assert_eq!(app.core.archive_preview(1.0).names, ["#second"]);
         assert!(app.core.prune_preview.loading.is_none());
         app.core.prune_preview.forget();
-        assert_eq!(app.prune_preview(2.0).names, ["#second"]);
+        assert_eq!(app.core.archive_preview(2.0).names, ["#second"]);
         assert_eq!(settle_preview(&mut app, 2.0).names.len(), 2);
         // 時刻が読めないものは、片付けでも消さない
         app.core

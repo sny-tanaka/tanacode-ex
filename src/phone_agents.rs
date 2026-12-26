@@ -154,7 +154,7 @@ impl TanacodeApp {
             return json!({ "state": "refused", "reason": reason });
         }
         self.core.cleanup_failures.remove(key);
-        self.cleanup_worktree(key, None);
+        self.cleanup_worktree(key);
         json!({ "state": "done" })
     }
 
@@ -171,7 +171,7 @@ impl TanacodeApp {
         }
         let refused = |reason: String| json!({ "state": "refused", "reason": reason });
         if self.core.cleaning_worktrees.contains(key) {
-            return refused(self.cleaning_restore_text(key));
+            return refused(self.core.cleaning_restore_text(key));
         }
         if self
             .core

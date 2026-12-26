@@ -43,8 +43,7 @@ pub(crate) use answers::CardReply;
 #[cfg(test)]
 pub(crate) use answers::declines;
 #[cfg(test)]
-pub(crate) use archive::gate_allows_delete;
-pub(crate) use archive::{AgentFacts, PruneDue, PruneWait, WorktreesDone};
+pub(crate) use archive::{PruneWait, gate_allows_delete};
 pub(crate) use asks::{elicitation_id, remote_card_id, this_run};
 pub(crate) use clock::{Clock, SYNC_TICK};
 #[cfg(test)]
@@ -81,10 +80,9 @@ pub(crate) use texts::{
 };
 pub(crate) use viewing::{OpenConversations, Shown, ViewedPlace, Viewing};
 pub(crate) use window::{KeptPosts, WantError, Widening, head_hidden};
-pub(crate) use worktrees::{
-    CleanupOutcome, InUseCheck, PrepareEvent, Preparing, WorktreeCleanup, WorktreePrepare,
-    cleanup_text, prepared_text,
-};
+pub(crate) use worktrees::{CleanupOutcome, Preparing, WorktreeCleanup, WorktreePrepare};
+#[cfg(test)]
+pub(crate) use worktrees::{InUseCheck, PrepareEvent};
 
 use crate::{
     archive_retention,
@@ -140,6 +138,10 @@ pub(crate) enum Effect {
     Error(String),
     /// 失敗ではないが、知っておいてほしいことをトーストで知らせる。
     Warning(String),
+    /// うまくいったことをトーストで知らせる。
+    Success(String),
+    /// 注意ではない知らせを、トーストで出す。
+    Info(String),
     /// OS の通知を出し、押されたら `target` へ移る。
     OsNotice {
         subtitle: String,
@@ -152,6 +154,14 @@ pub(crate) enum Effect {
     TranslationForgotten(String),
     /// 予約が変わったので、予約から作った文を捨てる。
     ScheduleChanged(ScheduleChange),
+    /// アーカイブしたチャンネルを削除したので、その中の下書きを捨てる。
+    ChannelDeleted(String),
+    /// アーカイブしたチャンネルが変わったので、投稿の検索が覚えている物を読み直す。
+    ArchivesChanged,
+    /// アーカイブの一覧に出す物が変わったので、開いていれば読み直す。
+    ArchiveListChanged,
+    /// worktree を片付けたので、投稿のファイルのリンクを確かめ直す。
+    FileLinksChanged,
 }
 
 /// 失敗の内容。文にするのは、画面の言語を知っている側です。
@@ -291,7 +301,7 @@ pub(crate) struct Core {
     /// 古いアーカイブを次に片付ける時刻（画面の時計）。まだ決めていなければ `None`（最初の処理で決める）。
     pub archive_prune_at: Option<f64>,
     /// 古いアーカイブを消す前に、メンバーの worktree を片付けているチャンネル（ID → 待っている片付け）。
-    pub pruning: HashMap<(archive_retention::Kind, String), PruneWait>,
+    pub pruning: HashMap<(archive_retention::Kind, String), archive::PruneWait>,
     /// 今の片付けで消した数と、残した数（待っている片付けが無くなったら知らせる）。
     pub prune_round: archive_retention::Round,
     /// 最後に知らせた片付けの数（知らせた文ではなく数で確かめられるよう残す）。
@@ -535,6 +545,20 @@ impl Core {
     /// たまっている依頼を、頼んだ順に取り出します。
     pub(crate) fn take_effects(&mut self) -> Vec<Effect> {
         std::mem::take(&mut self.effects)
+    }
+
+    /// 知っておいてほしいことを、画面に頼んで知らせます。
+    fn warn(&mut self, text: String) {
+        self.effects.push(Effect::Warning(text));
+    }
+
+    /// うまくいったことを、画面に頼んで知らせます。
+    fn succeed(&mut self, text: String) {
+        self.effects.push(Effect::Success(text));
+    }
+
+    fn inform(&mut self, text: String) {
+        self.effects.push(Effect::Info(text));
     }
 
     /// 書き込みに失敗したことを画面に頼んで知らせ、呼び出し元にも返します。

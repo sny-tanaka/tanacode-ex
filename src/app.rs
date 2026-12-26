@@ -3015,7 +3015,6 @@ pub(crate) struct TanacodeApp {
     escape: composer::EscapeOwner,
     /// 操作の結果の知らせ（トースト）。取り消しできる操作は、トーストが消えるまで本当には行いません。
     toasts: Toasts<UndoAction>,
-    /// 最後に知らせた失敗。エージェントのツールに、作れなかった理由を返すのに使います。
     /// 最後に知らせた失敗（テストで確かめる）。返事に使う失敗は、`Result` で受け取る。
     #[cfg(test)]
     last_error: String,
@@ -6740,7 +6739,7 @@ impl TanacodeApp {
         )))
     }
 
-    /// 自作のスタンプを足します。足せたら真を返します。
+    /// 自作のスタンプを追加します。追加できなければ、理由を知らせたうえで同じ文を返します。
     fn add_stamp(&mut self, draft: &StampDraft) -> Result<(), String> {
         let Some(image) = draft.image.clone() else {
             let reason = self.l.t("stamp_needs_image");
@@ -48323,6 +48322,15 @@ mod tests {
         assert_eq!(live.remote_session_id(), None);
         drop(app);
         assert_eq!(saved_remote_session(data.path(), &key), None);
+    }
+
+    #[test]
+    fn 続けて行った保存の失敗は_後の失敗を残す() {
+        let failed = |text: &str| Err(text.to_owned());
+        assert_eq!(later_failure(Ok(()), Ok(())), Ok(()));
+        assert_eq!(later_failure(failed("前"), Ok(())), failed("前"));
+        assert_eq!(later_failure(Ok(()), failed("後")), failed("後"));
+        assert_eq!(later_failure(failed("前"), failed("後")), failed("後"));
     }
 
     #[test]

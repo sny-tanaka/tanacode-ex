@@ -71,4 +71,35 @@ impl Core {
         let previous = std::mem::replace(&mut self.last_status, status);
         (status != previous).then_some(status)
     }
+
+    /// 削除を待っている（まだ元に戻せる）自作のスタンプか。待つ間は、画面にもエージェントにも出しません。
+    pub(crate) fn stamp_removing(&self, name: &str) -> bool {
+        self.removing_stamps.iter().any(|removing| removing == name)
+    }
+
+    /// スタンプの削除を取りやめます（「元に戻す」）。
+    pub(crate) fn keep_stamp(&mut self, name: &str) {
+        self.removing_stamps.retain(|removing| removing != name);
+    }
+
+    /// 待っていたスタンプの削除を、本当に行います。待っていなければ何もしません。すでに付いているものは、名前の最初の
+    /// 文字で描かれます。
+    pub(crate) fn commit_removed_stamp(&mut self, name: &str) {
+        if !self.stamp_removing(name) {
+            return;
+        }
+        self.keep_stamp(name);
+        let before = self.settings.stamps.len();
+        self.settings.stamps.retain(|stamp| stamp.name != name);
+        if self.settings.stamps.len() != before {
+            let _ = self.save_settings();
+        }
+    }
+
+    /// 待っているスタンプの削除を、すべて本当に行います（アプリを閉じる前）。
+    pub(crate) fn commit_removed_stamps(&mut self) {
+        for name in self.removing_stamps.clone() {
+            self.commit_removed_stamp(&name);
+        }
+    }
 }

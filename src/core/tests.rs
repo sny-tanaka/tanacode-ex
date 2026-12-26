@@ -1173,3 +1173,284 @@ fn 見ていたエージェントが閉じたら_続く出来事は移った先�
         )));
     }
 }
+
+thread_local! {
+    /// 入れ替えの準備を頼まれた回数と、最後の「入れ替えた後に起動し直すか」。
+    static UPGRADED: std::cell::Cell<(usize, bool)> = const { std::cell::Cell::new((0, false)) };
+    /// 起動し直しの準備を頼まれた回数。
+    static RELAUNCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// 入れ替えと起動し直しを、回数を数えるだけの関数に替えたコア。`busy` なら、マスターが作業中。
+fn core_to_quit(dir: &std::path::Path, busy: bool) -> (Core, String) {
+    UPGRADED.set((0, false));
+    RELAUNCHED.set(0);
+    let (mut core, _requests) = core_with_schedule(dir, Vec::new());
+    core.upgrader = |_, relaunch| {
+        UPGRADED.set((UPGRADED.get().0 + 1, relaunch));
+        true
+    };
+    core.relauncher = || {
+        RELAUNCHED.set(RELAUNCHED.get() + 1);
+        true
+    };
+    let agent = &mut core.agents[0];
+    agent.items.push(ChatItem::User("調べて".to_owned()));
+    agent.busy = busy;
+    agent.cancel = busy.then(|| crate::runtime::cancel_pair().0);
+    let key = agent.key.clone();
+    core.take_effects();
+    (core, key)
+}
+
+/// コアが閉じるよう頼んだ回数。
+fn closes(core: &mut Core) -> usize {
+    let effects = core.take_effects().into_iter();
+    effects
+        .filter(|effect| *effect == Effect::CloseWindow)
+        .count()
+}
+
+/// 画面の代わりに、閉じる要求が通った後の処理を行います。
+fn leave(core: &mut Core) {
+    assert_eq!(core.request_quit(10.0), QuitAnswer::Ready);
+    core.prepare_quit(&mut Shown::default());
+    core.finish_quit();
+    // 閉じる要求が重ねて届いても、もう一度は行わない。
+    assert_eq!(core.request_quit(11.0), QuitAnswer::Leaving);
+    core.finish_quit();
+    assert_eq!(closes(core), 0);
+}
+
+fn update_resumes(core: &Core, key: &str) -> usize {
+    let messages = core.scheduled.list(Some(key)).into_iter();
+    messages.filter(|message| message.by == By::Update).count()
+}
+
+#[test]
+fn 終了してよいと決めたら保存し_時刻の来た予約も届いた投稿も始めずに残す() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, key) = core_to_quit(dir.path(), false);
+    let now = crate::store::now_secs();
+    core.scheduled
+        .add(&key, "見に行く", now + 10, By::Agent, now)
+        .unwrap();
+    // 削除を待っているスタンプは、閉じるときに本当に消す。
+    core.settings.stamps.push(crate::stamp::Stamp {
+        look: crate::stamp::Look::Image("a.png".to_owned()),
+        name: "急ぎ".to_owned(),
+        meaning: String::new(),
+    });
+    core.removing_stamps.push("急ぎ".to_owned());
+    leave(&mut core);
+    assert!(core.settings.stamps.is_empty());
+    core.publish_with_images(
+        0,
+        Member::User,
+        new_post("@claude お願い", None),
+        &Shown::default(),
+    );
+    core.receive(&mut Shown::default());
+    core.tick(&Shown::default(), now + 10);
+    assert!(!core.agents[0].busy);
+    assert_eq!(core.agents[0].inbox.len(), 1);
+    assert_eq!(core.scheduled.list(Some(&key)).len(), 1);
+    assert_eq!((UPGRADED.get().0, RELAUNCHED.get()), (0, 0));
+    let saved = core.db.as_ref().unwrap().agent(&key).unwrap().unwrap();
+    assert!(!saved.interrupted);
+    let read = core.db.as_ref().unwrap().agent_conversation(&key).unwrap();
+    assert_eq!(read.entries.len(), 1);
+}
+
+#[test]
+fn 作業中に閉じるときは確認し_やめれば続け_止めて閉じれば途中で止まったと残す() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, key) = core_to_quit(dir.path(), true);
+    // 何度聞いても、選ぶまでは閉じない。
+    for _ in 0..2 {
+        assert_eq!(core.request_quit(1.0), QuitAnswer::AskBusy);
+    }
+    core.abandon_update();
+    core.tick(&Shown::default(), crate::store::now_secs());
+    assert!(core.agents[0].busy && !core.quit.leaving);
+    assert_eq!(closes(&mut core), 0);
+    // 「止めて閉じる」を選んだ。
+    core.quit.busy_ok = true;
+    leave(&mut core);
+    let saved = core.db.as_ref().unwrap().agent(&key).unwrap().unwrap();
+    assert!(saved.interrupted);
+    assert_eq!(update_resumes(&core, &key), 0);
+    assert_eq!((UPGRADED.get().0, RELAUNCHED.get()), (0, 0));
+}
+
+#[test]
+fn 片付け中に閉じるときは_終わるか上限を過ぎるまで待ち_1_度だけ閉じるよう頼む() {
+    let limit = CLEANUP_EXIT_WAIT.as_secs_f64();
+    for finished in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, _) = core_to_quit(dir.path(), false);
+        core.cleaning_worktrees.insert("coder".to_owned());
+        assert_eq!(core.request_quit(1.0), QuitAnswer::WaitCleanup);
+        let told = core.l.t("worktree_cleaning_quit");
+        assert_eq!(core.take_effects(), [Effect::Info(told)]);
+        let at = |now: f64| Shown {
+            now,
+            ..Shown::default()
+        };
+        let secs = crate::store::now_secs();
+        core.tick(&at(limit), secs);
+        assert_eq!(closes(&mut core), 0);
+        assert!(core.take_wait().is_some());
+        let end = if finished {
+            core.cleaning_worktrees.clear();
+            limit
+        } else {
+            1.0 + limit
+        };
+        core.tick(&at(end), secs + 1);
+        core.tick(&at(end + 1.0), secs + 2);
+        assert_eq!(closes(&mut core), 1, "{finished}");
+        leave(&mut core);
+    }
+}
+
+#[test]
+fn 更新して閉じるときは_区切りで止めて続きを予約し_未保存で止まっても入れ替えは_1_度だけ() {
+    use crate::{app_update::Updater, runtime::UiEvent};
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, key) = core_to_quit(dir.path(), true);
+    core.settings.update_on_quit = true;
+    core.updater = Some(Updater::ready_for_test("9.9.9"));
+    let secs = crate::store::now_secs();
+    let shown = Shown::default();
+    assert_eq!(core.request_quit(1.0), QuitAnswer::WaitPause);
+    core.tick(&shown, secs);
+    assert_eq!(closes(&mut core), 0);
+    // 区切りで止まったら、閉じるよう 1 度だけ頼む。
+    core.agents[0].tx.send(UiEvent::Paused).unwrap();
+    for n in 0..3 {
+        core.receive(&mut Shown::default());
+        core.tick(&shown, secs + n);
+    }
+    assert_eq!(closes(&mut core), 1);
+    assert_eq!(update_resumes(&core, &key), 1);
+    // 未保存のファイルで画面が止めた。待つ間も、続きを始めない。
+    core.quit_blocked();
+    core.receive(&mut Shown::default());
+    core.tick(&shown, secs + 60);
+    assert!(!core.agents[0].busy);
+    // 保存した後に、もう一度閉じた。
+    leave(&mut core);
+    assert_eq!(UPGRADED.get(), (1, false));
+    assert_eq!(RELAUNCHED.get(), 0);
+    assert_eq!(update_resumes(&core, &key), 1);
+}
+
+#[test]
+fn 起動し直しは_重ねて頼まれても_1_度だけで_やめれば行わず続きを送る() {
+    use crate::{runtime::UiEvent, update_wait::AfterWait};
+    let secs = crate::store::now_secs();
+    // 作業中のエージェントがいなければ、すぐ閉じる。未保存で止まれば、もう一度頼める。
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, _) = core_to_quit(dir.path(), false);
+    core.begin_update_wait(0.0, AfterWait::Relaunch);
+    core.begin_update_wait(0.0, AfterWait::Relaunch);
+    assert_eq!(closes(&mut core), 1);
+    core.quit_blocked();
+    core.begin_update_wait(1.0, AfterWait::Relaunch);
+    assert_eq!(closes(&mut core), 1);
+    leave(&mut core);
+    // 入れ替えるバージョンが無いので、同じアプリを開き直す。
+    assert_eq!((UPGRADED.get().0, RELAUNCHED.get()), (0, 1));
+    // 区切りを待つ間にやめた。止まっていたエージェントの続きは、このアプリで送る。
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, key) = core_to_quit(dir.path(), true);
+    core.begin_update_wait(0.0, AfterWait::Relaunch);
+    core.agents[0].tx.send(UiEvent::Paused).unwrap();
+    core.receive(&mut Shown::default());
+    core.cancel_update_wait();
+    assert!(core.update_wait.is_none() && !core.update_relaunch);
+    assert_eq!(update_resumes(&core, &key), 1);
+    core.tick(&Shown::default(), secs + 60);
+    assert!(core.agents[0].busy);
+    assert_eq!(closes(&mut core), 0);
+    assert_eq!((UPGRADED.get().0, RELAUNCHED.get()), (0, 0));
+}
+
+#[test]
+fn 更新せずに止めて閉じたら_入れ替えず_続きの予約も残さない() {
+    use crate::{app_update::Updater, runtime::UiEvent};
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, key) = core_to_quit(dir.path(), true);
+    core.settings.update_on_quit = true;
+    core.updater = Some(Updater::ready_for_test("9.9.9"));
+    assert_eq!(core.request_quit(1.0), QuitAnswer::WaitPause);
+    core.agents[0].tx.send(UiEvent::Paused).unwrap();
+    core.receive(&mut Shown::default());
+    core.quit_without_update();
+    core.quit_without_update();
+    assert_eq!(closes(&mut core), 1);
+    leave(&mut core);
+    assert_eq!((UPGRADED.get().0, RELAUNCHED.get()), (0, 0));
+    assert_eq!(update_resumes(&core, &key), 0);
+    let saved = core.db.as_ref().unwrap().agent(&key).unwrap().unwrap();
+    assert!(saved.interrupted);
+}
+
+#[cfg(unix)]
+#[test]
+fn 終了したら_cli_と_monitor_とバックグラウンドのコマンドを残さない() {
+    // 止めるのはこのプロセスが起動した物すべてなので、ほかのテストの分を止めないよう、別のプロセスで動かす。
+    let dir = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "core::tests::終了の停止の本体", "--ignored"])
+        .env("TANACODE_QUIT_TEST_DIR", dir.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    for name in ["monitor", "command"] {
+        let pid = std::fs::read_to_string(dir.path().join(name)).unwrap();
+        let alive = std::process::Command::new("/bin/kill")
+            .args(["-0", pid.trim()])
+            .output()
+            .unwrap();
+        assert!(!alive.status.success(), "{name} {pid}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "「終了したら_cli_と_monitor_とバックグラウンドのコマンドを残さない」が別のプロセスで動かす"]
+fn 終了の停止の本体() {
+    let dir = PathBuf::from(std::env::var_os("TANACODE_QUIT_TEST_DIR").unwrap());
+    let (mut core, key) = core_to_quit(&dir, false);
+    core.background.use_test_shell();
+    core.background.set_wakes(core.scheduled.clone());
+    let live = &core.agents[0].live;
+    let (_, epoch) = live.take();
+    live.put(crate::provider::LiveProcess::Test, epoch);
+    {
+        let _entered = core.rt.enter();
+        let command = |name: &str| format!("echo $$ > {name}; while :; do sleep 0.1; done");
+        core.background
+            .start_monitor(&key, &command("monitor"), None, &dir, None)
+            .unwrap();
+        core.background
+            .start(&key, &command("command"), None, &dir)
+            .unwrap();
+    }
+    crate::test_wait::until("コマンドの開始", || {
+        ["monitor", "command"].iter().all(|name| {
+            std::fs::read_to_string(dir.join(name)).is_ok_and(|pid| !pid.trim().is_empty())
+        })
+    });
+    leave(&mut core);
+    core.shutdown();
+    assert!(!core.agents[0].live.is_open());
+    // コマンドを止めたことは、開き直したら届くよう予約に残す。
+    let news = core.scheduled.list(Some(&key)).into_iter();
+    assert_eq!(
+        news.filter(|message| message.by == By::Background).count(),
+        1
+    );
+}

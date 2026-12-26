@@ -37,8 +37,6 @@ pub(crate) struct Shown {
     pub conversation: Option<String>,
     /// 選んでいるエージェント（ID）。チャンネルを出している間は、そのマスター。
     pub selected: Option<String>,
-    /// 削除を待っている（まだ元に戻せる）自作のスタンプの名前。エージェントには見せない。
-    pub removing_stamps: Vec<String>,
 }
 
 /// 画面が使っている会話（エージェントの ID）。メモリから外さないよう、見回るたびに画面が作って渡します。

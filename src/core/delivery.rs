@@ -583,7 +583,7 @@ impl Core {
 
     /// アップデートの区切りを待つ間か、閉じるのを待っている間。新しい作業（受け箱・予約）を始めません。
     pub(crate) fn update_holds(&self) -> bool {
-        self.update_wait.is_some() || !self.update_resumes.is_empty()
+        self.quit.leaving || self.update_wait.is_some() || !self.update_resumes.is_empty()
     }
 
     /// 会話の読み直しを待つ仕事（当てていない出来事・会話を読めずに止めた受け箱）があれば、いちばん早い読み直しまでの時間。

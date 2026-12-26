@@ -1,6 +1,6 @@
 //! エージェントの接続とモデルの変更と、CLI と MCP のサーバーを依頼の前に起こすこと・閉じること。
 
-use super::{Core, Failure, Shown, later_failure};
+use super::{Core, Failure, later_failure};
 use crate::{
     provider,
     runtime::{self, UiEvent},
@@ -57,7 +57,7 @@ impl Core {
     /// 人が手でエージェントをオンラインにします。依頼を待たずに CLI を起こし、続いている会話があれば `--resume` で
     /// 続きに付けます（依頼のときと同じ中身で起こすので、次の依頼でそのまま使い回せる）。作業中・もう起きている・
     /// 立ち上げたままにできない接続では何もしません。始められないときは、理由の文言のキーを返します。
-    pub(crate) fn go_online(&mut self, index: usize, shown: &Shown) -> Result<(), &'static str> {
+    pub(crate) fn go_online(&mut self, index: usize) -> Result<(), &'static str> {
         let agent = &self.agents[index];
         if agent.busy || agent.archived || agent.live.is_open() || !self.supports_live(index) {
             return Ok(());
@@ -69,14 +69,8 @@ impl Core {
             return Ok(());
         };
         let own_worktree = self.own_worktree(index);
-        let (env, model) = self.launch_env(
-            index,
-            workspace,
-            (&connection, model),
-            own_worktree,
-            "",
-            shown,
-        );
+        let (env, model) =
+            self.launch_env(index, workspace, (&connection, model), own_worktree, "");
         let agent = &mut self.agents[index];
         agent.last_active = store::now_secs();
         // 手でオンラインにしたら、開いたときの MCP のつなぎも、また動く。
@@ -113,7 +107,7 @@ impl Core {
     /// 開いたエージェントの MCP のサーバーを、依頼を待たずにつなぎます（Claude Code と同じく、開いたら最初からつなぐ。
     /// 入力欄の `/` の候補に prompts が出る）。作業フォルダ・接続が決まっていない・作業中・アーカイブ済み・この作業フォルダで
     /// もうつないだ物には何もしません。起動の確認は、依頼の前のつなぎと同じく出します（`runtime::connect_mcp`）。
-    pub(crate) fn connect_mcp_on_open(&mut self, index: usize, shown: &Shown) {
+    pub(crate) fn connect_mcp_on_open(&mut self, index: usize) {
         let agent = &self.agents[index];
         if agent.busy || agent.archived || agent.workspace.is_none() {
             return;
@@ -125,25 +119,19 @@ impl Core {
         if !self.mcp_online(index) {
             return;
         }
-        self.start_mcp_connect(index, shown);
+        self.start_mcp_connect(index);
     }
 
     /// MCP のサーバーを、依頼を待たずに裏でつなぎます。終わったら `UiEvent::McpConnected` を送ります（つながるのを
     /// 待っていた `/mcp__…` を送り直す）。つなぎ始めたら `true`（作業フォルダか接続が決まっていなければ `false`）。
-    pub(crate) fn start_mcp_connect(&mut self, index: usize, shown: &Shown) -> bool {
+    pub(crate) fn start_mcp_connect(&mut self, index: usize) -> bool {
         let Ok((workspace, connection, model)) = self.launch_connection(index) else {
             return false;
         };
         self.agents[index].mcp_opened = Some(workspace.clone());
         let own_worktree = self.own_worktree(index);
-        let (env, model) = self.launch_env(
-            index,
-            workspace,
-            (&connection, model),
-            own_worktree,
-            "",
-            shown,
-        );
+        let (env, model) =
+            self.launch_env(index, workspace, (&connection, model), own_worktree, "");
         let label = runtime::agent_label(connection.kind, &model);
         let tx = self.agents[index].tx.clone();
         self.agents[index].mcp_connecting = true;

@@ -3,7 +3,7 @@
 //! - ここでは egui と eframe を使いません。画面に出す物は [`Effect`] で頼みます。
 //! - `TanacodeApp` が 1 つだけ持ち、同じ状態を画面側には置きません。
 //! - 移したのは設定、データベース、予約のデータ（段階 1）、チャンネルと投稿（段階 2）、エージェントの会話と作業、増減、
-//!   worktree（段階 3）、予約と、描かずに進める処理の順番（段階 4 の途中）です。開いている場所は画面側にあるので、[`Shown`] などの引数で受け取ります。
+//!   worktree（段階 3）、予約、終了、描かずに進める処理の順番（段階 4 の途中）です。開いている場所は画面側にあるので、[`Shown`] などの引数で受け取ります。
 
 mod agent;
 mod agent_tools;
@@ -21,6 +21,7 @@ mod notices;
 mod online;
 mod posts;
 mod publish;
+mod quit;
 mod remote_control;
 mod resumes;
 mod schedule;
@@ -73,6 +74,9 @@ pub(crate) use publish::{BODY_PREVIEW_CHARS, Followers, NewPost, body_preview, o
 #[cfg(test)]
 pub(crate) use publish::{PLACE_THREAD_CHARS, PREVIEWS_MADE, post_in_history};
 #[cfg(test)]
+pub(crate) use quit::CLEANUP_EXIT_WAIT;
+pub(crate) use quit::QuitAnswer;
+#[cfg(test)]
 pub(crate) use resumes::usage_limit_notice;
 pub(crate) use schedule::ScheduleChange;
 pub(crate) use start::{MAX_TITLE_CHARS, find_persona};
@@ -91,9 +95,9 @@ pub(crate) use timers::{
 };
 pub(crate) use viewing::{OpenConversations, Shown, ViewedPlace, Viewing};
 pub(crate) use window::{KeptPosts, WantError, Widening, head_hidden};
-pub(crate) use worktrees::{CleanupOutcome, Preparing, WorktreeCleanup, WorktreePrepare};
 #[cfg(test)]
-pub(crate) use worktrees::{InUseCheck, PrepareEvent};
+pub(crate) use worktrees::{CleanupOutcome, InUseCheck, PrepareEvent};
+pub(crate) use worktrees::{Preparing, WorktreeCleanup, WorktreePrepare};
 
 use crate::{
     archive_retention,
@@ -196,7 +200,9 @@ pub(crate) enum Effect {
     UnservedFile { agent: String, path: PathBuf },
     /// 既定のブラウザで URL を開く。
     OpenUrl(String),
-    /// ウィンドウを閉じる（更新か再起動を始める）。
+    /// 待ち合わせが長引いているので、Dock のアイコンで注意を引く。
+    Attention,
+    /// ウィンドウを閉じる（更新、再起動、終了の待ち合わせが済んだ）。
     CloseWindow,
     /// エージェント（キー）をアーカイブしたので、付いているプラグインのコマンドの確認を捨てて知らせる。
     PluginCommandsDropped(String),
@@ -429,6 +435,14 @@ pub(crate) struct Core {
     /// 「フォルダの外」の一覧に載せない一時フォルダ（`outside_reads::temp_dirs`。テストは一時フォルダの中のファイルで
     /// 確かめるので、空に差し替える）。
     pub outside_temp_dirs: Vec<PathBuf>,
+    /// 削除を待っている（まだ元に戻せる）自作のスタンプの名前。「元に戻す」と期限は、画面のトーストが伝える。
+    pub removing_stamps: Vec<String>,
+    /// 終了の途中の様子。
+    pub quit: quit::Quit,
+    /// 終わってから新しいバージョンに入れ替える（引数は、入れ替えた後に起動し直すか）。テストでは差し替える。
+    pub upgrader: fn(&crate::app_update::Updater, bool) -> bool,
+    /// 終わってから同じアプリを開き直す（入れ替えずに起動し直すとき）。テストでは本物を起動しないよう差し替える。
+    pub relauncher: fn() -> bool,
     /// どのエージェントの物でもない出来事（モデルの一覧、CLI の状態など）の送り口と受け口。
     pub tx: crate::runtime::UiSender,
     pub rx: Receiver<crate::runtime::UiEvent>,
@@ -603,6 +617,19 @@ impl Core {
             wait_after: crate::update_wait::AfterWait::Relaunch,
             effects: Vec::new(),
             wait: None,
+            removing_stamps: Vec::new(),
+            quit: Default::default(),
+            // テストの中では、本物の入れ替えも起動し直しもしない。
+            upgrader: if cfg!(test) {
+                |_, _| false
+            } else {
+                crate::app_update::Updater::upgrade_after_exit
+            },
+            relauncher: if cfg!(test) {
+                || false
+            } else {
+                crate::app_update::relaunch_after_exit
+            },
         }
     }
 

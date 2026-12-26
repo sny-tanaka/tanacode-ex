@@ -1,11 +1,11 @@
 //! 描かずに進める処理の順番。
 //!
-//! スマホへの応答と終了の処理がまだ画面側にあるので（段階 4 の残り）、3 つに分けて、画面側が間に挟みます。
+//! スマホへの応答がまだ画面側にあり、閉じる要求は画面が未保存のファイルを確かめてから渡すので、3 つに分けて、画面側が間に挟みます。
 //!
 //! 1. `Core::receive`: 届いた物の反映（引き取り待ちの依頼 → 回答の配達 → 受け箱 → 出来事）
 //! 2. スマホへの応答（画面側）
 //! 3. `Core::settle`: 会話の解放、フォーカス、既読
-//! 4. 閉じる要求（画面側）
+//! 4. 閉じる要求（`Core::request_quit`）。終了してよいと決めたら、5 には進まない
 //! 5. `Core::tick`: 時刻で進む物
 //!
 //! 順番には意味があります。変えるときは、設計書（`docs/core-separation.md`）の「守ること」を確かめてください。
@@ -16,6 +16,10 @@ use crate::{ProviderKind, notice::NotificationKind, runtime::UiEvent};
 impl Core {
     /// 届いた物を反映します。作業フォルダのファイルが変わったかもしれなければ真を返します。
     pub(crate) fn receive(&mut self, shown: &mut Shown) -> bool {
+        // 終了してよいと決めた後は、新しい作業を始めない（`settle` と `tick` も同じ）。
+        if self.quit.leaving {
+            return false;
+        }
         // 受け箱を始める前に、前に用意の途中で止まった worktree を用意中に入れる（半端な node_modules で動き出さない。
         // tanacode と同じ順）。
         self.resume_interrupted_prepares();
@@ -56,6 +60,9 @@ impl Core {
         place: Option<ViewedPlace>,
         open: &OpenConversations,
     ) {
+        if self.quit.leaving {
+            return;
+        }
         if let Some(wait) = self.release_conversations(now, open) {
             self.wake_after(wait);
         }
@@ -66,6 +73,10 @@ impl Core {
 
     /// 時刻で進む処理です。`secs` は今の UNIX 秒。
     pub(crate) fn tick(&mut self, shown: &Shown, secs: u64) {
+        if self.quit.leaving {
+            return;
+        }
+        self.close_after_cleanup(shown.now);
         self.recheck_claude_version(shown.now);
         self.prune_archives_when_due(shown.now);
         // 最初のチャンネルを作るまでは、エージェントも予約も無い。
@@ -74,6 +85,9 @@ impl Core {
         }
         self.schedule_tick_at(shown, secs);
         self.close_idle_lives(secs);
+        if self.update_wait.is_some() {
+            self.update_wait_tick(shown.now);
+        }
     }
 
     /// どのエージェントの物でもない出来事を反映します。

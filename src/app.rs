@@ -4,12 +4,12 @@
 //! 画面は Runtime の出来事（`UiEvent`）を受けて描くだけで、会話の進行やツールの実行は持ちません。
 
 use crate::core::{
-    Agent, ArchiveCause, ArchivedAgent, BODY_PREVIEW_CHARS, CardPost, CardReply, ChatItem,
-    CleanupOutcome, Command, Core, Effect, Failure, Followers, Invited, KeptPosts, LOADED_AT,
-    MAX_TITLE_CHARS, MasterSwapBlock, NewPost, NoticeTarget, OpenConversations, PendingElicitation,
-    PendingPermission, PendingQuestion, PostChangeError, PostImages, QueueEnd, RestoreRefusal,
-    SYNC_TICK, ScheduleChange, SecretCard, Shown, Stored, ToolRow, ToolState, TurnKind,
-    ViewedPlace, WaitingSkill, WantError, Widening, WorkflowView, background_news_text,
+    Agent, ArchiveCause, ArchivedAgent, BODY_PREVIEW_CHARS, CardPost, CardReply, ChatItem, Command,
+    Core, Effect, Failure, Followers, Invited, KeptPosts, LOADED_AT, MAX_TITLE_CHARS,
+    MasterSwapBlock, NewPost, NoticeTarget, OpenConversations, PendingElicitation,
+    PendingPermission, PendingQuestion, PostChangeError, PostImages, QueueEnd, QuitAnswer,
+    RestoreRefusal, SYNC_TICK, ScheduleChange, SecretCard, Shown, Stored, ToolRow, ToolState,
+    TurnKind, ViewedPlace, WaitingSkill, WantError, Widening, WorkflowView, background_news_text,
     body_preview, chat_item, elicitation_id, entry, find_persona, first_line, head_hidden,
     inline_images, local_parts, master_note_text, one_line, os_locales, permission_plain,
     permission_summary, permission_title_key, post_clock, remote_card_id, settings_workspace,
@@ -391,9 +391,6 @@ fn system_stat_view(ui: &mut Ui, stats: &crate::system_stats::Stats, l: &L10n, s
 /// 別のスレッドで調べた、フォルダのブランチと PR。
 type PrResult = (PathBuf, crate::pr_link::Lookup);
 
-/// アプリを閉じるときに、裏で片付けている worktree を待つ上限。
-const CLEANUP_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
-
 /// 作業中の段階と、書いている応答のトークンの見積もり（tanacode の Progress）。会話の末尾から決めます。
 /// ツールを動かしている間は段階を出しません（ツールの行が動いているので）。
 fn working_phase(items: &[ChatItem], compacting: bool, l: &L10n) -> Vec<String> {
@@ -432,9 +429,6 @@ struct CardForm {
     drafts: Vec<question::Draft>,
     deny_reason: String,
 }
-
-/// 閉じるときに、言語サーバーが止まるのを待つ時間（過ぎたら消す。閉じるのを長く止めないよう決めた値）。
-const LSP_QUIT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// 飛んで着いた投稿を光らせる時間と、そのうち薄くなり始めるまでの時間（秒）。
 const FLASH_SECS: f64 = 1.0;
@@ -1227,11 +1221,6 @@ pub(crate) struct TanacodeApp {
     /// 頭に足した・縮めた・戻ったあと、見えている一番上に合わせ直す投稿（チャンネルの ID と、その投稿とずれ）。
     /// 行の高さを測り終えるか、利用者がスクロールしたら外す。
     pin: Option<(String, TopRow)>,
-    /// 閉じる要求を受けたとき、裏の片付けを待っている締め切り（画面の時刻・秒）。終わるか締め切りが来たら閉じる。
-    /// 待つ間は「worktree を片付けています」と知らせる（何も出ずに止まって見えないように）。
-    quit_after_cleanup: Option<f64>,
-    /// 片付けを待ったあとで、閉じる要求をもう送ったか（何度も送らない）。
-    quit_after_cleanup_sent: bool,
     /// ステータスバーの CPU とメモリ。最初に描くときに調べ始めます。
     system_stats: Option<crate::system_stats::Stats>,
     system_rx: Option<Receiver<crate::system_stats::Stats>>,
@@ -1280,21 +1269,14 @@ pub(crate) struct TanacodeApp {
     shield_focus: Option<ComposerKey>,
     /// 同梱した物の許諾の文の入口のページ（`.app` で動いているときだけ）。
     licenses_page: Option<PathBuf>,
-    /// 閉じるときの更新で待つ間に「更新せずに止めて閉じる」を選び、閉じに行っている。入れ替えず、続きの予約を外し、
-    /// 止めたエージェントに「途中で止まった」の印を付けるのは、閉じる直前（`prepare_quit`）。閉じるのを取りやめたら戻す。
-    quit_plain: bool,
     /// 日付の境の描き直し（`until_next_day`）に使う今の時刻（UNIX 秒。テストで差し替える）。
     day_clock: fn() -> u64,
-    /// 終わってから同じアプリを開き直す（入れ替えずに起動し直すとき）。テストでは本物を起動しないよう差し替える。
-    relauncher: fn() -> bool,
     /// エディタに保存していない変更があるまま閉じようとしたときの確認を出している。
     quit_dialog: bool,
     /// 確認で「保存せずに終了」を選んだ。
     quit_anyway: bool,
     /// 作業中のエージェントがいるまま閉じようとしたときの確認を出している。
     quit_busy_dialog: bool,
-    /// 確認で「止めて閉じる」を選んだ。
-    quit_busy_ok: bool,
     /// 検索のタブ。
     search: crate::search_view::SearchView,
     /// ファイル名で探して開く窓（⌘P）。
@@ -1866,8 +1848,6 @@ impl TanacodeApp {
             #[cfg(test)]
             channel_scroll_to: None,
             pin: None,
-            quit_after_cleanup: None,
-            quit_after_cleanup_sent: false,
             system_stats: None,
             system_rx: None,
             usage_files_at: None,
@@ -1902,18 +1882,10 @@ impl TanacodeApp {
             click_shield: None,
             shield_focus: None,
             licenses_page: None,
-            quit_plain: false,
             day_clock: store::now_secs,
-            // テストの中では本物を起動し直さない（`prepare_quit` を呼ぶテストが、終わったあとにアプリを開かないように）。
-            relauncher: if cfg!(test) {
-                || false
-            } else {
-                crate::app_update::relaunch_after_exit
-            },
             quit_dialog: false,
             quit_anyway: false,
             quit_busy_dialog: false,
-            quit_busy_ok: false,
             terminal_active: None,
             search: Default::default(),
             quick_open: Default::default(),
@@ -2393,7 +2365,7 @@ impl TanacodeApp {
     fn stamps(&self) -> Vec<Stamp> {
         stamp::all(&self.core.settings.stamps)
             .into_iter()
-            .filter(|stamp| !self.stamp_pending_removal(&stamp.name))
+            .filter(|stamp| !self.core.stamp_removing(&stamp.name))
             .collect()
     }
 
@@ -2489,12 +2461,10 @@ impl TanacodeApp {
         };
         let name = draft.name.trim();
         // 消すのを待っている同じ名前のスタンプは、先に本当に消してから足す。
-        let waiting = self.toasts.take_pending(
+        self.toasts.take_pending(
             |action| matches!(action, UndoAction::RemoveStamp(pending) if pending == name),
         );
-        for action in waiting {
-            self.commit_undoable(action);
-        }
+        self.on_core(|core| core.commit_removed_stamp(name));
         if let Err(error) = stamp::check_new_name(&self.core.settings.stamps, name) {
             let reason = error.text(&self.core.l);
             self.notify_error(reason.clone());
@@ -2513,17 +2483,9 @@ impl TanacodeApp {
     /// （それまでは画面から隠すだけ）。
     fn remove_stamp(&mut self, name: &str) {
         let text = self.core.l.t("stamp_removed").replace("{name}", name);
+        self.core.removing_stamps.push(name.to_owned());
         self.toasts
             .undoable(Icon::Trash, text, UndoAction::RemoveStamp(name.to_owned()));
-    }
-
-    /// 自作のスタンプを本当に消します。すでに付いているものは、名前の頭の字で描かれます。
-    fn remove_stamp_now(&mut self, name: &str) {
-        let before = self.core.settings.stamps.len();
-        self.core.settings.stamps.retain(|stamp| stamp.name != name);
-        if self.core.settings.stamps.len() != before {
-            self.save_settings();
-        }
     }
 
     /// 操作がうまくいったことを、トーストで知らせます。
@@ -2579,14 +2541,6 @@ impl TanacodeApp {
                 .agents
                 .get(self.current())
                 .map(|agent| agent.key.clone()),
-            removing_stamps: self
-                .toasts
-                .pending()
-                .filter_map(|action| match action {
-                    UndoAction::RemoveStamp(name) => Some(name.clone()),
-                    _ => None,
-                })
-                .collect(),
         }
     }
 
@@ -2809,6 +2763,12 @@ impl TanacodeApp {
                 }
                 Effect::OpenUrl(url) => self.ctx.open_url(egui::OpenUrl::new_tab(url)),
                 Effect::LanguageChanged => self.language_changed(),
+                Effect::Attention => {
+                    self.ctx
+                        .send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                            egui::UserAttentionType::Informational,
+                        ));
+                }
                 Effect::CloseWindow => {
                     self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -2916,30 +2876,19 @@ impl TanacodeApp {
     }
 
     fn start_mcp_connect(&mut self, index: usize) -> bool {
-        let shown = self.shown_now();
-        self.on_core(|core| core.start_mcp_connect(index, &shown))
+        self.on_core(|core| core.start_mcp_connect(index))
     }
 
     fn go_online(&mut self, index: usize) -> Result<(), &'static str> {
-        let shown = self.shown_now();
-        self.on_core(|core| core.go_online(index, &shown))
+        self.on_core(|core| core.go_online(index))
     }
 
     fn connect_mcp_on_open(&mut self, index: usize) {
-        let shown = self.shown_now();
-        self.on_core(|core| core.connect_mcp_on_open(index, &shown));
+        self.on_core(|core| core.connect_mcp_on_open(index));
     }
 
     fn cleanup_worktree(&mut self, key: &str) -> bool {
         self.on_core(|core| core.cleanup_worktree(key, None))
-    }
-
-    fn worktree_cleanup_done(&mut self, key: &str, outcome: CleanupOutcome) {
-        self.on_core(|core| core.worktree_cleanup_done(key, outcome));
-    }
-
-    fn finish_archive_deletes(&mut self) {
-        self.on_core(Core::finish_archive_deletes);
     }
 
     fn sync_status(&mut self, now: f64) {
@@ -3095,7 +3044,7 @@ impl TanacodeApp {
                 self.show_channel(position, true);
             }
             // 消すまでの間は隠していただけなので、トーストが無くなれば元どおりに出る。
-            UndoAction::RemoveStamp(_) => {}
+            UndoAction::RemoveStamp(name) => self.core.keep_stamp(&name),
             UndoAction::RemovedCard(card) => {
                 if let Err(error) = self.core.memo.set_card_removed(card, false) {
                     self.notify_failure("save_failed", error);
@@ -3153,7 +3102,9 @@ impl TanacodeApp {
     /// 取り消しのトーストが消えたので、操作を本当に行います（アーカイブとカードは、行ったときに済んでいる）。
     fn commit_undoable(&mut self, action: UndoAction) {
         match action {
-            UndoAction::RemoveStamp(name) => self.remove_stamp_now(&name),
+            UndoAction::RemoveStamp(name) => {
+                self.on_core(|core| core.commit_removed_stamp(&name));
+            }
             UndoAction::ArchivedAgent { .. }
             | UndoAction::ArchivedChannel { .. }
             | UndoAction::RemovedCard(_)
@@ -3163,20 +3114,6 @@ impl TanacodeApp {
             | UndoAction::RemovedBrowserHost(_)
             | UndoAction::RemovedReviewComment { .. } => {}
         }
-    }
-
-    /// 取り消しのトーストを待っている操作を、すべて本当に行います（アプリを閉じる前）。
-    fn commit_pending_undos(&mut self) {
-        for action in self.toasts.drain_pending() {
-            self.commit_undoable(action);
-        }
-    }
-
-    /// 消すのを待っている自作のスタンプか（トーストが消えるまで画面から隠す）。
-    fn stamp_pending_removal(&self, name: &str) -> bool {
-        self.toasts
-            .pending()
-            .any(|action| matches!(action, UndoAction::RemoveStamp(pending) if pending == name))
     }
 
     fn save_settings(&mut self) {
@@ -3912,44 +3849,6 @@ impl TanacodeApp {
             .values()
             .filter(|agent| !agent.departed && agent.channel == channel)
             .count()
-    }
-
-    /// アプリを閉じる前に、裏で片付けている worktree を待ちます（上限 `CLEANUP_EXIT_WAIT`）。途中で終わると、半端に消えた
-    /// フォルダが残り、エージェントの作業フォルダとブランチも外れないため。片付けた結果は保存する。
-    /// 古いアーカイブとして裏で消している最中のチャンネルも待ちます（片付けが終わって消し始めたものも含む）。
-    fn wait_worktree_cleanups(&mut self) {
-        let deadline = std::time::Instant::now() + CLEANUP_EXIT_WAIT;
-        while self.core.background_cleaning() && std::time::Instant::now() < deadline {
-            match self
-                .core
-                .worktree_cleanups
-                .1
-                .recv_timeout(Duration::from_millis(50))
-            {
-                Ok((key, result)) => self.worktree_cleanup_done(&key, result),
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-            self.finish_archive_deletes();
-        }
-    }
-
-    /// 閉じる要求で片付けを待っている間に、片付けが終わるか締め切りが来たら、もう一度閉じに行きます。
-    fn close_after_cleanup(&mut self, ctx: &egui::Context, now: f64) {
-        let Some(deadline) = self.quit_after_cleanup else {
-            return;
-        };
-        if self.quit_after_cleanup_sent {
-            return;
-        }
-        // 閉じるのを待っている間も、裏で消したチャンネルの結果を受け取る（受け取らないと待ちが終わらない）。
-        self.finish_archive_deletes();
-        if !self.core.background_cleaning() || now >= deadline {
-            self.quit_after_cleanup_sent = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        } else {
-            ctx.request_repaint_after(Duration::from_millis(200));
-        }
     }
 
     /// アーカイブしたチャンネルを一覧に戻します。開いているチャンネルと名前が重なれば、番号を付けます。
@@ -4971,22 +4870,10 @@ impl TanacodeApp {
         }
     }
 
-    fn save_all(&mut self) {
-        // 閉じる・アップデートの前に、まだ当てていない出来事を 1 度読み直して当てる（それでも読めなければ残せない。
-        // 読めない DB には書けないため）。
-        let now = self.screen_now();
-        for index in 0..self.core.agents.len() {
-            if !self.core.agents[index].unapplied.is_empty() {
-                self.apply_agent_events(index, now, true);
-            }
-        }
-        for index in 0..self.core.agents.len() {
-            self.save_agent(index);
-        }
-        for index in 0..self.core.channels.len() {
-            self.save_channel(index);
-        }
-        // 欄に出している書きかけも、下書きとして残す。
+    /// コアの保存（`save`）に続けて、欄に出している書きかけと、見ていた場所を残します。
+    fn save_all_with(&mut self, save: fn(&mut Core, &mut Shown)) {
+        let mut shown = self.shown_now();
+        self.on_core(|core| save(core, &mut shown));
         self.save_drafts();
         if let (Some(dir), Some(place)) = (&self.core.data_dir, self.last_place()) {
             place.save(dir);
@@ -6762,7 +6649,7 @@ impl TanacodeApp {
             return false;
         };
         let header = match hold {
-            Hold::Update => self.hold_after().texts().queued_header,
+            Hold::Update => self.core.hold_after().texts().queued_header,
             Hold::Worktree => "worktree_preparing_queued",
             Hold::Busy | Hold::Behind => "queued_header",
         };
@@ -7219,7 +7106,7 @@ impl TanacodeApp {
     /// 会話を今は圧縮できないわけ（文言の鍵）。アップデートの区切りを待つ間は、始めてもすぐ区切りで止まるので始めない。
     fn compact_refusal(&self, index: usize) -> Option<&'static str> {
         if self.core.update_holds() {
-            Some(self.hold_after().texts().compact_later)
+            Some(self.core.hold_after().texts().compact_later)
         } else {
             self.core.agents[index].busy.then_some("compact_busy")
         }
@@ -7470,13 +7357,6 @@ impl TanacodeApp {
             view.secrets
                 .retain(|number, _| cards.iter().any(|card| card.number == *number));
         }
-    }
-
-    /// 1 人のエージェントに届いた出来事を、届いた順に反映します（ファイルが変わったら真）。`retry_now` なら、読み直しの時刻を
-    /// 待たずに会話を読みます（閉じる前の `save_all`）。
-    fn apply_agent_events(&mut self, index: usize, now: f64, retry_now: bool) -> bool {
-        let mut shown = self.shown_at(now);
-        self.on_core(|core| core.apply_agent_events(index, &mut shown, retry_now))
     }
 
     // ---- 描画 ----
@@ -11127,9 +11007,13 @@ impl TanacodeApp {
             if self.core.update_holds() && !self.agent().inbox.iter().any(|d| d.typed().is_some()) {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = tokens::SP_8;
-                    wait_icon(self.hold_after()).show(ui, IconSize::Small, theme::TEXT_SECONDARY);
+                    wait_icon(self.core.hold_after()).show(
+                        ui,
+                        IconSize::Small,
+                        theme::TEXT_SECONDARY,
+                    );
                     ui.label(
-                        RichText::new(l.t(self.hold_after().texts().send_later))
+                        RichText::new(l.t(self.core.hold_after().texts().send_later))
                             .font(tokens::TextRole::Caption.font())
                             .color(theme::TEXT_SECONDARY),
                     );
@@ -13867,7 +13751,7 @@ impl TanacodeApp {
             Some(ConfirmChoice::Other) => true,
             Some(ConfirmChoice::Close) => {
                 self.quit_dialog = false;
-                self.abandon_update();
+                self.core.abandon_update();
                 false
             }
             None => false,
@@ -13883,47 +13767,6 @@ impl TanacodeApp {
     /// 待ち合わせを始めます（`update_wait`）。`now` は画面の時刻（秒）。
     fn begin_update(&mut self, now: f64) {
         self.begin_update_wait(now, crate::update_wait::AfterWait::Relaunch);
-    }
-
-    /// 閉じるときに更新する設定で、用意できた新しいバージョンがあるか（作業中のエージェントがいれば、閉じる前に区切りを待つ）。
-    fn updates_on_quit(&self) -> bool {
-        self.core.settings.update_on_quit
-            && self.core.updater.as_ref().is_some_and(|updater| {
-                matches!(updater.status(), crate::app_update::Status::Ready(_))
-            })
-    }
-
-    /// 待つ間と、待ち終わって閉じるまでの間の、待ち合わせの種類（入力欄の文や印を選ぶ）。
-    fn hold_after(&self) -> crate::update_wait::AfterWait {
-        self.core
-            .update_wait
-            .as_ref()
-            .map_or(self.core.wait_after, |wait| wait.after)
-    }
-
-    /// 待ち合わせの見回り（毎フレーム）。待つ間に動き出したエージェントにも合図を出し、全員の手が空いたら、
-    /// 続けるエージェントを控えて閉じます。上限を過ぎたら 1 度だけウインドウで知らせます。
-    fn update_wait_tick(&mut self, ctx: &egui::Context, now: f64) {
-        self.core.pause_busy_for_update();
-        if !self.core.update_waits_for_any() {
-            if let Some(wait) = self.core.update_wait.take() {
-                // 「閉じるときに更新」で閉じたなら、入れ替えて閉じる（起動し直さない。`prepare_quit` が入れ替える）。
-                self.core.update_relaunch = wait.after.relaunches();
-                self.core.update_resumes = wait.into_stopped();
-            }
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            return;
-        }
-        let Some(wait) = &mut self.core.update_wait else {
-            return;
-        };
-        if wait.take_alert(now) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
-                egui::UserAttentionType::Informational,
-            ));
-        }
-        // 区切りを待つ間も、止まったかを見に来る。
-        ctx.request_repaint_after(Duration::from_millis(500));
     }
 
     /// 待ち合わせの帯（Banner）。「n 人のエージェントの区切りを待っています」と、右に「アップデートをやめる」と
@@ -13977,9 +13820,9 @@ impl TanacodeApp {
             .and_then(|index| actions.get(index))
             .map(|(action, _)| *action);
         match clicked {
-            Some(UpdateWaitAction::Cancel) => self.cancel_update_wait(),
-            Some(UpdateWaitAction::QuitWithoutUpdate) => self.quit_without_update(ui.ctx()),
-            Some(UpdateWaitAction::StopNow) => self.stop_now_for_update(),
+            Some(UpdateWaitAction::Cancel) => self.core.cancel_update_wait(),
+            Some(UpdateWaitAction::QuitWithoutUpdate) => self.on_core(Core::quit_without_update),
+            Some(UpdateWaitAction::StopNow) => self.core.stop_now_for_update(),
             None => {}
         }
     }
@@ -13990,199 +13833,26 @@ impl TanacodeApp {
         // エディタに保存していない変更があれば、閉じるのを止めて聞く。
         if self.editor.unsaved_count() > 0 && !self.quit_anyway {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.core.quit_blocked();
             self.quit_dialog = true;
-        } else if self.core.background_cleaning() && self.quit_after_cleanup.is_none() {
-            // 裏で worktree を片付けている間は、閉じるのを止めて待つ（上限 `CLEANUP_EXIT_WAIT`）。待つことを画面に出す。
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.quit_after_cleanup = Some(now + CLEANUP_EXIT_WAIT.as_secs_f64());
-            self.toasts.info(self.core.l.t("worktree_cleaning_quit"));
-        } else if self.core.any_busy()
-            && !self.quit_busy_ok
-            && self.core.update_wait.is_none()
-            && self.updates_on_quit()
-        {
-            // 閉じるときに更新するなら、「再起動して更新」と同じく区切りで止めて続きの予約を入れ、入れ替えて閉じる。
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.begin_update_wait(now, crate::update_wait::AfterWait::Quit);
-        } else if self.core.any_busy() && !self.quit_busy_ok {
-            // 作業中のエージェントは、閉じると止まる（CLI はアプリの子なので、閉じたあとは続けられない）。
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.quit_busy_dialog = true;
-        } else {
-            self.prepare_quit();
-        }
-    }
-
-    /// 閉じるときの更新で待つ間の「更新せずに止めて閉じる」。前の「止めて閉じる」と同じく、作業中のエージェントを止め、
-    /// 更新せずに閉じます。続きの予約は外す（次に開いたときは「途中で止まった」）。
-    /// ここでは選んだことだけを控えて閉じに行き、片付けは閉じる直前に行う（保存の確認で取りやめたら、待ち合わせのまま続く）。
-    fn quit_without_update(&mut self, ctx: &egui::Context) {
-        if self.core.update_wait.is_none() {
             return;
         }
-        self.quit_plain = true;
-        self.quit_busy_ok = true;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-    }
-
-    /// 「更新せずに止めて閉じる」の片付け（閉じる直前）。合図を出したエージェントと、待ち終わって閉じるのを待っていた
-    /// エージェントの続きの予約を外す。「途中で止まった」の印は、区切りで止まったものと、待ち終えて続ける予定だったものに
-    /// だけ付ける（黙って取り残さない）。待つ間に頼みを最後まで終えたものには付けない。
-    /// まだ動いているものは、今までどおり動いたまま保存されて「途中で止まった」になる。
-    fn settle_quit_plain(&mut self) {
-        let mut stopped = std::mem::take(&mut self.core.update_resumes);
-        let mut asked = stopped.clone();
-        if let Some(wait) = self.core.update_wait.take() {
-            asked.extend(wait.asked_keys());
-            stopped.extend(wait.into_stopped());
-        }
-        for key in asked {
-            self.core.drop_update_resume(&key);
-        }
-        for key in stopped {
-            if let Some(agent) = self.core.agents.iter_mut().find(|agent| agent.key == key) {
-                agent.stopped_by_quit = true;
+        match self.on_core(|core| core.request_quit(now)) {
+            QuitAnswer::Ready => self.prepare_quit(),
+            QuitAnswer::Leaving => {}
+            answer => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.quit_busy_dialog |= answer == QuitAnswer::AskBusy;
             }
         }
     }
 
-    /// 「すぐ止めて入れ替える」。作業中のエージェントを今の止め方で止めます。止めたものも、起動し直したら続けます
-    /// （合図を出したエージェントの中止は、止まったに数える。`note_update_end`）。
-    fn stop_now_for_update(&mut self) {
-        for agent in self.core.agents.iter().filter(|agent| agent.busy) {
-            if let Some(handle) = &agent.cancel {
-                handle.cancel();
-            }
-        }
-    }
-
-    /// 言語サーバーを止めます（閉じる直前）。shutdown と exit を送り、[`LSP_QUIT_WAIT`] だけ待って、残った物は消す
-    /// （閉じるのを長く止めない）。
-    fn stop_language_servers(&self) {
-        let manager = self.core.lsp.clone();
-        if !manager.has_servers() {
-            return;
-        }
-        let (done, waiting) = std::sync::mpsc::channel();
-        let polite = manager.clone();
-        self.core.rt.spawn(async move {
-            polite.shutdown_all().await;
-            let _ = done.send(());
-        });
-        if waiting.recv_timeout(LSP_QUIT_WAIT).is_err() {
-            manager.kill_all();
-        }
-    }
-
-    /// アプリを閉じる直前の片付け（閉じる要求が通ったとき）。区切りを待つ間に閉じたなら、もう止まったエージェントも
-    /// 続けるものに入れ、起動し直したら続ける予約を入れてから保存します。用意できた新しいバージョンは、終わってから入れます。
+    /// アプリを閉じる直前の片付け（閉じる要求が通ったとき）。下書きは画面が持つので、コアの保存と停止の間で保存します。
     fn prepare_quit(&mut self) {
-        self.commit_pending_undos();
-        if self.quit_plain {
-            self.settle_quit_plain();
-        }
-        if let Some(wait) = self.core.update_wait.take() {
-            self.core.update_resumes.extend(wait.into_stopped());
-        }
-        // 閉じる直前なので、このアプリでは送らない。1 回だけの許可は、閉じると消えるので予約に持ち越す。
-        self.schedule_update_resumes(true);
-        self.save_all();
-        self.stop_language_servers();
-        let upgrading = !self.quit_plain
-            && (self.core.update_relaunch || self.core.settings.update_on_quit)
-            && self
-                .core
-                .updater
-                .as_ref()
-                .is_some_and(|updater| updater.upgrade_after_exit(self.core.update_relaunch));
-        // 入れ替える版が無いまま起動し直すとき（`restart_app`）は、終わってから同じアプリを開き直すだけ。
-        if self.core.update_relaunch && !upgrading {
-            (self.relauncher)();
-        }
-    }
-
-    /// アップデートをやめた。まだ止まっていないエージェントはそのまま続け、もう止まったものには続きの予約をすぐ送ります。
-    fn cancel_update_wait(&mut self) {
-        let Some(wait) = self.core.update_wait.take() else {
-            return;
-        };
-        for agent in &self.core.agents {
-            if wait.asked(&agent.key)
-                && let Some(handle) = &agent.cancel
-            {
-                handle.unpause();
-            }
-        }
-        self.core.update_resumes = wait.into_stopped();
-        self.abandon_update();
-    }
-
-    /// 閉じて入れ替えるのをやめた（閉じる前の確認で取りやめた、など）。区切りで止めたエージェントには、
-    /// このアプリですぐ続きの予約を送り、止めていた受け箱を動かします。
-    fn abandon_update(&mut self) {
-        self.core.update_relaunch = false;
-        // 「更新せずに止めて閉じる」で閉じに行っていたなら、それも取りやめる（待ち合わせは、そのまま続く）。
-        if std::mem::take(&mut self.quit_plain) {
-            self.quit_busy_ok = false;
-        }
-        // このアプリで続けるので、1 回だけの許可はメモリに残したまま（持ち越すと、写しが足されて 2 回通る）。
-        self.schedule_update_resumes(false);
-        self.core.resume_inbox = true;
-    }
-
-    /// 区切りで止めたエージェントに、アップデートのあとに続ける予約を入れます。予約は未来の時刻しか受けないので、
-    /// `update_wait::RESUME_AFTER_SECS` 秒あと。閉じる直前に入れれば、起動し直したアプリが送ります。
-    /// `carry_grants` が真なら（閉じる直前）、まだ使われていない 1 回だけの許可を予約に持ち越します。
-    fn schedule_update_resumes(&mut self, carry_grants: bool) {
-        let keys = std::mem::take(&mut self.core.update_resumes);
-        if keys.is_empty() {
-            return;
-        }
-        let now = store::now_secs();
-        for key in keys {
-            let Some(id) = self.core.ensure_update_resume(&key) else {
-                continue;
-            };
-            if !carry_grants {
-                continue;
-            }
-            // まだ使われていない 1 回だけの許可（待つ間に確認へ「許可」で答えたもの）を、予約と一緒に保存する。
-            // 起動し直すとメモリの許可は消え、同じ確認がもう一度出てしまうため。Engine からは外す（写しを残さない）。
-            // 起動し直すと断りの記録も消えるので、あとで断った MCP の起動の許可は、ここで除く。
-            let grants = self
-                .core
-                .agents
-                .iter()
-                .position(|agent| agent.key == key)
-                .map(|index| {
-                    let channel = self.core.channel_memo_env(index);
-                    let agent = &self.core.agents[index];
-                    let keeps = |detail: &PermissionDetail, at| match (detail, &agent.workspace) {
-                        (
-                            PermissionDetail::McpServer {
-                                fingerprint: Some(fingerprint),
-                                ..
-                            },
-                            Some(folder),
-                        ) => {
-                            mcp::AnsweredLaunch::of(channel.as_ref(), folder, fingerprint).keeps(at)
-                        }
-                        _ => true,
-                    };
-                    agent
-                        .permissions
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .take_unused_grants(keeps)
-                })
-                .unwrap_or_default();
-            if !grants.is_empty() {
-                self.core
-                    .scheduled
-                    .set_grants(&id, &crate::update_wait::grants_to_json(&grants, now));
-            }
-        }
-        self.core.schedule_checked = 0;
+        // 消えるのを待っていた「元に戻す」は、もう受けない。
+        self.toasts.drain_pending();
+        self.save_all_with(Core::prepare_quit);
+        self.on_core(Core::finish_quit);
     }
 
     /// 作業中のエージェントがいるまま閉じようとしたときの確認。閉じると止まり、次に開いたときに「途中で止まった」と出る。
@@ -14212,11 +13882,11 @@ impl TanacodeApp {
         let quit = choice == Some(ConfirmChoice::Confirm);
         if choice.is_some() && !quit {
             self.quit_busy_dialog = false;
-            self.abandon_update();
+            self.core.abandon_update();
         }
         if quit {
             self.quit_busy_dialog = false;
-            self.quit_busy_ok = true;
+            self.core.quit.busy_ok = true;
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
@@ -22586,31 +22256,7 @@ impl eframe::App for TanacodeApp {
     fn on_exit(&mut self) {
         let recorded = self.remote_app.stall().finish();
         self.save_profile_on_exit();
-        // 裏で片付けている worktree を、上限つきで待つ（半端に消えたフォルダを残さない）。
-        // 閉じる前に画面で待った（`quit_after_cleanup`）ときは、もう待たない（上限を 2 度待たない）。
-        if self.quit_after_cleanup.is_none() {
-            self.wait_worktree_cleanups();
-        }
-        // 立ち上げたままの CLI を閉じる（アップデートの区切りで閉じるときも、ここを通る）。会話ログを書き終えるよう、
-        // 止め終わるのを待ってから（どれも同時に止めるので、待つのは `LIVE_CLOSE_WAIT` ほど）、残りを止める。
-        // 手でオンラインにして起こしている途中のエージェントは、次の順で止まる。
-        // 1. `close_live` が世代を進める。起こし終えた CLI は、札（`WarmTicket::finish`）が置かずに止める側へ回す。
-        // 2. `wait_closing` は、その時点で止めている途中の糸を待つ（起こし終える前なら、まだ糸は無い）。
-        // 3. `stop_all_groups` が、見張っているプロセスグループをすべて止める。起こした CLI は起動したときに見張りに
-        //    入る（`ProcessGroupGuard::new`）ので、起こし終えていてもいなくても、ここで SIGTERM・SIGKILL で止まる。
-        // 4. 最後に非同期の実行環境が手放され、起こしている途中の仕事（と、その CLI の口）も落ちる。
-        for agent in &self.core.agents {
-            crate::provider::close_live(&agent.live, crate::provider::CloseCause::AppExit);
-        }
-        crate::provider::wait_closing();
-        // 裏のコマンドと monitor に、止める前の印を付ける。monitor は止まったことでは起こさず、まとめ待ちの行の知らせは
-        // 予約に残す。裏のコマンドには「アプリを閉じたので止めた」の知らせを予約に入れる（開き直したら届く）。
-        self.core.background.close();
-        // まとめ待ちの monitor の行を予約の表に書き、出力のファイルを片付ける。
-        self.core.background.shutdown_output();
-        // 動いている CLI（と、それが起動したコマンド）・MCP サーバー・裏のコマンドと monitor（孫まで）を、閉じたあとに
-        // 残さないよう止める。どれも見張りに入っているので、ここでまとめて 1 回（最大 `TERM_GRACE`）待って止める。
-        tools::stop_all_groups();
+        self.on_core(Core::shutdown);
         // ここまでに書き終えていなければ、少しだけ待つ。
         let _ = recorded.recv_timeout(std::time::Duration::from_millis(200));
         #[cfg(target_os = "macos")]
@@ -22657,6 +22303,9 @@ impl TanacodeApp {
                 viewport.close_requested(),
             )
         });
+        if self.core.quit.leaving {
+            return;
+        }
         let _span = self.remote_app.stall().advance(hidden);
         let now = self.core.clock.advance(frame);
         // 見えなくなったことは、届いた物を通知や既読に反映する前に伝える。戻ったことは下の `focus_changed` で伝える。
@@ -22712,7 +22361,10 @@ impl TanacodeApp {
                 crate::single_instance::bring_to_front(ctx);
             }
         }
-        self.close_after_cleanup(ctx, now);
+        // 終了してよいと決めたら、新しい作業も片付けも始めない。
+        if self.core.quit.leaving {
+            return;
+        }
         self.tick(ctx, now);
         // スマホの接続中とエージェントの作業中（スマホや claude.ai からのターンを含む）は、App Nap で遅らせない。
         self.awake
@@ -22746,9 +22398,6 @@ impl TanacodeApp {
         }
         let shown = self.shown_at(now);
         self.on_core(|core| core.tick(&shown, store::now_secs()));
-        if !self.core.channels.is_empty() && self.core.update_wait.is_some() {
-            self.update_wait_tick(ctx, now);
-        }
     }
 
     /// 読めなかった投稿と会話を、読み直してよくなる時刻に進めるよう頼みます。頼んだ時刻は次に進めると消えるので、
@@ -26950,6 +26599,39 @@ fn localized_text(l: &L10n, reason: &dyn crate::mcp_auth::Localized) -> String {
 /// テストがコアの処理を直接呼ぶための、今の画面の様子を添えて知らせまで行う関数。
 #[cfg(test)]
 impl TanacodeApp {
+    /// 閉じるときと同じく、取り消しのトーストを待っている操作をすべて本当に行います。
+    fn commit_pending_undos(&mut self) {
+        self.toasts.drain_pending();
+        self.on_core(Core::commit_removed_stamps);
+    }
+
+    /// 1 人のエージェントに届いた出来事を、届いた順に反映します（ファイルが変わったら真）。`retry_now` なら、読み直しの時刻を
+    /// 待たずに会話を読みます（閉じる前の `save_all`）。
+    fn apply_agent_events(&mut self, index: usize, now: f64, retry_now: bool) -> bool {
+        let mut shown = self.shown_at(now);
+        self.on_core(|core| core.apply_agent_events(index, &mut shown, retry_now))
+    }
+
+    fn finish_archive_deletes(&mut self) {
+        self.on_core(Core::finish_archive_deletes);
+    }
+
+    fn worktree_cleanup_done(&mut self, key: &str, outcome: crate::core::CleanupOutcome) {
+        self.on_core(|core| core.worktree_cleanup_done(key, outcome));
+    }
+
+    fn save_all(&mut self) {
+        self.save_all_with(Core::save_work);
+    }
+
+    fn close_after_cleanup(&mut self, now: f64) {
+        self.on_core(|core| core.close_after_cleanup(now));
+    }
+
+    fn wait_worktree_cleanups(&mut self) {
+        self.on_core(Core::wait_worktree_cleanups);
+    }
+
     /// 予約の時刻を見回り、時刻になったものを手の空いたエージェントに送ります（1 秒に 1 回）。
     fn schedule_tick(&mut self, now: f64) {
         self.schedule_tick_at(now, store::now_secs());
@@ -27254,12 +26936,12 @@ mod tests {
     use crate::core::gate_allows_delete;
     use crate::core::utc_parts;
     use crate::core::{
-        IdleFacts, IdleStep, InUseCheck, MAX_BUNDLE_CHARS, MAX_BUNDLED_POSTS, MAX_QUOTE_CHARS,
-        NOTICE_TEXT_CHARS, PLACE_THREAD_CHARS, PLAN_MODE_REMOVED_NOTE, PREVIEWS_MADE, PrepareEvent,
-        Preparing, PruneWait, READ_RETRY_FIRST, READ_RETRY_MAX, RELEASE_CONVERSATION_AFTER,
-        RestartReply, SetupBlock, UNMENTIONED_NOTE, UNMENTIONED_SEPARATOR, WALL_CLOCK_CHECK,
-        fit_notice, idle_deadline, idle_step, later_failure, post_in_history, read_retry_wait,
-        with_plan_mode_note,
+        CLEANUP_EXIT_WAIT, CleanupOutcome, IdleFacts, IdleStep, InUseCheck, MAX_BUNDLE_CHARS,
+        MAX_BUNDLED_POSTS, MAX_QUOTE_CHARS, NOTICE_TEXT_CHARS, PLACE_THREAD_CHARS,
+        PLAN_MODE_REMOVED_NOTE, PREVIEWS_MADE, PrepareEvent, Preparing, PruneWait,
+        READ_RETRY_FIRST, READ_RETRY_MAX, RELEASE_CONVERSATION_AFTER, RestartReply, SetupBlock,
+        UNMENTIONED_NOTE, UNMENTIONED_SEPARATOR, WALL_CLOCK_CHECK, fit_notice, idle_deadline,
+        idle_step, later_failure, post_in_history, read_retry_wait, with_plan_mode_note,
     };
     use crate::judge::TaskSource;
     use crate::part::Cited;
@@ -32129,7 +31811,7 @@ mod tests {
                 .unwrap()
                 .grant(command.clone());
             app.core.update_resumes = vec![key.clone()];
-            app.schedule_update_resumes(true);
+            app.core.schedule_update_resumes(true);
             let resume = app.core.scheduled.list(Some(&key)).remove(0);
             let grants = crate::update_wait::grants_from_json(
                 &app.core.scheduled.grants(&resume.id),
@@ -32172,15 +31854,9 @@ mod tests {
             if !matches!(state(app), mcp::ServerState::Denied) {
                 app.core.agents[index].mcp.retry("s");
             }
-            let shown = app.shown_now();
-            let (env, _) = app.core.launch_env(
-                index,
-                folder.clone(),
-                (&connection, model),
-                None,
-                "",
-                &shown,
-            );
+            let (env, _) =
+                app.core
+                    .launch_env(index, folder.clone(), (&connection, model), None, "");
             let task = app
                 .core
                 .rt
@@ -35270,7 +34946,7 @@ mod tests {
         assert!(app.core.update_relaunch);
         assert_eq!(app.core.update_resumes, vec![key.clone()]);
         // 閉じる直前に、起動し直したら続ける予約を入れる。
-        app.schedule_update_resumes(true);
+        app.core.schedule_update_resumes(true);
         assert!(app.core.update_resumes.is_empty());
         let resumes: Vec<_> = app
             .core
@@ -35527,7 +35203,7 @@ mod tests {
         app.deliver_answers(1.0);
         assert_eq!(app.agent().inbox[0].grant.as_ref(), Some(&detail));
         // アップデートをやめて、そのまま続けた走りが許可を使った。
-        app.cancel_update_wait();
+        app.core.cancel_update_wait();
         assert!(app.agent().permissions.lock().unwrap().take_grant(&detail));
         app.agent().tx.send(UiEvent::Finished).unwrap();
         app.handle_events(2.0);
@@ -36133,7 +35809,7 @@ mod tests {
             .answer_shown_permission(PermissionAnswer::Allow);
         app.deliver_answers(2.0);
         // 帯の「アップデートをやめる」。続きはこのアプリですぐ送る。
-        app.cancel_update_wait();
+        app.core.cancel_update_wait();
         app.agent_mut().finish_run(3.0);
         app.core.scheduled.tick(store::now_secs() + 5);
         app.core.schedule_checked = 0;
@@ -36201,7 +35877,7 @@ mod tests {
         // 人が `@` で添えた resource も、積み直した依頼に持っている（始め直すときに渡す）。
         assert_eq!(app.agent().inbox[0].mcp_resources, [issue_123()]);
         // アップデートをやめた。Runtime は区切りを待つのをやめて終える（`Boundary::resumed`）。
-        app.cancel_update_wait();
+        app.core.cancel_update_wait();
         app.agent().tx.send(UiEvent::Finished).unwrap();
         app.handle_events(1.0);
         // 積み直した依頼を、受け箱からそのまま（同じスキルと引数で）始める。
@@ -36309,7 +35985,7 @@ mod tests {
         let mut queued = queued;
         queued.after_update = false;
         app.core.agents[0].inbox.clear();
-        app.cancel_update_wait();
+        app.core.cancel_update_wait();
         app.deliver_unless(0, queued, 3.0, false);
         assert!(app.agent().busy);
         assert!(app.agent().invoked_prompt.is_none(), "依頼の env に渡した");
@@ -38522,7 +38198,7 @@ mod tests {
         harness.run_steps(1);
         let app = harness.state_mut();
         // 押したときは閉じに行くだけで、片付けは閉じる直前に行う。
-        assert!(app.quit_plain && app.quit_busy_ok);
+        assert!(app.core.quit.plain && app.core.quit.busy_ok);
         app.prepare_quit();
         assert!(app.core.update_wait.is_none());
         assert_eq!(update_resumes_of(app, &key), 0);
@@ -38561,7 +38237,7 @@ mod tests {
         let app = harness.state();
         // 旗は戻り、待ち合わせ（帯と区切りの合図）は続いている。
         assert!(!app.quit_dialog);
-        assert!(!app.quit_plain && !app.quit_busy_ok);
+        assert!(!app.core.quit.plain && !app.core.quit.busy_ok);
         assert!(app.core.update_wait.is_some());
         assert!(token.pausing());
     }
@@ -38576,8 +38252,7 @@ mod tests {
         // 区切りを待つ間に、頼みを最後まで終えた。
         app.agent().tx.send(UiEvent::Finished).unwrap();
         app.handle_events(1.0);
-        let ctx = app.ctx.clone();
-        app.quit_without_update(&ctx);
+        app.on_core(Core::quit_without_update);
         app.prepare_quit();
         assert!(!app.agent().stopped_by_quit);
         assert!(!app.agent().to_stored().interrupted);
@@ -38592,10 +38267,9 @@ mod tests {
         app.begin_update_wait(0.0, crate::update_wait::AfterWait::Quit);
         app.agent().tx.send(UiEvent::Paused).unwrap();
         app.handle_events(1.0);
-        let ctx = app.ctx.clone();
-        app.quit_without_update(&ctx);
-        app.abandon_update();
-        assert!(!app.quit_plain);
+        app.on_core(Core::quit_without_update);
+        app.core.abandon_update();
+        assert!(!app.core.quit.plain);
         assert_eq!(update_resumes_of(&app, &key), 1);
         assert!(!app.agent().stopped_by_quit);
     }
@@ -38631,8 +38305,7 @@ mod tests {
         app.agent().tx.send(UiEvent::Paused).unwrap();
         app.handle_events(1.0);
         assert_eq!(update_resumes_of(&app, &key), 1);
-        let ctx = app.ctx.clone();
-        app.quit_without_update(&ctx);
+        app.on_core(Core::quit_without_update);
         app.prepare_quit();
         assert_eq!(update_resumes_of(&app, &key), 0);
         // 黙って取り残さず、まだ動いていたものと同じく「途中で止まった」の印を付けて保存する。
@@ -38646,7 +38319,7 @@ mod tests {
         // このテストだけの数え（本物は起動し直さない）。
         static RELAUNCHED: AtomicUsize = AtomicUsize::new(0);
         let (mut app, _answered, _dir) = sample_app(true);
-        app.relauncher = || {
+        app.core.relauncher = || {
             RELAUNCHED.fetch_add(1, Ordering::SeqCst);
             true
         };
@@ -38742,7 +38415,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static RELAUNCHED: AtomicUsize = AtomicUsize::new(0);
         let (mut app, _answered, _dir) = sample_app(true);
-        app.relauncher = || {
+        app.core.relauncher = || {
             RELAUNCHED.fetch_add(1, Ordering::SeqCst);
             true
         };
@@ -38827,8 +38500,11 @@ mod tests {
         app.core.update_wait = None;
         app.core.wait_after = crate::update_wait::AfterWait::Restart;
         app.core.update_resumes = vec![app.agent().key.clone()];
-        assert_eq!(app.hold_after().texts().send_later, "restart_send_later");
-        assert_eq!(wait_icon(app.hold_after()), Icon::Reload);
+        assert_eq!(
+            app.core.hold_after().texts().send_later,
+            "restart_send_later"
+        );
+        assert_eq!(wait_icon(app.core.hold_after()), Icon::Reload);
         app.shown_view_mut().input = "続きもお願い".to_owned();
         app.send(2.0);
         assert_eq!(
@@ -38838,10 +38514,10 @@ mod tests {
         // 閉じるときの更新では、次に開いたときに送る、の文。
         app.core.wait_after = crate::update_wait::AfterWait::Quit;
         assert_eq!(
-            app.hold_after().texts().send_later,
+            app.core.hold_after().texts().send_later,
             "update_send_later_quit"
         );
-        assert_eq!(wait_icon(app.hold_after()), Icon::Download);
+        assert_eq!(wait_icon(app.core.hold_after()), Icon::Download);
     }
 
     #[test]
@@ -39236,7 +38912,7 @@ mod tests {
         app.begin_update(0.0);
         assert!(token.pausing());
         // まだ止まっていないうちにやめると、合図を取り消し、予約は入れない。
-        app.cancel_update_wait();
+        app.core.cancel_update_wait();
         assert!(!token.pausing());
         assert!(app.core.update_wait.is_none() && !app.core.update_relaunch);
         assert!(app.core.scheduled.list(Some(&key)).is_empty());
@@ -39244,7 +38920,7 @@ mod tests {
         app.begin_update(1.0);
         app.agent().tx.send(UiEvent::Paused).unwrap();
         app.handle_events(2.0);
-        app.cancel_update_wait();
+        app.core.cancel_update_wait();
         assert!(!app.core.update_holds());
         assert!(
             app.core
@@ -57683,21 +57359,21 @@ mod tests {
         app.on_close_requested(&ctx, 1.0);
         // 閉じるのを止めて、待つことを画面に出す。
         assert_eq!(
-            app.quit_after_cleanup,
+            app.core.quit.cleanup_deadline,
             Some(1.0 + CLEANUP_EXIT_WAIT.as_secs_f64())
         );
         let waiting = app.core.l.t("worktree_cleaning_quit");
         assert!(app.toasts.texts().iter().any(|text| text == &waiting));
         // 片付けている間は、まだ閉じに行かない。
-        app.close_after_cleanup(&ctx, 2.0);
-        assert!(!app.quit_after_cleanup_sent);
+        app.close_after_cleanup(2.0);
+        assert!(!app.core.quit.cleanup_sent);
         // 締め切りが来たら閉じに行く（1 度だけ）。終わったときも同じ。
-        app.close_after_cleanup(&ctx, 1.0 + CLEANUP_EXIT_WAIT.as_secs_f64());
-        assert!(app.quit_after_cleanup_sent);
+        app.close_after_cleanup(1.0 + CLEANUP_EXIT_WAIT.as_secs_f64());
+        assert!(app.core.quit.cleanup_sent);
         // 2 度目の閉じる要求では、もう止めずに閉じる直前の片付けへ進む。
         app.on_close_requested(&ctx, 40.0);
         assert_eq!(
-            app.quit_after_cleanup,
+            app.core.quit.cleanup_deadline,
             Some(1.0 + CLEANUP_EXIT_WAIT.as_secs_f64())
         );
     }
@@ -59742,7 +59418,7 @@ mod tests {
         let app = ollama_app(dir.path());
         let stamps: Vec<(String, String)> = app
             .core
-            .agent_stamps(&app.shown_now())
+            .agent_stamps()
             .into_iter()
             .map(|stamp| (stamp.name, stamp.meaning))
             .collect();
@@ -61569,6 +61245,40 @@ mod tests {
             .viewport_commands
             .remove(&egui::ViewportId::ROOT)
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn 未保存のファイルで止まった後にもう一度閉じると_下書きも保存し_起動し直しは_1_度だけ() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static RELAUNCHED: AtomicUsize = AtomicUsize::new(0);
+        let dir = workspace();
+        let data = tempfile::tempdir().unwrap();
+        let mut app = open_store(dir.path(), data.path());
+        app.core.relauncher = || {
+            RELAUNCHED.fetch_add(1, Ordering::SeqCst);
+            true
+        };
+        let stopped = |commands: &[egui::ViewportCommand]| {
+            commands.contains(&egui::ViewportCommand::CancelClose)
+        };
+        let file = dir.path().join("README.md");
+        app.editor.open(dir.path(), &file);
+        app.editor.replace_text_for_test(0, "書きかけ");
+        app.begin_update(0.0);
+        assert!(stopped(&hidden_logic(&mut app, true)));
+        assert!(app.quit_dialog && !app.core.quit.leaving);
+        assert_eq!(RELAUNCHED.load(Ordering::SeqCst), 0);
+        // 「保存せずに終了」を選んだ。
+        app.quit_dialog = false;
+        app.quit_anyway = true;
+        app.channel_input = "下書き".to_owned();
+        for _ in 0..2 {
+            assert!(!stopped(&hidden_logic(&mut app, true)));
+        }
+        assert_eq!(RELAUNCHED.load(Ordering::SeqCst), 1);
+        drop(app);
+        let app = open_store(dir.path(), data.path());
+        assert_eq!(app.channel_input, "下書き");
     }
 
     #[test]

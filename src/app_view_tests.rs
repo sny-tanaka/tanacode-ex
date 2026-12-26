@@ -603,7 +603,7 @@ fn 英語の画面では_スタンプとメモの履歴を英語で出す() {
             name: name.to_owned(),
             meaning: String::new(),
         });
-        assert!(!added);
+        assert!(added.is_err());
         assert!(!has_japanese(&app.last_error), "{}", app.last_error);
     }
     let l = app.l.clone();

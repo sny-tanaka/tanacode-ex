@@ -772,7 +772,11 @@ impl TanacodeApp {
                 seq: agent.queue_seq,
             };
         }
-        self.open_request(index, &mut out.request, entry_quote::closed(quote.as_ref()));
+        self.open_request(
+            index,
+            &mut out.request,
+            crate::core::closed_quote(quote.as_ref()),
+        );
         self.core.agents[index].mentioned_resources = resources;
         let item = ChatItem::User(out.shown);
         let task = crate::judge::Task::User(out.parts);

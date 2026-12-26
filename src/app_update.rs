@@ -209,7 +209,7 @@ impl Updater {
         bundle: PathBuf,
         current: &str,
         data_dir: Option<PathBuf>,
-        repaint: Option<eframe::egui::Context>,
+        repaint: Option<crate::wake::Repaint>,
     ) -> Self {
         let brew = find_brew(Path::exists);
         let run = brew.clone().map(runner);
@@ -222,7 +222,7 @@ impl Updater {
         data_dir: Option<PathBuf>,
         brew: Option<PathBuf>,
         run: Option<BrewRunner>,
-        repaint: Option<eframe::egui::Context>,
+        repaint: Option<crate::wake::Repaint>,
     ) -> Self {
         let inner = Arc::new(Mutex::new(Inner {
             status: Status::Detecting,

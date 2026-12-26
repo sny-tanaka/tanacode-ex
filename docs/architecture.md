@@ -47,7 +47,7 @@ eframe/egui UI
 |---|---|
 | `src/main.rs` | 起動と、接続先の種類（`ProviderKind`） |
 | `src/app.rs` | 画面。3 ペインとタイトルバー・ステータスバーを組み、セッションごとに Runtime の出来事（`UiEvent`）を受けて描く。会話の進行は持たない |
-| `src/core/` | 画面から切り離すデータと処理（`Core`）。設定、データベース、予約のデータ、チャンネルと投稿（保存、既読、範囲の読み込み）、エージェントの会話と作業の状態（`Agent`）、投稿から配達と作業の開始まで、エージェントから届いた出来事と、確認や質問への回答、エージェントとチャンネルの増減、worktree の用意と片付け、古いアーカイブの片付けと、画面が伝える閲覧の状態（`Viewing`）、時計（`Clock`）を持つ。egui と eframe は使わず、操作は `Command` で受け、画面だけができることは `Effect` で頼む。`TanacodeApp` が `core` として 1 つだけ持つ。残りを移す順番は [core-separation.md](core-separation.md) |
+| `src/core/` | 画面から切り離すデータと処理（`Core`）。設定、データベース、予約のデータ、チャンネルと投稿（保存、既読、範囲の読み込み）、エージェントの会話と作業の状態（`Agent`）、投稿から配達と作業の開始まで、エージェントから届いた出来事と、確認や質問への回答、エージェントとチャンネルの増減、worktree の用意と片付け、古いアーカイブの片付け、予約とステータス、設定のツールと、画面が伝える閲覧の状態（`Viewing`）、時計（`Clock`）を持つ。egui と eframe は使わず、操作は `Command` で受け、画面だけができることは `Effect` で頼む。`TanacodeApp` が `core` として 1 つだけ持つ。残りを移す順番は [core-separation.md](core-separation.md) |
 | `src/theme.rs` | tanacode に合わせた配色と文字の大きさ |
 | `src/tokens.rs` | デザインシステム（`docs/design/system/`）の段。余白・角丸・高さ・幅・文字の役割・影・動き・透明度をかけた色 |
 | `src/fonts.rs` | 同梱の書体（UI は Slack と同じ Lato と Noto Sans JP、等幅は JetBrains Mono） |

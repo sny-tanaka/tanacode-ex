@@ -12,48 +12,7 @@ use crate::{
     store::{self, NoticeKind},
     tools::{ToolResult, truncate_chars},
 };
-use std::{
-    collections::VecDeque,
-    path::{Path, PathBuf},
-};
-use tokio::sync::oneshot;
-
-/// 出来事を 1 つ反映した結果。
-#[derive(Default)]
-pub(crate) struct Applied {
-    /// 作業フォルダのファイルが変わったかもしれない。
-    pub files_changed: bool,
-    /// 画面側で進める残り。次の出来事の前に処理する。
-    pub handed: Option<Handed>,
-}
-
-impl Applied {
-    fn hand(handed: Handed) -> Self {
-        Self {
-            files_changed: false,
-            handed: Some(handed),
-        }
-    }
-}
-
-/// コアだけでは終わらず、画面側で進める出来事。
-pub(crate) enum Handed {
-    /// ツールへの返事。画面側の後始末（`Effect`）が済んでから送る。
-    Answer {
-        answer: oneshot::Sender<ToolResult>,
-        result: ToolResult,
-    },
-    /// エージェントの追加やアーカイブ（表示中の場所も変わる）。
-    Manage(runtime::ManageRequest),
-    /// 設定のツール（設定画面を開くことがある）。
-    Configure(crate::config_tools::ConfigRequest),
-    /// MCP の接続が終わった（入力欄の文を送り直すことがある）。
-    McpConnected,
-    /// Remote Control のセッションが終わった（アーカイブすることがある）。
-    RemoteEnded(provider::RemoteEnd),
-    /// 受け持つ言語サーバーの無いファイルを書いた（プラグインを勧めることがある）。
-    UnservedFile(PathBuf),
-}
+use std::{collections::VecDeque, path::Path};
 
 /// 会話の中身を使わずに答えられる頼み（答えの口を持ち、会話の行にも履歴にも触れない）。会話を読めない間も先に答える。
 /// 途中の依頼が届いた知らせは会話に行を足すので、入らない。
@@ -80,7 +39,7 @@ impl Core {
     /// ツールの結果など）は、会話を読んでから反映します（取りこぼさない）。読めなければ残し、間を空けて読み直します（見出しだけの
     /// 会話に反映すると、履歴の二重やツールの結果の取りこぼしになる）。会話の中身が不要な頼み（答えの口を持つ物）は、読めなくても
     /// 先に答えます。`retry_now` なら、読み直しの時刻を待たずに会話を読みます（閉じる前の `save_all`）。
-    pub(crate) fn take_events(&mut self, index: usize, now: f64, retry_now: bool) -> Vec<UiEvent> {
+    fn take_events(&mut self, index: usize, now: f64, retry_now: bool) -> Vec<UiEvent> {
         let agent = &mut self.agents[index];
         agent.unapplied.extend(agent.rx.try_iter());
         if agent.unapplied.is_empty() {
@@ -100,9 +59,24 @@ impl Core {
         }
     }
 
-    /// `take_events` で取り出した出来事を 1 つ反映します。画面側で進める物（[`Handed`]）が返ったら、呼ぶ側は次の出来事に進む前に
-    /// 処理します（1 人のエージェントの出来事の順番を保つため）。
-    pub(crate) fn apply_event(&mut self, index: usize, event: UiEvent, shown: &Shown) -> Applied {
+    /// エージェントに届いた出来事を、届いた順に反映します（ファイルが変わったかもしれなければ真）。見ていたエージェントを
+    /// アーカイブしたら `shown` も移した先に変え、続く出来事はそこを見ているものとして反映します。
+    pub(crate) fn apply_agent_events(
+        &mut self,
+        index: usize,
+        shown: &mut Shown,
+        retry_now: bool,
+    ) -> bool {
+        let mut files_changed = false;
+        for event in self.take_events(index, shown.now, retry_now) {
+            files_changed |= self.apply_event(index, event, shown);
+        }
+        files_changed
+    }
+
+    /// `take_events` で取り出した出来事を 1 つ反映します。ツールへの返事もここで送ります。画面側の後始末（`Effect`）は、この後に
+    /// 続けて行われます。
+    pub(crate) fn apply_event(&mut self, index: usize, event: UiEvent, shown: &mut Shown) -> bool {
         let mut requeued_images = Vec::new();
         // `Agent::apply` だけでは答えられない物を、先に処理する。
         let event = match event {
@@ -139,32 +113,30 @@ impl Core {
                     shown,
                 );
                 let _ = request.answer.send(result);
-                return Applied::default();
+                return false;
             }
             UiEvent::React(request) => {
                 let result = self.agent_react(index, &request, shown);
                 let _ = request.answer.send(result);
-                return Applied::default();
+                return false;
             }
             UiEvent::PostsRead(read) => {
                 let key = self.agents[index].key.clone();
                 self.mark_posts_read(&key, &read);
-                return Applied::default();
+                return false;
             }
             UiEvent::Undelivered(left) => {
                 self.keep_undelivered(index, left);
-                return Applied::default();
+                return false;
             }
             UiEvent::Steer(news) => {
                 self.steer_news(index, news);
-                return Applied::default();
+                return false;
             }
             UiEvent::Change(request) => {
                 let result = self.agent_change(index, &request);
-                return Applied::hand(Handed::Answer {
-                    answer: request.answer,
-                    result,
-                });
+                let _ = request.answer.send(result);
+                return false;
             }
             UiEvent::Read(request) => {
                 // 変更（git）を読むのは時間がかかることがあるので、画面を止めないよう別のスレッドで。
@@ -193,7 +165,7 @@ impl Core {
                             let _ = request.answer.send(error);
                         }
                     }
-                    return Applied::default();
+                    return false;
                 }
                 // ほかのエージェントの会話を読むツールは、その会話を先に読んでおく。読めなければ、
                 // 「最近の会話なし」と取り違えないよう、読めなかったことを返す。
@@ -204,7 +176,7 @@ impl Core {
                     let _ = request.answer.send(ToolResult::error(format!(
                         "@{name} の会話を読み込めませんでした。"
                     )));
-                    return Applied::default();
+                    return false;
                 }
                 // 投稿の履歴は DB から読むので、読むチャンネルの、まだ書いていない投稿の変更を先に書く。
                 // 書けなかったチャンネルは手元から読む（書けなかった変更を抜かした答えを返さない）。
@@ -213,9 +185,13 @@ impl Core {
                 let sources = self.post_sources(unwritten);
                 let result = self.agent_read_from(index, &request.kind, &sources);
                 let _ = request.answer.send(result);
-                return Applied::default();
+                return false;
             }
-            UiEvent::Manage(request) => return Applied::hand(Handed::Manage(request)),
+            UiEvent::Manage(request) => {
+                let result = self.agent_manage(index, &request.kind, shown);
+                let _ = request.answer.send(result);
+                return false;
+            }
             UiEvent::AskMaster(request) => {
                 let result = self.deliver_master_ask(
                     index,
@@ -225,32 +201,44 @@ impl Core {
                     shown,
                 );
                 let _ = request.answer.send(result);
-                return Applied::default();
+                return false;
             }
-            UiEvent::Configure(request) => return Applied::hand(Handed::Configure(request)),
+            UiEvent::Configure(request) => {
+                let result = self.agent_configure(index, &request, shown);
+                let _ = request.answer.send(result);
+                return false;
+            }
             // 質問と確認はすぐ返す。チャンネルで頼まれた作業なら、きっかけの投稿のスレッドに
             // カードを付けた投稿として出し、そうでなければセッションの画面のカードに出す。
             UiEvent::Permission(request) => {
                 let Some(request) = self.post_permission_card(index, request, shown) else {
-                    return Applied::default();
+                    return false;
                 };
                 self.agents[index].offer_permission(request, &self.l);
-                return Applied::default();
+                return false;
             }
             UiEvent::UsageLimit(hit) => {
                 self.usage_limit_hit(index, &hit, store::now_secs());
-                return Applied::default();
+                return false;
             }
-            UiEvent::McpConnected => return Applied::hand(Handed::McpConnected),
+            UiEvent::McpConnected => {
+                let agent = &mut self.agents[index];
+                agent.mcp_connecting = false;
+                // 待つ間にサーバーを止めていれば（オフライン・アーカイブ）、番号が無いので送り直さない。
+                let wait = agent.connect_wait.take();
+                let agent = agent.key.clone();
+                self.effects.push(Effect::McpConnected { agent, wait });
+                return false;
+            }
             // `@` で添えたつもりの resource を読めなかった。依頼はそのまま送ったので、会話と知らせに出す。
             UiEvent::McpResourcesUnread(mentions) => {
                 self.notify_unattached(index, "mcp_resources_unread", &mentions);
-                return Applied::default();
+                return false;
             }
             // 積んでから始めるまでに人格を替えて、Runtime が外した物。
             UiEvent::McpResourcesDenied(mentions) => {
                 self.notify_unattached(index, "mcp_resource_persona_denied", &mentions);
-                return Applied::default();
+                return false;
             }
             UiEvent::WarmUpFailed(reason) => {
                 let text = self
@@ -262,18 +250,21 @@ impl Core {
                     kind: NoticeKind::Error,
                 });
                 self.effects.push(Effect::Error(text));
-                return Applied::default();
+                return false;
             }
             // Remote Control のセッションの ID は、エージェントごとに保存する（アプリを起こし直しても付け直す）。
             UiEvent::RemoteSession(id) => {
                 self.save_remote_session(index, id.as_deref());
-                return Applied::default();
+                return false;
             }
-            UiEvent::RemoteEnded(end) => return Applied::hand(Handed::RemoteEnded(end)),
+            UiEvent::RemoteEnded(end) => {
+                self.remote_ended(index, end, shown);
+                return false;
+            }
             // スマホ・claude.ai から使ったのも「使った」に数える（使わない時間で閉じるまでを数え直す）。
             UiEvent::RemoteTurnEnded => {
                 self.agents[index].last_active = store::now_secs();
-                return Applied::default();
+                return false;
             }
             // スマホ・claude.ai から依頼が来た。手が空いていれば、この会話の依頼として引き取る（作業中なら、
             // 作業が終わったときに引き取る）。
@@ -284,7 +275,7 @@ impl Core {
                     self.log_remote(index, &prompt);
                 }
                 self.adopt_remote_request(index, shown);
-                return Applied::default();
+                return false;
             }
             UiEvent::RemoteSection(prompt) => {
                 self.log_remote(index, &prompt);
@@ -321,10 +312,10 @@ impl Core {
             }
             UiEvent::Question(request) => {
                 let Some(request) = self.post_question_card(index, request, shown) else {
-                    return Applied::default();
+                    return false;
                 };
                 self.agents[index].offer_question(request, &self.l);
-                return Applied::default();
+                return false;
             }
             UiEvent::OutsideFile {
                 path,
@@ -332,12 +323,16 @@ impl Core {
                 refused,
             } => {
                 self.note_outside_file(index, &path, access, refused);
-                return Applied::default();
+                return false;
             }
-            UiEvent::UnservedFile { path } => return Applied::hand(Handed::UnservedFile(path)),
+            UiEvent::UnservedFile { path } => {
+                let agent = self.agents[index].key.clone();
+                self.effects.push(Effect::UnservedFile { agent, path });
+                return false;
+            }
             UiEvent::ProviderConversation { kind, id } => {
                 self.record_provider_conversation(kind, &id);
-                return Applied::default();
+                return false;
             }
             other => other,
         };
@@ -405,10 +400,7 @@ impl Core {
             // 作業中に届いたスマホ・claude.ai からの依頼を、報告・受け箱より先に引き取る（CLI はもうその
             // ターンを進めている）。報告と受け箱は、その依頼が終わったときに進める。
             if self.adopt_remote_request(index, shown) {
-                return Applied {
-                    files_changed,
-                    handed: None,
-                };
+                return files_changed;
             }
             // 動いている間に人がアクティブに戻っていたら、その間のことを報告させる。
             if std::mem::take(&mut self.agents[index].report_pending) {
@@ -419,10 +411,7 @@ impl Core {
                 self.start_from_inbox(index, shown);
             }
         }
-        Applied {
-            files_changed,
-            handed: None,
-        }
+        files_changed
     }
 
     /// モデルに渡らないまま終わった依頼を控えます（アプリを開き直しても次の依頼で渡すよう、DB にも書く）。

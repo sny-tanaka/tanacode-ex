@@ -1,6 +1,6 @@
 //! エージェントとチャンネルの増減（作成、アーカイブ、復元）と、マスターの交代。
 
-use super::{Agent, ArchivedAgent, Core, Effect};
+use super::{Agent, ArchivedAgent, Core, Effect, Shown, ViewedPlace};
 use crate::{
     avatar_id::Avatar,
     channel::{self, Channel},
@@ -361,7 +361,12 @@ impl Core {
     }
 
     /// チャンネルマスターからの、エージェントを作るかアーカイブする依頼に答えます。自分のチャンネルだけを変えられます。
-    pub(crate) fn agent_manage(&mut self, index: usize, kind: &runtime::ManageKind) -> ToolResult {
+    pub(crate) fn agent_manage(
+        &mut self,
+        index: usize,
+        kind: &runtime::ManageKind,
+        shown: &mut Shown,
+    ) -> ToolResult {
         let Some(channel) = self.mastered_channel(index) else {
             return ToolResult::error(
                 "エージェントの作成とアーカイブができるのは、チャンネルマスターだけです。",
@@ -452,7 +457,7 @@ impl Core {
                         "@{name} は作業中のため、アーカイブできません。"
                     ));
                 }
-                if !self.archive_agent(target) {
+                if !self.archive_agent(target, shown) {
                     return ToolResult::error(format!("@{name} をアーカイブできませんでした。"));
                 }
                 ToolResult::ok(format!(
@@ -550,8 +555,8 @@ impl Core {
 
     /// セッションを完了として閉じます。閉じると、属するチャンネルから抜けます（過去の投稿は残ります）。
     /// 動いているセッションと、チャンネルマスターは閉じません。データは消さずに残します。
-    /// 閉じたら真を返します。
-    pub(crate) fn archive_agent(&mut self, index: usize) -> bool {
+    /// 閉じたら真を返します。見ていたエージェントなら、属するチャンネルへ移ります。
+    pub(crate) fn archive_agent(&mut self, index: usize, shown: &mut Shown) -> bool {
         let key = self.agents[index].key.clone();
         if self.agents[index].busy {
             self.refuse(self.l.t("archive_busy"));
@@ -572,7 +577,119 @@ impl Core {
                 self.save_channel(channel);
             }
         }
+        if shown.conversation.as_ref() == Some(&key) {
+            self.leave_archived(index, shown);
+        }
         true
+    }
+
+    /// 見ていたエージェントをアーカイブしたので、属するチャンネル（無ければ先頭）へ移ります。移る先はここで 1 度だけ決め、
+    /// 続く処理が使う `shown` と、画面への依頼の両方に使います。
+    fn leave_archived(&mut self, index: usize, shown: &mut Shown) {
+        let home = self.channel_index(&self.agents[index].channel);
+        let Some(channel) = self.channels.get(home.unwrap_or_default()) else {
+            return;
+        };
+        let id = channel.id.clone();
+        shown.conversation = None;
+        shown.selected = Some(channel.master.clone());
+        shown.place = self.viewing.focused.then(|| ViewedPlace {
+            channel: id.clone(),
+            thread: None,
+        });
+        // チャンネルを開くと、そのチャンネル直下の知らせは読んだことになる。
+        self.notices
+            .retain(|notice| notice.channel != id || notice.root.is_some());
+        self.effects.push(Effect::ChannelShown(id));
+    }
+
+    /// 人の操作でエージェントをアーカイブし、「元に戻す」付きのトーストを出します（確認は出さない）。
+    /// 「チャンネルから外す」も同じ操作で、トーストの文だけを変えます。
+    pub(crate) fn archive_with_undo(
+        &mut self,
+        index: usize,
+        cause: ArchiveCause,
+        shown: &mut Shown,
+    ) -> bool {
+        let key = self.agents[index].key.clone();
+        let home = self.agents[index].channel.clone();
+        let position = self
+            .channels
+            .iter()
+            .find(|channel| channel.id == home)
+            .and_then(|channel| channel.members.iter().position(|member| member == &key));
+        if !self.archive_agent(index, shown) {
+            return false;
+        }
+        let agent = &self.agents[index];
+        let text = match cause {
+            ArchiveCause::Archive => self.l.t("archived_agent").replace("{name}", &agent.name),
+            ArchiveCause::RemoteArchived => self
+                .l
+                .t("remote_archived_agent_toast")
+                .replace("{name}", &agent.name),
+            ArchiveCause::RemoveFromChannel => {
+                let channel = self
+                    .channels
+                    .iter()
+                    .find(|channel| channel.id == home)
+                    .map(|channel| channel.name.as_str())
+                    .unwrap_or_default();
+                self.l
+                    .t("removed_from_channel")
+                    .replace("{name}", &agent.name)
+                    .replace("{channel}", channel)
+            }
+        };
+        // worktree はアーカイブでは消さない（戻せる操作にしておく）。片付けられる場所を 1 行で知らせる。
+        let text = if self.archived_worktree(&key).is_some() {
+            format!("{text}\n{}", self.l.t("archived_worktree_kept"))
+        } else {
+            text
+        };
+        self.effects.push(Effect::AgentArchived {
+            agent: key,
+            position,
+            cause,
+            text,
+        });
+        true
+    }
+
+    /// Remote Control のセッションが、ほかから終えられた。保存した ID を消し、Claude アプリでアーカイブされたと
+    /// 分かればこちらもアーカイブし（決め: アーカイブは両側でそろえる）、分からなければオフラインにします。
+    pub(super) fn remote_ended(
+        &mut self,
+        index: usize,
+        end: crate::provider::RemoteEnd,
+        shown: &mut Shown,
+    ) {
+        self.forget_remote_session(index);
+        // 作業中・マスターのエージェントはアーカイブできない。誤りは出さず、下のオフラインの知らせ 1 つにまとめる。
+        let key = self.agents[index].key.clone();
+        let archivable =
+            !self.agents[index].busy && !self.channels.iter().any(|channel| channel.master == key);
+        if end == crate::provider::RemoteEnd::Archived
+            && archivable
+            && self.archive_with_undo(index, ArchiveCause::RemoteArchived, shown)
+        {
+            self.push_remote_note(index, "remote_archived_agent");
+            return;
+        }
+        // アーカイブか分からない（ほかの端末で終えただけかもしれない）・アーカイブできない（作業中・マスター）ときは、
+        // オフラインにする（次の依頼で起こして、新しいセッションへつなぐ）。
+        crate::provider::close_live(
+            &self.agents[index].live,
+            crate::provider::CloseCause::RemoteEnded,
+        );
+        // オフラインにしたら、MCP のサーバーも止める（CLI と同じく、次の依頼でまたつなぐ）。
+        self.agents[index].stop_mcp();
+        self.push_remote_note(index, "remote_ended_offline");
+        let text = self
+            .l
+            .t("remote_ended_offline_toast")
+            .replace("{name}", &self.agents[index].name);
+        self.inform(text);
     }
 
     /// エージェントにアーカイブの印を付け、動いている物と待っている物を片付けて保存します。1 人のアーカイブと、チャンネルの
@@ -897,4 +1014,15 @@ impl Core {
             self.save_channel(channel);
         }
     }
+}
+
+/// 人の操作でエージェントをアーカイブした理由。トーストの文を分けるためだけに使います。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArchiveCause {
+    /// 「アーカイブ」を押した。
+    Archive,
+    /// 「チャンネルから外す」を押した（中身はアーカイブと同じ）。
+    RemoveFromChannel,
+    /// Claude アプリ・claude.ai でアーカイブされたので、そろえた（Remote Control）。
+    RemoteArchived,
 }

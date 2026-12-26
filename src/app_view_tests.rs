@@ -401,7 +401,7 @@ fn notify(app: &mut TanacodeApp) {
         "確認してください",
         crate::notice::NotificationKind::Mention,
     );
-    app.push_notice(notice);
+    app.core.push_notice(notice);
 }
 
 fn view_of(harness: &Harness<'static, TanacodeApp>) -> egui::EmbeddedViewOutput {

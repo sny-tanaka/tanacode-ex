@@ -253,16 +253,16 @@ impl TanacodeApp {
         if self.core.connection_profile(connection).is_none() {
             return json!({ "state": "gone" });
         }
-        if !self.models_pending.contains(connection) {
-            match self.models_by_connection.get(connection) {
+        if !self.core.models_pending.contains(connection) {
+            match self.core.models_by_connection.get(connection) {
                 Some(Ok(models)) if !reload => {
                     return json!({ "state": "ready", "models": models });
                 }
                 Some(Err(_)) if !reload => {
-                    let asleep = self.servers_asleep.contains(connection);
+                    let asleep = self.core.servers_asleep.contains(connection);
                     return json!({ "state": if asleep { "asleep" } else { "failed" } });
                 }
-                _ => self.load_models(connection, reload),
+                _ => self.core.load_models(connection, reload),
             }
         }
         json!({ "state": "loading" })
@@ -382,7 +382,7 @@ impl TanacodeApp {
                     return Err(refuse("connection", "remote_app_def_connection_gone"));
                 }
                 // 選べるのは一覧にあるモデルだけ。今のモデルは、一覧から無くなっていてもそのままにできる。
-                let listed = |model: &String| match self.models_by_connection.get(id) {
+                let listed = |model: &String| match self.core.models_by_connection.get(id) {
                     Some(Ok(models)) => models.contains(model),
                     _ => false,
                 };

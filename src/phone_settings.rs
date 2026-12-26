@@ -455,7 +455,7 @@ impl TanacodeApp {
         } else {
             Some(self.core.model.as_str()) == model
         };
-        let known = match (self.models_by_connection.get(id), model) {
+        let known = match (self.core.models_by_connection.get(id), model) {
             (Some(Ok(models)), Some(model)) => models.iter().any(|known| known == model),
             (_, model) => model.is_some(),
         };
@@ -481,7 +481,7 @@ impl TanacodeApp {
         model.clone_into(&mut self.core.model);
         self.persist();
         if changed {
-            self.refresh_models();
+            self.core.refresh_models();
         }
         done
     }

@@ -3,7 +3,7 @@
 //! - ここでは egui と eframe を使いません。画面に出す物は [`Effect`] で頼みます。
 //! - `TanacodeApp` が 1 つだけ持ち、同じ状態を画面側には置きません。
 //! - 移したのは設定、データベース、予約のデータ（段階 1）、チャンネルと投稿（段階 2）、エージェントの会話と作業、増減、
-//!   worktree（段階 3）です。開いている場所は画面側にあるので、[`Shown`] などの引数で受け取ります。
+//!   worktree（段階 3）、予約と、描かずに進める処理の順番（段階 4 の途中）です。開いている場所は画面側にあるので、[`Shown`] などの引数で受け取ります。
 
 mod agent;
 mod agent_tools;
@@ -11,6 +11,7 @@ mod answers;
 mod archive;
 mod asks;
 mod clock;
+mod config;
 mod conversations;
 mod delivery;
 mod events;
@@ -26,7 +27,9 @@ mod schedule;
 mod settings;
 mod start;
 mod steering;
+mod step;
 mod texts;
+mod timers;
 mod viewing;
 mod window;
 mod worktrees;
@@ -48,6 +51,9 @@ pub(crate) use archive::{PruneWait, gate_allows_delete};
 pub(crate) use asks::{elicitation_id, remote_card_id, this_run};
 pub(crate) use clock::{Clock, SYNC_TICK};
 #[cfg(test)]
+pub(crate) use config::RestartReply;
+pub(crate) use config::os_locales;
+#[cfg(test)]
 pub(crate) use conversations::{
     READ_RETRY_FIRST, READ_RETRY_MAX, RELEASE_CONVERSATION_AFTER, read_retry_wait,
 };
@@ -56,11 +62,10 @@ pub(crate) use delivery::{
     MAX_BUNDLE_CHARS, MAX_BUNDLED_POSTS, UNMENTIONED_NOTE, UNMENTIONED_SEPARATOR,
 };
 pub(crate) use delivery::{SKILL_HEAD, of_delivery, unmentioned_note};
-pub(crate) use events::Handed;
 #[cfg(test)]
 pub(crate) use events::answers_without_conversation;
 pub(crate) use members::{
-    Invited, MasterSwapBlock, RestoreRefusal, later_failure, settings_workspace,
+    ArchiveCause, Invited, MasterSwapBlock, RestoreRefusal, later_failure, settings_workspace,
 };
 pub(crate) use notices::NOTICE_TEXT_CHARS;
 pub(crate) use posts::{AddedPost, PostChangeError, PostImages, PrefixEdit};
@@ -76,8 +81,13 @@ pub(crate) use start::{PLAN_MODE_REMOVED_NOTE, SetupBlock, with_plan_mode_note};
 #[cfg(test)]
 pub(crate) use texts::utc_parts;
 pub(crate) use texts::{
-    MAX_QUOTE_CHARS, first_line, inline_images, last_reply, local_parts, permission_plain,
-    permission_summary, permission_title_key, place, post_clock, quotable,
+    MAX_QUOTE_CHARS, closed_quote, first_line, inline_images, last_reply, local_parts,
+    permission_plain, permission_summary, permission_title_key, place, post_clock, quotable,
+};
+pub(crate) use timers::background_news_text;
+#[cfg(test)]
+pub(crate) use timers::{
+    IdleFacts, IdleStep, WALL_CLOCK_CHECK, fit_notice, idle_deadline, idle_step,
 };
 pub(crate) use viewing::{OpenConversations, Shown, ViewedPlace, Viewing};
 pub(crate) use window::{KeptPosts, WantError, Widening, head_hidden};
@@ -109,7 +119,7 @@ use std::{
         Arc, Mutex,
         mpsc::{self, Receiver, Sender},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 /// Mac の画面とスマホのどちらからでも頼める操作。
@@ -155,6 +165,36 @@ pub(crate) enum Effect {
     TranslationForgotten(String),
     /// 予約が変わったので、予約から作った文を捨てる。
     ScheduleChanged(ScheduleChange),
+    /// エージェントが接続（ID）を追加したので、設定の画面で開く。
+    ConnectionAdded(String),
+    /// 接続（ID）を削除したので、その接続を変更する欄を閉じる。
+    ConnectionRemoved(String),
+    /// エージェント定義（ID）を削除したので、その定義を変更する欄を閉じる。
+    TemplateDeleted(String),
+    /// コンテキストの大きさの設定が変わったので、設定の画面の欄を合わせる。
+    ContextWindowChanged,
+    /// 画面の言葉が変わったので、前の言葉で作った物を捨てる。
+    LanguageChanged,
+    /// 見ていたエージェントをアーカイブしたので、チャンネル（ID）を出す。
+    ChannelShown(String),
+    /// エージェントをアーカイブしたことを、「元に戻す」付きのトーストで知らせる。`position` は、チャンネルのメンバーの中の
+    /// 元の位置。
+    AgentArchived {
+        agent: String,
+        position: Option<usize>,
+        cause: ArchiveCause,
+        text: String,
+    },
+    /// エージェントが内蔵ブラウザの操作を頼んだので、選んでいるエージェントならブラウザのタブを出す。
+    BrowserAsked { agent: String },
+    /// エージェントの MCP の接続が終わった。`wait` の番号で待っていた入力欄の文があれば、送り直す。
+    McpConnected { agent: String, wait: Option<u64> },
+    /// 受け持つ言語サーバーの無いファイルをエージェントが書いたので、プラグインを勧めるか確かめる。
+    UnservedFile { agent: String, path: PathBuf },
+    /// 既定のブラウザで URL を開く。
+    OpenUrl(String),
+    /// ウィンドウを閉じる（更新か再起動を始める）。
+    CloseWindow,
     /// エージェント（キー）をアーカイブしたので、付いているプラグインのコマンドの確認を捨てて知らせる。
     PluginCommandsDropped(String),
     /// アーカイブしたチャンネルを削除したので、その中の下書きを捨てる。
@@ -386,8 +426,31 @@ pub(crate) struct Core {
     /// 「フォルダの外」の一覧に載せない一時フォルダ（`outside_reads::temp_dirs`。テストは一時フォルダの中のファイルで
     /// 確かめるので、空に差し替える）。
     pub outside_temp_dirs: Vec<PathBuf>,
+    /// どのエージェントの物でもない出来事（モデルの一覧、CLI の状態など）の送り口と受け口。
+    pub tx: crate::runtime::UiSender,
+    pub rx: Receiver<crate::runtime::UiEvent>,
+    pub cli_status: HashMap<String, crate::provider::CliStatus>,
+    /// Claude Code CLI のバージョンの覚えと確かめ直し（バージョンの印の正本。接続を読み直している間も以前のバージョンを残す）。
+    pub claude_version: crate::claude_version::Watch,
+    /// 接続ごと（接続の ID）のモデルの一覧と、読めなかった訳。
+    pub models_by_connection: HashMap<String, Result<Vec<String>, String>>,
+    /// 一覧を読みに行っている接続（同じ接続を重ねて読みに行かない）。
+    pub models_pending: HashSet<String>,
+    /// 起動コマンドのある接続のうち、サーバーが止まっていてモデルの一覧をまだ読んでいない物（失敗とは違う色で出す）。
+    pub servers_asleep: HashSet<String>,
+    /// 接続ごとの、最後に読めたモデルの一覧（起動コマンドのある接続のサーバーが止まっている間に使う。別のサーバーに変えたら
+    /// 捨てる）。
+    pub models_known: HashMap<String, Vec<String>>,
+    /// Homebrew での更新（ふつうに起動したときだけ。テストでは None）。
+    pub updater: Option<crate::app_update::Updater>,
+    /// 「再起動して更新」を押した（閉じたら入れ替えて起動し直す）。
+    pub update_relaunch: bool,
+    /// いちばん新しく始めた待ち合わせの種類（待ち終わって閉じるまでの間も、入力欄の文や印を選ぶのに使う）。
+    pub wait_after: crate::update_wait::AfterWait,
     /// 画面がまだ受け取っていない依頼。
     effects: Vec<Effect>,
+    /// 次に進める時刻までの、いちばん短い待ち時間。画面が取り出して描き直しを頼む（`wake_after`）。
+    wait: Option<Duration>,
 }
 
 /// 専用のスレッドへ移せること（段階 6）を、コンパイル時に確かめます。
@@ -418,6 +481,7 @@ impl Core {
             browsers,
             background,
         } = stored;
+        let (tx, rx) = crate::wake::channel();
         let dir = data_dir.as_deref();
         let window = Worker::new(dir.filter(|_| db.is_some()).map(db::path_in));
         let saved_posts = channels
@@ -523,7 +587,19 @@ impl Core {
             lsp: crate::lsp::LspManager::shared(),
             claude_settings_roots: crate::claude_settings::Roots::system(),
             outside_temp_dirs: crate::outside_reads::temp_dirs(),
+            tx,
+            rx,
+            cli_status: HashMap::new(),
+            claude_version: Default::default(),
+            models_by_connection: HashMap::new(),
+            models_pending: HashSet::new(),
+            servers_asleep: HashSet::new(),
+            models_known: HashMap::new(),
+            updater: None,
+            update_relaunch: false,
+            wait_after: crate::update_wait::AfterWait::Relaunch,
             effects: Vec::new(),
+            wait: None,
         }
     }
 
@@ -543,6 +619,16 @@ impl Core {
                 Ok(())
             }
         }
+    }
+
+    /// `wait` 後にもう一度進めるよう頼みます。
+    fn wake_after(&mut self, wait: Duration) {
+        self.wait = Some(self.wait.map_or(wait, |sooner| sooner.min(wait)));
+    }
+
+    /// 次に進めるまでの待ち時間を取り出します。
+    pub(crate) fn take_wait(&mut self) -> Option<Duration> {
+        self.wait.take()
     }
 
     /// たまっている依頼を、頼んだ順に取り出します。

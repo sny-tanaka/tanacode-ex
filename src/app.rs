@@ -31144,6 +31144,46 @@ mod tests {
     }
 
     #[test]
+    fn チャンネルを戻した直後に_古い予約は送らず_裏のコマンドの終わりだけを知らせる() {
+        use crate::background::JobState;
+        let dir = workspace();
+        for finished in [false, true] {
+            let data = tempfile::tempdir().unwrap();
+            let mut app = open_store(dir.path(), data.path());
+            app.invite_new_agent(0, None, None);
+            let key = app.core.agents[1].key.clone();
+            let id = app.core.channels[0].id.clone();
+            let now = store::now_secs();
+            for by in [By::UsageLimit, By::Update, By::Resume] {
+                app.core
+                    .scheduled
+                    .add(&key, "続けて", now + 1, by, now)
+                    .unwrap();
+            }
+            let (command, _stop) = app.core.background.insert_for_test(
+                &key,
+                "npm run dev",
+                None,
+                JobState::Running,
+                "",
+                std::time::Duration::from_secs(1),
+            );
+            app.archive_channel(0);
+            assert!(app.core.agents[1].archived, "{}", app.last_error);
+            assert!(app.core.background.is_running(&command));
+            if finished {
+                app.core
+                    .background
+                    .finish_for_test(&command, JobState::Exited(Some(0)));
+            }
+            assert!(app.restore_channel(&id));
+            app.schedule_tick_at(1.0, now + 60);
+            assert_eq!(app.core.agents[1].busy, finished);
+            assert_eq!(background_wakes_shown(&app, 1), usize::from(finished));
+        }
+    }
+
+    #[test]
     fn 前の起動が残した裏のコマンドの知らせは_開き直したあとに1回だけ届け_前の版の字の知らせも読む()
     {
         use crate::background::{JobKind, News, NewsEnd};

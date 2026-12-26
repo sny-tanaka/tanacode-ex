@@ -761,37 +761,40 @@ fn 投稿を消したツールへの返事は_画面の後始末を頼んでか�
     assert!(reply.try_recv().is_ok());
 }
 
+/// 期限の無いコマンドの、monitor とバックグラウンドのコマンドを 1 つずつ動かし、CLI と MCP のサーバーがつながった形にします。
 #[cfg(unix)]
-#[test]
-fn アーカイブすると_cli_と_mcp_と_monitor_は止まり_裏のコマンドは動き続ける() {
-    let dir = tempfile::tempdir().unwrap();
-    let (mut core, channel) = core_with_agent(dir.path());
-    core.background.use_test_shell();
-    let index = core.add_agent(Some(dir.path().to_owned()), &channel);
-    core.invite(0, index);
+fn keep_running(core: &mut Core, index: usize, dir: &std::path::Path) -> (String, String) {
     let key = core.agents[index].key.clone();
     let live = &core.agents[index].live;
     let (_, epoch) = live.take();
     live.put(crate::provider::LiveProcess::Test, epoch);
     let server =
         r#"{"mcpServers": {"s": {"type": "http", "url": "https://mcp.example.test/mcp"}}}"#;
-    std::fs::write(dir.path().join(".mcp.json"), server).unwrap();
-    let server = crate::mcp::load(dir.path()).servers[0].clone();
+    std::fs::write(dir.join(".mcp.json"), server).unwrap();
+    let server = crate::mcp::load(dir).servers[0].clone();
     core.agents[index]
         .mcp
         .connected_for_test(server, Vec::new());
-    let (monitor, command) = {
-        let _entered = core.rt.enter();
-        let start = "while :; do sleep 0.1; done";
-        (
-            core.background
-                .start_monitor(&key, start, None, dir.path(), None)
-                .unwrap(),
-            core.background
-                .start(&key, start, None, dir.path())
-                .unwrap(),
-        )
-    };
+    core.background.use_test_shell();
+    let _entered = core.rt.enter();
+    let start = "while :; do sleep 0.1; done";
+    (
+        core.background
+            .start_monitor(&key, start, None, dir, None)
+            .unwrap(),
+        core.background.start(&key, start, None, dir).unwrap(),
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn アーカイブすると_cli_と_mcp_と_monitor_は止まり_裏のコマンドは動き続ける() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, channel) = core_with_agent(dir.path());
+    let index = core.add_agent(Some(dir.path().to_owned()), &channel);
+    core.invite(0, index);
+    let key = core.agents[index].key.clone();
+    let (monitor, command) = keep_running(&mut core, index, dir.path());
     let running = |core: &Core, id: &str| core.background.is_running(id);
     assert!(running(&core, &monitor) && running(&core, &command));
     // 作業中と、マスターは閉じない。
@@ -814,6 +817,77 @@ fn アーカイブすると_cli_と_mcp_と_monitor_は止まり_裏のコマン
     // 開き直しても閉じたままで、チャンネルからは抜けている。
     assert!(!stored(dir.path()).members.contains(&key));
     core.background.stop_agent(&key);
+}
+
+#[cfg(unix)]
+#[test]
+fn チャンネルのアーカイブでも_全員の_cli_と_monitor_を止め_古い予約を外して_戻しても残さない() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, channel) = core_with_agent(dir.path());
+    let member = core.add_agent(Some(dir.path().to_owned()), &channel);
+    core.invite(0, member);
+    let keys: Vec<String> = core.agents.iter().map(|agent| agent.key.clone()).collect();
+    let now = crate::store::now_secs();
+    let mut jobs = Vec::new();
+    for (index, key) in keys.iter().enumerate() {
+        jobs.push(keep_running(&mut core, index, dir.path()));
+        for by in [By::UsageLimit, By::Update, By::Resume, By::Agent] {
+            core.scheduled
+                .add(key, "続けて", now + 600, by, now)
+                .unwrap();
+        }
+        core.agents[index].resume_offer = true;
+        let session = Some("session".to_owned());
+        core.agents[index].live.restore_remote_session(session);
+        core.try_save_remote_session(index, Some("session"))
+            .unwrap();
+    }
+    core.take_effects();
+    // 1 人でも作業中なら、だれの物も止めない。
+    core.agents[member].busy = true;
+    assert!(!core.archive_channel(0));
+    core.agents[member].busy = false;
+    for (index, (monitor, _)) in jobs.iter().enumerate() {
+        assert!(!core.agents[index].archived && core.agents[index].live.is_open());
+        assert!(core.background.is_running(monitor));
+    }
+    core.take_effects();
+
+    assert!(core.archive_channel(0));
+    for (index, (monitor, command)) in jobs.iter().enumerate() {
+        let agent = &core.agents[index];
+        assert!(agent.archived && !agent.resume_offer && !agent.live.is_open());
+        assert_eq!(agent.mcp.running_count(), 0);
+        assert_eq!(agent.live.remote_session_id(), None);
+        crate::test_wait::until("monitor の終了", || !core.background.is_running(monitor));
+        assert!(core.background.is_running(command));
+    }
+    let saved = core.db.as_ref().unwrap().remote_sessions().unwrap();
+    assert!(saved.is_empty(), "{saved:?}");
+    let dropped = |key: &String| Effect::PluginCommandsDropped(key.clone());
+    assert_eq!(
+        core.take_effects(),
+        [
+            Effect::ArchivesChanged,
+            dropped(&keys[0]),
+            dropped(&keys[1])
+        ]
+    );
+    // 戻すと、並びはそのままで、エージェントが自分で入れた予約だけが残る。
+    core.channels.remove(0);
+    assert!(core.restore_channel(&channel).is_ok());
+    assert_eq!(core.channels[0].members, keys);
+    for (index, key) in keys.iter().enumerate() {
+        assert!(!core.agents[index].archived);
+        let left = core.scheduled.list(Some(key)).into_iter();
+        // 止まった monitor は知らせを残すことがあるので、除いて見る。
+        let left = left.filter(|message| message.by != By::Background);
+        assert_eq!(
+            left.map(|message| message.by).collect::<Vec<_>>(),
+            [By::Agent]
+        );
+        core.background.stop_agent(key);
+    }
 }
 
 /// 専用の worktree を持つメンバーと、その worktree。

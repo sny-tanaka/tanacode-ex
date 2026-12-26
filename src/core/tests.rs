@@ -672,23 +672,28 @@ fn 投稿から配達_作業_返信までが_画面なしで通る() {
 
 #[test]
 fn 確認を求めた作業は_投稿のカードで許すと_画面なしで続きが動く() {
-    // 取り消せない操作なので、判定役に任せず人に聞く。リポジトリではないフォルダなので、許しても何も送られない。
-    fn push(_: &serde_json::Value) -> serde_json::Value {
-        let command = serde_json::json!({ "command": "git push --force origin main" });
+    use std::os::unix::fs::PermissionsExt as _;
+    // 公開を表す引数なので、判定役に任せず人に聞く。スクリプトは `ran` に 1 行書くだけで、どの環境でも何も送らない。
+    fn publish(_: &serde_json::Value) -> serde_json::Value {
+        let command = serde_json::json!({ "command": "./run.sh publish" });
         tool_call("run_command", command)
     }
     let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("run.sh");
+    std::fs::write(&script, "#!/bin/sh\necho \"$1\" >> ran\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let ran = dir.path().join("ran");
     let (mut core, requests) = working_core(
         dir.path(),
         vec![
-            push,
+            publish,
             |_| text_reply("確認を待ちます"),
-            push,
+            publish,
             |request| post_reply(request, "終わりました"),
             |_| text_reply("以上です"),
         ],
     );
-    let ask = new_post("@claude 送って", None);
+    let ask = new_post("@claude 公開して", None);
     let (root, _) = core.publish_with_images(0, Member::User, ask, &Shown::default());
     finish_work(&mut core);
     // 確認は頼んだ投稿のスレッドにカードで出し、答えるまで作業は止まる。
@@ -703,6 +708,7 @@ fn 確認を求めた作業は_投稿のカードで許すと_画面なしで続
     step(&mut core);
     assert!(!core.agents[0].busy);
     assert_eq!(requests.lock().unwrap().len(), 2);
+    assert!(!ran.exists());
     // 許すと、同じスレッドの依頼として続きが始まる。もう一度押しても受けない。
     let allow = || CardReply::Permission(crate::permission::PermissionAnswer::Allow);
     assert!(core.answer_card(0, &card.id, allow()));
@@ -712,9 +718,10 @@ fn 確認を求めた作業は_投稿のカードで許すと_画面なしで続
     finish_work(&mut core);
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 5);
-    // 許した後の呼び出しは、確認を求めずに動く（`git` が、リポジトリではないと返す。文は言語で変わるので、名前だけを見る）。
-    let ran = tool_result(&requests[3]);
-    assert!(ran.contains(".git"), "{ran}");
+    // 許した後の呼び出しは、確認を求めずに 1 回だけ動く。
+    let result = tool_result(&requests[3]);
+    let ran = std::fs::read_to_string(&ran).unwrap_or_else(|error| panic!("{error}: {result}"));
+    assert_eq!(ran, "publish\n");
     let last = stored(dir.path()).posts.iter().last().unwrap().clone();
     assert_eq!(last.text, "終わりました");
     assert_eq!(last.parent, Some(root));

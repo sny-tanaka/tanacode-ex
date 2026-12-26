@@ -221,7 +221,7 @@ fn 左の一覧とショートカットと名前の検索のどれで戻って�
     let ctrl = egui::Modifiers::CTRL;
     let back = |harness: &mut Harness<'static, TanacodeApp>, way: &str| {
         harness.run_steps(3);
-        assert_eq!(harness.state().view, View::Channel(0), "{way}");
+        assert_eq!(harness.state().view(), View::Channel(0), "{way}");
         assert_eq!(
             harness.state().open_thread.as_deref(),
             Some(first.as_str()),
@@ -264,7 +264,7 @@ fn 見出しの_x_で閉じたスレッドは_チャンネルに戻っても開�
         .unwrap()
         .click();
     harness.run_steps(3);
-    assert_eq!(harness.state().view, View::Channel(0));
+    assert_eq!(harness.state().view(), View::Channel(0));
     assert_eq!(harness.state().open_thread, None);
 }
 
@@ -426,7 +426,7 @@ fn 届いた依頼の見出しを押すと_依頼したスレッドを開く() {
     harness.get_by_label_contains("元のスレッドを開く").click();
     harness.run_steps(3);
     let app = harness.state();
-    assert_eq!(app.view, View::Channel(0));
+    assert_eq!(app.view(), View::Channel(0));
     assert_eq!(app.open_thread.as_deref(), Some(first.as_str()));
 }
 

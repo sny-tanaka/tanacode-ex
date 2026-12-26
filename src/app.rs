@@ -17478,9 +17478,8 @@ impl TanacodeApp {
                 let key = self.agents[index].key.clone();
                 match self.agents[index].conversation(
                     self.agent_views.of_mut(&key),
-                    ui,
+                    (&mut *ui, now),
                     &l,
-                    now,
                     (translations, sent_textures, row_heights, &attached, look),
                     markdown::Me {
                         name: &me,
@@ -31811,9 +31810,8 @@ impl Agent {
     fn conversation(
         &mut self,
         view: &mut AgentView,
-        ui: &mut Ui,
+        (ui, now): (&mut Ui, f64),
         l: &L10n,
-        now: f64,
         (translations, sent_textures, row_heights, attached, quoting): (
             &std::cell::RefCell<crate::translate::Translations>,
             &conversation::SentImages,

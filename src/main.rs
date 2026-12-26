@@ -1,5 +1,6 @@
 mod app;
 mod app_menu;
+mod app_nap;
 mod app_update;
 mod archive_retention;
 mod aside;

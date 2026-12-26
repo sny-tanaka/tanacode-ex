@@ -97,7 +97,8 @@ impl TanacodeApp {
     fn take_phone_import(&mut self, conversation: &str, channel: &str) -> Value {
         let gone = json!({ "state": "gone" });
         if !self
-            .channel_position(channel)
+            .core
+            .channel_index(channel)
             .is_some_and(|index| !self.core.channels[index].archived)
         {
             return json!({ "state": "refused", "reason": self.l.t("import_channel_missing") });

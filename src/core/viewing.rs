@@ -1,11 +1,27 @@
 //! 画面が伝える「閲覧の状態」。既読を進めるかと、通知を出すかの判定に使います。
 
-/// 開いている場所は、チャンネルを移す段階 2 まで画面側（`TanacodeApp::view`）にあります。
+/// 開いている場所は画面側にあり、判定のたびに [`ViewedPlace`] で受け取ります（同じ状態を 2 か所に持たないため）。
 pub(crate) struct Viewing {
     /// ウィンドウが前面にあるか（無ければ、人へのメンションを OS の通知でも知らせる）。
     pub focused: bool,
     /// 投稿の一覧が、前の描画で一番下まで表示されていたか（既読を進めてよいか）。
     pub bottom: ReadBottom,
+}
+
+/// ユーザーがいま見ている場所。画面が、判定のたびに今の表示とフォーカスから作ります。コアには控えません。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ViewedPlace {
+    /// チャンネルの ID。
+    pub channel: String,
+    /// 開いているスレッドの根の ID。
+    pub thread: Option<String>,
+}
+
+impl ViewedPlace {
+    /// チャンネル `channel`（`root` があれば、そのスレッド）を見ているか。
+    pub(crate) fn shows(&self, channel: &str, root: Option<&str>) -> bool {
+        self.channel == channel && root.is_none_or(|root| self.thread.as_deref() == Some(root))
+    }
 }
 
 impl Default for Viewing {

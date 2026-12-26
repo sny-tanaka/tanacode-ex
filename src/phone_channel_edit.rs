@@ -130,7 +130,7 @@ impl TanacodeApp {
             return self.refused("", "archive_busy");
         }
         self.archive_channel_with_undo(index);
-        if self.channel_position(&id).is_some() {
+        if self.core.channel_index(&id).is_some() {
             return self.refused("", "remote_app_error_failed");
         }
         json!({ "state": "done" })

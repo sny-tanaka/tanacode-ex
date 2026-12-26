@@ -251,7 +251,8 @@ impl TanacodeApp {
 
     /// 一覧にある（アーカイブしていない）チャンネルの位置。
     pub(super) fn phone_channel(&self, id: &str) -> Option<usize> {
-        self.channel_index(id)
+        self.core
+            .channel_index(id)
             .filter(|&index| !self.core.channels[index].archived)
     }
 
@@ -625,7 +626,7 @@ impl TanacodeApp {
         let items: Vec<Value> = shown
             .iter()
             .filter_map(|row| {
-                let index = self.channel_index(&row.channel)?;
+                let index = self.core.channel_index(&row.channel)?;
                 let channel = &self.core.channels[index];
                 let counts = channel.counts();
                 let summary = ThreadSummary::of(&counts, &row.root)?;
@@ -670,7 +671,7 @@ impl TanacodeApp {
                     } => (
                         PhonePlace::of(channel, Some(root.as_deref().unwrap_or(post))).key(),
                         Some(post.as_str()),
-                        self.place_of(self.channel_index(channel)?, root.as_deref()),
+                        self.place_of(self.core.channel_index(channel)?, root.as_deref()),
                     ),
                     Place::Agent(key) => (key.clone(), None, self.l.t("inbox_agent_place")),
                 };
@@ -1008,7 +1009,7 @@ impl TanacodeApp {
                     .rev()
                     .find(|other| other.parent.as_deref() == place && !other.deleted());
                 if last.is_some_and(|last| last.id == post) {
-                    self.read_to_end(index, place);
+                    self.on_core(|core| core.read_to_end(index, place));
                     let id = self.core.channels[index].id.clone();
                     self.notices
                         .retain(|notice| notice.channel != id || notice.root.as_deref() != place);

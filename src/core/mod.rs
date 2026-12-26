@@ -11,10 +11,10 @@ mod schedule;
 mod settings;
 mod viewing;
 
-pub(crate) use clock::Clock;
-pub(crate) use posts::PrefixEdit;
+pub(crate) use clock::{Clock, SYNC_TICK};
+pub(crate) use posts::{AddedPost, PostChangeError, PostImages, PrefixEdit};
 pub(crate) use schedule::ScheduleChange;
-pub(crate) use viewing::Viewing;
+pub(crate) use viewing::{ViewedPlace, Viewing};
 
 use crate::{
     channel::{Channel, PostArchive},
@@ -263,8 +263,13 @@ impl Core {
 
     /// 書き込みに失敗したことを画面に頼んで知らせ、呼び出し元にも返します。
     fn save_failed(&mut self, error: impl std::fmt::Display) -> Failure {
+        self.fail("save_failed", error)
+    }
+
+    /// 失敗を画面に頼んで知らせ、呼び出し元にも返します。`key` は、何に失敗したか（文言の ID）。
+    fn fail(&mut self, key: &'static str, error: impl std::fmt::Display) -> Failure {
         let failure = Failure {
-            key: "save_failed",
+            key,
             detail: error.to_string(),
         };
         self.effects.push(Effect::Failure(failure.clone()));

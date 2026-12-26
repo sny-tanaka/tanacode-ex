@@ -286,7 +286,7 @@ pub(crate) struct Channel {
 ///
 /// ID で引いた投稿は覚え（無かったことも覚える）、同じ投稿は 2 度読みません。毎フレームの道（後で見るの一覧など）
 /// から引いても、DB を読むのは初めての 1 度だけです。窓より前の投稿を直したら `forget` で忘れます（直すのは
-/// `TanacodeApp::change_post` だけ）。件数の多い読み（窓を広げる）は裏の糸で行います。
+/// `Core::change_post` だけ）。件数の多い読み（窓を広げる）は裏の糸で行います。
 #[derive(Clone, Default)]
 pub(crate) struct PostArchive(Option<std::sync::Arc<std::sync::Mutex<ArchiveInner>>>);
 
@@ -1695,6 +1695,13 @@ pub(crate) fn delete_post(post: &mut Post, by: &Member, now: u64) -> Result<(), 
     own(post, by)?;
     post.deleted_at = Some(now);
     Ok(())
+}
+
+/// ユーザーの投稿に、エージェント `by` の既読のスタンプを付けます。投稿が変わったら真を返します。
+pub(crate) fn mark_seen(post: &mut Post, by: &Member) -> bool {
+    !post.deleted()
+        && post.author == Member::User
+        && react_post(post, crate::stamp::SEEN, by, true).1
 }
 
 /// 投稿にスタンプを付ける（`on` が偽なら外す。投稿 1 件に当てる決まり）。付けた・外したかと、投稿が変わったかを

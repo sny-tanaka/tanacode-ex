@@ -467,7 +467,8 @@ impl TanacodeApp {
 
     /// アーカイブしていないチャンネル（ID）の、いまの位置。
     fn present_channel(&self, id: &str) -> Option<usize> {
-        self.channel_position(id)
+        self.core
+            .channel_index(id)
             .filter(|&index| !self.core.channels[index].archived)
     }
 }

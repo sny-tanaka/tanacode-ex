@@ -38,7 +38,7 @@ impl TanacodeApp {
         let talk = self.talk_info(index, now);
         let agent = &self.agents[index];
         let master = self.mastered_channel(index).is_some();
-        let channel = self.channel_position(&agent.channel);
+        let channel = self.core.channel_index(&agent.channel);
         let swap = channel.and_then(|channel| self.master_swap_check(channel, index));
         let definition = template_base_name(&agent.name);
         json!({
@@ -95,7 +95,7 @@ impl TanacodeApp {
     }
 
     fn make_master_from_phone(&mut self, index: usize) -> Value {
-        let channel = self.channel_position(&self.agents[index].channel);
+        let channel = self.core.channel_index(&self.agents[index].channel);
         match channel.and_then(|channel| Some((channel, self.master_swap_check(channel, index)?))) {
             None => json!({ "state": "gone" }),
             Some((_, Err(block))) => {

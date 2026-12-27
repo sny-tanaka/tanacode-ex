@@ -591,6 +591,7 @@ impl Core {
             return false;
         }
         self.put_away(index);
+        self.schedule_auto_cleanup(&key, None);
         // その作業フォルダの言語サーバーを止める（同じ作業フォルダを使うほかのエージェントがいれば残す）。
         self.release_language_servers(index);
         for channel in 0..self.channels.len() {
@@ -675,9 +676,9 @@ impl Core {
                     .replace("{channel}", channel)
             }
         };
-        // worktree はアーカイブでは消さない（戻せる操作にしておく）。片付けられる場所を 1 行で知らせる。
+        // worktree は「元に戻す」を押せなくなってから消すことを知らせる。
         let text = if self.archived_worktree(&key).is_some() {
-            format!("{text}\n{}", self.l.t("archived_worktree_kept"))
+            format!("{text}\n{}", self.l.t("archived_worktree_removes"))
         } else {
             text
         };
@@ -1023,6 +1024,11 @@ impl Core {
         self.save_channel(index);
         for &member in &members {
             self.put_away(member);
+        }
+        let id = self.channels[index].id.clone();
+        for &member in &members {
+            let key = self.agents[member].key.clone();
+            self.schedule_auto_cleanup(&key, Some(&id));
         }
         // メンバーの作業フォルダの言語サーバーを止める（1 対 1 のアーカイブと同じ。全員にアーカイブの印を付けてから
         // 見るので、ほかのチャンネルで同じフォルダを使う人がいるときだけ残る）。

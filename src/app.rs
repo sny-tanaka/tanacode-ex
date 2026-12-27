@@ -2697,6 +2697,13 @@ impl TanacodeApp {
                     self.toasts
                         .undoable(icon, text, UndoAction::ArchivedAgent { key, position });
                 }
+                Effect::ArchiveUndoExpired { agent, channel } => {
+                    self.toasts.take_pending(|action| match action {
+                        UndoAction::ArchivedAgent { key, .. } => *key == agent,
+                        UndoAction::ArchivedChannel { id, .. } => channel.as_ref() == Some(id),
+                        _ => false,
+                    });
+                }
                 Effect::ChannelsGone => {
                     self.leave_thread();
                     self.set_view(View::Channel(0));
@@ -54273,7 +54280,7 @@ mod tests {
     }
 
     #[test]
-    fn アーカイブでは_worktree_を残し_一覧から片付けると未コミットの変更を控えに残す() {
+    fn アーカイブした直後は_worktree_を残し_一覧から片付けると未コミットの変更を控えに残す() {
         if !worktree::tests::git_available() {
             return;
         }
@@ -54294,10 +54301,10 @@ mod tests {
         let key = app.core.agents[1].key.clone();
         let path = app.core.agents[1].workspace.clone().unwrap();
         std::fs::write(path.join("README.md"), "# changed\n").unwrap();
-        // アーカイブしても worktree は消さず、片付けられる場所をトーストで知らせる。
+        // アーカイブした直後は worktree を消さず、後で削除することをトーストで知らせる。
         app.archive_agent_with_undo(1, ArchiveCause::Archive);
         assert!(path.exists());
-        let kept = app.core.l.t("archived_worktree_kept");
+        let kept = app.core.l.t("archived_worktree_removes");
         assert!(app.toasts.texts().iter().any(|text| text.contains(&kept)));
         // アーカイブの一覧で、片付けられる worktree のある行にだけボタンを出す。
         let channel = app.core.channels[0].id.clone();

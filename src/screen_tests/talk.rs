@@ -436,3 +436,40 @@ fn 圧縮を始められないときは_わけを知らせる() {
         );
     }
 }
+
+#[test]
+fn 行に付ける_id_は_画面に出した行だけに付き_先に付いた物は変えない() {
+    let (mut app, _, _dir) = app();
+    app.select_agent(1);
+    let key = app.core.agents[1].key.clone();
+    // 同じ文の行が 2 つあっても、頼んだ行だけに付ける。
+    app.core.agents[1].items = vec![
+        ChatItem::User("はい".to_owned()),
+        ChatItem::User("はい".to_owned()),
+    ]
+    .into();
+    app.update_public();
+    let rows = app.snapshot().conversation(&key).unwrap().rows.clone();
+    let name = |row: &Arc<ChatItem>, id: &str| {
+        Command::Talk(TalkCommand::NameItem {
+            agent: key.clone(),
+            row: Arc::clone(row),
+            id: id.to_owned(),
+            quoted: true,
+        })
+    };
+    let ids = |app: &TanacodeApp| {
+        [0, 1].map(|at| {
+            let mark = app.core.agents[1].item_marks.get(&at);
+            mark.and_then(|mark| mark.id.clone())
+        })
+    };
+    app.request(name(&rows[1], "a"));
+    assert_eq!(ids(&app), [None, Some("a".to_owned())]);
+    app.request(name(&rows[1], "b"));
+    assert_eq!(ids(&app), [None, Some("a".to_owned())]);
+    // 書き換わった行と、無くなった行には付けない。
+    app.core.agents[1].items[0] = ChatItem::User("いいえ".to_owned());
+    app.request(name(&rows[0], "c"));
+    assert_eq!(ids(&app), [None, Some("a".to_owned())]);
+}

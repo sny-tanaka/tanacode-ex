@@ -10,6 +10,7 @@
 //!   そのまま行の ID になって保存されます。どの画面から引用しても同じ行は同じ ID で、見ただけの行は保存の形が変わりません。
 
 use super::*;
+use crate::core::public::Conversation;
 pub(super) use crate::core::{People, Rows, place, quotable};
 
 impl Rows<'_> {
@@ -103,70 +104,87 @@ pub(super) fn row_actions(
     (over && ui.input(|input| input.pointer.secondary_clicked())).then_some(RowAction::Menu)
 }
 
-impl Agent {
-    /// 右クリックのメニュー（引用して返信・本文をコピー）。開いたときの行の ID に結ぶので、開いている間に並びが動いても
-    /// 別の行には効かず、その行（今の位置は `at`）が会話から無くなれば閉じます。引用を選んだら、その行の位置を返します。
-    pub(super) fn row_menu(
-        &self,
-        view: &mut AgentView,
-        ui: &Ui,
-        l: &L10n,
-        at: Option<usize>,
-        picked: &picked::Picked,
-    ) -> Option<usize> {
-        let (_, opening) = view.menu_item.as_mut()?;
-        let opening = std::mem::take(opening);
-        let menu = egui::Id::unique("entry_context").with(self.id);
-        let row = at.and_then(|at| Some((at, quotable(self.items.get(at)?)?)));
-        let Some((at, text)) = row else {
+/// 右クリックのメニュー（引用して返信・本文をコピー）。開いたときの行の ID に結ぶので、開いている間に並びが動いても
+/// 別の行には効かず、その行（今の位置は `at`）が会話から無くなれば閉じます。引用を選んだら、その行の位置を返します。
+/// `agent` はエージェントの画面の番号です。
+pub(super) fn row_menu(
+    (agent, rows): (u64, Rows<'_>),
+    view: &mut AgentView,
+    ui: &Ui,
+    l: &L10n,
+    at: Option<usize>,
+    picked: &picked::Picked,
+) -> Option<usize> {
+    let (_, opening) = view.menu_item.as_mut()?;
+    let menu = egui::Id::unique("entry_context").with(agent);
+    let row = at.and_then(|at| Some((at, quotable(rows.items.get(at)?)?)));
+    let Some((at, text)) = row else {
+        // 開く前なら、付けるよう頼んだ ID がまだ公開されていない。
+        if !*opening {
             egui::Popup::close_id(ui.ctx(), menu);
             view.menu_item = None;
-            return None;
-        };
-        let mut quoted = None;
-        let picked = self.rows().picked(self.id, at, picked);
-        let shown = overlay::context_menu_by_id(ui, menu, opening, |ui| {
-            let label = l.t(entry_label(picked.is_some()));
-            if MenuRow::new(Icon::Quote, &label).show(ui).clicked() {
-                quoted = Some(at);
-            }
-            if MenuRow::new(Icon::Copy, &l.t("copy_text"))
-                .show(ui)
-                .clicked()
-            {
-                ui.ctx().copy_text(text.to_owned());
-            }
-        });
-        if shown.is_none() {
-            view.menu_item = None;
         }
-        quoted
+        return None;
+    };
+    let opening = std::mem::take(opening);
+    let mut quoted = None;
+    let picked = rows.picked(agent, at, picked);
+    let shown = overlay::context_menu_by_id(ui, menu, opening, |ui| {
+        let label = l.t(entry_label(picked.is_some()));
+        if MenuRow::new(Icon::Quote, &label).show(ui).clicked() {
+            quoted = Some(at);
+        }
+        if MenuRow::new(Icon::Copy, &l.t("copy_text"))
+            .show(ui)
+            .clicked()
+        {
+            ui.ctx().copy_text(text.to_owned());
+        }
+    });
+    if shown.is_none() {
+        view.menu_item = None;
     }
+    quoted
 }
 
 impl TanacodeApp {
-    /// 会話の行を引用します（行の中の字を選んでいれば、その所だけ）。行に ID が無ければ、ここで振って保存します。書いた文と
-    /// 添付は残し、引用だけを入れ替えます。
-    pub(super) fn quote_entry(&mut self, ui: &Ui, index: usize, at: usize) {
-        self.shield_click(ui);
-        let agent = &mut self.core.agents[index];
-        if agent.items.get(at).and_then(quotable).is_none() {
-            return;
-        }
-        let part = agent.rows().picked(agent.id, at, &self.picked);
-        let post = agent.item_id(at);
-        let key = ComposerKey::Agent(agent.key.clone());
-        // ID は、右クリックのメニューを開いたときに振って、まだ書いていないこともある。
-        self.save_agent(index);
-        self.quotes.insert(key.clone(), PostQuote { post, part });
-        self.focus_composer(key);
+    /// 会話の `at` 行目に付いている ID。まだ無ければ、ここで決めて、付けるようコアに頼みます。
+    fn item_name(&mut self, talk: &Conversation, at: usize, quoted: bool) -> Option<String> {
+        let row = Arc::clone(talk.rows.get(at).filter(|row| quotable(row).is_some())?);
+        let mark = talk.marks.get(&at);
+        let held = mark.and_then(crate::core::row_name).map(str::to_owned);
+        let id = held.unwrap_or_else(store::new_id);
+        self.request(Command::Talk(TalkCommand::NameItem {
+            agent: talk.agent.clone(),
+            row,
+            id: id.clone(),
+            quoted,
+        }));
+        Some(id)
     }
 
-    /// 引用の箱を押した: 元の行へ送ります。
-    pub(super) fn open_quoted_entry(&mut self, ui: &Ui, index: usize, id: String) {
+    /// 会話の `at` 行目に、右クリックのメニューを出します（前のメニューを閉じ終えた次のフレームから）。
+    pub(super) fn open_row_menu(&mut self, talk: &Conversation, at: usize) {
+        if let Some(id) = self.item_name(talk, at, false) {
+            self.agent_views.of_mut(&talk.agent).menu_item = Some((id, true));
+        }
+    }
+
+    /// 会話の `at` 行目を、入力欄の引用にします（字の一部を選んでいれば、そこだけ）。画面の番号は `agent`。
+    pub(super) fn quote_item(&mut self, ui: &Ui, agent: u64, talk: &Conversation, at: usize) {
         self.shield_click(ui);
-        let latest = self.core.agents[index].latest;
-        let view = self.agent_view_mut(index);
+        let part = talk.quote_rows().picked(agent, at, &self.picked);
+        if let Some(post) = self.item_name(talk, at, true) {
+            let key = ComposerKey::Agent(talk.agent.clone());
+            self.quotes.insert(key.clone(), PostQuote { post, part });
+            self.focus_composer(key);
+        }
+    }
+
+    /// 引用の箱を押したので、元の行まで送ります。`latest` は、今の一番下（`TalkAgent::latest`）。
+    pub(super) fn open_quoted_item(&mut self, ui: &Ui, agent: &str, latest: u64, id: String) {
+        self.shield_click(ui);
+        let view = self.agent_views.of_mut(agent);
         view.seen_latest = latest;
         view.scroll_to_item = Some(id);
     }

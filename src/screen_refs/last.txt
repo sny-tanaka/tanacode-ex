@@ -10,7 +10,6 @@ app.rs open_channel 1 共有
 app.rs position 1
 app.rs request 1 共有
 app.rs request_retries 1
-app.rs save_agent 1 共有
 app.rs set_view 2 共有
 app.rs show_effects 4 共有
 app.rs shown_view_mut 1

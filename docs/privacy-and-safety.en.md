@@ -127,6 +127,8 @@ The author runs no server for the app, and nothing in it sends usage statistics 
 | Apple's push service | When you turn on phone notifications. The content is encrypted end to end; Apple receives only the target device, the sender's public key, a contact URL (this repository), the time and the size |
 | Homebrew and GitHub | If installed with Homebrew. Checking for and downloading new versions |
 
+Sites you open in the built-in browser receive the name and version of tanacode-ex in the User-Agent. In tabs that an agent is operating, they can also tell that the browser is being automated (`navigator.webdriver`).
+
 Commands that agents run, plugins and hooks can communicate with other destinations too. The built-in browser is Chromium, so Chromium's own traffic may occur in addition to the pages you open. Translating replies into Japanese uses the macOS translation feature and happens on the Mac.
 
 ## Where data is stored and how to delete it

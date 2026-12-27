@@ -226,7 +226,6 @@ fn queues(core: &Core) -> impl Iterator<Item = AgentQueue> {
 
 impl super::Public {
     /// 画面に出している会話（エージェントの ID）。開いた直後で、まだ公開していなければ `None`。
-    #[allow(dead_code, reason = "会話の画面を置き換えるときに読む")]
     pub(crate) fn conversation(&self, agent: &str) -> Option<&Conversation> {
         let mut shown = self.talk.conversations.iter();
         shown.find(|conversation| conversation.agent == agent)

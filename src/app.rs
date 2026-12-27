@@ -34,6 +34,8 @@ use crate::core::{
 use crate::core::{
     QuoteView, ThreadSummary, WorkEndRow, info_line, shown_in, started_in_thread, wait_icon,
 };
+#[cfg(test)]
+use crate::runtime::Request;
 // テストが、コアの処理を直接確かめるのに使う。
 use crate::judge::{InsertedText, TextPart, UserText};
 use crate::jump_latest::JumpToLatest;
@@ -9916,7 +9918,6 @@ impl TanacodeApp {
         let pastes = self.pastes.get(&key).cloned().unwrap_or_default();
         let folders = agent.added_folders.clone();
         let hint = l.t("composer").replace("{agent}", &agent.name);
-        let current = self.current();
         let can_schedule =
             !self.agent_views.of(&agent.key).input.trim().is_empty() || !pastes.is_empty();
         let can_send = (can_schedule || has_comments) && !self.attachments_copying(&key);
@@ -9928,7 +9929,7 @@ impl TanacodeApp {
         let quote = self
             .quotes
             .get(&key)
-            .map(|quote| self.core.entry_quote_view(current, quote));
+            .and_then(|quote| public.entry_quote_view(&agent.key, quote));
         let mut custom = std::mem::take(&mut self.schedule_custom);
         let mut input = std::mem::take(&mut self.agent_views.of_mut(&agent.key).input);
         let paint = |ui: &Ui, rect: Rect, member: &Member| self.paint_avatar(ui, rect, member);
@@ -10516,7 +10517,6 @@ impl TanacodeApp {
         let Some(agent) = self.current_agent().map(str::to_owned) else {
             return;
         };
-        let current = self.current();
         let public = self.snapshot();
         let queued = public.input.queued.rows(&agent);
         if queued.is_empty() {
@@ -10540,11 +10540,12 @@ impl TanacodeApp {
                 status: None,
                 text: row.text.clone(),
                 // 引用した行は、乗せると出る全文の頭に書く（取り消すと一緒に戻る物が分かるように）。
-                tip: match &row.quote {
-                    Some(quote) => {
-                        let view = self.core.entry_quote_view(current, quote);
-                        format!("{}\n{}", view.boxed_label(&l), row.text)
-                    }
+                tip: match row
+                    .quote
+                    .as_ref()
+                    .and_then(|quote| public.entry_quote_view(&agent, quote))
+                {
+                    Some(view) => format!("{}\n{}", view.boxed_label(&l), row.text),
                     None => row.text.clone(),
                 },
                 buttons: row
@@ -24043,7 +24044,6 @@ mod tests {
     use crate::judge::TaskSource;
     use crate::part::Cited;
     use crate::remote_app::SendOutcome;
-    use crate::runtime::Request;
     use crate::runtime::{Message, ProviderSession};
     use crate::store::Entry;
     use crate::worktree;

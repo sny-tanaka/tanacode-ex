@@ -286,7 +286,7 @@ async fn 同時に来た依頼でも起動は_1_つで_使い終わったら止�
     drop((first, second));
     assert!(servers()[&fake.address()].timer.is_none());
     let pid = fake.starts()[0];
-    assert!(alive(pid));
+    assert!(running(pid));
     drop(third);
     fake.stopped().await;
     assert!(!running(pid));

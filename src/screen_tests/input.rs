@@ -377,6 +377,7 @@ fn 接続を待つ間に添えたファイルと引用は_送り直すときに�
     app.shown_view_mut().waiting_prompt = Some((1, text));
     app.agent_mut().connect_wait = Some(1);
     app.agent_mut().mcp_connecting = true;
+    app.update_public();
     let file = dir.path().join("notes.txt");
     std::fs::write(&file, "メモ").unwrap();
     attach_now(&mut app, key.clone(), &[file]);

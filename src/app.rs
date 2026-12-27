@@ -4,7 +4,7 @@
 //! 画面は Runtime の出来事（`UiEvent`）を受けて描くだけで、会話の進行やツールの実行は持ちません。
 
 use crate::core::flow::workflow_groups;
-use crate::core::public::Public;
+use crate::core::public::{AgentHead, Public};
 use crate::core::tasks::TASK_TICK;
 use crate::core::tasks::flow_state;
 use crate::core::usage::{
@@ -16,9 +16,9 @@ use crate::core::{
     NewPost, NoticeTarget, OpenConversations, PostChangeError, PostImages, QueueEnd, QuitAnswer,
     RestoreRefusal, SYNC_TICK, ScheduleChange, Screen, SecretCard, Shown, Stored, ToolRow,
     ToolState, TurnKind, ViewedPlace, WaitingSkill, WantError, Widening, WorkflowView, aside_title,
-    background_news_text, body_preview, entry, first_line, head_hidden, local_parts,
-    master_note_text, one_line, os_locales, permission_title_key, post_clock, settings_workspace,
-    short_tokens, work_end_words,
+    background_news_text, body_preview, command_detail, entry, first_line, head_hidden,
+    local_parts, master_note_text, one_line, os_locales, permission_title_key, persona_tools,
+    post_clock, settings_workspace, short_tokens, work_end_words,
 };
 use crate::core::{
     ArchiveKind, Archived, Called, ChannelDraft, ExportDialog, Hold, InviteChoice, PersonaImport,
@@ -1061,10 +1061,9 @@ pub(crate) struct TanacodeApp {
     drafts: draft::Drafts,
     /// 下書きの欄を最後に見たときの印（文と添付の様子）と、変わった時刻（打つのが止まってから書くため）。
     draft_seen: (u64, Option<f64>),
-    /// 最後に保存した下書きが指している画像のファイルの名前（次に保存するとき、指さなくなった物だけを消す）。
-    draft_image_files: HashSet<String>,
-    /// チャンネルとスレッドの欄に戻した画像の、保存先に残っている写し。下書きに保存できたら消す。
-    returned_copies: Vec<attach::StoredCopies>,
+    /// チャンネルとスレッドの欄に戻した画像の、保存先に残っている写しの名前。次に下書きを保存するときに渡し、書けたら
+    /// コアが消す。
+    returned_images: Vec<String>,
     /// 下書きの画像を書けなかったことを知らせてある。
     draft_images_failed: bool,
     /// 名前を付けている最中のスレッド。
@@ -1633,7 +1632,7 @@ impl TanacodeApp {
             .unwrap_or_default();
         let claude_path = settings.claude_path.clone();
         let profile_step = user_profile::ProfileStep::new(&settings.user_name);
-        let core = Core::new(Stored {
+        let mut core = Core::new(Stored {
             db,
             data_dir: data_dir.clone(),
             settings,
@@ -1653,6 +1652,7 @@ impl TanacodeApp {
             browsers: browsers.clone(),
             background,
         });
+        core.draft_images = draft_image_files;
         let public = Arc::new(Public::of(&core));
         let mut app = Self {
             _wake_installed: wake_installed,
@@ -1694,8 +1694,7 @@ impl TanacodeApp {
             inserted_text: draft_inserted,
             drafts,
             draft_seen: (0, None),
-            draft_image_files,
-            returned_copies: Vec::new(),
+            returned_images: Vec::new(),
             draft_images_failed: false,
             naming_thread: None,
             thread_list: Default::default(),
@@ -2060,14 +2059,14 @@ impl TanacodeApp {
     }
 
     fn select_workspace(&mut self) {
-        let agent = self.agent();
-        if agent.busy {
-            return;
+        let public = self.snapshot();
+        let agent = self.current_agent().and_then(|key| public.agent(key));
+        if let Some(agent) = agent.filter(|agent| !agent.busy) {
+            self.pick(picker::Purpose::AgentFolder {
+                agent: agent.key.clone(),
+                run: agent.input.run_id.clone(),
+            });
         }
-        self.pick(picker::Purpose::AgentFolder {
-            agent: agent.key.clone(),
-            run: agent.run_id.clone(),
-        });
     }
 
     /// エージェント自身の作業フォルダだけを変えます。チャンネルの作業フォルダは、マスターのフォルダを変えても
@@ -2380,8 +2379,12 @@ impl TanacodeApp {
         self.on_core(|core| core.mark_run_quote(index, quote));
     }
 
+    /// 戻せなかった添付の名前を知らせます（無ければ何もしない）。
     fn notify_lost(&mut self, key: &str, names: &[String]) {
-        self.on_core(|core| core.notify_lost(key, names));
+        if !names.is_empty() {
+            let text = self.public.l.t(key).replace("{names}", &names.join(", "));
+            self.notify_warning(text);
+        }
     }
 
     #[cfg(test)]
@@ -4435,17 +4438,14 @@ impl TanacodeApp {
     /// `draft::SAVE_DELAY` たったときにも書きます（打つ字ごとには書かない。落ちても今の書きかけが残る）。
     fn sync_drafts_at(&mut self, now: Option<f64>) {
         use draft::Column;
-        let (channel, thread) = match self.view() {
-            View::Channel(index) => match self.core.channels.get(index) {
-                Some(channel) => (
-                    Some((ComposerKey::Channel(channel.id.clone()), channel.id.clone())),
-                    self.open_thread
-                        .clone()
-                        .map(|root| (ComposerKey::Thread(root), channel.id.clone())),
-                ),
-                None => (None, None),
-            },
-            View::Agent(_) | View::Inbox | View::Threads | View::Drafts => (None, None),
+        let (channel, thread) = match self.open_channel().map(str::to_owned) {
+            Some(channel) => (
+                Some((ComposerKey::Channel(channel.clone()), channel.clone())),
+                self.open_thread
+                    .clone()
+                    .map(|root| (ComposerKey::Thread(root), channel)),
+            ),
+            None => (None, None),
         };
         let moved = self
             .drafts
@@ -4526,8 +4526,7 @@ impl TanacodeApp {
                 keys.push(key.clone());
             }
         }
-        let dir = self.core.post_images_dir.clone();
-        let mut referenced: HashSet<String> = HashSet::new();
+        let dir = self.public.post_images_dir.clone();
         let mut stored = Vec::new();
         let mut written = true;
         let mut failed = None;
@@ -4545,7 +4544,6 @@ impl TanacodeApp {
                 }
             };
             failed = failed.or(error);
-            referenced.extend(images.iter().cloned());
             stored.push(crate::db::StoredDraft {
                 kind: kind.to_owned(),
                 id: id.to_owned(),
@@ -4564,26 +4562,12 @@ impl TanacodeApp {
         if let Some(error) = failed.filter(|_| !told) {
             self.notify_failure("draft_images_failed", error);
         }
-        if let Some(db) = self.core.db.as_mut()
-            && let Err(error) = db.save_drafts(&stored)
-        {
-            self.notify_failure("save_failed", error);
-            return;
-        }
-        if written {
-            for copies in std::mem::take(&mut self.returned_copies) {
-                copies.remove();
-            }
-        }
-        // 置き場は読まず、前に指していた名前のうち、もう指さない物だけを消す。
-        let previous = std::mem::replace(&mut self.draft_image_files, referenced);
-        if let Some(dir) = &dir {
-            let unused: Vec<String> = previous
-                .difference(&self.draft_image_files)
-                .cloned()
-                .collect();
-            crate::post_image::remove(dir, &unused);
-        }
+        let returned = std::mem::take(&mut self.returned_images);
+        self.request(Command::Input(InputCommand::SaveDrafts {
+            drafts: stored,
+            returned,
+            written,
+        }));
     }
 
     /// 下書きの場所が属するチャンネルの ID（覚えていなければ、チャンネル直下ならその ID、スレッドなら根を手元に持つ
@@ -4596,7 +4580,7 @@ impl TanacodeApp {
         match key {
             ComposerKey::Channel(id) => Some(id.clone()),
             ComposerKey::Thread(root) => self
-                .core
+                .public
                 .channels
                 .iter()
                 .find(|channel| channel.find(root).is_some())
@@ -9898,10 +9882,11 @@ impl TanacodeApp {
 
     /// 入力欄の書きかけの `@…` に合うファイル。
     fn file_suggestions(&mut self) -> Option<SuggestionList> {
-        let agent = self.agent();
+        let public = self.snapshot();
+        let agent = public.agent(self.current_agent()?)?;
         let (Some(workspace), Some((at, query))) = (
             agent.workspace.clone(),
-            crate::file_ref::partial(&self.shown_view().input)
+            crate::file_ref::partial(&self.agent_views.of(&agent.key).input)
                 .map(|(at, query)| (at, query.to_owned())),
         ) else {
             self.file_refs = None;
@@ -9918,10 +9903,10 @@ impl TanacodeApp {
         }
         // つないだ MCP サーバーの resources も、ファイルと並べて出す（Claude Code と同じ `@サーバー:URI`）。
         // 人格の定義で resources を断ったサーバーの物は出さない。ファイルの候補は減らさず、後ろに足す。
-        self.refresh_mcp_lists_if_stale();
-        let tools = self.core.persona_tools(self.current());
-        let refs: Vec<crate::mcp::ResourceRef> = self
-            .agent()
+        self.refresh_mcp_lists_if_stale(&public, agent);
+        let tools = persona_tools(agent.dialogs.persona.as_deref(), Some(&workspace));
+        let refs: Vec<crate::mcp::ResourceRef> = agent
+            .input
             .mcp
             .resource_refs()
             .into_iter()
@@ -9975,13 +9960,13 @@ impl TanacodeApp {
         })
     }
 
-    /// サーバーが prompts か resources の一覧が変わったと知らせていたら、裏で取り直します（取り直したら描き直し、
-    /// `/`・`@` の候補を作り直す）。
-    fn refresh_mcp_lists_if_stale(&self) {
-        let hub = self.agent().mcp.clone();
-        if hub.prompts_stale() {
+    /// サーバーが prompts か resources の一覧が変わったと知らせていたら、バックグラウンドで取り直します（取り直したら
+    /// 描き直し、`/`・`@` の候補を作り直す）。
+    fn refresh_mcp_lists_if_stale(&self, public: &Public, agent: &AgentHead) {
+        if agent.input.mcp.prompts_stale() {
+            let hub = agent.input.mcp.hub();
             let ctx = self.ctx.clone();
-            self.core.rt.spawn(async move {
+            public.runtime.spawn(async move {
                 if hub.refresh_prompts_for_input().await {
                     ctx.request_repaint();
                 }
@@ -9991,26 +9976,26 @@ impl TanacodeApp {
 
     /// 入力欄の先頭の書きかけの `/…` に合うコマンド。
     fn command_suggestions(&mut self) -> Option<SuggestionList> {
-        let agent = self.agent();
+        let public = self.snapshot();
+        let agent = public.agent(self.current_agent()?)?;
         let (Some(workspace), Some(query)) = (
             agent.workspace.clone(),
-            crate::commands::partial(&self.shown_view().input).map(str::to_owned),
+            crate::commands::partial(&self.agent_views.of(&agent.key).input).map(str::to_owned),
         ) else {
             self.command_list = None;
             return None;
         };
         let key = agent.key.clone();
-        self.refresh_mcp_lists_if_stale();
+        self.refresh_mcp_lists_if_stale(&public, agent);
         // prompts は、つないだ・取り直した・止めたで変わるので、前に作った時の物と比べて作り直す。
-        let prompts = self.agent().mcp.prompts();
+        let prompts = agent.input.mcp.prompts();
         if self
             .command_list
             .as_ref()
             .is_none_or(|(loaded, made_from, _)| loaded != &key || made_from != &prompts)
         {
-            let added = self.agent().added_folders.clone();
-            let list =
-                crate::commands::list(&crate::skills::Roots::of(&workspace, &added), &prompts);
+            let roots = crate::skills::Roots::of(&workspace, &agent.added_folders);
+            let list = crate::commands::list(&roots, &prompts);
             self.command_list = Some((key, prompts, list));
         }
         let (_, _, list) = self.command_list.as_ref()?;
@@ -10022,7 +10007,7 @@ impl TanacodeApp {
             .iter()
             .map(|command| Suggestion {
                 label: format!("/{}", command.name),
-                detail: self.core.command_detail(command),
+                detail: command_detail(&public.l, command),
                 member: None,
                 icon: None,
             })
@@ -10901,13 +10886,11 @@ impl TanacodeApp {
     fn focus_shown_composer(&mut self) {
         // ページにキーが残ると、移ったあとに打った文字がページに入る。
         self.take_keys_from_page();
-        let key = match (self.view(), &self.open_thread) {
-            (View::Channel(_), Some(root)) => ComposerKey::Thread(root.clone()),
-            (View::Channel(index), None) => {
-                ComposerKey::Channel(self.core.channels[index].id.clone())
-            }
-            (View::Agent(index), _) => ComposerKey::Agent(self.core.agents[index].key.clone()),
-            (View::Inbox | View::Threads | View::Drafts, _) => return,
+        let key = match (self.open_channel(), &self.open_thread, self.open_agent()) {
+            (Some(_), Some(root), _) => ComposerKey::Thread(root.clone()),
+            (Some(channel), None, _) => ComposerKey::Channel(channel.to_owned()),
+            (None, _, Some(agent)) => ComposerKey::Agent(agent.to_owned()),
+            (None, _, None) => return,
         };
         self.focus_composer(key);
     }
@@ -10993,6 +10976,7 @@ impl TanacodeApp {
             let names = delivery
                 .typed()
                 .map_or_else(Vec::new, |typed| typed.image_names.clone());
+            self.update_public();
             self.append_input(&key, &delivery.text, delivery.parts.inserted());
             self.restore_attachments(key, &delivery.images, &names);
             self.restore_entry_quote(index, entry_quote::of_delivery(&delivery));
@@ -13779,10 +13763,7 @@ impl TanacodeApp {
             .inserted_text
             .keys()
             .filter(|key| match key {
-                ComposerKey::Agent(agent) => self
-                    .core
-                    .agent_index(agent)
-                    .is_none_or(|index| self.agent_view(index).input.trim().is_empty()),
+                ComposerKey::Agent(agent) => self.agent_views.of(agent).input.trim().is_empty(),
                 ComposerKey::Channel(_) | ComposerKey::Thread(_) => {
                     !self
                         .drafts
@@ -13817,12 +13798,15 @@ impl TanacodeApp {
         text: &str,
         images: Vec<Result<crate::attachment::Image, String>>,
     ) {
-        let key = match (self.view(), self.shown_thread()) {
-            (View::Channel(_), Some((_, root))) => ComposerKey::Thread(root),
-            (View::Channel(index), None) if index < self.core.channels.len() => {
-                ComposerKey::Channel(self.core.channels[index].id.clone())
-            }
-            _ => ComposerKey::Agent(self.agent().key.clone()),
+        let key = match (
+            self.shown_thread(),
+            self.open_channel(),
+            self.current_agent(),
+        ) {
+            (Some((_, root)), ..) => ComposerKey::Thread(root),
+            (None, Some(channel), _) => ComposerKey::Channel(channel.to_owned()),
+            (None, None, Some(agent)) => ComposerKey::Agent(agent.to_owned()),
+            (None, None, None) => return,
         };
         // ページの文・エラー・ターミナルの出力は、人が打った文ではない。
         self.append_input(&key, text, Some(vec![TextPart::quote(text)]));
@@ -21322,7 +21306,7 @@ fn draft_image_names(dir: &Path, items: &[Attachment]) -> (Vec<String>, Option<s
 }
 
 /// 投稿の画像の置き場にある下書きの画像のうち、どの下書きも指さなくなった物を消します（起動したときの片付け。
-/// 保存のたびには置き場を読まず、`TanacodeApp::draft_image_files` との差で消す）。
+/// 保存のたびには置き場を読まず、`Core::draft_images` との差で消す）。
 fn remove_unused_draft_images(dir: &Path, referenced: &HashSet<String>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -30373,6 +30357,7 @@ mod tests {
         app.invite_new_agent(0, None, None);
         let store = tempfile::tempdir().unwrap();
         app.core.post_images_dir = Some(store.path().to_path_buf());
+        app.update_public();
         let id = app.core.channels[0].id.clone();
         let name = app.core.agents[1].name.clone();
         let top = format!("channel:{id}");
@@ -33560,11 +33545,13 @@ mod tests {
         connect_review_prompt(&mut app);
         app.agent_mut().mcp_opened = app.agent().workspace.clone();
         app.shown_view_mut().input = "/mcp__git".to_owned();
+        app.update_public();
         assert!(app.command_suggestions().is_some());
         // 手でオフラインにすると、サーバーを止め、開いたときの印も戻す。候補からも消える。
         app.core.go_offline(0);
         assert_eq!(app.agent().mcp.running_count(), 0);
         assert!(app.agent().mcp_opened.is_none());
+        app.update_public();
         assert!(app.command_suggestions().is_none());
         // オフラインのまま画面に出していても、つながない。
         app.connect_mcp_on_open(0);
@@ -33578,6 +33565,7 @@ mod tests {
         assert!(app.agent().mcp_connecting);
         // つながったら（ここでは、つないだ形を作る）、また候補に出る。
         connect_review_prompt(&mut app);
+        app.update_public();
         assert!(app.command_suggestions().is_some());
     }
 
@@ -33939,6 +33927,7 @@ mod tests {
                 After::Kept,
                 |app| {
                     app.core.post_images_dir = None;
+                    app.update_public();
                 },
             ),
             (
@@ -33948,6 +33937,7 @@ mod tests {
                 |app| {
                     app.agent_mut().busy = true;
                     app.core.post_images_dir = None;
+                    app.update_public();
                 },
             ),
             ("接続を待つ", "/mcp__github__nothing", After::Kept, |_| {}),
@@ -33958,6 +33948,7 @@ mod tests {
             let store = tempfile::tempdir().unwrap();
             let mut app = ollama_app(dir.path());
             app.core.post_images_dir = Some(store.path().to_path_buf());
+            app.update_public();
             app.select_agent(0);
             let id = app.agent().key.clone();
             let key = ComposerKey::Agent(id.clone());
@@ -34095,6 +34086,7 @@ mod tests {
             vec![serde_json::json!({"uri": "issue://123", "name": "ログインの不具合", "description": "落ちる"})],
         );
         app.shown_view_mut().input = "見て @issue".to_owned();
+        app.update_public();
         let list = app.file_suggestions().expect("候補が出る");
         let labels: Vec<&str> = list.items.iter().map(|item| item.label.as_str()).collect();
         assert!(labels.contains(&"@github:issue://123"), "{labels:?}");
@@ -34119,6 +34111,7 @@ mod tests {
         )
         .unwrap();
         app.agent_mut().persona = Some("no-github".to_owned());
+        app.update_public();
         app.shown_view_mut().input = "見て @issue".to_owned();
         let hidden = app.file_suggestions();
         assert!(
@@ -34208,6 +34201,7 @@ mod tests {
         }
         .open_files(Some(store.path()));
         app.core.post_images_dir = Some(store.path().to_path_buf());
+        app.update_public();
         std::fs::remove_file(store.path().join(&stored)).unwrap();
         app.apply_remote_command(crate::remote_app::Command::Send(request), 3.0);
         assert!(!app.agent().busy);
@@ -39027,6 +39021,7 @@ mod tests {
         }
         app.core.db = Some(Db::open(&data.join("tanacode.db")).unwrap());
         app.core.post_images_dir = Some(crate::post_image::dir_in(data));
+        app.update_public();
         // 起動したときと同じく、保存した下書きを読む（もう無いチャンネルの物を片付ける）。
         let channel_ids: Vec<String> = app
             .core
@@ -39043,7 +39038,7 @@ mod tests {
         app.attachments = parts.attachments;
         app.pastes = parts.pastes;
         app.quotes = parts.quotes;
-        app.draft_image_files = parts.image_files;
+        app.core.draft_images = parts.image_files;
         app.save_channel(0);
         app.select_channel(0);
         app
@@ -39183,7 +39178,7 @@ mod tests {
         assert!(!images.join("draft-orphan.png").exists());
         // 下書きでない画像には触らない
         assert!(images.join("post-keep.png").exists());
-        assert!(app.draft_image_files.is_empty());
+        assert!(app.core.draft_images.is_empty());
     }
 
     #[test]
@@ -40987,6 +40982,7 @@ mod tests {
         let mut app = ollama_app(dir.path());
         let store = tempfile::tempdir().unwrap();
         app.core.post_images_dir = Some(store.path().to_path_buf());
+        app.update_public();
         let image = crate::attachment::Image {
             name: "cat.png".to_owned(),
             media_type: "image/png",
@@ -41018,6 +41014,7 @@ mod tests {
         let mut app = ollama_app(dir.path());
         let store = tempfile::tempdir().unwrap();
         app.core.post_images_dir = Some(store.path().to_path_buf());
+        app.update_public();
         app.invite_new_agent(0, None, None);
         app.select_channel(0);
         let png = dir.path().join("cat.png");
@@ -41061,6 +41058,7 @@ mod tests {
         let dir = workspace();
         let mut app = ollama_app(dir.path());
         app.core.post_images_dir = None;
+        app.update_public();
         app.select_channel(0);
         let key = ComposerKey::Channel(app.core.channels[0].id.clone());
         let png = dir.path().join("cat.png");
@@ -41104,6 +41102,7 @@ mod tests {
         let dir = workspace();
         let mut app = ollama_app(dir.path());
         app.core.post_images_dir = None;
+        app.update_public();
         app.select_channel(0);
         let key = ComposerKey::Channel(app.core.channels[0].id.clone());
         let png = dir.path().join("cat.png");
@@ -41143,6 +41142,7 @@ mod tests {
         let mut app = ollama_app(dir.path());
         let store = tempfile::tempdir().unwrap();
         app.core.post_images_dir = Some(store.path().to_path_buf());
+        app.update_public();
         app.invite_new_agent(0, None, None);
         app.select_channel(0);
         let key = ComposerKey::Channel(app.core.channels[0].id.clone());
@@ -41229,6 +41229,7 @@ mod tests {
         // 依頼に中身を添えられない大きさ（5 MB を超える）の画像も断らず、ファイルとして写して添える
         let store = tempfile::tempdir().unwrap();
         app.core.post_images_dir = Some(store.path().to_path_buf());
+        app.update_public();
         let big = crate::browser::Picked {
             element: quiet,
             image: Some(vec![0; crate::attachment::MAX_BYTES as usize + 1]),
@@ -41257,6 +41258,7 @@ mod tests {
 
     /// ファイルを添え、写し終えるまで待つ。
     pub(super) fn attach_now(app: &mut TanacodeApp, key: ComposerKey, paths: &[PathBuf]) {
+        app.update_public();
         app.attach_files(key.clone(), paths);
         wait_copies(app, &key);
     }
@@ -41277,6 +41279,7 @@ mod tests {
         let mut app = ollama_app(dir.path());
         let store = tempfile::tempdir().unwrap();
         app.core.post_images_dir = Some(store.path().to_path_buf());
+        app.update_public();
         app.invite_new_agent(0, None, None);
         app.select_channel(0);
         let key = ComposerKey::Channel(app.core.channels[0].id.clone());
@@ -41413,6 +41416,7 @@ mod tests {
         let (mut app, _dir, key) = paused_for_update();
         let store = tempfile::tempdir().unwrap();
         app.core.post_images_dir = Some(store.path().to_path_buf());
+        app.update_public();
         let from = tempfile::tempdir().unwrap();
         let file = |name: &str| {
             let path = from.path().join(name);
@@ -41503,6 +41507,7 @@ mod tests {
         app.select_agent(0);
         let store = tempfile::tempdir().unwrap();
         app.core.post_images_dir = Some(store.path().to_path_buf());
+        app.update_public();
         let key = ComposerKey::Agent(app.agent().key.clone());
         let source = dir.path().join("server.log");
         std::fs::write(&source, "x").unwrap();
@@ -41537,6 +41542,7 @@ mod tests {
         app.select_agent(0);
         let store = tempfile::tempdir().unwrap();
         app.core.post_images_dir = Some(store.path().to_path_buf());
+        app.update_public();
         let key = ComposerKey::Agent(app.agent().key.clone());
         let source = dir.path().join("data.bin");
         std::fs::write(&source, [0u8, 1, 2]).unwrap();
@@ -41598,6 +41604,7 @@ mod tests {
         let mut app = empty_app(false, dir.path());
         let store = tempfile::tempdir().unwrap();
         app.core.post_images_dir = Some(store.path().to_path_buf());
+        app.update_public();
         let key = app.agent().key.clone();
         app.core.preparing_worktrees.insert(key.clone());
         let many: Vec<String> = (0..attach::MAX_FILES + 2)
@@ -41666,6 +41673,7 @@ mod tests {
         let (mut app, _answered, dir) = sample_app(true);
         let store = tempfile::tempdir().unwrap();
         app.core.post_images_dir = Some(store.path().to_path_buf());
+        app.update_public();
         let put = |name: &str, data: &[u8]| {
             crate::post_file::store_bytes(store.path(), name, data).unwrap()
         };
@@ -41837,6 +41845,7 @@ mod tests {
         let mut app = unreachable_app(dir.path());
         let store = tempfile::tempdir().unwrap();
         app.core.post_images_dir = Some(store.path().to_path_buf());
+        app.update_public();
         let key = app.agent().key.clone();
         let place = ComposerKey::Agent(key.clone());
         let png = crate::attachment::Image {
@@ -42057,6 +42066,7 @@ mod tests {
         write_deploy_skill(&app);
         let store = tempfile::tempdir().unwrap();
         app.core.post_images_dir = Some(store.path().to_path_buf());
+        app.update_public();
         app.agent_mut().busy = false;
         let key = app.agent().key.clone();
         let data = b"\x89PNG\r\n\x1a\nxx".to_vec();
@@ -42101,6 +42111,7 @@ mod tests {
         let mut app = empty_app(false, dir.path());
         let store = tempfile::tempdir().unwrap();
         app.core.post_images_dir = Some(store.path().to_path_buf());
+        app.update_public();
         let delivery = Delivery {
             parts: Default::default(),
             header: "h".to_owned(),
@@ -42141,6 +42152,7 @@ mod tests {
         let mut app = empty_app(false, dir.path());
         let store = tempfile::tempdir().unwrap();
         app.core.post_images_dir = Some(store.path().to_path_buf());
+        app.update_public();
         let key = app.agent().key.clone();
         let place = ComposerKey::Agent(key.clone());
         app.core.preparing_worktrees.insert(key);
@@ -42323,6 +42335,7 @@ mod tests {
         let (mut app, _answered, _dir) = sample_app(false);
         let store = tempfile::tempdir().unwrap();
         app.core.post_images_dir = Some(store.path().to_path_buf());
+        app.update_public();
         app.agent_mut().busy = false;
         let put = |name: &str, data: &[u8]| {
             crate::post_file::store_bytes(store.path(), name, data).unwrap()
@@ -42882,6 +42895,7 @@ mod tests {
         let images = store.path().join(crate::post_image::DIR);
         std::fs::create_dir_all(&images).unwrap();
         app.core.post_images_dir = Some(images.clone());
+        app.update_public();
         app.select_channel(0);
         app.core.channels[0].post(Member::User, "資料です".to_owned(), None, Vec::new());
         let names = ["post-1~start.sh", "post-2~app.zip", "post-3~gone.txt"];
@@ -42924,6 +42938,7 @@ mod tests {
         let mut app = ollama_app(dir.path());
         let store = tempfile::tempdir().unwrap();
         app.core.post_images_dir = Some(store.path().to_path_buf());
+        app.update_public();
         app.select_channel(0);
         let key = ComposerKey::Channel(app.core.channels[0].id.clone());
         let copied = dir.path().join("memo.txt");
@@ -43044,6 +43059,7 @@ mod tests {
         let mut app = ollama_app(dir.path());
         let store = tempfile::tempdir().unwrap();
         app.core.post_images_dir = Some(store.path().to_path_buf());
+        app.update_public();
         app.select_channel(0);
         let root = app.core.channels[0].post(Member::User, "根".to_owned(), None, Vec::new());
         app.open_thread(root.clone());
@@ -43129,6 +43145,7 @@ mod tests {
         let mut app = empty_app(false, dir.path());
         let store = tempfile::tempdir().unwrap();
         app.core.post_images_dir = Some(store.path().to_path_buf());
+        app.update_public();
         app.select_channel(0);
         // 3 枚目は壊れた画像（読めなくても「+n」は出し、拡大の窓から開けること）。
         let names: Vec<String> = (1..=4)
@@ -43204,6 +43221,7 @@ mod tests {
         let mut app = empty_app(false, dir.path());
         let store = tempfile::tempdir().unwrap();
         app.core.post_images_dir = Some(store.path().to_path_buf());
+        app.update_public();
         app.select_channel(0);
         let image = image::RgbImage::from_pixel(1600, 1200, image::Rgb([0x40, 0x80, 0xc0]));
         image.save(store.path().join("big.png")).unwrap();
@@ -43268,6 +43286,7 @@ mod tests {
         let mut app = empty_app(false, dir.path());
         let store = tempfile::tempdir().unwrap();
         app.core.post_images_dir = Some(store.path().to_path_buf());
+        app.update_public();
         app.select_channel(0);
         // エディタのタブの縦横の上限（MAX_IMAGE_SIDE）を超える縦長の画像。投稿では前から出していた。
         let height = crate::image_view::MAX_IMAGE_SIDE + 2000;
@@ -43615,6 +43634,7 @@ mod tests {
         let dir = workspace();
         let mut app = empty_app(false, dir.path());
         app.core.post_images_dir = Some(dir.path().join("post_images"));
+        app.update_public();
         app.invite_new_agent(0, None, None);
         app.channel_input = "@claude-2 猫を描いて".to_owned();
         app.post(false, 0.0);
@@ -56706,6 +56726,7 @@ mod tests {
         let mut app = unreachable_app(dir.path());
         let store = tempfile::tempdir().unwrap();
         app.core.post_images_dir = Some(store.path().to_path_buf());
+        app.update_public();
         // 小さな画像を、1 つの依頼で中身を添え直せる枚数より多く添える
         let many: Vec<String> = (0..attach::MAX_FILES + 2)
             .map(|index| {
@@ -56847,6 +56868,7 @@ mod tests {
             let (mut app, agent) = store_with_window(dir.path(), data.path(), 0);
             app.save_agent(agent);
             app.core.post_images_dir = Some(store.clone());
+            app.update_public();
             let tx = app.core.agents[agent].tx.clone();
             tx.send(UiEvent::Undelivered(runtime::Left {
                 items: left.clone(),
@@ -56860,6 +56882,7 @@ mod tests {
         assert_eq!(files(), 2);
         let mut app = open_store(dir.path(), data.path());
         app.core.post_images_dir = Some(store.clone());
+        app.update_public();
         let agent = app.core.agent_index(&key).unwrap();
         let kept = app.core.agents[agent].undelivered.clone();
         assert_eq!(kept.len(), 1);
@@ -56944,6 +56967,7 @@ mod tests {
         let name = app.core.agents[1].name.clone();
         let store = tempfile::tempdir().unwrap();
         app.core.post_images_dir = Some(store.path().to_path_buf());
+        app.update_public();
         let image = crate::attachment::Image {
             name: "a.png".to_owned(),
             media_type: "image/png",

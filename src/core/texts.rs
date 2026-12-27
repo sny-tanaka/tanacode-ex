@@ -290,16 +290,7 @@ impl Core {
 
     /// コマンドの候補に添える説明。
     pub(crate) fn command_detail(&self, command: &crate::commands::Command) -> String {
-        use crate::commands::{Builtin, Source};
-        match &command.source {
-            Source::Builtin(Builtin::Compact) => self.l.t("command_compact"),
-            Source::Builtin(Builtin::Export) => self.l.t("command_export"),
-            Source::Builtin(Builtin::OutputStyle) => self.l.t("command_output_style"),
-            Source::Builtin(Builtin::ReloadPlugins) => self.l.t("command_reload_plugins"),
-            // MCP の prompt は、どのサーバーの物かと引数（必須は <名前>、ほかは [名前]）を出す。
-            Source::McpPrompt(prompt) => mcp_prompt_detail(prompt, &self.l),
-            _ => command.description.clone(),
-        }
+        command_detail(&self.l, command)
     }
 
     /// 書き手・担当の ID を、画面に出す名前にします。
@@ -631,6 +622,20 @@ pub(crate) fn work_end_words(
             };
             (text, Some(post_clock(at, now)))
         }
+    }
+}
+
+/// コマンドの候補に添える説明。
+pub(crate) fn command_detail(l: &L10n, command: &crate::commands::Command) -> String {
+    use crate::commands::{Builtin, Source};
+    match &command.source {
+        Source::Builtin(Builtin::Compact) => l.t("command_compact"),
+        Source::Builtin(Builtin::Export) => l.t("command_export"),
+        Source::Builtin(Builtin::OutputStyle) => l.t("command_output_style"),
+        Source::Builtin(Builtin::ReloadPlugins) => l.t("command_reload_plugins"),
+        // MCP の prompt は、どのサーバーの物かと引数（必須は <名前>、ほかは [名前]）を出す。
+        Source::McpPrompt(prompt) => mcp_prompt_detail(prompt, l),
+        _ => command.description.clone(),
     }
 }
 

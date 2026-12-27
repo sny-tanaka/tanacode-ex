@@ -2,7 +2,7 @@
 //!
 //! 添付を保存先に置いて送る形にし、すぐ始められないとき（`Hold`）は受け箱に積みます。
 
-use super::{ChatItem, Core, Shown, find_persona};
+use super::{ChatItem, Core, Shown};
 use crate::{
     attachment::Image,
     judge::Task,
@@ -108,6 +108,18 @@ pub(crate) struct Called {
     pub resources: Vec<mcp::ResourceMention>,
     /// 引用した会話の行。
     pub quote: Option<crate::channel::PostQuote>,
+}
+
+/// 作業フォルダ `workspace` の人格 `persona` の定義で決まる、使ってよいツール（定義が無ければ、すべて）。
+pub(crate) fn persona_tools(
+    persona: Option<&str>,
+    workspace: Option<&std::path::Path>,
+) -> persona::ToolPolicy {
+    workspace
+        .zip(persona)
+        .and_then(|(workspace, name)| persona::find(workspace, name))
+        .map(|found| found.tools)
+        .unwrap_or_default()
 }
 
 impl Core {
@@ -328,12 +340,7 @@ impl Core {
     /// エージェントの人格の定義で決まる、使ってよいツール（定義が無ければ、すべて）。
     pub(crate) fn persona_tools(&self, index: usize) -> persona::ToolPolicy {
         let agent = &self.agents[index];
-        agent
-            .workspace
-            .as_ref()
-            .and_then(|workspace| find_persona(agent, workspace))
-            .map(|found| found.tools)
-            .unwrap_or_default()
+        persona_tools(agent.persona.as_deref(), agent.workspace.as_deref())
     }
 
     /// 人の依頼を、今は始めずに受け箱に取っておくわけ（すぐ始められるなら `None`）。

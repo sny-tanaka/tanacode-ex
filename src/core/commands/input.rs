@@ -5,11 +5,22 @@ use crate::{
     core::{Attachment, Core, Failure, ScheduleChange, Shown},
     judge::TextPart,
 };
+use std::{collections::HashSet, path::PathBuf};
 
 #[derive(Debug)]
 pub(crate) enum InputCommand {
     /// 予約したメッセージを、時刻を待たずに送る。
     SendScheduled { id: String },
+    /// 下書きを保存する（前の物は、すべて置き換える）。
+    SaveDrafts {
+        drafts: Vec<crate::db::StoredDraft>,
+        /// 入力欄に戻した画像の、保存先に残っている写しの名前。
+        returned: Vec<String>,
+        /// 下書きの画像を、すべてファイルに書けた。
+        written: bool,
+    },
+    /// 最初の案内で選んだ作業フォルダを、既定にする。
+    SetFirstFolder(PathBuf),
 }
 
 /// 画面だけができることの依頼。`src/screen_effects/input.rs` が行う。
@@ -106,6 +117,44 @@ impl Core {
     ) -> Result<(), Failure> {
         match command {
             InputCommand::SendScheduled { id } => self.send_scheduled(&id),
+            InputCommand::SaveDrafts {
+                drafts,
+                returned,
+                written,
+            } => self.save_drafts(&drafts, returned, written)?,
+            InputCommand::SetFirstFolder(path) => {
+                // 選んでいる間に最初のチャンネルができたら、そのフォルダを変えない。
+                if self.channels.is_empty() {
+                    self.settings.workspace = Some(path);
+                    self.save_settings()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 下書きを保存し、どの下書きも指さなくなった画像を消します。戻した画像の写しは、画像も下書きに書けたときだけ消し、
+    /// 書けなければ、書けるまで覚えておきます。
+    fn save_drafts(
+        &mut self,
+        drafts: &[crate::db::StoredDraft],
+        returned: Vec<String>,
+        written: bool,
+    ) -> Result<(), Failure> {
+        self.returned_images.extend(returned);
+        if let Some(db) = self.db.as_mut()
+            && let Err(error) = db.save_drafts(drafts)
+        {
+            return Err(self.save_failed(error));
+        }
+        let now: HashSet<String> = drafts.iter().flat_map(|d| d.images.clone()).collect();
+        let before = std::mem::replace(&mut self.draft_images, now);
+        let mut unused: Vec<String> = before.difference(&self.draft_images).cloned().collect();
+        if written {
+            unused.append(&mut self.returned_images);
+        }
+        if let Some(dir) = &self.post_images_dir {
+            crate::post_image::remove(dir, &unused);
         }
         Ok(())
     }

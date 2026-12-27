@@ -41173,7 +41173,10 @@ mod tests {
             image(5),
             format!("scheduled-{ID}~\"見積\".pdf"),
         ];
-        let orphans = [image(6), format!("scheduled-{ID}~資料.pdf")];
+        let orphans = [
+            image(6),
+            "scheduled-7c9e6679-7425-40de-944b-e07fc1f90ae7~資料.pdf".to_owned(),
+        ];
         // 保存する名前の形でない物。
         let others = [
             "scheduled-x-1.png".to_owned(),

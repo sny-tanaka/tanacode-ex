@@ -1567,18 +1567,18 @@ impl Db {
 
     /// 保存した添付 `name` を、添付の名前を持つ所のどれかが指しているか（受け箱・渡らなかった依頼の控え・会話の添付・
     /// 下書き・予約した投稿・投稿。アーカイブした物も）。中身の読めない行が指していても残せるよう、JSON として解かずに
-    /// 文字列で探します。元のファイル名の `"` は JSON の中で `\"` になるので、同じ形にしてから探します。
+    /// 文字列で探します。元のファイル名を持つ物は `~` までで探します（uuid で 1 つに決まる。元の名前は JSON の書き方や
+    /// ディスクの正規化で DB と形が変わることがある）。投稿済みの添付は起動のたびに探すので、投稿と予約を先に見ます。
     pub(crate) fn stored_name_used(&self, name: &str) -> rusqlite::Result<bool> {
-        let quoted = Value::from(name).to_string();
-        let name = &quoted[1..quoted.len() - 1];
+        let name = name.find('~').map_or(name, |separator| &name[..=separator]);
         self.conn
             .prepare_cached(
-                "SELECT 1 FROM agent_inbox WHERE instr(data, ?1)
+                "SELECT 1 FROM posts WHERE instr(images, ?1)
+                 UNION ALL SELECT 1 FROM scheduled_posts WHERE instr(images, ?1)
+                 UNION ALL SELECT 1 FROM drafts WHERE instr(images, ?1)
+                 UNION ALL SELECT 1 FROM agent_inbox WHERE instr(data, ?1)
                  UNION ALL SELECT 1 FROM agents WHERE instr(undelivered, ?1)
                  UNION ALL SELECT 1 FROM agent_entries WHERE kind = ?2 AND instr(data, ?1)
-                 UNION ALL SELECT 1 FROM drafts WHERE instr(images, ?1)
-                 UNION ALL SELECT 1 FROM scheduled_posts WHERE instr(images, ?1)
-                 UNION ALL SELECT 1 FROM posts WHERE instr(images, ?1)
                  LIMIT 1",
             )?
             .exists(params![name, store::ATTACHED_FILES_KIND])

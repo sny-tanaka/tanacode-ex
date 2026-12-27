@@ -681,6 +681,8 @@ impl PartialEq for Copying {
     }
 }
 
+impl Eq for Copying {}
+
 impl Copying {
     /// 見分けて、置き場 `dir` に写し始めます（裏の糸。`wake` は、進んだ割合が変わったときと終わったときに呼ぶ）。
     /// 依頼に中身を添えられる画像なら、写さずに中身を読みます（[`Self::take_image`]。置き場が無くても添えられる）。

@@ -26,8 +26,9 @@ use crate::core::{
     template_avatar,
 };
 use crate::core::{
-    ChannelsCommand, ChannelsEffect, InputCommand, InputEffect, ListsCommand, ListsEffect,
-    ReadBottom, SettingsCommand, SettingsEffect, TalkEffect,
+    ChannelsCommand, ChannelsEffect, InputCommand, InputEffect, InputPlace, ListsCommand,
+    ListsEffect, ReadBottom, Returned, ReturnedFiles, ReturnedInput, SettingsCommand,
+    SettingsEffect, TalkEffect,
 };
 use crate::core::{
     QuoteView, ThreadSummary, WorkEndRow, info_line, shown_in, started_in_thread, wait_icon,
@@ -1077,6 +1078,10 @@ pub(crate) struct TanacodeApp {
     draft_seen: (u64, Option<f64>),
     /// 最後に保存した下書きが指している画像のファイルの名前（次に保存するとき、指さなくなった物だけを消す）。
     draft_image_files: HashSet<String>,
+    /// チャンネルとスレッドの欄に戻した画像の、保存先に残っている写し。下書きに保存できたら消す。
+    returned_copies: Vec<attach::StoredCopies>,
+    /// 下書きの画像を書けなかったことを知らせてある。
+    draft_images_failed: bool,
     /// 名前を付けている最中のスレッド。
     naming_thread: Option<ThreadNaming>,
     /// スレッドの一覧の並び（変わったチャンネルの分だけを作り直す覚え）。
@@ -1710,6 +1715,8 @@ impl TanacodeApp {
             drafts,
             draft_seen: (0, None),
             draft_image_files,
+            returned_copies: Vec::new(),
+            draft_images_failed: false,
             naming_thread: None,
             thread_list: Default::default(),
             thread_scroll: None,
@@ -4499,6 +4506,8 @@ impl TanacodeApp {
 
     /// 下書きを保存します（しまってある文・欄に出している書きかけ・場所ごとの添えた画像とチップ）。画像は投稿の
     /// 画像の置き場に `draft-` で始まる名前（中身の印入り）で書き、どの下書きも指さなくなった物は消します。
+    ///
+    /// 入力欄に戻した画像の、保存先の写し（`returned_copies`）は、文と添付をすべて書けたときに消します。
     fn save_drafts(&mut self) {
         let mut texts: HashMap<ComposerKey, String> = self
             .drafts
@@ -4522,15 +4531,22 @@ impl TanacodeApp {
         let dir = self.core.post_images_dir.clone();
         let mut referenced: HashSet<String> = HashSet::new();
         let mut stored = Vec::new();
+        let mut written = true;
+        let mut failed = None;
         for key in keys {
             let Some((kind, id)) = draft::storage_kind(&key) else {
                 continue;
             };
             let channel = self.draft_channel(&key).unwrap_or_default();
-            let images: Vec<String> = match (&dir, self.attachments.get(&key)) {
-                (Some(dir), Some(images)) => draft_image_names(dir, images),
-                _ => Vec::new(),
+            let items = self.attachments.get(&key).map_or(&[][..], Vec::as_slice);
+            let (images, error) = match &dir {
+                Some(dir) => draft_image_names(dir, items),
+                None => {
+                    written &= items.is_empty();
+                    (Vec::new(), None)
+                }
             };
+            failed = failed.or(error);
             referenced.extend(images.iter().cloned());
             stored.push(crate::db::StoredDraft {
                 kind: kind.to_owned(),
@@ -4544,11 +4560,22 @@ impl TanacodeApp {
             });
         }
         self.draft_seen = (self.draft_signature(), None);
+        // 書けない間は保存のたびに知らせず、書けるようになるまで 1 回だけ知らせる。
+        written &= failed.is_none();
+        let told = std::mem::replace(&mut self.draft_images_failed, failed.is_some());
+        if let Some(error) = failed.filter(|_| !told) {
+            self.notify_failure("draft_images_failed", error);
+        }
         if let Some(db) = self.core.db.as_mut()
             && let Err(error) = db.save_drafts(&stored)
         {
             self.notify_failure("save_failed", error);
             return;
+        }
+        if written {
+            for copies in std::mem::take(&mut self.returned_copies) {
+                copies.remove();
+            }
         }
         // 置き場は読まず、前に指していた名前のうち、もう指さない物だけを消す。
         let previous = std::mem::replace(&mut self.draft_image_files, referenced);
@@ -13684,15 +13711,62 @@ impl TanacodeApp {
         self.insert_into_input(&text, images);
     }
 
-    /// 入力欄（`key`）の後ろに文を足します。`quotes` は、文のうち人が打っていない分（分けられない文なら `None`）。人が打って
-    /// いない文を入力欄に入れる道は、必ずここを通します（送るときに、人の書いた文と分けて判定に伝えるため）。
+    /// 入力欄（`key`）の後ろに文を足します。欄に出していないチャンネルとスレッドには、下書きの後ろに足します。
+    /// `quotes` は、文のうち人が打っていない分（分けられない文なら `None`）。人が打っていない文を入力欄に入れる
+    /// ときは、必ずここを通します（送るときに、人の書いた文と分けて判定に伝えるため）。
     fn append_input(&mut self, key: &ComposerKey, text: &str, quotes: InsertedText) {
-        let Some(input) = self.composer_text(key) else {
-            return;
+        let channel = self.draft_channel(key).or_else(|| self.thread_owner(key));
+        self.put_input(key, channel, (text, quotes), Returned::Back);
+    }
+
+    /// スレッドの欄が属するチャンネルの ID。根が読み込んだ範囲より前なら DB から探すので、毎フレーム通る所では呼びません。
+    fn thread_owner(&self, key: &ComposerKey) -> Option<String> {
+        let ComposerKey::Thread(root) = key else {
+            return None;
         };
-        let fresh = input.trim().is_empty();
-        append_draft(input, text);
+        let public = self.snapshot();
+        let owner = public
+            .channels
+            .iter()
+            .find(|c| c.find_any(root).is_some())?;
+        Some(owner.id.clone())
+    }
+
+    /// 入力欄（`key`）の前か後ろに文を足します。欄に出していなければ下書きに足し、属するチャンネル（`channel`）も覚えます。
+    fn put_input(
+        &mut self,
+        key: &ComposerKey,
+        channel: Option<String>,
+        (text, quotes): (&str, InsertedText),
+        at: Returned,
+    ) {
+        let fresh = if self.on_screen(key) {
+            let input = self.composer_text(key);
+            let fresh = input.trim().is_empty();
+            draft::put(input, text, at);
+            fresh
+        } else {
+            self.drafts.put(key, channel, text, at)
+        };
         self.note_inserted(key, fresh, quotes);
+    }
+
+    /// 入力欄（`key`）の文が、下書きではなく欄にあるか。エージェントの欄は、いつも画面が持っています。
+    fn on_screen(&self, key: &ComposerKey) -> bool {
+        let (channel, thread) = self.drafts.shown();
+        let in_channel = matches!(self.view, OpenView::Channel(_));
+        match key {
+            ComposerKey::Agent(_) => true,
+            // 欄の場所をまだ決めていなければ（`sync_drafts` の前）、画面が開いている場所で判断する。
+            ComposerKey::Channel(id) => channel.map_or_else(
+                || in_channel && self.open_channel() == Some(id.as_str()),
+                |shown| shown == key,
+            ),
+            ComposerKey::Thread(root) => thread.map_or_else(
+                || in_channel && self.open_thread.as_ref() == Some(root),
+                |shown| shown == key,
+            ),
+        }
     }
 
     /// 入力欄（`key`）に足した文のうち、人が打っていない分を記録します。`fresh` は、足す前の欄が空だったか。
@@ -21138,12 +21212,6 @@ fn take_focus_request(ui: &Ui) -> bool {
         .unwrap_or(false)
 }
 
-/// 取り消した予約の文を入力欄に戻します。書きかけがあれば捨てずに、改行を挟んで後ろに足します
-/// （下書きを戻すときと同じ形。正本は `draft::append`）。
-fn append_draft(input: &mut String, text: &str) {
-    draft::append(input, text);
-}
-
 /// 保存から読んだ下書き。文は下書きの置き場に、添えた画像と貼り付けのチップは、その場所の入力欄の添付に戻す形。
 struct DraftParts {
     drafts: draft::Drafts,
@@ -21284,34 +21352,47 @@ fn read_kept(
 }
 
 /// 下書きの画像を投稿の画像の置き場に書き、その名前を返します。名前は中身の印から決めるので、同じ画像は
-/// 書き直しません（`draft-<印>.<拡張子>`）。書けなかった物は名前に入れません。写したファイルは、もう置き場にあるので
-/// その名前を返します。写している途中の物も名前を入れ、終わる前にアプリを閉じたら、次に起動したときに知らせます。
-fn draft_image_names(dir: &Path, items: &[Attachment]) -> Vec<String> {
+/// 書き直しません（`draft-<印>.<拡張子>`）。書けなかった物は名前に入れず、書けなかった理由を一緒に返します。
+/// 写したファイルは、もう置き場にあるのでその名前を返します。写している途中の物も名前を入れ、終わる前にアプリを閉じたら、次に起動したときに知らせます。
+fn draft_image_names(dir: &Path, items: &[Attachment]) -> (Vec<String>, Option<std::io::Error>) {
     use std::hash::{Hash, Hasher};
-    if std::fs::create_dir_all(dir).is_err() {
-        return Vec::new();
+    if items.is_empty() {
+        return (Vec::new(), None);
     }
-    items
-        .iter()
-        .filter_map(|item| {
-            let image = match item {
-                Attachment::Image(image) => image,
-                Attachment::File(file) => {
-                    return (file.state() != crate::post_file::State::Failed)
-                        .then(|| file.stored_name().to_owned());
+    if let Err(error) = std::fs::create_dir_all(dir) {
+        return (Vec::new(), Some(error));
+    }
+    let mut names = Vec::new();
+    let mut failed = None;
+    for item in items {
+        let image = match item {
+            Attachment::Image(image) => image,
+            Attachment::File(file) => {
+                if file.state() != crate::post_file::State::Failed {
+                    names.push(file.stored_name().to_owned());
                 }
-            };
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            image.data.hash(&mut hasher);
-            let name = format!(
-                "{DRAFT_IMAGE_PREFIX}{:016x}.{}",
-                hasher.finish(),
-                crate::post_image::extension(image.media_type)
-            );
-            let path = dir.join(&name);
-            (path.exists() || std::fs::write(&path, &image.data).is_ok()).then_some(name)
-        })
-        .collect()
+                continue;
+            }
+        };
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        image.data.hash(&mut hasher);
+        let name = format!(
+            "{DRAFT_IMAGE_PREFIX}{:016x}.{}",
+            hasher.finish(),
+            crate::post_image::extension(image.media_type)
+        );
+        let path = dir.join(&name);
+        if !path.exists()
+            && let Err(error) = std::fs::write(&path, &image.data)
+        {
+            // 途中まで書けた物を残すと、次の保存で、書けている物と見分けられない。
+            let _ = std::fs::remove_file(&path);
+            failed.get_or_insert(error);
+            continue;
+        }
+        names.push(name);
+    }
+    (names, failed)
 }
 
 /// 投稿の画像の置き場にある下書きの画像のうち、どの下書きも指さなくなった物を消します（起動したときの片付け。
@@ -24389,7 +24470,7 @@ mod tests {
         assert_eq!(browser_pick_position(None, &owners, &before), None);
     }
 
-    fn workspace() -> tempfile::TempDir {
+    pub(super) fn workspace() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("src")).unwrap();
         std::fs::write(dir.path().join("README.md"), "# tanacode-ex\n").unwrap();
@@ -43573,12 +43654,12 @@ mod tests {
     #[test]
     fn 取り消した予約の文は書きかけを捨てずに改行で足す() {
         let mut input = String::new();
-        append_draft(&mut input, "予約");
+        draft::append(&mut input, "予約");
         assert_eq!(input, "予約");
-        append_draft(&mut input, "");
+        draft::append(&mut input, "");
         assert_eq!(input, "予約");
         let mut input = "書きかけ\n\n".to_owned();
-        append_draft(&mut input, "予約");
+        draft::append(&mut input, "予約");
         assert_eq!(input, "書きかけ\n予約");
     }
 
@@ -48443,7 +48524,7 @@ mod tests {
 
     /// アプリの最初のチャンネルの窓を `first` まで縮めます（書いた版も合わせる。外したのは DB にある投稿なので、
     /// 書き直さない。製品で窓を縮めるとき（`window_built`）と同じ形）。
-    fn shrink_app(app: &mut TanacodeApp, first: usize) {
+    pub(super) fn shrink_app(app: &mut TanacodeApp, first: usize) {
         let saved = app.core.saved_posts.get(&app.core.channels[0].id)
             == Some(&app.core.channels[0].posts.rev());
         shrink_to(&mut app.core.channels[0], first);
@@ -48457,7 +48538,11 @@ mod tests {
 
     /// 混ぜた投稿 `n` 件を置いて書いた、保存するアプリ（カードは外す。試しのカードは、保存して読むと形が変わる）。
     /// 直下の印は p-850、古い根 p-7 のスレッドの印は窓より前の返信。チャンネルを開いておく。
-    fn store_with_mixed(dir: &std::path::Path, data: &std::path::Path, n: usize) -> TanacodeApp {
+    pub(super) fn store_with_mixed(
+        dir: &std::path::Path,
+        data: &std::path::Path,
+        n: usize,
+    ) -> TanacodeApp {
         let mut app = open_store(dir, data);
         for mut post in crate::channel_summary::tests::mixed(n) {
             post.card = None;

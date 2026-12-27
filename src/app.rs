@@ -3,6 +3,8 @@
 //!
 //! 画面は Runtime の出来事（`UiEvent`）を受けて描くだけで、会話の進行やツールの実行は持ちません。
 
+#[cfg(test)]
+use crate::core::RestoreRefusal;
 use crate::core::flow::workflow_groups;
 use crate::core::public::{AgentHead, Public};
 use crate::core::tasks::TASK_TICK;
@@ -11,10 +13,10 @@ use crate::core::usage::{
     USAGE_CLOCK_AFTER_SECS, usage_label, usage_level, usage_reset_text, usage_short_label,
 };
 use crate::core::{
-    Agent, ArchiveCause, ArchivedAgent, BODY_PREVIEW_CHARS, CardPost, CardReply, ChatItem, Command,
-    Core, Effect, Failure, Followers, Invited, KeptPosts, MasterSwapBlock, NewPost, NoticeTarget,
-    OpenConversations, PostChangeError, PostImages, QueueEnd, QuitAnswer, RestoreRefusal,
-    SYNC_TICK, ScheduleChange, Screen, SecretCard, Shown, Stored, ToolRow, ToolState, TurnKind,
+    Agent, ArchiveCause, ArchivedAgent, BODY_PREVIEW_CHARS, CardPost, CardReply, ChatItem, Clock,
+    Command, Core, Effect, Failure, Followers, Invited, KeptPosts, MasterSwapBlock, NewPost,
+    NoticeTarget, OpenConversations, PostChangeError, PostImages, QueueEnd, QuitAnswer, SYNC_TICK,
+    ScheduleChange, Screen, SecretCard, Shown, Stepped, Stored, ToolRow, ToolState, TurnKind,
     ViewedPlace, WaitingSkill, WantError, Widening, WorkflowView, aside_title,
     background_news_text, body_preview, entry, first_line, head_hidden, local_parts,
     master_note_text, one_line, os_locales, permission_title_key, post_clock, settings_workspace,
@@ -27,13 +29,12 @@ use crate::core::{
 };
 use crate::core::{
     ChannelsCommand, ChannelsEffect, InputCommand, InputEffect, InputPlace, ListsCommand,
-    ListsEffect, ReadBottom, Returned, ReturnedFiles, ReturnedInput, SettingsCommand,
-    SettingsEffect, TalkEffect,
+    ListsEffect, QuitCommand, ReadBottom, Returned, ReturnedFiles, ReturnedInput, SettingsCommand,
+    SettingsEffect, TalkEffect, UndoAction, UndoCommand,
 };
 use crate::core::{
     QuoteView, ThreadSummary, WorkEndRow, info_line, shown_in, started_in_thread, wait_icon,
 };
-// テストが、コアの処理を直接確かめるのに使う。
 use crate::judge::{InsertedText, Task, TextPart, UserText};
 use crate::jump_latest::JumpToLatest;
 use crate::l10n::L10n;
@@ -242,44 +243,6 @@ const STAMP_HOVER_ART: f32 = 28.0;
 const STAMP_LIST_HEIGHT: f32 = 280.0;
 const STAMP_NAME_WIDTH: f32 = 240.0;
 const STAMP_PREVIEW: f32 = 40.0;
-
-/// 取り消しできる操作。確認を出さずにすぐ行い、「元に戻す」付きのトーストを出します。
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum UndoAction {
-    /// アーカイブしたエージェント（キー）と、チャンネルのメンバーの中の元の位置。戻すと、その位置に戻す。
-    ArchivedAgent {
-        key: String,
-        position: Option<usize>,
-    },
-    /// アーカイブしたチャンネル（ID）と、一覧の中の元の位置。戻すと、一緒にアーカイブしたエージェントも戻す。
-    ArchivedChannel { id: String, position: usize },
-    /// 消す自作のスタンプ（名前）。トーストが消えるまでは隠すだけで、消えたときに本当に消す。
-    RemoveStamp(String),
-    /// 消した（閉じた）エージェントのメモのカード。
-    RemovedCard(i64),
-    /// 消した（閉じた）チャンネルの概要のカード。
-    RemovedChannelCard(i64),
-    /// チャンネルマスターを交代したチャンネル（ID）と、前のマスター・このトーストで替えた相手（キー）。戻すと、
-    /// 今のマスターがまだ替えた相手のときだけ、前のマスターに戻す（両者が作業中でなければ。人に回った確認はそのまま）。
-    MasterSwapped {
-        channel: String,
-        previous: String,
-        replaced_by: String,
-    },
-    /// 外した 1Password のアイテムのリンクと、一覧の中の元の位置。
-    RemovedCredentialLink {
-        link: crate::onepassword::CredentialLink,
-        position: usize,
-    },
-    /// 外した、内蔵ブラウザでエージェントに許す先（戻すと、また足す）。
-    RemovedBrowserHost(String),
-    /// 消したレビューのコメント（エージェントのキーごと）と、一覧の中の元の位置。
-    RemovedReviewComment {
-        agent: String,
-        comment: crate::review::ReviewComment,
-        position: usize,
-    },
-}
 
 /// 会話の中で押されたもの。本文のリンク（確かめ済みのファイル・コードの実行）と、届いたファイルのカードを分けます
 /// （カードはあとで消えたファイルを指していることがあるので、開く前に確かめる）。
@@ -998,7 +961,7 @@ pub(crate) struct TanacodeApp {
     core: Core,
     /// コアが公開した状態。コアを直接読む所を、場所ごとにこちらへ替えていく（`crate::core::public`）。
     public: Arc<Public>,
-    /// 描いている途中か（公開した状態が、コアより 1 フレーム古くてよい間）。
+    /// フレームの途中か（公開した状態が、コアより 1 フレーム古くてよい間）。
     #[cfg(all(test, debug_assertions))]
     drawing: bool,
     /// 裏から画面を起こす起こし方の札（`crate::wake`）。画面を捨てたら外れます。
@@ -1198,6 +1161,8 @@ pub(crate) struct TanacodeApp {
     licenses_page: Option<PathBuf>,
     /// 日付の境の描き直し（`until_next_day`）に使う今の時刻（UNIX 秒。テストで差し替える）。
     day_clock: fn() -> u64,
+    /// ウィンドウが隠れている間も進む、画面の時計。
+    clock: Clock,
     /// エディタに保存していない変更があるまま閉じようとしたときの確認を出している。
     quit_dialog: bool,
     /// 作業中のエージェントがいるまま閉じようとしたときの確認を出している。
@@ -1778,6 +1743,7 @@ impl TanacodeApp {
             shield_focus: None,
             licenses_page: None,
             day_clock: store::now_secs,
+            clock: Clock::default(),
             quit_dialog: false,
             quit_busy_dialog: false,
             terminal_active: None,
@@ -2773,14 +2739,6 @@ impl TanacodeApp {
         self.on_core(|core| core.archive_with_undo(index, cause, &mut shown));
     }
 
-    fn restore_agent(&mut self, key: &str) -> bool {
-        self.on_core(|core| core.restore_agent(key))
-    }
-
-    fn try_restore_channel(&mut self, id: &str) -> Result<(), RestoreRefusal> {
-        self.on_core(|core| core.restore_channel(id))
-    }
-
     fn rename_agent(&mut self, index: usize, name: &str) -> bool {
         self.on_core(|core| core.rename_agent(index, name))
     }
@@ -2842,7 +2800,7 @@ impl TanacodeApp {
     }
 
     fn begin_update_wait(&mut self, now: f64, after: crate::update_wait::AfterWait) {
-        self.on_core(|core| core.begin_update_wait(now, after));
+        self.request(Command::Quit(QuitCommand::BeginWait { now, after }));
     }
 
     /// コアの今の状態を公開します。
@@ -2903,7 +2861,9 @@ impl TanacodeApp {
         for event in self.toasts.show(ctx, &labels) {
             match event {
                 ToastEvent::Undo(action) => self.undo(action),
-                ToastEvent::Expired(action) => self.commit_undoable(action),
+                ToastEvent::Expired(action) => {
+                    self.request(Command::Undo(UndoCommand::Expired(action)));
+                }
             }
         }
         overlay::settle_lasting(ctx);
@@ -2911,134 +2871,7 @@ impl TanacodeApp {
 
     /// 取り消しできる操作を戻します。
     fn undo(&mut self, action: UndoAction) {
-        match action {
-            UndoAction::ArchivedAgent { key, position } => {
-                // worktree を片付けている間は戻さない（`restore_agent` が知らせる）。
-                if self.core.cleaning_worktrees.contains(&key) {
-                    self.notify_warning(self.core.cleaning_restore_text(&key));
-                    return;
-                }
-                // 古いアーカイブとして消している最中は、待つよう知らせる（知らせは 1 つだけ）。
-                if self
-                    .core
-                    .delete_in_progress(crate::archive_retention::Kind::Agent, &key)
-                {
-                    self.notify_warning(self.public.l.t("archive_restore_deleting"));
-                    return;
-                }
-                // アーカイブの窓で先に戻していたら、何もしない。
-                if self
-                    .core
-                    .agent_index(&key)
-                    .is_some_and(|index| !self.core.agents[index].archived)
-                {
-                    return;
-                }
-                if !self.restore_agent(&key) {
-                    self.notify_error(self.public.l.t("undo_failed"));
-                    return;
-                }
-                // チャンネルのメンバーの中の、元の位置に戻す。
-                if let Some(position) = position {
-                    self.on_core(|core| core.place_member(key, position));
-                }
-            }
-            UndoAction::ArchivedChannel { id, position } => {
-                // アーカイブの窓で先に戻していたら、何もしない。
-                if self.core.channels.iter().any(|open| open.id == id) {
-                    return;
-                }
-                // 断ったときは、わけに合った知らせを 1 つだけ出す。
-                match self.try_restore_channel(&id) {
-                    Ok(()) => {}
-                    Err(RestoreRefusal::Deleting) => {
-                        self.notify_warning(self.public.l.t("archive_restore_deleting"));
-                        return;
-                    }
-                    Err(RestoreRefusal::Unavailable) => {
-                        self.notify_error(self.public.l.t("undo_failed"));
-                        return;
-                    }
-                }
-                // 一覧の中の、元の位置に戻す（戻したチャンネルはいちばん後ろに入る）。
-                let restored = self.core.channels.len() - 1;
-                let position = position.min(restored);
-                let channel = self.core.channels.remove(restored);
-                self.core.channels.insert(position, channel);
-                // 戻したチャンネルは今まで一覧に無かったので、見ていた位置と同じでも、必ず別のチャンネルへ移る。
-                self.show_channel(position, true);
-            }
-            // 消すまでの間は隠していただけなので、トーストが無くなれば元どおりに出る。
-            UndoAction::RemoveStamp(name) => self.core.keep_stamp(&name),
-            UndoAction::RemovedCard(card) => {
-                if let Err(error) = self.core.memo.set_card_removed(card, false) {
-                    self.notify_failure("save_failed", error);
-                }
-            }
-            UndoAction::RemovedChannelCard(card) => {
-                if let Err(error) = channel_memo::set_removed_by_user(&self.core.memo, card, false)
-                {
-                    self.notify_failure("save_failed", error);
-                }
-            }
-            UndoAction::MasterSwapped {
-                channel,
-                previous,
-                replaced_by,
-            } => {
-                if let Err(key) =
-                    self.on_core(|core| core.undo_master_swap(&channel, &previous, &replaced_by))
-                {
-                    self.notify_warning(self.public.l.t(key));
-                }
-            }
-            UndoAction::RemovedCredentialLink { link, position } => {
-                // 同じサイトをもう控え直していたら、上書きしない。
-                if self
-                    .core
-                    .settings
-                    .credential_links
-                    .iter()
-                    .any(|existing| existing.site == link.site)
-                {
-                    return;
-                }
-                let mut links = self.core.settings.credential_links.clone();
-                links.insert(position.min(links.len()), link);
-                self.set_credential_links(links);
-            }
-            UndoAction::RemovedBrowserHost(host) => {
-                let mut hosts = self.core.settings.browser_hosts.clone();
-                hosts.push(host);
-                // 戻すのは、前に保存できた（書き方の合う）先なので、断られることは無い。
-                let _ = self.set_browser_hosts(&hosts);
-            }
-            UndoAction::RemovedReviewComment {
-                agent,
-                comment,
-                position,
-            } => {
-                let list = self.core.review_comments.entry(agent).or_default();
-                list.insert(position.min(list.len()), comment);
-            }
-        }
-    }
-
-    /// 取り消しのトーストが消えたので、操作を本当に行います（アーカイブとカードは、行ったときに済んでいる）。
-    fn commit_undoable(&mut self, action: UndoAction) {
-        match action {
-            UndoAction::RemoveStamp(name) => {
-                self.on_core(|core| core.commit_removed_stamp(&name));
-            }
-            UndoAction::ArchivedAgent { .. }
-            | UndoAction::ArchivedChannel { .. }
-            | UndoAction::RemovedCard(_)
-            | UndoAction::RemovedChannelCard(_)
-            | UndoAction::MasterSwapped { .. }
-            | UndoAction::RemovedCredentialLink { .. }
-            | UndoAction::RemovedBrowserHost(_)
-            | UndoAction::RemovedReviewComment { .. } => {}
-        }
+        self.request(Command::Undo(UndoCommand::Undo(action)));
     }
 
     fn save_settings(&mut self) {
@@ -4379,12 +4212,11 @@ impl TanacodeApp {
         }
     }
 
-    /// コアの保存（`save`）に続けて、欄に出している書きかけと、見ていた場所を残します。
-    fn save_all_with(&mut self, save: fn(&mut Core, &mut Shown)) {
-        let mut shown = self.shown_now();
-        self.on_core(|core| save(core, &mut shown));
+    /// 欄に出している書きかけと、見ていた場所を保存します。
+    fn save_screen(&mut self) {
         self.save_drafts();
-        if let (Some(dir), Some(place)) = (&self.core.data_dir, self.last_place()) {
+        let public = self.snapshot();
+        if let (Some(dir), Some(place)) = (&public.data_dir, self.last_place()) {
             place.save(dir);
         }
     }
@@ -6416,8 +6248,8 @@ impl TanacodeApp {
     }
 
     /// 描かずに進める処理を 1 回進めます。画面側の物を先に受け取り、残りはコアが順に進めます（`Core::step`）。`now` は画面の
-    /// 時刻（秒）、`close` は閉じる要求が届いているか。閉じる要求への答えを返します。
-    fn step(&mut self, now: f64, focused: bool, close: bool) -> Option<QuitAnswer> {
+    /// 時刻（秒）、`close` は閉じる要求が届いているか。
+    fn step(&mut self, now: f64, focused: bool, close: bool) -> Stepped {
         self.finish_screen_jobs(now);
         let screen = Screen {
             shown: self.shown_at(now),
@@ -6428,7 +6260,7 @@ impl TanacodeApp {
         };
         let stepped = self.on_core(|core| core.step(screen, store::now_secs()));
         self.follow_core(stepped.files_changed);
-        stepped.quit
+        stepped
     }
 
     /// `step` のうち、届いた物とスマホからの操作を反映し、スマホへ公開する所までを進めます。
@@ -11215,7 +11047,7 @@ impl TanacodeApp {
                     // ブラウザはページ（CEF のビュー）にキーを移す。ページが無ければ何もしない
                     // （egui の部品のアドレス欄には入らない）。
                     #[cfg(target_os = "macos")]
-                    if let Some(target) = self.core.browsers.watched_target() {
+                    if let Some(target) = self.snapshot().browsers.watched_target() {
                         crate::cef_host::focus_page(&target);
                     }
                 } else {
@@ -11229,9 +11061,10 @@ impl TanacodeApp {
                 // ダイアログ（設定・確認なども）はみな egui の Modal で描くので、モーダルの層があるかを egui に聞く
                 // （前のフレームの層。窓を足しても、ここに並べ直さなくてよい）。
                 let modal = ctx.memory(|memory| memory.top_modal_layer().is_some());
-                let ready = !self.core.channels.is_empty()
-                    || (self.core.default_connection().is_some()
-                        && !self.core.templates.is_empty());
+                let public = self.snapshot();
+                let ready = !public.channels.is_empty()
+                    || (public.default_connection().is_some()
+                        && !public.dialogs.templates.is_empty());
                 if !modal && self.channel_draft.is_none() && ready {
                     // 右クリックのメニューや選ぶ欄を開いたままなら、窓の後ろに残らないよう閉じる。
                     egui::Popup::close_all(ctx);
@@ -12737,12 +12570,13 @@ impl TanacodeApp {
         let quit = match choice {
             Some(ConfirmChoice::Confirm) => self.editor.save_all(),
             Some(ConfirmChoice::Other) => {
-                self.core.discard_unsaved(self.editor.unsaved());
+                let unsaved = self.editor.unsaved();
+                self.request(Command::Quit(QuitCommand::DiscardUnsaved(unsaved)));
                 true
             }
             Some(ConfirmChoice::Close) => {
                 self.quit_dialog = false;
-                self.core.abandon_quit();
+                self.request(Command::Quit(QuitCommand::Abandon));
                 false
             }
             None => false,
@@ -12762,10 +12596,11 @@ impl TanacodeApp {
     /// 待ち合わせの帯（Banner）。「n 人のエージェントの区切りを待っています」と、右に「アップデートをやめる」と
     /// 「すぐ止めて入れ替える」。上限を過ぎたら文を変えて選ばせます。
     fn update_wait_banner(&mut self, ui: &mut Ui, now: f64) {
-        let Some(wait) = &self.core.update_wait else {
+        let public = self.snapshot();
+        let Some(wait) = &public.update_wait else {
             return;
         };
-        let waiting = self.core.agents.iter().filter(|agent| agent.busy).count();
+        let waiting = public.agents.iter().filter(|agent| agent.busy).count();
         let (mark, text, note) = if wait.overdue(now) {
             (
                 status_ui::BannerMark::Caution,
@@ -12809,12 +12644,13 @@ impl TanacodeApp {
             .show(ui, &buttons)
             .and_then(|index| actions.get(index))
             .map(|(action, _)| *action);
-        match clicked {
-            Some(UpdateWaitAction::Cancel) => self.core.cancel_update_wait(),
-            Some(UpdateWaitAction::QuitWithoutUpdate) => self.on_core(Core::quit_without_update),
-            Some(UpdateWaitAction::StopNow) => self.core.stop_now_for_update(),
-            None => {}
-        }
+        let command = match clicked {
+            Some(UpdateWaitAction::Cancel) => QuitCommand::CancelWait,
+            Some(UpdateWaitAction::QuitWithoutUpdate) => QuitCommand::QuitWithoutUpdate,
+            Some(UpdateWaitAction::StopNow) => QuitCommand::StopNow,
+            None => return,
+        };
+        self.request(Command::Quit(command));
     }
 
     /// 閉じる要求だけを、コアに聞いて反映します。
@@ -12843,17 +12679,21 @@ impl TanacodeApp {
     fn prepare_quit(&mut self) {
         // 消えるのを待っていた「元に戻す」は、もう受けない。
         self.toasts.drain_pending();
-        self.save_all_with(Core::prepare_quit);
-        self.on_core(Core::finish_quit);
+        self.request(Command::Quit(QuitCommand::Prepare));
+        // コアが取り消した文は `Effect` で届くので、下書きを保存する前に入力欄へ戻す。
+        self.show_effects();
+        self.save_screen();
+        self.request(Command::Quit(QuitCommand::Finish));
     }
 
     /// 作業中のエージェントがいるまま閉じようとしたときの確認。閉じると止まり、次に開いたときに「途中で止まった」と出る。
     fn quit_busy_dialog(&mut self, ui: &mut Ui) {
-        let count = self.core.agents.iter().filter(|agent| agent.busy).count();
+        let public = self.snapshot();
+        let count = public.agents.iter().filter(|agent| agent.busy).count();
         if count == 0 {
             // 待つ間に終わった。
             self.quit_busy_dialog = false;
-            self.core.busy_ended();
+            self.request(Command::Quit(QuitCommand::BusyEnded));
             return;
         }
         let title = self.public.l.t("quit_busy_title");
@@ -12875,11 +12715,11 @@ impl TanacodeApp {
         let quit = choice == Some(ConfirmChoice::Confirm);
         if choice.is_some() && !quit {
             self.quit_busy_dialog = false;
-            self.core.abandon_quit();
+            self.request(Command::Quit(QuitCommand::Abandon));
         }
         if quit {
             self.quit_busy_dialog = false;
-            self.core.quit.busy_ok = true;
+            self.request(Command::Quit(QuitCommand::StopBusy));
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
@@ -14391,7 +14231,7 @@ impl TanacodeApp {
             return;
         }
         self.usage_files_at = Some(now);
-        let profiles = self.core.settings.connections.clone();
+        let profiles = self.snapshot().settings.connections.clone();
         std::thread::spawn(move || crate::provider::refresh_usage_limits(&profiles));
     }
 
@@ -19089,6 +18929,7 @@ impl TanacodeApp {
     }
 
     fn welcome(&mut self, ui: &mut Ui) {
+        let public = self.snapshot();
         // 案内の間はエージェントがいないので、効くショートカットは「新規チャンネル」と「設定」だけにする。
         self.app_shortcuts(ui, crate::shortcuts::Screen::Welcome);
         let chrome = |margin: Margin| Frame::new().fill(theme::BG_CHROME).inner_margin(margin);
@@ -19129,13 +18970,13 @@ impl TanacodeApp {
                             );
                         });
                         ui.add_space(tokens::SP_20);
-                        let connected = self.core.default_connection().cloned();
-                        let workspace = settings_workspace(&self.core.settings);
+                        let connected = public.default_connection().cloned();
+                        let workspace = settings_workspace(&public.settings);
                         // 今のステップ（済んでいない最初の物）だけを開く。済んだ物と先の物は 1 行にする。
                         let done = [
                             !profile_step.is_open(),
                             connected.is_some(),
-                            !self.core.templates.is_empty(),
+                            !public.dialogs.templates.is_empty(),
                             false,
                         ];
                         let current = done.iter().position(|done| !done).unwrap_or(3);
@@ -19157,7 +18998,7 @@ impl TanacodeApp {
                             let l = &self.public.l;
                             let change = l.t("welcome_profile_change");
                             // 1. 名前とアイコン。
-                            let name = format!("@{}", self.core.user_name());
+                            let name = format!("@{}", public.settings.user_name);
                             let avatar = |ui: &Ui, rect: Rect| {
                                 self.paint_avatar(ui, rect, &Member::User);
                             };
@@ -19190,7 +19031,7 @@ impl TanacodeApp {
                                 },
                             );
                             // 3. エージェント定義を 1 つ、人が作る。どの接続とモデルで動くかを、ここで見て選ぶ。
-                            let (made, only) = match self.core.templates.as_slice() {
+                            let (made, only) = match public.dialogs.templates.as_slice() {
                                 [only] => (
                                     format!("@{} · {}", only.name, self.template_uses(only)),
                                     Some(only.id.clone()),
@@ -19270,7 +19111,7 @@ impl TanacodeApp {
         if let Some(id) = edit_template {
             self.open_agent_profile(&id);
         }
-        if create && self.core.default_connection().is_some() && !self.core.templates.is_empty() {
+        if create && public.default_connection().is_some() && !public.dialogs.templates.is_empty() {
             self.new_channel();
         }
         self.settings_window(ui);
@@ -20003,7 +19844,8 @@ impl eframe::App for TanacodeApp {
     fn on_exit(&mut self) {
         let recorded = self.core.remote_app.stall().finish();
         self.save_profile_on_exit();
-        self.on_core(Core::shutdown);
+        self.request(Command::Quit(QuitCommand::Shutdown));
+        self.show_effects();
         // ここまでに書き終えていなければ、少しだけ待つ。
         let _ = recorded.recv_timeout(std::time::Duration::from_millis(200));
         #[cfg(target_os = "macos")]
@@ -20030,7 +19872,7 @@ impl TanacodeApp {
 
     /// 画面の時刻（秒）。ウィンドウが隠れている間も進みます。
     fn screen_now(&self) -> f64 {
-        self.core.clock.at(self.ctx.input(|input| input.time))
+        self.clock.at(self.ctx.input(|input| input.time))
     }
 
     /// 描かずに進める仕事（届いた物の受け取り・スマホへの応答・予約・保存・終了）と、次に進める時刻の依頼。
@@ -20039,6 +19881,18 @@ impl TanacodeApp {
     /// 呼びます。隠れている間の `ctx.input` は、ウィンドウの状態（`viewport`）のほかは最後に表示したフレームのままなので、
     /// 時刻は `clock` から取り、キーやドロップなどのイベントはここで読みません。
     fn advance(&mut self, ctx: &egui::Context) {
+        #[cfg(all(test, debug_assertions))]
+        {
+            self.drawing = true;
+        }
+        self.advance_frame(ctx);
+        #[cfg(all(test, debug_assertions))]
+        {
+            self.drawing = false;
+        }
+    }
+
+    fn advance_frame(&mut self, ctx: &egui::Context) {
         let (frame, focused, hidden, close_requested) = ctx.input(|input| {
             let viewport = input.viewport();
             let hidden = viewport.visible() == Some(false);
@@ -20050,25 +19904,26 @@ impl TanacodeApp {
                 viewport.close_requested(),
             )
         });
-        if self.core.quit.leaving {
+        if self.snapshot().leaving {
             return;
         }
         let _span = self.core.remote_app.stall().advance(hidden);
-        let now = self.core.clock.advance(frame);
-        let quit = self.step(now, focused, close_requested);
+        let now = self.clock.advance(frame);
+        let stepped = self.step(now, focused, close_requested);
         self.settle_attachments();
         self.refresh_usage_files(now);
         // エディタの mermaid の図のページを、エディタやプレビューを出していない間も進める（描き終えたページを閉じ、
         // 終わらないページを片付ける）。
         self.editor.tick(ctx, now);
         // ターミナルの URL から新しいタブに開いたら、そのタブを映す（ブラウザを表示中かに関わらず受け取る）。
-        if let Some(opened) = self.core.browsers.take_opened() {
+        let public = self.snapshot();
+        if let Some(opened) = public.browsers.take_opened() {
             self.browser_pick = Some(opened);
         }
         // ブラウザのタブを見ていない間は、ブラウザのビューを出さない。
         self.sync_tabs();
         if !self.shows_center(WorkbenchTab::Browser) {
-            self.core.browsers.unwatch(self.core.rt.handle());
+            public.browsers.unwatch(&public.runtime);
         }
         self.sync_drafts_at(Some(now));
         // 入力欄に出している場所が決まったあとに反映する（別の場所の欄に入れない）。
@@ -20084,14 +19939,8 @@ impl TanacodeApp {
         if self.activation.take() {
             crate::single_instance::bring_to_front(ctx);
         }
-        // 人へのメンションが届いたら、ほかのアプリを見ているときにウィンドウで知らせる。
-        if std::mem::take(&mut self.core.attention) && !self.core.viewing.focused {
-            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
-                egui::UserAttentionType::Informational,
-            ));
-        }
         // 閉じる前に、動いている会話も含めて残す。
-        if let Some(answer) = quit {
+        if let Some(answer) = stepped.quit {
             self.answer_close(ctx, answer);
             // 閉じてよいかを確認するダイアログは、隠れたままでは見えない。
             if hidden && (self.quit_dialog || self.quit_busy_dialog) {
@@ -20099,13 +19948,12 @@ impl TanacodeApp {
             }
         }
         // 終了してよいと決めたら、新しい作業も片付けも始めない。
-        if self.core.quit.leaving {
+        if self.snapshot().leaving {
             return;
         }
         self.follow_workspace();
         // スマホの接続中とエージェントの作業中（スマホや claude.ai からのターンを含む）は、App Nap で遅らせない。
-        self.awake
-            .set(self.core.remote_app.watched() || self.core.update_waits_for_any());
+        self.awake.set(stepped.awake);
         // 届いた物は届けた側が画面を起こし（`crate::wake`）、時刻で変わる物と動きのある部品は自分で次の時刻を頼む。
         // ここで頼むのは、ずれの備えの見直しだけ（`SYNC_TICK`。何もしていなければ 5 分に 1 回）。
         // 動きの間隔は `fx.rs` の決め: ウィンドウに焦点があれば、流れるグラデーションは `FLOW_FRAME`（毎秒 20 回）、
@@ -20129,11 +19977,12 @@ impl TanacodeApp {
 
     /// エクスプローラー、エディタ、投稿のファイルのリンクを、出している場所と作業フォルダに合わせます（`advance` から毎回呼ぶ）。
     pub(crate) fn follow_workspace(&mut self) {
+        let public = self.snapshot();
         if self.scm.take_files_changed() {
-            self.core.post_files.lock().refresh();
+            public.post_files.lock().refresh();
         }
-        self.core.post_files.lock().poll(home_dir);
-        if !self.core.channels.is_empty() {
+        public.post_files.lock().poll(home_dir);
+        if !public.channels.is_empty() {
             // エクスプローラーとエディタは、見ているチャンネルかセッションのフォルダを見る（`workbench_folder`）。
             let workspace = self.workbench_folder();
             if self.explorer.set_root(workspace.as_deref()) {
@@ -24108,8 +23957,24 @@ impl TanacodeApp {
         self.on_core(|core| core.worktree_cleanup_done(key, outcome));
     }
 
+    /// 元に戻し、次のフレームで届く結果まで反映します。
+    fn undo_now(&mut self, action: UndoAction) {
+        self.undo(action);
+        self.show_effects();
+    }
+
+    fn restore_agent(&mut self, key: &str) -> bool {
+        self.on_core(|core| core.restore_agent(key))
+    }
+
+    fn try_restore_channel(&mut self, id: &str) -> Result<(), RestoreRefusal> {
+        self.on_core(|core| core.restore_channel(id))
+    }
+
     fn save_all(&mut self) {
-        self.save_all_with(Core::save_work);
+        let mut shown = self.shown_now();
+        self.on_core(|core| core.save_work(&mut shown));
+        self.save_screen();
     }
 
     fn close_after_cleanup(&mut self, now: f64) {
@@ -37802,7 +37667,7 @@ mod tests {
         assert_eq!(target(&app, &both, "reviewer", " "), None);
         app.open_mentioned(&reviewer);
         assert_eq!(app.view(), View::Channel(0));
-        app.undo(UndoAction::ArchivedAgent {
+        app.undo_now(UndoAction::ArchivedAgent {
             key: reviewer.clone(),
             position: None,
         });
@@ -55243,7 +55108,7 @@ mod tests {
         assert!(refused.contains(&app.core.agents[1].name));
         assert!(!app.restore_agent(&key));
         assert!(app.core.agents[1].archived);
-        app.undo(UndoAction::ArchivedAgent {
+        app.undo_now(UndoAction::ArchivedAgent {
             key: key.clone(),
             position: None,
         });
@@ -55763,7 +55628,7 @@ mod tests {
         assert!(app.toasts.pending().any(|action| action == &undo));
         // 作業中なら戻さない（注意を出す）。
         app.core.agents[1].busy = true;
-        app.undo(undo.clone());
+        app.undo_now(undo.clone());
         assert_eq!(app.core.channels[0].master, second);
         assert!(
             app.toasts
@@ -55771,7 +55636,7 @@ mod tests {
                 .contains(&app.core.l.t("master_swap_busy").as_str())
         );
         app.core.agents[1].busy = false;
-        app.undo(undo);
+        app.undo_now(undo);
         assert_eq!(app.core.channels[0].master, first);
         assert_eq!(app.core.channels[0].members[0], first);
         // 人に回った確認は戻さない（受付は空のまま）。
@@ -55951,7 +55816,7 @@ mod tests {
         };
         // そのあとにまた交代していたら（今のマスターが替えた相手でない）、戻さずに知らせる。
         assert!(app.swap_master(0, 0).is_some());
-        app.undo(undo.clone());
+        app.undo_now(undo.clone());
         assert_eq!(app.core.channels[0].master, first);
         let changed = app.core.l.t("master_swap_undo_changed");
         assert!(app.toasts.texts().contains(&changed.as_str()));
@@ -55959,7 +55824,7 @@ mod tests {
         assert!(app.swap_master(0, 1).is_some());
         app.archive_agent(0);
         assert!(app.core.agents[0].archived);
-        app.undo(undo);
+        app.undo_now(undo);
         assert_eq!(app.core.channels[0].master, second);
         let gone = app.core.l.t("master_swap_undo_gone");
         assert!(app.toasts.texts().contains(&gone.as_str()));
@@ -59304,7 +59169,7 @@ mod tests {
         assert_eq!(app.core.phone.published, before);
         app.core.agents[0].name = "renamed".to_owned();
         // 間引きの間（`REMOTE_PUBLISH_GAP`）が過ぎた。
-        app.core.clock.since -= Duration::from_secs(2);
+        app.clock.since -= Duration::from_secs(2);
         hidden_logic(&mut app, false);
         assert!(app.screen_now() >= before + 2.0);
         assert_eq!(app.core.phone.published, app.screen_now());
@@ -60655,7 +60520,7 @@ mod tests {
         app.select_channel(1);
         app.start_naming_thread(root);
         assert!(app.naming_thread.is_some());
-        app.undo(undo[0].clone());
+        app.undo_now(undo[0].clone());
         // 同じ位置に #a が戻り、そこへ移る。#b のスレッドは閉じる。
         assert_eq!(app.view(), View::Channel(1));
         assert_eq!(app.core.channels[1].name, "a");
@@ -60697,7 +60562,7 @@ mod tests {
         assert_eq!(shown(&app), None);
         // 「元に戻す」でも、チャンネルを選ばないスマホからの復元と作成でも、最初の 1 つは自動で出す。
         let undo = app.toasts.take_pending(|_| true);
-        app.undo(undo[0].clone());
+        app.undo_now(undo[0].clone());
         assert_eq!(shown(&app).as_deref(), Some("general"));
         let general = app.core.channels[0].id.clone();
         app.archive_channel(0);
@@ -60844,7 +60709,7 @@ mod tests {
         assert_eq!(names(&app), ["general", "b"]);
         let undo = app.toasts.take_pending(|_| true);
         assert_eq!(undo.len(), 1);
-        app.undo(undo[0].clone());
+        app.undo_now(undo[0].clone());
         assert_eq!(names(&app), ["general", "a", "b"]);
         assert_eq!(app.members_open.as_deref(), Some(b.as_str()));
         assert_eq!(app.add_agents.as_ref().unwrap().channel, b);
@@ -60866,7 +60731,7 @@ mod tests {
             .clone();
         assert!(app.restore_channel(&a));
         let before = names(&app);
-        app.undo(undo[0].clone());
+        app.undo_now(undo[0].clone());
         assert_eq!(names(&app), before);
         assert!(app.toasts.texts().is_empty());
 
@@ -60880,14 +60745,14 @@ mod tests {
         app.archive_agent_with_undo(reviewer, ArchiveCause::Archive);
         assert_eq!(app.core.channels[0].members.len(), members.len() - 1);
         let undo = app.toasts.take_pending(|_| true);
-        app.undo(undo[0].clone());
+        app.undo_now(undo[0].clone());
         assert_eq!(app.core.channels[0].members, members);
         // 先に戻していたら、何もしない。
         app.archive_agent_with_undo(reviewer, ArchiveCause::Archive);
         let undo = app.toasts.take_pending(|_| true);
         assert!(app.restore_agent(&members[1]));
         let restored = app.core.channels[0].members.clone();
-        app.undo(undo[0].clone());
+        app.undo_now(undo[0].clone());
         assert_eq!(app.core.channels[0].members, restored);
         assert!(app.toasts.texts().is_empty());
     }
@@ -61565,7 +61430,7 @@ mod tests {
         app.core.settings.archive_retention = Some(Retention::Days30);
         app.prune_archives(store::now_secs() + 31 * DAY);
         assert!(app.core.deleting.contains(&(Kind::Channel, first.clone())));
-        app.undo(UndoAction::ArchivedChannel {
+        app.undo_now(UndoAction::ArchivedChannel {
             id: first.clone(),
             position: 0,
         });
@@ -62409,7 +62274,7 @@ mod tests {
         let undo = app.toasts.drain_pending();
         assert_eq!(undo.len(), 1);
         for action in undo {
-            app.undo(action);
+            app.undo_now(action);
         }
         assert_eq!(app.core.settings.browser_hosts, ["myapp.test"]);
         assert!(app.core.browsers.trusted("https://myapp.test/"));
@@ -62491,7 +62356,7 @@ mod tests {
         // 外したときは「アーカイブしました」ではなく「外しました」と出す。
         assert_eq!(app.toasts.texts(), ["@reviewer を #general から外しました"]);
         let undo = app.toasts.take_pending(|_| true);
-        app.undo(undo[0].clone());
+        app.undo_now(undo[0].clone());
         assert_eq!(app.core.channels[0].members, members);
     }
 

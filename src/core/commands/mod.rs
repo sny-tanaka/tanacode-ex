@@ -6,16 +6,20 @@
 mod channels;
 mod input;
 mod lists;
+mod quit;
 mod settings;
 mod talk;
+mod undo;
 
 pub(crate) use channels::{ChannelsCommand, ChannelsEffect};
 pub(crate) use input::{
     InputCommand, InputEffect, InputPlace, Returned, ReturnedFiles, ReturnedInput,
 };
 pub(crate) use lists::{ListsCommand, ListsEffect};
+pub(crate) use quit::QuitCommand;
 pub(crate) use settings::{SettingsCommand, SettingsEffect};
 pub(crate) use talk::{TalkCommand, TalkEffect};
+pub(crate) use undo::{UndoAction, UndoCommand};
 
 use super::{Core, Failure, Shown};
 
@@ -39,6 +43,10 @@ pub(crate) enum Command {
     Input(InputCommand),
     /// 設定とダイアログ。
     Settings(SettingsCommand),
+    /// 終了とアップデート。
+    Quit(QuitCommand),
+    /// 「元に戻す」のトースト。
+    Undo(UndoCommand),
 }
 
 impl Core {
@@ -50,6 +58,11 @@ impl Core {
             Command::Talk(command) => self.run_talk(command, shown),
             Command::Input(command) => self.run_input(command, shown),
             Command::Settings(command) => self.run_settings(command, shown),
+            Command::Quit(command) => {
+                self.run_quit(command, shown);
+                Ok(())
+            }
+            Command::Undo(command) => self.run_undo(command, shown),
         }
     }
 }

@@ -153,7 +153,7 @@ fn renewed<S, T>(
     make: impl Fn(&S) -> Arc<T>,
 ) -> Option<Vec<Arc<T>>> {
     let same_live = |(old, now): (&Arc<T>, &S)| live(old, now);
-    if touched.is_none() && old.iter().zip(now).all(same_live) {
+    if touched.is_none() && old.len() == now.len() && old.iter().zip(now).all(same_live) {
         return None;
     }
     let kept = |index: usize| {

@@ -9,8 +9,8 @@
 //! デバッグビルドでは、別のロックを持ったまま取ったときも panic します。
 
 use std::{
-    cell::Cell,
-    ops::{Deref, DerefMut},
+    cell::{Cell, RefCell},
+    ops::{Deref, DerefMut, Index, IndexMut},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
@@ -143,9 +143,138 @@ impl<T: Clone> DerefMut for Kept<T> {
     }
 }
 
+/// 書き換えたかもしれない位置を覚える並び。公開するときに、変わっていない物を比べずに済ませます。
+///
+/// 1 件を書き換えられる形で借りると（`list[index].name = …`、`&mut list[index]`）、その位置を覚えます。並び全体を借りると
+/// （`push`、`iter_mut` など）、全部が変わったかもしれないとします。借りるだけで覚えるので、**毎フレーム通る所では、先に
+/// 読んで、変えると分かってから借ります。**
+#[derive(Debug, Default)]
+pub(crate) struct Tracked<T> {
+    items: Vec<T>,
+    touched: RefCell<Touched>,
+}
+
+/// 前に取り出した後に、書き換えたかもしれない位置。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Touched {
+    All,
+    /// 重なりは無く、多くても `TOUCHED_MAX` 件。
+    Some(Vec<usize>),
+}
+
+/// これより多く触ったら、位置を覚えるのをやめて全部を比べる。
+const TOUCHED_MAX: usize = 16;
+
+impl Default for Touched {
+    fn default() -> Self {
+        Self::Some(Vec::new())
+    }
+}
+
+impl Touched {
+    pub(crate) fn is_none(&self) -> bool {
+        matches!(self, Self::Some(places) if places.is_empty())
+    }
+
+    fn add(&mut self, place: usize) {
+        if let Self::Some(places) = self
+            && !places.contains(&place)
+        {
+            if places.len() < TOUCHED_MAX {
+                places.push(place);
+            } else {
+                *self = Self::All;
+            }
+        }
+    }
+}
+
+impl<T> Tracked<T> {
+    /// 書き換えたかもしれない位置を取り出し、覚えを空にします。
+    pub(crate) fn take_touched(&self) -> Touched {
+        self.touched.take()
+    }
+}
+
+impl<T> From<Vec<T>> for Tracked<T> {
+    fn from(items: Vec<T>) -> Self {
+        Self {
+            items,
+            touched: RefCell::new(Touched::All),
+        }
+    }
+}
+
+impl<T> Deref for Tracked<T> {
+    type Target = Vec<T>;
+
+    fn deref(&self) -> &Vec<T> {
+        &self.items
+    }
+}
+
+impl<T> DerefMut for Tracked<T> {
+    fn deref_mut(&mut self) -> &mut Vec<T> {
+        *self.touched.get_mut() = Touched::All;
+        &mut self.items
+    }
+}
+
+impl<T> Index<usize> for Tracked<T> {
+    type Output = T;
+
+    fn index(&self, index: usize) -> &T {
+        &self.items[index]
+    }
+}
+
+impl<T> IndexMut<usize> for Tracked<T> {
+    fn index_mut(&mut self, index: usize) -> &mut T {
+        self.touched.get_mut().add(index);
+        &mut self.items[index]
+    }
+}
+
+impl<'a, T> IntoIterator for &'a Tracked<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.iter()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a mut Tracked<T> {
+    type Item = &'a mut T;
+    type IntoIter = std::slice::IterMut<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 書き換えられる形で借りた位置だけを覚え_並びを変えると全部とする() {
+        let mut list = Tracked::from(vec![1; 40]);
+        assert_eq!(list.take_touched(), Touched::All);
+        assert_eq!(list[3] + list.iter().sum::<i32>(), 41);
+        assert!(list.take_touched().is_none());
+        list[3] = 2;
+        list[1] += 1;
+        list[3] += 1;
+        assert_eq!(list.take_touched(), Touched::Some(vec![3, 1]));
+        assert!(list.take_touched().is_none());
+        for index in 0..=TOUCHED_MAX {
+            list[index] = 0;
+        }
+        assert_eq!(list.take_touched(), Touched::All);
+        list.push(1);
+        assert_eq!(list.take_touched(), Touched::All);
+    }
 
     #[test]
     fn 書き換えると_渡した分と分かれ_渡した分は変わらない() {

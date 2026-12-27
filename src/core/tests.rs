@@ -207,17 +207,86 @@ fn 公開した状態は_変わった物だけを作り直す() {
     assert!(Arc::ptr_eq(&before.channels, &public.channels));
 }
 
+/// 何も起きていない見回りで書き換えると、公開のたびに全員を比べ直すことになる。
 #[test]
-fn 見回りだけでは_公開した状態は変わらない() {
+fn 何も無い見回りでは_エージェントとチャンネルを書き換えず_公開した状態も変わらない() {
     let dir = tempfile::tempdir().unwrap();
     let (mut core, channel) = core_with_agent(dir.path());
-    core.saved.save("p", &channel, 1);
-    core.step(screen(Shown::default()), 100);
+    for name in ["作業中", "会話なし", "アーカイブ済み"] {
+        let mut agent = Agent::new(core.agents.len() as u64 + 1, name.to_owned(), None);
+        agent.channel.clone_from(&channel);
+        agent.busy = name == "作業中";
+        agent.archived = name == "アーカイブ済み";
+        agent.held = if name == "会話なし" {
+            crate::store::Held::Header
+        } else {
+            crate::store::Held::Full
+        };
+        if agent.archived {
+            agent.login_cards.push("github".to_owned());
+        }
+        core.agents.push(agent);
+    }
+    let root = core.channels[0].post(Member::User, "依頼".to_owned(), None, Vec::new());
+    core.channels[0].post(
+        Member::User,
+        "返信".to_owned(),
+        Some(root.clone()),
+        Vec::new(),
+    );
+    core.saved.save(&root, &channel, 1);
+    // チャンネルとスレッドを、一番下まで見ている。
+    let screen = || Screen {
+        bottom: ReadBottom {
+            top: Some((channel.clone(), true)),
+            thread: Some((root.clone(), true)),
+        },
+        ..screen(Shown {
+            screen: Some(ViewedPlace {
+                channel: channel.clone(),
+                thread: Some(root.clone()),
+            }),
+            conversation: Some(core_key(&core)),
+            ..Shown::default()
+        })
+    };
+    let screens = [screen(), screen(), screen(), screen()];
     let mut public = Arc::new(Public::of(&core));
-    let before = Arc::clone(&public);
-    core.step(screen(Shown::default()), 101);
+    for (at, screen) in screens.into_iter().enumerate() {
+        core.step(screen, 100 + at as u64);
+        let touched = (core.agents.take_touched(), core.channels.take_touched());
+        // 最初の 2 回は、既読や会話の様子が落ち着くまで。
+        if at < 2 {
+            public = Arc::new(Public::of(&core));
+            continue;
+        }
+        assert!(touched.0.is_none(), "エージェント {:?}", touched.0);
+        assert!(touched.1.is_none(), "チャンネル {:?}", touched.1);
+        let before = Arc::clone(&public);
+        core.update_public(&mut public);
+        assert!(Arc::ptr_eq(&before, &public));
+    }
+}
+
+fn core_key(core: &Core) -> String {
+    core.agents[0].key.clone()
+}
+
+/// 停止の合図は共有の値なので、エージェントを書き換えなくても公開した状態に出る。
+#[test]
+fn 書き換えなくても変わる項目は_毎回比べて公開する() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, _) = core_with_agent(dir.path());
+    let (cancel, _signal) = crate::runtime::cancel_pair();
+    core.agents[0].busy = true;
+    core.agents[0].cancel = Some(cancel);
+    let mut public = Arc::new(Public::of(&core));
     core.update_public(&mut public);
-    assert!(Arc::ptr_eq(&before, &public));
+    assert!(!public.agents[0].stopping);
+    core.agents[0].cancel.as_ref().unwrap().cancel();
+    assert!(core.agents.take_touched().is_none());
+    core.update_public(&mut public);
+    assert!(public.agents[0].stopping);
 }
 
 #[test]

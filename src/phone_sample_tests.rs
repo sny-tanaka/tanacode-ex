@@ -1026,7 +1026,11 @@ fn 公開する内容は_読めない会話と上限を超える件数と添付�
                 .0
         ),
     ]);
-    places.extend(app.core.agents[..3].iter().map(|agent| agent.key.clone()));
+    places.extend(
+        app.core.agents.as_slice()[..3]
+            .iter()
+            .map(|agent| agent.key.clone()),
+    );
     sample.open(&places);
     let mut now = 1000.0;
     crate::test_wait::until("添付の確認", || {

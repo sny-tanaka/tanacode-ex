@@ -131,10 +131,10 @@ impl Core {
     }
 
     /// 人の操作でチャンネルをアーカイブし、「元に戻す」付きのトーストを出します（確認は出さない）。
-    pub(crate) fn archive_channel_with_undo(&mut self, index: usize) {
+    pub(crate) fn archive_channel_with_undo(&mut self, index: usize, shown: &mut Shown) {
         let id = self.channels[index].id.clone();
         let name = self.channels[index].name.clone();
-        self.archive_channel(index);
+        self.archive_channel(index, shown);
         if !self.channels.iter().any(|channel| channel.id == id) {
             let text = self.l.t("archived_channel").replace("{name}", &name);
             self.effects.push(Effect::ChannelArchived {

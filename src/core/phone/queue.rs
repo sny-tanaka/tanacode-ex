@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 impl Core {
     /// スマホからの、順番待ちの操作（と、会話の行の引用・全文のコピー）に応えます。
     pub(crate) fn answer_queue_request(&mut self, index: usize, action: &QueueAction) -> Value {
-        // 待っている依頼を始める・止まった受け箱を動かすのは、次に進めるとき（`Core::receive`）。
+        // 待っている依頼を始める・止まった受け箱を動かすのは、次に進めるとき（`Core::step`）。
         self.wake_after(std::time::Duration::ZERO);
         match action {
             QueueAction::Take { id, token } => return self.take_queued(index, id, token),

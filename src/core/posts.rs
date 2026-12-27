@@ -358,7 +358,7 @@ impl Core {
         unwritten
     }
 
-    /// DB に書けた。書けずに控えた既読があれば、次の `handle_events` で付け直す（見回りはしない）。
+    /// DB に書けた。書けずに控えた既読があれば、次の `Core::step` で付け直す（見回りはしない）。
     pub(crate) fn db_written(&mut self) {
         if !self.seen_unsaved.is_empty() && !self.seen_retry {
             self.seen_retry = true;

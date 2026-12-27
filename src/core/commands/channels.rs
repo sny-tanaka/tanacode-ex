@@ -5,8 +5,8 @@ use crate::{
     attachment::MAX_IMAGES,
     channel::{Member, Post},
     core::{
-        CardReply, Core, Effect, Failure, Followers, NewPost, Placed, PostImages, Shown,
-        StampDraft, Written, post_clock, scheduled_root, with_pastes,
+        CardReply, Core, Effect, Failure, Followers, NewPost, Placed, PostImages, SCHEDULED_HEAD,
+        Shown, StampDraft, Written, post_clock, scheduled_root, with_pastes,
     },
     judge::UserText,
     store::{self, Delivery, DeliveryReason},
@@ -403,7 +403,7 @@ impl Core {
 
     fn schedule_post(&mut self, place: &InputPlace, written: Written, at: u64) {
         let now = store::now_secs();
-        let Some(ready) = self.prepare_post("scheduled", place, written) else {
+        let Some(ready) = self.prepare_post(SCHEDULED_HEAD, place, written) else {
             return;
         };
         let added = self.scheduled.add_post_quoting(

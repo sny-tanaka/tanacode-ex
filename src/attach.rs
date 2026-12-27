@@ -13,6 +13,7 @@ use crate::attachment::Image;
 use crate::channel::Attached;
 pub(super) use crate::core::Attachment;
 use crate::core::QUEUE_HEAD;
+use crate::core::SCHEDULED_HEAD;
 use crate::core::SKILL_HEAD;
 use crate::core::card_line;
 pub(super) use crate::post_file::Shown;
@@ -31,10 +32,10 @@ fn reopen(dir: &Path, name: &str) -> Option<Attachment> {
 /// 1 つの依頼・投稿に添えられる数。
 pub(super) const MAX_FILES: usize = crate::attachment::MAX_IMAGES;
 
-/// 置き場にある、受け箱の依頼の画像の写し（`queued-`・`skill-`）のうち、どこからも指されない物を消します（起動したときの
-/// 片付け）。使っているか（`used`）を 1 つでも確かめられなければ、何も消しません。許しを待って始め直す `/名前` の依頼
-/// （`WaitingSkill`）は、画像の中身をメモリに持つだけなので、写しを指しません。
-pub(super) fn remove_unused_queued(dir: &Path, used: impl Fn(&str) -> rusqlite::Result<bool>) {
+/// 保存先にある、受け箱の依頼の画像のコピー（`queued-`・`skill-`）と予約した投稿の添付（`scheduled-`）のうち、どこからも
+/// 指されない物を削除します（起動したときの片付け）。使っているか（`used`）を 1 つでも確かめられなければ、何も削除しません。
+/// 許可を待って始め直す `/名前` の依頼（`WaitingSkill`）は、画像の中身をメモリに持つだけなので、コピーを指しません。
+pub(super) fn remove_unused_copies(dir: &Path, used: impl Fn(&str) -> rusqlite::Result<bool>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -42,8 +43,9 @@ pub(super) fn remove_unused_queued(dir: &Path, used: impl Fn(&str) -> rusqlite::
     let mut unused = Vec::new();
     for name in entries
         .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
         .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| heads.iter().any(|head| name.starts_with(head)))
+        .filter(|name| heads.iter().any(|head| name.starts_with(head)) || is_scheduled_name(name))
     {
         match used(&name) {
             Ok(true) => {}
@@ -52,6 +54,26 @@ pub(super) fn remove_unused_queued(dir: &Path, used: impl Fn(&str) -> rusqlite::
         }
     }
     crate::post_image::remove(dir, &unused);
+}
+
+/// 予約した投稿の添付として保存した名前か。ファイルは `scheduled-<uuid>~<元の名前>`、画像は
+/// `scheduled-<uuid>-<番号>-<番号>.<拡張子>` です。
+fn is_scheduled_name(name: &str) -> bool {
+    let Some((id, rest)) = name
+        .strip_prefix(SCHEDULED_HEAD)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .and_then(|rest| rest.split_at_checked(uuid::fmt::Hyphenated::LENGTH))
+    else {
+        return false;
+    };
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    let image = || {
+        rest.strip_prefix('-')
+            .and_then(|rest| rest.split_once('.'))
+            .and_then(|(numbers, _)| numbers.split_once('-'))
+            .is_some_and(|(first, second)| digits(first) && digits(second))
+    };
+    uuid::Uuid::try_parse(id).is_ok() && (rest.starts_with('~') || image())
 }
 
 /// これから添える物。

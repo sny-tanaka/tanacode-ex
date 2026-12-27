@@ -1,11 +1,11 @@
 //! 会話の読み書き。保存と、読み込み、使わない会話をメモリから外す処理。
 
-use super::{Core, Failure, OpenConversations};
+use super::{ChatItem, Core, Failure, OpenConversations, ToolState, WorkflowView};
 use crate::{
     compact,
     store::{self, StoredAgent},
 };
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 impl Core {
     /// セッションを保存します。まだ何も頼んでいないセッションは、チャンネルに参加しているものを除いて保存しません。
@@ -187,6 +187,46 @@ impl Core {
             {
                 self.agents[at].stamp_items();
             }
+            let agent = &self.agents[at];
+            if agent.workflows_seen != agent.items.rev() && self.shown_talks.contains(&agent.key) {
+                self.load_workflows(at);
+            }
+        }
+    }
+
+    /// 前に動かしたワークフローの進み具合を、呼び出しの結果の run_id で DB から読みます（1 つの呼び出しにつき 1 度だけ）。
+    /// 会話の行が変わったときだけ呼びます。
+    pub(crate) fn load_workflows(&mut self, index: usize) {
+        let agent = &mut self.agents[index];
+        agent.workflows_seen = agent.items.rev();
+        let mut wanted = Vec::new();
+        for item in agent.items.iter() {
+            let ChatItem::Tools(rows) = item else {
+                continue;
+            };
+            for row in rows {
+                if row.name == crate::workflow::RUN_TOOL
+                    && row.state != ToolState::Running
+                    && !agent.workflows_loaded.contains(&row.id)
+                {
+                    wanted.push((row.id.clone(), workflow_run_id(&row.output)));
+                }
+            }
+        }
+        for (tool_id, run_id) in wanted {
+            agent.workflows_loaded.insert(tool_id.clone());
+            let run = run_id.and_then(|id| self.workflows.run(&agent.key, &id).ok().flatten());
+            let Some(run) = run else {
+                continue;
+            };
+            agent.workflows.insert(
+                tool_id,
+                Arc::new(WorkflowView {
+                    name: run.name,
+                    status: run.status,
+                    progress: run.progress,
+                }),
+            );
         }
     }
 
@@ -195,6 +235,9 @@ impl Core {
         let key = &self.agents[index].key;
         if !self.shown_talks.contains(key) {
             self.shown_talks.push(key.clone());
+        }
+        if self.agents[index].workflows_seen != self.agents[index].items.rev() {
+            self.load_workflows(index);
         }
     }
 
@@ -326,4 +369,13 @@ pub(crate) const READ_RETRY_MAX: f64 = 60.0;
 /// `tries` 回読めなかったあと、次に読み直すまでの秒数。
 pub(crate) fn read_retry_wait(tries: u32) -> f64 {
     (READ_RETRY_FIRST * 2f64.powi(tries.min(16) as i32)).min(READ_RETRY_MAX)
+}
+
+/// `run_workflow` の結果（JSON）の run_id。
+fn workflow_run_id(output: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(output)
+        .ok()?
+        .get("run_id")?
+        .as_str()
+        .map(str::to_owned)
 }

@@ -1,12 +1,13 @@
 //! 会話を読む側の操作。
 
 use crate::{
-    core::{Core, Effect, Failure, Shown},
+    core::{ChatItem, Core, Effect, Failure, Shown},
     elicitation,
     permission::PermissionAnswer,
     question,
     runtime::Request,
 };
+use std::sync::Arc;
 
 #[derive(Debug)]
 pub(crate) enum TalkCommand {
@@ -30,6 +31,13 @@ pub(crate) enum TalkCommand {
     },
     /// エージェント（ID）の質問（番号）を、答えずに取り下げる。
     DismissQuestion { agent: String, card: u64 },
+    /// エージェント（ID）の会話の行に、引用とメニューが指すための ID を付ける。引用するなら（`quoted`）、その場で保存する。
+    NameItem {
+        agent: String,
+        row: Arc<ChatItem>,
+        id: String,
+        quoted: bool,
+    },
     /// エージェント（ID）の会話を圧縮する。
     Compact(String),
     /// エージェント（ID）の会話を、最終更新なしで再開する。
@@ -75,6 +83,20 @@ impl Core {
             TalkCommand::DismissQuestion { agent, card } => {
                 if let Some(index) = self.agent_index(&agent) {
                     self.agents[index].dismiss_question(card, &self.l);
+                }
+            }
+            TalkCommand::NameItem {
+                agent,
+                row,
+                id,
+                quoted,
+            } => {
+                // もう無い行への引用は、「会話に残っていない」と出る。
+                if let Some(index) = self.agent_index(&agent)
+                    && self.agents[index].name_item(&row, &id)
+                    && quoted
+                {
+                    self.save_agent(index);
                 }
             }
             TalkCommand::Compact(agent) => {

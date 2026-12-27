@@ -45,13 +45,17 @@ impl ChatItems {
         self.rows.iter().map(|row| &**row)
     }
 
-    /// `at` 番目より前の行。`iter().take(at).rev()` と違い、後ろの行をたどらずに、近い行から戻れます。
-    pub(crate) fn before(&self, at: usize) -> impl DoubleEndedIterator<Item = &ChatItem> {
-        self.rows[..at].iter().map(|row| &**row)
-    }
-
     pub(crate) fn get(&self, at: usize) -> Option<&ChatItem> {
         self.rows.get(at).map(|row| &**row)
+    }
+
+    pub(crate) fn rows(&self) -> &[Arc<ChatItem>] {
+        &self.rows
+    }
+
+    /// 渡した行 `row` の今の位置。書き換わっていれば別の行とみなします。
+    pub(crate) fn place_of(&self, row: &Arc<ChatItem>) -> Option<usize> {
+        self.rows.iter().rposition(|held| Arc::ptr_eq(held, row))
     }
 
     pub(crate) fn last(&self) -> Option<&ChatItem> {
@@ -224,8 +228,6 @@ mod tests {
         assert_ne!(items.rev(), rev);
         assert_eq!(texts(&items.share()), ["1", "2", "3", "4"]);
         assert_eq!(texts(&shown), ["3", "4"]);
-        let before: Vec<&str> = items.before(3).rev().map(said).collect();
-        assert_eq!(before, ["3", "2", "1"]);
         let now = items.share();
         assert!(Arc::ptr_eq(&now[2], &shown[0]) && Arc::ptr_eq(&now[3], &shown[1]));
 

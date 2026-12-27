@@ -7,7 +7,6 @@ app.rs agent_view 1 共有
 app.rs agent_view_mut 1 共有
 app.rs answer_card 1 共有
 app.rs browser_ask_bar 3 共有
-app.rs chat 10
 app.rs close_past_plans 1 共有
 app.rs context_tab 3 共有
 app.rs context_usage 1
@@ -16,13 +15,11 @@ app.rs current_kind 1 共有
 app.rs drop_stale_drafts 1
 app.rs export_window 3 共有
 app.rs http_login_bar 2 共有
-app.rs load_workflow_views 2
 app.rs master_log_view 2 共有
 app.rs memo_tab 8 共有
 app.rs outside_action 4 共有
 app.rs overview_channel 3 共有
 app.rs overview_tab 10 共有
-app.rs past_names_in_conversation 3
 app.rs read_conversation 1 共有
 app.rs read_retry_in 1 共有
 app.rs read_stopped_works 3 共有
@@ -34,5 +31,3 @@ app.rs todo_tray 3
 app.rs with_view 1 共有
 attach.rs attached_click 3
 attach.rs open_linked 1
-entry_quote.rs open_quoted_entry 2 共有
-entry_quote.rs quote_entry 1 共有

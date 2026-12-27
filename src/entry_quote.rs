@@ -10,7 +10,7 @@
 //!   そのまま行の ID になって保存されます。どの画面から引用しても同じ行は同じ ID で、見ただけの行は保存の形が変わりません。
 
 use super::*;
-pub(super) use crate::core::{People, Rows, of_delivery, place, quotable};
+pub(super) use crate::core::{People, Rows, place, quotable};
 
 impl Rows<'_> {
     /// 字を選んだ行の名前（`agent` はエージェントの画面の番号）。
@@ -169,13 +169,5 @@ impl TanacodeApp {
         let view = self.agent_view_mut(index);
         view.seen_latest = latest;
         view.scroll_to_item = Some(id);
-    }
-
-    /// 取り消した依頼・予約の引用を、入力欄に戻します。欄に別の引用が付いていれば、そちらを残します。
-    pub(super) fn restore_entry_quote(&mut self, index: usize, quote: Option<PostQuote>) {
-        if let Some(quote) = quote {
-            let key = ComposerKey::Agent(self.core.agents[index].key.clone());
-            self.quotes.entry(key).or_insert(quote);
-        }
     }
 }

@@ -7,7 +7,6 @@ app.rs build 21
 app.rs cleanup_worktree 1 共有
 app.rs command 1 共有
 app.rs commit_undoable 1
-app.rs connect_mcp_on_open 1 共有
 app.rs current_agent 1 共有
 app.rs draw_view 5
 app.rs drop_selection_on_switch 2
@@ -36,7 +35,6 @@ app.rs screen_now 1 共有
 app.rs set_view 2 共有
 app.rs show 1
 app.rs show_effects 4 共有
-app.rs shown_view 1 共有
 app.rs shown_view_mut 1
 app.rs step 1
 app.rs sync_status 1 共有

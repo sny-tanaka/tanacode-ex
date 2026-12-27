@@ -156,7 +156,7 @@ impl Core {
     ) -> Result<(), Failure> {
         match command {
             ChannelsCommand::Publish(post) => self.publish_written(*post, shown),
-            ChannelsCommand::SchedulePost { post, at } => self.schedule_written(*post, at),
+            ChannelsCommand::SchedulePost { post, at } => self.schedule_post(*post, at),
             ChannelsCommand::SendScheduledPost { id } => self.send_scheduled_post(&id),
             ChannelsCommand::MoveScheduledPost { id, at } => {
                 let now = store::now_secs();
@@ -292,7 +292,7 @@ impl Core {
 
     /// 投稿できない物を入力欄に戻します。削除したチャンネルの物は、戻す場所が無いので捨てます（チャンネルを削除した
     /// ときに、その中の下書きを捨てるのと同じ）。
-    fn give_back(&mut self, input: ReturnedInput, closed: Option<Closed>) {
+    fn return_post(&mut self, input: ReturnedInput, closed: Option<Closed>) {
         if !matches!(closed, Some(Closed::Deleted)) {
             let returned = InputEffect::Return(Box::new(input));
             self.effects.push(Effect::Input(returned));
@@ -313,7 +313,7 @@ impl Core {
             Ok(index) => index,
             Err(closed) => {
                 self.refuse(self.l.t("channel_gone"));
-                self.give_back(input, Some(closed));
+                self.return_post(input, Some(closed));
                 return None;
             }
         };
@@ -324,7 +324,7 @@ impl Core {
         match self.place_attachments(head, items) {
             Some(placed) => Some((index, placed, input)),
             None => {
-                self.give_back(input, None);
+                self.return_post(input, None);
                 None
             }
         }
@@ -351,7 +351,7 @@ impl Core {
         self.tell_channels(ChannelsEffect::InputTaken(input.place));
     }
 
-    fn schedule_written(&mut self, post: WrittenPost, at: u64) {
+    fn schedule_post(&mut self, post: WrittenPost, at: u64) {
         let now = store::now_secs();
         let WrittenPost { text, parts, input } = post;
         let Some((index, placed, input)) = self.take_written("scheduled", input) else {
@@ -374,7 +374,7 @@ impl Core {
             Err(_) => {
                 self.take_back(&placed);
                 self.refuse(self.l.t("schedule_past"));
-                self.give_back(input, None);
+                self.return_post(input, None);
             }
         }
     }
@@ -417,7 +417,7 @@ impl Core {
             crate::part::drop_gone(&quote.post, &mut quote.part, |post| self.post_gone(post));
         }
         let channel = post.channel;
-        self.give_back(
+        self.return_post(
             ReturnedInput {
                 place: match now_root {
                     Some(root) => InputPlace::Thread { channel, root },

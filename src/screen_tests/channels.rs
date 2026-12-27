@@ -615,7 +615,7 @@ mod by_index {
 
         pub(in crate::app) fn schedule_post(&mut self, thread: bool, at: u64) {
             self.update_public();
-            self.schedule_written(thread, at);
+            self.schedule_post_input(thread, at);
             self.show_effects();
         }
 

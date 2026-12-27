@@ -48,7 +48,7 @@ fn template(id: &str, name: &str) -> StoredTemplate {
 /// 待っている再開の、エージェントごとの時刻。
 fn resumes(core: &mut Core) -> HashMap<String, u64> {
     core.refresh_schedule_cache();
-    core.usage_resume_times()
+    usage_resume_times(&core.schedule_cache.1)
 }
 
 /// `src/` からのパス `path`（ファイルかフォルダ）の、コメントを除いたソース。
@@ -1200,7 +1200,7 @@ fn core_with_schedule(
 /// アプリを開き直した形にします。
 fn reopen_schedule(core: &mut Core, dir: &std::path::Path) {
     core.scheduled = Scheduled::open(&db::path_in(dir)).unwrap();
-    core.schedule_cache = (u64::MAX, Vec::new());
+    core.schedule_cache = (u64::MAX, Default::default());
     core.schedule_checked = 0;
 }
 

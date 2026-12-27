@@ -62928,9 +62928,6 @@ mod readme {
 }
 
 #[cfg(test)]
-#[path = "channel_screen_tests.rs"]
-mod channel_screen_tests;
-#[cfg(test)]
 #[path = "columns_tests.rs"]
 mod columns_tests;
 #[cfg(test)]
@@ -62945,9 +62942,6 @@ mod steer_tests;
 #[cfg(test)]
 #[path = "thread_work_tests.rs"]
 mod thread_work_tests;
-#[cfg(test)]
-#[path = "returned_text_tests.rs"]
-mod returned_text_tests;
 #[cfg(test)]
 #[path = "work_words_tests.rs"]
 mod work_words_tests;

@@ -429,6 +429,9 @@ pub(crate) struct Core {
     pub archived_agents: Kept<HashMap<String, ArchivedAgent>>,
     /// 作業ごとの、元になった人の依頼の記録。
     pub works: crate::work_words::Works,
+    /// 最後に会話が必要だった（開いていた・動いていた）時刻（エージェントの `id` ごと）。読んだばかりの会話は無く、次の
+    /// 見回りから数え始める（`release_conversations`）。毎回書くので、`Agent` には入れない（全員を比べ直すことになる）。
+    pub conversations_needed: HashMap<u64, f64>,
     /// DB から読めなかった会話（エージェントの鍵と、わけ）。見回り（`release_conversations`）とスマホの写しは読み直さず、
     /// スマホには読めなかったことを返す。開き直す（`select_agent`）と読み直す。
     pub failed_reads: HashMap<String, String>,
@@ -649,6 +652,7 @@ impl Core {
             agents,
             archived_agents: Kept::new(archived_agents),
             works: Default::default(),
+            conversations_needed: HashMap::new(),
             failed_reads: HashMap::new(),
             stalled_inboxes: HashMap::new(),
             queue_ends: VecDeque::new(),

@@ -38,32 +38,6 @@ impl TanacodeApp {
         }
     }
 
-    /// 会話の頭に足す物（次の依頼に添えるコメントと、ウォークスルーの今の場所）。
-    pub(super) fn phone_code_head(&self, index: usize) -> Value {
-        let key = &self.core.agents[index].key;
-        let comments: Vec<Value> = self
-            .core
-            .review_comments
-            .get(key)
-            .into_iter()
-            .flatten()
-            .map(|comment| json!({ "place": comment.place(), "text": comment.text }))
-            .collect();
-        let walk = self.core.walkthroughs.get(key).and_then(|walk| {
-            let place = walk.shown_step()?.location();
-            Some(json!({
-                "title": walk.title,
-                "open": walk.open,
-                "current": walk.current,
-                "total": walk.steps.len(),
-                "aside": walk.aside.is_some(),
-                "place": place,
-                "seq": walk.seq,
-            }))
-        });
-        json!({ "reviews": comments, "walk": walk })
-    }
-
     fn do_code_deed(&mut self, index: usize, deed: &CodeDeed, now: f64) -> Value {
         let done = json!({ "state": "done" });
         let gone = json!({ "state": "gone" });

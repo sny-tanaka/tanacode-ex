@@ -1,7 +1,7 @@
 //! スマホからの予約: チャンネルとスレッドへの予約投稿と、エージェントへの予約送信。
 //!
 //! - 返事を待つ依頼（`remote_app::ScheduleRequest`）です。予約の保存・時刻の見回り・送信は Mac の予約（`scheduled`）と同じです。
-//! - 予約の一覧は、会話とチャンネルの頭の `scheduled` に入れて送ります。
+//! - 予約の一覧は、会話とチャンネルの頭の `scheduled` に入れて送ります（`core/phone/heads.rs`）。
 //! - 自分の予約を取り消すと、文・添付・引用をスマホの入力欄に戻します。途中で切れても文を失わないよう、先に中身を渡し（`Take`）、
 //!   スマホが受け取ってから取り消します（`Cancel`）。
 //!
@@ -11,9 +11,6 @@ use super::*;
 use crate::remote_app::{self as ra, PhonePlace, ScheduleDeed, ScheduleRequest, SendOutcome};
 use crate::scheduled::State;
 use serde_json::{Value, json};
-
-/// 予約の行に出す文の長さ（字）。
-const ROW_CHARS: usize = 300;
 
 impl TanacodeApp {
     pub(super) fn answer_schedule_request(&mut self, request: &ScheduleRequest) {
@@ -39,7 +36,7 @@ impl TanacodeApp {
         let gone = json!({ "state": "gone" });
         let found = place
             .posts()
-            .and_then(|(id, root)| Some((self.phone_channel(id)?, root)));
+            .and_then(|(id, root)| Some((self.core.phone_channel(id)?, root)));
         let Some((index, root)) = found else {
             return gone;
         };
@@ -105,7 +102,7 @@ impl TanacodeApp {
                     return gone;
                 };
                 let quote = post.quote.as_ref().map(|quote| {
-                    let view = self.quote_view(index, quote, now);
+                    let view = self.core.quote_view(index, quote, now);
                     entry_quote::for_phone(&self.core.l, (&quote.post, quote.part), &view)
                 });
                 let parts = self.core.scheduled.post_parts(id).inserted();
@@ -188,7 +185,7 @@ impl TanacodeApp {
                 let parts = self.core.scheduled.parts(id).inserted();
                 let inserted = crate::judge::TextPart::list_value(&parts);
                 let quote = message.quote.as_ref().map(|quote| {
-                    let view = self.entry_quote_view(index, quote);
+                    let view = self.core.entry_quote_view(index, quote);
                     entry_quote::for_phone(&self.core.l, (&quote.post, quote.part), &view)
                 });
                 json!({
@@ -217,81 +214,6 @@ impl TanacodeApp {
         }
     }
 
-    /// チャンネル（`root` があればそのスレッド）の予約した投稿の行。
-    pub(super) fn phone_scheduled_posts(&self, index: usize, root: Option<&str>) -> Vec<Value> {
-        let channel = &self.core.channels[index].id;
-        self.core
-            .schedule_post_cache
-            .1
-            .iter()
-            .filter(|post| {
-                &post.channel == channel
-                    && self.core.scheduled_post_root(index, post).as_deref() == root
-            })
-            .map(|post| {
-                json!({
-                    "id": post.id,
-                    "at": post.at,
-                    "text": truncate_chars(&post.text, ROW_CHARS),
-                    "files": post.images.len(),
-                    "quote": post.quote.is_some(),
-                    "missed": post.state == State::Missed,
-                    "mine": true,
-                    "status": (post.state == State::Sending)
-                        .then(|| self.core.l.t("schedule_post_sending")),
-                })
-            })
-            .collect()
-    }
-
-    /// エージェントの予約の行（Mac の入力欄の上の一覧と同じ）。
-    pub(super) fn phone_scheduled_messages(&self, key: &str) -> Vec<Value> {
-        self.core
-            .schedule_cache
-            .1
-            .iter()
-            .filter(|message| message.agent == key)
-            .map(|message| {
-                let by = match message.by {
-                    By::Agent => Some("schedule_by_agent"),
-                    By::UsageLimit => Some("schedule_by_usage_limit"),
-                    By::Update => Some("schedule_by_update"),
-                    By::Resume => Some("schedule_by_resume"),
-                    By::Background => Some("schedule_by_background"),
-                    By::User => None,
-                };
-                let text = match message.by {
-                    By::Background => first_line(&background_news_text(
-                        &self.core.l,
-                        &[crate::background::Stored::decode(&message.text)],
-                    ))
-                    .to_owned(),
-                    _ => message.text.clone(),
-                };
-                json!({
-                    "id": message.id,
-                    "at": message.at,
-                    "by": by.map(|key| self.core.l.t(key)),
-                    "text": truncate_chars(&text, ROW_CHARS),
-                    "files": 0,
-                    "quote": message.quote.is_some(),
-                    "missed": message.state == State::Missed,
-                    "mine": message.by == By::User,
-                    "status": (message.state == State::Sending)
-                        .then(|| self.core.l.t("schedule_sending")),
-                    // 裏のコマンドの知らせは、Mac でも時刻を変えられない。
-                    "fixed": message.by == By::Background,
-                })
-            })
-            .collect()
-    }
-
-    /// 一覧に出す予約を、最新にしておく（`remote_snapshot` は読むだけなので、送る前に呼ぶ）。
-    pub(super) fn refresh_phone_schedules(&mut self) {
-        self.refresh_schedule_cache();
-        self.core.refresh_schedule_post_cache();
-    }
-
     /// 投稿を引用する前に確かめ、入力欄の上に出す形にします。
     pub(super) fn quote_post_for_phone(&self, index: usize, post: &str, pick: ra::Pick) -> Value {
         // 投稿は Markdown を解いて出しているので、選んだ所だけの引用は無い（Mac が前に渡した所だけを受ける）。
@@ -303,7 +225,7 @@ impl TanacodeApp {
             post: post.to_owned(),
             part,
         };
-        let view = self.quote_view(index, &quote, store::now_secs());
+        let view = self.core.quote_view(index, &quote, store::now_secs());
         json!({
             "state": "quoted",
             "quote": entry_quote::for_phone(&self.core.l, (post, part), &view),

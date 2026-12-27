@@ -1,8 +1,8 @@
 //! エージェントが人に頼む確認、質問、入力。きっかけの投稿があればスレッドにカードを出し、無ければ会話に出します。
 
 use super::{
-    Asked, CardPost, Core, Effect, PendingElicitation, Shown, first_line, master_note_text,
-    permission_summary, with_master_note,
+    Agent, Asked, CardPost, Core, Effect, PendingElicitation, Shown, first_line, master_note_text,
+    permission_summary, permission_title_key, with_master_note,
 };
 use crate::{
     channel::{Member, Post},
@@ -260,5 +260,70 @@ impl Core {
         let target = self.channels.iter().position(|c| &c.id == channel)?;
         self.channels[target].root_of(post)?;
         Some(target)
+    }
+
+    /// カードを出したエージェント（保存用 ID）が、アーカイブも消しもされずにいるか（受信箱の対応待ちに入れるか）。
+    pub(crate) fn agent_live(&self, key: &str) -> bool {
+        self.agent_index(key)
+            .is_some_and(|index| !self.agents[index].archived)
+    }
+
+    /// 人の答えを待っているエージェント（受信箱の対応待ち）。判定は `Agent::waits_for_human` に任せ、アーカイブした
+    /// エージェントは入れません。数を数える所（一覧の行）と中身を作る所（`agent_awaits`）は、ここだけを使います。
+    pub(crate) fn awaiting_agents(&self) -> impl Iterator<Item = &Agent> {
+        self.agents
+            .iter()
+            .filter(|agent| !agent.archived && agent.waits_for_human())
+    }
+
+    /// エージェントの会話で人の答えを待っている物（受信箱の対応待ち）。本文は待っている物の要約（`await_summary`）。
+    pub(crate) fn agent_awaits(&self) -> Vec<crate::inbox::Item> {
+        self.awaiting_agents()
+            .map(|agent| crate::inbox::Item::agent_await(&agent.key, self.await_summary(agent)))
+            .collect()
+    }
+
+    /// エージェントが人に待っている物の要約（受信箱の行の本文）。許可は説明か対象（コマンド・パスなど）、質問は
+    /// 最初の問い、MCP の質問は文、ログインとキーはサーバーの名前、ブラウザでの操作は頼みの文。
+    /// 見る順は、会話の下に出すカードの順（許可 → 質問 → MCP の質問 → ログイン → キー → ブラウザ）。
+    pub(crate) fn await_summary(&self, agent: &Agent) -> String {
+        if let Some(pending) = &agent.pending_permission {
+            // 説明が無ければ、知らせの要約（`permission_summary`）と同じ決まった名前にする。ただしコマンドは全文を
+            // 出さず、決まった名前だけにする（ターミナルへ打つ字は、`permission_summary` でも名前だけ）。
+            return pending
+                .description
+                .clone()
+                .unwrap_or_else(|| match pending.detail {
+                    PermissionDetail::Command { .. } => {
+                        self.l.t(permission_title_key(&pending.detail))
+                    }
+                    _ => permission_summary(&pending.detail, &self.l),
+                });
+        }
+        if let Some(question) = agent
+            .pending_question
+            .as_ref()
+            .and_then(|pending| pending.request.questions.first())
+        {
+            return question.question.clone();
+        }
+        if let Some(pending) = &agent.pending_elicitation {
+            return pending.request.message.clone();
+        }
+        if let Some(server) = agent.login_cards.first() {
+            return self.l.t("inbox_await_login").replace("{server}", server);
+        }
+        if let Some(card) = agent.secret_cards.first() {
+            return self
+                .l
+                .t("inbox_await_secret")
+                .replace("{server}", &card.server);
+        }
+        // 頼みの文が取れない（ブラウザの側で終わった直後など）か空なら、種類に合った決まった文にする（空の行にしない）。
+        self.browsers
+            .ask(&agent.key)
+            .map(|ask| ask.message)
+            .filter(|message| !message.trim().is_empty())
+            .unwrap_or_else(|| self.l.t("inbox_await_browser"))
     }
 }

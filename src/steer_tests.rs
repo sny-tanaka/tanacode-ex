@@ -94,20 +94,26 @@ fn 届くまで順番待ちに残って保存され_届いたら会話に出て_
         .inbox
         .retain(|delivery| delivery.post != elsewhere);
     // ほかに待つ依頼が無くても、渡している途中の依頼は、止めれば次に始まる。
-    assert!(app.next_waits(1));
+    assert!(app.core.next_waits(1));
     app.cancel_queued(1, &id);
     let taken = crate::remote_app::QueueAction::Take {
         id: id.clone(),
         token: "t".to_owned(),
     };
     assert_eq!(app.answer_queue_request(1, &taken)["state"], "started");
-    assert_eq!(app.queue_for_phone(1)["queue"]["rows"][0]["handing"], true);
+    assert_eq!(
+        app.core.queue_for_phone(1)["queue"]["rows"][0]["handing"],
+        true
+    );
     app.steer_news(1, News::Arrived);
     assert_eq!(shown(&app), ["@a 端数は切り捨てて", "テストも足して"]);
-    assert_eq!(app.queue_for_phone(1)["queue"], serde_json::Value::Null);
+    assert_eq!(
+        app.core.queue_for_phone(1)["queue"],
+        serde_json::Value::Null
+    );
     assert_eq!(app.core.agents[1].user_words.added.len(), 2);
 
-    assert!(!app.next_waits(1));
+    assert!(!app.core.next_waits(1));
     // 別のスレッドの依頼は渡さない。
     let elsewhere = reply(&mut app, &second, "@a もう 1 件");
     assert!(next(&mut app).is_none());
@@ -198,7 +204,7 @@ fn 収まらなかった依頼は_会話が圧縮されるまで渡さず_作業
     // 次の切れ目でも渡さず、後ろの依頼も追い越さない。
     assert!(next(&mut app).is_none());
     assert!(app.core.agents[1].handing.is_none());
-    let note = |app: &TanacodeApp| app.queue_head(1).note;
+    let note = |app: &TanacodeApp| app.core.queue_head(1).note;
     assert_eq!(note(&app), Some(app.core.l.t("queue_note_busy")));
     let resumed = compact::Event::Resumed {
         before: 100,
@@ -325,12 +331,12 @@ fn 途中で届けられる接続のときだけ_切れ目で届くと出す() {
     work(&mut app, &first);
     app.core.agents[1].inbox.push_back(typed("追加"));
     let step = app.core.l.t("queue_note_step");
-    assert_eq!(app.queue_head(1).note.as_deref(), Some(step.as_str()));
+    assert_eq!(app.core.queue_head(1).note.as_deref(), Some(step.as_str()));
     app.core.agents[1].inbox.clear();
     reply(&mut app, &first, "@a こちら");
     reply(&mut app, &second, "@a あちら");
-    assert_eq!(app.queue_note(1, &first), Some("queue_note_step"));
-    assert_eq!(app.queue_note(1, &second), Some("queue_note_busy"));
+    assert_eq!(app.core.queue_note(1, &first), Some("queue_note_step"));
+    assert_eq!(app.core.queue_note(1, &second), Some("queue_note_busy"));
     for kind in [ProviderKind::Claude, ProviderKind::Codex] {
         // 途中の依頼に対応していないと分かった CLI。
         let old = (format!("old-{}", kind.id()), kind, "m".to_owned());
@@ -342,9 +348,9 @@ fn 途中で届けられる接続のときだけ_切れ目で届くと出す() {
             } else {
                 "queue_note_busy"
             };
-            assert_eq!(app.queue_note(1, &first), Some(key));
+            assert_eq!(app.core.queue_note(1, &first), Some(key));
             app.core.agents[1].inbox.push_front(typed("追加"));
-            assert_eq!(app.queue_head(1).note, Some(app.core.l.t(key)));
+            assert_eq!(app.core.queue_head(1).note, Some(app.core.l.t(key)));
             app.core.agents[1].inbox.pop_front();
         }
     }
@@ -380,13 +386,13 @@ fn 届いたか分からない依頼は_人がもう一度送るまで始めず_
     app.core.agents[1].inbox.push_back(typed("次"));
     assert_eq!(next(&mut app).unwrap().text, "次");
     app.steer_news(1, News::Arrived);
-    let row = app.queue_for_phone(1)["queue"]["rows"][0].clone();
+    let row = app.core.queue_for_phone(1)["queue"]["rows"][0].clone();
     assert_eq!(
         (&row["text"], &row["unsure"]),
         (&"追加".into(), &true.into())
     );
-    assert_eq!(app.queue_head(1).note, None);
-    assert!(!app.next_waits(1));
+    assert_eq!(app.core.queue_head(1).note, None);
+    assert!(!app.core.next_waits(1));
     // 作業が終わっても、手が空いても始まらない。
     app.core.agents[1].tx.send(UiEvent::Finished).unwrap();
     app.handle_events(1.0);
@@ -562,7 +568,7 @@ fn 画像とファイルを添えた依頼は_文と一緒に渡し_届いたら
     app.core.agents[1].inbox.push_back(delivery);
     let before = noise(&app);
     let step = app.core.l.t("queue_note_step");
-    assert_eq!(app.queue_head(1).note, Some(step));
+    assert_eq!(app.core.queue_head(1).note, Some(step));
     let order = next(&mut app).expect("画像つきの依頼が渡されていない");
     assert_eq!(order.images.len(), 1);
     assert_eq!(order.images[0].name, "shot.png");
@@ -613,7 +619,7 @@ fn 画像を読み込めない依頼は_文だけを渡さず_作業の後に回
         assert_eq!(app.core.agents[1].inbox[0], delivery);
     }
     assert_eq!(
-        app.queue_head(1).note,
+        app.core.queue_head(1).note,
         Some(app.core.l.t("queue_note_busy"))
     );
 }
@@ -633,7 +639,7 @@ fn 画像を渡せないと分かった接続では_画像つきの依頼だけ�
     app.core.agents[1].inbox.push_back(delivery);
     assert!(next(&mut app).is_none());
     assert_eq!(
-        app.queue_head(1).note,
+        app.core.queue_head(1).note,
         Some(app.core.l.t("queue_note_busy"))
     );
     app.core.agents[1].inbox[0] = typed("文だけ");

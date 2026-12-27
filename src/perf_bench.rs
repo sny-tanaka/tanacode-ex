@@ -394,7 +394,7 @@ fn perf_bench_step() {
         app.select_agent(1);
         fill_turns(&mut app, 200, 60);
         if case == "phone" {
-            let link = app.remote_app.link();
+            let link = app.core.remote_app.link();
             link.clients
                 .fetch_add(2, std::sync::atomic::Ordering::Relaxed);
             let channel = PhonePlace::Channel(app.core.channels[0].id.clone()).key();
@@ -413,7 +413,7 @@ fn perf_bench_step() {
                     tx.send(UiEvent::Delta(text)).unwrap();
                 }
                 if case == "phone" {
-                    app.remote_published = f64::NEG_INFINITY;
+                    app.core.phone.published = f64::NEG_INFINITY;
                 }
                 let start = Instant::now();
                 app.advance(&ctx);
@@ -479,19 +479,20 @@ fn perf_bench_idle() {
         harness.state().core.agents.len(),
         harness.state().core.agents[waiting].name
     );
-    harness.state_mut().core.agents[waiting].pending_permission = Some(PendingPermission {
-        number: 1,
-        agent: "x".to_owned(),
-        description: None,
-        detail: PermissionDetail::Command {
-            command: "ls".to_owned(),
-            timeout_secs: 60,
-            background: false,
-        },
-        origin: None,
-        card: None,
-        skill_call: None,
-    });
+    harness.state_mut().core.agents[waiting].pending_permission =
+        Some(crate::core::PendingPermission {
+            number: 1,
+            agent: "x".to_owned(),
+            description: None,
+            detail: PermissionDetail::Command {
+                command: "ls".to_owned(),
+                timeout_secs: 60,
+                background: false,
+            },
+            origin: None,
+            card: None,
+            skill_call: None,
+        });
     for _ in 0..5 {
         harness.step();
     }
@@ -667,7 +668,7 @@ fn perf_bench_phone_lists() {
         }
         let build = |app: &mut TanacodeApp, round: usize| {
             // 数え直しは、一覧を先に作らなくても公開のたびにかかるので除く。
-            app.phone_unread();
+            app.core.phone_unread();
             let mut times = [0.0; 3];
             // 先に作る物を続けて作り、受信箱が読んだ投稿の覚えに助けられないようにする。
             let rest = LISTS
@@ -676,7 +677,7 @@ fn perf_bench_phone_lists() {
             for place in LISTS_AHEAD.into_iter().chain(rest) {
                 let at = LISTS.iter().position(|list| *list == place).unwrap();
                 let start = Instant::now();
-                app.make_phone_list(place, round as f64);
+                app.core.make_phone_list(place, round as f64);
                 times[at] = start.elapsed().as_secs_f64() * 1000.0;
             }
             times

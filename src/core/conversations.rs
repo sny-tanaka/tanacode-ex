@@ -1,7 +1,10 @@
 //! 会話の読み書き。保存と、読み込み、使わない会話をメモリから外す処理。
 
 use super::{Core, Failure, OpenConversations};
-use crate::store::{self, StoredAgent};
+use crate::{
+    compact,
+    store::{self, StoredAgent},
+};
 use std::time::Duration;
 
 impl Core {
@@ -242,6 +245,15 @@ impl Core {
             &agent.key,
             Some(&agent.work_origin()),
         );
+    }
+
+    /// エージェント（`index`）のコンテキストの量と大きさ。
+    pub(crate) fn context_usage_of(&self, index: usize) -> (usize, usize) {
+        let agent = &self.agents[index];
+        let tokens = agent
+            .context_tokens
+            .unwrap_or_else(|| compact::estimate_history(&agent.history));
+        (tokens, self.compact_config(index).window)
     }
 }
 

@@ -2,26 +2,13 @@
 
 use crate::{
     avatar::Textures,
+    face_image::STAMPS,
     stamp::{BUILTIN, KEYS, Look, Stamp},
     theme,
     tokens::TextRole,
 };
 use eframe::egui::{self, Align2, CornerRadius, FontId, Rect, Ui};
 use std::path::Path;
-
-/// 同梱のスタンプの画像（`BUILTIN` と同じ並び。作者が用意したもので、128px の透過 PNG）。
-const IMAGES: [&[u8]; BUILTIN.len()] = [
-    include_bytes!("../assets/stamps/lgtm.png"),
-    include_bytes!("../assets/stamps/no.png"),
-    include_bytes!("../assets/stamps/continue.png"),
-    include_bytes!("../assets/stamps/wait.png"),
-    include_bytes!("../assets/stamps/redo.png"),
-    include_bytes!("../assets/stamps/question.png"),
-    include_bytes!("../assets/stamps/shorter.png"),
-    include_bytes!("../assets/stamps/test.png"),
-    include_bytes!("../assets/stamps/make-pr.png"),
-    include_bytes!("../assets/stamps/seen.png"),
-];
 
 /// スタンプの見た目を `rect` に描きます。画像が読めないときは、名前の頭の字で代わりに描きます。
 pub(crate) fn paint(ui: &Ui, rect: Rect, stamp: &Stamp, textures: &Textures, dir: Option<&Path>) {
@@ -30,7 +17,7 @@ pub(crate) fn paint(ui: &Ui, rect: Rect, stamp: &Stamp, textures: &Textures, dir
         Look::Image(file) => textures.get(ui.ctx(), dir, file),
         Look::Builtin(index) => {
             let at = index % BUILTIN.len();
-            let (key, bytes) = (KEYS[at], IMAGES[at]);
+            let (key, bytes) = (KEYS[at], STAMPS[at]);
             textures.bundled(ui.ctx(), &format!("stamp-{key}"), bytes, rect.width())
         }
     };
@@ -71,18 +58,6 @@ fn initial_font(height: f32) -> FontId {
     FontId::proportional(role.size())
 }
 
-/// スマホの画面へ出すスタンプの大きさ（px）。
-const REMOTE_SIZE: u32 = 72;
-
-/// スマホの画面へ出す、小さくしたスタンプの data URL。画像が読めなければ `None`（スマホは名前の頭の字で出す）。
-pub(crate) fn data_url(stamp: &Stamp, dir: Option<&Path>) -> Option<String> {
-    let image = match &stamp.look {
-        Look::Image(file) => image::open(dir?.join(file)).ok()?,
-        Look::Builtin(index) => image::load_from_memory(IMAGES[index % BUILTIN.len()]).ok()?,
-    };
-    crate::avatar::small_png(&image, REMOTE_SIZE)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -102,7 +77,7 @@ mod tests {
 
     #[test]
     fn 同梱のスタンプの画像はどれも読め_128px_の透過画像() {
-        for (key, bytes) in KEYS.into_iter().zip(IMAGES) {
+        for (key, bytes) in KEYS.into_iter().zip(STAMPS) {
             let image = image::load_from_memory(bytes).unwrap().to_rgba8();
             assert_eq!(image.dimensions(), (128, 128), "{key}");
             assert_eq!(image.get_pixel(0, 0).0[3], 0, "{key}");

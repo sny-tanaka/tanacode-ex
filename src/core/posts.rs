@@ -3,6 +3,7 @@
 use super::{Core, SYNC_TICK, ViewedPlace};
 use crate::{
     channel::{self, Member, Post, PostQuote},
+    db::Db,
     runtime::PostsRead,
     store,
 };
@@ -61,6 +62,77 @@ pub(crate) struct AddedPost {
     pub files: Vec<PathBuf>,
     pub quote: Option<PostQuote>,
 }
+
+/// チャンネル直下の投稿の下に出す、スレッドのまとめ。
+#[derive(Default)]
+pub(crate) struct ThreadSummary {
+    pub count: usize,
+    /// 未読の人へのメンションの数。
+    pub mentions: usize,
+    /// 人が加わっているスレッドの、未読の返信の数（加わっていなければ 0）。
+    pub new_replies: usize,
+    /// 返信した人（最初に返信した順、重ならない）。
+    pub participants: Vec<Member>,
+    /// 最後の返信の時刻。
+    pub last_at: Option<u64>,
+    /// 人が付けた名前（`of` は入れない。画面が `thread_names` から足す）。
+    pub name: Option<String>,
+}
+
+impl ThreadSummary {
+    /// スレッド（根の ID が `root`）のまとめ。チャンネルが覚えた物（`Channel::counts`）から作るので、描くたびに
+    /// 投稿をなめません。返信が無ければ `None`。
+    pub(crate) fn of(counts: &channel::ChannelCounts, root: &str) -> Option<Self> {
+        let thread = counts.thread(root)?;
+        let unread = counts.thread_unread(root);
+        Some(Self {
+            count: thread.count,
+            mentions: unread.mentions,
+            new_replies: if counts.tally.participates(root) {
+                unread.posts
+            } else {
+                0
+            },
+            participants: thread.participants.clone(),
+            last_at: thread.last_at,
+            name: None,
+        })
+    }
+
+    /// 前の作り方（投稿を全部なめる）。覚えた物から作った `of` と突き合わせるテストで使います。新しい作り
+    /// （`ChannelCounts`・`UnreadTally`）は使わず、未読は `unread_posts`・`unread_mentions`・`participates` で決めます。
+    #[cfg(test)]
+    pub(crate) fn all(channel: &channel::Channel) -> std::collections::HashMap<&str, Self> {
+        let mut summaries = std::collections::HashMap::<&str, Self>::new();
+        for reply in &channel.posts {
+            let Some(root) = reply.parent.as_deref() else {
+                continue;
+            };
+            if reply.deleted() || reply.is_record() {
+                continue;
+            }
+            let summary = summaries.entry(root).or_default();
+            summary.count += 1;
+            summary.last_at = Some(reply.created_at);
+            if !summary.participants.contains(&reply.author) {
+                summary.participants.push(reply.author.clone());
+            }
+        }
+        for (root, summary) in &mut summaries {
+            let place = channel::ReadPlace::Thread(root);
+            summary.mentions = channel.unread_mentions(place);
+            summary.new_replies = if channel.participates(root) {
+                channel.unread_posts(place).len()
+            } else {
+                0
+            };
+        }
+        summaries
+    }
+}
+
+/// 投稿の下に出す作業の終わり方 1 つ（エージェントの名前・終わり方・「もう一度依頼」で始められなかった理由）。
+pub(crate) type WorkEndRow = (String, channel::WorkEnd, Option<String>);
 
 impl Core {
     /// 投稿をチャンネルに加え、画像を保存先に置きます。投稿の ID と、保存した画像の名前を返します。
@@ -470,6 +542,95 @@ impl Core {
         }
         if let Some(root) = thread {
             self.read_to_end(index, Some(root));
+        }
+    }
+
+    /// 投稿で始めた作業の、投稿からはわからない終わり方（エージェントの名前と、「もう一度依頼」で始められなかった理由と）。
+    pub(crate) fn work_ends(&self, post: &Post) -> Vec<WorkEndRow> {
+        post.quiet
+            .iter()
+            .map(|mark| {
+                let name = self.member_name(&Member::Agent(mark.agent.clone()));
+                let spot = (post.id.clone(), mark.agent.clone());
+                (name, mark.end, self.ask_refusals.get(&spot).cloned())
+            })
+            .collect()
+    }
+
+    /// 見えているスレッドの行に出す投稿（名前の無いスレッドの根と、最後の返信）のうち、読み込んだ範囲より前の物を、チャンネル
+    /// ごとにまとめて 1 度で読んで覚えます（覚えた物はもう読まない）。
+    pub(crate) fn prefetch_thread_rows(&self, rows: &[crate::thread_list::ThreadRow]) {
+        for channel in self
+            .channels
+            .iter()
+            .filter(|channel| channel.posts.first() > 0)
+        {
+            let counts = channel.counts();
+            let mut wanted: Vec<&str> = Vec::new();
+            for row in rows.iter().filter(|row| *row.channel == *channel.id) {
+                if self.thread_names.get(&row.root).is_none() {
+                    wanted.push(&row.root);
+                }
+                // 読み込んだ範囲の中の返信は ID を持たない（位置で手元から引ける）。
+                wanted.extend(
+                    counts
+                        .thread(&row.root)
+                        .and_then(|fold| fold.last.as_ref()?.id.as_deref()),
+                );
+            }
+            if !wanted.is_empty() {
+                channel.prefetch_far(wanted);
+            }
+        }
+    }
+
+    /// 投稿の検索の結果が、探したあとで消した投稿か（結果から外す。新しい投稿は追いかけない）。毎フレームの道なので
+    /// DB は読まない: 読み込んだ範囲の中の投稿は手元で、読み込んだ範囲より前の投稿は探したあとに消した物（`deleted_far`）で見る。
+    pub(crate) fn search_hit_deleted(&self, hit: &crate::db::Hit) -> bool {
+        self.deleted_far.contains(&hit.post.id)
+            || self
+                .channels
+                .iter()
+                .find(|channel| channel.id == hit.channel)
+                .and_then(|channel| channel.find(&hit.post.id))
+                .is_some_and(|post| post.deleted())
+    }
+
+    /// 語 `query` で、チャンネル `ids` の投稿を探し始めます（Mac の「検索」のタブと、スマホの検索で同じ）。
+    pub(crate) fn start_post_search(
+        &mut self,
+        search: &mut crate::post_search::PostSearch,
+        query: String,
+        ids: Vec<String>,
+        author: Option<Member>,
+    ) {
+        use crate::post_search::MAX_HITS;
+        let (generation, slot) = search.begin();
+        match self.db.as_ref().map(|db| (db.file_path(), db)) {
+            // ふつうは、データベースのファイルを読むだけのつながりで、裏の糸で探す。
+            Some((Some(path), _)) => {
+                std::thread::spawn(move || {
+                    let hits = Db::open_reader(&path)
+                        .and_then(|db| db.search(&query, &ids, author.as_ref(), MAX_HITS))
+                        .unwrap_or_default();
+                    *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                        Some((generation, hits));
+                    crate::wake::wake();
+                });
+            }
+            // ファイルの無いデータベース（メモリの上。テストと画面の写真）は、その場で探す。
+            Some((None, db)) => match db.search(&query, &ids, author.as_ref(), MAX_HITS) {
+                Ok(hits) => {
+                    search.finish(generation, Some(hits));
+                }
+                Err(error) => {
+                    search.finish(generation, Some(Vec::new()));
+                    self.fail("post_search_failed", error);
+                }
+            },
+            None => {
+                search.finish(generation, Some(Vec::new()));
+            }
         }
     }
 }

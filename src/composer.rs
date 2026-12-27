@@ -625,8 +625,7 @@ fn file_chip(ui: &mut Ui, l: &L10n, file: &Copying) -> bool {
         let percent = (file.share() * 100.0).floor() as u32;
         l.t("attach_copying").replace("{n}", &percent.to_string())
     } else {
-        info.map(|info| attach::info_line(l, &info))
-            .unwrap_or_default()
+        info.map(|info| info_line(l, &info)).unwrap_or_default()
     };
     let icon = info.map_or(Icon::File, |info| info.kind.icon());
     let (rect, response) = text_chip(ui, icon, &caption, |ui, width| {

@@ -3,7 +3,7 @@
 use crate::{
     ProviderKind,
     avatar_id::Avatar,
-    channel::{self, Member},
+    channel::{self, Channel, Member},
     compact, elicitation,
     judge::UserText,
     l10n::L10n,
@@ -1872,4 +1872,15 @@ impl Agent {
             bundle: self.origin_bundle.clone(),
         }
     }
+}
+
+/// エージェントのいまの依頼が、`channel` のスレッド `root` の投稿から始まったか。まとめた依頼では、まとめた投稿の
+/// どれかがそのスレッドにあれば真です。
+pub(crate) fn started_in_thread(agent: &Agent, channel: &Channel, root: &str) -> bool {
+    agent.origin_post.as_ref().is_some_and(|(id, post)| {
+        *id == channel.id
+            && std::iter::once(post)
+                .chain(&agent.origin_bundle)
+                .any(|post| channel.root_of(post).as_deref() == Some(root))
+    })
 }

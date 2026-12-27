@@ -79,7 +79,7 @@ pub(super) fn harness(app: TanacodeApp) -> Harness<'static, TanacodeApp> {
         .with_context_setup(theme::apply)
         .build_ui_state(
             |ui, app: &mut TanacodeApp| {
-                app.tick(ui.ctx(), ui.input(|input| input.time));
+                app.tick(ui.input(|input| input.time));
                 app.draw(ui);
                 app.toasts_area(ui.ctx());
             },
@@ -325,7 +325,7 @@ fn まとめた依頼の作業は_どのスレッドにも出し_ほかのスレ
         );
         // スマホのスレッドの「作業中」も同じ。
         let place = crate::remote_app::PhonePlace::of(&app.core.channels[0].id, Some(root));
-        let shown = app.phone_place(&place).unwrap();
+        let shown = app.core.phone_place(&place).unwrap();
         let head: serde_json::Value = serde_json::from_str(&shown.head).unwrap();
         assert_eq!(head["working"], serde_json::json!(["a"]));
     }
@@ -372,7 +372,7 @@ fn 次に始まる依頼が無ければ_停止のあとに続けて始めると�
         Some(second.clone()),
         1.0,
     );
-    assert_eq!(app.queue_note(1, &second), Some("queue_note_busy"));
+    assert_eq!(app.core.queue_note(1, &second), Some("queue_note_busy"));
     harness.run_steps(2);
     harness.get_by_label("@a を停止（続けて、順番待ちの次の依頼を開始します）");
 }
@@ -448,7 +448,7 @@ fn awaits(app: &mut TanacodeApp, [first, second]: &[String; 2]) -> [String; 3] {
             .find(|post| post.id == *id);
         post.unwrap().created_at = now - ago;
     }
-    app.core.agents[0].pending_permission = Some(PendingPermission {
+    app.core.agents[0].pending_permission = Some(crate::core::PendingPermission {
         number: 1,
         agent: "master".to_owned(),
         description: None,

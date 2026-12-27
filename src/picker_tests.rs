@@ -74,7 +74,7 @@ fn 選択中もスマホの一覧とエージェントの出来事と投稿が�
     app.select_agent(1);
     app.select_workspace();
     let result = app.picker.open_for_test();
-    let link = app.remote_app.link();
+    let link = app.core.remote_app.link();
     link.clients
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     link.viewing.update(1, |seen| {
@@ -87,7 +87,7 @@ fn 選択中もスマホの一覧とエージェントの出来事と投稿が�
         .unwrap();
     let (post, _) = app.publish(0, Member::User, "選択中の投稿".to_owned(), None, 0.0);
     app.core.agents[2].name = "renamed".to_owned();
-    app.remote_published = f64::NEG_INFINITY;
+    app.core.phone.published = f64::NEG_INFINITY;
     advance(&mut app);
     assert!(app.picker.active());
     let snapshot = (**link.snapshot.borrow()).clone();
@@ -274,13 +274,19 @@ fn アイコンとスタンプの画像は_開いているダイアログにだ�
     app.open_profile(member.clone());
     app.pick_field(Form::ProfileDialog);
     answer(&mut app, std::slice::from_ref(&source));
-    assert!(matches!(app.avatar_of(&member).0, Avatar::Image(_)));
-    assert!(!matches!(app.avatar_of(&Member::User).0, Avatar::Image(_)));
+    assert!(matches!(app.core.avatar_of(&member).0, Avatar::Image(_)));
+    assert!(!matches!(
+        app.core.avatar_of(&Member::User).0,
+        Avatar::Image(_)
+    ));
     app.open_profile(Member::User);
     app.pick_field(Form::ProfileDialog);
     app.profile = None;
     answer(&mut app, std::slice::from_ref(&source));
-    assert!(!matches!(app.avatar_of(&Member::User).0, Avatar::Image(_)));
+    assert!(!matches!(
+        app.core.avatar_of(&Member::User).0,
+        Avatar::Image(_)
+    ));
     // スタンプ。
     app.stamp_window = Some(StampDraft::default());
     app.pick_field(Form::Stamp);

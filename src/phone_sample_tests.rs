@@ -381,7 +381,7 @@ fn posts(
 impl Sample {
     /// スマホを、場所ごとに 1 台ずつつなぐ。
     fn open(&self, places: &[String]) {
-        let link = self.app.remote_app.link();
+        let link = self.app.core.remote_app.link();
         for (at, place) in places.iter().enumerate() {
             link.clients
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -409,7 +409,7 @@ impl Sample {
     }
 
     fn published(&self) -> Snapshot {
-        (**self.app.remote_app.link().snapshot.borrow()).clone()
+        (**self.app.core.remote_app.link().snapshot.borrow()).clone()
     }
 
     /// 見本 `name` と比べる。
@@ -557,7 +557,7 @@ fn 公開する内容は_スマホが何も開いていなければ一覧だけ�
     let mut sample = sample();
     sample.app.handle_events(1000.0);
     assert_eq!(sample.published(), Snapshot::default());
-    let link = sample.app.remote_app.link();
+    let link = sample.app.core.remote_app.link();
     link.clients
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     sample.app.handle_events(1010.0);
@@ -651,7 +651,7 @@ fn 公開する内容は_共有の状態が変わった後も見本と同じ() {
         label: String::new(),
         text: "This sample reply is written in English.".to_owned(),
     });
-    let link = app.remote_app.link();
+    let link = app.core.remote_app.link();
     link.clients
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     link.viewing
@@ -708,6 +708,7 @@ fn 公開する内容は_共有の状態が変わった後も見本と同じ() {
         .push((made.clone(), "agent-imported".to_owned()));
     sample
         .app
+        .core
         .remote_app
         .link()
         .viewing

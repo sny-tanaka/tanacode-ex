@@ -1,6 +1,5 @@
-//! 順番待ちの依頼の見出しと、スマホからの操作（取り消し・「始める」・「続ける」の帯の答え・中断）。
+//! 順番待ちの依頼への、スマホからの操作（取り消し・「始める」・「続ける」の帯の答え・中断）。
 //!
-//! - 見出し（[`QueueHead`]）は、Mac の入力欄の上の一覧とスマホの会話の下の一覧で同じ物を使います。
 //! - スマホからの操作は、返事を待つ頼み（`remote_app::QueueRequest`）です。どれも、押したときに見えていた物の ID（依頼・
 //!   止めている先頭の依頼・作業）を付けて届き、今の物と違えば何もしません（二度押しや、並びが変わったあとに届いた物が、
 //!   別の依頼や次の作業に効かない）。
@@ -15,51 +14,6 @@ use crate::remote_app::QueueAction;
 use serde_json::{Value, json};
 
 impl TanacodeApp {
-    /// スマホの会話に出す、順番待ちまわりの欄（`head` に足す物）。
-    pub(super) fn queue_for_phone(&self, index: usize) -> Value {
-        let agent = &self.core.agents[index];
-        let rows: Vec<Value> = agent
-            .queue_rows()
-            .filter_map(|(delivery, unsure)| {
-                let typed = delivery.typed()?;
-                let quote = entry_quote::of_delivery(delivery)
-                    .map(|quote| self.core.entry_quote_view(index, &quote));
-                let label = |view: &QuoteView| view.boxed_label(&self.core.l);
-                Some(json!({
-                    // 付いている引用の、読み上げの 1 行（無ければ null）と、一部だけの引用なら「一部」。
-                    "quote": quote.as_ref().map(|view| truncate_chars(&label(view), 200)),
-                    "quote_tag": quote.as_ref().and_then(|view| view.tag.as_ref()),
-                    "id": typed.id,
-                    "text": truncate_chars(first_line(&self.core.queued_text(delivery)), 200),
-                    "attached": !delivery.images.is_empty(),
-                    "leaving": typed.leaving.is_some(),
-                    // 接続に渡したので、もう取り消せない。
-                    "handing": agent.hands_over(&typed.id),
-                    // 届いたか分からない。もう一度送るか取り消すかを人が選ぶ。
-                    "unsure": unsure,
-                }))
-            })
-            .collect();
-        let queue = (!rows.is_empty()).then(|| {
-            let head = self.core.queue_head(index);
-            json!({
-                "title": head.title,
-                "note": head.note,
-                "start": head.start,
-                "rows": rows,
-            })
-        });
-        json!({
-            // 今の作業の印（中断が、押したときに見えていた作業だけに効くように）。
-            "run": agent.busy.then_some(&agent.run_id),
-            "stopping": agent.stopping(),
-            "next_waits": agent.busy && self.core.next_waits(index),
-            "offer": agent.resume_offer && !agent.busy,
-            "queue": queue,
-            "queue_seq": agent.queue_seq,
-        })
-    }
-
     /// スマホからの、順番待ちの操作（と、会話の行の引用・全文のコピー。`entry_quote`）に応えます。
     pub(super) fn answer_queue_request(&mut self, index: usize, action: &QueueAction) -> Value {
         // 待っている依頼を始める・止まった受け箱を動かすのは、次のフレームの `handle_events`。

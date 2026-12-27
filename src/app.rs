@@ -3,20 +3,22 @@
 //!
 //! 画面は Runtime の出来事（`UiEvent`）を受けて描くだけで、会話の進行やツールの実行は持ちません。
 
+use crate::core::tasks::TASK_TICK;
 use crate::core::tasks::flow_state;
 use crate::core::{
     Agent, ArchiveCause, ArchivedAgent, BODY_PREVIEW_CHARS, CardPost, CardReply, ChatItem, Command,
     Core, Effect, Failure, Followers, Invited, KeptPosts, MAX_TITLE_CHARS, MasterSwapBlock,
-    NewPost, NoticeTarget, OpenConversations, PendingElicitation, PendingPermission,
-    PendingQuestion, PostChangeError, PostImages, QueueEnd, QuitAnswer, RestoreRefusal, SYNC_TICK,
-    ScheduleChange, SecretCard, Shown, Stored, ToolRow, ToolState, TurnKind, ViewedPlace,
-    WaitingSkill, WantError, Widening, WorkflowView, aside_title, background_news_text,
-    body_preview, elicitation_id, entry, find_persona, first_line, head_hidden, is_aside_like,
-    local_parts, master_note_text, one_line, os_locales, permission_plain, permission_title_key,
-    post_clock, remote_card_id, sent_files_notice, settings_workspace, short_tokens, this_run,
-    work_end_words,
+    NewPost, NoticeTarget, OpenConversations, PendingElicitation, PostChangeError, PostImages,
+    QueueEnd, QuitAnswer, RestoreRefusal, SYNC_TICK, ScheduleChange, SecretCard, Shown, Stored,
+    ToolRow, ToolState, TurnKind, ViewedPlace, WaitingSkill, WantError, Widening, WorkflowView,
+    aside_title, background_news_text, body_preview, elicitation_id, entry, find_persona,
+    first_line, head_hidden, local_parts, master_note_text, one_line, os_locales,
+    permission_title_key, post_clock, settings_workspace, short_tokens, work_end_words,
 };
-use crate::core::{QuoteView, WorkEndRow, info_line, shown_in, started_in_thread, wait_icon};
+use crate::core::{
+    PhonePermission, QuoteView, ThreadSummary, WorkEndRow, card_id, info_line,
+    remote_permission_id, remote_question_id, shown_in, started_in_thread, wait_icon,
+};
 // テストが、コアの処理を直接確かめるのに使う。
 use crate::judge::{InsertedText, Task, TextPart, UserText};
 use crate::jump_latest::JumpToLatest;
@@ -652,9 +654,6 @@ enum TaskButton {
     Stop,
 }
 
-/// タスクが動いている間、経過時間と出力を描き直す間隔。
-const TASK_TICK: std::time::Duration = std::time::Duration::from_secs(1);
-
 /// エクスプローラーの読んだ・直した印（ファイルごと）。
 type ExplorerMarks = HashMap<PathBuf, crate::context_view::Knowledge>;
 /// 印を作ったときの鍵（エージェントの鍵・履歴の版・フォルダ）。
@@ -665,13 +664,6 @@ fn until_next_day(now: u64) -> Option<std::time::Duration> {
     let next = crate::scheduled::local_day_at(now, 1, 0);
     (next > now).then(|| std::time::Duration::from_secs(next - now))
 }
-
-/// スマホの画面へ一覧と会話を送り直す、いちばん短い間（秒）。届いた出来事のたびに作り直さないための間引き。
-const REMOTE_PUBLISH_GAP: f64 = 0.3;
-
-/// スマホの画面へ、開いている会話を差分でなく全部送り直させる間（秒。ずれの備え）。何もしていないときの画面の見直し
-/// （`SYNC_TICK`）で起きたフレームでも越えるよう、少し短くする（見直しのフレームが少し早く来ても、その回で送る）。
-const REMOTE_RESYNC_EVERY: f64 = SYNC_TICK.as_secs_f64() - 10.0;
 
 /// ⌘1・⌘3・⌘4 でフォーカスを移す先の欄（⌘2 の入力欄は `focus_input_id` の印で移します）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1147,8 +1139,6 @@ pub(crate) struct TanacodeApp {
     welcome_height: f32,
     /// 設定の「プロフィール」で書きかけの自分の名前。
     settings_profile: Option<String>,
-    /// スマホへ出す自分のアイコンの、小さくした画像（アイコンの ID と data URL）。アイコンが変わるまで使い回す。
-    remote_user_icon: std::cell::RefCell<Option<(String, Arc<str>)>>,
     /// スマホの接続中とエージェントの作業中に、App Nap を防ぐ。
     awake: crate::app_nap::Awake,
     /// 受信箱の見せ方（「未読だけ」か「すべて」。保存しない）。
@@ -1226,21 +1216,11 @@ pub(crate) struct TanacodeApp {
     remote_server: Option<crate::remote_server::RemoteServer>,
     /// 遠隔操作の設定の欄（保存するまでの入力）と、確認の数字の入力。
     remote_form: RemoteForm,
-    /// スマホの画面との受け渡し（一覧と会話を出し、頼みを受ける）と、最後に出した時刻。
-    remote_app: crate::remote_app::AppSide,
-    /// スマホに出すチャンネルと一覧の覚え。
-    phone: phone_channels::PhoneChannels,
     /// スマホで開いている会話の、やることとタスク・入力の候補の材料。
     phone_talk: phone_talk::PhoneTalk,
     phone_tools: phone_tools::PhoneTools,
     /// スマホの Markdown のプレビューに出す図。
     phone_diagrams: crate::diagram::Diagrams,
-    remote_published: f64,
-    /// 前に写しを作ったときに、スマホが開いていた会話（変わったら、間引きを待たずにすぐ作る）。
-    remote_opened: std::collections::HashSet<String>,
-    /// スマホへのずれの備えの番号（`Snapshot::resync`）と、最後に進めた時刻（`REMOTE_RESYNC_EVERY` ごとに進める）。
-    remote_resync: u64,
-    remote_resynced_at: f64,
     /// スマホからの依頼の印と、その結果（新しい物が後ろ。`PHONE_SENDS_KEPT` まで）。
     phone_sends: VecDeque<(String, crate::remote_app::SendOutcome)>,
     /// 続けてのクリックを受け止める場所と、いつまでか（画面の時刻。`shield_click`）。
@@ -1784,7 +1764,6 @@ impl TanacodeApp {
             profile_step,
             welcome_height: 0.0,
             settings_profile: None,
-            remote_user_icon: Default::default(),
             awake: Default::default(),
             inbox_filter: crate::inbox::Filter::default(),
             scroll_to_post: None,
@@ -1825,21 +1804,9 @@ impl TanacodeApp {
             remote_auth,
             remote_server: None,
             remote_form: RemoteForm::default(),
-            remote_app: {
-                let side = crate::remote_app::AppSide::new(terminals.clone(), browsers.clone());
-                if let Some(dir) = data_dir.as_deref() {
-                    side.stall().save_to(crate::stall::path_in(dir));
-                }
-                side
-            },
-            phone: phone_channels::PhoneChannels::default(),
             phone_talk: phone_talk::PhoneTalk::default(),
             phone_tools: phone_tools::PhoneTools::default(),
             phone_diagrams: crate::diagram::Diagrams::default(),
-            remote_published: f64::NEG_INFINITY,
-            remote_opened: std::collections::HashSet::new(),
-            remote_resync: 0,
-            remote_resynced_at: f64::NEG_INFINITY,
             phone_sends: VecDeque::new(),
             click_shield: None,
             shield_focus: None,
@@ -2467,7 +2434,7 @@ impl TanacodeApp {
     /// 画面が使っている会話（メモリから外さない）。
     fn open_conversations(&self) -> OpenConversations {
         let key = |index: usize| Some(self.core.agents.get(index)?.key.clone());
-        let mut used = self.remote_app.opened_agents();
+        let mut used = self.core.remote_app.opened_agents();
         used.extend(self.exporting.as_ref().and_then(|dialog| key(dialog.agent)));
         let center = match self.view() {
             View::Agent(index) => key(index),
@@ -2672,6 +2639,11 @@ impl TanacodeApp {
                     }
                 }
                 Effect::McpConnected { agent, wait } => self.mcp_connected(&agent, wait),
+                Effect::WidenFailed { channel, reason } => {
+                    if let Some(index) = self.core.channel_index(&channel) {
+                        self.widen_failed(index, reason);
+                    }
+                }
                 Effect::AgentSelected(key) => {
                     if let Some(index) = self.core.agent_index(&key) {
                         self.select_agent(index);
@@ -4445,7 +4417,7 @@ impl TanacodeApp {
             .core
             .widened
             .iter()
-            .filter(|id| self.phone_reads(id))
+            .filter(|id| self.core.phone_reads(id))
             .cloned()
             .collect();
         let shown = self.shown_channel_id();
@@ -4644,7 +4616,7 @@ impl TanacodeApp {
         read: Result<crate::post_window::Widened, crate::post_window::ReadError>,
     ) {
         let shown = self.shown_channel_id();
-        let phone = self.phone_reads(&job.channel);
+        let phone = self.core.phone_reads(&job.channel);
         let widening = self.core.window_widened(job, read, shown.as_deref(), phone);
         let Some(index) = self.core.channel_index(&job.channel) else {
             return;
@@ -14046,7 +14018,7 @@ impl TanacodeApp {
             .core
             .browsers
             .watched_target()
-            .is_some_and(|target| self.remote_app.mirroring(&target))
+            .is_some_and(|target| self.core.remote_app.mirroring(&target))
         {
             let text = self.core.l.t("browser_mirroring");
             status_ui::Banner::new(status_ui::BannerMark::Guide(Icon::Globe), &text).show(ui, &[]);
@@ -15991,7 +15963,7 @@ impl TanacodeApp {
             self.remote_auth.clone(),
             rp,
             self.core.settings.remote_port,
-            self.remote_app.link(),
+            self.core.remote_app.link(),
             |key| l.t(key),
             Some(self.ctx.clone()),
         );
@@ -15999,7 +15971,7 @@ impl TanacodeApp {
         self.core.push_sender = Some(crate::remote_push::spawn_sender(
             self.core.rt.handle(),
             self.remote_auth.clone(),
-            self.remote_app.link().viewing,
+            self.core.remote_app.link().viewing,
         ));
     }
 
@@ -16023,80 +15995,21 @@ impl TanacodeApp {
         }
     }
 
-    /// スマホの画面からの頼みを受け、つながっている間は一覧と会話を出します。
+    /// スマホの画面からの頼みを受け、つながっている間は一覧と会話を出します（`Core::publish_to_phone`）。
     fn sync_remote_app(&mut self, now: f64) {
         self.pump_phone_diagrams(now);
-        for (sent, command) in self.remote_app.take_timed_commands() {
+        for (sent, command) in self.core.remote_app.take_timed_commands() {
             self.apply_remote_command(command, now);
-            self.remote_app
+            self.core
+                .remote_app
                 .stall()
                 .record(crate::stall::Wait::Command, sent.elapsed());
-            self.remote_published = f64::NEG_INFINITY;
+            self.core.phone.published = f64::NEG_INFINITY;
         }
         // スマホの画面で答えた質問と確認も、すぐ届ける。
         self.deliver_answers(now);
-        if !self.remote_app.watched() {
-            if self.forget_phone_lists() {
-                self.remote_app.forget_lists();
-                self.remote_published = f64::NEG_INFINITY;
-            }
-            return;
-        }
-        // アーカイブしたチャンネルの数は、数えていなければここで数えておく（`remote_snapshot` が一覧に入れる）。
-        self.core.archived_channel_count();
-        self.refresh_phone_schedules();
-        // スマホが開いた会話は、外していたら読み、すぐ出す（読むまでは、その会話を出さずに待たせる。`Snapshot::pending`）。
-        // スマホが会話を開くと待ち受けが画面を起こすので、定期の描き直しを待たない。読めなかった会話は読み直さず、
-        // スマホには読めなかったことを出す（`remote_snapshot`）。
-        let opened = self.remote_app.opened_agents();
-        for key in &opened {
-            if let Some(index) = self.core.agent_index(key)
-                && self.core.agents[index].held == store::Held::Header
-                && !self.core.failed_reads.contains_key(key)
-            {
-                self.read_conversation(index);
-                self.remote_published = f64::NEG_INFINITY;
-            }
-        }
-        // 開いた会話が変わった（読んである会話を開いた・閉じた）ときも、間引きを待たずにすぐ作る（直前に送っていても、
-        // 開いた会話を最大 `REMOTE_PUBLISH_GAP` 待たせない）
-        if opened != self.remote_opened {
-            self.remote_opened = opened;
-            self.remote_published = f64::NEG_INFINITY;
-        }
-        // 届いた出来事で描き直すたびに作り直さないよう、間をあける。見回りの描き直しは頼まない（一覧と会話は、
-        // 変わったときに描き直したフレームで作る。スマホがつないだとき・頼みが届いたときは待ち受けの側が画面を起こす）。
-        let since = now - self.remote_published;
-        if since < REMOTE_PUBLISH_GAP {
-            // 間引いた分は、間が空いたときに送る（窓が裏で次の出来事が来なくても、1 秒待たせない）。
-            self.ctx
-                .request_repaint_after(std::time::Duration::from_secs_f64(
-                    REMOTE_PUBLISH_GAP - since,
-                ));
-            return;
-        }
-        self.remote_published = now;
-        // ずれの備え: 数分に 1 回、待ち受けに開いている会話を全部送り直させる（差分を当て損ねていても残さない）。
-        // 時計は見回らない。何もしていなくても画面は `SYNC_TICK` ごとに見直すので、そのフレームで進む
-        if now - self.remote_resynced_at >= REMOTE_RESYNC_EVERY {
-            self.remote_resync += 1;
-            self.remote_resynced_at = now;
-        }
-        let started = std::time::Instant::now();
-        self.refresh_schedule_cache();
-        self.prepare_phone_places(now);
-        self.prepare_phone_talk(now);
-        for key in &self.remote_opened {
-            let depth = self.remote_app.depth(key);
-            if let Some(agent) = self.core.agents.iter_mut().find(|agent| agent.key == *key) {
-                agent.offer_rows(depth);
-            }
-        }
-        let snapshot = self.remote_snapshot();
-        self.remote_app
-            .stall()
-            .record(crate::stall::Wait::Snapshot, started.elapsed());
-        self.remote_app.publish(snapshot);
+        let selected = self.current();
+        self.on_core(|core| core.publish_to_phone(now, selected));
     }
 
     /// スマホからの依頼を送り、どうなったかを返事します。印（`PhoneRequest::token`）を覚えておき、同じ印の依頼がもう一度
@@ -16213,7 +16126,7 @@ impl TanacodeApp {
                 // エクスプローラーとエディタが見ているのが、変えたエージェントの（チャンネルとスレッドで開いたファイルなら、
                 // チャンネルの）作業フォルダのときだけ伝える（ほかの作業フォルダなら、切り替えたときに読み直される）。
                 let folder = match crate::remote_app::PhonePlace::parse(&agent) {
-                    Some(place) => self.phone_workspace(&place).map(|found| found.root),
+                    Some(place) => self.core.phone_workspace(&place).map(|found| found.root),
                     None => match find(&self.core.agents, &agent) {
                         Some(index) => self.core.agents[index].workspace.clone(),
                         None => return,
@@ -16243,410 +16156,6 @@ impl TanacodeApp {
                 self.editor.reload();
             }
         }
-    }
-
-    /// スマホへ出す自分のアイコン（小さくした画像の data URL。作れなければ空）。
-    fn remote_user_icon(&self) -> Arc<str> {
-        let (avatar, fallback) = self.core.avatar_of(&Member::User);
-        let id = avatar.id();
-        let mut kept = self.remote_user_icon.borrow_mut();
-        if let Some((kept_id, url)) = kept.as_ref()
-            && *kept_id == id
-        {
-            return url.clone();
-        }
-        let url: Arc<str> =
-            crate::face_image::avatar_url(&avatar, fallback, self.core.avatars_dir.as_deref())
-                .unwrap_or_default()
-                .into();
-        *kept = Some((id, url.clone()));
-        url
-    }
-
-    /// スマホの画面へ出す一覧と会話。
-    fn remote_snapshot(&self) -> crate::remote_app::Snapshot {
-        use crate::remote_app as ra;
-        use serde_json::{Value, json};
-        let row = |agent: &Agent| {
-            json!({
-                "key": agent.key,
-                "name": agent.name,
-                "title": agent.title.clone().unwrap_or_default(),
-                "busy": agent.busy,
-                "waiting": agent.pending_permission.is_some() || agent.waits_for_answer(),
-                "unread": agent.unread,
-            })
-        };
-        let live: Vec<&Agent> = self
-            .core
-            .agents
-            .iter()
-            .filter(|agent| !agent.archived)
-            .collect();
-        let mut groups: Vec<Value> = self
-            .core
-            .channels
-            .iter()
-            .filter(|channel| !channel.archived)
-            .map(|channel| {
-                let unread = channel.counts().summary();
-                json!({
-                    "id": channel.id,
-                    "key": ra::PhonePlace::Channel(channel.id.clone()).key(),
-                    "name": channel.name,
-                    "mentions": unread.mentions,
-                    "unread": unread.mentions > 0 || unread.new_posts,
-                    "master": channel.master,
-                    "archived": self.core.archived_agent_count(&channel.id),
-                    "hears_all": channel.master_hears_all,
-                    "agents": live
-                        .iter()
-                        .filter(|agent| agent.channel == channel.id)
-                        .map(|agent| row(agent))
-                        .collect::<Vec<_>>(),
-                })
-            })
-            .collect();
-        let others: Vec<Value> = live
-            .iter()
-            .filter(|agent| {
-                !self
-                    .core
-                    .channels
-                    .iter()
-                    .any(|channel| !channel.archived && channel.id == agent.channel)
-            })
-            .map(|agent| row(agent))
-            .collect();
-        if !others.is_empty() {
-            groups.push(json!({ "id": "", "name": "", "agents": others }));
-        }
-        let list = json!({
-            "me": { "name": self.core.user_name(), "status": self.core.presence.status().id() },
-            "unread": self.phone_unread(),
-            "channels": groups,
-            "archived": self.core.archived_channel_count.unwrap_or_default(),
-        })
-        .to_string();
-        let mut tools = HashMap::new();
-        // 会話は、スマホが開いている物だけ作る（スマホが見るのはそれだけ）。裏に回った画面が開いている物も作る（待ち受けは
-        // 裏の画面には送らないが、前に出たときに Mac の次のフレームを待たずに全部を送り、開いたツールの中身も引けるように）。
-        // メモリに読んである物だけ作り（外した会話は、スマホが開いたときに読む。`sync_remote_app`）、読めなかった会話は、
-        // 待たせずに読めなかったことを出す。作らない会話は `pending` に入れ、待ち受けは無い会話として出さずに待つ。
-        let opened = self.remote_app.opened_agents();
-        let mut conversations = HashMap::new();
-        let mut pending = std::collections::HashSet::new();
-        for agent in &live {
-            let failed = self.core.failed_reads.get(&agent.key);
-            let conversation = match (opened.contains(&agent.key), agent.held, failed) {
-                (true, store::Held::Full, _) => {
-                    let mut shown = HashMap::new();
-                    let conversation = self.remote_conversation(agent, &mut shown);
-                    if !shown.is_empty() {
-                        tools.insert(agent.key.clone(), shown);
-                    }
-                    conversation
-                }
-                (true, store::Held::Header, Some(reason)) => crate::remote_app::Conversation::new(
-                    &json!({
-                        "key": agent.key,
-                        "name": agent.name,
-                        "title": agent.title.clone().unwrap_or_default(),
-                        "load_failed": true,
-                        "reason": reason,
-                    }),
-                    0,
-                    &[],
-                ),
-                _ => {
-                    pending.insert(agent.key.clone());
-                    continue;
-                }
-            };
-            conversations.insert(agent.key.clone(), std::sync::Arc::new(conversation));
-        }
-        // チャンネルなどの場所も、スマホが開いている物だけ作る。無い場所は、見たこと（`places`）だけを残す。
-        let mut places = std::collections::HashSet::new();
-        let mut place_workspaces = Vec::new();
-        let mut list_depths = HashMap::new();
-        for (key, list, depth) in self.phone_lists() {
-            conversations.insert(key.clone(), list);
-            places.insert(key.clone());
-            list_depths.insert(key, depth);
-        }
-        for place in self.remote_app.opened_places() {
-            if ra::LISTS.contains(&place) || self.phone_preparing(&place) {
-                continue;
-            }
-            let key = place.key();
-            if let Some(conversation) = self.phone_place(&place) {
-                conversations.insert(key.clone(), std::sync::Arc::new(conversation));
-            }
-            if let Some(workspace) = self.phone_workspace(&place) {
-                place_workspaces.push((key.clone(), workspace));
-            }
-            places.insert(key);
-        }
-        let workspaces = live
-            .iter()
-            .filter_map(|agent| {
-                let workspace = crate::remote_contents::Workspace {
-                    root: agent.workspace.clone()?,
-                    added: agent.added_folders.clone(),
-                };
-                Some((agent.key.clone(), workspace))
-            })
-            .chain(place_workspaces)
-            .collect();
-        // 作業台を出す相手（スマホで開いている鍵と、チャンネル・エージェントの位置）。エージェントのほかに、スマホが開いている
-        // チャンネルとスレッドも、Mac でそのチャンネルを出しているときと同じ物を引けるようにする。
-        let desks: Vec<(String, Option<usize>, usize)> = self
-            .core
-            .agents
-            .iter()
-            .enumerate()
-            .filter(|(_, agent)| !agent.archived)
-            .map(|(index, agent)| {
-                let channel = self
-                    .core
-                    .channels
-                    .iter()
-                    .position(|channel| channel.id == agent.channel);
-                (agent.key.clone(), channel, index)
-            })
-            .chain(self.remote_app.opened_places().iter().filter_map(|place| {
-                let channel = self.phone_channel(place.posts()?.0)?;
-                Some((place.key(), Some(channel), self.current()))
-            }))
-            .collect();
-        // ターミナルの持ち主と開ける場所は、Mac のターミナルのタブと同じ作り（エージェントのチャンネルのもの）
-        let terminals = desks
-            .iter()
-            .map(|(key, channel, agent)| {
-                let (owner, places, _) = self.core.terminal_places_for(*channel, *agent);
-                (
-                    key.clone(),
-                    crate::remote_terminal::TerminalPlaces { owner, places },
-                )
-            })
-            .collect();
-        // ブラウザのタブの持ち主は、Mac のブラウザのタブと同じ作り（エージェントのチャンネルのメンバーと人）
-        let browsers = desks
-            .iter()
-            .map(|(key, channel, agent)| {
-                let owners = self
-                    .core
-                    .browser_owners_for(*channel, *agent)
-                    .into_iter()
-                    .map(|(key, member)| crate::remote_browser::Owner {
-                        label: self.core.member_name(&member),
-                        key,
-                    })
-                    .collect();
-                (key.clone(), owners)
-            })
-            .collect();
-        ra::Snapshot {
-            user_icon: self.remote_user_icon(),
-            faces: self.phone_faces(&self.phone_authors()),
-            places,
-            list_depths,
-            list: std::sync::Arc::from(list),
-            conversations,
-            resync: self.remote_resync,
-            pending,
-            workspaces,
-            terminals,
-            browsers,
-            tools,
-            attached_files: self.core.post_images_dir.clone(),
-        }
-    }
-
-    /// スマホへ出す会話。出したツールの行の中身（入力・差分・出力）を `tools` に入れる（スマホが開いたときに引く）。
-    fn remote_conversation(
-        &self,
-        agent: &Agent,
-        tools: &mut HashMap<String, crate::remote_app::ToolShown>,
-    ) -> crate::remote_app::Conversation {
-        use crate::remote_app as ra;
-        use serde_json::json;
-        let l = &self.core.l;
-        // 出す行の数（スマホで上へ送ると増える）。
-        let depth = self.remote_app.depth(&agent.key);
-        let people = self
-            .core
-            .agent_index(&agent.key)
-            .map(|index| self.core.people(index));
-        let now = store::now_secs();
-        // 引用できる行の名前と、引用した行の中身（箱に出す）を足す。
-        let marked = |at: usize, item: &ChatItem, mut value: serde_json::Value| {
-            if let Some(mark) = agent.item_marks.get(&at) {
-                let text = entry_quote::quotable(item);
-                let row = text.and_then(|_| entry_quote::row_name(mark));
-                let quote = mark.quote.as_ref().zip(people.as_ref());
-                let quote = quote.map(|(id, people)| {
-                    let quote = (id.as_str(), mark.part);
-                    let view = agent.rows().quote_view(l, people, quote, now);
-                    entry_quote::for_phone(l, quote, &view)
-                });
-                ra::mark_item(&mut value, row, text.unwrap_or_default(), quote);
-            }
-            value
-        };
-        // `at` は会話の中の位置（ツールの行の、重ならない印に使う）。
-        let mut convert = |at: usize, item: &ChatItem| match item {
-            // 添えたファイルは、すぐ後ろの行のカードで出す（Mac と同じく、文に名前の一言は足さない）。
-            ChatItem::User(text) => marked(at, item, ra::user_item(text)),
-            ChatItem::Assistant { label, text } => {
-                marked(at, item, ra::assistant_item(label, text))
-            }
-            ChatItem::Notice { text, kind } => ra::notice_item(text, kind.is_error()),
-            ChatItem::Mention { header, text, .. } => ra::mention_item(header, text),
-            ChatItem::Tools(rows) => {
-                let rows: Vec<ra::ToolLine> = rows
-                    .iter()
-                    .map(|row| ra::ToolLine {
-                        id: &row.id,
-                        name: &row.name,
-                        summary: &row.summary,
-                        state: match row.state {
-                            ToolState::Running => ra::ToolLineState::Running,
-                            ToolState::Done => ra::ToolLineState::Done,
-                            ToolState::Failed => ra::ToolLineState::Failed,
-                        },
-                        file: row.file.as_deref(),
-                        patch: row.patch.as_ref(),
-                        arguments: &row.arguments,
-                        output: &row.output,
-                    })
-                    .collect();
-                ra::tools_item(&rows, at, tools)
-            }
-            // 断ったときは、見出しとファイルの名前とわけを、危ない色の 1 行の知らせで出す。
-            ChatItem::SentFiles(sent) if sent.refusal.is_some() => {
-                ra::notice_item(&sent_files_notice(l, &agent.name, sent), true)
-            }
-            // 届いたファイルは、押すと開けるカードで出す（会話を出すたびにディスクを見ないよう、名前だけ）。
-            ChatItem::SentFiles(sent) => {
-                let files: Vec<ra::FileShown> = sent
-                    .paths
-                    .iter()
-                    .map(|path| ra::FileShown {
-                        path: path.display().to_string(),
-                        name: crate::post_file::file_name(path),
-                        note: String::new(),
-                        video: crate::remote_media::named_like_video(path),
-                    })
-                    .collect();
-                ra::files_item(
-                    &l.t("sent_files_title").replace("{name}", &agent.name),
-                    sent.caption.as_deref().unwrap_or_default(),
-                    &files,
-                )
-            }
-            ChatItem::AttachedFiles(names) => {
-                ra::files_item("", "", &self.core.files_for_phone(names))
-            }
-            // 補足は下でまとめるので、ここには来ない。
-            ChatItem::Thinking(text) => ra::thinking_item(text),
-            ChatItem::Aside(_) => serde_json::Value::Null,
-        };
-        // 考えは畳んで出す。続いた補足の行は 1 行にまとめて、件数の枠を食わないようにする。
-        // 新しい方から `depth` 件だけ作る（`run` は続いた補足の行で、新しい順）。
-        let summary = |run: &[&crate::aside::Aside]| {
-            let title = aside_title(l, run[0]);
-            let text = if run.len() == 1 {
-                title
-            } else {
-                l.t("aside_many")
-                    .replace("{n}", &run.len().to_string())
-                    .replace("{title}", &title)
-            };
-            ra::notice_item(&text, false)
-        };
-        let mut items: Vec<serde_json::Value> = Vec::new();
-        let mut run: Vec<&crate::aside::Aside> = Vec::new();
-        // 出した中でいちばん古い行の位置（それより前は省く）。
-        let mut skip = agent.items.len();
-        for (at, item) in agent.items.iter().enumerate().rev() {
-            match item {
-                ChatItem::Thinking(_) | ChatItem::Aside(_) if items.len() >= depth => break,
-                ChatItem::Thinking(text) if text.trim().is_empty() => {}
-                ChatItem::Aside(aside) => run.push(aside),
-                // 文を書かずにファイルだけを送った依頼は、すぐ後ろの行のカードだけを出す（引用があれば、箱は出す）。
-                ChatItem::User(text)
-                    if text.is_empty()
-                        && agent
-                            .item_marks
-                            .get(&at)
-                            .is_none_or(|mark| mark.quote.is_none()) => {}
-                _ => {
-                    if !run.is_empty() {
-                        items.push(summary(&run));
-                        run.clear();
-                    }
-                    if items.len() >= depth {
-                        break;
-                    }
-                    items.push(convert(at, item));
-                }
-            }
-            skip = at;
-        }
-        if !run.is_empty() && items.len() < depth {
-            items.push(summary(&run));
-        }
-        items.reverse();
-        let permission = agent.pending_permission.as_ref().map(|request| {
-            let mut card = phone_channels::PhonePermission::of(
-                request.description.as_deref(),
-                &request.detail,
-            )
-            .card();
-            card["id"] = json!(remote_permission_id(request));
-            card["title"] = json!(l.t(permission_title_key(&request.detail)));
-            card["agent"] = json!(request.agent);
-            card["session"] = json!(crate::session_scope::label(&request.detail, l));
-            card
-        });
-        let question = agent.pending_question.as_ref().map(|pending| {
-            json!({
-                "id": remote_question_id(pending),
-                "agent": pending.request.agent,
-                "questions": phone_channels::phone_questions(&pending.request.questions),
-            })
-        });
-        let mut head = json!({
-            "key": agent.key,
-            "name": agent.name,
-            "title": agent.title.clone().unwrap_or_default(),
-            "busy": agent.busy,
-            "permission": permission,
-            "question": question,
-            "asks": self.phone_asks(agent),
-            "scheduled": self.phone_scheduled_messages(&agent.key),
-        });
-        if let (Some(index), Some(head)) = (self.core.agent_index(&agent.key), head.as_object_mut())
-        {
-            for more in [
-                self.queue_for_phone(index),
-                self.phone_talk_head(index),
-                self.phone_tools_head(index),
-                self.phone_code_head(index),
-            ] {
-                if let serde_json::Value::Object(more) = more {
-                    head.extend(more);
-                }
-            }
-        }
-        head["more"] = json!(skip > 0 && depth < ra::MAX_POSTS);
-        // 省いたのは会話の行だけを数える（考えと、まとめる補足は数えない）。
-        let omitted = agent.items[..skip]
-            .iter()
-            .filter(|item| !is_aside_like(item))
-            .count();
-        ra::Conversation::new(&head, omitted, &items)
     }
 
     fn remote_log_text(&self, kind: &str, name: Option<&str>) -> String {
@@ -21423,7 +20932,7 @@ impl eframe::App for TanacodeApp {
     }
 
     fn on_exit(&mut self) {
-        let recorded = self.remote_app.stall().finish();
+        let recorded = self.core.remote_app.stall().finish();
         self.save_profile_on_exit();
         self.on_core(Core::shutdown);
         // ここまでに書き終えていなければ、少しだけ待つ。
@@ -21475,7 +20984,7 @@ impl TanacodeApp {
         if self.core.quit.leaving {
             return;
         }
-        let _span = self.remote_app.stall().advance(hidden);
+        let _span = self.core.remote_app.stall().advance(hidden);
         let now = self.core.clock.advance(frame);
         // 見えなくなったことは、届いた物を通知や既読に反映する前に伝える。戻ったことは下の `focus_changed` で伝える。
         if !focused {
@@ -21537,7 +21046,7 @@ impl TanacodeApp {
         self.tick(now);
         // スマホの接続中とエージェントの作業中（スマホや claude.ai からのターンを含む）は、App Nap で遅らせない。
         self.awake
-            .set(self.remote_app.watched() || self.core.update_waits_for_any());
+            .set(self.core.remote_app.watched() || self.core.update_waits_for_any());
         // 届いた物は届けた側が画面を起こし（`crate::wake`）、時刻で変わる物と動きのある部品は自分で次の時刻を頼む。
         // ここで頼むのは、ずれの備えの見直しだけ（`SYNC_TICK`。何もしていなければ 5 分に 1 回）。
         // 動きの間隔は `fx.rs` の決め: ウィンドウに焦点があれば、流れるグラデーションは `FLOW_FRAME`（毎秒 20 回）、
@@ -21582,7 +21091,7 @@ impl TanacodeApp {
 
     /// 表示中のフレームを描きます。`advance` のあとに呼ばれます。
     fn show(&mut self, ui: &mut Ui) {
-        let _span = self.remote_app.stall().show();
+        let _span = self.core.remote_app.stall().show();
         self.open_dropped_files(ui.ctx());
         self.draw(ui);
         // 描いている間に読めなかった物の分。
@@ -23253,74 +22762,6 @@ impl UnreadLine {
     }
 }
 
-/// チャンネル直下の投稿の下に出す、スレッドのまとめ。
-#[derive(Default)]
-struct ThreadSummary {
-    count: usize,
-    /// 未読の人へのメンションの数。
-    mentions: usize,
-    /// 人が加わっているスレッドの、未読の返信の数（加わっていなければ 0）。
-    new_replies: usize,
-    /// 返信した人（最初に返信した順、重ならない）。
-    participants: Vec<Member>,
-    /// 最後の返信の時刻。
-    last_at: Option<u64>,
-    /// 人が付けた名前（`of` は入れない。画面が `thread_names` から足す）。
-    name: Option<String>,
-}
-
-impl ThreadSummary {
-    /// スレッド（根の ID が `root`）のまとめ。チャンネルが覚えた物（`Channel::counts`）から作るので、描くたびに
-    /// 投稿をなめません。返信が無ければ `None`。
-    fn of(counts: &channel::ChannelCounts, root: &str) -> Option<Self> {
-        let thread = counts.thread(root)?;
-        let unread = counts.thread_unread(root);
-        Some(Self {
-            count: thread.count,
-            mentions: unread.mentions,
-            new_replies: if counts.tally.participates(root) {
-                unread.posts
-            } else {
-                0
-            },
-            participants: thread.participants.clone(),
-            last_at: thread.last_at,
-            name: None,
-        })
-    }
-
-    /// 前の作り方（投稿を全部なめる）。覚えた物から作った `of` と突き合わせるテストで使います。新しい作り
-    /// （`ChannelCounts`・`UnreadTally`）は使わず、未読は `unread_posts`・`unread_mentions`・`participates` で決めます。
-    #[cfg(test)]
-    fn all(channel: &Channel) -> HashMap<&str, Self> {
-        let mut summaries: HashMap<&str, Self> = HashMap::new();
-        for reply in &channel.posts {
-            let Some(root) = reply.parent.as_deref() else {
-                continue;
-            };
-            if reply.deleted() || reply.is_record() {
-                continue;
-            }
-            let summary = summaries.entry(root).or_default();
-            summary.count += 1;
-            summary.last_at = Some(reply.created_at);
-            if !summary.participants.contains(&reply.author) {
-                summary.participants.push(reply.author.clone());
-            }
-        }
-        for (root, summary) in &mut summaries {
-            let place = channel::ReadPlace::Thread(root);
-            summary.mentions = channel.unread_mentions(place);
-            summary.new_replies = if channel.participates(root) {
-                channel.unread_posts(place).len()
-            } else {
-                0
-            };
-        }
-        summaries
-    }
-}
-
 /// 1 行に出す投稿。
 struct PostRow<'a> {
     post: &'a Post,
@@ -23629,29 +23070,6 @@ fn mcp_prompt_detail(prompt: &mcp::McpPrompt, l: &L10n) -> String {
         parts.push(prompt.description.clone());
     }
     parts.join(" · ")
-}
-
-/// スマホの画面で確認に答えるときの ID。
-fn remote_permission_id(pending: &PendingPermission) -> String {
-    let content = [
-        pending.agent.as_str(),
-        pending.description.as_deref().unwrap_or_default(),
-        &permission_plain(&pending.detail),
-    ];
-    remote_card_id(this_run(), pending.number, &content)
-}
-
-/// スマホの画面で質問に答えるときの ID。
-fn remote_question_id(pending: &PendingQuestion) -> String {
-    let request = &pending.request;
-    let mut content = vec![request.agent.as_str()];
-    for question in &request.questions {
-        content.push(&question.question);
-        for option in &question.options {
-            content.push(&option.label);
-        }
-    }
-    remote_card_id(this_run(), pending.number, &content)
 }
 
 /// 追加フォルダのメニューで選んだこと。
@@ -25727,6 +25145,10 @@ fn localized_text(l: &L10n, reason: &dyn crate::mcp_auth::Localized) -> String {
 /// テストがコアの処理を直接呼ぶための、今の画面の様子を添えて知らせまで行う関数。
 #[cfg(test)]
 impl TanacodeApp {
+    fn remote_snapshot(&self) -> crate::remote_app::Snapshot {
+        self.core.remote_snapshot(self.current())
+    }
+
     /// 閉じるときと同じく、取り消しのトーストを待っている操作をすべて本当に行います。
     fn commit_pending_undos(&mut self) {
         self.toasts.drain_pending();
@@ -26066,10 +25488,12 @@ mod tests {
     use crate::core::{
         CLEANUP_EXIT_WAIT, CleanupOutcome, IdleFacts, IdleStep, InUseCheck, MAX_BUNDLE_CHARS,
         MAX_BUNDLED_POSTS, MAX_QUOTE_CHARS, NOTICE_TEXT_CHARS, PLACE_THREAD_CHARS,
-        PLAN_MODE_REMOVED_NOTE, PREVIEWS_MADE, PrepareEvent, Preparing, PruneWait,
-        READ_RETRY_FIRST, READ_RETRY_MAX, RELEASE_CONVERSATION_AFTER, RestartReply, SetupBlock,
-        UNMENTIONED_NOTE, UNMENTIONED_SEPARATOR, WALL_CLOCK_CHECK, fit_notice, idle_deadline,
-        idle_step, later_failure, post_in_history, read_retry_wait, with_plan_mode_note,
+        PLAN_MODE_REMOVED_NOTE, PREVIEWS_MADE, PendingPermission, PendingQuestion, PrepareEvent,
+        Preparing, PruneWait, READ_RETRY_FIRST, READ_RETRY_MAX, RELEASE_CONVERSATION_AFTER,
+        REMOTE_PUBLISH_GAP, REMOTE_RESYNC_EVERY, RestartReply, SetupBlock, UNMENTIONED_NOTE,
+        UNMENTIONED_SEPARATOR, WALL_CLOCK_CHECK, fit_notice, idle_deadline, idle_step,
+        later_failure, post_in_history, read_retry_wait, remote_card_id, sent_files_notice,
+        this_run, with_plan_mode_note,
     };
     use crate::judge::TaskSource;
     use crate::part::Cited;
@@ -27403,7 +26827,7 @@ mod tests {
         let dir = workspace();
         let mut app = empty_app(true, dir.path());
         // スマホが 1 台つながっている。
-        let link = app.remote_app.link();
+        let link = app.core.remote_app.link();
         link.clients
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut seen = link.snapshot.clone();
@@ -27416,7 +26840,7 @@ mod tests {
         }
         // 最初は、すぐ送る（何も起きなければ、見回りの描き直しは頼まない）。
         assert!(remote_sync_delay(&mut app, 10.0) >= SYNC_TICK);
-        assert_eq!(app.remote_published, 10.0);
+        assert_eq!(app.core.phone.published, 10.0);
         seen.mark_unchanged();
         // 0.1 秒後に様子が変わった。間引きの間なので送らず、残りの 0.2 秒のあとに描き直しを頼む
         // （窓が裏で次の出来事が来なくても、見直しの間隔まで待たせない）。
@@ -27427,11 +26851,11 @@ mod tests {
             delay.abs_diff(left) < Duration::from_millis(1),
             "間引いたあとの描き直しが {delay:?}（残りは {left:?}）"
         );
-        assert_eq!(app.remote_published, 10.0);
+        assert_eq!(app.core.phone.published, 10.0);
         assert!(!seen.has_changed().unwrap());
         // 頼んだ時刻に描き直すと、間引いた分を送る（送ったあとは、見回りの描き直しを頼まない）。
         assert!(remote_sync_delay(&mut app, 10.0 + REMOTE_PUBLISH_GAP) >= SYNC_TICK);
-        assert_eq!(app.remote_published, 10.0 + REMOTE_PUBLISH_GAP);
+        assert_eq!(app.core.phone.published, 10.0 + REMOTE_PUBLISH_GAP);
         assert!(seen.has_changed().unwrap());
     }
 
@@ -27957,7 +27381,8 @@ mod tests {
             .items
             .push(ChatItem::Aside(Aside::new(AsideKind::Retry, "", "")));
         let value: serde_json::Value = serde_json::from_str(
-            &app.remote_conversation(app.agent(), &mut HashMap::new())
+            &app.core
+                .remote_conversation(app.agent(), &mut HashMap::new())
                 .full(),
         )
         .unwrap();
@@ -27986,7 +27411,8 @@ mod tests {
                 .push(ChatItem::Aside(Aside::new(AsideKind::Warning, "w", "")));
         }
         let value: serde_json::Value = serde_json::from_str(
-            &app.remote_conversation(app.agent(), &mut HashMap::new())
+            &app.core
+                .remote_conversation(app.agent(), &mut HashMap::new())
                 .full(),
         )
         .unwrap();
@@ -31479,7 +30905,7 @@ mod tests {
 
     /// スマホの画面がつながったことにして、出した会話を読む。
     fn remote_conversation_json(app: &TanacodeApp, key: &str) -> serde_json::Value {
-        let snapshot = app.remote_app.link().snapshot.borrow().clone();
+        let snapshot = app.core.remote_app.link().snapshot.borrow().clone();
         serde_json::from_str(
             &snapshot
                 .conversations
@@ -31494,7 +30920,7 @@ mod tests {
     fn スマホの画面へ会話と確認を出し_印の合う答えだけを受ける() {
         use crate::remote_app::{Command, PermissionReply};
         let (mut app, mut answered, _dir) = sample_app(false);
-        let link = app.remote_app.link();
+        let link = app.core.remote_app.link();
         // つながっていなければ作らない
         app.handle_events(1.0);
         assert!(link.snapshot.borrow().list.is_empty());
@@ -31578,7 +31004,7 @@ mod tests {
                 answer,
             }))
             .unwrap();
-        let link = app.remote_app.link();
+        let link = app.core.remote_app.link();
         let key = app.core.agents[0].key.clone();
         // スマホがつながり、その会話を開いた（会話は、スマホが開いた物だけ作る。裏に回った画面が開いた会話も作る）
         phone_opens(&app, &key);
@@ -31738,7 +31164,7 @@ mod tests {
         use serde_json::json;
         let dir = workspace();
         let mut app = empty_app(false, dir.path());
-        let link = app.remote_app.link();
+        let link = app.core.remote_app.link();
         app.agent_mut().busy = true;
         let key = app.core.agents[0].key.clone();
         phone_opens(&app, &key);
@@ -31934,7 +31360,8 @@ mod tests {
                 .any(|member| member["name"] == app.core.agents[1].name.as_str())
         );
         let thread = format!("thread:{id}:{root}");
-        app.remote_app
+        app.core
+            .remote_app
             .link()
             .viewing
             .update(1, |seen| seen.agent = Some(thread.clone()));
@@ -31974,7 +31401,8 @@ mod tests {
             0
         );
         // 無い場所は、見たこと（`places`）だけが残る（待たせず、無いと出す）
-        app.remote_app
+        app.core
+            .remote_app
             .link()
             .viewing
             .update(1, |seen| seen.agent = Some("channel:none".to_owned()));
@@ -32004,7 +31432,8 @@ mod tests {
         );
         let thread = format!("thread:{id}:{root}");
         let read = |app: &mut TanacodeApp, view: &str, now: f64| {
-            app.remote_app
+            app.core
+                .remote_app
                 .link()
                 .viewing
                 .update(1, |seen| seen.agent = Some(view.to_owned()));
@@ -32082,12 +31511,13 @@ mod tests {
         app.sync_remote_app(now + 1.0);
         assert_eq!(rows(&app).0, [root]);
         // 検索を離れたら、結果を捨てる
-        app.remote_app
+        app.core
+            .remote_app
             .link()
             .viewing
             .update(1, |seen| seen.agent = None);
         app.sync_remote_app(now + 2.0);
-        assert!(app.phone.searches.is_empty());
+        assert!(app.core.phone.places.searches.is_empty());
     }
 
     #[test]
@@ -32452,7 +31882,7 @@ mod tests {
             }, "required": ["name"]}
         });
         let mut answered = elicit(&mut app, form.clone());
-        let asks = app.phone_asks(app.agent());
+        let asks = app.core.phone_asks(app.agent());
         let ask = asks[0].clone();
         assert_eq!((asks.len(), &ask["agent"]), (1, &json!(key)));
         let keys: Vec<&str> = ask["fields"]
@@ -32495,7 +31925,7 @@ mod tests {
             answered.try_recv().unwrap(),
             elicitation::Reply::Accept(json!({"name": "hoge", "tags": ["beta"]}))
         );
-        assert!(app.phone_asks(app.agent()).is_empty());
+        assert!(app.core.phone_asks(app.agent()).is_empty());
         assert_eq!(phone_ask(&mut app, good)["state"], "gone");
 
         // スレッドに出した質問は、誰からかの名前を付けて、そのスレッドにだけ出す
@@ -32504,9 +31934,9 @@ mod tests {
             channel: app.core.channels[0].id.clone(),
             root: "p1".to_owned(),
         };
-        assert!(app.phone_thread_asks(&here).is_empty());
+        assert!(app.core.phone_thread_asks(&here).is_empty());
         app.agent_mut().elicitation_post = Some(here.clone());
-        let ask = app.phone_thread_asks(&here).remove(0);
+        let ask = app.core.phone_thread_asks(&here).remove(0);
         assert_eq!(ask["name"], json!(app.agent().name));
         let decline = json!({ "kind": "ask_elicitation", "agent": ask["agent"], "card": ask["id"], "reply": "decline" });
         assert_eq!(phone_ask(&mut app, decline)["state"], "done");
@@ -32530,7 +31960,7 @@ mod tests {
         };
         app.shown_view_mut().secret(&secret).inputs[0] = "himitsu".to_owned();
         app.agent_mut().secret_cards.push(secret);
-        let asks = app.phone_asks(app.agent());
+        let asks = app.core.phone_asks(app.agent());
         assert_eq!(asks[0]["host"], "auth.example.com");
         assert_eq!(
             (&asks[1]["kind"], &asks[1]["server"]),
@@ -32563,7 +31993,7 @@ mod tests {
             .browsers
             .insert_ask_for_test(&key, 7, "ログインしてください");
         app.sync_browser_asks();
-        let ask = app.phone_asks(app.agent()).remove(0);
+        let ask = app.core.phone_asks(app.agent()).remove(0);
         assert_eq!(
             (&ask["kind"], &ask["message"]),
             (&json!("browser"), &json!("ログインしてください"))
@@ -32574,7 +32004,7 @@ mod tests {
         assert_eq!(phone_ask(&mut app, reply("7"))["state"], "done");
         assert_eq!(answered.try_recv().unwrap(), (false, "鍵が無い".to_owned()));
         app.sync_browser_asks();
-        assert!(app.phone_asks(app.agent()).is_empty());
+        assert!(app.core.phone_asks(app.agent()).is_empty());
     }
 
     #[test]
@@ -35428,7 +34858,9 @@ mod tests {
         let dir = workspace();
         let app = empty_app(false, dir.path());
         let screen: Arc<str> = Arc::from("icon");
-        app.remote_user_icon
+        app.core
+            .phone
+            .user_icon
             .replace(Some((String::new(), screen.clone())));
         let (seen, order) = mpsc::channel();
         let guard = DropOrder {
@@ -43507,7 +42939,7 @@ mod tests {
         let (handle, _token) = runtime::cancel_pair();
         app.agent_mut().cancel = Some(handle);
         app.agent_mut().run_id = "r1".to_owned();
-        let head = app.queue_for_phone(0);
+        let head = app.core.queue_for_phone(0);
         assert_eq!(
             (&head["run"], &head["next_waits"]),
             (&"r1".into(), &true.into())
@@ -43532,7 +42964,10 @@ mod tests {
             .unwrap();
         app.handle_events(1.0);
         assert!(!app.agent().busy);
-        assert_eq!(app.queue_for_phone(0)["queue"]["start"], first.as_str());
+        assert_eq!(
+            app.core.queue_for_phone(0)["queue"]["start"],
+            first.as_str()
+        );
         let start = |id: &str| serde_json::json!({ "kind": "queue_start", "queued": id });
         phone_acts(&mut app, start(&second));
         assert!(app.agent().holds_typed(), "先頭でない依頼では始めない");
@@ -43551,7 +42986,7 @@ mod tests {
         assert_eq!(waiting(&app, 0), ["前の版"]);
         // 途中で閉じた作業の帯。
         app.agent_mut().resume_offer = true;
-        assert_eq!(app.queue_for_phone(0)["offer"], true);
+        assert_eq!(app.core.queue_for_phone(0)["offer"], true);
         let offer = serde_json::json!({ "kind": "resume_offer", "resume": true });
         for _ in 0..2 {
             phone_acts(&mut app, offer.clone());
@@ -44145,7 +43580,9 @@ mod tests {
             ChatItem::User(String::new()),
             ChatItem::AttachedFiles(names.clone()),
         ];
-        let conversation = app.remote_conversation(app.agent(), &mut HashMap::new());
+        let conversation = app
+            .core
+            .remote_conversation(app.agent(), &mut HashMap::new());
         let conversation: serde_json::Value = serde_json::from_str(&conversation.full()).unwrap();
         assert_eq!(conversation["omitted"], 0);
         assert_eq!(conversation["items"].as_array().unwrap().len(), 1);
@@ -44557,7 +43994,7 @@ mod tests {
         let place = crate::remote_app::PhonePlace::Channel(app.core.channels[0].id.clone());
         let missing = app.core.l.t("attached_missing");
         let shown = |app: &TanacodeApp| -> Vec<serde_json::Value> {
-            let shown = app.phone_place(&place).unwrap();
+            let shown = app.core.phone_place(&place).unwrap();
             let item = shown.items.last().unwrap();
             let item: serde_json::Value = serde_json::from_str(item).unwrap();
             item["files"].as_array().unwrap().clone()
@@ -47496,7 +46933,7 @@ mod tests {
         let kept = store::delivery_from_value(&store::delivery_to_value(waiting)).unwrap();
         assert_eq!(kept.quotes, waiting.quotes);
         // スマホには文だけを出す。
-        let phone = app.queue_for_phone(0);
+        let phone = app.core.queue_for_phone(0);
         assert_eq!(phone["queue"]["rows"][0]["text"], "続きを直して");
         // 取り消すと札も戻る。欄に別の引用があれば、そちらを残す。
         let typed = |app: &TanacodeApp| app.core.agents[0].inbox[0].typed().unwrap().id.clone();
@@ -47679,7 +47116,7 @@ mod tests {
             .insert(entry_key(&app), PostQuote::whole(id.clone()));
         type_and_send(&mut app, "引用つき", 2.0);
         type_and_send(&mut app, "引用なし", 3.0);
-        let rows = app.queue_for_phone(0)["queue"]["rows"].clone();
+        let rows = app.core.queue_for_phone(0)["queue"]["rows"].clone();
         assert!(rows[0]["quote"].as_str().unwrap().contains("後半の返事"));
         assert!(rows[1]["quote"].is_null());
     }
@@ -48636,7 +48073,7 @@ mod tests {
             assert!(given.starts_with(&app.core.l.t("quote_entry_part_for_agent")) && !whole);
             assert!(given.contains(&format!("> {head}\n")), "{given}");
             // 順番待ちの行にも、一部だと出る。
-            let rows = app.queue_for_phone(0)["queue"]["rows"].clone();
+            let rows = app.core.queue_for_phone(0)["queue"]["rows"].clone();
             assert!(rows[0]["quote"].as_str().unwrap().contains("一部: "));
             app.core.agents[0].busy = false;
             app.start_from_inbox(0, 201.0);
@@ -49345,7 +48782,7 @@ mod tests {
         let request = crate::remote_app::parse_request(&message).unwrap();
         app.apply_remote_command(crate::remote_app::Command::Send(request), 2.0);
         type_and_send(&mut app, "引用なし", 3.0);
-        let rows = app.queue_for_phone(0)["queue"]["rows"].clone();
+        let rows = app.core.queue_for_phone(0)["queue"]["rows"].clone();
         assert_eq!(rows[0]["quote_tag"], "一部");
         assert!(rows[1]["quote_tag"].is_null());
         // 始めた発言の箱にも、一部と出る。
@@ -54975,7 +54412,7 @@ mod tests {
             },
             workspace.join("a.py"),
         ));
-        let head = app.phone_tools_head(index);
+        let head = app.core.phone_tools_head(index);
         assert_eq!(head["lsp_offer"]["id"], "pyright-lsp@official");
         let reply = |app: &mut TanacodeApp, id: &str| {
             let more = json!({ "offer": id, "reply": "never" });
@@ -55164,7 +54601,7 @@ mod tests {
             .push(ChatItem::Thinking("比べる".to_owned()));
         phone_opens(&app, &key);
         let mut read = |depth: usize, now: f64| {
-            app.remote_app.link().viewing.update(1, |seen| {
+            app.core.remote_app.link().viewing.update(1, |seen| {
                 seen.agent = Some(key.clone());
                 seen.depth = depth;
             });
@@ -60588,7 +60025,7 @@ mod tests {
 
     /// スマホが 1 台つながり、`key` の会話を開いた（画面は前に出ている。つないだ直後と同じ）。
     fn phone_opens(app: &TanacodeApp, key: &str) {
-        let link = app.remote_app.link();
+        let link = app.core.remote_app.link();
         link.clients
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         link.viewing.update(1, |seen| {
@@ -60705,13 +60142,13 @@ mod tests {
         phone_opens(&app, "view:threads");
         hidden_logic(&mut app, false);
         let before = app.screen_now();
-        assert_eq!(app.remote_published, before);
+        assert_eq!(app.core.phone.published, before);
         app.core.agents[0].name = "renamed".to_owned();
         // 間引きの間（`REMOTE_PUBLISH_GAP`）が過ぎた。
         app.core.clock.since -= Duration::from_secs(2);
         hidden_logic(&mut app, false);
         assert!(app.screen_now() >= before + 2.0);
-        assert_eq!(app.remote_published, app.screen_now());
+        assert_eq!(app.core.phone.published, app.screen_now());
         assert!(published(&app).list.contains("renamed"));
         // また表示したら、egui の時刻に戻る。
         let ctx = app.ctx.clone();
@@ -60730,18 +60167,18 @@ mod tests {
         let dir = workspace();
         let mut app = empty_app(false, dir.path());
         phone_opens(&app, "view:threads");
-        app.remote_published = f64::NEG_INFINITY;
+        app.core.phone.published = f64::NEG_INFINITY;
         let ctx = app.ctx.clone();
         ctx.run_ui(egui::RawInput::default(), |ui| {
             app.advance(ui.ctx());
             // 描く側が同じ処理をすると、これらが書き換わる。
-            app.remote_published = f64::NEG_INFINITY;
+            app.core.phone.published = f64::NEG_INFINITY;
             app.core.schedule_checked = 0;
             app.show(ui);
         })
         .textures_delta
         .clear();
-        assert_eq!(app.remote_published, f64::NEG_INFINITY);
+        assert_eq!(app.core.phone.published, f64::NEG_INFINITY);
         assert_eq!(app.core.schedule_checked, 0);
     }
 
@@ -60769,9 +60206,9 @@ mod tests {
         app.sync_remote_app(10.0);
         assert_eq!(has(&app), [false; 3]);
 
-        let unread = app.phone_unread();
+        let unread = app.core.phone_unread();
         assert_eq!(unread["mentions"], 1);
-        let clients = app.remote_app.link().clients;
+        let clients = app.core.remote_app.link().clients;
         clients.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         app.sync_remote_app(10.0);
         assert_eq!(has(&app), [true, false, true]);
@@ -60780,7 +60217,7 @@ mod tests {
             assert_eq!(items.as_array().unwrap().len(), 1, "{place:?}");
         }
         // 作っただけでは、読んだことにしない。
-        assert_eq!(app.phone_unread(), unread);
+        assert_eq!(app.core.phone_unread(), unread);
 
         // 開いていない間は、間隔が過ぎるまで前の物を使い回す。
         let title = |app: &TanacodeApp| {
@@ -60797,12 +60234,12 @@ mod tests {
         ));
         assert_ne!(title(&app), "名前を付けた");
         // 開くと、間隔を待たずに作り直す。
-        app.remote_app.link().viewing.update(1, |seen| {
+        app.core.remote_app.link().viewing.update(1, |seen| {
             seen.agent = Some("view:threads".to_owned());
         });
         app.sync_remote_app(11.1);
         assert_eq!(title(&app), "名前を付けた");
-        app.remote_app.link().viewing.remove(1);
+        app.core.remote_app.link().viewing.remove(1);
         // 開いていなくても、間隔が過ぎれば作り直す。
         app.core.saved.remove(&root);
         app.sync_remote_app(12.0);
@@ -60814,12 +60251,12 @@ mod tests {
         app.sync_remote_app(1_000.0);
         assert_eq!(later(&app), 0);
         // 受信箱は、開いている間だけ作る。
-        app.remote_app.link().viewing.update(1, |seen| {
+        app.core.remote_app.link().viewing.update(1, |seen| {
             seen.agent = Some("view:inbox".to_owned());
         });
         app.sync_remote_app(1_000.1);
         assert_eq!(has(&app), [true; 3]);
-        app.remote_app.link().viewing.remove(1);
+        app.core.remote_app.link().viewing.remove(1);
         app.sync_remote_app(1_000.2);
         assert_eq!(has(&app), [true, false, true]);
 
@@ -60837,7 +60274,7 @@ mod tests {
         shrink_app(&mut app, 800);
         phone_opens(&app, "view:inbox");
         // 読み込み中の行は下に並ぶので、全部を出させる。
-        app.remote_app.link().viewing.update(1, |seen| {
+        app.core.remote_app.link().viewing.update(1, |seen| {
             seen.depth = crate::remote_app::MAX_POSTS;
         });
         let loading = |app: &TanacodeApp| {
@@ -60851,7 +60288,8 @@ mod tests {
         assert!(app.core.window.prefetching());
         assert!(loading(&app) > crate::inbox::INBOX_BATCH_LIMIT);
         // 答えを受け取る前に作り直しても、頼みは 1 つのまま。
-        app.make_phone_list(crate::remote_app::PhonePlace::Inbox, 11.0);
+        app.core
+            .make_phone_list(crate::remote_app::PhonePlace::Inbox, 11.0);
         let answers = app.core.window.finished();
         let read = |done: &&crate::post_window::Done| {
             matches!(done, crate::post_window::Done::Prefetch(..))
@@ -60859,7 +60297,8 @@ mod tests {
         assert_eq!(answers.iter().filter(read).count(), 1);
         assert!(!app.core.window.prefetching());
         // 上では答えを捨てたので、もう一度読んで受け取る。
-        app.make_phone_list(crate::remote_app::PhonePlace::Inbox, 12.0);
+        app.core
+            .make_phone_list(crate::remote_app::PhonePlace::Inbox, 12.0);
         app.finish_window_jobs();
         app.sync_remote_app(1_000.0);
         assert_eq!(loading(&app), 0);
@@ -60883,7 +60322,7 @@ mod tests {
         let channel = app.core.channels[0].id.clone();
         app.publish(0, Member::User, format!("{MARK} 本文"), None, 0.0);
         phone_opens(&app, &format!("search:{MARK}"));
-        let link = app.remote_app.link();
+        let link = app.core.remote_app.link();
         link.commands
             .send(crate::remote_app::Command::FilesChanged {
                 agent: format!("channel:{channel}"),
@@ -60917,7 +60356,7 @@ mod tests {
 
     /// 待ち受けへ出した、いまの写し。
     fn published(app: &TanacodeApp) -> crate::remote_app::Snapshot {
-        (**app.remote_app.link().snapshot.borrow()).clone()
+        (**app.core.remote_app.link().snapshot.borrow()).clone()
     }
 
     #[test]
@@ -60936,7 +60375,7 @@ mod tests {
             app.core
                 .needs_conversation(index, &app.open_conversations())
         );
-        app.remote_published = 100.0;
+        app.core.phone.published = 100.0;
         app.sync_remote_app(100.0);
         assert_eq!(app.core.agents[index].held, store::Held::Full);
         let snapshot = published(&app);
@@ -60953,7 +60392,7 @@ mod tests {
         // Mac で開いてメモリに読んであっても、スマホが開いていなければ作らない（待ち受けは待つ）
         app.select_agent(index);
         assert_eq!(app.core.agents[index].held, store::Held::Full);
-        let link = app.remote_app.link();
+        let link = app.core.remote_app.link();
         link.clients
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         link.viewing.update(1, |seen| seen.visible = true);
@@ -60990,22 +60429,22 @@ mod tests {
         let key = app.core.agents[index].key.clone();
         app.select_agent(index);
         assert_eq!(app.core.agents[index].held, store::Held::Full);
-        let link = app.remote_app.link();
+        let link = app.core.remote_app.link();
         link.clients
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         link.viewing.update(1, |seen| seen.visible = true);
         app.sync_remote_app(100.0);
-        assert_eq!(app.remote_published, 100.0);
+        assert_eq!(app.core.phone.published, 100.0);
         assert!(!published(&app).conversations.contains_key(&key));
         // 間引きの間（0.3 秒より前）に開いても、すぐ出す
         link.viewing
             .update(1, |seen| seen.agent = Some(key.clone()));
         app.sync_remote_app(100.1);
-        assert_eq!(app.remote_published, 100.1);
+        assert_eq!(app.core.phone.published, 100.1);
         assert!(published(&app).conversations.contains_key(&key));
         // 開いた会話が変わらなければ、今までどおり間引く
         app.sync_remote_app(100.2);
-        assert_eq!(app.remote_published, 100.1);
+        assert_eq!(app.core.phone.published, 100.1);
         // ずれの備えの番号は、数分ごとの写しで進む（時計は見回らず、そのころに来たフレームで。画面の見直し
         // `SYNC_TICK` のフレームでも越える）
         let resync = published(&app).resync;

@@ -101,10 +101,16 @@ fn 届くまで順番待ちに残って保存され_届いたら会話に出て_
         token: "t".to_owned(),
     };
     assert_eq!(app.answer_queue_request(1, &taken)["state"], "started");
-    assert_eq!(app.queue_for_phone(1)["queue"]["rows"][0]["handing"], true);
+    assert_eq!(
+        app.core.queue_for_phone(1)["queue"]["rows"][0]["handing"],
+        true
+    );
     app.steer_news(1, News::Arrived);
     assert_eq!(shown(&app), ["@a 端数は切り捨てて", "テストも足して"]);
-    assert_eq!(app.queue_for_phone(1)["queue"], serde_json::Value::Null);
+    assert_eq!(
+        app.core.queue_for_phone(1)["queue"],
+        serde_json::Value::Null
+    );
     assert_eq!(app.core.agents[1].user_words.added.len(), 2);
 
     assert!(!app.core.next_waits(1));
@@ -380,7 +386,7 @@ fn 届いたか分からない依頼は_人がもう一度送るまで始めず_
     app.core.agents[1].inbox.push_back(typed("次"));
     assert_eq!(next(&mut app).unwrap().text, "次");
     app.steer_news(1, News::Arrived);
-    let row = app.queue_for_phone(1)["queue"]["rows"][0].clone();
+    let row = app.core.queue_for_phone(1)["queue"]["rows"][0].clone();
     assert_eq!(
         (&row["text"], &row["unsure"]),
         (&"追加".into(), &true.into())

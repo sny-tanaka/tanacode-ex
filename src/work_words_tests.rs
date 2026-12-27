@@ -105,7 +105,7 @@ fn answer(origin: Option<(String, String)>, card: Option<&str>, text: &str) -> A
 }
 
 fn permission(answer: PermissionAnswer) -> Answered {
-    let pending = PendingPermission {
+    let pending = crate::core::PendingPermission {
         number: 1,
         agent: "a".to_owned(),
         description: None,

@@ -684,7 +684,7 @@ fn エージェントが_0_件でも_ログインと設定の全部のページ�
 fn スマホにも_スタンプの名前と意味を画面の言語で渡す() {
     let (app, _dir) = app(false);
     let faces: serde_json::Value =
-        serde_json::from_str(&app.phone_faces(&Default::default())).unwrap();
+        serde_json::from_str(&app.core.phone_faces(&Default::default())).unwrap();
     let stamps = faces["stamps"].as_array().unwrap();
     assert_eq!(stamps.len(), stamp::BUILTIN.len());
     for (stamp, (name, _)) in stamps.iter().zip(stamp::BUILTIN) {

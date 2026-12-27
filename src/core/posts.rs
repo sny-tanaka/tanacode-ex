@@ -63,6 +63,74 @@ pub(crate) struct AddedPost {
     pub quote: Option<PostQuote>,
 }
 
+/// チャンネル直下の投稿の下に出す、スレッドのまとめ。
+#[derive(Default)]
+pub(crate) struct ThreadSummary {
+    pub count: usize,
+    /// 未読の人へのメンションの数。
+    pub mentions: usize,
+    /// 人が加わっているスレッドの、未読の返信の数（加わっていなければ 0）。
+    pub new_replies: usize,
+    /// 返信した人（最初に返信した順、重ならない）。
+    pub participants: Vec<Member>,
+    /// 最後の返信の時刻。
+    pub last_at: Option<u64>,
+    /// 人が付けた名前（`of` は入れない。画面が `thread_names` から足す）。
+    pub name: Option<String>,
+}
+
+impl ThreadSummary {
+    /// スレッド（根の ID が `root`）のまとめ。チャンネルが覚えた物（`Channel::counts`）から作るので、描くたびに
+    /// 投稿をなめません。返信が無ければ `None`。
+    pub(crate) fn of(counts: &channel::ChannelCounts, root: &str) -> Option<Self> {
+        let thread = counts.thread(root)?;
+        let unread = counts.thread_unread(root);
+        Some(Self {
+            count: thread.count,
+            mentions: unread.mentions,
+            new_replies: if counts.tally.participates(root) {
+                unread.posts
+            } else {
+                0
+            },
+            participants: thread.participants.clone(),
+            last_at: thread.last_at,
+            name: None,
+        })
+    }
+
+    /// 前の作り方（投稿を全部なめる）。覚えた物から作った `of` と突き合わせるテストで使います。新しい作り
+    /// （`ChannelCounts`・`UnreadTally`）は使わず、未読は `unread_posts`・`unread_mentions`・`participates` で決めます。
+    #[cfg(test)]
+    pub(crate) fn all(channel: &channel::Channel) -> std::collections::HashMap<&str, Self> {
+        let mut summaries = std::collections::HashMap::<&str, Self>::new();
+        for reply in &channel.posts {
+            let Some(root) = reply.parent.as_deref() else {
+                continue;
+            };
+            if reply.deleted() || reply.is_record() {
+                continue;
+            }
+            let summary = summaries.entry(root).or_default();
+            summary.count += 1;
+            summary.last_at = Some(reply.created_at);
+            if !summary.participants.contains(&reply.author) {
+                summary.participants.push(reply.author.clone());
+            }
+        }
+        for (root, summary) in &mut summaries {
+            let place = channel::ReadPlace::Thread(root);
+            summary.mentions = channel.unread_mentions(place);
+            summary.new_replies = if channel.participates(root) {
+                channel.unread_posts(place).len()
+            } else {
+                0
+            };
+        }
+        summaries
+    }
+}
+
 /// 投稿の下に出す作業の終わり方 1 つ（エージェントの名前・終わり方・「もう一度依頼」で始められなかった理由）。
 pub(crate) type WorkEndRow = (String, channel::WorkEnd, Option<String>);
 

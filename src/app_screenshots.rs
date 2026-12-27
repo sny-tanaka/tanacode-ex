@@ -1978,7 +1978,7 @@ fn permission_and_question(app: &mut TanacodeApp, _root: &std::path::Path) {
             option("そのまま", "小数のまま持つ"),
         ],
     };
-    agent.pending_question = Some(PendingQuestion {
+    agent.pending_question = Some(crate::core::PendingQuestion {
         number: 1,
         note: None,
         request: question::Asked {
@@ -4609,7 +4609,7 @@ fn screenshots_browser_mirroring() {
             .into_iter()
             .map(|tab| tab.target)
             .collect();
-        app.remote_app.link().mirrored.set(targets);
+        app.core.remote_app.link().mirrored.set(targets);
     });
 }
 

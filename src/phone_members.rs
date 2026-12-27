@@ -16,7 +16,7 @@ const DESCRIPTION_CHARS: usize = 200;
 
 impl TanacodeApp {
     pub(super) fn answer_member_request(&mut self, request: &MemberRequest) {
-        let value = match (self.phone_channel(&request.channel), &request.deed) {
+        let value = match (self.core.phone_channel(&request.channel), &request.deed) {
             (None, _) => json!({ "state": "gone" }),
             (Some(channel), MemberDeed::Choices) => self.member_choices(channel),
             (Some(channel), MemberDeed::Add(source)) => self.add_member_from_phone(channel, source),

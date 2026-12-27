@@ -10,7 +10,7 @@
 //!   そのまま行の ID になって保存されます。どの画面から引用しても同じ行は同じ ID で、見ただけの行は保存の形が変わりません。
 
 use super::*;
-pub(super) use crate::core::{People, Rows, for_phone, of_delivery, place, quotable, row_name};
+pub(super) use crate::core::{People, Rows, for_phone, of_delivery, place, quotable};
 use crate::part::Fit;
 
 impl Rows<'_> {

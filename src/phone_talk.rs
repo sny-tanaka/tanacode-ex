@@ -1,7 +1,5 @@
 //! スマホの、エージェントとの会話の操作。
 //!
-//! - 会話の頭に、やること・実行中のタスク・コンテキストの量・オンラインかを入れて送ります（`phone_talk_head`）。開いている会話の分だけ、
-//!   送る前に集めます（`prepare_phone_talk`）。
 //! - 返事を待つ依頼（`remote_app::TalkRequest`）です。最適化圧縮・オンラインの切り替え・タスクの停止・入力の候補・追加フォルダ・
 //!   書き出し・翻訳を受けます。できるかどうかの判定は Mac の操作と同じ物を使い、できない理由も同じ文で返します。
 //!
@@ -16,15 +14,9 @@ const SUGGESTIONS: usize = 8;
 /// ファイルの一覧を覚えておく長さ（秒）。
 const FILES_KEPT: f64 = 30.0;
 
-/// 開いている会話の、頭に入れる物と、入力の候補の材料。
+/// 入力の候補の材料。
 #[derive(Default)]
 pub(super) struct PhoneTalk {
-    /// エージェントの鍵ごとの、やること（メモのバージョンと、送る形）。
-    todos: HashMap<String, (u64, Value)>,
-    /// エージェントの鍵ごとの、タスク（送る形）。
-    tasks: HashMap<String, Value>,
-    /// タスクの始まった時刻（UNIX 秒）。経過時間から求めるとぶれるので、初めに求めた値を使い続ける。
-    started: HashMap<String, u64>,
     /// 入力の候補にするファイル（エージェントの鍵・読んだ時刻・一覧）。
     files: Option<(String, f64, Vec<crate::file_ref::FileEntry>)>,
 }
@@ -34,113 +26,11 @@ fn refused(reason: String) -> Value {
 }
 
 impl TanacodeApp {
-    /// 開いている会話の、やることとタスクを集めます。実行中のタスクがある間は、経過と出力を送り続けます。
-    pub(super) fn prepare_phone_talk(&mut self, now: f64) {
-        let opened: Vec<usize> = self
-            .remote_opened
-            .iter()
-            .filter_map(|key| self.core.agent_index(key))
-            .collect();
-        let keys: HashSet<&String> = opened.iter().map(|&at| &self.core.agents[at].key).collect();
-        self.phone_talk.todos.retain(|key, _| keys.contains(key));
-        self.phone_talk.tasks.retain(|key, _| keys.contains(key));
-        let mut running = HashSet::new();
-        for index in opened {
-            let key = self.core.agents[index].key.clone();
-            self.refresh_phone_todos(&key);
-            let tasks = self.core.tasks_of(index, now);
-            let rows: Vec<Value> = tasks
-                .iter()
-                .filter(|task| task.state == tasks::TaskState::Running)
-                .map(|task| {
-                    running.insert(task.id.id.clone());
-                    self.phone_task(task)
-                })
-                .collect();
-            self.phone_talk.tasks.insert(key, json!(rows));
-        }
-        if !running.is_empty() {
-            self.ctx.request_repaint_after(TASK_TICK);
-        }
-        self.phone_talk.started.retain(|id, _| running.contains(id));
-    }
-
-    fn refresh_phone_todos(&mut self, key: &str) {
-        let revision = self.core.memo.revision();
-        if (self.phone_talk.todos.get(key)).is_some_and(|(seen, _)| *seen == revision) {
-            return;
-        }
-        let lists = self.core.memo.lists(key, false).unwrap_or_default();
-        let rows: Vec<Value> = memo::todo_progress(&lists)
-            .iter()
-            .map(|list| {
-                let cards: Vec<Value> = list
-                    .cards
-                    .iter()
-                    .map(|(title, mark)| {
-                        let mark = match mark {
-                            memo::TodoMark::Done => "done",
-                            memo::TodoMark::Current => "current",
-                            memo::TodoMark::Pending => "pending",
-                        };
-                        json!({ "title": title, "mark": mark })
-                    })
-                    .collect();
-                json!({
-                    "id": list.list,
-                    "name": list.name,
-                    "done": list.done,
-                    "total": list.total,
-                    "current": list.current(),
-                    "cards": cards,
-                })
-            })
-            .collect();
-        self.phone_talk
-            .todos
-            .insert(key.to_owned(), (revision, json!(rows)));
-    }
-
-    fn phone_task(&mut self, task: &tasks::Task) -> Value {
-        let started = task.elapsed.map(|elapsed| {
-            let start = store::now_secs().saturating_sub(elapsed.max(0.0) as u64);
-            *(self.phone_talk.started)
-                .entry(task.id.id.clone())
-                .or_insert(start)
-        });
-        json!({
-            "id": task.id.id,
-            "kind": self.core.l.t(task.id.kind.label_key()),
-            "icon": match task.id.kind {
-                tasks::TaskKind::Command => "terminal",
-                tasks::TaskKind::Workflow | tasks::TaskKind::Delegate => "branch",
-            },
-            "name": first_line(&task.name),
-            "progress": tasks::progress_text(&task.progress, &self.core.l),
-            "started": started,
-            "stoppable": task.stoppable(),
-            "stopping": task.stopping,
-        })
-    }
-
-    /// 会話の頭に足す物。
-    pub(super) fn phone_talk_head(&self, index: usize) -> Value {
-        let agent = &self.core.agents[index];
-        let kept = |found: Option<&Value>| found.cloned().unwrap_or_else(|| json!([]));
-        let (tokens, window) = self.core.context_usage_of(index);
-        json!({
-            "todos": kept(self.phone_talk.todos.get(&agent.key).map(|(_, rows)| rows)),
-            "tasks": kept(self.phone_talk.tasks.get(&agent.key)),
-            "context": (tokens * 100).checked_div(window).unwrap_or(0).min(999),
-            "translates": self.core.translations.borrow().available(),
-        })
-    }
-
     /// エージェントの画面に出す、会話の様子（コンテキストの量・オンライン・追加フォルダ）。
     pub(super) fn talk_info(&mut self, index: usize, now: f64) -> Value {
         let tasks: Vec<Value> = (self.core.tasks_of(index, now).iter())
             .map(|task| {
-                let mut row = self.phone_task(task);
+                let mut row = self.core.phone_task(task);
                 if task.state != tasks::TaskState::Running {
                     row["state"] = json!(self.core.l.t(task.state.label_key()));
                 }
@@ -175,7 +65,7 @@ impl TanacodeApp {
             "online": online,
             "exports": !agent.items.is_empty(),
             "tasks": tasks,
-            "walk": self.phone_code_head(index)["walk"],
+            "walk": self.core.phone_code_head(index)["walk"],
             "folders": agent
                 .added_folders
                 .iter()
@@ -387,7 +277,7 @@ impl TanacodeApp {
         let text = match PhonePlace::parse(place) {
             Some(place) => place
                 .posts()
-                .and_then(|(id, _)| self.phone_channel(id))
+                .and_then(|(id, _)| self.core.phone_channel(id))
                 .and_then(|index| self.core.channels[index].find_any(row))
                 .filter(|post| !post.deleted())
                 .map(|post| post.text.clone()),

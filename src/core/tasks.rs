@@ -13,6 +13,9 @@ use crate::{
 };
 use std::collections::{HashMap, HashSet};
 
+/// タスクが動いている間、経過時間と出力を描き直す間隔。
+pub(crate) const TASK_TICK: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// パネルに出す、終わったものの数の上限（会話の履歴から読んだものが溜まっても重くしない）。
 pub(crate) const MAX_FINISHED: usize = 50;
 

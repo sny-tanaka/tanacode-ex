@@ -1211,13 +1211,21 @@ fn closes(core: &mut Core) -> usize {
         .count()
 }
 
+/// エディタに残っている、保存していない内容。
+fn unsaved() -> Unsaved {
+    [(PathBuf::from("draft.txt"), 1)].into()
+}
+
 /// 画面の代わりに、閉じる要求が通った後の処理を行います。
 fn leave(core: &mut Core) {
-    assert_eq!(core.request_quit(10.0), QuitAnswer::Ready);
+    assert_eq!(core.request_quit(10.0, &Unsaved::new()), QuitAnswer::Ready);
     core.prepare_quit(&mut Shown::default());
     core.finish_quit();
     // 閉じる要求が重ねて届いても、もう一度は行わない。
-    assert_eq!(core.request_quit(11.0), QuitAnswer::Leaving);
+    assert_eq!(
+        core.request_quit(11.0, &Unsaved::new()),
+        QuitAnswer::Leaving
+    );
     core.finish_quit();
     assert_eq!(closes(core), 0);
 }
@@ -1268,9 +1276,9 @@ fn 作業中に閉じるときは確認し_やめれば続け_止めて閉じれ
     let (mut core, key) = core_to_quit(dir.path(), true);
     // 何度聞いても、選ぶまでは閉じない。
     for _ in 0..2 {
-        assert_eq!(core.request_quit(1.0), QuitAnswer::AskBusy);
+        assert_eq!(core.request_quit(1.0, &Unsaved::new()), QuitAnswer::AskBusy);
     }
-    core.abandon_update();
+    core.abandon_quit();
     core.tick(&Shown::default(), crate::store::now_secs());
     assert!(core.agents[0].busy && !core.quit.leaving);
     assert_eq!(closes(&mut core), 0);
@@ -1290,7 +1298,10 @@ fn 片付け中に閉じるときは_終わるか上限を過ぎるまで待ち_
         let dir = tempfile::tempdir().unwrap();
         let (mut core, _) = core_to_quit(dir.path(), false);
         core.cleaning_worktrees.insert("coder".to_owned());
-        assert_eq!(core.request_quit(1.0), QuitAnswer::WaitCleanup);
+        assert_eq!(
+            core.request_quit(1.0, &Unsaved::new()),
+            QuitAnswer::WaitCleanup
+        );
         let told = core.l.t("worktree_cleaning_quit");
         assert_eq!(core.take_effects(), [Effect::Info(told)]);
         let at = |now: f64| Shown {
@@ -1323,7 +1334,10 @@ fn 更新して閉じるときは_区切りで止めて続きを予約し_未保
     core.updater = Some(Updater::ready_for_test("9.9.9"));
     let secs = crate::store::now_secs();
     let shown = Shown::default();
-    assert_eq!(core.request_quit(1.0), QuitAnswer::WaitPause);
+    assert_eq!(
+        core.request_quit(1.0, &Unsaved::new()),
+        QuitAnswer::WaitPause
+    );
     core.tick(&shown, secs);
     assert_eq!(closes(&mut core), 0);
     // 区切りで止まったら、閉じるよう 1 度だけ頼む。
@@ -1335,7 +1349,7 @@ fn 更新して閉じるときは_区切りで止めて続きを予約し_未保
     assert_eq!(closes(&mut core), 1);
     assert_eq!(update_resumes(&core, &key), 1);
     // 未保存のファイルで画面が止めた。待つ間も、続きを始めない。
-    core.quit_blocked();
+    assert_eq!(core.request_quit(1.0, &unsaved()), QuitAnswer::AskUnsaved);
     core.receive(&mut Shown::default());
     core.tick(&shown, secs + 60);
     assert!(!core.agents[0].busy);
@@ -1356,7 +1370,7 @@ fn 起動し直しは_重ねて頼まれても_1_度だけで_やめれば行わ
     core.begin_update_wait(0.0, AfterWait::Relaunch);
     core.begin_update_wait(0.0, AfterWait::Relaunch);
     assert_eq!(closes(&mut core), 1);
-    core.quit_blocked();
+    assert_eq!(core.request_quit(1.0, &unsaved()), QuitAnswer::AskUnsaved);
     core.begin_update_wait(1.0, AfterWait::Relaunch);
     assert_eq!(closes(&mut core), 1);
     leave(&mut core);
@@ -1384,7 +1398,10 @@ fn 更新せずに止めて閉じたら_入れ替えず_続きの予約も残さ
     let (mut core, key) = core_to_quit(dir.path(), true);
     core.settings.update_on_quit = true;
     core.updater = Some(Updater::ready_for_test("9.9.9"));
-    assert_eq!(core.request_quit(1.0), QuitAnswer::WaitPause);
+    assert_eq!(
+        core.request_quit(1.0, &Unsaved::new()),
+        QuitAnswer::WaitPause
+    );
     core.agents[0].tx.send(UiEvent::Paused).unwrap();
     core.receive(&mut Shown::default());
     core.quit_without_update();
@@ -1453,4 +1470,21 @@ fn 終了の停止の本体() {
         news.filter(|message| message.by == By::Background).count(),
         1
     );
+}
+
+#[test]
+fn 作業中の確認が消えても_更新の待ち合わせから閉じに行っていれば_起動し直しをやめない() {
+    use crate::{runtime::UiEvent, update_wait::AfterWait};
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, _) = core_to_quit(dir.path(), true);
+    assert_eq!(core.request_quit(1.0, &Unsaved::new()), QuitAnswer::AskBusy);
+    core.begin_update_wait(2.0, AfterWait::Restart);
+    core.agents[0].tx.send(UiEvent::Paused).unwrap();
+    core.receive(&mut Shown::default());
+    core.busy_ended();
+    core.tick(&Shown::default(), crate::store::now_secs());
+    core.busy_ended();
+    assert_eq!(closes(&mut core), 1);
+    leave(&mut core);
+    assert_eq!(RELAUNCHED.get(), 1);
 }

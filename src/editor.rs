@@ -19,6 +19,7 @@ use crate::{
 };
 use eframe::egui::{self, FontId, Frame, RichText, Sense, Ui};
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -545,6 +546,21 @@ impl Editor {
     /// 保存していない変更があるファイルの数。
     pub(crate) fn unsaved_count(&self) -> usize {
         self.tabs.iter().filter(|tab| tab.dirty()).count()
+    }
+
+    /// 保存していない変更があるファイルと、その内容のハッシュ。
+    pub(crate) fn unsaved(&self) -> crate::core::Unsaved {
+        let texts = self.tabs.iter().filter_map(|tab| match &tab.body {
+            Body::Text(file) if file.dirty() => Some((&tab.path, &file.text)),
+            _ => None,
+        });
+        texts
+            .map(|(path, text)| {
+                let mut hasher = DefaultHasher::new();
+                text.hash(&mut hasher);
+                (path.clone(), hasher.finish())
+            })
+            .collect()
     }
 
     /// 保存していない変更をすべて保存します。保存できなかったもの（衝突を含む）があれば false。

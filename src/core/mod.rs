@@ -75,7 +75,7 @@ pub(crate) use publish::{BODY_PREVIEW_CHARS, Followers, NewPost, body_preview, o
 pub(crate) use publish::{PLACE_THREAD_CHARS, PREVIEWS_MADE, post_in_history};
 #[cfg(test)]
 pub(crate) use quit::CLEANUP_EXIT_WAIT;
-pub(crate) use quit::QuitAnswer;
+pub(crate) use quit::{QuitAnswer, Unsaved};
 #[cfg(test)]
 pub(crate) use resumes::usage_limit_notice;
 pub(crate) use schedule::ScheduleChange;

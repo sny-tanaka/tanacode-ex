@@ -58702,6 +58702,74 @@ mod tests {
             .unwrap_or_default()
     }
 
+    /// MCP の接続を待つ文が入力欄にあるアプリ。`connects` なら、つながって送れる。
+    fn app_waiting_for_mcp(dir: &std::path::Path, connects: bool) -> TanacodeApp {
+        let mut app = ollama_app(dir);
+        app.select_agent(0);
+        if connects {
+            connect_review_prompt(&mut app);
+        }
+        let text = "/mcp__github__pr_review 456".to_owned();
+        app.shown_view_mut().input.clone_from(&text);
+        app.shown_view_mut().waiting_prompt = Some((1, text));
+        app.agent_mut().connect_wait = Some(1);
+        app.agent_mut().mcp_connecting = true;
+        app
+    }
+
+    /// 接続を待っていた文は、`Core::step` の後に画面が送り直す。同じ回に閉じる要求が届いても、始まる作業を見落とさない。
+    #[test]
+    fn 閉じる要求と同じ回に_mcp_の接続が終わっても_送り直した作業の確認を出す() {
+        use egui::ViewportCommand::{CancelClose, Close};
+        for connects in [true, false] {
+            let dir = workspace();
+            let mut app = app_waiting_for_mcp(dir.path(), connects);
+            app.agent().tx.send(UiEvent::McpConnected).unwrap();
+            let commands = hidden_logic(&mut app, true);
+            // この回は閉じず、閉じるよう頼み直す。
+            assert!(commands.contains(&CancelClose) && commands.contains(&Close));
+            assert!(!app.core.quit.leaving && !app.quit_busy_dialog);
+            assert_eq!(app.agent().busy, connects, "{}", app.last_error);
+            // 次の回は、また別の接続が終わっても必ず判定する。
+            app.agent_mut().connect_wait = Some(2);
+            app.agent().tx.send(UiEvent::McpConnected).unwrap();
+            let commands = hidden_logic(&mut app, true);
+            assert_eq!(app.quit_busy_dialog, connects);
+            assert_eq!(app.core.quit.leaving, !connects);
+            assert_eq!(commands.contains(&CancelClose), connects);
+            assert!(!commands.contains(&Close));
+        }
+    }
+
+    /// 更新の待ちが終わる回に接続が終わったら、待っている間に送った文と同じく受け箱に入れてから、待ちを終える。
+    #[test]
+    fn 更新の待ちが終わる回に_mcp_の接続が終わっても_送り直した文は受け箱に入る() {
+        for connects in [true, false] {
+            let dir = workspace();
+            let mut app = app_waiting_for_mcp(dir.path(), connects);
+            app.invite_new_agent(0, None, None);
+            // もう 1 人の作業が終わるのを待っていて、同じ回に終わる。
+            app.core.agents[1].busy = true;
+            app.core
+                .begin_update_wait(0.0, crate::update_wait::AfterWait::Restart);
+            assert!(app.core.update_wait.is_some());
+            app.core.agents[1].tx.send(UiEvent::Finished).unwrap();
+            app.agent().tx.send(UiEvent::McpConnected).unwrap();
+            let commands = hidden_logic(&mut app, false);
+            assert!(app.core.update_wait.is_some());
+            assert!(!commands.contains(&egui::ViewportCommand::Close));
+            assert!(!app.agent().busy);
+            // 待つ間は、接続に失敗した文も受け箱に入れる（始めるときにつなぎ直して探す）。
+            assert_eq!(app.agent().inbox.len(), 1, "{}", app.last_error);
+            // 次の回は、また別の接続が終わっても必ず進む。
+            app.agent_mut().connect_wait = Some(2);
+            app.agent().tx.send(UiEvent::McpConnected).unwrap();
+            let commands = hidden_logic(&mut app, false);
+            assert!(app.core.update_wait.is_none());
+            assert!(commands.contains(&egui::ViewportCommand::Close));
+        }
+    }
+
     #[test]
     fn 未保存のファイルで止まった後にもう一度閉じると_下書きも保存し_起動し直しは_1_度だけ() {
         use std::sync::atomic::{AtomicUsize, Ordering};

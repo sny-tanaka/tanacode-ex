@@ -621,9 +621,7 @@ impl Core {
         index: usize,
         post: &crate::scheduled::ScheduledPost,
     ) -> Option<String> {
-        post.parent
-            .clone()
-            .filter(|root| self.channels[index].find_any(root).is_some())
+        super::scheduled_root(&self.channels[index], post)
     }
 
     /// 知らせる時刻が来た「後で見る」投稿を、右下の知らせで知らせます（ほかのアプリを見ていれば OS の通知も。

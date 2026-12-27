@@ -79,6 +79,7 @@ fn sample() -> Sample {
     let own = dir.path().join("own");
     std::fs::create_dir(&own).unwrap();
     app.core.agents[2].workspace = Some(own);
+    app.update_public();
     for at in 0..app.core.agents.len() {
         let member = Member::Agent(app.core.agents[at].key.clone());
         app.set_avatar(&member, Some(Avatar::Template(at)));
@@ -780,6 +781,7 @@ fn sample_more() -> Sample {
         .core
         .add_agent(Some(sample.dir.path().to_owned()), "no-channel");
     app.core.agents[alone].key = store::new_id();
+    app.update_public();
     let member = Member::Agent(app.core.agents[alone].key.clone());
     app.set_avatar(&member, Some(Avatar::Template(6)));
     sample

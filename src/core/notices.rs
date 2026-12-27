@@ -6,6 +6,7 @@ use super::{
 use crate::{
     channel::Member, notice::NotificationKind, remote_push::Waiting, store, tools::truncate_chars,
 };
+use std::sync::atomic::{AtomicU64, Ordering};
 
 impl Core {
     /// 右下に知らせを積みます（新しいものを先頭に、`MAX_NOTICES` まで。あふれたら古いものから落とす）。ほかのアプリを
@@ -31,7 +32,9 @@ impl Core {
         text: &str,
         kind: NotificationKind,
     ) -> MentionNotice {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
         MentionNotice {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
             kind,
             channel: self.channels[index].id.clone(),
             root,
@@ -64,10 +67,19 @@ impl Core {
     /// チャンネルを開いた。そのチャンネル直下の知らせは読んだことにして外し、最初の未読の投稿（「ここから未読」の線を引く
     /// 所）を返します。
     pub(crate) fn open_channel_top(&mut self, index: usize) -> Option<String> {
-        let channel = &self.channels[index];
-        self.notices
-            .retain(|notice| notice.channel != channel.id || notice.root.is_some());
-        channel.first_unread(crate::channel::ReadPlace::Top)
+        let id = self.channels[index].id.clone();
+        self.drop_notices(&id, None);
+        self.channels[index].first_unread(crate::channel::ReadPlace::Top)
+    }
+
+    /// 場所（スレッドの根。チャンネル直下なら `None`）の知らせを外します。
+    pub(crate) fn drop_notices(&mut self, channel: &str, root: Option<&str>) {
+        let here =
+            |notice: &MentionNotice| notice.channel == channel && notice.root.as_deref() == root;
+        // 外す物が無ければ書き換えない（書き換えると、公開する分を作り直す）。
+        if self.notices.iter().any(here) {
+            self.notices.retain(|notice| !here(notice));
+        }
     }
 
     /// その場所（チャンネルか、開いているスレッド）を見ているか。ほかのアプリを使っている間は、開いていても見ていない。

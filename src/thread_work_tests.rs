@@ -107,6 +107,7 @@ fn スレッドには_そのスレッドの依頼で作業中のエージェン�
     let (mut app, [first, second], _dir) = app();
     work(&mut app, 1, &first);
     work(&mut app, 2, &second);
+    app.update_public();
     app.open_thread(first.clone());
     assert_eq!(app.thread_work(0, &first).len(), 1);
     let mut harness = harness(app);
@@ -132,6 +133,7 @@ fn 開いているスレッドの作業は_チャンネルの末尾に出さず_
     let (mut app, [first, second], _dir) = app();
     work(&mut app, 1, &first);
     work(&mut app, 2, &second);
+    app.update_public();
     app.open_thread(first);
     let mut harness = harness(app);
     let started = |harness: &Harness<'static, TanacodeApp>, name: &str| {
@@ -149,6 +151,7 @@ fn 開いているスレッドの作業は_チャンネルの末尾に出さず_
 fn 行が出た直後と_並びが変わった直後のクリックでは停止しない() {
     let (mut app, [first, _], _dir) = app();
     work(&mut app, 1, &first);
+    app.update_public();
     app.open_thread(first.clone());
     let mut harness = harness(app);
     harness.get_by_label("@a を停止").click();
@@ -220,6 +223,7 @@ fn マスターが確認に答えるターンと_1_対_1_の作業は_スレッ�
 fn 左の一覧とショートカットと名前の検索のどれで戻っても_開いていたスレッドを開く() {
     let (mut app, [first, _], _dir) = app();
     let name = app.core.channels[0].name.clone();
+    app.update_public();
     app.open_thread(first.clone());
     app.select_agent(0);
     let mut harness = harness(app);
@@ -257,6 +261,7 @@ fn 左の一覧とショートカットと名前の検索のどれで戻って�
 fn 見出しの_x_で閉じたスレッドは_チャンネルに戻っても開かない() {
     let (mut app, [first, _], _dir) = app();
     let name = app.core.channels[0].name.clone();
+    app.update_public();
     app.open_thread(first);
     let mut harness = harness(app);
     harness.get_by_label("スレッドを閉じる").click();
@@ -361,6 +366,7 @@ fn 次に始まる依頼が無ければ_停止のあとに続けて始めると�
         reason: DeliveryReason::Typed(typed),
     };
     app.core.agents[1].inbox.push_back(held);
+    app.update_public();
     app.open_thread(first);
     let mut harness = harness(app);
     harness.get_by_label("@a を停止");
@@ -382,6 +388,7 @@ fn 次に始まる依頼が無ければ_停止のあとに続けて始めると�
 fn 会話を見て同じスレッドに戻った直後のクリックでも停止しない() {
     let (mut app, [first, _], _dir) = app();
     work(&mut app, 1, &first);
+    app.update_public();
     app.open_thread(first);
     let mut harness = harness(app);
     settle(&mut harness);
@@ -401,6 +408,7 @@ fn 会話を見て同じスレッドに戻った直後のクリックでも停�
 #[test]
 fn 離れている間に消えたスレッドは_開き直さない() {
     let (mut app, [first, _], _dir) = app();
+    app.update_public();
     app.open_thread(first);
     app.select_agent(1);
     app.last_threads
@@ -525,6 +533,7 @@ fn 確認待ちに答えたあとも_並びの続きへ進む() {
 #[test]
 fn 確認待ちが無ければ_場所を変えずにそう知らせる() {
     let (mut app, [first, _], _dir) = app();
+    app.update_public();
     app.open_thread(first.clone());
     let mut harness = harness(app);
     next_await(&mut harness);

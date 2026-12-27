@@ -161,7 +161,7 @@ use crate::{
     saved::Saved,
     scheduled::{Message, Origin, Scheduled, ScheduledPost},
     settings::Settings,
-    shared::Kept,
+    shared::{Kept, Tracked},
     status::{Presence, UserStatus},
     store::StoredTemplate,
     thread_name::ThreadNames,
@@ -345,7 +345,7 @@ pub(crate) struct Core {
     usage_resume_bases: HashMap<String, (u64, u64)>,
     usage_resume_seq: u64,
     /// 開いている（アーカイブしていない）チャンネル。
-    pub channels: Vec<Channel>,
+    pub channels: Tracked<Channel>,
     /// 後で見る投稿（`crate::saved`。受信箱の「後で」に並べ、時刻が来たら知らせる）。
     pub saved: Kept<Saved>,
     /// 人がスレッドに付けた名前（`crate::thread_name`。場所の名前・スレッドの見出し・スレッドの行・⌘K に出す）。
@@ -423,7 +423,7 @@ pub(crate) struct Core {
     /// 画面が動いていない間も進む時計。
     pub clock: Clock,
     pub l: L10n,
-    pub agents: Vec<Agent>,
+    pub agents: Tracked<Agent>,
     pub next_agent_id: u64,
     /// アーカイブした（チャンネルから抜けた）エージェント。過去の投稿の名前と、名前の重なりに使います。
     pub archived_agents: Kept<HashMap<String, ArchivedAgent>>,
@@ -610,7 +610,7 @@ impl Core {
             wakeup_revision: u64::MAX,
             usage_resume_bases: HashMap::new(),
             usage_resume_seq: 0,
-            channels,
+            channels: channels.into(),
             saved: Kept::new(saved),
             thread_names: Kept::new(thread_names),
             post_archive,
@@ -649,7 +649,7 @@ impl Core {
             clock: Clock::default(),
             l,
             next_agent_id: agents.len() as u64 + 1,
-            agents,
+            agents: agents.into(),
             archived_agents: Kept::new(archived_agents),
             works: Default::default(),
             conversations_needed: HashMap::new(),

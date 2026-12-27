@@ -44167,6 +44167,14 @@ mod tests {
             }
             let mut harness = harness(app);
             harness.run_steps(3);
+            // 場面どおりに開いていること（開けないと、"channel" と同じ場面を試すだけになる）。
+            let app = harness.state();
+            assert_eq!(app.shown_thread().is_some(), case == "thread", "{case}");
+            assert_eq!(
+                matches!(app.view(), View::Agent(_)),
+                case == "agent",
+                "{case}"
+            );
             if case != "header" {
                 harness.get_by_label("# general").click_secondary();
                 harness.run_steps(3);

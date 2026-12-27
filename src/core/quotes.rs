@@ -122,7 +122,7 @@ impl Rows<'_> {
         now: u64,
     ) -> QuoteView {
         let found = place(self.marks, id)
-            .and_then(|at| Some((at, self.items.get(at)?)))
+            .and_then(|at| Some((at, &**self.items.get(at)?)))
             .and_then(|(at, item)| Some((at, item, quotable(item)?)));
         let Some((at, item, text)) = found else {
             return QuoteView {
@@ -134,7 +134,7 @@ impl Rows<'_> {
                 clock: None,
             };
         };
-        let mine = matches!(**item, ChatItem::User(_));
+        let mine = matches!(item, ChatItem::User(_));
         let (author, name) = if mine { &people.user } else { &people.agent };
         // 時刻の分からない古い行は、時刻を空にする（飛べることは変わらない）。
         let clock = self.times.get(at).filter(|at| **at > 0);

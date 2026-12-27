@@ -532,3 +532,27 @@ fn コンテキストの量は_会話を出している間だけ公開し_履歴
     harness.run_steps(2);
     assert_eq!(used(harness.state()), None);
 }
+
+#[test]
+fn 見出しで変えた名前は_変えられたときだけ入力欄を閉じる() {
+    let (mut app, _, _dir) = app();
+    app.select_agent(1);
+    let key = app.core.agents[1].key.clone();
+    let other = app.core.agents[2].name.clone();
+    app.renaming = Some((1, "書きかけ".to_owned()));
+    let rename = |name: &str| {
+        Command::Talk(TalkCommand::Rename {
+            agent: key.clone(),
+            name: name.to_owned(),
+        })
+    };
+    // ほかのメンバーと同じ名前にはできないので、欄は開いたまま。
+    app.request(rename(&other));
+    app.show_effects();
+    assert_ne!(app.core.agents[1].name, other);
+    assert!(app.renaming.is_some());
+    app.request(rename("front"));
+    app.show_effects();
+    assert_eq!(app.core.agents[1].name, "front");
+    assert!(app.renaming.is_none());
+}

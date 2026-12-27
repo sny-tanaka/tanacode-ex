@@ -1,7 +1,7 @@
 //! 古いアーカイブの片付け。取り消せない削除なので、消す条件は `archive_retention::decide` だけで決めます。
 
 use super::{Core, Effect, worktrees::InUseCheck};
-use crate::{archive_retention, db::Db, scheduled::Scheduled, store, worktree};
+use crate::{archive_retention, db::Db, l10n::L10n, scheduled::Scheduled, store, worktree};
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
@@ -70,7 +70,7 @@ pub(crate) fn gate_allows_delete(
 /// 届くまでは前の見通しを出す（ちらつかせない）。
 #[derive(Default)]
 pub(crate) struct PreviewCache {
-    pub shown: archive_retention::Preview,
+    pub shown: Arc<archive_retention::Preview>,
     /// 今の見通しを数えた時刻（画面の時計）。`None` なら次に描くときに数え直す。
     pub at: Option<f64>,
     /// 別のスレッドで数えている最中の結果の受信側。
@@ -82,6 +82,11 @@ impl PreviewCache {
     pub(crate) fn forget(&mut self) {
         self.at = None;
         self.loading = None;
+    }
+
+    fn fresh(&self, now: f64) -> bool {
+        self.at
+            .is_some_and(|at| now - at < archive_retention::PREVIEW_REFRESH_SECS)
     }
 }
 
@@ -427,11 +432,16 @@ impl Core {
     /// 見通しを数え直す頃か（アーカイブ・復元・削除・設定の変更の後と、`PREVIEW_REFRESH_SECS` ごと）。別のスレッドで数えた
     /// 結果が届いていれば、先に受け取ります。
     pub(crate) fn preview_is_old(&mut self, now: f64) -> bool {
-        use archive_retention::PREVIEW_REFRESH_SECS;
+        self.receive_preview(now);
+        !self.prune_preview.fresh(now) && self.prune_preview.loading.is_none()
+    }
+
+    /// 別のスレッドで数え終わった見通しを受け取ります。
+    fn receive_preview(&mut self, now: f64) {
         if let Some(receiver) = &self.prune_preview.loading {
             match receiver.try_recv() {
                 Ok(shown) => {
-                    self.prune_preview.shown = shown;
+                    self.prune_preview.shown = Arc::new(shown);
                     self.prune_preview.at = Some(now);
                     self.prune_preview.loading = None;
                 }
@@ -439,11 +449,6 @@ impl Core {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        let fresh = self
-            .prune_preview
-            .at
-            .is_some_and(|at| now - at < PREVIEW_REFRESH_SECS);
-        !fresh && self.prune_preview.loading.is_none()
     }
 
     /// 見通しを数え直します（`decide` の結果から数える）。データベースとフォルダを読むので別のスレッドで数え、届くまでは
@@ -471,7 +476,8 @@ impl Core {
                     .as_ref()
                     .map(|db| build_candidates(db, &facts))
                     .unwrap_or_default();
-                self.prune_preview.shown = preview(&candidates, current, store::now_secs());
+                let shown = preview(&candidates, current, store::now_secs());
+                self.prune_preview.shown = Arc::new(shown);
                 self.prune_preview.at = Some(now);
             }
         }
@@ -746,6 +752,7 @@ impl Core {
 
     /// 古いアーカイブを片付ける頃なら片付けます（起動して `FIRST_DELAY_SECS` のあと、そのあとは `INTERVAL_SECS` ごと）。
     pub(crate) fn prune_archives_when_due(&mut self, now: f64) {
+        self.receive_preview(now);
         match self.prune_due(now) {
             PruneDue::No => {}
             // 前に消し始めて途中で止まったものは、最初の片付けを待たずにすぐ消し切る。
@@ -756,10 +763,15 @@ impl Core {
 
     /// 設定の画面に出す、消すものの見通し（`refresh_preview`）。
     pub(crate) fn archive_preview(&mut self, now: f64) -> archive_retention::Preview {
+        self.keep_preview_fresh(now);
+        archive_retention::Preview::clone(&self.prune_preview.shown)
+    }
+
+    /// 見通しが古ければ、数え直しを始めます。
+    pub(crate) fn keep_preview_fresh(&mut self, now: f64) {
         if self.preview_is_old(now) {
             self.refresh_preview(now);
         }
-        self.prune_preview.shown.clone()
     }
 
     /// 設定の日数より前に最後に動いた、アーカイブしたチャンネルを丸ごと消します（`now` は今の時刻・秒）。
@@ -946,19 +958,7 @@ impl Core {
         retention: crate::archive_retention::Retention,
         preview: &crate::archive_retention::Preview,
     ) -> String {
-        let text = match retention.days() {
-            Some(days) => self
-                .l
-                .t("archive_retention_days")
-                .replace("{count}", &days.to_string()),
-            None => self.l.t("archive_retention_never"),
-        };
-        let count = preview.counts[retention.index()];
-        if count == 0 {
-            return text;
-        }
-        let would = self.l.t("archive_retention_would_delete");
-        format!("{text} · {}", would.replace("{count}", &count.to_string()))
+        retention_label(&self.l, retention, preview)
     }
 
     /// 古いアーカイブを消す設定の下に出す文（決まり・次に消えるもの・残すもの）。
@@ -966,42 +966,67 @@ impl Core {
         &self,
         preview: &crate::archive_retention::Preview,
     ) -> Vec<String> {
-        use crate::archive_retention::Hold;
-        let separator = self.l.t("list_separator");
-        let mut lines = vec![self.l.t("archive_retention_help")];
-        if !preview.names.is_empty() {
-            // 名前はチャンネルなら `#名前`、エージェントなら `@名前` の形で届く。
-            lines.push(
-                self.l
-                    .t("archive_retention_next")
-                    .replace(
-                        "{delay}",
-                        &crate::archive_retention::first_delay_minutes().to_string(),
-                    )
-                    .replace(
-                        "{interval}",
-                        &crate::archive_retention::interval_hours().to_string(),
-                    )
-                    .replace("{names}", &preview.names.join(&separator)),
-            );
-        }
-        // 消す頃だが残すものを、わけごとの数で出す（作業中・予約・用意中・読み込んだまま・時刻が読めない）。
-        let held: Vec<String> = Hold::ALL
-            .iter()
-            .filter(|hold| preview.held[hold.index()] > 0)
-            .map(|hold| {
-                self.l
-                    .t(hold.label_key())
-                    .replace("{count}", &preview.held[hold.index()].to_string())
-            })
-            .collect();
-        if !held.is_empty() {
-            lines.push(
-                self.l
-                    .t("archive_retention_held")
-                    .replace("{reasons}", &held.join(&separator)),
-            );
-        }
-        lines
+        retention_lines(&self.l, preview)
     }
+}
+
+/// 古いアーカイブを消す日数の名前（今なら消える数があれば添える）。
+pub(crate) fn retention_label(
+    l: &L10n,
+    retention: crate::archive_retention::Retention,
+    preview: &crate::archive_retention::Preview,
+) -> String {
+    let text = match retention.days() {
+        Some(days) => l
+            .t("archive_retention_days")
+            .replace("{count}", &days.to_string()),
+        None => l.t("archive_retention_never"),
+    };
+    let count = preview.counts[retention.index()];
+    if count == 0 {
+        return text;
+    }
+    let would = l.t("archive_retention_would_delete");
+    format!("{text} · {}", would.replace("{count}", &count.to_string()))
+}
+
+/// 古いアーカイブを消す設定の下に出す文（決まり・次に消えるもの・残すもの）。
+pub(crate) fn retention_lines(
+    l: &L10n,
+    preview: &crate::archive_retention::Preview,
+) -> Vec<String> {
+    use crate::archive_retention::Hold;
+    let separator = l.t("list_separator");
+    let mut lines = vec![l.t("archive_retention_help")];
+    if !preview.names.is_empty() {
+        // 名前はチャンネルなら `#名前`、エージェントなら `@名前` の形で届く。
+        lines.push(
+            l.t("archive_retention_next")
+                .replace(
+                    "{delay}",
+                    &crate::archive_retention::first_delay_minutes().to_string(),
+                )
+                .replace(
+                    "{interval}",
+                    &crate::archive_retention::interval_hours().to_string(),
+                )
+                .replace("{names}", &preview.names.join(&separator)),
+        );
+    }
+    // 消す頃だが残すものを、わけごとの数で出す（作業中・予約・用意中・読み込んだまま・時刻が読めない）。
+    let held: Vec<String> = Hold::ALL
+        .iter()
+        .filter(|hold| preview.held[hold.index()] > 0)
+        .map(|hold| {
+            l.t(hold.label_key())
+                .replace("{count}", &preview.held[hold.index()].to_string())
+        })
+        .collect();
+    if !held.is_empty() {
+        lines.push(
+            l.t("archive_retention_held")
+                .replace("{reasons}", &held.join(&separator)),
+        );
+    }
+    lines
 }

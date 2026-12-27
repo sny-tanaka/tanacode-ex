@@ -1,15 +1,15 @@
 //! 会話を読む側（段階 5 の C1）が使う、公開する項目。
 
 use crate::{
-    channel::Member,
     core::{
-        Agent, CardPost, ChatItem, Core, PendingPermission, PendingQuestion, People, QueueHead,
-        Rows, ThreadNote, ToolRow, WorkflowView,
+        Agent, CardPost, ChatItem, Core, PendingPermission, PendingQuestion, QueueHead, Rows,
+        ThreadNote, ToolRow, WorkflowView,
     },
     elicitation::Asked,
     memo::MemoStore,
     permission::{Remembered, SharedPermissions},
     store::EntryMarks,
+    update_wait::AfterWait,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -36,6 +36,11 @@ public_part! {
                     && old.iter().zip(shown(core)).all(|(old, (at, _))| old.shows(core, at))
             }
         },
+        /// アップデートの区切りか、閉じるのを待っているなら、その後にすること。
+        hold: Option<AfterWait> = with {
+            make: hold,
+            same: |old: &Option<AfterWait>, core: &Core| *old == hold(core)
+        },
         /// エージェントとチャンネルのメモ。
         memo: MemoStore = copied(memo),
         /// 止めるを押して、終わるのを待っているバックグラウンドのコマンド（ID）。
@@ -59,6 +64,8 @@ agent_part! {
             news: u64,
             latest: u64,
             compacting: bool,
+            /// キャッシュから読んだ量。
+            cache_usage: Option<crate::provider::CacheUsage>,
             compact_failed: bool,
             reset_offer: bool,
             /// MCP の質問のカードを出したスレッド。
@@ -67,6 +74,8 @@ agent_part! {
             browser_post: Option<(u64, CardPost)>,
         }
         made {
+            /// モデルに渡した会話がある（圧縮できる）。
+            has_history: bool = |agent| !agent.history.is_empty(),
             /// 「今後は聞かない」とした物。
             permissions: PermissionsHandle = |agent| PermissionsHandle(agent.permissions.clone()),
             /// 答えを待っている、MCP サーバーの質問のカード。
@@ -235,7 +244,7 @@ impl Conversation {
         }
     }
 
-    /// 引用の中身と、行の持ち主を引くための形。
+    /// 引用した行を探す形。
     pub(crate) fn quote_rows(&self) -> Rows<'_> {
         Rows {
             items: &self.rows,
@@ -271,6 +280,10 @@ impl PartialEq for Conversation {
             && Arc::ptr_eq(&self.marks, &other.marks)
             && Arc::ptr_eq(&self.workflows, &other.workflows)
     }
+}
+
+fn hold(core: &Core) -> Option<AfterWait> {
+    core.update_holds().then(|| core.hold_after())
 }
 
 /// 画面に出している会話のエージェントと、その位置。
@@ -322,16 +335,6 @@ fn queues(core: &Core) -> impl Iterator<Item = AgentQueue> {
 }
 
 impl super::Public {
-    /// 1 対 1 の会話（エージェントの ID）の 2 人。
-    pub(crate) fn people(&self, agent: &str) -> Option<People> {
-        self.agent(agent)?;
-        let member = Member::Agent(agent.to_owned());
-        Some(People {
-            user: (Member::User, self.member_name(&Member::User)),
-            agent: (member.clone(), self.member_name(&member)),
-        })
-    }
-
     /// 画面に出している会話（エージェントの ID）。開いた直後で、まだ公開していなければ `None`。
     pub(crate) fn conversation(&self, agent: &str) -> Option<&Conversation> {
         let mut shown = self.talk.conversations.iter();
@@ -344,7 +347,6 @@ impl super::Public {
     }
 
     /// エージェント（ID）の、いまの作業と順番待ちの様子。作業中でなく、順番待ちも無ければ `None`。
-    #[allow(dead_code, reason = "入力欄とスレッドの作業の行を置き換えるときに読む")]
     pub(crate) fn queue(&self, agent: &str) -> Option<&AgentQueue> {
         self.talk.queues.iter().find(|queue| queue.agent == agent)
     }

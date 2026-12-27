@@ -1,14 +1,9 @@
 app.rs agent 1 共有
-app.rs agent_header 5
-app.rs agent_mut 1 共有
-app.rs agent_tray 7
-app.rs agent_view 1 共有
 app.rs agent_view_mut 1 共有
 app.rs answer_card 1 共有
 app.rs close_past_plans 1 共有
 app.rs conversation_mentions 2
 app.rs current_kind 1 共有
-app.rs drop_stale_drafts 1
 app.rs read_conversation 1 共有
 app.rs read_retry_in 1 共有
 app.rs read_stopped_works 3 共有

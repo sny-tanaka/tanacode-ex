@@ -14,25 +14,9 @@ use crate::channel::Attached;
 use crate::core::QUEUE_HEAD;
 use crate::core::SKILL_HEAD;
 use crate::core::card_line;
-pub(super) use crate::core::{Attachment, Outgoing, Placed};
+pub(super) use crate::core::{Attachment, Placed};
 pub(super) use crate::post_file::Shown;
 use crate::post_file::{self, Copying, State};
-
-/// 入力欄に戻した画像の、保存先に残っている写し。
-#[must_use]
-pub(super) struct StoredCopies {
-    dir: Option<PathBuf>,
-    names: Vec<String>,
-}
-
-impl StoredCopies {
-    /// 写しを消します。
-    pub(super) fn remove(self) {
-        if let Some(dir) = &self.dir {
-            crate::post_image::remove(dir, &self.names);
-        }
-    }
-}
 
 /// 保存先の添付 1 つを、送る前の形で開きます。
 fn reopen(dir: &Path, name: &str) -> Option<Attachment> {
@@ -304,7 +288,8 @@ impl TanacodeApp {
 
     fn start_copy(&self, name: &str, source: post_file::Source) -> Result<Attachment, String> {
         let ctx = self.ctx.clone();
-        let dir = self.core.post_images_dir.as_deref();
+        let public = self.snapshot();
+        let dir = public.post_images_dir.as_deref();
         Copying::start(dir, name, source, move || ctx.request_repaint())
             .map(Attachment::File)
             .map_err(|error| format!("{name}: {error}"))
@@ -340,6 +325,40 @@ impl TanacodeApp {
         self.inserted_text.remove(key);
     }
 
+    /// 入力欄（`key`）から、送った物 `sent` だけを外します。同時に書き換えた文と、加えた添付、チップ、引用は残します。
+    pub(super) fn remove_sent(&mut self, key: &ComposerKey, sent: &Written) {
+        let input = self.composer_text(key);
+        if *input == sent.body {
+            input.clear();
+            self.inserted_text.remove(key);
+        }
+        // 同じ物を後からもう 1 つ加えていることもあるので、送った数だけ外す。
+        if let Some(mut list) = self.attachments.remove(key) {
+            for item in &sent.items {
+                let item = item.settled();
+                if let Some(index) = list.iter().position(|kept| kept.settled() == item) {
+                    forget(&self.ctx, &[list.remove(index)]);
+                }
+            }
+            if !list.is_empty() {
+                self.attachments.insert(key.clone(), list);
+            }
+        }
+        if let Some(mut pastes) = self.pastes.remove(key) {
+            for paste in &sent.pastes {
+                if let Some(index) = pastes.iter().position(|kept| kept == paste) {
+                    pastes.remove(index);
+                }
+            }
+            if !pastes.is_empty() {
+                self.pastes.insert(key.clone(), pastes);
+            }
+        }
+        if self.quotes.get(key) == sent.quote.as_ref() {
+            self.quotes.remove(key);
+        }
+    }
+
     /// 裏の糸が終えた物を片付けます。依頼に中身を添えられる画像だった物は画像にし、読めなかった・写せなかった物は入力欄から
     /// 外して、わけを知らせます（あれば真を返す）。「保存」の結果も知らせます（フレームごと。どれも、裏の糸が終わったときに
     /// 描き直しを頼む）。
@@ -350,7 +369,7 @@ impl TanacodeApp {
             for item in list.iter_mut() {
                 if let Attachment::File(file) = item
                     && file.state() == State::Ready
-                    && let Some(image) = file.take_image()
+                    && let Some(image) = file.image()
                 {
                     *item = Attachment::Image(image);
                 }
@@ -373,7 +392,7 @@ impl TanacodeApp {
             match saved {
                 Ok(name) => {
                     // 作業フォルダの中に保存したかもしれない。
-                    self.core.post_files.lock().refresh();
+                    self.snapshot().post_files.lock().refresh();
                     self.notify_ok(self.public.l.t("attached_saved").replace("{name}", &name));
                 }
                 Err(error) => self.notify_failure("attached_save_failed", error),
@@ -439,37 +458,39 @@ impl TanacodeApp {
 
     /// 入力欄（`key`）に戻した画像の写しを、下書きに保存できるまで残します。1 対 1 の会話の欄は下書きに保存しないので、
     /// すぐに消します。
-    pub(super) fn keep_copies(&mut self, key: &ComposerKey, copies: StoredCopies) {
+    pub(super) fn keep_copies(&mut self, key: &ComposerKey, copies: Vec<String>) {
         match key {
-            ComposerKey::Agent(_) => copies.remove(),
-            ComposerKey::Channel(_) | ComposerKey::Thread(_) => self.returned_copies.push(copies),
+            ComposerKey::Agent(_) => {
+                if let Some(dir) = &self.snapshot().post_images_dir {
+                    crate::post_image::remove(dir, &copies);
+                }
+            }
+            ComposerKey::Channel(_) | ComposerKey::Thread(_) => self.returned_images.extend(copies),
         }
     }
 
     /// 保存先にある添付を開き、ファイルは送る前の名前に戻します。開けなかった物は、名前を知らせます。画像の写しは残し、
-    /// 一緒に返します。
+    /// その名前を一緒に返します。
     pub(super) fn open_stored(
         &mut self,
         names: &[String],
         image_names: &[String],
-    ) -> (Vec<Attachment>, StoredCopies) {
+    ) -> (Vec<Attachment>, Vec<String>) {
         let (mut items, mut lost) = (Vec::new(), Vec::new());
-        let mut copies = StoredCopies {
-            dir: self.core.post_images_dir.clone(),
-            names: Vec::new(),
-        };
+        let dir = self.snapshot().post_images_dir.clone();
+        let mut copies = Vec::new();
         let mut originals = image_names.iter();
         for name in names {
             let original = (!post_file::is_file(name))
                 .then(|| originals.next())
                 .flatten();
-            match copies.dir.as_deref().and_then(|dir| reopen(dir, name)) {
+            match dir.as_deref().and_then(|dir| reopen(dir, name)) {
                 Some(Attachment::Image(mut image)) => {
                     if let Some(original) = original {
                         image.name.clone_from(original);
                     }
                     items.push(Attachment::Image(image));
-                    copies.names.push(name.clone());
+                    copies.push(name.clone());
                 }
                 Some(item) => items.push(item),
                 None => lost.push(
@@ -559,6 +580,15 @@ fn opens_in_app(info: Option<post_file::Info>) -> bool {
         // カードの種類とエディタのタブは、同じ見分け（`pdf_view::has_magic`）を使う。
         post_file::Kind::Pdf => info.size <= crate::pdf_view::MAX_PDF_BYTES,
         _ => info.text && info.size <= crate::editor::MAX_FILE_BYTES,
+    }
+}
+
+/// 渡した添付のサムネイルの絵を忘れます（写しは消さない）。
+pub(super) fn forget_thumbnails(ctx: &egui::Context, items: &[Attachment]) {
+    for item in items {
+        if let Attachment::Image(image) = item {
+            composer::forget_thumbnails(ctx, [image]);
+        }
     }
 }
 

@@ -33,7 +33,7 @@ pub(crate) enum Route {
 
 impl Route {
     /// 「このセッションで許可」とスキルの `allowed-tools` では通さず、毎回確認する物か。取り消せない操作と、
-    /// 引数の名前から公開や反映かもしれないスクリプト。
+    /// 名前か引数から公開や反映かもしれないスクリプト。
     pub(crate) fn always_asks(self) -> bool {
         matches!(
             self,
@@ -202,7 +202,7 @@ pub(crate) enum CommandRisk {
     /// 設定に書かれたコマンドが動く。
     NoGitDir,
     /// スクリプトに渡した名前の一部に、公開や反映を表す語がある（`run.sh publish_with_images`）。関数の名前を渡しただけの
-    /// こともあるので判定に回し、決まらなければ人に聞く。
+    /// こともあるので判定に回し、決まらなければ人に聞く。スクリプトの名前か引数が `release` の語だけで当たる物も同じ。
     ScriptArgument,
 }
 

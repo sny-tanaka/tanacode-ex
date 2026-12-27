@@ -41,6 +41,10 @@ pub(crate) enum TalkCommand {
         id: String,
         quoted: bool,
     },
+    /// エージェント（ID）の CLI を立ち上げておくか。
+    SetOnline { agent: String, online: bool },
+    /// エージェント（ID）の名前を変える。変えられたら [`TalkEffect::Renamed`] で返し、変えられなければ理由を知らせる。
+    Rename { agent: String, name: String },
     /// 動いているタスクを止める。
     StopTask(TaskId),
     /// エージェント（ID）の「今後は聞かない」とした物を取り消す。
@@ -67,6 +71,8 @@ pub(crate) enum TalkCommand {
 pub(crate) enum TalkEffect {
     /// 投稿（ID）のカードに答えたので、書きかけの回答を捨てる。
     CardAnswered(String),
+    /// エージェント（ID）の名前を変えたので、名前の入力欄を閉じる。
+    Renamed(String),
     /// 書き出した HTML を保存する。
     Exported { name: String, html: String },
 }
@@ -117,6 +123,22 @@ impl Core {
                     && quoted
                 {
                     self.save_agent(index);
+                }
+            }
+            TalkCommand::SetOnline { agent, online } => {
+                if let Some(index) = self.agent_index(&agent) {
+                    if !online {
+                        self.go_offline(index);
+                    } else if let Err(key) = self.go_online(index) {
+                        self.effects.push(Effect::Error(self.l.t(key)));
+                    }
+                }
+            }
+            TalkCommand::Rename { agent, name } => {
+                if let Some(index) = self.agent_index(&agent)
+                    && self.rename_agent(index, &name)
+                {
+                    self.effects.push(Effect::Talk(TalkEffect::Renamed(agent)));
                 }
             }
             TalkCommand::StopTask(id) => self.stop_task(&id),

@@ -1517,7 +1517,7 @@ impl Agent {
                 self.news += 1;
             }
             // 利用枠の上限はアプリの側で受けて、再開の予約を入れる（`usage_limit_hit`）。
-            // 画面（`handle_events`）が受けて知らせるので、ここには来ない。
+            // 届いた物の反映（`Core::step`）が先に受けて知らせるので、ここには来ない。
             UiEvent::UsageLimit(_)
             | UiEvent::WarmUpFailed(_)
             | UiEvent::McpConnected

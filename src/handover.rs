@@ -5,6 +5,10 @@
 //!
 //! - モデルが答え始めたら（[`Handover::answering`]）、依頼と、それまでに会話に入ったツールの結果は渡った。入っていた投稿に
 //!   既読を付け、渡し終えた分を控えから外す（途中で圧縮が入っても、同じ文をもう一度渡さない）。
+//! - 会話を丸ごと送る接続（API）は、応答が始まった後でも、会話が長すぎると断ることがある。そのときは会話を作り直すので、
+//!   消えると取り戻せない物（前の依頼までに渡らなかった文、ツールで読んだ投稿の既読、知らせ）は、応答を最後まで
+//!   読めたら（[`Handover::read_through`]）届いたとする。途中で止めたか失敗しても、作り直さなければ会話に全部残るので、
+//!   作業の終わりに届いたとする。
 //! - 例外は 1 つだけ。CLI が依頼を受け取り、答え始める前に人が止めて、CLI がターンを自分で終えたときも、渡ったとする
 //!   （文が CLI の会話に残り、次の依頼で必ず読まれるため）。
 //! - それより前に終わった依頼は [`Undelivered`] として残し、次の依頼で渡す。Provider 側の会話を続けるときは、抜けた
@@ -569,6 +573,8 @@ struct State {
     taken: bool,
     /// モデルに渡った。
     delivered: bool,
+    /// 会話を丸ごと送る接続が答えを始め、まだ最後まで読んでいない。
+    answer_open: bool,
     /// ツールの結果に出したが、まだ結果が会話に入っていない投稿。
     held: Vec<ShownPost>,
     /// 結果が会話に入り、モデルの次の答えを待っている投稿。
@@ -577,6 +583,8 @@ struct State {
     news: Vec<HeldNews>,
     /// 作業の切れ目で会話に足し、まだモデルに届いていない依頼（会話の中の位置と中身。1 件だけ）。
     steered: Option<(usize, Undelivered)>,
+    /// 作業の途中で会話に入り、モデルがまだ読み終えていない依頼の文（1 件だけ）。会話を作り直すときに、全文を添え直す。
+    unread_steer: Option<String>,
     /// 作業の途中で、会話を自分で持つ接続（CLI）に渡し、届いたとまだ分からない依頼（1 件だけ）。
     passed: Option<Passed>,
     /// 渡した途中の依頼のうち、届いた物に添えてあった画像。
@@ -631,12 +639,27 @@ impl State {
 
     /// 依頼と、この依頼で渡す控えが、モデルに渡った。投稿を知らせ、渡し終えた分を外す。
     fn deliver(&mut self) {
+        if !self.delivered {
+            self.deliver_carried();
+        }
+        self.deliver_request();
+    }
+
+    /// この依頼がモデルに渡った。
+    fn deliver_request(&mut self) {
         if std::mem::replace(&mut self.delivered, true) {
             return;
         }
         if self.wrap_up_told {
             self.wrap_up_left = false;
         }
+        let read = self.request.take().and_then(Undelivered::read);
+        self.unsaved = Vec::new();
+        self.tell(read);
+    }
+
+    /// 前の依頼までに渡らなかった分がモデルに渡った。
+    fn deliver_carried(&mut self) {
         let mut read = Vec::new();
         if self.lent {
             let items = std::mem::take(&mut self.carried.items);
@@ -649,9 +672,25 @@ impl State {
                 }
             }
         }
-        read.extend(self.request.take().and_then(Undelivered::read));
-        self.unsaved = Vec::new();
         self.tell(read);
+    }
+
+    /// 作業の切れ目で会話に足した依頼がモデルに渡った。
+    fn deliver_steered(&mut self) {
+        if let Some((_, request)) = self.steered.take() {
+            self.unread_steer = Some(request.prompt.clone());
+            let _ = self.tx.send(UiEvent::Steer(News::Arrived));
+            self.tell(request.read());
+        }
+    }
+
+    /// 会話を丸ごと送る接続の答えが閉じた。送った物は、すべて渡った。
+    fn close_answer(&mut self) {
+        if std::mem::take(&mut self.answer_open) {
+            self.deliver_carried();
+            self.flush_tools();
+            self.unread_steer = None;
+        }
     }
 
     fn flush_tools(&mut self) {
@@ -692,10 +731,12 @@ impl Handover {
             wrap_up_told: false,
             taken: false,
             delivered: false,
+            answer_open: false,
             held: Vec::new(),
             recorded: Vec::new(),
             news: Vec::new(),
             steered: None,
+            unread_steer: None,
             passed: None,
             arrived_images: Vec::new(),
         }))))
@@ -878,9 +919,19 @@ impl Handover {
             for item in &mut state.carried.items {
                 item.at = None;
             }
+            // 読んだ投稿の本文も会話から消えたので、既読を付けない。
+            state.answer_open = false;
+            state.held = Vec::new();
+            state.recorded = Vec::new();
+            state.unread_steer = None;
             std::mem::take(&mut state.news)
         });
         drop(lost);
+    }
+
+    /// モデルが読み終えていない、途中の依頼の文。
+    pub(crate) fn unread_steer(&self) -> Option<String> {
+        self.state()?.unread_steer.clone()
     }
 
     /// ツールの結果に出した投稿を控える（結果を接続に返す前に呼ぶ）。
@@ -997,6 +1048,7 @@ impl Handover {
         if state.taken && end == End::Settled {
             state.deliver();
         }
+        state.close_answer();
         for (at, whole, short) in std::mem::take(&mut state.shortened) {
             replace_request(history, at, &whole, &short);
         }
@@ -1236,10 +1288,8 @@ impl Handover {
         if let Some(mut state) = self.state() {
             state.deliver();
             state.flush_tools();
-            if let Some((_, request)) = state.steered.take() {
-                let _ = state.tx.send(UiEvent::Steer(News::Arrived));
-                state.tell(request.read());
-            }
+            state.deliver_steered();
+            state.unread_steer = None;
         }
     }
 
@@ -1273,6 +1323,7 @@ impl Handover {
         {
             state.arrived_images.extend(images);
             history.push(Message::User(request.prompt.clone()));
+            state.unread_steer = Some(request.prompt.clone());
             let _ = state.tx.send(UiEvent::Steer(News::Arrived));
             state.tell(request.read());
         }
@@ -1320,9 +1371,21 @@ impl Handover {
     }
 
     /// 会話を丸ごと送る接続（API）が、`history` を受け付けて答えを始めた。
+    /// 会話を作り直すと取り戻せない物は、答えを最後まで読むまで決めない。
     pub(crate) fn accepted(&self, history: &[Message]) {
         self.recorded(history);
-        self.answering();
+        if let Some(mut state) = self.state() {
+            state.deliver_request();
+            state.deliver_steered();
+            state.answer_open = true;
+        }
+    }
+
+    /// 会話を丸ごと送る接続の答えを、最後まで読んだ。
+    pub(crate) fn read_through(&self) {
+        if let Some(mut state) = self.state() {
+            state.close_answer();
+        }
     }
 }
 
@@ -1849,5 +1912,43 @@ mod tests {
         assert!(told(&rx).is_empty(), "まだモデルに渡っていない");
         handover.answering();
         assert_eq!(told(&rx), [read(&["p-1"])]);
+    }
+
+    /// 会話を丸ごと送る接続（API）は、答えの途中でも会話が長すぎると断る。会話を作り直したら、読んだことにしない。
+    #[test]
+    fn api_の答えは_最後まで読むか作業が終わるまで_ツールで読んだ投稿を知らせない() {
+        let answered = |then: &dyn Fn(&Handover)| {
+            let (tx, rx) = crate::wake::channel();
+            let handover = Handover::new(tx, Carried::default(), Some(request("依頼", "p-0")));
+            handover.hold(Some(Box::new(ShownPosts(vec![ShownPost {
+                channel: "c".to_owned(),
+                id: "p-1".to_owned(),
+                body: quoted("本文"),
+            }]))));
+            handover.accepted(&[Message::Tool {
+                id: "t".to_owned(),
+                name: "read_thread".to_owned(),
+                content: "[p-1] @user\n> 本文".to_owned(),
+                is_error: false,
+                attachments: Vec::new(),
+            }]);
+            // 依頼の文は、会話を作り直しても添え直すので、答え始めたら渡ったとする。
+            assert_eq!(told(&rx), [read(&["p-0"])]);
+            then(&handover);
+            told(&rx)
+        };
+        let finish = |handover: &Handover| {
+            handover.finish(End::Stopped, &mut Vec::new());
+        };
+        assert_eq!(answered(&Handover::read_through), [read(&["p-1"])]);
+        // 途中で止めても、会話は残る。
+        assert_eq!(answered(&finish), [read(&["p-1"])]);
+        let replaced = |handover: &Handover| {
+            handover.history_replaced();
+            handover.accepted(&[]);
+            handover.read_through();
+            finish(handover);
+        };
+        assert_eq!(answered(&replaced), []);
     }
 }

@@ -1,6 +1,6 @@
 //! エージェントとチャンネルの増減（作成、アーカイブ、復元）と、マスターの交代。
 
-use super::{Agent, ArchivedAgent, Core, Effect, Shown, ViewedPlace};
+use super::{Agent, ArchivedAgent, Core, Effect, Shown};
 use crate::{
     avatar_id::Avatar,
     channel::{self, Channel, Member},
@@ -587,23 +587,30 @@ impl Core {
     /// 続く処理が使う `shown` と、画面への依頼の両方に使います。
     fn leave_archived(&mut self, index: usize, shown: &mut Shown) {
         let home = self.channel_index(&self.agents[index].channel);
-        let home = home.unwrap_or_default();
-        let Some(channel) = self.channels.get(home) else {
+        self.show_channel(home.unwrap_or_default(), shown);
+    }
+
+    /// 出していた物が無くなったので、`index` 番目のチャンネルを出します（チャンネルが無ければ何もしない）。
+    fn show_channel(&mut self, index: usize, shown: &mut Shown) {
+        let Some(channel) = self.channels.get(index) else {
             return;
         };
         let id = channel.id.clone();
-        shown.conversation = None;
-        shown.selected = Some(channel.master.clone());
-        shown.place = self.viewing.focused.then(|| ViewedPlace {
-            channel: id.clone(),
-            thread: None,
-        });
+        shown.show_channel(&id, &channel.master, self.viewing.focused);
         // 続けて届く投稿を未読の線や知らせの片付けに巻き込まないよう、今の様子で決める。
-        let unread = self.open_channel_top(home);
+        let unread = self.open_channel_top(index);
         self.effects.push(Effect::ChannelShown {
             channel: id,
             unread,
         });
+    }
+
+    /// 出しているのが、一覧から外すチャンネル `channel` か、アーカイブしたエージェントの会話か。
+    fn shows_closing(&self, channel: &str, shown: &Shown) -> bool {
+        let conversation = shown.conversation.as_deref();
+        let agent = conversation.and_then(|key| self.agent_index(key));
+        agent.is_some_and(|index| self.agents[index].archived)
+            || (shown.screen.as_ref()).is_some_and(|place| place.channel == channel)
     }
 
     /// 人の操作でエージェントをアーカイブし、「元に戻す」付きのトーストを出します（確認は出さない）。
@@ -972,8 +979,9 @@ impl Core {
     }
 
     /// チャンネルを完了として閉じ、そのエージェントも一緒にアーカイブします。エージェントのだれかが動いている間は閉じません。
-    /// 閉じたら一覧から外して真を返し、見ていたチャンネルなら画面が表示を移します（データは残す）。
-    pub(crate) fn archive_channel(&mut self, index: usize) -> bool {
+    /// 閉じたら一覧から外して真を返します（データは残す）。見ていたチャンネルなら、移る先をここで決め、`shown` を移して画面に
+    /// 頼みます。
+    pub(crate) fn archive_channel(&mut self, index: usize, shown: &mut Shown) -> bool {
         self.archived_channel_count = None;
         // 古いアーカイブを消す設定の、数と名前も数え直す。
         self.prune_preview.forget();
@@ -1000,11 +1008,17 @@ impl Core {
         for &member in &members {
             self.release_language_servers(member);
         }
-        let channel = self.channels.remove(index).id;
-        self.effects.push(Effect::ChannelClosed {
-            channel,
-            position: index,
-        });
+        let viewed = self.shows_closing(&self.channels[index].id, shown);
+        self.channels.remove(index);
+        if self.channels.is_empty() {
+            // 最初の案内に戻り、そこからダイアログで作る。
+            shown.conversation = None;
+            shown.screen = None;
+            shown.place = None;
+            self.effects.push(Effect::ChannelsGone);
+        } else if viewed {
+            self.show_channel(0, shown);
+        }
         true
     }
 

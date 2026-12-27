@@ -62,6 +62,15 @@ user() {
   done
   exit 0
 }
+# コンテキストの超過で断った後は、作り直した会話の依頼に答える。
+again() {
+  while user; do
+    printf '%s\n' "$line" >> "$dir/again.txt"
+    emit '{"type":"system","subtype":"init","session_id":"sess-2","mcp_servers":[{"name":"tanacode","status":"connected"}]}'
+    say m9 "続けました"; result "続けました"
+  done
+}
+[ -f "$dir/overflowed" ] && again
 user
 one=$(uuid "$line")
 life "$one" started
@@ -89,6 +98,11 @@ case "$mode" in
   step)
     echo_of "$two"; life "$two" started
     say m2 "両方しました"; life "$two" completed; result "両方しました"; life "$one" completed
+    ;;
+  overflow)
+    echo_of "$two"; life "$two" started; touch "$dir/overflowed"
+    emit '{"type":"result","subtype":"success","terminal_reason":"prompt_too_long","is_error":true,"result":"Prompt is too long","session_id":"sess-1"}'
+    again
     ;;
   after | after-stop)
     say m2 "1 つ目"; result "1 つ目"; life "$one" completed; life "$two" started; init; echo_of "$two"
@@ -183,6 +197,12 @@ while IFS= read -r line; do
     turn/start)
       emit "{\"id\":$id,\"result\":{\"turn\":{\"id\":\"turn-1\",\"status\":\"inProgress\"}}}"
       said "$(field "$line" clientUserMessageId)"
+      if [ -f "$dir/overflowed" ]; then
+        printf '%s\n' "$line" >> "$dir/again.txt"
+        emit '{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m9","text":"続けました"}}}'
+        ended completed
+        continue
+      fi
       if [ "$mode" = builtin-crash ]; then
         # 組み込みのコマンドを動かしている間に落ちる。
         cmd='"type":"commandExecution","id":"c1","command":"/bin/sh -lc '"'"'ls'"'"'"'
@@ -230,6 +250,10 @@ while IFS= read -r line; do
           ended interrupted
           ;;
         crash) wait; exit 3 ;;
+        overflow)
+          wait; said "$two"; touch "$dir/overflowed"
+          emit '{"method":"turn/completed","params":{"turn":{"id":"turn-1","status":"failed","error":{"message":"full","codexErrorInfo":"contextWindowExceeded"}}}}'
+          ;;
         list-silent)
           # 答えないまま次のツールを使う。また聞かれないかを見る。
           wait
@@ -349,6 +373,13 @@ async fn steer_with(
     env.live = Some(slot.clone());
     env.handover = Handover::new(env.tx.clone(), Carried::load(Vec::new(), None), None);
     env.steer_waiting.set(true);
+    if mode == "overflow" {
+        env.memo = Some((crate::memo::MemoStore::memory(), "me".to_owned()));
+        env.compact = Some(crate::compact::Compaction::new(crate::compact::Config {
+            window: 200_000,
+            auto_percent: 80,
+        }));
+    }
     let blocked = PermissionDetail::Command {
         command: "blocked".to_owned(),
         timeout_secs: 60,
@@ -389,7 +420,11 @@ async fn steer_with(
         connection,
         model: "example-model",
         prompt: "一覧を見て",
-        history: Vec::new(),
+        history: if mode == "overflow" {
+            vec![Message::User("大事な前の依頼".repeat(100))]
+        } else {
+            Vec::new()
+        },
         provider_session: None,
         remote: false,
         images: Vec::new(),
@@ -443,6 +478,24 @@ async fn claude_code_にはツールの結果より先に書き_写しが出た�
     assert!(line.get("origin").is_none());
     assert!(run.slot.is_open());
     close(&run);
+}
+
+/// 途中の依頼が CLI の会話に入った後、モデルが読む前に超過で会話を作り直したら、文を 1 回だけ添え直す。
+#[tokio::test(flavor = "multi_thread")]
+async fn 途中の依頼が入った後に会話を作り直したら_cli_にも文を添え直す() {
+    for kind in [ProviderKind::Claude, ProviderKind::Codex] {
+        let run = steer(kind, "overflow", false).await;
+        if let Some(UiEvent::Failed(error)) = run.outcome.events.last() {
+            panic!("{kind:?}: {error}");
+        }
+        assert_eq!(run.fates(), ["arrived"], "{kind:?}");
+        let sent = run.recorded("again.txt");
+        let whole = provider::steer_prompt(kind, LATE);
+        let whole = serde_json::to_string(&whole).unwrap();
+        assert!(sent.contains(whole.trim_matches('"')), "{kind:?}: {sent}");
+        assert_eq!(sent.matches(LATE).count(), 1, "{kind:?}: {sent}");
+        close(&run);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

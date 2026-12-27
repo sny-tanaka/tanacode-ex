@@ -15,7 +15,9 @@ pub(crate) use input::{
     ReturnedInput,
 };
 pub(crate) use lists::{ListsCommand, ListsEffect};
-pub(crate) use settings::{SettingsCommand, SettingsEffect};
+pub(crate) use settings::{
+    ConnectionDraft, NewMember, SaveRefusal, Secret, SettingChange, SettingsCommand, SettingsEffect,
+};
 pub(crate) use talk::{TalkCommand, TalkEffect};
 
 use super::{Core, Failure, Shown};

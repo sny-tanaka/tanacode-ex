@@ -171,8 +171,9 @@ impl TanacodeApp {
         draft: &mut String,
         notes: ProfileNotes<'_>,
     ) -> ProfileInput {
+        let public = self.snapshot();
         let mut input = ProfileInput::default();
-        let (current, _) = self.core.avatar_of(member);
+        let (current, _) = public.avatar_of(member);
         widgets::form_label(ui, &self.public.l.t("profile_icon"), None);
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(tokens::AV_64), Sense::hover());
@@ -195,7 +196,7 @@ impl TanacodeApp {
         widgets::form_label(ui, &self.public.l.t("profile_name"), None);
         let is_user = *member == Member::User;
         let error = is_user
-            .then(|| self.core.check_user_name(draft).err())
+            .then(|| public.check_user_name(draft).err())
             .flatten();
         let width = ui.available_width();
         let mut field = TextField::single(draft)
@@ -293,10 +294,10 @@ impl TanacodeApp {
 
     /// 自分の投稿の見え方の見本（投稿の行と同じ、アバター 36・名前・時刻・本文）。使えない名前の間は、今の名前で出します。
     fn profile_preview(&self, ui: &mut Ui, draft: &str) {
-        let name = self
-            .core
+        let public = self.snapshot();
+        let name = public
             .check_user_name(draft)
-            .unwrap_or_else(|_| self.core.user_name().to_owned());
+            .unwrap_or_else(|_| public.user_name().to_owned());
         let label = |role: TextRole, text: String, color| {
             egui::Label::new(RichText::new(text).font(role.font()).color(color)).selectable(false)
         };
@@ -365,7 +366,7 @@ impl TanacodeApp {
             ..ProfileStepAction::default()
         };
         ui.add_space(tokens::SP_8);
-        let ready = self.core.check_user_name(&step.draft).is_ok();
+        let ready = self.snapshot().check_user_name(&step.draft).is_ok();
         ui.allocate_ui_with_layout(
             Vec2::new(ui.available_width(), tokens::CTL_MD),
             Layout::right_to_left(Align::Center),
@@ -403,7 +404,7 @@ impl TanacodeApp {
             self.profile_step.close();
         }
         if action.reopen {
-            self.profile_step.draft = self.core.user_name().to_owned();
+            self.profile_step.draft = self.snapshot().user_name().to_owned();
             self.profile_step.suggested = self.profile_step.draft.clone();
             self.profile_step.open = true;
             self.picker.opened(picker::Form::ProfileStep);
@@ -429,11 +430,12 @@ impl TanacodeApp {
 
     /// 設定の「プロフィール」。アイコンは選んだら、名前は欄を離れたら保存します。
     pub(super) fn profile_page(&mut self, ui: &mut Ui) {
+        let public = self.snapshot();
         let mut draft = match self.settings_profile.take() {
             Some(draft) => draft,
             None => {
                 self.picker.opened(picker::Form::ProfilePage);
-                self.core.user_name().to_owned()
+                public.user_name().to_owned()
             }
         };
         ui.add_space(tokens::SP_4);
@@ -448,16 +450,16 @@ impl TanacodeApp {
         self.apply_profile_avatar(&Member::User, &input, picker::Form::ProfilePage);
         if input.escaped {
             // 打ちかけだけを捨てる。同じ Esc で窓まで閉じないよう、ここで使い切る。
-            draft = self.core.user_name().to_owned();
+            draft = public.user_name().to_owned();
             ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         }
         // 使えない名前は、欄の下に理由を出したまま残す（毎フレームのトーストにしない）。
         if !input.focused
-            && draft != self.core.user_name()
-            && self.core.check_user_name(&draft).is_ok()
+            && draft != public.user_name()
+            && let Ok(name) = public.check_user_name(&draft)
         {
-            self.rename_user(&draft);
-            draft = self.core.user_name().to_owned();
+            self.rename_user(&name);
+            draft = name;
         }
         self.settings_profile = Some(draft);
     }
@@ -474,7 +476,7 @@ impl TanacodeApp {
     /// ので保存しない）。
     pub(super) fn save_profile_on_exit(&mut self) {
         if let Some(draft) = self.settings_profile.take()
-            && self.core.check_user_name(&draft).is_ok()
+            && self.snapshot().check_user_name(&draft).is_ok()
         {
             self.rename_user(&draft);
         }

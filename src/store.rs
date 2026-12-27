@@ -406,7 +406,7 @@ pub(crate) struct StoredAgent {
 
 /// エージェントのテンプレ（チャンネルをまたぐひな形）。画面と文書では「エージェント定義」と呼ぶ。チャンネルでは、テンプレから作ったエージェントを足します。
 /// 作ったエージェントは写しを持ち、テンプレをあとで変えても変わりません。
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StoredTemplate {
     pub id: String,
     /// テンプレの名前。作るエージェントの名前のもとにします（重なれば番号を付けます）。

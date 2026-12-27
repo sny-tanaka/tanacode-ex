@@ -637,7 +637,7 @@ fn アーカイブしたエージェントへの送信と予約は断り_書い�
         let inserted = Some(vec![TextPart::quote("引いた文")]);
         assert_eq!(app.inserted_text[&key], inserted);
         // 断られた後は、続けて送れる。
-        assert!(!app.shown_view().sending);
+        assert!(app.in_flight.is_empty());
     }
 }
 
@@ -691,4 +691,51 @@ fn つなげない間は_mcp_の接続を頼み続けず_描き直しも続け�
     assert!(Arc::ptr_eq(&before, &harness.state().public));
     assert_eq!(harness.state().mcp_asked, asked);
     assert!(!harness.state().core.agents[1].mcp_connecting);
+}
+
+/// 結果を待つ間に別の文を下書きに保存しても、送っている物を失わず、添付の写しも片付けない。
+#[test]
+fn 投稿の結果を待つ間の下書きには_送っている物も含め_断られたら_1_つずつ戻る() {
+    for refused in [false, true] {
+        let (mut app, [root, _], _dirs) = saving_app();
+        let store = tempfile::tempdir().unwrap();
+        app.core.post_images_dir = Some(store.path().to_path_buf());
+        app.update_public();
+        let channel = app.core.channels[0].id.clone();
+        app.open_thread(root.clone());
+        let key = ComposerKey::Thread(root.clone());
+        let place = InputPlace::Thread { channel, root: root.clone() };
+        // 欄に添えたファイル。下書きが、保存先の写しを指している。
+        std::fs::write(store.path().join("draft-1~資料.pdf"), "x").unwrap();
+        let file = crate::post_file::Copying::stored(store.path(), "draft-1~資料.pdf").unwrap();
+        app.attachments.insert(key.clone(), vec![attach::Attachment::File(file)]);
+        app.thread_input = "送る文".to_owned();
+        app.save_drafts();
+        let items = app.attachments.remove(&key).unwrap();
+        let written = app.take_input(&key, items);
+        assert!(app.thread_input.is_empty());
+        // 結果が届く前に、次の文を書いて保存した。
+        app.thread_input = "次の文".to_owned();
+        app.save_drafts();
+        assert_eq!(saved(&app, &root).as_deref(), Some("送る文\n次の文"));
+        assert!(store.path().join("draft-1~資料.pdf").exists());
+        if refused {
+            app.show_input_effect(InputEffect::Return(Box::new(ReturnedInput {
+                place: place.clone(),
+                at: Returned::Front,
+                text: written.body,
+                inserted: written.inserted,
+                pastes: written.pastes,
+                files: ReturnedFiles::Held(written.items),
+                quote: written.quote,
+            })));
+        }
+        app.show_input_effect(InputEffect::Sent(place));
+        assert!(app.in_flight.is_empty());
+        let expected = if refused { "送る文\n次の文" } else { "次の文" };
+        assert_eq!(app.thread_input, expected);
+        assert_eq!(saved(&app, &root).as_deref(), Some(expected));
+        assert_eq!(app.attachments.get(&key).map_or(0, Vec::len), usize::from(refused));
+        assert_eq!(store.path().join("draft-1~資料.pdf").exists(), refused);
+    }
 }

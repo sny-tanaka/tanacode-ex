@@ -549,6 +549,15 @@ fn opens_in_app(info: Option<post_file::Info>) -> bool {
     }
 }
 
+/// 渡した添付のサムネイルの絵を忘れます（写しは消さない）。
+pub(super) fn forget_thumbnails(ctx: &egui::Context, items: &[Attachment]) {
+    for item in items {
+        if let Attachment::Image(image) = item {
+            composer::forget_thumbnails(ctx, [image]);
+        }
+    }
+}
+
 /// 入力欄から外した物を片付けます（サムネイルの絵を忘れ、送らなかった写しを消す）。
 fn forget(ctx: &egui::Context, items: &[Attachment]) {
     for item in items {

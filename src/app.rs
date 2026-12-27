@@ -451,6 +451,25 @@ const FLASH_HOLD_SECS: f64 = 0.5;
 /// 並びが動く操作のあと、`CLICK_SHIELD_SECS` の間 2 回目のクリックを受けない面の一辺（`shield_click`）。
 const CLICK_SHIELD_SIZE: f32 = 24.0;
 
+impl Written {
+    /// 先に送った `sent` の後ろに、この物を続けます。
+    fn after(self, sent: &Self) -> Self {
+        let mut body = sent.body.clone();
+        draft::append(&mut body, &self.body);
+        Self {
+            body,
+            inserted: sent
+                .inserted
+                .clone()
+                .zip(self.inserted)
+                .map(|(first, then)| [first, then].concat()),
+            pastes: [sent.pastes.clone(), self.pastes].concat(),
+            items: [sent.items.clone(), self.items].concat(),
+            quote: self.quote.or_else(|| sent.quote.clone()),
+        }
+    }
+}
+
 /// MCP の接続を待っている文。欄がそのままかを見分けるのに使います（中身はコアが持つ）。
 struct WaitingPrompt {
     body: String,
@@ -474,8 +493,6 @@ struct AgentView {
     elicitation: CardDraft<ElicitationDraft>,
     /// 「キーを入れてください」のカードの入力（カードの番号ごと）。
     secrets: HashMap<u64, SecretDraft>,
-    /// 送信か予約を頼み、結果を待っている（その間は次を送らない）。
-    sending: bool,
     /// MCP の接続を待っている、欄の文。
     waiting_prompt: Option<WaitingPrompt>,
     /// この ID の行まで送る（引用の箱を押した）。
@@ -1034,6 +1051,9 @@ pub(crate) struct TanacodeApp {
     drafts: draft::Drafts,
     /// 下書きの欄を最後に見たときの印（文と添付の様子）と、変わった時刻（打つのが止まってから書くため）。
     draft_seen: (u64, Option<f64>),
+    /// 送信、投稿、予約を頼み、結果を待っている物（入力欄ごと）。ある間は、その欄から次を送らない。下書きにはこれも
+    /// 含めて保存するので、待つ間に落ちても、添付の写しを片付けても失わない。
+    in_flight: HashMap<ComposerKey, Written>,
     /// チャンネルとスレッドの欄に戻した画像の、保存先に残っている写しの名前。次に下書きを保存するときに渡し、書けたら
     /// コアが消す。
     returned_images: Vec<String>,
@@ -1669,6 +1689,7 @@ impl TanacodeApp {
             inserted_text: draft_inserted,
             drafts,
             draft_seen: (0, None),
+            in_flight: HashMap::new(),
             returned_images: Vec::new(),
             draft_images_failed: false,
             mcp_asked: None,
@@ -4325,7 +4346,7 @@ impl TanacodeApp {
     /// 下書きを保存します（しまってある文・欄に出している書きかけ・場所ごとの添えた画像とチップ）。画像は投稿の
     /// 画像の置き場に `draft-` で始まる名前（中身の印入り）で書き、どの下書きも指さなくなった物は消します。
     ///
-    /// 入力欄に戻した画像の、保存先の写し（`returned_copies`）は、文と添付をすべて書けたときに消します。
+    /// 入力欄に戻した画像の、保存先の写し（`returned_images`）は、文と添付をすべて書けたときに消します。
     fn save_drafts(&mut self) {
         let mut texts: HashMap<ComposerKey, String> = self
             .drafts
@@ -4333,6 +4354,11 @@ impl TanacodeApp {
             .into_iter()
             .collect();
         let mut keys: Vec<ComposerKey> = texts.keys().cloned().collect();
+        for key in self.in_flight.keys() {
+            if !keys.contains(key) {
+                keys.push(key.clone());
+            }
+        }
         for key in self.attachments.keys().chain(self.pastes.keys()) {
             let has = self
                 .attachments
@@ -4355,7 +4381,16 @@ impl TanacodeApp {
                 continue;
             };
             let channel = self.draft_channel(&key).unwrap_or_default();
-            let items = self.attachments.get(&key).map_or(&[][..], Vec::as_slice);
+            // 結果を待っている物は、断られて戻るときと同じく、欄の物の前に置く。
+            let mut whole = Written {
+                body: texts.remove(&key).unwrap_or_default(),
+                items: self.attachments.get(&key).cloned().unwrap_or_default(),
+                ..self.written(&key)
+            };
+            if let Some(sent) = self.in_flight.get(&key) {
+                whole = whole.after(sent);
+            }
+            let items = whole.items.as_slice();
             let (images, error) = match &dir {
                 Some(dir) => draft_image_names(dir, items),
                 None => {
@@ -4368,11 +4403,11 @@ impl TanacodeApp {
                 kind: kind.to_owned(),
                 id: id.to_owned(),
                 channel,
-                text: texts.remove(&key).unwrap_or_default(),
+                text: whole.body,
                 images,
-                pastes: self.pastes.get(&key).cloned().unwrap_or_default(),
-                quote: self.quotes.get(&key).cloned(),
-                inserted: self.inserted_in(&key),
+                pastes: whole.pastes,
+                quote: whole.quote,
+                inserted: whole.inserted,
             });
         }
         self.draft_seen = (self.draft_signature(), None);
@@ -5509,12 +5544,12 @@ impl TanacodeApp {
             return;
         };
         let key = ComposerKey::Agent(agent.clone());
-        if self.agent_views.of(&agent).sending || self.waits_for_copies(&key) {
+        if self.in_flight.contains_key(&key) || self.waits_for_copies(&key) {
             return;
         }
-        let mut written = self.written(&key);
-        written.items = self.attachments.remove(&key).unwrap_or_default();
-        self.empty_input(&agent);
+        let items = self.attachments.remove(&key).unwrap_or_default();
+        self.agent_views.of_mut(&agent).waiting_prompt = None;
+        let written = self.take_input(&key, items);
         self.request(Command::Input(InputCommand::Send {
             agent,
             written,
@@ -5538,16 +5573,20 @@ impl TanacodeApp {
         }
     }
 
-    /// 渡した文、チップ、引用を、エージェント（ID）の入力欄から外し、結果を待ちます。
-    fn empty_input(&mut self, agent: &str) {
-        let view = self.agent_views.of_mut(agent);
-        view.input.clear();
-        view.sending = true;
-        view.waiting_prompt = None;
-        let key = ComposerKey::Agent(agent.to_owned());
-        self.pastes.remove(&key);
-        self.quotes.remove(&key);
-        self.inserted_text.remove(&key);
+    /// 入力欄（`key`）に書いた物を、添付 `items` と一緒に取り出します。`InputEffect::Sent` が届くまでは `in_flight` にも
+    /// 控えます。
+    fn take_input(&mut self, key: &ComposerKey, items: Vec<attach::Attachment>) -> Written {
+        attach::forget_thumbnails(&self.ctx, &items);
+        let written = Written {
+            items,
+            ..self.written(key)
+        };
+        self.composer_text(key).clear();
+        self.pastes.remove(key);
+        self.quotes.remove(key);
+        self.inserted_text.remove(key);
+        self.in_flight.insert(key.clone(), written.clone());
+        written
     }
 
     /// 本文のほかに、入力欄（`key`）にある物の様子。
@@ -10089,11 +10128,12 @@ impl TanacodeApp {
         let Some(agent) = self.current_agent().map(str::to_owned) else {
             return;
         };
-        if self.agent_views.of(&agent).sending {
+        let key = ComposerKey::Agent(agent.clone());
+        if self.in_flight.contains_key(&key) {
             return;
         }
-        let written = self.written(&ComposerKey::Agent(agent.clone()));
-        self.empty_input(&agent);
+        self.agent_views.of_mut(&agent).waiting_prompt = None;
+        let written = self.take_input(&key, Vec::new());
         self.request(Command::Input(InputCommand::Schedule {
             agent,
             written,

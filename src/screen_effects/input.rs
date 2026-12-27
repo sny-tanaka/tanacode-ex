@@ -6,7 +6,13 @@ use crate::app::*;
 impl TanacodeApp {
     pub(crate) fn show_input_effect(&mut self, effect: InputEffect) {
         match effect {
-            InputEffect::Sent { agent } => self.agent_views.of_mut(&agent).sending = false,
+            InputEffect::Sent(place) => {
+                let (key, _) = input_key(place);
+                // 断られた物は、戻したときに外して保存してある。
+                if self.in_flight.remove(&key).is_some() && !matches!(key, ComposerKey::Agent(_)) {
+                    self.save_drafts();
+                }
+            }
             InputEffect::Waiting { agent } => {
                 let rest = self.rest_of_input(&ComposerKey::Agent(agent.clone()));
                 let view = self.agent_views.of_mut(&agent);
@@ -49,11 +55,11 @@ impl TanacodeApp {
             files,
             quote,
         } = returned;
-        let (key, channel) = match place {
-            InputPlace::Agent(agent) => (ComposerKey::Agent(agent), None),
-            InputPlace::Channel(id) => (ComposerKey::Channel(id.clone()), Some(id)),
-            InputPlace::Thread { channel, root } => (ComposerKey::Thread(root), Some(channel)),
-        };
+        let (key, channel) = input_key(place);
+        if at == Returned::Front {
+            // 断られた。欄に戻すので、二重に保存しないよう控えを外す。
+            self.in_flight.remove(&key);
+        }
         self.put_input(&key, channel, (&text, inserted), at);
         if let Some(quote) = quote {
             self.quotes.entry(key.clone()).or_insert(quote);
@@ -72,6 +78,15 @@ impl TanacodeApp {
         if !matches!(key, ComposerKey::Agent(_)) {
             self.save_drafts();
         }
+    }
+}
+
+/// 入力欄の場所と、属するチャンネルの ID（1 対 1 の会話には無い）。
+fn input_key(place: InputPlace) -> (ComposerKey, Option<String>) {
+    match place {
+        InputPlace::Agent(agent) => (ComposerKey::Agent(agent), None),
+        InputPlace::Channel(id) => (ComposerKey::Channel(id.clone()), Some(id)),
+        InputPlace::Thread { channel, root } => (ComposerKey::Thread(root), Some(channel)),
     }
 }
 

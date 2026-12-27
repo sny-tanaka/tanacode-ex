@@ -84,8 +84,8 @@ pub(crate) enum InputCommand {
 /// 画面だけができることの依頼。`src/screen_effects/input.rs` が行う。
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum InputEffect {
-    /// 送信か予約を受け取り終えた。断った物は、先に [`InputEffect::Return`] で戻してある。
-    Sent { agent: String },
+    /// 送信、投稿、予約を受け取り終えた。断った物は、先に [`InputEffect::Return`] で前に戻してある。
+    Sent(InputPlace),
     /// 欄に戻した文は、MCP の接続を待っている。欄を書き換えたら [`InputCommand::ChangeWaiting`] で伝える。
     Waiting { agent: String },
     /// 接続を待つのが終わった。`sent` なら、待っていた文を送った。
@@ -168,12 +168,12 @@ impl Core {
                 shown.now = at;
                 self.send_written(&agent, written, shown);
                 self.effects
-                    .push(Effect::Input(InputEffect::Sent { agent }));
+                    .push(Effect::Input(InputEffect::Sent(InputPlace::Agent(agent))));
             }
             InputCommand::Schedule { agent, written, at } => {
                 self.schedule_written(&agent, written, at);
                 self.effects
-                    .push(Effect::Input(InputEffect::Sent { agent }));
+                    .push(Effect::Input(InputEffect::Sent(InputPlace::Agent(agent))));
             }
             InputCommand::SendPrompt {
                 agent,

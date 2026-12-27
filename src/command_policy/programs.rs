@@ -682,34 +682,32 @@ impl Checker<'_> {
             .iter()
             .filter(|arg| !arg.starts_with('-') && !arg.contains('/'))
             .take(if runner { args.len() } else { 1 });
-        if let Some(kind) = task_effect(name) {
-            if tables::only_release(name) {
-                self.ask_judge(CommandRisk::ScriptArgument);
-            } else {
+        let name_kind = task_effect(name);
+        // 後ろに `publish` そのものがあれば、最初の引数が名前の一部だけでも人に聞く。
+        let whole = args.iter().any(|arg| {
+            !arg.starts_with('-')
+                && !arg.contains('/')
+                && task_effect(arg).is_some()
+                && !tables::effect_in_part(arg)
+        });
+        let human =
+            name_kind.is_some() || (whole && tasks.clone().any(|task| task_effect(task).is_some()));
+        // 人に聞く根拠が `release` の語だけなら、中身を読める判定に回す。
+        if !runner && human && tables::release_is_only_basis(name, args) {
+            self.ask_judge(CommandRisk::ScriptArgument);
+        } else {
+            if let Some(kind) = name_kind {
                 self.ask_human(kind);
             }
-        }
-        for task in tasks {
-            if runner {
-                self.effect(runner_effect(task));
-            } else if let Some(kind) = task_effect(task) {
-                // 後ろに `publish` そのものがあれば、最初の引数が名前の一部だけでも人に聞く。
-                // 最初の引数が `release` だけなら、後ろに `release` ではない根拠があるときに人に聞く。
-                let release = tables::only_release(task);
-                let human = args.iter().any(|arg| {
-                    !arg.starts_with('-')
-                        && !arg.contains('/')
-                        && task_effect(arg).is_some()
-                        && if release {
-                            !tables::only_release(arg)
-                        } else {
-                            !tables::effect_in_part(arg)
-                        }
-                });
-                if human {
-                    self.ask_human(kind);
-                } else {
-                    self.ask_judge(CommandRisk::ScriptArgument);
+            for task in tasks {
+                if runner {
+                    self.effect(runner_effect(task));
+                } else if let Some(kind) = task_effect(task) {
+                    if whole {
+                        self.ask_human(kind);
+                    } else {
+                        self.ask_judge(CommandRisk::ScriptArgument);
+                    }
                 }
             }
         }

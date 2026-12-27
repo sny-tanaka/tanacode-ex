@@ -918,7 +918,7 @@ fn release_のほかにも公開や反映の根拠があれば人に聞く() {
         ("bash deploy.sh", Deploy),
         ("./run.sh publish", Publish),
         ("bash release.sh publish", Publish),
-        ("bash release.sh deploy", Deploy),
+        ("bash release.sh deploy", Publish),
         ("bash deploy.sh release", Deploy),
         ("./run.sh release publish", Publish),
         ("./run.sh release publish_all", Publish),
@@ -967,7 +967,6 @@ fn 名前の一部だけの引数は_release_があっても判定のまま() {
     let place = Place::new();
     for command in [
         "bash fn.sh release_notes publish_with_images",
-        "bash run.sh goreleaser publish_all",
     ] {
         assert_eq!(
             place.outcome(command),

@@ -585,6 +585,12 @@ pub(crate) enum Asked {
     Open(Waiting),
 }
 
+/// フォルダの名前。名前が無ければ（`/` など）、パスのまま。
+pub(crate) fn folder_name(path: &std::path::Path) -> String {
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    name.to_string_lossy().into_owned()
+}
+
 impl Agent {
     /// 履歴を入れ替え、回数を進めます（履歴を変えるのはここだけ）。
     pub(crate) fn set_history(&mut self, history: Vec<Message>) {
@@ -894,15 +900,6 @@ impl Agent {
             context_size: self.context_size,
             effort: self.effort.clone(),
         }
-    }
-
-    pub(crate) fn workspace_name(&self) -> Option<String> {
-        let path = self.workspace.as_ref()?;
-        Some(
-            path.file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.to_string_lossy().into_owned()),
-        )
     }
 
     /// 会話のツールの行（呼び出しの ID で探す）。
@@ -1887,22 +1884,17 @@ impl Agent {
             .clone()
     }
 
-    /// 画面に出した行 `row` に、画面が決めた ID を付けます（もう ID があれば変えない）。同じ中身でも別の行には付けません。
-    /// 行が会話から無くなったか、書き換わっていれば偽を返します。
-    pub(crate) fn name_item(&mut self, row: &Arc<ChatItem>, id: &str) -> bool {
-        let Some(at) = self.items.place_of(row) else {
-            return false;
-        };
-        if self
-            .item_marks
-            .get(&at)
-            .is_none_or(|mark| mark.id.is_none())
-        {
+    /// 番号 `serial`（`ChatItems::serials`）の行に、画面が決めた ID を付けます（もう ID があれば変えない）。続きが届いて
+    /// 書き換わっていても同じ行に付けます。付いている ID を返し、行が会話から無くなっていれば `None` を返します。
+    pub(crate) fn name_item(&mut self, serial: u64, id: &str) -> Option<&str> {
+        let at = self.items.place_of(serial)?;
+        let unnamed = |mark: &store::EntryMark| mark.id.is_none();
+        if self.item_marks.get(&at).is_none_or(unnamed) {
             let mark = self.item_marks.entry(at).or_default();
             mark.candidate = None;
             mark.id = Some(id.to_owned());
         }
-        true
+        self.item_marks.get(&at)?.id.as_deref()
     }
 
     /// 行を 1 つ外します（後ろの行の印の位置も詰める）。外した行と、その印を返します。

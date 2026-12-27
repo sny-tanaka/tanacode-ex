@@ -4,7 +4,7 @@
 //! 委任）を 1 つの形（`Task`）にまとめます。正本はそれぞれの持ち主（コマンドは `Background`、ワークフローと委任は会話のツールの
 //! 行と `WorkflowView`）にあり、ここは毎回作り直すコピーです。種類と状態は enum で持ち、画面の文字では判定しません。
 
-use super::{ChatItem, Core, ToolRow, ToolState, WorkflowView};
+use super::{ChatItem, Core, ToolRow, ToolState, WorkflowView, public::Public};
 use crate::{
     icon_id::Icon,
     l10n::L10n,
@@ -331,6 +331,22 @@ pub(crate) fn flow_state(view: &WorkflowView, row: &ToolRow) -> RunState {
     RunState::of(&view.status, row.state == ToolState::Running)
 }
 
+impl Public {
+    /// エージェント（ID）のタスクの一覧。会話をまだ公開していなければ、バックグラウンドのコマンドだけ。
+    pub(crate) fn tasks_of(&self, agent: &str, now: f64) -> Vec<Task> {
+        let talk = self.conversation(agent);
+        let none = HashMap::new();
+        collect(
+            talk.into_iter()
+                .flat_map(|talk| talk.rows.iter().map(|row| &**row)),
+            talk.map_or(&none, |talk| &talk.workflows),
+            &self.background.brief(agent),
+            &self.talk.task_stopping,
+            now,
+        )
+    }
+}
+
 impl Core {
     /// エージェント（`index`）のタスクの一覧。
     pub(crate) fn tasks_of(&self, index: usize, now: f64) -> Vec<Task> {
@@ -351,6 +367,9 @@ impl Core {
             return;
         }
         if self.background.stop(&id.id) {
+            // 終わった物は「止めている途中」から外す。
+            let background = &self.background;
+            self.task_stopping.retain(|id| background.is_running(id));
             self.task_stopping.insert(id.id.clone());
         } else {
             // 押したときにはもう終わっていた。一覧は次の描画で終わったものに移る。

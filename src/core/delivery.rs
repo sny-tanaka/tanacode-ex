@@ -4,6 +4,7 @@ use super::{ChatItem, Core, Effect, MAX_QUOTE_CHARS, QueueEnd, Shown, Stall, Wai
 use crate::{
     channel::{self, Member, PostQuote},
     judge::{Task, UserText},
+    l10n::L10n,
     runtime::{self, Request},
     scheduled::By,
     steer::{self, Place, Writer},
@@ -11,6 +12,24 @@ use crate::{
     work_words::Starting,
 };
 use std::time::Duration;
+
+/// `Core::with_files_note` の中身。
+pub(crate) fn with_files_note(l: &L10n, text: &str, names: &[String]) -> String {
+    match (names.is_empty(), text.is_empty()) {
+        (true, _) => text.to_owned(),
+        (false, true) => files_note(l, names),
+        (false, false) => format!("{text}\n\n{}", files_note(l, names)),
+    }
+}
+
+fn files_note(l: &L10n, names: &[String]) -> String {
+    let names: Vec<&str> = names
+        .iter()
+        .map(|name| crate::post_file::display_name(name))
+        .collect();
+    l.t("attached_files_note")
+        .replace("{names}", &names.join(", "))
+}
 
 impl Core {
     /// 新しく届いたメンションをセッションに届けます。動いている間と、受け箱にまだ始めていない依頼があるとき
@@ -746,22 +765,7 @@ impl Core {
 
     /// 文の後ろに、添えたファイルの名前の一言を足します（ファイルが無ければ文のまま）。
     pub(crate) fn with_files_note(&self, text: &str, names: &[String]) -> String {
-        match (names.is_empty(), text.is_empty()) {
-            (true, _) => text.to_owned(),
-            (false, true) => self.files_note(names),
-            (false, false) => format!("{text}\n\n{}", self.files_note(names)),
-        }
-    }
-
-    /// 会話に出す依頼の文の一言（添えたファイルの名前）。
-    pub(crate) fn files_note(&self, names: &[String]) -> String {
-        let names: Vec<&str> = names
-            .iter()
-            .map(|name| crate::post_file::display_name(name))
-            .collect();
-        self.l
-            .t("attached_files_note")
-            .replace("{names}", &names.join(", "))
+        with_files_note(&self.l, text, names)
     }
 
     /// 人が「始める」を押した・次の依頼を送った。止めていた人の依頼を、待っている物から順に始められるようにします（始めるのは

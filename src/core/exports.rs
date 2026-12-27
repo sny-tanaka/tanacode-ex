@@ -1,7 +1,10 @@
 //! 会話の書き出し。
 
-use super::{Core, local_parts};
-use crate::store::{self, Entry};
+use super::{Core, delivery::with_files_note, local_parts};
+use crate::{
+    l10n::L10n,
+    store::{self, Entry},
+};
 
 /// 会話を書き出すダイアログの状態。
 pub(crate) struct ExportDialog {
@@ -13,20 +16,25 @@ pub(crate) struct ExportDialog {
     pub options: crate::export::Options,
 }
 
-impl Core {
-    /// 書き出しに渡す行（依頼の文に、すぐ後ろの行に記録した添付の名前の一言を足す）。
-    pub(crate) fn entries_with_notes(&self, mut entries: Vec<Entry>) -> Vec<Entry> {
-        for at in 1..entries.len() {
-            let (before, after) = entries.split_at_mut(at);
-            if let (
-                Some(Entry::User(text) | Entry::Mention { text, .. }),
-                Some(Entry::AttachedFiles(names)),
-            ) = (before.last_mut(), after.first())
-            {
-                *text = self.with_files_note(text, names);
-            }
+/// 書き出しに渡す行（依頼の文に、すぐ後ろの行に記録した添付の名前の一言を足す）。
+pub(crate) fn entries_with_notes(l: &L10n, mut entries: Vec<Entry>) -> Vec<Entry> {
+    for at in 1..entries.len() {
+        let (before, after) = entries.split_at_mut(at);
+        if let (
+            Some(Entry::User(text) | Entry::Mention { text, .. }),
+            Some(Entry::AttachedFiles(names)),
+        ) = (before.last_mut(), after.first())
+        {
+            *text = with_files_note(l, text, names);
         }
-        entries
+    }
+    entries
+}
+
+impl Core {
+    /// 書き出しに渡す行（`entries_with_notes`）。
+    pub(crate) fn entries_with_notes(&self, entries: Vec<Entry>) -> Vec<Entry> {
+        entries_with_notes(&self.l, entries)
     }
 
     /// 書き出す HTML と、そのファイルの名前。

@@ -1627,11 +1627,13 @@ fn resume_after_overflow(
     if config.turn_end_limit().is_none() {
         return Ok(Overflow::Off);
     }
+    let steer = env.handover.unread_steer();
+    let steered = steer.as_deref().map_or(0, crate::compact::estimate_text);
     let text = crate::compact::estimate_text(request);
     let own = text + images * crate::attachment::IMAGE_TOKENS;
-    // 会話を消しても残る分（依頼と、システムプロンプト・ツールの定義）。
-    let fixed = own + compact.overhead.load(std::sync::atomic::Ordering::Relaxed);
-    let rest = crate::compact::estimate_history(history).saturating_sub(text);
+    // 会話を消しても残る分（依頼、読み終えていない途中の依頼、システムプロンプト、ツールの定義）。
+    let fixed = own + steered + compact.overhead.load(std::sync::atomic::Ordering::Relaxed);
+    let rest = crate::compact::estimate_history(history).saturating_sub(text + steered);
     if fixed >= config.window || rest <= own {
         return Ok(Overflow::Hopeless);
     }
@@ -1650,6 +1652,10 @@ fn resume_after_overflow(
     if let Some(Message::User(resume)) = history.first_mut() {
         resume.push_str("\n\nThe request that was in progress when the context overflowed, word for word. It is not finished: work on it now.\n\n");
         resume.push_str(&crate::handover::with_missed(&missed, request));
+        if let Some(steer) = steer {
+            resume.push_str("\n\nA message that arrived while you were working on it, word for word. You have not read it to the end yet. Where it disagrees with the request, follow this message.\n\n");
+            resume.push_str(&steer);
+        }
     }
     env.handover.requests_moved(0);
     Ok(Overflow::Resumed)
@@ -1686,7 +1692,12 @@ fn resume_from_memo(
     let mut resume =
         crate::compact::resume_text(&lists, trigger, stopped.as_ref(), skipped, channel.as_ref());
     // 途中で届いた依頼は、始めの依頼とは別の枠で残す（始めの依頼が長くても消えない）。
-    resume.push_str(&crate::compact::added_section(&env.added.texts()));
+    // 読み終えていない最後の 1 件は、全文を別に添える（`resume_after_overflow`）。
+    let mut added = env.added.texts();
+    if wrap_up == WrapUp::Overflow && env.handover.unread_steer().is_some() {
+        added.pop();
+    }
+    resume.push_str(&crate::compact::added_section(&added));
     // 使ったスキルの本文を添え直す（Claude Code と同じ。どの接続でも、共通の `use_skill` と `/名前` で読んだ物）。
     if offers_skills(env) {
         resume.push_str(&crate::skills::carried_over(history));
@@ -2315,7 +2326,7 @@ async fn run_agent(
             let mut result = run_tool(env, &label, &call, is_root, (connection, model)).await;
             // 作業中に届いた裏のコマンドの知らせは、このツールの区切りで結果に添える（CLI の接続と同じ。
             // `return_result`）。
-            // 会話が長くなりすぎて断られると、読まれないまま会話を作り直すので、応答が始まるまで控えておく。
+            // 会話が長くなりすぎて断られると、読まれないまま会話を作り直すので、応答を最後まで読むまで控えておく。
             let untracked = is_root
                 .then(|| add_background_news(env, &mut result, None))
                 .flatten()
@@ -8310,6 +8321,8 @@ mod tests {
         images: Vec<crate::attachment::Image>,
         files: Vec<String>,
         setup: fn(&mut AgentEnv),
+        /// 始める前の会話。
+        history: Vec<Message>,
     }
 
     impl Default for Late {
@@ -8319,6 +8332,7 @@ mod tests {
                 images: Vec::new(),
                 files: Vec::new(),
                 setup: |_| {},
+                history: Vec::new(),
             }
         }
     }
@@ -8338,6 +8352,7 @@ mod tests {
         env.handover = Handover::new(env.tx.clone(), Carried::load(Vec::new(), None), None);
         env.steer_waiting.set(true);
         (late.setup)(&mut env);
+        let (padding, late_images, late_files) = (late.padding, late.images, late.files);
         let waiting = env.steer_waiting.clone();
         let added = env.added.clone();
         let blocked = command_detail("blocked");
@@ -8353,15 +8368,15 @@ mod tests {
                 };
                 waiting.set(false);
                 let request = Undelivered {
-                    prompt: crate::steer::message(&format!("{LATE}{}", "あ".repeat(late.padding))),
+                    prompt: crate::steer::message(&format!("{LATE}{}", "あ".repeat(padding))),
                     posts: Some(posts_read(&["p-late"])),
                     ..Undelivered::default()
                 };
                 let own = crate::judge::UserText::own(LATE);
                 let _ = answer.send(crate::steer::Order {
                     request,
-                    images: late.images.clone(),
-                    files: late.files.clone(),
+                    images: late_images.clone(),
+                    files: late_files.clone(),
                     added: crate::judge::Added::of(&own),
                     text: LATE.to_owned(),
                 });
@@ -8372,7 +8387,7 @@ mod tests {
             connection,
             model: "example-model",
             prompt: "一覧を見て",
-            history: Vec::new(),
+            history: late.history,
             provider_session: None,
             remote: false,
             images,
@@ -8737,6 +8752,59 @@ mod tests {
             let later = |event: &&UiEvent| matches!(event, UiEvent::Steer(News::Later));
             let told = outcome.events.iter().filter(later).count();
             assert_eq!(told, usize::from(!fits), "{first}");
+        }
+    }
+
+    /// 途中の依頼を読み終える前に超過で会話を作り直しても、引用や長い文を含めて、全文が 1 回だけ残る。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn 途中の依頼を読み終える前に会話を作り直したら_全文を添え直す() {
+        const LONG: usize = 7_000;
+        for (full, overflows) in [
+            (Full::Midway("context_length_exceeded"), true),
+            (Full::Never, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let base_url = overflow_after(vec![list_calls(1)], full).await;
+            let late = Late {
+                padding: LONG,
+                history: vec![Message::User("大事な前の依頼".repeat(3 * LONG))],
+                setup: |env| {
+                    env.memo = Some((crate::memo::MemoStore::memory(), "me".to_owned()));
+                    env.compact = Some(crate::compact::Compaction::new(crate::compact::Config {
+                        window: 200_000,
+                        auto_percent: 80,
+                    }));
+                },
+                ..Late::default()
+            };
+            let connection = Connection {
+                context_fixed: Some(200_000),
+                ..compatible(base_url)
+            };
+            let mark = dir.path().join("mark");
+            let (outcome, added) = steered_with(
+                dir.path(),
+                connection,
+                Vec::new(),
+                Cancel::Never,
+                mark,
+                late,
+            )
+            .await;
+            assert!(matches!(outcome.events.last(), Some(UiEvent::Finished)));
+            let talk: String = final_history(&outcome)
+                .iter()
+                .filter_map(Message::user_text)
+                .collect();
+            assert_eq!(talk.contains(crate::compact::RESUME_TAG), overflows);
+            // 画面が入れた文が、短くした文と二重にならず、そのまま入っている。
+            let whole = crate::steer::message(&format!("{LATE}{}", "あ".repeat(LONG)));
+            assert_eq!(talk.matches(&whole).count(), 1);
+            assert_eq!(talk.matches(LATE).count(), 1);
+            // 会話に出したままで、順番待ちには戻さない。既読も 1 回だけ。
+            assert_eq!((arrived(&outcome), returned(&outcome)), (1, Vec::new()));
+            assert_eq!(told_posts(&outcome), [posts_read(&["p-late"])]);
+            assert_eq!(added.len(), 1);
         }
     }
 

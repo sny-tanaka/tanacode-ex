@@ -583,6 +583,8 @@ struct State {
     news: Vec<HeldNews>,
     /// 作業の切れ目で会話に足し、まだモデルに届いていない依頼（会話の中の位置と中身。1 件だけ）。
     steered: Option<(usize, Undelivered)>,
+    /// 作業の途中で会話に入り、モデルがまだ読み終えていない依頼の文（1 件だけ）。会話を作り直すときに、全文を添え直す。
+    unread_steer: Option<String>,
     /// 作業の途中で、会話を自分で持つ接続（CLI）に渡し、届いたとまだ分からない依頼（1 件だけ）。
     passed: Option<Passed>,
     /// 渡した途中の依頼のうち、届いた物に添えてあった画像。
@@ -676,6 +678,7 @@ impl State {
     /// 作業の切れ目で会話に足した依頼がモデルに渡った。
     fn deliver_steered(&mut self) {
         if let Some((_, request)) = self.steered.take() {
+            self.unread_steer = Some(request.prompt.clone());
             let _ = self.tx.send(UiEvent::Steer(News::Arrived));
             self.tell(request.read());
         }
@@ -686,6 +689,7 @@ impl State {
         if std::mem::take(&mut self.answer_open) {
             self.deliver_carried();
             self.flush_tools();
+            self.unread_steer = None;
         }
     }
 
@@ -732,6 +736,7 @@ impl Handover {
             recorded: Vec::new(),
             news: Vec::new(),
             steered: None,
+            unread_steer: None,
             passed: None,
             arrived_images: Vec::new(),
         }))))
@@ -918,9 +923,15 @@ impl Handover {
             state.answer_open = false;
             state.held = Vec::new();
             state.recorded = Vec::new();
+            state.unread_steer = None;
             std::mem::take(&mut state.news)
         });
         drop(lost);
+    }
+
+    /// モデルが読み終えていない、途中の依頼の文。
+    pub(crate) fn unread_steer(&self) -> Option<String> {
+        self.state()?.unread_steer.clone()
     }
 
     /// ツールの結果に出した投稿を控える（結果を接続に返す前に呼ぶ）。
@@ -1278,6 +1289,7 @@ impl Handover {
             state.deliver();
             state.flush_tools();
             state.deliver_steered();
+            state.unread_steer = None;
         }
     }
 
@@ -1311,6 +1323,7 @@ impl Handover {
         {
             state.arrived_images.extend(images);
             history.push(Message::User(request.prompt.clone()));
+            state.unread_steer = Some(request.prompt.clone());
             let _ = state.tx.send(UiEvent::Steer(News::Arrived));
             state.tell(request.read());
         }

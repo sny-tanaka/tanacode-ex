@@ -1034,7 +1034,8 @@ pub(crate) struct TanacodeApp {
     last_error: String,
     agent_views: AgentViews,
     /// 入力や送信の対象で、エクスプローラーが見るセッション。チャンネルを出している間はそのチャンネルマスター。
-    active: usize,
+    /// エージェントの ID で持つ（`None` は、まだ選んでいない。最初のエージェントを指す）。
+    active: Option<String>,
     view: OpenView,
     /// 右ペインに開いているスレッド（中央のチャンネルの、根の投稿の ID）。
     open_thread: Option<String>,
@@ -1309,7 +1310,7 @@ pub(crate) struct TanacodeApp {
     /// 映しているタブの、前のフレームで引いた位置（タブの表を使っている最中で引けないときに使う）。
     browser_pick_at: Option<usize>,
     /// 描いている間だけ、`active` の代わりに入力や送信の対象にするセッション。
-    focus: Option<usize>,
+    focus: Option<String>,
     explorer: Explorer,
     editor: Editor,
     /// タイトルバーのアイコン（初めて描くときに読み込みます）。
@@ -1668,7 +1669,7 @@ impl TanacodeApp {
             composing_in: None,
             escape: composer::EscapeOwner::Focused(None),
             agent_views: AgentViews::default(),
-            active: 0,
+            active: None,
             view: OpenView::Channel(None),
             open_thread: None,
             member_folders: HashMap::new(),
@@ -1881,7 +1882,55 @@ impl TanacodeApp {
 
     /// いま入力や送信の対象にしている会話。ふだんは選んでいる会話で、中央のチャンネルを描く間はそのチャンネル。
     fn current(&self) -> usize {
-        self.focus.unwrap_or(self.active)
+        self.position(self.focus.as_ref().or(self.active.as_ref()))
+    }
+
+    /// 選んでいるエージェント（`active`）の位置。描いている間の対象（`focus`）は見ません。
+    fn active_index(&self) -> usize {
+        self.position(self.active.as_ref())
+    }
+
+    fn position(&self, agent: Option<&String>) -> usize {
+        agent
+            .and_then(|key| self.core.agent_index(key))
+            .unwrap_or_default()
+    }
+
+    /// エージェント（位置）を選びます。
+    fn select(&mut self, index: usize) {
+        self.active = self.agent_key(index);
+    }
+
+    fn agent_key(&self, index: usize) -> Option<String> {
+        Some(self.core.agents.get(index)?.key.clone())
+    }
+
+    /// いま入力や送信の対象にしているエージェントの ID（`current` と同じ相手）。1 人もいなければ `None`。
+    fn current_agent(&self) -> Option<&str> {
+        let chosen = self.focus.as_ref().or(self.active.as_ref());
+        chosen
+            .or_else(|| Some(&self.core.agents.first()?.key))
+            .map(String::as_str)
+    }
+
+    /// 中央に出しているエージェントの ID。
+    fn open_agent(&self) -> Option<&str> {
+        match &self.view {
+            OpenView::Agent(key) => Some(key),
+            _ => None,
+        }
+    }
+
+    /// 中央に出しているチャンネルの ID。まだ選んでいなければ、一覧の最初のチャンネル。
+    ///
+    /// 作ったばかりのチャンネルなど、公開した状態にまだ無い ID も返します。読む側は「まだ無い」と扱い、ほかのチャンネルに
+    /// 替えません。
+    fn open_channel(&self) -> Option<&str> {
+        match &self.view {
+            OpenView::Channel(Some(id)) => Some(id),
+            OpenView::Channel(None) => Some(&self.core.channels.first()?.id),
+            _ => None,
+        }
     }
 
     /// エージェント（位置）の、画面だけの状態。
@@ -1924,7 +1973,8 @@ impl TanacodeApp {
 
     /// `index` の会話を対象にして描きます。
     fn with_focus<R>(&mut self, index: usize, draw: impl FnOnce(&mut Self) -> R) -> R {
-        let saved = self.focus.replace(index);
+        let key = self.agent_key(index);
+        let saved = std::mem::replace(&mut self.focus, key);
         let result = draw(self);
         self.focus = saved;
         result
@@ -2208,15 +2258,8 @@ impl TanacodeApp {
             now,
             place: self.viewed_place(),
             screen: self.shown_place(),
-            conversation: match self.view() {
-                View::Agent(index) => Some(self.core.agents[index].key.clone()),
-                _ => None,
-            },
-            selected: self
-                .core
-                .agents
-                .get(self.current())
-                .map(|agent| agent.key.clone()),
+            conversation: self.open_agent().map(str::to_owned),
+            selected: self.current_agent().map(str::to_owned),
         }
     }
 
@@ -2226,15 +2269,12 @@ impl TanacodeApp {
 
     /// 画面が使っている会話（メモリから外さない）。
     fn open_conversations(&self) -> OpenConversations {
-        let key = |index: usize| Some(self.core.agents.get(index)?.key.clone());
         let exporting = self.exporting.as_ref();
-        let used = exporting.and_then(|dialog| key(dialog.agent));
-        let center = match self.view() {
-            View::Agent(index) => key(index),
-            _ => None,
-        };
+        let used = exporting.and_then(|dialog| self.agent_key(dialog.agent));
+        let active = self.agent_key(self.active_index());
+        let center = self.open_agent().map(str::to_owned);
         OpenConversations {
-            shown: key(self.active).into_iter().chain(center).collect(),
+            shown: active.into_iter().chain(center).collect(),
             used: used.into_iter().collect(),
         }
     }
@@ -3274,7 +3314,7 @@ impl TanacodeApp {
         let workspace = self
             .core
             .agents
-            .get(self.active)
+            .get(self.active_index())
             .and_then(|agent| agent.workspace.clone())
             .or_else(|| settings_workspace(&self.core.settings));
         let draft = ChannelDraft {
@@ -4577,7 +4617,7 @@ impl TanacodeApp {
     /// `select_agent` の画面側。
     fn enter_agent(&mut self, index: usize) {
         self.set_view(View::Agent(index));
-        self.active = index;
+        self.select(index);
         self.leave_thread();
         // 場所を変えたその場で下書きをしまう（同じ描画の中で、違う場所の欄に文が入らないように）。
         self.sync_drafts();
@@ -5112,7 +5152,7 @@ impl TanacodeApp {
         if let Some(master) = self.core.agent_index(&self.core.channels[index].master) {
             // 作業台（文脈・エクスプローラー）はマスターの会話を見る。
             self.read_conversation(master);
-            self.active = master;
+            self.select(master);
         }
         self.nudge_channel_folder(index);
         self.sync_drafts();
@@ -5509,11 +5549,8 @@ impl TanacodeApp {
 
     /// 中央に出しているチャンネルとスレッド（フォーカスに関わらない）。
     fn shown_place(&self) -> Option<ViewedPlace> {
-        let View::Channel(index) = self.view() else {
-            return None;
-        };
         Some(ViewedPlace {
-            channel: self.core.channels.get(index)?.id.clone(),
+            channel: self.open_channel()?.to_owned(),
             thread: self.open_thread.clone(),
         })
     }
@@ -9837,7 +9874,7 @@ impl TanacodeApp {
                                 {
                                     // チャンネルを開いたまま、右の枠をこのエージェントのブラウザにする。
                                     self.read_conversation(i);
-                                    self.active = i;
+                                    self.select(i);
                                     self.tab = WorkbenchTab::Browser;
                                 }
                             }
@@ -17463,7 +17500,7 @@ impl TanacodeApp {
     fn open_import(&mut self) {
         let current = self
             .core
-            .agent_connection(self.active)
+            .agent_connection(self.active_index())
             .map(|(profile, _)| profile)
             .filter(|profile| profile.kind == ProviderKind::Claude)
             .map(|profile| profile.id);
@@ -36793,7 +36830,7 @@ mod tests {
         harness.get_by_label("# general").click();
         harness.run_steps(3);
         assert_eq!(harness.state().view(), View::Channel(0));
-        assert_eq!(harness.state().active, 0);
+        assert_eq!(harness.state().active_index(), 0);
     }
 
     #[test]
@@ -37169,7 +37206,7 @@ mod tests {
         assert!(harness.query_all_by_label(&tip).next().is_some());
         click_at(&mut harness, spots[0]);
         assert_eq!(harness.state().view(), View::Agent(coder));
-        assert_eq!(harness.state().active, coder);
+        assert_eq!(harness.state().active_index(), coder);
         assert!(!harness.state().core.agents[coder].unread);
         // スレッドの中のメンションも同じ道を通る（スレッドは閉じる）
         let app = harness.state_mut();
@@ -41757,7 +41794,7 @@ mod tests {
             media_type: "image/png",
             data: b"\x89PNG\r\n\x1a\nxx".to_vec(),
         };
-        app.active = index;
+        app.select(index);
         app.core.preparing_worktrees.insert(key.clone());
         app.attachments
             .insert(ComposerKey::Agent(key.clone()), vec![png.clone().into()]);
@@ -58362,7 +58399,7 @@ mod tests {
         assert_eq!(channel.reply_count(&root), 1);
         // 最後に動きのあったチャンネルを、チャンネルマスターを対象にして開く。
         assert_eq!(app.view(), View::Channel(0));
-        assert_eq!(app.active, master);
+        assert_eq!(app.active_index(), master);
         let mut harness = harness(app);
         harness.run_steps(3);
         harness.get_by_label("ログイン画面を作りたい");
@@ -58413,7 +58450,7 @@ mod tests {
         assert_eq!(history, vec![Message::User("README を読んで".to_owned())]);
         // 別の画面に移ってから、決めた時間がたつまでは持ち、たったら外す。
         app.select_channel(0);
-        let master = app.active;
+        let master = app.active_index();
         // 外す時刻にフレームが来るよう、外すまでの待ちを 1 回だけ頼む（ほかに何も起きなくても外れる。毎分は起きない）。
         // egui は、先に頼まれた待ちより長い頼みでは知らせを呼ばない。ほかのテストの `crate::wake` でこの画面に
         // 0 秒の頼みが入ると見えなくなるので、起こし方を空にし、溜まった頼みを空のフレームで消してから測る（始めの
@@ -58459,7 +58496,7 @@ mod tests {
         let dir = workspace();
         let data = tempfile::tempdir().unwrap();
         let (mut app, index) = reopened_with_member(dir.path(), data.path());
-        app.active = index;
+        app.select(index);
         app.release_conversations(0.0);
         assert_eq!(app.core.agents[index].held, store::Held::Full);
         assert_eq!(shown_entries(&app, index).len(), 2);
@@ -59370,13 +59407,36 @@ mod tests {
         }
         harness.run_steps(3);
         harness.get_by_label(&harness.state().core.l.tn("jump_to_latest_new", 1));
+    #[test]
+    fn 開いている_id_がまだ無くても_ほかの場所を見ていることにしない() {
+        let dir = workspace();
+        let mut app = empty_app(true, dir.path());
+        app.create_channel();
+        let first = app.core.channels[0].id.clone();
+        app.view = OpenView::Channel(Some("まだ無いチャンネル".to_owned()));
+        let shown = app.shown_now();
+        let place = shown.screen.expect("開いている ID はそのまま伝える");
+        assert_eq!(place.channel, "まだ無いチャンネル");
+        assert!(!place.shows(&first, None));
+        app.view = OpenView::Agent("まだいないエージェント".to_owned());
+        let shown = app.shown_now();
+        assert_eq!(shown.screen, None);
+        assert_eq!(
+            shown.conversation.as_deref(),
+            Some("まだいないエージェント")
+        );
+        // まだどれも選んでいなければ、一覧の最初の物を出している。
+        app.view = OpenView::Channel(None);
+        assert_eq!(app.shown_now().screen.unwrap().channel, first);
+    }
+
     }
 
     #[test]
     fn 会話を上へ戻した間に届いた項目を最新への数に入れ_自分の頼みは数えない() {
         let dir = workspace();
         let mut app = empty_app(true, dir.path());
-        let active = app.active;
+        let active = app.active_index();
         app.select_agent(active);
         for number in 0..30 {
             app.agent_mut()

@@ -8,9 +8,11 @@
 //! 進め、届いた結果のうち今の世代の物だけを受けます（打ち直したら、前の語の結果が後から届いても捨てる）。
 //! 1 対 1 のエージェントの会話は投稿ではないので、対象にしません。
 
-use crate::channel::Member;
+use crate::channel::{Channel, Member};
 use crate::db::Hit;
 use crate::search_view::DEBOUNCE;
+use std::borrow::Borrow;
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 /// 裏の糸が探した結果を置く所（世代と結果）。
@@ -58,6 +60,21 @@ impl AuthorFilter {
     }
 }
 
+/// 検索の結果の投稿を、検索の後に削除したか。DB は読みません。読み込んだ範囲の中の投稿は手元で、それより前の投稿は、
+/// 検索の後に削除した物（`deleted_far`）で見ます。
+pub(crate) fn hit_deleted<C: Borrow<Channel>>(
+    channels: &[C],
+    deleted_far: &HashSet<String>,
+    hit: &Hit,
+) -> bool {
+    let mut channels = channels.iter().map(Borrow::borrow);
+    deleted_far.contains(&hit.post.id)
+        || channels
+            .find(|channel: &&Channel| channel.id == hit.channel)
+            .and_then(|channel| channel.find(&hit.post.id))
+            .is_some_and(|post| post.deleted())
+}
+
 /// 投稿の検索の状態。
 #[derive(Default)]
 pub(crate) struct PostSearch {
@@ -77,8 +94,10 @@ pub(crate) struct PostSearch {
     pub(crate) searching: bool,
     /// 裏の糸が結果を置く所。
     slot: Slot,
-    /// アーカイブしたチャンネル（ID と名前）。アーカイブ・戻すときに捨て（`forget_archived`）、要るときに読み直す。
-    archived: Option<Vec<(String, String)>>,
+    /// スマホの検索で、結果に場所の名前を出すための、アーカイブしたチャンネル（ID と名前）。
+    pub(crate) archived_names: Vec<(String, String)>,
+    /// アーカイブしたチャンネルを読めず、含めずに探した。
+    pub(crate) without_archived: bool,
 }
 
 impl PostSearch {
@@ -112,19 +131,6 @@ impl PostSearch {
         }
     }
 
-    /// アーカイブしたチャンネルの覚え（無ければ `load` で読んで覚える）。
-    pub(crate) fn archived(
-        &mut self,
-        load: impl FnOnce() -> Vec<(String, String)>,
-    ) -> &[(String, String)] {
-        self.archived.get_or_insert_with(load)
-    }
-
-    /// アーカイブしたチャンネルの覚えを捨てます（チャンネルをアーカイブした・戻したとき）。
-    pub(crate) fn forget_archived(&mut self) {
-        self.archived = None;
-    }
-
     /// 語か絞り込みを変えた。少し待ってから探し直します。
     pub(crate) fn changed(&mut self, now: f64) {
         self.changed_at = Some(now);
@@ -140,11 +146,6 @@ impl PostSearch {
             }
             Some(at) => Err(DEBOUNCE - (now - at)),
         }
-    }
-
-    /// 覚えているアーカイブしたチャンネル（まだ読んでいなければ空）。
-    pub(crate) fn known_archived(&self) -> &[(String, String)] {
-        self.archived.as_deref().unwrap_or_default()
     }
 
     /// 探す先のチャンネルの ID。`open` はアーカイブしていないチャンネル、`archived` はアーカイブしたチャンネル。
@@ -213,21 +214,6 @@ mod tests {
         assert_eq!(ids, ["new"]);
         // 何も届いていなければ何もしない
         assert!(!search.receive());
-    }
-
-    #[test]
-    fn アーカイブしたチャンネルは一度読んだら覚え_捨てたら読み直す() {
-        let mut search = PostSearch::default();
-        let mut loads = 0;
-        let mut load = |name: &str| {
-            loads += 1;
-            vec![("c-old".to_owned(), name.to_owned())]
-        };
-        assert_eq!(search.archived(|| load("old"))[0].1, "old");
-        assert_eq!(search.archived(|| load("again"))[0].1, "old");
-        search.forget_archived();
-        assert_eq!(search.archived(|| load("again"))[0].1, "again");
-        assert_eq!(loads, 2);
     }
 
     #[test]

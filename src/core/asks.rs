@@ -2,7 +2,7 @@
 
 use super::{
     Agent, Asked, CardPost, Core, Effect, PendingElicitation, Shown, first_line, master_note_text,
-    permission_summary, permission_title_key, with_master_note,
+    permission_summary, with_master_note,
 };
 use crate::core::ListsEffect;
 use crate::{
@@ -289,43 +289,8 @@ impl Core {
     /// 最初の問い、MCP の質問は文、ログインとキーはサーバーの名前、ブラウザでの操作は頼みの文。
     /// 見る順は、会話の下に出すカードの順（許可 → 質問 → MCP の質問 → ログイン → キー → ブラウザ）。
     pub(crate) fn await_summary(&self, agent: &Agent) -> String {
-        if let Some(pending) = &agent.pending_permission {
-            // 説明が無ければ、知らせの要約（`permission_summary`）と同じ決まった名前にする。ただしコマンドは全文を
-            // 出さず、決まった名前だけにする（ターミナルへ打つ字は、`permission_summary` でも名前だけ）。
-            return pending
-                .description
-                .clone()
-                .unwrap_or_else(|| match pending.detail {
-                    PermissionDetail::Command { .. } => {
-                        self.l.t(permission_title_key(&pending.detail))
-                    }
-                    _ => permission_summary(&pending.detail, &self.l),
-                });
-        }
-        if let Some(question) = agent
-            .pending_question
-            .as_ref()
-            .and_then(|pending| pending.request.questions.first())
-        {
-            return question.question.clone();
-        }
-        if let Some(pending) = &agent.pending_elicitation {
-            return pending.request.message.clone();
-        }
-        if let Some(server) = agent.login_cards.first() {
-            return self.l.t("inbox_await_login").replace("{server}", server);
-        }
-        if let Some(card) = agent.secret_cards.first() {
-            return self
-                .l
-                .t("inbox_await_secret")
-                .replace("{server}", &card.server);
-        }
-        // 頼みの文が取れない（ブラウザの側で終わった直後など）か空なら、種類に合った決まった文にする（空の行にしない）。
-        self.browsers
-            .ask(&agent.key)
-            .map(|ask| ask.message)
-            .filter(|message| !message.trim().is_empty())
-            .unwrap_or_else(|| self.l.t("inbox_await_browser"))
+        super::public::AwaitText::of(agent)
+            .map(|text| text.text(&self.l, &self.browsers, &agent.key))
+            .unwrap_or_default()
     }
 }

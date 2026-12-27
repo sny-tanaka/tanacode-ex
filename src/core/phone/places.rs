@@ -218,10 +218,16 @@ impl Core {
                 .filter(|channel| !channel.archived)
                 .map(|channel| channel.id.clone())
                 .collect();
+            // 一度も読めていなければ、含めずに探さず、読めるまでスマホを待たせる（`phone_preparing`）。
+            if wanted.archived && self.closed_channels_unread() {
+                self.wake_after(crate::channel::ARCHIVE_RETRY);
+                continue;
+            }
             let archived: Vec<(String, String)> = if wanted.archived {
-                self.closed_archived_channels()
-                    .into_iter()
-                    .map(|(_, id, name)| (id, name))
+                let closed = self.closed_channels();
+                closed
+                    .iter()
+                    .map(|(_, id, name)| (id.clone(), name.clone()))
                     .collect()
             } else {
                 Vec::new()
@@ -234,12 +240,15 @@ impl Core {
             let ids: Vec<String> = archived.iter().map(|(id, _)| id.clone()).collect();
             let channels = search.channel_ids(&open, &ids);
             // 場所の名前に使う（投稿からは、アーカイブしたチャンネルの名前が分からない）。
-            search.archived(|| archived);
+            search.archived_names = archived;
             let author = wanted.author.as_ref().map(|key| match key.as_str() {
                 crate::channel_memo::USER => Member::User,
                 key => Member::Agent(key.to_owned()),
             });
-            self.start_post_search(&mut search, wanted.text.clone(), channels, author);
+            let ticket = search.begin();
+            self.search_posts(wanted.text.clone(), channels, author, ticket);
+            // ファイルの無い DB では、もう結果が届いている。
+            search.receive();
             self.phone.places.searches.insert(wanted.clone(), search);
         }
     }
@@ -765,7 +774,7 @@ impl Core {
         let search = self.phone.places.searches.get(query);
         let archived: HashMap<&String, &String> = search
             .into_iter()
-            .flat_map(|search| search.known_archived())
+            .flat_map(|search| &search.archived_names)
             .map(|(id, name)| (id, name))
             .collect();
         let hits: Vec<&crate::db::Hit> = search

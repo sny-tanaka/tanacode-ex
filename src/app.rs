@@ -24471,6 +24471,7 @@ mod tests {
             server: Default::default(),
         });
         app.core.settings.provider = Some("claude".to_owned());
+        app.update_public();
         // テストのビルドは本物の ~/.claude や管理者の設定を読まないので、プロジェクトの設定だけ
         app.update_public();
         assert_eq!(

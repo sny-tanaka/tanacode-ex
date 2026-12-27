@@ -600,9 +600,7 @@ fn 接続の保存の結果を待つ間も_キャンセルで閉じられ_失敗
             harness.run_steps(6);
             let mut fields = harness.get_all_by_role(role);
             let field = fields.find(|field| field.value().as_deref() == Some("Local"));
-            if let Some(field) = field {
-                field.click();
-            }
+            field.unwrap().click();
             drop(fields);
             harness.run_steps(2);
             harness.event(egui::Event::Text(text.to_owned()));
@@ -940,6 +938,37 @@ fn 接続の変更を書けなければ_接続もキーも前のままにする(
     assert_eq!(app.core.settings.connections[0].name, "Example");
     assert_eq!(provider::saved_key(id).as_deref(), Some("sk-before"));
     provider::remove_key(id).unwrap();
+}
+
+#[test]
+fn キーの無かった接続を書けなければ_入力したキーを残さない() {
+    for (id, before, after) in [
+        ("unwritten-no-key", None, None),
+        // 前のキーを読み取れないときは、削除せずに新しいキーを残す。
+        (
+            "unwritten-unreadable",
+            Some(provider::UNREADABLE_KEY),
+            Some("sk-new"),
+        ),
+    ] {
+        let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut app = settings_app(dir.path(), data.path(), SettingsPage::Connections);
+        app.core.settings.connections[0].id = id.to_owned();
+        if let Some(key) = before {
+            provider::save_key(id, key).unwrap();
+        }
+        app.update_public();
+        set_read_only(&app, true);
+        let form = ConnectionForm {
+            key: "sk-new".to_owned(),
+            ..edit_form(Some(id), "Renamed")
+        };
+        assert!(app.save_connection(&form).is_err());
+        assert_eq!(provider::saved_key(id).as_deref(), after);
+        if after.is_some() {
+            provider::remove_key(id).unwrap();
+        }
+    }
 }
 
 #[test]

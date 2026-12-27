@@ -7,7 +7,7 @@ use crate::{
     channel::Member,
     core::{
         ChannelDraft, ChatItem, Core, Effect, Failure, InviteChoice, PendingCommand,
-        RecommendAction, SecretCard, Shown, agent_settings,
+        RecommendAction, SecretCard, Shown, agent_settings, config::upsert_connection,
     },
     import::ImportDialog,
     mcp,
@@ -815,7 +815,7 @@ impl Core {
         let key = draft.key.0.trim();
         let new_key = Some(key).filter(|key| draft.kind.accepts_key() && !key.is_empty());
         // 設定を書けなかったときに戻すため、置き換える前のキーを控える。
-        let previous_key = new_key.and_then(|_| provider::saved_key(&id));
+        let previous_key = new_key.map(|_| provider::stored_key(&id));
         if let Some(key) = new_key {
             provider::save_key(&id, key)
                 .map_err(|error| self.write_refusal("connection_save_failed", error))?;
@@ -843,23 +843,19 @@ impl Core {
         };
         // 書けてから反映する。先に反映すると、ダイアログを閉じた後も保存していない接続が使われる。
         let mut next = self.settings.clone();
-        match next.connections.iter_mut().find(|other| other.id == id) {
-            Some(other) => *other = profile.clone(),
-            None => next.connections.push(profile.clone()),
-        }
+        upsert_connection(&mut next.connections, profile.clone());
         next.provider.get_or_insert_with(|| id.clone());
         if let Some(db) = self.db.as_mut()
             && let Err(error) = db.save_settings(&next)
         {
-            if new_key.is_some() {
-                // 戻せなくても、知らせるのは設定を書けなかった理由。
-                let _ = match previous_key {
-                    Some(previous) => provider::save_key(&id, &previous),
-                    // 新しい接続の ID は保存のたびに変わるので、残すと使わないキーになる。
-                    None if draft.editing.is_none() => provider::remove_key(&id),
-                    None => Ok(()),
-                };
-            }
+            // 戻せなくても、知らせるのは設定を書けなかった理由。
+            let _ = match previous_key {
+                Some(Ok(Some(previous))) => provider::save_key(&id, &previous),
+                Some(Ok(None)) => provider::remove_key(&id),
+                // 前のキーを読み取れなかったときは、新しいキーを残す。前のキーは上書きした後で戻せず、
+                // 削除するとこの接続のキーが無くなる。
+                Some(Err(_)) | None => Ok(()),
+            };
             return Err(self.write_refusal("connection_save_failed", error));
         }
         self.put_connection(profile);

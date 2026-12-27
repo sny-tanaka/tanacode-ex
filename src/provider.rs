@@ -397,6 +397,31 @@ pub(crate) fn normalize_base_url(url: &str) -> Option<String> {
     (url.starts_with("https://") || url.starts_with("http://")).then(|| url.to_owned())
 }
 
+/// `saved_key` と同じ。キーが無いときと、読み取れなかったときを分けます。
+#[cfg(not(test))]
+pub(crate) fn stored_key(account: &str) -> keyring::Result<Option<String>> {
+    match Entry::new(KEYCHAIN_SERVICE, account)?.get_password() {
+        Ok(key) => Ok(Some(key)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// テストで、読み取れないキーとして扱う値。
+#[cfg(test)]
+pub(crate) const UNREADABLE_KEY: &str = "unreadable";
+
+#[cfg(test)]
+pub(crate) fn stored_key(account: &str) -> keyring::Result<Option<String>> {
+    match saved_key(account) {
+        Some(key) if key == UNREADABLE_KEY => Err(keyring::Error::Invalid(
+            "test".to_owned(),
+            "unreadable".to_owned(),
+        )),
+        key => Ok(key),
+    }
+}
+
 /// キーチェーンに保存した、接続 `account`（接続の ID）の API キー。
 #[cfg(not(test))]
 pub(crate) fn saved_key(account: &str) -> Option<String> {

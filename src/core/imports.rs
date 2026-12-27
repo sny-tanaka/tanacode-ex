@@ -8,6 +8,7 @@ use crate::{
     import::{ImportDialog, ImportEvent, known_sessions},
     provider,
     settings::ConnectionProfile,
+    shared::Kept,
     store::{self, NoticeKind},
     wake,
 };
@@ -21,12 +22,12 @@ const BYTES_PER_MB: f64 = 1024.0 * 1024.0;
 /// 取り込みの状態。
 pub(crate) struct Imports {
     /// Mac で開いているダイアログ。
-    pub mac: Option<ImportDialog>,
+    pub mac: Kept<Option<ImportDialog>>,
     /// スマホで開いている取り込み。
     pub phone: Option<PhoneImport>,
     /// ダイアログを開くか、接続を替えるたびに 1 つずつ増える番号。前に頼んだ結果を、今のダイアログに入れないために使う。
     generation: u64,
-    events: (Sender<ImportEvent>, Receiver<ImportEvent>),
+    pub(crate) events: (Sender<ImportEvent>, Receiver<ImportEvent>),
 }
 
 /// スマホで開いている取り込み。
@@ -40,7 +41,7 @@ pub(crate) struct PhoneImport {
 impl Default for Imports {
     fn default() -> Self {
         Self {
-            mac: None,
+            mac: Kept::default(),
             phone: None,
             generation: 0,
             events: mpsc::channel(),
@@ -93,13 +94,12 @@ impl Core {
 
     /// 世代 `generation` の取り込み（Mac のダイアログか、スマホの画面）。開き直していれば `None`。
     pub(crate) fn import_dialog_of(&mut self, generation: u64) -> Option<&mut ImportDialog> {
-        let phone = self.imports.phone.as_mut();
-        self.imports
-            .mac
-            .as_mut()
-            .into_iter()
-            .chain(phone.map(|import| &mut import.dialog))
-            .find(|dialog| dialog.generation == generation)
+        let is_current = |dialog: &ImportDialog| dialog.generation == generation;
+        if self.imports.mac.as_ref().is_some_and(is_current) {
+            return self.imports.mac.as_mut();
+        }
+        let phone = self.imports.phone.as_mut().map(|import| &mut import.dialog);
+        phone.filter(|dialog| is_current(dialog))
     }
 
     /// 開いているダイアログの接続の候補を、裏の糸で探し始めます（結果は `finish_imports` が受け取る）。
@@ -270,7 +270,7 @@ impl Core {
                     }
                     let current = self.import_dialog_of(generation);
                     match (outcome, current) {
-                        (Ok(_), Some(_)) => self.imports.mac = None,
+                        (Ok(_), Some(_)) => *self.imports.mac = None,
                         (Ok(_), None) => {}
                         (Err(reason), Some(dialog)) => {
                             dialog.reading = false;

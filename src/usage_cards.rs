@@ -319,7 +319,7 @@ impl TanacodeApp {
     pub(super) fn usage_layout(&self, ui: &Ui, column: f32) -> Option<UsageLayout> {
         let now = store::now_secs();
         let accounts: Vec<(UsageAccount, Limits)> = self
-            .core
+            .snapshot()
             .usage_accounts()
             .into_iter()
             .filter_map(|mut account| Some((account.limits.take()?, account)))

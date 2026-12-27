@@ -294,16 +294,25 @@ fn 書けなかった操作は_返事と画面への依頼の両方で失敗を�
     let dir = tempfile::tempdir().unwrap();
     let mut core = core(Some(Db::open(&crate::db::path_in(dir.path())).unwrap()));
     let save = |name: &str| {
-        let template = Box::new(template("t", name));
-        Command::Settings(SettingsCommand::SaveTemplate(template))
+        let save = SettingsCommand::SaveTemplate {
+            ticket: 1,
+            template: Box::new(template("t", name)),
+            new: true,
+        };
+        Command::Settings(save)
     };
     let mut shown = Shown::default();
+    let saved = || {
+        let result = Ok(());
+        Effect::Settings(SettingsEffect::Saved { ticket: 1, result })
+    };
     core.run(save("前"), &mut shown).unwrap();
-    assert_eq!(core.take_effects(), []);
+    assert_eq!(core.take_effects(), [saved()]);
     core.db.as_ref().unwrap().set_read_only_for_test(true);
     let failure = core.run(save("後"), &mut shown).unwrap_err();
     assert_eq!(failure.key, "save_failed");
-    assert_eq!(core.take_effects(), [Effect::Failure(failure)]);
+    // 画面のダイアログを閉じられるよう、受け取ったことも返す。
+    assert_eq!(core.take_effects(), [Effect::Failure(failure), saved()]);
     assert_eq!(core.take_effects(), []);
     // 書けなくても、開いている間は新しい内容を使う。
     assert_eq!(core.templates.len(), 1);

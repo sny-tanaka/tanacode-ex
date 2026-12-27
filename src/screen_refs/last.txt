@@ -4,7 +4,6 @@ app.rs archive_agent_with_undo 1 共有
 app.rs archive_channel_with_undo 1 共有
 app.rs begin_update_wait 1
 app.rs build 21
-app.rs command 1 共有
 app.rs commit_undoable 1
 app.rs current_agent 1 共有
 app.rs draw_view 7
@@ -18,7 +17,6 @@ app.rs on_exit 2
 app.rs open_channel 1 共有
 app.rs os_notify 1 共有
 app.rs paint_avatar 2 共有
-app.rs persist 1 共有
 app.rs position 1
 app.rs prepare_quit 1
 app.rs quit_busy_dialog 4

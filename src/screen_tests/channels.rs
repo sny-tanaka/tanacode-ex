@@ -534,7 +534,6 @@ fn 頼んだ投稿がもう範囲に入っていれば_待つのをやめて_未
     assert_eq!(line(&app), expected);
 }
 
-/// 普段は、先に描く左の列が予約の控えを新しくするので、スレッドの行だけを描いて確かめる。
 #[test]
 fn 予約が変わったら_順番待ちの理由を同じフレームで新しくする() {
     let (mut app, [first, second], _dir) = app();
@@ -555,6 +554,8 @@ fn 予約が変わったら_順番待ちの理由を同じフレームで新し�
         .with_context_setup(theme::apply)
         .build_ui_state(
             |ui, app: &mut TanacodeApp| {
+                step_core(app);
+                app.update_public();
                 let channel = Arc::clone(&app.public.channels[0]);
                 app.thread_work_rows(ui, &channel, &first, 1.0);
             },

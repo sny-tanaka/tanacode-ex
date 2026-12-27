@@ -2,11 +2,11 @@
 
 use crate::{
     channel::PostQuote,
-    core::{Core, of_delivery},
+    core::{Core, QuoteView, of_delivery},
     l10n::L10n,
     mcp::McpHub,
     scheduled::Message,
-    store::Delivery,
+    store::{self, Delivery},
 };
 use std::{path::PathBuf, sync::Arc};
 
@@ -185,5 +185,18 @@ impl std::ops::Deref for McpHandle {
 
     fn deref(&self) -> &McpHub {
         &self.0
+    }
+}
+
+impl super::Public {
+    /// エージェント（ID）の会話の行の引用の、出す中身。会話を開いた直後で、まだ公開していなければ `None`。
+    pub(crate) fn entry_quote_view(&self, agent: &str, quote: &PostQuote) -> Option<QuoteView> {
+        let rows = self.conversation(agent)?;
+        Some(rows.quote_rows().quote_view(
+            &self.l,
+            &self.people(agent)?,
+            (&quote.post, quote.part),
+            store::now_secs(),
+        ))
     }
 }

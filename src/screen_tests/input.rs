@@ -895,3 +895,29 @@ fn 投稿の結果を待つ間にチャンネルを削除したら_送ってい�
     assert!(app.in_flight.is_empty());
     assert_eq!(saved(&app, &root), None);
 }
+
+/// 引用した行の中身は、公開した会話から作ってもコアと同じ。ほかの会話へ移った直後は、公開するまで出さない。
+#[test]
+fn 入力欄と順番待ちの引用は_公開した会話からコアと同じ中身を出す() {
+    let dir = workspace();
+    let mut app = ollama_app(dir.path());
+    app.select_agent(0);
+    let key = app.agent().key.clone();
+    app.agent_mut()
+        .items
+        .push(ChatItem::User("元の文".to_owned()));
+    let id = app.agent_mut().item_id(0);
+    app.update_public();
+    for quote in [PostQuote::whole(id), PostQuote::whole("無い行".to_owned())] {
+        let shown = app.public.entry_quote_view(&key, &quote).unwrap();
+        let core = app.core.entry_quote_view(0, &quote);
+        let l = &app.public.l;
+        assert_eq!(shown.boxed_label(l), core.boxed_label(l));
+        assert_eq!(shown.author, core.author);
+    }
+    assert!(
+        app.public
+            .entry_quote_view("いない", &PostQuote::whole("x".to_owned()))
+            .is_none()
+    );
+}

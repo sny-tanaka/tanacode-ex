@@ -2,8 +2,8 @@
 
 use crate::{
     core::{
-        Agent, CardPost, ChatItem, Core, PendingPermission, PendingQuestion, QueueHead, ThreadNote,
-        WorkflowView,
+        Agent, CardPost, ChatItem, Core, PendingPermission, PendingQuestion, QueueHead, Rows,
+        ThreadNote, WorkflowView,
     },
     elicitation::Asked,
     store::EntryMarks,
@@ -147,6 +147,15 @@ impl Conversation {
         }
     }
 
+    /// 引用した行を探す形。
+    pub(crate) fn quote_rows(&self) -> Rows<'_> {
+        Rows {
+            items: &self.rows,
+            marks: &self.marks,
+            times: &self.times,
+        }
+    }
+
     /// `agent` の今の会話と同じか。印、時刻、進み具合は、行の番号が変わらなくても変わる。
     fn shows(&self, agent: &Agent) -> bool {
         self.rev == agent.items.rev()
@@ -216,14 +225,12 @@ fn queues(core: &Core) -> impl Iterator<Item = AgentQueue> {
 
 impl super::Public {
     /// 画面に出している会話（エージェントの ID）。開いた直後で、まだ公開していなければ `None`。
-    #[allow(dead_code, reason = "会話の画面を置き換えるときに読む")]
     pub(crate) fn conversation(&self, agent: &str) -> Option<&Conversation> {
         let mut shown = self.talk.conversations.iter();
         shown.find(|conversation| conversation.agent == agent)
     }
 
     /// エージェント（ID）の、いまの作業と順番待ちの様子。作業中でなく、順番待ちも無ければ `None`。
-    #[allow(dead_code, reason = "入力欄とスレッドの作業の行を置き換えるときに読む")]
     pub(crate) fn queue(&self, agent: &str) -> Option<&AgentQueue> {
         self.talk.queues.iter().find(|queue| queue.agent == agent)
     }

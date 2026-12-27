@@ -3,8 +3,7 @@
 use super::{Core, Effect, Failure};
 use crate::{
     avatar_id::Avatar,
-    channel::{self, Member},
-    settings,
+    channel::Member,
     stamp::{self, Look, Stamp},
     status::UserStatus,
     store::StoredTemplate,
@@ -27,10 +26,7 @@ impl Core {
     }
 
     /// エージェント定義を一覧に入れ（同じ ID なら置き換え）、書きます。書けなくても、開いている間は一覧に残します。
-    pub(in crate::core) fn save_template(
-        &mut self,
-        template: StoredTemplate,
-    ) -> Result<(), Failure> {
+    pub(crate) fn save_template(&mut self, template: StoredTemplate) -> Result<(), Failure> {
         let mut written = Ok(());
         if let Some(db) = self.db.as_mut()
             && let Err(error) = db.save_template(&template)
@@ -208,37 +204,6 @@ impl Core {
         let _ = self.save_settings();
         self.prune_preview.forget();
         self.archive_prune_at = Some(now + crate::archive_retention::FIRST_DELAY_SECS);
-    }
-
-    /// 自分の名前として使えるか確かめ、そろえた名前（前後の空白と頭の `@` を除き、空なら既定の名前）を返します。
-    /// どのチャンネルのエージェント（アーカイブしたものも含む）とも、大文字と小文字・全角と半角の違いを除いて重ならない
-    /// ようにします（`channel::same_name`。今の名前のままなら確かめない）。メンションの相手は
-    /// 投稿するときに名前から決めるので、同じ名前だと、どちらに宛てたのか決められないためです。
-    pub(crate) fn check_user_name(&self, name: &str) -> Result<String, String> {
-        let name = name.trim().trim_start_matches('@');
-        let name = if name.is_empty() {
-            settings::DEFAULT_USER_NAME
-        } else {
-            name
-        };
-        if name == self.user_name() {
-            return Ok(name.to_owned());
-        }
-        if !channel::valid_name(name) {
-            return Err(self.l.t("name_invalid"));
-        }
-        let taken = self
-            .agents
-            .iter()
-            .any(|agent| channel::same_name(&agent.name, name))
-            || self
-                .archived_agents
-                .values()
-                .any(|agent| !agent.departed && channel::same_name(&agent.name, name));
-        if taken {
-            return Err(self.l.t("name_taken_by_agent").replace("{name}", name));
-        }
-        Ok(name.to_owned())
     }
 }
 

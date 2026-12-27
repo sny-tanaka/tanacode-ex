@@ -3,8 +3,8 @@
 //! 中身は、出すたびに元の投稿と会話の行から作ります。Mac の画面に描くのは `quote.rs` と `entry_quote.rs` です。
 
 use super::{
-    Agent, ChatItem, ChatItems, Core, body_preview, first_line, inline_images, is_aside_like,
-    one_line, place, post_clock, quotable,
+    Agent, ChatItem, Core, body_preview, first_line, inline_images, is_aside_like, one_line, place,
+    post_clock, quotable,
 };
 use crate::{
     channel::{Attached, Channel, Member, Post, PostQuote},
@@ -14,6 +14,7 @@ use crate::{
     store::{self, EntryMarks},
     tools::truncate_chars,
 };
+use std::sync::Arc;
 
 /// 引用した投稿の、出す中身。
 pub(crate) struct QuoteView {
@@ -141,7 +142,7 @@ pub(crate) fn for_phone(
 /// 会話の行と、その印と時刻。
 #[derive(Clone, Copy)]
 pub(crate) struct Rows<'a> {
-    pub items: &'a ChatItems,
+    pub items: &'a [Arc<ChatItem>],
     pub marks: &'a EntryMarks,
     pub times: &'a [u64],
 }
@@ -156,7 +157,7 @@ impl Rows<'_> {
         now: u64,
     ) -> QuoteView {
         let found = place(self.marks, id)
-            .and_then(|at| Some((at, self.items.get(at)?)))
+            .and_then(|at| Some((at, &**self.items.get(at)?)))
             .and_then(|(at, item)| Some((at, item, quotable(item)?)));
         let Some((at, item, text)) = found else {
             return QuoteView {
@@ -219,7 +220,7 @@ impl Agent {
 
     pub(crate) fn rows(&self) -> Rows<'_> {
         Rows {
-            items: &self.items,
+            items: self.items.rows(),
             marks: &self.item_marks,
             times: &self.item_times,
         }

@@ -52,9 +52,9 @@ mod window;
 mod worktrees;
 
 pub(crate) use agent::{
-    Agent, Answered, ArchivedAgent, Asked, CardPost, CardRef, ChatItem, LOADED_AT, MentionNotice,
-    NoticeTarget, PendingElicitation, PendingPermission, PendingQuestion, QueueEnd, SecretCard,
-    Stall, ToolRow, ToolState, TurnKind, WaitingSkill, WorkflowView, chat_item, entry,
+    Agent, Answered, ArchivedAgent, Asked, CardPost, CardRef, ChatItem, ChatItems, LOADED_AT,
+    MentionNotice, NoticeTarget, PendingElicitation, PendingPermission, PendingQuestion, QueueEnd,
+    SecretCard, Stall, ToolRow, ToolState, TurnKind, WaitingSkill, WorkflowView, chat_item, entry,
     master_note_text, remote_note, short_tokens, started_in_thread, with_master_note,
 };
 pub(crate) use agent_tools::AgentAttached;

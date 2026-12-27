@@ -3,8 +3,8 @@
 //! 中身は、出すたびに元の投稿と会話の行から作ります。Mac の画面に描くのは `quote.rs` と `entry_quote.rs` です。
 
 use super::{
-    Agent, ChatItem, Core, body_preview, first_line, inline_images, is_aside_like, one_line, place,
-    post_clock, quotable,
+    Agent, ChatItem, ChatItems, Core, body_preview, first_line, inline_images, is_aside_like,
+    one_line, place, post_clock, quotable,
 };
 use crate::{
     channel::{Attached, Member, Post, PostQuote},
@@ -106,7 +106,7 @@ pub(crate) fn for_phone(
 /// 会話の行と、その印と時刻。
 #[derive(Clone, Copy)]
 pub(crate) struct Rows<'a> {
-    pub items: &'a [ChatItem],
+    pub items: &'a ChatItems,
     pub marks: &'a EntryMarks,
     pub times: &'a [u64],
 }

@@ -811,9 +811,7 @@ fn sample_more() -> Sample {
 fn talk_more(app: &mut TanacodeApp, files: &[String]) {
     let agent = &mut app.core.agents[1];
     let old = (0..60).map(|at| ChatItem::User(format!("前の依頼 {at}")));
-    let mut items: Vec<ChatItem> = old.collect();
-    items.append(&mut agent.items);
-    agent.items = items;
+    agent.items.prepend(old);
     let aside = |name: &str| {
         ChatItem::Aside(crate::aside::Aside::new(
             crate::aside::AsideKind::Warning,

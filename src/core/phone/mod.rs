@@ -636,8 +636,10 @@ impl Core {
         }
         head["more"] = json!(skip > 0 && depth < ra::MAX_POSTS);
         // 省いたのは会話の行だけを数える（考えと、まとめる補足は数えない）。
-        let omitted = agent.items[..skip]
+        let omitted = agent
+            .items
             .iter()
+            .take(skip)
             .filter(|item| !is_aside_like(item))
             .count();
         ra::Conversation::new(&head, omitted, &items)

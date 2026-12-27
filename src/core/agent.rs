@@ -23,6 +23,10 @@ use std::{
     sync::{Arc, mpsc::Receiver},
 };
 
+mod items;
+
+pub(crate) use items::ChatItems;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ToolState {
     Running,
@@ -30,6 +34,7 @@ pub(crate) enum ToolState {
     Failed,
 }
 
+#[derive(Clone)]
 pub(crate) struct ToolRow {
     pub(crate) id: String,
     pub(crate) name: String,
@@ -61,6 +66,7 @@ pub(crate) struct WorkflowView {
 }
 
 /// チャットに並ぶ 1 件。
+#[derive(Clone)]
 pub(crate) enum ChatItem {
     User(String),
     Assistant {
@@ -398,7 +404,7 @@ pub(crate) struct Agent {
     pub(crate) effort: Option<String>,
     pub(crate) tx: runtime::UiSender,
     pub(crate) rx: Receiver<UiEvent>,
-    pub(crate) items: Vec<ChatItem>,
+    pub(crate) items: ChatItems,
     /// `items` の同じ位置の行を書いた時刻（`stamp_items`）。
     pub(crate) item_times: Vec<u64>,
     /// `items` の行の印（引用された行の ID と、引用した行。`entry_quote`）。
@@ -636,7 +642,7 @@ impl Agent {
             icon: None,
             tx,
             rx,
-            items: Vec::new(),
+            items: ChatItems::new(),
             item_times: Vec::new(),
             item_marks: store::EntryMarks::new(),
             history: history::History::default(),
@@ -815,8 +821,7 @@ impl Agent {
         times.resize(entries.len(), 0);
         times.append(&mut self.item_times);
         self.item_times = times;
-        let added = std::mem::take(&mut self.items);
-        self.items = entries.into_iter().map(chat_item).chain(added).collect();
+        self.items.prepend(entries.into_iter().map(chat_item));
         let mut merged = history;
         merged.extend(self.history.take());
         self.set_history(merged);
@@ -829,7 +834,7 @@ impl Agent {
 
     /// 会話をメモリから外します（DB には保存してある前提）。
     pub(crate) fn release_conversation(&mut self) {
-        self.items = Vec::new();
+        self.items.clear();
         self.item_times = Vec::new();
         self.item_marks = store::EntryMarks::new();
         self.set_history(Vec::new());
@@ -902,7 +907,6 @@ impl Agent {
         )
     }
 
-    /// 動いたまま残ったツールの行を、止まったものとして描き直します。
     /// 会話のツールの行（呼び出しの ID で探す）。
     pub(crate) fn tool_row(&self, id: &str) -> Option<&ToolRow> {
         self.items
@@ -915,13 +919,39 @@ impl Agent {
             .find(|row| row.id == id)
     }
 
+    /// 会話のツールの行（最後に呼んだ物から、呼び出しの ID で探す）を変えるために取り出します。`wanted` に当たらなければ、
+    /// 何も変えません。
+    fn tool_row_mut(
+        &mut self,
+        id: &str,
+        wanted: impl FnOnce(&ToolRow) -> bool,
+    ) -> Option<&mut ToolRow> {
+        let at = self.items.rposition(
+            |item| matches!(item, ChatItem::Tools(rows) if rows.iter().any(|row| row.id == id)),
+        )?;
+        let ChatItem::Tools(rows) = &self.items[at] else {
+            return None;
+        };
+        let place = rows.iter().rposition(|row| row.id == id)?;
+        if !wanted(&rows[place]) {
+            return None;
+        }
+        match &mut self.items[at] {
+            ChatItem::Tools(rows) => rows.get_mut(place),
+            _ => None,
+        }
+    }
+
+    /// 動いたまま残ったツールの行を、止まったものとして描き直します。
     pub(crate) fn settle_running_tools(&mut self, now: f64) {
-        for item in &mut self.items {
-            if let ChatItem::Tools(rows) = item {
-                for row in rows
-                    .iter_mut()
-                    .filter(|row| row.state == ToolState::Running)
-                {
+        let running = |row: &ToolRow| row.state == ToolState::Running;
+        for at in 0..self.items.len() {
+            // 動いているツールの無い行は、複製しないよう取り出さない。
+            if !matches!(&self.items[at], ChatItem::Tools(rows) if rows.iter().any(running)) {
+                continue;
+            }
+            if let ChatItem::Tools(rows) = &mut self.items[at] {
+                for row in rows.iter_mut().filter(|row| running(row)) {
                     row.state = ToolState::Failed;
                     row.finished_at = Some(now);
                 }
@@ -1197,8 +1227,12 @@ impl Agent {
                 self.news += 1;
             }
             UiEvent::Delta(delta) => {
-                match self.items.last_mut() {
-                    Some(ChatItem::Assistant { text, .. }) => text.push_str(&delta),
+                match self.items.last() {
+                    Some(ChatItem::Assistant { .. }) => {
+                        if let Some(ChatItem::Assistant { text, .. }) = self.items.last_mut() {
+                            text.push_str(&delta);
+                        }
+                    }
                     // 考えや補足の行のあとの、行を空けるだけの続きでは、新しい応答を始めない。
                     Some(ChatItem::Thinking(_) | ChatItem::Aside(_)) if delta.trim().is_empty() => {
                     }
@@ -1210,9 +1244,12 @@ impl Agent {
                 self.news += 1;
             }
             UiEvent::Thinking(delta) => {
-                match self.items.last_mut() {
-                    Some(ChatItem::Thinking(text)) => text.push_str(&delta),
-                    _ => self.items.push(ChatItem::Thinking(delta)),
+                if let Some(ChatItem::Thinking(_)) = self.items.last()
+                    && let Some(ChatItem::Thinking(text)) = self.items.last_mut()
+                {
+                    text.push_str(&delta);
+                } else {
+                    self.items.push(ChatItem::Thinking(delta));
                 }
                 self.news += 1;
             }
@@ -1220,18 +1257,14 @@ impl Agent {
                 // サーバーの起動の終わりは、待っていた行を置き換える（「起動しています」を残さない）。
                 let waiting = (aside.kind == crate::aside::AsideKind::Server)
                     .then(|| {
-                        self.items.iter_mut().rev().find_map(|item| match item {
-                            ChatItem::Aside(row)
-                                if row.key == Some(crate::aside::SERVER_STARTING) =>
-                            {
-                                Some(row)
-                            }
-                            _ => None,
+                        self.items.rposition(|item| {
+                            matches!(item, ChatItem::Aside(row)
+                                if row.key == Some(crate::aside::SERVER_STARTING))
                         })
                     })
                     .flatten();
                 match waiting {
-                    Some(row) => *row = aside,
+                    Some(at) => self.items[at] = ChatItem::Aside(aside),
                     None => self.items.push(ChatItem::Aside(aside)),
                 }
                 self.news += 1;
@@ -1268,30 +1301,23 @@ impl Agent {
                     judged,
                 };
                 // 起きた順を守る。考えや補足の行が間に入ったら、操作のまとまりを分ける。
-                match self.items.last_mut() {
-                    Some(ChatItem::Tools(rows)) => rows.push(row),
-                    _ => self.items.push(ChatItem::Tools(vec![row])),
+                if let Some(ChatItem::Tools(_)) = self.items.last()
+                    && let Some(ChatItem::Tools(rows)) = self.items.last_mut()
+                {
+                    rows.push(row);
+                } else {
+                    self.items.push(ChatItem::Tools(vec![row]));
                 }
                 self.news += 1;
             }
             UiEvent::ToolProgress { id, text } => {
-                let row = self.items.iter_mut().rev().find_map(|item| match item {
-                    ChatItem::Tools(rows) => rows.iter_mut().rev().find(|row| row.id == id),
-                    _ => None,
-                });
                 // 終わったあとに遅れて届いた進み具合で、結果を上書きしない。
-                if let Some(row) = row
-                    && row.state == ToolState::Running
-                {
+                if let Some(row) = self.tool_row_mut(&id, |row| row.state == ToolState::Running) {
                     row.output = text.into();
                 }
             }
             UiEvent::ToolJudged { id, judged } => {
-                let row = self.items.iter_mut().rev().find_map(|item| match item {
-                    ChatItem::Tools(rows) => rows.iter_mut().rev().find(|row| row.id == id),
-                    _ => None,
-                });
-                match row {
+                match self.tool_row_mut(&id, |_| true) {
                     Some(row) => row.judged.push(judged),
                     // まだ行が無い（Claude Code の接続では確認が行より先に来る）。行を作るときに添える。
                     None => {
@@ -1305,11 +1331,7 @@ impl Agent {
                 is_error,
                 patch,
             } => {
-                let row = self.items.iter_mut().rev().find_map(|item| match item {
-                    ChatItem::Tools(rows) => rows.iter_mut().rev().find(|row| row.id == id),
-                    _ => None,
-                });
-                if let Some(row) = row {
+                if let Some(row) = self.tool_row_mut(&id, |_| true) {
                     row.state = if is_error {
                         ToolState::Failed
                     } else {

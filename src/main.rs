@@ -134,6 +134,8 @@ mod saved;
 mod scheduled;
 mod scm_tree;
 mod scm_view;
+#[cfg(test)]
+mod screen_refs;
 mod search;
 mod search_view;
 mod session_scope;

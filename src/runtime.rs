@@ -2287,7 +2287,9 @@ async fn run_agent(
                 };
                 let _ = env.tx.send(UiEvent::Steer(news));
             }
-            break turn?;
+            let turn = turn?;
+            env.handover.read_through();
+            break turn;
         };
         // ツールを使えないモデルには置き場を伝えない（投稿はアプリが返事と一緒に行う）。
         let generated = save_generated_images(env, &turn.images)
@@ -10522,9 +10524,10 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         let sent = requests.lock().unwrap()[0]["messages"].to_string();
         assert_eq!(sent.matches("止めた投稿").count(), 1, "{sent}");
         assert_eq!(sent.matches(&image.data_url()).count(), 1, "{sent}");
+        // 前に渡らなかった分は、応答を最後まで読んでから知らせる。
         assert_eq!(
             told_posts(&next),
-            [posts_read(&["p-1"]), posts_read(&["次の投稿"])]
+            [posts_read(&["次の投稿"]), posts_read(&["p-1"])]
         );
         assert!(left_over(&next).is_empty());
     }
@@ -22773,6 +22776,7 @@ emit "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\"
     /// 前の依頼 `earlier` のある会話で、超過で断られる依頼を動かします。
     async fn overflowing_run(
         earlier: Vec<Message>,
+        full: Full,
         (window, percent): (usize, u8),
         setup: impl FnOnce(&mut AgentEnv),
     ) -> Outcome {
@@ -22781,7 +22785,7 @@ emit "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\"
             dir.path(),
             Run {
                 connection: Connection {
-                    base_url: Some(overflow_once().await),
+                    base_url: Some(overflow_after(Vec::new(), full).await),
                     context_fixed: Some(window),
                     ..api_connection(ProviderKind::Compatible)
                 },
@@ -22823,7 +22827,7 @@ emit "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\"
                     calls: Vec::new(),
                 },
             ];
-            let outcome = overflowing_run(earlier, (window, percent), |env| {
+            let outcome = overflowing_run(earlier, Full::Refused, (window, percent), |env| {
                 let retry = crate::compact::AutoRetry::default();
                 retry.failed();
                 retry.failed();
@@ -22879,16 +22883,22 @@ emit "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\"
                 calls: Vec::new(),
             },
         ];
-        let outcome = overflowing_run(earlier, (200_000, 50), |env| {
-            env.handover = Handover::new(env.tx.clone(), Carried::load(vec![item], None), None);
-        })
-        .await;
-        assert!(matches!(outcome.events.last(), Some(UiEvent::Finished)));
-        let history = final_history(&outcome);
-        let first = history[0].user_text().unwrap();
-        assert_eq!(first.matches("止めた依頼").count(), 1);
-        assert!(first.ends_with("次の依頼"));
-        assert!(left_over(&outcome).is_empty());
+        for full in [Full::Refused, Full::Midway("context_length_exceeded")] {
+            let outcome = overflowing_run(earlier.clone(), full, (200_000, 50), |env| {
+                env.handover = Handover::new(
+                    env.tx.clone(),
+                    Carried::load(vec![item.clone()], None),
+                    None,
+                );
+            })
+            .await;
+            assert!(matches!(outcome.events.last(), Some(UiEvent::Finished)));
+            let history = final_history(&outcome);
+            let first = history[0].user_text().unwrap();
+            assert_eq!(first.matches("止めた依頼").count(), 1);
+            assert!(first.ends_with("次の依頼"));
+            assert!(left_over(&outcome).is_empty());
+        }
     }
 
     /// API の接続でも、ツールの結果に添えた知らせを読む前に超過で会話を作り直したら、もう一度だけ届ける。
@@ -22896,7 +22906,14 @@ emit "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\"
     async fn api_の接続でも超過で会話を作り直したら_知らせをもう一度だけ届ける() {
         let arguments = json!({ "command": "touch -f c.txt" });
         let call = call_reply("call-1", "run_command", arguments);
-        for (overflows, left) in [(true, 1), (false, 0)] {
+        // 応答の途中の失敗でも、超過でなければ会話に残るので、もう一度は届けない。
+        for (reply, left) in [
+            (Full::Refused, 1),
+            (Full::Midway("context_length_exceeded"), 1),
+            (Full::Midway("server_error"), 0),
+            (Full::Never, 0),
+        ] {
+            let overflows = left == 1;
             let dir = tempfile::tempdir().unwrap();
             let (tx, rx) = crate::wake::channel();
             let mut env = drive_env(dir.path(), tx);
@@ -22907,7 +22924,7 @@ emit "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\"
                 auto_percent: 50,
             }));
             let (background, scheduled, id, answer) = background_finishing_mid_turn(&mut env);
-            let base_url = overflow_after(vec![call.clone()], overflows).await;
+            let base_url = overflow_after(vec![call.clone()], reply).await;
             let run = Run {
                 connection: Connection {
                     base_url: Some(base_url),
@@ -22921,7 +22938,8 @@ emit "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\"
                 images: Vec::new(),
             };
             let outcome = drive_env_run(env, rx, run, answer, Cancel::Never).await;
-            assert!(matches!(outcome.events.last(), Some(UiEvent::Finished)));
+            let failed = matches!(outcome.events.last(), Some(UiEvent::Failed(_)));
+            assert_eq!(failed, reply == Full::Midway("server_error"));
             let kept = final_history(&outcome).iter().any(
                 |message| matches!(message, Message::Tool { content, .. } if content.contains(&id)),
             );
@@ -22931,20 +22949,25 @@ emit "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\"
         }
     }
 
-    /// 1 回目の依頼を超過で断り、2 回目からは応答する接続先。
-    async fn overflow_once() -> String {
-        overflow_after(Vec::new(), true).await
+    /// 接続先が、会話を 1 回断る形。
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Full {
+        Never,
+        /// 始めから超過で断る。
+        Refused,
+        /// 答え始めてから、この `code` のエラーを送る。
+        Midway(&'static str),
     }
 
-    /// `replies` を順に返した後、`overflows` なら次の 1 回を超過で断り、その後は応答する接続先。
-    async fn overflow_after(replies: Vec<Vec<Value>>, overflows: bool) -> String {
-        let first = Arc::new(std::sync::atomic::AtomicBool::new(overflows));
+    /// `replies` を順に返した後、次の 1 回を `full` の形で断り、その後は応答する接続先。
+    async fn overflow_after(replies: Vec<Vec<Value>>, full: Full) -> String {
+        let first = Arc::new(std::sync::atomic::AtomicBool::new(full != Full::Never));
         let replies = Arc::new(Mutex::new(replies.into_iter()));
         let router = axum::Router::new().route(
             "/v1/chat/completions",
             axum::routing::post(move || {
                 let reply = replies.lock().unwrap().next();
-                let full =
+                let refuses =
                     reply.is_none() && first.swap(false, std::sync::atomic::Ordering::SeqCst);
                 async move {
                     if let Some(events) = reply {
@@ -22952,7 +22975,13 @@ emit "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\"
                             events.iter().map(|event| format!("data: {event}\n\n")).collect();
                         return (axum::http::StatusCode::OK, format!("{events}data: [DONE]\n\n"));
                     }
-                    if full {
+                    if let (true, Full::Midway(code)) = (refuses, full) {
+                        let start = json!({ "choices": [{ "delta": { "content": "途中" } }] });
+                        let error = json!({ "error": { "message": "x", "code": code } });
+                        let events = format!("data: {start}\n\ndata: {error}\n\n");
+                        return (axum::http::StatusCode::OK, events);
+                    }
+                    if refuses {
                         let error = json!({ "error": { "message": "x", "code": "context_length_exceeded" } });
                         return (axum::http::StatusCode::BAD_REQUEST, error.to_string());
                     }

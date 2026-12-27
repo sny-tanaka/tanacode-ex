@@ -320,11 +320,17 @@ impl Core {
 
     /// 投稿できない物を入力欄に戻します。削除したチャンネルの物は、戻す場所が無いので捨てます（チャンネルを削除した
     /// ときに、その中の下書きを捨てるのと同じ）。
-    fn return_post(&mut self, input: ReturnedInput, closed: Option<Closed>) {
-        if !matches!(closed, Some(Closed::Deleted)) {
-            let returned = InputEffect::Return(Box::new(input));
-            self.effects.push(Effect::Input(returned));
+    ///
+    /// 引用の元の投稿が、取り出した後に削除されていれば、引用した所を落とします。
+    fn return_post(&mut self, mut input: ReturnedInput, closed: Option<Closed>) {
+        if matches!(closed, Some(Closed::Deleted)) {
+            return;
         }
+        if let Some(quote) = &mut input.quote {
+            crate::part::drop_gone(&quote.post, &mut quote.part, |post| self.post_gone(post));
+        }
+        let returned = InputEffect::Return(Box::new(input));
+        self.effects.push(Effect::Input(returned));
     }
 
     /// 入力欄に書いた物を、投稿できる形にします: チャンネルを確かめ、添付を保存先に置きます。できなければ、知らせて
@@ -443,10 +449,6 @@ impl Core {
         let Some(post) = self.scheduled.remove_post(id) else {
             return;
         };
-        let mut quote = post.quote;
-        if let Some(quote) = &mut quote {
-            crate::part::drop_gone(&quote.post, &mut quote.part, |post| self.post_gone(post));
-        }
         let channel = post.channel;
         self.return_post(
             ReturnedInput {
@@ -462,7 +464,7 @@ impl Core {
                     names: post.images,
                     image_names: Vec::new(),
                 },
-                quote,
+                quote: post.quote,
             },
             None,
         );

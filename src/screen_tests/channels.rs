@@ -256,6 +256,32 @@ fn 投稿すると_次のフレームで画面に出て_下書きも消える() 
 }
 
 #[test]
+fn 断って戻すまでに引用の元が削除されたら_引用した所を落として戻す() {
+    for deleted in [false, true] {
+        let (mut app, [first, _], _dirs) = saving_app();
+        let store = tempfile::tempdir().unwrap();
+        let key = fill_input(&mut app, store.path(), &first);
+        let part = crate::part::Part::find(&crate::part::shown("1 つ目", false), "目");
+        assert!(part.is_some());
+        app.quotes.get_mut(&key).unwrap().part = part;
+        let (_, place, written) = app.take_written(false).unwrap();
+        if deleted {
+            app.core.channels[0].delete(&first, &Member::User).unwrap();
+        }
+        let command = ChannelsCommand::SchedulePost {
+            place,
+            written: Box::new(written),
+            at: store::now_secs() - 1,
+        };
+        ask(&mut app, command);
+        // 引用そのものは、「削除された投稿」として残す。
+        let quote = &app.quotes[&key];
+        assert_eq!(quote.post, first);
+        assert_eq!(quote.part, if deleted { None } else { part });
+    }
+}
+
+#[test]
 fn 投稿の結果を待つ間は次を受けず_その間に書いた文は残す() {
     for refused in [false, true] {
         let (mut app, _, _dirs) = saving_app();

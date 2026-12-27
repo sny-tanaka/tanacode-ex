@@ -5,15 +5,14 @@
 
 use crate::core::{
     Agent, ArchiveCause, ArchivedAgent, BODY_PREVIEW_CHARS, CardPost, CardReply, ChatItem, Command,
-    Core, Effect, Failure, Followers, Invited, KeptPosts, LOADED_AT, MAX_TITLE_CHARS,
-    MasterSwapBlock, NewPost, NoticeTarget, OpenConversations, PendingElicitation,
-    PendingPermission, PendingQuestion, PostChangeError, PostImages, QueueEnd, QuitAnswer,
-    RestoreRefusal, SYNC_TICK, ScheduleChange, SecretCard, Shown, Stored, ToolRow, ToolState,
-    TurnKind, ViewedPlace, WaitingSkill, WantError, Widening, WorkflowView, background_news_text,
-    body_preview, chat_item, elicitation_id, entry, find_persona, first_line, head_hidden,
-    inline_images, local_parts, master_note_text, one_line, os_locales, permission_plain,
-    permission_summary, permission_title_key, post_clock, remote_card_id, settings_workspace,
-    short_tokens, this_run,
+    Core, Effect, Failure, Followers, Invited, KeptPosts, MAX_TITLE_CHARS, MasterSwapBlock,
+    NewPost, NoticeTarget, OpenConversations, PendingElicitation, PendingPermission,
+    PendingQuestion, PostChangeError, PostImages, QueueEnd, QuitAnswer, RestoreRefusal, SYNC_TICK,
+    ScheduleChange, SecretCard, Shown, Stored, ToolRow, ToolState, TurnKind, ViewedPlace,
+    WaitingSkill, WantError, Widening, WorkflowView, background_news_text, body_preview,
+    elicitation_id, entry, find_persona, first_line, head_hidden, inline_images, local_parts,
+    master_note_text, one_line, os_locales, permission_plain, permission_summary,
+    permission_title_key, post_clock, remote_card_id, settings_workspace, short_tokens, this_run,
 };
 // テストが、コアの処理を直接確かめるのに使う。
 use crate::judge::{InsertedText, Task, TextPart, UserText};
@@ -419,9 +418,6 @@ fn until_next_second(seconds: f64) -> Duration {
     let left = 1.0 - seconds.max(0.0).fract();
     Duration::from_secs_f64(left.clamp(0.001, 1.0))
 }
-
-/// 1 MB のバイト数（取り込めない会話ログの大きさを MB で出すとき）。
-const BYTES_PER_MB: f64 = 1024.0 * 1024.0;
 
 /// 投稿のカードに書きかけの答え（質問の選択と、断る理由）。描くたびに使うので、画面が投稿ごとに持ちます。
 #[derive(Default)]
@@ -1150,15 +1146,6 @@ pub(crate) struct TanacodeApp {
     members_open: Option<String>,
     /// 開いている「エージェントを追加」の窓。
     add_agents: Option<AddAgents>,
-    /// 開いている「既存の会話を開く」の窓（`import.rs`）。
-    importing: Option<crate::import::ImportDialog>,
-    /// 取り込みの窓と接続の世代の最後の番号（`next_import_generation`）。
-    import_generation: u64,
-    /// 取り込みの裏の糸から届く結果（候補・読んだ会話）。
-    import_events: (
-        Sender<crate::import::ImportEvent>,
-        Receiver<crate::import::ImportEvent>,
-    ),
     /// 自分の名前を変える窓（書きかけの名前）。
     profile: Option<(Member, String)>,
     /// 初めての起動の案内の「あなたの名前とアイコン」のステップ。
@@ -1811,9 +1798,6 @@ impl TanacodeApp {
             channel_edit: None,
             members_open: None,
             add_agents: None,
-            importing: None,
-            import_generation: 0,
-            import_events: mpsc::channel(),
             profile: None,
             profile_step,
             welcome_height: 0.0,
@@ -2755,6 +2739,11 @@ impl TanacodeApp {
                         self.consider_lsp_recommendation(index, &path);
                     }
                 }
+                Effect::AgentSelected(key) => {
+                    if let Some(index) = self.core.agent_index(&key) {
+                        self.select_agent(index);
+                    }
+                }
                 Effect::OpenUrl(url) => self.ctx.open_url(egui::OpenUrl::new_tab(url)),
                 Effect::LanguageChanged => self.language_changed(),
                 Effect::Attention => {
@@ -2832,10 +2821,6 @@ impl TanacodeApp {
 
     fn rename_agent(&mut self, index: usize, name: &str) -> bool {
         self.on_core(|core| core.rename_agent(index, name))
-    }
-
-    fn invite(&mut self, channel: usize, agent: usize) {
-        self.on_core(|core| core.invite(channel, agent));
     }
 
     fn add_member(
@@ -7296,7 +7281,6 @@ impl TanacodeApp {
         // 画面側の物を先に受け取り、残りはコアが順に進める（`Core::receive`）。
         self.sync_remote_notices();
         self.refresh_pr_link(now);
-        self.finish_imports();
         self.finish_window_jobs();
         self.refresh_system_stats();
         while let Ok(target) = self.notice_clicks.1.try_recv() {
@@ -19437,16 +19421,6 @@ impl TanacodeApp {
 
     // ---- 既存の会話の取り込み（tanacode の「既存の会話を開く…」） ----
 
-    /// 取り込みの元にできる接続（Claude Code で動く接続）。
-    fn claude_connections(&self) -> Vec<&ConnectionProfile> {
-        self.core
-            .settings
-            .connections
-            .iter()
-            .filter(|profile| profile.kind == ProviderKind::Claude)
-            .collect()
-    }
-
     /// 今見ているチャンネルの ID（エージェントを見ているなら、その属するチャンネル）。
     fn viewed_channel_id(&self) -> Option<String> {
         match self.view() {
@@ -19476,7 +19450,8 @@ impl TanacodeApp {
             .map(|profile| profile.id);
         let connection = current
             .or_else(|| {
-                self.claude_connections()
+                self.core
+                    .claude_connections()
                     .first()
                     .map(|profile| profile.id.clone())
             })
@@ -19501,317 +19476,21 @@ impl TanacodeApp {
             channel,
             ..Default::default()
         };
-        let generation = self.next_import_generation();
+        let generation = self.core.next_import_generation();
         dialog.restart(connection, generation);
-        self.importing = Some(dialog);
-        self.start_import_list(generation);
-    }
-
-    /// 取り込みの窓と接続の新しい世代（アプリ全体で 1 つずつ増える）。
-    fn next_import_generation(&mut self) -> u64 {
-        self.import_generation += 1;
-        self.import_generation
-    }
-
-    /// 接続 `connection` の取り込みの元（設定フォルダは、接続の設定のフォルダの読み方の正本 `claude_settings::Roots`）。
-    fn import_source(&self, connection: &str) -> Option<provider::ConversationSource> {
-        let profile = self.core.connection_profile(connection)?;
-        let config_dir = self
-            .core
-            .claude_settings_roots
-            .user_dir(&profile.claude_dir);
-        provider::ConversationSource::of(profile.kind, config_dir)
-    }
-
-    /// 候補から外す会話 ID（DB に控えた、tanacode-ex が受け取った会話 ID と、今のエージェントの会話 ID）。
-    /// 控えを読めなければ、知らせて今のエージェントの分だけで外します。
-    fn known_claude_sessions(&mut self) -> HashSet<String> {
-        let recorded = match self.core.db.as_ref().map(Db::claude_sessions) {
-            Some(Ok(recorded)) => recorded,
-            Some(Err(error)) => {
-                self.notify_failure("load_failed", error);
-                HashSet::new()
-            }
-            None => HashSet::new(),
-        };
-        let live = self
-            .core
-            .agents
-            .iter()
-            .filter_map(|agent| agent.provider_session.as_ref())
-            .filter(|session| provider::ConversationSource::importable(session.kind))
-            .map(|session| session.id.as_str());
-        crate::import::known_sessions(recorded, live)
-    }
-
-    /// 世代 `generation` の取り込み（Mac のダイアログか、スマホの画面）。開き直していれば `None`。
-    fn import_dialog_of(&mut self, generation: u64) -> Option<&mut crate::import::ImportDialog> {
-        let phone = self.phone_tools.import.as_mut();
-        self.importing
-            .as_mut()
-            .into_iter()
-            .chain(phone.map(|import| &mut import.dialog))
-            .find(|dialog| dialog.generation == generation)
-    }
-
-    /// 開いている窓の接続の候補を、裏の糸で探し始めます（結果は `finish_imports` が受け取る）。
-    fn start_import_list(&mut self, generation: u64) {
-        let Some(connection) = self
-            .import_dialog_of(generation)
-            .map(|dialog| dialog.connection.clone())
-        else {
-            return;
-        };
-        let Some(source) = self.import_source(&connection) else {
-            if let Some(dialog) = self.import_dialog_of(generation) {
-                dialog.found = Some(Vec::new());
-            }
-            return;
-        };
-        let known = self.known_claude_sessions();
-        let tx = self.import_events.0.clone();
-        let ctx = self.ctx.clone();
-        self.core.rt.spawn(async move {
-            let found = source.list_in_background(known).await;
-            let _ = tx.send(crate::import::ImportEvent::Found { generation, found });
-            ctx.request_repaint();
-        });
-    }
-
-    /// 会話 ID `id` を続けているエージェント（取り込み済みなら、そのエージェント）。
-    fn agent_with_claude_session(&self, id: &str) -> Option<usize> {
-        self.core.agents.iter().position(|agent| {
-            agent.provider_session.as_ref().is_some_and(|session| {
-                provider::ConversationSource::importable(session.kind) && session.id == id
-            })
-        })
-    }
-
-    /// もう取り込んだ会話なら、断るわけを返します（`select` なら、その会話を続けている今のエージェントを Mac の画面で選ぶ）。
-    fn refuse_known_import(&mut self, id: &str, select: bool) -> Option<String> {
-        if let Some(index) = self.agent_with_claude_session(id) {
-            if select {
-                self.select_agent(index);
-            }
-            return Some(self.core.l.t("import_already"));
-        }
-        self.known_claude_sessions()
-            .contains(id)
-            .then(|| self.core.l.t("import_already"))
-    }
-
-    /// 「取り込む」を押した。もう一度重なりを確かめてから、会話を裏で読み始めます。
-    fn begin_import(&mut self, dialog: &mut crate::import::ImportDialog, select: bool) {
-        let Some(found) = dialog.chosen().cloned() else {
-            return;
-        };
-        if let Some(reason) = self.refuse_known_import(&found.id, select) {
-            dialog.error = Some(reason);
-            return;
-        }
-        let Some(source) = self.import_source(&dialog.connection) else {
-            dialog.error = Some(self.core.l.t("import_no_config"));
-            return;
-        };
-        dialog.reading = true;
-        dialog.error = None;
-        let tx = self.import_events.0.clone();
-        let ctx = self.ctx.clone();
-        let (connection, channel) = (dialog.connection.clone(), dialog.channel.clone());
-        let generation = dialog.generation;
-        self.core.rt.spawn(async move {
-            let result = Box::new(source.read_in_background(found.path.clone()).await);
-            let _ = tx.send(crate::import::ImportEvent::Read {
-                generation,
-                connection,
-                channel,
-                found,
-                result,
-            });
-            ctx.request_repaint();
-        });
-    }
-
-    /// 取り込めないわけの文。
-    fn import_error_text(&self, error: &provider::ImportError) -> String {
-        // 大きさは MB で小数 1 桁（上限ちょうどを少し超えた物も「50.0 MB」と同じに見えないように）。
-        let megabytes = |bytes: u64| format!("{:.1}", bytes as f64 / BYTES_PER_MB);
-        match error {
-            provider::ImportError::TooLarge(bytes) => self
-                .core
-                .l
-                .t("import_too_large")
-                .replace("{size}", &megabytes(*bytes))
-                .replace("{max}", &megabytes(provider::MAX_TRANSCRIPT_BYTES)),
-            provider::ImportError::Unreadable(reason) => self
-                .core
-                .l
-                .t("import_unreadable")
-                .replace("{error}", reason),
-            provider::ImportError::NoFolder => self.core.l.t("import_no_folder"),
-            provider::ImportError::MissingFolder(path) => self
-                .core
-                .l
-                .t("import_missing_folder")
-                .replace("{path}", &path.to_string_lossy()),
-        }
-    }
-
-    /// 裏の糸から届いた取り込みの結果を受け取ります（候補・読んだ会話）。
-    fn finish_imports(&mut self) {
-        while let Ok(event) = self.import_events.1.try_recv() {
-            match event {
-                crate::import::ImportEvent::Found { generation, found } => {
-                    if let Some(dialog) = self.import_dialog_of(generation) {
-                        if dialog
-                            .selected
-                            .as_ref()
-                            .is_some_and(|id| !found.iter().any(|found| &found.id == id))
-                        {
-                            dialog.selected = None;
-                        }
-                        dialog.found = Some(found);
-                    }
-                }
-                crate::import::ImportEvent::Read {
-                    generation,
-                    connection,
-                    channel,
-                    found,
-                    result,
-                } => {
-                    // スマホで始めた取り込みでは、Mac の画面で開いている会話を変えない。
-                    let phone = (self.phone_tools.import.as_ref())
-                        .is_some_and(|import| import.dialog.generation == generation);
-                    let outcome = match *result {
-                        Ok(imported) => self.create_imported_agent(
-                            &connection,
-                            &channel,
-                            &found,
-                            imported,
-                            !phone,
-                        ),
-                        Err(error) => Err(self.import_error_text(&error)),
-                    };
-                    // 結果を当てるのは、「取り込む」を押した窓（世代が同じ）だけ。閉じた・開き直した・接続を
-                    // 替えたあとに届いた結果は、今の窓には触れず、失敗だけをトーストで知らせる（作れたときは
-                    // `create_imported_agent` が知らせている）。
-                    if let (Ok(index), true) = (&outcome, phone) {
-                        let made = Some(self.core.agents[*index].key.clone());
-                        if let Some(import) = &mut self.phone_tools.import {
-                            import.dialog.reading = false;
-                            import.made = made;
-                        }
-                        continue;
-                    }
-                    let current = self.import_dialog_of(generation);
-                    match (outcome, current) {
-                        (Ok(_), Some(_)) => self.importing = None,
-                        (Ok(_), None) => {}
-                        (Err(reason), Some(dialog)) => {
-                            dialog.reading = false;
-                            dialog.error = Some(reason);
-                        }
-                        (Err(reason), None) => self.notify_error(reason),
-                    }
-                }
-            }
-        }
-    }
-
-    /// 写した会話からエージェントを作り、チャンネルに入れて選びます。作る直前にも重なりを確かめ、重なっていれば
-    /// 断ります。作業フォルダは会話ログの cwd、接続は探した Claude の接続で、Claude Code の会話 ID を控えて次の依頼で
-    /// `--resume` します（`runtime::run_agent` は、接続の種類・作業フォルダ・履歴の件数が合うときだけ続ける）。
-    fn create_imported_agent(
-        &mut self,
-        connection: &str,
-        channel: &str,
-        found: &provider::FoundConversation,
-        imported: provider::ImportedConversation,
-        select: bool,
-    ) -> Result<usize, String> {
-        if let Some(reason) = self.refuse_known_import(&imported.session.id, select) {
-            return Err(reason);
-        }
-        let Some(channel_index) = self.core.channel_index(channel) else {
-            return Err(self.core.l.t("import_channel_missing"));
-        };
-        let Some(profile) = self.core.connection_profile(connection).cloned() else {
-            return Err(self.core.l.t("import_no_config"));
-        };
-        let model = imported
-            .model
-            .clone()
-            .or_else(|| {
-                (self.core.default_connection().map(|default| &default.id) == Some(&profile.id))
-                    .then(|| self.core.model.trim().to_owned())
-                    .filter(|model| !model.is_empty())
-            })
-            .unwrap_or_else(|| provider::claude_default_model().to_owned());
-        let images = imported
-            .rows
-            .iter()
-            .filter(|row| matches!(row, provider::ImportedRow::ImageSkipped))
-            .count();
-        let image_note = self.core.l.t("import_image_skipped");
-        let title = imported
-            .title
-            .clone()
-            .unwrap_or_else(|| found.title.clone());
-        let skipped = imported.skipped;
-        let index = self.core.add_agent(Some(imported.cwd.clone()), channel);
-        let agent = &mut self.core.agents[index];
-        agent.key = store::new_id();
-        agent.title = Some(title.clone());
-        agent.connection = Some((profile.id.clone(), model));
-        agent.items = imported
-            .rows
-            .into_iter()
-            .map(|row| match row {
-                provider::ImportedRow::Entry(entry) => chat_item(entry),
-                provider::ImportedRow::ImageSkipped => ChatItem::Notice {
-                    text: image_note.clone(),
-                    kind: NoticeKind::Info,
-                },
-            })
-            .collect();
-        agent.set_history(imported.history);
-        agent.provider_session = Some(imported.session);
-        // 読み込んだツールは、終わってから時間がたったものとして描く（完了の動きを出さない）。
-        agent.settle_running_tools(LOADED_AT);
-        self.invite(channel_index, index);
-        self.save_agent(index);
-        if select {
-            self.select_agent(index);
-        }
-        self.notify_ok(self.core.l.t("import_done").replace("{title}", &title));
-        if skipped > 0 {
-            self.notify_warning(
-                self.core
-                    .l
-                    .t("import_skipped_lines")
-                    .replace("{n}", &skipped.to_string()),
-            );
-        }
-        if images > 0 {
-            self.notify_warning(
-                self.core
-                    .l
-                    .t("import_images_skipped")
-                    .replace("{n}", &images.to_string()),
-            );
-        }
-        Ok(index)
+        self.core.imports.mac = Some(dialog);
+        self.on_core(|core| core.start_import_list(generation));
     }
 
     /// 「既存の会話を開く」の窓。上の段は 接続（Claude の接続が 2 つ以上のときだけ、色の点つき）・入れるチャンネル・
     /// 検索の順。候補の行を選んで（紫）、右下の「取り込む」で決めます。閉じるのは右上の ×。
     fn import_dialog(&mut self, ui: &mut Ui) {
-        let Some(mut dialog) = self.importing.take() else {
+        let Some(mut dialog) = self.core.imports.mac.take() else {
             return;
         };
         let l = self.core.l.clone();
         let connection_items: Vec<SelectItem<'static, String>> = self
+            .core
             .claude_connections()
             .into_iter()
             .map(|profile| {
@@ -19931,18 +19610,18 @@ impl TanacodeApp {
         });
         let close = response.close;
         if response.inner == Some(DialogChoice::Confirm) {
-            self.begin_import(&mut dialog, true);
+            self.on_core(|core| core.begin_import(&mut dialog, true));
         }
         if connection != dialog.connection {
-            let generation = self.next_import_generation();
+            let generation = self.core.next_import_generation();
             dialog.restart(connection, generation);
-            self.importing = Some(dialog);
-            self.start_import_list(generation);
+            self.core.imports.mac = Some(dialog);
+            self.on_core(|core| core.start_import_list(generation));
             return;
         }
         // 取り込んでいる途中に閉じても、読み終えたら作る（失敗はトーストで知らせる。`finish_imports`）。
         if !close {
-            self.importing = Some(dialog);
+            self.core.imports.mac = Some(dialog);
         }
     }
 
@@ -55761,7 +55440,7 @@ mod tests {
         // 設定フォルダは送らない
         assert!(!opened.to_string().contains("claude-config"));
         settle_import(&mut app, |app| {
-            let import = app.phone_tools.import.as_ref().unwrap();
+            let import = app.core.imports.phone.as_ref().unwrap();
             import.dialog.found.is_some()
         });
         let list = phone_screen(
@@ -55782,7 +55461,7 @@ mod tests {
         assert_eq!(take(&mut app, "nai"), "gone");
         assert_eq!(take(&mut app, "abc"), "loading");
         settle_import(&mut app, |app| {
-            let import = app.phone_tools.import.as_ref().unwrap();
+            let import = app.core.imports.phone.as_ref().unwrap();
             !import.dialog.reading
         });
         let done = phone_screen(&mut app, json!({ "kind": "import_wait" }));
@@ -60539,7 +60218,7 @@ mod tests {
     /// 裏の糸の結果が届くまで受け取り直します。
     fn settle_import(app: &mut TanacodeApp, done: impl Fn(&TanacodeApp) -> bool) {
         crate::test_wait::until("取り込みの結果が届く", || {
-            app.finish_imports();
+            app.on_core(Core::finish_imports);
             done(app)
         });
     }
@@ -60594,12 +60273,14 @@ mod tests {
         app.open_import();
         // 既定は今見ているチャンネル
         let channel = app.core.channels[0].id.clone();
-        assert_eq!(app.importing.as_ref().unwrap().channel, channel);
+        assert_eq!(app.core.imports.mac.as_ref().unwrap().channel, channel);
         settle_import(&mut app, |app| {
-            app.importing.as_ref().unwrap().found.is_some()
+            app.core.imports.mac.as_ref().unwrap().found.is_some()
         });
         let ids: Vec<String> = app
-            .importing
+            .core
+            .imports
+            .mac
             .as_ref()
             .unwrap()
             .found
@@ -60610,12 +60291,12 @@ mod tests {
             .collect();
         assert_eq!(ids, ["abc"]);
         // 選んで取り込む（読むのは裏）
-        let mut dialog = app.importing.take().unwrap();
+        let mut dialog = app.core.imports.mac.take().unwrap();
         dialog.selected = Some("abc".to_owned());
-        app.begin_import(&mut dialog, true);
+        app.core.begin_import(&mut dialog, true);
         assert!(dialog.reading);
-        app.importing = Some(dialog);
-        settle_import(&mut app, |app| app.importing.is_none());
+        app.core.imports.mac = Some(dialog);
+        settle_import(&mut app, |app| app.core.imports.mac.is_none());
         assert_eq!(app.core.agents.len(), before + 1);
         let index = app.core.agents.len() - 1;
         let agent = &app.core.agents[index];
@@ -60650,10 +60331,12 @@ mod tests {
         drop(saved);
         app.open_import();
         settle_import(&mut app, |app| {
-            app.importing.as_ref().unwrap().found.is_some()
+            app.core.imports.mac.as_ref().unwrap().found.is_some()
         });
         assert!(
-            app.importing
+            app.core
+                .imports
+                .mac
                 .as_ref()
                 .unwrap()
                 .found
@@ -60676,8 +60359,10 @@ mod tests {
             .unwrap();
         let count = app.core.agents.len();
         assert!(
-            app.create_imported_agent("claude", &channel, &found, imported, true)
-                .is_err()
+            app.on_core(
+                |core| core.create_imported_agent("claude", &channel, &found, imported, true)
+            )
+            .is_err()
         );
         assert_eq!(app.core.agents.len(), count);
         assert_eq!(app.current(), index);
@@ -60730,10 +60415,12 @@ mod tests {
         assert_eq!(app.core.agents[0].provider_session, None);
         app.open_import();
         settle_import(&mut app, |app| {
-            app.importing.as_ref().unwrap().found.is_some()
+            app.core.imports.mac.as_ref().unwrap().found.is_some()
         });
         let ids: Vec<&str> = app
-            .importing
+            .core
+            .imports
+            .mac
             .as_ref()
             .unwrap()
             .found
@@ -60772,27 +60459,30 @@ mod tests {
         app.core.channels.push(open);
         app.set_view(View::Channel(0));
         app.open_import();
-        assert_eq!(app.importing.as_ref().unwrap().channel, "open-channel");
+        assert_eq!(
+            app.core.imports.mac.as_ref().unwrap().channel,
+            "open-channel"
+        );
         settle_import(&mut app, |app| {
-            app.importing.as_ref().unwrap().found.is_some()
+            app.core.imports.mac.as_ref().unwrap().found.is_some()
         });
         // 1 つ目の窓で「取り込む」を押し、結果が届く前に窓を開き直す
-        let mut first = app.importing.take().unwrap();
+        let mut first = app.core.imports.mac.take().unwrap();
         first.selected = Some("abc".to_owned());
-        app.begin_import(&mut first, true);
+        app.core.begin_import(&mut first, true);
         app.open_import();
-        let second = app.importing.as_ref().unwrap().generation;
+        let second = app.core.imports.mac.as_ref().unwrap().generation;
         assert_ne!(second, first.generation);
         let count = app.core.agents.len();
         settle_import(&mut app, |app| app.core.agents.len() == count + 1);
         // 作れた会話は取り込まれるが、今の窓（2 つ目）は閉じず、触れない
-        let current = app.importing.as_ref().unwrap();
+        let current = app.core.imports.mac.as_ref().unwrap();
         assert_eq!(current.generation, second);
         assert!(current.error.is_none() && !current.reading);
         let index = app.core.agents.len() - 1;
         assert_eq!(app.core.agents[index].channel, "open-channel");
         // 大きすぎる会話ログの大きさは、MB で小数 1 桁
-        let text = app.import_error_text(&provider::ImportError::TooLarge(
+        let text = app.core.import_error_text(&provider::ImportError::TooLarge(
             provider::MAX_TRANSCRIPT_BYTES + 100 * 1024,
         ));
         assert!(text.contains("50.1") && text.contains("50.0"), "{text}");
@@ -60817,19 +60507,22 @@ mod tests {
         );
         app.open_import();
         settle_import(&mut app, |app| {
-            app.importing.as_ref().unwrap().found.is_some()
+            app.core.imports.mac.as_ref().unwrap().found.is_some()
         });
         let count = app.core.agents.len();
-        let mut dialog = app.importing.take().unwrap();
+        let mut dialog = app.core.imports.mac.take().unwrap();
         dialog.selected = Some("moved".to_owned());
-        app.begin_import(&mut dialog, true);
-        app.importing = Some(dialog);
-        settle_import(&mut app, |app| !app.importing.as_ref().unwrap().reading);
-        let dialog = app.importing.as_ref().unwrap();
+        app.core.begin_import(&mut dialog, true);
+        app.core.imports.mac = Some(dialog);
+        settle_import(&mut app, |app| {
+            !app.core.imports.mac.as_ref().unwrap().reading
+        });
+        let dialog = app.core.imports.mac.as_ref().unwrap();
         assert_eq!(
             dialog.error.as_deref(),
             Some(
-                app.import_error_text(&provider::ImportError::MissingFolder(gone.clone()))
+                app.core
+                    .import_error_text(&provider::ImportError::MissingFolder(gone.clone()))
                     .as_str()
             )
         );

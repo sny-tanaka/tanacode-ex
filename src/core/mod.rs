@@ -15,6 +15,7 @@ mod config;
 mod conversations;
 mod delivery;
 mod events;
+mod imports;
 mod mcp_wakes;
 mod members;
 mod notices;
@@ -65,6 +66,7 @@ pub(crate) use delivery::{
 pub(crate) use delivery::{SKILL_HEAD, of_delivery, unmentioned_note};
 #[cfg(test)]
 pub(crate) use events::answers_without_conversation;
+pub(crate) use imports::PhoneImport;
 pub(crate) use members::{
     ArchiveCause, Invited, MasterSwapBlock, RestoreRefusal, later_failure, settings_workspace,
 };
@@ -196,6 +198,8 @@ pub(crate) enum Effect {
     BrowserAsked { agent: String },
     /// エージェントの MCP の接続が終わった。`wait` の番号で待っていた入力欄の文があれば、送り直す。
     McpConnected { agent: String, wait: Option<u64> },
+    /// Mac で取り込んだ会話のエージェントを開く。
+    AgentSelected(String),
     /// 受け持つ言語サーバーの無いファイルをエージェントが書いたので、プラグインを勧めるか確かめる。
     UnservedFile { agent: String, path: PathBuf },
     /// 既定のブラウザで URL を開く。
@@ -428,6 +432,8 @@ pub(crate) struct Core {
     pub background: crate::background::Background,
     /// エージェントごとのウォークスルー。
     pub walkthroughs: crate::walkthrough::Walkthroughs,
+    /// 既存の会話の取り込み。
+    pub imports: imports::Imports,
     /// エージェントごとの、次の依頼に添えるレビューのコメント。Mac のエディタとスマホの両方で付けます。
     pub review_comments: HashMap<String, Vec<crate::review::ReviewComment>>,
     /// 言語サーバー（エージェントが分け合う。ふだんは `lsp::LspManager::shared`。テストで差し替える）。
@@ -603,6 +609,7 @@ impl Core {
             browsers,
             background,
             walkthroughs: Default::default(),
+            imports: Default::default(),
             review_comments: HashMap::new(),
             lsp: crate::lsp::LspManager::shared(),
             claude_settings_roots: crate::claude_settings::Roots::system(),

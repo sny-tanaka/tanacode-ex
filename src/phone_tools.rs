@@ -16,8 +16,6 @@ use serde_json::{Value, json};
 pub(super) struct PhoneTools {
     /// スマホから取り込んだ、エージェント定義の画像（アイコンの ID）。保存のときに受け取ってよい物。
     pub(super) pictures: HashSet<String>,
-    /// スマホで開いている、会話の取り込み。
-    pub(super) import: Option<phone_import::PhoneImport>,
 }
 
 fn done() -> Value {

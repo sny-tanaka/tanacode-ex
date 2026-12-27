@@ -1,8 +1,8 @@
 //! 既存の会話の取り込みの窓の状態と、画面から離せる決め。
 //!
 //! 会話ログの読み方は Provider の側（`provider::ConversationSource`）にあり、ここは窓の状態（どの接続・どのチャンネル・
-//! 何を選んでいるか）と、候補の絞り込み・もう取り込んだかの判定だけを持ちます。窓を描くのとエージェントを作るのは
-//! `app.rs`（`import_dialog`・`finish_imports`）です。読むのはどれも裏の糸で、結果は `ImportEvent` で届きます。
+//! 何を選んでいるか）と、候補の絞り込み・もう取り込んだかの判定だけを持ちます。ダイアログを描くのは `app.rs`（`import_dialog`）、
+//! エージェントを作るのは `core/imports.rs`（`finish_imports`）です。読むのはどれも裏の糸で、結果は `ImportEvent` で届きます。
 
 use crate::provider::{FoundConversation, ImportError, ImportedConversation};
 use std::collections::HashSet;

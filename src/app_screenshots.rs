@@ -2751,7 +2751,7 @@ fn screenshots() {
             ..Default::default()
         };
         dialog.connection = connection;
-        app.importing = Some(dialog);
+        app.core.imports.mac = Some(dialog);
     });
     // 取り込んだあとの会話。Claude Code の会話ログ（一時フォルダ）を読んで写した形で、依頼・考えの行・応答・ツールの行・
     // 画像を取り込めない知らせ・コマンドの補足の行が並ぶ。次の依頼で、同じ会話を --resume で続ける。
@@ -2804,8 +2804,10 @@ fn screenshots() {
         };
         let connection = app.core.settings.connections[0].id.clone();
         let channel = app.core.channels[0].id.clone();
-        app.create_imported_agent(&connection, &channel, &found, imported, true)
-            .unwrap();
+        app.on_core(|core| {
+            core.create_imported_agent(&connection, &channel, &found, imported, true)
+        })
+        .unwrap();
         // 取り込みの知らせのトーストは、会話を隠さないよう消しておく。
         app.toasts = Toasts::default();
         side(app, WorkbenchTab::Explorer);

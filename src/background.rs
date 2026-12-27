@@ -992,6 +992,13 @@ impl Drop for Notice {
     }
 }
 
+/// 中身ではなく、同じ物を指しているかを比べます。
+impl PartialEq for Background {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+}
+
 impl Background {
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner

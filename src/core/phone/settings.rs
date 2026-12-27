@@ -5,6 +5,7 @@
 //! - キー・URL・設定フォルダ・CLI のエラー出力は送りません（接続は名前と ID だけ）。キーの入力とログイン・リモート操作・アプリの更新は、Mac の
 //!   設定だけにあります。
 
+use crate::core::SettingsEffect;
 use crate::{
     ProviderKind,
     archive_retention::Retention,
@@ -110,7 +111,7 @@ impl Core {
             ),
         ] }),
         );
-        let translates = self.translations.borrow().available();
+        let translates = self.translations.lock().available();
         sections.push(
             json!({ "id": "translate", "title": t("translate_section"), "rows": [
             switch(
@@ -370,9 +371,9 @@ impl Core {
             }
             "usage_resume" => self.set_usage_resume(on?),
             "auto_translate" => {
-                let on = on.filter(|_| self.translations.borrow().available())?;
+                let on = on.filter(|_| self.translations.lock().available())?;
                 self.settings.auto_translate = on;
-                self.translations.get_mut().set_auto(on);
+                self.translations.lock().set_auto(on);
                 let _ = self.save_settings();
             }
             "auto_compact" => {
@@ -397,7 +398,8 @@ impl Core {
                     return Some(refused(self.l.t("phone_context_window_range")));
                 }
                 self.settings.context_window = window;
-                self.effects.push(Effect::ContextWindowChanged);
+                self.effects
+                    .push(Effect::Settings(SettingsEffect::ContextWindowChanged));
                 let _ = self.save_settings();
             }
             "archive_retention" => {
@@ -467,7 +469,8 @@ impl Core {
             if !judge {
                 return json!({ "state": "gone" });
             }
-            self.effects.push(Effect::JudgeModelChosen);
+            self.effects
+                .push(Effect::Settings(SettingsEffect::JudgeModelChosen));
             self.settings.judge_model = None;
             let _ = self.save_settings();
             return done;
@@ -492,7 +495,8 @@ impl Core {
             return refused(self.l.t("template_pick_model"));
         };
         if judge {
-            self.effects.push(Effect::JudgeModelChosen);
+            self.effects
+                .push(Effect::Settings(SettingsEffect::JudgeModelChosen));
             self.settings.judge_model = Some(crate::settings::JudgeModel {
                 connection: id.to_owned(),
                 model: model.to_owned(),

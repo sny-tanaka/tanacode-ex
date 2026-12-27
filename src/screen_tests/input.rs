@@ -1,0 +1,352 @@
+//! 入力欄から送る側（段階 5 の C2）のテスト。
+
+use super::composer::ComposerKey;
+use super::tests::{shrink_app, store_with_mixed, workspace};
+use super::*;
+use crate::attachment::Image;
+
+const RETURNED: &str = "取り消した返信";
+
+/// 下書きをデータベースに書く画面。
+fn saving_app() -> (TanacodeApp, [String; 2], [tempfile::TempDir; 2]) {
+    let (mut app, posts, dir) = app();
+    let data = tempfile::tempdir().unwrap();
+    app.core.db = Some(Db::open(&data.path().join("tanacode.db")).unwrap());
+    app.save_channel(0);
+    (app, posts, [dir, data])
+}
+
+/// スレッド `root` への返信を予約し、チャンネルの見出しの一覧から取り消したのと同じ操作をする。
+fn cancel_reply(app: &mut TanacodeApp, root: &str) {
+    let now = store::now_secs();
+    let channel = app.core.channels[0].id.clone();
+    let post = app
+        .core
+        .scheduled
+        .add_post(&channel, Some(root), RETURNED, &[], now + 600, now)
+        .unwrap();
+    app.cancel_scheduled_post(0, &post);
+    assert!(app.core.scheduled.get_post(&post.id).is_none());
+}
+
+/// データベースに書いた、スレッド `root` の下書きの文。
+fn saved(app: &TanacodeApp, root: &str) -> Option<String> {
+    let drafts = app.core.db.as_ref().unwrap().load_drafts().unwrap();
+    drafts
+        .into_iter()
+        .find(|draft| draft.kind == draft::KIND_THREAD && draft.id == root)
+        .inspect(|draft| assert_eq!(draft.channel, app.core.channels[0].id))
+        .map(|draft| draft.text)
+}
+
+#[test]
+fn 別のスレッドを開いていても_取り消した文は予約先の下書きに入り_今の欄は変わらない() {
+    let (mut app, [target, other], _dirs) = saving_app();
+    app.open_thread(other.clone());
+    app.thread_input = "別の返信の書きかけ".to_owned();
+    cancel_reply(&mut app, &target);
+    assert_eq!(app.thread_input, "別の返信の書きかけ");
+    assert_eq!(saved(&app, &target).as_deref(), Some(RETURNED));
+    assert_eq!(saved(&app, &other).as_deref(), Some("別の返信の書きかけ"));
+    app.open_thread(target);
+    assert_eq!(app.thread_input, RETURNED);
+}
+
+#[test]
+fn スレッドを開いていないときに予約を取り消しても_文を予約先の下書きに保存する() {
+    let (mut app, [target, other], _dirs) = saving_app();
+    cancel_reply(&mut app, &target);
+    assert_eq!(saved(&app, &target).as_deref(), Some(RETURNED));
+    // ほかのスレッドを先に開いても、その欄には出さない
+    app.open_thread(other);
+    assert_eq!(app.thread_input, "");
+    app.open_thread(target);
+    assert_eq!(app.thread_input, RETURNED);
+}
+
+#[test]
+fn 予約先に書きかけの下書きがあれば_取り消した文は後ろに足す() {
+    let (mut app, [target, other], _dirs) = saving_app();
+    app.open_thread(target.clone());
+    app.thread_input = "書きかけ".to_owned();
+    app.open_thread(other);
+    cancel_reply(&mut app, &target);
+    let expected = format!("書きかけ\n{RETURNED}");
+    assert_eq!(app.thread_input, "");
+    assert_eq!(saved(&app, &target).as_ref(), Some(&expected));
+    app.open_thread(target);
+    assert_eq!(app.thread_input, expected);
+}
+
+#[test]
+fn 表示中の入力欄へ入れる文は_これまでどおりその欄の後ろに足す() {
+    let (mut app, [root, _], _dirs) = saving_app();
+    app.channel_input = "チャンネルの書きかけ".to_owned();
+    app.insert_into_input("ページの文", Vec::new());
+    assert_eq!(app.channel_input, "チャンネルの書きかけ\nページの文");
+    app.open_thread(root.clone());
+    app.thread_input = "返信の書きかけ".to_owned();
+    app.insert_into_input("ページの文", Vec::new());
+    assert_eq!(app.thread_input, "返信の書きかけ\nページの文");
+    // 開いているスレッドへの予約を取り消したときも、その欄に足す
+    cancel_reply(&mut app, &root);
+    let expected = format!("返信の書きかけ\nページの文\n{RETURNED}");
+    assert_eq!(app.thread_input, expected);
+    assert_eq!(app.channel_input, "チャンネルの書きかけ\nページの文");
+}
+
+fn returned(place: InputPlace, at: Returned, files: ReturnedFiles) -> InputEffect {
+    InputEffect::Return(Box::new(ReturnedInput {
+        place,
+        at,
+        text: "戻す文".to_owned(),
+        inserted: Some(vec![TextPart::quote("戻す文")]),
+        pastes: vec!["戻すチップ".to_owned()],
+        files,
+        quote: Some(PostQuote::whole("戻す引用".to_owned())),
+    }))
+}
+
+fn png(name: &str) -> Image {
+    Image {
+        name: name.to_owned(),
+        media_type: "image/png",
+        data: b"\x89PNG\r\n\x1a\nxx".to_vec(),
+    }
+}
+
+/// 保存先 `dir` に画像を 1 つ置き、名前を返す。
+fn stored_image(app: &mut TanacodeApp, dir: &Path) -> String {
+    app.core.post_images_dir = Some(dir.to_path_buf());
+    app.update_public();
+    crate::post_image::save(dir, "queued-1", &[png("x.png")])
+        .unwrap()
+        .remove(0)
+}
+
+fn names(app: &TanacodeApp, key: &ComposerKey) -> Vec<String> {
+    let images = app.attachments[key].iter();
+    images
+        .map(|item| item.image().unwrap().name.clone())
+        .collect()
+}
+
+#[test]
+fn 断った返信は_開いていないスレッドの書きかけの前に戻し_すぐ下書きに保存する() {
+    for (at, text, pastes, images) in [
+        (
+            Returned::Front,
+            "戻す文\n書きかけ",
+            ["戻すチップ", "欄のチップ"],
+            ["戻す.png", "欄.png"],
+        ),
+        (
+            Returned::Back,
+            "書きかけ\n戻す文",
+            ["欄のチップ", "戻すチップ"],
+            ["欄.png", "戻す.png"],
+        ),
+    ] {
+        let (mut app, [target, other], _dirs) = saving_app();
+        let key = ComposerKey::Thread(target.clone());
+        app.open_thread(target.clone());
+        app.thread_input = "書きかけ".to_owned();
+        app.add_pastes(&key, vec!["欄のチップ".to_owned()]);
+        app.attachments
+            .insert(key.clone(), vec![png("欄.png").into()]);
+        let kept = PostQuote::whole("欄の引用".to_owned());
+        app.quotes.insert(key.clone(), kept.clone());
+        app.open_thread(other);
+        app.thread_input = "別の返信".to_owned();
+        let place = InputPlace::Thread {
+            channel: app.core.channels[0].id.clone(),
+            root: target.clone(),
+        };
+        let files = ReturnedFiles::Held(vec![png("戻す.png").into()]);
+        app.show_input_effect(returned(place, at, files));
+        assert_eq!(app.thread_input, "別の返信");
+        assert_eq!(saved(&app, &target).as_deref(), Some(text));
+        assert_eq!(app.pastes[&key], pastes);
+        assert_eq!(names(&app, &key), images);
+        // 欄に別の引用があれば、そちらを残す。
+        assert_eq!(app.quotes[&key], kept);
+        assert_eq!(
+            app.inserted_text[&key],
+            Some(vec![TextPart::quote("戻す文")])
+        );
+        app.open_thread(target);
+        assert_eq!(app.thread_input, text);
+    }
+}
+
+#[test]
+fn 一対一の会話に戻す文は_ほかの場所を開いていても欄に入り_下書きには保存しない() {
+    let (mut app, _, _dirs) = saving_app();
+    let store = tempfile::tempdir().unwrap();
+    let stored = stored_image(&mut app, store.path());
+    app.select_channel(0);
+    let agent = app.core.agents[1].key.clone();
+    app.agent_view_mut(1).input = "書きかけ".to_owned();
+    let files = ReturnedFiles::Stored {
+        names: vec![stored.clone(), "queued-none.png".to_owned()],
+        image_names: vec!["元の名前.png".to_owned(), "消えた.png".to_owned()],
+    };
+    let place = InputPlace::Agent(agent.clone());
+    app.show_input_effect(returned(place, Returned::Back, files));
+    let key = ComposerKey::Agent(agent);
+    assert_eq!(app.agent_view_mut(1).input, "書きかけ\n戻す文");
+    assert_eq!(names(&app, &key), ["元の名前.png"]);
+    assert_eq!(app.quotes[&key].post, "戻す引用");
+    assert!(app.channel_input.is_empty());
+    assert!(!store.path().join(&stored).exists());
+    let drafts = app.core.db.as_ref().unwrap().load_drafts().unwrap();
+    assert!(drafts.is_empty());
+    // 開けなかった添付は、名前を知らせる。
+    app.show_effects();
+    let told = app.toasts.texts();
+    assert!(
+        told.iter().any(|text| text.contains("消えた.png")),
+        "{told:?}"
+    );
+}
+
+#[test]
+fn 画像の写しは_下書きに保存できてから消す() {
+    for fails in [false, true] {
+        let (mut app, _, dirs) = saving_app();
+        let store = tempfile::tempdir().unwrap();
+        let stored = stored_image(&mut app, store.path());
+        app.select_channel(0);
+        if fails {
+            let db = rusqlite::Connection::open(dirs[1].path().join("tanacode.db")).unwrap();
+            db.execute_batch("DROP TABLE drafts").unwrap();
+        }
+        let id = app.core.channels[0].id.clone();
+        let files = ReturnedFiles::Stored {
+            names: vec![stored.clone()],
+            image_names: Vec::new(),
+        };
+        let place = InputPlace::Channel(id.clone());
+        app.show_input_effect(returned(place, Returned::Back, files));
+        assert_eq!(app.channel_input, "戻す文");
+        assert_eq!(app.attachments[&ComposerKey::Channel(id)].len(), 1);
+        assert_eq!(store.path().join(&stored).exists(), fails);
+        if !fails {
+            let drafts = app.core.db.as_ref().unwrap().load_drafts().unwrap();
+            assert_eq!((drafts.len(), drafts[0].images.len()), (1, 1));
+            assert!(store.path().join(&drafts[0].images[0]).exists());
+        }
+    }
+}
+
+#[test]
+fn 添付だけの予約を取り消しても_開いていないスレッドに空の下書きを作らない() {
+    let mut drafts = draft::Drafts::default();
+    let key = ComposerKey::Thread("root".to_owned());
+    assert!(drafts.put(&key, Some("c".to_owned()), "", Returned::Front));
+    assert!(!drafts.has_text(&key, "", ""));
+    assert_eq!(drafts.channel_of(&key), Some("c"));
+}
+
+#[test]
+fn 下書きに画像だけ書けなければ_写しを残し_次に書けたときに消す() {
+    for by_effect in [true, false] {
+        let (mut app, _, _dirs) = saving_app();
+        let store = tempfile::tempdir().unwrap();
+        let stored = stored_image(&mut app, store.path());
+        app.select_channel(0);
+        let id = app.core.channels[0].id.clone();
+        let key = ComposerKey::Channel(id.clone());
+        // 下書きの画像の名前に、書けない場所を指すリンクを置く。
+        let elsewhere = tempfile::tempdir().unwrap();
+        let (drafts, _) = draft_image_names(elsewhere.path(), &[png("x.png").into()]);
+        let blocked = store.path().join(&drafts[0]);
+        let nowhere = elsewhere.path().join("none/x.png");
+        std::os::unix::fs::symlink(&nowhere, &blocked).unwrap();
+        if by_effect {
+            let files = ReturnedFiles::Stored {
+                names: vec![stored.clone()],
+                image_names: Vec::new(),
+            };
+            app.show_input_effect(returned(InputPlace::Channel(id), Returned::Back, files));
+        } else {
+            app.restore_attachments(key.clone(), std::slice::from_ref(&stored), &[]);
+            app.save_drafts();
+        }
+        let images = |app: &TanacodeApp| {
+            let saved = app.core.db.as_ref().unwrap().load_drafts().unwrap();
+            saved[0].images.clone()
+        };
+        assert!(images(&app).is_empty());
+        assert!(store.path().join(&stored).exists());
+        assert_eq!(app.attachments[&key].len(), 1);
+        // 書けなかったことは、書けるようになるまで 1 回だけ知らせる。
+        let told = |app: &TanacodeApp| {
+            let text = app.public.l.t("draft_images_failed");
+            let toasts = app.toasts.texts();
+            toasts.iter().filter(|toast| toast.contains(&text)).count()
+        };
+        assert_eq!(told(&app), 1);
+        app.last_error.clear();
+        std::os::unix::fs::symlink(&nowhere, &blocked).unwrap();
+        app.save_drafts();
+        assert_eq!(app.last_error, "");
+        assert!(store.path().join(&stored).exists());
+        // 書けなかった物は残していないので、次の保存で書ける。
+        app.save_drafts();
+        assert_eq!(images(&app), drafts);
+        assert!(blocked.exists());
+        assert!(!store.path().join(&stored).exists());
+    }
+}
+
+#[test]
+fn 読み込んだ範囲より前のスレッドへの予約を取り消しても_下書きの一覧に出る() {
+    let dir = workspace();
+    let data = tempfile::tempdir().unwrap();
+    let mut app = store_with_mixed(dir.path(), data.path(), 900);
+    shrink_app(&mut app, 800);
+    app.update_public();
+    assert!(app.core.channels[0].find("p-7").is_none());
+    cancel_reply(&mut app, "p-7");
+    assert_eq!(saved(&app, "p-7").as_deref(), Some(RETURNED));
+    let key = ComposerKey::Thread("p-7".to_owned());
+    let channel = app.core.channels[0].id.clone();
+    assert!(app.draft_places().contains(&(channel, key)));
+}
+
+#[test]
+fn 画像でないファイルは_送る前の名前に戻し_表示中の欄の書きかけの前に文を戻す() {
+    let (mut app, _, _dirs) = saving_app();
+    let store = tempfile::tempdir().unwrap();
+    app.core.post_images_dir = Some(store.path().to_path_buf());
+    app.update_public();
+    std::fs::write(store.path().join("scheduled-1~資料.pdf"), "x").unwrap();
+    app.select_channel(0);
+    app.channel_input = "書きかけ".to_owned();
+    let id = app.core.channels[0].id.clone();
+    let key = ComposerKey::Channel(id.clone());
+    app.show_input_effect(InputEffect::Return(Box::new(ReturnedInput {
+        place: InputPlace::Channel(id),
+        at: Returned::Front,
+        text: "戻す文".to_owned(),
+        // 人が打った部分を分けられない文。
+        inserted: None,
+        pastes: Vec::new(),
+        files: ReturnedFiles::Stored {
+            names: vec!["scheduled-1~資料.pdf".to_owned()],
+            image_names: Vec::new(),
+        },
+        quote: None,
+    })));
+    assert_eq!(app.channel_input, "戻す文\n書きかけ");
+    assert_eq!(app.inserted_text[&key], None);
+    let file = app.attachments[&key][0].file().unwrap();
+    assert_eq!(file.name(), "資料.pdf");
+    assert!(file.stored_name().starts_with("draft-"));
+    assert!(store.path().join(file.stored_name()).exists());
+    assert!(!store.path().join("scheduled-1~資料.pdf").exists());
+    let drafts = app.core.db.as_ref().unwrap().load_drafts().unwrap();
+    assert_eq!(drafts[0].images, [file.stored_name()]);
+    assert_eq!(drafts[0].inserted, None);
+}

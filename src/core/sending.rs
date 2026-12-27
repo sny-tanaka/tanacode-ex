@@ -17,7 +17,7 @@ use crate::{
 pub(crate) const QUEUE_HEAD: &str = "queued";
 
 /// 入力欄に添えた物。
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Attachment {
     /// 依頼に中身を添えられる画像。
     Image(Image),
@@ -233,7 +233,9 @@ impl Core {
 
     /// 送った行へのコメントを、次の依頼に添える一覧から外します。
     pub(crate) fn drop_sent_comments(&mut self, key: &str, count: usize) {
-        if let Some(list) = self.review_comments.get_mut(key) {
+        if count > 0
+            && let Some(list) = self.review_comments.get_mut(key)
+        {
             list.drain(..count.min(list.len()));
         }
     }

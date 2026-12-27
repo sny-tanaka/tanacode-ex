@@ -1,0 +1,94 @@
+app.rs add_agents_dialog 7 共有
+app.rs add_choice 1
+app.rs add_folder 2 共有
+app.rs add_folder_path 1 共有
+app.rs add_member 1
+app.rs agent_edit_dialog 1 共有
+app.rs agent_profile_dialog 6 共有
+app.rs agent_settings_tab 19 共有
+app.rs always_allow_section 2
+app.rs apply_agent_edit 1
+app.rs apply_channel_edit 1
+app.rs apply_remote 9 共有
+app.rs apply_remote_control 3
+app.rs archive_retention_section 4
+app.rs browser_hosts_section 3
+app.rs channel_dialog 7 共有
+app.rs channel_edit_dialog 4 共有
+app.rs claude_settings_files 4 共有
+app.rs cli_section 3
+app.rs compact_section 8
+app.rs connection_items 1
+app.rs connections_page 20
+app.rs credential_links_section 4
+app.rs effort_items 1
+app.rs import_avatar_image 1 共有
+app.rs import_dialog 8 共有
+app.rs judge_model_section 7
+app.rs language_section 2
+app.rs login_cli 2
+app.rs make_channel 1
+app.rs make_master_with_undo 1 共有
+app.rs mark_secrets_saved 1
+app.rs mcp_login_cards 4 共有
+app.rs mcp_secret_cards 3 共有
+app.rs mcp_section 6
+app.rs members_dialog 12 共有
+app.rs model_list 2
+app.rs new_channel 9 共有
+app.rs new_template 2 共有
+app.rs notification_section 3
+app.rs open_add_agents 2 共有
+app.rs open_agent_edit 1 共有
+app.rs open_agent_profile 3 共有
+app.rs open_channel_edit 2 共有
+app.rs open_import 8 共有
+app.rs open_profile 3 共有
+app.rs open_settings 3 共有
+app.rs paint_template_avatar 1 共有
+app.rs profile_dot 1 共有
+app.rs profile_window 4 共有
+app.rs reload_models_for 1
+app.rs remote_pairing 1
+app.rs remote_section 4
+app.rs remove_connection_confirm 1
+app.rs remove_folder 2 共有
+app.rs remove_key_confirm 2
+app.rs rename_agent 1 共有
+app.rs rename_user 1
+app.rs save_claude_path 2
+app.rs save_connection 5
+app.rs save_remote_form 2
+app.rs set_agent_folder 2 共有
+app.rs set_always_allow 1
+app.rs set_archive_retention 1
+app.rs set_avatar 1
+app.rs set_browser_hosts 1 共有
+app.rs set_channel_folder 1 共有
+app.rs set_credential_links 3 共有
+app.rs set_language 1
+app.rs set_master_hears_all 1
+app.rs set_mcp_tool_offered 1
+app.rs set_usage_resume 1
+app.rs show_added_connection 1 共有
+app.rs start_mcp_login 2
+app.rs template_editor 11
+app.rs template_uses 3 共有
+app.rs templates_page 2
+app.rs tool_groups_section 2
+app.rs translate_section 5
+app.rs try_remove_connection 1
+app.rs try_save_settings 1
+app.rs update_section 4
+app.rs usage_resume_section 1
+plugin_panel.rs lsp_recommendation_card 5 共有
+plugin_panel.rs plugin_command_cards 7 共有
+plugin_panel.rs plugins_section 6
+usage_cards.rs usage_layout 1 共有
+user_profile.rs apply_profile_step 1 共有
+user_profile.rs profile_fields 2
+user_profile.rs profile_page 5
+user_profile.rs profile_preview 2
+user_profile.rs profile_step_body 1 共有
+user_profile.rs save_profile_on_exit 1 共有
+screen_effects/settings.rs show_settings_effect 1 共有

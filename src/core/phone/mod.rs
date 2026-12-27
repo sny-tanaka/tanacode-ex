@@ -32,6 +32,7 @@ use super::{
     aside_title, for_phone, is_aside_like, permission_plain, permission_title_key, quotable,
     remote_card_id, row_name, sent_files_notice, this_run,
 };
+use crate::core::ListsEffect;
 use crate::{
     channel::Member,
     l10n::L10n,
@@ -182,8 +183,9 @@ impl Core {
                 None => return,
             },
         };
-        self.post_files.get_mut().refresh();
-        self.effects.push(Effect::FilesChanged { folder, change });
+        self.post_files.lock().refresh();
+        self.effects
+            .push(Effect::Lists(ListsEffect::FilesChanged { folder, change }));
     }
 
     /// スマホがつながっている間、一覧と会話を出します。
@@ -196,8 +198,6 @@ impl Core {
             }
             return;
         }
-        // アーカイブしたチャンネルの数は、数えていなければここで数えておく（`remote_snapshot` が一覧に入れる）。
-        self.archived_channel_count();
         self.refresh_phone_schedules();
         // スマホが開いた会話は、外していたら読み、すぐ出す（読むまでは、その会話を出さずに待たせる。`Snapshot::pending`）。
         // スマホが会話を開くと待ち受けが画面を起こすので、定期の描き直しを待たない。読めなかった会話は読み直さず、
@@ -327,7 +327,7 @@ impl Core {
             "me": { "name": self.user_name(), "status": self.presence.status().id() },
             "unread": self.phone_unread(),
             "channels": groups,
-            "archived": self.archived_channel_count.unwrap_or_default(),
+            "archived": self.closed_channels().len(),
         })
         .to_string();
         let mut tools = HashMap::new();
@@ -423,7 +423,7 @@ impl Core {
         let terminals = desks
             .iter()
             .map(|(key, channel, agent)| {
-                let (owner, places, _) = self.terminal_places_for(*channel, *agent);
+                let (owner, places) = self.terminal_places_for(*channel, *agent);
                 (
                     key.clone(),
                     crate::remote_terminal::TerminalPlaces { owner, places },

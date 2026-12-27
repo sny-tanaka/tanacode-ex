@@ -200,6 +200,13 @@ struct Inner {
     repaint: Option<crate::wake::Repaint>,
 }
 
+/// 中身ではなく、同じ物を指しているかを比べます。
+impl PartialEq for Terminals {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+}
+
 impl Terminals {
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner

@@ -7,7 +7,7 @@
 
 use crate::{
     channel::PostQuote,
-    core::{Command, Core, for_phone},
+    core::{Core, for_phone},
     remote_app::{self as ra, PhonePlace, ScheduleDeed, ScheduleRequest, SendOutcome},
     scheduled::{By, State},
     store,
@@ -87,7 +87,7 @@ impl Core {
                 if listed(self, id).is_none() {
                     return gone;
                 }
-                let _ = self.run(Command::SendScheduledPost { id: id.clone() });
+                self.send_scheduled_post(id);
                 json!({ "state": "done" })
             }
             ScheduleDeed::Move { id, at } => {
@@ -162,7 +162,7 @@ impl Core {
                 if mine(self, id).is_none() {
                     return gone;
                 }
-                let _ = self.run(Command::SendScheduled { id: id.clone() });
+                self.send_scheduled(id);
                 json!({ "state": "done" })
             }
             ScheduleDeed::Move { id, at } => {

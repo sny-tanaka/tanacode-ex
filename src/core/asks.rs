@@ -2,8 +2,9 @@
 
 use super::{
     Agent, Asked, CardPost, Core, Effect, PendingElicitation, Shown, first_line, master_note_text,
-    permission_summary, permission_title_key, with_master_note,
+    permission_summary, with_master_note,
 };
+use crate::core::ListsEffect;
 use crate::{
     channel::{Member, Post},
     permission::{PermissionAnswer, PermissionDetail, PermissionRequest},
@@ -42,7 +43,7 @@ pub(crate) fn elicitation_id(pending: &PendingElicitation) -> String {
 
 impl Core {
     /// エージェントが内蔵ブラウザで人に頼んでいる操作を、一覧の印に写します。新しく頼まれたら、チャンネルの作業ならスレッドに
-    /// 投稿して知らせます。続けて画面が、選んでいるエージェントの物ならブラウザのタブを出します（`Effect::BrowserAsked`）。
+    /// 投稿して知らせます。続けて画面が、選んでいるエージェントの物ならブラウザのタブを出します（`ListsEffect::BrowserAsked`）。
     pub(crate) fn sync_browser_asks(&mut self, shown: &Shown) {
         for index in 0..self.agents.len() {
             let ask = self.browsers.ask(&self.agents[index].key);
@@ -54,7 +55,8 @@ impl Core {
             self.agents[index].browser_post = None;
             if let Some(ask) = ask {
                 let agent = self.agents[index].key.clone();
-                self.effects.push(Effect::BrowserAsked { agent });
+                self.effects
+                    .push(Effect::Lists(ListsEffect::BrowserAsked { agent }));
                 let body = format!(
                     "{}: {}",
                     self.l.t("browser_ask_notice"),
@@ -77,13 +79,13 @@ impl Core {
     /// MCP サーバーが閉じて、待つ側がいなくなった入力の頼みを、黙って片付けます。
     /// 確認と質問のカードは、人が答えるまで残します（時間で取り下げない）。
     pub(crate) fn drop_closed_elicitations(&mut self) {
-        for agent in &mut self.agents {
-            if agent
-                .pending_elicitation
-                .as_ref()
+        let closed = |agent: &Agent| {
+            (agent.pending_elicitation.as_ref())
                 .is_some_and(|pending| pending.request.answer.is_closed())
-            {
-                agent.pending_elicitation = None;
+        };
+        for index in 0..self.agents.len() {
+            if closed(&self.agents[index]) {
+                self.agents[index].pending_elicitation = None;
             }
         }
     }
@@ -287,43 +289,8 @@ impl Core {
     /// 最初の問い、MCP の質問は文、ログインとキーはサーバーの名前、ブラウザでの操作は頼みの文。
     /// 見る順は、会話の下に出すカードの順（許可 → 質問 → MCP の質問 → ログイン → キー → ブラウザ）。
     pub(crate) fn await_summary(&self, agent: &Agent) -> String {
-        if let Some(pending) = &agent.pending_permission {
-            // 説明が無ければ、知らせの要約（`permission_summary`）と同じ決まった名前にする。ただしコマンドは全文を
-            // 出さず、決まった名前だけにする（ターミナルへ打つ字は、`permission_summary` でも名前だけ）。
-            return pending
-                .description
-                .clone()
-                .unwrap_or_else(|| match pending.detail {
-                    PermissionDetail::Command { .. } => {
-                        self.l.t(permission_title_key(&pending.detail))
-                    }
-                    _ => permission_summary(&pending.detail, &self.l),
-                });
-        }
-        if let Some(question) = agent
-            .pending_question
-            .as_ref()
-            .and_then(|pending| pending.request.questions.first())
-        {
-            return question.question.clone();
-        }
-        if let Some(pending) = &agent.pending_elicitation {
-            return pending.request.message.clone();
-        }
-        if let Some(server) = agent.login_cards.first() {
-            return self.l.t("inbox_await_login").replace("{server}", server);
-        }
-        if let Some(card) = agent.secret_cards.first() {
-            return self
-                .l
-                .t("inbox_await_secret")
-                .replace("{server}", &card.server);
-        }
-        // 頼みの文が取れない（ブラウザの側で終わった直後など）か空なら、種類に合った決まった文にする（空の行にしない）。
-        self.browsers
-            .ask(&agent.key)
-            .map(|ask| ask.message)
-            .filter(|message| !message.trim().is_empty())
-            .unwrap_or_else(|| self.l.t("inbox_await_browser"))
+        super::public::AwaitText::of(agent)
+            .map(|text| text.text(&self.l, &self.browsers, &agent.key))
+            .unwrap_or_default()
     }
 }

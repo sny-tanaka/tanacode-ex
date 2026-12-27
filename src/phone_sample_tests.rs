@@ -345,27 +345,30 @@ fn posts(
     ids.push(theirs.clone());
     for channel in &mut app.core.channels {
         let mut at = BASE;
-        channel.posts.update_each(|post| {
-            at += 60;
-            post.created_at = at;
-            if post.id == quoting {
-                post.quote = Some(channel::PostQuote {
-                    post: first.clone(),
-                    part: None,
-                });
-                post.edited_at = Some(BASE + 5000);
-            }
-            if post.id == *second {
-                post.quiet = vec![channel::EndMark {
-                    agent: key.clone(),
-                    end: channel::WorkEnd::Quiet,
-                }];
-            }
-            if post.id == gone {
-                post.deleted_at = Some(BASE + 6000);
-            }
-            true
-        });
+        channel.posts.update_each(
+            |_| true,
+            |post| {
+                at += 60;
+                post.created_at = at;
+                if post.id == quoting {
+                    post.quote = Some(channel::PostQuote {
+                        post: first.clone(),
+                        part: None,
+                    });
+                    post.edited_at = Some(BASE + 5000);
+                }
+                if post.id == *second {
+                    post.quiet = vec![channel::EndMark {
+                        agent: key.clone(),
+                        end: channel::WorkEnd::Quiet,
+                    }];
+                }
+                if post.id == gone {
+                    post.deleted_at = Some(BASE + 6000);
+                }
+                true
+            },
+        );
     }
     app.core.channels[0].react(first, "OK", &Member::User, true);
     app.core.channels[0].react(first, "OK", &a, true);
@@ -646,7 +649,7 @@ fn 公開する内容は_共有の状態が変わった後も見本と同じ() {
         texts: texts.iter().map(|_| "訳した文".to_owned()).collect(),
     });
     app.core.translations =
-        std::cell::RefCell::new(crate::translate::Translations::with_runner(Some(runner)));
+        crate::shared::Shared::new(crate::translate::Translations::with_runner(Some(runner)));
     app.core.agents[1].items.push(ChatItem::Assistant {
         label: String::new(),
         text: "This sample reply is written in English.".to_owned(),
@@ -676,13 +679,14 @@ fn 公開する内容は_共有の状態が変わった後も見本と同じ() {
     settle_plugins(app);
     // 会話を取り込む。
     let config = sample.dir.path().join(SECRET);
+    let first = app.core.settings.connections[0].clone();
     app.core.settings.connections.push(ConnectionProfile {
         id: "claude".to_owned(),
         name: "Claude".to_owned(),
         kind: ProviderKind::Claude,
         base_url: String::new(),
         claude_dir: config.to_string_lossy().into_owned(),
-        ..app.core.settings.connections[0].clone()
+        ..first
     });
     let logs = config.join("projects/-w");
     std::fs::create_dir_all(&logs).unwrap();
@@ -942,23 +946,26 @@ fn posts_more(app: &mut TanacodeApp, dir: &std::path::Path, files: &[String]) {
     std::fs::write(&linked, "リンク").unwrap();
     for channel in &mut app.core.channels {
         let mut at = BASE + 10_000;
-        channel.posts.update_each(|post| {
-            if post.created_at > BASE + 10_000 {
-                at += 60;
-                post.created_at = at;
-            }
-            if post.id == attached {
-                post.images = files.to_vec();
-                post.files = vec![linked.clone(), dir.join("not-found.txt")];
-            }
-            if post.id == long {
-                post.quiet = vec![channel::EndMark {
-                    agent: a.clone(),
-                    end: channel::WorkEnd::Failed { at: BASE + 8000 },
-                }];
-            }
-            true
-        });
+        channel.posts.update_each(
+            |_| true,
+            |post| {
+                if post.created_at > BASE + 10_000 {
+                    at += 60;
+                    post.created_at = at;
+                }
+                if post.id == attached {
+                    post.images = files.to_vec();
+                    post.files = vec![linked.clone(), dir.join("not-found.txt")];
+                }
+                if post.id == long {
+                    post.quiet = vec![channel::EndMark {
+                        agent: a.clone(),
+                        end: channel::WorkEnd::Failed { at: BASE + 8000 },
+                    }];
+                }
+                true
+            },
+        );
     }
     let id = app.core.channels[1].id.clone();
     for (at, root) in roots.iter().enumerate() {
@@ -1019,7 +1026,11 @@ fn 公開する内容は_読めない会話と上限を超える件数と添付�
                 .0
         ),
     ]);
-    places.extend(app.core.agents[..3].iter().map(|agent| agent.key.clone()));
+    places.extend(
+        app.core.agents.as_slice()[..3]
+            .iter()
+            .map(|agent| agent.key.clone()),
+    );
     sample.open(&places);
     let mut now = 1000.0;
     crate::test_wait::until("添付の確認", || {

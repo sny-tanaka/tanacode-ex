@@ -55,8 +55,9 @@ fn harness(app: TanacodeApp) -> Harness<'static, TanacodeApp> {
         .with_context_setup(theme::apply)
         .build_ui_state(
             |ui, app: &mut TanacodeApp| {
+                app.update_public();
                 app.tick(ui.input(|input| input.time));
-                app.draw(ui);
+                app.draw_published(ui);
                 app.toasts_area(ui.ctx());
             },
             app,
@@ -268,9 +269,9 @@ fn scrolled(count: usize, up: f32) -> (Harness<'static, TanacodeApp>, tempfile::
 
 #[test]
 fn 翻訳できるときも_応答の本文を毎フレーム全部は読まない() {
-    let translations = std::cell::RefCell::new(crate::translate::Translations::with_runner(Some(
-        Arc::new(|_: &[String]| unreachable!("訳さない")),
-    )));
+    let translations = crate::shared::Shared::new(crate::translate::Translations::with_runner(
+        Some(Arc::new(|_: &[String]| unreachable!("訳さない"))),
+    ));
     let text = "All of this is English. ".repeat(1_000_000);
     let key = |text: &str| {
         let item = ChatItem::Assistant {
@@ -292,9 +293,9 @@ fn 翻訳できるときも_応答の本文を毎フレーム全部は読まな�
         assert_eq!(make(), first);
         let took = start.elapsed();
         // 訳の様子が変われば鍵も変わる。
-        translations.borrow_mut().set_auto(true);
+        translations.lock().set_auto(true);
         assert_ne!(make(), first);
-        translations.borrow_mut().set_auto(false);
+        translations.lock().set_auto(false);
         took
     };
     let start = std::time::Instant::now();
@@ -659,7 +660,12 @@ fn エージェントが_0_件でも_ログインと設定の全部のページ�
         harness.run_steps(3);
     }
     assert!(harness.state().overview_channel().is_none());
-    assert!(harness.state().terminal_channel().is_none());
+    assert!(
+        harness
+            .state()
+            .terminal_channel(&harness.state().snapshot())
+            .is_none()
+    );
     assert!(harness.state().workbench_folder().is_none());
     for kind in [ProviderKind::Claude, ProviderKind::Codex] {
         harness.state_mut().open_settings(SettingsPage::Connections);

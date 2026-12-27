@@ -18,6 +18,11 @@ impl L10n {
         ))
     }
 
+    /// `other` と同じ文言か（読み込んだ 1 回ごとに別の物とします）。
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     pub(crate) fn t(&self, key: &str) -> String {
         self.0.get(key).cloned().unwrap_or_else(|| key.to_owned())
     }

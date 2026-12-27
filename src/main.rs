@@ -11,6 +11,7 @@ mod avatar_id;
 mod background;
 mod browser;
 mod browser_act;
+mod browser_automation;
 mod browser_hosts;
 mod card;
 #[cfg_attr(

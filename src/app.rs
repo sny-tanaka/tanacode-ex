@@ -6328,7 +6328,7 @@ impl TanacodeApp {
         }
     }
 
-    /// 最適化圧縮のボタン。続きに要ることをメモに書かせ、会話を消してメモから再開します。
+    /// 最適化圧縮のボタン。続きに必要なことをメモに書かせ、会話を消してメモから再開します。
     fn compact_now(&mut self) {
         if let Some(agent) = self.current_agent().map(str::to_owned) {
             self.request(Command::Talk(TalkCommand::Compact(agent)));
@@ -20444,7 +20444,7 @@ fn conversation_rows(
                                     // 日本語でない応答には、翻訳の操作を出す（書いている途中の応答は、書き終わってから訳す）。
                                     let offers = !(busy && index + 1 == items.len())
                                         && translations.lock().offers(text);
-                                    // 見出しは同じ依頼の中で 1 回だけ（訳す操作が要るときは、その応答にも出す）。
+                                    // 見出しは同じ依頼の中で 1 回だけ（訳す操作が必要なら、その応答にも出す）。
                                     let click = if !offers && reply_head_shown(items, index) {
                                         None
                                     } else {

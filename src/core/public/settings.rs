@@ -6,14 +6,13 @@ use crate::{
     app_update::Status,
     archive_retention::{PREVIEW_REFRESH_SECS, Preview, Retention},
     avatar_id::Avatar,
-    channel::{self, Channel, Member},
+    channel::{self, Member},
     claude_settings::Roots,
     claude_version::VersionMatch,
     core::{
-        ChannelDraft, CliError, Core, MasterSwapBlock, NamedAgent, PersonaImport, PluginFolder,
-        Section, blank_template, check_channel_draft, import_persona, name_taken,
-        next_channel_name, persona_imports, plugin_sections_of, retention_label, retention_lines,
-        swap_check, template_name_taken,
+        ChannelDraft, CliError, Core, NamedAgent, PersonaImport, PluginFolder, Section,
+        blank_template, check_channel_draft, import_persona, name_taken, next_channel_name,
+        persona_imports, plugin_sections_of, retention_label, retention_lines, template_name_taken,
         usage::{UsageAccount, usage_accounts},
     },
     import::ImportDialog,
@@ -76,8 +75,6 @@ public_part! {
             make: |core: &Core| core.imports.mac.share(),
             same: |old: &Arc<Option<ImportDialog>>, core: &Core| core.imports.mac.is(old)
         },
-        /// worktree を用意している途中のエージェント。
-        preparing_worktrees: HashSet<String> = copied(preparing_worktrees),
         /// スマホの画面とつなぐハンドル。
         remote_link: RemoteLink = with {
             make: |core: &Core| RemoteLink(core.remote_app.link()),
@@ -448,24 +445,6 @@ impl Public {
         let agents = self.agents.iter().map(|agent| agent.named());
         let place = (name, agent.channel.as_str());
         name_taken(place, Some(&agent.key), user, agents, &self.archived_agents)
-    }
-
-    /// エージェントをチャンネルのマスターにできるか。交代の操作を出さないときは `None`。
-    pub(crate) fn master_swap_check(
-        &self,
-        channel: &Channel,
-        agent: &AgentHead,
-    ) -> Option<Result<(), MasterSwapBlock>> {
-        let master_busy = self
-            .agent(&channel.master)
-            .is_some_and(|master| master.busy);
-        let preparing = self.dialogs.preparing_worktrees.contains(&agent.key);
-        swap_check(
-            channel,
-            &agent.named(),
-            agent.busy || master_busy,
-            preparing,
-        )
     }
 
     /// まだ使っていないチャンネルの名前。

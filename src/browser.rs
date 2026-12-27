@@ -2882,6 +2882,23 @@ impl Browsers {
         lock(&self.offers).get(agent).cloned()
     }
 
+    /// 1Password の提案を出している形にします。
+    #[cfg(test)]
+    pub(crate) fn insert_offer_for_test(
+        &self,
+        agent: &str,
+        link: crate::onepassword::CredentialLink,
+    ) -> u64 {
+        let offer = RememberOffer {
+            id: 1,
+            site: link.site,
+            title: "example".to_owned(),
+            link: link.link,
+        };
+        lock(&self.offers).insert(agent.to_owned(), offer);
+        1
+    }
+
     /// 帯への人の返事。今出している帯への「使う」なら、控えに足すリンクを返します。
     pub(crate) fn answer_offer(
         &self,

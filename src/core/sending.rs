@@ -233,7 +233,9 @@ impl Core {
 
     /// 送った行へのコメントを、次の依頼に添える一覧から外します。
     pub(crate) fn drop_sent_comments(&mut self, key: &str, count: usize) {
-        if let Some(list) = self.review_comments.get_mut(key) {
+        if count > 0
+            && let Some(list) = self.review_comments.get_mut(key)
+        {
             list.drain(..count.min(list.len()));
         }
     }

@@ -28,10 +28,6 @@ pub(crate) enum SettingsCommand {
     DeleteTemplate {
         id: String,
     },
-    /// エージェントの今の設定を、エージェント定義として残す。
-    SaveAsTemplate {
-        agent: String,
-    },
     /// エージェントの設定を、編集のダイアログで開く。
     EditAgent {
         agent: String,
@@ -78,10 +74,6 @@ pub(crate) enum SettingsCommand {
     SetMasterHearsAll {
         channel: String,
         on: bool,
-    },
-    MakeMaster {
-        channel: String,
-        agent: String,
     },
     /// 既存の会話の取り込みを開き、接続の候補を探し始める。開いていれば、探し直す。
     OpenImport {
@@ -286,12 +278,6 @@ impl Core {
                 new,
             } => self.submit_template(ticket, *template, new),
             SettingsCommand::DeleteTemplate { id } => self.delete_template(&id),
-            SettingsCommand::SaveAsTemplate { agent } => {
-                if let Some(index) = self.agent_index(&agent) {
-                    self.save_as_template(index);
-                }
-                Ok(())
-            }
             SettingsCommand::EditAgent { agent } => {
                 if let Some(index) = self.agent_index(&agent) {
                     let settings = Box::new(agent_settings(&self.agents[index]));
@@ -357,13 +343,6 @@ impl Core {
             SettingsCommand::SetMasterHearsAll { channel, on } => {
                 if let Some(index) = self.channel_index(&channel) {
                     self.set_master_hears_all(index, on);
-                }
-                Ok(())
-            }
-            SettingsCommand::MakeMaster { channel, agent } => {
-                let agent = self.agent_index(&agent);
-                if let Some((channel, agent)) = self.channel_index(&channel).zip(agent) {
-                    self.make_master_with_undo(channel, agent);
                 }
                 Ok(())
             }

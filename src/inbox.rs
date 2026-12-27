@@ -13,6 +13,7 @@
 //! スタンプには付いた時刻と既読の印が無いので、時刻は付いた投稿の時刻を出し、未読にはせず「すべて」にだけ出します。
 
 use crate::channel::{Channel, Member, Post};
+use std::borrow::Borrow;
 
 /// 受信箱の 1 件の種類。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -145,14 +146,15 @@ pub(crate) fn collect(
 }
 
 /// `collect` と同じに集め、裏の糸で読む本文も返します（受信箱を描く道。窓より前の覚えは 1 度だけ引く）。
-pub(crate) fn collect_all(
-    channels: &[Channel],
+pub(crate) fn collect_all<C: Borrow<Channel>>(
+    channels: &[C],
     live: &dyn Fn(&str) -> bool,
     agent_awaits: Vec<Item>,
 ) -> Collected {
     let mut items = agent_awaits;
     let mut wanted = Vec::new();
-    for channel in channels.iter().filter(|channel| !channel.archived) {
+    let open = channels.iter().map(Borrow::borrow);
+    for channel in open.filter(|channel: &&Channel| !channel.archived) {
         // 全部の投稿はなめず、覚えた位置（対応待ち・メンション・スタンプの付いた投稿）だけを見る。
         let counts = channel.counts();
         // 位置は全体の位置。窓の中の投稿は手元から、窓より前の投稿は読む口の覚えから引く（覚えは、チャンネルごとに
@@ -307,8 +309,8 @@ pub(crate) struct Counts {
 /// `collect` と同じ決まりで数だけを数えます（一覧の行は描くたびに呼ぶので、本文を写さない）。
 /// 全部の投稿はなめず、チャンネルごとに覚えた位置（`Channel::counts`）だけを見ます。
 /// `agent_awaits` は人の答えを待っているエージェントの数（アーカイブしていないもの）。
-pub(crate) fn counts(
-    channels: &[Channel],
+pub(crate) fn counts<C: Borrow<Channel>>(
+    channels: &[C],
     live: &dyn Fn(&str) -> bool,
     agent_awaits: usize,
 ) -> Counts {
@@ -316,7 +318,8 @@ pub(crate) fn counts(
         awaits: agent_awaits,
         mentions: 0,
     };
-    for channel in channels.iter().filter(|channel| !channel.archived) {
+    let open = channels.iter().map(Borrow::borrow);
+    for channel in open.filter(|channel: &&Channel| !channel.archived) {
         let found = channel.counts();
         counts.awaits += found.awaits().filter(|(_, agent)| live(agent)).count();
         // 投稿は読まず、位置と場所と印で決める（毎フレームの道）。

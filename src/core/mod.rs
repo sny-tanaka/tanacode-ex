@@ -591,7 +591,7 @@ impl Core {
             browsers,
             background,
         } = stored;
-        let (tx, rx) = crate::wake::channel();
+        let (tx, rx) = crate::wake::core_channel();
         let remote_app = crate::remote_app::AppSide::new(terminals.clone(), browsers.clone());
         if let Some(dir) = data_dir.as_deref() {
             remote_app.stall().save_to(crate::stall::path_in(dir));

@@ -956,6 +956,9 @@ fn release_のスクリプトでも公開の根拠があれば人に聞く() {
         ("sh ./bin/goreleaser release", Publish),
         ("bash ./bin/cargo-release release", Publish),
         ("bash release.sh goreleaser release", Publish),
+        ("ruby bin/fastlane release", Deploy),
+        ("bash ./bin/fastlane release", Deploy),
+        ("bash bin/Goreleaser release", Publish),
     ] {
         assert_eq!(place.outcome(command), Outcome::Human(want), "{command}");
     }
@@ -967,6 +970,7 @@ fn 名前の一部だけの引数は_release_があっても判定のまま() {
     let place = Place::new();
     for command in [
         "bash fn.sh release_notes publish_with_images",
+        "./run.sh release_all publish_all",
     ] {
         assert_eq!(
             place.outcome(command),

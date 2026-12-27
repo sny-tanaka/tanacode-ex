@@ -916,6 +916,41 @@ pub(super) enum Effect {
     Judge,
 }
 
+/// コマンドの名前と引数が、取り消せない操作の表に当たるか。名前は小文字で渡す。
+pub(super) fn irreversible_kind(name: &str, args: &[String]) -> Option<Irreversible> {
+    let words = Words::of(name, args);
+    // `kubectl rollout status` は様子を見るだけ。
+    let looks = name == "kubectl"
+        && (words.has(&["rollout", "status"]) || words.has(&["rollout", "history"]));
+    IRREVERSIBLE
+        .iter()
+        .find(|(program, sub, _)| *program == name && (sub.is_empty() || words.has(sub)))
+        .map(|(_, _, kind)| *kind)
+        .or_else(|| deletes_cloud(name, &words).then_some(Irreversible::DeleteData))
+        .or_else(|| {
+            // `docker buildx build --push`。
+            (["docker", "podman", "nerdctl", "buildah"].contains(&name)
+                && args
+                    .iter()
+                    .any(|arg| arg == "--push" || arg == "--push=true"))
+            .then_some(Irreversible::Publish)
+        })
+        .or_else(|| {
+            (name == "fastlane" && !harmless_lane(&words))
+                .then_some(Irreversible::Deploy)
+        })
+        .or_else(|| {
+            (name == "aws" && sends_to_s3(&words)).then_some(Irreversible::SendFile)
+        })
+        .or_else(|| {
+            // 引数なしの `vercel` は反映する。
+            (name == "vercel"
+                && (words.sure().is_empty() || args.iter().any(|arg| arg == "--prod")))
+            .then_some(Irreversible::Deploy)
+        })
+        .filter(|_| !looks)
+}
+
 /// スクリプトのファイル名と引数の中で、公開や反映の根拠が `release` の語だけか。空白や記号のある引数は文かもしれず、
 /// 公開の道具（`goreleaser release` など）は名前で決まるので、どちらもあれば違うとする。
 pub(super) fn release_is_only_basis(name: &str, args: &[String]) -> bool {
@@ -927,16 +962,14 @@ pub(super) fn release_is_only_basis(name: &str, args: &[String]) -> bool {
         .chain(args.iter().map(String::as_str))
         .collect();
     let tool = words.iter().enumerate().any(|(at, word)| {
-        let base = word.rsplit('/').next().unwrap_or_default();
+        // 直接の実行と同じく、大文字と小文字を区別しない。
+        let lower = word.to_lowercase();
+        let base = lower.rsplit('/').next().unwrap_or_default();
         let program = [".js", ".mjs", ".cjs"]
             .iter()
             .find_map(|extension| base.strip_suffix(extension))
             .unwrap_or(base);
-        let after = Words::of(program, &args[at..]);
-        (program == "cargo-release")
-            || IRREVERSIBLE.iter().any(|(known, sub, _)| {
-                *known == program && (sub.is_empty() || after.has(sub))
-            })
+        program == "cargo-release" || irreversible_kind(program, &args[at..]).is_some()
     });
     !tool
         && words

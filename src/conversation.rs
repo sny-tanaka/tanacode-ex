@@ -3190,7 +3190,10 @@ pub(super) fn work_end_row<'a>(
 /// システムの知らせの印と色（EventRow の表）。
 pub(super) fn notice_mark(kind: NoticeKind) -> (Icon, Color32, bool) {
     match kind {
-        NoticeKind::Error | NoticeKind::Cancelled => (Icon::ErrorCircle, theme::DANGER, true),
+        NoticeKind::Error
+        | NoticeKind::LocalDetail
+        | NoticeKind::ReloadSkipped
+        | NoticeKind::Cancelled => (Icon::ErrorCircle, theme::DANGER, true),
         NoticeKind::ScheduleMissed | NoticeKind::Interrupted | NoticeKind::UsageLimit => {
             (Icon::Warning, theme::WARN, false)
         }

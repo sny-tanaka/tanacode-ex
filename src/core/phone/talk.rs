@@ -3,6 +3,8 @@
 //! - 返事を待つ依頼（`remote_app::TalkRequest`）です。最適化圧縮・オンラインの切り替え・タスクの停止・入力の候補・追加フォルダ・
 //!   書き出し・翻訳を受けます。できるかどうかの判定は Mac の操作と同じ物を使い、できない理由も同じ文で返します。
 
+use super::notice_for_phone;
+use crate::store::Entry;
 use crate::{
     core::{
         Core, ExportDialog, Shown, entry, failure_reason, short_tokens,
@@ -151,8 +153,13 @@ impl Core {
                 done()
             }
             TalkDeed::Export { options } => {
-                let entries =
+                let mut entries =
                     self.entries_with_notes(self.agents[index].items.iter().map(entry).collect());
+                for entry in &mut entries {
+                    if let Entry::Notice { text, kind } = entry {
+                        *text = notice_for_phone(&self.l, text, *kind).into_owned();
+                    }
+                }
                 let dialog = ExportDialog {
                     agent: index,
                     from: 0,

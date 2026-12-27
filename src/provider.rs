@@ -13,6 +13,7 @@ mod claude_live;
 mod claude_transcript;
 pub(crate) use claude_transcript::MAX_TRANSCRIPT_BYTES;
 mod cli;
+pub(crate) use cli::copied_whole;
 mod cli_mcp;
 pub(crate) use cli_mcp::CliMcpCall;
 mod codex;

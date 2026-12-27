@@ -64,6 +64,13 @@ const RESERVED_FOLDERS: [&str; 2] = ["synced", "anthropic-skills"];
 /// スキルの本文のファイルの名前。
 const SKILL_FILE: &str = "SKILL.md";
 
+#[cfg(test)]
+thread_local! {
+    /// テストで `Roots::of` に使わせるプラグインのフォルダ（そのテストのスレッドだけ）。
+    pub(crate) static TEST_PLUGINS: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// スキルを読む根。テストでは一時フォルダだけを渡します（本物の `~/.claude` に触らない）。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Roots {
@@ -87,6 +94,10 @@ impl Roots {
             ..Self::default()
         };
         if cfg!(test) {
+            #[cfg(test)]
+            {
+                roots.plugins = TEST_PLUGINS.with_borrow(Clone::clone);
+            }
             return roots;
         }
         roots.home = std::env::var_os("HOME")

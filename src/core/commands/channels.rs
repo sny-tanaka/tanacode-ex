@@ -8,6 +8,15 @@ pub(crate) enum ChannelsCommand {
     SendScheduledPost { id: String },
 }
 
+/// 画面だけができることの依頼。`src/screen_effects/channels.rs` が行う。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ChannelsEffect {
+    /// 投稿を削除したので、その投稿の編集をやめ、入力欄の引用から引用した所を落とす。
+    PostDeleted(String),
+    /// スマホが開いているチャンネル（ID）の、前の投稿を読み足せなかった。
+    WidenFailed { channel: String, reason: String },
+}
+
 impl Core {
     pub(super) fn run_channels(
         &mut self,

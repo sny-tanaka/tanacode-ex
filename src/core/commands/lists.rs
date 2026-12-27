@@ -1,5 +1,7 @@
 //! 一覧と受信箱、エディタ、ターミナル、ブラウザからの操作。
 
+use std::path::PathBuf;
+
 use crate::{
     core::{Core, Failure, Shown},
     store,
@@ -11,6 +13,18 @@ pub(crate) enum ListsCommand {
     SetSavedDone { post: String, done: bool },
     /// 投稿を「後で見る」から外す。
     RemoveSaved { post: String },
+}
+
+/// 画面だけができることの依頼。`src/screen_effects/lists.rs` が行う。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ListsEffect {
+    /// エージェントが内蔵ブラウザの操作を頼んだので、選んでいるエージェントならブラウザのタブを出す。
+    BrowserAsked { agent: String },
+    /// スマホが作業フォルダ `folder` のファイルを変えたので、エディタとエクスプローラーに反映する。
+    FilesChanged {
+        folder: Option<PathBuf>,
+        change: crate::remote_contents::Change,
+    },
 }
 
 impl Core {

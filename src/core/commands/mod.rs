@@ -4,14 +4,18 @@
 //! （`crate::core::phone`）も、同じことをするならコアの同じ関数を呼びます。
 
 mod channels;
+mod input;
 mod lists;
 mod settings;
 mod talk;
 
-pub(crate) use channels::ChannelsCommand;
-pub(crate) use lists::ListsCommand;
-pub(crate) use settings::SettingsCommand;
-pub(crate) use talk::TalkCommand;
+pub(crate) use channels::{ChannelsCommand, ChannelsEffect};
+pub(crate) use input::{
+    InputCommand, InputEffect, InputPlace, Returned, ReturnedFiles, ReturnedInput,
+};
+pub(crate) use lists::{ListsCommand, ListsEffect};
+pub(crate) use settings::{SettingsCommand, SettingsEffect};
+pub(crate) use talk::{TalkCommand, TalkEffect};
 
 use super::{Core, Failure, Shown};
 
@@ -25,8 +29,14 @@ pub(crate) enum Command {
     Lists(ListsCommand),
     /// チャンネルとスレッド。
     Channels(ChannelsCommand),
-    /// 会話と入力欄。
+    /// 会話を読む側。
+    #[allow(
+        dead_code,
+        reason = "段階 5 の C1 が最初の操作を加えたら、この行を外す"
+    )]
     Talk(TalkCommand),
+    /// 入力欄から送る側。
+    Input(InputCommand),
     /// 設定とダイアログ。
     Settings(SettingsCommand),
 }
@@ -38,6 +48,7 @@ impl Core {
             Command::Lists(command) => self.run_lists(command, shown),
             Command::Channels(command) => self.run_channels(command, shown),
             Command::Talk(command) => self.run_talk(command, shown),
+            Command::Input(command) => self.run_input(command, shown),
             Command::Settings(command) => self.run_settings(command, shown),
         }
     }

@@ -70,7 +70,11 @@ pub(crate) use asks::{elicitation_id, remote_card_id, this_run};
 pub(crate) use attached::{card_line, info_line, shown_in};
 pub(crate) use channels::ChannelDraft;
 pub(crate) use clock::{Clock, SYNC_TICK};
-pub(crate) use commands::{ChannelsCommand, Command, ListsCommand, SettingsCommand, TalkCommand};
+pub(crate) use commands::{
+    ChannelsCommand, ChannelsEffect, Command, InputCommand, InputEffect, InputPlace, ListsCommand,
+    ListsEffect, Returned, ReturnedFiles, ReturnedInput, SettingsCommand, SettingsEffect,
+    TalkEffect,
+};
 #[cfg(test)]
 pub(crate) use config::RestartReply;
 pub(crate) use config::os_locales;
@@ -178,6 +182,16 @@ use std::{
 /// 画面だけができることの依頼。
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Effect {
+    /// 一覧と受信箱、エディタ、ターミナル、ブラウザ。
+    Lists(ListsEffect),
+    /// チャンネルとスレッド。
+    Channels(ChannelsEffect),
+    /// 会話を読む側。
+    Talk(TalkEffect),
+    /// 入力欄から送る側。
+    Input(InputEffect),
+    /// 設定とダイアログ。
+    Settings(SettingsEffect),
     /// 失敗をトーストで知らせる。
     Failure(Failure),
     /// 失敗を、文にしてトーストで知らせる。
@@ -194,18 +208,6 @@ pub(crate) enum Effect {
         body: String,
         target: NoticeTarget,
     },
-    /// 投稿を削除したので、その投稿の編集をやめ、入力欄の引用から引用した所を落とす。
-    PostDeleted(String),
-    /// 予約が変わったので、予約から作った文を捨てる。
-    ScheduleChanged(ScheduleChange),
-    /// エージェントが接続（ID）を追加したので、設定の画面で開く。
-    ConnectionAdded(String),
-    /// 接続（ID）を削除したので、その接続を変更する欄を閉じる。
-    ConnectionRemoved(String),
-    /// エージェント定義（ID）を削除したので、その定義を変更する欄を閉じる。
-    TemplateDeleted(String),
-    /// コンテキストの大きさの設定が変わったので、設定の画面の欄を合わせる。
-    ContextWindowChanged,
     /// 画面の言葉が変わったので、前の言葉で作った物を捨てる。
     LanguageChanged,
     /// 見ていたエージェントかチャンネルをアーカイブしたので、チャンネル（ID）を出す。`unread` は、移ったときの最初の未読の投稿。
@@ -221,10 +223,6 @@ pub(crate) enum Effect {
         cause: ArchiveCause,
         text: String,
     },
-    /// エージェントが内蔵ブラウザの操作を頼んだので、選んでいるエージェントならブラウザのタブを出す。
-    BrowserAsked { agent: String },
-    /// エージェントの MCP の接続が終わった。`wait` の番号で待っていた入力欄の文があれば、送り直す。
-    McpConnected { agent: String, wait: Option<u64> },
     /// 最後のチャンネルをアーカイブしたので、最初の案内を出す。
     ChannelsGone,
     /// チャンネル（ID）をアーカイブしたことを、「元に戻す」付きのトーストで知らせる。`position` は、一覧の中の元の位置。
@@ -246,13 +244,6 @@ pub(crate) enum Effect {
     StampReplaced(String),
     /// 最初のチャンネル（ID）ができたので開く。
     ChannelOpened(String),
-    /// 判定に使うモデルを決めたので、選びかけの接続を捨てる。
-    JudgeModelChosen,
-    /// スマホが作業フォルダ `folder` のファイルを変えたので、エディタとエクスプローラーに反映する。
-    FilesChanged {
-        folder: Option<PathBuf>,
-        change: crate::remote_contents::Change,
-    },
     /// スマホに出す図を描いて返事をする（描き終わるまでは、まだと返す。スマホが聞き直す）。
     PhoneDiagram {
         source: String,
@@ -260,10 +251,6 @@ pub(crate) enum Effect {
     },
     /// ユーザーの名前を変えたので、名前を決める案内を閉じる。
     UserRenamed,
-    /// 投稿（ID）のカードに答えたので、書きかけの回答を捨てる。
-    CardAnswered(String),
-    /// スマホが開いているチャンネル（ID）の、前の投稿を読み足せなかった。
-    WidenFailed { channel: String, reason: String },
     /// Mac で取り込んだ会話のエージェントを開く。
     AgentSelected(String),
     /// 既定のブラウザで URL を開く。

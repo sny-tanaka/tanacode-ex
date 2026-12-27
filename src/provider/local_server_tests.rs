@@ -166,10 +166,16 @@ fn alive(pid: i32) -> bool {
     unsafe { libc::kill(pid, 0) == 0 }
 }
 
-/// プロセスが無くなるまで待ちます。グループを止め終わった直後は、回収を待つだけのプロセスが少しの間残り、
-/// `alive` が真になることがあります。
-async fn exited(pid: i32) {
-    until(|| !alive(pid)).await;
+/// まだ動いているか。止め終わった直後は回収を待つだけのプロセスが残り、`alive` が真になることがあるので、
+/// それは止まったものとします（`ps` の状態の `Z` と、終了の途中の `E`）。
+fn running(pid: i32) -> bool {
+    let output = std::process::Command::new("/bin/ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let state = String::from_utf8_lossy(&output.stdout);
+    let state = state.trim();
+    !state.is_empty() && !state.starts_with('Z') && !state.contains('E')
 }
 
 /// 会話に出た、サーバーの行の鍵。
@@ -283,7 +289,7 @@ async fn 同時に来た依頼でも起動は_1_つで_使い終わったら止�
     assert!(alive(pid));
     drop(third);
     fake.stopped().await;
-    exited(pid).await;
+    assert!(!running(pid));
     assert!(!servers().contains_key(&fake.address()));
     // 次の依頼でまた起動する。
     let again = fake.serve(None, &tx).await.unwrap();
@@ -294,7 +300,7 @@ async fn 同時に来た依頼でも起動は_1_つで_使い終わったら止�
     assert!(!entry_has_timer);
     fake.set(&[]);
     fake.stopped().await;
-    exited(fake.starts()[1]).await;
+    assert!(!running(fake.starts()[1]));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -369,7 +375,7 @@ async fn 待つのをやめたら起動もやめ_ほかに待つ人がいれば�
         assert!(watch_running(&fake.address()).is_some_and(|(_, stopping)| !stopping));
     }
     fake.stopped().await;
-    exited(fake.starts()[0]).await;
+    assert!(!running(fake.starts()[0]));
     assert_eq!(
         rows(&rx),
         [
@@ -404,7 +410,7 @@ async fn 待つ間に接続の設定が変わったら待つのをやめ_使っ�
     assert!(watch_running(&fake.address()).is_some_and(|(_, stopping)| !stopping));
     drop(lease);
     fake.stopped().await;
-    exited(*fake.starts().last().unwrap()).await;
+    assert!(!running(*fake.starts().last().unwrap()));
 }
 
 /// 作業中の依頼は、始めたときの接続の写し（ここでは「止めない」）を持ったまま、モデルに頼むたびに札を取り直す。
@@ -484,7 +490,7 @@ async fn 上限まで受け付けが始まらなければ_止めて失敗にす�
     assert_eq!(rows(&rx), ["server_starting", "server_failed"]);
     assert!(watch_running(&fake.address()).is_none());
     for pid in fake.starts() {
-        exited(pid).await;
+        assert!(!running(pid));
     }
 }
 
@@ -517,7 +523,7 @@ async fn 止めている最中に来た依頼は_止まるのを待ってから�
     );
     let next = next.unwrap().unwrap();
     assert!(next.ours.is_some());
-    exited(old).await;
+    assert!(!running(old));
     assert_eq!(fake.starts().len(), 2);
     drop(next);
     fake.stopped().await;
@@ -572,7 +578,7 @@ async fn 頭のプロセスは_次の起動で照らせる形で残る() {
     fake.set(&[]);
     drop(lease);
     fake.stopped().await;
-    exited(pid).await;
+    assert!(!running(pid));
     assert!(!crate::tools::watched(head));
 }
 

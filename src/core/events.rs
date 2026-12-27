@@ -41,11 +41,13 @@ impl Core {
     /// 会話に反映すると、履歴の二重やツールの結果の取りこぼしになる）。会話の中身が不要な頼み（答えの口を持つ物）は、読めなくても
     /// 先に答えます。`retry_now` なら、読み直しの時刻を待たずに会話を読みます（閉じる前の `save_all`）。
     fn take_events(&mut self, index: usize, now: f64, retry_now: bool) -> Vec<UiEvent> {
-        let agent = &mut self.agents[index];
-        agent.unapplied.extend(agent.rx.try_iter());
-        if agent.unapplied.is_empty() {
+        // 毎回全員を見るので、届いた物があるときだけ書き換える（書き換えると、公開する分を比べ直す）。
+        let agent = &self.agents[index];
+        let arrived: Vec<UiEvent> = agent.rx.try_iter().collect();
+        if arrived.is_empty() && agent.unapplied.is_empty() {
             return Vec::new();
         }
+        self.agents[index].unapplied.extend(arrived);
         let ready = self.read_for_work(index, now, retry_now, Core::read_conversation);
         let agent = &mut self.agents[index];
         if ready {

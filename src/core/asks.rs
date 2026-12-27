@@ -79,13 +79,13 @@ impl Core {
     /// MCP サーバーが閉じて、待つ側がいなくなった入力の頼みを、黙って片付けます。
     /// 確認と質問のカードは、人が答えるまで残します（時間で取り下げない）。
     pub(crate) fn drop_closed_elicitations(&mut self) {
-        for agent in &mut self.agents {
-            if agent
-                .pending_elicitation
-                .as_ref()
+        let closed = |agent: &Agent| {
+            (agent.pending_elicitation.as_ref())
                 .is_some_and(|pending| pending.request.answer.is_closed())
-            {
-                agent.pending_elicitation = None;
+        };
+        for index in 0..self.agents.len() {
+            if closed(&self.agents[index]) {
+                self.agents[index].pending_elicitation = None;
             }
         }
     }

@@ -261,7 +261,8 @@ fn 下書きに画像だけ書けなければ_写しを残し_次に書けたと
         let elsewhere = tempfile::tempdir().unwrap();
         let (drafts, _) = draft_image_names(elsewhere.path(), &[png("x.png").into()]);
         let blocked = store.path().join(&drafts[0]);
-        std::os::unix::fs::symlink(elsewhere.path().join("none/x.png"), &blocked).unwrap();
+        let nowhere = elsewhere.path().join("none/x.png");
+        std::os::unix::fs::symlink(&nowhere, &blocked).unwrap();
         if by_effect {
             let files = ReturnedFiles::Stored {
                 names: vec![stored.clone()],
@@ -279,6 +280,18 @@ fn 下書きに画像だけ書けなければ_写しを残し_次に書けたと
         assert!(images(&app).is_empty());
         assert!(store.path().join(&stored).exists());
         assert_eq!(app.attachments[&key].len(), 1);
+        // 書けなかったことは、書けるようになるまで 1 回だけ知らせる。
+        let told = |app: &TanacodeApp| {
+            let text = app.public.l.t("draft_images_failed");
+            let toasts = app.toasts.texts();
+            toasts.iter().filter(|toast| toast.contains(&text)).count()
+        };
+        assert_eq!(told(&app), 1);
+        app.last_error.clear();
+        std::os::unix::fs::symlink(&nowhere, &blocked).unwrap();
+        app.save_drafts();
+        assert_eq!(app.last_error, "");
+        assert!(store.path().join(&stored).exists());
         // 書けなかった物は残していないので、次の保存で書ける。
         app.save_drafts();
         assert_eq!(images(&app), drafts);

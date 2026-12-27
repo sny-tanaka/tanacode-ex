@@ -1065,6 +1065,8 @@ pub(crate) struct TanacodeApp {
     draft_image_files: HashSet<String>,
     /// チャンネルとスレッドの欄に戻した画像の、保存先に残っている写し。下書きに保存できたら消す。
     returned_copies: Vec<attach::StoredCopies>,
+    /// 下書きの画像を書けなかったことを知らせてある。
+    draft_images_failed: bool,
     /// 名前を付けている最中のスレッド。
     naming_thread: Option<ThreadNaming>,
     /// スレッドの一覧の並び（変わったチャンネルの分だけを作り直す覚え）。
@@ -1694,6 +1696,7 @@ impl TanacodeApp {
             draft_seen: (0, None),
             draft_image_files,
             returned_copies: Vec::new(),
+            draft_images_failed: false,
             naming_thread: None,
             thread_list: Default::default(),
             thread_scroll: None,
@@ -4527,17 +4530,21 @@ impl TanacodeApp {
         let mut referenced: HashSet<String> = HashSet::new();
         let mut stored = Vec::new();
         let mut written = true;
+        let mut failed = None;
         for key in keys {
             let Some((kind, id)) = draft::storage_kind(&key) else {
                 continue;
             };
             let channel = self.draft_channel(&key).unwrap_or_default();
             let items = self.attachments.get(&key).map_or(&[][..], Vec::as_slice);
-            let (images, all) = match &dir {
+            let (images, error) = match &dir {
                 Some(dir) => draft_image_names(dir, items),
-                None => (Vec::new(), items.is_empty()),
+                None => {
+                    written &= items.is_empty();
+                    (Vec::new(), None)
+                }
             };
-            written &= all;
+            failed = failed.or(error);
             referenced.extend(images.iter().cloned());
             stored.push(crate::db::StoredDraft {
                 kind: kind.to_owned(),
@@ -4551,6 +4558,12 @@ impl TanacodeApp {
             });
         }
         self.draft_seen = (self.draft_signature(), None);
+        // 書けない間は保存のたびに知らせず、書けるようになるまで 1 回だけ知らせる。
+        written &= failed.is_none();
+        let told = std::mem::replace(&mut self.draft_images_failed, failed.is_some());
+        if let Some(error) = failed.filter(|_| !told) {
+            self.notify_failure("draft_images_failed", error);
+        }
         if let Some(db) = self.core.db.as_mut()
             && let Err(error) = db.save_drafts(&stored)
         {
@@ -21263,15 +21276,18 @@ fn read_kept(
 }
 
 /// 下書きの画像を投稿の画像の置き場に書き、その名前を返します。名前は中身の印から決めるので、同じ画像は
-/// 書き直しません（`draft-<印>.<拡張子>`）。書けなかった物は名前に入れず、画像をすべて書けたかを一緒に返します。
+/// 書き直しません（`draft-<印>.<拡張子>`）。書けなかった物は名前に入れず、書けなかった理由を一緒に返します。
 /// 写したファイルは、もう置き場にあるのでその名前を返します。写している途中の物も名前を入れ、終わる前にアプリを閉じたら、次に起動したときに知らせます。
-fn draft_image_names(dir: &Path, items: &[Attachment]) -> (Vec<String>, bool) {
+fn draft_image_names(dir: &Path, items: &[Attachment]) -> (Vec<String>, Option<std::io::Error>) {
     use std::hash::{Hash, Hasher};
-    if std::fs::create_dir_all(dir).is_err() {
-        return (Vec::new(), items.is_empty());
+    if items.is_empty() {
+        return (Vec::new(), None);
+    }
+    if let Err(error) = std::fs::create_dir_all(dir) {
+        return (Vec::new(), Some(error));
     }
     let mut names = Vec::new();
-    let mut all = true;
+    let mut failed = None;
     for item in items {
         let image = match item {
             Attachment::Image(image) => image,
@@ -21290,15 +21306,17 @@ fn draft_image_names(dir: &Path, items: &[Attachment]) -> (Vec<String>, bool) {
             crate::post_image::extension(image.media_type)
         );
         let path = dir.join(&name);
-        if path.exists() || std::fs::write(&path, &image.data).is_ok() {
-            names.push(name);
-        } else {
+        if !path.exists()
+            && let Err(error) = std::fs::write(&path, &image.data)
+        {
             // 途中まで書けた物を残すと、次の保存で、書けている物と見分けられない。
             let _ = std::fs::remove_file(&path);
-            all = false;
+            failed.get_or_insert(error);
+            continue;
         }
+        names.push(name);
     }
-    (names, all)
+    (names, failed)
 }
 
 /// 投稿の画像の置き場にある下書きの画像のうち、どの下書きも指さなくなった物を消します（起動したときの片付け。

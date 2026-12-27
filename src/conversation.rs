@@ -2828,11 +2828,6 @@ fn flow_key(state: RunState) -> &'static str {
     }
 }
 
-/// 会話のツールの行から見た、ワークフローの状態（正本は `workflow::RunState::of`）。
-pub(super) fn flow_state(view: &WorkflowView, row: &ToolRow) -> RunState {
-    RunState::of(&view.status, row.state == ToolState::Running)
-}
-
 /// 状態のアイコン（18）: 動いていれば右向きの矢印（動かさない。動きはカードの見出しのスピナーが示す）、終わったら CheckCircle `OK`、失敗は ErrorCircle `DANGER`、
 /// 止めた・まだなら空の丸 `TEXT_SECONDARY`。
 fn state_mark(ui: &mut Ui, state: AgentRun) {
@@ -3114,17 +3109,6 @@ pub(super) enum ChannelEvent<'a> {
     Finished { name: &'a str },
     /// 子エージェントを動かした。
     Delegated { name: &'a str },
-    /// 投稿せずに終えた。
-    Quiet { name: &'a str },
-    /// エラーで停止した。
-    Failed { name: &'a str },
-    /// 作業の途中で渡した返信が、届いたか分からない。
-    Unsure { name: &'a str },
-    /// 利用枠の上限で停止した。`resume` は自動で再開する時刻（表示する形）。
-    UsageLimit {
-        name: &'a str,
-        resume: Option<String>,
-    },
     /// チャンネルをアーカイブした。
     Archived,
 }
@@ -3162,35 +3146,9 @@ impl<'a> ChannelEvent<'a> {
                 Some(name),
             ),
             Self::Delegated { name } => (quiet(Icon::Flow), "event_delegated", Some(name)),
-            Self::Quiet { name } => (quiet(Icon::Chat), "ended_without_post", Some(name)),
-            Self::Failed { name } => (
-                EventMark::Icon(Icon::ErrorCircle, theme::DANGER),
-                "event_failed",
-                Some(name),
-            ),
-            Self::Unsure { name } => (
-                EventMark::Icon(Icon::Warning, theme::WARN),
-                "event_unsure",
-                Some(name),
-            ),
-            Self::UsageLimit { name, ref resume } => (
-                EventMark::Icon(Icon::Warning, theme::WARN),
-                if resume.is_some() {
-                    "event_usage_limit_resume"
-                } else {
-                    "event_usage_limit"
-                },
-                Some(name),
-            ),
             Self::Archived => (quiet(Icon::Archive), "event_channel_archived", None),
         };
-        let mut template = l.t(key);
-        if let Self::UsageLimit {
-            resume: Some(time), ..
-        } = self
-        {
-            template = template.replace("{time}", time);
-        }
+        let template = l.t(key);
         EventRow {
             mark,
             parts: match name {
@@ -3208,19 +3166,24 @@ impl<'a> ChannelEvent<'a> {
 /// 投稿の下に出す、作業の終わり方の行。失敗と利用枠の上限には、起きた時刻を付けます。
 pub(super) fn work_end_row<'a>(
     l: &L10n,
-    name: &'a str,
+    name: &str,
     end: crate::channel::WorkEnd,
     now: u64,
 ) -> EventRow<'a> {
     use crate::channel::WorkEnd;
-    match end {
-        WorkEnd::Quiet => ChannelEvent::Quiet { name }.row(l, None),
-        WorkEnd::Failed { at } => ChannelEvent::Failed { name }.row(l, Some(post_clock(at, now))),
-        WorkEnd::Unsure { at } => ChannelEvent::Unsure { name }.row(l, Some(post_clock(at, now))),
-        WorkEnd::UsageLimit { at, resume_at } => {
-            let resume = resume_at.map(|at| post_clock(at, now));
-            ChannelEvent::UsageLimit { name, resume }.row(l, Some(post_clock(at, now)))
-        }
+    let (icon, color) = match end {
+        WorkEnd::Quiet => (Icon::Chat, theme::TEXT_SECONDARY),
+        WorkEnd::Failed { .. } => (Icon::ErrorCircle, theme::DANGER),
+        WorkEnd::Unsure { .. } | WorkEnd::UsageLimit { .. } => (Icon::Warning, theme::WARN),
+    };
+    let (text, time) = work_end_words(l, end, now);
+    EventRow {
+        mark: EventMark::Icon(icon, color),
+        parts: EventRow::named(&text, name),
+        danger: false,
+        time,
+        indent: true,
+        fold: None,
     }
 }
 
@@ -3388,20 +3351,6 @@ pub(super) fn aside_mark(kind: AsideKind) -> (Icon, Color32) {
         AsideKind::Remote => (Icon::Phone, theme::TEXT_SECONDARY),
         AsideKind::Server => (Icon::Power, theme::TEXT_SECONDARY),
     }
-}
-
-/// 補足の行の見出し（「警告: …」「hooks: PreToolUse:Bash」など）。
-pub(super) fn aside_title(l: &L10n, aside: &Aside) -> String {
-    // 名前の無い出来事でも、見出しが「警告: 」で切れないようにする。tanacode-ex が出す行は、文言の鍵を今の言葉で引く
-    // （言語を変えても、その言語で出す）。
-    let name = if let Some(key) = aside.key {
-        l.t(key)
-    } else if aside.name.is_empty() {
-        l.t("aside_no_name")
-    } else {
-        aside.name.clone()
-    };
-    l.t(aside.kind.label_key()).replace("{name}", &name)
 }
 
 /// 畳める出来事の行。押されたら真を返します。中身は開いているときだけ `body` で描きます。
@@ -4193,7 +4142,7 @@ pub(super) fn post_row(
                                 top..=ui.cursor().top(),
                             );
                             if ui.is_rect_visible(body) {
-                                files.seen(ui.ctx());
+                                files.seen();
                             }
                             if offers {
                                 post_translate_row(ui, l, &post.text, translations);

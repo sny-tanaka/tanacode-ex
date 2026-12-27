@@ -157,7 +157,7 @@ impl TanacodeApp {
         let icons: Vec<Value> = (0..avatar::TEMPLATES)
             .map(|index| {
                 let icon = Avatar::Template(index);
-                json!({ "id": icon.id(), "face": avatar::data_url(&icon, index, None) })
+                json!({ "id": icon.id(), "face": crate::face_image::avatar_url(&icon, index, None) })
             })
             .collect();
         let stamps: Vec<Value> = (self.core.settings.stamps.iter())

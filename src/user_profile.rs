@@ -205,7 +205,7 @@ impl TanacodeApp {
         notes: ProfileNotes<'_>,
     ) -> ProfileInput {
         let mut input = ProfileInput::default();
-        let (current, _) = self.avatar_of(member);
+        let (current, _) = self.core.avatar_of(member);
         widgets::form_label(ui, &self.core.l.t("profile_icon"), None);
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(tokens::AV_64), Sense::hover());

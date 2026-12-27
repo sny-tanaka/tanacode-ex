@@ -118,7 +118,7 @@ impl TanacodeApp {
         json!({
             "state": "done",
             "icon": icon.id(),
-            "face": avatar::data_url(&icon, 0, self.core.avatars_dir.as_deref()),
+            "face": crate::face_image::avatar_url(&icon, 0, self.core.avatars_dir.as_deref()),
         })
     }
 
@@ -131,7 +131,7 @@ impl TanacodeApp {
         for template in templates {
             let (avatar, fallback) = template_avatar(template);
             faces.entry(avatar.id()).or_insert_with(|| {
-                json!(avatar::data_url(
+                json!(crate::face_image::avatar_url(
                     &avatar,
                     fallback,
                     self.core.avatars_dir.as_deref()

@@ -1041,6 +1041,21 @@ pub(crate) fn line_for_agent(dir: &Path, name: &str) -> String {
     line.to_string()
 }
 
+/// ファイルの大きさ（画像の帯）。1024 で区切り、KB 以上は小数 1 桁、1 KB 未満は B で。
+pub(crate) fn file_size_text(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    let value = bytes as f64;
+    if value >= KB.powi(3) {
+        format!("{:.1} GB", value / KB.powi(3))
+    } else if value >= KB.powi(2) {
+        format!("{:.1} MB", value / KB.powi(2))
+    } else if value >= KB {
+        format!("{:.1} KB", value / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

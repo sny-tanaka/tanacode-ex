@@ -1,7 +1,14 @@
 //! 設定、接続、エージェント定義、人のステータス。
 
 use super::{Core, Failure};
-use crate::{settings::ConnectionProfile, status::UserStatus, store::StoredTemplate};
+use crate::{
+    avatar_id::Avatar,
+    channel::Member,
+    settings::ConnectionProfile,
+    stamp::{self, Stamp},
+    status::UserStatus,
+    store::StoredTemplate,
+};
 
 impl Core {
     /// 設定を書きます。
@@ -101,5 +108,41 @@ impl Core {
         for name in self.removing_stamps.clone() {
             self.commit_removed_stamp(&name);
         }
+    }
+
+    /// 同梱と自作を合わせたスタンプ。
+    /// 選べるスタンプ（同梱と自作）。消すのを待っている自作のスタンプは隠します。
+    pub(crate) fn stamps(&self) -> Vec<Stamp> {
+        stamp::all(&self.settings.stamps)
+            .into_iter()
+            .filter(|stamp| !self.stamp_removing(&stamp.name))
+            .collect()
+    }
+
+    /// メンバーのアイコンと、画像が読めないときに代わりに使うテンプレート。
+    pub(crate) fn avatar_of(&self, member: &Member) -> (Avatar, usize) {
+        let (chosen, key) = match member {
+            Member::User => (
+                self.settings.user_icon.as_deref().and_then(Avatar::from_id),
+                "user",
+            ),
+            // 画面に読み込んでいないアーカイブしたエージェントと、消したエージェント（名簿）の顔も出す。
+            Member::Agent(key) => (
+                match self.agent_index(key) {
+                    Some(index) => self.agents[index].icon.clone(),
+                    None => self
+                        .archived_agents
+                        .get(key)
+                        .and_then(|agent| agent.icon.as_deref())
+                        .and_then(Avatar::from_id),
+                },
+                key.as_str(),
+            ),
+        };
+        let fallback = match Avatar::default_for(key) {
+            Avatar::Template(index) => index,
+            Avatar::Image(_) => 0,
+        };
+        (chosen.unwrap_or(Avatar::Template(fallback)), fallback)
     }
 }

@@ -548,3 +548,73 @@ pub(crate) fn closed_quote(
         .into_iter()
         .collect()
 }
+
+/// 補足の行の見出し（「警告: …」「hooks: PreToolUse:Bash」など）。
+pub(crate) fn aside_title(l: &L10n, aside: &crate::aside::Aside) -> String {
+    // 名前の無い出来事でも、見出しが「警告: 」で切れないようにする。tanacode-ex が出す行は、文言の鍵を今の言葉で引く
+    // （言語を変えても、その言語で出す）。
+    let name = if let Some(key) = aside.key {
+        l.t(key)
+    } else if aside.name.is_empty() {
+        l.t("aside_no_name")
+    } else {
+        aside.name.clone()
+    };
+    l.t(aside.kind.label_key()).replace("{name}", &name)
+}
+
+/// スマホの画面に出す、届いたファイルの 1 行の知らせ（見出し・ファイルの名前・断ったわけ）。区切りはどれも文言
+/// （`sent_files_notice`・`sent_files_separator`・`sent_files_notice_refused`）から取り、言葉ごとの書き方に合わせます。
+pub(crate) fn sent_files_notice(l: &L10n, name: &str, sent: &crate::store::SentFiles) -> String {
+    let names = sent
+        .paths
+        .iter()
+        .map(|path| {
+            path.file_name().map_or_else(
+                || path.display().to_string(),
+                |name| name.to_string_lossy().into_owned(),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(&l.t("sent_files_separator"));
+    let text = l
+        .t("sent_files_notice")
+        .replace("{title}", &l.t("sent_files_title").replace("{name}", name))
+        .replace("{files}", &names);
+    match sent.refusal {
+        Some(refusal) => l
+            .t("sent_files_notice_refused")
+            .replace("{text}", &text)
+            .replace("{reason}", &l.t(refusal.reason_key())),
+        None => text,
+    }
+}
+
+/// 「最新へ戻る」で数える、会話の項目の件数。自分の頼み（`ChatItem::User`）は「新しい」に入れない。
+/// 考えか補足の行か（遠隔の画面では、会話の行として数えない）。
+pub(crate) fn is_aside_like(item: &ChatItem) -> bool {
+    matches!(item, ChatItem::Thinking(_) | ChatItem::Aside(_))
+}
+
+/// 投稿の下に出す、作業の終わり方の文（`{name}` を名前に替える前の形）と、起きた時刻。
+pub(crate) fn work_end_words(
+    l: &L10n,
+    end: crate::channel::WorkEnd,
+    now: u64,
+) -> (String, Option<String>) {
+    use crate::channel::WorkEnd;
+    match end {
+        WorkEnd::Quiet => (l.t("ended_without_post"), None),
+        WorkEnd::Failed { at } => (l.t("event_failed"), Some(post_clock(at, now))),
+        WorkEnd::Unsure { at } => (l.t("event_unsure"), Some(post_clock(at, now))),
+        WorkEnd::UsageLimit { at, resume_at } => {
+            let text = match resume_at {
+                Some(resume) => l
+                    .t("event_usage_limit_resume")
+                    .replace("{time}", &post_clock(resume, now)),
+                None => l.t("event_usage_limit"),
+            };
+            (text, Some(post_clock(at, now)))
+        }
+    }
+}

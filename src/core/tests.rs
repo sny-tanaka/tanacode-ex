@@ -1558,3 +1558,46 @@ fn 作業中の確認が消えても_更新の待ち合わせから閉じに行�
     leave(&mut core);
     assert_eq!(RELAUNCHED.get(), 1);
 }
+
+#[test]
+fn スマホへの公開は_画面が無くても進み_間を空け_つながっていなければ出さない() {
+    use crate::remote_app::{PhonePlace, Snapshot};
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, channel) = core_with_agent(dir.path());
+    let link = core.remote_app.link();
+    let published = |core: &Core| (**core.remote_app.link().snapshot.borrow()).clone();
+    core.publish_to_phone(0.0, 0);
+    assert_eq!(published(&core), Snapshot::default());
+    // つながったら、開いているチャンネルと一覧を出す。
+    link.clients.fetch_add(1, Ordering::Relaxed);
+    let place = PhonePlace::Channel(channel).key();
+    link.viewing
+        .update(1, |seen| seen.agent = Some(place.clone()));
+    core.publish_to_phone(10.0, 0);
+    let first = published(&core);
+    assert!(first.conversations.contains_key(&place) && !first.list.is_empty());
+    core.take_wait();
+    // 間が短ければ作り直さず、残りの時間の後に進める。
+    let post = new_post("新しい投稿", None);
+    core.publish_with_images(0, Member::User, post, &Shown::default());
+    let soon = 10.0 + REMOTE_PUBLISH_GAP / 2.0;
+    core.publish_to_phone(soon, 0);
+    assert_eq!(published(&core), first);
+    let wait = core.take_wait().unwrap().as_secs_f64();
+    assert!(wait <= REMOTE_PUBLISH_GAP / 2.0 + 0.001, "{wait}");
+    core.publish_to_phone(10.0 + REMOTE_PUBLISH_GAP, 0);
+    assert!(
+        published(&core).conversations[&place]
+            .full()
+            .contains("新しい投稿")
+    );
+    // 切れたら、先に作った一覧を外し、その後は出さない。
+    link.clients.store(0, Ordering::Relaxed);
+    core.publish_to_phone(20.0, 0);
+    let left = published(&core);
+    assert!(left.list_depths.is_empty());
+    core.channels[0].name = "変えた名前".to_owned();
+    core.publish_to_phone(30.0, 0);
+    assert_eq!(published(&core), left);
+}

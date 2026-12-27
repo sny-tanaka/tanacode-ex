@@ -39,7 +39,7 @@ impl TanacodeApp {
     }
 
     fn with_channel(&mut self, id: &str, act: impl FnOnce(&mut Self, usize) -> Value) -> Value {
-        match self.phone_channel(id) {
+        match self.core.phone_channel(id) {
             Some(index) => act(self, index),
             None => json!({ "state": "gone" }),
         }

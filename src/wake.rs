@@ -20,6 +20,13 @@ type Wake = Arc<dyn Fn() + Send + Sync>;
 #[derive(Clone)]
 pub(crate) struct Repaint(Arc<dyn Fn(Option<std::time::Duration>) + Send + Sync>);
 
+impl Default for Repaint {
+    /// 何もしない（画面が無いとき）。
+    fn default() -> Self {
+        Self::new(|_| {})
+    }
+}
+
 impl Repaint {
     pub(crate) fn new(
         repaint: impl Fn(Option<std::time::Duration>) + Send + Sync + 'static,

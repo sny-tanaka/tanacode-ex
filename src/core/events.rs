@@ -326,8 +326,7 @@ impl Core {
                 return false;
             }
             UiEvent::UnservedFile { path } => {
-                let agent = self.agents[index].key.clone();
-                self.effects.push(Effect::UnservedFile { agent, path });
+                self.consider_lsp_recommendation(index, &path);
                 return false;
             }
             UiEvent::ProviderConversation { kind, id } => {

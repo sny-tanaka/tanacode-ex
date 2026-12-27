@@ -132,7 +132,7 @@ impl TanacodeApp {
             "todos": kept(self.phone_talk.todos.get(&agent.key).map(|(_, rows)| rows)),
             "tasks": kept(self.phone_talk.tasks.get(&agent.key)),
             "context": (tokens * 100).checked_div(window).unwrap_or(0).min(999),
-            "translates": self.translations.borrow().available(),
+            "translates": self.core.translations.borrow().available(),
         })
     }
 
@@ -399,14 +399,13 @@ impl TanacodeApp {
         let Some(text) = text else {
             return gone;
         };
-        let ctx = self.ctx.clone();
-        let translations = self.translations.get_mut();
+        let translations = self.core.translations.get_mut();
         if !translations.available() {
             return refused(self.core.l.t("auto_translate_unavailable"));
         }
         match translations.state(&text) {
-            None => translations.toggle(&text, &ctx),
-            Some(State::Failed(_)) if retry => translations.retry(&text, &ctx),
+            None => translations.toggle(&text),
+            Some(State::Failed(_)) if retry => translations.retry(&text),
             _ => {}
         }
         match translations.state(&text) {

@@ -91,7 +91,7 @@ pub(crate) struct Listing {
     pub installed: Vec<Installed>,
 }
 
-/// CLI を動かせなかった・答えが読めなかったわけ（画面がロケールの文にする。`plugin_panel::failure_text`）。
+/// CLI を動かせなかった・答えが読めなかったわけ（画面がロケールの文にする。`core::failure_text`）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Failure {
     /// 一覧の出力に JSON が無い・読めない・形が違う（JSON の読み手の言うわけ。無ければ `None`）。

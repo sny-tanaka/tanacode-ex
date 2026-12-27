@@ -1887,7 +1887,7 @@ fn screenshots_direct_quote() {
     shoot_acting(
         "14g-direct-quote-translate",
         |app, _| {
-            app.translations =
+            app.core.translations =
                 std::cell::RefCell::new(crate::translate::Translations::with_runner(Some(
                     std::sync::Arc::new(|texts: &[String]| crate::translate::Outcome::Done {
                         texts: texts.to_vec(),
@@ -2751,7 +2751,7 @@ fn screenshots() {
             ..Default::default()
         };
         dialog.connection = connection;
-        app.importing = Some(dialog);
+        app.core.imports.mac = Some(dialog);
     });
     // 取り込んだあとの会話。Claude Code の会話ログ（一時フォルダ）を読んで写した形で、依頼・考えの行・応答・ツールの行・
     // 画像を取り込めない知らせ・コマンドの補足の行が並ぶ。次の依頼で、同じ会話を --resume で続ける。
@@ -2804,8 +2804,10 @@ fn screenshots() {
         };
         let connection = app.core.settings.connections[0].id.clone();
         let channel = app.core.channels[0].id.clone();
-        app.create_imported_agent(&connection, &channel, &found, imported, true)
-            .unwrap();
+        app.on_core(|core| {
+            core.create_imported_agent(&connection, &channel, &found, imported, true)
+        })
+        .unwrap();
         // 取り込みの知らせのトーストは、会話を隠さないよう消しておく。
         app.toasts = Toasts::default();
         side(app, WorkbenchTab::Explorer);
@@ -3040,9 +3042,9 @@ fn screenshots_plugins() {
         "05x-plugins",
         |app, _| {
             // 作業フォルダの組（エージェントごとの worktree）を、読み終えた形で入れる（起動の読み直しは走らない）。
-            let set = app.plugin_folder_set();
+            let set = app.core.plugin_folder_set();
             for (position, (workspace, (agents, added))) in set.into_iter().enumerate() {
-                let mut folder = plugin_panel::FolderCheck::default();
+                let mut folder = crate::core::FolderCheck::default();
                 folder.agents = agents;
                 folder.added = added;
                 let user = serde_json::json!({"id": "rust-analyzer-lsp@claude-plugins-official",
@@ -3063,7 +3065,7 @@ fn screenshots_plugins() {
                         "unknown key \"startupTimout\"",
                     )];
                 }
-                app.plugin_panel.folders.insert(workspace, folder);
+                app.core.plugins.folders.insert(workspace, folder);
             }
             // アプリの設定の「プラグイン」（プラグインはエージェントごとの物ではない）。
             app.settings_page = Some(SettingsPage::Plugins);
@@ -3086,7 +3088,7 @@ fn screenshots_plugins() {
             text: "src/parser.py に空の行を飛ばす処理を足しました。".to_owned(),
         });
         agent.lsp_shown = true;
-        app.agent_view_mut(coder).lsp_recommendation.offer = Some((
+        app.core.agents[coder].lsp_recommendation.offer = Some((
             crate::plugin_cli::LspOffer {
                 id: "pyright-lsp@claude-plugins-official".to_owned(),
                 marketplace: "claude-plugins-official".to_owned(),
@@ -3104,10 +3106,10 @@ fn screenshots_plugins() {
     shoot_with("05y-plugin-command", |app, _| {
         let coder = index_of(app, "coder");
         app.select_agent(coder);
-        let target = app.plugin_target(coder).unwrap();
-        app.agent_view_mut(coder)
+        let target = app.core.plugin_target(coder).unwrap();
+        app.core.agents[coder]
             .plugin_commands
-            .push(plugin_panel::PendingCommand {
+            .push(crate::core::PendingCommand {
                 target,
                 action: crate::plugin_cli::Action {
                     plugin: "acme-tools@acme".to_owned(),

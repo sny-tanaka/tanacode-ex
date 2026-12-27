@@ -42,6 +42,7 @@ impl TanacodeApp {
     pub(super) fn phone_code_head(&self, index: usize) -> Value {
         let key = &self.core.agents[index].key;
         let comments: Vec<Value> = self
+            .core
             .review_comments
             .get(key)
             .into_iter()
@@ -90,7 +91,8 @@ impl TanacodeApp {
                 let path = Path::new(path)
                     .strip_prefix(&root)
                     .map_or_else(|_| path.clone(), |inside| inside.display().to_string());
-                self.review_comments
+                self.core
+                    .review_comments
                     .entry(key)
                     .or_default()
                     .push(ReviewComment {
@@ -104,7 +106,7 @@ impl TanacodeApp {
             }
             CodeDeed::Uncomment { row, place, text } => {
                 // 並びは Mac でも変わるので、見えていた物と同じかを確かめてから消す。
-                let list = self.review_comments.entry(key).or_default();
+                let list = self.core.review_comments.entry(key).or_default();
                 let same =
                     |comment: &ReviewComment| comment.place() == *place && comment.text == *text;
                 if !list.get(*row).is_some_and(same) {

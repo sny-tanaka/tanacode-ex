@@ -1,0 +1,459 @@
+{
+  "me_open": {
+    "default": "user",
+    "icon": "template:9",
+    "icons": [
+      {
+        "face": "<png 82b67c6b>",
+        "id": "template:0"
+      },
+      {
+        "face": "<png 93dc2c72>",
+        "id": "template:1"
+      },
+      {
+        "face": "<png 41e8c585>",
+        "id": "template:2"
+      },
+      {
+        "face": "<png 90ba07bc>",
+        "id": "template:3"
+      },
+      {
+        "face": "<png b27e87c8>",
+        "id": "template:4"
+      },
+      {
+        "face": "<png c08f1a79>",
+        "id": "template:5"
+      },
+      {
+        "face": "<png 79c332f2>",
+        "id": "template:6"
+      },
+      {
+        "face": "<png 357ec664>",
+        "id": "template:7"
+      },
+      {
+        "face": "<png 08d9f669>",
+        "id": "template:8"
+      },
+      {
+        "face": "<png 9edb1be5>",
+        "id": "template:9"
+      }
+    ],
+    "name": "user",
+    "stamps": [],
+    "state": "ready",
+    "status": "active",
+    "statuses": [
+      {
+        "hint": "通常の状態です。エージェントは判断に迷うと質問し、通知も表示します",
+        "id": "active",
+        "name": "アクティブ"
+      },
+      {
+        "hint": "エージェントは小さなことは確認せずに決めてメモに記録し、必要なときだけ質問します。通知は表示せず、一覧に印だけを付けます",
+        "id": "busy",
+        "name": "取り込み中"
+      },
+      {
+        "hint": "確認せずに判断して記録し、取り消せない操作や外部に影響する操作は「あなたへの依頼」に残すようエージェントに指示します。必ず停止するとは限りません。Mac の通知は表示しません",
+        "id": "away",
+        "name": "離席"
+      }
+    ],
+    "until": null
+  },
+  "settings_open": {
+    "sections": [
+      {
+        "id": "model",
+        "rows": [
+          {
+            "connection": "compatible",
+            "connections": [
+              {
+                "efforts": [
+                  {
+                    "id": null,
+                    "label": "モデルの既定"
+                  },
+                  {
+                    "id": "none",
+                    "label": "none（推論しない）"
+                  },
+                  {
+                    "id": "minimal",
+                    "label": "minimal（最小）"
+                  },
+                  {
+                    "id": "low",
+                    "label": "low（低）"
+                  },
+                  {
+                    "id": "medium",
+                    "label": "medium（中）"
+                  },
+                  {
+                    "id": "high",
+                    "label": "high（高）"
+                  },
+                  {
+                    "id": "xhigh",
+                    "label": "xhigh（さらに高）"
+                  },
+                  {
+                    "id": "max",
+                    "label": "max（最大）"
+                  }
+                ],
+                "id": "compatible",
+                "label": "example"
+              }
+            ],
+            "effort": null,
+            "judge": false,
+            "model": "example-model",
+            "type": "model"
+          },
+          {
+            "text": "新しいエージェントと、接続を選択していないエージェントで使います。エージェントごとの接続・モデル・エフォートは「エージェントを編集」で選択できます。",
+            "type": "note"
+          }
+        ],
+        "title": "既定の接続・モデル・エフォート"
+      },
+      {
+        "id": "language",
+        "rows": [
+          {
+            "id": "language",
+            "label": "言語",
+            "options": [
+              {
+                "id": "system",
+                "label": "システム設定に合わせる"
+              },
+              {
+                "id": "ja",
+                "label": "日本語"
+              },
+              {
+                "id": "en",
+                "label": "English"
+              }
+            ],
+            "type": "choice",
+            "value": "system"
+          }
+        ],
+        "title": "言語"
+      },
+      {
+        "id": "notifications",
+        "rows": [
+          {
+            "disabled": false,
+            "id": "notifications",
+            "label": "Mac とスマホに通知（チャンネルでのあなたへのメンション・リマインダー）",
+            "note": "",
+            "on": true,
+            "type": "switch"
+          }
+        ],
+        "title": "通知"
+      },
+      {
+        "id": "usage",
+        "rows": [
+          {
+            "disabled": false,
+            "id": "usage_resume",
+            "label": "上限に達して停止した場合、利用枠の回復後に自動で再開する",
+            "note": "利用枠が回復する時刻の少し後に作業の続きを依頼する予約を入れます。時刻が分からない場合は 30 分後に再開を試みます。",
+            "on": true,
+            "type": "switch"
+          }
+        ],
+        "title": "利用枠"
+      },
+      {
+        "id": "translate",
+        "rows": [
+          {
+            "disabled": true,
+            "id": "auto_translate",
+            "label": "画面の言語と異なる返信と投稿を自動で翻訳",
+            "note": "画面の言語が日本語で、macOS 15 以降の翻訳機能が使える場合に選択できます。",
+            "on": false,
+            "type": "switch"
+          }
+        ],
+        "title": "翻訳"
+      },
+      {
+        "id": "compact",
+        "rows": [
+          {
+            "id": "auto_compact",
+            "label": "自動の最適化圧縮",
+            "options": [
+              {
+                "id": "0",
+                "label": "オフ"
+              },
+              {
+                "id": "40",
+                "label": "40%"
+              },
+              {
+                "id": "60",
+                "label": "60%"
+              },
+              {
+                "id": "80",
+                "label": "80%"
+              }
+            ],
+            "type": "choice",
+            "value": "80"
+          },
+          {
+            "hint": "200000",
+            "id": "context_window",
+            "label": "コンテキストサイズの上限（トークン）",
+            "type": "number",
+            "value": null
+          },
+          {
+            "text": "コンテキストがこの割合を超えると、ターンの終わりにエージェントが作業の続きをメモに書き出し、会話を消去してメモから再開します（要約は作成しません）。1 つのターンが長い場合はさらに 10 ポイント上（最大 90%）に達した時点で、実行中のツールが終わったところで停止します。使用量は Claude Code と Codex では CLI の計測値、それ以外では文字数からの見積もりです。コンテキストサイズは、モデルごとに接続先から取得します（Claude Code と Codex は CLI が使用しているサイズ、OpenAI は公式の値）。ここに値を入力するとそれを上限とします。サイズを取得できない接続先では、ここの値か接続先ごとの既定値を使います。エージェントの設定でサイズを指定している場合はその値を優先します。",
+            "type": "note"
+          },
+          {
+            "id": "live_idle",
+            "label": "自動でオフラインにするまでの時間",
+            "options": [
+              {
+                "id": "5",
+                "label": "5 分"
+              },
+              {
+                "id": "15",
+                "label": "15 分"
+              },
+              {
+                "id": "30",
+                "label": "30 分"
+              },
+              {
+                "id": "60",
+                "label": "60 分"
+              },
+              {
+                "id": "120",
+                "label": "120 分"
+              },
+              {
+                "id": "0",
+                "label": "自動でオフラインにしない"
+              }
+            ],
+            "type": "choice",
+            "value": "30"
+          },
+          {
+            "text": "Claude Code と Codex のエージェントは、この時間使われないと CLI を終了します。",
+            "type": "note"
+          }
+        ],
+        "title": "自動の最適化圧縮"
+      },
+      {
+        "id": "archive",
+        "rows": [
+          {
+            "id": "archive_retention",
+            "label": "古いアーカイブの自動削除",
+            "options": [
+              {
+                "id": "7",
+                "label": "7 日間動きがない場合"
+              },
+              {
+                "id": "30",
+                "label": "30 日間動きがない場合"
+              },
+              {
+                "id": "90",
+                "label": "90 日間動きがない場合"
+              },
+              {
+                "id": "never",
+                "label": "自動削除しない"
+              }
+            ],
+            "type": "choice",
+            "value": "never"
+          },
+          {
+            "text": "最後の動きから選択した日数が過ぎると、会話とメモを含めて削除します。チャンネルマスターと、作業中・確認待ち・予約のあるものは削除しません。",
+            "type": "note"
+          }
+        ],
+        "title": "古いアーカイブの自動削除"
+      },
+      {
+        "id": "judge",
+        "rows": [
+          {
+            "connection": null,
+            "connections": [
+              {
+                "id": null,
+                "label": "エージェントと同じ"
+              },
+              {
+                "id": "compatible",
+                "label": "example"
+              }
+            ],
+            "effort": null,
+            "judge": true,
+            "model": null,
+            "type": "model"
+          },
+          {
+            "text": "チャンネルに属さないエージェント（1 対 1・チャンネルマスター自身と、その子エージェント）の操作のうち、ルールで許可されなかったものを判定するモデルです。許可するか拒否するかだけを決め、会話やツールは渡しません。取り消せない操作は、あなたが依頼の文で指示したかどうかをこのモデルが確かめ、指示がなければあなたに確認します。チャンネルのメンバーの操作はチャンネルマスターが判定します。",
+            "type": "note"
+          }
+        ],
+        "title": "判定に使うモデル"
+      },
+      {
+        "id": "tool_groups",
+        "rows": [
+          {
+            "disabled": false,
+            "id": "tool_group:browser",
+            "label": "内蔵ブラウザ",
+            "note": "ページの表示・読み取り・クリック・入力・スクリーンショットの撮影",
+            "on": true,
+            "type": "switch"
+          },
+          {
+            "disabled": false,
+            "id": "tool_group:terminal",
+            "label": "ターミナル",
+            "note": "ユーザーのターミナルの読み取りと入力",
+            "on": true,
+            "type": "switch"
+          },
+          {
+            "disabled": false,
+            "id": "tool_group:walkthrough",
+            "label": "ウォークスルー",
+            "note": "エディタでコードを示しながらの説明・PR へのコメント",
+            "on": true,
+            "type": "switch"
+          },
+          {
+            "text": "オフにしたツールはエージェントに提供せず、使い方の説明も送信しません。次の依頼から適用されます。チャンネル・ほかのエージェント・メモのツールは常に提供します。この設定はアプリ全体に適用されます。",
+            "type": "note"
+          }
+        ],
+        "title": "エージェントが使えるツール"
+      },
+      {
+        "id": "always_allow",
+        "rows": [
+          {
+            "disabled": false,
+            "id": "always_allow:terminal",
+            "label": "ターミナルに入力（type_in_terminal）",
+            "note": "",
+            "on": false,
+            "type": "switch"
+          },
+          {
+            "disabled": false,
+            "id": "always_allow:browser",
+            "label": "内蔵ブラウザの確認（外部のサイトを開く・ページで JavaScript を実行する・ファイルを送信する・ページから移動する）",
+            "note": "",
+            "on": false,
+            "type": "switch"
+          },
+          {
+            "disabled": false,
+            "id": "always_allow:post_comment",
+            "label": "GitHub の PR にコメント（post_walkthrough）",
+            "note": "",
+            "on": false,
+            "type": "switch"
+          },
+          {
+            "text": "既定では、取り消せない操作はあなたに確認し、ほかは AI が許可するか拒否するかを決めます。選択したツールは確認も判定も行わずに実行します。外部の MCP サーバーのツールは、エージェントごとの「MCP サーバー」でツールごとに設定できます。この設定はアプリ全体に適用されます。",
+            "type": "note"
+          }
+        ],
+        "title": "確認せずに許可するツール"
+      },
+      {
+        "id": "browser_hosts",
+        "rows": [
+          {
+            "text": "ここに登録したサイトのページは、エージェントが内蔵ブラウザで確認なしに開いて読み取り・操作できます。それ以外のサイトを開くときは AI が判定し、許可された場合はあなたに確認せずに開きます。1Password のアイテムを登録したサイト、同じタブであなたが開いたサイト、一度許可されたサイトは判定も行いません。内蔵ブラウザはログイン状態を共有するため、信頼できる開発用のサイトだけを追加してください。",
+            "type": "note"
+          },
+          {
+            "fixed": [
+              "localhost",
+              "*.localhost",
+              "127.0.0.1",
+              "[::1]",
+              "*.local"
+            ],
+            "hosts": [],
+            "type": "hosts"
+          }
+        ],
+        "title": "エージェントが内蔵ブラウザで確認なしに使えるサイト"
+      },
+      {
+        "id": "plugins",
+        "rows": [
+          {
+            "text": "プラグインのインストール・削除・切り替えは、ターミナルの Claude Code（/plugin）で行います。ここには読み込めなかったものだけを表示します。",
+            "type": "note"
+          },
+          {
+            "busy": false,
+            "type": "check_plugins"
+          },
+          {
+            "text": "すべての作業フォルダに共通（ユーザー・管理者・組み込み）",
+            "type": "place"
+          },
+          {
+            "text": "プラグインの状態を取得するには Claude Code CLI（claude）が必要です。インストールしてから再読み込みしてください。",
+            "type": "note"
+          },
+          {
+            "lines": [
+              {
+                "error": true,
+                "text": "見つかりません: sample"
+              }
+            ],
+            "text": "sample@example",
+            "type": "problem"
+          }
+        ],
+        "title": "プラグイン"
+      }
+    ],
+    "state": "ready"
+  }
+}

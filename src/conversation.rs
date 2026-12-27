@@ -1518,7 +1518,7 @@ pub(super) fn plugin_command_card(
     ui: &mut Ui,
     l: &L10n,
     agent: &str,
-    pending: &super::plugin_panel::PendingCommand,
+    pending: &crate::core::PendingCommand,
     enabled: bool,
 ) -> Option<bool> {
     let title = l.t("plugin_command_title");
@@ -1592,18 +1592,7 @@ pub(super) fn plugin_command_card(
     answer
 }
 
-/// 言語サーバーのおすすめのカードで押されたもの（Claude Code の「LSP plugin recommendation」の 4 つの選び肢）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RecommendAction {
-    /// 個人（user）に入れる。
-    Install,
-    /// 今は入れない（次のセッションでまた勧める）。
-    NotNow,
-    /// このプラグインは勧めない。
-    Never,
-    /// 全部の言語で勧めない。
-    DisableAll,
-}
+use crate::core::RecommendAction;
 
 /// 言語サーバーのおすすめのカード。だれも待っていないので情報のカードにします。下の操作は右に寄せて …（今後表示しない・
 /// すべて表示しない）・後で（控えめ）・インストール（主）。インストールの途中は、操作を出しません。
@@ -3700,12 +3689,11 @@ pub(super) fn apply_translate_click(
     translations: &mut crate::translate::Translations,
     text: &str,
     click: TranslateClick,
-    ctx: &egui::Context,
 ) {
     match click {
-        TranslateClick::Toggle => translations.toggle(text, ctx),
+        TranslateClick::Toggle => translations.toggle(text),
         TranslateClick::Original => translations.toggle_original(text),
-        TranslateClick::Retry => translations.retry(text, ctx),
+        TranslateClick::Retry => translations.retry(text),
     }
 }
 
@@ -3859,7 +3847,7 @@ pub(super) fn translatable_body(
     let mut translations = translations.borrow_mut();
     if translations.auto() {
         if visible {
-            translations.request(body, ui.ctx());
+            translations.request(body);
         }
     } else if let Some(state) = translations.state(body) {
         ui.add_space(tokens::SP_8 - tokens::SP_4);
@@ -4780,7 +4768,7 @@ fn post_translate_row(
         .inner
     };
     if let Some(click) = click {
-        apply_translate_click(&mut translations.borrow_mut(), body, click, ui.ctx());
+        apply_translate_click(&mut translations.borrow_mut(), body, click);
     }
 }
 

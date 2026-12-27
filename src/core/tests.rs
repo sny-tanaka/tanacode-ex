@@ -728,6 +728,11 @@ fn 投稿を消したら_ツールに返事をして_画面の後始末を頼む
     let me = Member::Agent(core.agents[0].key.clone());
     let (id, _) = core.publish_with_images(0, me, new_post("古い報告", None), &Shown::default());
     core.take_effects();
+    // 開いている訳も忘れる。
+    let translations = core.translations.get_mut();
+    translations.preload([("古い報告".to_owned(), "訳".to_owned())]);
+    translations.toggle("古い報告");
+    assert!(translations.state("古い報告").is_some());
     let (answer, mut reply) = tokio::sync::oneshot::channel();
     let request = crate::runtime::ChangeRequest {
         channel: "general".to_owned(),
@@ -738,13 +743,8 @@ fn 投稿を消したら_ツールに返事をして_画面の後始末を頼む
     let event = crate::runtime::UiEvent::Change(request);
     core.agents[0].tx.send(event).unwrap();
     core.apply_agent_events(0, &mut Shown::default(), false);
-    assert_eq!(
-        core.take_effects(),
-        [
-            Effect::PostDeleted(id),
-            Effect::TranslationForgotten("古い報告".to_owned()),
-        ]
-    );
+    assert_eq!(core.take_effects(), [Effect::PostDeleted(id)]);
+    assert!(core.translations.borrow().state("古い報告").is_none());
     assert!(!reply.try_recv().unwrap().is_error);
 }
 
@@ -791,19 +791,54 @@ fn アーカイブすると_cli_と_mcp_と_monitor_は止まり_裏のコマン
     assert!(!core.archive_agent(0, &mut Shown::default()));
     assert!(core.agents[index].live.is_open() && running(&core, &monitor));
     core.take_effects();
+    let dropped = asks_plugin_command(&mut core, index);
 
     assert!(core.archive_agent(index, &mut Shown::default()));
     assert!(!core.agents[index].live.is_open());
     assert_eq!(core.agents[index].mcp.running_count(), 0);
     crate::test_wait::until("monitor の終了", || !running(&core, &monitor));
     assert!(running(&core, &command));
-    assert_eq!(
-        core.take_effects(),
-        [Effect::PluginCommandsDropped(key.clone())]
-    );
+    // プラグインのコマンドの確認は、捨てて知らせる。
+    assert!(core.agents[index].plugin_commands.is_empty());
+    assert_eq!(core.take_effects(), [dropped]);
     // 開き直しても閉じたままで、チャンネルからは抜けている。
     assert!(!stored(dir.path()).members.contains(&key));
     core.background.stop_agent(&key);
+}
+
+/// エージェントに、プラグインのコマンドの確認を付ける。捨てたときの知らせを返す。
+fn asks_plugin_command(core: &mut Core, index: usize) -> Effect {
+    let target = core.plugin_target(index).unwrap();
+    core.agents[index].plugin_commands.push(PendingCommand {
+        target,
+        action: crate::plugin_cli::Action {
+            plugin: "sample@example".to_owned(),
+            accept: None,
+        },
+        shown: crate::plugin_cli::ShownCommand {
+            sha256: "sample".to_owned(),
+            details: Vec::new(),
+        },
+    });
+    let text = core.l.t("plugin_command_dropped");
+    Effect::Warning(text.replace("{plugin}", "sample@example"))
+}
+
+#[test]
+fn 言語サーバーの無いファイルの知らせは_同じ回の中で反映し_次の作業の開始に使う() {
+    use crate::runtime::UiEvent;
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, _) = core_with_agent(dir.path());
+    assert!(core.agents[0].lsp_unserved.load(Ordering::Relaxed));
+    core.settings.lsp_recommendation_off = true;
+    let path = dir.path().join("sample.py");
+    core.agents[0]
+        .tx
+        .send(UiEvent::UnservedFile { path })
+        .unwrap();
+    core.receive(&mut Shown::default());
+    assert!(!core.agents[0].lsp_unserved.load(Ordering::Relaxed));
 }
 
 #[cfg(unix)]
@@ -839,6 +874,8 @@ fn チャンネルのアーカイブでも_全員の_cli_と_monitor_を止め_�
         assert!(core.background.is_running(monitor));
     }
     core.take_effects();
+    core.agents[0].workspace = Some(dir.path().to_owned());
+    let dropped = [0, member].map(|index| asks_plugin_command(&mut core, index));
 
     assert!(core.archive_channel(0));
     for (index, (monitor, command)) in jobs.iter().enumerate() {
@@ -851,14 +888,10 @@ fn チャンネルのアーカイブでも_全員の_cli_と_monitor_を止め_�
     }
     let saved = core.db.as_ref().unwrap().remote_sessions().unwrap();
     assert!(saved.is_empty(), "{saved:?}");
-    let dropped = |key: &String| Effect::PluginCommandsDropped(key.clone());
+    let [first, second] = dropped;
     assert_eq!(
         core.take_effects(),
-        [
-            Effect::ArchivesChanged,
-            dropped(&keys[0]),
-            dropped(&keys[1])
-        ]
+        [Effect::ArchivesChanged, first, second]
     );
     // 戻すと、並びはそのままで、エージェントが自分で入れた予約だけが残る。
     core.channels.remove(0);

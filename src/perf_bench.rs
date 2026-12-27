@@ -383,6 +383,7 @@ fn perf_bench_streaming() {
 
 /// 描かずに進める処理（`TanacodeApp::advance`。届いた物の反映から、会話の解放、既読、予約まで）の 1 回の時間。
 /// エージェント 101 人、投稿 1 万件で、何も無いとき、出力中、スマホの接続中（毎回、一覧と開いた 2 か所を公開する）を測ります。
+/// 最後の場合では、公開する内容を作る時間（`remote_snapshot`。用意は含まない）も測ります。
 #[test]
 #[ignore = "測り（cargo test --release perf_bench_step -- --ignored --nocapture）"]
 fn perf_bench_step() {
@@ -425,6 +426,20 @@ fn perf_bench_step() {
             "PERFSTEP case={case} step_median={:.4}ms step_p95={:.4}ms step_max={:.3}ms",
             times[500], times[950], times[999]
         );
+        if case == "phone" {
+            let mut times: Vec<f64> = (0..1_000)
+                .map(|_| {
+                    let start = Instant::now();
+                    std::hint::black_box(app.remote_snapshot());
+                    start.elapsed().as_secs_f64() * 1000.0
+                })
+                .collect();
+            times.sort_by(f64::total_cmp);
+            println!(
+                "PERFSTEP case=snapshot step_median={:.4}ms step_p95={:.4}ms step_max={:.3}ms",
+                times[500], times[950], times[999]
+            );
+        }
     }
 }
 

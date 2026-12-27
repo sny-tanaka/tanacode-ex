@@ -5,15 +5,14 @@
 
 use crate::core::{
     Agent, ArchiveCause, ArchivedAgent, BODY_PREVIEW_CHARS, CardPost, CardReply, ChatItem, Command,
-    Core, Effect, Failure, Followers, Invited, KeptPosts, LOADED_AT, MAX_TITLE_CHARS,
-    MasterSwapBlock, NewPost, NoticeTarget, OpenConversations, PendingElicitation,
-    PendingPermission, PendingQuestion, PostChangeError, PostImages, QueueEnd, QuitAnswer,
-    RestoreRefusal, SYNC_TICK, ScheduleChange, SecretCard, Shown, Stored, ToolRow, ToolState,
-    TurnKind, ViewedPlace, WaitingSkill, WantError, Widening, WorkflowView, background_news_text,
-    body_preview, chat_item, elicitation_id, entry, find_persona, first_line, head_hidden,
-    inline_images, local_parts, master_note_text, one_line, os_locales, permission_plain,
-    permission_summary, permission_title_key, post_clock, remote_card_id, settings_workspace,
-    short_tokens, this_run,
+    Core, Effect, Failure, Followers, Invited, KeptPosts, MAX_TITLE_CHARS, MasterSwapBlock,
+    NewPost, NoticeTarget, OpenConversations, PendingElicitation, PendingPermission,
+    PendingQuestion, PostChangeError, PostImages, QueueEnd, QuitAnswer, RestoreRefusal, SYNC_TICK,
+    ScheduleChange, SecretCard, Shown, Stored, ToolRow, ToolState, TurnKind, ViewedPlace,
+    WaitingSkill, WantError, Widening, WorkflowView, background_news_text, body_preview,
+    elicitation_id, entry, find_persona, first_line, head_hidden, inline_images, local_parts,
+    master_note_text, one_line, os_locales, permission_plain, permission_summary,
+    permission_title_key, post_clock, remote_card_id, settings_workspace, short_tokens, this_run,
 };
 // テストが、コアの処理を直接確かめるのに使う。
 use crate::judge::{InsertedText, Task, TextPart, UserText};
@@ -420,9 +419,6 @@ fn until_next_second(seconds: f64) -> Duration {
     Duration::from_secs_f64(left.clamp(0.001, 1.0))
 }
 
-/// 1 MB のバイト数（取り込めない会話ログの大きさを MB で出すとき）。
-const BYTES_PER_MB: f64 = 1024.0 * 1024.0;
-
 /// 投稿のカードに書きかけの答え（質問の選択と、断る理由）。描くたびに使うので、画面が投稿ごとに持ちます。
 #[derive(Default)]
 struct CardForm {
@@ -530,10 +526,6 @@ struct AgentView {
     /// 開いているツールのまとまり（`items` の位置）と、詳細を開いているツール（id）。
     open_groups: HashSet<usize>,
     open_tools: HashSet<String>,
-    /// 言語サーバーのプラグインのおすすめ（`plugin_panel`）。
-    lsp_recommendation: plugin_panel::Recommendation,
-    /// マーケットプレイスが決めたコマンドを動かして入れるかの確認（このエージェントで頼んだ物。`plugin_panel`）。
-    plugin_commands: Vec<plugin_panel::PendingCommand>,
 }
 
 impl AgentView {
@@ -1150,15 +1142,6 @@ pub(crate) struct TanacodeApp {
     members_open: Option<String>,
     /// 開いている「エージェントを追加」の窓。
     add_agents: Option<AddAgents>,
-    /// 開いている「既存の会話を開く」の窓（`import.rs`）。
-    importing: Option<crate::import::ImportDialog>,
-    /// 取り込みの窓と接続の世代の最後の番号（`next_import_generation`）。
-    import_generation: u64,
-    /// 取り込みの裏の糸から届く結果（候補・読んだ会話）。
-    import_events: (
-        Sender<crate::import::ImportEvent>,
-        Receiver<crate::import::ImportEvent>,
-    ),
     /// 自分の名前を変える窓（書きかけの名前）。
     profile: Option<(Member, String)>,
     /// 初めての起動の案内の「あなたの名前とアイコン」のステップ。
@@ -1300,8 +1283,6 @@ pub(crate) struct TanacodeApp {
     schedule_texts: HashMap<String, (String, String)>,
     /// ウォークスルーの画面の状態。
     walk_view: crate::walkthrough_view::WalkView,
-    /// エージェントごとの、次の指示に添えるレビューコメント。
-    review_comments: HashMap<String, Vec<crate::review::ReviewComment>>,
     /// 入力欄ごと（エージェント・チャンネル・スレッド）の、次の依頼・投稿に添える画像とファイル。
     attachments: HashMap<ComposerKey, Vec<Attachment>>,
     /// 置き場のファイルの、画面に出す中身の覚え（置き場の名前ごと。`attached`）。
@@ -1359,8 +1340,6 @@ pub(crate) struct TanacodeApp {
     mcp_secret_input: HashMap<String, String>,
     /// MCP の設定の `${secret:…}` の、入力中のキー（キーの名前ごと）。キーチェーンに置いたら消します。
     mcp_key_input: HashMap<String, String>,
-    /// エージェントの設定の「プラグイン」の欄（`plugin_panel`）。
-    plugin_panel: plugin_panel::PluginPanel,
     /// `${secret:…}` のキーを置けなかった訳。
     mcp_key_error: Option<mcp::SecretProblem>,
     /// secret をキーチェーンに置けなかったサーバーと訳。
@@ -1424,9 +1403,6 @@ pub(crate) struct TanacodeApp {
     /// 描いている間だけ、`active` の代わりに入力や送信の対象にするセッション。
     focus: Option<usize>,
     explorer: Explorer,
-    /// 会話の応答とチャンネルの投稿の日本語訳（macOS の翻訳）。投稿の一覧は `&self` で描くので、
-    /// その間にも訳し始められるよう `RefCell` に入れます。
-    translations: std::cell::RefCell<crate::translate::Translations>,
     /// 投稿の中のファイルのパスが、実在するかの覚え（`translations` と同じく、描く間に頼めるよう `RefCell` に入れる）。
     post_files: std::cell::RefCell<crate::post_files::Store>,
     editor: Editor,
@@ -1813,9 +1789,6 @@ impl TanacodeApp {
             channel_edit: None,
             members_open: None,
             add_agents: None,
-            importing: None,
-            import_generation: 0,
-            import_events: mpsc::channel(),
             profile: None,
             profile_step,
             welcome_height: 0.0,
@@ -1892,7 +1865,6 @@ impl TanacodeApp {
             unread_only: false,
             scm: Default::default(),
             git_marks: Default::default(),
-            review_comments: HashMap::new(),
             attachments: draft_attachments,
             pastes: draft_pastes,
             quotes: draft_quotes,
@@ -1925,7 +1897,6 @@ impl TanacodeApp {
             mcp_config: None,
             mcp_secret_input: HashMap::new(),
             mcp_key_input: HashMap::new(),
-            plugin_panel: Default::default(),
             mcp_key_error: None,
             mcp_secret_error: None,
             mcp_secret_saved: HashMap::new(),
@@ -1955,7 +1926,6 @@ impl TanacodeApp {
             browser_pick_at: None,
             focus: None,
             explorer: Explorer::default(),
-            translations: std::cell::RefCell::new(crate::translate::Translations::new(is_ja)),
             post_files: Default::default(),
             editor: Editor::default(),
             logo: HashMap::new(),
@@ -2015,7 +1985,7 @@ impl TanacodeApp {
         app.remote_form.url = app.core.settings.remote_url.clone();
         app.remote_form.port = app.core.settings.remote_port.to_string();
         app.apply_remote();
-        app.load_translations();
+        app.core.load_translations(is_ja);
         if !app.core.channels.is_empty() {
             // 最後に動きのあったチャンネルを開く。
             let latest = (0..app.core.channels.len())
@@ -2753,9 +2723,9 @@ impl TanacodeApp {
                     }
                 }
                 Effect::McpConnected { agent, wait } => self.mcp_connected(&agent, wait),
-                Effect::UnservedFile { agent, path } => {
-                    if let Some(index) = self.core.agent_index(&agent) {
-                        self.consider_lsp_recommendation(index, &path);
+                Effect::AgentSelected(key) => {
+                    if let Some(index) = self.core.agent_index(&key) {
+                        self.select_agent(index);
                     }
                 }
                 Effect::OpenUrl(url) => self.ctx.open_url(egui::OpenUrl::new_tab(url)),
@@ -2769,11 +2739,6 @@ impl TanacodeApp {
                 Effect::CloseWindow => {
                     self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
-                Effect::PluginCommandsDropped(key) => {
-                    if let Some(index) = self.core.agent_index(&key) {
-                        self.drop_plugin_commands(index);
-                    }
-                }
                 Effect::ChannelDeleted(id) => self.forget_channel_drafts(&id),
                 Effect::ArchivesChanged => self.post_search.forget_archived(),
                 Effect::ArchiveListChanged => self.reread_archive_list(),
@@ -2784,7 +2749,6 @@ impl TanacodeApp {
                     target,
                 } => self.show_os_notice(subtitle, body, target),
                 Effect::PostDeleted(post) => self.forget_deleted_post(&post),
-                Effect::TranslationForgotten(text) => self.translations.get_mut().forget(&text),
                 Effect::ScheduleChanged(ScheduleChange::None) => {}
                 Effect::ScheduleChanged(ScheduleChange::All) => self.schedule_texts.clear(),
                 Effect::ScheduleChanged(ScheduleChange::Ids(ids)) => {
@@ -2835,10 +2799,6 @@ impl TanacodeApp {
 
     fn rename_agent(&mut self, index: usize, name: &str) -> bool {
         self.on_core(|core| core.rename_agent(index, name))
-    }
-
-    fn invite(&mut self, channel: usize, agent: usize) {
-        self.on_core(|core| core.invite(channel, agent));
     }
 
     fn add_member(
@@ -3090,7 +3050,7 @@ impl TanacodeApp {
                 comment,
                 position,
             } => {
-                let list = self.review_comments.entry(agent).or_default();
+                let list = self.core.review_comments.entry(agent).or_default();
                 list.insert(position.min(list.len()), comment);
             }
         }
@@ -4361,65 +4321,6 @@ impl TanacodeApp {
             .items
             .push(ChatItem::Notice { text, kind });
         self.core.agents[index].latest += 1;
-    }
-
-    /// 入力欄の `/reload-plugins`（Claude Code と同じ）。プラグインの部品（スキル・コマンド・エージェント・出力の
-    /// スタイル・言語サーバーの設定）を読み直し、その作業フォルダの言語サーバーを止める（次に使うときに新しく起こす。
-    /// 起こし直す回数を使い切って止まった物も、0 から数え直す。文書の「stays stopped until you run
-    /// `/reload-plugins`」）。読めなかった言語サーバーの設定があれば、わけも出す。新しく入った言語サーバーの `lsp`
-    /// ツールは、立ち上げたままの Claude Code の CLI には次の依頼で渡る（ツールの一覧は起動の中身に入るので、
-    /// 変わったら CLI を `--resume` で起こし直す。`list_changed` で知らせる形は、CLI が読み直すかを確かめられないので
-    /// 入れない）。
-    fn reload_plugins(&mut self, index: usize) {
-        let Some(workspace) = self.core.agents[index].workspace.clone() else {
-            self.notify_error(self.core.l.t("channel_folder_choose"));
-            return;
-        };
-        let roots = crate::skills::Roots::of(&workspace, &self.core.agents[index].added_folders);
-        crate::skills::forget(&roots);
-        let retired = self.core.lsp.retire_workspace(&workspace);
-        let restarted = retired.len();
-        if !retired.is_empty() {
-            let manager = self.core.lsp.clone();
-            self.core.rt.spawn(async move {
-                manager.stop_servers(retired).await;
-            });
-        }
-        let (servers, skipped) = crate::lsp::servers(&roots);
-        let mut text = self
-            .core
-            .l
-            .t("plugins_reloaded")
-            .replace(
-                "{plugins}",
-                &crate::plugins::enabled_plugins(&roots).len().to_string(),
-            )
-            .replace("{servers}", &servers.len().to_string())
-            .replace("{restarted}", &restarted.to_string());
-        let kind = if skipped.is_empty() {
-            NoticeKind::Info
-        } else {
-            text.push('\n');
-            text.push_str(&self.core.l.t("plugins_reload_skipped"));
-            for reason in &skipped {
-                text.push_str("\n- ");
-                text.push_str(&reason.to_string());
-            }
-            NoticeKind::Error
-        };
-        self.core.agents[index]
-            .items
-            .push(ChatItem::Notice { text, kind });
-        // プラグインの操作が裏で終わったときにも通るので、上を見ている人は動かさない（打ったときは `send` が動かす）。
-        self.core.agents[index].news += 1;
-        // アプリの設定の「プラグイン」と右下の知らせも、この作業フォルダの分を読み直す。読めなかった言語サーバーの
-        // 設定は会話に出したので、右下では出さない（出したことにする）。
-        let added = self
-            .plugin_folder_set()
-            .remove(&workspace)
-            .map(|(_, added)| added)
-            .unwrap_or_default();
-        self.start_folder_check_shown(workspace, added);
     }
 
     /// 書き出しの窓を開きます（範囲は会話の全部）。
@@ -6357,7 +6258,12 @@ impl TanacodeApp {
     /// 入力欄の依頼を、いま対象にしているセッションに送ります。
     fn send(&mut self, now: f64) {
         let key = self.agent().key.clone();
-        let comments = self.review_comments.get(&key).cloned().unwrap_or_default();
+        let comments = self
+            .core
+            .review_comments
+            .get(&key)
+            .cloned()
+            .unwrap_or_default();
         let attached = ComposerKey::Agent(key.clone());
         if self.waits_for_copies(&attached) {
             return;
@@ -6406,7 +6312,7 @@ impl TanacodeApp {
                     crate::commands::Builtin::Export => self.open_export(current),
                     crate::commands::Builtin::OutputStyle => self.output_style_command(current, ""),
                     crate::commands::Builtin::ReloadPlugins => {
-                        self.reload_plugins(current);
+                        self.on_core(|core| core.reload_plugins(current));
                         self.core.agents[current].latest += 1;
                     }
                 }
@@ -6422,7 +6328,7 @@ impl TanacodeApp {
     fn clear_sent(&mut self, index: usize) {
         let key = self.core.agents[index].key.clone();
         self.agent_view_mut(index).input.clear();
-        self.review_comments.remove(&key);
+        self.core.review_comments.remove(&key);
         self.clear_attachments(&ComposerKey::Agent(key));
     }
 
@@ -6807,6 +6713,7 @@ impl TanacodeApp {
         self.editor.full_places = owner.is_none();
         let owner = owner.unwrap_or_else(|| self.workbench_owner());
         let comments = self
+            .core
             .review_comments
             .entry(self.core.agents[owner].key.clone())
             .or_default();
@@ -6972,6 +6879,7 @@ impl TanacodeApp {
     fn review_list(&mut self, ui: &mut Ui) {
         let key = self.agent().key.clone();
         let Some(comments) = self
+            .core
             .review_comments
             .get(&key)
             .filter(|list| !list.is_empty())
@@ -7014,7 +6922,7 @@ impl TanacodeApp {
         match action {
             Some(composer::TrayAction::Button(index, ())) => {
                 // 戻せるよう中身を持っておき、確認を出さず取り消しのトーストを出す。
-                if let Some(list) = self.review_comments.get_mut(&key)
+                if let Some(list) = self.core.review_comments.get_mut(&key)
                     && index < list.len()
                 {
                     let comment = list.remove(index);
@@ -7292,7 +7200,6 @@ impl TanacodeApp {
         // 画面側の物を先に受け取り、残りはコアが順に進める（`Core::receive`）。
         self.sync_remote_notices();
         self.refresh_pr_link(now);
-        self.finish_imports();
         self.finish_window_jobs();
         self.refresh_system_stats();
         while let Ok(target) = self.notice_clicks.1.try_recv() {
@@ -7314,10 +7221,6 @@ impl TanacodeApp {
             self.editor.reload();
             self.post_files.get_mut().refresh();
         }
-        // 読めなかったプラグイン・言語サーバーを、今のエージェントの作業フォルダが変わったら確かめ直し（右下の知らせ）、
-        // プラグインを入れる仕事と、言語サーバーのおすすめの答えを受ける。
-        self.ensure_plugin_check();
-        self.poll_plugin_jobs();
         self.drop_stale_drafts();
         // スマホの画面の頼みを受け、出来事を反映したあとの様子を出す
         self.sync_remote_app(now);
@@ -9177,7 +9080,7 @@ impl TanacodeApp {
                     self.sent_file_textures.borrow_mut().clear();
                     self.sent_file_agent = Some(index);
                 }
-                let translations = &self.translations;
+                let translations = &self.core.translations;
                 let sent_textures = &self.sent_file_textures;
                 let row_heights = &self.row_heights;
                 let (dir, seen) = (self.core.post_images_dir.as_deref(), &self.attached_shown);
@@ -9904,7 +9807,7 @@ impl TanacodeApp {
                                         let name = self.core.thread_names.get(&post.id);
                                         (fold, counts.thread_unread(&post.id), name)
                                     }),
-                                    &self.translations,
+                                    &self.core.translations,
                                     editing,
                                 );
                                 // 送る先（受信箱から押した投稿・「ここから未読」の線）と、直している最中の行
@@ -9940,8 +9843,12 @@ impl TanacodeApp {
                                         thread: Some(thread),
                                     };
                                     let top = ui.cursor().min.y;
-                                    let chosen =
-                                        conversation::post_row(ui, &view, &row, &self.translations);
+                                    let chosen = conversation::post_row(
+                                        ui,
+                                        &view,
+                                        &row,
+                                        &self.core.translations,
+                                    );
                                     (line_rect, posted_rect(ui, top), chosen)
                                 });
                                 if let Some((line_rect, rect, chosen)) = drawn {
@@ -10298,9 +10205,12 @@ impl TanacodeApp {
                                         thread: None,
                                     };
                                     let top = ui.cursor().min.y;
-                                    if let Some(chosen) =
-                                        conversation::post_row(ui, &view, &row, &self.translations)
-                                    {
+                                    if let Some(chosen) = conversation::post_row(
+                                        ui,
+                                        &view,
+                                        &row,
+                                        &self.core.translations,
+                                    ) {
                                         action = Some(chosen);
                                     }
                                     if self.scroll_to_root {
@@ -10347,7 +10257,7 @@ impl TanacodeApp {
                                         &self.work_ends(post),
                                         (new_day, line, continued),
                                         None,
-                                        &self.translations,
+                                        &self.core.translations,
                                         editing,
                                     );
                                     let force = target || (line && scroll_line) || editing;
@@ -10376,7 +10286,7 @@ impl TanacodeApp {
                                             ui,
                                             &view,
                                             &row,
-                                            &self.translations,
+                                            &self.core.translations,
                                         );
                                         (line_rect, posted_rect(ui, top), chosen)
                                     });
@@ -11035,6 +10945,7 @@ impl TanacodeApp {
         let key = ComposerKey::Agent(self.agent().key.clone());
         let input_id = agent_input_id(ui, self.agent().id);
         let has_comments = self
+            .core
             .review_comments
             .get(&self.agent().key)
             .is_some_and(|list| !list.is_empty())
@@ -19432,16 +19343,6 @@ impl TanacodeApp {
 
     // ---- 既存の会話の取り込み（tanacode の「既存の会話を開く…」） ----
 
-    /// 取り込みの元にできる接続（Claude Code で動く接続）。
-    fn claude_connections(&self) -> Vec<&ConnectionProfile> {
-        self.core
-            .settings
-            .connections
-            .iter()
-            .filter(|profile| profile.kind == ProviderKind::Claude)
-            .collect()
-    }
-
     /// 今見ているチャンネルの ID（エージェントを見ているなら、その属するチャンネル）。
     fn viewed_channel_id(&self) -> Option<String> {
         match self.view() {
@@ -19471,7 +19372,8 @@ impl TanacodeApp {
             .map(|profile| profile.id);
         let connection = current
             .or_else(|| {
-                self.claude_connections()
+                self.core
+                    .claude_connections()
                     .first()
                     .map(|profile| profile.id.clone())
             })
@@ -19496,317 +19398,21 @@ impl TanacodeApp {
             channel,
             ..Default::default()
         };
-        let generation = self.next_import_generation();
+        let generation = self.core.next_import_generation();
         dialog.restart(connection, generation);
-        self.importing = Some(dialog);
-        self.start_import_list(generation);
-    }
-
-    /// 取り込みの窓と接続の新しい世代（アプリ全体で 1 つずつ増える）。
-    fn next_import_generation(&mut self) -> u64 {
-        self.import_generation += 1;
-        self.import_generation
-    }
-
-    /// 接続 `connection` の取り込みの元（設定フォルダは、接続の設定のフォルダの読み方の正本 `claude_settings::Roots`）。
-    fn import_source(&self, connection: &str) -> Option<provider::ConversationSource> {
-        let profile = self.core.connection_profile(connection)?;
-        let config_dir = self
-            .core
-            .claude_settings_roots
-            .user_dir(&profile.claude_dir);
-        provider::ConversationSource::of(profile.kind, config_dir)
-    }
-
-    /// 候補から外す会話 ID（DB に控えた、tanacode-ex が受け取った会話 ID と、今のエージェントの会話 ID）。
-    /// 控えを読めなければ、知らせて今のエージェントの分だけで外します。
-    fn known_claude_sessions(&mut self) -> HashSet<String> {
-        let recorded = match self.core.db.as_ref().map(Db::claude_sessions) {
-            Some(Ok(recorded)) => recorded,
-            Some(Err(error)) => {
-                self.notify_failure("load_failed", error);
-                HashSet::new()
-            }
-            None => HashSet::new(),
-        };
-        let live = self
-            .core
-            .agents
-            .iter()
-            .filter_map(|agent| agent.provider_session.as_ref())
-            .filter(|session| provider::ConversationSource::importable(session.kind))
-            .map(|session| session.id.as_str());
-        crate::import::known_sessions(recorded, live)
-    }
-
-    /// 世代 `generation` の取り込み（Mac のダイアログか、スマホの画面）。開き直していれば `None`。
-    fn import_dialog_of(&mut self, generation: u64) -> Option<&mut crate::import::ImportDialog> {
-        let phone = self.phone_tools.import.as_mut();
-        self.importing
-            .as_mut()
-            .into_iter()
-            .chain(phone.map(|import| &mut import.dialog))
-            .find(|dialog| dialog.generation == generation)
-    }
-
-    /// 開いている窓の接続の候補を、裏の糸で探し始めます（結果は `finish_imports` が受け取る）。
-    fn start_import_list(&mut self, generation: u64) {
-        let Some(connection) = self
-            .import_dialog_of(generation)
-            .map(|dialog| dialog.connection.clone())
-        else {
-            return;
-        };
-        let Some(source) = self.import_source(&connection) else {
-            if let Some(dialog) = self.import_dialog_of(generation) {
-                dialog.found = Some(Vec::new());
-            }
-            return;
-        };
-        let known = self.known_claude_sessions();
-        let tx = self.import_events.0.clone();
-        let ctx = self.ctx.clone();
-        self.core.rt.spawn(async move {
-            let found = source.list_in_background(known).await;
-            let _ = tx.send(crate::import::ImportEvent::Found { generation, found });
-            ctx.request_repaint();
-        });
-    }
-
-    /// 会話 ID `id` を続けているエージェント（取り込み済みなら、そのエージェント）。
-    fn agent_with_claude_session(&self, id: &str) -> Option<usize> {
-        self.core.agents.iter().position(|agent| {
-            agent.provider_session.as_ref().is_some_and(|session| {
-                provider::ConversationSource::importable(session.kind) && session.id == id
-            })
-        })
-    }
-
-    /// もう取り込んだ会話なら、断るわけを返します（`select` なら、その会話を続けている今のエージェントを Mac の画面で選ぶ）。
-    fn refuse_known_import(&mut self, id: &str, select: bool) -> Option<String> {
-        if let Some(index) = self.agent_with_claude_session(id) {
-            if select {
-                self.select_agent(index);
-            }
-            return Some(self.core.l.t("import_already"));
-        }
-        self.known_claude_sessions()
-            .contains(id)
-            .then(|| self.core.l.t("import_already"))
-    }
-
-    /// 「取り込む」を押した。もう一度重なりを確かめてから、会話を裏で読み始めます。
-    fn begin_import(&mut self, dialog: &mut crate::import::ImportDialog, select: bool) {
-        let Some(found) = dialog.chosen().cloned() else {
-            return;
-        };
-        if let Some(reason) = self.refuse_known_import(&found.id, select) {
-            dialog.error = Some(reason);
-            return;
-        }
-        let Some(source) = self.import_source(&dialog.connection) else {
-            dialog.error = Some(self.core.l.t("import_no_config"));
-            return;
-        };
-        dialog.reading = true;
-        dialog.error = None;
-        let tx = self.import_events.0.clone();
-        let ctx = self.ctx.clone();
-        let (connection, channel) = (dialog.connection.clone(), dialog.channel.clone());
-        let generation = dialog.generation;
-        self.core.rt.spawn(async move {
-            let result = Box::new(source.read_in_background(found.path.clone()).await);
-            let _ = tx.send(crate::import::ImportEvent::Read {
-                generation,
-                connection,
-                channel,
-                found,
-                result,
-            });
-            ctx.request_repaint();
-        });
-    }
-
-    /// 取り込めないわけの文。
-    fn import_error_text(&self, error: &provider::ImportError) -> String {
-        // 大きさは MB で小数 1 桁（上限ちょうどを少し超えた物も「50.0 MB」と同じに見えないように）。
-        let megabytes = |bytes: u64| format!("{:.1}", bytes as f64 / BYTES_PER_MB);
-        match error {
-            provider::ImportError::TooLarge(bytes) => self
-                .core
-                .l
-                .t("import_too_large")
-                .replace("{size}", &megabytes(*bytes))
-                .replace("{max}", &megabytes(provider::MAX_TRANSCRIPT_BYTES)),
-            provider::ImportError::Unreadable(reason) => self
-                .core
-                .l
-                .t("import_unreadable")
-                .replace("{error}", reason),
-            provider::ImportError::NoFolder => self.core.l.t("import_no_folder"),
-            provider::ImportError::MissingFolder(path) => self
-                .core
-                .l
-                .t("import_missing_folder")
-                .replace("{path}", &path.to_string_lossy()),
-        }
-    }
-
-    /// 裏の糸から届いた取り込みの結果を受け取ります（候補・読んだ会話）。
-    fn finish_imports(&mut self) {
-        while let Ok(event) = self.import_events.1.try_recv() {
-            match event {
-                crate::import::ImportEvent::Found { generation, found } => {
-                    if let Some(dialog) = self.import_dialog_of(generation) {
-                        if dialog
-                            .selected
-                            .as_ref()
-                            .is_some_and(|id| !found.iter().any(|found| &found.id == id))
-                        {
-                            dialog.selected = None;
-                        }
-                        dialog.found = Some(found);
-                    }
-                }
-                crate::import::ImportEvent::Read {
-                    generation,
-                    connection,
-                    channel,
-                    found,
-                    result,
-                } => {
-                    // スマホで始めた取り込みでは、Mac の画面で開いている会話を変えない。
-                    let phone = (self.phone_tools.import.as_ref())
-                        .is_some_and(|import| import.dialog.generation == generation);
-                    let outcome = match *result {
-                        Ok(imported) => self.create_imported_agent(
-                            &connection,
-                            &channel,
-                            &found,
-                            imported,
-                            !phone,
-                        ),
-                        Err(error) => Err(self.import_error_text(&error)),
-                    };
-                    // 結果を当てるのは、「取り込む」を押した窓（世代が同じ）だけ。閉じた・開き直した・接続を
-                    // 替えたあとに届いた結果は、今の窓には触れず、失敗だけをトーストで知らせる（作れたときは
-                    // `create_imported_agent` が知らせている）。
-                    if let (Ok(index), true) = (&outcome, phone) {
-                        let made = Some(self.core.agents[*index].key.clone());
-                        if let Some(import) = &mut self.phone_tools.import {
-                            import.dialog.reading = false;
-                            import.made = made;
-                        }
-                        continue;
-                    }
-                    let current = self.import_dialog_of(generation);
-                    match (outcome, current) {
-                        (Ok(_), Some(_)) => self.importing = None,
-                        (Ok(_), None) => {}
-                        (Err(reason), Some(dialog)) => {
-                            dialog.reading = false;
-                            dialog.error = Some(reason);
-                        }
-                        (Err(reason), None) => self.notify_error(reason),
-                    }
-                }
-            }
-        }
-    }
-
-    /// 写した会話からエージェントを作り、チャンネルに入れて選びます。作る直前にも重なりを確かめ、重なっていれば
-    /// 断ります。作業フォルダは会話ログの cwd、接続は探した Claude の接続で、Claude Code の会話 ID を控えて次の依頼で
-    /// `--resume` します（`runtime::run_agent` は、接続の種類・作業フォルダ・履歴の件数が合うときだけ続ける）。
-    fn create_imported_agent(
-        &mut self,
-        connection: &str,
-        channel: &str,
-        found: &provider::FoundConversation,
-        imported: provider::ImportedConversation,
-        select: bool,
-    ) -> Result<usize, String> {
-        if let Some(reason) = self.refuse_known_import(&imported.session.id, select) {
-            return Err(reason);
-        }
-        let Some(channel_index) = self.core.channel_index(channel) else {
-            return Err(self.core.l.t("import_channel_missing"));
-        };
-        let Some(profile) = self.core.connection_profile(connection).cloned() else {
-            return Err(self.core.l.t("import_no_config"));
-        };
-        let model = imported
-            .model
-            .clone()
-            .or_else(|| {
-                (self.core.default_connection().map(|default| &default.id) == Some(&profile.id))
-                    .then(|| self.core.model.trim().to_owned())
-                    .filter(|model| !model.is_empty())
-            })
-            .unwrap_or_else(|| provider::claude_default_model().to_owned());
-        let images = imported
-            .rows
-            .iter()
-            .filter(|row| matches!(row, provider::ImportedRow::ImageSkipped))
-            .count();
-        let image_note = self.core.l.t("import_image_skipped");
-        let title = imported
-            .title
-            .clone()
-            .unwrap_or_else(|| found.title.clone());
-        let skipped = imported.skipped;
-        let index = self.core.add_agent(Some(imported.cwd.clone()), channel);
-        let agent = &mut self.core.agents[index];
-        agent.key = store::new_id();
-        agent.title = Some(title.clone());
-        agent.connection = Some((profile.id.clone(), model));
-        agent.items = imported
-            .rows
-            .into_iter()
-            .map(|row| match row {
-                provider::ImportedRow::Entry(entry) => chat_item(entry),
-                provider::ImportedRow::ImageSkipped => ChatItem::Notice {
-                    text: image_note.clone(),
-                    kind: NoticeKind::Info,
-                },
-            })
-            .collect();
-        agent.set_history(imported.history);
-        agent.provider_session = Some(imported.session);
-        // 読み込んだツールは、終わってから時間がたったものとして描く（完了の動きを出さない）。
-        agent.settle_running_tools(LOADED_AT);
-        self.invite(channel_index, index);
-        self.save_agent(index);
-        if select {
-            self.select_agent(index);
-        }
-        self.notify_ok(self.core.l.t("import_done").replace("{title}", &title));
-        if skipped > 0 {
-            self.notify_warning(
-                self.core
-                    .l
-                    .t("import_skipped_lines")
-                    .replace("{n}", &skipped.to_string()),
-            );
-        }
-        if images > 0 {
-            self.notify_warning(
-                self.core
-                    .l
-                    .t("import_images_skipped")
-                    .replace("{n}", &images.to_string()),
-            );
-        }
-        Ok(index)
+        self.core.imports.mac = Some(dialog);
+        self.on_core(|core| core.start_import_list(generation));
     }
 
     /// 「既存の会話を開く」の窓。上の段は 接続（Claude の接続が 2 つ以上のときだけ、色の点つき）・入れるチャンネル・
     /// 検索の順。候補の行を選んで（紫）、右下の「取り込む」で決めます。閉じるのは右上の ×。
     fn import_dialog(&mut self, ui: &mut Ui) {
-        let Some(mut dialog) = self.importing.take() else {
+        let Some(mut dialog) = self.core.imports.mac.take() else {
             return;
         };
         let l = self.core.l.clone();
         let connection_items: Vec<SelectItem<'static, String>> = self
+            .core
             .claude_connections()
             .into_iter()
             .map(|profile| {
@@ -19926,18 +19532,18 @@ impl TanacodeApp {
         });
         let close = response.close;
         if response.inner == Some(DialogChoice::Confirm) {
-            self.begin_import(&mut dialog, true);
+            self.on_core(|core| core.begin_import(&mut dialog, true));
         }
         if connection != dialog.connection {
-            let generation = self.next_import_generation();
+            let generation = self.core.next_import_generation();
             dialog.restart(connection, generation);
-            self.importing = Some(dialog);
-            self.start_import_list(generation);
+            self.core.imports.mac = Some(dialog);
+            self.on_core(|core| core.start_import_list(generation));
             return;
         }
         // 取り込んでいる途中に閉じても、読み終えたら作る（失敗はトーストで知らせる。`finish_imports`）。
         if !close {
-            self.importing = Some(dialog);
+            self.core.imports.mac = Some(dialog);
         }
     }
 
@@ -20453,38 +20059,9 @@ impl TanacodeApp {
         self.row_heights.clear();
         // 前の言葉で組んだ予約の行の文も捨てる。
         self.schedule_texts.clear();
-        // 訳すのは画面が日本語のときだけ（訳す先は日本語）。
-        let is_ja = settings::resolve_japanese(&self.core.settings.language, &os_locales());
-        self.translations.get_mut().set_enabled(is_ja);
         let texts = self.menu_texts();
         if let Some(menu) = self.app_menu.as_mut() {
             menu.set_texts(&texts);
-        }
-    }
-
-    /// 前に訳して残した文と、自動で訳すかの設定を読み込みます（起動したとき）。
-    fn load_translations(&mut self) {
-        let saved = self
-            .core
-            .db
-            .as_ref()
-            .and_then(|db| db.translations().ok())
-            .unwrap_or_default();
-        let translations = self.translations.get_mut();
-        translations.preload(saved);
-        translations.set_auto(self.core.settings.auto_translate);
-    }
-
-    /// 届いた訳を受け取り、新しく訳したものをデータベースに残します（描く前に毎回）。
-    fn poll_translations(&mut self) {
-        let translations = self.translations.get_mut();
-        translations.poll();
-        let fresh = translations.take_fresh();
-        if !fresh.is_empty()
-            && let Some(db) = self.core.db.as_mut()
-            && let Err(error) = db.save_translations(&fresh)
-        {
-            self.notify_failure("save_failed", error);
         }
     }
 
@@ -20493,7 +20070,7 @@ impl TanacodeApp {
     fn translate_section(&mut self, ui: &mut Ui) {
         ui.add_space(tokens::SP_8);
         section_title(ui, self.core.l.t("translate_section"));
-        let available = self.translations.get_mut().available();
+        let available = self.core.translations.get_mut().available();
         let mut on = self.core.settings.auto_translate;
         let detail = if available {
             self.core.l.t("auto_translate_detail")
@@ -20505,7 +20082,7 @@ impl TanacodeApp {
         });
         if on != self.core.settings.auto_translate {
             self.core.settings.auto_translate = on;
-            self.translations.get_mut().set_auto(on);
+            self.core.translations.get_mut().set_auto(on);
             self.save_settings();
         }
     }
@@ -20873,7 +20450,7 @@ impl TanacodeApp {
                 (&agent.key, &agent.name, &agent.channel, connection)
             })
             .collect();
-        let translations = self.translations.borrow();
+        let translations = self.core.translations.borrow();
         let epoch = virtual_rows::key((
             (
                 // 画面の言語（この画面の文言で見分ける。言語の覚えはアプリ全体で 1 つなので使わない）。
@@ -20968,7 +20545,7 @@ impl TanacodeApp {
         self.escape = composer::EscapeOwner::of(ui.ctx(), self.last_focused, composing);
         self.draw_click_shield(ui.ctx());
         // 訳は、描いた回数で見えなくなった物を取り消すので、描くときだけ進める。
-        self.poll_translations();
+        self.core.translations.get_mut().next_frame();
         self.forget_row_heights(ui);
         self.sync_tabs();
         if self.core.channels.is_empty() {
@@ -22700,7 +22277,6 @@ impl Agent {
                                                 &mut translations.borrow_mut(),
                                                 text,
                                                 click,
-                                                ui.ctx(),
                                             );
                                         }
                                         // 書いている途中の応答は、届くたびに本文が変わるので、解析結果を覚えない。
@@ -27574,14 +27150,14 @@ mod tests {
         // 5 番目は英語の本文。自動で訳し、前に訳した文（長い）を読み込んである
         let english = "《5》 I fixed the typo in the second paragraph.".to_owned();
         app.core.channels[0].posts[5].text = english.clone();
-        app.translations =
+        app.core.translations =
             std::cell::RefCell::new(crate::translate::Translations::with_runner(Some(
                 std::sync::Arc::new(|texts: &[String]| crate::translate::Outcome::Done {
                     texts: texts.iter().map(|_| "訳".to_owned()).collect(),
                 }),
             )));
         {
-            let mut translations = app.translations.borrow_mut();
+            let mut translations = app.core.translations.borrow_mut();
             translations.set_auto(true);
             translations.preload([(
                 english.clone(),
@@ -27593,7 +27169,7 @@ mod tests {
         harness.run_steps(6);
         // 見えない所で、訳から原文に戻す（その行の高さだけが変わる）
         assert_heights_follow(&mut harness, 5, |app| {
-            app.translations.borrow_mut().toggle_original(&english);
+            app.core.translations.borrow_mut().toggle_original(&english);
         });
     }
 
@@ -34417,7 +33993,7 @@ mod tests {
             .click();
         harness.run_steps(2);
         let key = harness.state().agent().key.clone();
-        let comments = harness.state().review_comments[&key].clone();
+        let comments = harness.state().core.review_comments[&key].clone();
         assert_eq!(comments.len(), 1);
         assert_eq!(comments[0].path, "notes.txt");
         assert_eq!(comments[0].text, "rename");
@@ -34482,7 +34058,7 @@ mod tests {
         harness.get_by_role_and_label(Role::Button, &add).click();
         harness.run_steps(2);
         let key = harness.state().agent().key.clone();
-        let comments = harness.state().review_comments[&key].clone();
+        let comments = harness.state().core.review_comments[&key].clone();
         assert_eq!(comments.len(), 1);
         // 折り返しの段を行に数えると、押した所より下の行になってしまう（直す前のずれ）。
         assert_eq!(comments[0].start, expected);
@@ -34553,7 +34129,7 @@ mod tests {
         harness.get_by_role_and_label(Role::Button, &add).click();
         harness.run_steps(2);
         let key = harness.state().agent().key.clone();
-        let comments = harness.state().review_comments[&key].clone();
+        let comments = harness.state().core.review_comments[&key].clone();
         assert_eq!(comments.len(), 1);
         assert!(expected > 30, "スクロールした先の行でない: {expected}");
         assert_eq!(comments[0].start, expected);
@@ -34750,7 +34326,7 @@ mod tests {
     fn 日本語でない応答には訳のボタンを出し_押すと下に訳文を出す() {
         let dir = workspace();
         let mut app = empty_app(false, dir.path());
-        app.translations =
+        app.core.translations =
             std::cell::RefCell::new(crate::translate::Translations::with_runner(Some(
                 std::sync::Arc::new(|texts: &[String]| crate::translate::Outcome::Done {
                     texts: texts
@@ -34781,6 +34357,7 @@ mod tests {
         assert_eq!(button(&harness), 1);
         harness.get_by_role_and_label(Role::Button, tip).click();
         for _ in crate::test_wait::tries() {
+            harness.state_mut().on_core(Core::receive_translations);
             harness.run_steps(1);
             if harness.query_by_label("誤字を直しました").is_some() {
                 break;
@@ -34798,7 +34375,7 @@ mod tests {
     fn チャンネルの投稿も訳せ_自動で訳すと本文の代わりに訳を出して原文に戻せる() {
         let dir = workspace();
         let mut app = ollama_app(dir.path());
-        app.translations =
+        app.core.translations =
             std::cell::RefCell::new(crate::translate::Translations::with_runner(Some(
                 std::sync::Arc::new(|texts: &[String]| crate::translate::Outcome::Done {
                     texts: texts
@@ -34832,8 +34409,14 @@ mod tests {
         );
         // 自動で訳すと、本文の代わりに訳を出し、「原文を見る」で戻せる。
         harness.state_mut().core.settings.auto_translate = true;
-        harness.state_mut().translations.get_mut().set_auto(true);
+        harness
+            .state_mut()
+            .core
+            .translations
+            .get_mut()
+            .set_auto(true);
         for _ in crate::test_wait::tries() {
+            harness.state_mut().on_core(Core::receive_translations);
             harness.run_steps(1);
             if harness.query_by_label("投稿を訳しました").is_some() {
                 break;
@@ -36600,7 +36183,7 @@ mod tests {
                     part: None,
                 },
             );
-            app.review_comments.insert(
+            app.core.review_comments.insert(
                 id.clone(),
                 vec![ReviewComment {
                     path: "README.md".to_owned(),
@@ -36621,7 +36204,7 @@ mod tests {
                 app.attachments.contains_key(&key),
                 app.pastes.contains_key(&key),
                 app.quotes.contains_key(&key),
-                app.review_comments.contains_key(&id),
+                app.core.review_comments.contains_key(&id),
             ];
             assert_eq!(kept, [after != After::Cleared; 4], "{case}");
             if after == After::Kept {
@@ -41213,8 +40796,8 @@ mod tests {
             harness.run_steps(2);
         }
         let app = harness.state();
-        assert_eq!(app.review_comments[&keys[1]].len(), 1);
-        assert!(!app.review_comments.contains_key(&keys[0]));
+        assert_eq!(app.core.review_comments[&keys[1]].len(), 1);
+        assert!(!app.core.review_comments.contains_key(&keys[0]));
         assert!(app.agent_view(1).input.contains("rename"));
         assert_eq!(app.agent_view(0).input, "");
     }
@@ -41269,8 +40852,13 @@ mod tests {
         write(&mut harness, "review_add_button");
         write(&mut harness, "walkthrough_ask_here");
         let app = harness.state_mut();
-        assert_eq!(app.review_comments[&keys[1]][0].path, "notes.txt");
-        assert!(app.review_comments.get(&keys[0]).is_none_or(Vec::is_empty));
+        assert_eq!(app.core.review_comments[&keys[1]][0].path, "notes.txt");
+        assert!(
+            app.core
+                .review_comments
+                .get(&keys[0])
+                .is_none_or(Vec::is_empty)
+        );
         assert!(app.agent_view_mut(1).input.contains("rename"));
         assert_eq!(app.agent_view_mut(0).input, "");
         // 持ち主がもういなければ、映しているフォルダの持ち主に、取り違えないフルパスで伝える。
@@ -41278,7 +40866,7 @@ mod tests {
         assert_eq!(app.comment_owner(), None);
         harness.run_steps(2);
         write(&mut harness, "review_add_button");
-        let comments = &harness.state().review_comments[&keys[0]];
+        let comments = &harness.state().core.review_comments[&keys[0]];
         assert_eq!(comments[0].path, file.to_string_lossy());
     }
 
@@ -49726,19 +49314,14 @@ mod tests {
                 }),
             ));
             translations.set_auto(auto);
-            app.translations = std::cell::RefCell::new(translations);
+            app.core.translations = std::cell::RefCell::new(translations);
             app.core.channels[0].post(Member::User, body.to_owned(), None, vec![]);
             app.select_channel(0);
             let mut harness = frame_harness(app);
             harness.input_mut().time = Some(10.0);
             harness.run_steps(3);
             if !auto {
-                let ctx = harness.ctx.clone();
-                harness
-                    .state_mut()
-                    .translations
-                    .get_mut()
-                    .toggle(body, &ctx);
+                harness.state_mut().core.translations.get_mut().toggle(body);
             }
             for _ in crate::test_wait::tries() {
                 harness.run_steps(2);
@@ -54311,7 +53894,7 @@ mod tests {
         let second = "The second English post, written by an agent.";
         let third = "The third English post, which I will delete.";
         {
-            let translations = app.translations.get_mut();
+            let translations = app.core.translations.get_mut();
             translations.set_auto(true);
             translations.preload(
                 [first, second, third].map(|text| (text.to_owned(), format!("訳:{text}"))),
@@ -54319,8 +53902,8 @@ mod tests {
         }
         // 覚えた訳を出しているか。
         let shown = |app: &mut TanacodeApp, text: &str| {
-            let translations = app.translations.get_mut();
-            translations.request(text, &egui::Context::default());
+            let translations = app.core.translations.get_mut();
+            translations.request(text);
             matches!(
                 translations.shown(text),
                 crate::translate::Shown::Translated(_)
@@ -55512,7 +55095,7 @@ mod tests {
         let done = json!({ "state": "done" });
         let comment = json!({ "path": "tax.ts", "start": 2, "end": 3, "text": "名前を変更する" });
         assert_eq!(ask(&mut app, "code_comment", comment.clone()), done);
-        assert_eq!(app.review_comments[&key][0].quote, "b\nc");
+        assert_eq!(app.core.review_comments[&key][0].quote, "b\nc");
         // 開いたあとに短くなったファイルと、作業フォルダの外は断る
         let mut past = comment.clone();
         past["end"] = 99.into();
@@ -55538,7 +55121,7 @@ mod tests {
             !matches!(sent, crate::remote_app::SendOutcome::Refused { .. }),
             "{sent:?}"
         );
-        assert!(app.review_comments[&key].is_empty());
+        assert!(app.core.review_comments[&key].is_empty());
         let ChatItem::User(text) = &app.core.agents[0].items[0] else {
             panic!("依頼が出ていない");
         };
@@ -55751,7 +55334,7 @@ mod tests {
         // 設定フォルダは送らない
         assert!(!opened.to_string().contains("claude-config"));
         settle_import(&mut app, |app| {
-            let import = app.phone_tools.import.as_ref().unwrap();
+            let import = app.core.imports.phone.as_ref().unwrap();
             import.dialog.found.is_some()
         });
         let list = phone_screen(
@@ -55772,7 +55355,7 @@ mod tests {
         assert_eq!(take(&mut app, "nai"), "gone");
         assert_eq!(take(&mut app, "abc"), "loading");
         settle_import(&mut app, |app| {
-            let import = app.phone_tools.import.as_ref().unwrap();
+            let import = app.core.imports.phone.as_ref().unwrap();
             !import.dialog.reading
         });
         let done = phone_screen(&mut app, json!({ "kind": "import_wait" }));
@@ -55823,7 +55406,7 @@ mod tests {
         assert_eq!(ask(&mut app, "talk_builtin", builtin)["state"], "done");
         assert!(!app.core.agents[index].builtins.web_search);
         // おすすめは、見せた物にだけ答えられる
-        app.agent_view_mut(index).lsp_recommendation.offer = Some((
+        app.core.agents[index].lsp_recommendation.offer = Some((
             crate::plugin_cli::LspOffer {
                 id: "pyright-lsp@official".to_owned(),
                 marketplace: "official".to_owned(),
@@ -56097,7 +55680,7 @@ mod tests {
         let key = app.core.agents[0].key.clone();
         let ask = json!({ "kind": "talk_translate", "agent": key, "row": "r", "retry": false });
         assert_eq!(phone_screen(&mut app, ask.clone())["state"], "gone");
-        app.translations =
+        app.core.translations =
             std::cell::RefCell::new(crate::translate::Translations::with_runner(Some(
                 std::sync::Arc::new(|texts: &[String]| crate::translate::Outcome::Done {
                     texts: texts.iter().map(|_| "訳した文".to_owned()).collect(),
@@ -56115,7 +55698,7 @@ mod tests {
         let ask = json!({ "kind": "talk_translate", "agent": key, "row": row, "retry": false });
         assert_eq!(phone_screen(&mut app, ask.clone())["state"], "loading");
         for _ in crate::test_wait::tries() {
-            app.poll_translations();
+            app.on_core(Core::receive_translations);
             let value = phone_screen(&mut app, ask.clone());
             if value["state"] == "ready" {
                 assert_eq!(value["text"], "訳した文");
@@ -56124,6 +55707,66 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         panic!("訳が届かない");
+    }
+
+    #[test]
+    fn ウィンドウが隠れていても_スマホから頼んだ翻訳が届いて保存される() {
+        use serde_json::json;
+        let dir = workspace();
+        let data = tempfile::tempdir().unwrap();
+        let mut app = open_store(dir.path(), data.path());
+        app.core.translations =
+            std::cell::RefCell::new(crate::translate::Translations::with_runner(Some(
+                std::sync::Arc::new(|texts: &[String]| crate::translate::Outcome::Done {
+                    texts: texts.iter().map(|_| "訳した文".to_owned()).collect(),
+                }),
+            )));
+        let text = "Fixed the tax rate.";
+        app.core.agents[0].items.push(ChatItem::Assistant {
+            label: String::new(),
+            text: text.to_owned(),
+        });
+        let key = app.core.agents[0].key.clone();
+        phone_opens(&app, &key);
+        hidden_logic(&mut app, false);
+        let row = remote_conversation_json(&app, &key)["items"][0]["row"].clone();
+        let ask = json!({ "kind": "talk_translate", "agent": key, "row": row, "retry": false });
+        assert_eq!(phone_screen(&mut app, ask.clone())["state"], "loading");
+        crate::test_wait::until("隠れている間の翻訳", || {
+            hidden_logic(&mut app, false);
+            phone_screen(&mut app, ask.clone())["state"] == "ready"
+        });
+        let saved = app.core.db.as_ref().unwrap().translations().unwrap();
+        assert_eq!(saved, [(text.to_owned(), "訳した文".to_owned())]);
+    }
+
+    #[test]
+    fn 自動の翻訳は_ウィンドウが隠れている間は取り消さず_描いて画面に出なければ取り消す() {
+        let dir = workspace();
+        let mut app = empty_app(false, dir.path());
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        let mut translations = crate::translate::Translations::with_runner(Some(
+            std::sync::Arc::new(move |texts: &[String]| {
+                let _ = held.lock().unwrap().recv();
+                crate::translate::Outcome::Done {
+                    texts: texts.to_vec(),
+                }
+            }),
+        ));
+        let text = "This post is written in English.";
+        translations.set_auto(true);
+        translations.request(text);
+        app.core.translations = std::cell::RefCell::new(translations);
+        for _ in 0..10 {
+            hidden_logic(&mut app, false);
+        }
+        assert!(app.core.translations.borrow().state(text).is_some());
+        let mut harness = harness(app);
+        harness.run_steps(5);
+        let state = harness.state().core.translations.borrow();
+        assert!(state.state(text).is_none());
+        drop(release);
     }
 
     #[test]
@@ -60529,7 +60172,7 @@ mod tests {
     /// 裏の糸の結果が届くまで受け取り直します。
     fn settle_import(app: &mut TanacodeApp, done: impl Fn(&TanacodeApp) -> bool) {
         crate::test_wait::until("取り込みの結果が届く", || {
-            app.finish_imports();
+            app.on_core(Core::finish_imports);
             done(app)
         });
     }
@@ -60584,12 +60227,14 @@ mod tests {
         app.open_import();
         // 既定は今見ているチャンネル
         let channel = app.core.channels[0].id.clone();
-        assert_eq!(app.importing.as_ref().unwrap().channel, channel);
+        assert_eq!(app.core.imports.mac.as_ref().unwrap().channel, channel);
         settle_import(&mut app, |app| {
-            app.importing.as_ref().unwrap().found.is_some()
+            app.core.imports.mac.as_ref().unwrap().found.is_some()
         });
         let ids: Vec<String> = app
-            .importing
+            .core
+            .imports
+            .mac
             .as_ref()
             .unwrap()
             .found
@@ -60600,12 +60245,12 @@ mod tests {
             .collect();
         assert_eq!(ids, ["abc"]);
         // 選んで取り込む（読むのは裏）
-        let mut dialog = app.importing.take().unwrap();
+        let mut dialog = app.core.imports.mac.take().unwrap();
         dialog.selected = Some("abc".to_owned());
-        app.begin_import(&mut dialog, true);
+        app.core.begin_import(&mut dialog, true);
         assert!(dialog.reading);
-        app.importing = Some(dialog);
-        settle_import(&mut app, |app| app.importing.is_none());
+        app.core.imports.mac = Some(dialog);
+        settle_import(&mut app, |app| app.core.imports.mac.is_none());
         assert_eq!(app.core.agents.len(), before + 1);
         let index = app.core.agents.len() - 1;
         let agent = &app.core.agents[index];
@@ -60640,10 +60285,12 @@ mod tests {
         drop(saved);
         app.open_import();
         settle_import(&mut app, |app| {
-            app.importing.as_ref().unwrap().found.is_some()
+            app.core.imports.mac.as_ref().unwrap().found.is_some()
         });
         assert!(
-            app.importing
+            app.core
+                .imports
+                .mac
                 .as_ref()
                 .unwrap()
                 .found
@@ -60666,8 +60313,10 @@ mod tests {
             .unwrap();
         let count = app.core.agents.len();
         assert!(
-            app.create_imported_agent("claude", &channel, &found, imported, true)
-                .is_err()
+            app.on_core(
+                |core| core.create_imported_agent("claude", &channel, &found, imported, true)
+            )
+            .is_err()
         );
         assert_eq!(app.core.agents.len(), count);
         assert_eq!(app.current(), index);
@@ -60720,10 +60369,12 @@ mod tests {
         assert_eq!(app.core.agents[0].provider_session, None);
         app.open_import();
         settle_import(&mut app, |app| {
-            app.importing.as_ref().unwrap().found.is_some()
+            app.core.imports.mac.as_ref().unwrap().found.is_some()
         });
         let ids: Vec<&str> = app
-            .importing
+            .core
+            .imports
+            .mac
             .as_ref()
             .unwrap()
             .found
@@ -60762,27 +60413,30 @@ mod tests {
         app.core.channels.push(open);
         app.set_view(View::Channel(0));
         app.open_import();
-        assert_eq!(app.importing.as_ref().unwrap().channel, "open-channel");
+        assert_eq!(
+            app.core.imports.mac.as_ref().unwrap().channel,
+            "open-channel"
+        );
         settle_import(&mut app, |app| {
-            app.importing.as_ref().unwrap().found.is_some()
+            app.core.imports.mac.as_ref().unwrap().found.is_some()
         });
         // 1 つ目の窓で「取り込む」を押し、結果が届く前に窓を開き直す
-        let mut first = app.importing.take().unwrap();
+        let mut first = app.core.imports.mac.take().unwrap();
         first.selected = Some("abc".to_owned());
-        app.begin_import(&mut first, true);
+        app.core.begin_import(&mut first, true);
         app.open_import();
-        let second = app.importing.as_ref().unwrap().generation;
+        let second = app.core.imports.mac.as_ref().unwrap().generation;
         assert_ne!(second, first.generation);
         let count = app.core.agents.len();
         settle_import(&mut app, |app| app.core.agents.len() == count + 1);
         // 作れた会話は取り込まれるが、今の窓（2 つ目）は閉じず、触れない
-        let current = app.importing.as_ref().unwrap();
+        let current = app.core.imports.mac.as_ref().unwrap();
         assert_eq!(current.generation, second);
         assert!(current.error.is_none() && !current.reading);
         let index = app.core.agents.len() - 1;
         assert_eq!(app.core.agents[index].channel, "open-channel");
         // 大きすぎる会話ログの大きさは、MB で小数 1 桁
-        let text = app.import_error_text(&provider::ImportError::TooLarge(
+        let text = app.core.import_error_text(&provider::ImportError::TooLarge(
             provider::MAX_TRANSCRIPT_BYTES + 100 * 1024,
         ));
         assert!(text.contains("50.1") && text.contains("50.0"), "{text}");
@@ -60807,19 +60461,22 @@ mod tests {
         );
         app.open_import();
         settle_import(&mut app, |app| {
-            app.importing.as_ref().unwrap().found.is_some()
+            app.core.imports.mac.as_ref().unwrap().found.is_some()
         });
         let count = app.core.agents.len();
-        let mut dialog = app.importing.take().unwrap();
+        let mut dialog = app.core.imports.mac.take().unwrap();
         dialog.selected = Some("moved".to_owned());
-        app.begin_import(&mut dialog, true);
-        app.importing = Some(dialog);
-        settle_import(&mut app, |app| !app.importing.as_ref().unwrap().reading);
-        let dialog = app.importing.as_ref().unwrap();
+        app.core.begin_import(&mut dialog, true);
+        app.core.imports.mac = Some(dialog);
+        settle_import(&mut app, |app| {
+            !app.core.imports.mac.as_ref().unwrap().reading
+        });
+        let dialog = app.core.imports.mac.as_ref().unwrap();
         assert_eq!(
             dialog.error.as_deref(),
             Some(
-                app.import_error_text(&provider::ImportError::MissingFolder(gone.clone()))
+                app.core
+                    .import_error_text(&provider::ImportError::MissingFolder(gone.clone()))
                     .as_str()
             )
         );
@@ -62059,7 +61716,7 @@ mod tests {
 
     /// プラグインを入れる操作が、裏で終わった形にする。
     fn finish_plugin(app: &mut TanacodeApp, ok: bool) {
-        let target = app.plugin_target(app.current()).unwrap();
+        let target = app.core.plugin_target(app.current()).unwrap();
         let action = crate::plugin_cli::Action {
             plugin: "x@m".to_owned(),
             accept: None,
@@ -62071,7 +61728,7 @@ mod tests {
             shown: None,
         };
         let items = app.agent().items.len();
-        app.finish_plugin_action(target, action, Ok(outcome), false);
+        app.on_core(|core| core.finish_plugin_action(target, action, Ok(outcome), false));
         assert_eq!(app.agent().items.len(), items + 1);
     }
 
@@ -65150,7 +64807,7 @@ mod tests {
         app.agent_mut().busy = true;
         app.send_prompt(&asked, 1.0);
         let key = app.agent().key.clone();
-        app.review_comments.insert(
+        app.core.review_comments.insert(
             key,
             vec![ReviewComment {
                 path: "a.rs".to_owned(),
@@ -65430,6 +65087,9 @@ mod columns_tests;
 #[cfg(test)]
 #[path = "perf_bench.rs"]
 mod perf_bench;
+#[cfg(test)]
+#[path = "phone_sample_tests.rs"]
+mod phone_sample_tests;
 #[cfg(test)]
 #[path = "steer_tests.rs"]
 mod steer_tests;

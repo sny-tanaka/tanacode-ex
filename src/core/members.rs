@@ -704,8 +704,7 @@ impl Core {
         // `/名前` のスキルの確認を待っていた依頼は始めない（戻したときに、思わぬときに始まらないように）。
         self.drop_waiting_skills(index);
         // プラグインのコマンドの確認も捨てて知らせる（戻したときに、思わぬフォルダで動かさない）。
-        self.effects
-            .push(Effect::PluginCommandsDropped(key.clone()));
+        self.drop_plugin_commands(index);
         // MCP のログイン・キーを待つ印を消す（アーカイブしたエージェントは起こさない）。
         self.agents[index].mcp_waits = crate::mcp_tools::McpWaits::default();
         // 立ち上げたままの CLI を閉じる（元に戻したら、次の依頼で `--resume` で起こし直す）。

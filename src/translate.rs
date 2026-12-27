@@ -452,7 +452,7 @@ pub(crate) struct Translations {
     originals: Bounded<()>,
     /// 自動で訳し始めて、まだ届いていないものと、最後に画面に出たフレーム。
     seen: HashMap<String, u64>,
-    /// `poll` を呼んだ数（フレームの数）。
+    /// `next_frame` を呼んだ数（描いた回数）。
     frame: u64,
     /// 訳すか（日本語でない文か）を判定した結果（キーは原文）。
     judged: HashMap<String, bool>,
@@ -624,7 +624,7 @@ impl Translations {
 
     /// 自動で訳すとき、画面に出たブロックで呼びます。まだ訳していなければ、覚えた訳を出すか、裏で訳し始めます。
     /// 訳せなかったものは訳し直しません（`retry` で訳し直す）。
-    pub(crate) fn request(&mut self, text: &str, ctx: &eframe::egui::Context) {
+    pub(crate) fn request(&mut self, text: &str) {
         if !self.auto {
             return;
         }
@@ -635,22 +635,22 @@ impl Translations {
         if self.states.contains(text) {
             return;
         }
-        if self.open_or_start(text, ctx) {
+        if self.open_or_start(text) {
             self.seen.insert(text.to_owned(), self.frame);
         }
     }
 
     /// 訳せなかったものを訳し直します（翻訳データを入れたあとなど）。
-    pub(crate) fn retry(&mut self, text: &str, ctx: &eframe::egui::Context) {
+    pub(crate) fn retry(&mut self, text: &str) {
         if matches!(self.states.get(text), Some(State::Failed(_))) {
             self.states.remove(text);
-            self.open_or_start(text, ctx);
+            self.open_or_start(text);
         }
     }
 
     /// ボタンを押したとき。開いていれば閉じ、訳した文があれば開き、無ければ訳し始めます
     /// （訳せなかったあとは、翻訳データを入れたあとなどのために、そのまま訳し直します）。
-    pub(crate) fn toggle(&mut self, text: &str, ctx: &eframe::egui::Context) {
+    pub(crate) fn toggle(&mut self, text: &str) {
         match self.states.get(text) {
             Some(State::Loading) => return,
             Some(State::Open(_)) => {
@@ -659,11 +659,11 @@ impl Translations {
             }
             _ => {}
         }
-        self.open_or_start(text, ctx);
+        self.open_or_start(text);
     }
 
     /// 覚えた訳があれば開き、無ければ裏の順番に入れます。順番に入れたら真。
-    fn open_or_start(&mut self, text: &str, ctx: &eframe::egui::Context) -> bool {
+    fn open_or_start(&mut self, text: &str) -> bool {
         if let Some(cached) = self.cache.get(text).cloned() {
             self.states.insert(text, State::Open(cached));
             return false;
@@ -682,7 +682,6 @@ impl Translations {
         if self.jobs.is_none() {
             let (jobs, queue) = mpsc::channel::<(String, Vec<String>)>();
             let (done, results) = mpsc::channel();
-            let repaint = ctx.clone();
             let wanted = self.wanted.clone();
             std::thread::spawn(move || {
                 for (key, texts) in queue {
@@ -695,7 +694,7 @@ impl Translations {
                     if done.send((key, outcome)).is_err() {
                         break;
                     }
-                    repaint.request_repaint();
+                    crate::wake::wake();
                 }
             });
             self.jobs = Some(jobs);
@@ -732,9 +731,9 @@ impl Translations {
         }
     }
 
-    /// 届いた訳文を受け取ります（描く前に毎フレーム呼びます）。自動で訳し始めて、しばらく画面に出ていないものは取り消します
-    /// （また画面に出たら訳し始める）。
-    pub(crate) fn poll(&mut self) {
+    /// 描く前に毎回呼びます。自動で訳し始めて、しばらく画面に出ていないものは取り消します（また画面に出たら訳し始める）。
+    /// ウィンドウが隠れていて描かない間は、数えも取り消しもしません。
+    pub(crate) fn next_frame(&mut self) {
         self.frame += 1;
         let frame = self.frame;
         let unseen: HashSet<String> = self
@@ -746,6 +745,10 @@ impl Translations {
         if !unseen.is_empty() {
             self.cancel_where(|key| unseen.contains(key));
         }
+    }
+
+    /// 届いた訳文を受け取ります。描いていない間も、コアが毎回呼びます。
+    pub(crate) fn receive(&mut self) {
         let Some(results) = &self.results else {
             return;
         };
@@ -774,6 +777,13 @@ impl Translations {
     /// 訳し終わって、まだ残していないもの（原文と訳）を渡し、空にします。呼ぶ側がデータベースに残します。
     pub(crate) fn take_fresh(&mut self) -> Vec<(String, String)> {
         std::mem::take(&mut self.fresh)
+    }
+
+    /// 描くときと同じ順に、届いた訳文を受け取り、回数を進める（テスト用）。
+    #[cfg(test)]
+    fn poll(&mut self) {
+        self.receive();
+        self.next_frame();
     }
 
     /// 順番を待っているものの数（テスト用）。
@@ -914,9 +924,8 @@ mod tests {
             }
         });
         let mut translations = Translations::with_runner(Some(runner));
-        let ctx = eframe::egui::Context::default();
         let text = "- First line of the reply\n- Second line";
-        translations.toggle(text, &ctx);
+        translations.toggle(text);
         assert_eq!(translations.state(text), Some(&State::Loading));
         let started = Instant::now();
         while translations.state(text) == Some(&State::Loading) {
@@ -930,9 +939,9 @@ mod tests {
                 "- 訳:First line of the reply\n- 訳:Second line".to_owned()
             ))
         );
-        translations.toggle(text, &ctx);
+        translations.toggle(text);
         assert_eq!(translations.state(text), None);
-        translations.toggle(text, &ctx);
+        translations.toggle(text);
         assert!(matches!(translations.state(text), Some(State::Open(_))));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
@@ -960,13 +969,12 @@ mod tests {
 
     /// 訳し終わるまで待ちます（自動で訳すときは、画面に出し続けている形にする）。
     fn wait(translations: &mut Translations, text: &str) {
-        let ctx = eframe::egui::Context::default();
         let started = Instant::now();
         while matches!(translations.state(text), Some(State::Loading)) {
             assert!(started.elapsed() < crate::test_wait::LIMIT);
             std::thread::sleep(Duration::from_millis(10));
             translations.poll();
-            translations.request(text, &ctx);
+            translations.request(text);
         }
     }
 
@@ -994,12 +1002,11 @@ mod tests {
     fn 自動を切ったあとに届いた訳は開かずに覚えて残すだけで_待っているものは訳さない() {
         let (runner, open, calls) = gated();
         let mut translations = Translations::with_runner(Some(runner));
-        let ctx = eframe::egui::Context::default();
         translations.set_auto(true);
         let first = "The first English post on the screen.";
         let second = "The second English post on the screen.";
-        translations.request(first, &ctx);
-        translations.request(second, &ctx);
+        translations.request(first);
+        translations.request(second);
         // 1 つ目を訳している間に切る。
         let started = Instant::now();
         while calls.load(std::sync::atomic::Ordering::SeqCst) == 0 {
@@ -1033,13 +1040,12 @@ mod tests {
     fn 画面の外に流れたものは取り消し_また出たら訳し始める() {
         let (runner, open, calls) = gated();
         let mut translations = Translations::with_runner(Some(runner));
-        let ctx = eframe::egui::Context::default();
         translations.set_auto(true);
         let texts: Vec<String> = (0..5)
             .map(|index| format!("English post number {index} in a long channel."))
             .collect();
         for text in &texts {
-            translations.request(text, &ctx);
+            translations.request(text);
         }
         // どれも画面に出なくなった（request を呼ばずにフレームが進む）。
         for _ in 0..=UNSEEN_FRAMES + 1 {
@@ -1055,7 +1061,7 @@ mod tests {
         assert!(calls.load(std::sync::atomic::Ordering::SeqCst) <= 1);
         // また画面に出たら訳し始める。
         let calls_before = calls.load(std::sync::atomic::Ordering::SeqCst);
-        translations.request(&texts[4], &ctx);
+        translations.request(&texts[4]);
         assert!(matches!(
             translations.state(&texts[4]),
             Some(State::Loading) | Some(State::Open(_))
@@ -1080,7 +1086,7 @@ mod tests {
         translations.set_auto(true);
         let text = "A post that will be deleted later on.";
         translations.preload([(text.to_owned(), "消す投稿。".to_owned())]);
-        translations.request(text, &eframe::egui::Context::default());
+        translations.request(text);
         assert_eq!(translations.shown(text), Shown::Translated("消す投稿。"));
         translations.forget(text);
         assert_eq!(translations.state(text), None);
@@ -1106,13 +1112,12 @@ mod tests {
             }
         });
         let mut translations = Translations::with_runner(Some(runner));
-        let ctx = eframe::egui::Context::default();
         let text = "This post was written in English by someone.";
         // 切のときは訳し始めない。
-        translations.request(text, &ctx);
+        translations.request(text);
         assert_eq!(translations.state(text), None);
         translations.set_auto(true);
-        translations.request(text, &ctx);
+        translations.request(text);
         assert_eq!(translations.shown(text), Shown::Original);
         wait(&mut translations, text);
         let expected = format!("訳:{text}");
@@ -1132,12 +1137,12 @@ mod tests {
         translations.set_auto(false);
         assert_eq!(translations.shown(text), Shown::Original);
         translations.set_auto(true);
-        translations.request(text, &ctx);
+        translations.request(text);
         assert_eq!(translations.shown(text), Shown::Translated(&expected));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         // 本文が直されたら、別の文として訳し直す。
         let edited = "This post was edited in English by someone.";
-        translations.request(edited, &ctx);
+        translations.request(edited);
         wait(&mut translations, edited);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
@@ -1156,23 +1161,22 @@ mod tests {
         });
         let mut translations = Translations::with_runner(Some(runner));
         translations.set_auto(true);
-        let ctx = eframe::egui::Context::default();
         let saved = "Saved translation from the last run.";
         translations.preload([(saved.to_owned(), "前に訳した文。".to_owned())]);
-        translations.request(saved, &ctx);
+        translations.request(saved);
         assert_eq!(
             translations.shown(saved),
             Shown::Translated("前に訳した文。")
         );
         let text = "This one cannot be translated right now.";
-        translations.request(text, &ctx);
+        translations.request(text);
         wait(&mut translations, text);
         assert!(matches!(translations.state(text), Some(State::Failed(_))));
         assert_eq!(translations.shown(text), Shown::Original);
-        translations.request(text, &ctx);
+        translations.request(text);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         // 「訳し直す」は訳し直す。
-        translations.retry(text, &ctx);
+        translations.retry(text);
         wait(&mut translations, text);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert!(translations.take_fresh().is_empty());

@@ -9,8 +9,10 @@
 
 use super::*;
 use crate::archive_retention::Retention;
+use crate::core::{
+    CliError, ProblemLevel, SectionPlace, failure_text, plugin_sections, short_folder_name,
+};
 use crate::remote_app::{SettingsDeed, SettingsRequest};
-use plugin_panel::{CliError, ProblemLevel, SectionPlace};
 use serde_json::{Value, json};
 
 fn refused(reason: String) -> Value {
@@ -55,7 +57,7 @@ impl TanacodeApp {
                 effort.as_deref(),
             ),
             SettingsDeed::CheckPlugins => {
-                self.recheck_all_plugin_folders();
+                self.on_core(Core::recheck_all_plugin_folders);
                 json!({ "state": "done" })
             }
         };
@@ -100,7 +102,7 @@ impl TanacodeApp {
             ),
         ] }),
         );
-        let translates = self.translations.borrow().available();
+        let translates = self.core.translations.borrow().available();
         sections.push(
             json!({ "id": "translate", "title": t("translate_section"), "rows": [
             switch(
@@ -275,13 +277,14 @@ impl TanacodeApp {
     fn plugins_for_phone(&self) -> Value {
         let l = &self.core.l;
         let mut rows = vec![note(l.t("plugins_in_terminal"))];
-        if self.plugin_panel.folders.is_empty() {
+        if self.core.plugins.folders.is_empty() {
             rows.push(note(l.t("mcp_no_workspace")));
         } else {
-            rows.push(json!({ "type": "check_plugins", "busy": self.plugin_panel.busy() }));
-            let shown = plugin_panel::plugin_sections(l, &self.plugin_panel);
+            rows.push(json!({ "type": "check_plugins", "busy": self.core.plugins.busy() }));
+            let shown = plugin_sections(l, &self.core.plugins);
             let all_read = self
-                .plugin_panel
+                .core
+                .plugins
                 .folders
                 .values()
                 .all(|folder| matches!(folder.listing, Some(Ok(_))));
@@ -294,16 +297,14 @@ impl TanacodeApp {
                 }
                 let place = match &section.place {
                     SectionPlace::User => l.t("plugins_user_place"),
-                    SectionPlace::Folder { workspace, .. } => {
-                        plugin_panel::short_folder_name(workspace)
-                    }
+                    SectionPlace::Folder { workspace, .. } => short_folder_name(workspace),
                 };
                 rows.push(json!({ "type": "place", "text": place }));
                 match &section.failure {
                     Some(CliError::Missing) => rows.push(note(l.t("plugin_cli_missing"))),
                     Some(CliError::Failed(failure)) => rows.push(json!({
                         "type": "problem",
-                        "text": plugin_panel::failure_text(l, failure),
+                        "text": failure_text(l, failure),
                         "lines": [],
                     })),
                     None => {}
@@ -339,9 +340,9 @@ impl TanacodeApp {
             }
             "usage_resume" => self.set_usage_resume(on?),
             "auto_translate" => {
-                let on = on.filter(|_| self.translations.borrow().available())?;
+                let on = on.filter(|_| self.core.translations.borrow().available())?;
                 self.core.settings.auto_translate = on;
-                self.translations.get_mut().set_auto(on);
+                self.core.translations.get_mut().set_auto(on);
                 self.save_settings();
             }
             "auto_compact" => {

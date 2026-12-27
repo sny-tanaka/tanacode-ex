@@ -8,20 +8,12 @@
 //! `app` の子のモジュールです。
 
 use super::*;
-use crate::import::ImportDialog;
+use crate::core::PhoneImport;
 use crate::remote_app::{ImportDeed, ImportRequest};
 use serde_json::{Value, json};
 
 /// 一度に出す会話の数（多いときは、絞り込みの語で探してもらう）。
 const SHOWN: usize = 50;
-
-/// スマホで開いている取り込み。
-#[derive(Default)]
-pub(super) struct PhoneImport {
-    pub(super) dialog: ImportDialog,
-    /// 取り込んで作ったエージェントの鍵。
-    pub(super) made: Option<String>,
-}
 
 impl TanacodeApp {
     pub(super) fn answer_import_request(&mut self, request: &ImportRequest) {
@@ -39,6 +31,7 @@ impl TanacodeApp {
 
     fn open_phone_import(&mut self, connection: Option<&str>) -> Value {
         let connections: Vec<(String, String)> = self
+            .core
             .claude_connections()
             .into_iter()
             .map(|profile| (profile.id.clone(), profile.name.clone()))
@@ -49,11 +42,11 @@ impl TanacodeApp {
             .or(connections.first())
             .map(|(id, _)| id.clone());
         if let Some(chosen) = &chosen {
-            let generation = self.next_import_generation();
+            let generation = self.core.next_import_generation();
             let mut import = PhoneImport::default();
             import.dialog.restart(chosen.clone(), generation);
-            self.phone_tools.import = Some(import);
-            self.start_import_list(generation);
+            self.core.imports.phone = Some(import);
+            self.on_core(|core| core.start_import_list(generation));
         }
         let named = |(id, label): &(String, String)| json!({ "id": id, "label": label });
         let channels: Vec<Value> = self
@@ -72,7 +65,7 @@ impl TanacodeApp {
     }
 
     fn phone_import_list(&mut self, query: &str) -> Value {
-        let Some(import) = &mut self.phone_tools.import else {
+        let Some(import) = &mut self.core.imports.phone else {
             return json!({ "state": "gone" });
         };
         import.dialog.query = query.to_owned();
@@ -103,7 +96,7 @@ impl TanacodeApp {
         {
             return json!({ "state": "refused", "reason": self.core.l.t("import_channel_missing") });
         }
-        let Some(mut import) = self.phone_tools.import.take() else {
+        let Some(mut import) = self.core.imports.phone.take() else {
             return gone;
         };
         if !import.dialog.reading {
@@ -113,17 +106,17 @@ impl TanacodeApp {
             // 絞り込みを打ち直していても、見せた会話なら取り込む。
             import.dialog.query.clear();
             if import.dialog.chosen().is_none() {
-                self.phone_tools.import = Some(import);
+                self.core.imports.phone = Some(import);
                 return gone;
             }
-            self.begin_import(&mut import.dialog, false);
+            self.on_core(|core| core.begin_import(&mut import.dialog, false));
         }
-        self.phone_tools.import = Some(import);
+        self.core.imports.phone = Some(import);
         self.phone_import_result()
     }
 
     fn phone_import_result(&self) -> Value {
-        match &self.phone_tools.import {
+        match &self.core.imports.phone {
             None => json!({ "state": "gone" }),
             Some(import) if import.dialog.reading => json!({ "state": "loading" }),
             Some(import) => match (&import.made, &import.dialog.error) {

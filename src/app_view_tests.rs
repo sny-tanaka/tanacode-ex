@@ -379,7 +379,7 @@ fn 見えていない行の鍵を作るのに_ツールの出力を全部は読�
             (&item, false),
             false,
             (&HashSet::new(), &HashSet::new()),
-            &app.translations,
+            &app.core.translations,
         );
         (key, start.elapsed())
     };

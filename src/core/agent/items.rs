@@ -47,6 +47,11 @@ impl ChatItems {
         self.rows.iter().map(|row| &**row)
     }
 
+    /// `at` 番目より前の行。`iter().take(at).rev()` と違い、後ろの行をたどらずに、近い行から戻れます。
+    pub(crate) fn before(&self, at: usize) -> impl DoubleEndedIterator<Item = &ChatItem> {
+        self.rows[..at].iter().map(|row| &**row)
+    }
+
     pub(crate) fn get(&self, at: usize) -> Option<&ChatItem> {
         self.rows.get(at).map(|row| &**row)
     }
@@ -209,6 +214,39 @@ mod tests {
         assert_eq!(Arc::as_ptr(&alone.rows[0]), before);
     }
 
+    #[test]
+    fn 渡した後に前へ加えても外しても_残る行は複製せず_渡した分は変わらない() {
+        let user = |text: &str| ChatItem::User(text.to_owned());
+        let texts = |rows: &[Arc<ChatItem>]| -> Vec<String> {
+            rows.iter().map(|row| said(row).to_owned()).collect()
+        };
+        let mut items = ChatItems::from(vec![user("3"), user("4")]);
+        let (shown, rev) = (items.share(), items.rev());
+        items.prepend(["1", "2"].map(user).into_iter());
+        assert_ne!(items.rev(), rev);
+        assert_eq!(texts(&items.share()), ["1", "2", "3", "4"]);
+        assert_eq!(texts(&shown), ["3", "4"]);
+        let before: Vec<&str> = items.before(3).rev().map(said).collect();
+        assert_eq!(before, ["3", "2", "1"]);
+        let now = items.share();
+        assert!(Arc::ptr_eq(&now[2], &shown[0]) && Arc::ptr_eq(&now[3], &shown[1]));
+
+        let (shown, rev) = (now, items.rev());
+        assert_eq!(said(&items.remove(1)), "2");
+        assert_ne!(items.rev(), rev);
+        let rev = items.rev();
+        assert_eq!(items.pop().as_ref().map(said), Some("4"));
+        assert_ne!(items.rev(), rev);
+        assert_eq!(texts(&shown), ["1", "2", "3", "4"]);
+        let now = items.share();
+        assert_eq!(texts(&now), ["1", "3"]);
+        assert!(Arc::ptr_eq(&now[0], &shown[0]) && Arc::ptr_eq(&now[1], &shown[2]));
+        let mut empty = ChatItems::new();
+        let rev = empty.rev();
+        assert!(empty.pop().is_none());
+        assert_eq!(empty.rev(), rev);
+    }
+
     fn said(item: &ChatItem) -> &str {
         match item {
             ChatItem::User(text) | ChatItem::Assistant { text, .. } => text,
@@ -226,6 +264,10 @@ mod tests {
             is_error: false,
             patch: None,
         };
+        let progress = |id: &str, text: &str| UiEvent::ToolProgress {
+            id: id.to_owned(),
+            text: text.to_owned(),
+        };
         for event in [
             started("t1"),
             UiEvent::Delta("応答".to_owned()),
@@ -238,21 +280,19 @@ mod tests {
         for (event, changed) in [
             // 前のまとまりの 1 つが終わる。
             (finished("t1"), vec![0]),
+            (progress("t2", "途中"), vec![2]),
+            (progress("t2", "途中"), vec![]),
             (finished("t2"), vec![2]),
             (UiEvent::Thinking("続き".to_owned()), vec![3]),
+            (UiEvent::Thinking(String::new()), vec![]),
             // 無いツールの出来事と、考えの後の空の続きは、何も変えない。
             (finished("無い"), vec![]),
             (UiEvent::Delta("\n".to_owned()), vec![]),
             // 終わったツールに遅れて届いた進み具合も同じ。
-            (
-                UiEvent::ToolProgress {
-                    id: "t1".to_owned(),
-                    text: "遅れた".to_owned(),
-                },
-                vec![],
-            ),
+            (progress("t1", "遅れた"), vec![]),
             (UiEvent::Delta("次".to_owned()), vec![4]),
             (UiEvent::Delta("の文".to_owned()), vec![4]),
+            (UiEvent::Delta(String::new()), vec![]),
         ] {
             let (shown, rev) = (agent.items.share(), agent.items.rev());
             agent.apply(event, 2.0, &l);

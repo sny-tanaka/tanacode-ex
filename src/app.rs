@@ -210,8 +210,7 @@ fn reply_head_shown(items: &ChatItems, index: usize) -> bool {
         return false;
     };
     items
-        .iter()
-        .take(index)
+        .before(index)
         .rev()
         // 依頼の区切り: 人の依頼・メンション・圧縮の知らせ（圧縮の依頼は知らせの行で始まる）。
         .take_while(|item| {

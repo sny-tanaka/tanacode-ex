@@ -1229,7 +1229,10 @@ impl Agent {
             UiEvent::Delta(delta) => {
                 match self.items.last() {
                     Some(ChatItem::Assistant { .. }) => {
-                        if let Some(ChatItem::Assistant { text, .. }) = self.items.last_mut() {
+                        // 空の続きでは、行を複製しないよう取り出さない。
+                        if !delta.is_empty()
+                            && let Some(ChatItem::Assistant { text, .. }) = self.items.last_mut()
+                        {
                             text.push_str(&delta);
                         }
                     }
@@ -1244,10 +1247,12 @@ impl Agent {
                 self.news += 1;
             }
             UiEvent::Thinking(delta) => {
-                if let Some(ChatItem::Thinking(_)) = self.items.last()
-                    && let Some(ChatItem::Thinking(text)) = self.items.last_mut()
-                {
-                    text.push_str(&delta);
+                if let Some(ChatItem::Thinking(_)) = self.items.last() {
+                    if !delta.is_empty()
+                        && let Some(ChatItem::Thinking(text)) = self.items.last_mut()
+                    {
+                        text.push_str(&delta);
+                    }
                 } else {
                     self.items.push(ChatItem::Thinking(delta));
                 }
@@ -1311,8 +1316,9 @@ impl Agent {
                 self.news += 1;
             }
             UiEvent::ToolProgress { id, text } => {
-                // 終わったあとに遅れて届いた進み具合で、結果を上書きしない。
-                if let Some(row) = self.tool_row_mut(&id, |row| row.state == ToolState::Running) {
+                // 終わったあとに遅れて届いた進み具合で、結果を上書きしない。前と同じ進み具合では何も変えない。
+                let news = |row: &ToolRow| row.state == ToolState::Running && *row.output != *text;
+                if let Some(row) = self.tool_row_mut(&id, news) {
                     row.output = text.into();
                 }
             }

@@ -59,8 +59,8 @@ macro_rules! public_part {
 ///
 /// - `copied`: [`crate::core::Agent`] の同じ名前の項目を複製します。
 /// - `made`: `Agent` の中だけで決まる値を計算します。
-/// - `live`: `Agent` を書き換えなくても変わる値です。停止の合図、MCP の接続、バックグラウンドのコマンドのように、ほかと
-///   共有する値（`Arc` の中の `Atomic` や `Mutex`）を読む物は、必ずここに入れます。公開のたびに全員の分を比べるので、
+/// - `live`: `Agent` を書き換えなくても変わる値です。停止の合図、MCP の接続のように、ほかと共有する値
+///   （`Arc` の中の `Atomic` や `Mutex`）を読む物は、必ずここに入れます。公開のたびに全員の分を比べるので、
 ///   軽い計算だけにします。
 ///
 /// 会話の行のような大きい物は、どれにも入れません。
@@ -89,10 +89,15 @@ macro_rules! agent_part {
                 }
             }
 
-            /// `agent` の今の内容と同じか（複製せずに、項目ごとに比べる）。
+            /// `copied` と `made` が、`agent` の今の内容と同じか（複製せずに、項目ごとに比べる）。
             pub(super) fn shows(&self, _agent: &$crate::core::Agent) -> bool {
                 $(self.$copied == _agent.$copied &&)*
                 $(self.$made == ($make as fn(&$crate::core::Agent) -> $made_type)(_agent) &&)*
+                true
+            }
+
+            /// `live` が、今の値と同じか。
+            pub(super) fn shows_live(&self, _agent: &$crate::core::Agent) -> bool {
                 $(self.$live == ($read as fn(&$crate::core::Agent) -> $live_type)(_agent) &&)*
                 true
             }

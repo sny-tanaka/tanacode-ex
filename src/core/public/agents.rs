@@ -71,7 +71,7 @@ impl AgentHead {
         })
     }
 
-    /// `agent` の今の内容と同じか。
+    /// `agent` の今の内容と同じか（`live` は除く）。
     pub(super) fn shows(&self, agent: &Agent) -> bool {
         self.common.shows(agent)
             && self.lists.shows(agent)
@@ -79,5 +79,15 @@ impl AgentHead {
             && self.talk.shows(agent)
             && self.input.shows(agent)
             && self.dialogs.shows(agent)
+    }
+
+    /// `Agent` を書き換えなくても変わる項目が、今の値と同じか。
+    pub(super) fn shows_live(&self, agent: &Agent) -> bool {
+        self.common.shows_live(agent)
+            && self.lists.shows_live(agent)
+            && self.threads.shows_live(agent)
+            && self.talk.shows_live(agent)
+            && self.input.shows_live(agent)
+            && self.dialogs.shows_live(agent)
     }
 }

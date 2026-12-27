@@ -441,9 +441,11 @@ impl Core {
     /// 場所（スレッドの根。チャンネル直下なら `None`）を最後の投稿まで読んだことにし、印が動いたら書きます。
     pub(crate) fn read_to_end(&mut self, index: usize, root: Option<&str>) {
         let place = channel::ReadPlace::of(root);
-        if !self.channels[index].mark_read(place) {
+        // 見ている間は毎回呼ばれるので、読んだ所が動くときだけ書き換える。
+        if self.channels[index].unread_end(place).is_none() {
             return;
         }
+        self.channels[index].mark_read(place);
         let id = self.channels[index].id.clone();
         // 古いアーカイブとして消したチャンネルは書かない（`save_channel` と同じ）。
         if self.deleted_channels.contains(&id) {

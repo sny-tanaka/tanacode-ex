@@ -935,13 +935,8 @@ pub(super) fn irreversible_kind(name: &str, args: &[String]) -> Option<Irreversi
                     .any(|arg| arg == "--push" || arg == "--push=true"))
             .then_some(Irreversible::Publish)
         })
-        .or_else(|| {
-            (name == "fastlane" && !harmless_lane(&words))
-                .then_some(Irreversible::Deploy)
-        })
-        .or_else(|| {
-            (name == "aws" && sends_to_s3(&words)).then_some(Irreversible::SendFile)
-        })
+        .or_else(|| (name == "fastlane" && !harmless_lane(&words)).then_some(Irreversible::Deploy))
+        .or_else(|| (name == "aws" && sends_to_s3(&words)).then_some(Irreversible::SendFile))
         .or_else(|| {
             // 引数なしの `vercel` は反映する。
             (name == "vercel"

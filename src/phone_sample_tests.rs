@@ -423,6 +423,7 @@ impl Sample {
             (r"\b[0-9a-f]{16}\b", "<mark>"),
             (r"\b1[789]\d{8}\b", "\"<now>\""),
             (r"\d{4}/\d{1,2}/\d{1,2} \d{1,2}:\d{2}", "<clock>"),
+            (r" · (\d{1,2}/\d{1,2} )?\d{1,2}:\d{2}", " · <clock>"),
         ] {
             text = Regex::new(pattern)
                 .unwrap()
@@ -562,6 +563,7 @@ fn 公開する内容は_スマホが何も開いていなければ一覧だけ�
 #[test]
 fn 公開する内容は_設定の画面も見本と同じ() {
     let mut sample = sample();
+    settle_plugins(&mut sample.app);
     let folder = std::fs::canonicalize(sample.dir.path()).unwrap();
     let mut check = plugin_panel::FolderCheck::default();
     check.listing = Some(Ok(crate::plugin_cli::parse_listing(
@@ -573,12 +575,137 @@ fn 公開する内容は_設定の画面も見本と同じ() {
     sample.app.plugin_panel.folders.insert(folder, check);
     let mut all = serde_json::Map::new();
     for kind in ["settings_open", "me_open"] {
-        let (sender, mut answer) = oneshot::channel();
-        let answer_to = crate::remote_app::Answer::to(sender);
-        let command: Command =
-            crate::remote_app::parse_screen_command(&json!({ "kind": kind }), answer_to).unwrap();
-        sample.app.apply_remote_command(command, 1000.0);
-        all.insert(kind.to_owned(), answer.try_recv().unwrap());
+        all.insert(
+            kind.to_owned(),
+            ask(&mut sample.app, json!({ "kind": kind })),
+        );
     }
     sample.check("settings", &Value::Object(all));
+}
+
+/// スマホの画面からの依頼を行い、返事を返す。
+fn ask(app: &mut TanacodeApp, message: Value) -> Value {
+    let (sender, mut answer) = oneshot::channel();
+    let answer_to = crate::remote_app::Answer::to(sender);
+    let command: Command = crate::remote_app::parse_screen_command(&message, answer_to).unwrap();
+    app.apply_remote_command(command, 1000.0);
+    answer.try_recv().unwrap()
+}
+
+/// プラグインの一覧とインストールが終わるまで待つ。
+fn settle_plugins(app: &mut TanacodeApp) {
+    let mut now = 900.0;
+    crate::test_wait::until("プラグインの処理の終わり", || {
+        now += 0.01;
+        app.handle_events(now);
+        !app.plugin_panel.busy()
+    });
+}
+
+/// 別のスレッドの結果が届いて `ready` になるまで、返事を聞き直す。最後の返事を返す。
+fn wait_for(app: &mut TanacodeApp, message: &Value, ready: impl Fn(&Value) -> bool) -> Value {
+    let mut last = Value::Null;
+    let mut now = 1000.0;
+    crate::test_wait::until("スマホへの返事", || {
+        now += 0.01;
+        app.poll_translations();
+        app.handle_events(now);
+        last = ask(app, message.clone());
+        ready(&last)
+    });
+    last
+}
+
+#[cfg(unix)]
+#[test]
+fn 公開する内容は_共有の状態が変わった後も見本と同じ() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut sample = sample();
+    let app = &mut sample.app;
+    let key = app.core.agents[1].key.clone();
+    let mut answers = serde_json::Map::new();
+    // レビューのコメントを加え、前からある物を消す。
+    std::fs::write(sample.dir.path().join("README.md"), "# サンプル\n").unwrap();
+    let comment = json!({ "kind": "code_comment", "agent": key, "path": "README.md", "start": 1,
+        "end": 1, "text": "見出しを短く" });
+    answers.insert("comment".to_owned(), ask(app, comment));
+    let remove = json!({ "kind": "code_uncomment", "agent": key, "row": 0,
+        "place": "src/sample.rs:2-3", "text": "名前を変えて" });
+    answers.insert("uncomment".to_owned(), ask(app, remove));
+    // 翻訳を頼み、届くまで待つ。
+    let runner = std::sync::Arc::new(|texts: &[String]| crate::translate::Outcome::Done {
+        texts: texts.iter().map(|_| "訳した文".to_owned()).collect(),
+    });
+    app.translations =
+        std::cell::RefCell::new(crate::translate::Translations::with_runner(Some(runner)));
+    app.core.agents[1].items.push(ChatItem::Assistant {
+        label: String::new(),
+        text: "This sample reply is written in English.".to_owned(),
+    });
+    let link = app.remote_app.link();
+    link.clients
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    link.viewing
+        .update(1, |seen| seen.agent = Some(key.clone()));
+    app.handle_events(1000.0);
+    let made = link.snapshot.borrow().conversations[&key].full();
+    let made: Value = serde_json::from_str(&made).unwrap();
+    let row = made["items"].as_array().unwrap().last().unwrap()["row"].clone();
+    let translate = json!({ "kind": "talk_translate", "agent": key, "row": row, "retry": false });
+    answers.insert("translating".to_owned(), ask(app, translate.clone()));
+    let done = wait_for(app, &translate, |answer| answer["state"] != "loading");
+    answers.insert("translated".to_owned(), done);
+    // プラグインの確認を断り、勧められた物を入れて失敗する。
+    let command = json!({ "kind": "talk_plugin_command", "agent": key, "command": "sample-sha", "plugin": "sample-tools@example", "run": false });
+    answers.insert("plugin_command".to_owned(), ask(app, command));
+    let cli = sample.dir.path().join("claude");
+    std::fs::write(&cli, "#!/bin/sh\necho 入れられません >&2\nexit 1\n").unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    app.plugin_panel.fixed_cli = Some(cli);
+    let install = json!({ "kind": "talk_offer", "agent": key, "offer": "sample-lsp@example", "reply": "install" });
+    answers.insert("install".to_owned(), ask(app, install));
+    settle_plugins(app);
+    // 会話を取り込む。
+    let config = sample.dir.path().join(SECRET);
+    app.core.settings.connections.push(ConnectionProfile {
+        id: "claude".to_owned(),
+        name: "Claude".to_owned(),
+        kind: ProviderKind::Claude,
+        base_url: String::new(),
+        claude_dir: config.to_string_lossy().into_owned(),
+        ..app.core.settings.connections[0].clone()
+    });
+    let logs = config.join("projects/-w");
+    std::fs::create_dir_all(&logs).unwrap();
+    let work = std::fs::canonicalize(sample.dir.path()).unwrap();
+    let log = json!({ "type": "user", "cwd": work,
+        "message": { "role": "user", "content": "前の会話の依頼" } });
+    std::fs::write(logs.join("abc.jsonl"), log.to_string()).unwrap();
+    let open = json!({ "kind": "import_open", "connection": "claude" });
+    answers.insert("import_open".to_owned(), ask(app, open));
+    let list = json!({ "kind": "import_list", "query": "" });
+    let found = wait_for(app, &list, |answer| answer["state"] != "loading");
+    answers.insert("import_list".to_owned(), found);
+    let channel = app.core.channels[0].id.clone();
+    let take = json!({ "kind": "import_take", "conversation": "abc", "channel": channel });
+    answers.insert("import_take".to_owned(), ask(app, take));
+    let wait = json!({ "kind": "import_wait" });
+    let done = wait_for(app, &wait, |answer| answer["state"] != "loading");
+    answers.insert("import_wait".to_owned(), done);
+    let made = app.core.agents.last().unwrap().key.clone();
+    app.set_avatar(&Member::Agent(made.clone()), Some(Avatar::Template(5)));
+    sample
+        .names
+        .push((made.clone(), "agent-imported".to_owned()));
+    sample
+        .app
+        .remote_app
+        .link()
+        .viewing
+        .update(2, |seen| seen.agent = Some(made));
+    sample.app.handle_events(1100.0);
+    sample.check(
+        "changed",
+        &json!({ "answers": answers, "shown": shown(&sample.published()) }),
+    );
 }

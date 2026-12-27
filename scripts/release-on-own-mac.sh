@@ -82,10 +82,14 @@ empty_account() {
   as_user "$1" chflags -R nouchg,nouappnd "/Users/$1" >/dev/null 2>&1 || true
   # Spotlight などが動くと、macOS がコンテナ（Library/Containers など）に管理用のファイルを作り、root でも削除できない。
   # 鍵もビルド結果もここには書かないので、決まった場所と名前のこのファイルと、空のフォルダだけは残ってもよい。
+  # 連絡先の設定ファイル（com.apple.AddressBook.plist）も sudo で削除できないことがある（プライバシー保護が原因と推測）。
+  # 鍵やビルド結果を書く場所ではない。sign は build のホームを読まず、sign のホームには build から書けないので、
+  # build から sign へは何も渡らない。この 1 つも、通常のファイルなら残ってもよい。
   # macOS の常駐が削除の直後に設定を書き戻すことがあるので、何度か試す。
   for TRY in 1 2 3 4 5; do
     sudo rm -rf "/Users/$1" 2>/dev/null || true
-    LEFT="$(sudo find "/Users/$1" \( ! -type d -o -name runner.noindex \) 2>/dev/null |
+    LEFT="$(sudo find "/Users/$1" \( ! -type d -o -name runner.noindex \) \
+      ! \( -type f -path "/Users/$1/Library/Preferences/com.apple.AddressBook.plist" \) 2>/dev/null |
       grep -Ev "^/Users/$1/Library/((Group|Daemon) )?Containers/[^/]+/[.]com[.]apple[.]containermanagerd[.]metadata[.]plist\$" |
       head -n 5)"
     [ -n "$LEFT" ] || break
@@ -94,8 +98,24 @@ empty_account() {
   if [ -n "$LEFT" ]; then
     printf '%s\n' "/Users/$1 のファイルを削除できませんでした:" "$LEFT" >&2
     EMPTY=1
+  else
+    # 上の例外で残った物は、残ったことが分かるように表示する。
+    FOUND="$(sudo find "/Users/$1" ! -type d 2>/dev/null)" || true
+    if [ -n "$FOUND" ]; then
+      printf '%s\n' "$1 の次のファイルは、削除できないため残しました:" "$FOUND" >&2
+      KEPT=1
+    fi
   fi
   return "$EMPTY"
+}
+
+# 片付けに成功したときの表示。残したファイルがなければ $1 を出す。
+report_cleaned() {
+  if [ "$KEPT" = 0 ]; then
+    echo "$1"
+  else
+    echo '上に表示したファイルを除いて、鍵とファイルは削除しました。'
+  fi
 }
 
 setup() {
@@ -236,7 +256,7 @@ follow() {
       echo "この Mac での作業は終わりました（$((($(date +%s) - STARTED) / 60)) 分）。"
       # 署名が終わると、GitHub の側は公開へ進む。片付けに失敗しても、公開の結果までは見届ける（終わるときにもう一度片付ける）。
       if clean_up; then
-        echo '鍵とファイルは削除しました。'
+        report_cleaned '鍵とファイルは削除しました。'
         kill "$KEEP" 2>/dev/null || true
       else
         echo '片付けを終えられませんでした。最後にもう一度試します。' >&2
@@ -339,6 +359,7 @@ resume() {
 # 両方のユーザーを空にする。片方で失敗しても、もう片方は空にする。
 clean_up() {
   CLEANED=1
+  KEPT=0
   empty_account "$SIGN_USER" || CLEANED=0
   empty_account "$BUILD_USER" || CLEANED=0
   [ "$CLEANED" = 1 ]
@@ -355,7 +376,7 @@ finish() {
   if [ "$CLEANED" = 0 ]; then
     echo '片付けています'
     if clean_up; then
-      echo '鍵とファイルは、この Mac に残っていません。'
+      report_cleaned '鍵とファイルは、この Mac に残っていません。'
     else
       if sudo test -e "/Users/$SIGN_USER/runner.noindex"; then
         echo "署名の鍵が、この Mac に残っている可能性があります。Mac を再起動してから $AGAIN clean を実行してください" >&2
@@ -380,7 +401,7 @@ clean() {
   need_accounts
   sudo -v
   clean_up || stop '削除できませんでした'
-  echo '残っていたファイルを削除しました。'
+  report_cleaned '残っていたファイルを削除しました。'
 }
 
 remove() {
@@ -398,6 +419,7 @@ RUN=''
 NAME=''
 ON_MAC=0
 CLEANED=0
+KEPT=0
 case "${1:-} $#" in
   'publish 2')
     # 下で / に移るので、先に絶対パスにする。

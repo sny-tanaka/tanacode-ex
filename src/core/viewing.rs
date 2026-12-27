@@ -72,6 +72,8 @@ pub(crate) struct Screen {
     pub shown: Shown,
     /// ウィンドウが前面にあるか。
     pub focused: bool,
+    /// 投稿の一覧が、前の描画で一番下まで表示されていたか。
+    pub bottom: ReadBottom,
     pub open: OpenConversations,
     /// ウィンドウを閉じる要求が届いていれば、エディタで保存していないファイル。
     pub close: Option<super::quit::Unsaved>,
@@ -105,7 +107,7 @@ impl Default for Viewing {
 /// 投稿の一覧が、前の描画で一番下（最新の投稿）まで出ていたか（`JumpToLatest` の `at_bottom`）。チャンネル直下は
 /// チャンネルの ID、スレッドは根の ID と組にして、ほかの場所の値を使わないようにします（開いたばかりで、まだ
 /// 描いていない場所は進めない）。
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ReadBottom {
     pub top: Option<(String, bool)>,
     pub thread: Option<(String, bool)>,

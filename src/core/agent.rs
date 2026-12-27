@@ -1594,6 +1594,7 @@ pub(crate) mod history {
 }
 
 /// アーカイブしたエージェントの名前と、属するチャンネルの ID。
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ArchivedAgent {
     pub(crate) name: String,
     pub(crate) channel: String,

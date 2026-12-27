@@ -679,13 +679,14 @@ fn 公開する内容は_共有の状態が変わった後も見本と同じ() {
     settle_plugins(app);
     // 会話を取り込む。
     let config = sample.dir.path().join(SECRET);
+    let first = app.core.settings.connections[0].clone();
     app.core.settings.connections.push(ConnectionProfile {
         id: "claude".to_owned(),
         name: "Claude".to_owned(),
         kind: ProviderKind::Claude,
         base_url: String::new(),
         claude_dir: config.to_string_lossy().into_owned(),
-        ..app.core.settings.connections[0].clone()
+        ..first
     });
     let logs = config.join("projects/-w");
     std::fs::create_dir_all(&logs).unwrap();

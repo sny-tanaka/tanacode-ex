@@ -248,7 +248,7 @@ fn sample_app(workspace: &std::path::Path) -> TanacodeApp {
             Ok(list.into_iter().map(str::to_owned).collect()),
         );
     }
-    app.core.templates = vec![
+    *app.core.templates = vec![
         template(
             "t-review",
             "reviewer",

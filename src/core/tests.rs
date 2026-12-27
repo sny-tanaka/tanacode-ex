@@ -1,5 +1,6 @@
 //! 画面（egui の `Context`）を作らずに、コアだけを動かすテスト。
 
+use super::public::Public;
 use super::*;
 use crate::channel::{self, Member};
 use crate::scheduled::{By, State};
@@ -160,25 +161,86 @@ fn 使うモジュールは_まとめた書き方からも読み取る() {
 }
 
 #[test]
+fn 公開した状態は_変わった物だけを作り直す() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, _) = core_with_agent(dir.path());
+    core.agents.push(Agent::new(2, "coder".to_owned(), None));
+    core.channels
+        .push(Channel::new("別".to_owned(), "m".to_owned()));
+    let mut public = Arc::new(Public::of(&core));
+    let before = Arc::clone(&public);
+    core.update_public(&mut public);
+    assert!(Arc::ptr_eq(&before, &public));
+
+    // 作業を始めたエージェントと、投稿が増えたチャンネルだけを作り直す。
+    core.agents[1].busy = true;
+    core.channels[0].post(Member::User, "依頼".to_owned(), None, Vec::new());
+    core.update_public(&mut public);
+    assert!(Arc::ptr_eq(&before.agents[0], &public.agents[0]));
+    assert!(public.agents[1].busy && !before.agents[1].busy);
+    assert_eq!(
+        (
+            before.channels[0].posts.len(),
+            public.channels[0].posts.len()
+        ),
+        (0, 1)
+    );
+    assert!(Arc::ptr_eq(&before.channels[1], &public.channels[1]));
+    assert!(Arc::ptr_eq(&before.settings, &public.settings));
+
+    // 次の投稿では、前の投稿を複製しない。数えた物も、画面で数え直さない。
+    let before = Arc::clone(&public);
+    core.channels[0].post(Member::User, "続き".to_owned(), None, Vec::new());
+    core.update_public(&mut public);
+    let posts = |public: &Public| public.channels[0].posts.items()[0].clone();
+    assert!(Arc::ptr_eq(&posts(&before), &posts(&public)));
+    let scans = crate::channel_counts::SCANS.get();
+    public.channels[0].counts();
+    assert_eq!(crate::channel_counts::SCANS.get(), scans);
+
+    // 設定を変えたら設定だけを差し替え、前に渡した分は変わらない。
+    let before = Arc::clone(&public);
+    core.settings.user_name = "新しい名前".to_owned();
+    core.update_public(&mut public);
+    assert_eq!(public.member_name(&Member::User), "@新しい名前");
+    assert_ne!(before.settings.user_name, public.settings.user_name);
+    assert!(Arc::ptr_eq(&before.channels, &public.channels));
+}
+
+#[test]
+fn 見回りだけでは_公開した状態は変わらない() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, channel) = core_with_agent(dir.path());
+    core.saved.save("p", &channel, 1);
+    core.step(screen(Shown::default()), 100);
+    let mut public = Arc::new(Public::of(&core));
+    let before = Arc::clone(&public);
+    core.step(screen(Shown::default()), 101);
+    core.update_public(&mut public);
+    assert!(Arc::ptr_eq(&before, &public));
+}
+
+#[test]
 fn 書けなかった操作は_返事と画面への依頼の両方で失敗を伝える() {
     let dir = tempfile::tempdir().unwrap();
     let mut core = core(Some(Db::open(&crate::db::path_in(dir.path())).unwrap()));
-    core.run(Command::SaveTemplate(Box::new(template("t", "前"))))
-        .unwrap();
+    let save = |name: &str| {
+        let template = Box::new(template("t", name));
+        Command::Settings(SettingsCommand::SaveTemplate(template))
+    };
+    let mut shown = Shown::default();
+    core.run(save("前"), &mut shown).unwrap();
     assert_eq!(core.take_effects(), []);
     core.db.as_ref().unwrap().set_read_only_for_test(true);
-    let failure = core
-        .run(Command::SaveTemplate(Box::new(template("t", "後"))))
-        .unwrap_err();
+    let failure = core.run(save("後"), &mut shown).unwrap_err();
     assert_eq!(failure.key, "save_failed");
     assert_eq!(core.take_effects(), [Effect::Failure(failure)]);
     assert_eq!(core.take_effects(), []);
     // 書けなくても、開いている間は新しい内容を使う。
     assert_eq!(core.templates.len(), 1);
     assert_eq!(core.template("t").unwrap().name, "後");
-    let failure = core
-        .run(Command::DeleteTemplate { id: "t".to_owned() })
-        .unwrap_err();
+    let delete = SettingsCommand::DeleteTemplate { id: "t".to_owned() };
+    let failure = core.run(Command::Settings(delete), &mut shown).unwrap_err();
     assert_eq!(core.take_effects(), [Effect::Failure(failure)]);
     assert!(core.templates.is_empty());
 }
@@ -188,10 +250,11 @@ fn 予約はすぐ送れて_次の見回りを待たない() {
     let mut core = core(None);
     let message = core.scheduled.add("a", "文", 200, By::User, 100).unwrap();
     core.schedule_checked = 100;
-    core.run(Command::SendScheduled {
+    let send = TalkCommand::SendScheduled {
         id: message.id.clone(),
-    })
-    .unwrap();
+    };
+    core.run(Command::Talk(send), &mut Shown::default())
+        .unwrap();
     assert_eq!(core.schedule_checked, 0);
     assert_eq!(
         core.scheduled.get(&message.id).unwrap().state,
@@ -608,6 +671,7 @@ fn screen(shown: Shown) -> Screen {
     Screen {
         shown,
         focused: true,
+        bottom: ReadBottom::default(),
         open: OpenConversations::default(),
         close: None,
     }

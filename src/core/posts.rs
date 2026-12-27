@@ -479,7 +479,7 @@ impl Core {
 
     /// 投稿を消したので、その「後で見る」の印も外します（印があったときだけ書く）。
     pub(crate) fn forget_saved_post(&mut self, post: &str) {
-        if self.saved.remove(post) {
+        if self.saved.get(post).is_some() && self.saved.remove(post) {
             self.save_saved();
         }
     }

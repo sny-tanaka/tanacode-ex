@@ -1,6 +1,6 @@
 //! エージェント定義と、ファイルの定義の取り込み。
 
-use super::{Agent, Command, Core, Invited};
+use super::{Agent, Core, Invited};
 use crate::{
     ProviderKind,
     avatar_id::Avatar,
@@ -235,7 +235,7 @@ impl Core {
         };
         let text = self.l.t("template_saved").replace("{name}", &template.name);
         self.succeed(text);
-        let _ = self.run(Command::SaveTemplate(Box::new(template)));
+        let _ = self.save_template(template);
     }
 
     /// エフォートの値の表示名（`effort_level_<値>`。文言が無ければ値のまま）。

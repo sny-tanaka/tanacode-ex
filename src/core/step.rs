@@ -30,9 +30,11 @@ impl Core {
         let Screen {
             mut shown,
             focused,
+            bottom,
             open,
             close,
         } = screen;
+        self.viewing.bottom = bottom;
         // 見えなくなったことは、届いた物を通知や既読に反映する前に伝える。戻ったことは `focus_changed` で伝える。
         self.viewing.focused &= focused;
         shown.focus(self.viewing.focused);

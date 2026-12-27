@@ -25,6 +25,7 @@ use crate::core::{
     StampDraft, agent_settings, elicitation_problem, failure_reason, import_folder, localized_text,
     template_avatar,
 };
+use crate::core::{ChannelsCommand, ListsCommand, ReadBottom, SettingsCommand, TalkCommand};
 use crate::core::{
     QuoteView, ThreadSummary, WorkEndRow, info_line, shown_in, started_in_thread, wait_icon,
 };
@@ -978,6 +979,9 @@ pub(crate) struct TanacodeApp {
     core: Core,
     /// コアが公開した状態。コアを直接読む所を、場所ごとにこちらへ替えていく（`crate::core::public`）。
     public: Arc<Public>,
+    /// 描いている途中か（公開した状態が、コアより 1 フレーム古くてよい間）。
+    #[cfg(all(test, debug_assertions))]
+    drawing: bool,
     /// 裏から画面を起こす起こし方の札（`crate::wake`）。画面を捨てたら外れます。
     _wake_installed: crate::wake::Installed,
     /// 会話の列に前に出した相手（`drop_selection_on_switch`）。
@@ -1037,6 +1041,8 @@ pub(crate) struct TanacodeApp {
     /// エージェントの ID で持つ（`None` は、まだ選んでいない。最初のエージェントを指す）。
     active: Option<String>,
     view: OpenView,
+    /// 投稿の一覧が、前の描画で一番下まで表示されていたか（コアが既読を進める判定に使う）。
+    read_bottom: ReadBottom,
     /// 右ペインに開いているスレッド（中央のチャンネルの、根の投稿の ID）。
     open_thread: Option<String>,
     /// チャンネルを見ている間、右の作業台にフォルダを映すメンバー（チャンネルの ID ごと。アプリを閉じるまで）。
@@ -1647,6 +1653,8 @@ impl TanacodeApp {
             row_heights_epoch: 0,
             core,
             public,
+            #[cfg(all(test, debug_assertions))]
+            drawing: false,
             toasts: {
                 let mut toasts = Toasts::default();
                 if let Some(problem) = status {
@@ -1670,6 +1678,7 @@ impl TanacodeApp {
             escape: composer::EscapeOwner::Focused(None),
             agent_views: AgentViews::default(),
             active: None,
+            read_bottom: ReadBottom::default(),
             view: OpenView::Channel(None),
             open_thread: None,
             member_folders: HashMap::new(),
@@ -2248,8 +2257,38 @@ impl TanacodeApp {
 
     /// コアに操作を頼み、結果を `settle` します。
     fn command(&mut self, command: Command) -> Result<(), String> {
-        let result = self.core.run(command);
+        let mut shown = self.shown_now();
+        let result = self.on_core(|core| core.run(command, &mut shown));
         self.settle(result)
+    }
+
+    /// コアに操作を頼みます。結果は、次のフレームの公開した状態か [`Effect`] で届きます。
+    ///
+    /// 今は同じスレッドですぐに行いますが、コアが別のスレッドになっても同じ書き方で動くよう、結果をその場で読みません。
+    fn request(&mut self, command: Command) {
+        let mut shown = self.shown_now();
+        // 失敗は `Effect` で届く。
+        let _ = self.core.run(command, &mut shown);
+        self.ctx.request_repaint();
+    }
+
+    /// 公開した状態。描く処理は始めに 1 回だけ取り、描き終わるまで同じ物を読みます。
+    fn snapshot(&self) -> Arc<Public> {
+        #[cfg(all(test, debug_assertions))]
+        self.check_public();
+        Arc::clone(&self.public)
+    }
+
+    /// フレームの外で、公開していない変更があるまま読んでいないかを確かめます（古い内容を確かめるテストにしないため）。
+    #[cfg(all(test, debug_assertions))]
+    fn check_public(&self) {
+        if !self.drawing {
+            assert_eq!(
+                self.public.differs(&self.core),
+                None,
+                "公開する前に読みました（コアを直接変えたら update_public を呼ぶ）"
+            );
+        }
     }
 
     /// 画面の今の様子（作業を始めるときに渡す）。
@@ -2573,6 +2612,9 @@ impl TanacodeApp {
 
     /// コアの処理が画面に頼んだことを、頼まれた順に行います。
     fn show_effects(&mut self) {
+        // 必ず公開した後に行う（`publish_effects`）。
+        #[cfg(all(test, debug_assertions))]
+        self.check_public();
         for effect in self.core.take_effects() {
             match effect {
                 Effect::Failure(Failure { key, detail }) => self.notify_failure(key, detail),
@@ -2819,12 +2861,16 @@ impl TanacodeApp {
         self.core.update_public(&mut self.public);
     }
 
+    /// コアの今の状態を公開してから、コアが画面に頼んだことを行います（`Effect` で移る先を、公開した状態から探せるように）。
+    fn publish_effects(&mut self) {
+        self.update_public();
+        self.show_effects();
+    }
+
     /// コアの処理を行い、画面に頼んだことを続けて行います。
     fn on_core<R>(&mut self, work: impl FnOnce(&mut Core) -> R) -> R {
         let result = work(&mut self.core);
-        // `Effect` で移る先を公開した状態から探せるよう、先に公開する。
-        self.update_public();
-        self.show_effects();
+        self.publish_effects();
         if let Some(wait) = self.core.take_wait() {
             self.ctx.request_repaint_after(wait);
         }
@@ -2856,7 +2902,7 @@ impl TanacodeApp {
 
     /// コアの処理が画面に頼んだことを行い、失敗は返事に入れる 1 行の文にします。
     fn settle(&mut self, result: Result<(), Failure>) -> Result<(), String> {
-        self.show_effects();
+        self.publish_effects();
         result.map_err(|failure| failure_line(&self.public.l.t(failure.key), &failure.detail))
     }
 
@@ -3507,7 +3553,9 @@ impl TanacodeApp {
     }
 
     fn try_store_template(&mut self, template: StoredTemplate) -> Result<(), String> {
-        self.command(Command::SaveTemplate(Box::new(template)))
+        self.command(Command::Settings(SettingsCommand::SaveTemplate(Box::new(
+            template,
+        ))))
     }
 
     /// テンプレを消します。作ったエージェントはそのまま残ります。
@@ -3516,7 +3564,9 @@ impl TanacodeApp {
     }
 
     fn try_delete_template(&mut self, id: &str) -> Result<(), String> {
-        self.command(Command::DeleteTemplate { id: id.to_owned() })
+        self.command(Command::Settings(SettingsCommand::DeleteTemplate {
+            id: id.to_owned(),
+        }))
     }
 
     /// アーカイブしたチャンネルを一覧に戻します。開いているチャンネルと名前が重なれば、番号を付けます。
@@ -6390,6 +6440,7 @@ impl TanacodeApp {
         let screen = Screen {
             shown: self.shown_at(now),
             focused,
+            bottom: self.read_bottom.clone(),
             open: self.open_conversations(),
             close: close.then(|| self.editor.unsaved()),
         };
@@ -7930,40 +7981,26 @@ impl TanacodeApp {
     /// 言葉）→ 右に投稿の時刻。乗せると「済みにする（済みなら戻す）」「外す」。押すとその投稿を開きます。消えた投稿と、
     /// アーカイブしたチャンネルの投稿は出しません（印は残し、戻したらまた出す）。
     fn saved_view(&mut self, ui: &mut Ui) {
+        let public = self.snapshot();
         let now = store::now_secs();
+        let saved = public.saved.ordered();
         // 毎フレームの道なので、窓より前の投稿はチャンネルごとにまとめて 1 度だけ読んで覚える（覚えた物はもう読まない）。
-        for channel in self
-            .core
-            .channels
-            .iter()
-            .filter(|channel| channel.posts.first() > 0)
-        {
-            let wanted = self
-                .core
-                .saved
-                .ordered()
-                .into_iter()
-                .filter(|item| item.channel == channel.id && channel.find(&item.post).is_none())
-                .map(|item| item.post.as_str())
-                .collect::<Vec<_>>();
-            channel.archive.prefetch(&channel.id, wanted);
+        for channel in public.channels.iter() {
+            let here = saved.iter().filter(|item| item.channel == channel.id);
+            channel.prefetch_far(here.map(|item| item.post.as_str()));
         }
-        let rows: Vec<SavedRow> = self
-            .core
-            .saved
-            .ordered()
+        let rows: Vec<SavedRow> = saved
             .into_iter()
             .filter_map(|item| {
-                let index = self
-                    .core
-                    .channel_index(&item.channel)
-                    .filter(|&index| !self.core.channels[index].archived)?;
-                let post = self.core.channels[index]
+                let channel = public
+                    .channel(&item.channel)
+                    .filter(|channel| !channel.archived)?;
+                let post = channel
                     .find_any(&item.post)
                     .filter(|post| !post.deleted())?;
                 Some(SavedRow {
                     post: item.post.clone(),
-                    index,
+                    channel: Arc::clone(channel),
                     root: post.parent.clone(),
                     from: post.author.clone(),
                     text: post.text.clone(),
@@ -7978,10 +8015,7 @@ impl TanacodeApp {
             .frame(Frame::new().fill(theme::BG_PANEL))
             .show(ui, |ui| {
                 if rows.is_empty() {
-                    let (empty, body) = (
-                        self.public.l.t("saved_empty"),
-                        self.public.l.t("saved_empty_body"),
-                    );
+                    let (empty, body) = (public.l.t("saved_empty"), public.l.t("saved_empty_body"));
                     status_ui::EmptyState::new(Icon::Bookmark, &empty)
                         .body(&body)
                         .show(ui);
@@ -7996,7 +8030,7 @@ impl TanacodeApp {
                         rows.len(),
                         |ui, range| {
                             for index in range {
-                                let response = self.saved_row(ui, &rows[index], now);
+                                let response = self.saved_row(ui, &public, &rows[index], now);
                                 if response.clicked() || response.action.is_some() {
                                     picked = Some((index, response.action));
                                 }
@@ -8011,27 +8045,21 @@ impl TanacodeApp {
         match action {
             None => {
                 let place = crate::inbox::Place::Post {
-                    channel: self.core.channels[row.index].id.clone(),
+                    channel: row.channel.id.clone(),
                     root: row.root.clone(),
                     post: row.post.clone(),
                 };
                 self.open_place(&place);
             }
             // 1 つ目: 済みにする（済みなら戻す）。
-            Some(0) if row.done => {
-                let channel = self.core.channels[row.index].id.clone();
-                self.core.saved.save(&row.post, &channel, now);
-                self.save_saved();
-            }
-            Some(0) => {
-                self.core.saved.done(&row.post, now);
-                self.save_saved();
-            }
+            Some(0) => self.request(Command::Lists(ListsCommand::SetSavedDone {
+                post: row.post.clone(),
+                done: !row.done,
+            })),
             // 2 つ目: 外す。
-            Some(_) => {
-                self.core.saved.remove(&row.post);
-                self.save_saved();
-            }
+            Some(_) => self.request(Command::Lists(ListsCommand::RemoveSaved {
+                post: row.post.clone(),
+            })),
         }
     }
 
@@ -8161,8 +8189,14 @@ impl TanacodeApp {
     }
 
     /// 「後で」の 1 行（`saved_view`）。
-    fn saved_row(&self, ui: &mut Ui, row: &SavedRow, now: u64) -> list::RowResponse {
-        let l = &self.public.l;
+    fn saved_row(
+        &self,
+        ui: &mut Ui,
+        public: &Public,
+        row: &SavedRow,
+        now: u64,
+    ) -> list::RowResponse {
+        let l = &public.l;
         let (icon, color) = match (row.done, row.remind) {
             (true, _) => (Icon::Check, theme::OK),
             (false, Some(_)) => (Icon::Bell, theme::BLUE),
@@ -8170,10 +8204,10 @@ impl TanacodeApp {
         };
         let source = l
             .t("inbox_item_title")
-            .replace("{who}", &self.core.member_name(&row.from))
+            .replace("{who}", &public.member_name(&row.from))
             .replace(
                 "{place}",
-                &self.core.place_of(row.index, row.root.as_deref()),
+                &public.place_of(&row.channel, row.root.as_deref()),
             );
         // 文が無ければ（画像だけなど）、主の字を空にせず、種類の名前を出す（読み上げの補足では繰り返さない）。
         let line = body_preview(&row.text);
@@ -8786,9 +8820,7 @@ impl TanacodeApp {
                 // 見えている所が落ち着いているか: 前のフレームもこのチャンネルを描き、このフレームで一番下・「ここ
                 // から未読」の線・送る先へ動かさない（開いたばかりのフレームは、まだ動かす前の位置にいる）。
                 view_settled = self
-                    .core
-                    .viewing
-                    .bottom
+                    .read_bottom
                     .top
                     .as_ref()
                     .is_some_and(|(id, _)| *id == channel.id)
@@ -8912,9 +8944,7 @@ impl TanacodeApp {
                                 // ばかりのフレームは、まだ一番下へ動かす前の位置なので見ない）。
                                 let dragging = ui.input(|input| input.pointer.primary_down());
                                 let above = self
-                                    .core
-                                    .viewing
-                                    .bottom
+                                    .read_bottom
                                     .top
                                     .as_ref()
                                     .is_some_and(|(id, bottom)| *id == channel.id && !*bottom);
@@ -9108,9 +9138,7 @@ impl TanacodeApp {
         if let Some((id, bottom)) = &top_bottom {
             // 読み足して広がったチャンネルで、一番下に戻った: 遠い所を捨てられるか見る（戻ったフレームだけ）。
             let was_bottom = self
-                .core
-                .viewing
-                .bottom
+                .read_bottom
                 .top
                 .as_ref()
                 .is_some_and(|(was, at)| was == id && *at);
@@ -9122,7 +9150,7 @@ impl TanacodeApp {
             {
                 self.core.trim_wanted.insert(id.clone());
             }
-            self.core.viewing.bottom.top = top_bottom;
+            self.read_bottom.top = top_bottom;
         }
         let channel_id = self.core.channels[index].id.clone();
         if let Some(spacer) = spacer_height {
@@ -9157,9 +9185,7 @@ impl TanacodeApp {
         match top_row {
             Some(mut top) if self.pin.is_none() && view_settled => {
                 top.bottom = self
-                    .core
-                    .viewing
-                    .bottom
+                    .read_bottom
                     .top
                     .as_ref()
                     .is_some_and(|(id, bottom)| *id == channel_id && *bottom);
@@ -9516,7 +9542,7 @@ impl TanacodeApp {
                 thread_bottom = Some((root.to_owned(), shown.at_bottom && !loading));
             });
         if thread_bottom.is_some() {
-            self.core.viewing.bottom.thread = thread_bottom;
+            self.read_bottom.thread = thread_bottom;
         }
         // 測り終えるまでは送り直す（`channel_view` と同じ）。
         if post_scrolled && rows_settled && arrived {
@@ -9755,7 +9781,7 @@ impl TanacodeApp {
         match action {
             Some(composer::TrayAction::Button(row, ScheduleButton::SendNow)) => {
                 let id = posts[row].id.clone();
-                let _ = self.command(Command::SendScheduledPost { id });
+                let _ = self.command(Command::Channels(ChannelsCommand::SendScheduledPost { id }));
             }
             Some(composer::TrayAction::Schedule(row, _, at)) => {
                 if self
@@ -10606,7 +10632,7 @@ impl TanacodeApp {
         match action {
             Some(composer::TrayAction::Button(index, ScheduleButton::SendNow)) => {
                 let id = messages[index].id.clone();
-                let _ = self.command(Command::SendScheduled { id });
+                let _ = self.command(Command::Talk(TalkCommand::SendScheduled { id }));
                 self.agent_mut().latest += 1;
             }
             Some(composer::TrayAction::Schedule(index, _, at)) => {
@@ -12025,7 +12051,7 @@ impl TanacodeApp {
         self.post_search_body(ui, &mut search);
         self.post_search = search;
         // 検索できなかったことを知らせる。
-        self.show_effects();
+        self.publish_effects();
     }
 
     fn post_search_body(&mut self, ui: &mut Ui, search: &mut crate::post_search::PostSearch) {
@@ -12373,7 +12399,7 @@ impl TanacodeApp {
             }
         }
         // エージェント定義。押すと、直す窓を開く。
-        for template in &self.core.templates {
+        for template in self.core.templates.iter() {
             entries.push(Entry {
                 target: Target::Template(template.id.clone()),
                 name: format!("@{}", template.name),
@@ -14491,7 +14517,7 @@ impl TanacodeApp {
         let edit = self.public.l.t("agent_profile_title");
         let mut open = None;
         let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, tokens::SP_2);
-        for template in &self.core.templates {
+        for template in self.core.templates.iter() {
             let title = format!("@{}", template.name);
             let uses = self.template_uses(template);
             let paint = |ui: &Ui, rect: Rect| self.paint_template_avatar(ui, rect, template);
@@ -18556,7 +18582,15 @@ impl TanacodeApp {
 
     pub(crate) fn draw(&mut self, ui: &mut Ui) {
         self.reset_drawn = false;
+        #[cfg(all(test, debug_assertions))]
+        {
+            self.drawing = true;
+        }
         self.draw_view(ui);
+        #[cfg(all(test, debug_assertions))]
+        {
+            self.drawing = false;
+        }
         // 確認を開いたまま作業が始まった・ほかの画面に移ったときは閉じる（残すと、次に帯が出たときに勝手に開く）。
         if !self.reset_drawn {
             self.resetting = None;
@@ -18773,7 +18807,7 @@ impl TanacodeApp {
                                 increase: &increase,
                                 at_max: &increase,
                             };
-                            for template in &self.core.templates {
+                            for template in self.core.templates.iter() {
                                 let source = &template.id;
                                 let count = draft
                                     .members
@@ -20023,6 +20057,12 @@ impl TanacodeApp {
         let now = self.screen_now();
         self.request_retries(ui.ctx(), now);
         self.toasts_area(ui.ctx());
+        // 描いている間にコアが変わったら、公開した状態を読む画面にも次のフレームで出す。
+        let drawn = Arc::clone(&self.public);
+        self.update_public();
+        if !Arc::ptr_eq(&drawn, &self.public) {
+            ui.ctx().request_repaint();
+        }
     }
 }
 
@@ -21591,8 +21631,8 @@ struct PostsView<'a> {
 /// 受信箱の「後で」の 1 行に出す物（印と、引いた投稿の中身）。
 struct SavedRow {
     post: String,
-    /// 投稿のあるチャンネルの位置。
-    index: usize,
+    /// 投稿のあるチャンネル。
+    channel: Arc<Channel>,
     /// スレッドの返信なら、その根の投稿の ID。
     root: Option<String>,
     from: Member,
@@ -23912,6 +23952,7 @@ impl TanacodeApp {
 
     fn sync_read_marks(&mut self) {
         let viewed = self.viewed_place();
+        self.core.viewing.bottom = self.read_bottom.clone();
         self.on_core(|core| core.sync_read_marks(viewed.as_ref()));
     }
 
@@ -24079,7 +24120,7 @@ impl TanacodeApp {
     fn mark_posts_read(&mut self, index: usize, read: &runtime::PostsRead) {
         let key = self.core.agents[index].key.clone();
         self.core.mark_posts_read(&key, read);
-        self.show_effects();
+        self.publish_effects();
     }
 
     fn deliver_unless(
@@ -37009,8 +37050,8 @@ mod tests {
         let thread = channel::ReadPlace::Thread(&root);
         // どちらの一覧も一番下まで出ていた体にする
         let bottom = |app: &mut TanacodeApp, end: bool| {
-            app.core.viewing.bottom.top = Some((id.clone(), end));
-            app.core.viewing.bottom.thread = Some((root.clone(), end));
+            app.read_bottom.top = Some((id.clone(), end));
+            app.read_bottom.thread = Some((root.clone(), end));
         };
         bottom(&mut app, true);
         // 見ていない間に届いた投稿は、既読の印を動かさない
@@ -37042,7 +37083,7 @@ mod tests {
         assert!(app.core.channels[0].unread_posts(top).is_empty());
         assert_eq!(app.core.channels[0].unread_posts(thread).len(), 1);
         // ほかのスレッドの一覧の値では進めない（開いたばかりで、まだ描いていない）
-        app.core.viewing.bottom.thread = Some(("other".to_owned(), true));
+        app.read_bottom.thread = Some(("other".to_owned(), true));
         app.open_thread(root.clone());
         app.sync_read_marks();
         assert_eq!(app.core.channels[0].unread_posts(thread).len(), 1);
@@ -39399,6 +39440,76 @@ mod tests {
     }
 
     #[test]
+    fn 後で見るの操作は_次のフレームで公開した状態に出る() {
+        let dir = workspace();
+        let data = tempfile::tempdir().unwrap();
+        let mut app = drafts_app(dir.path(), data.path());
+        let post = saved_post(&mut app, "あとで確かめる報告");
+        let id = app.core.channels[0].id.clone();
+        app.core.saved.save(&post, &id, 1);
+        app.save_saved();
+        app.set_view(View::Inbox);
+        app.inbox_filter = crate::inbox::Filter::Saved;
+        app.request(Command::Lists(ListsCommand::SetSavedDone {
+            post: post.clone(),
+            done: true,
+        }));
+        // 頼んだその場では、公開した状態は変わらない。
+        assert!(app.core.saved.get(&post).unwrap().done_at.is_some());
+        assert!(app.public.saved.get(&post).unwrap().done_at.is_none());
+        let mut harness = frame_harness(app);
+        harness.run_steps(1);
+        let done = |app: &TanacodeApp| app.snapshot().saved.get(&post).map(|item| item.done_at);
+        assert!(done(harness.state()).unwrap().is_some());
+        harness
+            .state_mut()
+            .request(Command::Lists(ListsCommand::RemoveSaved {
+                post: post.clone(),
+            }));
+        harness.run_steps(1);
+        assert_eq!(done(harness.state()), None);
+        // もう外した投稿への操作は、印を付け直さない。
+        harness
+            .state_mut()
+            .request(Command::Lists(ListsCommand::SetSavedDone {
+                post: post.clone(),
+                done: false,
+            }));
+        harness.run_steps(1);
+        assert_eq!(done(harness.state()), None);
+    }
+
+    #[test]
+    fn 作ったチャンネルとアーカイブの後に移る先は_移るときに公開してある() {
+        let dir = workspace();
+        let mut app = empty_app(true, dir.path());
+        app.create_channel();
+        app.create_channel();
+        let first = app.core.channels[0].id.clone();
+        let second = app.core.channels[1].id.clone();
+        assert!(app.snapshot().channel(&second).is_some());
+        app.select_channel(1);
+        assert_eq!(app.open_channel(), Some(second.as_str()));
+        // アーカイブすると、残ったチャンネルへ移る（`show_effects` が、公開した後かを確かめる）。
+        app.archive_channel_with_undo(1);
+        assert_eq!(app.open_channel(), Some(first.as_str()));
+        let public = app.snapshot();
+        assert!(public.channel(&first).is_some());
+        assert!(public.channel(&second).is_none());
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "公開する前に読みました")]
+    fn コアを直接変えて公開せずに読むと_テストが失敗する() {
+        let dir = workspace();
+        let mut app = empty_app(true, dir.path());
+        app.create_channel();
+        app.core.channels[0].name = "別の名前".to_owned();
+        app.snapshot();
+    }
+
+    #[test]
     fn 投稿を消したら_その後で見るの印も外す() {
         let dir = workspace();
         let data = tempfile::tempdir().unwrap();
@@ -40600,8 +40711,8 @@ mod tests {
         app.post(false, 0.0);
         let root = app.core.channels[0].posts[0].id.clone();
         let id = app.core.channels[0].id.clone();
-        app.core.viewing.bottom.top = Some((id.clone(), true));
-        app.core.viewing.bottom.thread = Some((root.clone(), true));
+        app.read_bottom.top = Some((id.clone(), true));
+        app.read_bottom.thread = Some((root.clone(), true));
         app.sync_read_marks();
         // 離れている間に、直下とスレッドに届く
         app.select_agent(1);
@@ -40818,8 +40929,8 @@ mod tests {
         assert_eq!(app.view(), View::Channel(0));
         assert_eq!(app.open_thread.as_deref(), Some(root.as_str()));
         // 開いたスレッドを一番下まで出すと、メンションも読んだことになる。
-        app.core.viewing.bottom.top = Some((app.core.channels[0].id.clone(), true));
-        app.core.viewing.bottom.thread = Some((root.clone(), true));
+        app.read_bottom.top = Some((app.core.channels[0].id.clone(), true));
+        app.read_bottom.thread = Some((root.clone(), true));
         app.sync_read_marks();
         assert!(app.core.channels[0].unread_mentions(thread) == 0 && app.core.notices.is_empty());
         // OS の通知を押したときも、その場所へ移る。
@@ -42682,10 +42793,7 @@ mod tests {
         assert!(rows_height(&harness) > height + 100.0);
         let after = memo_top(&harness, 34);
         assert!((after - before).abs() < 1.0, "{before} {after}");
-        assert!(matches!(
-            harness.state().core.viewing.bottom.top,
-            Some((_, true))
-        ));
+        assert!(matches!(harness.state().read_bottom.top, Some((_, true))));
     }
 
     #[test]
@@ -48662,10 +48770,7 @@ mod tests {
         let app = harness.state_mut();
         assert_eq!(app.pending_thread_line.as_deref(), Some("p-504"));
         // 返信を描いていないので、下まで読んだことにしない。
-        assert_eq!(
-            app.core.viewing.bottom.thread,
-            Some(("p-504".to_owned(), false))
-        );
+        assert_eq!(app.read_bottom.thread, Some(("p-504".to_owned(), false)));
         app.sync_read_marks();
         assert!(
             app.core.channels[0]
@@ -49505,7 +49610,7 @@ mod tests {
                 app.pin,
                 app.scroll_to_post,
                 app.channel_tops.get(&app.core.channels[0].id),
-                app.core.viewing.bottom.top,
+                app.read_bottom.top,
                 app.user_scrolled.contains(&app.core.channels[0].id),
                 repaint_delay(harness),
             )
@@ -49742,9 +49847,7 @@ mod tests {
             harness.run_steps(1);
             let app = harness.state();
             reached_bottom |= app
-                .core
-                .viewing
-                .bottom
+                .read_bottom
                 .top
                 .as_ref()
                 .is_some_and(|(at, bottom)| *at == id && *bottom);
@@ -54005,7 +54108,7 @@ mod tests {
             false,
             Some(data.path().to_path_buf()),
         );
-        assert_eq!(reopened.core.templates, vec![writer]);
+        assert_eq!(*reopened.core.templates, vec![writer]);
     }
 
     #[test]
@@ -54053,13 +54156,14 @@ mod tests {
         use serde_json::json;
         let dir = workspace();
         let mut app = ollama_app(dir.path());
+        let first = app.core.settings.connections[0].clone();
         app.core.settings.connections.push(ConnectionProfile {
             id: "own".to_owned(),
             name: "社内".to_owned(),
             kind: ProviderKind::Compatible,
             base_url: "https://secret.example/v1".to_owned(),
             claude_dir: "/Users/me/.claude-secret".to_owned(),
-            ..app.core.settings.connections[0].clone()
+            ..first
         });
         app.core.models_by_connection.insert(
             "own".to_owned(),
@@ -60438,7 +60542,7 @@ mod tests {
             let master = app.core.agent_index(&app.core.channels[0].master).unwrap();
             let text = format!("@{} 見て", app.core.user_name());
             let unread = |app: &TanacodeApp| app.core.channels[0].counts().summary().mentions;
-            app.core.viewing.bottom.top = Some((id.clone(), true));
+            app.read_bottom.top = Some((id.clone(), true));
             // 見ている間に届いた投稿は、知らせずに既読にする。
             app.agent_post(master, "first", None, text.clone(), Vec::new(), 0.0);
             assert_eq!((app.core.notices.len(), unread(&app)), (0, 1), "{case}");

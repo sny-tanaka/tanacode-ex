@@ -1103,6 +1103,43 @@ impl Channel {
         self.counts().summary()
     }
 
+    /// 前に公開した `self` が、`now` と同じ内容か。投稿と印は、中身ではなく番号で比べます。
+    pub(crate) fn same_as(&self, now: &Self) -> bool {
+        // 項目を足したら、ここで比べるまでコンパイルが通らない。
+        let Self {
+            id,
+            name,
+            master,
+            workspace,
+            master_hears_all,
+            members,
+            created_at,
+            updated_at,
+            archived,
+            posts,
+            read,
+            // 投稿と印から決まる。
+            counts: _,
+            // 同じ接続を分け合う。
+            archive: _,
+            prefix,
+            before_head,
+        } = now;
+        self.posts.rev() == posts.rev()
+            && self.read.rev() == read.rev()
+            && self.prefix.rev() == prefix.rev()
+            && self.updated_at == *updated_at
+            && self.id == *id
+            && self.name == *name
+            && self.master == *master
+            && self.workspace == *workspace
+            && self.master_hears_all == *master_hears_all
+            && self.members == *members
+            && self.created_at == *created_at
+            && self.archived == *archived
+            && self.before_head == *before_head
+    }
+
     /// 投稿と既読の印から数えた物（未読・受信箱に出す投稿・スレッドのまとめ）。チャンネルごとに覚えておき、
     /// 投稿か印が変わったときだけ直します（足しただけなら足した分だけ。`crate::channel_counts`）。
     pub(crate) fn counts(&self) -> std::sync::Arc<ChannelCounts> {

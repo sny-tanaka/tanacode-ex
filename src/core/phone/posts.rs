@@ -105,18 +105,11 @@ impl Core {
                 done()
             }
             PostDeed::Done { on } => {
-                if self.saved.get(post).is_none() {
-                    return gone();
-                }
-                let (channel, now) = (self.channels[index].id.clone(), store::now_secs());
-                if *on {
-                    self.saved.done(post, now);
+                if self.set_saved_done(post, *on) {
+                    done()
                 } else {
-                    // 完了を外して戻す（知らせる時刻は残る）。
-                    self.saved.save(post, &channel, now);
+                    gone()
                 }
-                self.save_saved();
-                done()
             }
             PostDeed::ThreadName { name } => {
                 if root.is_some() {

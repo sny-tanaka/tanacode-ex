@@ -183,56 +183,51 @@ impl TanacodeApp {
         let accounts: Vec<Value> = self
             .usage_accounts()
             .iter()
-            .map(|account| self.usage_for_phone(account, now))
+            .map(|account| usage_for_phone(&self.core.l, account, now))
             .collect();
         json!({ "state": "ready", "accounts": accounts })
     }
+}
 
-    /// 利用枠のある接続 1 つ。
-    fn usage_for_phone(&self, account: &usage_cards::UsageAccount, now: u64) -> Value {
-        let limits = account
-            .limits
-            .as_ref()
-            .filter(|limits| !limits.limits.is_empty());
-        let rows: Vec<Value> = limits
-            .iter()
-            .flat_map(|limits| &limits.limits)
-            .map(|limit| {
-                let percent = limit.percent_at(now);
-                json!({
-                    "name": usage_label(&self.core.l, &limit.window),
-                    "short": usage_short_label(&self.core.l, &limit.window),
-                    "percent": percent.round(),
-                    "level": level_id(usage_level(percent)),
-                    "reset": usage_reset_text(&self.core.l, limit, now),
-                    "time": usage_cards::ring_time(&self.core.l, limit, now),
-                })
+/// 利用枠のある接続 1 つ。
+fn usage_for_phone(l: &L10n, account: &usage_cards::UsageAccount, now: u64) -> Value {
+    let limits = account
+        .limits
+        .as_ref()
+        .filter(|limits| !limits.limits.is_empty());
+    let rows: Vec<Value> = limits
+        .iter()
+        .flat_map(|limits| &limits.limits)
+        .map(|limit| {
+            let percent = limit.percent_at(now);
+            json!({
+                "name": usage_label(l, &limit.window),
+                "short": usage_short_label(l, &limit.window),
+                "percent": percent.round(),
+                "level": level_id(usage_level(percent)),
+                "reset": usage_reset_text(l, limit, now),
+                "time": usage_cards::ring_time(l, limit, now),
             })
-            .collect();
-        let note = limits.map_or_else(
-            || self.core.l.t("usage_none"),
-            |limits| {
-                let updated = self
-                    .core
-                    .l
-                    .t("usage_updated")
-                    .replace("{time}", &post_clock(limits.updated_at, now));
-                match &limits.plan {
-                    Some(plan) => format!(
-                        "{updated} · {}",
-                        self.core.l.t("usage_plan").replace("{plan}", plan)
-                    ),
-                    None => updated,
-                }
-            },
-        );
-        let mut value = json!({ "name": account.name, "limits": rows, "note": note });
-        // 輪が無ければ色も無い。
-        if limits.is_some() {
-            value["hue"] = hue_for_phone(account.kind);
-        }
-        value
+        })
+        .collect();
+    let note = limits.map_or_else(
+        || l.t("usage_none"),
+        |limits| {
+            let updated = l
+                .t("usage_updated")
+                .replace("{time}", &post_clock(limits.updated_at, now));
+            match &limits.plan {
+                Some(plan) => format!("{updated} · {}", l.t("usage_plan").replace("{plan}", plan)),
+                None => updated,
+            }
+        },
+    );
+    let mut value = json!({ "name": account.name, "limits": rows, "note": note });
+    // 輪が無ければ色も無い。
+    if limits.is_some() {
+        value["hue"] = hue_for_phone(account.kind);
     }
+    value
 }
 
 #[cfg(test)]
@@ -281,5 +276,34 @@ mod tests {
             hue_for_phone(ProviderKind::Codex),
             json!({ "stops": ["#8fa2ee", "#b78df5", "#e56fcc"], "text": "#b78df5" })
         );
+    }
+
+    #[test]
+    fn 残高の返事には_枠がある接続だけ輪の色を付ける() {
+        use crate::usage_limit::{Limit, Limits, Window};
+        let account = |limits| usage_cards::UsageAccount {
+            name: "Work".to_owned(),
+            kind: ProviderKind::Codex,
+            dot: None,
+            limits,
+        };
+        let l = L10n::load(true);
+        let sent = |limits| usage_for_phone(&l, &account(limits), 0);
+        let week = Limit {
+            window: Window::Week,
+            percent: 40.0,
+            resets_at: None,
+        };
+        let shown = sent(Some(Limits {
+            limits: vec![week],
+            ..Limits::default()
+        }));
+        assert_eq!(shown["limits"].as_array().unwrap().len(), 1);
+        assert_eq!(shown["hue"], hue_for_phone(ProviderKind::Codex));
+        for limits in [None, Some(Limits::default())] {
+            let shown = sent(limits);
+            assert_eq!(shown["limits"], json!([]));
+            assert!(shown.get("hue").is_none(), "{shown}");
+        }
     }
 }

@@ -818,11 +818,13 @@ body.app.typing .composer { padding-bottom: max(8px, env(safe-area-inset-bottom)
 .usage-ring circle { fill: none; stroke-width: 4; stroke-linecap: round; }
 .usage-track { stroke: var(--border-strong); }
 .usage-arc { stroke: var(--level); }
-.usage-fill { position: absolute; inset: 0; border-radius: 50%; background: conic-gradient(var(--ring-from), var(--ring-mid) calc(var(--used) * 0.5%), var(--ring-to) calc(var(--used) * 1%), transparent 0); -webkit-mask-image: radial-gradient(circle, transparent 17.75px, #000 18.25px); mask-image: radial-gradient(circle, transparent 17.75px, #000 18.25px); }
+.usage-fill { position: absolute; inset: 0; border-radius: 50%; background: conic-gradient(var(--ring-from), var(--ring-mid) calc(var(--used) * 0.5%), var(--ring-to) calc(var(--used) * 1%), transparent 0); }
 /* 弧の丸い端 */
 .usage-fill::before, .usage-fill::after { content: ''; position: absolute; top: 0; left: 20px; width: 4px; height: 4px; border-radius: 50%; background: var(--ring-from); transform-origin: 2px 22px; }
 .usage-fill::after { background: var(--ring-to); transform: rotate(calc(var(--used) * 3.6deg)); }
 .usage-percent { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--level); font-weight: 700; font-variant-numeric: tabular-nums; }
+/* 輪の内側をカードの地で覆う。マスクで切り抜くと WebKit で縁が粗くなる */
+.usage-fill + .usage-percent { inset: 4px; background: var(--bg-surface); border-radius: 50%; }
 .usage-short { color: var(--text-primary); }
 .usage-short > .icon { width: 14px; height: 14px; margin-right: 2px; color: var(--level); vertical-align: -2px; }
 .usage-time { color: var(--text-secondary); font-variant-numeric: tabular-nums; }

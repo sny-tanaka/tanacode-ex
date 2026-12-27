@@ -1477,7 +1477,23 @@ impl TanacodeApp {
         {
             app.notify_error(app.public.l.t("update_failed_last_time"));
         }
+        app.run_core_on_thread(crate::tools::stop_all_groups)
+            .expect("コアのスレッドを作成できません");
         app
+    }
+
+    /// コアを専用のスレッドに渡して動かし始めます。ここからは、画面がコアを直接使うことはできません。
+    fn run_core_on_thread(&mut self, stop_groups: fn()) -> std::io::Result<()> {
+        // 起動の処理で変わった物と、頼まれたことを先に反映する。
+        self.receive();
+        let screen = self.screen_at(self.screen_now(), true);
+        let public = Arc::clone(&self.public);
+        let repaint = repaint_of(&self.ctx);
+        self.core
+            .run_on_thread(public, screen, repaint, stop_groups)?;
+        // コアだけを起こす物では、画面を描き直さない。
+        self._wake_installed = wake_screen(&self.ctx, Sleeper::Screen);
+        Ok(())
     }
 
     /// 保存済みの設定から画面を組み立てます（通信はしません）。会話は保存しません。
@@ -1515,14 +1531,7 @@ impl TanacodeApp {
         provider::server_settings_changed(None, &settings.connections);
         // 裏から出来事が届いたら、画面を起こす（何もしていないときは決まった間隔で描き直さないため）。
         // 札は画面が持ち、画面を捨てたら外す。
-        let wake_installed = {
-            let ctx = ctx.clone();
-            let repaint = repaint_of(&ctx);
-            install_for(Sleeper::Both, move |wait| match wait {
-                Some(wait) => repaint.request_repaint_after(wait),
-                None => repaint.request_repaint(),
-            })
-        };
+        let wake_installed = wake_screen(ctx, Sleeper::Both);
         let l = L10n::load(is_ja);
         crate::locale::set_japanese(is_ja);
         // ツールが作った画像と PDF のうち、どの保存した会話も指していない古い物を裏で片付ける（データのフォルダが
@@ -2333,9 +2342,11 @@ impl TanacodeApp {
     /// フレームの外で、公開していない変更があるまま読んでいないかを確かめます（古い内容を確かめるテストにしないため）。
     #[cfg(all(test, debug_assertions))]
     fn check_public(&self) {
-        if !self.drawing {
+        if let CoreSide::Here(core) = &self.core
+            && !self.drawing
+        {
             assert_eq!(
-                self.public.differs(&self.core),
+                self.public.differs(core),
                 None,
                 "公開する前に読みました（コアを直接変えたら update_public を呼ぶ）"
             );
@@ -2360,6 +2371,17 @@ impl TanacodeApp {
 
     fn shown_now(&self) -> Shown {
         self.shown_at(self.screen_now())
+    }
+
+    /// コアの処理を進めるために伝える、画面の今の様子。
+    fn screen_at(&self, now: f64, focused: bool) -> Screen {
+        Screen {
+            shown: self.shown_at(now),
+            focused,
+            bottom: self.read_bottom.clone(),
+            open: self.open_conversations(),
+            close: None,
+        }
     }
 
     /// 画面が使っている会話（メモリから外さない）。
@@ -5886,13 +5908,7 @@ impl TanacodeApp {
             let save = self.last_save();
             self.core.close(self.editor.unsaved(), save);
         }
-        self.core.look(Screen {
-            shown: self.shown_at(now),
-            focused,
-            bottom: self.read_bottom.clone(),
-            open: self.open_conversations(),
-            close: None,
-        });
+        self.core.look(self.screen_at(now, focused));
         let (files_changed, quit) = self.receive();
         if let Some(wait) = self.core.take_wait() {
             self.ctx.request_repaint_after(wait);
@@ -19366,6 +19382,15 @@ fn hold_input(ui: &mut Ui, waiting: bool) {
         ui.visuals_mut().disabled_alpha = 1.0;
         ui.disable();
     }
+}
+
+/// 裏から届いた物があったら画面 `ctx` を起こします。返した値を手放すと外れます。
+fn wake_screen(ctx: &egui::Context, sleeper: Sleeper) -> crate::wake::Installed {
+    let repaint = repaint_of(ctx);
+    install_for(sleeper, move |wait| match wait {
+        Some(wait) => repaint.request_repaint_after(wait),
+        None => repaint.request_repaint(),
+    })
 }
 
 /// 画面 `ctx` の描き直しを頼む口。

@@ -188,6 +188,11 @@ impl CoreThread {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn pretend_waited(&mut self, waited: Duration) {
+        self.closing = self.closing.and_then(|since| since.checked_sub(waited));
+    }
+
     /// コアが panic で止まったか。
     pub(crate) fn crashed(&self) -> bool {
         self.common.crashed.load(Ordering::SeqCst)

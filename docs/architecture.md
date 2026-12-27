@@ -109,10 +109,11 @@ eframe/egui UI
 | `src/core/commands/` | 画面からの操作（`Command`）と、画面への依頼（`ListsEffect` など）。画面のまとまりごとにファイルを分ける。操作は `TanacodeApp::request` で頼む |
 | `src/screen_effects/` | コアが画面に頼むこと（`Effect`）のうち、画面のまとまりごとの分の反映 |
 | `src/shared.rs` | コアと画面が分け合う物の持ち方。`Kept` はコアだけが書き換えて画面に `Arc` を渡し、`Shared` は両方が使うロックを持つハンドル |
-| `src/screen_refs/` | 画面がコアを直接使う関数の一覧（担当ごと）と、増えたら失敗するテスト |
-| `src/core/local.rs` | コアを画面と同じスレッドで動かすときの受け渡し。名前と役目は `src/core/thread.rs` の `CoreThread` と同じ |
+| `src/core/local.rs` | コアを画面と同じスレッドで動かすときの受け渡し。起動の処理が済むまでと、多くのテストが使う |
+| `src/core/side.rs` | 画面が持つコア（`CoreSide`）。操作を頼むことと、届いた物を受け取ることだけができる。製品では専用のスレッドで動かす |
 | `src/core/loaded.rs` | 起動して読み込んだデータを、使い始める前に整える処理（名前、メンバー、マスター、チャンネルの作業フォルダ） |
-| `src/core/thread.rs` | コアを専用のスレッドで動かす仕組み（`CoreThread`）。画面からの操作を 1 本のキューで受け、公開した状態と `Effect` を画面に渡す。段階 6 の切り替えまでは、テストだけが使う |
+| `src/core/thread.rs` | コアを専用のスレッドで動かす仕組み（`CoreThread`）。画面からの操作を 1 本のキューで受け、公開した状態と `Effect` を画面に渡す |
+| `src/closing.rs` | 終了の間の入力の止め方と、コアが答えないときと panic したときの画面。`app` の子のモジュール |
 | `src/core/sending.rs` | エージェントへの依頼を始める処理。添付を保存先に置いて送る形にし（`Outgoing`）、すぐ始められないとき（`Hold`）は受け箱に積む。圧縮、続きの再開、中断も行う。Mac の入力欄とスマホで同じ |
 | `src/core/exports.rs` | 会話の書き出し（HTML）の中身。Mac の書き出しのダイアログとスマホで同じ |
 | `src/attach.rs` | 人が添えるファイル。添える道・ファイルのカード。送る形にするのは `core/sending.rs`。`app` の子のモジュール |

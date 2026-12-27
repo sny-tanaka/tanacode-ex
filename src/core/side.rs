@@ -32,10 +32,6 @@ impl From<Core> for CoreSide {
 impl CoreSide {
     /// 専用のスレッドで動かし始めます。`public` には、公開したばかりのコアの状態を渡します。スレッドを作れなければ、理由を
     /// 返します（コアは残らないので、呼ぶ側は起動をやめる）。
-    #[allow(
-        dead_code,
-        reason = "コアを直接使う画面が無くなったら、起動の最後に呼ぶ"
-    )]
     pub(crate) fn run_on_thread(
         &mut self,
         public: Arc<Public>,
@@ -122,6 +118,14 @@ impl CoreSide {
     pub(crate) fn wait_more(&mut self) {
         if let Self::Thread(thread) = self {
             thread.wait_more();
+        }
+    }
+
+    /// 閉じる要求の答えを、`waited` だけ長く待ったことにします。
+    #[cfg(test)]
+    pub(crate) fn pretend_waited(&mut self, waited: Duration) {
+        if let Self::Thread(thread) = self {
+            thread.pretend_waited(waited);
         }
     }
 

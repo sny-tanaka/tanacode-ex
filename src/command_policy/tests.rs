@@ -956,8 +956,8 @@ fn release_のスクリプトでも公開の根拠があれば人に聞く() {
         ("sh ./bin/goreleaser release", Publish),
         ("bash ./bin/cargo-release release", Publish),
         ("bash release.sh goreleaser release", Publish),
-        ("ruby bin/fastlane release", Deploy),
-        ("bash ./bin/fastlane release", Deploy),
+        ("ruby bin/fastlane release", Publish),
+        ("bash ./bin/fastlane release", Publish),
         ("bash bin/Goreleaser release", Publish),
     ] {
         assert_eq!(place.outcome(command), Outcome::Human(want), "{command}");

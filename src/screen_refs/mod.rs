@@ -62,7 +62,8 @@ fn product(code: &str) -> String {
             continue;
         }
         for line in lines.by_ref() {
-            let closes = line.trim_start().starts_with(['}', ')']);
+            // 引数を折り返した関数の `) -> Self {` は、項目の終わりではない。
+            let closes = line.trim_start().starts_with(['}', ')']) && !line.ends_with('{');
             if closes && line.len() - line.trim_start().len() == indent {
                 break;
             }
@@ -79,7 +80,9 @@ fn count(file: &str, code: &str, refs: &mut Refs) {
         r"\.(?:agent|agent_mut)\(\)|\.(?:agent_view|agent_view_mut|with_view)\("
     ))
     .unwrap();
-    let code = product(code);
+    // 画面が使ってよい受け渡し（`src/core/local.rs`）は数えない。
+    let link = Regex::new(r"\bself\s*\.core\s*\.(?:request|close|look|take)\(").unwrap();
+    let code = link.replace_all(&product(code), "link(").into_owned();
     let starts: Vec<(usize, &str)> = start
         .captures_iter(&code)
         .map(|found| {
@@ -167,12 +170,21 @@ fn テストだけの項目とコメントは数えず_改行をまたぐ書き�
             .core
             .name();
         self.on_core(|core| core.save());
+        self.core.request(command, shown);
+        self.core.take_effects();
         self.agent().busy
     }
 
     #[cfg(test)]
     fn helper(&self) {
         self.core.check();
+    }
+
+    #[cfg(test)]
+    fn long_helper(
+        &self,
+    ) -> bool {
+        self.core.check()
     }
 
     fn two(&self) {
@@ -189,6 +201,6 @@ mod tests {
 ";
     let mut refs = Refs::new();
     count("a.rs", code, &mut refs);
-    let expected = [(("a.rs".to_owned(), "one".to_owned()), 3)];
+    let expected = [(("a.rs".to_owned(), "one".to_owned()), 4)];
     assert_eq!(refs, Refs::from(expected));
 }

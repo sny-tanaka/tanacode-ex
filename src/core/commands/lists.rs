@@ -283,21 +283,6 @@ impl Core {
         }
     }
 
-    /// 作業フォルダの無いチャンネルに、マスターのフォルダを決めておきます（以前のバージョンのデータ。起動時に 1 度）。
-    pub(crate) fn pin_channel_folders(&mut self) {
-        for index in 0..self.channels.len() {
-            if self.channels[index].workspace.is_some() {
-                continue;
-            }
-            let master = self.agent_index(&self.channels[index].master);
-            let folder = master.and_then(|master| self.agents[master].workspace.clone());
-            if folder.is_some() {
-                self.channels[index].workspace = folder;
-                self.save_channel(index);
-            }
-        }
-    }
-
     /// アーカイブしていないエージェント（ID）の位置。
     fn open_agent_index(&self, key: &str) -> Option<usize> {
         self.agent_index(key)

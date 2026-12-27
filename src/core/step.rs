@@ -13,7 +13,9 @@
 //!
 //! 順番には意味があります。変えるときは、設計書（`docs/core-separation.md`）の「守ること」を確かめてください。
 
-use super::{Core, Effect, OpenConversations, Screen, Shown, ViewedPlace, quit::QuitAnswer};
+use super::{
+    Core, Effect, OpenConversations, Screen, Shown, ViewedPlace, quit::QuitAnswer, thread::LastSave,
+};
 use crate::{ProviderKind, notice::NotificationKind, runtime::UiEvent};
 
 /// [`Core::step`] の結果。
@@ -46,10 +48,31 @@ impl Core {
         self.tick(&shown, secs);
         // エージェントが作業の途中で加えた予約も、変わった回に画面へ出す。
         self.refresh_schedule_cache();
+        // 人へのメンションが届いた。ほかのアプリを使っていれば、Dock のアイコンで知らせる。
+        if std::mem::take(&mut self.attention) && !self.viewing.focused {
+            self.effects.push(Effect::Attention);
+        }
+        self.awake = self.remote_app.watched() || self.update_waits_for_any();
         Stepped {
             files_changed,
             quit,
         }
+    }
+
+    /// `step` の後、終了してよければ、保存から入れ替えの準備までを続けて行います。`last_save` は、コアの保存に続けて行う、
+    /// 画面から頼まれた保存です。
+    pub(crate) fn step_and_close(
+        &mut self,
+        screen: Screen,
+        last_save: Option<LastSave>,
+        secs: u64,
+    ) -> Stepped {
+        let mut shown = screen.shown.clone();
+        let stepped = self.step(screen, secs);
+        if stepped.quit == Some(QuitAnswer::Ready) {
+            self.close_down(&mut shown, last_save);
+        }
+        stepped
     }
 
     /// 届いた物とスマホからの操作を反映し、スマホへ公開します。作業フォルダのファイルが変わったかもしれなければ真を返します。

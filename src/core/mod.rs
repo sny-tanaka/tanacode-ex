@@ -22,6 +22,8 @@ mod events;
 mod exports;
 pub(crate) mod flow;
 mod imports;
+mod loaded;
+mod local;
 mod mcp_wakes;
 mod members;
 mod notices;
@@ -77,9 +79,9 @@ pub(crate) use channels::{ChannelDraft, check_channel_draft, next_channel_name};
 pub(crate) use clock::{Clock, SYNC_TICK};
 pub(crate) use commands::{
     CLICK_SHIELD_SECS, ChannelsCommand, ChannelsEffect, Command, ConnectionDraft, InputCommand,
-    InputEffect, InputPlace, ListsCommand, ListsEffect, NewMember, Returned, ReturnedFiles,
-    ReturnedInput, SaveRefusal, Secret, SettingChange, SettingsCommand, SettingsEffect,
-    TalkCommand, TalkEffect,
+    InputEffect, InputPlace, ListsCommand, ListsEffect, NewMember, QuitCommand, Returned,
+    ReturnedFiles, ReturnedInput, SaveRefusal, Secret, SettingChange, SettingsCommand,
+    SettingsEffect, TalkCommand, TalkEffect, UndoAction, UndoCommand, WindowCommand,
 };
 #[cfg(test)]
 pub(crate) use config::RestartReply;
@@ -150,6 +152,7 @@ pub(crate) use texts::{
     localized_text, permission_plain, permission_summary, permission_title_key, place, post_clock,
     quotable, sent_files_notice, work_end_words,
 };
+pub(crate) use thread::LastSave;
 pub(crate) use timers::background_news_text;
 #[cfg(test)]
 pub(crate) use timers::{
@@ -433,8 +436,6 @@ pub(crate) struct Core {
     pub archive_deletes: (Sender<ArchiveDeleted>, Receiver<ArchiveDeleted>),
     /// 画面がウィンドウと投稿の一覧について伝えた、見ている状態。
     pub viewing: Viewing,
-    /// 画面が動いていない間も進む時計。
-    pub clock: Clock,
     pub l: L10n,
     pub agents: Tracked<Agent>,
     pub next_agent_id: u64,
@@ -556,6 +557,10 @@ pub(crate) struct Core {
     pub update_relaunch: bool,
     /// いちばん新しく始めた待ち合わせの種類（待ち終わって閉じるまでの間も、入力欄の文や印を選ぶのに使う）。
     pub wait_after: crate::update_wait::AfterWait,
+    /// スマホの接続中か、エージェントの作業中（スマホや claude.ai からの依頼も含む）。App Nap で遅らせない。
+    pub awake: bool,
+    /// 画面と同じスレッドで動かすときの、受け渡しの途中の物。
+    local: local::Local,
     /// 画面がまだ受け取っていない依頼。
     effects: Vec<Effect>,
     /// 次に進める時刻までの、いちばん短い待ち時間。画面が取り出して描き直しを頼む（`wake_after`）。
@@ -672,7 +677,6 @@ impl Core {
             deleting: HashSet::new(),
             archive_deletes: mpsc::channel(),
             viewing: Viewing::default(),
-            clock: Clock::default(),
             l,
             next_agent_id: agents.len() as u64 + 1,
             agents: agents.into(),
@@ -731,6 +735,8 @@ impl Core {
             updater: None,
             update_relaunch: false,
             wait_after: crate::update_wait::AfterWait::Relaunch,
+            awake: false,
+            local: Default::default(),
             effects: Vec::new(),
             wait: None,
             removing_stamps: Vec::new(),
@@ -762,6 +768,12 @@ impl Core {
     /// たまっている依頼を、頼んだ順に取り出します。
     pub(crate) fn take_effects(&mut self) -> Vec<Effect> {
         std::mem::take(&mut self.effects)
+    }
+
+    /// テストで、コアの処理が画面に頼んだことにします。
+    #[cfg(test)]
+    pub(crate) fn ask_screen(&mut self, effect: Effect) {
+        self.effects.push(effect);
     }
 
     /// 行えない理由を、画面に頼んで知らせます。

@@ -310,7 +310,8 @@ impl Runner {
             let mut next = self.receive(messages);
             let mut close = None;
             // 待つ時間を頼まれただけなら、その時刻まで進めない（コマンドの出力のたびに 1 周しない）。
-            let mut due = next.is_none();
+            // その時刻を過ぎていれば、頼まれ続けていても進める。
+            let mut due = next.is_none() || self.wake_at.is_some_and(|at| at <= Instant::now());
             for _ in 0..MESSAGES_PER_STEP {
                 let message = next.take().map_or_else(|| messages.try_recv(), Ok);
                 due |= matches!(&message, Ok(message) if !matches!(message, Message::WakeAfter(_)));
@@ -379,7 +380,12 @@ impl Runner {
                 self.retrying = true;
                 self.wake_after(wait);
             }
-            None => self.retrying = false,
+            // 先に読み直せた。画面はまだ、読めなかったままの内容を出している。
+            None => {
+                if std::mem::take(&mut self.retrying) {
+                    self.repaint.request_repaint();
+                }
+            }
         }
     }
 
@@ -397,14 +403,8 @@ impl Runner {
             close: unsaved,
             ..self.screen.clone()
         };
-        let stepped = self.core.step(screen, crate::store::now_secs());
-        if stepped.quit == Some(QuitAnswer::Ready) {
-            self.core.prepare_quit(&mut self.screen.shown);
-            if let Some(save) = last_save {
-                save(&mut self.core);
-            }
-            self.core.finish_quit();
-        }
+        let secs = crate::store::now_secs();
+        let stepped = self.core.step_and_close(screen, last_save, secs);
         if let Some(wait) = self.core.take_wait() {
             self.wake_after(wait);
         }

@@ -49,6 +49,17 @@ public_part! {
         post_files: Shared<crate::post_files::Store> = copied(post_files),
         /// 保存したファイルの、画面に出す中身。
         attached_shown: Shared<HashMap<String, crate::post_file::Shown>> = copied(attached_shown),
+        /// アプリのデータの保存先。
+        data_dir: Option<PathBuf> = copied(data_dir),
+        /// 更新か起動し直しのために、作業中のエージェントの区切りを待っている様子。
+        update_wait: Option<crate::update_wait::UpdateWait> = copied(update_wait),
+        /// App Nap で遅らせないか。
+        awake: bool = copied(awake),
+        /// 終了してよいと決めたか。
+        leaving: bool = with {
+            make: |core: &Core| core.quit.leaving,
+            same: |old: &bool, core: &Core| *old == core.quit.leaving
+        },
         /// 内蔵ブラウザ。
         browsers: crate::browser::Browsers = copied(browsers),
         terminals: crate::terminal::Terminals = copied(terminals),

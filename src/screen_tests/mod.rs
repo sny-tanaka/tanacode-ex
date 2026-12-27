@@ -7,6 +7,7 @@ mod input;
 mod lists;
 mod settings;
 mod talk;
+mod whole;
 
 use super::thread_work_tests::app;
 use super::*;

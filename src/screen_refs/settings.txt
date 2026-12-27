@@ -1,3 +1,2 @@
 app.rs add_folder_path 1 共有
-app.rs set_browser_hosts 1 共有
-app.rs set_credential_links 1 共有
+app.rs rename_agent 1 共有

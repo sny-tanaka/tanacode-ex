@@ -26,8 +26,9 @@ use crate::core::{
     template_avatar,
 };
 use crate::core::{
-    ChannelsCommand, ChannelsEffect, InputCommand, InputEffect, ListsCommand, ListsEffect,
-    ReadBottom, SettingsCommand, SettingsEffect, TalkEffect,
+    ChannelsCommand, ChannelsEffect, InputCommand, InputEffect, InputPlace, ListsCommand,
+    ListsEffect, ReadBottom, Returned, ReturnedFiles, ReturnedInput, SettingsCommand,
+    SettingsEffect, TalkEffect,
 };
 use crate::core::{
     QuoteView, ThreadSummary, WorkEndRow, info_line, shown_in, started_in_thread, wait_icon,
@@ -4498,6 +4499,11 @@ impl TanacodeApp {
     /// 下書きを保存します（しまってある文・欄に出している書きかけ・場所ごとの添えた画像とチップ）。画像は投稿の
     /// 画像の置き場に `draft-` で始まる名前（中身の印入り）で書き、どの下書きも指さなくなった物は消します。
     fn save_drafts(&mut self) {
+        self.try_save_drafts();
+    }
+
+    /// 下書きを保存し、保存できたら真を返します（できなければ知らせる）。
+    fn try_save_drafts(&mut self) -> bool {
         let mut texts: HashMap<ComposerKey, String> = self
             .drafts
             .texts(&self.channel_input, &self.thread_input)
@@ -4546,7 +4552,7 @@ impl TanacodeApp {
             && let Err(error) = db.save_drafts(&stored)
         {
             self.notify_failure("save_failed", error);
-            return;
+            return false;
         }
         // 置き場は読まず、前に指していた名前のうち、もう指さない物だけを消す。
         let previous = std::mem::replace(&mut self.draft_image_files, referenced);
@@ -4557,6 +4563,7 @@ impl TanacodeApp {
                 .collect();
             crate::post_image::remove(dir, &unused);
         }
+        true
     }
 
     /// 下書きの場所が属するチャンネルの ID（覚えていなければ、チャンネル直下ならその ID、スレッドなら根を手元に持つ
@@ -13660,15 +13667,51 @@ impl TanacodeApp {
         self.insert_into_input(&text, images);
     }
 
-    /// 入力欄（`key`）の後ろに文を足します。`quotes` は、文のうち人が打っていない分（分けられない文なら `None`）。人が打って
-    /// いない文を入力欄に入れる道は、必ずここを通します（送るときに、人の書いた文と分けて判定に伝えるため）。
+    /// 入力欄（`key`）の後ろに文を足します。欄に出していないチャンネルとスレッドには、下書きの後ろに足します。
+    /// `quotes` は、文のうち人が打っていない分（分けられない文なら `None`）。人が打っていない文を入力欄に入れる
+    /// ときは、必ずここを通します（送るときに、人の書いた文と分けて判定に伝えるため）。
     fn append_input(&mut self, key: &ComposerKey, text: &str, quotes: InsertedText) {
-        let Some(input) = self.composer_text(key) else {
-            return;
+        let channel = self.draft_channel(key);
+        self.put_input(key, channel, (text, quotes), Returned::Back);
+    }
+
+    /// 入力欄（`key`）の前か後ろに文を足します。欄に出していなければ下書きに足し、属するチャンネル（`channel`）も覚えます。
+    fn put_input(
+        &mut self,
+        key: &ComposerKey,
+        channel: Option<String>,
+        (text, quotes): (&str, InsertedText),
+        at: Returned,
+    ) {
+        let fresh = if self.on_screen(key) {
+            let Some(input) = self.composer_text(key) else {
+                return;
+            };
+            let fresh = input.trim().is_empty();
+            draft::put(input, text, at);
+            fresh
+        } else {
+            self.drafts.put(key, channel, text, at)
         };
-        let fresh = input.trim().is_empty();
-        append_draft(input, text);
         self.note_inserted(key, fresh, quotes);
+    }
+
+    /// 入力欄（`key`）の文が、下書きではなく欄にあるか。エージェントの欄は、いつも画面が持っています。
+    fn on_screen(&self, key: &ComposerKey) -> bool {
+        let (channel, thread) = self.drafts.shown();
+        let in_channel = matches!(self.view, OpenView::Channel(_));
+        match key {
+            ComposerKey::Agent(_) => true,
+            // 欄の場所をまだ決めていなければ（`sync_drafts` の前）、画面が開いている場所で判断する。
+            ComposerKey::Channel(id) => channel.map_or_else(
+                || in_channel && self.open_channel() == Some(id.as_str()),
+                |shown| shown == key,
+            ),
+            ComposerKey::Thread(root) => thread.map_or_else(
+                || in_channel && self.open_thread.as_ref() == Some(root),
+                |shown| shown == key,
+            ),
+        }
     }
 
     /// 入力欄（`key`）に足した文のうち、人が打っていない分を記録します。`fresh` は、足す前の欄が空だったか。
@@ -21060,12 +21103,6 @@ fn take_focus_request(ui: &Ui) -> bool {
     ui.ctx()
         .data_mut(|data| data.remove_temp::<bool>(focus_input_id()))
         .unwrap_or(false)
-}
-
-/// 取り消した予約の文を入力欄に戻します。書きかけがあれば捨てずに、改行を挟んで後ろに足します
-/// （下書きを戻すときと同じ形。正本は `draft::append`）。
-fn append_draft(input: &mut String, text: &str) {
-    draft::append(input, text);
 }
 
 /// 保存から読んだ下書き。文は下書きの置き場に、添えた画像と貼り付けのチップは、その場所の入力欄の添付に戻す形。
@@ -43402,12 +43439,12 @@ mod tests {
     #[test]
     fn 取り消した予約の文は書きかけを捨てずに改行で足す() {
         let mut input = String::new();
-        append_draft(&mut input, "予約");
+        draft::append(&mut input, "予約");
         assert_eq!(input, "予約");
-        append_draft(&mut input, "");
+        draft::append(&mut input, "");
         assert_eq!(input, "予約");
         let mut input = "書きかけ\n\n".to_owned();
-        append_draft(&mut input, "予約");
+        draft::append(&mut input, "予約");
         assert_eq!(input, "書きかけ\n予約");
     }
 

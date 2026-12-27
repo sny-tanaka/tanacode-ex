@@ -18,6 +18,32 @@ pub(super) use crate::core::{Attachment, Outgoing, Placed};
 pub(super) use crate::post_file::Shown;
 use crate::post_file::{self, Copying, State};
 
+/// 入力欄に戻した画像の、保存先に残っている写し。
+#[must_use]
+pub(super) struct StoredCopies {
+    dir: Option<PathBuf>,
+    names: Vec<String>,
+}
+
+impl StoredCopies {
+    /// 写しを消します。下書きに保存する欄では、保存できた後に呼びます。
+    pub(super) fn remove(self) {
+        if let Some(dir) = &self.dir {
+            crate::post_image::remove(dir, &self.names);
+        }
+    }
+}
+
+/// 保存先の添付 1 つを、送る前の形で開きます。
+fn reopen(dir: &Path, name: &str) -> Option<Attachment> {
+    if post_file::is_file(name) {
+        let renamed = post_file::rename(dir, name, post_file::DRAFT_HEAD).ok()?;
+        return Copying::stored(dir, &renamed).map(Attachment::File);
+    }
+    let image = crate::post_image::load_saved(dir, &[name.to_owned()]).pop()?;
+    Some(Attachment::Image(image))
+}
+
 /// 1 つの依頼・投稿に添えられる数。
 pub(super) const MAX_FILES: usize = crate::attachment::MAX_IMAGES;
 
@@ -287,10 +313,8 @@ impl TanacodeApp {
     /// 入力欄（`key`）の文。
     pub(super) fn composer_text(&mut self, key: &ComposerKey) -> Option<&mut String> {
         match key {
-            ComposerKey::Agent(key) => {
-                let index = self.core.agent_index(key)?;
-                Some(&mut self.agent_view_mut(index).input)
-            }
+            // アーカイブ済みのエージェントに断られた文も戻せるよう、エージェントがあるかは見ない。
+            ComposerKey::Agent(key) => Some(&mut self.agent_views.of_mut(key).input),
             ComposerKey::Channel(_) => Some(&mut self.channel_input),
             ComposerKey::Thread(_) => Some(&mut self.thread_input),
         }
@@ -407,18 +431,37 @@ impl TanacodeApp {
         names: &[String],
         image_names: &[String],
     ) {
+        let (items, copies) = self.open_stored(names, image_names);
+        if !items.is_empty() {
+            self.attachments.entry(key).or_default().extend(items);
+        }
+        copies.remove();
+    }
+
+    /// 保存先にある添付を開き、ファイルは送る前の名前に戻します。開けなかった物は、名前を知らせます。画像の写しは残し、
+    /// 一緒に返します。
+    pub(super) fn open_stored(
+        &mut self,
+        names: &[String],
+        image_names: &[String],
+    ) -> (Vec<Attachment>, StoredCopies) {
         let (mut items, mut lost) = (Vec::new(), Vec::new());
+        let mut copies = StoredCopies {
+            dir: self.core.post_images_dir.clone(),
+            names: Vec::new(),
+        };
         let mut originals = image_names.iter();
         for name in names {
             let original = (!post_file::is_file(name))
                 .then(|| originals.next())
                 .flatten();
-            match self.reopen(name) {
+            match copies.dir.as_deref().and_then(|dir| reopen(dir, name)) {
                 Some(Attachment::Image(mut image)) => {
                     if let Some(original) = original {
                         image.name.clone_from(original);
                     }
                     items.push(Attachment::Image(image));
+                    copies.names.push(name.clone());
                 }
                 Some(item) => items.push(item),
                 None => lost.push(
@@ -428,22 +471,8 @@ impl TanacodeApp {
                 ),
             }
         }
-        if !items.is_empty() {
-            self.attachments.entry(key).or_default().extend(items);
-        }
         self.notify_lost("attach_restore_lost", &lost);
-    }
-
-    fn reopen(&self, name: &str) -> Option<Attachment> {
-        let dir = self.core.post_images_dir.as_deref()?;
-        if post_file::is_file(name) {
-            let renamed = post_file::rename(dir, name, post_file::DRAFT_HEAD).ok()?;
-            return Copying::stored(dir, &renamed).map(Attachment::File);
-        }
-        let one = [name.to_owned()];
-        let image = crate::post_image::load_saved(dir, &one).pop()?;
-        crate::post_image::remove(dir, &one);
-        Some(Attachment::Image(image))
+        (items, copies)
     }
 
     /// 投稿に付いた物のカードを押したとき。

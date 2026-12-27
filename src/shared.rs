@@ -148,7 +148,7 @@ impl<T: Clone> DerefMut for Kept<T> {
 /// 1 件を書き換えられる形で借りると（`list[index].name = …`、`&mut list[index]`）、その位置を覚えます。並び全体を借りると
 /// （`push`、`iter_mut` など）、全部が変わったかもしれないとします。借りるだけで覚えるので、**毎フレーム通る所では、先に
 /// 読んで、変えると分かってから借ります。**
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Tracked<T> {
     items: Vec<T>,
     touched: RefCell<Touched>,
@@ -202,6 +202,13 @@ impl<T> From<Vec<T>> for Tracked<T> {
             items,
             touched: RefCell::new(Touched::All),
         }
+    }
+}
+
+/// 並びを丸ごと取り出した（`std::mem::take`）後の空の並びも、変わった物として扱います。
+impl<T> Default for Tracked<T> {
+    fn default() -> Self {
+        Vec::new().into()
     }
 }
 
@@ -273,6 +280,8 @@ mod tests {
         }
         assert_eq!(list.take_touched(), Touched::All);
         list.push(1);
+        assert_eq!(list.take_touched(), Touched::All);
+        assert_eq!(std::mem::take(&mut list).len(), 41);
         assert_eq!(list.take_touched(), Touched::All);
     }
 

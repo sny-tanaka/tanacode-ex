@@ -1,90 +1,75 @@
-//! 公開するエージェントの見出し。
-//!
-//! 会話の行のように大きい物は入れません。項目を加えるときは、`kept!` の 1 行を増やすだけで、作り直しと比較の両方に入ります。
+//! 公開するエージェントの見出し。担当だけが使う項目は、`lists.rs` などの担当のファイルに加えます。
 
-use crate::{avatar_id::Avatar, core::Agent, provider::Builtins};
+use super::{channels::ChannelsAgent, lists::ListsAgent, settings::SettingsAgent, talk::TalkAgent};
+use crate::{avatar_id::Avatar, core::Agent};
 use std::{path::PathBuf, sync::Arc};
 
-macro_rules! agent_head {
-    (
-        copied { $($(#[$copied_doc:meta])* $copied:ident: $copied_type:ty,)* }
-        made { $($(#[$made_doc:meta])* $made:ident: $made_type:ty = $make:expr,)* }
-    ) => {
-        /// エージェント 1 人の、一覧や見出しに出す内容。
-        #[derive(Clone, Debug, PartialEq)]
-        pub(crate) struct AgentHead {
-            $($(#[$copied_doc])* pub $copied: $copied_type,)*
-            $($(#[$made_doc])* pub $made: $made_type,)*
+agent_part! {
+    /// どの画面でも使う項目。
+    CommonAgent {
+        copied {
+            /// 保存用の ID。
+            key: String,
+            name: String,
+            /// 属するチャンネルの ID。
+            channel: String,
+            archived: bool,
+            title: Option<String>,
+            workspace: Option<PathBuf>,
+            branch: Option<String>,
+            added_folders: Vec<PathBuf>,
+            icon: Option<Avatar>,
+            /// 接続の ID とモデル。
+            connection: Option<(String, String)>,
+            busy: bool,
+            unread: bool,
+            /// 答えを待っている、ブラウザでの操作の依頼。
+            browser_ask: Option<u64>,
         }
-
-        impl AgentHead {
-            fn of(agent: &Agent) -> Self {
-                Self {
-                    $($copied: agent.$copied.clone(),)*
-                    $($made: ($make as fn(&Agent) -> $made_type)(agent),)*
-                }
-            }
-
-            /// `agent` の今の内容と同じか（複製せずに、項目ごとに比べる）。
-            pub(super) fn shows(&self, agent: &Agent) -> bool {
-                $(self.$copied == agent.$copied &&)*
-                $(self.$made == ($make as fn(&Agent) -> $made_type)(agent) &&)*
-                true
-            }
+        made {
+            /// 停止を押して、終わるのを待っている。
+            stopping: bool = Agent::stopping,
+            /// 許可か質問の答えを待っている（ブラウザでの操作待ちは除く）。
+            waits_for_reply: bool = Agent::waits_for_reply,
         }
-    };
+    }
 }
 
-agent_head! {
-    copied {
-        /// 保存用の ID。
-        key: String,
-        name: String,
-        /// 属するチャンネルの ID。
-        channel: String,
-        archived: bool,
-        created_at: u64,
-        updated_at: u64,
-        title: Option<String>,
-        workspace: Option<PathBuf>,
-        branch: Option<String>,
-        added_folders: Vec<PathBuf>,
-        persona: Option<String>,
-        icon: Option<Avatar>,
-        /// 接続の ID とモデル。
-        connection: Option<(String, String)>,
-        builtins: Builtins,
-        context_size: Option<usize>,
-        effort: Option<String>,
-        busy: bool,
-        /// 作業を始めた時刻（画面の時計）。
-        run_started: Option<f64>,
-        compacting: bool,
-        compact_failed: bool,
-        /// 今の作業の様子。
-        current_label: String,
-        unread: bool,
-        stop_pressed: bool,
-        resume_offer: bool,
-        reset_offer: bool,
-        mcp_connecting: bool,
-        /// 答えを待っている、ブラウザでの操作の依頼。
-        browser_ask: Option<u64>,
-    }
-    made {
-        /// 停止を押して、終わるのを待っている。
-        stopping: bool = Agent::stopping,
-        /// 許可か質問の答えを待っている（ブラウザでの操作待ちは除く）。
-        waits_for_reply: bool = Agent::waits_for_reply,
-        waits_only_for_login: bool = Agent::waits_only_for_login,
-        waits_only_for_secret: bool = Agent::waits_only_for_secret,
-        /// 順番待ちの依頼の数。
-        queued: usize = |agent| agent.waiting().count(),
+/// エージェント 1 人の、一覧や見出しに出す内容。どの画面でも使う項目は、そのまま読めます（`agent.name`）。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct AgentHead {
+    common: CommonAgent,
+    pub lists: ListsAgent,
+    pub threads: ChannelsAgent,
+    pub talk: TalkAgent,
+    pub dialogs: SettingsAgent,
+}
+
+impl std::ops::Deref for AgentHead {
+    type Target = CommonAgent;
+
+    fn deref(&self) -> &CommonAgent {
+        &self.common
     }
 }
 
 impl AgentHead {
     pub(super) fn shared(agent: &Agent) -> Arc<Self> {
-        Arc::new(Self::of(agent))
+        Arc::new(Self {
+            common: CommonAgent::of(agent),
+            lists: ListsAgent::of(agent),
+            threads: ChannelsAgent::of(agent),
+            talk: TalkAgent::of(agent),
+            dialogs: SettingsAgent::of(agent),
+        })
+    }
+
+    /// `agent` の今の内容と同じか。
+    pub(super) fn shows(&self, agent: &Agent) -> bool {
+        self.common.shows(agent)
+            && self.lists.shows(agent)
+            && self.threads.shows(agent)
+            && self.talk.shows(agent)
+            && self.dialogs.shows(agent)
     }
 }

@@ -28,7 +28,7 @@ fn screen_files(dir: &Path, found: &mut Vec<PathBuf>) {
         let path = entry.unwrap().path();
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         if path.is_dir() {
-            if !["core", "provider", "screen_refs"].contains(&name.as_str()) {
+            if !["core", "provider", "screen_refs", "screen_tests"].contains(&name.as_str()) {
                 screen_files(&path, found);
             }
         } else if name.ends_with(".rs")

@@ -7976,7 +7976,7 @@ impl TanacodeApp {
     fn saved_view(&mut self, ui: &mut Ui) {
         let public = self.snapshot();
         let now = store::now_secs();
-        let saved = public.saved.ordered();
+        let saved = public.lists.saved.ordered();
         // 毎フレームの道なので、窓より前の投稿はチャンネルごとにまとめて 1 度だけ読んで覚える（覚えた物はもう読まない）。
         for channel in public.channels.iter() {
             let here = saved.iter().filter(|item| item.channel == channel.id);
@@ -18332,7 +18332,10 @@ impl TanacodeApp {
                 .color(theme::TEXT_SECONDARY),
         );
         let mut changed = auto != self.core.settings.auto_compact;
-        self.core.settings.auto_compact = auto;
+        // 書くだけで公開する分を作り直すので、変わったときだけ書く。
+        if changed {
+            self.core.settings.auto_compact = auto;
+        }
         if response.changed() {
             // 空なら既定に戻す。1000 に満たない数は、打っている途中とみて変えない。
             let digits: String = self
@@ -39430,76 +39433,6 @@ mod tests {
         app.core.notices.clear();
         app.saved_tick(now + 20);
         assert!(app.core.notices.is_empty());
-    }
-
-    #[test]
-    fn 後で見るの操作は_次のフレームで公開した状態に出る() {
-        let dir = workspace();
-        let data = tempfile::tempdir().unwrap();
-        let mut app = drafts_app(dir.path(), data.path());
-        let post = saved_post(&mut app, "あとで確かめる報告");
-        let id = app.core.channels[0].id.clone();
-        app.core.saved.save(&post, &id, 1);
-        app.save_saved();
-        app.set_view(View::Inbox);
-        app.inbox_filter = crate::inbox::Filter::Saved;
-        app.request(Command::Lists(ListsCommand::SetSavedDone {
-            post: post.clone(),
-            done: true,
-        }));
-        // 頼んだその場では、公開した状態は変わらない。
-        assert!(app.core.saved.get(&post).unwrap().done_at.is_some());
-        assert!(app.public.saved.get(&post).unwrap().done_at.is_none());
-        let mut harness = frame_harness(app);
-        harness.run_steps(1);
-        let done = |app: &TanacodeApp| app.snapshot().saved.get(&post).map(|item| item.done_at);
-        assert!(done(harness.state()).unwrap().is_some());
-        harness
-            .state_mut()
-            .request(Command::Lists(ListsCommand::RemoveSaved {
-                post: post.clone(),
-            }));
-        harness.run_steps(1);
-        assert_eq!(done(harness.state()), None);
-        // もう外した投稿への操作は、印を付け直さない。
-        harness
-            .state_mut()
-            .request(Command::Lists(ListsCommand::SetSavedDone {
-                post: post.clone(),
-                done: false,
-            }));
-        harness.run_steps(1);
-        assert_eq!(done(harness.state()), None);
-    }
-
-    #[test]
-    fn 作ったチャンネルとアーカイブの後に移る先は_移るときに公開してある() {
-        let dir = workspace();
-        let mut app = empty_app(true, dir.path());
-        app.create_channel();
-        app.create_channel();
-        let first = app.core.channels[0].id.clone();
-        let second = app.core.channels[1].id.clone();
-        assert!(app.snapshot().channel(&second).is_some());
-        app.select_channel(1);
-        assert_eq!(app.open_channel(), Some(second.as_str()));
-        // アーカイブすると、残ったチャンネルへ移る（`show_effects` が、公開した後かを確かめる）。
-        app.archive_channel_with_undo(1);
-        assert_eq!(app.open_channel(), Some(first.as_str()));
-        let public = app.snapshot();
-        assert!(public.channel(&first).is_some());
-        assert!(public.channel(&second).is_none());
-    }
-
-    #[test]
-    #[cfg(debug_assertions)]
-    #[should_panic(expected = "公開する前に読みました")]
-    fn コアを直接変えて公開せずに読むと_テストが失敗する() {
-        let dir = workspace();
-        let mut app = empty_app(true, dir.path());
-        app.create_channel();
-        app.core.channels[0].name = "別の名前".to_owned();
-        app.snapshot();
     }
 
     #[test]
@@ -63092,6 +63025,10 @@ mod picker;
 #[cfg(test)]
 #[path = "picker_tests.rs"]
 mod picker_tests;
+/// 公開した状態を読む形に置き換えた画面のテスト。
+#[cfg(test)]
+#[path = "screen_tests/mod.rs"]
+mod screen_tests;
 
 /// チャンネルとスレッドの下書き（入力欄の場所 `ComposerKey` ごと）。
 #[path = "draft.rs"]

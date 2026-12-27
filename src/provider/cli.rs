@@ -64,7 +64,6 @@ pub(super) fn base_command(cli: &Path) -> tokio::process::Command {
 
 /// [`base_command`] の中身。`user_path` はユーザーのシェルの PATH（取得できなければ `None`）。
 fn base_command_with(cli: &Path, user_path: Option<&OsStr>) -> tokio::process::Command {
-    let mut command = tokio::process::Command::new(cli);
     let path = user_path
         .map(OsStr::to_owned)
         .or_else(|| std::env::var_os("PATH"))
@@ -73,10 +72,8 @@ fn base_command_with(cli: &Path, user_path: Option<&OsStr>) -> tokio::process::C
         .parent()
         .filter(|dir| dir.is_absolute())
         .and_then(|dir| shell_path::merge(dir.as_os_str(), &path));
-    if let Some(path) = joined.as_deref().or(user_path) {
-        command.env("PATH", path);
-    }
-    command
+    // 設定の CLI の場所が名前だけでも、渡す PATH から探して起動する。
+    shell_path::command_with_path(cli.as_os_str(), joined.as_deref().or(user_path)).into()
 }
 
 /// 自分だけが読み書きできるフォルダを作ります（途中のフォルダも）。

@@ -82,9 +82,7 @@ pub(crate) fn ignored(
 /// アプリが動かす git。フックの `node`、`git-lfs`、認証の `gh` なども見つかるよう、ユーザーの PATH を渡します。
 /// 画面のスレッドからも呼ばれるため、PATH を取得し終えるのは待ちません。
 pub(crate) fn command() -> Command {
-    let mut command = Command::new("git");
-    crate::shell_path::apply_ready(&mut command);
-    command
+    crate::shell_path::command_ready("git")
 }
 
 /// git を動かして、終わりの数と出力をそのまま返す（`run` の中身）。

@@ -3,7 +3,7 @@
 //! 調べられなければ何も出しません。
 
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// 同じフォルダを調べ直すまでの間（秒）。
 pub(crate) const RECHECK_SECONDS: f64 = 60.0;
@@ -50,8 +50,7 @@ pub(crate) fn lookup(cwd: &Path) -> Lookup {
         .map(|out| out.trim().to_owned())
         .filter(|out| !out.is_empty());
     let pr = branch.as_deref().and_then(|branch| {
-        let mut command = Command::new("gh");
-        crate::shell_path::apply(&mut command);
+        let mut command = crate::shell_path::command("gh");
         let output = command
             .args([
                 "pr",

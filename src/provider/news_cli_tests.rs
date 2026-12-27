@@ -39,6 +39,16 @@ stopped() {
   [ "$1" = rejected ] && tool_result "The user doesn't want to proceed with this tool use." true
   emit '{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"sess-1"}'
 }
+# コンテキストの超過で断った後は、作り直した会話の依頼に答える。
+again() {
+  while IFS= read -r line; do case "$line" in *'"type":"user"'*) ;; *) continue ;; esac
+    emit '{"type":"system","subtype":"init","session_id":"sess-2","mcp_servers":[{"name":"tanacode","status":"connected"}]}'
+    emit '{"type":"assistant","parent_tool_use_id":null,"message":{"id":"m9","content":[{"type":"text","text":"続けました。"}]}}'
+    emit '{"type":"result","subtype":"success","is_error":false,"result":"続けました。","session_id":"sess-2"}'
+  done
+  exit 0
+}
+[ -f "$dir/overflowed" ] && again
 while IFS= read -r line; do case "$line" in *'"type":"user"'*) break ;; esac; done
 emit '{"type":"system","subtype":"init","session_id":"sess-1","mcp_servers":[{"name":"tanacode","status":"connected"}]}'
 case "$mode" in
@@ -69,6 +79,11 @@ case "$mode" in
     case "$mode" in
       *-kept) stopped ;;
       *-died | *-died-shown) exit 3 ;;
+      *-overflow)
+        touch "$dir/overflowed"
+        emit '{"type":"result","subtype":"success","terminal_reason":"prompt_too_long","is_error":true,"result":"Prompt is too long","session_id":"sess-1"}'
+        again
+        ;;
       *)
         emit '{"type":"assistant","parent_tool_use_id":null,"message":{"id":"m2","content":[{"type":"text","text":"見ました。"}]}}'
         emit '{"type":"result","subtype":"success","is_error":false,"result":"見ました。","session_id":"sess-1"}'
@@ -90,6 +105,10 @@ text_of() { printf '%s' "$1" | sed -n 's/.*"text":"\(.*\)","type":"text".*/\1/p'
 item() { emit "{\"method\":\"item/$1\",\"params\":{\"item\":{$2}}}"; }
 said() { item completed "\"type\":\"userMessage\",\"id\":\"u\",\"clientId\":$1,\"content\":[{\"type\":\"text\",\"text\":\"$2\"}]"; }
 spoke() { item completed '"type":"agentMessage","id":"m1","text":"見ました。"'; }
+overflow() {
+  touch "$dir/overflowed"
+  emit '{"method":"turn/completed","params":{"turn":{"id":"turn-1","status":"failed","error":{"message":"full","codexErrorInfo":"contextWindowExceeded"}}}}'
+}
 ended() { emit "{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"turn-1\",\"status\":\"$1\"}}}"; }
 stopped() {
   touch "$dir/waiting"
@@ -110,6 +129,10 @@ while IFS= read -r line; do
     turn/start)
       emit "{\"id\":$id,\"result\":{\"turn\":{\"id\":\"turn-1\",\"status\":\"inProgress\"}}}"
       said "\"$(field "$line" clientUserMessageId)\"" ""
+      if [ -f "$dir/overflowed" ]; then
+        spoke; ended completed
+        continue
+      fi
       case "$mode" in
         builtin-*)
           cmd='"type":"commandExecution","id":"c1","command":"/bin/sh -lc '"'"'touch -f ran'"'"'"'
@@ -128,6 +151,7 @@ while IFS= read -r line; do
               spoke; ended completed
               emit "{\"id\":$rpc,\"error\":{\"code\":-32600,\"message\":\"no active turn to steer\"}}"
               ;;
+            builtin-overflow) said null "$(text_of "$given")"; overflow ;;
             builtin-kept) said null "$(text_of "$given")"; stopped ;;
             *) said null "$(text_of "$given")"; spoke; ended completed ;;
           esac
@@ -146,6 +170,7 @@ while IFS= read -r line; do
             # 出力に出た直後に止めると、Codex は結果を会話に残さないことがある。
             mcp-shown) stopped ;;
             mcp-died-shown) exit 3 ;;
+            mcp-overflow) overflow ;;
             mcp-kept) item started "${call/c1/c2},\"status\":\"inProgress\""; stopped ;;
             *) spoke; ended completed ;;
           esac
@@ -183,6 +208,11 @@ async fn left(kind: ProviderKind, mode: &str) -> usize {
     let slot = provider::LiveSlot::default();
     env.live = Some(slot.clone());
     env.handover = Handover::new(env.tx.clone(), Carried::load(Vec::new(), None), None);
+    env.memo = Some((crate::memo::MemoStore::memory(), "me".to_owned()));
+    env.compact = Some(crate::compact::Compaction::new(crate::compact::Config {
+        window: 200_000,
+        auto_percent: 50,
+    }));
     let (background, scheduled, id, mut answer) = background_finishing_mid_turn(&mut env);
     // `drive_env_run` は止めるまで出来事を読まないので、ツールの確認にはここで答える。
     std::thread::spawn(move || {
@@ -221,6 +251,10 @@ async fn left(kind: ProviderKind, mode: &str) -> usize {
         _ => false,
     };
     assert!(as_planned, "{kind:?} {mode}");
+    let resumed = outcome.events.iter().any(|event| {
+        matches!(event, UiEvent::Compact(CompactEvent::Resumed { overflow, .. }) if *overflow)
+    });
+    assert_eq!(resumed, mode.ends_with("overflow"), "{kind:?} {mode}");
     let given = std::fs::read_to_string(cli.path().join("given.txt")).unwrap();
     assert!(given.contains(&id), "{kind:?} {mode}: {given}");
     let waking = scheduled.list(Some("me")).len();
@@ -258,6 +292,15 @@ async fn codex_が知らせをモデルに届ける前に止まったら_届い�
         ("mcp-shown", 1),
         ("mcp-died", 1),
     ];
+    check(ProviderKind::Codex, &modes).await;
+}
+
+/// コンテキストの超過で会話を作り直すと、CLI の会話もこちらの会話も捨てる。作り直した会話でモデルが発言しても、届いたとは
+/// しない。
+#[tokio::test(flavor = "multi_thread")]
+async fn 超過で会話を作り直したら_知らせをもう一度だけ届ける() {
+    let modes = [("builtin-overflow", 1), ("mcp-overflow", 1)];
+    check(ProviderKind::Claude, &modes).await;
     check(ProviderKind::Codex, &modes).await;
 }
 

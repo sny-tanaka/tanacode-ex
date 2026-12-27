@@ -590,6 +590,17 @@ struct HeldNews {
     place: Place,
 }
 
+/// 次の依頼で、モデルが読む会話。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NextTalk {
+    /// 続ける CLI の会話。`clean` は、CLI がターンを自分で終えたか。
+    Cli { clean: bool },
+    /// こちらの会話の写し（長い結果は途中で切れる）。
+    Copy,
+    /// こちらの会話の全体（API の接続）。
+    Whole,
+}
+
 /// 渡す途中の知らせが、CLI の会話に入ったか。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Place {
@@ -860,13 +871,16 @@ impl Handover {
         }
     }
 
-    /// 圧縮で会話を置き換えた。前に渡らなかった文も会話から消えたので、次に渡すときは文を添え直す。
+    /// 圧縮で会話を置き換えた（CLI の会話も捨てた）。前に渡らなかった文も会話から消えたので、次に渡すときは文を添え直す。
+    /// モデルが読んだと分からない知らせも消えたので、届いていないことに戻す。
     pub(crate) fn history_replaced(&self) {
-        if let Some(mut state) = self.state() {
+        let lost = self.state().map(|mut state| {
             for item in &mut state.carried.items {
                 item.at = None;
             }
-        }
+            std::mem::take(&mut state.news)
+        });
+        drop(lost);
     }
 
     /// ツールの結果に出した投稿を控える（結果を接続に返す前に呼ぶ）。
@@ -898,22 +912,25 @@ impl Handover {
         drop(unsent);
     }
 
-    /// CLI が動き終えた。モデルが読む前に終わった知らせのうち、次の依頼で読む会話に残っていない物を、届いていないことに
-    /// 戻す。`clean` は CLI がターンを自分で終えたか、`continues` は次の依頼でも CLI の会話を続けるか（続けなければ、
-    /// `history` の写しから始める）。
-    pub(crate) fn settle_news(&self, clean: bool, continues: bool, history: &[Message]) {
+    /// 作業が終わった。モデルが読む前に終わった知らせのうち、次の依頼で読む会話 `next` に残っていない物を、届いていない
+    /// ことに戻す。`history` は、こちらの会話。
+    pub(crate) fn settle_news(&self, next: NextTalk, history: &[Message]) {
         let held = self
             .state()
             .map(|mut state| std::mem::take(&mut state.news))
             .unwrap_or_default();
         for item in held {
-            let left = if continues {
-                clean && item.place == Place::Kept
-            } else {
+            let holds = |whole: bool| {
                 history.iter().any(|message| {
                     matches!(message, Message::Tool { content, .. }
-                        if content.contains(&item.text) && crate::provider::copied_whole(content))
+                        if content.contains(&item.text)
+                            && (whole || crate::provider::copied_whole(content)))
                 })
+            };
+            let left = match next {
+                NextTalk::Cli { clean } => clean && item.place == Place::Kept,
+                NextTalk::Copy => holds(false),
+                NextTalk::Whole => holds(true),
             };
             if left {
                 item.notice.delivered();

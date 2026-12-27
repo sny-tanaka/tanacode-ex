@@ -30,7 +30,7 @@ use tokio::sync::watch;
 /// 画面へ出来事を送る送り口。送ったら画面を起こします（`crate::wake`）。
 pub(crate) type UiSender = crate::wake::WakeSender<UiEvent>;
 pub(crate) use crate::handover::{Carried, Handover, Left, PostsRead, Undelivered};
-use crate::handover::{Cause, End};
+use crate::handover::{Cause, End, NextTalk};
 use crate::steer::News;
 
 /// 1 回の依頼で、モデルの応答とツールの実行を繰り返す回数の上限。暴走を止めるためのもの。
@@ -1100,8 +1100,16 @@ pub(crate) async fn run_session(
             (UiEvent::Paused, session)
         }
     };
-    env.handover
-        .settle_news(end == End::Settled, session.is_some(), &history);
+    let next = if session.is_some() {
+        NextTalk::Cli {
+            clean: end == End::Settled,
+        }
+    } else if provider::runs_own_loop(connection.kind) {
+        NextTalk::Copy
+    } else {
+        NextTalk::Whole
+    };
+    env.handover.settle_news(next, &history);
     let _ = env.tx.send(UiEvent::History(history));
     let _ = env.tx.send(UiEvent::ProviderSession(session));
     let _ = env.tx.send(event);
@@ -2305,8 +2313,12 @@ async fn run_agent(
             let mut result = run_tool(env, &label, &call, is_root, (connection, model)).await;
             // 作業中に届いた裏のコマンドの知らせは、このツールの区切りで結果に添える（CLI の接続と同じ。
             // `return_result`）。
-            if is_root && let Some(notice) = add_background_news(env, &mut result, None) {
-                // 会話に入れるまで待つ所が無いので、途中で止まらない。
+            // 会話が長くなりすぎて断られると、読まれないまま会話を作り直すので、応答が始まるまで控えておく。
+            let untracked = is_root
+                .then(|| add_background_news(env, &mut result, None))
+                .flatten()
+                .and_then(|notice| env.handover.hold_news(notice));
+            if let Some(notice) = untracked {
                 notice.delivered();
             }
             env.handover.hold(result.posts.take());
@@ -4963,7 +4975,7 @@ async fn run_provider_loop(
     }
     match result? {
         provider::LoopEnd::Answered(answer) => {
-            env.handover.settle_news(true, true, &[]);
+            env.handover.settle_news(NextTalk::Cli { clean: true }, &[]);
             Ok(answer)
         }
         // 止めた結果は答えではない。続き（自動の圧縮など）へ進まないよう、型の付いたエラーで依頼を終える。
@@ -16999,7 +17011,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             assert_eq!(content.contains("<tanacode-background>"), added);
             assert_eq!(scheduled.list(Some("me")).len(), usize::from(!added));
             // CLI が受け取ったとも、モデルが読んだとも分からないまま、作業が終わる。
-            env.handover.settle_news(true, true, &[]);
+            env.handover.settle_news(NextTalk::Cli { clean: true }, &[]);
             assert_eq!(scheduled.list(Some("me")).len(), 1);
             let news = background.take("me");
             assert_eq!(background.work_of(&news).as_deref(), Some("w"));
@@ -22879,14 +22891,67 @@ emit "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\"
         assert!(left_over(&outcome).is_empty());
     }
 
+    /// API の接続でも、ツールの結果に添えた知らせを読む前に超過で会話を作り直したら、もう一度だけ届ける。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn api_の接続でも超過で会話を作り直したら_知らせをもう一度だけ届ける() {
+        let arguments = json!({ "command": "touch -f c.txt" });
+        let call = call_reply("call-1", "run_command", arguments);
+        for (overflows, left) in [(true, 1), (false, 0)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (tx, rx) = crate::wake::channel();
+            let mut env = drive_env(dir.path(), tx);
+            env.handover = Handover::new(env.tx.clone(), Carried::default(), None);
+            env.memo = Some((crate::memo::MemoStore::memory(), "me".to_owned()));
+            env.compact = Some(crate::compact::Compaction::new(crate::compact::Config {
+                window: 200_000,
+                auto_percent: 50,
+            }));
+            let (background, scheduled, id, answer) = background_finishing_mid_turn(&mut env);
+            let base_url = overflow_after(vec![call.clone()], overflows).await;
+            let run = Run {
+                connection: Connection {
+                    base_url: Some(base_url),
+                    ..api_connection(ProviderKind::Compatible)
+                },
+                model: "example-model",
+                prompt: "作って",
+                history: Vec::new(),
+                provider_session: None,
+                remote: false,
+                images: Vec::new(),
+            };
+            let outcome = drive_env_run(env, rx, run, answer, Cancel::Never).await;
+            assert!(matches!(outcome.events.last(), Some(UiEvent::Finished)));
+            let kept = final_history(&outcome).iter().any(
+                |message| matches!(message, Message::Tool { content, .. } if content.contains(&id)),
+            );
+            assert_eq!(kept, !overflows);
+            assert_eq!(scheduled.list(Some("me")).len(), left);
+            assert_eq!(background.take("me").len(), left);
+        }
+    }
+
     /// 1 回目の依頼を超過で断り、2 回目からは応答する接続先。
     async fn overflow_once() -> String {
-        let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        overflow_after(Vec::new(), true).await
+    }
+
+    /// `replies` を順に返した後、`overflows` なら次の 1 回を超過で断り、その後は応答する接続先。
+    async fn overflow_after(replies: Vec<Vec<Value>>, overflows: bool) -> String {
+        let first = Arc::new(std::sync::atomic::AtomicBool::new(overflows));
+        let replies = Arc::new(Mutex::new(replies.into_iter()));
         let router = axum::Router::new().route(
             "/v1/chat/completions",
             axum::routing::post(move || {
-                let full = first.swap(false, std::sync::atomic::Ordering::SeqCst);
+                let reply = replies.lock().unwrap().next();
+                let full =
+                    reply.is_none() && first.swap(false, std::sync::atomic::Ordering::SeqCst);
                 async move {
+                    if let Some(events) = reply {
+                        let events: String =
+                            events.iter().map(|event| format!("data: {event}\n\n")).collect();
+                        return (axum::http::StatusCode::OK, format!("{events}data: [DONE]\n\n"));
+                    }
                     if full {
                         let error = json!({ "error": { "message": "x", "code": "context_length_exceeded" } });
                         return (axum::http::StatusCode::BAD_REQUEST, error.to_string());

@@ -1240,7 +1240,8 @@ pub(crate) struct TanacodeApp {
     post_image_files: std::cell::RefCell<conversation::PostImages>,
     /// 拡大の窓で見ている画像の、元の大きさの絵（ファイルの名前と、裏で読む絵。窓を閉じたら捨てる）。
     viewing_image_file: Option<(Attached, crate::image_view::ImageFile)>,
-    /// エクスプローラーの読んだ・直した印と、作ったときの鍵（エージェント・履歴の版・フォルダ）。鍵が変わったときだけ作り直す。
+    /// エクスプローラーの印（読んだ・編集したファイル）を最後に頼んだときの、エージェント・会話の履歴の番号・フォルダ。
+    /// 変わったときだけ頼み直す。
     explorer_marks: Option<ExplorerMarksKey>,
     /// エージェントが `send_file` で渡した画像の絵（絶対パスごと。`conversation::SentImages`）。
     sent_file_textures: conversation::SentImages,
@@ -1297,7 +1298,7 @@ pub(crate) struct TanacodeApp {
     )>,
     /// ゴミ箱に入れてよいか聞いているファイルかフォルダ。
     trash_confirm: Option<PathBuf>,
-    /// アーカイブしたチャンネルか、エージェントの窓（開いていれば、どちらかと、その一覧）。
+    /// 開いているアーカイブのダイアログ。中身は公開した状態（`lists.archive_list`）から読む。
     archive_window: Option<ArchiveKind>,
     /// アーカイブの一覧で押した行（ID）と、押したときの一覧。一覧が新しくなるまで、同じ行をもう一度押せないようにする。
     archive_pressed: Option<(String, ArchiveList)>,
@@ -3402,7 +3403,13 @@ impl TanacodeApp {
     /// （マスターのフォルダでは代えないので、決めるまで作業台は空になる）。
     fn nudge_channel_folder(&mut self, index: usize) {
         let public = self.snapshot();
-        let channel = &public.channels[index];
+        // 「元に戻す」の直後は、コアの並び（`index`）が公開した並びと違うことがあるので、ID で探す。
+        let id = self
+            .open_channel()
+            .filter(|_| self.view() == View::Channel(index));
+        let Some(channel) = id.and_then(|id| public.channel(id)) else {
+            return;
+        };
         if channel.workspace.is_some() || !self.folder_nudged.insert(channel.id.clone()) {
             return;
         }
@@ -4595,7 +4602,7 @@ impl TanacodeApp {
         self.save_drafts();
     }
 
-    /// チャンネル（位置）か、その中のスレッドに下書きがあるか（左の列の行の印）。
+    /// チャンネルか、その中のスレッドに下書きがあるか（左の列の行のマーク）。
     fn channel_has_draft(&self, channel: &Channel) -> bool {
         if self.has_draft(&ComposerKey::Channel(channel.id.clone())) {
             return true;
@@ -12501,7 +12508,7 @@ impl TanacodeApp {
         }
     }
 
-    /// 左の列を「未読だけ」にしているとき、チャンネル（位置）の行を残すか。未読のある物に加えて、次の物は隠さない
+    /// 左の列を「未読だけ」にしているとき、チャンネルの行を残すか。未読のある物に加えて、次の物は隠さない
     /// （見ている所と、人が気にかける様子を一覧から減らさないため）。
     /// - 選んでいるチャンネルと、開いているエージェントの会話の親チャンネル（読み終えても消えない）。
     /// - 人を待っているメンバー（`waits_for_human`）か、作業中のメンバーがいるチャンネル。
@@ -19524,7 +19531,12 @@ impl TanacodeApp {
                     ArchiveKind::Agents(_) => list.agents.is_empty(),
                 };
                 if empty {
-                    status_ui::EmptyState::new(Icon::Archive, &self.public.l.t("archived_none"))
+                    let key = if list.failed {
+                        "archive_read_failed"
+                    } else {
+                        "archived_none"
+                    };
+                    status_ui::EmptyState::new(Icon::Archive, &public.l.t(key))
                         .place(status_ui::EmptyPlace::Section)
                         .show(ui);
                 }
@@ -23107,7 +23119,7 @@ fn agent_activity(public: &Public, agent: &AgentHead) -> list::Activity {
     })
 }
 
-/// 未読のメンションがスレッドの中にだけあるチャンネル（位置）の、最後の返信がいちばん新しいそのスレッド。
+/// 未読のメンションがスレッドの中にだけあるチャンネルの、最後の返信がいちばん新しいそのスレッド。
 fn unread_mention_thread(channel: &Channel) -> Option<String> {
     let counts = channel.counts();
     if counts.top_unread().mentions > 0 {
@@ -55086,6 +55098,7 @@ mod tests {
                 agents: vec![(key.clone(), name)],
                 channels: Vec::new(),
                 worktrees: [key].into_iter().collect(),
+                ..Archived::default()
             },
         );
         let (cleaning, cleanup, restore) = (
@@ -55224,6 +55237,7 @@ mod tests {
                 agents: vec![(key.clone(), name)],
                 channels: Vec::new(),
                 worktrees: [key.clone()].into_iter().collect(),
+                ..Archived::default()
             },
         );
         let (label, cleanup) = (

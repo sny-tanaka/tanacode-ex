@@ -542,3 +542,47 @@ fn 作業台のどのタブとアーカイブの一覧でも_描くだけでは�
     harness.state_mut().show_archive(Some(kind));
     unchanged(&mut harness, "アーカイブの一覧");
 }
+
+#[test]
+fn アーカイブの一覧を読めなければ_前の中身を残して知らせ_初めてなら読めなかったと出す() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let mut app = stored(dir.path(), data.path());
+    app.invite_new_agent(0, None, Some("first".to_owned()));
+    app.archive_agent_with_undo(1, ArchiveCause::Archive);
+    app.create_channel();
+    let channel = app.core.channels[1].id.clone();
+    lists(&mut app, ListsCommand::ArchiveChannel { channel });
+    let agents = ArchiveKind::Agents(app.core.channels[0].id.clone());
+    let failed = app.core.l.t("archive_read_failed");
+    let db = rusqlite::Connection::open(db::path_in(data.path())).unwrap();
+    for (kind, table) in [(ArchiveKind::Channels, "channels"), (agents, "agents")] {
+        app.toasts = Toasts::default();
+        lists(&mut app, ListsCommand::ShowArchive(Some(kind.clone())));
+        let before = app.core.archive_list.share();
+        let shown = |list: &Option<(ArchiveKind, Archived)>| {
+            let (_, list) = list.clone().unwrap();
+            (list.agents, list.channels)
+        };
+        assert_ne!(shown(&before), (Vec::new(), Vec::new()));
+        db.execute_batch(&format!("ALTER TABLE {table} RENAME TO hidden"))
+            .unwrap();
+        lists(&mut app, ListsCommand::ReadArchive);
+        assert_eq!(shown(&app.core.archive_list), shown(&before));
+        assert!(app.toasts.texts().iter().any(|text| text.contains(&failed)));
+        // 押した行をまた押せるよう、中身が同じでも新しい一覧にする。
+        assert!(!app.core.archive_list.is(&before));
+        // 前の中身が無ければ、0 件ではなく、読めなかったと出す。
+        app.show_archive(None);
+        app.show_archive(Some(kind));
+        let none = app.core.l.t("archived_none");
+        let mut harness = frames(app);
+        harness.run_steps(2);
+        assert!(harness.query_by_label(&none).is_none());
+        assert!(harness.query_all_by_label_contains(&failed).count() > 0);
+        app = std::mem::replace(harness.state_mut(), stored(dir.path(), dir.path()));
+        db.execute_batch(&format!("ALTER TABLE hidden RENAME TO {table}"))
+            .unwrap();
+        app.show_archive(None);
+    }
+}

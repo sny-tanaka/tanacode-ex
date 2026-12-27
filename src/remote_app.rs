@@ -2215,7 +2215,7 @@ impl AppSide {
         self.link.clone()
     }
 
-    /// このタブ（ターゲットの ID）を、今スマホに映しているか。
+    /// 今スマホに映しているタブ。
     pub(crate) fn mirrored(&self) -> &crate::remote_browser::Mirrored {
         &self.link.mirrored
     }

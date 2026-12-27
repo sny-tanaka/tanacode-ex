@@ -316,6 +316,7 @@
   "stamp_delete": "Delete",
   "stamp_needs_image": "Choose an image for the stamp",
   "archived_none": "Nothing archived",
+  "archive_read_failed": "Couldn’t load the archive list",
   "restore": "Restore",
   "archived_channels": "Archived channels",
   "archived_agents": "Archived agents",

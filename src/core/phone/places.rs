@@ -219,9 +219,10 @@ impl Core {
                 .map(|channel| channel.id.clone())
                 .collect();
             let archived: Vec<(String, String)> = if wanted.archived {
-                self.closed_archived_channels()
-                    .into_iter()
-                    .map(|(_, id, name)| (id, name))
+                let closed = self.closed_channels();
+                closed
+                    .iter()
+                    .map(|(_, id, name)| (id.clone(), name.clone()))
                     .collect()
             } else {
                 Vec::new()

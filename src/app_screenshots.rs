@@ -2730,6 +2730,7 @@ fn screenshots() {
             agents: vec![row(coder), row(reviewer)],
             channels: Vec::new(),
             worktrees: [app.core.agents[coder].key.clone()].into_iter().collect(),
+            ..Archived::default()
         };
         let kind = ArchiveKind::Agents(channel);
         app.archive_window = Some(kind.clone());

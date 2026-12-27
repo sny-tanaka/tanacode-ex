@@ -212,6 +212,8 @@ pub(crate) struct Archived {
     pub channels: Vec<(String, String)>,
     /// 片付けられる worktree のあるエージェント（キー）。一覧を作るときに一度だけ調べる（描くたびにフォルダや DB を見ない）。
     pub worktrees: HashSet<String>,
+    /// 読めなかった。中身は前に読めた物で、無ければ空。
+    pub failed: bool,
 }
 
 /// アーカイブしたチャンネルの覚え。左の列の数と、投稿の検索の選択肢に使います（描くたびに DB を読まない）。
@@ -288,7 +290,7 @@ impl Core {
         }
     }
 
-    /// アーカイブしたチャンネルを DB から読みます。
+    /// アーカイブして、いま開いていないチャンネル（アーカイブした時刻、ID、名前）を DB から読みます。
     fn read_closed_channels(&self) -> rusqlite::Result<Vec<(u64, String, String)>> {
         let Some(db) = &self.db else {
             return Ok(Vec::new());
@@ -299,14 +301,20 @@ impl Core {
     }
 
     /// アーカイブしたチャンネルか、チャンネル（ID）のエージェントを、データベースから読んで並べます（新しく閉じた順）。
+    /// 読めなければ空の一覧を返します。0 件と区別するときは `read_archived` を使います。
     pub(crate) fn archived(&self, kind: &ArchiveKind) -> Archived {
+        self.read_archived(kind).unwrap_or_default()
+    }
+
+    /// `archived` と同じ一覧を、読めなかったことが分かる形で返します。
+    pub(crate) fn read_archived(&self, kind: &ArchiveKind) -> rusqlite::Result<Archived> {
+        let stored = match (kind, &self.db) {
+            (ArchiveKind::Agents(_), Some(db)) => db.load_agents()?,
+            _ => Vec::new(),
+        };
         let mut agents: Vec<(u64, String, String)> = match kind {
             ArchiveKind::Channels => Vec::new(),
-            ArchiveKind::Agents(channel) => self
-                .db
-                .as_ref()
-                .and_then(|db| db.load_agents().ok())
-                .unwrap_or_default()
+            ArchiveKind::Agents(channel) => stored
                 .into_iter()
                 .filter(|stored| match self.agent_index(&stored.id) {
                     Some(index) => {
@@ -325,7 +333,7 @@ impl Core {
         };
         let mut channels: Vec<(u64, String, String)> = match kind {
             ArchiveKind::Agents(_) => Vec::new(),
-            ArchiveKind::Channels => self.closed_archived_channels(),
+            ArchiveKind::Channels => self.read_closed_channels()?,
         };
         agents.sort_by_key(|item| std::cmp::Reverse(item.0));
         channels.sort_by_key(|item| std::cmp::Reverse(item.0));
@@ -337,11 +345,12 @@ impl Core {
             .filter(|(_, key, _)| self.archived_worktree(key).is_some())
             .map(|(_, key, _)| key.clone())
             .collect();
-        Archived {
+        Ok(Archived {
             agents: strip(agents),
             channels: strip(channels),
             worktrees,
-        }
+            failed: false,
+        })
     }
 
     /// 今の「古いアーカイブを消す」の設定（このバージョンの知らない設定は、消さないものとして扱う）。
@@ -349,12 +358,6 @@ impl Core {
         self.settings
             .archive_retention
             .unwrap_or(archive_retention::Retention::Never)
-    }
-
-    /// アーカイブして、いま開いていないチャンネルの（最後に変えた時刻・ID・名前）。
-    /// アーカイブのダイアログと、左の一覧の数の印の両方がここで絞り込みます。
-    pub(crate) fn closed_archived_channels(&self) -> Vec<(u64, String, String)> {
-        self.read_closed_channels().unwrap_or_default()
     }
 
     /// 古いアーカイブとして消している最中か: スレッドに積んであるか、データベースに消し始めの印がある（途中で止まった

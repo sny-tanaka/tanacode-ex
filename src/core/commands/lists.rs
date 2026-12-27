@@ -5,7 +5,8 @@ use std::{path::PathBuf, sync::PoisonError};
 use crate::{
     channel::Member,
     core::{
-        ArchiveCause, ArchiveKind, Core, Effect, Failure, RestoreRefusal, Shown, public::FileMarks,
+        ArchiveCause, ArchiveKind, Archived, Core, Effect, Failure, RestoreRefusal, Shown,
+        public::FileMarks,
     },
     db::{Db, Hit},
     post_search::{MAX_HITS, Slot},
@@ -156,10 +157,7 @@ impl Core {
                 }
             }
             ListsCommand::ShowArchive(kind) => {
-                let list = kind.map(|kind| {
-                    let list = self.archived(&kind);
-                    (kind, list)
-                });
+                let list = kind.map(|kind| self.load_archive(kind));
                 self.archive_list = Kept::new(list);
             }
             ListsCommand::ReadArchive => self.read_archive_list(),
@@ -311,9 +309,25 @@ impl Core {
         let Some((kind, _)) = &*self.archive_list else {
             return;
         };
-        let kind = kind.clone();
-        let list = self.archived(&kind);
-        self.archive_list = Kept::new(Some((kind, list)));
+        let list = self.load_archive(kind.clone());
+        self.archive_list = Kept::new(Some(list));
+    }
+
+    /// アーカイブの一覧を読みます。読めなければ知らせ、0 件とはせずに、開いている同じ一覧の前の中身を残します。
+    fn load_archive(&mut self, kind: ArchiveKind) -> (ArchiveKind, Archived) {
+        let list = match self.read_archived(&kind) {
+            Ok(list) => list,
+            Err(error) => {
+                self.fail("archive_read_failed", error);
+                let before = self.archive_list.as_ref().as_ref();
+                let before = before.filter(|(shown, _)| *shown == kind);
+                Archived {
+                    failed: true,
+                    ..before.map(|(_, list)| list.clone()).unwrap_or_default()
+                }
+            }
+        };
+        (kind, list)
     }
 
     /// 「後で見る」の投稿を完了にするか、まだの物に戻します（知らせる時刻は残る）。もう外れていれば何もせず、偽を返します。

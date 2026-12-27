@@ -79,6 +79,11 @@ impl Public {
     pub(crate) fn place_of(&self, channel: &Channel, root: Option<&str>) -> String {
         place_of(&self.l, &self.thread_names, channel, root)
     }
+
+    /// スレッド（根の ID）の呼び名（上の `thread_label`）。
+    pub(crate) fn thread_label(&self, channel: &Channel, root: &str, max: usize) -> Option<String> {
+        thread_label(&self.l, &self.thread_names, channel, root, max)
+    }
 }
 
 impl Core {

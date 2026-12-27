@@ -384,6 +384,13 @@ pub(crate) async fn answer(
 #[derive(Clone, Default)]
 pub(crate) struct Mirrored(Arc<std::sync::Mutex<BTreeSet<String>>>);
 
+impl PartialEq for Mirrored {
+    /// 同じ物を指すか。
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 impl Mirrored {
     /// このタブを、今スマホに映しているか。
     pub(crate) fn contains(&self, target: &str) -> bool {

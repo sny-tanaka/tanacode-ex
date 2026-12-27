@@ -4,7 +4,6 @@ app.rs archive_agent_with_undo 1 共有
 app.rs archive_channel_with_undo 1 共有
 app.rs begin_update_wait 1
 app.rs build 21
-app.rs cleanup_worktree 1 共有
 app.rs command 1 共有
 app.rs commit_undoable 1
 app.rs current_agent 1 共有
@@ -37,7 +36,6 @@ app.rs show 1
 app.rs show_effects 4 共有
 app.rs shown_view_mut 1
 app.rs step 1
-app.rs sync_status 1 共有
 app.rs try_restore_channel 1
 app.rs undo 18
 app.rs update_public 1

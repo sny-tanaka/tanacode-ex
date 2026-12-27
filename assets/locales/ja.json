@@ -317,6 +317,7 @@
   "stamp_delete": "削除",
   "stamp_needs_image": "スタンプの画像を選択してください",
   "archived_none": "アーカイブはありません",
+  "archive_read_failed": "アーカイブの一覧を読み込めませんでした",
   "restore": "復元",
   "archived_channels": "アーカイブしたチャンネル",
   "archived_agents": "アーカイブしたエージェント",

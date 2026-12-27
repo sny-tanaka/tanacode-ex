@@ -807,6 +807,19 @@ pub(crate) struct LiveSlot {
     remote: std::sync::Arc<RemoteState>,
 }
 
+impl PartialEq for LiveSlot {
+    /// 同じ保存先を指すか（中の CLI の様子は比べない）。
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.state, &other.state)
+    }
+}
+
+impl std::fmt::Debug for LiveSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LiveSlot")
+    }
+}
+
 /// エージェント 1 人ぶんの Remote Control の様子。画面が入れ切りと名前を書き、CLI の出力の読み手が、つながり・
 /// セッションの ID・依頼の外のターン（スマホ・claude.ai から来た依頼）を書きます。CLI を閉じても残します。
 pub(crate) struct RemoteState {

@@ -15,6 +15,8 @@ mod settings;
 mod talk;
 
 pub(crate) use agents::AgentHead;
+pub(crate) use lists::FileMarks;
+pub(in crate::core) use lists::{AwaitText, master_swap_check};
 
 use super::{ArchivedAgent, Core};
 use crate::shared::Touched;

@@ -63046,6 +63046,9 @@ mod steer_tests;
 #[path = "thread_work_tests.rs"]
 mod thread_work_tests;
 #[cfg(test)]
+#[path = "returned_text_tests.rs"]
+mod returned_text_tests;
+#[cfg(test)]
 #[path = "work_words_tests.rs"]
 mod work_words_tests;
 

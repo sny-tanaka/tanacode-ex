@@ -16,6 +16,8 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{oneshot, watch};
 
+#[cfg(unix)]
+use crate::shell_path::runnable;
 use crate::tools::ToolResult;
 
 /// ツールの名前。
@@ -918,24 +920,14 @@ async fn find_in_login_shell(
         }))
 }
 
-/// 実行できるファイルか。
-#[cfg(unix)]
-fn runnable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    path.metadata()
-        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-}
-
-/// `dirs`（PATH の形）の中で `command` を探します（絶対パスならそのまま。実行できるファイルだけ）。
+/// `dirs`（PATH の形）の中で `command` を探します（絶対パスならそのまま。実行できるファイルだけ。相対パスの要素は
+/// 見ない）。
 #[cfg(unix)]
 fn find_in_dirs(dirs: &str, command: &str) -> Option<PathBuf> {
     if command.starts_with('/') {
         return runnable(Path::new(command)).then(|| PathBuf::from(command));
     }
-    dirs.split(':')
-        .filter(|dir| !dir.is_empty())
-        .map(|dir| Path::new(dir).join(command))
-        .find(|path| runnable(path))
+    crate::shell_path::find_in_path(command.as_ref(), dirs.as_ref())
 }
 
 /// 設定の `env` の `PATH`（あれば、それを先にする。プラグインが決めた場所を、利用者の PATH より先に探す）。
@@ -1441,7 +1433,7 @@ fn launch_program(config: &ServerConfig, workspace: &Path, found: Found) -> Resu
         .kill_on_drop(true)
         .process_group(0);
     if !path.is_empty() {
-        command.env("PATH", &path);
+        crate::shell_path::pass_path(command.as_std_mut(), path.as_ref());
     }
     let mut child = command
         .spawn()

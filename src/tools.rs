@@ -2339,7 +2339,7 @@ pub(crate) fn shell_command_in(
             .arg(with_path_suffix(command, extra, name));
         let user_path = crate::shell_path::user_path();
         if let Some(path) = user_path {
-            process.env("PATH", path);
+            crate::shell_path::pass_path(process.as_std_mut(), path);
         }
         // 前置きで足せないシェルは、ログインシェルとして起こさないので（`-l` は決まったシェルだけ）、起こす前の環境の
         // PATH の後ろに足しておけば使える。
@@ -2352,7 +2352,7 @@ pub(crate) fn shell_command_in(
                 path.push(":");
                 path.push(dir);
             }
-            process.env("PATH", path);
+            crate::shell_path::pass_path(process.as_std_mut(), &path);
         }
         process.process_group(0);
         process

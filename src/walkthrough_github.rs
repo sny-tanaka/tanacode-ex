@@ -6,11 +6,7 @@
 //! GitHub とは `gh` で話します。
 
 use crate::walkthrough::Walkthrough;
-use std::{
-    io::Write,
-    path::Path,
-    process::{Command, Stdio},
-};
+use std::{io::Write, path::Path, process::Stdio};
 
 /// GitHub のコメントの長さの上限。
 const MAX_COMMENT_CHARS: usize = 65536;
@@ -73,8 +69,7 @@ fn git(cwd: &Path, args: &[&str]) -> Option<String> {
 }
 
 fn gh(cwd: &Path, args: &[&str], input: Option<&str>) -> Result<String, String> {
-    let mut command = Command::new("gh");
-    crate::shell_path::apply(&mut command);
+    let mut command = crate::shell_path::command("gh");
     let mut child = command
         .args(args)
         .current_dir(cwd)

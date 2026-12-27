@@ -6,6 +6,7 @@
 
 use std::{
     ffi::{OsStr, OsString},
+    path::{Path, PathBuf},
     sync::OnceLock,
 };
 
@@ -99,26 +100,91 @@ pub(crate) fn warm_up() {
     std::thread::spawn(user_path);
 }
 
-/// アプリが名前で起動する `command` に、ユーザーの PATH を渡します。取得していなければ待ちます。
-pub(crate) fn apply(command: &mut std::process::Command) {
-    set_path(command, user_path());
+/// ユーザーの PATH を渡して `name` を起動するコマンド。取得していなければ待ちます。
+pub(crate) fn command(name: &str) -> std::process::Command {
+    command_in_absolute_dirs(name, user_path())
 }
 
-/// [`apply`] と同じですが、まだ取得していなければ待たずに今の PATH のままにします。
-pub(crate) fn apply_ready(command: &mut std::process::Command) {
-    set_path(command, ready_path());
+/// [`command`] と同じですが、まだ取得していなければ待たずに今の PATH のままにします。
+pub(crate) fn command_ready(name: &str) -> std::process::Command {
+    command_in_absolute_dirs(name, ready_path())
 }
 
-/// 相対パスの要素（`./node_modules/.bin` など）は除きます。`command` は作業フォルダで動くため、残すとリポジトリに
+/// 相対パスの要素（`./node_modules/.bin` など）は除きます。コマンドは作業フォルダで動くため、残すとリポジトリに
 /// 置かれた `git` や `gh` をアプリが起動してしまいます。
-fn set_path(command: &mut std::process::Command, path: Option<&OsStr>) {
-    let Some(path) = path else { return };
-    let dirs = std::env::split_paths(path).filter(|dir| dir.is_absolute());
-    if let Ok(path) = std::env::join_paths(dirs)
-        && !path.is_empty()
-    {
-        command.env("PATH", path);
-    }
+fn command_in_absolute_dirs(name: &str, path: Option<&OsStr>) -> std::process::Command {
+    let path = path
+        .and_then(|path| {
+            let dirs = std::env::split_paths(path).filter(|dir| dir.is_absolute());
+            std::env::join_paths(dirs).ok()
+        })
+        .filter(|path| !path.is_empty());
+    command_with_path(OsStr::new(name), path.as_deref())
+}
+
+/// `program` を起動するコマンドに PATH を渡します。名前だけの `program` は、先に `path` から探して絶対パスにします。
+///
+/// 名前のまま PATH を渡すと、標準ライブラリは `posix_spawn` ではなく `fork` を使います。XPC などを使うアプリでは、
+/// `fork` した子が exec の前に落ちることがあります。
+pub(crate) fn command_with_path(program: &OsStr, path: Option<&OsStr>) -> std::process::Command {
+    use std::process::Command;
+    let Some(path) = path else {
+        return Command::new(program);
+    };
+    let mut command = if program.as_encoded_bytes().contains(&b'/') {
+        Command::new(program)
+    } else {
+        let mut command = Command::new(find_program(program, path));
+        // 起動されたコマンドには、これまでどおり名前を見せる。
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::arg0(&mut command, program);
+        command
+    };
+    pass_path(&mut command, path);
+    command
+}
+
+/// 子の PATH を設定するのは、この関数だけにします。`command` のプログラムはパスであること（[`command_with_path`]）。
+pub(crate) fn pass_path(command: &mut std::process::Command, path: &OsStr) {
+    debug_assert!(
+        command.get_program().as_encoded_bytes().contains(&b'/') || cfg!(not(unix)),
+        "名前だけのプログラムに PATH を渡している: {:?}",
+        command.get_program()
+    );
+    command.env("PATH", path);
+}
+
+/// `path` の絶対パスの要素から、実行できる `name` を前から順に探します。
+pub(crate) fn find_in_path(name: &OsStr, path: &OsStr) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(name))
+        .find(|file| runnable(file))
+}
+
+/// 見つからないときも、起動に失敗する絶対パスを返します。実行できないファイルがあればそれを返し（権限のエラーになる）、
+/// 無ければ何も置かれないフォルダのパスにします（ファイルが無いエラーになる）。
+fn find_program(name: &OsStr, path: &OsStr) -> PathBuf {
+    find_in_path(name, path)
+        .or_else(|| {
+            std::env::split_paths(path)
+                .filter(|dir| dir.is_absolute())
+                .map(|dir| dir.join(name))
+                .find(|file| file.is_file())
+        })
+        .unwrap_or_else(|| Path::new("/var/empty").join(name))
+}
+
+/// 実行できるファイルか。
+pub(crate) fn runnable(file: &Path) -> bool {
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    #[cfg(unix)]
+    let executable = std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111 != 0;
+    #[cfg(not(unix))]
+    let executable = true;
+    meta.is_file() && executable
 }
 
 /// 2 つの PATH をこの順につなぎ、重複と空の要素を除きます。
@@ -173,6 +239,8 @@ fn capture(shell: &str, args: &[&str], original: &OsStr, limit: Duration) -> Opt
     if let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) {
         command.current_dir(home);
     }
+    // `pre_exec` があるので、ここは `fork` になる（macOS の標準ライブラリは `posix_spawn` でセッションを作れない）。
+    // 呼ぶのは起動直後の 1 回だけで、CEF などの初期化の前に始まり、失敗しても次の方法か今の PATH で動き続けるため残す。
     // SAFETY: fork の後に呼ぶのは async-signal-safe な setsid だけ。
     unsafe {
         command.pre_exec(|| {
@@ -292,7 +360,6 @@ fn session_members(leader: i32) -> Vec<i32> {
 #[cfg(all(test, unix))]
 pub(crate) mod tests {
     use super::*;
-    use std::path::{Path, PathBuf};
 
     pub(crate) const MINIMAL: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
     const LONG: Duration = Duration::from_secs(20);
@@ -350,21 +417,96 @@ pub(crate) mod tests {
         assert_eq!(cache.ready(), Some(OsStr::new("/tools/bin")));
     }
 
+    fn path_of(command: &Command) -> Option<OsString> {
+        command
+            .get_envs()
+            .find(|(key, _)| *key == "PATH")
+            .and_then(|(_, value)| value.map(OsStr::to_owned))
+    }
+
     #[test]
     fn アプリが起動するコマンドには絶対パスの要素だけを渡す() {
-        let path_of = |path: &str| {
-            let mut command = Command::new("git");
-            set_path(&mut command, Some(OsStr::new(path)));
-            command
-                .get_envs()
-                .find(|(key, _)| *key == "PATH")
-                .and_then(|(_, value)| value.map(OsStr::to_owned))
-        };
+        let passed = |path: &str| path_of(&command_in_absolute_dirs("git", Some(OsStr::new(path))));
         assert_eq!(
-            path_of("./node_modules/.bin:/tools/bin:bin:/usr/bin"),
+            passed("./node_modules/.bin:/tools/bin:bin:/usr/bin"),
             Some("/tools/bin:/usr/bin".into())
         );
-        assert_eq!(path_of("bin"), None);
+        assert_eq!(passed("bin"), None);
+    }
+
+    #[test]
+    fn path_の前にある実行できるファイルを絶対パスで起動する() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        // 前から順に、実行できないファイル・同じ名前のフォルダ・本命・後ろの候補。
+        std::fs::create_dir_all(at("plain")).unwrap();
+        std::fs::write(at("plain/tool"), "").unwrap();
+        std::fs::create_dir_all(at("folder/tool")).unwrap();
+        script(&at("first/tool"), "exit 0");
+        script(&at("second/tool"), "exit 0");
+        let path = std::env::join_paths(["plain", "folder", "first", "second"].map(at)).unwrap();
+        let command = command_with_path(OsStr::new("tool"), Some(&path));
+        assert_eq!(command.get_program(), at("first/tool"));
+        assert_eq!(path_of(&command), Some(path));
+
+        // 相対パスの要素にあるファイルは選ばない。
+        let relative = "target/tanacode-ex-relative";
+        script(&Path::new(relative).join("tool"), "exit 0");
+        let found = find_in_path(OsStr::new("tool"), OsStr::new(relative));
+        std::fs::remove_dir_all(relative).unwrap();
+        assert_eq!(found, None);
+    }
+
+    #[test]
+    fn 見つからなければ起動がそのわけのエラーになる() {
+        let dir = tempfile::tempdir().unwrap();
+        let kind = |name: &str| {
+            command_with_path(OsStr::new(name), Some(dir.path().as_os_str()))
+                .spawn()
+                .unwrap_err()
+                .kind()
+        };
+        assert_eq!(kind("missing"), std::io::ErrorKind::NotFound);
+        std::fs::write(dir.path().join("plain"), "").unwrap();
+        assert_eq!(kind("plain"), std::io::ErrorKind::PermissionDenied);
+    }
+
+    /// `posix_spawn` は `pthread_atfork` の関数を呼ばないので、呼ばれた回数で `fork` を使ったかがわかる。
+    #[test]
+    fn path_を渡しても_fork_せず_引数の_0_番目は名前のまま() {
+        thread_local! {
+            static FORKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        }
+        unsafe extern "C" fn count() {
+            FORKS.set(FORKS.get() + 1);
+        }
+        static REGISTER: std::sync::Once = std::sync::Once::new();
+        // SAFETY: 渡す関数はこのプログラムにあり、fork の前に親のスレッドで数えるだけ。
+        REGISTER.call_once(|| unsafe {
+            assert_eq!(libc::pthread_atfork(Some(count), None, None), 0);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("/bin/sh", dir.path().join("tanacode-ex-sh")).unwrap();
+        let run = |mut command: Command| {
+            let before = FORKS.get();
+            let output = command
+                .args(["-c", "echo \"$0\""])
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            (
+                String::from_utf8(output.stdout).unwrap(),
+                FORKS.get() - before,
+            )
+        };
+
+        let command = command_with_path(OsStr::new("tanacode-ex-sh"), Some(dir.path().as_os_str()));
+        assert_eq!(run(command), ("tanacode-ex-sh\n".to_owned(), 0));
+        // 名前のまま PATH を渡すと fork になることも確かめ、数え方が効いていることを示す。
+        let mut bare = Command::new("sh");
+        bare.env("PATH", "/bin");
+        assert_eq!(run(bare).1, 1);
     }
 
     pub(crate) fn script(path: &Path, body: &str) {

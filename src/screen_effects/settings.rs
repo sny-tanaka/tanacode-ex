@@ -72,6 +72,7 @@ impl TanacodeApp {
                         form.keep_as_new(refusal.reason);
                     } else {
                         form.error = Some(refusal.reason);
+                        self.reveal_save_error = true;
                     }
                 }
                 None => self.notify_error(refusal.reason),
@@ -84,6 +85,15 @@ impl TanacodeApp {
                     && draft.master.is_none()
                 {
                     draft.master = Some(made.id);
+                }
+            }
+            (SaveForm::Definition, Err(refusal)) if !refusal.gone => {
+                match &mut self.agent_profile {
+                    Some(profile) => {
+                        profile.error = Some(refusal.reason);
+                        self.reveal_save_error = true;
+                    }
+                    None => self.notify_error(refusal.reason),
                 }
             }
             (SaveForm::Definition, Err(refusal)) => {

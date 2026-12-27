@@ -1104,6 +1104,8 @@ struct AgentProfile {
     draft: Option<StoredTemplate>,
     /// 元の定義が削除されたことなど、入力の上に出す知らせ。
     notice: Option<String>,
+    /// 保存できなかった理由。入力の下に出します。
+    error: Option<String>,
     /// 下書きに取り込める定義（ホームと各チャンネルの作業フォルダの `.claude/agents` など）。開いたときに読みます。
     imports: Vec<PersonaImport>,
 }
@@ -1372,6 +1374,8 @@ pub(crate) struct TanacodeApp {
     remote_form: RemoteForm,
     /// 結果を待っている、ダイアログの入力の保存。
     saves: Saves,
+    /// 保存できなかった理由が届いたので、次に描くときに見える位置までスクロールします。
+    reveal_save_error: bool,
     /// 既存の会話を取り込むダイアログの入力。
     import_input: Option<ImportInput>,
     /// スマホの Markdown のプレビューに出す図。
@@ -1989,6 +1993,7 @@ impl TanacodeApp {
             remote_server: None,
             remote_form: RemoteForm::default(),
             saves: Saves::default(),
+            reveal_save_error: false,
             import_input: None,
             phone_diagrams: crate::diagram::Diagrams::default(),
             click_shield: None,
@@ -14221,7 +14226,10 @@ impl TanacodeApp {
                         .on_hover_text(self.public.l.t(tip));
                     }
                     if let Some(error) = &form.error {
-                        ui.prose(RichText::new(error).color(theme::DANGER));
+                        let shown = ui.prose(RichText::new(error).color(theme::DANGER));
+                        if std::mem::take(&mut self.reveal_save_error) {
+                            shown.scroll_to_me(None);
+                        }
                     }
                 });
                 ui.add_space(tokens::SP_4);
@@ -15440,6 +15448,7 @@ impl TanacodeApp {
             confirm_delete: false,
             draft: None,
             notice: None,
+            error: None,
             imports: Vec::new(),
         });
     }
@@ -15927,6 +15936,7 @@ impl TanacodeApp {
                     import_icon = self.template_icon_field(ui, &mut icon);
                     ui.add_space(tokens::SP_8);
                     (edited, delete, name_ok) = self.template_editor(ui, &current, false, None);
+                    self.definition_save_error(ui, profile.error.as_deref());
                     return;
                 }
                 // Slack の「チャンネルに追加」。押すたびに、このテンプレからエージェントを 1 人追加する。
@@ -15982,6 +15992,7 @@ impl TanacodeApp {
                 import_icon = self.template_icon_field(ui, &mut icon);
                 ui.add_space(tokens::SP_8);
                 (edited, delete, name_ok) = self.template_editor(ui, &current, true, None);
+                self.definition_save_error(ui, profile.error.as_deref());
             });
             let (icon, label) = if drafting {
                 (Icon::Check, self.public.l.t("channel_create_submit"))
@@ -15997,6 +16008,9 @@ impl TanacodeApp {
             )
         });
         let confirmed = response.inner == Some(DialogChoice::Confirm) && name_ok && !waiting;
+        if confirmed {
+            profile.error = None;
+        }
         if response.close {
             if response.escaped && drafting {
                 self.kept_drafts.new_profile = Some(edited);
@@ -16048,6 +16062,18 @@ impl TanacodeApp {
             }));
         }
         self.agent_profile = Some(profile);
+    }
+
+    /// エージェント定義を保存できなかった理由を、ダイアログの入力の下に出します。
+    fn definition_save_error(&mut self, ui: &mut Ui, error: Option<&str>) {
+        let Some(error) = error else {
+            return;
+        };
+        ui.add_space(tokens::SP_8);
+        let shown = ui.scope(|ui| widgets::form_error(ui, error)).response;
+        if std::mem::take(&mut self.reveal_save_error) {
+            shown.scroll_to_me(None);
+        }
     }
 
     /// エージェント定義の保存を頼みます。結果が届くまで、ダイアログと入力を残します。
@@ -59919,6 +59945,7 @@ mod tests {
             confirm_delete: false,
             draft: None,
             notice: None,
+            error: None,
             imports: Vec::new(),
         });
         // #a をアーカイブして元に戻すと、元の位置に戻り、開いている窓は #b を指したまま。

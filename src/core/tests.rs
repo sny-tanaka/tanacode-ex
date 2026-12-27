@@ -312,14 +312,18 @@ fn 書けなかった操作は_返事と画面への依頼の両方で失敗を�
     core.run(save("前"), &mut shown).unwrap();
     assert_eq!(core.take_effects(), [saved()]);
     core.db.as_ref().unwrap().set_read_only_for_test(true);
-    let failure = core.run(save("後"), &mut shown).unwrap_err();
-    assert_eq!(failure.key, "save_failed");
-    // 画面のダイアログを閉じられるよう、受け取ったことも返す。
-    assert_eq!(core.take_effects(), [Effect::Failure(failure), saved()]);
-    assert_eq!(core.take_effects(), []);
-    // 書けなくても、開いている間は新しい内容を使う。
+    // ダイアログで保存する物は、理由を返事に入れて返し、一覧を変えない。
+    core.run(save("後"), &mut shown).unwrap();
+    let effects = core.take_effects();
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Settings(SettingsEffect::Saved {
+            ticket: 1,
+            result: Err(_)
+        })]
+    ));
     assert_eq!(core.templates.len(), 1);
-    assert_eq!(core.template("t").unwrap().name, "後");
+    assert_eq!(core.template("t").unwrap().name, "前");
     let delete = SettingsCommand::DeleteTemplate { id: "t".to_owned() };
     let failure = core.run(Command::Settings(delete), &mut shown).unwrap_err();
     assert_eq!(core.take_effects(), [Effect::Failure(failure)]);

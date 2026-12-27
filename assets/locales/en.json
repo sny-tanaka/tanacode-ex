@@ -115,6 +115,8 @@
   "archive": "Archive",
   "archive_busy": "A conversation that is still working can't be archived. Stop it or wait for it to finish.",
   "save_failed": "Couldn't save the conversation",
+  "connection_save_failed": "Couldn't save the connection",
+  "definition_save_failed": "Couldn't save the agent definition",
   "conversation_load_failed": "Couldn't load the conversation",
   "post_read_failed": "Couldn't load the post",
   "posts_unreadable": "Couldn't read the database. Try opening it again in a moment",

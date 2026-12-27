@@ -427,6 +427,14 @@ pub(crate) fn saved_key(account: &str) -> Option<String> {
     TEST_KEYS.lock().ok()?.get(account).cloned()
 }
 
+/// テスト用のキーチェーンに、この値のキーが残っているか。
+#[cfg(test)]
+pub(crate) fn key_kept(value: &str) -> bool {
+    TEST_KEYS
+        .lock()
+        .is_ok_and(|keys| keys.values().any(|key| key == value))
+}
+
 #[cfg(test)]
 pub(crate) fn save_key(account: &str, key: &str) -> keyring::Result<()> {
     if let Ok(mut keys) = TEST_KEYS.lock() {

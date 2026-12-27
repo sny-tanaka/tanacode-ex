@@ -43,7 +43,7 @@ const Scenes = (() => {
       const faces = () => Page.all('.lively').map((node) => `${node.className.replace('lively', '').trim()}:${node.querySelector('.face').dataset.face}`);
       const text = (selector) => { const node = Page.find(selector); return node ? node.textContent : null; };
       await start('');
-      await Page.tell({ type: 'list', data: listOf([agent('x', { background: true }), busy, agent('y', { background: true }), waiting]) });
+      await Page.tell({ type: 'list', data: listOf([agent('x', { background: true }), busy, agent('y', { background: true, unread: true }), waiting]) });
       const seen = { faces: faces(), more: text('.lively-more'), said: Page.find('.channel-faces').querySelector('.sr-only').textContent };
       await move('#v=agents');
       seen.badges = Page.all('.badge').map((node) => node.textContent);

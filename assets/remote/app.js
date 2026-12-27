@@ -645,10 +645,10 @@
     if (!lively.length) return null;
     const node = el('span', 'channel-faces');
     node.append(...lively.slice(0, CHANNEL_FACES).map((agent) => {
-      const idle = background.includes(agent);
-      const wrap = el('span', `lively${agent.waiting ? ' awaits' : idle ? ' background' : ''}`);
+      const inBackground = background.includes(agent);
+      const wrap = el('span', `lively${agent.waiting ? ' awaits' : inBackground ? ' background' : ''}`);
       wrap.append(face(agent.key, agent.name, 'face tiny'));
-      if (idle) {
+      if (inBackground) {
         const mark = el('span', 'lively-mark');
         mark.append(icon('terminal'));
         wrap.append(mark);

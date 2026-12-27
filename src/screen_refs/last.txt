@@ -4,13 +4,12 @@ app.rs archive_agent_with_undo 1 共有
 app.rs archive_channel_with_undo 1 共有
 app.rs begin_update_wait 1
 app.rs build 21
-app.rs center_column 1
 app.rs cleanup_worktree 1 共有
 app.rs command 1 共有
 app.rs commit_undoable 1
 app.rs connect_mcp_on_open 1 共有
 app.rs current_agent 1 共有
-app.rs draw_view 6
+app.rs draw_view 7
 app.rs drop_selection_on_switch 2
 app.rs finish_screen_jobs 1
 app.rs follow_workspace 3

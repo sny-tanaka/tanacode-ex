@@ -8219,8 +8219,6 @@ impl TanacodeApp {
     /// 2 列目: 選んでいるチャンネルの投稿か、選んでいるセッションの会話。
     fn center_column(&mut self, ui: &mut Ui, now: f64) {
         match self.view() {
-            // このフレームの左の列で最後のチャンネルをアーカイブした。次のフレームから案内を出す。
-            View::Channel(_) if self.core.channels.is_empty() => {}
             View::Channel(index) => self.channel_view(ui, index, now),
             View::Agent(index) => self.with_focus(index, |app| {
                 app.chat(ui, now, "agent", |app, ui| app.agent_header(ui))
@@ -18638,6 +18636,11 @@ impl TanacodeApp {
                     self.focus_pane_in(ui, FocusPane::List, area);
                 });
         });
+        // 左の列で最後のチャンネルをアーカイブした。この後はチャンネルを読むので、描くのをやめる。
+        if self.core.channels.is_empty() {
+            ui.ctx().request_repaint();
+            return;
+        }
         // 左の一覧で相手を替えたフレームから効くよう、一覧のあと、会話の列の前に見る。
         self.drop_selection_on_switch(ui);
         // 会話の列は既定 520・最小 480・最大 1600。スレッドを開いても、この列の幅は変えない。
@@ -18667,7 +18670,7 @@ impl TanacodeApp {
                     self.center_column(ui, now);
                 });
         });
-        // 左の列か見出しで最後のチャンネルをアーカイブした。右の列もチャンネルを読むので、描くのをやめる。
+        // 見出しのボタンで最後のチャンネルをアーカイブしたときも同じ。
         if self.core.channels.is_empty() {
             ui.ctx().request_repaint();
             return;

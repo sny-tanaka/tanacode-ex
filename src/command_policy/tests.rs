@@ -980,6 +980,17 @@ fn 名前の一部だけの引数は_release_があっても判定のまま() {
     }
 }
 
+/// 引数がとても多いときは、`release` だけかを調べずに人に聞く。
+#[test]
+fn 引数の多い_release_のスクリプトは短い時間で人に聞く() {
+    let place = Place::new();
+    let command = format!("bash release.sh {}", "-x ".repeat(60_000));
+    let started = std::time::Instant::now();
+    assert_eq!(place.outcome(&command), Outcome::Human(Publish));
+    let elapsed = started.elapsed();
+    assert!(elapsed < std::time::Duration::from_secs(8), "{elapsed:?}");
+}
+
 /// 安全な部分のどこに危ない部分を混ぜても、全体を危ない部分の重さで扱う。
 #[test]
 fn 危ない部分が_1_つでもあれば全体をその重さで扱う() {

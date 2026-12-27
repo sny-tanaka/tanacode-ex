@@ -949,6 +949,11 @@ pub(super) fn irreversible_kind(name: &str, args: &[String]) -> Option<Irreversi
 /// スクリプトのファイル名と引数の中で、公開や反映の根拠が `release` の語だけか。空白や記号のある引数は文かもしれず、
 /// 公開の道具（`goreleaser release` など）は名前で決まるので、どちらもあれば違うとする。
 pub(super) fn release_is_only_basis(name: &str, args: &[String]) -> bool {
+    // 公開の道具は語ごとに残りの引数を読むので、多すぎるときは調べずに違うとする（人に聞く）。
+    const MAX_ARGS: usize = 64;
+    if args.len() > MAX_ARGS {
+        return false;
+    }
     let plain = |word: &str| {
         word.chars()
             .all(|c| c.is_alphanumeric() || "_-.:=/,@+~".contains(c))

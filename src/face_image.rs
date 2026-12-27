@@ -86,3 +86,32 @@ fn small_png(image: &image::DynamicImage, size: u32) -> Option<String> {
     let data = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
     Some(format!("data:image/png;base64,{data}"))
 }
+
+/// 取り込んだ画像の大きさ（px）。
+pub(crate) const IMAGE_SIZE: u32 = 128;
+
+/// 画像のファイルの中身を取り込みます（スマホから届いた画像。形は `import` と同じ）。
+pub(crate) fn import_bytes(bytes: &[u8], dir: &Path) -> Result<String, String> {
+    let image = image::load_from_memory(bytes).map_err(|error| error.to_string())?;
+    place(&image, dir)
+}
+
+pub(crate) fn place(image: &image::DynamicImage, dir: &Path) -> Result<String, String> {
+    let side = image.width().min(image.height());
+    if side == 0 {
+        return Err("画像が空です".to_owned());
+    }
+    let x = (image.width() - side) / 2;
+    let y = (image.height() - side) / 2;
+    let square = image.crop_imm(x, y, side, side).resize_exact(
+        IMAGE_SIZE,
+        IMAGE_SIZE,
+        image::imageops::FilterType::Lanczos3,
+    );
+    std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    let file = format!("{}.png", uuid::Uuid::new_v4());
+    square
+        .save_with_format(dir.join(&file), image::ImageFormat::Png)
+        .map_err(|error| error.to_string())?;
+    Ok(file)
+}

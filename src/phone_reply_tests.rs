@@ -1137,3 +1137,120 @@ fn コアと画面側の操作が混ざっても_届いた順に_1_件ずつ終�
     }
     assert_eq!(sample.app.core.settings.language, "en");
 }
+
+/// 設定と接続の操作に失敗したときの返事にも、鍵、接続先、設定フォルダのパスを出さない。
+#[cfg(unix)]
+#[test]
+fn 設定と接続の操作に失敗しても_鍵と接続先と設定フォルダを返さない() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut sample = sample_for_replies();
+    settle_plugins(&mut sample.app);
+    let work = std::fs::canonicalize(sample.dir.path()).unwrap();
+    let hidden = work.join(SECRET);
+    let logs = hidden.join("projects/-w");
+    std::fs::create_dir_all(&logs).unwrap();
+    // 読めない会話ログと、画像を置けないフォルダ。
+    let log = json!({ "type": "user", "cwd": work,
+        "message": { "role": "user", "content": "前の会話の依頼" } });
+    let log_file = logs.join("abc.jsonl");
+    std::fs::write(&log_file, log.to_string()).unwrap();
+    let blocked = hidden.join("blocked");
+    std::fs::write(&blocked, "").unwrap();
+    let app = &mut sample.app;
+    app.core.avatars_dir = Some(blocked.join("avatars"));
+    app.core.stamps_dir = Some(blocked.join("stamps"));
+    app.core.settings.connections.push(ConnectionProfile {
+        id: "claude".to_owned(),
+        name: "Claude".to_owned(),
+        kind: ProviderKind::Claude,
+        base_url: String::new(),
+        claude_dir: hidden.to_string_lossy().into_owned(),
+        ..app.core.settings.connections[0].clone()
+    });
+    let connection = app.core.settings.connections[0].id.clone();
+    let failed = format!("https://{SECRET}.invalid/v1: 401 (sk-{SECRET})");
+    for id in [&connection, "claude"] {
+        app.core
+            .models_by_connection
+            .insert(id.to_owned(), Err(failed.clone()));
+    }
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(8, 8)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let picture = {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(png.into_inner())
+    };
+    let agent = app.core.agents[1].key.clone();
+    let channel = app.core.channels[0].id.clone();
+    let place = format!("channel:{channel}");
+    let save = |id: &str, more: Value| {
+        with(
+            json!({ "kind": "def_save", "definition": id, "version": null, "name": "tester",
+                "icon": null, "prompt": "", "connection": connection, "model": "none",
+                "effort": null, "context_size": null }),
+            more,
+        )
+    };
+    let model = |judge: bool, connection: &str| {
+        json!({ "kind": "settings_model", "judge": judge, "connection": connection,
+            "model": null, "effort": null })
+    };
+    let mut asked = vec![
+        json!({ "kind": "settings_open" }),
+        model(false, &connection),
+        model(true, "claude"),
+        json!({ "kind": "settings_host", "host": "だめ な字", "on": true }),
+        json!({ "kind": "def_open", "definition": null }),
+        json!({ "kind": "def_open", "definition": agent, "of": "agent" }),
+        json!({ "kind": "def_models", "connection": connection, "reload": false }),
+        json!({ "kind": "def_models", "connection": "claude", "reload": false }),
+        save("t-new", json!({})),
+        save(&agent, json!({ "of": "agent" })),
+        json!({ "kind": "def_picture", "data": picture }),
+        json!({ "kind": "me_picture", "data": picture }),
+        json!({ "kind": "me_add_stamp", "name": "急ぎ", "meaning": "", "data": picture }),
+        json!({ "kind": "me_open" }),
+        json!({ "kind": "me_usage" }),
+        json!({ "kind": "agent_info", "agent": agent }),
+        json!({ "kind": "member_choices", "agent": place }),
+        json!({ "kind": "channel_open", "channel": null }),
+        json!({ "kind": "import_open", "connection": "claude" }),
+    ];
+    let mut replies = String::new();
+    let mut add = |app: &mut TanacodeApp, message: &Value| {
+        let reply = deliver(app, message);
+        assert!(!reply.to_string().contains(SECRET), "{message}: {reply}");
+        replies += &format!("{reply}\n");
+        reply
+    };
+    let states: Vec<Value> = asked
+        .drain(..)
+        .map(|message| add(app, &message)["state"].clone())
+        .collect();
+    // どれも、確かめたい所（失敗）まで進んでいる。
+    let count = |state: &str| states.iter().filter(|found| *found == state).count();
+    assert_eq!((count("refused"), count("failed")), (8, 2), "{states:?}");
+    // 会話の取り込み。一覧を出した後に、会話ログを読めなくする。
+    let mut now = 1000.0;
+    let list = json!({ "kind": "import_list", "query": "" });
+    crate::test_wait::until("会話の一覧", || {
+        now += 0.01;
+        app.handle_events(now);
+        add(app, &list)["state"] == "ready"
+    });
+    std::fs::set_permissions(&log_file, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let take = json!({ "kind": "import_take", "conversation": "abc", "channel": channel });
+    assert_eq!(add(app, &take)["state"], "loading");
+    let wait = json!({ "kind": "import_wait" });
+    let mut last = Value::Null;
+    crate::test_wait::until("取り込みの失敗", || {
+        now += 0.01;
+        app.handle_events(now);
+        last = add(app, &wait);
+        last["state"] != "loading"
+    });
+    assert_eq!(last["state"], "refused");
+    assert!(!replies.contains("sk-"));
+}

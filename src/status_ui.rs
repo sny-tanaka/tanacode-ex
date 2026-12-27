@@ -6,6 +6,7 @@
 //! （数の印の高さ・ゲージの太さなど）は、ここに名前を付けて置きます。
 
 use crate::avatar::Shape;
+pub(crate) use crate::core::usage::GaugeLevel;
 use crate::fx;
 use crate::icons::{Button, ButtonStyle, ButtonTone, Icon, IconSize, icon_button};
 use crate::notice::NotificationKind;
@@ -398,26 +399,7 @@ pub(crate) const GAUGE_MD: f32 = 40.0;
 /// 利用枠の輪の外の直径（中に太字 12 の「100%」が入る）。
 pub(crate) const GAUGE_RING: f32 = 44.0;
 
-/// ゲージの色の段。ふつうは `GAUGE`、手前で `WARN`、達したら `DANGER`。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum GaugeLevel {
-    Normal,
-    Near,
-    Full,
-}
-
 impl GaugeLevel {
-    /// 割合（0〜100）を、`near` 以上で手前、`full` 以上で達した、にします。
-    pub(crate) fn of(percent: f32, near: f32, full: f32) -> Self {
-        if percent >= full {
-            Self::Full
-        } else if percent >= near {
-            Self::Near
-        } else {
-            Self::Normal
-        }
-    }
-
     /// 満ちた所の色。
     pub(crate) fn fill(self) -> Color32 {
         match self {

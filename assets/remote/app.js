@@ -1047,7 +1047,7 @@
   }
 
   // ---- エージェントの画面（編集・マスターの交代・定義として保存・アーカイブ） ----
-  // できるかどうかは Mac が決め、できない理由は文で届く（phone_agents.rs）。
+  // できるかどうかは Mac が決め、できない理由は文で届く（core/phone/agents.rs）。
   // agentInfo: { key, value: 届いた中身（まだなら null）, error, busy: 頼んでいる操作, note, failed }
   let agentInfo = null;
   async function enterAgentInfo() {
@@ -1204,7 +1204,7 @@
   }
 
   // ---- チャンネルの作成と編集の画面 ----
-  // 検証は Mac が行う（phone_channel_edit.rs）。作業フォルダは、Mac のフォルダの一覧から選ぶ（remote_folders.rs）。
+  // 検証は Mac が行う（core/phone/channels.rs）。作業フォルダは、Mac のフォルダの一覧から選ぶ（remote_folders.rs）。
   // room: { key: 編集するチャンネルの ID（作成なら空）, form: 届いた中身, draft: { name, folder, master, members }, base, error, refused, saving, picking: 見ているフォルダの一覧 }
   let room = null;
   const roomId = () => (opened() ? opened().split(':')[1] : '');
@@ -1500,7 +1500,7 @@
   }
 
   // ---- チャンネルにエージェントを追加する画面 ----
-  // 選べる物と、作れるかの確かめは Mac が決める（phone_members.rs）。追加した相手は、一覧の伝文で届く。
+  // 選べる物と、作れるかの確かめは Mac が決める（core/phone/members.rs）。追加した相手は、一覧の伝文で届く。
   // adding: { key, value: 選べる物（届くまで null）, error, busy: 追加している行, added: 行ごとの追加した名前, failed: { id, reason }, notes }
   let adding = null;
   async function enterAdd() {
@@ -1575,7 +1575,7 @@
   }
 
   // ---- 概要・メモ・コンテキストの画面 ----
-  // 中身も変更も Mac が持つ（phone_memo.rs）。
+  // 中身も変更も Mac が持つ（core/phone/memo.rs）。
   // memo: { key, page: 'memo'|'context', closed, bySize, value, error, busy, note, cards: 開いたカードの中身, editing: { id, title, body }, drafts: 区切りごとの書きかけ }
   let memo = null;
   const MEMO_POLL_MS = 5000;
@@ -1821,7 +1821,7 @@
   }
 
   // ---- 自分の画面 ----
-  // 検証と保存は Mac が行う（phone_me.rs）。
+  // 検証と保存は Mac が行う（core/phone/me.rs）。
   // me: { value: 届いた中身（まだなら null）, error, busy, name: 打っている名前, note, refused: { field, reason }, stamp: { data, url, name, meaning } }
   let me = null;
   const newStamp = () => ({ data: '', url: '', name: '', meaning: '' });
@@ -2048,7 +2048,7 @@
   }
 
   // ---- エージェントが使うツール（プロバイダーのツールと MCP サーバー） ----
-  // キーの入力とログインは Mac だけで行う（phone_tools.rs）。
+  // キーの入力とログインは Mac だけで行う（core/phone/tools.rs）。
   let tools = null;
   async function enterTools() {
     const key = opened();
@@ -2142,7 +2142,7 @@
   }
 
   // ---- 既存の会話の取り込み ----
-  // 探すのと読むのは Mac が裏で行い、終わるまで聞き直す（phone_import.rs）。
+  // 探すのと読むのは Mac が裏で行い、終わるまで聞き直す（core/phone/imports.rs）。
   // taking: { form: 選べる接続とチャンネル, connection, channel, query, rows: 見つかった会話（探している間は null）, more, picked, busy, error }
   let taking = null;
   const inImport = () => route().get('v') === 'import';
@@ -2256,7 +2256,7 @@
   }
 
   // ---- 設定 ----
-  // 出す行と、選べる値かの確かめは Mac が決める（phone_settings.rs）。ここは行の種類（switch・choice・number・model・hosts など）を描くだけ。
+  // 出す行と、選べる値かの確かめは Mac が決める（core/phone/settings.rs）。ここは行の種類（switch・choice・number・model・hosts など）を描くだけ。
   // settings: { sections: 届いた区切り（まだなら null）, error, busy, saved: 保存した区切り, refused: { row, reason }, typed: 打っている字（行ごと）,
   // picks: 接続とモデルの書きかけ（既定と判定） }
   let settings = null;
@@ -6568,7 +6568,7 @@
   }
 
   // ---- ウォークスルー ----
-  // エージェントごとの今の 1 つを、Mac と一緒に見る（phone_code.rs）。walk: { key, value, error, seq, busy, question }
+  // エージェントごとの今の 1 つを、Mac と一緒に見る（core/phone/code.rs）。walk: { key, value, error, seq, busy, question }
   let walk = null;
   async function enterWalk(kind = 'walk', args = {}) {
     const key = opened();
@@ -7717,7 +7717,7 @@
 
   // 書きかけがあるか（欄は改行を LF に直すので、改行の形は比べない）
   // ---- エージェント定義（一覧・追加・編集） ----
-  // 選べる物と、使える値かの確かめは Mac が決める（phone_definitions.rs）。接続のキーや URL は届かない。
+  // 選べる物と、使える値かの確かめは Mac が決める（core/phone/definitions.rs）。接続のキーや URL は届かない。
   // defs: 一覧（{ definitions, faces }。届くまで value は null）。def: 編集の画面。at: URL の ID（新しい定義は空）、form: 届いた中身と
   // 選べる物、draft: 書きかけ、base: 開いたときの中身の字、models: 接続ごとのモデルの一覧、refused: 断られた欄とわけ、
   // conflict: ほかで変わっていたときの、今の印

@@ -87,6 +87,13 @@ pub(crate) fn compose(input: &str, comments: &[ReviewComment], template: &str) -
         .join("\n\n")
 }
 
+/// ディスクの今の中身（文字として読めるときだけ）。
+pub(crate) fn read_text(path: &std::path::Path) -> Option<String> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

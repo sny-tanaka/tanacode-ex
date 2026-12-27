@@ -11,9 +11,11 @@ mod answers;
 mod archive;
 mod asks;
 mod attached;
+mod channels;
 mod clock;
 mod config;
 mod conversations;
+mod definitions;
 mod delivery;
 mod events;
 mod exports;
@@ -42,6 +44,7 @@ pub(crate) mod tasks;
 mod texts;
 mod timers;
 mod translations;
+pub(crate) mod usage;
 mod viewing;
 mod window;
 mod worktrees;
@@ -58,10 +61,12 @@ pub(crate) use agent_tools::PostSources;
 pub(crate) use answers::CardReply;
 #[cfg(test)]
 pub(crate) use answers::declines;
+pub(crate) use archive::{ArchiveKind, Archived};
 #[cfg(test)]
 pub(crate) use archive::{PruneWait, gate_allows_delete};
 pub(crate) use asks::{elicitation_id, remote_card_id, this_run};
 pub(crate) use attached::{card_line, info_line, shown_in};
+pub(crate) use channels::ChannelDraft;
 pub(crate) use clock::{Clock, SYNC_TICK};
 #[cfg(test)]
 pub(crate) use config::RestartReply;
@@ -69,6 +74,9 @@ pub(crate) use config::os_locales;
 #[cfg(test)]
 pub(crate) use conversations::{
     READ_RETRY_FIRST, READ_RETRY_MAX, RELEASE_CONVERSATION_AFTER, read_retry_wait,
+};
+pub(crate) use definitions::{
+    InviteChoice, PersonaImport, agent_settings, template_avatar, template_base_name,
 };
 #[cfg(test)]
 pub(crate) use delivery::{
@@ -78,12 +86,12 @@ pub(crate) use delivery::{SKILL_HEAD, of_delivery, unmentioned_note};
 #[cfg(test)]
 pub(crate) use events::answers_without_conversation;
 pub(crate) use exports::ExportDialog;
-pub(crate) use imports::PhoneImport;
+pub(crate) use imports::{PhoneImport, import_folder};
 pub(crate) use members::{
     ArchiveCause, Invited, MasterSwapBlock, RestoreRefusal, later_failure, settings_workspace,
 };
 pub(crate) use notices::NOTICE_TEXT_CHARS;
-pub(crate) use phone::{PhonePermission, ScreenCommand, card_id};
+pub(crate) use phone::{PhonePermission, card_id};
 #[cfg(test)]
 pub(crate) use phone::{
     REMOTE_PUBLISH_GAP, REMOTE_RESYNC_EVERY, remote_permission_id, remote_question_id,
@@ -111,6 +119,7 @@ pub(crate) use quotes::{People, QuoteView, Rows, for_phone, row_name};
 pub(crate) use resumes::usage_limit_notice;
 pub(crate) use schedule::ScheduleChange;
 pub(crate) use sending::{Attachment, Called, Hold, Outgoing, Placed, QUEUE_HEAD};
+pub(crate) use settings::StampDraft;
 pub(crate) use start::{MAX_TITLE_CHARS, find_persona};
 #[cfg(test)]
 pub(crate) use start::{PLAN_MODE_REMOVED_NOTE, SetupBlock, with_plan_mode_note};
@@ -228,6 +237,41 @@ pub(crate) enum Effect {
     BrowserAsked { agent: String },
     /// エージェントの MCP の接続が終わった。`wait` の番号で待っていた入力欄の文があれば、送り直す。
     McpConnected { agent: String, wait: Option<u64> },
+    /// アーカイブしたチャンネル（ID）を一覧から外したので、見ていたら表示を移す。`position` は、一覧の中の元の位置。
+    ChannelClosed { channel: String, position: usize },
+    /// チャンネル（ID）をアーカイブしたことを、「元に戻す」付きのトーストで知らせる。`position` は、一覧の中の元の位置。
+    ChannelArchived {
+        channel: String,
+        position: usize,
+        text: String,
+    },
+    /// チャンネル（ID）のマスターを交代したことを、「元に戻す」付きのトーストで知らせる（前のマスターと、交代した相手のキー）。
+    MasterSwapped {
+        channel: String,
+        previous: String,
+        replaced_by: String,
+        text: String,
+    },
+    /// 自作のスタンプを隠したことを、「元に戻す」付きのトーストで知らせる。トーストが消えたら、本当に消す。
+    StampRemoved { name: String, text: String },
+    /// 消すのを待っていたスタンプと同じ名前の物を追加したので、「元に戻す」のトーストを消す。
+    StampReplaced(String),
+    /// 最初のチャンネル（ID）ができたので開く。
+    ChannelOpened(String),
+    /// 判定に使うモデルを決めたので、選びかけの接続を捨てる。
+    JudgeModelChosen,
+    /// スマホが作業フォルダ `folder` のファイルを変えたので、エディタとエクスプローラーに反映する。
+    FilesChanged {
+        folder: Option<PathBuf>,
+        change: crate::remote_contents::Change,
+    },
+    /// スマホに出す図を描いて返事をする（描き終わるまでは、まだと返す。スマホが聞き直す）。
+    PhoneDiagram {
+        source: String,
+        answer: crate::remote_app::Answer<serde_json::Value>,
+    },
+    /// ユーザーの名前を変えたので、名前を決める案内を閉じる。
+    UserRenamed,
     /// 投稿（ID）のカードに答えたので、書きかけの回答を捨てる。
     CardAnswered(String),
     /// スマホが開いているチャンネル（ID）の、前の投稿を読み足せなかった。

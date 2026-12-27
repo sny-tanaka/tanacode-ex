@@ -246,13 +246,6 @@ fn read_body(path: &Path, pdf: PageBackend) -> Body {
     }
 }
 
-/// ディスクの今の中身（文字として読めるときだけ）。
-pub(crate) fn read_text(path: &Path) -> Option<String> {
-    std::fs::read(path)
-        .ok()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-}
-
 /// 画面での操作の結果。
 enum Action {
     Select(usize),
@@ -389,7 +382,7 @@ impl Editor {
             // まだ見せていないタブは、見せるときに読む（`load`）。
             Body::Unread if index != self.active => {}
             Body::Text(file) if file.dirty() => {
-                if read_text(&tab.path).is_some_and(|disk| disk != file.saved) {
+                if crate::review::read_text(&tab.path).is_some_and(|disk| disk != file.saved) {
                     file.conflict = true;
                 }
             }
@@ -583,7 +576,7 @@ impl Editor {
             return false;
         };
         if !force {
-            let disk = read_text(&tab.path);
+            let disk = crate::review::read_text(&tab.path);
             // 消えたファイルは、そのまま書き直してよい。
             if tab.path.exists() && disk.as_deref() != Some(file.saved.as_str()) {
                 file.conflict = true;

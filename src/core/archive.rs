@@ -192,7 +192,70 @@ pub(crate) enum WorktreesDone {
     },
 }
 
+/// アーカイブのウィンドウに出すもの。チャンネルと、チャンネルごとのエージェントは別々のダイアログにします。
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum ArchiveKind {
+    Channels,
+    /// そのチャンネル（ID）のエージェント。
+    Agents(String),
+}
+
+/// アーカイブしたエージェントとチャンネル（ID と名前、新しく閉じた順）。
+#[derive(Default)]
+pub(crate) struct Archived {
+    pub agents: Vec<(String, String)>,
+    pub channels: Vec<(String, String)>,
+    /// 片付けられる worktree のあるエージェント（キー）。一覧を作るときに一度だけ調べる（描くたびにフォルダや DB を見ない）。
+    pub worktrees: HashSet<String>,
+}
+
 impl Core {
+    /// アーカイブしたチャンネルか、チャンネル（ID）のエージェントを、データベースから読んで並べます（新しく閉じた順）。
+    pub(crate) fn archived(&self, kind: &ArchiveKind) -> Archived {
+        let mut agents: Vec<(u64, String, String)> = match kind {
+            ArchiveKind::Channels => Vec::new(),
+            ArchiveKind::Agents(channel) => self
+                .db
+                .as_ref()
+                .and_then(|db| db.load_agents().ok())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|stored| match self.agent_index(&stored.id) {
+                    Some(index) => {
+                        self.agents[index].archived && self.agents[index].channel == *channel
+                    }
+                    None => stored.archived && stored.channel == *channel,
+                })
+                .map(|stored| {
+                    let name = self
+                        .agent_index(&stored.id)
+                        .map(|index| self.agents[index].name.clone())
+                        .unwrap_or(stored.name);
+                    (stored.updated_at, stored.id, name)
+                })
+                .collect(),
+        };
+        let mut channels: Vec<(u64, String, String)> = match kind {
+            ArchiveKind::Agents(_) => Vec::new(),
+            ArchiveKind::Channels => self.closed_archived_channels(),
+        };
+        agents.sort_by_key(|item| std::cmp::Reverse(item.0));
+        channels.sort_by_key(|item| std::cmp::Reverse(item.0));
+        let strip = |list: Vec<(u64, String, String)>| {
+            list.into_iter().map(|(_, id, name)| (id, name)).collect()
+        };
+        let worktrees = agents
+            .iter()
+            .filter(|(_, key, _)| self.archived_worktree(key).is_some())
+            .map(|(_, key, _)| key.clone())
+            .collect();
+        Archived {
+            agents: strip(agents),
+            channels: strip(channels),
+            worktrees,
+        }
+    }
+
     /// 今の「古いアーカイブを消す」の設定（このバージョンの知らない設定は、消さないものとして扱う）。
     pub(crate) fn archive_retention(&self) -> archive_retention::Retention {
         self.settings
@@ -783,5 +846,70 @@ impl Core {
         self.effects.push(Effect::ArchivesChanged);
         // 開いているアーカイブの一覧を読み直す（消した行を外す）。
         self.effects.push(Effect::ArchiveListChanged);
+    }
+
+    /// 古いアーカイブを消す日数の名前（今なら消える数があれば添える）。
+    pub(crate) fn retention_label(
+        &self,
+        retention: crate::archive_retention::Retention,
+        preview: &crate::archive_retention::Preview,
+    ) -> String {
+        let text = match retention.days() {
+            Some(days) => self
+                .l
+                .t("archive_retention_days")
+                .replace("{count}", &days.to_string()),
+            None => self.l.t("archive_retention_never"),
+        };
+        let count = preview.counts[retention.index()];
+        if count == 0 {
+            return text;
+        }
+        let would = self.l.t("archive_retention_would_delete");
+        format!("{text} · {}", would.replace("{count}", &count.to_string()))
+    }
+
+    /// 古いアーカイブを消す設定の下に出す文（決まり・次に消えるもの・残すもの）。
+    pub(crate) fn retention_lines(
+        &self,
+        preview: &crate::archive_retention::Preview,
+    ) -> Vec<String> {
+        use crate::archive_retention::Hold;
+        let separator = self.l.t("list_separator");
+        let mut lines = vec![self.l.t("archive_retention_help")];
+        if !preview.names.is_empty() {
+            // 名前はチャンネルなら `#名前`、エージェントなら `@名前` の形で届く。
+            lines.push(
+                self.l
+                    .t("archive_retention_next")
+                    .replace(
+                        "{delay}",
+                        &crate::archive_retention::first_delay_minutes().to_string(),
+                    )
+                    .replace(
+                        "{interval}",
+                        &crate::archive_retention::interval_hours().to_string(),
+                    )
+                    .replace("{names}", &preview.names.join(&separator)),
+            );
+        }
+        // 消す頃だが残すものを、わけごとの数で出す（作業中・予約・用意中・読み込んだまま・時刻が読めない）。
+        let held: Vec<String> = Hold::ALL
+            .iter()
+            .filter(|hold| preview.held[hold.index()] > 0)
+            .map(|hold| {
+                self.l
+                    .t(hold.label_key())
+                    .replace("{count}", &preview.held[hold.index()].to_string())
+            })
+            .collect();
+        if !held.is_empty() {
+            lines.push(
+                self.l
+                    .t("archive_retention_held")
+                    .replace("{reasons}", &held.join(&separator)),
+            );
+        }
+        lines
     }
 }

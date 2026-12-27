@@ -681,6 +681,65 @@ Walkthroughs (start_walkthrough, show_code, walkthrough_status): you open code i
 - post_walkthrough puts the walkthrough on the GitHub PR. Use it only when the user asks for it. If it cannot post, tell the user why; never post a comment of your own with gh or other tools instead.
 ";
 
+/// ステップの範囲に重なる、ブランチの差分（基点が無ければ `None`）。Mac の吹き出しと、スマホの画面で使います。
+pub(crate) fn step_diff(root: &Path, step: &Step) -> Option<crate::diff::Patch> {
+    let info = crate::git::repo_info(root);
+    crate::git::branch_base(root, &info).map(|base| {
+        let (before, after) = crate::git::branch_diff_sides(root, &base.merge_base, &step.path);
+        hunks_in(&crate::diff::unified(&before, &after), step.start, step.end)
+    })
+}
+
+/// 差分のうち、作業ツリーの側で `start`〜`end` 行に重なるかたまりだけ。
+pub(crate) fn hunks_in(patch: &crate::diff::Patch, start: usize, end: usize) -> crate::diff::Patch {
+    use crate::diff::Patch;
+    let mut kept = Patch::default();
+    let mut hunk: Vec<String> = Vec::new();
+    let mut overlaps = false;
+    let mut line = 0;
+    let flush = |hunk: &mut Vec<String>, overlaps: bool, kept: &mut Patch| {
+        if overlaps {
+            for text in hunk.iter() {
+                if text.starts_with('+') {
+                    kept.added += 1;
+                } else if text.starts_with('-') {
+                    kept.removed += 1;
+                }
+            }
+            kept.lines.append(hunk);
+        }
+        hunk.clear();
+    };
+    for text in &patch.lines {
+        if let Some(header) = text.strip_prefix("@@") {
+            flush(&mut hunk, overlaps, &mut kept);
+            overlaps = false;
+            // 「@@ -a,b +c,d @@」の c。
+            line = header
+                .split_whitespace()
+                .find_map(|part| part.strip_prefix('+'))
+                .and_then(|part| part.split(',').next())
+                .and_then(|number| number.parse::<usize>().ok())
+                .unwrap_or(1);
+            hunk.push(text.clone());
+            continue;
+        }
+        if text.starts_with('-') {
+            if (start..=end).contains(&line) {
+                overlaps = true;
+            }
+        } else {
+            if (start..=end).contains(&line) && text.starts_with('+') {
+                overlaps = true;
+            }
+            line += 1;
+        }
+        hunk.push(text.clone());
+    }
+    flush(&mut hunk, overlaps, &mut kept);
+    kept
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

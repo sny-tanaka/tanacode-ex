@@ -2702,6 +2702,7 @@ impl TanacodeApp {
     fn forget_channel_drafts(&mut self, id: &str) {
         for key in self.drafts.forget_channel(id) {
             self.clear_attachments(&key);
+            self.in_flight.remove(&key);
         }
         self.save_drafts();
     }
@@ -4408,16 +4409,17 @@ impl TanacodeApp {
                 continue;
             };
             let channel = self.draft_channel(&key).unwrap_or_default();
-            // 結果を待っている物は、断られて戻るときと同じく、欄の物の前に置く。
             let mut whole = Written {
                 body: texts.remove(&key).unwrap_or_default(),
-                items: self.attachments.get(&key).cloned().unwrap_or_default(),
                 ..self.written(&key)
             };
+            let mut items = self.attachments.get(&key).map_or(&[][..], Vec::as_slice);
+            // 結果を待っている物は、断られて戻るときと同じく、欄の物の前に置く。画像の中身を複製するのは、このときだけ。
             if let Some(sent) = self.in_flight.get(&key) {
+                whole.items = items.to_vec();
                 whole = whole.after(sent);
+                items = &whole.items;
             }
-            let items = whole.items.as_slice();
             let (images, error) = match &dir {
                 Some(dir) => draft_image_names(dir, items),
                 None => {

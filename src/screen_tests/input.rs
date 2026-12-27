@@ -877,3 +877,19 @@ fn 送り直したら_すぐ次の回を頼む() {
     app.core.resend_connected(&shown);
     assert_eq!(app.core.take_wait(), Some(std::time::Duration::ZERO));
 }
+
+#[test]
+fn 投稿の結果を待つ間にチャンネルを削除したら_送っている物も下書きに残さない() {
+    let (mut app, [root, _], _dirs) = saving_app();
+    let channel = app.core.channels[0].id.clone();
+    app.open_thread(root.clone());
+    let key = ComposerKey::Thread(root.clone());
+    app.thread_input = "送る文".to_owned();
+    let written = app.take_input(&key, Vec::new());
+    assert_eq!(written.body, "送る文");
+    app.save_drafts();
+    assert_eq!(saved(&app, &root).as_deref(), Some("送る文"));
+    app.forget_channel_drafts(&channel);
+    assert!(app.in_flight.is_empty());
+    assert_eq!(saved(&app, &root), None);
+}

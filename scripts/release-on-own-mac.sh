@@ -82,10 +82,14 @@ empty_account() {
   as_user "$1" chflags -R nouchg,nouappnd "/Users/$1" >/dev/null 2>&1 || true
   # Spotlight などが動くと、macOS がコンテナ（Library/Containers など）に管理用のファイルを作り、root でも削除できない。
   # 鍵もビルド結果もここには書かないので、決まった場所と名前のこのファイルと、空のフォルダだけは残ってもよい。
+  # 連絡先の設定ファイル（com.apple.AddressBook.plist）も sudo で削除できないことがある（プライバシー保護が原因と推測）。
+  # 鍵やビルド結果を書く場所ではなく、ホームは本人しか開けない（700）ので build から sign へは何も渡らない。
+  # この 1 つも、通常のファイルなら残ってもよい。
   # macOS の常駐が削除の直後に設定を書き戻すことがあるので、何度か試す。
   for TRY in 1 2 3 4 5; do
     sudo rm -rf "/Users/$1" 2>/dev/null || true
-    LEFT="$(sudo find "/Users/$1" \( ! -type d -o -name runner.noindex \) 2>/dev/null |
+    LEFT="$(sudo find "/Users/$1" \( ! -type d -o -name runner.noindex \) \
+      ! \( -type f -path "/Users/$1/Library/Preferences/com.apple.AddressBook.plist" \) 2>/dev/null |
       grep -Ev "^/Users/$1/Library/((Group|Daemon) )?Containers/[^/]+/[.]com[.]apple[.]containermanagerd[.]metadata[.]plist\$" |
       head -n 5)"
     [ -n "$LEFT" ] || break

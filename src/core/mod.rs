@@ -45,6 +45,11 @@ mod steering;
 mod step;
 pub(crate) mod tasks;
 mod texts;
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "段階 6 の切り替えで、画面が使う")
+)]
+pub(crate) mod thread;
 mod timers;
 mod translations;
 pub(crate) mod usage;
@@ -557,10 +562,13 @@ pub(crate) struct Core {
     wait: Option<Duration>,
 }
 
-/// 専用のスレッドへ移せること（段階 6）を、コンパイル時に確かめます。
+/// コアと、画面との間で受け渡す物を別のスレッドへ渡せることを、コンパイル時に確かめます。
 const _: fn() = || {
     fn sendable<T: Send>() {}
+    fn shareable<T: Send + Sync>() {}
     sendable::<Core>();
+    shareable::<public::Public>();
+    sendable::<(Command, Shown, Screen, Effect)>();
 };
 
 impl Core {

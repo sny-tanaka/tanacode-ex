@@ -17,7 +17,7 @@ use crate::{
 pub(crate) const QUEUE_HEAD: &str = "queued";
 
 /// 入力欄に添えた物。
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Attachment {
     /// 依頼に中身を添えられる画像。
     Image(Image),

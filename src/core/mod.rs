@@ -71,8 +71,9 @@ pub(crate) use attached::{card_line, info_line, shown_in};
 pub(crate) use channels::ChannelDraft;
 pub(crate) use clock::{Clock, SYNC_TICK};
 pub(crate) use commands::{
-    ChannelsCommand, ChannelsEffect, Command, InputCommand, InputEffect, ListsCommand, ListsEffect,
-    SettingsCommand, SettingsEffect, TalkEffect,
+    ChannelsCommand, ChannelsEffect, Command, InputCommand, InputEffect, InputPlace, ListsCommand,
+    ListsEffect, Returned, ReturnedFiles, ReturnedInput, SettingsCommand, SettingsEffect,
+    TalkEffect,
 };
 #[cfg(test)]
 pub(crate) use config::RestartReply;

@@ -41,6 +41,14 @@ fn monitor(background: &Background, agent: &str) -> (String, tokio::sync::onesho
     (id, stopped.unwrap())
 }
 
+/// 知らせを受け取って届けたことにし、モデルに渡す文を返す。
+fn delivered(background: &Background, agent: &str) -> Option<String> {
+    let notice = background.notice(agent, || false)?;
+    let text = notice.text();
+    notice.delivered();
+    Some(text)
+}
+
 #[test]
 fn 軽い写しは出力の最後の行だけを持ち_終わりの数行も読める() {
     let background = Background::default();
@@ -84,10 +92,10 @@ async fn 裏で動かして出力を読み終わりを知らせる() {
             .call("b", OUTPUT_TOOL, &json!({"id": id}))
             .is_error
     );
-    let notice = background.notice("a").unwrap();
+    let notice = delivered(&background, "a").unwrap();
     assert!(notice.contains(&id));
     assert!(notice.starts_with("<tanacode-background>"));
-    assert!(background.notice("a").is_none());
+    assert!(delivered(&background, "a").is_none());
 }
 
 #[cfg(unix)]
@@ -186,7 +194,7 @@ async fn 止めたコマンドは起こさず_次の依頼に止めたとだけ�
     assert!(background.stop(&id));
     background.wait_done(&id).await;
     assert!(wakes(&scheduled, "a").is_empty());
-    let notice = background.notice("a").unwrap();
+    let notice = delivered(&background, "a").unwrap();
     assert!(notice.contains("stopped"), "{notice}");
 }
 

@@ -9,6 +9,33 @@ use super::{
 };
 use std::sync::Arc;
 
+/// 画面が持つコア。上の 4 つだけを使えるので、画面が状態を直接読み書きするとコンパイルが通りません。
+#[cfg(not(test))]
+pub(crate) struct ScreenCore(Core);
+
+/// テストは、用意と確認のためにコアを直接使います。
+#[cfg(test)]
+pub(crate) type ScreenCore = Core;
+
+#[cfg(not(test))]
+impl ScreenCore {
+    pub(crate) fn request(&mut self, command: Command, shown: Shown) {
+        self.0.request(command, shown);
+    }
+
+    pub(crate) fn close(&mut self, unsaved: Unsaved, last_save: LastSave) {
+        self.0.close(unsaved, last_save);
+    }
+
+    pub(crate) fn look(&mut self, screen: Screen) {
+        self.0.look(screen);
+    }
+
+    pub(crate) fn take(&mut self, shown: &Arc<Public>) -> Update {
+        self.0.take(shown)
+    }
+}
+
 /// 画面がまだ受け取っていない答えと、次の [`Core::look`] で判定する閉じる要求。
 #[derive(Default)]
 pub(super) struct Local {
@@ -17,6 +44,14 @@ pub(super) struct Local {
 }
 
 impl Core {
+    /// 起動の準備を終えたコアを、画面に渡します。
+    pub(crate) fn for_screen(self) -> ScreenCore {
+        #[cfg(not(test))]
+        return ScreenCore(self);
+        #[cfg(test)]
+        self
+    }
+
     /// 操作を頼みます。失敗は `Effect` で届きます。
     pub(crate) fn request(&mut self, command: Command, mut shown: Shown) {
         let _ = self.run(command, &mut shown);
@@ -45,6 +80,7 @@ impl Core {
         Update {
             public: (!Arc::ptr_eq(shown, &public)).then_some(public),
             effects: self.take_effects(),
+            wait: self.take_wait(),
             ..std::mem::take(&mut self.local.update)
         }
     }

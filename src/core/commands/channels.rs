@@ -5,8 +5,8 @@ use crate::{
     attachment::MAX_IMAGES,
     channel::{Member, Post},
     core::{
-        Core, Effect, Failure, Followers, NewPost, Placed, PostImages, Shown, StampDraft, Written,
-        post_clock, scheduled_root, with_pastes,
+        CardReply, Core, Effect, Failure, Followers, NewPost, Placed, PostImages, Shown,
+        StampDraft, Written, post_clock, scheduled_root, with_pastes,
     },
     judge::UserText,
     store::{self, Delivery, DeliveryReason},
@@ -75,6 +75,12 @@ pub(crate) enum ChannelsCommand {
         channel: String,
         post: String,
         at: Option<u64>,
+    },
+    /// 投稿のカードに答える。もう待っていないカードなら何もしない。
+    AnswerCard {
+        channel: String,
+        post: String,
+        reply: CardReply,
     },
     /// スレッドに名前を付ける（空なら名前を消す）。
     NameThread {
@@ -228,6 +234,15 @@ impl Core {
             ChannelsCommand::SavePost { channel, post } => self.save_post(&channel, &post),
             ChannelsCommand::RemindPost { channel, post, at } => {
                 self.remind_post(&channel, &post, at);
+            }
+            ChannelsCommand::AnswerCard {
+                channel,
+                post,
+                reply,
+            } => {
+                if let Some(index) = self.channel_index(&channel) {
+                    self.answer_card(index, &post, reply);
+                }
             }
             ChannelsCommand::NameThread {
                 channel,

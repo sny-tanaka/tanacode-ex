@@ -1,3 +1,0 @@
-app.rs name_thread 1 共有
-app.rs restore_last_place 1 共有
-app.rs viewed_place 1 共有

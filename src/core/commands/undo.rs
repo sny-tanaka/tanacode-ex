@@ -3,7 +3,7 @@
 use crate::{
     archive_retention::Kind,
     channel_memo,
-    core::{Core, Failure, RestoreRefusal, Shown},
+    core::{Core, Effect, Failure, RestoreRefusal, Shown},
     onepassword::{CredentialLink, clean_links},
     review::ReviewComment,
 };
@@ -169,7 +169,10 @@ impl Core {
         if let Some(channel) = self.channels.pop() {
             let position = position.min(self.channels.len());
             self.channels.insert(position, channel);
-            self.show_channel(position, shown);
+            // 戻した所へ移る。ほかの場所を見ていても移るので、無くなった物の代わりを出す `ChannelShown` は使わない。
+            let held = &self.channels[position];
+            shown.show_channel(&held.id, &held.master, self.viewing.focused);
+            self.effects.push(Effect::ChannelOpened(held.id.clone()));
         }
     }
 }

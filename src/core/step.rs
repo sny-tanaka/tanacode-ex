@@ -49,11 +49,16 @@ impl Core {
         self.resend_connected(&shown);
         let quit = close.map(|unsaved| self.request_quit(shown.now, &unsaved));
         self.tick(&shown, secs);
+        let now = shown.now;
         // エージェントが作業の途中で加えた予約も、変わった回に画面へ出す。
         self.refresh_schedule_cache();
         // 人へのメンションが届いた。ほかのアプリを使っていれば、Dock のアイコンで知らせる。
         if std::mem::take(&mut self.attention) && !self.viewing.focused {
             self.effects.push(Effect::Attention);
+        }
+        // 読めなかった会話は、読み直してよくなる時刻にもう一度進める。
+        if let Some(wait) = self.read_retry_in(now) {
+            self.wake_after(wait);
         }
         self.awake = self.remote_app.watched() || self.update_waits_for_any();
         Stepped {

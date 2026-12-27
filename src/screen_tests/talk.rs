@@ -73,7 +73,8 @@ fn 会話は出している物だけを公開し_行が変わらず印と時刻�
         }
     }
     app.select_agent(1);
-    // 開いたその場で公開する。
+    // 開くと、次に公開したときに出る。
+    app.update_public();
     assert_eq!(published(&app, 1).unwrap().rows.len(), 2);
     assert!(published(&app, 2).is_none());
     let mut harness = frames(app);

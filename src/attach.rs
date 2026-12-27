@@ -513,7 +513,7 @@ impl TanacodeApp {
     /// 種類は押したときに調べ直します。
     fn open_linked(&mut self, path: &Path) {
         if !self.openable_or_warn(path) {
-            self.core.post_files.lock().refresh();
+            self.public.post_files.lock().refresh();
             return;
         }
         // リンクの名前でなく、開かれるファイルそのもので決める。
@@ -530,19 +530,18 @@ impl TanacodeApp {
     /// 添えたファイルを押したとき。アプリのエディタ・PDF のタブで見られる物は開き、ほかは Finder で見せます
     /// （ほかのアプリで開いたり、動かしたりはしない）。消えていれば知らせます。
     pub(super) fn attached_click(&mut self, stored: &str, click: FileClick) {
-        let Some(path) = self
-            .core
-            .attached_path(&Attached::Stored(stored.to_owned()))
-        else {
+        let public = self.snapshot();
+        let item = Attached::Stored(stored.to_owned());
+        let Some(path) = public.attached_path(&item) else {
             return;
         };
         if !self.openable_or_warn(&path) {
             // 覚えた中身も捨てて、カードを「見つかりません」にする。
-            self.core.attached_shown.lock().remove(stored);
+            public.attached_shown.lock().remove(stored);
             return;
         }
         match click {
-            FileClick::Open if opens_in_app(self.core.attached(stored).info) => {
+            FileClick::Open if opens_in_app(public.attached(&item).info) => {
                 self.open_file_link(&path, None);
             }
             FileClick::Open => {

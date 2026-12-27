@@ -616,6 +616,7 @@ impl Core {
 }
 
 /// 投稿のカードで押されたもの。
+#[derive(Debug)]
 pub(crate) enum CardReply {
     Permission(PermissionAnswer),
     Question(Vec<question::Answer>),

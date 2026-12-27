@@ -11,6 +11,10 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
 pub(crate) enum TalkCommand {
+    /// エージェント（ID）の会話を中央に出した。会話を読み、未読を消す。
+    Open(String),
+    /// エージェント（ID）の会話を、メモリに無ければ読む。
+    Read(String),
     /// エージェント（ID）の、MCP サーバーの質問のカード（番号）に答える。ページを開くことに同意したら、そのページを開く。
     AnswerElicitation {
         agent: String,
@@ -133,6 +137,16 @@ impl Core {
                     if quoted {
                         self.save_agent(index);
                     }
+                }
+            }
+            TalkCommand::Open(agent) => {
+                if let Some(index) = self.agent_index(&agent) {
+                    self.open_agent(index);
+                }
+            }
+            TalkCommand::Read(agent) => {
+                if let Some(index) = self.agent_index(&agent) {
+                    self.read_conversation(index);
                 }
             }
             TalkCommand::SetOnline { agent, online } => {

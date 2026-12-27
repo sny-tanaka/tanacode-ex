@@ -614,8 +614,8 @@ impl Core {
         self.show_channel(home.unwrap_or_default(), shown);
     }
 
-    /// 出していた物が無くなったか、チャンネルを元に戻したので、`index` 番目のチャンネルを出します（チャンネルが無ければ何もしない）。
-    pub(super) fn show_channel(&mut self, index: usize, shown: &mut Shown) {
+    /// 出していた物が無くなったので、`index` 番目のチャンネルを出します（チャンネルが無ければ何もしない）。
+    fn show_channel(&mut self, index: usize, shown: &mut Shown) {
         let Some(channel) = self.channels.get(index) else {
             return;
         };

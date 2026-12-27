@@ -2,8 +2,8 @@
 
 use crate::{
     core::{
-        Agent, CardPost, ChatItem, Core, PendingPermission, PendingQuestion, QueueHead, ThreadNote,
-        WorkflowView,
+        Agent, CardPost, ChatItem, Core, PendingPermission, PendingQuestion, QueueHead, Rows,
+        ThreadNote, WorkflowView,
     },
     elicitation::Asked,
     store::EntryMarks,
@@ -144,6 +144,15 @@ impl Conversation {
             marks: agent.item_marks.share(),
             workflows: agent.workflows.share(),
             place,
+        }
+    }
+
+    /// 引用した行を探す形。
+    pub(crate) fn quote_rows(&self) -> Rows<'_> {
+        Rows {
+            items: &self.rows,
+            marks: &self.marks,
+            times: &self.times,
         }
     }
 

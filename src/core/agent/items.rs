@@ -33,6 +33,11 @@ impl ChatItems {
         Arc::clone(&self.rows)
     }
 
+    /// 画面に渡した分と同じ形の並び。
+    pub(crate) fn rows(&self) -> &[Arc<ChatItem>] {
+        &self.rows
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.rows.len()
     }

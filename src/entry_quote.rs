@@ -21,7 +21,7 @@ impl Rows<'_> {
     /// `at` 行目の中で選んでいる所（`picked::Picked::part`）。
     pub(super) fn picked(&self, agent: u64, at: usize, picked: &picked::Picked) -> Option<Part> {
         let item = self.items.get(at)?;
-        let plain = matches!(item, ChatItem::User(_));
+        let plain = matches!(**item, ChatItem::User(_));
         picked.part(&self.owner(agent, at), quotable(item)?, plain)
     }
 }

@@ -3,7 +3,7 @@
 use super::Public;
 use crate::{
     channel::{Channel, Member},
-    core::{Core, PLACE_THREAD_CHARS, body_preview},
+    core::{Core, PLACE_THREAD_CHARS, People, body_preview},
     l10n::L10n,
     thread_name::ThreadNames,
     tools::truncate_chars,
@@ -72,6 +72,15 @@ impl Public {
         member_name(&self.l, &self.settings.user_name, member, |key| {
             let agent = self.agent(key).map(|agent| agent.name.as_str());
             agent.or_else(|| Some(self.archived_agents.get(key)?.name.as_str()))
+        })
+    }
+
+    /// 1 対 1 の会話の 2 人。エージェント（ID）が見つからなければ `None`。
+    pub(crate) fn people(&self, agent: &str) -> Option<People> {
+        let agent = Member::Agent(self.agent(agent)?.key.clone());
+        Some(People {
+            user: (Member::User, self.member_name(&Member::User)),
+            agent: (agent.clone(), self.member_name(&agent)),
         })
     }
 

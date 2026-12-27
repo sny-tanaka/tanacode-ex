@@ -20023,7 +20023,7 @@ impl Agent {
         let mut pinned = None;
         let mut rows_settled = true;
         let quote_rows = entry_quote::Rows {
-            items,
+            items: items.rows(),
             marks: item_marks,
             times: item_times.as_slice(),
         };

@@ -1,5 +1,7 @@
 //! 画面（egui の `Context`）を作らずに、コアだけを動かすテスト。
 
+mod thread;
+
 use super::public::Public;
 use super::*;
 use crate::channel::{self, Member};

@@ -29,7 +29,7 @@ fn refused(field: &str, reason: String) -> Value {
     json!({ "state": "refused", "field": field, "reason": reason })
 }
 
-/// 接続の種類ごとの輪の色（Mac の左下と同じ値）。`core.js` が CSS の変数にする。
+/// 接続の種類ごとの輪の色（Mac の左下と同じ値）。`app.js` が CSS の変数にする。
 fn hue_for_phone(kind: ProviderKind) -> Value {
     let hue = Hue::of(kind);
     json!({ "stops": hue.stops.map(Hue::css), "text": Hue::css(hue.text) })

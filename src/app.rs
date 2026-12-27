@@ -15431,7 +15431,7 @@ impl TanacodeApp {
             self.core.settings.remote_port,
             self.core.remote_app.link(),
             |key| l.t(key),
-            Some(self.ctx.clone()),
+            Some(repaint_of(&self.ctx)),
         );
         self.remote_server = Some(server);
         self.core.push_sender = Some(crate::remote_push::spawn_sender(
@@ -19949,7 +19949,7 @@ fn thread_name_field(
 const ALLOWED_COMMAND_HEIGHT: f32 = 160.0;
 
 /// 画面 `ctx` の描き直しを頼む口。
-fn repaint_of(ctx: &egui::Context) -> crate::wake::Repaint {
+pub(crate) fn repaint_of(ctx: &egui::Context) -> crate::wake::Repaint {
     let ctx = ctx.clone();
     crate::wake::Repaint::new(move |wait| match wait {
         Some(wait) => ctx.request_repaint_after(wait),

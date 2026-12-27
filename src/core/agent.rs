@@ -583,7 +583,7 @@ impl Agent {
     }
 
     pub(crate) fn new(id: u64, name: String, workspace: Option<PathBuf>) -> Self {
-        let (tx, rx) = crate::wake::channel();
+        let (tx, rx) = crate::wake::core_channel();
         let now = store::now_secs();
         Self {
             id,

@@ -73,7 +73,7 @@ pub(crate) use clock::{Clock, SYNC_TICK};
 pub(crate) use commands::{
     CLICK_SHIELD_SECS, ChannelsCommand, ChannelsEffect, Command, InputCommand, InputEffect,
     InputPlace, ListsCommand, ListsEffect, Returned, ReturnedFiles, ReturnedInput, SettingsCommand,
-    SettingsEffect, TalkEffect, WrittenPost,
+    SettingsEffect, TalkEffect,
 };
 #[cfg(test)]
 pub(crate) use config::RestartReply;

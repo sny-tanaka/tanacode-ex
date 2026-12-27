@@ -164,17 +164,19 @@ fn 届く前にチャンネルをアーカイブしたら_投稿も予約も断�
             let store = tempfile::tempdir().unwrap();
             let key = fill_input(&mut app, store.path(), &first);
             let before = beside_text(&app, &key);
-            let (_, post) = app.take_written(false).unwrap();
+            let (_, place, written) = app.take_written(false).unwrap();
             assert_eq!(beside_text(&app, &key), Default::default());
             let id = close_first_channel(&mut app, deleted);
-            let post = Box::new(post);
+            let written = Box::new(written);
             let command = if scheduled {
                 let at = store::now_secs() + 600;
-                ChannelsCommand::SchedulePost { post, at }
+                ChannelsCommand::SchedulePost { place, written, at }
             } else {
-                ChannelsCommand::Publish(post)
+                ChannelsCommand::Publish { place, written }
             };
             ask(&mut app, command);
+            // 断られても控えは外れ、同じ欄から続けて投稿できる。
+            assert!(app.in_flight.is_empty());
             let case = format!("削除 {deleted}、予約 {scheduled}");
             assert!(app.core.scheduled.posts(None).is_empty(), "{case}");
             assert_eq!(app.last_error, app.public.l.t("channel_gone"), "{case}");
@@ -192,9 +194,10 @@ fn 届くまでに時刻が過ぎた予約は断り_書いた物を一度だけ�
     let store = tempfile::tempdir().unwrap();
     let key = fill_input(&mut app, store.path(), &first);
     let before = beside_text(&app, &key);
-    let (_, post) = app.take_written(false).unwrap();
+    let (_, place, written) = app.take_written(false).unwrap();
     let command = ChannelsCommand::SchedulePost {
-        post: Box::new(post),
+        place,
+        written: Box::new(written),
         at: store::now_secs() - 1,
     };
     ask(&mut app, command);
@@ -250,6 +253,41 @@ fn 投稿すると_次のフレームで画面に出て_下書きも消える() 
     harness.run_steps(1);
     assert_eq!(posted(harness.state()), 1);
     assert!(drafts(harness.state()).is_empty());
+}
+
+#[test]
+fn 投稿の結果を待つ間は次を受けず_その間に書いた文は残す() {
+    for refused in [false, true] {
+        let (mut app, _, _dirs) = saving_app();
+        app.channel_input = "1 つ目".to_owned();
+        let (_, place, written) = app.take_written(false).unwrap();
+        if refused {
+            close_first_channel(&mut app, false);
+        }
+        // 結果が届く前に次の文を書いて、投稿も予約も頼んだ。
+        app.channel_input = "次の文".to_owned();
+        app.update_public();
+        app.publish_input(false);
+        app.schedule_post_input(false, store::now_secs() + 600);
+        assert_eq!(app.channel_input, "次の文");
+        assert!(app.core.scheduled.posts(None).is_empty());
+        let written = Box::new(written);
+        ask(&mut app, ChannelsCommand::Publish { place, written });
+        assert!(app.in_flight.is_empty());
+        let left = if refused {
+            "1 つ目\n次の文"
+        } else {
+            "次の文"
+        };
+        assert_eq!(app.channel_input, left);
+        assert_eq!(drafts(&app), [left]);
+        if !refused {
+            app.post(false, 1.0);
+            let posts = app.core.channels[0].posts.iter().rev().take(2);
+            let texts: Vec<&str> = posts.map(|post| post.text.as_str()).collect();
+            assert_eq!(texts, ["次の文", "1 つ目"]);
+        }
+    }
 }
 
 #[test]
@@ -607,9 +645,10 @@ mod by_index {
 
         pub(in crate::app) fn post(&mut self, thread: bool, now: f64) {
             self.update_public();
-            if let Some((key, post)) = self.take_written(thread) {
+            if let Some((key, place, written)) = self.take_written(thread) {
                 self.own_post = Some(key);
-                self.run_channels(ChannelsCommand::Publish(Box::new(post)), now);
+                let written = Box::new(written);
+                self.run_channels(ChannelsCommand::Publish { place, written }, now);
             }
         }
 

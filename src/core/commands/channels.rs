@@ -5,8 +5,8 @@ use crate::{
     attachment::MAX_IMAGES,
     channel::{Member, Post},
     core::{
-        Core, Effect, Failure, Followers, NewPost, PostImages, Shown, StampDraft, post_clock,
-        scheduled_root,
+        Core, Effect, Failure, Followers, NewPost, Placed, PostImages, Shown, StampDraft, Written,
+        post_clock, scheduled_root, with_pastes,
     },
     judge::UserText,
     store::{self, Delivery, DeliveryReason},
@@ -14,11 +14,15 @@ use crate::{
 
 #[derive(Debug)]
 pub(crate) enum ChannelsCommand {
-    /// 入力欄に書いた物を投稿する。
-    Publish(Box<WrittenPost>),
-    /// 入力欄に書いた物を、`at`（UNIX 秒）に投稿するよう予約する。
+    /// 入力欄に書いた物を投稿する。結果は [`InputEffect::Sent`] で届く。
+    Publish {
+        place: InputPlace,
+        written: Box<Written>,
+    },
+    /// 入力欄に書いた物を、`at`（UNIX 秒）に投稿するよう予約する。結果は [`InputEffect::Sent`] で届く。
     SchedulePost {
-        post: Box<WrittenPost>,
+        place: InputPlace,
+        written: Box<Written>,
         at: u64,
     },
     /// 予約した投稿を、時刻を待たずに投稿する。
@@ -106,16 +110,6 @@ pub(crate) enum ChannelsCommand {
     },
 }
 
-/// 投稿か予約のために、入力欄から取り出した物。
-#[derive(Debug)]
-pub(crate) struct WrittenPost {
-    /// 投稿する文（貼り付けのチップの中身も入れた物）と、それを書いた人ごとに分けた物。
-    pub text: String,
-    pub parts: UserText,
-    /// 断ったときに、そのまま入力欄に戻す物。添付は、まだ保存先に置いていない。
-    pub input: ReturnedInput,
-}
-
 /// 画面だけができることの依頼。`src/screen_effects/channels.rs` が行う。
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ChannelsEffect {
@@ -123,8 +117,6 @@ pub(crate) enum ChannelsEffect {
     PostDeleted(String),
     /// 投稿の編集を保存したので、編集の欄を閉じる。
     PostEdited(String),
-    /// 投稿か予約ができたので、その場所の下書きを消す。
-    InputTaken(InputPlace),
     /// スレッド（根の ID）の名前を保存できたか。できなければ、打った名前を残す。
     ThreadNamed { root: String, saved: bool },
     /// 自作のスタンプ（名前）を追加したので、追加する欄を空にする。
@@ -141,6 +133,31 @@ pub(crate) enum ChannelsEffect {
     WidenFailed { channel: String, reason: String },
 }
 
+/// 入力欄に書いた物から作った、投稿できる物。
+struct ReadyPost {
+    /// チャンネルの位置。
+    index: usize,
+    /// 投稿する文（貼り付けのチップの中身も入れた物）と、それを書いた人ごとに分けた物。
+    text: String,
+    parts: UserText,
+    placed: Placed,
+    /// 断ったときに、そのまま入力欄に戻す物。
+    written: Written,
+}
+
+/// 断った物を、入力欄の前に戻す形にします（待つ間に書いた文は、後ろに残る）。
+fn refused(place: &InputPlace, written: Written) -> ReturnedInput {
+    ReturnedInput {
+        place: place.clone(),
+        at: Returned::Front,
+        text: written.body,
+        inserted: written.inserted,
+        pastes: written.pastes,
+        files: ReturnedFiles::Held(written.items),
+        quote: written.quote,
+    }
+}
+
 /// 操作の相手のチャンネルが、開いていなかった理由。
 enum Closed {
     /// アーカイブした（戻せる）。
@@ -155,8 +172,14 @@ impl Core {
         shown: &mut Shown,
     ) -> Result<(), Failure> {
         match command {
-            ChannelsCommand::Publish(post) => self.publish_written(*post, shown),
-            ChannelsCommand::SchedulePost { post, at } => self.schedule_post(*post, at),
+            ChannelsCommand::Publish { place, written } => {
+                self.publish_written(&place, *written, shown);
+                self.tell_sent(place);
+            }
+            ChannelsCommand::SchedulePost { place, written, at } => {
+                self.schedule_post(&place, *written, at);
+                self.tell_sent(place);
+            }
             ChannelsCommand::SendScheduledPost { id } => self.send_scheduled_post(&id),
             ChannelsCommand::MoveScheduledPost { id, at } => {
                 let now = store::now_secs();
@@ -263,6 +286,11 @@ impl Core {
         Ok(())
     }
 
+    /// 投稿か予約を処理し終えたことを知らせます。画面はこれが届くまで次の投稿を受けないので、断ったときも必ず送ります。
+    fn tell_sent(&mut self, place: InputPlace) {
+        self.effects.push(Effect::Input(InputEffect::Sent(place)));
+    }
+
     pub(in crate::core) fn tell_channels(&mut self, effect: ChannelsEffect) {
         self.effects.push(Effect::Channels(effect));
     }
@@ -299,82 +327,85 @@ impl Core {
         }
     }
 
-    /// 投稿する前に、チャンネルを確かめ、添付を保存先に置きます。できなければ、知らせて入力欄に戻します。
-    fn take_written(
+    /// 入力欄に書いた物を、投稿できる形にします: チャンネルを確かめ、添付を保存先に置きます。できなければ、知らせて
+    /// 入力欄に戻します。
+    fn prepare_post(
         &mut self,
         head: &str,
-        input: ReturnedInput,
-    ) -> Option<(usize, crate::core::Placed, ReturnedInput)> {
-        let (InputPlace::Channel(channel) | InputPlace::Thread { channel, .. }) = &input.place
-        else {
+        place: &InputPlace,
+        written: Written,
+    ) -> Option<ReadyPost> {
+        let (InputPlace::Channel(channel) | InputPlace::Thread { channel, .. }) = place else {
             return None;
         };
         let index = match self.open_channel(channel) {
             Ok(index) => index,
             Err(closed) => {
                 self.refuse(self.l.t("channel_gone"));
-                self.return_post(input, Some(closed));
+                self.return_post(refused(place, written), Some(closed));
                 return None;
             }
         };
-        let ReturnedFiles::Held(items) = &input.files else {
+        // 置けなければ、`place_attachments` が知らせている。
+        let Some(placed) = self.place_attachments(head, &written.items) else {
+            self.return_post(refused(place, written), None);
             return None;
         };
-        // 置けなければ、`place_attachments` が知らせている。
-        match self.place_attachments(head, items) {
-            Some(placed) => Some((index, placed, input)),
-            None => {
-                self.return_post(input, None);
-                None
-            }
-        }
+        let text = with_pastes(written.body.trim(), &written.pastes);
+        Some(ReadyPost {
+            index,
+            placed,
+            parts: written.split(&text, &[]),
+            text,
+            written,
+        })
     }
 
-    fn publish_written(&mut self, post: WrittenPost, shown: &Shown) {
-        let WrittenPost { text, parts, input } = post;
-        let Some((index, placed, input)) = self.take_written("post", input) else {
+    fn publish_written(&mut self, place: &InputPlace, written: Written, shown: &Shown) {
+        let Some(post) = self.prepare_post("post", place, written) else {
             return;
         };
         self.publish_with_images(
-            index,
+            post.index,
             Member::User,
             NewPost {
-                text,
-                parts,
-                parent: input.place.root().map(str::to_owned),
-                images: PostImages::Saved(placed.names),
+                text: post.text,
+                parts: post.parts,
+                parent: place.root().map(str::to_owned),
+                images: PostImages::Saved(post.placed.names),
                 files: Vec::new(),
-                quote: input.quote,
+                quote: post.written.quote,
             },
             shown,
         );
-        self.tell_channels(ChannelsEffect::InputTaken(input.place));
     }
 
-    fn schedule_post(&mut self, post: WrittenPost, at: u64) {
+    fn schedule_post(&mut self, place: &InputPlace, written: Written, at: u64) {
         let now = store::now_secs();
-        let WrittenPost { text, parts, input } = post;
-        let Some((index, placed, input)) = self.take_written("scheduled", input) else {
+        let Some(ready) = self.prepare_post("scheduled", place, written) else {
             return;
         };
         let added = self.scheduled.add_post_quoting(
-            &self.channels[index].id,
-            input.place.root(),
-            (&text, &placed.names, input.quote.clone()),
+            &self.channels[ready.index].id,
+            place.root(),
+            (
+                &ready.text,
+                &ready.placed.names,
+                ready.written.quote.clone(),
+            ),
             at,
             now,
         );
         match added {
             Ok(post) => {
-                self.scheduled.set_post_parts(&post.id, &parts);
+                self.scheduled.set_post_parts(&post.id, &ready.parts);
                 let time = post_clock(at, now);
                 self.succeed(self.l.t("schedule_post_added").replace("{time}", &time));
-                self.tell_channels(ChannelsEffect::InputTaken(input.place));
             }
             Err(_) => {
-                self.take_back(&placed);
+                self.take_back(&ready.placed);
                 self.refuse(self.l.t("schedule_past"));
-                self.return_post(input, None);
+                self.return_post(refused(place, ready.written), None);
             }
         }
     }

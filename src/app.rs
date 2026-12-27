@@ -28,17 +28,19 @@ use crate::core::{CLICK_SHIELD_SECS, usage_resume_times};
 use crate::core::{
     ChannelsCommand, ChannelsEffect, InputCommand, InputEffect, InputPlace, ListsCommand,
     ListsEffect, MentionNotice, ReadBottom, Returned, ReturnedFiles, ReturnedInput,
-    SettingsCommand, SettingsEffect, ShownRange, ShownRanges, TalkEffect, WrittenPost,
-    scheduled_root,
+    SettingsCommand, SettingsEffect, ShownRange, ShownRanges, TalkEffect, scheduled_root,
 };
 use crate::core::{
     QuoteView, ThreadSummary, WorkEndRow, info_line, shown_in, started_in_thread, wait_icon,
 };
 // テストが、コアの処理を直接確かめるのに使う。
-use crate::judge::{InsertedText, TextPart, UserText};
+#[cfg(test)]
+use crate::judge::UserText;
+use crate::judge::{InsertedText, TextPart};
 use crate::jump_latest::JumpToLatest;
 use crate::l10n::L10n;
 use crate::last_place::LastPlace;
+#[cfg(test)]
 use crate::review::ReviewComment;
 use crate::scheduled::By;
 #[cfg(test)]
@@ -4110,42 +4112,30 @@ impl TanacodeApp {
         true
     }
 
-    /// 中央のチャンネル（`thread` なら開いているスレッド）の入力欄から、人が投稿する物を取り出します。取り出した物は、
-    /// 断られたときにそのまま戻せるよう、操作と一緒に運びます。下書きは、投稿できてから消します
-    /// （`ChannelsEffect::InputTaken`）。写している途中の添付があるときと、欄が空のときは、取り出しません。
-    fn take_written(&mut self, thread: bool) -> Option<(ComposerKey, WrittenPost)> {
+    /// 中央のチャンネル（`thread` なら開いているスレッド）の入力欄から、人が投稿する物を取り出します。前の投稿の結果を
+    /// 待つ間（`in_flight`）、写している途中の添付があるとき、欄が空のときは、取り出しません。
+    fn take_written(&mut self, thread: bool) -> Option<(ComposerKey, InputPlace, Written)> {
         let (channel, parent, key) = self.post_target(thread)?;
-        if self.waits_for_copies(&key) {
+        if self.in_flight.contains_key(&key) || self.waits_for_copies(&key) {
             return None;
         }
-        let body = self.post_input(thread).trim().to_owned();
-        let text = self.with_pastes(&key, &body);
-        if text.is_empty() && self.attachments.get(&key).is_none_or(Vec::is_empty) {
-            return None;
-        }
-        let parts = self.split_input(&key, &text, &[]);
-        let inserted = self.inserted_in(&key);
-        self.inserted_text.remove(&key);
-        self.post_input(thread).clear();
-        let items = self.attachments.remove(&key).unwrap_or_default();
-        for item in &items {
-            if let Attachment::Image(image) = item {
-                composer::forget_thumbnails(&self.ctx, [image]);
-            }
-        }
-        let input = ReturnedInput {
-            place: match parent {
-                Some(root) => InputPlace::Thread { channel, root },
-                None => InputPlace::Channel(channel),
-            },
-            at: Returned::Front,
-            text: body,
-            inserted,
-            pastes: self.pastes.remove(&key).unwrap_or_default(),
-            files: ReturnedFiles::Held(items),
-            quote: self.quotes.remove(&key),
+        let pastes = self.pastes.get(&key).map_or(&[][..], Vec::as_slice);
+        let body = if thread {
+            &self.thread_input
+        } else {
+            &self.channel_input
         };
-        Some((key, WrittenPost { text, parts, input }))
+        let empty = with_pastes(body, pastes).is_empty();
+        if empty && self.attachments.get(&key).is_none_or(Vec::is_empty) {
+            return None;
+        }
+        let items = self.attachments.remove(&key).unwrap_or_default();
+        let written = self.take_input(&key, items);
+        let place = match parent {
+            Some(root) => InputPlace::Thread { channel, root },
+            None => InputPlace::Channel(channel),
+        };
+        Some((key, place, written))
     }
 
     /// 見ているチャンネルの範囲が変わったら、見えていた一番上の投稿とずれを、合わせ直す投稿にします（足した・
@@ -4399,13 +4389,6 @@ impl TanacodeApp {
                 .pastes
                 .get(key)
                 .is_some_and(|pastes| !pastes.is_empty())
-    }
-
-    /// 送って欄が空になった場所の下書きを、すぐにデータベースから消します（送ったあとに落ちても、送った文が
-    /// 下書きとして戻って二重に送らないように）。
-    fn sent_draft(&mut self, key: &ComposerKey) {
-        self.drafts.forget(key);
-        self.save_drafts();
     }
 
     /// チャンネル（位置）か、その中のスレッドに下書きがあるか（左の列の行の印）。
@@ -5000,22 +4983,19 @@ impl TanacodeApp {
 
     /// 人として、中央のチャンネル（`thread` なら開いているスレッド）に、入力欄の文と添えた画像を投稿します。
     fn publish_input(&mut self, thread: bool) {
-        let Some((key, post)) = self.take_written(thread) else {
+        let Some((key, place, written)) = self.take_written(thread) else {
             return;
         };
         self.own_post = Some(key);
-        self.request(Command::Channels(ChannelsCommand::Publish(Box::new(post))));
+        self.request(Command::Channels(ChannelsCommand::Publish {
+            place,
+            written: Box::new(written),
+        }));
     }
 
     /// 人が `key` の場所にいま投稿したか（1 度だけ真）。
     fn take_own_post(&mut self, key: &ComposerKey) -> bool {
         self.own_post.take_if(|posted| posted == key).is_some()
-    }
-
-    /// 入力欄（`key`）の本文に、貼り付けのチップの中身を戻した文（送る・予約する文）。
-    fn with_pastes(&self, key: &ComposerKey, body: &str) -> String {
-        let pastes = self.pastes.get(key).map_or(&[][..], Vec::as_slice);
-        with_pastes(body, pastes)
     }
 
     /// 入力欄（`key`）に、貼り付けた長い文をチップとして足します。
@@ -5062,11 +5042,12 @@ impl TanacodeApp {
             self.notify_error(self.public.l.t("schedule_past"));
             return;
         }
-        let Some((_, post)) = self.take_written(thread) else {
+        let Some((_, place, written)) = self.take_written(thread) else {
             return;
         };
         self.request(Command::Channels(ChannelsCommand::SchedulePost {
-            post: Box::new(post),
+            place,
+            written: Box::new(written),
             at,
         }));
     }
@@ -5723,6 +5704,8 @@ impl TanacodeApp {
     /// `step` のうち、届いた物とスマホからの操作を反映し、スマホへ公開する所までを進めます。
     #[cfg(test)]
     pub(crate) fn handle_events(&mut self, now: f64) {
+        // 本番のフレームは、公開した後の状態から始まる。
+        self.update_public();
         self.finish_screen_jobs(now);
         let mut shown = self.shown_at(now);
         let files_changed = self.on_core(|core| {
@@ -12957,18 +12940,6 @@ impl TanacodeApp {
         for key in emptied {
             self.inserted_text.remove(&key);
         }
-    }
-
-    /// 入力欄（`key`）から送る文 `text` を、書いた人ごとに分けます。貼り付けのチップの中身は、人が貼り付けて
-    /// 送った文とし、`comments` に引用したコードは引用とします。
-    fn split_input(&self, key: &ComposerKey, text: &str, comments: &[ReviewComment]) -> UserText {
-        let Some(mut inserted) = self.inserted_in(key) else {
-            return UserText::Unknown;
-        };
-        let pastes = self.pastes.get(key).into_iter().flatten().cloned();
-        inserted.extend(pastes.map(TextPart::Pasted));
-        inserted.extend(comments.iter().map(ReviewComment::part));
-        UserText::split(text, &inserted)
     }
 
     /// 見えている入力欄に文を足し（書きかけは残して後ろに足す）、画像を添えて、入力欄にフォーカスを移します
@@ -23220,6 +23191,7 @@ impl TanacodeApp {
 
     /// エージェントの MCP の接続が終わった出来事だけを反映します。
     fn finish_mcp_connect(&mut self, index: usize, now: f64) {
+        self.update_public();
         let mut shown = self.shown_at(now);
         self.sync_waiting_prompt();
         self.on_core(|core| {
@@ -62069,6 +62041,7 @@ mod tests {
         ] {
             let mut app = empty_app(false, dir.path());
             app.agent_mut().busy = true;
+            app.update_public();
             app.send_prompt(&asked, 1.0);
             app.show_effects();
             assert_eq!(app.shown_view().input, asked.prompt());
@@ -62096,6 +62069,7 @@ mod tests {
         let mut app = empty_app(false, dir.path());
         let asked = walk_question();
         app.agent_mut().busy = true;
+        app.update_public();
         app.send_prompt(&asked, 1.0);
         app.show_effects();
         let key = app.agent().key.clone();
@@ -62216,7 +62190,7 @@ mod tests {
         assert_eq!(app.core.scheduled.post_parts(&post.id), expected);
         assert!(app.inserted_text.is_empty());
         app.cancel_scheduled_post(0, &post);
-        assert_eq!(app.split_input(&key, &app.channel_input, &[]), expected);
+        assert_eq!(app.written(&key).split(&app.channel_input, &[]), expected);
         // メンションで届く依頼も同じ。
         let agent = app.core.agents[0].name.clone();
         app.channel_input = format!("@{agent} {}", app.channel_input);

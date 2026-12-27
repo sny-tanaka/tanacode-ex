@@ -34,7 +34,7 @@ pub(crate) struct Written {
 impl Written {
     /// 送る文 `text` を、書いた人ごとに分けます。貼り付けのチップの中身は、人が貼り付けて送った文とし、`comments` に
     /// 引用したコードは引用とします。
-    fn split(&self, text: &str, comments: &[ReviewComment]) -> UserText {
+    pub(crate) fn split(&self, text: &str, comments: &[ReviewComment]) -> UserText {
         let Some(mut inserted) = self.inserted.clone() else {
             return UserText::Unknown;
         };

@@ -1,6 +1,5 @@
 //! チャンネルとスレッドへの依頼の反映。
 
-use crate::app::composer::ComposerKey;
 use crate::app::*;
 
 impl TanacodeApp {
@@ -10,11 +9,6 @@ impl TanacodeApp {
             ChannelsEffect::PostEdited(post) => {
                 self.editing_post.take_if(|editing| *editing == post);
             }
-            ChannelsEffect::InputTaken(place) => match place {
-                InputPlace::Channel(id) => self.sent_draft(&ComposerKey::Channel(id)),
-                InputPlace::Thread { root, .. } => self.sent_draft(&ComposerKey::Thread(root)),
-                InputPlace::Agent(_) => {}
-            },
             ChannelsEffect::ThreadNamed { root, saved } => self.thread_named(&root, saved),
             ChannelsEffect::StampAdded(name) => {
                 if let Some(draft) = &mut self.stamp_window

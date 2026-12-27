@@ -26,7 +26,7 @@ pub(super) struct StoredCopies {
 }
 
 impl StoredCopies {
-    /// 写しを消します。下書きに保存する欄では、保存できた後に呼びます。
+    /// 写しを消します。
     pub(super) fn remove(self) {
         if let Some(dir) = &self.dir {
             crate::post_image::remove(dir, &self.names);
@@ -311,12 +311,11 @@ impl TanacodeApp {
     }
 
     /// 入力欄（`key`）の文。
-    pub(super) fn composer_text(&mut self, key: &ComposerKey) -> Option<&mut String> {
+    pub(super) fn composer_text(&mut self, key: &ComposerKey) -> &mut String {
         match key {
-            // アーカイブ済みのエージェントに断られた文も戻せるよう、エージェントがあるかは見ない。
-            ComposerKey::Agent(key) => Some(&mut self.agent_views.of_mut(key).input),
-            ComposerKey::Channel(_) => Some(&mut self.channel_input),
-            ComposerKey::Thread(_) => Some(&mut self.thread_input),
+            ComposerKey::Agent(key) => &mut self.agent_views.of_mut(key).input,
+            ComposerKey::Channel(_) => &mut self.channel_input,
+            ComposerKey::Thread(_) => &mut self.thread_input,
         }
     }
 
@@ -432,10 +431,19 @@ impl TanacodeApp {
         image_names: &[String],
     ) {
         let (items, copies) = self.open_stored(names, image_names);
+        self.keep_copies(&key, copies);
         if !items.is_empty() {
             self.attachments.entry(key).or_default().extend(items);
         }
-        copies.remove();
+    }
+
+    /// 入力欄（`key`）に戻した画像の写しを、下書きに保存できるまで残します。1 対 1 の会話の欄は下書きに保存しないので、
+    /// すぐに消します。
+    pub(super) fn keep_copies(&mut self, key: &ComposerKey, copies: StoredCopies) {
+        match key {
+            ComposerKey::Agent(_) => copies.remove(),
+            ComposerKey::Channel(_) | ComposerKey::Thread(_) => self.returned_copies.push(copies),
+        }
     }
 
     /// 保存先にある添付を開き、ファイルは送る前の名前に戻します。開けなかった物は、名前を知らせます。画像の写しは残し、

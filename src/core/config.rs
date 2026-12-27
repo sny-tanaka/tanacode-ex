@@ -311,7 +311,7 @@ impl Core {
         self.wait_after = after;
         if !self.update_waits_for_any() {
             self.update_relaunch = after.relaunches();
-            self.effects.push(Effect::CloseWindow);
+            self.ask_close();
             return;
         }
         self.update_wait = Some(crate::update_wait::UpdateWait::new(now, after));

@@ -29,7 +29,7 @@ impl TanacodeApp {
     pub(super) fn queue_head(&self, index: usize) -> QueueHead {
         let agent = &self.core.agents[index];
         if self.core.update_holds() {
-            let after = self.hold_after();
+            let after = self.core.hold_after();
             return QueueHead {
                 icon: wait_icon(after),
                 title: self.core.l.t(after.texts().queue_title),

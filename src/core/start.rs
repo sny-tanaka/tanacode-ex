@@ -133,7 +133,6 @@ impl Core {
             (&connection, model),
             own_worktree,
             title_from,
-            shown,
         );
         let agent = &mut self.agents[index];
         let here = agent.chat_place();
@@ -262,7 +261,6 @@ impl Core {
         (connection, model): (&Connection, String),
         own_worktree: Option<crate::delegation::OwnWorktree>,
         title_from: &str,
-        shown: &Shown,
     ) -> (AgentEnv, String) {
         let kind = connection.kind;
         // Remote Control の名前（スマホ・claude.ai の一覧で見分ける）: エージェントの名前と、チャンネルか作業フォルダの名前。
@@ -301,7 +299,7 @@ impl Core {
         }
         agent.replies_as_post = !crate::provider::accepts_tools(kind, &model);
         let stamps = self
-            .agent_stamps(shown)
+            .agent_stamps()
             .into_iter()
             .map(|stamp| (stamp.name, stamp.meaning))
             .collect();
@@ -673,10 +671,10 @@ impl Core {
 
     /// エージェントに見せるスタンプ（ツールの説明と、名前を誤ったときの答え）。既読はアプリが付ける（`mark_posts_read`）
     /// ので入れない。
-    pub(crate) fn agent_stamps(&self, shown: &Shown) -> Vec<Stamp> {
+    pub(crate) fn agent_stamps(&self) -> Vec<Stamp> {
         stamp::all(&self.settings.stamps)
             .into_iter()
-            .filter(|stamp| !shown.removing_stamps.contains(&stamp.name))
+            .filter(|stamp| !self.stamp_removing(&stamp.name))
             .filter(|stamp| stamp.name != stamp::SEEN)
             .collect()
     }

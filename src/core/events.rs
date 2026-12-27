@@ -397,6 +397,10 @@ impl Core {
             if ended == Some(false) {
                 self.hold_typed_after_failure(index);
             }
+            // 終了の途中に読み直した出来事では、次の作業を始めない。
+            if self.quit.leaving {
+                return files_changed;
+            }
             // 作業中に届いたスマホ・claude.ai からの依頼を、報告・受け箱より先に引き取る（CLI はもうその
             // ターンを進めている）。報告と受け箱は、その依頼が終わったときに進める。
             if self.adopt_remote_request(index, shown) {

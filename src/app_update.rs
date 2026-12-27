@@ -296,6 +296,20 @@ impl Updater {
             .unwrap_or(Status::Failed)
     }
 
+    /// テストで、新しいバージョンを用意できた形を作ります（確かめるスレッドは起動しない）。
+    #[cfg(test)]
+    pub(crate) fn ready_for_test(version: &str) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Inner {
+                status: Status::Ready(version.to_owned()),
+                brew: None,
+            })),
+            wake: mpsc::channel().0,
+            upgrading: AtomicBool::new(false),
+            data_dir: None,
+        }
+    }
+
     /// 今すぐ確かめる。
     pub(crate) fn check_now(&self) {
         let _ = self.wake.send(());

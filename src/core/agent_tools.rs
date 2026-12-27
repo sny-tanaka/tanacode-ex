@@ -309,7 +309,7 @@ impl Core {
     ) -> Result<bool, String> {
         let Some(stamp) = stamp::find(&self.settings.stamps, name) else {
             let names: Vec<String> = self
-                .agent_stamps(shown)
+                .agent_stamps()
                 .into_iter()
                 .map(|stamp| stamp.name)
                 .collect();

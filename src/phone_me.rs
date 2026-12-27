@@ -86,7 +86,7 @@ impl TanacodeApp {
                     .stamps
                     .iter()
                     .any(|stamp| stamp.name == *name)
-                    && !self.stamp_pending_removal(name)
+                    && !self.core.stamp_removing(name)
                 {
                     self.remove_stamp(name);
                     done
@@ -115,7 +115,7 @@ impl TanacodeApp {
     fn add_stamp_from_phone(&mut self, name: &str, meaning: &str, data: &str) -> Value {
         // 名前は、画像を置く前に確かめる（使えない名前で、不要な画像を残さない）。消すのを待っているスタンプの名前は使える。
         let kept: Vec<Stamp> = (self.core.settings.stamps.iter())
-            .filter(|stamp| !self.stamp_pending_removal(&stamp.name))
+            .filter(|stamp| !self.core.stamp_removing(&stamp.name))
             .cloned()
             .collect();
         if let Err(reason) = stamp::check_new_name(&kept, name) {
@@ -155,7 +155,7 @@ impl TanacodeApp {
             })
             .collect();
         let stamps: Vec<Value> = (self.core.settings.stamps.iter())
-            .filter(|stamp| !self.stamp_pending_removal(&stamp.name))
+            .filter(|stamp| !self.core.stamp_removing(&stamp.name))
             .map(|stamp| json!({ "name": stamp.name, "meaning": stamp.meaning }))
             .collect();
         json!({

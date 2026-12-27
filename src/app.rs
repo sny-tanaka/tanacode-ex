@@ -11,14 +11,14 @@ use crate::core::usage::{
     USAGE_CLOCK_AFTER_SECS, usage_label, usage_level, usage_reset_text, usage_short_label,
 };
 use crate::core::{
-    Agent, ArchiveCause, ArchivedAgent, BODY_PREVIEW_CHARS, CardPost, CardReply, ChatItem,
-    ChatItems, Command, Core, Effect, Failure, Followers, KeptPosts, MasterSwapBlock, NewPost,
-    NoticeTarget, OpenConversations, PostChangeError, PostImages, QuitAnswer, RestoreRefusal,
-    SYNC_TICK, ScheduleChange, Screen, SecretCard, Shown, Stored, ToolRow, ToolState, TurnKind,
-    ViewedPlace, WantError, Widening, WorkflowView, aside_title, background_news_text,
-    body_preview, command_detail, entry, first_line, head_hidden, local_parts, master_note_text,
-    one_line, os_locales, permission_title_key, persona_tools, post_clock, settings_workspace,
-    short_tokens, work_end_words,
+    Agent, ArchiveCause, ArchivedAgent, BODY_PREVIEW_CHARS, CardPost, CardReply, ChatItem, Command,
+    Core, Effect, Failure, Followers, KeptPosts, MasterSwapBlock, NewPost, NoticeTarget,
+    OpenConversations, PostChangeError, PostImages, QuitAnswer, RestoreRefusal, SYNC_TICK,
+    ScheduleChange, Screen, SecretCard, Shown, Stored, ToolRow, ToolState, TurnKind, ViewedPlace,
+    WantError, Widening, WorkflowView, aside_title, background_news_text, body_preview,
+    command_detail, entry, first_line, head_hidden, local_parts, master_note_text, one_line,
+    os_locales, permission_title_key, persona_tools, post_clock, settings_workspace, short_tokens,
+    work_end_words,
 };
 use crate::core::{
     ArchiveKind, Archived, ChannelDraft, ExportDialog, InviteChoice, PersonaImport, StampDraft,
@@ -209,13 +209,14 @@ fn head_context<'a>(
 
 /// `index` の応答より前に、同じ依頼（いちばん近い人の依頼かメンションから）の中で、同じ見出しの応答があるか。
 /// あれば見出し（Claude Code · …）を出し直さない。
-fn reply_head_shown(items: &ChatItems, index: usize) -> bool {
-    let Some(ChatItem::Assistant { label, .. }) = items.get(index) else {
+fn reply_head_shown(items: &[Arc<ChatItem>], index: usize) -> bool {
+    let Some(ChatItem::Assistant { label, .. }) = items.get(index).map(|item| &**item) else {
         return false;
     };
-    items
-        .before(index)
+    items[..index]
+        .iter()
         .rev()
+        .map(|item| &**item)
         // 依頼の区切り: 人の依頼・メンション・圧縮の知らせ（圧縮の依頼は知らせの行で始まる）。
         .take_while(|item| {
             !matches!(
@@ -231,10 +232,10 @@ fn reply_head_shown(items: &ChatItems, index: usize) -> bool {
         .any(|item| matches!(item, ChatItem::Assistant { label: before, .. } if before == label))
 }
 
-fn latest_items(items: &ChatItems) -> usize {
+fn latest_items(items: &[Arc<ChatItem>]) -> usize {
     items
         .iter()
-        .filter(|item| !matches!(item, ChatItem::User(_)))
+        .filter(|item| !matches!(***item, ChatItem::User(_)))
         .count()
 }
 
@@ -293,6 +294,8 @@ enum ConversationClick {
     AttachedFile(String, FileClick),
     /// この位置の行を引用する。
     Quote(usize),
+    /// 行（位置）を右クリックした。
+    Menu(usize),
     /// 引用の箱（元の行の ID）。
     OpenQuoted(String),
     /// 届いた依頼の見出し（依頼した投稿のチャンネルの ID と投稿の ID）。そのスレッドを開く。
@@ -413,11 +416,11 @@ type PrResult = (PathBuf, crate::pr_link::Lookup);
 
 /// 作業中の段階と、書いている応答のトークンの見積もり（tanacode の Progress）。会話の末尾から決めます。
 /// ツールを動かしている間は段階を出しません（ツールの行が動いているので）。
-fn working_phase(items: &ChatItems, compacting: bool, l: &L10n) -> Vec<String> {
+fn working_phase(items: &[Arc<ChatItem>], compacting: bool, l: &L10n) -> Vec<String> {
     if compacting {
         return vec![l.t("working_compacting")];
     }
-    match items.last() {
+    match items.last().map(|item| &**item) {
         Some(ChatItem::Assistant { text, .. }) => {
             let tokens = compact::estimate_text(text);
             vec![
@@ -1332,7 +1335,7 @@ pub(crate) struct TanacodeApp {
     /// エージェントが `send_file` で渡した画像の絵（絶対パスごと。`conversation::SentImages`）。
     sent_file_textures: conversation::SentImages,
     /// `sent_file_textures` を読んだ会話（エージェントの位置）。ほかの会話を見たら捨てる。
-    sent_file_agent: Option<usize>,
+    sent_file_agent: Option<u64>,
     stamp_textures: avatar::Textures,
     /// スタンプを管理する窓（開いていれば、足しかけのスタンプ）。
     stamp_window: Option<StampDraft>,
@@ -2082,6 +2085,7 @@ impl TanacodeApp {
         &self.core.agents[self.current()]
     }
 
+    #[cfg(test)]
     fn agent_mut(&mut self) -> &mut Agent {
         let index = self.current();
         &mut self.core.agents[index]
@@ -4697,12 +4701,11 @@ impl TanacodeApp {
 
     /// 1 対 1 の会話の中で自分のこととみなす、前に使った名前。会話にはメンションの記録が無いので、エージェントが
     /// 使っている（使っていた）名前は、エージェントのこととして除きます。
-    fn past_names_in_conversation(&self) -> Vec<String> {
-        let mut names = self.core.settings.other_user_names();
+    fn past_names_in_conversation(public: &Public) -> Vec<String> {
+        let mut names = public.settings.other_user_names();
         names.retain(|name| {
-            !self.core.agents.iter().any(|agent| agent.name == *name)
-                && !self
-                    .core
+            !public.agents.iter().any(|agent| agent.name == *name)
+                && !public
                     .archived_agents
                     .values()
                     .any(|agent| agent.name == *name)
@@ -6068,7 +6071,7 @@ impl TanacodeApp {
         }
     }
 
-    /// 最適化圧縮のボタン。続きに要ることをメモに書かせ、会話を消してメモから再開します。
+    /// 最適化圧縮のボタン。続きに必要なことをメモに書かせ、会話を消してメモから再開します。
     fn compact_now(&mut self) {
         if let Some(agent) = self.current_agent().map(str::to_owned) {
             self.request(Command::Talk(TalkCommand::Compact(agent)));
@@ -6291,40 +6294,6 @@ impl TanacodeApp {
             );
             self.update_mark(ui);
         });
-    }
-
-    /// 前に動かしたワークフローの進み具合を、呼び出しの結果の run_id で DB から読みます（1 つの呼び出しにつき 1 度だけ）。
-    fn load_workflow_views(&mut self) {
-        let store = self.core.workflows.clone();
-        let agent = self.agent_mut();
-        let mut wanted = Vec::new();
-        for item in agent.items.iter() {
-            let ChatItem::Tools(rows) = item else {
-                continue;
-            };
-            for row in rows {
-                if row.name == crate::workflow::RUN_TOOL
-                    && row.state != ToolState::Running
-                    && !agent.workflows_loaded.contains(&row.id)
-                {
-                    wanted.push((row.id.clone(), workflow_run_id(&row.output)));
-                }
-            }
-        }
-        for (tool_id, run_id) in wanted {
-            agent.workflows_loaded.insert(tool_id.clone());
-            let Some(run) = run_id.and_then(|id| store.run(&agent.key, &id).ok().flatten()) else {
-                continue;
-            };
-            agent.workflows.insert(
-                tool_id,
-                Arc::new(WorkflowView {
-                    name: run.name,
-                    status: run.status,
-                    progress: run.progress,
-                }),
-            );
-        }
     }
 
     /// バージョンの横の、更新の様子。Homebrew で入れていなければ何も出さない。
@@ -7997,38 +7966,40 @@ impl TanacodeApp {
                 self.agent_tray(ui, column);
                 self.composer(ui, now);
             });
-        self.load_workflow_views();
         egui::CentralPanel::default()
             .frame(Frame::new().fill(theme::BG_PANEL))
             .show(ui, |ui| {
-                let index = self.current();
+                let public = self.snapshot();
+                let shown = self.current_agent().and_then(|key| {
+                    // 開いた直後で、まだ公開していなければ、次のフレームから出す。
+                    Some((public.agent(key)?, public.conversation(key)?))
+                });
+                let Some((agent, talk)) = shown else {
+                    return;
+                };
+                let id = agent.talk.id;
                 // 見る会話が変わったら、前の会話で読んだ届いた画像を捨てる（覚えたまま増やさない）。
-                if self.sent_file_agent != Some(index) {
+                if self.sent_file_agent != Some(id) {
                     self.sent_file_textures.borrow_mut().clear();
-                    self.sent_file_agent = Some(index);
+                    self.sent_file_agent = Some(id);
                 }
-                let translations = &self.core.translations;
-                let sent_textures = &self.sent_file_textures;
-                let row_heights = &self.row_heights;
-                let (dir, seen) = (
-                    self.core.post_images_dir.as_deref(),
-                    &self.core.attached_shown,
-                );
+                let (dir, seen) = (public.post_images_dir.as_deref(), &public.attached_shown);
                 let attached = |name: &str| shown_in(dir, seen, name);
-                let members = self.conversation_mentions(index);
+                let members = self.conversation_mentions(self.current());
                 let mention = |at: u64, name: &str, rest: &str| {
                     members
                         .iter()
                         .find(|member| member.is(name, rest, at))
                         .map(|member| member.link.clone())
                 };
-                let me = self.core.user_name().to_owned();
-                let past_me = self.past_names_in_conversation();
-                let people = self.core.people(index);
+                let past_me = Self::past_names_in_conversation(&public);
+                let Some(people) = public.people(&agent.key) else {
+                    return;
+                };
                 let faces = [&people.user, &people.agent]
-                    .map(|(member, _)| (member.clone(), self.core.avatar_of(member)));
+                    .map(|(member, _)| (member.clone(), public.avatar_of(member)));
                 let (textures, avatars_dir) =
-                    (&self.avatar_textures, self.core.avatars_dir.as_deref());
+                    (&self.avatar_textures, public.avatars_dir.as_deref());
                 let avatar = |ui: &Ui, rect: Rect, member: &Member| {
                     if let Some((_, (face, fallback))) =
                         faces.iter().find(|(known, _)| known == member)
@@ -8042,21 +8013,28 @@ impl TanacodeApp {
                     avatar: &avatar,
                     picked: &self.picked,
                 };
-                let key = self.core.agents[index].key.clone();
-                match self.core.agents[index].conversation(
-                    self.agent_views.of_mut(&key),
+                let clicked = conversation_rows(
+                    (agent, talk),
+                    self.agent_views.of_mut(&agent.key),
                     (&mut *ui, now),
                     &l,
-                    (translations, sent_textures, row_heights, &attached, look),
+                    (
+                        &public.translations,
+                        &self.sent_file_textures,
+                        &self.row_heights,
+                        &attached,
+                        look,
+                    ),
                     markdown::Me {
-                        name: &me,
+                        name: &public.settings.user_name,
                         past: &past_me,
                     },
                     ConversationLinks {
                         mention: &mention,
-                        opens: &|channel| self.core.channels.iter().any(|c| c.id == channel),
+                        opens: &|channel| public.channel(channel).is_some(),
                     },
-                ) {
+                );
+                match clicked {
                     Some(ConversationClick::Body(markdown::Click::Mention(key))) => {
                         self.open_mentioned(&key);
                     }
@@ -8076,9 +8054,10 @@ impl TanacodeApp {
                     Some(ConversationClick::SentFile(path)) if self.openable_or_warn(&path) => {
                         self.open_file_link(&path, None);
                     }
-                    Some(ConversationClick::Quote(at)) => self.quote_entry(ui, index, at),
-                    Some(ConversationClick::OpenQuoted(id)) => {
-                        self.open_quoted_entry(ui, index, id);
+                    Some(ConversationClick::Quote(at)) => self.quote_item(ui, id, talk, at),
+                    Some(ConversationClick::Menu(at)) => self.open_row_menu(talk, at),
+                    Some(ConversationClick::OpenQuoted(quoted)) => {
+                        self.open_quoted_item(ui, &agent.key, agent.talk.latest, quoted);
                     }
                     Some(ConversationClick::OpenPost((channel, post))) => {
                         self.open_requested_post(&channel, &post);
@@ -19791,524 +19770,461 @@ fn waiting_key(agent: &AgentHead) -> Option<&'static str> {
     }
 }
 
-impl Agent {
-    /// 会話の中の待機の行の文。確認・質問・ログイン・キーを待つ間は、入力欄の上のカードの見出しが「確認待ち」を出すので
-    /// 出しません。出すのは、この画面にカードが無いブラウザの操作待ちだけです。
-    fn waiting_label(&self, l: &L10n) -> Option<String> {
-        self.waiting_key()
-            .filter(|_| !self.waits_for_reply())
-            .map(|key| l.t(key))
-    }
+// ---- 部品 ----
 
-    /// 人を待っているときの文言のキー（ステータスバーと会話の中）。言葉は左の一覧と同じ「確認待ち」「ブラウザの操作待ち」に
-    /// そろえ、ログインとキーの入力だけを待つときはそれと分かる言葉にします。待っていなければ `None`。
-    fn waiting_key(&self) -> Option<&'static str> {
-        // 人を待つかだけを見るので、オンラインかどうかは見ない。
-        match self.activity(0, false) {
-            list::Activity::Waiting if self.waits_only_for_login() => Some("waiting_login"),
-            list::Activity::Waiting if self.waits_only_for_secret() => Some("waiting_secret"),
-            list::Activity::Waiting => Some("agent_waiting"),
-            list::Activity::Browser => Some("agent_browser_waiting"),
-            // 止めている間は、下の帯と会話のそれぞれが「止めています」を出す（人を待つ物ではない）。
-            list::Activity::Stopping
-            | list::Activity::Working
-            | list::Activity::Background(_)
-            | list::Activity::Idle
-            | list::Activity::Offline
-            | list::Activity::Connecting => None,
-        }
-    }
-
-    /// 一覧の印と同じ様子（`list::Activity::of`）。裏のコマンドの数は画面（`Background`）が数えて渡します。
-    /// `live` は、CLI を立ち上げたままにできる接続か（そうなら、閉じているときにオフラインと出す）。
-    fn activity(&self, background: usize, live: bool) -> list::Activity {
-        list::Activity::of(list::Signals {
-            stopping: self.stopping(),
-            reply: self.waits_for_reply(),
-            browser: self.browser_ask.is_some(),
-            working: self.busy,
-            background,
-            offline: live && !self.live.is_open(),
-            connecting: live
-                && self.live.transition() == Some(crate::provider::Transition::Warming),
-        })
-    }
-
-    /// 会話を描きます。
-    /// 会話を出します。本文の中のファイルのパスが押されたら、その絶対パスと行を返します。
-    fn conversation(
-        &mut self,
-        view: &mut AgentView,
-        (ui, now): (&mut Ui, f64),
-        l: &L10n,
-        (translations, sent_textures, row_heights, attached, quoting): (
-            &crate::shared::Shared<crate::translate::Translations>,
-            &conversation::SentImages,
-            &virtual_rows::Registry,
-            attach::Look<'_>,
-            entry_quote::Look<'_>,
-        ),
-        // 返事の中の、自分へのメンションに色を付けるための名前。
-        me: markdown::Me<'_>,
-        ConversationLinks { mention, opens }: ConversationLinks<'_>,
-    ) -> Option<ConversationClick> {
-        self.stamp_items();
-        // シェルのコードブロックの「実行」（アーカイブしたエージェントには付けません）。
-        let run = (!self.archived).then(|| l.t("markdown_run"));
-        // 確かめた結果は 3 秒ごとに忘れる（エージェントがあとで書いたファイルもリンクにする）。
-        match &mut view.file_links {
-            Some((resolver, at)) if resolver.same(&self.workspace, &self.added_folders) => {
-                if now - *at > 3.0 {
-                    resolver.forget();
-                    *at = now;
-                }
-            }
-            links => {
-                *links = Some((
-                    crate::file_links::Resolver::new(
-                        self.workspace.clone(),
-                        self.added_folders.clone(),
-                        home_dir(),
-                    ),
-                    now,
-                ));
+/// 会話を出します。本文の中のファイルのパスが押されたら、その絶対パスと行を返します。
+fn conversation_rows(
+    (agent, talk): (
+        &crate::core::public::AgentHead,
+        &crate::core::public::Conversation,
+    ),
+    view: &mut AgentView,
+    (ui, now): (&mut Ui, f64),
+    l: &L10n,
+    (translations, sent_textures, row_heights, attached, quoting): (
+        &crate::shared::Shared<crate::translate::Translations>,
+        &conversation::SentImages,
+        &virtual_rows::Registry,
+        attach::Look<'_>,
+        entry_quote::Look<'_>,
+    ),
+    // 返事の中の、自分へのメンションに色を付けるための名前。
+    me: markdown::Me<'_>,
+    ConversationLinks { mention, opens }: ConversationLinks<'_>,
+) -> Option<ConversationClick> {
+    // シェルのコードブロックの「実行」（アーカイブしたエージェントには付けません）。
+    let run = (!agent.archived).then(|| l.t("markdown_run"));
+    // 確かめた結果は 3 秒ごとに忘れる（エージェントがあとで書いたファイルもリンクにする）。
+    match &mut view.file_links {
+        Some((resolver, at)) if resolver.same(&agent.workspace, &agent.added_folders) => {
+            if now - *at > 3.0 {
+                resolver.forget();
+                *at = now;
             }
         }
-        let mut clicked = None;
-        let waiting_label = self.waiting_label(l);
-        let stopping = self.stopping();
-        // アーカイブしたエージェントには返せないので、引用の入口を出さない。
-        let can_quote = !self.archived;
-        // 右クリックのメニューの行。開いている間に会話から無くなったら閉じる。
-        let menu_at = view
-            .menu_item
-            .as_ref()
-            .and_then(|(id, _)| entry_quote::place(&self.item_marks, id));
-        // 引用の箱から送る先。会話に無くなっていれば送らず、人がそのあとに頼みを送っていれば、一番下を優先する。
-        let to_latest = view.seen_latest != self.latest;
-        if to_latest {
-            view.scroll_to_item = None;
+        links => {
+            *links = Some((
+                crate::file_links::Resolver::new(
+                    agent.workspace.clone(),
+                    agent.added_folders.clone(),
+                    home_dir(),
+                ),
+                now,
+            ));
         }
-        let target = view
-            .scroll_to_item
-            .as_ref()
-            .and_then(|id| entry_quote::place(&self.item_marks, id));
-        if target.is_none() {
-            view.scroll_to_item = None;
-        }
-        let flash = view
-            .flash_item
-            .and_then(|(at, since)| Some((at, entry_quote::flash_strength(since, now)?)));
-        if flash.is_some() {
-            ui.ctx().request_repaint();
-        }
-        let mut landed = false;
-        let mut menu_asked = None;
-        let Self {
-            id,
-            items,
-            item_times,
-            item_marks,
-            workflows,
-            busy,
-            pending_elicitation,
-            current_label,
-            run_started,
-            compacting,
-            news,
-            latest: latest_number,
-            name,
-            ..
-        } = self;
-        let AgentView {
-            open_groups,
-            open_tools,
-            file_links,
-            reading_spot: reading,
-            seen_news,
-            ..
-        } = view;
-        let news = *news != *seen_news;
-        let files = file_links
-            .as_ref()
-            .map(|(resolver, _)| resolver as &dyn crate::file_links::Files);
-        let copy = l.t("code_copy");
-        let options = markdown::Options {
-            files,
-            run: run.as_deref(),
-            copy: Some(&copy),
-            me: Some(me),
-            // 行ごとに、書いた時刻を添えて渡す。
-            mention: None,
-            // 会話では mermaid を図にしない（tanacode と同じ）。
-            diagram: None,
-            // 書いている途中の応答だけ、項目ごとに真にする。
-            streaming: false,
-            on_surface: false,
-        };
-        let mut latest = JumpToLatest::new(ui, ("conversation", *id));
-        if to_latest {
-            view.seen_latest = *latest_number;
-            latest.follow(ui);
-        } else if target.is_some() {
-            latest.park(ui);
-        }
-        // 人がホイールで動かした・ほかの所へ移るときは、合わせ直さない。
-        let scrolled = ui.rect_contains_pointer(ui.max_rect())
-            && ui.input(|input| input.smooth_scroll_delta.y != 0.0);
-        if scrolled || target.is_some() || latest.jumping() {
-            reading.pinned = None;
-        }
-        let may_pin = !scrolled && target.is_none() && !latest.jumping();
-        // egui は頭をそろえて送るとき、送る先を `ScrollArea` の行の間だけ下げる（合わせ直しで足し戻す）。
-        let scroll_spacing = ui.spacing().item_spacing.y;
-        let mut top_item: Option<TopItem> = None;
-        let mut pinned = None;
-        let mut rows_settled = true;
-        let quote_rows = entry_quote::Rows {
-            items: items.rows(),
-            marks: item_marks,
-            times: item_times.as_slice(),
-        };
-        let output = latest
-            .placed(egui::ScrollArea::vertical())
-            .id_salt(("conversation", *id))
-            .auto_shrink(false)
-            .stick_to_bottom(latest.sticks())
-            .show(ui, |ui| {
-                Frame::new()
-                    .inner_margin(Margin::same(tokens::SP_16 as i8))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        // 部品の間は `SP_12`（AgentTurn）。
-                        ui.spacing_mut().item_spacing = Vec2::new(tokens::SP_8, tokens::SP_12);
-                        // 見えている所の項目だけを描く（`virtual_rows`）。動いている項目（実行中のツール・書いている
-                        // 途中の考え）は、高さが変わり続けるので、見えていなくても描く。
-                        let mut rows = VirtualRows::begin(
-                            ui,
-                            row_heights,
-                            virtual_rows::List::Conversation(*id),
+    }
+    let mut clicked = None;
+    let waiting_label = waiting_label(agent, l);
+    let stopping = agent.stopping;
+    // アーカイブしたエージェントには返せないので、引用の入口を出さない。
+    let can_quote = !agent.archived;
+    // 右クリックのメニューの行。開いている間に会話から無くなったら閉じる。
+    let menu_at = view
+        .menu_item
+        .as_ref()
+        .and_then(|(id, _)| entry_quote::place(&talk.marks, id));
+    // 引用の箱から送る先。会話に無くなっていれば送らず、人がそのあとに頼みを送っていれば、一番下を優先する。
+    let to_latest = view.seen_latest != agent.talk.latest;
+    if to_latest {
+        view.scroll_to_item = None;
+    }
+    let target = view
+        .scroll_to_item
+        .as_ref()
+        .and_then(|id| entry_quote::place(&talk.marks, id));
+    if target.is_none() {
+        view.scroll_to_item = None;
+    }
+    let flash = view
+        .flash_item
+        .and_then(|(at, since)| Some((at, entry_quote::flash_strength(since, now)?)));
+    if flash.is_some() {
+        ui.ctx().request_repaint();
+    }
+    let mut landed = false;
+    let mut menu_asked = None;
+    let (id, busy) = (agent.talk.id, agent.busy);
+    let (items, workflows) = (&*talk.rows, &*talk.workflows);
+    let AgentView {
+        open_groups,
+        open_tools,
+        file_links,
+        reading_spot: reading,
+        seen_news,
+        ..
+    } = view;
+    let news = agent.talk.news != *seen_news;
+    let files = file_links
+        .as_ref()
+        .map(|(resolver, _)| resolver as &dyn crate::file_links::Files);
+    let copy = l.t("code_copy");
+    let options = markdown::Options {
+        files,
+        run: run.as_deref(),
+        copy: Some(&copy),
+        me: Some(me),
+        // 行ごとに、書いた時刻を添えて渡す。
+        mention: None,
+        // 会話では mermaid を図にしない（tanacode と同じ）。
+        diagram: None,
+        // 書いている途中の応答だけ、項目ごとに真にする。
+        streaming: false,
+        on_surface: false,
+    };
+    let mut latest = JumpToLatest::new(ui, ("conversation", id));
+    if to_latest {
+        view.seen_latest = agent.talk.latest;
+        latest.follow(ui);
+    } else if target.is_some() {
+        latest.park(ui);
+    }
+    // 人がホイールで動かした・ほかの所へ移るときは、合わせ直さない。
+    let scrolled = ui.rect_contains_pointer(ui.max_rect())
+        && ui.input(|input| input.smooth_scroll_delta.y != 0.0);
+    if scrolled || target.is_some() || latest.jumping() {
+        reading.pinned = None;
+    }
+    let may_pin = !scrolled && target.is_none() && !latest.jumping();
+    // egui は頭をそろえて送るとき、送る先を `ScrollArea` の行の間だけ下げる（合わせ直しで足し戻す）。
+    let scroll_spacing = ui.spacing().item_spacing.y;
+    let mut top_item: Option<TopItem> = None;
+    let mut pinned = None;
+    let mut rows_settled = true;
+    let quote_rows = talk.quote_rows();
+    let output = latest
+        .placed(egui::ScrollArea::vertical())
+        .id_salt(("conversation", id))
+        .auto_shrink(false)
+        .stick_to_bottom(latest.sticks())
+        .show(ui, |ui| {
+            Frame::new()
+                .inner_margin(Margin::same(tokens::SP_16 as i8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    // 部品の間は `SP_12`（AgentTurn）。
+                    ui.spacing_mut().item_spacing = Vec2::new(tokens::SP_8, tokens::SP_12);
+                    // 見えている所の項目だけを描く（`virtual_rows`）。動いている項目（実行中のツール・書いている
+                    // 途中の考え）は、高さが変わり続けるので、見えていなくても描く。
+                    let mut rows =
+                        VirtualRows::begin(ui, row_heights, virtual_rows::List::Conversation(id));
+                    if may_pin && rows.restarted() && reading.pinned.is_none() {
+                        reading.pinned = reading.top;
+                    }
+                    pinned = reading.pinned;
+                    if pinned.is_some() {
+                        latest.release(ui);
+                    }
+                    let clip = ui.clip_rect();
+                    for (index, item) in items.iter().enumerate() {
+                        let live = busy && index + 1 == items.len();
+                        let quote = talk
+                            .marks
+                            .get(&index)
+                            .and_then(|mark| mark.quote.as_deref());
+                        let (key, moving) = chat_item_key(
+                            index,
+                            (item, quote.is_some()),
+                            live,
+                            (open_groups, open_tools),
+                            translations,
                         );
-                        if may_pin && rows.restarted() && reading.pinned.is_none() {
-                            reading.pinned = reading.top;
-                        }
-                        pinned = reading.pinned;
-                        if pinned.is_some() {
-                            latest.release(ui);
-                        }
-                        let clip = ui.clip_rect();
-                        for (index, item) in items.iter().enumerate() {
-                            let live = *busy && index + 1 == items.len();
-                            let quote = item_marks
-                                .get(&index)
-                                .and_then(|mark| mark.quote.as_deref());
-                            let (key, moving) = chat_item_key(
-                                index,
-                                (item, quote.is_some()),
-                                live,
-                                (open_groups, open_tools),
-                                translations,
-                            );
-                            let pin = pinned.filter(|pin| pin.index == index);
-                            let force = moving || target == Some(index) || pin.is_some();
-                            let at = item_times.get(index).copied().unwrap_or_default();
-                            let mention = |name: &str, rest: &str| mention(at, name, rest);
-                            let options = markdown::Options {
-                                mention: Some(&mention),
-                                ..options
-                            };
-                            let top = ui.cursor().min;
-                            // 会話の行には、いつも持つ ID が無い（引用したときに初めて振る）ので、位置を行の ID にする。
-                            // 行は後ろに足すので、送っても位置は変わらない。
-                            let drawn = rows.row(ui, (index, key), force, |ui| match item {
-                                // ファイルだけの依頼は、すぐ下のカードで分かるので、空の吹き出しを出さない。
-                                ChatItem::User(text) if text.is_empty() && quote.is_none() => {}
-                                ChatItem::User(text) => {
-                                    let mut opened = false;
-                                    let click =
-                                        conversation::user_turn(ui, text, options.mention, |ui| {
-                                            let Some(quote) = quote else {
-                                                return;
-                                            };
-                                            let view = quote_rows.quote_view(
-                                                l,
-                                                quoting.people,
-                                                (quote, item_marks[&index].part),
-                                                store::now_secs(),
-                                            );
-                                            opened = quote::quote_box(ui, l, &view, quoting.avatar);
-                                        });
-                                    if let Some(click) = click {
-                                        clicked = Some(ConversationClick::Body(click));
-                                    }
-                                    if let Some(quote) = quote.filter(|_| opened) {
-                                        clicked =
-                                            Some(ConversationClick::OpenQuoted(quote.to_owned()));
-                                    }
+                        let pin = pinned.filter(|pin| pin.index == index);
+                        let force = moving || target == Some(index) || pin.is_some();
+                        let at = talk.times.get(index).copied().unwrap_or_default();
+                        let mention = |name: &str, rest: &str| mention(at, name, rest);
+                        let options = markdown::Options {
+                            mention: Some(&mention),
+                            ..options
+                        };
+                        let top = ui.cursor().min;
+                        // 会話の行には、いつも持つ ID が無い（引用したときに初めて振る）ので、位置を行の ID にする。
+                        // 行は後ろに足すので、送っても位置は変わらない。
+                        let drawn = rows.row(ui, (index, key), force, |ui| match &**item {
+                            // ファイルだけの依頼は、すぐ下のカードで分かるので、空の吹き出しを出さない。
+                            ChatItem::User(text) if text.is_empty() && quote.is_none() => {}
+                            ChatItem::User(text) => {
+                                let mut opened = false;
+                                let click =
+                                    conversation::user_turn(ui, text, options.mention, |ui| {
+                                        let Some(quote) = quote else {
+                                            return;
+                                        };
+                                        let view = quote_rows.quote_view(
+                                            l,
+                                            quoting.people,
+                                            (quote, talk.marks[&index].part),
+                                            store::now_secs(),
+                                        );
+                                        opened = quote::quote_box(ui, l, &view, quoting.avatar);
+                                    });
+                                if let Some(click) = click {
+                                    clicked = Some(ConversationClick::Body(click));
                                 }
-                                ChatItem::Assistant { label, text } => {
-                                    ui.vertical(|ui| {
-                                        // 右に、引用のボタンの場所をいつも空けておく（出入りで折り返しが変わらない）。
-                                        ui.set_max_width(entry_quote::text_width(ui));
-                                        ui.spacing_mut().item_spacing.y = tokens::SP_4;
-                                        // 日本語でない応答には、翻訳の操作を出す（書いている途中の応答は、書き終わってから訳す）。
-                                        let offers = !(*busy && index + 1 == items.len())
-                                            && translations.lock().offers(text);
-                                        // 見出しは同じ依頼の中で 1 回だけ（訳す操作が要るときは、その応答にも出す）。
-                                        let click = if !offers && reply_head_shown(items, index) {
-                                            None
-                                        } else {
-                                            let mark = conversation::TranslateMark::of(
-                                                &translations.lock(),
-                                                text,
-                                            );
-                                            conversation::reply_head(
-                                                ui,
-                                                l,
-                                                label,
-                                                offers.then_some(&mark),
-                                            )
-                                        };
-                                        if let Some(click) = click {
-                                            conversation::apply_translate_click(
-                                                &mut translations.lock(),
-                                                text,
-                                                click,
-                                            );
-                                        }
-                                        // 書いている途中の応答は、届くたびに本文が変わるので、解析結果を覚えない。
-                                        let options = markdown::Options {
-                                            streaming: live,
-                                            ..options
-                                        };
-                                        if let Some(click) = conversation::translatable_body(
+                                if let Some(quote) = quote.filter(|_| opened) {
+                                    clicked = Some(ConversationClick::OpenQuoted(quote.to_owned()));
+                                }
+                            }
+                            ChatItem::Assistant { label, text } => {
+                                ui.vertical(|ui| {
+                                    // 右に、引用のボタンの場所をいつも空けておく（出入りで折り返しが変わらない）。
+                                    ui.set_max_width(entry_quote::text_width(ui));
+                                    ui.spacing_mut().item_spacing.y = tokens::SP_4;
+                                    // 日本語でない応答には、翻訳の操作を出す（書いている途中の応答は、書き終わってから訳す）。
+                                    let offers = !(busy && index + 1 == items.len())
+                                        && translations.lock().offers(text);
+                                    // 見出しは同じ依頼の中で 1 回だけ（訳す操作が必要なら、その応答にも出す）。
+                                    let click = if !offers && reply_head_shown(items, index) {
+                                        None
+                                    } else {
+                                        let mark = conversation::TranslateMark::of(
+                                            &translations.lock(),
+                                            text,
+                                        );
+                                        conversation::reply_head(
                                             ui,
                                             l,
+                                            label,
+                                            offers.then_some(&mark),
+                                        )
+                                    };
+                                    if let Some(click) = click {
+                                        conversation::apply_translate_click(
+                                            &mut translations.lock(),
                                             text,
-                                            tokens::TextRole::Chat.size(),
-                                            &options,
-                                            (translations, offers),
-                                        ) {
-                                            clicked = Some(ConversationClick::Body(click));
-                                        }
-                                    });
-                                }
-                                ChatItem::Tools(rows) => {
-                                    conversation::tool_group(
+                                            click,
+                                        );
+                                    }
+                                    // 書いている途中の応答は、届くたびに本文が変わるので、解析結果を覚えない。
+                                    let options = markdown::Options {
+                                        streaming: live,
+                                        ..options
+                                    };
+                                    if let Some(click) = conversation::translatable_body(
                                         ui,
                                         l,
-                                        (*id, index),
-                                        rows,
-                                        (open_groups, open_tools),
-                                        workflows,
-                                        now,
-                                    );
-                                }
-                                ChatItem::Mention { header, text, post } => {
-                                    // 元の投稿を開けるときだけ、見出しを押せるようにする。
-                                    let place = post.as_ref().filter(|(channel, _)| opens(channel));
-                                    match conversation::mention_card(
-                                        ui,
-                                        l,
-                                        header,
                                         text,
-                                        options.mention,
-                                        place.is_some(),
+                                        tokens::TextRole::Chat.size(),
+                                        &options,
+                                        (translations, offers),
                                     ) {
-                                        Some(conversation::MentionClick::Body(click)) => {
-                                            clicked = Some(ConversationClick::Body(click));
-                                        }
-                                        Some(conversation::MentionClick::Place) => {
-                                            clicked =
-                                                place.cloned().map(ConversationClick::OpenPost);
-                                        }
-                                        None => {}
+                                        clicked = Some(ConversationClick::Body(click));
                                     }
-                                }
-                                ChatItem::SentFiles(sent) => {
-                                    if let Some(path) = conversation::sent_files_card(
-                                        ui,
-                                        l,
-                                        name,
-                                        sent,
-                                        sent_textures,
-                                    ) {
-                                        clicked = Some(ConversationClick::SentFile(path));
-                                    }
-                                }
-                                ChatItem::AttachedFiles(names) => {
-                                    ui.spacing_mut().item_spacing.y = tokens::SP_8;
-                                    for name in names {
-                                        let item = Attached::Stored(name.clone());
-                                        if let Some(click) =
-                                            attach::file_card(ui, l, &item, &attached(name))
-                                        {
-                                            clicked = Some(ConversationClick::AttachedFile(
-                                                name.clone(),
-                                                click,
-                                            ));
-                                        }
-                                    }
-                                }
-                                ChatItem::Notice { text, kind } => {
-                                    let (icon, color, danger) = conversation::notice_mark(*kind);
-                                    conversation::event_row(
-                                        ui,
-                                        &conversation::EventRow {
-                                            mark: conversation::EventMark::Icon(icon, color),
-                                            parts: vec![(text.clone(), false)],
-                                            danger,
-                                            time: None,
-                                            indent: false,
-                                            fold: None,
-                                        },
-                                    );
-                                }
-                                ChatItem::Thinking(text) => {
-                                    let open = open_groups.contains(&index);
-                                    let live = *busy && index + 1 == items.len();
-                                    if conversation::thinking_row(ui, l, text, open, live)
-                                        && !open_groups.remove(&index)
-                                    {
-                                        open_groups.insert(index);
-                                    }
-                                }
-                                ChatItem::Aside(aside) => {
-                                    let open = open_groups.contains(&index);
-                                    if conversation::aside_row(ui, l, aside, open)
-                                        && !open_groups.remove(&index)
-                                    {
-                                        open_groups.insert(index);
-                                    }
-                                }
-                            });
-                            let quotable = can_quote && entry_quote::quotable(item).is_some();
-                            if drawn.is_none() {
-                                // 描いた行（`row_actions`）と同じだけ番号を進める。
-                                ui.skip_ahead_auto_ids(usize::from(quotable));
-                                continue;
-                            }
-                            // 描いた行の場所（次の行との間は除く）。
-                            let bottom = ui.cursor().min.y - ui.spacing().item_spacing.y;
-                            let rect =
-                                Rect::from_min_max(top, Pos2::new(ui.max_rect().right(), bottom));
-                            if top_item.is_none()
-                                && rect.bottom() > clip.top()
-                                && rect.top() < clip.bottom()
-                            {
-                                top_item = Some(TopItem {
-                                    index,
-                                    offset: clip.top() - rect.top(),
                                 });
                             }
-                            if let Some(pin) = pin {
-                                // 幅が広がって行が低くなっても、その行が見えている所に残す。
-                                let offset = pin.offset.min(rect.height());
-                                ui.scroll_to_rect_animation(
-                                    Rect::from_min_size(
-                                        rect.min + Vec2::new(0.0, offset + scroll_spacing),
-                                        Vec2::new(rect.width(), clip.height()),
-                                    ),
-                                    Some(Align::TOP),
-                                    egui::style::ScrollAnimation::none(),
+                            ChatItem::Tools(rows) => {
+                                conversation::tool_group(
+                                    ui,
+                                    l,
+                                    (id, index),
+                                    rows,
+                                    (open_groups, open_tools),
+                                    workflows,
+                                    now,
                                 );
                             }
-                            picked::watch(ui, rect, || quote_rows.owner(*id, index));
-                            if let Some((_, strength)) = flash.filter(|(at, _)| *at == index) {
-                                ui.painter().rect_filled(
-                                    rect.expand(tokens::SP_4),
-                                    tokens::radius(tokens::R_MD),
-                                    tokens::IDE_A16.gamma_multiply(strength),
-                                );
-                            }
-                            if target == Some(index) {
-                                // 動きを付けずにすぐ動かす（動いている途中に返事が届いて、下への追従に戻らない）。
-                                ui.scroll_to_rect_animation(
-                                    rect,
-                                    Some(Align::Center),
-                                    egui::style::ScrollAnimation::none(),
-                                );
-                                landed = true;
-                            }
-                            if quotable {
-                                // 人の発言は面の内側、返事は 1 行目の頭にそろえる。
-                                let inset = match item {
-                                    ChatItem::User(_) => tokens::SP_8,
-                                    _ => 0.0,
-                                };
-                                let shown = menu_at == Some(index);
-                                let picked =
-                                    || quote_rows.picked(*id, index, quoting.picked).is_some();
-                                match entry_quote::row_actions(ui, l, (rect, inset), shown, picked)
-                                {
-                                    Some(entry_quote::RowAction::Quote) => {
-                                        clicked = Some(ConversationClick::Quote(index));
+                            ChatItem::Mention { header, text, post } => {
+                                // 元の投稿を開けるときだけ、見出しを押せるようにする。
+                                let place = post.as_ref().filter(|(channel, _)| opens(channel));
+                                match conversation::mention_card(
+                                    ui,
+                                    l,
+                                    header,
+                                    text,
+                                    options.mention,
+                                    place.is_some(),
+                                ) {
+                                    Some(conversation::MentionClick::Body(click)) => {
+                                        clicked = Some(ConversationClick::Body(click));
                                     }
-                                    Some(entry_quote::RowAction::Menu) => menu_asked = Some(index),
+                                    Some(conversation::MentionClick::Place) => {
+                                        clicked = place.cloned().map(ConversationClick::OpenPost);
+                                    }
                                     None => {}
                                 }
                             }
-                        }
-                        // 送る先の上の行の高さを測り終えるまでは、次のフレームでも送り直す。
-                        rows_settled = rows.settled();
-                        landed &= rows_settled;
-                        rows.end(ui);
-                        // 人が止めて、止まるのを待っている間は「止めています…」を出す（CLI がターンを終えるまで）。
-                        if stopping {
-                            conversation::stopping_row(ui, l);
-                        // 質問と確認のカードは待たないので、ほかの作業をしている間は作業中と出す。
-                        } else if *busy && pending_elicitation.is_none() {
-                            // 「作業中… モデル名 · 応答を書いています · 120 トークン · 1:05」（tanacode の WorkingNote）。
-                            let mut parts = vec![current_label.clone()];
-                            parts.extend(working_phase(items, *compacting, l));
-                            if let Some(started) = run_started {
-                                let elapsed = (now - *started).max(0.0);
-                                // 経過時間は、ツールのカードと同じ形（5:18）にする。
-                                parts.push(conversation::clock_text(elapsed));
-                                // 秒が 1 つ飛んで見えないよう、次の秒の境目で描き直す（見回りの 1 秒に任せると、
-                                // フレームの揺れで境目をまたいで 2 秒進んで見えることがある）。
-                                ui.ctx().request_repaint_after(until_next_second(elapsed));
+                            ChatItem::SentFiles(sent) => {
+                                if let Some(path) = conversation::sent_files_card(
+                                    ui,
+                                    l,
+                                    &agent.name,
+                                    sent,
+                                    sent_textures,
+                                ) {
+                                    clicked = Some(ConversationClick::SentFile(path));
+                                }
                             }
-                            let detail = parts
-                                .into_iter()
-                                .filter(|part| !part.is_empty())
-                                .collect::<Vec<_>>()
-                                .join(" · ");
-                            conversation::working_row(ui, l, &detail);
-                        } else if let Some(label) = &waiting_label {
-                            conversation::waiting_row(ui, label);
+                            ChatItem::AttachedFiles(names) => {
+                                ui.spacing_mut().item_spacing.y = tokens::SP_8;
+                                for name in names {
+                                    let item = Attached::Stored(name.clone());
+                                    if let Some(click) =
+                                        attach::file_card(ui, l, &item, &attached(name))
+                                    {
+                                        clicked = Some(ConversationClick::AttachedFile(
+                                            name.clone(),
+                                            click,
+                                        ));
+                                    }
+                                }
+                            }
+                            ChatItem::Notice { text, kind } => {
+                                let (icon, color, danger) = conversation::notice_mark(*kind);
+                                conversation::event_row(
+                                    ui,
+                                    &conversation::EventRow {
+                                        mark: conversation::EventMark::Icon(icon, color),
+                                        parts: vec![(text.clone(), false)],
+                                        danger,
+                                        time: None,
+                                        indent: false,
+                                        fold: None,
+                                    },
+                                );
+                            }
+                            ChatItem::Thinking(text) => {
+                                let open = open_groups.contains(&index);
+                                let live = busy && index + 1 == items.len();
+                                if conversation::thinking_row(ui, l, text, open, live)
+                                    && !open_groups.remove(&index)
+                                {
+                                    open_groups.insert(index);
+                                }
+                            }
+                            ChatItem::Aside(aside) => {
+                                let open = open_groups.contains(&index);
+                                if conversation::aside_row(ui, l, aside, open)
+                                    && !open_groups.remove(&index)
+                                {
+                                    open_groups.insert(index);
+                                }
+                            }
+                        });
+                        let quotable = can_quote && entry_quote::quotable(item).is_some();
+                        if drawn.is_none() {
+                            // 描いた行（`row_actions`）と同じだけ番号を進める。
+                            ui.skip_ahead_auto_ids(usize::from(quotable));
+                            continue;
                         }
-                        if news && latest.following(ui) {
-                            ui.scroll_to_cursor(Some(Align::BOTTOM));
+                        // 描いた行の場所（次の行との間は除く）。
+                        let bottom = ui.cursor().min.y - ui.spacing().item_spacing.y;
+                        let rect =
+                            Rect::from_min_max(top, Pos2::new(ui.max_rect().right(), bottom));
+                        if top_item.is_none()
+                            && rect.bottom() > clip.top()
+                            && rect.top() < clip.bottom()
+                        {
+                            top_item = Some(TopItem {
+                                index,
+                                offset: clip.top() - rect.top(),
+                            });
                         }
-                    });
-                latest.scroll_if_asked(ui);
-            });
-        let shown = latest.show(ui, &output, latest_items(items), |n| {
-            jump_to_latest_label(l, n)
+                        if let Some(pin) = pin {
+                            // 幅が広がって行が低くなっても、その行が見えている所に残す。
+                            let offset = pin.offset.min(rect.height());
+                            ui.scroll_to_rect_animation(
+                                Rect::from_min_size(
+                                    rect.min + Vec2::new(0.0, offset + scroll_spacing),
+                                    Vec2::new(rect.width(), clip.height()),
+                                ),
+                                Some(Align::TOP),
+                                egui::style::ScrollAnimation::none(),
+                            );
+                        }
+                        picked::watch(ui, rect, || quote_rows.owner(id, index));
+                        if let Some((_, strength)) = flash.filter(|(at, _)| *at == index) {
+                            ui.painter().rect_filled(
+                                rect.expand(tokens::SP_4),
+                                tokens::radius(tokens::R_MD),
+                                tokens::IDE_A16.gamma_multiply(strength),
+                            );
+                        }
+                        if target == Some(index) {
+                            // 動きを付けずにすぐ動かす（動いている途中に返事が届いて、下への追従に戻らない）。
+                            ui.scroll_to_rect_animation(
+                                rect,
+                                Some(Align::Center),
+                                egui::style::ScrollAnimation::none(),
+                            );
+                            landed = true;
+                        }
+                        if quotable {
+                            // 人の発言は面の内側、返事は 1 行目の頭にそろえる。
+                            let inset = match **item {
+                                ChatItem::User(_) => tokens::SP_8,
+                                _ => 0.0,
+                            };
+                            let shown = menu_at == Some(index);
+                            let picked = || quote_rows.picked(id, index, quoting.picked).is_some();
+                            match entry_quote::row_actions(ui, l, (rect, inset), shown, picked) {
+                                Some(entry_quote::RowAction::Quote) => {
+                                    clicked = Some(ConversationClick::Quote(index));
+                                }
+                                Some(entry_quote::RowAction::Menu) => menu_asked = Some(index),
+                                None => {}
+                            }
+                        }
+                    }
+                    // 送る先の上の行の高さを測り終えるまでは、次のフレームでも送り直す。
+                    rows_settled = rows.settled();
+                    landed &= rows_settled;
+                    rows.end(ui);
+                    // 人が止めて、止まるのを待っている間は「止めています…」を出す（CLI がターンを終えるまで）。
+                    if stopping {
+                        conversation::stopping_row(ui, l);
+                    // 質問と確認のカードは待たないので、ほかの作業をしている間は作業中と出す。
+                    } else if busy && agent.talk.elicitation.is_none() {
+                        // 「作業中… モデル名 · 応答を書いています · 120 トークン · 1:05」（tanacode の WorkingNote）。
+                        let mut parts = vec![agent.lists.current_label.clone()];
+                        parts.extend(working_phase(items, agent.talk.compacting, l));
+                        if let Some(started) = agent.talk.run_started {
+                            let elapsed = (now - started).max(0.0);
+                            // 経過時間は、ツールのカードと同じ形（5:18）にする。
+                            parts.push(conversation::clock_text(elapsed));
+                            // 秒が 1 つ飛んで見えないよう、次の秒の境目で描き直す（見回りの 1 秒に任せると、
+                            // フレームの揺れで境目をまたいで 2 秒進んで見えることがある）。
+                            ui.ctx().request_repaint_after(until_next_second(elapsed));
+                        }
+                        let detail = parts
+                            .into_iter()
+                            .filter(|part| !part.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                        conversation::working_row(ui, l, &detail);
+                    } else if let Some(label) = &waiting_label {
+                        conversation::waiting_row(ui, label);
+                    }
+                    if news && latest.following(ui) {
+                        ui.scroll_to_cursor(Some(Align::BOTTOM));
+                    }
+                });
+            latest.scroll_if_asked(ui);
         });
-        if pinned.is_none() {
-            reading.top = top_item.filter(|_| !shown.at_bottom);
-        } else if rows_settled {
-            // 送る先は次のフレームから効く。
-            reading.pinned = None;
-            ui.ctx().request_repaint();
-        }
-        if landed {
-            view.scroll_to_item = None;
-            view.flash_item = target.map(|at| (at, now));
-        }
-        if let Some(at) = self.row_menu(view, ui, l, menu_at, quoting.picked) {
-            clicked = Some(ConversationClick::Quote(at));
-        }
-        // 新しく頼まれたメニューは、前のメニューを閉じ終えた次のフレームから出す。
-        if let Some(at) = menu_asked.filter(|_| can_quote) {
-            view.menu_item = Some((self.item_id(at), true));
-            ui.ctx().request_repaint();
-        }
-        clicked
+    let shown = latest.show(ui, &output, latest_items(items), |n| {
+        jump_to_latest_label(l, n)
+    });
+    if pinned.is_none() {
+        reading.top = top_item.filter(|_| !shown.at_bottom);
+    } else if rows_settled {
+        // 送る先は次のフレームから効く。
+        reading.pinned = None;
+        ui.ctx().request_repaint();
     }
+    if landed {
+        view.scroll_to_item = None;
+        view.flash_item = target.map(|at| (at, now));
+    }
+    if let Some(at) = entry_quote::row_menu((id, quote_rows), view, ui, l, menu_at, quoting.picked)
+    {
+        clicked = Some(ConversationClick::Quote(at));
+    }
+    // 新しく頼まれたメニューは、前のメニューを閉じ終えた次のフレームから出す。
+    if let Some(at) = menu_asked.filter(|_| can_quote) {
+        clicked = Some(ConversationClick::Menu(at));
+    }
+    clicked
+}
 
+impl Agent {
     /// MCP サーバーからの質問のカード。URL の形でページを開くと決めたら、その URL を返します。
     /// `who` は頼んだエージェント（`@名前`）。エージェントの会話の中では省きます。
     fn elicitation_card(
@@ -20337,7 +20253,13 @@ impl Agent {
     }
 }
 
-// ---- 部品 ----
+/// 会話の中の待機の行の文。確認・質問・ログイン・キーを待つ間は、入力欄の上のカードの見出しが「確認待ち」を出すので
+/// 出しません。出すのは、この画面にカードが無いブラウザの操作待ちだけです。
+fn waiting_label(agent: &crate::core::public::AgentHead, l: &L10n) -> Option<String> {
+    waiting_key(agent)
+        .filter(|_| !agent.waits_for_reply)
+        .map(|key| l.t(key))
+}
 
 /// 答えを待つカード（確認・質問）を描きます。止めている間（`stopping`）は、カードのボタンを押せなくし、見出しの
 /// 「確認待ち」も出しません（答えると、止めている途中のツールが動き出すため）。「止めています…」は会話の行に
@@ -23607,15 +23529,6 @@ const WORKFLOW_LOG_LINES: usize = 5;
 /// 押して開いたエージェントの結果は、この字数まで。
 const WORKFLOW_RESULT_CHARS: usize = 4000;
 
-/// `run_workflow` の結果（JSON）の run_id。
-fn workflow_run_id(output: &str) -> Option<String> {
-    serde_json::from_str::<serde_json::Value>(output)
-        .ok()?
-        .get("run_id")?
-        .as_str()
-        .map(str::to_owned)
-}
-
 /// ホームフォルダ（ユーザーのコマンドとスキルの置き場を探します）。
 fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
@@ -25820,9 +25733,9 @@ mod tests {
             ] if first.len() == 1 && second.len() == 1
         ));
         // 見出しは依頼の中の最初の応答だけ。ツールを挟んだあとも出し直さない。
-        assert!(!reply_head_shown(items, 1));
-        assert!(reply_head_shown(items, 3));
-        assert!(reply_head_shown(items, 7));
+        assert!(!reply_head_shown(items.rows(), 1));
+        assert!(reply_head_shown(items.rows(), 3));
+        assert!(reply_head_shown(items.rows(), 7));
         // 次の依頼では、また最初の応答に出す。
         let ChatItem::Assistant { label, .. } = &items[1] else {
             unreachable!()
@@ -25838,7 +25751,7 @@ mod tests {
             text: "はい".to_owned(),
         });
         let last = items.len() - 1;
-        assert!(!reply_head_shown(items, last));
+        assert!(!reply_head_shown(items.rows(), last));
         // 圧縮の依頼（知らせの行で始まる）のあとの応答にも出す。
         let label = label_of(&items[last]);
         items.push(ChatItem::Notice {
@@ -25850,7 +25763,7 @@ mod tests {
             text: "まとめ".to_owned(),
         });
         let last = items.len() - 1;
-        assert!(!reply_head_shown(items, last));
+        assert!(!reply_head_shown(items.rows(), last));
     }
 
     fn label_of(item: &ChatItem) -> String {
@@ -26227,7 +26140,7 @@ mod tests {
                 judged: Vec::new(),
             },
         ]));
-        app.load_workflow_views();
+        app.core.load_workflows(0);
         assert_eq!(
             app.agent().workflows["old"].progress.agents[0].label,
             "前の子"
@@ -27078,23 +26991,24 @@ mod tests {
         harness.state_mut().update_public();
         assert_eq!(harness.state().agent_state(0), Activity::Waiting);
         assert_eq!(
-            harness.state().core.agents[0].waiting_key(),
+            waiting_key(&harness.state().public.agents[0]),
             Some("agent_waiting")
         );
         // カードが「確認待ち」を出すので、会話の中の待機の行は出さない。
         assert_eq!(
-            harness.state().core.agents[0].waiting_label(&harness.state().core.l),
+            waiting_label(&harness.state().public.agents[0], &harness.state().core.l),
             None
         );
         harness.state_mut().core.agents[0].pending_permission = None;
+        harness.state_mut().update_public();
         // ブラウザ待ちの間は、下の帯も会話の中も「ブラウザでの操作」を待つ文にする（質問の文にしない）。
         let l = harness.state().core.l.clone();
         assert_eq!(
-            harness.state().core.agents[0].waiting_key(),
+            waiting_key(&harness.state().public.agents[0]),
             Some("agent_browser_waiting")
         );
         assert_eq!(
-            harness.state().core.agents[0].waiting_label(&l).as_deref(),
+            waiting_label(&harness.state().public.agents[0], &l).as_deref(),
             Some("ブラウザの操作待ち")
         );
         // チャンネルを見ている間の下の帯はメンバー全員の数なので、エージェントの会話で見る。
@@ -30926,7 +30840,11 @@ mod tests {
             .unwrap();
         app.handle_events(0.0);
         app.select_agent(0);
-        assert_eq!(app.agent().waiting_key(), Some("waiting_login"));
+        app.update_public();
+        assert_eq!(
+            waiting_key(app.snapshot().agent(&app.agent().key).unwrap()),
+            Some("waiting_login")
+        );
         let mut harness = harness(app);
         harness.run_steps(3);
         assert!(harness.query_all_by_label("Needs sign-in").next().is_some());
@@ -44200,7 +44118,13 @@ mod tests {
     /// 0 番のエージェントの会話の `at` 行目を、画面を通さずに引用する。
     fn quote_item(app: &mut TanacodeApp, at: usize) -> String {
         let ctx = egui::Context::default();
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| app.quote_entry(ui, 0, at));
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.update_public();
+            let public = app.snapshot();
+            let agent = public.agent(&app.core.agents[0].key).unwrap();
+            let talk = public.conversation(&agent.key).unwrap();
+            app.quote_item(ui, agent.talk.id, talk, at);
+        });
         output.textures_delta.clear();
         app.focus_composer = None;
         quoted_in(app, &entry_key(app)).unwrap()
@@ -47664,23 +47588,20 @@ mod tests {
         assert_eq!(conversation::clock_text(5.4), "0:05");
         assert_eq!(conversation::clock_text(65.0), "1:05");
         assert_eq!(conversation::clock_text(3720.0), "1:02:00");
-        assert_eq!(
-            working_phase(&ChatItems::new(), false, &l),
-            vec!["応答を待っています"]
-        );
-        let writing = ChatItems::from(vec![ChatItem::Assistant {
+        assert_eq!(working_phase(&[], false, &l), vec!["応答を待っています"]);
+        let writing = crate::core::ChatItems::from(vec![ChatItem::Assistant {
             label: String::new(),
             text: "abcdefgh".to_owned(),
         }]);
         assert_eq!(
-            working_phase(&writing, false, &l),
+            working_phase(writing.rows(), false, &l),
             vec!["応答を作成しています", "約 2 トークン"]
         );
         assert_eq!(
-            working_phase(&writing, true, &l),
+            working_phase(writing.rows(), true, &l),
             vec!["会話を圧縮しています"]
         );
-        let tools = ChatItems::from(vec![ChatItem::Tools(vec![ToolRow {
+        let tools = crate::core::ChatItems::from(vec![ChatItem::Tools(vec![ToolRow {
             id: "1".to_owned(),
             name: "run_command".to_owned(),
             kind: ToolKind::Execute,
@@ -47694,7 +47615,7 @@ mod tests {
             finished_at: None,
             judged: Vec::new(),
         }])]);
-        assert!(working_phase(&tools, false, &l).is_empty());
+        assert!(working_phase(tools.rows(), false, &l).is_empty());
     }
 
     #[test]

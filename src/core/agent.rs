@@ -28,14 +28,14 @@ mod items;
 
 pub(crate) use items::ChatItems;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ToolState {
     Running,
     Done,
     Failed,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct ToolRow {
     pub(crate) id: String,
     pub(crate) name: String,
@@ -67,7 +67,7 @@ pub(crate) struct WorkflowView {
 }
 
 /// チャットに並ぶ 1 件。
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) enum ChatItem {
     User(String),
     Assistant {
@@ -492,6 +492,8 @@ pub(crate) struct Agent {
     /// `run_workflow` の呼び出し（id）ごとの進み具合と、DB から読もうとした呼び出し。
     pub(crate) workflows: Kept<HashMap<String, Arc<WorkflowView>>>,
     pub(crate) workflows_loaded: HashSet<String>,
+    /// `workflows_loaded` を合わせたときの、会話の行の番号（`ChatItems::rev`）。
+    pub(crate) workflows_seen: u64,
     /// Provider 側で続いている会話（Claude Code の会話の ID など）。次の依頼を続きから始めるのに使います。
     pub(crate) provider_session: Option<ProviderSession>,
     /// 立ち上げたままの CLI の置き場（CLI で動く接続のとき）。閉じるのは `provider::close_live` だけ（保存はしません）。
@@ -686,6 +688,7 @@ impl Agent {
             unread: false,
             workflows: Kept::default(),
             workflows_loaded: HashSet::new(),
+            workflows_seen: 0,
             provider_session: None,
             live: crate::provider::LiveSlot::default(),
             last_active: 0,
@@ -1882,6 +1885,24 @@ impl Agent {
         mark.id
             .get_or_insert_with(|| candidate.unwrap_or_else(store::new_id))
             .clone()
+    }
+
+    /// 画面に出した行 `row` に、画面が決めた ID を付けます（もう ID があれば変えない）。同じ中身でも別の行には付けません。
+    /// 行が会話から無くなったか、書き換わっていれば偽を返します。
+    pub(crate) fn name_item(&mut self, row: &Arc<ChatItem>, id: &str) -> bool {
+        let Some(at) = self.items.place_of(row) else {
+            return false;
+        };
+        if self
+            .item_marks
+            .get(&at)
+            .is_none_or(|mark| mark.id.is_none())
+        {
+            let mark = self.item_marks.entry(at).or_default();
+            mark.candidate = None;
+            mark.id = Some(id.to_owned());
+        }
+        true
     }
 
     /// 行を 1 つ外します（後ろの行の印の位置も詰める）。外した行と、その印を返します。

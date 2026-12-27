@@ -21,6 +21,11 @@ use tokio::io::AsyncReadExt;
 /// 別の Provider と進めた会話を引き継ぐとき、依頼の前に付ける記録（と、前に渡らなかった文）の大きさの上限。
 pub(super) const MAX_TRANSCRIPT_CHARS: usize = handover::CARRY_LIMIT;
 pub(super) const MAX_TRANSCRIPT_TOOL_CHARS: usize = 4_000;
+/// ツールの結果 `content` を、会話の写しで切らずに渡すか。
+pub(crate) fn copied_whole(content: &str) -> bool {
+    content.chars().count() <= MAX_TRANSCRIPT_TOOL_CHARS
+}
+
 /// 失敗の理由として残す、CLI の標準エラーの大きさ。
 pub(super) const MAX_STDERR_BYTES: usize = 16 * 1024;
 /// 版やログインの状態を聞く短いコマンドを待つ時間。

@@ -448,7 +448,7 @@ fn awaits(app: &mut TanacodeApp, [first, second]: &[String; 2]) -> [String; 3] {
             .find(|post| post.id == *id);
         post.unwrap().created_at = now - ago;
     }
-    app.core.agents[0].pending_permission = Some(crate::core::PendingPermission {
+    app.core.agents[0].pending_permission = Some(Arc::new(crate::core::PendingPermission {
         number: 1,
         agent: "master".to_owned(),
         description: None,
@@ -460,7 +460,7 @@ fn awaits(app: &mut TanacodeApp, [first, second]: &[String; 2]) -> [String; 3] {
         origin: None,
         card: None,
         skill_call: None,
-    });
+    }));
     app.select_agent(2);
     [new, middle, old]
 }

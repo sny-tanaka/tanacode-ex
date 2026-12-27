@@ -1,7 +1,10 @@
 //! 会話を読む側（段階 5 の C1）が使う、公開する項目。
 
 use crate::{
-    core::{Agent, CardPost, ChatItem, Core, QueueHead, ThreadNote, WorkflowView},
+    core::{
+        Agent, CardPost, ChatItem, Core, PendingPermission, PendingQuestion, QueueHead, ThreadNote,
+        WorkflowView,
+    },
     elicitation::Asked,
     store::EntryMarks,
 };
@@ -43,9 +46,48 @@ agent_part! {
         made {
             /// 答えを待っている、MCP サーバーの質問のカード。
             elicitation: Option<ElicitationCard> = ElicitationCard::of,
+            /// 答えを待っている、実行の許可のカード。
+            permission: Option<CardOf<PendingPermission>> = |agent| CardOf::of(&agent.pending_permission),
+            /// 答えを待っている、エージェントの質問のカード。
+            question: Option<CardOf<PendingQuestion>> = |agent| CardOf::of(&agent.pending_question),
         }
         live {
         }
+    }
+}
+
+/// 答えを待っているカード。中身が大きいことがあるので、分け合い、同じ物かだけを比べます。
+pub(crate) struct CardOf<T>(Arc<T>);
+
+impl<T> CardOf<T> {
+    fn of(pending: &Option<Arc<T>>) -> Option<Self> {
+        pending.as_ref().map(|card| Self(Arc::clone(card)))
+    }
+}
+
+impl<T> Clone for CardOf<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T> PartialEq for CardOf<T> {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl<T> std::fmt::Debug for CardOf<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CardOf")
+    }
+}
+
+impl<T> std::ops::Deref for CardOf<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
     }
 }
 

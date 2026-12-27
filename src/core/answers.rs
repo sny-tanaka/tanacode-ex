@@ -206,7 +206,7 @@ impl Core {
                 {
                     grant = Some(pending.detail.clone());
                 }
-                (card, self.permission_answer(index, *pending, answer))
+                (card, self.permission_answer(index, &pending, answer))
             }
         };
         // 投稿から答えたなら、その投稿のカードに答えの中身を記録する（質問は、答えたときに質問ごとの答えを
@@ -253,7 +253,7 @@ impl Core {
     pub(crate) fn permission_answer(
         &mut self,
         index: usize,
-        pending: PendingPermission,
+        pending: &PendingPermission,
         answer: PermissionAnswer,
     ) -> (String, String, String, Option<(String, String)>) {
         let header = self.l.t("answer_permission_header");
@@ -326,7 +326,7 @@ impl Core {
             text.push_str(&format!(" ({reason})"));
         }
         let prompt = crate::ask::answered_permission(&header, &pending.agent, &plain, outcome);
-        (header, text, prompt, pending.origin)
+        (header, text, prompt, pending.origin.clone())
     }
 
     /// 投稿のカードに、届けた答えの中身を記録します。
@@ -589,7 +589,7 @@ impl Core {
                     skill_call,
                 },
             ) => Answered::Permission(
-                Box::new(PendingPermission {
+                std::sync::Arc::new(PendingPermission {
                     // 投稿のカードから答えるので、会話のカードの番号とは照合しない。
                     number: 0,
                     agent: card.label,

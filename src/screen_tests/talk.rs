@@ -338,3 +338,101 @@ fn mcp_の質問への答えは_出ているカードにだけ届き_同意し�
     assert_eq!(third.try_recv(), Ok(Reply::Decline));
     assert!(app.core.take_effects().is_empty());
 }
+
+#[test]
+fn 許可と質問の答えは_出ているカードにだけ届く() {
+    let (mut app, _, _dir) = app();
+    app.select_agent(1);
+    let key = app.core.agents[1].key.clone();
+    let agent = &mut app.core.agents[1];
+    agent.pending_permission = Some(Arc::new(crate::core::PendingPermission {
+        number: 7,
+        agent: "coder".to_owned(),
+        description: None,
+        detail: PermissionDetail::Command {
+            command: "make a".to_owned(),
+            timeout_secs: 60,
+            background: false,
+        },
+        origin: None,
+        card: None,
+        skill_call: None,
+    }));
+    agent.pending_question = Some(Arc::new(crate::core::PendingQuestion {
+        number: 8,
+        request: question::Asked {
+            agent: "coder".to_owned(),
+            questions: Vec::new(),
+        },
+        note: None,
+        origin: None,
+        card: None,
+    }));
+    app.update_public();
+    let shown = |app: &TanacodeApp| {
+        let public = app.snapshot();
+        let talk = &public.agent(&key).unwrap().talk;
+        (
+            talk.permission.as_ref().map(|card| card.number),
+            talk.question.as_ref().map(|card| card.number),
+        )
+    };
+    let allow = |agent: &str, card: u64| {
+        Command::Talk(TalkCommand::AnswerPermission {
+            agent: agent.to_owned(),
+            card,
+            answer: PermissionAnswer::Allow,
+        })
+    };
+    let dismiss = |agent: &str, card: u64| {
+        Command::Talk(TalkCommand::DismissQuestion {
+            agent: agent.to_owned(),
+            card,
+        })
+    };
+    assert_eq!(shown(&app), (Some(7), Some(8)));
+    // 前のカードと、いないエージェントへの答えは捨てる。
+    app.request(allow(&key, 6));
+    app.request(allow("無い", 7));
+    app.request(dismiss(&key, 7));
+    app.request(dismiss("無い", 8));
+    app.update_public();
+    assert_eq!(shown(&app), (Some(7), Some(8)));
+    assert!(app.core.agents[1].answered.is_empty());
+
+    app.request(allow(&key, 7));
+    app.request(allow(&key, 7));
+    app.request(dismiss(&key, 8));
+    app.update_public();
+    assert_eq!(shown(&app), (None, None));
+    // 許可の答えは 1 度だけ届き、取り下げた質問は答えを届けず、会話に 1 行残す。
+    assert!(matches!(
+        &app.core.agents[1].answered[..],
+        [Answered::Permission(card, PermissionAnswer::Allow)] if card.number == 7
+    ));
+    assert_eq!(app.core.agents[1].items.len(), 1);
+}
+
+#[test]
+fn 圧縮を始められないときは_わけを知らせる() {
+    let (mut app, _, _dir) = app();
+    let key = app.core.agents[1].key.clone();
+    let commands = |agent: &str| {
+        [TalkCommand::Compact, TalkCommand::Reset].map(|of| Command::Talk(of(agent.to_owned())))
+    };
+    // まだ会話が無ければ、何もしない。いないエージェントも同じ。
+    for command in commands(&key).into_iter().chain(commands("無い")) {
+        app.request(command);
+    }
+    assert!(app.core.take_effects().is_empty());
+    app.core.agents[1].set_history(vec![runtime::Message::User("前の話".to_owned())]);
+    app.core.agents[1].busy = true;
+    let refusal = app.core.compact_refusal(1).unwrap();
+    for command in commands(&key) {
+        app.request(command);
+        assert_eq!(
+            app.core.take_effects(),
+            [Effect::Error(app.core.l.t(refusal))]
+        );
+    }
+}

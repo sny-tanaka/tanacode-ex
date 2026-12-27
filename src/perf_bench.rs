@@ -593,7 +593,7 @@ fn perf_bench_idle() {
         harness.state().core.agents[waiting].name
     );
     harness.state_mut().core.agents[waiting].pending_permission =
-        Some(crate::core::PendingPermission {
+        Some(std::sync::Arc::new(crate::core::PendingPermission {
             number: 1,
             agent: "x".to_owned(),
             description: None,
@@ -605,7 +605,7 @@ fn perf_bench_idle() {
             origin: None,
             card: None,
             skill_call: None,
-        });
+        }));
     for _ in 0..5 {
         harness.step();
     }

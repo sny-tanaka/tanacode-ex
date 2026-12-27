@@ -2,7 +2,7 @@ app.rs agent 1 共有
 app.rs agent_header 5
 app.rs agent_mut 1 共有
 app.rs agent_tasks 4 共有
-app.rs agent_tray 8
+app.rs agent_tray 7
 app.rs agent_view 1 共有
 app.rs agent_view_mut 1 共有
 app.rs answer_card 1 共有
@@ -27,11 +27,7 @@ app.rs read_conversation 1 共有
 app.rs read_retry_in 1 共有
 app.rs read_stopped_works 3 共有
 app.rs remembered_permissions 1 共有
-app.rs reset_confirm 2
-app.rs reset_offer_banner 1
 app.rs select_agent 1 共有
-app.rs start_compact 1
-app.rs start_compaction 1
 app.rs stop_task 1
 app.rs tasks_tab 3 共有
 app.rs todo_tray 3

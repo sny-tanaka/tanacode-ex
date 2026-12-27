@@ -13693,15 +13693,40 @@ impl TanacodeApp {
         self.insert_into_input(&text, images);
     }
 
-    /// 入力欄（`key`）の後ろに文を足します。`quotes` は、文のうち人が打っていない分（分けられない文なら `None`）。人が打って
-    /// いない文を入力欄に入れる道は、必ずここを通します（送るときに、人の書いた文と分けて判定に伝えるため）。
+    /// 入力欄（`key`）の後ろに文を足します。欄に出していないチャンネルとスレッドには、下書きの後ろに足します。
+    /// `quotes` は、文のうち人が打っていない分（分けられない文なら `None`）。人が打っていない文を入力欄に入れる
+    /// ときは、必ずここを通します（送るときに、人の書いた文と分けて判定に伝えるため）。
     fn append_input(&mut self, key: &ComposerKey, text: &str, quotes: InsertedText) {
-        let Some(input) = self.composer_text(key) else {
-            return;
+        let fresh = if self.on_screen(key) {
+            let Some(input) = self.composer_text(key) else {
+                return;
+            };
+            let fresh = input.trim().is_empty();
+            append_draft(input, text);
+            fresh
+        } else {
+            let channel = self.draft_channel(key);
+            self.drafts.add(key, channel, text)
         };
-        let fresh = input.trim().is_empty();
-        append_draft(input, text);
         self.note_inserted(key, fresh, quotes);
+    }
+
+    /// 入力欄（`key`）の文が、下書きではなく欄にあるか。エージェントの欄は、いつも画面が持っています。
+    fn on_screen(&self, key: &ComposerKey) -> bool {
+        let (channel, thread) = self.drafts.shown();
+        let in_channel = matches!(self.view, OpenView::Channel(_));
+        match key {
+            ComposerKey::Agent(_) => true,
+            // 欄の場所をまだ決めていなければ（`sync_drafts` の前）、画面が開いている場所で判断する。
+            ComposerKey::Channel(id) => channel.map_or_else(
+                || in_channel && self.open_channel() == Some(id.as_str()),
+                |shown| shown == key,
+            ),
+            ComposerKey::Thread(root) => thread.map_or_else(
+                || in_channel && self.open_thread.as_ref() == Some(root),
+                |shown| shown == key,
+            ),
+        }
     }
 
     /// 入力欄（`key`）に足した文のうち、人が打っていない分を記録します。`fresh` は、足す前の欄が空だったか。

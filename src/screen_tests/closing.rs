@@ -538,3 +538,30 @@ fn 下書きを保存できなかった後に待つと_次に終了を選んだ�
     window.press(&l.t("core_quit"));
     assert_eq!(window.drafts(), ["続きの書きかけ"]);
 }
+
+/// 待つ、終了などのボタンが、重ならずにウィンドウの中に並ぶ。
+#[test]
+fn コアを待てないときの画面は_選べるボタンだけを見せる() {
+    let mut late = stuck();
+    let l = late.app().public.l.clone();
+    late.edit_file();
+    for _ in 0..3 {
+        late.frame(false, Vec::new());
+    }
+    let button = |label: &str| late.harness.get_by_label(&l.t(label)).rect();
+    let row = ["quit_dont_save", "core_wait", "quit_save_all"].map(button);
+    for pair in row.windows(2) {
+        assert!(pair[0].right() < pair[1].left(), "{row:?}");
+    }
+    assert!(late.harness.query_by_label(&l.t("close")).is_some());
+    // panic の後は待っても戻らない。
+    let mut crashed = Window::open(|_| {});
+    crashed.crash();
+    for _ in 0..3 {
+        crashed.frame(false, Vec::new());
+    }
+    crashed.harness.get_by_label(&l.t("core_quit"));
+    for gone in ["close", "core_wait"] {
+        assert!(crashed.harness.query_by_label(&l.t(gone)).is_none());
+    }
+}

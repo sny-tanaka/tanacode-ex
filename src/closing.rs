@@ -1,7 +1,7 @@
 //! 終了の間と、コアが動いていないときの画面。
 //!
 //! 閉じる要求の答えを待つ間と、終了が決まってから実際に閉じるまでは、入力を受けません。コアが保存した後に編集した内容が
-//! 失われないようにするためです。コアが答えないときと panic したときは、画面が下書きを自分で保存し、終了だけを選べる
+//! 失われないようにするためです。コアが答えないときと panic したときは、画面が下書きを自分で保存し、終了を選べる
 //! ようにします。
 
 use super::*;
@@ -150,33 +150,47 @@ impl TanacodeApp {
             l.t("quit_save_all"),
             l.t("quit_dont_save"),
         );
-        let confirm = if unsaved > 0 {
+        // 保存せずに終了、待つ、すべて保存して終了の 3 つは、幅の狭い段には並ばない。
+        let size = if unsaved > 0 {
+            DialogSize::Medium
+        } else {
+            DialogSize::Small
+        };
+        let mut dialog = Dialog::new("core_lost", size, Icon::Warning, &title, &close);
+        if crashed {
+            // 待っても戻らないので、閉じる道は終了だけにする。
+            dialog = dialog.without_close();
+        }
+        let mut footer = DialogFooter::new();
+        if unsaved > 0 {
+            footer = footer.leading(DialogButton::new(
+                Icon::Trash,
+                &dont_save,
+                ButtonTone::Quiet,
+            ));
+        }
+        if !crashed {
+            footer = footer.secondary(DialogButton::new(Icon::Schedule, &wait, ButtonTone::Normal));
+        }
+        let footer = footer.confirm(if unsaved > 0 {
             DialogButton::new(Icon::Check, &save_all, ButtonTone::Primary)
         } else {
             DialogButton::new(Icon::Power, &quit, ButtonTone::Primary)
-        };
-        let choice = Confirm {
-            id_salt: "core_lost",
-            icon: Icon::Warning,
-            title: &title,
-            message: &message,
-            detail: None,
-            avatar: None,
-            close_label: if crashed { &close } else { &wait },
-            confirm,
-            other: (unsaved > 0)
-                .then(|| DialogButton::new(Icon::Trash, &dont_save, ButtonTone::Quiet)),
-        }
-        .show(ui.ctx());
-        match choice {
-            Some(ConfirmChoice::Confirm) if unsaved > 0 && !self.editor.save_all() => {}
-            Some(ConfirmChoice::Confirm | ConfirmChoice::Other) => self.abandon_core(ui.ctx()),
-            // panic の後は待っても戻らないので、閉じずに出し続ける。
-            Some(ConfirmChoice::Close) if !crashed => {
+        });
+        let response = dialog.show(ui.ctx(), |parts| {
+            parts.body(|ui| {
+                ui.prose(RichText::new(&message).color(theme::TEXT_PRIMARY));
+            });
+            parts.footer(footer)
+        });
+        match response.inner {
+            Some(DialogChoice::Confirm) if unsaved > 0 && !self.editor.save_all() => {}
+            Some(DialogChoice::Confirm | DialogChoice::Leading(_)) => self.abandon_core(ui.ctx()),
+            choice if !crashed && (response.close || choice.is_some()) => {
                 self.core.wait_more();
                 self.closing.rescued = None;
             }
-            Some(ConfirmChoice::Close) | None => {}
+            _ => {}
         }
         true
     }

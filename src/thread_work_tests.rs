@@ -129,22 +129,17 @@ fn スレッドには_そのスレッドの依頼で作業中のエージェン�
 }
 
 #[test]
-fn 開いているスレッドの作業は_チャンネルの末尾に出さず_閉じると出す() {
-    let (mut app, [first, second], _dir) = app();
+fn チャンネルの末尾には_作業中の行を出さず_アーカイブの行は出す() {
+    let (mut app, [first, _], _dir) = app();
     work(&mut app, 1, &first);
-    work(&mut app, 2, &second);
     app.update_public();
-    app.open_thread(first);
+    let archived = app.core.l.t("event_channel_archived");
     let mut harness = harness(app);
-    let started = |harness: &Harness<'static, TanacodeApp>, name: &str| {
-        harness
-            .query_by_label_contains(&format!("{name} が作業を開始しました"))
-            .is_some()
-    };
-    assert!(!started(&harness, "@a") && started(&harness, "@b"));
-    harness.state_mut().close_thread();
+    assert!(harness.query_by_label_contains("@a が作業").is_none());
+    assert!(harness.query_by_label(&archived).is_none());
+    harness.state_mut().core.channels[0].archived = true;
     harness.run_steps(2);
-    assert!(started(&harness, "@a") && started(&harness, "@b"));
+    harness.get_by_label(&archived);
 }
 
 #[test]

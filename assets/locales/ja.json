@@ -2085,7 +2085,6 @@
   "event_master_joined": "{name} がチャンネルマスターとして参加しました",
   "event_joined": "{name} が参加しました",
   "event_left": "{name} が退出しました",
-  "event_started": "{name} が作業を開始しました",
   "event_working": "{name} が作業中です",
   "event_stopping": "{name} を停止中",
   "event_queued": "{name} は順番待ちです",

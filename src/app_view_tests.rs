@@ -44,6 +44,7 @@ fn busy_app() -> (TanacodeApp, tempfile::TempDir) {
     agent.busy = true;
     agent.run_started = Some(0.0);
     agent.cancel = Some(runtime::cancel_pair().0);
+    app.update_public();
     (app, dir)
 }
 

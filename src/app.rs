@@ -35427,6 +35427,7 @@ mod tests {
         app.core.agents[0].workspace = Some(shared.clone());
         app.core.agents[1].workspace = Some(shared.clone());
         app.core.lsp.add_idle_for_test(&shared);
+        app.update_public();
         // 0 が同じフォルダを使っているので、1 が替えても止めない。
         app.set_agent_folder(1, alone.clone());
         assert!(app.core.lsp.serves(&shared));

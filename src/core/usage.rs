@@ -65,6 +65,11 @@ const LOGO_PURPLE: [u8; 3] = [0xb7, 0x8d, 0xf5];
 const LOGO_PINK: [u8; 3] = [0xe5, 0x6f, 0xcc];
 
 impl Hue {
+    /// CSS の色（`#rrggbb`）。
+    pub(crate) fn css([red, green, blue]: [u8; 3]) -> String {
+        format!("#{red:02x}{green:02x}{blue:02x}")
+    }
+
     /// Claude Code: 青緑 → 青 → 紫。
     pub(crate) const CLAUDE: Self = Self {
         stops: [LOGO_TEAL, LOGO_BLUE, LOGO_PURPLE],

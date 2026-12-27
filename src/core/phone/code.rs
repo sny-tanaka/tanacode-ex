@@ -3,45 +3,43 @@
 //! - 返事を待つ依頼（`remote_app::CodeRequest`）です。コメントは Mac のエディタで付ける物と同じ一覧（`review_comments`）に入れるので、
 //!   Mac とスマホのどちらから送っても、次の依頼に添えられます。引用するコードは、Mac の側でファイルから読みます。
 //! - ウォークスルーは、エージェントごとの今の 1 つを Mac と一緒に見ます。スマホで進めると、Mac の表示も進みます。
-//!
-//! `app` の子のモジュールです。
 
-use super::*;
-use crate::diff::DiffLine;
-use crate::remote_app::{CodeDeed, CodeRequest, SendOutcome};
-use crate::review::ReviewComment;
-use crate::walkthrough::{self, Step, View};
+use crate::{
+    core::{Core, Effect, Shown},
+    diff::DiffLine,
+    remote_app::{CodeDeed, CodeRequest, SendOutcome},
+    review::ReviewComment,
+    walkthrough::{self, Step, View},
+};
 use serde_json::{Value, json};
+use std::path::Path;
 
 /// 示す範囲の前後に添える行の数。
 const AROUND: usize = 3;
 /// 一度に送る行の数の上限。
 const MAX_LINES: usize = 200;
 
-impl TanacodeApp {
-    pub(super) fn answer_code_request(&mut self, request: &CodeRequest, now: f64) {
+impl Core {
+    pub(super) fn answer_code_request(&mut self, request: &CodeRequest, shown: &Shown) {
+        // 図を描くのは Mac の内蔵ブラウザなので、返事の送り先ごと画面に渡す。
         if let CodeDeed::Diagram { source } = &request.deed {
-            request.answer.send(self.diagram_for_phone(source, now));
+            self.effects.push(Effect::PhoneDiagram {
+                source: source.clone(),
+                answer: request.answer.clone(),
+            });
             return;
         }
-        let value = match self.core.live_agent(&request.agent) {
+        let value = match self.live_agent(&request.agent) {
             None => json!({ "state": "gone" }),
-            Some(index) => self.do_code_deed(index, &request.deed, now),
+            Some(index) => self.do_code_deed(index, &request.deed, shown),
         };
         request.answer.send(value);
     }
 
-    /// スマホに頼まれた図を描くのを進めます（毎フレーム呼ぶ）。
-    pub(super) fn pump_phone_diagrams(&mut self, now: f64) {
-        if !self.phone_diagrams.is_empty() {
-            self.phone_diagrams.pump(&self.ctx, now);
-        }
-    }
-
-    fn do_code_deed(&mut self, index: usize, deed: &CodeDeed, now: f64) -> Value {
+    fn do_code_deed(&mut self, index: usize, deed: &CodeDeed, shown: &Shown) -> Value {
         let done = json!({ "state": "done" });
         let gone = json!({ "state": "gone" });
-        let key = self.core.agents[index].key.clone();
+        let key = self.agents[index].key.clone();
         match deed {
             CodeDeed::Comment {
                 path,
@@ -49,7 +47,7 @@ impl TanacodeApp {
                 end,
                 text,
             } => {
-                let Some(root) = self.core.agents[index].workspace.clone() else {
+                let Some(root) = self.agents[index].workspace.clone() else {
                     return gone;
                 };
                 let place = crate::remote_contents::Workspace {
@@ -60,13 +58,12 @@ impl TanacodeApp {
                     .ok()
                     .and_then(|path| crate::review::read_text(&path));
                 let Some(source) = source.filter(|source| *end <= source.lines().count()) else {
-                    return json!({ "state": "refused", "reason": self.core.l.t("phone_comment_changed") });
+                    return json!({ "state": "refused", "reason": self.l.t("phone_comment_changed") });
                 };
                 let path = Path::new(path)
                     .strip_prefix(&root)
                     .map_or_else(|_| path.clone(), |inside| inside.display().to_string());
-                self.core
-                    .review_comments
+                self.review_comments
                     .entry(key)
                     .or_default()
                     .push(ReviewComment {
@@ -80,7 +77,7 @@ impl TanacodeApp {
             }
             CodeDeed::Uncomment { row, place, text } => {
                 // 並びは Mac でも変わるので、見えていた物と同じかを確かめてから消す。
-                let list = self.core.review_comments.entry(key).or_default();
+                let list = self.review_comments.entry(key).or_default();
                 let same =
                     |comment: &ReviewComment| comment.place() == *place && comment.text == *text;
                 if !list.get(*row).is_some_and(same) {
@@ -92,28 +89,26 @@ impl TanacodeApp {
             CodeDeed::Diagram { .. } => gone,
             CodeDeed::Walk => self.walk_for_phone(index).unwrap_or(gone),
             CodeDeed::WalkGo { step } => {
-                self.core.walkthroughs.go(&key, *step);
+                self.walkthroughs.go(&key, *step);
                 self.walk_for_phone(index).unwrap_or(gone)
             }
             CodeDeed::WalkClose => {
-                self.core.walkthroughs.close(&key);
+                self.walkthroughs.close(&key);
                 done
             }
             CodeDeed::WalkAsk { text } => {
-                let Some(walk) = self.core.walkthroughs.get(&key) else {
+                let Some(walk) = self.walkthroughs.get(&key) else {
                     return gone;
                 };
                 let asked = walkthrough::step_question(
                     &walk,
                     text,
-                    &self.core.l.t("walkthrough_step_question"),
-                    &self.core.l.t("walkthrough_aside_question"),
+                    &self.l.t("walkthrough_step_question"),
+                    &self.l.t("walkthrough_aside_question"),
                 );
-                let shown = self.shown_at(now);
-                let sent = self.on_core(|core| {
-                    let (text, part) = (asked.prompt(), asked.quote());
-                    core.send_from_phone_quoting(index, (&text, None), Some(&[part]), &[], &shown)
-                });
+                let (text, part) = (asked.prompt(), asked.quote());
+                let sent =
+                    self.send_from_phone_quoting(index, (&text, None), Some(&[part]), &[], shown);
                 match sent {
                     SendOutcome::Refused { reason, .. } => {
                         json!({ "state": "refused", "reason": reason })
@@ -124,25 +119,9 @@ impl TanacodeApp {
         }
     }
 
-    /// 図の絵。描くのは Mac の内蔵ブラウザなので、描き終わるまで `loading` を返し、スマホが聞き直します。
-    fn diagram_for_phone(&mut self, source: &str, now: f64) -> Value {
-        use base64::Engine;
-        let texts = self.diagram_texts();
-        let drawn = self.phone_diagrams.png(source, now, &texts);
-        self.phone_diagrams.pump(&self.ctx, now);
-        match drawn {
-            None => json!({ "state": "loading" }),
-            Some(Ok(png)) => json!({
-                "state": "ready",
-                "data": base64::engine::general_purpose::STANDARD.encode(png),
-            }),
-            Some(Err(reason)) => json!({ "state": "refused", "reason": reason }),
-        }
-    }
-
     fn walk_for_phone(&self, index: usize) -> Option<Value> {
-        let agent = &self.core.agents[index];
-        let walk = self.core.walkthroughs.get(&agent.key)?;
+        let agent = &self.agents[index];
+        let walk = self.walkthroughs.get(&agent.key)?;
         let step = walk.shown_step()?;
         let root = agent.workspace.as_deref()?;
         let steps: Vec<Value> = walk

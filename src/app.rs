@@ -21,8 +21,8 @@ use crate::core::{
 };
 use crate::core::{
     ArchiveKind, Archived, Called, ChannelDraft, ExportDialog, Hold, InviteChoice, PersonaImport,
-    ScreenCommand, StampDraft, agent_settings, elicitation_problem, failure_reason, import_folder,
-    localized_text, template_avatar, template_base_name,
+    StampDraft, agent_settings, elicitation_problem, failure_reason, import_folder, localized_text,
+    template_avatar,
 };
 use crate::core::{
     QuoteView, ThreadSummary, WorkEndRow, info_line, shown_in, started_in_thread, wait_icon,
@@ -1153,8 +1153,6 @@ pub(crate) struct TanacodeApp {
     remote_server: Option<crate::remote_server::RemoteServer>,
     /// 遠隔操作の設定の欄（保存するまでの入力）と、確認の数字の入力。
     remote_form: RemoteForm,
-    /// スマホから取り込んだ、エージェント定義の画像（アイコンの ID）。保存のときに受け取ってよい物。
-    phone_pictures: HashSet<String>,
     /// スマホの Markdown のプレビューに出す図。
     phone_diagrams: crate::diagram::Diagrams,
     /// 続けてのクリックを受け止める場所と、いつまでか（画面の時刻。`shield_click`）。
@@ -1729,7 +1727,6 @@ impl TanacodeApp {
             remote_auth,
             remote_server: None,
             remote_form: RemoteForm::default(),
-            phone_pictures: HashSet::new(),
             phone_diagrams: crate::diagram::Diagrams::default(),
             click_shield: None,
             shield_focus: None,
@@ -1932,19 +1929,6 @@ impl TanacodeApp {
     fn persist(&mut self) {
         let shown = self.shown_now();
         self.on_core(|core| core.persist(&shown).ok());
-    }
-
-    fn set_agent_connection(&mut self, index: usize, connection: Option<(String, String)>) {
-        let _ = self.try_set_agent_connection(index, connection);
-    }
-
-    fn try_set_agent_connection(
-        &mut self,
-        index: usize,
-        connection: Option<(String, String)>,
-    ) -> Result<(), String> {
-        let written = self.core.set_agent_connection(index, connection);
-        self.settle(written)
     }
 
     /// 選んでいるエージェントが使う接続の種類（接続が無ければ Ollama とみなす）。
@@ -2305,6 +2289,20 @@ impl TanacodeApp {
         self.on_core(|core| core.notify_lost(key, names));
     }
 
+    #[cfg(test)]
+    fn set_agent_connection(&mut self, index: usize, connection: Option<(String, String)>) {
+        let _ = self.on_core(|core| core.set_agent_connection(index, connection));
+    }
+
+    #[cfg(test)]
+    fn swap_master(
+        &mut self,
+        channel: usize,
+        agent: usize,
+    ) -> Option<Result<String, MasterSwapBlock>> {
+        self.on_core(|core| core.swap_master(channel, agent))
+    }
+
     // 管理と設定の処理（`Core` の同じ名前の関数）。知らせはその場で出す。
 
     fn make_channel(&mut self, draft: &ChannelDraft) -> Result<usize, &'static str> {
@@ -2615,6 +2613,16 @@ impl TanacodeApp {
                         |action| matches!(action, UndoAction::RemoveStamp(pending) if *pending == name),
                     );
                 }
+                Effect::ChannelOpened(id) => {
+                    if let Some(index) = self.core.channel_index(&id) {
+                        self.select_channel(index);
+                    }
+                }
+                Effect::JudgeModelChosen => self.judge_connection_pending = None,
+                Effect::FilesChanged { folder, change } => self.files_changed(folder, &change),
+                Effect::PhoneDiagram { source, answer } => {
+                    answer.send(self.diagram_for_phone(&source));
+                }
                 Effect::UserRenamed => self.profile_step.close(),
                 Effect::CardAnswered(post) => {
                     self.card_forms.borrow_mut().remove(&post);
@@ -2690,14 +2698,6 @@ impl TanacodeApp {
         self.on_core(|core| core.restore_channel(id))
     }
 
-    fn swap_master(
-        &mut self,
-        channel: usize,
-        agent: usize,
-    ) -> Option<Result<String, MasterSwapBlock>> {
-        self.on_core(|core| core.swap_master(channel, agent))
-    }
-
     fn rename_agent(&mut self, index: usize, name: &str) -> bool {
         self.on_core(|core| core.rename_agent(index, name))
     }
@@ -2709,24 +2709,6 @@ impl TanacodeApp {
         name: Option<String>,
     ) -> Option<usize> {
         self.on_core(|core| core.add_member(channel, template, name))
-    }
-
-    fn try_add_member(
-        &mut self,
-        channel: usize,
-        template: Option<&str>,
-        name: Option<String>,
-    ) -> Result<Invited, String> {
-        self.on_core(|core| core.try_add_member(channel, template, name))
-    }
-
-    fn try_invite_new_agent(
-        &mut self,
-        channel: usize,
-        persona: Option<Persona>,
-        name: Option<String>,
-    ) -> Result<Invited, String> {
-        self.on_core(|core| core.try_invite_new_agent(channel, persona, name))
     }
 
     fn close_past_plans(&mut self, index: usize) {
@@ -5231,7 +5213,7 @@ impl TanacodeApp {
     /// 人の操作と同じく、作れなかった理由と注意をトーストで知らせます（テストから使う）。
     #[cfg(test)]
     fn invite_new_agent(&mut self, channel: usize, persona: Option<Persona>, name: Option<String>) {
-        let result = self.try_invite_new_agent(channel, persona, name);
+        let result = self.on_core(|core| core.try_invite_new_agent(channel, persona, name));
         self.on_core(|core| core.notify_invited(result));
     }
 
@@ -15318,60 +15300,61 @@ impl TanacodeApp {
         self.on_core(|core| core.publish_to_phone(now, selected));
     }
 
-    /// スマホからの操作を 1 つ行い、返事をします。コアが行わなかった操作だけを、画面側で行います。
+    /// スマホからの操作を 1 つ行い、返事をします（`Core::apply_remote_command`）。
     fn apply_remote_command(&mut self, command: crate::remote_app::Command, now: f64) {
         let shown = self.shown_at(now);
-        let left = self.on_core(|core| core.apply_remote_command(command, &shown));
-        if let Some(command) = left {
-            self.apply_screen_command(command, now);
+        self.on_core(|core| core.apply_remote_command(command, &shown));
+    }
+
+    /// スマホが作業フォルダ `folder` のファイルを変えたことを、エディタとエクスプローラーに反映します。
+    fn files_changed(&mut self, folder: Option<PathBuf>, change: &crate::remote_contents::Change) {
+        use crate::remote_contents::Change;
+        // 名前を変えたものは、Mac で見ている作業フォルダが違っても、タブを付け替える（作業フォルダを切り替えても
+        // 保存していない変更のあるタブは残るので、古いパスのままにしない）
+        if let Change::Renamed { from, to } = change
+            && let Some(root) = &folder
+        {
+            self.editor.renamed(root, from, to);
+        }
+        // エクスプローラーとエディタが見ているのが、同じ作業フォルダのときだけ伝える（ほかの作業フォルダなら、切り替えた
+        // ときに読み直される）。作業台が見ているフォルダ（チャンネルを見ている間はチャンネルのフォルダ）と、正規化して比べる。
+        let shown = self.workbench_folder();
+        if !same_folder(folder.as_deref(), shown.as_deref()) {
+            return;
+        }
+        // ゴミ箱に入れたものは、Mac のエクスプローラーで入れたときと同じくツリーから外す
+        match change {
+            Change::Renamed { .. } => {}
+            // タブは読み直しで閉じる（Mac で保存していない変更のあるタブは、捨てずに残す）
+            Change::Trashed(path) => self.explorer.trashed(path),
+            Change::Wrote(_) | Change::Created(_) | Change::Git => {}
+        }
+        self.explorer.refresh();
+        self.editor.reload();
+    }
+
+    /// スマホに頼まれた図を描くのを進めます（毎フレーム呼ぶ）。
+    fn pump_phone_diagrams(&mut self, now: f64) {
+        if !self.phone_diagrams.is_empty() {
+            self.phone_diagrams.pump(&self.ctx, now);
         }
     }
 
-    fn apply_screen_command(&mut self, command: ScreenCommand, now: f64) {
-        match command {
-            ScreenCommand::Definition(request) => self.answer_definition_request(&request),
-            ScreenCommand::Member(request) => self.answer_member_request(&request),
-            ScreenCommand::Agent(request) => self.answer_agent_request(&request, now),
-            ScreenCommand::Channel(request) => self.answer_channel_request(&request),
-            ScreenCommand::Me(request) => self.answer_me_request(&request, now),
-            ScreenCommand::Memo(request) => self.answer_memo_request(&request),
-            ScreenCommand::Code(request) => self.answer_code_request(&request, now),
-            ScreenCommand::Settings(request) => self.answer_settings_request(&request, now),
-            ScreenCommand::Import(request) => self.answer_import_request(&request),
-            ScreenCommand::FilesChanged { agent, change } => {
-                use crate::remote_contents::Change;
-                // エクスプローラーとエディタが見ているのが、変えたエージェントの（チャンネルとスレッドで開いたファイルなら、
-                // チャンネルの）作業フォルダのときだけ伝える（ほかの作業フォルダなら、切り替えたときに読み直される）。
-                let folder = match crate::remote_app::PhonePlace::parse(&agent) {
-                    Some(place) => self.core.phone_workspace(&place).map(|found| found.root),
-                    None => match self.core.live_agent(&agent) {
-                        Some(index) => self.core.agents[index].workspace.clone(),
-                        None => return,
-                    },
-                };
-                // 名前を変えたものは、Mac で見ている作業フォルダが違っても、タブを付け替える（作業フォルダを切り替えても
-                // 保存していない変更のあるタブは残るので、古いパスのままにしない）
-                if let Change::Renamed { from, to } = &change
-                    && let Some(root) = &folder
-                {
-                    self.editor.renamed(root, from, to);
-                }
-                self.core.post_files.get_mut().refresh();
-                // 作業台が見ているフォルダ（チャンネルを見ている間はチャンネルのフォルダ）と、正規化して比べる。
-                let shown = self.workbench_folder();
-                if !same_folder(folder.as_deref(), shown.as_deref()) {
-                    return;
-                }
-                // ゴミ箱に入れたものは、Mac のエクスプローラーで入れたときと同じくツリーから外す
-                match &change {
-                    Change::Renamed { .. } => {}
-                    // タブは読み直しで閉じる（Mac で保存していない変更のあるタブは、捨てずに残す）
-                    Change::Trashed(path) => self.explorer.trashed(path),
-                    Change::Wrote(_) | Change::Created(_) | Change::Git => {}
-                }
-                self.explorer.refresh();
-                self.editor.reload();
-            }
+    /// 図の絵。描くのは Mac の内蔵ブラウザなので、描き終わるまで `loading` を返し、スマホが聞き直します。
+    fn diagram_for_phone(&mut self, source: &str) -> serde_json::Value {
+        use base64::Engine;
+        use serde_json::json;
+        let now = self.screen_now();
+        let texts = self.diagram_texts();
+        let drawn = self.phone_diagrams.png(source, now, &texts);
+        self.phone_diagrams.pump(&self.ctx, now);
+        match drawn {
+            None => json!({ "state": "loading" }),
+            Some(Ok(png)) => json!({
+                "state": "ready",
+                "data": base64::engine::general_purpose::STANDARD.encode(png),
+            }),
+            Some(Err(reason)) => json!({ "state": "refused", "reason": reason }),
         }
     }
 
@@ -54116,10 +54099,10 @@ mod tests {
         assert_eq!(app.core.templates.len(), 1);
         assert_eq!(app.core.templates[0].id, template.id);
         assert_eq!(app.core.templates[0].persona_prompt, "テストを直す");
-        assert_eq!(template_base_name("reviewer-12"), "reviewer");
-        assert_eq!(template_base_name("gpt-5"), "gpt");
-        assert_eq!(template_base_name("front-end"), "front-end");
-        assert_eq!(template_base_name("-3"), "-3");
+        assert_eq!(crate::core::template_base_name("reviewer-12"), "reviewer");
+        assert_eq!(crate::core::template_base_name("gpt-5"), "gpt");
+        assert_eq!(crate::core::template_base_name("front-end"), "front-end");
+        assert_eq!(crate::core::template_base_name("-3"), "-3");
     }
 
     #[test]
@@ -54438,7 +54421,11 @@ mod tests {
         // チャンネルに追加したエージェントも、選んだ顔になる。
         let id = harness.state().core.templates[0].id.clone();
         let app = harness.state_mut();
-        let copy = app.try_add_member(0, Some(&id), None).ok().unwrap().index;
+        let copy = app
+            .on_core(|core| core.try_add_member(0, Some(&id), None))
+            .ok()
+            .unwrap()
+            .index;
         assert_eq!(app.core.agents[copy].icon, Some(Avatar::Template(7)));
         // 作ったあとも、一覧から開いた窓で選び直して保存できる。
         app.open_agent_profile(&id);
@@ -62807,34 +62794,6 @@ mod picker;
 #[cfg(test)]
 #[path = "picker_tests.rs"]
 mod picker_tests;
-
-/// スマホからのエージェント定義の一覧・追加・編集。
-#[path = "phone_definitions.rs"]
-mod phone_definitions;
-
-#[path = "phone_code.rs"]
-mod phone_code;
-#[path = "phone_import.rs"]
-mod phone_import;
-/// スマホの「自分」の画面。
-#[path = "phone_me.rs"]
-mod phone_me;
-#[path = "phone_memo.rs"]
-mod phone_memo;
-#[path = "phone_settings.rs"]
-mod phone_settings;
-
-/// スマホからのチャンネルの操作（作成・編集・アーカイブと復元）。
-#[path = "phone_channel_edit.rs"]
-mod phone_channel_edit;
-
-/// スマホからのエージェントの操作（編集・アーカイブ・マスターの交代）。
-#[path = "phone_agents.rs"]
-mod phone_agents;
-
-/// スマホからの、チャンネルへのエージェントの追加。
-#[path = "phone_members.rs"]
-mod phone_members;
 
 /// チャンネルとスレッドの下書き（入力欄の場所 `ComposerKey` ごと）。
 #[path = "draft.rs"]

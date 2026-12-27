@@ -75,7 +75,7 @@ pub(crate) fn agent_settings(agent: &Agent) -> StoredTemplate {
 }
 
 impl Core {
-    /// 作る前の、空の下書き（名前は空いているもの）。Mac の窓とスマホの画面で同じ物から始める。
+    /// 作る前の、空の下書き（名前は空いているもの）。Mac のダイアログとスマホの画面で同じ物から始める。
     pub(crate) fn blank_template(&self, id: String) -> StoredTemplate {
         let now = store::now_secs();
         // 最初の 1 つは、どの接続とモデルで動くかを見て選べるよう、既定の接続とモデルを選んだ状態で始める。

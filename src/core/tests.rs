@@ -891,10 +891,18 @@ fn チャンネルのアーカイブでも_全員の_cli_と_monitor_を止め_�
     let [first, second] = dropped;
     assert_eq!(
         core.take_effects(),
-        [Effect::ArchivesChanged, first, second]
+        [
+            Effect::ArchivesChanged,
+            first,
+            second,
+            Effect::ChannelClosed {
+                channel: channel.clone(),
+                position: 0
+            }
+        ]
     );
     // 戻すと、並びはそのままで、エージェントが自分で入れた予約だけが残る。
-    core.channels.remove(0);
+    assert!(core.channels.is_empty());
     assert!(core.restore_channel(&channel).is_ok());
     assert_eq!(core.channels[0].members, keys);
     for (index, key) in keys.iter().enumerate() {
@@ -1691,10 +1699,7 @@ fn スマホからの投稿と予約は_画面が無くても進み_送り直し
         let message = serde_json::json!({ "agent": place, "text": "画面なし", "token": token, "inserted": [] });
         let (sender, mut outcome) = tokio::sync::oneshot::channel();
         let request = ra::parse_request(&message).unwrap().answered_to(sender);
-        assert!(
-            core.apply_remote_command(ra::Command::Send(request), &shown)
-                .is_none()
-        );
+        core.apply_remote_command(ra::Command::Send(request), &shown);
         outcome.try_recv().unwrap()
     };
     for (token, posts) in [("a", 1), ("a", 1), ("b", 2)] {
@@ -1705,15 +1710,67 @@ fn スマホからの投稿と予約は_画面が無くても進み_送り直し
     let ask = |core: &mut Core, message: serde_json::Value| {
         let (sender, mut answer) = tokio::sync::oneshot::channel();
         let command = ra::parse_screen_command(&message, ra::Answer::to(sender)).unwrap();
-        let left = core.apply_remote_command(command, &shown);
-        (left.is_none(), answer.try_recv().ok())
+        core.apply_remote_command(command, &shown);
+        answer.try_recv().unwrap()
     };
     let add = serde_json::json!({ "kind": "schedule_add", "agent": place, "text": "予約",
         "inserted": [], "at": 4_000_000_000_u64 });
     let done = serde_json::json!({ "state": "done" });
-    assert_eq!(ask(&mut core, add), (true, Some(done)));
+    assert_eq!(ask(&mut core, add), done);
     assert_eq!(core.scheduled.posts(Some(&channel)).len(), 1);
-    // まだ画面側で行う操作は、返事をせずに返す。
     let open = serde_json::json!({ "kind": "settings_open" });
-    assert_eq!(ask(&mut core, open), (false, None));
+    assert_eq!(ask(&mut core, open)["state"], "ready");
+}
+
+/// スマホからの操作を 1 つ行い、返事の `state` を返す。
+fn phone_state(core: &mut Core, message: serde_json::Value) -> serde_json::Value {
+    use crate::remote_app as ra;
+    let (sender, mut answer) = tokio::sync::oneshot::channel();
+    let command = ra::parse_screen_command(&message, ra::Answer::to(sender)).unwrap();
+    core.apply_remote_command(command, &Shown::default());
+    answer.try_recv().unwrap()["state"].clone()
+}
+
+/// メンバーとチャンネルのどちらをアーカイブしても、Mac からの操作と同じ後始末をする。
+#[cfg(unix)]
+#[test]
+fn スマホからのアーカイブでも_cli_と_monitor_を止め_再開の予約を取り消す() {
+    for whole in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, channel) = core_with_agent(dir.path());
+        let member = core.add_agent(Some(dir.path().to_owned()), &channel);
+        core.invite(0, member);
+        let key = core.agents[member].key.clone();
+        let (monitor, command) = keep_running(&mut core, member, dir.path());
+        let now = crate::store::now_secs();
+        for by in [By::UsageLimit, By::Update, By::Resume] {
+            let added = core.scheduled.add(&key, "続けて", now + 600, by, now);
+            added.unwrap();
+        }
+        let archive = if whole {
+            serde_json::json!({ "kind": "channel_archive", "channel": channel })
+        } else {
+            serde_json::json!({ "kind": "agent_archive", "agent": key })
+        };
+        // 作業中なら断り、何も止めない。
+        core.agents[member].busy = true;
+        assert_eq!(phone_state(&mut core, archive.clone()), "refused");
+        core.agents[member].busy = false;
+        assert!(core.agents[member].live.is_open() && core.background.is_running(&monitor));
+        assert_eq!(core.scheduled.list(Some(&key)).len(), 3);
+
+        assert_eq!(phone_state(&mut core, archive.clone()), "done");
+        assert_eq!(phone_state(&mut core, archive), "gone");
+        let agent = &core.agents[member];
+        assert!(agent.archived && !agent.live.is_open());
+        assert_eq!(agent.mcp.running_count(), 0);
+        crate::test_wait::until("monitor の終了", || {
+            !core.background.is_running(&monitor)
+        });
+        assert!(core.background.is_running(&command));
+        let left = core.scheduled.list(Some(&key)).into_iter();
+        assert_eq!(left.filter(|left| left.by != By::Background).count(), 0);
+        assert_eq!(core.channels.is_empty(), whole);
+        core.background.stop_agent(&key);
+    }
 }

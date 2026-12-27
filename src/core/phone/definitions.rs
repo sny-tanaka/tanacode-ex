@@ -6,11 +6,16 @@
 //! - 受け取った値は、Mac の「エージェントを追加」の画面で選べる値かをここで検証します。不正なら保存せずに項目と理由を返します。
 //! - 同じ定義が Mac や別のスマホで先に変更されていたら（開いたときの識別子が現在と違う）、保存せずに上書きするかを尋ねます。
 //! - 編集画面に出さない項目（ファイルの人格・無効にした各社のツール）は現在の値を保ちます。
-//!
-//! `app` の子のモジュールです。
 
-use super::*;
-use crate::remote_app::{DefinitionDeed, DefinitionDraft, DefinitionRequest};
+use crate::{
+    ProviderKind,
+    avatar_id::{self, Avatar},
+    channel::{self, Member},
+    core::{Command, Core, PersonaImport, agent_settings, template_avatar},
+    provider,
+    remote_app::{DefinitionDeed, DefinitionDraft, DefinitionRequest},
+    store::{self, StoredTemplate},
+};
 use serde_json::{Value, json};
 
 /// 指示の長さの上限（字）。
@@ -24,47 +29,45 @@ struct Refusal {
     reason: String,
 }
 
-impl TanacodeApp {
+impl Core {
     pub(super) fn answer_definition_request(&mut self, request: &DefinitionRequest) {
         let value = match &request.deed {
             DefinitionDeed::List => self.definition_list(),
             DefinitionDeed::Personas => self.personas_for_phone(),
             DefinitionDeed::Persona { id } => {
-                let imports = self.core.persona_imports();
+                let imports = self.persona_imports();
                 match imports.iter().find(|import| persona_id(import) == *id) {
                     Some(import) => {
-                        let mut draft = self.core.blank_template(store::new_id());
-                        self.core.import_persona(&mut draft, &import.persona);
+                        let mut draft = self.blank_template(store::new_id());
+                        self.import_persona(&mut draft, &import.persona);
                         self.definition_form(&draft, false)
                     }
                     None => json!({ "state": "gone" }),
                 }
             }
             DefinitionDeed::Picture { data } => {
-                match self.import_for_phone(data, self.core.avatars_dir.clone()) {
+                match self.import_for_phone(data, self.avatars_dir.clone()) {
                     Ok(image) => self.picture_for_phone(&image),
                     Err(reason) => json!({ "state": "refused", "reason": reason }),
                 }
             }
             DefinitionDeed::Delete { id } => {
-                if self.core.template(id).is_none() {
+                if self.template(id).is_none() {
                     json!({ "state": "gone" })
                 } else {
-                    self.delete_template(id);
+                    let _ = self.run(Command::DeleteTemplate { id: id.clone() });
                     json!({ "state": "done" })
                 }
             }
             DefinitionDeed::Open { id } => match id {
-                Some(id) => match self.core.template(id) {
+                Some(id) => match self.template(id) {
                     Some(template) => self.definition_form(template, true),
                     None => json!({ "state": "gone" }),
                 },
-                None => self.definition_form(&self.core.blank_template(store::new_id()), false),
+                None => self.definition_form(&self.blank_template(store::new_id()), false),
             },
-            DefinitionDeed::OpenAgent { agent } => match self.core.live_agent(agent) {
-                Some(index) => {
-                    self.definition_form(&agent_settings(&self.core.agents[index]), true)
-                }
+            DefinitionDeed::OpenAgent { agent } => match self.live_agent(agent) {
+                Some(index) => self.definition_form(&agent_settings(&self.agents[index]), true),
                 None => json!({ "state": "gone" }),
             },
             DefinitionDeed::Models { connection, reload } => {
@@ -79,7 +82,6 @@ impl TanacodeApp {
     /// 一覧（並びは Mac と同じ）と、その顔。
     pub(super) fn definition_list(&self) -> Value {
         let rows: Vec<Value> = self
-            .core
             .templates
             .iter()
             .map(|template| {
@@ -93,13 +95,12 @@ impl TanacodeApp {
                 })
             })
             .collect();
-        json!({ "definitions": rows, "faces": self.definition_faces(self.core.templates.iter()) })
+        json!({ "definitions": rows, "faces": self.definition_faces(self.templates.iter()) })
     }
 
     /// 取り込めるファイルの定義。
     fn personas_for_phone(&self) -> Value {
         let rows: Vec<Value> = self
-            .core
             .persona_imports()
             .iter()
             .map(|import| {
@@ -115,11 +116,11 @@ impl TanacodeApp {
     /// スマホから取り込んだ画像の、アイコンの ID と顔。保存で受け取れるよう覚えておく。
     fn picture_for_phone(&mut self, image: &str) -> Value {
         let icon = Avatar::Image(image.to_owned());
-        self.phone_pictures.insert(icon.id());
+        self.phone.pictures.insert(icon.id());
         json!({
             "state": "done",
             "icon": icon.id(),
-            "face": crate::face_image::avatar_url(&icon, 0, self.core.avatars_dir.as_deref()),
+            "face": crate::face_image::avatar_url(&icon, 0, self.avatars_dir.as_deref()),
         })
     }
 
@@ -135,20 +136,20 @@ impl TanacodeApp {
                 json!(crate::face_image::avatar_url(
                     &avatar,
                     fallback,
-                    self.core.avatars_dir.as_deref()
+                    self.avatars_dir.as_deref()
                 ))
             });
         }
         faces
     }
 
-    /// 編集の画面に出す形。Mac の窓と同じく、消えた接続とそのモデル、今の接続で選べないエフォートは外して出す。
+    /// 編集の画面に出す形。Mac のダイアログと同じく、消えた接続とそのモデル、今の接続で選べないエフォートは外して出す。
     fn shown_definition(&self, template: &StoredTemplate) -> StoredTemplate {
         let mut shown = template.clone();
         let found = shown
             .connection_id
             .as_deref()
-            .is_some_and(|id| self.core.connection_profile(id).is_some());
+            .is_some_and(|id| self.connection_profile(id).is_some());
         if !found || shown.model.is_none() {
             shown.connection_id = None;
             shown.model = None;
@@ -164,8 +165,8 @@ impl TanacodeApp {
     /// 選んだ接続（選んでいなければ既定の接続）の種類。
     fn definition_kind(&self, connection: Option<&str>) -> Option<ProviderKind> {
         match connection {
-            Some(id) => self.core.connection_profile(id),
-            None => self.core.default_connection(),
+            Some(id) => self.connection_profile(id),
+            None => self.default_connection(),
         }
         .map(|profile| profile.kind)
     }
@@ -175,35 +176,35 @@ impl TanacodeApp {
     fn definition_form(&self, template: &StoredTemplate, saved: bool) -> Value {
         let version = saved.then(|| definition_version(template));
         let shown = self.shown_definition(template);
-        let default = self.core.default_connection();
+        let default = self.default_connection();
         let follow = match default {
             Some(profile) => format!(
                 "{} ({})",
-                self.core.l.t("template_default_connection"),
+                self.l.t("template_default_connection"),
                 profile.name
             ),
-            None => self.core.l.t("template_default_connection"),
+            None => self.l.t("template_default_connection"),
         };
-        let efforts =
-            |kind: Option<ProviderKind>| -> Vec<Value> {
-                let known = kind.map(provider::efforts).unwrap_or_default();
-                std::iter::once(json!({ "id": null, "label": self.core.effort_follow_label(kind) }))
-                    .chain(known.iter().map(
-                        |effort| json!({ "id": effort, "label": self.core.effort_label(effort) }),
-                    ))
-                    .collect()
-            };
+        let efforts = |kind: Option<ProviderKind>| -> Vec<Value> {
+            let known = kind.map(provider::efforts).unwrap_or_default();
+            std::iter::once(json!({ "id": null, "label": self.effort_follow_label(kind) }))
+                .chain(
+                    known
+                        .iter()
+                        .map(|effort| json!({ "id": effort, "label": self.effort_label(effort) })),
+                )
+                .collect()
+        };
         let connections: Vec<Value> = std::iter::once(json!({
             "id": null,
             "label": follow,
             // 既定の接続のままなら、モデルも設定の既定（選べない）。
-            "model": self
-                .core.l
+            "model": self.l
                 .t("template_default_model")
-                .replace("{model}", self.core.model.trim()),
+                .replace("{model}", self.model.trim()),
             "efforts": efforts(default.map(|profile| profile.kind)),
         }))
-        .chain(self.core.settings.connections.iter().map(|profile| {
+        .chain(self.settings.connections.iter().map(|profile| {
             json!({
                 "id": profile.id,
                 "label": profile.name,
@@ -212,7 +213,7 @@ impl TanacodeApp {
         }))
         .collect();
         // 選べる顔: 同梱の物と、この定義に今ついている取り込んだ画像。
-        let bundled: Vec<StoredTemplate> = (0..avatar::TEMPLATES)
+        let bundled: Vec<StoredTemplate> = (0..avatar_id::TEMPLATES)
             .map(|index| StoredTemplate {
                 icon: Some(Avatar::Template(index).id()),
                 ..shown.clone()
@@ -250,34 +251,34 @@ impl TanacodeApp {
 
     /// 接続のモデルの一覧。まだ読んでいなければ読み始めて「読んでいる」と返し、スマホが少し待って聞き直す。
     fn definition_models(&mut self, connection: &str, reload: bool) -> Value {
-        if self.core.connection_profile(connection).is_none() {
+        if self.connection_profile(connection).is_none() {
             return json!({ "state": "gone" });
         }
-        if !self.core.models_pending.contains(connection) {
-            match self.core.models_by_connection.get(connection) {
+        if !self.models_pending.contains(connection) {
+            match self.models_by_connection.get(connection) {
                 Some(Ok(models)) if !reload => {
                     return json!({ "state": "ready", "models": models });
                 }
                 Some(Err(_)) if !reload => {
-                    let asleep = self.core.servers_asleep.contains(connection);
+                    let asleep = self.servers_asleep.contains(connection);
                     return json!({ "state": if asleep { "asleep" } else { "failed" } });
                 }
-                _ => self.core.load_models(connection, reload),
+                _ => self.load_models(connection, reload),
             }
         }
         json!({ "state": "loading" })
     }
 
     fn save_definition(&mut self, draft: &DefinitionDraft) -> Value {
-        let before = self.core.template(&draft.id).cloned();
+        let before = self.template(&draft.id).cloned();
         if before.is_none() && draft.version.is_some() {
             return json!({ "state": "gone" });
         }
         let name = |name: &str| {
             if !channel::valid_name(name) {
-                Err(self.core.l.t("name_invalid"))
-            } else if self.core.template_name_taken(&draft.id, name) {
-                Err(self.core.l.t("name_taken"))
+                Err(self.l.t("name_invalid"))
+            } else if self.template_name_taken(&draft.id, name) {
+                Err(self.l.t("name_taken"))
             } else {
                 Ok(())
             }
@@ -308,22 +309,22 @@ impl TanacodeApp {
             after.created_at = now;
             after.updated_at = now;
         }
-        if self.store_template(after) {
+        if self.run(Command::SaveTemplate(Box::new(after))).is_ok() {
             json!({ "state": "saved" })
         } else {
-            json!({ "state": "refused", "field": "", "reason": self.core.l.t("remote_app_def_save_failed") })
+            json!({ "state": "refused", "field": "", "reason": self.l.t("remote_app_def_save_failed") })
         }
     }
 
     /// チャンネルのエージェントの設定を、届いた値に変えます。名前は同じチャンネルのメンバーと重ならないこと。
     /// ほかの検証と、先に変わっていたときの扱いは、定義の保存と同じです。
     fn save_agent_settings(&mut self, draft: &DefinitionDraft) -> Value {
-        let Some(index) = self.core.live_agent(&draft.id) else {
+        let Some(index) = self.live_agent(&draft.id) else {
             return json!({ "state": "gone" });
         };
-        let before = agent_settings(&self.core.agents[index]);
-        let home = &self.core.agents[index].channel;
-        let name = |name: &str| self.core.check_name(name, home, Some(index));
+        let before = agent_settings(&self.agents[index]);
+        let home = &self.agents[index].channel;
+        let name = |name: &str| self.check_name(name, home, Some(index));
         let after = match self.checked_definition(Some(&before), draft, name) {
             Ok(after) => after,
             Err(Refusal { field, reason }) => {
@@ -354,7 +355,7 @@ impl TanacodeApp {
     ) -> Result<StoredTemplate, Refusal> {
         let refuse = |field: &'static str, key: &str| Refusal {
             field,
-            reason: self.core.l.t(key),
+            reason: self.l.t(key),
         };
         let name = draft.name.trim().trim_start_matches('@');
         check_name(name).map_err(|reason| Refusal {
@@ -365,7 +366,7 @@ impl TanacodeApp {
         let kept = before.and_then(|before| before.icon.as_ref());
         if let Some(icon) = &draft.icon
             && kept != Some(icon)
-            && !self.phone_pictures.contains(icon)
+            && !self.phone.pictures.contains(icon)
             && !matches!(Avatar::from_id(icon), Some(Avatar::Template(_)))
         {
             return Err(refuse("icon", "remote_app_def_icon_gone"));
@@ -378,11 +379,11 @@ impl TanacodeApp {
             // 既定の接続なら、モデルも設定の既定。
             None => None,
             Some(id) => {
-                if self.core.connection_profile(id).is_none() {
+                if self.connection_profile(id).is_none() {
                     return Err(refuse("connection", "remote_app_def_connection_gone"));
                 }
                 // 選べるのは一覧にあるモデルだけ。今のモデルは、一覧から無くなっていてもそのままにできる。
-                let listed = |model: &String| match self.core.models_by_connection.get(id) {
+                let listed = |model: &String| match self.models_by_connection.get(id) {
                     Some(Ok(models)) => models.contains(model),
                     _ => false,
                 };
@@ -413,7 +414,7 @@ impl TanacodeApp {
         };
         let base = before
             .cloned()
-            .unwrap_or_else(|| self.core.blank_template(draft.id.clone()));
+            .unwrap_or_else(|| self.blank_template(draft.id.clone()));
         Ok(StoredTemplate {
             name: name.to_owned(),
             icon: draft.icon.clone(),

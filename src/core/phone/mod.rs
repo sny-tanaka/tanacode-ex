@@ -3,22 +3,32 @@
 //! 公開するのは、つながっている間だけです。中身を作るのは、スマホが開いている物と、先に作っておく一覧（`LISTS_AHEAD`）
 //! だけです。
 //!
-//! スマホからの操作は、ここ（`Core::apply_remote_command`）で 1 件ずつ行います。まだ画面側にある操作は `ScreenCommand` で返します。
+//! スマホからの操作は、ここ（`Core::apply_remote_command`）で 1 件ずつ行います。画面が必要な所
+//! （図を描く、エディタを読み直すなど）だけを `Effect` で頼みます。
 
+mod agents;
 mod asks;
+mod channels;
+mod code;
+mod definitions;
 mod heads;
+mod imports;
+mod me;
+mod members;
+mod memo;
 mod places;
 mod posts;
 mod queue;
 mod requests;
 mod schedule;
+mod settings;
 mod talk;
 mod tools;
 
 pub(crate) use places::{PhonePermission, card_id, phone_questions};
 
 use super::{
-    Agent, ChatItem, Core, PendingPermission, PendingQuestion, SYNC_TICK, Shown, ToolState,
+    Agent, ChatItem, Core, Effect, PendingPermission, PendingQuestion, SYNC_TICK, Shown, ToolState,
     aside_title, for_phone, is_aside_like, permission_plain, permission_title_key, quotable,
     remote_card_id, row_name, sent_files_notice, this_run,
 };
@@ -49,6 +59,8 @@ pub(crate) struct Phone {
     resynced_at: f64,
     /// 送る物ごとの印と結果（`requests::PHONE_SENDS_KEPT` 件まで）。同じ物がもう一度届いたら、始めずに前の結果を返す。
     sends: VecDeque<(String, crate::remote_app::SendOutcome)>,
+    /// スマホから取り込んだ、エージェント定義の画像（アイコンの ID）。保存のときに受け取ってよい物。
+    pictures: HashSet<String>,
     /// 自分のアイコン（ID と data URL）。アイコンが変わるまで使い回す。
     pub user_icon: std::cell::RefCell<Option<(String, Arc<str>)>>,
 }
@@ -63,36 +75,15 @@ impl Default for Phone {
             resync: 0,
             resynced_at: f64::NEG_INFINITY,
             sends: VecDeque::new(),
+            pictures: HashSet::new(),
             user_icon: Default::default(),
         }
     }
 }
 
-/// スマホからの操作のうち、まだ画面側（`phone_*.rs`）で行う物。
-pub(crate) enum ScreenCommand {
-    Definition(ra::DefinitionRequest),
-    Member(ra::MemberRequest),
-    Agent(ra::AgentRequest),
-    Channel(ra::ChannelRequest),
-    Me(ra::MeRequest),
-    Memo(ra::MemoRequest),
-    Code(ra::CodeRequest),
-    Settings(ra::SettingsRequest),
-    Import(ra::ImportRequest),
-    /// スマホがエージェントの作業フォルダのファイルを変えた。
-    FilesChanged {
-        agent: String,
-        change: crate::remote_contents::Change,
-    },
-}
-
 impl Core {
-    /// スマホからの操作を 1 つ行い、返事をします。画面側で行う操作なら、何もせずに返します。
-    pub(crate) fn apply_remote_command(
-        &mut self,
-        command: ra::Command,
-        shown: &Shown,
-    ) -> Option<ScreenCommand> {
+    /// スマホからの操作を 1 つ行い、返事をします。
+    pub(crate) fn apply_remote_command(&mut self, command: ra::Command, shown: &Shown) {
         use ra::Command;
         match command {
             Command::Missed(notice) => self.push_missed(notice),
@@ -136,20 +127,32 @@ impl Core {
                     answer: ra::Answer::default(),
                 });
             }
-            Command::Definition(request) => return Some(ScreenCommand::Definition(request)),
-            Command::Member(request) => return Some(ScreenCommand::Member(request)),
-            Command::Agent(request) => return Some(ScreenCommand::Agent(request)),
-            Command::Channel(request) => return Some(ScreenCommand::Channel(request)),
-            Command::Me(request) => return Some(ScreenCommand::Me(request)),
-            Command::Memo(request) => return Some(ScreenCommand::Memo(request)),
-            Command::Code(request) => return Some(ScreenCommand::Code(request)),
-            Command::Settings(request) => return Some(ScreenCommand::Settings(request)),
-            Command::Import(request) => return Some(ScreenCommand::Import(request)),
-            Command::FilesChanged { agent, change } => {
-                return Some(ScreenCommand::FilesChanged { agent, change });
-            }
+            Command::Definition(request) => self.answer_definition_request(&request),
+            Command::Member(request) => self.answer_member_request(&request),
+            Command::Agent(request) => self.answer_agent_request(&request, shown),
+            Command::Channel(request) => self.answer_channel_request(&request, shown),
+            Command::Me(request) => self.answer_me_request(&request, shown),
+            Command::Memo(request) => self.answer_memo_request(&request),
+            Command::Code(request) => self.answer_code_request(&request, shown),
+            Command::Settings(request) => self.answer_settings_request(&request, shown),
+            Command::Import(request) => self.answer_import_request(&request),
+            Command::FilesChanged { agent, change } => self.phone_changed_files(&agent, change),
         }
-        None
+    }
+
+    /// スマホがエージェントの作業フォルダのファイルを変えた。`place` は、エージェントの鍵か、開いていた場所です。
+    fn phone_changed_files(&mut self, place: &str, change: crate::remote_contents::Change) {
+        // エクスプローラーとエディタには、変えたエージェントの（チャンネルとスレッドで開いたファイルなら、チャンネルの）
+        // 作業フォルダを添えて伝える。
+        let folder = match ra::PhonePlace::parse(place) {
+            Some(place) => self.phone_workspace(&place).map(|found| found.root),
+            None => match self.live_agent(place) {
+                Some(index) => self.agents[index].workspace.clone(),
+                None => return,
+            },
+        };
+        self.post_files.get_mut().refresh();
+        self.effects.push(Effect::FilesChanged { folder, change });
     }
 
     /// スマホがつながっている間、一覧と会話を出します。`selected` は、Mac で選んでいるエージェントの位置です。

@@ -4,15 +4,20 @@
 //!   変えた行の ID と値だけを受け取ります。知らない ID と選べない値は断ります。
 //! - キー・URL・設定フォルダは送りません（接続は名前と ID だけ）。キーの入力とログイン・リモート操作・アプリの更新は、Mac の
 //!   設定だけにあります。
-//!
-//! `app` の子のモジュールです。
 
-use super::*;
-use crate::archive_retention::Retention;
-use crate::core::{
-    CliError, ProblemLevel, SectionPlace, failure_text, plugin_sections, short_folder_name,
+use crate::{
+    ProviderKind,
+    archive_retention::Retention,
+    compact, context_window,
+    core::{
+        CliError, Core, Effect, ProblemLevel, SectionPlace, Shown, failure_text, plugin_sections,
+        short_folder_name,
+    },
+    permission, provider,
+    remote_app::{SettingsDeed, SettingsRequest},
+    settings,
+    tool_groups::{self, ToolGroup},
 };
-use crate::remote_app::{SettingsDeed, SettingsRequest};
 use serde_json::{Value, json};
 
 fn refused(reason: String) -> Value {
@@ -37,12 +42,12 @@ fn note(text: String) -> Value {
     json!({ "type": "note", "text": text })
 }
 
-impl TanacodeApp {
-    pub(super) fn answer_settings_request(&mut self, request: &SettingsRequest, now: f64) {
+impl Core {
+    pub(super) fn answer_settings_request(&mut self, request: &SettingsRequest, shown: &Shown) {
         let value = match &request.deed {
-            SettingsDeed::Open => self.settings_for_phone(now),
+            SettingsDeed::Open => self.settings_for_phone(shown),
             SettingsDeed::Set { id, value } => self
-                .set_from_phone(id, value, now)
+                .set_from_phone(id, value, shown)
                 .unwrap_or_else(|| json!({ "state": "gone" })),
             SettingsDeed::Host { host, on } => self.set_host_from_phone(host, *on),
             SettingsDeed::Model {
@@ -55,17 +60,18 @@ impl TanacodeApp {
                 connection.as_deref(),
                 model.as_deref(),
                 effort.as_deref(),
+                shown,
             ),
             SettingsDeed::CheckPlugins => {
-                self.on_core(Core::recheck_all_plugin_folders);
+                self.recheck_all_plugin_folders();
                 json!({ "state": "done" })
             }
         };
         request.answer.send(value);
     }
 
-    fn settings_for_phone(&mut self, now: f64) -> Value {
-        let t = |key: &str| self.core.l.t(key);
+    fn settings_for_phone(&mut self, shown: &Shown) -> Value {
+        let t = |key: &str| self.l.t(key);
         let blank = String::new;
         let mut sections = vec![
             json!({ "id": "model", "title": t("default_connection_model"), "rows": [
@@ -84,12 +90,12 @@ impl TanacodeApp {
                 ((*id).to_owned(), name)
             })
             .collect();
-        let language = self.core.settings.language.clone();
+        let language = self.settings.language.clone();
         sections.push(json!({ "id": "language", "title": t("language"), "rows": [
             choice("language", t("language"), &language, languages),
         ] }));
         sections.push(json!({ "id": "notifications", "title": t("notifications"), "rows": [
-            switch("notifications", t("notifications_on"), blank(), self.core.settings.notifications, false),
+            switch("notifications", t("notifications_on"), blank(), self.settings.notifications, false),
         ] }));
         sections.push(
             json!({ "id": "usage", "title": t("usage_resume_section"), "rows": [
@@ -97,19 +103,19 @@ impl TanacodeApp {
                 "usage_resume",
                 t("usage_resume_on"),
                 t("usage_resume_detail"),
-                self.core.settings.usage_resume,
+                self.settings.usage_resume,
                 false,
             ),
         ] }),
         );
-        let translates = self.core.translations.borrow().available();
+        let translates = self.translations.borrow().available();
         sections.push(
             json!({ "id": "translate", "title": t("translate_section"), "rows": [
             switch(
                 "auto_translate",
                 t("auto_translate"),
                 t(if translates { "auto_translate_detail" } else { "auto_translate_unavailable" }),
-                self.core.settings.auto_translate,
+                self.settings.auto_translate,
                 !translates,
             ),
         ] }),
@@ -134,8 +140,8 @@ impl TanacodeApp {
                 (minutes.to_string(), name)
             })
             .collect();
-        let auto = self.core.settings.auto_compact.to_string();
-        let idle = self.core.settings.live_idle_minutes.to_string();
+        let auto = self.settings.auto_compact.to_string();
+        let idle = self.settings.live_idle_minutes.to_string();
         sections.push(
             json!({ "id": "compact", "title": t("auto_compact"), "rows": [
             choice("auto_compact", t("auto_compact"), &auto, percents),
@@ -143,8 +149,8 @@ impl TanacodeApp {
                 "type": "number",
                 "id": "context_window",
                 "label": t("context_window"),
-                "value": self.core.settings.context_window,
-                "hint": context_window::choose(self.current_kind(), None, None).to_string(),
+                "value": self.settings.context_window,
+                "hint": context_window::choose(self.selected_kind(shown), None, None).to_string(),
             },
             note(t("auto_compact_help")),
             choice("live_idle", t("live_idle"), &idle, idles),
@@ -155,7 +161,7 @@ impl TanacodeApp {
             self.model_row(true),
             note(t("judge_model_help")),
         ] }));
-        let groups = &self.core.settings.tool_groups_off;
+        let groups = &self.settings.tool_groups_off;
         let mut rows: Vec<Value> = ToolGroup::ALL
             .iter()
             .map(|group| {
@@ -177,7 +183,7 @@ impl TanacodeApp {
                     &format!("always_allow:{tool}"),
                     t(key),
                     blank(),
-                    self.core.settings.always_allow.contains(*tool),
+                    self.settings.always_allow.contains(*tool),
                     !group.is_on(groups),
                 )
             })
@@ -190,79 +196,87 @@ impl TanacodeApp {
             {
                 "type": "hosts",
                 "fixed": crate::browser_hosts::defaults().collect::<Vec<_>>(),
-                "hosts": self.core.settings.browser_hosts,
+                "hosts": self.settings.browser_hosts,
             },
         ] }),
         );
         let plugins = self.plugins_for_phone();
-        let retention = self.retention_for_phone(now);
+        let retention = self.retention_for_phone(shown.now);
         sections.insert(6, retention);
         sections.push(plugins);
         json!({ "state": "ready", "sections": sections })
     }
 
+    /// Mac で選んでいるエージェントの接続の種類（コンテキストの大きさの既定を決めるのに使う）。
+    fn selected_kind(&self, shown: &Shown) -> ProviderKind {
+        let selected = shown.selected.as_deref();
+        selected
+            .and_then(|key| self.agent_index(key))
+            .and_then(|index| self.agent_connection(index))
+            .map_or(ProviderKind::Ollama, |(profile, _)| profile.kind)
+    }
+
     /// 古いアーカイブの削除の区切り。
     fn retention_for_phone(&mut self, now: f64) -> Value {
-        let preview = self.core.archive_preview(now);
+        let preview = self.archive_preview(now);
         let options = Retention::ALL
             .iter()
             .map(|&retention| {
                 let id = retention.id().to_owned();
-                (id, self.core.retention_label(retention, &preview))
+                (id, self.retention_label(retention, &preview))
             })
             .collect();
         let chosen = self
-            .core
             .settings
             .archive_retention
             .unwrap_or(Retention::Never)
             .id();
-        let title = self.core.l.t("archive_retention");
+        let title = self.l.t("archive_retention");
         let mut rows = vec![choice("archive_retention", title.clone(), chosen, options)];
-        rows.extend(self.core.retention_lines(&preview).into_iter().map(note));
+        rows.extend(self.retention_lines(&preview).into_iter().map(note));
         json!({ "id": "archive", "title": title, "rows": rows })
     }
 
     /// 接続とモデルの行（`judge` なら判定に使うモデル、そうでなければ既定）。
     fn model_row(&self, judge: bool) -> Value {
         // 判定はエフォートを選ばず、「エージェントと同じ」も選べる。
-        let same = judge.then(|| json!({ "id": null, "label": self.core.l.t("judge_model_same") }));
+        let same = judge.then(|| json!({ "id": null, "label": self.l.t("judge_model_same") }));
         let connections: Vec<Value> = same
             .into_iter()
-            .chain(self.core.settings.connections.iter().map(|profile| {
+            .chain(self.settings.connections.iter().map(|profile| {
                 if judge {
                     return json!({ "id": profile.id, "label": profile.name });
                 }
-                let follow = json!({ "id": null, "label": self.core.l.t("effort_default") });
+                let follow = json!({ "id": null, "label": self.l.t("effort_default") });
                 let efforts: Vec<Value> = std::iter::once(follow)
                     .chain(
                         provider::efforts(profile.kind)
                             .iter()
-                            .map(|id| json!({ "id": id, "label": self.core.effort_label(id) })),
+                            .map(|id| json!({ "id": id, "label": self.effort_label(id) })),
                     )
                     .collect();
                 json!({ "id": profile.id, "label": profile.name, "efforts": efforts })
             }))
             .collect();
-        let (connection, model, effort) =
-            if judge {
-                let chosen =
-                    self.core.settings.judge_model.as_ref().filter(|chosen| {
-                        self.core.connection_profile(&chosen.connection).is_some()
-                    });
-                (
-                    chosen.map(|chosen| chosen.connection.clone()),
-                    chosen.map(|chosen| chosen.model.clone()),
-                    None,
-                )
-            } else {
-                let profile = self.core.default_connection();
-                (
-                    profile.map(|profile| profile.id.clone()),
-                    Some(self.core.model.clone()).filter(|model| !model.is_empty()),
-                    profile.and_then(|profile| self.core.default_effort(profile.kind)),
-                )
-            };
+        let (connection, model, effort) = if judge {
+            let chosen = self
+                .settings
+                .judge_model
+                .as_ref()
+                .filter(|chosen| self.connection_profile(&chosen.connection).is_some());
+            (
+                chosen.map(|chosen| chosen.connection.clone()),
+                chosen.map(|chosen| chosen.model.clone()),
+                None,
+            )
+        } else {
+            let profile = self.default_connection();
+            (
+                profile.map(|profile| profile.id.clone()),
+                Some(self.model.clone()).filter(|model| !model.is_empty()),
+                profile.and_then(|profile| self.default_effort(profile.kind)),
+            )
+        };
         json!({
             "type": "model",
             "judge": judge,
@@ -275,15 +289,14 @@ impl TanacodeApp {
 
     /// 読み込めなかったプラグインの区切り。
     fn plugins_for_phone(&self) -> Value {
-        let l = &self.core.l;
+        let l = &self.l;
         let mut rows = vec![note(l.t("plugins_in_terminal"))];
-        if self.core.plugins.folders.is_empty() {
+        if self.plugins.folders.is_empty() {
             rows.push(note(l.t("mcp_no_workspace")));
         } else {
-            rows.push(json!({ "type": "check_plugins", "busy": self.core.plugins.busy() }));
-            let shown = plugin_sections(l, &self.core.plugins);
+            rows.push(json!({ "type": "check_plugins", "busy": self.plugins.busy() }));
+            let shown = plugin_sections(l, &self.plugins);
             let all_read = self
-                .core
                 .plugins
                 .folders
                 .values()
@@ -325,38 +338,38 @@ impl TanacodeApp {
     }
 
     /// 1 つの行を変えます（知らない ID か、選べない値なら `None`）。
-    fn set_from_phone(&mut self, id: &str, value: &Value, now: f64) -> Option<Value> {
+    fn set_from_phone(&mut self, id: &str, value: &Value, shown: &Shown) -> Option<Value> {
         let on = value.as_bool();
         match id {
             "language" => {
                 let language = value
                     .as_str()
                     .filter(|id| settings::LANGUAGES.contains(id))?;
-                self.set_language(language.to_owned());
+                let _ = self.set_language(language.to_owned());
             }
             "notifications" => {
-                self.core.settings.notifications = on?;
-                self.save_settings();
+                self.settings.notifications = on?;
+                let _ = self.save_settings();
             }
             "usage_resume" => self.set_usage_resume(on?),
             "auto_translate" => {
-                let on = on.filter(|_| self.core.translations.borrow().available())?;
-                self.core.settings.auto_translate = on;
-                self.core.translations.get_mut().set_auto(on);
-                self.save_settings();
+                let on = on.filter(|_| self.translations.borrow().available())?;
+                self.settings.auto_translate = on;
+                self.translations.get_mut().set_auto(on);
+                let _ = self.save_settings();
             }
             "auto_compact" => {
                 let percent = value.as_str()?.parse().ok()?;
                 compact::AUTO_PERCENTS.contains(&percent).then_some(())?;
-                self.core.settings.auto_compact = percent;
-                self.save_settings();
+                self.settings.auto_compact = percent;
+                let _ = self.save_settings();
             }
             "live_idle" => {
                 let minutes = value.as_str()?.parse().ok()?;
                 let known = &crate::provider::LIVE_IDLE_CHOICES;
                 known.contains(&minutes).then_some(())?;
-                self.core.settings.live_idle_minutes = minutes;
-                self.save_settings();
+                self.settings.live_idle_minutes = minutes;
+                let _ = self.save_settings();
             }
             "context_window" => {
                 let window = match value {
@@ -364,17 +377,15 @@ impl TanacodeApp {
                     value => Some(usize::try_from(value.as_u64()?).ok()?),
                 };
                 if window.is_some_and(|window| !(1_000..=1_000_000_000).contains(&window)) {
-                    return Some(refused(self.core.l.t("phone_context_window_range")));
+                    return Some(refused(self.l.t("phone_context_window_range")));
                 }
-                self.core.settings.context_window = window;
-                // Mac の設定の欄の字も合わせる。
-                self.context_window_input =
-                    window.map_or_else(String::new, |window| window.to_string());
-                self.save_settings();
+                self.settings.context_window = window;
+                self.effects.push(Effect::ContextWindowChanged);
+                let _ = self.save_settings();
             }
             "archive_retention" => {
                 let retention = Retention::from_id(value.as_str()?)?;
-                self.set_archive_retention(Some(retention), now);
+                self.set_archive_retention(Some(retention), shown.now);
             }
             id => {
                 let (kind, name) = id.split_once(':')?;
@@ -383,8 +394,8 @@ impl TanacodeApp {
                         let group = ToolGroup::ALL
                             .into_iter()
                             .find(|group| group.id() == name)?;
-                        if tool_groups::set(&mut self.core.settings.tool_groups_off, group, on?) {
-                            self.save_settings();
+                        if tool_groups::set(&mut self.settings.tool_groups_off, group, on?) {
+                            let _ = self.save_settings();
                         }
                     }
                     "always_allow" => {
@@ -402,12 +413,12 @@ impl TanacodeApp {
 
     /// 内蔵ブラウザで許可するサイトを足すか外します。
     fn set_host_from_phone(&mut self, host: &str, on: bool) -> Value {
-        let mut hosts = self.core.settings.browser_hosts.clone();
+        let mut hosts = self.settings.browser_hosts.clone();
         if on {
             if let Some(host) = crate::browser_hosts::normalize(host)
                 .filter(|host| crate::browser_hosts::is_default(host))
             {
-                let text = self.core.l.t("browser_hosts_already_default");
+                let text = self.l.t("browser_hosts_already_default");
                 return refused(text.replace("{host}", &host));
             }
             hosts.push(host.to_owned());
@@ -417,8 +428,7 @@ impl TanacodeApp {
         match self.set_browser_hosts(&hosts) {
             Ok(()) => json!({ "state": "done" }),
             Err(bad) => refused(
-                self.core
-                    .l
+                self.l
                     .t("browser_hosts_invalid")
                     .replace("{input}", &bad.join(", ")),
             ),
@@ -432,6 +442,7 @@ impl TanacodeApp {
         connection: Option<&str>,
         model: Option<&str>,
         effort: Option<&str>,
+        shown: &Shown,
     ) -> Value {
         let done = json!({ "state": "done" });
         let Some(id) = connection else {
@@ -439,50 +450,46 @@ impl TanacodeApp {
             if !judge {
                 return json!({ "state": "gone" });
             }
-            self.judge_connection_pending = None;
-            self.core.settings.judge_model = None;
-            self.save_settings();
+            self.effects.push(Effect::JudgeModelChosen);
+            self.settings.judge_model = None;
+            let _ = self.save_settings();
             return done;
         };
-        let Some(kind) = self.core.connection_profile(id).map(|profile| profile.kind) else {
+        let Some(kind) = self.connection_profile(id).map(|profile| profile.kind) else {
             return json!({ "state": "gone" });
         };
         // 一覧を読めているなら、その中のモデルだけを受ける（今のモデルは、一覧に無くても選んだままにできる）。
         let current = if judge {
-            let chosen = self.core.settings.judge_model.as_ref();
+            let chosen = self.settings.judge_model.as_ref();
             chosen.is_some_and(|chosen| {
                 chosen.connection == id && Some(chosen.model.as_str()) == model
             })
         } else {
-            Some(self.core.model.as_str()) == model
+            Some(self.model.as_str()) == model
         };
-        let known = match (self.core.models_by_connection.get(id), model) {
+        let known = match (self.models_by_connection.get(id), model) {
             (Some(Ok(models)), Some(model)) => models.iter().any(|known| known == model),
             (_, model) => model.is_some(),
         };
         let Some(model) = model.filter(|_| known || current) else {
-            return refused(self.core.l.t("template_pick_model"));
+            return refused(self.l.t("template_pick_model"));
         };
         if judge {
-            self.judge_connection_pending = None;
-            self.core.settings.judge_model = Some(crate::settings::JudgeModel {
+            self.effects.push(Effect::JudgeModelChosen);
+            self.settings.judge_model = Some(crate::settings::JudgeModel {
                 connection: id.to_owned(),
                 model: model.to_owned(),
             });
-            self.save_settings();
+            let _ = self.save_settings();
             return done;
         }
-        let changed = self
-            .core
-            .default_connection()
-            .map(|profile| profile.id.as_str())
-            != Some(id);
-        self.core.settings.provider = Some(id.to_owned());
-        self.core.settings.effort = effort.and_then(|effort| provider::clean_effort(kind, effort));
-        model.clone_into(&mut self.core.model);
-        self.persist();
+        let changed = self.default_connection().map(|profile| profile.id.as_str()) != Some(id);
+        self.settings.provider = Some(id.to_owned());
+        self.settings.effort = effort.and_then(|effort| provider::clean_effort(kind, effort));
+        model.clone_into(&mut self.model);
+        let _ = self.persist(shown);
         if changed {
-            self.core.refresh_models();
+            self.refresh_models();
         }
         done
     }

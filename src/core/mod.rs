@@ -91,7 +91,7 @@ pub(crate) use members::{
     ArchiveCause, Invited, MasterSwapBlock, RestoreRefusal, later_failure, settings_workspace,
 };
 pub(crate) use notices::NOTICE_TEXT_CHARS;
-pub(crate) use phone::{PhonePermission, ScreenCommand, card_id};
+pub(crate) use phone::{PhonePermission, card_id};
 #[cfg(test)]
 pub(crate) use phone::{
     REMOTE_PUBLISH_GAP, REMOTE_RESYNC_EVERY, remote_permission_id, remote_question_id,
@@ -256,6 +256,20 @@ pub(crate) enum Effect {
     StampRemoved { name: String, text: String },
     /// 消すのを待っていたスタンプと同じ名前の物を追加したので、「元に戻す」のトーストを消す。
     StampReplaced(String),
+    /// 最初のチャンネル（ID）ができたので開く。
+    ChannelOpened(String),
+    /// 判定に使うモデルを決めたので、選びかけの接続を捨てる。
+    JudgeModelChosen,
+    /// スマホが作業フォルダ `folder` のファイルを変えたので、エディタとエクスプローラーに反映する。
+    FilesChanged {
+        folder: Option<PathBuf>,
+        change: crate::remote_contents::Change,
+    },
+    /// スマホに出す図を描いて返事をする（描き終わるまでは、まだと返す。スマホが聞き直す）。
+    PhoneDiagram {
+        source: String,
+        answer: crate::remote_app::Answer<serde_json::Value>,
+    },
     /// ユーザーの名前を変えたので、名前を決める案内を閉じる。
     UserRenamed,
     /// 投稿（ID）のカードに答えたので、書きかけの回答を捨てる。

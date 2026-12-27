@@ -197,10 +197,10 @@ PR は 7 つに分けます。スマホの処理が大きく、公開する内�
 | 4-C1 | Mac の画面とスマホが共有する状態。レビューのコメント、会話の取り込み（`src/core/imports.rs`）、プラグイン（`src/core/plugins.rs`）、翻訳の結果（`src/core/translations.rs`）。スマホに公開する内容の見本 | 実装済み |
 | 4-C2 | スマホに出す一覧と会話の作成、公開の間隔と条件（`src/core/phone/`） | 実装済み |
 | 4-D1 | スマホからの依頼と回答（`src/core/phone/`）。送信と添付（`src/core/sending.rs`）、確認と質問、順番待ち、投稿、予約、会話の操作。全操作の返事の見本 | 実装済み |
-| 4-D2 | スマホからの管理と設定。エージェント、定義、メンバー、チャンネル、メモ、自分、残高、設定、会話の取り込み、コードとファイル | これから |
+| 4-D2 | スマホからの管理と設定。エージェント、定義、メンバー、チャンネル、メモ、自分、残高、設定、会話の取り込み、コードとファイル（`src/core/phone/`）。Mac と共通の処理（`src/core/definitions.rs`、`src/core/channels.rs`、`src/core/usage.rs` など） | 実装済み |
 | 4-D3 | 処理の順番を `Core::step` の 1 つにまとめる | これから |
 
-- 4-D3 までは、スマホへの応答の一部が画面側に残ります。閉じる要求も、画面がエディタの未保存の内容を添えてコアに渡します。そのため `Core::receive`、`Core::settle`、`Core::tick` の 3 つに分け、画面側が間に挟みます。
+- 4-D3 までは、スマホの図と操作の受け取りを画面側が進めます。閉じる要求も、画面がエディタの未保存の内容を添えてコアに渡します。そのため `Core::receive`、`Core::settle`、`Core::tick` の 3 つに分け、画面側が間に挟みます。
 - 画面だけの処理（通知のクリック、投稿の範囲の読み込み、PR のリンクなど）は、`Core::receive` の前に行います。
 - エージェントから届いた出来事は、ツールへの返事までコアで終わらせます。画面の後始末は、直後に `Effect` で行います。段階 3 では画面の後始末を待っていましたが、段階 6 ではコアが画面を待てないためです。
 - `Effect` には、同じ処理の後半が読む状態を入れません。見ていたエージェントを閉じたときに移る先は、コアが 1 度だけ決め、続く判定と画面への依頼の両方に使います。
@@ -210,7 +210,8 @@ PR は 7 つに分けます。スマホの処理が大きく、公開する内�
 - スマホに公開する内容は、移す前のコードで作った見本（`tests/phone_samples/`）と比べます。中身は架空のもので、公開する内容を変えるとき以外は作り直しません。
 - データと描画が同じファイルにあった物（引用、タスク、アイコンとスタンプの絵など）は、データだけを egui を使わないファイルへ分けます。画面に出すアイコンも、種類（`src/icon_id.rs`）だけはコアが決めます。
 - 公開は `Core::publish_to_phone` にまとめます。画面側は、スマホからの操作を行った後に 1 度呼びます。Mac で選んでいるエージェントも渡しますが、チャンネルに入っていれば公開する内容は変わりません。
-- スマホからの操作は `Core::apply_remote_command` が届いた順に 1 件ずつ行います。4-D2 で移す操作だけを `ScreenCommand` で返し、画面側が続けて行います。受け持ちの漏れと重なりは、2 つの `match` がすべての種類を並べるので、コンパイルで見つかります。
+- スマホからの操作は `Core::apply_remote_command` が届いた順に 1 件ずつ行い、返事もします。画面が行うのは、図を描くこと（内蔵ブラウザを使うため、返事の送り先ごと `Effect::PhoneDiagram` で渡す）と、エディタ、エクスプローラー、「元に戻す」のトーストなどへの反映だけです。
+- チャンネルをアーカイブしたら、コアが一覧から外し、`Effect::ChannelClosed` で画面に表示を移すよう頼みます。4-D3 で 1 つの処理にまとめるときは、続く判定に使う「見ている場所」も、エージェントのアーカイブと同じくコアで移します。
 - スマホの操作の返事も、移す前のコードで作った見本（`tests/phone_samples/replies_*.json`）と比べます。
 - 翻訳の結果は、ウィンドウが隠れている間もコアが受け取ります。画面に出なくなった自動の翻訳を取り消すのは、描いたときだけです（描いた回数で数えるため）。
 - 会話を取り込んだエージェントは、`Effect::AgentSelected` で画面が開きます。見ている場所を使う処理に影響しないよう、`Core::receive` の終わりに受け取ります。
@@ -381,7 +382,7 @@ PR は 7 つに分けます。スマホの処理が大きく、公開する内�
 | エージェントと配達 | `archived_agents`、`archived_channel_count`、`next_agent_id`、`failed_reads`、`resume_inbox`、`stalled_inboxes`、`queue_ends`、`works`、`plan_mode_notes`、`folder_nudged`、`review_comments`、`walkthroughs`、`background`、`task_stopping`、`terminals`、`browsers`、`usage_files_at`、`awake` |
 | worktree とアーカイブ | `preparing_worktrees`、`preparing_notes`、`worktree_prepares`、`checked_interrupted_prepares`、`cleaning_worktrees`、`worktree_cleanups`、`archive_prune_at`、`pruning`、`prune_round`、`last_prune_report`、`prune_preview`、`prune_gate`、`delete_jobs`、`deleting`、`deleted_channels`、`archive_deletes` |
 | 予約 | `scheduled`、`schedule_checked`、`schedule_refused`、`schedule_cache`、`schedule_post_cache`、`wakeup_origins`、`wakeup_revision`、`usage_resume_bases`、`usage_resume_seq` |
-| スマホ | `remote_auth`、`remote_server`、`push_sender`、`remote_app`、`remote_user_icon`、`phone`、`phone_pictures`、`remote_published`、`remote_opened`、`remote_resync`、`remote_resynced_at` |
+| スマホ | `remote_auth`、`remote_server`、`push_sender`、`remote_app`、`remote_user_icon`、`phone`、`remote_published`、`remote_opened`、`remote_resync`、`remote_resynced_at` |
 | 終了とアップデート | `updater`、`update_wait`、`update_relaunch`、`update_resumes`、`wait_after`、`quit_plain`、`quit_after_cleanup`、`quit_after_cleanup_sent`、`quit_busy_ok`、`relauncher`、`reaping` |
 
 ### 分割が必要（36）

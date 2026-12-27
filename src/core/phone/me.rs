@@ -2,24 +2,37 @@
 //!
 //! - 返事を待つ依頼（`remote_app::MeRequest`）です。変える道と検証は、Mac の左下のメニューとプロフィールの画面と同じ物を使います。
 //! - 画像はスマホで小さくした物が届き、Mac の取り込み（`crate::face_image::import_bytes`。正方形に切り抜いて PNG で置く）を通します。
-//!
-//! `app` の子のモジュールです。
 
-use super::*;
-use crate::core::usage::{Hue, UsageAccount, ring_time};
-use crate::remote_app::{MeDeed, MeRequest};
+use crate::{
+    ProviderKind,
+    avatar_id::{self, Avatar},
+    channel::Member,
+    core::{
+        Core, Shown, StampDraft, post_clock,
+        usage::{
+            Hue, UsageAccount, ring_time, usage_label, usage_level, usage_reset_text,
+            usage_short_label,
+        },
+    },
+    l10n::L10n,
+    remote_app::{MeDeed, MeRequest},
+    settings,
+    stamp::{self, Stamp},
+    status::UserStatus,
+    store,
+};
 use base64::Engine;
 use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
 
 fn refused(field: &str, reason: String) -> Value {
     json!({ "state": "refused", "field": field, "reason": reason })
 }
 
-/// 接続の種類ごとの輪の色（Mac の左下と同じ値）。`app.js` が CSS の変数にする。
+/// 接続の種類ごとの輪の色（Mac の左下と同じ値）。`core.js` が CSS の変数にする。
 fn hue_for_phone(kind: ProviderKind) -> Value {
     let hue = Hue::of(kind);
-    let css = |[red, green, blue]: [u8; 3]| format!("#{red:02x}{green:02x}{blue:02x}");
-    json!({ "stops": hue.stops.map(css), "text": css(hue.text) })
+    json!({ "stops": hue.stops.map(Hue::css), "text": Hue::css(hue.text) })
 }
 
 /// 届いた画像を `dir` に取り込みます。
@@ -30,13 +43,13 @@ fn import_image(data: &str, dir: &Path) -> Result<String, String> {
     crate::face_image::import_bytes(&bytes, dir)
 }
 
-impl TanacodeApp {
-    pub(super) fn answer_me_request(&mut self, request: &MeRequest, now: f64) {
+impl Core {
+    pub(super) fn answer_me_request(&mut self, request: &MeRequest, shown: &Shown) {
         let done = json!({ "state": "done" });
         let value = match &request.deed {
             MeDeed::Open => self.me_for_phone(),
             MeDeed::Usage => self.usages_for_phone(),
-            MeDeed::Rename { name } => match self.core.check_user_name(name) {
+            MeDeed::Rename { name } => match self.check_user_name(name) {
                 Ok(_) => {
                     self.rename_user(name);
                     done
@@ -44,16 +57,14 @@ impl TanacodeApp {
                 Err(reason) => refused("name", reason),
             },
             MeDeed::Icon { icon } => match icon.as_deref().map(Avatar::from_id) {
-                Some(None | Some(Avatar::Image(_))) => {
-                    refused("icon", self.core.l.t("avatar_failed"))
-                }
+                Some(None | Some(Avatar::Image(_))) => refused("icon", self.l.t("avatar_failed")),
                 chosen => {
                     self.set_avatar(&Member::User, chosen.flatten());
                     done
                 }
             },
             MeDeed::Picture { data } => {
-                match self.import_for_phone(data, self.core.avatars_dir.clone()) {
+                match self.import_for_phone(data, self.avatars_dir.clone()) {
                     Ok(file) => {
                         self.set_avatar(&Member::User, Some(Avatar::Image(file)));
                         done
@@ -67,10 +78,11 @@ impl TanacodeApp {
                     Some(status) => {
                         // 終わりを決められるのは取り込み中だけ（Mac のメニューと同じ）。
                         let until = until.filter(|_| status == UserStatus::Busy);
-                        self.set_status(status, until, now);
+                        self.presence.set(status, until);
+                        self.sync_status(shown);
                         done
                     }
-                    None => refused("status", self.core.l.t("schedule_past")),
+                    None => refused("status", self.l.t("schedule_past")),
                 }
             }
             MeDeed::AddStamp {
@@ -79,13 +91,8 @@ impl TanacodeApp {
                 data,
             } => self.add_stamp_from_phone(name, meaning, data),
             MeDeed::RemoveStamp { name } => {
-                if self
-                    .core
-                    .settings
-                    .stamps
-                    .iter()
-                    .any(|stamp| stamp.name == *name)
-                    && !self.core.stamp_removing(name)
+                if self.settings.stamps.iter().any(|stamp| stamp.name == *name)
+                    && !self.stamp_removing(name)
                 {
                     self.remove_stamp(name);
                     done
@@ -105,7 +112,7 @@ impl TanacodeApp {
         dir.ok_or_else(String::new)
             .and_then(|dir| import_image(data, &dir))
             .map_err(|error| {
-                format!("{} {error}", self.core.l.t("avatar_failed"))
+                format!("{} {error}", self.l.t("avatar_failed"))
                     .trim()
                     .to_owned()
             })
@@ -113,14 +120,14 @@ impl TanacodeApp {
 
     fn add_stamp_from_phone(&mut self, name: &str, meaning: &str, data: &str) -> Value {
         // 名前は、画像を置く前に確かめる（使えない名前で、不要な画像を残さない）。消すのを待っているスタンプの名前は使える。
-        let kept: Vec<Stamp> = (self.core.settings.stamps.iter())
-            .filter(|stamp| !self.core.stamp_removing(&stamp.name))
+        let kept: Vec<Stamp> = (self.settings.stamps.iter())
+            .filter(|stamp| !self.stamp_removing(&stamp.name))
             .cloned()
             .collect();
         if let Err(reason) = stamp::check_new_name(&kept, name) {
-            return refused("name", reason.text(&self.core.l));
+            return refused("name", reason.text(&self.l));
         }
-        let image = match self.import_for_phone(data, self.core.stamps_dir.clone()) {
+        let image = match self.import_for_phone(data, self.stamps_dir.clone()) {
             Ok(image) => image,
             Err(reason) => return refused("image", reason),
         };
@@ -136,35 +143,35 @@ impl TanacodeApp {
     }
 
     fn me_for_phone(&self) -> Value {
-        let status = self.core.presence.status();
+        let status = self.presence.status();
         let statuses: Vec<Value> = [UserStatus::Active, UserStatus::Busy, UserStatus::Away]
             .into_iter()
             .map(|status| {
                 json!({
                     "id": status.id(),
-                    "name": self.core.l.t(status.label_key()),
-                    "hint": self.core.l.t(status.hint_key()),
+                    "name": self.l.t(status.label_key()),
+                    "hint": self.l.t(status.hint_key()),
                 })
             })
             .collect();
-        let icons: Vec<Value> = (0..avatar::TEMPLATES)
+        let icons: Vec<Value> = (0..avatar_id::TEMPLATES)
             .map(|index| {
                 let icon = Avatar::Template(index);
                 json!({ "id": icon.id(), "face": crate::face_image::avatar_url(&icon, index, None) })
             })
             .collect();
-        let stamps: Vec<Value> = (self.core.settings.stamps.iter())
-            .filter(|stamp| !self.core.stamp_removing(&stamp.name))
+        let stamps: Vec<Value> = (self.settings.stamps.iter())
+            .filter(|stamp| !self.stamp_removing(&stamp.name))
             .map(|stamp| json!({ "name": stamp.name, "meaning": stamp.meaning }))
             .collect();
         json!({
             "state": "ready",
-            "name": self.core.user_name(),
+            "name": self.user_name(),
             "default": settings::DEFAULT_USER_NAME,
-            "icon": self.core.settings.user_icon,
+            "icon": self.settings.user_icon,
             "icons": icons,
             "status": status.id(),
-            "until": self.core.presence.until(),
+            "until": self.presence.until(),
             "statuses": statuses,
             "stamps": stamps,
         })
@@ -174,10 +181,9 @@ impl TanacodeApp {
     fn usages_for_phone(&self) -> Value {
         let now = store::now_secs();
         let accounts: Vec<Value> = self
-            .core
             .usage_accounts()
             .iter()
-            .map(|account| usage_for_phone(&self.core.l, account, now))
+            .map(|account| usage_for_phone(&self.l, account, now))
             .collect();
         json!({ "state": "ready", "accounts": accounts })
     }
@@ -238,24 +244,14 @@ mod tests {
     }
 
     #[test]
-    fn 残高の輪の色は_mac_の左下と同じ値を渡し_ページには書かない() {
+    fn 残高の輪の色は_利用枠の色の値を渡し_ページには書かない() {
         let page = [
-            include_str!("../assets/remote/app.js"),
-            include_str!("../assets/remote/app.css"),
+            include_str!("../../../assets/remote/app.js"),
+            include_str!("../../../assets/remote/app.css"),
         ]
         .map(str::to_lowercase);
         for kind in ProviderKind::ALL {
-            let hue = usage_cards::ring_hue(kind);
-            let sent = hue_for_phone(kind);
-            let drawn = [0.0, 0.5, 1.0].map(|along| {
-                css_hex(status_ui::ring_color(
-                    status_ui::GaugeLevel::Normal,
-                    hue,
-                    along,
-                ))
-            });
-            assert_eq!(sent, json!({ "stops": drawn, "text": css_hex(hue.text) }));
-            for color in drawn {
+            for color in Hue::of(kind).stops.map(Hue::css) {
                 assert!(
                     !page.iter().any(|source| source.contains(&color)),
                     "{color}"

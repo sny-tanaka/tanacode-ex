@@ -447,6 +447,7 @@ impl TanacodeApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::status_ui::GaugeLevel;
 
     /// 日時（「12/26 23:00」）が付いた輪の、おおよその幅。
     const CELL: f32 = 60.0;
@@ -483,6 +484,18 @@ mod tests {
             }
             let before = &cards[..index];
             assert!(!before.iter().any(|other| hit(&card.rect, &other.rect)));
+        }
+    }
+
+    /// スマホの「残高」には `Hue` の値を渡すので、Mac に描く色も同じであること。
+    #[test]
+    fn 輪に描く色は_スマホに渡す値と同じ() {
+        for kind in ProviderKind::ALL {
+            let hue = ring_hue(kind);
+            let drawn = [0.0, 0.5, 1.0]
+                .map(|along| css_hex(status_ui::ring_color(GaugeLevel::Normal, hue, along)));
+            assert_eq!(drawn, Hue::of(kind).stops.map(Hue::css));
+            assert_eq!(css_hex(hue.text), Hue::css(Hue::of(kind).text));
         }
     }
 
@@ -554,7 +567,6 @@ mod tests {
 
     #[test]
     fn カードの字はどれも地との差が_4_5_以上() {
-        use status_ui::GaugeLevel;
         // スマホの「残高」のカードの地は `BG_SURFACE`。
         for ground in [CARD_FILL, theme::BG_SURFACE] {
             for kind in ProviderKind::ALL {

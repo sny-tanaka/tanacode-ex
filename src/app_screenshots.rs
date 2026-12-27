@@ -2765,7 +2765,7 @@ fn screenshots() {
             ..Default::default()
         };
         dialog.connection = connection;
-        app.core.imports.mac = Some(dialog);
+        *app.core.imports.mac = Some(dialog);
     });
     // 取り込んだあとの会話。Claude Code の会話ログ（一時フォルダ）を読んで写した形で、依頼・考えの行・応答・ツールの行・
     // 画像を取り込めない知らせ・コマンドの補足の行が並ぶ。次の依頼で、同じ会話を --resume で続ける。

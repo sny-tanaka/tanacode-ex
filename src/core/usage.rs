@@ -4,7 +4,7 @@ use super::{Core, local_parts, post_clock};
 use crate::{
     ProviderKind,
     l10n::L10n,
-    settings::ProfileColor,
+    settings::{ConnectionProfile, ProfileColor},
     usage_limit::{Limit, Limits, Window},
 };
 use std::collections::HashSet;
@@ -204,22 +204,26 @@ pub(crate) fn ring_time(l: &L10n, limit: &Limit, now: u64) -> String {
     }
 }
 
-impl Core {
-    /// 利用枠のある接続（Claude Code・Codex）と、その利用枠。同じアカウントの接続は、最初の 1 つにまとめます。
-    pub(crate) fn usage_accounts(&self) -> Vec<UsageAccount> {
-        let mut seen = HashSet::new();
-        self.settings
-            .connections
-            .iter()
-            .filter_map(|profile| {
-                let key = crate::provider::usage_key(profile)?;
-                seen.insert(key.clone()).then(|| UsageAccount {
-                    name: profile.name.clone(),
-                    kind: profile.kind,
-                    dot: crate::settings::profile_dot(profile, &self.settings.connections),
-                    limits: crate::usage_limit::get(&key),
-                })
+/// 利用枠のある接続（Claude Code・Codex）と、その利用枠。同じアカウントの接続は、最初の 1 つにまとめます。
+pub(crate) fn usage_accounts(connections: &[ConnectionProfile]) -> Vec<UsageAccount> {
+    let mut seen = HashSet::new();
+    connections
+        .iter()
+        .filter_map(|profile| {
+            let key = crate::provider::usage_key(profile)?;
+            seen.insert(key.clone()).then(|| UsageAccount {
+                name: profile.name.clone(),
+                kind: profile.kind,
+                dot: crate::settings::profile_dot(profile, connections),
+                limits: crate::usage_limit::get(&key),
             })
-            .collect()
+        })
+        .collect()
+}
+
+impl Core {
+    /// 利用枠のある接続と、その利用枠。
+    pub(crate) fn usage_accounts(&self) -> Vec<UsageAccount> {
+        usage_accounts(&self.settings.connections)
     }
 }

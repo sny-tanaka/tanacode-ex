@@ -260,6 +260,34 @@ impl<'a, T> IntoIterator for &'a mut Tracked<T> {
     }
 }
 
+/// 書き換えられる形で借りた回数を数える入れ物。複製できない物が変わったかを、中身を比べずに見分けます。
+#[derive(Default)]
+pub(crate) struct Counted<T> {
+    value: T,
+    revision: u64,
+}
+
+impl<T> Counted<T> {
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+}
+
+impl<T> Deref for Counted<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
+impl<T> DerefMut for Counted<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.revision += 1;
+        &mut self.value
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -786,6 +786,11 @@ impl Copying {
         self.progress.found().image.take()
     }
 
+    /// [`Self::take_image`] と同じ中身を、取り出さずに複製します（入力欄とコアが同じ物を持つので、どちらからも使える）。
+    pub(crate) fn image(&self) -> Option<attachment::Image> {
+        self.progress.found().image.clone()
+    }
+
     pub(crate) fn name(&self) -> &str {
         display_name(&self.stored)
     }

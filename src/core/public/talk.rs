@@ -1,10 +1,9 @@
 //! 会話を読む側（段階 5 の C1）が使う、公開する項目。
 
 use crate::{
-    channel::Member,
     core::{
-        Agent, CardPost, ChatItem, Core, PendingPermission, PendingQuestion, People, QueueHead,
-        Rows, ThreadNote, WorkflowView,
+        Agent, CardPost, ChatItem, Core, PendingPermission, PendingQuestion, QueueHead, Rows,
+        ThreadNote, WorkflowView,
     },
     elicitation::Asked,
     store::EntryMarks,
@@ -152,7 +151,7 @@ impl Conversation {
         }
     }
 
-    /// 引用の中身と、行の持ち主を引くための形。
+    /// 引用した行を探す形。
     pub(crate) fn quote_rows(&self) -> Rows<'_> {
         Rows {
             items: &self.rows,
@@ -230,16 +229,6 @@ fn queues(core: &Core) -> impl Iterator<Item = AgentQueue> {
 }
 
 impl super::Public {
-    /// 1 対 1 の会話（エージェントの ID）の 2 人。
-    pub(crate) fn people(&self, agent: &str) -> Option<People> {
-        self.agent(agent)?;
-        let member = Member::Agent(agent.to_owned());
-        Some(People {
-            user: (Member::User, self.member_name(&Member::User)),
-            agent: (member.clone(), self.member_name(&member)),
-        })
-    }
-
     /// 画面に出している会話（エージェントの ID）。開いた直後で、まだ公開していなければ `None`。
     pub(crate) fn conversation(&self, agent: &str) -> Option<&Conversation> {
         let mut shown = self.talk.conversations.iter();
@@ -247,7 +236,6 @@ impl super::Public {
     }
 
     /// エージェント（ID）の、いまの作業と順番待ちの様子。作業中でなく、順番待ちも無ければ `None`。
-    #[allow(dead_code, reason = "入力欄とスレッドの作業の行を置き換えるときに読む")]
     pub(crate) fn queue(&self, agent: &str) -> Option<&AgentQueue> {
         self.talk.queues.iter().find(|queue| queue.agent == agent)
     }

@@ -3,6 +3,7 @@
 
 use super::thread_work_tests::app;
 use super::*;
+use crate::judge::Task;
 
 /// `from`（`None` なら人）が `text` を投稿する。返すのは投稿の ID。
 fn post(app: &mut TanacodeApp, from: Option<usize>, text: &str) -> String {

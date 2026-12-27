@@ -33,6 +33,11 @@ impl ChatItems {
         Arc::clone(&self.rows)
     }
 
+    /// 画面に渡した分と同じ形の並び。
+    pub(crate) fn rows(&self) -> &[Arc<ChatItem>] {
+        &self.rows
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.rows.len()
     }
@@ -47,10 +52,6 @@ impl ChatItems {
 
     pub(crate) fn get(&self, at: usize) -> Option<&ChatItem> {
         self.rows.get(at).map(|row| &**row)
-    }
-
-    pub(crate) fn rows(&self) -> &[Arc<ChatItem>] {
-        &self.rows
     }
 
     /// 渡した行 `row` の今の位置。書き換わっていれば別の行とみなします。

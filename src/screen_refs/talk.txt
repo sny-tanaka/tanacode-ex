@@ -3,7 +3,6 @@ app.rs agent_header 5
 app.rs agent_mut 1 共有
 app.rs agent_tasks 4 共有
 app.rs agent_tray 7
-app.rs agent_view 1 共有
 app.rs agent_view_mut 1 共有
 app.rs answer_card 1 共有
 app.rs browser_ask_bar 3 共有

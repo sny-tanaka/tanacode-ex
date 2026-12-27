@@ -254,7 +254,7 @@ You can operate tanacode-ex on this Mac from your phone's browser. It is off by 
 
 Switch screens with the tabs at the bottom of the phone.
 
-- **Channels**: your channels. Unread channels are bold, and mentions of you show as a number. When an agent inside is working or waiting for your reply, its small face shows on the right of the row (a waiting face has a yellow ring and dot). The cards at the top open posts with replies (threads), items waiting for you and posts saved for later.
+- **Channels**: your channels. Unread channels are bold, and mentions of you show as a number. When an agent inside is working, waiting for your reply or waiting for a background command to finish, its small face shows on the right of the row (a face waiting for your reply has a yellow ring and dot; one waiting for a background command has a terminal mark). The cards at the top open posts with replies (threads), items waiting for you and posts saved for later.
 - **Agents**: one-to-one conversations with agents, grouped under their channels. Agents waiting for your reply are gathered at the top. From "Agent definitions" at the top, you can add and edit definitions (the settings that agents start from when you add them to a channel).
 - **Inbox**: confirmations waiting for you, mentions of you and stamps on your posts.
 - **Search**: finds channels, agents and posts.

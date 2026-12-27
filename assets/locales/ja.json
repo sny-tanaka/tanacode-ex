@@ -1376,6 +1376,7 @@
   "remote_app_placeholder": "依頼を入力",
   "remote_app_busy": "作業中",
   "remote_app_waiting": "確認を待っています",
+  "remote_app_background": "バックグラウンド実行中",
   "remote_app_unread": "新着",
   "remote_app_loading": "読み込んでいます…",
   "remote_app_connecting": "Mac に接続しています…",

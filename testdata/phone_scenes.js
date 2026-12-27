@@ -29,6 +29,24 @@ const Scenes = (() => {
   const button = (text) => Page.all('button').find((node) => node.textContent === text);
 
   return {
+    // バックグラウンドのコマンドを待つエージェントの顔とラベル。作業中と返事待ちがあれば、そちらを出す
+    async background_agents() {
+      const agent = (name, more) => ({ key: name, name, title: '', ...more });
+      const listOf = (agents) => ({ ...LIST, channels: [{ ...LIST.channels[0], agents }] });
+      const busy = agent('b', { busy: true, background: true });
+      const waiting = agent('w', { waiting: true, busy: true, background: true });
+      const faces = () => Page.all('.lively').map((node) => `${node.className.replace('lively', '').trim()}:${node.querySelector('.face').dataset.face}`);
+      const text = (selector) => { const node = Page.find(selector); return node ? node.textContent : null; };
+      await start('');
+      await Page.tell({ type: 'list', data: listOf([agent('x', { background: true }), busy, agent('y', { background: true }), waiting]) });
+      const seen = { faces: faces(), more: text('.lively-more'), said: Page.find('.channel-faces').querySelector('.sr-only').textContent };
+      await move('#v=agents');
+      seen.badges = Page.all('.badge').map((node) => node.textContent);
+      await move('');
+      await Page.tell({ type: 'list', data: listOf([agent('x'), busy, agent('y'), waiting]) });
+      seen.ended = [faces(), text('.lively-more')];
+      return seen;
+    },
     // 確認のカードが、画面に出直すたびに、出た直後の押しを受けない
     async fresh_cards() {
       const seen = {};

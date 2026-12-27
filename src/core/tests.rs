@@ -1559,6 +1559,48 @@ fn 作業中の確認が消えても_更新の待ち合わせから閉じに行�
     assert_eq!(RELAUNCHED.get(), 1);
 }
 
+#[cfg(unix)]
+#[test]
+fn スマホの一覧は_バックグラウンドのコマンドの開始と終了で変わり_終了で画面を起こす() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, _) = core_with_agent(dir.path());
+    // ウィンドウが隠れていても進むのは、終了のときに画面を起こすから。
+    let woken = Arc::new(AtomicUsize::new(0));
+    let counted = woken.clone();
+    core.background
+        .set_repaint(crate::wake::Repaint::new(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }));
+    core.background.use_test_shell();
+    core.remote_app
+        .link()
+        .clients
+        .fetch_add(1, Ordering::Relaxed);
+    let key = core.agents[0].key.clone();
+    let background = |core: &mut Core, now: f64| {
+        core.publish_to_phone(now, 0);
+        let list = core.remote_app.link().snapshot.borrow().list.clone();
+        let list: serde_json::Value = serde_json::from_str(&list).unwrap();
+        list["channels"][0]["agents"][0]["background"] == true
+    };
+    assert!(!background(&mut core, 10.0));
+    let id = {
+        let _entered = core.rt.enter();
+        let command = "while :; do sleep 0.1; done";
+        core.background
+            .start(&key, command, None, dir.path())
+            .unwrap()
+    };
+    assert!(background(&mut core, 20.0));
+    let before = woken.load(Ordering::SeqCst);
+    core.background.stop(&id);
+    crate::test_wait::until("コマンドの終了", || {
+        core.background.running_count(&key) == 0 && woken.load(Ordering::SeqCst) > before
+    });
+    assert!(!background(&mut core, 30.0));
+}
+
 #[test]
 fn スマホへの公開は_画面が無くても進み_間を空け_つながっていなければ出さない() {
     use crate::remote_app::{PhonePlace, Snapshot};

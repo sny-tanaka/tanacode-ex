@@ -98,7 +98,7 @@ const APP_CSS: &str = include_str!("../assets/remote/app.css");
 const APP_SERVICE_WORKER: &str = include_str!("../assets/remote/sw.js");
 
 /// スマホの画面の文言の鍵（ロケールの `remote_app_` の後ろ）。画面のスクリプトでも同じ名前で引く。
-const APP_MESSAGE_KEYS: [&str; 286] = [
+const APP_MESSAGE_KEYS: [&str; 287] = [
     "loading",
     "logout_offline",
     "working_now",
@@ -242,6 +242,7 @@ const APP_MESSAGE_KEYS: [&str; 286] = [
     "placeholder",
     "busy",
     "waiting",
+    "background",
     "unread",
     "connecting",
     "disconnected",
@@ -6577,6 +6578,20 @@ mod tests {
                 "quick": 0, "agent": [loading, false], "gone": [0, true],
                 "offline": ["", true], "rejoined": ["", loading],
                 "files": loading, "failed": [0, true], "terminal": [loading, 0],
+            })
+        );
+    }
+
+    #[test]
+    fn スマホのページは_バックグラウンドのコマンドを待つエージェントを_作業中の後に出す() {
+        assert_eq!(
+            run_scene("background_agents"),
+            json!({
+                "faces": ["awaits:w", ":b", "background:x"],
+                "more": "+1",
+                "said": "確認を待っています: w 作業中: b バックグラウンド実行中: x, y",
+                "badges": ["バックグラウンド実行中", "作業中", "バックグラウンド実行中"],
+                "ended": [["awaits:w", ":b"], null],
             })
         );
     }

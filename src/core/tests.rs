@@ -1601,3 +1601,39 @@ fn スマホへの公開は_画面が無くても進み_間を空け_つなが�
     core.publish_to_phone(30.0, 0);
     assert_eq!(published(&core), left);
 }
+
+#[test]
+fn スマホが開いた場所の前の投稿を読み足せなければ_待ちを外してから_1_度だけ伝える() {
+    use crate::channel_summary::{ChunkCounts, SUMMARY_CHUNK};
+    use crate::remote_app::PhonePlace;
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, channel) = core_with_agent(dir.path());
+    for number in 0..SUMMARY_CHUNK + 5 {
+        core.add_post(0, post(Member::User, &format!("投稿 {number}"), None));
+    }
+    core.save_channel(0);
+    let held = &mut core.channels[0];
+    let older = ChunkCounts::scan(0, &held.posts[..SUMMARY_CHUNK]);
+    held.shrink(SUMMARY_CHUNK, vec![older]);
+    // データベースのファイルが無ければ、読む依頼は失敗する。
+    core.window = Worker::new(None);
+    let link = core.remote_app.link();
+    link.clients.fetch_add(1, Ordering::Relaxed);
+    let place = PhonePlace::Channel(channel.clone()).key();
+    link.viewing.update(1, |seen| seen.agent = Some(place));
+    let failures = |core: &mut Core| {
+        core.take_effects()
+            .into_iter()
+            .filter(|effect| matches!(effect, Effect::WidenFailed { channel: id, .. } if *id == channel))
+            .count()
+    };
+    core.take_effects();
+    core.publish_to_phone(10.0, 0);
+    assert_eq!(core.window_wants, []);
+    assert_eq!(failures(&mut core), 1);
+    // すぐには依頼し直さない。
+    core.publish_to_phone(10.0 + REMOTE_PUBLISH_GAP, 0);
+    assert_eq!(core.window_wants, []);
+    assert_eq!(failures(&mut core), 0);
+}

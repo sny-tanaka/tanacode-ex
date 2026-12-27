@@ -462,9 +462,9 @@ pub(crate) struct Core {
     pub attached_shown: std::cell::RefCell<HashMap<String, crate::post_file::Shown>>,
     /// 停止を押して、終わるのを待っているバックグラウンドのコマンドの ID。
     pub task_stopping: HashSet<String>,
-    /// スマホの待ち受けとやり取りする口。
+    /// スマホの待ち受け（API サーバー）とのやり取り。
     pub remote_app: crate::remote_app::AppSide,
-    /// スマホに出す物の覚え。
+    /// スマホに公開するために作っておいた内容と、公開の状態。
     pub phone: phone::Phone,
     /// 既存の会話の取り込み。
     pub imports: imports::Imports,

@@ -12634,6 +12634,8 @@ impl TanacodeApp {
         let mut search = std::mem::take(&mut self.post_search);
         self.post_search_body(ui, &mut search);
         self.post_search = search;
+        // 検索できなかったことを知らせる。
+        self.show_effects();
     }
 
     fn post_search_body(&mut self, ui: &mut Ui, search: &mut crate::post_search::PostSearch) {

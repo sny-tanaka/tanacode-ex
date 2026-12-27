@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::{ProviderKind, settings::ServerSettings};
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Mutex};
 
 /// 壊れたときに、テストを止めるまでの上限。
 const LIMIT: Duration = Duration::from_secs(60);
@@ -12,18 +12,20 @@ const LIMIT: Duration = Duration::from_secs(60);
 struct Fake {
     dir: tempfile::TempDir,
     port: u16,
+    /// 受け付けを始めさせるまで、ポートを押さえておくソケット。受け付けはしないので、つなぎに来ても断られる。
+    held: Mutex<Option<tokio::net::TcpSocket>>,
 }
 
 impl Fake {
     fn new() -> Self {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        // 番号を決めてすぐ手放すと、並行して動くほかのテストが同じポートで受け付けを始めることがある。
+        let held = tokio::net::TcpSocket::new_v4().unwrap();
+        held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = held.local_addr().unwrap().port();
         let fake = Self {
             dir: tempfile::tempdir().unwrap(),
             port,
+            held: Mutex::new(Some(held)),
         };
         // `gate` ができるまで受け付けを始めない。始めたあとは、一覧にも依頼にも答える。
         std::fs::write(
@@ -67,6 +69,7 @@ while (my $client = $server->accept) {
     }
 
     fn open_gate(&self) {
+        self.held.lock().unwrap().take();
         self.mark("gate");
     }
 
@@ -161,6 +164,12 @@ async fn until(done: impl Fn() -> bool) {
 fn alive(pid: i32) -> bool {
     // SAFETY: kill は引数の値を読むだけ。合図 0 は、まだあるかを確かめるだけ。
     unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// プロセスが無くなるまで待ちます。グループを止め終わった直後は、回収を待つだけのプロセスが少しの間残り、
+/// `alive` が真になることがあります。
+async fn exited(pid: i32) {
+    until(|| !alive(pid)).await;
 }
 
 /// 会話に出た、サーバーの行の鍵。
@@ -274,7 +283,7 @@ async fn 同時に来た依頼でも起動は_1_つで_使い終わったら止�
     assert!(alive(pid));
     drop(third);
     fake.stopped().await;
-    assert!(!alive(pid));
+    exited(pid).await;
     assert!(!servers().contains_key(&fake.address()));
     // 次の依頼でまた起動する。
     let again = fake.serve(None, &tx).await.unwrap();
@@ -285,7 +294,7 @@ async fn 同時に来た依頼でも起動は_1_つで_使い終わったら止�
     assert!(!entry_has_timer);
     fake.set(&[]);
     fake.stopped().await;
-    assert!(!alive(fake.starts()[1]));
+    exited(fake.starts()[1]).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -360,7 +369,7 @@ async fn 待つのをやめたら起動もやめ_ほかに待つ人がいれば�
         assert!(watch_running(&fake.address()).is_some_and(|(_, stopping)| !stopping));
     }
     fake.stopped().await;
-    assert!(!alive(fake.starts()[0]));
+    exited(fake.starts()[0]).await;
     assert_eq!(
         rows(&rx),
         [
@@ -395,7 +404,7 @@ async fn 待つ間に接続の設定が変わったら待つのをやめ_使っ�
     assert!(watch_running(&fake.address()).is_some_and(|(_, stopping)| !stopping));
     drop(lease);
     fake.stopped().await;
-    assert!(!alive(*fake.starts().last().unwrap()));
+    exited(*fake.starts().last().unwrap()).await;
 }
 
 /// 作業中の依頼は、始めたときの接続の写し（ここでは「止めない」）を持ったまま、モデルに頼むたびに札を取り直す。
@@ -474,7 +483,9 @@ async fn 上限まで受け付けが始まらなければ_止めて失敗にす�
     assert!(error.to_string().starts_with(&text), "{error}");
     assert_eq!(rows(&rx), ["server_starting", "server_failed"]);
     assert!(watch_running(&fake.address()).is_none());
-    assert!(fake.starts().iter().all(|pid| !alive(*pid)));
+    for pid in fake.starts() {
+        exited(pid).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -505,7 +516,8 @@ async fn 止めている最中に来た依頼は_止まるのを待ってから�
         }
     );
     let next = next.unwrap().unwrap();
-    assert!(next.ours.is_some() && !alive(old));
+    assert!(next.ours.is_some());
+    exited(old).await;
     assert_eq!(fake.starts().len(), 2);
     drop(next);
     fake.stopped().await;
@@ -560,7 +572,8 @@ async fn 頭のプロセスは_次の起動で照らせる形で残る() {
     fake.set(&[]);
     drop(lease);
     fake.stopped().await;
-    assert!(!alive(pid) && !crate::tools::watched(head));
+    exited(pid).await;
+    assert!(!crate::tools::watched(head));
 }
 
 /// 判定役の依頼（1 回きり）も、画面のモデルの一覧の読み直しも、同じ道で起動する。一覧を見るだけでは起動しない。

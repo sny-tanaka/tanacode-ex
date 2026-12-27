@@ -887,6 +887,14 @@ pub(super) fn task_effect(name: &str) -> Option<Irreversible> {
     }
 }
 
+/// [`task_effect`] の根拠が `release` の語だけか。リリースビルドの意味もあるので、スクリプトでは名前だけで決めない。
+pub(super) fn only_release(name: &str) -> bool {
+    matches!(task_effect(name), Some(Publish))
+        && !crate::irreversible::words(name)
+            .iter()
+            .any(|word| ["publish", "production", "prod"].contains(&word.as_str()))
+}
+
 /// 名前が 2 つ以上の語でできているか（`publish_with_images`・`build-and-deploy`）。[`task_effect`] が当てた語が名前の
 /// 一部だけかを見分ける。`deploy.sh` は拡張子を除いて数え、空白や記号のある引数は名前とみなさない。
 pub(super) fn effect_in_part(name: &str) -> bool {

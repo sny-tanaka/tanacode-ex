@@ -137,9 +137,9 @@ pub(crate) use start::{PLAN_MODE_REMOVED_NOTE, SetupBlock, with_plan_mode_note};
 pub(crate) use texts::utc_parts;
 pub(crate) use texts::{
     MAX_QUOTE_CHARS, aside_title, closed_quote, elicitation_problem, failure_reason, first_line,
-    inline_images, is_aside_like, last_reply, local_parts, localized_text, permission_plain,
-    permission_summary, permission_title_key, place, post_clock, quotable, sent_files_notice,
-    work_end_words,
+    inline_images, is_aside_like, last_reply, local_parts, localized_text, mention_candidates,
+    permission_plain, permission_summary, permission_title_key, place, post_clock, quotable,
+    sent_files_notice, work_end_words,
 };
 pub(crate) use timers::background_news_text;
 #[cfg(test)]

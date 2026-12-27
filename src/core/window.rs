@@ -1,7 +1,7 @@
 //! 投稿の範囲の読み込み: メモリに持つ範囲を広げる・縮める依頼と、その答えの反映。
 //!
-//! 見ている投稿を動かさないための合わせ直しは画面が行います。残す投稿は [`KeptPosts`] で受け取り、画面で行うことは
-//! 戻り値で返します。
+//! 見ている投稿を動かさないための合わせ直しは画面が行います。残す投稿は [`ShownRanges`] で受け取り、画面で行うことは
+//! [`ChannelsEffect`] で頼みます。
 
 use super::{ChannelsEffect, Core, PrefixEdit, ReadBottom, Shown};
 use crate::{
@@ -232,11 +232,15 @@ impl Core {
     pub(crate) fn request_trims(&mut self, ranges: &ShownRanges) {
         let wanted: Vec<String> = self.trim_wanted.iter().cloned().collect();
         for id in wanted {
-            let Some(range) = ranges.0.get(&id) else {
+            let range = ranges.0.get(&id);
+            // アーカイブか削除で一覧から外れたチャンネルの分は、待っても届かない。延ばさず、`trim_ready` で待ちから外す。
+            if range.is_none() && self.channel_index(&id).is_some() {
                 self.trim_wake_after(Duration::ZERO);
                 continue;
-            };
-            if let Some(index) = self.trim_ready(&id) {
+            }
+            if let Some(index) = self.trim_ready(&id)
+                && let Some(range) = range
+            {
                 self.request_trim(index, &range.kept(true), range.viewed);
             }
         }
@@ -276,24 +280,41 @@ impl Core {
             }
             Widening::Widened { next } => {
                 // 未読の線の位置は、この後の既読の反映で変わる前に決める。
-                let held = &self.channels[index];
-                let thread = screen
+                let root = screen
                     .filter(|place| place.channel == job.channel)
-                    .and_then(|place| place.thread.clone())
-                    .filter(|root| held.find(root).is_some())
-                    .map(|root| {
-                        let unread = held.first_unread(channel::ReadPlace::Thread(&root));
-                        (root, unread)
-                    });
-                self.tell_channels(ChannelsEffect::RangeChanged {
-                    channel: job.channel.clone(),
-                    widened: true,
-                    thread,
-                });
+                    .and_then(|place| place.thread.as_deref());
+                self.tell_widened(index, root);
                 if !next {
                     self.widen_failed(index);
                 }
             }
+        }
+    }
+
+    /// 範囲が広がったことを画面に知らせます。`root` は、未読の線を決めるスレッドの根です。
+    fn tell_widened(&mut self, index: usize, root: Option<&str>) {
+        let held = &self.channels[index];
+        let thread = root.filter(|root| held.find(root).is_some()).map(|root| {
+            let unread = held.first_unread(channel::ReadPlace::Thread(root));
+            (root.to_owned(), unread)
+        });
+        let channel = held.id.clone();
+        self.tell_channels(ChannelsEffect::RangeChanged {
+            channel,
+            widened: true,
+            thread,
+        });
+    }
+
+    /// 画面が頼んだ投稿を範囲に入れます。頼んでから届くまでに範囲に入っていれば、画面が待ち続けないよう、すぐに
+    /// 知らせます。
+    pub(in crate::core) fn bring_post(&mut self, index: usize, post: &str) {
+        match self.want_post(index, post) {
+            Ok(false) => {}
+            Ok(true) if self.channels[index].find(post).is_some() => {
+                self.tell_widened(index, Some(post));
+            }
+            Ok(true) | Err(_) => self.widen_failed(index),
         }
     }
 
@@ -385,12 +406,12 @@ impl Core {
     }
 
     /// 読み足して広がったチャンネル（`widened`）のうち、遠い所を捨てられるか見る物を `trim_wanted` に移し
-    /// ます。見なくなったチャンネルは、すぐに見ます。見ているチャンネルは、一番下に戻ったとき（`channel_view`）か、
+    /// ます。見なくなったチャンネルは、すぐに見ます。見ているチャンネルは、一番下に戻ったとき（`note_back_to_bottom`）か、
     /// 読み足してから `TRIM_AFTER` が経ったときに見ます。要約を作れなかった・依頼できなかったチャンネルは、見ている・
     /// 見ていないによらず、依頼し直してよい時刻（`trim_retry`。`TRIM_RETRY` 後）まで見ず、その時刻に見ます。
     ///
-    /// 次に見る時刻までの待ち時間を返します（待つ物が無ければ `None`）。描き直しは画面が毎フレーム依頼します。`shown` は表示中の
-    /// チャンネル（フォーカスによらない）、`phone` は読み足した物のうちスマホが開いているチャンネル。
+    /// 次に見る時刻までの待ち時間を返します（待つ物が無ければ `None`）。描き直しは `sync_ranges` が毎回頼みます。`shown` は
+    /// 表示中のチャンネル（フォーカスによらない）、`phone` は読み足した物のうちスマホが開いているチャンネル。
     pub(crate) fn collect_trims(
         &mut self,
         shown: Option<&str>,

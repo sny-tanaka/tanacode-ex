@@ -177,7 +177,7 @@ impl Core {
                     // 読めない・書けないときは、`change_post` がもう知らせている。
                     && let Ok(Err(error)) = self.delete_post(index, &post, &Member::User)
                 {
-                    self.refuse(error);
+                    self.refuse_post(&post, error);
                 }
             }
             ChannelsCommand::React {
@@ -189,7 +189,7 @@ impl Core {
                 if let Some(index) = self.channel_or_refuse(&channel)
                     && let Err(error) = self.react(index, &post, &stamp, Member::User, on, shown)
                 {
-                    self.refuse(error);
+                    self.refuse_post(&post, error);
                 }
             }
             ChannelsCommand::AskAgain {
@@ -231,10 +231,8 @@ impl Core {
                 self.drop_notices(&channel, root.as_deref());
             }
             ChannelsCommand::WantPost { channel, post } => {
-                if let Some(index) = self.channel_index(&channel)
-                    && self.want_post(index, &post).is_err()
-                {
-                    self.widen_failed(index);
+                if let Some(index) = self.channel_index(&channel) {
+                    self.bring_post(index, &post);
                 }
             }
             ChannelsCommand::WidenAbove { channel } => {
@@ -457,8 +455,8 @@ impl Core {
         };
         match self.edit_own_post(index, post, text) {
             Ok(Some(Ok(_))) => self.tell_channels(ChannelsEffect::PostEdited(post.to_owned())),
-            Ok(Some(Err(error))) => self.refuse(error),
-            Ok(None) => self.refuse(format!("投稿 {post} が見つかりません。")),
+            Ok(Some(Err(error))) => self.refuse_post(post, error),
+            Ok(None) => self.refuse(self.l.t("post_gone")),
             // 理由は `change_post` が知らせた。
             Err(_) => {}
         }
@@ -468,9 +466,22 @@ impl Core {
     fn post_or_refuse(&mut self, post: &str) -> bool {
         let gone = self.post_gone(post);
         if gone {
-            self.refuse(format!("投稿 {post} が見つかりません。"));
+            self.refuse(self.l.t("post_gone"));
         }
         !gone
+    }
+
+    /// 投稿を変えられなかった理由を知らせます。`error` はエージェントにも返す文で、投稿の ID が入ることがあるので、投稿が
+    /// 無いときは画面の文に替えます。
+    fn refuse_post(&mut self, post: &str, error: String) {
+        let held = self.channels.iter().find_map(|channel| channel.find(post));
+        let gone = match (held, &self.db) {
+            (Some(held), _) => held.deleted(),
+            // 読めなかっただけなら、無いことにしない。
+            (None, Some(db)) => db.post_gone(post).unwrap_or(false),
+            (None, None) => true,
+        };
+        self.refuse(if gone { self.l.t("post_gone") } else { error });
     }
 
     fn save_post(&mut self, channel: &str, post: &str) {

@@ -70,19 +70,15 @@ pub(crate) struct ScheduledPosts {
 impl Public {
     /// 選べるスタンプ（同梱と自作）。削除を待っている自作のスタンプは隠します。
     pub(crate) fn stamps(&self) -> Vec<Stamp> {
-        let removing = &self.threads.removing_stamps;
-        let mut stamps = stamp::all(&self.settings.stamps);
-        stamps.retain(|stamp| !removing.contains(&stamp.name));
-        stamps
+        stamp::selectable(&self.settings.stamps, &self.threads.removing_stamps)
     }
 
     /// チャンネルのメンバーのうち、メンションできるもの（名前と相手）。
     pub(crate) fn mention_candidates(&self, channel: &Channel) -> Vec<(String, Member)> {
-        let agents = channel.members.iter().filter_map(|key| self.agent(key));
-        agents
-            .filter(|agent| !agent.archived)
-            .map(|agent| (agent.name.clone(), Member::Agent(agent.key.clone())))
-            .collect()
+        crate::core::mention_candidates(channel, |key| {
+            let agent = self.agent(key)?;
+            Some((agent.name.as_str(), agent.archived))
+        })
     }
 
     /// 投稿で始めた作業の、投稿からはわからない終わり方。

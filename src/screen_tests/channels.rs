@@ -1,9 +1,20 @@
 //! チャンネルとスレッドの画面のテスト。
 
 use super::super::thread_work_tests::{app, harness};
+use super::composer::ComposerKey;
 use super::*;
+use crate::attachment::Image;
 use crate::notice::NotificationKind;
+use crate::post_window::{BasePrefix, BuildJob, Built};
 use egui_kittest::kittest::Queryable;
+use std::time::Duration;
+
+/// 操作を頼み、画面への依頼もその場で反映する。
+fn ask(app: &mut TanacodeApp, command: ChannelsCommand) {
+    app.update_public();
+    app.request(Command::Channels(command));
+    app.show_effects();
+}
 
 #[test]
 fn 投稿した後に古い一覧から予約を取り消しても_文は入力欄に戻さない() {
@@ -61,7 +72,7 @@ fn 編集を保存できなければ_編集を続けられるよう欄を残す(
     save(&mut app, &second, "編集した文");
     assert_eq!(app.editing_post.as_ref(), Some(&second));
     assert!(app.core.channels[0].find(&second).unwrap().deleted());
-    let gone = format!("投稿 {second} が見つかりません。");
+    let gone = app.public.l.t("post_gone");
     assert!(told(&app, &gone), "{:?}", app.toasts.texts());
 }
 
@@ -114,29 +125,88 @@ fn close_first_channel(app: &mut TanacodeApp, deleted: bool) -> String {
     channel.id
 }
 
+/// チャンネル直下の欄に、文、貼り付けのチップ、画像、引用を入れる。画像の保存先は `store`。
+fn fill_input(app: &mut TanacodeApp, store: &Path, quoted: &str) -> ComposerKey {
+    app.core.post_images_dir = Some(store.to_path_buf());
+    app.update_public();
+    let key = ComposerKey::Channel(app.core.channels[0].id.clone());
+    app.channel_input = "送る文".to_owned();
+    app.add_pastes(&key, vec!["チップ".to_owned()]);
+    let image = Image {
+        name: "絵.png".to_owned(),
+        media_type: "image/png",
+        data: b"\x89PNG\r\n\x1a\nxx".to_vec(),
+    };
+    app.attachments.insert(key.clone(), vec![image.into()]);
+    let quote = PostQuote::whole(quoted.to_owned());
+    app.quotes.insert(key.clone(), quote);
+    key
+}
+
+/// 欄（`key`）にある、文のほかの物: 貼り付けのチップ、画像の名前、引用した投稿。
+fn beside_text(app: &TanacodeApp, key: &ComposerKey) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let images = app.attachments.get(key).into_iter().flatten();
+    let quote = app.quotes.get(key).into_iter();
+    (
+        app.pastes.get(key).cloned().unwrap_or_default(),
+        images
+            .map(|item| item.image().unwrap().name.clone())
+            .collect(),
+        quote.map(|quote| quote.post.clone()).collect(),
+    )
+}
+
 #[test]
 fn 届く前にチャンネルをアーカイブしたら_投稿も予約も断って下書きに戻し_削除したら戻さない() {
     for deleted in [false, true] {
         for scheduled in [false, true] {
-            let (mut app, _, _dirs) = saving_app();
-            app.channel_input = "送る文".to_owned();
+            let (mut app, [first, _], _dirs) = saving_app();
+            let store = tempfile::tempdir().unwrap();
+            let key = fill_input(&mut app, store.path(), &first);
+            let before = beside_text(&app, &key);
             let (_, post) = app.take_written(false).unwrap();
+            assert_eq!(beside_text(&app, &key), Default::default());
             let id = close_first_channel(&mut app, deleted);
             let post = Box::new(post);
-            app.request(Command::Channels(if scheduled {
+            let command = if scheduled {
                 let at = store::now_secs() + 600;
                 ChannelsCommand::SchedulePost { post, at }
             } else {
                 ChannelsCommand::Publish(post)
-            }));
-            app.show_effects();
+            };
+            ask(&mut app, command);
             let case = format!("削除 {deleted}、予約 {scheduled}");
             assert!(app.core.scheduled.posts(None).is_empty(), "{case}");
             assert_eq!(app.last_error, app.public.l.t("channel_gone"), "{case}");
             let expected: &[&str] = if deleted { &[] } else { &["送る文"] };
             assert_eq!(drafts(&app), expected, "{case} {id}");
+            let expected = if deleted { Default::default() } else { before };
+            assert_eq!(beside_text(&app, &key), expected, "{case}");
         }
     }
+}
+
+#[test]
+fn 届くまでに時刻が過ぎた予約は断り_書いた物を一度だけ戻して_置いた画像を残さない() {
+    let (mut app, [first, _], _dirs) = saving_app();
+    let store = tempfile::tempdir().unwrap();
+    let key = fill_input(&mut app, store.path(), &first);
+    let before = beside_text(&app, &key);
+    let (_, post) = app.take_written(false).unwrap();
+    let command = ChannelsCommand::SchedulePost {
+        post: Box::new(post),
+        at: store::now_secs() - 1,
+    };
+    ask(&mut app, command);
+    assert_eq!(app.last_error, app.public.l.t("schedule_past"));
+    assert!(app.core.scheduled.posts(None).is_empty());
+    assert_eq!(app.channel_input, "送る文");
+    assert_eq!(beside_text(&app, &key), before);
+    assert_eq!(drafts(&app), ["送る文"]);
+    let files = std::fs::read_dir(store.path()).unwrap();
+    let names: Vec<_> = files.map(|file| file.unwrap().file_name()).collect();
+    let is_draft = |name: &std::ffi::OsString| name.to_string_lossy().starts_with("draft-");
+    assert!(names.len() == 1 && is_draft(&names[0]), "{names:?}");
 }
 
 #[test]
@@ -147,12 +217,12 @@ fn チャンネルが開いていなければ_予約の取り消しは断り_予
         app.schedule_post(false, store::now_secs() + 600);
         let id = app.core.scheduled.posts(None)[0].id.clone();
         close_first_channel(&mut app, deleted);
-        app.request(Command::Channels(ChannelsCommand::CancelScheduledPost {
+        let command = ChannelsCommand::CancelScheduledPost {
             id: id.clone(),
             root: None,
             attached: 0,
-        }));
-        app.show_effects();
+        };
+        ask(&mut app, command);
         assert!(app.core.scheduled.get_post(&id).is_some());
         assert_eq!(app.last_error, app.public.l.t("channel_gone"));
         assert!(drafts(&app).is_empty());
@@ -207,13 +277,8 @@ fn 削除した投稿には_後で見るもリマインダーもリアクショ�
     ];
     for command in commands {
         app.last_error.clear();
-        app.request(Command::Channels(command));
-        app.show_effects();
-        assert!(
-            app.last_error.contains("見つかりません"),
-            "{}",
-            app.last_error
-        );
+        ask(&mut app, command);
+        assert_eq!(app.last_error, app.public.l.t("post_gone"));
     }
     assert!(app.core.saved.get(&first).is_none());
     assert!(app.core.channels[0].posts[0].reactions.is_empty());
@@ -314,6 +379,134 @@ fn 画面が残す物を伝えていないチャンネルは_遠い所を捨て�
     assert!(!app.core.trim_wanted.contains(&id));
 }
 
+/// 本番と同じく、公開した `resizing` の分だけの残す物を渡して、コアを 1 回進める。
+fn step_core(app: &mut TanacodeApp) {
+    app.update_public();
+    let screen = Screen {
+        shown: app.shown_now(),
+        focused: true,
+        bottom: app.read_bottom.clone(),
+        open: app.open_conversations(),
+        ranges: app.shown_ranges(),
+        close: None,
+    };
+    app.core.step(screen, store::now_secs());
+}
+
+#[test]
+fn 読み足したチャンネルをアーカイブしても_描き直しを頼み続けない() {
+    let (mut app, _, dir) = app();
+    let draft = ChannelDraft {
+        name: "other".to_owned(),
+        workspace: Some(dir.path().to_path_buf()),
+        ..ChannelDraft::default()
+    };
+    app.make_channel(&draft).unwrap();
+    let id = app.core.channels[0].id.clone();
+    app.core.widened.insert(id.clone());
+    app.archive_channel(0);
+    assert!(app.core.channels.iter().all(|channel| channel.id != id));
+    for _ in 0..3 {
+        step_core(&mut app);
+        assert_eq!(app.core.trim_wait, None);
+    }
+    assert!(!app.core.widened.contains(&id) && !app.core.trim_wanted.contains(&id));
+}
+
+#[test]
+fn 縮める要約が届いたときに残す物が分からなければ_縮めずに次の回に作り直す() {
+    for trim in [true, false] {
+        let (mut app, _, _dir) = app();
+        let id = app.core.channels[0].id.clone();
+        app.core.channels[0].posts.track();
+        let job = BuildJob {
+            channel: id.clone(),
+            from: 0,
+            to: trim.then_some(1),
+            total: 2,
+            mark: None,
+            base: BasePrefix::default(),
+        };
+        let built = Built {
+            head: 1,
+            chunks: Vec::new(),
+            ready: Default::default(),
+        };
+        app.core.take_effects();
+        app.core
+            .range_built(&job, Ok(built), &ShownRanges::default());
+        assert_eq!(app.core.channels[0].posts.first(), 0);
+        assert_eq!(app.core.trim_wait, Some(Duration::ZERO));
+        assert_eq!(app.core.trim_wanted.contains(&id), trim);
+        assert_eq!(app.core.widened.contains(&id), trim);
+        assert!(app.core.take_effects().is_empty());
+        app.update_public();
+        assert_eq!(app.shown_ranges().0.contains_key(&id), trim);
+    }
+}
+
+#[test]
+fn 頼んだ投稿がもう範囲に入っていれば_待つのをやめて_未読の線を決める() {
+    let (mut app, [first, _], _dir) = app();
+    let author = Member::Agent(app.core.agents[1].key.clone());
+    app.core.channels[0].post(author, "返信".to_owned(), Some(first.clone()), vec![]);
+    app.update_public();
+    app.open_thread(first.clone());
+    let line = |app: &TanacodeApp| app.thread_line.as_ref().map(|line| line.post.clone());
+    let expected = line(&app);
+    assert!(expected.is_some());
+    // 範囲より前だと思って頼んだ様子にする。
+    let channel = app.core.channels[0].id.clone();
+    app.thread_line = None;
+    app.range_asked = Some(channel.clone());
+    app.pending_thread_line = Some(first.clone());
+    let command = ChannelsCommand::WantPost {
+        channel,
+        post: first,
+    };
+    ask(&mut app, command);
+    assert_eq!(app.range_asked, None);
+    assert_eq!(app.pending_thread_line, None);
+    assert_eq!(line(&app), expected);
+}
+
+/// 操作を頼んだ後の画面。操作の結果はまだ公開していない。
+#[cfg(debug_assertions)]
+fn asked_app() -> (TanacodeApp, tempfile::TempDir) {
+    let (mut app, [first, _], dir) = app();
+    app.update_public();
+    let channel = app.core.channels[0].id.clone();
+    let command = ChannelsCommand::SavePost {
+        channel,
+        post: first,
+    };
+    app.request(Command::Channels(command));
+    assert!(app.public.differs(&app.core).is_some());
+    // 操作の結果だけが違う間は、読んでも、続けて頼んでもよい。
+    app.snapshot();
+    app.request(Command::Channels(ChannelsCommand::DropNotice { id: 0 }));
+    app.snapshot();
+    (app, dir)
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "公開する前に読みました")]
+fn 操作を頼んだ後でも_コアを直接変えて公開せずに読んだら失敗する() {
+    let (mut app, _dir) = asked_app();
+    app.core.channels[0].post(Member::User, "直接".to_owned(), None, vec![]);
+    app.snapshot();
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "公開する前に読みました")]
+fn コアを直接変えて公開せずに操作を頼んだら失敗する() {
+    let (mut app, _dir) = asked_app();
+    app.core.channels[0].post(Member::User, "直接".to_owned(), None, vec![]);
+    app.request(Command::Channels(ChannelsCommand::DropNotice { id: 0 }));
+}
+
 #[test]
 fn スタンプを追加できなければ_打った内容を残し_追加できたら欄を空にする() {
     let (mut app, _, _dir) = app();
@@ -323,16 +516,15 @@ fn スタンプを追加できなければ_打った内容を残し_追加でき
         meaning: "先にこれをやって".to_owned(),
     };
     app.stamp_window = Some(draft.clone());
-    app.request(Command::Channels(ChannelsCommand::AddStamp(draft.clone())));
-    app.show_effects();
+    ask(&mut app, ChannelsCommand::AddStamp(draft.clone()));
     assert_eq!(app.stamp_window.as_ref().unwrap().name, "急ぎ");
     let draft = StampDraft {
         image: Some("stamp.png".to_owned()),
         ..draft
     };
     app.stamp_window = Some(draft.clone());
-    app.request(Command::Channels(ChannelsCommand::AddStamp(draft)));
-    app.show_effects();
+    ask(&mut app, ChannelsCommand::AddStamp(draft));
+    app.update_public();
     assert_eq!(app.stamp_window.as_ref().unwrap().name, "");
     assert!(app.public.stamps().iter().any(|stamp| stamp.name == "急ぎ"));
 }
@@ -347,10 +539,11 @@ fn 停止が届く前に作業が替わっていたら_次の作業は止めな�
     agent.cancel = Some(handle);
     let key = agent.key.clone();
     let stop = |app: &mut TanacodeApp, run: &str| {
-        app.request(Command::Channels(ChannelsCommand::StopWork {
+        let command = ChannelsCommand::StopWork {
             agent: key.clone(),
             run: run.to_owned(),
-        }));
+        };
+        ask(app, command);
         let agent = &app.core.agents[1];
         (agent.stop_pressed, agent.stopping())
     };

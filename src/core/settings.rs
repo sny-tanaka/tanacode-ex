@@ -96,13 +96,9 @@ impl Core {
         }
     }
 
-    /// 同梱と自作を合わせたスタンプ。
     /// 選べるスタンプ（同梱と自作）。消すのを待っている自作のスタンプは隠します。
     pub(crate) fn stamps(&self) -> Vec<Stamp> {
-        stamp::all(&self.settings.stamps)
-            .into_iter()
-            .filter(|stamp| !self.stamp_removing(&stamp.name))
-            .collect()
+        stamp::selectable(&self.settings.stamps, &self.removing_stamps)
     }
 
     /// 自作のスタンプを追加します。追加できなければ、理由を知らせたうえで同じ文を返します。

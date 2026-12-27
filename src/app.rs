@@ -12,12 +12,12 @@ use crate::core::usage::{
 };
 use crate::core::{
     Agent, ArchiveCause, ArchivedAgent, BODY_PREVIEW_CHARS, CardPost, CardReply, ChatItem,
-    ChatItems, Command, Core, Effect, Failure, Invited, MAX_TITLE_CHARS, MasterSwapBlock, NoticeTarget,
-    OpenConversations, QueueEnd, QuitAnswer, RestoreRefusal, SYNC_TICK, ScheduleChange, Screen,
-    SecretCard, Shown, Stored, ToolRow, ToolState, TurnKind, ViewedPlace, WaitingSkill,
-    WorkflowView, aside_title, background_news_text, body_preview, entry, first_line, head_hidden,
-    local_parts, master_note_text, one_line, os_locales, permission_title_key, post_clock,
-    settings_workspace, short_tokens, work_end_words,
+    ChatItems, Command, Core, Effect, Failure, Invited, MAX_TITLE_CHARS, MasterSwapBlock,
+    NoticeTarget, OpenConversations, QueueEnd, QuitAnswer, RestoreRefusal, SYNC_TICK,
+    ScheduleChange, Screen, SecretCard, Shown, Stored, ToolRow, ToolState, TurnKind, ViewedPlace,
+    WaitingSkill, WorkflowView, aside_title, background_news_text, body_preview, entry, first_line,
+    head_hidden, local_parts, master_note_text, one_line, os_locales, permission_title_key,
+    post_clock, settings_workspace, short_tokens, work_end_words,
 };
 use crate::core::{
     ArchiveKind, Archived, Called, ChannelDraft, ExportDialog, Hold, InviteChoice, PersonaImport,
@@ -1080,9 +1080,10 @@ pub(crate) struct TanacodeApp {
     /// 描いている途中か（公開した状態が、コアより 1 フレーム古くてよい間）。
     #[cfg(all(test, debug_assertions))]
     drawing: bool,
-    /// 最後に公開した後に、操作を頼んだか（結果は次に公開するまで読めないので、続けて読む物は 1 フレーム古くてよい）。
+    /// 最後に公開した後に操作を頼んだなら、その操作を終えたときのコアの状態。操作の結果は次に公開するまで読めないので、
+    /// コアがこの状態のままなら、公開した状態が古くてもよい。
     #[cfg(all(test, debug_assertions))]
-    requested: bool,
+    asked: Option<Public>,
     /// 裏から画面を起こす起こし方の札（`crate::wake`）。画面を捨てたら外れます。
     _wake_installed: crate::wake::Installed,
     /// 会話の列に前に出した相手（`drop_selection_on_switch`）。
@@ -1759,7 +1760,7 @@ impl TanacodeApp {
             #[cfg(all(test, debug_assertions))]
             drawing: false,
             #[cfg(all(test, debug_assertions))]
-            requested: false,
+            asked: None,
             toasts: {
                 let mut toasts = Toasts::default();
                 if let Some(problem) = status {
@@ -2374,12 +2375,15 @@ impl TanacodeApp {
     ///
     /// 今は同じスレッドですぐに行いますが、コアが別のスレッドになっても同じ書き方で動くよう、結果をその場で読みません。
     fn request(&mut self, command: Command) {
+        // 操作の前に直接変えた分が、操作の結果に紛れないようにする。
+        #[cfg(all(test, debug_assertions))]
+        self.check_public();
         let mut shown = self.shown_now();
         // 失敗は `Effect` で届く。
         let _ = self.core.run(command, &mut shown);
         #[cfg(all(test, debug_assertions))]
         {
-            self.requested = true;
+            self.asked = Some(Public::of(&self.core));
         }
         self.ctx.request_repaint();
     }
@@ -2392,11 +2396,13 @@ impl TanacodeApp {
     }
 
     /// フレームの外で、公開していない変更があるまま読んでいないかを確かめます（古い内容を確かめるテストにしないため）。
+    /// 頼んだ操作だけによる違いは、本番でも次のフレームまで見えないので通します。
     #[cfg(all(test, debug_assertions))]
     fn check_public(&self) {
-        if !self.drawing && !self.requested {
+        if !self.drawing && self.public.differs(&self.core).is_some() {
+            let after = self.asked.as_ref().unwrap_or(&self.public);
             assert_eq!(
-                self.public.differs(&self.core),
+                after.differs(&self.core),
                 None,
                 "公開する前に読みました（コアを直接変えたら update_public を呼ぶ）"
             );
@@ -2890,7 +2896,7 @@ impl TanacodeApp {
         self.core.update_public(&mut self.public);
         #[cfg(all(test, debug_assertions))]
         {
-            self.requested = false;
+            self.asked = None;
         }
     }
 
@@ -5162,7 +5168,7 @@ impl TanacodeApp {
         }
     }
 
-    /// 投稿の入力欄の行き先（チャンネルの位置・スレッドの根・下書きの持ち主）。
+    /// 投稿の入力欄の行き先（チャンネルの ID、スレッドの根、下書きの場所）。
     fn post_target(&self, thread: bool) -> Option<(String, Option<String>, ComposerKey)> {
         let channel = self.open_channel()?.to_owned();
         if thread {
@@ -6064,7 +6070,7 @@ impl TanacodeApp {
         self.follow_core(files_changed);
     }
 
-    /// 画面側で待っていた物（通知のクリック、投稿の範囲の読み込み、PR のリンクなど）を受け取ります。
+    /// 画面側で待っていた物（通知のクリック、PR のリンクなど）を受け取ります。
     fn finish_screen_jobs(&mut self, now: f64) {
         self.sync_remote_notices();
         self.refresh_pr_link(now);
@@ -6073,9 +6079,7 @@ impl TanacodeApp {
         while let Ok(target) = self.notice_clicks.1.try_recv() {
             match target {
                 NoticeTarget::Place(channel, root) => {
-                    self.core
-                        .notices
-                        .retain(|notice| notice.channel != channel || notice.root != root);
+                    self.core.drop_notices(&channel, root.as_deref());
                     self.update_public();
                     self.go_to(&channel, root);
                 }

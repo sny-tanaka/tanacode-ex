@@ -14,6 +14,21 @@ use crate::{
 };
 use std::path::{Path, PathBuf};
 
+/// `Core::mention_candidates` と `Public::mention_candidates` の中身。`find` は、エージェント（ID）の名前と、アーカイブ
+/// したかを返します。
+pub(crate) fn mention_candidates<'a>(
+    channel: &Channel,
+    find: impl Fn(&str) -> Option<(&'a str, bool)>,
+) -> Vec<(String, Member)> {
+    let members = channel.members.iter();
+    members
+        .filter_map(|key| {
+            let (name, archived) = find(key)?;
+            (!archived).then(|| (name.to_owned(), Member::Agent(key.clone())))
+        })
+        .collect()
+}
+
 impl Core {
     pub(crate) fn agent_index(&self, key: &str) -> Option<usize> {
         self.agents.iter().position(|agent| agent.key == key)
@@ -39,16 +54,10 @@ impl Core {
 
     /// チャンネルのメンバーのうち、メンションできるもの（名前と相手）。
     pub(crate) fn mention_candidates(&self, channel: usize) -> Vec<(String, Member)> {
-        self.channels[channel]
-            .members
-            .iter()
-            .filter_map(|key| self.agent_index(key))
-            .filter(|&index| !self.agents[index].archived)
-            .map(|index| {
-                let agent = &self.agents[index];
-                (agent.name.clone(), Member::Agent(agent.key.clone()))
-            })
-            .collect()
+        mention_candidates(&self.channels[channel], |key| {
+            let agent = &self.agents[self.agent_index(key)?];
+            Some((agent.name.as_str(), agent.archived))
+        })
     }
 
     /// 今の名前のほかに、このチャンネルで自分のこととみなす名前（前に使った名前と既定の名前）。その名前のエージェントが

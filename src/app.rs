@@ -10980,19 +10980,21 @@ impl TanacodeApp {
     /// 入力欄にもう文や添付があれば捨てずに、後ろに足します。添えられる数を超えるときは、予約の取り消しと同じく、取り消さずに
     /// 知らせます。もう始まった・取り消したあとの依頼には何もしません（文が 2 か所に出ない）。
     fn cancel_queued(&mut self, index: usize, id: &str) {
-        self.core.agents[index].requeue_unsure(id);
-        let Some(position) = self.core.agents[index]
-            .inbox
-            .iter()
-            .position(|delivery| delivery.typed().is_some_and(|typed| typed.id == id))
-        else {
+        let agent = &self.core.agents[index];
+        let named = |delivery: &Delivery| delivery.typed().is_some_and(|typed| typed.id == id);
+        let mut found = agent.unsure.iter().chain(&agent.inbox);
+        let Some(count) = found.find(|d| named(d)).map(|d| d.images.len()) else {
             return;
         };
-        let key = ComposerKey::Agent(self.core.agents[index].key.clone());
-        let count = self.core.agents[index].inbox[position].images.len();
+        let key = ComposerKey::Agent(agent.key.clone());
         if self.too_many_to_restore(&key, count) {
             return;
         }
+        // 届いたか分からない依頼は、取り消すと決まってから受け箱に移す。先に移すと、断った後に自動で始まり、2 度届く。
+        self.core.agents[index].requeue_unsure(id);
+        let Some(position) = self.core.agents[index].inbox.iter().position(named) else {
+            return;
+        };
         if let Some(delivery) = self.core.agents[index].inbox.remove(position) {
             let names = delivery
                 .typed()

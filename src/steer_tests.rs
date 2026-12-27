@@ -445,6 +445,39 @@ fn 届いたか分からない依頼を取り消すと_始まらずに文が戻�
 }
 
 #[test]
+fn 届いたか分からない依頼の取り消しを添付の数で断っても_始まらずに残る() {
+    let (mut app, [first, _], _dir) = app();
+    let store = tempfile::tempdir().unwrap();
+    work(&mut app, &first);
+    let delivery = with_attachments(&mut app, store.path(), "見て");
+    let id = delivery.typed().unwrap().id.clone();
+    app.core.agents[1].unsure.push(delivery);
+    // 入力欄に、戻すと上限を超える数の添付がある。
+    let key = super::composer::ComposerKey::Agent(app.core.agents[1].key.clone());
+    let image = attach::Attachment::Image(crate::attachment::Image {
+        name: "other.png".to_owned(),
+        media_type: "image/png",
+        data: b"\x89PNG\r\n\x1a\nxx".to_vec(),
+    });
+    app.attachments
+        .insert(key.clone(), vec![image; attach::MAX_FILES - 1]);
+    app.cancel_queued(1, &id);
+    // 作業が終わっても自動で始めない（もう届いていれば、同じ文が 2 度届く）。
+    app.core.agents[1].tx.send(UiEvent::Finished).unwrap();
+    app.handle_events(1.0);
+    app.start_idle_inboxes(2.0);
+    assert!(!app.core.agents[1].busy);
+    assert!(app.core.agents[1].inbox.is_empty());
+    assert_eq!(app.core.agents[1].unsure.len(), 1);
+    // 欄の添付を減らせば、文と添付が戻る。
+    app.attachments.remove(&key);
+    app.cancel_queued(1, &id);
+    assert!(app.core.agents[1].unsure.is_empty() && app.core.agents[1].inbox.is_empty());
+    assert_eq!(app.agent_view_mut(1).input, "見て");
+    assert_eq!(app.attachments[&key].len(), 2);
+}
+
+#[test]
 fn 届いたか分からない返信は_投稿の下に出し_もう一度依頼できる() {
     let (mut app, [first, _], _dir) = app();
     work(&mut app, &first);

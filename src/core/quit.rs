@@ -70,11 +70,14 @@ impl Core {
         if !unsaved.iter().all(accepted) {
             return QuitAnswer::AskUnsaved;
         }
-        if self.background_cleaning() && self.quit.cleanup_deadline.is_none() {
-            // worktree を片付けている間は、閉じるのを止めて待つ（上限 `CLEANUP_EXIT_WAIT`）。待つことを画面に出す。
-            self.quit.cleanup_deadline = Some(now + CLEANUP_EXIT_WAIT.as_secs_f64());
-            self.inform(self.l.t("worktree_cleaning_quit"));
-            return QuitAnswer::WaitCleanup;
+        if self.background_cleaning() && !self.quit.cleanup_sent {
+            // worktree を片付けている間は、閉じるのを止めて待つ。上限は最初の要求から数え、重ねて届いても延ばさない。
+            let limit = now + CLEANUP_EXIT_WAIT.as_secs_f64();
+            if now < *self.quit.cleanup_deadline.get_or_insert(limit) {
+                // 前の知らせが消えていても待っていることが分かるよう、届くたびに出す（同じ知らせは画面が 1 つにまとめる）。
+                self.inform(self.l.t("worktree_cleaning_quit"));
+                return QuitAnswer::WaitCleanup;
+            }
         }
         if self.any_busy() && !self.quit.busy_ok {
             // 閉じるときに更新するなら、「再起動して更新」と同じく区切りで止めて続きの予約を入れ、入れ替えて閉じる。

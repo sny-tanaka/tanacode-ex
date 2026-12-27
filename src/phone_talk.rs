@@ -58,7 +58,7 @@ impl TanacodeApp {
                 .replace("{window}", &short_tokens(window)),
             // 会話がまだ無ければ null。今は始められなければ、その理由の文。
             "compact": (!agent.history.is_empty()).then(|| {
-                self.compact_refusal(index)
+                self.core.compact_refusal(index)
                     .map(|key| self.core.l.t(key))
                     .unwrap_or_default()
             }),
@@ -158,6 +158,7 @@ impl TanacodeApp {
             }
             TalkDeed::Export { options } => {
                 let entries = self
+                    .core
                     .entries_with_notes(self.core.agents[index].items.iter().map(entry).collect());
                 let dialog = ExportDialog {
                     agent: index,
@@ -165,7 +166,7 @@ impl TanacodeApp {
                     to: crate::export::prompts(&entries).len().saturating_sub(1),
                     options: *options,
                 };
-                let (name, html) = self.export_html(&dialog, &entries);
+                let (name, html) = self.core.export_html(&dialog, &entries);
                 json!({ "state": "ready", "name": name, "html": html })
             }
             TalkDeed::Translate { .. } => json!({ "state": "gone" }),
@@ -235,7 +236,7 @@ impl TanacodeApp {
                 .map(|command| {
                     json!({
                         "label": format!("/{}", command.name),
-                        "detail": self.command_detail(command),
+                        "detail": self.core.command_detail(command),
                         "text": format!("/{} ", command.name),
                     })
                 })

@@ -16,6 +16,7 @@ mod config;
 mod conversations;
 mod delivery;
 mod events;
+mod exports;
 pub(crate) mod flow;
 mod imports;
 mod mcp_wakes;
@@ -76,6 +77,7 @@ pub(crate) use delivery::{
 pub(crate) use delivery::{SKILL_HEAD, of_delivery, unmentioned_note};
 #[cfg(test)]
 pub(crate) use events::answers_without_conversation;
+pub(crate) use exports::ExportDialog;
 pub(crate) use imports::PhoneImport;
 pub(crate) use members::{
     ArchiveCause, Invited, MasterSwapBlock, RestoreRefusal, later_failure, settings_workspace,
@@ -114,9 +116,9 @@ pub(crate) use start::{PLAN_MODE_REMOVED_NOTE, SetupBlock, with_plan_mode_note};
 pub(crate) use texts::utc_parts;
 pub(crate) use texts::{
     MAX_QUOTE_CHARS, aside_title, closed_quote, elicitation_problem, failure_reason, first_line,
-    inline_images, is_aside_like, last_reply, local_parts, localized_text, mcp_prompt_detail,
-    permission_plain, permission_summary, permission_title_key, place, post_clock, quotable,
-    sent_files_notice, work_end_words,
+    inline_images, is_aside_like, last_reply, local_parts, localized_text, permission_plain,
+    permission_summary, permission_title_key, place, post_clock, quotable, sent_files_notice,
+    work_end_words,
 };
 pub(crate) use timers::background_news_text;
 #[cfg(test)]

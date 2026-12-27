@@ -299,6 +299,20 @@ impl Core {
             crate::post_file::path_lines(files)
         )
     }
+
+    /// コマンドの候補に添える説明。
+    pub(crate) fn command_detail(&self, command: &crate::commands::Command) -> String {
+        use crate::commands::{Builtin, Source};
+        match &command.source {
+            Source::Builtin(Builtin::Compact) => self.l.t("command_compact"),
+            Source::Builtin(Builtin::Export) => self.l.t("command_export"),
+            Source::Builtin(Builtin::OutputStyle) => self.l.t("command_output_style"),
+            Source::Builtin(Builtin::ReloadPlugins) => self.l.t("command_reload_plugins"),
+            // MCP の prompt は、どのサーバーの物かと引数（必須は <名前>、ほかは [名前]）を出す。
+            Source::McpPrompt(prompt) => mcp_prompt_detail(prompt, &self.l),
+            _ => command.description.clone(),
+        }
+    }
 }
 
 /// メンションで渡す、引用した投稿の本文の字数の上限（超えた分は省き、read_thread で読めます）。
@@ -622,7 +636,7 @@ pub(crate) fn work_end_words(
 }
 
 /// `/` の候補に出す、MCP の prompt の説明（サーバー・引数・説明）。
-pub(crate) fn mcp_prompt_detail(prompt: &mcp::McpPrompt, l: &L10n) -> String {
+fn mcp_prompt_detail(prompt: &mcp::McpPrompt, l: &L10n) -> String {
     let mut parts = vec![
         l.t("command_mcp_prompt")
             .replace("{server}", &prompt.server),

@@ -12,12 +12,12 @@ use crate::core::{
     NewPost, NoticeTarget, OpenConversations, PendingElicitation, PostChangeError, PostImages,
     QueueEnd, QuitAnswer, RestoreRefusal, SYNC_TICK, ScheduleChange, SecretCard, Shown, Stored,
     ToolRow, ToolState, TurnKind, ViewedPlace, WaitingSkill, WantError, Widening, WorkflowView,
-    aside_title, background_news_text, body_preview, elicitation_id, entry, find_persona,
-    first_line, head_hidden, local_parts, master_note_text, one_line, os_locales,
-    permission_title_key, post_clock, settings_workspace, short_tokens, work_end_words,
+    aside_title, background_news_text, body_preview, elicitation_id, entry, first_line,
+    head_hidden, local_parts, master_note_text, one_line, os_locales, permission_title_key,
+    post_clock, settings_workspace, short_tokens, work_end_words,
 };
 use crate::core::{
-    Called, Hold, elicitation_problem, failure_reason, localized_text, mcp_prompt_detail,
+    Called, ExportDialog, Hold, elicitation_problem, failure_reason, localized_text,
 };
 use crate::core::{
     PhonePermission, QuoteView, ThreadSummary, WorkEndRow, card_id, info_line,
@@ -63,7 +63,7 @@ use crate::{
     stamp::{self, Look, Stamp},
     status::UserStatus,
     status_ui::{self, Corner, Dot, Presence, SpinnerSize},
-    store::{self, Delivery, DeliveryReason, Entry, NoticeKind, StoredAgent, StoredTemplate},
+    store::{self, Delivery, DeliveryReason, NoticeKind, StoredAgent, StoredTemplate},
     theme,
     toast::{ToastEvent, ToastLabels, Toasts},
     tokens,
@@ -2115,28 +2115,6 @@ impl TanacodeApp {
         });
     }
 
-    /// エージェント `index` に追加フォルダ `path` を足します（手で選んだとき・「フォルダの外」の一覧から足すとき）。
-    /// 足したら、その中に入った「フォルダの外」の行を一覧から外します（tanacode と同じく、追加フォルダの側に移る）。
-    /// 足せなければ、わけを返します。
-    fn add_folder_path(
-        &mut self,
-        index: usize,
-        workspace: &Path,
-        path: &Path,
-    ) -> Result<(), String> {
-        let folder = tools::check_added_folder(workspace, path)?;
-        let agent = &mut self.core.agents[index];
-        if !agent.added_folders.contains(&folder) {
-            agent.added_folders.push(folder);
-            self.save_agent(index);
-        }
-        let agent = &mut self.core.agents[index];
-        if crate::outside_reads::drop_added(&mut agent.outside_files, &agent.added_folders) {
-            self.save_outside_files(index);
-        }
-        Ok(())
-    }
-
     /// 追加フォルダを足せなかったわけを知らせます。
     fn tell_folder_failure(&mut self, added: Result<(), String>) {
         if let Err(error) = added {
@@ -2483,13 +2461,66 @@ impl TanacodeApp {
         self.on_core(|core| core.notify_lost(key, names));
     }
 
+    // 依頼を始める処理（`Core` の同じ名前の関数）。失敗はその場で知らせる。
+
+    fn typed_resource_mentions(
+        &mut self,
+        index: usize,
+        body: &str,
+    ) -> Vec<crate::mcp::ResourceMention> {
+        self.on_core(|core| core.typed_resource_mentions(index, body))
+    }
+
+    fn start_compact(&mut self, index: usize, now: f64) -> Result<(), &'static str> {
+        let shown = self.shown_at(now);
+        self.on_core(|core| core.start_compact(index, &shown))
+    }
+
+    fn start_compaction(
+        &mut self,
+        index: usize,
+        request: Request,
+        notice: &str,
+        now: f64,
+    ) -> Result<(), &'static str> {
+        let shown = self.shown_at(now);
+        self.on_core(|core| core.start_compaction(index, request, notice, &shown))
+    }
+
+    fn resume_interrupted(&mut self, index: usize) {
+        self.on_core(|core| core.resume_interrupted(index));
+    }
+
+    fn cancel_agent(&mut self, index: usize) {
+        self.on_core(|core| core.cancel_agent(index));
+    }
+
+    fn set_always_allow(&mut self, tool: &str, on: bool) {
+        self.on_core(|core| core.set_always_allow(tool, on));
+    }
+
+    fn set_mcp_tool_offered(&mut self, tool: &str, offered: bool) {
+        self.on_core(|core| core.set_mcp_tool_offered(tool, offered));
+    }
+
+    fn stop_task(&mut self, id: &tasks::TaskId) {
+        self.on_core(|core| core.stop_task(id));
+        // 一覧は、止めている途中の表示に変える。
+        self.task_cache = None;
+    }
+
+    fn add_folder_path(
+        &mut self,
+        index: usize,
+        workspace: &Path,
+        path: &Path,
+    ) -> Result<(), String> {
+        self.on_core(|core| core.add_folder_path(index, workspace, path))
+    }
+
     fn deliver_answers(&mut self, now: f64) {
         let shown = self.shown_at(now);
         self.on_core(|core| core.deliver_answers(&shown));
-    }
-
-    fn drop_waiting_skills(&mut self, index: usize) {
-        self.on_core(|core| core.drop_waiting_skills(index));
     }
 
     fn open_request(
@@ -2535,10 +2566,6 @@ impl TanacodeApp {
 
     fn save_outside_files(&mut self, index: usize) {
         self.on_core(|core| core.save_outside_files(index));
-    }
-
-    fn forget_translation(&mut self, text: &str) {
-        self.on_core(|core| core.forget_translation(text));
     }
 
     fn answer_card(&mut self, index: usize, post: &str, reply: CardReply) {
@@ -3756,7 +3783,7 @@ impl TanacodeApp {
                     self.notify_error(self.core.l.t("edit_empty"));
                     return;
                 }
-                match self.edit_own_post(index, &post, text) {
+                match self.on_core(|core| core.edit_own_post(index, &post, text)) {
                     Ok(Some(Ok(_))) => self.editing_post = None,
                     Ok(Some(Err(error))) => self.notify_error(error),
                     Ok(None) => {
@@ -4006,7 +4033,9 @@ impl TanacodeApp {
             return;
         };
         let l = self.core.l.clone();
-        let entries = self.entries_with_notes(agent.items.iter().map(entry).collect());
+        let entries = self
+            .core
+            .entries_with_notes(agent.items.iter().map(entry).collect());
         let prompts = crate::export::prompts(&entries);
         let last = prompts.len().saturating_sub(1);
         dialog.to = dialog.to.min(last);
@@ -4086,7 +4115,7 @@ impl TanacodeApp {
             )))
         });
         if response.inner == Some(DialogChoice::Confirm) {
-            let (name, html) = self.export_html(&dialog, &entries);
+            let (name, html) = self.core.export_html(&dialog, &entries);
             self.pick_export(name, html);
         }
         if !response.close {
@@ -4202,79 +4231,6 @@ impl TanacodeApp {
         });
     }
 
-    /// 書き出す HTML と、そのファイルの名前。
-    fn export_html(&self, dialog: &ExportDialog, entries: &[Entry]) -> (String, String) {
-        let agent = &self.core.agents[dialog.agent];
-        let l = &self.core.l;
-        let range = crate::export::slice(entries, dialog.from, dialog.to);
-        let total = crate::export::prompts(entries).len();
-        let range_text = if dialog.from == 0 && dialog.to + 1 >= total {
-            l.t("export_range_whole").replace("{n}", &total.to_string())
-        } else {
-            l.t("export_range_part")
-                .replace("{from}", &(dialog.from + 1).to_string())
-                .replace("{to}", &(dialog.to + 1).to_string())
-                .replace("{n}", &total.to_string())
-        };
-        let counts = crate::export::counts(range);
-        let mut omitted = Vec::new();
-        if !dialog.options.tool_output && counts.outputs > 0 {
-            omitted.push(l.t("export_omitted_output"));
-        }
-        if !dialog.options.diffs && counts.diffs > 0 {
-            omitted.push(l.t("export_omitted_diffs"));
-        }
-        let mut title = format!("@{}", agent.name);
-        if let Some(topic) = &agent.title {
-            title.push_str(" · ");
-            title.push_str(topic);
-        }
-        let workspace = agent
-            .workspace
-            .as_ref()
-            .map(|path| path.to_string_lossy().into_owned());
-        let branch = agent.branch.clone().or_else(|| {
-            let workspace = agent.workspace.as_ref()?;
-            crate::git::read(workspace, &["rev-parse", "--abbrev-ref", "HEAD"])
-                .ok()
-                .map(|text| text.trim().to_owned())
-                .filter(|text| !text.is_empty() && text != "HEAD")
-        });
-        let home = std::env::var("HOME").ok();
-        let now = store::now_secs();
-        let (year, month, day, hour, minute) = local_parts(now);
-        let exported_at = format!("{year}/{month}/{day} {hour}:{minute:02}");
-        let texts = crate::export::Texts {
-            workspace: l.t("export_meta_workspace"),
-            branch: l.t("export_meta_branch"),
-            range: l.t("export_meta_range"),
-            omitted: l.t("export_meta_omitted"),
-            files: l.t("export_meta_files"),
-            exported_at: l.t("export_meta_exported"),
-            user: self.core.settings.user_name.clone(),
-            tool_output: l.t("export_meta_output"),
-            sent_files: l.t("sent_files_title").replace("{name}", &agent.name),
-            sent_failed: l.t(crate::store::SendRefusal::Missing.label_key()),
-            sent_failed_folder: l.t(crate::store::SendRefusal::Folder.label_key()),
-        };
-        let source = crate::export::Source {
-            title: &title,
-            workspace: workspace.as_deref(),
-            branch: branch.as_deref(),
-            entries: range,
-            home: home.as_deref(),
-            exported_at: &exported_at,
-            range: &range_text,
-            omitted: &omitted,
-        };
-        let html = crate::export::render(&source, dialog.options, &texts);
-        let name = crate::export::file_name(
-            agent.title.as_deref().unwrap_or(&agent.name),
-            &l.t("export_default_name"),
-        );
-        (name, html)
-    }
-
     /// 自分の投稿を消してよいか確かめる窓。
     fn delete_post_window(&mut self, ui: &mut Ui) {
         let Some((channel_id, post)) = self.deleting_post.clone() else {
@@ -4327,34 +4283,6 @@ impl TanacodeApp {
         if let Ok(Err(error)) = self.delete_post(index, post, &Member::User) {
             self.notify_error(error);
         }
-    }
-
-    /// 人が自分の投稿を書き直します（Mac とスマホで同じ。どの古さの投稿でも）。本文が変わったら真。投稿が無ければ
-    /// `None`、直せないわけは中の `Err` で返します。
-    fn edit_own_post(
-        &mut self,
-        index: usize,
-        post: &str,
-        text: String,
-    ) -> Result<Option<Result<bool, String>>, PostChangeError> {
-        let now = store::now_secs();
-        let changed = self.change_post(index, post, |post| {
-            let before = post.text.clone();
-            let edited = channel::edit_post(post, &Member::User, text.clone(), now);
-            let modified = edited == Ok(true);
-            ((edited, before), modified)
-        })?;
-        let Some((edited, before)) = changed else {
-            return Ok(None);
-        };
-        if edited == Ok(true) {
-            self.core.works.log.edited(post, &before, &text);
-            self.core.channels[index].updated_at = now;
-            self.save_channel(index);
-            // 前の本文の訳は、消したときと同じく忘れる（新しい本文は別の文として訳す）。
-            self.forget_translation(&before);
-        }
-        Ok(Some(edited))
     }
 
     /// チャンネル `channel` の投稿 `id` を範囲に入れます（`Core::want_post`）。読めない・依頼できないときは、知らせて `Err`
@@ -5663,7 +5591,7 @@ impl TanacodeApp {
                 self.notify_ok(text);
             }
             Err(_) => {
-                self.take_back(&placed);
+                self.core.take_back(&placed);
                 self.notify_error(self.core.l.t("schedule_past"));
             }
         }
@@ -6071,8 +5999,8 @@ impl TanacodeApp {
         } = typed;
         // `/コマンド` は送るときに中身へ置き換える（会話には打ったとおりに出す）。コマンドかは打った本文だけで見る
         // （チップの中身が「/」で始まってもコマンドにしない）。組み込みのコマンドではチップを残す。
-        let expanded = self.expand_command(current, &body);
-        if let Some(key) = self.command_refusal(current, expanded.as_ref()) {
+        let expanded = self.core.expand_command(current, &body);
+        if let Some(key) = self.core.command_refusal(current, expanded.as_ref()) {
             self.notify_error(self.core.l.t(key));
             return Sent::Refused;
         }
@@ -6109,7 +6037,7 @@ impl TanacodeApp {
                 // から送り直す（`mcp_connected`。そのときに同じく引数を当て、足りなければ送る前に知らせる）。つないでも
                 // 無ければ、無いと知らせる。すぐ始められない間（作業中など）は、呼んだ物ごと受け箱に積み、始めるときに
                 // Runtime がつないでから探す。
-                let held = self.hold_of(current).is_some();
+                let held = self.core.hold_of(current).is_some();
                 invoked_prompt = Some(
                     match call
                         .clone()
@@ -6163,19 +6091,19 @@ impl TanacodeApp {
         let mentioned_resources = self.typed_resource_mentions(current, &body);
         let prompt =
             crate::review::compose(&model_text, &comments, &self.core.l.t("review_prompt"));
-        let Some(mut outgoing) = self.outgoing(shown, prompt, items) else {
+        let Some(mut outgoing) = self.on_core(|core| core.outgoing(shown, prompt, items)) else {
             return Sent::Refused;
         };
         outgoing.parts = parts.clone();
         // すぐ始められない間は、断らずに受け箱に取っておく。
-        if let Some(hold) = self.hold_of(current) {
+        if let Some(hold) = self.core.hold_of(current) {
             let called = Called {
                 skill: invoked_skill,
                 mcp_prompt: invoked_prompt,
                 resources: mentioned_resources,
                 quote,
             };
-            if !self.queue_held(current, hold, outgoing, called) {
+            if !self.on_core(|core| core.queue_held(current, hold, outgoing, called)) {
                 return Sent::Refused;
             }
             return Sent::Queued(hold);
@@ -6230,7 +6158,7 @@ impl TanacodeApp {
                 Sent::Started
             }
             Err(key) => {
-                self.take_back(&placed);
+                self.core.take_back(&placed);
                 self.core.agents[current].invoked_skill = None;
                 self.core.agents[current].invoked_prompt = None;
                 self.core.agents[current].sent_skill = None;
@@ -6238,81 +6166,6 @@ impl TanacodeApp {
                 Sent::Refused
             }
         }
-    }
-
-    /// 人の依頼を、今は始めずに受け箱に取っておくわけ（すぐ始められるなら `None`）。
-    fn hold_of(&self, index: usize) -> Option<Hold> {
-        if self.core.update_holds() {
-            Some(Hold::Update)
-        } else if self
-            .core
-            .preparing_worktrees
-            .contains(&self.core.agents[index].key)
-        {
-            Some(Hold::Worktree)
-        } else if self.core.agents[index].busy {
-            Some(Hold::Busy)
-        } else if !self.core.agents[index].inbox.is_empty() || (self.core.reaping)() {
-            Some(Hold::Behind)
-        } else {
-            None
-        }
-    }
-
-    /// 人の依頼を受け箱に積みます（Mac の入力欄とスマホの画面で同じ）。アップデートの区切りを待つ間の物は、起動し直した
-    /// あと（続きの予約のあと）に、worktree の用意を待つ間の物は、用意が終わったら送ります（tanacode と同じ）。作業中の物は、
-    /// 今の作業が終わったら（人が中断しても）、先に待っている物から順に始めます。受け箱は
-    /// 保存されるので、閉じても残ります。添えた画像も置き場に写して名前で持ちます。写せなければ、積まずに知らせて偽を返します
-    /// （添付は送る前の形に戻る）。
-    fn queue_held(
-        &mut self,
-        index: usize,
-        hold: Hold,
-        outgoing: attach::Outgoing,
-        called: Called,
-    ) -> bool {
-        let Some((images, image_names)) = self.keep_for_queue(&outgoing) else {
-            return false;
-        };
-        let header = match hold {
-            Hold::Update => self.core.hold_after().texts().queued_header,
-            Hold::Worktree => "worktree_preparing_queued",
-            Hold::Busy | Hold::Behind => "queued_header",
-        };
-        let delivery = Delivery {
-            header: self.core.l.t(header),
-            text: outgoing.text,
-            parts: outgoing.parts,
-            prompt: outgoing.prompt,
-            channel: String::new(),
-            post: String::new(),
-            images,
-            after_update: hold == Hold::Update,
-            grant: None,
-            // `/名前` の依頼は、呼んだスキルと引数ごと積む（始めるときに、Runtime が本文を作る）。
-            skill: called.skill,
-            typed_shown: false,
-            // `/mcp__…` の依頼も、呼んだ prompt ごと積む（始めるときに、つないでから取る）。
-            mcp_prompt: called.mcp_prompt,
-            mcp_resources: called.resources,
-            read_posts: Vec::new(),
-            quotes: crate::core::closed_quote(called.quote.as_ref()),
-            reason: DeliveryReason::Typed(store::Typed::new(image_names)),
-        };
-        let id = delivery.typed().map(|typed| typed.id.as_str());
-        let said = crate::work_words::Said::text(&delivery.parts, &delivery.text);
-        let place = self.core.agents[index].chat_place();
-        self.core.works.log.say(id, vec![place], said);
-        self.core.agents[index].inbox.push_back(delivery);
-        self.core.agents[index].queue_seq += 1;
-        self.save_agent(index);
-        // 人が送ったので、止めていた依頼も先頭から順に始める。
-        self.release_typed(index);
-        // 利用枠の再開を待つ間に人が送ったら、すぐ送るときと同じく再開の予約を消し、待っている依頼から順に始める。
-        if hold == Hold::Behind {
-            self.core.cancel_agent_resumes(index);
-        }
-        true
     }
 
     /// 中央の列に出すもの（`self.center` の正本の読み方。描く所と、落としたファイルの受け手を決める所が使う）。
@@ -6696,50 +6549,6 @@ impl TanacodeApp {
         }
     }
 
-    /// 打った文 `body` が `/コマンド` なら、その中身（Mac の入力欄とスマホの画面で同じ見分け方をする）。
-    fn expand_command(&self, index: usize, body: &str) -> Option<crate::commands::Expansion> {
-        let agent = &self.core.agents[index];
-        let workspace = agent
-            .workspace
-            .clone()
-            .filter(|_| body.trim_start().starts_with('/'))?;
-        let list = crate::commands::list(
-            &crate::skills::Roots::of(&workspace, &agent.added_folders),
-            &agent.mcp.prompts(),
-        );
-        let vars = crate::skills::Vars {
-            project_dir: workspace,
-            ..crate::skills::Vars::default()
-        };
-        crate::commands::expand(body, &list, &vars)
-    }
-
-    /// 組み込みのコマンドを今は受けないわけ（文言の鍵）。積まずに知らせ、入力欄に残します。書き出しは読むだけなので、作業中でも
-    /// 受けます。
-    fn command_refusal(
-        &self,
-        index: usize,
-        command: Option<&crate::commands::Expansion>,
-    ) -> Option<&'static str> {
-        use crate::commands::{Builtin, Expansion};
-        let busy = self.core.agents[index].busy;
-        match command? {
-            Expansion::Builtin(Builtin::Compact) => self.compact_refusal(index),
-            Expansion::Builtin(Builtin::OutputStyle | Builtin::ReloadPlugins)
-            | Expansion::OutputStyle(_) => busy.then_some("command_busy"),
-            _ => None,
-        }
-    }
-
-    /// 会話を今は圧縮できないわけ（文言の鍵）。アップデートの区切りを待つ間は、始めてもすぐ区切りで止まるので始めない。
-    fn compact_refusal(&self, index: usize) -> Option<&'static str> {
-        if self.core.update_holds() {
-            Some(self.core.hold_after().texts().compact_later)
-        } else {
-            self.core.agents[index].busy.then_some("compact_busy")
-        }
-    }
-
     /// 最適化圧縮のボタン。続きに要ることをメモに書かせ、会話を消してメモから再開します。
     fn compact_now(&mut self, now: f64) {
         if let Err(key) = self.start_compact(self.current(), now) {
@@ -6747,88 +6556,9 @@ impl TanacodeApp {
         }
     }
 
-    /// エージェント（`index`）の会話の圧縮を始めます（まだ会話が無ければ何もしない）。始められなければ、わけ（文言の鍵）を返します。
-    fn start_compact(&mut self, index: usize, now: f64) -> Result<(), &'static str> {
-        self.start_compaction(index, Request::Compact, "compact_requested", now)
-    }
-
-    /// 圧縮（`Request::Compact`）か、最終更新なしの再開（`Request::Reset`）を始めます。
-    fn start_compaction(
-        &mut self,
-        index: usize,
-        request: Request,
-        notice: &str,
-        now: f64,
-    ) -> Result<(), &'static str> {
-        if self.core.agents[index].history.is_empty() {
-            return Ok(());
-        }
-        if let Some(key) = self.compact_refusal(index) {
-            return Err(key);
-        }
-        let item = ChatItem::Notice {
-            text: self.core.l.t(notice),
-            kind: NoticeKind::Compacted,
-        };
-        self.start_run(index, item, request, "", Task::App, now)?;
-        self.core.agents[index].latest += 1;
-        Ok(())
-    }
-
     /// 選んでいるエージェントのコンテキストの量（トークンの見積もり）と、コンテキストの大きさ。
     fn context_usage(&self) -> (usize, usize) {
         self.core.context_usage_of(self.current())
-    }
-
-    /// エージェントの人格の定義で決まる、使ってよいツール（定義が無ければ、すべて）。
-    fn persona_tools(&self, index: usize) -> persona::ToolPolicy {
-        let agent = &self.core.agents[index];
-        agent
-            .workspace
-            .as_ref()
-            .and_then(|workspace| find_persona(agent, workspace))
-            .map(|found| found.tools)
-            .unwrap_or_default()
-    }
-
-    /// 人が入力欄で打った文（`body`。貼り付けのチップの中身は入らない）の `@サーバー:URI` のうち、設定にある MCP サーバーの
-    /// 物（`mcp::parse_resource_mentions`）。人格の定義で resources を断ったサーバーの物は入れず、「この人格では使えない」と
-    /// 知らせます（依頼は送る。`@…` は字のまま届く）。
-    fn typed_resource_mentions(
-        &mut self,
-        index: usize,
-        body: &str,
-    ) -> Vec<crate::mcp::ResourceMention> {
-        let Some(workspace) = self.core.agents[index].workspace.clone() else {
-            return Vec::new();
-        };
-        let mentions = crate::mcp::parse_resource_mentions(body);
-        if mentions.is_empty() {
-            return Vec::new();
-        }
-        let servers: Vec<String> = mcp::load(&workspace)
-            .servers
-            .into_iter()
-            .map(|server| server.name)
-            .collect();
-        let tools = self.persona_tools(index);
-        let (allowed, denied): (Vec<_>, Vec<_>) = mentions
-            .into_iter()
-            .filter(|mention| servers.contains(&mention.server))
-            .partition(|mention| tools.allows_mcp_resources(&mention.server));
-        if !denied.is_empty() {
-            let shown: Vec<String> = denied
-                .iter()
-                .map(|mention| format!("@{}", mention.text()))
-                .collect();
-            self.notify_error(
-                self.core
-                    .l
-                    .t("mcp_resource_persona_denied")
-                    .replace("{mentions}", &shown.join(", ")),
-            );
-        }
-        allowed
     }
 
     /// MCP のつなぎが終わった。つながるのを待っていた `/mcp__…` があり、入力欄がそのままなら、送り直します（今度は
@@ -6888,25 +6618,6 @@ impl TanacodeApp {
     /// 選んでいるエージェントの作業を中断します。
     fn cancel(&mut self) {
         self.cancel_agent(self.current());
-    }
-
-    fn cancel_agent(&mut self, index: usize) {
-        if let Some(handle) = &self.core.agents[index].cancel {
-            handle.cancel();
-            // 今の作業のあとに引き取るはずだったスマホ・claude.ai からの依頼も、人が止めたので引き取らない（読み手が
-            // 来たことと答えを補足の行に出し、そのターンのツールは「人が止めた」の結果で断る）。
-            self.core.agents[index]
-                .live
-                .decline_remote(crate::provider::Refusal::Stopped);
-        }
-        // `/名前` のスキルの確認を待っていた依頼（と、許しのあとに受け箱に積んだ依頼）は、止めたので始めない。
-        self.drop_waiting_skills(index);
-        // アップデートの区切りを待つ間に人が止めたなら、起動し直したあとに続けない（人の止める意思を優先）。
-        let key = self.core.agents[index].key.clone();
-        if let Some(wait) = &mut self.core.update_wait {
-            wait.withdraw(&key);
-            self.core.drop_update_resume(&key);
-        }
     }
 
     /// たまっている出来事を反映します。`now` は画面の時刻（秒）。
@@ -9082,7 +8793,7 @@ impl TanacodeApp {
         let mut invite_clicked = false;
         let mut members_clicked = false;
         // 予約した投稿（チャンネルとスレッドの全部）。見出しのボタンに数を出し、押すと一覧のポップオーバーを開く。
-        let scheduled = self.channel_scheduled_posts(index, None);
+        let scheduled = self.core.channel_scheduled_posts(index, None);
         // 読み上げとツールチップには数も入れる（「予約した投稿 2」）。
         let scheduled_label = match scheduled.len() {
             0 => self.core.l.t("schedule_posts_title"),
@@ -10192,33 +9903,9 @@ impl TanacodeApp {
         }
     }
 
-    /// このチャンネルに予約した投稿（時刻の順）。`thread` が `Some` ならその場所（`Some(None)` はチャンネル直下、
-    /// `Some(Some(根))` はそのスレッド）だけ、`None` ならチャンネルとスレッドの全部です。
-    /// スレッドの根が消えた予約は、投稿する先（チャンネル直下）のものとして数えます。
-    fn channel_scheduled_posts(
-        &mut self,
-        index: usize,
-        thread: Option<Option<&str>>,
-    ) -> Vec<crate::scheduled::ScheduledPost> {
-        self.core.refresh_schedule_post_cache();
-        let channel = &self.core.channels[index].id;
-        self.core
-            .schedule_post_cache
-            .1
-            .iter()
-            .filter(|post| {
-                &post.channel == channel
-                    && thread.is_none_or(|thread| {
-                        self.core.scheduled_post_root(index, post).as_deref() == thread
-                    })
-            })
-            .cloned()
-            .collect()
-    }
-
     /// 入力欄の上に、このチャンネル（`thread` があればそのスレッド）に予約した投稿を並べます（ComposerTray の一覧の箱）。
     fn scheduled_posts_list(&mut self, ui: &mut Ui, index: usize, thread: Option<&str>) {
-        let posts = self.channel_scheduled_posts(index, Some(thread));
+        let posts = self.core.channel_scheduled_posts(index, Some(thread));
         if posts.is_empty() {
             return;
         }
@@ -10428,7 +10115,7 @@ impl TanacodeApp {
         // つないだ MCP サーバーの resources も、ファイルと並べて出す（Claude Code と同じ `@サーバー:URI`）。
         // 人格の定義で resources を断ったサーバーの物は出さない。ファイルの候補は減らさず、後ろに足す。
         self.refresh_mcp_lists_if_stale();
-        let tools = self.persona_tools(self.current());
+        let tools = self.core.persona_tools(self.current());
         let refs: Vec<crate::mcp::ResourceRef> = self
             .agent()
             .mcp
@@ -10531,7 +10218,7 @@ impl TanacodeApp {
             .iter()
             .map(|command| Suggestion {
                 label: format!("/{}", command.name),
-                detail: self.command_detail(command),
+                detail: self.core.command_detail(command),
                 member: None,
                 icon: None,
             })
@@ -10543,20 +10230,6 @@ impl TanacodeApp {
             items,
             action: SuggestionAction::Command { names },
         })
-    }
-
-    /// コマンドの候補に添える説明。
-    fn command_detail(&self, command: &crate::commands::Command) -> String {
-        use crate::commands::{Builtin, Source};
-        match &command.source {
-            Source::Builtin(Builtin::Compact) => self.core.l.t("command_compact"),
-            Source::Builtin(Builtin::Export) => self.core.l.t("command_export"),
-            Source::Builtin(Builtin::OutputStyle) => self.core.l.t("command_output_style"),
-            Source::Builtin(Builtin::ReloadPlugins) => self.core.l.t("command_reload_plugins"),
-            // MCP の prompt は、どのサーバーの物かと引数（必須は <名前>、ほかは [名前]）を出す。
-            Source::McpPrompt(prompt) => mcp_prompt_detail(prompt, &self.core.l),
-            _ => command.description.clone(),
-        }
     }
 
     /// 補完の候補を入力欄に入れます。
@@ -11289,39 +10962,6 @@ impl TanacodeApp {
                 self.notify_error(self.core.l.t(key));
             }
         }
-    }
-
-    /// 途中で止まった作業を続ける予約を入れます（1 つのエージェントに 1 つだけ）。予約は未来の時刻しか受けないので、
-    /// `update_wait::RESUME_AFTER_SECS` 秒あと。
-    fn resume_interrupted(&mut self, index: usize) {
-        let key = self.core.agents[index].key.clone();
-        let waiting = self
-            .core
-            .scheduled
-            .list(Some(&key))
-            .into_iter()
-            .any(|message| {
-                message.by == By::Resume && message.state != crate::scheduled::State::Missed
-            });
-        if !waiting {
-            let now = store::now_secs();
-            let added = self.core.scheduled.add(
-                &key,
-                &self.core.l.t("interrupted_resume_prompt"),
-                now + crate::update_wait::RESUME_AFTER_SECS,
-                By::Resume,
-                now,
-            );
-            if let Ok(message) = added {
-                let stopped = self.core.agents[index].stopped.clone().unwrap_or_default();
-                self.core.bind_resume(&message.id, stopped);
-            }
-            self.core.schedule_checked = 0;
-        }
-        // 続きは少しあとに始まるので、押したときに一番下へ動かしておく（始まれば、そのまま付いていく）。
-        self.core.agents[index].latest += 1;
-        // 止めていた人の依頼も、続きのあとに始められるようにする。
-        self.release_typed(index);
     }
 
     /// 人が送り、順番を待っている依頼の一覧（予約の行と同じ所。作業中・worktree の用意・アップデートの区切りなどを待つ物）。
@@ -12281,21 +11921,6 @@ impl TanacodeApp {
         let list = std::rc::Rc::new(self.core.tasks_of(self.current(), now));
         self.task_cache = Some((pass, key, list.clone()));
         list
-    }
-
-    /// タスクを止めます（今は裏のコマンドだけ。ほかは止める口が無いので何もしない）。止める頼みを送れたら、
-    /// 終わるまで「止めている途中」にして、ボタンを押せなくします。
-    fn stop_task(&mut self, id: &tasks::TaskId) {
-        if id.kind != tasks::TaskKind::Command || self.core.task_stopping.contains(&id.id) {
-            return;
-        }
-        if self.core.background.stop(&id.id) {
-            self.core.task_stopping.insert(id.id.clone());
-            self.task_cache = None;
-        } else {
-            // 押したときにはもう終わっていた。一覧は次の描画で終わったものに移る。
-            self.toasts.info(self.core.l.t("task_already_finished"));
-        }
     }
 
     /// 「タスク」のパネル: 選んでいるエージェントの裏のコマンド・ワークフロー・委任を、実行中と終わったものに分けて並べる。
@@ -17125,42 +16750,6 @@ impl TanacodeApp {
             hub.finish_login(&name, attempt, result);
             ctx.request_repaint();
         });
-    }
-
-    /// MCP のツールを、モデルに渡すかを切り替え、保存して、どのエージェントにも次のモデルへの依頼から効かせます。
-    fn set_mcp_tool_offered(&mut self, tool: &str, offered: bool) {
-        let changed = if offered {
-            self.core.settings.mcp_tools_off.remove(tool)
-        } else {
-            self.core.settings.mcp_tools_off.insert(tool.to_owned())
-        };
-        if !changed {
-            return;
-        }
-        for agent in &self.core.agents {
-            agent.mcp.set_tools_off(&self.core.settings.mcp_tools_off);
-        }
-        self.save_settings();
-    }
-
-    /// ツールの「常に許可」を切り替え、保存して、動いているエージェントにもすぐ効かせます。
-    fn set_always_allow(&mut self, tool: &str, on: bool) {
-        let changed = if on {
-            self.core.settings.always_allow.insert(tool.to_owned())
-        } else {
-            self.core.settings.always_allow.remove(tool)
-        };
-        if !changed {
-            return;
-        }
-        for agent in &self.core.agents {
-            agent
-                .permissions
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .set_standing(&self.core.settings.always_allow);
-        }
-        self.save_settings();
     }
 
     /// 毎回確かめる tanacode-ex のツールを、確かめずに通すかの設定。
@@ -22866,16 +22455,6 @@ fn held_bar_id() -> egui::Id {
     egui::Id::unique("post_bar_held")
 }
 
-/// 作業の書き出しの窓の状態。
-struct ExportDialog {
-    /// 書き出すエージェント（`agents` の位置）。
-    agent: usize,
-    /// 範囲（人の発言の番号。0 から）。
-    from: usize,
-    to: usize,
-    options: crate::export::Options,
-}
-
 /// 遠隔操作の「端末を追加」で出す QR コードの一辺の上限（まわりの白い空きも入れて）。
 const REMOTE_QR_SIDE: f32 = 180.0;
 
@@ -25417,6 +24996,7 @@ mod tests {
     use crate::part::Cited;
     use crate::remote_app::SendOutcome;
     use crate::runtime::{Message, ProviderSession};
+    use crate::store::Entry;
     use crate::worktree;
     use egui_kittest::{
         Harness,
@@ -42610,7 +42190,9 @@ mod tests {
             app.core.asked_text(&agent.items, at, "見て"),
             format!("見て\n\n{note}")
         );
-        let entries = app.entries_with_notes(agent.items.iter().map(entry).collect());
+        let entries = app
+            .core
+            .entries_with_notes(agent.items.iter().map(entry).collect());
         assert_eq!(entries[at], Entry::User(note.clone()));
         let mut harness = harness(app);
         harness.run_steps(3);

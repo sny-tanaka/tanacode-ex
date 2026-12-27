@@ -333,4 +333,18 @@ impl Core {
             now,
         )
     }
+
+    /// タスクを止めます（今は裏のコマンドだけ。ほかは止める口が無いので何もしない）。止める頼みを送れたら、
+    /// 終わるまで「止めている途中」にして、ボタンを押せなくします。
+    pub(crate) fn stop_task(&mut self, id: &TaskId) {
+        if id.kind != TaskKind::Command || self.task_stopping.contains(&id.id) {
+            return;
+        }
+        if self.background.stop(&id.id) {
+            self.task_stopping.insert(id.id.clone());
+        } else {
+            // 押したときにはもう終わっていた。一覧は次の描画で終わったものに移る。
+            self.inform(self.l.t("task_already_finished"));
+        }
+    }
 }

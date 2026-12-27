@@ -255,6 +255,28 @@ impl Core {
             .unwrap_or_else(|| compact::estimate_history(&agent.history));
         (tokens, self.compact_config(index).window)
     }
+
+    /// エージェント `index` に追加フォルダ `path` を足します（手で選んだとき・「フォルダの外」の一覧から足すとき）。
+    /// 足したら、その中に入った「フォルダの外」の行を一覧から外します（tanacode と同じく、追加フォルダの側に移る）。
+    /// 足せなければ、わけを返します。
+    pub(crate) fn add_folder_path(
+        &mut self,
+        index: usize,
+        workspace: &std::path::Path,
+        path: &std::path::Path,
+    ) -> Result<(), String> {
+        let folder = crate::tools::check_added_folder(workspace, path)?;
+        let agent = &mut self.agents[index];
+        if !agent.added_folders.contains(&folder) {
+            agent.added_folders.push(folder);
+            self.save_agent(index);
+        }
+        let agent = &mut self.agents[index];
+        if crate::outside_reads::drop_added(&mut agent.outside_files, &agent.added_folders) {
+            self.save_outside_files(index);
+        }
+        Ok(())
+    }
 }
 
 /// 閉じてから（別の画面に移ってから）この秒数の間に使わなかった会話は、メモリから外す（DB には残っていて、

@@ -481,4 +481,40 @@ impl Core {
         self.effects.push(Effect::ConnectionRemoved(id.to_owned()));
         later_failure(written, self.persist(shown))
     }
+
+    /// ツールの「常に許可」を切り替え、保存して、動いているエージェントにもすぐ効かせます。
+    pub(crate) fn set_always_allow(&mut self, tool: &str, on: bool) {
+        let changed = if on {
+            self.settings.always_allow.insert(tool.to_owned())
+        } else {
+            self.settings.always_allow.remove(tool)
+        };
+        if !changed {
+            return;
+        }
+        for agent in &self.agents {
+            agent
+                .permissions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .set_standing(&self.settings.always_allow);
+        }
+        let _ = self.save_settings();
+    }
+
+    /// MCP のツールを、モデルに渡すかを切り替え、保存して、どのエージェントにも次のモデルへの依頼から効かせます。
+    pub(crate) fn set_mcp_tool_offered(&mut self, tool: &str, offered: bool) {
+        let changed = if offered {
+            self.settings.mcp_tools_off.remove(tool)
+        } else {
+            self.settings.mcp_tools_off.insert(tool.to_owned())
+        };
+        if !changed {
+            return;
+        }
+        for agent in &self.agents {
+            agent.mcp.set_tools_off(&self.settings.mcp_tools_off);
+        }
+        let _ = self.save_settings();
+    }
 }

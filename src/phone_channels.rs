@@ -89,7 +89,7 @@ impl TanacodeApp {
                 if author != Member::User {
                     return refused(self.core.l.t("remote_app_not_own"));
                 }
-                match self.edit_own_post(index, post, new.clone()) {
+                match self.on_core(|core| core.edit_own_post(index, post, new.clone())) {
                     Ok(Some(Ok(_))) => done(),
                     Ok(Some(Err(reason))) => refused(reason),
                     Ok(None) => gone(),

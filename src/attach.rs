@@ -170,6 +170,11 @@ fn paint_two_lines(ui: &Ui, (left, center): (f32, f32), width: f32, name: &str, 
 }
 
 impl TanacodeApp {
+    /// `Core::place_attachments`。失敗はその場で知らせる。
+    pub(super) fn place_attachments(&mut self, head: &str, items: &[Attachment]) -> Option<Placed> {
+        self.on_core(|core| core.place_attachments(head, items))
+    }
+
     /// ファイルを、入力欄（`key`）の次の依頼・投稿に添えます。フォルダはパスを文に入れます。読めないものは理由を
     /// 知らせます。大きなファイルは裏で写すので、画面を待たせません。
     pub(super) fn attach_files(&mut self, key: ComposerKey, paths: &[PathBuf]) {
@@ -353,60 +358,6 @@ impl TanacodeApp {
         copying
     }
 
-    /// 送る・予約する物を、置き場に `<頭>-` の名前で置きます（画像は書き、写したファイルは名前を変えるだけ）。1 つでも
-    /// 置けなければ（データ領域が無いときも）、置いた分を元に戻して知らせ、`None`。
-    pub(super) fn place_attachments(&mut self, head: &str, items: &[Attachment]) -> Option<Placed> {
-        let mut placed = Placed::default();
-        if items.is_empty() {
-            return Some(placed);
-        }
-        let Some(dir) = self.core.post_images_dir.clone() else {
-            let error = self.core.l.t("post_images_no_store");
-            self.notify_failure("post_images_failed", error);
-            return None;
-        };
-        let stem = format!("{head}-{}", uuid::Uuid::new_v4());
-        for (index, item) in items.iter().enumerate() {
-            let result = match item {
-                Attachment::Image(image) => crate::post_image::save(
-                    &dir,
-                    &format!("{stem}-{index}"),
-                    std::slice::from_ref(image),
-                )
-                .map(|names| (names, None)),
-                Attachment::File(file) => post_file::rename(&dir, file.stored_name(), head)
-                    .map(|name| (vec![name], Some(file.stored_name().to_owned()))),
-            };
-            match result {
-                Ok((names, before)) => {
-                    placed.before.extend(names.iter().map(|_| before.clone()));
-                    placed.names.extend(names);
-                }
-                Err(error) => {
-                    self.take_back(&placed);
-                    self.notify_failure("post_images_failed", error);
-                    return None;
-                }
-            }
-        }
-        Some(placed)
-    }
-
-    /// 送れなかった物を、送る前の形に戻します（入力欄の添付が、また同じ写しを指す）。
-    pub(super) fn take_back(&self, placed: &Placed) {
-        let Some(dir) = &self.core.post_images_dir else {
-            return;
-        };
-        for (name, before) in placed.names.iter().zip(&placed.before) {
-            match before {
-                Some(before) => {
-                    let _ = std::fs::rename(dir.join(name), dir.join(before));
-                }
-                None => crate::post_image::remove(dir, std::slice::from_ref(name)),
-            }
-        }
-    }
-
     /// 取り消した予約・受け箱の依頼の添付 `count` 件を入力欄（`key`）に戻すと、1 回に添えられる数を超えるか。超えるなら、
     /// 何も失わないよう取り消さずに、知らせて真を返します。
     pub(super) fn too_many_to_restore(&mut self, key: &ComposerKey, count: usize) -> bool {
@@ -472,87 +423,6 @@ impl TanacodeApp {
         Some(Attachment::Image(image))
     }
 
-    /// 書き出しに渡す行（依頼の文に、すぐ後ろの行に記録した添付の名前の一言を足す）。
-    pub(super) fn entries_with_notes(&self, mut entries: Vec<Entry>) -> Vec<Entry> {
-        for at in 1..entries.len() {
-            let (before, after) = entries.split_at_mut(at);
-            if let (
-                Some(Entry::User(text) | Entry::Mention { text, .. }),
-                Some(Entry::AttachedFiles(names)),
-            ) = (before.last_mut(), after.first())
-            {
-                *text = self.core.with_files_note(text, names);
-            }
-        }
-        entries
-    }
-
-    /// エージェントへの依頼に添えた物を入れます。画像はこの依頼の間だけ中身を見せ、ほかのファイルは置き場に残して、場所を
-    /// 文で渡します。置き場に置けなければ知らせて `None`（Mac の入力欄とスマホの画面で同じ）。
-    pub(super) fn outgoing(
-        &mut self,
-        text: String,
-        mut prompt: String,
-        items: Vec<Attachment>,
-    ) -> Option<Outgoing> {
-        let (mut images, mut files) = (Vec::new(), Vec::new());
-        for item in items {
-            match item {
-                Attachment::Image(image) => images.push(image),
-                Attachment::File(_) => files.push(item),
-            }
-        }
-        let placed = self.place_attachments(post_file::CHAT_HEAD, &files)?;
-        let names: Vec<&str> = images.iter().map(|image| image.name.as_str()).collect();
-        let shown = crate::attachment::with_note(&text, &names);
-        // ファイルの名前の一言は、会話の文には入れない（すぐ後ろの行に添付を記録し、画面ではカードで出す。書き出しなどは
-        // その記録から一言を足す）。会話の題は打った文から付け、文が無ければ一言にする（案内の文を題にしない）。
-        let title = if prompt.trim().is_empty() {
-            self.core.with_files_note(&shown, &placed.names)
-        } else {
-            prompt.clone()
-        };
-        prompt.push_str(&self.core.files_for_agent(&placed.names));
-        let request = if images.is_empty() {
-            Request::Prompt(prompt.clone())
-        } else {
-            Request::WithImages {
-                prompt: prompt.clone(),
-                images,
-            }
-        };
-        Some(Outgoing {
-            text,
-            shown,
-            prompt,
-            title,
-            parts: Default::default(),
-            request,
-            placed,
-        })
-    }
-
-    /// 受け箱に積む依頼の、添えた物の置き場の名前（画像・ファイルの順）と、画像の元の名前。画像はここで置き場に写します。
-    /// 写せなければ、ファイルを送る前の形に戻し、知らせて `None`。
-    pub(super) fn keep_for_queue(
-        &mut self,
-        outgoing: &Outgoing,
-    ) -> Option<(Vec<String>, Vec<String>)> {
-        let images = match &outgoing.request {
-            Request::WithImages { images, .. } => images.as_slice(),
-            _ => &[],
-        };
-        let items: Vec<Attachment> = images.iter().cloned().map(Attachment::Image).collect();
-        let Some(placed) = self.place_attachments(QUEUE_HEAD, &items) else {
-            self.take_back(&outgoing.placed);
-            return None;
-        };
-        let mut names = placed.names;
-        names.extend(outgoing.placed.names.iter().cloned());
-        let originals = images.iter().map(|image| image.name.clone()).collect();
-        Some((names, originals))
-    }
-
     /// スマホから届いたファイルを、送る物の形にします（送ったあとに捨てる写しも返す。小さな画像は中身を取り出すので、写しは
     /// 要らなくなる）。1 つでも写しが消えていれば、送らずに断ります。
     pub(super) fn phone_attachments(
@@ -616,8 +486,8 @@ impl TanacodeApp {
         now: f64,
     ) -> SendOutcome {
         // 作業中の `/compact` などは、Mac の入力欄と同じく積まずに断る（スマホは文を入力欄に残す）。
-        let command = self.expand_command(index, text);
-        if let Some(key) = self.command_refusal(index, command.as_ref()) {
+        let command = self.core.expand_command(index, text);
+        if let Some(key) = self.core.command_refusal(index, command.as_ref()) {
             return SendOutcome::refused(self.core.l.t(key));
         }
         let (items, shown_once) = match self.phone_attachments(files) {
@@ -647,23 +517,23 @@ impl TanacodeApp {
             }
             None => crate::judge::UserText::Unknown,
         };
-        let Some(mut out) = self.outgoing(body.clone(), body, items) else {
+        let Some(mut out) = self.on_core(|core| core.outgoing(body.clone(), body, items)) else {
             return SendOutcome::refused(self.core.l.t("post_images_failed"));
         };
         out.parts = parts;
         // スマホの画面で人が打った文の `@サーバー:URI` も、入力欄と同じく拾って構造で渡す（確認なしで読む）。置けなかった
         // 依頼の物を、別の依頼に残さないよう、置いたあとに拾う。
         let resources = self.typed_resource_mentions(index, text);
-        if let Some(hold) = self.hold_of(index) {
+        if let Some(hold) = self.core.hold_of(index) {
             let called = Called {
                 resources,
                 quote,
                 ..Called::default()
             };
-            if !self.queue_held(index, hold, out, called) {
+            if !self.on_core(|core| core.queue_held(index, hold, out, called)) {
                 return SendOutcome::refused(self.core.l.t("post_images_failed"));
             }
-            self.drop_sent_comments(&key, comments.len());
+            self.core.drop_sent_comments(&key, comments.len());
             // 画像は受け箱の写しに移したので、届いた物はもう使わない。
             shown_once.iter().for_each(Copying::discard);
             let agent = &self.core.agents[index];
@@ -682,23 +552,16 @@ impl TanacodeApp {
         let item = ChatItem::User(out.shown);
         let task = crate::judge::Task::User(out.parts);
         if let Err(key) = self.start_run(index, item, out.request, &out.title, task, now) {
-            self.take_back(&out.placed);
+            self.core.take_back(&out.placed);
             return SendOutcome::refused(self.core.l.t(key));
         }
         self.core.agents[index].latest += 1;
         self.mark_run_quote(index, quote);
         self.show_attached(index, out.placed.names);
-        self.drop_sent_comments(&key, comments.len());
+        self.core.drop_sent_comments(&key, comments.len());
         // 中身を渡した画像の写しは、もう使わない。
         shown_once.iter().for_each(Copying::discard);
         SendOutcome::Started
-    }
-
-    /// 送った行へのコメントを、次の依頼に添える一覧から外します。
-    fn drop_sent_comments(&mut self, key: &str, count: usize) {
-        if let Some(list) = self.core.review_comments.get_mut(key) {
-            list.drain(..count.min(list.len()));
-        }
     }
 
     /// 投稿に付いた物のカードを押したとき。

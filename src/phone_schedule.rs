@@ -41,7 +41,8 @@ impl TanacodeApp {
             return gone;
         };
         let listed = |app: &mut Self, id: &str| {
-            app.channel_scheduled_posts(index, Some(root))
+            app.core
+                .channel_scheduled_posts(index, Some(root))
                 .into_iter()
                 .find(|post| post.id == id && post.state != State::Sending)
         };
@@ -79,7 +80,7 @@ impl TanacodeApp {
                             .set_post_parts(&post.id, &request.parts());
                         shown_once.iter().for_each(|file| file.discard());
                     }
-                    Err(_) => self.take_back(&placed),
+                    Err(_) => self.core.take_back(&placed),
                 }
                 self.schedule_result(added.map(|_| ()))
             }

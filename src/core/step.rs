@@ -1,22 +1,66 @@
 //! 描かずに進める処理の順番。
 //!
-//! スマホへの応答がまだ画面側にあり、閉じる要求は画面が未保存の内容を添えて渡すので、3 つに分けて、画面側が間に挟みます。
+//! [`Core::step`] が、次の順に 1 回ずつ進めます。
 //!
-//! 1. `Core::receive`: 届いた物の反映（引き取り待ちの依頼 → 回答の配達 → 受け箱 → 出来事）
-//! 2. スマホへの応答（画面側）
-//! 3. `Core::settle`: 会話の解放、フォーカス、既読
-//! 4. 閉じる要求（`Core::request_quit`）。終了してよいと決めたら、5 には進まない
-//! 5. `Core::tick`: 時刻で進む物
+//! 1. 届いた物の反映（引き取り待ちの依頼 → 回答の配達 → 受け箱 → 出来事）
+//! 2. スマホからの操作（届いた順に 1 件ずつ）、回答の配達、スマホへの公開
+//! 3. 会話の解放、フォーカス、既読
+//! 4. 閉じる要求。終了してよいと決めたら、5 には進まない
+//! 5. 時刻で進む物
+//!
+//! 画面に頼むこと（[`Effect`]）は、すべて終わってから画面がまとめて行います。途中で表示が移ったときは、コアが `Shown` を
+//! 移し、続く処理はその場所で判定します。
 //!
 //! 順番には意味があります。変えるときは、設計書（`docs/core-separation.md`）の「守ること」を確かめてください。
 
-use super::{Core, Effect, OpenConversations, Shown, ViewedPlace};
+use super::{Core, Effect, OpenConversations, Screen, Shown, ViewedPlace, quit::QuitAnswer};
 use crate::{ProviderKind, notice::NotificationKind, runtime::UiEvent};
 
+/// [`Core::step`] の結果。
+pub(crate) struct Stepped {
+    /// 作業フォルダのファイルが変わったかもしれない。
+    pub files_changed: bool,
+    /// 閉じる要求への答え（要求が無ければ `None`）。
+    pub quit: Option<QuitAnswer>,
+}
+
 impl Core {
+    /// 描かずに進める処理を、決まった順に 1 回進めます。`secs` は今の UNIX 秒。
+    pub(crate) fn step(&mut self, screen: Screen, secs: u64) -> Stepped {
+        let Screen {
+            mut shown,
+            focused,
+            open,
+            close,
+        } = screen;
+        // 見えなくなったことは、届いた物を通知や既読に反映する前に伝える。戻ったことは `focus_changed` で伝える。
+        self.viewing.focused &= focused;
+        shown.focus(self.viewing.focused);
+        let files_changed = self.take_in(&mut shown);
+        self.settle(&mut shown, focused, &open);
+        let quit = close.map(|unsaved| self.request_quit(shown.now, &unsaved));
+        self.tick(&shown, secs);
+        Stepped {
+            files_changed,
+            quit,
+        }
+    }
+
+    /// 届いた物とスマホからの操作を反映し、スマホへ公開します。作業フォルダのファイルが変わったかもしれなければ真を返します。
+    pub(crate) fn take_in(&mut self, shown: &mut Shown) -> bool {
+        let files_changed = self.receive(shown);
+        if files_changed {
+            self.post_files.get_mut().refresh();
+        }
+        if !self.quit.leaving {
+            self.serve_phone(shown);
+        }
+        files_changed
+    }
+
     /// 届いた物を反映します。作業フォルダのファイルが変わったかもしれなければ真を返します。
-    pub(crate) fn receive(&mut self, shown: &mut Shown) -> bool {
-        // 終了してよいと決めた後は、新しい作業を始めない（`settle` と `tick` も同じ）。
+    pub(super) fn receive(&mut self, shown: &mut Shown) -> bool {
+        // 終了してよいと決めた後は、新しい作業を始めない（続く処理も同じ）。
         if self.quit.leaving {
             return false;
         }
@@ -50,31 +94,39 @@ impl Core {
         // （受け箱から始めた依頼のほうが先。動いていれば、次のターンの終わりに起こす）。
         self.sync_mcp_waits(shown);
         self.receive_translations();
-        // 取り込んだエージェントは画面が開くので、見ている場所を使う処理の後に行う。
-        self.finish_imports();
+        // 取り込んだエージェントを画面に出すので、見ている場所を使う処理の後に行う。
+        self.finish_imports(shown);
         // 作業フォルダが変わったら、読めなかったプラグインと言語サーバーを確かめ直す。
         self.ensure_plugin_check();
         self.poll_plugin_jobs();
         files_changed
     }
 
-    /// 使っていない会話を外し、フォーカスと既読を反映します。`place` は、フォーカスに関わらず画面に出している場所です。
-    pub(crate) fn settle(
-        &mut self,
-        now: f64,
-        focused: bool,
-        place: Option<ViewedPlace>,
-        open: &OpenConversations,
-    ) {
+    /// 画面が使っている会話に、スマホが開いている会話を加えます。
+    pub(crate) fn with_phone(&self, open: &OpenConversations) -> OpenConversations {
+        let mut open = open.clone();
+        open.used.extend(self.remote_app.opened_agents());
+        open
+    }
+
+    /// 使っていない会話を外し、フォーカスと既読を反映します。
+    pub(super) fn settle(&mut self, shown: &mut Shown, focused: bool, open: &OpenConversations) {
         if self.quit.leaving {
             return;
         }
-        if let Some(wait) = self.release_conversations(now, open) {
+        // 途中で表示が移っていれば、移った先の会話も外さない。
+        let mut open = self.with_phone(open);
+        open.shown.extend(shown.conversation.clone());
+        if let Some(wait) = self.release_conversations(shown.now, &open) {
             self.wake_after(wait);
         }
-        let viewed = place.filter(|_| focused);
-        self.focus_changed(focused, viewed.as_ref());
-        self.sync_read_marks(viewed.as_ref());
+        // ほかのアプリで作成・削除したファイルは、ウィンドウに戻ったときに投稿のリンクへ反映する。
+        if focused && !self.viewing.focused {
+            self.post_files.get_mut().refresh();
+        }
+        shown.focus(focused);
+        self.focus_changed(focused, shown.place.as_ref());
+        self.sync_read_marks(shown.place.as_ref());
     }
 
     /// 時刻で進む処理です。`secs` は今の UNIX 秒。

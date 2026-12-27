@@ -107,7 +107,7 @@ impl Core {
                 self.imports.phone = Some(import);
                 return gone;
             }
-            self.begin_import(&mut import.dialog, false);
+            self.begin_import(&mut import.dialog, None);
         }
         self.imports.phone = Some(import);
         self.phone_import_result()

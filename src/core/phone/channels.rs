@@ -12,10 +12,10 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 impl Core {
-    pub(super) fn answer_channel_request(&mut self, request: &ChannelRequest, shown: &Shown) {
+    pub(super) fn answer_channel_request(&mut self, request: &ChannelRequest, shown: &mut Shown) {
         let value = match &request.deed {
             ChannelDeed::Open { channel: None } => self.new_channel_form(),
-            ChannelDeed::Create(draft) => self.create_channel_from_phone(draft),
+            ChannelDeed::Create(draft) => self.create_channel_from_phone(draft, shown),
             ChannelDeed::Archived => self.archived_channels_for_phone(),
             ChannelDeed::Restore { channel } => self.restore_channel_from_phone(channel),
             ChannelDeed::Open {
@@ -32,9 +32,9 @@ impl Core {
                 core.set_master_hears_all(index, *on);
                 json!({ "state": "done" })
             }),
-            ChannelDeed::Archive { channel } => {
-                self.with_channel(channel, Self::archive_channel_from_phone)
-            }
+            ChannelDeed::Archive { channel } => self.with_channel(channel, |core, index| {
+                core.archive_channel_from_phone(index, shown)
+            }),
         };
         request.answer.send(value);
     }
@@ -68,7 +68,7 @@ impl Core {
         json!({ "state": "ready", "name": channel.name, "folder": self.channel_workspace(channel) })
     }
 
-    fn create_channel_from_phone(&mut self, draft: &PhoneDraft) -> Value {
+    fn create_channel_from_phone(&mut self, draft: &PhoneDraft, shown: &mut Shown) -> Value {
         let Ok(workspace) = crate::remote_folders::resolve(&draft.folder) else {
             return self.refused("folder", "channel_folder_choose");
         };
@@ -84,8 +84,9 @@ impl Core {
         };
         // 初めてのチャンネルなら、Mac も案内の画面からそのチャンネルへ移る。
         if self.channels.len() == 1 {
-            let id = self.channels[index].id.clone();
-            self.effects.push(Effect::ChannelOpened(id));
+            let channel = &self.channels[index];
+            shown.show_channel(&channel.id, &channel.master, self.viewing.focused);
+            self.effects.push(Effect::ChannelOpened(channel.id.clone()));
         }
         // 追加できなかったエージェントがあっても、チャンネルはできている。理由を添えて返す。
         let mut notes: Vec<String> = Vec::new();
@@ -128,7 +129,7 @@ impl Core {
         }
     }
 
-    fn archive_channel_from_phone(&mut self, index: usize) -> Value {
+    fn archive_channel_from_phone(&mut self, index: usize, shown: &mut Shown) -> Value {
         let id = self.channels[index].id.clone();
         if self
             .agents
@@ -137,7 +138,7 @@ impl Core {
         {
             return self.refused("", "archive_busy");
         }
-        self.archive_channel_with_undo(index);
+        self.archive_channel_with_undo(index, shown);
         if self.channel_index(&id).is_some() {
             return self.refused("", "remote_app_error_failed");
         }

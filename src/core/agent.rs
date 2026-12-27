@@ -537,9 +537,6 @@ pub(crate) struct Agent {
     /// 会話（`items`・`history`）を DB から読んであるか。`Held::Header` の間は、どちらも DB にだけあり、ここに足した
     /// 行は、読むとき（`Core::read_conversation`）に DB の行の後ろへつなぎます。
     pub(crate) held: store::Held,
-    /// 最後に会話が要った（開いていた・動いていた）時刻。`None` は読んだばかりで、次の見回りから数え始める
-    /// （`Core::release_conversations`）。
-    pub(crate) needed_at: Option<f64>,
     /// 見出しだけの間に最後に保存した（か、DB から読んだ）見出し。変わっていなければ書かない（`store_agent`）。
     pub(crate) saved_header: Option<StoredAgent>,
     /// 会話を読めなかったので、まだ当てていない出来事（届いた順）。読めたら `rx` より先に当てる。
@@ -709,7 +706,6 @@ impl Agent {
             report_pending: false,
             limit_retries: 0,
             held: store::Held::Full,
-            needed_at: None,
             saved_header: None,
             unapplied: VecDeque::new(),
             read_retry: None,
@@ -826,7 +822,6 @@ impl Agent {
         merged.extend(self.history.take());
         self.set_history(merged);
         self.held = store::Held::Full;
-        self.needed_at = None;
         self.read_retry = None;
         // 読み込んだツールは、終わってから時間がたったものとして描く（完了の動きを出さない）。
         self.settle_running_tools(LOADED_AT);
@@ -839,7 +834,6 @@ impl Agent {
         self.item_marks = store::EntryMarks::new();
         self.set_history(Vec::new());
         self.held = store::Held::Header;
-        self.needed_at = None;
         self.saved_header = None;
     }
 

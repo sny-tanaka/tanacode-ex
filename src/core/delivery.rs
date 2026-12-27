@@ -397,12 +397,12 @@ impl Core {
     /// 始められずに受け箱が残ったとき（接続が無いなど）も、新しい依頼が後ろで止まり続けないようにする。
     pub(crate) fn start_idle_inboxes(&mut self, shown: &Shown) {
         for index in 0..self.agents.len() {
-            let agent = &mut self.agents[index];
+            let agent = &self.agents[index];
             if agent.inbox.is_empty() {
                 // 止めていた依頼が無くなった（取り消し・中断など、どの道でも）。次に止まったらまた知らせ、読み直しも待たせない。
                 self.stalled_inboxes.remove(&agent.key);
-                if agent.unapplied.is_empty() {
-                    agent.read_retry = None;
+                if agent.unapplied.is_empty() && agent.read_retry.is_some() {
+                    self.agents[index].read_retry = None;
                 }
                 continue;
             }

@@ -402,7 +402,7 @@ impl Core {
         let mut next: Option<u64> = None;
         for index in 0..self.agents.len() {
             let background = self.background.running_count(&self.agents[index].key);
-            let agent = &mut self.agents[index];
+            let agent = &self.agents[index];
             let step = idle_step(
                 IdleFacts {
                     open: agent.live.is_open(),
@@ -418,11 +418,12 @@ impl Core {
             match step {
                 IdleStep::Keep => {}
                 // 裏の作業が動いている間は閉じず（終わりの知らせを失わないため）、終わってから数え直す。
-                IdleStep::Restart => agent.last_active = secs,
+                IdleStep::Restart if agent.last_active == secs => {}
+                IdleStep::Restart => self.agents[index].last_active = secs,
                 IdleStep::Close => {
                     crate::provider::close_live(&agent.live, crate::provider::CloseCause::Idle);
                     // しばらく使わずにオフラインになったら、MCP のサーバーも止める（次の依頼でまたつなぐ）。
-                    agent.stop_mcp();
+                    self.agents[index].stop_mcp();
                 }
                 IdleStep::WakeAt(due) => next = Some(next.map_or(due, |next| next.min(due))),
             }

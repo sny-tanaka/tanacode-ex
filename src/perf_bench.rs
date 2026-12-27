@@ -379,6 +379,60 @@ fn perf_bench_streaming() {
             );
         }
     }
+    for calls in [20, 500] {
+        streaming_tool_group(calls);
+    }
+}
+
+/// 呼び出しが `calls` 回続いたツールのまとまり（会話では 1 行）の、最後の 1 つに進み具合が続けて届くときの 1 フレーム。
+fn streaming_tool_group(calls: usize) {
+    let dir = workspace();
+    let mut app = bench_app(dir.path());
+    app.select_agent(0);
+    app.agent_mut().busy = true;
+    let tx = app.agent().tx.clone();
+    let mut harness = harness(app);
+    let started = |n: usize| UiEvent::ToolStarted {
+        id: format!("t{n}"),
+        name: "run_command".to_owned(),
+        kind: ToolKind::Execute,
+        summary: format!("cargo test --bin tanacode-ex -- {n}"),
+        file: None,
+        arguments: Default::default(),
+    };
+    for n in 0..calls {
+        tx.send(started(n)).unwrap();
+        if n + 1 < calls {
+            tx.send(UiEvent::ToolFinished {
+                id: format!("t{n}"),
+                output: "ok".repeat(50),
+                is_error: false,
+                patch: None,
+            })
+            .unwrap();
+        }
+    }
+    for _ in 0..10 {
+        harness.step();
+    }
+    assert_eq!(harness.state().agent().items.len(), 1);
+    let from = instructions();
+    let mut times: Vec<f64> = (0..200)
+        .map(|n| {
+            let id = format!("t{}", calls - 1);
+            let text = format!("{n} 行目\n");
+            tx.send(UiEvent::ToolProgress { id, text }).unwrap();
+            let start = Instant::now();
+            harness.step();
+            start.elapsed().as_secs_f64() * 1000.0
+        })
+        .collect();
+    let count = (instructions() - from) / 200;
+    times.sort_by(f64::total_cmp);
+    println!(
+        "PERFSTREAM case=tools{calls} frame_median={:.2}ms frame_p95={:.2}ms instructions={count}",
+        times[100], times[190]
+    );
 }
 
 /// 描かずに進める処理（`TanacodeApp::advance`。届いた物の反映から、会話の解放、既読、予約まで）の 1 回の時間。

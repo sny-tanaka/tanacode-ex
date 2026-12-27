@@ -188,10 +188,12 @@ pub(crate) enum NoticeKind {
     UsageLimit,
     /// アップデートのため、ツールの区切りで止めた（起動し直したら続ける）。
     UpdatePaused,
+    /// 失敗のうち、2 行目から後に Mac の中の情報（パスや CLI の出力）が入りうるもの。スマホには 1 行目だけを送る。
+    LocalDetail,
 }
 
 impl NoticeKind {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::Info,
         Self::Error,
         Self::Cancelled,
@@ -202,6 +204,7 @@ impl NoticeKind {
         Self::QuestionDismissed,
         Self::UsageLimit,
         Self::UpdatePaused,
+        Self::LocalDetail,
     ];
 
     /// 保存に使う ID。
@@ -217,6 +220,7 @@ impl NoticeKind {
             Self::QuestionDismissed => "question_dismissed",
             Self::UsageLimit => "usage_limit",
             Self::UpdatePaused => "update_paused",
+            Self::LocalDetail => "local_detail",
         }
     }
 
@@ -226,7 +230,7 @@ impl NoticeKind {
 
     /// エラーとして出すか（書き出しの色と、前の版の `isError`）。予約を逃したのは前の版からエラーの扱い。
     pub(crate) fn is_error(self) -> bool {
-        matches!(self, Self::Error | Self::ScheduleMissed)
+        matches!(self, Self::Error | Self::ScheduleMissed | Self::LocalDetail)
     }
 }
 

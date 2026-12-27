@@ -2,7 +2,7 @@
 //!
 //! - 返事を待つ依頼（`remote_app::SettingsRequest`）です。スマホには、出す行（スイッチ・選択・数・一覧・文）の並びを作って送り、
 //!   変えた行の ID と値だけを受け取ります。知らない ID と選べない値は断ります。
-//! - キー・URL・設定フォルダは送りません（接続は名前と ID だけ）。キーの入力とログイン・リモート操作・アプリの更新は、Mac の
+//! - キー・URL・設定フォルダ・CLI のエラー出力は送りません（接続は名前と ID だけ）。キーの入力とログイン・リモート操作・アプリの更新は、Mac の
 //!   設定だけにあります。
 
 use crate::{
@@ -10,10 +10,12 @@ use crate::{
     archive_retention::Retention,
     compact, context_window,
     core::{
-        CliError, Core, Effect, ProblemLevel, SectionPlace, Shown, failure_text, plugin_sections,
+        CliError, Core, Effect, ProblemLevel, SectionPlace, Shown, plugin_sections,
         short_folder_name,
     },
-    permission, provider,
+    permission,
+    plugin_cli::Failure,
+    provider,
     remote_app::{SettingsDeed, SettingsRequest},
     settings,
     tool_groups::{self, ToolGroup},
@@ -317,24 +319,39 @@ impl Core {
                     Some(CliError::Missing) => rows.push(note(l.t("plugin_cli_missing"))),
                     Some(CliError::Failed(failure)) => rows.push(json!({
                         "type": "problem",
-                        "text": failure_text(l, failure),
+                        "text": self.plugin_failure_for_phone(failure),
                         "lines": [],
                     })),
                     None => {}
                 }
+                // 行の文は CLI と読み手の言う理由（パスが入りうる）なので、重さだけを伝える。
                 rows.extend(section.problems.iter().map(|problem| {
-                    let lines: Vec<Value> = problem
+                    let error = problem
                         .lines
                         .iter()
-                        .map(|line| {
-                            json!({ "text": line.text, "error": line.level == ProblemLevel::Error })
-                        })
-                        .collect();
-                    json!({ "type": "problem", "text": problem.subject, "lines": lines })
+                        .any(|line| line.level == ProblemLevel::Error);
+                    let line =
+                        json!({ "text": l.t("remote_app_plugin_details_on_mac"), "error": error });
+                    json!({ "type": "problem", "text": problem.subject, "lines": [line] })
                 }));
             }
         }
         json!({ "id": "plugins", "title": l.t("plugins_title"), "rows": rows })
+    }
+
+    /// 一覧を読めなかった理由の、スマホ向けの文。CLI と OS の出力は入れない。
+    fn plugin_failure_for_phone(&self, failure: &Failure) -> String {
+        let reason = match failure {
+            Failure::UnreadableList(_) => self.l.t("remote_app_plugin_unreadable"),
+            Failure::TimedOut(seconds) => self
+                .l
+                .t("plugin_failure_timeout")
+                .replace("{seconds}", &seconds.to_string()),
+            Failure::NotStarted(_) => self.l.t("remote_app_plugin_not_started"),
+            Failure::NoResult(_) => self.l.t("remote_app_plugin_no_result"),
+        };
+        let more = self.l.t("remote_app_plugin_details_on_mac");
+        format!("{reason}\n{more}")
     }
 
     /// 1 つの行を変えます（知らない ID か、選べない値なら `None`）。

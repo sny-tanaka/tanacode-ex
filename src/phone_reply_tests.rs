@@ -4,7 +4,12 @@
 //! 返事、Mac に出た知らせを並べ、最後に操作後の状態を置きます。作り直し方は `phone_sample_tests` と同じです。
 
 use super::*;
-use crate::remote_app as ra;
+use crate::{
+    core::CliError,
+    plugin_cli::{Action, Failure},
+    remote_app as ra,
+    store::NoticeKind,
+};
 
 /// 操作と返事の記録。
 struct Replies {
@@ -1253,4 +1258,43 @@ fn 設定と接続の操作に失敗しても_鍵と接続先と設定フォル�
     });
     assert_eq!(last["state"], "refused");
     assert!(!replies.contains("sk-"));
+
+    // プラグインの失敗。CLI の出力とパスは返さない。
+    let path = format!("/Users/{SECRET}/.claude/settings.json");
+    let failures = [
+        Failure::UnreadableList(Some(path.clone())),
+        Failure::NotStarted(path.clone()),
+        Failure::NoResult(Some(path.clone())),
+        Failure::TimedOut(120),
+    ];
+    let listing = json!([{ "id": "sample@example", "scope": "user",
+        "errors": [format!("見つかりません: {path}")], "notes": [path.clone()] }]);
+    let listing = crate::plugin_cli::parse_listing(&listing.to_string()).unwrap();
+    for failure in failures {
+        let mut folders = app.core.plugins.folders.values_mut();
+        folders.next().unwrap().listing = Some(Err(CliError::Failed(failure)));
+        folders.next().unwrap().listing = Some(Ok(listing.clone()));
+        let reply = deliver(app, &json!({ "kind": "settings_open" })).to_string();
+        assert!(reply.contains("sample@example"), "{reply}");
+        assert!(reply.contains("Mac の設定の「プラグイン」"), "{reply}");
+        assert!(!reply.contains(SECRET), "{reply}");
+    }
+    // インストールの失敗は会話に残る。Mac の会話には理由を残し、スマホには送らない。
+    let key = app.core.agents[1].key.clone();
+    let target = app.core.plugin_target(1).unwrap();
+    let action = Action {
+        plugin: "sample@example".to_owned(),
+        accept: None,
+    };
+    let failure = Err(CliError::Failed(Failure::NoResult(Some(path.clone()))));
+    app.on_core(|core| core.finish_plugin_action(target, action, failure, false));
+    assert!(matches!(
+        app.core.agents[1].items.last(),
+        Some(ChatItem::Notice { text, kind: NoticeKind::LocalDetail }) if text.contains(&path)
+    ));
+    sample.open(std::slice::from_ref(&key));
+    sample.app.handle_events(now + 1.0);
+    let shown = sample.published().conversations[&key].full();
+    assert!(shown.contains("sample@example"), "{shown}");
+    assert!(!shown.contains(&path), "{shown}");
 }

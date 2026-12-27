@@ -32,7 +32,11 @@ use super::{
     aside_title, for_phone, is_aside_like, permission_plain, permission_title_key, quotable,
     remote_card_id, row_name, sent_files_notice, this_run,
 };
-use crate::{channel::Member, remote_app as ra, store};
+use crate::{
+    channel::Member,
+    remote_app as ra,
+    store::{self, NoticeKind},
+};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
@@ -462,6 +466,14 @@ impl Core {
             ChatItem::User(text) => marked(at, item, ra::user_item(text)),
             ChatItem::Assistant { label, text } => {
                 marked(at, item, ra::assistant_item(label, text))
+            }
+            ChatItem::Notice {
+                text,
+                kind: NoticeKind::LocalDetail,
+            } => {
+                let first = text.lines().next().unwrap_or_default();
+                let text = format!("{first}\n{}", l.t("remote_app_details_on_mac"));
+                ra::notice_item(&text, true)
             }
             ChatItem::Notice { text, kind } => ra::notice_item(text, kind.is_error()),
             ChatItem::Mention { header, text, .. } => ra::mention_item(header, text),

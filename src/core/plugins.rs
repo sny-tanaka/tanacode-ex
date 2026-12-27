@@ -634,9 +634,15 @@ impl Core {
             // `reload_plugins` が、その作業フォルダの知らせも読み直す。
             self.reload_plugins(index);
         } else {
+            // 2 行目から後の理由には、CLI の出力がそのまま入る。
+            let kind = if message.contains('\n') {
+                NoticeKind::LocalDetail
+            } else {
+                NoticeKind::Error
+            };
             self.agents[index].items.push(ChatItem::Notice {
                 text: message,
-                kind: NoticeKind::Error,
+                kind,
             });
             self.agents[index].news += 1;
         }
@@ -833,7 +839,7 @@ impl Core {
                 text.push_str("\n- ");
                 text.push_str(&reason.to_string());
             }
-            NoticeKind::Error
+            NoticeKind::LocalDetail
         };
         self.agents[index]
             .items

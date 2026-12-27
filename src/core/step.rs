@@ -23,6 +23,8 @@ pub(crate) struct Stepped {
     pub files_changed: bool,
     /// 閉じる要求への答え（要求が無ければ `None`）。
     pub quit: Option<QuitAnswer>,
+    /// スマホの接続中か、エージェントの作業中（スマホや claude.ai からの依頼も含む）。App Nap で遅らせない。
+    pub awake: bool,
 }
 
 impl Core {
@@ -49,9 +51,14 @@ impl Core {
         self.tick(&shown, secs);
         // エージェントが作業の途中で加えた予約も、変わった回に画面へ出す。
         self.refresh_schedule_cache();
+        // 人へのメンションが届いた。ほかのアプリを使っていれば、Dock のアイコンで知らせる。
+        if std::mem::take(&mut self.attention) && !self.viewing.focused {
+            self.effects.push(Effect::Attention);
+        }
         Stepped {
             files_changed,
             quit,
+            awake: self.remote_app.watched() || self.update_waits_for_any(),
         }
     }
 
@@ -144,6 +151,7 @@ impl Core {
             return;
         }
         self.close_after_cleanup(shown.now);
+        self.auto_cleanup_tick(shown.now);
         self.recheck_claude_version(shown.now);
         self.prune_archives_when_due(shown.now);
         // 最初のチャンネルを作るまでは、エージェントも予約も無い。

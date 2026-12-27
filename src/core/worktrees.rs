@@ -3,7 +3,10 @@
 
 use super::{Core, Effect};
 use crate::{db::Db, l10n::L10n, worktree};
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 /// 裏で node_modules を用意している様子（エージェントのキーと、出来事）。
 pub(crate) type WorktreePrepare = (String, PrepareEvent);
@@ -48,6 +51,20 @@ impl Preparing {
 
 /// 裏で片付けた worktree の結果（エージェントのキーと、片付けた結果）。
 pub(crate) type WorktreeCleanup = (String, CleanupOutcome);
+
+/// アーカイブしてから worktree を自動で消すまでの秒数（「元に戻す」のトーストより長くする）。
+pub(crate) const AUTO_CLEANUP_DELAY_SECS: f64 = 30.0;
+
+/// 裏のコマンドや node_modules の準備が終わるのを待つ間、見直す間隔。
+const AUTO_CLEANUP_RETRY: Duration = Duration::from_secs(2);
+
+/// worktree を自動で消す予定。
+pub(crate) struct AutoCleanup {
+    /// 消す時刻（次の [`Core::auto_cleanup_tick`] で決める）。
+    at: Option<f64>,
+    /// チャンネルごとアーカイブしたときの、そのチャンネル。
+    channel: Option<String>,
+}
 
 /// worktree の片付けの結果。
 pub(crate) enum CleanupOutcome {
@@ -354,6 +371,81 @@ impl Core {
         true
     }
 
+    /// アーカイブしたエージェントの worktree を、自動で消す予定に入れます。`channel` は、チャンネルごとアーカイブした
+    /// ときのチャンネル。予定はアプリを閉じると無くなります。
+    pub(crate) fn schedule_auto_cleanup(&mut self, key: &str, channel: Option<&str>) {
+        if self.archived_worktree(key).is_some() {
+            let planned = AutoCleanup {
+                at: None,
+                channel: channel.map(str::to_owned),
+            };
+            self.auto_cleanups.insert(key.to_owned(), planned);
+        }
+    }
+
+    fn still_archived(&self, key: &str) -> bool {
+        match self.agent_index(key) {
+            Some(index) => self.agents[index].archived,
+            None => self
+                .db
+                .as_ref()
+                .and_then(|db| db.agent(key).ok().flatten())
+                .is_some_and(|stored| stored.archived),
+        }
+    }
+
+    /// 時刻が来た予定の worktree を消し始めます。戻したエージェントの予定は取り消します。そのエージェントの裏の
+    /// コマンドが動いている間と、node_modules を準備している間は待ちます。
+    pub(crate) fn auto_cleanup_tick(&mut self, now: f64) {
+        let mut due = Vec::new();
+        let mut wait: Option<f64> = None;
+        for (key, planned) in &mut self.auto_cleanups {
+            let at = *planned.at.get_or_insert(now + AUTO_CLEANUP_DELAY_SECS);
+            if now >= at {
+                due.push(key.clone());
+            } else {
+                wait = Some(wait.map_or(at - now, |wait| wait.min(at - now)));
+            }
+        }
+        if let Some(wait) = wait {
+            self.wake_after(Duration::from_secs_f64(wait));
+        }
+        for key in due {
+            if !self.still_archived(&key) {
+                self.auto_cleanups.remove(&key);
+                continue;
+            }
+            if self.cleaning_worktrees.contains(&key) {
+                continue;
+            }
+            if self.preparing_worktrees.contains(&key) || self.background.running_count(&key) > 0 {
+                self.wake_after(AUTO_CLEANUP_RETRY);
+                continue;
+            }
+            let check = self
+                .db
+                .as_ref()
+                .and_then(|db| db.file_path())
+                .map(|db_path| InUseCheck {
+                    db_path,
+                    deleting: vec![key.clone()],
+                    channel: None,
+                });
+            let channel = self
+                .auto_cleanups
+                .get(&key)
+                .and_then(|planned| planned.channel.clone());
+            if self.cleanup_worktree(&key, check) {
+                self.effects.push(Effect::ArchiveUndoExpired {
+                    agent: key,
+                    channel,
+                });
+            } else {
+                self.auto_cleanups.remove(&key);
+            }
+        }
+    }
+
     /// 裏で片付けた worktree の結果を受け取ります。片付けたら、エージェントの作業フォルダとブランチを外し
     /// （戻すときは、作業するフォルダを選び直す）、何を残したかをトーストで知らせる。断ったときは、わけを知らせる。
     pub(crate) fn finish_worktree_cleanups(&mut self) {
@@ -371,6 +463,8 @@ impl Core {
     pub(crate) fn worktree_cleanup_done(&mut self, key: &str, outcome: CleanupOutcome) {
         self.cleaning_worktrees.remove(key);
         self.cleanup_failures.remove(key);
+        // 消せなくても、自動ではやり直さない（アーカイブの一覧からは削除できる）。
+        self.auto_cleanups.remove(key);
         let result = match outcome {
             CleanupOutcome::Ran(result) => result,
             CleanupOutcome::InUse => {

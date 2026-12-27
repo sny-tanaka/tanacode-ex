@@ -22,6 +22,7 @@ mod events;
 mod exports;
 pub(crate) mod flow;
 mod imports;
+mod loaded;
 mod mcp_wakes;
 mod members;
 mod notices;
@@ -77,9 +78,9 @@ pub(crate) use channels::{ChannelDraft, check_channel_draft, next_channel_name};
 pub(crate) use clock::{Clock, SYNC_TICK};
 pub(crate) use commands::{
     CLICK_SHIELD_SECS, ChannelsCommand, ChannelsEffect, Command, ConnectionDraft, InputCommand,
-    InputEffect, InputPlace, ListsCommand, ListsEffect, NewMember, Returned, ReturnedFiles,
-    ReturnedInput, SaveRefusal, Secret, SettingChange, SettingsCommand, SettingsEffect,
-    TalkCommand, TalkEffect,
+    InputEffect, InputPlace, ListsCommand, ListsEffect, NewMember, QuitCommand, Returned,
+    ReturnedFiles, ReturnedInput, SaveRefusal, Secret, SettingChange, SettingsCommand,
+    SettingsEffect, TalkCommand, TalkEffect, UndoAction, UndoCommand, WindowCommand,
 };
 #[cfg(test)]
 pub(crate) use config::RestartReply;
@@ -143,6 +144,7 @@ pub(crate) use settings::StampDraft;
 pub(crate) use start::MAX_TITLE_CHARS;
 #[cfg(test)]
 pub(crate) use start::{PLAN_MODE_REMOVED_NOTE, SetupBlock, with_plan_mode_note};
+pub(crate) use step::Stepped;
 #[cfg(test)]
 pub(crate) use texts::utc_parts;
 pub(crate) use texts::{
@@ -160,6 +162,7 @@ pub(crate) use viewing::{OpenConversations, ReadBottom, Screen, Shown, ViewedPla
 #[cfg(test)]
 pub(crate) use window::KeptPosts;
 pub(crate) use window::{ShownRange, ShownRanges, head_hidden};
+use worktrees::AutoCleanup;
 #[cfg(test)]
 pub(crate) use worktrees::{CleanupOutcome, InUseCheck, PrepareEvent};
 pub(crate) use worktrees::{Preparing, WorktreeCleanup, WorktreePrepare};
@@ -227,6 +230,12 @@ pub(crate) enum Effect {
     ChannelShown {
         channel: String,
         unread: Option<String>,
+    },
+    /// アーカイブしたエージェント（キー）の worktree を消し始めたので、「元に戻す」を閉じる。`channel` は、一緒に
+    /// アーカイブしたチャンネル。
+    ArchiveUndoExpired {
+        agent: String,
+        channel: Option<String>,
     },
     /// エージェントをアーカイブしたことを、「元に戻す」付きのトーストで知らせる。`position` は、チャンネルのメンバーの中の
     /// 元の位置。
@@ -439,8 +448,6 @@ pub(crate) struct Core {
     pub archive_deletes: (Sender<ArchiveDeleted>, Receiver<ArchiveDeleted>),
     /// 画面がウィンドウと投稿の一覧について伝えた、見ている状態。
     pub viewing: Viewing,
-    /// 画面が動いていない間も進む時計。
-    pub clock: Clock,
     pub l: L10n,
     pub agents: Tracked<Agent>,
     pub next_agent_id: u64,
@@ -494,6 +501,8 @@ pub(crate) struct Core {
     pub worktree_cleanups: (Sender<WorktreeCleanup>, Receiver<WorktreeCleanup>),
     /// アーカイブしたエージェントの worktree を削除できなかったわけ（鍵ごと）。
     pub cleanup_failures: HashMap<String, String>,
+    /// worktree を自動で消す予定（エージェントのキーごと）。
+    auto_cleanups: HashMap<String, AutoCleanup>,
     /// 「再起動して更新」を押したとき作業中のエージェントがいたので、区切りで止まるのを待っている。
     pub update_wait: Option<crate::update_wait::UpdateWait>,
     /// 区切りで止まり、アップデートのあとに続けるエージェント（閉じる直前に予約を入れる）。
@@ -680,7 +689,6 @@ impl Core {
             deleting: HashSet::new(),
             archive_deletes: mpsc::channel(),
             viewing: Viewing::default(),
-            clock: Clock::default(),
             l,
             next_agent_id: agents.len() as u64 + 1,
             agents: agents.into(),
@@ -708,6 +716,7 @@ impl Core {
             cleaning_worktrees: Kept::default(),
             worktree_cleanups: mpsc::channel(),
             cleanup_failures: HashMap::new(),
+            auto_cleanups: HashMap::new(),
             update_wait: None,
             update_resumes: Vec::new(),
             reaping: crate::leftover::reaping,
@@ -770,6 +779,12 @@ impl Core {
     /// たまっている依頼を、頼んだ順に取り出します。
     pub(crate) fn take_effects(&mut self) -> Vec<Effect> {
         std::mem::take(&mut self.effects)
+    }
+
+    /// テストで、コアの処理が画面に頼んだことにします。
+    #[cfg(test)]
+    pub(crate) fn ask_screen(&mut self, effect: Effect) {
+        self.effects.push(effect);
     }
 
     /// 行えない理由を、画面に頼んで知らせます。

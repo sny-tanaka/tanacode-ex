@@ -2038,7 +2038,7 @@
   "stamp_added": "Added the stamp \"{name}\"",
   "archived_agent": "Archived @{name}",
   "removed_from_channel": "Removed @{name} from #{channel}",
-  "archived_worktree_kept": "Its worktree is kept (you can clean it up from the archive list)",
+  "archived_worktree_removes": "Its worktree is deleted automatically once you can no longer undo",
   "worktree_cleanup": "Clean up worktree",
   "worktree_cleanup_tip": "Deletes the worktree folder. Uncommitted changes and commits on no branch are kept in a backup (refs/tanacode/backup/), and a branch with commits that exist only here is kept. Gitignored files (such as .env) are not kept in the backup",
   "worktree_cleaned": "Cleaned up @{name}'s worktree",

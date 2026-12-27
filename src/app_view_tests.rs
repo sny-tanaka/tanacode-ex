@@ -653,7 +653,7 @@ fn エージェントが_0_件でも_ログインと設定の全部のページ�
         ],
         ..Settings::default()
     };
-    let app = TanacodeApp::build(&egui::Context::default(), settings, true, None);
+    let app = TanacodeApp::build(&egui::Context::default(), settings, true, None, |_| {});
     assert!(app.core.agents.is_empty());
     let mut harness = harness(app);
     for page in SettingsPage::ALL {

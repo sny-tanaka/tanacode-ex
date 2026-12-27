@@ -191,7 +191,7 @@ impl TanacodeApp {
                 let view = agent.workflows.get(id).zip(agent.tool_row(id));
                 if let Some((view, row)) = view {
                     let run = flow_state(view, row);
-                    for column in workflow_graph::columns(view, run) {
+                    for column in crate::core::flow::columns(view, run) {
                         let title = column.title.clone().unwrap_or_default();
                         lines.push(json!(
                             format!("{title} {}/{}", column.done, column.total).trim()
@@ -301,7 +301,7 @@ impl TanacodeApp {
         match translations.state(&text) {
             Some(State::Open(translated)) => json!({ "state": "ready", "text": translated }),
             Some(State::Failed(outcome)) => {
-                let reason = conversation::failure_reason(&self.core.l, outcome);
+                let reason = failure_reason(&self.core.l, outcome);
                 refused(reason.unwrap_or_else(|| self.core.l.t("translate_same_language")))
             }
             Some(State::Loading) | None => json!({ "state": "loading" }),

@@ -16,6 +16,7 @@ mod config;
 mod conversations;
 mod delivery;
 mod events;
+pub(crate) mod flow;
 mod imports;
 mod mcp_wakes;
 mod members;
@@ -31,6 +32,7 @@ mod quotes;
 mod remote_control;
 mod resumes;
 mod schedule;
+mod sending;
 mod settings;
 mod start;
 mod steering;
@@ -104,15 +106,17 @@ pub(crate) use quotes::{People, QuoteView, Rows, for_phone, row_name};
 #[cfg(test)]
 pub(crate) use resumes::usage_limit_notice;
 pub(crate) use schedule::ScheduleChange;
+pub(crate) use sending::{Attachment, Called, Hold, Outgoing, Placed, QUEUE_HEAD};
 pub(crate) use start::{MAX_TITLE_CHARS, find_persona};
 #[cfg(test)]
 pub(crate) use start::{PLAN_MODE_REMOVED_NOTE, SetupBlock, with_plan_mode_note};
 #[cfg(test)]
 pub(crate) use texts::utc_parts;
 pub(crate) use texts::{
-    MAX_QUOTE_CHARS, aside_title, closed_quote, first_line, inline_images, is_aside_like,
-    last_reply, local_parts, permission_plain, permission_summary, permission_title_key, place,
-    post_clock, quotable, sent_files_notice, work_end_words,
+    MAX_QUOTE_CHARS, aside_title, closed_quote, elicitation_problem, failure_reason, first_line,
+    inline_images, is_aside_like, last_reply, local_parts, localized_text, mcp_prompt_detail,
+    permission_plain, permission_summary, permission_title_key, place, post_clock, quotable,
+    sent_files_notice, work_end_words,
 };
 pub(crate) use timers::background_news_text;
 #[cfg(test)]

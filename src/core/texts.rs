@@ -3,8 +3,10 @@
 use super::{ChatItem, Core, ToolState};
 use crate::{
     channel::{Channel, Member, Post},
+    elicitation,
     handover::Quoted,
     l10n::L10n,
+    mcp,
     part::Cited,
     permission::PermissionDetail,
     stamp,
@@ -617,4 +619,89 @@ pub(crate) fn work_end_words(
             (text, Some(post_clock(at, now)))
         }
     }
+}
+
+/// `/` の候補に出す、MCP の prompt の説明（サーバー・引数・説明）。
+pub(crate) fn mcp_prompt_detail(prompt: &mcp::McpPrompt, l: &L10n) -> String {
+    let mut parts = vec![
+        l.t("command_mcp_prompt")
+            .replace("{server}", &prompt.server),
+    ];
+    let arguments: Vec<String> = prompt
+        .arguments
+        .iter()
+        .map(|argument| {
+            if argument.required {
+                format!("<{}>", argument.name)
+            } else {
+                format!("[{}]", argument.name)
+            }
+        })
+        .collect();
+    if !arguments.is_empty() {
+        parts.push(arguments.join(" "));
+    }
+    if !prompt.description.is_empty() {
+        parts.push(prompt.description.clone());
+    }
+    parts.join(" · ")
+}
+
+/// MCP の OAuth の失敗の訳と、設定の `oauth` の訳を、画面の言葉にします（ロケールのキーに値を差し込む）。
+pub(crate) fn localized_text(l: &L10n, reason: &dyn crate::mcp_auth::Localized) -> String {
+    let mut text = l.t(reason.locale_key());
+    for (name, value) in reason.locale_params() {
+        text = text.replace(&format!("{{{name}}}"), &value);
+    }
+    text
+}
+
+/// MCP サーバーの質問の項目の、入力の誤りの文（スマホにも同じ文を返す）。
+pub(crate) fn elicitation_problem(l: &L10n, problem: &elicitation::Problem) -> String {
+    use elicitation::Problem;
+    match problem {
+        Problem::Required => l.t("elicitation_required"),
+        Problem::TooShort(n) => l.t("elicitation_too_short").replace("{n}", &n.to_string()),
+        Problem::TooLong(n) => l.t("elicitation_too_long").replace("{n}", &n.to_string()),
+        Problem::Format(_) => l.t("elicitation_format"),
+        Problem::Number => l.t("elicitation_number"),
+        Problem::Integer => l.t("elicitation_integer"),
+        Problem::TooSmall(n) => l.t("elicitation_too_small").replace("{n}", &n.to_string()),
+        Problem::TooLarge(n) => l.t("elicitation_too_large").replace("{n}", &n.to_string()),
+        Problem::TooFew(n) => l.t("elicitation_too_few").replace("{n}", &n.to_string()),
+        Problem::TooMany(n) => l.t("elicitation_too_many").replace("{n}", &n.to_string()),
+    }
+}
+
+/// 訳せなかったわけ（日本語の文だったときは無し）。
+pub(crate) fn failure_reason(l: &L10n, outcome: &crate::translate::Outcome) -> Option<String> {
+    use crate::translate::{Error, Outcome};
+    let Outcome::Failed {
+        error,
+        source,
+        message,
+    } = outcome
+    else {
+        return None;
+    };
+    let language = source.as_deref().map_or_else(
+        || l.t("translate_source_language"),
+        crate::translate::language_name,
+    );
+    Some(match error {
+        Error::SameLanguage => l.t("translate_same_language"),
+        Error::NotInstalled => l
+            .t("translate_not_installed")
+            .replace("{language}", &language),
+        Error::Unsupported if source.is_some() => l
+            .t("translate_unsupported")
+            .replace("{language}", &language),
+        Error::Unsupported => l.t("translate_undetected"),
+        Error::Failed => l.t("translate_failed").replace(
+            "{reason}",
+            &message
+                .clone()
+                .unwrap_or_else(|| l.t("translate_unknown_reason")),
+        ),
+    })
 }

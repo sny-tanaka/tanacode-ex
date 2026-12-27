@@ -3810,39 +3810,6 @@ pub(super) fn translatable_body(
     clicked
 }
 
-/// 訳せなかったわけ（日本語の文だったときは無し）。
-pub(super) fn failure_reason(l: &L10n, outcome: &crate::translate::Outcome) -> Option<String> {
-    use crate::translate::{Error, Outcome};
-    let Outcome::Failed {
-        error,
-        source,
-        message,
-    } = outcome
-    else {
-        return None;
-    };
-    let language = source.as_deref().map_or_else(
-        || l.t("translate_source_language"),
-        crate::translate::language_name,
-    );
-    Some(match error {
-        Error::SameLanguage => l.t("translate_same_language"),
-        Error::NotInstalled => l
-            .t("translate_not_installed")
-            .replace("{language}", &language),
-        Error::Unsupported if source.is_some() => l
-            .t("translate_unsupported")
-            .replace("{language}", &language),
-        Error::Unsupported => l.t("translate_undetected"),
-        Error::Failed => l.t("translate_failed").replace(
-            "{reason}",
-            &message
-                .clone()
-                .unwrap_or_else(|| l.t("translate_unknown_reason")),
-        ),
-    })
-}
-
 /// 返事の下の訳: 上に線 `BORDER_STRONG`・上 8。見出し「Translate 14＋日本語訳」12 のあと本文 15。
 /// 訳文のリンクを押したら、それを返します。
 pub(super) fn translation_panel(

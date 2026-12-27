@@ -11,17 +11,16 @@ use super::composer::ComposerKey;
 use super::*;
 use crate::attachment::Image;
 use crate::channel::Attached;
+use crate::core::QUEUE_HEAD;
 use crate::core::SKILL_HEAD;
 use crate::core::card_line;
+pub(super) use crate::core::{Attachment, Outgoing, Placed};
 pub(super) use crate::post_file::Shown;
 use crate::post_file::{self, Copying, State};
 use crate::remote_app::{PhoneFile, SendOutcome};
 
 /// 1 つの依頼・投稿に添えられる数。
 pub(super) const MAX_FILES: usize = crate::attachment::MAX_IMAGES;
-
-/// 順番を待つ依頼に添えた画像の写しの頭（始めたら消す）。
-const QUEUE_HEAD: &str = "queued";
 
 /// 置き場にある、受け箱の依頼の画像の写し（`queued-`・`skill-`）のうち、どこからも指されない物を消します（起動したときの
 /// 片付け）。使っているか（`used`）を 1 つでも確かめられなければ、何も消しません。許しを待って始め直す `/名前` の依頼
@@ -46,52 +45,6 @@ pub(super) fn remove_unused_queued(dir: &Path, used: impl Fn(&str) -> rusqlite::
     crate::post_image::remove(dir, &unused);
 }
 
-/// 入力欄に添えた物。
-#[derive(Clone, Debug, PartialEq)]
-pub(super) enum Attachment {
-    /// 依頼に中身を添えられる画像。
-    Image(Image),
-    /// 置き場に写したファイル（写している途中の物も）。
-    File(Copying),
-}
-
-impl From<Image> for Attachment {
-    fn from(image: Image) -> Self {
-        Self::Image(image)
-    }
-}
-
-impl Attachment {
-    /// 下書きの印に使う、名前・大きさ・写し終えたか。
-    pub(super) fn signature(&self) -> (&str, u64, bool) {
-        match self {
-            Self::Image(image) => (&image.name, image.data.len() as u64, true),
-            Self::File(file) => (
-                file.stored_name(),
-                file.info().map_or(0, |info| info.size),
-                file.state() == State::Ready,
-            ),
-        }
-    }
-
-    /// 画像の中身（テストで確かめる）。
-    #[cfg(test)]
-    pub(super) fn image(&self) -> Option<&Image> {
-        match self {
-            Self::Image(image) => Some(image),
-            Self::File(_) => None,
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn file(&self) -> Option<&Copying> {
-        match self {
-            Self::Image(_) => None,
-            Self::File(file) => Some(file),
-        }
-    }
-}
-
 /// これから添える物。
 enum Incoming {
     Path(PathBuf),
@@ -104,31 +57,6 @@ pub(super) type SaveResult = Result<String, String>;
 
 /// 会話を描く所に渡す、置き場の名前から画面に出す中身を引く口。
 pub(super) type Look<'a> = &'a dyn Fn(&str) -> Shown;
-
-/// 送るために置き場に置いた物。始められなかったら、[`TanacodeApp::take_back`] で元に戻せます。
-#[derive(Default)]
-pub(super) struct Placed {
-    /// 置き場の名前（添えた順）。
-    pub names: Vec<String>,
-    /// 名前を変えたファイルの、前の名前（画像は `None`）。`names` と同じ並び。
-    before: Vec<Option<String>>,
-}
-
-/// エージェントに送る形にした依頼（[`TanacodeApp::outgoing`]）。
-pub(super) struct Outgoing {
-    /// 一言を足す前の文（受け箱に積むときに持たせ、取り消したら入力欄に戻す）。
-    pub text: String,
-    /// 会話に出す文（添えた画像の名前の一言を足した物。ファイルはすぐ後ろの行に記録する）。
-    pub shown: String,
-    /// モデルに渡す文（ファイルの場所の案内を足した物）。
-    pub prompt: String,
-    /// 会話の題のもと。
-    pub title: String,
-    /// `text` を、書いた人ごとに分けた物（送る側が決める。決めなければ分けられない文）。
-    pub parts: crate::judge::UserText,
-    pub request: Request,
-    pub placed: Placed,
-}
 
 /// ファイルのカードで押されたこと。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

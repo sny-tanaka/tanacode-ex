@@ -3,6 +3,7 @@
 //!
 //! 画面は Runtime の出来事（`UiEvent`）を受けて描くだけで、会話の進行やツールの実行は持ちません。
 
+use crate::core::flow::workflow_groups;
 use crate::core::tasks::TASK_TICK;
 use crate::core::tasks::flow_state;
 use crate::core::{
@@ -14,6 +15,9 @@ use crate::core::{
     aside_title, background_news_text, body_preview, elicitation_id, entry, find_persona,
     first_line, head_hidden, local_parts, master_note_text, one_line, os_locales,
     permission_title_key, post_clock, settings_workspace, short_tokens, work_end_words,
+};
+use crate::core::{
+    Called, Hold, elicitation_problem, failure_reason, localized_text, mcp_prompt_detail,
 };
 use crate::core::{
     PhonePermission, QuoteView, ThreadSummary, WorkEndRow, card_id, info_line,
@@ -431,29 +435,6 @@ const FLASH_HOLD_SECS: f64 = 0.5;
 /// 並びが動く操作のあと、同じ場所の 2 回目のクリックを受けない時間と、その面の一辺（`shield_click`）。
 const CLICK_SHIELD_SECS: f64 = 0.8;
 const CLICK_SHIELD_SIZE: f32 = 24.0;
-
-/// 人の依頼を、今は始めずに受け箱に取っておくわけ。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Hold {
-    /// アップデートの区切りを待つ間。
-    Update,
-    /// worktree の node_modules を用意している間。
-    Worktree,
-    /// 作業中。
-    Busy,
-    /// 手は空いているが、受け箱に先に待っている依頼がある（追い越さない）か、前に落ちたアプリの CLI を止めている途中。
-    Behind,
-}
-
-/// 受け箱に取っておく人の依頼が、文のほかに呼んだ物（始めるときに Runtime へ渡す）。
-#[derive(Default)]
-struct Called {
-    skill: Option<crate::skills::Invoked>,
-    mcp_prompt: Option<crate::mcp::PromptCall>,
-    resources: Vec<crate::mcp::ResourceMention>,
-    /// 引用した会話の行。
-    quote: Option<PostQuote>,
-}
 
 /// スマホからの依頼の結果を覚えておく数（同じ印の依頼が、もう一度届いたときに返す）。
 const PHONE_SENDS_KEPT: usize = 200;
@@ -22910,23 +22891,6 @@ struct RemoteForm {
     error: Option<String>,
 }
 
-/// MCP サーバーの質問の項目の、入力の誤りの文（スマホにも同じ文を返す）。
-fn elicitation_problem(l: &L10n, problem: &elicitation::Problem) -> String {
-    use elicitation::Problem;
-    match problem {
-        Problem::Required => l.t("elicitation_required"),
-        Problem::TooShort(n) => l.t("elicitation_too_short").replace("{n}", &n.to_string()),
-        Problem::TooLong(n) => l.t("elicitation_too_long").replace("{n}", &n.to_string()),
-        Problem::Format(_) => l.t("elicitation_format"),
-        Problem::Number => l.t("elicitation_number"),
-        Problem::Integer => l.t("elicitation_integer"),
-        Problem::TooSmall(n) => l.t("elicitation_too_small").replace("{n}", &n.to_string()),
-        Problem::TooLarge(n) => l.t("elicitation_too_large").replace("{n}", &n.to_string()),
-        Problem::TooFew(n) => l.t("elicitation_too_few").replace("{n}", &n.to_string()),
-        Problem::TooMany(n) => l.t("elicitation_too_many").replace("{n}", &n.to_string()),
-    }
-}
-
 /// MCP サーバーの質問の 1 項目の入力欄と、その誤り。
 fn elicitation_field(
     ui: &mut Ui,
@@ -23044,32 +23008,6 @@ fn mcp_resource_detail(resource: &mcp::ResourceRef, l: &L10n) -> String {
         if !text.is_empty() {
             parts.push(text.clone());
         }
-    }
-    parts.join(" · ")
-}
-
-/// `/` の候補に出す、MCP の prompt の説明（サーバー・引数・説明）。
-fn mcp_prompt_detail(prompt: &mcp::McpPrompt, l: &L10n) -> String {
-    let mut parts = vec![
-        l.t("command_mcp_prompt")
-            .replace("{server}", &prompt.server),
-    ];
-    let arguments: Vec<String> = prompt
-        .arguments
-        .iter()
-        .map(|argument| {
-            if argument.required {
-                format!("<{}>", argument.name)
-            } else {
-                format!("[{}]", argument.name)
-            }
-        })
-        .collect();
-    if !arguments.is_empty() {
-        parts.push(arguments.join(" "));
-    }
-    if !prompt.description.is_empty() {
-        parts.push(prompt.description.clone());
     }
     parts.join(" · ")
 }
@@ -25106,19 +25044,6 @@ const WORKFLOW_LOG_LINES: usize = 5;
 /// 押して開いたエージェントの結果は、この字数まで。
 const WORKFLOW_RESULT_CHARS: usize = 4000;
 
-/// 段階ごとのエージェント（出てきた順）。段階の無いものは None にまとめる。
-fn workflow_groups(progress: &crate::workflow::Progress) -> Vec<(Option<&str>, Vec<usize>)> {
-    let mut groups: Vec<(Option<&str>, Vec<usize>)> = Vec::new();
-    for (index, agent) in progress.agents.iter().enumerate() {
-        let phase = agent.phase.as_deref();
-        match groups.iter_mut().find(|(name, _)| *name == phase) {
-            Some((_, indexes)) => indexes.push(index),
-            None => groups.push((phase, vec![index])),
-        }
-    }
-    groups
-}
-
 /// `run_workflow` の結果（JSON）の run_id。
 fn workflow_run_id(output: &str) -> Option<String> {
     serde_json::from_str::<serde_json::Value>(output)
@@ -25133,15 +25058,6 @@ fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .filter(|home| !home.is_empty())
         .map(PathBuf::from)
-}
-
-/// MCP の OAuth の失敗の訳と、設定の `oauth` の訳を、画面の言葉にします（ロケールのキーに値を差し込む）。
-fn localized_text(l: &L10n, reason: &dyn crate::mcp_auth::Localized) -> String {
-    let mut text = l.t(reason.locale_key());
-    for (name, value) in reason.locale_params() {
-        text = text.replace(&format!("{{{name}}}"), &value);
-    }
-    text
 }
 
 /// テストがコアの処理を直接呼ぶための、今の画面の様子を添えて知らせまで行う関数。

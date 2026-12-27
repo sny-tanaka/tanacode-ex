@@ -6,84 +6,11 @@
 //! で描きます。図は動きを持たず、動いているエージェントも回さずに ArrowRight で示します。
 
 use super::*;
-use crate::workflow::{AgentRun, RunState};
+use crate::core::flow::{Column, Node};
+use crate::workflow::AgentRun;
 
-/// 1 列に出す箱の数の上限。超えた分は列の下に「ほか N 件」と数だけ出す（多いと図が縦に長くなりすぎるため）。
-pub(super) const MAX_NODES: usize = 12;
 /// どちらかの列の箱がこの数を超えたら、箱どうしではなく列の見出しどうしを 1 本でつなぐ（線が束に見えないように）。
 pub(super) const BUNDLE_OVER: usize = 6;
-
-/// 図の箱 1 つ（エージェント）。
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct Node {
-    pub label: String,
-    pub state: AgentRun,
-}
-
-/// 図の列 1 つ（段）。
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct Column {
-    /// 段の名前（段の無いエージェントの列は `None`）。
-    pub title: Option<String>,
-    pub state: AgentRun,
-    /// 終わったエージェントの数と、全部の数。
-    pub done: usize,
-    pub total: usize,
-    /// 出す箱（`MAX_NODES` まで）。
-    pub nodes: Vec<Node>,
-}
-
-impl Column {
-    /// 出しきれなかった箱の数。
-    pub(super) fn hidden(&self) -> usize {
-        self.total - self.nodes.len()
-    }
-}
-
-/// ワークフローの進み具合から、図の列を作ります。`run` はワークフローの状態（`conversation::flow_state`）。
-pub(super) fn columns(view: &WorkflowView, run: RunState) -> Vec<Column> {
-    let progress = &view.progress;
-    workflow_groups(progress)
-        .into_iter()
-        .map(|(phase, agents)| {
-            let (state, done) = progress.phase_state(phase, &agents, run);
-            let all: Vec<Node> = agents
-                .iter()
-                .map(|&index| {
-                    let agent = &progress.agents[index];
-                    Node {
-                        label: agent.label.clone(),
-                        state: agent.run(run),
-                    }
-                })
-                .collect();
-            let nodes = shown(all);
-            Column {
-                title: phase.map(str::to_owned),
-                state,
-                done,
-                total: agents.len(),
-                nodes,
-            }
-        })
-        .collect()
-}
-
-/// 列に出す箱を `MAX_NODES` までに絞ります。動いているものと失敗したものを先に残し（隠れると、列の印が失敗なのに
-/// どれか分からなくなるため）、残りを出てきた順で埋めて、並びは出てきた順に戻します。
-fn shown(nodes: Vec<Node>) -> Vec<Node> {
-    if nodes.len() <= MAX_NODES {
-        return nodes;
-    }
-    let urgent = |node: &Node| matches!(node.state, AgentRun::Running | AgentRun::Failed);
-    let mut keep: Vec<usize> = (0..nodes.len()).filter(|&i| urgent(&nodes[i])).collect();
-    keep.truncate(MAX_NODES);
-    let room = MAX_NODES - keep.len();
-    keep.extend((0..nodes.len()).filter(|&i| !urgent(&nodes[i])).take(room));
-    keep.sort_unstable();
-    let mut nodes: Vec<Option<Node>> = nodes.into_iter().map(Some).collect();
-    keep.into_iter().filter_map(|i| nodes[i].take()).collect()
-}
 
 /// 箱の左右の真ん中の点（線をつなぐ所）。
 #[derive(Clone, Copy)]
@@ -474,6 +401,8 @@ fn paint_truncated(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::flow::{MAX_NODES, columns};
+    use crate::workflow::RunState;
     use crate::workflow::{AgentState, Progress};
 
     fn view(

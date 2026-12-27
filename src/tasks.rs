@@ -281,7 +281,7 @@ pub(super) enum Detail {
     Lines(Vec<DetailLine>),
     /// ワークフローの図（段を列・エージェントを箱にしたもの）。`waiting` は列が無いときの文言の鍵。
     Flow {
-        columns: Vec<workflow_graph::Column>,
+        columns: Vec<crate::core::flow::Column>,
         waiting: &'static str,
         /// 今の段（ワークフローが動いているときの `progress.phase`）。図を横に寄せる先と時機に使う。
         current: Option<String>,
@@ -292,7 +292,7 @@ pub(super) enum Detail {
 /// ワークフローが終わっていれば、動いているままのエージェントは止まったとして出します。
 pub(super) fn workflow_flow(view: &WorkflowView, run: RunState) -> Detail {
     Detail::Flow {
-        columns: workflow_graph::columns(view, run),
+        columns: crate::core::flow::columns(view, run),
         current: (run == RunState::Running)
             .then(|| view.progress.phase.clone())
             .flatten(),
@@ -442,7 +442,7 @@ mod tests {
             }
         );
         assert_eq!(
-            workflow_graph::columns(&workflows["w"], RunState::Running)[0].nodes[2].state,
+            crate::core::flow::columns(&workflows["w"], RunState::Running)[0].nodes[2].state,
             AgentRun::Running
         );
         // 依頼を止めた（ツールの行は失敗、保存は running のまま）: 会話のカードと同じく「止めた」。
@@ -466,7 +466,7 @@ mod tests {
             }
         );
         assert_eq!(
-            workflow_graph::columns(&workflows["w"], run)[0].nodes[2].state,
+            crate::core::flow::columns(&workflows["w"], run)[0].nodes[2].state,
             AgentRun::Stopped
         );
         // 保存が failed なら、ツールの行に関わらず「失敗」（会話のカードと同じ）。

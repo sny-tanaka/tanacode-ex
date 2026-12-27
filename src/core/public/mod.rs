@@ -17,6 +17,7 @@ mod talk;
 pub(crate) use agents::AgentHead;
 
 use super::{ArchivedAgent, Core};
+use crate::shared::Touched;
 use crate::{
     channel::Channel, l10n::L10n, settings::Settings, shared::Shared, thread_name::ThreadNames,
     translate::Translations,
@@ -139,23 +140,37 @@ fn shared_channel(channel: &Channel) -> Arc<Channel> {
     Arc::new(channel.clone())
 }
 
-/// 1 件ずつ比べ、変わった物だけを作り直した並び。どれも変わっていなければ `None`。
+/// 変わった物だけを作り直した並び。どれも変わっていなければ `None`。
+///
+/// `touched` の位置だけを `same` で比べ、ほかの位置は `live`（書き換えなくても変わる項目）だけを比べます。
 fn renewed<S, T>(
     old: &[Arc<T>],
     now: &[S],
+    touched: &Touched,
     same: impl Fn(&T, &S) -> bool,
+    live: impl Fn(&T, &S) -> bool,
     make: impl Fn(&S) -> Arc<T>,
 ) -> Option<Vec<Arc<T>>> {
-    let unchanged = |(old, now): (&Arc<T>, &S)| same(old, now);
-    if old.len() == now.len() && old.iter().zip(now).all(unchanged) {
+    let same_live = |(old, now): (&Arc<T>, &S)| live(old, now);
+    if touched.is_none() && old.len() == now.len() && old.iter().zip(now).all(same_live) {
         return None;
     }
-    let next = now.iter().enumerate().map(|(index, now)| {
-        // 追加と、途中の 1 件の変更では、位置が同じ。並べ替えたときは作り直す。
-        match old.get(index).filter(|old| same(old, now)) {
-            Some(old) => Arc::clone(old),
-            None => make(now),
-        }
+    let kept = |index: usize| {
+        let (old, now) = (old.get(index)?, &now[index]);
+        let may_differ = match touched {
+            Touched::All => true,
+            Touched::Some(places) => places.contains(&index),
+        };
+        let unchanged = live(old, now) && (!may_differ || same(old, now));
+        unchanged.then_some(old)
+    };
+    if old.len() == now.len() && (0..now.len()).all(|index| kept(index).is_some()) {
+        return None;
+    }
+    // 途中に入れたときは、ずれた所を作り直す。
+    let next = (0..now.len()).map(|index| match kept(index) {
+        Some(old) => Arc::clone(old),
+        None => make(&now[index]),
     });
     Some(next.collect())
 }
@@ -178,7 +193,9 @@ impl Core {
         if let Some(agents) = renewed(
             &public.agents,
             &self.agents,
+            &self.agents.take_touched(),
             AgentHead::shows,
+            AgentHead::shows_live,
             AgentHead::shared,
         ) {
             Arc::make_mut(public).agents = Arc::new(agents);
@@ -186,7 +203,9 @@ impl Core {
         if let Some(channels) = renewed(
             &public.channels,
             &self.channels,
+            &self.channels.take_touched(),
             Channel::same_as,
+            |_, _| true,
             shared_channel,
         ) {
             Arc::make_mut(public).channels = Arc::new(channels);

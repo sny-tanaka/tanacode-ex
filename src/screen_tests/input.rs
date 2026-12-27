@@ -1,6 +1,7 @@
 //! 入力欄から送る側（段階 5 の C2）のテスト。
 
 use super::composer::ComposerKey;
+use super::tests::{shrink_app, store_with_mixed, workspace};
 use super::*;
 use crate::attachment::Image;
 
@@ -245,4 +246,106 @@ fn 添付だけの予約を取り消しても_開いていないスレッドに�
     assert!(drafts.put(&key, Some("c".to_owned()), "", Returned::Front));
     assert!(!drafts.has_text(&key, "", ""));
     assert_eq!(drafts.channel_of(&key), Some("c"));
+}
+
+#[test]
+fn 下書きに画像だけ書けなければ_写しを残し_次に書けたときに消す() {
+    for by_effect in [true, false] {
+        let (mut app, _, _dirs) = saving_app();
+        let store = tempfile::tempdir().unwrap();
+        let stored = stored_image(&mut app, store.path());
+        app.select_channel(0);
+        let id = app.core.channels[0].id.clone();
+        let key = ComposerKey::Channel(id.clone());
+        // 下書きの画像の名前に、書けない場所を指すリンクを置く。
+        let elsewhere = tempfile::tempdir().unwrap();
+        let (drafts, _) = draft_image_names(elsewhere.path(), &[png("x.png").into()]);
+        let blocked = store.path().join(&drafts[0]);
+        let nowhere = elsewhere.path().join("none/x.png");
+        std::os::unix::fs::symlink(&nowhere, &blocked).unwrap();
+        if by_effect {
+            let files = ReturnedFiles::Stored {
+                names: vec![stored.clone()],
+                image_names: Vec::new(),
+            };
+            app.show_input_effect(returned(InputPlace::Channel(id), Returned::Back, files));
+        } else {
+            app.restore_attachments(key.clone(), std::slice::from_ref(&stored), &[]);
+            app.save_drafts();
+        }
+        let images = |app: &TanacodeApp| {
+            let saved = app.core.db.as_ref().unwrap().load_drafts().unwrap();
+            saved[0].images.clone()
+        };
+        assert!(images(&app).is_empty());
+        assert!(store.path().join(&stored).exists());
+        assert_eq!(app.attachments[&key].len(), 1);
+        // 書けなかったことは、書けるようになるまで 1 回だけ知らせる。
+        let told = |app: &TanacodeApp| {
+            let text = app.public.l.t("draft_images_failed");
+            let toasts = app.toasts.texts();
+            toasts.iter().filter(|toast| toast.contains(&text)).count()
+        };
+        assert_eq!(told(&app), 1);
+        app.last_error.clear();
+        std::os::unix::fs::symlink(&nowhere, &blocked).unwrap();
+        app.save_drafts();
+        assert_eq!(app.last_error, "");
+        assert!(store.path().join(&stored).exists());
+        // 書けなかった物は残していないので、次の保存で書ける。
+        app.save_drafts();
+        assert_eq!(images(&app), drafts);
+        assert!(blocked.exists());
+        assert!(!store.path().join(&stored).exists());
+    }
+}
+
+#[test]
+fn 読み込んだ範囲より前のスレッドへの予約を取り消しても_下書きの一覧に出る() {
+    let dir = workspace();
+    let data = tempfile::tempdir().unwrap();
+    let mut app = store_with_mixed(dir.path(), data.path(), 900);
+    shrink_app(&mut app, 800);
+    app.update_public();
+    assert!(app.core.channels[0].find("p-7").is_none());
+    cancel_reply(&mut app, "p-7");
+    assert_eq!(saved(&app, "p-7").as_deref(), Some(RETURNED));
+    let key = ComposerKey::Thread("p-7".to_owned());
+    assert!(app.draft_places().contains(&(0, key)));
+}
+
+#[test]
+fn 画像でないファイルは_送る前の名前に戻し_表示中の欄の書きかけの前に文を戻す() {
+    let (mut app, _, _dirs) = saving_app();
+    let store = tempfile::tempdir().unwrap();
+    app.core.post_images_dir = Some(store.path().to_path_buf());
+    app.update_public();
+    std::fs::write(store.path().join("scheduled-1~資料.pdf"), "x").unwrap();
+    app.select_channel(0);
+    app.channel_input = "書きかけ".to_owned();
+    let id = app.core.channels[0].id.clone();
+    let key = ComposerKey::Channel(id.clone());
+    app.show_input_effect(InputEffect::Return(Box::new(ReturnedInput {
+        place: InputPlace::Channel(id),
+        at: Returned::Front,
+        text: "戻す文".to_owned(),
+        // 人が打った部分を分けられない文。
+        inserted: None,
+        pastes: Vec::new(),
+        files: ReturnedFiles::Stored {
+            names: vec!["scheduled-1~資料.pdf".to_owned()],
+            image_names: Vec::new(),
+        },
+        quote: None,
+    })));
+    assert_eq!(app.channel_input, "戻す文\n書きかけ");
+    assert_eq!(app.inserted_text[&key], None);
+    let file = app.attachments[&key][0].file().unwrap();
+    assert_eq!(file.name(), "資料.pdf");
+    assert!(file.stored_name().starts_with("draft-"));
+    assert!(store.path().join(file.stored_name()).exists());
+    assert!(!store.path().join("scheduled-1~資料.pdf").exists());
+    let drafts = app.core.db.as_ref().unwrap().load_drafts().unwrap();
+    assert_eq!(drafts[0].images, [file.stored_name()]);
+    assert_eq!(drafts[0].inserted, None);
 }

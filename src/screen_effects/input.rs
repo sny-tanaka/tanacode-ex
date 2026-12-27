@@ -33,25 +33,23 @@ impl TanacodeApp {
             InputPlace::Channel(id) => (ComposerKey::Channel(id.clone()), Some(id)),
             InputPlace::Thread { channel, root } => (ComposerKey::Thread(root), Some(channel)),
         };
-        let stored = channel.is_some();
         self.put_input(&key, channel, (&text, inserted), at);
         if let Some(quote) = quote {
             self.quotes.entry(key.clone()).or_insert(quote);
         }
-        let (items, copies) = match files {
+        let items = match files {
             ReturnedFiles::Stored { names, image_names } => {
                 let (items, copies) = self.open_stored(&names, &image_names);
-                (items, Some(copies))
+                self.keep_copies(&key, copies);
+                items
             }
-            ReturnedFiles::Held(items) => (items, None),
+            ReturnedFiles::Held(items) => items,
         };
         // 返事を待つ間に添付が増えていても、失わないよう、数の上限を超えて戻す。
         put_all(&mut self.pastes, &key, pastes, at);
         put_all(&mut self.attachments, &key, items, at);
-        let saved = !stored || self.try_save_drafts();
-        // 画像の写しは、下書きに保存できてから消す。
-        if let Some(copies) = copies.filter(|_| saved) {
-            copies.remove();
+        if !matches!(key, ComposerKey::Agent(_)) {
+            self.save_drafts();
         }
     }
 }

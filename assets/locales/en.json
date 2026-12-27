@@ -244,6 +244,7 @@
   "drafts_speak": "{n} drafts",
   "drafts_images": "{n} attachments",
   "drafts_pastes": "{n} pastes",
+  "draft_images_failed": "Couldn't save the images in your draft. They are still in the input, but will be lost when you quit the app",
   "drafts_discard": "Discard draft",
   "drafts_empty": "No drafts",
   "drafts_empty_body": "Text you haven't sent is kept as a draft.",

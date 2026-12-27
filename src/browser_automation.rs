@@ -134,23 +134,23 @@ impl<C> FirstLoad<C> {
         }
     }
 
-    /// 設定が済んだ。返した物で読み込みを続ける（ロックの外で呼べるように返す）。
+    /// 設定が済んだ。返した物で読み込みを続ける（ロックの外で呼べるように返す）。時間切れの後でも、これからの
+    /// 読み込みは止めない。
     pub(crate) fn release(&self) -> Option<C> {
-        self.leave(Stage::Released)
+        match std::mem::replace(&mut *self.stage(), Stage::Released) {
+            Stage::Waiting(held) => held,
+            Stage::Released | Stage::Expired => None,
+        }
     }
 
-    /// 設定が済まないまま時間切れになった。返した物で読み込みを取り消す。
+    /// 設定が済まないまま時間切れになった。返した物で読み込みを取り消す。設定が済むまでの読み込みも取り消す。
     pub(crate) fn expire(&self) -> Option<C> {
-        self.leave(Stage::Expired)
-    }
-
-    fn leave(&self, next: Stage<C>) -> Option<C> {
         let mut stage = self.stage();
         let Stage::Waiting(held) = &mut *stage else {
             return None;
         };
         let held = held.take();
-        *stage = next;
+        *stage = Stage::Expired;
         held
     }
 }
@@ -173,8 +173,9 @@ mod tests {
         assert_eq!(load.arrive(1), Load::Wait);
         assert_eq!(load.expire(), Some(1));
         assert_eq!(load.arrive(2), Load::Cancel);
+        // 時間切れの後に設定が済めば、次の読み込みからは開ける
         assert_eq!(load.release(), None);
-        assert_eq!(load.arrive(3), Load::Cancel);
+        assert_eq!(load.arrive(3), Load::Continue);
     }
 
     #[test]

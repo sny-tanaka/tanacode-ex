@@ -498,41 +498,42 @@ type AutomationNote = Arc<dyn Fn(&str, bool) + Send + Sync>;
 
 /// 「自動操作中」にしているタブ。
 struct Automated {
-    owner: String,
     target: String,
     cdp: Cdp,
-    /// 設定を送り終えたか（途中で取り消されたら false のまま残り、次のツールが送り直す）。
+    /// 設定できたと確かめたか。失敗・時間切れ・取り消しでは false のまま残し、次のツールが送り直す（一部だけ効いて
+    /// いることがあるので、操作が終われば元に戻す）。
     ready: bool,
 }
 
-/// 「自動操作中」の設定の返事を待つ上限。CDP は送った順に処理されるので、待ちきれなくても、後から送る操作より先に効く。
+/// 持ち主ごとの「自動操作中」のタブ（session ごと）。
+type OwnerTabs = Arc<Mutex<HashMap<String, Automated>>>;
+
+/// 「自動操作中」の設定の返事を待つ上限。
 const AUTOMATION_WAIT: Duration = Duration::from_secs(2);
 
-/// タブ（とその中のフレーム）の `navigator.webdriver` を変えます。
-async fn set_automation(cdp: &Cdp, session: &str, on: bool) -> Result<(), CdpError> {
+/// タブ（とその中のフレーム）の `navigator.webdriver` を変えます。返事を `wait` まで待ち、来なければ失敗にします。
+async fn set_automation(
+    cdp: &Cdp,
+    session: &str,
+    on: bool,
+    wait: Duration,
+) -> Result<(), CdpError> {
     let (value, frames) = tokio::join!(
         cdp.call_for(
             automation::OVERRIDE,
             automation::override_params(on),
             Some(session),
-            AUTOMATION_WAIT,
+            wait,
         ),
         // 切ると、接続していたフレームから外れ、フレームの設定も元に戻る。
         cdp.call_for(
             automation::AUTO_ATTACH,
             automation::auto_attach_params(on, true, true),
             Some(session),
-            AUTOMATION_WAIT,
+            wait,
         ),
     );
-    for result in [value, frames] {
-        if let Err(error) = result
-            && error != CdpError::Timeout
-        {
-            return Err(error);
-        }
-    }
-    Ok(())
+    value.and(frames).map(drop)
 }
 
 /// 「自動操作中」のタブの中で自動接続したフレーム（入れ子も）を、同じ設定にしてから動かします。
@@ -550,10 +551,11 @@ fn follow_frames(cdp: Cdp, browsers: Browsers) {
                         continue;
                     };
                     let cdp = cdp.clone();
+                    let wait = browsers.automation_wait;
                     tokio::spawn(async move {
                         // 設定に失敗しても、フレームを止めたままにはしない。
                         let _ = tokio::join!(
-                            set_automation(&cdp, &session, true),
+                            set_automation(&cdp, &session, true, wait),
                             cdp.call(automation::RESUME, json!({}), Some(&session)),
                         );
                     });
@@ -1396,9 +1398,13 @@ pub(crate) struct Browsers {
     /// アプリの中だけで開くページ（PDF・mermaid の図）のターゲットかを引く口（CEF の `cef_host::is_page_target`。
     /// テストでは差し替える）。そのターゲットは、エージェントのタブにも人のタブにもしません。
     page_target: PageTargetSource,
-    /// 「自動操作中」にしているタブ（session ごと）。設定を送る間もロックを持ち、オンとオフの順を入れ替えない。
-    /// `state` と両方を使うときは、`state` を先にロックする。
-    automated: Arc<Mutex<HashMap<String, Automated>>>,
+    /// 「自動操作中」にしているタブ（持ち主ごと）。設定を送る間も持ち主の分のロックを持ち、オンとオフの順を
+    /// 入れ替えない（応答しないタブがあっても、ほかの持ち主は待たせない）。`state` と両方を使うときは、`state` を
+    /// 先にロックする。
+    automated: Arc<std::sync::Mutex<HashMap<String, OwnerTabs>>>,
+    /// `AUTOMATION_WAIT` と `ACTIVE_LINGER`（テストでは変える）。
+    automation_wait: Duration,
+    linger: Duration,
     /// 「自動操作中」を決めたことを伝える先（CEF の `cef_host::note_automated`。テストでは差し替える）。
     automation_note: AutomationNote,
     /// ページが開いたタブに付ける、開いた順の番号の次の値。
@@ -1734,7 +1740,7 @@ impl Drop for ActivityGuard {
             runtime.spawn(async move {
                 // 人に操作を頼んでいれば、待たずに戻る。
                 browsers.settle_automation(&owner).await;
-                tokio::time::sleep(ACTIVE_LINGER).await;
+                tokio::time::sleep(browsers.linger).await;
                 browsers.settle_automation(&owner).await;
             });
         }
@@ -1927,6 +1933,8 @@ impl Browsers {
             opened_as: Arc::new(|_, _| None),
             page_target: Arc::new(|_| false),
             automated: Arc::default(),
+            automation_wait: AUTOMATION_WAIT,
+            linger: ACTIVE_LINGER,
             automation_note: Arc::new(|_, _| {}),
             open_seq: Arc::default(),
             destroyed: Arc::default(),
@@ -1966,6 +1974,13 @@ impl Browsers {
             .is_some_and(|entry| entry.running > 0)
     }
 
+    fn automated_of(&self, owner: &str) -> OwnerTabs {
+        lock(&self.automated)
+            .entry(owner.to_owned())
+            .or_default()
+            .clone()
+    }
+
     /// エージェントが操作するタブを「自動操作中」にします。できなければ、操作を始めてはいけません。
     async fn automate(
         &self,
@@ -1974,27 +1989,26 @@ impl Browsers {
         session: &str,
         target: &str,
     ) -> Result<(), String> {
-        let mut automated = self.automated.lock().await;
-        if automated.get(session).is_some_and(|tab| tab.ready) {
+        let tabs = self.automated_of(owner);
+        let mut tabs = tabs.lock().await;
+        if tabs.get(session).is_some_and(|tab| tab.ready) {
             return Ok(());
         }
         // 途中で取り消されても元に戻せるよう、送る前に控える。
-        automated.insert(
+        tabs.insert(
             session.to_owned(),
             Automated {
-                owner: owner.to_owned(),
                 target: target.to_owned(),
                 cdp: cdp.clone(),
                 ready: false,
             },
         );
-        if let Err(error) = set_automation(cdp, session, true).await {
-            automated.remove(session);
-            return Err(format!(
-                "タブを自動操作中の状態にできなかったため、操作しませんでした: {error}"
-            ));
-        }
-        if let Some(tab) = automated.get_mut(session) {
+        set_automation(cdp, session, true, self.automation_wait)
+            .await
+            .map_err(|error| {
+                format!("タブを自動操作中の状態にできなかったため、操作しませんでした: {error}")
+            })?;
+        if let Some(tab) = tabs.get_mut(session) {
             tab.ready = true;
         }
         (self.automation_note)(target, true);
@@ -2027,7 +2041,7 @@ impl Browsers {
         target: &str,
     ) -> Result<(), String> {
         let inherited = self
-            .automated
+            .automated_of(owner)
             .lock()
             .await
             .values()
@@ -2044,39 +2058,41 @@ impl Browsers {
 
     /// 持ち主のエージェントの操作が終わっていれば、タブの「自動操作中」を元に戻します。
     async fn settle_automation(&self, owner: &str) {
-        let mut automated = self.automated.lock().await;
+        let tabs = self.automated_of(owner);
+        let mut tabs = tabs.lock().await;
         if self.automating(owner) {
             return;
         }
-        let sessions: Vec<String> = automated
-            .iter()
-            .filter(|(_, tab)| tab.owner == owner)
-            .map(|(session, _)| session.clone())
-            .collect();
+        let sessions: Vec<String> = tabs.keys().cloned().collect();
         for session in sessions {
-            let Some(tab) = automated.remove(&session) else {
+            let Some(tab) = tabs.remove(&session) else {
                 continue;
             };
             (self.automation_note)(&tab.target, false);
-            // 失敗するのは、タブが閉じたかブラウザが終わったとき。
-            let _ = set_automation(&tab.cdp, &session, false).await;
+            // 返事が遅れても、送った順に効く。失敗するのは、タブが閉じたかブラウザが終わったとき。
+            let _ = set_automation(&tab.cdp, &session, false, self.automation_wait).await;
         }
+    }
+
+    fn all_automated(&self) -> Vec<OwnerTabs> {
+        lock(&self.automated).values().cloned().collect()
     }
 
     /// 「自動操作中」のタブの、フレームへの自動接続をやり直します。
     async fn reattach_frames(&self) {
-        let automated = self.automated.lock().await;
-        for (session, tab) in automated.iter() {
-            let _ = tab
-                .cdp
-                .call_for(
-                    automation::AUTO_ATTACH,
-                    automation::auto_attach_params(false, true, true),
-                    Some(session),
-                    AUTOMATION_WAIT,
-                )
-                .await;
-            let _ = set_automation(&tab.cdp, session, true).await;
+        for tabs in self.all_automated() {
+            for (session, tab) in tabs.lock().await.iter() {
+                let _ = tab
+                    .cdp
+                    .call_for(
+                        automation::AUTO_ATTACH,
+                        automation::auto_attach_params(false, true, true),
+                        Some(session),
+                        self.automation_wait,
+                    )
+                    .await;
+                let _ = set_automation(&tab.cdp, session, true, self.automation_wait).await;
+            }
         }
     }
 
@@ -2098,7 +2114,9 @@ impl Browsers {
                 linger: None,
             });
         }
-        let left = ACTIVE_LINGER.checked_sub(now.saturating_duration_since(entry.ended?))?;
+        let left = self
+            .linger
+            .checked_sub(now.saturating_duration_since(entry.ended?))?;
         (!left.is_zero()).then_some(Operating {
             tool: None,
             linger: Some(left),
@@ -2663,10 +2681,9 @@ impl Browsers {
             state.running.as_ref().map(|running| running.cdp.clone())
         };
         lock(&self.session_owners).retain(|_, (_, tab, _)| tab != target);
-        self.automated
-            .lock()
-            .await
-            .retain(|_, tab| tab.target != target);
+        for tabs in self.all_automated() {
+            tabs.lock().await.retain(|_, tab| tab.target != target);
+        }
         (self.automation_note)(target, false);
         if !popups.is_empty() {
             // 人にも、小窓が消えたわけを出す。
@@ -3143,8 +3160,11 @@ impl Browsers {
         }
         let mut tab = open_tab(&cdp).await?;
         let viewport = self.viewport(agent);
-        if viewport.is_some() {
-            emulate(&cdp, &tab.session, viewport).await?;
+        if viewport.is_some()
+            && let Err(error) = emulate(&cdp, &tab.session, viewport).await
+        {
+            close_target(&cdp, &tab.target).await;
+            return Err(error);
         }
         tab.allowed = allowed;
         self.register_tab(agent, &tab);
@@ -3283,7 +3303,7 @@ impl Browsers {
         lock(&self.adopting).clear();
         lock(&self.notices).clear();
         lock(&self.viewports).clear();
-        self.automated.lock().await.clear();
+        lock(&self.automated).clear();
         state.running = None;
         let (cdp, child) = (self.launcher)()?;
         // 操作で開いた新しいタブ（target=_blank のリンクなど）を知るため。
@@ -3329,13 +3349,17 @@ impl Browsers {
         if !has_tab {
             let tab = open_tab(&cdp).await?;
             let viewport = self.viewport(agent);
+            let mut ready = Ok(());
             if viewport.is_some() {
-                emulate(&cdp, &tab.session, viewport).await?;
+                ready = emulate(&cdp, &tab.session, viewport).await;
             }
             // 人がアドレス欄から開くときもここを通るので、ツールが動いているときだけ。
-            if self.tool_running(agent) {
-                self.automate(agent, &cdp, &tab.session, &tab.target)
-                    .await?;
+            if ready.is_ok() && self.tool_running(agent) {
+                ready = self.automate(agent, &cdp, &tab.session, &tab.target).await;
+            }
+            if let Err(error) = ready {
+                close_target(&cdp, &tab.target).await;
+                return Err(error);
             }
             self.register_tab(agent, &tab);
             let tabs = state.agents.entry(agent.to_owned()).or_default();
@@ -5481,8 +5505,14 @@ impl Browsers {
         lock(&self.agent_owners).insert(agent.to_owned());
         // 前の操作でページが開いた新しいタブを、ここで今のタブにする（ツールの途中では変えない）。
         self.apply_switch(agent).await;
+        // 新しいタブで開くときは、今のタブを操作しない（新しいタブは `navigate` が設定する）。
+        let new_tab = tool == BrowserTool::Navigate && args["new_tab"].as_bool() == Some(true);
         if tool != BrowserTool::AskUserToAct
+            && !new_tab
             && let Err(message) = self.automate_current(agent).await
+            // ダイアログが開いているページは返事をしないことがある。答えるか閉じるかできないと抜け出せないので、
+            // ページが止まっていても使えるツールは動かす。設定は送ってあり、次のツールで確かめ直す。
+            && !tool.works_during_dialog()
         {
             return ToolResult::error(message);
         }
@@ -5594,16 +5624,24 @@ impl Browsers {
                     "browser_close_tab で閉じてから開いてください。",
                 )
                 .await?;
-            if let Some(tabs) = state.agents.get_mut(agent) {
+            let tab = &state.agents[agent].tabs[index];
+            let (target, session) = (tab.target.clone(), tab.session.clone());
+            let cdp = self.cdp(&mut state).await?;
+            drop(state);
+            // 今のタブにする前に設定し、できなければ閉じて、今のタブは変えない。
+            if let Err(error) = self.automate(agent, &cdp, &session, &target).await {
+                self.remove_tab(&cdp, agent, &target).await;
+                return Err(error);
+            }
+            state = self.state.lock().await;
+            if let Some(tabs) = state.agents.get_mut(agent)
+                && let Some(index) = tabs.tabs.iter().position(|tab| tab.target == target)
+            {
                 tabs.current = index;
             }
         }
         self.current(&mut state, agent).await?;
         drop(state);
-        // 新しいタブも、開く前に「自動操作中」にする。人がアドレス欄から開いたときは変えない。
-        if args["new_tab"].as_bool() == Some(true) {
-            self.automate_current(agent).await?;
-        }
         let here = self.here(agent).await?;
         let (cdp, session) = (here.cdp.clone(), here.session.clone());
         let mut events = cdp.events();
@@ -6346,6 +6384,7 @@ pub(crate) mod tests {
     ) {
         let mut reader = BufReader::new(reader);
         let mut urls: HashMap<String, String> = HashMap::new();
+        let mut slow: BTreeSet<String> = BTreeSet::new();
         let mut next = 0;
         // ダイアログが閉じるまで返さない、押した頼みの返事。
         let mut held: Option<Value> = None;
@@ -6425,11 +6464,24 @@ pub(crate) mod tests {
                     }
                 }
             }
-            // `no-automation` を含むページでは、「自動操作中」の設定を失敗で返す。
+            // `slow-automation` を含むページでは、タブごとに最初の 1 回だけ「自動操作中」の設定に返事をしない。
             if request["method"] == automation::OVERRIDE
                 && urls
                     .get(&session)
-                    .is_some_and(|url| url.contains("no-automation"))
+                    .is_some_and(|url| url.contains("slow-automation"))
+                && slow.insert(session.clone())
+            {
+                continue;
+            }
+            // `new-tabs-fail` を含むページがある間は、新しい空のタブの「自動操作中」の設定を失敗で返す。
+            let new_tab_fails = urls.get(&session).is_some_and(|url| url == "about:blank")
+                && urls.values().any(|url| url.contains("new-tabs-fail"));
+            // `no-automation` を含むページでは、「自動操作中」の設定を失敗で返す。
+            if request["method"] == automation::OVERRIDE
+                && (new_tab_fails
+                    || urls
+                        .get(&session)
+                        .is_some_and(|url| url.contains("no-automation")))
             {
                 let reply = json!({ "id": request["id"], "error": { "code": -32000, "message": "Not supported" } });
                 let _ = writer.write_all(reply.to_string().as_bytes());
@@ -10494,6 +10546,113 @@ pub(crate) mod tests {
             let at = |method: &str| again.iter().position(|r| r["method"] == method).unwrap();
             assert_eq!(again[at(automation::OVERRIDE)]["params"]["enabled"], true);
             assert!(at(automation::OVERRIDE) < at("Page.navigate"));
+        });
+    }
+
+    #[test]
+    fn ツールを呼ぶだけで_終わって少したつと自動操作中を戻す() {
+        let rt = runtime();
+        let (mut browsers, log, notes) = automation_setup();
+        browsers.linger = Duration::from_millis(50);
+        rt.block_on(async {
+            let url = json!({ "url": "http://localhost:3000/" });
+            browsers.call("a", "browser_navigate", &url).await;
+            wait_until(async || overrides(&log).last() == Some(&("S1".to_owned(), false))).await;
+            assert_eq!(lock(&notes).last(), Some(&("T1".to_owned(), false)));
+            // 設定に失敗したときも、一部だけ効いた設定が残らないように戻す
+            browsers
+                .open_address("b", "http://localhost:3000/no-automation")
+                .await
+                .unwrap();
+            let failed = browsers.call("b", "browser_get_text", &json!({})).await;
+            assert!(failed.is_error);
+            wait_until(async || overrides(&log).contains(&("S2".to_owned(), false))).await;
+        });
+    }
+
+    #[test]
+    fn 自動操作中の設定に返事が無ければツールを動かさず_次のツールで確かめ直す() {
+        let rt = runtime();
+        let (mut browsers, log, notes) = automation_setup();
+        browsers.automation_wait = Duration::from_millis(200);
+        rt.block_on(async {
+            for owner in ["a", "b"] {
+                browsers
+                    .open_address(owner, "http://localhost:3000/slow-automation")
+                    .await
+                    .unwrap();
+            }
+            let evaluated = sent(&log, "Runtime.evaluate").len();
+            let result = browsers.call("a", "browser_get_text", &json!({})).await;
+            assert!(result.is_error, "{}", result.content);
+            assert_eq!(sent(&log, "Runtime.evaluate").len(), evaluated);
+            assert!(lock(&notes).is_empty());
+            let result = browsers.call("a", "browser_get_text", &json!({})).await;
+            assert!(!result.is_error, "{}", result.content);
+            assert_eq!(*lock(&notes), [("T1".to_owned(), true)]);
+            // ダイアログには返事が無くても答えられ、次のツールで確かめ直す
+            browsers.set_dialog_for_test("b", "alert", "http://localhost:3000/");
+            let accept = json!({ "accept": true });
+            let result = browsers.call("b", "browser_handle_dialog", &accept).await;
+            assert!(!result.is_error, "{}", result.content);
+            assert!(!lock(&notes).iter().any(|(target, _)| target == "T2"));
+            wait_until(async || browsers.dialog("b").await.is_none()).await;
+            let result = browsers.call("b", "browser_get_text", &json!({})).await;
+            assert!(!result.is_error, "{}", result.content);
+            assert!(lock(&notes).contains(&("T2".to_owned(), true)));
+        });
+    }
+
+    #[test]
+    fn 新しいタブを自動操作中にできなければ閉じて_今のタブを変えない() {
+        let rt = runtime();
+        let (browsers, log, _) = automation_setup();
+        rt.block_on(async {
+            browsers
+                .open_address("a", "http://localhost:3000/new-tabs-fail")
+                .await
+                .unwrap();
+            let url = json!({ "url": "http://localhost:3000/", "new_tab": true });
+            let result = browsers.call("a", "browser_navigate", &url).await;
+            assert!(result.is_error);
+            assert_eq!(browsers.tab_count("a"), Some((1, 0)));
+            // 最初のタブを作るときも、残さずに閉じる
+            let result = browsers.call("b", "browser_get_text", &json!({})).await;
+            assert!(result.is_error);
+            assert_eq!(browsers.tab_count("b"), Some((0, 0)));
+            let closed = sent(&log, "Target.closeTarget");
+            assert_eq!(
+                closed,
+                [json!({ "targetId": "T2" }), json!({ "targetId": "T3" })]
+            );
+        });
+    }
+
+    #[test]
+    fn 応答しないタブがあっても_ほかのエージェントを待たせない() {
+        let rt = runtime();
+        let (mut browsers, log, _) = automation_setup();
+        browsers.automation_wait = Duration::from_secs(60);
+        rt.block_on(async {
+            browsers
+                .open_address("a", "http://localhost:3000/slow-automation")
+                .await
+                .unwrap();
+            let waiting = {
+                let browsers = browsers.clone();
+                tokio::spawn(
+                    async move { browsers.call("a", "browser_get_text", &json!({})).await },
+                )
+            };
+            wait_until(async || !overrides(&log).is_empty()).await;
+            let url = json!({ "url": "http://localhost:3000/" });
+            let other = browsers.call("b", "browser_navigate", &url);
+            let other = tokio::time::timeout(Duration::from_secs(10), other)
+                .await
+                .expect("ほかのエージェントが待たされた");
+            assert!(!other.is_error, "{}", other.content);
+            assert!(!waiting.is_finished());
+            waiting.abort();
         });
     }
 }

@@ -608,7 +608,6 @@ fn wait_for(app: &mut TanacodeApp, message: &Value, ready: impl Fn(&Value) -> bo
     let mut now = 1000.0;
     crate::test_wait::until("スマホへの返事", || {
         now += 0.01;
-        app.poll_translations();
         app.handle_events(now);
         last = ask(app, message.clone());
         ready(&last)
@@ -636,7 +635,7 @@ fn 公開する内容は_共有の状態が変わった後も見本と同じ() {
     let runner = std::sync::Arc::new(|texts: &[String]| crate::translate::Outcome::Done {
         texts: texts.iter().map(|_| "訳した文".to_owned()).collect(),
     });
-    app.translations =
+    app.core.translations =
         std::cell::RefCell::new(crate::translate::Translations::with_runner(Some(runner)));
     app.core.agents[1].items.push(ChatItem::Assistant {
         label: String::new(),

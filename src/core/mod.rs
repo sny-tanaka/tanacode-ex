@@ -33,6 +33,7 @@ mod steering;
 mod step;
 mod texts;
 mod timers;
+mod translations;
 mod viewing;
 mod window;
 mod worktrees;
@@ -176,8 +177,6 @@ pub(crate) enum Effect {
     },
     /// 投稿を削除したので、その投稿の編集をやめ、入力欄の引用から引用した所を落とす。
     PostDeleted(String),
-    /// 原文が無くなったので、覚えている訳を忘れる。
-    TranslationForgotten(String),
     /// 予約が変わったので、予約から作った文を捨てる。
     ScheduleChanged(ScheduleChange),
     /// エージェントが接続（ID）を追加したので、設定の画面で開く。
@@ -437,6 +436,8 @@ pub(crate) struct Core {
     pub background: crate::background::Background,
     /// エージェントごとのウォークスルー。
     pub walkthroughs: crate::walkthrough::Walkthroughs,
+    /// 会話と投稿の訳文。描きながら頼むので、読むだけの所からも変えられるようにする。
+    pub translations: std::cell::RefCell<crate::translate::Translations>,
     /// 読めなかったプラグインと、CLI への依頼。
     pub plugins: plugins::Plugins,
     /// 既存の会話の取り込み。
@@ -617,6 +618,8 @@ impl Core {
             background,
             walkthroughs: Default::default(),
             plugins: Default::default(),
+            // 使うかは画面の言葉で決まる（`load_translations`）。
+            translations: std::cell::RefCell::new(crate::translate::Translations::new(false)),
             imports: Default::default(),
             review_comments: HashMap::new(),
             lsp: crate::lsp::LspManager::shared(),

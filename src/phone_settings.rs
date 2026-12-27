@@ -102,7 +102,7 @@ impl TanacodeApp {
             ),
         ] }),
         );
-        let translates = self.translations.borrow().available();
+        let translates = self.core.translations.borrow().available();
         sections.push(
             json!({ "id": "translate", "title": t("translate_section"), "rows": [
             switch(
@@ -340,9 +340,9 @@ impl TanacodeApp {
             }
             "usage_resume" => self.set_usage_resume(on?),
             "auto_translate" => {
-                let on = on.filter(|_| self.translations.borrow().available())?;
+                let on = on.filter(|_| self.core.translations.borrow().available())?;
                 self.core.settings.auto_translate = on;
-                self.translations.get_mut().set_auto(on);
+                self.core.translations.get_mut().set_auto(on);
                 self.save_settings();
             }
             "auto_compact" => {

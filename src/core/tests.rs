@@ -728,6 +728,11 @@ fn 投稿を消したら_ツールに返事をして_画面の後始末を頼む
     let me = Member::Agent(core.agents[0].key.clone());
     let (id, _) = core.publish_with_images(0, me, new_post("古い報告", None), &Shown::default());
     core.take_effects();
+    // 開いている訳も忘れる。
+    let translations = core.translations.get_mut();
+    translations.preload([("古い報告".to_owned(), "訳".to_owned())]);
+    translations.toggle("古い報告");
+    assert!(translations.state("古い報告").is_some());
     let (answer, mut reply) = tokio::sync::oneshot::channel();
     let request = crate::runtime::ChangeRequest {
         channel: "general".to_owned(),
@@ -738,13 +743,8 @@ fn 投稿を消したら_ツールに返事をして_画面の後始末を頼む
     let event = crate::runtime::UiEvent::Change(request);
     core.agents[0].tx.send(event).unwrap();
     core.apply_agent_events(0, &mut Shown::default(), false);
-    assert_eq!(
-        core.take_effects(),
-        [
-            Effect::PostDeleted(id),
-            Effect::TranslationForgotten("古い報告".to_owned()),
-        ]
-    );
+    assert_eq!(core.take_effects(), [Effect::PostDeleted(id)]);
+    assert!(core.translations.borrow().state("古い報告").is_none());
     assert!(!reply.try_recv().unwrap().is_error);
 }
 

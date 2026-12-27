@@ -1403,9 +1403,6 @@ pub(crate) struct TanacodeApp {
     /// 描いている間だけ、`active` の代わりに入力や送信の対象にするセッション。
     focus: Option<usize>,
     explorer: Explorer,
-    /// 会話の応答とチャンネルの投稿の日本語訳（macOS の翻訳）。投稿の一覧は `&self` で描くので、
-    /// その間にも訳し始められるよう `RefCell` に入れます。
-    translations: std::cell::RefCell<crate::translate::Translations>,
     /// 投稿の中のファイルのパスが、実在するかの覚え（`translations` と同じく、描く間に頼めるよう `RefCell` に入れる）。
     post_files: std::cell::RefCell<crate::post_files::Store>,
     editor: Editor,
@@ -1929,7 +1926,6 @@ impl TanacodeApp {
             browser_pick_at: None,
             focus: None,
             explorer: Explorer::default(),
-            translations: std::cell::RefCell::new(crate::translate::Translations::new(is_ja)),
             post_files: Default::default(),
             editor: Editor::default(),
             logo: HashMap::new(),
@@ -1989,7 +1985,7 @@ impl TanacodeApp {
         app.remote_form.url = app.core.settings.remote_url.clone();
         app.remote_form.port = app.core.settings.remote_port.to_string();
         app.apply_remote();
-        app.load_translations();
+        app.core.load_translations(is_ja);
         if !app.core.channels.is_empty() {
             // 最後に動きのあったチャンネルを開く。
             let latest = (0..app.core.channels.len())
@@ -2753,7 +2749,6 @@ impl TanacodeApp {
                     target,
                 } => self.show_os_notice(subtitle, body, target),
                 Effect::PostDeleted(post) => self.forget_deleted_post(&post),
-                Effect::TranslationForgotten(text) => self.translations.get_mut().forget(&text),
                 Effect::ScheduleChanged(ScheduleChange::None) => {}
                 Effect::ScheduleChanged(ScheduleChange::All) => self.schedule_texts.clear(),
                 Effect::ScheduleChanged(ScheduleChange::Ids(ids)) => {
@@ -9085,7 +9080,7 @@ impl TanacodeApp {
                     self.sent_file_textures.borrow_mut().clear();
                     self.sent_file_agent = Some(index);
                 }
-                let translations = &self.translations;
+                let translations = &self.core.translations;
                 let sent_textures = &self.sent_file_textures;
                 let row_heights = &self.row_heights;
                 let (dir, seen) = (self.core.post_images_dir.as_deref(), &self.attached_shown);
@@ -9812,7 +9807,7 @@ impl TanacodeApp {
                                         let name = self.core.thread_names.get(&post.id);
                                         (fold, counts.thread_unread(&post.id), name)
                                     }),
-                                    &self.translations,
+                                    &self.core.translations,
                                     editing,
                                 );
                                 // 送る先（受信箱から押した投稿・「ここから未読」の線）と、直している最中の行
@@ -9848,8 +9843,12 @@ impl TanacodeApp {
                                         thread: Some(thread),
                                     };
                                     let top = ui.cursor().min.y;
-                                    let chosen =
-                                        conversation::post_row(ui, &view, &row, &self.translations);
+                                    let chosen = conversation::post_row(
+                                        ui,
+                                        &view,
+                                        &row,
+                                        &self.core.translations,
+                                    );
                                     (line_rect, posted_rect(ui, top), chosen)
                                 });
                                 if let Some((line_rect, rect, chosen)) = drawn {
@@ -10206,9 +10205,12 @@ impl TanacodeApp {
                                         thread: None,
                                     };
                                     let top = ui.cursor().min.y;
-                                    if let Some(chosen) =
-                                        conversation::post_row(ui, &view, &row, &self.translations)
-                                    {
+                                    if let Some(chosen) = conversation::post_row(
+                                        ui,
+                                        &view,
+                                        &row,
+                                        &self.core.translations,
+                                    ) {
                                         action = Some(chosen);
                                     }
                                     if self.scroll_to_root {
@@ -10255,7 +10257,7 @@ impl TanacodeApp {
                                         &self.work_ends(post),
                                         (new_day, line, continued),
                                         None,
-                                        &self.translations,
+                                        &self.core.translations,
                                         editing,
                                     );
                                     let force = target || (line && scroll_line) || editing;
@@ -10284,7 +10286,7 @@ impl TanacodeApp {
                                             ui,
                                             &view,
                                             &row,
-                                            &self.translations,
+                                            &self.core.translations,
                                         );
                                         (line_rect, posted_rect(ui, top), chosen)
                                     });
@@ -20057,38 +20059,9 @@ impl TanacodeApp {
         self.row_heights.clear();
         // 前の言葉で組んだ予約の行の文も捨てる。
         self.schedule_texts.clear();
-        // 訳すのは画面が日本語のときだけ（訳す先は日本語）。
-        let is_ja = settings::resolve_japanese(&self.core.settings.language, &os_locales());
-        self.translations.get_mut().set_enabled(is_ja);
         let texts = self.menu_texts();
         if let Some(menu) = self.app_menu.as_mut() {
             menu.set_texts(&texts);
-        }
-    }
-
-    /// 前に訳して残した文と、自動で訳すかの設定を読み込みます（起動したとき）。
-    fn load_translations(&mut self) {
-        let saved = self
-            .core
-            .db
-            .as_ref()
-            .and_then(|db| db.translations().ok())
-            .unwrap_or_default();
-        let translations = self.translations.get_mut();
-        translations.preload(saved);
-        translations.set_auto(self.core.settings.auto_translate);
-    }
-
-    /// 届いた訳を受け取り、新しく訳したものをデータベースに残します（描く前に毎回）。
-    fn poll_translations(&mut self) {
-        let translations = self.translations.get_mut();
-        translations.poll();
-        let fresh = translations.take_fresh();
-        if !fresh.is_empty()
-            && let Some(db) = self.core.db.as_mut()
-            && let Err(error) = db.save_translations(&fresh)
-        {
-            self.notify_failure("save_failed", error);
         }
     }
 
@@ -20097,7 +20070,7 @@ impl TanacodeApp {
     fn translate_section(&mut self, ui: &mut Ui) {
         ui.add_space(tokens::SP_8);
         section_title(ui, self.core.l.t("translate_section"));
-        let available = self.translations.get_mut().available();
+        let available = self.core.translations.get_mut().available();
         let mut on = self.core.settings.auto_translate;
         let detail = if available {
             self.core.l.t("auto_translate_detail")
@@ -20109,7 +20082,7 @@ impl TanacodeApp {
         });
         if on != self.core.settings.auto_translate {
             self.core.settings.auto_translate = on;
-            self.translations.get_mut().set_auto(on);
+            self.core.translations.get_mut().set_auto(on);
             self.save_settings();
         }
     }
@@ -20477,7 +20450,7 @@ impl TanacodeApp {
                 (&agent.key, &agent.name, &agent.channel, connection)
             })
             .collect();
-        let translations = self.translations.borrow();
+        let translations = self.core.translations.borrow();
         let epoch = virtual_rows::key((
             (
                 // 画面の言語（この画面の文言で見分ける。言語の覚えはアプリ全体で 1 つなので使わない）。
@@ -20572,7 +20545,7 @@ impl TanacodeApp {
         self.escape = composer::EscapeOwner::of(ui.ctx(), self.last_focused, composing);
         self.draw_click_shield(ui.ctx());
         // 訳は、描いた回数で見えなくなった物を取り消すので、描くときだけ進める。
-        self.poll_translations();
+        self.core.translations.get_mut().next_frame();
         self.forget_row_heights(ui);
         self.sync_tabs();
         if self.core.channels.is_empty() {
@@ -22304,7 +22277,6 @@ impl Agent {
                                                 &mut translations.borrow_mut(),
                                                 text,
                                                 click,
-                                                ui.ctx(),
                                             );
                                         }
                                         // 書いている途中の応答は、届くたびに本文が変わるので、解析結果を覚えない。
@@ -27178,14 +27150,14 @@ mod tests {
         // 5 番目は英語の本文。自動で訳し、前に訳した文（長い）を読み込んである
         let english = "《5》 I fixed the typo in the second paragraph.".to_owned();
         app.core.channels[0].posts[5].text = english.clone();
-        app.translations =
+        app.core.translations =
             std::cell::RefCell::new(crate::translate::Translations::with_runner(Some(
                 std::sync::Arc::new(|texts: &[String]| crate::translate::Outcome::Done {
                     texts: texts.iter().map(|_| "訳".to_owned()).collect(),
                 }),
             )));
         {
-            let mut translations = app.translations.borrow_mut();
+            let mut translations = app.core.translations.borrow_mut();
             translations.set_auto(true);
             translations.preload([(
                 english.clone(),
@@ -27197,7 +27169,7 @@ mod tests {
         harness.run_steps(6);
         // 見えない所で、訳から原文に戻す（その行の高さだけが変わる）
         assert_heights_follow(&mut harness, 5, |app| {
-            app.translations.borrow_mut().toggle_original(&english);
+            app.core.translations.borrow_mut().toggle_original(&english);
         });
     }
 
@@ -34354,7 +34326,7 @@ mod tests {
     fn 日本語でない応答には訳のボタンを出し_押すと下に訳文を出す() {
         let dir = workspace();
         let mut app = empty_app(false, dir.path());
-        app.translations =
+        app.core.translations =
             std::cell::RefCell::new(crate::translate::Translations::with_runner(Some(
                 std::sync::Arc::new(|texts: &[String]| crate::translate::Outcome::Done {
                     texts: texts
@@ -34385,6 +34357,7 @@ mod tests {
         assert_eq!(button(&harness), 1);
         harness.get_by_role_and_label(Role::Button, tip).click();
         for _ in crate::test_wait::tries() {
+            harness.state_mut().on_core(Core::receive_translations);
             harness.run_steps(1);
             if harness.query_by_label("誤字を直しました").is_some() {
                 break;
@@ -34402,7 +34375,7 @@ mod tests {
     fn チャンネルの投稿も訳せ_自動で訳すと本文の代わりに訳を出して原文に戻せる() {
         let dir = workspace();
         let mut app = ollama_app(dir.path());
-        app.translations =
+        app.core.translations =
             std::cell::RefCell::new(crate::translate::Translations::with_runner(Some(
                 std::sync::Arc::new(|texts: &[String]| crate::translate::Outcome::Done {
                     texts: texts
@@ -34436,8 +34409,14 @@ mod tests {
         );
         // 自動で訳すと、本文の代わりに訳を出し、「原文を見る」で戻せる。
         harness.state_mut().core.settings.auto_translate = true;
-        harness.state_mut().translations.get_mut().set_auto(true);
+        harness
+            .state_mut()
+            .core
+            .translations
+            .get_mut()
+            .set_auto(true);
         for _ in crate::test_wait::tries() {
+            harness.state_mut().on_core(Core::receive_translations);
             harness.run_steps(1);
             if harness.query_by_label("投稿を訳しました").is_some() {
                 break;
@@ -49335,19 +49314,14 @@ mod tests {
                 }),
             ));
             translations.set_auto(auto);
-            app.translations = std::cell::RefCell::new(translations);
+            app.core.translations = std::cell::RefCell::new(translations);
             app.core.channels[0].post(Member::User, body.to_owned(), None, vec![]);
             app.select_channel(0);
             let mut harness = frame_harness(app);
             harness.input_mut().time = Some(10.0);
             harness.run_steps(3);
             if !auto {
-                let ctx = harness.ctx.clone();
-                harness
-                    .state_mut()
-                    .translations
-                    .get_mut()
-                    .toggle(body, &ctx);
+                harness.state_mut().core.translations.get_mut().toggle(body);
             }
             for _ in crate::test_wait::tries() {
                 harness.run_steps(2);
@@ -53920,7 +53894,7 @@ mod tests {
         let second = "The second English post, written by an agent.";
         let third = "The third English post, which I will delete.";
         {
-            let translations = app.translations.get_mut();
+            let translations = app.core.translations.get_mut();
             translations.set_auto(true);
             translations.preload(
                 [first, second, third].map(|text| (text.to_owned(), format!("訳:{text}"))),
@@ -53928,8 +53902,8 @@ mod tests {
         }
         // 覚えた訳を出しているか。
         let shown = |app: &mut TanacodeApp, text: &str| {
-            let translations = app.translations.get_mut();
-            translations.request(text, &egui::Context::default());
+            let translations = app.core.translations.get_mut();
+            translations.request(text);
             matches!(
                 translations.shown(text),
                 crate::translate::Shown::Translated(_)
@@ -55706,7 +55680,7 @@ mod tests {
         let key = app.core.agents[0].key.clone();
         let ask = json!({ "kind": "talk_translate", "agent": key, "row": "r", "retry": false });
         assert_eq!(phone_screen(&mut app, ask.clone())["state"], "gone");
-        app.translations =
+        app.core.translations =
             std::cell::RefCell::new(crate::translate::Translations::with_runner(Some(
                 std::sync::Arc::new(|texts: &[String]| crate::translate::Outcome::Done {
                     texts: texts.iter().map(|_| "訳した文".to_owned()).collect(),
@@ -55724,7 +55698,7 @@ mod tests {
         let ask = json!({ "kind": "talk_translate", "agent": key, "row": row, "retry": false });
         assert_eq!(phone_screen(&mut app, ask.clone())["state"], "loading");
         for _ in crate::test_wait::tries() {
-            app.poll_translations();
+            app.on_core(Core::receive_translations);
             let value = phone_screen(&mut app, ask.clone());
             if value["state"] == "ready" {
                 assert_eq!(value["text"], "訳した文");
@@ -55733,6 +55707,66 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         panic!("訳が届かない");
+    }
+
+    #[test]
+    fn ウィンドウが隠れていても_スマホから頼んだ翻訳が届いて保存される() {
+        use serde_json::json;
+        let dir = workspace();
+        let data = tempfile::tempdir().unwrap();
+        let mut app = open_store(dir.path(), data.path());
+        app.core.translations =
+            std::cell::RefCell::new(crate::translate::Translations::with_runner(Some(
+                std::sync::Arc::new(|texts: &[String]| crate::translate::Outcome::Done {
+                    texts: texts.iter().map(|_| "訳した文".to_owned()).collect(),
+                }),
+            )));
+        let text = "Fixed the tax rate.";
+        app.core.agents[0].items.push(ChatItem::Assistant {
+            label: String::new(),
+            text: text.to_owned(),
+        });
+        let key = app.core.agents[0].key.clone();
+        phone_opens(&app, &key);
+        hidden_logic(&mut app, false);
+        let row = remote_conversation_json(&app, &key)["items"][0]["row"].clone();
+        let ask = json!({ "kind": "talk_translate", "agent": key, "row": row, "retry": false });
+        assert_eq!(phone_screen(&mut app, ask.clone())["state"], "loading");
+        crate::test_wait::until("隠れている間の翻訳", || {
+            hidden_logic(&mut app, false);
+            phone_screen(&mut app, ask.clone())["state"] == "ready"
+        });
+        let saved = app.core.db.as_ref().unwrap().translations().unwrap();
+        assert_eq!(saved, [(text.to_owned(), "訳した文".to_owned())]);
+    }
+
+    #[test]
+    fn 自動の翻訳は_ウィンドウが隠れている間は取り消さず_描いて画面に出なければ取り消す() {
+        let dir = workspace();
+        let mut app = empty_app(false, dir.path());
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        let mut translations = crate::translate::Translations::with_runner(Some(
+            std::sync::Arc::new(move |texts: &[String]| {
+                let _ = held.lock().unwrap().recv();
+                crate::translate::Outcome::Done {
+                    texts: texts.to_vec(),
+                }
+            }),
+        ));
+        let text = "This post is written in English.";
+        translations.set_auto(true);
+        translations.request(text);
+        app.core.translations = std::cell::RefCell::new(translations);
+        for _ in 0..10 {
+            hidden_logic(&mut app, false);
+        }
+        assert!(app.core.translations.borrow().state(text).is_some());
+        let mut harness = harness(app);
+        harness.run_steps(5);
+        let state = harness.state().core.translations.borrow();
+        assert!(state.state(text).is_none());
+        drop(release);
     }
 
     #[test]

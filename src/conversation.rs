@@ -3689,12 +3689,11 @@ pub(super) fn apply_translate_click(
     translations: &mut crate::translate::Translations,
     text: &str,
     click: TranslateClick,
-    ctx: &egui::Context,
 ) {
     match click {
-        TranslateClick::Toggle => translations.toggle(text, ctx),
+        TranslateClick::Toggle => translations.toggle(text),
         TranslateClick::Original => translations.toggle_original(text),
-        TranslateClick::Retry => translations.retry(text, ctx),
+        TranslateClick::Retry => translations.retry(text),
     }
 }
 
@@ -3848,7 +3847,7 @@ pub(super) fn translatable_body(
     let mut translations = translations.borrow_mut();
     if translations.auto() {
         if visible {
-            translations.request(body, ui.ctx());
+            translations.request(body);
         }
     } else if let Some(state) = translations.state(body) {
         ui.add_space(tokens::SP_8 - tokens::SP_4);
@@ -4769,7 +4768,7 @@ fn post_translate_row(
         .inner
     };
     if let Some(click) = click {
-        apply_translate_click(&mut translations.borrow_mut(), body, click, ui.ctx());
+        apply_translate_click(&mut translations.borrow_mut(), body, click);
     }
 }
 

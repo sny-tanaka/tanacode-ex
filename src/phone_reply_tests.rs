@@ -1280,16 +1280,18 @@ fn 設定と接続の操作に失敗しても_鍵と接続先と設定フォル�
         assert!(!reply.contains(SECRET), "{reply}");
     }
     // インストールの失敗は会話に残る。Mac の会話には理由を残し、スマホには送らない。
-    let key = app.core.agents[1].key.clone();
-    let target = app.core.plugin_target(1).unwrap();
+    let key = sample.app.core.agents[1].key.clone();
+    let target = sample.app.core.plugin_target(1).unwrap();
     let action = Action {
         plugin: "sample@example".to_owned(),
         accept: None,
     };
     let failure = Err(CliError::Failed(Failure::NoResult(Some(path.clone()))));
-    app.on_core(|core| core.finish_plugin_action(target, action, failure, false));
+    sample
+        .app
+        .on_core(|core| core.finish_plugin_action(target, action, failure, false));
     assert!(matches!(
-        app.core.agents[1].items.last(),
+        sample.app.core.agents[1].items.last(),
         Some(ChatItem::Notice { text, kind: NoticeKind::LocalDetail }) if text.contains(&path)
     ));
     sample.open(std::slice::from_ref(&key));
@@ -1297,4 +1299,42 @@ fn 設定と接続の操作に失敗しても_鍵と接続先と設定フォル�
     let shown = sample.published().conversations[&key].full();
     assert!(shown.contains("sample@example"), "{shown}");
     assert!(!shown.contains(&path), "{shown}");
+
+    // 読み込めない言語サーバーの設定を置いて再読み込みする。Mac の会話にはパスが残る。
+    let plugins = hidden.join("plugins");
+    let broken = plugins.join("broken");
+    std::fs::create_dir_all(&broken).unwrap();
+    // 起動するコマンドの無い言語サーバー。
+    std::fs::write(broken.join(".lsp.json"), r#"{ "x": {} }"#).unwrap();
+    let installed = json!({ "plugins": { "broken@example":
+        [{ "scope": "user", "installPath": broken }] } });
+    std::fs::write(
+        plugins.join("installed_plugins.json"),
+        installed.to_string(),
+    )
+    .unwrap();
+    let workspace = sample.app.core.agents[1].workspace.clone().unwrap();
+    std::fs::create_dir_all(workspace.join(".claude")).unwrap();
+    let enabled = json!({ "enabledPlugins": { "broken@example": true } });
+    std::fs::write(workspace.join(".claude/settings.json"), enabled.to_string()).unwrap();
+    crate::skills::TEST_PLUGINS.set(Some(plugins.clone()));
+    sample.app.on_core(|core| core.reload_plugins(1));
+    crate::skills::TEST_PLUGINS.set(None);
+    let skipped = broken.join(".lsp.json").display().to_string();
+    assert!(matches!(
+        sample.app.core.agents[1].items.last(),
+        Some(ChatItem::Notice { text, kind: NoticeKind::ReloadSkipped }) if text.contains(&skipped)
+    ));
+    // 会話の表示と書き出しの、どちらにもパスを出さない。
+    sample.app.handle_events(now + 2.0);
+    let shown = sample.published().conversations[&key].full();
+    let export = json!({ "kind": "talk_export", "agent": key, "tool_output": true,
+        "diffs": true, "tilde": false });
+    let html = deliver(&mut sample.app, &export).to_string();
+    let heading = sample.app.core.l.t("plugins_reload_skipped");
+    for text in [shown, html] {
+        assert!(text.contains("sample@example"), "{text}");
+        assert!(text.contains(&heading), "{text}");
+        assert!(!text.contains(&path) && !text.contains(SECRET), "{text}");
+    }
 }

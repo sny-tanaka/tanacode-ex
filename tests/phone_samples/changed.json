@@ -152,7 +152,7 @@
           {
             "danger": true,
             "kind": "notice",
-            "text": "sample-lsp@example をインストールできませんでした。\nくわしい内容は Mac で確認できます。"
+            "text": "sample-lsp@example をインストールできませんでした。\n詳しい内容は Mac で確認できます。"
           }
         ],
         "key": "agent-1",

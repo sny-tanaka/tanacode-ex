@@ -34,10 +34,12 @@ use super::{
 };
 use crate::{
     channel::Member,
+    l10n::L10n,
     remote_app as ra,
     store::{self, NoticeKind},
 };
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
     time::Duration,
@@ -67,6 +69,17 @@ pub(crate) struct Phone {
     pictures: HashSet<String>,
     /// 自分のアイコン（ID と data URL）。アイコンが変わるまで使い回す。
     pub user_icon: std::cell::RefCell<Option<(String, Arc<str>)>>,
+}
+
+/// 知らせの、スマホに送る文。Mac の中の情報が入りうる行は、Mac で確認できるという 1 行に替える。
+fn notice_for_phone<'a>(l: &L10n, text: &'a str, kind: NoticeKind) -> Cow<'a, str> {
+    let Some(shown) = kind.phone_lines() else {
+        return Cow::Borrowed(text);
+    };
+    let mut lines: Vec<&str> = text.lines().take(shown).collect();
+    let more = l.t("remote_app_details_on_mac");
+    lines.push(&more);
+    Cow::Owned(lines.join("\n"))
 }
 
 impl Default for Phone {
@@ -467,15 +480,9 @@ impl Core {
             ChatItem::Assistant { label, text } => {
                 marked(at, item, ra::assistant_item(label, text))
             }
-            ChatItem::Notice {
-                text,
-                kind: NoticeKind::LocalDetail,
-            } => {
-                let first = text.lines().next().unwrap_or_default();
-                let text = format!("{first}\n{}", l.t("remote_app_details_on_mac"));
-                ra::notice_item(&text, true)
+            ChatItem::Notice { text, kind } => {
+                ra::notice_item(&notice_for_phone(l, text, *kind), kind.is_error())
             }
-            ChatItem::Notice { text, kind } => ra::notice_item(text, kind.is_error()),
             ChatItem::Mention { header, text, .. } => ra::mention_item(header, text),
             ChatItem::Tools(rows) => {
                 let rows: Vec<ra::ToolLine> = rows

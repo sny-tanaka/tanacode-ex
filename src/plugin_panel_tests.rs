@@ -312,7 +312,7 @@ fn 答えの文は_tanacode_ex_の物で_cli_の文はわけとして添える()
     let l = &app.core.l;
     let outcome =
         |value: serde_json::Value| Ok(plugin_cli::parse_outcome(&value.to_string()).unwrap());
-    let (ok, text) = outcome_text(
+    let (ok, text, _) = outcome_text(
         l,
         &install("x@m"),
         &outcome(json!({"outcome": "failed", "message": "marketplace not found"})),
@@ -325,7 +325,7 @@ fn 答えの文は_tanacode_ex_の物で_cli_の文はわけとして添える()
                 .replace("{reason}", "marketplace not found")
         )
     );
-    let (ok, text) = outcome_text(
+    let (ok, text, _) = outcome_text(
         l,
         &install("x@m"),
         &outcome(json!({"outcome": "failed", "message": "already",
@@ -333,7 +333,7 @@ fn 答えの文は_tanacode_ex_の物で_cli_の文はわけとして添える()
     );
     assert!(ok);
     assert_eq!(text, l.t("plugin_done_install").replace("{plugin}", "x@m"));
-    let (ok, text) = outcome_text(
+    let (ok, text, _) = outcome_text(
         l,
         &install("x@m"),
         &Err(CliError::Failed(Failure::TimedOut(600))),

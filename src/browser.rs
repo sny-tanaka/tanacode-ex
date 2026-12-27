@@ -5634,10 +5634,16 @@ impl Browsers {
                 return Err(error);
             }
             state = self.state.lock().await;
-            if let Some(tabs) = state.agents.get_mut(agent)
-                && let Some(index) = tabs.tabs.iter().position(|tab| tab.target == target)
-            {
+            // 設定を待つ間に閉じられていたら、元のタブで開かないように止める。
+            let opened = state.agents.get_mut(agent).and_then(|tabs| {
+                let index = tabs.tabs.iter().position(|tab| tab.target == target)?;
                 tabs.current = index;
+                Some(())
+            });
+            if opened.is_none() {
+                return Err(format!(
+                    "新しいタブが閉じられたため、{url} を開きませんでした。"
+                ));
             }
         }
         self.current(&mut state, agent).await?;
@@ -10653,6 +10659,31 @@ pub(crate) mod tests {
             assert!(!other.is_error, "{}", other.content);
             assert!(!waiting.is_finished());
             waiting.abort();
+        });
+    }
+
+    #[test]
+    fn 新しいタブが設定の間に閉じられたら_元のタブでは開かない() {
+        let rt = runtime();
+        let (browsers, log, _) = automation_setup();
+        // 設定が済んだ直後、今のタブにする前に閉じられたことにする
+        let state = browsers.state.clone();
+        let browsers = browsers.with_automation_note(Arc::new(move |target, on| {
+            if on && target == "T2" {
+                let mut state = state.try_lock().expect("タブの一覧");
+                let tabs = state.agents.get_mut("a").unwrap();
+                tabs.tabs.retain(|tab| tab.target != target);
+            }
+        }));
+        rt.block_on(async {
+            let url = json!({ "url": "http://localhost:3000/" });
+            browsers.call("a", "browser_navigate", &url).await;
+            let opened = sent(&log, "Page.navigate").len();
+            let new_tab = json!({ "url": "http://localhost:3000/new", "new_tab": true });
+            let result = browsers.call("a", "browser_navigate", &new_tab).await;
+            assert!(result.is_error, "{}", result.content);
+            assert_eq!(sent(&log, "Page.navigate").len(), opened);
+            assert_eq!(browsers.tab_count("a"), Some((1, 0)));
         });
     }
 }

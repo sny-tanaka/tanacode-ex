@@ -245,6 +245,8 @@ impl Core {
                 "busy": agent.busy,
                 "waiting": agent.pending_permission.is_some() || agent.waits_for_answer(),
                 "unread": agent.unread,
+                // Mac の一覧と同じ数え方。作業中や対応待ちとどれを出すかは、画面の側で決める。
+                "background": self.background.running_count(&agent.key) > 0,
             })
         };
         let live: Vec<&Agent> = self.agents.iter().filter(|agent| !agent.archived).collect();

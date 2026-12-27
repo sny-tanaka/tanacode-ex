@@ -83,6 +83,7 @@ const Page = (() => {
     appendChild(node) { return this.insertBefore(node, null); }
     append(...nodes) { for (const node of nodes) this.insertBefore(node instanceof Node ? node : new Text(String(node)), null); }
     prepend(...nodes) { const first = this.firstChild; for (const node of nodes) this.insertBefore(node instanceof Node ? node : new Text(String(node)), first); }
+    replaceWith(node) { if (!this.parentNode) return; this.parentNode.insertBefore(node, this); this.remove(); }
     replaceChildren(...nodes) { for (const node of [...this.childNodes]) node.remove(); this.append(...nodes); }
     get textContent() { return this.childNodes.map((node) => node.textContent).join(''); }
     set textContent(text) { this.replaceChildren(...(text === '' ? [] : [String(text)])); }

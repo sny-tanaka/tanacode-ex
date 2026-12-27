@@ -7688,7 +7688,7 @@ pub(crate) mod tests {
                     )
                     .await;
             }
-            assert_eq!(browsers.tab_count("a").map(|(n, _)| n), Some(MAX_TABS));
+            assert_eq!(tabs_now(&browsers, "a").await.0, MAX_TABS);
             let cdp = browsers
                 .state
                 .lock()
@@ -7706,7 +7706,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
             wait_until(async || sent(&log, "Target.closeTarget").len() == 1).await;
-            assert_eq!(browsers.tab_count("a").map(|(n, _)| n), Some(MAX_TABS));
+            assert_eq!(tabs_now(&browsers, "a").await.0, MAX_TABS);
             assert_eq!(
                 browsers.take_blocked_notes("a").await,
                 [blocked_note(Stopped::TabLimit, "")]
@@ -7779,7 +7779,7 @@ pub(crate) mod tests {
                 take_opened_settled(&browsers).await,
                 Some(("a".to_owned(), tab.clone()))
             );
-            assert_eq!(browsers.tab_count("a"), Some((2, 0)));
+            assert_eq!(tabs_now(&browsers, "a").await, (2, 0));
             assert_eq!(human_tab(&browsers, &tab).await, (BTreeSet::new(), None));
             // 裏の新しいタブ（⌘ クリック）: タブにするが、人には映さない
             let background = open("T1", json!("background"), "https://news.example/b").await;
@@ -8038,7 +8038,7 @@ pub(crate) mod tests {
                 "{}",
                 listed.content
             );
-            assert_eq!(browsers.tab_count("a"), Some((2, shown_index)));
+            assert_eq!(tabs_now(&browsers, "a").await, (2, shown_index));
             // 小窓を開いた元のタブが閉じて小窓も閉じたときは、そのわけを書き、人にも一言出す
             browsers.forget_activity_for_test();
             let popup = open("popup").await;
@@ -8153,7 +8153,7 @@ pub(crate) mod tests {
             wait_until(async || browsers.destroyed(&target)).await;
             released.store(true, std::sync::atomic::Ordering::SeqCst);
             tokio::time::sleep(OPENED_AS_WAIT + SETTLE_WAIT).await;
-            assert_eq!(browsers.tab_count("a").map(|(n, _)| n), Some(1));
+            assert_eq!(tabs_now(&browsers, "a").await.0, 1);
             assert!(lock(&browsers.pending_tabs).is_empty());
         });
     }
@@ -8635,7 +8635,7 @@ pub(crate) mod tests {
             browsers.consider_new_tab(&cdp, &opened);
             // 確かめる途中の物にも入れない（つなぎ始める前に、その場で外す）
             assert!(lock(&browsers.pending_tabs).is_empty());
-            assert_eq!(browsers.tab_count("a").map(|(n, _)| n), Some(1));
+            assert_eq!(tabs_now(&browsers, "a").await.0, 1);
         });
     }
 
@@ -8659,7 +8659,7 @@ pub(crate) mod tests {
             browsers.consider_new_tab(&cdp, &info);
             wait_until(async || browsers.tab_count("a").is_some_and(|(n, _)| n == 2)).await;
             tokio::time::sleep(SETTLE_WAIT).await;
-            assert_eq!(browsers.tab_count("a").map(|(n, _)| n), Some(2));
+            assert_eq!(tabs_now(&browsers, "a").await.0, 2);
             assert_eq!(human_tab(&browsers, "T7").await.1.as_deref(), Some("T1"));
             // 人の操作なので、止めたものも開いたものも、エージェントには知らせない
             assert!(browsers.take_blocked_notes("a").await.is_empty());
@@ -8696,7 +8696,7 @@ pub(crate) mod tests {
             assert_eq!(browsers.user_note(), Some(UserNote::PopupUnknownOpener));
             // 一言を出してから閉じるので、閉じる頼みが届くまで待つ
             wait_until(async || sent(&log, "Target.closeTarget").len() == 1).await;
-            assert_eq!(browsers.tab_count("a").map(|(n, _)| n), Some(1));
+            assert_eq!(tabs_now(&browsers, "a").await.0, 1);
         });
     }
 
@@ -8769,7 +8769,7 @@ pub(crate) mod tests {
             .unwrap();
             tokio::time::sleep(SETTLE_WAIT).await;
             assert_eq!(sent(&log, "Target.closeTarget").len(), 2);
-            assert_eq!(browsers.tab_count("a").map(|(n, _)| n), Some(1));
+            assert_eq!(tabs_now(&browsers, "a").await.0, 1);
         });
     }
 
@@ -8843,7 +8843,7 @@ pub(crate) mod tests {
                 sent(&log, "Target.closeTarget"),
                 [json!({ "targetId": "T2" })]
             );
-            assert_eq!(browsers.tab_count("a"), Some((1, 0)));
+            assert_eq!(tabs_now(&browsers, "a").await, (1, 0));
             // 1 回の操作で開いた 2 つとも確かめる（許した先は残して今のタブにし、許していない先は閉じる）
             let both = open_and_meta_click(&browsers, "http://localhost:3000/popup-two").await;
             assert!(
@@ -8859,9 +8859,9 @@ pub(crate) mod tests {
                 both.content
             );
             // 動いていたツールの間は今のタブを変えず、次のツールの始めに変える
-            assert_eq!(browsers.tab_count("a"), Some((2, 0)));
+            assert_eq!(tabs_now(&browsers, "a").await, (2, 0));
             browsers.apply_switch("a").await;
-            assert_eq!(browsers.tab_count("a"), Some((2, 1)));
+            assert_eq!(tabs_now(&browsers, "a").await, (2, 1));
             // 開いたタブで許したオリジンを開いた新しいタブには、そのオリジンだけを渡す
             browsers.close_tab("a", &json!({})).await.unwrap();
             for origin in ["https://shop.example", "https://other.example"] {
@@ -8906,7 +8906,7 @@ pub(crate) mod tests {
                 "{}",
                 blank.content
             );
-            assert_eq!(browsers.tab_count("a"), Some((2, 0)));
+            assert_eq!(tabs_now(&browsers, "a").await, (2, 0));
             let session = {
                 let state = browsers.state.lock().await;
                 let tab = &state.agents["a"].tabs[1];
@@ -9256,6 +9256,16 @@ pub(crate) mod tests {
         browsers: &Browsers,
     ) -> Option<(String, String)> {
         rt.block_on(take_opened_settled(browsers))
+    }
+
+    /// 持ち主のタブの数と、今のタブの位置。`tab_count` と違い、タブの一覧を使用中なら空くまで待って 1 回だけ読む
+    /// （期待する数になるまでは待たないので、変わらないことを確かめられる）。
+    async fn tabs_now(browsers: &Browsers, owner: &str) -> (usize, usize) {
+        let state = browsers.state.lock().await;
+        state
+            .agents
+            .get(owner)
+            .map_or((0, 0), |tabs| (tabs.tabs.len(), tabs.current))
     }
 
     /// 裏で動く頼みが終わるまで待つ（`done` が真になるまで）。
@@ -10621,11 +10631,11 @@ pub(crate) mod tests {
             let url = json!({ "url": "http://localhost:3000/", "new_tab": true });
             let result = browsers.call("a", "browser_navigate", &url).await;
             assert!(result.is_error);
-            assert_eq!(browsers.tab_count("a"), Some((1, 0)));
+            assert_eq!(tabs_now(&browsers, "a").await, (1, 0));
             // 最初のタブを作るときも、残さずに閉じる
             let result = browsers.call("b", "browser_get_text", &json!({})).await;
             assert!(result.is_error);
-            assert_eq!(browsers.tab_count("b"), Some((0, 0)));
+            assert_eq!(tabs_now(&browsers, "b").await, (0, 0));
             let closed = sent(&log, "Target.closeTarget");
             assert_eq!(
                 closed,
@@ -10683,7 +10693,7 @@ pub(crate) mod tests {
             let result = browsers.call("a", "browser_navigate", &new_tab).await;
             assert!(result.is_error, "{}", result.content);
             assert_eq!(sent(&log, "Page.navigate").len(), opened);
-            assert_eq!(browsers.tab_count("a"), Some((1, 0)));
+            assert_eq!(tabs_now(&browsers, "a").await, (1, 0));
         });
     }
 }

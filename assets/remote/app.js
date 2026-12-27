@@ -635,29 +635,41 @@
   function channelRow(channel) {
     return listRow({ lead: icon('hash'), name: channel.name, strong: channel.unread, count: channel.mentions, tag: channelFaces(channel), to: { a: channel.key }, className: 'channel-row' });
   }
-  // チャンネルの行の右の、返事を待っている・動いているエージェントの小さな顔（待っている物を先に出し、点を付ける）
+  // チャンネルの行の右の、エージェントの小さな顔。返事待ち（点を付ける）、作業中、バックグラウンドのコマンドの終了待ち（ターミナルのマークを付ける）の順
   const CHANNEL_FACES = 3;
   function channelFaces(channel) {
     const waiting = channel.agents.filter((agent) => agent.waiting);
     const busy = channel.agents.filter((agent) => agent.busy && !agent.waiting);
-    const lively = [...waiting, ...busy];
+    const background = channel.agents.filter((agent) => agent.background && !agent.busy && !agent.waiting);
+    const lively = [...waiting, ...busy, ...background];
     if (!lively.length) return null;
     const node = el('span', 'channel-faces');
     node.append(...lively.slice(0, CHANNEL_FACES).map((agent) => {
-      const wrap = el('span', `lively${agent.waiting ? ' awaits' : ''}`);
+      const inBackground = background.includes(agent);
+      const wrap = el('span', `lively${agent.waiting ? ' awaits' : inBackground ? ' background' : ''}`);
       wrap.append(face(agent.key, agent.name, 'face tiny'));
+      if (inBackground) {
+        const mark = el('span', 'lively-mark');
+        mark.append(icon('terminal'));
+        wrap.append(mark);
+      }
       return wrap;
     }));
     if (lively.length > CHANNEL_FACES) node.append(el('span', 'lively-more', `+${lively.length - CHANNEL_FACES}`));
-    const said = [[M.waiting, waiting], [M.busy, busy]].filter(([, agents]) => agents.length);
+    const said = [[M.waiting, waiting], [M.busy, busy], [M.background, background]].filter(([, agents]) => agents.length);
     node.append(el('span', 'sr-only', said.map(([state, agents]) => `${state}: ${agents.map((agent) => agent.name).join(', ')}`).join(' ')));
     return node;
   }
   // nested: チャンネルの見出しの下に並べる（チャンネルの名前を繰り返さない）。gathered: 待っている物の見出しの下に並べる（札を繰り返さない）
   function agentRow({ agent, channel }, { nested = false, gathered = false } = {}) {
-    const tag = gathered ? null : agent.waiting ? el('span', 'badge warn', M.waiting) : agent.busy ? el('span', 'badge busy', M.busy) : agent.unread ? el('span', 'badge new', M.unread) : null;
+    const tag = gathered ? null : agent.waiting ? el('span', 'badge warn', M.waiting) : agent.busy ? el('span', 'badge busy', M.busy) : agent.background ? backgroundBadge() : agent.unread ? el('span', 'badge new', M.unread) : null;
     const sub = [nested ? '' : channel.name ? `#${channel.name}` : M.other_channel, agent.title].filter(Boolean).join(' · ');
     return listRow({ lead: face(agent.key, agent.name, 'face small'), name: agent.name, sub, strong: agent.unread || agent.waiting, tag, to: { a: agent.key }, className: 'agent-row' });
+  }
+  function backgroundBadge() {
+    const node = el('span', 'badge background');
+    node.append(icon('terminal'), el('span', '', M.background));
+    return node;
   }
   const agentsOf = () => list.channels.flatMap((channel) => channel.agents.map((agent) => ({ agent, channel })));
   const channelsOf = () => list.channels.filter((channel) => channel.key);
@@ -723,6 +735,24 @@
     node.replaceChildren(head);
   }
 
+  // 「チャンネル」の画面の見出し。読み直しで消えないよう、ページに最初からある画像を使い回す。読み込めなければ文字にする
+  let logo = $('title-logo');
+  function setLogo() {
+    const node = $('bar-title');
+    if (node.dataset.sig !== 'logo') node.replaceChildren(logo);
+    node.dataset.sig = 'logo';
+  }
+  function logoFailed() {
+    // 失敗していたと分かった後に、その知らせも届くことがある
+    if (logo.localName !== 'img') return;
+    const text = el('span', 'title-main', logo.alt);
+    logo.replaceWith(text);
+    logo = text;
+  }
+  logo.addEventListener('error', logoFailed);
+  // このスクリプトが動く前に失敗していた
+  if (logo.complete && !logo.naturalWidth) logoFailed();
+
   // ホームの上に横に並ぶ、集めた一覧への入口
   // waiting: 答えを待つ物がある（対応待ちの色）
   function quick(name, title, note, strong, to, waiting = false) {
@@ -733,7 +763,7 @@
     return node;
   }
   function renderHome(view) {
-    setTitle('tanacode-ex');
+    setLogo();
     if (!list) return showLoading(view);
     const { threads, awaits, later } = list.unread;
     const some = (count) => M.quick_count.replace('{n}', count);

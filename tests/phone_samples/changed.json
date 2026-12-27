@@ -408,6 +408,7 @@
         {
           "agents": [
             {
+              "background": false,
               "busy": true,
               "key": "agent-0",
               "name": "claude",
@@ -416,6 +417,7 @@
               "waiting": true
             },
             {
+              "background": false,
               "busy": true,
               "key": "agent-1",
               "name": "a",
@@ -424,6 +426,7 @@
               "waiting": false
             },
             {
+              "background": false,
               "busy": true,
               "key": "agent-2",
               "name": "b",
@@ -432,6 +435,7 @@
               "waiting": true
             },
             {
+              "background": false,
               "busy": false,
               "key": "agent-imported",
               "name": "claude-2",
@@ -452,6 +456,7 @@
         {
           "agents": [
             {
+              "background": false,
               "busy": false,
               "key": "agent-3",
               "name": "claude",

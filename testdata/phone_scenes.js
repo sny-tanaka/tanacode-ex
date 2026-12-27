@@ -26,6 +26,11 @@ const Scenes = (() => {
   // 続けて押した 2 回目とみなされないよう、場所を変えて押す
   let spot = 0;
   const press = (node) => Page.tap(node, (spot += 100), 100);
+  const titleNow = (first) => {
+    const node = Page.find('#bar-title');
+    const image = node.querySelector('img');
+    return [node.textContent, image && image.alt, image === first];
+  };
   const button = (text) => Page.all('button').find((node) => node.textContent === text);
 
   return {
@@ -322,6 +327,59 @@ const Scenes = (() => {
       seen.offline = now();
       seen.offline[1] = Page.asked[0] === M.logout_offline;
       return seen;
+    },
+    // 上のバーの題: [文字, ロゴの読み上げの名前, ページに最初からある画像か]
+    async title_logo() {
+      const seen = {};
+      Page.open(APP_HTML, '');
+      const first = Page.find('#title-logo');
+      const title = () => titleNow(first);
+      seen.first = title();
+      (0, eval)(APP);
+      await Page.accept();
+      await Page.tell({ type: 'list', data: LIST });
+      seen.home = title();
+      await move('#v=agents');
+      seen.agents = title();
+      await move('');
+      seen.back = title();
+      // ロゴの前と同じ画面へ移っても、ロゴを残さない
+      await move('#v=agents');
+      seen.agents_again = title();
+      await move('');
+      await move('#a=channel%3Ac1');
+      seen.channel = title();
+      await move('');
+      seen.again = title();
+      first.dispatchEvent(new Event('error'));
+      seen.failed = title();
+      await move('#v=agents');
+      seen.away = title();
+      await move('');
+      seen.failed_again = title();
+      return seen;
+    },
+    async title_logo_failed_away() {
+      Page.open(APP_HTML, '#v=agents');
+      const first = Page.find('#title-logo');
+      (0, eval)(APP);
+      await Page.accept();
+      await Page.tell({ type: 'list', data: LIST });
+      first.dispatchEvent(new Event('error'));
+      const away = titleNow(first);
+      await move('');
+      return [away, titleNow(first)];
+    },
+    async title_logo_failed_early() {
+      Page.open(APP_HTML, '');
+      const first = Page.find('#title-logo');
+      Object.assign(first, { complete: true, naturalWidth: 0 });
+      (0, eval)(APP);
+      await Page.advance(10);
+      const early = titleNow(first);
+      // 失敗の知らせは、スクリプトが動いた後に届くことがある
+      first.dispatchEvent(new Event('error'));
+      return [early, titleNow(first)];
     },
     // 残高の画面。「…」のメニューから開き、開くたびとつなぎ直したときに読み直す
     async usage() {

@@ -855,6 +855,8 @@ struct Shared {
     icon: Vec<u8>,
     /// ホーム画面のアイコン。
     home_icon: Vec<u8>,
+    /// 「チャンネル」画面の見出しのロゴ。
+    logo: Vec<u8>,
     link: Link,
     /// 承認を待つ頼みが届いたときなどに、Mac の画面を描き直す。
     repaint: Option<eframe::egui::Context>,
@@ -1093,6 +1095,7 @@ fn router_with(
         app_csp,
         icon: icon_png(),
         home_icon: home_icon_png(),
+        logo: logo_png(),
         mirrors: Arc::new(crate::remote_browser::Registry::new(link.mirrored.clone())),
         link,
         repaint,
@@ -1118,6 +1121,7 @@ fn router_with(
         .route("/manifest.webmanifest", get(page_manifest))
         .route("/icon.png", get(page_icon))
         .route(HOME_ICON_PATH, get(page_home_icon))
+        .route(LOGO_PATH, get(page_logo))
         .route(FONT_PATH, get(page_font))
         .route(BOLD_FONT_PATH, get(page_bold_font))
         .route("/app", get(app_page))
@@ -1274,7 +1278,11 @@ async fn page_bold_font() -> Response {
 }
 
 fn font(bytes: &'static [u8], content_type: &'static str) -> Response {
-    let mut response = file(bytes, content_type);
+    keep_long(file(bytes, content_type))
+}
+
+/// スマホに長く覚えさせる（中身を替えるときは、パスの番号も変える）。
+fn keep_long(mut response: Response) -> Response {
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("public, max-age=31536000, immutable"),
@@ -1284,6 +1292,11 @@ fn font(bytes: &'static [u8], content_type: &'static str) -> Response {
 
 async fn page_home_icon(State(shared): State<Arc<Shared>>) -> Response {
     file(shared.home_icon.clone(), "image/png")
+}
+
+/// 開くたびに取り直すと見出しが遅れて出るので、書体と同じく長く覚えさせる。
+async fn page_logo(State(shared): State<Arc<Shared>>) -> Response {
+    keep_long(file(shared.logo.clone(), "image/png"))
 }
 
 /// ログインしたあとの画面。セッションが無ければ、ログインの画面へ戻す。
@@ -3443,7 +3456,7 @@ fn app_html(messages: &dyn Fn(&str) -> String) -> String {
 <header class="bar">
   <button class="bar-button" id="back" hidden></button>
   <span class="bar-where" id="bar-where" aria-hidden="true" hidden></span>
-  <div class="bar-title" id="bar-title">tanacode-ex</div>
+  <div class="bar-title" id="bar-title"><img class="title-logo" id="title-logo" src="{LOGO_PATH}" alt="tanacode-ex" width="{LOGO_WIDTH}" height="{LOGO_HEIGHT}"></div>
   <div class="bar-tools">
   <button class="bar-button icon-button" id="terminal" hidden></button>
   <button class="bar-button icon-button" id="files" hidden></button>
@@ -3518,6 +3531,52 @@ fn icon_png() -> Vec<u8> {
         let small = image.resize_exact(180, 180, image::imageops::FilterType::Lanczos3);
         let mut out = std::io::Cursor::new(Vec::new());
         let _ = small.write_to(&mut out, image::ImageFormat::Png);
+        out.into_inner()
+    })
+    .clone()
+}
+
+/// 「チャンネル」画面の見出しのロゴのパス。絵を変えるときは番号も変える（スマホに長く覚えさせるため）。
+const LOGO_PATH: &str = "/logo-1.png";
+/// 見出しのロゴを表示する大きさ（CSS の px）。
+const LOGO_WIDTH: u32 = LOGO_HEIGHT + LOGO_GAP + LOGO_TEXT_WIDTH;
+const LOGO_HEIGHT: u32 = 30;
+/// アイコン（高さと同じ幅）と文字のロゴの間。
+const LOGO_GAP: u32 = 8;
+/// 文字のロゴの大きさ（`assets/logo-text.png` と同じ縦横の比）。
+const LOGO_TEXT_WIDTH: u32 = 146;
+const LOGO_TEXT_HEIGHT: u32 = 24;
+/// 画像の密度（iPhone の画面に合わせる）。
+const LOGO_DENSITY: u32 = 3;
+
+/// 「チャンネル」画面の見出しのロゴ。Mac の上の帯と同じく、アイコンの右に文字のロゴを並べる。
+/// 1 枚にまとめるのは、アイコンと文字が別々に表示されるのを防ぐため。
+fn logo_png() -> Vec<u8> {
+    static LOGO: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    LOGO.get_or_init(|| {
+        let (Ok(icon), Ok(text)) = (
+            image::load_from_memory(include_bytes!("../assets/icon.png")),
+            image::load_from_memory(include_bytes!("../assets/logo-text.png")),
+        ) else {
+            return Vec::new();
+        };
+        let side = LOGO_HEIGHT * LOGO_DENSITY;
+        let left = side + LOGO_GAP * LOGO_DENSITY;
+        let filter = image::imageops::FilterType::Lanczos3;
+        let icon = icon.resize_exact(side, side, filter).into_rgba8();
+        let text = text
+            .resize_exact(
+                LOGO_TEXT_WIDTH * LOGO_DENSITY,
+                LOGO_TEXT_HEIGHT * LOGO_DENSITY,
+                filter,
+            )
+            .into_rgba8();
+        let mut logo = image::RgbaImage::new(LOGO_WIDTH * LOGO_DENSITY, side);
+        let top = (side - text.height()) / 2;
+        image::imageops::replace(&mut logo, &icon, 0, 0);
+        image::imageops::replace(&mut logo, &text, i64::from(left), i64::from(top));
+        let mut out = std::io::Cursor::new(Vec::new());
+        let _ = logo.write_to(&mut out, image::ImageFormat::Png);
         out.into_inner()
     })
     .clone()
@@ -6600,6 +6659,63 @@ mod tests {
             })
         );
         assert_eq!(run_scene("idle_calls"), json!([false, true, false]));
+    }
+
+    #[tokio::test]
+    async fn スマホの見出しのロゴは_3_倍の密度の透明な絵で_長く覚えさせる() {
+        let base = serve(RemoteAuth::memory()).await;
+        let logo = client()
+            .get(format!("{base}{LOGO_PATH}"))
+            .header(header::HOST, "mac.example.ts.net")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(logo.status(), StatusCode::OK);
+        assert_eq!(logo.headers()[header::CONTENT_TYPE], "image/png");
+        assert_eq!(
+            logo.headers()[header::CACHE_CONTROL],
+            "public, max-age=31536000, immutable"
+        );
+        let bytes = logo.bytes().await.unwrap();
+        assert!(bytes.len() < 100_000, "{}", bytes.len());
+        let logo = image::load_from_memory(&bytes).unwrap().into_rgba8();
+        assert_eq!(logo.dimensions(), (LOGO_WIDTH * 3, LOGO_HEIGHT * 3));
+        // アイコンと文字の両方が入り、間は透明
+        let drawn = |from: u32, to: u32| {
+            logo.enumerate_pixels()
+                .any(|(x, _, pixel)| (from..to).contains(&x) && pixel.0[3] == 255)
+        };
+        assert!(drawn(0, 90) && !drawn(90, 114) && drawn(114, 552));
+        // 文字のロゴの縦横の比を変えない
+        let text = image::load_from_memory(include_bytes!("../assets/logo-text.png")).unwrap();
+        let ratio = f64::from(text.width()) / f64::from(text.height());
+        assert!((f64::from(LOGO_TEXT_WIDTH) / f64::from(LOGO_TEXT_HEIGHT) - ratio).abs() < 0.01);
+    }
+
+    #[test]
+    fn スマホの見出しは_チャンネルの画面だけロゴにし_読み込めなければ文字にする() {
+        let logo = json!(["", "tanacode-ex", true]);
+        assert_eq!(
+            run_scene("title_logo"),
+            json!({
+                "first": logo, "home": logo,
+                "agents": ["エージェント", null, false], "back": logo,
+                "agents_again": ["エージェント", null, false],
+                "channel": ["# app3 人", null, false], "again": logo,
+                "failed": ["tanacode-ex", null, false],
+                "away": ["エージェント", null, false], "failed_again": ["tanacode-ex", null, false],
+            })
+        );
+        // 別の画面を出している間に失敗しても、その見出しは変えない
+        assert_eq!(
+            run_scene("title_logo_failed_away"),
+            json!([["エージェント", null, false], ["tanacode-ex", null, false]])
+        );
+        // ページのスクリプトが動く前に失敗していた
+        assert_eq!(
+            run_scene("title_logo_failed_early"),
+            json!([["tanacode-ex", null, false], ["tanacode-ex", null, false]])
+        );
     }
 
     #[test]

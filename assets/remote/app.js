@@ -723,6 +723,24 @@
     node.replaceChildren(head);
   }
 
+  // 「チャンネル」の画面の見出し。読み直しで消えないよう、ページに最初からある画像を使い回す。読み込めなければ文字にする
+  let logo = $('title-logo');
+  function setLogo() {
+    const node = $('bar-title');
+    if (node.dataset.sig !== 'logo') node.replaceChildren(logo);
+    node.dataset.sig = 'logo';
+  }
+  function logoFailed() {
+    // 失敗していたと分かった後に、その知らせも届くことがある
+    if (logo.localName !== 'img') return;
+    const text = el('span', 'title-main', logo.alt);
+    logo.replaceWith(text);
+    logo = text;
+  }
+  logo.addEventListener('error', logoFailed);
+  // このスクリプトが動く前に失敗していた
+  if (logo.complete && !logo.naturalWidth) logoFailed();
+
   // ホームの上に横に並ぶ、集めた一覧への入口
   // waiting: 答えを待つ物がある（対応待ちの色）
   function quick(name, title, note, strong, to, waiting = false) {
@@ -733,7 +751,7 @@
     return node;
   }
   function renderHome(view) {
-    setTitle('tanacode-ex');
+    setLogo();
     if (!list) return showLoading(view);
     const { threads, awaits, later } = list.unread;
     const some = (count) => M.quick_count.replace('{n}', count);

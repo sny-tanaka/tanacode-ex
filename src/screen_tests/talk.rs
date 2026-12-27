@@ -476,3 +476,87 @@ fn 行に付ける_id_は_画面に出した行だけに付き_先に付いた�
     app.request(name(&rows[0], "c"));
     assert_eq!(ids(&app), [None, Some("a".to_owned())]);
 }
+
+#[test]
+fn タブの操作は_エージェントの_id_で届き_いない相手には何もしない() {
+    let (mut app, _, dir) = app();
+    app.select_agent(1);
+    let key = app.core.agents[1].key.clone();
+    app.core.agents[1].workspace = None;
+    app.update_public();
+    let mut send = |command: TalkCommand| {
+        app.request(Command::Talk(command));
+        app.core.take_effects()
+    };
+    let folder = dir.path().to_path_buf();
+    let add = |agent: &str| TalkCommand::AddFolder {
+        agent: agent.to_owned(),
+        path: folder.clone(),
+    };
+    let export = |agent: &str| TalkCommand::Export {
+        agent: agent.to_owned(),
+        from: 0,
+        to: 0,
+        options: Default::default(),
+    };
+    // 作業フォルダが無ければ、足さずに知らせる。
+    assert!(matches!(&send(add(&key))[..], [Effect::Error(_)]));
+    assert!(send(add("無い")).is_empty());
+    assert!(matches!(
+        &send(export(&key))[..],
+        [Effect::Talk(TalkEffect::Exported { .. })]
+    ));
+    assert!(send(export("無い")).is_empty());
+}
+
+#[test]
+fn コンテキストの量は_会話を出している間だけ公開し_履歴と接続の値が変わると作り直す() {
+    let (mut app, _, _dir) = app();
+    app.select_agent(1);
+    let key = app.core.agents[1].key.clone();
+    let used = |app: &TanacodeApp| {
+        let public = app.snapshot();
+        let context = public.context(&key)?;
+        Some((context.tokens, context.items.len()))
+    };
+    app.update_public();
+    assert_eq!(used(&app), Some((0, 0)));
+    app.core.agents[1].set_history(vec![runtime::Message::User("前の話".to_owned())]);
+    app.update_public();
+    let (tokens, items) = used(&app).unwrap();
+    assert!(tokens > 0 && items == 1);
+    app.core.agents[1].context_tokens = Some(500);
+    app.update_public();
+    assert_eq!(used(&app), Some((500, 1)));
+    let before = Arc::clone(&app.public);
+    app.update_public();
+    assert!(Arc::ptr_eq(&before, &app.public));
+    app.select_agent(2);
+    let mut harness = frames(app);
+    harness.run_steps(2);
+    assert_eq!(used(harness.state()), None);
+}
+
+#[test]
+fn 見出しで変えた名前は_変えられたときだけ入力欄を閉じる() {
+    let (mut app, _, _dir) = app();
+    app.select_agent(1);
+    let key = app.core.agents[1].key.clone();
+    let other = app.core.agents[2].name.clone();
+    app.renaming = Some((1, "書きかけ".to_owned()));
+    let rename = |name: &str| {
+        Command::Talk(TalkCommand::Rename {
+            agent: key.clone(),
+            name: name.to_owned(),
+        })
+    };
+    // ほかのメンバーと同じ名前にはできないので、欄は開いたまま。
+    app.request(rename(&other));
+    app.show_effects();
+    assert_ne!(app.core.agents[1].name, other);
+    assert!(app.renaming.is_some());
+    app.request(rename("front"));
+    app.show_effects();
+    assert_eq!(app.core.agents[1].name, "front");
+    assert!(app.renaming.is_none());
+}

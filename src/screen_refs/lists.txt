@@ -1,2 +1,1 @@
 app.rs pin_channel_folders 1 共有
-app.rs save_outside_files 1 共有

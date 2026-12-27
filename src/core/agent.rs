@@ -588,6 +588,12 @@ pub(crate) enum Asked {
     Open(Waiting),
 }
 
+/// フォルダの名前。名前が無ければ（`/` など）、パスのまま。
+pub(crate) fn folder_name(path: &std::path::Path) -> String {
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    name.to_string_lossy().into_owned()
+}
+
 impl Agent {
     /// 履歴を入れ替え、回数を進めます（履歴を変えるのはここだけ）。
     pub(crate) fn set_history(&mut self, history: Vec<Message>) {
@@ -897,15 +903,6 @@ impl Agent {
             context_size: self.context_size,
             effort: self.effort.clone(),
         }
-    }
-
-    pub(crate) fn workspace_name(&self) -> Option<String> {
-        let path = self.workspace.as_ref()?;
-        Some(
-            path.file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.to_string_lossy().into_owned()),
-        )
     }
 
     /// 会話のツールの行（呼び出しの ID で探す）。

@@ -120,6 +120,9 @@ fn fetched_files() -> std::sync::MutexGuard<'static, BTreeSet<PathBuf>> {
 
 /// 1 回に調べるパスの数の上限。
 const MAX_PATHS: usize = 10_000;
+/// パスの数の上限を超えた後も、後ろの部分がそれぞれ調べられるパスの数。引数の多いコマンドの後ろに続く
+/// 取り消せない操作を見落とさないようにする。
+const LATER_PATHS: usize = 100;
 /// 1 つのコマンドの、値の組み合わせの数と引数の数を掛けた物の上限。
 const MAX_WORDS: usize = 20_000;
 /// 変数の数の上限。
@@ -414,6 +417,8 @@ struct Checker<'a> {
     depth: usize,
     parts: usize,
     paths: usize,
+    /// ここまでのパスは調べる。[`Self::allow_paths`] が後ろの部分のために増やす。
+    path_limit: usize,
     started: std::time::Instant,
 }
 
@@ -454,18 +459,40 @@ impl<'a> Checker<'a> {
             depth: 0,
             parts: 0,
             paths: 0,
+            path_limit: MAX_PATHS,
             started: std::time::Instant::now(),
         }
     }
 
-    /// 上限を超えたか。超えたら調べるのをやめ、安全とせずに判定に回す。
+    /// 部分の数か時間の上限を超えたか。超えたら文を調べるのをやめ、安全とせずに判定に回す。
+    ///
+    /// パスの数の上限では文を調べるのをやめない。後ろの取り消せない操作を人に聞けなくなるため。
     fn is_over(&self) -> bool {
-        self.parts > MAX_PARTS || self.paths > MAX_PATHS || self.started.elapsed() > MAX_TIME
+        self.parts > MAX_PARTS || self.started.elapsed() > MAX_TIME
+    }
+
+    /// これ以上パスを調べないか。調べ残した物は安全としない。
+    fn paths_over(&self) -> bool {
+        self.paths > self.path_limit || self.is_over()
+    }
+
+    /// パスを 1 つ数え、調べてよいかを返す。調べない分は数えない（後ろの部分の分が残る）。
+    fn take_path(&mut self) -> bool {
+        if self.paths <= self.path_limit {
+            self.paths += 1;
+        }
+        !self.paths_over()
+    }
+
+    /// 部分を調べ始める前に、そこで調べられるパスの数を確かめる。全体でも上限の 2 倍まで。
+    fn allow_paths(&mut self) {
+        let wanted = (self.paths + LATER_PATHS).min(2 * MAX_PATHS);
+        self.path_limit = self.path_limit.max(wanted);
     }
 
     fn finish(mut self) -> Checked {
         // 上限で抜ける所や、中の文だけが上限に達した所が、理由を残していないことがある。調べ残しを安全としない。
-        if self.is_over() {
+        if self.is_over() || self.paths > MAX_PATHS {
             self.unreadable();
         }
         let outcome = match (self.human, self.judge) {
@@ -692,6 +719,7 @@ impl<'a> Checker<'a> {
             return Stream::data();
         }
         self.kind = String::new();
+        self.allow_paths();
         let mut input = stdin.clone();
         for redirect in &node.redirects {
             input = self.redirect(state, redirect, input);
@@ -1198,6 +1226,7 @@ impl<'a> Checker<'a> {
     fn command(&mut self, state: &mut State, words: &[String], stdin: &Stream) -> Stream {
         self.parts += 1;
         self.depth += 1;
+        self.allow_paths();
         let out = if self.depth > MAX_DEPTH || self.is_over() {
             self.unreadable();
             Stream::data()
@@ -1372,6 +1401,7 @@ impl<'a> Checker<'a> {
             inner.depth = self.depth;
             inner.parts = self.parts;
             inner.paths = self.paths;
+            inner.path_limit = self.path_limit;
             inner.started = self.started;
             inner.nested = self.nested;
             let mut words = args[at..].to_vec();
@@ -1379,6 +1409,7 @@ impl<'a> Checker<'a> {
             inner.command(&mut state.clone(), &words, stdin);
             self.parts = inner.parts;
             self.paths = inner.paths;
+            self.path_limit = inner.path_limit;
             let reaches = |kind: &Irreversible| {
                 use Irreversible::{DeleteData, Deploy, Payment, Publish, RewriteRemote};
                 !contained

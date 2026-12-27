@@ -1145,6 +1145,39 @@ fn 上限より少ない長いコマンドは後ろまで調べた結果にな�
     );
 }
 
+/// 引数の多いコマンドでパスの数の上限を超えても、後ろのコマンドは短いときと同じく人に聞く。
+#[test]
+fn パスの数の上限を超えた後のコマンドも_短いときと同じく人に聞く() {
+    let place = Place::new();
+    let many = "a ".repeat(30_000);
+    for (after, kind) in [
+        ("npm publish", Publish),
+        ("git push --force", RewriteRemote),
+        // ここからはパスを調べて決まる。
+        ("rm -rf ~/other", OutsideChange),
+        ("echo x > ~/.zshrc", OutsideChange),
+        ("cat ~/.ssh/id_rsa", ReadSecret),
+        ("cat key_link", ReadSecret),
+        ("rm -rf TMP", OutsideChange),
+        ("cd ~/other && rm notes.txt", OutsideChange),
+        ("for f in ~/other/notes.txt; do rm $f; done", OutsideChange),
+        ("run.sh cargo publish", Publish),
+    ] {
+        assert_eq!(place.outcome(after), Outcome::Human(kind), "{after}");
+        for first in ["ls", "touch"] {
+            let long = format!("{first} {many}; {after}");
+            assert_eq!(
+                place.outcome(&long),
+                Outcome::Human(kind),
+                "{first}; {after}"
+            );
+        }
+    }
+    // 取り消せない操作が無ければ、調べ残しのある文として判定に回る。
+    let judged = place.outcome(&format!("ls {many}; ls"));
+    assert!(matches!(judged, Outcome::Judge(_)), "{judged:?}");
+}
+
 /// 調べる量が増えすぎる文でも短い時間で終わり、調べきれない物を安全としない。
 #[test]
 fn 量の増えすぎる文は短い時間で終わり安全としない() {

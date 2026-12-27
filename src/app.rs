@@ -13,11 +13,11 @@ use crate::core::usage::{
 use crate::core::{
     Agent, ArchiveCause, ArchivedAgent, BODY_PREVIEW_CHARS, CardPost, CardReply, ChatItem, Clock,
     Command, Core, CoreSide, Effect, Failure, LastSave, MasterSwapBlock, NoticeTarget,
-    OpenConversations, QuitAnswer, SYNC_TICK, ScheduleChange, Screen, SecretCard, Shown, Stored,
-    ToolRow, ToolState, ViewedPlace, WorkflowView, aside_title, background_news_text, body_preview,
-    command_detail, entry, first_line, head_hidden, local_parts, master_note_text, one_line,
-    os_locales, permission_title_key, persona_tools, post_clock, settings_workspace, short_tokens,
-    work_end_words,
+    OpenConversations, QuitAnswer, SYNC_TICK, ScheduleChange, Screen, SecretCard, Shown, ShownList,
+    Stored, ToolRow, ToolState, ViewedPlace, WorkflowView, aside_title, background_news_text,
+    body_preview, command_detail, entry, first_line, head_hidden, local_parts, master_note_text,
+    one_line, os_locales, permission_title_key, persona_tools, post_clock, settings_workspace,
+    short_tokens, work_end_words,
 };
 use crate::core::{
     ArchiveKind, Archived, ChannelDraft, ExportDialog, InviteChoice, PersonaImport, StampDraft,
@@ -2493,6 +2493,12 @@ impl TanacodeApp {
             place: self.viewed_place(),
             screen: self.shown_place(),
             conversation: self.open_agent().map(str::to_owned),
+            list: match self.view {
+                OpenView::Inbox => Some(ShownList::Inbox),
+                OpenView::Threads => Some(ShownList::Threads),
+                OpenView::Drafts => Some(ShownList::Drafts),
+                OpenView::Channel(_) | OpenView::Agent(_) => None,
+            },
             selected: self.current_agent().map(str::to_owned),
         }
     }
@@ -2785,16 +2791,19 @@ impl TanacodeApp {
                     );
                 }
                 Effect::ChannelOpened(id) => {
+                    // できたか戻したチャンネルなので、必ず移った扱いにする。一覧が空だった後は、位置では見分けられない。
                     if let Some(index) = channel_at(&self.public, &id) {
-                        self.select_channel(index);
+                        self.show_channel(index, true);
                     }
                 }
                 Effect::PhoneDiagram { source, answer } => {
                     answer.send(self.diagram_for_phone(&source));
                 }
                 Effect::UserRenamed => self.profile_step.close(),
-                Effect::AgentSelected(key) => {
-                    if let Some(index) = agent_at(&self.public, &key) {
+                Effect::AgentSelected { agent, from } => {
+                    if self.shown_now().spot() == from
+                        && let Some(index) = agent_at(&self.public, &agent)
+                    {
                         self.enter_agent(index);
                     }
                 }
@@ -57302,7 +57311,9 @@ mod tests {
     /// 裏の糸の結果が届くまで受け取り直します。
     fn settle_import(app: &mut TanacodeApp, done: impl Fn(&TanacodeApp) -> bool) {
         crate::test_wait::until("取り込みの結果が届く", || {
-            app.on_core(|core| core.finish_imports(&mut Shown::default()));
+            app.update_public();
+            let mut shown = app.shown_now();
+            app.on_core(|core| core.finish_imports(&mut shown));
             done(app)
         });
     }
@@ -57377,8 +57388,8 @@ mod tests {
         // 選んで取り込む（読むのは裏）
         let mut dialog = app.core.imports.mac.take().unwrap();
         dialog.selected = Some("abc".to_owned());
-        app.core
-            .begin_import(&mut dialog, Some(&mut Shown::default()));
+        let mut shown = app.shown_now();
+        app.core.begin_import(&mut dialog, Some(&mut shown));
         assert!(dialog.reading);
         *app.core.imports.mac = Some(dialog);
         settle_import(&mut app, |app| app.core.imports.mac.is_none());
@@ -57443,13 +57454,15 @@ mod tests {
             .read(&found.path)
             .unwrap();
         let count = app.core.agents.len();
+        app.update_public();
+        let mut shown = app.shown_now();
         assert!(
             app.on_core(|core| core.create_imported_agent(
                 "claude",
                 &channel,
                 &found,
                 imported,
-                Some(&mut Shown::default())
+                Some(&mut shown)
             ))
             .is_err()
         );
@@ -57559,8 +57572,8 @@ mod tests {
         // 1 つ目の窓で「取り込む」を押し、結果が届く前に窓を開き直す
         let mut first = app.core.imports.mac.take().unwrap();
         first.selected = Some("abc".to_owned());
-        app.core
-            .begin_import(&mut first, Some(&mut Shown::default()));
+        let mut shown = app.shown_now();
+        app.core.begin_import(&mut first, Some(&mut shown));
         app.update_public();
         app.open_import();
         let second = app.core.imports.mac.as_ref().unwrap().generation;
@@ -57605,8 +57618,8 @@ mod tests {
         let count = app.core.agents.len();
         let mut dialog = app.core.imports.mac.take().unwrap();
         dialog.selected = Some("moved".to_owned());
-        app.core
-            .begin_import(&mut dialog, Some(&mut Shown::default()));
+        let mut shown = app.shown_now();
+        app.core.begin_import(&mut dialog, Some(&mut shown));
         *app.core.imports.mac = Some(dialog);
         settle_import(&mut app, |app| {
             !app.core.imports.mac.as_ref().unwrap().reading

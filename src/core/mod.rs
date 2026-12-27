@@ -157,7 +157,9 @@ pub(crate) use timers::background_news_text;
 pub(crate) use timers::{
     IdleFacts, IdleStep, WALL_CLOCK_CHECK, fit_notice, idle_deadline, idle_step,
 };
-pub(crate) use viewing::{OpenConversations, ReadBottom, Screen, Shown, ViewedPlace, Viewing};
+pub(crate) use viewing::{
+    OpenConversations, ReadBottom, Screen, Shown, ShownList, ShownSpot, ViewedPlace, Viewing,
+};
 #[cfg(test)]
 pub(crate) use window::KeptPosts;
 pub(crate) use window::{ShownRange, ShownRanges, head_hidden};
@@ -272,8 +274,8 @@ pub(crate) enum Effect {
     },
     /// ユーザーの名前を変えたので、名前を決める案内を閉じる。
     UserRenamed,
-    /// Mac で取り込んだ会話のエージェントを開く。
-    AgentSelected(String),
+    /// Mac で取り込んだ会話のエージェントを開く。`from`（頼んだときに見ていた場所）から移っていたら従わない。
+    AgentSelected { agent: String, from: ShownSpot },
     /// 既定のブラウザで URL を開く。
     OpenUrl(String),
     /// 待ち合わせが長引いているので、Dock のアイコンで注意を引く。

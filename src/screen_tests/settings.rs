@@ -297,6 +297,7 @@ fn 取り込み中にほかの候補を選んでも_その後の失敗の理由�
         connection: "compatible".to_owned(),
         channel,
         found: found("one"),
+        from: None,
         result: Box::new(Err(provider::ImportError::NoFolder)),
     };
     let events = &harness.state().core.imports.events;

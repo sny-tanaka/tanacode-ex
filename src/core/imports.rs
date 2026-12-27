@@ -144,12 +144,13 @@ impl Core {
         agent.latest += 1;
     }
 
-    /// エージェントの会話を、Mac の画面に出します。
+    /// エージェントの会話を、Mac の画面に出します。画面は、`shown` の場所から移っていたら従いません。
     fn select_agent(&mut self, index: usize, shown: &mut Shown) {
         self.open_agent(index);
-        let key = self.agents[index].key.clone();
-        shown.show_agent(&key);
-        self.effects.push(Effect::AgentSelected(key));
+        let agent = self.agents[index].key.clone();
+        let from = shown.spot();
+        shown.show_agent(&agent);
+        self.effects.push(Effect::AgentSelected { agent, from });
     }
 
     /// もう取り込んだ会話なら、断るわけを返します（`mac` があれば、その会話を続けている今のエージェントを Mac の画面で選ぶ）。
@@ -171,6 +172,7 @@ impl Core {
 
     /// 「取り込む」を押した。もう一度重なりを確かめてから、会話を裏で読み始めます。
     pub(crate) fn begin_import(&mut self, dialog: &mut ImportDialog, mac: Option<&mut Shown>) {
+        let from = mac.as_deref().map(|shown| Box::new(shown.spot()));
         let Some(found) = dialog.chosen().cloned() else {
             return;
         };
@@ -194,6 +196,7 @@ impl Core {
                 connection,
                 channel,
                 found,
+                from,
                 result,
             });
             wake::wake();
@@ -242,18 +245,20 @@ impl Core {
                     connection,
                     channel,
                     found,
+                    from,
                     result,
                 } => {
-                    // スマホで始めた取り込みでは、Mac の画面で開いている会話を変えない。
                     let phone = (self.imports.phone.as_ref())
                         .is_some_and(|import| import.dialog.generation == generation);
+                    // スマホで始めたか、読む間にユーザーがほかの場所へ移っていたら、Mac の画面で開いている会話を変えない。
+                    let stayed = from.is_some_and(|from| *from == shown.spot());
                     let outcome = match *result {
                         Ok(imported) => self.create_imported_agent(
                             &connection,
                             &channel,
                             &found,
                             imported,
-                            (!phone).then_some(&mut *shown),
+                            stayed.then_some(&mut *shown),
                         ),
                         Err(error) => Err(self.import_error_text(&error)),
                     };
@@ -283,9 +288,9 @@ impl Core {
         }
     }
 
-    /// 写した会話からエージェントを作り、チャンネルに入れて選びます。作る直前にも重なりを確かめ、重なっていれば
-    /// 断ります。作業フォルダは会話ログの cwd、接続は探した Claude の接続で、Claude Code の会話 ID を控えて次の依頼で
-    /// `--resume` します（`runtime::run_agent` は、接続の種類・作業フォルダ・履歴の件数が合うときだけ続ける）。
+    /// 写した会話からエージェントを作り、チャンネルに入れます。`mac` があれば、Mac の画面で選びます。作る直前にも重なりを
+    /// 確かめ、重なっていれば断ります。作業フォルダは会話ログの cwd、接続は探した Claude の接続で、Claude Code の会話 ID を
+    /// 控えて次の依頼で `--resume` します（`runtime::run_agent` は、接続の種類・作業フォルダ・履歴の件数が合うときだけ続ける）。
     pub(crate) fn create_imported_agent(
         &mut self,
         connection: &str,

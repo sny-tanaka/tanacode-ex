@@ -4,6 +4,7 @@
 //! 何を選んでいるか）と、候補の絞り込み・もう取り込んだかの判定だけを持ちます。ダイアログを描くのは `app.rs`（`import_dialog`）、
 //! エージェントを作るのは `core/imports.rs`（`finish_imports`）です。読むのはどれも裏の糸で、結果は `ImportEvent` で届きます。
 
+use crate::core::ShownSpot;
 use crate::provider::{FoundConversation, ImportError, ImportedConversation};
 use std::collections::HashSet;
 
@@ -106,6 +107,8 @@ pub(crate) enum ImportEvent {
         connection: String,
         channel: String,
         found: FoundConversation,
+        /// 「取り込む」を押したときに見ていた場所。移っていたら、作った会話を開かない。スマホで始めたなら `None`。
+        from: Option<Box<ShownSpot>>,
         /// 写した会話は大きいので、箱に入れて送る（ほかの結果と大きさをそろえる）。
         result: Box<Result<ImportedConversation, ImportError>>,
     },

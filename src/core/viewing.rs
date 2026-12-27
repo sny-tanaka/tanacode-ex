@@ -26,6 +26,22 @@ impl ViewedPlace {
     }
 }
 
+/// 中央に出している、チャンネルでも会話でもない一覧。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShownList {
+    Inbox,
+    Threads,
+    Drafts,
+}
+
+/// 中央に出している場所。頼んだ後にユーザーがほかの場所へ移ったかを、比べて確かめます。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ShownSpot {
+    screen: Option<ViewedPlace>,
+    conversation: Option<String>,
+    list: Option<ShownList>,
+}
+
 /// 画面の今の様子のうち、投稿、配達、作業の開始に使う物。画面が、呼ぶたびに作って渡します（コアには控えません）。
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Shown {
@@ -37,6 +53,8 @@ pub(crate) struct Shown {
     pub screen: Option<ViewedPlace>,
     /// 中央に出している会話（エージェントの ID）。未読の印を付けるかを決める。フォーカスは条件にしない。
     pub conversation: Option<String>,
+    /// 中央に出している一覧。
+    pub list: Option<ShownList>,
     /// 選んでいるエージェント（ID）。チャンネルを出している間は、そのマスター。
     pub selected: Option<String>,
 }
@@ -45,6 +63,7 @@ impl Shown {
     /// チャンネル `channel`（マスターは `master`）の直下を出したことにします。
     pub(super) fn show_channel(&mut self, channel: &str, master: &str, focused: bool) {
         self.conversation = None;
+        self.list = None;
         self.selected = Some(master.to_owned());
         self.screen = Some(ViewedPlace {
             channel: channel.to_owned(),
@@ -56,9 +75,18 @@ impl Shown {
     /// エージェント `agent` の会話を出したことにします。
     pub(super) fn show_agent(&mut self, agent: &str) {
         self.conversation = Some(agent.to_owned());
+        self.list = None;
         self.selected = Some(agent.to_owned());
         self.screen = None;
         self.place = None;
+    }
+
+    pub(crate) fn spot(&self) -> ShownSpot {
+        ShownSpot {
+            screen: self.screen.clone(),
+            conversation: self.conversation.clone(),
+            list: self.list,
+        }
     }
 
     /// ウィンドウのフォーカスに合わせて、見ている場所を決めます。

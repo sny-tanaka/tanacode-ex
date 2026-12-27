@@ -162,10 +162,11 @@ fn queues(core: &Core) -> impl Iterator<Item = AgentQueue> {
     });
     active.map(|(at, agent)| {
         let typed = agent.queue_rows().any(|(row, _)| row.typed().is_some());
+        let note = core.thread_note(at);
         AgentQueue {
             agent: agent.key.clone(),
-            head: typed.then(|| core.queue_head(at)),
-            note: core.thread_note(at),
+            head: typed.then(|| core.queue_head_with(at, &note)),
+            note,
             next_waits: core.next_waits(at),
             stops_now: core.supports_live(at),
         }

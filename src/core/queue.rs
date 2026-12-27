@@ -54,6 +54,11 @@ pub(crate) fn wait_icon(after: crate::update_wait::AfterWait) -> Icon {
 impl Core {
     /// エージェントの順番待ちの見出し。予約の控えを見るので、呼ぶ側が先に `refresh_schedule_cache` を呼びます。
     pub(crate) fn queue_head(&self, index: usize) -> QueueHead {
+        self.queue_head_with(index, &self.thread_note(index))
+    }
+
+    /// `queue_head` と同じ見出しを、作ってある `thread_note` から作ります（次に届く依頼を選ぶのを 1 回で済ませる）。
+    pub(crate) fn queue_head_with(&self, index: usize, waits: &ThreadNote) -> QueueHead {
         let agent = &self.agents[index];
         if self.update_holds() {
             let after = self.hold_after();
@@ -85,11 +90,7 @@ impl Core {
             start = held;
             Some("queue_note_failed")
         } else if agent.waiting().any(|delivery| delivery.typed().is_some()) {
-            let next = self.steer_next(index);
-            sooner(
-                self.queue_note_last(index),
-                next == Some(Place::Conversation),
-            )
+            sooner(waits.note, waits.next == Some(Place::Conversation))
         } else {
             // 届いたか分からない依頼だけなら、待っている物は無い。
             None

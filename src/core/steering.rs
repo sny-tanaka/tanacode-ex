@@ -3,7 +3,7 @@
 use super::{ChatItem, Core, QueueEnd, TurnKind, of_delivery, unmentioned_note};
 use crate::{
     runtime,
-    steer::{self, Handing, News, Order, Writer},
+    steer::{self, Handing, News, Order},
     store::{Delivery, DeliveryReason},
 };
 
@@ -27,7 +27,7 @@ impl Core {
         let position = steer::pick(
             work,
             &agent.inbox,
-            |delivery| Writer::of(&self.delivery_task(delivery)),
+            |delivery| self.delivery_writer(delivery),
             |channel, post| self.steer_root(channel, post),
             crate::provider::steers_images(connection, model),
         )?;

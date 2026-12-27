@@ -16,5 +16,7 @@ agent_part! {
             /// 順番待ちの依頼の数。
             queued: usize = |agent| agent.waiting().count(),
         }
+        live {
+        }
     }
 }

@@ -57,13 +57,19 @@ macro_rules! public_part {
 
 /// エージェント 1 人の項目のまとまりを作ります。
 ///
-/// `copied` は [`crate::core::Agent`] の同じ名前の項目を複製し、`made` は計算します。毎回すべてを比べるので、会話の行の
-/// ような大きい物は入れません。
+/// - `copied`: [`crate::core::Agent`] の同じ名前の項目を複製します。
+/// - `made`: `Agent` の中だけで決まる値を計算します。
+/// - `live`: `Agent` を書き換えなくても変わる値です。停止の合図、MCP の接続、バックグラウンドのコマンドのように、ほかと
+///   共有する値（`Arc` の中の `Atomic` や `Mutex`）を読む物は、必ずここに入れます。公開のたびに全員の分を比べるので、
+///   軽い計算だけにします。
+///
+/// 会話の行のような大きい物は、どれにも入れません。
 macro_rules! agent_part {
     (
         $(#[$doc:meta])* $name:ident {
             copied { $($(#[$copied_doc:meta])* $copied:ident: $copied_type:ty,)* }
             made { $($(#[$made_doc:meta])* $made:ident: $made_type:ty = $make:expr,)* }
+            live { $($(#[$live_doc:meta])* $live:ident: $live_type:ty = $read:expr,)* }
         }
     ) => {
         $(#[$doc])*
@@ -71,6 +77,7 @@ macro_rules! agent_part {
         pub(crate) struct $name {
             $($(#[$copied_doc])* pub $copied: $copied_type,)*
             $($(#[$made_doc])* pub $made: $made_type,)*
+            $($(#[$live_doc])* pub $live: $live_type,)*
         }
 
         impl $name {
@@ -78,6 +85,7 @@ macro_rules! agent_part {
                 Self {
                     $($copied: _agent.$copied.clone(),)*
                     $($made: ($make as fn(&$crate::core::Agent) -> $made_type)(_agent),)*
+                    $($live: ($read as fn(&$crate::core::Agent) -> $live_type)(_agent),)*
                 }
             }
 
@@ -85,6 +93,7 @@ macro_rules! agent_part {
             pub(super) fn shows(&self, _agent: &$crate::core::Agent) -> bool {
                 $(self.$copied == _agent.$copied &&)*
                 $(self.$made == ($make as fn(&$crate::core::Agent) -> $made_type)(_agent) &&)*
+                $(self.$live == ($read as fn(&$crate::core::Agent) -> $live_type)(_agent) &&)*
                 true
             }
         }

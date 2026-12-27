@@ -30,10 +30,12 @@ agent_part! {
             browser_ask: Option<u64>,
         }
         made {
-            /// 停止を押して、終わるのを待っている。
-            stopping: bool = Agent::stopping,
             /// 許可か質問の答えを待っている（ブラウザでの操作待ちは除く）。
             waits_for_reply: bool = Agent::waits_for_reply,
+        }
+        live {
+            /// 停止を押して、終わるのを待っている。
+            stopping: bool = Agent::stopping,
         }
     }
 }

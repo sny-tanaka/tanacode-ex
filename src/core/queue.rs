@@ -1,7 +1,34 @@
 //! 順番待ちの依頼の見出しと、始まらない理由。Mac の入力欄の上の一覧と、スマホの会話の下の一覧で同じ物を使います。
 
 use super::Core;
-use crate::{icon_id::Icon, scheduled::By, store::Delivery};
+use crate::{icon_id::Icon, scheduled::By, steer::Place, store::Delivery};
+
+/// いまの作業が終わるのを待っている理由の、文言の鍵。
+const BUSY: &str = "queue_note_busy";
+
+/// いまの作業を待つ依頼でも、次の切れ目で届くなら（`steers`）、その理由に替えます。
+fn sooner(note: Option<&'static str>, steers: bool) -> Option<&'static str> {
+    if steers && note == Some(BUSY) {
+        return Some("queue_note_step");
+    }
+    note
+}
+
+/// 投稿から届いて順番を待つ依頼が、まだ始まらない理由（どのスレッドの分も答えられる形）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ThreadNote {
+    note: Option<&'static str>,
+    /// 次の切れ目で届く依頼の場所。
+    next: Option<Place>,
+}
+
+impl ThreadNote {
+    /// 根の投稿が `root` のスレッドに出す理由の、文言の鍵。
+    pub(crate) fn at(&self, root: &str) -> Option<&'static str> {
+        let here = matches!(&self.next, Some(Place::Thread { root: next, .. }) if next == root);
+        sooner(self.note, here)
+    }
+}
 
 /// 順番待ちの一覧の見出し。
 #[derive(Clone, Debug, PartialEq)]
@@ -58,7 +85,11 @@ impl Core {
             start = held;
             Some("queue_note_failed")
         } else if agent.waiting().any(|delivery| delivery.typed().is_some()) {
-            self.queue_note_last(index, None)
+            let next = self.steer_next(index);
+            sooner(
+                self.queue_note_last(index),
+                next == Some(Place::Conversation),
+            )
         } else {
             // 届いたか分からない依頼だけなら、待っている物は無い。
             None
@@ -71,19 +102,26 @@ impl Core {
         }
     }
 
-    /// 投稿から届いて順番を待つ依頼が、まだ始まらない理由の文の鍵。人の 1 対 1 の依頼を止めていても（`Agent::holds_typed`）、
-    /// 投稿の依頼は続けて始まるので、その理由は出しません。`queue_head` と同じく、予約の控えを先に新しくしておきます。
-    /// `root` は、順番待ちを出すスレッドの根の投稿。
+    /// 投稿から届いて順番を待つ依頼が、まだ始まらない理由の文の鍵。`root` は、順番待ちを出すスレッドの根の投稿。
     pub(crate) fn queue_note(&self, index: usize, root: &str) -> Option<&'static str> {
+        self.thread_note(index).at(root)
+    }
+
+    /// 投稿から届いて順番を待つ依頼が、まだ始まらない理由。人の 1 対 1 の依頼を止めていても（`Agent::holds_typed`）、
+    /// 投稿の依頼は続けて始まるので、その理由は出しません。`queue_head` と同じく、予約の控えを先に新しくしておきます。
+    pub(crate) fn thread_note(&self, index: usize) -> ThreadNote {
         if self.update_holds() {
-            return None;
+            return ThreadNote::default();
         }
-        self.queue_note_first(index)
-            .or_else(|| self.queue_note_last(index, Some(root)))
+        let first = self.queue_note_first(index);
+        ThreadNote {
+            note: first.or_else(|| self.queue_note_last(index)),
+            next: self.steer_next(index),
+        }
     }
 
     /// どの依頼も始められない理由（worktree の用意・先に送る予約）。
-    pub(crate) fn queue_note_first(&self, index: usize) -> Option<&'static str> {
+    fn queue_note_first(&self, index: usize) -> Option<&'static str> {
         if self.preparing_worktrees.contains(&self.agents[index].key) {
             Some("queue_note_worktree")
         } else if self.scheduled_ahead(&self.agents[index].key, &[By::UsageLimit]) {
@@ -96,16 +134,14 @@ impl Core {
     }
 
     /// `queue_note_first` のほかの理由（前のアプリの片付け・始められない設定・いまの作業）。
-    pub(crate) fn queue_note_last(&self, index: usize, root: Option<&str>) -> Option<&'static str> {
+    fn queue_note_last(&self, index: usize) -> Option<&'static str> {
         let agent = &self.agents[index];
         if (self.reaping)() {
             Some("queue_note_reaping")
         } else if self.stalled_inboxes.contains_key(&agent.key) {
             Some("queue_note_stalled")
-        } else if agent.busy && self.steers_next(index, root) {
-            Some("queue_note_step")
         } else {
-            agent.busy.then_some("queue_note_busy")
+            agent.busy.then_some(BUSY)
         }
     }
 

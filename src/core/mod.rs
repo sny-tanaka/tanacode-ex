@@ -118,7 +118,7 @@ pub(crate) use publish::{
 };
 #[cfg(test)]
 pub(crate) use publish::{PREVIEWS_MADE, post_in_history};
-pub(crate) use queue::{QueueHead, wait_icon};
+pub(crate) use queue::{QueueHead, ThreadNote, wait_icon};
 #[cfg(test)]
 pub(crate) use quit::CLEANUP_EXIT_WAIT;
 pub(crate) use quit::{QuitAnswer, Unsaved};

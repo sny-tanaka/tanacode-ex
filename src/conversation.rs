@@ -2472,7 +2472,7 @@ pub(super) fn tool_group(
     key: (u64, usize),
     rows: &[ToolRow],
     (open_groups, open_tools): (&mut HashSet<usize>, &mut HashSet<String>),
-    workflows: &HashMap<String, WorkflowView>,
+    workflows: &HashMap<String, Arc<WorkflowView>>,
     now: f64,
 ) {
     let open = open_groups.contains(&key.1);
@@ -2562,7 +2562,14 @@ pub(super) fn tool_group(
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = tokens::SP_4;
                 for row in shown {
-                    tool_card(ui, l, row, open_tools, workflows.get(&row.id), now);
+                    tool_card(
+                        ui,
+                        l,
+                        row,
+                        open_tools,
+                        workflows.get(&row.id).map(|view| &**view),
+                        now,
+                    );
                 }
             });
         });

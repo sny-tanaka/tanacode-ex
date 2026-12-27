@@ -59,7 +59,6 @@ pub(crate) struct ToolRow {
 }
 
 /// 会話に出すワークフローの進み具合（`run_workflow` の呼び出しごと）。
-#[derive(Clone)]
 pub(crate) struct WorkflowView {
     pub(crate) name: String,
     /// running・completed・failed・stopped。
@@ -490,7 +489,7 @@ pub(crate) struct Agent {
     /// 見ていない間に終わった。
     pub(crate) unread: bool,
     /// `run_workflow` の呼び出し（id）ごとの進み具合と、DB から読もうとした呼び出し。
-    pub(crate) workflows: Kept<HashMap<String, WorkflowView>>,
+    pub(crate) workflows: Kept<HashMap<String, Arc<WorkflowView>>>,
     pub(crate) workflows_loaded: HashSet<String>,
     /// Provider 側で続いている会話（Claude Code の会話の ID など）。次の依頼を続きから始めるのに使います。
     pub(crate) provider_session: Option<ProviderSession>,
@@ -1366,11 +1365,11 @@ impl Agent {
                 self.workflows_loaded.insert(tool_id.clone());
                 self.workflows.insert(
                     tool_id,
-                    WorkflowView {
+                    Arc::new(WorkflowView {
                         name,
                         status: status.to_owned(),
                         progress,
-                    },
+                    }),
                 );
             }
             // 投稿の依頼は画面（`TanacodeApp`）が先に受けるので、ここには届かない。

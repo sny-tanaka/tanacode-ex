@@ -109,11 +109,11 @@ fn 会話は出している物だけを公開し_行が変わらず印と時刻�
     assert_eq!(same_rows(app).times[1], 5);
     app.core.agents[1].workflows.insert(
         "wf".to_owned(),
-        crate::core::WorkflowView {
+        Arc::new(crate::core::WorkflowView {
             name: "review".to_owned(),
             status: "running".to_owned(),
             progress: Default::default(),
-        },
+        }),
     );
     app.update_public();
     assert_eq!(same_rows(app).workflows["wf"].status, "running");
@@ -130,6 +130,34 @@ fn 会話は出している物だけを公開し_行が変わらず印と時刻�
     let now = published(app, 1).unwrap();
     assert!(Arc::ptr_eq(&now.rows[0], &first.rows[0]));
     assert!(!Arc::ptr_eq(&now.rows[1], &first.rows[1]));
+
+    // 進み具合が届いたワークフローだけを替える。
+    let progress = |tool: &str| UiEvent::Workflow {
+        tool_id: tool.to_owned(),
+        name: tool.to_owned(),
+        status: "completed",
+        progress: Default::default(),
+    };
+    let l = app.core.l.clone();
+    app.core.agents[1].apply(progress("wf2"), 1.0, &l);
+    app.update_public();
+    let after = published(app, 1).unwrap();
+    assert!(Arc::ptr_eq(&after.workflows["wf"], &now.workflows["wf"]));
+    assert_eq!(after.workflows["wf2"].status, "completed");
+
+    // ほかの会話へ移ると、前の会話は公開から外れる。
+    app.select_agent(2);
+    harness.run_steps(2);
+    let app = harness.state_mut();
+    assert!(published(app, 1).is_none() && published(app, 2).is_some());
+    // チャンネルへ移っても、残るのは選んでいるマスターの会話だけ。
+    app.select_channel(0);
+    harness.run_steps(2);
+    let app = harness.state();
+    let keys: Vec<&str> = (app.public.talk.conversations.iter())
+        .map(|shown| shown.agent.as_str())
+        .collect();
+    assert_eq!(keys, [app.core.agents[0].key.as_str()]);
 }
 
 /// 公開した順番待ちの様子が、コアが答える物と同じか。
@@ -204,6 +232,32 @@ fn 順番待ちの様子は_動いているか待っているエージェント�
         .push_back(crate::steer::tests::typed("会話から"));
     same_queues(&mut app, &roots);
     assert!(app.public.queue(&key).unwrap().head.is_some());
+
+    // 渡している途中の依頼は、待っている物として数える。
+    let (answer, order) = tokio::sync::oneshot::channel();
+    app.steer_news(1, crate::steer::News::Next(answer));
+    assert!(app.core.agents[1].handing.is_some());
+    same_queues(&mut app, &roots);
+    let queue = app.public.queue(&key).unwrap();
+    assert_eq!(queue.note(&first), Some("queue_note_step"));
+    drop(order);
+    app.steer_news(1, crate::steer::News::Returned { refused: false });
+    same_queues(&mut app, &roots);
+
+    // 届いたか分からない依頼だけでも、見出しを出す。
+    let lost = crate::steer::tests::typed("届いたか分からない");
+    app.core.agents[2].unsure.push(lost);
+    same_queues(&mut app, &roots);
+    let other = app.core.agents[2].key.clone();
+    let queue = app.public.queue(&other).unwrap();
+    assert!(queue.head.as_ref().unwrap().note.is_none());
+
+    // 更新を待つ間は、見出しが替わり、スレッドの理由は出さない。
+    let resumes = std::mem::replace(&mut app.core.update_resumes, vec![key.clone()]);
+    assert!(app.core.update_holds());
+    same_queues(&mut app, &roots);
+    assert_eq!(app.public.queue(&key).unwrap().note(&first), None);
+    app.core.update_resumes = resumes;
 
     // エージェントを書き換えなくても、worktree の用意や予約で理由が変わる。
     app.core.preparing_worktrees.insert(key.clone());

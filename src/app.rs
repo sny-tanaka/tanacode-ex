@@ -6612,11 +6612,11 @@ impl TanacodeApp {
             };
             agent.workflows.insert(
                 tool_id,
-                WorkflowView {
+                Arc::new(WorkflowView {
                     name: run.name,
                     status: run.status,
                     progress: run.progress,
-                },
+                }),
             );
         }
     }
@@ -27464,7 +27464,7 @@ mod tests {
         };
         app.agent_mut().workflows.insert(
             "wf".to_owned(),
-            WorkflowView {
+            Arc::new(WorkflowView {
                 name: "review".to_owned(),
                 status: "running".to_owned(),
                 progress: Progress {
@@ -27476,7 +27476,7 @@ mod tests {
                         agent("verify:b", "Verify", "failed"),
                     ],
                 },
-            },
+            }),
         );
         app.tab = WorkbenchTab::Tasks;
         app.task_open = Some(tasks::TaskId {

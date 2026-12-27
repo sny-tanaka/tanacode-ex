@@ -35,24 +35,19 @@ impl Core {
         (agent.inbox.get(position) != agent.steer_later.as_ref()).then_some(position)
     }
 
-    /// 1 対 1 の会話の順番待ち（`root` があれば、そのスレッドの順番待ち）の先頭が、次の切れ目で届くか。
-    pub(crate) fn steers_next(&self, index: usize, root: Option<&str>) -> bool {
+    /// 次の切れ目で届く依頼の場所（渡している途中なら、その依頼）。無いか、投稿のスレッドが分からなければ `None`。
+    pub(crate) fn steer_next(&self, index: usize) -> Option<steer::Place> {
         let agent = &self.agents[index];
         let next = match &agent.handing {
-            Some(handing) => Some(&handing.delivery),
-            None => self
-                .steer_pick(index)
-                .and_then(|position| agent.inbox.get(position)),
+            Some(handing) => &handing.delivery,
+            None => agent.inbox.get(self.steer_pick(index)?)?,
         };
-        next.is_some_and(|delivery| match root {
-            None => delivery.typed().is_some(),
-            Some(root) => {
-                delivery.typed().is_none()
-                    && self
-                        .steer_root(&delivery.channel, &delivery.post)
-                        .as_deref()
-                        == Some(root)
-            }
+        if next.typed().is_some() {
+            return Some(steer::Place::Conversation);
+        }
+        Some(steer::Place::Thread {
+            channel: next.channel.clone(),
+            root: self.steer_root(&next.channel, &next.post)?,
         })
     }
 

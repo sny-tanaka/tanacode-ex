@@ -1,8 +1,8 @@
 //! 会話を読む側（段階 5 の C1）が使う、公開する項目。
 
 use crate::{
-    core::{Agent, ChatItem, Core, QueueHead, WorkflowView},
-    store::{Delivery, EntryMarks},
+    core::{Agent, ChatItem, Core, QueueHead, ThreadNote, WorkflowView},
+    store::EntryMarks,
 };
 use std::{collections::HashMap, sync::Arc};
 
@@ -56,7 +56,7 @@ pub(crate) struct Conversation {
     /// 行の ID と、引用した行。
     pub marks: Arc<EntryMarks>,
     /// ワークフローの進み具合（`run_workflow` の呼び出しごと）。
-    pub workflows: Arc<HashMap<String, WorkflowView>>,
+    pub workflows: Arc<HashMap<String, Arc<WorkflowView>>>,
     /// 公開したときの、`Core::agents` の位置（同じ物かを比べるときに、探さずに済ませる）。
     place: usize,
 }
@@ -108,10 +108,7 @@ pub(crate) struct AgentQueue {
     pub agent: String,
     /// 1 対 1 の順番待ちの一覧の見出し。人の依頼が待っていなければ `None`。
     pub head: Option<QueueHead>,
-    /// 投稿の依頼がまだ始まらない理由（文言の ID）。
-    note: Option<&'static str>,
-    /// 次の切れ目で届く投稿の依頼の、スレッドの根。
-    next_root: Option<String>,
+    note: ThreadNote,
     /// 今の作業を止めると、続けて始まる依頼がある。
     pub next_waits: bool,
     /// 停止を待つ間に、すぐ停止できる（CLI を起動したままにできる接続）。
@@ -122,10 +119,7 @@ impl AgentQueue {
     /// スレッド（根の ID）に出す、順番待ちの依頼がまだ始まらない理由（文言の ID）。`Core::queue_note` と同じです。
     #[allow(dead_code, reason = "スレッドの作業の行を置き換えるときに読む")]
     pub(crate) fn note(&self, root: &str) -> Option<&'static str> {
-        if self.note == Some("queue_note_busy") && self.next_root.as_deref() == Some(root) {
-            return Some("queue_note_step");
-        }
-        self.note
+        self.note.at(root)
     }
 }
 
@@ -137,16 +131,10 @@ fn queues(core: &Core) -> impl Iterator<Item = AgentQueue> {
     });
     active.map(|(at, agent)| {
         let typed = agent.queue_rows().any(|(row, _)| row.typed().is_some());
-        let handing = agent.handing.as_ref().map(|handing| &handing.delivery);
-        let next: Option<&Delivery> = handing.or_else(|| agent.inbox.get(core.steer_pick(at)?));
         AgentQueue {
             agent: agent.key.clone(),
             head: typed.then(|| core.queue_head(at)),
-            // どのスレッドでもない根で聞き、スレッドで変わる「次の切れ目で届く」は `next_root` で決める。
-            note: core.queue_note(at, ""),
-            next_root: next
-                .filter(|next| next.typed().is_none())
-                .and_then(|next| core.steer_root(&next.channel, &next.post)),
+            note: core.thread_note(at),
             next_waits: core.next_waits(at),
             stops_now: core.supports_live(at),
         }

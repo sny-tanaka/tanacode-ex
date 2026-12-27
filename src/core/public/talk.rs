@@ -128,6 +128,8 @@ pub(crate) struct Conversation {
     /// 会話の行と、その番号（`ChatItems::rev`）。
     pub rows: Arc<Vec<Arc<ChatItem>>>,
     pub rev: u64,
+    /// 行ごとの番号（`ChatItems::serials`）。
+    pub serials: Arc<Vec<u64>>,
     /// 行を書いた時刻。加えたばかりの行の分は、まだ無いことがあります。
     pub times: Arc<Vec<u64>>,
     /// 行の ID と、引用した行。
@@ -144,6 +146,7 @@ impl Conversation {
             agent: agent.key.clone(),
             rows: agent.items.share(),
             rev: agent.items.rev(),
+            serials: agent.items.serials(),
             times: agent.item_times.share(),
             marks: agent.item_marks.share(),
             workflows: agent.workflows.share(),

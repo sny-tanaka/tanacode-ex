@@ -449,11 +449,11 @@ fn 行に付ける_id_は_画面に出した行だけに付き_先に付いた�
     ]
     .into();
     app.update_public();
-    let rows = app.snapshot().conversation(&key).unwrap().rows.clone();
-    let name = |row: &Arc<ChatItem>, id: &str| {
+    let rows = app.snapshot().conversation(&key).unwrap().serials.clone();
+    let name = |row: u64, id: &str| {
         Command::Talk(TalkCommand::NameItem {
             agent: key.clone(),
-            row: Arc::clone(row),
+            row,
             id: id.to_owned(),
             quoted: true,
         })
@@ -464,12 +464,77 @@ fn 行に付ける_id_は_画面に出した行だけに付き_先に付いた�
             mark.and_then(|mark| mark.id.clone())
         })
     };
-    app.request(name(&rows[1], "a"));
+    app.request(name(rows[1], "a"));
     assert_eq!(ids(&app), [None, Some("a".to_owned())]);
-    app.request(name(&rows[1], "b"));
+    app.request(name(rows[1], "b"));
     assert_eq!(ids(&app), [None, Some("a".to_owned())]);
-    // 書き換わった行と、無くなった行には付けない。
-    app.core.agents[1].items[0] = ChatItem::User("いいえ".to_owned());
-    app.request(name(&rows[0], "c"));
-    assert_eq!(ids(&app), [None, Some("a".to_owned())]);
+    // 前に付いていた物を知らせる。
+    let named = TalkEffect::ItemNamed {
+        agent: key.clone(),
+        id: "b".to_owned(),
+        named: "a".to_owned(),
+    };
+    assert_eq!(app.core.take_effects(), [Effect::Talk(named)]);
+    // 無くなった行の分は、同じ位置に来た別の行にも付けない。
+    app.core.agents[1].remove_item(0);
+    app.request(name(rows[0], "c"));
+    assert_eq!(ids(&app), [Some("a".to_owned()), None]);
+}
+
+/// コアが別のスレッドで動くと、引用してから ID が付くまでに続きが届くことがある。
+#[test]
+fn 書いている途中の返事の引用は_続きが届いた後でも前に行が増えても_同じ行を指す() {
+    let (mut app, _, _dir) = app();
+    app.select_agent(1);
+    let key = app.core.agents[1].key.clone();
+    let reply = |text: &str| ChatItem::Assistant {
+        text: text.to_owned(),
+        label: String::new(),
+    };
+    app.core.agents[1].items = vec![reply("途中")].into();
+    app.update_public();
+    let public = app.snapshot();
+    let old = public.conversation(&key).unwrap();
+    // 頼む前に、コアの側だけで続きと前の行が届いた。
+    if let Some(ChatItem::Assistant { text, .. }) = app.core.agents[1].items.last_mut() {
+        text.push_str("の続き");
+    }
+    let head = [ChatItem::User("前の話".to_owned())];
+    app.core.agents[1].items.prepend(head.into_iter());
+    app.request(Command::Talk(TalkCommand::NameItem {
+        agent: key.clone(),
+        row: old.serials[0],
+        id: "quoted".to_owned(),
+        quoted: true,
+    }));
+    app.update_public();
+    let public = app.snapshot();
+    let now = public.conversation(&key).unwrap();
+    assert_eq!(now.rows.len(), now.serials.len());
+    assert_eq!(now.marks.get(&0), None);
+    assert_eq!(now.marks[&1].id.as_deref(), Some("quoted"));
+    assert!(matches!(&*now.rows[1], ChatItem::Assistant { text, .. } if text == "途中の続き"));
+}
+
+#[test]
+fn 先に別の_id_が付いていた行の引用とメニューは_付いている_id_に替わる() {
+    let (mut app, _, _dir) = app();
+    let key = app.core.agents[1].key.clone();
+    let quote = |post: &str| PostQuote {
+        post: post.to_owned(),
+        part: None,
+    };
+    let place = composer::ComposerKey::Agent(key.clone());
+    for (held, left) in [("asked", "named"), ("other", "other")] {
+        app.quotes.insert(place.clone(), quote(held));
+        app.agent_views.of_mut(&key).menu_item = Some((held.to_owned(), true));
+        app.show_talk_effect(TalkEffect::ItemNamed {
+            agent: key.clone(),
+            id: "asked".to_owned(),
+            named: "named".to_owned(),
+        });
+        assert_eq!(app.quotes[&place], quote(left));
+        let menu = app.agent_views.of(&key).menu_item.clone();
+        assert_eq!(menu, Some((left.to_owned(), true)));
+    }
 }

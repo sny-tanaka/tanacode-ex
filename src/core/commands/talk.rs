@@ -1,13 +1,12 @@
 //! 会話を読む側の操作。
 
 use crate::{
-    core::{ChatItem, Core, Effect, Failure, Shown},
+    core::{Core, Effect, Failure, Shown},
     elicitation,
     permission::PermissionAnswer,
     question,
     runtime::Request,
 };
-use std::sync::Arc;
 
 #[derive(Debug)]
 pub(crate) enum TalkCommand {
@@ -31,10 +30,11 @@ pub(crate) enum TalkCommand {
     },
     /// エージェント（ID）の質問（番号）を、答えずに取り下げる。
     DismissQuestion { agent: String, card: u64 },
-    /// エージェント（ID）の会話の行に、引用とメニューが指すための ID を付ける。引用するなら（`quoted`）、その場で保存する。
+    /// エージェント（ID）の会話の行（`ChatItems::serials` の番号）に、引用とメニューが指すための ID を付ける。
+    /// 引用するなら（`quoted`）、その場で保存する。
     NameItem {
         agent: String,
-        row: Arc<ChatItem>,
+        row: u64,
         id: String,
         quoted: bool,
     },
@@ -47,6 +47,12 @@ pub(crate) enum TalkCommand {
 /// 画面だけができることの依頼。`src/screen_effects/talk.rs` が行う。
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum TalkEffect {
+    /// 会話の行に付けるよう頼まれた ID `id` より先に、`named` が付いていた。欄の引用とメニューを `named` に替える。
+    ItemNamed {
+        agent: String,
+        id: String,
+        named: String,
+    },
     /// 投稿（ID）のカードに答えたので、書きかけの回答を捨てる。
     CardAnswered(String),
 }
@@ -93,10 +99,16 @@ impl Core {
             } => {
                 // もう無い行への引用は、「会話に残っていない」と出る。
                 if let Some(index) = self.agent_index(&agent)
-                    && self.agents[index].name_item(&row, &id)
-                    && quoted
+                    && let Some(named) = self.agents[index].name_item(row, &id)
                 {
-                    self.save_agent(index);
+                    if named != id {
+                        let named = named.to_owned();
+                        let effect = TalkEffect::ItemNamed { agent, id, named };
+                        self.effects.push(Effect::Talk(effect));
+                    }
+                    if quoted {
+                        self.save_agent(index);
+                    }
                 }
             }
             TalkCommand::Compact(agent) => {

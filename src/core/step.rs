@@ -43,6 +43,8 @@ impl Core {
         self.put_off_judging();
         let quit = close.map(|unsaved| self.answer_close(shown.now, &unsaved));
         self.tick(&shown, secs);
+        // エージェントが作業の途中で加えた予約も、変わった回に画面へ出す。
+        self.refresh_schedule_cache();
         Stepped {
             files_changed,
             quit,

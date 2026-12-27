@@ -71,9 +71,9 @@ pub(crate) use attached::{card_line, info_line, shown_in};
 pub(crate) use channels::ChannelDraft;
 pub(crate) use clock::{Clock, SYNC_TICK};
 pub(crate) use commands::{
-    ChannelsCommand, ChannelsEffect, Command, InputCommand, InputEffect, InputPlace, ListsCommand,
-    ListsEffect, Returned, ReturnedFiles, ReturnedInput, SettingsCommand, SettingsEffect,
-    TalkEffect,
+    CLICK_SHIELD_SECS, ChannelsCommand, ChannelsEffect, Command, InputCommand, InputEffect,
+    InputPlace, ListsCommand, ListsEffect, Returned, ReturnedFiles, ReturnedInput, SettingsCommand,
+    SettingsEffect, TalkEffect,
 };
 #[cfg(test)]
 pub(crate) use config::RestartReply;
@@ -126,7 +126,7 @@ pub(crate) use quit::{QuitAnswer, Unsaved};
 pub(crate) use quotes::{People, QuoteView, Rows, for_phone, row_name};
 #[cfg(test)]
 pub(crate) use resumes::usage_limit_notice;
-pub(crate) use schedule::ScheduleChange;
+pub(crate) use schedule::{ScheduleChange, usage_resume_times};
 pub(crate) use sending::{Attachment, Called, Hold, Outgoing, Placed, QUEUE_HEAD, persona_tools};
 pub(crate) use settings::StampDraft;
 pub(crate) use start::MAX_TITLE_CHARS;
@@ -334,7 +334,7 @@ pub(crate) struct Core {
     /// 出し、始められたらそのエージェントの組を外します（`note_start_refused`）。
     pub schedule_refused: HashSet<(String, &'static str)>,
     /// 画面に出す予約（保存先を書き換えた回数と、全員の分）。毎フレーム読まないよう取っておきます。
-    pub schedule_cache: (u64, Vec<Message>),
+    pub schedule_cache: (u64, Arc<Vec<Message>>),
     /// 画面に出す予約した投稿（保存先を書き換えた回数と、全チャンネルの分）。
     pub schedule_post_cache: (u64, Vec<ScheduledPost>),
     /// エージェントが自分で予約した起こしの、予約したときのきっかけの投稿（予約の ID ごと）。
@@ -609,7 +609,7 @@ impl Core {
             scheduled,
             schedule_checked: 0,
             schedule_refused: HashSet::new(),
-            schedule_cache: (u64::MAX, Vec::new()),
+            schedule_cache: (u64::MAX, Arc::default()),
             schedule_post_cache: (u64::MAX, Vec::new()),
             wakeup_origins: HashMap::new(),
             wakeup_revision: u64::MAX,

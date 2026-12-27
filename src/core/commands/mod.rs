@@ -11,7 +11,8 @@ mod talk;
 
 pub(crate) use channels::{ChannelsCommand, ChannelsEffect};
 pub(crate) use input::{
-    InputCommand, InputEffect, InputPlace, Returned, ReturnedFiles, ReturnedInput,
+    CLICK_SHIELD_SECS, InputCommand, InputEffect, InputPlace, Returned, ReturnedFiles,
+    ReturnedInput,
 };
 pub(crate) use lists::{ListsCommand, ListsEffect};
 pub(crate) use settings::{SettingsCommand, SettingsEffect};

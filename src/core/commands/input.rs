@@ -1,11 +1,18 @@
 //! 入力欄から送る側の操作。
 
 use crate::{
+    attachment::MAX_IMAGES,
     channel::PostQuote,
-    core::{Attachment, Core, Failure, ScheduleChange, Shown},
+    core::{Attachment, Core, Effect, Failure, QueueEnd, ScheduleChange, Shown, of_delivery},
     judge::TextPart,
+    remote_app::QueueAction,
+    scheduled::By,
+    store::{self, Delivery},
 };
 use std::{collections::HashSet, path::PathBuf};
+
+/// 並びが動いた直後や次の作業が始まった直後に、続けて押した 2 回目を受けない時間（秒）。
+pub(crate) const CLICK_SHIELD_SECS: f64 = 0.8;
 
 #[derive(Debug)]
 pub(crate) enum InputCommand {
@@ -19,6 +26,29 @@ pub(crate) enum InputCommand {
         /// 下書きの画像を、すべてファイルに書けた。
         written: bool,
     },
+    /// 予約の時刻を変える。
+    MoveScheduled { id: String, at: u64 },
+    /// 予約を取り消す。人が入れた物は、入力欄に戻す。
+    CancelScheduled { id: String },
+    /// 順番待ちの依頼 `id` を取り消し、入力欄に戻す。`attached` は、欄に今ある添付の数。
+    CancelQueued {
+        agent: String,
+        id: String,
+        attached: usize,
+    },
+    /// 失敗して止めている依頼を始める（`id` は先頭の依頼）。
+    StartQueued { agent: String, id: String },
+    /// 届いたか分からない依頼を、もう一度送る。
+    ResendQueued { agent: String, id: String },
+    /// 途中で止まった作業を続けるか、そのままにするか。
+    AnswerOffer { agent: String, resume: bool },
+    /// 入力欄から作業 `run` を中断する。`held` は、キーを押し続けている間のくり返し。`at` は、押した画面の時刻。
+    Stop {
+        agent: String,
+        run: String,
+        held: bool,
+        at: f64,
+    },
     /// 最初の案内で選んだ作業フォルダを、既定にする。
     SetFirstFolder(PathBuf),
 }
@@ -31,13 +61,6 @@ pub(crate) enum InputEffect {
     /// 予約が変わったので、予約から作った文を捨てる。
     ScheduleChanged(ScheduleChange),
     /// 取り消した物か断った物を、入力欄に戻す。画面は、受け取ったその場で下書きに保存する。
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "使うのは、送信と取り消しを操作に置き換える C2 と B"
-        )
-    )]
     Return(Box<ReturnedInput>),
 }
 
@@ -92,13 +115,6 @@ pub(crate) enum Returned {
 
 /// 戻す添付。
 #[derive(Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "使うのは、送信と取り消しを操作に置き換える C2 と B"
-    )
-)]
 pub(crate) enum ReturnedFiles {
     /// 保存先にある物の名前と、そのうち画像の元の名前（分からなければ空）。画面が開き直す。
     Stored {
@@ -116,7 +132,44 @@ impl Core {
         _shown: &mut Shown,
     ) -> Result<(), Failure> {
         match command {
-            InputCommand::SendScheduled { id } => self.send_scheduled(&id),
+            InputCommand::SendScheduled { id } => {
+                let agent = self.scheduled.get(&id).map(|message| message.agent);
+                self.send_scheduled(&id);
+                // 押したら、会話を一番下へ動かす。
+                if let Some(index) = agent.and_then(|agent| self.agent_index(&agent)) {
+                    self.agents[index].latest += 1;
+                }
+            }
+            InputCommand::MoveScheduled { id, at } => {
+                if self
+                    .scheduled
+                    .reschedule(&id, at, store::now_secs())
+                    .is_err()
+                {
+                    self.refuse(self.l.t("schedule_past"));
+                }
+            }
+            InputCommand::CancelScheduled { id } => self.cancel_scheduled(&id),
+            InputCommand::CancelQueued {
+                agent,
+                id,
+                attached,
+            } => self.cancel_queued(&agent, &id, attached),
+            InputCommand::StartQueued { agent, id } => {
+                self.on_queue(&agent, &QueueAction::Start { id });
+            }
+            InputCommand::ResendQueued { agent, id } => {
+                self.on_queue(&agent, &QueueAction::Resend { id });
+            }
+            InputCommand::AnswerOffer { agent, resume } => {
+                self.on_queue(&agent, &QueueAction::Offer { resume });
+            }
+            InputCommand::Stop {
+                agent,
+                run,
+                held,
+                at,
+            } => self.stop_from_composer(&agent, &run, held, at),
             InputCommand::SaveDrafts {
                 drafts,
                 returned,
@@ -130,7 +183,109 @@ impl Core {
                 }
             }
         }
+        // 予約を変えていれば、すぐに一覧に出す。
+        self.refresh_schedule_cache();
         Ok(())
+    }
+
+    /// 順番待ちの操作のうち、スマホと同じ物を行います。
+    fn on_queue(&mut self, agent: &str, action: &QueueAction) {
+        if let Some(index) = self.agent_index(agent) {
+            self.answer_queue_request(index, action);
+        }
+    }
+
+    /// 予約を取り消します。もう送っていれば、何もしません（文が 2 か所に出ない）。
+    fn cancel_scheduled(&mut self, id: &str) {
+        let parts = self.scheduled.parts(id);
+        let Some(message) = self.scheduled.remove(id) else {
+            return;
+        };
+        match message.by {
+            // 再開を待って止めていた受け箱を動かす。
+            By::UsageLimit | By::Update | By::Resume => self.resume_inbox = true,
+            By::User => self.return_input(ReturnedInput {
+                place: InputPlace::Agent(message.agent),
+                at: Returned::Back,
+                inserted: parts.inserted(),
+                text: message.text,
+                pastes: Vec::new(),
+                files: ReturnedFiles::Held(Vec::new()),
+                quote: message.quote,
+            }),
+            By::Agent | By::Background => {}
+        }
+    }
+
+    /// 順番待ちの依頼を取り消し、書き直して送れるよう、文と添付を入力欄に戻します。戻すと 1 回に添えられる数を超えるなら、
+    /// 何も失わないよう、取り消さずに知らせます。もう始まった物、接続に渡している途中の物、取り消した物には、何もしません
+    /// （文が 2 か所に出ない）。
+    fn cancel_queued(&mut self, agent: &str, id: &str, attached: usize) {
+        let Some(index) = self.agent_index(agent) else {
+            return;
+        };
+        let named = |delivery: &Delivery| delivery.typed().is_some_and(|typed| typed.id == id);
+        let found = &self.agents[index];
+        let mut rows = found.unsure.iter().chain(&found.inbox);
+        let Some(count) = rows.find(|d| named(d)).map(|d| d.images.len()) else {
+            return;
+        };
+        // 欄が空なら、数を超えていても全部を戻す（スマホからの依頼は数で断らないので、断ると取り消せなくなる）。
+        if count > 0 && attached > 0 && attached + count > MAX_IMAGES {
+            let text = self.l.t("attach_restore_too_many");
+            let text = text.replace("{n}", &MAX_IMAGES.to_string());
+            self.effects.push(Effect::Warning(text));
+            return;
+        }
+        // 届いたか分からない依頼は、取り消すと決まってから受け箱に移す。先に移すと、断った後に自動で始まり、2 度届く。
+        self.agents[index].requeue_unsure(id);
+        let inbox = &mut self.agents[index].inbox;
+        let position = inbox.iter().position(named);
+        let Some(delivery) = position.and_then(|position| inbox.remove(position)) else {
+            return;
+        };
+        self.note_queue_end(id.to_owned(), QueueEnd::Cancelled);
+        self.save_agent(index);
+        let image_names = delivery.typed().map(|typed| typed.image_names.clone());
+        self.return_input(ReturnedInput {
+            place: InputPlace::Agent(agent.to_owned()),
+            at: Returned::Back,
+            inserted: delivery.parts.inserted(),
+            pastes: Vec::new(),
+            quote: of_delivery(&delivery),
+            files: ReturnedFiles::Stored {
+                names: delivery.images,
+                image_names: image_names.unwrap_or_default(),
+            },
+            text: delivery.text,
+        });
+    }
+
+    fn return_input(&mut self, returned: ReturnedInput) {
+        self.effects
+            .push(Effect::Input(InputEffect::Return(Box::new(returned))));
+    }
+
+    /// 入力欄の中断（ボタン、Esc）。止めた作業の後に次が始まった直後の中断は、前の作業へ続けて押した 2 回目なので受けません。
+    /// 同じ作業への 2 回目は効かせます（待たずに CLI ごと止める）。押し続けたキーのくり返しは、その作業を押して止めていた
+    /// ときだけ受けます（押しっぱなしで、始まった次の作業まで止めない）。
+    fn stop_from_composer(&mut self, agent: &str, run: &str, held: bool, at: f64) {
+        let Some(index) = self.agent_index(agent) else {
+            return;
+        };
+        let agent = &mut self.agents[index];
+        let just_began = agent.follows_stop
+            && agent
+                .run_started
+                .is_some_and(|started| at - started < CLICK_SHIELD_SECS);
+        let carried_over = held && !agent.stop_pressed;
+        // 押してから届くまでに、次の作業が始まっていた。
+        let another = agent.run_id != run;
+        if just_began || carried_over || another {
+            return;
+        }
+        agent.stop_pressed = true;
+        self.cancel_agent(index);
     }
 
     /// 下書きを保存し、どの下書きも指さなくなった画像を消します。戻した画像の写しは、画像も下書きに書けたときだけ消し、

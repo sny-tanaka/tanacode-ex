@@ -13,7 +13,7 @@ use crate::core::usage::{
 use crate::core::{
     Agent, ArchiveCause, ArchivedAgent, BODY_PREVIEW_CHARS, CardPost, CardReply, ChatItem, Command,
     Core, Effect, Failure, Followers, Invited, KeptPosts, MAX_TITLE_CHARS, MasterSwapBlock,
-    NewPost, NoticeTarget, OpenConversations, PostChangeError, PostImages, QueueEnd, QuitAnswer,
+    NewPost, NoticeTarget, OpenConversations, PostChangeError, PostImages, QuitAnswer,
     RestoreRefusal, SYNC_TICK, ScheduleChange, Screen, SecretCard, Shown, Stored, ToolRow,
     ToolState, TurnKind, ViewedPlace, WaitingSkill, WantError, Widening, WorkflowView, aside_title,
     background_news_text, body_preview, command_detail, entry, first_line, head_hidden,
@@ -25,6 +25,7 @@ use crate::core::{
     StampDraft, agent_settings, elicitation_problem, failure_reason, import_folder, localized_text,
     template_avatar,
 };
+use crate::core::{CLICK_SHIELD_SECS, usage_resume_times};
 use crate::core::{
     ChannelsCommand, ChannelsEffect, InputCommand, InputEffect, InputPlace, ListsCommand,
     ListsEffect, ReadBottom, Returned, ReturnedFiles, ReturnedInput, SettingsCommand,
@@ -447,8 +448,7 @@ struct CardForm {
 /// 飛んで着いた投稿を光らせる時間と、そのうち薄くなり始めるまでの時間（秒）。
 const FLASH_SECS: f64 = 1.0;
 const FLASH_HOLD_SECS: f64 = 0.5;
-/// 並びが動く操作のあと、同じ場所の 2 回目のクリックを受けない時間と、その面の一辺（`shield_click`）。
-const CLICK_SHIELD_SECS: f64 = 0.8;
+/// 並びが動く操作のあと、`CLICK_SHIELD_SECS` の間 2 回目のクリックを受けない面の一辺（`shield_click`）。
 const CLICK_SHIELD_SIZE: f32 = 24.0;
 
 /// 入力欄から送る物。画面が 1 つにまとめて渡します。
@@ -2516,10 +2516,6 @@ impl TanacodeApp {
         self.on_core(|core| core.start_compaction(index, request, notice, &shown))
     }
 
-    fn resume_interrupted(&mut self, index: usize) {
-        self.on_core(|core| core.resume_interrupted(index));
-    }
-
     fn cancel_agent(&mut self, index: usize) {
         self.on_core(|core| core.cancel_agent(index));
     }
@@ -2600,14 +2596,6 @@ impl TanacodeApp {
 
     fn answer_card(&mut self, index: usize, post: &str, reply: CardReply) {
         self.on_core(|core| core.answer_card(index, post, reply));
-    }
-
-    fn resend_unsure(&mut self, index: usize, id: &str) {
-        self.on_core(|core| core.resend_unsure(index, id));
-    }
-
-    fn release_typed(&mut self, index: usize) {
-        self.on_core(|core| core.release_typed(index));
     }
 
     fn start_run(
@@ -6382,24 +6370,22 @@ impl TanacodeApp {
         }
     }
 
-    /// 入力欄の中断（ボタン・Esc）。止めた作業のあとに次が始まった直後（`CLICK_SHIELD_SECS`）の中断は、前の作業へ続けて押した
-    /// 2 回目なので受けない。同じ作業への 2 回目は効かせる（待たずに CLI ごと止める）。押し続けたキーのくり返しは、その作業を
-    /// 押して止めていたときだけ受ける（押しっぱなしで、始まった次の作業まで止めない）。
+    /// 入力欄の中断（ボタン・Esc）。続けて押した 2 回目を受けるかは、コアが決めます。
     fn stop_from_composer(&mut self, press: composer::StopPress, now: f64) {
-        let agent = self.agent_mut();
-        let just_began = agent.follows_stop
-            && agent
-                .run_started
-                .is_some_and(|started| now - started < CLICK_SHIELD_SECS);
-        let carried_over = press == composer::StopPress::Held && !agent.stop_pressed;
-        if just_began || carried_over {
-            return;
+        let public = self.snapshot();
+        let agent = self.current_agent().and_then(|key| public.agent(key));
+        if let Some(agent) = agent {
+            self.request(Command::Input(InputCommand::Stop {
+                agent: agent.key.clone(),
+                run: agent.input.run_id.clone(),
+                held: press == composer::StopPress::Held,
+                at: now,
+            }));
         }
-        agent.stop_pressed = true;
-        self.cancel();
     }
 
     /// 選んでいるエージェントの作業を中断します。
+    #[cfg(test)]
     fn cancel(&mut self) {
         self.cancel_agent(self.current());
     }
@@ -10117,7 +10103,6 @@ impl TanacodeApp {
         let current = self.current();
         let can_schedule = !self.agent_view(current).input.trim().is_empty() || !pastes.is_empty();
         let can_send = (can_schedule || has_comments) && !self.attachments_copying(&key);
-        self.refresh_schedule_cache();
         let next_waits = self.core.next_waits(current);
         let no_avatar = |_: &Ui, _: Rect, _: &Member| {};
         self.give_focus(ui, &key, input_id);
@@ -10514,8 +10499,7 @@ impl TanacodeApp {
 
     /// 利用枠からの再開を待っているエージェントと、その時刻（左の一覧の印）。
     fn usage_resume_times(&mut self) -> HashMap<String, u64> {
-        self.refresh_schedule_cache();
-        self.core.usage_resume_times()
+        usage_resume_times(&self.snapshot().input.schedule)
     }
 
     /// 開いた直後、まだ何も始めないうちに、前回止まった作業を読みます。
@@ -10534,12 +10518,13 @@ impl TanacodeApp {
     /// 入力欄の上に、選んでいるエージェントへの予約を並べます（ComposerTray の一覧の箱）。
     fn scheduled_list(&mut self, ui: &mut Ui) {
         use crate::scheduled::State;
-        let key = self.agent().key.clone();
-        self.refresh_schedule_cache();
-        let messages: Vec<_> = self
-            .core
-            .schedule_cache
-            .1
+        let Some(key) = self.current_agent().map(str::to_owned) else {
+            return;
+        };
+        let public = self.snapshot();
+        let messages: Vec<_> = public
+            .input
+            .schedule
             .iter()
             .filter(|message| message.agent == key)
             .cloned()
@@ -10604,38 +10589,15 @@ impl TanacodeApp {
         match action {
             Some(composer::TrayAction::Button(index, ScheduleButton::SendNow)) => {
                 let id = messages[index].id.clone();
-                let _ = self.command(Command::Input(InputCommand::SendScheduled { id }));
-                self.agent_mut().latest += 1;
+                self.request(Command::Input(InputCommand::SendScheduled { id }));
             }
             Some(composer::TrayAction::Schedule(index, _, at)) => {
-                if self
-                    .core
-                    .scheduled
-                    .reschedule(&messages[index].id, at, now)
-                    .is_err()
-                {
-                    self.notify_error(l.t("schedule_past"));
-                }
+                let id = messages[index].id.clone();
+                self.request(Command::Input(InputCommand::MoveScheduled { id, at }));
             }
             Some(composer::TrayAction::Button(index, ScheduleButton::Cancel)) => {
-                let parts = self.core.scheduled.parts(&messages[index].id);
-                let removed = self.core.scheduled.remove(&messages[index].id);
-                if removed
-                    .as_ref()
-                    .is_some_and(|m| matches!(m.by, By::UsageLimit | By::Update | By::Resume))
-                {
-                    // 再開を待って止めていた受け箱を動かす。
-                    self.core.resume_inbox = true;
-                }
-                if let Some(message) = removed
-                    && message.by == By::User
-                {
-                    // 人の予約は入力欄に戻す（書き直して送れるように）。書きかけがあれば改行で後ろに足す。
-                    let current = self.current();
-                    let key = ComposerKey::Agent(self.core.agents[current].key.clone());
-                    self.append_input(&key, &message.text, parts.inserted());
-                    self.restore_entry_quote(current, message.quote);
-                }
+                let id = messages[index].id.clone();
+                self.request(Command::Input(InputCommand::CancelScheduled { id }));
             }
             Some(composer::TrayAction::Button(_, ScheduleButton::Move))
             | Some(composer::TrayAction::Open(_))
@@ -10647,10 +10609,13 @@ impl TanacodeApp {
     /// （`By::Resume`）を入れて、手が空き次第送る（アップデートのあとの続きと同じ予約の道。受け箱のメンションは続きのあと）。
     /// 「このままにする」で消す。
     fn resume_offer_banner(&mut self, ui: &mut Ui) {
-        let agent = self.agent();
-        if !agent.resume_offer || agent.busy || agent.archived {
+        let public = self.snapshot();
+        let offered =
+            |agent: &&Arc<AgentHead>| agent.input.resume_offer && !agent.busy && !agent.archived;
+        let agent = self.current_agent().and_then(|key| public.agent(key));
+        let Some(agent) = agent.filter(offered) else {
             return;
-        }
+        };
         let text = self.public.l.t("interrupted_offer");
         let keep = self.public.l.t("interrupted_offer_dismiss");
         let resume = self.public.l.t("interrupted_offer_resume");
@@ -10664,11 +10629,11 @@ impl TanacodeApp {
                     status_ui::BannerAction::new(Icon::Play, &resume, ButtonTone::Primary),
                 ],
             );
-        let current = self.current();
-        match clicked {
-            Some(0) => self.release_typed(current),
-            Some(1) => self.resume_interrupted(current),
-            _ => {}
+        if let Some(clicked) = clicked {
+            self.request(Command::Input(InputCommand::AnswerOffer {
+                agent: agent.key.clone(),
+                resume: clicked == 1,
+            }));
         }
     }
 
@@ -10747,45 +10712,12 @@ impl TanacodeApp {
     /// 人が送り、順番を待っている依頼の一覧（予約の行と同じ所。作業中・worktree の用意・アップデートの区切りなどを待つ物）。
     /// 取り消すと（確認なし）受け箱から外し、文と添付を入力欄に戻します（書き直して送れるように）。
     fn queue_list(&mut self, ui: &mut Ui) {
-        struct Queued {
-            id: String,
-            text: String,
-            tip: String,
-            icon: Option<Icon>,
-            leaving: bool,
-            handing: bool,
-            unsure: bool,
-        }
-        let queued: Vec<Queued> = self
-            .agent()
-            .queue_rows()
-            .filter_map(|(delivery, unsure)| {
-                let typed = delivery.typed()?;
-                let text = self.core.queued_text(delivery);
-                let quote = entry_quote::of_delivery(delivery);
-                // 引用した行は、乗せると出る全文の頭に書く（取り消すと一緒に戻る物が分かるように）。
-                let tip = match &quote {
-                    Some(quote) => {
-                        let view = self.core.entry_quote_view(self.current(), quote);
-                        format!("{}\n{text}", view.boxed_label(&self.public.l))
-                    }
-                    None => text.clone(),
-                };
-                // 行には文の 1 行目だけが出るので、添付と引用があることは印で示す（両方あれば添付）。
-                let icon = (!delivery.images.is_empty())
-                    .then_some(Icon::Paperclip)
-                    .or(quote.map(|_| Icon::Quote));
-                Some(Queued {
-                    id: typed.id.clone(),
-                    text,
-                    tip,
-                    icon,
-                    leaving: typed.leaving.is_some(),
-                    handing: self.agent().hands_over(&typed.id),
-                    unsure,
-                })
-            })
-            .collect();
+        let Some(agent) = self.current_agent().map(str::to_owned) else {
+            return;
+        };
+        let current = self.current();
+        let public = self.snapshot();
+        let queued = public.input.queued.rows(&agent);
         if queued.is_empty() {
             return;
         }
@@ -10794,7 +10726,9 @@ impl TanacodeApp {
             .iter()
             .map(|row| composer::TrayRow {
                 id: Some(egui::Id::unique(("queued_row", &row.id))),
-                icon: row.icon,
+                // 行には文の 1 行目だけが出るので、添付と引用があることはアイコンで示す（両方あれば添付）。
+                icon: (row.attached.then_some(Icon::Paperclip))
+                    .or(row.quote.as_ref().map(|_| Icon::Quote)),
                 // スマホが取り消して、受け取るのを待っている物は始めない（スマホが戻らなければ、ここで取り消せる）。
                 lead: if row.unsure {
                     Some(l.t("queue_unsure"))
@@ -10804,7 +10738,14 @@ impl TanacodeApp {
                 missed: false,
                 status: None,
                 text: row.text.clone(),
-                tip: row.tip.clone(),
+                // 引用した行は、乗せると出る全文の頭に書く（取り消すと一緒に戻る物が分かるように）。
+                tip: match &row.quote {
+                    Some(quote) => {
+                        let view = self.core.entry_quote_view(current, quote);
+                        format!("{}\n{}", view.boxed_label(&l), row.text)
+                    }
+                    None => row.text.clone(),
+                },
                 buttons: row
                     .unsure
                     .then(|| composer::TrayButton {
@@ -10829,10 +10770,8 @@ impl TanacodeApp {
             })
             .collect();
         // 見出しに、何を待っているかを出す。
-        let current = self.current();
-        self.refresh_schedule_cache();
         let head = self.core.queue_head(current);
-        let start = head.start.map(|_| l.t("queue_start"));
+        let start = head.start.as_ref().map(|_| l.t("queue_start"));
         let (action, started) = composer::tray_list_with_start(
             ui,
             &l,
@@ -10846,19 +10785,26 @@ impl TanacodeApp {
         }
         if started {
             self.shield_click(ui);
-            self.core.agents[current].latest += 1;
-            self.release_typed(current);
-            ui.ctx().request_repaint();
+            if let Some(id) = head.start {
+                let agent = agent.clone();
+                self.request(Command::Input(InputCommand::StartQueued { agent, id }));
+            }
         }
         if let Some(composer::TrayAction::Button(row, button)) = action {
             self.shield_click(ui);
-            match button {
-                QueuedButton::Cancel => self.cancel_queued(current, &queued[row].id),
-                QueuedButton::Resend => {
-                    self.resend_unsure(current, &queued[row].id);
-                    ui.ctx().request_repaint();
+            let id = queued[row].id.clone();
+            self.request(Command::Input(match button {
+                QueuedButton::Cancel => {
+                    let key = ComposerKey::Agent(agent.clone());
+                    let attached = self.attachments.get(&key).map_or(0, Vec::len);
+                    InputCommand::CancelQueued {
+                        agent,
+                        id,
+                        attached,
+                    }
                 }
-            }
+                QueuedButton::Resend => InputCommand::ResendQueued { agent, id },
+            }));
         }
     }
 
@@ -10951,38 +10897,6 @@ impl TanacodeApp {
             self.focus_composer = self.shield_focus.clone();
         }
         ctx.request_repaint_after(Duration::from_secs_f64(left));
-    }
-
-    /// 受け箱で順番を待つ人の依頼（`id` は `store::Typed::id`）を取り消し、書き直して送れるよう、文と添付を入力欄に戻します。
-    /// 入力欄にもう文や添付があれば捨てずに、後ろに足します。添えられる数を超えるときは、予約の取り消しと同じく、取り消さずに
-    /// 知らせます。もう始まった・取り消したあとの依頼には何もしません（文が 2 か所に出ない）。
-    fn cancel_queued(&mut self, index: usize, id: &str) {
-        let agent = &self.core.agents[index];
-        let named = |delivery: &Delivery| delivery.typed().is_some_and(|typed| typed.id == id);
-        let mut found = agent.unsure.iter().chain(&agent.inbox);
-        let Some(count) = found.find(|d| named(d)).map(|d| d.images.len()) else {
-            return;
-        };
-        let key = ComposerKey::Agent(agent.key.clone());
-        if self.too_many_to_restore(&key, count) {
-            return;
-        }
-        // 届いたか分からない依頼は、取り消すと決まってから受け箱に移す。先に移すと、断った後に自動で始まり、2 度届く。
-        self.core.agents[index].requeue_unsure(id);
-        let Some(position) = self.core.agents[index].inbox.iter().position(named) else {
-            return;
-        };
-        if let Some(delivery) = self.core.agents[index].inbox.remove(position) {
-            let names = delivery
-                .typed()
-                .map_or_else(Vec::new, |typed| typed.image_names.clone());
-            self.update_public();
-            self.append_input(&key, &delivery.text, delivery.parts.inserted());
-            self.restore_attachments(key, &delivery.images, &names);
-            self.restore_entry_quote(index, entry_quote::of_delivery(&delivery));
-            self.core.note_queue_end(id.to_owned(), QueueEnd::Cancelled);
-            self.save_agent(index);
-        }
     }
 
     /// 開いているスレッド（チャンネルの位置と根の投稿の ID）。チャンネルの列を分けて、その右側に出します。
@@ -24563,6 +24477,9 @@ mod tests {
             .build_ui_state(
                 |ui, app: &mut TanacodeApp| {
                     app.tick(ui.input(|input| input.time));
+                    // 本物の画面と同じく、描く前に公開する（`Core::step`、`show_effects`）。
+                    app.core.refresh_schedule_cache();
+                    app.update_public();
                     app.draw(ui);
                     app.toasts_area(ui.ctx());
                 },
@@ -31472,6 +31389,8 @@ mod tests {
             Some(ChatItem::Notice { text, .. }) if *text == expected
         ));
         // 左の一覧の印（時計と時刻）。
+        app.core.refresh_schedule_cache();
+        app.update_public();
         assert_eq!(app.usage_resume_times().get(&key), Some(&waiting[0].at));
         // 続けて当たっても、予約は 1 つだけ。
         app.core.usage_limit_hit(0, &limit_hit(Some(resets)), now);
@@ -31729,6 +31648,8 @@ mod tests {
             .tick(at + crate::scheduled::LATE_SECS + 1);
         assert_eq!(missed.len(), 1);
         assert_eq!(missed[0].by, By::UsageLimit);
+        app.core.refresh_schedule_cache();
+        app.update_public();
         assert!(app.usage_resume_times().is_empty());
         assert!(!app.usage_held(0));
     }

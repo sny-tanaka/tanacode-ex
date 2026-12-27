@@ -391,7 +391,7 @@ fn 接続を待つ間に添えたファイルと引用は_送り直すときに�
     let waiting = &app.agent().inbox;
     assert_eq!(waiting.len(), 1, "{}", app.last_error);
     assert_eq!(waiting[0].images.len(), 1);
-    assert_eq!(entry_quote::of_delivery(&waiting[0]), Some(quote));
+    assert_eq!(crate::core::of_delivery(&waiting[0]), Some(quote));
     assert!(app.shown_view().input.is_empty());
     assert!(!app.attachments.contains_key(&key) && !app.quotes.contains_key(&key));
 }
@@ -412,4 +412,119 @@ fn 過ぎた時刻の予約は断り_文と引用を入力欄に残す() {
     assert_eq!(app.quotes.get(&key), Some(&quote));
     // 人が打っていない文だという記録も残し、送り直すときに人の文として扱わない。
     assert!(app.inserted_text.contains_key(&key));
+}
+
+/// 画面の操作と同じ道で頼み、結果まで反映します（コアを直接変えた後のテスト用）。
+impl TanacodeApp {
+    fn ask(&mut self, command: InputCommand) {
+        self.update_public();
+        self.request(Command::Input(command));
+        self.show_effects();
+    }
+
+    pub(crate) fn cancel_queued(&mut self, index: usize, id: &str) {
+        let agent = self.core.agents[index].key.clone();
+        let key = ComposerKey::Agent(agent.clone());
+        let attached = self.attachments.get(&key).map_or(0, Vec::len);
+        self.ask(InputCommand::CancelQueued {
+            agent,
+            id: id.to_owned(),
+            attached,
+        });
+    }
+
+    pub(crate) fn release_typed(&mut self, index: usize) {
+        self.on_core(|core| core.release_typed(index));
+    }
+
+    pub(crate) fn resume_interrupted(&mut self, index: usize) {
+        self.on_core(|core| core.resume_interrupted(index));
+    }
+}
+
+/// エージェント 1 に、時刻が先の予約を入れる。
+fn planned(app: &mut TanacodeApp, by: By) -> String {
+    let key = app.core.agents[1].key.clone();
+    let now = store::now_secs();
+    let message = app
+        .core
+        .scheduled
+        .add(&key, "予約した文", now + 600, by, now);
+    app.core.refresh_schedule_cache();
+    message.unwrap().id
+}
+
+#[test]
+fn 送った予約を古い一覧から取り消しても_文を入力欄に戻さない() {
+    let (mut app, _, _dirs) = saving_app();
+    let id = planned(&mut app, By::User);
+    app.update_public();
+    assert_eq!(app.snapshot().input.schedule.len(), 1);
+    // 一覧に出した後に、時刻が来て送った。
+    app.core.scheduled.remove(&id);
+    app.ask(InputCommand::CancelScheduled { id });
+    assert_eq!(app.agent_view_mut(1).input, "");
+    assert!(app.snapshot().input.schedule.is_empty());
+}
+
+#[test]
+fn 予約の取り消しを続けて頼んでも_人の文だけを_1_度だけ後ろに戻す() {
+    let (mut app, _, _dirs) = saving_app();
+    app.agent_view_mut(1).input = "書きかけ".to_owned();
+    let id = planned(&mut app, By::User);
+    for _ in 0..2 {
+        app.ask(InputCommand::CancelScheduled { id: id.clone() });
+    }
+    assert_eq!(app.agent_view_mut(1).input, "書きかけ\n予約した文");
+    // アプリやエージェントが入れた予約は、消すだけ。再開の予約なら、止めていた受け箱を動かす。
+    for (by, resumes) in [(By::Agent, false), (By::Resume, true)] {
+        let id = planned(&mut app, by);
+        app.core.resume_inbox = false;
+        app.ask(InputCommand::CancelScheduled { id });
+        assert_eq!(app.core.resume_inbox, resumes);
+    }
+    assert_eq!(app.agent_view_mut(1).input, "書きかけ\n予約した文");
+    assert!(app.core.scheduled.list(None).is_empty());
+}
+
+#[test]
+fn 予約を過ぎた時刻へは移さず_理由を知らせる() {
+    let (mut app, _, _dirs) = saving_app();
+    let id = planned(&mut app, By::User);
+    let before = app.core.scheduled.get(&id).unwrap().at;
+    app.ask(InputCommand::MoveScheduled {
+        id: id.clone(),
+        at: store::now_secs() - 1,
+    });
+    assert_eq!(app.last_error, app.public.l.t("schedule_past"));
+    assert_eq!(app.core.scheduled.get(&id).unwrap().at, before);
+    app.ask(InputCommand::MoveScheduled {
+        id,
+        at: before + 60,
+    });
+    assert_eq!(app.snapshot().input.schedule[0].at, before + 60);
+}
+
+/// 公開した状態は古いことがある。押した後に次の作業が始まっていたら、その作業は止めない。
+#[test]
+fn 中断は_押したときに見えていた作業にだけ効く() {
+    let (mut app, _, _dirs) = saving_app();
+    let (handle, _token) = runtime::cancel_pair();
+    let agent = &mut app.core.agents[1];
+    agent.busy = true;
+    agent.run_id = "次の作業".to_owned();
+    agent.cancel = Some(handle);
+    let key = agent.key.clone();
+    let stop = |app: &mut TanacodeApp, run: &str| {
+        app.ask(InputCommand::Stop {
+            agent: key.clone(),
+            run: run.to_owned(),
+            held: false,
+            at: 1.0,
+        });
+        app.core.agents[1].stopping()
+    };
+    assert!(!stop(&mut app, "前の作業"));
+    assert!(!app.core.agents[1].stop_pressed);
+    assert!(stop(&mut app, "次の作業"));
 }

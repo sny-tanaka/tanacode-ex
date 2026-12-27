@@ -1,5 +1,4 @@
 app.rs cancel_agent 1 共有
-app.rs cancel_queued 5
 app.rs clear_sent 3
 app.rs composer 12
 app.rs deliver 1 共有
@@ -8,22 +7,14 @@ app.rs mcp_connected 4 共有
 app.rs notify_lost 1 共有
 app.rs open_request 1
 app.rs output_style_command 4
-app.rs queue_list 6
+app.rs queue_list 2
 app.rs refresh_schedule_cache 1 共有
-app.rs release_typed 1
-app.rs resend_unsure 1
-app.rs resume_interrupted 1
-app.rs resume_offer_banner 1
 app.rs schedule_input 8
-app.rs scheduled_list 8
 app.rs send 7
 app.rs send_prompt 4 共有
 app.rs show_attached 1
 app.rs start_mcp_connect 1
 app.rs start_run 1
-app.rs stop_from_composer 1
 app.rs submit 22
 app.rs typed_resource_mentions 1
-app.rs usage_resume_times 1 共有
 attach.rs place_attachments 1 共有
-entry_quote.rs restore_entry_quote 1 共有

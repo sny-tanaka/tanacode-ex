@@ -366,3 +366,34 @@ fn 公開した状態でも_使う接続とエフォートとアイコンはコ�
     assert_eq!(public.avatar_of(&member), app.core.avatar_of(&member));
     assert_eq!(public.avatar_of(&member).0, face);
 }
+
+/// 定義「before」の指示を直している途中のプロフィール。
+fn editing_definition(app: &mut TanacodeApp) {
+    app.store_template(definition("before"));
+    app.open_agent_profile("definition");
+    app.agent_profile.as_mut().unwrap().editing = Some(StoredTemplate {
+        persona_prompt: "Review the code".to_owned(),
+        ..definition("before")
+    });
+}
+
+#[test]
+fn エージェント定義を書けなければ_保存したとは知らせない() {
+    let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut app = settings_app(dir.path(), data.path(), SettingsPage::Templates);
+    editing_definition(&mut app);
+    let saved = app.public.l.t("saved");
+    let mut harness = harness(app);
+    read_only(&harness, true);
+    harness.get_by_label("Save").click();
+    harness.run_steps(3);
+    assert!(has_save_error(&harness));
+    assert!(!harness.state().toasts.texts().contains(&saved.as_str()));
+    // 書けたときは知らせる。
+    read_only(&harness, false);
+    editing_definition(harness.state_mut());
+    harness.run_steps(6);
+    harness.get_by_label("Save").click();
+    harness.run_steps(3);
+    assert!(harness.state().toasts.texts().contains(&saved.as_str()));
+}

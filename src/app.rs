@@ -16968,8 +16968,9 @@ impl TanacodeApp {
         }
         if confirmed {
             // 保存を押したら、テンプレに写して閉じる。
-            self.store_template(edited);
-            self.notify_ok(self.public.l.t("saved"));
+            if self.store_template(edited) {
+                self.notify_ok(self.public.l.t("saved"));
+            }
             return;
         }
         profile.editing = (edited != template).then_some(edited);

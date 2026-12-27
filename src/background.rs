@@ -961,6 +961,37 @@ pub(crate) struct Background {
     wrote: Arc<std::sync::atomic::AtomicUsize>,
 }
 
+/// 受け取った知らせ。作業が途中で止まって会話に残らなかったときに失わないよう、[`Self::delivered`] を呼ばずに捨てると
+/// 元に戻します（[`Background::put_back`]。手の空いたエージェントは、その知らせで起きる）。
+#[must_use]
+pub(crate) struct Notice {
+    background: Background,
+    agent: String,
+    news: Vec<News>,
+}
+
+impl Notice {
+    /// モデルに渡す文（囲み付き）。
+    pub(crate) fn text(&self) -> String {
+        let items: Vec<Stored> = self.news.iter().cloned().map(Stored::News).collect();
+        crate::scheduled::background_text(&model_items(&items))
+    }
+
+    /// 会話に残した。もう戻しません。
+    pub(crate) fn delivered(mut self) {
+        self.news.clear();
+    }
+}
+
+impl Drop for Notice {
+    fn drop(&mut self) {
+        if !self.news.is_empty() {
+            self.background
+                .put_back(&self.agent, std::mem::take(&mut self.news));
+        }
+    }
+}
+
 impl Background {
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner
@@ -1812,7 +1843,16 @@ impl Background {
     /// ターンの区切り・次の依頼・起こすとき（予約の道）の 3 か所が使います。起こすときに始められなかったら
     /// [`Background::put_back`] で戻します。
     pub(crate) fn take(&self, agent: &str) -> Vec<News> {
+        self.take_unless(agent, || false)
+    }
+
+    /// [`Self::take`] と同じに取り出します。`stopped` が真なら何も取り出しません。コマンドの終わり（`finish`）と同じロックの
+    /// 中で確かめるので、止めた後に終わったコマンドの知らせは、止めた作業が一瞬でも取り出すことはありません。
+    fn take_unless(&self, agent: &str, stopped: impl FnOnce() -> bool) -> Vec<News> {
         let _writes = self.writes();
+        if stopped() {
+            return Vec::new();
+        }
         let (wakes, news, removed) = {
             let mut inner = self.lock();
             let wakes = inner.wakes.clone();
@@ -1876,10 +1916,15 @@ impl Background {
         }
     }
 
-    /// 前の依頼から後の知らせ（囲み付き。次の依頼とターンの区切りに添える）。
-    pub(crate) fn notice(&self, agent: &str) -> Option<String> {
-        let news: Vec<Stored> = self.take(agent).into_iter().map(Stored::News).collect();
-        (!news.is_empty()).then(|| crate::scheduled::background_text(&model_items(&news)))
+    /// 前の依頼から後の知らせ（次の依頼とターンの区切りに添える）。作業が止められていれば（`stopped`）受け取りません。
+    /// 会話に残すと決まったら [`Notice::delivered`] を呼びます。呼ばずに捨てると、届けていないことに戻します。
+    pub(crate) fn notice(&self, agent: &str, stopped: impl FnOnce() -> bool) -> Option<Notice> {
+        let news = self.take_unless(agent, stopped);
+        (!news.is_empty()).then(|| Notice {
+            background: self.clone(),
+            agent: agent.to_owned(),
+            news,
+        })
     }
 
     /// プラグインの monitor `key` を、このエージェントで始めてよいか（この起動の間で初めてなら `true` を返し、印を

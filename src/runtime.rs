@@ -1298,13 +1298,10 @@ async fn drive(
         Some(reminder) => format!("{reminder}\n\n{prompt}"),
         None => prompt,
     };
-    // 前の依頼から後に終わった裏の作業を知らせる。
-    let prompt = match env
-        .background
-        .as_ref()
-        .and_then(|(background, agent)| background.notice(agent))
-    {
-        Some(notice) => format!("{notice}\n\n{prompt}"),
+    // 前の依頼から後に終わった裏の作業を知らせる。会話に入れる前に止まったら、知らせは戻る。
+    let notice = background_notice(env);
+    let prompt = match &notice {
+        Some(notice) => format!("{}\n\n{prompt}", notice.text()),
         None => prompt,
     };
     let prompt = place_images(
@@ -1313,6 +1310,7 @@ async fn drive(
         (history, prompt),
         &mut images,
         own_images,
+        notice,
     )
     .await;
     let invoked_skill = invoked.clone();
@@ -2302,9 +2300,10 @@ async fn run_agent(
         for call in turn.calls {
             let mut result = run_tool(env, &label, &call, is_root, (connection, model)).await;
             // 作業中に届いた裏のコマンドの知らせは、このツールの区切りで結果に添える（CLI の接続と同じ。
-            // `run_provider_loop`）。
-            if is_root {
-                add_background_news(env, &mut result);
+            // `return_result`）。
+            if is_root && let Some(notice) = add_background_news(env, &mut result) {
+                // 会話に入れるまで待つ所が無いので、途中で止まらない。
+                notice.delivered();
             }
             env.handover.hold(result.posts.take());
             let content = if result.is_error {
@@ -2443,6 +2442,36 @@ fn recount_refusals(env: &AgentEnv) {
 
 /// CLI が途中の依頼を受け取るのを待つ上限。過ぎたらツールの結果を先に返す（依頼は次の切れ目で届く）。
 const STEER_TAKEN_WAIT: Duration = Duration::from_secs(2);
+
+/// 自分でループを回す Provider に、ツールの結果を返します。`news` なら作業の切れ目として、順番待ちの依頼を渡し、作業中に
+/// 届いた裏のコマンドの知らせを結果に添えます（Claude Code と同じく今のターンで届ける。届けた物は起こしの予約から
+/// 消えるので、ターンのあとに二重に起こさない）。
+async fn return_result(
+    env: &AgentEnv,
+    target: (&Connection, &str),
+    (steers, attached, reply): (
+        &tokio::sync::mpsc::Sender<provider::Steer>,
+        &std::sync::atomic::AtomicU64,
+        tokio::sync::oneshot::Sender<ToolResult>,
+    ),
+    mut result: ToolResult,
+    news: bool,
+) {
+    env.handover.hold(result.posts.take());
+    if news {
+        pass_steer(env, steers, target, attached).await;
+    }
+    // 待つ間に止まっても失わないよう、知らせは返す直前に受け取る。
+    let notice = news
+        .then(|| add_background_news(env, &mut result))
+        .flatten();
+    // 受け手がいなければ（CLI が先に終わった）、知らせは戻る。
+    if reply.send(result).is_ok()
+        && let Some(notice) = notice
+    {
+        notice.delivered();
+    }
+}
 
 /// 自分でループを回す Provider の、作業の切れ目。ツールの結果を返す前に呼び、順番待ちに届ける依頼があれば 1 件渡します。
 /// 届いたかは、アダプターが `Handover` で知らせます。CLI は会話がいっぱいになると自分で圧縮するので、文の大きさは見ません。
@@ -4847,17 +4876,9 @@ async fn run_provider_loop(
             reply,
         } = request;
         let (gate, steers, attached) = (&gate, &steers, &attached);
-        let finish = move |mut result: ToolResult, news: bool| async move {
-            // 作業中に届いた裏のコマンドの知らせは、このツールの区切りで結果に添える（Claude Code と同じく今のターンで
-            // 届ける。届けた物は起こしの予約から消えるので、ターンのあとに二重に起こさない）。
-            if is_root && news {
-                add_background_news(env, &mut result);
-            }
-            env.handover.hold(result.posts.take());
-            if is_root && news {
-                pass_steer(env, steers, (connection, model), attached).await;
-            }
-            let _ = reply.send(result);
+        let finish = move |result: ToolResult, news: bool| async move {
+            let to = (steers, attached, reply);
+            return_result(env, (connection, model), to, result, is_root && news).await;
         };
         match by_cli {
             Some(CliTool::Builtin(run)) => builtin.push(async move {
@@ -5417,6 +5438,7 @@ async fn place_images(
     (history, prompt): (&[Message], String),
     images: &mut Vec<crate::attachment::Image>,
     own: usize,
+    notice: Option<crate::background::Notice>,
 ) -> String {
     // 投稿の画像が先頭に並んでいるうちに控える（ファイルへ移すと、並びが変わる）。
     env.handover.attached(images);
@@ -5433,6 +5455,10 @@ async fn place_images(
     };
     // 会話に入れただけで、まだ接続には渡っていない（渡ったかはアダプターが知らせる）。
     env.handover.entered(&prompt, history.len());
+    // ここからは、止まっても `Handover::finish` がこの文を会話に残すので、文に入れた知らせは戻さない。
+    if let Some(notice) = notice {
+        notice.delivered();
+    }
     // 前に渡らなかった依頼も、この依頼で渡す。画像は、今回の分を置いた残りに入るだけを添える（人が添えた物なので、
     // ふだんの `own` と同じく、履歴に添えてある分は引かない）。
     let used = images_bytes(images.iter());
@@ -5682,17 +5708,25 @@ async fn run_in_background(
     }
 }
 
-/// まだ届けていない裏のコマンドの知らせを、ツールの結果の後ろに添えます（ターンの区切り）。API の接続の繰り返し
-/// （`run_agent`）と CLI の接続の繰り返し（`run_provider_loop`）の両方がここを呼びます。
-fn add_background_news(env: &AgentEnv, result: &mut ToolResult) {
-    if let Some(notice) = env
-        .background
-        .as_ref()
-        .and_then(|(background, owner)| background.notice(owner))
-    {
-        result.content.push_str("\n\n");
-        result.content.push_str(&notice);
-    }
+/// まだ届けていない裏のコマンドの知らせを受け取ります。この依頼がもう止められていれば受け取りません。
+///
+/// 止める合図が効くのは待つ所だけなので、止めた後もそこまでは処理が進みます。その間に終わったコマンドの知らせは、次の
+/// 作業の物です。
+fn background_notice(env: &AgentEnv) -> Option<crate::background::Notice> {
+    let (background, owner) = env.background.as_ref()?;
+    background.notice(owner, || env.boundary.stopped())
+}
+
+/// 裏のコマンドの知らせを、ツールの結果の後ろに添えます（ターンの区切り）。API の接続の繰り返し（`run_agent`）と CLI の
+/// 接続の繰り返し（`return_result`）の両方がここを呼びます。結果を渡せたら、呼ぶ側が `Notice::delivered` を呼びます。
+fn add_background_news(
+    env: &AgentEnv,
+    result: &mut ToolResult,
+) -> Option<crate::background::Notice> {
+    let notice = background_notice(env)?;
+    result.content.push_str("\n\n");
+    result.content.push_str(&notice.text());
+    Some(notice)
 }
 
 /// monitor を始めます（Claude Code の Monitor）。コマンドの確かめは run_command と同じ道（1 段目の表・判定役・人）を
@@ -14581,7 +14615,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         // 20 MB に 5 MB の画像は 3 枚まで。今回の 2 枚を先に残し、控えはいちばん新しい 1 枚だけを添える。
         let mut images = vec![image(8), image(9)];
         let ask = (&[] as &[Message], "見て".to_owned());
-        let prompt = place_images(&env, (&connection, "m"), ask, &mut images, 2).await;
+        let prompt = place_images(&env, (&connection, "m"), ask, &mut images, 2, None).await;
         let shown: Vec<u8> = images.iter().map(|image| image.data[8]).collect();
         assert_eq!(shown, [3, 8, 9]);
         for (index, name) in names.iter().enumerate() {
@@ -14608,7 +14642,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         };
         env.handover = Handover::new(env.tx.clone(), Carried::default(), Some(request));
         let ask = (&[] as &[Message], "見て".to_owned());
-        let prompt = place_images(&env, (&connection, "m"), ask, &mut images, 5).await;
+        let prompt = place_images(&env, (&connection, "m"), ask, &mut images, 5, None).await;
         assert_eq!(take_moved(Some(prompt)), 1);
         let left = env.handover.finish(End::Stopped, &mut Vec::new());
         let unsaved: Vec<&str> = left.unsaved.iter().map(|image| &*image.name).collect();
@@ -16638,6 +16672,152 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         background.wait_done(&job).await;
         let news = background.take("me");
         assert_eq!(background.work_of(&news).as_deref(), Some("w"));
+    }
+
+    /// 終わったコマンドの知らせが 1 つあり、まだ届けていない `background_env`。
+    fn env_with_news(
+        workspace: &Path,
+    ) -> (
+        AgentEnv,
+        mpsc::Receiver<UiEvent>,
+        crate::background::Background,
+        crate::scheduled::Scheduled,
+    ) {
+        use crate::background::JobState;
+        let (env, rx, background, scheduled) = background_env(workspace);
+        let age = std::time::Duration::from_secs(1);
+        let (id, _stop) =
+            background.insert_for_test("me", "make", None, JobState::Running, "できた\n", age);
+        background.finish_for_test(&id, JobState::Exited(Some(0)));
+        assert_eq!(scheduled.list(Some("me")).len(), 1);
+        (env, rx, background, scheduled)
+    }
+
+    /// 知らせがまだ届いていないことにされ、エージェントを起こす予約も残っている（受け取れるのは 1 回だけ）。
+    fn news_is_left(
+        background: &crate::background::Background,
+        scheduled: &crate::scheduled::Scheduled,
+    ) {
+        assert_eq!(scheduled.list(Some("me")).len(), 1, "起こす予約が無い");
+        assert_eq!(background.take("me").len(), 1, "知らせが無い");
+        assert!(background.take("me").is_empty());
+        assert!(scheduled.list(Some("me")).is_empty());
+    }
+
+    /// 止める合図が効くのは待つ所だけなので、止めた後に終わったコマンドの知らせも、動いている途中の処理から見える。
+    #[tokio::test]
+    async fn 止めた作業は_終わったコマンドの知らせを受け取らない() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut env, _rx, background, scheduled) = env_with_news(dir.path());
+        let (handle, token) = cancel_pair();
+        env.boundary = Boundary::watching(Some(token));
+        handle.cancel();
+        let mut result = ToolResult::ok("結果");
+        assert!(add_background_news(&env, &mut result).is_none());
+        assert_eq!(result.content, "結果");
+        // だれも受けていないポートなので、依頼は会話に残った後で失敗する。
+        let connection = Connection {
+            base_url: Some("http://127.0.0.1:9/v1".to_owned()),
+            ..api_connection(ProviderKind::Compatible)
+        };
+        let mut history = Vec::new();
+        let request = Request::Prompt("続けて".to_owned());
+        let driven = super::drive(
+            &env,
+            &connection,
+            "m",
+            request,
+            &mut history,
+            &mut None,
+            None,
+        )
+        .await;
+        assert!(driven.is_err());
+        assert_eq!(history[0].user_text(), Some("続けて"));
+        news_is_left(&background, &scheduled);
+    }
+
+    /// 知らせを受け取ってから依頼を会話に入れるまでの間（大きな画像をファイルに置くのを待つ間）に止める。
+    #[test]
+    fn 画像を置くのを待つ間に止めても_終わったコマンドの知らせを失わない() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        // ファイルを置く処理が始まらないよう、別のスレッドの枠を塞ぐ。
+        let (release, held) = mpsc::channel::<()>();
+        runtime.spawn_blocking(move || held.recv());
+        let dir = tempfile::tempdir().unwrap();
+        use_bedrock(dir.path());
+        runtime.block_on(async {
+            let (mut env, rx, background, scheduled) = env_with_news(dir.path());
+            let undelivered = Undelivered {
+                prompt: "見て".to_owned(),
+                ..Undelivered::default()
+            };
+            env.handover = Handover::new(env.tx.clone(), Carried::default(), Some(undelivered));
+            let (handle, token) = cancel_pair();
+            let images = (0..crate::attachment::MAX_IMAGES).map(largest_image);
+            let request = Request::WithImages {
+                prompt: "見て".to_owned(),
+                images: images.collect(),
+            };
+            let connection = api_connection(ProviderKind::Claude);
+            let session = tokio::spawn(run_session(
+                env,
+                connection,
+                "m".to_owned(),
+                request,
+                Vec::new(),
+                None,
+                token,
+            ));
+            // 知らせを受け取ると、起こす予約が消える。
+            let until = std::time::Instant::now() + crate::test_wait::LIMIT;
+            while !scheduled.list(Some("me")).is_empty() {
+                assert!(std::time::Instant::now() < until, "知らせを受け取らない");
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            handle.cancel();
+            session.await.unwrap();
+            let history = rx.try_iter().find_map(|event| match event {
+                UiEvent::History(history) => Some(history),
+                _ => None,
+            });
+            assert_eq!(history.unwrap()[0].user_text(), Some("見て"));
+            news_is_left(&background, &scheduled);
+        });
+        drop(release);
+    }
+
+    /// 自分でループを回す Provider に、ツールの結果を返す前に止まる。
+    #[tokio::test]
+    async fn 途中の依頼を待つ間に止まっても_終わったコマンドの知らせを失わない() {
+        let dir = tempfile::tempdir().unwrap();
+        let connection = api_connection(ProviderKind::Claude);
+        for received in [true, false] {
+            let (env, rx, background, scheduled) = env_with_news(dir.path());
+            env.steer_waiting.set(received);
+            let (steers, _steered) = tokio::sync::mpsc::channel(1);
+            let attached = Default::default();
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            let to = (&steers, &attached, reply);
+            let result = ToolResult::ok("結果");
+            let returning = return_result(&env, (&connection, "m"), to, result, true);
+            if received {
+                // 画面が途中の依頼を答える前に、作業ごと捨てる。
+                tokio::pin!(returning);
+                assert!(futures_util::poll!(&mut returning).is_pending());
+                assert!(matches!(rx.try_recv(), Ok(UiEvent::Steer(News::Next(_)))));
+            } else {
+                // CLI が先に終わり、結果の受け手がいない。
+                drop(answer);
+                returning.await;
+            }
+            news_is_left(&background, &scheduled);
+        }
     }
 
     /// 作業中に終わる裏のコマンドの材料。動いている作業を 1 つ足し（知らせを入れる予約の表もつなぐ）、最初の確認が

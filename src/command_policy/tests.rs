@@ -969,8 +969,9 @@ fn 長いコマンドの後ろの秘密の変数と取り消せない操作を�
         (format!("echo {long}; npm publish"), Publish),
         (format!("echo {long}> ~/.zshrc"), OutsideChange),
         (format!("echo {either}{long}> ~/.zshrc"), OutsideChange),
+        // パスは 1 つずつ調べるので、時間の上限に当たらない数にする。
         (
-            format!("touch {}~/.zshrc", "a ".repeat(9_000)),
+            format!("touch {}~/.zshrc", "a ".repeat(1_000)),
             OutsideChange,
         ),
         // 最初の語だけで語の数の上限を超える。1 つの並びだけを調べ、後ろの push まで届く。

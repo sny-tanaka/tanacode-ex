@@ -1,6 +1,7 @@
 //! 描かずに進める処理の順番。
 //!
-//! [`Core::step`] が、次の順に 1 回ずつ進めます。
+//! [`Core::step`] が、次の順に 1 回ずつ進めます。1 の前に、投稿の範囲を広げる・縮める仕事の答えを反映します
+//! （[`Core::sync_ranges`]。未読の線を、既読が進む前の状態で決めるため）。
 //!
 //! 1. 届いた物の反映（引き取り待ちの依頼 → 回答の配達 → 受け箱 → 出来事）
 //! 2. スマホからの操作（届いた順に 1 件ずつ）、回答の配達、スマホへの公開
@@ -34,8 +35,10 @@ impl Core {
             focused,
             bottom,
             open,
+            ranges,
             close,
         } = screen;
+        self.sync_ranges(&ranges, &bottom, &shown);
         self.viewing.bottom = bottom;
         // 見えなくなったことは、届いた物を通知や既読に反映する前に伝える。戻ったことは `focus_changed` で伝える。
         self.viewing.focused &= focused;

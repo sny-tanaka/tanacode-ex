@@ -83,6 +83,7 @@ fn メンションが届くと_ほかのアプリを使っているときだけ_
             bottom: Default::default(),
             open: Default::default(),
             close: None,
+            ranges: Default::default(),
         };
         app.core.step(screen, 1);
         assert!(!app.core.attention);

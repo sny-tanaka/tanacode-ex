@@ -1883,6 +1883,8 @@
   "effort_help_ollama": "Sent as think in /api/chat. off turns thinking off. low, medium and high work only on models with levels such as gpt-oss; models that don't think may return an error.",
   "effort_help_compatible": "Sent as reasoning_effort in Chat Completions. Whether it is accepted depends on the endpoint and model.",
   "channel_name_invalid": "Use 1 to 32 letters, digits, hyphens or underscores for the channel name.",
+  "channel_gone": "Couldn't do this because the channel is no longer open.",
+  "post_gone": "Couldn't find this message. It may have been deleted.",
   "channel_name_taken": "A channel with this name already exists.",
   "channel_folder_choose": "Choose the channel's working folder.",
   "channel_edit": "Edit channel",

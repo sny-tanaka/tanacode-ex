@@ -1,7 +1,6 @@
 app.rs agent_key 1 共有
 app.rs archive_agent_with_undo 1 共有
 app.rs archive_channel_with_undo 1 共有
-app.rs command 1 共有
 app.rs current_agent 1 共有
 app.rs draw_view 3
 app.rs on_core 2 共有

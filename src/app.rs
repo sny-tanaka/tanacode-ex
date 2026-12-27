@@ -63028,6 +63028,9 @@ mod readme {
 }
 
 #[cfg(test)]
+#[path = "channel_screen_tests.rs"]
+mod channel_screen_tests;
+#[cfg(test)]
 #[path = "columns_tests.rs"]
 mod columns_tests;
 #[cfg(test)]

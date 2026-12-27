@@ -1300,8 +1300,6 @@ pub(crate) struct TanacodeApp {
     schedule_texts: HashMap<String, (String, String)>,
     /// ウォークスルーの画面の状態。
     walk_view: crate::walkthrough_view::WalkView,
-    /// エージェントごとの、次の指示に添えるレビューコメント。
-    review_comments: HashMap<String, Vec<crate::review::ReviewComment>>,
     /// 入力欄ごと（エージェント・チャンネル・スレッド）の、次の依頼・投稿に添える画像とファイル。
     attachments: HashMap<ComposerKey, Vec<Attachment>>,
     /// 置き場のファイルの、画面に出す中身の覚え（置き場の名前ごと。`attached`）。
@@ -1892,7 +1890,6 @@ impl TanacodeApp {
             unread_only: false,
             scm: Default::default(),
             git_marks: Default::default(),
-            review_comments: HashMap::new(),
             attachments: draft_attachments,
             pastes: draft_pastes,
             quotes: draft_quotes,
@@ -3090,7 +3087,7 @@ impl TanacodeApp {
                 comment,
                 position,
             } => {
-                let list = self.review_comments.entry(agent).or_default();
+                let list = self.core.review_comments.entry(agent).or_default();
                 list.insert(position.min(list.len()), comment);
             }
         }
@@ -6357,7 +6354,12 @@ impl TanacodeApp {
     /// 入力欄の依頼を、いま対象にしているセッションに送ります。
     fn send(&mut self, now: f64) {
         let key = self.agent().key.clone();
-        let comments = self.review_comments.get(&key).cloned().unwrap_or_default();
+        let comments = self
+            .core
+            .review_comments
+            .get(&key)
+            .cloned()
+            .unwrap_or_default();
         let attached = ComposerKey::Agent(key.clone());
         if self.waits_for_copies(&attached) {
             return;
@@ -6422,7 +6424,7 @@ impl TanacodeApp {
     fn clear_sent(&mut self, index: usize) {
         let key = self.core.agents[index].key.clone();
         self.agent_view_mut(index).input.clear();
-        self.review_comments.remove(&key);
+        self.core.review_comments.remove(&key);
         self.clear_attachments(&ComposerKey::Agent(key));
     }
 
@@ -6807,6 +6809,7 @@ impl TanacodeApp {
         self.editor.full_places = owner.is_none();
         let owner = owner.unwrap_or_else(|| self.workbench_owner());
         let comments = self
+            .core
             .review_comments
             .entry(self.core.agents[owner].key.clone())
             .or_default();
@@ -6972,6 +6975,7 @@ impl TanacodeApp {
     fn review_list(&mut self, ui: &mut Ui) {
         let key = self.agent().key.clone();
         let Some(comments) = self
+            .core
             .review_comments
             .get(&key)
             .filter(|list| !list.is_empty())
@@ -7014,7 +7018,7 @@ impl TanacodeApp {
         match action {
             Some(composer::TrayAction::Button(index, ())) => {
                 // 戻せるよう中身を持っておき、確認を出さず取り消しのトーストを出す。
-                if let Some(list) = self.review_comments.get_mut(&key)
+                if let Some(list) = self.core.review_comments.get_mut(&key)
                     && index < list.len()
                 {
                     let comment = list.remove(index);
@@ -11035,6 +11039,7 @@ impl TanacodeApp {
         let key = ComposerKey::Agent(self.agent().key.clone());
         let input_id = agent_input_id(ui, self.agent().id);
         let has_comments = self
+            .core
             .review_comments
             .get(&self.agent().key)
             .is_some_and(|list| !list.is_empty())
@@ -34417,7 +34422,7 @@ mod tests {
             .click();
         harness.run_steps(2);
         let key = harness.state().agent().key.clone();
-        let comments = harness.state().review_comments[&key].clone();
+        let comments = harness.state().core.review_comments[&key].clone();
         assert_eq!(comments.len(), 1);
         assert_eq!(comments[0].path, "notes.txt");
         assert_eq!(comments[0].text, "rename");
@@ -34482,7 +34487,7 @@ mod tests {
         harness.get_by_role_and_label(Role::Button, &add).click();
         harness.run_steps(2);
         let key = harness.state().agent().key.clone();
-        let comments = harness.state().review_comments[&key].clone();
+        let comments = harness.state().core.review_comments[&key].clone();
         assert_eq!(comments.len(), 1);
         // 折り返しの段を行に数えると、押した所より下の行になってしまう（直す前のずれ）。
         assert_eq!(comments[0].start, expected);
@@ -34553,7 +34558,7 @@ mod tests {
         harness.get_by_role_and_label(Role::Button, &add).click();
         harness.run_steps(2);
         let key = harness.state().agent().key.clone();
-        let comments = harness.state().review_comments[&key].clone();
+        let comments = harness.state().core.review_comments[&key].clone();
         assert_eq!(comments.len(), 1);
         assert!(expected > 30, "スクロールした先の行でない: {expected}");
         assert_eq!(comments[0].start, expected);
@@ -36600,7 +36605,7 @@ mod tests {
                     part: None,
                 },
             );
-            app.review_comments.insert(
+            app.core.review_comments.insert(
                 id.clone(),
                 vec![ReviewComment {
                     path: "README.md".to_owned(),
@@ -36621,7 +36626,7 @@ mod tests {
                 app.attachments.contains_key(&key),
                 app.pastes.contains_key(&key),
                 app.quotes.contains_key(&key),
-                app.review_comments.contains_key(&id),
+                app.core.review_comments.contains_key(&id),
             ];
             assert_eq!(kept, [after != After::Cleared; 4], "{case}");
             if after == After::Kept {
@@ -41213,8 +41218,8 @@ mod tests {
             harness.run_steps(2);
         }
         let app = harness.state();
-        assert_eq!(app.review_comments[&keys[1]].len(), 1);
-        assert!(!app.review_comments.contains_key(&keys[0]));
+        assert_eq!(app.core.review_comments[&keys[1]].len(), 1);
+        assert!(!app.core.review_comments.contains_key(&keys[0]));
         assert!(app.agent_view(1).input.contains("rename"));
         assert_eq!(app.agent_view(0).input, "");
     }
@@ -41269,8 +41274,13 @@ mod tests {
         write(&mut harness, "review_add_button");
         write(&mut harness, "walkthrough_ask_here");
         let app = harness.state_mut();
-        assert_eq!(app.review_comments[&keys[1]][0].path, "notes.txt");
-        assert!(app.review_comments.get(&keys[0]).is_none_or(Vec::is_empty));
+        assert_eq!(app.core.review_comments[&keys[1]][0].path, "notes.txt");
+        assert!(
+            app.core
+                .review_comments
+                .get(&keys[0])
+                .is_none_or(Vec::is_empty)
+        );
         assert!(app.agent_view_mut(1).input.contains("rename"));
         assert_eq!(app.agent_view_mut(0).input, "");
         // 持ち主がもういなければ、映しているフォルダの持ち主に、取り違えないフルパスで伝える。
@@ -41278,7 +41288,7 @@ mod tests {
         assert_eq!(app.comment_owner(), None);
         harness.run_steps(2);
         write(&mut harness, "review_add_button");
-        let comments = &harness.state().review_comments[&keys[0]];
+        let comments = &harness.state().core.review_comments[&keys[0]];
         assert_eq!(comments[0].path, file.to_string_lossy());
     }
 
@@ -55512,7 +55522,7 @@ mod tests {
         let done = json!({ "state": "done" });
         let comment = json!({ "path": "tax.ts", "start": 2, "end": 3, "text": "名前を変更する" });
         assert_eq!(ask(&mut app, "code_comment", comment.clone()), done);
-        assert_eq!(app.review_comments[&key][0].quote, "b\nc");
+        assert_eq!(app.core.review_comments[&key][0].quote, "b\nc");
         // 開いたあとに短くなったファイルと、作業フォルダの外は断る
         let mut past = comment.clone();
         past["end"] = 99.into();
@@ -55538,7 +55548,7 @@ mod tests {
             !matches!(sent, crate::remote_app::SendOutcome::Refused { .. }),
             "{sent:?}"
         );
-        assert!(app.review_comments[&key].is_empty());
+        assert!(app.core.review_comments[&key].is_empty());
         let ChatItem::User(text) = &app.core.agents[0].items[0] else {
             panic!("依頼が出ていない");
         };
@@ -65150,7 +65160,7 @@ mod tests {
         app.agent_mut().busy = true;
         app.send_prompt(&asked, 1.0);
         let key = app.agent().key.clone();
-        app.review_comments.insert(
+        app.core.review_comments.insert(
             key,
             vec![ReviewComment {
                 path: "a.rs".to_owned(),

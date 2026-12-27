@@ -168,7 +168,7 @@ fn talk(app: &mut TanacodeApp, index: usize) {
 /// 会話の頭に足す物（レビューのコメント、プラグインの勧めと確認、やること、ウォークスルー、予約）。
 fn talk_extras(app: &mut TanacodeApp, index: usize, dir: &std::path::Path) {
     let key = app.core.agents[index].key.clone();
-    app.review_comments.insert(
+    app.core.review_comments.insert(
         key.clone(),
         vec![crate::review::ReviewComment {
             path: "src/sample.rs".to_owned(),

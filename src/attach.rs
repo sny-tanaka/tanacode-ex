@@ -731,7 +731,12 @@ impl TanacodeApp {
         // 行へのコメントを添える（`/コマンド` には添えず、次の依頼まで残す）。
         let key = self.core.agents[index].key.clone();
         let comments = match &command {
-            None => self.review_comments.get(&key).cloned().unwrap_or_default(),
+            None => self
+                .core
+                .review_comments
+                .get(&key)
+                .cloned()
+                .unwrap_or_default(),
             Some(_) => Vec::new(),
         };
         if text.is_empty() && items.is_empty() && comments.is_empty() {
@@ -795,7 +800,7 @@ impl TanacodeApp {
 
     /// 送った行へのコメントを、次の依頼に添える一覧から外します。
     fn drop_sent_comments(&mut self, key: &str, count: usize) {
-        if let Some(list) = self.review_comments.get_mut(key) {
+        if let Some(list) = self.core.review_comments.get_mut(key) {
             list.drain(..count.min(list.len()));
         }
     }

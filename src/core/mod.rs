@@ -428,6 +428,8 @@ pub(crate) struct Core {
     pub background: crate::background::Background,
     /// エージェントごとのウォークスルー。
     pub walkthroughs: crate::walkthrough::Walkthroughs,
+    /// エージェントごとの、次の依頼に添えるレビューのコメント。Mac のエディタとスマホの両方で付けます。
+    pub review_comments: HashMap<String, Vec<crate::review::ReviewComment>>,
     /// 言語サーバー（エージェントが分け合う。ふだんは `lsp::LspManager::shared`。テストで差し替える）。
     pub lsp: Arc<crate::lsp::LspManager>,
     /// 設定ファイルを探す場所（テストのビルドでは、どこも指さない）。
@@ -601,6 +603,7 @@ impl Core {
             browsers,
             background,
             walkthroughs: Default::default(),
+            review_comments: HashMap::new(),
             lsp: crate::lsp::LspManager::shared(),
             claude_settings_roots: crate::claude_settings::Roots::system(),
             outside_temp_dirs: crate::outside_reads::temp_dirs(),

@@ -63037,6 +63037,9 @@ mod perf_bench;
 #[path = "phone_sample_tests.rs"]
 mod phone_sample_tests;
 #[cfg(test)]
+#[path = "settings_view_tests.rs"]
+mod settings_view_tests;
+#[cfg(test)]
 #[path = "steer_tests.rs"]
 mod steer_tests;
 #[cfg(test)]

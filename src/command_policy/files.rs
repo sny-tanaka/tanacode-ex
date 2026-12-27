@@ -585,8 +585,10 @@ impl Checker<'_> {
     /// `source` が今いるフォルダか、その上のフォルダか。
     fn holds_cwd(&self, state: &State, source: &str) -> bool {
         state.cwds.iter().flatten().any(|cwd| {
+            // 調べないだけで、今いるフォルダを失った扱いにはしない。後ろの相対パスを人に聞けなくなる。
+            // 上限を超えた文は [`Self::finish`] で安全としない。
             if self.paths_over() {
-                return true;
+                return false;
             }
             let Some(path) = self.around.absolute(cwd, source) else {
                 return true;

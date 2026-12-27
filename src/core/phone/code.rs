@@ -77,13 +77,15 @@ impl Core {
             }
             CodeDeed::Uncomment { row, place, text } => {
                 // 並びは Mac でも変わるので、見えていた物と同じかを確かめてから消す。
-                let list = self.review_comments.entry(key).or_default();
                 let same =
                     |comment: &ReviewComment| comment.place() == *place && comment.text == *text;
-                if !list.get(*row).is_some_and(same) {
+                let list = self.review_comments.get(&key);
+                if !list.and_then(|list| list.get(*row)).is_some_and(same) {
                     return gone;
                 }
-                list.remove(*row);
+                if let Some(list) = self.review_comments.get_mut(&key) {
+                    list.remove(*row);
+                }
                 done
             }
             CodeDeed::Diagram { .. } => gone,

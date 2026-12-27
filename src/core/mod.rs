@@ -71,8 +71,9 @@ pub(crate) use attached::{card_line, info_line, shown_in};
 pub(crate) use channels::ChannelDraft;
 pub(crate) use clock::{Clock, SYNC_TICK};
 pub(crate) use commands::{
-    ChannelsCommand, ChannelsEffect, Command, InputCommand, InputEffect, ListsCommand, ListsEffect,
-    SettingsCommand, SettingsEffect, TalkEffect,
+    ChannelsCommand, ChannelsEffect, Command, InputCommand, InputEffect, InputPlace, ListsCommand,
+    ListsEffect, Returned, ReturnedFiles, ReturnedInput, SettingsCommand, SettingsEffect,
+    TalkEffect,
 };
 #[cfg(test)]
 pub(crate) use config::RestartReply;
@@ -260,8 +261,6 @@ pub(crate) enum Effect {
     CloseWindow,
     /// アーカイブしたチャンネルを削除したので、その中の下書きを捨てる。
     ChannelDeleted(String),
-    /// アーカイブしたチャンネルが変わったので、投稿の検索が覚えている物を読み直す。
-    ArchivesChanged,
     /// アーカイブの一覧に出す物が変わったので、開いていれば読み直す。
     ArchiveListChanged,
 }
@@ -371,7 +370,7 @@ pub(crate) struct Core {
     /// メモリに持つ範囲より前の投稿を直すたびに進む通し番号。
     pub edit_seq: u64,
     /// この起動で削除した、メモリに持つ範囲より前の投稿の ID（検索の結果から外すため。毎フレーム DB を読まない）。
-    pub deleted_far: HashSet<String>,
+    pub deleted_far: Kept<HashSet<String>>,
     /// 投稿の範囲を広げる読み込みと、範囲より前の要約の作り直しを行うスレッド（`post_window`）。
     pub window: Worker,
     /// 範囲より前の投稿を読む依頼を待っている間の、範囲より前の変更（答えを受け取るときに差し替える）。
@@ -398,8 +397,12 @@ pub(crate) struct Core {
     pub trim_retry: HashMap<String, Instant>,
     /// 受信箱の本文を別のスレッドで読めなかった（続けて読めない間は、知らせを出し直さない）。
     pub inbox_read_failed: bool,
-    /// アーカイブしたチャンネルの数（`archived_channel_count`）。`None` なら次に描くときに数え直す。
-    pub archived_channel_count: Option<usize>,
+    /// アーカイブしたチャンネルの覚え（`Core::closed_channels`）。
+    pub closed_channels: archive::ClosedChannels,
+    /// 開いているアーカイブの一覧と、その中身。
+    pub archive_list: Kept<Option<(ArchiveKind, Archived)>>,
+    /// エクスプローラーに出す、エージェントが読み書きしたファイル（最後に頼まれた分）。
+    pub file_marks: Kept<public::FileMarks>,
     /// 古いアーカイブを次に片付ける時刻（画面の時計）。まだ決めていなければ `None`（最初の処理で決める）。
     pub archive_prune_at: Option<f64>,
     /// 古いアーカイブを消す前に、メンバーの worktree を片付けているチャンネル（ID → 待っている片付け）。
@@ -456,14 +459,14 @@ pub(crate) struct Core {
     pub push_notices: Vec<crate::remote_push::Notice>,
     /// 裏で node_modules を用意している worktree のエージェント（キー）と、その結果を受け取る口。用意が終わるまで、
     /// そのエージェントには指示を送らない（受け箱に取っておく）。
-    pub preparing_worktrees: HashSet<String>,
+    pub preparing_worktrees: Kept<HashSet<String>>,
     /// 用意している間の様子（エージェントのキー → 一覧の行に出す様子。「… を流しています」など）。用意が終わるまで残す。
-    pub preparing_notes: HashMap<String, Preparing>,
+    pub preparing_notes: Kept<HashMap<String, Preparing>>,
     pub worktree_prepares: (Sender<WorktreePrepare>, Receiver<WorktreePrepare>),
     /// 前に用意の途中で止まった worktree を、起動してから一度だけ調べたか。
     pub checked_interrupted_prepares: bool,
     /// 別のスレッドで片付けている worktree（エージェントのキー）と、その結果を受け取るチャネル（画面を止めないため）。
-    pub cleaning_worktrees: HashSet<String>,
+    pub cleaning_worktrees: Kept<HashSet<String>>,
     pub worktree_cleanups: (Sender<WorktreeCleanup>, Receiver<WorktreeCleanup>),
     /// アーカイブしたエージェントの worktree を削除できなかったわけ（鍵ごと）。
     pub cleanup_failures: HashMap<String, String>,
@@ -498,7 +501,7 @@ pub(crate) struct Core {
     /// 既存の会話の取り込み。
     pub imports: imports::Imports,
     /// エージェントごとの、次の依頼に添えるレビューのコメント。Mac のエディタとスマホの両方で付けます。
-    pub review_comments: HashMap<String, Vec<crate::review::ReviewComment>>,
+    pub review_comments: Kept<HashMap<String, Vec<crate::review::ReviewComment>>>,
     /// 言語サーバー（エージェントが分け合う。ふだんは `lsp::LspManager::shared`。テストで差し替える）。
     pub lsp: Arc<crate::lsp::LspManager>,
     /// 設定ファイルを探す場所（テストのビルドでは、どこも指さない）。
@@ -530,7 +533,7 @@ pub(crate) struct Core {
     /// 捨てる）。
     pub models_known: HashMap<String, Vec<String>>,
     /// Homebrew での更新（ふつうに起動したときだけ。テストでは None）。
-    pub updater: Option<crate::app_update::Updater>,
+    pub updater: Option<Arc<crate::app_update::Updater>>,
     /// 「再起動して更新」を押した（閉じたら入れ替えて起動し直す）。
     pub update_relaunch: bool,
     /// いちばん新しく始めた待ち合わせの種類（待ち終わって閉じるまでの間も、入力欄の文や印を選ぶのに使う）。
@@ -622,7 +625,7 @@ impl Core {
             seen_retry: false,
             ask_refusals: HashMap::new(),
             edit_seq: 0,
-            deleted_far: HashSet::new(),
+            deleted_far: Kept::default(),
             window,
             prefix_edits: Vec::new(),
             window_wants: Vec::new(),
@@ -635,7 +638,9 @@ impl Core {
             trim_due: None,
             trim_retry: HashMap::new(),
             inbox_read_failed: false,
-            archived_channel_count: None,
+            closed_channels: Default::default(),
+            archive_list: Kept::default(),
+            file_marks: Kept::default(),
             archive_prune_at: None,
             pruning: HashMap::new(),
             prune_round: Default::default(),
@@ -663,11 +668,11 @@ impl Core {
             push_sender: None,
             #[cfg(test)]
             push_notices: Vec::new(),
-            preparing_worktrees: HashSet::new(),
-            preparing_notes: HashMap::new(),
+            preparing_worktrees: Kept::default(),
+            preparing_notes: Kept::default(),
             worktree_prepares: mpsc::channel(),
             checked_interrupted_prepares: false,
-            cleaning_worktrees: HashSet::new(),
+            cleaning_worktrees: Kept::default(),
             worktree_cleanups: mpsc::channel(),
             cleanup_failures: HashMap::new(),
             update_wait: None,
@@ -686,7 +691,7 @@ impl Core {
             remote_app,
             phone: Default::default(),
             imports: Default::default(),
-            review_comments: HashMap::new(),
+            review_comments: Kept::default(),
             lsp: crate::lsp::LspManager::shared(),
             claude_settings_roots: crate::claude_settings::Roots::system(),
             outside_temp_dirs: crate::outside_reads::temp_dirs(),

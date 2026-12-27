@@ -56,7 +56,6 @@ app.rs remove_folder 2 共有
 app.rs remove_key_confirm 2
 app.rs rename_agent 1 共有
 app.rs rename_user 1
-app.rs save_as_template 1 共有
 app.rs save_claude_path 2
 app.rs save_connection 5
 app.rs save_remote_form 2

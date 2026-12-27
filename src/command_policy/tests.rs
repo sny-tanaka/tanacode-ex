@@ -998,6 +998,9 @@ fn 中のコマンドを調べ残した文は安全としない() {
     assert_eq!(after(1_998), Outcome::Human(RewriteRemote));
     // 部分の数が上限ちょうどになり、中の `git push` を調べられない。
     assert!(matches!(after(1_999), Outcome::Judge(_)));
+    // 上限に達する前に人に聞くと決まった物は、判定に下がらない。
+    let before = format!("git push --force; {}", "ls; ".repeat(2_100));
+    assert_eq!(place.outcome(&before), Outcome::Human(RewriteRemote));
 }
 
 /// 語の数の上限より少ない長いコマンドは、後ろまで調べた結果になる。

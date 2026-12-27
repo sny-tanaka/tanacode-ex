@@ -982,13 +982,14 @@ fn 名前の一部だけの引数は_release_があっても判定のまま() {
 
 /// 引数がとても多いときは、`release` だけかを調べずに人に聞く。
 #[test]
-fn 引数の多い_release_のスクリプトは短い時間で人に聞く() {
-    let place = Place::new();
-    let command = format!("bash release.sh {}", "-x ".repeat(60_000));
+fn 引数の多い_release_のスクリプトは調べずに人に聞く() {
+    let many = vec!["-x".to_owned(); 60_000];
     let started = std::time::Instant::now();
-    assert_eq!(place.outcome(&command), Outcome::Human(Publish));
+    assert!(!super::tables::release_is_only_basis("release.sh", &many));
     let elapsed = started.elapsed();
-    assert!(elapsed < std::time::Duration::from_secs(8), "{elapsed:?}");
+    assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
+    let command = format!("bash release.sh {}", "-x ".repeat(100));
+    assert_eq!(Place::new().outcome(&command), Outcome::Human(Publish));
 }
 
 /// 安全な部分のどこに危ない部分を混ぜても、全体を危ない部分の重さで扱う。

@@ -274,6 +274,81 @@ enum Role {
     Delete,
 }
 
+/// 1 つのコマンドの、引数の並びの組み合わせ。
+///
+/// 語を足すたびに並びを作り直すと語の数の 2 乗の時間がかかるので、選び方が 1 通りの語はその場で後ろに足します。
+/// 時間の上限はここでは確かめません。途中でやめると後ろの語の秘密の変数を見落とすためです。
+struct Combinations {
+    lists: Vec<Vec<String>>,
+    /// 組み合わせの数。多すぎる並びを `lists` から捨てた後も数え続ける。
+    count: usize,
+    /// いちばん長い並びの語の数。
+    longest: usize,
+    /// 並びに書いた語の数（テストで調べた量を確かめる）。
+    #[cfg(test)]
+    copied: usize,
+}
+
+impl Combinations {
+    fn new(lists: Vec<Vec<String>>) -> Self {
+        Self {
+            count: lists.len(),
+            longest: lists.iter().map(Vec::len).max().unwrap_or_default(),
+            #[cfg(test)]
+            copied: lists.iter().map(Vec::len).sum(),
+            lists,
+        }
+    }
+
+    /// 次の語の取りうる値を後ろに足す。組み合わせが多すぎれば、分からない値 1 つにする。
+    fn push(&mut self, values: Vec<Vec<String>>) {
+        if self.count * values.len() > MAX_COMBINATIONS {
+            for list in &mut self.lists {
+                list.push(UNKNOWN.to_string());
+                #[cfg(test)]
+                {
+                    self.copied += 1;
+                }
+            }
+            self.longest += 1;
+        } else {
+            self.count *= values.len();
+            self.longest += values.iter().map(Vec::len).max().unwrap_or_default();
+            if let [only] = values.as_slice() {
+                for list in &mut self.lists {
+                    list.extend_from_slice(only);
+                    #[cfg(test)]
+                    {
+                        self.copied += only.len();
+                    }
+                }
+            } else {
+                self.lists = self
+                    .lists
+                    .iter()
+                    .flat_map(|head| {
+                        values
+                            .iter()
+                            .map(move |tail| head.iter().chain(tail).cloned().collect())
+                    })
+                    .collect();
+                #[cfg(test)]
+                {
+                    self.copied += self.lists.iter().map(Vec::len).sum::<usize>();
+                }
+            }
+        }
+        // 語が多すぎれば最初の並びだけを調べる。残りは作り続けない。
+        if self.too_many() {
+            self.lists.truncate(1);
+        }
+    }
+
+    fn too_many(&self) -> bool {
+        self.count * self.longest > MAX_WORDS
+    }
+}
+
 struct Checker<'a> {
     around: &'a Surroundings,
     documents: Vec<Word>,
@@ -1014,8 +1089,9 @@ impl<'a> Checker<'a> {
         };
         self.secret_used = false;
         self.file_embedded = false;
-        let mut combinations = self.word(state, first);
+        let mut combinations = Combinations::new(self.word(state, first));
         let reads = combinations
+            .lists
             .first()
             .and_then(|list| list.first())
             .is_some_and(|name| name == "read");
@@ -1033,27 +1109,12 @@ impl<'a> Checker<'a> {
             }
         }
         for word in others {
-            let lists = self.word(state, word);
-            if combinations.len() * lists.len() > MAX_COMBINATIONS {
-                for list in &mut combinations {
-                    list.push(UNKNOWN.to_string());
-                }
-                continue;
-            }
-            combinations = combinations
-                .iter()
-                .flat_map(|head| {
-                    lists
-                        .iter()
-                        .map(move |tail| head.iter().chain(tail).cloned().collect())
-                })
-                .collect();
+            combinations.push(self.word(state, word));
         }
-        let longest = combinations.iter().map(Vec::len).max().unwrap_or_default();
-        if combinations.len() * longest > MAX_WORDS {
+        if combinations.too_many() {
             self.unreadable();
-            combinations.truncate(1);
         }
+        let combinations = combinations.lists;
         let secret = self.secret_used;
         // `export X=$KEY` のように、組み込みのコマンドで決める変数。
         for words in &combinations {

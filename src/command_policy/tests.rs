@@ -916,6 +916,35 @@ fn 長いコマンドも部分に分けて調べる() {
     assert_eq!(place.outcome(&write), Outcome::Safe);
 }
 
+/// 引数の並びを作る量は、語の数に比例する。時間で確かめると負荷で結果が変わるので、並びに書いた語の数を数える。
+#[test]
+fn 引数の並びを作る量は語の数に比例する() {
+    let one = |word: &str| vec![vec![word.to_owned()]];
+    let either = || vec![vec!["a".to_owned()], vec!["b".to_owned()]];
+    let words = 50_000;
+    // 選び方が 1 通りの語だけ。
+    let mut single = Combinations::new(one("ls"));
+    for _ in 0..words {
+        single.push(one("a"));
+    }
+    assert_eq!(single.copied, words + 1);
+    assert_eq!(single.lists[0].len(), words + 1);
+    assert!(single.too_many());
+    // 組み合わせが多いときは、語の数の上限を超えた所で 1 つの並びだけを残す。
+    let mut many = Combinations::new(one("ls"));
+    for _ in 0..9 {
+        many.push(either());
+    }
+    assert_eq!((many.count, many.lists.len()), (256, 256));
+    for _ in 0..words {
+        many.push(one("a"));
+    }
+    assert_eq!((many.lists.len(), many.longest), (1, words + 10));
+    assert_eq!(many.lists[0][..3], ["ls", "a", "a"]);
+    assert_eq!(many.lists[0][9], UNKNOWN.to_string());
+    assert!(many.copied < words + 2 * MAX_WORDS, "{}", many.copied);
+}
+
 /// 調べる量が増えすぎる文でも短い時間で終わり、調べきれない物を安全としない。
 #[test]
 fn 量の増えすぎる文は短い時間で終わり安全としない() {
@@ -997,6 +1026,18 @@ fn 量の増えすぎる文は短い時間で終わり安全としない() {
             ),
         ),
         ("awk", format!("awk '{}' x", "$1>1;".repeat(30_000))),
+        // 語の多いコマンド。
+        ("長い引数の git", format!("git add {}", "a ".repeat(40_000))),
+        ("長い引数の cp", format!("cp -R {}src", "a ".repeat(40_000))),
+        ("外のパスが多い", format!("foo {}", "/x ".repeat(40_000))),
+        (
+            "組み合わせと長い引数",
+            format!("echo {}{}", "{a,b} ".repeat(8), "a ".repeat(40_000)),
+        ),
+        (
+            "多いワイルドカードの語",
+            format!("rm {}", "src/*/* ".repeat(20_000)),
+        ),
         // 閉じていない物。
         ("閉じない引用", format!("echo '{}", "a".repeat(100_000))),
         (

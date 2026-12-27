@@ -64,6 +64,10 @@ impl Checker<'_> {
                 self.ask_judge(CommandRisk::OutsidePathArgument);
             }
         }
+        // 当たる物を探すのはファイルを読むので時間がかかる。上限の後は探さない。
+        if self.is_over() {
+            return self.unreadable();
+        }
         match self.around.matches(path) {
             Some(found) => {
                 for path in found {

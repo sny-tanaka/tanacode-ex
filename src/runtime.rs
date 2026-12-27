@@ -7796,7 +7796,7 @@ fn get_workflow(store: &crate::workflow::WorkflowStore, key: &str, args: &Value)
 mod steer_cli_tests;
 
 #[cfg(all(test, unix))]
-#[path = "news_cli_tests.rs"]
+#[path = "provider/news_cli_tests.rs"]
 mod news_cli_tests;
 
 #[cfg(test)]

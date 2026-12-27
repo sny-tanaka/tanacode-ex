@@ -212,7 +212,7 @@ fn アーカイブの一覧から戻すと_その行だけが一覧から消え�
     app.archive_agent_with_undo(2, ArchiveCause::Archive);
     app.toasts = Toasts::default();
     let kind = ArchiveKind::Agents(app.core.channels[0].id.clone());
-    app.apply_list_action(Some(ListAction::Archived(kind)), 0.0);
+    app.apply_list_action(Some(ListAction::Archived(kind)));
     let restore = app.core.l.t("restore");
     let mut harness = frames(app);
     harness.run_steps(2);
@@ -225,7 +225,7 @@ fn アーカイブの一覧から戻すと_その行だけが一覧から消え�
     harness.run_steps(3);
     assert_eq!(harness.get_all_by_label_contains(&restore).count(), 1);
     let agents = &harness.state().core.agents;
-    assert_eq!(agents[1..].iter().filter(|agent| agent.archived).count(), 1);
+    assert_eq!(agents.iter().filter(|agent| agent.archived).count(), 1);
 }
 
 /// `Kept` は、書き換えられる形で借りるだけで変わったことになる。描くだけ、何もしない操作だけでは借りないことを確かめる。
@@ -270,4 +270,275 @@ fn エディタを描くだけや_何も起きない操作では_レビューの
     core.drop_sent_comments(&key, 1);
     assert!(!core.review_comments.is(&comments));
     assert_eq!(comments[&key], [comment]);
+}
+
+fn lists(app: &mut TanacodeApp, command: ListsCommand) {
+    app.request(Command::Lists(command));
+    app.show_effects();
+}
+
+fn review_comment(text: &str) -> crate::review::ReviewComment {
+    crate::review::ReviewComment {
+        path: "README.md".to_owned(),
+        start: 1,
+        end: 1,
+        quote: String::new(),
+        text: text.to_owned(),
+    }
+}
+
+/// 覚えが DB の今の内容と違えば、`Core::closed_channels` の中の確認でも失敗する（ほかのテストでも確かめている）。
+#[test]
+fn アーカイブしたチャンネルの覚えは_操作のたびに合い_読めなければ前の物を残す() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let mut app = stored(dir.path(), data.path());
+    app.create_channel();
+    let closed = |app: &TanacodeApp| -> Vec<String> {
+        let list = app.snapshot().lists.closed_channels.clone();
+        list.iter().map(|(_, id, _)| id.clone()).collect()
+    };
+    assert_eq!(closed(&app), Vec::<String>::new());
+    let channel = app.core.channels[1].id.clone();
+    let archive = || ListsCommand::ArchiveChannel {
+        channel: channel.clone(),
+    };
+    lists(&mut app, archive());
+    assert_eq!(closed(&app), std::slice::from_ref(&channel));
+    let restore = ListsCommand::RestoreChannel {
+        channel: channel.clone(),
+    };
+    lists(&mut app, restore);
+    assert_eq!(closed(&app), Vec::<String>::new());
+    lists(&mut app, archive());
+    // DB を読めなければ、0 件とせず前の一覧を残す。
+    let db = rusqlite::Connection::open(db::path_in(data.path())).unwrap();
+    db.execute_batch("ALTER TABLE channels RENAME TO hidden")
+        .unwrap();
+    app.core.closed_channels.forget();
+    app.update_public();
+    assert_eq!(closed(&app), std::slice::from_ref(&channel));
+    db.execute_batch("ALTER TABLE hidden RENAME TO channels")
+        .unwrap();
+    app.core.closed_channels.forget();
+    app.update_public();
+    assert_eq!(closed(&app), [channel]);
+}
+
+#[test]
+fn アーカイブの一覧で押した行は_一覧が新しくなるまで押せず_断られたらまた押せる() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let mut app = stored(dir.path(), data.path());
+    app.invite_new_agent(0, None, Some("first".to_owned()));
+    app.archive_agent_with_undo(1, ArchiveCause::Archive);
+    app.toasts = Toasts::default();
+    let key = app.core.agents[1].key.clone();
+    let kind = ArchiveKind::Agents(app.core.channels[0].id.clone());
+    app.apply_list_action(Some(ListAction::Archived(kind)));
+    app.update_public();
+    // 押した直後（一覧がまだ前のまま）の形にする。
+    app.archive_pressed = Some((key.clone(), Arc::clone(&app.public.lists.archive_list)));
+    let restore = app.core.l.t("restore");
+    let mut harness = frames(app);
+    harness.run_steps(2);
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::Button, &restore)
+        .click();
+    harness.run_steps(2);
+    assert!(harness.state().core.agents[1].archived);
+    // 片付けている最中なので断られても、一覧は新しくなる。
+    let app = harness.state_mut();
+    app.core.cleaning_worktrees.insert(key.clone());
+    lists(app, ListsCommand::RestoreAgent { agent: key.clone() });
+    app.core.cleaning_worktrees.remove(&key);
+    harness.run_steps(2);
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::Button, &restore)
+        .click();
+    harness.run_steps(2);
+    assert!(!harness.state().core.agents[1].archived);
+}
+
+#[test]
+fn コメントの削除は_一覧が変わっていても頼んだ物だけを外し_もう無ければ何もしない() {
+    let (mut app, _dir) = workbench();
+    let key = app.core.agents[0].key.clone();
+    let [first, second] = ["1 つ目", "2 つ目"].map(review_comment);
+    app.core
+        .review_comments
+        .insert(key.clone(), vec![first.clone(), second.clone()]);
+    let remove = |position: usize, comment: &crate::review::ReviewComment| {
+        ListsCommand::RemoveReviewComment {
+            agent: key.clone(),
+            position,
+            comment: comment.clone(),
+        }
+    };
+    // 頼むまでに 1 つ目がスマホで外れて、位置がずれた形。
+    app.core.review_comments.get_mut(&key).unwrap().remove(0);
+    lists(&mut app, remove(0, &first));
+    assert_eq!(
+        app.core.review_comments[&key],
+        std::slice::from_ref(&second)
+    );
+    assert!(app.toasts.pending().next().is_none());
+    lists(&mut app, remove(1, &second));
+    assert!(app.core.review_comments[&key].is_empty());
+    assert_eq!(app.toasts.pending().count(), 1);
+}
+
+#[test]
+fn ブラウザのタブは_頼んだエージェントを見ているときだけ出す() {
+    let (mut app, _dir) = workbench();
+    app.tab = WorkbenchTab::Editor;
+    app.select_agent(1);
+    let asked = |app: &TanacodeApp, index: usize| ListsEffect::BrowserAsked {
+        agent: app.core.agents[index].key.clone(),
+    };
+    // 届くまでに、別のエージェントへ移っていた。
+    let effect = asked(&app, 2);
+    app.show_lists_effect(effect);
+    assert_eq!(app.tab, WorkbenchTab::Editor);
+    let effect = asked(&app, 1);
+    app.show_lists_effect(effect);
+    assert_eq!(app.tab, WorkbenchTab::Browser);
+}
+
+#[test]
+fn 受信箱の本文は_同じ内容なら続けて頼まず_読んでいる間に投稿が変わったら頼み直す() {
+    let (mut app, [post, _], _dir) = app();
+    let channel = app.core.channels[0].id.clone();
+    app.core.channels[0].archive = crate::channel::PostArchive::new(Db::memory().unwrap());
+    app.update_public();
+    let ask = |app: &mut TanacodeApp| {
+        let public = app.snapshot();
+        let before = app.screen_now() - INBOX_ASK_AGAIN / 2.0;
+        app.inbox_asked.at = before;
+        app.ask_inbox_bodies(&public, vec![(channel.clone(), vec![post.clone()])]);
+        app.inbox_asked.at != before
+    };
+    assert!(ask(&mut app));
+    assert!(!ask(&mut app));
+    app.core.channels[0].archive.forget(&channel, &post);
+    assert!(ask(&mut app));
+}
+
+#[test]
+fn アーカイブ済みや無くなった相手への操作は_何もしない() {
+    let (mut app, _dir) = workbench();
+    let channel = app.core.channels[0].id.clone();
+    let agent = app.core.agents[1].key.clone();
+    app.archive_agent_with_undo(1, ArchiveCause::Archive);
+    app.toasts = Toasts::default();
+    let master = app.core.channels[0].master.clone();
+    let make = |channel: &str, agent: &str| ListsCommand::MakeMaster {
+        channel: channel.to_owned(),
+        agent: agent.to_owned(),
+    };
+    lists(&mut app, make(&channel, &agent));
+    lists(&mut app, make("gone", &agent));
+    lists(&mut app, ListsCommand::SaveAsTemplate { agent });
+    let gone = "gone".to_owned();
+    lists(&mut app, ListsCommand::ArchiveChannel { channel: gone });
+    assert_eq!(app.core.channels[0].master, master);
+    assert!(app.core.templates.is_empty());
+    assert_eq!(app.core.channels.len(), 1);
+    assert!(app.toasts.texts().is_empty());
+}
+
+#[test]
+fn _1password_の提案に答えると_ほかの登録を残して_1_件だけ加える() {
+    let (mut app, _dir) = workbench();
+    let link = |site: &str| {
+        crate::onepassword::CredentialLink {
+        site: site.to_owned(),
+        link: "https://start.1password.com/open/i?a=ABCDEFGHIJKLMNOPQRSTUVWXYZ&v=abcdefghijklmnopqrstuvwxyz&i=abcdefghijklmnopqrstuvwxyz".to_owned(),
+    }
+    };
+    let agent = app.core.agents[0].key.clone();
+    let offer = (app.core.browsers).insert_offer_for_test(&agent, link("example.com"));
+    // 提案を出している間に、設定で別のサイトが登録された。
+    app.core.settings.credential_links = vec![link("example.org")];
+    let answer = || ListsCommand::AnswerCredentialOffer {
+        agent: agent.clone(),
+        offer,
+        used: true,
+    };
+    lists(&mut app, answer());
+    lists(&mut app, answer());
+    let sites: Vec<&str> = (app.core.settings.credential_links.iter())
+        .map(|link| link.site.as_str())
+        .collect();
+    assert_eq!(sites, ["example.com", "example.org"]);
+}
+
+#[test]
+fn エクスプローラーの印は_見ているエージェントの会話から作る() {
+    let (mut app, dir) = workbench();
+    app.select_agent(0);
+    app.tab = WorkbenchTab::Explorer;
+    let read = crate::runtime::Message::Assistant {
+        content: String::new(),
+        calls: vec![crate::runtime::ToolCall {
+            id: "c-1".to_owned(),
+            name: "read_workspace_file".to_owned(),
+            arguments: serde_json::json!({ "path": "README.md" }),
+            metadata: None,
+        }],
+    };
+    app.core.agents[0].set_history(vec![read]);
+    let mut harness = frames(app);
+    harness.run_steps(3);
+    let marks = Arc::clone(&harness.state().public.lists.file_marks);
+    assert_eq!(
+        marks.files.get(&dir.path().join("README.md")),
+        Some(&crate::context_view::Knowledge::Read)
+    );
+    // 会話が変わらなければ、作り直さない。
+    harness.run_steps(2);
+    assert!(Arc::ptr_eq(
+        &marks,
+        &harness.state().public.lists.file_marks
+    ));
+}
+
+/// 描くだけで公開した状態が変わると、描き直しを頼み続ける（`super` の、画面と設定のテストの続き）。
+#[test]
+fn 作業台のどのタブとアーカイブの一覧でも_描くだけでは公開した状態が変わらない() {
+    let (mut app, dir) = workbench();
+    app.select_agent(0);
+    app.editor.open(dir.path(), &dir.path().join("README.md"));
+    let key = app.core.agents[0].key.clone();
+    let comments = vec![review_comment("短くする")];
+    app.core.review_comments.insert(key.clone(), comments);
+    let walk = walkthrough(&["README.md", "src/main.rs"], true, Mover::Human);
+    app.core.walkthroughs.set(&key, walk);
+    let kind = ArchiveKind::Agents(app.core.channels[0].id.clone());
+    let mut harness = frames(app);
+    let unchanged = |harness: &mut Harness<'static, TanacodeApp>, name: &str| {
+        harness.run_steps(6);
+        let before = Arc::clone(&harness.state().public);
+        harness.run_steps(3);
+        assert!(
+            Arc::ptr_eq(&before, &harness.state().public),
+            "{name} を描くだけで、公開した状態が変わりました"
+        );
+    };
+    for tab in [
+        WorkbenchTab::Editor,
+        WorkbenchTab::Explorer,
+        WorkbenchTab::Search,
+        WorkbenchTab::Scm,
+        WorkbenchTab::Terminal,
+        WorkbenchTab::Browser,
+    ] {
+        harness.state_mut().tab = tab;
+        unchanged(&mut harness, &format!("{tab:?}"));
+    }
+    harness.state_mut().search_mode = crate::post_search::SearchMode::Posts;
+    harness.state_mut().tab = WorkbenchTab::Search;
+    unchanged(&mut harness, "投稿の検索");
+    harness.state_mut().show_archive(Some(kind));
+    unchanged(&mut harness, "アーカイブの一覧");
 }

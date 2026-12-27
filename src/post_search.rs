@@ -8,9 +8,11 @@
 //! 進め、届いた結果のうち今の世代の物だけを受けます（打ち直したら、前の語の結果が後から届いても捨てる）。
 //! 1 対 1 のエージェントの会話は投稿ではないので、対象にしません。
 
-use crate::channel::Member;
+use crate::channel::{Channel, Member};
 use crate::db::Hit;
 use crate::search_view::DEBOUNCE;
+use std::borrow::Borrow;
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 /// 裏の糸が探した結果を置く所（世代と結果）。
@@ -56,6 +58,21 @@ impl AuthorFilter {
             Self::Agent(key) => Some(Member::Agent(key.clone())),
         }
     }
+}
+
+/// 検索の結果の投稿を、検索の後に削除したか。DB は読みません。読み込んだ範囲の中の投稿は手元で、それより前の投稿は、
+/// 検索の後に削除した物（`deleted_far`）で見ます。
+pub(crate) fn hit_deleted<C: Borrow<Channel>>(
+    channels: &[C],
+    deleted_far: &HashSet<String>,
+    hit: &Hit,
+) -> bool {
+    let mut channels = channels.iter().map(Borrow::borrow);
+    deleted_far.contains(&hit.post.id)
+        || channels
+            .find(|channel: &&Channel| channel.id == hit.channel)
+            .and_then(|channel| channel.find(&hit.post.id))
+            .is_some_and(|post| post.deleted())
 }
 
 /// 投稿の検索の状態。

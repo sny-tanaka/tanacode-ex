@@ -3,9 +3,14 @@
 use super::{Core, Effect, worktrees::InUseCheck};
 use crate::{archive_retention, db::Db, scheduled::Scheduled, store, worktree};
 use std::{
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     path::PathBuf,
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, Sender},
+    },
+    time::Instant,
 };
 
 /// 古いアーカイブを消す前に、メンバーの worktree の片付けを待っているチャンネル。
@@ -193,7 +198,7 @@ pub(crate) enum WorktreesDone {
 }
 
 /// アーカイブのウィンドウに出すもの。チャンネルと、チャンネルごとのエージェントは別々のダイアログにします。
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ArchiveKind {
     Channels,
     /// そのチャンネル（ID）のエージェント。
@@ -201,7 +206,7 @@ pub(crate) enum ArchiveKind {
 }
 
 /// アーカイブしたエージェントとチャンネル（ID と名前、新しく閉じた順）。
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Archived {
     pub agents: Vec<(String, String)>,
     pub channels: Vec<(String, String)>,
@@ -209,7 +214,90 @@ pub(crate) struct Archived {
     pub worktrees: HashSet<String>,
 }
 
+/// アーカイブしたチャンネルの覚え。左の列の数と、投稿の検索の選択肢に使います（描くたびに DB を読まない）。
+///
+/// アーカイブ、復元、削除のときに `forget` で古い物とし、次に使うときに読み直します。
+#[derive(Default)]
+pub(crate) struct ClosedChannels {
+    list: RefCell<Arc<Vec<(u64, String, String)>>>,
+    state: Cell<ClosedState>,
+}
+
+#[derive(Clone, Copy, Default)]
+enum ClosedState {
+    /// 読み直す必要がある。
+    #[default]
+    Stale,
+    Fresh,
+    /// 読めなかったので、この時刻まで読み直さない。それまでは、前に読めた物を使う。
+    Failed(Instant),
+}
+
+impl ClosedChannels {
+    pub(crate) fn forget(&mut self) {
+        self.state.set(ClosedState::Stale);
+    }
+}
+
 impl Core {
+    /// アーカイブしたチャンネル（アーカイブした時刻、ID、名前）。変わっていなければ、前と同じ `Arc` を返します。
+    pub(crate) fn closed_channels(&self) -> Arc<Vec<(u64, String, String)>> {
+        let known = &self.closed_channels;
+        let read = match known.state.get() {
+            ClosedState::Stale => true,
+            ClosedState::Fresh => false,
+            ClosedState::Failed(until) => Instant::now() >= until,
+        };
+        if read {
+            // 読めなかったときは、0 件と覚えない。
+            match self.read_closed_channels() {
+                Ok(list) => {
+                    known.list.replace(Arc::new(list));
+                    known.state.set(ClosedState::Fresh);
+                }
+                Err(_) => {
+                    let until = Instant::now() + crate::channel::ARCHIVE_RETRY;
+                    known.state.set(ClosedState::Failed(until));
+                }
+            }
+        }
+        #[cfg(all(test, debug_assertions))]
+        self.check_closed_channels();
+        Arc::clone(&known.list.borrow())
+    }
+
+    /// 覚えを捨て忘れた操作があれば、テストで気づけるようにします。別のスレッドで消している間は、消えるのが先に DB に出るので
+    /// 比べません。時刻はテストが DB で直接変えるので、ID だけを比べます。
+    #[cfg(all(test, debug_assertions))]
+    fn check_closed_channels(&self) {
+        let known = &self.closed_channels;
+        if !matches!(known.state.get(), ClosedState::Fresh) || !self.deleting.is_empty() {
+            return;
+        }
+        let ids = |list: &[(u64, String, String)]| {
+            list.iter()
+                .map(|(_, id, _)| id.clone())
+                .collect::<HashSet<_>>()
+        };
+        if let Ok(now) = self.read_closed_channels() {
+            assert_eq!(
+                ids(&known.list.borrow()),
+                ids(&now),
+                "アーカイブの一覧の覚えが古い"
+            );
+        }
+    }
+
+    /// アーカイブしたチャンネルを DB から読みます。
+    fn read_closed_channels(&self) -> rusqlite::Result<Vec<(u64, String, String)>> {
+        let Some(db) = &self.db else {
+            return Ok(Vec::new());
+        };
+        let mut list = db.archived_channels()?;
+        list.retain(|(_, id, _)| !self.channels.iter().any(|open| &open.id == id));
+        Ok(list)
+    }
+
     /// アーカイブしたチャンネルか、チャンネル（ID）のエージェントを、データベースから読んで並べます（新しく閉じた順）。
     pub(crate) fn archived(&self, kind: &ArchiveKind) -> Archived {
         let mut agents: Vec<(u64, String, String)> = match kind {
@@ -266,24 +354,7 @@ impl Core {
     /// アーカイブして、いま開いていないチャンネルの（最後に変えた時刻・ID・名前）。
     /// アーカイブのダイアログと、左の一覧の数の印の両方がここで絞り込みます。
     pub(crate) fn closed_archived_channels(&self) -> Vec<(u64, String, String)> {
-        self.db
-            .as_ref()
-            .and_then(|db| db.archived_channels().ok())
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|(_, id, _)| !self.channels.iter().any(|open| &open.id == id))
-            .collect()
-    }
-
-    /// アーカイブしたチャンネルの数（左の一覧の数の印）。数えたものを覚えておき、
-    /// チャンネルをアーカイブ・戻すときに数え直します（`archived_channel_count = None`）。
-    pub(crate) fn archived_channel_count(&mut self) -> usize {
-        if let Some(count) = self.archived_channel_count {
-            return count;
-        }
-        let count = self.closed_archived_channels().len();
-        self.archived_channel_count = Some(count);
-        count
+        self.read_closed_channels().unwrap_or_default()
     }
 
     /// 古いアーカイブとして消している最中か: スレッドに積んであるか、データベースに消し始めの印がある（途中で止まった
@@ -618,7 +689,7 @@ impl Core {
                     }
                     self.thread_names.forget_channel(id);
                 }
-                self.archived_channel_count = None;
+                self.closed_channels.forget();
                 self.prune_round.deleted += 1;
                 self.prune_round.file_failed += deleted.file_failed;
                 return true;

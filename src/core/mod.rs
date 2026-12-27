@@ -398,8 +398,12 @@ pub(crate) struct Core {
     pub trim_retry: HashMap<String, Instant>,
     /// 受信箱の本文を別のスレッドで読めなかった（続けて読めない間は、知らせを出し直さない）。
     pub inbox_read_failed: bool,
-    /// アーカイブしたチャンネルの数（`archived_channel_count`）。`None` なら次に描くときに数え直す。
-    pub archived_channel_count: Option<usize>,
+    /// アーカイブしたチャンネルの覚え（`Core::closed_channels`）。
+    pub closed_channels: archive::ClosedChannels,
+    /// 開いているアーカイブの一覧と、その中身。
+    pub archive_list: Kept<Option<(ArchiveKind, Archived)>>,
+    /// エクスプローラーに出す、エージェントが読み書きしたファイル（最後に頼まれた分）。
+    pub file_marks: Kept<public::FileMarks>,
     /// 古いアーカイブを次に片付ける時刻（画面の時計）。まだ決めていなければ `None`（最初の処理で決める）。
     pub archive_prune_at: Option<f64>,
     /// 古いアーカイブを消す前に、メンバーの worktree を片付けているチャンネル（ID → 待っている片付け）。
@@ -635,7 +639,9 @@ impl Core {
             trim_due: None,
             trim_retry: HashMap::new(),
             inbox_read_failed: false,
-            archived_channel_count: None,
+            closed_channels: Default::default(),
+            archive_list: Kept::default(),
+            file_marks: Kept::default(),
             archive_prune_at: None,
             pruning: HashMap::new(),
             prune_round: Default::default(),

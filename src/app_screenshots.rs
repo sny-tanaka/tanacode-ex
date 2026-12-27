@@ -2731,7 +2731,9 @@ fn screenshots() {
             channels: Vec::new(),
             worktrees: [app.core.agents[coder].key.clone()].into_iter().collect(),
         };
-        app.archive_window = Some((ArchiveKind::Agents(channel), list));
+        let kind = ArchiveKind::Agents(channel);
+        app.archive_window = Some(kind.clone());
+        app.core.archive_list = crate::shared::Kept::new(Some((kind, list)));
     });
     // 既存の会話を開く窓。Claude の接続が 2 つあるので、上の段は 接続（色の点つき）・入れるチャンネル・検索の順。
     // 候補の 2 行目を選んでいて（紫）、右下の「取り込む」が押せる。左の列の「新規チャンネル」の下に入口がある。

@@ -2216,8 +2216,8 @@ impl AppSide {
     }
 
     /// このタブ（ターゲットの ID）を、今スマホに映しているか。
-    pub(crate) fn mirroring(&self, target: &str) -> bool {
-        self.link.mirrored.contains(target)
+    pub(crate) fn mirrored(&self) -> &crate::remote_browser::Mirrored {
+        &self.link.mirrored
     }
 
     /// どれかのスマホが開いている会話（エージェントの鍵）。

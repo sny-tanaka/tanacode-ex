@@ -351,7 +351,8 @@ PR は 7 つに分けます。スマホの処理が大きく、公開する内�
 | --- | --- | --- |
 | A | レビューのコメント、検索の後に削除した投稿、worktree の準備中と片付け中の一覧を `Kept` で、アップデートを `Arc` で持つ | `mod.rs` の型。`worktrees.rs`、`sending.rs`、`phone/code.rs` の、書き換えなくても借りていた行 |
 | A | アーカイブしたチャンネルの一覧と数を、公開するときに 1 度だけ読んで覚える | `archive.rs` の一覧と数、覚えた内容を捨てる行 |
-| A | 投稿の検索を `commands/lists.rs` に移す | `posts.rs` の `start_post_search` を消す |
+| A | 投稿の検索を `commands/lists.rs` に移す | `posts.rs` の `start_post_search` と `search_hit_deleted` を消す |
+| A | コアと画面で決まりを 1 つにする（対応待ちの要約、マスターを交代できるか、ターミナルとブラウザの持ち主、スレッドの一覧の投稿の読み込み） | `asks.rs` の `await_summary`、`members.rs` の `master_swap_check` と `terminal_places_for` と `browser_owners_for`、`posts.rs` の `prefetch_thread_rows`。中身を `public/lists.rs` などの共通の関数に移す |
 | B | 投稿の範囲の読み込みを `Core::step` の始めに移す | `step.rs` の `Core::step` の、`take_in` を呼ぶ**前**。`viewing.rs` の `Screen` に 1 項目 |
 | C2 | MCP の接続を待つ文を、画面ではなくコアが送り直す | `step.rs` の `Core::step` の、`settle` を呼んだ**後**から `put_off_judging` まで。`quit.rs` と `events.rs` の、判定を次の回に延ばす処理 |
 | C2 | 開いたときの MCP の接続 | `online.rs`（D の担当）の `connect_mcp_on_open` |

@@ -239,7 +239,10 @@ impl Core {
                 crate::channel_memo::USER => Member::User,
                 key => Member::Agent(key.to_owned()),
             });
-            self.start_post_search(&mut search, wanted.text.clone(), channels, author);
+            let ticket = search.begin();
+            self.search_posts(wanted.text.clone(), channels, author, ticket);
+            // ファイルの無い DB では、もう結果が届いている。
+            search.receive();
             self.phone.places.searches.insert(wanted.clone(), search);
         }
     }

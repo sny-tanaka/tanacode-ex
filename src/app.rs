@@ -8220,7 +8220,7 @@ impl TanacodeApp {
     fn center_column(&mut self, ui: &mut Ui, now: f64) {
         match self.view() {
             // このフレームの左の列で最後のチャンネルをアーカイブした。次のフレームから案内を出す。
-            View::Channel(_) if self.core.channels.is_empty() => {}
+            View::Channel(_) if self.snapshot().channels.is_empty() => {}
             View::Channel(index) => self.channel_view(ui, index, now),
             View::Agent(index) => self.with_focus(index, |app| {
                 app.chat(ui, now, "agent", |app, ui| app.agent_header(ui))
@@ -18668,7 +18668,7 @@ impl TanacodeApp {
                 });
         });
         // 左の列か見出しで最後のチャンネルをアーカイブした。右の列もチャンネルを読むので、描くのをやめる。
-        if self.core.channels.is_empty() {
+        if self.snapshot().channels.is_empty() {
             ui.ctx().request_repaint();
             return;
         }

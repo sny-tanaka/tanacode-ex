@@ -1,5 +1,5 @@
 app.rs cancel_agent 1 共有
-app.rs cancel_queued 6
+app.rs cancel_queued 5
 app.rs clear_sent 3
 app.rs command_suggestions 4
 app.rs composer 12

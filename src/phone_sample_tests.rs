@@ -1033,3 +1033,6 @@ fn 公開する内容は_読めない会話と上限を超える件数と添付�
     });
     sample.check_short("more", &shown(&sample.published()));
 }
+
+#[path = "phone_reply_tests.rs"]
+mod replies;

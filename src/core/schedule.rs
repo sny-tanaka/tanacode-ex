@@ -1,6 +1,7 @@
 //! 予約のうち、作業を始めずに進められる処理。
 
 use super::{Core, Effect};
+use crate::core::InputEffect;
 use crate::scheduled::{By, Message, Origin, OriginOf, State};
 use std::collections::{HashMap, HashSet};
 
@@ -20,7 +21,8 @@ impl Core {
     pub(crate) fn refresh_schedule_cache(&mut self) {
         let change = self.read_schedule_changes();
         if change != ScheduleChange::None {
-            self.effects.push(Effect::ScheduleChanged(change));
+            self.effects
+                .push(Effect::Input(InputEffect::ScheduleChanged(change)));
         }
     }
 

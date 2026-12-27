@@ -71,6 +71,4 @@ app.rs window_built 2
 app.rs window_changed 1
 app.rs window_shrink_anchor 1
 app.rs window_widened 5
-entry_quote.rs open_quoted_entry 2 共有
-entry_quote.rs quote_entry 1 共有
-entry_quote.rs restore_entry_quote 1 共有
+screen_effects/channels.rs show_channels_effect 1 共有

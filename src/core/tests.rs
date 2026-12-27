@@ -250,10 +250,10 @@ fn 予約はすぐ送れて_次の見回りを待たない() {
     let mut core = core(None);
     let message = core.scheduled.add("a", "文", 200, By::User, 100).unwrap();
     core.schedule_checked = 100;
-    let send = TalkCommand::SendScheduled {
+    let send = InputCommand::SendScheduled {
         id: message.id.clone(),
     };
-    core.run(Command::Talk(send), &mut Shown::default())
+    core.run(Command::Input(send), &mut Shown::default())
         .unwrap();
     assert_eq!(core.schedule_checked, 0);
     assert_eq!(
@@ -824,7 +824,10 @@ fn 投稿を消したら_ツールに返事をして_画面の後始末を頼む
     let event = crate::runtime::UiEvent::Change(request);
     core.agents[0].tx.send(event).unwrap();
     core.apply_agent_events(0, &mut Shown::default(), false);
-    assert_eq!(core.take_effects(), [Effect::PostDeleted(id)]);
+    assert_eq!(
+        core.take_effects(),
+        [Effect::Channels(ChannelsEffect::PostDeleted(id))]
+    );
     assert!(core.translations.lock().state("古い報告").is_none());
     assert!(!reply.try_recv().unwrap().is_error);
 }
@@ -1748,7 +1751,7 @@ fn スマホが開いた場所の前の投稿を読み足せなければ_待ち�
     let failures = |core: &mut Core| {
         core.take_effects()
             .into_iter()
-            .filter(|effect| matches!(effect, Effect::WidenFailed { channel: id, .. } if *id == channel))
+            .filter(|effect| matches!(effect, Effect::Channels(ChannelsEffect::WidenFailed { channel: id, .. }) if *id == channel))
             .count()
     };
     core.take_effects();

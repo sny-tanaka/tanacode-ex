@@ -57,4 +57,10 @@ for ((round = 0; round < rounds; round++)); do
     for bench in perf_bench_step perf_bench_streaming perf_bench_conversation perf_bench_frames; do run "$name" "$bench"; done
   done
 done
+# 投稿 10 万件の一覧とスマホの一覧は、時間がかかるので 2 回だけにする。
+for order in "before after" "after before"; do
+  for name in $order; do
+    for bench in perf_bench_threads perf_bench_phone_lists; do run "$name" "$bench"; done
+  done
+done
 python3 -I scripts/bench_summary.py "$work/result/before.log" "$work/result/after.log"

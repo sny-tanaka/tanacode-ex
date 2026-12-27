@@ -44,6 +44,13 @@ impl<T> Clone for Shared<T> {
     }
 }
 
+/// 中身ではなく、同じ物を指しているかを比べます。
+impl<T> PartialEq for Shared<T> {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 impl<T> Shared<T> {
     pub(crate) fn new(value: T) -> Self {
         Self(Arc::new(Slot {

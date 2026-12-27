@@ -406,6 +406,7 @@ fn perf_bench_step() {
         let tx = app.agent().tx.clone();
         app.agent_mut().busy = case == "streaming";
         let ctx = egui::Context::default();
+        let mut from = 0;
         let mut times: Vec<f64> = (0..1_050)
             .map(|n| {
                 if case == "streaming" {
@@ -415,12 +416,17 @@ fn perf_bench_step() {
                 if case == "phone" {
                     app.core.phone.published = f64::NEG_INFINITY;
                 }
+                if n == 50 {
+                    from = instructions();
+                }
                 let start = Instant::now();
                 app.advance(&ctx);
                 start.elapsed().as_secs_f64() * 1000.0
             })
             .skip(50)
             .collect();
+        let count = (instructions() - from) / 1_000;
+        println!("PERFCOUNT case={case} instructions={count}");
         times.sort_by(f64::total_cmp);
         println!(
             "PERFSTEP case={case} step_median={:.4}ms step_p95={:.4}ms step_max={:.3}ms",
@@ -440,6 +446,18 @@ fn perf_bench_step() {
                 times[500], times[950], times[999]
             );
         }
+    }
+}
+
+/// このプロセスがこれまでに実行した命令の数。時間より揺れないので、1 回の処理の小さな差を見るのに使います。
+fn instructions() -> u64 {
+    // SAFETY: 自分のプロセスの、`RUSAGE_INFO_V4` に合う大きさの領域に書かせる。
+    unsafe {
+        let mut info: libc::rusage_info_v4 = std::mem::zeroed();
+        let done =
+            libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V4, (&raw mut info).cast());
+        assert_eq!(done, 0);
+        info.ri_instructions
     }
 }
 

@@ -658,3 +658,28 @@ fn スマホには_アーカイブを読めないことを_0_件や無い物と�
     assert_eq!(app.core.restore_member(0, "a")["state"], "refused");
     assert_eq!(app.core.clean_member_worktree(0, "a")["state"], "refused");
 }
+
+/// テストは自分でフレームを進めるので、描き直しを頼んだかは待ち時間で確かめる。
+#[test]
+fn アーカイブを読めない間だけ_読み直す時刻の描き直しを頼む() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let (mut app, db) = unread_archives(dir.path(), data.path());
+    app.toasts = Toasts::default();
+    let retry = crate::channel::ARCHIVE_RETRY;
+    let wait = |harness: &Harness<'static, TanacodeApp>| {
+        harness.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    };
+    let mut harness = frames(app);
+    harness.run_steps(8);
+    assert!(wait(&harness) <= retry);
+    db.execute_batch("ALTER TABLE hidden RENAME TO channels")
+        .unwrap();
+    harness.state_mut().core.closed_channels.forget();
+    // 起動した直後のほかの描き直しが収まるまで進める。
+    crate::test_wait::until("描き直しが収まる", || {
+        harness.step();
+        wait(&harness) > retry
+    });
+    assert!(!harness.state().public.lists.closed_failed);
+}

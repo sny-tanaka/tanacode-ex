@@ -6920,6 +6920,11 @@ impl TanacodeApp {
     /// 1 列目: 新規チャンネルのボタンと、チャンネルの一覧と、エージェント（セッション）の一覧。
     fn agents_column(&mut self, ui: &mut Ui, _now: f64) {
         let public = self.snapshot();
+        // アーカイブの数を読めなければ、読み直せる時刻に描き直す（公開するときに読み直す）。
+        if public.lists.closed_failed {
+            ui.ctx()
+                .request_repaint_after(crate::channel::ARCHIVE_RETRY);
+        }
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         ui.add_space(tokens::SP_12);
         let label = self.public.l.t("new_channel");

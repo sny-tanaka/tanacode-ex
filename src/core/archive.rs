@@ -292,6 +292,12 @@ impl Core {
         !self.closed_channels.known.get()
     }
 
+    /// アーカイブしたチャンネルを読めず、読み直しを待っているか。画面は `ARCHIVE_RETRY` 後の描き直しを頼む。
+    pub(crate) fn closed_channels_failed(&self) -> bool {
+        self.closed_channels();
+        matches!(self.closed_channels.state.get(), ClosedState::Failed(_))
+    }
+
     /// 覚えを捨て忘れた操作があれば、テストで気づけるようにします。別のスレッドで消している間は、消えるのが先に DB に出るので
     /// 比べません。時刻はテストが DB で直接変えるので、ID だけを比べます。
     #[cfg(all(test, debug_assertions))]

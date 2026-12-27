@@ -1424,10 +1424,11 @@
     try {
       const value = await call(key ? 'member_archived' : 'channel_archived');
       const failed = value.reason || M.error_not_found;
-      // 読めなかったときは、前に届いた一覧を残して知らせる
+      // 読めなかった（refused）ときだけ、前に届いた一覧を残して知らせる
       if (value.state === 'ready') Object.assign(mine, { value, error: '', stale: '' });
-      else Object.assign(mine, mine.value ? { stale: failed } : { error: failed });
-      if ((value.agents || []).some((agent) => agent.cleaning)) setTimeout(() => { if (archived === mine && (inArchived() || inRoomArchive())) enterArchived(); }, CLEAN_POLL_MS);
+      else Object.assign(mine, value.state === 'refused' && mine.value ? { stale: failed } : { error: failed });
+      // 残した一覧に削除中の物があるときも、終わるまで読み直す
+      if (!mine.error && ((mine.value && mine.value.agents) || []).some((agent) => agent.cleaning)) setTimeout(() => { if (archived === mine && (inArchived() || inRoomArchive())) enterArchived(); }, CLEAN_POLL_MS);
     } catch (error) {
       if (error.message !== 'offline') mine.error = failure(error);
     }

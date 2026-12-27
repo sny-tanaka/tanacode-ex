@@ -39,6 +39,11 @@ public_part! {
             make: Core::closed_channels_unread,
             same: |old: &bool, core: &Core| *old == core.closed_channels_unread()
         },
+        /// `closed_channels` を読めず、読み直しを待っているか。
+        closed_failed: bool = with {
+            make: Core::closed_channels_failed,
+            same: |old: &bool, core: &Core| *old == core.closed_channels_failed()
+        },
         /// 開いているアーカイブの一覧と、その中身。
         archive_list: Arc<Option<(ArchiveKind, Archived)>> = kept(archive_list),
         /// node_modules を準備している worktree のエージェント（ID）と、その様子。

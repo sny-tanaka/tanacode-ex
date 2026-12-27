@@ -210,6 +210,7 @@ fn チャンネルの作業フォルダは_選び始めたチャンネルに入�
     app.pick(purpose.clone());
     answer(&mut app, &[]);
     assert_eq!(app.core.channels[0].workspace, before);
+    app.update_public();
     app.open_add_agents(0);
     app.pick(purpose.clone());
     answer(&mut app, std::slice::from_ref(&folder));
@@ -230,6 +231,7 @@ fn 編集中の欄は_同じダイアログが開いている時だけ入る() {
     let folder = dir.path().join("picked");
     let before = app.core.channels[0].workspace.clone();
     let shown = |app: &TanacodeApp| app.channel_edit.as_ref().unwrap().workspace.clone();
+    app.update_public();
     app.open_channel_edit(0);
     app.pick_field(Form::ChannelEdit);
     answer(&mut app, &[]);
@@ -271,14 +273,17 @@ fn アイコンとスタンプの画像は_開いているダイアログにだ�
     let source = write_png(dir.path());
     // プロフィールのダイアログは、開いた相手のアイコンだけを変える。
     let member = Member::Agent(key(&app, 1));
+    app.update_public();
     app.open_profile(member.clone());
     app.pick_field(Form::ProfileDialog);
+    app.update_public();
     answer(&mut app, std::slice::from_ref(&source));
     assert!(matches!(app.core.avatar_of(&member).0, Avatar::Image(_)));
     assert!(!matches!(
         app.core.avatar_of(&Member::User).0,
         Avatar::Image(_)
     ));
+    app.update_public();
     app.open_profile(Member::User);
     app.pick_field(Form::ProfileDialog);
     app.profile = None;
@@ -295,6 +300,7 @@ fn アイコンとスタンプの画像は_開いているダイアログにだ�
     // エージェント定義は、次に描くときに欄へ入れる。開き直したら入れない。
     app.new_template();
     app.pick_field(Form::Definition);
+    app.update_public();
     answer(&mut app, std::slice::from_ref(&source));
     assert!(app.definition_icon.is_some());
     app.new_template();

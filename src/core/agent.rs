@@ -283,6 +283,7 @@ pub(crate) struct PendingElicitation {
 
 /// 「キーを入れてください」のカード（MCP サーバーの設定の `${secret:…}` のキー）。
 /// 入れた値は、キーチェーンに置いたら消します（会話・設定ファイル・Debug の表示には出しません）。
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SecretCard {
     /// このエージェントのカードの通し番号（`Agent::card_number`）。
     pub(crate) number: u64,

@@ -8,7 +8,7 @@ use crate::provider::{FoundConversation, ImportError, ImportedConversation};
 use std::collections::HashSet;
 
 /// 取り込みの窓の状態。
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ImportDialog {
     /// 探す Claude の接続の ID。
     pub connection: String,
@@ -30,18 +30,10 @@ pub(crate) struct ImportDialog {
 }
 
 impl ImportDialog {
-    /// 絞り込みの語に合う候補（題か作業フォルダに、大文字と小文字を区別せずに含む物）。
+    /// 絞り込みの語に合う候補。
     pub(crate) fn shown(&self) -> Vec<&FoundConversation> {
-        let query = self.query.trim().to_lowercase();
-        self.found
-            .iter()
-            .flatten()
-            .filter(|found| {
-                query.is_empty()
-                    || found.title.to_lowercase().contains(&query)
-                    || found.cwd.to_string_lossy().to_lowercase().contains(&query)
-            })
-            .collect()
+        let found = self.found.as_deref().unwrap_or_default();
+        matching(found, &self.query).collect()
     }
 
     /// 選んでいる候補（絞り込みで隠れていれば `None`。見えない物は取り込まない）。
@@ -59,6 +51,44 @@ impl ImportDialog {
         self.reading = false;
         self.generation = generation;
     }
+}
+
+/// ダイアログの入力。文字の入力が遅れないよう、画面が持ちます。
+pub(crate) struct ImportInput {
+    /// 入力した相手のダイアログ（`ImportDialog::generation`）。
+    pub generation: u64,
+    pub channel: String,
+    pub query: String,
+    /// 選んでいる候補の会話 ID。
+    pub selected: Option<String>,
+    /// 選び直したときに出ていた、もう出さない失敗の理由。後から届いた理由は出す。
+    pub hidden_error: Option<String>,
+}
+
+impl ImportInput {
+    /// 開いたか、接続を替えたダイアログの入力。接続を替えただけなら、絞り込みの語は残します。
+    pub(crate) fn of(dialog: &ImportDialog, previous: Option<Self>) -> Self {
+        Self {
+            generation: dialog.generation,
+            channel: dialog.channel.clone(),
+            query: previous.map_or_else(|| dialog.query.clone(), |input| input.query),
+            selected: dialog.selected.clone(),
+            hidden_error: None,
+        }
+    }
+}
+
+/// 絞り込みの語に合う候補（題か作業フォルダに、大文字と小文字を区別せずに含む物）。
+pub(crate) fn matching<'a>(
+    found: &'a [FoundConversation],
+    query: &str,
+) -> impl Iterator<Item = &'a FoundConversation> {
+    let query = query.trim().to_lowercase();
+    found.iter().filter(move |found| {
+        query.is_empty()
+            || found.title.to_lowercase().contains(&query)
+            || found.cwd.to_string_lossy().to_lowercase().contains(&query)
+    })
 }
 
 /// 裏の糸から届く結果。

@@ -10618,9 +10618,10 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             );
             assert_eq!(sent.contains(&image.data_url()), exists, "{sent}");
             assert_eq!(sent.contains("no longer exist"), !exists, "{sent}");
+            // 前に渡らなかった分は、応答を最後まで読んでから知らせる。
             assert_eq!(
                 told_posts(&next),
-                [posts_read(&["前の投稿"]), posts_read(&["次の投稿"])]
+                [posts_read(&["次の投稿"]), posts_read(&["前の投稿"])]
             );
         }
     }

@@ -392,7 +392,11 @@ impl Core {
         };
         let now_root = scheduled_root(&self.channels[index], &post);
         // 数えた欄と戻す欄が違えば（根が消えた直後）、数は当てはまらない。
-        let attached = if now_root.as_deref() == root { attached } else { 0 };
+        let attached = if now_root.as_deref() == root {
+            attached
+        } else {
+            0
+        };
         // 欄が空なら、数を超えていても全部を戻す（スマホからの物は数で断らないので、取り消せなくなる）。
         let count = post.images.len();
         if count > 0 && attached > 0 && attached + count > MAX_IMAGES {

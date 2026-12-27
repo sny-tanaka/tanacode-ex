@@ -250,7 +250,9 @@ impl Core {
     /// 引用した投稿の、出す中身（[`QuoteView::of_post`]）。
     pub(crate) fn quote_view(&self, index: usize, quote: &PostQuote, now: u64) -> QuoteView {
         let channel = &self.channels[index];
-        QuoteView::of_post(&self.l, channel, quote, now, |member| self.member_name(member))
+        QuoteView::of_post(&self.l, channel, quote, now, |member| {
+            self.member_name(member)
+        })
     }
 }
 

@@ -70,7 +70,6 @@ pub(crate) use asks::{elicitation_id, remote_card_id, this_run};
 pub(crate) use attached::{card_line, info_line, path_in, shown_in};
 pub(crate) use channels::ChannelDraft;
 pub(crate) use clock::{Clock, SYNC_TICK};
-pub(crate) use public::scheduled_root;
 pub(crate) use commands::{
     ChannelsCommand, ChannelsEffect, Command, InputCommand, InputEffect, InputPlace, ListsCommand,
     ListsEffect, Returned, ReturnedFiles, ReturnedInput, SettingsCommand, SettingsEffect,
@@ -115,6 +114,7 @@ pub(crate) use plugins::{
 pub(crate) use posts::{
     AddedPost, PostChangeError, PostImages, PrefixEdit, ThreadSummary, WorkEndRow, work_ends,
 };
+pub(crate) use public::scheduled_root;
 pub(crate) use publish::{
     BODY_PREVIEW_CHARS, Followers, NewPost, PLACE_THREAD_CHARS, body_preview, one_line,
 };

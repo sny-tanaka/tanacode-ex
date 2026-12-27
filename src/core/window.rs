@@ -766,7 +766,7 @@ impl Core {
         }
     }
 
-    /// 範囲を広げる読みの答え（`finish_window_jobs`）。
+    /// 範囲を広げる読みの答え（`sync_ranges`）。
     /// `shown` は表示中のチャンネル（フォーカスによらない）、`phone` はスマホがこのチャンネルを開いているか。
     pub(crate) fn window_widened(
         &mut self,

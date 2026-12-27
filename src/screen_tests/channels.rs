@@ -89,6 +89,254 @@ fn 右下の知らせを閉じると_その_1_件だけが消える() {
     assert_eq!(left, ["古い知らせ"]);
 }
 
+/// 下書きをデータベースに書く画面。
+fn saving_app() -> (TanacodeApp, [String; 2], [tempfile::TempDir; 2]) {
+    let (mut app, posts, dir) = app();
+    let data = tempfile::tempdir().unwrap();
+    app.core.db = Some(Db::open(&data.path().join("tanacode.db")).unwrap());
+    app.save_channel(0);
+    app.update_public();
+    (app, posts, [dir, data])
+}
+
+/// データベースに書いた下書きの文。
+fn drafts(app: &TanacodeApp) -> Vec<String> {
+    let drafts = app.core.db.as_ref().unwrap().load_drafts().unwrap();
+    drafts.into_iter().map(|draft| draft.text).collect()
+}
+
+/// 画面から取り出した投稿が届く前に、チャンネルがアーカイブか削除された様子にする。
+fn close_first_channel(app: &mut TanacodeApp, deleted: bool) -> String {
+    let channel = app.core.channels.remove(0);
+    if deleted {
+        app.core.deleted_channels.insert(channel.id.clone());
+    }
+    channel.id
+}
+
+#[test]
+fn 届く前にチャンネルをアーカイブしたら_投稿も予約も断って下書きに戻し_削除したら戻さない() {
+    for deleted in [false, true] {
+        for scheduled in [false, true] {
+            let (mut app, _, _dirs) = saving_app();
+            app.channel_input = "送る文".to_owned();
+            let (_, post) = app.take_written(false).unwrap();
+            let id = close_first_channel(&mut app, deleted);
+            let post = Box::new(post);
+            app.request(Command::Channels(if scheduled {
+                let at = store::now_secs() + 600;
+                ChannelsCommand::SchedulePost { post, at }
+            } else {
+                ChannelsCommand::Publish(post)
+            }));
+            app.show_effects();
+            let case = format!("削除 {deleted}、予約 {scheduled}");
+            assert!(app.core.scheduled.posts(None).is_empty(), "{case}");
+            assert_eq!(app.last_error, app.public.l.t("channel_gone"), "{case}");
+            let expected: &[&str] = if deleted { &[] } else { &["送る文"] };
+            assert_eq!(drafts(&app), expected, "{case} {id}");
+        }
+    }
+}
+
+#[test]
+fn チャンネルが開いていなければ_予約の取り消しは断り_予約を残す() {
+    for deleted in [false, true] {
+        let (mut app, _, _dirs) = saving_app();
+        app.channel_input = "あとで送る文".to_owned();
+        app.schedule_post(false, store::now_secs() + 600);
+        let id = app.core.scheduled.posts(None)[0].id.clone();
+        close_first_channel(&mut app, deleted);
+        app.request(Command::Channels(ChannelsCommand::CancelScheduledPost {
+            id: id.clone(),
+            root: None,
+            attached: 0,
+        }));
+        app.show_effects();
+        assert!(app.core.scheduled.get_post(&id).is_some());
+        assert_eq!(app.last_error, app.public.l.t("channel_gone"));
+        assert!(drafts(&app).is_empty());
+    }
+}
+
+#[test]
+fn 投稿すると_次のフレームで画面に出て_下書きも消える() {
+    let (mut app, _, _dirs) = saving_app();
+    app.channel_input = "送る文".to_owned();
+    app.save_drafts();
+    assert_eq!(drafts(&app), ["送る文"]);
+    let mut harness = frames(app);
+    harness.run_steps(2);
+    let app = harness.state_mut();
+    app.publish_input(false);
+    // 欄はすぐに空くが、投稿できたと分かるまで、下書きは残す（途中で落ちても文を失わない）。
+    assert_eq!(app.channel_input, "");
+    assert_eq!(drafts(app), ["送る文"]);
+    let posted = |app: &TanacodeApp| {
+        let posts = &app.public.channels[0].posts;
+        posts.iter().filter(|post| post.text == "送る文").count()
+    };
+    assert_eq!(posted(app), 0);
+    harness.run_steps(1);
+    assert_eq!(posted(harness.state()), 1);
+    assert!(drafts(harness.state()).is_empty());
+}
+
+#[test]
+fn 削除した投稿には_後で見るもリマインダーもリアクションも付けない() {
+    let (mut app, [first, _], _dir) = app();
+    app.core.channels[0].delete(&first, &Member::User).unwrap();
+    let channel = app.core.channels[0].id.clone();
+    let stamp = app.public.stamps()[0].name.clone();
+    let commands = [
+        ChannelsCommand::SavePost {
+            channel: channel.clone(),
+            post: first.clone(),
+        },
+        ChannelsCommand::RemindPost {
+            channel: channel.clone(),
+            post: first.clone(),
+            at: Some(store::now_secs() + 600),
+        },
+        ChannelsCommand::React {
+            channel,
+            post: first.clone(),
+            stamp,
+            on: true,
+        },
+    ];
+    for command in commands {
+        app.last_error.clear();
+        app.request(Command::Channels(command));
+        app.show_effects();
+        assert!(
+            app.last_error.contains("見つかりません"),
+            "{}",
+            app.last_error
+        );
+    }
+    assert!(app.core.saved.get(&first).is_none());
+    assert!(app.core.channels[0].posts[0].reactions.is_empty());
+}
+
+#[test]
+fn 開いてすぐ別のチャンネルへ移っても_既読は一番下を描いた場所だけ進む() {
+    let (mut app, _, dir) = app();
+    let draft = ChannelDraft {
+        name: "other".to_owned(),
+        workspace: Some(dir.path().to_path_buf()),
+        ..ChannelDraft::default()
+    };
+    app.make_channel(&draft).unwrap();
+    let author = Member::Agent(app.core.agents[1].key.clone());
+    let ids = [0, 1].map(|index| {
+        app.core.channels[index].post(author.clone(), "新着".to_owned(), None, vec![])
+    });
+    app.update_public();
+    app.select_channel(1);
+    app.select_channel(0);
+    let marks = |app: &TanacodeApp| {
+        [0, 1].map(|index| {
+            let mark = app.core.channels[index].read.get(channel::ReadPlace::Top);
+            mark.map(str::to_owned)
+        })
+    };
+    let before = marks(&app);
+    assert_ne!(before[0].as_ref(), Some(&ids[0]));
+    let mut harness = frames(app);
+    harness.run_steps(6);
+    // 描いた 0 番だけが最後まで進み、開いただけの 1 番は動かない。
+    assert_eq!(
+        marks(harness.state()),
+        [Some(ids[0].clone()), before[1].clone()]
+    );
+}
+
+#[test]
+fn 範囲を広げた答えは_同じ回の既読より先に反映し_画面への依頼も先頭に並ぶ() {
+    let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut app = crate::app::tests::store_with_mixed(dir.path(), data.path(), 900);
+    app.open_thread("p-504".to_owned());
+    let unread = app.thread_line.as_ref().map(|line| line.post.clone());
+    assert!(unread.is_some());
+    app.close_thread();
+    crate::app::tests::shrink_app(&mut app, 800);
+    app.update_public();
+    app.open_thread("p-504".to_owned());
+    let channel = app.core.channels[0].id.clone();
+    // 読み込みの答えが届いているのと同じ回に、スレッドを一番下まで見ていて、エージェントの出来事も届いている。
+    app.core.agents[0]
+        .tx
+        .send(UiEvent::Failed("失敗".to_owned()))
+        .unwrap();
+    let screen = Screen {
+        shown: app.shown_now(),
+        focused: true,
+        bottom: ReadBottom {
+            top: None,
+            thread: Some(("p-504".to_owned(), true)),
+        },
+        open: app.open_conversations(),
+        ranges: app.shown_ranges(),
+        close: None,
+    };
+    app.core.take_effects();
+    app.core.step(screen, store::now_secs());
+    let mark = |app: &TanacodeApp| {
+        let place = channel::ReadPlace::Thread("p-504");
+        app.core.channels[0].read.get(place).map(str::to_owned)
+    };
+    assert!(mark(&app).is_some(), "同じ回に既読も進む");
+    // 未読の線は、既読が進む前の、最初の未読の投稿。
+    assert_eq!(
+        app.core.take_effects().first(),
+        Some(&Effect::Channels(ChannelsEffect::RangeChanged {
+            channel,
+            widened: true,
+            thread: Some(("p-504".to_owned(), unread)),
+        }))
+    );
+}
+
+#[test]
+fn 画面が残す物を伝えていないチャンネルは_遠い所を捨てずに次の回に延ばす() {
+    let (mut app, _, _dir) = app();
+    let id = app.core.channels[0].id.clone();
+    app.core.trim_wanted.insert(id.clone());
+    app.core.request_trims(&ShownRanges::default());
+    assert!(app.core.trim_wanted.contains(&id));
+    assert_eq!(app.core.trim_wait, Some(std::time::Duration::ZERO));
+    // 次に公開すると、画面はこのチャンネルの分を伝える。
+    app.update_public();
+    let ranges = app.shown_ranges();
+    assert!(ranges.0.contains_key(&id));
+    app.core.request_trims(&ranges);
+    assert!(!app.core.trim_wanted.contains(&id));
+}
+
+#[test]
+fn スタンプを追加できなければ_打った内容を残し_追加できたら欄を空にする() {
+    let (mut app, _, _dir) = app();
+    let draft = StampDraft {
+        image: None,
+        name: "急ぎ".to_owned(),
+        meaning: "先にこれをやって".to_owned(),
+    };
+    app.stamp_window = Some(draft.clone());
+    app.request(Command::Channels(ChannelsCommand::AddStamp(draft.clone())));
+    app.show_effects();
+    assert_eq!(app.stamp_window.as_ref().unwrap().name, "急ぎ");
+    let draft = StampDraft {
+        image: Some("stamp.png".to_owned()),
+        ..draft
+    };
+    app.stamp_window = Some(draft.clone());
+    app.request(Command::Channels(ChannelsCommand::AddStamp(draft)));
+    app.show_effects();
+    assert_eq!(app.stamp_window.as_ref().unwrap().name, "");
+    assert!(app.public.stamps().iter().any(|stamp| stamp.name == "急ぎ"));
+}
+
 /// 既存のテストが、チャンネルを位置で指して呼ぶための関数。操作はどれも [`ChannelsCommand`] を通し、頼んだ結果を、フレームを
 /// 進めずにその場で反映します。
 mod by_index {
@@ -252,21 +500,12 @@ mod by_index {
             self.on_core(|core| core.remove_stamp(name));
         }
 
-        pub(in crate::app) fn deliver(
-            &mut self,
-            index: usize,
-            delivery: Delivery,
-            now: f64,
-        ) -> Option<String> {
-            let shown = self.shown_at(now);
-            self.on_core(|core| core.deliver(index, delivery, &shown))
-        }
-
         // 投稿の範囲の読み込み。残す物は、縮める物があるかによらず、全部のチャンネルの分を渡す。
 
         fn all_ranges(&self) -> ShownRanges {
             let channels = self.core.channels.iter();
-            let ranges = channels.map(|channel| (channel.id.clone(), self.shown_range(&channel.id)));
+            let ranges =
+                channels.map(|channel| (channel.id.clone(), self.shown_range(&channel.id)));
             ShownRanges(ranges.collect())
         }
 

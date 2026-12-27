@@ -74,9 +74,8 @@ impl Core {
 
     /// 場所（スレッドの根。チャンネル直下なら `None`）の知らせを外します。
     pub(crate) fn drop_notices(&mut self, channel: &str, root: Option<&str>) {
-        let here = |notice: &MentionNotice| {
-            notice.channel == channel && notice.root.as_deref() == root
-        };
+        let here =
+            |notice: &MentionNotice| notice.channel == channel && notice.root.as_deref() == root;
         // 外す物が無ければ書き換えない（書き換えると、公開する分を作り直す）。
         if self.notices.iter().any(here) {
             self.notices.retain(|notice| !here(notice));

@@ -29,7 +29,8 @@ impl TanacodeApp {
                 thread,
             } => self.range_changed(&channel, widened, thread),
             ChannelsEffect::WidenFailed { channel, reason } => {
-                if let Some(index) = self.core.channel_index(&channel) {
+                let mut channels = self.public.channels.iter();
+                if let Some(index) = channels.position(|held| held.id == channel) {
                     self.widen_failed(index, reason);
                 }
             }
@@ -40,7 +41,11 @@ impl TanacodeApp {
     fn thread_named(&mut self, root: &str, saved: bool) {
         self.naming_thread
             .take_if(|naming| saved && naming.saving && naming.root == root);
-        if let Some(naming) = self.naming_thread.as_mut().filter(|naming| naming.root == root) {
+        if let Some(naming) = self
+            .naming_thread
+            .as_mut()
+            .filter(|naming| naming.root == root)
+        {
             naming.saving = false;
             naming.focused = false;
         }

@@ -20,12 +20,16 @@ use crate::{
 use std::{
     collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
+    sync::{Mutex, PoisonError},
 };
 use tokio::sync::oneshot;
 
 /// 裏の仕事の答えの送り口。待つ間は見回りの描き直しをしないので、仕事が答えずに終わった（panic した・止めた）
 /// ときも、送り口を捨てたところで画面を起こします（`WakeOnDrop`）。起きた画面には、受け口が閉じたことが見えます。
 type Answer<T> = WakeOnDrop<Option<oneshot::Sender<T>>>;
+
+/// 入れた物の一覧の答えの受け口。届いたかを、`Plugins::folders` を書き換えられる形で借りずに確かめるためロックに入れます。
+type ListingAnswer = Mutex<oneshot::Receiver<Result<Listing, CliError>>>;
 
 /// 答えを送ります（送れるのは 1 度だけ。受け口がもう無ければ捨てる）。
 fn send_answer<T>(answer: &mut Answer<T>, value: T) {
@@ -87,10 +91,7 @@ pub(crate) struct FolderCheck {
     /// `claude plugin list --json` の答え（まだなら `None`）。
     pub(crate) listing: Option<Result<Listing, CliError>>,
     /// 読んでいる途中の仕事（新しく読むときは止めてから始める。同じフォルダの読み直しを重ねない）。
-    pub(crate) pending: Option<(
-        tokio::task::AbortHandle,
-        oneshot::Receiver<Result<Listing, CliError>>,
-    )>,
+    pub(crate) pending: Option<(tokio::task::AbortHandle, ListingAnswer)>,
     /// 読み直しを待っている（同時に動かす数の上限に当たって、まだ始めていない）。
     queued: bool,
 }
@@ -510,7 +511,7 @@ impl Core {
             });
             if let Some(entry) = self.plugins.folders.get_mut(&workspace) {
                 entry.queued = false;
-                entry.pending = Some((task.abort_handle(), receiver));
+                entry.pending = Some((task.abort_handle(), Mutex::new(receiver)));
                 running += 1;
             } else {
                 task.abort();
@@ -524,24 +525,28 @@ impl Core {
     pub(crate) fn poll_plugin_jobs(&mut self) {
         let mut finished = Vec::new();
         let mut listed = false;
-        let reading = |folder: &FolderCheck| folder.pending.is_some();
-        let folders = if self.plugins.folders.values().any(reading) {
-            Some(self.plugins.folders.values_mut())
-        } else {
-            None
-        };
-        for folder in folders.into_iter().flatten() {
-            let Some((_, answer)) = &mut folder.pending else {
+        // 届いていない間に `folders` を書き換えられる形で借りると、公開した状態が毎回作り直しになる。
+        let mut answered = Vec::new();
+        for (workspace, folder) in self.plugins.folders.iter() {
+            let Some((_, answer)) = &folder.pending else {
                 continue;
             };
+            let mut answer = answer.lock().unwrap_or_else(PoisonError::into_inner);
             match answer.try_recv() {
-                Ok(result) => {
-                    folder.listing = Some(result);
-                    folder.pending = None;
+                Ok(result) => answered.push((workspace.clone(), Some(result))),
+                Err(oneshot::error::TryRecvError::Empty) => {}
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    answered.push((workspace.clone(), None));
+                }
+            }
+        }
+        for (workspace, result) in answered {
+            if let Some(folder) = self.plugins.folders.get_mut(&workspace) {
+                folder.pending = None;
+                if result.is_some() {
+                    folder.listing = result;
                     listed = true;
                 }
-                Err(oneshot::error::TryRecvError::Empty) => {}
-                Err(oneshot::error::TryRecvError::Closed) => folder.pending = None,
             }
         }
         if listed {

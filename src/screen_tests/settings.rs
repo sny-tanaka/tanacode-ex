@@ -222,16 +222,127 @@ fn 接続を書けなくても_変えた内容は開いている間残り_次の
 }
 
 #[test]
-fn 変更中の接続が削除されたら_欄を閉じて_作り直さない() {
+fn 変更中の接続が削除されたら_入力を残して知らせ_もう一度保存すると新しく追加する() {
     let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let mut app = settings_app(dir.path(), data.path(), SettingsPage::Connections);
     app.connection_form = Some(edit_form(Some("compatible"), "Renamed"));
     let mut harness = harness(app);
+    // エージェントのツールなどで削除された。
     harness.state_mut().remove_connection("compatible");
     harness.run_steps(3);
-    assert!(harness.state().connection_form.is_none());
-    assert!(harness.state().core.settings.connections.is_empty());
     assert!(saved(data.path()).connections.is_empty());
+    let form = harness.state().connection_form.as_ref().unwrap();
+    assert_eq!((form.name.as_str(), &form.editing), ("Renamed", &None));
+    harness.get_by_label("This connection was removed. Saving adds it as a new connection.");
+    click(&mut harness, "Save");
+    assert!(harness.state().connection_form.is_none());
+    let connections = saved(data.path()).connections;
+    assert_eq!(connections.len(), 1);
+    assert_eq!(connections[0].name, "Renamed");
+    assert_ne!(connections[0].id, "compatible");
+}
+
+#[test]
+fn 設定の画面で接続を削除したら_その接続を変更する欄も閉じる() {
+    let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut app = settings_app(dir.path(), data.path(), SettingsPage::Connections);
+    let confirm = app.public.l.t("connection_remove_submit");
+    app.connection_form = Some(edit_form(Some("compatible"), "Renamed"));
+    app.removing_connection = Some("compatible".to_owned());
+    let mut harness = harness(app);
+    harness.get_by_label(&confirm).click();
+    harness.run_steps(3);
+    assert!(saved(data.path()).connections.is_empty());
+    assert!(harness.state().connection_form.is_none());
+}
+
+#[test]
+fn 取り込み中にほかの候補を選んでも_その後の失敗の理由を出す() {
+    let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut app = settings_app(dir.path(), data.path(), SettingsPage::General);
+    app.settings_page = None;
+    app.core.settings.connections[0].kind = ProviderKind::Claude;
+    let found = |id: &str| provider::FoundConversation {
+        id: id.to_owned(),
+        cwd: dir.path().to_path_buf(),
+        title: format!("Talk {id}"),
+        updated_at: 0,
+        path: dir.path().join(id),
+    };
+    let channel = app.core.channels[0].id.clone();
+    *app.core.imports.mac = Some(crate::import::ImportDialog {
+        connection: "compatible".to_owned(),
+        channel: channel.clone(),
+        query: String::new(),
+        found: Some(vec![found("one"), found("two")]),
+        selected: Some("one".to_owned()),
+        reading: true,
+        generation: 1,
+        error: None,
+    });
+    app.update_public();
+    let mut harness = harness(app);
+    let failed = harness.state().public.l.t("import_no_folder");
+    let choose = |harness: &mut Harness<'_, TanacodeApp>, title: &str| {
+        let row = |node: &egui_kittest::kittest::AccessKitNode<'_>| {
+            node.role() == Role::RadioButton
+                && node.label().is_some_and(|label| label.contains(title))
+        };
+        harness.get_by(row).click();
+        harness.run_steps(3);
+    };
+    choose(&mut harness, "Talk two");
+    let event = crate::import::ImportEvent::Read {
+        generation: 1,
+        connection: "compatible".to_owned(),
+        channel,
+        found: found("one"),
+        result: Box::new(Err(provider::ImportError::NoFolder)),
+    };
+    let events = &harness.state().core.imports.events;
+    events.0.send(event).unwrap();
+    harness.run_steps(3);
+    harness.get_by_label(&failed);
+    // 出ている理由は、選び直すと消える。
+    choose(&mut harness, "Talk one");
+    assert!(harness.query_by_label(&failed).is_none());
+}
+
+#[test]
+fn 自分の名前も_保存の結果を待ってダイアログを閉じる() {
+    let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut app = settings_app(dir.path(), data.path(), SettingsPage::General);
+    app.settings_page = None;
+    app.open_profile(Member::User);
+    app.profile.as_mut().unwrap().1 = "hanako".to_owned();
+    // 前のフレームで保存を頼み、まだ結果が届いていない。
+    app.saves.begin(SaveForm::Profile);
+    let mut harness = harness(app);
+    harness.get_by_label("Save").click();
+    harness.run_steps(3);
+    assert!(harness.state().profile.is_some());
+    // 断られたら、入力を残す。
+    let name = |app: &TanacodeApp| app.core.user_name().to_owned();
+    let before = name(harness.state());
+    harness.state_mut().saves.forget(SaveForm::Profile);
+    harness.state_mut().profile.as_mut().unwrap().1 = "bad name".to_owned();
+    harness.run_steps(3);
+    harness.get_by_label("Save").click();
+    harness.run_steps(3);
+    assert_eq!(name(harness.state()), before);
+    let typed = harness.state().profile.as_ref().map(|open| open.1.as_str());
+    assert_eq!(typed, Some("bad name"));
+    harness.state_mut().profile.as_mut().unwrap().1 = "hanako".to_owned();
+    harness.run_steps(3);
+    let ticket = harness.state_mut().saves.begin(SaveForm::Profile);
+    harness.state_mut().saves.forget(SaveForm::Profile);
+    harness.get_by_label("Save").click();
+    harness.run_steps(3);
+    assert_eq!(name(harness.state()), "hanako");
+    assert!(harness.state().profile.is_none());
+    // 頼んだ直後ではなく、番号を付けて頼んだ保存の結果で閉じた。
+    let next = harness.state_mut().saves.begin(SaveForm::Profile);
+    assert_eq!(next, ticket + 2);
 }
 
 #[test]

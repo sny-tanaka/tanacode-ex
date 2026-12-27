@@ -362,12 +362,14 @@ impl Core {
                 let language = value
                     .as_str()
                     .filter(|id| settings::LANGUAGES.contains(id))?;
-                let _ = self.set_language(language.to_owned());
+                let _ = self.change_setting(SettingChange::Language(language.to_owned()), shown);
             }
             "notifications" => {
                 let _ = self.change_setting(SettingChange::Notifications(on?), shown);
             }
-            "usage_resume" => self.set_usage_resume(on?),
+            "usage_resume" => {
+                let _ = self.change_setting(SettingChange::UsageResume(on?), shown);
+            }
             "auto_translate" => {
                 let on = on.filter(|_| self.translations.lock().available())?;
                 let _ = self.change_setting(SettingChange::AutoTranslate(on), shown);
@@ -397,7 +399,7 @@ impl Core {
             }
             "archive_retention" => {
                 let retention = Retention::from_id(value.as_str()?)?;
-                self.set_archive_retention(Some(retention), shown.now);
+                let _ = self.change_setting(SettingChange::ArchiveRetention(retention), shown);
             }
             id => {
                 let (kind, name) = id.split_once(':')?;
@@ -413,7 +415,11 @@ impl Core {
                         let (tool, _, _) = permission::BUILTIN_TOOLS
                             .iter()
                             .find(|(tool, _, _)| *tool == name)?;
-                        self.set_always_allow(tool, on?);
+                        let change = SettingChange::AlwaysAllow {
+                            tool: (*tool).to_owned(),
+                            on: on?,
+                        };
+                        let _ = self.change_setting(change, shown);
                     }
                     _ => return None,
                 }
@@ -463,8 +469,7 @@ impl Core {
             }
             self.effects
                 .push(Effect::Settings(SettingsEffect::JudgeModelChosen));
-            self.settings.judge_model = None;
-            let _ = self.save_settings();
+            let _ = self.change_setting(SettingChange::JudgeModel(None), shown);
             return done;
         };
         let Some(kind) = self.connection_profile(id).map(|profile| profile.kind) else {
@@ -489,11 +494,11 @@ impl Core {
         if judge {
             self.effects
                 .push(Effect::Settings(SettingsEffect::JudgeModelChosen));
-            self.settings.judge_model = Some(crate::settings::JudgeModel {
+            let chosen = crate::settings::JudgeModel {
                 connection: id.to_owned(),
                 model: model.to_owned(),
-            });
-            let _ = self.save_settings();
+            };
+            let _ = self.change_setting(SettingChange::JudgeModel(Some(chosen)), shown);
             return done;
         }
         let changed = self.default_connection().map(|profile| profile.id.as_str()) != Some(id);

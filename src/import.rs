@@ -61,8 +61,8 @@ pub(crate) struct ImportInput {
     pub query: String,
     /// 選んでいる候補の会話 ID。
     pub selected: Option<String>,
-    /// 選び直したので、前の失敗の理由を出さない。
-    pub hides_error: bool,
+    /// 選び直したときに出ていた、もう出さない失敗の理由。後から届いた理由は出す。
+    pub hidden_error: Option<String>,
 }
 
 impl ImportInput {
@@ -73,7 +73,7 @@ impl ImportInput {
             channel: dialog.channel.clone(),
             query: previous.map_or_else(|| dialog.query.clone(), |input| input.query),
             selected: dialog.selected.clone(),
-            hides_error: false,
+            hidden_error: None,
         }
     }
 }

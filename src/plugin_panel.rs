@@ -2,9 +2,7 @@
 //! 状態と処理は `core/plugins.rs` にあります。
 
 use super::*;
-use crate::core::{
-    CliError, PendingCommand, ProblemLevel, SectionPlace, failure_text, short_folder_name,
-};
+use crate::core::{CliError, ProblemLevel, SectionPlace, failure_text, short_folder_name};
 
 impl TanacodeApp {
     /// 入力欄の上の、コマンドの確認のカード（今のエージェントに付いた物）。
@@ -13,21 +11,8 @@ impl TanacodeApp {
         let Some(agent) = self.current_agent().and_then(|key| public.agent(key)) else {
             return;
         };
-        let stale = |pending: &PendingCommand| {
-            agent.archived
-                || agent.workspace.as_ref() != Some(&pending.target.workspace)
-                || agent.added_folders != pending.target.added
-        };
-        let commands = &agent.dialogs.plugin_commands;
-        if commands.iter().any(stale) {
-            self.request(Command::Settings(
-                SettingsCommand::DropStalePluginCommands {
-                    agent: agent.key.clone(),
-                },
-            ));
-        }
         let busy = public.dialogs.plugins.installing.contains(&agent.key);
-        for pending in commands.iter().filter(|pending| !stale(pending)) {
+        for pending in &agent.dialogs.plugin_commands {
             let answer =
                 conversation::plugin_command_card(ui, &public.l, &agent.name, pending, !busy);
             if let Some(run) = answer {

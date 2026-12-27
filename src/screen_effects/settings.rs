@@ -7,11 +7,12 @@ impl TanacodeApp {
         match effect {
             SettingsEffect::ConnectionAdded(id) => self.show_added_connection(&id),
             SettingsEffect::ConnectionRemoved(id) => {
-                // 保存の結果を待っている入力は残す（「削除されています」と返ってくる）。
-                let form = self.connection_form.as_ref();
-                let form = form.filter(|_| !self.saves.waits(SaveForm::Connection));
-                if form.and_then(|form| form.editing.as_ref()) == Some(&id) {
-                    self.connection_form = None;
+                // 保存の結果を待っていれば、保存しなかった理由として届く。
+                if !self.saves.waits(SaveForm::Connection)
+                    && let Some(form) = &mut self.connection_form
+                    && form.editing.as_ref() == Some(&id)
+                {
+                    form.keep_as_new(self.public.l.t("connection_gone"));
                 }
             }
             SettingsEffect::TemplateDeleted(id) => {
@@ -68,10 +69,10 @@ impl TanacodeApp {
             (SaveForm::Connection, Err(refusal)) => match &mut self.connection_form {
                 Some(form) => {
                     if refusal.gone {
-                        // もう一度保存すると、新しい接続として追加する。
-                        form.editing = None;
+                        form.keep_as_new(refusal.reason);
+                    } else {
+                        form.error = Some(refusal.reason);
                     }
-                    form.error = Some(refusal.reason);
                 }
                 None => self.notify_error(refusal.reason),
             },

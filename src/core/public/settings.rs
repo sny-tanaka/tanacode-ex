@@ -63,9 +63,9 @@ public_part! {
             same: |old: &Arc<Preview>, core: &Core| Arc::ptr_eq(old, &core.prune_preview.shown)
         },
         /// 見通しをいつ数えたか。
-        archive_counted: Counted = with {
-            make: Counted::of,
-            same: |old: &Counted, core: &Core| *old == Counted::of(core)
+        archive_counted: PreviewAge = with {
+            make: PreviewAge::of,
+            same: |old: &PreviewAge, core: &Core| *old == PreviewAge::of(core)
         },
         /// プラグインを確かめた結果。
         plugins: PluginChecks = with {
@@ -161,7 +161,7 @@ impl ClaudeVersion {
 
 /// アーカイブの削除の見通しをいつ数えたか。
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Counted {
+pub(crate) enum PreviewAge {
     /// 数えていないか、数え直す必要がある。
     No,
     /// 別のスレッドで数えている。
@@ -170,7 +170,7 @@ pub(crate) enum Counted {
     At(f64),
 }
 
-impl Counted {
+impl PreviewAge {
     fn of(core: &Core) -> Self {
         let preview = &core.prune_preview;
         match (&preview.loading, preview.at) {

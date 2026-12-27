@@ -27,7 +27,7 @@ pub(crate) struct Imports {
     pub phone: Option<PhoneImport>,
     /// ダイアログを開くか、接続を替えるたびに 1 つずつ増える番号。前に頼んだ結果を、今のダイアログに入れないために使う。
     generation: u64,
-    events: (Sender<ImportEvent>, Receiver<ImportEvent>),
+    pub(crate) events: (Sender<ImportEvent>, Receiver<ImportEvent>),
 }
 
 /// スマホで開いている取り込み。

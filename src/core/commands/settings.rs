@@ -135,10 +135,6 @@ pub(crate) enum SettingsCommand {
         pending: Box<PendingCommand>,
         run: bool,
     },
-    /// 作業フォルダが変わったなどで、付けたままにできない確認を外す。
-    DropStalePluginCommands {
-        agent: String,
-    },
     AnswerLspOffer {
         agent: String,
         offer: Box<LspOffer>,
@@ -148,6 +144,8 @@ pub(crate) enum SettingsCommand {
     Change(SettingChange),
     /// 自分の名前を変える（空なら既定の名前）。
     RenameUser {
+        /// 結果を待つときの番号（ダイアログの保存）。
+        ticket: Option<u64>,
         name: String,
     },
     /// 自分かエージェントのアイコンを変える（`None` で既定に戻す）。
@@ -295,7 +293,7 @@ pub(crate) enum SettingChange {
 pub(crate) enum SettingsEffect {
     /// エージェントが接続（ID）を追加したので、設定の画面で開く。
     ConnectionAdded(String),
-    /// 接続（ID）を削除したので、その接続を変更する欄を閉じる。
+    /// 接続（ID）を削除したので、その接続を変更している欄に知らせる。
     ConnectionRemoved(String),
     /// エージェント定義（ID）を削除したので、その定義を変更する欄を閉じる。
     TemplateDeleted(String),
@@ -505,12 +503,6 @@ impl Core {
                 }
                 Ok(())
             }
-            SettingsCommand::DropStalePluginCommands { agent } => {
-                if let Some(index) = self.agent_index(&agent) {
-                    self.prune_plugin_commands(index);
-                }
-                Ok(())
-            }
             SettingsCommand::AnswerLspOffer {
                 agent,
                 offer,
@@ -522,8 +514,19 @@ impl Core {
                 Ok(())
             }
             SettingsCommand::Change(change) => self.change_setting(change, shown),
-            SettingsCommand::RenameUser { name } => {
+            SettingsCommand::RenameUser { ticket: None, name } => {
                 self.rename_user(&name);
+                Ok(())
+            }
+            SettingsCommand::RenameUser {
+                ticket: Some(ticket),
+                name,
+            } => {
+                let result = self.check_user_name(&name).map(|name| {
+                    self.rename_user(&name);
+                });
+                let result = result.map_err(SaveRefusal::from);
+                self.reply(SettingsEffect::Saved { ticket, result });
                 Ok(())
             }
             SettingsCommand::SetAvatar { member, avatar } => {
@@ -849,7 +852,10 @@ impl Core {
         }
     }
 
-    /// 設定の 1 つの項目を変えて保存します。Mac とスマホのどちらの操作もここを通します。
+    /// 設定の 1 つの項目を変えて保存します。Mac とスマホの両方の操作が通ります。
+    ///
+    /// スマホの 2 つの操作は通りません。サイトの許可は使えない入力を返事に入れるので `set_browser_hosts` を呼び、
+    /// 既定の接続は、モデルとエフォートと一緒に 1 回で変えます（`set_model_from_phone`）。
     pub(in crate::core) fn change_setting(
         &mut self,
         change: SettingChange,

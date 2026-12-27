@@ -33,9 +33,6 @@ use crate::core::{
 use crate::core::{
     QuoteView, ThreadSummary, WorkEndRow, info_line, shown_in, started_in_thread, wait_icon,
 };
-#[cfg(test)]
-use crate::runtime::UiEvent;
-// テストが、コアの処理を直接確かめるのに使う。
 use crate::import::{ImportInput, matching};
 use crate::judge::{InsertedText, Task, TextPart, UserText};
 use crate::jump_latest::JumpToLatest;
@@ -87,10 +84,12 @@ use crate::{
         Select, SelectItem, StepperTexts, TextField, check,
     },
 };
+// テストが、コアの処理を直接確かめるのに使う。
 #[cfg(test)]
 use crate::{
     core::{AgentAttached, Answered, Asked, CardRef, PostSources, usage_limit_notice},
     permission::PermissionRequest,
+    runtime::UiEvent,
 };
 #[cfg(test)]
 use crate::{
@@ -751,6 +750,12 @@ struct ConnectionForm {
 }
 
 impl ConnectionForm {
+    /// 変更していた接続が削除されたので、入力を残して理由を出し、次の保存で新しい接続として追加します。
+    pub(crate) fn keep_as_new(&mut self, notice: String) {
+        self.editing = None;
+        self.error = Some(notice);
+    }
+
     /// 保存した接続を変更する欄。キーは出さない。
     fn of(profile: &ConnectionProfile) -> Self {
         Self {
@@ -2561,7 +2566,10 @@ impl TanacodeApp {
     fn rename_user(&mut self, name: &str) -> bool {
         match self.snapshot().check_user_name(name) {
             Ok(name) => {
-                self.request(Command::Settings(SettingsCommand::RenameUser { name }));
+                self.request(Command::Settings(SettingsCommand::RenameUser {
+                    ticket: None,
+                    name,
+                }));
                 true
             }
             Err(problem) => {
@@ -14665,6 +14673,11 @@ impl TanacodeApp {
             self.removing_connection = None;
         }
         if choice == Some(ConfirmChoice::Confirm) {
+            // 自分で削除した接続の入力は残さない。
+            let form = self.connection_form.as_ref();
+            if form.and_then(|form| form.editing.as_ref()) == Some(&id) {
+                self.connection_form = None;
+            }
             self.remove_connection(&id);
         }
     }
@@ -17428,7 +17441,7 @@ impl TanacodeApp {
             });
         }
         if let Some(choice) = chosen {
-            // 作れたかは `show_added_member` に届く。
+            // 作れたかは `SettingsEffect::MemberAdded` で届く。
             let member = match choice {
                 InviteChoice::Template(id) => Some(NewMember::Template(id)),
                 InviteChoice::Persona(index) => adding
@@ -17629,10 +17642,12 @@ impl TanacodeApp {
                     .clicked()
                     {
                         input.selected = Some(id);
-                        input.hides_error = true;
+                        input.hidden_error.clone_from(&dialog.error);
                     }
                 }
-                if let Some(error) = dialog.error.as_ref().filter(|_| !input.hides_error) {
+                if let Some(error) = &dialog.error
+                    && dialog.error != input.hidden_error
+                {
                     ui.add_space(tokens::SP_4);
                     widgets::form_error(ui, error);
                 }
@@ -17649,7 +17664,7 @@ impl TanacodeApp {
             && !dialog.reading
             && let Some(conversation) = chosen(&input)
         {
-            input.hides_error = false;
+            input.hidden_error = None;
             self.request(Command::Settings(SettingsCommand::BeginImport {
                 generation: dialog.generation,
                 conversation,
@@ -19244,18 +19259,19 @@ impl TanacodeApp {
         let open = !response.close;
         self.apply_profile_avatar(&member, &input, picker::Form::ProfileDialog);
         if save && !self.saves.waits(SaveForm::Profile) {
-            match agent {
-                None if self.rename_user(&draft) => return,
-                None => {}
-                Some(agent) => {
-                    let ticket = self.saves.begin(SaveForm::Profile);
-                    self.request(Command::Settings(SettingsCommand::RenameAgent {
-                        ticket,
-                        agent: agent.key.clone(),
-                        name: draft.clone(),
-                    }));
-                }
-            }
+            let ticket = self.saves.begin(SaveForm::Profile);
+            let name = draft.clone();
+            self.request(Command::Settings(match agent {
+                None => SettingsCommand::RenameUser {
+                    ticket: Some(ticket),
+                    name,
+                },
+                Some(agent) => SettingsCommand::RenameAgent {
+                    ticket,
+                    agent: agent.key.clone(),
+                    name,
+                },
+            }));
         }
         if open {
             self.profile = Some((member, draft));

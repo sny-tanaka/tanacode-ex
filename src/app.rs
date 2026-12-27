@@ -38243,6 +38243,21 @@ mod tests {
     }
 
     #[test]
+    fn 終了を決めた後に読み直した出来事では_スマホからの依頼を始めない() {
+        let (mut app, _answered, _dir) = sample_app(true);
+        app.agent_mut().busy = false;
+        app.agent()
+            .live
+            .fake_waiting_remote(vec!["請求書を見て".to_owned()]);
+        app.agent().tx.send(UiEvent::RemoteRequest).unwrap();
+        app.core.quit.leaving = true;
+        let index = app.current();
+        app.apply_agent_events(index, 1.0, true);
+        assert!(!app.agent().busy);
+        assert!(app.agent().live.waiting_remote().is_some());
+    }
+
+    #[test]
     fn 更新せずに止めて閉じるとき_待つ間に頼みを終えたエージェントには途中で止まったの印を付けない()
     {
         let (mut app, _answered, _dir) = sample_app(true);

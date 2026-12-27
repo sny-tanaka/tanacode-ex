@@ -655,7 +655,7 @@ fn 保存の結果を待つ間は_欄に入力できず_断られたら続けて
         let open = harness.state().profile.as_ref();
         open.map(|open| open.1.clone()).unwrap()
     };
-    let mut write = |harness: &mut Harness<'_, TanacodeApp>, text: &str| {
+    let write = |harness: &mut Harness<'_, TanacodeApp>, text: &str| {
         let field = harness.get_by_role(egui::accesskit::Role::TextInput);
         field.click();
         harness.run_steps(2);

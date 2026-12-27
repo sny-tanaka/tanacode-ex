@@ -2085,6 +2085,7 @@ impl TanacodeApp {
         &self.core.agents[self.current()]
     }
 
+    #[cfg(test)]
     fn agent_mut(&mut self) -> &mut Agent {
         let index = self.current();
         &mut self.core.agents[index]

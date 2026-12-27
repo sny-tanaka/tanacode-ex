@@ -345,27 +345,30 @@ fn posts(
     ids.push(theirs.clone());
     for channel in &mut app.core.channels {
         let mut at = BASE;
-        channel.posts.update_each(|post| {
-            at += 60;
-            post.created_at = at;
-            if post.id == quoting {
-                post.quote = Some(channel::PostQuote {
-                    post: first.clone(),
-                    part: None,
-                });
-                post.edited_at = Some(BASE + 5000);
-            }
-            if post.id == *second {
-                post.quiet = vec![channel::EndMark {
-                    agent: key.clone(),
-                    end: channel::WorkEnd::Quiet,
-                }];
-            }
-            if post.id == gone {
-                post.deleted_at = Some(BASE + 6000);
-            }
-            true
-        });
+        channel.posts.update_each(
+            |_| true,
+            |post| {
+                at += 60;
+                post.created_at = at;
+                if post.id == quoting {
+                    post.quote = Some(channel::PostQuote {
+                        post: first.clone(),
+                        part: None,
+                    });
+                    post.edited_at = Some(BASE + 5000);
+                }
+                if post.id == *second {
+                    post.quiet = vec![channel::EndMark {
+                        agent: key.clone(),
+                        end: channel::WorkEnd::Quiet,
+                    }];
+                }
+                if post.id == gone {
+                    post.deleted_at = Some(BASE + 6000);
+                }
+                true
+            },
+        );
     }
     app.core.channels[0].react(first, "OK", &Member::User, true);
     app.core.channels[0].react(first, "OK", &a, true);
@@ -942,23 +945,26 @@ fn posts_more(app: &mut TanacodeApp, dir: &std::path::Path, files: &[String]) {
     std::fs::write(&linked, "リンク").unwrap();
     for channel in &mut app.core.channels {
         let mut at = BASE + 10_000;
-        channel.posts.update_each(|post| {
-            if post.created_at > BASE + 10_000 {
-                at += 60;
-                post.created_at = at;
-            }
-            if post.id == attached {
-                post.images = files.to_vec();
-                post.files = vec![linked.clone(), dir.join("not-found.txt")];
-            }
-            if post.id == long {
-                post.quiet = vec![channel::EndMark {
-                    agent: a.clone(),
-                    end: channel::WorkEnd::Failed { at: BASE + 8000 },
-                }];
-            }
-            true
-        });
+        channel.posts.update_each(
+            |_| true,
+            |post| {
+                if post.created_at > BASE + 10_000 {
+                    at += 60;
+                    post.created_at = at;
+                }
+                if post.id == attached {
+                    post.images = files.to_vec();
+                    post.files = vec![linked.clone(), dir.join("not-found.txt")];
+                }
+                if post.id == long {
+                    post.quiet = vec![channel::EndMark {
+                        agent: a.clone(),
+                        end: channel::WorkEnd::Failed { at: BASE + 8000 },
+                    }];
+                }
+                true
+            },
+        );
     }
     let id = app.core.channels[1].id.clone();
     for (at, root) in roots.iter().enumerate() {

@@ -1053,7 +1053,7 @@ impl Core {
             .take(limit)
             .map(|(at, post)| {
                 let root = post.parent.as_deref().unwrap_or(&post.id);
-                let answered = channel.posts[at + 1..].iter().any(|other| {
+                let answered = channel.posts.iter().skip(at + 1).any(|other| {
                     other.author == me && !other.deleted() && other.parent.as_deref() == Some(root)
                 });
                 (post.clone(), answered)

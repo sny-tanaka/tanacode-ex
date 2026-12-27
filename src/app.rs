@@ -40391,7 +40391,7 @@ mod tests {
         let dir = workspace();
         let data = tempfile::tempdir().unwrap();
         let mut app = store_with_mixed(dir.path(), data.path(), 900);
-        let expected = scanned_threads(&app.core.channels[0].posts);
+        let expected = scanned_threads(&app.core.channels[0].posts.to_vec());
         shrink_app(&mut app, 800);
         // 名前は窓より前の根にも出す
         app.name_thread(0, "p-7", "古い話");
@@ -48081,8 +48081,9 @@ mod tests {
     /// チャンネルの手元を、`first` 番目から末尾までの窓に縮め、窓より前を要約にします（窓の読み込みの代わり。
     /// 要約は窓の頭までの物）。
     fn shrink_window(channel: &mut Channel, first: usize) {
-        channel.prefix = crate::channel_summary::PrefixCounts::scan(&channel.posts[..first]);
-        let items = channel.posts[first..].to_vec();
+        channel.prefix =
+            crate::channel_summary::PrefixCounts::scan(&channel.posts.items()[..first]);
+        let items = channel.posts.to_vec().split_off(first);
         channel.posts = crate::channel_counts::Posts::window(first, items);
     }
 
@@ -48254,7 +48255,7 @@ mod tests {
     fn shrink_to(channel: &mut Channel, first: usize) {
         let chunk = crate::channel_summary::SUMMARY_CHUNK;
         let start = channel.posts.first();
-        let chunks = channel.posts[..first - start]
+        let chunks = channel.posts.items()[..first - start]
             .chunks(chunk)
             .enumerate()
             .map(|(index, posts)| {
@@ -48388,7 +48389,7 @@ mod tests {
         assert!(app.core.channels[0].archive.peek(&id, "p-504").is_none());
         assert_eq!(app.scroll_to_post.as_deref(), Some("p-504"));
         assert_eq!(counted(&app, &roots), full);
-        assert_eq!(&app.core.channels[0].posts[..], &posts[200..]);
+        assert_eq!(app.core.channels[0].posts.to_vec(), posts[200..]);
         assert_eq!(head(&app), last_shown_before(&posts, 200));
         // 足した投稿は DB から読んだ物なので、書き直さない（書いた版も足したあとの版）。
         assert_eq!(
@@ -49065,12 +49066,13 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let mut harness = read_shrunk_harness(dir.path(), data.path(), 2000);
         // 窓の中の本文を長くする（一覧が狭くなると折り返して、行の平均の高さが変わる）。
-        harness.state_mut().core.channels[0]
-            .posts
-            .update_each(|post| {
+        harness.state_mut().core.channels[0].posts.update_each(
+            |_| true,
+            |post| {
                 post.text = format!("{} {}", post.text, "折り返す長い本文 ".repeat(12));
                 true
-            });
+            },
+        );
         harness.state_mut().scroll_to_post = Some("p-1802".to_owned());
         harness.run_steps(12);
         let id = harness.state().core.channels[0].id.clone();
@@ -49639,7 +49641,7 @@ mod tests {
                 let start = index * crate::channel_summary::SUMMARY_CHUNK;
                 crate::channel_summary::ChunkCounts::scan(
                     start,
-                    &app.core.channels[0].posts
+                    &app.core.channels[0].posts.items()
                         [start..start + crate::channel_summary::SUMMARY_CHUNK],
                 )
             })
@@ -49771,7 +49773,7 @@ mod tests {
                 .map(|index| {
                     crate::channel_summary::ChunkCounts::scan(
                         index * chunk,
-                        &app.core.channels[0].posts[index * chunk..(index + 1) * chunk],
+                        &app.core.channels[0].posts.items()[index * chunk..(index + 1) * chunk],
                     )
                 })
                 .collect();
@@ -50328,7 +50330,7 @@ mod tests {
         assert!(app.core.window.widening(&id));
         app.finish_window_jobs();
         assert_eq!(app.core.channels[0].posts.first(), 200);
-        assert_eq!(&app.core.channels[0].posts[..], &posts[200..]);
+        assert_eq!(app.core.channels[0].posts.to_vec(), posts[200..]);
         assert_eq!(counted(&app, &roots), full);
     }
 
@@ -52079,13 +52081,7 @@ mod tests {
                 Vec::new(),
                 0.0,
             );
-            app.core.channels[0]
-                .posts
-                .iter()
-                .last()
-                .unwrap()
-                .mentions
-                .clone()
+            app.core.channels[0].posts.last().unwrap().mentions.clone()
         };
         let mut app = start(empty_app(false, dir.path()).core.settings.clone());
         // 何度か変え、途中で前の名前に戻しても、使った名前はどれも自分。
@@ -52118,7 +52114,7 @@ mod tests {
             Vec::new(),
             0.0,
         );
-        let last = app.core.channels[0].posts.iter().last().unwrap();
+        let last = app.core.channels[0].posts.last().unwrap();
         assert!(last.mentions.is_empty());
         // 前の名前のエージェントが今いれば、そのエージェントに届く。
         for name in ["taro", "user"] {
@@ -53562,7 +53558,7 @@ mod tests {
         app.scheduled_posts_tick(store::now_secs(), 2.0);
         assert!(app.core.scheduled.posts(None).is_empty());
         assert_eq!(
-            app.core.channels[0].posts.iter().last().unwrap().text,
+            app.core.channels[0].posts.last().unwrap().text,
             "明日の確認"
         );
     }

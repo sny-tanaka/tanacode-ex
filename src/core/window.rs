@@ -431,7 +431,7 @@ impl Core {
         for at in dirty {
             chunks[at] = crate::channel_summary::ChunkCounts::scan(
                 job.from + at * chunk,
-                &held.posts[at * chunk..(at + 1) * chunk],
+                &held.posts.items()[at * chunk..(at + 1) * chunk],
             );
         }
         // 手元の変えた所が DB に書けていなければ、縮めない（書けていない変更が手元から消えるため）。次のフレームで

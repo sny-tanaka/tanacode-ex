@@ -374,16 +374,19 @@ mod tests {
             check(&mut list, &channels, &format!("{n} 回目"));
         }
         // 覚えておく数より多く直す（全部を見比べる道と、まとめて入れ替える道）
-        channels[0].posts.update_each(|post| {
-            let hit = post.parent.is_some() && post.created_at % 2 == 0 && !post.deleted();
-            if hit {
-                post.deleted_at = Some(9_000);
-            }
-            hit
-        });
+        channels[0].posts.update_each(
+            |_| true,
+            |post| {
+                let hit = post.parent.is_some() && post.created_at % 2 == 0 && !post.deleted();
+                if hit {
+                    post.deleted_at = Some(9_000);
+                }
+                hit
+            },
+        );
         check(&mut list, &channels, "まとめて消す");
         // 窓を縮めても、並びは変わらない
-        let chunks = channels[0].posts[..600]
+        let chunks = channels[0].posts.items()[..600]
             .chunks(crate::channel_summary::SUMMARY_CHUNK)
             .enumerate()
             .map(|(index, posts)| {

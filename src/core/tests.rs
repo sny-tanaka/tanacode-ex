@@ -729,7 +729,7 @@ fn 確認を求めた作業は_投稿のカードで許すと_画面なしで続
     let result = tool_result(&requests[3]);
     let ran = std::fs::read_to_string(&ran).unwrap_or_else(|error| panic!("{error}: {result}"));
     assert_eq!(ran, "publish\n");
-    let last = stored(dir.path()).posts.iter().last().unwrap().clone();
+    let last = stored(dir.path()).posts.last().unwrap().clone();
     assert_eq!(last.text, "終わりました");
     assert_eq!(last.parent, Some(root));
     let cards = core.channels[0].posts.iter();
@@ -1673,7 +1673,7 @@ fn スマホが開いた場所の前の投稿を読み足せなければ_待ち�
     }
     core.save_channel(0);
     let held = &mut core.channels[0];
-    let older = ChunkCounts::scan(0, &held.posts[..SUMMARY_CHUNK]);
+    let older = ChunkCounts::scan(0, &held.posts.items()[..SUMMARY_CHUNK]);
     held.shrink(SUMMARY_CHUNK, vec![older]);
     // データベースのファイルが無ければ、読む依頼は失敗する。
     core.window = Worker::new(None);

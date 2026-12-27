@@ -652,11 +652,19 @@ impl ReadMarks {
     /// `unread_threads`）がある場所は、最後の人へのメンション（消した投稿は除く）の 1 つ手前まで読んだことにし、
     /// ほかの場所は最後の投稿まで読んだことにします（移したときに、古い投稿がすべて未読にならないように）。
     /// 最後のメンションより前のメンションは、未読だったかもしれませんが、読んだことにします（`mark_before_mention`）。
-    pub(crate) fn initial(posts: &[Post], unread: bool, unread_threads: &[String]) -> Self {
-        let top: Vec<&Post> = posts.iter().filter(|post| post.parent.is_none()).collect();
+    pub(crate) fn initial(
+        posts: &[impl std::borrow::Borrow<Post>],
+        unread: bool,
+        unread_threads: &[String],
+    ) -> Self {
+        let top: Vec<&Post> = posts
+            .iter()
+            .map(std::borrow::Borrow::borrow)
+            .filter(|post: &&Post| post.parent.is_none())
+            .collect();
         let mut marks = Self::from_parts(mark_before_mention(&top, unread), Default::default());
         let mut roots: Vec<&str> = Vec::new();
-        for post in posts {
+        for post in posts.iter().map(std::borrow::Borrow::<Post>::borrow) {
             if let Some(root) = post.parent.as_deref()
                 && !roots.contains(&root)
             {
@@ -666,6 +674,7 @@ impl ReadMarks {
         for root in roots {
             let replies: Vec<&Post> = posts
                 .iter()
+                .map(std::borrow::Borrow::<Post>::borrow)
                 .filter(|post| post.parent.as_deref() == Some(root))
                 .collect();
             let pending = unread_threads.iter().any(|id| id == root);
@@ -863,11 +872,14 @@ impl Channel {
 
     /// 消した投稿 `post` を引用した投稿（窓の中）から、引用した所の場所と指紋を落とします。
     pub(crate) fn forget_quoted_parts(&mut self, post: &str) {
-        self.posts.update_each(|item| {
-            item.quote.as_mut().is_some_and(|quote| {
-                crate::part::drop_gone(&quote.post, &mut quote.part, |source| source == post)
-            })
-        });
+        self.posts.update_each(
+            |item| item.quote.is_some(),
+            |item| {
+                item.quote.as_mut().is_some_and(|quote| {
+                    crate::part::drop_gone(&quote.post, &mut quote.part, |source| source == post)
+                })
+            },
+        );
     }
 
     /// 書き手 `by` の、消していない投稿 `id` の位置。
@@ -939,7 +951,7 @@ impl Channel {
         last: &crate::channel_counts::LastReply,
     ) -> Option<std::borrow::Cow<'_, Post>> {
         match last.at.checked_sub(self.posts.first()) {
-            Some(index) => self.posts.get(index).map(std::borrow::Cow::Borrowed),
+            Some(index) => (self.posts.get(index)).map(|post| std::borrow::Cow::Borrowed(&**post)),
             None => self
                 .archive
                 .post(&self.id, last.id.as_deref()?)
@@ -951,10 +963,7 @@ impl Channel {
     /// 近くにある。毎フレームの一覧が、行ごとに頭から全部の投稿を探さないように）。
     pub(crate) fn find_back(&self, id: &str, at: usize) -> Option<std::borrow::Cow<'_, Post>> {
         let end = (at + 1).saturating_sub(self.posts.first());
-        let near = self.posts[..end.min(self.posts.len())]
-            .iter()
-            .rev()
-            .find(|post| post.id == id);
+        let near = self.posts.iter().take(end).rev().find(|post| post.id == id);
         match near {
             Some(post) => Some(std::borrow::Cow::Borrowed(post)),
             None if self.posts.first() == 0 => None,
@@ -1388,10 +1397,11 @@ fn fold_name(name: &str) -> String {
 
 /// スレッドの投稿 `posts` で、一度でもメンションされたエージェントの保存用 ID（初めにメンションされた順）。消した投稿の
 /// メンションは数えません（間違えて呼んだ相手は、その投稿を消せば外れる）。
-pub(crate) fn mentioned_agents(posts: &[Post]) -> Vec<&str> {
+pub(crate) fn mentioned_agents(posts: &[impl std::borrow::Borrow<Post>]) -> Vec<&str> {
     let mut agents: Vec<&str> = Vec::new();
     for member in posts
         .iter()
+        .map(std::borrow::Borrow::<Post>::borrow)
         .filter(|post| !post.deleted())
         .flat_map(|post| &post.mentions)
     {
@@ -1840,7 +1850,7 @@ pub(crate) mod tests {
             channel.posts.update(|post| post.id == id, |_| false),
             Some(false)
         );
-        assert!(!channel.posts.update_each(|_| false));
+        assert!(!channel.posts.update_each(|_| true, |_| false));
         assert_eq!(channel.posts.rev(), rev);
         // 変えたら進む。
         assert_eq!(channel.react(&id, "LGTM", &Member::User, true), Some(true));
@@ -2056,7 +2066,7 @@ pub(crate) mod tests {
         let ask = |text: &str, mentions: Vec<Member>, edited: bool, name: &str| {
             let mut channel = Channel::new("test".to_owned(), "m".to_owned());
             channel.post(agent("m"), text.to_owned(), None, mentions);
-            let mut post = channel.posts.last().unwrap().clone();
+            let mut post = Post::clone(channel.posts.last().unwrap());
             post.edited_at = edited.then_some(1);
             mentioned_agent(&post, name, "hanako", &past, &name_of)
         };
@@ -2139,7 +2149,7 @@ pub(crate) mod tests {
                    name: &str| {
             let mut channel = Channel::new("test".to_owned(), "m".to_owned());
             channel.post(agent("m"), text.to_owned(), None, mentions);
-            let mut post = channel.posts.last().unwrap().clone();
+            let mut post = Post::clone(channel.posts.last().unwrap());
             post.edited_at = edited.then_some(1);
             let past: Vec<String> = me.1.iter().map(|past| (*past).to_owned()).collect();
             let name_of = |key: &str| {

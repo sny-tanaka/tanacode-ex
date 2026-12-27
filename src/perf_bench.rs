@@ -161,7 +161,7 @@ fn perf_bench_threads() {
                 channel::PostArchive::new(Db::open_reader(&path).unwrap());
             let chunk = crate::channel_summary::SUMMARY_CHUNK;
             let first = (posts - 400) / chunk * chunk;
-            let chunks = app.core.channels[0].posts[..first]
+            let chunks = app.core.channels[0].posts.items()[..first]
                 .chunks(chunk)
                 .enumerate()
                 .map(|(index, posts)| {
@@ -656,7 +656,7 @@ fn perf_bench_phone_lists() {
                 channel.archive = channel::PostArchive::new(Db::open_reader(&path).unwrap());
                 let chunk = crate::channel_summary::SUMMARY_CHUNK;
                 let first = channel.posts.len().saturating_sub(400) / chunk * chunk;
-                let chunks = channel.posts[..first]
+                let chunks = channel.posts.items()[..first]
                     .chunks(chunk)
                     .enumerate()
                     .map(|(index, posts)| {

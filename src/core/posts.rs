@@ -413,7 +413,7 @@ impl Core {
         // 範囲の中の分は、手元を 1 度に直して、チャンネルの保存 1 回で書く。
         if held
             .posts
-            .update_each(|post| read.posts.contains(&post.id) && mark(post))
+            .update_each(|post| read.posts.contains(&post.id), mark)
         {
             held.updated_at = store::now_secs();
             self.save_channel(channel);

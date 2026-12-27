@@ -4128,10 +4128,13 @@ fn window_harness() -> (
         .set(channel::ReadPlace::Top, last);
     // 書き手は人にする（写真用のエージェントは保存しない画面で作った物で、保存する画面へ移しても同じ鍵では戻らない
     // ため、開き直すと書き手の名前が出ない。写真で見たいのは窓の動き）。
-    sample.core.channels[0].posts.update_each(|post| {
-        post.author = Member::User;
-        true
-    });
+    sample.core.channels[0].posts.update_each(
+        |_| true,
+        |post| {
+            post.author = Member::User;
+            true
+        },
+    );
     let settings = sample.core.settings.clone();
     let mut store = TanacodeApp::with_store(
         &egui::Context::default(),

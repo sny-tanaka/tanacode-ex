@@ -3104,8 +3104,6 @@ pub(super) enum ChannelEvent<'a> {
     },
     /// 外れた。
     Left { name: &'a str },
-    /// 作業を始めた（いま作業している）。
-    Started { name: &'a str },
     /// いま作業している（スレッドの入力欄の上の行）。
     Working { name: &'a str },
     /// 人が止めて、止まるのを待っている。
@@ -3139,7 +3137,6 @@ impl<'a> ChannelEvent<'a> {
                 Some(name),
             ),
             Self::Left { name } => (quiet(Icon::Logout), "event_left", Some(name)),
-            Self::Started { name } => (EventMark::Spinner, "event_started", Some(name)),
             Self::Working { name } => (EventMark::Spinner, "event_working", Some(name)),
             Self::Stopping { name } => (
                 EventMark::Icon(Icon::Stop, theme::WARN),

@@ -356,7 +356,7 @@ body.tabbed:has(#view > .composer:not([hidden]))::after { height: var(--tabs); b
 /* 1 段だけの題は、列の見出しの字 */
 .bar-title > .title-main { font-size: 18px; line-height: 24px; }
 body.root .bar-title > .title-main { font-size: 22px; line-height: 30px; }
-/* 「チャンネル」の画面のロゴ。字の決まりは、画像を読み込めないときの代わりの文字に効く */
+/* 「チャンネル」の画面のロゴ。文字の大きさは、画像を読み込めないときに表示する代わりの文字のため */
 .title-logo { display: block; flex: none; font-size: 22px; line-height: 30px; }
 .title-button .title-sub::after { content: ' ›'; }
 /* 下のタブ。今のタブは紫（選択状態）と、濃い地で示す */

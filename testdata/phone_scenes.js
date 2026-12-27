@@ -328,7 +328,6 @@ const Scenes = (() => {
       seen.offline[1] = Page.asked[0] === M.logout_offline;
       return seen;
     },
-    // 残高の画面。「…」のメニューから開き、開くたびとつなぎ直したときに読み直す
     // 上のバーの題: [文字, ロゴの読み上げの名前, ページに最初からある画像か]
     async title_logo() {
       const seen = {};
@@ -344,6 +343,10 @@ const Scenes = (() => {
       seen.agents = title();
       await move('');
       seen.back = title();
+      // ロゴの前と同じ画面へ移っても、ロゴを残さない
+      await move('#v=agents');
+      seen.agents_again = title();
+      await move('');
       await move('#a=channel%3Ac1');
       seen.channel = title();
       await move('');
@@ -373,10 +376,12 @@ const Scenes = (() => {
       Object.assign(first, { complete: true, naturalWidth: 0 });
       (0, eval)(APP);
       await Page.advance(10);
+      const early = titleNow(first);
       // 失敗の知らせは、スクリプトが動いた後に届くことがある
       first.dispatchEvent(new Event('error'));
-      return titleNow(first);
+      return [early, titleNow(first)];
     },
+    // 残高の画面。「…」のメニューから開き、開くたびとつなぎ直したときに読み直す
     async usage() {
       const seen = {};
       const FIVE = { name: '5 時間枠', short: '5h', level: 'normal', reset: 'あと 1 時間 でリセット', time: '13:00' };

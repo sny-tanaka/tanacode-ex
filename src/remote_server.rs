@@ -3539,16 +3539,19 @@ fn icon_png() -> Vec<u8> {
 /// 「チャンネル」画面の見出しのロゴのパス。絵を変えるときは番号も変える（スマホに長く覚えさせるため）。
 const LOGO_PATH: &str = "/logo-1.png";
 /// 見出しのロゴを表示する大きさ（CSS の px）。
-const LOGO_WIDTH: u32 = 184;
+const LOGO_WIDTH: u32 = LOGO_HEIGHT + LOGO_GAP + LOGO_TEXT_WIDTH;
 const LOGO_HEIGHT: u32 = 30;
+/// アイコン（高さと同じ幅）と文字のロゴの間。
+const LOGO_GAP: u32 = 8;
+/// 文字のロゴの大きさ（`assets/logo-text.png` と同じ縦横の比）。
+const LOGO_TEXT_WIDTH: u32 = 146;
+const LOGO_TEXT_HEIGHT: u32 = 24;
+/// 画像の密度（iPhone の画面に合わせる）。
+const LOGO_DENSITY: u32 = 3;
 
 /// 「チャンネル」画面の見出しのロゴ。Mac の上の帯と同じく、アイコンの右に文字のロゴを並べる。
 /// 1 枚にまとめるのは、アイコンと文字が別々に表示されるのを防ぐため。
 fn logo_png() -> Vec<u8> {
-    // iPhone の画面の密度
-    const DENSITY: u32 = 3;
-    const GAP: u32 = 8;
-    const TEXT_HEIGHT: u32 = 24;
     static LOGO: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
     LOGO.get_or_init(|| {
         let (Ok(icon), Ok(text)) = (
@@ -3557,14 +3560,18 @@ fn logo_png() -> Vec<u8> {
         ) else {
             return Vec::new();
         };
-        let side = LOGO_HEIGHT * DENSITY;
-        let left = side + GAP * DENSITY;
+        let side = LOGO_HEIGHT * LOGO_DENSITY;
+        let left = side + LOGO_GAP * LOGO_DENSITY;
         let filter = image::imageops::FilterType::Lanczos3;
         let icon = icon.resize_exact(side, side, filter).into_rgba8();
         let text = text
-            .resize_exact(LOGO_WIDTH * DENSITY - left, TEXT_HEIGHT * DENSITY, filter)
+            .resize_exact(
+                LOGO_TEXT_WIDTH * LOGO_DENSITY,
+                LOGO_TEXT_HEIGHT * LOGO_DENSITY,
+                filter,
+            )
             .into_rgba8();
-        let mut logo = image::RgbaImage::new(LOGO_WIDTH * DENSITY, side);
+        let mut logo = image::RgbaImage::new(LOGO_WIDTH * LOGO_DENSITY, side);
         let top = (side - text.height()) / 2;
         image::imageops::replace(&mut logo, &icon, 0, 0);
         image::imageops::replace(&mut logo, &text, i64::from(left), i64::from(top));
@@ -6682,7 +6689,7 @@ mod tests {
         // 文字のロゴの縦横の比を変えない
         let text = image::load_from_memory(include_bytes!("../assets/logo-text.png")).unwrap();
         let ratio = f64::from(text.width()) / f64::from(text.height());
-        assert!((438.0 / 72.0 - ratio).abs() < 0.01);
+        assert!((f64::from(LOGO_TEXT_WIDTH) / f64::from(LOGO_TEXT_HEIGHT) - ratio).abs() < 0.01);
     }
 
     #[test]
@@ -6693,6 +6700,7 @@ mod tests {
             json!({
                 "first": logo, "home": logo,
                 "agents": ["エージェント", null, false], "back": logo,
+                "agents_again": ["エージェント", null, false],
                 "channel": ["# app3 人", null, false], "again": logo,
                 "failed": ["tanacode-ex", null, false],
                 "away": ["エージェント", null, false], "failed_again": ["tanacode-ex", null, false],
@@ -6706,7 +6714,7 @@ mod tests {
         // ページのスクリプトが動く前に失敗していた
         assert_eq!(
             run_scene("title_logo_failed_early"),
-            json!(["tanacode-ex", null, false])
+            json!([["tanacode-ex", null, false], ["tanacode-ex", null, false]])
         );
     }
 

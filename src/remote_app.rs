@@ -532,7 +532,7 @@ impl<T> std::fmt::Debug for Answer<T> {
     }
 }
 
-/// 順番待ちまわりと会話の行への、スマホからの操作（決まりは `phone_queue` と `entry_quote`）。押したときに見えていた物の ID を持ち、今の物と違えば何もしない。
+/// 順番待ちまわりと会話の行への、スマホからの操作（決まりは `core/phone/queue.rs`）。押したときに見えていた物の ID を持ち、今の物と違えば何もしない。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum QueueAction {
     /// 依頼 `id` を取り消し、文と添付を受け取る（`token` は取り消すごとの印）。

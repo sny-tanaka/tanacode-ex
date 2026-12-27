@@ -220,4 +220,27 @@ impl Core {
             }
         }
     }
+
+    /// このチャンネルに予約した投稿（時刻の順）。`thread` が `Some` ならその場所（`Some(None)` はチャンネル直下、
+    /// `Some(Some(根))` はそのスレッド）だけ、`None` ならチャンネルとスレッドの全部です。
+    /// スレッドの根が消えた予約は、投稿する先（チャンネル直下）のものとして数えます。
+    pub(crate) fn channel_scheduled_posts(
+        &mut self,
+        index: usize,
+        thread: Option<Option<&str>>,
+    ) -> Vec<crate::scheduled::ScheduledPost> {
+        self.refresh_schedule_post_cache();
+        let channel = &self.channels[index].id;
+        self.schedule_post_cache
+            .1
+            .iter()
+            .filter(|post| {
+                &post.channel == channel
+                    && thread.is_none_or(|thread| {
+                        self.scheduled_post_root(index, post).as_deref() == thread
+                    })
+            })
+            .cloned()
+            .collect()
+    }
 }

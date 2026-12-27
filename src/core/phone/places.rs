@@ -92,6 +92,7 @@ impl Core {
             }
             self.phone.places.widening.insert(id.clone(), (first, now));
             if !self.widen_for_spacer(index) {
+                self.forget_wants(id);
                 self.effects.push(Effect::WidenFailed {
                     channel: id.clone(),
                     reason: self.l.t("posts_unreadable"),

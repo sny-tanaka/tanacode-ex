@@ -24,7 +24,7 @@ impl TanacodeApp {
             request.answer.send(self.diagram_for_phone(source, now));
             return;
         }
-        let value = match self.live_agent(&request.agent) {
+        let value = match self.core.live_agent(&request.agent) {
             None => json!({ "state": "gone" }),
             Some(index) => self.do_code_deed(index, &request.deed, now),
         };
@@ -109,13 +109,12 @@ impl TanacodeApp {
                     &self.core.l.t("walkthrough_step_question"),
                     &self.core.l.t("walkthrough_aside_question"),
                 );
-                match self.send_from_phone_quoting(
-                    index,
-                    (&asked.prompt(), None),
-                    Some(&[asked.quote()]),
-                    &[],
-                    now,
-                ) {
+                let shown = self.shown_at(now);
+                let sent = self.on_core(|core| {
+                    let (text, part) = (asked.prompt(), asked.quote());
+                    core.send_from_phone_quoting(index, (&text, None), Some(&[part]), &[], &shown)
+                });
+                match sent {
                     SendOutcome::Refused { reason, .. } => {
                         json!({ "state": "refused", "reason": reason })
                     }

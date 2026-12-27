@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 impl TanacodeApp {
     pub(super) fn answer_agent_request(&mut self, request: &AgentRequest, now: f64) {
-        let value = match self.live_agent(&request.agent) {
+        let value = match self.core.live_agent(&request.agent) {
             None => json!({ "state": "gone" }),
             Some(index) => match request.deed {
                 AgentDeed::Info => self.agent_info(index, now),
@@ -27,16 +27,9 @@ impl TanacodeApp {
         request.answer.send(value);
     }
 
-    /// アーカイブしていないエージェント。
-    pub(super) fn live_agent(&self, key: &str) -> Option<usize> {
-        self.core
-            .agent_index(key)
-            .filter(|&index| !self.core.agents[index].archived)
-    }
-
     /// エージェントの画面に出す中身と、今できない操作の理由。
     fn agent_info(&mut self, index: usize, now: f64) -> Value {
-        let talk = self.talk_info(index, now);
+        let talk = self.core.talk_info(index, now);
         let agent = &self.core.agents[index];
         let master = self.core.mastered_channel(index).is_some();
         let channel = self.core.channel_index(&agent.channel);

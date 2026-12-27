@@ -1,6 +1,8 @@
 //! 人への知らせ。右下の知らせを積み、OS の通知とスマホへのプッシュ通知を出すかを決めます。
 
-use super::{Core, Effect, MentionNotice, NoticeTarget, Shown, ViewedPlace, first_line};
+use super::{
+    Core, Effect, MentionNotice, NoticeTarget, Shown, ViewedPlace, elicitation_id, first_line,
+};
 use crate::{
     channel::Member, notice::NotificationKind, remote_push::Waiting, store, tools::truncate_chars,
 };
@@ -147,6 +149,45 @@ impl Core {
             body,
             target,
         });
+    }
+
+    /// 知らせた物の回答を、まだ待っているか。
+    pub(crate) fn still_waits(&self, waits: &Waiting) -> bool {
+        let agent = |key: &str| {
+            self.agents
+                .iter()
+                .find(|agent| agent.key == key && !agent.archived)
+        };
+        match waits {
+            Waiting::Card(id) => self
+                .channels
+                .iter()
+                .filter(|channel| !channel.archived)
+                .filter_map(|channel| channel.find(id))
+                .any(|post| post.card.as_ref().is_some_and(|card| card.waiting())),
+            Waiting::Elicitation { agent: key, id } => agent(key)
+                .and_then(|agent| agent.pending_elicitation.as_ref())
+                .is_some_and(|pending| elicitation_id(pending) == *id),
+            Waiting::Browser { agent: key, id } => {
+                agent(key).is_some_and(|agent| agent.browser_ask == Some(*id))
+            }
+        }
+    }
+
+    /// 回答待ちの知らせが、見ているはずのスマホに届いていなかった。まだ待っていれば、その端末へ送ります。送らない条件は、
+    /// はじめに知らせるとき（`push_notice`・`push_notify`）と同じです。
+    pub(crate) fn push_missed(&mut self, notice: crate::remote_push::Notice) {
+        if self.viewing.focused
+            || !self.settings.notifications
+            || !self.presence.status().pushes()
+            || !notice
+                .waits
+                .as_ref()
+                .is_some_and(|waits| self.still_waits(waits))
+        {
+            return;
+        }
+        self.send_push(notice);
     }
 }
 

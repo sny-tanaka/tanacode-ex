@@ -3,51 +3,43 @@
 //!
 //! - 返事を待つ依頼（`remote_app::TalkRequest`）です。Mac の画面と同じ処理を通ります。
 //! - MCP サーバーの接続先（コマンドと URL）とエラーの原文は、キーを含みうるため送りません。キーの入力とログインは Mac だけで行います。
-//! - スマホが取り込んだ画像と、進んでいる会話の取り込みも、ここの `PhoneTools` に覚えます。
-//!
-//! `app` の子のモジュールです。
 
-use super::*;
-use crate::remote_app::{OfferReply, ServerAct};
+use crate::{
+    core::{Core, localized_text},
+    mcp, permission,
+    remote_app::{OfferReply, ServerAct},
+};
 use serde_json::{Value, json};
-
-/// スマホの画面のために覚えておく物。
-#[derive(Default)]
-pub(super) struct PhoneTools {
-    /// スマホから取り込んだ、エージェント定義の画像（アイコンの ID）。保存のときに受け取ってよい物。
-    pub(super) pictures: HashSet<String>,
-}
 
 fn done() -> Value {
     json!({ "state": "done" })
 }
 
-impl TanacodeApp {
+impl Core {
     pub(super) fn answer_offer_from_phone(
         &mut self,
         index: usize,
         id: &str,
         reply: OfferReply,
     ) -> Value {
-        let offer = (self.core.agents[index].lsp_recommendation.offer.as_ref())
+        let offer = (self.agents[index].lsp_recommendation.offer.as_ref())
             .map(|(offer, _)| offer.clone())
             .filter(|offer| offer.id == id);
         let Some(offer) = offer else {
             return json!({ "state": "gone" });
         };
-        let key = self.core.agents[index].key.clone();
-        if self.core.agents[index].lsp_recommendation.installing || self.core.plugin_busy_for(&key)
-        {
+        let key = self.agents[index].key.clone();
+        if self.agents[index].lsp_recommendation.installing || self.plugin_busy_for(&key) {
             return done();
         }
-        use crate::core::RecommendAction as Action;
+        use super::super::RecommendAction as Action;
         let action = match reply {
             OfferReply::Install => Action::Install,
             OfferReply::NotNow => Action::NotNow,
             OfferReply::Never => Action::Never,
             OfferReply::DisableAll => Action::DisableAll,
         };
-        self.on_core(|core| core.answer_lsp_recommendation(index, offer, action));
+        self.answer_lsp_recommendation(index, offer, action);
         done()
     }
 
@@ -58,21 +50,21 @@ impl TanacodeApp {
         plugin: &str,
         run: bool,
     ) -> Value {
-        let position = self.core.agents[index]
+        let position = self.agents[index]
             .plugin_commands
             .iter()
             .position(|pending| pending.shown.sha256 == id && pending.action.plugin == plugin);
         let Some(position) = position else {
             return json!({ "state": "gone" });
         };
-        self.on_core(|core| core.answer_plugin_command(index, position, run));
+        self.answer_plugin_command(index, position, run);
         done()
     }
 
     /// プロバイダーのツールの入り切りと、MCP サーバーの一覧。
     pub(super) fn tools_for_phone(&self, index: usize) -> Value {
-        let l = &self.core.l;
-        let agent = &self.core.agents[index];
+        let l = &self.l;
+        let agent = &self.agents[index];
         let builtins = [
             (
                 "web_search",
@@ -112,7 +104,7 @@ impl TanacodeApp {
 
     fn server_for_phone(&self, server: &mcp::ServerStatus) -> Value {
         use mcp::ServerState as State;
-        let l = &self.core.l;
+        let l = &self.l;
         let (tone, state) = match &server.state {
             State::Connected(tools) => (
                 "ok",
@@ -154,8 +146,8 @@ impl TanacodeApp {
                     json!({
                         "name": tool.name,
                         "note": marks.join(&l.t("list_separator")),
-                        "offered": !self.core.settings.mcp_tools_off.contains(&id),
-                        "allowed": self.core.settings.always_allow.contains(&id),
+                        "offered": !self.settings.mcp_tools_off.contains(&id),
+                        "allowed": self.settings.always_allow.contains(&id),
                     })
                 })
                 .collect(),
@@ -173,7 +165,7 @@ impl TanacodeApp {
     }
 
     pub(super) fn set_builtin_from_phone(&mut self, index: usize, id: &str, on: bool) -> Value {
-        let agent = &mut self.core.agents[index];
+        let agent = &mut self.agents[index];
         match id {
             "web_search" => agent.builtins.web_search = on,
             "image_generation" => agent.builtins.image_generation = on,
@@ -191,8 +183,8 @@ impl TanacodeApp {
         act: &ServerAct,
     ) -> Value {
         let gone = json!({ "state": "gone" });
-        let hub = self.core.agents[index].mcp.clone();
-        let Some(root) = &self.core.agents[index].workspace else {
+        let hub = self.agents[index].mcp.clone();
+        let Some(root) = &self.agents[index].workspace else {
             return gone;
         };
         let list = hub.status(&mcp::load(root));

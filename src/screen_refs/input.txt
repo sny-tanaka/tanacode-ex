@@ -11,7 +11,7 @@ app.rs forget_empty_inputs 2
 app.rs insert_into_input 3 共有
 app.rs mark_run_quote 1
 app.rs mcp_connected 4 共有
-app.rs notify_lost 2 共有
+app.rs notify_lost 1 共有
 app.rs open_request 1
 app.rs output_style_command 4
 app.rs queue_list 6

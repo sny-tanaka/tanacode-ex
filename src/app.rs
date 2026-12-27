@@ -1335,15 +1335,29 @@ impl TanacodeApp {
                 crate::cef_host::start(appkit.ns_view.as_ptr(), data_dir.as_deref());
             }
         }
-        let mut app = Self::build(&cc.egui_ctx, settings, is_ja, data_dir.clone());
+        // 動いている .app（…/X.app/Contents/MacOS/X）
+        let bundle = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.ancestors().nth(3).map(Path::to_path_buf));
+        let updater = bundle.map(|bundle| {
+            Arc::new(crate::app_update::Updater::start(
+                bundle,
+                env!("CARGO_PKG_VERSION"),
+                data_dir.clone(),
+                Some(repaint_of(&cc.egui_ctx)),
+            ))
+        });
+        let mut app = Self::build(&cc.egui_ctx, settings, is_ja, data_dir.clone(), |core| {
+            core.updater = updater;
+            core.refresh_models();
+        });
+        let empty = app.snapshot().channels.is_empty();
         app.licenses_page = crate::licenses::page();
-        if !app.core.channels.is_empty() {
+        if !empty {
             app.restore_last_place();
         }
         // 案内を出すときだけ、OS の氏名を名前の欄のはじめの値にする（人が決めるまで保存しない）。
-        if app.core.channels.is_empty()
-            && let Some(name) = user_profile::suggested_name()
-        {
+        if empty && let Some(name) = user_profile::suggested_name() {
             app.profile_step.suggest(name);
         }
         // ページがキーを持っていても、⌘1〜⌘4 はページより先に拾って、メニューと同じ待ち行列に積む。
@@ -1367,24 +1381,10 @@ impl TanacodeApp {
             app.menu_queue.clone(),
         )
         .map(|menu| Box::new(menu) as Box<dyn crate::app_menu::MenuBar>);
-        app.core.refresh_models();
         if let Some(dir) = data_dir.as_deref()
             && crate::app_update::take_failed_upgrade(dir).is_some()
         {
-            let text = app.core.l.t("update_failed_last_time");
-            app.notify_error(text);
-        }
-        // 動いている .app（…/X.app/Contents/MacOS/X）
-        let bundle = std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.ancestors().nth(3).map(Path::to_path_buf));
-        if let Some(bundle) = bundle {
-            app.core.updater = Some(Arc::new(crate::app_update::Updater::start(
-                bundle,
-                env!("CARGO_PKG_VERSION"),
-                data_dir,
-                Some(repaint_of(&cc.egui_ctx)),
-            )));
+            app.notify_error(app.public.l.t("update_failed_last_time"));
         }
         app
     }
@@ -1403,7 +1403,7 @@ impl TanacodeApp {
         is_ja: bool,
         data_dir: Option<PathBuf>,
     ) -> Self {
-        let mut app = Self::build(ctx, settings, is_ja, data_dir);
+        let mut app = Self::build(ctx, settings, is_ja, data_dir, |_| {});
         if app.core.channels.is_empty() && !app.core.settings.connections.is_empty() {
             app.create_channel();
         }
@@ -1411,12 +1411,14 @@ impl TanacodeApp {
     }
 
     /// 保存済みの設定と、`data_dir` に保存したセッションとチャンネルから画面を組み立てます（通信はしません）。
-    /// チャンネルが 1 つも無ければ、作らずに案内を出します（マスターのもとのテンプレは、人が作って選ぶため）。
+    /// チャンネルが 1 つも無ければ、作らずに案内を出します（マスターのもとのエージェント定義は、人が作って選ぶため）。
+    /// `prepare` は、コアを画面に渡す前に行うことです。
     fn build(
         ctx: &egui::Context,
         settings: Settings,
         is_ja: bool,
         data_dir: Option<PathBuf>,
+        prepare: impl FnOnce(&mut Core),
     ) -> Self {
         theme::apply(ctx);
         provider::server_settings_changed(None, &settings.connections);
@@ -1618,7 +1620,7 @@ impl TanacodeApp {
             .unwrap_or_default();
         let claude_path = settings.claude_path.clone();
         let profile_step = user_profile::ProfileStep::new(&settings.user_name);
-        let core = Core::new(Stored {
+        let mut core = Core::new(Stored {
             db,
             data_dir: data_dir.clone(),
             settings,
@@ -1638,6 +1640,11 @@ impl TanacodeApp {
             browsers: browsers.clone(),
             background,
         });
+        core.post_files =
+            crate::shared::Shared::new(crate::post_files::Store::new(repaint_of(ctx)));
+        core.load_translations(is_ja);
+        core.tidy_loaded();
+        prepare(&mut core);
         let public = Arc::new(Public::of(&core));
         let mut app = Self {
             _wake_installed: wake_installed,
@@ -1827,60 +1834,15 @@ impl TanacodeApp {
             browser_ask_reason: String::new(),
         };
         app.notify_lost("attach_lost_on_quit", &lost_attachments);
-        // 名前の無いセッションと、同じチャンネルの中で名前が重なるセッションに名前を振る。
-        let mut names = HashSet::new();
-        for index in 0..app.core.agents.len() {
-            let agent = &app.core.agents[index];
-            let name = (agent.channel.clone(), agent.name.clone());
-            if name.1.is_empty() || !names.insert(name) {
-                let channel = app.core.agents[index].channel.clone();
-                let name = app.core.next_agent_name(&channel);
-                names.insert((channel, name.clone()));
-                app.core.agents[index].name = name;
-            }
-        }
-        // 読み込めなかったセッションと、ほかのチャンネルのセッションはメンバーから外す。
-        // チャンネルマスターが無ければ作り直す。
-        for index in 0..app.core.channels.len() {
-            let id = app.core.channels[index].id.clone();
-            let keys: HashSet<String> = app
-                .core
-                .agents
-                .iter()
-                .filter(|agent| agent.channel == id)
-                .map(|agent| agent.key.clone())
-                .collect();
-            let channel = &mut app.core.channels[index];
-            channel.members.retain(|member| keys.contains(member));
-            if !keys.contains(&channel.master) {
-                let workspace = channel
-                    .workspace
-                    .clone()
-                    .or_else(|| settings_workspace(&app.core.settings));
-                let master = app.core.add_agent(workspace, &id);
-                let key = app.core.agents[master].key.clone();
-                let channel = &mut app.core.channels[index];
-                channel.master = key.clone();
-                channel.members.insert(0, key);
-                app.save_agent(master);
-                app.save_channel(index);
-            }
-        }
-        for index in 0..app.core.channels.len() {
-            app.close_past_plans(index);
-        }
-        app.pin_channel_folders();
-        app.remote_form.url = app.core.settings.remote_url.clone();
-        app.remote_form.port = app.core.settings.remote_port.to_string();
+        // コアが起動の処理で知らせたこと。
+        app.show_effects();
+        let public = app.snapshot();
+        app.remote_form.url = public.settings.remote_url.clone();
+        app.remote_form.port = public.settings.remote_port.to_string();
         app.apply_remote();
-        app.core.post_files =
-            crate::shared::Shared::new(crate::post_files::Store::new(repaint_of(ctx)));
-        app.core.load_translations(is_ja);
-        if !app.core.channels.is_empty() {
-            // 最後に動きのあったチャンネルを開く。
-            let latest = (0..app.core.channels.len())
-                .max_by_key(|&index| (app.core.channels[index].updated_at, index))
-                .unwrap_or_default();
+        // 最後に動きのあったチャンネルを開く。
+        let channels = public.channels.iter().enumerate();
+        if let Some((latest, _)) = channels.max_by_key(|(index, one)| (one.updated_at, *index)) {
             app.select_channel(latest);
         }
         app.read_stopped_works();
@@ -2752,10 +2714,6 @@ impl TanacodeApp {
         self.on_core(|core| core.add_member(channel, template, name))
     }
 
-    fn close_past_plans(&mut self, index: usize) {
-        self.on_core(|core| core.close_past_plans(index));
-    }
-
     fn start_mcp_connect(&mut self, index: usize) -> bool {
         self.on_core(|core| core.start_mcp_connect(index))
     }
@@ -3234,10 +3192,6 @@ impl TanacodeApp {
     /// 前の版で作業フォルダが空のまま残ったチャンネルに、そのときのチャンネルマスターの作業フォルダを書き留めます
     /// （起動したとき 1 回）。それまでマスターのフォルダで代えていたのと同じフォルダになり、メンバーが自分の worktree で
     /// 働いているかの判定（`own_worktree`）も、このフォルダを本体として見るようになります。
-    fn pin_channel_folders(&mut self) {
-        self.on_core(|core| core.pin_channel_folders());
-    }
-
     /// 作業フォルダが空のチャンネルを見たとき、チャンネルの設定（鉛筆）で決めるよう、チャンネルごとに一度だけ知らせます
     /// （マスターのフォルダでは代えないので、決めるまで作業台は空になる）。
     fn nudge_channel_folder(&mut self, index: usize) {
@@ -23955,6 +23909,10 @@ impl TanacodeApp {
 
     fn worktree_cleanup_done(&mut self, key: &str, outcome: crate::core::CleanupOutcome) {
         self.on_core(|core| core.worktree_cleanup_done(key, outcome));
+    }
+
+    fn close_past_plans(&mut self, index: usize) {
+        self.on_core(|core| core.close_past_plans(index));
     }
 
     /// 元に戻し、次のフレームで届く結果まで反映します。
@@ -54961,7 +54919,7 @@ mod tests {
     fn チャンネルが無ければ_接続とフォルダがあっても勝手に作らず_案内を出す() {
         let dir = workspace();
         let settings = ollama_app(dir.path()).core.settings.clone();
-        let app = TanacodeApp::build(&egui::Context::default(), settings, false, None);
+        let app = TanacodeApp::build(&egui::Context::default(), settings, false, None, |_| {});
         assert!(app.core.channels.is_empty() && app.core.agents.is_empty());
         let mut harness = harness(app);
         harness.run_steps(3);
@@ -60586,6 +60544,7 @@ mod tests {
             Settings::default(),
             false,
             Some(data.path().to_path_buf()),
+            |_| {},
         );
         assert!(app.core.channels.is_empty());
         assert_eq!(app.last_place(), None);
@@ -60608,6 +60567,7 @@ mod tests {
             Settings::default(),
             false,
             Some(data.path().to_path_buf()),
+            |_| {},
         );
         assert_eq!(place(&app), id);
     }
@@ -60623,6 +60583,7 @@ mod tests {
                 Settings::default(),
                 false,
                 Some(data.path().to_path_buf()),
+                |_| {},
             );
             let draft = ChannelDraft {
                 name: "first".to_owned(),

@@ -22,6 +22,7 @@ mod events;
 mod exports;
 pub(crate) mod flow;
 mod imports;
+mod loaded;
 mod mcp_wakes;
 mod members;
 mod notices;

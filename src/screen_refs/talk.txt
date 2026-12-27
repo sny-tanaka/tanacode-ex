@@ -8,7 +8,6 @@ app.rs agent_view_mut 1 共有
 app.rs answer_card 1 共有
 app.rs browser_ask_bar 3 共有
 app.rs chat 10
-app.rs close_past_plans 1 共有
 app.rs context_tab 3 共有
 app.rs context_usage 1
 app.rs conversation_mentions 2

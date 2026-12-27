@@ -3,12 +3,18 @@
 use crate::{
     core::{
         Agent, CardPost, ChatItem, Core, PendingPermission, PendingQuestion, QueueHead, Rows,
-        ThreadNote, WorkflowView,
+        ThreadNote, ToolRow, WorkflowView,
     },
     elicitation::Asked,
+    memo::MemoStore,
+    permission::{Remembered, SharedPermissions},
     store::EntryMarks,
+    update_wait::AfterWait,
 };
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 public_part! {
     TalkPublic {
@@ -22,6 +28,23 @@ public_part! {
                 })
             }
         },
+        /// 画面に出している会話の、コンテキストの量。
+        contexts: Arc<Vec<ContextUse>> = with {
+            make: |core: &Core| Arc::new(shown(core).map(|(at, _)| ContextUse::of(core, at)).collect()),
+            same: |old: &Arc<Vec<ContextUse>>, core: &Core| {
+                old.len() == core.shown_talks.len()
+                    && old.iter().zip(shown(core)).all(|(old, (at, _))| old.shows(core, at))
+            }
+        },
+        /// アップデートの区切りか、閉じるのを待っているなら、その後にすること。
+        hold: Option<AfterWait> = with {
+            make: hold,
+            same: |old: &Option<AfterWait>, core: &Core| *old == hold(core)
+        },
+        /// エージェントとチャンネルのメモ。
+        memo: MemoStore = copied(memo),
+        /// 止めるを押して、終わるのを待っているバックグラウンドのコマンド（ID）。
+        task_stopping: HashSet<String> = copied(task_stopping),
         /// 作業中か、順番待ちの依頼があるエージェントの様子（ほかのエージェントは入らない）。
         queues: Arc<Vec<AgentQueue>> = with {
             make: |core: &Core| Arc::new(queues(core).collect()),
@@ -41,6 +64,8 @@ agent_part! {
             news: u64,
             latest: u64,
             compacting: bool,
+            /// キャッシュから読んだ量。
+            cache_usage: Option<crate::provider::CacheUsage>,
             compact_failed: bool,
             reset_offer: bool,
             /// MCP の質問のカードを出したスレッド。
@@ -49,6 +74,10 @@ agent_part! {
             browser_post: Option<(u64, CardPost)>,
         }
         made {
+            /// モデルに渡した会話がある（圧縮できる）。
+            has_history: bool = |agent| !agent.history.is_empty(),
+            /// 「今後は聞かない」とした物。
+            permissions: PermissionsHandle = |agent| PermissionsHandle(agent.permissions.clone()),
             /// 答えを待っている、MCP サーバーの質問のカード。
             elicitation: Option<ElicitationCard> = ElicitationCard::of,
             /// 答えを待っている、実行の許可のカード。
@@ -120,6 +149,70 @@ impl PartialEq for ElicitationCard {
     }
 }
 
+/// エージェントの許可の記録。比べるのは、同じ物を指すかだけです。
+#[derive(Clone)]
+pub(crate) struct PermissionsHandle(SharedPermissions);
+
+impl PermissionsHandle {
+    /// 「今後は聞かない」とした物。描く間にロックを持たないよう、複製して返します。
+    pub(crate) fn remembered(&self) -> Vec<Remembered> {
+        let permissions = self.0.lock();
+        permissions
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remembered()
+    }
+}
+
+impl PartialEq for PermissionsHandle {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::fmt::Debug for PermissionsHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PermissionsHandle")
+    }
+}
+
+/// エージェントのコンテキストの量（見積もり）と、中身の一覧。
+#[derive(Clone, PartialEq)]
+pub(crate) struct ContextUse {
+    /// エージェントの ID。
+    agent: String,
+    /// 会話の履歴を入れ替えた回数。
+    history: u64,
+    /// 接続が数えた量。
+    measured: Option<usize>,
+    pub tokens: usize,
+    pub window: usize,
+    pub items: Arc<Vec<crate::context_view::Item>>,
+}
+
+impl ContextUse {
+    fn of(core: &Core, at: usize) -> Self {
+        let agent = &core.agents[at];
+        let (tokens, window) = core.context_usage_of(at);
+        Self {
+            agent: agent.key.clone(),
+            history: agent.history.rev(),
+            measured: agent.context_tokens,
+            tokens,
+            window,
+            items: Arc::new(crate::context_view::items(&agent.history)),
+        }
+    }
+
+    /// 履歴の中身は、毎回は見積もり直さない。
+    fn shows(&self, core: &Core, at: usize) -> bool {
+        let agent = &core.agents[at];
+        self.agent == agent.key
+            && self.history == agent.history.rev()
+            && self.measured == agent.context_tokens
+            && self.window == core.compact_config(at).window
+    }
+}
+
 /// 会話 1 つ。中身はすべて `Arc` なので、変わった物だけを作り直して差し替えます。
 #[derive(Clone)]
 pub(crate) struct Conversation {
@@ -160,6 +253,15 @@ impl Conversation {
         }
     }
 
+    /// ツールの呼び出し（ID）の行。
+    pub(crate) fn tool_row(&self, id: &str) -> Option<&ToolRow> {
+        let groups = self.rows.iter().filter_map(|item| match &**item {
+            ChatItem::Tools(rows) => Some(rows),
+            _ => None,
+        });
+        groups.flatten().find(|row| row.id == id)
+    }
+
     /// `agent` の今の会話と同じか。印、時刻、進み具合は、行の番号が変わらなくても変わる。
     fn shows(&self, agent: &Agent) -> bool {
         self.rev == agent.items.rev()
@@ -178,6 +280,10 @@ impl PartialEq for Conversation {
             && Arc::ptr_eq(&self.marks, &other.marks)
             && Arc::ptr_eq(&self.workflows, &other.workflows)
     }
+}
+
+fn hold(core: &Core) -> Option<AfterWait> {
+    core.update_holds().then(|| core.hold_after())
 }
 
 /// 画面に出している会話のエージェントと、その位置。
@@ -233,6 +339,11 @@ impl super::Public {
     pub(crate) fn conversation(&self, agent: &str) -> Option<&Conversation> {
         let mut shown = self.talk.conversations.iter();
         shown.find(|conversation| conversation.agent == agent)
+    }
+
+    /// 画面に出している会話（エージェントの ID）の、コンテキストの量。
+    pub(crate) fn context(&self, agent: &str) -> Option<&ContextUse> {
+        self.talk.contexts.iter().find(|held| held.agent == agent)
     }
 
     /// エージェント（ID）の、いまの作業と順番待ちの様子。作業中でなく、順番待ちも無ければ `None`。

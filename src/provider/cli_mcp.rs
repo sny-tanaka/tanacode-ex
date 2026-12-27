@@ -439,6 +439,25 @@ impl Running {
     }
 }
 
+/// フックの答えの添え書き（`additionalContext`）の長さの上限（UTF-16 の長さ）。超えると、CLI は全文をファイルに置き、モデルには
+/// 頭の 2 KB だけを渡す（Claude Code 2.1.358 を偽の API につないで確かめた）。
+pub(super) const MAX_NOTE: usize = 10_000;
+
+/// 動かし終えた知らせのフックの答えを CLI が受け取ったなら、その添え書き。止めて受け取らなかったときは
+/// `outcome` が `cancelled` になる。
+pub(super) fn accepted_note(event: &Value) -> Option<String> {
+    let after_tool = matches!(
+        event["hook_event"].as_str(),
+        Some("PostToolUse" | "PostToolUseFailure")
+    );
+    if event["subtype"] != "hook_response" || !after_tool || event["outcome"] != "success" {
+        return None;
+    }
+    let answer: Value = serde_json::from_str(event["output"].as_str()?).ok()?;
+    let note = answer["hookSpecificOutput"]["additionalContext"].as_str()?;
+    Some(note.to_owned())
+}
+
 /// 控えておく答えの数。超えたら、結果の出た物を古い順に消す。動いている呼び出しの分を消すと、フックが来ないまま動いたと
 /// 見間違える。
 const MAX_KEPT: usize = 1000;

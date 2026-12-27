@@ -2135,7 +2135,13 @@ impl Job<'_> {
                 continue;
             }
             let before = history.len();
+            if let Some(note) = cli_mcp::accepted_note(&event) {
+                self.handover.news_entered(&note);
+            }
             if stream.opens_output(&event) {
+                if !hook_events {
+                    self.handover.assume_shown();
+                }
                 // 先に読んでいるスマホのターンの答えなら、この依頼はまだ渡っていない（読んだツールの結果だけが渡った）。
                 if ahead {
                     self.handover.spoke();
@@ -2146,6 +2152,8 @@ impl Job<'_> {
             stream.apply(&event, history, tx);
             self.handover
                 .recorded(history.get(before..).unwrap_or_default());
+            // 止めたときに捨てる結果は、断りの文に替えて出す（Claude Code 2.1.358 を偽の API につないで確かめた）。
+            self.handover.shown_is_kept();
             // CLI が依頼を読んで、そのターンを始めた（`init` は依頼を読んだあとに、ターンごとに出る）。標準入力に書き終えた
             // だけでは、CLI が読む前に止まったかもしれないので、これを待つ。
             if !ahead

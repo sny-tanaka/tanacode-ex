@@ -277,6 +277,8 @@ pub(crate) struct BuiltinRun {
     pub also: Vec<ToolCall>,
     /// CLI がこの会話のために、長い結果を書き出す自分の置き場。ここを読むのは確かめない。
     pub own_outputs: Option<PathBuf>,
+    /// CLI がモデルにそのまま渡す添え書きの長さの上限（UTF-16 の長さ。無ければ `None`）。
+    pub note_limit: Option<usize>,
     /// 表で決まらない物をだれが判定するか。
     pub judging: Judging,
     /// 動かしてよいか（断るなら、モデルに伝えるわけ）。
@@ -1098,6 +1100,8 @@ pub(crate) async fn run_session(
             (UiEvent::Paused, session)
         }
     };
+    env.handover
+        .settle_news(end == End::Settled, session.is_some(), &history);
     let _ = env.tx.send(UiEvent::History(history));
     let _ = env.tx.send(UiEvent::ProviderSession(session));
     let _ = env.tx.send(event);
@@ -2301,7 +2305,7 @@ async fn run_agent(
             let mut result = run_tool(env, &label, &call, is_root, (connection, model)).await;
             // 作業中に届いた裏のコマンドの知らせは、このツールの区切りで結果に添える（CLI の接続と同じ。
             // `return_result`）。
-            if is_root && let Some(notice) = add_background_news(env, &mut result) {
+            if is_root && let Some(notice) = add_background_news(env, &mut result, None) {
                 // 会話に入れるまで待つ所が無いので、途中で止まらない。
                 notice.delivered();
             }
@@ -2457,6 +2461,7 @@ async fn serve_builtin(
 ) {
     // 判定し直しの答えは CLI にだけ返る。モデルへの知らせは添えない。
     let returned = run.judging.is_returned();
+    let note_limit = run.note_limit;
     let result = run_builtin(env, label, call, run, is_root, gate).await;
     // 断ったとき（決まりでも、人でも、止まったときでも）は、受け手が添え書きを読まないので、知らせも添えない。
     let cut = if !is_root || returned {
@@ -2464,7 +2469,7 @@ async fn serve_builtin(
     } else if result.is_error {
         Cut::Steer
     } else {
-        Cut::News
+        Cut::News(note_limit)
     };
     return_result(env, target, to, result, cut).await;
 }
@@ -2483,8 +2488,9 @@ enum Cut {
     None,
     /// 順番待ちの依頼。
     Steer,
-    /// 順番待ちの依頼と、作業中に届いた裏のコマンドの知らせ。
-    News,
+    /// 順番待ちの依頼と、作業中に届いた裏のコマンドの知らせ。結果と合わせて上限（UTF-16 の長さ）を超えるなら、知らせは
+    /// 添えずに残す。
+    News(Option<usize>),
 }
 
 /// 自分でループを回す Provider に、ツールの結果を返します。作業の切れ目（`cut`）なら、順番待ちの依頼を渡し、作業中に
@@ -2502,14 +2508,20 @@ async fn return_result(
         pass_steer(env, steers, target, attached).await;
     }
     // 待つ間に止まっても失わないよう、知らせは返す直前に受け取る。
-    let notice = (cut == Cut::News)
-        .then(|| add_background_news(env, &mut result))
-        .flatten();
-    // 受け手がいなければ（CLI が先に終わった）、知らせは戻る。
-    if reply.send(result).is_ok()
-        && let Some(notice) = notice
-    {
-        notice.delivered();
+    let notice = match cut {
+        Cut::News(limit) => add_background_news(env, &mut result, limit),
+        Cut::None | Cut::Steer => None,
+    };
+    let text = notice.as_ref().map(crate::background::Notice::text);
+    // CLI に渡しただけでは、モデルが読む前に止まるかもしれない。読んだと分かるまで控えておく。
+    let untracked = notice.and_then(|notice| env.handover.hold_news(notice));
+    if reply.send(result).is_ok() {
+        if let Some(notice) = untracked {
+            notice.delivered();
+        }
+    } else if let Some(text) = text {
+        // 受け手がいない（CLI が先に終わった）。
+        env.handover.news_unsent(&text);
     }
 }
 
@@ -4918,7 +4930,7 @@ async fn run_provider_loop(
         let (gate, steers, attached) = (&gate, &steers, &attached);
         let used = (connection, model);
         let to = (steers, attached, reply);
-        let cut = if is_root { Cut::News } else { Cut::None };
+        let cut = if is_root { Cut::News(None) } else { Cut::None };
         match by_cli {
             Some(CliTool::Builtin(run)) => builtin.push(async move {
                 serve_builtin(env, label, &call, run, is_root, gate, used, to).await;
@@ -4950,7 +4962,10 @@ async fn run_provider_loop(
         apply_context_report(env, connection, model, &report);
     }
     match result? {
-        provider::LoopEnd::Answered(answer) => Ok(answer),
+        provider::LoopEnd::Answered(answer) => {
+            env.handover.settle_news(true, true, &[]);
+            Ok(answer)
+        }
         // 止めた結果は答えではない。続き（自動の圧縮など）へ進まないよう、型の付いたエラーで依頼を終える。
         provider::LoopEnd::Interrupted => Err(anyhow::Error::new(Interrupted)),
     }
@@ -5756,14 +5771,20 @@ fn background_notice(env: &AgentEnv) -> Option<crate::background::Notice> {
 }
 
 /// 裏のコマンドの知らせを、ツールの結果の後ろに添えます（ターンの区切り）。API の接続の繰り返し（`run_agent`）と CLI の
-/// 接続の繰り返し（`return_result`）の両方がここを呼びます。結果を渡せたら、呼ぶ側が `Notice::delivered` を呼びます。
+/// 接続の繰り返し（`return_result`）の両方がここを呼びます。届いたと決めるのは呼ぶ側です。`limit` を超えるなら添えません
+/// （知らせは残り、次の区切りか次の依頼で届きます）。
 fn add_background_news(
     env: &AgentEnv,
     result: &mut ToolResult,
+    limit: Option<usize>,
 ) -> Option<crate::background::Notice> {
     let notice = background_notice(env)?;
-    result.content.push_str("\n\n");
-    result.content.push_str(&notice.text());
+    let added = format!("\n\n{}", notice.text());
+    let length = || result.content.encode_utf16().count() + added.encode_utf16().count();
+    if limit.is_some_and(|limit| length() > limit) {
+        return None;
+    }
+    result.content.push_str(&added);
     Some(notice)
 }
 
@@ -7773,6 +7794,10 @@ fn get_workflow(store: &crate::workflow::WorkflowStore, key: &str, args: &Value)
 #[cfg(all(test, unix))]
 #[path = "steer_cli_tests.rs"]
 mod steer_cli_tests;
+
+#[cfg(all(test, unix))]
+#[path = "news_cli_tests.rs"]
+mod news_cli_tests;
 
 #[cfg(test)]
 mod tests {
@@ -16751,7 +16776,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         env.boundary = Boundary::watching(Some(token));
         handle.cancel();
         let mut result = ToolResult::ok("結果");
-        assert!(add_background_news(&env, &mut result).is_none());
+        assert!(add_background_news(&env, &mut result, None).is_none());
         assert_eq!(result.content, "結果");
         // だれも受けていないポートなので、依頼は会話に残った後で失敗する。
         let connection = Connection {
@@ -16843,7 +16868,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             let (reply, answer) = tokio::sync::oneshot::channel();
             let to = (&steers, &attached, reply);
             let result = ToolResult::ok("結果");
-            let returning = return_result(&env, (&connection, "m"), to, result, Cut::News);
+            let returning = return_result(&env, (&connection, "m"), to, result, Cut::News(None));
             if received {
                 // 画面が途中の依頼を答える前に、作業ごと捨てる。
                 tokio::pin!(returning);
@@ -16931,6 +16956,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             let run = BuiltinRun {
                 also: Vec::new(),
                 own_outputs: None,
+                note_limit: None,
                 judging: Judging::Ours,
                 decided,
                 finished: wait,
@@ -16949,9 +16975,40 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         }
     }
 
+    /// CLI がモデルにそのまま渡す長さを超えるなら、知らせは添えずに残す。モデルが読む前に戻した知らせも、始めた作業を覚えている。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn 長すぎて届かない知らせは添えず_戻した知らせは始めた作業の続きになる() {
+        let connection = api_connection(ProviderKind::Claude);
+        let dir = tempfile::tempdir().unwrap();
+        for (length, added) in [(100, true), (10_000, false)] {
+            let (mut env, _rx, background, scheduled) = background_env(dir.path());
+            env.handover = Handover::new(env.tx.clone(), Carried::default(), None);
+            env.work_words.work.id = "w".to_owned();
+            let args = json!({ "command": "echo ok" });
+            run_in_background(&env, "a", &background, "me", &args).await;
+            background.wait_done(&background.jobs("me")[0].id).await;
+            let (steers, _steered) = tokio::sync::mpsc::channel(1);
+            let attached = Default::default();
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            let to = (&steers, &attached, reply);
+            let result = ToolResult::ok("診".repeat(length));
+            let cut = Cut::News(Some(10_000));
+            return_result(&env, (&connection, "m"), to, result, cut).await;
+            let content = answer.await.unwrap().content;
+            assert_eq!(content.contains("<tanacode-background>"), added);
+            assert_eq!(scheduled.list(Some("me")).len(), usize::from(!added));
+            // CLI が受け取ったとも、モデルが読んだとも分からないまま、作業が終わる。
+            env.handover.settle_news(true, true, &[]);
+            assert_eq!(scheduled.list(Some("me")).len(), 1);
+            let news = background.take("me");
+            assert_eq!(background.work_of(&news).as_deref(), Some("w"));
+        }
+    }
+
     /// 作業中に終わる裏のコマンドの材料。動いている作業を 1 つ足し（知らせを入れる予約の表もつなぐ）、最初の確認が
     /// 出たら（ツールを動かしている途中）その作業を終わらせて（本物の終わりの道で知らせを入れ）許す答えの手を返す。
-    fn background_finishing_mid_turn(
+    pub(super) fn background_finishing_mid_turn(
         env: &mut AgentEnv,
     ) -> (
         crate::background::Background,

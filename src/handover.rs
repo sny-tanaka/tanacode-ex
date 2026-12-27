@@ -11,9 +11,12 @@
 //!   分だけを依頼の前に添える（会話の写しから始め直すと、長い会話を毎回送り直すことになるため）。
 //! - いつまでも持ち越すのは、人が止めた・つながらない・未ログイン（401）・混雑と利用枠（429・529）のときだけ。ほかの失敗まで
 //!   持ち越すと、中身のせいで断られた物で次の依頼も断られ続ける。わけはアダプターが型（[`Cause`]）で返し、ここでは誤りの文の字を見ない。
+//! - ツールの結果に添えた、終わったコマンドの知らせも、モデルが次に発言するまでは「渡す途中」として持つ。その前に終わり、
+//!   どちらの会話にも残っていなければ、届いていないことに戻す。残ったか分からないときも戻す（失うより二重に届くほうを選ぶ）。
 //! - 文が会話のどこにあるかは、字ではなく `Message` の位置（[`Undelivered::at`]）で持つ。
 
 use crate::attachment::Image;
+use crate::background::Notice;
 use crate::channel::PART_KEY;
 use crate::part::Part;
 use crate::runtime::{Message, UiEvent, UiSender};
@@ -570,12 +573,32 @@ struct State {
     held: Vec<ShownPost>,
     /// 結果が会話に入り、モデルの次の答えを待っている投稿。
     recorded: Vec<ShownPost>,
+    /// ツールの結果に添え、モデルが読んだとまだ分からない知らせ。
+    news: Vec<HeldNews>,
     /// 作業の切れ目で会話に足し、まだモデルに届いていない依頼（会話の中の位置と中身。1 件だけ）。
     steered: Option<(usize, Undelivered)>,
     /// 作業の途中で、会話を自分で持つ接続（CLI）に渡し、届いたとまだ分からない依頼（1 件だけ）。
     passed: Option<Passed>,
     /// 渡した途中の依頼のうち、届いた物に添えてあった画像。
     arrived_images: Vec<Image>,
+}
+
+/// ツールの結果に添えて渡す途中の、終わったコマンドの知らせ。捨てると、届いていないことに戻る（[`Notice`]）。
+struct HeldNews {
+    notice: Notice,
+    text: String,
+    place: Place,
+}
+
+/// 渡す途中の知らせが、CLI の会話に入ったか。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// まだ分からない。
+    Unknown,
+    /// 結果が CLI の出力に出た。モデルが次に発言すれば、読んだと分かる。
+    Shown,
+    /// CLI の会話に入った。CLI がターンを自分で終えれば、止めても残る。
+    Kept,
 }
 
 /// CLI に渡した途中の依頼。
@@ -632,6 +655,12 @@ impl State {
             }
         }
         self.tell(read);
+        for held in self
+            .news
+            .extract_if(.., |held| held.place != Place::Unknown)
+        {
+            held.notice.delivered();
+        }
     }
 }
 
@@ -654,6 +683,7 @@ impl Handover {
             delivered: false,
             held: Vec::new(),
             recorded: Vec::new(),
+            news: Vec::new(),
             steered: None,
             passed: None,
             arrived_images: Vec::new(),
@@ -843,6 +873,51 @@ impl Handover {
     pub(crate) fn hold(&self, posts: Option<Box<ShownPosts>>) {
         if let (Some(mut state), Some(posts)) = (self.state(), posts) {
             state.held.extend(posts.0);
+        }
+    }
+
+    /// ツールの結果に添える知らせを、渡す途中の物として控える（結果を接続に返す前に呼ぶ）。何も控えない依頼なら、そのまま返す。
+    pub(crate) fn hold_news(&self, notice: Notice) -> Option<Notice> {
+        let Some(mut state) = self.state() else {
+            return Some(notice);
+        };
+        state.news.push(HeldNews {
+            text: notice.text(),
+            notice,
+            place: Place::Unknown,
+        });
+        None
+    }
+
+    /// 知らせ `text` を添えた結果を、接続に返せなかった。
+    pub(crate) fn news_unsent(&self, text: &str) {
+        let unsent = self.state().and_then(|mut state| {
+            let at = state.news.iter().position(|held| held.text == text)?;
+            Some(state.news.remove(at))
+        });
+        drop(unsent);
+    }
+
+    /// CLI が動き終えた。モデルが読む前に終わった知らせのうち、次の依頼で読む会話に残っていない物を、届いていないことに
+    /// 戻す。`clean` は CLI がターンを自分で終えたか、`continues` は次の依頼でも CLI の会話を続けるか（続けなければ、
+    /// `history` の写しから始める）。
+    pub(crate) fn settle_news(&self, clean: bool, continues: bool, history: &[Message]) {
+        let held = self
+            .state()
+            .map(|mut state| std::mem::take(&mut state.news))
+            .unwrap_or_default();
+        for item in held {
+            let left = if continues {
+                clean && item.place == Place::Kept
+            } else {
+                history.iter().any(|message| {
+                    matches!(message, Message::Tool { content, .. }
+                        if content.contains(&item.text) && crate::provider::copied_whole(content))
+                })
+            };
+            if left {
+                item.notice.delivered();
+            }
         }
     }
 
@@ -1078,6 +1153,12 @@ impl Handover {
         let Some(mut state) = self.state() else {
             return;
         };
+        for held in &mut state.news {
+            let shown = |message: &Message| matches!(message, Message::Tool { content, .. } if content.contains(&held.text));
+            if held.place == Place::Unknown && added.iter().any(shown) {
+                held.place = Place::Shown;
+            }
+        }
         if state.held.is_empty() {
             return;
         }
@@ -1091,6 +1172,39 @@ impl Handover {
             });
         state.held = held;
         state.recorded.extend::<Vec<ShownPost>>(recorded);
+    }
+
+    /// CLI の会話に `text` が入った。中に知らせがあれば、CLI がターンを自分で終える限り、止めても残る。
+    pub(crate) fn news_entered(&self, text: &str) {
+        if let Some(mut state) = self.state() {
+            for held in &mut state.news {
+                if text.contains(&held.text) {
+                    held.place = Place::Kept;
+                }
+            }
+        }
+    }
+
+    /// 出力に出た結果は CLI の会話に残る（そう確かめた CLI だけが呼ぶ）。
+    pub(crate) fn shown_is_kept(&self) {
+        if let Some(mut state) = self.state() {
+            for held in &mut state.news {
+                if held.place == Place::Shown {
+                    held.place = Place::Kept;
+                }
+            }
+        }
+    }
+
+    /// 添え書きを受け取ったかを出力に出さない CLI で、モデルが次に発言する。渡した知らせは読んだとみなす。
+    pub(crate) fn assume_shown(&self) {
+        if let Some(mut state) = self.state() {
+            for held in &mut state.news {
+                if held.place == Place::Unknown {
+                    held.place = Place::Shown;
+                }
+            }
+        }
     }
 
     /// モデルが次の答えを出し始めた（ここまでに会話に入ったツールの結果は渡った）。

@@ -72,8 +72,8 @@ pub(crate) use channels::{ChannelDraft, check_channel_draft, next_channel_name};
 pub(crate) use clock::{Clock, SYNC_TICK};
 pub(crate) use commands::{
     ChannelsCommand, ChannelsEffect, Command, ConnectionDraft, InputCommand, InputEffect,
-    ListsCommand, ListsEffect, NewMember, SaveRefusal, Secret, SettingChange, SettingsCommand,
-    SettingsEffect, TalkEffect,
+    InputPlace, ListsCommand, ListsEffect, NewMember, Returned, ReturnedFiles, ReturnedInput,
+    SaveRefusal, Secret, SettingChange, SettingsCommand, SettingsEffect, TalkEffect,
 };
 #[cfg(test)]
 pub(crate) use config::RestartReply;

@@ -244,6 +244,7 @@
   "drafts_speak": "下書き {n} 件",
   "drafts_images": "添付 {n} 件",
   "drafts_pastes": "貼り付け {n} 件",
+  "draft_images_failed": "下書きの画像を保存できませんでした。画像は入力欄に残っていますが、アプリを終了すると失われます",
   "drafts_discard": "下書きを破棄",
   "drafts_empty": "下書きはありません",
   "drafts_empty_body": "送信していない文章は自動で下書きに残ります。",

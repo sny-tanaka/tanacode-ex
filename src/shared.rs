@@ -11,17 +11,32 @@
 use std::{
     cell::Cell,
     ops::{Deref, DerefMut},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 thread_local! {
-    /// このスレッドが持っているロックの場所（持っていなければ 0）。
+    /// このスレッドの番号（アプリの中で重ならず、0 にならない）。
+    static THREAD: u64 = {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    };
+    /// このスレッドが持っているロックの数。
     static HELD: Cell<usize> = const { Cell::new(0) };
 }
 
 /// 複製しても同じ中身を指すハンドル。
 #[derive(Default)]
-pub(crate) struct Shared<T>(Arc<Mutex<T>>);
+pub(crate) struct Shared<T>(Arc<Slot<T>>);
+
+#[derive(Default)]
+struct Slot<T> {
+    value: Mutex<T>,
+    /// ロックを持っているスレッドの番号（だれも持っていなければ 0）。自分の番号になるのは、自分が持っている間だけ。
+    owner: AtomicU64,
+}
 
 impl<T> Clone for Shared<T> {
     fn clone(&self) -> Self {
@@ -31,31 +46,41 @@ impl<T> Clone for Shared<T> {
 
 impl<T> Shared<T> {
     pub(crate) fn new(value: T) -> Self {
-        Self(Arc::new(Mutex::new(value)))
+        Self(Arc::new(Slot {
+            value: Mutex::new(value),
+            owner: AtomicU64::new(0),
+        }))
     }
 
     /// 中身を使います。返した物を持っている間は描かず、使い終わったらすぐに手放します。
     pub(crate) fn lock(&self) -> Locked<'_, T> {
-        let place = Arc::as_ptr(&self.0) as usize;
-        let held = HELD.get();
-        assert!(held != place, "同じロックを持ったまま、もう一度取りました");
-        debug_assert!(held == 0, "別のロックを持ったまま取りました");
-        let guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        HELD.set(place);
-        Locked { guard, held }
+        let me = THREAD.with(|thread| *thread);
+        assert!(
+            self.0.owner.load(Ordering::Relaxed) != me,
+            "同じロックを持ったまま、もう一度取りました"
+        );
+        debug_assert!(HELD.get() == 0, "別のロックを持ったまま取りました");
+        let guard = self.0.value.lock().unwrap_or_else(PoisonError::into_inner);
+        self.0.owner.store(me, Ordering::Relaxed);
+        HELD.set(HELD.get() + 1);
+        Locked {
+            guard,
+            owner: &self.0.owner,
+        }
     }
 }
 
 /// 使っている間の中身。
 pub(crate) struct Locked<'a, T> {
     guard: MutexGuard<'a, T>,
-    /// 取る前に持っていたロック（手放すときに戻す）。
-    held: usize,
+    owner: &'a AtomicU64,
 }
 
 impl<T> Drop for Locked<'_, T> {
     fn drop(&mut self) {
-        HELD.set(self.held);
+        // `guard` を手放す（この後）より先に、持っていないことにする。
+        self.owner.store(0, Ordering::Relaxed);
+        HELD.set(HELD.get() - 1);
     }
 }
 
@@ -142,6 +167,19 @@ mod tests {
     }
 
     #[test]
+    fn 別のスレッドが持っている間は_待ってから取る() {
+        let shared = Shared::new(1);
+        let held = shared.lock();
+        let waiting = std::thread::spawn({
+            let shared = shared.clone();
+            move || *shared.lock()
+        });
+        drop(held);
+        assert_eq!(waiting.join().unwrap(), 1);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
     #[should_panic(expected = "別のロックを持ったまま")]
     fn 二つのロックを同時に取ると失敗する() {
         let (first, second) = (Shared::new(1), Shared::new(2));

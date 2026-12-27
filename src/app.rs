@@ -2612,9 +2612,8 @@ impl TanacodeApp {
 
     /// コアの処理が画面に頼んだことを、頼まれた順に行います。
     fn show_effects(&mut self) {
-        // 必ず公開した後に行う（`publish_effects`）。
-        #[cfg(all(test, debug_assertions))]
-        self.check_public();
+        // `Effect` で移る先を公開した状態から探せるよう、必ず先に公開する。
+        self.update_public();
         for effect in self.core.take_effects() {
             match effect {
                 Effect::Failure(Failure { key, detail }) => self.notify_failure(key, detail),
@@ -2861,16 +2860,10 @@ impl TanacodeApp {
         self.core.update_public(&mut self.public);
     }
 
-    /// コアの今の状態を公開してから、コアが画面に頼んだことを行います（`Effect` で移る先を、公開した状態から探せるように）。
-    fn publish_effects(&mut self) {
-        self.update_public();
-        self.show_effects();
-    }
-
     /// コアの処理を行い、画面に頼んだことを続けて行います。
     fn on_core<R>(&mut self, work: impl FnOnce(&mut Core) -> R) -> R {
         let result = work(&mut self.core);
-        self.publish_effects();
+        self.show_effects();
         if let Some(wait) = self.core.take_wait() {
             self.ctx.request_repaint_after(wait);
         }
@@ -2902,7 +2895,7 @@ impl TanacodeApp {
 
     /// コアの処理が画面に頼んだことを行い、失敗は返事に入れる 1 行の文にします。
     fn settle(&mut self, result: Result<(), Failure>) -> Result<(), String> {
-        self.publish_effects();
+        self.show_effects();
         result.map_err(|failure| failure_line(&self.public.l.t(failure.key), &failure.detail))
     }
 
@@ -12051,7 +12044,7 @@ impl TanacodeApp {
         self.post_search_body(ui, &mut search);
         self.post_search = search;
         // 検索できなかったことを知らせる。
-        self.publish_effects();
+        self.show_effects();
     }
 
     fn post_search_body(&mut self, ui: &mut Ui, search: &mut crate::post_search::PostSearch) {
@@ -24120,7 +24113,7 @@ impl TanacodeApp {
     fn mark_posts_read(&mut self, index: usize, read: &runtime::PostsRead) {
         let key = self.core.agents[index].key.clone();
         self.core.mark_posts_read(&key, read);
-        self.publish_effects();
+        self.show_effects();
     }
 
     fn deliver_unless(

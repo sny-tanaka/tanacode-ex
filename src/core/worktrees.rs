@@ -75,7 +75,9 @@ pub(crate) enum KeptReason {
     InUse,
     /// 閉じたチャンネルのターミナルのタブが使っている（画面に出ないので、閉じるのを待てない）。
     Terminal,
-    /// 削除できなかった（ロック・サブモジュール・失敗）。知らせる文を持つ。
+    /// ロックかサブモジュールがあって削除できなかった。知らせる文を持つ。
+    Refused(String),
+    /// git の操作に失敗して削除できなかった。エラーの詳細を持つ。
     Failed(String),
 }
 
@@ -535,9 +537,20 @@ impl Core {
             .into_iter()
             .filter(|kept| self.still_archived(&kept.key))
             .collect();
+        // 失敗は詳細が 1 件ずつ違うので、名前と詳細を並べた 1 件のエラーにする。
+        let failures: Vec<String> = ready
+            .iter()
+            .filter_map(|kept| match &kept.reason {
+                KeptReason::Failed(detail) => Some(format!("@{}: {detail}", kept.name)),
+                _ => None,
+            })
+            .collect();
+        if !failures.is_empty() {
+            self.fail("worktree_cleanup_failed", failures.join("\n"));
+        }
         let mut reasons: Vec<&KeptReason> = Vec::new();
         for kept in &ready {
-            if !reasons.contains(&&kept.reason) {
+            if !matches!(kept.reason, KeptReason::Failed(_)) && !reasons.contains(&&kept.reason) {
                 reasons.push(&kept.reason);
             }
         }
@@ -560,10 +573,11 @@ impl Core {
                             .replace("{names}", &names),
                     );
                 }
-                KeptReason::Failed(text) => {
+                KeptReason::Refused(text) => {
                     let line = self.l.t("worktree_kept_failed").replace("{names}", &names);
                     self.warn(line.replace("{reason}", text));
                 }
+                KeptReason::Failed(_) => {}
             }
         }
     }
@@ -629,11 +643,15 @@ impl Core {
             }
             Err(error @ worktree::RemoveError::Failed(_)) => {
                 let reason = self.l.t("worktree_cleanup_failed");
-                if failed.is_none() {
-                    self.cleanup_failures.insert(key.to_owned(), reason);
-                    self.fail("worktree_cleanup_failed", error);
-                } else {
-                    self.cleanup_failed(key, reason, failed);
+                self.cleanup_failures.insert(key.to_owned(), reason);
+                match failed {
+                    Some(planned) => {
+                        let detail = KeptReason::Failed(error.to_string());
+                        self.keep_worktree(key, planned.channel, detail);
+                    }
+                    None => {
+                        self.fail("worktree_cleanup_failed", error);
+                    }
                 }
             }
         }
@@ -648,7 +666,7 @@ impl Core {
         self.cleanup_failures.insert(key.to_owned(), reason.clone());
         match planned {
             Some(planned) => {
-                self.keep_worktree(key, planned.channel, KeptReason::Failed(reason));
+                self.keep_worktree(key, planned.channel, KeptReason::Refused(reason));
             }
             None => self.warn(reason),
         }

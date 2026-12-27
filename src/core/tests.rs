@@ -1373,6 +1373,34 @@ fn チャンネルの_worktree_を消せなければ_名前を付けて_1_回だ
 }
 
 #[test]
+fn 自動の削除が失敗したら_名前と詳細を知らせる() {
+    if !crate::worktree::tests::git_available() {
+        return;
+    }
+    let (dir, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (mut core, _) = core_with_agent(dir.path());
+    let (index, path) = invite_with_worktree(&mut core, repo.path());
+    std::fs::write(path.join(".git"), "壊れた内容\n").unwrap();
+    let name = format!("@{}: ", core.agents[index].name);
+    assert!(core.archive_agent(index, &mut Shown::default()));
+    tick_at(&mut core, 0.0);
+    core.take_effects();
+    tick_at(&mut core, 31.0);
+    finish_cleanup(&mut core);
+    let effects = core.take_effects();
+    assert!(path.exists());
+    assert!(
+        effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Failure(failure) if failure.key == "worktree_cleanup_failed"
+                && failure.detail.starts_with(&name)
+                && failure.detail.len() > name.len()
+        )),
+        "{effects:?}"
+    );
+}
+
+#[test]
 fn 自動で消せなかった_worktree_はやり直さない() {
     if !crate::worktree::tests::git_available() {
         return;

@@ -14746,157 +14746,160 @@ impl TanacodeApp {
             .corner_radius(tokens::radius(tokens::R_SM))
             .inner_margin(tokens::pad(tokens::SP_12, tokens::SP_12))
             .show(ui, |ui| {
-                hold_input(ui, waiting);
-                let inner = width - 2.0 * tokens::SP_12;
-                ui.set_width(inner);
-                ui.label(secondary(self.public.l.t(if form.editing.is_some() {
-                    "connection_edit"
-                } else {
-                    "connection_add"
-                })));
-                ui.add_space(tokens::SP_4);
-                field_label(ui, self.public.l.t("connection_kind"));
-                let mut kind = form.kind;
-                ui.add_enabled_ui(form.editing.is_none(), |ui| {
-                    let items = ProviderKind::ALL
-                        .into_iter()
-                        .map(|candidate| {
-                            SelectItem::new(
-                                candidate,
-                                Mark::Icon(kind_icon(candidate)),
-                                candidate.label(),
-                            )
-                        })
-                        .collect();
-                    Select::new("connection_kind", items)
-                        .width(inner)
-                        .show(ui, &mut kind);
-                });
-                form.kind = kind;
-                field_label(ui, self.public.l.t("connection_name"));
-                TextField::single(&mut form.name)
-                    .hint(form.kind.label())
-                    .width(inner)
-                    .show(ui);
-                if form.kind == ProviderKind::Compatible {
-                    field_label(ui, self.public.l.t("endpoint"));
-                    TextField::new(&mut form.base_url, FieldKind::Url)
-                        .hint("https://…/v1")
-                        .width(inner)
-                        .show(ui);
-                    note(ui, self.public.l.t("endpoint_help"));
-                    // サーバーを使うときだけ動かす（起動コマンドと、使わずに止めるまでの時間）。
-                    field_label(ui, self.public.l.t("server_command"));
-                    TextField::new(&mut form.server.command, FieldKind::Command)
-                        .hint("~/llm/start.sh")
-                        .width(inner)
-                        .show(ui);
-                    note(ui, self.public.l.t("server_command_help"));
-                    field_label(ui, self.public.l.t("server_idle"));
-                    let label = |minutes: u32| match minutes {
-                        0 => self.public.l.t("server_idle_off"),
-                        _ => self
-                            .public
-                            .l
-                            .t("live_idle_minutes")
-                            .replace("{minutes}", &minutes.to_string()),
-                    };
-                    let items = provider::SERVER_IDLE_CHOICES
-                        .into_iter()
-                        .map(|minutes| SelectItem::new(minutes, Mark::None, label(minutes)))
-                        .collect();
-                    let current = label(form.server.idle_minutes);
-                    Select::new("server_idle", items)
-                        .width(inner)
-                        .current_label(current)
-                        .show(ui, &mut form.server.idle_minutes);
-                    note(ui, self.public.l.t("server_idle_help"));
-                }
-                if form.kind.accepts_key() {
-                    field_label(ui, self.public.l.t("api_key"));
-                    let hint = if form.editing.is_some() {
-                        self.public.l.t("api_key_keep")
+                // 待つ間も「キャンセル」は押せるよう、欄だけを使えなくする。
+                ui.scope(|ui| {
+                    hold_input(ui, waiting);
+                    let inner = width - 2.0 * tokens::SP_12;
+                    ui.set_width(inner);
+                    ui.label(secondary(self.public.l.t(if form.editing.is_some() {
+                        "connection_edit"
                     } else {
-                        String::new()
-                    };
-                    TextField::single(&mut form.key)
-                        .password(true)
-                        .hint(hint)
+                        "connection_add"
+                    })));
+                    ui.add_space(tokens::SP_4);
+                    field_label(ui, self.public.l.t("connection_kind"));
+                    let mut kind = form.kind;
+                    ui.add_enabled_ui(form.editing.is_none(), |ui| {
+                        let items = ProviderKind::ALL
+                            .into_iter()
+                            .map(|candidate| {
+                                SelectItem::new(
+                                    candidate,
+                                    Mark::Icon(kind_icon(candidate)),
+                                    candidate.label(),
+                                )
+                            })
+                            .collect();
+                        Select::new("connection_kind", items)
+                            .width(inner)
+                            .show(ui, &mut kind);
+                    });
+                    form.kind = kind;
+                    field_label(ui, self.public.l.t("connection_name"));
+                    TextField::single(&mut form.name)
+                        .hint(form.kind.label())
                         .width(inner)
                         .show(ui);
-                    note(ui, self.public.l.t("billing"));
-                }
-                if form.kind == ProviderKind::Claude {
-                    field_label(ui, self.public.l.t("claude_dir"));
-                    ui.horizontal(|ui| {
-                        // 欄の幅はボタンの残り（決め打ちにすると、字の長いボタンで行がカードを押し広げる）。
-                        let pick = self.public.l.t("claude_dir_pick");
-                        let button = crate::icons::text_button_width(ui.ctx(), &pick);
-                        let room = inner - button.ceil() - ui.spacing().item_spacing.x;
-                        TextField::new(&mut form.claude_dir, FieldKind::Path)
-                            .hint("~/.claude")
-                            .width(room.max(80.0))
+                    if form.kind == ProviderKind::Compatible {
+                        field_label(ui, self.public.l.t("endpoint"));
+                        TextField::new(&mut form.base_url, FieldKind::Url)
+                            .hint("https://…/v1")
+                            .width(inner)
                             .show(ui);
-                        if icon_text_button(ui, Icon::Folder, &pick).clicked() {
-                            self.pick_field(picker::Form::Connection);
-                        }
-                    });
-                    note(ui, self.public.l.t("claude_dir_help"));
-                    // 接続の色（tanacode のプロファイルの色）。Claude の接続が 2 つ以上あると、一覧などに点で出る。
-                    field_label(ui, self.public.l.t("profile_color"));
-                    let choices: Vec<_> = crate::settings::ProfileColor::ALL
-                        .into_iter()
-                        .map(|color| {
-                            (
-                                color,
-                                tokens::profile_color(color),
-                                self.public.l.t(color.label_key()),
-                            )
-                        })
-                        .collect();
-                    if let Some(color) = widgets::color_choices(ui, &choices, form.color) {
-                        form.color = color;
+                        note(ui, self.public.l.t("endpoint_help"));
+                        // サーバーを使うときだけ動かす（起動コマンドと、使わずに止めるまでの時間）。
+                        field_label(ui, self.public.l.t("server_command"));
+                        TextField::new(&mut form.server.command, FieldKind::Command)
+                            .hint("~/llm/start.sh")
+                            .width(inner)
+                            .show(ui);
+                        note(ui, self.public.l.t("server_command_help"));
+                        field_label(ui, self.public.l.t("server_idle"));
+                        let label = |minutes: u32| match minutes {
+                            0 => self.public.l.t("server_idle_off"),
+                            _ => self
+                                .public
+                                .l
+                                .t("live_idle_minutes")
+                                .replace("{minutes}", &minutes.to_string()),
+                        };
+                        let items = provider::SERVER_IDLE_CHOICES
+                            .into_iter()
+                            .map(|minutes| SelectItem::new(minutes, Mark::None, label(minutes)))
+                            .collect();
+                        let current = label(form.server.idle_minutes);
+                        Select::new("server_idle", items)
+                            .width(inner)
+                            .current_label(current)
+                            .show(ui, &mut form.server.idle_minutes);
+                        note(ui, self.public.l.t("server_idle_help"));
                     }
-                    note(ui, self.public.l.t("profile_color_help"));
-                    // Remote Control（スマホ・claude.ai からこの接続のエージェントを使う）。説明は 1 行、詳しくはツールチップ。
-                    ui.horizontal(|ui| {
-                        Icon::Phone.show(ui, IconSize::Large, theme::TEXT_SECONDARY);
-                        field_label(ui, self.public.l.t("remote_control_title"));
-                    });
-                    widgets::check_with(
-                        ui,
-                        &mut form.remote_control,
-                        &self.public.l.t("remote_control"),
-                        &self.public.l.t("remote_control_help"),
-                    )
-                    .on_hover_text(self.public.l.t("remote_control_tip"));
-                }
-                if form.kind.uses_cli() {
-                    // CLI の側に登録してある MCP サーバーも使うか（Claude Code・Codex だけ）。
-                    ui.horizontal(|ui| {
-                        Icon::Plug.show(ui, IconSize::Large, theme::TEXT_SECONDARY);
-                        field_label(ui, self.public.l.t("cli_mcp_title"));
-                    });
-                    let (label, help, tip) = if form.kind == ProviderKind::Claude {
-                        (
-                            "cli_mcp_claude",
-                            "cli_mcp_claude_help",
-                            "cli_mcp_claude_tip",
+                    if form.kind.accepts_key() {
+                        field_label(ui, self.public.l.t("api_key"));
+                        let hint = if form.editing.is_some() {
+                            self.public.l.t("api_key_keep")
+                        } else {
+                            String::new()
+                        };
+                        TextField::single(&mut form.key)
+                            .password(true)
+                            .hint(hint)
+                            .width(inner)
+                            .show(ui);
+                        note(ui, self.public.l.t("billing"));
+                    }
+                    if form.kind == ProviderKind::Claude {
+                        field_label(ui, self.public.l.t("claude_dir"));
+                        ui.horizontal(|ui| {
+                            // 欄の幅はボタンの残り（決め打ちにすると、字の長いボタンで行がカードを押し広げる）。
+                            let pick = self.public.l.t("claude_dir_pick");
+                            let button = crate::icons::text_button_width(ui.ctx(), &pick);
+                            let room = inner - button.ceil() - ui.spacing().item_spacing.x;
+                            TextField::new(&mut form.claude_dir, FieldKind::Path)
+                                .hint("~/.claude")
+                                .width(room.max(80.0))
+                                .show(ui);
+                            if icon_text_button(ui, Icon::Folder, &pick).clicked() {
+                                self.pick_field(picker::Form::Connection);
+                            }
+                        });
+                        note(ui, self.public.l.t("claude_dir_help"));
+                        // 接続の色（tanacode のプロファイルの色）。Claude の接続が 2 つ以上あると、一覧などに点で出る。
+                        field_label(ui, self.public.l.t("profile_color"));
+                        let choices: Vec<_> = crate::settings::ProfileColor::ALL
+                            .into_iter()
+                            .map(|color| {
+                                (
+                                    color,
+                                    tokens::profile_color(color),
+                                    self.public.l.t(color.label_key()),
+                                )
+                            })
+                            .collect();
+                        if let Some(color) = widgets::color_choices(ui, &choices, form.color) {
+                            form.color = color;
+                        }
+                        note(ui, self.public.l.t("profile_color_help"));
+                        // Remote Control（スマホ・claude.ai からこの接続のエージェントを使う）。説明は 1 行、詳しくはツールチップ。
+                        ui.horizontal(|ui| {
+                            Icon::Phone.show(ui, IconSize::Large, theme::TEXT_SECONDARY);
+                            field_label(ui, self.public.l.t("remote_control_title"));
+                        });
+                        widgets::check_with(
+                            ui,
+                            &mut form.remote_control,
+                            &self.public.l.t("remote_control"),
+                            &self.public.l.t("remote_control_help"),
                         )
-                    } else {
-                        ("cli_mcp_codex", "cli_mcp_codex_help", "cli_mcp_codex_tip")
-                    };
-                    widgets::check_with(
-                        ui,
-                        &mut form.cli_mcp,
-                        &self.public.l.t(label),
-                        &self.public.l.t(help),
-                    )
-                    .on_hover_text(self.public.l.t(tip));
-                }
-                if let Some(error) = &form.error {
-                    ui.prose(RichText::new(error).color(theme::DANGER));
-                }
+                        .on_hover_text(self.public.l.t("remote_control_tip"));
+                    }
+                    if form.kind.uses_cli() {
+                        // CLI の側に登録してある MCP サーバーも使うか（Claude Code・Codex だけ）。
+                        ui.horizontal(|ui| {
+                            Icon::Plug.show(ui, IconSize::Large, theme::TEXT_SECONDARY);
+                            field_label(ui, self.public.l.t("cli_mcp_title"));
+                        });
+                        let (label, help, tip) = if form.kind == ProviderKind::Claude {
+                            (
+                                "cli_mcp_claude",
+                                "cli_mcp_claude_help",
+                                "cli_mcp_claude_tip",
+                            )
+                        } else {
+                            ("cli_mcp_codex", "cli_mcp_codex_help", "cli_mcp_codex_tip")
+                        };
+                        widgets::check_with(
+                            ui,
+                            &mut form.cli_mcp,
+                            &self.public.l.t(label),
+                            &self.public.l.t(help),
+                        )
+                        .on_hover_text(self.public.l.t(tip));
+                    }
+                    if let Some(error) = &form.error {
+                        ui.prose(RichText::new(error).color(theme::DANGER));
+                    }
+                });
                 ui.add_space(tokens::SP_4);
                 let remove_key = self.public.l.t("remove_key");
                 let cancel_label = self.public.l.t("edit_cancel");

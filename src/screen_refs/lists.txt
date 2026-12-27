@@ -52,3 +52,4 @@ app.rs unread_mention_thread 1
 app.rs update_mark 2
 app.rs walkthrough_sync 8 共有
 app.rs workbench_folder 4 共有
+screen_effects/lists.rs show_lists_effect 1 共有

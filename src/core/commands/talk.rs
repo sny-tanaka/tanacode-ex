@@ -1,11 +1,15 @@
-//! 会話と入力欄からの操作。
+//! 会話を読む側の操作。
 
 use crate::core::{Core, Failure, Shown};
 
 #[derive(Debug)]
-pub(crate) enum TalkCommand {
-    /// 予約したメッセージを、時刻を待たずに送る。
-    SendScheduled { id: String },
+pub(crate) enum TalkCommand {}
+
+/// 画面だけができることの依頼。`src/screen_effects/talk.rs` が行う。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TalkEffect {
+    /// 投稿（ID）のカードに答えたので、書きかけの回答を捨てる。
+    CardAnswered(String),
 }
 
 impl Core {
@@ -14,15 +18,6 @@ impl Core {
         command: TalkCommand,
         _shown: &mut Shown,
     ) -> Result<(), Failure> {
-        match command {
-            TalkCommand::SendScheduled { id } => self.send_scheduled(&id),
-        }
-        Ok(())
-    }
-
-    /// 予約したメッセージを、次の見回りで送ります。
-    pub(in crate::core) fn send_scheduled(&mut self, id: &str) {
-        self.scheduled.send_now(id);
-        self.schedule_checked = 0;
+        match command {}
     }
 }

@@ -106,7 +106,8 @@ eframe/egui UI
 | `src/tasks.rs` | タスクの一覧（右のパネルの「タスク」と入力欄の上のトレイ）。裏のコマンド（`Background`）・ワークフロー（`run_workflow` のツールの行と `WorkflowView`）・委任（`delegate_task` のツールの行）を、種類（`TaskKind`）と状態（`TaskState`）の enum を持つ `Task` に描くたびにまとめる（まとめるのは `core/tasks.rs`、描くのがこのファイル）。正本はそれぞれの持ち主にある。1 つだけ止められるのは裏のコマンドだけ（ワークフローと委任は依頼の中で動くので、入力欄の「停止」で依頼ごと止める）。`app` の子のモジュール |
 | `src/workflow_graph.rs` | ワークフローの図（段を列・エージェントを箱にした GitHub Actions のような図）。タスクのパネルでワークフローのカードを開いたときに出す（会話のカードは段の行のまま）。列と箱にまとめるのは `core/flow.rs`。段の並びは `workflow_groups`、段とエージェントの状態は `workflow::Progress::phase_state`・`AgentState::run`、印は `tasks::paint_state` から引き、会話のカード・タスクのパネル・トレイと同じ正本を使う。1 列 12 箱まで（動いている・失敗したものは隠さない）、幅が足りなければ図だけ横にスクロール。`app` の子のモジュール |
 | `src/core/public/` | 画面に公開する状態（`Public`）。`Core::update_public` が変わった物だけを作り直し、画面は `TanacodeApp::snapshot` で読む。`agents.rs` はエージェントの見出し、`names.rs` はコアと画面が共有する名前の決まり |
-| `src/core/commands/` | 画面からの操作（`Command`）。画面のまとまりごとにファイルを分ける。`TanacodeApp::request` で頼む |
+| `src/core/commands/` | 画面からの操作（`Command`）と、画面への依頼（`ListsEffect` など）。画面のまとまりごとにファイルを分ける。操作は `TanacodeApp::request` で頼む |
+| `src/screen_effects/` | コアが画面に頼むこと（`Effect`）のうち、画面のまとまりごとの分の反映 |
 | `src/shared.rs` | コアと画面が分け合う物の持ち方。`Kept` はコアだけが書き換えて画面に `Arc` を渡し、`Shared` は両方が使うロックを持つハンドル |
 | `src/screen_refs/` | 画面がコアを直接使う関数の一覧（担当ごと）と、増えたら失敗するテスト |
 | `src/core/sending.rs` | エージェントへの依頼を始める処理。添付を保存先に置いて送る形にし（`Outgoing`）、すぐ始められないとき（`Hold`）は受け箱に積む。圧縮、続きの再開、中断も行う。Mac の入力欄とスマホで同じ |

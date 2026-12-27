@@ -5,6 +5,7 @@
 //! - 何を未読とするか、受信箱に何を並べるか、スレッドの並びは、Mac の画面と同じ物（`Channel::counts`・`inbox`・
 //!   `thread_list`・`saved`）を使い、ここでは決めません。
 
+use crate::core::ChannelsEffect;
 use crate::{
     avatar_id::Avatar,
     channel::{self, Member, Post},
@@ -93,10 +94,11 @@ impl Core {
             self.phone.places.widening.insert(id.clone(), (first, now));
             if !self.widen_for_spacer(index) {
                 self.forget_wants(id);
-                self.effects.push(Effect::WidenFailed {
-                    channel: id.clone(),
-                    reason: self.l.t("posts_unreadable"),
-                });
+                self.effects
+                    .push(Effect::Channels(ChannelsEffect::WidenFailed {
+                        channel: id.clone(),
+                        reason: self.l.t("posts_unreadable"),
+                    }));
             }
         }
     }

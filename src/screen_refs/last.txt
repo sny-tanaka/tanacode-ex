@@ -35,7 +35,7 @@ app.rs save_all_with 2
 app.rs screen_now 1 共有
 app.rs set_view 2 共有
 app.rs show 1
-app.rs show_effects 7 共有
+app.rs show_effects 4 共有
 app.rs shown_view 1 共有
 app.rs shown_view_mut 1
 app.rs step 1

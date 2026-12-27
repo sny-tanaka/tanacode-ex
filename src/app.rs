@@ -25,7 +25,10 @@ use crate::core::{
     StampDraft, agent_settings, elicitation_problem, failure_reason, import_folder, localized_text,
     template_avatar,
 };
-use crate::core::{ChannelsCommand, ListsCommand, ReadBottom, SettingsCommand, TalkCommand};
+use crate::core::{
+    ChannelsCommand, ChannelsEffect, InputCommand, InputEffect, ListsCommand, ListsEffect,
+    ReadBottom, SettingsCommand, SettingsEffect, TalkEffect,
+};
 use crate::core::{
     QuoteView, ThreadSummary, WorkEndRow, info_line, shown_in, started_in_thread, wait_icon,
 };
@@ -2616,29 +2619,16 @@ impl TanacodeApp {
         self.update_public();
         for effect in self.core.take_effects() {
             match effect {
+                Effect::Lists(effect) => self.show_lists_effect(effect),
+                Effect::Channels(effect) => self.show_channels_effect(effect),
+                Effect::Talk(effect) => self.show_talk_effect(effect),
+                Effect::Input(effect) => self.show_input_effect(effect),
+                Effect::Settings(effect) => self.show_settings_effect(effect),
                 Effect::Failure(Failure { key, detail }) => self.notify_failure(key, detail),
                 Effect::Error(text) => self.notify_error(text),
                 Effect::Warning(text) => self.notify_warning(text),
                 Effect::Success(text) => self.notify_ok(text),
                 Effect::Info(text) => self.toasts.info(text),
-                Effect::ConnectionAdded(id) => self.show_added_connection(&id),
-                Effect::ConnectionRemoved(id) => {
-                    let form = self.connection_form.as_ref();
-                    if form.and_then(|form| form.editing.as_ref()) == Some(&id) {
-                        self.connection_form = None;
-                    }
-                }
-                Effect::TemplateDeleted(id) => {
-                    let profile = self.agent_profile.as_ref();
-                    if profile.is_some_and(|profile| profile.template == id) {
-                        self.agent_profile = None;
-                    }
-                }
-                Effect::ContextWindowChanged => {
-                    let window = self.core.settings.context_window;
-                    self.context_window_input =
-                        window.map(|size| size.to_string()).unwrap_or_default();
-                }
                 Effect::ChannelShown { channel, unread } => {
                     if let Some(index) = self.core.channel_index(&channel) {
                         self.enter_channel(index, true, unread);
@@ -2657,13 +2647,6 @@ impl TanacodeApp {
                     self.toasts
                         .undoable(icon, text, UndoAction::ArchivedAgent { key, position });
                 }
-                Effect::BrowserAsked { agent } => {
-                    // 右の枠は、選んでいるセッションのもの。
-                    if self.core.agent_index(&agent) == Some(self.current()) {
-                        self.tab = WorkbenchTab::Browser;
-                    }
-                }
-                Effect::McpConnected { agent, wait } => self.mcp_connected(&agent, wait),
                 Effect::ChannelsGone => {
                     self.leave_thread();
                     self.set_view(View::Channel(0));
@@ -2709,20 +2692,10 @@ impl TanacodeApp {
                         self.select_channel(index);
                     }
                 }
-                Effect::JudgeModelChosen => self.judge_connection_pending = None,
-                Effect::FilesChanged { folder, change } => self.files_changed(folder, &change),
                 Effect::PhoneDiagram { source, answer } => {
                     answer.send(self.diagram_for_phone(&source));
                 }
                 Effect::UserRenamed => self.profile_step.close(),
-                Effect::CardAnswered(post) => {
-                    self.card_forms.borrow_mut().remove(&post);
-                }
-                Effect::WidenFailed { channel, reason } => {
-                    if let Some(index) = self.core.channel_index(&channel) {
-                        self.widen_failed(index, reason);
-                    }
-                }
                 Effect::AgentSelected(key) => {
                     if let Some(index) = self.core.agent_index(&key) {
                         self.enter_agent(index);
@@ -2747,12 +2720,6 @@ impl TanacodeApp {
                     body,
                     target,
                 } => self.show_os_notice(subtitle, body, target),
-                Effect::PostDeleted(post) => self.forget_deleted_post(&post),
-                Effect::ScheduleChanged(ScheduleChange::None) => {}
-                Effect::ScheduleChanged(ScheduleChange::All) => self.schedule_texts.clear(),
-                Effect::ScheduleChanged(ScheduleChange::Ids(ids)) => {
-                    self.schedule_texts.retain(|id, _| !ids.contains(id));
-                }
             }
         }
     }
@@ -7976,7 +7943,7 @@ impl TanacodeApp {
     fn saved_view(&mut self, ui: &mut Ui) {
         let public = self.snapshot();
         let now = store::now_secs();
-        let saved = public.saved.ordered();
+        let saved = public.lists.saved.ordered();
         // 毎フレームの道なので、窓より前の投稿はチャンネルごとにまとめて 1 度だけ読んで覚える（覚えた物はもう読まない）。
         for channel in public.channels.iter() {
             let here = saved.iter().filter(|item| item.channel == channel.id);
@@ -10625,7 +10592,7 @@ impl TanacodeApp {
         match action {
             Some(composer::TrayAction::Button(index, ScheduleButton::SendNow)) => {
                 let id = messages[index].id.clone();
-                let _ = self.command(Command::Talk(TalkCommand::SendScheduled { id }));
+                let _ = self.command(Command::Input(InputCommand::SendScheduled { id }));
                 self.agent_mut().latest += 1;
             }
             Some(composer::TrayAction::Schedule(index, _, at)) => {
@@ -18332,7 +18299,10 @@ impl TanacodeApp {
                 .color(theme::TEXT_SECONDARY),
         );
         let mut changed = auto != self.core.settings.auto_compact;
-        self.core.settings.auto_compact = auto;
+        // 書くだけで公開する分を作り直すので、変わったときだけ書く。
+        if changed {
+            self.core.settings.auto_compact = auto;
+        }
         if response.changed() {
             // 空なら既定に戻す。1000 に満たない数は、打っている途中とみて変えない。
             let digits: String = self
@@ -39430,260 +39400,6 @@ mod tests {
         app.core.notices.clear();
         app.saved_tick(now + 20);
         assert!(app.core.notices.is_empty());
-    }
-
-    #[test]
-    fn 後で見るの操作は_次のフレームで公開した状態に出る() {
-        let dir = workspace();
-        let data = tempfile::tempdir().unwrap();
-        let mut app = drafts_app(dir.path(), data.path());
-        let post = saved_post(&mut app, "あとで確かめる報告");
-        let id = app.core.channels[0].id.clone();
-        app.core.saved.save(&post, &id, 1);
-        app.save_saved();
-        app.set_view(View::Inbox);
-        app.inbox_filter = crate::inbox::Filter::Saved;
-        app.request(Command::Lists(ListsCommand::SetSavedDone {
-            post: post.clone(),
-            done: true,
-        }));
-        // 頼んだその場では、公開した状態は変わらない。
-        assert!(app.core.saved.get(&post).unwrap().done_at.is_some());
-        assert!(app.public.saved.get(&post).unwrap().done_at.is_none());
-        let mut harness = frame_harness(app);
-        harness.run_steps(1);
-        let done = |app: &TanacodeApp| app.snapshot().saved.get(&post).map(|item| item.done_at);
-        assert!(done(harness.state()).unwrap().is_some());
-        harness
-            .state_mut()
-            .request(Command::Lists(ListsCommand::RemoveSaved {
-                post: post.clone(),
-            }));
-        harness.run_steps(1);
-        assert_eq!(done(harness.state()), None);
-        // もう外した投稿への操作は、印を付け直さない。
-        harness
-            .state_mut()
-            .request(Command::Lists(ListsCommand::SetSavedDone {
-                post: post.clone(),
-                done: false,
-            }));
-        harness.run_steps(1);
-        assert_eq!(done(harness.state()), None);
-    }
-
-    #[test]
-    fn レビューのコメントは_押すとその行を開き_削除しても元の位置に戻せる() {
-        let dir = workspace();
-        let mut app = empty_app(false, dir.path());
-        let key = app.agent().key.clone();
-        let comment = |path: &str, text: &str| crate::review::ReviewComment {
-            path: path.to_owned(),
-            start: 1,
-            end: 1,
-            quote: String::new(),
-            text: text.to_owned(),
-        };
-        let comments = vec![
-            comment("README.md", "Shorten this"),
-            comment("src/main.rs", "Add a test"),
-        ];
-        app.core.review_comments.insert(key.clone(), comments);
-        app.select_agent(0);
-        let texts = |app: &TanacodeApp| -> Vec<String> {
-            let list = app.core.review_comments[&key].iter();
-            list.map(|comment| comment.text.clone()).collect()
-        };
-        let mut harness = frame_harness(app);
-        harness.run_steps(2);
-        harness.get_by_label_contains("Add a test").click();
-        harness.run_steps(2);
-        assert_eq!(
-            harness.state().editor.active_path(),
-            Some(dir.path().join("src/main.rs").as_path())
-        );
-        // 1 件目を削除し、トーストから戻す。
-        let title = harness.state().core.l.t("review_list_title");
-        let delete = harness.state().core.l.t("review_delete");
-        harness
-            .get_by_label(&title)
-            .get_all_by_label(&delete)
-            .next()
-            .unwrap()
-            .click();
-        harness.run_steps(2);
-        assert_eq!(texts(harness.state()), ["Add a test"]);
-        let undo = harness.state().core.l.t("undo");
-        harness.get_by_label(&undo).click();
-        harness.run_steps(2);
-        assert_eq!(texts(harness.state()), ["Shorten this", "Add a test"]);
-    }
-
-    #[test]
-    fn 閉じたウォークスルーは_ソース管理から同じステップで開き直せる() {
-        let dir = workspace();
-        let mut app = empty_app(false, dir.path());
-        app.select_agent(0);
-        app.tab = WorkbenchTab::Scm;
-        let key = app.agent().key.clone();
-        let step = |path: &str| crate::walkthrough::Step {
-            path: path.to_owned(),
-            start: 1,
-            end: 1,
-            title: path.to_owned(),
-            body: String::new(),
-            view: crate::walkthrough::View::File,
-        };
-        app.core.walkthroughs.set(
-            &key,
-            crate::walkthrough::Walkthrough {
-                title: "Tour".to_owned(),
-                steps: vec![step("README.md"), step("src/main.rs")],
-                open: false,
-                current: 1,
-                aside: None,
-                visited: vec![0, 1],
-                moved_by: crate::walkthrough::Mover::Human,
-                seq: 1,
-                shown: None,
-            },
-        );
-        let open = app.core.l.t("walkthrough_open");
-        let mut harness = frame_harness(app);
-        harness.run_steps(2);
-        assert!(harness.state().editor.active_path().is_none());
-        harness.get_by_role_and_label(Role::Button, &open).click();
-        harness.run_steps(2);
-        let app = harness.state();
-        let walk = app.core.walkthroughs.get(&key).unwrap();
-        assert!(walk.open);
-        assert_eq!(walk.current, 1);
-        assert_eq!(
-            app.editor.active_path(),
-            Some(dir.path().join("src/main.rs").as_path())
-        );
-    }
-
-    #[test]
-    fn ほかのエージェントのウォークスルーは_そのエージェントを選んだときに開く() {
-        let dir = workspace();
-        let mut app = empty_app(false, dir.path());
-        app.invite_new_agent(0, None, None);
-        app.core.agents[1].workspace = Some(dir.path().to_path_buf());
-        app.select_agent(0);
-        let key = app.core.agents[1].key.clone();
-        let step = crate::walkthrough::Step {
-            path: "README.md".to_owned(),
-            start: 1,
-            end: 1,
-            title: "Readme".to_owned(),
-            body: String::new(),
-            view: crate::walkthrough::View::File,
-        };
-        app.core.walkthroughs.set(
-            &key,
-            crate::walkthrough::Walkthrough {
-                title: "Tour".to_owned(),
-                steps: vec![step],
-                open: true,
-                current: 0,
-                aside: None,
-                visited: vec![0],
-                moved_by: crate::walkthrough::Mover::Agent,
-                seq: 1,
-                shown: None,
-            },
-        );
-        let mut harness = frame_harness(app);
-        harness.run_steps(2);
-        // 見ていないエージェントの物は開かず、見ていないと答える。
-        assert!(harness.state().editor.active_path().is_none());
-        let shown = |app: &TanacodeApp| app.core.walkthroughs.get(&key).unwrap().shown;
-        assert_eq!(
-            shown(harness.state()),
-            Some((1, crate::walkthrough::Shown::Unseen))
-        );
-        harness.state_mut().select_agent(1);
-        harness.run_steps(2);
-        assert_eq!(
-            harness.state().editor.active_path(),
-            Some(dir.path().join("README.md").as_path())
-        );
-    }
-
-    #[test]
-    fn ソース管理の見せ方を選ぶと_設定に保存する() {
-        let dir = workspace();
-        let data = tempfile::tempdir().unwrap();
-        let mut app = open_store(dir.path(), data.path());
-        app.tab = WorkbenchTab::Scm;
-        let tree = app.core.l.t("scm_view_tree");
-        let mut harness = frame_harness(app);
-        harness.run_steps(2);
-        harness.get_by_label(&tree).click();
-        harness.run_steps(2);
-        let app = harness.state();
-        let wanted = Some(crate::scm_tree::ScmLayout::Tree);
-        assert_eq!(app.core.settings.scm_layout, wanted);
-        let stored = app.core.db.as_ref().unwrap().load_settings().unwrap();
-        assert_eq!(stored.unwrap().scm_layout, wanted);
-    }
-
-    #[test]
-    fn アーカイブの一覧から戻すと_その行だけが一覧から消える() {
-        let dir = workspace();
-        let data = tempfile::tempdir().unwrap();
-        let mut app = open_store(dir.path(), data.path());
-        app.invite_new_agent(0, None, Some("first".to_owned()));
-        app.invite_new_agent(0, None, Some("second".to_owned()));
-        app.archive_agent_with_undo(1, ArchiveCause::Archive);
-        app.archive_agent_with_undo(2, ArchiveCause::Archive);
-        app.toasts = Toasts::default();
-        let kind = ArchiveKind::Agents(app.core.channels[0].id.clone());
-        app.apply_list_action(Some(ListAction::Archived(kind)), 0.0);
-        let restore = app.core.l.t("restore");
-        let mut harness = frame_harness(app);
-        harness.run_steps(2);
-        assert_eq!(harness.get_all_by_label_contains(&restore).count(), 2);
-        harness
-            .get_all_by_label_contains(&restore)
-            .next()
-            .unwrap()
-            .click();
-        harness.run_steps(3);
-        assert_eq!(harness.get_all_by_label_contains(&restore).count(), 1);
-        let agents = &harness.state().core.agents;
-        assert_eq!(agents[1..].iter().filter(|agent| agent.archived).count(), 1);
-    }
-
-    #[test]
-    fn 作ったチャンネルとアーカイブの後に移る先は_移るときに公開してある() {
-        let dir = workspace();
-        let mut app = empty_app(true, dir.path());
-        app.create_channel();
-        app.create_channel();
-        let first = app.core.channels[0].id.clone();
-        let second = app.core.channels[1].id.clone();
-        assert!(app.snapshot().channel(&second).is_some());
-        app.select_channel(1);
-        assert_eq!(app.open_channel(), Some(second.as_str()));
-        // アーカイブすると、残ったチャンネルへ移る（`show_effects` が、公開した後かを確かめる）。
-        app.archive_channel_with_undo(1);
-        assert_eq!(app.open_channel(), Some(first.as_str()));
-        let public = app.snapshot();
-        assert!(public.channel(&first).is_some());
-        assert!(public.channel(&second).is_none());
-    }
-
-    #[test]
-    #[cfg(debug_assertions)]
-    #[should_panic(expected = "公開する前に読みました")]
-    fn コアを直接変えて公開せずに読むと_テストが失敗する() {
-        let dir = workspace();
-        let mut app = empty_app(true, dir.path());
-        app.create_channel();
-        app.core.channels[0].name = "別の名前".to_owned();
-        app.snapshot();
     }
 
     #[test]
@@ -63276,6 +62992,14 @@ mod picker;
 #[cfg(test)]
 #[path = "picker_tests.rs"]
 mod picker_tests;
+/// 担当ごとの、`Effect` の反映。
+#[path = "screen_effects/mod.rs"]
+mod screen_effects;
+
+/// 公開した状態を読む形に置き換えた画面のテスト。
+#[cfg(test)]
+#[path = "screen_tests/mod.rs"]
+mod screen_tests;
 
 /// チャンネルとスレッドの下書き（入力欄の場所 `ComposerKey` ごと）。
 #[path = "draft.rs"]

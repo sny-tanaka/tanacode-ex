@@ -92,3 +92,4 @@ user_profile.rs profile_page 5
 user_profile.rs profile_preview 2
 user_profile.rs profile_step_body 1 共有
 user_profile.rs save_profile_on_exit 1 共有
+screen_effects/settings.rs show_settings_effect 1 共有

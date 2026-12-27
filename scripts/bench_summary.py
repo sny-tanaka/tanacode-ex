@@ -19,42 +19,54 @@ def executable() -> str:
     return found[-1]
 
 
+# 計測の条件（値ではない物）。
+CONDITIONS = {"screen", "channels", "agents", "posts", "turns", "chars", "shown", "windowed", "case"}
+# 比べる値。最大値は 1 回の揺れが大きいので比べない。
+IGNORED = {"fill", "idle_delay", "idle_cpu", "frame_max", "step_max", "scroll_max", "threads"}
+
+
 def load(path: str) -> dict[tuple[str, str], list[float]]:
     """計測の名前と条件、値の名前ごとの値（回数分）。"""
     values: dict[tuple[str, str], list[float]] = {}
     with open(path, encoding="utf-8") as log:
         for line in log:
-            words = line.split()
-            conditions = [
-                word
-                for word in words[1:]
-                if "=" in word and not re.search(r"_(median|p95|max)=|instructions=", word)
-            ]
-            case = " ".join([words[0], *conditions])
-            for name, value in re.findall(r"(\w+_(?:median|p95)|instructions)=([\d.]+)", line):
-                values.setdefault((case, name), []).append(float(value))
+            found = re.findall(r"(\w+)=\(?([\w.]+?)(?:ms|%)?(?=[\s,)]|$)", line)
+            conditions = [f"{name}={value}" for name, value in found if name in CONDITIONS]
+            case = " ".join([line.split()[0], *conditions])
+            phone = line.startswith("PERFPHONELISTS")
+            for name, value in found:
+                if name in CONDITIONS or (name in IGNORED and not phone):
+                    continue
+                if re.fullmatch(r"[\d.]+", value):
+                    values.setdefault((case, name), []).append(float(value))
     return values
 
 
+def number(value: float) -> str:
+    return f"{value:,.0f}" if value >= 1_000 else f"{value:.4g}"
+
+
 def spread(values: list[float]) -> str:
-    return f"{min(values):,.4g}〜{max(values):,.4g}"
+    return f"{number(min(values))}〜{number(max(values))}"
 
 
 def main() -> None:
     before, after = load(sys.argv[1]), load(sys.argv[2])
     print("| 計測 | 値 | 前（範囲） | 後（範囲） | 差 | |")
     print("|---|---|---|---|---|---|")
-    for key, old in before.items():
-        new = after.get(key)
-        if not new:
+    for key in {**before, **after}:
+        old, new = before.get(key), after.get(key)
+        if not old or not new:
+            shown = [f"{number(statistics.median(v))}（{spread(v)}）" if v else "無し" for v in (old, new)]
+            print(f"| {key[0]} | {key[1]} | {shown[0]} | {shown[1]} | | |")
             continue
         middle = statistics.median(old), statistics.median(new)
         change = (middle[1] / middle[0] - 1) * 100 if middle[0] else 0.0
         # 範囲が重ならなければ、小さな差でも本物とみなす。
         apart = "遅い" if min(new) > max(old) else "速い" if max(new) < min(old) else ""
         print(
-            f"| {key[0]} | {key[1]} | {middle[0]:,.4g}（{spread(old)}）"
-            f" | {middle[1]:,.4g}（{spread(new)}） | {change:+.1f}% | {apart} |"
+            f"| {key[0]} | {key[1]} | {number(middle[0])}（{spread(old)}）"
+            f" | {number(middle[1])}（{spread(new)}） | {change:+.1f}% | {apart} |"
         )
 
 

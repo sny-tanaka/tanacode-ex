@@ -324,7 +324,8 @@ fn 読み込んだ範囲より前のスレッドへの予約を取り消して�
     cancel_reply(&mut app, "p-7");
     assert_eq!(saved(&app, "p-7").as_deref(), Some(RETURNED));
     let key = ComposerKey::Thread("p-7".to_owned());
-    assert!(app.draft_places().contains(&(0, key)));
+    let channel = app.core.channels[0].id.clone();
+    assert!(app.draft_places().contains(&(channel, key)));
 }
 
 #[test]
@@ -824,9 +825,10 @@ fn 送り直しと同時に加えた物は_欄に残す() {
         app.add_pastes(&key, vec!["前".to_owned()]);
         app.sync_waiting_prompt();
         // ここから後は、コアに伝わる前の変更。
-        let added = png("後.png").into();
-        app.attachments.get_mut(&key).unwrap().push(added);
-        app.add_pastes(&key, vec!["後".to_owned()]);
+        // 送った物と同じ画像とチップも、後から加えた分は残す。
+        let added = ["前.png", "後.png"].map(|name| png(name).into());
+        app.attachments.get_mut(&key).unwrap().extend(added);
+        app.add_pastes(&key, vec!["前".to_owned(), "後".to_owned()]);
         let quote = PostQuote::whole("row".to_owned());
         app.quotes.insert(key.clone(), quote.clone());
         if rewritten {
@@ -840,8 +842,8 @@ fn 送り直しと同時に加えた物は_欄に残す() {
             ""
         };
         assert_eq!(app.shown_view().input, left);
-        assert_eq!(names(&app, &key), ["後.png"]);
-        assert_eq!(app.pastes[&key], ["後"]);
+        assert_eq!(names(&app, &key), ["前.png", "後.png"]);
+        assert_eq!(app.pastes[&key], ["前", "後"]);
         assert_eq!(app.quotes[&key], quote);
     }
 }
@@ -876,4 +878,20 @@ fn 送り直したら_すぐ次の回を頼む() {
     app.core.apply_event(0, UiEvent::McpConnected, &mut shown);
     app.core.resend_connected(&shown);
     assert_eq!(app.core.take_wait(), Some(std::time::Duration::ZERO));
+}
+
+#[test]
+fn 投稿の結果を待つ間にチャンネルを削除したら_送っている物も下書きに残さない() {
+    let (mut app, [root, _], _dirs) = saving_app();
+    let channel = app.core.channels[0].id.clone();
+    app.open_thread(root.clone());
+    let key = ComposerKey::Thread(root.clone());
+    app.thread_input = "送る文".to_owned();
+    let written = app.take_input(&key, Vec::new());
+    assert_eq!(written.body, "送る文");
+    app.save_drafts();
+    assert_eq!(saved(&app, &root).as_deref(), Some("送る文"));
+    app.forget_channel_drafts(&channel);
+    assert!(app.in_flight.is_empty());
+    assert_eq!(saved(&app, &root), None);
 }

@@ -349,10 +349,24 @@ PR は 7 つに分けます。スマホの処理が大きく、公開する内�
 
 | 担当 | 変更 | 変える所 |
 | --- | --- | --- |
+| A | レビューのコメント、検索の後に削除した投稿、worktree の準備中と片付け中の一覧を `Kept` で、アップデートを `Arc` で持つ | `mod.rs` の型。`worktrees.rs`、`sending.rs`、`phone/code.rs` の、書き換えなくても借りていた行 |
+| A | アーカイブしたチャンネルの一覧と数を、公開するときに 1 度だけ読んで覚える | `archive.rs` の一覧と数。`archive.rs` と `members.rs` の、覚えた内容を捨てる行。`phone/mod.rs` の数と、`phone/places.rs` の検索の対象。`phone/agents.rs` と `phone/channels.rs` の、一覧を読めなかったときの返事。使わなくなった `Effect::ArchivesChanged` を消す（`mod.rs`、`members.rs`、`settings.rs`、`show_effects`） |
+| A | 投稿の検索を `commands/lists.rs` に移す | `posts.rs` の `start_post_search` と `search_hit_deleted` を消す。`phone/places.rs` の呼び出し |
+| A | コアと画面で決まりを 1 つにする（対応待ちの要約、マスターを交代できるか、ターミナルとブラウザの持ち主、スレッドの一覧の投稿の読み込み） | `asks.rs` の `await_summary`、`members.rs` の `master_swap_check` と `terminal_places_for` と `browser_owners_for`、`posts.rs` の `prefetch_thread_rows`。中身を `public/lists.rs` などの共通の関数に移す。`phone/mod.rs` の呼び出し |
 | B | 投稿の範囲の読み込みを `Core::step` の始めに移す | `step.rs` の `Core::step` の、`take_in` を呼ぶ**前**。`viewing.rs` の `Screen` に 1 項目 |
 | C2 | MCP の接続を待つ文を、画面ではなくコアが送り直す | `step.rs` の `Core::step` の、`settle` を呼んだ**後**から `request_quit` の前まで（`resend_connected`）。`quit.rs` の、判定を次の回に延ばす処理は外した |
 | C2 | 予約の一覧を、描くときではなくコアが新しくする | `step.rs` の `Core::step` の終わり（`refresh_schedule_cache`） |
 | C2 | 開いたときの MCP の接続 | `online.rs`（D の担当）の `connect_mcp_on_open` |
+
+次の決まりは、置き換えの途中なので 2 か所にあります。使う所が無くなったら、元の側を消します。
+
+| 決まり | 元の側 | 公開した状態の側 | 元の側を消す担当 |
+| --- | --- | --- | --- |
+| 人を待っているときの文言 | `Agent::waiting_key` と `Agent::waiting_label`（`app.rs`） | `waiting_key`（`app.rs`） | C1（会話の待機の行だけが使う） |
+| エージェントの様子 | `Agent::activity`（`app.rs`） | `agent_activity`（`app.rs`） | C1（`Agent::waiting_key` だけが使う） |
+| スレッドの依頼で作業中か | `thread_workers` と `thread_work`（`app.rs`） | `AgentHead::works_in`（`public/lists.rs`） | B（`thread_work_rows` と `channel_end_events` が使う） |
+| 同上 | `started_in_thread`（`agent.rs`） | 同上 | 最後（B の後は、スマホだけが使う。共通の関数にまとめる） |
+| `agent_state`（位置で引く） | `app.rs` | `agent_activity` | 最後（D の置き換えの後） |
 
 `step.rs` は B と C2 の両方が変えます。B は `take_in` より前、C2 は `settle` より後だけに書き、間の行と順番は変えません。
 
@@ -377,6 +391,7 @@ PR は 7 つに分けます。スマホの処理が大きく、公開する内�
 - **取り消しで戻す文**（B と C2）: 文、画像、引用は `Effect` で受け取り、受け取ったその場で下書きに保存します。コアでは既に消えているので、保存する前に落ちると失われるためです。1 対 1 の会話の下書きは今も保存しないので、メモリに戻すだけです。
 - 入力欄の画像の空きは、操作に付けて送ります。足りなければ、コアは取り消さずに断ります。返事を待つ間に欄の画像が増えていたら、上限を超えても戻します。
 - 送信では、返事が届くまで「送信中」とし、二重に送りません（C2）。MCP の接続を待つ文の送り直しも、コアに移します。
+- 送信中の物は、返事が届くまで下書きにも含めて保存します（B と C2）。投稿の保存から返事の反映までの間に落ちると、投稿済みの文が下書きに残ります。残った下書きは自動では送られませんが、失った文と添付は戻せないので、残る方を選びました。
 
 #### 閲覧の状態
 

@@ -55,8 +55,9 @@ fn harness(app: TanacodeApp) -> Harness<'static, TanacodeApp> {
         .with_context_setup(theme::apply)
         .build_ui_state(
             |ui, app: &mut TanacodeApp| {
+                app.update_public();
                 app.tick(ui.input(|input| input.time));
-                app.draw(ui);
+                app.draw_published(ui);
                 app.toasts_area(ui.ctx());
             },
             app,
@@ -659,7 +660,12 @@ fn エージェントが_0_件でも_ログインと設定の全部のページ�
         harness.run_steps(3);
     }
     assert!(harness.state().overview_channel().is_none());
-    assert!(harness.state().terminal_channel().is_none());
+    assert!(
+        harness
+            .state()
+            .terminal_channel(&harness.state().snapshot())
+            .is_none()
+    );
     assert!(harness.state().workbench_folder().is_none());
     for kind in [ProviderKind::Claude, ProviderKind::Codex] {
         harness.state_mut().open_settings(SettingsPage::Connections);

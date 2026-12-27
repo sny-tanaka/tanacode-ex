@@ -3,7 +3,6 @@
 use super::{Core, SYNC_TICK, ViewedPlace};
 use crate::{
     channel::{self, Member, Post, PostQuote},
-    db::Db,
     runtime::PostsRead,
     store,
 };
@@ -574,78 +573,7 @@ impl Core {
     /// 見えているスレッドの行に出す投稿（名前の無いスレッドの根と、最後の返信）のうち、読み込んだ範囲より前の物を、チャンネル
     /// ごとにまとめて 1 度で読んで覚えます（覚えた物はもう読まない）。
     pub(crate) fn prefetch_thread_rows(&self, rows: &[crate::thread_list::ThreadRow]) {
-        for channel in self
-            .channels
-            .iter()
-            .filter(|channel| channel.posts.first() > 0)
-        {
-            let counts = channel.counts();
-            let mut wanted: Vec<&str> = Vec::new();
-            for row in rows.iter().filter(|row| *row.channel == *channel.id) {
-                if self.thread_names.get(&row.root).is_none() {
-                    wanted.push(&row.root);
-                }
-                // 読み込んだ範囲の中の返信は ID を持たない（位置で手元から引ける）。
-                wanted.extend(
-                    counts
-                        .thread(&row.root)
-                        .and_then(|fold| fold.last.as_ref()?.id.as_deref()),
-                );
-            }
-            if !wanted.is_empty() {
-                channel.prefetch_far(wanted);
-            }
-        }
-    }
-
-    /// 投稿の検索の結果が、探したあとで消した投稿か（結果から外す。新しい投稿は追いかけない）。毎フレームの道なので
-    /// DB は読まない: 読み込んだ範囲の中の投稿は手元で、読み込んだ範囲より前の投稿は探したあとに消した物（`deleted_far`）で見る。
-    pub(crate) fn search_hit_deleted(&self, hit: &crate::db::Hit) -> bool {
-        self.deleted_far.contains(&hit.post.id)
-            || self
-                .channels
-                .iter()
-                .find(|channel| channel.id == hit.channel)
-                .and_then(|channel| channel.find(&hit.post.id))
-                .is_some_and(|post| post.deleted())
-    }
-
-    /// 語 `query` で、チャンネル `ids` の投稿を探し始めます（Mac の「検索」のタブと、スマホの検索で同じ）。
-    pub(crate) fn start_post_search(
-        &mut self,
-        search: &mut crate::post_search::PostSearch,
-        query: String,
-        ids: Vec<String>,
-        author: Option<Member>,
-    ) {
-        use crate::post_search::MAX_HITS;
-        let (generation, slot) = search.begin();
-        match self.db.as_ref().map(|db| (db.file_path(), db)) {
-            // ふつうは、データベースのファイルを読むだけのつながりで、裏の糸で探す。
-            Some((Some(path), _)) => {
-                std::thread::spawn(move || {
-                    let hits = Db::open_reader(&path)
-                        .and_then(|db| db.search(&query, &ids, author.as_ref(), MAX_HITS))
-                        .unwrap_or_default();
-                    *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                        Some((generation, hits));
-                    crate::wake::wake();
-                });
-            }
-            // ファイルの無いデータベース（メモリの上。テストと画面の写真）は、その場で探す。
-            Some((None, db)) => match db.search(&query, &ids, author.as_ref(), MAX_HITS) {
-                Ok(hits) => {
-                    search.finish(generation, Some(hits));
-                }
-                Err(error) => {
-                    search.finish(generation, Some(Vec::new()));
-                    self.fail("post_search_failed", error);
-                }
-            },
-            None => {
-                search.finish(generation, Some(Vec::new()));
-            }
-        }
+        crate::thread_list::prefetch_rows(&self.channels, &self.thread_names, rows);
     }
 
     /// 人が自分の投稿を書き直します（Mac とスマホで同じ。どの古さの投稿でも）。本文が変わったら真。投稿が無ければ

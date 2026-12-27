@@ -327,14 +327,16 @@ impl TanacodeApp {
             input.clear();
             self.inserted_text.remove(key);
         }
-        if let Some(list) = self.attachments.remove(key) {
-            let items: Vec<Attachment> = sent.items.iter().map(Attachment::settled).collect();
-            let (gone, kept): (Vec<_>, Vec<_>) = list
-                .into_iter()
-                .partition(|item| items.contains(&item.settled()));
-            forget(&self.ctx, &gone);
-            if !kept.is_empty() {
-                self.attachments.insert(key.clone(), kept);
+        // 同じ物を後からもう 1 つ加えていることもあるので、送った数だけ外す。
+        if let Some(mut list) = self.attachments.remove(key) {
+            for item in &sent.items {
+                let item = item.settled();
+                if let Some(index) = list.iter().position(|kept| kept.settled() == item) {
+                    forget(&self.ctx, &[list.remove(index)]);
+                }
+            }
+            if !list.is_empty() {
+                self.attachments.insert(key.clone(), list);
             }
         }
         if let Some(mut pastes) = self.pastes.remove(key) {

@@ -122,7 +122,7 @@ fn 同時に選べるのは1つだけで_選択中はメニューのショート
         .allow_missing_glyphs()
         .with_accessibility_check(false)
         .with_context_setup(theme::apply)
-        .build_ui_state(|ui, app: &mut TanacodeApp| app.draw(ui), app);
+        .build_ui_state(|ui, app: &mut TanacodeApp| app.draw_published(ui), app);
     harness.run_steps(2);
     let app = harness.state_mut();
     assert!(app.channel_draft.is_none());
@@ -412,7 +412,7 @@ fn 添付のボタンは選択を始める() {
         .allow_missing_glyphs()
         .with_accessibility_check(false)
         .with_context_setup(theme::apply)
-        .build_ui_state(|ui, app: &mut TanacodeApp| app.draw(ui), app);
+        .build_ui_state(|ui, app: &mut TanacodeApp| app.draw_published(ui), app);
     harness.run_steps(2);
     harness.get_by_label(&label).click();
     harness.run_steps(2);

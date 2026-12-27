@@ -109,11 +109,11 @@ fn 会話は出している物だけを公開し_行が変わらず印と時刻�
     assert_eq!(same_rows(app).times[1], 5);
     app.core.agents[1].workflows.insert(
         "wf".to_owned(),
-        crate::core::WorkflowView {
+        Arc::new(crate::core::WorkflowView {
             name: "review".to_owned(),
             status: "running".to_owned(),
             progress: Default::default(),
-        },
+        }),
     );
     app.update_public();
     assert_eq!(same_rows(app).workflows["wf"].status, "running");
@@ -130,6 +130,34 @@ fn 会話は出している物だけを公開し_行が変わらず印と時刻�
     let now = published(app, 1).unwrap();
     assert!(Arc::ptr_eq(&now.rows[0], &first.rows[0]));
     assert!(!Arc::ptr_eq(&now.rows[1], &first.rows[1]));
+
+    // 進み具合が届いたワークフローだけを替える。
+    let progress = |tool: &str| UiEvent::Workflow {
+        tool_id: tool.to_owned(),
+        name: tool.to_owned(),
+        status: "completed",
+        progress: Default::default(),
+    };
+    let l = app.core.l.clone();
+    app.core.agents[1].apply(progress("wf2"), 1.0, &l);
+    app.update_public();
+    let after = published(app, 1).unwrap();
+    assert!(Arc::ptr_eq(&after.workflows["wf"], &now.workflows["wf"]));
+    assert_eq!(after.workflows["wf2"].status, "completed");
+
+    // ほかの会話へ移ると、前の会話は公開から外れる。
+    app.select_agent(2);
+    harness.run_steps(2);
+    let app = harness.state_mut();
+    assert!(published(app, 1).is_none() && published(app, 2).is_some());
+    // チャンネルへ移っても、残るのは選んでいるマスターの会話だけ。
+    app.select_channel(0);
+    harness.run_steps(2);
+    let app = harness.state();
+    let keys: Vec<&str> = (app.public.talk.conversations.iter())
+        .map(|shown| shown.agent.as_str())
+        .collect();
+    assert_eq!(keys, [app.core.agents[0].key.as_str()]);
 }
 
 /// 公開した順番待ちの様子が、コアが答える物と同じか。
@@ -205,6 +233,32 @@ fn 順番待ちの様子は_動いているか待っているエージェント�
     same_queues(&mut app, &roots);
     assert!(app.public.queue(&key).unwrap().head.is_some());
 
+    // 渡している途中の依頼は、待っている物として数える。
+    let (answer, order) = tokio::sync::oneshot::channel();
+    app.steer_news(1, crate::steer::News::Next(answer));
+    assert!(app.core.agents[1].handing.is_some());
+    same_queues(&mut app, &roots);
+    let queue = app.public.queue(&key).unwrap();
+    assert_eq!(queue.note(&first), Some("queue_note_step"));
+    drop(order);
+    app.steer_news(1, crate::steer::News::Returned { refused: false });
+    same_queues(&mut app, &roots);
+
+    // 届いたか分からない依頼だけでも、見出しを出す。
+    let lost = crate::steer::tests::typed("届いたか分からない");
+    app.core.agents[2].unsure.push(lost);
+    same_queues(&mut app, &roots);
+    let other = app.core.agents[2].key.clone();
+    let queue = app.public.queue(&other).unwrap();
+    assert!(queue.head.as_ref().unwrap().note.is_none());
+
+    // 更新を待つ間は、見出しが替わり、スレッドの理由は出さない。
+    let resumes = std::mem::replace(&mut app.core.update_resumes, vec![key.clone()]);
+    assert!(app.core.update_holds());
+    same_queues(&mut app, &roots);
+    assert_eq!(app.public.queue(&key).unwrap().note(&first), None);
+    app.core.update_resumes = resumes;
+
     // エージェントを書き換えなくても、worktree の用意や予約で理由が変わる。
     app.core.preparing_worktrees.insert(key.clone());
     same_queues(&mut app, &roots);
@@ -219,4 +273,166 @@ fn 順番待ちの様子は_動いているか待っているエージェント�
     same_queues(&mut app, &roots);
     let queue = app.public.queue(&key).unwrap();
     assert_eq!(queue.note(&second), Some("queue_note_usage"));
+}
+
+#[test]
+fn mcp_の質問への答えは_出ているカードにだけ届き_同意したページを開く() {
+    use crate::elicitation::{ElicitationRequest, Mode, Reply};
+    let (mut app, _, _dir) = app();
+    app.select_agent(1);
+    let key = app.core.agents[1].key.clone();
+    let ask = |app: &mut TanacodeApp, url: &str| {
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        app.core.agents[1]
+            .tx
+            .send(UiEvent::Elicitation(ElicitationRequest {
+                server: "github".to_owned(),
+                message: "ログインしてください".to_owned(),
+                mode: Mode::Url {
+                    url: url.to_owned(),
+                    openable: true,
+                },
+                answer,
+            }))
+            .unwrap();
+        app.handle_events(1.0);
+        answered
+    };
+    let card = |app: &TanacodeApp| {
+        let public = app.snapshot();
+        let head = public.agent(&key).unwrap();
+        head.talk.elicitation.as_ref().map(|card| card.number)
+    };
+    let answer = |agent: &str, card: u64, reply: Reply| {
+        Command::Talk(TalkCommand::AnswerElicitation {
+            agent: agent.to_owned(),
+            card,
+            reply,
+        })
+    };
+    let mut first = ask(&mut app, "https://example.com/1");
+    let old = card(&app).unwrap();
+    let mut second = ask(&mut app, "https://example.com/2");
+    let now = card(&app).unwrap();
+    assert_ne!(old, now);
+    let accept = || Reply::Accept(serde_json::json!({}));
+    // 前のカードと、いないエージェントへの答えは捨てる。
+    app.request(answer(&key, old, accept()));
+    app.request(answer("無い", now, accept()));
+    assert!(first.try_recv().is_err() && second.try_recv().is_err());
+    assert!(app.core.take_effects().is_empty());
+    // 同意すると、答えが届いてからページを開く。2 度目は何も起きない。
+    app.request(answer(&key, now, accept()));
+    app.request(answer(&key, now, accept()));
+    assert_eq!(second.try_recv(), Ok(accept()));
+    assert_eq!(
+        app.core.take_effects(),
+        [Effect::OpenUrl("https://example.com/2".to_owned())]
+    );
+    app.update_public();
+    assert_eq!(card(&app), None);
+    // 断ったときは開かない。
+    let mut third = ask(&mut app, "https://example.com/3");
+    let number = card(&app).unwrap();
+    app.request(answer(&key, number, Reply::Decline));
+    assert_eq!(third.try_recv(), Ok(Reply::Decline));
+    assert!(app.core.take_effects().is_empty());
+}
+
+#[test]
+fn 許可と質問の答えは_出ているカードにだけ届く() {
+    let (mut app, _, _dir) = app();
+    app.select_agent(1);
+    let key = app.core.agents[1].key.clone();
+    let agent = &mut app.core.agents[1];
+    agent.pending_permission = Some(Arc::new(crate::core::PendingPermission {
+        number: 7,
+        agent: "coder".to_owned(),
+        description: None,
+        detail: PermissionDetail::Command {
+            command: "make a".to_owned(),
+            timeout_secs: 60,
+            background: false,
+        },
+        origin: None,
+        card: None,
+        skill_call: None,
+    }));
+    agent.pending_question = Some(Arc::new(crate::core::PendingQuestion {
+        number: 8,
+        request: question::Asked {
+            agent: "coder".to_owned(),
+            questions: Vec::new(),
+        },
+        note: None,
+        origin: None,
+        card: None,
+    }));
+    app.update_public();
+    let shown = |app: &TanacodeApp| {
+        let public = app.snapshot();
+        let talk = &public.agent(&key).unwrap().talk;
+        (
+            talk.permission.as_ref().map(|card| card.number),
+            talk.question.as_ref().map(|card| card.number),
+        )
+    };
+    let allow = |agent: &str, card: u64| {
+        Command::Talk(TalkCommand::AnswerPermission {
+            agent: agent.to_owned(),
+            card,
+            answer: PermissionAnswer::Allow,
+        })
+    };
+    let dismiss = |agent: &str, card: u64| {
+        Command::Talk(TalkCommand::DismissQuestion {
+            agent: agent.to_owned(),
+            card,
+        })
+    };
+    assert_eq!(shown(&app), (Some(7), Some(8)));
+    // 前のカードと、いないエージェントへの答えは捨てる。
+    app.request(allow(&key, 6));
+    app.request(allow("無い", 7));
+    app.request(dismiss(&key, 7));
+    app.request(dismiss("無い", 8));
+    app.update_public();
+    assert_eq!(shown(&app), (Some(7), Some(8)));
+    assert!(app.core.agents[1].answered.is_empty());
+
+    app.request(allow(&key, 7));
+    app.request(allow(&key, 7));
+    app.request(dismiss(&key, 8));
+    app.update_public();
+    assert_eq!(shown(&app), (None, None));
+    // 許可の答えは 1 度だけ届き、取り下げた質問は答えを届けず、会話に 1 行残す。
+    assert!(matches!(
+        &app.core.agents[1].answered[..],
+        [Answered::Permission(card, PermissionAnswer::Allow)] if card.number == 7
+    ));
+    assert_eq!(app.core.agents[1].items.len(), 1);
+}
+
+#[test]
+fn 圧縮を始められないときは_わけを知らせる() {
+    let (mut app, _, _dir) = app();
+    let key = app.core.agents[1].key.clone();
+    let commands = |agent: &str| {
+        [TalkCommand::Compact, TalkCommand::Reset].map(|of| Command::Talk(of(agent.to_owned())))
+    };
+    // まだ会話が無ければ、何もしない。いないエージェントも同じ。
+    for command in commands(&key).into_iter().chain(commands("無い")) {
+        app.request(command);
+    }
+    assert!(app.core.take_effects().is_empty());
+    app.core.agents[1].set_history(vec![runtime::Message::User("前の話".to_owned())]);
+    app.core.agents[1].busy = true;
+    let refusal = app.core.compact_refusal(1).unwrap();
+    for command in commands(&key) {
+        app.request(command);
+        assert_eq!(
+            app.core.take_effects(),
+            [Effect::Error(app.core.l.t(refusal))]
+        );
+    }
 }

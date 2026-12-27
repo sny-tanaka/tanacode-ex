@@ -435,14 +435,52 @@ fn streaming_tool_group(calls: usize) {
     );
 }
 
+/// 8 人が別々のスレッドの依頼で作業し、それぞれに途中で届けられる返信 3 件と 1 対 1 の依頼 2 件が待っている様子にします。
+fn queue_requests(app: &mut TanacodeApp) {
+    use crate::{steer, store::DeliveryReason};
+    for at in 2..10 {
+        let id = app.core.agents[at].channel.clone();
+        let channel = app.core.channels.iter().find(|channel| channel.id == id);
+        let posts: Vec<String> = (channel.unwrap().posts.iter())
+            .filter(|post| post.parent.is_none())
+            .take(1)
+            .map(|post| post.id.clone())
+            .collect();
+        let root = posts[0].clone();
+        let agent = &mut app.core.agents[at];
+        agent.busy = true;
+        agent.run_started = Some(0.0);
+        agent.steer_on = Some((
+            "compatible".to_owned(),
+            ProviderKind::Compatible,
+            "example-model".to_owned(),
+        ));
+        agent.steer_place = Some(steer::Place::Thread {
+            channel: id.clone(),
+            root: root.clone(),
+        });
+        for n in 0..5 {
+            let mut delivery = steer::tests::typed(BODY);
+            if n < 3 {
+                delivery.channel.clone_from(&id);
+                delivery.post.clone_from(&root);
+                delivery.read_posts = vec![root.clone()];
+                delivery.reason = DeliveryReason::Mention;
+            }
+            agent.inbox.push_back(delivery);
+        }
+        assert!(app.core.steer_pick(at).is_some());
+    }
+}
+
 /// 描かずに進める処理（`TanacodeApp::advance`。届いた物の反映から、会話の解放、既読、予約まで）の 1 回の時間。
-/// エージェント 101 人、投稿 1 万件で、何も無いとき、出力中、スマホの接続中（毎回、一覧と開いた 2 か所を公開する）を測ります。
+/// エージェント 101 人、投稿 1 万件で、何も無いとき、出力中、順番待ちがあるとき、スマホの接続中（毎回、一覧と開いた 2 か所を公開する）を測ります。
 /// 最後の場合では、公開する内容を作る時間（`remote_snapshot`。用意は含まない）も測ります。
 #[test]
 #[ignore = "測り（cargo test --release perf_bench_step -- --ignored --nocapture）"]
 fn perf_bench_step() {
     use crate::remote_app::PhonePlace;
-    for case in ["idle", "streaming", "phone"] {
+    for case in ["idle", "streaming", "queued", "phone"] {
         let dir = workspace();
         let mut app = filled(dir.path(), 50, 10_000);
         app.select_agent(1);
@@ -456,6 +494,9 @@ fn perf_bench_step() {
                 link.viewing
                     .update(id as u64, |seen| seen.agent = Some(place));
             }
+        }
+        if case == "queued" {
+            queue_requests(&mut app);
         }
         let tx = app.agent().tx.clone();
         app.agent_mut().busy = case == "streaming";
@@ -552,7 +593,7 @@ fn perf_bench_idle() {
         harness.state().core.agents[waiting].name
     );
     harness.state_mut().core.agents[waiting].pending_permission =
-        Some(crate::core::PendingPermission {
+        Some(std::sync::Arc::new(crate::core::PendingPermission {
             number: 1,
             agent: "x".to_owned(),
             description: None,
@@ -564,7 +605,7 @@ fn perf_bench_idle() {
             origin: None,
             card: None,
             skill_call: None,
-        });
+        }));
     for _ in 0..5 {
         harness.step();
     }

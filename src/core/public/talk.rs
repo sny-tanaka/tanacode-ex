@@ -1,8 +1,12 @@
 //! 会話を読む側（段階 5 の C1）が使う、公開する項目。
 
 use crate::{
-    core::{Agent, ChatItem, Core, QueueHead, WorkflowView},
-    store::{Delivery, EntryMarks},
+    core::{
+        Agent, CardPost, ChatItem, Core, PendingPermission, PendingQuestion, QueueHead, ThreadNote,
+        WorkflowView,
+    },
+    elicitation::Asked,
+    store::EntryMarks,
 };
 use std::{collections::HashMap, sync::Arc};
 
@@ -34,11 +38,80 @@ agent_part! {
             compacting: bool,
             compact_failed: bool,
             reset_offer: bool,
+            /// MCP の質問のカードを出したスレッド。
+            elicitation_post: Option<CardPost>,
+            /// 内蔵ブラウザで頼んでいる操作（番号）と、それを出したスレッド。
+            browser_post: Option<(u64, CardPost)>,
         }
         made {
+            /// 答えを待っている、MCP サーバーの質問のカード。
+            elicitation: Option<ElicitationCard> = ElicitationCard::of,
+            /// 答えを待っている、実行の許可のカード。
+            permission: Option<CardOf<PendingPermission>> = |agent| CardOf::of(&agent.pending_permission),
+            /// 答えを待っている、エージェントの質問のカード。
+            question: Option<CardOf<PendingQuestion>> = |agent| CardOf::of(&agent.pending_question),
         }
         live {
         }
+    }
+}
+
+/// 答えを待っているカード。中身が大きいことがあるので、分け合い、同じ物かだけを比べます。
+pub(crate) struct CardOf<T>(Arc<T>);
+
+impl<T> CardOf<T> {
+    fn of(pending: &Option<Arc<T>>) -> Option<Self> {
+        pending.as_ref().map(|card| Self(Arc::clone(card)))
+    }
+}
+
+impl<T> Clone for CardOf<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T> PartialEq for CardOf<T> {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl<T> std::fmt::Debug for CardOf<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CardOf")
+    }
+}
+
+impl<T> std::ops::Deref for CardOf<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+/// MCP サーバーの質問のカード。
+#[derive(Clone, Debug)]
+pub(crate) struct ElicitationCard {
+    /// エージェントの中で重ならない番号。答えるときに付けて、別のカードに答えないようにします。
+    pub number: u64,
+    pub asked: Arc<Asked>,
+}
+
+impl ElicitationCard {
+    fn of(agent: &Agent) -> Option<Self> {
+        let pending = agent.pending_elicitation.as_ref()?;
+        Some(Self {
+            number: pending.number,
+            asked: Arc::clone(&pending.request.asked),
+        })
+    }
+}
+
+impl PartialEq for ElicitationCard {
+    fn eq(&self, other: &Self) -> bool {
+        self.number == other.number && Arc::ptr_eq(&self.asked, &other.asked)
     }
 }
 
@@ -56,7 +129,7 @@ pub(crate) struct Conversation {
     /// 行の ID と、引用した行。
     pub marks: Arc<EntryMarks>,
     /// ワークフローの進み具合（`run_workflow` の呼び出しごと）。
-    pub workflows: Arc<HashMap<String, WorkflowView>>,
+    pub workflows: Arc<HashMap<String, Arc<WorkflowView>>>,
     /// 公開したときの、`Core::agents` の位置（同じ物かを比べるときに、探さずに済ませる）。
     place: usize,
 }
@@ -108,10 +181,7 @@ pub(crate) struct AgentQueue {
     pub agent: String,
     /// 1 対 1 の順番待ちの一覧の見出し。人の依頼が待っていなければ `None`。
     pub head: Option<QueueHead>,
-    /// 投稿の依頼がまだ始まらない理由（文言の ID）。
-    note: Option<&'static str>,
-    /// 次の切れ目で届く投稿の依頼の、スレッドの根。
-    next_root: Option<String>,
+    note: ThreadNote,
     /// 今の作業を止めると、続けて始まる依頼がある。
     pub next_waits: bool,
     /// 停止を待つ間に、すぐ停止できる（CLI を起動したままにできる接続）。
@@ -121,10 +191,7 @@ pub(crate) struct AgentQueue {
 impl AgentQueue {
     /// スレッド（根の ID）に出す、順番待ちの依頼がまだ始まらない理由（文言の ID）。`Core::queue_note` と同じです。
     pub(crate) fn note(&self, root: &str) -> Option<&'static str> {
-        if self.note == Some("queue_note_busy") && self.next_root.as_deref() == Some(root) {
-            return Some("queue_note_step");
-        }
-        self.note
+        self.note.at(root)
     }
 }
 
@@ -136,16 +203,11 @@ fn queues(core: &Core) -> impl Iterator<Item = AgentQueue> {
     });
     active.map(|(at, agent)| {
         let typed = agent.queue_rows().any(|(row, _)| row.typed().is_some());
-        let handing = agent.handing.as_ref().map(|handing| &handing.delivery);
-        let next: Option<&Delivery> = handing.or_else(|| agent.inbox.get(core.steer_pick(at)?));
+        let note = core.thread_note(at);
         AgentQueue {
             agent: agent.key.clone(),
-            head: typed.then(|| core.queue_head(at)),
-            // どのスレッドでもない根で聞き、スレッドで変わる「次の切れ目で届く」は `next_root` で決める。
-            note: core.queue_note(at, ""),
-            next_root: next
-                .filter(|next| next.typed().is_none())
-                .and_then(|next| core.steer_root(&next.channel, &next.post)),
+            head: typed.then(|| core.queue_head_with(at, &note)),
+            note,
             next_waits: core.next_waits(at),
             stops_now: core.supports_live(at),
         }

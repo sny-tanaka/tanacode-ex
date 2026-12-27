@@ -59,7 +59,6 @@ pub(crate) struct ToolRow {
 }
 
 /// 会話に出すワークフローの進み具合（`run_workflow` の呼び出しごと）。
-#[derive(Clone)]
 pub(crate) struct WorkflowView {
     pub(crate) name: String,
     /// running・completed・failed・stopped。
@@ -274,7 +273,7 @@ pub(crate) struct PendingPermission {
 
 /// カードで出た人の答え。画面がまとめて、エージェントへ新しい依頼として届けます。
 pub(crate) enum Answered {
-    Permission(Box<PendingPermission>, PermissionAnswer),
+    Permission(Arc<PendingPermission>, PermissionAnswer),
     Question {
         origin: Option<(String, String)>,
         card: Option<CardRef>,
@@ -286,7 +285,7 @@ pub(crate) enum Answered {
 pub(crate) struct PendingElicitation {
     /// このエージェントのカードの通し番号（`Agent::card_number`）。
     pub(crate) number: u64,
-    pub(crate) request: elicitation::ElicitationRequest,
+    pub(crate) request: elicitation::Held,
 }
 
 /// 「キーを入れてください」のカード（MCP サーバーの設定の `${secret:…}` のキー）。
@@ -431,9 +430,9 @@ pub(crate) struct Agent {
     pub(crate) permissions: SharedPermissions,
     /// このエージェントが使う MCP サーバー（依頼をまたいで動かし続けます）。
     pub(crate) mcp: Arc<McpHub>,
-    pub(crate) pending_permission: Option<PendingPermission>,
+    pub(crate) pending_permission: Option<Arc<PendingPermission>>,
     /// エージェントが選択肢で聞いている質問と、答えかけ。
-    pub(crate) pending_question: Option<PendingQuestion>,
+    pub(crate) pending_question: Option<Arc<PendingQuestion>>,
     pub(crate) pending_elicitation: Option<PendingElicitation>,
     /// ツールの行より先に届いた、判定役が許した理由（ツールの呼び出しの ID ごと。Claude Code の接続では、確認が
     /// ツールの行より先に来る）。行を作るときに添え、依頼の終わりとアーカイブで捨てる（残し続けない）。
@@ -490,7 +489,7 @@ pub(crate) struct Agent {
     /// 見ていない間に終わった。
     pub(crate) unread: bool,
     /// `run_workflow` の呼び出し（id）ごとの進み具合と、DB から読もうとした呼び出し。
-    pub(crate) workflows: Kept<HashMap<String, WorkflowView>>,
+    pub(crate) workflows: Kept<HashMap<String, Arc<WorkflowView>>>,
     pub(crate) workflows_loaded: HashSet<String>,
     /// Provider 側で続いている会話（Claude Code の会話の ID など）。次の依頼を続きから始めるのに使います。
     pub(crate) provider_session: Option<ProviderSession>,
@@ -1012,8 +1011,7 @@ impl Agent {
         }
         // 押すまでの間に次の確認へ替わっていれば、前のカードへの答えなので捨てる。
         if let Some(pending) = self.pending_permission.take_if(|held| held.number == card) {
-            self.answered
-                .push(Answered::Permission(Box::new(pending), answer));
+            self.answered.push(Answered::Permission(pending, answer));
         }
     }
 
@@ -1025,8 +1023,8 @@ impl Agent {
         }
         if let Some(pending) = self.pending_question.take_if(|held| held.number == card) {
             self.answered.push(Answered::Question {
-                origin: pending.origin,
-                card: pending.card,
+                origin: pending.origin.clone(),
+                card: pending.card.clone(),
                 answers,
             });
         }
@@ -1077,7 +1075,7 @@ impl Agent {
             return false;
         }
         self.permission_work.clone_from(&self.work);
-        self.pending_permission = Some(PendingPermission {
+        self.pending_permission = Some(Arc::new(PendingPermission {
             number: self.next_card(),
             agent,
             description,
@@ -1085,7 +1083,7 @@ impl Agent {
             origin: self.origin_post.clone(),
             card: None,
             skill_call,
-        });
+        }));
         self.news += 1;
         let _ = answer.send(PermissionAnswer::Pending);
         true
@@ -1103,7 +1101,7 @@ impl Agent {
         let pending = self
             .pending_elicitation
             .take_if(|held| held.number == card)?;
-        let mode = pending.request.mode;
+        let mode = pending.request.mode.clone();
         let _ = pending.request.answer.send(reply);
         Some(mode)
     }
@@ -1142,13 +1140,13 @@ impl Agent {
             return false;
         }
         self.question_work.clone_from(&self.work);
-        self.pending_question = Some(PendingQuestion {
+        self.pending_question = Some(Arc::new(PendingQuestion {
             note: master_note.as_ref().map(|note| master_note_text(note, l)),
             number: self.next_card(),
             request: question::Asked { agent, questions },
             origin: self.origin_post.clone(),
             card: None,
-        });
+        }));
         self.news += 1;
         let _ = answer.send(question::Reply::Pending);
         true
@@ -1368,11 +1366,11 @@ impl Agent {
                 self.workflows_loaded.insert(tool_id.clone());
                 self.workflows.insert(
                     tool_id,
-                    WorkflowView {
+                    Arc::new(WorkflowView {
                         name,
                         status: status.to_owned(),
                         progress,
-                    },
+                    }),
                 );
             }
             // 投稿の依頼は画面（`TanacodeApp`）が先に受けるので、ここには届かない。
@@ -1422,7 +1420,7 @@ impl Agent {
             UiEvent::Elicitation(request) => {
                 self.pending_elicitation = Some(PendingElicitation {
                     number: self.next_card(),
-                    request,
+                    request: request.into(),
                 });
                 self.news += 1;
             }

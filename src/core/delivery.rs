@@ -6,7 +6,7 @@ use crate::{
     judge::{Task, UserText},
     runtime::{self, Request},
     scheduled::By,
-    steer::{self, Place},
+    steer::{self, Place, Writer},
     store::{self, Delivery, DeliveryReason, NoticeKind},
     work_words::Starting,
 };
@@ -255,42 +255,55 @@ impl Core {
         None
     }
 
-    /// 届いた依頼の文（`Delivery::text`）を誰が書いたか。人が打った依頼は分けて持った文で、投稿は書いた人で
-    /// 決めます。確認への答え・スタンプ・マスターへの確認は、きっかけの投稿があっても本文を渡さない（`read_posts` に
-    /// 入らない）ので、アプリの知らせです。
-    pub(crate) fn delivery_task(&self, delivery: &Delivery) -> Task {
+    /// 届いた依頼の文（`Delivery::text`）を誰が書いたか。人が打った依頼は人、投稿は書いた人で決めます。確認への答え・
+    /// スタンプ・マスターへの確認は、きっかけの投稿があっても本文を渡さない（`read_posts` に入らない）ので、アプリの
+    /// 知らせです。公開のたびに、待っている依頼の数だけ呼ぶので、文を複製しません。
+    pub(crate) fn delivery_writer(&self, delivery: &Delivery) -> Writer {
         if delivery.typed().is_some() || delivery.skill.is_some() {
-            return Task::User(delivery.parts.clone());
+            return Writer::User;
         }
         let posts = match &delivery.reason {
             DeliveryReason::Unmentioned { posts, .. } => posts.as_slice(),
-            DeliveryReason::Answered(answers, _) => return Task::Answers(answers.clone()),
-            DeliveryReason::Allowed(_) => return Task::Resume,
+            DeliveryReason::Answered(..) | DeliveryReason::Allowed(_) => return Writer::Notice,
             DeliveryReason::Mention | DeliveryReason::Typed(_) => {
                 std::slice::from_ref(&delivery.post)
             }
         };
-        let channel = self
-            .channels
-            .iter()
-            .find(|channel| channel.id == delivery.channel);
-        let authors: Option<Vec<Member>> = posts
-            .iter()
-            .filter(|post| delivery.read_posts.contains(post))
-            .map(|post| Some(channel?.find_any(post)?.author.clone()))
-            .collect();
-        match authors.as_deref() {
-            None | Some([]) => Task::App,
-            Some(authors) if authors.iter().all(|author| *author == Member::User) => {
-                Task::User(delivery.parts.clone())
+        let mut channels = self.channels.iter();
+        let channel = channels.find(|channel| channel.id == delivery.channel);
+        let mut writer = Writer::Notice;
+        for post in posts {
+            if !delivery.read_posts.contains(post) {
+                continue;
             }
-            Some(_) => {
+            let Some(post) = channel.and_then(|channel| channel.find_any(post)) else {
+                return Writer::Notice;
+            };
+            if post.author != Member::User {
+                writer = Writer::Agent;
+            } else if writer == Writer::Notice {
+                writer = Writer::User;
+            }
+        }
+        writer
+    }
+
+    /// 届いた依頼を、書いた人（`delivery_writer`）で分けた形にします。
+    pub(crate) fn delivery_task(&self, delivery: &Delivery) -> Task {
+        match self.delivery_writer(delivery) {
+            Writer::User => Task::User(delivery.parts.clone()),
+            Writer::Agent => {
                 let words = match &delivery.reason {
                     DeliveryReason::Mention => self.works.writer(&delivery.post),
                     _ => Default::default(),
                 };
                 Task::OtherAgent(Box::new(words))
             }
+            Writer::Notice => match &delivery.reason {
+                DeliveryReason::Answered(answers, _) => Task::Answers(answers.clone()),
+                DeliveryReason::Allowed(_) => Task::Resume,
+                _ => Task::App,
+            },
         }
     }
 

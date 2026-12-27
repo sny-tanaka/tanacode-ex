@@ -1988,7 +1988,7 @@ fn permission_and_question(app: &mut TanacodeApp, _root: &std::path::Path) {
             option("そのまま", "小数のまま持つ"),
         ],
     };
-    agent.pending_question = Some(crate::core::PendingQuestion {
+    agent.pending_question = Some(Arc::new(crate::core::PendingQuestion {
         number: 1,
         note: None,
         request: question::Asked {
@@ -1997,7 +1997,7 @@ fn permission_and_question(app: &mut TanacodeApp, _root: &std::path::Path) {
         },
         origin: None,
         card: None,
-    });
+    }));
 }
 
 /// 画面を組み、`prepare` で開くものを決め、何フレームか描いてから `act` で押したり打ったりして撮ります。

@@ -31,10 +31,6 @@ pub(crate) enum Command {
     /// チャンネルとスレッド。
     Channels(ChannelsCommand),
     /// 会話を読む側。
-    #[allow(
-        dead_code,
-        reason = "段階 5 の C1 が最初の操作を加えたら、この行を外す"
-    )]
     Talk(TalkCommand),
     /// 入力欄から送る側。
     Input(InputCommand),

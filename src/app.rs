@@ -6,6 +6,9 @@
 use crate::core::flow::workflow_groups;
 use crate::core::tasks::TASK_TICK;
 use crate::core::tasks::flow_state;
+use crate::core::usage::{
+    USAGE_CLOCK_AFTER_SECS, usage_label, usage_level, usage_reset_text, usage_short_label,
+};
 use crate::core::{
     Agent, ArchiveCause, ArchivedAgent, BODY_PREVIEW_CHARS, CardPost, CardReply, ChatItem, Command,
     Core, Effect, Failure, Followers, Invited, KeptPosts, MAX_TITLE_CHARS, MasterSwapBlock,
@@ -17,7 +20,9 @@ use crate::core::{
     short_tokens, work_end_words,
 };
 use crate::core::{
-    Called, ExportDialog, Hold, ScreenCommand, elicitation_problem, failure_reason, localized_text,
+    ArchiveKind, Archived, Called, ChannelDraft, ExportDialog, Hold, InviteChoice, PersonaImport,
+    StampDraft, agent_settings, elicitation_problem, failure_reason, import_folder, localized_text,
+    template_avatar,
 };
 use crate::core::{
     QuoteView, ThreadSummary, WorkEndRow, info_line, shown_in, started_in_thread, wait_icon,
@@ -879,23 +884,6 @@ struct ThreadNaming {
     focused: bool,
 }
 
-/// アーカイブの窓に出すもの。チャンネルと、チャンネルごとのエージェントは別々の窓にします。
-#[derive(Clone, PartialEq, Eq)]
-enum ArchiveKind {
-    Channels,
-    /// そのチャンネル（ID）のエージェント。
-    Agents(String),
-}
-
-/// アーカイブしたエージェントとチャンネル（ID と名前、新しく閉じた順）。
-#[derive(Default)]
-struct Archived {
-    agents: Vec<(String, String)>,
-    channels: Vec<(String, String)>,
-    /// 片付けられる worktree のあるエージェント（キー）。一覧を作るときに一度だけ調べる（描くたびにフォルダや DB を見ない）。
-    worktrees: HashSet<String>,
-}
-
 /// アーカイブの一覧の行で押されたこと。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ArchiveRowAction {
@@ -920,22 +908,6 @@ impl MemberLink {
             && !channel::continues_name(rest)
             && self.since.is_none_or(|since| at > since)
     }
-}
-
-/// チャンネルを作るダイアログの書きかけ。
-#[derive(Clone, Debug, Default)]
-struct ChannelDraft {
-    name: String,
-    /// チャンネルの作業フォルダ（必須）。
-    workspace: Option<PathBuf>,
-    /// チャンネルマスターを作るテンプレの ID（必須。選ぶまで窓の次へ進めない）。
-    master: Option<String>,
-    /// ほかに参加させるエージェント。テンプレの ID ごとの人数（同じテンプレから何人でも）。
-    members: Vec<(String, usize)>,
-    /// 作れなかった理由（文言のキー）。
-    problem: Option<&'static str>,
-    /// Slack と同じく 2 段で作る。false は名前・フォルダ・マスター、true はエージェントの追加。
-    adding: bool,
 }
 
 /// エージェント定義を作る・直す窓（設定・「エージェントを追加」の窓・⌘K から開く）。
@@ -985,14 +957,6 @@ struct KeptDrafts {
     channel: Option<ChannelDraft>,
 }
 
-/// エージェントの下書きに取り込める、ファイルの定義 1 つ。
-#[derive(Clone, Debug)]
-struct PersonaImport {
-    /// 読んだフォルダ（`~/.claude/agents` のように、ホームは `~` で表す）。
-    folder: String,
-    persona: crate::persona::Persona,
-}
-
 /// チャンネルにエージェントを足す窓（Slack の「メンバーを追加」）。
 #[derive(Clone, Debug, Default)]
 struct AddAgents {
@@ -1006,15 +970,6 @@ struct AddAgents {
     personas: Vec<Persona>,
     /// 足せなかった理由（窓の中に出す。下の帯はダイアログに隠れて見えないため）。
     error: Option<String>,
-}
-
-/// 足しかけの自作スタンプ。
-#[derive(Default)]
-struct StampDraft {
-    /// 取り込んだ画像（`stamps/` の中のファイル名）。
-    image: Option<String>,
-    name: String,
-    meaning: String,
 }
 
 pub(crate) struct TanacodeApp {
@@ -1198,8 +1153,6 @@ pub(crate) struct TanacodeApp {
     remote_server: Option<crate::remote_server::RemoteServer>,
     /// 遠隔操作の設定の欄（保存するまでの入力）と、確認の数字の入力。
     remote_form: RemoteForm,
-    /// スマホから取り込んだ、エージェント定義の画像（アイコンの ID）。保存のときに受け取ってよい物。
-    phone_pictures: HashSet<String>,
     /// スマホの Markdown のプレビューに出す図。
     phone_diagrams: crate::diagram::Diagrams,
     /// 続けてのクリックを受け止める場所と、いつまでか（画面の時刻。`shield_click`）。
@@ -1361,15 +1314,6 @@ pub(crate) struct TanacodeApp {
     logo: HashMap<u32, egui::TextureHandle>,
     /// 文字のロゴ（assets/logo-text.png。背景は透明）。出す高さ（画面の画素）ごとに 1 枚作ります。
     logo_text: HashMap<u32, egui::TextureHandle>,
-}
-
-/// 取り込む会話の作業フォルダの表示（ホームの下は `~` で始める）。
-fn import_folder(cwd: &Path, home: Option<&Path>) -> String {
-    match home.and_then(|home| cwd.strip_prefix(home).ok()) {
-        Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
-        Some(rest) => format!("~/{}", rest.to_string_lossy()),
-        None => cwd.to_string_lossy().into_owned(),
-    }
 }
 
 impl TanacodeApp {
@@ -1783,7 +1727,6 @@ impl TanacodeApp {
             remote_auth,
             remote_server: None,
             remote_form: RemoteForm::default(),
-            phone_pictures: HashSet::new(),
             phone_diagrams: crate::diagram::Diagrams::default(),
             click_shield: None,
             shield_focus: None,
@@ -1988,19 +1931,6 @@ impl TanacodeApp {
         self.on_core(|core| core.persist(&shown).ok());
     }
 
-    fn set_agent_connection(&mut self, index: usize, connection: Option<(String, String)>) {
-        let _ = self.try_set_agent_connection(index, connection);
-    }
-
-    fn try_set_agent_connection(
-        &mut self,
-        index: usize,
-        connection: Option<(String, String)>,
-    ) -> Result<(), String> {
-        let written = self.core.set_agent_connection(index, connection);
-        self.settle(written)
-    }
-
     /// 選んでいるエージェントが使う接続の種類（接続が無ければ Ollama とみなす）。
     fn current_kind(&self) -> ProviderKind {
         self.core
@@ -2055,31 +1985,6 @@ impl TanacodeApp {
         self.core.load_models(id, true);
     }
 
-    /// チャンネルの作業フォルダを決めます（チャンネルのフォルダを変える入口はここだけ）。チャンネルマスターに
-    /// フォルダがまだ無ければ（フォルダを決めずに始めたとき）、同じフォルダで働かせます。
-    fn set_channel_folder(&mut self, channel: usize, path: PathBuf) {
-        let previous = self.core.channels[channel].workspace.replace(path.clone());
-        self.save_channel(channel);
-        let master = self.core.channels[channel].master.clone();
-        if let Some(index) = self.core.agent_index(&master)
-            && self.core.agents[index].workspace.is_none()
-        {
-            self.core.agents[index].workspace = Some(path.clone());
-            self.save_agent(index);
-        }
-        self.persist();
-        self.release_previous_folder(previous, &path);
-    }
-
-    /// 作業フォルダを付け替えたあと、前のフォルダ `previous` をもう誰も使っていなければ、その言語サーバーを止めます。
-    fn release_previous_folder(&self, previous: Option<PathBuf>, current: &Path) {
-        if let Some(previous) = previous
-            && previous != current
-        {
-            self.core.release_workspace_servers(&previous, None);
-        }
-    }
-
     fn select_workspace(&mut self) {
         let agent = self.agent();
         if agent.busy {
@@ -2097,7 +2002,7 @@ impl TanacodeApp {
         let previous = self.core.agents[index].workspace.replace(path.clone());
         self.save_agent(index);
         self.persist();
-        self.release_previous_folder(previous, &path);
+        self.core.release_previous_folder(previous, &path);
     }
 
     /// 追加フォルダを選んで足します（入力欄の下のフォルダのボタン）。
@@ -2253,79 +2158,6 @@ impl TanacodeApp {
         self.core.own_worktree(index).is_some()
     }
 
-    /// チャンネルの「メンション以外にも反応する」を変えて保存します。次の投稿から効きます。
-    fn set_master_hears_all(&mut self, channel: usize, on: bool) {
-        self.core.channels[channel].master_hears_all = on;
-        self.save_channel(channel);
-    }
-
-    /// チャンネルマスターを `agent` に交代し、「元に戻す」付きのトーストを出します（人の操作の入口）。
-    /// 今は交代できなければ、理由を注意として知らせます。
-    fn make_master_with_undo(&mut self, channel: usize, agent: usize) {
-        match self.swap_master(channel, agent) {
-            None => {}
-            Some(Err(block)) => self.notify_warning(self.core.l.t(block.note_key())),
-            Some(Ok(previous)) => {
-                let text = format!(
-                    "{}\n{}",
-                    self.core
-                        .l
-                        .t("master_swap_done")
-                        .replace("{name}", &self.core.agents[agent].name)
-                        .replace("{channel}", &self.core.channels[channel].name),
-                    self.core.l.t("master_swap_undo_note")
-                );
-                let id = self.core.channels[channel].id.clone();
-                let replaced_by = self.core.agents[agent].key.clone();
-                self.toasts.undoable(
-                    Icon::Crown,
-                    text,
-                    UndoAction::MasterSwapped {
-                        channel: id,
-                        previous,
-                        replaced_by,
-                    },
-                );
-            }
-        }
-    }
-
-    /// 自作のスタンプを追加します。追加できなければ、理由を知らせたうえで同じ文を返します。
-    fn add_stamp(&mut self, draft: &StampDraft) -> Result<(), String> {
-        let Some(image) = draft.image.clone() else {
-            let reason = self.core.l.t("stamp_needs_image");
-            self.notify_error(reason.clone());
-            return Err(reason);
-        };
-        let name = draft.name.trim();
-        // 消すのを待っている同じ名前のスタンプは、先に本当に消してから足す。
-        self.toasts.take_pending(
-            |action| matches!(action, UndoAction::RemoveStamp(pending) if pending == name),
-        );
-        self.on_core(|core| core.commit_removed_stamp(name));
-        if let Err(error) = stamp::check_new_name(&self.core.settings.stamps, name) {
-            let reason = error.text(&self.core.l);
-            self.notify_error(reason.clone());
-            return Err(reason);
-        }
-        self.core.settings.stamps.push(Stamp {
-            look: Look::Image(image),
-            name: name.to_owned(),
-            meaning: draft.meaning.trim().to_owned(),
-        });
-        self.save_settings();
-        Ok(())
-    }
-
-    /// 自作のスタンプを消します。すぐには消さず、取り消しのトーストが消えたときに消します
-    /// （それまでは画面から隠すだけ）。
-    fn remove_stamp(&mut self, name: &str) {
-        let text = self.core.l.t("stamp_removed").replace("{name}", name);
-        self.core.removing_stamps.push(name.to_owned());
-        self.toasts
-            .undoable(Icon::Trash, text, UndoAction::RemoveStamp(name.to_owned()));
-    }
-
     /// 操作がうまくいったことを、トーストで知らせます。
     fn notify_ok(&mut self, text: impl Into<String>) {
         self.toasts.success(text);
@@ -2455,6 +2287,107 @@ impl TanacodeApp {
 
     fn notify_lost(&mut self, key: &str, names: &[String]) {
         self.on_core(|core| core.notify_lost(key, names));
+    }
+
+    #[cfg(test)]
+    fn set_agent_connection(&mut self, index: usize, connection: Option<(String, String)>) {
+        let _ = self.on_core(|core| core.set_agent_connection(index, connection));
+    }
+
+    #[cfg(test)]
+    fn swap_master(
+        &mut self,
+        channel: usize,
+        agent: usize,
+    ) -> Option<Result<String, MasterSwapBlock>> {
+        self.on_core(|core| core.swap_master(channel, agent))
+    }
+
+    // 管理と設定の処理（`Core` の同じ名前の関数）。知らせはその場で出す。
+
+    fn make_channel(&mut self, draft: &ChannelDraft) -> Result<usize, &'static str> {
+        self.on_core(|core| core.make_channel(draft))
+    }
+
+    fn apply_channel_edit(
+        &mut self,
+        index: usize,
+        name: &str,
+        workspace: Option<PathBuf>,
+    ) -> Result<(), &'static str> {
+        let shown = self.shown_now();
+        self.on_core(|core| core.apply_channel_edit(index, name, workspace, &shown))
+    }
+
+    fn set_channel_folder(&mut self, channel: usize, path: PathBuf) {
+        let shown = self.shown_now();
+        self.on_core(|core| core.set_channel_folder(channel, path, &shown));
+    }
+
+    fn set_master_hears_all(&mut self, channel: usize, on: bool) {
+        self.on_core(|core| core.set_master_hears_all(channel, on));
+    }
+
+    #[cfg(test)]
+    fn archive_channel(&mut self, index: usize) {
+        self.on_core(|core| core.archive_channel(index));
+    }
+
+    fn archive_channel_with_undo(&mut self, index: usize) {
+        self.on_core(|core| core.archive_channel_with_undo(index));
+    }
+
+    fn make_master_with_undo(&mut self, channel: usize, agent: usize) {
+        self.on_core(|core| core.make_master_with_undo(channel, agent));
+    }
+
+    fn save_as_template(&mut self, index: usize) {
+        self.on_core(|core| core.save_as_template(index));
+    }
+
+    fn apply_agent_edit(&mut self, index: usize, edited: &StoredTemplate) {
+        self.on_core(|core| core.apply_agent_edit(index, edited));
+    }
+
+    fn add_choice(
+        &mut self,
+        channel: usize,
+        choice: &InviteChoice,
+        personas: &[Persona],
+    ) -> Result<Invited, String> {
+        self.on_core(|core| core.add_choice(channel, choice, personas))
+    }
+
+    fn add_stamp(&mut self, draft: &StampDraft) -> Result<(), String> {
+        self.on_core(|core| core.add_stamp(draft))
+    }
+
+    fn remove_stamp(&mut self, name: &str) {
+        self.on_core(|core| core.remove_stamp(name));
+    }
+
+    fn set_avatar(&mut self, member: &Member, avatar: Option<Avatar>) {
+        self.on_core(|core| core.set_avatar(member, avatar));
+    }
+
+    fn rename_user(&mut self, name: &str) -> bool {
+        self.on_core(|core| core.rename_user(name))
+    }
+
+    fn set_browser_hosts(&mut self, hosts: &[String]) -> Result<(), Vec<String>> {
+        self.on_core(|core| core.set_browser_hosts(hosts))
+    }
+
+    fn set_usage_resume(&mut self, on: bool) {
+        self.on_core(|core| core.set_usage_resume(on));
+    }
+
+    fn set_archive_retention(
+        &mut self,
+        chosen: Option<crate::archive_retention::Retention>,
+        now: f64,
+    ) {
+        self.on_core(|core| core.set_archive_retention(chosen, now));
     }
 
     // 依頼を始める処理（`Core` の同じ名前の関数）。失敗はその場で知らせる。
@@ -2641,6 +2574,56 @@ impl TanacodeApp {
                     }
                 }
                 Effect::McpConnected { agent, wait } => self.mcp_connected(&agent, wait),
+                Effect::ChannelClosed { channel, position } => {
+                    self.leave_closed_channel(&channel, position);
+                }
+                Effect::ChannelArchived {
+                    channel: id,
+                    position,
+                    text,
+                } => {
+                    self.toasts.undoable(
+                        Icon::Archive,
+                        text,
+                        UndoAction::ArchivedChannel { id, position },
+                    );
+                }
+                Effect::MasterSwapped {
+                    channel,
+                    previous,
+                    replaced_by,
+                    text,
+                } => {
+                    self.toasts.undoable(
+                        Icon::Crown,
+                        text,
+                        UndoAction::MasterSwapped {
+                            channel,
+                            previous,
+                            replaced_by,
+                        },
+                    );
+                }
+                Effect::StampRemoved { name, text } => {
+                    self.toasts
+                        .undoable(Icon::Trash, text, UndoAction::RemoveStamp(name));
+                }
+                Effect::StampReplaced(name) => {
+                    self.toasts.take_pending(
+                        |action| matches!(action, UndoAction::RemoveStamp(pending) if *pending == name),
+                    );
+                }
+                Effect::ChannelOpened(id) => {
+                    if let Some(index) = self.core.channel_index(&id) {
+                        self.select_channel(index);
+                    }
+                }
+                Effect::JudgeModelChosen => self.judge_connection_pending = None,
+                Effect::FilesChanged { folder, change } => self.files_changed(folder, &change),
+                Effect::PhoneDiagram { source, answer } => {
+                    answer.send(self.diagram_for_phone(&source));
+                }
+                Effect::UserRenamed => self.profile_step.close(),
                 Effect::CardAnswered(post) => {
                     self.card_forms.borrow_mut().remove(&post);
                 }
@@ -2695,7 +2678,7 @@ impl TanacodeApp {
     /// 開いているアーカイブの一覧を読み直します（消した行と、片付けた行のボタンを外す）。
     fn reread_archive_list(&mut self) {
         if let Some((kind, _)) = self.archive_window.take() {
-            let list = self.archived(&kind);
+            let list = self.core.archived(&kind);
             self.archive_window = Some((kind, list));
         }
     }
@@ -2715,14 +2698,6 @@ impl TanacodeApp {
         self.on_core(|core| core.restore_channel(id))
     }
 
-    fn swap_master(
-        &mut self,
-        channel: usize,
-        agent: usize,
-    ) -> Option<Result<String, MasterSwapBlock>> {
-        self.on_core(|core| core.swap_master(channel, agent))
-    }
-
     fn rename_agent(&mut self, index: usize, name: &str) -> bool {
         self.on_core(|core| core.rename_agent(index, name))
     }
@@ -2734,24 +2709,6 @@ impl TanacodeApp {
         name: Option<String>,
     ) -> Option<usize> {
         self.on_core(|core| core.add_member(channel, template, name))
-    }
-
-    fn try_add_member(
-        &mut self,
-        channel: usize,
-        template: Option<&str>,
-        name: Option<String>,
-    ) -> Result<Invited, String> {
-        self.on_core(|core| core.try_add_member(channel, template, name))
-    }
-
-    fn try_invite_new_agent(
-        &mut self,
-        channel: usize,
-        persona: Option<Persona>,
-        name: Option<String>,
-    ) -> Result<Invited, String> {
-        self.on_core(|core| core.try_invite_new_agent(channel, persona, name))
     }
 
     fn close_past_plans(&mut self, index: usize) {
@@ -3008,22 +2965,6 @@ impl TanacodeApp {
         self.settle(written)
     }
 
-    /// メンバーのアイコンを変えます（`None` で既定に戻す）。
-    fn set_avatar(&mut self, member: &Member, avatar: Option<Avatar>) {
-        match member {
-            Member::User => {
-                self.core.settings.user_icon = avatar.as_ref().map(Avatar::id);
-                self.save_settings();
-            }
-            Member::Agent(key) => {
-                if let Some(index) = self.core.agent_index(key) {
-                    self.core.agents[index].icon = avatar;
-                    self.save_agent(index);
-                }
-            }
-        }
-    }
-
     /// 選んでもらった画像を取り込んで、メンバーのアイコンにします。
     fn import_avatar(&mut self, member: &Member, source: &Path) {
         if let Some(avatar) = self.import_avatar_image(source) {
@@ -3044,46 +2985,6 @@ impl TanacodeApp {
                 None
             }
         }
-    }
-
-    /// 自分の名前を変えます（空なら既定の名前）。エージェントと重なる名前や使えない名前なら、変えずに理由を出します。
-    /// 過去の投稿とメンションの相手は名前ではなく「自分」（`Member::User`）として残しているので、新しい名前で表示されます。
-    fn rename_user(&mut self, name: &str) -> bool {
-        match self.check_user_name(name) {
-            Ok(name) => {
-                if name != self.core.user_name() {
-                    self.core.settings.rename_user(name);
-                    self.save_settings();
-                    // 案内の欄に残った書きかけや候補で、決めた名前を上書きしない。
-                    self.profile_step.close();
-                }
-                true
-            }
-            Err(problem) => {
-                self.notify_error(problem);
-                false
-            }
-        }
-    }
-
-    /// まだ使っていないチャンネルの名前（general、channel-2、…）。
-    fn next_channel_name(&self) -> String {
-        (1..)
-            .map(|n| {
-                if n == 1 {
-                    "general".to_owned()
-                } else {
-                    format!("channel-{n}")
-                }
-            })
-            .find(|name| {
-                !self
-                    .core
-                    .channels
-                    .iter()
-                    .any(|channel| &channel.name == name)
-            })
-            .unwrap_or_default()
     }
 
     /// 投稿の書き手の見分け（名前の右のタグ）。`master` はチャンネルマスターのキー。
@@ -3361,7 +3262,7 @@ impl TanacodeApp {
             .and_then(|agent| agent.workspace.clone())
             .or_else(|| settings_workspace(&self.core.settings));
         let draft = ChannelDraft {
-            name: self.next_channel_name(),
+            name: self.core.next_channel_name(),
             workspace,
             ..ChannelDraft::default()
         };
@@ -3405,7 +3306,7 @@ impl TanacodeApp {
         }
         self.picker.opened(picker::Form::ChannelDraft);
         self.channel_draft = Some(ChannelDraft {
-            name: self.next_channel_name(),
+            name: self.core.next_channel_name(),
             workspace,
             master,
             ..ChannelDraft::default()
@@ -3538,81 +3439,10 @@ impl TanacodeApp {
             .collect()
     }
 
-    /// ダイアログの中身でチャンネルを作り、チャンネルマスターと参加者のエージェントを作って選びます。
-    /// 作れないときは、理由の文言のキーを返します（何も作りません）。
-    /// チャンネルを作る窓の 1 段目（名前・フォルダ・マスター）を確かめ、名前と作業フォルダを返す。
-    fn check_channel_draft(&self, draft: &ChannelDraft) -> Result<(String, PathBuf), &'static str> {
-        let name = draft.name.trim().trim_start_matches('#').to_owned();
-        if !channel::valid_name(&name) {
-            return Err("channel_name_invalid");
-        }
-        if self
-            .core
-            .channels
-            .iter()
-            .any(|channel| channel.name == name)
-        {
-            return Err("channel_name_taken");
-        }
-        let Some(workspace) = draft.workspace.clone().filter(|path| path.is_dir()) else {
-            return Err("channel_folder_choose");
-        };
-        if let Some(id) = &draft.master
-            && self.core.template(id).is_none()
-        {
-            return Err("template_missing");
-        }
-        Ok((name, workspace))
-    }
-
     fn create_channel_with(&mut self, draft: &ChannelDraft) -> Result<usize, &'static str> {
         let index = self.make_channel(draft)?;
         self.select_channel(index);
         Ok(index)
-    }
-
-    /// `create_channel_with` の中身。作ったチャンネルを選ばず、見ている画面は変えません（スマホからの作成でも使う）。
-    fn make_channel(&mut self, draft: &ChannelDraft) -> Result<usize, &'static str> {
-        let (name, workspace) = self.check_channel_draft(draft)?;
-        let index = self.on_core(|core| {
-            core.add_channel(name, workspace, draft.master.as_deref(), &draft.members)
-        });
-        Ok(index)
-    }
-
-    /// エージェントの今の設定（名前・人格・アイコン・接続とモデル・ツール）を、新しいテンプレとして残します。
-    /// 同じ名前のテンプレがあれば、それを書き換えます。
-    fn save_as_template(&mut self, index: usize) {
-        let agent = &self.core.agents[index];
-        let now = store::now_secs();
-        // 番号の付いた名前（reviewer-2）は、もとの名前のテンプレにする。
-        let name = template_base_name(&agent.name);
-        let existing = self.core.templates.iter().position(|t| t.name == name);
-        let template = StoredTemplate {
-            id: existing
-                .map(|position| self.core.templates[position].id.clone())
-                .unwrap_or_else(store::new_id),
-            name,
-            persona: agent.persona.clone(),
-            persona_prompt: agent.persona_prompt.clone(),
-            icon: agent.icon.as_ref().map(Avatar::id),
-            connection_id: agent.connection.as_ref().map(|(id, _)| id.clone()),
-            model: agent.connection.as_ref().map(|(_, model)| model.clone()),
-            builtins_off: agent.builtins.off(),
-            context_size: agent.context_size,
-            effort: agent.effort.clone(),
-            created_at: existing
-                .map(|position| self.core.templates[position].created_at)
-                .unwrap_or(now),
-            updated_at: now,
-        };
-        let text = self
-            .core
-            .l
-            .t("template_saved")
-            .replace("{name}", &template.name);
-        self.notify_ok(text);
-        self.store_template(template);
     }
 
     /// テンプレを一覧に入れ（同じ ID なら置き換え）、書きます。書けたか（書けなくても、開いている間は一覧に残す）。
@@ -3633,73 +3463,6 @@ impl TanacodeApp {
         self.command(Command::DeleteTemplate { id: id.to_owned() })
     }
 
-    /// 人の操作でチャンネルをアーカイブし、「元に戻す」付きのトーストを出します（確認は出さない）。
-    fn archive_channel_with_undo(&mut self, index: usize) {
-        let id = self.core.channels[index].id.clone();
-        let name = self.core.channels[index].name.clone();
-        self.archive_channel(index);
-        if !self.core.channels.iter().any(|channel| channel.id == id) {
-            let text = self.core.l.t("archived_channel").replace("{name}", &name);
-            self.toasts.undoable(
-                Icon::Archive,
-                text,
-                UndoAction::ArchivedChannel {
-                    id,
-                    position: index,
-                },
-            );
-        }
-    }
-
-    /// アーカイブしたチャンネルか、チャンネル（ID）のエージェントを、データベースから読んで並べます（新しく閉じた順）。
-    fn archived(&self, kind: &ArchiveKind) -> Archived {
-        let mut agents: Vec<(u64, String, String)> = match kind {
-            ArchiveKind::Channels => Vec::new(),
-            ArchiveKind::Agents(channel) => self
-                .core
-                .db
-                .as_ref()
-                .and_then(|db| db.load_agents().ok())
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|stored| match self.core.agent_index(&stored.id) {
-                    Some(index) => {
-                        self.core.agents[index].archived
-                            && self.core.agents[index].channel == *channel
-                    }
-                    None => stored.archived && stored.channel == *channel,
-                })
-                .map(|stored| {
-                    let name = self
-                        .core
-                        .agent_index(&stored.id)
-                        .map(|index| self.core.agents[index].name.clone())
-                        .unwrap_or(stored.name);
-                    (stored.updated_at, stored.id, name)
-                })
-                .collect(),
-        };
-        let mut channels: Vec<(u64, String, String)> = match kind {
-            ArchiveKind::Agents(_) => Vec::new(),
-            ArchiveKind::Channels => self.core.closed_archived_channels(),
-        };
-        agents.sort_by_key(|item| std::cmp::Reverse(item.0));
-        channels.sort_by_key(|item| std::cmp::Reverse(item.0));
-        let strip = |list: Vec<(u64, String, String)>| {
-            list.into_iter().map(|(_, id, name)| (id, name)).collect()
-        };
-        let worktrees = agents
-            .iter()
-            .filter(|(_, key, _)| self.core.archived_worktree(key).is_some())
-            .map(|(_, key, _)| key.clone())
-            .collect();
-        Archived {
-            agents: strip(agents),
-            channels: strip(channels),
-            worktrees,
-        }
-    }
-
     /// アーカイブしたチャンネルを一覧に戻します。開いているチャンネルと名前が重なれば、番号を付けます。
     /// 一緒にアーカイブしたエージェント（チャンネルを閉じたときのメンバー）も戻します。
     /// 消している最中で断ったときは、待つよう知らせます（知らせは 1 つだけ）。
@@ -3711,30 +3474,6 @@ impl TanacodeApp {
                 false
             }
             Err(RestoreRefusal::Unavailable) => false,
-        }
-    }
-
-    /// チャンネルを完了として閉じ、そのエージェントも一緒にアーカイブします。
-    /// エージェントのだれかが動いている間は閉じません。
-    fn archive_channel(&mut self, index: usize) {
-        if !self.on_core(|core| core.archive_channel(index)) {
-            return;
-        }
-        if matches!(self.view(), View::Agent(current) if self.core.agents[current].archived) {
-            self.set_view(View::Channel(index));
-        }
-        // 見ているチャンネルを閉じるなら、スレッドからも離れる（ほかのチャンネルが残らないときも）。
-        let viewed = self.view() == View::Channel(index);
-        if viewed {
-            self.leave_thread();
-        }
-        // 閉じたものは一覧から外す（データは残す）。
-        self.core.channels.remove(index);
-        if self.core.channels.is_empty() {
-            // 最初の案内に戻り、そこからダイアログで作る。
-            self.set_view(View::Channel(0));
-        } else if viewed {
-            self.show_channel(0, true);
         }
     }
 
@@ -5310,6 +5049,34 @@ impl TanacodeApp {
         }
     }
 
+    /// チャンネル `closed` を一覧の `position` 番目から外したので、見ていたら表示を移します。
+    fn leave_closed_channel(&mut self, closed: &str, position: usize) {
+        // 見ている場所は ID で持つので、外した後の一覧にあるかで決める。
+        let viewed = match &self.view {
+            OpenView::Channel(Some(id)) if id == closed => true,
+            // まだ選んでいないか、一覧に無いチャンネルなら、最初の物を出していた。
+            OpenView::Channel(id) => {
+                let found = id.as_deref().and_then(|id| self.core.channel_index(id));
+                found.is_none() && position == 0
+            }
+            OpenView::Agent(key) => self
+                .core
+                .agent_index(key)
+                .is_some_and(|index| self.core.agents[index].archived),
+            OpenView::Inbox | OpenView::Threads | OpenView::Drafts => false,
+        };
+        // 見ているチャンネルを閉じたら、スレッドからも離れる（ほかのチャンネルが残らないときも）。
+        if viewed {
+            self.leave_thread();
+        }
+        if self.core.channels.is_empty() {
+            // 最初の案内に戻り、そこからダイアログで作る。
+            self.set_view(View::Channel(0));
+        } else if viewed {
+            self.show_channel(0, true);
+        }
+    }
+
     /// `select_channel` の中身。`moved` は、今まで見ていた所と違うチャンネルへ移るか。一覧の出し入れ（アーカイブと
     /// 「元に戻す」）のあとは、同じ位置に違うチャンネルが来るので、位置では決めず、呼ぶ側が渡します。
     fn show_channel(&mut self, index: usize, moved: bool) {
@@ -5446,7 +5213,7 @@ impl TanacodeApp {
     /// 人の操作と同じく、作れなかった理由と注意をトーストで知らせます（テストから使う）。
     #[cfg(test)]
     fn invite_new_agent(&mut self, channel: usize, persona: Option<Persona>, name: Option<String>) {
-        let result = self.try_invite_new_agent(channel, persona, name);
+        let result = self.on_core(|core| core.try_invite_new_agent(channel, persona, name));
         self.on_core(|core| core.notify_invited(result));
     }
 
@@ -7636,7 +7403,7 @@ impl TanacodeApp {
                 self.archive_window = if self.archive_window_is(&kind) {
                     None
                 } else {
-                    let list = self.archived(&kind);
+                    let list = self.core.archived(&kind);
                     Some((kind, list))
                 };
             }
@@ -10423,8 +10190,10 @@ impl TanacodeApp {
                 .as_deref()
                 .and_then(|effort| provider::clean_effort(profile.kind, effort))
         }) {
-            Some(effort) => self.effort_label(&effort),
-            None => self.effort_follow_label(using.as_ref().map(|(profile, _)| profile.kind)),
+            Some(effort) => self.core.effort_label(&effort),
+            None => self
+                .core
+                .effort_follow_label(using.as_ref().map(|(profile, _)| profile.kind)),
         };
         let context_text = match self.core.agents[index].context_size {
             Some(size) => short_tokens(size),
@@ -10673,19 +10442,6 @@ impl TanacodeApp {
     /// 予約の一覧の控え（予約の版が変わったときだけ、変わった行を読み直す。変わり目の記録が届かないときは全部）。
     fn refresh_schedule_cache(&mut self) {
         self.on_core(Core::refresh_schedule_cache);
-    }
-
-    /// 自動の再開の設定を変えます。切ったら待っている再開の予約をすべて取り消し、止めていた受け箱を動かします。
-    fn set_usage_resume(&mut self, on: bool) {
-        if on == self.core.settings.usage_resume {
-            return;
-        }
-        self.core.settings.usage_resume = on;
-        if !on {
-            // 止めていた受け箱を動かす。
-            self.core.resume_inbox |= self.core.cancel_usage_resumes(None);
-        }
-        self.save_settings();
     }
 
     /// 利用枠からの再開を待っているエージェントと、その時刻（左の一覧の印）。
@@ -12481,7 +12237,7 @@ impl TanacodeApp {
             } else {
                 // アーカイブしたチャンネルは開けないので、戻せるアーカイブの窓を開く。
                 let kind = ArchiveKind::Channels;
-                let list = self.archived(&kind);
+                let list = self.core.archived(&kind);
                 self.archive_window = Some((kind, list));
             }
         }
@@ -14141,18 +13897,6 @@ impl TanacodeApp {
         Some((channel.id.clone(), channel.name.clone()))
     }
 
-    /// 書き手・担当の ID を、画面に出す名前にします。
-    fn overview_who(&self, id: &str) -> String {
-        if id == channel_memo::USER {
-            return self.core.user_name().to_owned();
-        }
-        self.core
-            .agents
-            .iter()
-            .find(|agent| agent.key == id)
-            .map_or_else(|| id.to_owned(), |agent| agent.name.clone())
-    }
-
     /// 概要のタブ。チャンネルのメモ（目的・覚えておくこと・進み具合・残り・あなたに頼むこと）を一望します。
     /// 人はカードを足し、書き換え、チェックし、消せます。進み具合はエージェントが自分で書くので、足す欄を出しません。
     fn overview_tab(&mut self, ui: &mut Ui) {
@@ -14206,14 +13950,14 @@ impl TanacodeApp {
         for card in &self.overview_view.cards {
             for id in std::iter::once(&card.author).chain(card.assignee.as_ref()) {
                 if !names.contains_key(id) {
-                    names.insert(id.clone(), self.overview_who(id));
+                    names.insert(id.clone(), self.core.overview_who(id));
                 }
             }
         }
         for notes in self.overview_view.open.values() {
             for note in notes {
                 if !names.contains_key(&note.author) {
-                    names.insert(note.author.clone(), self.overview_who(&note.author));
+                    names.insert(note.author.clone(), self.core.overview_who(&note.author));
                 }
             }
         }
@@ -15118,7 +14862,7 @@ impl TanacodeApp {
                 SelectItem::new(
                     Some((*effort).to_owned()),
                     Mark::Effort(widgets::effort_level(index, efforts.len())),
-                    self.effort_label(effort),
+                    self.core.effort_label(effort),
                 )
                 .short(*effort)
             }));
@@ -15332,26 +15076,6 @@ impl TanacodeApp {
             }
         }
         self.connection_form = Some(form);
-    }
-
-    /// エフォートを決めていないときの表示（「設定の既定に合わせる（high）」のように、今の既定を添える）。
-    fn effort_follow_label(&self, kind: Option<ProviderKind>) -> String {
-        let value = match kind.and_then(|kind| self.core.default_effort(kind)) {
-            // 括弧の中なので、値だけを出す（「high（高）」のように括弧を重ねない）。
-            Some(effort) => effort,
-            None => self.core.l.t("effort_default"),
-        };
-        self.core
-            .l
-            .t("effort_follow_default")
-            .replace("{effort}", &value)
-    }
-
-    /// エフォートの値の表示名（`effort_level_<値>`。文言が無ければ値のまま）。
-    fn effort_label(&self, effort: &str) -> String {
-        let key = format!("effort_level_{effort}");
-        let text = self.core.l.t(&key);
-        if text == key { effort.to_owned() } else { text }
     }
 
     /// CLI で動く接続にログインします。Claude Code は接続の設定フォルダを渡した `claude auth login`、
@@ -15576,60 +15300,61 @@ impl TanacodeApp {
         self.on_core(|core| core.publish_to_phone(now, selected));
     }
 
-    /// スマホからの操作を 1 つ行い、返事をします。コアが行わなかった操作だけを、画面側で行います。
+    /// スマホからの操作を 1 つ行い、返事をします（`Core::apply_remote_command`）。
     fn apply_remote_command(&mut self, command: crate::remote_app::Command, now: f64) {
         let shown = self.shown_at(now);
-        let left = self.on_core(|core| core.apply_remote_command(command, &shown));
-        if let Some(command) = left {
-            self.apply_screen_command(command, now);
+        self.on_core(|core| core.apply_remote_command(command, &shown));
+    }
+
+    /// スマホが作業フォルダ `folder` のファイルを変えたことを、エディタとエクスプローラーに反映します。
+    fn files_changed(&mut self, folder: Option<PathBuf>, change: &crate::remote_contents::Change) {
+        use crate::remote_contents::Change;
+        // 名前を変えたものは、Mac で見ている作業フォルダが違っても、タブを付け替える（作業フォルダを切り替えても
+        // 保存していない変更のあるタブは残るので、古いパスのままにしない）
+        if let Change::Renamed { from, to } = change
+            && let Some(root) = &folder
+        {
+            self.editor.renamed(root, from, to);
+        }
+        // エクスプローラーとエディタが見ているのが、同じ作業フォルダのときだけ伝える（ほかの作業フォルダなら、切り替えた
+        // ときに読み直される）。作業台が見ているフォルダ（チャンネルを見ている間はチャンネルのフォルダ）と、正規化して比べる。
+        let shown = self.workbench_folder();
+        if !same_folder(folder.as_deref(), shown.as_deref()) {
+            return;
+        }
+        // ゴミ箱に入れたものは、Mac のエクスプローラーで入れたときと同じくツリーから外す
+        match change {
+            Change::Renamed { .. } => {}
+            // タブは読み直しで閉じる（Mac で保存していない変更のあるタブは、捨てずに残す）
+            Change::Trashed(path) => self.explorer.trashed(path),
+            Change::Wrote(_) | Change::Created(_) | Change::Git => {}
+        }
+        self.explorer.refresh();
+        self.editor.reload();
+    }
+
+    /// スマホに頼まれた図を描くのを進めます（毎フレーム呼ぶ）。
+    fn pump_phone_diagrams(&mut self, now: f64) {
+        if !self.phone_diagrams.is_empty() {
+            self.phone_diagrams.pump(&self.ctx, now);
         }
     }
 
-    fn apply_screen_command(&mut self, command: ScreenCommand, now: f64) {
-        match command {
-            ScreenCommand::Definition(request) => self.answer_definition_request(&request),
-            ScreenCommand::Member(request) => self.answer_member_request(&request),
-            ScreenCommand::Agent(request) => self.answer_agent_request(&request, now),
-            ScreenCommand::Channel(request) => self.answer_channel_request(&request),
-            ScreenCommand::Me(request) => self.answer_me_request(&request, now),
-            ScreenCommand::Memo(request) => self.answer_memo_request(&request),
-            ScreenCommand::Code(request) => self.answer_code_request(&request, now),
-            ScreenCommand::Settings(request) => self.answer_settings_request(&request, now),
-            ScreenCommand::Import(request) => self.answer_import_request(&request),
-            ScreenCommand::FilesChanged { agent, change } => {
-                use crate::remote_contents::Change;
-                // エクスプローラーとエディタが見ているのが、変えたエージェントの（チャンネルとスレッドで開いたファイルなら、
-                // チャンネルの）作業フォルダのときだけ伝える（ほかの作業フォルダなら、切り替えたときに読み直される）。
-                let folder = match crate::remote_app::PhonePlace::parse(&agent) {
-                    Some(place) => self.core.phone_workspace(&place).map(|found| found.root),
-                    None => match self.core.live_agent(&agent) {
-                        Some(index) => self.core.agents[index].workspace.clone(),
-                        None => return,
-                    },
-                };
-                // 名前を変えたものは、Mac で見ている作業フォルダが違っても、タブを付け替える（作業フォルダを切り替えても
-                // 保存していない変更のあるタブは残るので、古いパスのままにしない）
-                if let Change::Renamed { from, to } = &change
-                    && let Some(root) = &folder
-                {
-                    self.editor.renamed(root, from, to);
-                }
-                self.core.post_files.get_mut().refresh();
-                // 作業台が見ているフォルダ（チャンネルを見ている間はチャンネルのフォルダ）と、正規化して比べる。
-                let shown = self.workbench_folder();
-                if !same_folder(folder.as_deref(), shown.as_deref()) {
-                    return;
-                }
-                // ゴミ箱に入れたものは、Mac のエクスプローラーで入れたときと同じくツリーから外す
-                match &change {
-                    Change::Renamed { .. } => {}
-                    // タブは読み直しで閉じる（Mac で保存していない変更のあるタブは、捨てずに残す）
-                    Change::Trashed(path) => self.explorer.trashed(path),
-                    Change::Wrote(_) | Change::Created(_) | Change::Git => {}
-                }
-                self.explorer.refresh();
-                self.editor.reload();
-            }
+    /// 図の絵。描くのは Mac の内蔵ブラウザなので、描き終わるまで `loading` を返し、スマホが聞き直します。
+    fn diagram_for_phone(&mut self, source: &str) -> serde_json::Value {
+        use base64::Engine;
+        use serde_json::json;
+        let now = self.screen_now();
+        let texts = self.diagram_texts();
+        let drawn = self.phone_diagrams.png(source, now, &texts);
+        self.phone_diagrams.pump(&self.ctx, now);
+        match drawn {
+            None => json!({ "state": "loading" }),
+            Some(Ok(png)) => json!({
+                "state": "ready",
+                "data": base64::engine::general_purpose::STANDARD.encode(png),
+            }),
+            Some(Err(reason)) => json!({ "state": "refused", "reason": reason }),
         }
     }
 
@@ -16639,151 +16364,13 @@ impl TanacodeApp {
     /// 作成を押すまで保存しないので、閉じればなにも残りません。
     fn new_template(&mut self) {
         let kept = self.kept_drafts.new_profile.take();
-        let draft = kept.unwrap_or_else(|| self.blank_template(store::new_id()));
-        let imports = self.persona_imports();
+        let draft = kept.unwrap_or_else(|| self.core.blank_template(store::new_id()));
+        let imports = self.core.persona_imports();
         self.open_agent_profile(&draft.id);
         if let Some(profile) = &mut self.agent_profile {
             profile.draft = Some(draft);
             profile.imports = imports;
         }
-    }
-
-    /// 作る前の、空の下書き（名前は空いているもの）。Mac の窓とスマホの画面で同じ物から始める。
-    fn blank_template(&self, id: String) -> StoredTemplate {
-        let now = store::now_secs();
-        // 最初の 1 つは、どの接続とモデルで動くかを見て選べるよう、既定の接続とモデルを選んだ状態で始める。
-        let first = self
-            .core
-            .default_connection()
-            .filter(|_| self.core.templates.is_empty())
-            .map(|profile| profile.id.clone());
-        let model = first
-            .is_some()
-            .then(|| self.core.model.trim().to_owned())
-            .filter(|model| !model.is_empty());
-        StoredTemplate {
-            id,
-            name: self.unique_template_name("agent"),
-            persona: None,
-            persona_prompt: String::new(),
-            icon: None,
-            connection_id: first,
-            model,
-            builtins_off: Vec::new(),
-            context_size: None,
-            effort: None,
-            created_at: now,
-            updated_at: now,
-        }
-    }
-
-    /// 名前 `name` を、`id` のほかの定義が使っているか。
-    fn template_name_taken(&self, id: &str, name: &str) -> bool {
-        self.core
-            .templates
-            .iter()
-            .any(|other| other.id != id && other.name == name)
-    }
-
-    /// テンプレの名前に `base` を使えなければ、`base-2`・`base-3`… の空いているもの。
-    fn unique_template_name(&self, base: &str) -> String {
-        (1..)
-            .map(|n| {
-                if n == 1 {
-                    base.to_owned()
-                } else {
-                    format!("{base}-{n}")
-                }
-            })
-            .find(|name| {
-                !self
-                    .core
-                    .templates
-                    .iter()
-                    .any(|template| &template.name == name)
-            })
-            .unwrap_or_default()
-    }
-
-    /// 下書きに取り込める定義を読みます。ホーム（`~/.claude/agents`）と、各チャンネルの作業フォルダ
-    /// （`.tanacode/agents`・`.claude/agents`）から。同じフォルダは 1 度だけ読みます。
-    fn persona_imports(&self) -> Vec<PersonaImport> {
-        let home = std::env::var_os("HOME")
-            .filter(|home| !home.is_empty())
-            .map(PathBuf::from);
-        let mut roots: Vec<PathBuf> = home.iter().cloned().collect();
-        for channel in &self.core.channels {
-            if let Some(workspace) = &channel.workspace
-                && !roots.contains(workspace)
-            {
-                roots.push(workspace.clone());
-            }
-        }
-        let mut imports = Vec::new();
-        for root in roots {
-            let shown = match &home {
-                Some(home) if root == *home => "~".to_owned(),
-                _ => root.to_string_lossy().into_owned(),
-            };
-            for persona in crate::persona::load(&root) {
-                // プラグインのエージェントは置き場をプラグインの名前で出し、どのフォルダから読んでも 1 度だけ並べる。
-                let folder = match &persona.plugin {
-                    Some(plugin) => self
-                        .core
-                        .l
-                        .t("persona_import_plugin")
-                        .replace("{plugin}", plugin),
-                    None => format!("{shown}/{}", persona.source),
-                };
-                if persona.plugin.is_some()
-                    && imports.iter().any(|known: &PersonaImport| {
-                        known.persona.plugin == persona.plugin && known.persona.name == persona.name
-                    })
-                {
-                    continue;
-                }
-                imports.push(PersonaImport { folder, persona });
-            }
-        }
-        imports
-    }
-
-    /// ファイルの定義を下書きに写します（名前・指示・モデル・エフォート）。
-    /// モデルは Claude Code 用の書き方なので、Claude Code の接続があればそれで使い、無ければ既定のままにします。
-    fn import_persona(&self, draft: &mut StoredTemplate, persona: &crate::persona::Persona) {
-        // ID を変えて、名前の欄に残った入力の控えを捨て、取り込んだ名前を出す。
-        draft.id = store::new_id();
-        // プラグインのエージェントの `:` は、`@` でメンションできる字にする。
-        draft.name = self.unique_template_name(&persona.agent_name_base());
-        draft.persona_prompt = persona.prompt.clone();
-        let claude = self
-            .core
-            .settings
-            .connections
-            .iter()
-            .find(|profile| profile.kind == ProviderKind::Claude);
-        let model = claude.map(|_| persona.model_for(ProviderKind::Claude, ""));
-        match (claude, model.filter(|model| !model.is_empty())) {
-            (Some(profile), Some(model)) => {
-                draft.connection_id = Some(profile.id.clone());
-                draft.model = Some(model);
-            }
-            _ => {
-                draft.connection_id = None;
-                draft.model = None;
-            }
-        }
-        let kind = draft
-            .connection_id
-            .as_deref()
-            .and_then(|id| self.core.connection_profile(id))
-            .or_else(|| self.core.default_connection())
-            .map(|profile| profile.kind);
-        draft.effort = persona
-            .effort
-            .as_deref()
-            .zip(kind)
-            .and_then(|(effort, kind)| provider::clean_effort(kind, effort));
     }
 
     /// テンプレのプロフィールの窓を開きます。「チャンネルに追加」は、見ているチャンネルを選んでおく。
@@ -16863,7 +16450,7 @@ impl TanacodeApp {
                     self.core
                         .name_taken(&input, &self.core.agents[index].channel, Some(index))
                 }
-                None => self.template_name_taken(&template.id, &input),
+                None => self.core.template_name_taken(&template.id, &input),
             };
             let valid = channel::valid_name(&input) && !taken;
             if response.changed() {
@@ -16934,7 +16521,7 @@ impl TanacodeApp {
         {
             edited.effort = None;
         }
-        let efforts = self.effort_items(kind, self.effort_follow_label(kind));
+        let efforts = self.effort_items(kind, self.core.effort_follow_label(kind));
         let texts = PickerStrings::new(&self.core.l);
         let mut model = edited.model.clone();
         let mut effort = edited.effort.clone();
@@ -17091,39 +16678,6 @@ impl TanacodeApp {
         self.channel_edit = Some(editing);
     }
 
-    /// チャンネルの名前と作業フォルダを変えます。使えない名前なら何も変えず、理由の文言のキーを返します。
-    fn apply_channel_edit(
-        &mut self,
-        index: usize,
-        name: &str,
-        workspace: Option<PathBuf>,
-    ) -> Result<(), &'static str> {
-        let name = name.trim().trim_start_matches('#');
-        if !channel::valid_name(name) {
-            return Err("channel_name_invalid");
-        }
-        let id = &self.core.channels[index].id;
-        if self
-            .core
-            .channels
-            .iter()
-            .any(|channel| &channel.id != id && channel.name == name)
-        {
-            return Err("channel_name_taken");
-        }
-        if self.core.channels[index].name != name {
-            self.core.channels[index].name = name.to_owned();
-            self.core.channels[index].updated_at = store::now_secs();
-            self.save_channel(index);
-        }
-        if let Some(path) = workspace
-            && self.core.channels[index].workspace.as_ref() != Some(&path)
-        {
-            self.set_channel_folder(index, path);
-        }
-        Ok(())
-    }
-
     /// チャンネルのエージェントを直すダイアログを開きます（左の一覧の鉛筆・設定タブの「編集」）。
     fn open_agent_edit(&mut self, index: usize) {
         let Some(agent) = self.core.agents.get(index) else {
@@ -17199,39 +16753,6 @@ impl TanacodeApp {
         }
         editing.draft = edited;
         self.agent_edit = Some(editing);
-    }
-
-    /// 編集のダイアログの中身を、エージェントに写して保存します。
-    fn apply_agent_edit(&mut self, index: usize, edited: &StoredTemplate) {
-        if edited.name != self.core.agents[index].name && !self.rename_agent(index, &edited.name) {
-            return;
-        }
-        let connection = edited
-            .connection_id
-            .clone()
-            .filter(|id| !id.is_empty())
-            .zip(
-                edited
-                    .model
-                    .clone()
-                    .filter(|model| !model.trim().is_empty()),
-            );
-        if connection != self.core.agents[index].connection {
-            self.set_agent_connection(index, connection);
-        }
-        let agent = &mut self.core.agents[index];
-        if edited.persona_prompt != agent.persona_prompt {
-            // 指示を直したら、定義のファイルから読み直さず、直した指示を使う。
-            agent.persona_prompt = edited.persona_prompt.clone();
-            agent.persona = None;
-        }
-        agent.effort = edited.effort.clone();
-        if edited.context_size != agent.context_size {
-            agent.context_size = edited.context_size;
-            // 決め直した大きさを、次の依頼を待たずに画面と圧縮の目安に使う。
-            agent.context_window = None;
-        }
-        self.save_agent(index);
     }
 
     /// テンプレのプロフィールの窓。設定を直して保存し、チャンネルにテンプレからエージェントを追加します。
@@ -17435,7 +16956,7 @@ impl TanacodeApp {
                 return;
             }
             if let Some(import) = imported.and_then(|index| profile.imports.get(index)) {
-                self.import_persona(&mut edited, &import.persona);
+                self.core.import_persona(&mut edited, &import.persona);
             }
             profile.draft = Some(edited);
             self.agent_profile = Some(profile);
@@ -17867,21 +17388,6 @@ impl TanacodeApp {
                 self.open_agent_profile(&id);
             }
             self.add_agents = Some(adding);
-        }
-    }
-
-    /// 「エージェントを追加」で選んだもとから、チャンネルにエージェントを 1 人作ります。作れたら、その位置を返します。
-    fn add_choice(
-        &mut self,
-        channel: usize,
-        choice: &InviteChoice,
-        personas: &[Persona],
-    ) -> Result<Invited, String> {
-        match choice {
-            InviteChoice::Persona(persona) => {
-                self.try_invite_new_agent(channel, personas.get(*persona).cloned(), None)
-            }
-            InviteChoice::Template(template) => self.try_add_member(channel, Some(template), None),
         }
     }
 
@@ -18356,17 +17862,6 @@ impl TanacodeApp {
         self.save_settings();
     }
 
-    /// 内蔵ブラウザでエージェントに確認なしで許す先を、そろえて保存し、内蔵ブラウザにもすぐ効かせます
-    /// （tanacode の setBrowserHosts）。書き方の違うものがあれば、保存せずにその入力を返します。
-    fn set_browser_hosts(&mut self, hosts: &[String]) -> Result<(), Vec<String>> {
-        self.core.settings.browser_hosts = crate::browser_hosts::clean(hosts)?;
-        self.core
-            .browsers
-            .set_hosts(&self.core.settings.browser_hosts);
-        self.save_settings();
-        Ok(())
-    }
-
     /// 内蔵ブラウザでエージェントに許す先（tanacode の BrowserHostsEditor）: 説明・既定の先（外せない）・
     /// 足した先（外すと取り消しのトースト）・足す欄。
     fn browser_hosts_section(&mut self, ui: &mut Ui, width: f32) {
@@ -18643,89 +18138,6 @@ impl TanacodeApp {
         }
     }
 
-    /// 古いアーカイブを消す日数の名前（今なら消える数があれば添える）。
-    fn retention_label(
-        &self,
-        retention: crate::archive_retention::Retention,
-        preview: &crate::archive_retention::Preview,
-    ) -> String {
-        let text = match retention.days() {
-            Some(days) => self
-                .core
-                .l
-                .t("archive_retention_days")
-                .replace("{count}", &days.to_string()),
-            None => self.core.l.t("archive_retention_never"),
-        };
-        let count = preview.counts[retention.index()];
-        if count == 0 {
-            return text;
-        }
-        let would = self.core.l.t("archive_retention_would_delete");
-        format!("{text} · {}", would.replace("{count}", &count.to_string()))
-    }
-
-    /// 古いアーカイブを消す設定の下に出す文（決まり・次に消えるもの・残すもの）。
-    fn retention_lines(&self, preview: &crate::archive_retention::Preview) -> Vec<String> {
-        use crate::archive_retention::Hold;
-        let separator = self.core.l.t("list_separator");
-        let mut lines = vec![self.core.l.t("archive_retention_help")];
-        if !preview.names.is_empty() {
-            // 名前はチャンネルなら `#名前`、エージェントなら `@名前` の形で届く。
-            lines.push(
-                self.core
-                    .l
-                    .t("archive_retention_next")
-                    .replace(
-                        "{delay}",
-                        &crate::archive_retention::first_delay_minutes().to_string(),
-                    )
-                    .replace(
-                        "{interval}",
-                        &crate::archive_retention::interval_hours().to_string(),
-                    )
-                    .replace("{names}", &preview.names.join(&separator)),
-            );
-        }
-        // 消す頃だが残すものを、わけごとの数で出す（作業中・予約・用意中・読み込んだまま・時刻が読めない）。
-        let held: Vec<String> = Hold::ALL
-            .iter()
-            .filter(|hold| preview.held[hold.index()] > 0)
-            .map(|hold| {
-                self.core
-                    .l
-                    .t(hold.label_key())
-                    .replace("{count}", &preview.held[hold.index()].to_string())
-            })
-            .collect();
-        if !held.is_empty() {
-            lines.push(
-                self.core
-                    .l
-                    .t("archive_retention_held")
-                    .replace("{reasons}", &held.join(&separator)),
-            );
-        }
-        lines
-    }
-
-    /// 古いアーカイブを消す設定を変えます。すぐには消さず、少し置いてから片付けます（名前を見て戻せる間を置く）。
-    fn set_archive_retention(
-        &mut self,
-        chosen: Option<crate::archive_retention::Retention>,
-        now: f64,
-    ) {
-        if chosen == self.core.settings.archive_retention {
-            return;
-        }
-        self.core.settings.archive_retention = chosen;
-        self.save_settings();
-        self.core.prune_preview.forget();
-        // 投稿の検索が覚えているアーカイブしたチャンネルも読み直す。
-        self.post_search.forget_archived();
-        self.core.archive_prune_at = Some(now + crate::archive_retention::FIRST_DELAY_SECS);
-    }
-
     /// 古いアーカイブを消す設定: 日数（7・30・90・消さない）。消す前に何が消えるか分かるよう、選ぶ一覧の日数ごとに
     /// 今なら消える数を添え、今の設定で消えるチャンネルの名前を下に並べます。選んでから `FIRST_DELAY_SECS` のあとに消す
     /// （すぐには消さず、名前を見て戻せる間を置く）。
@@ -18739,7 +18151,7 @@ impl TanacodeApp {
         let items = Retention::ALL
             .iter()
             .map(|&retention| {
-                let text = self.retention_label(retention, &preview);
+                let text = self.core.retention_label(retention, &preview);
                 SelectItem::new(Some(retention), Mark::None, text)
             })
             .collect();
@@ -18758,7 +18170,7 @@ impl TanacodeApp {
             .width(width)
             .current_label(label)
             .show(ui, &mut chosen);
-        for line in self.retention_lines(&preview) {
+        for line in self.core.retention_lines(&preview) {
             ui.add(Prose::new(
                 RichText::new(line).small().color(theme::TEXT_SECONDARY),
             ));
@@ -19424,7 +18836,7 @@ impl TanacodeApp {
         });
         if response.close {
             cancel = true;
-            let written = draft.adding || draft.name != self.next_channel_name();
+            let written = draft.adding || draft.name != self.core.next_channel_name();
             if response.escaped && written {
                 draft.problem = None;
                 self.kept_drafts.channel = Some(draft.clone());
@@ -19437,7 +18849,7 @@ impl TanacodeApp {
             return;
         }
         if next {
-            match self.check_channel_draft(&draft) {
+            match self.core.check_channel_draft(&draft) {
                 Ok(_) => {
                     draft.problem = None;
                     draft.adding = true;
@@ -20034,17 +19446,17 @@ impl TanacodeApp {
         let mut list = list;
         if let Some(key) = cleanup_worktree {
             self.cleanup_worktree(&key);
-            list = self.archived(&kind);
+            list = self.core.archived(&kind);
         }
         if let Some(id) = restore_channel
             && self.restore_channel(&id)
         {
-            list = self.archived(&kind);
+            list = self.core.archived(&kind);
         }
         if let Some(key) = restore_agent
             && self.restore_agent(&key)
         {
-            list = self.archived(&kind);
+            list = self.core.archived(&kind);
         }
         if open {
             self.archive_window = Some((kind, list));
@@ -20316,20 +19728,6 @@ fn repaint_of(ctx: &egui::Context) -> crate::wake::Repaint {
 /// 失敗を、エージェントなどへの返事に入れる 1 行にします。
 fn failure_line(text: &str, detail: &str) -> String {
     format!("{text}: {detail}")
-}
-
-/// テンプレの名前にする、エージェントの名前のもと。番号の付いた名前（`reviewer-2`）なら番号を外します。
-fn template_base_name(name: &str) -> String {
-    match name.rsplit_once('-') {
-        Some((base, number))
-            if !base.is_empty()
-                && !number.is_empty()
-                && number.chars().all(|c| c.is_ascii_digit()) =>
-        {
-            base.to_owned()
-        }
-        _ => name.to_owned(),
-    }
 }
 
 /// エフォートの説明の文言のキー（接続の種類ごと。どこに何を送るかと、モデルで段階が違うこと）。
@@ -21419,39 +20817,6 @@ impl PickerStrings {
             refresh: &self.refresh,
         }
     }
-}
-
-/// エージェントの今の設定を、エージェント定義の形にした物（編集の画面の中身。ID はエージェントの鍵）。
-fn agent_settings(agent: &Agent) -> StoredTemplate {
-    let (connection_id, model) = agent.connection.clone().unzip();
-    StoredTemplate {
-        id: agent.key.clone(),
-        name: agent.name.clone(),
-        persona: agent.persona.clone(),
-        persona_prompt: agent.persona_prompt.clone(),
-        icon: agent.icon.as_ref().map(Avatar::id),
-        connection_id,
-        model,
-        builtins_off: agent.builtins.off(),
-        context_size: agent.context_size,
-        effort: agent.effort.clone(),
-        created_at: agent.created_at,
-        updated_at: agent.updated_at,
-    }
-}
-
-/// 定義のアイコン（選んでいなければ ID から決めたもの）と、画像が読めないときに代わりに出す同梱のアイコンの番号。
-fn template_avatar(template: &StoredTemplate) -> (Avatar, usize) {
-    let fallback = match Avatar::default_for(&template.id) {
-        Avatar::Template(index) => index,
-        Avatar::Image(_) => 0,
-    };
-    let chosen = template
-        .icon
-        .as_deref()
-        .and_then(Avatar::from_id)
-        .unwrap_or(Avatar::Template(fallback));
-    (chosen, fallback)
 }
 
 /// 接続の種類の印（CLI のエージェント・雲の API・この Mac のモデル・互換の URL）。
@@ -23279,15 +22644,6 @@ fn new_agent_button(ui: &mut Ui, width: f32, label: &str) -> bool {
         .clicked()
 }
 
-/// メンバーを招く欄で選んだもの。
-#[derive(Clone)]
-enum InviteChoice {
-    /// 人格（`invite_personas` の位置）から作るエージェント。
-    Persona(usize),
-    /// テンプレ（ID）から作るエージェント。
-    Template(String),
-}
-
 /// 一覧で押されたもの。描き終えてから反映します。
 #[derive(Clone)]
 enum ListAction {
@@ -23333,9 +22689,7 @@ enum ListAction {
 const USAGE_FILES_SECS: f64 = 60.0;
 /// 設定の「接続」のカードの、利用枠の 1 つの枠（「名前と割合・戻るまで」の行と、その下のゲージ）の高さ。
 const USAGE_METER_HEIGHT: f32 = 28.0;
-/// 利用枠のゲージの黄（手前）と赤（使い切った）の割合。
-const USAGE_NEAR: f32 = 80.0;
-const USAGE_FULL: f32 = 100.0;
+
 /// CPU とメモリのゲージの黄と赤の割合。
 const STAT_NEAR: f32 = 70.0;
 const STAT_FULL: f32 = 90.0;
@@ -23344,38 +22698,6 @@ const CONTEXT_NEAR: f32 = 15.0;
 /// 設定の「接続」のカードで、利用枠のゲージを伸ばす幅の上限。
 const USAGE_DETAIL_WIDTH: f32 = 360.0;
 
-/// 利用枠の名前（設定の「接続」）。
-fn usage_label(l: &L10n, window: &crate::usage_limit::Window) -> String {
-    use crate::usage_limit::Window;
-    match window {
-        Window::FiveHour => l.t("usage_five_hour"),
-        Window::Week => l.t("usage_week"),
-        Window::WeekModel(model) => l.t("usage_week_model").replace("{model}", model),
-        Window::Minutes(minutes) => usage_minutes(l, *minutes),
-        Window::Named {
-            name,
-            minutes: Some(minutes),
-        } => l
-            .t("usage_named")
-            .replace("{window}", &usage_minutes(l, *minutes))
-            .replace("{name}", name),
-        Window::Named { name, .. } => name.clone(),
-    }
-}
-
-fn usage_minutes(l: &L10n, minutes: u64) -> String {
-    if minutes.is_multiple_of(1440) {
-        l.tn("usage_days", (minutes / 1440) as usize)
-    } else {
-        l.tn("usage_hours", minutes.div_ceil(60) as usize)
-    }
-}
-
-/// 利用枠のゲージの色の段（8 割から黄、使い切ったら赤）。
-fn usage_level(percent: f32) -> status_ui::GaugeLevel {
-    status_ui::GaugeLevel::of(percent, USAGE_NEAR, USAGE_FULL)
-}
-
 /// コンテキストのゲージの色の段。自動の圧縮の 15 ポイント手前から黄、圧縮に達したら赤（自動の圧縮が切なら、ふつうのまま）。
 fn context_level(percent: usize, auto: u8) -> status_ui::GaugeLevel {
     if auto == 0 {
@@ -23383,30 +22705,6 @@ fn context_level(percent: usize, auto: u8) -> status_ui::GaugeLevel {
     }
     let auto = f32::from(auto);
     status_ui::GaugeLevel::of(percent as f32, auto - CONTEXT_NEAR, auto)
-}
-
-/// 利用枠の短い名前（左下の輪の下）。モデル別の枠は、サーバーが付けたモデルの名前だけにする。
-fn usage_short_label(l: &L10n, window: &crate::usage_limit::Window) -> String {
-    use crate::usage_limit::Window;
-    match window {
-        Window::FiveHour => l.t("usage_five_hour_short"),
-        Window::Week => l.t("usage_week_short"),
-        Window::WeekModel(name) => name.clone(),
-        Window::Named {
-            name,
-            minutes: Some(minutes),
-        } => format!(
-            "{name} {}",
-            usage_short_label(l, &Window::Minutes(*minutes))
-        ),
-        Window::Named { name, .. } => name.clone(),
-        Window::Minutes(minutes) if minutes.is_multiple_of(1440) => l
-            .t("usage_days_short")
-            .replace("{n}", &(minutes / 1440).to_string()),
-        Window::Minutes(minutes) => l
-            .t("usage_hours_short")
-            .replace("{n}", &minutes.div_ceil(60).to_string()),
-    }
 }
 
 /// 利用枠の 1 つの枠を描きます。上の行の左に「名前 割合」、右に戻るまでの時間、下に横幅いっぱいのゲージ。
@@ -23467,34 +22765,6 @@ fn paint_usage_meter(ui: &Ui, rect: Rect, label: &str, percent: f32, reset: &str
         level,
     );
 }
-
-/// 枠が戻るまで: 1 日より先なら時刻、それより近ければ残りの時間。
-fn usage_reset_text(l: &L10n, limit: &crate::usage_limit::Limit, now: u64) -> String {
-    let Some(at) = limit.resets_at else {
-        return String::new();
-    };
-    if at <= now {
-        return l.t("usage_reset_done");
-    }
-    let rest = at - now;
-    if rest >= USAGE_CLOCK_AFTER_SECS {
-        return l
-            .t("usage_resets_at")
-            .replace("{time}", &post_clock(at, now));
-    }
-    let minutes = rest.div_ceil(60);
-    let time = if minutes >= 60 {
-        l.t("usage_hm")
-            .replace("{h}", &(minutes / 60).to_string())
-            .replace("{m}", &(minutes % 60).to_string())
-    } else {
-        l.tn("usage_m", minutes as usize)
-    };
-    l.t("usage_resets_in").replace("{time}", &time)
-}
-
-/// 戻るまでがこれ以上なら、残りの時間ではなく戻る時刻で出す（秒。1 日）。
-const USAGE_CLOCK_AFTER_SECS: u64 = 24 * 3600;
 
 /// 利用枠の「あと n 分」の字（`usage_reset_text`）と棒（`percent_at`）が、次に変わるまでの秒数。戻る時刻が無い・
 /// もう過ぎたなら `None`（もう変わらない）。
@@ -25706,7 +24976,8 @@ mod tests {
             now,
         );
         assert!(
-            app.usage_accounts()
+            app.core
+                .usage_accounts()
                 .iter()
                 .any(|account| account.limits.is_some())
         );
@@ -54832,10 +54103,10 @@ mod tests {
         assert_eq!(app.core.templates.len(), 1);
         assert_eq!(app.core.templates[0].id, template.id);
         assert_eq!(app.core.templates[0].persona_prompt, "テストを直す");
-        assert_eq!(template_base_name("reviewer-12"), "reviewer");
-        assert_eq!(template_base_name("gpt-5"), "gpt");
-        assert_eq!(template_base_name("front-end"), "front-end");
-        assert_eq!(template_base_name("-3"), "-3");
+        assert_eq!(crate::core::template_base_name("reviewer-12"), "reviewer");
+        assert_eq!(crate::core::template_base_name("gpt-5"), "gpt");
+        assert_eq!(crate::core::template_base_name("front-end"), "front-end");
+        assert_eq!(crate::core::template_base_name("-3"), "-3");
     }
 
     #[test]
@@ -55154,7 +54425,11 @@ mod tests {
         // チャンネルに追加したエージェントも、選んだ顔になる。
         let id = harness.state().core.templates[0].id.clone();
         let app = harness.state_mut();
-        let copy = app.try_add_member(0, Some(&id), None).ok().unwrap().index;
+        let copy = app
+            .on_core(|core| core.try_add_member(0, Some(&id), None))
+            .ok()
+            .unwrap()
+            .index;
         assert_eq!(app.core.agents[copy].icon, Some(Avatar::Template(7)));
         // 作ったあとも、一覧から開いた窓で選び直して保存できる。
         app.open_agent_profile(&id);
@@ -55614,7 +54889,7 @@ mod tests {
         // アーカイブの一覧で、片付けられる worktree のある行にだけボタンを出す。
         let channel = app.core.channels[0].id.clone();
         let kind = ArchiveKind::Agents(channel);
-        let list = app.archived(&kind);
+        let list = app.core.archived(&kind);
         assert!(list.worktrees.contains(&key));
         app.archive_window = Some((kind.clone(), list));
         let cleanup = app.core.l.t("worktree_cleanup");
@@ -61045,6 +60320,7 @@ mod tests {
         app.archive_channel_with_undo(1);
         let undo = app.toasts.take_pending(|_| true);
         let a = app
+            .core
             .archived(&ArchiveKind::Channels)
             .channels
             .first()
@@ -61790,7 +61066,8 @@ mod tests {
 
     /// アーカイブしたチャンネルの ID（開いていないもの）。
     fn archived_ids(app: &TanacodeApp) -> Vec<String> {
-        app.archived(&ArchiveKind::Channels)
+        app.core
+            .archived(&ArchiveKind::Channels)
             .channels
             .into_iter()
             .map(|(id, _)| id)
@@ -61824,11 +61101,11 @@ mod tests {
         // 既定は消さない
         assert_eq!(app.core.settings.archive_retention, Some(Retention::Never));
         app.prune_archives(now + 365 * DAY);
-        assert_eq!(app.archived(&ArchiveKind::Channels).channels.len(), 2);
+        assert_eq!(app.core.archived(&ArchiveKind::Channels).channels.len(), 2);
         // 30 日にして、まだ 30 日たっていなければ消さない
         app.core.settings.archive_retention = Some(Retention::Days30);
         app.prune_archives(now + 29 * DAY);
-        assert_eq!(app.archived(&ArchiveKind::Channels).channels.len(), 2);
+        assert_eq!(app.core.archived(&ArchiveKind::Channels).channels.len(), 2);
         assert!(app.toasts.texts().is_empty());
         // 片方を後から動かした（戻して閉じ直した）ことにする: 最後に動いた時刻が新しいものは残る
         app.core
@@ -61856,7 +61133,7 @@ mod tests {
         // このバージョンの知らない設定は、消さないものとして扱う
         app.core.settings.archive_retention = None;
         app.prune_archives(now + 365 * DAY);
-        assert_eq!(app.archived(&ArchiveKind::Channels).channels.len(), 1);
+        assert_eq!(app.core.archived(&ArchiveKind::Channels).channels.len(), 1);
     }
 
     #[test]
@@ -61869,7 +61146,7 @@ mod tests {
         app.archive_channel(second);
         app.core.settings.archive_retention = Some(Retention::Days7);
         app.prune_archives(store::now_secs() + 365 * DAY);
-        assert_eq!(app.archived(&ArchiveKind::Channels).channels.len(), 1);
+        assert_eq!(app.core.archived(&ArchiveKind::Channels).channels.len(), 1);
         assert!(app.toasts.texts().is_empty());
     }
 
@@ -62042,7 +61319,7 @@ mod tests {
         assert!(app.core.agents[0].archived && app.core.agents[2].archived);
         drop(app);
         let mut app = open_store(dir.path(), data.path());
-        let list = app.archived(&ArchiveKind::Channels);
+        let list = app.core.archived(&ArchiveKind::Channels);
         assert_eq!(list.channels, vec![(old.clone(), "general".to_owned())]);
         assert!(list.agents.is_empty());
         // 閉じたチャンネルのエージェントだけを戻すことはできない。
@@ -62059,10 +61336,11 @@ mod tests {
         assert!(!app.restore_channel(&old));
         // 先に 1 人で閉じたエージェントは、そのチャンネルのアーカイブに並ぶ。
         assert!(app.core.archived_agent_count(&old) > 0);
-        let list = app.archived(&ArchiveKind::Agents(old.clone()));
+        let list = app.core.archived(&ArchiveKind::Agents(old.clone()));
         assert_eq!(list.agents, vec![(reviewer.clone(), "reviewer".to_owned())]);
         assert!(
-            app.archived(&ArchiveKind::Agents(app.core.channels[0].id.clone()))
+            app.core
+                .archived(&ArchiveKind::Agents(app.core.channels[0].id.clone()))
                 .agents
                 .is_empty()
         );
@@ -62078,7 +61356,12 @@ mod tests {
         assert_eq!(app.core.agents[restored].name, "reviewer");
         assert!(app.core.channels[index].members.contains(&reviewer));
         assert_eq!(app.core.archived_agent_count(&old), 0);
-        assert!(app.archived(&ArchiveKind::Channels).channels.is_empty());
+        assert!(
+            app.core
+                .archived(&ArchiveKind::Channels)
+                .channels
+                .is_empty()
+        );
         // 戻したものは、開き直しても一覧にある。
         drop(app);
         let app = open_store(dir.path(), data.path());
@@ -63515,34 +62798,6 @@ mod picker;
 #[cfg(test)]
 #[path = "picker_tests.rs"]
 mod picker_tests;
-
-/// スマホからのエージェント定義の一覧・追加・編集。
-#[path = "phone_definitions.rs"]
-mod phone_definitions;
-
-#[path = "phone_code.rs"]
-mod phone_code;
-#[path = "phone_import.rs"]
-mod phone_import;
-/// スマホの「自分」の画面。
-#[path = "phone_me.rs"]
-mod phone_me;
-#[path = "phone_memo.rs"]
-mod phone_memo;
-#[path = "phone_settings.rs"]
-mod phone_settings;
-
-/// スマホからのチャンネルの操作（作成・編集・アーカイブと復元）。
-#[path = "phone_channel_edit.rs"]
-mod phone_channel_edit;
-
-/// スマホからのエージェントの操作（編集・アーカイブ・マスターの交代）。
-#[path = "phone_agents.rs"]
-mod phone_agents;
-
-/// スマホからの、チャンネルへのエージェントの追加。
-#[path = "phone_members.rs"]
-mod phone_members;
 
 /// チャンネルとスレッドの下書き（入力欄の場所 `ComposerKey` ごと）。
 #[path = "draft.rs"]

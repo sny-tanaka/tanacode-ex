@@ -972,7 +972,7 @@ impl Core {
     }
 
     /// チャンネルを完了として閉じ、そのエージェントも一緒にアーカイブします。エージェントのだれかが動いている間は閉じません。
-    /// 閉じたら真を返します。一覧から外すのは、表示を移す呼ぶ側が行います。
+    /// 閉じたら一覧から外して真を返し、見ていたチャンネルなら画面が表示を移します（データは残す）。
     pub(crate) fn archive_channel(&mut self, index: usize) -> bool {
         self.archived_channel_count = None;
         // 古いアーカイブを消す設定の、数と名前も数え直す。
@@ -1000,6 +1000,11 @@ impl Core {
         for &member in &members {
             self.release_language_servers(member);
         }
+        let channel = self.channels.remove(index).id;
+        self.effects.push(Effect::ChannelClosed {
+            channel,
+            position: index,
+        });
         true
     }
 
@@ -1101,6 +1106,39 @@ impl Core {
             .collect();
         owners.push((format!("channel:{}", channel.id), Member::User));
         owners
+    }
+
+    /// 編集のダイアログの中身を、エージェントに写して保存します。
+    pub(crate) fn apply_agent_edit(&mut self, index: usize, edited: &StoredTemplate) {
+        if edited.name != self.agents[index].name && !self.rename_agent(index, &edited.name) {
+            return;
+        }
+        let connection = edited
+            .connection_id
+            .clone()
+            .filter(|id| !id.is_empty())
+            .zip(
+                edited
+                    .model
+                    .clone()
+                    .filter(|model| !model.trim().is_empty()),
+            );
+        if connection != self.agents[index].connection {
+            let _ = self.set_agent_connection(index, connection);
+        }
+        let agent = &mut self.agents[index];
+        if edited.persona_prompt != agent.persona_prompt {
+            // 指示を直したら、定義のファイルから読み直さず、直した指示を使う。
+            agent.persona_prompt = edited.persona_prompt.clone();
+            agent.persona = None;
+        }
+        agent.effort = edited.effort.clone();
+        if edited.context_size != agent.context_size {
+            agent.context_size = edited.context_size;
+            // 決め直した大きさを、次の依頼を待たずに画面と圧縮の目安に使う。
+            agent.context_window = None;
+        }
+        self.save_agent(index);
     }
 }
 

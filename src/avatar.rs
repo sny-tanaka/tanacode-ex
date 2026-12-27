@@ -10,9 +10,6 @@ use crate::theme;
 use eframe::egui::{self, ColorImage, CornerRadius, Rect, TextureHandle, TextureOptions, Ui};
 use std::{collections::HashMap, path::Path};
 
-/// 取り込んだ画像の大きさ（px）。
-const IMAGE_SIZE: u32 = 128;
-
 /// 取り込んだ画像の貼り付け（読み込んだものを覚えておきます）。
 #[derive(Default)]
 pub(crate) struct Textures {
@@ -140,33 +137,7 @@ pub(crate) fn paint(
 /// 画像を取り込みます。真ん中を正方形に切り抜いて 128px にし、`dir` に PNG で保存して、そのファイル名を返します。
 pub(crate) fn import(source: &Path, dir: &Path) -> Result<String, String> {
     let image = image::open(source).map_err(|error| error.to_string())?;
-    place(&image, dir)
-}
-
-/// 画像のファイルの中身を取り込みます（スマホから届いた画像。形は `import` と同じ）。
-pub(crate) fn import_bytes(bytes: &[u8], dir: &Path) -> Result<String, String> {
-    let image = image::load_from_memory(bytes).map_err(|error| error.to_string())?;
-    place(&image, dir)
-}
-
-fn place(image: &image::DynamicImage, dir: &Path) -> Result<String, String> {
-    let side = image.width().min(image.height());
-    if side == 0 {
-        return Err("画像が空です".to_owned());
-    }
-    let x = (image.width() - side) / 2;
-    let y = (image.height() - side) / 2;
-    let square = image.crop_imm(x, y, side, side).resize_exact(
-        IMAGE_SIZE,
-        IMAGE_SIZE,
-        image::imageops::FilterType::Lanczos3,
-    );
-    std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
-    let file = format!("{}.png", uuid::Uuid::new_v4());
-    square
-        .save_with_format(dir.join(&file), image::ImageFormat::Png)
-        .map_err(|error| error.to_string())?;
-    Ok(file)
+    crate::face_image::place(&image, dir)
 }
 
 /// 取り込める画像の拡張子。

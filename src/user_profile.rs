@@ -163,39 +163,6 @@ pub(super) fn suggested_name() -> Option<String> {
 }
 
 impl TanacodeApp {
-    /// 自分の名前として使えるか確かめ、そろえた名前（前後の空白と頭の `@` を除き、空なら既定の名前）を返します。
-    /// どのチャンネルのエージェント（アーカイブしたものも含む）とも、大文字と小文字・全角と半角の違いを除いて重ならない
-    /// ようにします（`channel::same_name`。今の名前のままなら確かめない）。メンションの相手は
-    /// 投稿するときに名前から決めるので、同じ名前だと、どちらに宛てたのか決められないためです。
-    pub(super) fn check_user_name(&self, name: &str) -> Result<String, String> {
-        let name = name.trim().trim_start_matches('@');
-        let name = if name.is_empty() {
-            settings::DEFAULT_USER_NAME
-        } else {
-            name
-        };
-        if name == self.core.user_name() {
-            return Ok(name.to_owned());
-        }
-        if !channel::valid_name(name) {
-            return Err(self.core.l.t("name_invalid"));
-        }
-        let taken = self
-            .core
-            .agents
-            .iter()
-            .any(|agent| channel::same_name(&agent.name, name))
-            || self
-                .core
-                .archived_agents
-                .values()
-                .any(|agent| !agent.departed && channel::same_name(&agent.name, name));
-        if taken {
-            return Err(self.core.l.t("name_taken_by_agent").replace("{name}", name));
-        }
-        Ok(name.to_owned())
-    }
-
     /// アイコンと名前の欄。自分のときは、使えない名前の理由も出します。欄の下の説明と投稿の見本は `notes` で選びます。
     pub(super) fn profile_fields(
         &self,
@@ -227,7 +194,9 @@ impl TanacodeApp {
         ui.add_space(tokens::SP_12);
         widgets::form_label(ui, &self.core.l.t("profile_name"), None);
         let is_user = *member == Member::User;
-        let error = is_user.then(|| self.check_user_name(draft).err()).flatten();
+        let error = is_user
+            .then(|| self.core.check_user_name(draft).err())
+            .flatten();
         let width = ui.available_width();
         let mut field = TextField::single(draft)
             .id_salt("profile_name")
@@ -324,6 +293,7 @@ impl TanacodeApp {
     /// 自分の投稿の見え方の見本（投稿の行と同じ、アバター 36・名前・時刻・本文）。使えない名前の間は、今の名前で出します。
     fn profile_preview(&self, ui: &mut Ui, draft: &str) {
         let name = self
+            .core
             .check_user_name(draft)
             .unwrap_or_else(|_| self.core.user_name().to_owned());
         let label = |role: TextRole, text: String, color| {
@@ -394,7 +364,7 @@ impl TanacodeApp {
             ..ProfileStepAction::default()
         };
         ui.add_space(tokens::SP_8);
-        let ready = self.check_user_name(&step.draft).is_ok();
+        let ready = self.core.check_user_name(&step.draft).is_ok();
         ui.allocate_ui_with_layout(
             Vec2::new(ui.available_width(), tokens::CTL_MD),
             Layout::right_to_left(Align::Center),
@@ -481,7 +451,9 @@ impl TanacodeApp {
             ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         }
         // 使えない名前は、欄の下に理由を出したまま残す（毎フレームのトーストにしない）。
-        if !input.focused && draft != self.core.user_name() && self.check_user_name(&draft).is_ok()
+        if !input.focused
+            && draft != self.core.user_name()
+            && self.core.check_user_name(&draft).is_ok()
         {
             self.rename_user(&draft);
             draft = self.core.user_name().to_owned();
@@ -501,7 +473,7 @@ impl TanacodeApp {
     /// ので保存しない）。
     pub(super) fn save_profile_on_exit(&mut self) {
         if let Some(draft) = self.settings_profile.take()
-            && self.check_user_name(&draft).is_ok()
+            && self.core.check_user_name(&draft).is_ok()
         {
             self.rename_user(&draft);
         }

@@ -526,6 +526,8 @@ impl<T> PartialEq for Answer<T> {
     }
 }
 
+impl<T> Eq for Answer<T> {}
+
 impl<T> std::fmt::Debug for Answer<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Answer")
@@ -789,7 +791,7 @@ pub(crate) enum DefinitionDeed {
     SaveAgent(DefinitionDraft),
 }
 
-/// スマホで書いた定義。どの欄も、使える値かは Mac の画面が確かめる（`phone_definitions`）。
+/// スマホで書いた定義。どの欄も、使える値かは Mac の側で確かめる（`core/phone/definitions.rs`）。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DefinitionDraft {
     pub id: String,

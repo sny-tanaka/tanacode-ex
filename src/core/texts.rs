@@ -319,6 +319,17 @@ impl Core {
             _ => command.description.clone(),
         }
     }
+
+    /// 書き手・担当の ID を、画面に出す名前にします。
+    pub(crate) fn overview_who(&self, id: &str) -> String {
+        if id == crate::channel_memo::USER {
+            return self.user_name().to_owned();
+        }
+        self.agents
+            .iter()
+            .find(|agent| agent.key == id)
+            .map_or_else(|| id.to_owned(), |agent| agent.name.clone())
+    }
 }
 
 /// メンションで渡す、引用した投稿の本文の字数の上限（超えた分は省き、read_thread で読めます）。

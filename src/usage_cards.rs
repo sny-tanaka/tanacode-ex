@@ -8,6 +8,7 @@
 //! 中の輪を折り返します。輪の大きさは変えません（割合の字が輪の中に入る、いちばん小さい大きさのため）。
 
 use super::*;
+use crate::core::usage::{Hue, UsageAccount, ring_time};
 use crate::tokens::TextRole;
 use crate::usage_limit::{Limit, Limits};
 
@@ -38,15 +39,6 @@ fn line() -> f32 {
 /// 輪 1 つ（輪・名前・戻る日時）の高さ。
 fn cell_height() -> f32 {
     status_ui::GAUGE_RING + LABEL_GAP + 2.0 * line()
-}
-
-/// 1 つのアカウントの、左下に出すもの。
-pub(super) struct UsageAccount {
-    pub name: String,
-    pub kind: ProviderKind,
-    /// 接続の色の点（Claude の接続が 2 つ以上のときだけ）。
-    pub dot: Option<Color32>,
-    pub limits: Option<Limits>,
 }
 
 /// 並べる前のカードの大きさ。`head` は見出しの幅、`cells` は輪ごとの幅。
@@ -152,24 +144,6 @@ fn place(need: &Need, min: Pos2, width: f32) -> Placed {
     }
 }
 
-/// 輪の下の、枠が戻る日時（今日なら時刻だけ）。いつまでも同じ字で済むよう、「あと n 分」はツールチップにだけ出す。
-/// 先の日時しか出さず、いちばん長い枠でも 1 年より短いので、年は書かない。
-pub(super) fn ring_time(l: &L10n, limit: &Limit, now: u64) -> String {
-    let Some(at) = limit.resets_at else {
-        return String::new();
-    };
-    if at <= now {
-        return l.t("usage_reset_done");
-    }
-    let (year, month, day, hour, minute) = local_parts(at);
-    let (this_year, this_month, today, ..) = local_parts(now);
-    if (year, month, day) == (this_year, this_month, today) {
-        format!("{hour}:{minute:02}")
-    } else {
-        format!("{month}/{day} {hour}:{minute:02}")
-    }
-}
-
 /// 80% 以上と使い切ったときの印。色が見分けにくくても気づけるよう、枠の名前の左に置く。
 fn level_icon(level: status_ui::GaugeLevel) -> Option<Icon> {
     match level {
@@ -181,13 +155,10 @@ fn level_icon(level: status_ui::GaugeLevel) -> Option<Icon> {
 
 /// 接続の種類ごとの輪の色の組。
 pub(super) fn ring_hue(kind: ProviderKind) -> fx::RingHue {
-    match kind {
-        ProviderKind::Claude => fx::RingHue::CLAUDE,
-        ProviderKind::Codex => fx::RingHue::CODEX,
-        ProviderKind::Ollama
-        | ProviderKind::OpenAI
-        | ProviderKind::Gemini
-        | ProviderKind::Compatible => fx::RingHue::OTHER,
+    match Hue::of(kind) {
+        Hue::CLAUDE => fx::RingHue::CLAUDE,
+        Hue::CODEX => fx::RingHue::CODEX,
+        _ => fx::RingHue::OTHER,
     }
 }
 
@@ -331,7 +302,7 @@ fn paint_head(ui: &Ui, account: &UsageAccount, rect: Rect) {
     );
     let y = rect.center().y;
     let left = rect.center().x - (lead + name.size().x) / 2.0;
-    if let Some(color) = account.dot {
+    if let Some(color) = account.dot.map(tokens::profile_color) {
         let radius = tokens::PROFILE_DOT / 2.0;
         ui.painter()
             .circle_filled(Pos2::new(left + radius, y), radius, color);
@@ -344,29 +315,11 @@ fn paint_head(ui: &Ui, account: &UsageAccount, rect: Rect) {
 }
 
 impl TanacodeApp {
-    /// 利用枠のある接続（Claude Code・Codex）と、その利用枠。同じアカウントの接続は、最初の 1 つにまとめます。
-    pub(super) fn usage_accounts(&self) -> Vec<UsageAccount> {
-        let mut seen = HashSet::new();
-        self.core
-            .settings
-            .connections
-            .iter()
-            .filter_map(|profile| {
-                let key = crate::provider::usage_key(profile)?;
-                seen.insert(key.clone()).then(|| UsageAccount {
-                    name: profile.name.clone(),
-                    kind: profile.kind,
-                    dot: self.profile_dot(profile).map(|(color, _)| color),
-                    limits: crate::usage_limit::get(&key),
-                })
-            })
-            .collect()
-    }
-
     /// 左下の利用枠のカードを、描く前に並べます（出す物が無ければ `None`）。`ui` は左の列で、`column` はその高さです。
     pub(super) fn usage_layout(&self, ui: &Ui, column: f32) -> Option<UsageLayout> {
         let now = store::now_secs();
         let accounts: Vec<(UsageAccount, Limits)> = self
+            .core
             .usage_accounts()
             .into_iter()
             .filter_map(|mut account| Some((account.limits.take()?, account)))
@@ -494,6 +447,7 @@ impl TanacodeApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::status_ui::GaugeLevel;
 
     /// 日時（「12/26 23:00」）が付いた輪の、おおよその幅。
     const CELL: f32 = 60.0;
@@ -530,6 +484,18 @@ mod tests {
             }
             let before = &cards[..index];
             assert!(!before.iter().any(|other| hit(&card.rect, &other.rect)));
+        }
+    }
+
+    /// スマホの「残高」には `Hue` の値を渡すので、Mac に描く色も同じであること。
+    #[test]
+    fn 輪に描く色は_スマホに渡す値と同じ() {
+        for kind in ProviderKind::ALL {
+            let hue = ring_hue(kind);
+            let drawn = [0.0, 0.5, 1.0]
+                .map(|along| css_hex(status_ui::ring_color(GaugeLevel::Normal, hue, along)));
+            assert_eq!(drawn, Hue::of(kind).stops.map(Hue::css));
+            assert_eq!(css_hex(hue.text), Hue::css(Hue::of(kind).text));
         }
     }
 
@@ -601,7 +567,6 @@ mod tests {
 
     #[test]
     fn カードの字はどれも地との差が_4_5_以上() {
-        use status_ui::GaugeLevel;
         // スマホの「残高」のカードの地は `BG_SURFACE`。
         for ground in [CARD_FILL, theme::BG_SURFACE] {
             for kind in ProviderKind::ALL {

@@ -6,6 +6,7 @@ use super::tests::{
 };
 use super::*;
 use crate::attachment::Image;
+use crate::judge::Task;
 
 const RETURNED: &str = "取り消した返信";
 
@@ -372,12 +373,7 @@ fn 接続を待つ間に添えたファイルと引用は_送り直すときに�
     app.core.post_images_dir = Some(store.path().to_path_buf());
     app.select_agent(0);
     let key = ComposerKey::Agent(app.agent().key.clone());
-    let text = "/mcp__github__pr_review 456".to_owned();
-    app.shown_view_mut().input.clone_from(&text);
-    app.shown_view_mut().waiting_prompt = Some((1, text));
-    app.agent_mut().connect_wait = Some(1);
-    app.agent_mut().mcp_connecting = true;
-    app.update_public();
+    app.wait_for_mcp("/mcp__github__pr_review 456");
     let file = dir.path().join("notes.txt");
     std::fs::write(&file, "メモ").unwrap();
     attach_now(&mut app, key.clone(), &[file]);
@@ -527,4 +523,172 @@ fn 中断は_押したときに見えていた作業にだけ効く() {
     assert!(!stop(&mut app, "前の作業"));
     assert!(!app.core.agents[1].stop_pressed);
     assert!(stop(&mut app, "次の作業"));
+}
+
+/// 送信と予約の結果まで反映する形（ほかのテストが使う）。
+impl TanacodeApp {
+    pub(crate) fn send(&mut self, now: f64) {
+        self.update_public();
+        self.send_input(now);
+        self.show_effects();
+    }
+
+    pub(crate) fn schedule_input(&mut self, at: u64) {
+        self.update_public();
+        self.schedule_written(at);
+        self.show_effects();
+    }
+
+    /// 入力欄の文 `text` が、MCP の接続を待っている形にします。
+    pub(crate) fn wait_for_mcp(&mut self, text: &str) {
+        let key = ComposerKey::Agent(self.agent().key.clone());
+        self.shown_view_mut().input = text.to_owned();
+        let written = self.written(&key);
+        self.agent_mut().connect_wait = Some(Box::new(written));
+        self.agent_mut().mcp_connecting = true;
+        let rest = self.rest_of_input(&key);
+        let body = text.to_owned();
+        self.shown_view_mut().waiting_prompt = Some(WaitingPrompt { body, rest });
+        self.update_public();
+    }
+}
+
+/// コアの関数と画面の状態を、テストから位置で直接使う形。画面は使わない。
+impl TanacodeApp {
+    pub(in crate::app) fn agent_view(&self, index: usize) -> &AgentView {
+        self.agent_views.of(&self.core.agents[index].key)
+    }
+
+    pub(in crate::app) fn shown_view(&self) -> &AgentView {
+        self.agent_view(self.current())
+    }
+
+    pub(crate) fn start_run(
+        &mut self,
+        index: usize,
+        item: ChatItem,
+        prompt: Request,
+        title_from: &str,
+        task: Task,
+        now: f64,
+    ) -> Result<(), &'static str> {
+        let shown = self.shown_at(now);
+        self.on_core(|core| core.start_run(index, item, prompt, title_from, task, &shown))
+    }
+
+    pub(crate) fn typed_resource_mentions(
+        &mut self,
+        index: usize,
+        body: &str,
+    ) -> Vec<crate::mcp::ResourceMention> {
+        self.on_core(|core| core.typed_resource_mentions(index, body))
+    }
+
+    pub(crate) fn mark_run_quote(&mut self, index: usize, quote: Option<PostQuote>) {
+        self.on_core(|core| core.mark_run_quote(index, quote));
+    }
+
+    pub(crate) fn open_request(
+        &mut self,
+        index: usize,
+        request: &mut Request,
+        quotes: Vec<crate::handover::Quoted>,
+    ) {
+        self.on_core(|core| core.open_request(index, request, quotes));
+    }
+
+    pub(crate) fn connect_mcp_on_open(&mut self, index: usize) {
+        self.on_core(|core| core.connect_mcp_on_open(index));
+    }
+
+    /// 選んでいるエージェントの作業を中断します。
+    pub(crate) fn cancel(&mut self) {
+        self.cancel_agent(self.current());
+    }
+}
+
+#[test]
+fn アーカイブしたエージェントへの送信と予約は断り_書いた物を入力欄に戻す() {
+    for schedules in [false, true] {
+        let dir = workspace();
+        let mut app = ollama_app(dir.path());
+        app.select_agent(0);
+        let key = ComposerKey::Agent(app.agent().key.clone());
+        app.append_input(&key, "引いた文", Some(vec![TextPart::quote("引いた文")]));
+        app.add_pastes(&key, vec!["チップ".to_owned()]);
+        app.attachments
+            .insert(key.clone(), vec![png("絵.png").into()]);
+        let quote = PostQuote::whole("row".to_owned());
+        app.quotes.insert(key.clone(), quote.clone());
+        app.agent_mut().archived = true;
+        if schedules {
+            app.schedule_input(store::now_secs() + 600);
+        } else {
+            app.send(1.0);
+        }
+        assert_eq!(app.last_error, app.public.l.t("send_archived"));
+        assert!(!app.agent().busy && app.agent().inbox.is_empty());
+        assert!(app.core.scheduled.list(None).is_empty());
+        assert_eq!(app.shown_view().input, "引いた文");
+        assert_eq!(app.pastes[&key], ["チップ"]);
+        assert_eq!(names(&app, &key), ["絵.png"]);
+        assert_eq!(app.quotes[&key], quote);
+        // 人が打っていない文だという記録も残る。
+        let inserted = Some(vec![TextPart::quote("引いた文")]);
+        assert_eq!(app.inserted_text[&key], inserted);
+        // 断られた後は、続けて送れる。
+        assert!(!app.shown_view().sending);
+    }
+}
+
+/// コアの返事は次のフレームで届く。待つ間に書いた文は混ぜず、同じ文を 2 度送らない。
+#[test]
+fn 送信の結果を待つ間は次を送らず_その間に書いた文は残す() {
+    for refused in [false, true] {
+        let dir = workspace();
+        let mut app = ollama_app(dir.path());
+        app.select_agent(0);
+        app.agent_mut().busy = true;
+        app.agent_mut().archived = refused;
+        app.update_public();
+        app.shown_view_mut().input = "1 つ目".to_owned();
+        app.send_input(1.0);
+        assert_eq!(app.shown_view().input, "", "すぐ次を書ける");
+        // 結果が届く前に続けて押しても、何も送らない。
+        app.send_input(1.0);
+        app.shown_view_mut().input = "次の文".to_owned();
+        app.send_input(1.0);
+        app.schedule_written(store::now_secs() + 600);
+        assert_eq!(app.shown_view().input, "次の文");
+        assert!(app.core.scheduled.list(None).is_empty());
+        app.show_effects();
+        let sent: Vec<&str> = app.agent().inbox.iter().map(|d| d.text.as_str()).collect();
+        if refused {
+            assert!(sent.is_empty());
+            assert_eq!(app.shown_view().input, "1 つ目\n次の文");
+        } else {
+            assert_eq!(sent, ["1 つ目"]);
+            assert_eq!(app.shown_view().input, "次の文");
+            app.send(2.0);
+            assert_eq!(app.agent().inbox.len(), 2);
+        }
+    }
+}
+
+#[test]
+fn つなげない間は_mcp_の接続を頼み続けず_描き直しも続けない() {
+    let (mut app, _, _dir) = super::app();
+    // 接続が無いので、つなぎ始められない。
+    app.core.settings.connections.clear();
+    app.core.agents[1].connection = None;
+    app.select_agent(1);
+    app.show_view(View::Agent(1));
+    let mut harness = frames(app);
+    harness.run_steps(4);
+    let asked = harness.state().mcp_asked;
+    let before = Arc::clone(&harness.state().public);
+    harness.run_steps(3);
+    assert!(Arc::ptr_eq(&before, &harness.state().public));
+    assert_eq!(harness.state().mcp_asked, asked);
+    assert!(!harness.state().core.agents[1].mcp_connecting);
 }

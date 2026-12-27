@@ -540,9 +540,8 @@ pub(crate) struct Agent {
     /// 確認・質問・入力の依頼のカードと、MCP の接続を待つ送信に付ける通し番号（最後に付けた番号）。画面が書きかけや回答を
     /// 別のカードに使わないために、番号で照合する。
     pub(crate) card_number: u64,
-    /// MCP の接続を待っている送信の番号（`UiEvent::McpConnected` が届いたら、画面が同じ番号の文を送り直す）。サーバーを
-    /// 止めたら無効にする（`stop_mcp`）。
-    pub(crate) connect_wait: Option<u64>,
+    /// MCP の接続を待っている、入力欄の文（つながったら `Core::resend_connected` が送り直す）。
+    pub(crate) connect_wait: Option<Box<super::Written>>,
     /// 会話に見せる物が届くたびに進む番号。画面が前に見た番号と違えば、会話の一番下へ動かす。人が上を見ていれば動かさない。
     pub(crate) news: u64,
     /// 人がその場で送った・押したときに進む番号（入力欄・スマホ・`/名前`・圧縮など）。画面が前に見た番号と違えば、上を見て

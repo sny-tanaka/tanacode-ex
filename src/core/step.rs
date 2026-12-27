@@ -5,7 +5,7 @@
 //! 1. 届いた物の反映（引き取り待ちの依頼 → 回答の配達 → 受け箱 → 出来事）
 //! 2. スマホからの操作（届いた順に 1 件ずつ）、回答の配達、スマホへの公開
 //! 3. 会話の解放、フォーカス、既読
-//! 4. 閉じる要求。終了してよいと決めたら、5 には進まない。画面が文を送り直す回は、次の回に延ばす（更新の待ちも同じ）
+//! 4. MCP の接続を待っていた文の送り直し、閉じる要求。終了してよいと決めたら、5 には進まない
 //! 5. 時刻で進む物
 //!
 //! 画面に頼むこと（[`Effect`]）は、すべて終わってから画面がまとめて行います。途中で表示が移ったときは、コアが `Shown` を
@@ -40,8 +40,9 @@ impl Core {
         shown.focus(self.viewing.focused);
         let files_changed = self.take_in(&mut shown);
         self.settle(&mut shown, focused, &open);
-        self.put_off_judging();
-        let quit = close.map(|unsaved| self.answer_close(shown.now, &unsaved));
+        // 送り直した文で始まる作業を見落とさないよう、閉じるかと更新の待ちが終わったかを決める前に行う。
+        self.resend_connected(&shown);
+        let quit = close.map(|unsaved| self.request_quit(shown.now, &unsaved));
         self.tick(&shown, secs);
         // エージェントが作業の途中で加えた予約も、変わった回に画面へ出す。
         self.refresh_schedule_cache();
@@ -149,11 +150,7 @@ impl Core {
         self.schedule_tick_at(shown, secs);
         self.close_idle_lives(secs);
         if self.update_wait.is_some() {
-            if self.quit.put_off {
-                self.wake_after(std::time::Duration::ZERO);
-            } else {
-                self.update_wait_tick(shown.now);
-            }
+            self.update_wait_tick(shown.now);
         }
     }
 

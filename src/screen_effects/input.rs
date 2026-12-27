@@ -6,7 +6,28 @@ use crate::app::*;
 impl TanacodeApp {
     pub(crate) fn show_input_effect(&mut self, effect: InputEffect) {
         match effect {
-            InputEffect::McpConnected { agent, wait } => self.mcp_connected(&agent, wait),
+            InputEffect::Sent { agent } => self.agent_views.of_mut(&agent).sending = false,
+            InputEffect::Waiting { agent } => {
+                let rest = self.rest_of_input(&ComposerKey::Agent(agent.clone()));
+                let view = self.agent_views.of_mut(&agent);
+                let body = view.input.clone();
+                view.waiting_prompt = Some(WaitingPrompt { body, rest });
+            }
+            InputEffect::WaitEnded { agent, sent } => {
+                let view = self.agent_views.of_mut(&agent);
+                let waiting = view.waiting_prompt.take();
+                // 送り直すのと同時に書き換えた文は、残す。
+                if sent && waiting.is_some_and(|waiting| waiting.body == view.input) {
+                    view.input.clear();
+                    self.clear_attachments(&ComposerKey::Agent(agent));
+                }
+            }
+            InputEffect::OpenExport { agent } => {
+                let agents = &self.snapshot().agents;
+                if let Some(index) = agents.iter().position(|head| head.key == agent) {
+                    self.open_export(index);
+                }
+            }
             InputEffect::ScheduleChanged(ScheduleChange::None) => {}
             InputEffect::ScheduleChanged(ScheduleChange::All) => self.schedule_texts.clear(),
             InputEffect::ScheduleChanged(ScheduleChange::Ids(ids)) => {

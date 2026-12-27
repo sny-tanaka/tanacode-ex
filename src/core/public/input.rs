@@ -8,7 +8,7 @@ use crate::{
     scheduled::Message,
     store::Delivery,
 };
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 public_part! {
     InputPublic {
@@ -31,6 +31,12 @@ agent_part! {
             stop_pressed: bool,
             resume_offer: bool,
             mcp_connecting: bool,
+            /// 画面の部品を見分ける番号。
+            id: u64,
+            /// 開いたときに、MCP のサーバーをつなぎに行った作業フォルダ。
+            mcp_opened: Option<PathBuf>,
+            /// オフラインにされている。
+            went_offline: bool,
             /// 最後の作業の ID。
             run_id: String,
         }

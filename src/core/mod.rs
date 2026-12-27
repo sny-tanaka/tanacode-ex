@@ -127,7 +127,9 @@ pub(crate) use quotes::{People, QuoteView, Rows, for_phone, row_name};
 #[cfg(test)]
 pub(crate) use resumes::usage_limit_notice;
 pub(crate) use schedule::{ScheduleChange, usage_resume_times};
-pub(crate) use sending::{Attachment, Called, Hold, Outgoing, Placed, QUEUE_HEAD, persona_tools};
+pub(crate) use sending::{
+    Attachment, Called, Placed, QUEUE_HEAD, Written, persona_tools, with_pastes,
+};
 pub(crate) use settings::StampDraft;
 pub(crate) use start::MAX_TITLE_CHARS;
 #[cfg(test)]
@@ -443,6 +445,8 @@ pub(crate) struct Core {
     pub queue_ends: VecDeque<(String, QueueEnd)>,
     /// 前に閉じたとき残っていたメンションを、まだ始めていない（起動して最初の一回で始めます）。
     pub resume_inbox: bool,
+    /// MCP の接続が終わり、待っていた文をまだ送り直していないエージェントの ID。
+    pub mcp_connected: Vec<String>,
     /// 最後に保存した下書きが指している画像のファイルの名前（次に保存するとき、指さなくなった物だけを消す）。
     pub draft_images: HashSet<String>,
     /// 入力欄に戻した画像の、保存先に残っている写しの名前。画像も下書きに書けたら消す。
@@ -662,6 +666,7 @@ impl Core {
             stalled_inboxes: HashMap::new(),
             queue_ends: VecDeque::new(),
             resume_inbox: true,
+            mcp_connected: Vec::new(),
             draft_images: HashSet::new(),
             returned_images: Vec::new(),
             plan_mode_notes: HashSet::new(),

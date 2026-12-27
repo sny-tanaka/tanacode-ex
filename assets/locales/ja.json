@@ -1586,6 +1586,7 @@
   "queue_send_again": "もう一度送信",
   "command_busy": "作業中はこのコマンドを使えません。作業が終わってからもう一度お試しください。",
   "prompt_moved_to_input": "今すぐ送信できないため入力欄に入力しました",
+  "send_archived": "アーカイブしたエージェントには送信できません",
   "queued_header": "順番待ちだった依頼",
   "send_queue_tip": "順番待ちに追加（⌘Enter）",
   "cancel_then_next": "停止（続けて、順番待ちの次の依頼を開始します）",

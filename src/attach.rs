@@ -14,7 +14,7 @@ use crate::channel::Attached;
 use crate::core::QUEUE_HEAD;
 use crate::core::SKILL_HEAD;
 use crate::core::card_line;
-pub(super) use crate::core::{Attachment, Outgoing, Placed};
+pub(super) use crate::core::{Attachment, Placed};
 pub(super) use crate::post_file::Shown;
 use crate::post_file::{self, Copying, State};
 

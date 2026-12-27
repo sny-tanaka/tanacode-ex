@@ -3,8 +3,10 @@
 use crate::{
     attachment::MAX_IMAGES,
     channel::PostQuote,
-    core::{Attachment, Core, Effect, Failure, QueueEnd, ScheduleChange, Shown, of_delivery},
-    judge::TextPart,
+    core::{
+        Attachment, Core, Effect, Failure, QueueEnd, ScheduleChange, Shown, Written, of_delivery,
+    },
+    judge::{TextPart, UserText},
     remote_app::QueueAction,
     scheduled::By,
     store::{self, Delivery},
@@ -26,6 +28,32 @@ pub(crate) enum InputCommand {
         /// 下書きの画像を、すべてファイルに書けた。
         written: bool,
     },
+    /// 入力欄の物を送る。`at` は、押した画面の時刻。結果は [`InputEffect::Sent`] で届く。
+    Send {
+        agent: String,
+        written: Written,
+        at: f64,
+    },
+    /// 入力欄の文を、時刻 `at`（UNIX 秒）に送るよう予約する。結果は [`InputEffect::Sent`] で届く。
+    Schedule {
+        agent: String,
+        written: Written,
+        at: u64,
+    },
+    /// アプリが組んだ文をすぐ送る（作業中なら、入力欄に入れる）。
+    SendPrompt {
+        agent: String,
+        prompt: String,
+        parts: UserText,
+        at: f64,
+    },
+    /// MCP の接続を待つ文を、欄の今の中身に合わせる。欄の文を書き換えたら `None` で、待つのをやめる。
+    ChangeWaiting {
+        agent: String,
+        written: Option<Written>,
+    },
+    /// 出しているエージェントの MCP のサーバーを、依頼を待たずにつなぐ。
+    ConnectMcp { agent: String },
     /// 予約の時刻を変える。
     MoveScheduled { id: String, at: u64 },
     /// 予約を取り消す。人が入れた物は、入力欄に戻す。
@@ -56,8 +84,14 @@ pub(crate) enum InputCommand {
 /// 画面だけができることの依頼。`src/screen_effects/input.rs` が行う。
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum InputEffect {
-    /// エージェントの MCP の接続が終わった。`wait` の番号で待っていた入力欄の文があれば、送り直す。
-    McpConnected { agent: String, wait: Option<u64> },
+    /// 送信か予約を受け取り終えた。断った物は、先に [`InputEffect::Return`] で戻してある。
+    Sent { agent: String },
+    /// 欄に戻した文は、MCP の接続を待っている。欄を書き換えたら [`InputCommand::ChangeWaiting`] で伝える。
+    Waiting { agent: String },
+    /// 接続を待つのが終わった。`sent` なら、待っていた文を送った。
+    WaitEnded { agent: String, sent: bool },
+    /// 会話の書き出しのダイアログを開く。
+    OpenExport { agent: String },
     /// 予約が変わったので、予約から作った文を捨てる。
     ScheduleChanged(ScheduleChange),
     /// 取り消した物か断った物を、入力欄に戻す。画面は、受け取ったその場で下書きに保存する。
@@ -83,10 +117,7 @@ pub(crate) struct ReturnedInput {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(
     not(test),
-    expect(
-        dead_code,
-        reason = "使うのは、送信と取り消しを操作に置き換える C2 と B"
-    )
+    expect(dead_code, reason = "チャンネルとスレッドに戻すのは B の置き換えから")
 )]
 pub(crate) enum InputPlace {
     /// 1 対 1 の会話（エージェントの ID）。下書きは保存しない。
@@ -99,13 +130,6 @@ pub(crate) enum InputPlace {
 
 /// 欄に書きかけがあるときに、戻す位置。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "使うのは、送信と取り消しを操作に置き換える C2 と B"
-    )
-)]
 pub(crate) enum Returned {
     /// 断った物。待つ間に書いた文より先に送ろうとした物なので、前に戻す。
     Front,
@@ -129,7 +153,7 @@ impl Core {
     pub(super) fn run_input(
         &mut self,
         command: InputCommand,
-        _shown: &mut Shown,
+        shown: &mut Shown,
     ) -> Result<(), Failure> {
         match command {
             InputCommand::SendScheduled { id } => {
@@ -138,6 +162,38 @@ impl Core {
                 // 押したら、会話を一番下へ動かす。
                 if let Some(index) = agent.and_then(|agent| self.agent_index(&agent)) {
                     self.agents[index].latest += 1;
+                }
+            }
+            InputCommand::Send { agent, written, at } => {
+                shown.now = at;
+                self.send_written(&agent, written, shown);
+                self.effects
+                    .push(Effect::Input(InputEffect::Sent { agent }));
+            }
+            InputCommand::Schedule { agent, written, at } => {
+                self.schedule_written(&agent, written, at);
+                self.effects
+                    .push(Effect::Input(InputEffect::Sent { agent }));
+            }
+            InputCommand::SendPrompt {
+                agent,
+                prompt,
+                parts,
+                at,
+            } => {
+                shown.now = at;
+                self.send_prompt(&agent, prompt, parts, shown);
+            }
+            InputCommand::ChangeWaiting { agent, written } => {
+                if let Some(index) = self.agent_index(&agent)
+                    && self.agents[index].connect_wait.is_some()
+                {
+                    self.agents[index].connect_wait = written.map(Box::new);
+                }
+            }
+            InputCommand::ConnectMcp { agent } => {
+                if let Some(index) = self.agent_index(&agent) {
+                    self.connect_mcp_on_open(index);
                 }
             }
             InputCommand::MoveScheduled { id, at } => {

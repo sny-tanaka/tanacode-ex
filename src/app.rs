@@ -15,15 +15,15 @@ use crate::core::{
     Core, Effect, Failure, Followers, Invited, KeptPosts, MAX_TITLE_CHARS, MasterSwapBlock,
     NewPost, NoticeTarget, OpenConversations, PostChangeError, PostImages, QuitAnswer,
     RestoreRefusal, SYNC_TICK, ScheduleChange, Screen, SecretCard, Shown, Stored, ToolRow,
-    ToolState, TurnKind, ViewedPlace, WaitingSkill, WantError, Widening, WorkflowView, aside_title,
+    ToolState, TurnKind, ViewedPlace, WantError, Widening, WorkflowView, aside_title,
     background_news_text, body_preview, command_detail, entry, first_line, head_hidden,
     local_parts, master_note_text, one_line, os_locales, permission_title_key, persona_tools,
     post_clock, settings_workspace, short_tokens, work_end_words,
 };
 use crate::core::{
-    ArchiveKind, Archived, Called, ChannelDraft, ExportDialog, Hold, InviteChoice, PersonaImport,
-    StampDraft, agent_settings, elicitation_problem, failure_reason, import_folder, localized_text,
-    template_avatar,
+    ArchiveKind, Archived, ChannelDraft, ExportDialog, InviteChoice, PersonaImport, StampDraft,
+    Written, agent_settings, elicitation_problem, failure_reason, import_folder, localized_text,
+    template_avatar, with_pastes,
 };
 use crate::core::{CLICK_SHIELD_SECS, usage_resume_times};
 use crate::core::{
@@ -35,7 +35,7 @@ use crate::core::{
     QuoteView, ThreadSummary, WorkEndRow, info_line, shown_in, started_in_thread, wait_icon,
 };
 // テストが、コアの処理を直接確かめるのに使う。
-use crate::judge::{InsertedText, Task, TextPart, UserText};
+use crate::judge::{InsertedText, TextPart, UserText};
 use crate::jump_latest::JumpToLatest;
 use crate::l10n::L10n;
 use crate::last_place::LastPlace;
@@ -451,37 +451,11 @@ const FLASH_HOLD_SECS: f64 = 0.5;
 /// 並びが動く操作のあと、`CLICK_SHIELD_SECS` の間 2 回目のクリックを受けない面の一辺（`shield_click`）。
 const CLICK_SHIELD_SIZE: f32 = 24.0;
 
-/// 入力欄から送る物。画面が 1 つにまとめて渡します。
-struct Typed {
-    /// 打った本文（貼り付けのチップの中身は入らない）。コマンドと `@サーバー:URI` は、これだけから読む。
+/// MCP の接続を待っている文。欄がそのままかを見分けるのに使います（中身はコアが持つ）。
+struct WaitingPrompt {
     body: String,
-    /// チップを中身に戻した文。
-    text: String,
-    /// `text` にレビューのコメントを添えた、会話に出す文。
-    shown: String,
-    /// `shown` を、書いた人ごとに分けた物。
-    parts: UserText,
-    pastes: Vec<String>,
-    comments: Vec<ReviewComment>,
-    items: Vec<attach::Attachment>,
-    quote: Option<PostQuote>,
-    /// MCP の接続を待って送り直している文か（まだ候補に無くても、もう接続を待たない）。
-    resent: bool,
-}
-
-/// 入力欄から送った結果（`TanacodeApp::submit`）。
-#[derive(Debug, PartialEq)]
-enum Sent {
-    Started,
-    /// すぐ始められないので、受け箱に積んだ。
-    Queued(Hold),
-    /// 送らなかった（理由は知らせてある）。
-    Refused,
-    /// 候補に無い `/mcp__…` なので、MCP の接続を待つ（番号は `Agent::connect_wait`）。
-    Connecting(u64),
-    /// 組み込みのコマンド（まだ動かしていない）。
-    Builtin(crate::commands::Builtin),
-    OutputStyle(String),
+    /// 本文のほかの物（添付、貼り付け、引用など）の様子。
+    rest: u64,
 }
 
 /// エージェントごとの、画面だけの状態。会話や作業の状態（`Agent`）とは別に、エージェントの ID で引きます。
@@ -500,11 +474,10 @@ struct AgentView {
     elicitation: CardDraft<ElicitationDraft>,
     /// 「キーを入れてください」のカードの入力（カードの番号ごと）。
     secrets: HashMap<u64, SecretDraft>,
-    /// 候補に無い `/mcp__…` を送ろうとして、つながるのを待っている入力欄の文（`Agent::connect_wait` の番号と組で。
-    /// つながったら、そのままなら送り直す）。
-    waiting_prompt: Option<(u64, String)>,
-    /// つながったので送り直している入力欄の文（送り直しでも候補に無ければ、もうつながずに「無い」と知らせる）。
-    prompt_connect_tried: Option<String>,
+    /// 送信か予約を頼み、結果を待っている（その間は次を送らない）。
+    sending: bool,
+    /// MCP の接続を待っている、欄の文。
+    waiting_prompt: Option<WaitingPrompt>,
     /// この ID の行まで送る（引用の箱を押した）。
     scroll_to_item: Option<String>,
     /// 送り終えて光らせている行（位置と、着いた時刻）。
@@ -1066,6 +1039,8 @@ pub(crate) struct TanacodeApp {
     returned_images: Vec<String>,
     /// 下書きの画像を書けなかったことを知らせてある。
     draft_images_failed: bool,
+    /// MCP のサーバーをつなぐよう最後に頼んだときの、エージェントの様子。
+    mcp_asked: Option<u64>,
     /// 名前を付けている最中のスレッド。
     naming_thread: Option<ThreadNaming>,
     /// スレッドの一覧の並び（変わったチャンネルの分だけを作り直す覚え）。
@@ -1696,6 +1671,7 @@ impl TanacodeApp {
             draft_seen: (0, None),
             returned_images: Vec::new(),
             draft_images_failed: false,
+            mcp_asked: None,
             naming_thread: None,
             thread_list: Default::default(),
             thread_scroll: None,
@@ -1951,11 +1927,6 @@ impl TanacodeApp {
         }
     }
 
-    /// エージェント（位置）の、画面だけの状態。
-    fn agent_view(&self, index: usize) -> &AgentView {
-        self.agent_views.of(&self.core.agents[index].key)
-    }
-
     fn agent_view_mut(&mut self, index: usize) -> &mut AgentView {
         self.agent_views.of_mut(&self.core.agents[index].key)
     }
@@ -1969,11 +1940,6 @@ impl TanacodeApp {
         let agent = &mut self.core.agents[index];
         let view = self.agent_views.of_mut(&agent.key);
         work(agent, view)
-    }
-
-    /// いま入力や送信の対象にしている会話（`current`）の、画面だけの状態。
-    fn shown_view(&self) -> &AgentView {
-        self.agent_view(self.current())
     }
 
     fn shown_view_mut(&mut self) -> &mut AgentView {
@@ -2371,14 +2337,6 @@ impl TanacodeApp {
         self.on_core(|core| core.read_retry_in(now))
     }
 
-    fn show_attached(&mut self, index: usize, names: Vec<String>) {
-        self.on_core(|core| core.show_attached(index, names));
-    }
-
-    fn mark_run_quote(&mut self, index: usize, quote: Option<PostQuote>) {
-        self.on_core(|core| core.mark_run_quote(index, quote));
-    }
-
     /// 戻せなかった添付の名前を知らせます（無ければ何もしない）。
     fn notify_lost(&mut self, key: &str, names: &[String]) {
         if !names.is_empty() {
@@ -2492,14 +2450,6 @@ impl TanacodeApp {
 
     // 依頼を始める処理（`Core` の同じ名前の関数）。失敗はその場で知らせる。
 
-    fn typed_resource_mentions(
-        &mut self,
-        index: usize,
-        body: &str,
-    ) -> Vec<crate::mcp::ResourceMention> {
-        self.on_core(|core| core.typed_resource_mentions(index, body))
-    }
-
     fn start_compact(&mut self, index: usize, now: f64) -> Result<(), &'static str> {
         let shown = self.shown_at(now);
         self.on_core(|core| core.start_compact(index, &shown))
@@ -2549,15 +2499,6 @@ impl TanacodeApp {
         self.on_core(|core| core.deliver_answers(&shown));
     }
 
-    fn open_request(
-        &mut self,
-        index: usize,
-        request: &mut Request,
-        quotes: Vec<crate::handover::Quoted>,
-    ) {
-        self.on_core(|core| core.open_request(index, request, quotes));
-    }
-
     /// 削除した投稿の編集をやめ、入力欄の引用から引用した所を落とします。
     fn forget_deleted_post(&mut self, post: &str) {
         if self.editing_post.as_deref() == Some(post) {
@@ -2596,19 +2537,6 @@ impl TanacodeApp {
 
     fn answer_card(&mut self, index: usize, post: &str, reply: CardReply) {
         self.on_core(|core| core.answer_card(index, post, reply));
-    }
-
-    fn start_run(
-        &mut self,
-        index: usize,
-        item: ChatItem,
-        prompt: Request,
-        title_from: &str,
-        task: Task,
-        now: f64,
-    ) -> Result<(), &'static str> {
-        let shown = self.shown_at(now);
-        self.on_core(|core| core.start_run(index, item, prompt, title_from, task, &shown))
     }
 
     /// コアの処理が画面に頼んだことを、頼まれた順に行います。
@@ -2770,16 +2698,8 @@ impl TanacodeApp {
         self.on_core(|core| core.close_past_plans(index));
     }
 
-    fn start_mcp_connect(&mut self, index: usize) -> bool {
-        self.on_core(|core| core.start_mcp_connect(index))
-    }
-
     fn go_online(&mut self, index: usize) -> Result<(), &'static str> {
         self.on_core(|core| core.go_online(index))
-    }
-
-    fn connect_mcp_on_open(&mut self, index: usize) {
-        self.on_core(|core| core.connect_mcp_on_open(index));
     }
 
     fn cleanup_worktree(&mut self, key: &str) -> bool {
@@ -3934,94 +3854,6 @@ impl TanacodeApp {
             None => self.editor.open(&root, path),
         }
         self.tab = WorkbenchTab::Editor;
-    }
-
-    /// 入力欄の `/output-style [名前]`。名前が無ければ使えるスタイルと今のスタイルを会話に出し、あれば（大文字と小文字を
-    /// 区別せずに）選んで、作業フォルダの `.claude/settings.local.json` に書く（Claude Code と同じ。次の依頼から効く）。
-    fn output_style_command(&mut self, index: usize, name: &str) {
-        let Some(workspace) = self.core.agents[index].workspace.clone() else {
-            self.notify_error(self.public.l.t("channel_folder_choose"));
-            return;
-        };
-        let roots = crate::skills::Roots::of(&workspace, &self.core.agents[index].added_folders);
-        let styles = crate::output_styles::discover(&roots);
-        let current = crate::output_styles::active(&roots)
-            .map(|style| style.name)
-            .unwrap_or_else(|| crate::output_styles::DEFAULT_NAME.to_owned());
-        let name = name.trim();
-        let (text, kind) = if name.is_empty() {
-            let names: Vec<String> = std::iter::once(crate::output_styles::DEFAULT_NAME.to_owned())
-                .chain(styles.iter().map(|style| style.name.clone()))
-                .collect();
-            (
-                self.public
-                    .l
-                    .t("output_style_list")
-                    .replace("{current}", &current)
-                    .replace("{styles}", &names.join(", ")),
-                NoticeKind::Info,
-            )
-        } else {
-            let chosen = if name.eq_ignore_ascii_case(crate::output_styles::DEFAULT_NAME) {
-                Some(crate::output_styles::DEFAULT_NAME.to_owned())
-            } else {
-                crate::output_styles::find_ignoring_case(&styles, name)
-                    .map(|style| style.name.clone())
-            };
-            match chosen {
-                None => (
-                    self.public
-                        .l
-                        .t("output_style_unknown")
-                        .replace("{name}", name),
-                    NoticeKind::Error,
-                ),
-                Some(chosen) => match crate::output_styles::save_choice(&workspace, &chosen) {
-                    Ok(()) => {
-                        let mut text = self
-                            .public
-                            .l
-                            .t("output_style_set")
-                            .replace("{name}", &chosen);
-                        // 管理者の設定の `outputStyle` がいちばん先、次にプラグインが決めたスタイル（`force-for-plugin`）が、
-                        // 選んだ物より先に効く（`output_styles::active` と同じ順）。
-                        if let Some(managed) = crate::output_styles::managed_name(&roots) {
-                            text.push(' ');
-                            text.push_str(
-                                &self
-                                    .public
-                                    .l
-                                    .t("output_style_managed")
-                                    .replace("{name}", &managed),
-                            );
-                        } else if let Some(forced) =
-                            styles.iter().find(|style| style.force_for_plugin)
-                        {
-                            text.push(' ');
-                            text.push_str(
-                                &self
-                                    .public
-                                    .l
-                                    .t("output_style_forced")
-                                    .replace("{name}", &forced.name),
-                            );
-                        }
-                        (text, NoticeKind::Info)
-                    }
-                    Err(error) => (
-                        self.public
-                            .l
-                            .t("output_style_save_failed")
-                            .replace("{reason}", &error),
-                        NoticeKind::Error,
-                    ),
-                },
-            }
-        };
-        self.core.agents[index]
-            .items
-            .push(ChatItem::Notice { text, kind });
-        self.core.agents[index].latest += 1;
     }
 
     /// 書き出しの窓を開きます（範囲は会話の全部）。
@@ -5309,7 +5141,7 @@ impl TanacodeApp {
     /// 入力欄（`key`）の本文に、貼り付けのチップの中身を戻した文（送る・予約する文）。
     fn with_pastes(&self, key: &ComposerKey, body: &str) -> String {
         let pastes = self.pastes.get(key).map_or(&[][..], Vec::as_slice);
-        composer::with_pastes(body, pastes)
+        with_pastes(body, pastes)
     }
 
     /// 入力欄（`key`）に、貼り付けた長い文をチップとして足します。
@@ -5670,271 +5502,114 @@ impl TanacodeApp {
         })
     }
 
-    /// 入力欄の依頼を、いま対象にしているセッションに送ります。
-    fn send(&mut self, now: f64) {
-        let key = self.agent().key.clone();
-        let comments = self
-            .core
-            .review_comments
-            .get(&key)
-            .cloned()
-            .unwrap_or_default();
-        let attached = ComposerKey::Agent(key.clone());
-        if self.waits_for_copies(&attached) {
+    /// 入力欄の依頼を、いま対象にしているセッションに送ります。欄はすぐに空けて次の文を書けるようにし、断られた物は
+    /// `InputEffect::Return` で戻ります。結果が届くまでは、続けて押しても送りません。
+    fn send_input(&mut self, now: f64) {
+        let Some(agent) = self.current_agent().map(str::to_owned) else {
+            return;
+        };
+        let key = ComposerKey::Agent(agent.clone());
+        if self.agent_views.of(&agent).sending || self.waits_for_copies(&key) {
             return;
         }
-        let items = self.attachments.get(&attached).cloned().unwrap_or_default();
-        // 貼り付けのチップは本文に戻して送る（会話にも、エージェントにも中身が届く）。
-        let body = self.shown_view().input.clone();
-        let pastes = self.pastes.get(&attached).cloned().unwrap_or_default();
-        let text = composer::with_pastes(&body, &pastes);
-        if text.trim().is_empty() && comments.is_empty() && items.is_empty() {
-            return;
-        }
-        let current = self.current();
-        // コードへのレビューコメントを添える。
-        let shown = crate::review::compose(&text, &comments, &self.public.l.t("review_prompt"));
-        let typed = Typed {
-            parts: self.split_input(&attached, &shown, &comments),
-            quote: self.quotes.get(&attached).cloned(),
-            // つながったので送り直している文か（`mcp_connected`）。
-            resent: self.shown_view().prompt_connect_tried.as_ref() == Some(&body),
+        let mut written = self.written(&key);
+        written.items = self.attachments.remove(&key).unwrap_or_default();
+        self.empty_input(&agent);
+        self.request(Command::Input(InputCommand::Send {
+            agent,
+            written,
+            at: now,
+        }));
+    }
+
+    /// 入力欄（`key`）に書いた物（添付は入れない）。
+    fn written(&self, key: &ComposerKey) -> Written {
+        let body = match key {
+            ComposerKey::Agent(agent) => &self.agent_views.of(agent).input,
+            ComposerKey::Channel(_) => &self.channel_input,
+            ComposerKey::Thread(_) => &self.thread_input,
+        };
+        Written {
             body: body.clone(),
-            text,
-            shown,
-            pastes,
-            comments,
-            items,
-        };
-        // 入力欄・添付・引用・コメントを消すのは、始めたか受け箱に積んだときだけ（断られたら、直して送れるよう残す）。
-        match self.submit(current, typed, now) {
-            Sent::Refused => {}
-            Sent::Started => self.clear_sent(current),
-            Sent::Queued(hold) => {
-                self.clear_sent(current);
-                if hold == Hold::Worktree {
-                    self.toasts
-                        .info(self.public.l.t("worktree_preparing_queued"));
-                }
-            }
-            Sent::Connecting(number) => {
-                self.agent_view_mut(current).waiting_prompt = Some((number, body));
-            }
-            // コマンドは文だけを消し、チップなどは残す。
-            Sent::Builtin(builtin) => {
-                self.agent_view_mut(current).input.clear();
-                match builtin {
-                    crate::commands::Builtin::Compact => self.compact_now(now),
-                    crate::commands::Builtin::Export => self.open_export(current),
-                    crate::commands::Builtin::OutputStyle => self.output_style_command(current, ""),
-                    crate::commands::Builtin::ReloadPlugins => {
-                        self.on_core(|core| core.reload_plugins(current));
-                        self.core.agents[current].latest += 1;
-                    }
-                }
-            }
-            Sent::OutputStyle(name) => {
-                self.agent_view_mut(current).input.clear();
-                self.output_style_command(current, &name);
-            }
+            inserted: self.inserted_in(key),
+            pastes: self.pastes.get(key).cloned().unwrap_or_default(),
+            items: Vec::new(),
+            quote: self.quotes.get(key).cloned(),
         }
     }
 
-    /// 送り終えたエージェント `index` の入力欄を空にします（文・添付・貼り付け・引用・レビューのコメント）。
-    fn clear_sent(&mut self, index: usize) {
-        let key = self.core.agents[index].key.clone();
-        self.agent_view_mut(index).input.clear();
-        self.core.review_comments.remove(&key);
-        self.clear_attachments(&ComposerKey::Agent(key));
+    /// 渡した文、チップ、引用を、エージェント（ID）の入力欄から外し、結果を待ちます。
+    fn empty_input(&mut self, agent: &str) {
+        let view = self.agent_views.of_mut(agent);
+        view.input.clear();
+        view.sending = true;
+        view.waiting_prompt = None;
+        let key = ComposerKey::Agent(agent.to_owned());
+        self.pastes.remove(&key);
+        self.quotes.remove(&key);
+        self.inserted_text.remove(&key);
     }
 
-    /// 入力欄から送られた物 `typed` で、エージェント `current` の作業を始めるか、すぐ始められなければ受け箱に積みます。
-    /// 断った理由はここで知らせます。画面の状態は読まず、変えもしません（入力欄は、結果を見て `send` が片付ける）。
-    fn submit(&mut self, current: usize, typed: Typed, now: f64) -> Sent {
-        let Typed {
-            body,
-            text: typed,
-            shown,
-            parts,
-            pastes,
-            comments,
-            items,
-            quote,
-            resent,
-        } = typed;
-        // `/コマンド` は送るときに中身へ置き換える（会話には打ったとおりに出す）。コマンドかは打った本文だけで見る
-        // （チップの中身が「/」で始まってもコマンドにしない）。組み込みのコマンドではチップを残す。
-        let expanded = self.core.expand_command(current, &body);
-        if let Some(key) = self.core.command_refusal(current, expanded.as_ref()) {
-            self.notify_error(self.public.l.t(key));
-            return Sent::Refused;
-        }
-        let mut invoked_skill = None;
-        let mut invoked_prompt = None;
-        let model_text = match expanded {
-            Some(crate::commands::Expansion::Builtin(builtin)) => return Sent::Builtin(builtin),
-            Some(crate::commands::Expansion::OutputStyle(name)) => return Sent::OutputStyle(name),
-            Some(crate::commands::Expansion::Skill { mut invoked }) => {
-                // 呼んだスキルは依頼と一緒に渡し、Runtime が `use_skill` と同じ確認と許しを通し、本文を引数と変数で埋めて
-                // `` !`cmd` `` を動かす（渡すのは始める直前）。モデルに渡す文は、Runtime が作る本文の後ろに足す物だけ。
-                invoked.args = invoked
-                    .args
-                    .as_deref()
-                    .map(|args| composer::with_pastes(args, &pastes));
-                invoked_skill = Some(invoked);
-                String::new()
-            }
-            // 設定の `skillOverrides: off` のスキルは使えない。送らずに知らせる（入力欄は残す）。
-            Some(crate::commands::Expansion::Unavailable(name)) => {
-                self.notify_error(
-                    self.public
-                        .l
-                        .t("skill_unavailable")
-                        .replace("{name}", &name),
-                );
-                return Sent::Refused;
-            }
-            // MCP の prompt は依頼と一緒に渡し、Runtime が `prompts/get` で取った文を依頼の文にする。モデルに渡す文は、
-            // その後ろに足す物（レビューのコメントなど）だけ。
-            Some(crate::commands::Expansion::McpPrompt { command, args }) => {
-                // 貼り付けのチップは、スキルと同じく後ろの文に戻してから引数に当てる（最後の引数に入る）。
-                let call = crate::mcp::PromptCall::Typed {
-                    command,
-                    args: composer::with_pastes(&args, &pastes),
-                };
-                // つないだサーバーの物なら、ここで引数を当てる。必須が足りなければ送らずに知らせる（入力欄は残す）。
-                // 候補に無い物は、まだつないでいないサーバーの物かもしれないので、ただの文として送らず、先につないで
-                // から送り直す（`mcp_connected`。そのときに同じく引数を当て、足りなければ送る前に知らせる）。つないでも
-                // 無ければ、無いと知らせる。すぐ始められない間（作業中など）は、呼んだ物ごと受け箱に積み、始めるときに
-                // Runtime がつないでから探す。
-                let held = self.core.hold_of(current).is_some();
-                invoked_prompt = Some(
-                    match call
-                        .clone()
-                        .resolve(&self.core.agents[current].mcp.prompts())
-                    {
-                        Ok(invoked) => crate::mcp::PromptCall::Known(invoked),
-                        Err(crate::mcp::ResolveError::Missing { command, missing }) => {
-                            self.notify_error(
-                                self.public
-                                    .l
-                                    .t("mcp_prompt_missing")
-                                    .replace("{command}", &command)
-                                    .replace("{arguments}", &missing.join(", ")),
-                            );
-                            return Sent::Refused;
-                        }
-                        Err(crate::mcp::ResolveError::NotFound(_)) if held => call,
-                        Err(crate::mcp::ResolveError::NotFound(command)) => {
-                            if !resent
-                                && (self.core.agents[current].mcp_connecting
-                                    || self.start_mcp_connect(current))
-                            {
-                                let number = self.core.agents[current].next_card();
-                                self.core.agents[current].connect_wait = Some(number);
-                                // つなぎが起動の確認のカードで止まっているなら、「つないでいます」でなく、答えるよう知らせる。
-                                let key = if self.core.agents[current].pending_permission.is_some()
-                                {
-                                    "mcp_prompt_answer_card"
-                                } else {
-                                    "mcp_prompt_connecting"
-                                };
-                                self.toasts.info(self.public.l.t(key));
-                                return Sent::Connecting(number);
-                            }
-                            self.notify_error(
-                                self.public
-                                    .l
-                                    .t("mcp_prompt_not_found")
-                                    .replace("{command}", &command),
-                            );
-                            return Sent::Refused;
-                        }
-                    },
-                );
-                String::new()
-            }
-            None => typed.clone(),
+    /// 本文のほかに、入力欄（`key`）にある物の様子。
+    fn rest_of_input(&self, key: &ComposerKey) -> u64 {
+        let items = self.attachments.get(key).into_iter().flatten();
+        let items: Vec<_> = items.map(attach::Attachment::signature).collect();
+        let inserted = format!("{:?}", self.inserted_in(key));
+        hash_of((items, self.pastes.get(key), self.quotes.get(key), inserted))
+    }
+
+    /// MCP の接続を待つ文を、欄の今の中身に合わせます。文を書き換えていれば、もう別の依頼なので待つのをやめます。
+    fn sync_waiting_prompt(&mut self) {
+        let Some(agent) = self.current_agent() else {
+            return;
         };
-        // 人が入力欄で書いた `@サーバー:URI` を拾い、構造で Runtime へ渡す（確認なしで読むのは、ここで拾った物だけ。
-        // 打った文だけを見て、貼り付けのチップの中身は拾わない）。
-        let mentioned_resources = self.typed_resource_mentions(current, &body);
-        let prompt =
-            crate::review::compose(&model_text, &comments, &self.public.l.t("review_prompt"));
-        let Some(mut outgoing) = self.on_core(|core| core.outgoing(shown, prompt, items)) else {
-            return Sent::Refused;
+        let view = self.agent_views.of(agent);
+        let Some(waiting) = &view.waiting_prompt else {
+            return;
         };
-        outgoing.parts = parts.clone();
-        // すぐ始められない間は、断らずに受け箱に取っておく。
-        if let Some(hold) = self.core.hold_of(current) {
-            let called = Called {
-                skill: invoked_skill,
-                mcp_prompt: invoked_prompt,
-                resources: mentioned_resources,
-                quote,
-            };
-            if !self.on_core(|core| core.queue_held(current, hold, outgoing, called)) {
-                return Sent::Refused;
-            }
-            return Sent::Queued(hold);
+        let agent = agent.to_owned();
+        let key = ComposerKey::Agent(agent.clone());
+        let rest = self.rest_of_input(&key);
+        let written = if view.input != waiting.body {
+            None
+        } else if rest != waiting.rest {
+            let mut written = self.written(&key);
+            written.items = self.attachments.get(&key).cloned().unwrap_or_default();
+            Some(written)
+        } else {
+            return;
+        };
+        let body = written.as_ref().map(|written| written.body.clone());
+        self.agent_views.of_mut(&agent).waiting_prompt =
+            body.map(|body| WaitingPrompt { body, rest });
+        self.request(Command::Input(InputCommand::ChangeWaiting {
+            agent,
+            written,
+        }));
+    }
+
+    /// 画面に出したエージェント（入力欄を描くエージェント）は、依頼を待たずに MCP のサーバーをつなぎます（`/` の候補に、
+    /// 最初から prompts が出る）。つなげない間に頼み続けないよう、様子が変わったときにだけ頼みます。
+    fn open_mcp(&mut self, public: &Public, agent: &AgentHead) {
+        let opened = agent.input.mcp_opened.is_some() && agent.input.mcp_opened == agent.workspace;
+        if opened || agent.busy || agent.archived || agent.input.went_offline {
+            // 次に開けるようになったときは、また頼む。
+            self.mcp_asked = None;
+            return;
         }
-        let attach::Outgoing {
-            shown,
-            prompt,
-            title,
-            mut request,
-            placed,
-            ..
-        } = outgoing;
-        let quotes = crate::core::closed_quote(quote.as_ref());
-        self.open_request(current, &mut request, quotes.clone());
-        // `/名前` で呼んだスキルは、この依頼にだけ渡す。確認のカードを待つことになったら、同じ依頼を始め直せるよう
-        // 依頼の中身も持っておく（`UiEvent::SkillWaiting` が届いたら、待っている物にする）。
-        if let Some(invoked) = &invoked_skill {
-            self.core.agents[current].sent_skill = Some(WaitingSkill {
-                invoked: invoked.clone(),
-                shown: shown.clone(),
-                parts: parts.clone(),
-                prompt: prompt.clone(),
-                quotes,
-                images: match &request {
-                    Request::WithImages { images, .. } => images.clone(),
-                    _ => Vec::new(),
-                },
-                resources: mentioned_resources.clone(),
-                behind: false,
-                awaiting: None,
-            });
-        }
-        self.core.agents[current].invoked_skill = invoked_skill;
-        self.core.agents[current].invoked_prompt = invoked_prompt;
-        self.core.agents[current].mentioned_resources = mentioned_resources;
-        match self.start_run(
-            current,
-            ChatItem::User(shown),
-            request,
-            &title,
-            Task::User(parts),
-            now,
-        ) {
-            Ok(()) => {
-                self.core.agents[current].latest += 1;
-                // 人がいま始めた作業への中断は、前の作業への続けての押しではないので、すぐ受ける。
-                self.core.agents[current].follows_stop = false;
-                self.mark_run_quote(current, quote);
-                self.show_attached(current, placed.names);
-                // 人が先に送ったので、利用枠の再開の予約は消す（止まればまた入れる）。
-                self.core.cancel_agent_resumes(current);
-                Sent::Started
-            }
-            Err(key) => {
-                self.core.take_back(&placed);
-                self.core.agents[current].invoked_skill = None;
-                self.core.agents[current].invoked_prompt = None;
-                self.core.agents[current].sent_skill = None;
-                self.notify_error(self.public.l.t(key));
-                Sent::Refused
-            }
+        let Some(workspace) = &agent.workspace else {
+            return;
+        };
+        let state = hash_of((
+            &agent.key,
+            workspace,
+            &agent.connection,
+            Arc::as_ptr(&public.settings) as usize,
+        ));
+        if self.mcp_asked != Some(state) {
+            self.mcp_asked = Some(state);
+            let agent = agent.key.clone();
+            self.request(Command::Input(InputCommand::ConnectMcp { agent }));
         }
     }
 
@@ -6296,26 +5971,14 @@ impl TanacodeApp {
     }
 
     /// 決まった文を、選んでいるエージェントにすぐ送ります（ウォークスルーの質問など）。
-    /// 動いている間と、先に待っている依頼がある間（追い越さない）は、送らずに入力欄に入れておきます。
     fn send_prompt(&mut self, asked: &crate::walkthrough::Asked, now: f64) {
-        let current = self.current();
-        let prompt = asked.prompt();
-        if self.agent().busy || !self.agent().inbox.is_empty() {
-            let key = ComposerKey::Agent(self.core.agents[current].key.clone());
-            self.append_input(&key, &prompt, asked.parts().inserted());
-            self.toasts.info(self.public.l.t("prompt_moved_to_input"));
-            return;
-        }
-        match self.start_run(
-            current,
-            ChatItem::User(prompt.clone()),
-            Request::Prompt(prompt.clone()),
-            &prompt,
-            Task::User(asked.parts()),
-            now,
-        ) {
-            Ok(()) => self.core.agents[current].latest += 1,
-            Err(key) => self.notify_error(self.public.l.t(key)),
+        if let Some(agent) = self.current_agent().map(str::to_owned) {
+            self.request(Command::Input(InputCommand::SendPrompt {
+                agent,
+                prompt: asked.prompt(),
+                parts: asked.parts(),
+                at: now,
+            }));
         }
     }
 
@@ -6331,45 +5994,6 @@ impl TanacodeApp {
         self.core.context_usage_of(self.current())
     }
 
-    /// MCP のつなぎが終わった。つながるのを待っていた `/mcp__…` があり、入力欄がそのままなら、送り直します（今度は
-    /// つないだサーバーの prompts で引数を当てる。無い・必須が足りないときは、送る前に知らせて入力欄に残す）。
-    /// 接続を待つ間にサーバーを止めていれば（オフライン・アーカイブ）、`wait` が無いので送り直しません。
-    fn mcp_connected(&mut self, agent: &str, wait: Option<u64>) {
-        let Some(index) = self.core.agent_index(agent) else {
-            return;
-        };
-        let now = self.screen_now();
-        let view = self.agent_views.of_mut(agent);
-        let Some((_, waiting)) = view
-            .waiting_prompt
-            .take()
-            .filter(|(number, _)| wait == Some(*number))
-        else {
-            return;
-        };
-        let unchanged = view.input == waiting;
-        // 入力欄を書き換えていたら、送り直さない（もう別の依頼）。そのままなのに、ほかのエージェントに移っていて
-        // 送り直せないときは、そう知らせる（入力欄に残っているので、あとで送れる）。作業中なら、順番待ちに入る。
-        if unchanged && self.current() != index {
-            let name = self.core.agents[index].name.clone();
-            self.toasts.info(
-                self.public
-                    .l
-                    .t("mcp_prompt_not_resent")
-                    .replace("{agent}", &name),
-            );
-            return;
-        }
-        if unchanged {
-            // 送り直しでも無ければ、もうつながない（無いと知らせる）。
-            self.agent_view_mut(index).prompt_connect_tried = Some(waiting);
-            self.send(now);
-            self.agent_view_mut(index).prompt_connect_tried = None;
-            // スマホへの公開は済んでいるので、送ったことは次の回で公開する。
-            self.ctx.request_repaint();
-        }
-    }
-
     /// 入力欄の中断（ボタン・Esc）。続けて押した 2 回目を受けるかは、コアが決めます。
     fn stop_from_composer(&mut self, press: composer::StopPress, now: f64) {
         let public = self.snapshot();
@@ -6382,12 +6006,6 @@ impl TanacodeApp {
                 at: now,
             }));
         }
-    }
-
-    /// 選んでいるエージェントの作業を中断します。
-    #[cfg(test)]
-    fn cancel(&mut self) {
-        self.cancel_agent(self.current());
     }
 
     /// 描かずに進める処理を 1 回進めます。画面側の物を先に受け取り、残りはコアが順に進めます（`Core::step`）。`now` は画面の
@@ -6411,12 +6029,17 @@ impl TanacodeApp {
     pub(crate) fn handle_events(&mut self, now: f64) {
         self.finish_screen_jobs(now);
         let mut shown = self.shown_at(now);
-        let files_changed = self.on_core(|core| core.take_in(&mut shown));
+        let files_changed = self.on_core(|core| {
+            let files_changed = core.take_in(&mut shown);
+            core.resend_connected(&shown);
+            files_changed
+        });
         self.follow_core(files_changed);
     }
 
     /// 画面側で待っていた物（通知のクリック、投稿の範囲の読み込み、PR のリンクなど）を受け取ります。
     fn finish_screen_jobs(&mut self, now: f64) {
+        self.sync_waiting_prompt();
         self.sync_remote_notices();
         self.refresh_pr_link(now);
         self.finish_window_jobs();
@@ -10077,31 +9700,35 @@ impl TanacodeApp {
 
     /// エージェントの入力欄（Composer のエージェントの型）。
     fn composer(&mut self, ui: &mut Ui, now: f64) {
-        let l = self.public.l.clone();
-        let busy = self.agent().busy;
-        let key = ComposerKey::Agent(self.agent().key.clone());
-        let input_id = agent_input_id(ui, self.agent().id);
+        let public = self.snapshot();
+        let agent = self.current_agent().and_then(|key| public.agent(key));
+        let Some(agent) = agent else {
+            return;
+        };
+        let l = public.l.clone();
+        let busy = agent.busy;
+        let key = ComposerKey::Agent(agent.key.clone());
+        let input_id = agent_input_id(ui, agent.input.id);
         let has_comments = self
             .core
             .review_comments
-            .get(&self.agent().key)
+            .get(&agent.key)
             .is_some_and(|list| !list.is_empty())
             || self
                 .attachments
                 .get(&key)
                 .is_some_and(|list| !list.is_empty());
         let files = self.file_suggestions();
-        // 画面に出したエージェント（入力欄を描くエージェント）は、依頼を待たずに MCP のサーバーをつなぐ（`/` の候補に、
-        // 最初から prompts が出る）。一覧を描くだけでは、つながない。
-        self.connect_mcp_on_open(self.current());
+        self.open_mcp(&public, agent);
         let commands = self.command_suggestions();
         let suggestions = files.or(commands);
         let attachments = self.attachments.get(&key).cloned().unwrap_or_default();
         let pastes = self.pastes.get(&key).cloned().unwrap_or_default();
-        let folders = self.agent().added_folders.clone();
-        let hint = l.t("composer").replace("{agent}", &self.agent().name);
+        let folders = agent.added_folders.clone();
+        let hint = l.t("composer").replace("{agent}", &agent.name);
         let current = self.current();
-        let can_schedule = !self.agent_view(current).input.trim().is_empty() || !pastes.is_empty();
+        let can_schedule =
+            !self.agent_views.of(&agent.key).input.trim().is_empty() || !pastes.is_empty();
         let can_send = (can_schedule || has_comments) && !self.attachments_copying(&key);
         let next_waits = self.core.next_waits(current);
         let no_avatar = |_: &Ui, _: Rect, _: &Member| {};
@@ -10111,7 +9738,7 @@ impl TanacodeApp {
             .get(&key)
             .map(|quote| self.core.entry_quote_view(current, quote));
         let mut custom = std::mem::take(&mut self.schedule_custom);
-        let mut input = std::mem::take(&mut self.agent_view_mut(current).input);
+        let mut input = std::mem::take(&mut self.agent_views.of_mut(&agent.key).input);
         let paint = |ui: &Ui, rect: Rect, member: &Member| self.paint_avatar(ui, rect, member);
         let events = composer::Composer {
             id: input_id,
@@ -10142,10 +9769,10 @@ impl TanacodeApp {
         }
         .show(ui, &mut input, &l, &mut custom);
         self.schedule_custom = custom;
-        self.agent_view_mut(current).input = input;
+        self.agent_views.of_mut(&agent.key).input = input;
         if let (Some(list), Some(chosen)) = (&suggestions, events.chosen) {
             self.apply_suggestion(&list.action, chosen);
-            focus_input_end(ui, input_id, &self.shown_view().input);
+            focus_input_end(ui, input_id, &self.agent_views.of(&agent.key).input);
         }
         // 動いている間も添える（次の依頼に添えるだけなので。黙って捨てない）。
         if events.pick_files {
@@ -10171,10 +9798,10 @@ impl TanacodeApp {
             self.stop_from_composer(press, now);
         }
         if events.submit {
-            self.send(now);
+            self.send_input(now);
         }
         if let Some(at) = events.schedule_at {
-            self.schedule_input(at);
+            self.schedule_written(at);
         }
         // 1 対 1 の札には「スレッドで返す」が無いので、押せるのは × だけ。
         if events.quote == Some(quote::StripClick::Remove) {
@@ -10457,39 +10084,21 @@ impl TanacodeApp {
         self.sync_status(now);
     }
 
-    /// 入力欄の文を、時刻を指定して送るよう予約します。
-    fn schedule_input(&mut self, at: u64) {
-        let current = self.current();
-        let key = self.core.agents[current].key.clone();
-        let composer_key = ComposerKey::Agent(key.clone());
-        // 貼り付けのチップは本文に戻して予約する（予約の保存の形は今までどおり文だけ）。
-        let text = self.with_pastes(&composer_key, &self.agent_view(current).input);
-        // 人が入力欄で打った文の `@サーバー:URI` も、入力欄から送るのと同じく拾い、予約に持たせる。
-        let body = self.agent_view(current).input.clone();
-        let resources = self.typed_resource_mentions(current, &body);
-        let now = store::now_secs();
-        match self.core.scheduled.add(&key, &text, at, By::User, now) {
-            Ok(message) => {
-                let parts = self.split_input(&composer_key, &text, &[]);
-                self.core.scheduled.set_parts(&message.id, &parts);
-                if !resources.is_empty() {
-                    self.core.scheduled.set_resources(&message.id, &resources);
-                }
-                if let Some(quote) = self.quotes.remove(&composer_key) {
-                    self.core.scheduled.set_quote(&message.id, &quote);
-                }
-                self.agent_view_mut(current).input.clear();
-                self.pastes.remove(&composer_key);
-                self.inserted_text.remove(&composer_key);
-                let text = self
-                    .public
-                    .l
-                    .t("schedule_added")
-                    .replace("{time}", &post_clock(at, now));
-                self.notify_ok(text);
-            }
-            Err(_) => self.notify_error(self.public.l.t("schedule_past")),
+    /// 入力欄の文を、時刻を指定して送るよう予約します。添付は予約できないので、欄に残します。
+    fn schedule_written(&mut self, at: u64) {
+        let Some(agent) = self.current_agent().map(str::to_owned) else {
+            return;
+        };
+        if self.agent_views.of(&agent).sending {
+            return;
         }
+        let written = self.written(&ComposerKey::Agent(agent.clone()));
+        self.empty_input(&agent);
+        self.request(Command::Input(InputCommand::Schedule {
+            agent,
+            written,
+            at,
+        }));
     }
 
     /// 予約の一覧の控え（予約の版が変わったときだけ、変わった行を読み直す。変わり目の記録が届かないときは全部）。
@@ -23971,7 +23580,11 @@ impl TanacodeApp {
     /// エージェントの MCP の接続が終わった出来事だけを反映します。
     fn finish_mcp_connect(&mut self, index: usize, now: f64) {
         let mut shown = self.shown_at(now);
-        self.on_core(|core| core.apply_event(index, UiEvent::McpConnected, &mut shown));
+        self.sync_waiting_prompt();
+        self.on_core(|core| {
+            core.apply_event(index, UiEvent::McpConnected, &mut shown);
+            core.resend_connected(&shown);
+        });
     }
 
     fn focus_changed(&mut self, focused: bool) {
@@ -24191,6 +23804,7 @@ impl TanacodeApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::WaitingSkill;
     use crate::core::gate_allows_delete;
     use crate::core::utc_parts;
     use crate::core::{
@@ -24203,6 +23817,7 @@ mod tests {
         later_failure, post_in_history, read_retry_wait, remote_card_id, sent_files_notice,
         this_run, with_plan_mode_note,
     };
+    use crate::judge::Task;
     use crate::judge::TaskSource;
     use crate::part::Cited;
     use crate::remote_app::SendOutcome;
@@ -33937,11 +33552,7 @@ mod tests {
         let mut app = ollama_app(dir.path());
         app.select_agent(0);
         connect_review_prompt(&mut app);
-        let text = "/mcp__github__pr_review 456".to_owned();
-        app.shown_view_mut().input.clone_from(&text);
-        app.agent_mut().connect_wait = Some(1);
-        app.shown_view_mut().waiting_prompt = Some((1, text));
-        app.agent_mut().mcp_connecting = true;
+        app.wait_for_mcp("/mcp__github__pr_review 456");
         // 届いた投稿の作業が、接続の知らせを反映するより先に始まる。
         app.publish(0, Member::User, "@claude 先に見て".to_owned(), None, 1.0);
         assert!(app.agent().busy, "{}", app.last_error);
@@ -33961,10 +33572,7 @@ mod tests {
         let mut app = ollama_app(dir.path());
         app.invite_new_agent(0, None, None);
         app.select_agent(0);
-        app.shown_view_mut().input = "/mcp__github__pr_review 1".to_owned();
-        app.agent_mut().connect_wait = Some(1);
-        app.shown_view_mut().waiting_prompt = Some((1, "/mcp__github__pr_review 1".to_owned()));
-        app.agent_mut().mcp_connecting = true;
+        app.wait_for_mcp("/mcp__github__pr_review 1");
         // つながる前に、ほかのエージェントに移った。
         app.select_agent(1);
         app.finish_mcp_connect(0, 1.0);
@@ -33984,10 +33592,7 @@ mod tests {
         let dir = workspace();
         let mut app = ollama_app(dir.path());
         app.select_agent(0);
-        app.shown_view_mut().input = "/mcp__github__pr_review 1".to_owned();
-        app.agent_mut().connect_wait = Some(1);
-        app.shown_view_mut().waiting_prompt = Some((1, "/mcp__github__pr_review 1".to_owned()));
-        app.agent_mut().mcp_connecting = true;
+        app.wait_for_mcp("/mcp__github__pr_review 1");
         app.shown_view_mut().input = "/mcp__github__pr_review 12".to_owned();
         connect_review_prompt(&mut app);
         app.finish_mcp_connect(0, 1.0);
@@ -34204,7 +33809,7 @@ mod tests {
             app.shown_view()
                 .waiting_prompt
                 .as_ref()
-                .map(|(_, text)| text.as_str()),
+                .map(|waiting| waiting.body.as_str()),
             Some("/mcp__github__pr_review")
         );
         assert_eq!(app.shown_view().input, "/mcp__github__pr_review");
@@ -34239,7 +33844,7 @@ mod tests {
         let mut harness = harness(app);
         harness.run_steps(2);
         harness.get_by_label("取り消して入力欄に戻す").click();
-        harness.run_steps(1);
+        harness.run_steps(2);
         let app = harness.state();
         assert!(app.agent().inbox.is_empty());
         assert_eq!(app.shown_view().input, "続きもお願い");
@@ -34543,6 +34148,7 @@ mod tests {
         // アプリが組む文は、入力欄に入れたことを知らせる。
         app.shown_view_mut().input.clear();
         app.send_prompt(&typed_question("この行は何ですか"), 2.0);
+        app.show_effects();
         assert_eq!(app.shown_view().input, "この行は何ですか");
         let moved = app.core.l.t("prompt_moved_to_input");
         assert!(app.toasts.texts().contains(&moved.as_str()));
@@ -34850,7 +34456,7 @@ mod tests {
         harness.state_mut().toasts = Toasts::default();
         harness.run_steps(1);
         harness.get_by_label("取り消して入力欄に戻す").click();
-        harness.run_steps(1);
+        harness.run_steps(2);
         assert!(harness.state().agent().inbox.is_empty());
         assert_eq!(harness.state().shown_view().input, "用意のあと");
     }
@@ -34941,7 +34547,7 @@ mod tests {
         assert!(harness.state().shown_view().input.is_empty());
         // 押し直せば、その行が取り消せる。
         harness.get_by_label("取り消して入力欄に戻す").click();
-        harness.run_steps(1);
+        harness.run_steps(2);
         assert_eq!(harness.state().shown_view().input, "2 つ目");
     }
 
@@ -58858,15 +58464,11 @@ mod tests {
         if connects {
             connect_review_prompt(&mut app);
         }
-        let text = "/mcp__github__pr_review 456".to_owned();
-        app.shown_view_mut().input.clone_from(&text);
-        app.shown_view_mut().waiting_prompt = Some((1, text));
-        app.agent_mut().connect_wait = Some(1);
-        app.agent_mut().mcp_connecting = true;
+        app.wait_for_mcp("/mcp__github__pr_review 456");
         app
     }
 
-    /// 接続を待っていた文は、`Core::step` の後に画面が送り直す。同じ回に閉じる要求が届いても、始まる作業を見落とさない。
+    /// 接続を待っていた文は、閉じるかを決める前に送り直す。同じ回に閉じる要求が届いても、始まる作業を見落とさない。
     #[test]
     fn 閉じる要求と同じ回に_mcp_の接続が終わっても_送り直した作業の確認を出す() {
         use egui::ViewportCommand::{CancelClose, Close};
@@ -58875,18 +58477,24 @@ mod tests {
             let mut app = app_waiting_for_mcp(dir.path(), connects);
             app.agent().tx.send(UiEvent::McpConnected).unwrap();
             let commands = hidden_logic(&mut app, true);
-            // この回は閉じず、閉じるよう頼み直す。
-            assert!(commands.contains(&CancelClose) && commands.contains(&Close));
-            assert!(!app.core.quit.leaving && !app.quit_busy_dialog);
             assert_eq!(app.agent().busy, connects, "{}", app.last_error);
-            // 次の回は、また別の接続が終わっても必ず判定する。
-            app.agent_mut().connect_wait = Some(2);
-            app.agent().tx.send(UiEvent::McpConnected).unwrap();
-            let commands = hidden_logic(&mut app, true);
             assert_eq!(app.quit_busy_dialog, connects);
             assert_eq!(app.core.quit.leaving, !connects);
             assert_eq!(commands.contains(&CancelClose), connects);
             assert!(!commands.contains(&Close));
+            // 送れなかった文は、入力欄に残る。
+            assert_eq!(app.shown_view().input.is_empty(), connects);
+            if !connects {
+                continue;
+            }
+            // 次の回は、また別の接続が終わっても必ず判定する。
+            app.quit_busy_dialog = false;
+            app.wait_for_mcp("/mcp__github__pr_review 789");
+            app.agent().tx.send(UiEvent::McpConnected).unwrap();
+            let commands = hidden_logic(&mut app, true);
+            assert!(app.quit_busy_dialog && !app.core.quit.leaving);
+            assert!(commands.contains(&CancelClose) && !commands.contains(&Close));
+            assert_eq!(app.agent().inbox.len(), 1, "{}", app.last_error);
         }
     }
 
@@ -58897,12 +58505,11 @@ mod tests {
             let dir = workspace();
             let mut app = app_waiting_for_mcp(dir.path(), connects);
             app.invite_new_agent(0, None, None);
-            // もう 1 人の作業が終わるのを待っていて、同じ回に終わる。
             app.core.agents[1].busy = true;
             app.core
                 .begin_update_wait(0.0, crate::update_wait::AfterWait::Restart);
             assert!(app.core.update_wait.is_some());
-            app.core.agents[1].tx.send(UiEvent::Finished).unwrap();
+            // もう 1 人の作業が終わるのを待っている。
             app.agent().tx.send(UiEvent::McpConnected).unwrap();
             let commands = hidden_logic(&mut app, false);
             assert!(app.core.update_wait.is_some());
@@ -58910,10 +58517,13 @@ mod tests {
             assert!(!app.agent().busy);
             // 待つ間は、接続に失敗した文も受け箱に入れる（始めるときにつなぎ直して探す）。
             assert_eq!(app.agent().inbox.len(), 1, "{}", app.last_error);
-            // 次の回は、また別の接続が終わっても必ず進む。
-            app.agent_mut().connect_wait = Some(2);
+            // 作業が終わるのと同じ回に、また別の接続が終わっても、文を受け箱に入れてから必ず進む。
+            app.wait_for_mcp("/mcp__github__pr_review 789");
+            app.core.agents[1].tx.send(UiEvent::Finished).unwrap();
             app.agent().tx.send(UiEvent::McpConnected).unwrap();
             let commands = hidden_logic(&mut app, false);
+            assert_eq!(app.agent().inbox.len(), 2, "{}", app.last_error);
+            assert!(!app.agent().busy);
             assert!(app.core.update_wait.is_none());
             assert!(commands.contains(&egui::ViewportCommand::Close));
         }
@@ -59885,6 +59495,7 @@ mod tests {
         let moves: [(&str, Act); 7] = [
             ("ウォークスルーとエディタの質問", |app| {
                 app.send_prompt(&typed_question("What is this line?"), 0.0);
+                app.show_effects();
                 assert!(app.agent().busy);
             }),
             ("入力欄から送る", |app| {
@@ -62676,6 +62287,7 @@ mod tests {
             let mut app = empty_app(false, dir.path());
             app.agent_mut().busy = true;
             app.send_prompt(&asked, 1.0);
+            app.show_effects();
             assert_eq!(app.shown_view().input, asked.prompt());
             app.agent_mut().busy = false;
             app.shown_view_mut().input = input;
@@ -62702,6 +62314,7 @@ mod tests {
         let asked = walk_question();
         app.agent_mut().busy = true;
         app.send_prompt(&asked, 1.0);
+        app.show_effects();
         let key = app.agent().key.clone();
         app.core.review_comments.insert(
             key,

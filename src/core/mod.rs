@@ -28,6 +28,7 @@ mod online;
 mod phone;
 mod plugins;
 mod posts;
+pub(crate) mod public;
 mod publish;
 mod queue;
 mod quit;

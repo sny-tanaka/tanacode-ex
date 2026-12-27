@@ -241,7 +241,7 @@ impl TanacodeApp {
         for item in items {
             if held >= MAX_FILES {
                 errors.push(
-                    self.core
+                    self.public
                         .l
                         .t("attach_too_many")
                         .replace("{n}", &MAX_FILES.to_string()),
@@ -351,7 +351,7 @@ impl TanacodeApp {
                 Ok(name) => {
                     // 作業フォルダの中に保存したかもしれない。
                     self.core.post_files.get_mut().refresh();
-                    self.notify_ok(self.core.l.t("attached_saved").replace("{name}", &name));
+                    self.notify_ok(self.public.l.t("attached_saved").replace("{name}", &name));
                 }
                 Err(error) => self.notify_failure("attached_save_failed", error),
             }
@@ -376,7 +376,7 @@ impl TanacodeApp {
         }
         let copying = self.attachments_copying(key);
         if copying {
-            self.toasts.info(self.core.l.t("attach_copying_wait"));
+            self.toasts.info(self.public.l.t("attach_copying_wait"));
         }
         copying
     }
@@ -389,7 +389,7 @@ impl TanacodeApp {
         let over = count > 0 && attached > 0 && attached + count > MAX_FILES;
         if over {
             let text = self
-                .core
+                .public
                 .l
                 .t("attach_restore_too_many")
                 .replace("{n}", &MAX_FILES.to_string());

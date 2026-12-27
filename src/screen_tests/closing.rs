@@ -466,3 +466,46 @@ fn スレッドで動いていても_スマホが登録を頼むと画面を起�
     repaint_both(&ctx).request_repaint();
     assert!(woken.load(std::sync::atomic::Ordering::SeqCst) > 0);
 }
+
+#[test]
+fn 描いている間に答えが届いても_次のフレームで受け取って閉じる() {
+    let mut window = Window::open(|_| {});
+    let app = window.app();
+    let save = app.last_save();
+    app.core.close(Default::default(), save);
+    crate::test_wait::until("答え", || app.core.answered());
+    let ctx = egui::Context::default();
+    theme::apply(&ctx);
+    let mut drawn = ctx.run_ui(RawInput::default(), |ui| app.post_search_panel(ui));
+    drawn.textures_delta.clear();
+    assert!(app.core.closing());
+    let commands = window.frame(false, Vec::new());
+    assert!(commands.contains(&ViewportCommand::Close));
+}
+
+#[test]
+fn 答えを待つ間に欄に加わった物も_閉じる前に保存する() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static ANSWER: AtomicBool = AtomicBool::new(false);
+    let mut window = Window::open(|app| {
+        app.core.update_relaunch = true;
+        // コアが画面から頼まれた保存を終え、まだ答えていない所で待たせる。
+        app.core.relauncher = || {
+            crate::test_wait::until("答えてよい合図", || ANSWER.load(Ordering::SeqCst));
+            true
+        };
+    });
+    window.write("書きかけ");
+    window.close();
+    crate::test_wait::until("頼んだ保存", || window.drafts() == ["書きかけ"]);
+    // 選んだファイルの答えなど、入力を止めていても欄に加わる物の代わり。
+    window.write("書きかけと、後から加わった物");
+    // 変わったことに気づき、保存を待つ。
+    window.frame(false, Vec::new());
+    window.frame(false, Vec::new());
+    ANSWER.store(true, Ordering::SeqCst);
+    window.until_close();
+    crate::test_wait::until("加わった物の保存", || {
+        window.drafts() == ["書きかけと、後から加わった物"]
+    });
+}

@@ -115,6 +115,12 @@ impl CoreSide {
         self.thread().is_some_and(CoreThread::has_effects)
     }
 
+    /// 閉じる要求の答えが、受け取られずに残っているか。
+    #[cfg(test)]
+    pub(crate) fn answered(&self) -> bool {
+        self.thread().is_some_and(CoreThread::answered)
+    }
+
     /// 閉じる要求の答えを、`waited` だけ長く待ったことにします。
     #[cfg(test)]
     pub(crate) fn pretend_waited(&mut self, waited: Duration) {

@@ -196,6 +196,11 @@ impl CoreThread {
     }
 
     #[cfg(test)]
+    pub(crate) fn answered(&self) -> bool {
+        self.common.update().quit.is_some()
+    }
+
+    #[cfg(test)]
     pub(crate) fn pretend_waited(&mut self, waited: Duration) {
         self.closing = self.closing.and_then(|since| since.checked_sub(waited));
     }

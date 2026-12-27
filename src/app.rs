@@ -2081,7 +2081,7 @@ impl TanacodeApp {
         };
         app.notify_lost("attach_lost_on_quit", &lost_attachments);
         // コアが起動の処理で知らせたこと。
-        app.show_effects();
+        app.receive();
         let public = app.snapshot();
         app.remote_form.url = public.settings.remote_url.clone();
         app.remote_form.port = public.settings.remote_port.to_string();
@@ -2683,7 +2683,9 @@ impl TanacodeApp {
         self.on_core(|core| core.answer_card(index, post, reply));
     }
 
-    /// コアの処理が画面に頼んだことを、頼まれた順に行います。
+    /// コアの処理が画面に頼んだことを、頼まれた順に行います。製品では、閉じる要求への答えを捨てないよう、フレームの始めに
+    /// 1 回だけ `receive` で受け取ります。
+    #[cfg(test)]
     fn show_effects(&mut self) {
         self.receive();
     }
@@ -11077,8 +11079,6 @@ impl TanacodeApp {
         let mut search = std::mem::take(&mut self.post_search);
         self.post_search_body(ui, &mut search);
         self.post_search = search;
-        // 検索できなかったことを知らせる。
-        self.show_effects();
     }
 
     fn post_search_body(&mut self, ui: &mut Ui, search: &mut crate::post_search::PostSearch) {
@@ -11836,8 +11836,9 @@ impl TanacodeApp {
             QuitAnswer::Ready => {
                 // 消えるのを待っていた「元に戻す」は、もう受けない。
                 self.toasts.drain_pending();
-                // 閉じる要求を送った後に、選んだファイルなどが欄に加わっていれば、その分も保存する。
-                if self.draft_signature() != self.draft_seen.0 {
+                // 閉じる要求を送った後に、選んだファイルなどが欄に加わっていれば、その分も保存する。答えを待つ間の
+                // フレームで変わったことに気づき、保存を待っている分もある。
+                if self.draft_seen.1.is_some() || self.draft_signature() != self.draft_seen.0 {
                     self.save_drafts();
                 }
             }

@@ -327,7 +327,7 @@ const Scenes = (() => {
     async usage() {
       const seen = {};
       const FIVE = { name: '5 時間枠', short: '5h', level: 'normal', reset: 'あと 1 時間 でリセット', time: '13:00' };
-      const account = (percent, ...more) => ({ accounts: [{ name: 'Claude Code', limits: [{ ...FIVE, percent }, ...more], note: '12:00 時点' }] });
+      const account = (percent, ...more) => ({ accounts: [{ name: 'Claude Code', limits: [{ ...FIVE, percent }, ...more], hue: { stops: ['#111111', '#222222', '#333333'], text: '#444444' }, note: '12:00 時点' }] });
       const texts = (selector) => Page.all(selector).map((node) => node.textContent);
       const used = () => texts('.usage-percent');
       const last = () => Page.calls('me_usage').pop();
@@ -348,9 +348,16 @@ const Scenes = (() => {
         { name: '30 日の枠', short: '30日', level: 'full', percent: 100, reset: '', time: '' },
       ));
       seen.lead = texts('.usage-lead');
+      // 余裕があるときはグラデーション、それ以外は単色の弧
+      const shareOf = (node) => {
+        const fill = node.querySelector('.usage-fill');
+        const arc = node.querySelector('.usage-arc');
+        return [fill && fill.style.getPropertyValue('--used'), arc && arc.getAttribute('stroke-dasharray')];
+      };
+      seen.hue = ['from', 'mid', 'to', 'text'].map((key) => Page.find('.usage-rings').style.getPropertyValue(`--ring-${key}`));
       seen.shown = [...texts('.usage-name'), ...texts('.usage-note')];
       seen.cells = Page.all('.usage-cell').map((node) => [
-        node.className, node.querySelector('.usage-percent').textContent, node.querySelector('.usage-arc').getAttribute('stroke-dasharray'),
+        node.className, node.querySelector('.usage-percent').textContent, shareOf(node),
         node.querySelector('.usage-short').textContent, node.querySelectorAll('.icon').length, node.querySelector('.usage-time').textContent, node.getAttribute('aria-label'),
       ]);
       // 開き直して失敗したら、理由だけを出す

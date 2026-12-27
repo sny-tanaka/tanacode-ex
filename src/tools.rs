@@ -2125,6 +2125,8 @@ impl ProcessGroupGuard {
                 && !wait_gone(pgid, std::time::Instant::now() + grace)
             {
                 signal_group(pgid, libc::SIGKILL);
+                // 終わりきるまで待つ。終われないプロセスがあっても戻れるよう、上限を付ける。
+                wait_gone(pgid, std::time::Instant::now() + TERM_GRACE);
             }
             // 止まりきるまで見張りに残す（その前にアプリを閉じても、`stop_all_groups` が止める）。
             self.pgid = None;
@@ -2587,6 +2589,30 @@ mod tests {
     use super::*;
     use crate::ProviderKind;
     use std::fs;
+
+    /// 強く止めたプロセスが終わりきる前に戻ると、次に起動する物がポートを使えないことがある。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn 合図を無視するグループは_強く止めて空になってから戻る() {
+        use tokio::io::AsyncBufReadExt;
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "trap '' TERM; i=0; while [ $i -lt 20 ]; do sleep 60 & i=$((i+1)); done; echo ready; wait",
+            ])
+            .stdout(std::process::Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = i32::try_from(child.id().unwrap()).unwrap();
+        let mut guard = ProcessGroupGuard::new(&child, "/bin/sh".as_ref());
+        let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("ready"));
+        guard.stop(Duration::from_millis(100));
+        // 戻った直後に、間を空けずに見る。
+        assert!(!signal_group(pgid, 0));
+        child.wait().await.unwrap();
+    }
 
     #[cfg(unix)]
     #[test]

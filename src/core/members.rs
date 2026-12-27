@@ -830,7 +830,6 @@ impl Core {
         self.closed_channels.forget();
         // 古いアーカイブを消す設定の、数と名前も数え直す。
         self.prune_preview.forget();
-        self.effects.push(Effect::ArchivesChanged);
         let Some(mut channel) = self
             .db
             .as_ref()
@@ -976,8 +975,6 @@ impl Core {
         self.closed_channels.forget();
         // 古いアーカイブを消す設定の、数と名前も数え直す。
         self.prune_preview.forget();
-        // 投稿の検索が覚えているアーカイブしたチャンネルも読み直す。
-        self.effects.push(Effect::ArchivesChanged);
         let members: Vec<usize> = self.channels[index]
             .members
             .iter()

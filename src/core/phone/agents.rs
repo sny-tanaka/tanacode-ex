@@ -103,8 +103,11 @@ impl Core {
     }
 
     /// チャンネルのアーカイブしたエージェント（新しくアーカイブした順）と、その顔。
-    pub(super) fn archived_members(&self, channel: usize) -> Value {
-        let archived = self.archived(&ArchiveKind::Agents(self.channels[channel].id.clone()));
+    pub(crate) fn archived_members(&self, channel: usize) -> Value {
+        let kind = ArchiveKind::Agents(self.channels[channel].id.clone());
+        let Ok(archived) = self.read_archived(&kind) else {
+            return self.archive_unread();
+        };
         let mut faces = serde_json::Map::new();
         let agents: Vec<Value> = archived
             .agents
@@ -132,14 +135,18 @@ impl Core {
         json!({ "state": "ready", "agents": agents, "faces": faces })
     }
 
+    /// アーカイブの一覧を読めなかった返事。無くなった（`gone`）や 0 件とは区別します。
+    fn archive_unread(&self) -> Value {
+        json!({ "state": "refused", "reason": self.l.t("archive_read_failed") })
+    }
+
     /// アーカイブしたエージェントの worktree の削除を始めます（終わったかは、一覧を読み直して見る）。
-    pub(super) fn clean_member_worktree(&mut self, channel: usize, key: &str) -> Value {
+    pub(crate) fn clean_member_worktree(&mut self, channel: usize, key: &str) -> Value {
         let id = self.channels[channel].id.clone();
-        if !self
-            .archived(&ArchiveKind::Agents(id))
-            .worktrees
-            .contains(key)
-        {
+        let Ok(archived) = self.read_archived(&ArchiveKind::Agents(id)) else {
+            return self.archive_unread();
+        };
+        if !archived.worktrees.contains(key) {
             return json!({ "state": "gone" });
         }
         if self.preparing_worktrees.contains(key) {
@@ -152,14 +159,12 @@ impl Core {
     }
 
     /// アーカイブしたエージェントを、属していたチャンネルに戻します。
-    pub(super) fn restore_member(&mut self, channel: usize, key: &str) -> Value {
+    pub(crate) fn restore_member(&mut self, channel: usize, key: &str) -> Value {
         let id = self.channels[channel].id.clone();
-        let listed = self
-            .archived(&ArchiveKind::Agents(id))
-            .agents
-            .iter()
-            .any(|(archived, _)| archived == key);
-        if !listed {
+        let Ok(archived) = self.read_archived(&ArchiveKind::Agents(id)) else {
+            return self.archive_unread();
+        };
+        if !archived.agents.iter().any(|(archived, _)| archived == key) {
             return json!({ "state": "gone" });
         }
         let refused = |reason: String| json!({ "state": "refused", "reason": reason });

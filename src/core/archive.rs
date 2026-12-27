@@ -216,11 +216,28 @@ pub(crate) struct Archived {
     pub failed: bool,
 }
 
+impl Archived {
+    /// チャンネル（アーカイブした時刻、ID、名前）の一覧。新しく閉じた順に並べます。
+    pub(crate) fn of_channels(channels: &[(u64, String, String)]) -> Self {
+        let mut channels = channels.to_vec();
+        channels.sort_by_key(|item| std::cmp::Reverse(item.0));
+        Self {
+            channels: channels
+                .into_iter()
+                .map(|(_, id, name)| (id, name))
+                .collect(),
+            ..Self::default()
+        }
+    }
+}
+
 /// アーカイブしたチャンネルの覚え。左の列の数と、投稿の検索の選択肢に使います（描くたびに DB を読まない）。
 ///
 /// アーカイブ、復元、削除のときに `forget` で古い物とし、次に使うときに読み直します。
 #[derive(Default)]
 pub(crate) struct ClosedChannels {
+    /// 一度でも読めたか。
+    known: Cell<bool>,
     list: RefCell<Arc<Vec<(u64, String, String)>>>,
     state: Cell<ClosedState>,
 }
@@ -256,6 +273,7 @@ impl Core {
                 Ok(list) => {
                     known.list.replace(Arc::new(list));
                     known.state.set(ClosedState::Fresh);
+                    known.known.set(true);
                 }
                 Err(_) => {
                     let until = Instant::now() + crate::channel::ARCHIVE_RETRY;
@@ -266,6 +284,12 @@ impl Core {
         #[cfg(all(test, debug_assertions))]
         self.check_closed_channels();
         Arc::clone(&known.list.borrow())
+    }
+
+    /// アーカイブしたチャンネルを、まだ一度も読めていないか（`closed_channels` の空の一覧が、0 件という意味ではない）。
+    pub(crate) fn closed_channels_unread(&self) -> bool {
+        self.closed_channels();
+        !self.closed_channels.known.get()
     }
 
     /// 覚えを捨て忘れた操作があれば、テストで気づけるようにします。別のスレッドで消している間は、消えるのが先に DB に出るので
@@ -301,55 +325,47 @@ impl Core {
     }
 
     /// アーカイブしたチャンネルか、チャンネル（ID）のエージェントを、データベースから読んで並べます（新しく閉じた順）。
-    /// 読めなければ空の一覧を返します。0 件と区別するときは `read_archived` を使います。
+    /// 読めなければ空の一覧を返します（テスト用）。
+    #[cfg(test)]
     pub(crate) fn archived(&self, kind: &ArchiveKind) -> Archived {
         self.read_archived(kind).unwrap_or_default()
     }
 
     /// `archived` と同じ一覧を、読めなかったことが分かる形で返します。
     pub(crate) fn read_archived(&self, kind: &ArchiveKind) -> rusqlite::Result<Archived> {
-        let stored = match (kind, &self.db) {
-            (ArchiveKind::Agents(_), Some(db)) => db.load_agents()?,
-            _ => Vec::new(),
+        let ArchiveKind::Agents(channel) = kind else {
+            return Ok(Archived::of_channels(&self.read_closed_channels()?));
         };
-        let mut agents: Vec<(u64, String, String)> = match kind {
-            ArchiveKind::Channels => Vec::new(),
-            ArchiveKind::Agents(channel) => stored
-                .into_iter()
-                .filter(|stored| match self.agent_index(&stored.id) {
-                    Some(index) => {
-                        self.agents[index].archived && self.agents[index].channel == *channel
-                    }
-                    None => stored.archived && stored.channel == *channel,
-                })
-                .map(|stored| {
-                    let name = self
-                        .agent_index(&stored.id)
-                        .map(|index| self.agents[index].name.clone())
-                        .unwrap_or(stored.name);
-                    (stored.updated_at, stored.id, name)
-                })
-                .collect(),
+        let Some(db) = &self.db else {
+            return Ok(Archived::default());
         };
-        let mut channels: Vec<(u64, String, String)> = match kind {
-            ArchiveKind::Agents(_) => Vec::new(),
-            ArchiveKind::Channels => self.read_closed_channels()?,
-        };
+        let mut agents: Vec<(u64, String, String)> = db
+            .load_agents()?
+            .into_iter()
+            .filter(|stored| match self.agent_index(&stored.id) {
+                Some(index) => {
+                    self.agents[index].archived && self.agents[index].channel == *channel
+                }
+                None => stored.archived && stored.channel == *channel,
+            })
+            .map(|stored| {
+                let name = self
+                    .agent_index(&stored.id)
+                    .map(|index| self.agents[index].name.clone())
+                    .unwrap_or(stored.name);
+                (stored.updated_at, stored.id, name)
+            })
+            .collect();
         agents.sort_by_key(|item| std::cmp::Reverse(item.0));
-        channels.sort_by_key(|item| std::cmp::Reverse(item.0));
-        let strip = |list: Vec<(u64, String, String)>| {
-            list.into_iter().map(|(_, id, name)| (id, name)).collect()
-        };
         let worktrees = agents
             .iter()
             .filter(|(_, key, _)| self.archived_worktree(key).is_some())
             .map(|(_, key, _)| key.clone())
             .collect();
         Ok(Archived {
-            agents: strip(agents),
-            channels: strip(channels),
+            agents: agents.into_iter().map(|(_, id, name)| (id, name)).collect(),
             worktrees,
-            failed: false,
+            ..Archived::default()
         })
     }
 
@@ -888,8 +904,6 @@ impl Core {
                 }
             }
         }
-        // 投稿の検索が覚えているアーカイブしたチャンネルも読み直す。
-        self.effects.push(Effect::ArchivesChanged);
         self.report_prune_round();
     }
 
@@ -916,8 +930,6 @@ impl Core {
                 self.warn(count(key, number));
             }
         }
-        // 投稿の検索が覚えているアーカイブしたチャンネルも読み直す。
-        self.effects.push(Effect::ArchivesChanged);
         // 開いているアーカイブの一覧を読み直す（消した行を外す）。
         self.effects.push(Effect::ArchiveListChanged);
     }

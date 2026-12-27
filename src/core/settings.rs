@@ -211,8 +211,6 @@ impl Core {
         self.settings.archive_retention = chosen;
         let _ = self.save_settings();
         self.prune_preview.forget();
-        // 投稿の検索が覚えているアーカイブしたチャンネルも読み直す。
-        self.effects.push(Effect::ArchivesChanged);
         self.archive_prune_at = Some(now + crate::archive_retention::FIRST_DELAY_SECS);
     }
 

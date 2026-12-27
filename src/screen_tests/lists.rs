@@ -586,3 +586,75 @@ fn アーカイブの一覧を読めなければ_前の中身を残して知ら�
         app.show_archive(None);
     }
 }
+
+/// アーカイブしたチャンネルを、起動してから一度も読めていない形。
+fn unread_archives(dir: &Path, data: &Path) -> (TanacodeApp, rusqlite::Connection) {
+    let mut app = stored(dir, data);
+    app.create_channel();
+    let channel = app.core.channels[1].id.clone();
+    lists(&mut app, ListsCommand::ArchiveChannel { channel });
+    let db = rusqlite::Connection::open(db::path_in(data)).unwrap();
+    db.execute_batch("ALTER TABLE channels RENAME TO hidden")
+        .unwrap();
+    app.core.closed_channels = Default::default();
+    app.update_public();
+    assert!(app.public.lists.closed_unread);
+    (app, db)
+}
+
+#[test]
+fn 投稿の検索でアーカイブを一度も読めていなければ知らせ_読めたら含めて探し直す() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let (mut app, db) = unread_archives(dir.path(), data.path());
+    app.tab = WorkbenchTab::Search;
+    app.search_mode = crate::post_search::SearchMode::Posts;
+    app.post_search.include_archived = true;
+    app.post_search.set_query("税率");
+    let failed = app.core.l.t("archive_read_failed");
+    let mut harness = frames(app);
+    harness.run_steps(4);
+    assert!(harness.state().post_search.without_archived);
+    assert!(harness.query_by_label(&failed).is_some());
+    db.execute_batch("ALTER TABLE hidden RENAME TO channels")
+        .unwrap();
+    harness.state_mut().core.closed_channels.forget();
+    harness.run_steps(6);
+    assert!(!harness.state().post_search.without_archived);
+    assert!(harness.query_by_label(&failed).is_none());
+}
+
+#[test]
+fn スマホには_アーカイブを読めないことを_0_件や無い物と分けて返す() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let (mut app, db) = unread_archives(dir.path(), data.path());
+    let failed = app.core.l.t("archive_read_failed");
+    let channels = app.core.archived_channels_for_phone();
+    assert_eq!(channels["state"], "refused");
+    assert_eq!(channels["reason"], failed);
+    // 検索は、含めずに探した結果を出さず、読めるまで待たせる。
+    let wanted = crate::remote_app::SearchFor {
+        text: "税率".to_owned(),
+        channel: None,
+        author: None,
+        archived: true,
+    };
+    let place = crate::remote_app::PhonePlace::Search(wanted);
+    app.core.search_for_phone(std::slice::from_ref(&place));
+    assert!(app.core.phone_preparing(&place));
+    db.execute_batch("ALTER TABLE hidden RENAME TO channels")
+        .unwrap();
+    app.core.closed_channels.forget();
+    assert_eq!(app.core.archived_channels_for_phone()["state"], "ready");
+    db.execute_batch("ALTER TABLE agents RENAME TO hidden")
+        .unwrap();
+    let agents = app.core.archived_members(0);
+    assert_eq!(
+        (&agents["state"], &agents["reason"]),
+        (&"refused".into(), &failed.into())
+    );
+    // 復元と worktree の削除も、無くなったとは答えない。
+    assert_eq!(app.core.restore_member(0, "a")["state"], "refused");
+    assert_eq!(app.core.clean_member_worktree(0, "a")["state"], "refused");
+}

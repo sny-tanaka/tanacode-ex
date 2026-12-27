@@ -1414,16 +1414,19 @@
   }
 
   // ---- アーカイブしたエージェント・チャンネルの画面 ----
-  // archived: { key: 場所の鍵（チャンネルの一覧なら空）, value: 一覧（届くまで null）, error, busy: 復元している物の鍵, failed: { key, reason }, note }
+  // archived: { key: 場所の鍵（チャンネルの一覧なら空）, value: 一覧（届くまで null）, error, stale: 前の一覧のまま読み直せなかった理由, busy: 復元している物の鍵, failed: { key, reason }, note }
   let archived = null;
   async function enterArchived() {
     const key = opened() || '';
-    if (!archived || archived.key !== key) archived = { key, value: null, error: '', busy: '', failed: null, note: '' };
+    if (!archived || archived.key !== key) archived = { key, value: null, error: '', stale: '', busy: '', failed: null, note: '' };
     const mine = archived;
     render();
     try {
       const value = await call(key ? 'member_archived' : 'channel_archived');
-      Object.assign(mine, value.state === 'ready' ? { value, error: '' } : { error: M.error_not_found });
+      const failed = value.reason || M.error_not_found;
+      // 読めなかったときは、前に届いた一覧を残して知らせる
+      if (value.state === 'ready') Object.assign(mine, { value, error: '', stale: '' });
+      else Object.assign(mine, mine.value ? { stale: failed } : { error: failed });
       if ((value.agents || []).some((agent) => agent.cleaning)) setTimeout(() => { if (archived === mine && (inArchived() || inRoomArchive())) enterArchived(); }, CLEAN_POLL_MS);
     } catch (error) {
       if (error.message !== 'offline') mine.error = failure(error);
@@ -1472,6 +1475,7 @@
       note.setAttribute('role', 'status');
       view.append(note);
     }
+    if (archived.stale) view.append(el('p', 'field-error add-note', archived.stale));
     if (!archived.value) return showLoading(view);
     const { agents, channels, faces: looks } = archived.value;
     const items = agents

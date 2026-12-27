@@ -260,8 +260,6 @@ pub(crate) enum Effect {
     CloseWindow,
     /// アーカイブしたチャンネルを削除したので、その中の下書きを捨てる。
     ChannelDeleted(String),
-    /// アーカイブしたチャンネルが変わったので、投稿の検索が覚えている物を読み直す。
-    ArchivesChanged,
     /// アーカイブの一覧に出す物が変わったので、開いていれば読み直す。
     ArchiveListChanged,
 }

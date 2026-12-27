@@ -2736,7 +2736,6 @@ impl TanacodeApp {
                     self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
                 Effect::ChannelDeleted(id) => self.forget_channel_drafts(&id),
-                Effect::ArchivesChanged => self.post_search.forget_archived(),
                 Effect::ArchiveListChanged => self.reread_archive_list(),
                 Effect::OsNotice {
                     subtitle,
@@ -12189,13 +12188,27 @@ impl TanacodeApp {
                     }
                     changed = true;
                 }
+                if search.without_archived {
+                    ui.prose(
+                        RichText::new(l.t("archive_read_failed"))
+                            .font(tokens::TextRole::Caption.font())
+                            .color(theme::DANGER),
+                    );
+                }
             });
+        // アーカイブしたチャンネルを読めるようになったら、含めて探し直す。
+        if search.without_archived && !public.lists.closed_unread {
+            search.without_archived = false;
+            changed = true;
+        }
         if changed {
             search.changed(now);
         }
         match search.due(now) {
             Ok(true) => {
                 let query = search.query.trim().to_owned();
+                search.without_archived =
+                    !query.is_empty() && search.include_archived && public.lists.closed_unread;
                 if query.is_empty() {
                     let (generation, _) = search.begin();
                     search.finish(generation, None);

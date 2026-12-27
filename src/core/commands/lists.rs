@@ -319,11 +319,17 @@ impl Core {
             Ok(list) => list,
             Err(error) => {
                 self.fail("archive_read_failed", error);
-                let before = self.archive_list.as_ref().as_ref();
-                let before = before.filter(|(shown, _)| *shown == kind);
+                let shown = self.archive_list.as_ref().as_ref();
+                let shown = shown.filter(|(shown, _)| *shown == kind);
+                let before = match (shown, &kind) {
+                    (Some((_, list)), _) => list.clone(),
+                    // 左の列の数のために、前に読めた物。
+                    (None, ArchiveKind::Channels) => Archived::of_channels(&self.closed_channels()),
+                    (None, ArchiveKind::Agents(_)) => Archived::default(),
+                };
                 Archived {
                     failed: true,
-                    ..before.map(|(_, list)| list.clone()).unwrap_or_default()
+                    ..before
                 }
             }
         };

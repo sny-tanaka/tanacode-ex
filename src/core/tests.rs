@@ -1042,10 +1042,7 @@ fn チャンネルのアーカイブでも_全員の_cli_と_monitor_を止め_�
     let saved = core.db.as_ref().unwrap().remote_sessions().unwrap();
     assert!(saved.is_empty(), "{saved:?}");
     let [first, second] = dropped;
-    assert_eq!(
-        core.take_effects(),
-        [Effect::ArchivesChanged, first, second, Effect::ChannelsGone,]
-    );
+    assert_eq!(core.take_effects(), [first, second, Effect::ChannelsGone]);
     // 戻すと、並びはそのままで、エージェントが自分で入れた予約だけが残る。
     assert!(core.channels.is_empty());
     assert!(core.restore_channel(&channel).is_ok());

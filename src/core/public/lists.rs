@@ -34,6 +34,11 @@ public_part! {
             make: Core::closed_channels,
             same: |old: &Arc<_>, core: &Core| Arc::ptr_eq(old, &core.closed_channels())
         },
+        /// `closed_channels` を、まだ一度も読めていないか。
+        closed_unread: bool = with {
+            make: Core::closed_channels_unread,
+            same: |old: &bool, core: &Core| *old == core.closed_channels_unread()
+        },
         /// 開いているアーカイブの一覧と、その中身。
         archive_list: Arc<Option<(ArchiveKind, Archived)>> = kept(archive_list),
         /// node_modules を準備している worktree のエージェント（ID）と、その様子。

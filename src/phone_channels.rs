@@ -507,7 +507,7 @@ impl TanacodeApp {
                 .collect();
         }
         if let Some(quote) = &post.quote {
-            let view = self.quote_view(index, quote, now);
+            let view = self.core.quote_view(index, quote, now);
             item["quote"] =
                 entry_quote::for_phone(&self.core.l, (quote.post.as_str(), quote.part), &view);
         }
@@ -521,9 +521,9 @@ impl TanacodeApp {
             item["quiet"] = quiet
                 .iter()
                 .map(|(name, end, _)| {
-                    let row = conversation::work_end_row(&self.core.l, name, *end, now);
-                    let text: String = row.parts.iter().map(|(text, _)| text.as_str()).collect();
-                    match row.time {
+                    let (text, time) = work_end_words(&self.core.l, *end, now);
+                    let text = text.replace("{name}", name);
+                    match time {
                         Some(time) => format!("{text} {time}"),
                         None => text,
                     }
@@ -884,7 +884,11 @@ impl TanacodeApp {
             .iter()
             .map(|(key, avatar, fallback)| {
                 let url = image(format!("{} {fallback}", avatar.id()), &|| {
-                    avatar::data_url(avatar, *fallback, self.core.avatars_dir.as_deref())
+                    crate::face_image::avatar_url(
+                        avatar,
+                        *fallback,
+                        self.core.avatars_dir.as_deref(),
+                    )
                 });
                 (key.clone(), json!(&*url))
             })
@@ -893,7 +897,7 @@ impl TanacodeApp {
             .iter()
             .map(|stamp| {
                 let url = image(format!("stamp {:?}", stamp.look), &|| {
-                    crate::stamp_view::data_url(stamp, self.core.stamps_dir.as_deref())
+                    crate::face_image::stamp_url(stamp, self.core.stamps_dir.as_deref())
                 });
                 json!({
                     // `name` は投稿に付けるときの識別子で、画面には `label` を出す。

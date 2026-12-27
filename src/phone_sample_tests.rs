@@ -1025,8 +1025,7 @@ fn 公開する内容は_読めない会話と上限を超える件数と添付�
         now += 1.0;
         sample.app.handle_events(now);
         // ファイルの確認の結果は、時刻で進む処理が受け取る。
-        let ctx = sample.app.ctx.clone();
-        sample.app.tick(&ctx, now);
+        sample.app.tick(now);
         !shown(&sample.published())
             .to_string()
             .contains(r#""checking":true"#)

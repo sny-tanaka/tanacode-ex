@@ -6,68 +6,7 @@
 //! 行の高さは変わりません。
 
 use super::*;
-use crate::part::Cited;
 use crate::tokens::TextRole;
-
-/// 引用した投稿の、出す中身。
-pub(super) struct QuoteView {
-    pub author: Member,
-    /// 書いた人の名前（`@coder`）。
-    pub name: String,
-    /// 書き出しの前の印（画像・ファイル・コード・質問・確認・削除）。
-    pub icon: Option<Icon>,
-    /// 書き出しの前に出す「一部」（一部だけの引用のとき）。
-    pub tag: Option<String>,
-    /// 書き出し（1 行。はみ出す分は描くときに「…」で省く）。
-    pub head: String,
-    /// 元の投稿の時刻。消した・読めないなら無い（押しても飛ばない）。
-    pub clock: Option<String>,
-}
-
-impl QuoteView {
-    /// 押して元の投稿へ飛べるか。
-    fn live(&self) -> bool {
-        self.clock.is_some()
-    }
-
-    /// 一部だけの引用なら、書き出しを引用した所 `cited` の物にします（全体の引用なら、そのまま）。
-    pub(super) fn cite(mut self, l: &L10n, cited: &Cited) -> Self {
-        match cited {
-            Cited::Whole => return self,
-            Cited::Part(text) => {
-                self.tag = Some(l.t("quote_part"));
-                // 印はもう外してあるので、残った記号は中身の字。
-                self.head = one_line(text);
-            }
-            Cited::Lost => self.head = l.t("quote_part_lost"),
-        }
-        self.icon = None;
-        self
-    }
-
-    /// 1 行の字にした書き出し（「一部」も付ける）。
-    pub(super) fn tagged_head(&self) -> String {
-        match &self.tag {
-            Some(tag) => format!("{tag}: {}", self.head),
-            None => self.head.clone(),
-        }
-    }
-
-    /// 箱の読み上げの名前（「引用: …」）。
-    pub(super) fn boxed_label(&self, l: &L10n) -> String {
-        l.t("quote_box").replace("{quote}", &self.label())
-    }
-
-    /// 読み上げの名前とツールチップに使う 1 行。
-    fn label(&self) -> String {
-        let clock = self.clock.as_deref().unwrap_or_default();
-        [self.name.as_str(), clock, &self.tagged_head()]
-            .into_iter()
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ")
-    }
-}
 
 /// 左の縦線の太さ。
 const BAR_W: f32 = tokens::SP_2;

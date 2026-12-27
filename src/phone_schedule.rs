@@ -105,7 +105,7 @@ impl TanacodeApp {
                     return gone;
                 };
                 let quote = post.quote.as_ref().map(|quote| {
-                    let view = self.quote_view(index, quote, now);
+                    let view = self.core.quote_view(index, quote, now);
                     entry_quote::for_phone(&self.core.l, (&quote.post, quote.part), &view)
                 });
                 let parts = self.core.scheduled.post_parts(id).inserted();
@@ -188,7 +188,7 @@ impl TanacodeApp {
                 let parts = self.core.scheduled.parts(id).inserted();
                 let inserted = crate::judge::TextPart::list_value(&parts);
                 let quote = message.quote.as_ref().map(|quote| {
-                    let view = self.entry_quote_view(index, quote);
+                    let view = self.core.entry_quote_view(index, quote);
                     entry_quote::for_phone(&self.core.l, (&quote.post, quote.part), &view)
                 });
                 json!({
@@ -303,7 +303,7 @@ impl TanacodeApp {
             post: post.to_owned(),
             part,
         };
-        let view = self.quote_view(index, &quote, store::now_secs());
+        let view = self.core.quote_view(index, &quote, store::now_secs());
         json!({
             "state": "quoted",
             "quote": entry_quote::for_phone(&self.core.l, (post, part), &view),

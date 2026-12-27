@@ -9,7 +9,7 @@ use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde_json::{Value, json};
 use std::{
     io::{Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -17,6 +17,17 @@ use std::{
 pub(crate) use crate::terminal_screen::{
     SCROLLBACK, ScreenLink, ScreenParser, new_parser, screen_links, screen_size,
 };
+
+/// 新しいターミナルを開ける場所（タブに添える名前と、フォルダ）。先頭が既定（チャンネルの作業フォルダ）。
+/// スマホの画面のターミナルも、同じ場所の一覧を使います。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Place {
+    /// タブに添える名前（`@reviewer` など）。既定の場所なら `None`。
+    pub tag: Option<String>,
+    /// 選ぶ一覧に出す名前。
+    pub label: String,
+    pub cwd: PathBuf,
+}
 
 /// カーソルを隠す制御の並び（DECTCEM の切）。
 const HIDE_CURSOR: &[u8] = b"\x1b[?25l";

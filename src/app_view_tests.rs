@@ -55,7 +55,7 @@ fn harness(app: TanacodeApp) -> Harness<'static, TanacodeApp> {
         .with_context_setup(theme::apply)
         .build_ui_state(
             |ui, app: &mut TanacodeApp| {
-                app.tick(ui.ctx(), ui.input(|input| input.time));
+                app.tick(ui.input(|input| input.time));
                 app.draw(ui);
                 app.toasts_area(ui.ctx());
             },

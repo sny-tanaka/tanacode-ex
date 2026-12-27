@@ -3,16 +3,19 @@
 //!
 //! 画面は Runtime の出来事（`UiEvent`）を受けて描くだけで、会話の進行やツールの実行は持ちません。
 
+use crate::core::QuoteView;
+use crate::core::tasks::flow_state;
 use crate::core::{
     Agent, ArchiveCause, ArchivedAgent, BODY_PREVIEW_CHARS, CardPost, CardReply, ChatItem, Command,
     Core, Effect, Failure, Followers, Invited, KeptPosts, MAX_TITLE_CHARS, MasterSwapBlock,
     NewPost, NoticeTarget, OpenConversations, PendingElicitation, PendingPermission,
     PendingQuestion, PostChangeError, PostImages, QueueEnd, QuitAnswer, RestoreRefusal, SYNC_TICK,
     ScheduleChange, SecretCard, Shown, Stored, ToolRow, ToolState, TurnKind, ViewedPlace,
-    WaitingSkill, WantError, Widening, WorkflowView, background_news_text, body_preview,
-    elicitation_id, entry, find_persona, first_line, head_hidden, inline_images, local_parts,
-    master_note_text, one_line, os_locales, permission_plain, permission_summary,
-    permission_title_key, post_clock, remote_card_id, settings_workspace, short_tokens, this_run,
+    WaitingSkill, WantError, Widening, WorkflowView, aside_title, background_news_text,
+    body_preview, elicitation_id, entry, find_persona, first_line, head_hidden, is_aside_like,
+    local_parts, master_note_text, one_line, os_locales, permission_plain, permission_summary,
+    permission_title_key, post_clock, remote_card_id, sent_files_notice, settings_workspace,
+    short_tokens, this_run, work_end_words,
 };
 // テストが、コアの処理を直接確かめるのに使う。
 use crate::judge::{InsertedText, Task, TextPart, UserText};
@@ -178,12 +181,6 @@ fn head_context<'a>(
         .as_ref()
         .filter(|_| channel.posts.first() > 0)
         .filter(|post| !head_hidden(post, counts))
-}
-
-/// 「最新へ戻る」で数える、会話の項目の件数。自分の頼み（`ChatItem::User`）は「新しい」に入れない。
-/// 考えか補足の行か（遠隔の画面では、会話の行として数えない）。
-fn is_aside_like(item: &ChatItem) -> bool {
-    matches!(item, ChatItem::Thinking(_) | ChatItem::Aside(_))
 }
 
 /// `index` の応答より前に、同じ依頼（いちばん近い人の依頼かメンションから）の中で、同じ見出しの応答があるか。
@@ -1926,7 +1923,7 @@ impl TanacodeApp {
             browser_pick_at: None,
             focus: None,
             explorer: Explorer::default(),
-            post_files: Default::default(),
+            post_files: std::cell::RefCell::new(crate::post_files::Store::new(repaint_of(ctx))),
             editor: Editor::default(),
             logo: HashMap::new(),
             logo_text: HashMap::new(),
@@ -5487,78 +5484,6 @@ impl TanacodeApp {
         self.save_drafts();
     }
 
-    /// 引用した投稿の、出す中身。今の元の投稿から作ります（直せば今の中身、消せば消したことだけ）。元が窓より前でも、
-    /// DB を読むのは初めての 1 度だけです（`Channel::find_any`）。
-    fn quote_view(&self, index: usize, quote: &PostQuote, now: u64) -> quote::QuoteView {
-        let gone = |icon: Option<Icon>, head: String| quote::QuoteView {
-            author: Member::User,
-            name: String::new(),
-            icon,
-            tag: None,
-            head,
-            clock: None,
-        };
-        let Some(post) = self.core.channels[index].find_any(&quote.post) else {
-            return gone(None, self.core.l.t("quote_unreadable"));
-        };
-        if post.deleted() {
-            return gone(Some(Icon::Trash), self.core.l.t("quote_deleted"));
-        }
-        let (icon, head) = self.quote_head(&post);
-        quote::QuoteView {
-            author: post.author.clone(),
-            name: self.core.member_name(&post.author),
-            icon,
-            tag: None,
-            head,
-            clock: Some(post_clock(post.created_at, now)),
-        }
-        .cite(
-            &self.core.l,
-            &crate::part::cited(&post.text, false, quote.part),
-        )
-    }
-
-    /// 引用に出す、投稿の種類の印と書き出し。
-    fn quote_head(&self, post: &Post) -> (Option<Icon>, String) {
-        use crate::card::CardKind;
-        let text = body_preview(&post.text);
-        if let Some(card) = &post.card {
-            let answer = card
-                .answered
-                .as_ref()
-                .map(|answered| format!(" → {}", first_line(&answered.text)))
-                .unwrap_or_default();
-            let (icon, title) = match &card.kind {
-                CardKind::Question { questions } => (
-                    Icon::Question,
-                    questions.first().map(|asked| asked.question.clone()),
-                ),
-                CardKind::Permission { description, .. } => (Icon::Lock, description.clone()),
-                _ => return (None, text),
-            };
-            let title = title.map_or(text, |title| body_preview(&title));
-            return (Some(icon), format!("{title}{answer}"));
-        }
-        if !text.is_empty() {
-            let code = post.text.trim_start().starts_with("```");
-            return (code.then_some(Icon::Code), text);
-        }
-        let files: Vec<String> = post
-            .attached()
-            .filter(|item| match item {
-                Attached::Stored(name) => crate::post_file::is_file(name),
-                Attached::Linked(_) => true,
-            })
-            .map(|item| item.name())
-            .collect();
-        match (inline_images(&post.images), files.is_empty()) {
-            (0, true) => (None, String::new()),
-            (0, false) => (Some(Icon::File), files.join(", ")),
-            (count, _) => (Some(Icon::Image), self.core.l.tn("quote_images", count)),
-        }
-    }
-
     /// 飛んで着いて、まだ光っている投稿と、その濃さ（0〜1）。
     fn flash_at(&self, now: f64) -> Option<(&str, f32)> {
         let (post, since) = self.flash.as_ref()?;
@@ -9094,7 +9019,7 @@ impl TanacodeApp {
                 };
                 let me = self.core.user_name().to_owned();
                 let past_me = self.past_names_in_conversation();
-                let people = self.people(index);
+                let people = self.core.people(index);
                 let faces = [&people.user, &people.agent]
                     .map(|(member, _)| (member.clone(), self.avatar_of(member)));
                 let (textures, avatars_dir) =
@@ -9543,7 +9468,7 @@ impl TanacodeApp {
         let seconds = store::now_secs();
         let quote = |post: &Post| {
             let quote = post.quote.as_ref()?;
-            Some(self.quote_view(index, quote, seconds))
+            Some(self.core.quote_view(index, quote, seconds))
         };
         let flash = self.flash_at(now);
         if flash.is_some() {
@@ -10140,7 +10065,7 @@ impl TanacodeApp {
         let seconds = store::now_secs();
         let quote = |post: &Post| {
             let quote = post.quote.as_ref()?;
-            Some(self.quote_view(index, quote, seconds))
+            Some(self.core.quote_view(index, quote, seconds))
         };
         let flash = self.flash_at(now);
         if flash.is_some() {
@@ -10424,7 +10349,7 @@ impl TanacodeApp {
         self.give_focus(ui, &key, input_id);
         // 引用した投稿の札。「スレッドで返す」はチャンネルの欄だけに出し、もう返信があればその数も書く。
         let quote = self.quotes.get(&key).map(|quote| {
-            let shown = self.quote_view(index, quote, store::now_secs());
+            let shown = self.core.quote_view(index, quote, store::now_secs());
             let to_thread = (thread.is_none() && shown.clock.is_some()).then(|| {
                 let counts = self.core.channels[index].counts();
                 match counts.thread(&quote.post).map_or(0, |fold| fold.count) {
@@ -10973,7 +10898,7 @@ impl TanacodeApp {
         let quote = self
             .quotes
             .get(&key)
-            .map(|quote| self.entry_quote_view(current, quote));
+            .map(|quote| self.core.entry_quote_view(current, quote));
         let mut custom = std::mem::take(&mut self.schedule_custom);
         let mut input = std::mem::take(&mut self.agent_view_mut(current).input);
         let paint = |ui: &Ui, rect: Rect, member: &Member| self.paint_avatar(ui, rect, member);
@@ -11657,7 +11582,7 @@ impl TanacodeApp {
                 // 引用した行は、乗せると出る全文の頭に書く（取り消すと一緒に戻る物が分かるように）。
                 let tip = match &quote {
                     Some(quote) => {
-                        let view = self.entry_quote_view(self.current(), quote);
+                        let view = self.core.entry_quote_view(self.current(), quote);
                         format!("{}\n{text}", view.boxed_label(&self.core.l))
                     }
                     None => text.clone(),
@@ -12654,10 +12579,7 @@ impl TanacodeApp {
                     .get(&id.id)
                     .and_then(|view| {
                         let row = agent.tool_row(&id.id)?;
-                        Some(tasks::workflow_flow(
-                            view,
-                            conversation::flow_state(view, row),
-                        ))
+                        Some(tasks::workflow_flow(view, flow_state(view, row)))
                     })
                     .unwrap_or(tasks::Detail::Lines(Vec::new())),
                 tasks::TaskKind::Delegate => tasks::Detail::Lines(Vec::new()),
@@ -16663,9 +16585,10 @@ impl TanacodeApp {
         {
             return url.clone();
         }
-        let url: Arc<str> = avatar::data_url(&avatar, fallback, self.core.avatars_dir.as_deref())
-            .unwrap_or_default()
-            .into();
+        let url: Arc<str> =
+            crate::face_image::avatar_url(&avatar, fallback, self.core.avatars_dir.as_deref())
+                .unwrap_or_default()
+                .into();
         *kept = Some((id, url.clone()));
         url
     }
@@ -16883,7 +16806,7 @@ impl TanacodeApp {
         let people = self
             .core
             .agent_index(&agent.key)
-            .map(|index| self.people(index));
+            .map(|index| self.core.people(index));
         let now = store::now_secs();
         // 引用できる行の名前と、引用した行の中身（箱に出す）を足す。
         let marked = |at: usize, item: &ChatItem, mut value: serde_json::Value| {
@@ -16959,7 +16882,7 @@ impl TanacodeApp {
         // 考えは畳んで出す。続いた補足の行は 1 行にまとめて、件数の枠を食わないようにする。
         // 新しい方から `depth` 件だけ作る（`run` は続いた補足の行で、新しい順）。
         let summary = |run: &[&crate::aside::Aside]| {
-            let title = conversation::aside_title(l, run[0]);
+            let title = aside_title(l, run[0]);
             let text = if run.len() == 1 {
                 title
             } else {
@@ -21937,7 +21860,7 @@ impl TanacodeApp {
         if self.core.quit.leaving {
             return;
         }
-        self.tick(ctx, now);
+        self.tick(now);
         // スマホの接続中とエージェントの作業中（スマホや claude.ai からのターンを含む）は、App Nap で遅らせない。
         self.awake
             .set(self.remote_app.watched() || self.core.update_waits_for_any());
@@ -21955,11 +21878,11 @@ impl TanacodeApp {
     }
 
     /// 時刻と、ほかのスレッドの結果で進む仕事のうち、画面の部品に関わる物と予約（`advance` から毎回呼ぶ）。
-    pub(crate) fn tick(&mut self, ctx: &egui::Context, now: f64) {
+    pub(crate) fn tick(&mut self, now: f64) {
         if self.scm.take_files_changed() {
             self.post_files.get_mut().refresh();
         }
-        self.post_files.get_mut().poll(ctx, home_dir);
+        self.post_files.get_mut().poll(home_dir);
         if !self.core.channels.is_empty() {
             // エクスプローラーとエディタは、見ているチャンネルかセッションのフォルダを見る（`workbench_folder`）。
             let workspace = self.workbench_folder();
@@ -23557,7 +23480,7 @@ struct PostsView<'a> {
     /// 投稿の中の字の一部を選んでいるか（引用すると、その所だけになる）。操作を出す投稿だけで呼ぶ。
     picked: &'a dyn Fn(&Post) -> bool,
     /// 投稿の引用の、出す中身（引用が無ければ `None`）。描く行だけで呼ぶ。
-    quote: &'a dyn Fn(&Post) -> Option<quote::QuoteView>,
+    quote: &'a dyn Fn(&Post) -> Option<QuoteView>,
     /// 飛んで着いて光っている投稿（ID）と、その濃さ。
     flash: Option<(&'a str, f32)>,
     l: &'a L10n,
@@ -25513,33 +25436,6 @@ const CONTEXT_BAR_HEIGHT: f32 = 2.0;
 const CONTEXT_BAR_BOTTOM: f32 = 2.0;
 const CONTEXT_BAR_OPACITY: f32 = 0.7;
 
-/// スマホの画面に出す、届いたファイルの 1 行の知らせ（見出し・ファイルの名前・断ったわけ）。区切りはどれも文言
-/// （`sent_files_notice`・`sent_files_separator`・`sent_files_notice_refused`）から取り、言葉ごとの書き方に合わせます。
-fn sent_files_notice(l: &L10n, name: &str, sent: &crate::store::SentFiles) -> String {
-    let names = sent
-        .paths
-        .iter()
-        .map(|path| {
-            path.file_name().map_or_else(
-                || path.display().to_string(),
-                |name| name.to_string_lossy().into_owned(),
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(&l.t("sent_files_separator"));
-    let text = l
-        .t("sent_files_notice")
-        .replace("{title}", &l.t("sent_files_title").replace("{name}", name))
-        .replace("{files}", &names);
-    match sent.refusal {
-        Some(refusal) => l
-            .t("sent_files_notice_refused")
-            .replace("{text}", &text)
-            .replace("{reason}", &l.t(refusal.reason_key())),
-        None => text,
-    }
-}
-
 /// エクスプローラーの「フォルダの外」の段の文言（`name` は見ているエージェントの名前）。
 fn outside_texts(l: &L10n, name: &str) -> crate::explorer::OutsideTexts {
     let named = |key: &str| l.t(key).replace("{name}", name);
@@ -26786,7 +26682,7 @@ mod tests {
             // アプリの `ui` と同じく、画面のあとにトーストを重ねる。
             .build_ui_state(
                 |ui, app: &mut TanacodeApp| {
-                    app.tick(ui.ctx(), ui.input(|input| input.time));
+                    app.tick(ui.input(|input| input.time));
                     app.draw(ui);
                     app.toasts_area(ui.ctx());
                 },
@@ -45007,10 +44903,9 @@ mod tests {
         };
         // 確かめ終わるまでは「見つかりません」と出さない。
         assert!(shown(&app).iter().all(|file| file["note"] == ""));
-        let ctx = app.ctx.clone();
         let limit = std::time::Instant::now() + crate::test_wait::LIMIT;
         while {
-            app.post_files.get_mut().poll(&ctx, || None);
+            app.post_files.get_mut().poll(|| None);
             !app.post_files.borrow().idle()
         } {
             assert!(std::time::Instant::now() < limit);
@@ -45033,7 +44928,7 @@ mod tests {
             app.post_files.get_mut().refresh();
             shown(app);
             crate::test_wait::until("ファイルの確認", || {
-                app.post_files.get_mut().poll(&ctx, || None);
+                app.post_files.get_mut().poll(|| None);
                 app.post_files.borrow().idle()
             });
             shown(app)
@@ -48185,13 +48080,13 @@ mod tests {
         assert_eq!(source(&app).as_deref(), Some("引用の元"));
         assert_eq!(quoting_items(&app), quoting);
         // 引いた中身: 人の発言は人の名前で、残っていない行は、消した投稿とは言わない。
-        let view = app.entry_quote_view(0, &PostQuote::whole(id.clone()));
+        let view = app.core.entry_quote_view(0, &PostQuote::whole(id.clone()));
         assert_eq!(
             (view.author, view.head.as_str()),
             (Member::User, "引用の元")
         );
         let gone = PostQuote::whole("e-none".to_owned());
-        let view = app.entry_quote_view(0, &gone);
+        let view = app.core.entry_quote_view(0, &gone);
         assert_eq!(view.head, app.core.l.t("quote_entry_gone"));
         assert!(view.clock.is_none());
         let quoted = crate::handover::Quoted::entry(gone.post, 0);
@@ -48654,8 +48549,8 @@ mod tests {
     fn strip_of(app: &TanacodeApp, key: &ComposerKey) -> Option<(bool, String)> {
         let quote = app.quotes.get(key)?;
         let view = match key {
-            ComposerKey::Agent(_) => app.entry_quote_view(app.current(), quote),
-            _ => app.quote_view(0, quote, store::now_secs()),
+            ComposerKey::Agent(_) => app.core.entry_quote_view(app.current(), quote),
+            _ => app.core.quote_view(0, quote, store::now_secs()),
         };
         assert_eq!(view.tag.is_some(), quote.part.is_some());
         Some((view.tag.is_some(), view.head))
@@ -49127,7 +49022,7 @@ mod tests {
                 .1
         );
         let head = |app: &TanacodeApp| {
-            let view = app.quote_view(0, &quote, store::now_secs());
+            let view = app.core.quote_view(0, &quote, store::now_secs());
             (view.tag, view.head)
         };
         let tag = Some(app.core.l.t("quote_part"));
@@ -49620,7 +49515,7 @@ mod tests {
         assert_eq!(stored(&print), [0; 5]);
         let scheduled = app.core.scheduled.posts(Some(&channel));
         assert_eq!(scheduled[0].quote, Some(PostQuote::whole(source.clone())));
-        let view = app.quote_view(0, &app.quotes[&key], store::now_secs());
+        let view = app.core.quote_view(0, &app.quotes[&key], store::now_secs());
         assert_eq!(view.head, app.core.l.t("quote_deleted"));
     }
 

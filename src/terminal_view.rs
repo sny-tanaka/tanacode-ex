@@ -1,6 +1,7 @@
 //! 右ペインの「ターミナル」のタブ。チャンネルのターミナルを、タブで切り替えて使います。
 //! 新しいターミナルは、チャンネルの作業フォルダか、メンバーのエージェントの作業フォルダ（worktree）で開けます。
 
+pub(crate) use crate::terminal::Place;
 use crate::{
     icons::{ButtonStyle, ButtonTone, Icon, icon_button},
     overlay::Tip,
@@ -13,7 +14,6 @@ use eframe::egui::{
     self, Color32, FontId, Frame, Rect, RichText, Sense, Stroke, Ui, Vec2,
     text::{LayoutJob, TextFormat},
 };
-use std::path::PathBuf;
 
 const FONT_SIZE: f32 = tokens::TextRole::Mono.size();
 /// URL の下線を、行の下の端からどれだけ上に引くか。
@@ -33,17 +33,6 @@ pub(crate) struct Texts {
     pub send_selection: String,
     /// ベルが鳴ったタブの印の説明。
     pub bell: String,
-}
-
-/// 新しいターミナルを開ける場所（タブに添える名前と、フォルダ）。先頭が既定（チャンネルの作業フォルダ）。
-/// スマホの画面のターミナルも、同じ場所の一覧を使います。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Place {
-    /// タブに添える名前（`@reviewer` など）。既定の場所なら `None`。
-    pub tag: Option<String>,
-    /// 選ぶ一覧に出す名前。
-    pub label: String,
-    pub cwd: PathBuf,
 }
 
 /// ターミナルの画面での操作のうち、画面の外（ブラウザ）に関わるもの。

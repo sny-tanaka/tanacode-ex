@@ -140,8 +140,8 @@ impl TanacodeApp {
             .filter_map(|(delivery, unsure)| {
                 let typed = delivery.typed()?;
                 let quote = entry_quote::of_delivery(delivery)
-                    .map(|quote| self.entry_quote_view(index, &quote));
-                let label = |view: &quote::QuoteView| view.boxed_label(&self.core.l);
+                    .map(|quote| self.core.entry_quote_view(index, &quote));
+                let label = |view: &QuoteView| view.boxed_label(&self.core.l);
                 Some(json!({
                     // 付いている引用の、読み上げの 1 行（無ければ null）と、一部だけの引用なら「一部」。
                     "quote": quote.as_ref().map(|view| truncate_chars(&label(view), 200)),
@@ -248,7 +248,7 @@ impl TanacodeApp {
         });
         // 引用は ID と、札に出す中身で渡し、送り直すときに ID が戻って来る。
         if let Some(quote) = quote {
-            let view = self.entry_quote_view(index, &quote);
+            let view = self.core.entry_quote_view(index, &quote);
             value["quote"] = entry_quote::for_phone(&self.core.l, (&quote.post, quote.part), &view);
         }
         value

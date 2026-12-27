@@ -848,7 +848,7 @@ impl TanacodeApp {
     pub(super) fn shown(&self, item: &Attached) -> Shown {
         match item {
             Attached::Stored(name) => self.attached(name),
-            Attached::Linked(path) => self.post_files.borrow_mut().linked(&self.ctx, path),
+            Attached::Linked(path) => self.post_files.borrow_mut().linked(path),
         }
     }
 

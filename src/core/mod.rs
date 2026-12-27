@@ -24,6 +24,7 @@ mod plugins;
 mod posts;
 mod publish;
 mod quit;
+mod quotes;
 mod remote_control;
 mod resumes;
 mod schedule;
@@ -31,6 +32,7 @@ mod settings;
 mod start;
 mod steering;
 mod step;
+pub(crate) mod tasks;
 mod texts;
 mod timers;
 mod translations;
@@ -88,6 +90,7 @@ pub(crate) use publish::{PLACE_THREAD_CHARS, PREVIEWS_MADE, post_in_history};
 #[cfg(test)]
 pub(crate) use quit::CLEANUP_EXIT_WAIT;
 pub(crate) use quit::{QuitAnswer, Unsaved};
+pub(crate) use quotes::{People, QuoteView, Rows, for_phone, row_name};
 #[cfg(test)]
 pub(crate) use resumes::usage_limit_notice;
 pub(crate) use schedule::ScheduleChange;
@@ -97,8 +100,9 @@ pub(crate) use start::{PLAN_MODE_REMOVED_NOTE, SetupBlock, with_plan_mode_note};
 #[cfg(test)]
 pub(crate) use texts::utc_parts;
 pub(crate) use texts::{
-    MAX_QUOTE_CHARS, closed_quote, first_line, inline_images, last_reply, local_parts,
-    permission_plain, permission_summary, permission_title_key, place, post_clock, quotable,
+    MAX_QUOTE_CHARS, aside_title, closed_quote, first_line, inline_images, is_aside_like,
+    last_reply, local_parts, permission_plain, permission_summary, permission_title_key, place,
+    post_clock, quotable, sent_files_notice, work_end_words,
 };
 pub(crate) use timers::background_news_text;
 #[cfg(test)]

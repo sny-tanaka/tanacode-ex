@@ -300,7 +300,7 @@ impl TanacodeApp {
             tasks::TaskKind::Workflow => {
                 let view = agent.workflows.get(id).zip(agent.tool_row(id));
                 if let Some((view, row)) = view {
-                    let run = conversation::flow_state(view, row);
+                    let run = flow_state(view, row);
                     for column in workflow_graph::columns(view, run) {
                         let title = column.title.clone().unwrap_or_default();
                         lines.push(json!(

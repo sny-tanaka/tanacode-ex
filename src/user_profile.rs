@@ -456,9 +456,15 @@ impl TanacodeApp {
         // 使えない名前は、欄の下に理由を出したまま残す（毎フレームのトーストにしない）。
         if !input.focused
             && draft != public.user_name()
+            // 結果が届くまでは前の名前が見えているので、重ねて頼まない。
+            && !self.saves.waits(SaveForm::ProfilePage)
             && let Ok(name) = public.check_user_name(&draft)
         {
-            self.rename_user(&name);
+            let ticket = self.saves.begin(SaveForm::ProfilePage);
+            self.request(Command::Settings(SettingsCommand::RenameUser {
+                ticket: Some(ticket),
+                name: name.clone(),
+            }));
             draft = name;
         }
         self.settings_profile = Some(draft);

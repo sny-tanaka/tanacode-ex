@@ -620,6 +620,70 @@ fn 保存の結果を待つ間は_続けて押しても_1_つだけ追加する(
     assert!(harness.state().connection_form.is_some());
 }
 
+/// コアが別のスレッドで動くと、頼んでから変わった名前が見えるまでに何フレームも描くことがある。
+#[test]
+fn 設定の自分の名前は_保存の結果を待つ間は重ねて頼まない() {
+    let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut app = settings_app(dir.path(), data.path(), SettingsPage::Profile);
+    app.settings_profile = Some("hanako".to_owned());
+    let waiting = app.saves.begin(SaveForm::ProfilePage);
+    let mut harness = harness(app);
+    harness.run_steps(3);
+    let app = harness.state_mut();
+    assert_eq!(app.core.user_name(), app.public.user_name());
+    assert_ne!(app.core.user_name(), "hanako");
+    assert_eq!(app.settings_profile.as_deref(), Some("hanako"));
+    // 結果が届いたら保存できる。
+    assert_eq!(app.saves.finish(waiting), Some(SaveForm::ProfilePage));
+    harness.run_steps(3);
+    let app = harness.state_mut();
+    assert_eq!(app.core.user_name(), "hanako");
+    assert!(!app.saves.waits(SaveForm::ProfilePage));
+    assert_eq!(app.saves.begin(SaveForm::Profile), waiting + 2);
+}
+
+/// 待つ間に打てると、保存できて欄を閉じたときに失われる。
+#[test]
+fn 保存の結果を待つ間は_欄に入力できず_断られたら続けて直せる() {
+    let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut app = settings_app(dir.path(), data.path(), SettingsPage::General);
+    app.settings_page = None;
+    app.open_profile(Member::User);
+    app.profile.as_mut().unwrap().1 = "hanako".to_owned();
+    let mut harness = harness(app);
+    let typed = |harness: &Harness<'_, TanacodeApp>| {
+        let open = harness.state().profile.as_ref();
+        open.map(|open| open.1.clone()).unwrap()
+    };
+    let mut write = |harness: &mut Harness<'_, TanacodeApp>, text: &str| {
+        let field = harness.get_by_role(egui::accesskit::Role::TextInput);
+        field.click();
+        harness.run_steps(2);
+        harness.event(egui::Event::Text(text.to_owned()));
+        harness.run_steps(2);
+    };
+    write(&mut harness, "1");
+    assert_eq!(typed(&harness).chars().count(), 7);
+    let before = typed(&harness);
+    // 頼んだ保存の結果が、まだ届いていない。
+    let ticket = harness.state_mut().saves.begin(SaveForm::Profile);
+    harness.event(egui::Event::Text("2".to_owned()));
+    harness.run_steps(2);
+    write(&mut harness, "3");
+    assert_eq!(typed(&harness), before);
+    harness
+        .state_mut()
+        .show_settings_effect(SettingsEffect::Saved {
+            ticket,
+            result: Err(SaveRefusal {
+                gone: false,
+                reason: "断られた".to_owned(),
+            }),
+        });
+    write(&mut harness, "4");
+    assert_eq!(typed(&harness).chars().count(), 8);
+}
+
 #[test]
 fn 開き直したダイアログは_前の保存の結果で閉じない() {
     let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());

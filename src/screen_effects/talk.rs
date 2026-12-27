@@ -20,6 +20,18 @@ impl TanacodeApp {
                     *item = named;
                 }
             }
+            TalkEffect::Renamed(agent) => {
+                let renaming = self.renaming.as_ref().map(|(index, _)| *index);
+                if renaming.and_then(|index| self.agent_key(index)).as_ref() == Some(&agent) {
+                    self.renaming = None;
+                }
+            }
+            TalkEffect::Exported { name, html } => {
+                // 待つ間にダイアログを閉じていたら、保存先を聞かない。
+                if self.exporting.is_some() {
+                    self.pick_export(name, html);
+                }
+            }
         }
     }
 }

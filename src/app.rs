@@ -2489,12 +2489,13 @@ impl TanacodeApp {
     /// 画面が使っている会話（メモリから外さない）。
     fn open_conversations(&self) -> OpenConversations {
         let exporting = self.exporting.as_ref();
-        let used = exporting.and_then(|dialog| self.agent_key(dialog.agent));
+        let exporting = exporting.and_then(|dialog| self.agent_key(dialog.agent));
         let active = self.agent_key(self.active_index());
         let center = self.open_agent().map(str::to_owned);
         OpenConversations {
-            shown: active.into_iter().chain(center).collect(),
-            used: used.into_iter().collect(),
+            // 書き出しのダイアログは、ほかの会話へ移っても出したままにするので、その会話も公開を続ける。
+            shown: active.into_iter().chain(center).chain(exporting).collect(),
+            used: HashSet::new(),
         }
     }
 
@@ -3148,9 +3149,6 @@ impl TanacodeApp {
         });
     }
 
-    /// 前の版で作業フォルダが空のまま残ったチャンネルに、そのときのチャンネルマスターの作業フォルダを書き留めます
-    /// （起動したとき 1 回）。それまでマスターのフォルダで代えていたのと同じフォルダになり、メンバーが自分の worktree で
-    /// 働いているかの判定（`own_worktree`）も、このフォルダを本体として見るようになります。
     /// 作業フォルダが空のチャンネルを見たとき、チャンネルの設定（鉛筆）で決めるよう、チャンネルごとに一度だけ知らせます
     /// （マスターのフォルダでは代えないので、決めるまで作業台は空になる）。
     fn nudge_channel_folder(&mut self, index: usize) {

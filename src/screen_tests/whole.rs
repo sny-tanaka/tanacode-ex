@@ -3,6 +3,7 @@
 use super::*;
 use crate::core::{InputEffect, InputPlace, Returned, ReturnedFiles, ReturnedInput, Unsaved};
 use crate::onepassword::CredentialLink;
+use egui_kittest::kittest::Queryable;
 
 #[test]
 fn 終了の保存中にコアが取り消した文も_下書きに保存してから閉じる() {
@@ -143,4 +144,22 @@ fn 出していた物が無くなって移る先は_届くまでにほかの場�
     app.show_effects();
     assert_eq!(app.open_channel(), Some(second.as_str()));
     assert!(app.view != OpenView::Channel(Some(first)));
+}
+
+#[test]
+fn 書き出しのダイアログは_別の会話へ移っても出したままにする() {
+    let (mut app, _, _dir) = app();
+    for index in [1, 2] {
+        let row = ChatItem::User("依頼".to_owned());
+        app.core.agents[index].items.push(row);
+    }
+    app.select_agent(1);
+    app.open_export(1);
+    let title = app.core.l.t("export_to");
+    let mut harness = frames(app);
+    harness.run_steps(3);
+    assert!(harness.query_all_by_label(&title).next().is_some());
+    harness.state_mut().select_agent(2);
+    harness.run_steps(3);
+    assert!(harness.query_all_by_label(&title).next().is_some());
 }

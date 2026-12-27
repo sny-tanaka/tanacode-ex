@@ -12,7 +12,7 @@ fn chooses_like_core(app: &mut TanacodeApp) {
         public.default_connection().map(id),
         core.default_connection().map(id)
     );
-    for kind in [ProviderKind::Claude, ProviderKind::Compatible] {
+    for kind in [ProviderKind::Claude, ProviderKind::Gemini] {
         assert_eq!(public.default_effort(kind), core.default_effort(kind));
     }
     for (index, agent) in public.agents.iter().enumerate() {
@@ -42,10 +42,12 @@ fn 公開した状態でも_使う接続とエフォートとアイコンはコ�
         ..first
     });
     app.core.model = " example-model ".to_owned();
-    app.core.settings.effort = Some("high".to_owned());
+    app.core.settings.effort = Some("xhigh".to_owned());
     app.core.settings.user_icon = Some("template:2".to_owned());
     app.core.agents[1].connection = Some(("claude".to_owned(), "opus".to_owned()));
-    app.core.agents[1].icon = Some(Avatar::Template(3));
+    // 選んでいないときの既定（同梱のアイコン）とは一致しない、画像のアイコン。
+    let face = Avatar::Image("face.png".to_owned());
+    app.core.agents[1].icon = Some(face.clone());
     chooses_like_core(&mut app);
     let public = app.snapshot();
     let (profile, model) = public.agent_connection(&public.agents[1]).unwrap();
@@ -56,9 +58,13 @@ fn 公開した状態でも_使う接続とエフォートとアイコンはコ�
         (profile.id.as_str(), model),
         ("compatible", "example-model")
     );
+    // 既定のエフォートは、その種類の接続で選べるときだけ使う。
+    let effort = public.default_effort(ProviderKind::Claude);
+    assert_eq!(effort.as_deref(), Some("xhigh"));
+    assert_eq!(public.default_effort(ProviderKind::Gemini), None);
     assert_eq!(public.avatar_of(&Member::User).0, Avatar::Template(2));
     let member = Member::Agent(public.agents[1].key.clone());
-    assert_eq!(public.avatar_of(&member).0, Avatar::Template(3));
+    assert_eq!(public.avatar_of(&member).0, face);
 
     // 選んだ接続と既定の接続が消えたら、残った最初の接続。
     app.core.settings.connections.pop();
@@ -78,7 +84,12 @@ fn 公開した状態でも_使う接続とエフォートとアイコンはコ�
     // アーカイブして読み込んでいないエージェントのアイコンも、選んだ物のまま。
     let gone = app.core.agents[1].key.clone();
     app.archive_agent_with_undo(1, ArchiveCause::Archive);
+    // アーカイブしただけではメモリに残るので、起動し直した形にする。
+    app.core.agents.remove(1);
     chooses_like_core(&mut app);
+    let public = app.snapshot();
+    assert!(public.agent(&gone).is_none());
     let member = Member::Agent(gone);
-    assert_eq!(app.snapshot().avatar_of(&member).0, Avatar::Template(3));
+    assert_eq!(public.avatar_of(&member), app.core.avatar_of(&member));
+    assert_eq!(public.avatar_of(&member).0, face);
 }

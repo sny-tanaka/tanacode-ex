@@ -92,7 +92,7 @@ fn avatar_of(
 
 #[allow(
     dead_code,
-    reason = "段階 5 の置き換えで画面が使い始めたら、この行を外す"
+    reason = "段階 5 の D の置き換えで 5 つとも使うので、D の PR で外す"
 )]
 impl Public {
     /// 登録した接続（ID）。

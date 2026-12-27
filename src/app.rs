@@ -1935,7 +1935,6 @@ impl TanacodeApp {
         if let Some((latest, _)) = channels.max_by_key(|(index, one)| (one.updated_at, *index)) {
             app.select_channel(latest);
         }
-        app.read_stopped_works();
         app
     }
 
@@ -2011,6 +2010,7 @@ impl TanacodeApp {
         self.agent_view_mut(self.current())
     }
 
+    #[cfg(test)]
     fn agent(&self) -> &Agent {
         &self.core.agents[self.current()]
     }
@@ -2032,8 +2032,10 @@ impl TanacodeApp {
 
     /// 選んでいるエージェントが使う接続の種類（接続が無ければ Ollama とみなす）。
     fn current_kind(&self) -> ProviderKind {
-        self.core
-            .agent_connection(self.current())
+        let public = self.snapshot();
+        let agent = self.current_agent().and_then(|key| public.agent(key));
+        agent
+            .and_then(|agent| public.agent_connection(agent))
             .map_or(ProviderKind::Ollama, |(profile, _)| profile.kind)
     }
 
@@ -2129,13 +2131,6 @@ impl TanacodeApp {
         self.pick(picker::Purpose::AddedFolder {
             agent: agent.key.clone(),
         });
-    }
-
-    /// 追加フォルダを足せなかったわけを知らせます。
-    fn tell_folder_failure(&mut self, added: Result<(), String>) {
-        if let Err(error) = added {
-            self.notify_failure("added_folder_failed", error);
-        }
     }
 
     /// ファイルを読めるか確かめ、読めなければ「開けません」と知らせます（消えた・読めないファイルを、空のタブで
@@ -2519,15 +2514,6 @@ impl TanacodeApp {
         self.request(Command::Talk(TalkCommand::StopTask(id.clone())));
     }
 
-    fn add_folder_path(
-        &mut self,
-        index: usize,
-        workspace: &Path,
-        path: &Path,
-    ) -> Result<(), String> {
-        self.on_core(|core| core.add_folder_path(index, workspace, path))
-    }
-
     #[cfg(test)]
     fn deliver_answers(&mut self, now: f64) {
         let shown = self.shown_at(now);
@@ -2701,13 +2687,6 @@ impl TanacodeApp {
     /// 開いているアーカイブの一覧を読み直します（消した行と、片付けた行のボタンを外す）。
     fn reread_archive_list(&mut self) {
         self.request(Command::Lists(ListsCommand::ReadArchive));
-    }
-
-    /// 人の操作でエージェントをアーカイブし、「元に戻す」付きのトーストを出します（確認は出さない）。
-    /// 「チャンネルから外す」も同じ操作で、トーストの文だけを変えます。
-    fn archive_agent_with_undo(&mut self, index: usize, cause: ArchiveCause) {
-        let mut shown = self.shown_now();
-        self.on_core(|core| core.archive_with_undo(index, cause, &mut shown));
     }
 
     #[cfg(test)]
@@ -8074,7 +8053,10 @@ impl TanacodeApp {
             }));
         }
         if clicked {
-            self.archive_agent_with_undo(current, ArchiveCause::Archive);
+            self.request(Command::Lists(ListsCommand::ArchiveAgent {
+                agent: agent.key.clone(),
+                cause: ArchiveCause::Archive,
+            }));
         }
         if compact {
             self.compact_now();
@@ -10138,19 +10120,6 @@ impl TanacodeApp {
     /// 利用枠からの再開を待っているエージェントと、その時刻（左の一覧の印）。
     fn usage_resume_times(&mut self) -> HashMap<String, u64> {
         usage_resume_times(&self.snapshot().input.schedule)
-    }
-
-    /// 開いた直後、まだ何も始めないうちに、前回止まった作業を読みます。
-    fn read_stopped_works(&mut self) {
-        for agent in &mut self.core.agents {
-            if agent.resume_offer {
-                agent.stopped = self
-                    .core
-                    .scheduled
-                    .origin(crate::scheduled::OriginOf::Agent, &agent.key);
-            }
-        }
-        self.core.note_wakeup_origins();
     }
 
     /// 入力欄の上に、選んでいるエージェントへの予約を並べます（ComposerTray の一覧の箱）。
@@ -18208,8 +18177,10 @@ impl TanacodeApp {
         self.export_window(ui);
         self.archive_window(ui);
         self.remember_focus(ui);
-        let news = self.agent().news;
-        self.shown_view_mut().seen_news = news;
+        let current = self.current_agent().and_then(|key| public.agent(key));
+        if let Some(agent) = current {
+            self.agent_views.of_mut(&agent.key).seen_news = agent.talk.news;
+        }
     }
 
     /// 描き終えたときのフォーカスを、次のフレームの Esc と日本語入力の変換のために残します。
@@ -23408,6 +23379,13 @@ impl TanacodeApp {
 
     fn save_agent(&mut self, index: usize) {
         self.on_core(|core| core.save_agent(index));
+    }
+
+    /// 人の操作でエージェントをアーカイブし、「元に戻す」付きのトーストを出します（確認は出さない）。
+    /// 「チャンネルから外す」も同じ操作で、トーストの文だけを変えます。
+    fn archive_agent_with_undo(&mut self, index: usize, cause: ArchiveCause) {
+        let mut shown = self.shown_now();
+        self.on_core(|core| core.archive_with_undo(index, cause, &mut shown));
     }
 
     /// 元に戻し、次のフレームで届く結果まで反映します。

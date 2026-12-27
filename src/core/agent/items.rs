@@ -24,13 +24,11 @@ impl ChatItems {
     }
 
     /// 今の番号。
-    #[allow(dead_code, reason = "画面への公開で使う")]
     pub(crate) fn rev(&self) -> u64 {
         self.rev
     }
 
     /// 画面に渡す分。
-    #[allow(dead_code, reason = "画面への公開で使う")]
     pub(crate) fn share(&self) -> Arc<Vec<Arc<ChatItem>>> {
         Arc::clone(&self.rows)
     }

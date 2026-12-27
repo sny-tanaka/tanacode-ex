@@ -790,7 +790,7 @@ impl Core {
                     .as_ref()
                     .and_then(|db| db.agent_conversation(key).ok())
                 {
-                    agent.item_times = read.times;
+                    agent.item_times = crate::shared::Kept::new(read.times);
                 }
                 if let Some(mut undelivered) = self.db.as_ref().and_then(|db| db.undelivered().ok())
                 {

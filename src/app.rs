@@ -20205,7 +20205,7 @@ impl Agent {
         let mut rows_settled = true;
         let quote_rows = entry_quote::Rows {
             items,
-            marks: &*item_marks,
+            marks: item_marks,
             times: item_times.as_slice(),
         };
         let output = latest
@@ -44372,7 +44372,7 @@ mod tests {
                 .items
                 .insert(4 + number, ChatItem::User(format!("間の依頼 {number}")));
         }
-        app.core.agents[0].item_marks = std::mem::take(&mut app.core.agents[0].item_marks)
+        *app.core.agents[0].item_marks = std::mem::take(&mut *app.core.agents[0].item_marks)
             .into_iter()
             .map(|(at, mark)| (if at >= 4 { at + 60 } else { at }, mark))
             .collect();
@@ -45807,7 +45807,10 @@ mod tests {
         app.core.l = L10n::load(true);
         app.update_public();
         assert!(app.read_conversation(0));
-        let kept: Vec<_> = app.core.agents[0].item_marks.clone().into_iter().collect();
+        let kept: Vec<_> = (*app.core.agents[0].item_marks)
+            .clone()
+            .into_iter()
+            .collect();
         let mark = store::EntryMark {
             id: Some(first.clone()),
             ..Default::default()

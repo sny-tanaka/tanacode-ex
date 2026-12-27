@@ -1785,7 +1785,7 @@ fn direct_quote_scene(app: &mut TanacodeApp, queued: bool) -> usize {
         label,
         text: "進めます。`src/tax.test.ts` に端数のテストを足しました。".to_owned(),
     });
-    agent.item_times = vec![t - 60; agent.items.len()];
+    *agent.item_times = vec![t - 60; agent.items.len()];
     let id = "e-source".to_owned();
     agent.item_marks.entry(source).or_default().id = Some(id.clone());
     agent.item_marks.entry(source + 1).or_default().quote = Some(id.clone());

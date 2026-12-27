@@ -57,3 +57,166 @@ fn ほかのエージェントを選ぶと_最初のフレームからその会�
     assert!(harness.query_by_label_contains("b への発言").is_some());
     assert!(harness.query_by_label_contains("a への発言").is_none());
 }
+
+#[test]
+fn 会話は出している物だけを公開し_行が変わらず印と時刻と進み具合だけが変わっても出る() {
+    let published = |app: &TanacodeApp, agent: usize| {
+        let public = app.snapshot();
+        public.conversation(&app.core.agents[agent].key).cloned()
+    };
+    let (mut app, _, _dir) = app();
+    for index in [1, 2] {
+        for text in ["1", "2"] {
+            app.core.agents[index]
+                .items
+                .push(ChatItem::User(text.to_owned()));
+        }
+    }
+    app.select_agent(1);
+    // 開いたその場で公開する。
+    assert_eq!(published(&app, 1).unwrap().rows.len(), 2);
+    assert!(published(&app, 2).is_none());
+    let mut harness = frames(app);
+    harness.run_steps(2);
+    let app = harness.state_mut();
+    // 加えた行には、時刻も付いている。
+    let first = published(app, 1).unwrap();
+    assert_eq!(first.times.len(), 2);
+    assert!(first.times.iter().all(|at| *at > 0));
+
+    // 出していない会話が変わっても、公開した物はそのまま。
+    let before = Arc::clone(&app.public);
+    app.core.agents[2]
+        .items
+        .push(ChatItem::User("3".to_owned()));
+    app.update_public();
+    assert!(Arc::ptr_eq(&before, &app.public));
+
+    let same_rows = |app: &TanacodeApp| {
+        let now = published(app, 1).unwrap();
+        assert_eq!(now.rev, first.rev);
+        assert!(Arc::ptr_eq(&now.rows, &first.rows));
+        now
+    };
+    let id = app.core.agents[1].item_id(0);
+    app.update_public();
+    assert_eq!(same_rows(app).marks[&0].id.as_ref(), Some(&id));
+    app.core.agents[1].item_marks.entry(1).or_default().quote = Some(id.clone());
+    app.update_public();
+    assert_eq!(same_rows(app).marks[&1].quote.as_ref(), Some(&id));
+    app.core.agents[1].item_times[1] = 5;
+    app.update_public();
+    assert_eq!(same_rows(app).times[1], 5);
+    app.core.agents[1].workflows.insert(
+        "wf".to_owned(),
+        crate::core::WorkflowView {
+            name: "review".to_owned(),
+            status: "running".to_owned(),
+            progress: Default::default(),
+        },
+    );
+    app.update_public();
+    assert_eq!(same_rows(app).workflows["wf"].status, "running");
+
+    // 既に振った ID を聞くだけでは、公開し直さない。
+    let before = Arc::clone(&app.public);
+    assert_eq!(app.core.agents[1].item_id(0), id);
+    app.update_public();
+    assert!(Arc::ptr_eq(&before, &app.public));
+
+    // 行が変わると、その 1 行だけが替わる。
+    app.core.agents[1].items[1] = ChatItem::User("変更".to_owned());
+    app.update_public();
+    let now = published(app, 1).unwrap();
+    assert!(Arc::ptr_eq(&now.rows[0], &first.rows[0]));
+    assert!(!Arc::ptr_eq(&now.rows[1], &first.rows[1]));
+}
+
+/// 公開した順番待ちの様子が、コアが答える物と同じか。
+#[track_caller]
+fn same_queues(app: &mut TanacodeApp, roots: &[&str]) {
+    app.core.refresh_schedule_cache();
+    app.update_public();
+    let public = app.snapshot();
+    for (at, agent) in app.core.agents.iter().enumerate() {
+        let Some(queue) = public.queue(&agent.key) else {
+            assert!(!agent.busy && agent.queue_rows().next().is_none());
+            continue;
+        };
+        for root in roots {
+            assert_eq!(queue.note(root), app.core.queue_note(at, root), "{root}");
+        }
+        assert_eq!(queue.next_waits, app.core.next_waits(at));
+        assert_eq!(queue.stops_now, app.core.supports_live(at));
+        let typed = agent.queue_rows().any(|(row, _)| row.typed().is_some());
+        assert_eq!(queue.head, typed.then(|| app.core.queue_head(at)));
+    }
+}
+
+#[test]
+fn 順番待ちの様子は_動いているか待っているエージェントだけを公開し_スレッドごとの理由も同じになる()
+{
+    let (mut app, [first, second], _dir) = app();
+    let roots = [first.as_str(), second.as_str()];
+    let channel = app.core.channels[0].id.clone();
+    same_queues(&mut app, &roots);
+    assert!(app.public.talk.queues.is_empty());
+
+    let agent = &mut app.core.agents[1];
+    agent.busy = true;
+    agent.run_id = store::new_id();
+    agent.cancel = Some(runtime::cancel_pair().0);
+    agent.origin_post = Some((channel.clone(), first.clone()));
+    agent.steer_on = Some((
+        "running".to_owned(),
+        ProviderKind::Compatible,
+        "example-model".to_owned(),
+    ));
+    agent.steer_place = Some(crate::steer::Place::Thread {
+        channel,
+        root: first.clone(),
+    });
+    same_queues(&mut app, &roots);
+    let key = app.core.agents[1].key.clone();
+    assert_eq!(app.public.talk.queues.len(), 1);
+    assert!(app.public.queue(&key).unwrap().head.is_none());
+
+    // 作業と同じスレッドの返信は次の切れ目で届き、別のスレッドの物は作業の後になる。
+    for root in [&second, &first] {
+        let text = "@a 追加".to_owned();
+        app.publish(0, Member::User, text, Some(root.clone()), 1.0);
+    }
+    same_queues(&mut app, &roots);
+    let queue = app.public.queue(&key).unwrap();
+    assert_eq!(queue.note(&first), Some("queue_note_step"));
+    assert_eq!(queue.note(&second), Some("queue_note_busy"));
+    assert!(queue.next_waits);
+
+    // 変わっていなければ、公開した物を替えない。
+    let before = Arc::clone(&app.public);
+    app.core.agents[1].updated_at += 0;
+    app.update_public();
+    assert!(Arc::ptr_eq(&before, &app.public));
+
+    // 1 対 1 の依頼が待つと、見出しも出る。
+    app.core.agents[1]
+        .inbox
+        .push_back(crate::steer::tests::typed("会話から"));
+    same_queues(&mut app, &roots);
+    assert!(app.public.queue(&key).unwrap().head.is_some());
+
+    // エージェントを書き換えなくても、worktree の用意や予約で理由が変わる。
+    app.core.preparing_worktrees.insert(key.clone());
+    same_queues(&mut app, &roots);
+    let queue = app.public.queue(&key).unwrap();
+    assert_eq!(queue.note(&first), Some("queue_note_worktree"));
+    app.core.preparing_worktrees.clear();
+    let now = store::now_secs();
+    app.core
+        .scheduled
+        .add(&key, "再開", now + 600, By::UsageLimit, now)
+        .unwrap();
+    same_queues(&mut app, &roots);
+    let queue = app.public.queue(&key).unwrap();
+    assert_eq!(queue.note(&second), Some("queue_note_usage"));
+}

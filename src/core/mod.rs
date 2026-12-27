@@ -118,7 +118,7 @@ pub(crate) use publish::{
 };
 #[cfg(test)]
 pub(crate) use publish::{PREVIEWS_MADE, post_in_history};
-pub(crate) use queue::wait_icon;
+pub(crate) use queue::{QueueHead, wait_icon};
 #[cfg(test)]
 pub(crate) use quit::CLEANUP_EXIT_WAIT;
 pub(crate) use quit::{QuitAnswer, Unsaved};
@@ -432,6 +432,8 @@ pub(crate) struct Core {
     /// 最後に会話が必要だった（開いていた・動いていた）時刻（エージェントの `id` ごと）。読んだばかりの会話は無く、次の
     /// 見回りから数え始める（`release_conversations`）。毎回書くので、`Agent` には入れない（全員を比べ直すことになる）。
     pub conversations_needed: HashMap<u64, f64>,
+    /// 画面に出している会話（エージェントの ID）。会話の行は、この分だけを画面に公開する。
+    pub shown_talks: Vec<String>,
     /// DB から読めなかった会話（エージェントの鍵と、わけ）。見回り（`release_conversations`）とスマホの写しは読み直さず、
     /// スマホには読めなかったことを返す。開き直す（`select_agent`）と読み直す。
     pub failed_reads: HashMap<String, String>,
@@ -653,6 +655,7 @@ impl Core {
             archived_agents: Kept::new(archived_agents),
             works: Default::default(),
             conversations_needed: HashMap::new(),
+            shown_talks: Vec::new(),
             failed_reads: HashMap::new(),
             stalled_inboxes: HashMap::new(),
             queue_ends: VecDeque::new(),

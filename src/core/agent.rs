@@ -14,6 +14,7 @@ use crate::{
     question,
     remote_push::Waiting,
     runtime::{self, CancelHandle, Message, ProviderSession, UiEvent},
+    shared::Kept,
     store::{self, Delivery, DeliveryReason, Entry, NoticeKind, StoredAgent, ToolEntry},
     tools::{self, ToolKind, ToolResult},
 };
@@ -58,6 +59,7 @@ pub(crate) struct ToolRow {
 }
 
 /// 会話に出すワークフローの進み具合（`run_workflow` の呼び出しごと）。
+#[derive(Clone)]
 pub(crate) struct WorkflowView {
     pub(crate) name: String,
     /// running・completed・failed・stopped。
@@ -406,9 +408,9 @@ pub(crate) struct Agent {
     pub(crate) rx: Receiver<UiEvent>,
     pub(crate) items: ChatItems,
     /// `items` の同じ位置の行を書いた時刻（`stamp_items`）。
-    pub(crate) item_times: Vec<u64>,
+    pub(crate) item_times: Kept<Vec<u64>>,
     /// `items` の行の印（引用された行の ID と、引用した行。`entry_quote`）。
-    pub(crate) item_marks: store::EntryMarks,
+    pub(crate) item_marks: Kept<store::EntryMarks>,
     /// モデルに渡す履歴と、入れ替えた回数。読むのは `&agent.history`（`Vec<Message>` として読める）で、変えるのは
     /// `set_history` だけです（中身は外から直に書けない。`history::History`）。
     pub(crate) history: history::History,
@@ -488,7 +490,7 @@ pub(crate) struct Agent {
     /// 見ていない間に終わった。
     pub(crate) unread: bool,
     /// `run_workflow` の呼び出し（id）ごとの進み具合と、DB から読もうとした呼び出し。
-    pub(crate) workflows: HashMap<String, WorkflowView>,
+    pub(crate) workflows: Kept<HashMap<String, WorkflowView>>,
     pub(crate) workflows_loaded: HashSet<String>,
     /// Provider 側で続いている会話（Claude Code の会話の ID など）。次の依頼を続きから始めるのに使います。
     pub(crate) provider_session: Option<ProviderSession>,
@@ -640,8 +642,8 @@ impl Agent {
             tx,
             rx,
             items: ChatItems::new(),
-            item_times: Vec::new(),
-            item_marks: store::EntryMarks::new(),
+            item_times: Kept::default(),
+            item_marks: Kept::default(),
             history: history::History::default(),
             context_tokens: None,
             context_window: None,
@@ -683,7 +685,7 @@ impl Agent {
             news: 1,
             latest: 0,
             unread: false,
-            workflows: HashMap::new(),
+            workflows: Kept::default(),
             workflows_loaded: HashSet::new(),
             provider_session: None,
             live: crate::provider::LiveSlot::default(),
@@ -807,16 +809,16 @@ impl Agent {
             history,
         } = read;
         self.stamp_items();
-        let added = std::mem::take(&mut self.item_marks);
+        let added = std::mem::take(&mut *self.item_marks);
         marks.extend(
             added
                 .into_iter()
                 .map(|(at, mark)| (entries.len() + at, mark)),
         );
-        self.item_marks = marks;
+        self.item_marks = Kept::new(marks);
         times.resize(entries.len(), 0);
         times.append(&mut self.item_times);
-        self.item_times = times;
+        self.item_times = Kept::new(times);
         self.items.prepend(entries.into_iter().map(chat_item));
         let mut merged = history;
         merged.extend(self.history.take());
@@ -830,8 +832,8 @@ impl Agent {
     /// 会話をメモリから外します（DB には保存してある前提）。
     pub(crate) fn release_conversation(&mut self) {
         self.items.clear();
-        self.item_times = Vec::new();
-        self.item_marks = store::EntryMarks::new();
+        self.item_times = Kept::default();
+        self.item_marks = Kept::default();
         self.set_history(Vec::new());
         self.held = store::Held::Header;
         self.saved_header = None;
@@ -874,7 +876,7 @@ impl Agent {
                 .map(entry)
                 .collect(),
             marks: {
-                let mut marks = self.item_marks.clone();
+                let mut marks = (*self.item_marks).clone();
                 if let Some((_, Some(mark))) = &self.lowered_item {
                     marks.insert(self.items.len(), mark.clone());
                 }
@@ -993,7 +995,9 @@ impl Agent {
         if let Some((item, mark)) = self.lowered_item.take() {
             let at = self.items.len();
             self.items.push(item);
-            self.item_marks.extend(mark.map(|mark| (at, mark)));
+            if let Some(mark) = mark {
+                self.item_marks.insert(at, mark);
+            }
             self.run_item = Some(at);
             self.news += 1;
         }
@@ -1869,6 +1873,12 @@ impl Agent {
 
     /// 行の ID。無ければ、ここで振ります（スマホに渡した候補があれば、それを使う）。
     pub(crate) fn item_id(&mut self, at: usize) -> String {
+        // もう ID があれば、画面に渡した印と分かれないよう、書き換えない。
+        if let Some(mark) = self.item_marks.get(&at)
+            && let (Some(id), None) = (&mark.id, &mark.candidate)
+        {
+            return id.clone();
+        }
         let mark = self.item_marks.entry(at).or_default();
         let candidate = mark.candidate.take();
         mark.id
@@ -1880,7 +1890,7 @@ impl Agent {
     pub(crate) fn remove_item(&mut self, at: usize) -> (ChatItem, Option<store::EntryMark>) {
         let item = self.items.remove(at);
         let mark = self.item_marks.remove(&at);
-        self.item_marks = std::mem::take(&mut self.item_marks)
+        *self.item_marks = std::mem::take(&mut *self.item_marks)
             .into_iter()
             .map(|(place, mark)| (if place > at { place - 1 } else { place }, mark))
             .collect();

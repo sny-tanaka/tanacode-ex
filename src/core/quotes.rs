@@ -166,9 +166,9 @@ impl Agent {
         };
         let counted = shown.filter(|(_, item)| !uncounted(item)).take(count);
         for (at, _) in counted.filter(|(_, item)| quotable(item).is_some()) {
-            let mark = self.item_marks.entry(at).or_default();
-            if row_name(mark).is_none() {
-                mark.candidate = Some(store::new_id());
+            // スマホへの公開のたびに通るので、名前の無い行があるときだけ書き換える。
+            if self.item_marks.get(&at).and_then(row_name).is_none() {
+                self.item_marks.entry(at).or_default().candidate = Some(store::new_id());
             }
         }
     }

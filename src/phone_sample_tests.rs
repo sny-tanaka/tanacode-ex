@@ -846,7 +846,7 @@ fn talk_more(app: &mut TanacodeApp, files: &[String]) {
     agent.item_marks.entry(quoted).or_default().id = Some(id.clone());
     agent.item_marks.entry(quoted + 1).or_default().quote = Some(id);
     // 引用には発言の時刻が出るので、決まった時刻にする。
-    agent.item_times = vec![BASE; agent.items.len()];
+    *agent.item_times = vec![BASE; agent.items.len()];
     agent
         .tx
         .send(UiEvent::ToolStarted {

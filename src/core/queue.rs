@@ -4,6 +4,7 @@ use super::Core;
 use crate::{icon_id::Icon, scheduled::By, store::Delivery};
 
 /// 順番待ちの一覧の見出し。
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct QueueHead {
     pub icon: Icon,
     pub title: String,

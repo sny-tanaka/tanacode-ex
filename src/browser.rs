@@ -6437,6 +6437,10 @@ pub(crate) mod tests {
                 let _ = writer.flush();
                 continue;
             }
+            // ブラウザが終わって、CDP の接続が切れる。
+            if request["method"] == "Test.quit" {
+                return;
+            }
             // 開けないページ（`unreachable` を含む URL）は、Page.navigate を失敗で返す。
             if request["method"] == "Page.navigate"
                 && request["params"]["url"]
@@ -10468,6 +10472,28 @@ pub(crate) mod tests {
             assert!(result.content.contains("自動操作中"), "{}", result.content);
             assert!(sent(&log, "Input.dispatchMouseEvent").is_empty());
             assert!(lock(&notes).is_empty());
+        });
+    }
+
+    #[test]
+    fn 接続が切れてつなぎ直した後は_操作の前にもう一度自動操作中にする() {
+        let rt = runtime();
+        let (browsers, log, _) = automation_setup();
+        rt.block_on(async {
+            let url = json!({ "url": "http://localhost:3000/" });
+            browsers.call("a", "browser_navigate", &url).await;
+            assert_eq!(overrides(&log).len(), 1);
+            let cdp = running_cdp(&browsers).await;
+            assert!(cdp.call("Test.quit", json!({}), None).await.is_err());
+            wait_until(async || cdp.is_closed()).await;
+            let before = log.lock().unwrap().len();
+            let result = browsers.call("a", "browser_navigate", &url).await;
+            assert!(!result.is_error, "{}", result.content);
+            let log = log.lock().unwrap();
+            let again: Vec<&Value> = log[before..].iter().collect();
+            let at = |method: &str| again.iter().position(|r| r["method"] == method).unwrap();
+            assert_eq!(again[at(automation::OVERRIDE)]["params"]["enabled"], true);
+            assert!(at(automation::OVERRIDE) < at("Page.navigate"));
         });
     }
 }

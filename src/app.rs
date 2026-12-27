@@ -1389,12 +1389,12 @@ impl TanacodeApp {
             .ok()
             .and_then(|exe| exe.ancestors().nth(3).map(Path::to_path_buf));
         if let Some(bundle) = bundle {
-            app.core.updater = Some(crate::app_update::Updater::start(
+            app.core.updater = Some(Arc::new(crate::app_update::Updater::start(
                 bundle,
                 env!("CARGO_PKG_VERSION"),
                 data_dir,
                 Some(repaint_of(&cc.egui_ctx)),
-            ));
+            )));
         }
         app
     }
@@ -6059,12 +6059,17 @@ impl TanacodeApp {
         let owner = self.comment_owner();
         self.editor.full_places = owner.is_none();
         let owner = owner.unwrap_or_else(|| self.workbench_owner());
-        let comments = self
-            .core
-            .review_comments
-            .entry(self.core.agents[owner].key.clone())
-            .or_default();
-        let asked = self.editor.show(ui, &texts, comments, &mut self.git_marks);
+        let owner_key = self.core.agents[owner].key.clone();
+        let kept = &mut self.core.review_comments;
+        let mut comments = kept.get(&owner_key).cloned().unwrap_or_default();
+        let before = comments.len();
+        let asked = self
+            .editor
+            .show(ui, &texts, &mut comments, &mut self.git_marks);
+        // 書き換えられる形で借りるだけで変わったことになるので、増えたときだけ書く。
+        if comments.len() != before {
+            kept.insert(owner_key, comments);
+        }
         // 落とせる間は、エディタを紫の線で囲む（本文の上の層に描く。tanacode の .editor.dropping と同じ）。
         if hovering {
             ui.ctx()

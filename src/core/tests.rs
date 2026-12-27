@@ -1485,7 +1485,7 @@ fn 更新して閉じるときは_区切りで止めて続きを予約し_未保
     let dir = tempfile::tempdir().unwrap();
     let (mut core, key) = core_to_quit(dir.path(), true);
     core.settings.update_on_quit = true;
-    core.updater = Some(Updater::ready_for_test("9.9.9"));
+    core.updater = Some(Arc::new(Updater::ready_for_test("9.9.9")));
     let secs = crate::store::now_secs();
     let shown = Shown::default();
     assert_eq!(
@@ -1551,7 +1551,7 @@ fn 更新せずに止めて閉じたら_入れ替えず_続きの予約も残さ
     let dir = tempfile::tempdir().unwrap();
     let (mut core, key) = core_to_quit(dir.path(), true);
     core.settings.update_on_quit = true;
-    core.updater = Some(Updater::ready_for_test("9.9.9"));
+    core.updater = Some(Arc::new(Updater::ready_for_test("9.9.9")));
     assert_eq!(
         core.request_quit(1.0, &Unsaved::new()),
         QuitAnswer::WaitPause

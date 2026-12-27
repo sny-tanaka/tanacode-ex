@@ -217,9 +217,10 @@ impl Core {
     /// エージェントの worktree に node_modules を裏で用意し始めます（tanacode と同じく、終わるまで、そのエージェントには
     /// 指示を送らない）。画面を止めないよう待たず、終わったら `finish_worktree_prepares` が受け取る。
     pub(crate) fn start_prepare(&mut self, key: &str, root: PathBuf, path: PathBuf) {
-        if !self.preparing_worktrees.insert(key.to_owned()) {
+        if self.preparing_worktrees.contains(key) {
             return;
         }
+        self.preparing_worktrees.insert(key.to_owned());
         self.preparing_notes
             .insert(key.to_owned(), Preparing::Copying);
         let tx = self.worktree_prepares.0.clone();
@@ -316,9 +317,10 @@ impl Core {
             self.warn(self.l.t("worktree_cleanup_preparing"));
             return false;
         }
-        if !self.cleaning_worktrees.insert(key.to_owned()) {
+        if self.cleaning_worktrees.contains(key) {
             return false;
         }
+        self.cleaning_worktrees.insert(key.to_owned());
         let tx = self.worktree_cleanups.0.clone();
         let key = key.to_owned();
         // 消す worktree で動いている言語サーバーは、消す前に止める（同じフォルダを使うエージェントがいれば残す）。

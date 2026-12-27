@@ -227,3 +227,47 @@ fn アーカイブの一覧から戻すと_その行だけが一覧から消え�
     let agents = &harness.state().core.agents;
     assert_eq!(agents[1..].iter().filter(|agent| agent.archived).count(), 1);
 }
+
+/// `Kept` は、書き換えられる形で借りるだけで変わったことになる。描くだけ、何もしない操作だけでは借りないことを確かめる。
+#[test]
+fn エディタを描くだけや_何も起きない操作では_レビューのコメントなどを変わったことにしない() {
+    let (mut app, dir) = workbench();
+    let key = app.core.agents[0].key.clone();
+    let comment = crate::review::ReviewComment {
+        path: "README.md".to_owned(),
+        start: 1,
+        end: 1,
+        quote: String::new(),
+        text: "短くする".to_owned(),
+    };
+    app.core
+        .review_comments
+        .insert(key.clone(), vec![comment.clone()]);
+    app.core.preparing_worktrees.insert(key.clone());
+    app.core.cleaning_worktrees.insert(key.clone());
+    app.select_agent(0);
+    app.editor.open(dir.path(), &dir.path().join("README.md"));
+    app.tab = WorkbenchTab::Editor;
+    let mut harness = frames(app);
+    harness.run_steps(2);
+    let core = &harness.state().core;
+    let comments = core.review_comments.share();
+    let preparing = core.preparing_worktrees.share();
+    let notes = core.preparing_notes.share();
+    let cleaning = core.cleaning_worktrees.share();
+    let deleted = core.deleted_far.share();
+    harness.run_steps(3);
+    let core = &mut harness.state_mut().core;
+    core.drop_sent_comments(&key, 0);
+    // もう用意している worktree は、用意し直さない。
+    core.start_prepare(&key, dir.path().to_path_buf(), dir.path().to_path_buf());
+    assert!(core.review_comments.is(&comments));
+    assert!(core.preparing_worktrees.is(&preparing));
+    assert!(core.preparing_notes.is(&notes));
+    assert!(core.cleaning_worktrees.is(&cleaning));
+    assert!(core.deleted_far.is(&deleted));
+    // 送った分を外したときは、変わったことになる。
+    core.drop_sent_comments(&key, 1);
+    assert!(!core.review_comments.is(&comments));
+    assert_eq!(comments[&key], [comment]);
+}

@@ -33,6 +33,8 @@ use crate::core::{
 use crate::core::{
     QuoteView, ThreadSummary, WorkEndRow, info_line, shown_in, started_in_thread, wait_icon,
 };
+#[cfg(test)]
+use crate::runtime::UiEvent;
 // テストが、コアの処理を直接確かめるのに使う。
 use crate::import::{ImportInput, matching};
 use crate::judge::{InsertedText, Task, TextPart, UserText};
@@ -68,7 +70,7 @@ use crate::{
     prose::{self, Prose, ProseUi, wrapped},
     provider::{self, CliStatus},
     question,
-    runtime::{self, Request, UiEvent},
+    runtime::{self, Request},
     settings::ConnectionProfile,
     settings::{self, Settings},
     stamp::{self, Look, Stamp},
@@ -10327,7 +10329,7 @@ impl TanacodeApp {
         let chosen = agent.connection.is_some();
         let connection_text = match &using {
             None => self.public.l.t("no_connection"),
-            Some((_, model)) if model.is_empty() => self.public.l.t("no_model"),
+            Some((_, "")) => self.public.l.t("no_model"),
             Some((profile, model)) if chosen => format!("{} · {model}", profile.name),
             Some((profile, model)) => self
                 .public

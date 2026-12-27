@@ -311,7 +311,10 @@ fn 読み込んだ範囲より前のスレッドへの予約を取り消して�
     cancel_reply(&mut app, "p-7");
     assert_eq!(saved(&app, "p-7").as_deref(), Some(RETURNED));
     let key = ComposerKey::Thread("p-7".to_owned());
-    assert!(app.draft_places().contains(&(0, key)));
+    assert!(
+        app.draft_places()
+            .contains(&(app.core.channels[0].id.clone(), key))
+    );
 }
 
 #[test]

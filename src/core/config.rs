@@ -1,6 +1,7 @@
 //! 設定のツール（チャンネルマスターが、アプリの設定を確認・変更する）と、接続とモデルの一覧。
 
 use super::{Core, Effect, Failure, Shown, later_failure};
+use crate::core::SettingsEffect;
 use crate::{
     ProviderKind,
     l10n::L10n,
@@ -173,7 +174,10 @@ impl Core {
                     .template(&id)
                     .map(|template| template.name.clone())
                     .unwrap_or_default();
-                self.effects.push(Effect::TemplateDeleted(id.clone()));
+                self.effects
+                    .push(Effect::Settings(SettingsEffect::TemplateDeleted(
+                        id.clone(),
+                    )));
                 written = self.delete_template(&id);
                 format!(
                     "エージェント定義 {name} を削除しました。この定義から作成したエージェントはそのまま残ります。"
@@ -190,7 +194,10 @@ impl Core {
                 written = self.save_settings();
                 self.refresh_models_for(&id);
                 // 利用者がキーを入れるかログインできるよう、設定画面でその接続を開いておく。
-                self.effects.push(Effect::ConnectionAdded(id.clone()));
+                self.effects
+                    .push(Effect::Settings(SettingsEffect::ConnectionAdded(
+                        id.clone(),
+                    )));
                 let next = if kind.uses_cli() {
                     "ユーザーが、開いた設定ウインドウ（接続）のログインボタンで CLI にログインします。ログインが完了するまで、この接続は使えません。"
                 } else if kind.accepts_key() {
@@ -242,7 +249,8 @@ impl Core {
                 }
                 if let Some(window) = change.context_window {
                     self.settings.context_window = window;
-                    self.effects.push(Effect::ContextWindowChanged);
+                    self.effects
+                        .push(Effect::Settings(SettingsEffect::ContextWindowChanged));
                 }
                 if let Some(on) = change.notifications {
                     self.settings.notifications = on;
@@ -478,7 +486,10 @@ impl Core {
         if was_default {
             self.refresh_models();
         }
-        self.effects.push(Effect::ConnectionRemoved(id.to_owned()));
+        self.effects
+            .push(Effect::Settings(SettingsEffect::ConnectionRemoved(
+                id.to_owned(),
+            )));
         later_failure(written, self.persist(shown))
     }
 

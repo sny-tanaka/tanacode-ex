@@ -3,6 +3,7 @@
 //! 担当ごとにファイルを分けています。どの画面にも当てはまるテストと、共通の用意はここに置きます。
 
 mod channels;
+mod input;
 mod lists;
 mod settings;
 mod talk;

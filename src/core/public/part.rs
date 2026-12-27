@@ -3,7 +3,10 @@
 /// 公開する項目のまとまりを作ります。
 ///
 /// 1 つの項目は、名前と型、コアからの作り方（`make`）、前に公開した物がまだ同じか（`same`）です。`make` は、`same` が
-/// 偽のときだけ呼ばれます。[`crate::shared::Kept`] で持つ物は `kept(コアの項目)` と書けます。
+/// 偽のときだけ呼ばれます。よく使う形は短く書けます。
+///
+/// - `kept(コアの項目)`: [`crate::shared::Kept`] で持つ物。
+/// - `copied(コアの項目)`: 複製する小さな物。毎回、前の物と比べます。[`crate::shared::Shared`] のハンドルもこれで渡します。
 macro_rules! public_part {
     (
         $(#[$doc:meta])* $name:ident {
@@ -44,6 +47,8 @@ macro_rules! public_part {
     };
     (@make $core:ident, kept($kept:ident)) => { $core.$kept.share() };
     (@same $old:expr, $core:ident, kept($kept:ident)) => { $core.$kept.is($old) };
+    (@make $core:ident, copied($copied:ident)) => { $core.$copied.clone() };
+    (@same $old:expr, $core:ident, copied($copied:ident)) => { $core.$copied == *$old };
     (@make $core:ident, with { make: $make:expr, same: $same:expr }) => { $make($core) };
     (@same $old:expr, $core:ident, with { make: $make:expr, same: $same:expr }) => {
         $same($old, $core)

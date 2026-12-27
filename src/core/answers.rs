@@ -565,7 +565,9 @@ impl Core {
         let card = card.clone();
         self.save_channel(index);
         self.effects
-            .push(super::Effect::CardAnswered(post.to_owned()));
+            .push(super::Effect::Talk(super::TalkEffect::CardAnswered(
+                post.to_owned(),
+            )));
         let Some(agent) = agent else {
             return true;
         };

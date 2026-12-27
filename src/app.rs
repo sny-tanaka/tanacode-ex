@@ -25,7 +25,10 @@ use crate::core::{
     StampDraft, agent_settings, elicitation_problem, failure_reason, import_folder, localized_text,
     template_avatar,
 };
-use crate::core::{ChannelsCommand, ListsCommand, ReadBottom, SettingsCommand, TalkCommand};
+use crate::core::{
+    ChannelsCommand, ChannelsEffect, InputCommand, InputEffect, ListsCommand, ListsEffect,
+    ReadBottom, SettingsCommand, SettingsEffect, TalkEffect,
+};
 use crate::core::{
     QuoteView, ThreadSummary, WorkEndRow, info_line, shown_in, started_in_thread, wait_icon,
 };
@@ -2616,29 +2619,16 @@ impl TanacodeApp {
         self.update_public();
         for effect in self.core.take_effects() {
             match effect {
+                Effect::Lists(effect) => self.show_lists_effect(effect),
+                Effect::Channels(effect) => self.show_channels_effect(effect),
+                Effect::Talk(effect) => self.show_talk_effect(effect),
+                Effect::Input(effect) => self.show_input_effect(effect),
+                Effect::Settings(effect) => self.show_settings_effect(effect),
                 Effect::Failure(Failure { key, detail }) => self.notify_failure(key, detail),
                 Effect::Error(text) => self.notify_error(text),
                 Effect::Warning(text) => self.notify_warning(text),
                 Effect::Success(text) => self.notify_ok(text),
                 Effect::Info(text) => self.toasts.info(text),
-                Effect::ConnectionAdded(id) => self.show_added_connection(&id),
-                Effect::ConnectionRemoved(id) => {
-                    let form = self.connection_form.as_ref();
-                    if form.and_then(|form| form.editing.as_ref()) == Some(&id) {
-                        self.connection_form = None;
-                    }
-                }
-                Effect::TemplateDeleted(id) => {
-                    let profile = self.agent_profile.as_ref();
-                    if profile.is_some_and(|profile| profile.template == id) {
-                        self.agent_profile = None;
-                    }
-                }
-                Effect::ContextWindowChanged => {
-                    let window = self.core.settings.context_window;
-                    self.context_window_input =
-                        window.map(|size| size.to_string()).unwrap_or_default();
-                }
                 Effect::ChannelShown { channel, unread } => {
                     if let Some(index) = self.core.channel_index(&channel) {
                         self.enter_channel(index, true, unread);
@@ -2657,13 +2647,6 @@ impl TanacodeApp {
                     self.toasts
                         .undoable(icon, text, UndoAction::ArchivedAgent { key, position });
                 }
-                Effect::BrowserAsked { agent } => {
-                    // 右の枠は、選んでいるセッションのもの。
-                    if self.core.agent_index(&agent) == Some(self.current()) {
-                        self.tab = WorkbenchTab::Browser;
-                    }
-                }
-                Effect::McpConnected { agent, wait } => self.mcp_connected(&agent, wait),
                 Effect::ChannelsGone => {
                     self.leave_thread();
                     self.set_view(View::Channel(0));
@@ -2709,20 +2692,10 @@ impl TanacodeApp {
                         self.select_channel(index);
                     }
                 }
-                Effect::JudgeModelChosen => self.judge_connection_pending = None,
-                Effect::FilesChanged { folder, change } => self.files_changed(folder, &change),
                 Effect::PhoneDiagram { source, answer } => {
                     answer.send(self.diagram_for_phone(&source));
                 }
                 Effect::UserRenamed => self.profile_step.close(),
-                Effect::CardAnswered(post) => {
-                    self.card_forms.borrow_mut().remove(&post);
-                }
-                Effect::WidenFailed { channel, reason } => {
-                    if let Some(index) = self.core.channel_index(&channel) {
-                        self.widen_failed(index, reason);
-                    }
-                }
                 Effect::AgentSelected(key) => {
                     if let Some(index) = self.core.agent_index(&key) {
                         self.enter_agent(index);
@@ -2747,12 +2720,6 @@ impl TanacodeApp {
                     body,
                     target,
                 } => self.show_os_notice(subtitle, body, target),
-                Effect::PostDeleted(post) => self.forget_deleted_post(&post),
-                Effect::ScheduleChanged(ScheduleChange::None) => {}
-                Effect::ScheduleChanged(ScheduleChange::All) => self.schedule_texts.clear(),
-                Effect::ScheduleChanged(ScheduleChange::Ids(ids)) => {
-                    self.schedule_texts.retain(|id, _| !ids.contains(id));
-                }
             }
         }
     }
@@ -10625,7 +10592,7 @@ impl TanacodeApp {
         match action {
             Some(composer::TrayAction::Button(index, ScheduleButton::SendNow)) => {
                 let id = messages[index].id.clone();
-                let _ = self.command(Command::Talk(TalkCommand::SendScheduled { id }));
+                let _ = self.command(Command::Input(InputCommand::SendScheduled { id }));
                 self.agent_mut().latest += 1;
             }
             Some(composer::TrayAction::Schedule(index, _, at)) => {
@@ -63025,6 +62992,10 @@ mod picker;
 #[cfg(test)]
 #[path = "picker_tests.rs"]
 mod picker_tests;
+/// 担当ごとの、`Effect` の反映。
+#[path = "screen_effects/mod.rs"]
+mod screen_effects;
+
 /// 公開した状態を読む形に置き換えた画面のテスト。
 #[cfg(test)]
 #[path = "screen_tests/mod.rs"]

@@ -7,82 +7,36 @@ app.rs agent_view 1 共有
 app.rs agent_view_mut 1 共有
 app.rs answer_card 1 共有
 app.rs browser_ask_bar 3 共有
-app.rs cancel_agent 1 共有
-app.rs cancel_queued 6
 app.rs chat 10
-app.rs clear_sent 3
 app.rs close_past_plans 1 共有
-app.rs command_suggestions 4
-app.rs composer 12
 app.rs context_tab 3 共有
 app.rs context_usage 1
 app.rs conversation_mentions 2
 app.rs current_kind 1 共有
-app.rs deliver 1 共有
-app.rs draft_channel 1 共有
 app.rs drop_stale_drafts 1
 app.rs export_window 3 共有
-app.rs file_suggestions 3
-app.rs focus_shown_composer 2 共有
-app.rs forget_empty_inputs 2
 app.rs http_login_bar 2 共有
-app.rs insert_into_input 3 共有
 app.rs load_workflow_views 2
-app.rs mark_run_quote 1
 app.rs master_log_view 2 共有
-app.rs mcp_connected 4 共有
 app.rs memo_tab 8 共有
-app.rs notify_lost 2 共有
-app.rs open_request 1
-app.rs output_style_command 4
 app.rs outside_action 4 共有
 app.rs overview_channel 3 共有
 app.rs overview_tab 10 共有
 app.rs past_names_in_conversation 3
-app.rs queue_list 6
 app.rs read_conversation 1 共有
 app.rs read_retry_in 1 共有
 app.rs read_stopped_works 3 共有
-app.rs refresh_mcp_lists_if_stale 2
-app.rs refresh_schedule_cache 1 共有
-app.rs release_typed 1
 app.rs remembered_permissions 1 共有
-app.rs resend_unsure 1
 app.rs reset_confirm 2
 app.rs reset_offer_banner 1
-app.rs resume_interrupted 1
-app.rs resume_offer_banner 1
-app.rs save_drafts 2 共有
-app.rs schedule_input 8
-app.rs scheduled_list 8
 app.rs select_agent 1 共有
-app.rs select_workspace 1 共有
-app.rs send 7
-app.rs send_prompt 4 共有
-app.rs show_attached 1
 app.rs start_compact 1
 app.rs start_compaction 1
-app.rs start_mcp_connect 1
-app.rs start_run 1
-app.rs stop_from_composer 1
 app.rs stop_task 1
-app.rs submit 22
-app.rs sync_drafts_at 1 共有
 app.rs tasks_tab 3 共有
 app.rs todo_tray 3
-app.rs typed_resource_mentions 1
-app.rs usage_resume_times 1 共有
 app.rs with_view 1 共有
 attach.rs attached_click 3
-attach.rs composer_text 2
 attach.rs open_linked 1
-attach.rs place_attachments 1 共有
-attach.rs reopen 1
-attach.rs settle_attachments 1 共有
-attach.rs start_copy 1
-picker.rs apply_picked 7
-picker.rs attach_picked 1
-picker.rs fill_field 1
-picker.rs open_picker 4
-picker.rs present_agent 2
-picker.rs present_channel 2
+entry_quote.rs open_quoted_entry 2 共有
+entry_quote.rs quote_entry 1 共有

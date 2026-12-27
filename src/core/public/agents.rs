@@ -1,6 +1,9 @@
 //! 公開するエージェントの見出し。担当だけが使う項目は、`lists.rs` などの担当のファイルに加えます。
 
-use super::{channels::ChannelsAgent, lists::ListsAgent, settings::SettingsAgent, talk::TalkAgent};
+use super::{
+    channels::ChannelsAgent, input::InputAgent, lists::ListsAgent, settings::SettingsAgent,
+    talk::TalkAgent,
+};
 use crate::{avatar_id::Avatar, core::Agent};
 use std::{path::PathBuf, sync::Arc};
 
@@ -42,6 +45,7 @@ pub(crate) struct AgentHead {
     pub lists: ListsAgent,
     pub threads: ChannelsAgent,
     pub talk: TalkAgent,
+    pub input: InputAgent,
     pub dialogs: SettingsAgent,
 }
 
@@ -60,6 +64,7 @@ impl AgentHead {
             lists: ListsAgent::of(agent),
             threads: ChannelsAgent::of(agent),
             talk: TalkAgent::of(agent),
+            input: InputAgent::of(agent),
             dialogs: SettingsAgent::of(agent),
         })
     }
@@ -70,6 +75,7 @@ impl AgentHead {
             && self.lists.shows(agent)
             && self.threads.shows(agent)
             && self.talk.shows(agent)
+            && self.input.shows(agent)
             && self.dialogs.shows(agent)
     }
 }

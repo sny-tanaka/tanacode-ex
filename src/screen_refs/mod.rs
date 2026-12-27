@@ -11,10 +11,11 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// 担当と、その一覧。
-const LISTS: [(&str, &str); 5] = [
+const LISTS: [(&str, &str); 6] = [
     ("lists.txt", include_str!("lists.txt")),
     ("channels.txt", include_str!("channels.txt")),
     ("talk.txt", include_str!("talk.txt")),
+    ("input.txt", include_str!("input.txt")),
     ("settings.txt", include_str!("settings.txt")),
     ("last.txt", include_str!("last.txt")),
 ];
